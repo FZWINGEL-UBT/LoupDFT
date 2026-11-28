@@ -95,7 +95,7 @@ def main():
     ap.add_argument("--ecut", type=float)
     ap.add_argument("--kmesh", type=int, nargs=3)
     ap.add_argument("--nbands", type=int, default=0)
-    ap.add_argument("--solver", default="davidson")
+    ap.add_argument("--solver", default="lobpcg")
     ap.add_argument("--xc", default="pbe")
     ap.add_argument("--no-symmetry", action="store_true")
     ap.add_argument("--repeat", type=int, default=2)
@@ -117,7 +117,7 @@ def main():
                 val = float(v)
             except ValueError:
                 val = v
-        (sysk if k in ("fft_batch", "arena_mb", "chefsi_degree") else scf)[k] = val
+        (sysk if k in ("fft_batch", "arena_mb", "chefsi_degree", "gemm_emulation", "gemm_mantissa_bits") else scf)[k] = val
     if args.nbands:
         sysk["nbands"] = args.nbands
 

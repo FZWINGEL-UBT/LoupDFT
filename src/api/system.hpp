@@ -42,6 +42,8 @@ struct SystemParams {
   int nspin = 1;
   int fft_batch = 0;                  // wavefunctions per batched FFT; 0: chosen from the grid size
   double arena_mb = 0.0;              // 0: sized from the system (see System::estimate_arena_bytes)
+  int gemm_emulation = 0;             // cuBLAS FP64 fixed-point emulation: 0 off, 1 performant, 2 eager
+  int gemm_mantissa_bits = 0;         // 0: dynamic
   int profile = 0;                    // 1: account wall time per phase (see ldft_system_profile)
   std::string xc = "pbe";
   std::string smearing = "none";

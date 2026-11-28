@@ -27,6 +27,23 @@ Device::~Device() {
   if (stream_) cudaStreamDestroy(stream_);
 }
 
+void Device::set_gemm_emulation(int mode, int mantissa_bits) {
+  LDFT_REQUIRE(mode >= 0 && mode <= 2, "GEMM emulation mode must be 0, 1 or 2");
+  if (mode == 0) {
+    LDFT_LIB("cuBLAS", cublasSetMathMode(blas_, CUBLAS_DEFAULT_MATH));
+    return;
+  }
+  LDFT_LIB("cuBLAS", cublasSetMathMode(blas_, CUBLAS_FP64_EMULATED_FIXEDPOINT_MATH));
+  LDFT_LIB("cuBLAS", cublasSetEmulationStrategy(
+                         blas_, mode == 2 ? CUBLAS_EMULATION_STRATEGY_EAGER : CUBLAS_EMULATION_STRATEGY_PERFORMANT));
+  if (mantissa_bits > 0) {
+    LDFT_LIB("cuBLAS", cublasSetFixedPointEmulationMantissaControl(blas_, CUDA_EMULATION_MANTISSA_CONTROL_FIXED));
+    LDFT_LIB("cuBLAS", cublasSetFixedPointEmulationMaxMantissaBitCount(blas_, mantissa_bits));
+  } else {
+    LDFT_LIB("cuBLAS", cublasSetFixedPointEmulationMantissaControl(blas_, CUDA_EMULATION_MANTISSA_CONTROL_DYNAMIC));
+  }
+}
+
 void Device::sync() const { LDFT_CUDA(cudaStreamSynchronize(stream_)); }
 
 void Device::upload(void* dst, const void* src, std::size_t bytes) const {

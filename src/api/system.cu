@@ -39,6 +39,8 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "eig_iter") params.scf.eig_iter = v;
   else if (key == "chefsi_degree") params.chefsi_degree = v;
   else if (key == "symmetry_all_translations") symmetry_all_translations = v != 0;
+  else if (key == "gemm_emulation") params.gemm_emulation = v;
+  else if (key == "gemm_mantissa_bits") params.gemm_mantissa_bits = v;
   else if (key == "profile") {
     params.profile = v;
     if (dev) dev->profiler().enabled = v != 0;
@@ -143,6 +145,7 @@ void System::commit() {
       params.arena_mb > 0.0 ? static_cast<std::size_t>(params.arena_mb * 1048576.0) : estimate_arena_bytes();
   dev = std::make_unique<Device>(arena_bytes);
   dev->profiler().enabled = params.profile != 0;
+  if (params.gemm_emulation) dev->set_gemm_emulation(params.gemm_emulation, params.gemm_mantissa_bits);
   basis->upload(*dev);
 
   const double qmax_rho = std::sqrt(8.0 * params.ecut) * 1.1;

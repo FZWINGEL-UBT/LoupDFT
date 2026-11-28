@@ -33,6 +33,11 @@ class Device {
 
   Profiler& profiler() const { return prof_; }
 
+  // Fixed-point emulation of double-precision GEMMs on the tensor cores (cuBLAS, CUDA 13).
+  // mode: 0 native FP64, 1 where cuBLAS expects a gain ("performant"), 2 wherever possible ("eager").
+  // mantissa_bits: 0 lets cuBLAS choose per call (dynamic), otherwise a fixed number of mantissa bits.
+  void set_gemm_emulation(int mode, int mantissa_bits);
+
   // Compute capability, e.g. 120 for sm_120.
   int compute_capability() const { return cc_; }
   // Wait for everything queued on the stream.
