@@ -27,6 +27,21 @@ EwaldResult Ewald::compute(const Lattice& lat, const std::vector<Vec3>& cart, co
     ng[i] = static_cast<int>(std::ceil(gcut * lat.a_len(i) / kTwoPi));
   }
 
+  // The lattice translations that can bring a minimum-image separation inside the cutoff: those within
+  // rcut plus the longest minimum-image vector (half a cell diagonal). Every pair runs over this list
+  // instead of the box of (2 nr + 1)^3 translations (fourth external review, 28 Nov 2026: with the pair
+  // and half-G sums below, 3 to 4 times on 64 to 512 atoms).
+  double radius = 0.0;
+  for (int i : {-1, 1})
+    for (int j : {-1, 1})
+      for (int k : {-1, 1}) radius = std::max(radius, norm(lat.frac_to_cart(Vec3{{0.5 * i, 0.5 * j, 0.5 * k}})));
+  std::vector<Vec3> images;
+  for (int i = -nr[0]; i <= nr[0]; ++i)
+    for (int j = -nr[1]; j <= nr[1]; ++j)
+      for (int k = -nr[2]; k <= nr[2]; ++k) {
+        const Vec3 v = lat.frac_to_cart(Vec3{{static_cast<double>(i), static_cast<double>(j), static_cast<double>(k)}});
+        if (norm(v) <= rcut + radius + 1e-12) images.push_back(v);
+      }
   EwaldResult res;
   res.forces.assign(n, Vec3{{0.0, 0.0, 0.0}});
   double ztot = 0.0, z2 = 0.0;
@@ -46,8 +61,10 @@ EwaldResult Ewald::compute(const Lattice& lat, const std::vector<Vec3>& cart, co
     std::vector<double> f_loc(3 * n, 0.0);
 #pragma omp for schedule(dynamic, 1) nowait
     for (int a = 0; a < n; ++a) {
-      for (int b = 0; b < n; ++b) {
+      // each unordered pair once, with equal and opposite forces; an atom with its own images at half weight
+      for (int b = a; b < n; ++b) {
         const double zz = z[a] * z[b];
+        const double ew = (a == b ? 0.5 : 1.0) * zz;
         // minimum-image separation, so the image range nr covers the cutoff sphere for any input positions
         double d0[3] = {cart[a][0] - cart[b][0], cart[a][1] - cart[b][1], cart[a][2] - cart[b][2]};
         for (int i = 0; i < 3; ++i) {
@@ -55,24 +72,25 @@ EwaldResult Ewald::compute(const Lattice& lat, const std::vector<Vec3>& cart, co
           const double shift = std::round(fi);
           for (int c = 0; c < 3; ++c) d0[c] -= shift * A.m[i][c];
         }
-        for (int i1 = -nr[0]; i1 <= nr[0]; ++i1)
-          for (int i2 = -nr[1]; i2 <= nr[1]; ++i2)
-            for (int i3 = -nr[2]; i3 <= nr[2]; ++i3) {
-              if (a == b && i1 == 0 && i2 == 0 && i3 == 0) continue;
-              double d[3];
-              for (int c = 0; c < 3; ++c) d[c] = d0[c] + i1 * A.m[0][c] + i2 * A.m[1][c] + i3 * A.m[2][c];
-              const double r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-              if (r2 > rcut * rcut) continue;
-              const double r = std::sqrt(r2);
-              const double erfc_r = std::erfc(seta * r);
-              e_loc += 0.5 * zz * erfc_r / r;
-              // d/dr [erfc(sqrt(eta) r) / r]
-              const double dphi = -erfc_r / r2 - two_seta_pi * std::exp(-eta * r2) / r;
-              for (int c = 0; c < 3; ++c) {
-                f_loc[3 * a + c] -= zz * dphi * d[c] / r;
-                for (int e = 0; e < 3; ++e) s_loc[c][e] += 0.5 * zz * dphi * d[c] * d[e] / r;
-              }
+        for (const Vec3& shift : images) {
+          const double d[3] = {d0[0] + shift[0], d0[1] + shift[1], d0[2] + shift[2]};
+          const double r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+          if (a == b && r2 == 0.0) continue;  // the atom itself
+          if (r2 > rcut * rcut) continue;
+          const double r = std::sqrt(r2);
+          const double erfc_r = std::erfc(seta * r);
+          e_loc += ew * erfc_r / r;
+          // d/dr [erfc(sqrt(eta) r) / r]
+          const double dphi = -erfc_r / r2 - two_seta_pi * std::exp(-eta * r2) / r;
+          for (int c = 0; c < 3; ++c) {
+            if (a != b) {
+              const double f = zz * dphi * d[c] / r;
+              f_loc[3 * a + c] -= f;
+              f_loc[3 * b + c] += f;
             }
+            for (int e = 0; e < 3; ++e) s_loc[c][e] += ew * dphi * d[c] * d[e] / r;
+          }
+        }
       }
     }
 #pragma omp critical
@@ -93,10 +111,11 @@ EwaldResult Ewald::compute(const Lattice& lat, const std::vector<Vec3>& cart, co
     double e_loc = 0.0, s_loc[3][3] = {};
     std::vector<double> f_loc(3 * n, 0.0), cs(n), sn(n);
 #pragma omp for schedule(static) nowait
-    for (int m1 = -ng[0]; m1 <= ng[0]; ++m1) {
+    for (int m1 = 0; m1 <= ng[0]; ++m1) {
       for (int m2 = -ng[1]; m2 <= ng[1]; ++m2)
         for (int m3 = -ng[2]; m3 <= ng[2]; ++m3) {
-          if (m1 == 0 && m2 == 0 && m3 == 0) continue;
+          // one of each pair G, -G (they contribute equally), hence the factor 2 below; G = 0 is left out
+          if (m1 == 0 && (m2 < 0 || (m2 == 0 && m3 <= 0))) continue;
           double g[3];
           for (int c = 0; c < 3; ++c) g[c] = m1 * B.m[0][c] + m2 * B.m[1][c] + m3 * B.m[2][c];
           const double g2 = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
@@ -109,7 +128,7 @@ EwaldResult Ewald::compute(const Lattice& lat, const std::vector<Vec3>& cart, co
             sre += z[a] * cs[a];
             sim += z[a] * sn[a];
           }
-          const double f = std::exp(-g2 / (4.0 * eta)) / g2;
+          const double f = 2.0 * std::exp(-g2 / (4.0 * eta)) / g2;
           const double s2 = sre * sre + sim * sim;
           e_loc += f * s2;
           // Im[conj(S) exp(i G.r_a)] = sre * sin - sim * cos
