@@ -274,6 +274,8 @@ void System::commit() {
   potential = std::make_unique<EffectivePotential>(*dev, *grid, *ions, xc_id, params.nspin);
   potential->xc().set_vtau_floor(params.mgga_vtau_floor < -1e10 ? -1e300 : params.mgga_vtau_floor);
   wfft = std::make_unique<WaveFft>(*dev, *basis, *fft, batch);
+  wfft->set_pruning(params.fft_prune != 0);
+  wfft->set_fused(params.fft_fused);
   LDFT_REQUIRE(params.precision == "mixed" || params.precision == "double", "precision must be 'mixed' or 'double'");
   const bool mixed = params.precision == "mixed" && params.eigensolver == "lobpcg";
   if (gamma_real) {
@@ -521,7 +523,11 @@ i64 System::get_i(const std::string& key) const {
   if (key == "nmax") return (nonlocal ? nonlocal : nonlocal_g)->nmax();
   if (key == "real_gamma") return gamma_real ? 1 : 0;
   if (key == "fft_prune") return wfft_g && wfft_g->pruned() ? 1 : 0;
-  if (key == "fft_fused") return !wfft_g ? 0 : wfft_g->fused<double>() ? 2 : wfft_g->fused<float>() ? 1 : 0;
+  if (key == "fft_fused") {
+    // the transforms of the wavefunctions the SCF solves for: real ones at Gamma, complex ones otherwise
+    if (wfft_g) return wfft_g->fused<double>() ? 2 : wfft_g->fused<float>() ? 1 : 0;
+    return wfft->fused_k<double>() ? 2 : wfft->fused_k<float>() ? 1 : 0;
+  }
   if (key == "ultrasoft") return ultrasoft ? 1 : 0;
   if (key == "fft_batch") return wfft->batch();
   if (key == "nspecies") return static_cast<i64>(species.size());

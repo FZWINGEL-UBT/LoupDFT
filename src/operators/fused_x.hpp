@@ -17,12 +17,21 @@ bool fused_x_supported(int nx);
 
 // nbox grids laid out [x][box][ny nz] whose y-z transforms are done, so that along x they hold the
 // coefficients on the slabs |m_x| <= mx (the other slabs are neither read nor written). In place: inverse
-// transform along x, product with the prepared field (a, t)[x][ny nz] at every grid point, forward transform
-// (unnormalised: the field carries the 1 / N of the pair).
-//   paired: the sample is psi + i T psi  ->  (a psi + t T psi) + i t psi   (meta-GGA, t = v_tau / 2)
-//   otherwise: the sample is psi_a + i psi_b  ->  a (psi_a + i psi_b)
+// transform along x, product with the prepared field at every grid point, forward transform (unnormalised:
+// the field carries the 1 / N of the pair). field[nfields][n] holds (a, t) per grid point, n = nx yz;
+// grid j takes the field (first + j) / per_field (the spin of its wavefunction).
+//   paired: the sample is psi + i T psi  ->  (a psi + t T psi) + i t psi   (real wavefunction with the
+//           meta-GGA term, t = v_tau / 2)
+//   otherwise: a times the sample (two real wavefunctions psi_a + i psi_b, or one complex one)
 template <class R>
-void fused_x_local(const Device& dev, int nx, Cplx<R>* box, int nbox, i64 yz, int mx, const Cplx<R>* field,
-                   bool paired);
+void fused_x_local(const Device& dev, int nx, Cplx<R>* box, int nbox, i64 yz, int mx, const Cplx<R>* field, i64 n,
+                   i64 first, i64 per_field, bool paired);
+
+// Complex wavefunctions with the meta-GGA term: nb pairs of grids (psi_j, T psi_j) laid out
+// [x][2 j + which][ny nz]. In place:  psi -> a psi + t T psi,  T psi -> t psi  (the two lines of a (y, z)
+// exchange their samples inside a warp). Pair j takes the field (first + j) / per_field.
+template <class R>
+void fused_x_pair(const Device& dev, int nx, Cplx<R>* box, int nb, i64 yz, int mx, const Cplx<R>* field, i64 n,
+                  i64 first, i64 per_field);
 
 }  // namespace ldft

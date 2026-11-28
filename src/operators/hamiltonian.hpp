@@ -100,6 +100,10 @@ class Hamiltonian {
   // any two fields (public only because device lambdas may not sit in private members)
   template <class R>
   void apply_paired(const Cplx<R>* x, Cplx<R>* out, int nband, const double* a, const double* vtau, bool kinetic);
+  // Complex wavefunctions on pruned grids, the transforms along x fused with the product (WaveFft::fused_k):
+  // out = [kinetic: T x +] the local product with afield, and with vtau the paired meta-GGA term.
+  template <class R>
+  void apply_fused_k(const Cplx<R>* x, Cplx<R>* out, int nband, const double* afield, const double* vtau, bool kinetic);
 
  private:
   Device& dev_;

@@ -15,9 +15,14 @@ WaveFft::WaveFft(Device& dev, const PwBasis& basis, Fft3d& fft, int batch, c64* 
     const GSphere& s = basis.sphere(0);
     gamma_mx_ = 0;
     for (int g = 0; g < s.n(); ++g) gamma_mx_ = std::max(gamma_mx_, std::abs(static_cast<int>(s.miller[3 * g])));
-    set_pruning(true);
-    fused_ok_ = fused_x_supported(fft_.n1());
+  } else {
+    for (int ik = 0; ik < basis.nk(); ++ik) {
+      const GSphere& s = basis.sphere(ik);
+      for (int g = 0; g < s.n(); ++g) k_mx_ = std::max(k_mx_, std::abs(static_cast<int>(s.miller[3 * g])));
+    }
   }
+  fused_ok_ = fused_x_supported(fft_.n1());
+  set_pruning(true);
 }
 
 template <class R>
@@ -73,6 +78,45 @@ void WaveFft::to_real_gamma(const Cplx<R>* x, i64 w0, int nb, int nband, bool wi
   });
   if (slab_) fft_.slab(bx, nbox, gamma_mx_, true, yz_only);
   else fft_.inverse(bx, nbox);
+}
+
+template <class R>
+void WaveFft::to_slabs(const Cplx<R>* x, i64 w0, int nb, int nband, bool pair) {
+  LDFT_REQUIRE(kslab_, "to_slabs needs pruned grids of complex wavefunctions");
+  const int nbox = pair ? 2 * nb : nb;
+  // the buffer holds batch grids in double precision, twice as many in single
+  LDFT_REQUIRE(nb > 0 && nbox * sizeof(Cplx<R>) <= static_cast<std::size_t>(std::max(batch_, 2)) * sizeof(c64),
+               "wavefunction batch out of range");
+  const int nk = basis_.nk(), npw = basis_.npw_pad();
+  const i32* fidx = basis_.d_fft_index();
+  const double* kin = basis_.d_kin();
+  Cplx<R>* bx = box<R>();
+  const BoxLayout lay{n_, static_cast<i64>(fft_.n2()) * fft_.n3(), nbox, true};
+  // only the occupied slabs are read: x = 0 .. mx and x = n1 - mx .. n1 - 1
+  const std::size_t slab = static_cast<std::size_t>(nbox) * lay.yz * sizeof(Cplx<R>);
+  dev_.zero(bx, (k_mx_ + 1) * slab);
+  if (k_mx_ > 0) dev_.zero(bx + static_cast<i64>(fft_.n1() - k_mx_) * nbox * lay.yz, k_mx_ * slab);
+  parallel_for(dev_, static_cast<i64>(nb) * npw, [=] __device__(i64 i) {
+    const int g = static_cast<int>(i % npw);
+    const i64 j = i / npw, w = w0 + j;
+    const int ik = static_cast<int>((w / nband) % nk);
+    const i64 kg = static_cast<i64>(ik) * npw + g;
+    const i32 idx = fidx[kg];
+    if (idx < 0) return;
+    const Cplx<R> c = x[w * npw + g];
+    if (pair) {
+      bx[lay.at(2 * j, idx)] = c;
+      bx[lay.at(2 * j + 1, idx)] = c * static_cast<R>(kin[kg]);
+    } else {
+      bx[lay.at(j, idx)] = c;
+    }
+  });
+  fft_.slab(bx, nbox, k_mx_, true, true);
+}
+
+template <class R>
+void WaveFft::from_slabs(int nbox) {
+  fft_.slab(box<R>(), nbox, k_mx_, false, true);
 }
 
 template <class R>
@@ -181,6 +225,10 @@ template void WaveFft::to_real_pair<double>(const c64*, i64, int, int);
 template void WaveFft::to_real_pair<float>(const c32*, i64, int, int);
 template void WaveFft::to_recip_pair<double>(int);
 template void WaveFft::to_recip_pair<float>(int);
+template void WaveFft::to_slabs<double>(const c64*, i64, int, int, bool);
+template void WaveFft::to_slabs<float>(const c32*, i64, int, int, bool);
+template void WaveFft::from_slabs<double>(int);
+template void WaveFft::from_slabs<float>(int);
 template void WaveFft::to_recip_gamma<double>(int, bool);
 template void WaveFft::to_recip_gamma<float>(int, bool);
 template void WaveFft::to_real_gamma<double>(const c64*, i64, int, int, bool, bool);

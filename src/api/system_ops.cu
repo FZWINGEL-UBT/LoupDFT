@@ -96,6 +96,24 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     ham->apply_local(x, hx, nb);
     d.download(out, hx, nks * nb * np * 16);
     ham->set_potential(nullptr);
+  } else if (op == "apply_h_local32") {
+    // in: veff[nspin][nfft] doubles, then x[nks][nb][npw_pad] complex; out: complex64, the local H x applied
+    // in single precision
+    const i64 nks = static_cast<i64>(nspin) * basis->nk(), np = basis->npw_pad();
+    const i64 xbytes = in_bytes - nspin * n * 8;
+    LDFT_REQUIRE(xbytes > 0 && xbytes % (nks * np * 16) == 0, "apply_h_local32: input size does not fit");
+    const int nb = static_cast<int>(xbytes / (nks * np * 16));
+    need(nspin * n * 8 + nks * nb * np * 16, nks * nb * np * 8);
+    auto* buf = static_cast<char*>(up(in_bytes));
+    auto* veff = reinterpret_cast<double*>(buf);
+    auto* x = reinterpret_cast<c64*>(buf + nspin * n * 8);
+    c32* xs = ar.alloc<c32>(nks * nb * np);
+    c32* hx = ar.alloc<c32>(nks * nb * np);
+    convert_complex(d, x, xs, nks * nb * np);
+    ham->set_potential(veff);
+    ham->apply_local(xs, hx, nb);
+    d.download(out, hx, nks * nb * np * 8);
+    ham->set_potential(nullptr);
   } else if (op == "apply_h_tau32") {
     // as apply_h_tau, applied in single precision; out: complex64
     const i64 nks = static_cast<i64>(nspin) * basis->nk(), np = basis->npw_pad();

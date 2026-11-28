@@ -58,7 +58,7 @@ void Hamiltonian::apply_gamma(const Cplx<R>* x, Cplx<R>* out, int nband, const d
       wfft_.to_real_gamma(x, w0, nb, nband, tau, fused);
       const BoxLayout lay = wfft_.layout(nbox);
       if (fused) {
-        fused_x_local(dev_, nx, box, nbox, yz, wfft_.gamma_mx(), field, tau);
+        fused_x_local(dev_, nx, box, nbox, yz, wfft_.gamma_mx(), field, n, 0, i64(1) << 62, tau);
       } else if (tau) {
         // box = psi + i T psi  ->  (a psi + (vtau / 2) T psi) + i (vtau / 2) psi
         parallel_for(dev_, static_cast<i64>(nbox) * n, [=] __device__(i64 i) {
@@ -97,8 +97,60 @@ void Hamiltonian::apply_gamma(const Cplx<R>* x, Cplx<R>* out, int nband, const d
 }
 
 template <class R>
+void Hamiltonian::apply_fused_k(const Cplx<R>* x, Cplx<R>* out, int nband, const double* afield, const double* vtau,
+                                bool kinetic) {
+  const int nk = basis_.nk(), npw = basis_.npw_pad();
+  const i64 n = basis_.nfft();
+  const i64 total = static_cast<i64>(nks()) * nband;
+  const i32* fidx = basis_.d_fft_index();
+  const double* kin = basis_.d_kin();
+  Cplx<R>* box = wfft_.template box<R>();
+  const double inv_n = 1.0 / static_cast<double>(n);
+  const bool pair = vtau != nullptr;
+  const int nx = wfft_.fft().n1(), mx = wfft_.slab_mx();
+  const i64 yz = n / nx;
+  const i64 per_spin = static_cast<i64>(nk) * nband;
+  // the fields in the wavefunctions' precision, (a / N, v_tau / (2 N)) per spin
+  ArenaScope scope(dev_.arena());
+  const i64 nv = static_cast<i64>(nspin_) * n;
+  Cplx<R>* field = dev_.arena().alloc<Cplx<R>>(nv);
+  parallel_for(dev_, nv, [=] __device__(i64 i) {
+    field[i] = Cplx<R>{static_cast<R>(afield[i] * inv_n), pair ? static_cast<R>(0.5 * vtau[i] * inv_n) : R(0)};
+  });
+  const int batch = pair ? wfft_.template pair_batch<R>() : wfft_.batch();
+  for (i64 w0 = 0; w0 < total; w0 += batch) {
+    const int nb = static_cast<int>(std::min<i64>(batch, total - w0));
+    const int nbox = pair ? 2 * nb : nb;
+    wfft_.to_slabs(x, w0, nb, nband, pair);
+    if (pair) fused_x_pair(dev_, nx, box, nb, yz, mx, field, n, w0, per_spin);
+    else fused_x_local(dev_, nx, box, nbox, yz, mx, field, n, w0, per_spin, false);
+    wfft_.template from_slabs<R>(nbox);
+    const BoxLayout lay{n, yz, nbox, true};
+    parallel_for(dev_, static_cast<i64>(nb) * npw, [=] __device__(i64 i) {
+      const int g = static_cast<int>(i % npw);
+      const i64 j = i / npw, w = w0 + j;
+      const int ik = static_cast<int>((w / nband) % nk);
+      const i64 kg = static_cast<i64>(ik) * npw + g;
+      const i32 idx = fidx[kg];
+      Cplx<R> val{0, 0};
+      if (idx >= 0) {
+        const R t = static_cast<R>(kin[kg]);
+        // pair: (a psi + t T psi)(G) + T(G) (t psi)(G)
+        val = pair ? box[lay.at(2 * j, idx)] + box[lay.at(2 * j + 1, idx)] * t : box[lay.at(j, idx)];
+        if (kinetic) val = val + x[w * npw + g] * t;
+      }
+      out[w * npw + g] = val;
+    });
+  }
+}
+
+template <class R>
 void Hamiltonian::apply_paired(const Cplx<R>* x, Cplx<R>* out, int nband, const double* afield, const double* vtau,
                                bool kinetic) {
+  if (wfft_.template fused_k<R>()) {
+    apply_fused_k(x, out, nband, afield, vtau, kinetic);
+    return;
+  }
   const int nk = basis_.nk(), npw = basis_.npw_pad();
   const i64 n = basis_.nfft();
   const i64 total = static_cast<i64>(nks()) * nband;
@@ -148,6 +200,10 @@ void Hamiltonian::apply_local(const Cplx<R>* x, Cplx<R>* hx, int nband) {
   }
   if (vtau_ && tau_paired_) {
     apply_paired(x, hx, nband, prepared_, vtau_, true);
+    return;
+  }
+  if (!vtau_ && wfft_.template fused_k<R>()) {
+    apply_fused_k(x, hx, nband, veff_, nullptr, true);
     return;
   }
   const int nk = basis_.nk(), npw = basis_.npw_pad();
@@ -210,6 +266,10 @@ void Hamiltonian::apply_potential(const Cplx<R>* x, Cplx<R>* out, int nband, con
   if (dvtau) {
     LDFT_REQUIRE(tau_paired_, "a change of v_tau is applied in the paired form only");
     apply_paired(x, out, nband, v, dvtau, false);
+    return;
+  }
+  if (wfft_.template fused_k<R>()) {
+    apply_fused_k(x, out, nband, v, nullptr, false);
     return;
   }
   const int nk = basis_.nk(), npw = basis_.npw_pad();

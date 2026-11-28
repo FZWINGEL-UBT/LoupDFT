@@ -81,7 +81,10 @@ class WaveFft {
   // gamma_half basis: the transforms of to_real_gamma / to_recip_gamma skip the x slabs outside the
   // wavefunction sphere (set_pruning; on by default when at least a quarter of the slabs is empty). The
   // boxes of a chunk are then laid out as layout(nbox) says, also for the plain layout.
-  void set_pruning(bool on) { slab_ = on && gamma_mx_ >= 0 && 4 * (2 * gamma_mx_ + 1) <= 3 * fft_.n1(); }
+  void set_pruning(bool on) {
+    slab_ = on && gamma_mx_ >= 0 && 4 * (2 * gamma_mx_ + 1) <= 3 * fft_.n1();
+    kslab_ = on && gamma_mx_ < 0 && 4 * (2 * k_mx_ + 1) <= 3 * fft_.n1();
+  }
   bool pruned() const { return slab_; }
   BoxLayout layout(int nbox) const {
     return {n_, static_cast<i64>(fft_.n2()) * fft_.n3(), nbox, slab_};
@@ -96,6 +99,19 @@ class WaveFft {
     return slab_ && fused_ok_ && (fused_mode_ >= 2 || (fused_mode_ == 1 && sizeof(R) == sizeof(float)));
   }
   int gamma_mx() const { return gamma_mx_; }
+  // Complex wavefunctions (any k-points): the fused transforms are the only pruned path. to_slabs lays a
+  // chunk out [x][box][ny nz], one box per wavefunction or two (psi, T psi) with pair, scatters the
+  // coefficients and runs the y-z transforms of the occupied slabs |m_x| <= slab_mx(); from_slabs runs
+  // them back. The transforms along x are the caller's (fused_x_local, fused_x_pair).
+  template <class R>
+  bool fused_k() const {
+    return kslab_ && fused_ok_ && (fused_mode_ >= 2 || (fused_mode_ == 1 && sizeof(R) == sizeof(float)));
+  }
+  int slab_mx() const { return k_mx_; }
+  template <class R>
+  void to_slabs(const Cplx<R>* x, i64 w0, int nb, int nband, bool pair);
+  template <class R>
+  void from_slabs(int nbox);
   // forward transform of the nbox boxes filled by to_real_gamma (and multiplied on the grid)
   template <class R>
   void to_recip_gamma(int nbox, bool yz_only = false);
@@ -116,6 +132,8 @@ class WaveFft {
   i64 n_;
   int gamma_mx_ = -1;  // gamma_half: the largest |m_x| of the wavefunction sphere
   bool slab_ = false;
+  int k_mx_ = 0;        // complex wavefunctions: the largest |m_x| over the spheres of all k-points
+  bool kslab_ = false;  // ... and whether their grids are pruned (fused transforms only)
   bool fused_ok_ = false;  // a generated kernel exists for the grid's x length
   int fused_mode_ = 2;
   c64* box_;
