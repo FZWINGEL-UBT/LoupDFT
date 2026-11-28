@@ -212,6 +212,122 @@ void ortho_block(Device& dev, Cplx<R>*& v, Cplx<R>*& hv, int nks, int m, int npw
   }
 }
 
+// The coefficient map U[nks][d][d] with (V U)^H (V U) = 1 for the search vectors V = [W, P] (d = na or
+// 2 na columns), from the Cholesky factor of their Gram matrix scaled to a unit diagonal (P shrinks towards
+// convergence: the scaling keeps it in the problem). False, and nothing is set, when the scaled matrix has
+// no factor or one with a diagonal entry below 0.07: the caller then makes the tall blocks orthonormal.
+template <class R>
+bool search_metric(Device& dev, bool real, int nks, int na, int npw, bool have_p, const Cplx<R>* w, const Cplx<R>* p,
+                   Cplx<R>* u, double* alive) {
+  using C = Cplx<R>;
+  ScopedTimer timer(dev, "search metric (Gram, small Cholesky)");
+  ArenaScope scope(dev.arena());
+  Arena& ar = dev.arena();
+  const int d = have_p ? 2 * na : na;
+  const i64 s = static_cast<i64>(d) * d, sa = static_cast<i64>(na) * npw, len = s * nks;
+  C* sg = ar.alloc<C>(len);
+  c64* g = ar.alloc<c64>(len);
+  c64* inv = ar.alloc<c64>(len);
+  double* scale = ar.alloc<double>(static_cast<i64>(nks) * d);
+  const C one{1, 0}, zero{0, 0};
+  const C* v[2] = {w, p};
+  for (int i = 0; i < d / na; ++i)
+    for (int j = i; j < d / na; ++j)
+      wave_gemm(dev, real, 'C', 'N', na, na, npw, one, v[i], npw, sa, v[j], npw, sa, zero,
+                sg + i * na + static_cast<i64>(j) * na * d, d, s, nks);
+  parallel_for(dev, static_cast<i64>(nks) * d, [=] __device__(i64 i) {
+    const double x = sg[(i / d) * s + (i % d) * static_cast<i64>(d + 1)].re;
+    scale[i] = x > 1e-50 ? 1.0 / sqrt(x) : 0.0;
+  });
+  parallel_for(dev, len, [=] __device__(i64 i) {
+    const i64 k = i / s;
+    const int r = static_cast<int>(i % d), c = static_cast<int>((i % s) / d);
+    C a = sg[i];
+    if (c < r) {  // the lower triangle from the upper one
+      const C t = sg[k * s + static_cast<i64>(r) * d + c];
+      a = C{t.re, -t.im};
+    }
+    const double f = scale[k * d + r] * scale[k * d + c];
+    g[i] = c64{a.re * f, a.im * f};
+  });
+  if (cholesky_inverse(dev, g, d, nks, real, inv) != 0) return false;
+  double* dmin = ar.alloc<double>(nks);
+  parallel_for(dev, nks, [=] __device__(i64 k) {
+    double mn = 1.0;
+    for (int j = 0; j < d; ++j) mn = fmin(mn, g[k * s + j * static_cast<i64>(d + 1)].re);
+    dmin[k] = mn;
+  });
+  std::vector<double> host(nks);
+  dev.download(host.data(), dmin, sizeof(double) * nks);
+  for (double x : host)
+    if (!(x >= 0.07)) return false;
+  parallel_for(dev, len, [=] __device__(i64 i) {
+    const double f = scale[(i / s) * d + i % d];
+    const c64 a = inv[i];
+    u[i] = C{static_cast<R>(a.re * f), static_cast<R>(a.im * f)};
+  });
+  parallel_for(dev, static_cast<i64>(d) * nks, [=] __device__(i64 i) { alive[i] = 1.0; });
+  dev.sync();  // scale and inv are scratch
+  return true;
+}
+
+// The Rayleigh-Ritz matrix a[nks][m][m] (m = nb + d, upper triangle) of [X, V] for the orthonormal V U:
+// the cross block X^H H V becomes (X^H H V) U and the search block U^H (V^H H V) U; the corner of X stays.
+template <class R>
+void whiten_ritz(Device& dev, bool real, int nks, int nb, int d, Cplx<R>* a, const Cplx<R>* u) {
+  using C = Cplx<R>;
+  ArenaScope scope(dev.arena());
+  Arena& ar = dev.arena();
+  const int m = nb + d;
+  const i64 s = static_cast<i64>(d) * d, sc = static_cast<i64>(nb) * d, sm = static_cast<i64>(m) * m;
+  C* k = ar.alloc<C>(s * nks);
+  C* tmp = ar.alloc<C>(s * nks);
+  C* cross = ar.alloc<C>(sc * nks);
+  C* out = ar.alloc<C>(sc * nks);
+  const C one{1, 0}, zero{0, 0};
+  parallel_for(dev, s * nks, [=] __device__(i64 i) {
+    const int c = static_cast<int>((i % s) / d), r = static_cast<int>(i % d);
+    const i64 b = (i / s) * sm;
+    if (c >= r) {
+      k[i] = a[b + static_cast<i64>(nb + c) * m + nb + r];
+    } else {
+      const C t = a[b + static_cast<i64>(nb + r) * m + nb + c];
+      k[i] = C{t.re, -t.im};
+    }
+  });
+  parallel_for(dev, sc * nks, [=] __device__(i64 i) {
+    cross[i] = a[(i / sc) * sm + (nb + (i % sc) / nb) * static_cast<i64>(m) + i % nb];
+  });
+  wave_gemm(dev, real, 'N', 'N', nb, d, d, one, cross, nb, sc, u, d, s, zero, out, nb, sc, nks);
+  wave_gemm(dev, real, 'N', 'N', d, d, d, one, k, d, s, u, d, s, zero, tmp, d, s, nks);
+  wave_gemm(dev, real, 'C', 'N', d, d, d, one, u, d, s, tmp, d, s, zero, k, d, s, nks);
+  parallel_for(dev, s * nks, [=] __device__(i64 i) {
+    const int c = static_cast<int>((i % s) / d), r = static_cast<int>(i % d);
+    if (r <= c) a[(i / s) * sm + static_cast<i64>(nb + c) * m + nb + r] = k[i];
+  });
+  parallel_for(dev, sc * nks, [=] __device__(i64 i) {
+    a[(i / sc) * sm + (nb + (i % sc) / nb) * static_cast<i64>(m) + i % nb] = out[i];
+  });
+  dev.sync();  // the small blocks are scratch
+}
+
+// The search rows coef[d][nb] (leading dimension ldc) of the Ritz vectors of the whitened problem back to
+// coefficients of V: coef <- U coef.
+template <class R>
+void unwhiten_coefficients(Device& dev, bool real, int nks, int nb, int d, Cplx<R>* coef, int ldc, i64 stride,
+                           const Cplx<R>* u) {
+  using C = Cplx<R>;
+  ArenaScope scope(dev.arena());
+  const i64 s = static_cast<i64>(d) * d, sc = static_cast<i64>(nb) * d;
+  C* tmp = dev.arena().alloc<C>(sc * nks);
+  const C one{1, 0}, zero{0, 0};
+  wave_gemm(dev, real, 'N', 'N', d, nb, d, one, u, d, s, coef, ldc, stride, zero, tmp, d, sc, nks);
+  parallel_for(dev, sc * nks, [=] __device__(i64 i) {
+    coef[(i / sc) * stride + ((i % sc) / d) * static_cast<i64>(ldc) + i % d] = tmp[i];
+  });
+  dev.sync();  // tmp is scratch
+}
+
 }  // namespace
 
 template <class R>
@@ -428,8 +544,19 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
       wave_gemm(dev_, real, 'N', 'N', npw, na, nb, minus, hx_, npw, sx, cc, nb, sga, one, hp_, npw, sa, nks);
       if (ov) wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, minus, sx_, npw, sx, cc, nb, sg, one, sp_, npw, sx, nks);
     }
-    orthonormalize_search_blocks(dev_, w_, hw_, p_, hp_, nks, na, npw, have_p, t1_, d_alive, d_alive + nsearch, real,
-                                 ov ? sw_ : nullptr, ov ? sp_ : nullptr);
+    // The search vectors: orthonormal in the small problem (set_search_metric), or as tall blocks
+    ArenaScope metric_scope(dev_.arena());
+    const bool metric = search_metric_ != 0 && !ov && std::is_same_v<R, float>;
+    const int ntrial = have_p ? 2 * na : na;
+    C* wu = nullptr;
+    bool white = false;
+    if (metric) {
+      wu = ar.alloc<C>(static_cast<i64>(nks) * ntrial * ntrial);
+      white = search_metric(dev_, real, nks, na, npw, have_p, w_, p_, wu, d_alive);
+    }
+    if (!white)
+      orthonormalize_search_blocks(dev_, w_, hw_, p_, hp_, nks, na, npw, have_p, t1_, d_alive, d_alive + nsearch, real,
+                                   ov ? sw_ : nullptr, ov ? sp_ : nullptr);
 
     // Rayleigh-Ritz in span[X, W, P]: X with all bands, W and P with the searched ones
     const int nblk = have_p ? 3 : 2;
@@ -444,10 +571,21 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
       const int wd[3] = {nb, na, na}, off[3] = {0, nb, nb + na};
       const i64 st[3] = {sx, sa, sa};
       dev_.zero(hs, static_cast<std::size_t>(nks) * sm * sizeof(C));
+      // At a fixed Hamiltonian X^H H X is the diagonal of the Ritz values X came with, and X^H H P vanishes
+      // for the conjugate directions as projected against X (before any mixing with W): not multiplied out.
+      const bool known = metric && search_metric_ >= 2;
       for (int a = 0; a < nblk; ++a)
-        for (int b = a; b < nblk; ++b)
+        for (int b = a; b < nblk; ++b) {
+          if (known && a == 0 && b == 0) {
+            parallel_for(dev_, nvec, [=] __device__(i64 i) {
+              hs[(i / nb) * sm + (i % nb) * static_cast<i64>(m + 1)] = C{static_cast<R>(eps[i]), 0};
+            });
+            continue;
+          }
+          if (known && white && a == 0 && b == 2) continue;
           wave_gemm(dev_, real, 'C', 'N', wd[a], wd[b], npw, one, v[a], npw, st[a], hv[b], npw, st[b], zero,
                        hs + static_cast<i64>(off[b]) * m + off[a], m, sm, nks);
+        }
       // a column the orthonormalisation removed is zero: keep its (decoupled) Ritz value out of the way
       parallel_for(dev_, static_cast<i64>(nks) * (m - nb), [=] __device__(i64 i) {
         const i64 ks = i / (m - nb);
@@ -457,7 +595,9 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
           hs[d] = C{static_cast<R>(kDeadColumnEnergy), 0};
         }
       });
+      if (white) whiten_ritz(dev_, real, nks, nb, ntrial, hs, wu);
       small_eig(hs, m, d_w);
+      if (white) unwhiten_coefficients(dev_, real, nks, nb, ntrial, hs + nb, m, sm, wu);
       // new X and H X from all blocks; new P and H P from W and P only
       for (int a = 0; a < nblk; ++a) {
         const C beta = a == 0 ? zero : one;

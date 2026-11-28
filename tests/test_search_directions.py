@@ -126,3 +126,26 @@ def test_large_blocks_factored_one_matrix_at_a_time_give_the_batched_result(case
     assert abs(r["energy"] - r0["energy"]) < 5e-9
     assert np.abs(f["forces"] - f0["forces"]).max() < 5e-7 and np.abs(f["stress"] - f0["stress"]).max() < 5e-8
     assert abs(r["iterations"] - r0["iterations"]) <= 3
+
+
+@pytest.mark.parametrize("name", sorted(cases()))
+def test_search_vectors_orthonormal_in_the_small_problem_give_the_same_result(name):
+    # search_metric (the single-precision solver): 0 the search blocks are made orthonormal as tall blocks,
+    # 1 in the Rayleigh-Ritz matrix through the Cholesky factor of their scaled Gram matrix, 2 (default) also
+    # with the blocks X^H H X and X^H H P taken from what they are at a fixed Hamiltonian.
+    st, kw = cases()[name]
+    out = {}
+    for mode in (0, 1, 2):
+        kw_s = dict(kw)
+        scf = {k: kw_s.pop(k) for k in list(kw_s) if k in ("smearing_width", "start_mag:0")}
+        with System(search_metric=mode, **kw_s, **st) as s:
+            r = s.scf(**TIGHT, **scf)
+            assert r["converged"]
+            out[mode] = (r, s.forces_and_stress())
+    r0, f0 = out[0]
+    for mode in (1, 2):
+        r, f = out[mode]
+        assert abs(r["energy"] - r0["energy"]) < 5e-9, (mode, r["energy"] - r0["energy"])
+        assert np.abs(f["forces"] - f0["forces"]).max() < 5e-7
+        assert np.abs(f["stress"] - f0["stress"]).max() < 5e-8
+        assert r["iterations"] <= r0["iterations"] + 4, (mode, r["iterations"], r0["iterations"])

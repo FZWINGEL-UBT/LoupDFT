@@ -21,7 +21,7 @@ bool build_time_key(const std::string& key) {
                                       "chefsi_degree", "symmetry_all_translations", "gemm_emulation",
                                       "gemm_mantissa_bits", "gemm_emulation_work", "xc", "eigensolver", "precision",
                                       "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid",
-                                      "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache"};
+                                      "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache", "search_metric"};
   for (const char* n : names)
     if (key == n) return true;
   return key.rfind("hubbard_u:", 0) == 0 || key.rfind("hubbard_shell:", 0) == 0;
@@ -111,6 +111,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "symmetry_all_translations") symmetry_all_translations = v != 0;
   else if (key == "gemm_emulation") params.gemm_emulation = v;
   else if (key == "sym_orbits") params.sym_orbits = v;
+  else if (key == "search_metric") params.search_metric = v;
   else if (key == "chol_single") set_cholesky_single(v != 0);  // process-wide (for comparisons)
   else if (key == "table_cache") params.table_cache = v;
   else if (key == "rho_real_fft") params.rho_real_fft = v;
@@ -456,6 +457,7 @@ void System::commit() {
   else if (params.eigensolver == "chefsi") davidson = std::make_unique<Chefsi>(*dev, *ham, nbands, params.chefsi_degree);
   else LDFT_FAIL("unknown eigensolver '" << params.eigensolver << "'");
   if (solver32) solver32->set_fp32_ritz(params.fp32_ritz != 0);
+  if (solver32) solver32->set_search_metric(params.search_metric);
   symmetrizer = std::make_unique<DensitySymmetrizer>(*dev, *basis, symmetry, params.sym_orbits != 0);
   scf_driver = std::make_unique<ScfDriver>(*dev, *grid, *ions, *potential, *ham_scf,
                                            gamma_real ? *density_g : *density, *davidson, *atoms, *tables,

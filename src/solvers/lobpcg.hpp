@@ -86,6 +86,17 @@ class Lobpcg : public EigensolverT<R> {
   // Single-precision solver with real wavefunctions: solve the Rayleigh-Ritz problems in single precision
   // (default) or in double precision.
   void set_fp32_ritz(bool on) { fp32_ritz_ = on; }
+  // The search vectors V = [W, P] of an iteration (single precision, no overlap matrix): 0 made orthonormal
+  // as tall blocks (two Cholesky QR passes on W and on P, each rotating the block and its H image);
+  // 1 left as they are and made orthonormal in the small problem: with their Gram matrix G = V^H V scaled
+  // to a unit diagonal and U from its Cholesky factor, U^H G U = 1, the blocks X^H H V and V^H H V of the
+  // Rayleigh-Ritz matrix become (X^H H V) U and U^H (V^H H V) U, and the search coefficients it returns
+  // are multiplied by U: three tall products for the Gram matrix instead of twelve and no rotated block
+  // (the tall orthonormalisation remains the fallback when the scaled Gram matrix has no good factor);
+  // 2 also takes the blocks known at a fixed Hamiltonian from what they are: X^H H X is the diagonal of
+  // the Ritz values, and X^H H P vanishes for the projected conjugate directions (eighth external review,
+  // 28 Nov 2026: 3 to 6% of an SCF on 64-atom cells at the same applications of H).
+  void set_search_metric(int mode) { search_metric_ = mode; }
 
  private:
   Device& dev_;
@@ -98,6 +109,7 @@ class Lobpcg : public EigensolverT<R> {
   double* d_eps_;
   std::vector<double> eps_;
   bool fp32_ritz_ = true;
+  int search_metric_ = 2;
 };
 
 }  // namespace ldft
