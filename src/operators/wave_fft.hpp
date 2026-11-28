@@ -87,7 +87,7 @@ class WaveFft {
     return {n_, static_cast<i64>(fft_.n2()) * fft_.n3(), nbox, slab_};
   }
   // The transforms along x of a pruned chunk in registers, fused with the local product (fused_x_local):
-  // mode 0 never, 1 in single precision (the default), 2 in both precisions. Needs pruning and a line
+  // mode 0 never, 1 in single precision, 2 in both precisions (the default). Needs pruning and a line
   // length with a generated kernel. The caller then asks to_real_gamma / to_recip_gamma for the y-z part
   // alone (yz_only) and transforms along x itself.
   void set_fused(int mode) { fused_mode_ = mode; }
@@ -117,7 +117,7 @@ class WaveFft {
   int gamma_mx_ = -1;  // gamma_half: the largest |m_x| of the wavefunction sphere
   bool slab_ = false;
   bool fused_ok_ = false;  // a generated kernel exists for the grid's x length
-  int fused_mode_ = 1;
+  int fused_mode_ = 2;
   c64* box_;
 };
 

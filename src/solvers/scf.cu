@@ -48,6 +48,8 @@ ScfDriver::ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePot
     vtau_ = ar.alloc_zero<double>(nspin_ * n);
   }
   for (int h = 0; h < kHistory; ++h) drho_hist_[h] = ar.alloc_zero<double>(nspin_ * n);
+  if (tau_out_)
+    for (int h = 0; h < kHistory; ++h) tau_hist_[h] = ar.alloc_zero<double>(nspin_ * n);
 }
 
 void ScfDriver::atomic_superposition(double* r) {
@@ -61,12 +63,14 @@ void ScfDriver::atomic_superposition(double* r) {
 
 void ScfDriver::before_move() {
   if (!have_state_) return;  // rho_out_ is not the converged density of the current positions
-  double* oldest = drho_hist_[kHistory - 1];
+  double *oldest = drho_hist_[kHistory - 1], *oldest_tau = tau_hist_[kHistory - 1];
   for (int h = kHistory - 1; h > 0; --h) {
     drho_hist_[h] = drho_hist_[h - 1];
+    tau_hist_[h] = tau_hist_[h - 1];
     frac_hist_[h] = frac_hist_[h - 1];
   }
   drho_hist_[0] = oldest;
+  tau_hist_[0] = oldest_tau;
   frac_hist_[0] = atoms_.frac();
   nhist_ = std::min(nhist_ + 1, kHistory);
   const i64 n = grid_.nfft();
@@ -78,6 +82,7 @@ void ScfDriver::before_move() {
   const double* rho = rho_out_;
   const double share = 1.0 / nspin;
   parallel_for(dev_, nspin * n, [=] __device__(i64 i) { d[i] = rho[i] - share * r[i % n]; });
+  if (tau_out_) dev_.copy(tau_hist_[0], tau_out_, static_cast<std::size_t>(nspin) * n * sizeof(double));
   dev_.sync();
   have_state_ = false;
 }
@@ -137,6 +142,16 @@ void ScfDriver::after_move(int history) {
   parallel_for(dev_, nspin * n, [=] __device__(i64 i) {
     rho[i] = share * r[i % n] + d0[i] + a * (d0[i] - d1[i]) + b * (d1[i] - d2[i]);
   });
+  if (tau_out_) {
+    // the kinetic energy density follows the same fit of the steps (to first order in them; it has no
+    // atomic reference to carry along), kept non-negative
+    double* tau = tau_out_;
+    const double *t0 = tau_hist_[0], *t1 = tau_hist_[1], *t2 = tau_hist_[2];
+    parallel_for(dev_, nspin * n, [=] __device__(i64 i) {
+      const double t = t0[i] + a * (t0[i] - t1[i]) + b * (t1[i] - t2[i]);
+      tau[i] = t > 0.0 ? t : 0.0;
+    });
+  }
   dev_.sync();
   moved_ = true;
 }
@@ -295,14 +310,17 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   std::vector<double> weights(static_cast<std::size_t>(nks) * nb);
   const i64 napply0 = ham_.napply();
 
+  bool repeat = false;  // this step repeats the last one at the same potential (eig_noise_ratio)
   for (int it = 1; it <= opt.max_iter; ++it) {
-    potential_.compute(rho_in, veff, have_tau ? tau_in : nullptr, vtau);
-    ham_.set_potential(veff, vtau);
-    if (hubbard_) hubbard_->set_potential(ns_in);
-    if (aug_) {
-      // D_ij = D0_ij + int V_eff Q_ij with the input potential
-      aug_->screened_d(veff, dmat_);
-      nonlocal_->set_dmat(dmat_);
+    if (!repeat) {
+      potential_.compute(rho_in, veff, have_tau ? tau_in : nullptr, vtau);
+      ham_.set_potential(veff, vtau);
+      if (hubbard_) hubbard_->set_potential(ns_in);
+      if (aug_) {
+        // D_ij = D0_ij + int V_eff Q_ij with the input potential
+        aug_->screened_d(veff, dmat_);
+        nonlocal_->set_dmat(dmat_);
+      }
     }
 
     EigenOptions dopt;
@@ -427,6 +445,23 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       break;
     }
     e_prev = res.energy;
+
+    // the density error is the eigenvectors': solve further at this potential before anything is mixed
+    // (in single precision also a density error within reach of that precision's residual floor: 1.0e-5
+    // after a restart of a silicon cell, where the same step in double precision gives the true 8e-6 and
+    // the mixed noise cost six steps)
+    repeat = opt.eig_noise_ratio > 0.0 && it < opt.max_iter && dres.max_residual > opt.eig_tol_floor &&
+             (dres.max_residual > opt.eig_noise_ratio * rho_err || (single && rho_err < 1.5 * opt.fp32_eig_floor));
+    if (repeat) {
+      ++res.repeated_steps;
+      if (single && opt.eig_tol_factor * rho_err < opt.fp32_eig_floor) {
+        // single precision cannot follow to that tolerance
+        promote_();
+        single = false;
+        waves_single_ = false;
+      }
+      continue;
+    }
 
     to_components(rho_in, x_in);
     if (!symmetrize) to_components(rho_out, x_out);

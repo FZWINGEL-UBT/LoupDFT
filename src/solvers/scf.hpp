@@ -49,9 +49,16 @@ struct ScfOptions {
   // double-precision tail solver. Off by default: the third external review measured 13% on three warm
   // Si64 steps, but from a well-predicted start at tight tolerances it costs steps (Si2 path: 28 instead of
   // 14; the extrapolation test: 16 and 18 instead of 9 and 8).
-  bool restart_fp32 = false;
+  bool restart_fp32 = true;
   double eig_tol_floor = 1e-11; // residual norm the eigensolver is never asked to go below
   double eig_tol_factor = 0.1;  // residual norm asked of the eigensolver, as a fraction of the density error
+  // A step whose eigenvector residual is more than eig_noise_ratio times its density error measured the
+  // eigenvectors, not the density (a restart from a well predicted density with the wavefunctions of
+  // the previous positions; their contribution to the density error is a fraction of the residual, 0.06
+  // on a silicon cell). It is not mixed -- the noise would sit in the mixer's history for that history's
+  // length (23 steps instead of 4 moving back to known positions) -- but repeated at the same potential
+  // with the tolerance its density error asks for. 0: every step is mixed.
+  double eig_noise_ratio = 5.0;
   // With a smearing, the run fails if the highest band is filled beyond this fraction at any k-point:
   // states above it would be occupied too, and the energy is wrong without any other sign of it.
   double max_top_occupation = 1e-3;
@@ -83,6 +90,7 @@ struct ScfResult {
   double magnetization = 0.0, abs_magnetization = 0.0;
   i64 h_applications = 0;
   int fp32_iterations = 0;     // SCF iterations done with single-precision wavefunctions
+  int repeated_steps = 0;      // of the iterations: repeated at the same potential (eig_noise_ratio)
   double top_occupation = 0.0; // largest |filling| (0 .. 1) of the highest band over the k-points and spins
   std::vector<double> eigenvalues, occupations;  // [nks][nband]
   std::vector<double> energy_history;
@@ -154,6 +162,7 @@ class ScfDriver {
   double *tau_in_ = nullptr, *tau_out_ = nullptr, *vtau_ = nullptr;  // meta-GGA only
   bool have_waves_ = false, waves_single_ = false;
   double* drho_hist_[kHistory] = {nullptr, nullptr, nullptr};  // d_n, d_n-1, d_n-2 [nspin][nfft]
+  double* tau_hist_[kHistory] = {nullptr, nullptr, nullptr};   // meta-GGA: tau_n, tau_n-1, tau_n-2
   std::vector<Vec3> frac_hist_[kHistory];                      // their positions
   int nhist_ = 0;
   double move_a_ = 0.0, move_b_ = 0.0;

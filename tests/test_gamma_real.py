@@ -108,11 +108,13 @@ def test_the_fused_x_transform_equals_the_library_one(n1):
         assert np.all(got[:, :, -1] == 0)  # the padding stays empty
 
 
-def test_the_fused_transform_is_the_default_in_single_precision_only():
+def test_the_fused_transform_is_the_default_where_the_transforms_are_pruned():
     st = util.triclinic_sio()
     d = default_fft(7.0, st)
     dims = dict(fft1=max(36, d[0]), fft2=d[1], fft3=d[2])
     with System(ecut=7.0, nbands=12, **dims, **st) as s:
+        assert s.get_i("fft_fused") == 2
+    with System(ecut=7.0, nbands=12, fft_fused=1, **dims, **st) as s:
         assert s.get_i("fft_fused") == 1
     with System(ecut=7.0, nbands=12, fft_prune=0, **dims, **st) as s:
         assert s.get_i("fft_fused") == 0

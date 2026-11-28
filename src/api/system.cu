@@ -51,6 +51,7 @@ void System::set_d(const std::string& key, double v) {
   else if (key == "mix_aux_weight") params.scf.mixer.aux_weight = v;
   else if (key == "eig_tol_floor") params.scf.eig_tol_floor = v;
   else if (key == "eig_tol_factor") params.scf.eig_tol_factor = v;
+  else if (key == "eig_noise_ratio") params.scf.eig_noise_ratio = v;
   else if (key == "max_top_occupation") params.scf.max_top_occupation = v;
   else if (key == "fp32_until") params.scf.fp32_until = v;
   else if (key.rfind("hubbard_u:", 0) == 0) {
@@ -496,6 +497,7 @@ i64 System::get_i(const std::string& key) const {
   if (key == "scf_iterations") return last_scf.iterations;
   if (key == "h_applications") return last_scf.h_applications;
   if (key == "fp32_iterations") return last_scf.fp32_iterations;
+  if (key == "repeated_steps") return last_scf.repeated_steps;
   if (key == "npw_pad") return basis->npw_pad();
   if (key == "npw_max") return basis->npw_max();
   if (key == "ng") return basis->ng();

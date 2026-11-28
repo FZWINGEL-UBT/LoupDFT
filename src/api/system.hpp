@@ -67,7 +67,9 @@ struct SystemParams {
   int fp32_ritz = 1;
   // real wavefunctions: transforms that skip the x slabs outside the wavefunction sphere (1) or full ones (0)
   int fft_prune = 1;
-  int fft_fused = 1;  // x transforms in registers with the local product: 0 never, 1 single precision, 2 both
+  // x transforms in registers with the local product: 0 never, 1 single precision, 2 both (RTX 4000 Ada,
+  // 64 atoms: 12 to 26% of the SCF time in single precision, another 0.3 to 1.5% in double)
+  int fft_fused = 2;
   ScfOptions scf;
 };
 
