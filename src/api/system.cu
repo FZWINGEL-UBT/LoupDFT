@@ -22,7 +22,8 @@ bool build_time_key(const std::string& key) {
                                       "chefsi_degree", "symmetry_all_translations", "gemm_emulation",
                                       "gemm_mantissa_bits", "gemm_emulation_work", "xc", "eigensolver", "precision",
                                       "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid",
-                                      "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache", "search_metric"};
+                                      "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache", "search_metric",
+                                      "conj_reuse", "tail_metric", "tail_gram"};
   for (const char* n : names)
     if (key == n) return true;
   return key.rfind("hubbard_u:", 0) == 0 || key.rfind("hubbard_shell:", 0) == 0;
@@ -113,6 +114,12 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "gemm_emulation") params.gemm_emulation = v;
   else if (key == "sym_orbits") params.sym_orbits = v;
   else if (key == "search_metric") params.search_metric = v;
+  else if (key == "conj_reuse") params.conj_reuse = v;
+  else if (key == "tail_metric") params.tail_metric = v;
+  else if (key == "tail_gram") {
+    LDFT_REQUIRE(v == 0 || v == 1, "tail_gram is 0 or 1");
+    params.tail_gram = static_cast<int>(v);
+  }
   else if (key == "chol_single") set_cholesky_single(v != 0);  // process-wide (for comparisons)
   else if (key == "host_eig") host_lapack::set_max_order(static_cast<int>(v));  // process-wide
   else if (key == "host_eig_batch") host_lapack::set_max_batch(static_cast<int>(v));  // process-wide
@@ -447,6 +454,8 @@ void System::commit() {
       auto tail = std::make_unique<LobpcgMixed>(*dev, *ham_scf, nbands, *blocks);
       solver32 = std::make_unique<Lobpcg<float>>(*dev, *ham_scf, nbands, *blocks);
       tail->set_tail_eig(params.tail_eig);
+      tail->set_tail_metric(params.tail_metric != 0);
+      tail->set_tail_gram(params.tail_gram);
       LobpcgMixed* s64 = tail.get();
       Lobpcg<float>* s32 = solver32.get();
       promote = [s64, s32] { s64->adopt(s32->psi()); };
@@ -461,6 +470,8 @@ void System::commit() {
   else LDFT_FAIL("unknown eigensolver '" << params.eigensolver << "'");
   if (solver32) solver32->set_fp32_ritz(params.fp32_ritz != 0);
   if (solver32) solver32->set_search_metric(params.search_metric);
+  if (solver32) solver32->set_conj_reuse(params.conj_reuse != 0);
+  if (auto* l = dynamic_cast<Lobpcg<double>*>(davidson.get())) l->set_conj_reuse(params.conj_reuse != 0);
   symmetrizer = std::make_unique<DensitySymmetrizer>(*dev, *basis, symmetry, params.sym_orbits != 0);
   scf_driver = std::make_unique<ScfDriver>(*dev, *grid, *ions, *potential, *ham_scf,
                                            gamma_real ? *density_g : *density, *davidson, *atoms, *tables,

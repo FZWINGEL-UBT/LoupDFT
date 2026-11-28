@@ -28,6 +28,15 @@ namespace ldft {
 int select_search_bands(const EigenOptions& opt, const std::vector<double>& norms, int nks, int nband, int nconv,
                         std::vector<i32>& selected);
 
+// The single-precision search metric for the mixed solver's tail (LobpcgMixed::set_tail_metric): U with
+// (V U)^H (V U) = 1 for V = [W, P] (false: none, make the tall blocks orthonormal); the Ritz matrix a[nks][m][m]
+// (m = nb + d) of [X, V] turned into that of [X, V U] (the X corner stays in double precision); the search
+// rows coef[nks][nb][d] of its eigenvectors back to coefficients of V.
+bool mixed_search_metric(Device& dev, bool real, int nks, int na, int npw, bool have_p, const c32* w, const c32* p,
+                         c32* u, double* alive);
+void mixed_whiten_ritz(Device& dev, bool real, int nks, int nb, int d, c64* a, const c32* u);
+void mixed_unwhiten_coefficients(Device& dev, bool real, int nks, int nb, int d, c32* coef, const c32* u);
+
 // Ten device blocks of nks * nband * npw_pad double-complex elements.
 class WaveBlocks {
  public:
@@ -101,6 +110,8 @@ class Lobpcg : public EigensolverT<R> {
   // the Ritz values, and X^H H P vanishes for the projected conjugate directions (eighth external review,
   // 28 Nov 2026: 3 to 6% of an SCF on 64-atom cells at the same applications of H).
   void set_search_metric(int mode) { search_metric_ = mode; }
+  // The new X as X c_x + P_new instead of a product of every block with its X rows (solve).
+  void set_conj_reuse(bool on) { conj_reuse_ = on; }
 
  private:
   Device& dev_;
@@ -114,6 +125,7 @@ class Lobpcg : public EigensolverT<R> {
   std::vector<double> eps_;
   bool fp32_ritz_ = true;
   int search_metric_ = 2;
+  bool conj_reuse_ = true;
 };
 
 }  // namespace ldft

@@ -77,6 +77,12 @@ struct SystemParams {
   // the mixed tail's projected eigenproblem (LobpcgMixed::set_tail_eig): only its lowest pairs, 1 to 1.6% of
   // an SCF with real wavefunctions (0: the batched routine for all pairs)
   int tail_eig = 2;
+  // the new X of a LOBPCG iteration as X c_x + P_new (Lobpcg::set_conj_reuse; 0: every block's product)
+  int conj_reuse = 1;
+  // the mixed tail: search vectors orthonormal in the small problem (LobpcgMixed::set_tail_metric), and the
+  // new block normalised from its own Gram matrix (1) or from X^H T and T^H T (0) (set_tail_gram)
+  int tail_metric = 1;
+  int tail_gram = 1;
   // real wavefunctions: transforms that skip the x slabs outside the wavefunction sphere (1) or full ones (0)
   int fft_prune = 1;
   // x transforms in registers with the local product: 0 never, 1 single precision, 2 both (RTX 4000 Ada,

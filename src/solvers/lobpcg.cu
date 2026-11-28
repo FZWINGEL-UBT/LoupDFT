@@ -308,6 +308,29 @@ void unwhiten_coefficients(Device& dev, bool real, int nks, int nb, int d, Cplx<
 
 }  // namespace
 
+bool mixed_search_metric(Device& dev, bool real, int nks, int na, int npw, bool have_p, const c32* w, const c32* p,
+                         c32* u, double* alive) {
+  return search_metric(dev, real, nks, na, npw, have_p, w, p, u, alive);
+}
+
+void mixed_whiten_ritz(Device& dev, bool real, int nks, int nb, int d, c64* a, const c32* u) {
+  ArenaScope scope(dev.arena());
+  const int m = nb + d;
+  const i64 sm = static_cast<i64>(m) * m, n = sm * nks;
+  c32* s = dev.arena().alloc<c32>(n);
+  convert_complex(dev, a, s, n);
+  whiten_ritz(dev, real, nks, nb, d, s, u);
+  // the search rows and columns came from single-precision products; the corner of X stays as it was
+  parallel_for(dev, n, [=] __device__(i64 i) {
+    if ((i % sm) / m >= nb) a[i] = c64{s[i].re, s[i].im};
+  });
+  dev.sync();  // s is scratch
+}
+
+void mixed_unwhiten_coefficients(Device& dev, bool real, int nks, int nb, int d, c32* coef, const c32* u) {
+  unwhiten_coefficients(dev, real, nks, nb, d, coef, d, static_cast<i64>(d) * nb, u);
+}
+
 template <class R>
 void orthonormalize_search_blocks(Device& dev, Cplx<R>*& w, Cplx<R>*& hw, Cplx<R>*& p, Cplx<R>*& hp, int nks, int nband,
                                   int npw, bool with_p, Cplx<R>*& scratch, double* alive_w, double* alive_p,
@@ -576,12 +599,17 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
       if (white) whiten_ritz(dev_, real, nks, nb, ntrial, hs, wu);
       small_eig(hs, m, d_w);
       if (white) unwhiten_coefficients(dev_, real, nks, nb, ntrial, hs + nb, m, sm, wu);
-      // new X and H X from all blocks; new P and H P from W and P only
+      // new X and H X from all blocks; new P and H P from W and P only. With conj_reuse_ the new X is
+      // X c_x + P_new (P_new = W c_w + P c_p is formed anyway): the products of W and P with the X rows are
+      // not done twice (astra's Si216 review, 29 Nov 2026).
+      const bool reuse = conj_reuse_;
       for (int a = 0; a < nblk; ++a) {
         const C beta = a == 0 ? zero : one;
-        wave_gemm(dev_, real, 'N', 'N', npw, nb, wd[a], one, v[a], npw, st[a], hs + off[a], m, sm, beta, t1_, npw, sx, nks);
-        wave_gemm(dev_, real, 'N', 'N', npw, nb, wd[a], one, hv[a], npw, st[a], hs + off[a], m, sm, beta, t2_, npw, sx, nks);
-        if (ov) wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sv[a], npw, sx, hs + a * nb, m, sm, beta, t5_, npw, sx, nks);
+        if (a == 0 || !reuse) {
+          wave_gemm(dev_, real, 'N', 'N', npw, nb, wd[a], one, v[a], npw, st[a], hs + off[a], m, sm, beta, t1_, npw, sx, nks);
+          wave_gemm(dev_, real, 'N', 'N', npw, nb, wd[a], one, hv[a], npw, st[a], hs + off[a], m, sm, beta, t2_, npw, sx, nks);
+          if (ov) wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sv[a], npw, sx, hs + a * nb, m, sm, beta, t5_, npw, sx, nks);
+        }
         if (a >= 1) {
           const C beta_p = a == 1 ? zero : one;
           wave_gemm(dev_, real, 'N', 'N', npw, nb, wd[a], one, v[a], npw, st[a], hs + off[a], m, sm, beta_p, t3_, npw, sx, nks);
@@ -590,6 +618,15 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
             wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sv[a], npw, sx, hs + a * nb, m, sm, beta_p, t6_, npw, sx,
                       nks);
         }
+      }
+      if (reuse) {
+        C *x1 = t1_, *x2 = t2_, *x5 = t5_;
+        const C *p1 = t3_, *p2 = t4_, *p5 = t6_;
+        parallel_for(dev_, nks * sx, [=] __device__(i64 i) {
+          x1[i] = x1[i] + p1[i];
+          x2[i] = x2[i] + p2[i];
+          if (ov) x5[i] = x5[i] + p5[i];
+        });
       }
       parallel_for(dev_, nvec, [=] __device__(i64 vv) { eps[vv] = d_w[(vv / nb) * m + vv % nb]; });
     }

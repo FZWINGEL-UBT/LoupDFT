@@ -16,6 +16,7 @@ from ._lib import check, lib, ptr
 BUILD_KEYS = ("ecut", "ecut_rho", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin", "chefsi_degree",
               "symmetry_all_translations", "gemm_emulation", "gemm_mantissa_bits", "gemm_emulation_work", "xc", "eigensolver", "precision",
               "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid", "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache", "search_metric",
+              "conj_reuse", "tail_metric", "tail_gram",
               "profile", "smearing")
 BUILD_PREFIXES = ("hubbard_u:", "hubbard_shell:")
 

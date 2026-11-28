@@ -56,9 +56,16 @@ class LobpcgMixed : public EigensolverT<double> {
   // single-matrix divide and conquer, 2 only its lowest pairs, which are all the step uses (real
   // wavefunctions only; see heev_lowest).
   void set_tail_eig(int method) { tail_eig_ = method; }
+  // The search vectors of an iteration orthonormal in the small problem (the single-precision solver's
+  // search metric) instead of as tall blocks; the tall blocks remain the fallback.
+  void set_tail_metric(bool on) { tail_metric_ = on; }
+  // The new block's normalisation: 0 from its Gram matrix assembled from X^H T and T^H T (two tall
+  // double-precision products), 1 from the Gram matrix of the new vectors themselves (one; direct_update).
+  void set_tail_gram(int mode) { tail_gram_ = mode; }
 
  private:
   void assign(int xblock);
+  void direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* inverse, c32* correction);
 
   Device& dev_;
   Hamiltonian& ham_;
@@ -71,6 +78,8 @@ class LobpcgMixed : public EigensolverT<double> {
   bool need_ortho_ = true;
   int refreshes_ = 0;
   int tail_eig_ = 2;
+  bool tail_metric_ = true;
+  int tail_gram_ = 1;
   double* v_prev_ = nullptr;   // the local field H X was last made consistent with [nspin][nfft]
   double* vtau_prev_ = nullptr;  // and the v_tau, when there was one (prev_tau_)
   bool prev_tau_ = false;
