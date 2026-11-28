@@ -121,3 +121,26 @@ def test_forces_and_stress_match_quantum_espresso(name):
     mine = fs["forces"] - fs["forces"].mean(0)
     assert np.abs(mine - ref["forces"]).max() < 1e-6, np.abs(mine - ref["forces"]).max()
     assert np.abs(fs["stress"] - ref["stress"]).max() < 1e-6, np.abs(fs["stress"] - ref["stress"]).max()
+
+
+@pytest.mark.parametrize("name", ["lif_k_core", "sio_gamma_r2scan", "lif_hubbard"])
+def test_one_request_for_forces_and_stress_equals_two(name):
+    # asked for together, the two share the density-sphere fields and the bands' adjoint of each projector set
+    lif = util.lif(displace=0.03)
+    cases = {
+        "lif_k_core": (lif, dict(ecut=18.0, kmesh=(2, 2, 2), symmetry=False, xc="pbe", nbands=10)),
+        "sio_gamma_r2scan": (util.triclinic_sio(), dict(ecut=12.0, xc="r2scan", nbands=12)),
+        "lif_hubbard": (lif, {"ecut": 18.0, "kmesh": (2, 2, 2), "symmetry": False, "xc": "pbe", "nbands": 10,
+                              "hubbard_u:1": 0.2, "hubbard_shell:1": "2P"}),
+    }
+    st, build = cases[name]
+    with System(**build, **st) as s:
+        assert s.scf(scf_etol=1e-10, scf_rtol=1e-8)["converged"]
+        both = s.forces_and_stress()
+        apart = {**s.forces(), **s.stress()}
+        assert set(both) == set(apart)
+        for key in both:
+            assert np.abs(both[key] - apart[key]).max() < 1e-13, key
+        assert np.abs(both["forces_nonlocal"]).max() > 1e-4 and np.abs(both["stress_nonlocal"]).max() > 1e-5
+        if name == "lif_hubbard":
+            assert np.abs(both["forces_hubbard"]).max() > 1e-6

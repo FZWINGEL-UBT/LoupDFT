@@ -419,16 +419,26 @@ void System::derivatives(bool want_forces, bool want_stress) {
     dev->sync();
     return;
   }
+  // asked for together, forces and stress share the density-sphere fields and the bands' adjoint
+  ArenaScope share_scope(dev->arena());
+  DerivativeShare share_storage;
+  DerivativeShare* share = nullptr;
+  if (want_forces && want_stress) {
+    share_storage = DerivativeShare::allocate(*dev, *grid, gamma_real ? *ham_g : *ham);
+    share = &share_storage;
+  }
   if (gamma_real) {
     // real wavefunctions: forces and stress come directly from the half sphere (their sums over it with the
     // scaled coefficients are the full-sphere sums; a single complete k-point needs no symmetry operations)
     if (want_forces) {
       Forces f(*dev, *grid, *ions, *potential, *ham_g, *atoms, *tables);
-      last_forces = f.compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau());
+      last_forces = f.compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau(),
+                              nullptr, share);
     }
     if (want_stress) {
       Stress s(*dev, *grid, *ions, *potential, *ham_g, *atoms, *tables);
-      last_stress = s.compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau());
+      last_stress = s.compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau(),
+                              share);
     }
     dev->sync();
     return;
@@ -436,8 +446,8 @@ void System::derivatives(bool want_forces, bool want_stress) {
   // sums over the irreducible k-points are completed by the crystal's operations
   if (want_forces) {
     if (!forces) forces = std::make_unique<Forces>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
-    last_forces =
-        forces->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau());
+    last_forces = forces->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(),
+                                  scf_driver->tau(), nullptr, share);
     if (symmetry.nops() > 1)
       for (auto* f : {&last_forces.ewald, &last_forces.local, &last_forces.core, &last_forces.nonlocal,
                       &last_forces.hubbard, &last_forces.total})
@@ -445,8 +455,8 @@ void System::derivatives(bool want_forces, bool want_stress) {
   }
   if (want_stress) {
     if (!stress) stress = std::make_unique<Stress>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
-    last_stress =
-        stress->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau());
+    last_stress = stress->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(),
+                                  scf_driver->tau(), share);
     if (symmetry.nops() > 1)
       for (auto* m : {&last_stress.kinetic, &last_stress.hartree, &last_stress.local, &last_stress.xc,
                       &last_stress.core, &last_stress.nonlocal, &last_stress.hubbard, &last_stress.ewald,

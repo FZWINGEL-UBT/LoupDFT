@@ -13,7 +13,7 @@ Forces::Forces(Device& dev, RhoGrid& grid, const IonicFields& ions, EffectivePot
     : dev_(dev), grid_(grid), ions_(ions), potential_(potential), ham_(ham), atoms_(atoms), tables_(tables) {}
 
 ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, const double* rho, const double* tau,
-                           const UltrasoftForce* us) {
+                           const UltrasoftForce* us, DerivativeShare* share) {
   ScopedTimer timer(dev_, "forces");
   const PwBasis& basis = grid_.basis();
   const i64 n = grid_.nfft();
@@ -29,35 +29,27 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
   out.total.assign(natoms, zero);
 
   // ---- Ewald ----
-  std::vector<double> z(natoms);
-  for (int a = 0; a < natoms; ++a) z[a] = tables_.zval(atoms_.species()[a]);
-  out.ewald = Ewald::compute(basis.lattice(), atoms_.cart(), z).forces;
+  out.ewald = ions_.ewald(atoms_).forces;
 
   ArenaScope scope(dev_.arena());
   Arena& ar = dev_.arena();
 
   // ---- local and core terms: one sum over the density sphere per atom ----
   {
-    double* rtot = ar.alloc<double>(n);
-    parallel_for(dev_, n, [=] __device__(i64 r) { rtot[r] = nspin == 1 ? rho[r] : rho[r] + rho[n + r]; });
-    c64* rho_g = ar.alloc<c64>(ng);
-    grid_.r_to_g(rtot, rho_g);
-    // spin-averaged v_xc on the sphere (only needed with a core charge)
-    c64* vxc_g = ar.alloc_zero<c64>(ng);
-    const bool core = ions_.has_core();
-    if (core) {
-      double* vxc = ar.alloc<double>(nspin * n);
-      potential_.xc().evaluate(rho, ions_.rho_core_r(), vxc, tau);
-      parallel_for(dev_, n, [=] __device__(i64 r) { rtot[r] = nspin == 1 ? vxc[r] : 0.5 * (vxc[r] + vxc[n + r]); });
-      grid_.r_to_g(rtot, vxc_g);
+    c64* rho_g = share ? share->rho_g : ar.alloc<c64>(ng);
+    c64* vxc_g = share ? share->vxc_g : ar.alloc<c64>(ng);  // (only needed with a core charge)
+    if (!share || !share->have_fields) {
+      density_sphere_fields(dev_, grid_, ions_, potential_, rho, tau, rho_g, vxc_g);
+      if (share) share->have_fields = true;
     }
+    const bool core = ions_.has_core();
     const double* gv = basis.d_rho_g();
     const double* g2v = basis.d_rho_g2();
     const double* cart = atoms_.d_cart();
     const i32* spec = atoms_.d_species();
     const SpeciesView* sv = tables_.d_species();
     double* d_f = ar.alloc<double>(static_cast<i64>(natoms) * 6);
-    reduce_rows_k<6>(dev_, natoms, ng, [=] __device__(i64 a, i64 g, double* acc) {
+    reduce_rows_tiled_k<6>(dev_, natoms, ng, [=] __device__(i64 a, i64 g, double* acc) {
       const double g2 = g2v[g];
       if (g2 < 1e-14) return;
       const double q = sqrt(g2);
@@ -101,40 +93,20 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
     const PwBasis& wb = ham_.basis();
     const bool real = wb.gamma_half();
     const int nk = wb.nk(), npw = wb.npw_pad(), nks = ham_.nks();
-    const i64 nvec = static_cast<i64>(nks) * nband;
-    const i64 sx = static_cast<i64>(nband) * npw, sp = static_cast<i64>(nband) * nproj;
     const i64 st = static_cast<i64>(nproj) * npw;
-    c64* p = ar.alloc<c64>(nvec * nproj);
-    c64* dp = ar.alloc<c64>(nvec * nproj);
-    c64* dpt = ar.alloc<c64>(nvec * nproj);
-    c64* y = ar.alloc<c64>(static_cast<i64>(nks) * st);
-    double* d_g = ar.alloc<double>(static_cast<i64>(nproj) * 3);
-    for (int s = 0; s < nspin; ++s)
-      wave_gemm(dev_, real, 'C', 'N', nproj, nband, npw, c64{1.0, 0.0}, nl.d_table(), npw, nl.table_stride(),
-                psi + s * nk * sx, npw, sx, c64{0.0, 0.0}, p + s * nk * sp, nproj, sp, nk);
-    nl.apply_d(p, dp, nvec, nband);
-    if (us && iset == 0 && nl.has_overlap()) {
-      // (D - eps_n q) P: the term of the overlap operator moving with the atoms
-      c64* qp = ar.alloc<c64>(nvec * nproj);
-      nl.apply_q(p, qp, nvec, nband);
-      const double* eps = us->d_eps;
-      parallel_for(dev_, nvec * nproj, [=] __device__(i64 i) { dp[i] = dp[i] - qp[i] * eps[i / nproj]; });
+    // Y = sum_n w f psi_n conj((D P)_n); with an overlap operator (D - eps_n q) P, which the stress does
+    // not share
+    const bool overlap = us && iset == 0 && nl.has_overlap();
+    const bool shared = share && share->y[iset] && !overlap;
+    c64* y = shared ? share->y[iset] : ar.alloc<c64>(static_cast<i64>(nks) * st);
+    if (!shared || !share->have_y[iset]) {
+      projector_adjoint(dev_, ham_, nl, psi, weight, nband, nspin, overlap ? us->d_eps : nullptr, y);
+      if (shared) share->have_y[iset] = true;
     }
-    // dpt[ks] (nband x nproj, column-major): element (b, q) = w f conj((D P)[ks, b][q])
-    parallel_for(dev_, nvec * nproj, [=] __device__(i64 i) {
-      const i64 ks = i / sp;
-      const int q = static_cast<int>((i % sp) / nband), bnd = static_cast<int>((i % sp) % nband);
-      const i64 w = ks * nband + bnd;
-      const c64 v = dp[w * nproj + q];
-      dpt[i] = c64{weight[w] * v.re, -weight[w] * v.im};
-    });
-    // Y[ks] (npw x nproj) = psi[ks] dpt[ks]
-    for (int s = 0; s < nspin; ++s)
-      wave_gemm(dev_, real, 'N', 'N', npw, nproj, nband, c64{1.0, 0.0}, psi + s * nk * sx, npw, sx,
-                dpt + s * nk * sp, nband, sp, c64{0.0, 0.0}, y + s * nk * st, npw, st, nk);
+    double* d_g = ar.alloc<double>(static_cast<i64>(nproj) * 3);
     const c64* table = nl.d_table();
     const double* kpg = wb.d_kpg();
-    reduce_rows_k<3>(dev_, nproj, static_cast<i64>(nks) * npw, [=] __device__(i64 q, i64 col, double* acc) {
+    reduce_rows_tiled_k<3>(dev_, nproj, static_cast<i64>(nks) * npw, [=] __device__(i64 q, i64 col, double* acc) {
       const i64 ks = col / npw;
       const int g = static_cast<int>(col % npw);
       const int ik = static_cast<int>(ks % nk);

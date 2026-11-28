@@ -13,6 +13,7 @@
 #include "core/device.hpp"
 #include "crystal/atom_list.hpp"
 #include "crystal/pw_basis.hpp"
+#include "operators/ewald.hpp"
 #include "operators/rho_grid.hpp"
 #include "operators/species_tables.hpp"
 
@@ -35,6 +36,10 @@ class IonicFields {
   const double* rho_core_r() const { return rho_core_r_; }  // [nfft]
   bool has_core() const { return has_core_; }
 
+  // The Ewald sum of the positions of the last update() (host, O(N^2)): computed on first use and kept
+  // until the atoms move, for the energy of the SCF, the forces and the stress.
+  const EwaldResult& ewald(const AtomList& atoms) const;
+
  private:
   Device& dev_;
   RhoGrid& grid_;
@@ -44,6 +49,8 @@ class IonicFields {
   c64* rho_atom_g_;
   double* rho_core_r_;
   bool has_core_ = false;
+  mutable EwaldResult ewald_;
+  mutable bool have_ewald_ = false;
 };
 
 }  // namespace ldft

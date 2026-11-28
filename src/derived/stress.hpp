@@ -14,6 +14,7 @@
 #include "core/device.hpp"
 #include "core/mat3.hpp"
 #include "crystal/atom_list.hpp"
+#include "derived/shared_terms.hpp"
 #include "operators/effective_potential.hpp"
 #include "operators/hamiltonian.hpp"
 #include "operators/ionic_fields.hpp"
@@ -31,7 +32,9 @@ class Stress {
   Stress(Device& dev, RhoGrid& grid, const IonicFields& ions, EffectivePotential& potential, const Hamiltonian& ham,
          const AtomList& atoms, const SpeciesTables& tables);
 
-  StressTerms compute(const c64* psi, const double* weight, int nband, const double* rho, const double* tau = nullptr);
+  // share: the terms in common with the forces of the same state, when both are computed.
+  StressTerms compute(const c64* psi, const double* weight, int nband, const double* rho, const double* tau = nullptr,
+                      DerivativeShare* share = nullptr);
 
  private:
   Device& dev_;

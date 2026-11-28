@@ -159,8 +159,11 @@ class LoupDFT(Calculator):
             self.results.update(energy=energy * Hartree, free_energy=energy * Hartree,
                                 magmom=self.last["magnetization"])
         s = self._system
+        # asked for together, forces and stress come from one request that shares their common terms
+        missing = {q for q in ("forces", "stress") if q in properties and q not in self.results}
+        both = s.forces_and_stress() if len(missing) == 2 else None
         if "forces" in properties and "forces" not in self.results:
-            forces = s.forces()["forces"].copy()
+            forces = (both if both is not None else s.forces())["forces"].copy()
             self.counts["forces"] += 1
             if p.remove_net_force:
                 forces -= forces.mean(axis=0)
@@ -168,7 +171,7 @@ class LoupDFT(Calculator):
                 forces = forces + self._dispersion(atoms)["forces"]
             self.results["forces"] = forces * Hartree / Bohr
         if "stress" in properties and "stress" not in self.results:
-            stress = s.stress()["stress"]
+            stress = (both if both is not None else s.stress())["stress"]
             self.counts["stress"] += 1
             if p.d3:
                 stress = stress + self._dispersion(atoms)["stress"]

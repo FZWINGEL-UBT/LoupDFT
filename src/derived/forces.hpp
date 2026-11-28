@@ -20,6 +20,7 @@
 #include "core/device.hpp"
 #include "core/mat3.hpp"
 #include "crystal/atom_list.hpp"
+#include "derived/shared_terms.hpp"
 #include "operators/augmentation.hpp"
 #include "operators/effective_potential.hpp"
 #include "operators/hamiltonian.hpp"
@@ -49,8 +50,9 @@ class Forces {
          const AtomList& atoms, const SpeciesTables& tables);
 
   // psi[nks][nband][npw_pad], weight[nks][nband] = w_k f, rho[nspin][nfft]: the converged state (device).
+  // share: the terms in common with the stress of the same state, when both are computed.
   ForceTerms compute(const c64* psi, const double* weight, int nband, const double* rho, const double* tau = nullptr,
-                     const UltrasoftForce* us = nullptr);
+                     const UltrasoftForce* us = nullptr, DerivativeShare* share = nullptr);
 
  private:
   Device& dev_;

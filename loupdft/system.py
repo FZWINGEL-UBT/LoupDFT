@@ -202,6 +202,9 @@ class System:
     def forces(self) -> dict:
         """Forces (natoms, 3) in Ha/Bohr of the last SCF state, with their terms (no stress is computed)."""
         check(lib().ldft_system_derivatives(self._h, 1, 0))
+        return self._force_terms()
+
+    def _force_terms(self) -> dict:
         nat = len(self.atom_species)
         out = {"forces": self.array("forces", np.float64, (nat, 3))}
         for t in ("ewald", "local", "core", "nonlocal", "hubbard", "augmentation"):
@@ -211,14 +214,20 @@ class System:
     def stress(self) -> dict:
         """Stress (3, 3) in Ha/Bohr^3 of the last SCF state, with its terms (no forces are computed)."""
         check(lib().ldft_system_derivatives(self._h, 0, 1))
+        return self._stress_terms()
+
+    def _stress_terms(self) -> dict:
         out = {"stress": self.array("stress", np.float64, (3, 3))}
         for t in ("kinetic", "hartree", "local", "xc", "core", "nonlocal", "hubbard", "ewald"):
             out["stress_" + t] = self.array("stress_" + t, np.float64, (3, 3))
         return out
 
     def forces_and_stress(self) -> dict:
-        """Forces (natoms, 3) in Ha/Bohr and stress (3, 3) in Ha/Bohr^3 of the last SCF state, with terms."""
-        return {**self.forces(), **self.stress()}
+        """Forces (natoms, 3) in Ha/Bohr and stress (3, 3) in Ha/Bohr^3 of the last SCF state, with terms.
+
+        One request: the two share their common terms (a quarter to a third less than forces() and stress())."""
+        check(lib().ldft_system_derivatives(self._h, 1, 1))
+        return {**self._force_terms(), **self._stress_terms()}
 
     @property
     def kpoints(self):

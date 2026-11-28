@@ -16,7 +16,18 @@ IonicFields::IonicFields(Device& dev, RhoGrid& grid, const SpeciesTables& tables
   rho_core_r_ = ar.alloc_zero<double>(grid.nfft());
 }
 
+const EwaldResult& IonicFields::ewald(const AtomList& atoms) const {
+  if (!have_ewald_) {
+    std::vector<double> z(atoms.natoms());
+    for (int a = 0; a < atoms.natoms(); ++a) z[a] = tables_.zval(atoms.species()[a]);
+    ewald_ = Ewald::compute(grid_.basis().lattice(), atoms.cart(), z);
+    have_ewald_ = true;
+  }
+  return ewald_;
+}
+
 void IonicFields::update(const AtomList& atoms) {
+  have_ewald_ = false;
   const PwBasis& basis = grid_.basis();
   const double* gv = basis.d_rho_g();
   const double* g2v = basis.d_rho_g2();

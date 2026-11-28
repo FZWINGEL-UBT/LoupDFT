@@ -214,9 +214,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   const int natoms = atoms_.natoms();
   ScfResult res;
 
-  std::vector<double> z(natoms);
-  for (int a = 0; a < natoms; ++a) z[a] = tables_.zval(atoms_.species()[a]);
-  res.e_ewald = Ewald::compute(grid_.basis().lattice(), atoms_.cart(), z).energy;
+  res.e_ewald = ions_.ewald(atoms_).energy;
 
   // After a move of the atoms the last state is the start; otherwise the atoms' densities are.
   const bool restart = moved_ && have_waves_;

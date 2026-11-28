@@ -8,8 +8,10 @@
 #pragma once
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 
+#include "core/arena.hpp"
 #include "core/device.hpp"
 #include "core/error.hpp"
 #include "core/types.hpp"
@@ -90,6 +92,28 @@ void reduce_rows_k(const Device& dev, i64 nrows, i64 ncols, F f, double* out) {
   LDFT_CUDA(cudaGetLastError());
 }
 
+// As reduce_rows_k, for few long rows (a sum over the density sphere per atom): one block per row leaves
+// the device idle, so each row is cut into up to 64 pieces with a block each, and the pieces are added in
+// a fixed order (reproducible). Uses arena scratch; does not synchronise.
+template <int K, class F>
+void reduce_rows_tiled_k(Device& dev, i64 nrows, i64 ncols, F f, double* out) {
+  const i64 pieces = std::min<i64>(64, (ncols + 511) / 512);
+  if (pieces <= 1 || nrows <= 0) {
+    reduce_rows_k<K>(dev, nrows, ncols, f, out);
+    return;
+  }
+  ArenaScope scope(dev.arena());
+  const i64 width = (ncols + pieces - 1) / pieces;
+  double* part = dev.arena().alloc<double>(nrows * pieces * K);
+  reduce_rows_k<K>(dev, nrows * pieces, width, [=] __device__(i64 rp, i64 j, double* acc) {
+    const i64 col = (rp % pieces) * width + j;
+    if (col < ncols) f(rp / pieces, col, acc);
+  }, part);
+  reduce_rows_k<K>(dev, nrows, pieces, [=] __device__(i64 row, i64 piece, double* acc) {
+    for (int k = 0; k < K; ++k) acc[k] += part[(row * pieces + piece) * K + k];
+  }, out);
+}
+
 // out[row] = sum over col in [0, ncols) of f(row, col), for row in [0, nrows); out is a device array.
 // Each row is summed by one block in a fixed order (reproducible). Does not synchronise.
 template <class F>
@@ -101,10 +125,14 @@ void reduce_rows(const Device& dev, i64 nrows, i64 ncols, F f, double* out) {
   LDFT_CUDA(cudaGetLastError());
 }
 
+// Threads per block of parallel_for: index i runs in block i / kParallelForBlock, so that 32 consecutive
+// indices from a multiple of 32 share a warp (the pair kernels of the fused transforms rely on it).
+inline constexpr int kParallelForBlock = 256;
+
 template <class F>
 void parallel_for(const Device& dev, i64 n, F f) {
   if (n <= 0) return;
-  const int bs = 256;
+  const int bs = kParallelForBlock;
   const i64 nb = (n + bs - 1) / bs;
   LDFT_REQUIRE(nb < (i64(1) << 31), "parallel_for range too large");
   detail::pf_kernel<F><<<static_cast<unsigned>(nb), bs, 0, dev.stream()>>>(n, f);

@@ -26,7 +26,8 @@ Stress::Stress(Device& dev, RhoGrid& grid, const IonicFields& ions, EffectivePot
                const Hamiltonian& ham, const AtomList& atoms, const SpeciesTables& tables)
     : dev_(dev), grid_(grid), ions_(ions), potential_(potential), ham_(ham), atoms_(atoms), tables_(tables) {}
 
-StressTerms Stress::compute(const c64* psi, const double* weight, int nband, const double* rho, const double* tau) {
+StressTerms Stress::compute(const c64* psi, const double* weight, int nband, const double* rho, const double* tau,
+                            DerivativeShare* share) {
   ScopedTimer timer(dev_, "stress");
   const PwBasis& basis = grid_.basis();
   const i64 n = grid_.nfft();
@@ -43,9 +44,7 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
   Arena& ar = dev_.arena();
 
   // ---- Ewald ----
-  std::vector<double> z(natoms);
-  for (int a = 0; a < natoms; ++a) z[a] = tables_.zval(atoms_.species()[a]);
-  out.ewald = Ewald::compute(basis.lattice(), atoms_.cart(), z).stress;
+  out.ewald = ions_.ewald(atoms_).stress;
 
   // ---- kinetic ----
   {
@@ -67,18 +66,13 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
   }
 
   // ---- Hartree, local and core terms on the density sphere ----
-  double* rtot = ar.alloc<double>(n);
-  parallel_for(dev_, n, [=] __device__(i64 r) { rtot[r] = nspin == 1 ? rho[r] : rho[r] + rho[n + r]; });
-  c64* rho_g = ar.alloc<c64>(ng);
-  grid_.r_to_g(rtot, rho_g);
-  const bool core = ions_.has_core();
-  c64* vxc_g = ar.alloc_zero<c64>(ng);
-  if (core) {
-    double* vxc = ar.alloc<double>(nspin * n);
-    potential_.xc().evaluate(rho, ions_.rho_core_r(), vxc, tau);
-    parallel_for(dev_, n, [=] __device__(i64 r) { rtot[r] = nspin == 1 ? vxc[r] : 0.5 * (vxc[r] + vxc[n + r]); });
-    grid_.r_to_g(rtot, vxc_g);
+  c64* rho_g = share ? share->rho_g : ar.alloc<c64>(ng);
+  c64* vxc_g = share ? share->vxc_g : ar.alloc<c64>(ng);
+  if (!share || !share->have_fields) {
+    density_sphere_fields(dev_, grid_, ions_, potential_, rho, tau, rho_g, vxc_g);
+    if (share) share->have_fields = true;
   }
+  const bool core = ions_.has_core();
   {
     const double* gv = basis.d_rho_g();
     const double* g2v = basis.d_rho_g2();
@@ -182,27 +176,14 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
     const NonlocalProjectors& nl = *sets[iset];
     const int nproj = nl.nproj();
     ArenaScope set_scope(dev_.arena());
-    const i64 sx = static_cast<i64>(nband) * npw, sp = static_cast<i64>(nband) * nproj;
-    const i64 st = static_cast<i64>(nproj) * npw;
-    c64* p = ar.alloc<c64>(nvec * nproj);
-    c64* dp = ar.alloc<c64>(nvec * nproj);
-    c64* dpt = ar.alloc<c64>(nvec * nproj);
-    c64* y = ar.alloc<c64>(static_cast<i64>(nks) * st);
-    for (int s = 0; s < nspin; ++s)
-      wave_gemm(dev_, real, 'C', 'N', nproj, nband, npw, c64{1.0, 0.0}, nl.d_table(), npw, nl.table_stride(),
-                psi + s * nk * sx, npw, sx, c64{0.0, 0.0}, p + s * nk * sp, nproj, sp, nk);
-    nl.apply_d(p, dp, nvec, nband);
     // Y = sum_n w f psi_n conj((D P)_n), as in the forces: 2 sum w f Re[conj(dP) (D P)] = 2 Re sum_G dB conj(Y)
-    parallel_for(dev_, nvec * nproj, [=] __device__(i64 i) {
-      const i64 ks = i / sp;
-      const int q = static_cast<int>((i % sp) / nband), bnd = static_cast<int>((i % sp) % nband);
-      const i64 w = ks * nband + bnd;
-      const c64 v = dp[w * nproj + q];
-      dpt[i] = c64{weight[w] * v.re, -weight[w] * v.im};
-    });
-    for (int s = 0; s < nspin; ++s)
-      wave_gemm(dev_, real, 'N', 'N', npw, nproj, nband, c64{1.0, 0.0}, psi + s * nk * sx, npw, sx,
-                dpt + s * nk * sp, nband, sp, c64{0.0, 0.0}, y + s * nk * st, npw, st, nk);
+    const i64 st = static_cast<i64>(nproj) * npw;
+    const bool shared = share && share->y[iset];
+    c64* y = shared ? share->y[iset] : ar.alloc<c64>(static_cast<i64>(nks) * st);
+    if (!shared || !share->have_y[iset]) {
+      projector_adjoint(dev_, ham_, nl, psi, weight, nband, nspin, nullptr, y);
+      if (shared) share->have_y[iset] = true;
+    }
     double v6[6];
     nl.contract_strain(atoms_, y, nspin, v6);
     *targets[iset] = from6(v6, -1.0 / vol);
