@@ -92,7 +92,6 @@ void wave_gemm(Device& dev, bool real, char op_a, char op_b, int m, int n, int k
     gemm_batched(dev, 'N', 'N', 2 * m, n, k, alpha.re, reinterpret_cast<const R*>(a), 2 * lda, 2 * stride_a, t, k,
                  st, beta.re, reinterpret_cast<R*>(c), 2 * ldc, 2 * stride_c, batch);
   }
-  dev.sync();  // t is scratch
 }
 
 template void wave_gemm<double>(Device&, bool, char, char, int, int, int, c64, const c64*, int, i64, const c64*, int,

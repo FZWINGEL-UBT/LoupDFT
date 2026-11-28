@@ -73,7 +73,6 @@ void Lobpcg<R>::adopt(const Cplx<S>* src) {
   while (blocks_.block(dst) == static_cast<const void*>(src)) ++dst;
   C* d = static_cast<C*>(blocks_.block(dst));
   convert_complex(dev_, src, d, n);
-  dev_.sync();
   C** roles[WaveBlocks::kCount - 1] = {&hx_, &w_, &hw_, &p_, &hp_, &t1_, &t2_, &t3_, &t4_};
   x_ = d;
   int r = 0;
@@ -127,7 +126,6 @@ void ortho_block(Device& dev, Cplx<R>* v, Cplx<R>* hv, int nks, int m, int npw, 
     trsm_right_upper_batched(dev, g, m, m, sm, hv, npw, npw, sx, nks);
     if (sv) trsm_right_upper_batched(dev, g, m, m, sm, sv, npw, npw, sx, nks);
     parallel_for(dev, static_cast<i64>(nks) * m, [=] __device__(i64 i) { alive[i] = 1.0; });
-    dev.sync();
     return;
   }
   // tier 2: G = U diag(lambda) U^H; new columns v U_j / sqrt(lambda_j), or zero where lambda_j is too small
@@ -152,7 +150,6 @@ void ortho_block(Device& dev, Cplx<R>* v, Cplx<R>* hv, int nks, int m, int npw, 
     wave_gemm(dev, real, 'N', 'N', npw, m, m, one, sv, npw, sx, t, m, sm, zero, scratch, npw, sx, nks);
     dev.copy(sv, scratch, bytes);
   }
-  dev.sync();
 }
 
 }  // namespace
@@ -239,7 +236,6 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
     c64* a64 = promoted(dev_, a, n);
     heev_batched(dev_, a64, m, w, nks, real);
     demote(dev_, a64, a, n);
-    dev_.sync();
   };
 
   // start: orthonormal X (S-orthonormal with an overlap operator), H X, Rayleigh-Ritz within the block
@@ -257,7 +253,6 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
   wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cc, nb, sg, zero, t1_, npw, sx, nks);
   wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, cc, nb, sg, zero, t2_, npw, sx, nks);
   if (ov) wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sx_, npw, sx, cc, nb, sg, zero, t5_, npw, sx, nks);
-  dev_.sync();
   std::swap(x_, t1_);
   std::swap(hx_, t2_);
   if (ov) std::swap(sx_, t5_);
@@ -371,7 +366,6 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
         }
       }
       parallel_for(dev_, nvec, [=] __device__(i64 vv) { eps[vv] = d_w[(vv / nb) * m + vv % nb]; });
-      dev_.sync();
     }
     std::swap(x_, t1_);
     std::swap(hx_, t2_);

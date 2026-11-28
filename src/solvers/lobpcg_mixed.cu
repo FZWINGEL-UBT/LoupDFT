@@ -69,7 +69,6 @@ void LobpcgMixed::adopt(const c32* src) {
   int dst = 0;
   while (blocks_.block(dst) == static_cast<const void*>(src)) ++dst;
   convert_complex(dev_, src, static_cast<c64*>(blocks_.block(dst)), n);
-  dev_.sync();
   assign(dst);
 }
 
@@ -141,7 +140,6 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
         hx[i].re += static_cast<double>(d[i].re);
         hx[i].im += static_cast<double>(d[i].im);
       });
-      dev_.sync();
     }
     dev_.copy(v_prev, veff, static_cast<std::size_t>(nv) * sizeof(double));
     if (vtau) dev_.copy(vtau_prev, vtau, static_cast<std::size_t>(nv) * sizeof(double));
@@ -167,7 +165,6 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       ScopedTimer timer(dev_, "tail: rotate X, H X (double GEMM)");
       wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cx, nb, sg, zero, t1_, npw, sx, nks);
       wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, cx, nb, sg, zero, t2_, npw, sx, nks);
-      dev_.sync();
     }
     std::swap(x_, t1_);
     std::swap(hx_, t2_);
@@ -329,7 +326,6 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       convert_complex(dev_, tp_, t1_, n);
       wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, x_, npw, sx, t1_, npw, sx, zero, f, nb, sg, nks);
       wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, t1_, npw, sx, t1_, npw, sx, zero, gram, nb, sg, nks);
-      dev_.sync();
     }
     parallel_for(dev_, nks * sg, [=] __device__(i64 i) { cx[i] = cx[i] - f[i]; });
     gemm_batched(dev_, 'C', 'N', nb, nb, nb, one, cx, nb, sg, f, nb, sg, zero, tmp, nb, sg, nks);
@@ -370,7 +366,6 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
         t2[i].re += static_cast<double>(thp[i].re) + static_cast<double>(thq[i].re);
         t2[i].im += static_cast<double>(thp[i].im) + static_cast<double>(thq[i].im);
       });
-      dev_.sync();
     }
     std::swap(x_, t1_);
     std::swap(hx_, t2_);

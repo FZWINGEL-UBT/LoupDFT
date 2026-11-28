@@ -111,7 +111,6 @@ void project_out(Device& dev, const Cplx<R>* x, int nbx, Cplx<R>* w, int nbw, in
   wave_gemm(dev, real, 'C', 'N', nbx, nbw, npw, Cplx<R>{1, 0}, sx_block ? sx_block : x, npw, sx, w, npw, sw,
             Cplx<R>{0, 0}, c, nbx, sc, nks);
   wave_gemm(dev, real, 'N', 'N', npw, nbw, nbx, Cplx<R>{-1, 0}, x, npw, sx, c, nbx, sc, Cplx<R>{1, 0}, w, npw, sw, nks);
-  dev.sync();  // c is scratch
 }
 
 template <class R>

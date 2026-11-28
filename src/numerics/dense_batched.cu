@@ -45,8 +45,6 @@ void trsm_right_upper_batched(Device& dev, const c64* r, int n, int ldr, i64 str
   const cuDoubleComplex one = {1.0, 0.0};
   LDFT_LIB("cuBLAS", cublasZtrsmBatched(dev.blas(), CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N,
                                         CUBLAS_DIAG_NON_UNIT, m, n, &one, rp, ldr, xp, ldx, batch));
-  // the pointer arrays live in scratch: finish before the scope releases them
-  dev.sync();
 }
 
 void trsm_right_upper_batched(Device& dev, const c64* r, int n, int ldr, i64 stride_r, c32* x, int m, int ldx,
@@ -67,7 +65,6 @@ void trsm_right_upper_batched(Device& dev, const c64* r, int n, int ldr, i64 str
   const cuComplex one = {1.0f, 0.0f};
   LDFT_LIB("cuBLAS", cublasCtrsmBatched(dev.blas(), CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N,
                                         CUBLAS_DIAG_NON_UNIT, m, n, &one, rp, n, xp, ldx, batch));
-  dev.sync();
 }
 
 namespace {
