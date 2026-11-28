@@ -114,6 +114,10 @@ extern "C" int ldft_system_set_positions(ldft_system* s, const double* frac) {
   });
 }
 
+extern "C" int ldft_system_adopt(ldft_system* s, ldft_system* source) {
+  return guarded([&] { s->sys.adopt(source->sys); });
+}
+
 extern "C" int ldft_system_scf(ldft_system* s) {
   return guarded([&] { s->sys.scf(); });
 }

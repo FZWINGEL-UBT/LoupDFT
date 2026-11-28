@@ -158,6 +158,12 @@ class System {
   std::unique_ptr<ScfDriver> scf_driver;
   ScfResult last_scf;
 
+  // Before the first SCF of this system: start it from the converged state of another one of the same atoms
+  // in a slightly different cell (a step of a cell relaxation). The wavefunctions are carried over
+  // coefficient by coefficient (Miller indices; plane waves the other basis lacks start at zero), each
+  // k-point from the same one of the source or its time reverse (the two meshes must agree in fractional
+  // coordinates). Both systems are alive on the device.
+  void adopt(System& src);
   // Run the self-consistent field loop with the current parameters; results in last_scf.
   void scf();
   // Forces and stress of the last SCF state; results in last_forces / last_stress.

@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <map>
 
 #include "core/error.hpp"
 #include "core/parallel_for.cuh"
@@ -361,6 +362,101 @@ void System::commit() {
                                            gamma_real ? *density_g : *density, *davidson, *atoms, *tables,
                                            nelec, symmetrizer.get(), solver32.get(), promote, hubbard.get(),
                                            augmentation.get(), nonlocal.get(), demote);
+}
+
+void System::adopt(System& src) {
+  LDFT_REQUIRE(committed() && src.committed() && this != &src, "adopt needs two committed systems");
+  LDFT_REQUIRE(solver32 && last_scf.iterations == 0, "adopt needs a fresh system in mixed precision");
+  LDFT_REQUIRE(src.last_scf.iterations > 0 && src.last_scf.converged, "the source has no converged state");
+  LDFT_REQUIRE(params.nspin == src.params.nspin && nbands == src.nbands && atom_species == src.atom_species &&
+                   species.size() == src.species.size() && std::fabs(nelec - src.nelec) < 1e-10,
+               "adopt: the systems differ in atoms, spin channels, electrons or bands");
+  LDFT_REQUIRE(!hubbard && !src.hubbard && !ultrasoft && !src.ultrasoft,
+               "adopt is not built for Hubbard shells or ultrasoft data sets");
+  for (std::size_t i = 0; i < species.size(); ++i)
+    LDFT_REQUIRE(species[i].path == src.species[i].path, "adopt: different pseudopotentials");
+  LDFT_REQUIRE(!gamma_real || src.gamma_real, "adopt: real wavefunctions cannot start from complex ones");
+  const PwBasis& a = src.scf_ham().basis();
+  const PwBasis& b = scf_ham().basis();
+  const int na = a.nk(), nk = b.nk(), ns = params.nspin, nb = nbands, pa = a.npw_pad(), pb = b.npw_pad();
+  // where each plane wave of the source sits (index + 1; of a real source also minus that for -G, whose
+  // coefficient is the conjugate)
+  using Key = std::array<i32, 3>;
+  std::vector<std::map<Key, int>> where(na);
+  for (int k = 0; k < na; ++k) {
+    const GSphere& s = a.sphere(k);
+    for (int g = 0; g < s.n(); ++g) {
+      const i32* m = &s.miller[3 * g];
+      where[k][{m[0], m[1], m[2]}] = g + 1;
+      if (src.gamma_real && g > 0) where[k][{-m[0], -m[1], -m[2]}] = -(g + 1);
+    }
+  }
+  std::vector<i32> from_k(nk), from_g(static_cast<std::size_t>(nk) * pb, 0);
+  std::vector<double> weight(static_cast<std::size_t>(ns) * nk * nb);
+  for (int k = 0; k < nk; ++k) {
+    // the nearest k-point of the source, or of its time-reversed set, up to a reciprocal lattice vector
+    double best = 1e100;
+    Key shift{};
+    int sign = 1;
+    for (int j = 0; j < na; ++j)
+      for (int tr : {1, -1}) {
+        Vec3 dk;
+        Key t{};
+        for (int c = 0; c < 3; ++c) {
+          const double u = b.kfrac()[k][c] - tr * a.kfrac()[j][c];
+          t[c] = static_cast<i32>(std::round(u));
+          dk[c] = u - t[c];
+        }
+        const Vec3 q = b.lattice().recip_to_cart(dk);
+        const double d = dot(q, q);
+        if (d < best - 1e-14) {
+          best = d;
+          from_k[k] = j;
+          sign = tr;
+          shift = t;
+        }
+      }
+    // every k-point must have its counterpart: wavefunctions of another k-point would only be a guess (a
+    // strain or a move that changes the irreducible set starts cold)
+    LDFT_REQUIRE(best < 1e-12, "adopt: the k-points of the two systems differ");
+    const GSphere& s = b.sphere(k);
+    for (int g = 0; g < s.n(); ++g) {
+      const i32* m = &s.miller[3 * g];
+      const auto pos = where[from_k[k]].find({sign * (m[0] + shift[0]), sign * (m[1] + shift[1]), sign * (m[2] + shift[2])});
+      if (pos != where[from_k[k]].end()) from_g[static_cast<std::size_t>(k) * pb + g] = sign * pos->second;
+    }
+    for (int spin = 0; spin < ns; ++spin)
+      for (int band = 0; band < nb; ++band)
+        weight[(static_cast<std::size_t>(spin) * nk + k) * nb + band] =
+            b.kweight()[k] * src.last_scf.occupations[(static_cast<std::size_t>(spin) * na + from_k[k]) * nb + band];
+  }
+  src.dev->sync();
+  {
+    ArenaScope scope(dev->arena());
+    i32* d_k = dev->arena().alloc<i32>(nk);
+    i32* d_g = dev->arena().alloc<i32>(static_cast<i64>(from_g.size()));
+    dev->upload(d_k, from_k.data(), from_k.size() * sizeof(i32));
+    dev->upload(d_g, from_g.data(), from_g.size() * sizeof(i32));
+    const c64* from = src.davidson->psi();
+    c32* to = solver32->psi();
+    // a real source on the half sphere carries sqrt(2) c(G) for G != 0; complex wavefunctions take c(G)
+    const bool expand = src.gamma_real && !gamma_real;
+    parallel_for(*dev, static_cast<i64>(ns) * nk * nb * pb, [=] __device__(i64 i) {
+      const int g = static_cast<int>(i % pb), band = static_cast<int>((i / pb) % nb);
+      const int k = static_cast<int>((i / pb / nb) % nk), spin = static_cast<int>(i / pb / nb / nk);
+      const int code = d_g[static_cast<i64>(k) * pb + g];
+      c64 val{0.0, 0.0};
+      if (code) {
+        const int j = (code < 0 ? -code : code) - 1;
+        const c64 x = from[((static_cast<i64>(spin) * na + d_k[k]) * nb + band) * pa + j];
+        const double f = expand && j != 0 ? 0.70710678118654752 : 1.0;
+        val = c64{f * x.re, (code < 0 ? -f : f) * x.im};
+      }
+      to[i] = c32{static_cast<float>(val.re), static_cast<float>(val.im)};
+    });
+    dev->sync();
+  }
+  scf_driver->seed_from_waves(weight);
 }
 
 void System::ensure_full() {

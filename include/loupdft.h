@@ -77,6 +77,14 @@ int ldft_system_derivatives(ldft_system* s, int forces, int stress);
  * system. */
 int ldft_system_set_positions(ldft_system* s, const double* frac);
 
+/* After commit and before the first SCF of s: start s from the converged state of source, a system of the
+ * same atoms, pseudopotentials, spin channels and bands in a slightly different cell (a step of a cell
+ * relaxation or of a strain series). The wavefunctions are carried over by their Miller indices and the
+ * density and kinetic energy density rebuilt on s's grid; the next ldft_system_scf starts from them
+ * (scf_restarted tells). Both systems must be alive; source is not changed. Mixed precision, norm-conserving,
+ * no Hubbard shells. */
+int ldft_system_adopt(ldft_system* s, ldft_system* source);
+
 /* With the integer parameter profile = 1: wall time per phase since commit, one line per phase (name,
  * calls, seconds), sorted by time. The text stays valid until the next call. */
 const char* ldft_system_profile(ldft_system* s);

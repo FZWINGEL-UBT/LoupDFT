@@ -10,7 +10,7 @@ DensityBuilder::DensityBuilder(Device& dev, WaveFft& wfft, int nspin)
     : dev_(dev), basis_(wfft.basis()), wfft_(wfft), nspin_(nspin) {}
 
 template <class R>
-void DensityBuilder::build(const Cplx<R>* x, const double* weight, int nband, double* rho, double* tau) {
+void DensityBuilder::build(const Cplx<R>* x, const double* weight, int nband, double* rho, double* tau, int nused) {
   ScopedTimer timer(dev_, "density");
   const int nk = basis_.nk();
   const i64 n = basis_.nfft();
@@ -27,8 +27,10 @@ void DensityBuilder::build(const Cplx<R>* x, const double* weight, int nband, do
     for (int s = 0; s < nspin_; ++s) {
       double* rho_s = rho + s * n;
       double* tau_s = with_tau ? tau + s * n : nullptr;
-      for (i64 w0 = s * per_spin; w0 < (s + 1) * per_spin; w0 += per_chunk) {
-        const int nb = static_cast<int>(std::min<i64>(per_chunk, (s + 1) * per_spin - w0));
+      // (one k-point: the spin's bands are w0 = s nband ..., and the zero-weight tail is skipped)
+      const i64 end = s * per_spin + (nused >= 0 && nused < nband ? nused : nband);
+      for (i64 w0 = s * per_spin; w0 < end; w0 += per_chunk) {
+        const int nb = static_cast<int>(std::min<i64>(per_chunk, end - w0));
         wfft_.to_real_gamma(x, w0, nb, nband, with_tau);
         const BoxLayout lay = wfft_.layout(with_tau ? nb : (nb + 1) / 2);
         if (with_tau) {
@@ -116,7 +118,7 @@ void DensityBuilder::build(const Cplx<R>* x, const double* weight, int nband, do
   }
 }
 
-template void DensityBuilder::build<double>(const c64*, const double*, int, double*, double*);
-template void DensityBuilder::build<float>(const c32*, const double*, int, double*, double*);
+template void DensityBuilder::build<double>(const c64*, const double*, int, double*, double*, int);
+template void DensityBuilder::build<float>(const c32*, const double*, int, double*, double*, int);
 
 }  // namespace ldft

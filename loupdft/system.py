@@ -200,6 +200,13 @@ class System:
         check(lib().ldft_system_set_positions(self._h, ptr(frac)))
         self.frac = frac
 
+    def adopt(self, source: "System"):
+        """Before the first scf(): start from the converged state of ``source``, the same atoms in a slightly
+        different cell (a step of a cell relaxation). Wavefunctions are carried over by their Miller
+        indices, the density and kinetic energy density rebuilt on this grid. Raises RuntimeError if the two
+        systems do not fit (atoms, pseudopotentials, bands, spin; Hubbard shells and ultrasoft are not built)."""
+        check(lib().ldft_system_adopt(self._h, source._h))
+
     def forces(self) -> dict:
         """Forces (natoms, 3) in Ha/Bohr of the last SCF state, with their terms (no stress is computed)."""
         check(lib().ldft_system_derivatives(self._h, 1, 0))

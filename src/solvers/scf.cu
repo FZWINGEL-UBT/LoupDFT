@@ -7,6 +7,7 @@
 #include "core/parallel_for.cuh"
 #include "operators/ewald.hpp"
 #include "solvers/start_guess.hpp"
+#include "solvers/subspace.hpp"
 
 namespace ldft {
 
@@ -205,6 +206,19 @@ void ScfDriver::starting_density(const ScfOptions& opt) {
   parallel_for(dev_, nspin * n, [=] __device__(i64 i) { rho[i] *= scale; });
 }
 
+void ScfDriver::seed_from_waves(const std::vector<double>& weight) {
+  LDFT_REQUIRE(!have_waves_ && solver32_ && !aug_, "seeding needs a fresh mixed-precision solver without overlap");
+  const int nb = davidson_.nband();
+  LDFT_REQUIRE(weight.size() == static_cast<std::size_t>(ham_.nks()) * nb, "seed_from_waves: wrong number of weights");
+  dev_.upload(d_weight_, weight.data(), weight.size() * sizeof(double));
+  orthonormalize(dev_, solver32_->psi(), ham_.nks(), nb, ham_.basis().npw_pad(), ham_.basis().gamma_half());
+  density_.build(solver32_->psi(), d_weight_, nb, rho_out_, tau_out_);
+  moved_ = true;
+  have_waves_ = true;
+  waves_single_ = true;
+  dev_.sync();
+}
+
 ScfResult ScfDriver::run(const ScfOptions& opt) {
   ScopedTimer total_timer(dev_, "SCF total");
   const i64 n = grid_.nfft();
@@ -360,8 +374,14 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     for (int ks = 0; ks < nks; ++ks)  // Methfessel-Paxton tails are negative: the size counts
       res.top_occupation = std::max(res.top_occupation, std::fabs(occ.occ[ks * nb + nb - 1]) / g);
     dev_.upload(d_weight_, weights.data(), weights.size() * sizeof(double));
-    if (single) density_.build(solver32_->psi(), d_weight_, nb, rho_out, tau_out);
-    else density_.build(davidson_.psi(), d_weight_, nb, rho_out, tau_out);
+    // bands whose weight is exactly zero in every channel add nothing to the density (the empty bands of
+    // an insulator; a smearing's small signed weights are not zero and stay)
+    int nused = 0;
+    for (int ks = 0; ks < nks; ++ks)
+      for (int b = nused; b < nb; ++b)
+        if (weights[static_cast<std::size_t>(ks) * nb + b] != 0.0) nused = b + 1;
+    if (single) density_.build(solver32_->psi(), d_weight_, nb, rho_out, tau_out, nused);
+    else density_.build(davidson_.psi(), d_weight_, nb, rho_out, tau_out, nused);
     if (aug_) {
       if (single) aug_->becsum(solver32_->psi(), d_weight_, nb, bec_);
       else aug_->becsum(davidson_.psi(), d_weight_, nb, bec_);

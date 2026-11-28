@@ -109,6 +109,10 @@ class ScfDriver {
             std::function<void()> promote = {}, HubbardU* hubbard = nullptr, Augmentation* augmentation = nullptr,
             NonlocalProjectors* nonlocal = nullptr, std::function<void()> demote = {});
 
+  // A fresh driver whose single-precision solver holds wavefunctions brought from elsewhere (another
+  // cell's converged ones on this basis): they are orthonormalised, the density and tau of the weights
+  // weight[nks][nband] = w_k f are built from them, and the next run() starts as after a move of the atoms.
+  void seed_from_waves(const std::vector<double>& weight);
   ScfResult run(const ScfOptions& opt);
   static constexpr int kHistory = 3;
 

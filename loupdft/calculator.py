@@ -46,6 +46,7 @@ class LoupDFT(Calculator):
         remove_net_force=True,   # subtract the mean force (the grid's egg-box drift)
         d3=False,                # add the D3(BJ) dispersion correction (pbe, r2scan; needs the dftd3 package)
         reuse=True,              # keep the system and its electronic state while only positions change
+        adopt_strain=0.005,      # a cell changed by less than this starts from the last cell's state (0: never)
         scf=None,                # further engine parameters by name, e.g. {"scf_etol": 1e-9}
     )
 
@@ -117,9 +118,30 @@ class LoupDFT(Calculator):
             except RuntimeError:
                 s = None  # the positions break a symmetry operation in use: a new system
         if s is None:
+            # a small change of the cell (a step of a cell relaxation): the new system starts from the old
+            # one's converged state, for which both are alive for a moment; anything else starts cold
+            old = None
+            if (p.reuse and p.adopt_strain > 0 and self._system is not None and self._key is not None
+                    and self._key[1:] == key[1:] and self.last is not None):
+                strain = cell @ np.linalg.inv(np.frombuffer(self._key[0]).reshape(3, 3)) - np.eye(3)
+                if np.abs(strain).max() < p.adopt_strain:
+                    old = self._system
+            make = lambda: System(cell=cell, species=species, atom_species=atom_species, frac=frac,
+                                  ecut=float(p.ecut) / Hartree, kmesh=kmesh, kshift=kshift,
+                                  symmetry=bool(p.symmetry), **params)
+            if old is not None:
+                try:
+                    s = make()
+                    s.adopt(old)
+                    self.counts["adoptions"] = self.counts.get("adoptions", 0) + 1
+                except (RuntimeError, MemoryError):
+                    # no room for two systems, or states that do not fit: a cold start
+                    if s is not None:
+                        s.close()
+                    s = None
             self.close()
-            s = System(cell=cell, species=species, atom_species=atom_species, frac=frac,
-                       ecut=float(p.ecut) / Hartree, kmesh=kmesh, kshift=kshift, symmetry=bool(p.symmetry), **params)
+            if s is None:
+                s = make()
             self._system, self._key = s, key
             self.counts["systems"] += 1
             if spinpol:

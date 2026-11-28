@@ -230,3 +230,99 @@ def test_the_ase_calculator_builds_a_new_system_when_the_first_step_breaks_the_s
     assert abs(ref.get_potential_energy() - e2) < 1e-6 and e1 != e2
     ref.calc.close()
     calc.close()
+
+
+def strained(st, eps=0.002, shift=0.001, seed=7):
+    """The structure in a slightly strained cell with slightly moved atoms (a step of a cell relaxation)."""
+    rng = np.random.default_rng(seed)
+    strain = np.eye(3) + eps * np.array([[1.0, 0.3, -0.2], [0.3, -0.7, 0.4], [-0.2, 0.4, 0.5]])
+    return {**st, "cell": np.asarray(st["cell"]) @ strain, "frac": st["frac"] + shift * rng.uniform(-1, 1, st["frac"].shape)}
+
+
+def adopt_cases():
+    box = 12.0
+    o2 = dict(cell=box * np.eye(3), species=[util.upf("O")], atom_species=[0, 0],
+              frac=(np.array([[0, 0, -1.14], [0, 0, 1.14]]) + box / 2) / box)
+    return {
+        # real wavefunctions on the half sphere, complex ones on a shifted mesh, two spins, a meta-GGA
+        "sio_gamma": (util.triclinic_sio(), dict(ecut=12.0, xc="pbe", nbands=12), {}),
+        "si_k": (util.silicon(displace=0.03), dict(ecut=10.0, kmesh=(2, 2, 2), kshift=(1, 1, 1), symmetry=False,
+                                                   xc="pbe", nbands=8), {}),
+        "o2_triplet": (o2, dict(ecut=22.0, xc="pbe", nspin=2, smearing="gaussian", nbands=10),
+                       {"smearing_width": 0.005, "start_mag:0": 0.5}),
+        "sio_gamma_r2scan": (util.triclinic_sio(), dict(ecut=12.0, xc="r2scan", nbands=12), {}),
+    }
+
+
+@pytest.mark.parametrize("name", sorted(adopt_cases()))
+def test_a_strained_cell_starts_from_the_state_of_the_last_cell(name):
+    st0, build, run = adopt_cases()[name]
+    run = {**TIGHT, **run}
+    st1 = strained(st0)
+    with System(**build, **st0) as a:
+        assert a.scf(**run)["converged"]
+        with System(**build, **st1) as b:
+            b.adopt(a)
+            rb = b.scf(**run)
+            assert rb["converged"] and rb["restarted"]
+            fb = b.forces_and_stress()
+            # the source is untouched and still answers
+            assert a.forces()["forces"].shape == st0["frac"].shape
+    rc, fc = cold(build, st1, st1["frac"], run)
+    assert abs(rb["energy"] - rc["energy"]) < 5e-9, name
+    assert np.abs(fb["forces"] - fc["forces"]).max() < 2e-6, name
+    assert np.abs(fb["stress"] - fc["stress"]).max() < 5e-8, name
+    assert abs(rb["magnetization"] - rc["magnetization"]) < 1e-5
+    assert rb["iterations"] < rc["iterations"], (name, rb["iterations"], rc["iterations"])
+    assert rb["rho_err_first"] < 0.1 * rc["rho_err_first"]
+
+
+def test_adopting_is_refused_where_the_systems_do_not_fit():
+    st = util.triclinic_sio()
+    with System(ecut=12.0, nbands=12, **st) as a:
+        with System(ecut=12.0, nbands=12, **strained(st)) as b:
+            with pytest.raises(RuntimeError, match="converged"):
+                b.adopt(a)  # the source has no state yet
+            assert a.scf(**TIGHT)["converged"]
+            with System(ecut=12.0, nbands=14, **strained(st)) as c:
+                with pytest.raises(RuntimeError, match="bands"):
+                    c.adopt(a)
+            with System(ecut=12.0, nbands=12, precision="double", **strained(st)) as d:
+                with pytest.raises(RuntimeError, match="mixed precision"):
+                    d.adopt(a)
+            b.adopt(a)
+            assert b.scf(**TIGHT)["restarted"]
+            with pytest.raises(RuntimeError, match="fresh"):
+                b.adopt(a)  # only before the first SCF
+
+
+def test_the_ase_calculator_carries_the_state_through_a_small_change_of_the_cell():
+    pp = {"Si": util.upf("Si")}
+    kw = dict(pseudopotentials=pp, ecut=10.0 * Hartree, kpts=(2, 2, 2), xc="pbe", nbands=8, symmetry=False,
+              scf=dict(scf_etol=1e-11, scf_rtol=1e-9))
+    atoms = bulk("Si", "diamond", a=10.2 * Bohr)
+    atoms.positions[1] += [0.05, 0.02, -0.03]
+    calc = LoupDFT(**kw)
+    atoms.calc = calc
+    atoms.get_potential_energy()
+    cold_iterations = calc.last["iterations"]
+    # 0.2% of strain: a new system that starts from the old one's wavefunctions
+    atoms.set_cell(atoms.cell * 1.002, scale_atoms=True)
+    e = atoms.get_potential_energy()
+    f = atoms.get_forces()
+    assert calc.counts["systems"] == 2 and calc.counts["adoptions"] == 1
+    assert calc.last["restarted"] and calc.last["iterations"] < cold_iterations
+    fresh = atoms.copy()
+    fresh.calc = LoupDFT(reuse=False, **kw)
+    assert abs(fresh.get_potential_energy() - e) < 2e-7
+    assert np.abs(fresh.get_forces() - f).max() < 1e-4
+    fresh.calc.close()
+    # 2%: beyond adopt_strain, a cold start; and adopt_strain = 0 never adopts
+    atoms.set_cell(atoms.cell * 1.02, scale_atoms=True)
+    atoms.get_potential_energy()
+    assert calc.counts["systems"] == 3 and calc.counts["adoptions"] == 1 and not calc.last["restarted"]
+    calc.set(adopt_strain=0.0)
+    atoms.set_cell(atoms.cell * 1.001, scale_atoms=True)
+    atoms.get_potential_energy()
+    assert calc.counts["adoptions"] == 1 and not calc.last["restarted"]
+    calc.close()

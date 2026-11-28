@@ -31,8 +31,10 @@ class DensityBuilder {
 
   // x[nks][nband][npw_pad], weight[nks][nband] (device) -> rho[nspin][nfft] (device, overwritten)
   // and, if tau is not null, tau[nspin][nfft] (one more transform per wavefunction; three with gradients).
+  // nused: bands from nused on have weight exactly zero in every channel and are left out (a real
+  // wavefunction basis only: there a channel's bands are one run; -1: all bands).
   template <class R>
-  void build(const Cplx<R>* x, const double* weight, int nband, double* rho, double* tau = nullptr);
+  void build(const Cplx<R>* x, const double* weight, int nband, double* rho, double* tau = nullptr, int nused = -1);
   void set_tau_form(bool paired) { tau_paired_ = paired; }
 
  private:
