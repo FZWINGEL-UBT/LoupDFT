@@ -113,6 +113,14 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   correction.
 - **Real wavefunctions at Gamma.** Not in the blueprint: with the single k-point Gamma the solvers work on
   half the sphere in real arithmetic (section 9).
+- **Pruned and fused wavefunction transforms.** The blueprint's pruned FFT is built as: y-z transforms by
+  cuFFT on the x slabs the wavefunction sphere occupies, and the transforms along x in generated register
+  kernels fused with the local product (`tools/fftgen/gen_fused_x.py`, 24 line lengths from 16 to 108;
+  other lengths take the dense transforms). The density and the stress still use library transforms.
+- **Repeated SCF steps.** A step whose eigenvector residual exceeds five times its density error (or, in
+  single precision, whose density error is within 1.5 times that precision's residual floor) is solved
+  again at the same potential in double precision instead of being mixed (`eig_noise_ratio`; at most three
+  in a row). See section 9 for what it buys and what it costs.
 - **Host-side control.** In the first stage the host reads eigenvalues, forms occupations and mixing
   coefficients and checks convergence; the wavefunctions, densities, potentials and projectors never
   leave the device. Removing the remaining synchronisations and CUDA Graphs belong to the performance stage.
@@ -173,6 +181,29 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
 - 28 Nov 2026: second external review (of `b4c1526` / `ece9d06`): its H2 convergence failure traced to
   r2SCAN's v_tau below -1 in vacuum; lower bound on v_tau. Its energy-only output evaluation, its QE + Libxc
   references as tests of this repository and the core-correction question are the next items.
+- 28 Nov 2026: energy-only evaluation of the output density (`cf85275`); the second review's QE 7.5 +
+  Libxc r2SCAN references as stored tests (`fc805fe`, seven cases, 7e-9 Ha/atom); batched eigensolver in
+  chunks of 64 (`145eebf`); ultrasoft forces against QE (2e-6 Ha/Bohr) and finite differences (`ea3ee4b`).
+- 28 Nov 2026, third external review (of `fc805fe`): projector forces by one contraction on the wavefunctions'
+  own basis and a single-precision Ritz solve for real wavefunctions (`70d279a`, 249 tests); pruned
+  transforms (`ead27e4`); stress from the half sphere (`0a03544`); the transforms along x in generated
+  register kernels fused with the local product (`3202753`, 277 tests). Not ported: direct Gram in the
+  mixed tail (2.9% in complex mode), conjugate reuse (within noise), exact repeated cells by k-mesh folding
+  (a user-level recipe), real orbitals at zone-boundary k-points.
+- 28 Nov 2026: warm restarts start in single precision, tau is extrapolated along the path, and SCF steps
+  whose density error is the eigenvectors' are repeated instead of mixed (`d4496a4`; corrected in
+  `0625135`: such a step is solved in double precision and at most three come in a row).
+- 28 Nov 2026, fourth external review (of `ea3ee4b`): the six strain derivatives of the projectors in one
+  reduction (`c4024f9`); fused transforms for complex wavefunctions at any k-points (`db892e7`), with the (psi, T psi)
+  pair exchanged inside a warp for meta-GGAs. Not ported yet: the smaller orbital grid for density cutoffs
+  above four times the wavefunction cutoff, the shrinking search block, the Ewald pair sums, tau mixing
+  (wants a tau residual and metallic and vacuum cases first).
+- 28 Nov 2026, fifth external review (of `3202753` / `c4024f9`): fifteen host waits removed from the
+  solvers (`cd8bcae`), symmetry search with periodic atom bins (`9a7dd77`), form-factor tables with shared
+  Bessel values (`a2d2d88`), forces and stress sharing their common terms, Ewald once per geometry and
+  tiled force sums (`5241cd1`, 280 tests). Not ported yet: the kinetic and atomic starting guesses (to be
+  selected per system: the kinetic start slowed ferromagnetic Fe), the body-centred orbital grid at the
+  standard cutoff (2.3% slower on Si64 at Gamma, 7% faster on shifted-k Si8).
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -458,12 +489,74 @@ device workspace per matrix of a batch whatever the matrix size (1123 kB at n = 
 512 k-points needed 685 MiB of scratch the estimate did not count. Batches are solved in chunks of 64 and
 the estimate counts that workspace (tests/test_review_findings.py).
 
+### Night of 28 Nov 2026: the external reviews' ports (unprofiled runs, second and third of three)
+
+SCF wall time on murphy. Step counts are those of the first column unless noted.
+
+| System | real wavefunctions (`cec27c9`) | single-precision Ritz (`70d279a`) | pruned transforms (`ead27e4`) | fused x transforms (`3202753`) | `5241cd1` |
+| --- | --- | --- | --- | --- | --- |
+| Si64, PBE | 3.28 s | 2.98 s | 2.59 s | 2.27 s | 2.25 s |
+| Si64, r2SCAN | 4.46 s | 4.17 s | 3.36 s | 2.71 s | 2.70 s |
+| LiF64, PBE | 3.88 s | 3.51 s | 3.00 s | 2.33 s | 2.24 s |
+| LiF64, r2SCAN | | 5.71 s | 4.51 s | 3.29 s | 3.24 s |
+| Li54, PBE | 1.43 s | 1.35 s | 1.11 s | 0.94 s | 0.92 s |
+| Si8, PBE | 0.205 s | 0.166 s | 0.176 s (17 steps for 16) | 0.163 s | 0.152 s |
+| LiF8, r2SCAN | 0.233 s | | 0.191 s | 0.184 s | 0.181 s |
+| Si216, PBE | 70.2 s | 66.4 s | 61.4 s | 57.7 s | 60.6 s (21 steps for 20) |
+
+The fused kernels in double precision as well are worth another 0.3 to 1.5% (the default); Si216 (line
+length 108, more values than a thread has registers in single precision) still gains 6%.
+
+Forces and stress of the converged state, one call:
+
+| System | before (`ead27e4`) | stress on the half sphere (`0a03544`) | six strain derivatives (`c4024f9`) | shared terms, tiles (`5241cd1`) |
+| --- | --- | --- | --- | --- |
+| Si64, PBE | 0.477 s | 0.116 s | 0.08 s | 0.044 s |
+| Si64, r2SCAN | 0.551 s | 0.150 s | 0.108 s | 0.078 s |
+| LiF64, PBE | 0.766 s | 0.207 s | | 0.081 s |
+| LiF64, r2SCAN | 0.940 s | 0.296 s | 0.229 s | 0.157 s |
+| Li54, PBE | 0.458 s | 0.127 s | 0.080 s | 0.047 s |
+| Si216, PBE | 12.8 s | 2.31 s | | 1.02 s |
+
+Warm restarts along a path (`tools/bench_path.py`, 0.01 Bohr rms per coordinate and step; setup or move plus
+SCF per geometry, at `c4024f9`):
+
+| System | double precision throughout | single-precision start (default) | cold start |
+| --- | --- | --- | --- |
+| Si64, PBE | 2.31 s | 1.84 s | 3.44 s |
+| LiF64, PBE | 2.64 s | 2.08 s | 2.39 s |
+| Si64, r2SCAN | 2.66 s | 2.12 s | 4.38 s |
+| Li54, PBE | 1.17 s | 0.87 s | 1.14 s |
+
+Repeated SCF steps (`eig_noise_ratio = 5`), measured:
+- Moving a two-atom silicon cell back to positions it had (the fit of the steps then reproduces the stored
+  density, and the first step's density error is the wavefunctions' alone): 23 steps before (32 with
+  r2SCAN, whose tau was not extrapolated then), 4 after. The noise of that first step had stayed in the
+  mixer's history for its length. Along a uniform motion of the same cell with the single-precision start:
+  16 to 18 steps before, 11 after (10 in double precision throughout).
+- The warm steps of the 64-atom paths above are unchanged by it (1.838 against 1.839 s).
+- Cold starts at the tight tolerances of the path benchmark: LiF64 PBE one step more (11 to 12, 2.40 to
+  2.56 s), Si64 PBE none to two more (3.45 to 3.53 s), Si64 r2SCAN five to ten fewer (4.38 to 3.34 s). At
+  the default tolerances of `tools/bench.py` nothing changes.
+- It trapped one calculation before the correction: spin-polarised Fe on 27 k-points, once the fused
+  complex transforms had changed the rounding. A single-precision solve ended with a larger residual than
+  it began (3e-4 to 1.4e-3 in four iterations, where the dense transforms gave 3.9e-5 in two), the step was
+  repeated in single precision at the same potential, and the residual rose to 3e-2 and stayed. Since then
+  a repeated step is always solved in double precision. Open: why that single-precision solve regressed;
+  the SCF without the rule recovered from it in the next step (12 steps in all).
+
+Profile of Si64 r2SCAN at `5241cd1` (2.70 s): dense eigensolver 0.36 s (40 calls, double precision, the tail),
+orthonormalisation in single precision 0.35 s, potential 0.25 s and the energies of the output density
+0.24 s (32 evaluations of the r2SCAN kernel on 373k points), density 0.23 s, the tail's Gram terms 0.21 s
+and updates 0.19 s, single-precision transforms 0.19 s (0.76 s before pruning and fusion).
+
 ## 10. Next stage (written 28 Nov 2026, evening)
 
 ### Ultrasoft, then PAW
 
-State (28 Nov 2026, late): steps 1 to 5 below are built for energies and step 6's energy gate is passed.
-Not built for ultrasoft data sets: forces and stress (refused), symmetry-reduced k-points (refused: becsum
+State (28 Nov 2026, late): steps 1 to 5 below are built for energies and step 6's energy gate is passed;
+forces are built and gated (`ea3ee4b`).
+Not built for ultrasoft data sets: stress (refused), symmetry-reduced k-points (refused: becsum
 is not symmetrised), the mixed-precision tail solver (the double-precision LOBPCG finishes), real
 wavefunctions at Gamma, meta-GGAs, DFT+U, pseudised inner augmentation functions (`nqf > 0`), and the
 screened D and augmentation density are plain loops over atoms, pairs and G (fine for small cells).
@@ -492,22 +585,33 @@ Si: 4 projectors, l_max_aug = 2, BESSEL shape, 2342-point logarithmic mesh), whi
    waves, angular quadrature for the XC of non-spherical densities), their contribution to D_ij, the
    compensation charges' multipoles; r2SCAN on-site needs the on-site kinetic energy densities.
 
-### Speed candidates not done (in the order I would try them)
+### Speed candidates not done (state of the night of 28 Nov 2026)
 
-- The dense eigensolver is the largest single item of a Gamma-point run with real wavefunctions (Si64:
-  0.80 of 3.28 s, 88 calls of a 459 x 459 real symmetric problem). To measure on a workstation: selected
-  eigenpairs (the lowest third), a single-precision solve in the single-precision phase.
-- Warm starts: wavefunction extrapolation (psi_n + a (psi_n - psi_n-1 U) with the Loewdin alignment U); a
-  warm SCF spends 12 steps in the tail solver from a density error of 3e-4.
-- Locking of converged bands in the LOBPCG (H is applied to every band in every iteration).
-- The first review's remaining items: one contraction of the projectors for forces and stress, Ewald once
-  per geometry, a Hermitian rank-k product for T^H T, zero-weight bands left out of the density.
-- The second review's: starting wavefunctions from a diagonalisation in a small plane-wave set (helped
-  LiF64 by 12% and H2, slowed water, lost the triplet of O2 with too few plane waves: needs a kinetic
-  cutoff for the trial set and a fallback); the charge on the sphere reused between mixing and the next
-  potential.
-- A smaller FFT lattice for the wavefunction transforms (body-centred sampling: 72^3 -> 54 x 54 x 108).
+From the profile of Si64 r2SCAN (section 9), in the order I would try them:
+- The shrinking search block of the fourth review (bands that have converged leave W and P): 7 to 8% of a
+  64-atom SCF on its measurements, 1% slower on metallic Li54. It acts on the three largest items left
+  (the tail's eigenproblems, the orthonormalisation, the Gram terms).
+- An energy-only XC kernel: the energies of the output density evaluate the whole r2SCAN kernel with its
+  derivatives (0.24 of 2.70 s).
+- The density with the fused inverse transform (accumulating in the kernel), and in single precision
+  while the wavefunctions are.
+- Starting guesses (fifth review): low-kinetic-energy plane waves for simple metals (Li54: 20 or 21 steps
+  to 14), atomic trial orbitals elsewhere; slower on ferromagnetic Fe, so selected per system.
+- The smaller orbital grid: for density cutoffs above four times the wavefunction cutoff (ultrasoft: 8 to
+  12 times) the Hamiltonian and the density accumulation on a grid that holds the momentum transfers only
+  (fourth review: 2.2 times on r2SCAN Si8 at eight times the cutoff together with the fused transforms);
+  body-centred sampling at the standard cutoff by grid shape (fifth review).
+- Ewald with unordered pairs and one of each G, -G (fourth review: 3 to 4 times on the sum itself, 95 to
+  23 ms for 512 atoms).
+- tau mixed with the density's Anderson coefficients (fourth review: 7% on Si64, slower on two other
+  cases; wants a tau residual in the convergence test first).
+- Warm starts: wavefunction extrapolation (psi_n + a (psi_n - psi_n-1 U) with the Loewdin alignment U).
+- A direct Gram product in the mixed tail (third review: 2.9% in complex mode), a Hermitian rank-k product
+  for T^H T, zero-weight bands left out of the density.
+- Fewer empty bands for gapped ground states is the user's choice today (`nbands`; LiF64 with 164 instead
+  of 192 bands: 9% of a single point on the fifth review's measurements).
 - Hubbard shells with real wavefunctions (a system with U falls back to complex ones).
+- Open from this night: the single-precision LOBPCG solve that ended worse than it began (section 9).
 
 ### Precision programme (second review), not done
 
