@@ -7,6 +7,10 @@
 //   charge:        alpha G^2 / (G^2 + q0^2)   (Kerker; q0 = 0 gives plain linear mixing)
 //   magnetisation: alpha_mag                   (no long-wavelength suppression)
 // The history is restarted when its Gram matrix becomes ill-conditioned.
+//
+// Auxiliary quantities (the Hubbard occupations of DFT+U) can ride along: a host vector that enters the
+// inner products with the weight 1 / Omega^2 per element (an occupation counts like the density n / Omega),
+// is combined with the same Anderson coefficients and takes the step alpha.
 #pragma once
 #include <vector>
 
@@ -21,6 +25,7 @@ struct MixerOptions {
   double kerker_q0 = 0.0;  // Bohr^-1; 0: no Kerker damping
   double metric_q1 = 0.8;  // Bohr^-1 (about 1.5 A^-1)
   int history = 8;
+  double aux_weight = 1.0; // weight of auxiliary quantities in the inner products, in units of 1 / Omega^2
 };
 
 class Mixer {
@@ -29,7 +34,10 @@ class Mixer {
 
   // x_in, x_out: [ncomp][ng] on the device (component 0 the charge, component 1 the magnetisation).
   // Writes the next input into x_next (may alias x_in). Returns the weighted residual norm.
-  double mix(const c64* x_in, const c64* x_out, c64* x_next);
+  double mix(const c64* x_in, const c64* x_out, c64* x_next) { return mix(x_in, x_out, x_next, nullptr, nullptr, nullptr); }
+  // The same with auxiliary quantities (all three vectors given, of equal length, or all null).
+  double mix(const c64* x_in, const c64* x_out, c64* x_next, const std::vector<double>* aux_in,
+             const std::vector<double>* aux_out, std::vector<double>* aux_next);
   void reset() { count_ = 0; }
   int history_size() const { return count_; }
   // Weighted inner product (real part). Public because it holds a device lambda (nvcc refuses those in
@@ -49,6 +57,9 @@ class Mixer {
   c64* res_;      // work
   int count_ = 0, head_ = 0;
   bool have_last_ = false;
+  // auxiliary quantities (host): differences of inputs and of residuals per history slot, previous values
+  std::vector<std::vector<double>> hist_ax_, hist_ar_;
+  std::vector<double> last_ax_, last_ar_;
 };
 
 }  // namespace ldft

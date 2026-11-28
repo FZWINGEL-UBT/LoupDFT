@@ -104,6 +104,41 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     double* rho = ar.alloc<double>(2 * nspin * n);
     density->build(x, w, nb, rho, rho + nspin * n);
     d.download(out, rho, 2 * nspin * n * 8);
+  } else if (op == "hubbard_ns") {
+    // in: weight[nks][nb] doubles, then x[nks][nb][npw_pad] complex; out: occupations [nspin][natoms][nm][nm]
+    LDFT_REQUIRE(hubbard != nullptr, "no Hubbard shells in this system");
+    const i64 nks = static_cast<i64>(nspin) * basis->nk(), np = basis->npw_pad();
+    LDFT_REQUIRE(in_bytes % (nks * (8 + np * 16)) == 0, "hubbard_ns: input size does not fit");
+    const int nb = static_cast<int>(in_bytes / (nks * (8 + np * 16)));
+    need(nks * nb * (8 + np * 16), static_cast<i64>(hubbard->size()) * 8);
+    // separate device arrays: the wavefunctions go through cuBLAS, which needs them aligned to 16 bytes
+    // (an offset of nks * nb * 8 bytes into one buffer is not, for odd nks * nb)
+    double* w = ar.alloc<double>(nks * nb);
+    c64* x = ar.alloc<c64>(nks * nb * np);
+    d.upload(w, in, nks * nb * 8);
+    d.upload(x, static_cast<const char*>(in) + nks * nb * 8, nks * nb * np * 16);
+    std::vector<double> ns;
+    hubbard->occupations(x, w, nb, ns);
+    std::memcpy(out, ns.data(), ns.size() * 8);
+  } else if (op == "hubbard_apply") {
+    // in: occupations [nspin][natoms][nm][nm] doubles, then x; out: V_U[ns] x, then E_U[ns] (as one complex)
+    LDFT_REQUIRE(hubbard != nullptr, "no Hubbard shells in this system");
+    const i64 nks = static_cast<i64>(nspin) * basis->nk(), np = basis->npw_pad();
+    const i64 nsb = static_cast<i64>(hubbard->size()) * 8;
+    const i64 xbytes = in_bytes - nsb;
+    LDFT_REQUIRE(xbytes > 0 && xbytes % (nks * np * 16) == 0, "hubbard_apply: input size does not fit");
+    const int nb = static_cast<int>(xbytes / (nks * np * 16));
+    need(nsb + nks * nb * np * 16, nks * nb * np * 16 + 16);
+    std::vector<double> ns(hubbard->size());
+    std::memcpy(ns.data(), in, nsb);
+    c64* x = ar.alloc<c64>(nks * nb * np);
+    d.upload(x, static_cast<const char*>(in) + nsb, nks * nb * np * 16);
+    c64* hx = ar.alloc_zero<c64>(nks * nb * np);
+    hubbard->set_potential(ns);
+    ham->add_projectors(hubbard->projectors(), x, hx, nb);
+    d.download(out, hx, nks * nb * np * 16);
+    const double tail[2] = {hubbard->energy(ns), 0.0};
+    std::memcpy(static_cast<char*>(out) + nks * nb * np * 16, tail, 16);
   } else if (op == "apply_h" || op == "apply_h_local") {
     // in: veff[nspin][nfft] doubles, then x[nks][nb][npw_pad] complex; out: H x
     const i64 nks = static_cast<i64>(nspin) * basis->nk(), np = basis->npw_pad();

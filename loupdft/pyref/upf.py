@@ -25,6 +25,10 @@ class Upf:
     rbeta: list = field(default_factory=list)  # r * beta(r)
     beta_cut: list = field(default_factory=list)
     dij: np.ndarray | None = None  # Ha
+    wfc_label: list = field(default_factory=list)  # atomic wavefunctions: label, l, occupation, r * chi(r)
+    wfc_l: list = field(default_factory=list)
+    wfc_occ: list = field(default_factory=list)
+    rchi: list = field(default_factory=list)
 
     @property
     def msh(self) -> int:
@@ -77,4 +81,12 @@ def read_upf(path) -> Upf:
         u.rbeta.append(b)
     if nbeta:
         u.dij = _block(text, "PP_DIJ")[1].reshape(nbeta, nbeta) * RY
+    for i in range(1, int(head.get("number_of_wfc", 0)) + 1):
+        a, c = _block(text, f"PP_CHI.{i}")
+        if a is None or len(c) != mesh:
+            continue
+        u.wfc_label.append(a.get("label", "").upper())
+        u.wfc_l.append(int(a["l"]))
+        u.wfc_occ.append(float(a.get("occupation", "0").replace("D", "E")))
+        u.rchi.append(c)
     return u

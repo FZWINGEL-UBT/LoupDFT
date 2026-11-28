@@ -36,6 +36,9 @@ class Hamiltonian {
     vtau_ = vtau;
   }
   bool has_tau() const { return vtau_ != nullptr; }
+  // A second projector set applied like the pseudopotential's (the Hubbard shells of DFT+U); null: none.
+  void set_hubbard(const NonlocalProjectors* hub) { hub_ = hub; }
+  const NonlocalProjectors* hubbard() const { return hub_; }
   // int v_tau,s(r) sum_n w_n Re[d_a psi_n^* d_b psi_n](r) d^3r summed over spins, as six components
   // (xx, yy, zz, yz, xz, xy): the strain derivative of the kinetic energy density, times -1. Zero without
   // a v_tau.
@@ -49,6 +52,9 @@ class Hamiltonian {
   void apply_local(const Cplx<R>* x, Cplx<R>* hx, int nband);
   template <class R>
   void add_nonlocal(const Cplx<R>* x, Cplx<R>* hx, int nband);
+  // hx += B D B^H x for one projector set
+  template <class R>
+  void add_projectors(const NonlocalProjectors& nl, const Cplx<R>* x, Cplx<R>* hx, int nband);
 
   i64 napply() const { return napply_; }  // wavefunctions H was applied to so far
 
@@ -60,6 +66,7 @@ class Hamiltonian {
   int nspin_;
   const double* veff_ = nullptr;
   const double* vtau_ = nullptr;
+  const NonlocalProjectors* hub_ = nullptr;
   i64 napply_ = 0;
 };
 

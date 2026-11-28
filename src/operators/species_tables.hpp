@@ -32,16 +32,20 @@ class SpeciesTables {
   // betas of species s: [beta_offset(s), beta_offset(s + 1))
   int beta_offset(int s) const { return beta_off_[s]; }
   int nbeta_total() const { return beta_off_.back(); }
+  // atomic wavefunctions of species s: [wfc_offset(s), wfc_offset(s + 1)) of d_wfcs()
+  const BetaView* d_wfcs() const { return d_wfcs_; }
+  int wfc_offset(int s) const { return wfc_off_[s]; }
   bool nlcc(int s) const { return nlcc_[s]; }
   double zval(int s) const { return zval_[s]; }
 
  private:
   int nspecies_ = 0;
-  std::vector<int> beta_off_;
+  std::vector<int> beta_off_, wfc_off_;
   std::vector<bool> nlcc_;
   std::vector<double> zval_;
   SpeciesView* d_species_ = nullptr;
   BetaView* d_betas_ = nullptr;
+  BetaView* d_wfcs_ = nullptr;
 };
 
 }  // namespace ldft

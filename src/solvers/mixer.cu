@@ -32,12 +32,30 @@ double Mixer::dot(const c64* a, const c64* b) const {
   return s[0];
 }
 
-double Mixer::mix(const c64* x_in, const c64* x_out, c64* x_next) {
+double Mixer::mix(const c64* x_in, const c64* x_out, c64* x_next, const std::vector<double>* aux_in,
+                  const std::vector<double>* aux_out, std::vector<double>* aux_next) {
   const i64 len = len_;
   const int ng = ng_, hist = opt_.history;
   c64 *res = res_, *last_x = last_x_, *last_r = last_r_;
   parallel_for(dev_, len, [=] __device__(i64 i) { res[i] = x_out[i] - x_in[i]; });
-  const double rnorm = std::sqrt(std::max(0.0, dot(res, res)));
+  // auxiliary quantities: residual and inner product on the host
+  const bool aux = aux_in != nullptr;
+  LDFT_REQUIRE(!aux || (aux_out && aux_next && aux_in->size() == aux_out->size()), "mixer: auxiliary vectors do not fit");
+  const std::size_t na = aux ? aux_in->size() : 0;
+  const double vol = basis_.lattice().volume();
+  const double aw = opt_.aux_weight / (vol * vol);
+  auto adot = [&](const std::vector<double>& a, const std::vector<double>& b) {
+    double t = 0.0;
+    for (std::size_t i = 0; i < na; ++i) t += a[i] * b[i];
+    return aw * t;
+  };
+  std::vector<double> ares(na);
+  for (std::size_t i = 0; i < na; ++i) ares[i] = (*aux_out)[i] - (*aux_in)[i];
+  if (aux && hist_ax_.empty()) {
+    hist_ax_.assign(hist, std::vector<double>(na, 0.0));
+    hist_ar_.assign(hist, std::vector<double>(na, 0.0));
+  }
+  const double rnorm = std::sqrt(std::max(0.0, dot(res, res) + (aux ? adot(ares, ares) : 0.0)));
 
   if (have_last_) {
     // store the newest differences
@@ -47,6 +65,10 @@ double Mixer::mix(const c64* x_in, const c64* x_out, c64* x_next) {
       hx[i] = x_in[i] - last_x[i];
       hr[i] = res[i] - last_r[i];
     });
+    for (std::size_t i = 0; i < na; ++i) {
+      hist_ax_[head_][i] = (*aux_in)[i] - last_ax_[i];
+      hist_ar_[head_][i] = ares[i] - last_ar_[i];
+    }
     head_ = (head_ + 1) % hist;
     count_ = std::min(count_ + 1, hist);
   }
@@ -55,6 +77,10 @@ double Mixer::mix(const c64* x_in, const c64* x_out, c64* x_next) {
     last_r[i] = res[i];
   });
   have_last_ = true;
+  if (aux) {
+    last_ax_ = *aux_in;
+    last_ar_ = ares;
+  }
 
   // least squares for the Anderson coefficients gamma: min | R - sum_j gamma_j dR_j |
   std::vector<double> gamma;
@@ -62,8 +88,10 @@ double Mixer::mix(const c64* x_in, const c64* x_out, c64* x_next) {
   if (m > 0) {
     std::vector<double> a(static_cast<std::size_t>(m) * m), b(m);
     for (int i = 0; i < m; ++i) {
-      b[i] = dot(hist_r_ + i * len, res);
-      for (int j = i; j < m; ++j) a[i * m + j] = a[j * m + i] = dot(hist_r_ + i * len, hist_r_ + j * len);
+      b[i] = dot(hist_r_ + i * len, res) + (aux ? adot(hist_ar_[i], ares) : 0.0);
+      for (int j = i; j < m; ++j)
+        a[i * m + j] = a[j * m + i] =
+            dot(hist_r_ + i * len, hist_r_ + j * len) + (aux ? adot(hist_ar_[i], hist_ar_[j]) : 0.0);
     }
     double dmax = 0.0, dmin = 1e300;
     for (int i = 0; i < m; ++i) {
@@ -134,6 +162,16 @@ double Mixer::mix(const c64* x_in, const c64* x_out, c64* x_next) {
     }
     xbar[i] += res[i] * p;
   });
+  if (aux) {
+    std::vector<double> next = *aux_in;
+    for (int j = 0; j < m; ++j)
+      for (std::size_t i = 0; i < na; ++i) {
+        next[i] -= gamma[j] * hist_ax_[j][i];
+        ares[i] -= gamma[j] * hist_ar_[j][i];
+      }
+    for (std::size_t i = 0; i < na; ++i) next[i] += alpha * ares[i];
+    *aux_next = std::move(next);
+  }
   return rnorm;
 }
 

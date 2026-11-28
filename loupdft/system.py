@@ -150,6 +150,7 @@ class System:
         nks = self.get_i("nspin") * self.nk
         nb = self.get_i("nbands")
         res = {k: self.get_d(k) for k in ("energy", "e_band", "e_one", "e_hartree", "e_xc", "e_local", "e_ewald",
+                                         "e_hubbard", "hubbard_err",
                                          "smearing_term", "fermi", "rho_err", "scf_de", "eig_residual",
                                          "magnetization", "abs_magnetization")}
         res["converged"] = bool(self.get_i("scf_converged"))
@@ -160,14 +161,19 @@ class System:
         res["occupations"] = self.array("occupations", np.float64, (nks, nb))
         return res
 
+    def hubbard_occupations(self) -> np.ndarray:
+        """DFT+U occupations of the last SCF state: [nspin, natoms, nmax, nmax] (zero blocks without U)."""
+        nm = self.get_i("hubbard_nmax")
+        return self.array("hubbard_ns", np.float64, (self.get_i("nspin"), len(self.atom_species), nm, nm))
+
     def forces_and_stress(self) -> dict:
         """Forces (natoms, 3) in Ha/Bohr and stress (3, 3) in Ha/Bohr^3 of the last SCF state, with terms."""
         check(lib().ldft_system_forces(self._h))
         nat = len(self.atom_species)
         out = {"forces": self.array("forces", np.float64, (nat, 3)), "stress": self.array("stress", np.float64, (3, 3))}
-        for t in ("ewald", "local", "core", "nonlocal"):
+        for t in ("ewald", "local", "core", "nonlocal", "hubbard"):
             out["forces_" + t] = self.array("forces_" + t, np.float64, (nat, 3))
-        for t in ("kinetic", "hartree", "local", "xc", "core", "nonlocal", "ewald"):
+        for t in ("kinetic", "hartree", "local", "xc", "core", "nonlocal", "hubbard", "ewald"):
             out["stress_" + t] = self.array("stress_" + t, np.float64, (3, 3))
         return out
 

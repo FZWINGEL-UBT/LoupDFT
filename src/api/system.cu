@@ -1,6 +1,7 @@
 #include "api/system.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 
@@ -19,8 +20,15 @@ void System::set_d(const std::string& key, double v) {
   else if (key == "mix_alpha_mag") params.scf.mixer.alpha_mag = v;
   else if (key == "mix_kerker_q0") params.scf.mixer.kerker_q0 = v;
   else if (key == "mix_metric_q1") params.scf.mixer.metric_q1 = v;
+  else if (key == "mix_aux_weight") params.scf.mixer.aux_weight = v;
   else if (key == "eig_tol_floor") params.scf.eig_tol_floor = v;
+  else if (key == "eig_tol_factor") params.scf.eig_tol_factor = v;
   else if (key == "fp32_until") params.scf.fp32_until = v;
+  else if (key.rfind("hubbard_u:", 0) == 0) {
+    const std::size_t i = std::stoul(key.substr(10));
+    if (hubbard_u.size() <= i) hubbard_u.resize(i + 1, 0.0);
+    hubbard_u[i] = v;
+  }
   else if (key.rfind("start_mag:", 0) == 0) {
     const std::size_t i = std::stoul(key.substr(10));
     if (params.scf.start_mag.size() <= i) params.scf.start_mag.resize(i + 1, 0.0);
@@ -57,6 +65,11 @@ void System::set_s(const std::string& key, const std::string& v) {
   else if (key == "smearing") params.smearing = v;
   else if (key == "eigensolver") params.eigensolver = v;
   else if (key == "precision") params.precision = v;
+  else if (key.rfind("hubbard_shell:", 0) == 0) {
+    const std::size_t i = std::stoul(key.substr(14));
+    if (hubbard_shell.size() <= i) hubbard_shell.resize(i + 1);
+    hubbard_shell[i] = v;
+  }
   else LDFT_FAIL("unknown string parameter '" << key << "'");
 }
 
@@ -108,6 +121,10 @@ void System::commit() {
   LDFT_REQUIRE(params.ecut > 0.0, "no plane-wave cutoff set (ecut)");
   LDFT_REQUIRE(params.nspin == 1 || params.nspin == 2, "nspin must be 1 or 2");
   lat = Lattice(cell);
+  bool with_u = false;
+  for (double u : hubbard_u) with_u = with_u || u != 0.0;
+  // the Hubbard occupations are not symmetrised: no space-group reduction with U
+  if (with_u) use_symmetry = false;
   symmetry = use_symmetry ? Symmetry::find(lat, atom_species, atom_frac) : Symmetry();
   if (use_symmetry && !symmetry_all_translations) {
     std::array<int, 3> dims = params.fft;
@@ -177,6 +194,26 @@ void System::commit() {
   const bool mixed = params.precision == "mixed" && params.eigensolver == "lobpcg";
   nonlocal = std::make_unique<NonlocalProjectors>(*dev, *basis, *tables, species, *atoms, mixed);
   ham = std::make_unique<Hamiltonian>(*dev, *wfft, *nonlocal, params.nspin);
+  if (with_u) {
+    std::vector<int> shell(species.size(), -1);
+    std::vector<double> u(species.size(), 0.0);
+    for (std::size_t s = 0; s < species.size(); ++s) {
+      if (s >= hubbard_u.size() || hubbard_u[s] == 0.0) continue;
+      LDFT_REQUIRE(s < hubbard_shell.size() && !hubbard_shell[s].empty(),
+                   "DFT+U: species " << s << " has a U but no shell (hubbard_shell:" << s << ")");
+      auto upper = [](std::string t) {
+        for (char& ch : t) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        return t;
+      };
+      for (std::size_t w = 0; w < species[s].wfcs.size(); ++w)
+        if (upper(species[s].wfcs[w].label) == upper(hubbard_shell[s])) shell[s] = static_cast<int>(w);
+      LDFT_REQUIRE(shell[s] >= 0, "DFT+U: the pseudopotential of species " << s << " has no atomic wavefunction '"
+                                      << hubbard_shell[s] << "'");
+      u[s] = hubbard_u[s];
+    }
+    hubbard = std::make_unique<HubbardU>(*dev, *basis, *tables, species, *atoms, shell, u, params.nspin, mixed);
+    ham->set_hubbard(&hubbard->projectors());
+  }
   density = std::make_unique<DensityBuilder>(*dev, *wfft, params.nspin);
   std::function<void()> promote;
   if (params.eigensolver == "lobpcg") {
@@ -198,7 +235,7 @@ void System::commit() {
   else LDFT_FAIL("unknown eigensolver '" << params.eigensolver << "'");
   symmetrizer = std::make_unique<DensitySymmetrizer>(*dev, *basis, symmetry);
   scf_driver = std::make_unique<ScfDriver>(*dev, *grid, *ions, *potential, *ham, *density, *davidson, *atoms, *tables,
-                                           nelec, symmetrizer.get(), solver32.get(), promote);
+                                           nelec, symmetrizer.get(), solver32.get(), promote, hubbard.get());
 }
 
 void System::forces_and_stress() {
@@ -227,6 +264,7 @@ i64 System::get_i(const std::string& key) const {
   LDFT_REQUIRE(committed(), "system not committed");
   if (key == "nk") return basis->nk();
   if (key == "nsym") return symmetry.nops();
+  if (key == "hubbard_nmax") return hubbard ? hubbard->nmax() : 0;
   if (key == "scf_converged") return last_scf.converged ? 1 : 0;
   if (key == "scf_iterations") return last_scf.iterations;
   if (key == "h_applications") return last_scf.h_applications;
@@ -267,6 +305,8 @@ double System::get_d(const std::string& key) const {
   if (key == "e_xc") return last_scf.e_xc;
   if (key == "e_local") return last_scf.e_local;
   if (key == "e_ewald") return last_scf.e_ewald;
+  if (key == "e_hubbard") return last_scf.e_hubbard;
+  if (key == "hubbard_err") return last_scf.hubbard_err;
   if (key == "smearing_term") return last_scf.smearing_term;
   if (key == "fermi") return last_scf.fermi;
   if (key == "rho_err") return last_scf.rho_err;
@@ -325,6 +365,9 @@ void System::get_array(const std::string& name, int index, void* buf, i64 bytes)
   if (name == "forces_local") return vec3s(last_forces.local);
   if (name == "forces_core") return vec3s(last_forces.core);
   if (name == "forces_nonlocal") return vec3s(last_forces.nonlocal);
+  if (name == "forces_hubbard") return vec3s(last_forces.hubbard);
+  if (name == "stress_hubbard") return mat3(last_stress.hubbard);
+  if (name == "hubbard_ns") return copy_host(last_scf.hubbard_ns, buf, bytes, name);
   if (name == "stress") return mat3(last_stress.total);
   if (name == "stress_kinetic") return mat3(last_stress.kinetic);
   if (name == "stress_hartree") return mat3(last_stress.hartree);

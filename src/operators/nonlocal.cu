@@ -10,32 +10,16 @@ namespace ldft {
 
 NonlocalProjectors::NonlocalProjectors(Device& dev, const PwBasis& basis, const SpeciesTables& tables,
                                        const std::vector<Species>& species, const AtomList& atoms, bool with_single)
-    : dev_(dev), basis_(basis), tables_(tables), npw_pad_(basis.npw_pad()), natoms_(atoms.natoms()) {
-  std::vector<i32> p_atom, p_beta, p_l, p_lm, p_local, a_off, a_n;
-  for (int a = 0; a < natoms_; ++a) {
-    const int s = atoms.species()[a];
-    const Species& sp = species[s];
-    a_off.push_back(static_cast<i32>(p_atom.size()));
-    int local = 0;
-    for (int b = 0; b < sp.nbeta(); ++b) {
-      const int l = sp.betas[b].l;
-      for (int m = -l; m <= l; ++m) {
-        p_atom.push_back(a);
-        p_beta.push_back(tables.beta_offset(s) + b);
-        p_l.push_back(l);
-        p_lm.push_back(lm_index(l, m));
-        p_local.push_back(local++);
-        proj_atom_.push_back(a);
-      }
-    }
-    a_n.push_back(local);
-    nmax_ = std::max(nmax_, local);
+    : dev_(dev), basis_(basis), views_(tables.d_betas()), npw_pad_(basis.npw_pad()), natoms_(atoms.natoms()) {
+  std::vector<std::vector<ProjectorChannel>> channels(species.size());
+  int nmax = 0;
+  for (std::size_t s = 0; s < species.size(); ++s) {
+    for (int b = 0; b < species[s].nbeta(); ++b)
+      channels[s].push_back({tables.beta_offset(static_cast<int>(s)) + b, species[s].betas[b].l});
+    nmax = std::max(nmax, species[s].nproj());
   }
-  nproj_ = static_cast<int>(p_atom.size());
-  if (nproj_ == 0) return;
-
   // coupling blocks: D^a_{(b m),(b' m')} = dij[b][b'] if (l, m) = (l', m')
-  std::vector<double> dmat(static_cast<std::size_t>(natoms_) * nmax_ * nmax_, 0.0);
+  std::vector<double> dmat(static_cast<std::size_t>(natoms_) * nmax * nmax, 0.0);
   for (int a = 0; a < natoms_; ++a) {
     const Species& sp = species[atoms.species()[a]];
     int i = 0;
@@ -45,14 +29,50 @@ NonlocalProjectors::NonlocalProjectors(Device& dev, const PwBasis& basis, const 
         for (int b2 = 0; b2 < sp.nbeta(); ++b2)
           for (int m2 = -sp.betas[b2].l; m2 <= sp.betas[b2].l; ++m2, ++j)
             if (sp.betas[b].l == sp.betas[b2].l && m == m2)
-              dmat[(static_cast<std::size_t>(a) * nmax_ + i) * nmax_ + j] = sp.dij[b * sp.nbeta() + b2];
+              dmat[(static_cast<std::size_t>(a) * nmax + i) * nmax + j] = sp.dij[b * sp.nbeta() + b2];
       }
   }
+  init(channels, atoms, &dmat, with_single);
+}
 
-  Arena& ar = dev.arena();
+NonlocalProjectors::NonlocalProjectors(Device& dev, const PwBasis& basis, const BetaView* views,
+                                       const std::vector<std::vector<ProjectorChannel>>& channels,
+                                       const AtomList& atoms, int nspin_d, bool with_single)
+    : dev_(dev), basis_(basis), views_(views), npw_pad_(basis.npw_pad()), natoms_(atoms.natoms()), nspin_d_(nspin_d) {
+  LDFT_REQUIRE(nspin_d == 1 || nspin_d == 2, "one or two spin blocks of coupling matrices");
+  init(channels, atoms, nullptr, with_single);
+}
+
+void NonlocalProjectors::init(const std::vector<std::vector<ProjectorChannel>>& channels, const AtomList& atoms,
+                              const std::vector<double>* dmat, bool with_single) {
+  std::vector<i32> p_atom, p_beta, p_l, p_lm, p_local, a_off, a_n;
+  for (int a = 0; a < natoms_; ++a) {
+    const auto& ch = channels[atoms.species()[a]];
+    a_off.push_back(static_cast<i32>(p_atom.size()));
+    int local = 0;
+    for (const ProjectorChannel& c : ch) {
+      LDFT_REQUIRE(c.l >= 0 && c.l <= 3, "projector angular momentum " << c.l << " is not supported");
+      for (int m = -c.l; m <= c.l; ++m) {
+        p_atom.push_back(a);
+        p_beta.push_back(c.table);
+        p_l.push_back(c.l);
+        p_lm.push_back(lm_index(c.l, m));
+        p_local.push_back(local++);
+        proj_atom_.push_back(a);
+      }
+    }
+    a_n.push_back(local);
+    nmax_ = std::max(nmax_, local);
+  }
+  atom_off_.assign(a_off.begin(), a_off.end());
+  atom_n_.assign(a_n.begin(), a_n.end());
+  nproj_ = static_cast<int>(p_atom.size());
+  if (nproj_ == 0) return;
+
+  Arena& ar = dev_.arena();
   auto put = [&](const std::vector<i32>& v) {
     i32* d = ar.alloc<i32>(v.size());
-    dev.upload(d, v.data(), v.size() * sizeof(i32));
+    dev_.upload(d, v.data(), v.size() * sizeof(i32));
     return d;
   };
   d_proj_atom_ = put(p_atom);
@@ -62,11 +82,22 @@ NonlocalProjectors::NonlocalProjectors(Device& dev, const PwBasis& basis, const 
   d_proj_local_ = put(p_local);
   d_atom_off_ = put(a_off);
   d_atom_n_ = put(a_n);
-  d_dmat_ = ar.alloc<double>(dmat.size());
-  dev.upload(d_dmat_, dmat.data(), dmat.size() * sizeof(double));
-  d_table_ = ar.alloc<c64>(static_cast<i64>(basis.nk()) * nproj_ * npw_pad_);
-  if (with_single) d_table32_ = ar.alloc<c32>(static_cast<i64>(basis.nk()) * nproj_ * npw_pad_);
+  const std::size_t dsize = static_cast<std::size_t>(nspin_d_) * natoms_ * nmax_ * nmax_;
+  d_dmat_ = ar.alloc_zero<double>(dsize);
+  if (dmat) {
+    LDFT_REQUIRE(dmat->size() == dsize, "coupling matrices have the wrong size");
+    dev_.upload(d_dmat_, dmat->data(), dsize * sizeof(double));
+  }
+  d_table_ = ar.alloc<c64>(static_cast<i64>(basis_.nk()) * nproj_ * npw_pad_);
+  if (with_single) d_table32_ = ar.alloc<c32>(static_cast<i64>(basis_.nk()) * nproj_ * npw_pad_);
   update(atoms);
+}
+
+void NonlocalProjectors::set_dmat(const std::vector<double>& dmat) {
+  if (nproj_ == 0) return;
+  const std::size_t dsize = static_cast<std::size_t>(nspin_d_) * natoms_ * nmax_ * nmax_;
+  LDFT_REQUIRE(dmat.size() == dsize, "coupling matrices have the wrong size");
+  dev_.upload(d_dmat_, dmat.data(), dsize * sizeof(double));
 }
 
 void NonlocalProjectors::update(const AtomList& atoms) {
@@ -75,7 +106,7 @@ void NonlocalProjectors::update(const AtomList& atoms) {
   const double* kpg = basis_.d_kpg();
   const i32* fidx = basis_.d_fft_index();
   const double* cart = atoms.d_cart();
-  const BetaView* betas = tables_.d_betas();
+  const BetaView* betas = views_;
   const i32* p_atom = d_proj_atom_;
   const i32* p_beta = d_proj_beta_;
   const i32* p_l = d_proj_l_;
@@ -130,7 +161,7 @@ void NonlocalProjectors::strain_table(const AtomList& atoms, int ea, int eb, c64
   const double* kpg = basis_.d_kpg();
   const i32* fidx = basis_.d_fft_index();
   const double* cart = atoms.d_cart();
-  const BetaView* betas = tables_.d_betas();
+  const BetaView* betas = views_;
   const i32* p_atom = d_proj_atom_;
   const i32* p_beta = d_proj_beta_;
   const i32* p_l = d_proj_l_;

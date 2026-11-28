@@ -23,6 +23,7 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
   out.local.assign(natoms, zero);
   out.core.assign(natoms, zero);
   out.nonlocal.assign(natoms, zero);
+  out.hubbard.assign(natoms, zero);
   out.total.assign(natoms, zero);
 
   // ---- Ewald ----
@@ -86,10 +87,14 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
       }
   }
 
-  // ---- non-local term ----
-  const NonlocalProjectors& nl = ham_.nonlocal();
-  const int nproj = nl.nproj();
-  if (nproj > 0) {
+  // ---- non-local term, and the Hubbard term of DFT+U (the same formula over another projector set) ----
+  const NonlocalProjectors* sets[2] = {&ham_.nonlocal(), ham_.hubbard()};
+  std::vector<Vec3>* targets[2] = {&out.nonlocal, &out.hubbard};
+  for (int iset = 0; iset < 2; ++iset) {
+    if (!sets[iset] || sets[iset]->nproj() == 0) continue;
+    const NonlocalProjectors& nl = *sets[iset];
+    const int nproj = nl.nproj();
+    ArenaScope set_scope(dev_.arena());
     const int nk = basis.nk(), npw = basis.npw_pad(), nks = ham_.nks();
     const i64 nvec = static_cast<i64>(nks) * nband;
     const i64 sx = static_cast<i64>(nband) * npw, sp = static_cast<i64>(nband) * nproj;
@@ -123,12 +128,12 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
       for (int q = 0; q < nproj; ++q) gh[3 * q + c] = col[q];
     }
     for (int q = 0; q < nproj; ++q)
-      for (int c = 0; c < 3; ++c) out.nonlocal[nl.proj_atom()[q]][c] -= 2.0 * gh[3 * q + c];
+      for (int c = 0; c < 3; ++c) (*targets[iset])[nl.proj_atom()[q]][c] -= 2.0 * gh[3 * q + c];
   }
 
   for (int a = 0; a < natoms; ++a)
     for (int c = 0; c < 3; ++c)
-      out.total[a][c] = out.ewald[a][c] + out.local[a][c] + out.core[a][c] + out.nonlocal[a][c];
+      out.total[a][c] = out.ewald[a][c] + out.local[a][c] + out.core[a][c] + out.nonlocal[a][c] + out.hubbard[a][c];
   (void)vol;
   return out;
 }

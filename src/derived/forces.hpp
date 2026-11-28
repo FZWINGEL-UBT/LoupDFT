@@ -5,6 +5,7 @@
 //   local:      -Omega sum_G V_s(|G|) G Im[conj(rho(G)) exp(-i G.R_a)]
 //   core (NLCC): -4 pi sum_G rho_c,s(|G|) G Im[conj(v_xc(G)) exp(-i G.R_a)]   (v_xc: spin average)
 //   non-local:  -2 sum_ks w f sum_{i in a} Re[conj(dP_i) (D P)_i],  dP_i = sum_G conj(B_i) i (k+G) psi
+//   Hubbard (DFT+U): the non-local formula with the atomic shells as projectors and D = U (1/2 - n)
 // With a smearing these are derivatives of the free energy.
 #pragma once
 #include <vector>
@@ -21,7 +22,7 @@
 namespace ldft {
 
 struct ForceTerms {
-  std::vector<Vec3> ewald, local, core, nonlocal, total;
+  std::vector<Vec3> ewald, local, core, nonlocal, hubbard, total;
 };
 
 class Forces {

@@ -18,8 +18,9 @@ SpeciesTables::SpeciesTables(Device& dev, const std::vector<Species>& species, c
   LDFT_REQUIRE(nspecies_ > 0 && nspecies_ <= kMaxSpecies, "between 1 and " << kMaxSpecies << " species are supported");
   LDFT_REQUIRE(ff.size() == species.size(), "form factors missing for a species");
   std::vector<SpeciesView> sv(nspecies_);
-  std::vector<BetaView> bv;
+  std::vector<BetaView> bv, wv;
   beta_off_.assign(1, 0);
+  wfc_off_.assign(1, 0);
   for (int s = 0; s < nspecies_; ++s) {
     sv[s].vloc_sr = upload_table(dev, ff[s].vloc_sr);
     sv[s].rho_core = upload_table(dev, ff[s].rho_core);
@@ -31,11 +32,16 @@ SpeciesTables::SpeciesTables(Device& dev, const std::vector<Species>& species, c
     zval_.push_back(species[s].zval);
     for (int b = 0; b < species[s].nbeta(); ++b) bv.push_back({upload_table(dev, ff[s].beta[b]), species[s].betas[b].l});
     beta_off_.push_back(static_cast<int>(bv.size()));
+    for (std::size_t w = 0; w < species[s].wfcs.size(); ++w)
+      wv.push_back({upload_table(dev, ff[s].wfc[w]), species[s].wfcs[w].l});
+    wfc_off_.push_back(static_cast<int>(wv.size()));
   }
   d_species_ = dev.arena().alloc<SpeciesView>(nspecies_);
   dev.upload(d_species_, sv.data(), sv.size() * sizeof(SpeciesView));
   d_betas_ = dev.arena().alloc<BetaView>(bv.empty() ? 1 : bv.size());
   if (!bv.empty()) dev.upload(d_betas_, bv.data(), bv.size() * sizeof(BetaView));
+  d_wfcs_ = dev.arena().alloc<BetaView>(wv.empty() ? 1 : wv.size());
+  if (!wv.empty()) dev.upload(d_wfcs_, wv.data(), wv.size() * sizeof(BetaView));
 }
 
 }  // namespace ldft

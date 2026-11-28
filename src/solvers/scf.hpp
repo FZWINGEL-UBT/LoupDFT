@@ -20,6 +20,7 @@
 #include "operators/density.hpp"
 #include "operators/effective_potential.hpp"
 #include "operators/hamiltonian.hpp"
+#include "operators/hubbard.hpp"
 #include "operators/ionic_fields.hpp"
 #include "operators/rho_grid.hpp"
 #include "operators/species_tables.hpp"
@@ -39,6 +40,7 @@ struct ScfOptions {
   MixerOptions mixer;
   int eig_iter = 4;             // eigensolver iterations per SCF step
   double eig_tol_floor = 1e-11; // residual norm the eigensolver is never asked to go below
+  double eig_tol_factor = 0.1;  // residual norm asked of the eigensolver, as a fraction of the density error
   unsigned seed = 1;
   std::vector<double> start_mag;  // per species, in [-1, 1] (nspin = 2)
   bool verbose = false;
@@ -56,6 +58,9 @@ struct ScfResult {
   double e_band = 0.0;         // sum of occupied eigenvalues
   double e_one = 0.0;          // kinetic + non-local + local: e_band - int V_in rho_out + E_loc
   double e_hartree = 0.0, e_xc = 0.0, e_local = 0.0, e_ewald = 0.0;
+  double e_hubbard = 0.0;      // E_U of DFT+U
+  double hubbard_err = 0.0;    // largest change of a Hubbard occupation in the last step
+  std::vector<double> hubbard_ns;  // output occupations [nspin][natoms][nmax][nmax]
   double smearing_term = 0.0;  // -TS
   double fermi = 0.0;
   double rho_err = 0.0, de = 0.0, eig_residual = 0.0;
@@ -71,7 +76,7 @@ class ScfDriver {
   ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePotential& potential, Hamiltonian& ham,
             DensityBuilder& density, Eigensolver& davidson, const AtomList& atoms, const SpeciesTables& tables,
             double nelec, DensitySymmetrizer* symmetrizer = nullptr, EigensolverT<float>* solver32 = nullptr,
-            std::function<void()> promote = {});
+            std::function<void()> promote = {}, HubbardU* hubbard = nullptr);
 
   ScfResult run(const ScfOptions& opt);
 
@@ -98,6 +103,7 @@ class ScfDriver {
   DensitySymmetrizer* symmetrizer_;
   EigensolverT<float>* solver32_;   // optional single-precision solver sharing the work blocks
   std::function<void()> promote_;   // hands its vectors to the double-precision solver
+  HubbardU* hubbard_;               // DFT+U: occupations join the mixed variables and the energy
   int nspin_;
   double *rho_in_, *rho_out_, *veff_, *d_weight_;
   double *tau_in_ = nullptr, *tau_out_ = nullptr, *vtau_ = nullptr;  // meta-GGA only

@@ -31,8 +31,11 @@ def available() -> bool:
 
 def write_input(cell, species, atom_species, frac, ecut, kpts, weights, xc, nbnd=None, nspin=1, smearing="none",
                 width=0.0, fft=None, start_mag=None, forces=True, pseudo_dir=".", nosym=True, conv_thr=1e-13,
-                mixing_beta=0.5):
-    """pw.x input text. species: UPF file names (in pseudo_dir); ecut and width in Hartree."""
+                mixing_beta=0.5, hubbard=None):
+    """pw.x input text. species: UPF file names (in pseudo_dir); ecut and width in Hartree.
+
+    hubbard: {species index: (shell, U in Hartree)}, e.g. {0: ("3d", 0.15)}: Dudarev's DFT+U with the
+    atomic wavefunctions of the pseudopotential file as projectors."""
     lines = ["&control", "  calculation = 'scf'", "  prefix = 'ldft'", "  outdir = './out'",
              f"  pseudo_dir = '{pseudo_dir}'", "  verbosity = 'high'", "  disk_io = 'none'"]
     if forces:
@@ -68,6 +71,11 @@ def write_input(cell, species, atom_species, frac, ecut, kpts, weights, xc, nbnd
     lines.append(str(len(kpts)))
     for k, w in zip(np.asarray(kpts), np.asarray(weights)):
         lines.append(" ".join(f"{v:.14f}" for v in k) + f" {w:.14f}")
+    if hubbard:
+        lines.append("HUBBARD {atomic}")
+        for i in sorted(hubbard):
+            shell, u = hubbard[i]
+            lines.append(f"U X{int(i) + 1}-{shell.lower()} {u * 27.211386245988:.12f}")
     return "\n".join(lines) + "\n"
 
 
@@ -86,6 +94,8 @@ def parse_output(text: str) -> dict:
                        ("smearing_term", r"smearing contrib\. \(-TS\)"), ("internal", r"internal energy E=F\+TS")):
         v = last(label + r"\s+=\s+" + num)
         res[key] = None if v is None else v * RY
+    v = last(r"Hubbard energy\s+=\s+" + num)
+    res["e_hubbard"] = None if v is None else v * RY
     v = last(r"the Fermi energy is\s+" + num)
     res["fermi_ev"] = v
     m = re.search(r"FFT dimensions:\s*\(\s*(\d+),\s*(\d+),\s*(\d+)\)", text)

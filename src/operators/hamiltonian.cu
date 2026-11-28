@@ -111,6 +111,12 @@ void Hamiltonian::tau_strain(const c64* x, const double* weight, int nband, doub
 
 template <class R>
 void Hamiltonian::add_nonlocal(const Cplx<R>* x, Cplx<R>* hx, int nband) {
+  add_projectors(nl_, x, hx, nband);
+  if (hub_) add_projectors(*hub_, x, hx, nband);
+}
+
+template <class R>
+void Hamiltonian::add_projectors(const NonlocalProjectors& nl_, const Cplx<R>* x, Cplx<R>* hx, int nband) {
   const int nproj = nl_.nproj();
   if (nproj == 0) return;
   ScopedTimer timer(dev_, std::is_same_v<R, double> ? "H non-local (GEMM)" : "H non-local (GEMM, single)");
@@ -120,6 +126,7 @@ void Hamiltonian::add_nonlocal(const Cplx<R>* x, Cplx<R>* hx, int nband) {
   Cplx<R>* p = dev_.arena().alloc<Cplx<R>>(nvec * nproj);
   Cplx<R>* dp = dev_.arena().alloc<Cplx<R>>(nvec * nproj);
   const Cplx<R>* table = nl_.table<R>();
+  LDFT_REQUIRE(table != nullptr, "projectors were not built in this precision");
   const i64 sx = static_cast<i64>(nband) * npw, sp = static_cast<i64>(nband) * nproj;
   for (int s = 0; s < nspin_; ++s)  // P = B^H X
     gemm_batched(dev_, 'C', 'N', nproj, nband, npw, Cplx<R>{1, 0}, table, npw, nl_.table_stride(), x + s * nk * sx, npw,
@@ -144,5 +151,7 @@ template void Hamiltonian::apply_local<double>(const c64*, c64*, int);
 template void Hamiltonian::apply_local<float>(const c32*, c32*, int);
 template void Hamiltonian::add_nonlocal<double>(const c64*, c64*, int);
 template void Hamiltonian::add_nonlocal<float>(const c32*, c32*, int);
+template void Hamiltonian::add_projectors<double>(const NonlocalProjectors&, const c64*, c64*, int);
+template void Hamiltonian::add_projectors<float>(const NonlocalProjectors&, const c32*, c32*, int);
 
 }  // namespace ldft

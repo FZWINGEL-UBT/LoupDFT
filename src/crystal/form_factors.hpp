@@ -7,6 +7,7 @@
 //   rho_core(q) = int r^2 rho_c(r) j0(q r) dr                      (times 4 pi / Omega)
 //   rho_atom(q) = int [4 pi r^2 rho(r)] j0(q r) dr                 (times 1 / Omega)
 //   beta_i(q)   = int r^2 beta_i(r) j_l(q r) dr                    (times 4 pi / sqrt(Omega))
+//   chi_i(q)    = int r^2 chi_i(r) j_l(q r) dr                     (atomic wavefunctions, same factor)
 // Integrals are Simpson sums over the same mesh ranges Quantum ESPRESSO uses.
 #pragma once
 #include <vector>
@@ -24,6 +25,7 @@ class FormFactors {
 
   RadialTable vloc_sr, rho_core, rho_atom;
   std::vector<RadialTable> beta;
+  std::vector<RadialTable> wfc;  // one per atomic wavefunction of the species
   double vloc_g0 = 0.0;
 
   // Direct quadrature at one q (the tables' definition; used to build them and by tests).
@@ -31,6 +33,7 @@ class FormFactors {
   static double rho_core_at(const Species& sp, double q);
   static double rho_atom_at(const Species& sp, double q);
   static double beta_at(const Species& sp, int ibeta, double q);
+  static double wfc_at(const Species& sp, int iwfc, double q);
 };
 
 }  // namespace ldft

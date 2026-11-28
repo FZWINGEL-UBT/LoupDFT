@@ -66,6 +66,9 @@ A file includes only its own layer and lower ones. One class per file.
 | G6 | forces, stress | central finite differences of the SCF free energy, 1e-6 Ha/Bohr and Ha/Bohr^3 (stress at a constant plane-wave set); QE forces and stress, 1e-6 | passed for LDA and PBE, core correction, triclinic cell, metal with smearing (16 tests, tests/test_g6_forces_stress.py); stress agrees with QE to 3e-9 Ha/Bohr^3 |
 | G6 | r2SCAN forces, stress | finite differences only (the local QE has no Libxc, hence no SCAN family): forces against a Richardson-extrapolated difference quotient 1e-7 Ha/Bohr, stress 1e-6 Ha/Bohr^3 | passed: Si, LiF with core correction, triclinic Si2O2, spin-polarised Li with smearing; symmetry and mixed precision give the same state (tests/test_mgga.py) |
 
+| G5/G6 | DFT+U (Dudarev, atomic projectors) | NumPy reference for occupations and V_U (1e-12, 1e-10); Quantum ESPRESSO 7.5 for energy, forces, stress; finite differences | passed: ferromagnetic bcc Fe and a sheared Fe2 cell (U on 3d), LiF (U on F 2p): energy 7e-9 to 1.7e-8 Ha/atom, E_U to QE's printed digits, forces 2e-9 to 1e-8 Ha/Bohr, stress 2e-9 to 4e-9 Ha/Bohr^3 (tests/test_hubbard.py) |
+| G6 | D3(BJ) | simple-dftd3 itself supplies energy, forces, virial; finite differences check the wrapper's conventions | passed: forces 1e-9; stress to 1e-2 only, see section 8 (tests/test_d3.py) |
+
 Invariance gate (blueprint, silent failure 4): a calculation with symmetry equals the one without,
 energy 1e-8 Ha/atom, forces 1e-7 Ha/Bohr, stress 1e-8 Ha/Bohr^3: passed for 5 cases, with the space-group
 finder and the irreducible meshes checked against spglib (tests/test_symmetry.py).
@@ -89,7 +92,8 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
 ## 6. Owner's decisions pending
 
 - Downloads: PyPI packages were allowed on 28 November 2026 ("Yes you can install pip") and are installed.
-  Still open: PseudoDojo / SG15 / JTH tables, optionally Julia + DFTK.jl and MathDx.
+  Still open: PseudoDojo / SG15 / JTH tables, optionally Julia + DFTK.jl and MathDx. PAW needs data sets:
+  the only ultrasoft or PAW file on this machine is QE's `Au.pz-rrkjus_aewfc.UPF`.
 - Licence of the code (blueprint: Apache-2.0 or MIT). No LICENSE file until decided.
 
 ## 7. Progress log
@@ -111,6 +115,9 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
 - 28 Nov 2026: the owner allowed PyPI installs; own Python environment with PySCF (Libxc). Libxc gate for
   LDA and PBE; r2SCAN (generated kernels, kinetic energy density, the tau term of the Hamiltonian, energy,
   forces, stress, symmetry, both precisions). 158 tests, 1 min 57 s.
+- 28 Nov 2026: D3(BJ) through simple-dftd3; DFT+U (Hubbard shells as a second projector set, occupations
+  mixed with the density's Anderson coefficients, energy, forces, stress, both precisions). README.
+  173 tests, 2 min 22 s.
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -175,6 +182,31 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
 - **tau is not mixed.** The density goes through the Anderson mixer; each step's v_tau comes from the
   kinetic energy density of the previous step's wavefunctions (the first from tau_unif + tau_W of the
   starting density). Si converges in 12 SCF steps with PBE and with r2SCAN.
+
+- **D3 through simple-dftd3 (28 Nov 2026).** The `dftd3` package (PyPI) gives energy, forces and virial;
+  `loupdft/dispersion.py` wraps it and the ASE calculator adds it with `d3=True` (PBE and r2SCAN
+  parameters). Forces meet finite differences to 1e-9 Ha/Bohr. The stress does not, and not because of
+  the wrapper: the library's energy is not smooth in the strain. Along a strain scan in steps of 5e-6 the
+  slope jumps by up to 8% of its value (median jump 5e-6 of it), a difference quotient differs from the
+  virial by 7e-4 to 4e-3 depending on the step, the difference grows with the coordination-number radius
+  (40, 80, 160 Bohr: 1e-3, 3e-3, 1.7e-2) and is unchanged by the pair radius (60 -> 400 Bohr). My first
+  explanation (pairs crossing the 60 Bohr pair radius) was wrong; the measurement above replaced it.
+  The test checks sign, volume factor and symmetrisation with a 1e-2 bound.
+
+- **DFT+U (28 Nov 2026).** The first comparison with QE (ferromagnetic bcc Fe, U = 0.15 Ha on 3d) agreed
+  at once: E_U = 0.09549928 Ha in both codes. Two things learned on the way:
+  (1) *Some DFT+U problems do not converge in either code.* The sheared two-atom Fe cell at a smearing of
+  0.01 Ha needs 288 SCF iterations in QE and more than 120 here (both reach -54.0194225 Ha); non-magnetic
+  bcc Fe with that U converges in neither within 300. Scans of the weight of the occupations in the
+  mixer's inner product (1 to 1e6 of 1/Omega^2), of the mixing fraction and of the eigensolver tolerance
+  (0.1 to 0.001 of the density error) changed how far 120 iterations get (density error 2e-6 to 5e-8) but
+  not the picture. With a smearing of 0.05 Ha the same cell takes 38 iterations here and 26 in QE; with
+  U = 0.05 Ha, 23 and 18. The engine needs about 1.4 times QE's iterations on these; not pursued.
+  (2) *cuBLAS wants complex double arrays aligned to 16 bytes.* A test entry that placed the wavefunctions
+  216 bytes into an uploaded buffer failed with "misaligned address" in the next CUDA call. Arena
+  allocations are aligned; only buffers carved by hand are at risk.
+- **Space-group symmetry is switched off with U.** The occupation matrices are not symmetrised (that needs
+  the rotation matrices of the real harmonics); a system with a Hubbard shell runs on the full k-mesh.
 
 ## 9. Performance measurements (murphy, RTX 4000 Ada, `sm_89`; 28 Nov 2026)
 

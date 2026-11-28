@@ -12,7 +12,7 @@ namespace ldft {
 ScfDriver::ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePotential& potential, Hamiltonian& ham,
                      DensityBuilder& density, Eigensolver& davidson, const AtomList& atoms, const SpeciesTables& tables,
                      double nelec, DensitySymmetrizer* symmetrizer, EigensolverT<float>* solver32,
-                     std::function<void()> promote)
+                     std::function<void()> promote, HubbardU* hubbard)
     : dev_(dev),
       grid_(grid),
       ions_(ions),
@@ -26,6 +26,7 @@ ScfDriver::ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePot
       symmetrizer_(symmetrizer),
       solver32_(solver32),
       promote_(std::move(promote)),
+      hubbard_(hubbard),
       nspin_(potential.nspin()) {
   Arena& ar = dev.arena();
   const i64 n = grid.nfft();
@@ -110,6 +111,9 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   double *tau_in = tau_in_, *tau_out = tau_out_, *vtau = vtau_;
   c64* x_tau = mgga ? ar.alloc<c64>(static_cast<i64>(nspin) * ng) : nullptr;
   bool have_tau = false;  // tau_in holds the kinetic energy density of wavefunctions
+  // DFT+U: the occupations the Hubbard potential is made from, and those of the output wavefunctions
+  std::vector<double> ns_in, ns_out;
+  if (hubbard_) ns_in = hubbard_->starting_occupations(opt.start_mag);
 
   // (charge, magnetisation) on the sphere from spin densities on the grid, and back
   auto to_components = [&](const double* rho, c64* x) {
@@ -148,12 +152,13 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   for (int it = 1; it <= opt.max_iter; ++it) {
     potential_.compute(rho_in, veff, have_tau ? tau_in : nullptr, vtau);
     ham_.set_potential(veff, vtau);
+    if (hubbard_) hubbard_->set_potential(ns_in);
 
     EigenOptions dopt;
     dopt.nconv = nconv;
     if (!eig_weight.empty()) dopt.weights = &eig_weight;
     dopt.max_iter = it == 1 ? 2 * opt.eig_iter : opt.eig_iter;
-    dopt.tol = it == 1 ? 1e-2 : std::min(1e-2, std::max(opt.eig_tol_floor, 0.1 * rho_err));
+    dopt.tol = it == 1 ? 1e-2 : std::min(1e-2, std::max(opt.eig_tol_floor, opt.eig_tol_factor * rho_err));
     if (single) dopt.tol = std::max(dopt.tol, opt.fp32_eig_floor);
     const EigenResult dres = single ? solver32_->solve(dopt) : davidson_.solve(dopt);
     const std::vector<double>& eps = single ? solver32_->eigenvalues() : davidson_.eigenvalues();
@@ -173,6 +178,14 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     dev_.upload(d_weight_, weights.data(), weights.size() * sizeof(double));
     if (single) density_.build(solver32_->psi(), d_weight_, nb, rho_out, tau_out);
     else density_.build(davidson_.psi(), d_weight_, nb, rho_out, tau_out);
+    double e_u = 0.0, vu_n = 0.0, ns_err = 0.0;
+    if (hubbard_) {
+      if (single) hubbard_->occupations(solver32_->psi(), d_weight_, nb, ns_out);
+      else hubbard_->occupations(davidson_.psi(), d_weight_, nb, ns_out);
+      e_u = hubbard_->energy(ns_out);
+      vu_n = hubbard_->potential_dot(ns_in, ns_out);
+      for (std::size_t i = 0; i < ns_out.size(); ++i) ns_err = std::max(ns_err, std::fabs(ns_out[i] - ns_in[i]));
+    }
     const bool symmetrize = symmetrizer_ && !symmetrizer_->trivial();
     if (symmetrize) {
       // the density of the irreducible k-points is completed by the crystal's operations
@@ -201,9 +214,12 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     res.e_hartree = en.hartree;
     res.e_xc = en.xc;
     res.e_local = en.local;
-    res.e_one = occ.band_energy - vin_rho_out + en.local;
+    res.e_one = occ.band_energy - vin_rho_out - vu_n + en.local;
     res.smearing_term = occ.smearing_term;
-    res.energy = res.e_one + en.hartree + en.xc + res.e_ewald + occ.smearing_term;
+    res.e_hubbard = e_u;
+    res.hubbard_err = ns_err;
+    res.hubbard_ns = ns_out;
+    res.energy = res.e_one + en.hartree + en.xc + res.e_ewald + occ.smearing_term + e_u;
     res.fermi = occ.fermi;
     res.rho_err = rho_err;
     res.de = it > 1 ? res.energy - e_prev : 0.0;
@@ -229,7 +245,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     // residual must come down with the density tolerance, not only with the energy tolerance.
     const double eig_needed = std::max(opt.eig_tol_floor, std::min(0.1 * std::sqrt(opt.etol), opt.rtol));
     if (!single && it > 1 && std::fabs(res.de) < opt.etol * natoms && rho_err < opt.rtol &&
-        dres.max_residual < eig_needed) {
+        ns_err < 10.0 * opt.rtol && dres.max_residual < eig_needed) {
       res.converged = true;
       break;
     }
@@ -239,7 +255,8 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     if (!symmetrize) to_components(rho_out, x_out);
     {
       ScopedTimer mix_timer(dev_, "mixing");
-      mixer.mix(x_in, x_out, x_in);
+      if (hubbard_) mixer.mix(x_in, x_out, x_in, &ns_in, &ns_out, &ns_in);
+      else mixer.mix(x_in, x_out, x_in);
     }
     from_components(x_in, rho_in);
     if (mgga) {
@@ -264,6 +281,8 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   }
   res.h_applications = ham_.napply() - napply0;
   ham_.set_potential(veff_, vtau_);
+  // forces and stress take the Hubbard potential of the output occupations (the derivative of E_U)
+  if (hubbard_) hubbard_->set_potential(ns_out);
   return res;
 }
 

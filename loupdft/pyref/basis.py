@@ -117,6 +117,13 @@ def rho_atom_of_q(u, q, volume):
     return simpson(u.rho_atom[:n] * sph_bessel(0, q * u.r[:n]), u.rab[:n]) / volume
 
 
+def wfc_radial(u, iw, q):
+    """int r^2 chi(r) j_l(q r) dr over the msh points (without 4 pi / sqrt(Omega))."""
+    n = u.msh
+    r = u.r[:n]
+    return simpson(r * u.rchi[iw][:n] * sph_bessel(u.wfc_l[iw], q * r), u.rab[:n])
+
+
 def beta_radial(u, ib, q):
     """int r^2 beta(r) j_l(q r) dr over the kkbeta points (without 4 pi / sqrt(Omega))."""
     n = u.kkbeta

@@ -20,11 +20,24 @@
 
 namespace ldft {
 
+// One radial function of a species and its angular momentum: an entry of a BetaView array.
+struct ProjectorChannel {
+  int table;
+  int l;
+};
+
 class NonlocalProjectors {
  public:
+  // The pseudopotential's projectors with their coupling matrices.
   // with_single: also keep the table rounded to single precision (for single-precision wavefunctions)
   NonlocalProjectors(Device& dev, const PwBasis& basis, const SpeciesTables& tables,
                      const std::vector<Species>& species, const AtomList& atoms, bool with_single = false);
+  // A projector set over any radial functions: channels[s] lists those of species s as entries of `views`
+  // (device array). The coupling matrices start at zero, one block per spin (nspin_d) and atom; see
+  // set_dmat. Used for the Hubbard shells of DFT+U.
+  NonlocalProjectors(Device& dev, const PwBasis& basis, const BetaView* views,
+                     const std::vector<std::vector<ProjectorChannel>>& channels, const AtomList& atoms, int nspin_d,
+                     bool with_single = false);
 
   // Rebuild the table for the atoms' current positions.
   void update(const AtomList& atoms);
@@ -49,13 +62,25 @@ class NonlocalProjectors {
 
   const std::vector<int>& proj_atom() const { return proj_atom_; }
   const double* d_dmat() const { return d_dmat_; }
+  int nspin_d() const { return nspin_d_; }
+  const i32* d_atom_offset() const { return d_atom_off_; }
+  const i32* d_atom_count() const { return d_atom_n_; }
+  int natoms() const { return natoms_; }
+  // first projector and number of projectors of every atom
+  const std::vector<int>& atom_offset() const { return atom_off_; }
+  const std::vector<int>& atom_count() const { return atom_n_; }
+  // Replace the coupling matrices: dmat[nspin_d][natoms][nmax][nmax].
+  void set_dmat(const std::vector<double>& dmat);
 
  private:
+  void init(const std::vector<std::vector<ProjectorChannel>>& channels, const AtomList& atoms,
+            const std::vector<double>* dmat, bool with_single);
+
   Device& dev_;
   const PwBasis& basis_;
-  const SpeciesTables& tables_;
+  const BetaView* views_;
   int nproj_ = 0, nmax_ = 0, npw_pad_ = 0, natoms_ = 0, nspin_d_ = 1;
-  std::vector<int> proj_atom_;
+  std::vector<int> proj_atom_, atom_off_, atom_n_;
   // device: per projector (atom, global beta, l, lm index, index within its atom), per atom offset
   i32* d_proj_atom_ = nullptr;
   i32* d_proj_beta_ = nullptr;

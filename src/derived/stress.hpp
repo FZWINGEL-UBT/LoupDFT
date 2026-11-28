@@ -8,6 +8,7 @@
 //   XC         -(1/Omega) [ delta_ab int (e - v rho - 2 v_sigma sigma) - 2 int v_sigma d_a rho d_b rho ]
 //   core       (1/Omega) sum_G Re[conj(v_xc(G)) sum_s S_s(G) 4 pi rho_c,s'(|G|)] G_a G_b / |G|
 //   non-local  -(1/Omega) sum_ks w f 2 Re sum_i conj(dP_i^ab) (D P)_i,  dP^ab = (dB / d eps_ab)^H psi
+//   Hubbard    (DFT+U) the non-local formula with the atomic shells as projectors and D = U (1/2 - n)
 //   Ewald      (Ewald::compute)
 #pragma once
 #include "core/device.hpp"
@@ -22,7 +23,7 @@
 namespace ldft {
 
 struct StressTerms {
-  Mat3 kinetic{}, hartree{}, local{}, xc{}, core{}, nonlocal{}, ewald{}, total{};
+  Mat3 kinetic{}, hartree{}, local{}, xc{}, core{}, nonlocal{}, hubbard{}, ewald{}, total{};
 };
 
 class Stress {

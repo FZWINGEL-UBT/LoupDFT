@@ -170,10 +170,14 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
     out.xc = from6(d6, -1.0 / vol);
   }
 
-  // ---- non-local ----
-  const NonlocalProjectors& nl = ham_.nonlocal();
-  const int nproj = nl.nproj();
-  if (nproj > 0) {
+  // ---- non-local, and the Hubbard term of DFT+U (the same formula over another projector set) ----
+  const NonlocalProjectors* sets[2] = {&ham_.nonlocal(), ham_.hubbard()};
+  Mat3* targets[2] = {&out.nonlocal, &out.hubbard};
+  for (int iset = 0; iset < 2; ++iset) {
+    if (!sets[iset] || sets[iset]->nproj() == 0) continue;
+    const NonlocalProjectors& nl = *sets[iset];
+    const int nproj = nl.nproj();
+    ArenaScope set_scope(dev_.arena());
     const i64 sx = static_cast<i64>(nband) * npw, sp = static_cast<i64>(nband) * nproj;
     c64* p = ar.alloc<c64>(nvec * nproj);
     c64* dp = ar.alloc<c64>(nvec * nproj);
@@ -194,13 +198,13 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
       });
       v6[c] = 2.0 * s2[0];
     }
-    out.nonlocal = from6(v6, -1.0 / vol);
+    *targets[iset] = from6(v6, -1.0 / vol);
   }
 
   for (int i = 0; i < 3; ++i)
     for (int j = 0; j < 3; ++j)
       out.total.m[i][j] = out.kinetic.m[i][j] + out.hartree.m[i][j] + out.local.m[i][j] + out.xc.m[i][j] +
-                          out.core.m[i][j] + out.nonlocal.m[i][j] + out.ewald.m[i][j];
+                          out.core.m[i][j] + out.nonlocal.m[i][j] + out.hubbard.m[i][j] + out.ewald.m[i][j];
   return out;
 }
 

@@ -22,6 +22,7 @@
 #include "operators/density.hpp"
 #include "operators/effective_potential.hpp"
 #include "operators/hamiltonian.hpp"
+#include "operators/hubbard.hpp"
 #include "operators/ionic_fields.hpp"
 #include "operators/rho_grid.hpp"
 #include "operators/nonlocal.hpp"
@@ -72,6 +73,10 @@ class System {
   std::array<int, 3> kmesh{1, 1, 1}, kshift{0, 0, 0};
   bool use_symmetry = false;
   bool symmetry_all_translations = false;  // keep operations whose translation is not a grid vector
+  // DFT+U per species: U in Ha (0: none) on the atomic shell with this label in the pseudopotential file
+  // (e.g. "3D"; set with the keys hubbard_u:<species> and hubbard_shell:<species>)
+  std::vector<double> hubbard_u;
+  std::vector<std::string> hubbard_shell;
   SystemParams params;
 
   void set_d(const std::string& key, double v);
@@ -104,6 +109,7 @@ class System {
   std::unique_ptr<EffectivePotential> potential;
   std::unique_ptr<WaveFft> wfft;
   std::unique_ptr<NonlocalProjectors> nonlocal;
+  std::unique_ptr<HubbardU> hubbard;
   std::unique_ptr<Hamiltonian> ham;
   std::unique_ptr<DensityBuilder> density;
   std::unique_ptr<WaveBlocks> blocks;
