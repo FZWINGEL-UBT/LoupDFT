@@ -24,6 +24,8 @@ void trsm_right_upper_batched(Device& dev, const c64* r, int n, int ldr, i64 str
 
 // Eigen-decomposition of Hermitian matrices in place: eigenvectors replace A (columns), eigenvalues
 // go to w[batch][n] in ascending order. Fails if any decomposition did not converge. Synchronises.
-void heev_batched(Device& dev, c64* a, int n, double* w, int batch);
+// real_valued: the matrices are real symmetric (their imaginary parts are not read); the real problem is
+// solved and the eigenvectors come back with zero imaginary parts.
+void heev_batched(Device& dev, c64* a, int n, double* w, int batch, bool real_valued = false);
 
 }  // namespace ldft

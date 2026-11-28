@@ -17,6 +17,7 @@
 // the rounding of the transforms (1e-16 of the largest values, as the gradient of the density is that the
 // functional takes with it). It is the default; set_tau_form(false) selects the gradients.
 // `weight` holds w_k f_nks for every (ks, band): with f in [0, 2] for nspin = 1 and in [0, 1] for nspin = 2.
+// Real wavefunctions (gamma_half basis) go two to a transform, or one with its T psi when tau is asked for.
 #pragma once
 #include "core/device.hpp"
 #include "crystal/pw_basis.hpp"

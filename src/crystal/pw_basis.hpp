@@ -4,6 +4,13 @@
 // so wavefunctions are one strided tensor [nk * nspin][nband][npw_pad]. Padded slots carry FFT index -1,
 // zero k+G and the kinetic sentinel kPadKinetic; their coefficients are zero by construction.
 // The density sphere (|G|^2 / 2 <= 4 ecut) carries rho(G), the Hartree and local potentials.
+//
+// gamma_half: one k-point, k = 0, whose wavefunctions are real functions. Their coefficients obey
+// c(-G) = conj(c(G)), so the sphere keeps G = 0 (first) and one of every pair +-G (npw is that half count),
+// and a wavefunction is stored as s(0) = c(0) (real: the imaginary part is zero) and
+// s(G) = sqrt(2) c(G). With the scaling the inner product of two functions is the real part of
+// sum conj(s) s', i.e. the real dot product of the 2 npw real numbers: all block algebra can be real
+// (wave_gemm). d_fft_index_conj() is the box position of -G.
 #pragma once
 #include <array>
 #include <vector>
@@ -23,7 +30,14 @@ class PwBasis {
   // the cutoff, and only the wave vectors are taken from lat: a constant basis under strain.
   // The constructor works on the host only; upload() places the device arrays in a device's arena.
   PwBasis(const Lattice& lat, double ecut, const std::vector<Vec3>& kfrac, const std::vector<double>& kweight,
-          std::array<int, 3> fft_dims, const Lattice* basis_lat = nullptr);
+          std::array<int, 3> fft_dims, const Lattice* basis_lat = nullptr, bool gamma_half = false);
+  bool gamma_half() const { return gamma_half_; }
+  // Dimension of the space the wavefunctions of k-point ik live in, as the solvers count it (complex
+  // dimensions, or real ones for gamma_half).
+  int ndim(int ik) const { return gamma_half_ ? 2 * spheres_[ik].n() - 1 : spheres_[ik].n(); }
+  // For a gamma_half basis: the positions of its plane waves G, and of -G, in the sphere of a full basis
+  // of the same cell and cutoff at k = 0 (to expand half-sphere coefficients).
+  std::vector<i32> positions_in(const PwBasis& full, bool negated) const;
   void upload(Device& dev);
 
   // The FFT grid the constructor chooses for this lattice and cutoff (the smallest that holds the
@@ -46,6 +60,7 @@ class PwBasis {
 
   // Device arrays (all persistent in the arena).
   const i32* d_fft_index() const { return d_fft_index_; }  // [nk][npw_pad]
+  const i32* d_fft_index_conj() const { return d_fft_index_conj_; }  // [npw_pad], gamma_half only: -G
   const double* d_kin() const { return d_kin_; }           // [nk][npw_pad]  |k+G|^2 / 2
   const double* d_kpg() const { return d_kpg_; }           // [nk][npw_pad][3]  Cartesian k+G
   const i32* d_rho_index() const { return d_rho_index_; }  // [ng]
@@ -62,6 +77,9 @@ class PwBasis {
   std::array<int, 3> dims_{};
   int npw_pad_ = 0, npw_max_ = 0;
   i32* d_fft_index_ = nullptr;
+  i32* d_fft_index_conj_ = nullptr;
+  bool gamma_half_ = false;
+  std::vector<i32> conj_index_;  // gamma_half: box position of -G for the plane waves of sphere 0
   double* d_kin_ = nullptr;
   double* d_kpg_ = nullptr;
   i32* d_rho_index_ = nullptr;

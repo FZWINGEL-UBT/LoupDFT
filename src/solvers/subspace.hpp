@@ -3,6 +3,8 @@
 //
 // A set is x[nks][nband][npw]: per channel a column-major npw x nband matrix. The small Gram matrices are
 // always factorised in double precision; for single-precision sets they are promoted first.
+// real: the columns are real functions on the half sphere (PwBasis, gamma_half): products are real GEMMs
+// (wave_gemm) and the small matrices are real-valued.
 #pragma once
 #include "core/device.hpp"
 #include "core/types.hpp"
@@ -13,15 +15,15 @@ namespace ldft {
 // numerically positive definite, a shifted pass is done first. Returns the tier used:
 // 0 plain CholeskyQR2, 1 shifted CholeskyQR3. Fails if the shifted pass breaks down as well.
 template <class R>
-int orthonormalize(Device& dev, Cplx<R>* x, int nks, int nband, int npw);
+int orthonormalize(Device& dev, Cplx<R>* x, int nks, int nband, int npw, bool real = false);
 
 // w <- w - x (x^H w) for orthonormal x[nks][nbx][npw] and w[nks][nbw][npw].
 template <class R>
-void project_out(Device& dev, const Cplx<R>* x, int nbx, Cplx<R>* w, int nbw, int nks, int npw);
+void project_out(Device& dev, const Cplx<R>* x, int nbx, Cplx<R>* w, int nbw, int nks, int npw, bool real = false);
 
 // Largest deviation |(x^H x - 1)_ij| over all channels (a check; synchronises).
 template <class R>
-double orthonormality_error(Device& dev, const Cplx<R>* x, int nks, int nband, int npw);
+double orthonormality_error(Device& dev, const Cplx<R>* x, int nks, int nband, int npw, bool real = false);
 
 // A double-precision view of a small complex array: the array itself for R = double, a converted copy in
 // the arena's scratch for R = float (valid until the enclosing ArenaScope ends).

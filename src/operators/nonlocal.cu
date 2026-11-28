@@ -113,6 +113,9 @@ void NonlocalProjectors::update(const AtomList& atoms) {
   const i32* p_lm = d_proj_lm_;
   c64* table = d_table_;
   const double pref = 4.0 * 3.14159265358979323846 / std::sqrt(basis_.lattice().volume());
+  // real wavefunctions on half the sphere: the projectors are real functions as well (beta(-G) =
+  // conj(beta(G)) with the factor (-i)^l), stored with the same scaling, sqrt(2) beta(G) for G != 0
+  const bool half = basis_.gamma_half();
   parallel_for(dev_, static_cast<i64>(nk) * nproj * npw, [=] __device__(i64 i) {
     const int g = static_cast<int>(i % npw);
     const int p = static_cast<int>((i / npw) % nproj);
@@ -141,7 +144,7 @@ void NonlocalProjectors::update(const AtomList& atoms) {
     const double ph = -(qx * cart[3 * a] + qy * cart[3 * a + 1] + qz * cart[3 * a + 2]);
     double sn, cs;
     sincos(ph, &sn, &cs);
-    const double amp = pref * rad * ang;
+    const double amp = pref * rad * ang * (half && g > 0 ? 1.4142135623730951 : 1.0);
     // (-i)^l (cs + i sn)
     c64 v;
     switch (l & 3) {

@@ -1,7 +1,9 @@
 #include "crystal/pw_basis.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <map>
 
 #include "core/error.hpp"
 
@@ -12,8 +14,9 @@ std::array<int, 3> PwBasis::default_fft_dims(const Lattice& lat, double ecut) {
 }
 
 PwBasis::PwBasis(const Lattice& lat, double ecut, const std::vector<Vec3>& kfrac,
-                 const std::vector<double>& kweight, std::array<int, 3> fft_dims, const Lattice* basis_lat)
-    : lat_(lat), ecut_(ecut), kfrac_(kfrac), kweight_(kweight) {
+                 const std::vector<double>& kweight, std::array<int, 3> fft_dims, const Lattice* basis_lat,
+                 bool gamma_half)
+    : lat_(lat), ecut_(ecut), kfrac_(kfrac), kweight_(kweight), gamma_half_(gamma_half) {
   const Lattice& ref = basis_lat ? *basis_lat : lat;
   LDFT_REQUIRE(ecut > 0.0, "plane-wave cutoff must be positive");
   LDFT_REQUIRE(!kfrac.empty() && kfrac.size() == kweight.size(), "k-points and weights do not match");
@@ -32,13 +35,56 @@ PwBasis::PwBasis(const Lattice& lat, double ecut, const std::vector<Vec3>& kfrac
   }
   assign_fft_index(rho_, dims_);
 
+  if (gamma_half) {
+    LDFT_REQUIRE(kfrac.size() == 1 && kfrac[0][0] == 0.0 && kfrac[0][1] == 0.0 && kfrac[0][2] == 0.0,
+                 "real wavefunctions need the single k-point Gamma");
+  }
   for (const Vec3& k : kfrac) {
-    spheres_.push_back(enumerate_sphere(ref, k, 2.0 * ecut));
-    if (basis_lat) recompute_cartesian(spheres_.back(), lat, k);
+    GSphere full = enumerate_sphere(ref, k, 2.0 * ecut);
+    if (basis_lat) recompute_cartesian(full, lat, k);
+    if (gamma_half) {
+      // keep G = 0 and, of each pair +-G, the one whose first non-zero Miller index is positive; the order
+      // by |G|^2 stays, with G = 0 first
+      GSphere half, minus;
+      for (int g = 0; g < full.n(); ++g) {
+        const i32* m = &full.miller[3 * g];
+        const int lead = m[0] != 0 ? m[0] : (m[1] != 0 ? m[1] : m[2]);
+        if (lead < 0) continue;
+        for (int c = 0; c < 3; ++c) {
+          half.miller.push_back(m[c]);
+          half.q.push_back(full.q[3 * g + c]);
+          minus.miller.push_back(-m[c]);
+          minus.q.push_back(-full.q[3 * g + c]);
+        }
+        half.q2.push_back(full.q2[g]);
+        minus.q2.push_back(full.q2[g]);
+      }
+      LDFT_REQUIRE(half.n() > 0 && half.q2[0] == 0.0, "half sphere: G = 0 is not first");
+      assign_fft_index(minus, dims_);
+      conj_index_ = minus.fft_index;
+      full = std::move(half);
+    }
+    spheres_.push_back(std::move(full));
     assign_fft_index(spheres_.back(), dims_);
     npw_max_ = std::max(npw_max_, spheres_.back().n());
   }
   npw_pad_ = (npw_max_ + 31) / 32 * 32;
+}
+
+std::vector<i32> PwBasis::positions_in(const PwBasis& full, bool negated) const {
+  LDFT_REQUIRE(gamma_half_ && !full.gamma_half_ && full.nk() == 1, "positions_in: a half and a full Gamma basis");
+  std::map<std::array<i32, 3>, i32> where;
+  const GSphere& fs = full.spheres_[0];
+  for (int g = 0; g < fs.n(); ++g) where[{fs.miller[3 * g], fs.miller[3 * g + 1], fs.miller[3 * g + 2]}] = g;
+  const GSphere& hs = spheres_[0];
+  const i32 sign = negated ? -1 : 1;
+  std::vector<i32> out(hs.n());
+  for (int g = 0; g < hs.n(); ++g) {
+    const auto it = where.find({sign * hs.miller[3 * g], sign * hs.miller[3 * g + 1], sign * hs.miller[3 * g + 2]});
+    LDFT_REQUIRE(it != where.end(), "positions_in: the spheres do not belong together");
+    out[g] = it->second;
+  }
+  return out;
 }
 
 void PwBasis::upload(Device& dev) {
@@ -68,6 +114,12 @@ void PwBasis::upload(Device& dev) {
   dev.upload(d_rho_index_, rho_.fft_index.data(), rho_.fft_index.size() * sizeof(i32));
   dev.upload(d_rho_g2_, rho_.q2.data(), rho_.q2.size() * sizeof(double));
   dev.upload(d_rho_g_, rho_.q.data(), rho_.q.size() * sizeof(double));
+  if (gamma_half_) {
+    std::vector<i32> cidx(static_cast<std::size_t>(npw_pad_), -1);
+    std::copy(conj_index_.begin(), conj_index_.end(), cidx.begin());
+    d_fft_index_conj_ = ar.alloc<i32>(cidx.size());
+    dev.upload(d_fft_index_conj_, cidx.data(), cidx.size() * sizeof(i32));
+  }
 }
 
 }  // namespace ldft

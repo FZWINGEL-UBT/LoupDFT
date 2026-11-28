@@ -21,9 +21,9 @@ LobpcgMixed::LobpcgMixed(Device& dev, Hamiltonian& ham, int nband, WaveBlocks& b
     : dev_(dev), ham_(ham), blocks_(blocks), nb_(nband), nks_(ham.nks()), npw_(ham.basis().npw_pad()) {
   LDFT_REQUIRE(nband > 0, "LOBPCG: nband must be positive");
   for (int ik = 0; ik < ham.basis().nk(); ++ik)
-    LDFT_REQUIRE(3 * nband <= ham.basis().npw(ik),
+    LDFT_REQUIRE(3 * nband <= ham.basis().ndim(ik),
                  "LOBPCG: " << nband << " bands need at least " << 3 * nband << " plane waves, k-point " << ik
-                            << " has " << ham.basis().npw(ik));
+                            << " has " << ham.basis().ndim(ik));
   LDFT_REQUIRE(blocks.elements() >= static_cast<i64>(nks_) * nb_ * npw_, "LOBPCG: work blocks are too small");
   assign(0);
   d_eps_ = dev.arena().alloc_zero<double>(static_cast<i64>(nks_) * nb_);
@@ -74,6 +74,7 @@ void LobpcgMixed::adopt(const c32* src) {
 
 EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
   const int nb = nb_, nks = nks_, npw = npw_, nk = ham_.basis().nk();
+  const bool real = ham_.basis().gamma_half();  // real functions on the half sphere: real block algebra
   const int nconv = opt.nconv > 0 ? std::min(opt.nconv, nb) : nb;
   const i64 sx = static_cast<i64>(nb) * npw, sg = static_cast<i64>(nb) * nb;
   const i64 nvec = static_cast<i64>(nks) * nb, n = nvec * npw;
@@ -105,7 +106,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
   refreshes_ = 0;
 
   if (need_ortho_) {
-    orthonormalize(dev_, x_, nks, nb, npw);
+    orthonormalize(dev_, x_, nks, nb, npw, real);
     need_ortho_ = false;
     hx_valid_ = false;
   }
@@ -145,7 +146,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     if (vtau) dev_.copy(vtau_prev, vtau, static_cast<std::size_t>(nv) * sizeof(double));
     prev_tau_ = vtau != nullptr;
     hx_valid_ = true;
-    gemm_batched(dev_, 'C', 'N', nb, nb, npw, one, x_, npw, sx, hx_, npw, sx, zero, cx, nb, sg, nks);
+    wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, x_, npw, sx, hx_, npw, sx, zero, cx, nb, sg, nks);
     // Element (i, j) = x_i^H (H x)_j carries the error of (H x)_j. The empty bands at the top are never
     // converged, take large steps and so collect the largest inconsistency in their H x (measured on Si2:
     // 1e-6 in total three iterations after an exact H X, ten times less without the conjugate block). The
@@ -160,11 +161,11 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
         cx[idx] = c64{low.re, -low.im};
       }
     });
-    heev_batched(dev_, cx, nb, d_eps_, nks);
+    heev_batched(dev_, cx, nb, d_eps_, nks, real);
     {
       ScopedTimer timer(dev_, "tail: rotate X, H X (double GEMM)");
-      gemm_batched(dev_, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cx, nb, sg, zero, t1_, npw, sx, nks);
-      gemm_batched(dev_, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, cx, nb, sg, zero, t2_, npw, sx, nks);
+      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cx, nb, sg, zero, t1_, npw, sx, nks);
+      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, cx, nb, sg, zero, t2_, npw, sx, nks);
       dev_.sync();
     }
     std::swap(x_, t1_);
@@ -240,8 +241,8 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     // single-precision copies of X and H X for the projections
     convert_complex(dev_, x_, xs_, n);
     convert_complex(dev_, hx_, hxs_, n);
-    project_out(dev_, xs_, nb, w_, nb, nks, npw);
-    project_out(dev_, xs_, nb, w_, nb, nks, npw);
+    project_out(dev_, xs_, nb, w_, nb, nks, npw, real);
+    project_out(dev_, xs_, nb, w_, nb, nks, npw, real);
     reduce_rows(dev_, nvec, npw, [=] __device__(i64 v, i64 gg) {
       const double re = w[v * npw + gg].re, im = w[v * npw + gg].im;
       return re * re + im * im;
@@ -254,11 +255,11 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     if (have_p) {
       // P <- P - X (X^H P), H P <- H P - H X (X^H P)
       ScopedTimer timer(dev_, "project out (GEMM, single)");
-      gemm_batched(dev_, 'C', 'N', nb, nb, npw, one_s, xs_, npw, sx, p_, npw, sx, zero_s, cs, nb, sg, nks);
-      gemm_batched(dev_, 'N', 'N', npw, nb, nb, minus_s, xs_, npw, sx, cs, nb, sg, one_s, p_, npw, sx, nks);
-      gemm_batched(dev_, 'N', 'N', npw, nb, nb, minus_s, hxs_, npw, sx, cs, nb, sg, one_s, hp_, npw, sx, nks);
+      wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one_s, xs_, npw, sx, p_, npw, sx, zero_s, cs, nb, sg, nks);
+      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, minus_s, xs_, npw, sx, cs, nb, sg, one_s, p_, npw, sx, nks);
+      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, minus_s, hxs_, npw, sx, cs, nb, sg, one_s, hp_, npw, sx, nks);
     }
-    orthonormalize_search_blocks(dev_, w_, hw_, p_, hp_, nks, nb, npw, have_p, tp_, d_alive, d_alive + nvec);
+    orthonormalize_search_blocks(dev_, w_, hw_, p_, hp_, nks, nb, npw, have_p, tp_, d_alive, d_alive + nvec, real);
 
     // Rayleigh-Ritz in span[X, V], V = [W, P]. With V~ = V - X (X^H V), exactly orthogonal to X, the matrix
     // is [[theta, R^H V], [., V^H H V]] up to second order in the small X^H V.
@@ -267,13 +268,13 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     const i64 scv = static_cast<i64>(mv) * nb;
     {
       ScopedTimer timer(dev_, "tail: Rayleigh-Ritz blocks (single GEMM)");
-      gemm_batched(dev_, 'C', 'N', nb, nb, npw, one_s, rs_, npw, sx, w_, npw, sx, zero_s, bs, nb, sb, nks);
-      gemm_batched(dev_, 'C', 'N', nb, nb, npw, one_s, w_, npw, sx, hw_, npw, sx, zero_s, kv, mv, sv, nks);
+      wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one_s, rs_, npw, sx, w_, npw, sx, zero_s, bs, nb, sb, nks);
+      wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one_s, w_, npw, sx, hw_, npw, sx, zero_s, kv, mv, sv, nks);
       if (have_p) {
-        gemm_batched(dev_, 'C', 'N', nb, nb, npw, one_s, rs_, npw, sx, p_, npw, sx, zero_s, bs + sg, nb, sb, nks);
-        gemm_batched(dev_, 'C', 'N', nb, nb, npw, one_s, w_, npw, sx, hp_, npw, sx, zero_s,
+        wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one_s, rs_, npw, sx, p_, npw, sx, zero_s, bs + sg, nb, sb, nks);
+        wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one_s, w_, npw, sx, hp_, npw, sx, zero_s,
                      kv + static_cast<i64>(nb) * mv, mv, sv, nks);
-        gemm_batched(dev_, 'C', 'N', nb, nb, npw, one_s, p_, npw, sx, hp_, npw, sx, zero_s,
+        wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one_s, p_, npw, sx, hp_, npw, sx, zero_s,
                      kv + static_cast<i64>(nb) * mv + nb, mv, sv, nks);
       }
     }
@@ -297,7 +298,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       }
       g[idx] = val;
     });
-    heev_batched(dev_, g, m, d_w, nks);
+    heev_batched(dev_, g, m, d_w, nks, real);
     parallel_for(dev_, nks * sg, [=] __device__(i64 idx) {
       const i64 ks = idx / sg;
       const int col = static_cast<int>((idx % sg) / nb), row = static_cast<int>((idx % sg) % nb);
@@ -313,11 +314,11 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     // the step V c_v and H V c_v in single precision: the next conjugate directions
     {
       ScopedTimer timer(dev_, "tail: step (single GEMM)");
-      gemm_batched(dev_, 'N', 'N', npw, nb, nb, one_s, w_, npw, sx, cv, mv, scv, zero_s, tp_, npw, sx, nks);
-      gemm_batched(dev_, 'N', 'N', npw, nb, nb, one_s, hw_, npw, sx, cv, mv, scv, zero_s, thp_, npw, sx, nks);
+      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, w_, npw, sx, cv, mv, scv, zero_s, tp_, npw, sx, nks);
+      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, hw_, npw, sx, cv, mv, scv, zero_s, thp_, npw, sx, nks);
       if (have_p) {
-        gemm_batched(dev_, 'N', 'N', npw, nb, nb, one_s, p_, npw, sx, cv + nb, mv, scv, one_s, tp_, npw, sx, nks);
-        gemm_batched(dev_, 'N', 'N', npw, nb, nb, one_s, hp_, npw, sx, cv + nb, mv, scv, one_s, thp_, npw, sx, nks);
+        wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, p_, npw, sx, cv + nb, mv, scv, one_s, tp_, npw, sx, nks);
+        wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, hp_, npw, sx, cv + nb, mv, scv, one_s, thp_, npw, sx, nks);
       }
     }
     // Exact orthonormality of the new block X c + T (T = V c_v as stored): with F = X^H T and c = c_x - F,
@@ -325,8 +326,8 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     {
       ScopedTimer timer(dev_, "tail: Gram terms (double GEMM)");
       convert_complex(dev_, tp_, t1_, n);
-      gemm_batched(dev_, 'C', 'N', nb, nb, npw, one, x_, npw, sx, t1_, npw, sx, zero, f, nb, sg, nks);
-      gemm_batched(dev_, 'C', 'N', nb, nb, npw, one, t1_, npw, sx, t1_, npw, sx, zero, gram, nb, sg, nks);
+      wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, x_, npw, sx, t1_, npw, sx, zero, f, nb, sg, nks);
+      wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, t1_, npw, sx, t1_, npw, sx, zero, gram, nb, sg, nks);
       dev_.sync();
     }
     parallel_for(dev_, nks * sg, [=] __device__(i64 i) { cx[i] = cx[i] - f[i]; });
@@ -355,11 +356,11 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     });
     {
       ScopedTimer timer(dev_, "tail: update X, H X (double GEMM)");
-      gemm_batched(dev_, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cx, nb, sg, zero, t1_, npw, sx, nks);
-      gemm_batched(dev_, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, cx, nb, sg, zero, t2_, npw, sx, nks);
+      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cx, nb, sg, zero, t1_, npw, sx, nks);
+      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, cx, nb, sg, zero, t2_, npw, sx, nks);
       // the W blocks are free now: they take T (R^-1 - 1) and H T (R^-1 - 1)
-      gemm_batched(dev_, 'N', 'N', npw, nb, nb, one_s, tp_, npw, sx, dinv_s, nb, sg, zero_s, w_, npw, sx, nks);
-      gemm_batched(dev_, 'N', 'N', npw, nb, nb, one_s, thp_, npw, sx, dinv_s, nb, sg, zero_s, hw_, npw, sx, nks);
+      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, tp_, npw, sx, dinv_s, nb, sg, zero_s, w_, npw, sx, nks);
+      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, thp_, npw, sx, dinv_s, nb, sg, zero_s, hw_, npw, sx, nks);
       c64 *t1 = t1_, *t2 = t2_;
       const c32 *tp = tp_, *thp = thp_, *tq = w_, *thq = hw_;
       parallel_for(dev_, n, [=] __device__(i64 i) {

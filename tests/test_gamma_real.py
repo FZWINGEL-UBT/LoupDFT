@@ -1,0 +1,138 @@
+"""Real wavefunctions when the only k-point is Gamma: half the plane-wave coefficients, two wavefunctions per
+transform, real block algebra. The operators against the complex path on the same real functions, and whole
+calculations with and without (real_gamma = 1 / 0)."""
+
+import numpy as np
+import pytest
+
+from loupdft.system import System
+
+import util
+
+TIGHT = dict(scf_etol=1e-11, scf_rtol=1e-9, scf_max_iter=150)
+
+
+def real_waves(s, nb, rng, nspin):
+    """Random full-sphere coefficients [nspin, nb, npw_pad] of real functions: c(-G) = conj(c(G))."""
+    npw = s.npw(0)
+    miller = s.array("sphere_miller", np.int32, (npw, 3), index=0)
+    where = {tuple(m): i for i, m in enumerate(miller)}
+    minus = np.array([where[tuple(-m)] for m in miller])
+    q2 = s.array("sphere_q2", np.float64, (npw,), index=0)
+    x = np.zeros((nspin, nb, s.npw_pad), dtype=np.complex128)
+    c = (rng.standard_normal((nspin, nb, npw)) + 1j * rng.standard_normal((nspin, nb, npw))) / (1.0 + q2)
+    x[:, :, :npw] = c + c[:, :, minus].conj()
+    assert np.abs(x[:, :, :npw] - x[:, :, minus].conj()).max() == 0.0
+    return x
+
+
+def cat(*arrays):
+    return np.concatenate([np.ascontiguousarray(a).ravel().view(np.uint8) for a in arrays])
+
+
+@pytest.mark.parametrize("nspin,batch", [(1, 3), (2, 3), (1, 64)])
+def test_the_hamiltonian_on_the_half_sphere_equals_the_complex_one(nspin, batch):
+    st = util.triclinic_sio()
+    with System(ecut=7.0, nspin=nspin, fft_batch=batch, nbands=12, **st) as s:
+        assert s.get_i("real_gamma") == 1
+        rng = np.random.default_rng(71)
+        nb = 7  # odd: the last wavefunction of a chunk stands alone in its transform
+        x = real_waves(s, nb, rng, nspin)
+        veff = rng.standard_normal((nspin, s.nfft))
+        zero = np.zeros((nspin, s.nfft))
+        ref = s.op("apply_h", cat(veff, x), np.complex128, x.shape)
+        got = s.op("apply_h_gamma", cat(veff, zero, x), np.complex128, x.shape)
+        scale = np.abs(ref).max()
+        assert np.abs(got - ref).max() < 1e-12 * scale
+        # the result is again a real function, and the padding stays empty
+        assert np.all(got[:, :, s.npw(0):] == 0)
+        got32 = s.op("apply_h_gamma32", cat(veff, zero, x), np.complex128, x.shape)
+        assert np.abs(got32 - ref).max() < 2e-5 * scale
+        # with the meta-GGA term (paired form): the local part with v_tau plus the projectors
+        vtau = rng.standard_normal((nspin, s.nfft))
+        nonlocal_part = ref - s.op("apply_h_local", cat(veff, x), np.complex128, x.shape)
+        ref_tau = s.op("apply_h_tau", cat(veff, vtau, x), np.complex128, x.shape) + nonlocal_part
+        got_tau = s.op("apply_h_gamma", cat(veff, vtau, x), np.complex128, x.shape)
+        assert np.abs(got_tau - ref_tau).max() < 1e-12 * np.abs(ref_tau).max()
+        got_tau32 = s.op("apply_h_gamma32", cat(veff, vtau, x), np.complex128, x.shape)
+        assert np.abs(got_tau32 - ref_tau).max() < 2e-5 * np.abs(ref_tau).max()
+
+
+@pytest.mark.parametrize("nspin,batch", [(1, 2), (2, 5)])
+def test_the_density_of_real_wavefunctions_equals_the_complex_one(nspin, batch):
+    st = util.triclinic_sio()
+    with System(ecut=7.0, nspin=nspin, fft_batch=batch, nbands=12, **st) as s:
+        rng = np.random.default_rng(73)
+        nb = 5
+        x = real_waves(s, nb, rng, nspin)
+        w = rng.uniform(0.0, 2.0 / nspin, (nspin, nb))
+        ref = s.op("density_tau", cat(w, x), np.float64, (2, nspin, s.nfft))
+        got = s.op("density_gamma", cat(w, x), np.float64, (3, nspin, s.nfft))
+        for k in range(2):
+            assert np.abs(got[k] - ref[k]).max() < 1e-12 * np.abs(ref[k]).max()
+        # two wavefunctions per transform (no tau) give the same density
+        assert np.abs(got[2] - ref[0]).max() < 1e-12 * np.abs(ref[0]).max()
+
+
+def gamma_cases():
+    box = 12.0
+    o2 = dict(cell=box * np.eye(3), species=[util.upf("O")], atom_species=[0, 0],
+              frac=(np.array([[0, 0, -1.14], [0, 0, 1.14]]) + box / 2) / box)
+    li2 = dict(cell=6.5 * np.eye(3), species=[util.upf("Li")], atom_species=[0, 0],
+               frac=np.array([[0.0, 0.0, 0.0], [0.52, 0.49, 0.5]]))
+    return {
+        "sio_pbe": (util.triclinic_sio(), dict(ecut=12.0, xc="pbe", nbands=12), {}),
+        "sio_pbe_double": (util.triclinic_sio(), dict(ecut=12.0, xc="pbe", nbands=12, precision="double"), {}),
+        "lif_pbe_core": (util.lif(displace=0.03), dict(ecut=18.0, xc="pbe", nbands=9), {}),
+        "sio_r2scan": (util.triclinic_sio(), dict(ecut=12.0, xc="r2scan", nbands=12), {}),
+        "li2_metal": (li2, dict(ecut=14.0, xc="pbe", smearing="marzari-vanderbilt"), dict(smearing_width=0.02)),
+        "o2_triplet_r2scan": (o2, dict(ecut=22.0, xc="r2scan", nspin=2, smearing="gaussian", nbands=10),
+                              {"smearing_width": 0.005, "start_mag:0": 0.5}),
+    }
+
+
+@pytest.mark.parametrize("name", ["sio_pbe", "sio_pbe_double", "lif_pbe_core", "sio_r2scan", "li2_metal",
+                                  "o2_triplet_r2scan"])
+def test_a_calculation_with_real_wavefunctions_equals_the_complex_one(name):
+    st, build, run = gamma_cases()[name]
+    out = {}
+    for mode in (1, 0):
+        with System(real_gamma=mode, **build, **st) as s:
+            assert s.get_i("real_gamma") == mode
+            r = s.scf(**TIGHT, **run)
+            assert r["converged"], mode
+            out[mode] = (r, s.forces_and_stress())
+    (r1, f1), (r0, f0) = out[1], out[0]
+    assert abs(r1["energy"] - r0["energy"]) < 2e-9
+    assert np.abs(f1["forces"] - f0["forces"]).max() < 2e-7
+    assert np.abs(f1["stress"] - f0["stress"]).max() < 2e-8
+    assert np.abs(r1["eigenvalues"][:, :4] - r0["eigenvalues"][:, :4]).max() < 1e-7
+    assert abs(r1["magnetization"] - r0["magnetization"]) < 1e-6
+    assert abs(r1["iterations"] - r0["iterations"]) <= 4
+
+
+def test_real_wavefunctions_restart_after_a_move_and_are_refused_off_gamma():
+    st = util.triclinic_sio()
+    build = dict(ecut=12.0, xc="pbe", nbands=12)
+    rng = np.random.default_rng(79)
+    moved = st["frac"] + rng.uniform(-0.01, 0.01, st["frac"].shape)
+    with System(**build, **st) as s:
+        assert s.get_i("real_gamma") == 1
+        s.scf(**TIGHT)
+        s.set_positions(moved)
+        r = s.scf(**TIGHT)
+        assert r["converged"] and r["restarted"]
+        f = s.forces_and_stress()
+    with System(real_gamma=0, **build, **{**st, "frac": moved}) as s:
+        rc = s.scf(**TIGHT)
+        fc = s.forces_and_stress()
+    assert abs(r["energy"] - rc["energy"]) < 2e-9
+    assert np.abs(f["forces"] - fc["forces"]).max() < 2e-7
+    assert np.abs(f["stress"] - fc["stress"]).max() < 2e-8
+    # other k-points, other solvers and Hubbard shells use complex wavefunctions; asking for real ones fails
+    with System(ecut=8.0, kmesh=(2, 2, 2), **util.silicon()) as s:
+        assert s.get_i("real_gamma") == 0
+    with System(ecut=8.0, eigensolver="davidson", **util.silicon()) as s:
+        assert s.get_i("real_gamma") == 0
+    with pytest.raises(RuntimeError, match="real_gamma = 1 needs"):
+        System(ecut=8.0, kmesh=(2, 2, 2), real_gamma=1, **util.silicon())

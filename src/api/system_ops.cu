@@ -10,6 +10,9 @@ namespace ldft {
 
 void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* out, i64 out_bytes) {
   LDFT_REQUIRE(committed(), "system not committed");
+  // the operators below act on full-sphere complex wavefunctions; a system of real wavefunctions builds
+  // its full-sphere Hamiltonian for them now (the eigensolver and *_gamma entries use the half sphere)
+  if (gamma_real) ensure_full();
   Device& d = *dev;
   ArenaScope scope(d.arena());
   Arena& ar = d.arena();
@@ -240,7 +243,8 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     double par[4];
     std::memcpy(par, static_cast<const char*>(in) + nspin * n * 8, 32);
     auto* veff = static_cast<double*>(up(nspin * n * 8));
-    ham->set_potential(veff);
+    Hamiltonian& hs = scf_ham();  // the solver's Hamiltonian (half sphere for real wavefunctions)
+    hs.set_potential(veff);
     davidson->randomize(static_cast<unsigned>(par[2]));
     EigenOptions o;
     o.tol = par[0];
@@ -248,10 +252,57 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     o.nconv = static_cast<int>(par[3]);
     const EigenResult r = davidson->solve(o);
     const double tail[3] = {static_cast<double>(r.iterations), r.max_residual,
-                            orthonormality_error(d, davidson->psi(), static_cast<int>(nks), nbands, basis->npw_pad())};
+                            orthonormality_error(d, davidson->psi(), static_cast<int>(nks), nbands,
+                                                 hs.basis().npw_pad(), gamma_real)};
     std::memcpy(out, davidson->eigenvalues().data(), nks * nbands * 8);
     std::memcpy(static_cast<char*>(out) + nks * nbands * 8, tail, 24);
-    ham->set_potential(nullptr);
+    hs.set_potential(nullptr);
+  } else if (op == "apply_h_gamma" || op == "apply_h_gamma32") {
+    // real wavefunctions: in: veff[nspin][nfft], vtau[nspin][nfft] (all zero: none), then x[nspin][nb][npw_pad]
+    // complex on the full sphere with c(-G) = conj(c(G)); out: H x on the full sphere, applied on the half
+    // sphere in double (or single) precision
+    LDFT_REQUIRE(gamma_real, "apply_h_gamma needs a system of real wavefunctions");
+    const i64 np = basis->npw_pad(), nph = basis_g->npw_pad();
+    const i64 xbytes = in_bytes - 2 * nspin * n * 8;
+    LDFT_REQUIRE(xbytes > 0 && xbytes % (nspin * np * 16) == 0, "apply_h_gamma: input size does not fit");
+    const int nb = static_cast<int>(xbytes / (nspin * np * 16));
+    need(2 * nspin * n * 8 + nspin * nb * np * 16, nspin * nb * np * 16);
+    auto* buf = static_cast<char*>(up(in_bytes));
+    auto* veff = reinterpret_cast<double*>(buf);
+    const double* vtau = veff + nspin * n;
+    const auto any = reduce_sum<1>(d, nspin * n, [=] __device__(i64 i, double* acc) { acc[0] += fabs(vtau[i]); });
+    auto* x = reinterpret_cast<c64*>(buf + 2 * nspin * n * 8);
+    c64* xh = contract_gamma(x, nb);
+    c64* hxh = ar.alloc<c64>(nspin * nb * nph);
+    ham_g->set_potential(veff, any[0] > 0.0 ? vtau : nullptr);
+    if (op == "apply_h_gamma") {
+      ham_g->apply(xh, hxh, nb);
+    } else {
+      c32* xs = ar.alloc<c32>(nspin * nb * nph);
+      c32* hs32 = ar.alloc<c32>(nspin * nb * nph);
+      convert_complex(d, xh, xs, nspin * nb * nph);
+      ham_g->apply(xs, hs32, nb);
+      convert_complex(d, hs32, hxh, nspin * nb * nph);
+    }
+    const c64* hx = expand_gamma(hxh, nb);
+    d.download(out, hx, nspin * nb * np * 16);
+    ham_g->set_potential(nullptr);
+  } else if (op == "density_gamma") {
+    // real wavefunctions: in: weight[nspin][nb] doubles, then x on the full sphere (as apply_h_gamma);
+    // out: rho[nspin][nfft], tau[nspin][nfft], then rho alone once more (built without tau: in pairs)
+    LDFT_REQUIRE(gamma_real, "density_gamma needs a system of real wavefunctions");
+    const i64 np = basis->npw_pad();
+    LDFT_REQUIRE(in_bytes % (nspin * (8 + np * 16)) == 0, "density_gamma: input size does not fit");
+    const int nb = static_cast<int>(in_bytes / (nspin * (8 + np * 16)));
+    need(nspin * nb * (8 + np * 16), 3 * nspin * n * 8);
+    auto* buf = static_cast<char*>(up(in_bytes));
+    auto* w = reinterpret_cast<double*>(buf);
+    auto* x = reinterpret_cast<c64*>(buf + nspin * nb * 8);
+    c64* xh = contract_gamma(x, nb);
+    double* rho = ar.alloc<double>(3 * nspin * n);
+    density_g->build(xh, w, nb, rho, rho + nspin * n);
+    density_g->build(xh, w, nb, rho + 2 * nspin * n);
+    d.download(out, rho, 3 * nspin * n * 8);
   } else {
     LDFT_FAIL("unknown test op '" << op << "'");
   }

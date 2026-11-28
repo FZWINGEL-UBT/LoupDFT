@@ -24,6 +24,62 @@ void Hamiltonian::set_potential(const double* veff, const double* vtau) {
 }
 
 template <class R>
+void Hamiltonian::apply_gamma(const Cplx<R>* x, Cplx<R>* out, int nband, const double* afield, const double* vtau,
+                              bool kinetic) {
+  const int npw = basis_.npw_pad();
+  const i64 n = basis_.nfft();
+  const i32* fidx = basis_.d_fft_index();
+  const i32* cidx = basis_.d_fft_index_conj();
+  const double* kin = basis_.d_kin();
+  Cplx<R>* box = wfft_.box<R>();
+  const double inv_n = 1.0 / static_cast<double>(n);
+  const bool tau = vtau != nullptr;
+  // two wavefunctions to a box, or one with its T psi
+  const int per_chunk = tau ? wfft_.batch() : 2 * wfft_.batch();
+  for (int s = 0; s < nspin_; ++s) {
+    const double* a_s = afield + s * n;
+    const double* t_s = tau ? vtau + s * n : nullptr;
+    const i64 end = static_cast<i64>(s + 1) * nband;
+    for (i64 w0 = static_cast<i64>(s) * nband; w0 < end; w0 += per_chunk) {
+      const int nb = static_cast<int>(std::min<i64>(per_chunk, end - w0));
+      const int nbox = tau ? nb : (nb + 1) / 2;
+      wfft_.to_real_gamma(x, w0, nb, nband, tau);
+      if (tau) {
+        // box = psi + i T psi  ->  (a psi + (vtau / 2) T psi) + i (vtau / 2) psi
+        parallel_for(dev_, static_cast<i64>(nbox) * n, [=] __device__(i64 i) {
+          const i64 r = i % n;
+          const R psi = box[i].re, tpsi = box[i].im;
+          const R v = static_cast<R>(a_s[r] * inv_n), t = static_cast<R>(0.5 * t_s[r] * inv_n);
+          box[i] = Cplx<R>{psi * v + tpsi * t, psi * t};
+        });
+      } else {
+        parallel_for(dev_, static_cast<i64>(nbox) * n, [=] __device__(i64 i) {
+          box[i] = box[i] * static_cast<R>(a_s[i % n] * inv_n);
+        });
+      }
+      wfft_.to_recip<R>(nbox);
+      parallel_for(dev_, static_cast<i64>(nb) * npw, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i % npw);
+        const i64 j = i / npw, w = w0 + j;
+        const i32 idx = fidx[g];
+        Cplx<R> val{0, 0};
+        if (idx >= 0) {
+          const R t = static_cast<R>(kin[g]);
+          if (tau) {
+            const Cplx<R>* b = box + j * n;
+            val = gamma_gather(b, idx, cidx[g], false, g == 0) + gamma_gather(b, idx, cidx[g], true, g == 0) * t;
+          } else {
+            val = gamma_gather(box + (j / 2) * n, idx, cidx[g], (j & 1) != 0, g == 0);
+          }
+          if (kinetic) val = val + x[w * npw + g] * t;
+        }
+        out[w * npw + g] = val;
+      });
+    }
+  }
+}
+
+template <class R>
 void Hamiltonian::apply_paired(const Cplx<R>* x, Cplx<R>* out, int nband, const double* afield, const double* vtau,
                                bool kinetic) {
   const int nk = basis_.nk(), npw = basis_.npw_pad();
@@ -68,6 +124,11 @@ template <class R>
 void Hamiltonian::apply_local(const Cplx<R>* x, Cplx<R>* hx, int nband) {
   LDFT_REQUIRE(veff_ != nullptr, "Hamiltonian: no potential set");
   ScopedTimer timer(dev_, std::is_same_v<R, double> ? "H local (FFT)" : "H local (FFT, single)");
+  if (basis_.gamma_half()) {
+    LDFT_REQUIRE(!vtau_ || tau_paired_, "real wavefunctions take the meta-GGA term in its paired form");
+    apply_gamma(x, hx, nband, local_field(), vtau_, true);
+    return;
+  }
   if (vtau_ && tau_paired_) {
     apply_paired(x, hx, nband, prepared_, vtau_, true);
     return;
@@ -125,6 +186,10 @@ void Hamiltonian::apply_local(const Cplx<R>* x, Cplx<R>* hx, int nband) {
 template <class R>
 void Hamiltonian::apply_potential(const Cplx<R>* x, Cplx<R>* out, int nband, const double* v, const double* dvtau) {
   ScopedTimer timer(dev_, std::is_same_v<R, double> ? "potential change (FFT)" : "potential change (FFT, single)");
+  if (basis_.gamma_half()) {
+    apply_gamma(x, out, nband, v, dvtau, false);
+    return;
+  }
   if (dvtau) {
     LDFT_REQUIRE(tau_paired_, "a change of v_tau is applied in the paired form only");
     apply_paired(x, out, nband, v, dvtau, false);
@@ -303,13 +368,14 @@ void Hamiltonian::add_projectors(const NonlocalProjectors& nl_, const Cplx<R>* x
   const Cplx<R>* table = nl_.table<R>();
   LDFT_REQUIRE(table != nullptr, "projectors were not built in this precision");
   const i64 sx = static_cast<i64>(nband) * npw, sp = static_cast<i64>(nband) * nproj;
+  const bool real = basis_.gamma_half();
   for (int s = 0; s < nspin_; ++s)  // P = B^H X
-    gemm_batched(dev_, 'C', 'N', nproj, nband, npw, Cplx<R>{1, 0}, table, npw, nl_.table_stride(), x + s * nk * sx, npw,
-                 sx, Cplx<R>{0, 0}, p + s * nk * sp, nproj, sp, nk);
+    wave_gemm(dev_, real, 'C', 'N', nproj, nband, npw, Cplx<R>{1, 0}, table, npw, nl_.table_stride(), x + s * nk * sx,
+              npw, sx, Cplx<R>{0, 0}, p + s * nk * sp, nproj, sp, nk);
   nl_.apply_d(p, dp, nvec, nband);
   for (int s = 0; s < nspin_; ++s)  // HX += B (D P)
-    gemm_batched(dev_, 'N', 'N', npw, nband, nproj, Cplx<R>{1, 0}, table, npw, nl_.table_stride(), dp + s * nk * sp,
-                 nproj, sp, Cplx<R>{1, 0}, hx + s * nk * sx, npw, sx, nk);
+    wave_gemm(dev_, real, 'N', 'N', npw, nband, nproj, Cplx<R>{1, 0}, table, npw, nl_.table_stride(), dp + s * nk * sp,
+              nproj, sp, Cplx<R>{1, 0}, hx + s * nk * sx, npw, sx, nk);
   dev_.sync();  // p and dp are scratch
 }
 

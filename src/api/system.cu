@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "core/error.hpp"
+#include "core/parallel_for.cuh"
 #include "operators/xc_functional.hpp"
 
 namespace ldft {
@@ -17,7 +18,7 @@ bool build_time_key(const std::string& key) {
   static const char* const names[] = {"ecut", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin",
                                       "chefsi_degree", "symmetry_all_translations", "gemm_emulation",
                                       "gemm_mantissa_bits", "xc", "eigensolver", "precision",
-                                      "tau_gradient_form"};
+                                      "tau_gradient_form", "real_gamma"};
   for (const char* n : names)
     if (key == n) return true;
   return key.rfind("hubbard_u:", 0) == 0 || key.rfind("hubbard_shell:", 0) == 0;
@@ -73,6 +74,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "restart_history") params.scf.restart_history = v;
   else if (key == "chefsi_degree") params.chefsi_degree = v;
   else if (key == "tau_gradient_form") params.tau_gradient_form = v;
+  else if (key == "real_gamma") params.real_gamma = v;
   else if (key == "symmetry_all_translations") symmetry_all_translations = v != 0;
   else if (key == "gemm_emulation") params.gemm_emulation = v;
   else if (key == "gemm_mantissa_bits") params.gemm_mantissa_bits = v;
@@ -114,7 +116,10 @@ std::size_t System::estimate_arena_bytes() const {
   // Every persistent buffer and the largest scratch use, from the basis sizes; 20% and 96 MiB on top
   // for alignment, the library work areas whose size is not known beforehand, and small tables.
   const double n = static_cast<double>(basis->nfft()), ng = basis->ng();
-  const double nk = basis->nk(), npw = basis->npw_pad(), nspin = params.nspin, nks = nk * nspin, nb = nbands;
+  // (real wavefunctions at Gamma: half the coefficients in the blocks and the projector table; forces and
+  // stress then expand the wavefunctions and build a full-sphere table as scratch)
+  const double npw_full = basis->npw_pad(), npw = gamma_real ? basis_g->npw_pad() : npw_full;
+  const double nk = basis->nk(), nspin = params.nspin, nks = nk * nspin, nb = nbands;
   const double batch = std::max(3, fft_batch_for(*this));
   double nproj = 0.0;
   for (int a = 0; a < natoms(); ++a) nproj += species[atom_species[a]].nproj();
@@ -133,6 +138,7 @@ std::size_t System::estimate_arena_bytes() const {
   bytes += (2.0 * params.scf.mixer.history + 5.0) * nspin * ng * 16.0 + 2.0 * n * 8.0;  // mixer, components
   bytes += (7.0 * nspin + 4.0) * n * 8.0 + 4.0 * ng * 16.0;   // potential scratch (gradients, h, divergence)
   bytes += psi + 4.0 * nks * nb * nproj * 16.0;               // forces / stress scratch
+  if (gamma_real) bytes += nks * nb * npw_full * 16.0 + nproj * npw_full * 16.0 + nspin * static_cast<double>(n) * 8.0;
   bytes += nspin * nks > 0 ? symmetry.nops() * ng * 4.0 + ng * 12.0 : 0.0;  // symmetriser tables
   return static_cast<std::size_t>(bytes * 1.2) + (96u << 20);
 }
@@ -184,6 +190,17 @@ void System::commit() {
   Lattice blat;
   if (have_basis_cell) blat = Lattice(basis_cell);
   basis = std::make_unique<PwBasis>(lat, params.ecut, kfrac, kweight, params.fft, have_basis_cell ? &blat : nullptr);
+  {
+    const bool at_gamma = kfrac.size() == 1 && kfrac[0][0] == 0.0 && kfrac[0][1] == 0.0 && kfrac[0][2] == 0.0;
+    const bool can = at_gamma && params.eigensolver == "lobpcg" && !with_u && params.tau_gradient_form == 0;
+    LDFT_REQUIRE(params.real_gamma != 1 || can,
+                 "real_gamma = 1 needs the single k-point Gamma, the lobpcg eigensolver, no Hubbard U and "
+                 "tau_gradient_form = 0");
+    gamma_real = can && params.real_gamma != 0;
+    if (gamma_real)
+      basis_g = std::make_unique<PwBasis>(lat, params.ecut, kfrac, kweight, basis->fft_dims(),
+                                          have_basis_cell ? &blat : nullptr, true);
+  }
   nbands = params.nbands;
   if (nbands <= 0) {
     // occupied bands plus a margin of empty ones
@@ -198,6 +215,14 @@ void System::commit() {
   dev->profiler().enabled = params.profile != 0;
   if (params.gemm_emulation) dev->set_gemm_emulation(params.gemm_emulation, params.gemm_mantissa_bits);
   basis->upload(*dev);
+  if (gamma_real) {
+    basis_g->upload(*dev);
+    const std::vector<i32> pos = basis_g->positions_in(*basis, false), neg = basis_g->positions_in(*basis, true);
+    d_gamma_pos = dev->arena().alloc<i32>(pos.size());
+    d_gamma_neg = dev->arena().alloc<i32>(neg.size());
+    dev->upload(d_gamma_pos, pos.data(), pos.size() * sizeof(i32));
+    dev->upload(d_gamma_neg, neg.data(), neg.size() * sizeof(i32));
+  }
 
   const double qmax_rho = std::sqrt(8.0 * params.ecut) * 1.1;
   const double qmax_wfc = std::sqrt(2.0 * params.ecut) * 1.1;
@@ -223,9 +248,16 @@ void System::commit() {
   wfft = std::make_unique<WaveFft>(*dev, *basis, *fft, batch);
   LDFT_REQUIRE(params.precision == "mixed" || params.precision == "double", "precision must be 'mixed' or 'double'");
   const bool mixed = params.precision == "mixed" && params.eigensolver == "lobpcg";
-  nonlocal = std::make_unique<NonlocalProjectors>(*dev, *basis, *tables, species, *atoms, mixed);
-  ham = std::make_unique<Hamiltonian>(*dev, *wfft, *nonlocal, params.nspin);
-  ham->set_tau_form(params.tau_gradient_form == 0);
+  if (gamma_real) {
+    wfft_g = std::make_unique<WaveFft>(*dev, *basis_g, *fft, batch, wfft->buffer());
+    nonlocal_g = std::make_unique<NonlocalProjectors>(*dev, *basis_g, *tables, species, *atoms, mixed);
+    ham_g = std::make_unique<Hamiltonian>(*dev, *wfft_g, *nonlocal_g, params.nspin);
+    density_g = std::make_unique<DensityBuilder>(*dev, *wfft_g, params.nspin);
+  } else {
+    nonlocal = std::make_unique<NonlocalProjectors>(*dev, *basis, *tables, species, *atoms, mixed);
+    ham = std::make_unique<Hamiltonian>(*dev, *wfft, *nonlocal, params.nspin);
+    ham->set_tau_form(params.tau_gradient_form == 0);
+  }
   if (with_u) {
     std::vector<int> shell(species.size(), -1);
     std::vector<double> u(species.size(), 0.0);
@@ -247,33 +279,104 @@ void System::commit() {
     hubbard->set_symmetry(symmetry, lat);
     ham->set_hubbard(&hubbard->projectors());
   }
-  density = std::make_unique<DensityBuilder>(*dev, *wfft, params.nspin);
-  density->set_tau_form(params.tau_gradient_form == 0);
+  if (!gamma_real) {
+    density = std::make_unique<DensityBuilder>(*dev, *wfft, params.nspin);
+    density->set_tau_form(params.tau_gradient_form == 0);
+  }
+  Hamiltonian* const ham_scf = &scf_ham();  // (the name ham below: the one the solvers and the SCF use)
   std::function<void()> promote;
   if (params.eigensolver == "lobpcg") {
-    blocks = std::make_unique<WaveBlocks>(*dev, static_cast<i64>(params.nspin) * basis->nk() * nbands * basis->npw_pad());
+    blocks = std::make_unique<WaveBlocks>(
+        *dev, static_cast<i64>(params.nspin) * basis->nk() * nbands * ham_scf->basis().npw_pad());
     if (mixed) {
       // single precision first; then double-precision vectors with single-precision search directions
-      auto tail = std::make_unique<LobpcgMixed>(*dev, *ham, nbands, *blocks);
-      solver32 = std::make_unique<Lobpcg<float>>(*dev, *ham, nbands, *blocks);
+      auto tail = std::make_unique<LobpcgMixed>(*dev, *ham_scf, nbands, *blocks);
+      solver32 = std::make_unique<Lobpcg<float>>(*dev, *ham_scf, nbands, *blocks);
       LobpcgMixed* s64 = tail.get();
       Lobpcg<float>* s32 = solver32.get();
       promote = [s64, s32] { s64->adopt(s32->psi()); };
       davidson = std::move(tail);
     } else {
-      davidson = std::make_unique<Lobpcg<double>>(*dev, *ham, nbands, *blocks);
+      davidson = std::make_unique<Lobpcg<double>>(*dev, *ham_scf, nbands, *blocks);
     }
   }
   else if (params.eigensolver == "davidson") davidson = std::make_unique<Davidson>(*dev, *ham, nbands);
   else if (params.eigensolver == "chefsi") davidson = std::make_unique<Chefsi>(*dev, *ham, nbands, params.chefsi_degree);
   else LDFT_FAIL("unknown eigensolver '" << params.eigensolver << "'");
   symmetrizer = std::make_unique<DensitySymmetrizer>(*dev, *basis, symmetry);
-  scf_driver = std::make_unique<ScfDriver>(*dev, *grid, *ions, *potential, *ham, *density, *davidson, *atoms, *tables,
+  scf_driver = std::make_unique<ScfDriver>(*dev, *grid, *ions, *potential, *ham_scf,
+                                           gamma_real ? *density_g : *density, *davidson, *atoms, *tables,
                                            nelec, symmetrizer.get(), solver32.get(), promote, hubbard.get());
+}
+
+void System::ensure_full() {
+  if (ham) return;
+  LDFT_REQUIRE(gamma_real, "the system has no Hamiltonian");
+  nonlocal = std::make_unique<NonlocalProjectors>(*dev, *basis, *tables, species, *atoms, false);
+  ham = std::make_unique<Hamiltonian>(*dev, *wfft, *nonlocal, params.nspin);
+  density = std::make_unique<DensityBuilder>(*dev, *wfft, params.nspin);
+}
+
+c64* System::expand_gamma(const c64* half, int nband) {
+  const i64 nh = basis_g->npw(0), nph = basis_g->npw_pad(), npf = basis->npw_pad();
+  const i64 nvec = static_cast<i64>(params.nspin) * nband;
+  c64* full = dev->arena().alloc_zero<c64>(nvec * npf);
+  const i32* pos = d_gamma_pos;
+  const i32* neg = d_gamma_neg;
+  parallel_for(*dev, nvec * nh, [=] __device__(i64 i) {
+    const i64 v = i / nh, g = i % nh;
+    const c64 s = half[v * nph + g];
+    if (g == 0) {
+      full[v * npf + pos[0]] = c64{s.re, 0.0};
+    } else {
+      const c64 c = s * 0.70710678118654752;
+      full[v * npf + pos[g]] = c;
+      full[v * npf + neg[g]] = c64{c.re, -c.im};
+    }
+  });
+  return full;
+}
+
+c64* System::contract_gamma(const c64* full, int nband) {
+  const i64 nh = basis_g->npw(0), nph = basis_g->npw_pad(), npf = basis->npw_pad();
+  const i64 nvec = static_cast<i64>(params.nspin) * nband;
+  c64* half = dev->arena().alloc_zero<c64>(nvec * nph);
+  const i32* pos = d_gamma_pos;
+  parallel_for(*dev, nvec * nh, [=] __device__(i64 i) {
+    const i64 v = i / nh, g = i % nh;
+    const c64 c = full[v * npf + pos[g]];
+    half[v * nph + g] = g == 0 ? c64{c.re, 0.0} : c * 1.4142135623730951;
+  });
+  return half;
 }
 
 void System::derivatives(bool want_forces, bool want_stress) {
   LDFT_REQUIRE(committed() && last_scf.iterations > 0, "run the SCF before asking for forces or stress");
+  if (gamma_real) {
+    // real wavefunctions: expanded to the full sphere, with full-sphere projectors built for this call
+    // (the persistent ones if an operator test made them)
+    ArenaScope scope(dev->arena());
+    std::unique_ptr<NonlocalProjectors> nl_tmp;
+    std::unique_ptr<Hamiltonian> ham_tmp;
+    Hamiltonian* hd = ham.get();
+    if (!hd) {
+      nl_tmp = std::make_unique<NonlocalProjectors>(*dev, *basis, *tables, species, *atoms, false);
+      ham_tmp = std::make_unique<Hamiltonian>(*dev, *wfft, *nl_tmp, params.nspin);
+      hd = ham_tmp.get();
+    }
+    hd->set_potential(ham_g->veff(), ham_g->vtau());
+    const c64* psi = expand_gamma(davidson->psi(), nbands);
+    if (want_forces) {
+      Forces f(*dev, *grid, *ions, *potential, *hd, *atoms, *tables);
+      last_forces = f.compute(psi, scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau());
+    }
+    if (want_stress) {
+      Stress s(*dev, *grid, *ions, *potential, *hd, *atoms, *tables);
+      last_stress = s.compute(psi, scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau());
+    }
+    dev->sync();
+    return;  // (a single complete k-point: no symmetry operations are in use)
+  }
   // sums over the irreducible k-points are completed by the crystal's operations
   if (want_forces) {
     if (!forces) forces = std::make_unique<Forces>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
@@ -310,7 +413,8 @@ void System::set_positions(const std::vector<Vec3>& frac) {
   for (int a = 0; a < natoms(); ++a) atom_cart[a] = lat.frac_to_cart(frac[a]);
   atoms->set_positions(*dev, lat, frac);
   ions->update(*atoms);
-  nonlocal->update(*atoms);
+  if (nonlocal) nonlocal->update(*atoms);
+  if (nonlocal_g) nonlocal_g->update(*atoms);
   if (hubbard) {
     hubbard->projectors().update(*atoms);
     hubbard->set_symmetry(symmetry, lat);
@@ -346,8 +450,9 @@ i64 System::get_i(const std::string& key) const {
   if (key == "natoms") return natoms();
   if (key == "nbands") return nbands;
   if (key == "nspin") return params.nspin;
-  if (key == "nproj") return nonlocal->nproj();
-  if (key == "nmax") return nonlocal->nmax();
+  if (key == "nproj") return (nonlocal ? nonlocal : nonlocal_g)->nproj();
+  if (key == "nmax") return (nonlocal ? nonlocal : nonlocal_g)->nmax();
+  if (key == "real_gamma") return gamma_real ? 1 : 0;
   if (key == "fft_batch") return wfft->batch();
   if (key == "nspecies") return static_cast<i64>(species.size());
   if (key.rfind("npw:", 0) == 0) return basis->npw(std::stoi(key.substr(4)));
@@ -462,6 +567,8 @@ void System::get_array(const std::string& name, int index, void* buf, i64 bytes)
   if (name == "d_kpg") return dev_copy(basis->d_kpg(), nk * np * 3 * sizeof(double));
   if (name == "d_rho_index") return dev_copy(basis->d_rho_index(), ng * sizeof(i32));
   if (name == "d_rho_g") return dev_copy(basis->d_rho_g(), ng * 3 * sizeof(double));
+  LDFT_REQUIRE(nonlocal || (name != "nl_table" && name != "nl_dmat"),
+               "the full-sphere projectors are not built with real wavefunctions: use real_gamma=0 to read them");
   if (name == "nl_table") return dev_copy(nonlocal->d_table(), nk * nonlocal->nproj() * np * sizeof(c64));
   if (name == "nl_dmat")
     return dev_copy(nonlocal->d_dmat(), static_cast<i64>(natoms()) * nonlocal->nmax() * nonlocal->nmax() * sizeof(double));

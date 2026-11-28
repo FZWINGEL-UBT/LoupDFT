@@ -16,6 +16,11 @@
 // it without folding, so the two forms agree to rounding (tests/test_mgga.py). The paired form is the
 // default; the gradient form remains for comparison (set_tau_form).
 //
+// With a gamma_half basis (real wavefunctions at the single k-point Gamma, stored on half the sphere) the
+// local part packs two wavefunctions into one complex transform, or a wavefunction and its T psi for the
+// meta-GGA term (one pair of transforms per wavefunction for the whole local part), and the projector
+// products are real GEMMs (wave_gemm).
+//
 // Wavefunctions are [nks][nband][npw_pad] with ks = spin * nk + k. The local part runs in chunks of
 // wavefunctions through batched 3D FFTs; the non-local part is two strided batched GEMMs per spin.
 // Padded plane-wave slots of the result are zero. The potential and the kinetic energies are held in
@@ -84,6 +89,10 @@ class Hamiltonian {
 
   i64 napply() const { return napply_; }  // wavefunctions H was applied to so far
 
+  // The local operator for real wavefunctions on the half sphere (gamma_half basis): a multiplicative
+  // field a and optionally a vtau in the paired form, with or without the kinetic term.
+  template <class R>
+  void apply_gamma(const Cplx<R>* x, Cplx<R>* out, int nband, const double* a, const double* vtau, bool kinetic);
   // out = FFT[a IFFT[x]] + (1/2) (FFT[vtau IFFT[T x]] + T FFT[vtau IFFT[x]]) (+ T x): the paired form with
   // any two fields (public only because device lambdas may not sit in private members)
   template <class R>

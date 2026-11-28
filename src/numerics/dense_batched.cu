@@ -69,9 +69,47 @@ void trsm_right_upper_batched(Device& dev, const c64* r, int n, int ldr, i64 str
   dev.sync();
 }
 
-void heev_batched(Device& dev, c64* a, int n, double* w, int batch) {
+namespace {
+
+void syev_real_batched(Device& dev, c64* a, int n, double* w, int batch) {
+  ArenaScope scope(dev.arena());
+  const i64 nn = static_cast<i64>(n) * n;
+  double* r = dev.arena().alloc<double>(static_cast<i64>(batch) * nn);
+  parallel_for(dev, static_cast<i64>(batch) * nn, [=] __device__(i64 i) { r[i] = a[i].re; });
+  cusolverDnParams_t params = nullptr;
+  LDFT_LIB("cuSOLVER", cusolverDnCreateParams(&params));
+  std::size_t wdev = 0, whost = 0;
+  int status = cusolverDnXsyevBatched_bufferSize(dev.solver(), params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
+                                                 n, CUDA_R_64F, r, n, CUDA_R_64F, w, CUDA_R_64F, &wdev, &whost, batch);
+  if (status != 0) {
+    cusolverDnDestroyParams(params);
+    LDFT_FAIL("cuSOLVER status " << status << " in cusolverDnXsyevBatched_bufferSize (real)");
+  }
+  void* bdev = dev.arena().alloc_bytes(wdev > 0 ? wdev : 256);
+  std::vector<char> bhost(whost);
+  int* info = dev.arena().alloc<int>(batch);
+  status = cusolverDnXsyevBatched(dev.solver(), params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER, n, CUDA_R_64F,
+                                  r, n, CUDA_R_64F, w, CUDA_R_64F, bdev, wdev, whost ? bhost.data() : nullptr, whost,
+                                  info, batch);
+  cusolverDnDestroyParams(params);
+  LDFT_REQUIRE(status == 0, "cuSOLVER status " << status << " in cusolverDnXsyevBatched (real)");
+  std::vector<int> h(batch);
+  dev.download(h.data(), info, batch * sizeof(int));
+  for (int b = 0; b < batch; ++b)
+    LDFT_REQUIRE(h[b] == 0, "dense eigensolver failed for matrix " << b << " of the batch (info " << h[b] << ")");
+  parallel_for(dev, static_cast<i64>(batch) * nn, [=] __device__(i64 i) { a[i] = c64{r[i], 0.0}; });
+  dev.sync();  // r is scratch
+}
+
+}  // namespace
+
+void heev_batched(Device& dev, c64* a, int n, double* w, int batch, bool real_valued) {
   if (batch == 0 || n == 0) return;
   ScopedTimer timer(dev, "dense eigensolver");
+  if (real_valued) {
+    syev_real_batched(dev, a, n, w, batch);
+    return;
+  }
   ArenaScope scope(dev.arena());
   cusolverDnParams_t params = nullptr;
   LDFT_LIB("cuSOLVER", cusolverDnCreateParams(&params));

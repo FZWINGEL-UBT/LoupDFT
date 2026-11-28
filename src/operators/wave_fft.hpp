@@ -7,6 +7,10 @@
 // meta-GGA operator) take the buffer as two halves: pair_batch<R>() grids each, the second half starting
 // at pair_box<R>(). In single precision each half holds a full batch.
 // Wavefunctions are [nks][nband][npw_pad]; a batch is the `nb` wavefunctions starting at flat index w0.
+//
+// With a gamma_half basis the wavefunctions are real functions, and a complex transform carries two of
+// them: box = f_a + i f_b. to_real_gamma fills boxes from the half-sphere coefficients (and their
+// conjugates at -G), gamma_gather reads the coefficients of f_a or f_b back from the transform of a box.
 #pragma once
 #include <algorithm>
 
@@ -16,9 +20,22 @@
 
 namespace ldft {
 
+// From a box holding the forward transform of f_a + i f_b (f_a, f_b real): the coefficient of f_a (or of
+// f_b, second = true) at the plane wave with box positions idx (G) and cidx (-G), in the scaled half-sphere
+// storage (times sqrt(2) except at G = 0, where idx = cidx and the coefficient is real).
+template <class R>
+LDFT_HD inline Cplx<R> gamma_gather(const Cplx<R>* box, i32 idx, i32 cidx, bool second, bool at_zero) {
+  const Cplx<R> a = box[idx], b = box[cidx];
+  const Cplx<R> v = second ? Cplx<R>{(a.im + b.im) * R(0.5), (b.re - a.re) * R(0.5)}
+                           : Cplx<R>{(a.re + b.re) * R(0.5), (a.im - b.im) * R(0.5)};
+  return at_zero ? Cplx<R>{v.re, R(0)} : v * R(1.4142135623730951);
+}
+
 class WaveFft {
  public:
-  WaveFft(Device& dev, const PwBasis& basis, Fft3d& fft, int batch);
+  // shared_box: the work buffer of another WaveFft of the same grid and batch (none: its own)
+  WaveFft(Device& dev, const PwBasis& basis, Fft3d& fft, int batch, c64* shared_box = nullptr);
+  c64* buffer() const { return box_; }
 
   int batch() const { return batch_; }
   i64 nfft() const { return n_; }
@@ -53,6 +70,11 @@ class WaveFft {
   // forward transforms of box<R>[0..nb) and pair_box<R>[0..nb)
   template <class R>
   void to_recip_pair(int nb);
+  // gamma_half basis: real functions packed into boxes. with_kinetic = false: box[p] = psi_a + i psi_b for
+  // the pair a = w0 + 2 p, b = a + 1 (nb wavefunctions fill (nb + 1) / 2 boxes; an odd last one stands
+  // alone). with_kinetic = true: box[j] = psi + i (T psi) for wavefunction w0 + j, T = |G|^2 / 2.
+  template <class R>
+  void to_real_gamma(const Cplx<R>* x, i64 w0, int nb, int nband, bool with_kinetic);
   // out[r] += scale * (lap f)(r) for a real field f[nfft], the Laplacian taken on the density sphere
   // (-|G|^2 there, nothing outside). Uses the first grid of the buffer.
   void add_laplacian(const double* f, double* out, double scale);

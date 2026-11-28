@@ -3,6 +3,7 @@
 #include <cublas_v2.h>
 
 #include "core/error.hpp"
+#include "core/parallel_for.cuh"
 
 namespace ldft {
 namespace {
@@ -39,5 +40,64 @@ void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, 
                                                reinterpret_cast<const cuComplex*>(&beta),
                                                reinterpret_cast<cuComplex*>(c), ldc, stride_c, batch));
 }
+
+void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, double alpha, const double* a,
+                  int lda, i64 stride_a, const double* b, int ldb, i64 stride_b, double beta, double* c, int ldc,
+                  i64 stride_c, int batch) {
+  if (m == 0 || n == 0 || batch == 0) return;
+  LDFT_LIB("cuBLAS", cublasDgemmStridedBatched(dev.blas(), op_of(op_a), op_of(op_b), m, n, k, &alpha, a, lda,
+                                               stride_a, b, ldb, stride_b, &beta, c, ldc, stride_c, batch));
+}
+
+void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, float alpha, const float* a, int lda,
+                  i64 stride_a, const float* b, int ldb, i64 stride_b, float beta, float* c, int ldc, i64 stride_c,
+                  int batch) {
+  if (m == 0 || n == 0 || batch == 0) return;
+  LDFT_LIB("cuBLAS", cublasSgemmStridedBatched(dev.blas(), op_of(op_a), op_of(op_b), m, n, k, &alpha, a, lda,
+                                               stride_a, b, ldb, stride_b, &beta, c, ldc, stride_c, batch));
+}
+
+template <class R>
+void wave_gemm(Device& dev, bool real, char op_a, char op_b, int m, int n, int k, Cplx<R> alpha, const Cplx<R>* a,
+               int lda, i64 stride_a, const Cplx<R>* b, int ldb, i64 stride_b, Cplx<R> beta, Cplx<R>* c, int ldc,
+               i64 stride_c, int batch) {
+  if (!real) {
+    gemm_batched(dev, op_a, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, batch);
+    return;
+  }
+  if (m == 0 || n == 0 || batch == 0) return;
+  LDFT_REQUIRE(alpha.im == 0 && beta.im == 0, "wave_gemm: real blocks take real factors");
+  LDFT_REQUIRE(op_b == 'N' && (op_a == 'C' || op_a == 'N'), "wave_gemm: shape not supported");
+  ArenaScope scope(dev.arena());
+  if (op_a == 'C') {
+    // t = A^T B over 2 k reals; c = alpha t + beta c with zero imaginary parts
+    const i64 st = static_cast<i64>(m) * n;
+    R* t = dev.arena().alloc<R>(static_cast<i64>(batch) * st);
+    gemm_batched(dev, 'T', 'N', m, n, 2 * k, R(1), reinterpret_cast<const R*>(a), 2 * lda, 2 * stride_a,
+                 reinterpret_cast<const R*>(b), 2 * ldb, 2 * stride_b, R(0), t, m, st, batch);
+    const R al = alpha.re, be = beta.re;
+    parallel_for(dev, static_cast<i64>(batch) * st, [=] __device__(i64 i) {
+      const i64 bt = i / st, e = i % st;
+      Cplx<R>& out = c[bt * stride_c + (e / m) * ldc + e % m];
+      out = Cplx<R>{al * t[i] + (be != 0 ? be * out.re : R(0)), R(0)};
+    });
+  } else {
+    // the real parts of the small matrix, then C = alpha A B + beta C over real rows
+    const i64 st = static_cast<i64>(k) * n;
+    R* t = dev.arena().alloc<R>(static_cast<i64>(batch) * st);
+    parallel_for(dev, static_cast<i64>(batch) * st, [=] __device__(i64 i) {
+      const i64 bt = i / st, e = i % st;
+      t[i] = b[bt * stride_b + (e / k) * ldb + e % k].re;
+    });
+    gemm_batched(dev, 'N', 'N', 2 * m, n, k, alpha.re, reinterpret_cast<const R*>(a), 2 * lda, 2 * stride_a, t, k,
+                 st, beta.re, reinterpret_cast<R*>(c), 2 * ldc, 2 * stride_c, batch);
+  }
+  dev.sync();  // t is scratch
+}
+
+template void wave_gemm<double>(Device&, bool, char, char, int, int, int, c64, const c64*, int, i64, const c64*, int,
+                                i64, c64, c64*, int, i64, int);
+template void wave_gemm<float>(Device&, bool, char, char, int, int, int, c32, const c32*, int, i64, const c32*, int,
+                               i64, c32, c32*, int, i64, int);
 
 }  // namespace ldft

@@ -55,6 +55,10 @@ struct SystemParams {
   // meta-GGA terms with Cartesian gradients, for comparison: the operator (four transform pairs instead of
   // two), the kinetic energy density (four transforms instead of two) and its stress (three pairs for one)
   int tau_gradient_form = 0;
+  // Real wavefunctions when the only k-point is Gamma (half the coefficients, two wavefunctions per
+  // transform, real block algebra): -1 where possible (lobpcg, no Hubbard U, tau_gradient_form = 0), 0 never,
+  // 1 required
+  int real_gamma = -1;
   ScfOptions scf;
 };
 
@@ -117,6 +121,24 @@ class System {
   std::unique_ptr<HubbardU> hubbard;
   std::unique_ptr<Hamiltonian> ham;
   std::unique_ptr<DensityBuilder> density;
+  // Real wavefunctions at Gamma (gamma_real): the solvers and the SCF work with these objects on the half
+  // sphere. The full-sphere projectors, Hamiltonian and density builder above then exist only once an
+  // operator test asked for them (ensure_full); forces and stress expand the wavefunctions and build
+  // their full-sphere projectors as scratch.
+  bool gamma_real = false;
+  std::unique_ptr<PwBasis> basis_g;
+  std::unique_ptr<WaveFft> wfft_g;
+  std::unique_ptr<NonlocalProjectors> nonlocal_g;
+  std::unique_ptr<Hamiltonian> ham_g;
+  std::unique_ptr<DensityBuilder> density_g;
+  i32* d_gamma_pos = nullptr;  // [npw of basis_g]: position of G in the full sphere
+  i32* d_gamma_neg = nullptr;  // ... of -G
+  void ensure_full();
+  Hamiltonian& scf_ham() { return gamma_real ? *ham_g : *ham; }
+  // Half-sphere coefficients [nspin][nband][npw_pad of basis_g] to the full sphere [nspin][nband][npw_pad]
+  // and back (the full ones must belong to real functions); the result is allocated in the arena.
+  c64* expand_gamma(const c64* half, int nband);
+  c64* contract_gamma(const c64* full, int nband);
   std::unique_ptr<WaveBlocks> blocks;
   std::unique_ptr<Lobpcg<float>> solver32;
   std::unique_ptr<Eigensolver> davidson;

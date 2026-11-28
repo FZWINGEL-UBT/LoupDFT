@@ -21,6 +21,45 @@ void DensityBuilder::build(const Cplx<R>* x, const double* weight, int nband, do
   if (tau) dev_.zero(tau, static_cast<std::size_t>(nspin_) * n * sizeof(double));
   // chunks never straddle a spin boundary, so each chunk adds into one spin channel
   const i64 per_spin = static_cast<i64>(nk) * nband;
+  if (basis_.gamma_half()) {
+    const bool with_tau = tau != nullptr;
+    const int per_chunk = with_tau ? batch : 2 * batch;
+    for (int s = 0; s < nspin_; ++s) {
+      double* rho_s = rho + s * n;
+      double* tau_s = with_tau ? tau + s * n : nullptr;
+      for (i64 w0 = s * per_spin; w0 < (s + 1) * per_spin; w0 += per_chunk) {
+        const int nb = static_cast<int>(std::min<i64>(per_chunk, (s + 1) * per_spin - w0));
+        wfft_.to_real_gamma(x, w0, nb, nband, with_tau);
+        if (with_tau) {
+          // box = psi + i T psi
+          parallel_for(dev_, n, [=] __device__(i64 r) {
+            double acc = 0.0, acc_t = 0.0;
+            for (int j = 0; j < nb; ++j) {
+              const double re = box[j * n + r].re, im = box[j * n + r].im;
+              acc += weight[w0 + j] * re * re;
+              acc_t += weight[w0 + j] * re * im;
+            }
+            rho_s[r] += acc * inv_vol;
+            tau_s[r] += acc_t * inv_vol;
+          });
+        } else {
+          // box = psi_a + i psi_b
+          const int nbox = (nb + 1) / 2;
+          parallel_for(dev_, n, [=] __device__(i64 r) {
+            double acc = 0.0;
+            for (int p = 0; p < nbox; ++p) {
+              const double re = box[p * n + r].re, im = box[p * n + r].im;
+              acc += weight[w0 + 2 * p] * re * re;
+              if (2 * p + 1 < nb) acc += weight[w0 + 2 * p + 1] * im * im;
+            }
+            rho_s[r] += acc * inv_vol;
+          });
+        }
+      }
+      if (with_tau) wfft_.add_laplacian(rho_s, tau_s, 0.25);
+    }
+    return;
+  }
   if (tau && tau_paired_) {
     Cplx<R>* tbox = wfft_.pair_box<R>();
     const int pbatch = wfft_.pair_batch<R>();
