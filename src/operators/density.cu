@@ -10,6 +10,7 @@ DensityBuilder::DensityBuilder(Device& dev, WaveFft& wfft, int nspin)
     : dev_(dev), basis_(wfft.basis()), wfft_(wfft), nspin_(nspin) {}
 
 void DensityBuilder::build(const c64* x, const double* weight, int nband, double* rho) {
+  ScopedTimer timer(dev_, "density");
   const int nk = basis_.nk();
   const i64 n = basis_.nfft();
   c64* box = wfft_.box();

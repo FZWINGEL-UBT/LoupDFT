@@ -40,7 +40,8 @@ struct SystemParams {
   int nbands = 0;                     // 0: chosen from the electron count
   int nspin = 1;
   int fft_batch = 0;                  // wavefunctions per batched FFT; 0: chosen from the grid size
-  double arena_mb = 1024.0;
+  double arena_mb = 0.0;              // 0: sized from the system (see System::estimate_arena_bytes)
+  int profile = 0;                    // 1: account wall time per phase (see ldft_system_profile)
   std::string xc = "pbe";
   std::string smearing = "none";
   std::string eigensolver = "davidson";  // or "chefsi"
@@ -75,6 +76,10 @@ class System {
   // Build everything from the inputs.
   void commit();
   bool committed() const { return static_cast<bool>(dev); }
+  // Device memory the calculation needs, from the sizes of the committed basis (bytes).
+  std::size_t estimate_arena_bytes() const;
+  std::string profile_text;  // filled by profile_report()
+  const std::string& profile_report();
 
   // ---- built by commit() ----
   std::unique_ptr<Device> dev;

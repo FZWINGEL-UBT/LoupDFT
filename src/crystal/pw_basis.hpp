@@ -21,8 +21,10 @@ class PwBasis {
   // fft_dims: all zero to choose the smallest grid that holds the density sphere.
   // basis_lat: if given, the plane-wave sets (Miller indices) and the grid are those of this lattice at
   // the cutoff, and only the wave vectors are taken from lat: a constant basis under strain.
-  PwBasis(Device& dev, const Lattice& lat, double ecut, const std::vector<Vec3>& kfrac,
-          const std::vector<double>& kweight, std::array<int, 3> fft_dims, const Lattice* basis_lat = nullptr);
+  // The constructor works on the host only; upload() places the device arrays in a device's arena.
+  PwBasis(const Lattice& lat, double ecut, const std::vector<Vec3>& kfrac, const std::vector<double>& kweight,
+          std::array<int, 3> fft_dims, const Lattice* basis_lat = nullptr);
+  void upload(Device& dev);
 
   // The FFT grid the constructor chooses for this lattice and cutoff (the smallest that holds the
   // density sphere).

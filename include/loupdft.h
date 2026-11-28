@@ -68,6 +68,10 @@ int ldft_system_set_basis_cell(ldft_system* s, const double* cell);
  * stress_kinetic/hartree/local/xc/core/nonlocal/ewald. */
 int ldft_system_forces(ldft_system* s);
 
+/* With the integer parameter profile = 1: wall time per phase since commit, one line per phase (name,
+ * calls, seconds), sorted by time. The text stays valid until the next call. */
+const char* ldft_system_profile(ldft_system* s);
+
 /* Introspection (tests and tools): named integers, reals and arrays of a committed system. */
 int ldft_system_get_i(const ldft_system* s, const char* key, int64_t* value);
 int ldft_system_get_d(const ldft_system* s, const char* key, double* value);

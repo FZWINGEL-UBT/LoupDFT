@@ -181,3 +181,9 @@ class System:
         """(rotations (nsym, 3, 3) int, translations (nsym, 3)) in fractional coordinates."""
         n = self.get_i("nsym")
         return self.array("sym_rot", np.int32, (n, 3, 3)), self.array("sym_trans", np.float64, (n, 3))
+
+    def profile(self) -> str:
+        """Wall time per phase (needs the parameter profile=1 at construction)."""
+        L = lib()
+        L.ldft_system_profile.restype = ctypes.c_char_p
+        return L.ldft_system_profile(self._h).decode()

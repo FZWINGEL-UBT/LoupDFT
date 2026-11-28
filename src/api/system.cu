@@ -39,6 +39,10 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "eig_iter") params.scf.eig_iter = v;
   else if (key == "chefsi_degree") params.chefsi_degree = v;
   else if (key == "symmetry_all_translations") symmetry_all_translations = v != 0;
+  else if (key == "profile") {
+    params.profile = v;
+    if (dev) dev->profiler().enabled = v != 0;
+  }
   else if (key == "seed") params.scf.seed = static_cast<unsigned>(v);
   else if (key == "verbose") params.scf.verbose = v != 0;
   else if (key == "nspin") params.nspin = v;
@@ -50,6 +54,46 @@ void System::set_s(const std::string& key, const std::string& v) {
   else if (key == "smearing") params.smearing = v;
   else if (key == "eigensolver") params.eigensolver = v;
   else LDFT_FAIL("unknown string parameter '" << key << "'");
+}
+
+namespace {
+
+int fft_batch_for(const System& s) {
+  if (s.params.fft_batch > 0) return s.params.fft_batch;
+  // about 128 MB of double-complex work boxes
+  return static_cast<int>(std::min<i64>(256, std::max<i64>(1, (128ll << 20) / (s.basis->nfft() * 16))));
+}
+
+}  // namespace
+
+std::size_t System::estimate_arena_bytes() const {
+  // Every persistent buffer and the largest scratch use, from the basis sizes; 20% and 96 MiB on top
+  // for alignment, the library work areas whose size is not known beforehand, and small tables.
+  const double n = static_cast<double>(basis->nfft()), ng = basis->ng();
+  const double nk = basis->nk(), npw = basis->npw_pad(), nspin = params.nspin, nks = nk * nspin, nb = nbands;
+  const double batch = std::max(3, fft_batch_for(*this));
+  double nproj = 0.0;
+  for (int a = 0; a < natoms(); ++a) nproj += species[atom_species[a]].nproj();
+  const double psi = nks * nb * npw * 16.0;
+  double bytes = 0.0;
+  bytes += nk * npw * 36.0 + ng * 36.0;                       // basis
+  bytes += 2.0 * batch * n * 16.0 + 3.0 * n * 16.0;           // FFT work area, wavefunction boxes, grid boxes
+  bytes += 3.0 * ng * 16.0 + n * 8.0;                         // ionic fields
+  bytes += nk * nproj * npw * 16.0 * 2.0;                     // projector table and its strain derivative
+  bytes += (params.eigensolver == "chefsi" ? 4.0 : 6.0) * psi;  // eigensolver blocks
+  bytes += nks * (2.0 * nb) * (2.0 * nb) * 16.0 * 6.0;        // subspace matrices and the dense solver's work
+  bytes += 3.0 * nspin * n * 8.0 + nks * nb * 8.0;            // SCF densities, potential, weights
+  bytes += (2.0 * params.scf.mixer.history + 5.0) * nspin * ng * 16.0 + 2.0 * n * 8.0;  // mixer, components
+  bytes += (7.0 * nspin + 4.0) * n * 8.0 + 4.0 * ng * 16.0;   // potential scratch (gradients, h, divergence)
+  bytes += psi + 4.0 * nks * nb * nproj * 16.0;               // forces / stress scratch
+  bytes += nspin * nks > 0 ? symmetry.nops() * ng * 4.0 + ng * 12.0 : 0.0;  // symmetriser tables
+  return static_cast<std::size_t>(bytes * 1.2) + (96u << 20);
+}
+
+const std::string& System::profile_report() {
+  LDFT_REQUIRE(committed(), "system not committed");
+  profile_text = dev->profiler().report();
+  return profile_text;
 }
 
 void System::commit() {
@@ -83,11 +127,20 @@ void System::commit() {
     atom_cart.push_back(lat.frac_to_cart(atom_frac[a]));
     nelec += species[atom_species[a]].zval;
   }
-  dev = std::make_unique<Device>(static_cast<std::size_t>(params.arena_mb * 1048576.0));
   Lattice blat;
   if (have_basis_cell) blat = Lattice(basis_cell);
-  basis = std::make_unique<PwBasis>(*dev, lat, params.ecut, kfrac, kweight, params.fft,
-                                    have_basis_cell ? &blat : nullptr);
+  basis = std::make_unique<PwBasis>(lat, params.ecut, kfrac, kweight, params.fft, have_basis_cell ? &blat : nullptr);
+  nbands = params.nbands;
+  if (nbands <= 0) {
+    // occupied bands plus a margin of empty ones
+    const int nocc = static_cast<int>(std::ceil(nelec / 2.0));
+    nbands = nocc + std::max(4, nocc / 5);
+  }
+  const std::size_t arena_bytes =
+      params.arena_mb > 0.0 ? static_cast<std::size_t>(params.arena_mb * 1048576.0) : estimate_arena_bytes();
+  dev = std::make_unique<Device>(arena_bytes);
+  dev->profiler().enabled = params.profile != 0;
+  basis->upload(*dev);
 
   const double qmax_rho = std::sqrt(8.0 * params.ecut) * 1.1;
   const double qmax_wfc = std::sqrt(2.0 * params.ecut) * 1.1;
@@ -103,11 +156,7 @@ void System::commit() {
 
   atoms = std::make_unique<AtomList>(*dev, lat, atom_species, atom_frac);
   tables = std::make_unique<SpeciesTables>(*dev, species, ff);
-  int batch = params.fft_batch;
-  if (batch <= 0) {
-    // about 128 MB of double-complex work boxes
-    batch = static_cast<int>(std::min<i64>(256, std::max<i64>(1, (128ll << 20) / (basis->nfft() * 16))));
-  }
+  const int batch = fft_batch_for(*this);
   fft = std::make_unique<Fft3d>(*dev, basis->fft_dims()[0], basis->fft_dims()[1], basis->fft_dims()[2],
                                 std::max(batch, 3));
   grid = std::make_unique<RhoGrid>(*dev, *basis, *fft);
@@ -118,12 +167,6 @@ void System::commit() {
   nonlocal = std::make_unique<NonlocalProjectors>(*dev, *basis, *tables, species, *atoms);
   ham = std::make_unique<Hamiltonian>(*dev, *wfft, *nonlocal, params.nspin);
   density = std::make_unique<DensityBuilder>(*dev, *wfft, params.nspin);
-  nbands = params.nbands;
-  if (nbands <= 0) {
-    // occupied bands plus a margin of empty ones
-    const int nocc = static_cast<int>(std::ceil(nelec / 2.0));
-    nbands = nocc + std::max(4, nocc / 5);
-  }
   if (params.eigensolver == "davidson") davidson = std::make_unique<Davidson>(*dev, *ham, nbands);
   else if (params.eigensolver == "chefsi") davidson = std::make_unique<Chefsi>(*dev, *ham, nbands, params.chefsi_degree);
   else LDFT_FAIL("unknown eigensolver '" << params.eigensolver << "'");
@@ -206,6 +249,7 @@ double System::get_d(const std::string& key) const {
   if (key == "abs_magnetization") return last_scf.abs_magnetization;
   if (key == "nelec") return nelec;
   if (key == "arena_used_mb") return dev->arena().used() / 1048576.0;
+  if (key == "arena_mb") return dev->arena().capacity() / 1048576.0;
   if (key == "arena_high_mb") return dev->arena().high_water() / 1048576.0;
   if (key.rfind("zval:", 0) == 0) return species.at(std::stoi(key.substr(5))).zval;
   if (key.rfind("vloc_g0:", 0) == 0) return ff.at(std::stoi(key.substr(8))).vloc_g0;

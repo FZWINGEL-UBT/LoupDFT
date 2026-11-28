@@ -12,6 +12,7 @@ Hamiltonian::Hamiltonian(Device& dev, WaveFft& wfft, const NonlocalProjectors& n
 
 void Hamiltonian::apply_local(const c64* x, c64* hx, int nband) {
   LDFT_REQUIRE(veff_ != nullptr, "Hamiltonian: no potential set");
+  ScopedTimer timer(dev_, "H local (FFT)");
   const int nk = basis_.nk(), npw = basis_.npw_pad();
   const i64 n = basis_.nfft();
   const i64 total = static_cast<i64>(nks()) * nband;
@@ -44,6 +45,7 @@ void Hamiltonian::apply_local(const c64* x, c64* hx, int nband) {
 void Hamiltonian::add_nonlocal(const c64* x, c64* hx, int nband) {
   const int nproj = nl_.nproj();
   if (nproj == 0) return;
+  ScopedTimer timer(dev_, "H non-local (GEMM)");
   const int nk = basis_.nk(), npw = basis_.npw_pad();
   const i64 nvec = static_cast<i64>(nks()) * nband;
   ArenaScope scope(dev_.arena());

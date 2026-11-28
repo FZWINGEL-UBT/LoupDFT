@@ -11,7 +11,7 @@ std::array<int, 3> PwBasis::default_fft_dims(const Lattice& lat, double ecut) {
   return fft_dims_for(enumerate_sphere(lat, {{0.0, 0.0, 0.0}}, 8.0 * ecut));
 }
 
-PwBasis::PwBasis(Device& dev, const Lattice& lat, double ecut, const std::vector<Vec3>& kfrac,
+PwBasis::PwBasis(const Lattice& lat, double ecut, const std::vector<Vec3>& kfrac,
                  const std::vector<double>& kweight, std::array<int, 3> fft_dims, const Lattice* basis_lat)
     : lat_(lat), ecut_(ecut), kfrac_(kfrac), kweight_(kweight) {
   const Lattice& ref = basis_lat ? *basis_lat : lat;
@@ -39,7 +39,9 @@ PwBasis::PwBasis(Device& dev, const Lattice& lat, double ecut, const std::vector
     npw_max_ = std::max(npw_max_, spheres_.back().n());
   }
   npw_pad_ = (npw_max_ + 31) / 32 * 32;
+}
 
+void PwBasis::upload(Device& dev) {
   const int nk = this->nk();
   std::vector<i32> idx(static_cast<std::size_t>(nk) * npw_pad_, -1);
   std::vector<double> kin(static_cast<std::size_t>(nk) * npw_pad_, kPadKinetic);

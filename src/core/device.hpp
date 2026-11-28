@@ -2,7 +2,10 @@
 #pragma once
 #include <cstddef>
 
+#include <chrono>
+
 #include "core/arena.hpp"
+#include "core/profiler.hpp"
 #include "core/types.hpp"
 
 // Opaque CUDA library types, so that host-only translation units can hold a Device.
@@ -28,6 +31,8 @@ class Device {
   cusolverDnContext* solver() const { return solver_; }
   double* reduce_buf() const { return reduce_buf_; }
 
+  Profiler& profiler() const { return prof_; }
+
   // Compute capability, e.g. 120 for sm_120.
   int compute_capability() const { return cc_; }
   // Wait for everything queued on the stream.
@@ -46,6 +51,32 @@ class Device {
   cusolverDnContext* solver_ = nullptr;
   double* reduce_buf_ = nullptr;
   int cc_ = 0;
+  mutable Profiler prof_;
+};
+
+// Adds the wall time of its scope to the device's profiler under `name` (only when profiling is on).
+class ScopedTimer {
+ public:
+  ScopedTimer(const Device& dev, const char* name) : dev_(dev), name_(name), on_(dev.profiler().enabled) {
+    if (on_) {
+      dev_.sync();
+      t0_ = std::chrono::steady_clock::now();
+    }
+  }
+  ~ScopedTimer() {
+    if (on_) {
+      dev_.sync();
+      dev_.profiler().add(name_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count());
+    }
+  }
+  ScopedTimer(const ScopedTimer&) = delete;
+  ScopedTimer& operator=(const ScopedTimer&) = delete;
+
+ private:
+  const Device& dev_;
+  const char* name_;
+  bool on_;
+  std::chrono::steady_clock::time_point t0_;
 };
 
 }  // namespace ldft

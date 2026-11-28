@@ -92,6 +92,12 @@ extern "C" int ldft_system_set_kmesh(ldft_system* s, const int* n, const int* sh
   });
 }
 
+extern "C" const char* ldft_system_profile(ldft_system* s) {
+  const char* text = "";
+  guarded([&] { text = s->sys.profile_report().c_str(); });
+  return text;
+}
+
 extern "C" int ldft_system_forces(ldft_system* s) {
   return guarded([&] { s->sys.forces_and_stress(); });
 }

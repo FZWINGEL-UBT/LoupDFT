@@ -65,6 +65,7 @@ void ScfDriver::starting_density(const ScfOptions& opt) {
 }
 
 ScfResult ScfDriver::run(const ScfOptions& opt) {
+  ScopedTimer total_timer(dev_, "SCF total");
   const i64 n = grid_.nfft();
   const int ng = grid_.ng(), nspin = nspin_;
   const int nks = ham_.nks(), nk = ham_.basis().nk(), nb = davidson_.nband();
@@ -199,7 +200,10 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
 
     to_components(rho_in, x_in);
     if (!symmetrize) to_components(rho_out, x_out);
-    mixer.mix(x_in, x_out, x_in);
+    {
+      ScopedTimer mix_timer(dev_, "mixing");
+      mixer.mix(x_in, x_out, x_in);
+    }
     from_components(x_in, rho_in);
   }
   res.h_applications = ham_.napply() - napply0;

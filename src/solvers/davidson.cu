@@ -128,6 +128,7 @@ DavidsonResult Davidson::solve(const DavidsonOptions& opt) {
     ham_.apply(w_, hw_, nb);
 
     // Rayleigh-Ritz in span[X, W]: upper triangle of the 2nb x 2nb matrix from three block products
+    ScopedTimer rr_timer(dev_, "Rayleigh-Ritz (GEMM + eig)");
     dev_.zero(hs, static_cast<std::size_t>(nks) * sm * sizeof(c64));
     gemm_batched(dev_, 'C', 'N', nb, nb, npw, c64{1.0, 0.0}, x_, npw, sx, hx_, npw, sx, c64{0.0, 0.0}, hs, m, sm, nks);
     gemm_batched(dev_, 'C', 'N', nb, nb, npw, c64{1.0, 0.0}, x_, npw, sx, hw_, npw, sx, c64{0.0, 0.0},

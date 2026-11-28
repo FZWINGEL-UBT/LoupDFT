@@ -49,6 +49,7 @@ void trsm_right_upper_batched(Device& dev, const c64* r, int n, c64* x, int m, i
 
 void heev_batched(Device& dev, c64* a, int n, double* w, int batch) {
   if (batch == 0 || n == 0) return;
+  ScopedTimer timer(dev, "dense eigensolver");
   ArenaScope scope(dev.arena());
   cusolverDnParams_t params = nullptr;
   LDFT_LIB("cuSOLVER", cusolverDnCreateParams(&params));

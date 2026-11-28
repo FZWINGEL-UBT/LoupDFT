@@ -35,6 +35,7 @@ int cholqr_pass(Device& dev, c64* x, int nks, int nb, int npw, double shift) {
 }  // namespace
 
 int orthonormalize(Device& dev, c64* x, int nks, int nband, int npw) {
+  ScopedTimer timer(dev, "orthonormalise");
   int tier = 0;
   if (cholqr_pass(dev, x, nks, nband, npw, 0.0) != 0) {
     // shifted pass: G + s I is safely positive definite; two plain passes then restore orthonormality
@@ -52,6 +53,7 @@ int orthonormalize(Device& dev, c64* x, int nks, int nband, int npw) {
 }
 
 void project_out(Device& dev, const c64* x, int nbx, c64* w, int nbw, int nks, int npw) {
+  ScopedTimer timer(dev, "project out (GEMM)");
   ArenaScope scope(dev.arena());
   const i64 sx = static_cast<i64>(nbx) * npw, sw = static_cast<i64>(nbw) * npw, sc = static_cast<i64>(nbx) * nbw;
   c64* c = dev.arena().alloc<c64>(nks * sc);

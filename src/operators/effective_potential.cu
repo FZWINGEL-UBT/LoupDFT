@@ -25,6 +25,7 @@ double EffectivePotential::hartree(const c64* rho_g, c64* vh_g) {
 }
 
 PotentialEnergies EffectivePotential::compute(const double* rho, double* veff) {
+  ScopedTimer timer(dev_, "potential (Hartree, XC)");
   const i64 n = grid_.nfft();
   const int ng = grid_.ng();
   const int nspin = nspin_;
