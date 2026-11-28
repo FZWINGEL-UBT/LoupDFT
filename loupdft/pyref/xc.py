@@ -16,6 +16,10 @@ _PW0 = (0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)
 _PW1 = (0.01554535, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517)
 _PWA = (0.0168869, 0.11125, 10.357, 3.6231, 0.88026, 0.49671)
 _FZ0 = 1.709920934161365617563962776245
+# Quantum ESPRESSO's amplitudes (the 1992 paper's digits) and rounded f''(0)
+_PW0_QE = (0.031091,) + _PW0[1:]
+_PW1_QE = (0.015545,) + _PW1[1:]
+_PWA_QE = (0.016887,) + _PWA[1:]
 _FZ0_QE = 1.709921
 _BETA = 0.06672455060314922
 _GAMMA = (1.0 - np.log(2.0)) / PI ** 2
@@ -41,8 +45,11 @@ def _fz(z):
     return ((1.0 + z) ** (4.0 / 3.0) + (1.0 - z) ** (4.0 / 3.0) - 2.0) / (2.0 ** (4.0 / 3.0) - 2.0)
 
 
-def _ec_pw(rs, z, fz0):
-    e0, e1, ma = _pw_g(rs, *_PW0), _pw_g(rs, *_PW1), _pw_g(rs, *_PWA)
+def _ec_pw(rs, z, qe):
+    if qe:
+        e0, e1, ma, fz0 = _pw_g(rs, *_PW0_QE), _pw_g(rs, *_PW1_QE), _pw_g(rs, *_PWA_QE), _FZ0_QE
+    else:
+        e0, e1, ma, fz0 = _pw_g(rs, *_PW0), _pw_g(rs, *_PW1), _pw_g(rs, *_PWA), _FZ0
     f = _fz(z)
     return e0 - ma * f / fz0 * (1.0 - z ** 4) + (e1 - e0) * f * z ** 4
 
@@ -71,7 +78,7 @@ def energy(func: str, ra, rb, saa, sab, sbb):
     if func == "lda_pz":
         ec = _ec_pz(rs, z)
     else:
-        ec = _ec_pw(rs, z, _FZ0_QE if func.endswith("_qe") else _FZ0)
+        ec = _ec_pw(rs, z, func.endswith("_qe"))
     if gga:
         phi = 0.5 * ((1.0 + z) ** (2.0 / 3.0) + (1.0 - z) ** (2.0 / 3.0))
         kf = (3.0 * PI ** 2 * rt) ** (1.0 / 3.0)

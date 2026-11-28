@@ -44,12 +44,19 @@ def fft_dims(miller) -> tuple:
 
 
 def simpson(f, rab):
-    """Simpson sum with weights rab = dr/di (an even number of points drops the last one)."""
-    n = len(f) if len(f) % 2 == 1 else len(f) - 1
-    w = np.ones(n)
-    w[1:-1:2] = 4.0
-    w[2:-1:2] = 2.0
-    return float(np.sum(w * f[:n] * rab[:n]) / 3.0)
+    """Simpson sum with weights rab = dr/di, as in Quantum ESPRESSO 7.x and DFTK: weights
+    1, 4, 2, ..., 4, 1 (thirds) for an odd number of points; an even number ends with
+    ..., 2/3, 15/12, 1, 5/12."""
+    n = len(f)
+    w = np.empty(n)
+    w[0] = 1.0
+    w[1::2] = 4.0
+    w[2::2] = 2.0
+    if n % 2 == 1:
+        w[-1] = 1.0
+    else:
+        w[-3], w[-2], w[-1] = 4.0 - 0.25, 3.0, 1.25
+    return float(np.sum(w * f * rab) / 3.0)
 
 
 def sph_bessel(l, x):

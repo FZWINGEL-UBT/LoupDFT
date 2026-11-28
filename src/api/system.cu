@@ -12,6 +12,19 @@ namespace ldft {
 void System::set_d(const std::string& key, double v) {
   if (key == "ecut") params.ecut = v;
   else if (key == "arena_mb") params.arena_mb = v;
+  else if (key == "smearing_width") params.scf.width = v;
+  else if (key == "scf_etol") params.scf.etol = v;
+  else if (key == "scf_rtol") params.scf.rtol = v;
+  else if (key == "mix_alpha") params.scf.mixer.alpha = v;
+  else if (key == "mix_alpha_mag") params.scf.mixer.alpha_mag = v;
+  else if (key == "mix_kerker_q0") params.scf.mixer.kerker_q0 = v;
+  else if (key == "mix_metric_q1") params.scf.mixer.metric_q1 = v;
+  else if (key == "eig_tol_floor") params.scf.eig_tol_floor = v;
+  else if (key.rfind("start_mag:", 0) == 0) {
+    const std::size_t i = std::stoul(key.substr(10));
+    if (params.scf.start_mag.size() <= i) params.scf.start_mag.resize(i + 1, 0.0);
+    params.scf.start_mag[i] = v;
+  }
   else LDFT_FAIL("unknown real parameter '" << key << "'");
 }
 
@@ -21,12 +34,18 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "fft3") params.fft[2] = v;
   else if (key == "nbands") params.nbands = v;
   else if (key == "fft_batch") params.fft_batch = v;
+  else if (key == "scf_max_iter") params.scf.max_iter = v;
+  else if (key == "mix_history") params.scf.mixer.history = v;
+  else if (key == "eig_iter") params.scf.eig_iter = v;
+  else if (key == "seed") params.scf.seed = static_cast<unsigned>(v);
+  else if (key == "verbose") params.scf.verbose = v != 0;
   else if (key == "nspin") params.nspin = v;
   else LDFT_FAIL("unknown integer parameter '" << key << "'");
 }
 
 void System::set_s(const std::string& key, const std::string& v) {
   if (key == "xc") params.xc = v;
+  else if (key == "smearing") params.smearing = v;
   else LDFT_FAIL("unknown string parameter '" << key << "'");
 }
 
@@ -88,11 +107,22 @@ void System::commit() {
     nbands = nocc + std::max(4, nocc / 5);
   }
   davidson = std::make_unique<Davidson>(*dev, *ham, nbands);
+  scf_driver = std::make_unique<ScfDriver>(*dev, *grid, *ions, *potential, *ham, *density, *davidson, *atoms, *tables,
+                                           nelec);
+}
+
+void System::scf() {
+  LDFT_REQUIRE(committed(), "system not committed");
+  params.scf.smearing = smearing_from_name(params.smearing);
+  last_scf = scf_driver->run(params.scf);
 }
 
 i64 System::get_i(const std::string& key) const {
   LDFT_REQUIRE(committed(), "system not committed");
   if (key == "nk") return basis->nk();
+  if (key == "scf_converged") return last_scf.converged ? 1 : 0;
+  if (key == "scf_iterations") return last_scf.iterations;
+  if (key == "h_applications") return last_scf.h_applications;
   if (key == "npw_pad") return basis->npw_pad();
   if (key == "npw_max") return basis->npw_max();
   if (key == "ng") return basis->ng();
@@ -122,6 +152,20 @@ i64 System::get_i(const std::string& key) const {
 double System::get_d(const std::string& key) const {
   LDFT_REQUIRE(committed(), "system not committed");
   if (key == "volume") return lat.volume();
+  if (key == "energy") return last_scf.energy;
+  if (key == "e_band") return last_scf.e_band;
+  if (key == "e_one") return last_scf.e_one;
+  if (key == "e_hartree") return last_scf.e_hartree;
+  if (key == "e_xc") return last_scf.e_xc;
+  if (key == "e_local") return last_scf.e_local;
+  if (key == "e_ewald") return last_scf.e_ewald;
+  if (key == "smearing_term") return last_scf.smearing_term;
+  if (key == "fermi") return last_scf.fermi;
+  if (key == "rho_err") return last_scf.rho_err;
+  if (key == "scf_de") return last_scf.de;
+  if (key == "eig_residual") return last_scf.eig_residual;
+  if (key == "magnetization") return last_scf.magnetization;
+  if (key == "abs_magnetization") return last_scf.abs_magnetization;
   if (key == "nelec") return nelec;
   if (key == "arena_used_mb") return dev->arena().used() / 1048576.0;
   if (key == "arena_high_mb") return dev->arena().high_water() / 1048576.0;
@@ -147,6 +191,11 @@ void System::get_array(const std::string& name, int index, void* buf, i64 bytes)
   };
   const i64 nk = basis->nk(), np = basis->npw_pad(), ng = basis->ng();
   if (name == "rho_miller") return copy_host(basis->rho_sphere().miller, buf, bytes, name);
+  if (name == "eigenvalues") return copy_host(last_scf.eigenvalues, buf, bytes, name);
+  if (name == "occupations") return copy_host(last_scf.occupations, buf, bytes, name);
+  if (name == "energy_history") return copy_host(last_scf.energy_history, buf, bytes, name);
+  if (name == "rho") return dev_copy(scf_driver->rho(), params.nspin * basis->nfft() * sizeof(double));
+  if (name == "veff") return dev_copy(scf_driver->veff(), params.nspin * basis->nfft() * sizeof(double));
   if (name == "rho_q2") return copy_host(basis->rho_sphere().q2, buf, bytes, name);
   if (name == "sphere_miller") return copy_host(basis->sphere(index).miller, buf, bytes, name);
   if (name == "sphere_q2") return copy_host(basis->sphere(index).q2, buf, bytes, name);

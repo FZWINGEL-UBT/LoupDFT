@@ -64,4 +64,41 @@ void IonicFields::update(const AtomList& atoms) {
   for (int a = 0; a < nat; ++a) has_core_ = has_core_ || tables_.nlcc(atoms.species()[a]);
 }
 
+void IonicFields::atomic_density(const AtomList& atoms, const std::vector<double>& weight, c64* out) const {
+  const PwBasis& basis = grid_.basis();
+  const int nsp = tables_.nspecies();
+  LDFT_REQUIRE(static_cast<int>(weight.size()) == nsp, "atomic_density: one weight per species is needed");
+  ArenaScope scope(dev_.arena());
+  double* d_w = dev_.arena().alloc<double>(nsp);
+  dev_.upload(d_w, weight.data(), nsp * sizeof(double));
+  const double* gv = basis.d_rho_g();
+  const double* g2v = basis.d_rho_g2();
+  const double* cart = atoms.d_cart();
+  const i32* spec = atoms.d_species();
+  const SpeciesView* sv = tables_.d_species();
+  const int nat = atoms.natoms();
+  const double inv_vol = 1.0 / basis.lattice().volume();
+  parallel_for(dev_, grid_.ng(), [=] __device__(i64 g) {
+    double sre[kMaxSpecies], sim[kMaxSpecies];
+    for (int s = 0; s < nsp; ++s) sre[s] = sim[s] = 0.0;
+    const double gx = gv[3 * g], gy = gv[3 * g + 1], gz = gv[3 * g + 2];
+    for (int a = 0; a < nat; ++a) {
+      const double ph = gx * cart[3 * a] + gy * cart[3 * a + 1] + gz * cart[3 * a + 2];
+      double sn, cs;
+      sincos(ph, &sn, &cs);
+      sre[spec[a]] += cs;
+      sim[spec[a]] -= sn;
+    }
+    const double q = sqrt(g2v[g]);
+    c64 r{0.0, 0.0};
+    for (int s = 0; s < nsp; ++s) {
+      const double fa = d_w[s] * table_eval(sv[s].rho_atom, q);
+      r.re += fa * sre[s];
+      r.im += fa * sim[s];
+    }
+    out[g] = r * inv_vol;
+  });
+  dev_.sync();  // d_w is scratch
+}
+
 }  // namespace ldft

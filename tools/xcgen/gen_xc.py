@@ -54,8 +54,14 @@ PW_MOD = dict(
     pa=(F("0.0168869"), F("0.11125"), F("10.357"), F("3.6231"), F("0.88026"), F("0.49671")),
     fz0=F("1.709920934161365617563962776245"),
 )
-# Quantum ESPRESSO's "pw" uses the same amplitudes and the rounded f''(0).
-PW_QE = dict(PW_MOD, fz0=F("1.709921"))
+# Quantum ESPRESSO 7.5 (XClib, routines pw and pw_spin) uses the amplitudes as printed in the 1992 paper
+# and the rounded f''(0); this is Libxc's lda_c_pw rather than pw_mod.
+PW_QE = dict(
+    p0=(F("0.031091"), F("0.21370"), F("7.5957"), F("3.5876"), F("1.6382"), F("0.49294")),
+    p1=(F("0.015545"), F("0.20548"), F("14.1189"), F("6.1977"), F("3.3662"), F("0.62517")),
+    pa=(F("0.016887"), F("0.11125"), F("10.357"), F("3.6231"), F("0.88026"), F("0.49671")),
+    fz0=F("1.709921"),
+)
 
 
 def fzeta(z):

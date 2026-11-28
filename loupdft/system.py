@@ -132,3 +132,20 @@ class System:
         raw = self.op("potential", rho, np.float64, (ns * self.nfft + 4,))
         e = raw[-4:]
         return raw[:-4].reshape(ns, self.nfft), dict(hartree=e[0], xc=e[1], local=e[2], veff_rho=e[3])
+
+    def scf(self, **params) -> dict:
+        """Run the SCF loop (parameters by name, see ``ldft_system_scf``) and return its results."""
+        if params:
+            self.set(**params)
+        check(lib().ldft_system_scf(self._h))
+        nks = self.get_i("nspin") * self.nk
+        nb = self.get_i("nbands")
+        res = {k: self.get_d(k) for k in ("energy", "e_band", "e_one", "e_hartree", "e_xc", "e_local", "e_ewald",
+                                         "smearing_term", "fermi", "rho_err", "scf_de", "eig_residual",
+                                         "magnetization", "abs_magnetization")}
+        res["converged"] = bool(self.get_i("scf_converged"))
+        res["iterations"] = self.get_i("scf_iterations")
+        res["h_applications"] = self.get_i("h_applications")
+        res["eigenvalues"] = self.array("eigenvalues", np.float64, (nks, nb))
+        res["occupations"] = self.array("occupations", np.float64, (nks, nb))
+        return res

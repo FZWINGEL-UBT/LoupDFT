@@ -1,0 +1,200 @@
+#include "solvers/scf.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+#include "core/parallel_for.cuh"
+#include "operators/ewald.hpp"
+
+namespace ldft {
+
+ScfDriver::ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePotential& potential, Hamiltonian& ham,
+                     DensityBuilder& density, Davidson& davidson, const AtomList& atoms, const SpeciesTables& tables,
+                     double nelec)
+    : dev_(dev),
+      grid_(grid),
+      ions_(ions),
+      potential_(potential),
+      ham_(ham),
+      density_(density),
+      davidson_(davidson),
+      atoms_(atoms),
+      tables_(tables),
+      nelec_(nelec),
+      nspin_(potential.nspin()) {
+  Arena& ar = dev.arena();
+  const i64 n = grid.nfft();
+  rho_in_ = ar.alloc_zero<double>(nspin_ * n);
+  rho_out_ = ar.alloc_zero<double>(nspin_ * n);
+  veff_ = ar.alloc_zero<double>(nspin_ * n);
+  d_weight_ = ar.alloc_zero<double>(static_cast<i64>(ham.nks()) * davidson.nband());
+}
+
+void ScfDriver::starting_density(const ScfOptions& opt) {
+  // superposition of atomic densities, split between the spin channels by the species' starting
+  // magnetisation and scaled to the electron count
+  const i64 n = grid_.nfft();
+  const int ng = grid_.ng(), nsp = tables_.nspecies(), nspin = nspin_;
+  ArenaScope scope(dev_.arena());
+  c64* g = dev_.arena().alloc<c64>(ng);
+  double total = 0.0;
+  for (int s = 0; s < nspin; ++s) {
+    std::vector<double> w(nsp, 1.0);
+    if (nspin == 2)
+      for (int i = 0; i < nsp; ++i) {
+        const double m = i < static_cast<int>(opt.start_mag.size()) ? opt.start_mag[i] : 0.0;
+        w[i] = 0.5 * (1.0 + (s == 0 ? m : -m));
+      }
+    ions_.atomic_density(atoms_, w, g);
+    double* r = rho_in_ + s * n;
+    grid_.g_to_r(g, r);
+    // atomic tables can ring slightly negative on coarse grids
+    const auto sum = reduce_sum<1>(dev_, n, [=] __device__(i64 i, double* acc) {
+      if (r[i] < 0.0) r[i] = 0.0;
+      acc[0] += r[i];
+    });
+    total += sum[0];
+  }
+  const double dvol = grid_.basis().lattice().volume() / static_cast<double>(n);
+  LDFT_REQUIRE(total > 0.0, "starting density is empty");
+  const double scale = nelec_ / (total * dvol);
+  double* rho = rho_in_;
+  parallel_for(dev_, nspin * n, [=] __device__(i64 i) { rho[i] *= scale; });
+}
+
+ScfResult ScfDriver::run(const ScfOptions& opt) {
+  const i64 n = grid_.nfft();
+  const int ng = grid_.ng(), nspin = nspin_;
+  const int nks = ham_.nks(), nk = ham_.basis().nk(), nb = davidson_.nband();
+  const double vol = grid_.basis().lattice().volume();
+  const double dvol = vol / static_cast<double>(n);
+  const int natoms = atoms_.natoms();
+  ScfResult res;
+
+  std::vector<double> z(natoms);
+  for (int a = 0; a < natoms; ++a) z[a] = tables_.zval(atoms_.species()[a]);
+  res.e_ewald = Ewald::compute(grid_.basis().lattice(), atoms_.cart(), z).energy;
+
+  starting_density(opt);
+  if (!have_waves_) {
+    davidson_.randomize(opt.seed);
+    have_waves_ = true;
+  }
+
+  ArenaScope scope(dev_.arena());
+  Arena& ar = dev_.arena();
+  Mixer mixer(dev_, grid_.basis(), nspin, opt.mixer);
+  c64* x_in = ar.alloc<c64>(static_cast<i64>(nspin) * ng);
+  c64* x_out = ar.alloc<c64>(static_cast<i64>(nspin) * ng);
+  double* tmp = ar.alloc<double>(2 * n);
+  double *rho_in = rho_in_, *rho_out = rho_out_, *veff = veff_;
+
+  // (charge, magnetisation) on the sphere from spin densities on the grid, and back
+  auto to_components = [&](const double* rho, c64* x) {
+    if (nspin == 1) {
+      grid_.r_to_g(rho, x);
+      return;
+    }
+    parallel_for(dev_, n, [=] __device__(i64 i) {
+      tmp[i] = rho[i] + rho[n + i];
+      tmp[n + i] = rho[i] - rho[n + i];
+    });
+    grid_.r_to_g(tmp, x);
+    grid_.r_to_g(tmp + n, x + ng);
+  };
+  auto from_components = [&](const c64* x, double* rho) {
+    if (nspin == 1) {
+      grid_.g_to_r(x, rho);
+      return;
+    }
+    grid_.g_to_r(x, tmp);
+    grid_.g_to_r(x + ng, tmp + n);
+    parallel_for(dev_, n, [=] __device__(i64 i) {
+      rho[i] = 0.5 * (tmp[i] + tmp[n + i]);
+      rho[n + i] = 0.5 * (tmp[i] - tmp[n + i]);
+    });
+  };
+
+  const double g = 2.0 / nspin;
+  int nconv = std::min(nb, static_cast<int>(std::ceil(nelec_ / 2.0)) + 2);
+  double e_prev = 0.0, rho_err = 1.0;
+  std::vector<double> weights(static_cast<std::size_t>(nks) * nb);
+  const i64 napply0 = ham_.napply();
+
+  for (int it = 1; it <= opt.max_iter; ++it) {
+    potential_.compute(rho_in, veff);
+    ham_.set_potential(veff);
+
+    DavidsonOptions dopt;
+    dopt.nconv = nconv;
+    dopt.max_iter = it == 1 ? 2 * opt.eig_iter : opt.eig_iter;
+    dopt.tol = it == 1 ? 1e-2 : std::min(1e-2, std::max(opt.eig_tol_floor, 0.1 * rho_err));
+    const DavidsonResult dres = davidson_.solve(dopt);
+    const std::vector<double>& eps = davidson_.eigenvalues();
+
+    const Occupations occ =
+        compute_occupations(eps, ham_.basis().kweight(), nspin, nb, nelec_, opt.smearing, opt.width);
+    int top = 0;
+    for (int ks = 0; ks < nks; ++ks)
+      for (int b = 0; b < nb; ++b) {
+        weights[static_cast<std::size_t>(ks) * nb + b] = ham_.basis().kweight()[ks % nk] * occ.occ[ks * nb + b];
+        if (occ.occ[ks * nb + b] > 1e-9 * g) top = std::max(top, b + 1);
+      }
+    nconv = std::min(nb, top + 2);
+    dev_.upload(d_weight_, weights.data(), weights.size() * sizeof(double));
+    density_.build(davidson_.psi(), d_weight_, nb, rho_out);
+
+    const PotentialEnergies en = potential_.compute(rho_out, nullptr);
+    const auto sums = reduce_sum<2>(dev_, nspin * n, [=] __device__(i64 i, double* acc) {
+      acc[0] += veff[i] * rho_out[i];
+      acc[1] += fabs(rho_out[i] - rho_in[i]);
+    });
+    const double vin_rho_out = sums[0] * dvol;
+    rho_err = sums[1] * dvol / nelec_;
+
+    res.e_band = occ.band_energy;
+    res.e_hartree = en.hartree;
+    res.e_xc = en.xc;
+    res.e_local = en.local;
+    res.e_one = occ.band_energy - vin_rho_out + en.local;
+    res.smearing_term = occ.smearing_term;
+    res.energy = res.e_one + en.hartree + en.xc + res.e_ewald + occ.smearing_term;
+    res.fermi = occ.fermi;
+    res.rho_err = rho_err;
+    res.de = it > 1 ? res.energy - e_prev : 0.0;
+    res.eig_residual = dres.max_residual;
+    res.iterations = it;
+    res.eigenvalues = eps;
+    res.occupations = occ.occ;
+    res.energy_history.push_back(res.energy);
+    if (nspin == 2) {
+      const auto ms = reduce_sum<2>(dev_, n, [=] __device__(i64 i, double* acc) {
+        acc[0] += rho_out[i] - rho_out[n + i];
+        acc[1] += fabs(rho_out[i] - rho_out[n + i]);
+      });
+      res.magnetization = ms[0] * dvol;
+      res.abs_magnetization = ms[1] * dvol;
+    }
+    if (opt.verbose)
+      std::printf("scf %3d  F = %.12f  dE = %9.2e  drho = %8.2e  eig = %8.2e (%d it)  nconv = %d\n", it, res.energy,
+                  res.de, rho_err, dres.max_residual, dres.iterations, nconv);
+
+    const double eig_needed = std::max(opt.eig_tol_floor, 0.1 * std::sqrt(opt.etol));
+    if (it > 1 && std::fabs(res.de) < opt.etol * natoms && rho_err < opt.rtol && dres.max_residual < eig_needed) {
+      res.converged = true;
+      break;
+    }
+    e_prev = res.energy;
+
+    to_components(rho_in, x_in);
+    to_components(rho_out, x_out);
+    mixer.mix(x_in, x_out, x_in);
+    from_components(x_in, rho_in);
+  }
+  res.h_applications = ham_.napply() - napply0;
+  ham_.set_potential(veff_);
+  return res;
+}
+
+}  // namespace ldft

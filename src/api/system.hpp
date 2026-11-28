@@ -25,6 +25,7 @@
 #include "operators/species_tables.hpp"
 #include "operators/wave_fft.hpp"
 #include "solvers/davidson.hpp"
+#include "solvers/scf.hpp"
 
 namespace ldft {
 
@@ -36,6 +37,8 @@ struct SystemParams {
   int fft_batch = 0;                  // wavefunctions per batched FFT; 0: chosen from the grid size
   double arena_mb = 1024.0;
   std::string xc = "pbe";
+  std::string smearing = "none";
+  ScfOptions scf;
 };
 
 class System {
@@ -77,6 +80,11 @@ class System {
   std::unique_ptr<Hamiltonian> ham;
   std::unique_ptr<DensityBuilder> density;
   std::unique_ptr<Davidson> davidson;
+  std::unique_ptr<ScfDriver> scf_driver;
+  ScfResult last_scf;
+
+  // Run the self-consistent field loop with the current parameters; results in last_scf.
+  void scf();
   int nbands = 0;
 
   // Operator-level test entry: runs the named operator on host buffers (sizes are checked).

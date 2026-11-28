@@ -40,6 +40,8 @@ A file includes only its own layer and lower ones. One class per file.
 - FFT boxes are `[n1][n2][n3]`, last index fastest; the Miller index `m_j` sits at `m_j mod n_j`.
 - Stress: `sigma_ab = -(1/Omega) dE/d eps_ab` as in the blueprint (Track 7).
 - Padded plane-wave slots hold zero coefficients and index -1 in the FFT map.
+- A member function that contains a device lambda must be public (nvcc: "cannot have private or protected
+  access within its class").
 - Device code calls math functions with `double` arguments only. `sqrt(3)`, `cbrt(6)` or `pow(2, x)` with
   an integer argument resolve to host-only library overloads and return garbage on the device without
   a diagnostic (28 Nov 2026, generated XC code). The build passes `-Werror cross-execution-space-call`,
@@ -51,11 +53,12 @@ A file includes only its own layer and lower ones. One class per file.
 | --- | --- | --- | --- |
 | G0 | dense FFT, reductions | NumPy, 1e-13 relative | passed (tests/test_g0_core.py) |
 | G0 | pruned FFT, emulated GEMM, orthogonalisation ladder | dense cuFFT, native FP64 cuBLAS / cuSOLVER | open |
-| G1 | Ewald energy, forces, stress | independent NumPy sum, invariance to the splitting parameter, 1e-12 | open |
-| G2 | Hartree, local pseudopotential | NumPy reference on a frozen density, 1e-11 | open |
-| G3 | PBE and r2SCAN kernels | Libxc pointwise (needs the owner's yes for the download), finite differences | open |
-| G4 | kinetic + non-local `H psi` | explicit dense plane-wave matrices (NumPy reference), 1e-10 | open |
-| G5 | fixed-potential diagonalisation, SCF | Quantum ESPRESSO 7.5 (`~/wei-qe-7.5`), 1e-7 Ha/atom | open |
+| G1 | Ewald energy, forces, stress | Madelung constants and an independent NumPy sum 1e-12, invariance to the splitting parameter, finite differences | passed (tests/test_g1_ewald.py) |
+| G2 | Hartree, local pseudopotential, ionic fields | NumPy reference on frozen densities: fields 1e-11, energies 1e-11, potential 1e-9 | passed (tests/test_g2_fields.py) |
+| G3 | LDA (PZ, PW92) and PBE kernels | hand-written NumPy formulas, 200k samples per functional: energy 1e-11 relative, derivatives 1e-11 energy-weighted; grid potential is the functional derivative (finite differences) | passed without Libxc (tests/test_g3_xc_points.py); Libxc comparison and r2SCAN open |
+| G4 | kinetic + local + non-local `H psi`, density | explicit dense plane-wave matrices (NumPy reference), 1e-11 relative | passed (tests/test_g4_hamiltonian.py) |
+| G5 | fixed-potential diagonalisation | dense `eigh` of the reference Hamiltonian, 1e-10 Ha | passed (tests/test_g5_eigensolver.py) |
+| G5 | SCF free energy | Quantum ESPRESSO 7.5 (`~/wei-qe-7.5`), bound 1e-7 Ha/atom | passed for 9 insulating cases, measured 2e-9 to 7e-9 Ha/atom (tests/test_g5_scf_qe.py); metals and spin open |
 | G6 | forces, stress | central finite differences, 1e-6 Ha/Bohr and Ha/Bohr^3 | open |
 
 ## 5. Deviations from the blueprint (and why)
@@ -78,3 +81,25 @@ A file includes only its own layer and lower ones. One class per file.
 ## 7. Progress log
 
 - 28 Nov 2026: repository, build, GPU test loop; L0 core and the dense FFT pass G0 part 1 (11 tests).
+- 28 Nov 2026: crystal layer, Ewald (G1), generated LDA / PBE kernels (G3 pointwise), grid operators (G2),
+  `H psi` and density (G4), batched Cholesky QR + dense eigensolver + block Davidson (G5 fixed potential),
+  occupations, Anderson mixing, SCF. First end-to-end comparison with QE: 75 tests in the suite.
+  What the oracle taught (each measured, see section 8): QE's PW92 constants, QE's Simpson rule for an
+  even number of points, and that QE's table interpolation is not a limit at 1e-9 Ha.
+
+## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
+
+- **PW92 constants.** QE's `pw` / `pw_spin` use A = 0.031091, 0.015545, 0.016887 and f''(0) = 1.709921
+  (Libxc's `lda_c_pw`); Libxc's PBE uses `pw_mod` (0.0310907, ...). The difference is 4e-7 Ha/atom in Si.
+  Engine functionals `lda_pw_qe` and `pbe_qe` carry QE's constants for oracle runs; `lda_pw` and `pbe`
+  carry Libxc's.
+- **Simpson rule.** QE 7.x and DFTK integrate an even number of radial points with the end weights
+  2/3, 15/12, 1, 5/12 instead of dropping the last point. Projector cut-off indices are often even
+  (Li 144, F 164, Si 360). Dropping the point cost 4e-7 Ha per Li atom; the engine now uses QE's rule.
+- **Table interpolation.** QE reads V_loc, the core charge and the projectors from tables (dq = 0.01)
+  by 4-point interpolation; the engine uses 6 points. Emulating QE's scheme changed total energies by
+  1e-9 Ha (LiF, Si), so it was removed again.
+- **Energy terms.** Only the total free energy is stationary. QE's printed one-electron, Hartree and XC
+  terms differ from the engine's by up to 7e-7 Ha while the totals agree to 7e-9 Ha.
+- **Eigensolver.** The two-block Davidson (X, W) reduces residuals by about 0.65 per iteration from random
+  vectors; a faster scheme (a third block or Chebyshev filtering) belongs to the performance stage.

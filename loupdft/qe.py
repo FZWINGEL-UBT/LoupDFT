@@ -1,0 +1,155 @@
+"""Quantum ESPRESSO (pw.x) as the end-to-end oracle of gates G5 and G6.
+
+Runs are cached under ``tests/_qe_cache`` keyed by the input text, so a repeated test costs nothing.
+Energies are returned in Hartree, forces in Ha/Bohr, stresses in Ha/Bohr^3 (QE prints Rydberg units).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import numpy as np
+
+PW = Path(os.environ.get("LOUPDFT_PW", Path.home() / "wei-qe-7.5" / "source" / "bin" / "pw.x"))
+CACHE = Path(os.environ.get("LOUPDFT_QE_CACHE", Path(__file__).resolve().parents[1] / "tests" / "_qe_cache"))
+RY = 0.5
+
+XC_NAMES = {"pbe": "PBE", "pbe_qe": "PBE", "lda_pz": "PZ", "lda_pw": "PW", "lda_pw_qe": "PW"}
+SMEARING = {"gaussian": "gaussian", "fermi-dirac": "fermi-dirac", "methfessel-paxton": "methfessel-paxton",
+            "marzari-vanderbilt": "marzari-vanderbilt"}
+
+
+def available() -> bool:
+    return PW.exists()
+
+
+def write_input(cell, species, atom_species, frac, ecut, kpts, weights, xc, nbnd=None, nspin=1, smearing="none",
+                width=0.0, fft=None, start_mag=None, forces=True, pseudo_dir=".", nosym=True, conv_thr=1e-13,
+                mixing_beta=0.5):
+    """pw.x input text. species: UPF file names (in pseudo_dir); ecut and width in Hartree."""
+    lines = ["&control", "  calculation = 'scf'", "  prefix = 'ldft'", "  outdir = './out'",
+             f"  pseudo_dir = '{pseudo_dir}'", "  verbosity = 'high'", "  disk_io = 'none'"]
+    if forces:
+        lines += ["  tprnfor = .true.", "  tstress = .true."]
+    lines += ["/", "&system", "  ibrav = 0", f"  nat = {len(atom_species)}", f"  ntyp = {len(species)}",
+              f"  ecutwfc = {2.0 * ecut:.12f}", f"  ecutrho = {8.0 * ecut:.12f}", f"  input_dft = '{XC_NAMES[xc]}'"]
+    if nosym:
+        lines += ["  nosym = .true.", "  noinv = .true."]
+    if nbnd:
+        lines.append(f"  nbnd = {nbnd}")
+    if fft is not None:
+        lines += [f"  nr{i + 1} = {fft[i]}" for i in range(3)]
+    if smearing != "none":
+        lines += ["  occupations = 'smearing'", f"  smearing = '{SMEARING[smearing]}'", f"  degauss = {2.0 * width:.12f}"]
+    else:
+        lines.append("  occupations = 'fixed'")
+    if nspin == 2:
+        lines.append("  nspin = 2")
+        for i in range(len(species)):
+            m = 0.0 if start_mag is None else start_mag[i]
+            lines.append(f"  starting_magnetization({i + 1}) = {m}")
+    lines += ["/", "&electrons", f"  conv_thr = {conv_thr:.3e}", f"  mixing_beta = {mixing_beta}",
+              "  electron_maxstep = 300", "  diago_thr_init = 1.0d-6", "/", "ATOMIC_SPECIES"]
+    for i, f in enumerate(species):
+        lines.append(f"X{i + 1} 1.0 {Path(f).name}")
+    lines.append("CELL_PARAMETERS bohr")
+    for row in np.asarray(cell):
+        lines.append("  " + " ".join(f"{x:.14f}" for x in row))
+    lines.append("ATOMIC_POSITIONS crystal")
+    for s, x in zip(atom_species, np.asarray(frac)):
+        lines.append(f"X{int(s) + 1} " + " ".join(f"{v:.14f}" for v in x))
+    lines.append("K_POINTS crystal")
+    lines.append(str(len(kpts)))
+    for k, w in zip(np.asarray(kpts), np.asarray(weights)):
+        lines.append(" ".join(f"{v:.14f}" for v in k) + f" {w:.14f}")
+    return "\n".join(lines) + "\n"
+
+
+def parse_output(text: str) -> dict:
+    res = {}
+
+    def last(pattern, cast=float):
+        m = re.findall(pattern, text)
+        return cast(m[-1]) if m else None
+
+    num = r"([-+]?\d+\.\d+(?:[EeDd][-+]?\d+)?)"
+    res["converged"] = "convergence has been achieved" in text
+    res["energy"] = last(r"!\s+total energy\s+=\s+" + num) * RY
+    for key, label in (("e_one", "one-electron contribution"), ("e_hartree", "hartree contribution"),
+                       ("e_xc", "xc contribution"), ("e_ewald", "ewald contribution"),
+                       ("smearing_term", r"smearing contrib\. \(-TS\)"), ("internal", r"internal energy E=F\+TS")):
+        v = last(label + r"\s+=\s+" + num)
+        res[key] = None if v is None else v * RY
+    v = last(r"the Fermi energy is\s+" + num)
+    res["fermi_ev"] = v
+    m = re.search(r"FFT dimensions:\s*\(\s*(\d+),\s*(\d+),\s*(\d+)\)", text)
+    res["fft"] = tuple(int(x) for x in m.groups()) if m else None
+    v = last(r"total magnetization\s+=\s+" + num)
+    res["magnetization"] = v
+    v = last(r"absolute magnetization\s+=\s+" + num)
+    res["abs_magnetization"] = v
+    res["scf_iterations"] = last(r"convergence has been achieved in\s+(\d+)", int)
+    forces = re.findall(r"atom\s+(\d+)\s+type\s+\d+\s+force\s+=\s+" + num + r"\s+" + num + r"\s+" + num, text)
+    if forces:
+        nat = max(int(f[0]) for f in forces)
+        # the first block after "Forces acting on atoms" is the total force
+        res["forces"] = np.array([[float(x) for x in f[1:]] for f in forces[:nat]]) * RY
+    m = re.search(r"total\s+stress\s+\(Ry/bohr\*\*3\)[^\n]*\n((?:\s+[-\d.]+){6}\s*\n){3}", text)
+    if m:
+        rows = text[m.start():m.end()].splitlines()[1:4]
+        # QE prints the stress with the sign of pressure: sigma_QE = -(1/Omega) dE/d eps
+        res["stress"] = np.array([[float(x) for x in r.split()[:3]] for r in rows]) * RY
+    # eigenvalues (eV) of the last iteration: blocks after "k =" lines; parsed per spin in file order
+    blocks = re.split(r"\n\s+k =.*?bands \(ev\):\s*\n", text[text.rfind("End of self-consistent calculation"):])
+    eigs = []
+    for b in blocks[1:]:
+        vals = []
+        for line in b.splitlines():
+            if not line.strip():
+                if vals:
+                    break
+                continue
+            if "occupation" in line or "highest" in line or "Fermi" in line or "SPIN" in line:
+                break
+            vals += [float(x) for x in re.findall(r"-?\d+\.\d+", line)]
+        eigs.append(vals)
+    res["eigenvalues_ev"] = eigs
+    return res
+
+
+def run(nproc: int = 4, timeout: int = 1800, **kw) -> dict:
+    """Run pw.x for the given calculation (see write_input) or return the cached result."""
+    if not available():
+        raise FileNotFoundError(f"pw.x not found at {PW}")
+    species = [str(p) for p in kw["species"]]
+    text = write_input(**kw)
+    key = hashlib.sha256((text + "".join(Path(p).name for p in species)).encode()).hexdigest()[:24]
+    cache_file = CACHE / f"{key}.json"
+    if cache_file.exists():
+        res = json.loads(cache_file.read_text())
+        for k in ("forces", "stress"):
+            if res.get(k) is not None:
+                res[k] = np.array(res[k])
+        return res
+    work = CACHE / f"run_{key}"
+    work.mkdir(parents=True, exist_ok=True)
+    for p in species:
+        shutil.copy(p, work / Path(p).name)
+    (work / "pw.in").write_text(text)
+    cmd = ["mpirun", "-np", str(nproc), str(PW), "-in", "pw.in"] if nproc > 1 else [str(PW), "-in", "pw.in"]
+    env = dict(os.environ, OMP_NUM_THREADS="1")
+    out = subprocess.run(cmd, cwd=work, capture_output=True, text=True, timeout=timeout, env=env)
+    (work / "pw.out").write_text(out.stdout)
+    if "JOB DONE" not in out.stdout:
+        raise RuntimeError(f"pw.x failed in {work}:\n{out.stdout[-2000:]}\n{out.stderr[-2000:]}")
+    res = parse_output(out.stdout)
+    ser = {k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in res.items()}
+    cache_file.write_text(json.dumps(ser))
+    shutil.rmtree(work / "out", ignore_errors=True)
+    return res

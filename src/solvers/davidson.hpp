@@ -43,7 +43,7 @@ class Davidson {
   DavidsonResult solve(const DavidsonOptions& opt);
 
  private:
-  void rayleigh_ritz_x();  // orthonormal x_, hx_ = H x_ -> Ritz vectors, hx_, eps
+  void rayleigh_ritz_x();  // orthonormal x_, hx_ = H x_ -> Ritz vectors, hx_, eps (no device lambdas inside)
   Device& dev_;
   Hamiltonian& ham_;
   int nb_, nks_, npw_;

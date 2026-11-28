@@ -8,6 +8,8 @@
 //   rho_atom(G) = 1 / Omega sum_s S_s(G) rho_atom_s(|G|)
 // with the structure factor S_s(G) = sum_{a in s} exp(-i G.r_a).
 #pragma once
+#include <vector>
+
 #include "core/device.hpp"
 #include "crystal/atom_list.hpp"
 #include "crystal/pw_basis.hpp"
@@ -22,6 +24,10 @@ class IonicFields {
 
   // Recompute for these positions.
   void update(const AtomList& atoms);
+
+  // out(G) = 1 / Omega sum_s weight[s] S_s(G) rho_atom_s(|G|): a superposition of atomic densities with
+  // one weight per species (host array), e.g. the spin-up and spin-down fractions of a starting density.
+  void atomic_density(const AtomList& atoms, const std::vector<double>& weight, c64* out) const;
 
   const c64* vloc_g() const { return vloc_g_; }          // [ng]
   const c64* rho_core_g() const { return rho_core_g_; }  // [ng]
