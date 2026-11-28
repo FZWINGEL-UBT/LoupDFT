@@ -151,7 +151,8 @@ def main():
                 print(f"system {args.system}: {nat} atoms, {s.get_d('nelec'):.0f} electrons, nk {s.nk}, nsym {s.get_i('nsym')}, "
                       f"bands {s.get_i('nbands')}, npw {s.get_i('npw_max')}, fft {s.fft_dims}, "
                       f"fft batch {s.get_i('fft_batch')}, arena {s.get_d('arena_mb'):.0f} MiB "
-                      f"(high water {s.get_d('arena_high_mb'):.0f} MiB)")
+                      f"(high water {s.get_d('arena_high_mb'):.0f} MiB), "
+                      f"emulated double products from {s.get_d('gemm_emulation_work'):.2e} multiplications")
             print(f"run {rep}: setup {t1 - t0:.3f} s, SCF {t2 - t1:.3f} s ({r['iterations']} iterations, converged "
                   f"{r['converged']}, {r['fp32_iterations']} in single precision), H applications per band {r['h_applications'] / (s.nk * s.get_i('nspin') * s.get_i('nbands')):.1f}"
                   + (f", forces+stress {t3 - t2:.3f} s" if args.forces else "")
