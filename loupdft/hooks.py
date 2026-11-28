@@ -48,3 +48,24 @@ def table_eval(system, species: int, kind: str, q: np.ndarray, ibeta: int = 0):
     check(lib().ldft_test_table_eval(system._h, species, kind.encode(), ibeta, ctypes.c_int64(q.size), ptr(q),
                                      ptr(val), ptr(der)))
     return val, der
+
+
+def ewald(cell, frac, z, eta_scale: float = 1.0):
+    """Engine Ewald sum: (energy, forces (n, 3), stress (3, 3)) in Hartree units."""
+    cell = np.ascontiguousarray(cell, dtype=np.float64).reshape(3, 3)
+    frac = np.ascontiguousarray(frac, dtype=np.float64).reshape(-1, 3)
+    z = np.ascontiguousarray(z, dtype=np.float64)
+    e = ctypes.c_double()
+    f = np.empty_like(frac)
+    s = np.empty((3, 3))
+    check(lib().ldft_test_ewald(ptr(cell), len(z), ptr(frac), ptr(z), ctypes.c_double(eta_scale), ctypes.byref(e),
+                                ptr(f), ptr(s)))
+    return e.value, f, s
+
+
+def xc_points(functional: int, ra, rb, saa, sab, sbb) -> np.ndarray:
+    """Device XC kernel at points; returns (n, 6): e, vra, vrb, vsaa, vsab, vsbb."""
+    inp = np.ascontiguousarray(np.stack([ra, rb, saa, sab, sbb], axis=1), dtype=np.float64)
+    out = np.empty((len(inp), 6))
+    check(lib().ldft_test_xc_points(functional, ctypes.c_int64(len(inp)), ptr(inp), ptr(out)))
+    return out

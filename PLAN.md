@@ -40,6 +40,10 @@ A file includes only its own layer and lower ones. One class per file.
 - FFT boxes are `[n1][n2][n3]`, last index fastest; the Miller index `m_j` sits at `m_j mod n_j`.
 - Stress: `sigma_ab = -(1/Omega) dE/d eps_ab` as in the blueprint (Track 7).
 - Padded plane-wave slots hold zero coefficients and index -1 in the FFT map.
+- Device code calls math functions with `double` arguments only. `sqrt(3)`, `cbrt(6)` or `pow(2, x)` with
+  an integer argument resolve to host-only library overloads and return garbage on the device without
+  a diagnostic (28 Nov 2026, generated XC code). The build passes `-Werror cross-execution-space-call`,
+  and the XC generator folds constants and prints integers as doubles.
 
 ## 4. Gates
 

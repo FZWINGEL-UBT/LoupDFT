@@ -67,6 +67,16 @@ int ldft_test_special(int64_t n, const double* xyz, const double* x, double* ylm
 int ldft_test_table_eval(const ldft_system* s, int species, const char* kind, int ibeta, int64_t n, const double* q,
                          double* val, double* deriv);
 
+/* Ewald sum of point charges z[natoms] at frac[natoms][3] in cell[3][3]: energy (Ha), forces[natoms][3]
+ * (Ha/Bohr), stress[3][3] (Ha/Bohr^3). eta_scale multiplies the default splitting parameter. */
+int ldft_test_ewald(const double* cell, int natoms, const double* frac, const double* z, double eta_scale,
+                    double* energy, double* forces, double* stress);
+
+/* Pointwise exchange-correlation on the device. functional: 0 lda_pz, 1 lda_pw, 2 pbe, 3 lda_pw_qe, 4 pbe_qe.
+ * in[n][5] = (rho_up, rho_dn, sigma_upup, sigma_updn, sigma_dndn);
+ * out[n][6] = (e per volume, d/d rho_up, d/d rho_dn, d/d sigma_upup, d/d sigma_updn, d/d sigma_dndn). */
+int ldft_test_xc_points(int functional, int64_t n, const double* in, double* out);
+
 #ifdef __cplusplus
 }
 #endif

@@ -15,7 +15,9 @@ OBJDIR    := $(BUILD)/$(CUDA_ARCH)
 LIB       := $(OBJDIR)/libloupdft.so
 
 INC      := -Iinclude -Isrc
-NVFLAGS  := -std=c++20 $(OPT) -arch=$(CUDA_ARCH) --extended-lambda $(INC) \
+# cross-execution-space-call: a host-only function called from host+device code is an error, not
+# silent garbage on the device (28 Nov 2026: integer-argument sqrt/pow in generated XC code).
+NVFLAGS  := -std=c++20 $(OPT) -arch=$(CUDA_ARCH) --extended-lambda -Werror cross-execution-space-call $(INC) \
             -Xcompiler -fPIC -Xcompiler -fopenmp -Xcompiler -Wall -Xcompiler -Wno-unknown-pragmas
 CXXFLAGS := -std=c++20 $(OPT) -fPIC -fopenmp -Wall -Wextra -Wno-unknown-pragmas $(INC) -I$(CUDA_HOME)/include
 LDLIBS   := -L$(CUDA_HOME)/lib64 -Wl,-rpath,$(CUDA_HOME)/lib64 \
