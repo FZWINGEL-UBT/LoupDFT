@@ -71,3 +71,20 @@ def test_the_ase_calculator_adds_the_correction():
     voigt = np.array([sig[0, 0], sig[1, 1], sig[2, 2], sig[1, 2], sig[0, 2], sig[0, 1]])
     assert np.abs((out[True][2] - out[False][2]) - voigt).max() < 1e-8
     assert abs(atoms.calc.last["e_dispersion"] - ref["energy"]) < 1e-14
+
+
+def test_an_energy_alone_asks_for_no_gradients_and_a_later_force_request_gets_them():
+    full = dispersion.d3(CELL, NUMBERS, FRAC, "pbe")
+    only = dispersion.d3(CELL, NUMBERS, FRAC, "pbe", gradients=False)
+    assert set(only) == {"energy"} and abs(only["energy"] - full["energy"]) < 1e-14
+    from loupdft.calculator import LoupDFT
+    atoms = bulk("Si", "diamond", a=10.2 * Bohr)
+    atoms.positions[1] += [0.05, 0.02, -0.03]
+    atoms.calc = LoupDFT(pseudopotentials={"Si": util.upf("Si")}, ecut=10.0 * Hartree, kpts=(2, 2, 2), xc="pbe",
+                         nbands=8, d3=True, symmetry=False)
+    e = atoms.get_potential_energy()
+    assert set(atoms.calc._disp) == {"energy"}       # an energy-only request: the energy of the correction
+    f = atoms.get_forces()
+    assert "forces" in atoms.calc._disp and "stress" in atoms.calc._disp
+    assert atoms.get_potential_energy() == e and f.shape == (2, 3)
+    atoms.calc.close()

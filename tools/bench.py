@@ -87,6 +87,17 @@ def systems():
             ecut=20.0, scf=dict(smearing="marzari-vanderbilt", smearing_width=0.01, mix_alpha=0.4, mix_kerker_q0=0.8))
 
     out["li54"] = lambda: li_bcc((3, 3, 3))
+
+    def o2():
+        # the triplet molecule in a 16 Bohr box: few bands on a large grid, where the work on the density grid
+        # (exchange-correlation, potentials) weighs most
+        box = 16.0
+        frac = (np.array([[0.0, 0.0, -1.14], [0.0, 0.0, 1.14]]) + box / 2) / box
+        return dict(cell=box * np.eye(3), species=[upf("O_ONCV_PBE-1.0.upf")], atom_species=[0, 0], frac=frac), dict(
+            ecut=30.0, scf={"nspin": 2, "smearing": "gaussian", "smearing_width": 0.005, "start_mag:0": 0.5,
+                            "nbands": 10})
+
+    out["o2"] = o2
     return out
 
 

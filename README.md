@@ -9,9 +9,11 @@ This is research code under construction. Read "What is not built" before relyin
 
 ## What it computes
 
-- Norm-conserving pseudopotentials (UPF v2), with or without a non-linear core correction.
-- Exchange-correlation: LDA (PZ81, PW92), PBE and the r2SCAN meta-GGA; kernels are generated with SymPy and
-  agree pointwise with Libxc 7.
+- Norm-conserving pseudopotentials (UPF v2), with or without a non-linear core correction. Ultrasoft data
+  sets for energies and forces (LDA and GGA, all k-points given explicitly; see "What is not built").
+- Exchange-correlation: LDA (PZ81, PW92), PBE and the r2SCAN meta-GGA; kernels are generated (SymPy; r2SCAN
+  by a generator that shares the functional's intermediate variables between the energy and its
+  derivatives) and agree pointwise with Libxc 7.
 - Spin-polarised (collinear) calculations, five smearing schemes, Monkhorst-Pack meshes reduced by the
   crystal's space group (found by the engine).
 - Total (free) energy, forces and the stress tensor; D3(BJ) dispersion through simple-dftd3.
@@ -23,8 +25,15 @@ This is research code under construction. Read "What is not built" before relyin
   single-precision search directions; convergence is declared in double precision only.
 - Real wavefunctions when the only k-point is Gamma: half the coefficients, two wavefunctions per transform,
   real matrix products (chosen automatically; `real_gamma=0` switches it off).
+- Wavefunction transforms on the slabs their plane-wave sphere occupies, with the transforms along one axis
+  and the product with the potential in generated register kernels (`fft_fused`; any k-points, with the
+  meta-GGA term; grids whose first length is not among the generated ones take the library transforms).
 - Warm restarts: when only the atoms move, `System.set_positions` keeps the basis, the wavefunctions and a
-  density extrapolated from the last geometries.
+  density (and kinetic energy density) extrapolated from the last geometries. When the cell changes a
+  little, a new system takes over the old one's converged wavefunctions (`System.adopt`; the ASE
+  calculator does it for changes below 0.5%).
+- Optional starting guesses for a cold start (`start_guess`: low plane waves, atomic orbitals, or both
+  with a Ritz step); off by default, because which helps depends on the material.
 - A Python wrapper (`loupdft.System`) and an ASE calculator (`loupdft.calculator.LoupDFT`) that keeps its
   system along a relaxation or a trajectory and computes forces and stress only when asked.
 
@@ -45,28 +54,34 @@ This is research code under construction. Read "What is not built" before relyin
 | With symmetry against without | the same engine | 1e-8 Ha/atom, 1e-7 Ha/Bohr |
 | Mixed against double precision | the same engine | 1e-8 eV/atom, 1e-6 eV/A |
 
-r2SCAN has no end-to-end external reference here: the local Quantum ESPRESSO build has no Libxc. Its kernel
-is checked against Libxc, its operators against the NumPy reference and its forces and stress against
-finite differences of its own energy.
+r2SCAN: seven stored references from Quantum ESPRESSO 7.5 built with Libxc (same pseudopotentials, no core
+correction) agree to 7e-9 Ha/atom and 2e-8 Ha/Bohr; the kernel is checked against Libxc, the operators
+against the NumPy reference, and forces and stress against finite differences of the engine's own energy.
+With a core-corrected pseudopotential the two codes follow different conventions (see below).
 
 ## Speed
 
-Measured on one RTX 4000 Ada (20 GB), PBE, SCF to 1e-9 Ha/atom (see `PLAN.md`, section 9):
+Measured on one RTX 4000 Ada (20 GB), SCF to 1e-9 Ha/atom from a cold start (see `PLAN.md`, section 9):
 
 | System | PBE | r2SCAN |
 | --- | --- | --- |
-| Si, 64 atoms, Gamma point, 153 bands, 23.6k plane waves | 3.3 s | 4.5 s |
-| Si, 216 atoms, Gamma point, 518 bands, 79.5k plane waves | 70 s | |
-| LiF, 64 atoms, 30 Ha cutoff | 3.9 s | |
-| Li, 54 atoms (metal) | 1.4 s | |
-| Si, 2 atoms, 8x8x8 mesh (29 k-points) | 0.12 s | 0.22 s |
-| Si, 8 atoms, Gamma point | 0.21 s | |
+| Si, 64 atoms, Gamma point, 153 bands, 23.6k plane waves | 2.2 s | 2.7 s |
+| Si, 216 atoms, Gamma point, 518 bands, 79.5k plane waves | 58 to 61 s | |
+| LiF, 64 atoms, 30 Ha cutoff | 2.2 s | 3.2 s |
+| Li, 54 atoms (metal) | 0.92 s | |
+| Si, 64 atoms, 2x2x1 mesh (complex wavefunctions) | | 13.2 s |
+| Si, 8 atoms, 2x2x2 mesh without symmetry | 0.52 s | 0.62 s |
+| Si, 2 atoms, 8x8x8 mesh (29 k-points) | 0.10 s | 0.15 s |
+
+Forces and stress of a converged 64-atom cell take 0.04 to 0.16 s in one request; a step along a path
+(atoms moved by 0.01 Bohr) takes 1.8 s for Si64 in PBE and 2.1 s in r2SCAN instead of 3.4 and 4.4 s cold.
 
 Double-precision matrix products are about 35 times slower than single-precision ones on this class of
-card, which is why the precision schedule matters: the same 64-atom run takes 34 s in double precision
-throughout and 6.2 s with complex wavefunctions. The Gamma-point rows use real wavefunctions. r2SCAN's
-extra term is applied with the wavefunction and its kinetic image in the same transforms (one pair per
-wavefunction at Gamma, two with k-points, instead of four with the Cartesian gradients).
+card, which is why the precision schedule matters: the 64-atom silicon run took 34 s in double precision
+throughout, 6.2 s with the schedule and complex wavefunctions, 3.3 s with real ones, and 2.2 s with the
+pruned and fused transforms and a single-precision Ritz solve. r2SCAN's extra term is applied with the
+wavefunction and its kinetic image in the same transforms (one grid per wavefunction at Gamma, two with
+k-points, instead of four with the Cartesian gradients).
 
 ## Build and test
 
@@ -124,10 +139,12 @@ A file includes only its own layer and lower ones (`tools/check_layers.py`). The
 
 ## What is not built
 
-- PAW and ultrasoft data sets (the interfaces carry overlap and per-spin coupling matrices, the physics is
-  norm-conserving only).
+- PAW data sets. For ultrasoft ones: the stress, symmetry-reduced k-points, meta-GGAs, DFT+U, real
+  wavefunctions and the mixed-precision tail solver (energies and forces are gated against Quantum ESPRESSO
+  on fcc Au).
 - Orthogonalised Hubbard projectors (the atomic wavefunctions are used as they stand).
-- Pruned FFTs, the randomised orthogonalisation ladder, CUDA Graphs, a device Ewald sum.
+- The randomised orthogonalisation ladder, CUDA Graphs, a device Ewald sum (the host sum is computed once
+  per geometry); pruned transforms for the density and the stress, which still use library transforms.
 - The dielectric part of the mixing preconditioner for gapped regions (Anderson mixing with LDOS
   preconditioning for metals in long cells, or a Kerker filter, is in).
 - Hybrid functionals, spin-orbit coupling, non-collinear magnetism, molecular dynamics drivers.

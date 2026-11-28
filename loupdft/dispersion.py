@@ -29,8 +29,9 @@ def available() -> bool:
     return True
 
 
-def d3(cell, numbers, frac, xc: str = "pbe") -> dict:
-    """D3(BJ) energy (Ha), forces (natoms, 3) in Ha/Bohr and stress (3, 3) in Ha/Bohr^3.
+def d3(cell, numbers, frac, xc: str = "pbe", *, gradients: bool = True) -> dict:
+    """D3(BJ) energy (Ha), forces (natoms, 3) in Ha/Bohr and stress (3, 3) in Ha/Bohr^3; with
+    gradients=False the energy alone (a third of the time: sixth external review, 39 -> 15 ms for 216 atoms).
 
     cell: lattice vectors as rows (Bohr); numbers: atomic numbers; frac: fractional coordinates.
     """
@@ -41,7 +42,9 @@ def d3(cell, numbers, frac, xc: str = "pbe") -> dict:
     cell = np.asarray(cell, dtype=float).reshape(3, 3)
     pos = np.asarray(frac, dtype=float).reshape(-1, 3) @ cell
     model = DispersionModel(np.asarray(numbers, dtype=int), pos, lattice=cell, periodic=np.array([True, True, True]))
-    res = model.get_dispersion(RationalDampingParam(method=D3_METHODS[xc]), grad=True)
+    res = model.get_dispersion(RationalDampingParam(method=D3_METHODS[xc]), grad=gradients)
+    if not gradients:
+        return {"energy": float(res["energy"])}
     vol = abs(np.linalg.det(cell))
     virial = np.asarray(res["virial"])  # dE / d eps at a fixed list of neighbours
     return {"energy": float(res["energy"]), "forces": -np.asarray(res["gradient"]),

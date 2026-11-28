@@ -160,11 +160,11 @@ class LoupDFT(Calculator):
         self.last = res
         self._disp = None
 
-    def _dispersion(self, atoms):
-        if self._disp is None:
+    def _dispersion(self, atoms, gradients=True):
+        if self._disp is None or (gradients and "forces" not in self._disp):
             from .dispersion import d3
             self._disp = d3(np.asarray(atoms.cell) / Bohr, atoms.get_atomic_numbers(),
-                            atoms.get_scaled_positions(wrap=False), self.parameters.xc)
+                            atoms.get_scaled_positions(wrap=False), self.parameters.xc, gradients=gradients)
         return self._disp
 
     def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
@@ -176,7 +176,8 @@ class LoupDFT(Calculator):
             self._converge(atoms)
             energy = self.last["energy"]
             if p.d3:
-                self.last["e_dispersion"] = self._dispersion(atoms)["energy"]
+                need_derivatives = "forces" in properties or "stress" in properties
+                self.last["e_dispersion"] = self._dispersion(atoms, need_derivatives)["energy"]
                 energy = energy + self.last["e_dispersion"]
             self.results.update(energy=energy * Hartree, free_energy=energy * Hartree,
                                 magmom=self.last["magnetization"])

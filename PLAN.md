@@ -204,6 +204,19 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   tiled force sums (`5241cd1`, 280 tests). Not ported yet: the kinetic and atomic starting guesses (to be
   selected per system: the kinetic start slowed ferromagnetic Fe), the body-centred orbital grid at the
   standard cutoff (2.3% slower on Si64 at Gamma, 7% faster on shifted-k Si8).
+- 28 Nov 2026: the starting guesses as an option (`start_guess`, `68c12b2`, 313 tests) with a guard on the
+  first SCF step; measured on murphy, no default change (section 9). Ewald with pair and half-G sums
+  (fourth review).
+- 28 Nov 2026, sixth external review (of `5241cd1` / `68c12b2`): r2SCAN through shared intermediate
+  variables with a generator of this repository (`tools/xcgen/gen_r2scan.py`), the energy-only XC
+  reduction, zero-weight bands left out of the density, and `System.adopt`: a system starts from the
+  converged state of another cell, used by the ASE calculator for cell changes below 0.5%. Not ported:
+  deferring the output energies of intermediate steps (to be measured again now that they are cheap),
+  building the plane-wave basis once (19 to 25 ms of a constructor), half-precision projector products
+  early in the SCF (an experiment). 319 tests at `22c53e0`.
+- 28 Nov 2026: the D3 energy alone for energy-only requests (sixth review); the single-precision solver's
+  residual floor follows the cutoff and both LOBPCG solvers end a solve whose residual turns up, which
+  explains and removes the Fe failure of section 9.
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -542,8 +555,71 @@ Repeated SCF steps (`eig_noise_ratio = 5`), measured:
   complex transforms had changed the rounding. A single-precision solve ended with a larger residual than
   it began (3e-4 to 1.4e-3 in four iterations, where the dense transforms gave 3.9e-5 in two), the step was
   repeated in single precision at the same potential, and the residual rose to 3e-2 and stayed. Since then
-  a repeated step is always solved in double precision. Open: why that single-precision solve regressed;
-  the SCF without the rule recovered from it in the next step (12 steps in all).
+  a repeated step is always solved in double precision. The solve regressed because it was asked for
+  less than single precision resolves at a 30 Ha cutoff: per iteration 3.7e-4, 1.4e-4, 8.5e-5, then 3.3e-4
+  and 1.4e-3 (asked: 6.2e-5; the next step, asked 2.3e-5, the same from 4.3e-5 up to 2.0e-3). Since then
+  the single-precision tolerance is at least 3e-6 times the cutoff in Hartree (`fp32_eig_floor_per_ecut`;
+  9e-5 here) and a solve ends when its residual rises by half over the iteration before. Fe then takes
+  12 steps for every random start tried, with and without the repeat rule.
+
+Complex wavefunctions (k-points), fused transforms off / in both precisions, at `68c12b2`:
+
+| System | library transforms | fused | saved |
+| --- | --- | --- | --- |
+| Si2, 8x8x8 mesh, PBE | 0.114 s | 0.103 s | 10% |
+| Si2, 8x8x8 mesh, r2SCAN | 0.195 s | 0.146 s | 25% |
+| Si8, 2x2x2 mesh without symmetry, PBE | 0.613 s | 0.523 s | 15% |
+| Si8, 2x2x2 mesh without symmetry, r2SCAN | 0.719 s | 0.615 s | 14% |
+| LiF8, 2x2x2 mesh without symmetry, PBE | 0.812 s | 0.670 s | 17% |
+| LiF8, 2x2x2 mesh without symmetry, r2SCAN | 1.287 s | 0.883 s | 31% |
+| Si64, 2x2x1 mesh, r2SCAN | 18.5 s | 13.2 s | 29% |
+
+Starting guesses (`start_guess`; SCF seconds and steps of cold starts at `68c12b2`). Ideal cells of
+`tools/bench.py`, then the displaced cells of `tools/bench_path.py` (0.05 Bohr rms per coordinate and
+step; its second and fourth geometries):
+
+| System | 0 random | 1 kinetic | 2 atomic | 3 mixed |
+| --- | --- | --- | --- | --- |
+| Li54, PBE | 0.930 (11) | 1.005 (12) | 0.977 (12) | 0.877 (11) |
+| Si64, PBE | 2.263 (17) | 2.305 (19) | 3.433 (33) | 2.214 (16) |
+| LiF64, PBE | 2.249 (12) | 2.289 (11) | 2.355 (11) | 2.095 (11) |
+| Si8, 2x2x2 mesh, PBE | 0.527 (13) | 0.576 (15) | 0.936 (32) | 0.550 (15) |
+| Si216, PBE | 60.7 (21) | 127.6 (39) | 58.3 (19) | 61.9 (18) |
+| Li54 displaced, PBE | 1.08, 1.19 | 1.21, 1.14 | 1.07, 1.12 | 1.12, 1.08 |
+| Si64 displaced, PBE | 2.64, 3.35 | 2.55, 3.58 | 2.43, 3.59 | 2.40, 3.58 |
+| LiF64 displaced, PBE | 2.47, 2.46 | 2.44, 2.36 | 2.36, 2.42 | 2.23, 2.34 |
+| Si64 displaced, r2SCAN | 3.14, 3.89 | 3.37, 3.87 | 3.31, 3.91 | 3.28, 3.84 |
+| LiF64 displaced, r2SCAN | 2.99, 3.16 | 3.12, 3.24 | 2.90, 3.04 | 2.97, 3.12 |
+
+No start is better throughout, and two are much worse somewhere (atomic Gaussians on ideal silicon: 32
+and 33 steps; low plane waves on Si216: 39 steps), so the default stays the random start. The mixed
+start is the safest of the three (-7% to +4%). The fifth review's gain on Li54 (20 or 21 steps to 14 with
+the kinetic start) does not appear here: this base converges the random start in 11 to 14 steps. Open:
+the bad cases leave the single-precision phase after five steps and then need 28 in double precision,
+which looks like the repeat rule of the SCF acting on a start whose density error is small against its
+residual; not examined.
+
+r2SCAN through shared intermediate variables, the energy-only reduction and zero-weight bands left out of
+the density (`22c53e0` against `68c12b2`, SCF):
+
+| System | before | after |
+| --- | --- | --- |
+| Si64, r2SCAN | 2.70 s | 2.28 s |
+| LiF64, r2SCAN | 3.24 s | 2.87 s |
+| LiF8, r2SCAN, Gamma | 0.181 s | 0.123 s |
+| Si2, 8x8x8 mesh, r2SCAN | 0.146 s | 0.131 s |
+| Si8, 2x2x2 mesh, r2SCAN | 0.615 s | 0.580 s |
+| LiF8, 2x2x2 mesh, r2SCAN | 0.883 s | 0.831 s |
+| Si64, PBE | 2.245 s | 2.221 s |
+| LiF64, PBE | 2.244 s | 2.205 s |
+
+In the profile of Si64 r2SCAN the potential went from 0.249 to 0.071 s and the energies of the output
+density from 0.236 to 0.037 s (16 calls each): deferring those energies to the steps that can converge,
+as the sixth review proposes, would now save about 1%. A step along a path (0.01 Bohr): Si64 r2SCAN 1.82 s
+warm against 2.89 s cold, LiF64 r2SCAN 2.24 s against 2.53 s. What is left in Si64 r2SCAN (2.30 s with
+timers): the tail's double-precision eigenproblems 0.36 s, single-precision orthonormalisation 0.35 s, the
+tail's Gram terms 0.21 s and updates 0.19 s, density 0.20 s, single-precision transforms 0.19 s,
+Rayleigh-Ritz in single precision 0.13 + 0.09 s.
 
 Profile of Si64 r2SCAN at `5241cd1` (2.70 s): dense eigensolver 0.36 s (40 calls, double precision, the tail),
 orthonormalisation in single precision 0.35 s, potential 0.25 s and the energies of the output density
@@ -591,8 +667,6 @@ From the profile of Si64 r2SCAN (section 9), in the order I would try them:
 - The shrinking search block of the fourth review (bands that have converged leave W and P): 7 to 8% of a
   64-atom SCF on its measurements, 1% slower on metallic Li54. It acts on the three largest items left
   (the tail's eigenproblems, the orthonormalisation, the Gram terms).
-- An energy-only XC kernel: the energies of the output density evaluate the whole r2SCAN kernel with its
-  derivatives (0.24 of 2.70 s).
 - The density with the fused inverse transform (accumulating in the kernel), and in single precision
   while the wavefunctions are.
 - Starting guesses (fifth review): low-kinetic-energy plane waves for simple metals (Li54: 20 or 21 steps
@@ -611,7 +685,8 @@ From the profile of Si64 r2SCAN (section 9), in the order I would try them:
 - Fewer empty bands for gapped ground states is the user's choice today (`nbands`; LiF64 with 164 instead
   of 192 bands: 9% of a single point on the fifth review's measurements).
 - Hubbard shells with real wavefunctions (a system with U falls back to complex ones).
-- Open from this night: the single-precision LOBPCG solve that ended worse than it began (section 9).
+- Molecules in a box are not in the timing set yet (`tools/bench.py o2` is new): the sixth review's gains
+  from deferring intermediate energies were largest there.
 
 ### Precision programme (second review), not done
 
