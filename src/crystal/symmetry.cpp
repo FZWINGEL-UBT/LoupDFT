@@ -3,6 +3,10 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <limits>
+#include <unordered_map>
+
+#include "core/constants.hpp"
 
 #include "core/error.hpp"
 
@@ -14,19 +18,95 @@ int det3i(const int w[3][3]) {
          w[0][2] * (w[1][0] * w[2][1] - w[1][1] * w[2][0]);
 }
 
+// The Cartesian test below remains the definition of a match. For any fractional
+// minimum-image displacement d that passes it, |d_i| <= tol |b_i| / (2 pi).
+// Insert a boundary atom into every bin its tolerance neighborhood intersects.
+// Each query then visits one bucket. Insertion order preserves first-atom ties.
+class AtomBins {
+ public:
+  AtomBins(const Lattice& lat, const std::vector<int>& species, const std::vector<Vec3>& frac, double tol) {
+    if (frac.size() < 24 || !(tol > 0.0) || !std::isfinite(tol)) return;
+    for (const Vec3& p : frac)
+      for (double x : p.v)
+        if (!(std::fabs(x) <= kCoordinateBound)) return;
+    double scale = 0.0;
+    for (int i = 0; i < 3; ++i) scale += lat.a_len(i);
+    const double eps = std::numeric_limits<double>::epsilon();
+    const int target = std::min(256, static_cast<int>(2 * std::cbrt(frac.size())) + 1);
+    double radius[3];
+    for (int i = 0; i < 3; ++i) {
+      const double* b = lat.b().m[i];
+      const double dual = std::sqrt(b[0]*b[0] + b[1]*b[1] + b[2]*b[2]) / kTwoPi;
+      if (!(scale * dual < 1e6)) return;
+      radius[i] = (tol + 16 * eps * scale) * dual * (1.0 + 1e-8) + 32 * eps * kCoordinateBound;
+      dims_[i] = std::max(1, static_cast<int>(std::min(double(target), 0.49 / radius[i])));
+    }
+    buckets_.reserve(frac.size() * 2);
+    for (int j = 0; j < static_cast<int>(frac.size()); ++j) {
+      int bins[3][3], counts[3];
+      for (int a = 0; a < 3; ++a) {
+        const int n = dims_[a];
+        const double u = frac[j][a] - std::floor(frac[j][a]);
+        const int lo = n == 1 ? 0 : static_cast<int>(std::floor((u - radius[a])*n));
+        const int hi = n == 1 ? 0 : static_cast<int>(std::floor((u + radius[a])*n));
+        counts[a] = 0;
+        for (int k = lo; k <= hi; ++k) bins[a][counts[a]++] = (k+n)%n;
+      }
+      for (int a = 0; a < counts[0]; ++a)
+        for (int b = 0; b < counts[1]; ++b)
+          for (int c = 0; c < counts[2]; ++c)
+            buckets_[key(species[j], bins[0][a], bins[1][b], bins[2][c])].push_back(j);
+    }
+  }
+
+  // nullptr selects the original exhaustive algorithm. An empty bucket has no candidates.
+  const std::vector<int>* candidates(const double x[3], int species) const {
+    if (buckets_.empty()) return nullptr;
+    int e[3];
+    for (int a = 0; a < 3; ++a) {
+      if (!(std::fabs(x[a]) <= kCoordinateBound)) return nullptr;
+      const int n = dims_[a];
+      const int j = static_cast<int>((x[a] - std::floor(x[a])) * n);
+      e[a] = j == n ? 0 : j;
+    }
+    const auto it = buckets_.find(key(species, e[0], e[1], e[2]));
+    return it == buckets_.end() ? &empty_ : &it->second;
+  }
+
+ private:
+  static constexpr double kCoordinateBound = 65536.0;
+  int dims_[3]{1,1,1};
+  std::unordered_map<std::uint64_t,std::vector<int>> buckets_;
+  const std::vector<int> empty_;
+
+  std::uint64_t key(int species, int a, int b, int c) const {
+    return (std::uint64_t(static_cast<std::uint32_t>(species)) << 32) |
+           static_cast<std::uint32_t>((a*dims_[1]+b)*dims_[2]+c);
+  }
+};
+
+
 // For each atom a its image under (w, t), or an empty vector if the atoms do not map onto themselves.
 std::vector<int> map_atoms(const Lattice& lat, const std::vector<int>& species, const std::vector<Vec3>& frac,
-                           const int w[3][3], const double t[3], double tol) {
+                           const int w[3][3], const double t[3], double tol, const AtomBins& bins) {
   const int n = static_cast<int>(frac.size());
   std::vector<int> img(n, -1);
   for (int a = 0; a < n; ++a) {
     double x[3];
     for (int i = 0; i < 3; ++i) x[i] = w[i][0] * frac[a][0] + w[i][1] * frac[a][1] + w[i][2] * frac[a][2] + t[i];
-    for (int b = 0; b < n && img[a] < 0; ++b) {
-      if (species[b] != species[a]) continue;
+    auto matches = [&](int b) {
       Vec3 d{{x[0] - frac[b][0], x[1] - frac[b][1], x[2] - frac[b][2]}};
       for (int i = 0; i < 3; ++i) d[i] -= std::round(d[i]);
-      if (norm(lat.frac_to_cart(d)) < tol) img[a] = b;
+      return norm(lat.frac_to_cart(d)) < tol;
+    };
+    if (const auto* candidates = bins.candidates(x, species[a])) {
+      for (int b : *candidates) {
+        if (matches(b)) { img[a] = b; break; }
+      }
+    } else {
+      for (int b = 0; b < n; ++b) {
+        if (species[b] == species[a] && matches(b)) { img[a] = b; break; }
+      }
     }
     if (img[a] < 0) return {};
   }
@@ -45,10 +125,11 @@ Symmetry::Symmetry() {
 Symmetry Symmetry::from_ops(const Lattice& lat, const std::vector<int>& species, const std::vector<Vec3>& frac,
                             std::vector<SymOp> ops, double tol) {
   Symmetry s;
+  const AtomBins bins(lat, species, frac, tol);
   s.ops_ = std::move(ops);
   s.map_.clear();
   for (const SymOp& o : s.ops_) {
-    std::vector<int> img = map_atoms(lat, species, frac, o.w, o.t, tol);
+    std::vector<int> img = map_atoms(lat, species, frac, o.w, o.t, tol, bins);
     LDFT_REQUIRE(!img.empty(), "a symmetry operation does not map the atoms onto themselves");
     s.map_.push_back(std::move(img));
   }
@@ -56,9 +137,10 @@ Symmetry Symmetry::from_ops(const Lattice& lat, const std::vector<int>& species,
 }
 
 bool Symmetry::remap(const Lattice& lat, const std::vector<int>& species, const std::vector<Vec3>& frac, double tol) {
+  const AtomBins bins(lat, species, frac, tol);
   std::vector<std::vector<int>> map;
   for (const SymOp& o : ops_) {
-    std::vector<int> img = map_atoms(lat, species, frac, o.w, o.t, tol);
+    std::vector<int> img = map_atoms(lat, species, frac, o.w, o.t, tol, bins);
     if (img.empty()) return false;
     map.push_back(std::move(img));
   }
@@ -68,6 +150,7 @@ bool Symmetry::remap(const Lattice& lat, const std::vector<int>& species, const 
 
 Symmetry Symmetry::find(const Lattice& lat, const std::vector<int>& species, const std::vector<Vec3>& frac,
                         double tol) {
+  const AtomBins bins(lat, species, frac, tol);
   const Mat3& A = lat.a();
   double g[3][3];
   for (int i = 0; i < 3; ++i)
@@ -129,7 +212,7 @@ Symmetry Symmetry::find(const Lattice& lat, const std::vector<int>& species, con
             o.t[i] -= std::floor(o.t[i] + 1e-9);
             if (o.t[i] > 1.0 - 1e-9) o.t[i] = 0.0;
           }
-          std::vector<int> img = map_atoms(lat, species, frac, o.w, o.t, tol);
+          std::vector<int> img = map_atoms(lat, species, frac, o.w, o.t, tol, bins);
           if (!img.empty()) {
             out.ops_.push_back(o);
             out.map_.push_back(std::move(img));
