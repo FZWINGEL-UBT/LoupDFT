@@ -73,10 +73,16 @@ def test_the_kinetic_energy_density_matches_the_reference(nspin):
             assert np.all((grad ** 2).sum(0) <= 8 * rho[spin] * tau[spin] * (1 + 1e-9) + 1e-14)
 
 
-@pytest.mark.parametrize("nspin", [1, 2])
-def test_h_psi_with_the_tau_term_matches_the_dense_hamiltonian(nspin):
+@pytest.mark.parametrize("nspin,gradient_form,batch", [(1, 0, 5), (2, 0, 5), (1, 1, 5), (2, 1, 5), (1, 0, 1),
+                                                       (2, 0, 2), (1, 0, 64)])
+def test_h_psi_with_the_tau_term_matches_the_dense_hamiltonian(nspin, gradient_form, batch):
+    # Both forms of the operator against the dense matrix built from the gradients: the paired form
+    # (two transform pairs, the Laplacian of v_tau in the multiplicative field) and the gradient form
+    # (four pairs). The random v_tau has Fourier components on the whole grid, also outside the density
+    # sphere, where the Laplacian is not taken: those do not reach a matrix element.
     st = util.triclinic_sio()
-    with System(ecut=6.0, kpts=KPTS, weights=WEIGHTS, nspin=nspin, fft_batch=5, **st) as s:
+    with System(ecut=6.0, kpts=KPTS, weights=WEIGHTS, nspin=nspin, fft_batch=batch,
+                tau_gradient_form=gradient_form, **st) as s:
         rng = np.random.default_rng(43)
         nb = 7
         veff = rng.standard_normal((nspin, s.nfft))
@@ -97,7 +103,17 @@ def test_h_psi_with_the_tau_term_matches_the_dense_hamiltonian(nspin):
             assert np.abs(hx[ks, :, :npw] - ref).max() < 1e-11 * np.abs(ref).max()
             assert np.all(hx[ks, :, npw:] == 0)
         # single precision agrees with double to single-precision rounding
-        # (the operator is templated on the precision; the SCF's first phase uses it)
+        hx32 = s.op("apply_h_tau32", inp, np.complex64, x.shape)
+        assert np.abs(hx32 - hx).max() < 2e-5 * np.abs(hx).max()
+        # a change of the fields, applied as the mixed solver does between SCF steps (paired form only)
+        if not gradient_form:
+            dveff = 1e-2 * rng.standard_normal((nspin, s.nfft))
+            dvtau = 1e-2 * rng.standard_normal((nspin, s.nfft))
+            inp2 = np.concatenate([a.ravel().view(np.uint8) for a in (veff, vtau, veff + dveff, vtau + dvtau, x)])
+            d32 = s.op("apply_dh_tau32", inp2, np.complex64, x.shape)
+            hx2 = s.op("apply_h_tau", np.concatenate([a.ravel().view(np.uint8) for a in
+                                                      (veff + dveff, vtau + dvtau, x)]), np.complex128, x.shape)
+            assert np.abs(d32 - (hx2 - hx)).max() < 2e-5 * np.abs(hx2 - hx).max()
 
 
 @pytest.mark.parametrize("nspin", [1, 2])
@@ -223,6 +239,27 @@ def test_r2scan_with_symmetry_and_in_mixed_precision_gives_the_same_state():
         assert abs(r["energy"] - r0["energy"]) < 2e-8, key
         assert np.abs(f["forces"] - f0["forces"]).max() < 1e-7, key
         assert np.abs(f["stress"] - f0["stress"]).max() < 1e-8, key
+
+
+@pytest.mark.parametrize("precision", ["double", "mixed"])
+def test_r2scan_with_the_paired_operator_equals_the_gradient_form(precision):
+    # the whole calculation with either form of the operator; in mixed precision the paired form also
+    # carries H X from one SCF step to the next by the change of its two fields
+    st = util.silicon(displace=0.03)
+    out = {}
+    for form in (0, 1):
+        with System(ecut=10.0, kmesh=(2, 2, 2), symmetry=True, xc="r2scan", nbands=8, precision=precision,
+                    tau_gradient_form=form, **st) as s:
+            r = s.scf(scf_etol=1e-12, scf_rtol=1e-10, scf_max_iter=120)
+            assert r["converged"]
+            out[form] = (r, s.forces_and_stress())
+    (r0, f0), (r1, f1) = out[0], out[1]
+    assert abs(r0["energy"] - r1["energy"]) < 2e-10
+    assert np.abs(f0["forces"] - f1["forces"]).max() < 2e-8
+    assert np.abs(f0["stress"] - f1["stress"]).max() < 2e-9
+    # the paired form applies H to fewer wavefunctions in mixed precision (H X is updated, not recomputed)
+    if precision == "mixed":
+        assert r0["h_applications"] < r1["h_applications"]
 
 
 def test_r2scan_differs_from_pbe_by_a_plausible_amount():

@@ -9,12 +9,87 @@
 namespace ldft {
 
 Hamiltonian::Hamiltonian(Device& dev, WaveFft& wfft, const NonlocalProjectors& nl, int nspin)
-    : dev_(dev), basis_(wfft.basis()), wfft_(wfft), nl_(nl), nspin_(nspin) {}
+    : dev_(dev), basis_(wfft.basis()), wfft_(wfft), nl_(nl), nspin_(nspin) {
+  prepared_ = dev.arena().alloc_zero<double>(static_cast<i64>(nspin) * basis_.nfft());
+}
+
+void Hamiltonian::set_potential(const double* veff, const double* vtau) {
+  veff_ = veff;
+  vtau_ = vtau;
+  if (!veff || !vtau || !tau_paired_) return;
+  ScopedTimer timer(dev_, "v_tau Laplacian (FFT)");
+  const i64 n = basis_.nfft();
+  const int ng = basis_.ng();
+  const i32* ridx = basis_.d_rho_index();
+  const double* g2 = basis_.d_rho_g2();
+  ArenaScope scope(dev_.arena());
+  c64* sphere = dev_.arena().alloc<c64>(ng);
+  c64* box = wfft_.box<double>();
+  const double scale = -0.25 / static_cast<double>(n);
+  for (int s = 0; s < nspin_; ++s) {
+    const double* field = vtau + s * n;
+    const double* v = veff + s * n;
+    double* prepared = prepared_ + s * n;
+    parallel_for(dev_, n, [=] __device__(i64 i) { box[i] = c64{field[i], 0.0}; });
+    wfft_.fft().forward(box, 1);
+    parallel_for(dev_, ng, [=] __device__(i64 g) { sphere[g] = box[ridx[g]] * (scale * g2[g]); });
+    dev_.zero(box, static_cast<std::size_t>(n) * sizeof(c64));
+    parallel_for(dev_, ng, [=] __device__(i64 g) { box[ridx[g]] = sphere[g]; });
+    wfft_.fft().inverse(box, 1);
+    parallel_for(dev_, n, [=] __device__(i64 i) { prepared[i] = v[i] + box[i].re; });
+  }
+  dev_.sync();  // sphere is scratch
+}
+
+template <class R>
+void Hamiltonian::apply_paired(const Cplx<R>* x, Cplx<R>* out, int nband, const double* afield, const double* vtau,
+                               bool kinetic) {
+  const int nk = basis_.nk(), npw = basis_.npw_pad();
+  const i64 n = basis_.nfft();
+  const i64 total = static_cast<i64>(nks()) * nband;
+  const i32* fidx = basis_.d_fft_index();
+  const double* kin = basis_.d_kin();
+  Cplx<R>* a = wfft_.box<R>();
+  Cplx<R>* b = wfft_.pair_box<R>();
+  const double inv_n = 1.0 / static_cast<double>(n);
+  const int batch = wfft_.pair_batch<R>();
+  for (i64 w0 = 0; w0 < total; w0 += batch) {
+    const int nb = static_cast<int>(std::min<i64>(batch, total - w0));
+    wfft_.to_real_pair(x, w0, nb, nband);  // a = psi, b = T psi
+    parallel_for(dev_, static_cast<i64>(nb) * n, [=] __device__(i64 i) {
+      const i64 w = w0 + i / n;
+      const i64 r = static_cast<i64>((w / nband) / nk) * n + i % n;
+      const Cplx<R> psi = a[i];
+      const R v = static_cast<R>(afield[r] * inv_n), t = static_cast<R>(0.5 * vtau[r] * inv_n);
+      a[i] = psi * v + b[i] * t;
+      b[i] = psi * t;
+    });
+    wfft_.to_recip_pair<R>(nb);
+    parallel_for(dev_, static_cast<i64>(nb) * npw, [=] __device__(i64 i) {
+      const int g = static_cast<int>(i % npw);
+      const i64 j = i / npw, w = w0 + j;
+      const int ik = static_cast<int>((w / nband) % nk);
+      const i64 kg = static_cast<i64>(ik) * npw + g;
+      const i32 idx = fidx[kg];
+      Cplx<R> val{0, 0};
+      if (idx >= 0) {
+        const R t = static_cast<R>(kin[kg]);
+        val = a[j * n + idx] + b[j * n + idx] * t;
+        if (kinetic) val = val + x[w * npw + g] * t;
+      }
+      out[w * npw + g] = val;
+    });
+  }
+}
 
 template <class R>
 void Hamiltonian::apply_local(const Cplx<R>* x, Cplx<R>* hx, int nband) {
   LDFT_REQUIRE(veff_ != nullptr, "Hamiltonian: no potential set");
   ScopedTimer timer(dev_, std::is_same_v<R, double> ? "H local (FFT)" : "H local (FFT, single)");
+  if (vtau_ && tau_paired_) {
+    apply_paired(x, hx, nband, prepared_, vtau_, true);
+    return;
+  }
   const int nk = basis_.nk(), npw = basis_.npw_pad();
   const i64 n = basis_.nfft();
   const i64 total = static_cast<i64>(nks()) * nband;
@@ -66,8 +141,13 @@ void Hamiltonian::apply_local(const Cplx<R>* x, Cplx<R>* hx, int nband) {
 }
 
 template <class R>
-void Hamiltonian::apply_potential(const Cplx<R>* x, Cplx<R>* out, int nband, const double* v) {
+void Hamiltonian::apply_potential(const Cplx<R>* x, Cplx<R>* out, int nband, const double* v, const double* dvtau) {
   ScopedTimer timer(dev_, std::is_same_v<R, double> ? "potential change (FFT)" : "potential change (FFT, single)");
+  if (dvtau) {
+    LDFT_REQUIRE(tau_paired_, "a change of v_tau is applied in the paired form only");
+    apply_paired(x, out, nband, v, dvtau, false);
+    return;
+  }
   const int nk = basis_.nk(), npw = basis_.npw_pad();
   const i64 n = basis_.nfft();
   const i64 total = static_cast<i64>(nks()) * nband;
@@ -178,8 +258,8 @@ template void Hamiltonian::apply<double>(const c64*, c64*, int);
 template void Hamiltonian::apply<float>(const c32*, c32*, int);
 template void Hamiltonian::apply_local<double>(const c64*, c64*, int);
 template void Hamiltonian::apply_local<float>(const c32*, c32*, int);
-template void Hamiltonian::apply_potential<double>(const c64*, c64*, int, const double*);
-template void Hamiltonian::apply_potential<float>(const c32*, c32*, int, const double*);
+template void Hamiltonian::apply_potential<double>(const c64*, c64*, int, const double*, const double*);
+template void Hamiltonian::apply_potential<float>(const c32*, c32*, int, const double*, const double*);
 template void Hamiltonian::add_nonlocal<double>(const c64*, c64*, int);
 template void Hamiltonian::add_nonlocal<float>(const c32*, c32*, int);
 template void Hamiltonian::add_projectors<double>(const NonlocalProjectors&, const c64*, c64*, int);

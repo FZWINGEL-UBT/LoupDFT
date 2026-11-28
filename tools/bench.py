@@ -5,7 +5,8 @@
 
 Timings belong on a quiet GPU (the workstations): on the local card this is only a smoke test. The first
 SCF of a process pays one-time costs (library handles, FFT plans); with --repeat 2 the second run is the
-one to read.
+one to read. The per-phase profile synchronises the device at every timer, which costs time of its own:
+wall times to quote come from --no-profile runs. A run that does not converge ends the script with status 1.
 """
 
 from __future__ import annotations
@@ -100,6 +101,7 @@ def main():
     ap.add_argument("--no-symmetry", action="store_true")
     ap.add_argument("--repeat", type=int, default=2)
     ap.add_argument("--forces", action="store_true")
+    ap.add_argument("--no-profile", action="store_true", help="no per-phase timers (wall times to quote)")
     ap.add_argument("--set", nargs="*", default=[], help="engine parameters key=value (SCF or system)")
     args = ap.parse_args()
 
@@ -126,7 +128,7 @@ def main():
     for rep in range(args.repeat):
         t0 = time.perf_counter()
         with System(ecut=ecut, kmesh=kmesh, symmetry=not args.no_symmetry, xc=args.xc, eigensolver=args.solver,
-                    profile=1, **sysk, **st) as s:
+                    profile=0 if args.no_profile else 1, **sysk, **st) as s:
             t1 = time.perf_counter()
             r = s.scf(**scf)
             t2 = time.perf_counter()
@@ -143,7 +145,10 @@ def main():
                   f"{r['converged']}, {r['fp32_iterations']} in single precision), H applications per band {r['h_applications'] / (s.nk * s.get_i('nspin') * s.get_i('nbands')):.1f}"
                   + (f", forces+stress {t3 - t2:.3f} s" if args.forces else "")
                   + f", E = {r['energy']:.10f} Ha")
-            if rep == args.repeat - 1:
+            if not r["converged"]:
+                print("NOT CONVERGED")
+                sys.exit(1)
+            if rep == args.repeat - 1 and not args.no_profile:
                 print(s.profile())
 
 

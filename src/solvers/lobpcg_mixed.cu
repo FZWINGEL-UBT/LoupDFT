@@ -29,6 +29,7 @@ LobpcgMixed::LobpcgMixed(Device& dev, Hamiltonian& ham, int nband, WaveBlocks& b
   d_eps_ = dev.arena().alloc_zero<double>(static_cast<i64>(nks_) * nb_);
   eps_.assign(static_cast<std::size_t>(nks_) * nb_, 0.0);
   v_prev_ = dev.arena().alloc_zero<double>(static_cast<i64>(ham.nspin()) * ham.basis().nfft());
+  vtau_prev_ = dev.arena().alloc_zero<double>(static_cast<i64>(ham.nspin()) * ham.basis().nfft());
 }
 
 void LobpcgMixed::assign(int xblock) {
@@ -109,8 +110,10 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     hx_valid_ = false;
   }
   const i64 nv = static_cast<i64>(ham_.nspin()) * ham_.basis().nfft();
-  const double* veff = ham_.veff();
+  const double* veff = ham_.local_field();
+  const double* vtau = ham_.vtau();
   double* v_prev = v_prev_;
+  double* vtau_prev = vtau_prev_;
   LDFT_REQUIRE(veff != nullptr, "LOBPCG: no potential set");
 
   // H X in double precision (full) or by the change of the local potential (single precision), then a
@@ -123,8 +126,13 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       ArenaScope inner(dev_.arena());
       double* dv = dev_.arena().alloc<double>(nv);
       parallel_for(dev_, nv, [=] __device__(i64 i) { dv[i] = veff[i] - v_prev[i]; });
+      double* dt = nullptr;
+      if (vtau) {
+        dt = dev_.arena().alloc<double>(nv);
+        parallel_for(dev_, nv, [=] __device__(i64 i) { dt[i] = vtau[i] - vtau_prev[i]; });
+      }
       convert_complex(dev_, x_, xs_, n);
-      ham_.apply_potential(xs_, w_, nb, dv);
+      ham_.apply_potential(xs_, w_, nb, dv, dt);
       c64* hx = hx_;
       const c32* d = w_;
       parallel_for(dev_, n, [=] __device__(i64 i) {
@@ -134,6 +142,8 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       dev_.sync();
     }
     dev_.copy(v_prev, veff, static_cast<std::size_t>(nv) * sizeof(double));
+    if (vtau) dev_.copy(vtau_prev, vtau, static_cast<std::size_t>(nv) * sizeof(double));
+    prev_tau_ = vtau != nullptr;
     hx_valid_ = true;
     gemm_batched(dev_, 'C', 'N', nb, nb, npw, one, x_, npw, sx, hx_, npw, sx, zero, cx, nb, sg, nks);
     // Element (i, j) = x_i^H (H x)_j carries the error of (H x)_j. The empty bands at the top are never
@@ -161,7 +171,8 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     std::swap(hx_, t2_);
   };
   // only the local potential may have changed since H X was made, and nothing else is in the Hamiltonian
-  const bool by_difference = hx_valid_ && !ham_.has_tau() && ham_.hubbard() == nullptr;
+  const bool by_difference = hx_valid_ && ham_.hubbard() == nullptr && prev_tau_ == ham_.has_tau() &&
+                             (!ham_.has_tau() || ham_.tau_paired());
   refresh(!by_difference);
   bool have_p = false, fresh = !by_difference;
   double r_ref = by_difference ? r_full_ : 0.0;

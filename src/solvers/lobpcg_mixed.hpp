@@ -18,10 +18,12 @@
 // with a Rayleigh-Ritz rotation within the block, at the start of every solve and whenever the residual has
 // fallen to 1/100 of its value at the last such refresh.
 //
-// Between solves only the local potential changes (norm-conserving, LDA or GGA, no Hubbard term): the
-// solver keeps the potential its H X belongs to and, at the next solve, adds FFT[(V_new - V_old) IFFT[X]]
-// computed in single precision, since the difference is small. The full double-precision application is
-// then needed only when the 1/100 rule above asks for it, counted across solves.
+// Between solves only the local fields change (norm-conserving, no Hubbard term): the solver keeps the
+// fields its H X belongs to and, at the next solve, adds the difference of the local operators applied to
+// X in single precision, since the difference is small: FFT[(V_new - V_old) IFFT[X]], and for a meta-GGA
+// the paired form of the Hamiltonian with the changes of A = V + (1/4) lap v_tau and of v_tau. The full
+// double-precision application is then needed only when the 1/100 rule above asks for it, counted across
+// solves.
 //
 // The solver shares the WaveBlocks of the single-precision solver whose vectors it adopts.
 #pragma once
@@ -63,7 +65,9 @@ class LobpcgMixed : public EigensolverT<double> {
   std::vector<double> eps_;
   bool need_ortho_ = true;
   int refreshes_ = 0;
-  double* v_prev_ = nullptr;   // the local potential H X was last made consistent with [nspin][nfft]
+  double* v_prev_ = nullptr;   // the local field H X was last made consistent with [nspin][nfft]
+  double* vtau_prev_ = nullptr;  // and the v_tau, when there was one (prev_tau_)
+  bool prev_tau_ = false;
   bool hx_valid_ = false;      // hx_ = H[v_prev_] x_ up to the drift the refresh rule bounds
   double r_full_ = 0.0;        // residual right after the last double-precision application
 };

@@ -52,6 +52,7 @@ struct SystemParams {
   std::string precision = "mixed";    // "mixed": single-precision start, double-precision finish; "double"
   std::string eigensolver = "lobpcg";  // "lobpcg" (three blocks), "davidson" (two blocks) or "chefsi"
   int chefsi_degree = 8;
+  int tau_gradient_form = 0;          // meta-GGA operator with Cartesian gradients (four transform pairs): comparison
   ScfOptions scf;
 };
 

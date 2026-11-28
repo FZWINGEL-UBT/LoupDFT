@@ -4,8 +4,17 @@
 //   H psi = (|k+G|^2 / 2) psi + FFT[ V_eff,s(r) IFFT[psi] ] + B_k D B_k^H psi
 //           + (1/2) sum_a (k+G)_a FFT[ v_tau,s(r) IFFT[(k+G)_a psi] ]          (meta-GGA functionals)
 //
-// The last term is -(1/2) div (v_tau grad psi) with v_tau = d e_xc / d tau; it costs three more pairs of
-// transforms per wavefunction.
+// The last term is -(1/2) div (v_tau grad psi) with v_tau = d e_xc / d tau. Written with the gradients it
+// costs three more pairs of transforms per wavefunction. Since (k+G).(k+G') = (|k+G|^2 + |k+G'|^2 -
+// |G-G'|^2) / 2, the same matrix is, with T = |k+G|^2 / 2,
+//
+//   (1/2) [ v_tau (T psi) + T (v_tau psi) ] + (1/4) (lap v_tau) psi,
+//
+// which needs psi and T psi on the grid and two forward transforms: two pairs for the whole local part,
+// with the field A = V_eff + (1/4) lap v_tau made once per potential. The Laplacian is taken on the
+// density sphere (-|G|^2 there); every G - G' of two wavefunction plane waves lies in it and the grid holds
+// it without folding, so the two forms agree to rounding (tests/test_mgga.py). The paired form is the
+// default; the gradient form remains for comparison (set_tau_form).
 //
 // Wavefunctions are [nks][nband][npw_pad] with ks = spin * nk + k. The local part runs in chunks of
 // wavefunctions through batched 3D FFTs; the non-local part is two strided batched GEMMs per spin.
@@ -30,17 +39,22 @@ class Hamiltonian {
   const NonlocalProjectors& nonlocal() const { return nl_; }
 
   // The local potential to apply: veff[nspin][nfft] on the device, and for a meta-GGA functional
-  // vtau[nspin][nfft] = d e_xc / d tau_s (the pointers are kept).
-  void set_potential(const double* veff, const double* vtau = nullptr) {
-    veff_ = veff;
-    vtau_ = vtau;
-  }
+  // vtau[nspin][nfft] = d e_xc / d tau_s. The pointers are kept, and with a vtau the field
+  // A = veff + (1/4) lap vtau is made here: call again whenever the fields' contents change.
+  void set_potential(const double* veff, const double* vtau = nullptr);
   bool has_tau() const { return vtau_ != nullptr; }
   const double* veff() const { return veff_; }
+  const double* vtau() const { return vtau_; }
+  // The meta-GGA term in its paired form (default) or with Cartesian gradients; set before set_potential.
+  void set_tau_form(bool paired) { tau_paired_ = paired; }
+  bool tau_paired() const { return tau_paired_; }
+  // The field that multiplies psi(r) in apply_local: veff, or A in the paired meta-GGA form.
+  const double* local_field() const { return vtau_ && tau_paired_ ? prepared_ : veff_; }
   // out = FFT[ v(r) IFFT[x] ] for any real field v[nspin][nfft] (device): what a change v of the local
-  // potential adds to H x. No kinetic term; padded slots are zero.
+  // potential adds to H x. No kinetic term; padded slots are zero. With dvtau, v is a change of
+  // local_field() in the paired form and the change dvtau of v_tau is applied with it.
   template <class R>
-  void apply_potential(const Cplx<R>* x, Cplx<R>* out, int nband, const double* v);
+  void apply_potential(const Cplx<R>* x, Cplx<R>* out, int nband, const double* v, const double* dvtau = nullptr);
   // A second projector set applied like the pseudopotential's (the Hubbard shells of DFT+U); null: none.
   void set_hubbard(const NonlocalProjectors* hub) { hub_ = hub; }
   const NonlocalProjectors* hubbard() const { return hub_; }
@@ -63,6 +77,11 @@ class Hamiltonian {
 
   i64 napply() const { return napply_; }  // wavefunctions H was applied to so far
 
+  // out = FFT[a IFFT[x]] + (1/2) (FFT[vtau IFFT[T x]] + T FFT[vtau IFFT[x]]) (+ T x): the paired form with
+  // any two fields (public only because device lambdas may not sit in private members)
+  template <class R>
+  void apply_paired(const Cplx<R>* x, Cplx<R>* out, int nband, const double* a, const double* vtau, bool kinetic);
+
  private:
   Device& dev_;
   const PwBasis& basis_;
@@ -71,6 +90,8 @@ class Hamiltonian {
   int nspin_;
   const double* veff_ = nullptr;
   const double* vtau_ = nullptr;
+  double* prepared_ = nullptr;  // A = veff + (1/4) lap vtau [nspin][nfft]
+  bool tau_paired_ = true;
   const NonlocalProjectors* hub_ = nullptr;
   i64 napply_ = 0;
 };

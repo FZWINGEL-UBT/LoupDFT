@@ -3,6 +3,7 @@
 
 #include "api/system.hpp"
 #include "core/error.hpp"
+#include "core/parallel_for.cuh"
 #include "solvers/subspace.hpp"
 
 namespace ldft {
@@ -91,6 +92,55 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     ham->set_potential(veff, veff + nspin * n);
     ham->apply_local(x, hx, nb);
     d.download(out, hx, nks * nb * np * 16);
+    ham->set_potential(nullptr);
+  } else if (op == "apply_h_tau32") {
+    // as apply_h_tau, applied in single precision; out: complex64
+    const i64 nks = static_cast<i64>(nspin) * basis->nk(), np = basis->npw_pad();
+    const i64 xbytes = in_bytes - 2 * nspin * n * 8;
+    LDFT_REQUIRE(xbytes > 0 && xbytes % (nks * np * 16) == 0, "apply_h_tau32: input size does not fit");
+    const int nb = static_cast<int>(xbytes / (nks * np * 16));
+    need(2 * nspin * n * 8 + nks * nb * np * 16, nks * nb * np * 8);
+    auto* buf = static_cast<char*>(up(in_bytes));
+    auto* veff = reinterpret_cast<double*>(buf);
+    auto* x = reinterpret_cast<c64*>(buf + 2 * nspin * n * 8);
+    c32* xs = ar.alloc<c32>(nks * nb * np);
+    c32* hx = ar.alloc<c32>(nks * nb * np);
+    convert_complex(d, x, xs, nks * nb * np);
+    ham->set_potential(veff, veff + nspin * n);
+    ham->apply_local(xs, hx, nb);
+    d.download(out, hx, nks * nb * np * 8);
+    ham->set_potential(nullptr);
+  } else if (op == "apply_dh_tau32") {
+    // in: veff, vtau, then veff', vtau' (each [nspin][nfft] doubles), then x complex; out: complex64, the
+    // change of the local H x from the first pair of fields to the second, applied in single precision
+    // from the fields' differences (what the mixed solver adds to its H X between SCF steps)
+    const i64 nks = static_cast<i64>(nspin) * basis->nk(), np = basis->npw_pad();
+    const i64 nv = static_cast<i64>(nspin) * n;
+    const i64 xbytes = in_bytes - 4 * nv * 8;
+    LDFT_REQUIRE(xbytes > 0 && xbytes % (nks * np * 16) == 0, "apply_dh_tau32: input size does not fit");
+    const int nb = static_cast<int>(xbytes / (nks * np * 16));
+    need(4 * nv * 8 + nks * nb * np * 16, nks * nb * np * 8);
+    auto* buf = static_cast<char*>(up(in_bytes));
+    auto* f = reinterpret_cast<double*>(buf);
+    auto* x = reinterpret_cast<c64*>(buf + 4 * nv * 8);
+    c32* xs = ar.alloc<c32>(nks * nb * np);
+    c32* hx = ar.alloc<c32>(nks * nb * np);
+    double* a0 = ar.alloc<double>(nv);
+    double* da = ar.alloc<double>(nv);
+    double* dt = ar.alloc<double>(nv);
+    convert_complex(d, x, xs, nks * nb * np);
+    ham->set_potential(f, f + nv);
+    d.copy(a0, ham->local_field(), nv * 8);
+    ham->set_potential(f + 2 * nv, f + 3 * nv);
+    const double* a1 = ham->local_field();
+    const double* t0 = f + nv;
+    const double* t1 = f + 3 * nv;
+    parallel_for(d, nv, [=] __device__(i64 i) {
+      da[i] = a1[i] - a0[i];
+      dt[i] = t1[i] - t0[i];
+    });
+    ham->apply_potential(xs, hx, nb, da, dt);
+    d.download(out, hx, nks * nb * np * 8);
     ham->set_potential(nullptr);
   } else if (op == "density_tau") {
     // in: weight[nks][nb] doubles, then x[nks][nb][npw_pad] complex; out: rho[nspin][nfft], tau[nspin][nfft]

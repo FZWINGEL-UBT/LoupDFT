@@ -16,7 +16,8 @@ namespace {
 bool build_time_key(const std::string& key) {
   static const char* const names[] = {"ecut", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin",
                                       "chefsi_degree", "symmetry_all_translations", "gemm_emulation",
-                                      "gemm_mantissa_bits", "xc", "eigensolver", "precision"};
+                                      "gemm_mantissa_bits", "xc", "eigensolver", "precision",
+                                      "tau_gradient_form"};
   for (const char* n : names)
     if (key == n) return true;
   return key.rfind("hubbard_u:", 0) == 0 || key.rfind("hubbard_shell:", 0) == 0;
@@ -70,6 +71,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "mix_ldos_model") params.scf.mixer.ldos_model = v;
   else if (key == "eig_iter") params.scf.eig_iter = v;
   else if (key == "chefsi_degree") params.chefsi_degree = v;
+  else if (key == "tau_gradient_form") params.tau_gradient_form = v;
   else if (key == "symmetry_all_translations") symmetry_all_translations = v != 0;
   else if (key == "gemm_emulation") params.gemm_emulation = v;
   else if (key == "gemm_mantissa_bits") params.gemm_mantissa_bits = v;
@@ -124,6 +126,7 @@ std::size_t System::estimate_arena_bytes() const {
   bytes += (params.eigensolver == "chefsi" ? 4.0 : params.eigensolver == "davidson" ? 6.0 : 10.0) * psi;  // blocks
   bytes += nks * (3.0 * nb) * (3.0 * nb) * 16.0 * 6.0;        // subspace matrices and the dense solver's work
   bytes += 3.0 * nspin * n * 8.0 + nks * nb * 8.0;            // SCF densities, potential, weights
+  bytes += 3.0 * nspin * n * 8.0;                             // paired local field, the solver's previous fields
   if (params.xc == "r2scan") bytes += 3.0 * nspin * n * 8.0 + nspin * ng * 16.0;  // tau in and out, v_tau
   bytes += (2.0 * params.scf.mixer.history + 5.0) * nspin * ng * 16.0 + 2.0 * n * 8.0;  // mixer, components
   bytes += (7.0 * nspin + 4.0) * n * 8.0 + 4.0 * ng * 16.0;   // potential scratch (gradients, h, divergence)
@@ -220,6 +223,7 @@ void System::commit() {
   const bool mixed = params.precision == "mixed" && params.eigensolver == "lobpcg";
   nonlocal = std::make_unique<NonlocalProjectors>(*dev, *basis, *tables, species, *atoms, mixed);
   ham = std::make_unique<Hamiltonian>(*dev, *wfft, *nonlocal, params.nspin);
+  ham->set_tau_form(params.tau_gradient_form == 0);
   if (with_u) {
     std::vector<int> shell(species.size(), -1);
     std::vector<double> u(species.size(), 0.0);
