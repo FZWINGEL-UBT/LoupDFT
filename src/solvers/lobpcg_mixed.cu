@@ -375,15 +375,18 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       gram[idx].re += a.re + b.re;
       gram[idx].im += a.im - b.im;
     });
-    const int bad = potrf_batched(dev_, gram, nb, nks);
-    LDFT_REQUIRE(bad == 0, "LOBPCG: the updated block lost its rank in " << bad << " channels");
-    // X' = X (c R^-1) + T + T (R^-1 - 1); the last term is tiny and is formed in single precision
-    trsm_right_upper_batched(dev_, gram, nb, nb, sg, cx, nb, nb, sg, nks);
-    parallel_for(dev_, nks * sg, [=] __device__(i64 idx) {
-      const int col = static_cast<int>((idx % sg) / nb), row = static_cast<int>((idx % sg) % nb);
-      dinv[idx] = c64{row == col ? 1.0 : 0.0, 0.0};
-    });
-    trsm_right_upper_batched(dev_, gram, nb, nb, sg, dinv, nb, nb, sg, nks);
+    {
+      ScopedTimer timer(dev_, "tail: Cholesky and triangular solves");
+      const int bad = potrf_batched(dev_, gram, nb, nks);
+      LDFT_REQUIRE(bad == 0, "LOBPCG: the updated block lost its rank in " << bad << " channels");
+      // X' = X (c R^-1) + T + T (R^-1 - 1); the last term is tiny and is formed in single precision
+      trsm_right_upper_batched(dev_, gram, nb, nb, sg, cx, nb, nb, sg, nks);
+      parallel_for(dev_, nks * sg, [=] __device__(i64 idx) {
+        const int col = static_cast<int>((idx % sg) / nb), row = static_cast<int>((idx % sg) % nb);
+        dinv[idx] = c64{row == col ? 1.0 : 0.0, 0.0};
+      });
+      trsm_right_upper_batched(dev_, gram, nb, nb, sg, dinv, nb, nb, sg, nks);
+    }
     parallel_for(dev_, nks * sg, [=] __device__(i64 idx) {
       const int col = static_cast<int>((idx % sg) / nb), row = static_cast<int>((idx % sg) % nb);
       const c64 v = dinv[idx];

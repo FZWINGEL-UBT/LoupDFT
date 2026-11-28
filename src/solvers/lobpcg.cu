@@ -138,7 +138,11 @@ void ortho_block(Device& dev, Cplx<R>* v, Cplx<R>* hv, int nks, int m, int npw, 
   wave_gemm(dev, real, 'C', 'N', m, m, npw, one, v, npw, sx, sv ? sv : v, npw, sx, zero, gr, m, sm, nks);
   convert_complex(dev, gr, g, nks * sm);
   dev.copy(g_keep, g, static_cast<std::size_t>(nks) * sm * sizeof(c64));
-  int bad = potrf_batched(dev, g, m, nks);
+  int bad;
+  {
+    ScopedTimer timer(dev, "search block: Cholesky");
+    bad = potrf_batched(dev, g, m, nks);
+  }
   bool well = bad == 0;
   if (well) {
     parallel_for(dev, nks, [=] __device__(i64 ks) {
@@ -162,10 +166,14 @@ void ortho_block(Device& dev, Cplx<R>* v, Cplx<R>* hv, int nks, int m, int npw, 
         const i64 e = idx % sm;
         inv[idx] = c64{e / m == e % m ? 1.0 : 0.0, 0.0};
       });
-      trsm_right_upper_batched(dev, g, m, m, sm, inv, m, m, sm, nks);
+      {
+        ScopedTimer timer(dev, "search block: inverse of the factor");
+        trsm_right_upper_batched(dev, g, m, m, sm, inv, m, m, sm, nks);
+      }
       parallel_for(dev, nks * sm, [=] __device__(i64 idx) {
         t[idx] = C{static_cast<R>(inv[idx].re), static_cast<R>(inv[idx].im)};
       });
+      ScopedTimer timer(dev, "search block: products with the inverse");
       for (C* block : {v, hv, sv}) {
         if (!block) continue;
         wave_gemm(dev, real, 'N', 'N', npw, m, m, one, block, npw, sx, t, m, sm, zero, scratch, npw, sx, nks);
@@ -175,7 +183,10 @@ void ortho_block(Device& dev, Cplx<R>* v, Cplx<R>* hv, int nks, int m, int npw, 
     apply_inverse();
     wave_gemm(dev, real, 'C', 'N', m, m, npw, one, v, npw, sx, sv ? sv : v, npw, sx, zero, gr, m, sm, nks);
     convert_complex(dev, gr, g, nks * sm);
-    bad = potrf_batched(dev, g, m, nks);
+    {
+      ScopedTimer timer(dev, "search block: Cholesky");
+      bad = potrf_batched(dev, g, m, nks);
+    }
     LDFT_REQUIRE(bad == 0, "search block: the second Cholesky pass failed in " << bad << " channels");
     apply_inverse();
     parallel_for(dev, static_cast<i64>(nks) * m, [=] __device__(i64 i) { alive[i] = 1.0; });
