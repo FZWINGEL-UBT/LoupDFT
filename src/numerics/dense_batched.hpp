@@ -10,6 +10,14 @@ namespace ldft {
 // Cholesky factorisation A = R^H R (R upper triangular, written into the upper triangle).
 // Returns the number of matrices that were not positive definite. Synchronises the stream.
 int potrf_batched(Device& dev, c64* a, int n, int batch);
+// The same factors, and their inverses inv[batch][n][n] (upper triangular, zeros below the diagonal).
+// Returns the number of matrices that are not positive definite (their inverses are then undefined).
+// One or two large matrices are factored and inverted one at a time by cuSOLVER's blocked routines (potrf,
+// trtri; real arithmetic for real_valued matrices): the batched ones are made for many small matrices and
+// treat a 500 x 500 one column by column. Otherwise: potrf_batched and a batched solve on the identity.
+int cholesky_inverse(Device& dev, c64* a, int n, int batch, bool real_valued, c64* inv);
+// false: cholesky_inverse always takes the batched routines (for comparisons).
+void set_cholesky_single(bool on);
 
 // X[b] <- X[b] R[b]^{-1} for m x n matrices X (leading dimension ldx, stride_x elements apart) and
 // upper-triangular n x n factors R[b] with leading dimension ldr, stride_r elements apart (so R may be a

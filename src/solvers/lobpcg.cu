@@ -122,7 +122,7 @@ namespace {
 // diag_limit: Cholesky QR is used if the factor's smallest diagonal entry stays above it (columns have at
 // most unit length); tau: Gram eigenvalues below it are removed in the second tier.
 template <class R>
-void ortho_block(Device& dev, Cplx<R>* v, Cplx<R>* hv, int nks, int m, int npw, Cplx<R>* scratch, double* alive,
+void ortho_block(Device& dev, Cplx<R>*& v, Cplx<R>*& hv, int nks, int m, int npw, Cplx<R>*& scratch, double* alive,
                  double diag_limit, double tau, bool real, Cplx<R>* sv) {
   using C = Cplx<R>;
   const i64 sx = static_cast<i64>(m) * npw, sm = static_cast<i64>(m) * m;
@@ -138,10 +138,11 @@ void ortho_block(Device& dev, Cplx<R>* v, Cplx<R>* hv, int nks, int m, int npw, 
   wave_gemm(dev, real, 'C', 'N', m, m, npw, one, v, npw, sx, sv ? sv : v, npw, sx, zero, gr, m, sm, nks);
   convert_complex(dev, gr, g, nks * sm);
   dev.copy(g_keep, g, static_cast<std::size_t>(nks) * sm * sizeof(c64));
+  c64* inv = ar.alloc<c64>(nks * sm);
   int bad;
   {
-    ScopedTimer timer(dev, "search block: Cholesky");
-    bad = potrf_batched(dev, g, m, nks);
+    ScopedTimer timer(dev, "search block: Cholesky and inverse");
+    bad = cholesky_inverse(dev, g, m, nks, real, inv);
   }
   bool well = bad == 0;
   if (well) {
@@ -155,37 +156,32 @@ void ortho_block(Device& dev, Cplx<R>* v, Cplx<R>* hv, int nks, int m, int npw, 
     for (double x : rmin) well = well && x > diag_limit;
   }
   if (well) {
-    // V <- V U^-1 for the factor U in g: the small inverse (a triangular solve on the identity, in double
-    // precision) applied to the blocks by matrix products. A triangular solve on a block of npw rows is
-    // the slow way on a GPU; the second pass repairs what the explicit inverse loses.
-    c64* inv = ar.alloc<c64>(nks * sm);
+    // V <- V U^-1 for the factor U in g: the small inverse (in double precision) applied to the blocks by
+    // matrix products. A triangular solve on a block of npw rows is the slow way on a GPU; the second pass
+    // repairs what the explicit inverse loses. The products go into the scratch block, which then takes
+    // the block's place (the caller's pointers rotate): no copy of a block.
     C* t = ar.alloc<C>(nks * sm);
     const std::size_t bytes = static_cast<std::size_t>(nks) * sx * sizeof(C);
     auto apply_inverse = [&] {
       parallel_for(dev, nks * sm, [=] __device__(i64 idx) {
-        const i64 e = idx % sm;
-        inv[idx] = c64{e / m == e % m ? 1.0 : 0.0, 0.0};
-      });
-      {
-        ScopedTimer timer(dev, "search block: inverse of the factor");
-        trsm_right_upper_batched(dev, g, m, m, sm, inv, m, m, sm, nks);
-      }
-      parallel_for(dev, nks * sm, [=] __device__(i64 idx) {
         t[idx] = C{static_cast<R>(inv[idx].re), static_cast<R>(inv[idx].im)};
       });
       ScopedTimer timer(dev, "search block: products with the inverse");
-      for (C* block : {v, hv, sv}) {
-        if (!block) continue;
-        wave_gemm(dev, real, 'N', 'N', npw, m, m, one, block, npw, sx, t, m, sm, zero, scratch, npw, sx, nks);
-        dev.copy(block, scratch, bytes);
+      for (C** block : {&v, &hv}) {
+        wave_gemm(dev, real, 'N', 'N', npw, m, m, one, *block, npw, sx, t, m, sm, zero, scratch, npw, sx, nks);
+        std::swap(*block, scratch);
+      }
+      if (sv) {  // the S images are this solver's own arrays, not shared blocks: copied back
+        wave_gemm(dev, real, 'N', 'N', npw, m, m, one, sv, npw, sx, t, m, sm, zero, scratch, npw, sx, nks);
+        dev.copy(sv, scratch, bytes);
       }
     };
     apply_inverse();
     wave_gemm(dev, real, 'C', 'N', m, m, npw, one, v, npw, sx, sv ? sv : v, npw, sx, zero, gr, m, sm, nks);
     convert_complex(dev, gr, g, nks * sm);
     {
-      ScopedTimer timer(dev, "search block: Cholesky");
-      bad = potrf_batched(dev, g, m, nks);
+      ScopedTimer timer(dev, "search block: Cholesky and inverse");
+      bad = cholesky_inverse(dev, g, m, nks, real, inv);
     }
     LDFT_REQUIRE(bad == 0, "search block: the second Cholesky pass failed in " << bad << " channels");
     apply_inverse();
@@ -219,8 +215,8 @@ void ortho_block(Device& dev, Cplx<R>* v, Cplx<R>* hv, int nks, int m, int npw, 
 }  // namespace
 
 template <class R>
-void orthonormalize_search_blocks(Device& dev, Cplx<R>* w, Cplx<R>* hw, Cplx<R>* p, Cplx<R>* hp, int nks, int nband,
-                                  int npw, bool with_p, Cplx<R>* scratch, double* alive_w, double* alive_p,
+void orthonormalize_search_blocks(Device& dev, Cplx<R>*& w, Cplx<R>*& hw, Cplx<R>*& p, Cplx<R>*& hp, int nks, int nband,
+                                  int npw, bool with_p, Cplx<R>*& scratch, double* alive_w, double* alive_p,
                                   bool real, Cplx<R>* sw, Cplx<R>* sp) {
   using C = Cplx<R>;
   ScopedTimer timer(dev, std::is_same_v<R, double> ? "orthonormalise" : "orthonormalise (single)");
@@ -497,10 +493,10 @@ template class Lobpcg<double>;
 template class Lobpcg<float>;
 template void random_start<double>(Device&, const PwBasis&, int, int, unsigned, c64*);
 template void random_start<float>(Device&, const PwBasis&, int, int, unsigned, c32*);
-template void orthonormalize_search_blocks<double>(Device&, c64*, c64*, c64*, c64*, int, int, int, bool, c64*, double*,
-                                                   double*, bool, c64*, c64*);
-template void orthonormalize_search_blocks<float>(Device&, c32*, c32*, c32*, c32*, int, int, int, bool, c32*, double*,
-                                                  double*, bool, c32*, c32*);
+template void orthonormalize_search_blocks<double>(Device&, c64*&, c64*&, c64*&, c64*&, int, int, int, bool, c64*&,
+                                                   double*, double*, bool, c64*, c64*);
+template void orthonormalize_search_blocks<float>(Device&, c32*&, c32*&, c32*&, c32*&, int, int, int, bool, c32*&,
+                                                  double*, double*, bool, c32*, c32*);
 template void Lobpcg<double>::adopt<float>(const c32*);
 template void Lobpcg<float>::adopt<double>(const c64*);
 

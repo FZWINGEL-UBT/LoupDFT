@@ -202,6 +202,12 @@ class ScfDriver {
 
  private:
   bool restarted_ = false;
+  // The bands' relative occupations of the last run, and whether any was fractional: a restart after a
+  // move begins with them (the eigensolver's convergence weights, search directions and search block of
+  // its first solve), as a cold start cannot.
+  std::vector<double> last_eig_weight_;
+  bool last_fractional_ = false;
+  int last_nconv_ = 0;
   std::vector<double> ns_last_;
 };
 

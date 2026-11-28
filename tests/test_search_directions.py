@@ -99,3 +99,30 @@ def test_empty_bands_beyond_the_first_two_are_not_searched_along():
             counts[shrink] = (r["h_applications"], r["energy"])
     assert counts[1][0] < 0.95 * counts[0][0], counts
     assert abs(counts[1][1] - counts[0][1]) < 5e-9
+
+
+@pytest.mark.parametrize("case", ["gamma_real", "one_kpoint", "double"])
+def test_large_blocks_factored_one_matrix_at_a_time_give_the_batched_result(case):
+    # From 64 columns on, one or two matrices are factored and inverted by cuSOLVER's blocked routines
+    # instead of the batched ones (cholesky_inverse): 72 bands reach that path in the search blocks and in
+    # the tail. chol_single is a switch of the process: set back whatever happens.
+    st = util.triclinic_sio()
+    kw = dict(ecut=12.0, xc="pbe", nbands=72)
+    if case == "one_kpoint":
+        kw.update(kpts=np.array([[0.11, -0.23, 0.31]]), weights=np.array([1.0]))
+    if case == "double":
+        kw.update(precision="double")
+    out = {}
+    try:
+        for single in (1, 0):
+            with System(**kw, **st) as s:
+                r = s.scf(chol_single=single, **TIGHT)
+                assert r["converged"]
+                out[single] = (r, s.forces_and_stress())
+    finally:
+        with System(ecut=5.0, nbands=12, **st) as s:
+            s.set(chol_single=1)
+    (r, f), (r0, f0) = out[1], out[0]
+    assert abs(r["energy"] - r0["energy"]) < 5e-9
+    assert np.abs(f["forces"] - f0["forces"]).max() < 5e-7 and np.abs(f["stress"] - f0["stress"]).max() < 5e-8
+    assert abs(r["iterations"] - r0["iterations"]) <= 3

@@ -35,6 +35,86 @@ int potrf_batched(Device& dev, c64* a, int n, int batch) {
   return bad;
 }
 
+namespace {
+bool g_cholesky_single = true;
+}
+
+void set_cholesky_single(bool on) { g_cholesky_single = on; }
+
+int cholesky_inverse(Device& dev, c64* a, int n, int batch, bool real_valued, c64* inv) {
+  if (batch == 0 || n == 0) return 0;
+  const i64 nn = static_cast<i64>(n) * n;
+  if (!g_cholesky_single || n < 64 || (batch > 2 && n < 256)) {
+    const int bad = potrf_batched(dev, a, n, batch);
+    parallel_for(dev, batch * nn, [=] __device__(i64 i) {
+      const i64 e = i % nn;
+      inv[i] = c64{e / n == e % n ? 1.0 : 0.0, 0.0};
+    });
+    if (bad == 0) trsm_right_upper_batched(dev, a, n, n, nn, inv, n, n, nn, batch);
+    return bad;
+  }
+  ArenaScope scope(dev.arena());
+  const cudaDataType type = real_valued ? CUDA_R_64F : CUDA_C_64F;
+  double* r = real_valued ? dev.arena().alloc<double>(nn) : nullptr;
+  cusolverDnParams_t params = nullptr;
+  LDFT_LIB("cuSOLVER", cusolverDnCreateParams(&params));
+  std::size_t pdev = 0, phost = 0, tdev = 0, thost = 0;
+  void* probe = real_valued ? static_cast<void*>(r) : static_cast<void*>(a);
+  int status = cusolverDnXpotrf_bufferSize(dev.solver(), params, CUBLAS_FILL_MODE_UPPER, n, type, probe, n, type, &pdev,
+                                           &phost);
+  if (status == 0)
+    status = cusolverDnXtrtri_bufferSize(dev.solver(), CUBLAS_FILL_MODE_UPPER, CUBLAS_DIAG_NON_UNIT, n, type, probe, n,
+                                         &tdev, &thost);
+  if (status != 0) {
+    cusolverDnDestroyParams(params);
+    LDFT_FAIL("cuSOLVER status " << status << " sizing the Cholesky factorisation");
+  }
+  const std::size_t wdev = std::max<std::size_t>({pdev, tdev, 256});
+  void* bdev = dev.arena().alloc_bytes(wdev);
+  std::vector<char> bhost(std::max<std::size_t>({phost, thost, 8}));
+  int* info = dev.arena().alloc<int>(1);
+  int bad = 0;
+  for (int b = 0; b < batch && status == 0; ++b) {
+    c64* ab = a + b * nn;
+    c64* ib = inv + b * nn;
+    void* mat = ab;
+    if (real_valued) {
+      parallel_for(dev, nn, [=] __device__(i64 i) { r[i] = ab[i].re; });
+      mat = r;
+    }
+    status = cusolverDnXpotrf(dev.solver(), params, CUBLAS_FILL_MODE_UPPER, n, type, mat, n, type, bdev, wdev,
+                              bhost.data(), bhost.size(), info);
+    if (status != 0) break;
+    int h = 0;
+    dev.download(&h, info, sizeof(int));
+    if (h != 0) {
+      ++bad;
+      continue;
+    }
+    // the factor into its place, its upper triangle into the inverse's, inverted there
+    void* target = ib;
+    if (real_valued) {
+      parallel_for(dev, nn, [=] __device__(i64 i) { ab[i] = c64{r[i], 0.0}; });
+      target = r;
+    } else {
+      parallel_for(dev, nn, [=] __device__(i64 i) { ib[i] = i % n <= i / n ? ab[i] : c64{0.0, 0.0}; });
+    }
+    status = cusolverDnXtrtri(dev.solver(), CUBLAS_FILL_MODE_UPPER, CUBLAS_DIAG_NON_UNIT, n, type, target, n, bdev, wdev,
+                              bhost.data(), bhost.size(), info);
+    if (status != 0) break;
+    dev.download(&h, info, sizeof(int));
+    if (h != 0) {
+      ++bad;
+      continue;
+    }
+    if (real_valued) parallel_for(dev, nn, [=] __device__(i64 i) { ib[i] = c64{i % n <= i / n ? r[i] : 0.0, 0.0}; });
+  }
+  cusolverDnDestroyParams(params);
+  LDFT_REQUIRE(status == 0, "cuSOLVER status " << status << " in the Cholesky factorisation");
+  dev.sync();  // r is scratch
+  return bad;
+}
+
 void trsm_right_upper_batched(Device& dev, const c64* r, int n, int ldr, i64 stride_r, c64* x, int m, int ldx,
                               i64 stride_x, int batch) {
   if (batch == 0 || n == 0 || m == 0) return;

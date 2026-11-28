@@ -323,6 +323,12 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   int nconv = std::min(nb, static_cast<int>(std::ceil(nelec_ / 2.0)) + 1);
   std::vector<double> eig_weight;
   bool fractional = false;  // ... and whether any of them is partly filled (ScfOptions::precond)
+  if (restart && last_eig_weight_.size() == static_cast<std::size_t>(nks) * nb) {
+    // after a move the last geometry's occupations are the best guess for the first solve
+    eig_weight = last_eig_weight_;
+    fractional = last_fractional_;
+    nconv = last_nconv_;
+  }
   // (a restart begins near self-consistency: its first eigensolve is asked for more than a cold start's)
   double e_prev = 0.0, rho_err = restart ? 1e-2 : 1.0, rho_err_prev = 1.0, rho_err_prev2 = 1.0;
   std::vector<double> weights(static_cast<std::size_t>(nks) * nb);
@@ -379,6 +385,9 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
         if (occ.occ[ks * nb + b] > 1e-9 * g) top = std::max(top, b + 1);
       }
     nconv = top;
+    last_eig_weight_ = eig_weight;
+    last_fractional_ = fractional;
+    last_nconv_ = top;
     res.top_occupation = 0.0;
     for (int ks = 0; ks < nks; ++ks)  // Methfessel-Paxton tails are negative: the size counts
       res.top_occupation = std::max(res.top_occupation, std::fabs(occ.occ[ks * nb + nb - 1]) / g);

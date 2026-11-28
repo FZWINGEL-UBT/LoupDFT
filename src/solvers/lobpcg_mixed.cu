@@ -377,15 +377,12 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     });
     {
       ScopedTimer timer(dev_, "tail: Cholesky and triangular solves");
-      const int bad = potrf_batched(dev_, gram, nb, nks);
+      // the factor R of the Gram matrix (near the unit matrix) and its inverse
+      const int bad = cholesky_inverse(dev_, gram, nb, nks, real, dinv);
       LDFT_REQUIRE(bad == 0, "LOBPCG: the updated block lost its rank in " << bad << " channels");
       // X' = X (c R^-1) + T + T (R^-1 - 1); the last term is tiny and is formed in single precision
-      trsm_right_upper_batched(dev_, gram, nb, nb, sg, cx, nb, nb, sg, nks);
-      parallel_for(dev_, nks * sg, [=] __device__(i64 idx) {
-        const int col = static_cast<int>((idx % sg) / nb), row = static_cast<int>((idx % sg) % nb);
-        dinv[idx] = c64{row == col ? 1.0 : 0.0, 0.0};
-      });
-      trsm_right_upper_batched(dev_, gram, nb, nb, sg, dinv, nb, nb, sg, nks);
+      gemm_batched(dev_, 'N', 'N', nb, nb, nb, one, cx, nb, sg, dinv, nb, sg, zero, tmp, nb, sg, nks);
+      dev_.copy(cx, tmp, static_cast<std::size_t>(nks) * sg * sizeof(c64));
     }
     parallel_for(dev_, nks * sg, [=] __device__(i64 idx) {
       const int col = static_cast<int>((idx % sg) / nb), row = static_cast<int>((idx % sg) % nb);

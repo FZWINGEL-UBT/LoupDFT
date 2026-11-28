@@ -64,9 +64,9 @@ void random_start(Device& dev, const PwBasis& basis, int nks, int nband, unsigne
 inline constexpr double kDeadColumnEnergy = 1.0e3;
 
 template <class R>
-void orthonormalize_search_blocks(Device& dev, Cplx<R>* w, Cplx<R>* hw, Cplx<R>* p, Cplx<R>* hp, int nks, int nband,
-                                  int npw, bool with_p, Cplx<R>* scratch, double* alive_w, double* alive_p,
-                                  bool real = false, Cplx<R>* sw = nullptr, Cplx<R>* sp = nullptr);
+void orthonormalize_search_blocks(Device& dev, Cplx<R>*& w, Cplx<R>*& hw, Cplx<R>*& p, Cplx<R>*& hp, int nks, int nband,
+                                  int npw, bool with_p, Cplx<R>*& scratch, double* alive_w, double* alive_p,
+                                  bool real, Cplx<R>* sw = nullptr, Cplx<R>* sp = nullptr);
 
 template <class R>
 class Lobpcg : public EigensolverT<R> {
