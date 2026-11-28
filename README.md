@@ -50,13 +50,17 @@ Measured on one RTX 4000 Ada (20 GB), PBE, SCF to 1e-9 Ha/atom (see `PLAN.md`, s
 
 | System | Time |
 | --- | --- |
-| Si, 64 atoms, Gamma point, 153 bands, 23.6k plane waves | 7.4 s |
+| Si, 64 atoms, Gamma point, 153 bands, 23.6k plane waves | 6.2 s |
+| Si, 216 atoms, Gamma point, 518 bands, 79.5k plane waves | 211 s (125 s with 40-bit emulated GEMMs) |
+| LiF, 64 atoms, 30 Ha cutoff | 8.2 s |
+| Li, 54 atoms (metal) | 3.4 s |
 | Si, 2 atoms, 8x8x8 mesh (29 k-points) | 0.12 s |
 | Si, 8 atoms, Gamma point | 0.31 s |
 
 Double-precision matrix products are about 35 times slower than single-precision ones on this class of
 card, which is why the precision schedule matters: the same 64-atom run takes 34 s in double precision
-throughout.
+throughout. r2SCAN costs about twice PBE (13.3 s for the 64-atom cell): its extra term needs three more
+pairs of FFTs per band.
 
 ## Build and test
 
@@ -116,8 +120,7 @@ A file includes only its own layer and lower ones (`tools/check_layers.py`). The
 
 - PAW and ultrasoft data sets (the interfaces carry overlap and per-spin coupling matrices, the physics is
   norm-conserving only).
-- Space-group symmetry together with DFT+U (the occupation matrices are not symmetrised; such runs use the
-  full k-mesh), and orthogonalised Hubbard projectors.
+- Orthogonalised Hubbard projectors (the atomic wavefunctions are used as they stand).
 - Pruned FFTs, the randomised orthogonalisation ladder, CUDA Graphs, a device Ewald sum.
 - The dielectric part of the mixing preconditioner for gapped regions (Anderson mixing with LDOS
   preconditioning for metals in long cells, or a Kerker filter, is in).

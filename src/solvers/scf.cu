@@ -210,6 +210,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     if (hubbard_) {
       if (single) hubbard_->occupations(solver32_->psi(), d_weight_, nb, ns_out);
       else hubbard_->occupations(davidson_.psi(), d_weight_, nb, ns_out);
+      hubbard_->symmetrize(ns_out);
       e_u = hubbard_->energy(ns_out);
       vu_n = hubbard_->potential_dot(ns_in, ns_out);
       for (std::size_t i = 0; i < ns_out.size(); ++i) ns_err = std::max(ns_err, std::fabs(ns_out[i] - ns_in[i]));

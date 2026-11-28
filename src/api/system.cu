@@ -126,8 +126,6 @@ void System::commit() {
   lat = Lattice(cell);
   bool with_u = false;
   for (double u : hubbard_u) with_u = with_u || u != 0.0;
-  // the Hubbard occupations are not symmetrised: no space-group reduction with U
-  if (with_u) use_symmetry = false;
   symmetry = use_symmetry ? Symmetry::find(lat, atom_species, atom_frac) : Symmetry();
   if (use_symmetry && !symmetry_all_translations) {
     std::array<int, 3> dims = params.fft;
@@ -217,6 +215,7 @@ void System::commit() {
       u[s] = hubbard_u[s];
     }
     hubbard = std::make_unique<HubbardU>(*dev, *basis, *tables, species, *atoms, shell, u, params.nspin, mixed);
+    hubbard->set_symmetry(symmetry, lat);
     ham->set_hubbard(&hubbard->projectors());
   }
   density = std::make_unique<DensityBuilder>(*dev, *wfft, params.nspin);
@@ -251,10 +250,11 @@ void System::forces_and_stress() {
   last_stress = stress->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau());
   if (symmetry.nops() > 1) {
     // sums over the irreducible k-points are completed by the crystal's operations
-    for (auto* f : {&last_forces.ewald, &last_forces.local, &last_forces.core, &last_forces.nonlocal, &last_forces.total})
+    for (auto* f : {&last_forces.ewald, &last_forces.local, &last_forces.core, &last_forces.nonlocal,
+                    &last_forces.hubbard, &last_forces.total})
       symmetry.symmetrize_forces(lat, *f);
     for (auto* m : {&last_stress.kinetic, &last_stress.hartree, &last_stress.local, &last_stress.xc, &last_stress.core,
-                    &last_stress.nonlocal, &last_stress.ewald, &last_stress.total})
+                    &last_stress.nonlocal, &last_stress.hubbard, &last_stress.ewald, &last_stress.total})
       symmetry.symmetrize_tensor(lat, *m);
   }
 }

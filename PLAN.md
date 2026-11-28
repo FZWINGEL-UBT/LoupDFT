@@ -129,6 +129,7 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   LOBPCG search blocks with deflation. 177 tests, 2 min 26 s. Timings of r2SCAN and of larger cells.
 - 28 Nov 2026: the 1e8 entry for removed columns replaced (it stalled SCF runs); H X of the mixed LOBPCG
   follows the potential by its difference. 177 tests, 2 min 34 s.
+- 28 Nov 2026: DFT+U with space-group symmetry (symmetrised occupation matrices). 179 tests.
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -216,8 +217,11 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   (2) *cuBLAS wants complex double arrays aligned to 16 bytes.* A test entry that placed the wavefunctions
   216 bytes into an uploaded buffer failed with "misaligned address" in the next CUDA call. Arena
   allocations are aligned; only buffers carved by hand are at risk.
-- **Space-group symmetry is switched off with U.** The occupation matrices are not symmetrised (that needs
-  the rotation matrices of the real harmonics); a system with a Hubbard shell runs on the full k-mesh.
+- **Space-group symmetry with U.** The occupation matrices of the irreducible k-points are completed by
+  the operations, n^{a'} = (1/N) sum_s D(R_s) n^a D(R_s)^T, with the rotation matrices D of the real
+  harmonics fitted on 24 directions per operation. Checked against the full mesh on LiF with F moved
+  along [111] (6 operations) and on body-centred tetragonal Fe (16): energy 1e-8 Ha/atom, forces 1e-7,
+  stress 1e-8, occupations 1e-7.
 
 - **Too few bands with a smearing is a silent failure (28 Nov 2026).** A 14-layer Li slab with the default
   25 bands (21 + 4) had its highest band filled to 0.35 at a k-point; with a Kerker filter the SCF converged
@@ -295,6 +299,23 @@ Further systems with the build `92dd8d2` (the same settings; second run of two):
 | LiF64 (30 Ha cutoff) | 192, 27.6k, 75^3 | 11 | 8.9 s |
 | Li54 (metal, Kerker) | 97, 31.6k, 80^3 | 12 | 3.3 s |
 | Si216 | 518, 79.5k, 108^3 | 19 | 224 s |
+
+Build `03910eb` (H X by the potential difference, corrected deflation), the same settings:
+
+| System | SCF steps | Time | before (`92dd8d2`) |
+| --- | --- | --- | --- |
+| Si64 | 16 | 6.21 s | 7.43 s |
+| Si2 8x8x8 | 10 | 0.117 s | 0.121 s |
+| Si8 | 17 | 0.306 s | 0.309 s |
+| LiF64 | 11 | 8.24 s | 8.87 s |
+| Li54 (LDOS mixing chosen automatically) | 13 | 3.37 s | 3.35 s (Kerker, 12 steps) |
+| Si64, r2SCAN (no difference update with a meta-GGA) | 15 | 13.3 s | 13.4 s |
+| Si216 | 20 | 211 s | 224 s (19 steps) |
+| Si216, 40-bit emulated GEMMs | 20 | 125 s | |
+
+In Si216 the double-precision non-local projection is down from 33.5 s (11 applications) to 6.1 s (2), with
+2.6 s for ten single-precision potential-difference updates; the Gram terms (47.9 s), the update of X and
+H X (40.3 s) and the rotations (11.1 s) are what remains in double precision.
 
 - **r2SCAN costs FFTs.** The tau term adds three pairs of transforms per band to every H application:
   the single-precision FFT time of Si64 goes from 1.47 s to 5.33 s, the density (with tau) from 0.34 s to

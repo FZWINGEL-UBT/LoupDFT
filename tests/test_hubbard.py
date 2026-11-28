@@ -224,6 +224,45 @@ def test_dft_u_in_mixed_precision_matches_double_precision(name):
     assert np.abs(d["ns"] - m["ns"]).max() < 1e-7
 
 
+def symmetric_case(name):
+    if name == "lif_111":
+        # F moved along [111]: the three-fold axis and its mirror planes remain
+        st = util.lif()
+        st["frac"] = st["frac"] + np.array([[0.0, 0.0, 0.0], [0.02, 0.02, 0.02]])
+        return st, dict(ecut=18.0, xc="pbe", nbands=10, **{"hubbard_u:1": 0.2, "hubbard_shell:1": "2P"}), {}
+    # body-centred tetragonal Fe: 16 operations, the d shell splits
+    a, c = 5.2, 5.6
+    cell = 0.5 * np.array([[-a, a, c], [a, -a, c], [a, a, -c]])
+    st = dict(cell=cell, species=[util.upf("Fe")], atom_species=[0], frac=np.zeros((1, 3)))
+    return st, dict(ecut=25.0, xc="lda_pz", nbands=14, nspin=2, smearing="gaussian", **HUB), dict(
+        smearing_width=0.02, mix_alpha=0.5, **{"start_mag:0": 0.5})
+
+
+@pytest.mark.parametrize("name", ["lif_111", "fe_tetragonal"])
+def test_dft_u_with_symmetry_equals_the_calculation_without(name):
+    """The occupations of the irreducible k-points are completed by the crystal's operations (rotation
+    matrices of the real harmonics): energy, forces, stress and occupations of the full mesh come back."""
+    st, build, scf = symmetric_case(name)
+    out = {}
+    for sym in (False, True):
+        with System(kmesh=(3, 3, 3), symmetry=sym, **build, **st) as s:
+            r = s.scf(scf_etol=1e-12, scf_rtol=1e-10, scf_max_iter=300, **scf)
+            assert r["converged"]
+            out[sym] = (r, s.forces_and_stress(), s.hubbard_occupations(), s.nk, s.get_i("nsym"))
+    (r0, f0, n0, nk0, _), (r1, f1, n1, nk1, nsym) = out[False], out[True]
+    assert nsym >= 6 and nk1 < nk0
+    nat = len(st["atom_species"])
+    assert abs(r1["energy"] - r0["energy"]) < 1e-8 * nat
+    assert abs(r1["e_hubbard"] - r0["e_hubbard"]) < 1e-8
+    assert np.abs(n1 - n0).max() < 1e-7
+    assert np.abs(f1["forces"] - f0["forces"]).max() < 1e-7
+    assert np.abs(f1["stress"] - f0["stress"]).max() < 1e-8
+    # the occupation matrix is not a multiple of the unit matrix: the rotation matrices mattered
+    blk = n1[0, -1]
+    deg = 3 if name == "lif_111" else 5
+    assert np.abs(blk[:deg, :deg] - np.eye(deg) * np.trace(blk) / deg).max() > 1e-5
+
+
 def test_a_missing_shell_is_refused():
     st = bcc_fe()
     with pytest.raises(RuntimeError, match="no atomic wavefunction"):

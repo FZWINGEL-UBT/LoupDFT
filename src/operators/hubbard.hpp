@@ -14,8 +14,10 @@
 //
 // Occupation arrays are host vectors [nspin][natoms][nmax][nmax] (nmax: the largest 2l + 1), real and
 // symmetric: with time-reversal symmetry the sum over the full Brillouin zone is real in the basis of real
-// spherical harmonics, and the real part is what a zone reduced by k -> -k must give. Space-group
-// reductions of the k-points are not supported with U (the occupations are not symmetrised).
+// spherical harmonics, and the real part is what a zone reduced by k -> -k must give. With k-points
+// reduced by the space group, the sum over the irreducible points is completed by the operations:
+//   n^{a'} = (1/N) sum_s D(R_s) n^{a} D(R_s)^T,   a' = image of atom a under s,
+// with D(R) the rotation matrix of the shell's real harmonics, Y_m(R^T x) = sum_m' D_m'm Y_m'(x).
 #pragma once
 #include <vector>
 
@@ -23,6 +25,7 @@
 #include "crystal/atom_list.hpp"
 #include "crystal/pw_basis.hpp"
 #include "crystal/species.hpp"
+#include "crystal/symmetry.hpp"
 #include "operators/nonlocal.hpp"
 #include "operators/species_tables.hpp"
 
@@ -48,6 +51,10 @@ class HubbardU {
   // the majority spin is filled first.
   std::vector<double> starting_occupations(const std::vector<double>& start_mag) const;
 
+  // The operations to symmetrise occupations with (see above); without this call, none.
+  void set_symmetry(const Symmetry& sym, const Lattice& lat);
+  void symmetrize(std::vector<double>& ns) const;
+
   double energy(const std::vector<double>& ns) const;
   // Makes V_U of these occupations the projector set's coupling matrices.
   void set_potential(const std::vector<double>& ns);
@@ -61,7 +68,10 @@ class HubbardU {
   const PwBasis& basis_;
   int nspin_, natoms_;
   std::vector<double> u_atom_, occ_atom_;  // U and pseudo-atom shell occupation per atom (0 without U)
-  std::vector<int> species_of_atom_;
+  std::vector<int> species_of_atom_, l_atom_;
+  // per operation: the atom map and, per atom, D(R) [nmax][nmax] of that atom's shell
+  std::vector<std::vector<int>> sym_image_;
+  std::vector<std::vector<double>> sym_d_;
   NonlocalProjectors proj_;
 };
 

@@ -5,6 +5,7 @@
 
 #include "core/parallel_for.cuh"
 #include "numerics/blas.hpp"
+#include "numerics/special.hpp"
 
 namespace ldft {
 namespace {
@@ -39,6 +40,7 @@ HubbardU::HubbardU(Device& dev, const PwBasis& basis, const SpeciesTables& table
     species_of_atom_.push_back(s);
     u_atom_.push_back(shell[s] >= 0 ? u[s] : 0.0);
     occ_atom_.push_back(shell[s] >= 0 ? species[s].wfcs[shell[s]].occupation : 0.0);
+    l_atom_.push_back(shell[s] >= 0 ? species[s].wfcs[shell[s]].l : -1);
   }
   LDFT_REQUIRE(proj_.nproj() > 0, "DFT+U: no atom carries a Hubbard shell");
 }
@@ -78,6 +80,109 @@ void HubbardU::occupations(const Cplx<R>* psi, const double* weight, int nband, 
     for (int i = 0; i < nm; ++i)
       for (int j = i; j < nm; ++j) b[i * nm + j] = b[j * nm + i] = 0.5 * scale * (b[i * nm + j] + b[j * nm + i]);
   }
+}
+
+void HubbardU::set_symmetry(const Symmetry& sym, const Lattice& lat) {
+  sym_image_.clear();
+  sym_d_.clear();
+  if (sym.nops() <= 1) return;
+  const int nm = nmax();
+  // sample directions for the fit of D: more than 2l + 1 of them, fixed
+  const int npts = 24;
+  double pts[24][3];
+  for (int i = 0; i < npts; ++i) {
+    const double z = -1.0 + 2.0 * (i + 0.5) / npts, phi = 2.399963229728653 * i;  // golden-angle spiral
+    const double rho = std::sqrt(1.0 - z * z);
+    pts[i][0] = rho * std::cos(phi);
+    pts[i][1] = rho * std::sin(phi);
+    pts[i][2] = z;
+  }
+  for (int op = 0; op < sym.nops(); ++op) {
+    const Mat3 r = sym.rotation(lat, op);
+    std::vector<int> image(natoms_);
+    std::vector<double> dall(static_cast<std::size_t>(natoms_) * nm * nm, 0.0);
+    for (int a = 0; a < natoms_; ++a) {
+      image[a] = sym.image(op, a);
+      const int l = l_atom_[a];
+      if (l < 0) continue;
+      const int deg = 2 * l + 1, off = l * l;
+      // least squares for Y_m(R^T x_i) = sum_m' D_m'm Y_m'(x_i): normal equations (A^T A) D = A^T B
+      std::vector<double> ata(deg * deg, 0.0), atb(deg * deg, 0.0);
+      for (int i = 0; i < npts; ++i) {
+        double y[16], yr[16];
+        solid_harmonics(l, pts[i][0], pts[i][1], pts[i][2], y);
+        double xr[3];
+        for (int c = 0; c < 3; ++c) xr[c] = r.m[0][c] * pts[i][0] + r.m[1][c] * pts[i][1] + r.m[2][c] * pts[i][2];
+        solid_harmonics(l, xr[0], xr[1], xr[2], yr);
+        for (int p = 0; p < deg; ++p)
+          for (int q = 0; q < deg; ++q) {
+            ata[p * deg + q] += y[off + p] * y[off + q];
+            atb[p * deg + q] += y[off + p] * yr[off + q];
+          }
+      }
+      // Gauss-Jordan on the small symmetric positive definite system
+      std::vector<double> d(atb);
+      for (int c = 0; c < deg; ++c) {
+        const double piv = ata[c * deg + c];
+        LDFT_REQUIRE(std::fabs(piv) > 1e-10, "DFT+U: rotation matrices of the harmonics could not be fitted");
+        for (int q = 0; q < deg; ++q) {
+          ata[c * deg + q] /= piv;
+          d[c * deg + q] /= piv;
+        }
+        for (int rr = 0; rr < deg; ++rr) {
+          if (rr == c) continue;
+          const double fac = ata[rr * deg + c];
+          for (int q = 0; q < deg; ++q) {
+            ata[rr * deg + q] -= fac * ata[c * deg + q];
+            d[rr * deg + q] -= fac * d[c * deg + q];
+          }
+        }
+      }
+      for (int p = 0; p < deg; ++p)
+        for (int q = 0; q < deg; ++q) dall[(static_cast<std::size_t>(a) * nm + p) * nm + q] = d[p * deg + q];
+    }
+    sym_image_.push_back(std::move(image));
+    sym_d_.push_back(std::move(dall));
+  }
+}
+
+void HubbardU::symmetrize(std::vector<double>& ns) const {
+  if (sym_image_.empty()) return;
+  LDFT_REQUIRE(ns.size() == size(), "Hubbard occupations have the wrong size");
+  const int nm = nmax(), nops = static_cast<int>(sym_image_.size());
+  const std::vector<int>& count = proj_.atom_count();
+  std::vector<double> out(ns.size(), 0.0), tmp(nm * nm);
+  for (int spin = 0; spin < nspin_; ++spin)
+    for (int op = 0; op < nops; ++op)
+      for (int a = 0; a < natoms_; ++a) {
+        const int deg = count[a];
+        if (deg == 0) continue;
+        const int b = sym_image_[op][a];
+        LDFT_REQUIRE(count[b] == deg, "DFT+U: a symmetry operation maps atoms with different shells");
+        const double* n = ns.data() + (static_cast<std::size_t>(spin) * natoms_ + a) * nm * nm;
+        const double* d = sym_d_[op].data() + static_cast<std::size_t>(a) * nm * nm;
+        double* o = out.data() + (static_cast<std::size_t>(spin) * natoms_ + b) * nm * nm;
+        // o += D n D^T / nops
+        for (int p = 0; p < deg; ++p)
+          for (int q = 0; q < deg; ++q) {
+            double t = 0.0;
+            for (int k = 0; k < deg; ++k) t += d[p * nm + k] * n[k * nm + q];
+            tmp[p * nm + q] = t;
+          }
+        for (int p = 0; p < deg; ++p)
+          for (int q = 0; q < deg; ++q) {
+            double t = 0.0;
+            for (int k = 0; k < deg; ++k) t += tmp[p * nm + k] * d[q * nm + k];
+            o[p * nm + q] += t / nops;
+          }
+      }
+  // exactly symmetric again
+  for (std::size_t blk = 0; blk < out.size() / (nm * nm); ++blk) {
+    double* b = out.data() + blk * nm * nm;
+    for (int i = 0; i < nm; ++i)
+      for (int j = i; j < nm; ++j) b[i * nm + j] = b[j * nm + i] = 0.5 * (b[i * nm + j] + b[j * nm + i]);
+  }
+  ns = std::move(out);
 }
 
 std::vector<double> HubbardU::starting_occupations(const std::vector<double>& start_mag) const {
