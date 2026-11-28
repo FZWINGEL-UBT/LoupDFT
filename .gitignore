@@ -1,0 +1,9 @@
+.scratch/
+build/
+__pycache__/
+*.pyc
+*.so
+*.o
+*.d
+.pytest_cache/
+tests/_qe_cache/

@@ -1,0 +1,85 @@
+// Layer 0 (core): element-wise kernels from device lambdas.
+//
+//   parallel_for(dev, n, [=] __device__(i64 i) { y[i] = a * x[i]; });
+//   auto s = reduce_sum<2>(dev, n, [=] __device__(i64 i, double* acc) { acc[0] += x[i]; acc[1] += y[i]; });
+//
+// Reductions are summed in double precision over a fixed block decomposition, so a result
+// is reproducible bit for bit for a given n.
+#pragma once
+#include <cuda_runtime.h>
+
+#include <array>
+
+#include "core/device.hpp"
+#include "core/error.hpp"
+#include "core/types.hpp"
+
+namespace ldft {
+namespace detail {
+
+template <class F>
+__global__ void pf_kernel(i64 n, F f) {
+  i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) f(i);
+}
+
+template <int K, class F>
+__global__ void reduce_kernel(i64 n, F f, double* out) {
+  extern __shared__ double sh[];
+  double acc[K];
+  for (int k = 0; k < K; ++k) acc[k] = 0.0;
+  const i64 total = static_cast<i64>(gridDim.x) * blockDim.x;
+  for (i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += total) f(i, acc);
+  const int bd = blockDim.x, t = threadIdx.x;
+  for (int k = 0; k < K; ++k) sh[k * bd + t] = acc[k];
+  __syncthreads();
+  for (int s = bd / 2; s > 0; s >>= 1) {
+    if (t < s)
+      for (int k = 0; k < K; ++k) sh[k * bd + t] += sh[k * bd + t + s];
+    __syncthreads();
+  }
+  if (t == 0)
+    for (int k = 0; k < K; ++k) out[blockIdx.x * K + k] = sh[k * bd];
+}
+
+}  // namespace detail
+
+template <class F>
+void parallel_for(const Device& dev, i64 n, F f) {
+  if (n <= 0) return;
+  const int bs = 256;
+  const i64 nb = (n + bs - 1) / bs;
+  LDFT_REQUIRE(nb < (i64(1) << 31), "parallel_for range too large");
+  detail::pf_kernel<F><<<static_cast<unsigned>(nb), bs, 0, dev.stream()>>>(n, f);
+  LDFT_CUDA(cudaGetLastError());
+}
+
+// Sum of K accumulators over i in [0, n). Synchronises the stream.
+template <int K, class F>
+std::array<double, K> reduce_sum(const Device& dev, i64 n, F f) {
+  static_assert(K >= 1 && K <= Device::kReduceMaxK, "too many reduction components");
+  std::array<double, K> res{};
+  if (n <= 0) return res;
+  const int bs = 128;  // power of two for the tree reduction
+  i64 nb = (n + bs - 1) / bs;
+  if (nb > Device::kReduceBlocks) nb = Device::kReduceBlocks;
+  double* out = dev.reduce_buf();
+  detail::reduce_kernel<K, F><<<static_cast<unsigned>(nb), bs, K * bs * sizeof(double), dev.stream()>>>(n, f, out);
+  LDFT_CUDA(cudaGetLastError());
+  double host[Device::kReduceBlocks * Device::kReduceMaxK];
+  dev.download(host, out, static_cast<std::size_t>(nb) * K * sizeof(double));
+  for (int k = 0; k < K; ++k) {
+    // pairwise-free but ordered: blocks are summed in index order with compensation
+    double s = 0.0, c = 0.0;
+    for (i64 b = 0; b < nb; ++b) {
+      double y = host[b * K + k] - c;
+      double t = s + y;
+      c = (t - s) - y;
+      s = t;
+    }
+    res[k] = s;
+  }
+  return res;
+}
+
+}  // namespace ldft
