@@ -22,11 +22,9 @@ struct EigenOptions {
   // kinetic form does not know (seventh external review, 28 Nov 2026: a quarter fewer H applications on
   // LiF, 13% on Si64). Only the search direction changes; the residual and the stopping tests do not.
   double precond_eta = 0.0;
-  // The regulariser follows the band: eta_band = min(precond_eta, precond_ekin * <T>_band) (not below
-  // 0.02 Ha); 0: precond_eta for every band. Teter, Payne and Allan's form damps a residual above the
-  // band's own kinetic energy, which is what nearly free electrons want: a fixed 0.3 Ha is three times the
-  // kinetic energy of a band of lithium and leaves its residuals almost unpreconditioned.
-  double precond_ekin = 0.0;
+  // (Tried for perfect-crystal Li54, which the diagonal costs a step, and dropped: a regulariser following
+  // the band's kinetic energy, min(eta, c <T>), made single starts take 26 and 28 steps; the kinetic form
+  // for bands below a kinetic energy of 0.2 Ha changed nothing (its pseudopotential keeps the 1s shell). 28 Nov 2026.)
   // The search block of an iteration (the LOBPCG solvers, with weights): false: a preconditioned residual
   // and a conjugate direction for every band. true: only for the bands that still have something to gain,
   // those whose weighted residual is above a fifth of the target and the first two above the occupied

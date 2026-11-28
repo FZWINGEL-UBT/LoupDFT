@@ -391,7 +391,7 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
   double* d_norm = ar.alloc<double>(nvec);
   double* d_ekin = ar.alloc_zero<double>(nvec);
   // search directions from the Hamiltonian's diagonal (not with an overlap: its diagonal would enter)
-  const double eta = opt.precond_eta, gam = opt.precond_ekin;
+  const double eta = opt.precond_eta;
   const double* av = eta > 0.0 && !ham_.has_overlap() && ham_.veff() ? ham_.field_means() : nullptr;
   const int mmax = 3 * nb;
   C* hs = ar.alloc<C>(static_cast<i64>(nks) * mmax * mmax);
@@ -472,7 +472,7 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
 
     // W: preconditioned residuals, columns normalised: Teter, Payne and Allan's function of the kinetic
     // energy, or the Hamiltonian's diagonal (EigenOptions::precond_eta)
-    if (!av || gam > 0.0) reduce_rows(dev_, nvec, npw, [=] __device__(i64 v, i64 g) {
+    if (!av) reduce_rows(dev_, nvec, npw, [=] __device__(i64 v, i64 g) {
       const int ik = static_cast<int>((v / nb) % nk);
       const double t = kin[static_cast<i64>(ik) * npw + g];
       const double re = x[v * npw + g].re, im = x[v * npw + g].im;
@@ -500,8 +500,7 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
           const i64 spin = ks / nk;
           const double t = kin[static_cast<i64>(ik) * npw + g];
           const double d = t * (1.0 + av[2 * spin + 1]) + av[2 * spin] - eps[v];
-          const double e = gam > 0.0 ? fmin(eta, fmax(gam * d_ekin[v], 0.02)) : eta;
-          pre = t < 1e29 ? 1.0 / (e + 0.5 * (d + hypot(d, e))) : 0.0;
+          pre = t < 1e29 ? 1.0 / (eta + 0.5 * (d + hypot(d, eta))) : 0.0;
         }
         const double nrm = d_norm[v] > 0.0 ? 1.0 / sqrt(d_norm[v]) : 0.0;
         wp[i] = w[v * npw + g] * static_cast<R>(pre * nrm);
