@@ -47,12 +47,22 @@ class Fft3d {
 
   void inverse(c64* data, int batch);
   void forward(c64* data, int batch);
+  // Real fields. forward_real: r[batch][n1][n2][n3] to the half spectra g[batch][n1][n2][n3/2 + 1]
+  // (unnormalised; a coefficient with m3 < 0 is the conjugate of the one kept at -m). inverse_real: back
+  // from half spectra that are Hermitian where they hold both members of a pair (m3 = 0, and the Nyquist
+  // plane of an even n3); it overwrites its input. Half the work and memory traffic of the complex
+  // transforms of a real field.
+  i64 half_size() const { return static_cast<i64>(n_[0]) * n_[1] * (n_[2] / 2 + 1); }
+  void forward_real(const double* r, c64* g, int batch);
+  void inverse_real(c64* g, double* r, int batch);
   void inverse(c32* data, int batch);
   void forward(c32* data, int batch);
 
  private:
   int plan(int batch, bool single);
   int slab_plan(int batch, bool single, bool x_axis);
+  int real_plan(int batch, bool forward);
+  std::map<std::pair<int, bool>, int> real_plans_;
   std::map<std::tuple<int, bool, bool>, int> slab_plans_;
   std::vector<void*> extra_work_;
   Device& dev_;

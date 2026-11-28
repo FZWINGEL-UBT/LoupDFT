@@ -28,6 +28,7 @@ Fft3d::Fft3d(Device& dev, int n1, int n2, int n3, int max_batch) : dev_(dev), n_
 Fft3d::~Fft3d() {
   for (auto& kv : plans_) cufftDestroy(kv.second);
   for (auto& kv : slab_plans_) cufftDestroy(kv.second);
+  for (auto& kv : real_plans_) cufftDestroy(kv.second);
   for (void* p : extra_work_) cudaFree(p);
 }
 
@@ -105,6 +106,36 @@ int Fft3d::plan(int batch, bool single) {
   LDFT_LIB("cuFFT", cufftSetStream(h, dev_.stream()));
   plans_[key] = h;
   return h;
+}
+
+int Fft3d::real_plan(int batch, bool forward) {
+  const auto key = std::make_pair(batch, forward);
+  const auto it = real_plans_.find(key);
+  if (it != real_plans_.end()) return it->second;
+  cufftHandle h;
+  LDFT_LIB("cuFFT", cufftCreate(&h));
+  LDFT_LIB("cuFFT", cufftSetAutoAllocation(h, 0));
+  std::size_t work = 0;
+  int n[3] = {n_[0], n_[1], n_[2]};
+  LDFT_LIB("cuFFT", cufftMakePlanMany(h, 3, n, nullptr, 1, 0, nullptr, 1, 0, forward ? CUFFT_D2Z : CUFFT_Z2D, batch,
+                                      &work));
+  void* area = work_;
+  if (work > work_bytes_) {
+    LDFT_CUDA(cudaMalloc(&area, work));
+    extra_work_.push_back(area);
+  }
+  LDFT_LIB("cuFFT", cufftSetWorkArea(h, area));
+  LDFT_LIB("cuFFT", cufftSetStream(h, dev_.stream()));
+  real_plans_[key] = h;
+  return h;
+}
+
+void Fft3d::forward_real(const double* r, c64* g, int batch) {
+  LDFT_LIB("cuFFT", cufftExecD2Z(real_plan(batch, true), const_cast<double*>(r), reinterpret_cast<cufftDoubleComplex*>(g)));
+}
+
+void Fft3d::inverse_real(c64* g, double* r, int batch) {
+  LDFT_LIB("cuFFT", cufftExecZ2D(real_plan(batch, false), reinterpret_cast<cufftDoubleComplex*>(g), r));
 }
 
 void Fft3d::inverse(c64* d, int batch) {

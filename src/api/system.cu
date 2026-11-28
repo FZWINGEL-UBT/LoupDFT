@@ -21,7 +21,7 @@ bool build_time_key(const std::string& key) {
                                       "chefsi_degree", "symmetry_all_translations", "gemm_emulation",
                                       "gemm_mantissa_bits", "gemm_emulation_work", "xc", "eigensolver", "precision",
                                       "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid",
-                                      "fft_prune", "fft_fused", "sym_orbits"};
+                                      "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft"};
   for (const char* n : names)
     if (key == n) return true;
   return key.rfind("hubbard_u:", 0) == 0 || key.rfind("hubbard_shell:", 0) == 0;
@@ -107,6 +107,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "symmetry_all_translations") symmetry_all_translations = v != 0;
   else if (key == "gemm_emulation") params.gemm_emulation = v;
   else if (key == "sym_orbits") params.sym_orbits = v;
+  else if (key == "rho_real_fft") params.rho_real_fft = v;
   else if (key == "gemm_mantissa_bits") params.gemm_mantissa_bits = v;
   else if (key == "profile") {
     params.profile = v;
@@ -309,7 +310,7 @@ void System::commit() {
   const int batch = fft_batch_for(*this);
   fft = std::make_unique<Fft3d>(*dev, basis->fft_dims()[0], basis->fft_dims()[1], basis->fft_dims()[2],
                                 std::max(batch, 3));
-  grid = std::make_unique<RhoGrid>(*dev, *basis, *fft);
+  grid = std::make_unique<RhoGrid>(*dev, *basis, *fft, params.rho_real_fft != 0);
   ions = std::make_unique<IonicFields>(*dev, *grid, *tables);
   ions->update(*atoms);
   potential = std::make_unique<EffectivePotential>(*dev, *grid, *ions, xc_id, params.nspin);
@@ -377,7 +378,7 @@ void System::commit() {
       basis_w->upload(*dev);
       const auto d = basis_w->fft_dims();
       fft_w = std::make_unique<Fft3d>(*dev, d[0], d[1], d[2], std::max(batch, 3));
-      grid_w = std::make_unique<RhoGrid>(*dev, *basis_w, *fft_w);
+      grid_w = std::make_unique<RhoGrid>(*dev, *basis_w, *fft_w, params.rho_real_fft != 0);
       wfft_w = std::make_unique<WaveFft>(*dev, *basis_w, *fft_w, batch, wfft->buffer());
       wfft_w->set_pruning(params.fft_prune != 0);
       wfft_w->set_fused(params.fft_fused);
@@ -693,6 +694,7 @@ i64 System::get_i(const std::string& key) const {
   if (key == "repeated_steps") return last_scf.repeated_steps;
   if (key == "start_guess") return last_scf.start_guess;
   if (key == "sym_orbits") return symmetrizer->norbits();
+  if (key == "rho_real_fft") return grid->real_fft() ? 1 : 0;
   if (key == "npw_pad") return basis->npw_pad();
   if (key == "npw_max") return basis->npw_max();
   if (key == "ng") return basis->ng();
