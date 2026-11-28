@@ -267,3 +267,55 @@ def test_a_missing_shell_is_refused():
     st = bcc_fe()
     with pytest.raises(RuntimeError, match="no atomic wavefunction"):
         System(ecut=10.0, xc="lda_pz", nspin=2, **{"hubbard_u:0": U, "hubbard_shell:0": "5F"}, **st)
+
+
+GAMMA_CASES = {
+    # name: structure, bands, cutoff, functional, nspin, U parameters, smearing width
+    "lif_r2scan": (lambda: util.lif(displace=0.03), 10, 18.0, "r2scan", 1, {"hubbard_u:1": 0.2, "hubbard_shell:1": "2P"}, 0.0),
+    "lif_pbe_double": (lambda: util.lif(displace=0.03), 10, 18.0, "pbe", 1, {"hubbard_u:1": 0.2, "hubbard_shell:1": "2P"}, 0.0),
+    "fe2_spin": (fe2, 24, 20.0, "lda_pz", 2, HUB, 0.05),
+}
+
+
+@pytest.mark.parametrize("name", sorted(GAMMA_CASES))
+def test_dft_u_with_real_wavefunctions_equals_the_complex_calculation(name):
+    # At Gamma the Hubbard projectors (real pseudo-atomic orbitals) and the real symmetric occupation
+    # matrices keep real wavefunctions real: the shells live on the half sphere with the solvers.
+    make, nb, ecut, xc, nspin, hub, width = GAMMA_CASES[name]
+    st = make()
+    scf = dict(TIGHT)
+    if width > 0.0:
+        scf.update(smearing_width=width, mix_alpha=0.5)
+    if nspin == 2:
+        scf["start_mag:0"] = 0.5
+    build = dict(ecut=ecut, xc=xc, nbands=nb, nspin=nspin, **hub)
+    if width > 0.0:
+        build["smearing"] = "gaussian"
+    if name.endswith("double"):
+        build["precision"] = "double"
+    out = {}
+    for real in (1, 0):
+        with System(real_gamma=real, **build, **st) as s:
+            assert s.get_i("real_gamma") == real
+            r = s.scf(**scf)
+            assert r["converged"], (real, r["iterations"], r["rho_err"], r["hubbard_err"])
+            r["ns"] = s.hubbard_occupations()
+            r.update(s.forces_and_stress())
+            # the operators on full-sphere complex wavefunctions keep working (their own Hubbard object)
+            rng = np.random.default_rng(3)
+            x = rng.standard_normal((nspin, 6, s.npw_pad)) + 1j * rng.standard_normal((nspin, 6, s.npw_pad))
+            x[:, :, s.npw(0):] = 0.0
+            w = rng.uniform(0.0, 1.0, (nspin, 6))
+            inp = np.concatenate([w.ravel().view(np.uint8), x.ravel().view(np.uint8)])
+            r["op_ns"] = s.op("hubbard_ns", inp, np.float64, r["ns"].shape)
+            out[real] = r
+    a, b = out[1], out[0]
+    assert abs(a["e_hubbard"]) > 1e-3
+    assert abs(a["energy"] - b["energy"]) < 2e-9 and abs(a["e_hubbard"] - b["e_hubbard"]) < 2e-9
+    assert np.abs(a["ns"] - b["ns"]).max() < 1e-7
+    assert np.abs(a["forces"] - b["forces"]).max() < 2e-7
+    assert np.abs(a["stress"] - b["stress"]).max() < 2e-8
+    assert np.abs(a["forces_hubbard"] - b["forces_hubbard"]).max() < 2e-7
+    assert np.abs(a["op_ns"] - b["op_ns"]).max() < 1e-12
+    if nspin == 2:
+        assert abs(a["magnetization"] - b["magnetization"]) < 1e-6

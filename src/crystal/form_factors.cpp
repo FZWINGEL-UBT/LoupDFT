@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <list>
 #include <map>
+#include <mutex>
 
 #include "core/error.hpp"
 #include "numerics/simpson.hpp"
@@ -59,6 +62,103 @@ double FormFactors::qaug_at(const Species& sp, int iq, double q) {
   std::vector<double> aux(n);
   for (int i = 0; i < n; ++i) aux[i] = f.q[i] * sph_bessel(f.L, q * sp.r[i]);
   return simpson(n, aux.data(), sp.rab.data());
+}
+
+namespace {
+
+bool same(const std::vector<double>& a, const std::vector<double>& b) {
+  return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0);
+}
+
+// Everything the tables are made from (see the constructor and the *_at functions).
+bool same_radial_data(const Species& a, const Species& b) {
+  if (std::memcmp(&a.zval, &b.zval, sizeof(double)) != 0 || a.nlcc != b.nlcc || a.betas.size() != b.betas.size() ||
+      a.wfcs.size() != b.wfcs.size() || a.qfunc.size() != b.qfunc.size() || !same(a.r, b.r) || !same(a.rab, b.rab) ||
+      !same(a.vloc, b.vloc) || !same(a.rho_atom, b.rho_atom) || !same(a.rho_core, b.rho_core))
+    return false;
+  for (std::size_t i = 0; i < a.betas.size(); ++i)
+    if (a.betas[i].l != b.betas[i].l || a.betas[i].cutoff_index != b.betas[i].cutoff_index ||
+        !same(a.betas[i].rbeta, b.betas[i].rbeta))
+      return false;
+  for (std::size_t i = 0; i < a.wfcs.size(); ++i)
+    if (a.wfcs[i].l != b.wfcs[i].l || !same(a.wfcs[i].rchi, b.wfcs[i].rchi)) return false;
+  for (std::size_t i = 0; i < a.qfunc.size(); ++i)
+    if (a.qfunc[i].L != b.qfunc[i].L || !same(a.qfunc[i].q, b.qfunc[i].q)) return false;
+  return true;
+}
+
+RadialTable leading(const RadialTable& t, int n) {
+  return RadialTable(t.dq(), std::vector<double>(t.values().begin(), t.values().begin() + n), t.parity());
+}
+
+FormFactors leading(const FormFactors& t, int n_rho, int n_wfc) {
+  FormFactors f;
+  f.vloc_g0 = t.vloc_g0;
+  f.vloc_sr = leading(t.vloc_sr, n_rho);
+  f.rho_core = leading(t.rho_core, n_rho);
+  f.rho_atom = leading(t.rho_atom, n_rho);
+  for (const RadialTable& x : t.beta) f.beta.push_back(leading(x, n_wfc));
+  for (const RadialTable& x : t.wfc) f.wfc.push_back(leading(x, n_wfc));
+  for (const RadialTable& x : t.qaug) f.qaug.push_back(leading(x, n_rho));
+  return f;
+}
+
+std::size_t kept_bytes(const Species& s, const FormFactors& t) {
+  std::size_t n = s.r.size() + s.rab.size() + s.vloc.size() + s.rho_atom.size() + s.rho_core.size() + s.dij.size() +
+                  s.qqq.size();
+  for (const auto& b : s.betas) n += b.rbeta.size();
+  for (const auto& w : s.wfcs) n += w.rchi.size();
+  for (const auto& q : s.qfunc) n += q.q.size();
+  n += t.rho_atom.size() + t.vloc_sr.size() + t.rho_core.size();
+  for (const RadialTable& x : t.beta) n += x.size();
+  for (const RadialTable& x : t.wfc) n += x.size();
+  for (const RadialTable& x : t.qaug) n += x.size();
+  return n * sizeof(double);
+}
+
+struct KeptTables {
+  Species species;
+  FormFactors tables;
+  int n_rho, n_wfc;
+  double dq;
+  std::size_t bytes;
+};
+
+}  // namespace
+
+FormFactors FormFactors::cached(const Species& sp, double qmax_rho, double qmax_wfc, double dq) {
+  LDFT_REQUIRE(dq > 0.0 && qmax_rho > 0.0 && qmax_wfc > 0.0, "bad form-factor table range");
+  const int n_rho = static_cast<int>(std::ceil(qmax_rho / dq)) + 8;  // as the constructor sizes them
+  const int n_wfc = static_cast<int>(std::ceil(qmax_wfc / dq)) + 8;
+  static std::mutex guard;
+  static std::list<KeptTables> kept;
+  static std::size_t total = 0;
+  const auto serves = [&](const KeptTables& k) {
+    return k.dq == dq && k.n_rho >= n_rho && k.n_wfc >= n_wfc && same_radial_data(sp, k.species);
+  };
+  {
+    const std::lock_guard<std::mutex> lock(guard);
+    const auto it = std::find_if(kept.begin(), kept.end(), serves);
+    if (it != kept.end()) {
+      kept.splice(kept.begin(), kept, it);  // most recently used first
+      return it->n_rho == n_rho && it->n_wfc == n_wfc ? it->tables : leading(it->tables, n_rho, n_wfc);
+    }
+  }
+  FormFactors f(sp, qmax_rho, qmax_wfc, dq);  // outside the lock: two threads may both build a new species
+  const std::size_t bytes = kept_bytes(sp, f);
+  constexpr std::size_t max_bytes = std::size_t(32) << 20, max_entries = 16;
+  if (bytes <= max_bytes) {
+    const std::lock_guard<std::mutex> lock(guard);
+    if (std::none_of(kept.begin(), kept.end(), serves)) {
+      while (!kept.empty() && (total + bytes > max_bytes || kept.size() >= max_entries)) {
+        total -= kept.back().bytes;
+        kept.pop_back();
+      }
+      kept.push_front({sp, f, n_rho, n_wfc, dq, bytes});
+      total += bytes;
+    }
+  }
+  return f;
 }
 
 FormFactors::FormFactors(const Species& sp, double qmax_rho, double qmax_wfc, double dq) {

@@ -49,6 +49,7 @@ struct SystemParams {
                                       // 3 per product from the device's measured crossover on
   int gemm_mantissa_bits = 0;         // 0: dynamic (mode 3: 46 bits)
   int rho_real_fft = 1;               // real-to-complex transforms of the density grid's fields (0: complex)
+  int table_cache = 1;                // radial tables of known species from the process's cache (0: built anew)
   int sym_orbits = 1;                 // density symmetrisation by orbits of the sphere (0: the group sum)
   double gemm_emulation_work = 0.0;   // mode 3: emulate products of at least this many real
                                       // multiplications; 0: measured on the device
@@ -140,6 +141,11 @@ class System {
   std::unique_ptr<WaveFft> wfft;
   std::unique_ptr<NonlocalProjectors> nonlocal;
   std::unique_ptr<HubbardU> hubbard;
+  // Real wavefunctions: `hubbard` lives on the half sphere with the solvers; the test operators on
+  // full-sphere complex wavefunctions get a second object when they are first used (ensure_full).
+  std::unique_ptr<HubbardU> hubbard_full;
+  std::vector<int> hubbard_shell_index;  // per species: the pseudo-atomic wavefunction of the shell, -1 none
+  std::vector<double> hubbard_u_species;
   bool ultrasoft = false;                       // a species with augmentation charges
   std::unique_ptr<Augmentation> augmentation;
   std::unique_ptr<Hamiltonian> ham;

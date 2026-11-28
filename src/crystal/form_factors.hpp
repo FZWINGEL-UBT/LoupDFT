@@ -23,6 +23,15 @@ class FormFactors {
   FormFactors() = default;
   // qmax_rho: largest |G| of the density sphere; qmax_wfc: largest |k+G| of the wavefunction spheres.
   FormFactors(const Species& sp, double qmax_rho, double qmax_wfc, double dq = 0.01);
+  // The same tables, taken from those an earlier system of this process built for the same radial data
+  // when there are any: the tables do not depend on the cell, so a new system of known species (another
+  // geometry or cell, a displaced copy) need not integrate them again (seventh external review, 28 Nov
+  // 2026: the constructor of LiF8 34 -> 13 ms, of an ultrasoft Au cell 47 -> 13 ms). A table built to a
+  // larger q serves a smaller one by its leading nodes, which are the same numbers. The key is the
+  // radial data itself (mesh, weights, potentials, densities, projectors, orbitals, augmentation
+  // functions, compared bit for bit), not the file's name. At most 16 species and 32 MiB are kept, the
+  // least recently used ones dropped; safe to call from several threads.
+  static FormFactors cached(const Species& sp, double qmax_rho, double qmax_wfc, double dq = 0.01);
 
   RadialTable vloc_sr, rho_core, rho_atom;
   std::vector<RadialTable> beta;

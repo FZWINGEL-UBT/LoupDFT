@@ -21,7 +21,7 @@ bool build_time_key(const std::string& key) {
                                       "chefsi_degree", "symmetry_all_translations", "gemm_emulation",
                                       "gemm_mantissa_bits", "gemm_emulation_work", "xc", "eigensolver", "precision",
                                       "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid",
-                                      "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft"};
+                                      "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache"};
   for (const char* n : names)
     if (key == n) return true;
   return key.rfind("hubbard_u:", 0) == 0 || key.rfind("hubbard_shell:", 0) == 0;
@@ -111,6 +111,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "symmetry_all_translations") symmetry_all_translations = v != 0;
   else if (key == "gemm_emulation") params.gemm_emulation = v;
   else if (key == "sym_orbits") params.sym_orbits = v;
+  else if (key == "table_cache") params.table_cache = v;
   else if (key == "rho_real_fft") params.rho_real_fft = v;
   else if (key == "gemm_mantissa_bits") params.gemm_mantissa_bits = v;
   else if (key == "profile") {
@@ -158,8 +159,18 @@ std::size_t System::estimate_arena_bytes() const {
   const double batch = std::max(3, fft_batch_for(*this));
   double nproj = 0.0;
   for (int a = 0; a < natoms(); ++a) nproj += species[atom_species[a]].nproj();
+  // Hubbard shells with real wavefunctions: the projector tables of the half sphere (both precisions and
+  // their derivative scratch), and those of the full sphere for the test operators
+  int nhub = 0;
+  if (gamma_real)
+    for (int s : atom_species) {
+      if (s >= static_cast<int>(hubbard_u.size()) || hubbard_u[s] == 0.0) continue;
+      int bound = 0;
+      for (const auto& w : species[s].wfcs) bound = std::max(bound, 2 * w.l + 1);
+      nhub += bound;
+    }
   const double psi = nks * nb * npw * 16.0;
-  double bytes = 0.0;
+  double bytes = static_cast<double>(nhub) * nk * (40.0 * npw + 16.0 * npw_full);
   bytes += nk * npw * 36.0 + ng * 36.0;                       // basis
   bytes += 2.0 * batch * n * 16.0 + 3.0 * n * 16.0;           // FFT work area, wavefunction boxes, grid boxes
   bytes += 3.0 * ng * 16.0 + n * 8.0;                         // ionic fields
@@ -254,10 +265,10 @@ void System::commit() {
   {
     const bool at_gamma = kfrac.size() == 1 && kfrac[0][0] == 0.0 && kfrac[0][1] == 0.0 && kfrac[0][2] == 0.0;
     const bool can =
-        at_gamma && params.eigensolver == "lobpcg" && !with_u && params.tau_gradient_form == 0 && !ultrasoft;
+        at_gamma && params.eigensolver == "lobpcg" && params.tau_gradient_form == 0 && !ultrasoft;
     LDFT_REQUIRE(params.real_gamma != 1 || can,
-                 "real_gamma = 1 needs the single k-point Gamma, the lobpcg eigensolver, no Hubbard U and "
-                 "tau_gradient_form = 0");
+                 "real_gamma = 1 needs the single k-point Gamma, the lobpcg eigensolver, norm-conserving data "
+                 "sets and tau_gradient_form = 0");
     gamma_real = can && params.real_gamma != 0;
     if (gamma_real)
       basis_g = std::make_unique<PwBasis>(lat, params.ecut, kfrac, kweight, basis->fft_dims(),
@@ -300,7 +311,8 @@ void System::commit() {
   const double qmax_rho = std::sqrt(2.0 * basis->ecut_rho()) * 1.1;
   const double qmax_wfc = std::sqrt(2.0 * params.ecut) * 1.1;
   ff.clear();
-  for (const Species& sp : species) ff.emplace_back(sp, qmax_rho, qmax_wfc);
+  for (const Species& sp : species)
+    ff.push_back(params.table_cache != 0 ? FormFactors::cached(sp, qmax_rho, qmax_wfc) : FormFactors(sp, qmax_rho, qmax_wfc));
 
   static const std::map<std::string, int> xc_names = {
       {"lda_pz", kXcLdaPz}, {"pz", kXcLdaPz},       {"lda_pw", kXcLdaPw},   {"pw", kXcLdaPw}, {"pbe", kXcPbe},
@@ -359,9 +371,16 @@ void System::commit() {
                                       << hubbard_shell[s] << "'");
       u[s] = hubbard_u[s];
     }
-    hubbard = std::make_unique<HubbardU>(*dev, *basis, *tables, species, *atoms, shell, u, params.nspin, mixed);
+    // The Hubbard projectors are pseudo-atomic orbitals, real functions, and the occupation and coupling
+    // matrices are real and symmetric: the operator keeps real wavefunctions real, so with them it lives
+    // on the half sphere like the pseudopotential's projectors (seventh external review, 28 Nov 2026: a
+    // system with U used to fall back to complex wavefunctions; LiF8 and Fe2 with r2SCAN+U 39% faster).
+    hubbard = std::make_unique<HubbardU>(*dev, gamma_real ? *basis_g : *basis, *tables, species, *atoms, shell, u,
+                                         params.nspin, mixed);
     hubbard->set_symmetry(symmetry, lat);
-    ham->set_hubbard(&hubbard->projectors());
+    scf_ham().set_hubbard(&hubbard->projectors());
+    hubbard_shell_index = shell;
+    hubbard_u_species = u;
   }
   if (!gamma_real) {
     density = std::make_unique<DensityBuilder>(*dev, *wfft, params.nspin);
@@ -533,6 +552,13 @@ void System::ensure_full() {
   nonlocal = std::make_unique<NonlocalProjectors>(*dev, *basis, *tables, species, *atoms, false);
   ham = std::make_unique<Hamiltonian>(*dev, *wfft, *nonlocal, params.nspin);
   density = std::make_unique<DensityBuilder>(*dev, *wfft, params.nspin);
+  if (hubbard) {
+    hubbard_full = std::make_unique<HubbardU>(*dev, *basis, *tables, species, *atoms, hubbard_shell_index,
+                                              hubbard_u_species, params.nspin, false);
+    hubbard_full->set_symmetry(symmetry, lat);
+    if (!last_scf.hubbard_ns.empty()) hubbard_full->set_potential(last_scf.hubbard_ns);
+    ham->set_hubbard(&hubbard_full->projectors());
+  }
 }
 
 c64* System::expand_gamma(const c64* half, int nband) {
@@ -673,6 +699,10 @@ void System::set_positions(const std::vector<Vec3>& frac) {
     hubbard->projectors().update(*atoms);
     hubbard->set_symmetry(symmetry, lat);
   }
+  if (hubbard_full) {
+    hubbard_full->projectors().update(*atoms);
+    hubbard_full->set_symmetry(symmetry, lat);
+  }
   scf_driver->after_move(params.scf.restart_history);
   davidson->hamiltonian_changed();
   if (solver32) solver32->hamiltonian_changed();
@@ -683,6 +713,7 @@ void System::scf() {
   LDFT_REQUIRE(committed(), "system not committed");
   params.scf.smearing = smearing_from_name(params.smearing);
   last_scf = scf_driver->run(params.scf);
+  if (hubbard_full && !last_scf.hubbard_ns.empty()) hubbard_full->set_potential(last_scf.hubbard_ns);
 }
 
 i64 System::get_i(const std::string& key) const {

@@ -56,8 +56,9 @@ void HubbardU::occupations(const Cplx<R>* psi, const double* weight, int nband, 
   const Cplx<R>* table = proj_.table<R>();
   LDFT_REQUIRE(table != nullptr, "Hubbard projectors were not built in this precision");
   for (int s = 0; s < nspin_; ++s)
-    gemm_batched(dev_, 'C', 'N', nproj, nband, npw, Cplx<R>{1, 0}, table, npw, proj_.table_stride(), psi + s * nk * sx,
-                 npw, sx, Cplx<R>{0, 0}, p + s * nk * sp, nproj, sp, nk);
+    // (real wavefunctions on the half sphere: the real product with the weights of wave_gemm)
+    wave_gemm(dev_, basis_.gamma_half(), 'C', 'N', nproj, nband, npw, Cplx<R>{1, 0}, table, npw, proj_.table_stride(),
+              psi + s * nk * sx, npw, sx, Cplx<R>{0, 0}, p + s * nk * sp, nproj, sp, nk);
   const i64 rows = static_cast<i64>(size());
   double* d_ns = dev_.arena().alloc<double>(rows);
   const i32* a_off = proj_.d_atom_offset();

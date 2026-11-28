@@ -134,3 +134,30 @@ def test_radial_tables_interpolate_to_the_direct_quadrature():
                 fd = np.array([(f(x + h) - f(x - h)) / (2 * h) for x in qd])
                 assert np.abs(der[q > 2 * h] - fd).max() < 2e-7 * scale, (isp, kind, ib)
             assert abs(s.get_d(f"vloc_g0:{isp}") - rb.vloc_g0(u)) < 1e-12
+
+
+def test_radial_tables_from_the_cache_are_those_built_anew():
+    # A system of known species takes its radial tables from the process's cache: the tables of a larger
+    # cutoff serve a smaller one by their leading nodes. They are the numbers a fresh build gives, bit for
+    # bit, and so is a calculation with them.
+    st = util.lif(displace=0.02)
+    kpts = np.array([[0.11, -0.23, 0.31]])
+    weights = np.array([1.0])
+    rng = np.random.default_rng(23)
+    tables, energy = {}, {}
+    for label, ecut, cache in (("large", 20.0, 1), ("cached", 12.0, 1), ("again", 12.0, 1), ("fresh", 12.0, 0)):
+        with System(ecut=ecut, kpts=kpts, weights=weights, nbands=8, table_cache=cache, **st) as s:
+            q_rho = np.concatenate([[0.0, 0.004], np.linspace(0.0, np.sqrt(8 * 12.0), 400)])
+            q_wfc = np.concatenate([[0.0, 0.004], np.linspace(0.0, np.sqrt(2 * 12.0), 400)])
+            out = []
+            for isp in range(2):
+                for kind, q in (("vloc_sr", q_rho), ("rho_atom", q_rho), ("rho_core", q_rho), ("beta", q_wfc)):
+                    out.append(np.concatenate(hooks.table_eval(s, isp, kind, q, 0)))
+            tables[label] = np.concatenate(out)
+            if ecut == 12.0:
+                r = s.scf(scf_etol=1e-10, scf_rtol=1e-8)
+                assert r["converged"]
+                energy[label] = r["energy"]
+    assert np.array_equal(tables["cached"], tables["fresh"]) and np.array_equal(tables["again"], tables["fresh"])
+    assert energy["cached"] == energy["fresh"] == energy["again"]
+    assert not np.array_equal(tables["large"][:10], np.zeros(10))

@@ -13,6 +13,8 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
   // the operators below act on full-sphere complex wavefunctions; a system of real wavefunctions builds
   // its full-sphere Hamiltonian for them now (the eigensolver and *_gamma entries use the half sphere)
   if (gamma_real) ensure_full();
+  // (and the Hubbard object of the full sphere: the name hubbard below)
+  HubbardU* const hubbard = gamma_real ? hubbard_full.get() : this->hubbard.get();
   Device& d = *dev;
   ArenaScope scope(d.arena());
   Arena& ar = d.arena();
