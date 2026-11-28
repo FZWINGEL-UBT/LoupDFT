@@ -33,6 +33,11 @@ ScfDriver::ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePot
   rho_out_ = ar.alloc_zero<double>(nspin_ * n);
   veff_ = ar.alloc_zero<double>(nspin_ * n);
   d_weight_ = ar.alloc_zero<double>(static_cast<i64>(ham.nks()) * davidson.nband());
+  if (potential.xc().needs_tau()) {
+    tau_in_ = ar.alloc_zero<double>(nspin_ * n);
+    tau_out_ = ar.alloc_zero<double>(nspin_ * n);
+    vtau_ = ar.alloc_zero<double>(nspin_ * n);
+  }
 }
 
 void ScfDriver::starting_density(const ScfOptions& opt) {
@@ -101,6 +106,10 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   c64* x_out = ar.alloc<c64>(static_cast<i64>(nspin) * ng);
   double* tmp = ar.alloc<double>(2 * n);
   double *rho_in = rho_in_, *rho_out = rho_out_, *veff = veff_;
+  const bool mgga = tau_out_ != nullptr;
+  double *tau_in = tau_in_, *tau_out = tau_out_, *vtau = vtau_;
+  c64* x_tau = mgga ? ar.alloc<c64>(static_cast<i64>(nspin) * ng) : nullptr;
+  bool have_tau = false;  // tau_in holds the kinetic energy density of wavefunctions
 
   // (charge, magnetisation) on the sphere from spin densities on the grid, and back
   auto to_components = [&](const double* rho, c64* x) {
@@ -137,8 +146,8 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   const i64 napply0 = ham_.napply();
 
   for (int it = 1; it <= opt.max_iter; ++it) {
-    potential_.compute(rho_in, veff);
-    ham_.set_potential(veff);
+    potential_.compute(rho_in, veff, have_tau ? tau_in : nullptr, vtau);
+    ham_.set_potential(veff, vtau);
 
     EigenOptions dopt;
     dopt.nconv = nconv;
@@ -162,22 +171,28 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       }
     nconv = top;
     dev_.upload(d_weight_, weights.data(), weights.size() * sizeof(double));
-    if (single) density_.build(solver32_->psi(), d_weight_, nb, rho_out);
-    else density_.build(davidson_.psi(), d_weight_, nb, rho_out);
+    if (single) density_.build(solver32_->psi(), d_weight_, nb, rho_out, tau_out);
+    else density_.build(davidson_.psi(), d_weight_, nb, rho_out, tau_out);
     const bool symmetrize = symmetrizer_ && !symmetrizer_->trivial();
     if (symmetrize) {
       // the density of the irreducible k-points is completed by the crystal's operations
       to_components(rho_out, x_out);
       symmetrizer_->apply(x_out, nspin);
       from_components(x_out, rho_out);
+      if (mgga) {
+        to_components(tau_out, x_tau);
+        symmetrizer_->apply(x_tau, nspin);
+        from_components(x_tau, tau_out);
+      }
     }
 
-    const PotentialEnergies en = potential_.compute(rho_out, nullptr);
-    const auto sums = reduce_sum<2>(dev_, nspin * n, [=] __device__(i64 i, double* acc) {
+    const PotentialEnergies en = potential_.compute(rho_out, nullptr, tau_out, nullptr);
+    const auto sums = reduce_sum<3>(dev_, nspin * n, [=] __device__(i64 i, double* acc) {
       acc[0] += veff[i] * rho_out[i];
       acc[1] += fabs(rho_out[i] - rho_in[i]);
+      if (mgga) acc[2] += vtau[i] * tau_out[i];
     });
-    const double vin_rho_out = sums[0] * dvol;
+    const double vin_rho_out = (sums[0] + sums[2]) * dvol;
     rho_err_prev2 = rho_err_prev;
     rho_err_prev = rho_err;
     rho_err = sums[1] * dvol / nelec_;
@@ -227,6 +242,10 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       mixer.mix(x_in, x_out, x_in);
     }
     from_components(x_in, rho_in);
+    if (mgga) {
+      dev_.copy(tau_in, tau_out, static_cast<std::size_t>(nspin) * n * sizeof(double));
+      have_tau = true;
+    }
 
     if (single) {
       // leave single precision once the density error is in the range of its rounding, or when it
@@ -244,7 +263,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     waves_single_ = false;
   }
   res.h_applications = ham_.napply() - napply0;
-  ham_.set_potential(veff_);
+  ham_.set_potential(veff_, vtau_);
   return res;
 }
 

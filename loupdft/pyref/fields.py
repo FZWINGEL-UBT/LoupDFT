@@ -67,8 +67,12 @@ def hartree(cell, miller, rho_g):
     return rho_g * k, 0.5 * vol * float(np.sum(k * np.abs(rho_g) ** 2))
 
 
-def xc(func, cell, miller, dims, rho, rho_core=None):
-    """(E_xc, v_xc[nspin, nfft]) for valence spin densities rho[nspin, nfft] (real space)."""
+def xc(func, cell, miller, dims, rho, rho_core=None, tau=None):
+    """(E_xc, v_xc[nspin, nfft]) for valence spin densities rho[nspin, nfft] (real space).
+
+    Meta-GGA functionals take the kinetic energy densities tau[nspin, nfft] and return
+    (E_xc, v_xc, v_tau[nspin, nfft]).
+    """
     cell = np.asarray(cell)
     vol = abs(np.linalg.det(cell))
     n = int(np.prod(dims))
@@ -76,7 +80,8 @@ def xc(func, cell, miller, dims, rho, rho_core=None):
     nspin = rho.shape[0]
     G = miller @ rb.reciprocal(cell)
     tot = rho + (0.0 if rho_core is None else np.asarray(rho_core) / nspin)
-    gga = func in ("pbe", "pbe_qe")
+    mgga = func in rxc.MGGA
+    gga = func in ("pbe", "pbe_qe") or mgga
     grads = []
     for s in range(nspin):
         fg = from_grid(tot[s], miller, dims)
@@ -89,8 +94,13 @@ def xc(func, cell, miller, dims, rho, rho_core=None):
         ra, rb_ = tot[0], tot[1]
         ga, gb = grads[0], grads[1]
     saa, sab, sbb = (ga * ga).sum(0), (ga * gb).sum(0), (gb * gb).sum(0)
-    with np.errstate(all="ignore"):
-        e, vra, vrb, vsaa, vsab, vsbb = rxc.evaluate(func, ra, rb_, saa, sab, sbb)
+    if mgga:
+        tau = np.asarray(tau, float).reshape(-1, n)
+        ta, tb = (0.5 * tau[0], 0.5 * tau[0]) if nspin == 1 else (tau[0], tau[1])
+        e, vra, vrb, vsaa, vsab, vsbb, vta, vtb = rxc.evaluate_mgga(func, ra, rb_, saa, sab, sbb, ta, tb)
+    else:
+        with np.errstate(all="ignore"):
+            e, vra, vrb, vsaa, vsab, vsbb = rxc.evaluate(func, ra, rb_, saa, sab, sbb)
     exc = float(e.sum()) * vol / n
     v = [vra] if nspin == 1 else [vra, vrb]
     if gga:
@@ -98,11 +108,14 @@ def xc(func, cell, miller, dims, rho, rho_core=None):
         for s in range(nspin):
             div_g = sum(1j * G[:, a] * from_grid(hs[s][a], miller, dims) for a in range(3))
             v[s] = v[s] - to_grid(miller, div_g, dims).real
+    if mgga:
+        return exc, np.array(v), np.array([vta] if nspin == 1 else [vta, vtb])
     return exc, np.array(v)
 
 
-def potential(func, cell, miller, dims, rho, vloc_g, rho_core=None):
-    """(veff[nspin, nfft], energies) of valence spin densities rho[nspin, nfft]."""
+def potential(func, cell, miller, dims, rho, vloc_g, rho_core=None, tau=None):
+    """(veff[nspin, nfft], energies) of valence spin densities rho[nspin, nfft]; with tau (meta-GGA):
+    (veff, vtau, energies)."""
     cell = np.asarray(cell)
     vol = abs(np.linalg.det(cell))
     n = int(np.prod(dims))
@@ -111,6 +124,10 @@ def potential(func, cell, miller, dims, rho, vloc_g, rho_core=None):
     vh_g, eh = hartree(cell, miller, rho_g)
     eloc = vol * float(np.sum((np.conj(rho_g) * vloc_g).real))
     vhl = to_grid(miller, vh_g + vloc_g, dims).real
-    exc, vxc = xc(func, cell, miller, dims, rho, rho_core)
+    if tau is not None:
+        exc, vxc, vtau = xc(func, cell, miller, dims, rho, rho_core, tau)
+    else:
+        exc, vxc = xc(func, cell, miller, dims, rho, rho_core)
     veff = vxc + vhl[None, :]
-    return veff, dict(hartree=eh, xc=exc, local=eloc, veff_rho=float((veff * rho).sum()) * vol / n)
+    en = dict(hartree=eh, xc=exc, local=eloc, veff_rho=float((veff * rho).sum()) * vol / n)
+    return (veff, vtau, en) if tau is not None else (veff, en)

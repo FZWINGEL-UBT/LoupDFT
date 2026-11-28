@@ -26,7 +26,7 @@ Stress::Stress(Device& dev, RhoGrid& grid, const IonicFields& ions, EffectivePot
                const Hamiltonian& ham, const AtomList& atoms, const SpeciesTables& tables)
     : dev_(dev), grid_(grid), ions_(ions), potential_(potential), ham_(ham), atoms_(atoms), tables_(tables) {}
 
-StressTerms Stress::compute(const c64* psi, const double* weight, int nband, const double* rho) {
+StressTerms Stress::compute(const c64* psi, const double* weight, int nband, const double* rho, const double* tau) {
   ScopedTimer timer(dev_, "stress");
   const PwBasis& basis = grid_.basis();
   const i64 n = grid_.nfft();
@@ -71,7 +71,7 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
   c64* vxc_g = ar.alloc_zero<c64>(ng);
   if (core) {
     double* vxc = ar.alloc<double>(nspin * n);
-    potential_.xc().evaluate(rho, ions_.rho_core_r(), vxc);
+    potential_.xc().evaluate(rho, ions_.rho_core_r(), vxc, tau);
     parallel_for(dev_, n, [=] __device__(i64 r) { rtot[r] = nspin == 1 ? vxc[r] : 0.5 * (vxc[r] + vxc[n + r]); });
     grid_.r_to_g(rtot, vxc_g);
   }
@@ -160,7 +160,13 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
   // ---- exchange-correlation ----
   {
     double d6[6];
-    potential_.xc().strain_derivative(rho, core ? ions_.rho_core_r() : nullptr, d6);
+    potential_.xc().strain_derivative(rho, core ? ions_.rho_core_r() : nullptr, d6, tau);
+    if (ham_.has_tau()) {
+      // the kinetic energy density under strain: d tau / d eps_ab = -delta_ab tau - T_ab
+      double t6[6];
+      ham_.tau_strain(psi, weight, nband, t6);
+      for (int c = 0; c < 6; ++c) d6[c] -= t6[c];
+    }
     out.xc = from6(d6, -1.0 / vol);
   }
 

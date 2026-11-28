@@ -26,6 +26,10 @@ class WaveFft {
   // box[j][r] = sum_G x[w0 + j][G] exp(i G.r), j < nb  (unnormalised inverse transform)
   template <class R>
   void to_real(const Cplx<R>* x, i64 w0, int nb, int nband);
+  // box[j][r] = sum_G (k+G)_axis x[w0 + j][G] exp(i G.r): -i times the derivative of the wavefunction
+  // along the Cartesian axis (times sqrt(Omega) exp(-i k.r))
+  template <class R>
+  void to_real_grad(const Cplx<R>* x, i64 w0, int nb, int nband, int axis);
   // forward transform of box<R>[0..nb) in place (unnormalised)
   template <class R>
   void to_recip(int nb);

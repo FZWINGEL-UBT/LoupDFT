@@ -24,7 +24,7 @@ double EffectivePotential::hartree(const c64* rho_g, c64* vh_g) {
   return 0.5 * vol * s[0];
 }
 
-PotentialEnergies EffectivePotential::compute(const double* rho, double* veff) {
+PotentialEnergies EffectivePotential::compute(const double* rho, double* veff, const double* tau, double* vtau) {
   ScopedTimer timer(dev_, "potential (Hartree, XC)");
   const i64 n = grid_.nfft();
   const int ng = grid_.ng();
@@ -54,7 +54,7 @@ PotentialEnergies EffectivePotential::compute(const double* rho, double* veff) {
   grid_.g_to_r(vhl_g, vhl_r);
 
   double* v = veff ? veff : ar.alloc<double>(nspin * n);
-  en.xc = xc_.evaluate(rho, ions_.has_core() ? ions_.rho_core_r() : nullptr, v);
+  en.xc = xc_.evaluate(rho, ions_.has_core() ? ions_.rho_core_r() : nullptr, v, tau, vtau);
   const double dvol = vol / static_cast<double>(n);
   const auto vr = reduce_sum<1>(dev_, nspin * n, [=] __device__(i64 i, double* acc) {
     v[i] += vhl_r[i % n];

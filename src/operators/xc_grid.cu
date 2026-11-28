@@ -9,11 +9,15 @@ XcGrid::XcGrid(Device& dev, RhoGrid& grid, int xc_id, int nspin) : dev_(dev), gr
   LDFT_REQUIRE(nspin == 1 || nspin == 2, "nspin must be 1 or 2");
 }
 
-double XcGrid::evaluate(const double* rho, const double* rho_core, double* vxc) {
+bool XcGrid::needs_tau() const { return xc_is_mgga(xc_id_); }
+
+double XcGrid::evaluate(const double* rho, const double* rho_core, double* vxc, const double* tau, double* vtau) {
   const i64 n = grid_.nfft();
   const int nspin = nspin_;
   const int id = xc_id_;
   const bool gga = xc_is_gga(id);
+  const bool mgga = xc_is_mgga(id);
+  const bool have_tau = tau != nullptr, want_vtau = vtau != nullptr;
   const bool have_core = rho_core != nullptr;
   const bool want_v = vxc != nullptr;
   const double dvol = grid_.basis().lattice().volume() / static_cast<double>(n);
@@ -58,10 +62,24 @@ double XcGrid::evaluate(const double* rho, const double* rho_core, double* vxc) 
     const double saa = ga[0] * ga[0] + ga[1] * ga[1] + ga[2] * ga[2];
     const double sab = ga[0] * gb[0] + ga[1] * gb[1] + ga[2] * gb[2];
     const double sbb = gb[0] * gb[0] + gb[1] * gb[1] + gb[2] * gb[2];
-    const XcPoint p = xc_point(id, ra, rb, saa, sab, sbb);
+    double ta = 0.0, tb = 0.0;
+    if (mgga) {
+      if (have_tau) {
+        ta = nspin == 1 ? 0.5 * tau[r] : tau[r];
+        tb = nspin == 1 ? ta : tau[n + r];
+      } else {
+        ta = ra > 0.0 ? 0.5 * xc_tau_unif(2.0 * ra) + saa / (8.0 * ra) : 0.0;
+        tb = rb > 0.0 ? 0.5 * xc_tau_unif(2.0 * rb) + sbb / (8.0 * rb) : 0.0;
+      }
+    }
+    const XcPoint p = xc_point(id, ra, rb, saa, sab, sbb, ta, tb);
     acc[0] += p.e;
     v[r] = p.vra;
     if (nspin == 2) v[n + r] = p.vrb;
+    if (want_vtau) {
+      vtau[r] = p.vta;
+      if (nspin == 2) vtau[n + r] = p.vtb;
+    }
     if (gga) {
       for (int a = 0; a < 3; ++a) {
         const double ha = 2.0 * p.vsaa * ga[a] + p.vsab * gb[a];
@@ -85,11 +103,13 @@ double XcGrid::evaluate(const double* rho, const double* rho_core, double* vxc) 
   return exc;
 }
 
-void XcGrid::strain_derivative(const double* rho, const double* rho_core, double* out6) {
+void XcGrid::strain_derivative(const double* rho, const double* rho_core, double* out6, const double* tau) {
   const i64 n = grid_.nfft();
   const int nspin = nspin_;
   const int id = xc_id_;
   const bool gga = xc_is_gga(id);
+  const bool mgga = xc_is_mgga(id);
+  LDFT_REQUIRE(!mgga || tau != nullptr, "the stress of a meta-GGA functional needs the kinetic energy density");
   const bool have_core = rho_core != nullptr;
   const double dvol = grid_.basis().lattice().volume() / static_cast<double>(n);
   ArenaScope scope(dev_.arena());
@@ -125,8 +145,14 @@ void XcGrid::strain_derivative(const double* rho, const double* rho_core, double
     const double saa = ga[0] * ga[0] + ga[1] * ga[1] + ga[2] * ga[2];
     const double sab = ga[0] * gb[0] + ga[1] * gb[1] + ga[2] * gb[2];
     const double sbb = gb[0] * gb[0] + gb[1] * gb[1] + gb[2] * gb[2];
-    const XcPoint p = xc_point(id, ra, rb, saa, sab, sbb);
-    const double iso = p.e - p.vra * ra - p.vrb * rb - 2.0 * (p.vsaa * saa + p.vsab * sab + p.vsbb * sbb);
+    double ta = 0.0, tb = 0.0;
+    if (mgga) {
+      ta = nspin == 1 ? 0.5 * tau[r] : tau[r];
+      tb = nspin == 1 ? ta : tau[n + r];
+    }
+    const XcPoint p = xc_point(id, ra, rb, saa, sab, sbb, ta, tb);
+    const double iso = p.e - p.vra * ra - p.vrb * rb - 2.0 * (p.vsaa * saa + p.vsab * sab + p.vsbb * sbb) -
+                       p.vta * ta - p.vtb * tb;
     const int ia[6] = {0, 1, 2, 1, 0, 0}, ib[6] = {0, 1, 2, 2, 2, 1};
     for (int c = 0; c < 6; ++c) {
       const int a = ia[c], b = ib[c];

@@ -67,6 +67,43 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     d.download(out, veff, nspin * n * 8);
     const double e[4] = {en.hartree, en.xc, en.local, en.veff_rho};
     std::memcpy(static_cast<char*>(out) + nspin * n * 8, e, 32);
+  } else if (op == "potential_tau") {
+    // in: rho[nspin][nfft], tau[nspin][nfft]; out: veff, vtau [nspin][nfft] each, then E_H, E_xc, E_loc,
+    // integral of veff rho
+    need(2 * nspin * n * 8, 2 * nspin * n * 8 + 32);
+    auto* rho = static_cast<double*>(up(in_bytes));
+    double* v = ar.alloc<double>(2 * nspin * n);
+    const PotentialEnergies en = potential->compute(rho, v, rho + nspin * n, v + nspin * n);
+    d.download(out, v, 2 * nspin * n * 8);
+    const double e[4] = {en.hartree, en.xc, en.local, en.veff_rho};
+    std::memcpy(static_cast<char*>(out) + 2 * nspin * n * 8, e, 32);
+  } else if (op == "apply_h_tau") {
+    // in: veff[nspin][nfft], vtau[nspin][nfft] doubles, then x[nks][nb][npw_pad] complex; out: H x (local part)
+    const i64 nks = static_cast<i64>(nspin) * basis->nk(), np = basis->npw_pad();
+    const i64 xbytes = in_bytes - 2 * nspin * n * 8;
+    LDFT_REQUIRE(xbytes > 0 && xbytes % (nks * np * 16) == 0, "apply_h_tau: input size does not fit");
+    const int nb = static_cast<int>(xbytes / (nks * np * 16));
+    need(2 * nspin * n * 8 + nks * nb * np * 16, nks * nb * np * 16);
+    auto* buf = static_cast<char*>(up(in_bytes));
+    auto* veff = reinterpret_cast<double*>(buf);
+    auto* x = reinterpret_cast<c64*>(buf + 2 * nspin * n * 8);
+    c64* hx = ar.alloc<c64>(nks * nb * np);
+    ham->set_potential(veff, veff + nspin * n);
+    ham->apply_local(x, hx, nb);
+    d.download(out, hx, nks * nb * np * 16);
+    ham->set_potential(nullptr);
+  } else if (op == "density_tau") {
+    // in: weight[nks][nb] doubles, then x[nks][nb][npw_pad] complex; out: rho[nspin][nfft], tau[nspin][nfft]
+    const i64 nks = static_cast<i64>(nspin) * basis->nk(), np = basis->npw_pad();
+    LDFT_REQUIRE(in_bytes % (nks * (8 + np * 16)) == 0, "density_tau: input size does not fit");
+    const int nb = static_cast<int>(in_bytes / (nks * (8 + np * 16)));
+    need(nks * nb * (8 + np * 16), 2 * nspin * n * 8);
+    auto* buf = static_cast<char*>(up(in_bytes));
+    auto* w = reinterpret_cast<double*>(buf);
+    auto* x = reinterpret_cast<c64*>(buf + nks * nb * 8);
+    double* rho = ar.alloc<double>(2 * nspin * n);
+    density->build(x, w, nb, rho, rho + nspin * n);
+    d.download(out, rho, 2 * nspin * n * 8);
   } else if (op == "apply_h" || op == "apply_h_local") {
     // in: veff[nspin][nfft] doubles, then x[nks][nb][npw_pad] complex; out: H x
     const i64 nks = static_cast<i64>(nspin) * basis->nk(), np = basis->npw_pad();

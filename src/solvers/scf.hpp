@@ -4,7 +4,11 @@
 // the Kohn-Sham energy of the output state, density mixing. The energy reported is the free energy
 //   F = sum_k w_k f eps - int V_in rho_out + E_H[rho_out] + E_xc[rho_out + rho_core] + E_loc[rho_out]
 //       + E_Ewald - T S
-// which is variational in the wavefunctions (its error is second order in theirs).
+// which is variational in the wavefunctions (its error is second order in theirs). With a meta-GGA
+// functional the Hamiltonian also holds -(1/2) div (v_tau grad), E_xc depends on the kinetic energy
+// density tau as well, and "- int v_tau,in tau_out" joins the double-counting term. The density is mixed;
+// tau is not: each step's v_tau is made from the tau of the previous step's wavefunctions (the first
+// step's from the estimate tau_unif + tau_W of the starting density).
 // Wavefunctions, densities and potentials stay on the device; the host sees eigenvalues, a handful of
 // scalars per iteration, and the small mixing matrices.
 #pragma once
@@ -74,6 +78,8 @@ class ScfDriver {
   // After run(): the output density [nspin][nfft] and the potential it was computed in.
   const double* rho() const { return rho_out_; }
   const double* veff() const { return veff_; }
+  // The kinetic energy density [nspin][nfft] of the output state (null unless the functional is a meta-GGA).
+  const double* tau() const { return tau_out_; }
   const double* d_weights() const { return d_weight_; }  // [nks][nband]: w_k * occupation
   // Fills the input density with the scaled superposition of atomic densities (public: device lambdas).
   void starting_density(const ScfOptions& opt);
@@ -94,6 +100,7 @@ class ScfDriver {
   std::function<void()> promote_;   // hands its vectors to the double-precision solver
   int nspin_;
   double *rho_in_, *rho_out_, *veff_, *d_weight_;
+  double *tau_in_ = nullptr, *tau_out_ = nullptr, *vtau_ = nullptr;  // meta-GGA only
   bool have_waves_ = false, waves_single_ = false;
 };
 

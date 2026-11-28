@@ -30,7 +30,7 @@ class Stress {
   Stress(Device& dev, RhoGrid& grid, const IonicFields& ions, EffectivePotential& potential, const Hamiltonian& ham,
          const AtomList& atoms, const SpeciesTables& tables);
 
-  StressTerms compute(const c64* psi, const double* weight, int nband, const double* rho);
+  StressTerms compute(const c64* psi, const double* weight, int nband, const double* rho, const double* tau = nullptr);
 
  private:
   Device& dev_;

@@ -2,6 +2,10 @@
 // in single or double precision (R = float or double).
 //
 //   H psi = (|k+G|^2 / 2) psi + FFT[ V_eff,s(r) IFFT[psi] ] + B_k D B_k^H psi
+//           + (1/2) sum_a (k+G)_a FFT[ v_tau,s(r) IFFT[(k+G)_a psi] ]          (meta-GGA functionals)
+//
+// The last term is -(1/2) div (v_tau grad psi) with v_tau = d e_xc / d tau; it costs three more pairs of
+// transforms per wavefunction.
 //
 // Wavefunctions are [nks][nband][npw_pad] with ks = spin * nk + k. The local part runs in chunks of
 // wavefunctions through batched 3D FFTs; the non-local part is two strided batched GEMMs per spin.
@@ -25,8 +29,17 @@ class Hamiltonian {
   const PwBasis& basis() const { return basis_; }
   const NonlocalProjectors& nonlocal() const { return nl_; }
 
-  // The local potential to apply: veff[nspin][nfft] on the device (the pointer is kept).
-  void set_potential(const double* veff) { veff_ = veff; }
+  // The local potential to apply: veff[nspin][nfft] on the device, and for a meta-GGA functional
+  // vtau[nspin][nfft] = d e_xc / d tau_s (the pointers are kept).
+  void set_potential(const double* veff, const double* vtau = nullptr) {
+    veff_ = veff;
+    vtau_ = vtau;
+  }
+  bool has_tau() const { return vtau_ != nullptr; }
+  // int v_tau,s(r) sum_n w_n Re[d_a psi_n^* d_b psi_n](r) d^3r summed over spins, as six components
+  // (xx, yy, zz, yz, xz, xy): the strain derivative of the kinetic energy density, times -1. Zero without
+  // a v_tau.
+  void tau_strain(const c64* x, const double* weight, int nband, double* out6) const;
 
   // hx = H x for x[nks][nband][npw_pad].
   template <class R>
@@ -46,6 +59,7 @@ class Hamiltonian {
   const NonlocalProjectors& nl_;
   int nspin_;
   const double* veff_ = nullptr;
+  const double* vtau_ = nullptr;
   i64 napply_ = 0;
 };
 

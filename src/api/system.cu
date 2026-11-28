@@ -87,6 +87,7 @@ std::size_t System::estimate_arena_bytes() const {
   bytes += (params.eigensolver == "chefsi" ? 4.0 : params.eigensolver == "davidson" ? 6.0 : 10.0) * psi;  // blocks
   bytes += nks * (3.0 * nb) * (3.0 * nb) * 16.0 * 6.0;        // subspace matrices and the dense solver's work
   bytes += 3.0 * nspin * n * 8.0 + nks * nb * 8.0;            // SCF densities, potential, weights
+  if (params.xc == "r2scan") bytes += 3.0 * nspin * n * 8.0 + nspin * ng * 16.0;  // tau in and out, v_tau
   bytes += (2.0 * params.scf.mixer.history + 5.0) * nspin * ng * 16.0 + 2.0 * n * 8.0;  // mixer, components
   bytes += (7.0 * nspin + 4.0) * n * 8.0 + 4.0 * ng * 16.0;   // potential scratch (gradients, h, divergence)
   bytes += psi + 4.0 * nks * nb * nproj * 16.0;               // forces / stress scratch
@@ -157,7 +158,7 @@ void System::commit() {
 
   static const std::map<std::string, int> xc_names = {
       {"lda_pz", kXcLdaPz}, {"pz", kXcLdaPz},       {"lda_pw", kXcLdaPw},   {"pw", kXcLdaPw}, {"pbe", kXcPbe},
-      {"lda_pw_qe", kXcLdaPwQe}, {"pbe_qe", kXcPbeQe}};
+      {"lda_pw_qe", kXcLdaPwQe}, {"pbe_qe", kXcPbeQe}, {"r2scan", kXcR2scan}};
   const auto it = xc_names.find(params.xc);
   LDFT_REQUIRE(it != xc_names.end(), "unknown exchange-correlation functional '" << params.xc << "'");
   xc_id = it->second;
@@ -204,8 +205,8 @@ void System::forces_and_stress() {
   LDFT_REQUIRE(committed() && last_scf.iterations > 0, "run the SCF before asking for forces");
   if (!forces) forces = std::make_unique<Forces>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
   if (!stress) stress = std::make_unique<Stress>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
-  last_forces = forces->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho());
-  last_stress = stress->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho());
+  last_forces = forces->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau());
+  last_stress = stress->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau());
   if (symmetry.nops() > 1) {
     // sums over the irreducible k-points are completed by the crystal's operations
     for (auto* f : {&last_forces.ewald, &last_forces.local, &last_forces.core, &last_forces.nonlocal, &last_forces.total})

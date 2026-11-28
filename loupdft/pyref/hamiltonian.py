@@ -53,11 +53,19 @@ def local_matrix(miller, dims, v_r):
     return vg[d[..., 0] % dims[0], d[..., 1] % dims[1], d[..., 2] % dims[2]]
 
 
-def dense_h(cell, kfrac, miller, dims, v_r, upfs, atom_species, frac):
-    """T + V_loc + V_nl as a dense Hermitian matrix."""
+def tau_matrix(cell, kfrac, miller, dims, vtau_r):
+    """<k+G| -(1/2) div (v_tau grad) |k+G'> = (1/2) (k+G).(k+G') v_tau(G - G')."""
+    q = (miller + np.asarray(kfrac)) @ rb.reciprocal(np.asarray(cell))
+    return 0.5 * (q @ q.T) * local_matrix(miller, dims, vtau_r)
+
+
+def dense_h(cell, kfrac, miller, dims, v_r, upfs, atom_species, frac, vtau_r=None):
+    """T + V_loc + V_nl (+ the meta-GGA term of vtau_r) as a dense Hermitian matrix."""
     q = (miller + np.asarray(kfrac)) @ rb.reciprocal(np.asarray(cell))
     h = np.diag(0.5 * (q * q).sum(1)).astype(complex)
     h += local_matrix(miller, dims, v_r)
+    if vtau_r is not None:
+        h += tau_matrix(cell, kfrac, miller, dims, vtau_r)
     B, D = projectors(cell, kfrac, miller, upfs, atom_species, frac)
     if B.shape[1]:
         h += B @ D @ B.conj().T
@@ -82,3 +90,16 @@ def density(cell, dims, spheres, coeffs, weights):
         for n in range(len(c)):
             rho += w[n] * np.abs(to_real(m, c[n], dims)) ** 2
     return rho / vol
+
+
+def kinetic_density(cell, dims, kfracs, spheres, coeffs, weights):
+    """tau(r) = (1/(2 Omega)) sum_k sum_n weights[k][n] |grad psi_nk(r)|^2 for one spin channel."""
+    cell = np.asarray(cell)
+    vol = abs(np.linalg.det(cell))
+    tau = np.zeros(int(np.prod(dims)))
+    for m, kf, c, w in zip(spheres, kfracs, coeffs, weights):
+        q = (m + np.asarray(kf)) @ rb.reciprocal(cell)
+        for n in range(len(c)):
+            for a in range(3):
+                tau += 0.5 * w[n] * np.abs(to_real(m, q[:, a] * c[n], dims)) ** 2
+    return tau / vol

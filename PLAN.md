@@ -57,11 +57,14 @@ A file includes only its own layer and lower ones. One class per file.
 | G0 | pruned FFT, emulated GEMM, orthogonalisation ladder | dense cuFFT, native FP64 cuBLAS / cuSOLVER | open |
 | G1 | Ewald energy, forces, stress | Madelung constants and an independent NumPy sum 1e-12, invariance to the splitting parameter, finite differences | passed (tests/test_g1_ewald.py) |
 | G2 | Hartree, local pseudopotential, ionic fields | NumPy reference on frozen densities: fields 1e-11, energies 1e-11, potential 1e-9 | passed (tests/test_g2_fields.py) |
-| G3 | LDA (PZ, PW92) and PBE kernels | hand-written NumPy formulas, 200k samples per functional: energy 1e-11 relative, derivatives 1e-11 energy-weighted; grid potential is the functional derivative (finite differences) | passed without Libxc (tests/test_g3_xc_points.py); Libxc comparison and r2SCAN open |
+| G3 | LDA (PZ, PW92) and PBE kernels | hand-written NumPy formulas and Libxc 7 (through PySCF), 200k samples per functional: energy 1e-11 relative, derivatives 1e-11 energy-weighted; grid potential is the functional derivative (finite differences) | passed (tests/test_g3_xc_points.py, tests/test_g3_libxc.py) |
+| G3 | r2SCAN kernel | Libxc 7, 200k samples, polarised and unpolarised: energy 1e-10 relative, derivatives (rho, sigma, tau) 1e-9 energy-weighted (1e-11 at the 99.9% quantile); the piece for alpha_bar < 0, which Libxc never evaluates, by finite differences and continuity | passed (tests/test_g3_r2scan.py) |
+| G4 | kinetic energy density, -(1/2) div (v_tau grad), r2SCAN on the grid | NumPy reference (dense matrices; Libxc on the reference grid): tau 1e-12, operator 1e-11, energies 1e-10, potentials 1e-8 | passed (tests/test_mgga.py) |
 | G4 | kinetic + local + non-local `H psi`, density | explicit dense plane-wave matrices (NumPy reference), 1e-11 relative | passed (tests/test_g4_hamiltonian.py) |
 | G5 | fixed-potential diagonalisation | dense `eigh` of the reference Hamiltonian, 1e-10 Ha | passed (tests/test_g5_eigensolver.py) |
 | G5 | SCF free energy | Quantum ESPRESSO 7.5 (`~/wei-qe-7.5`), bound 1e-7 Ha/atom | passed for 15 cases: 9 insulators (2e-9 to 7e-9 Ha/atom), Li with four smearings (2.7e-8), spin-polarised Fe with core correction (5e-9, 8e-9) (tests/test_g5_scf_qe.py) |
-| G6 | forces, stress | central finite differences of the SCF free energy, 1e-6 Ha/Bohr and Ha/Bohr^3 (stress at a constant plane-wave set); QE forces and stress, 1e-6 | passed for LDA and PBE, core correction, triclinic cell, metal with smearing (16 tests, tests/test_g6_forces_stress.py); stress agrees with QE to 3e-9 Ha/Bohr^3. Spin-polarised and r2SCAN cases open |
+| G6 | forces, stress | central finite differences of the SCF free energy, 1e-6 Ha/Bohr and Ha/Bohr^3 (stress at a constant plane-wave set); QE forces and stress, 1e-6 | passed for LDA and PBE, core correction, triclinic cell, metal with smearing (16 tests, tests/test_g6_forces_stress.py); stress agrees with QE to 3e-9 Ha/Bohr^3 |
+| G6 | r2SCAN forces, stress | finite differences only (the local QE has no Libxc, hence no SCAN family): forces against a Richardson-extrapolated difference quotient 1e-7 Ha/Bohr, stress 1e-6 Ha/Bohr^3 | passed: Si, LiF with core correction, triclinic Si2O2, spin-polarised Li with smearing; symmetry and mixed precision give the same state (tests/test_mgga.py) |
 
 Invariance gate (blueprint, silent failure 4): a calculation with symmetry equals the one without,
 energy 1e-8 Ha/atom, forces 1e-7 Ha/Bohr, stress 1e-8 Ha/Bohr^3: passed for 5 cases, with the space-group
@@ -105,6 +108,9 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   calculator; switch for cuBLAS fixed-point FP64 emulation; the precision schedule (single-precision
   LOBPCG, then double-precision vectors with single-precision search directions, `LobpcgMixed`).
   129 tests, 62 s. Timings in section 9.
+- 28 Nov 2026: the owner allowed PyPI installs; own Python environment with PySCF (Libxc). Libxc gate for
+  LDA and PBE; r2SCAN (generated kernels, kinetic energy density, the tau term of the Hamiltonian, energy,
+  forces, stress, symmetry, both precisions). 158 tests, 1 min 57 s.
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -148,6 +154,27 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   (2) W and P get unit columns and P is dropped for an iteration when the Cholesky diagonal of [W, P]
   falls below 1e-4 (3e-2 in single precision), otherwise a long fixed-potential solve blows up (residual
   1e87 seen). LOBPCG is the default.
+
+- **Libxc screens small spin densities.** Spin-polarised PBE differed from Libxc by up to 4e-7 at 23 of
+  200000 points, all with a minority density below 1e-12 (Libxc's threshold for PBE correlation). The
+  comparison leaves out points with less than 1e-11 (PBE) or 1e-8 (r2SCAN) in a spin channel.
+- **r2SCAN constants.** Libxc's `mgga_c_r2scan` uses the modified PW92 parametrisation,
+  gamma = (1 - ln 2) / pi^2 and PBE's beta(0) = 0.06672455060314922. With the paper's rounded
+  beta(0) = 0.066725 the energy is off by up to 3e-6 relative; found by taking the limits alpha_bar = 0
+  (exact), alpha_bar = 1 with vanishing gradient (exact with pw_mod) and finite gradient (off until beta
+  was changed). Exchange agreed at once (2e-14).
+- **Libxc never evaluates alpha_bar < 0.** It clamps sigma_ss to 8 rho_s tau_s. The engine does reach
+  negative alpha_bar where a core charge adds to the density of the XC term but not to tau (F in LiF);
+  that piece of the switching function is tested by finite differences, and the LiF force and stress
+  tests run through it.
+- **Finite differences of meta-GGA quantities need care.** (1) Kernel: at reduced gradient s = 15, tau_W is
+  375 tau_unif, a relative step h in the density moves alpha_bar by 270 h; the difference quotient is off
+  by 1e-6 at h = 1e-6 (error proportional to h^2). (2) Forces: the central difference of the SCF energy at
+  h = 2e-3 Bohr is off by 3.5e-6 Ha/Bohr for the Si2O2 cell (1.4e-5, 3.5e-6, 8.7e-7 at 4e-3, 2e-3, 1e-3);
+  one Richardson step brings it to 6e-11 of the analytic force.
+- **tau is not mixed.** The density goes through the Anderson mixer; each step's v_tau comes from the
+  kinetic energy density of the previous step's wavefunctions (the first from tau_unif + tau_W of the
+  starting density). Si converges in 12 SCF steps with PBE and with r2SCAN.
 
 ## 9. Performance measurements (murphy, RTX 4000 Ada, `sm_89`; 28 Nov 2026)
 

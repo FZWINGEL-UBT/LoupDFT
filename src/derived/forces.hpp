@@ -30,7 +30,7 @@ class Forces {
          const AtomList& atoms, const SpeciesTables& tables);
 
   // psi[nks][nband][npw_pad], weight[nks][nband] = w_k f, rho[nspin][nfft]: the converged state (device).
-  ForceTerms compute(const c64* psi, const double* weight, int nband, const double* rho);
+  ForceTerms compute(const c64* psi, const double* weight, int nband, const double* rho, const double* tau = nullptr);
 
  private:
   Device& dev_;

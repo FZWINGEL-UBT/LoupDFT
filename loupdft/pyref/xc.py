@@ -92,6 +92,25 @@ def energy(func: str, ra, rb, saa, sab, sbb):
     return ex + rt * ec
 
 
+def evaluate_mgga(func: str, ra, rb, saa, sab, sbb, ta, tb):
+    """(e, vra, vrb, vsaa, vsab, vsbb, vta, vtb) of a meta-GGA from Libxc (through PySCF's interface).
+
+    Libxc is the reference for these functionals; nothing is coded by hand here. Note that Libxc clamps
+    sigma_ss to 8 rho_s tau_s and switches off below its density threshold.
+    """
+    from pyscf.dft import libxc
+    ra, rb, saa, sab, sbb, ta, tb = (np.asarray(x, dtype=float) for x in (ra, rb, saa, sab, sbb, ta, tb))
+    z = np.zeros(len(ra))
+    ga, gb = np.sqrt(saa), np.sqrt(sbb)
+    ok = ga * gb > 0
+    cos = np.clip(np.where(ok, sab / np.where(ok, ga * gb, 1.0), 1.0), -1.0, 1.0)
+    rho_a = np.array([ra, ga, z, z, z, ta])
+    rho_b = np.array([rb, gb * cos, gb * np.sqrt(1.0 - cos ** 2), z, z, tb])
+    exc, vxc = libxc.eval_xc(LIBXC_NAMES[func], (rho_a, rho_b), spin=1, deriv=1)[:2]
+    return (exc * (ra + rb), vxc[0][:, 0], vxc[0][:, 1], vxc[1][:, 0], vxc[1][:, 1], vxc[1][:, 2],
+            vxc[3][:, 0], vxc[3][:, 1])
+
+
 def evaluate(func: str, ra, rb, saa, sab, sbb):
     """(e, vra, vrb, vsaa, vsab, vsbb) by complex-step differentiation of `energy`."""
     args = [np.asarray(x, dtype=float) for x in (ra, rb, saa, sab, sbb)]

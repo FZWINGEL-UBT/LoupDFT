@@ -12,7 +12,7 @@ Forces::Forces(Device& dev, RhoGrid& grid, const IonicFields& ions, EffectivePot
                const Hamiltonian& ham, const AtomList& atoms, const SpeciesTables& tables)
     : dev_(dev), grid_(grid), ions_(ions), potential_(potential), ham_(ham), atoms_(atoms), tables_(tables) {}
 
-ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, const double* rho) {
+ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, const double* rho, const double* tau) {
   ScopedTimer timer(dev_, "forces");
   const PwBasis& basis = grid_.basis();
   const i64 n = grid_.nfft();
@@ -44,7 +44,7 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
     const bool core = ions_.has_core();
     if (core) {
       double* vxc = ar.alloc<double>(nspin * n);
-      potential_.xc().evaluate(rho, ions_.rho_core_r(), vxc);
+      potential_.xc().evaluate(rho, ions_.rho_core_r(), vxc, tau);
       parallel_for(dev_, n, [=] __device__(i64 r) { rtot[r] = nspin == 1 ? vxc[r] : 0.5 * (vxc[r] + vxc[n + r]); });
       grid_.r_to_g(rtot, vxc_g);
     }

@@ -10,7 +10,7 @@ DensityBuilder::DensityBuilder(Device& dev, WaveFft& wfft, int nspin)
     : dev_(dev), basis_(wfft.basis()), wfft_(wfft), nspin_(nspin) {}
 
 template <class R>
-void DensityBuilder::build(const Cplx<R>* x, const double* weight, int nband, double* rho) {
+void DensityBuilder::build(const Cplx<R>* x, const double* weight, int nband, double* rho, double* tau) {
   ScopedTimer timer(dev_, "density");
   const int nk = basis_.nk();
   const i64 n = basis_.nfft();
@@ -18,6 +18,7 @@ void DensityBuilder::build(const Cplx<R>* x, const double* weight, int nband, do
   const int batch = wfft_.batch();
   const double inv_vol = 1.0 / basis_.lattice().volume();
   dev_.zero(rho, static_cast<std::size_t>(nspin_) * n * sizeof(double));
+  if (tau) dev_.zero(tau, static_cast<std::size_t>(nspin_) * n * sizeof(double));
   // chunks never straddle a spin boundary, so each chunk adds into one spin channel
   const i64 per_spin = static_cast<i64>(nk) * nband;
   for (int s = 0; s < nspin_; ++s) {
@@ -33,11 +34,24 @@ void DensityBuilder::build(const Cplx<R>* x, const double* weight, int nband, do
         }
         rho_s[r] += acc * inv_vol;
       });
+      if (!tau) continue;
+      double* tau_s = tau + s * n;
+      for (int axis = 0; axis < 3; ++axis) {
+        wfft_.to_real_grad(x, w0, nb, nband, axis);
+        parallel_for(dev_, n, [=] __device__(i64 r) {
+          double acc = 0.0;
+          for (int j = 0; j < nb; ++j) {
+            const double re = box[j * n + r].re, im = box[j * n + r].im;
+            acc += weight[w0 + j] * (re * re + im * im);
+          }
+          tau_s[r] += 0.5 * acc * inv_vol;
+        });
+      }
     }
   }
 }
 
-template void DensityBuilder::build<double>(const c64*, const double*, int, double*);
-template void DensityBuilder::build<float>(const c32*, const double*, int, double*);
+template void DensityBuilder::build<double>(const c64*, const double*, int, double*, double*);
+template void DensityBuilder::build<float>(const c32*, const double*, int, double*, double*);
 
 }  // namespace ldft
