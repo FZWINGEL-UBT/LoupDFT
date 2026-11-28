@@ -5,6 +5,12 @@ and its virial on the host in milliseconds; the correction is a function of the 
 added to the results of the self-consistent calculation.
 
 Hartree atomic units; the stress follows the engine's convention sigma = -(1/Omega) dE/d eps.
+
+The library sums over neighbours inside fixed radii (pairs 60 Bohr, three-body terms and coordination
+numbers 40 Bohr). Its energy is therefore not a smooth function of strain: along a strain scan in steps of
+5e-6 the slope jumps by up to 8% of its value as atoms cross those spheres (measured on a Si2O2 cell,
+28 Nov 2026), and a difference quotient agrees with the virial only to a few 1e-3. The jumps shrink
+tenfold with the coordination-number radius at 8 Bohr and are unchanged by the pair radius.
 """
 
 from __future__ import annotations
@@ -37,6 +43,6 @@ def d3(cell, numbers, frac, xc: str = "pbe") -> dict:
     model = DispersionModel(np.asarray(numbers, dtype=int), pos, lattice=cell, periodic=np.array([True, True, True]))
     res = model.get_dispersion(RationalDampingParam(method=D3_METHODS[xc]), grad=True)
     vol = abs(np.linalg.det(cell))
-    virial = np.asarray(res["virial"])  # dE / d eps
+    virial = np.asarray(res["virial"])  # dE / d eps at a fixed list of neighbours
     return {"energy": float(res["energy"]), "forces": -np.asarray(res["gradient"]),
             "stress": -0.5 * (virial + virial.T) / vol}
