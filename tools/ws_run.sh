@@ -9,7 +9,7 @@ ARCH=sm_89
 if [ "$1" != "--" ]; then ARCH=$1; shift; fi
 shift
 TC=/mnt/homes/zwingel/benchmark-loup-20261112/prefix/toolchain
-E=/mnt/homes/zwingel/environments/mace_cueq_latest
+E=${LOUPDFT_PYENV:-/mnt/homes/zwingel/environments/mace_cueq_latest}
 cd "$RUN"
 export LOUPDFT_LIB=$RUN/build/$ARCH/libloupdft.so
 export LOUPDFT_PSEUDO_DIR=$RUN/pseudo

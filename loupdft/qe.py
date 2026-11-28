@@ -25,8 +25,13 @@ SMEARING = {"gaussian": "gaussian", "fermi-dirac": "fermi-dirac", "methfessel-pa
             "marzari-vanderbilt": "marzari-vanderbilt"}
 
 
+# On machines without pw.x (the workstations) the cached results made elsewhere are served: set
+# LOUPDFT_QE_CACHE_ONLY=1 and point LOUPDFT_QE_CACHE at a copy of tests/_qe_cache.
+CACHE_ONLY = bool(os.environ.get("LOUPDFT_QE_CACHE_ONLY"))
+
+
 def available() -> bool:
-    return PW.exists()
+    return PW.exists() or CACHE_ONLY
 
 
 def write_input(cell, species, atom_species, frac, ecut, kpts, weights, xc, nbnd=None, nspin=1, smearing="none",
@@ -135,8 +140,6 @@ def parse_output(text: str) -> dict:
 
 def run(nproc: int = 4, timeout: int = 1800, **kw) -> dict:
     """Run pw.x for the given calculation (see write_input) or return the cached result."""
-    if not available():
-        raise FileNotFoundError(f"pw.x not found at {PW}")
     species = [str(p) for p in kw["species"]]
     text = write_input(**kw)
     key = hashlib.sha256((text + "".join(Path(p).name for p in species)).encode()).hexdigest()[:24]
@@ -147,6 +150,9 @@ def run(nproc: int = 4, timeout: int = 1800, **kw) -> dict:
             if res.get(k) is not None:
                 res[k] = np.array(res[k])
         return res
+    if not PW.exists():
+        raise FileNotFoundError(f"no cached Quantum ESPRESSO result {key} in {CACHE} and no pw.x at {PW}: make the "
+                                "reference where pw.x is installed and copy the cache")
     work = CACHE / f"run_{key}"
     work.mkdir(parents=True, exist_ok=True)
     for p in species:
