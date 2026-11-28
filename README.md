@@ -150,6 +150,21 @@ On a 108³ grid, mode `3` also uses a shared-memory FP32 transform of each occup
 when the device supports it. Unset these variables for a baseline comparison. The corresponding
 operator test is `tests/test_gamma_real.py::test_the_cooperative_fft_on_the_108_cubed_grid`.
 
+For a cold r²SCAN calculation of bulk Si216, the density mixer can save more time than the FFTs.
+Pass a reciprocal-space Kerker screening wave number of 0.65 Bohr⁻¹ and a charge-mixing
+fraction of 0.9 to the SCF call. For force comparisons use the tighter settings below.
+
+```python
+result = system.scf(mix_kerker_q0=0.65, mix_alpha=0.9, scf_rtol=1e-9, scf_etol=1e-11)
+```
+
+On Trillian's RTX A4000, two independently displaced 216-atom silicon cells each took 15
+iterations with these settings and 33 with the original mixer at the same tolerances.
+Setup, SCF, forces and stress together took about 29 s with screening and 76–78 s with the
+original mixer. The largest force difference across the two cells was 3.6 × 10⁻⁷ eV/Å.
+These measurements used 518 bands, a 15 Ha cutoff, Γ sampling, no symmetry, and FFT mode 2.
+For an ASE calculation pass the four settings in the calculator's `scf` dictionary.
+
 ## Layout
 
 | Layer | Folder | Holds |
