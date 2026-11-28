@@ -22,6 +22,15 @@ struct EigenOptions {
   // kinetic form does not know (seventh external review, 28 Nov 2026: a quarter fewer H applications on
   // LiF, 13% on Si64). Only the search direction changes; the residual and the stopping tests do not.
   double precond_eta = 0.0;
+  // The search block of an iteration (the LOBPCG solvers, with weights): false: a preconditioned residual
+  // and a conjugate direction for every band. true: only for the bands that still have something to gain,
+  // those whose weighted residual is above a fifth of the target and the first two above the occupied
+  // ones (directions for a level about to come down); every band stays in the Ritz block and is rotated
+  // with it, and any band comes back when its residual does. The empty bands of an insulator then cost no
+  // applications of H, no orthonormalisation and no rows of the projected problem (fourth external review,
+  // 28 Nov 2026: 13% fewer applications on Si64 and LiF64 at the same step counts; a metal took a step
+  // more, so the SCF asks for it with integer occupations only).
+  bool shrink = false;
 };
 
 struct EigenResult {

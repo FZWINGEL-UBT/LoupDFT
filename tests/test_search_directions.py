@@ -62,3 +62,40 @@ def test_the_hamiltonian_diagonal_saves_applications_on_an_ionic_crystal():
             assert r["converged"]
             counts[precond] = r["h_applications"]
     assert counts[1] < counts[0], counts
+
+
+@pytest.mark.parametrize("name", sorted(cases()))
+def test_searching_along_fewer_bands_changes_the_path_not_the_result(name):
+    # shrink: 0 a direction for every band, 1 in the tail only for the bands with something to gain (the
+    # double-precision solver of precision="double" counts as the tail), 2 in the single-precision phase too.
+    # Several k-points and two spins: every channel has its own selection of one common width.
+    st, kw = cases()[name]
+    out = {}
+    for shrink in (0, 1, 2):
+        kw_s = dict(kw)
+        scf = {k: kw_s.pop(k) for k in list(kw_s) if k in ("smearing_width", "start_mag:0")}
+        with System(**kw_s, **st) as s:
+            r = s.scf(shrink=shrink, **TIGHT, **scf)
+            assert r["converged"]
+            out[shrink] = (r, s.forces_and_stress())
+    r0, f0 = out[0]
+    for shrink in (1, 2):
+        r, f = out[shrink]
+        assert abs(r["energy"] - r0["energy"]) < 5e-9, (shrink, r["energy"] - r0["energy"])
+        assert np.abs(f["forces"] - f0["forces"]).max() < 5e-7
+        assert np.abs(f["stress"] - f0["stress"]).max() < 5e-8
+        assert r["iterations"] <= r0["iterations"] + 4, (shrink, r["iterations"], r0["iterations"])
+
+
+def test_empty_bands_beyond_the_first_two_are_not_searched_along():
+    # twenty bands for ten occupied ones: with shrink the tail applies H to the occupied bands that are not
+    # converged yet and to two empty ones
+    st = util.triclinic_sio()
+    counts = {}
+    for shrink in (0, 1):
+        with System(ecut=12.0, xc="pbe", nbands=20, **st) as s:
+            r = s.scf(shrink=shrink, **TIGHT)
+            assert r["converged"]
+            counts[shrink] = (r["h_applications"], r["energy"])
+    assert counts[1][0] < 0.95 * counts[0][0], counts
+    assert abs(counts[1][1] - counts[0][1]) < 5e-9

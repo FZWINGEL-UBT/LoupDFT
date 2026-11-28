@@ -106,6 +106,9 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
   double* d_alive = ar.alloc<double>(2 * nvec);  // columns of W, then of P, that the orthonormalisation kept
   std::vector<double> norms(nvec);
   refreshes_ = 0;
+  // the bands searched along in an iteration (EigenOptions::shrink): sel[nks][na], ascending per channel
+  i32* d_sel = ar.alloc<i32>(nvec);
+  std::vector<i32> selected;
 
   if (need_ortho_) {
     orthonormalize(dev_, x_, nks, nb, npw, real);
@@ -226,68 +229,89 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     if (it >= 2 && rmax > 1.5 * r_last) break;
     r_last = rmax;
 
-    // W: preconditioned residuals, columns normalised (as in Lobpcg::solve)
+    // the search block: all bands, or those with something to gain (select_search_bands)
+    const int na = select_search_bands(opt, norms, nks, nb, nconv, selected);
+    if (na < nb) dev_.upload(d_sel, selected.data(), selected.size() * sizeof(i32));
+    const i32* sel = na < nb ? d_sel : nullptr;
+    const i64 nsearch = static_cast<i64>(nks) * na, sa = static_cast<i64>(na) * npw, nw = nsearch * npw;
+    const i64 sga = static_cast<i64>(nb) * na;
+
+    // W: preconditioned residuals of the searched bands, columns normalised (as in Lobpcg::solve)
     if (!av) reduce_rows(dev_, nvec, npw, [=] __device__(i64 v, i64 gg) {
       const int ik = static_cast<int>((v / nb) % nk);
       const double t = kin[static_cast<i64>(ik) * npw + gg];
       const double re = x[v * npw + gg].re, im = x[v * npw + gg].im;
       return t < 1e29 ? t * (re * re + im * im) : 0.0;
     }, d_ekin);
-    parallel_for(dev_, n, [=] __device__(i64 i) {
-      const i64 v = i / npw;
+    parallel_for(dev_, nw, [=] __device__(i64 i) {
+      const i64 col = i / npw, ks = col / na;
+      const i64 v = ks * nb + (sel ? sel[col] : col % na);
       const int gg = static_cast<int>(i % npw);
-      const int ik = static_cast<int>((v / nb) % nk);
+      const int ik = static_cast<int>(ks % nk);
       const double ek = d_ekin[v] > 1e-12 ? d_ekin[v] : 1.0;
       const double xk = kin[static_cast<i64>(ik) * npw + gg] / (1.5 * ek);
       const double pp = 27.0 + xk * (18.0 + xk * (12.0 + 8.0 * xk));
       double pre = xk < 1e20 ? pp / (pp + 16.0 * xk * xk * xk * xk) : 0.0;
       if (av) {
-        const i64 spin = v / (static_cast<i64>(nb) * nk);
+        const i64 spin = ks / nk;
         const double t = kin[static_cast<i64>(ik) * npw + gg];
         const double d = t * (1.0 + av[2 * spin + 1]) + av[2 * spin] - eps[v];
         pre = t < 1e29 ? 1.0 / (eta + 0.5 * (d + hypot(d, eta))) : 0.0;
       }
       const double nrm = d_norm[v] > 0.0 ? 1.0 / sqrt(d_norm[v]) : 0.0;
-      w[i] = rs[i] * static_cast<float>(pre * nrm);
+      w[i] = rs[v * npw + gg] * static_cast<float>(pre * nrm);
     });
+    if (have_p && sel) {
+      // the conjugate directions of the searched bands, packed like W (the last step holds all bands')
+      const c32 *p = p_, *hp = hp_;
+      c32 *tp = tp_, *thp = thp_;
+      parallel_for(dev_, nw, [=] __device__(i64 i) {
+        const i64 col = i / npw;
+        const i64 src = ((col / na) * nb + sel[col]) * npw + i % npw;
+        tp[i] = p[src];
+        thp[i] = hp[src];
+      });
+      std::swap(p_, tp_);
+      std::swap(hp_, thp_);
+    }
     // single-precision copies of X and H X for the projections
     convert_complex(dev_, x_, xs_, n);
     convert_complex(dev_, hx_, hxs_, n);
-    project_out(dev_, xs_, nb, w_, nb, nks, npw, real);
-    project_out(dev_, xs_, nb, w_, nb, nks, npw, real);
-    reduce_rows(dev_, nvec, npw, [=] __device__(i64 v, i64 gg) {
+    project_out(dev_, xs_, nb, w_, na, nks, npw, real);
+    project_out(dev_, xs_, nb, w_, na, nks, npw, real);
+    reduce_rows(dev_, nsearch, npw, [=] __device__(i64 v, i64 gg) {
       const double re = w[v * npw + gg].re, im = w[v * npw + gg].im;
       return re * re + im * im;
     }, d_norm);
-    parallel_for(dev_, n, [=] __device__(i64 i) {
+    parallel_for(dev_, nw, [=] __device__(i64 i) {
       const double n2 = d_norm[i / npw];
       w[i] = w[i] * static_cast<float>(n2 > 0.0 ? 1.0 / sqrt(n2) : 0.0);
     });
-    ham_.apply(w_, hw_, nb);
+    ham_.apply(w_, hw_, na);
     if (have_p) {
       // P <- P - X (X^H P), H P <- H P - H X (X^H P)
       ScopedTimer timer(dev_, "project out (GEMM, single)");
-      wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one_s, xs_, npw, sx, p_, npw, sx, zero_s, cs, nb, sg, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, minus_s, xs_, npw, sx, cs, nb, sg, one_s, p_, npw, sx, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, minus_s, hxs_, npw, sx, cs, nb, sg, one_s, hp_, npw, sx, nks);
+      wave_gemm(dev_, real, 'C', 'N', nb, na, npw, one_s, xs_, npw, sx, p_, npw, sa, zero_s, cs, nb, sga, nks);
+      wave_gemm(dev_, real, 'N', 'N', npw, na, nb, minus_s, xs_, npw, sx, cs, nb, sga, one_s, p_, npw, sa, nks);
+      wave_gemm(dev_, real, 'N', 'N', npw, na, nb, minus_s, hxs_, npw, sx, cs, nb, sga, one_s, hp_, npw, sa, nks);
     }
-    orthonormalize_search_blocks(dev_, w_, hw_, p_, hp_, nks, nb, npw, have_p, tp_, d_alive, d_alive + nvec, real);
+    orthonormalize_search_blocks(dev_, w_, hw_, p_, hp_, nks, na, npw, have_p, tp_, d_alive, d_alive + nsearch, real);
 
     // Rayleigh-Ritz in span[X, V], V = [W, P]. With V~ = V - X (X^H V), exactly orthogonal to X, the matrix
     // is [[theta, R^H V], [., V^H H V]] up to second order in the small X^H V.
-    const int mv = have_p ? 2 * nb : nb, m = nb + mv;
+    const int mv = have_p ? 2 * na : na, m = nb + mv;
     const i64 sm = static_cast<i64>(m) * m, sv = static_cast<i64>(mv) * mv, sb = static_cast<i64>(nb) * mv;
     const i64 scv = static_cast<i64>(mv) * nb;
     {
       ScopedTimer timer(dev_, "tail: Rayleigh-Ritz blocks (single GEMM)");
-      wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one_s, rs_, npw, sx, w_, npw, sx, zero_s, bs, nb, sb, nks);
-      wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one_s, w_, npw, sx, hw_, npw, sx, zero_s, kv, mv, sv, nks);
+      wave_gemm(dev_, real, 'C', 'N', nb, na, npw, one_s, rs_, npw, sx, w_, npw, sa, zero_s, bs, nb, sb, nks);
+      wave_gemm(dev_, real, 'C', 'N', na, na, npw, one_s, w_, npw, sa, hw_, npw, sa, zero_s, kv, mv, sv, nks);
       if (have_p) {
-        wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one_s, rs_, npw, sx, p_, npw, sx, zero_s, bs + sg, nb, sb, nks);
-        wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one_s, w_, npw, sx, hp_, npw, sx, zero_s,
-                     kv + static_cast<i64>(nb) * mv, mv, sv, nks);
-        wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one_s, p_, npw, sx, hp_, npw, sx, zero_s,
-                     kv + static_cast<i64>(nb) * mv + nb, mv, sv, nks);
+        wave_gemm(dev_, real, 'C', 'N', nb, na, npw, one_s, rs_, npw, sx, p_, npw, sa, zero_s, bs + sga, nb, sb, nks);
+        wave_gemm(dev_, real, 'C', 'N', na, na, npw, one_s, w_, npw, sa, hp_, npw, sa, zero_s,
+                     kv + static_cast<i64>(na) * mv, mv, sv, nks);
+        wave_gemm(dev_, real, 'C', 'N', na, na, npw, one_s, p_, npw, sa, hp_, npw, sa, zero_s,
+                     kv + static_cast<i64>(na) * mv + na, mv, sv, nks);
       }
     }
     parallel_for(dev_, static_cast<i64>(nks) * sm, [=] __device__(i64 idx) {
@@ -305,7 +329,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
           const c32 k = kv[ks * sv + static_cast<i64>(j) * mv + (row - nb)];
           val = c64{static_cast<double>(k.re), static_cast<double>(k.im)};
           // a column the orthonormalisation removed is zero: keep its (decoupled) Ritz value out of the way
-          if (row - nb == j && d_alive[(j / nb) * nvec + ks * nb + j % nb] < 0.5) val = c64{kDeadColumnEnergy, 0.0};
+          if (row - nb == j && d_alive[(j / na) * nsearch + ks * na + j % na] < 0.5) val = c64{kDeadColumnEnergy, 0.0};
         }
       }
       g[idx] = val;
@@ -326,11 +350,11 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     // the step V c_v and H V c_v in single precision: the next conjugate directions
     {
       ScopedTimer timer(dev_, "tail: step (single GEMM)");
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, w_, npw, sx, cv, mv, scv, zero_s, tp_, npw, sx, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, hw_, npw, sx, cv, mv, scv, zero_s, thp_, npw, sx, nks);
+      wave_gemm(dev_, real, 'N', 'N', npw, nb, na, one_s, w_, npw, sa, cv, mv, scv, zero_s, tp_, npw, sx, nks);
+      wave_gemm(dev_, real, 'N', 'N', npw, nb, na, one_s, hw_, npw, sa, cv, mv, scv, zero_s, thp_, npw, sx, nks);
       if (have_p) {
-        wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, p_, npw, sx, cv + nb, mv, scv, one_s, tp_, npw, sx, nks);
-        wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, hp_, npw, sx, cv + nb, mv, scv, one_s, thp_, npw, sx, nks);
+        wave_gemm(dev_, real, 'N', 'N', npw, nb, na, one_s, p_, npw, sa, cv + na, mv, scv, one_s, tp_, npw, sx, nks);
+        wave_gemm(dev_, real, 'N', 'N', npw, nb, na, one_s, hp_, npw, sa, cv + na, mv, scv, one_s, thp_, npw, sx, nks);
       }
     }
     // Exact orthonormality of the new block X c + T (T = V c_v as stored): with F = X^H T and c = c_x - F,

@@ -83,6 +83,10 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "mix_ldos") params.scf.mixer.ldos = v;
   else if (key == "mix_ldos_model") params.scf.mixer.ldos_model = v;
   else if (key == "eig_iter") params.scf.eig_iter = v;
+  else if (key == "shrink") {
+    LDFT_REQUIRE(v >= 0 && v <= 2, "shrink must be 0 (never), 1 (the tail solver) or 2 (the single-precision phase as well)");
+    params.scf.shrink = v;
+  }
   else if (key == "precond") {
     LDFT_REQUIRE(v >= 0 && v <= 2, "precond must be 0 (kinetic), 1 (the Hamiltonian's diagonal, guarded) or 2 (always)");
     params.scf.precond = v;

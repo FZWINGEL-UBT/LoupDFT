@@ -20,6 +20,14 @@
 
 namespace ldft {
 
+// The bands an iteration searches along (EigenOptions::shrink): those whose weighted residual is above a
+// fifth of the target and the first two from band nconv on. Returns the search width: nband (all bands;
+// `selected` untouched) or the largest number of wanted bands of a channel, in fours (the transforms are
+// planned per batch size), with selected[nks][width] ascending per channel; a channel with fewer wanted
+// bands takes its largest other residuals along. norms: squared residual norms [nks][nband].
+int select_search_bands(const EigenOptions& opt, const std::vector<double>& norms, int nks, int nband, int nconv,
+                        std::vector<i32>& selected);
+
 // Ten device blocks of nks * nband * npw_pad double-complex elements.
 class WaveBlocks {
  public:

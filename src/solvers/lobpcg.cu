@@ -80,6 +80,42 @@ void Lobpcg<R>::adopt(const Cplx<S>* src) {
     if (i != dst) *roles[r++] = static_cast<C*>(blocks_.block(i));
 }
 
+int select_search_bands(const EigenOptions& opt, const std::vector<double>& norms, int nks, int nband, int nconv,
+                        std::vector<i32>& selected) {
+  const int nb = nband;
+  if (!opt.shrink || !opt.weights) return nb;
+  std::vector<char> wanted(static_cast<std::size_t>(nks) * nb);
+  int widest = 0;
+  for (int ks = 0; ks < nks; ++ks) {
+    int count = 0;
+    for (int b = 0; b < nb; ++b) {
+      const std::size_t v = static_cast<std::size_t>(ks) * nb + b;
+      wanted[v] = (b >= nconv && b < nconv + 2) || (*opt.weights)[v] * std::sqrt(norms[v]) > 0.2 * opt.tol;
+      count += wanted[v];
+    }
+    widest = std::max(widest, count);
+  }
+  const int width = std::min(nb, (widest + 3) / 4 * 4);
+  if (widest == 0 || width >= nb) return nb;
+  selected.resize(static_cast<std::size_t>(nks) * width);
+  std::vector<int> others;
+  for (int ks = 0; ks < nks; ++ks) {
+    const std::size_t v0 = static_cast<std::size_t>(ks) * nb;
+    others.clear();
+    int count = 0;
+    for (int b = 0; b < nb; ++b) {
+      if (wanted[v0 + b]) ++count;
+      else others.push_back(b);
+    }
+    std::stable_sort(others.begin(), others.end(), [&](int a, int b) { return norms[v0 + a] > norms[v0 + b]; });
+    for (int j = 0; j < width - count; ++j) wanted[v0 + others[j]] = 1;
+    i32* out = &selected[static_cast<std::size_t>(ks) * width];
+    for (int b = 0; b < nb; ++b)
+      if (wanted[v0 + b]) *out++ = b;
+  }
+  return width;
+}
+
 namespace {
 
 // One block v[nks][m][npw] (and hv alike) made orthonormal; see orthonormalize_search_blocks.
@@ -240,6 +276,8 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
   double* d_w = ar.alloc<double>(static_cast<i64>(nks) * mmax);
   double* d_alive = ar.alloc<double>(2 * nvec);  // columns of W, then of P, that the orthonormalisation kept
   std::vector<double> norms(nvec);
+  i32* d_sel = ar.alloc<i32>(nvec);  // the bands searched along (EigenOptions::shrink)
+  std::vector<i32> selected;
 
   // Hermitian eigenproblem of small matrices a[nks][m][m] in the working precision, solved in double
   auto small_eig = [&](C* a, int m, double* w) {
@@ -317,50 +355,78 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
       const double re = x[v * npw + g].re, im = x[v * npw + g].im;
       return t < 1e29 ? t * (re * re + im * im) : 0.0;
     }, d_ekin);
-    parallel_for(dev_, nvec * npw, [=] __device__(i64 i) {
-      const i64 v = i / npw;
-      const int g = static_cast<int>(i % npw);
-      const int ik = static_cast<int>((v / nb) % nk);
-      const double ek = d_ekin[v] > 1e-12 ? d_ekin[v] : 1.0;
-      const double xk = kin[static_cast<i64>(ik) * npw + g] / (1.5 * ek);
-      const double pp = 27.0 + xk * (18.0 + xk * (12.0 + 8.0 * xk));
-      double pre = xk < 1e20 ? pp / (pp + 16.0 * xk * xk * xk * xk) : 0.0;
-      if (av) {
-        const i64 spin = v / (static_cast<i64>(nb) * nk);
-        const double t = kin[static_cast<i64>(ik) * npw + g];
-        const double d = t * (1.0 + av[2 * spin + 1]) + av[2 * spin] - eps[v];
-        pre = t < 1e29 ? 1.0 / (eta + 0.5 * (d + hypot(d, eta))) : 0.0;
+    // the search block: all bands, or those with something to gain (never with an overlap: S W, S P)
+    const int na = ov ? nb : select_search_bands(opt, norms, nks, nb, nconv, selected);
+    const i32* sel = na < nb ? d_sel : nullptr;
+    if (sel) dev_.upload(d_sel, selected.data(), selected.size() * sizeof(i32));
+    const i64 nsearch = static_cast<i64>(nks) * na, sa = static_cast<i64>(na) * npw, nw = nsearch * npw;
+    const i64 sga = static_cast<i64>(nb) * na;
+    {
+      // the searched bands' residuals, preconditioned, packed into a free block
+      C* wp = sel ? t1_ : w;
+      parallel_for(dev_, nw, [=] __device__(i64 i) {
+        const i64 col = i / npw, ks = col / na;
+        const i64 v = ks * nb + (sel ? sel[col] : col % na);
+        const int g = static_cast<int>(i % npw);
+        const int ik = static_cast<int>(ks % nk);
+        const double ek = d_ekin[v] > 1e-12 ? d_ekin[v] : 1.0;
+        const double xk = kin[static_cast<i64>(ik) * npw + g] / (1.5 * ek);
+        const double pp = 27.0 + xk * (18.0 + xk * (12.0 + 8.0 * xk));
+        double pre = xk < 1e20 ? pp / (pp + 16.0 * xk * xk * xk * xk) : 0.0;
+        if (av) {
+          const i64 spin = ks / nk;
+          const double t = kin[static_cast<i64>(ik) * npw + g];
+          const double d = t * (1.0 + av[2 * spin + 1]) + av[2 * spin] - eps[v];
+          pre = t < 1e29 ? 1.0 / (eta + 0.5 * (d + hypot(d, eta))) : 0.0;
+        }
+        const double nrm = d_norm[v] > 0.0 ? 1.0 / sqrt(d_norm[v]) : 0.0;
+        wp[i] = w[v * npw + g] * static_cast<R>(pre * nrm);
+      });
+      if (sel) {
+        std::swap(w_, t1_);
+        if (have_p) {
+          // the conjugate directions of the searched bands, packed alike (the last step holds all bands')
+          const C *p = p_, *hp = hp_;
+          C *tp = t3_, *thp = t4_;
+          parallel_for(dev_, nw, [=] __device__(i64 i) {
+            const i64 col = i / npw;
+            const i64 src = ((col / na) * nb + sel[col]) * npw + i % npw;
+            tp[i] = p[src];
+            thp[i] = hp[src];
+          });
+          std::swap(p_, t3_);
+          std::swap(hp_, t4_);
+        }
       }
-      const double nrm = d_norm[v] > 0.0 ? 1.0 / sqrt(d_norm[v]) : 0.0;
-      w[i] = w[i] * static_cast<R>(pre * nrm);
-    });
-    project_out(dev_, x_, nb, w_, nb, nks, npw, real, ov ? sx_ : nullptr);
-    project_out(dev_, x_, nb, w_, nb, nks, npw, real, ov ? sx_ : nullptr);
+    }
+    w = w_;
+    project_out(dev_, x_, nb, w_, na, nks, npw, real, ov ? sx_ : nullptr);
+    project_out(dev_, x_, nb, w_, na, nks, npw, real, ov ? sx_ : nullptr);
     // unit columns again after the projection
-    reduce_rows(dev_, nvec, npw, [=] __device__(i64 v, i64 g) {
+    reduce_rows(dev_, nsearch, npw, [=] __device__(i64 v, i64 g) {
       const double re = w[v * npw + g].re, im = w[v * npw + g].im;
       return re * re + im * im;
     }, d_norm);
-    parallel_for(dev_, nvec * npw, [=] __device__(i64 i) {
+    parallel_for(dev_, nw, [=] __device__(i64 i) {
       const double n2 = d_norm[i / npw];
       w[i] = w[i] * static_cast<R>(n2 > 0.0 ? 1.0 / sqrt(n2) : 0.0);
     });
-    ham_.apply(w_, hw_, nb);
+    ham_.apply(w_, hw_, na);
     if (ov) ham_.apply_s(w_, sw_, nb);
     if (have_p) {
       // P <- P - X (X^H S P), and H P, S P alike
       ScopedTimer timer(dev_, std::is_same_v<R, double> ? "project out (GEMM)" : "project out (GEMM, single)");
-      wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, ov ? sx_ : x_, npw, sx, p_, npw, sx, zero, cc, nb, sg, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, minus, x_, npw, sx, cc, nb, sg, one, p_, npw, sx, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, minus, hx_, npw, sx, cc, nb, sg, one, hp_, npw, sx, nks);
+      wave_gemm(dev_, real, 'C', 'N', nb, na, npw, one, ov ? sx_ : x_, npw, sx, p_, npw, sa, zero, cc, nb, sga, nks);
+      wave_gemm(dev_, real, 'N', 'N', npw, na, nb, minus, x_, npw, sx, cc, nb, sga, one, p_, npw, sa, nks);
+      wave_gemm(dev_, real, 'N', 'N', npw, na, nb, minus, hx_, npw, sx, cc, nb, sga, one, hp_, npw, sa, nks);
       if (ov) wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, minus, sx_, npw, sx, cc, nb, sg, one, sp_, npw, sx, nks);
     }
-    orthonormalize_search_blocks(dev_, w_, hw_, p_, hp_, nks, nb, npw, have_p, t1_, d_alive, d_alive + nvec, real,
+    orthonormalize_search_blocks(dev_, w_, hw_, p_, hp_, nks, na, npw, have_p, t1_, d_alive, d_alive + nsearch, real,
                                  ov ? sw_ : nullptr, ov ? sp_ : nullptr);
 
-    // Rayleigh-Ritz in span[X, W, P]
+    // Rayleigh-Ritz in span[X, W, P]: X with all bands, W and P with the searched ones
     const int nblk = have_p ? 3 : 2;
-    const int m = nblk * nb;
+    const int m = nb + (nblk - 1) * na;
     const i64 sm = static_cast<i64>(m) * m;
     {
       ScopedTimer rr_timer(dev_, std::is_same_v<R, double> ? "Rayleigh-Ritz (GEMM + eig)"
@@ -368,16 +434,18 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
       const C* v[3] = {x_, w_, p_};
       const C* hv[3] = {hx_, hw_, hp_};
       const C* sv[3] = {sx_, sw_, sp_};
+      const int wd[3] = {nb, na, na}, off[3] = {0, nb, nb + na};
+      const i64 st[3] = {sx, sa, sa};
       dev_.zero(hs, static_cast<std::size_t>(nks) * sm * sizeof(C));
       for (int a = 0; a < nblk; ++a)
         for (int b = a; b < nblk; ++b)
-          wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, v[a], npw, sx, hv[b], npw, sx, zero,
-                       hs + static_cast<i64>(b) * nb * m + a * nb, m, sm, nks);
+          wave_gemm(dev_, real, 'C', 'N', wd[a], wd[b], npw, one, v[a], npw, st[a], hv[b], npw, st[b], zero,
+                       hs + static_cast<i64>(off[b]) * m + off[a], m, sm, nks);
       // a column the orthonormalisation removed is zero: keep its (decoupled) Ritz value out of the way
       parallel_for(dev_, static_cast<i64>(nks) * (m - nb), [=] __device__(i64 i) {
         const i64 ks = i / (m - nb);
         const int j = static_cast<int>(i % (m - nb));
-        if (d_alive[(j / nb) * nvec + ks * nb + j % nb] < 0.5) {
+        if (d_alive[(j / na) * nsearch + ks * na + j % na] < 0.5) {
           const i64 d = ks * sm + static_cast<i64>(nb + j) * m + nb + j;
           hs[d] = C{static_cast<R>(kDeadColumnEnergy), 0};
         }
@@ -386,13 +454,13 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
       // new X and H X from all blocks; new P and H P from W and P only
       for (int a = 0; a < nblk; ++a) {
         const C beta = a == 0 ? zero : one;
-        wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, v[a], npw, sx, hs + a * nb, m, sm, beta, t1_, npw, sx, nks);
-        wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hv[a], npw, sx, hs + a * nb, m, sm, beta, t2_, npw, sx, nks);
+        wave_gemm(dev_, real, 'N', 'N', npw, nb, wd[a], one, v[a], npw, st[a], hs + off[a], m, sm, beta, t1_, npw, sx, nks);
+        wave_gemm(dev_, real, 'N', 'N', npw, nb, wd[a], one, hv[a], npw, st[a], hs + off[a], m, sm, beta, t2_, npw, sx, nks);
         if (ov) wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sv[a], npw, sx, hs + a * nb, m, sm, beta, t5_, npw, sx, nks);
         if (a >= 1) {
           const C beta_p = a == 1 ? zero : one;
-          wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, v[a], npw, sx, hs + a * nb, m, sm, beta_p, t3_, npw, sx, nks);
-          wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hv[a], npw, sx, hs + a * nb, m, sm, beta_p, t4_, npw, sx, nks);
+          wave_gemm(dev_, real, 'N', 'N', npw, nb, wd[a], one, v[a], npw, st[a], hs + off[a], m, sm, beta_p, t3_, npw, sx, nks);
+          wave_gemm(dev_, real, 'N', 'N', npw, nb, wd[a], one, hv[a], npw, st[a], hs + off[a], m, sm, beta_p, t4_, npw, sx, nks);
           if (ov)
             wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sv[a], npw, sx, hs + a * nb, m, sm, beta_p, t6_, npw, sx,
                       nks);

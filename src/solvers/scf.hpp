@@ -61,6 +61,12 @@ struct ScfOptions {
   // instead of 24 steps with the diagonal from the start, metallic Li54 8% more H applications).
   int precond = 1;
   double precond_eta = 0.3;     // Ha
+  // The eigensolver searches only along the bands that still have something to gain (EigenOptions::shrink),
+  // once the occupations are known and none is fractional (as precond): 0 never, 1 in the double-precision
+  // tail, 2 in the single-precision phase as well. There it costs SCF steps: far from self-consistency the
+  // empty bands' directions are part of what the next density is made of (Si64 PBE 17 -> 20 steps, and no
+  // fewer applications of H; in the tail alone 17 steps and 7% fewer).
+  int shrink = 1;
   double eig_tol_floor = 1e-11; // residual norm the eigensolver is never asked to go below
   double eig_tol_factor = 0.1;  // residual norm asked of the eigensolver, as a fraction of the density error
   // A step whose eigenvector residual is more than eig_noise_ratio times its density error measured the

@@ -350,6 +350,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     dopt.nconv = nconv;
     if (!eig_weight.empty()) dopt.weights = &eig_weight;
     if (opt.precond == 2 || (opt.precond == 1 && !eig_weight.empty() && !fractional)) dopt.precond_eta = opt.precond_eta;
+    dopt.shrink = !eig_weight.empty() && !fractional && (opt.shrink == 2 || (opt.shrink == 1 && !single));
     dopt.max_iter = it == 1 ? 2 * opt.eig_iter : opt.eig_iter;
     dopt.tol = it == 1 && !restart ? 1e-2 : std::min(1e-2, std::max(opt.eig_tol_floor, opt.eig_tol_factor * rho_err));
     if (single)
