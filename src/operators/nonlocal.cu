@@ -173,7 +173,8 @@ void NonlocalProjectors::update(const AtomList& atoms) {
   if (d_table32_) convert_complex(dev_, d_table_, d_table32_, static_cast<i64>(nk) * nproj * npw);
 }
 
-void NonlocalProjectors::strain_table(const AtomList& atoms, int ea, int eb, c64* out) const {
+void NonlocalProjectors::contract_strain(const AtomList& atoms, const c64* y, int nspin, double* out6) const {
+  for (int c = 0; c < 6; ++c) out6[c] = 0.0;
   if (nproj_ == 0) return;
   const int nk = basis_.nk(), nproj = nproj_, npw = npw_pad_;
   const double* kpg = basis_.d_kpg();
@@ -186,15 +187,13 @@ void NonlocalProjectors::strain_table(const AtomList& atoms, int ea, int eb, c64
   const i32* p_lm = d_proj_lm_;
   const double pref = 4.0 * 3.14159265358979323846 / std::sqrt(basis_.lattice().volume());
   const bool half = basis_.gamma_half();  // the scaling of the half sphere, as in update()
-  parallel_for(dev_, static_cast<i64>(nk) * nproj * npw, [=] __device__(i64 i) {
+  const i64 stride = static_cast<i64>(nk) * nproj * npw;
+  const auto sum = reduce_sum<6>(dev_, stride, [=] __device__(i64 i, double* acc) {
     const int g = static_cast<int>(i % npw);
     const int p = static_cast<int>((i / npw) % nproj);
     const int ik = static_cast<int>(i / (static_cast<i64>(npw) * nproj));
     const i64 kg = static_cast<i64>(ik) * npw + g;
-    if (fidx[kg] < 0) {
-      out[i] = c64{0.0, 0.0};
-      return;
-    }
+    if (fidx[kg] < 0) return;
     const double qv[3] = {kpg[3 * kg], kpg[3 * kg + 1], kpg[3 * kg + 2]};
     const double q = sqrt(qv[0] * qv[0] + qv[1] * qv[1] + qv[2] * qv[2]);
     const int l = p_l[p];
@@ -216,7 +215,6 @@ void NonlocalProjectors::strain_table(const AtomList& atoms, int ea, int eb, c64
     } else if (l == 0) {
       f = rad * 0.28209479177387814;
     }
-    const double val = -(ea == eb ? 0.5 * f : 0.0) - 0.5 * (qv[eb] * df[ea] + qv[ea] * df[eb]);
     const int at = p_atom[p];
     const double ph = -(qv[0] * cart[3 * at] + qv[1] * cart[3 * at + 1] + qv[2] * cart[3 * at + 2]);
     double sn, cs;
@@ -228,8 +226,17 @@ void NonlocalProjectors::strain_table(const AtomList& atoms, int ea, int eb, c64
       case 2: v = c64{-cs, -sn}; break;
       default: v = c64{-sn, cs}; break;
     }
-    out[i] = v * (pref * val * (half && g > 0 ? 1.4142135623730951 : 1.0));
+    c64 w = y[i];
+    if (nspin == 2) w = w + y[stride + i];
+    const double factor =
+        2.0 * pref * (half && g > 0 ? 1.4142135623730951 : 1.0) * (v.re * w.re + v.im * w.im);
+    const int row[6] = {0, 1, 2, 1, 0, 0}, col[6] = {0, 1, 2, 2, 2, 1};
+    for (int c = 0; c < 6; ++c) {
+      const int ea = row[c], eb = col[c];
+      acc[c] += factor * (-(ea == eb ? 0.5 * f : 0.0) - 0.5 * (qv[eb] * df[ea] + qv[ea] * df[eb]));
+    }
   });
+  for (int c = 0; c < 6; ++c) out6[c] = sum[c];
 }
 
 template <class R>

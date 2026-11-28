@@ -63,9 +63,13 @@ class NonlocalProjectors {
   template <class R>
   void apply_d(const Cplx<R>* p, Cplx<R>* dp, i64 nvec, int nband) const;
 
-  // Strain derivative of the table, d B / d eps_ab (symmetric strain), into out[nk][nproj][npw_pad]:
-  //   -1/2 delta_ab B - 1/2 (q_b d/dq_a + q_a d/dq_b) of the radial-angular factor, times the phase.
-  void strain_table(const AtomList& atoms, int a, int b, c64* out) const;
+  // Strain derivatives of the table contracted with y[nspin][nk][nproj][npw_pad] (the stress contracts them
+  // with the bands' adjoint): out6[c] = 2 Re sum conj(y) d B / d eps_ab over spins, k-points, projectors and
+  // plane waves, for the six symmetric strains (xx, yy, zz, yz, xz, xy), where
+  //   d B / d eps_ab = -1/2 delta_ab B - 1/2 (q_b d/dq_a + q_a d/dq_b) of the radial-angular factor, times
+  // the phase. Every projector-plane-wave pair evaluates its radial table, harmonics and phase once for
+  // the six (fourth external review, 28 Nov 2026: a third of the stress of 64 atoms).
+  void contract_strain(const AtomList& atoms, const c64* y, int nspin, double* out6) const;
 
   const std::vector<int>& proj_atom() const { return proj_atom_; }
   const double* d_dmat() const { return d_dmat_; }

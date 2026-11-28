@@ -188,7 +188,6 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
     c64* dp = ar.alloc<c64>(nvec * nproj);
     c64* dpt = ar.alloc<c64>(nvec * nproj);
     c64* y = ar.alloc<c64>(static_cast<i64>(nks) * st);
-    c64* dtab = ar.alloc<c64>(static_cast<i64>(nk) * st);
     for (int s = 0; s < nspin; ++s)
       wave_gemm(dev_, real, 'C', 'N', nproj, nband, npw, c64{1.0, 0.0}, nl.d_table(), npw, nl.table_stride(),
                 psi + s * nk * sx, npw, sx, c64{0.0, 0.0}, p + s * nk * sp, nproj, sp, nk);
@@ -205,15 +204,7 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
       wave_gemm(dev_, real, 'N', 'N', npw, nproj, nband, c64{1.0, 0.0}, psi + s * nk * sx, npw, sx,
                 dpt + s * nk * sp, nband, sp, c64{0.0, 0.0}, y + s * nk * st, npw, st, nk);
     double v6[6];
-    for (int c = 0; c < 6; ++c) {
-      nl.strain_table(atoms_, kA[c], kB[c], dtab);
-      const auto s2 = reduce_sum<1>(dev_, static_cast<i64>(nks) * st, [=] __device__(i64 i, double* acc) {
-        const i64 ks = i / st;
-        const c64 d = dtab[(ks % nk) * st + i % st], yv = y[i];
-        acc[0] += d.re * yv.re + d.im * yv.im;
-      });
-      v6[c] = 2.0 * s2[0];
-    }
+    nl.contract_strain(atoms_, y, nspin, v6);
     *targets[iset] = from6(v6, -1.0 / vol);
   }
 
