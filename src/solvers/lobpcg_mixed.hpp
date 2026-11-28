@@ -52,6 +52,10 @@ class LobpcgMixed : public EigensolverT<double> {
 
   // Double-precision recomputations of H X in the last solve (the one at its start included).
   int refreshes() const { return refreshes_; }
+  // The projected eigenproblem of an iteration (up to three times the bands): 0 the batched routine, 1 the
+  // single-matrix divide and conquer, 2 only its lowest pairs, which are all the step uses (real
+  // wavefunctions only; see heev_lowest).
+  void set_tail_eig(int method) { tail_eig_ = method; }
 
  private:
   void assign(int xblock);
@@ -66,6 +70,7 @@ class LobpcgMixed : public EigensolverT<double> {
   std::vector<double> eps_;
   bool need_ortho_ = true;
   int refreshes_ = 0;
+  int tail_eig_ = 0;
   double* v_prev_ = nullptr;   // the local field H X was last made consistent with [nspin][nfft]
   double* vtau_prev_ = nullptr;  // and the v_tau, when there was one (prev_tau_)
   bool prev_tau_ = false;

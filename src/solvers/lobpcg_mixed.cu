@@ -302,7 +302,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       }
       g[idx] = val;
     });
-    heev_batched(dev_, g, m, d_w, nks, real);
+    heev_lowest(dev_, g, m, d_w, nks, real, nb, tail_eig_);  // only the lowest nb pairs are used below
     parallel_for(dev_, nks * sg, [=] __device__(i64 idx) {
       const i64 ks = idx / sg;
       const int col = static_cast<int>((idx % sg) / nb), row = static_cast<int>((idx % sg) % nb);

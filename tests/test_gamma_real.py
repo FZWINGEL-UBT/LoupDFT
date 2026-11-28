@@ -120,6 +120,22 @@ def test_the_fused_transform_is_the_default_where_the_transforms_are_pruned():
         assert s.get_i("fft_fused") == 0
 
 
+@pytest.mark.parametrize("method", [1, 2])
+def test_the_tail_solver_reaches_the_same_state_with_a_single_matrix_eigensolver(method):
+    # the projected eigenproblem by divide and conquer (1) or only its lowest pairs (2)
+    st = util.triclinic_sio()
+    out = {}
+    for m in (0, method):
+        with System(ecut=12.0, xc="pbe", nbands=12, tail_eig=m, **st) as s:
+            r = s.scf(**TIGHT)
+            assert r["converged"]
+            out[m] = (r, s.forces_and_stress())
+    (r, f), (r0, f0) = out[method], out[0]
+    assert abs(r["energy"] - r0["energy"]) < 2e-9
+    assert np.abs(f["forces"] - f0["forces"]).max() < 2e-7 and np.abs(f["stress"] - f0["stress"]).max() < 2e-8
+    assert abs(r["iterations"] - r0["iterations"]) <= 3
+
+
 def gamma_cases():
     box = 12.0
     o2 = dict(cell=box * np.eye(3), species=[util.upf("O")], atom_species=[0, 0],

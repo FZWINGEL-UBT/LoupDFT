@@ -15,6 +15,15 @@ Hamiltonian::Hamiltonian(Device& dev, WaveFft& wfft, const NonlocalProjectors& n
 }
 
 void Hamiltonian::set_potential(const double* veff, const double* vtau) {
+  if (sub_) {
+    if (veff) {
+      small_->spectral_transfer(*fine_, veff, v_small_, nspin_);
+      if (vtau) small_->spectral_transfer(*fine_, vtau, t_small_, nspin_);
+      sub_->set_potential(v_small_, vtau ? t_small_ : nullptr);
+    } else {
+      sub_->set_potential(nullptr, nullptr);
+    }
+  }
   veff_ = veff;
   vtau_ = vtau;
   if (!veff || !vtau || !tau_paired_) return;
@@ -192,6 +201,10 @@ void Hamiltonian::apply_paired(const Cplx<R>* x, Cplx<R>* out, int nband, const 
 template <class R>
 void Hamiltonian::apply_local(const Cplx<R>* x, Cplx<R>* hx, int nband) {
   LDFT_REQUIRE(veff_ != nullptr, "Hamiltonian: no potential set");
+  if (sub_) {
+    sub_->apply_local(x, hx, nband);
+    return;
+  }
   ScopedTimer timer(dev_, std::is_same_v<R, double> ? "H local (FFT)" : "H local (FFT, single)");
   if (basis_.gamma_half()) {
     LDFT_REQUIRE(!vtau_ || tau_paired_, "real wavefunctions take the meta-GGA term in its paired form");
@@ -258,6 +271,16 @@ void Hamiltonian::apply_local(const Cplx<R>* x, Cplx<R>* hx, int nband) {
 
 template <class R>
 void Hamiltonian::apply_potential(const Cplx<R>* x, Cplx<R>* out, int nband, const double* v, const double* dvtau) {
+  if (sub_) {
+    ArenaScope scope(dev_.arena());
+    const i64 n = static_cast<i64>(nspin_) * small_->nfft();
+    double* v_s = dev_.arena().alloc<double>(n);
+    double* t_s = dvtau ? dev_.arena().alloc<double>(n) : nullptr;
+    small_->spectral_transfer(*fine_, v, v_s, nspin_);
+    if (dvtau) small_->spectral_transfer(*fine_, dvtau, t_s, nspin_);
+    sub_->apply_potential(x, out, nband, v_s, t_s);
+    return;
+  }
   ScopedTimer timer(dev_, std::is_same_v<R, double> ? "potential change (FFT)" : "potential change (FFT, single)");
   if (basis_.gamma_half()) {
     apply_gamma(x, out, nband, v, dvtau, false);

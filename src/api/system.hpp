@@ -65,6 +65,9 @@ struct SystemParams {
   int real_gamma = -1;
   // real wavefunctions, single-precision phase: Rayleigh-Ritz problems solved in single precision (1) or double (0)
   int fp32_ritz = 1;
+  // a grid of their own for the wavefunctions where the density cutoff exceeds four times theirs (0: never)
+  int dual_grid = 1;
+  int tail_eig = 0;  // the mixed tail's projected eigenproblem: see LobpcgMixed::set_tail_eig
   // real wavefunctions: transforms that skip the x slabs outside the wavefunction sphere (1) or full ones (0)
   int fft_prune = 1;
   // x transforms in registers with the local product: 0 never, 1 single precision, 2 both (RTX 4000 Ada,
@@ -144,6 +147,14 @@ class System {
   std::unique_ptr<NonlocalProjectors> nonlocal_g;
   std::unique_ptr<Hamiltonian> ham_g;
   std::unique_ptr<DensityBuilder> density_g;
+  // The wavefunctions' own grid (Hamiltonian::set_dual), built where the density cutoff exceeds four times
+  // the wavefunction cutoff: the same plane-wave spheres on the grid of four times the cutoff.
+  std::unique_ptr<PwBasis> basis_w;
+  std::unique_ptr<Fft3d> fft_w;
+  std::unique_ptr<RhoGrid> grid_w;
+  std::unique_ptr<WaveFft> wfft_w;
+  std::unique_ptr<Hamiltonian> ham_w;
+  std::unique_ptr<DensityBuilder> density_w;
   i32* d_gamma_pos = nullptr;  // [npw of basis_g]: position of G in the full sphere
   i32* d_gamma_neg = nullptr;  // ... of -G
   void ensure_full();

@@ -10,6 +10,26 @@ RhoGrid::RhoGrid(Device& dev, const PwBasis& basis, Fft3d& fft)
   box_ = dev.arena().alloc<c64>(3 * n_);
 }
 
+void RhoGrid::spectral_transfer(RhoGrid& from, const double* v, double* out, int nfields) {
+  c64* src = from.box_;
+  c64* dst = box_;
+  const i64 nf = from.n_, nt = n_;
+  const int ng = ng_ < from.ng_ ? ng_ : from.ng_;
+  const i32* src_idx = from.basis_.d_rho_index();
+  const i32* dst_idx = basis_.d_rho_index();
+  const double scale = 1.0 / static_cast<double>(nf);
+  for (int s = 0; s < nfields; ++s) {
+    const double* x = v + s * nf;
+    double* y = out + s * nt;
+    parallel_for(dev_, nf, [=] __device__(i64 r) { src[r] = c64{x[r], 0.0}; });
+    from.fft_.forward(src, 1);
+    dev_.zero(dst, nt * sizeof(c64));
+    parallel_for(dev_, ng, [=] __device__(i64 g) { dst[dst_idx[g]] = src[src_idx[g]] * scale; });
+    fft_.inverse(dst, 1);
+    parallel_for(dev_, nt, [=] __device__(i64 r) { y[r] = dst[r].re; });
+  }
+}
+
 void RhoGrid::g_to_r(const c64* fg, double* fr) {
   c64* box = box_;
   const i32* idx = basis_.d_rho_index();

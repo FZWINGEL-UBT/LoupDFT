@@ -29,6 +29,7 @@
 #include "core/device.hpp"
 #include "crystal/pw_basis.hpp"
 #include "operators/nonlocal.hpp"
+#include "operators/rho_grid.hpp"
 #include "operators/wave_fft.hpp"
 
 namespace ldft {
@@ -105,7 +106,27 @@ class Hamiltonian {
   template <class R>
   void apply_fused_k(const Cplx<R>* x, Cplx<R>* out, int nband, const double* afield, const double* vtau, bool kinetic);
 
+  // A grid of their own for the wavefunctions. Plane waves of one k-point differ by vectors of kinetic
+  // energy up to four times the wavefunction cutoff, so the local part of H needs the potential (and v_tau)
+  // only on that sphere, and the grid that holds it is enough. With a larger density cutoff (ultrasoft
+  // data sets: eight to twelve times) the fields live on a finer grid: set_potential then carries them to
+  // the small one, and the local part is applied by `on_small`, a Hamiltonian on that grid (fourth
+  // external review, 28 Nov 2026: 15 to 24% of an SCF at eight and twelve times the cutoff). Everything
+  // else (projectors, tau stress) stays with this object and the fine grid.
+  void set_dual(RhoGrid& fine, RhoGrid& small, Hamiltonian& on_small) {
+    fine_ = &fine;
+    small_ = &small;
+    sub_ = &on_small;
+    v_small_ = dev_.arena().alloc<double>(static_cast<i64>(nspin_) * small.nfft());
+    t_small_ = dev_.arena().alloc<double>(static_cast<i64>(nspin_) * small.nfft());
+  }
+  bool dual() const { return sub_ != nullptr; }
+
  private:
+  RhoGrid* fine_ = nullptr;
+  RhoGrid* small_ = nullptr;
+  Hamiltonian* sub_ = nullptr;
+  double *v_small_ = nullptr, *t_small_ = nullptr;
   Device& dev_;
   const PwBasis& basis_;
   WaveFft& wfft_;

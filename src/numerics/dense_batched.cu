@@ -163,6 +163,66 @@ void heev_batched(Device& dev, c64* a, int n, double* w, int batch, bool real_va
   }
 }
 
+namespace {
+
+// one real symmetric matrix (stored complex): method 1 all pairs, 2 the nlowest lowest
+void syev_real_one(Device& dev, c64* a, int n, double* w, int nlowest, int method) {
+  ArenaScope scope(dev.arena());
+  const i64 nn = static_cast<i64>(n) * n;
+  double* r = dev.arena().alloc<double>(nn);
+  parallel_for(dev, nn, [=] __device__(i64 i) { r[i] = a[i].re; });
+  cusolverDnParams_t params = nullptr;
+  LDFT_LIB("cuSOLVER", cusolverDnCreateParams(&params));
+  std::size_t wdev = 0, whost = 0;
+  int* info = dev.arena().alloc<int>(1);
+  const bool range = method == 2 && nlowest > 0 && nlowest < n;
+  double vl = 0.0, vu = 0.0;
+  int64_t found = 0;
+  int status;
+  if (range)
+    status = cusolverDnXsyevdx_bufferSize(dev.solver(), params, CUSOLVER_EIG_MODE_VECTOR, CUSOLVER_EIG_RANGE_I,
+                                          CUBLAS_FILL_MODE_UPPER, n, CUDA_R_64F, r, n, &vl, &vu, 1, nlowest, &found,
+                                          CUDA_R_64F, w, CUDA_R_64F, &wdev, &whost);
+  else
+    status = cusolverDnXsyevd_bufferSize(dev.solver(), params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER, n,
+                                         CUDA_R_64F, r, n, CUDA_R_64F, w, CUDA_R_64F, &wdev, &whost);
+  if (status != 0) {
+    cusolverDnDestroyParams(params);
+    LDFT_FAIL("cuSOLVER status " << status << " sizing the single-matrix eigensolver");
+  }
+  void* bdev = dev.arena().alloc_bytes(wdev > 0 ? wdev : 256);
+  std::vector<char> bhost(whost);
+  if (range)
+    status = cusolverDnXsyevdx(dev.solver(), params, CUSOLVER_EIG_MODE_VECTOR, CUSOLVER_EIG_RANGE_I,
+                               CUBLAS_FILL_MODE_UPPER, n, CUDA_R_64F, r, n, &vl, &vu, 1, nlowest, &found, CUDA_R_64F, w,
+                               CUDA_R_64F, bdev, wdev, whost ? bhost.data() : nullptr, whost, info);
+  else
+    status = cusolverDnXsyevd(dev.solver(), params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER, n, CUDA_R_64F, r,
+                              n, CUDA_R_64F, w, CUDA_R_64F, bdev, wdev, whost ? bhost.data() : nullptr, whost, info);
+  cusolverDnDestroyParams(params);
+  LDFT_REQUIRE(status == 0, "cuSOLVER status " << status << " in the single-matrix eigensolver");
+  int h = 0;
+  dev.download(&h, info, sizeof(int));
+  LDFT_REQUIRE(h == 0, "the single-matrix eigensolver failed (info " << h << ")");
+  LDFT_REQUIRE(!range || found == nlowest, "the eigensolver found " << found << " of " << nlowest << " pairs");
+  const i64 kept = range ? static_cast<i64>(nlowest) * n : nn;
+  parallel_for(dev, nn, [=] __device__(i64 i) { a[i] = c64{i < kept ? r[i] : 0.0, 0.0}; });
+  dev.sync();  // r is scratch
+}
+
+}  // namespace
+
+void heev_lowest(Device& dev, c64* a, int n, double* w, int batch, bool real_valued, int nlowest, int method) {
+  if (method == 0 || !real_valued) {
+    heev_batched(dev, a, n, w, batch, real_valued);
+    return;
+  }
+  if (batch == 0 || n == 0) return;
+  ScopedTimer timer(dev, "dense eigensolver");
+  const i64 nn = static_cast<i64>(n) * n;
+  for (int b = 0; b < batch; ++b) syev_real_one(dev, a + b * nn, n, w + static_cast<i64>(b) * n, nlowest, method);
+}
+
 void heev_complex_chunk(Device& dev, c64* a, int n, double* w, int batch) {
   ArenaScope scope(dev.arena());
   cusolverDnParams_t params = nullptr;

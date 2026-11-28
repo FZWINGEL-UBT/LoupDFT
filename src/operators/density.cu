@@ -11,6 +11,16 @@ DensityBuilder::DensityBuilder(Device& dev, WaveFft& wfft, int nspin)
 
 template <class R>
 void DensityBuilder::build(const Cplx<R>* x, const double* weight, int nband, double* rho, double* tau, int nused) {
+  if (sub_) {
+    ArenaScope scope(dev_.arena());
+    const i64 n = static_cast<i64>(nspin_) * small_->nfft();
+    double* rho_s = dev_.arena().alloc<double>(n);
+    double* tau_s = tau ? dev_.arena().alloc<double>(n) : nullptr;
+    sub_->build(x, weight, nband, rho_s, tau_s, nused);
+    fine_->spectral_transfer(*small_, rho_s, rho, nspin_);
+    if (tau) fine_->spectral_transfer(*small_, tau_s, tau, nspin_);
+    return;
+  }
   ScopedTimer timer(dev_, "density");
   const int nk = basis_.nk();
   const i64 n = basis_.nfft();

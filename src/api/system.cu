@@ -20,7 +20,7 @@ bool build_time_key(const std::string& key) {
   static const char* const names[] = {"ecut", "ecut_rho", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin",
                                       "chefsi_degree", "symmetry_all_translations", "gemm_emulation",
                                       "gemm_mantissa_bits", "xc", "eigensolver", "precision",
-                                      "tau_gradient_form", "real_gamma", "fp32_ritz",
+                                      "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid",
                                       "fft_prune", "fft_fused"};
   for (const char* n : names)
     if (key == n) return true;
@@ -91,6 +91,11 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "tau_gradient_form") params.tau_gradient_form = v;
   else if (key == "real_gamma") params.real_gamma = v;
   else if (key == "fp32_ritz") params.fp32_ritz = v;
+  else if (key == "dual_grid") params.dual_grid = static_cast<int>(v);
+  else if (key == "tail_eig") {
+    LDFT_REQUIRE(v >= 0 && v <= 2, "tail_eig is 0, 1 or 2");
+    params.tail_eig = static_cast<int>(v);
+  }
   else if (key == "fft_prune") params.fft_prune = v;
   else if (key == "fft_fused") params.fft_fused = v;
   else if (key == "symmetry_all_translations") symmetry_all_translations = v != 0;
@@ -158,6 +163,12 @@ std::size_t System::estimate_arena_bytes() const {
   bytes += (7.0 * nspin + 4.0) * n * 8.0 + 4.0 * ng * 16.0;   // potential scratch (gradients, h, divergence)
   bytes += psi + 4.0 * nks * nb * nproj * 16.0;               // forces / stress scratch
   if (gamma_real) bytes += nks * nb * npw_full * 16.0 + nproj * npw_full * 16.0 + nspin * static_cast<double>(n) * 8.0;
+  if (params.dual_grid != 0 && basis->ecut_rho() > 4.0 * params.ecut * (1.0 + 1e-12)) {
+    // the wavefunctions' own grid: its transforms' work area, boxes, basis arrays and field copies
+    const auto d = PwBasis::default_fft_dims(have_basis_cell ? Lattice(basis_cell) : lat, params.ecut);
+    const double ns = static_cast<double>(d[0]) * d[1] * d[2];
+    bytes += (batch + 3.0) * ns * 16.0 + 8.0 * nspin * ns * 8.0 + nk * npw * 36.0 + ng * 36.0;
+  }
   if (ultrasoft) {
     // S X, S W, S P and two targets in both precisions; the Q_ij(G) tables of the species
     bytes += 7.5 * psi;
@@ -328,6 +339,32 @@ void System::commit() {
     density->set_tau_form(params.tau_gradient_form == 0);
   }
   Hamiltonian* const ham_scf = &scf_ham();  // (the name ham below: the one the solvers and the SCF use)
+  if (params.dual_grid != 0 && basis->ecut_rho() > 4.0 * params.ecut * (1.0 + 1e-12)) {
+    // the same plane-wave spheres on the grid of four times the wavefunction cutoff
+    auto bw = std::make_unique<PwBasis>(lat, params.ecut, kfrac, kweight, std::array<int, 3>{0, 0, 0},
+                                        have_basis_cell ? &blat : nullptr, gamma_real);
+    const auto& small = bw->rho_sphere().miller;
+    const auto& fine = basis->rho_sphere().miller;
+    bool fits = bw->nfft() < basis->nfft() && small.size() <= fine.size() &&
+                std::equal(small.begin(), small.end(), fine.begin());
+    for (int k = 0; fits && k < basis->nk(); ++k) fits = bw->sphere(k).miller == ham_scf->basis().sphere(k).miller;
+    if (fits) {
+      basis_w = std::move(bw);
+      basis_w->upload(*dev);
+      const auto d = basis_w->fft_dims();
+      fft_w = std::make_unique<Fft3d>(*dev, d[0], d[1], d[2], std::max(batch, 3));
+      grid_w = std::make_unique<RhoGrid>(*dev, *basis_w, *fft_w);
+      wfft_w = std::make_unique<WaveFft>(*dev, *basis_w, *fft_w, batch, wfft->buffer());
+      wfft_w->set_pruning(params.fft_prune != 0);
+      wfft_w->set_fused(params.fft_fused);
+      ham_w = std::make_unique<Hamiltonian>(*dev, *wfft_w, ham_scf->nonlocal(), params.nspin);
+      ham_w->set_tau_form(params.tau_gradient_form == 0);
+      ham_scf->set_dual(*grid, *grid_w, *ham_w);
+      density_w = std::make_unique<DensityBuilder>(*dev, *wfft_w, params.nspin);
+      density_w->set_tau_form(params.tau_gradient_form == 0);
+      (gamma_real ? *density_g : *density).set_dual(*grid, *grid_w, *density_w);
+    }
+  }
   std::function<void()> promote, demote;
   if (params.eigensolver == "lobpcg") {
     blocks = std::make_unique<WaveBlocks>(
@@ -345,6 +382,7 @@ void System::commit() {
       // single precision first; then double-precision vectors with single-precision search directions
       auto tail = std::make_unique<LobpcgMixed>(*dev, *ham_scf, nbands, *blocks);
       solver32 = std::make_unique<Lobpcg<float>>(*dev, *ham_scf, nbands, *blocks);
+      tail->set_tail_eig(params.tail_eig);
       LobpcgMixed* s64 = tail.get();
       Lobpcg<float>* s32 = solver32.get();
       promote = [s64, s32] { s64->adopt(s32->psi()); };
@@ -625,6 +663,8 @@ i64 System::get_i(const std::string& key) const {
   if (key == "nmax") return (nonlocal ? nonlocal : nonlocal_g)->nmax();
   if (key == "real_gamma") return gamma_real ? 1 : 0;
   if (key == "fft_prune") return wfft_g && wfft_g->pruned() ? 1 : 0;
+  if (key == "dual_grid") return basis_w ? 1 : 0;
+  if (key == "fft1_wave") return (basis_w ? basis_w : basis)->fft_dims()[0];
   if (key == "fft_fused") {
     // the transforms of the wavefunctions the SCF solves for: real ones at Gamma, complex ones otherwise
     if (wfft_g) return wfft_g->fused<double>() ? 2 : wfft_g->fused<float>() ? 1 : 0;

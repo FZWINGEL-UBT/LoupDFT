@@ -21,6 +21,7 @@
 #pragma once
 #include "core/device.hpp"
 #include "crystal/pw_basis.hpp"
+#include "operators/rho_grid.hpp"
 #include "operators/wave_fft.hpp"
 
 namespace ldft {
@@ -36,8 +37,19 @@ class DensityBuilder {
   template <class R>
   void build(const Cplx<R>* x, const double* weight, int nband, double* rho, double* tau = nullptr, int nused = -1);
   void set_tau_form(bool paired) { tau_paired_ = paired; }
+  // A grid of their own for the wavefunctions (see Hamiltonian::set_dual): build() then lets `on_small`
+  // accumulate on the small grid, where the density and tau of the wavefunctions are exact, and carries
+  // them to this builder's fine grid by their Fourier coefficients.
+  void set_dual(RhoGrid& fine, RhoGrid& small, DensityBuilder& on_small) {
+    fine_ = &fine;
+    small_ = &small;
+    sub_ = &on_small;
+  }
 
  private:
+  RhoGrid* fine_ = nullptr;
+  RhoGrid* small_ = nullptr;
+  DensityBuilder* sub_ = nullptr;
   Device& dev_;
   const PwBasis& basis_;
   WaveFft& wfft_;

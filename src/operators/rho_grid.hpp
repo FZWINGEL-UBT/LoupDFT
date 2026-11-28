@@ -18,6 +18,11 @@ class RhoGrid {
   int ng() const { return ng_; }
   Fft3d& fft() { return fft_; }
 
+  // out[nfields][nfft of this grid] = the fields v[nfields][nfft of from], carried over by their Fourier
+  // coefficients on the smaller of the two density spheres (the other coefficients are dropped or zero).
+  // The smaller sphere's plane waves must be the first ones of the larger sphere, in the same order.
+  void spectral_transfer(RhoGrid& from, const double* v, double* out, int nfields);
+
   // f(r) from f(G) (the real part; the imaginary part vanishes for Hermitian f(G))
   void g_to_r(const c64* fg, double* fr);
   // f(G) = (1/N) sum_r f(r) exp(-i G.r), truncated to the sphere

@@ -33,6 +33,12 @@ inline constexpr int kHeevChunk = 64;
 // Scratch one call needs at most (bytes), for the arena's size.
 std::size_t heev_workspace_bound(int n, int batch);
 void heev_batched(Device& dev, c64* a, int n, double* w, int batch, bool real_valued = false);
+
+// The same for callers that need only the lowest eigenpairs (a Rayleigh-Ritz step keeps a third of them).
+// method 0: heev_batched. 1: cuSOLVER's divide and conquer, one matrix at a time. 2: its selected-range
+// routine for the nlowest lowest pairs: w[0 .. nlowest) and the first nlowest columns of a are set, the
+// other columns are zero. Real-valued matrices only for 1 and 2 (others fall back to 0).
+void heev_lowest(Device& dev, c64* a, int n, double* w, int batch, bool real_valued, int nlowest, int method);
 // The real symmetric problem in single precision, for single-precision Rayleigh-Ritz matrices with zero
 // imaginary parts (the single-precision solver with real wavefunctions): eigenvectors replace a,
 // eigenvalues (converted) go to w. Same chunking.

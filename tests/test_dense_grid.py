@@ -73,3 +73,45 @@ def test_a_finer_density_grid_with_r2scan_real_wavefunctions_and_restart():
         assert abs(out[key][0] - out["real"][0]) < 2e-9, key
         assert np.abs(out[key][1]["forces"] - out["real"][1]["forces"]).max() < 2e-7, key
         assert np.abs(out[key][1]["stress"] - out["real"][1]["stress"]).max() < 2e-8, key
+
+
+def dual_cases():
+    box = 10.0
+    o2 = dict(cell=box * np.eye(3), species=[util.upf("O")], atom_species=[0, 0],
+              frac=(np.array([[0, 0, -1.14], [0, 0, 1.14]]) + box / 2) / box)
+    k, w = util.monkhorst_pack(2, 2, 2, shift=(1, 1, 1))
+    return {
+        # complex wavefunctions on a shifted mesh; real ones at Gamma with a meta-GGA; two spins
+        "si_k_pbe": (util.silicon(displace=0.03), dict(ecut=10.0, ecut_rho=80.0, kpts=k, weights=w, xc="pbe",
+                                                       nbands=8), {}),
+        "si_k_r2scan": (util.silicon(displace=0.03), dict(ecut=10.0, ecut_rho=120.0, kpts=k, weights=w, xc="r2scan",
+                                                          nbands=8), {}),
+        "sio_gamma_r2scan": (util.triclinic_sio(), dict(ecut=10.0, ecut_rho=80.0, xc="r2scan", nbands=12), {}),
+        "o2_spin": (o2, dict(ecut=16.0, ecut_rho=128.0, xc="pbe", nspin=2, smearing="gaussian", nbands=10),
+                    {"smearing_width": 0.005, "start_mag:0": 0.5}),
+    }
+
+
+@pytest.mark.parametrize("name", sorted(dual_cases()))
+def test_a_grid_of_their_own_for_the_wavefunctions_leaves_the_calculation_unchanged(name):
+    # with a density cutoff above four times the wavefunction cutoff the Hamiltonian's local part and the
+    # density of the wavefunctions run on the grid of four times the cutoff (dual_grid, the default)
+    st, build, run = dual_cases()[name]
+    out = {}
+    for dual in (1, 0):
+        with System(dual_grid=dual, **build, **st) as s:
+            assert s.get_i("dual_grid") == dual
+            assert (s.get_i("fft1_wave") < s.get_i("fft1")) == bool(dual)
+            r = s.scf(**TIGHT, **run)
+            assert r["converged"], (name, dual)
+            out[dual] = (r, s.forces_and_stress())
+    (r1, f1), (r0, f0) = out[1], out[0]
+    assert abs(r1["energy"] - r0["energy"]) < 2e-9, name
+    assert np.abs(f1["forces"] - f0["forces"]).max() < 2e-7, name
+    assert np.abs(f1["stress"] - f0["stress"]).max() < 2e-8, name
+    assert abs(r1["magnetization"] - r0["magnetization"]) < 1e-6
+
+
+def test_the_default_cutoff_needs_no_second_grid():
+    with System(ecut=10.0, xc="pbe", nbands=12, **util.triclinic_sio()) as s:
+        assert s.get_i("dual_grid") == 0 and s.get_i("fft1_wave") == s.get_i("fft1")
