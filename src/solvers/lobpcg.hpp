@@ -33,6 +33,17 @@ class WaveBlocks {
   i64 n_;
 };
 
+// Random starting vectors x[nks][nband][npw_pad], damped at large |k+G| (deterministic for a seed).
+template <class R>
+void random_start(Device& dev, const PwBasis& basis, int nks, int nband, unsigned seed, Cplx<R>* x);
+
+// Orthonormalise the search blocks [W, P] (or W alone) of every channel, applying the same transformation
+// to [HW, HP]. P and HP are first scaled to unit columns. Returns false if the block is ill-conditioned or
+// rank deficient; with P that is decided before anything but the scaling is done.
+template <class R>
+bool orthonormalize_search_blocks(Device& dev, Cplx<R>* w, Cplx<R>* hw, Cplx<R>* p, Cplx<R>* hp, int nks, int nband,
+                                  int npw, bool with_p);
+
 template <class R>
 class Lobpcg : public EigensolverT<R> {
  public:
@@ -48,10 +59,6 @@ class Lobpcg : public EigensolverT<R> {
   // Take over vectors held in the other precision (src lives in one of the shared blocks or elsewhere).
   template <class S>
   void adopt(const Cplx<S>* src);
-
-  // Orthonormalise [W, P] (or W alone) with the same transformation applied to [HW, HP]; false if the
-  // block is ill-conditioned (nothing is changed then). Public: device lambdas.
-  bool orthonormalize_wp(bool with_p);
 
  private:
   Device& dev_;

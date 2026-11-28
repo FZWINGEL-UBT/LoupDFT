@@ -3,7 +3,7 @@
 #   tools/t.sh tests/test_g0_core.py -k fft
 set -uo pipefail
 cd "$(dirname "$0")/.."
-PY=${LOUPDFT_PY:-$HOME/environments/mace_cueq_latest/bin/python}
+PY=${LOUPDFT_PY:-$HOME/environments/loupdft/bin/python}
 LOG=$(mktemp)
 if ! tools/build.sh >"$LOG" 2>&1; then
   grep -v -E "^make|^mkdir|nvcc |g\+\+ " "$LOG" | tail -"${BUILD_TAIL:-60}"

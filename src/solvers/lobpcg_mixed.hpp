@@ -1,0 +1,63 @@
+// Layer 4 (solvers): LOBPCG with double-precision Ritz vectors and single-precision search directions.
+//
+// Near self-consistency an eigensolver step is a small correction to vectors that are already good. Only
+// the vectors X and H X need double precision then; the correction is the product of search directions
+// and small coefficients, so its rounding error is scaled down by the size of the step:
+//
+//   * X and H X are held in double precision; the residual H X - X theta is formed in double precision
+//     (theta: the Rayleigh quotients) and stored in single;
+//   * the preconditioned residuals W, the conjugate directions P, H W and H P are single precision, and so
+//     are their projections, their orthonormalisation and their blocks of the Rayleigh-Ritz matrix;
+//   * the new block X c_x + V c_v (V = [W, P]) is made orthonormal exactly: the two terms that need double
+//     precision, X^H (V c_v) and (V c_v)^H (V c_v), are measured with double-precision GEMMs and folded
+//     into the coefficients, so that an iteration costs four double-precision GEMMs of band-block size
+//     where the double-precision solver needs about fifty.
+//
+// What single precision leaves behind is an inconsistency between H X and H applied to X that grows with
+// the steps taken (by about 1e-7 |H| |c_v| per iteration). H X is therefore recomputed in double precision,
+// with a Rayleigh-Ritz rotation within the block, at the start of every solve and whenever the residual has
+// fallen to 1/100 of its value at the last such refresh.
+//
+// The solver shares the WaveBlocks of the single-precision solver whose vectors it adopts.
+#pragma once
+#include <vector>
+
+#include "core/device.hpp"
+#include "operators/hamiltonian.hpp"
+#include "solvers/eigensolver.hpp"
+#include "solvers/lobpcg.hpp"
+
+namespace ldft {
+
+class LobpcgMixed : public EigensolverT<double> {
+ public:
+  LobpcgMixed(Device& dev, Hamiltonian& ham, int nband, WaveBlocks& blocks);
+
+  int nband() const override { return nb_; }
+  c64* psi() override { return x_; }
+  const std::vector<double>& eigenvalues() const override { return eps_; }
+  void randomize(unsigned seed) override;
+  EigenResult solve(const EigenOptions& opt) override;
+
+  // Take over single-precision vectors (src lives in one of the shared blocks or elsewhere).
+  void adopt(const c32* src);
+
+  // Double-precision recomputations of H X in the last solve (the one at its start included).
+  int refreshes() const { return refreshes_; }
+
+ private:
+  void assign(int xblock);
+
+  Device& dev_;
+  Hamiltonian& ham_;
+  WaveBlocks& blocks_;
+  int nb_, nks_, npw_;
+  c64 *x_, *hx_, *t1_, *t2_;
+  c32 *w_, *hw_, *p_, *hp_, *tp_, *thp_, *xs_, *hxs_, *rs_;
+  double* d_eps_;
+  std::vector<double> eps_;
+  bool need_ortho_ = true;
+  int refreshes_ = 0;
+};
+
+}  // namespace ldft

@@ -1,0 +1,331 @@
+#include "solvers/lobpcg_mixed.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <utility>
+
+#include "core/parallel_for.cuh"
+#include "numerics/blas.hpp"
+#include "numerics/dense_batched.hpp"
+#include "solvers/subspace.hpp"
+
+namespace ldft {
+
+namespace {
+// H X is recomputed in double precision once the residual is below this fraction of its value at the last
+// recomputation (see the header).
+constexpr double kRefresh = 1e-2;
+}  // namespace
+
+LobpcgMixed::LobpcgMixed(Device& dev, Hamiltonian& ham, int nband, WaveBlocks& blocks)
+    : dev_(dev), ham_(ham), blocks_(blocks), nb_(nband), nks_(ham.nks()), npw_(ham.basis().npw_pad()) {
+  LDFT_REQUIRE(nband > 0, "LOBPCG: nband must be positive");
+  for (int ik = 0; ik < ham.basis().nk(); ++ik)
+    LDFT_REQUIRE(3 * nband <= ham.basis().npw(ik),
+                 "LOBPCG: " << nband << " bands need at least " << 3 * nband << " plane waves, k-point " << ik
+                            << " has " << ham.basis().npw(ik));
+  LDFT_REQUIRE(blocks.elements() >= static_cast<i64>(nks_) * nb_ * npw_, "LOBPCG: work blocks are too small");
+  assign(0);
+  d_eps_ = dev.arena().alloc_zero<double>(static_cast<i64>(nks_) * nb_);
+  eps_.assign(static_cast<std::size_t>(nks_) * nb_, 0.0);
+}
+
+void LobpcgMixed::assign(int xblock) {
+  // four double-precision blocks; nine single-precision blocks, two to a shared block
+  const i64 n = static_cast<i64>(nks_) * nb_ * npw_;
+  void* rest[WaveBlocks::kCount - 1];
+  int r = 0;
+  for (int i = 0; i < WaveBlocks::kCount; ++i)
+    if (i != xblock) rest[r++] = blocks_.block(i);
+  x_ = static_cast<c64*>(blocks_.block(xblock));
+  hx_ = static_cast<c64*>(rest[0]);
+  t1_ = static_cast<c64*>(rest[1]);
+  t2_ = static_cast<c64*>(rest[2]);
+  w_ = static_cast<c32*>(rest[3]);
+  hw_ = w_ + n;
+  p_ = static_cast<c32*>(rest[4]);
+  hp_ = p_ + n;
+  tp_ = static_cast<c32*>(rest[5]);
+  thp_ = tp_ + n;
+  xs_ = static_cast<c32*>(rest[6]);
+  hxs_ = xs_ + n;
+  rs_ = static_cast<c32*>(rest[7]);
+  need_ortho_ = true;
+}
+
+void LobpcgMixed::randomize(unsigned seed) {
+  random_start(dev_, ham_.basis(), nks_, nb_, seed, x_);
+  need_ortho_ = true;
+}
+
+void LobpcgMixed::adopt(const c32* src) {
+  // convert into a block that does not hold the source, then hand out the remaining blocks
+  const i64 n = static_cast<i64>(nks_) * nb_ * npw_;
+  int dst = 0;
+  while (blocks_.block(dst) == static_cast<const void*>(src)) ++dst;
+  convert_complex(dev_, src, static_cast<c64*>(blocks_.block(dst)), n);
+  dev_.sync();
+  assign(dst);
+}
+
+EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
+  const int nb = nb_, nks = nks_, npw = npw_, nk = ham_.basis().nk();
+  const int nconv = opt.nconv > 0 ? std::min(opt.nconv, nb) : nb;
+  const i64 sx = static_cast<i64>(nb) * npw, sg = static_cast<i64>(nb) * nb;
+  const i64 nvec = static_cast<i64>(nks) * nb, n = nvec * npw;
+  const double* kin = ham_.basis().d_kin();
+  const c64 one{1, 0}, zero{0, 0};
+  const c32 one_s{1, 0}, zero_s{0, 0}, minus_s{-1, 0};
+  EigenResult res;
+  ArenaScope scope(dev_.arena());
+  Arena& ar = dev_.arena();
+  double* d_norm = ar.alloc<double>(nvec);
+  double* d_ekin = ar.alloc<double>(nvec);
+  double* d_rq = ar.alloc<double>(2 * nvec);
+  const int mmax = 3 * nb, mvmax = 2 * nb;
+  c64* g = ar.alloc<c64>(static_cast<i64>(nks) * mmax * mmax);
+  double* d_w = ar.alloc<double>(static_cast<i64>(nks) * mmax);
+  c64* cx = ar.alloc<c64>(nks * sg);     // coefficients of X in the new block
+  c64* f = ar.alloc<c64>(nks * sg);      // X^H (V c_v)
+  c64* gram = ar.alloc<c64>(nks * sg);   // Gram matrix of the new block, then its Cholesky factor
+  c64* tmp = ar.alloc<c64>(nks * sg);
+  c64* dinv = ar.alloc<c64>(nks * sg);   // R^-1 - 1
+  c32* dinv_s = ar.alloc<c32>(nks * sg);
+  c32* cs = ar.alloc<c32>(nks * sg);     // X^H P in single precision
+  c32* bs = ar.alloc<c32>(static_cast<i64>(nks) * nb * mvmax);     // R^H V
+  c32* kv = ar.alloc<c32>(static_cast<i64>(nks) * mvmax * mvmax);  // V^H H V
+  c32* cv = ar.alloc<c32>(static_cast<i64>(nks) * mvmax * nb);     // coefficients of V
+  double* eps = d_eps_;
+  std::vector<double> norms(nvec);
+  refreshes_ = 0;
+
+  if (need_ortho_) {
+    orthonormalize(dev_, x_, nks, nb, npw);
+    need_ortho_ = false;
+  }
+
+  // H X in double precision and a Rayleigh-Ritz rotation within the block
+  auto refresh = [&] {
+    ham_.apply(x_, hx_, nb);
+    gemm_batched(dev_, 'C', 'N', nb, nb, npw, one, x_, npw, sx, hx_, npw, sx, zero, cx, nb, sg, nks);
+    heev_batched(dev_, cx, nb, d_eps_, nks);
+    {
+      ScopedTimer timer(dev_, "tail: rotate X, H X (double GEMM)");
+      gemm_batched(dev_, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cx, nb, sg, zero, t1_, npw, sx, nks);
+      gemm_batched(dev_, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, cx, nb, sg, zero, t2_, npw, sx, nks);
+      dev_.sync();
+    }
+    std::swap(x_, t1_);
+    std::swap(hx_, t2_);
+    ++refreshes_;
+  };
+  refresh();
+  bool have_p = false, fresh = true;
+  double r_ref = 0.0;
+
+  for (int it = 0;;) {
+    c64 *x = x_, *hx = hx_;
+    c32 *rs = rs_, *w = w_;
+    // Rayleigh quotients and residuals in double precision; the residual is kept in single
+    reduce_rows_k<2>(dev_, nvec, npw, [=] __device__(i64 v, i64 gg, double* acc) {
+      const c64 a = x[v * npw + gg], b = hx[v * npw + gg];
+      acc[0] += a.re * b.re + a.im * b.im;
+      acc[1] += a.re * a.re + a.im * a.im;
+    }, d_rq);
+    parallel_for(dev_, nvec, [=] __device__(i64 v) { eps[v] = d_rq[2 * v + 1] > 0.0 ? d_rq[2 * v] / d_rq[2 * v + 1] : 0.0; });
+    reduce_rows(dev_, nvec, npw, [=] __device__(i64 v, i64 gg) {
+      const i64 i = v * npw + gg;
+      const double re = hx[i].re - eps[v] * x[i].re, im = hx[i].im - eps[v] * x[i].im;
+      rs[i] = c32{static_cast<float>(re), static_cast<float>(im)};
+      return re * re + im * im;
+    }, d_norm);
+    dev_.download(norms.data(), d_norm, nvec * sizeof(double));
+    double rmax = 0.0;
+    if (opt.weights) {
+      for (i64 v = 0; v < nvec; ++v) rmax = std::max(rmax, (*opt.weights)[v] * std::sqrt(norms[v]));
+    } else {
+      for (int ks = 0; ks < nks; ++ks)
+        for (int b = 0; b < nconv; ++b) rmax = std::max(rmax, std::sqrt(norms[static_cast<std::size_t>(ks) * nb + b]));
+    }
+    if (!fresh && rmax < kRefresh * r_ref) {
+      // the residual is now small against the steps taken since H X was last computed: recompute it
+      refresh();
+      fresh = true;
+      continue;
+    }
+    if (fresh) {
+      r_ref = rmax;
+      fresh = false;
+    }
+    res.max_residual = rmax;
+    res.iterations = it;
+    if (rmax <= opt.tol) {
+      res.converged = true;
+      break;
+    }
+    if (it >= opt.max_iter) break;
+
+    // W: preconditioned residuals (Teter, Payne, Allan), columns normalised
+    reduce_rows(dev_, nvec, npw, [=] __device__(i64 v, i64 gg) {
+      const int ik = static_cast<int>((v / nb) % nk);
+      const double t = kin[static_cast<i64>(ik) * npw + gg];
+      const double re = x[v * npw + gg].re, im = x[v * npw + gg].im;
+      return t < 1e29 ? t * (re * re + im * im) : 0.0;
+    }, d_ekin);
+    parallel_for(dev_, n, [=] __device__(i64 i) {
+      const i64 v = i / npw;
+      const int gg = static_cast<int>(i % npw);
+      const int ik = static_cast<int>((v / nb) % nk);
+      const double ek = d_ekin[v] > 1e-12 ? d_ekin[v] : 1.0;
+      const double xk = kin[static_cast<i64>(ik) * npw + gg] / (1.5 * ek);
+      const double pp = 27.0 + xk * (18.0 + xk * (12.0 + 8.0 * xk));
+      const double pre = xk < 1e20 ? pp / (pp + 16.0 * xk * xk * xk * xk) : 0.0;
+      const double nrm = d_norm[v] > 0.0 ? 1.0 / sqrt(d_norm[v]) : 0.0;
+      w[i] = rs[i] * static_cast<float>(pre * nrm);
+    });
+    // single-precision copies of X and H X for the projections
+    convert_complex(dev_, x_, xs_, n);
+    convert_complex(dev_, hx_, hxs_, n);
+    project_out(dev_, xs_, nb, w_, nb, nks, npw);
+    project_out(dev_, xs_, nb, w_, nb, nks, npw);
+    reduce_rows(dev_, nvec, npw, [=] __device__(i64 v, i64 gg) {
+      const double re = w[v * npw + gg].re, im = w[v * npw + gg].im;
+      return re * re + im * im;
+    }, d_norm);
+    parallel_for(dev_, n, [=] __device__(i64 i) {
+      const double n2 = d_norm[i / npw];
+      w[i] = w[i] * static_cast<float>(n2 > 0.0 ? 1.0 / sqrt(n2) : 0.0);
+    });
+    ham_.apply(w_, hw_, nb);
+    if (have_p) {
+      // P <- P - X (X^H P), H P <- H P - H X (X^H P)
+      ScopedTimer timer(dev_, "project out (GEMM, single)");
+      gemm_batched(dev_, 'C', 'N', nb, nb, npw, one_s, xs_, npw, sx, p_, npw, sx, zero_s, cs, nb, sg, nks);
+      gemm_batched(dev_, 'N', 'N', npw, nb, nb, minus_s, xs_, npw, sx, cs, nb, sg, one_s, p_, npw, sx, nks);
+      gemm_batched(dev_, 'N', 'N', npw, nb, nb, minus_s, hxs_, npw, sx, cs, nb, sg, one_s, hp_, npw, sx, nks);
+    }
+    if (have_p && !orthonormalize_search_blocks(dev_, w_, hw_, p_, hp_, nks, nb, npw, true)) have_p = false;
+    if (!have_p)
+      LDFT_REQUIRE(orthonormalize_search_blocks(dev_, w_, hw_, p_, hp_, nks, nb, npw, false),
+                   "LOBPCG: the residual block is rank deficient");
+
+    // Rayleigh-Ritz in span[X, V], V = [W, P]. With V~ = V - X (X^H V), exactly orthogonal to X, the matrix
+    // is [[theta, R^H V], [., V^H H V]] up to second order in the small X^H V.
+    const int mv = have_p ? 2 * nb : nb, m = nb + mv;
+    const i64 sm = static_cast<i64>(m) * m, sv = static_cast<i64>(mv) * mv, sb = static_cast<i64>(nb) * mv;
+    const i64 scv = static_cast<i64>(mv) * nb;
+    {
+      ScopedTimer timer(dev_, "tail: Rayleigh-Ritz blocks (single GEMM)");
+      gemm_batched(dev_, 'C', 'N', nb, nb, npw, one_s, rs_, npw, sx, w_, npw, sx, zero_s, bs, nb, sb, nks);
+      gemm_batched(dev_, 'C', 'N', nb, nb, npw, one_s, w_, npw, sx, hw_, npw, sx, zero_s, kv, mv, sv, nks);
+      if (have_p) {
+        gemm_batched(dev_, 'C', 'N', nb, nb, npw, one_s, rs_, npw, sx, p_, npw, sx, zero_s, bs + sg, nb, sb, nks);
+        gemm_batched(dev_, 'C', 'N', nb, nb, npw, one_s, w_, npw, sx, hp_, npw, sx, zero_s,
+                     kv + static_cast<i64>(nb) * mv, mv, sv, nks);
+        gemm_batched(dev_, 'C', 'N', nb, nb, npw, one_s, p_, npw, sx, hp_, npw, sx, zero_s,
+                     kv + static_cast<i64>(nb) * mv + nb, mv, sv, nks);
+      }
+    }
+    parallel_for(dev_, static_cast<i64>(nks) * sm, [=] __device__(i64 idx) {
+      const i64 ks = idx / sm;
+      const int col = static_cast<int>((idx % sm) / m), row = static_cast<int>((idx % sm) % m);
+      c64 val{0.0, 0.0};
+      if (col < nb) {
+        if (row == col) val.re = eps[ks * nb + col];
+      } else {
+        const int j = col - nb;
+        if (row < nb) {
+          const c32 b = bs[ks * sb + static_cast<i64>(j) * nb + row];
+          val = c64{static_cast<double>(b.re), static_cast<double>(b.im)};
+        } else if (row - nb <= j) {
+          const c32 k = kv[ks * sv + static_cast<i64>(j) * mv + (row - nb)];
+          val = c64{static_cast<double>(k.re), static_cast<double>(k.im)};
+        }
+      }
+      g[idx] = val;
+    });
+    heev_batched(dev_, g, m, d_w, nks);
+    parallel_for(dev_, nks * sg, [=] __device__(i64 idx) {
+      const i64 ks = idx / sg;
+      const int col = static_cast<int>((idx % sg) / nb), row = static_cast<int>((idx % sg) % nb);
+      cx[idx] = g[ks * sm + static_cast<i64>(col) * m + row];
+    });
+    parallel_for(dev_, nks * scv, [=] __device__(i64 idx) {
+      const i64 ks = idx / scv;
+      const int col = static_cast<int>((idx % scv) / mv), row = static_cast<int>((idx % scv) % mv);
+      const c64 v = g[ks * sm + static_cast<i64>(col) * m + nb + row];
+      cv[idx] = c32{static_cast<float>(v.re), static_cast<float>(v.im)};
+    });
+
+    // the step V c_v and H V c_v in single precision: the next conjugate directions
+    {
+      ScopedTimer timer(dev_, "tail: step (single GEMM)");
+      gemm_batched(dev_, 'N', 'N', npw, nb, nb, one_s, w_, npw, sx, cv, mv, scv, zero_s, tp_, npw, sx, nks);
+      gemm_batched(dev_, 'N', 'N', npw, nb, nb, one_s, hw_, npw, sx, cv, mv, scv, zero_s, thp_, npw, sx, nks);
+      if (have_p) {
+        gemm_batched(dev_, 'N', 'N', npw, nb, nb, one_s, p_, npw, sx, cv + nb, mv, scv, one_s, tp_, npw, sx, nks);
+        gemm_batched(dev_, 'N', 'N', npw, nb, nb, one_s, hp_, npw, sx, cv + nb, mv, scv, one_s, thp_, npw, sx, nks);
+      }
+    }
+    // Exact orthonormality of the new block X c + T (T = V c_v as stored): with F = X^H T and c = c_x - F,
+    // its Gram matrix is c^H c + c^H F + F^H c + T^H T.
+    {
+      ScopedTimer timer(dev_, "tail: Gram terms (double GEMM)");
+      convert_complex(dev_, tp_, t1_, n);
+      gemm_batched(dev_, 'C', 'N', nb, nb, npw, one, x_, npw, sx, t1_, npw, sx, zero, f, nb, sg, nks);
+      gemm_batched(dev_, 'C', 'N', nb, nb, npw, one, t1_, npw, sx, t1_, npw, sx, zero, gram, nb, sg, nks);
+      dev_.sync();
+    }
+    parallel_for(dev_, nks * sg, [=] __device__(i64 i) { cx[i] = cx[i] - f[i]; });
+    gemm_batched(dev_, 'C', 'N', nb, nb, nb, one, cx, nb, sg, f, nb, sg, zero, tmp, nb, sg, nks);
+    gemm_batched(dev_, 'C', 'N', nb, nb, nb, one, cx, nb, sg, cx, nb, sg, one, gram, nb, sg, nks);
+    parallel_for(dev_, nks * sg, [=] __device__(i64 idx) {
+      const i64 ks = idx / sg;
+      const int col = static_cast<int>((idx % sg) / nb), row = static_cast<int>((idx % sg) % nb);
+      const c64 a = tmp[idx], b = tmp[ks * sg + static_cast<i64>(row) * nb + col];
+      gram[idx].re += a.re + b.re;
+      gram[idx].im += a.im - b.im;
+    });
+    const int bad = potrf_batched(dev_, gram, nb, nks);
+    LDFT_REQUIRE(bad == 0, "LOBPCG: the updated block lost its rank in " << bad << " channels");
+    // X' = X (c R^-1) + T + T (R^-1 - 1); the last term is tiny and is formed in single precision
+    trsm_right_upper_batched(dev_, gram, nb, nb, sg, cx, nb, nb, sg, nks);
+    parallel_for(dev_, nks * sg, [=] __device__(i64 idx) {
+      const int col = static_cast<int>((idx % sg) / nb), row = static_cast<int>((idx % sg) % nb);
+      dinv[idx] = c64{row == col ? 1.0 : 0.0, 0.0};
+    });
+    trsm_right_upper_batched(dev_, gram, nb, nb, sg, dinv, nb, nb, sg, nks);
+    parallel_for(dev_, nks * sg, [=] __device__(i64 idx) {
+      const int col = static_cast<int>((idx % sg) / nb), row = static_cast<int>((idx % sg) % nb);
+      const c64 v = dinv[idx];
+      dinv_s[idx] = c32{static_cast<float>(v.re - (row == col ? 1.0 : 0.0)), static_cast<float>(v.im)};
+    });
+    {
+      ScopedTimer timer(dev_, "tail: update X, H X (double GEMM)");
+      gemm_batched(dev_, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cx, nb, sg, zero, t1_, npw, sx, nks);
+      gemm_batched(dev_, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, cx, nb, sg, zero, t2_, npw, sx, nks);
+      // the W blocks are free now: they take T (R^-1 - 1) and H T (R^-1 - 1)
+      gemm_batched(dev_, 'N', 'N', npw, nb, nb, one_s, tp_, npw, sx, dinv_s, nb, sg, zero_s, w_, npw, sx, nks);
+      gemm_batched(dev_, 'N', 'N', npw, nb, nb, one_s, thp_, npw, sx, dinv_s, nb, sg, zero_s, hw_, npw, sx, nks);
+      c64 *t1 = t1_, *t2 = t2_;
+      const c32 *tp = tp_, *thp = thp_, *tq = w_, *thq = hw_;
+      parallel_for(dev_, n, [=] __device__(i64 i) {
+        t1[i].re += static_cast<double>(tp[i].re) + static_cast<double>(tq[i].re);
+        t1[i].im += static_cast<double>(tp[i].im) + static_cast<double>(tq[i].im);
+        t2[i].re += static_cast<double>(thp[i].re) + static_cast<double>(thq[i].re);
+        t2[i].im += static_cast<double>(thp[i].im) + static_cast<double>(thq[i].im);
+      });
+      dev_.sync();
+    }
+    std::swap(x_, t1_);
+    std::swap(hx_, t2_);
+    std::swap(p_, tp_);
+    std::swap(hp_, thp_);
+    have_p = true;
+    ++it;
+  }
+  dev_.download(eps_.data(), d_eps_, eps_.size() * sizeof(double));
+  return res;
+}
+
+}  // namespace ldft

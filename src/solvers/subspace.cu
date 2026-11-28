@@ -65,7 +65,7 @@ int cholqr_pass(Device& dev, Cplx<R>* x, int nks, int nb, int npw, double shift)
 
 template <class R>
 int orthonormalize(Device& dev, Cplx<R>* x, int nks, int nband, int npw) {
-  ScopedTimer timer(dev, "orthonormalise");
+  ScopedTimer timer(dev, std::is_same_v<R, double> ? "orthonormalise" : "orthonormalise (single)");
   // the shift must dominate the rounding of the Gram matrix in the working precision
   const double shift = std::is_same_v<R, double> ? 1e-10 : 1e-5;
   int tier = 0;
@@ -86,7 +86,7 @@ int orthonormalize(Device& dev, Cplx<R>* x, int nks, int nband, int npw) {
 
 template <class R>
 void project_out(Device& dev, const Cplx<R>* x, int nbx, Cplx<R>* w, int nbw, int nks, int npw) {
-  ScopedTimer timer(dev, "project out (GEMM)");
+  ScopedTimer timer(dev, std::is_same_v<R, double> ? "project out (GEMM)" : "project out (GEMM, single)");
   ArenaScope scope(dev.arena());
   const i64 sx = static_cast<i64>(nbx) * npw, sw = static_cast<i64>(nbw) * npw, sc = static_cast<i64>(nbx) * nbw;
   Cplx<R>* c = dev.arena().alloc<Cplx<R>>(nks * sc);

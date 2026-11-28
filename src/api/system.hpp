@@ -31,6 +31,7 @@
 #include "solvers/chefsi.hpp"
 #include "solvers/davidson.hpp"
 #include "solvers/lobpcg.hpp"
+#include "solvers/lobpcg_mixed.hpp"
 #include "solvers/scf.hpp"
 
 namespace ldft {

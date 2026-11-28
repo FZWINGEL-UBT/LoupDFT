@@ -180,14 +180,17 @@ void System::commit() {
   std::function<void()> promote;
   if (params.eigensolver == "lobpcg") {
     blocks = std::make_unique<WaveBlocks>(*dev, static_cast<i64>(params.nspin) * basis->nk() * nbands * basis->npw_pad());
-    auto solver64 = std::make_unique<Lobpcg<double>>(*dev, *ham, nbands, *blocks);
     if (mixed) {
+      // single precision first; then double-precision vectors with single-precision search directions
+      auto tail = std::make_unique<LobpcgMixed>(*dev, *ham, nbands, *blocks);
       solver32 = std::make_unique<Lobpcg<float>>(*dev, *ham, nbands, *blocks);
-      Lobpcg<double>* s64 = solver64.get();
+      LobpcgMixed* s64 = tail.get();
       Lobpcg<float>* s32 = solver32.get();
       promote = [s64, s32] { s64->adopt(s32->psi()); };
+      davidson = std::move(tail);
+    } else {
+      davidson = std::make_unique<Lobpcg<double>>(*dev, *ham, nbands, *blocks);
     }
-    davidson = std::move(solver64);
   }
   else if (params.eigensolver == "davidson") davidson = std::make_unique<Davidson>(*dev, *ham, nbands);
   else if (params.eigensolver == "chefsi") davidson = std::make_unique<Chefsi>(*dev, *ham, nbands, params.chefsi_degree);
