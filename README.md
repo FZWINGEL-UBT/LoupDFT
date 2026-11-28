@@ -18,20 +18,28 @@ This is research code under construction. Read "What is not built" before relyin
   crystal's space group (found by the engine).
 - Total (free) energy, forces and the stress tensor; D3(BJ) dispersion through simple-dftd3.
 - DFT+U in Dudarev's form on an atomic shell of the pseudopotential file (per species, e.g. Fe 3d).
+- Derived workflows in Python: force constants by finite differences, with only the symmetry-inequivalent
+  displacements calculated (`loupdft.phonons`); elastic constants from the stress, the three cubic ones
+  from one composite strain (`loupdft.elastic`); a cell that is an exact repeat of a smaller one
+  calculated as the smaller one at the folded k-points (`loupdft.folding`).
 - Eigensolvers: three-block LOBPCG (default), two-block Davidson, Chebyshev-filtered subspace iteration,
   all batched over k-points and spins.
 - Anderson mixing with LDOS preconditioning for metals in long cells (slabs), or a Kerker filter.
 - A precision schedule: single-precision wavefunctions first, then double-precision Ritz vectors with
-  single-precision search directions; convergence is declared in double precision only.
+  single-precision search directions; convergence is declared in double precision only. Search directions
+  from the diagonal of the current Hamiltonian, and in the tail only along the bands that have not
+  converged. Large double-precision matrix products through cuBLAS's fixed-point emulation where the
+  device's measured crossover says so.
 - Real wavefunctions when the only k-point is Gamma: half the coefficients, two wavefunctions per transform,
-  real matrix products (chosen automatically; `real_gamma=0` switches it off).
+  real matrix products (chosen automatically, with DFT+U as well; `real_gamma=0` switches it off).
 - Wavefunction transforms on the slabs their plane-wave sphere occupies, with the transforms along one axis
   and the product with the potential in generated register kernels (`fft_fused`; any k-points, with the
   meta-GGA term; grids whose first length is not among the generated ones take the library transforms).
 - Warm restarts: when only the atoms move, `System.set_positions` keeps the basis, the wavefunctions and a
   density (and kinetic energy density) extrapolated from the last geometries. When the cell changes a
   little, a new system takes over the old one's converged wavefunctions (`System.adopt`; the ASE
-  calculator does it for changes below 0.5%).
+  calculator does it for changes below 0.5%), also when the change lowers the symmetry and the new cell
+  needs more k-points (they are in the stars of the old ones).
 - Optional starting guesses for a cold start (`start_guess`: low plane waves, atomic orbitals, or both
   with a Ritz step); off by default, because which helps depends on the material.
 - A Python wrapper (`loupdft.System`) and an ASE calculator (`loupdft.calculator.LoupDFT`) that keeps its
@@ -65,20 +73,22 @@ Measured on one RTX 4000 Ada (20 GB), SCF to 1e-9 Ha/atom from a cold start (see
 
 | System | PBE | r2SCAN |
 | --- | --- | --- |
-| Si, 64 atoms, Gamma point, 153 bands, 23.6k plane waves | 2.2 s | 2.3 s |
-| Si, 216 atoms, Gamma point, 518 bands, 79.5k plane waves | 60 s | |
-| LiF, 64 atoms, 30 Ha cutoff | 2.2 s | 2.9 s |
-| Li, 54 atoms (metal) | 0.91 s | 1.3 s |
-| Si, 8 atoms, 2x2x2 mesh without symmetry | 0.52 s | 0.58 s |
-| Si, 2 atoms, 8x8x8 mesh (29 k-points) | 0.10 s | 0.13 s |
+| Si, 64 atoms, Gamma point, 153 bands, 23.6k plane waves | 1.8 s | 2.0 s |
+| Si, 216 atoms, Gamma point, 518 bands, 79.5k plane waves | 28 s | |
+| LiF, 64 atoms, 30 Ha cutoff | 1.55 s | 1.8 s |
+| Li, 54 atoms (metal) | 0.95 s | |
+| Si, 8 atoms, 3x3x3 mesh with symmetry | | 0.42 s |
+| Si, 2 atoms, 8x8x8 mesh (29 k-points) | | 0.12 s |
 
 Against Quantum ESPRESSO 7.5 on 16 cores of a desktop CPU (Core Ultra 7 270K Plus, optimised BLAS,
-Gamma-point mode), at equal force accuracy: 1.8 times as fast on the 64-atom silicon cell and 1.4 times on
-LiF, about level on 216 atoms, slower on eight (`PLAN.md`, section 9: two machines, PBE, the SCF alone;
-QE's GPU version and r2SCAN in QE were not timed).
+Gamma-point mode), at equal force accuracy: about twice as fast on the 64-atom silicon and LiF cells and
+on 216 atoms, slower on eight (`PLAN.md`, section 9: two machines, PBE, the SCF alone; QE's GPU version
+and r2SCAN in QE were not timed).
 
-Forces and stress of a converged 64-atom cell take 0.04 to 0.13 s in one request; a step along a path
-(atoms moved by 0.01 Bohr) takes 1.8 s for Si64 in PBE or r2SCAN instead of 2.6 and 2.9 s cold.
+Forces and stress of a converged 64-atom cell take 0.04 to 0.11 s in one request; a step along a path
+(atoms moved by 0.01 Bohr) takes 1.5 s for Si64 and 1.3 s for LiF64 in PBE instead of 2.5 and 1.7 s cold.
+All force constants of an 8-atom LiF cell with r2SCAN take 0.75 s (two displaced calculations instead of
+48); a 216-atom cell that is 27 copies of an 8-atom motif is calculated as the motif.
 
 Double-precision matrix products are about 35 times slower than single-precision ones on this class of
 card, which is why the precision schedule matters: the 64-atom silicon run took 34 s in double precision

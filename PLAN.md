@@ -121,6 +121,19 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   single precision, whose density error is within 1.5 times that precision's residual floor) is solved
   again at the same potential in double precision instead of being mixed (`eig_noise_ratio`; at most three
   in a row). See section 9 for what it buys and what it costs.
+- **Search directions from the Hamiltonian's diagonal.** Not in the blueprint (which names the kinetic
+  preconditioner): the LOBPCG residuals are preconditioned with 1 / [eta + (d + hypot(d, eta)) / 2],
+  d = T (1 + <v_tau>) + <veff> - eps_band, eta = 0.3 Ha, once the occupations are known and none is
+  fractional (`precond`; seventh review). Section 9 has what it gains and where it does not.
+- **A search block narrower than the bands.** In the double-precision tail the eigensolver searches only
+  along the bands that still have something to gain (`shrink`; fourth review), and the single-precision
+  solver makes its search vectors orthonormal in the small Rayleigh-Ritz problem instead of as tall
+  blocks (`search_metric`; eighth review).
+- **Emulated double-precision products.** cuBLAS's fixed-point emulation is switched on per product from
+  a crossover measured on the device (`gemm_emulation = 3`), not globally.
+- **Workflows in Python.** Not in the blueprint: force constants by finite differences reduced by the
+  crystal's operations (`loupdft/phonons.py`), elastic constants from the stress (`loupdft/elastic.py`),
+  and cells that repeat a smaller one calculated as the smaller one (`loupdft/folding.py`).
 - **Host-side control.** In the first stage the host reads eigenvalues, forms occupations and mixing
   coefficients and checks convergence; the wavefunctions, densities, potentials and projectors never
   leave the device. Removing the remaining synchronisations and CUDA Graphs belong to the performance stage.
@@ -223,6 +236,16 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   Omega Q_ij(G)): against QE 2e-7 Ha/Bohr^3 on fcc Au and a displaced Au pair, against the finite
   difference of the free energy at constant basis 2e-6. 327 tests at `27564ff`; first timings of Quantum
   ESPRESSO itself (section 9).
+- 28 Nov 2026, late night: the search blocks' orthonormalisation by products with the inverted Cholesky
+  factor, then without block copies and with the blocked factorisation of one large matrix; cuBLAS's
+  fixed-point emulation chosen per product. Seventh external review (of `2d16bab`): search directions from
+  the Hamiltonian's diagonal, the density symmetrised by orbits of the sphere, real-to-complex transforms
+  of the density grid's fields, Hubbard shells with real wavefunctions, radial tables kept across
+  systems, force constants reduced by symmetry. Fourth review's last item: the eigensolver searches only
+  along the bands with something to gain (in the tail). Eighth review (of `0ec5413`): search vectors
+  orthonormal in the small Rayleigh-Ritz problem, elastic constants, `adopt` through the stars of the
+  source's k-points. Ninth (a study of what ten times faster would take): repeated cells calculated as
+  their motif. 382 tests at `4693921`. Not ported, with the reviews' numbers, in section 10.
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -642,6 +665,86 @@ The wavefunctions' own grid (`dual_grid` off / on) at a density cutoff of eight 
 cutoff: Si8 r2SCAN 0.211 / 0.199 s (0.240 / 0.218 s at twelve times), Si2 on an 8x8x8 mesh r2SCAN 0.216 /
 0.139 s, Si64 PBE 3.27 / 2.69 s, LiF8 on a 2x2x2 mesh r2SCAN 1.117 / 0.809 s.
 
+### Late night of 28 Nov 2026: the seventh to ninth reviews' ports (murphy, RTX 4000 Ada)
+
+One SCF is one sample of a trajectory: a change at rounding level moves the step count by one, which is
+5 to 10% of the time and more than most switches gain (the real transforms of the density grid changed
+LiF64 r2SCAN from 11 to 12 steps in one run and not in others). Switches are therefore judged by
+`tools/bench_seeds.py`: every variant from the same five random starts, alternating, medians.
+
+SCF of a cold start, seconds (single runs up to `0ec5413`, then the median of five starts):
+
+| System | `2d16bab` | `0a25d90` | `0ec5413` | `ffb07c2` |
+| --- | --- | --- | --- | --- |
+| Si64 PBE | 2.22 | 1.95 | 1.88 | 1.82 |
+| Si64 r2SCAN | 2.27 | 2.20 | 2.07 | 2.00 |
+| LiF64 PBE | 2.19 | 2.11 | 1.59 | 1.55 |
+| LiF64 r2SCAN | 2.84 | 2.77 | 1.89 to 2.32 | 1.81 |
+| Li54 PBE | 0.91 | 0.90 | 1.03 | 0.95 |
+| Si216 PBE | 59.4 | 36.5 | 28.8 | 27.6 |
+| O2 r2SCAN (16 Bohr box) | | 1.02 | 0.91 | 0.85 |
+
+`0a25d90`: orthonormalisation by products, emulated products. `0ec5413`: search directions, orbits, real
+transforms, the narrower search block of the tail. `ffb07c2`: no block copies, blocked Cholesky.
+A step along a path (atoms moved by 0.01 Bohr; `tools/bench_path.py`): Si64 PBE 1.78 -> 1.53 s warm
+(2.5 s cold), LiF64 PBE 1.95 -> 1.27 s (1.7 s cold), LiF64 r2SCAN 2.16 -> 1.58 s (2.1 s cold); a
+restart now begins with the last run's occupations, so its first solve has the new search directions.
+
+What each switch is worth (five starts, median SCF seconds at `ffb07c2`; the default first):
+
+| System | default | `precond=0` | `shrink=0` | `rho_real_fft=0` | `precond=2` |
+| --- | --- | --- | --- | --- | --- |
+| Si64 PBE | 1.82 | 2.00 | 1.92 | 1.84 | 1.73 |
+| Si64 r2SCAN | 2.00 | 2.11 | 2.09 | 2.00 | 1.85 |
+| LiF64 PBE | 1.55 | 1.98 | 1.59 | 1.58 | 1.53 |
+| LiF64 r2SCAN | 1.81 | 2.56 | 1.84 | 1.84 | 1.90 |
+| Li54 PBE (perfect crystal) | 0.95 | 0.85 | 0.98 | 1.00 | |
+| Si8, 3x3x3 mesh, r2SCAN | 0.417 | 0.650 | 0.444 | 0.418 | |
+| LiF8, 2x2x2 mesh, r2SCAN | 0.424 | 0.545 | 0.424 | 0.427 | |
+| O2 r2SCAN | 0.853 | 1.020 | 0.854 | 0.893 | |
+| water r2SCAN (8 A box) | 0.172 | 0.189 | | | 0.173 |
+| GaN r2SCAN, shifted 2x2x2 | 0.115 | 0.148 | | | 0.115 |
+| Ar r2SCAN, 3x3x3 | 0.122 | 0.136 | | | 0.114 |
+| Fe PBE, 4x4x4, two spins | 0.118 | | | | 0.095 |
+
+- **Search directions** (`precond`): 9% on Si64, 22 to 29% on LiF64, 36% on Si8 with a mesh (11 steps
+  instead of 15), 16% on O2, 22% on GaN (the seventh review's counterexample was slower by an SCF step on
+  its card; here it is not). The regulariser stays at 0.3 Ha: 0.5 and 0.8 were slower almost everywhere
+  (LiF64 r2SCAN 2.14 and 2.20 s, Si8 with a mesh 0.47 and 0.58 s). **It costs 12% on the perfect Li54
+  crystal** (11 to 13 steps instead of 11): at Gamma its shells are closed, no occupation is fractional and
+  the guard does not hold the diagonal back; a displaced Li54 has fractional occupations and keeps the
+  kinetic form (path benchmark: identical times). With the diagonal from the first solve on (`precond=2`)
+  silicon and iron gain another 5 to 19% and a displaced Li54 loses 7 to 10%; the guard stays until the
+  metals are understood (a regulariser that follows the band's kinetic energy, `precond_ekin`, is in as
+  an experiment).
+- **Narrower search block in the tail** (`shrink`): 2 to 5% on 64 atoms, 12% on Si216 (32.6 -> 28.8 s);
+  in the single-precision phase as well (`shrink=2`) it costs SCF steps (Si64: 2.46 and 2.53 s).
+- **Real transforms of the density grid**: 1 to 2% on 64 atoms, 4.5% on O2 in its box.
+- **Orbits for the density's symmetrisation**: a 64-atom silicon cell on a 2x2x2 mesh (1536 operations)
+  spent 0.69 s of 11.4 s summing over operations and now 0.6 ms; Si8 3x3x3 4%, LiF8 2x2x2 6%. The arena
+  estimate no longer reserves four bytes per operation and vector.
+- **Emulated double products**: the crossover measured on this card is 3.2e9 real multiplications per
+  product, above every product of a 64-atom cell (those runs are unchanged to 1%); Si216 59 -> 36.5 s
+  with the same energy. Forces and stress of Si216: 1.02 -> 0.36 s.
+- **Blocked Cholesky and no block copies in the search blocks**: 3% (Si64 1.88 -> 1.82 s, Si216 28.6 ->
+  27.6 s).
+- **Hubbard shells with real wavefunctions**: LiF8 r2SCAN+U 0.167 -> 0.104 to 0.113 s, LiF64 PBE+U
+  4.19 -> 1.68 s (a system with U no longer falls back to complex wavefunctions).
+- **Radial tables from the process's cache**: the constructor of LiF8 20.5 -> 14.5 ms, of Si8 15.5 ->
+  11.5 ms.
+- **Force constants** (`loupdft/phonons.py`, displacement 0.02 Bohr, density tolerance 1e-10): LiF8 with
+  r2SCAN at Gamma, 2 of 48 displacements calculated: 0.75 s against 5.94 s for all of them, the same to
+  1e-8 Ha/Bohr^2; Si8 PBE on a 2x2x2 mesh, 1 of 48: 1.48 s against 30.5 s, 5e-9.
+
+Profile of Si216 PBE at `ffb07c2` (27.6 s; 59.4 s a day earlier): single-precision orthonormalisation
+4.4 s (8.3 s at `0a25d90`), the tail's double-precision updates 2.6 s and Gram terms 2.4 s
+(emulated; 10.8 and 12.2 s native), single-precision Rayleigh-Ritz 2.6 s, dense eigenproblems 2.4 s,
+local H 2.2 s, projectors 1.7 s, projections 1.5 s, density 1.5 s.
+
+Against Quantum ESPRESSO (the timings of the table further down, 16 desktop cores, at equal force
+accuracy): Si64 cold starts of the path benchmark now 2.1 to 2.5 s against 4.8 s, LiF64 1.63 s against
+3.5 s (twice as fast on both), Si216 27.6 s against 66 s at its looser threshold.
+
 ### Against Quantum ESPRESSO itself (first timings, night of 28 Nov 2026)
 
 Quantum ESPRESSO had only been the correctness reference. Timed now: QE 7.5, the PC's build (MPI, FFTW3),
@@ -721,33 +824,34 @@ Si: 4 projectors, l_max_aug = 2, BESSEL shape, 2342-point logarithmic mesh), whi
    waves, angular quadrature for the XC of non-spherical densities), their contribution to D_ij, the
    compensation charges' multipoles; r2SCAN on-site needs the on-site kinetic energy densities.
 
-### Speed candidates not done (state of the night of 28 Nov 2026)
+### Speed candidates not done (state of the late night of 28 Nov 2026)
 
-From the profile of Si64 r2SCAN (section 9), in the order I would try them:
-- The shrinking search block of the fourth review (bands that have converged leave W and P): 7 to 8% of a
-  64-atom SCF on its measurements, 1% slower on metallic Li54. It acts on the three largest items left
-  (the tail's eigenproblems, the orthonormalisation, the Gram terms).
-- The density with the fused inverse transform (accumulating in the kernel), and in single precision
-  while the wavefunctions are.
-- Starting guesses (fifth review): low-kinetic-energy plane waves for simple metals (Li54: 20 or 21 steps
-  to 14), atomic trial orbitals elsewhere; slower on ferromagnetic Fe, so selected per system.
-- Body-centred sampling of the wavefunction grid at the standard cutoff, chosen by grid shape (fifth
-  review: 7% on shifted-k Si8, 2% slower on Si64 at Gamma). The second grid for larger density cutoffs is
-  built (`dual_grid`).
-- Against Quantum ESPRESSO (section 9) the SCF step count is where time goes at loose thresholds, and
-  the double-precision tail: both argue for the shrinking search block and for a cheaper tail.
-- Ewald with unordered pairs and one of each G, -G (fourth review: 3 to 4 times on the sum itself, 95 to
-  23 ms for 512 atoms).
-- tau mixed with the density's Anderson coefficients (fourth review: 7% on Si64, slower on two other
-  cases; wants a tau residual in the convergence test first).
-- Warm starts: wavefunction extrapolation (psi_n + a (psi_n - psi_n-1 U) with the Loewdin alignment U).
-- A direct Gram product in the mixed tail (third review: 2.9% in complex mode), a Hermitian rank-k product
-  for T^H T, zero-weight bands left out of the density.
-- Fewer empty bands for gapped ground states is the user's choice today (`nbands`; LiF64 with 164 instead
-  of 192 bands: 9% of a single point on the fifth review's measurements).
-- Hubbard shells with real wavefunctions (a system with U falls back to complex ones).
-- Molecules in a box are not in the timing set yet (`tools/bench.py o2` is new): the sixth review's gains
-  from deferring intermediate energies were largest there.
+Done since the list of the night before: the narrower search block, the Ewald pair sums, zero-weight
+bands, Hubbard shells with real wavefunctions, molecules in the timing set. Open, with the measurements
+that exist:
+- The search directions on metals (section 9): the diagonal costs steps on perfect-crystal Li54 and helps
+  iron; a rule that tells them apart, or a regulariser that follows the band (`precond_ekin`).
+- r2SCAN evaluated once per symmetry orbit of grid points (eighth review: 3.7% of a whole calculation at
+  twelve times the cutoff, 1.5% at four times).
+- Field transforms on the grid of the primitive translations (eighth review: a 64^3 field of an fcc
+  crystal in its cubic cell on 64 x 32 x 32 points, 2.5 to 3.1 times on the transform chain; not yet in an
+  SCF).
+- Ewald with phases factored by Miller axis (eighth review: 15.8 -> 5.8 ms for 512 atoms, once per
+  geometry); projector columns updated only for the atoms that moved (12.8 -> 3.7 ms on Si64).
+- Occupation searches that skip saturated smearing tails (seventh review: 27 -> 9 ms for 51200 states on a
+  CPU), a spin sector seeded for molecules (seventh review, needs a known moment).
+- Folding (`loupdft/folding.py`) is a function to call: the ASE calculator does not use it yet, and a
+  cell whose motif lattice is oblique gets the motif's own grid without a statement of the equivalent
+  supercell grid.
+- The density with the fused inverse transform, and in single precision while the wavefunctions are.
+- Starting guesses (fifth review), body-centred sampling of the wavefunction grid (fifth review), tau
+  mixing (fourth review), wavefunction extrapolation for warm starts, a direct Gram product in the tail.
+- For ten times more on disordered cells the ninth review's budget is the measure: 0.17 s (Si64) and
+  0.07 s (LiF64) would be left for the whole electronic solution, and a restart at identical positions
+  already takes 0.44 and 0.83 s. Its proposals: a localised representation of the occupied space for
+  large gapped systems (first measure how small a local representation reproduces density and tau of
+  converged 64-, 216- and 512-atom cells), and for trajectories one occupied-state check that shares its
+  work with forces and stress.
 
 ### Precision programme (second review), not done
 
