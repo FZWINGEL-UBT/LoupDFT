@@ -4,6 +4,7 @@
 #include <memory>
 
 #include "loupdft.h"
+#include "numerics/host_lapack.hpp"
 
 namespace ldft {
 
@@ -28,5 +29,12 @@ extern "C" {
 
 const char* ldft_version(void) { return "0.1.0"; }
 const char* ldft_last_error(void) { return ldft::last_error().c_str(); }
+
+void ldft_set_host_lapack(const char* path) { ldft::host_lapack::set_library(path ? path : ""); }
+const char* ldft_host_lapack(void) {
+  static thread_local std::string path;
+  path = ldft::host_lapack::library();
+  return path.c_str();
+}
 
 }  // extern "C"

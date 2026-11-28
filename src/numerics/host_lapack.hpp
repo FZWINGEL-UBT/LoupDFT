@@ -1,0 +1,34 @@
+#pragma once
+// Small dense problems on the host. A projected matrix of a few dozen rows costs cuSOLVER a long chain of tiny
+// kernels and status downloads; LAPACK on one CPU core solves it in a fraction of that, transfers included.
+// The library is opened at run time (no build dependency): the path given with set_library, else the one the
+// environment names (LOUPDFT_LAPACK), else the usual system names. The Python package hands over the OpenBLAS
+// that SciPy or NumPy ship (LP64 "scipy_dsyevd_" or ILP64 "scipy_dsyevd_64_" symbols are both understood).
+// Without a library every caller keeps its GPU path. All state is process-wide.
+
+#include <complex>
+#include <string>
+
+namespace ldft::host_lapack {
+
+// "" = automatic, "none" = never use the host. Takes effect at the next use.
+void set_library(const std::string& path);
+// path of the library in use ("" when none could be opened)
+std::string library();
+// largest order solved on the host (0 = never); a batch goes there while batch * n^3 stays within max^3
+void set_max_order(int n);
+int max_order();
+bool use(int n, int batch);
+
+// Column-major, upper triangle referenced. Eigenvalues ascending, eigenvectors in the columns of a.
+// Return LAPACK's info (0 = success).
+int syevd(int n, double* a, double* w);
+int heevd(int n, std::complex<double>* a, double* w);
+// Cholesky factor R (A = R^H R) into the upper triangle of a (lower triangle untouched).
+int potrf(int n, std::complex<double>* a);
+// The same, and R^-1 into the upper triangle of inv (lower triangle zeroed). Return 0, or LAPACK's info of the
+// step that failed.
+int potrf_inverse(int n, double* a, double* inv);
+int potrf_inverse(int n, std::complex<double>* a, std::complex<double>* inv);
+
+}  // namespace ldft::host_lapack

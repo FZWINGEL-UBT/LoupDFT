@@ -23,6 +23,13 @@ extern "C" {
 const char* ldft_version(void);
 const char* ldft_last_error(void);
 
+/* Small dense eigen- and Cholesky problems go to a host LAPACK opened at run time (process-wide).
+ * path: a shared library with dsyevd/zheevd/potrf/trtri (LP64, or ILP64 with the _64_ suffix); "" = automatic
+ * (LOUPDFT_LAPACK, then the usual system names); "none" = keep everything on the GPU. */
+void ldft_set_host_lapack(const char* path);
+/* the library in use ("" if none could be opened) */
+const char* ldft_host_lapack(void);
+
 /* ---- A calculation ------------------------------------------------------------------- */
 
 typedef struct ldft_system ldft_system;

@@ -24,7 +24,7 @@ NVFLAGS  := -std=c++20 $(OPT) -arch=$(CUDA_ARCH) --extended-lambda -Werror cross
             -Xcompiler -fPIC -Xcompiler -fopenmp -Xcompiler -Wall -Xcompiler -Wno-unknown-pragmas
 CXXFLAGS := -std=c++20 $(OPT) -fPIC -fopenmp -Wall -Wextra -Wno-unknown-pragmas $(INC) -I$(CUDA_INC)
 LDLIBS   := -L$(CUDA_LIB) -Wl,-rpath,$(CUDA_LIB) \
-            -lcufft -lcublas -lcublasLt -lcusolver -lcudart -lgomp -lpthread $(EXTRA_LDLIBS)
+            -lcufft -lcublas -lcublasLt -lcusolver -lcudart -lgomp -lpthread -ldl $(EXTRA_LDLIBS)
 
 CU_SRC  := $(shell find src -name '*.cu' | sort)
 CPP_SRC := $(shell find src -name '*.cpp' | sort)

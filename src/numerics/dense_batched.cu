@@ -4,10 +4,12 @@
 #include <cusolverDn.h>
 
 #include <algorithm>
+#include <complex>
 #include <vector>
 
 #include "core/error.hpp"
 #include "core/parallel_for.cuh"
+#include "numerics/host_lapack.hpp"
 
 namespace ldft {
 namespace {
@@ -20,10 +22,84 @@ T** pointer_array(Device& dev, T* base, i64 stride, int batch) {
   return p;
 }
 
+// Small eigenproblems on the host (host_lapack.hpp): the matrices come down, LAPACK solves them one after
+// another, eigenvectors and eigenvalues go back. Columns from keep on are zeroed (heev_lowest's contract).
+// false: no library, or the batch is too large; the caller takes its GPU path.
+template <class R>
+bool host_eig(Device& dev, Cplx<R>* a, int n, double* w, int batch, bool real_valued, int keep) {
+  if (!host_lapack::use(n, batch)) return false;
+  ScopedTimer timer(dev, "host LAPACK eigensolver");
+  const std::size_t nn = static_cast<std::size_t>(n) * n;
+  std::vector<Cplx<R>> h(nn * batch);
+  std::vector<double> ev(static_cast<std::size_t>(n) * batch);
+  dev.download(h.data(), a, h.size() * sizeof(Cplx<R>));
+  const std::size_t kept = static_cast<std::size_t>(keep) * n;
+  if (real_valued) {
+    std::vector<double> r(nn);
+    for (int b = 0; b < batch; ++b) {
+      Cplx<R>* m = h.data() + b * nn;
+      for (std::size_t i = 0; i < nn; ++i) r[i] = m[i].re;
+      const int info = host_lapack::syevd(n, r.data(), ev.data() + static_cast<std::size_t>(b) * n);
+      LDFT_REQUIRE(info == 0, "host LAPACK dsyevd failed for matrix " << b << " (info " << info << ")");
+      for (std::size_t i = 0; i < nn; ++i) m[i] = Cplx<R>{static_cast<R>(i < kept ? r[i] : 0.0), R(0)};
+    }
+  } else {
+    std::vector<std::complex<double>> z(nn);
+    for (int b = 0; b < batch; ++b) {
+      Cplx<R>* m = h.data() + b * nn;
+      for (std::size_t i = 0; i < nn; ++i) z[i] = {static_cast<double>(m[i].re), static_cast<double>(m[i].im)};
+      const int info = host_lapack::heevd(n, z.data(), ev.data() + static_cast<std::size_t>(b) * n);
+      LDFT_REQUIRE(info == 0, "host LAPACK zheevd failed for matrix " << b << " (info " << info << ")");
+      for (std::size_t i = 0; i < nn; ++i)
+        m[i] = i < kept ? Cplx<R>{static_cast<R>(z[i].real()), static_cast<R>(z[i].imag())} : Cplx<R>{R(0), R(0)};
+    }
+  }
+  dev.upload(a, h.data(), h.size() * sizeof(Cplx<R>));
+  dev.upload(w, ev.data(), ev.size() * sizeof(double));
+  return true;
+}
+
+// Cholesky factors (and inverses when inv is set) on the host; returns the number of failed matrices, or -1
+// when the host path does not apply.
+int host_cholesky(Device& dev, c64* a, int n, int batch, bool real_valued, c64* inv) {
+  if (!host_lapack::use(n, batch)) return -1;
+  ScopedTimer timer(dev, "host LAPACK Cholesky");
+  const std::size_t nn = static_cast<std::size_t>(n) * n;
+  std::vector<c64> h(nn * batch), hi(inv ? nn * batch : 0);
+  dev.download(h.data(), a, h.size() * sizeof(c64));
+  int bad = 0;
+  std::vector<std::complex<double>> z(nn), zi(inv ? nn : 0);
+  std::vector<double> r(real_valued ? nn : 0), ri(real_valued && inv ? nn : 0);
+  for (int b = 0; b < batch; ++b) {
+    c64* m = h.data() + b * nn;
+    int info;
+    if (real_valued && inv) {
+      for (std::size_t i = 0; i < nn; ++i) r[i] = m[i].re;
+      info = host_lapack::potrf_inverse(n, r.data(), ri.data());
+      for (std::size_t i = 0; i < nn; ++i) {
+        m[i] = c64{r[i], 0.0};
+        hi[b * nn + i] = c64{ri[i], 0.0};
+      }
+    } else {
+      for (std::size_t i = 0; i < nn; ++i) z[i] = {m[i].re, m[i].im};
+      info = inv ? host_lapack::potrf_inverse(n, z.data(), zi.data()) : host_lapack::potrf(n, z.data());
+      for (std::size_t i = 0; i < nn; ++i) {
+        m[i] = c64{z[i].real(), z[i].imag()};
+        if (inv) hi[b * nn + i] = c64{zi[i].real(), zi[i].imag()};
+      }
+    }
+    bad += info != 0;
+  }
+  dev.upload(a, h.data(), h.size() * sizeof(c64));
+  if (inv) dev.upload(inv, hi.data(), hi.size() * sizeof(c64));
+  return bad;
+}
+
 }  // namespace
 
 int potrf_batched(Device& dev, c64* a, int n, int batch) {
   if (batch == 0 || n == 0) return 0;
+  if (const int bad = host_cholesky(dev, a, n, batch, false, nullptr); bad >= 0) return bad;
   ArenaScope scope(dev.arena());
   auto** ptrs = pointer_array(dev, reinterpret_cast<cuDoubleComplex*>(a), static_cast<i64>(n) * n, batch);
   int* info = dev.arena().alloc<int>(batch);
@@ -43,6 +119,7 @@ void set_cholesky_single(bool on) { g_cholesky_single = on; }
 
 int cholesky_inverse(Device& dev, c64* a, int n, int batch, bool real_valued, c64* inv) {
   if (batch == 0 || n == 0) return 0;
+  if (const int bad = host_cholesky(dev, a, n, batch, real_valued, inv); bad >= 0) return bad;
   const i64 nn = static_cast<i64>(n) * n;
   if (!g_cholesky_single || n < 64 || (batch > 2 && n < 256)) {
     const int bad = potrf_batched(dev, a, n, batch);
@@ -222,6 +299,7 @@ void syev_single_chunk(Device& dev, c32* a, int n, double* w, int batch) {
 void syev_single_batched(Device& dev, c32* a, int n, double* w, int batch) {
   if (batch == 0 || n == 0) return;
   ScopedTimer timer(dev, "dense eigensolver (single)");
+  if (host_eig(dev, a, n, w, batch, true, n)) return;
   const i64 nn = static_cast<i64>(n) * n;
   for (int b0 = 0; b0 < batch; b0 += kHeevChunk)
     syev_single_chunk(dev, a + b0 * nn, n, w + static_cast<i64>(b0) * n, std::min(kHeevChunk, batch - b0));
@@ -235,6 +313,7 @@ std::size_t heev_workspace_bound(int n, int batch) {
 void heev_batched(Device& dev, c64* a, int n, double* w, int batch, bool real_valued) {
   if (batch == 0 || n == 0) return;
   ScopedTimer timer(dev, "dense eigensolver");
+  if (host_eig(dev, a, n, w, batch, real_valued, n)) return;
   const i64 nn = static_cast<i64>(n) * n;
   for (int b0 = 0; b0 < batch; b0 += kHeevChunk) {
     const int nb = std::min(kHeevChunk, batch - b0);
@@ -299,6 +378,7 @@ void heev_lowest(Device& dev, c64* a, int n, double* w, int batch, bool real_val
   }
   if (batch == 0 || n == 0) return;
   ScopedTimer timer(dev, "dense eigensolver");
+  if (host_eig(dev, a, n, w, batch, true, method == 2 && nlowest > 0 && nlowest < n ? nlowest : n)) return;
   const i64 nn = static_cast<i64>(n) * n;
   for (int b = 0; b < batch; ++b) syev_real_one(dev, a + b * nn, n, w + static_cast<i64>(b) * n, nlowest, method);
 }

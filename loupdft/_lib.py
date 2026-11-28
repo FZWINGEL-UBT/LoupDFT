@@ -27,6 +27,28 @@ def lib_path() -> Path:
     return Path.home() / "build" / "loupdft" / arch / "libloupdft.so"
 
 
+def bundled_lapack() -> str:
+    """The OpenBLAS that SciPy (LP64) or NumPy (ILP64) ship in their wheels, or "" if neither has one.
+
+    The library hands small projected eigen- and Cholesky problems to it (one thread per call): LAPACK solves a
+    matrix of a few dozen rows in a fraction of the time cuSOLVER needs. Found without importing SciPy.
+    """
+    import importlib.util
+
+    for package, pattern in (("scipy", "libscipy_openblas-*.so*"), ("numpy", "libscipy_openblas64_*.so*")):
+        try:
+            spec = importlib.util.find_spec(package)
+        except (ImportError, ValueError):
+            continue
+        if spec is None or not spec.origin:
+            continue
+        libs = Path(spec.origin).resolve().parent.parent / f"{package}.libs"
+        found = sorted(libs.glob(pattern))
+        if found:
+            return str(found[0])
+    return ""
+
+
 def lib() -> ctypes.CDLL:
     global _lib
     if _lib is None:
@@ -36,7 +58,26 @@ def lib() -> ctypes.CDLL:
         _lib = ctypes.CDLL(str(path))
         _lib.ldft_version.restype = ctypes.c_char_p
         _lib.ldft_last_error.restype = ctypes.c_char_p
+        _lib.ldft_host_lapack.restype = ctypes.c_char_p
+        _lib.ldft_set_host_lapack.argtypes = [ctypes.c_char_p]
+        # LOUPDFT_LAPACK (a path, or "none") is the library's own choice; otherwise the wheels' OpenBLAS
+        if not os.environ.get("LOUPDFT_LAPACK"):
+            found = bundled_lapack()
+            if found:
+                _lib.ldft_set_host_lapack(found.encode())
     return _lib
+
+
+def host_lapack() -> str:
+    """Path of the host LAPACK the library uses for small dense problems ("" if none)."""
+    return lib().ldft_host_lapack().decode()
+
+
+def set_host_lapack(path: str) -> None:
+    """Choose the host LAPACK ("" automatic, "none" keeps everything on the GPU); process-wide."""
+    if not path and not os.environ.get("LOUPDFT_LAPACK"):
+        path = bundled_lapack()
+    lib().ldft_set_host_lapack(path.encode())
 
 
 def check(status: int) -> None:

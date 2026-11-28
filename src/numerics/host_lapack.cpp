@@ -1,0 +1,252 @@
+#include "numerics/host_lapack.hpp"
+
+#include <dlfcn.h>
+
+#include <cstdint>
+#include <cstdlib>
+#include <mutex>
+#include <vector>
+
+namespace ldft::host_lapack {
+namespace {
+
+using z64 = std::complex<double>;
+
+// Fortran interfaces (gfortran passes the lengths of character arguments last); I is the integer width.
+template <class I>
+struct Api {
+  using syevd_t = void (*)(const char*, const char*, const I*, double*, const I*, double*, double*, const I*, I*,
+                           const I*, I*, std::size_t, std::size_t);
+  using heevd_t = void (*)(const char*, const char*, const I*, z64*, const I*, double*, z64*, const I*, double*,
+                           const I*, I*, const I*, I*, std::size_t, std::size_t);
+  using dpotrf_t = void (*)(const char*, const I*, double*, const I*, I*, std::size_t);
+  using zpotrf_t = void (*)(const char*, const I*, z64*, const I*, I*, std::size_t);
+  using dtrtri_t = void (*)(const char*, const char*, const I*, double*, const I*, I*, std::size_t, std::size_t);
+  using ztrtri_t = void (*)(const char*, const char*, const I*, z64*, const I*, I*, std::size_t, std::size_t);
+  syevd_t dsyevd = nullptr;
+  heevd_t zheevd = nullptr;
+  dpotrf_t dpotrf = nullptr;
+  zpotrf_t zpotrf = nullptr;
+  dtrtri_t dtrtri = nullptr;
+  ztrtri_t ztrtri = nullptr;
+  bool complete() const { return dsyevd && zheevd && dpotrf && zpotrf && dtrtri && ztrtri; }
+};
+
+struct State {
+  std::mutex lock;
+  std::string requested;  // "" automatic, "none", or a path
+  bool resolved = false;
+  void* handle = nullptr;
+  std::string path;
+  bool ilp64 = false;
+  Api<int32_t> lp;
+  Api<int64_t> ilp;
+  int (*threads_local)(int) = nullptr;  // OpenBLAS / MKL: set this thread's count, return the previous one
+  void (*threads_set)(int) = nullptr;
+  int (*threads_get)() = nullptr;
+  int max_order = 96;
+};
+
+State& state() {
+  static State s;
+  return s;
+}
+
+void* symbol(void* h, const std::string& name) { return dlsym(h, name.c_str()); }
+
+template <class I>
+bool bind(void* h, Api<I>& api, const std::vector<std::pair<std::string, std::string>>& affixes) {
+  for (const auto& [pre, post] : affixes) {
+    api.dsyevd = reinterpret_cast<typename Api<I>::syevd_t>(symbol(h, pre + "dsyevd" + post));
+    api.zheevd = reinterpret_cast<typename Api<I>::heevd_t>(symbol(h, pre + "zheevd" + post));
+    api.dpotrf = reinterpret_cast<typename Api<I>::dpotrf_t>(symbol(h, pre + "dpotrf" + post));
+    api.zpotrf = reinterpret_cast<typename Api<I>::zpotrf_t>(symbol(h, pre + "zpotrf" + post));
+    api.dtrtri = reinterpret_cast<typename Api<I>::dtrtri_t>(symbol(h, pre + "dtrtri" + post));
+    api.ztrtri = reinterpret_cast<typename Api<I>::ztrtri_t>(symbol(h, pre + "ztrtri" + post));
+    if (api.complete()) return true;
+  }
+  api = Api<I>{};
+  return false;
+}
+
+bool open_library(State& s, const std::string& path) {
+  void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+  if (!h) return false;
+  if (bind(h, s.lp, {{"", "_"}, {"scipy_", "_"}})) s.ilp64 = false;
+  else if (bind(h, s.ilp, {{"scipy_", "_64_"}, {"", "_64_"}, {"", "_64"}})) s.ilp64 = true;
+  else {
+    dlclose(h);
+    return false;
+  }
+  s.handle = h;
+  s.path = path;
+  s.threads_local = reinterpret_cast<int (*)(int)>(symbol(h, "openblas_set_num_threads_local"));
+  if (!s.threads_local) s.threads_local = reinterpret_cast<int (*)(int)>(symbol(h, "MKL_Set_Num_Threads_Local"));
+  if (!s.threads_local)
+    for (const char* pre : {"openblas", "scipy_openblas"})
+      for (const char* post : {"", "64_"}) {
+        auto* set = symbol(h, std::string(pre) + "_set_num_threads" + post);
+        auto* get = symbol(h, std::string(pre) + "_get_num_threads" + post);
+        if (set && get && !s.threads_set) {
+          s.threads_set = reinterpret_cast<void (*)(int)>(set);
+          s.threads_get = reinterpret_cast<int (*)()>(get);
+        }
+      }
+  return true;
+}
+
+void resolve(State& s) {
+  if (s.resolved) return;
+  s.resolved = true;
+  if (s.requested == "none") return;
+  if (!s.requested.empty()) {
+    open_library(s, s.requested);
+    return;
+  }
+  if (const char* env = std::getenv("LOUPDFT_LAPACK"); env && *env) {
+    if (std::string(env) != "none") open_library(s, env);
+    return;
+  }
+  for (const char* name : {"libopenblas.so.0", "libopenblas.so", "libflexiblas.so.3", "liblapack.so.3",
+                           "libmkl_rt.so.2", "libmkl_rt.so"})
+    if (open_library(s, name)) return;
+}
+
+State& ready() {
+  State& s = state();
+  std::lock_guard<std::mutex> g(s.lock);
+  resolve(s);
+  return s;
+}
+
+// One BLAS thread for the call: a matrix of a hundred rows gains nothing from waking the pool.
+struct OneThread {
+  State& s;
+  int previous = -1;
+  explicit OneThread(State& st) : s(st) {
+    if (s.threads_local) previous = s.threads_local(1);
+    else if (s.threads_set) {
+      previous = s.threads_get();
+      if (previous != 1) s.threads_set(1);
+    }
+  }
+  ~OneThread() {
+    if (previous < 1) return;
+    if (s.threads_local) s.threads_local(previous);
+    else if (s.threads_set && previous != 1) s.threads_set(previous);
+  }
+};
+
+template <class I>
+int run_syevd(const Api<I>& api, int n, double* a, double* w) {
+  const I nn = n, lwork = 1 + 6 * static_cast<I>(n) + 2 * static_cast<I>(n) * n, liwork = 3 + 5 * static_cast<I>(n);
+  thread_local std::vector<double> work;
+  thread_local std::vector<I> iwork;
+  work.resize(lwork);
+  iwork.resize(liwork);
+  I info = 0;
+  api.dsyevd("V", "U", &nn, a, &nn, w, work.data(), &lwork, iwork.data(), &liwork, &info, 1, 1);
+  return static_cast<int>(info);
+}
+
+template <class I>
+int run_heevd(const Api<I>& api, int n, z64* a, double* w) {
+  const I nn = n, lwork = 2 * static_cast<I>(n) + static_cast<I>(n) * n;
+  const I lrwork = 1 + 5 * static_cast<I>(n) + 2 * static_cast<I>(n) * n, liwork = 3 + 5 * static_cast<I>(n);
+  thread_local std::vector<z64> work;
+  thread_local std::vector<double> rwork;
+  thread_local std::vector<I> iwork;
+  work.resize(lwork);
+  rwork.resize(lrwork);
+  iwork.resize(liwork);
+  I info = 0;
+  api.zheevd("V", "U", &nn, a, &nn, w, work.data(), &lwork, rwork.data(), &lrwork, iwork.data(), &liwork, &info, 1, 1);
+  return static_cast<int>(info);
+}
+
+template <class I, class T, class Potrf, class Trtri>
+int run_potrf_inverse(Potrf potrf, Trtri trtri, int n, T* a, T* inv) {
+  const I nn = n;
+  I info = 0;
+  potrf("U", &nn, a, &nn, &info, 1);
+  if (info != 0) return static_cast<int>(info);
+  const std::size_t m = static_cast<std::size_t>(n);
+  for (std::size_t j = 0; j < m; ++j)
+    for (std::size_t i = 0; i < m; ++i) inv[j * m + i] = i <= j ? a[j * m + i] : T(0);
+  trtri("U", "N", &nn, inv, &nn, &info, 1, 1);
+  return static_cast<int>(info);
+}
+
+}  // namespace
+
+void set_library(const std::string& path) {
+  State& s = state();
+  std::lock_guard<std::mutex> g(s.lock);
+  if (s.resolved && path == s.requested) return;
+  // a library once opened stays mapped (its symbols may still be referenced by a caller); only the choice changes
+  s.requested = path;
+  s.resolved = false;
+  s.handle = nullptr;
+  s.path.clear();
+  s.lp = Api<int32_t>{};
+  s.ilp = Api<int64_t>{};
+  s.threads_local = nullptr;
+  s.threads_set = nullptr;
+  s.threads_get = nullptr;
+}
+
+std::string library() { return ready().path; }
+
+void set_max_order(int n) { state().max_order = n < 0 ? 0 : n; }
+int max_order() { return state().max_order; }
+
+bool use(int n, int batch) {
+  State& s = state();
+  const double m = s.max_order;
+  if (n <= 0 || batch <= 0 || n > s.max_order) return false;
+  if (static_cast<double>(batch) * n * n * n > m * m * m) return false;
+  return ready().handle != nullptr;
+}
+
+int syevd(int n, double* a, double* w) {
+  State& s = ready();
+  OneThread one(s);
+  return s.ilp64 ? run_syevd(s.ilp, n, a, w) : run_syevd(s.lp, n, a, w);
+}
+
+int heevd(int n, z64* a, double* w) {
+  State& s = ready();
+  OneThread one(s);
+  return s.ilp64 ? run_heevd(s.ilp, n, a, w) : run_heevd(s.lp, n, a, w);
+}
+
+int potrf(int n, z64* a) {
+  State& s = ready();
+  OneThread one(s);
+  if (s.ilp64) {
+    const int64_t nn = n;
+    int64_t info = 0;
+    s.ilp.zpotrf("U", &nn, a, &nn, &info, 1);
+    return static_cast<int>(info);
+  }
+  const int32_t nn = n;
+  int32_t info = 0;
+  s.lp.zpotrf("U", &nn, a, &nn, &info, 1);
+  return static_cast<int>(info);
+}
+
+int potrf_inverse(int n, double* a, double* inv) {
+  State& s = ready();
+  OneThread one(s);
+  return s.ilp64 ? run_potrf_inverse<int64_t>(s.ilp.dpotrf, s.ilp.dtrtri, n, a, inv)
+                 : run_potrf_inverse<int32_t>(s.lp.dpotrf, s.lp.dtrtri, n, a, inv);
+}
+
+int potrf_inverse(int n, z64* a, z64* inv) {
+  State& s = ready();
+  OneThread one(s);
+  return s.ilp64 ? run_potrf_inverse<int64_t>(s.ilp.zpotrf, s.ilp.ztrtri, n, a, inv)
+                 : run_potrf_inverse<int32_t>(s.lp.zpotrf, s.lp.ztrtri, n, a, inv);
+}
+
+}  // namespace ldft::host_lapack
