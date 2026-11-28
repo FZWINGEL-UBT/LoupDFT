@@ -26,6 +26,7 @@ import numpy as np
 from ase.calculators.calculator import Calculator, all_changes
 from ase.units import Bohr, Hartree
 
+from . import folding
 from .system import System, split_params
 
 
@@ -47,6 +48,8 @@ class LoupDFT(Calculator):
         d3=False,                # add the D3(BJ) dispersion correction (pbe, r2scan; needs the dftd3 package)
         reuse=True,              # keep the system and its electronic state while only positions change
         adopt_strain=0.005,      # a cell changed by less than this starts from the last cell's state (0: never)
+        fold=False,              # a cell that is an exact repeat of a smaller one is calculated as the smaller
+                                 # one (loupdft.folding): right when the electronic state repeats as the atoms do
         scf=None,                # further engine parameters by name, e.g. {"scf_etol": 1e-9}
     )
 
@@ -57,6 +60,7 @@ class LoupDFT(Calculator):
         self._system = None   # the engine system of the current geometry
         self._key = None      # what it was built for (everything but the positions)
         self._disp = None     # dispersion terms of the current geometry
+        self._fold = None     # the folding of the current geometry, when it is calculated through its motif
 
     def close(self):
         """Free the engine system (device memory). The results stay."""
@@ -107,8 +111,23 @@ class LoupDFT(Calculator):
         cell = np.asarray(atoms.cell) / Bohr
         frac = atoms.get_scaled_positions(wrap=False)
         kmesh, kshift = tuple(int(k) for k in p.kpts), tuple(int(k) for k in p.kshift)
+        mesh = dict(kmesh=kmesh, kshift=kshift, symmetry=bool(p.symmetry))
+        fold = None
+        if p.fold:
+            fold = folding.find(dict(cell=cell, species=species, atom_species=np.array(atom_species), frac=frac))
+        if fold is not None:
+            # the motif at the folded k-points; species (element, moment) repeat with the atoms
+            kpts, weights = fold.kpoints(kmesh=kmesh, kshift=kshift)
+            mesh = dict(kpts=kpts, weights=weights)
+            cell, frac = fold.motif["cell"], fold.motif["frac"]
+            atom_species = [int(a) for a in fold.motif["atom_species"]]
+            if params.get("nbands"):
+                params["nbands"] = -(-params["nbands"] // fold.copies)
+            for name in ("fft1", "fft2", "fft3"):
+                params.pop(name, None)
         key = (cell.tobytes(), tuple(species), tuple(atom_species), tuple(keys), float(p.ecut), kmesh, kshift,
-               bool(p.symmetry), tuple(sorted((k, repr(v)) for k, v in params.items())))
+               bool(p.symmetry), tuple(sorted((k, repr(v)) for k, v in params.items())),
+               None if fold is None else (fold.supercell_matrix.tobytes(), fold.atom_map.tobytes()))
 
         s = None
         if p.reuse and self._system is not None and self._key == key:
@@ -127,8 +146,7 @@ class LoupDFT(Calculator):
                 if np.abs(strain).max() < p.adopt_strain:
                     old = self._system
             make = lambda: System(cell=cell, species=species, atom_species=atom_species, frac=frac,
-                                  ecut=float(p.ecut) / Hartree, kmesh=kmesh, kshift=kshift,
-                                  symmetry=bool(p.symmetry), **params)
+                                  ecut=float(p.ecut) / Hartree, **mesh, **params)
             if old is not None:
                 try:
                     s = make()
@@ -157,6 +175,11 @@ class LoupDFT(Calculator):
                                f"(density error {res['rho_err']:.2e})")
         res["nk"] = s.nk
         res["nsym"] = s.get_i("nsym")
+        res["copies"] = 1 if fold is None else fold.copies
+        if fold is not None:  # the cell as given: every copy of the motif
+            res["energy"] *= fold.copies
+            res["magnetization"] *= fold.copies
+        self._fold = fold
         self.last = res
         self._disp = None
 
@@ -187,6 +210,8 @@ class LoupDFT(Calculator):
         both = s.forces_and_stress() if len(missing) == 2 else None
         if "forces" in properties and "forces" not in self.results:
             forces = (both if both is not None else s.forces())["forces"].copy()
+            if self._fold is not None:
+                forces = forces[self._fold.atom_map]
             self.counts["forces"] += 1
             if p.remove_net_force:
                 forces -= forces.mean(axis=0)

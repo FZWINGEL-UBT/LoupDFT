@@ -840,9 +840,9 @@ that exist:
   geometry); projector columns updated only for the atoms that moved (12.8 -> 3.7 ms on Si64).
 - Occupation searches that skip saturated smearing tails (seventh review: 27 -> 9 ms for 51200 states on a
   CPU), a spin sector seeded for molecules (seventh review, needs a known moment).
-- Folding (`loupdft/folding.py`) is a function to call: the ASE calculator does not use it yet, and a
-  cell whose motif lattice is oblique gets the motif's own grid without a statement of the equivalent
-  supercell grid.
+- Folding (`loupdft/folding.py`; `fold=True` in the ASE calculator, off by default because the electronic
+  state must repeat as the atoms do): a cell whose motif lattice is oblique gets the motif's own grid
+  without a statement of the equivalent supercell grid, and the engine itself does not look for repeats.
 - The density with the fused inverse transform, and in single precision while the wavefunctions are.
 - Starting guesses (fifth review), body-centred sampling of the wavefunction grid (fifth review), tau
   mixing (fourth review), wavefunction extrapolation for warm starts, a direct Gram product in the tail.

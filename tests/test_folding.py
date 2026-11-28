@@ -97,3 +97,37 @@ def test_a_cell_without_repeats_is_calculated_as_it_is():
     st = util.triclinic_sio()
     out = folding.calculate(st, dict(ecut=10.0, xc="pbe", nbands=12), **TIGHT)
     assert out["copies"] == 1 and out["forces"].shape == (4, 3)
+
+
+def test_the_ase_calculator_folds_a_repeated_cell_when_asked():
+    from ase.build import bulk
+    from ase.units import Bohr, Hartree
+    from loupdft.calculator import LoupDFT
+
+    pp = {"Si": util.upf("Si")}
+    prim = bulk("Si", "diamond", a=10.2 * Bohr)
+    prim.positions[1] += [0.05, -0.02, 0.03]
+    atoms = prim.repeat((2, 1, 2))
+    common = dict(pseudopotentials=pp, ecut=10.0 * Hartree, kpts=(1, 2, 1), xc="pbe", symmetry=False)
+    tight = dict(scf_etol=1e-11, scf_rtol=1e-9)
+    atoms.calc = LoupDFT(fold=True, nbands=32, scf=tight, **common)
+    e = atoms.get_potential_energy()
+    f, sig = atoms.get_forces(), atoms.get_stress()
+    assert atoms.calc.last["copies"] == 4 and f.shape == (8, 3)
+    grid = np.array(atoms.calc._system.fft_dims) * [2, 1, 2]
+    # moving all copies alike keeps the repeat (and the motif's system: a warm restart); moving one breaks it
+    atoms.positions[atoms.calc._fold.atom_map == 1] += [0.01, 0.0, 0.0]
+    atoms.get_potential_energy()
+    assert atoms.calc.last["copies"] == 4 and atoms.calc.last["restarted"] and atoms.calc.counts["systems"] == 1
+    atoms.calc.close()
+    # the cell as given, on the grid the folded calculation is exact for
+    ref = prim.repeat((2, 1, 2))
+    ref.calc = LoupDFT(nbands=32, scf=dict(tight, fft1=int(grid[0]), fft2=int(grid[1]), fft3=int(grid[2])), **common)
+    assert abs(ref.get_potential_energy() - e) < 1e-6
+    assert np.abs(ref.get_forces() - f).max() < 2e-5 and np.abs(ref.get_stress() - sig).max() < 2e-6
+    assert ref.calc.last["copies"] == 1
+    ref.positions[3] += [0.01, 0.0, 0.0]
+    ref.calc.set(fold=True)
+    ref.get_potential_energy()
+    assert ref.calc.last["copies"] == 1  # one atom moved: no repeat
+    ref.calc.close()

@@ -21,7 +21,8 @@ This is research code under construction. Read "What is not built" before relyin
 - Derived workflows in Python: force constants by finite differences, with only the symmetry-inequivalent
   displacements calculated (`loupdft.phonons`); elastic constants from the stress, the three cubic ones
   from one composite strain (`loupdft.elastic`); a cell that is an exact repeat of a smaller one
-  calculated as the smaller one at the folded k-points (`loupdft.folding`).
+  calculated as the smaller one at the folded k-points (`loupdft.folding`; `fold=True` in the ASE
+  calculator).
 - Eigensolvers: three-block LOBPCG (default), two-block Davidson, Chebyshev-filtered subspace iteration,
   all batched over k-points and spins.
 - Anderson mixing with LDOS preconditioning for metals in long cells (slabs), or a Kerker filter.
