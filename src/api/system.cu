@@ -495,7 +495,14 @@ void System::adopt(System& src) {
   }
   std::vector<i32> from_k(nk), from_g(static_cast<std::size_t>(nk) * pb, 0);
   std::vector<double> weight(static_cast<std::size_t>(ns) * nk * nb);
+  // A target of lower symmetry needs k-points the source did not keep: they are in the stars of the
+  // source's k-points, and the wavefunction there is the source's rotated by one of its operations,
+  // psi_Rk(G) = exp(-i (Rk + G) . t) psi_k(R^-1 G) (eighth external review, 28 Nov 2026: a displaced and
+  // strained LiF8 on a 3x3x3 mesh, 4 -> 14 k-points, 18% less than a cold start). Without spin only.
+  const bool use_star = ns == 1;
+  std::vector<c64> phases;  // [nk][npw]: the translations' phases, where an operation was needed
   for (int k = 0; k < nk; ++k) {
+    int operation = -1;
     // the nearest k-point of the source, or of its time-reversed set, up to a reciprocal lattice vector
     double best = 1e100;
     Key shift{};
@@ -518,13 +525,54 @@ void System::adopt(System& src) {
           shift = t;
         }
       }
+    // not among the source's k-points (nor their time-reversed partners): a member of one of their stars
+    if (best >= 1e-12 && use_star) {
+      for (int op = 0; op < src.symmetry.nops() && operation < 0; ++op) {
+        const auto rot = src.symmetry.recip(op);
+        for (int j = 0; j < na && operation < 0; ++j) {
+          for (int tr : {1, -1}) {
+            Key wrap{};
+            Vec3 dk{};
+            for (int c = 0; c < 3; ++c) {
+              double q = b.kfrac()[k][c];
+              for (int d = 0; d < 3; ++d) q -= tr * rot[c][d] * a.kfrac()[j][d];
+              wrap[c] = static_cast<int>(std::round(q));
+              dk[c] = q - wrap[c];
+            }
+            const Vec3 residual = b.lattice().recip_to_cart(dk);
+            if (dot(residual, residual) < 1e-12) {
+              best = dot(residual, residual);
+              operation = op;
+              from_k[k] = j;
+              sign = tr;
+              shift = wrap;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (operation >= 0 && phases.empty())
+      phases.assign(static_cast<std::size_t>(nk) * pb, c64{1.0, 0.0});
     // every k-point must have its counterpart: wavefunctions of another k-point would only be a guess (a
     // strain or a move that changes the irreducible set starts cold)
     LDFT_REQUIRE(best < 1e-12, "adopt: the k-points of the two systems differ");
     const GSphere& s = b.sphere(k);
     for (int g = 0; g < s.n(); ++g) {
       const i32* m = &s.miller[3 * g];
-      const auto pos = where[from_k[k]].find({sign * (m[0] + shift[0]), sign * (m[1] + shift[1]), sign * (m[2] + shift[2])});
+      Key miller{sign * (m[0] + shift[0]), sign * (m[1] + shift[1]), sign * (m[2] + shift[2])};
+      if (operation >= 0) {
+        const SymOp& op = src.symmetry.op(operation);
+        Key back{};
+        double angle = 0.0;
+        for (int c = 0; c < 3; ++c) {
+          for (int d = 0; d < 3; ++d) back[c] += op.w[d][c] * miller[d];
+          angle -= 6.2831853071795864769 * (m[c] + b.kfrac()[k][c]) * op.t[c];
+        }
+        miller = back;
+        phases[static_cast<std::size_t>(k) * pb + g] = c64{std::cos(angle), std::sin(angle)};
+      }
+      const auto pos = where[from_k[k]].find(miller);
       if (pos != where[from_k[k]].end()) from_g[static_cast<std::size_t>(k) * pb + g] = sign * pos->second;
     }
     for (int spin = 0; spin < ns; ++spin)
@@ -539,6 +587,11 @@ void System::adopt(System& src) {
     i32* d_g = dev->arena().alloc<i32>(static_cast<i64>(from_g.size()));
     dev->upload(d_k, from_k.data(), from_k.size() * sizeof(i32));
     dev->upload(d_g, from_g.data(), from_g.size() * sizeof(i32));
+    c64* phase = nullptr;
+    if (!phases.empty()) {
+      phase = dev->arena().alloc<c64>(phases.size());
+      dev->upload(phase, phases.data(), phases.size() * sizeof(c64));
+    }
     const c64* from = src.davidson->psi();
     c32* to = solver32->psi();
     // a real source on the half sphere carries sqrt(2) c(G) for G != 0; complex wavefunctions take c(G)
@@ -553,6 +606,10 @@ void System::adopt(System& src) {
         const c64 x = from[((static_cast<i64>(spin) * na + d_k[k]) * nb + band) * pa + j];
         const double f = expand && j != 0 ? 0.70710678118654752 : 1.0;
         val = c64{f * x.re, (code < 0 ? -f : f) * x.im};
+        if (phase) {
+          const c64 z = phase[static_cast<i64>(k) * pb + g];
+          val = c64{val.re * z.re - val.im * z.im, val.re * z.im + val.im * z.re};
+        }
       }
       to[i] = c32{static_cast<float>(val.re), static_cast<float>(val.im)};
     });

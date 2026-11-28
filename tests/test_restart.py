@@ -221,7 +221,9 @@ def test_the_ase_calculator_builds_a_new_system_when_the_first_step_breaks_the_s
     assert calc.last["nsym"] > 1
     atoms.positions[1] += [0.04, 0.0, 0.02]
     e1 = atoms.get_potential_energy()
-    assert calc.counts["systems"] == 2 and calc.last["nsym"] < 48 and not calc.last["restarted"]
+    # a new system (fewer operations, more k-points), started from the old one's wavefunctions: its extra
+    # k-points are in the stars of the old ones
+    assert calc.counts["systems"] == 2 and calc.last["nsym"] < 48 and calc.last["restarted"]
     atoms.positions[1] += [0.01, 0.0, 0.005]  # along the same line: the remaining operations stay
     e2 = atoms.get_potential_energy()
     assert calc.counts["systems"] == 2 and calc.last["restarted"]
@@ -327,3 +329,31 @@ def test_the_ase_calculator_carries_the_state_through_a_small_change_of_the_cell
     atoms.get_potential_energy()
     assert calc.counts["adoptions"] == 1 and not calc.last["restarted"]
     calc.close()
+
+
+@pytest.mark.parametrize("name", ["lif_r2scan", "si_shifted_mesh"])
+def test_a_target_of_lower_symmetry_takes_its_extra_k_points_from_the_sources_stars(name):
+    # The source keeps the irreducible k-points of the symmetric crystal; the displaced target needs more of
+    # them. Each is in the star of a source k-point: its wavefunctions are the source's, rotated.
+    if name == "lif_r2scan":
+        st0, build = util.lif(), dict(ecut=18.0, xc="r2scan", kmesh=(3, 3, 3), symmetry=True, nbands=9)
+        st1 = util.lif(displace=0.004)
+    else:
+        st0 = util.silicon()
+        build = dict(ecut=10.0, xc="pbe", kmesh=(2, 2, 2), kshift=(1, 1, 1), symmetry=True, nbands=8)
+        st1 = util.silicon(displace=0.004)
+    with System(**build, **st0) as a:
+        assert a.scf(**TIGHT)["converged"]
+        with System(**build, **st1) as b:
+            assert b.nk > a.nk
+            b.adopt(a)
+            rb = b.scf(**TIGHT)
+            assert rb["converged"] and rb["restarted"]
+            fb = b.forces_and_stress()
+    rc, fc = cold(build, st1, st1["frac"], TIGHT)
+    assert abs(rb["energy"] - rc["energy"]) < 5e-9, rb["energy"] - rc["energy"]
+    assert np.abs(fb["forces"] - fc["forces"]).max() < 2e-6
+    assert np.abs(fb["stress"] - fc["stress"]).max() < 5e-8
+    # the rotated wavefunctions are those of the symmetric crystal: the first density is nearly right
+    assert rb["rho_err_first"] < 0.5 * rc["rho_err_first"], (rb["rho_err_first"], rc["rho_err_first"])
+    assert rb["iterations"] <= rc["iterations"] + 1
