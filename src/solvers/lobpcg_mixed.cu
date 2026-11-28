@@ -28,6 +28,7 @@ LobpcgMixed::LobpcgMixed(Device& dev, Hamiltonian& ham, int nband, WaveBlocks& b
   assign(0);
   d_eps_ = dev.arena().alloc_zero<double>(static_cast<i64>(nks_) * nb_);
   eps_.assign(static_cast<std::size_t>(nks_) * nb_, 0.0);
+  v_prev_ = dev.arena().alloc_zero<double>(static_cast<i64>(ham.nspin()) * ham.basis().nfft());
 }
 
 void LobpcgMixed::assign(int xblock) {
@@ -51,11 +52,13 @@ void LobpcgMixed::assign(int xblock) {
   hxs_ = xs_ + n;
   rs_ = static_cast<c32*>(rest[7]);
   need_ortho_ = true;
+  hx_valid_ = false;
 }
 
 void LobpcgMixed::randomize(unsigned seed) {
   random_start(dev_, ham_.basis(), nks_, nb_, seed, x_);
   need_ortho_ = true;
+  hx_valid_ = false;
 }
 
 void LobpcgMixed::adopt(const c32* src) {
@@ -103,12 +106,50 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
   if (need_ortho_) {
     orthonormalize(dev_, x_, nks, nb, npw);
     need_ortho_ = false;
+    hx_valid_ = false;
   }
+  const i64 nv = static_cast<i64>(ham_.nspin()) * ham_.basis().nfft();
+  const double* veff = ham_.veff();
+  double* v_prev = v_prev_;
+  LDFT_REQUIRE(veff != nullptr, "LOBPCG: no potential set");
 
-  // H X in double precision and a Rayleigh-Ritz rotation within the block
-  auto refresh = [&] {
-    ham_.apply(x_, hx_, nb);
+  // H X in double precision (full) or by the change of the local potential (single precision), then a
+  // Rayleigh-Ritz rotation within the block
+  auto refresh = [&](bool full) {
+    if (full) {
+      ham_.apply(x_, hx_, nb);
+      ++refreshes_;
+    } else {
+      ArenaScope inner(dev_.arena());
+      double* dv = dev_.arena().alloc<double>(nv);
+      parallel_for(dev_, nv, [=] __device__(i64 i) { dv[i] = veff[i] - v_prev[i]; });
+      convert_complex(dev_, x_, xs_, n);
+      ham_.apply_potential(xs_, w_, nb, dv);
+      c64* hx = hx_;
+      const c32* d = w_;
+      parallel_for(dev_, n, [=] __device__(i64 i) {
+        hx[i].re += static_cast<double>(d[i].re);
+        hx[i].im += static_cast<double>(d[i].im);
+      });
+      dev_.sync();
+    }
+    dev_.copy(v_prev, veff, static_cast<std::size_t>(nv) * sizeof(double));
+    hx_valid_ = true;
     gemm_batched(dev_, 'C', 'N', nb, nb, npw, one, x_, npw, sx, hx_, npw, sx, zero, cx, nb, sg, nks);
+    // Element (i, j) = x_i^H (H x)_j carries the error of (H x)_j. The empty bands at the top are never
+    // converged, take large steps and so collect the largest inconsistency in their H x (measured on Si2:
+    // 1e-6 in total three iterations after an exact H X, ten times less without the conjugate block). The
+    // eigensolver reads the upper triangle, i < j: take those elements from the lower one,
+    // conj(x_j^H (H x)_i), which uses the H x of the lower band. Without this, runs that update H X by the
+    // potential difference stall at eigen-residuals of 1e-8 to 1e-7 (38 of 64 tight-tolerance tests failed).
+    parallel_for(dev_, nks * sg, [=] __device__(i64 idx) {
+      const i64 ks = idx / sg;
+      const int col = static_cast<int>((idx % sg) / nb), row = static_cast<int>((idx % sg) % nb);
+      if (row < col) {
+        const c64 low = cx[ks * sg + static_cast<i64>(row) * nb + col];
+        cx[idx] = c64{low.re, -low.im};
+      }
+    });
     heev_batched(dev_, cx, nb, d_eps_, nks);
     {
       ScopedTimer timer(dev_, "tail: rotate X, H X (double GEMM)");
@@ -118,11 +159,12 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     }
     std::swap(x_, t1_);
     std::swap(hx_, t2_);
-    ++refreshes_;
   };
-  refresh();
-  bool have_p = false, fresh = true;
-  double r_ref = 0.0;
+  // only the local potential may have changed since H X was made, and nothing else is in the Hamiltonian
+  const bool by_difference = hx_valid_ && !ham_.has_tau() && ham_.hubbard() == nullptr;
+  refresh(!by_difference);
+  bool have_p = false, fresh = !by_difference;
+  double r_ref = by_difference ? r_full_ : 0.0;
 
   for (int it = 0;;) {
     c64 *x = x_, *hx = hx_;
@@ -150,7 +192,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     }
     if (!fresh && rmax < kRefresh * r_ref) {
       // the residual is now small against the steps taken since H X was last computed: recompute it
-      refresh();
+      refresh(true);
       fresh = true;
       continue;
     }
@@ -239,7 +281,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
           const c32 k = kv[ks * sv + static_cast<i64>(j) * mv + (row - nb)];
           val = c64{static_cast<double>(k.re), static_cast<double>(k.im)};
           // a column the orthonormalisation removed is zero: keep its (decoupled) Ritz value out of the way
-          if (row - nb == j && d_alive[(j / nb) * nvec + ks * nb + j % nb] < 0.5) val = c64{1e8, 0.0};
+          if (row - nb == j && d_alive[(j / nb) * nvec + ks * nb + j % nb] < 0.5) val = c64{kDeadColumnEnergy, 0.0};
         }
       }
       g[idx] = val;
@@ -324,6 +366,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     have_p = true;
     ++it;
   }
+  r_full_ = r_ref;
   dev_.download(eps_.data(), d_eps_, eps_.size() * sizeof(double));
   return res;
 }

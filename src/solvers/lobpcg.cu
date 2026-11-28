@@ -76,15 +76,12 @@ void Lobpcg<R>::adopt(const Cplx<S>* src) {
 namespace {
 
 // One block v[nks][m][npw] (and hv alike) made orthonormal; see orthonormalize_search_blocks.
+// diag_limit: Cholesky QR is used if the factor's smallest diagonal entry stays above it (columns have at
+// most unit length); tau: Gram eigenvalues below it are removed in the second tier.
 template <class R>
-void ortho_block(Device& dev, Cplx<R>* v, Cplx<R>* hv, int nks, int m, int npw, Cplx<R>* scratch, double* alive) {
+void ortho_block(Device& dev, Cplx<R>* v, Cplx<R>* hv, int nks, int m, int npw, Cplx<R>* scratch, double* alive,
+                 double diag_limit, double tau) {
   using C = Cplx<R>;
-  const bool dbl = std::is_same_v<R, double>;
-  // Cholesky QR twice is safe up to a condition number of about 1 / sqrt(eps): the factor's smallest
-  // diagonal entry (columns have at most unit length) must stay above these
-  const double diag_limit = dbl ? 1e-6 : 3e-3;
-  // Gram eigenvalues below this are rounding noise of the Gram matrix or directions already in the span
-  const double tau = dbl ? 1e-12 : 1e-4;
   const i64 sx = static_cast<i64>(m) * npw, sm = static_cast<i64>(m) * m;
   const C one{1, 0}, zero{0, 0};
   ArenaScope scope(dev.arena());
@@ -152,7 +149,10 @@ void orthonormalize_search_blocks(Device& dev, Cplx<R>* w, Cplx<R>* hw, Cplx<R>*
   using C = Cplx<R>;
   ScopedTimer timer(dev, std::is_same_v<R, double> ? "orthonormalise" : "orthonormalise (single)");
   const int nb = nband;
-  ortho_block(dev, w, hw, nks, nb, npw, scratch, alive_w);
+  const bool dbl = std::is_same_v<R, double>;
+  // W: Cholesky QR twice is safe up to a condition number of about 1 / sqrt(eps); Gram eigenvalues below
+  // the second number are rounding noise of the Gram matrix or directions already in the span.
+  ortho_block(dev, w, hw, nks, nb, npw, scratch, alive_w, dbl ? 1e-6 : 3e-3, dbl ? 1e-12 : 1e-4);
   if (!with_p) return;
   const i64 sx = static_cast<i64>(nb) * npw, sg = static_cast<i64>(nb) * nb;
   const C one{1, 0}, zero{0, 0}, minus{-1, 0};
@@ -179,7 +179,11 @@ void orthonormalize_search_blocks(Device& dev, Cplx<R>* w, Cplx<R>* hw, Cplx<R>*
     gemm_batched(dev, 'N', 'N', npw, nb, nb, minus, w, npw, sx, c, nb, sg, one, p, npw, sx, nks);
     gemm_batched(dev, 'N', 'N', npw, nb, nb, minus, hw, npw, sx, c, nb, sg, one, hp, npw, sx, nks);
   }
-  ortho_block(dev, p, hp, nks, nb, npw, scratch, alive_p);
+  // P: stricter. What is left of a unit column of P after the projection against W is scaled back to unit
+  // length, and with it the rounding of P and H P; a remainder below 3e-2 (1e-4 in double precision) is
+  // removed. These are the limits at which the whole conjugate block used to be dropped, a rule that came
+  // from a fixed-potential solve whose residual grew to 1e87 with an ill-conditioned [W, P].
+  ortho_block(dev, p, hp, nks, nb, npw, scratch, alive_p, dbl ? 1e-4 : 3e-2, dbl ? 1e-8 : 1e-3);
 }
 
 template <class R>
@@ -307,7 +311,7 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
         const int j = static_cast<int>(i % (m - nb));
         if (d_alive[(j / nb) * nvec + ks * nb + j % nb] < 0.5) {
           const i64 d = ks * sm + static_cast<i64>(nb + j) * m + nb + j;
-          hs[d] = C{static_cast<R>(1e8), 0};
+          hs[d] = C{static_cast<R>(kDeadColumnEnergy), 0};
         }
       });
       small_eig(hs, m, d_w);

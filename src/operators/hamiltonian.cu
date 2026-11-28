@@ -65,6 +65,35 @@ void Hamiltonian::apply_local(const Cplx<R>* x, Cplx<R>* hx, int nband) {
   }
 }
 
+template <class R>
+void Hamiltonian::apply_potential(const Cplx<R>* x, Cplx<R>* out, int nband, const double* v) {
+  ScopedTimer timer(dev_, std::is_same_v<R, double> ? "potential change (FFT)" : "potential change (FFT, single)");
+  const int nk = basis_.nk(), npw = basis_.npw_pad();
+  const i64 n = basis_.nfft();
+  const i64 total = static_cast<i64>(nks()) * nband;
+  const i32* fidx = basis_.d_fft_index();
+  Cplx<R>* box = wfft_.box<R>();
+  const double inv_n = 1.0 / static_cast<double>(n);
+  const int batch = wfft_.batch();
+  for (i64 w0 = 0; w0 < total; w0 += batch) {
+    const int nb = static_cast<int>(std::min<i64>(batch, total - w0));
+    wfft_.to_real(x, w0, nb, nband);
+    parallel_for(dev_, static_cast<i64>(nb) * n, [=] __device__(i64 i) {
+      const i64 r = i % n, w = w0 + i / n;
+      const int spin = static_cast<int>((w / nband) / nk);
+      box[i] = box[i] * static_cast<R>(v[spin * n + r] * inv_n);
+    });
+    wfft_.to_recip<R>(nb);
+    parallel_for(dev_, static_cast<i64>(nb) * npw, [=] __device__(i64 i) {
+      const int g = static_cast<int>(i % npw);
+      const i64 j = i / npw, w = w0 + j;
+      const int ik = static_cast<int>((w / nband) % nk);
+      const i32 idx = fidx[static_cast<i64>(ik) * npw + g];
+      out[w * npw + g] = idx >= 0 ? box[j * n + idx] : Cplx<R>{0, 0};
+    });
+  }
+}
+
 void Hamiltonian::tau_strain(const c64* x, const double* weight, int nband, double* out6) const {
   for (int c = 0; c < 6; ++c) out6[c] = 0.0;
   if (!vtau_) return;
@@ -149,6 +178,8 @@ template void Hamiltonian::apply<double>(const c64*, c64*, int);
 template void Hamiltonian::apply<float>(const c32*, c32*, int);
 template void Hamiltonian::apply_local<double>(const c64*, c64*, int);
 template void Hamiltonian::apply_local<float>(const c32*, c32*, int);
+template void Hamiltonian::apply_potential<double>(const c64*, c64*, int, const double*);
+template void Hamiltonian::apply_potential<float>(const c32*, c32*, int, const double*);
 template void Hamiltonian::add_nonlocal<double>(const c64*, c64*, int);
 template void Hamiltonian::add_nonlocal<float>(const c32*, c32*, int);
 template void Hamiltonian::add_projectors<double>(const NonlocalProjectors&, const c64*, c64*, int);

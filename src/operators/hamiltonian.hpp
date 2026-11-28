@@ -36,6 +36,11 @@ class Hamiltonian {
     vtau_ = vtau;
   }
   bool has_tau() const { return vtau_ != nullptr; }
+  const double* veff() const { return veff_; }
+  // out = FFT[ v(r) IFFT[x] ] for any real field v[nspin][nfft] (device): what a change v of the local
+  // potential adds to H x. No kinetic term; padded slots are zero.
+  template <class R>
+  void apply_potential(const Cplx<R>* x, Cplx<R>* out, int nband, const double* v);
   // A second projector set applied like the pseudopotential's (the Hubbard shells of DFT+U); null: none.
   void set_hubbard(const NonlocalProjectors* hub) { hub_ = hub; }
   const NonlocalProjectors* hubbard() const { return hub_; }

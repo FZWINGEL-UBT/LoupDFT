@@ -49,6 +49,12 @@ void random_start(Device& dev, const PwBasis& basis, int nks, int nband, unsigne
 // even with a shift) and residuals that vanish (converged bands) are thereby taken out of the search space
 // instead of stopping the solver.
 // scratch: nks * nband * npw elements of work space.
+// Diagonal entry (Ha) given to a removed column in the Rayleigh-Ritz matrix: above every band energy, so
+// that its decoupled Ritz value is never among the wanted ones, and no larger. The dense eigensolver's
+// absolute error scales with the largest entry: with 1e8 here the wanted eigenpairs lost eight digits and
+// SCF runs stalled at eigen-residuals of 3e-7 (measured on Li54 and Si64, 28 Nov 2026).
+inline constexpr double kDeadColumnEnergy = 1.0e3;
+
 template <class R>
 void orthonormalize_search_blocks(Device& dev, Cplx<R>* w, Cplx<R>* hw, Cplx<R>* p, Cplx<R>* hp, int nks, int nband,
                                   int npw, bool with_p, Cplx<R>* scratch, double* alive_w, double* alive_p);

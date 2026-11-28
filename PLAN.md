@@ -127,6 +127,8 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   173 tests, 2 min 22 s.
 - 28 Nov 2026: LDOS-preconditioned mixing; check against too few bands; two-tier orthonormalisation of the
   LOBPCG search blocks with deflation. 177 tests, 2 min 26 s. Timings of r2SCAN and of larger cells.
+- 28 Nov 2026: the 1e8 entry for removed columns replaced (it stalled SCF runs); H X of the mixed LOBPCG
+  follows the potential by its difference. 177 tests, 2 min 34 s.
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -248,6 +250,23 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   the 14-layer failure (it was the band count), and before that the eigensolver tolerance for the DFT+U
   stalls (it was the problem itself, see above).
 
+- **A large number in a small eigenproblem costs digits (28 Nov 2026).** Columns the orthonormalisation
+  removes were kept out of the Rayleigh-Ritz problem by a diagonal entry of 1e8. The dense eigensolver's
+  absolute error scales with the largest entry, so the wanted eigenpairs lost eight digits whenever a
+  column had been removed: SCF runs stalled for several steps at eigen-residuals of 3e-7 (Li54: 16 steps
+  instead of 12; the commit `541339a` carries this), and with stricter removal Li54 did not converge in 100
+  steps and Si64 took 28. The entry is now 1e3 Ha (`kDeadColumnEnergy`). Before finding it I had blamed
+  the thresholds of the conjugate block, and tightened them, which made it worse.
+- **H X by the change of the potential (28 Nov 2026).** Between SCF steps only the local potential changes,
+  so the mixed LOBPCG adds FFT[(V_new - V_old) IFFT[X]] in single precision to its H X instead of applying
+  H in double precision at every solve; the full application happens when the residual has fallen to 1/100
+  of its value at the last one. Measured on the way: the inconsistency |H X (kept) - H X (exact)| three
+  iterations after an exact application was 1e-6 on Si2 (residual of the occupied bands 2e-6 then), ten
+  times less without the conjugate block; it sits in the empty bands, whose steps stay large. Leaked into
+  the occupied bands through the Rayleigh-Ritz rotation at the start of a solve it stalled 38 of 64
+  tight-tolerance tests at eigen-residuals of 1e-8 to 1e-7; taking the matrix elements from the triangle
+  that uses the H x of the lower band cures that (all 64 pass). Not used with a meta-GGA or a Hubbard term.
+
 ## 9. Performance measurements (murphy, RTX 4000 Ada, `sm_89`; 28 Nov 2026)
 
 All runs: `tools/bench.py <system> --repeat 2`, second run reported, SCF to 1e-9 Ha/atom and a density
@@ -287,6 +306,11 @@ Further systems with the build `92dd8d2` (the same settings; second run of two):
   high water) of the card's 20 GiB. Candidates, in order of expected gain: one Gram matrix of the updated
   block instead of the two terms (4 -> 3 double-precision GEMMs per iteration); updating H X with the
   change of the local potential instead of a full double-precision application; 40-bit emulated GEMMs.
+
+- **40-bit emulated GEMMs on Si216** (build `541339a`, 20 SCF steps): 144 s against 241 s, the same energy
+  to the printed 1e-10 Ha. The double-precision GEMMs drop from 132 s to 41 s (non-local 33.5 -> 19.5,
+  Gram terms 47.9 -> 7.7, update 40.3 -> 11.1, rotation 10.1 -> 2.5). The switch stays opt-in
+  (`gemm_emulation=2 gemm_mantissa_bits=40`): the fixed-potential gate asks for 1e-12 orthonormality.
 
 - **FP64 is the bottleneck on this card.** A double-precision GEMM runs at about 0.34 TFLOP/s, a
   single-precision one at about 12 TFLOP/s (non-local projection, 512 projectors x 153 bands x 23.6k:
