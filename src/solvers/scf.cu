@@ -309,6 +309,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   const i64 napply0 = ham_.napply();
 
   bool repeat = false;  // this step repeats the last one at the same potential (eig_noise_ratio)
+  int repeats = 0;      // ... and how many such steps came in a row
   for (int it = 1; it <= opt.max_iter; ++it) {
     if (!repeat) {
       potential_.compute(rho_in, veff, have_tau ? tau_in : nullptr, vtau);
@@ -448,18 +449,25 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     // (in single precision also a density error within reach of that precision's residual floor: 1.0e-5
     // after a restart of a silicon cell, where the same step in double precision gives the true 8e-6 and
     // the mixed noise cost six steps)
-    repeat = opt.eig_noise_ratio > 0.0 && it < opt.max_iter && dres.max_residual > opt.eig_tol_floor &&
+    // A repeated step is solved in double precision: a density error below the eigenvectors' noise is
+    // where single precision has done its part, and its solver cannot be relied on there (spin-polarised
+    // Fe on 27 k-points: one solve whose residual rose from 3e-4 to 1.4e-3 was repeated in single
+    // precision at the same potential, rose further, and never left the loop). No more than three such
+    // steps in a row: after that the step is mixed as it is.
+    repeat = opt.eig_noise_ratio > 0.0 && it < opt.max_iter && repeats < 3 &&
+             dres.max_residual > opt.eig_tol_floor &&
              (dres.max_residual > opt.eig_noise_ratio * rho_err || (single && rho_err < 1.5 * opt.fp32_eig_floor));
     if (repeat) {
       ++res.repeated_steps;
-      if (single && opt.eig_tol_factor * rho_err < opt.fp32_eig_floor) {
-        // single precision cannot follow to that tolerance
+      ++repeats;
+      if (single) {
         promote_();
         single = false;
         waves_single_ = false;
       }
       continue;
     }
+    repeats = 0;
 
     to_components(rho_in, x_in);
     if (!symmetrize) to_components(rho_out, x_out);
