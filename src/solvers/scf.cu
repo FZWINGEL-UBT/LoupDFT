@@ -348,7 +348,8 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     if (!eig_weight.empty()) dopt.weights = &eig_weight;
     dopt.max_iter = it == 1 ? 2 * opt.eig_iter : opt.eig_iter;
     dopt.tol = it == 1 && !restart ? 1e-2 : std::min(1e-2, std::max(opt.eig_tol_floor, opt.eig_tol_factor * rho_err));
-    if (single) dopt.tol = std::max(dopt.tol, opt.fp32_eig_floor);
+    if (single)
+      dopt.tol = std::max({dopt.tol, opt.fp32_eig_floor, opt.fp32_eig_floor_per_ecut * ham_.basis().ecut()});
     EigenResult dres = single ? solver32_->solve(dopt) : davidson_.solve(dopt);
     // The first density is not built from wavefunctions with a residual above 0.1 (ten times what the first
     // solve is asked for; a random start ends near 5e-3). A start far from the eigenvectors does that:

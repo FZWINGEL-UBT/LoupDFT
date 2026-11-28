@@ -74,6 +74,10 @@ struct ScfOptions {
   bool mixed_precision = true;
   double fp32_until = 1e-4;       // electrons per electron
   double fp32_eig_floor = 2e-5;   // residual norm the single-precision solver is never asked to go below
+  // ... nor below this times the plane-wave cutoff (Ha): the rounding of H x grows with the kinetic
+  // energies. At 30 Ha a solve asked for 6e-5 improved to 8.5e-5 and then diverged (spin-polarised Fe,
+  // 27 k-points: 3.3e-4 and 1.4e-3 in the next two iterations).
+  double fp32_eig_floor_per_ecut = 3e-6;
 };
 
 struct ScfResult {

@@ -257,6 +257,7 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
   std::swap(hx_, t2_);
   if (ov) std::swap(sx_, t5_);
   bool have_p = false;
+  double r_last = 0.0;  // the residual of the iteration before
 
   for (int it = 0;; ++it) {
     C *x = x_, *hx = hx_, *w = w_;
@@ -282,6 +283,11 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
       break;
     }
     if (it >= opt.max_iter) break;
+    // A residual that turns up by half after the second iteration has reached what this precision resolves
+    // (or a search space gone bad): further iterations made it worse every time it was seen. The caller
+    // gets the residual it has and decides.
+    if (it >= 2 && rmax > 1.5 * r_last) break;
+    r_last = rmax;
 
     // W: preconditioned residuals (Teter, Payne, Allan), columns normalised
     reduce_rows(dev_, nvec, npw, [=] __device__(i64 v, i64 g) {
