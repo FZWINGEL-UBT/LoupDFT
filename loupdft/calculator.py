@@ -1,0 +1,97 @@
+"""ASE calculator for LoupDFT.
+
+    from loupdft.calculator import LoupDFT
+    atoms.calc = LoupDFT(pseudopotentials={"Si": "/path/Si.upf"}, ecut=400.0, kpts=(4, 4, 4), xc="pbe")
+    atoms.get_potential_energy(); atoms.get_forces(); atoms.get_stress()
+
+ASE units on the outside (eV, Angstrom), Hartree atomic units inside. With a smearing, ``energy`` and
+``free_energy`` are both the free energy F = E - TS, the quantity the forces and the stress derive from.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+from ase.calculators.calculator import Calculator, all_changes
+from ase.units import Bohr, Hartree
+
+from .system import System
+
+
+class LoupDFT(Calculator):
+    implemented_properties = ["energy", "free_energy", "forces", "stress", "magmom"]
+
+    default_parameters = dict(
+        pseudopotentials=None,   # {element symbol: UPF path}
+        ecut=None,               # plane-wave cutoff, eV
+        kpts=(1, 1, 1),          # Monkhorst-Pack divisions
+        kshift=(0, 0, 0),        # 1 shifts the mesh by half a step along that axis
+        xc="pbe",
+        nbands=0,                # 0: occupied bands plus a margin
+        spinpol=None,            # None: spin-polarised if any initial magnetic moment is non-zero
+        smearing=None,           # None or (name, width in eV), e.g. ("marzari-vanderbilt", 0.2)
+        symmetry=True,
+        remove_net_force=True,   # subtract the mean force (the grid's egg-box drift)
+        scf=None,                # further engine parameters by name, e.g. {"scf_etol": 1e-9}
+    )
+
+    def __init__(self, restart=None, label=None, atoms=None, **kwargs):
+        super().__init__(restart=restart, label=label, atoms=atoms, **kwargs)
+        self.last = None  # the engine's result dictionary of the last calculation
+
+    def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        p = self.parameters
+        if p.pseudopotentials is None or p.ecut is None:
+            raise ValueError("LoupDFT needs pseudopotentials={element: UPF path} and ecut (eV)")
+        atoms = self.atoms
+        if not all(atoms.pbc):
+            raise ValueError("LoupDFT is a periodic code: set pbc=True (use vacuum for molecules and slabs)")
+
+        magmoms = atoms.get_initial_magnetic_moments()
+        spinpol = bool(np.any(np.abs(magmoms) > 1e-8)) if p.spinpol is None else bool(p.spinpol)
+        # one engine species per (element, initial moment): atoms meant to differ stay distinguishable
+        keys, species, atom_species = [], [], []
+        for sym, m in zip(atoms.get_chemical_symbols(), magmoms):
+            key = (sym, round(float(m), 6) if spinpol else 0.0)
+            if key not in keys:
+                keys.append(key)
+                species.append(str(p.pseudopotentials[sym]))
+            atom_species.append(keys.index(key))
+
+        params = dict(xc=p.xc, nspin=2 if spinpol else 1)
+        if p.nbands:
+            params["nbands"] = int(p.nbands)
+        scf = dict(p.scf or {})
+        if p.smearing is not None:
+            scf["smearing"] = p.smearing[0]
+            scf["smearing_width"] = float(p.smearing[1]) / Hartree
+        elif spinpol:
+            raise ValueError("spin-polarised calculations need a smearing")
+
+        with System(cell=np.asarray(atoms.cell) / Bohr, species=species, atom_species=atom_species,
+                    frac=atoms.get_scaled_positions(wrap=False), ecut=float(p.ecut) / Hartree,
+                    kmesh=tuple(int(k) for k in p.kpts), kshift=tuple(int(k) for k in p.kshift),
+                    symmetry=bool(p.symmetry), **params) as s:
+            if spinpol:
+                for i, (sym, m) in enumerate(keys):
+                    zval = s.get_d(f"zval:{i}")
+                    scf[f"start_mag:{i}"] = float(np.clip(m / zval, -1.0, 1.0))
+            res = s.scf(**scf)
+            if not res["converged"]:
+                raise RuntimeError(f"SCF did not converge in {res['iterations']} iterations "
+                                   f"(density error {res['rho_err']:.2e})")
+            fs = s.forces_and_stress()
+            res["nk"] = s.nk
+            res["nsym"] = s.get_i("nsym")
+        self.last = res
+        forces = fs["forces"].copy()
+        if p.remove_net_force:
+            forces -= forces.mean(axis=0)
+        sig = -fs["stress"] * Hartree / Bohr ** 3  # ASE: (1/V) dE/d eps
+        self.results = {
+            "energy": res["energy"] * Hartree,
+            "free_energy": res["energy"] * Hartree,
+            "forces": forces * Hartree / Bohr,
+            "stress": np.array([sig[0, 0], sig[1, 1], sig[2, 2], sig[1, 2], sig[0, 2], sig[0, 1]]),
+            "magmom": res["magnetization"],
+        }
