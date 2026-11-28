@@ -9,11 +9,12 @@ namespace ldft {
 DensityBuilder::DensityBuilder(Device& dev, WaveFft& wfft, int nspin)
     : dev_(dev), basis_(wfft.basis()), wfft_(wfft), nspin_(nspin) {}
 
-void DensityBuilder::build(const c64* x, const double* weight, int nband, double* rho) {
+template <class R>
+void DensityBuilder::build(const Cplx<R>* x, const double* weight, int nband, double* rho) {
   ScopedTimer timer(dev_, "density");
   const int nk = basis_.nk();
   const i64 n = basis_.nfft();
-  c64* box = wfft_.box();
+  Cplx<R>* box = wfft_.box<R>();
   const int batch = wfft_.batch();
   const double inv_vol = 1.0 / basis_.lattice().volume();
   dev_.zero(rho, static_cast<std::size_t>(nspin_) * n * sizeof(double));
@@ -26,11 +27,17 @@ void DensityBuilder::build(const c64* x, const double* weight, int nband, double
       wfft_.to_real(x, w0, nb, nband);
       parallel_for(dev_, n, [=] __device__(i64 r) {
         double acc = 0.0;
-        for (int j = 0; j < nb; ++j) acc += weight[w0 + j] * norm2(box[j * n + r]);
+        for (int j = 0; j < nb; ++j) {
+          const double re = box[j * n + r].re, im = box[j * n + r].im;
+          acc += weight[w0 + j] * (re * re + im * im);
+        }
         rho_s[r] += acc * inv_vol;
       });
     }
   }
 }
+
+template void DensityBuilder::build<double>(const c64*, const double*, int, double*);
+template void DensityBuilder::build<float>(const c32*, const double*, int, double*);
 
 }  // namespace ldft

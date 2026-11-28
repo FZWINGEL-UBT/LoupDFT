@@ -47,6 +47,7 @@ struct SystemParams {
   int profile = 0;                    // 1: account wall time per phase (see ldft_system_profile)
   std::string xc = "pbe";
   std::string smearing = "none";
+  std::string precision = "mixed";    // "mixed": single-precision start, double-precision finish; "double"
   std::string eigensolver = "lobpcg";  // "lobpcg" (three blocks), "davidson" (two blocks) or "chefsi"
   int chefsi_degree = 8;
   ScfOptions scf;
@@ -104,6 +105,8 @@ class System {
   std::unique_ptr<NonlocalProjectors> nonlocal;
   std::unique_ptr<Hamiltonian> ham;
   std::unique_ptr<DensityBuilder> density;
+  std::unique_ptr<WaveBlocks> blocks;
+  std::unique_ptr<Lobpcg<float>> solver32;
   std::unique_ptr<Eigensolver> davidson;
   std::unique_ptr<ScfDriver> scf_driver;
   ScfResult last_scf;

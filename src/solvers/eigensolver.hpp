@@ -1,4 +1,4 @@
-// Layer 4 (solvers): what the SCF loop needs from an iterative eigensolver.
+// Layer 4 (solvers): what the SCF loop needs from an iterative eigensolver, in single or double precision.
 #pragma once
 #include <vector>
 
@@ -22,18 +22,21 @@ struct EigenResult {
   bool converged = false;
 };
 
-class Eigensolver {
+template <class R>
+class EigensolverT {
  public:
-  virtual ~Eigensolver() = default;
+  virtual ~EigensolverT() = default;
   virtual int nband() const = 0;
   // The current vectors x[nks][nband][npw_pad] on the device.
-  virtual c64* psi() = 0;
-  // Eigenvalues of the last solve, eps[nks][nband] on the host.
+  virtual Cplx<R>* psi() = 0;
+  // Eigenvalues of the last solve, eps[nks][nband] on the host (always double).
   virtual const std::vector<double>& eigenvalues() const = 0;
   // Random starting vectors (deterministic for a seed).
   virtual void randomize(unsigned seed) = 0;
   // Improve psi() towards the lowest eigenvectors of the Hamiltonian's current potential.
   virtual EigenResult solve(const EigenOptions& opt) = 0;
 };
+
+using Eigensolver = EigensolverT<double>;
 
 }  // namespace ldft

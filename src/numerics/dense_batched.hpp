@@ -17,6 +17,11 @@ int potrf_batched(Device& dev, c64* a, int n, int batch);
 void trsm_right_upper_batched(Device& dev, const c64* r, int n, int ldr, i64 stride_r, c64* x, int m, int ldx,
                               i64 stride_x, int batch);
 
+// The same for single-precision X: the factors (double precision, from potrf_batched) are rounded to
+// single precision for the solve.
+void trsm_right_upper_batched(Device& dev, const c64* r, int n, int ldr, i64 stride_r, c32* x, int m, int ldx,
+                              i64 stride_x, int batch);
+
 // Eigen-decomposition of Hermitian matrices in place: eigenvectors replace A (columns), eigenvalues
 // go to w[batch][n] in ascending order. Fails if any decomposition did not converge. Synchronises.
 void heev_batched(Device& dev, c64* a, int n, double* w, int batch);

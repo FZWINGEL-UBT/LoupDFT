@@ -11,7 +11,8 @@ namespace ldft {
 
 ScfDriver::ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePotential& potential, Hamiltonian& ham,
                      DensityBuilder& density, Eigensolver& davidson, const AtomList& atoms, const SpeciesTables& tables,
-                     double nelec, DensitySymmetrizer* symmetrizer)
+                     double nelec, DensitySymmetrizer* symmetrizer, EigensolverT<float>* solver32,
+                     std::function<void()> promote)
     : dev_(dev),
       grid_(grid),
       ions_(ions),
@@ -23,6 +24,8 @@ ScfDriver::ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePot
       tables_(tables),
       nelec_(nelec),
       symmetrizer_(symmetrizer),
+      solver32_(solver32),
+      promote_(std::move(promote)),
       nspin_(potential.nspin()) {
   Arena& ar = dev.arena();
   const i64 n = grid.nfft();
@@ -79,9 +82,16 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   res.e_ewald = Ewald::compute(grid_.basis().lattice(), atoms_.cart(), z).energy;
 
   starting_density(opt);
+  // Precision schedule: single-precision wavefunctions while the density is far from self-consistent,
+  // double precision for the rest. Convergence is only ever declared in double precision.
+  bool single = solver32_ != nullptr && opt.mixed_precision;
   if (!have_waves_) {
-    davidson_.randomize(opt.seed);
+    if (single) solver32_->randomize(opt.seed);
+    else davidson_.randomize(opt.seed);
     have_waves_ = true;
+    waves_single_ = single;
+  } else if (single && !waves_single_) {
+    single = false;  // vectors of an earlier run are already in double precision
   }
 
   ArenaScope scope(dev_.arena());
@@ -122,7 +132,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   // convergence weights of the eigensolver: the bands' occupations (relative), once they are known
   int nconv = std::min(nb, static_cast<int>(std::ceil(nelec_ / 2.0)) + 1);
   std::vector<double> eig_weight;
-  double e_prev = 0.0, rho_err = 1.0;
+  double e_prev = 0.0, rho_err = 1.0, rho_err_prev = 1.0, rho_err_prev2 = 1.0;
   std::vector<double> weights(static_cast<std::size_t>(nks) * nb);
   const i64 napply0 = ham_.napply();
 
@@ -135,8 +145,9 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     if (!eig_weight.empty()) dopt.weights = &eig_weight;
     dopt.max_iter = it == 1 ? 2 * opt.eig_iter : opt.eig_iter;
     dopt.tol = it == 1 ? 1e-2 : std::min(1e-2, std::max(opt.eig_tol_floor, 0.1 * rho_err));
-    const EigenResult dres = davidson_.solve(dopt);
-    const std::vector<double>& eps = davidson_.eigenvalues();
+    if (single) dopt.tol = std::max(dopt.tol, opt.fp32_eig_floor);
+    const EigenResult dres = single ? solver32_->solve(dopt) : davidson_.solve(dopt);
+    const std::vector<double>& eps = single ? solver32_->eigenvalues() : davidson_.eigenvalues();
 
     const Occupations occ =
         compute_occupations(eps, ham_.basis().kweight(), nspin, nb, nelec_, opt.smearing, opt.width);
@@ -151,7 +162,8 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       }
     nconv = top;
     dev_.upload(d_weight_, weights.data(), weights.size() * sizeof(double));
-    density_.build(davidson_.psi(), d_weight_, nb, rho_out);
+    if (single) density_.build(solver32_->psi(), d_weight_, nb, rho_out);
+    else density_.build(davidson_.psi(), d_weight_, nb, rho_out);
     const bool symmetrize = symmetrizer_ && !symmetrizer_->trivial();
     if (symmetrize) {
       // the density of the irreducible k-points is completed by the crystal's operations
@@ -166,6 +178,8 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       acc[1] += fabs(rho_out[i] - rho_in[i]);
     });
     const double vin_rho_out = sums[0] * dvol;
+    rho_err_prev2 = rho_err_prev;
+    rho_err_prev = rho_err;
     rho_err = sums[1] * dvol / nelec_;
 
     res.e_band = occ.band_energy;
@@ -183,6 +197,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     res.eigenvalues = eps;
     res.occupations = occ.occ;
     res.energy_history.push_back(res.energy);
+    if (single) ++res.fp32_iterations;
     if (nspin == 2) {
       const auto ms = reduce_sum<2>(dev_, n, [=] __device__(i64 i, double* acc) {
         acc[0] += rho_out[i] - rho_out[n + i];
@@ -192,13 +207,14 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       res.abs_magnetization = ms[1] * dvol;
     }
     if (opt.verbose)
-      std::printf("scf %3d  F = %.12f  dE = %9.2e  drho = %8.2e  eig = %8.2e (%d it)  nconv = %d\n", it, res.energy,
-                  res.de, rho_err, dres.max_residual, dres.iterations, nconv);
+      std::printf("scf %3d  F = %.12f  dE = %9.2e  drho = %8.2e  eig = %8.2e (%d it)  nconv = %d  %s\n", it, res.energy,
+                  res.de, rho_err, dres.max_residual, dres.iterations, nconv, single ? "single" : "double");
 
     // The energy is second order in the eigenvector error, the density and the forces first order: the
     // residual must come down with the density tolerance, not only with the energy tolerance.
     const double eig_needed = std::max(opt.eig_tol_floor, std::min(0.1 * std::sqrt(opt.etol), opt.rtol));
-    if (it > 1 && std::fabs(res.de) < opt.etol * natoms && rho_err < opt.rtol && dres.max_residual < eig_needed) {
+    if (!single && it > 1 && std::fabs(res.de) < opt.etol * natoms && rho_err < opt.rtol &&
+        dres.max_residual < eig_needed) {
       res.converged = true;
       break;
     }
@@ -211,6 +227,21 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       mixer.mix(x_in, x_out, x_in);
     }
     from_components(x_in, rho_in);
+
+    if (single) {
+      // leave single precision once the density error is in the range of its rounding, or when it
+      // stops improving there
+      const bool stalled = it >= 4 && rho_err > 0.7 * rho_err_prev2;
+      if (rho_err < opt.fp32_until || stalled || it == opt.max_iter) {
+        promote_();
+        single = false;
+        waves_single_ = false;
+      }
+    }
+  }
+  if (single) {
+    promote_();
+    waves_single_ = false;
   }
   res.h_applications = ham_.napply() - napply0;
   ham_.set_potential(veff_);

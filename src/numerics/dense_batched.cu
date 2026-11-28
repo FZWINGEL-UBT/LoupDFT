@@ -48,6 +48,27 @@ void trsm_right_upper_batched(Device& dev, const c64* r, int n, int ldr, i64 str
   dev.sync();
 }
 
+void trsm_right_upper_batched(Device& dev, const c64* r, int n, int ldr, i64 stride_r, c32* x, int m, int ldx,
+                              i64 stride_x, int batch) {
+  if (batch == 0 || n == 0 || m == 0) return;
+  ArenaScope scope(dev.arena());
+  // compact single-precision copies of the factors, [batch][n * n]
+  c32* rs = dev.arena().alloc<c32>(static_cast<i64>(batch) * n * n);
+  const i64 nn = static_cast<i64>(n) * n;
+  parallel_for(dev, batch * nn, [=] __device__(i64 i) {
+    const i64 b = i / nn, e = i % nn;
+    const i64 col = e / n, row = e % n;
+    const c64 v = r[b * stride_r + col * ldr + row];
+    rs[i] = c32{static_cast<float>(v.re), static_cast<float>(v.im)};
+  });
+  auto** rp = pointer_array(dev, reinterpret_cast<cuComplex*>(rs), nn, batch);
+  auto** xp = pointer_array(dev, reinterpret_cast<cuComplex*>(x), stride_x, batch);
+  const cuComplex one = {1.0f, 0.0f};
+  LDFT_LIB("cuBLAS", cublasCtrsmBatched(dev.blas(), CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N,
+                                        CUBLAS_DIAG_NON_UNIT, m, n, &one, rp, n, xp, ldx, batch));
+  dev.sync();
+}
+
 void heev_batched(Device& dev, c64* a, int n, double* w, int batch) {
   if (batch == 0 || n == 0) return;
   ScopedTimer timer(dev, "dense eigensolver");

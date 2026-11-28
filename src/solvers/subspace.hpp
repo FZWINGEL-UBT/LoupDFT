@@ -1,6 +1,8 @@
-// Layer 4 (solvers): block operations on wavefunction sets, batched over the (k, spin) channels.
+// Layer 4 (solvers): block operations on wavefunction sets, batched over the (k, spin) channels,
+// in single or double precision (R = float or double).
 //
-// A set is x[nks][nband][npw]: per channel a column-major npw x nband matrix.
+// A set is x[nks][nband][npw]: per channel a column-major npw x nband matrix. The small Gram matrices are
+// always factorised in double precision; for single-precision sets they are promoted first.
 #pragma once
 #include "core/device.hpp"
 #include "core/types.hpp"
@@ -10,12 +12,23 @@ namespace ldft {
 // Orthonormalise the columns of every channel in place (Cholesky QR, twice). If a Gram matrix is not
 // numerically positive definite, a shifted pass is done first. Returns the tier used:
 // 0 plain CholeskyQR2, 1 shifted CholeskyQR3. Fails if the shifted pass breaks down as well.
-int orthonormalize(Device& dev, c64* x, int nks, int nband, int npw);
+template <class R>
+int orthonormalize(Device& dev, Cplx<R>* x, int nks, int nband, int npw);
 
 // w <- w - x (x^H w) for orthonormal x[nks][nbx][npw] and w[nks][nbw][npw].
-void project_out(Device& dev, const c64* x, int nbx, c64* w, int nbw, int nks, int npw);
+template <class R>
+void project_out(Device& dev, const Cplx<R>* x, int nbx, Cplx<R>* w, int nbw, int nks, int npw);
 
 // Largest deviation |(x^H x - 1)_ij| over all channels (a check; synchronises).
-double orthonormality_error(Device& dev, const c64* x, int nks, int nband, int npw);
+template <class R>
+double orthonormality_error(Device& dev, const Cplx<R>* x, int nks, int nband, int npw);
+
+// A double-precision view of a small complex array: the array itself for R = double, a converted copy in
+// the arena's scratch for R = float (valid until the enclosing ArenaScope ends).
+template <class R>
+c64* promoted(Device& dev, Cplx<R>* a, i64 n);
+// Write a double-precision array back into precision R (no-op when dst aliases src).
+template <class R>
+void demote(Device& dev, const c64* src, Cplx<R>* dst, i64 n);
 
 }  // namespace ldft

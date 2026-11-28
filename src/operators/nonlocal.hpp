@@ -22,8 +22,9 @@ namespace ldft {
 
 class NonlocalProjectors {
  public:
+  // with_single: also keep the table rounded to single precision (for single-precision wavefunctions)
   NonlocalProjectors(Device& dev, const PwBasis& basis, const SpeciesTables& tables,
-                     const std::vector<Species>& species, const AtomList& atoms);
+                     const std::vector<Species>& species, const AtomList& atoms, bool with_single = false);
 
   // Rebuild the table for the atoms' current positions.
   void update(const AtomList& atoms);
@@ -32,11 +33,15 @@ class NonlocalProjectors {
   int nmax() const { return nmax_; }          // largest number of projectors on one atom
   bool has_overlap() const { return false; }  // norm-conserving: S = 1
   const c64* d_table() const { return d_table_; }  // [nk][nproj][npw_pad]
+  // the table in precision R (the single-precision copy exists only if asked for at construction)
+  template <class R>
+  const Cplx<R>* table() const;
   i64 table_stride() const { return static_cast<i64>(nproj_) * npw_pad_; }
 
   // dp[w][p] = sum_j D^a_ij p[w][off_a + j] for nvec coefficient vectors of length nproj
   // (w runs over [nks][nband] flattened; spin of w = (w / nband) / nk selects the spin block of D).
-  void apply_d(const c64* p, c64* dp, i64 nvec, int nband) const;
+  template <class R>
+  void apply_d(const Cplx<R>* p, Cplx<R>* dp, i64 nvec, int nband) const;
 
   // Strain derivative of the table, d B / d eps_ab (symmetric strain), into out[nk][nproj][npw_pad]:
   //   -1/2 delta_ab B - 1/2 (q_b d/dq_a + q_a d/dq_b) of the radial-angular factor, times the phase.
@@ -61,6 +66,16 @@ class NonlocalProjectors {
   i32* d_atom_n_ = nullptr;
   double* d_dmat_ = nullptr;  // [nspin_d][natoms][nmax][nmax]
   c64* d_table_ = nullptr;
+  c32* d_table32_ = nullptr;
 };
+
+template <>
+inline const c64* NonlocalProjectors::table<double>() const {
+  return d_table_;
+}
+template <>
+inline const c32* NonlocalProjectors::table<float>() const {
+  return d_table32_;
+}
 
 }  // namespace ldft

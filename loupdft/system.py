@@ -155,6 +155,7 @@ class System:
         res["converged"] = bool(self.get_i("scf_converged"))
         res["iterations"] = self.get_i("scf_iterations")
         res["h_applications"] = self.get_i("h_applications")
+        res["fp32_iterations"] = self.get_i("fp32_iterations")
         res["eigenvalues"] = self.array("eigenvalues", np.float64, (nks, nb))
         res["occupations"] = self.array("occupations", np.float64, (nks, nb))
         return res

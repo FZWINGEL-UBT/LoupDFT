@@ -9,7 +9,7 @@
 namespace ldft {
 
 NonlocalProjectors::NonlocalProjectors(Device& dev, const PwBasis& basis, const SpeciesTables& tables,
-                                       const std::vector<Species>& species, const AtomList& atoms)
+                                       const std::vector<Species>& species, const AtomList& atoms, bool with_single)
     : dev_(dev), basis_(basis), tables_(tables), npw_pad_(basis.npw_pad()), natoms_(atoms.natoms()) {
   std::vector<i32> p_atom, p_beta, p_l, p_lm, p_local, a_off, a_n;
   for (int a = 0; a < natoms_; ++a) {
@@ -65,6 +65,7 @@ NonlocalProjectors::NonlocalProjectors(Device& dev, const PwBasis& basis, const 
   d_dmat_ = ar.alloc<double>(dmat.size());
   dev.upload(d_dmat_, dmat.data(), dmat.size() * sizeof(double));
   d_table_ = ar.alloc<c64>(static_cast<i64>(basis.nk()) * nproj_ * npw_pad_);
+  if (with_single) d_table32_ = ar.alloc<c32>(static_cast<i64>(basis.nk()) * nproj_ * npw_pad_);
   update(atoms);
 }
 
@@ -120,6 +121,7 @@ void NonlocalProjectors::update(const AtomList& atoms) {
     }
     table[i] = v * amp;
   });
+  if (d_table32_) convert_complex(dev_, d_table_, d_table32_, static_cast<i64>(nk) * nproj * npw);
 }
 
 void NonlocalProjectors::strain_table(const AtomList& atoms, int ea, int eb, c64* out) const {
@@ -180,7 +182,8 @@ void NonlocalProjectors::strain_table(const AtomList& atoms, int ea, int eb, c64
   });
 }
 
-void NonlocalProjectors::apply_d(const c64* p, c64* dp, i64 nvec, int nband) const {
+template <class R>
+void NonlocalProjectors::apply_d(const Cplx<R>* p, Cplx<R>* dp, i64 nvec, int nband) const {
   if (nproj_ == 0) return;
   const int nproj = nproj_, nmax = nmax_, nk = basis_.nk(), nspin_d = nspin_d_, natoms = natoms_;
   const i32* p_atom = d_proj_atom_;
@@ -194,11 +197,14 @@ void NonlocalProjectors::apply_d(const c64* p, c64* dp, i64 nvec, int nband) con
     const int spin = nspin_d == 1 ? 0 : static_cast<int>((w / nband) / nk);
     const int a = p_atom[q];
     const double* row = dmat + ((static_cast<i64>(spin) * natoms + a) * nmax + p_local[q]) * nmax;
-    const c64* pv = p + w * nproj + a_off[a];
-    c64 s{0.0, 0.0};
-    for (int j = 0; j < a_n[a]; ++j) s += pv[j] * row[j];
+    const Cplx<R>* pv = p + w * nproj + a_off[a];
+    Cplx<R> s{0, 0};
+    for (int j = 0; j < a_n[a]; ++j) s += pv[j] * static_cast<R>(row[j]);
     dp[i] = s;
   });
 }
+
+template void NonlocalProjectors::apply_d<double>(const c64*, c64*, i64, int) const;
+template void NonlocalProjectors::apply_d<float>(const c32*, c32*, i64, int) const;
 
 }  // namespace ldft

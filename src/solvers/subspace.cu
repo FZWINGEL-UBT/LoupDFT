@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <type_traits>
 #include <vector>
 
 #include "core/parallel_for.cuh"
@@ -9,15 +10,43 @@
 #include "numerics/dense_batched.hpp"
 
 namespace ldft {
+
+template <class R>
+c64* promoted(Device& dev, Cplx<R>* a, i64 n) {
+  if constexpr (std::is_same_v<R, double>) {
+    (void)dev;
+    (void)n;
+    return a;
+  } else {
+    c64* d = dev.arena().alloc<c64>(n);
+    convert_complex(dev, a, d, n);
+    return d;
+  }
+}
+
+template <class R>
+void demote(Device& dev, const c64* src, Cplx<R>* dst, i64 n) {
+  if constexpr (std::is_same_v<R, double>) {
+    (void)dev;
+    (void)src;
+    (void)dst;
+    (void)n;
+  } else {
+    convert_complex(dev, src, dst, n);
+  }
+}
+
 namespace {
 
 // One Cholesky-QR pass; shift > 0 adds shift * trace(G) / n to the diagonal of each Gram matrix.
 // Returns the number of channels whose factorisation failed (x is then left unchanged for all).
-int cholqr_pass(Device& dev, c64* x, int nks, int nb, int npw, double shift) {
+template <class R>
+int cholqr_pass(Device& dev, Cplx<R>* x, int nks, int nb, int npw, double shift) {
   ArenaScope scope(dev.arena());
   const i64 sx = static_cast<i64>(nb) * npw, sg = static_cast<i64>(nb) * nb;
-  c64* g = dev.arena().alloc<c64>(nks * sg);
-  gemm_batched(dev, 'C', 'N', nb, nb, npw, c64{1.0, 0.0}, x, npw, sx, x, npw, sx, c64{0.0, 0.0}, g, nb, sg, nks);
+  Cplx<R>* gr = dev.arena().alloc<Cplx<R>>(nks * sg);
+  gemm_batched(dev, 'C', 'N', nb, nb, npw, Cplx<R>{1, 0}, x, npw, sx, x, npw, sx, Cplx<R>{0, 0}, gr, nb, sg, nks);
+  c64* g = promoted(dev, gr, nks * sg);
   if (shift > 0.0) {
     parallel_for(dev, nks, [=] __device__(i64 ks) {
       c64* m = g + ks * sg;
@@ -34,13 +63,16 @@ int cholqr_pass(Device& dev, c64* x, int nks, int nb, int npw, double shift) {
 
 }  // namespace
 
-int orthonormalize(Device& dev, c64* x, int nks, int nband, int npw) {
+template <class R>
+int orthonormalize(Device& dev, Cplx<R>* x, int nks, int nband, int npw) {
   ScopedTimer timer(dev, "orthonormalise");
+  // the shift must dominate the rounding of the Gram matrix in the working precision
+  const double shift = std::is_same_v<R, double> ? 1e-10 : 1e-5;
   int tier = 0;
   if (cholqr_pass(dev, x, nks, nband, npw, 0.0) != 0) {
     // shifted pass: G + s I is safely positive definite; two plain passes then restore orthonormality
     tier = 1;
-    const int bad = cholqr_pass(dev, x, nks, nband, npw, 1e-10);
+    const int bad = cholqr_pass(dev, x, nks, nband, npw, shift);
     LDFT_REQUIRE(bad == 0, "orthonormalisation failed: " << bad << " channels have linearly dependent vectors");
   }
   const int bad2 = cholqr_pass(dev, x, nks, nband, npw, 0.0);
@@ -52,34 +84,45 @@ int orthonormalize(Device& dev, c64* x, int nks, int nband, int npw) {
   return tier;
 }
 
-void project_out(Device& dev, const c64* x, int nbx, c64* w, int nbw, int nks, int npw) {
+template <class R>
+void project_out(Device& dev, const Cplx<R>* x, int nbx, Cplx<R>* w, int nbw, int nks, int npw) {
   ScopedTimer timer(dev, "project out (GEMM)");
   ArenaScope scope(dev.arena());
   const i64 sx = static_cast<i64>(nbx) * npw, sw = static_cast<i64>(nbw) * npw, sc = static_cast<i64>(nbx) * nbw;
-  c64* c = dev.arena().alloc<c64>(nks * sc);
-  gemm_batched(dev, 'C', 'N', nbx, nbw, npw, c64{1.0, 0.0}, x, npw, sx, w, npw, sw, c64{0.0, 0.0}, c, nbx, sc, nks);
-  gemm_batched(dev, 'N', 'N', npw, nbw, nbx, c64{-1.0, 0.0}, x, npw, sx, c, nbx, sc, c64{1.0, 0.0}, w, npw, sw, nks);
+  Cplx<R>* c = dev.arena().alloc<Cplx<R>>(nks * sc);
+  gemm_batched(dev, 'C', 'N', nbx, nbw, npw, Cplx<R>{1, 0}, x, npw, sx, w, npw, sw, Cplx<R>{0, 0}, c, nbx, sc, nks);
+  gemm_batched(dev, 'N', 'N', npw, nbw, nbx, Cplx<R>{-1, 0}, x, npw, sx, c, nbx, sc, Cplx<R>{1, 0}, w, npw, sw, nks);
   dev.sync();  // c is scratch
 }
 
-double orthonormality_error(Device& dev, const c64* x, int nks, int nband, int npw) {
+template <class R>
+double orthonormality_error(Device& dev, const Cplx<R>* x, int nks, int nband, int npw) {
   ArenaScope scope(dev.arena());
   const i64 sx = static_cast<i64>(nband) * npw, sg = static_cast<i64>(nband) * nband;
-  c64* g = dev.arena().alloc<c64>(nks * sg);
-  gemm_batched(dev, 'C', 'N', nband, nband, npw, c64{1.0, 0.0}, x, npw, sx, x, npw, sx, c64{0.0, 0.0}, g, nband, sg,
-               nks);
+  Cplx<R>* g = dev.arena().alloc<Cplx<R>>(nks * sg);
+  gemm_batched(dev, 'C', 'N', nband, nband, npw, Cplx<R>{1, 0}, x, npw, sx, x, npw, sx, Cplx<R>{0, 0}, g, nband, sg, nks);
   const int nb = nband;
-  // maximum through a sum of large even powers would lose accuracy: download the (small) matrices instead
-  std::vector<c64> h(static_cast<std::size_t>(nks) * sg);
-  dev.download(h.data(), g, h.size() * sizeof(c64));
+  std::vector<Cplx<R>> h(static_cast<std::size_t>(nks) * sg);
+  dev.download(h.data(), g, h.size() * sizeof(Cplx<R>));
   double err = 0.0;
   for (int ks = 0; ks < nks; ++ks)
     for (int j = 0; j < nb; ++j)
       for (int i = 0; i < nb; ++i) {
-        const c64 v = h[static_cast<std::size_t>(ks) * sg + static_cast<std::size_t>(j) * nb + i];
-        err = std::max(err, std::hypot(v.re - (i == j ? 1.0 : 0.0), v.im));
+        const Cplx<R> v = h[static_cast<std::size_t>(ks) * sg + static_cast<std::size_t>(j) * nb + i];
+        err = std::max(err, std::hypot(static_cast<double>(v.re) - (i == j ? 1.0 : 0.0), static_cast<double>(v.im)));
       }
   return err;
 }
+
+template c64* promoted<double>(Device&, c64*, i64);
+template c64* promoted<float>(Device&, c32*, i64);
+template void demote<double>(Device&, const c64*, c64*, i64);
+template void demote<float>(Device&, const c64*, c32*, i64);
+template int orthonormalize<double>(Device&, c64*, int, int, int);
+template int orthonormalize<float>(Device&, c32*, int, int, int);
+template void project_out<double>(Device&, const c64*, int, c64*, int, int, int);
+template void project_out<float>(Device&, const c32*, int, c32*, int, int, int);
+template double orthonormality_error<double>(Device&, const c64*, int, int, int);
+template double orthonormality_error<float>(Device&, const c32*, int, int, int);
 
 }  // namespace ldft

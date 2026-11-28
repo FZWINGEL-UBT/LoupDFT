@@ -20,6 +20,7 @@ void System::set_d(const std::string& key, double v) {
   else if (key == "mix_kerker_q0") params.scf.mixer.kerker_q0 = v;
   else if (key == "mix_metric_q1") params.scf.mixer.metric_q1 = v;
   else if (key == "eig_tol_floor") params.scf.eig_tol_floor = v;
+  else if (key == "fp32_until") params.scf.fp32_until = v;
   else if (key.rfind("start_mag:", 0) == 0) {
     const std::size_t i = std::stoul(key.substr(10));
     if (params.scf.start_mag.size() <= i) params.scf.start_mag.resize(i + 1, 0.0);
@@ -55,6 +56,7 @@ void System::set_s(const std::string& key, const std::string& v) {
   if (key == "xc") params.xc = v;
   else if (key == "smearing") params.smearing = v;
   else if (key == "eigensolver") params.eigensolver = v;
+  else if (key == "precision") params.precision = v;
   else LDFT_FAIL("unknown string parameter '" << key << "'");
 }
 
@@ -81,7 +83,7 @@ std::size_t System::estimate_arena_bytes() const {
   bytes += nk * npw * 36.0 + ng * 36.0;                       // basis
   bytes += 2.0 * batch * n * 16.0 + 3.0 * n * 16.0;           // FFT work area, wavefunction boxes, grid boxes
   bytes += 3.0 * ng * 16.0 + n * 8.0;                         // ionic fields
-  bytes += nk * nproj * npw * 16.0 * 2.0;                     // projector table and its strain derivative
+  bytes += nk * nproj * npw * 16.0 * 2.5;                     // projector table (both precisions), strain derivative
   bytes += (params.eigensolver == "chefsi" ? 4.0 : params.eigensolver == "davidson" ? 6.0 : 10.0) * psi;  // blocks
   bytes += nks * (3.0 * nb) * (3.0 * nb) * 16.0 * 6.0;        // subspace matrices and the dense solver's work
   bytes += 3.0 * nspin * n * 8.0 + nks * nb * 8.0;            // SCF densities, potential, weights
@@ -170,16 +172,29 @@ void System::commit() {
   ions->update(*atoms);
   potential = std::make_unique<EffectivePotential>(*dev, *grid, *ions, xc_id, params.nspin);
   wfft = std::make_unique<WaveFft>(*dev, *basis, *fft, batch);
-  nonlocal = std::make_unique<NonlocalProjectors>(*dev, *basis, *tables, species, *atoms);
+  LDFT_REQUIRE(params.precision == "mixed" || params.precision == "double", "precision must be 'mixed' or 'double'");
+  const bool mixed = params.precision == "mixed" && params.eigensolver == "lobpcg";
+  nonlocal = std::make_unique<NonlocalProjectors>(*dev, *basis, *tables, species, *atoms, mixed);
   ham = std::make_unique<Hamiltonian>(*dev, *wfft, *nonlocal, params.nspin);
   density = std::make_unique<DensityBuilder>(*dev, *wfft, params.nspin);
-  if (params.eigensolver == "lobpcg") davidson = std::make_unique<Lobpcg>(*dev, *ham, nbands);
+  std::function<void()> promote;
+  if (params.eigensolver == "lobpcg") {
+    blocks = std::make_unique<WaveBlocks>(*dev, static_cast<i64>(params.nspin) * basis->nk() * nbands * basis->npw_pad());
+    auto solver64 = std::make_unique<Lobpcg<double>>(*dev, *ham, nbands, *blocks);
+    if (mixed) {
+      solver32 = std::make_unique<Lobpcg<float>>(*dev, *ham, nbands, *blocks);
+      Lobpcg<double>* s64 = solver64.get();
+      Lobpcg<float>* s32 = solver32.get();
+      promote = [s64, s32] { s64->adopt(s32->psi()); };
+    }
+    davidson = std::move(solver64);
+  }
   else if (params.eigensolver == "davidson") davidson = std::make_unique<Davidson>(*dev, *ham, nbands);
   else if (params.eigensolver == "chefsi") davidson = std::make_unique<Chefsi>(*dev, *ham, nbands, params.chefsi_degree);
   else LDFT_FAIL("unknown eigensolver '" << params.eigensolver << "'");
   symmetrizer = std::make_unique<DensitySymmetrizer>(*dev, *basis, symmetry);
   scf_driver = std::make_unique<ScfDriver>(*dev, *grid, *ions, *potential, *ham, *density, *davidson, *atoms, *tables,
-                                           nelec, symmetrizer.get());
+                                           nelec, symmetrizer.get(), solver32.get(), promote);
 }
 
 void System::forces_and_stress() {
@@ -211,6 +226,7 @@ i64 System::get_i(const std::string& key) const {
   if (key == "scf_converged") return last_scf.converged ? 1 : 0;
   if (key == "scf_iterations") return last_scf.iterations;
   if (key == "h_applications") return last_scf.h_applications;
+  if (key == "fp32_iterations") return last_scf.fp32_iterations;
   if (key == "npw_pad") return basis->npw_pad();
   if (key == "npw_max") return basis->npw_max();
   if (key == "ng") return basis->ng();

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <random>
+#include <type_traits>
 #include <utility>
 
 #include "core/parallel_for.cuh"
@@ -12,25 +13,30 @@
 
 namespace ldft {
 
-Lobpcg::Lobpcg(Device& dev, Hamiltonian& ham, int nband)
-    : dev_(dev), ham_(ham), nb_(nband), nks_(ham.nks()), npw_(ham.basis().npw_pad()) {
+WaveBlocks::WaveBlocks(Device& dev, i64 elements) : n_(elements) {
+  for (int i = 0; i < kCount; ++i) b_[i] = dev.arena().alloc_zero<c64>(elements);
+}
+
+template <class R>
+Lobpcg<R>::Lobpcg(Device& dev, Hamiltonian& ham, int nband, WaveBlocks& blocks)
+    : dev_(dev), ham_(ham), blocks_(blocks), nb_(nband), nks_(ham.nks()), npw_(ham.basis().npw_pad()) {
   LDFT_REQUIRE(nband > 0, "LOBPCG: nband must be positive");
   for (int ik = 0; ik < ham.basis().nk(); ++ik)
     LDFT_REQUIRE(3 * nband <= ham.basis().npw(ik),
                  "LOBPCG: " << nband << " bands need at least " << 3 * nband << " plane waves, k-point " << ik
                             << " has " << ham.basis().npw(ik));
-  Arena& ar = dev.arena();
-  const i64 n = static_cast<i64>(nks_) * nb_ * npw_;
-  c64** bufs[10] = {&x_, &hx_, &w_, &hw_, &p_, &hp_, &t1_, &t2_, &t3_, &t4_};
-  for (c64** b : bufs) *b = ar.alloc_zero<c64>(n);
-  d_eps_ = ar.alloc_zero<double>(static_cast<i64>(nks_) * nb_);
+  LDFT_REQUIRE(blocks.elements() >= static_cast<i64>(nks_) * nb_ * npw_, "LOBPCG: work blocks are too small");
+  C** roles[WaveBlocks::kCount] = {&x_, &hx_, &w_, &hw_, &p_, &hp_, &t1_, &t2_, &t3_, &t4_};
+  for (int i = 0; i < WaveBlocks::kCount; ++i) *roles[i] = static_cast<C*>(blocks.block(i));
+  d_eps_ = dev.arena().alloc_zero<double>(static_cast<i64>(nks_) * nb_);
   eps_.assign(static_cast<std::size_t>(nks_) * nb_, 0.0);
 }
 
-void Lobpcg::randomize(unsigned seed) {
+template <class R>
+void Lobpcg<R>::randomize(unsigned seed) {
   const PwBasis& basis = ham_.basis();
   const int nk = basis.nk();
-  std::vector<c64> h(static_cast<std::size_t>(nks_) * nb_ * npw_, c64{0.0, 0.0});
+  std::vector<C> h(static_cast<std::size_t>(nks_) * nb_ * npw_, C{0, 0});
   std::mt19937_64 gen(seed);
   std::normal_distribution<double> dist(0.0, 1.0);
   for (int ks = 0; ks < nks_; ++ks) {
@@ -38,20 +44,39 @@ void Lobpcg::randomize(unsigned seed) {
     for (int b = 0; b < nb_; ++b)
       for (int g = 0; g < s.n(); ++g) {
         const double damp = 1.0 / (1.0 + 0.5 * s.q2[g]);
-        h[(static_cast<std::size_t>(ks) * nb_ + b) * npw_ + g] = c64{dist(gen) * damp, dist(gen) * damp};
+        h[(static_cast<std::size_t>(ks) * nb_ + b) * npw_ + g] = C{static_cast<R>(dist(gen) * damp), static_cast<R>(dist(gen) * damp)};
       }
   }
-  dev_.upload(x_, h.data(), h.size() * sizeof(c64));
+  dev_.upload(x_, h.data(), h.size() * sizeof(C));
 }
 
-bool Lobpcg::orthonormalize_wp(bool with_p) {
+template <class R>
+template <class S>
+void Lobpcg<R>::adopt(const Cplx<S>* src) {
+  // convert into a block that does not hold the source, then hand out the remaining blocks
+  const i64 n = static_cast<i64>(nks_) * nb_ * npw_;
+  int dst = 0;
+  while (blocks_.block(dst) == static_cast<const void*>(src)) ++dst;
+  C* d = static_cast<C*>(blocks_.block(dst));
+  convert_complex(dev_, src, d, n);
+  dev_.sync();
+  C** roles[WaveBlocks::kCount - 1] = {&hx_, &w_, &hw_, &p_, &hp_, &t1_, &t2_, &t3_, &t4_};
+  x_ = d;
+  int r = 0;
+  for (int i = 0; i < WaveBlocks::kCount; ++i)
+    if (i != dst) *roles[r++] = static_cast<C*>(blocks_.block(i));
+}
+
+template <class R>
+bool Lobpcg<R>::orthonormalize_wp(bool with_p) {
   ScopedTimer timer(dev_, "orthonormalise");
   const int nb = nb_, nks = nks_, npw = npw_;
   const int m = with_p ? 2 * nb : nb;
   const i64 sx = static_cast<i64>(nb) * npw, sm = static_cast<i64>(m) * m;
-  const c64 one{1.0, 0.0}, zero{0.0, 0.0}, minus{-1.0, 0.0};
+  const C one{1, 0}, zero{0, 0}, minus{-1, 0};
+  const double shift = std::is_same_v<R, double> ? 1e-10 : 1e-5;
   ArenaScope scope(dev_.arena());
-  c64* g = dev_.arena().alloc<c64>(nks * sm);
+  C* gr = dev_.arena().alloc<C>(nks * sm);
   double* d_min = dev_.arena().alloc<double>(nks);
   std::vector<double> rmin(nks);
   if (with_p) {
@@ -59,40 +84,44 @@ bool Lobpcg::orthonormalize_wp(bool with_p) {
     // conditioning of [W, P] and not the size of the last update
     const i64 nvec = static_cast<i64>(nks) * nb;
     double* d_n = dev_.arena().alloc<double>(nvec);
-    c64 *p = p_, *hp = hp_;
-    reduce_rows(dev_, nvec, npw, [=] __device__(i64 v, i64 gg) { return norm2(p[v * npw + gg]); }, d_n);
+    C *p = p_, *hp = hp_;
+    reduce_rows(dev_, nvec, npw, [=] __device__(i64 v, i64 gg) {
+      const double re = p[v * npw + gg].re, im = p[v * npw + gg].im;
+      return re * re + im * im;
+    }, d_n);
     parallel_for(dev_, nvec * npw, [=] __device__(i64 i) {
       const double n2 = d_n[i / npw];
-      const double s = n2 > 0.0 ? 1.0 / sqrt(n2) : 0.0;
+      const R s = static_cast<R>(n2 > 0.0 ? 1.0 / sqrt(n2) : 0.0);
       p[i] = p[i] * s;
       hp[i] = hp[i] * s;
     });
   }
   for (int pass = 0; pass < 2; ++pass) {
     int bad = 1;
+    c64* g = nullptr;
     for (int attempt = 0; attempt < (with_p ? 1 : 2) && bad; ++attempt) {
-      dev_.zero(g, static_cast<std::size_t>(nks) * sm * sizeof(c64));
-      gemm_batched(dev_, 'C', 'N', nb, nb, npw, one, w_, npw, sx, w_, npw, sx, zero, g, m, sm, nks);
+      dev_.zero(gr, static_cast<std::size_t>(nks) * sm * sizeof(C));
+      gemm_batched(dev_, 'C', 'N', nb, nb, npw, one, w_, npw, sx, w_, npw, sx, zero, gr, m, sm, nks);
       if (with_p) {
-        gemm_batched(dev_, 'C', 'N', nb, nb, npw, one, w_, npw, sx, p_, npw, sx, zero, g + static_cast<i64>(nb) * m, m, sm,
-                     nks);
+        gemm_batched(dev_, 'C', 'N', nb, nb, npw, one, w_, npw, sx, p_, npw, sx, zero, gr + static_cast<i64>(nb) * m, m,
+                     sm, nks);
         gemm_batched(dev_, 'C', 'N', nb, nb, npw, one, p_, npw, sx, p_, npw, sx, zero,
-                     g + static_cast<i64>(nb) * m + nb, m, sm, nks);
+                     gr + static_cast<i64>(nb) * m + nb, m, sm, nks);
       }
+      g = promoted(dev_, gr, nks * sm);
       if (attempt == 1) {
         // shifted factorisation of a nearly singular Gram matrix
         parallel_for(dev_, nks, [=] __device__(i64 ks) {
           c64* a = g + ks * sm;
           double tr = 0.0;
           for (int i = 0; i < m; ++i) tr += a[i * m + i].re;
-          const double s = 1e-10 * tr / m;
+          const double s = shift * tr / m;
           for (int i = 0; i < m; ++i) a[i * m + i].re += s;
         });
       }
       bad = potrf_batched(dev_, g, m, nks);
-      if (bad && pass == 1) return false;  // cannot happen after a successful first pass; do not continue
     }
-    if (bad) return false;  // rank deficient: nothing was changed in this pass (pass 0)
+    if (bad) return false;  // rank deficient; in pass 0 nothing was changed
     if (with_p && pass == 0) {
       // smallest diagonal entry of R per channel: with unit columns, 1 / min^2 bounds the condition number
       // of the Gram matrix from below. An ill-conditioned [W, P] would amplify rounding in P and H P.
@@ -103,17 +132,25 @@ bool Lobpcg::orthonormalize_wp(bool with_p) {
         d_min[ks] = mn;
       });
       dev_.download(rmin.data(), d_min, nks * sizeof(double));
+      const double limit = std::is_same_v<R, double> ? 1e-4 : 3e-2;
       for (double v : rmin)
-        if (!(v > 1e-4)) return false;
+        if (!(v > limit)) return false;
     }
     // [W P] R^-1 with R = [[R11, R12], [0, R22]]: W R11^-1, then (P - W' R12) R22^-1
     trsm_right_upper_batched(dev_, g, nb, m, sm, w_, npw, npw, sx, nks);
     trsm_right_upper_batched(dev_, g, nb, m, sm, hw_, npw, npw, sx, nks);
     if (with_p) {
-      const c64* r12 = g + static_cast<i64>(nb) * m;
       const c64* r22 = g + static_cast<i64>(nb) * m + nb;
-      gemm_batched(dev_, 'N', 'N', npw, nb, nb, minus, w_, npw, sx, r12, m, sm, one, p_, npw, sx, nks);
-      gemm_batched(dev_, 'N', 'N', npw, nb, nb, minus, hw_, npw, sx, r12, m, sm, one, hp_, npw, sx, nks);
+      // R12 in the working precision (the upper-right block of the factor)
+      C* r12 = dev_.arena().alloc<C>(nks * sm);
+      if constexpr (std::is_same_v<R, double>) {
+        dev_.copy(r12, g, static_cast<std::size_t>(nks) * sm * sizeof(C));
+      } else {
+        convert_complex(dev_, g, r12, nks * sm);
+      }
+      const C* r12b = r12 + static_cast<i64>(nb) * m;
+      gemm_batched(dev_, 'N', 'N', npw, nb, nb, minus, w_, npw, sx, r12b, m, sm, one, p_, npw, sx, nks);
+      gemm_batched(dev_, 'N', 'N', npw, nb, nb, minus, hw_, npw, sx, r12b, m, sm, one, hp_, npw, sx, nks);
       trsm_right_upper_batched(dev_, r22, nb, m, sm, p_, npw, npw, sx, nks);
       trsm_right_upper_batched(dev_, r22, nb, m, sm, hp_, npw, npw, sx, nks);
     }
@@ -122,29 +159,40 @@ bool Lobpcg::orthonormalize_wp(bool with_p) {
   return true;
 }
 
-EigenResult Lobpcg::solve(const EigenOptions& opt) {
+template <class R>
+EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
   const int nb = nb_, nks = nks_, npw = npw_, nk = ham_.basis().nk();
   const int nconv = opt.nconv > 0 ? std::min(opt.nconv, nb) : nb;
   const i64 sx = static_cast<i64>(nb) * npw, sg = static_cast<i64>(nb) * nb;
   const i64 nvec = static_cast<i64>(nks) * nb;
   const double* kin = ham_.basis().d_kin();
-  const c64 one{1.0, 0.0}, zero{0.0, 0.0}, minus{-1.0, 0.0};
+  const C one{1, 0}, zero{0, 0}, minus{-1, 0};
   EigenResult res;
   ArenaScope scope(dev_.arena());
   Arena& ar = dev_.arena();
   double* d_norm = ar.alloc<double>(nvec);
   double* d_ekin = ar.alloc<double>(nvec);
   const int mmax = 3 * nb;
-  c64* hs = ar.alloc<c64>(static_cast<i64>(nks) * mmax * mmax);
-  c64* cc = ar.alloc<c64>(nks * sg);
+  C* hs = ar.alloc<C>(static_cast<i64>(nks) * mmax * mmax);
+  C* cc = ar.alloc<C>(nks * sg);
   double* d_w = ar.alloc<double>(static_cast<i64>(nks) * mmax);
   std::vector<double> norms(nvec);
+
+  // Hermitian eigenproblem of small matrices a[nks][m][m] in the working precision, solved in double
+  auto small_eig = [&](C* a, int m, double* w) {
+    ArenaScope inner(dev_.arena());
+    const i64 n = static_cast<i64>(nks) * m * m;
+    c64* a64 = promoted(dev_, a, n);
+    heev_batched(dev_, a64, m, w, nks);
+    demote(dev_, a64, a, n);
+    dev_.sync();
+  };
 
   // start: orthonormal X, H X, Rayleigh-Ritz within the block
   orthonormalize(dev_, x_, nks, nb, npw);
   ham_.apply(x_, hx_, nb);
   gemm_batched(dev_, 'C', 'N', nb, nb, npw, one, x_, npw, sx, hx_, npw, sx, zero, cc, nb, sg, nks);
-  heev_batched(dev_, cc, nb, d_eps_, nks);
+  small_eig(cc, nb, d_eps_);
   gemm_batched(dev_, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cc, nb, sg, zero, t1_, npw, sx, nks);
   gemm_batched(dev_, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, cc, nb, sg, zero, t2_, npw, sx, nks);
   dev_.sync();
@@ -153,10 +201,13 @@ EigenResult Lobpcg::solve(const EigenOptions& opt) {
   bool have_p = false;
 
   for (int it = 0;; ++it) {
-    c64 *x = x_, *hx = hx_, *w = w_;
+    C *x = x_, *hx = hx_, *w = w_;
     double* eps = d_eps_;
-    parallel_for(dev_, nvec * npw, [=] __device__(i64 i) { w[i] = hx[i] - x[i] * eps[i / npw]; });
-    reduce_rows(dev_, nvec, npw, [=] __device__(i64 v, i64 g) { return norm2(w[v * npw + g]); }, d_norm);
+    parallel_for(dev_, nvec * npw, [=] __device__(i64 i) { w[i] = hx[i] - x[i] * static_cast<R>(eps[i / npw]); });
+    reduce_rows(dev_, nvec, npw, [=] __device__(i64 v, i64 g) {
+      const double re = w[v * npw + g].re, im = w[v * npw + g].im;
+      return re * re + im * im;
+    }, d_norm);
     dev_.download(norms.data(), d_norm, nvec * sizeof(double));
     double rmax = 0.0;
     if (opt.weights) {
@@ -177,7 +228,8 @@ EigenResult Lobpcg::solve(const EigenOptions& opt) {
     reduce_rows(dev_, nvec, npw, [=] __device__(i64 v, i64 g) {
       const int ik = static_cast<int>((v / nb) % nk);
       const double t = kin[static_cast<i64>(ik) * npw + g];
-      return t < 1e29 ? t * norm2(x[v * npw + g]) : 0.0;
+      const double re = x[v * npw + g].re, im = x[v * npw + g].im;
+      return t < 1e29 ? t * (re * re + im * im) : 0.0;
     }, d_ekin);
     parallel_for(dev_, nvec * npw, [=] __device__(i64 i) {
       const i64 v = i / npw;
@@ -188,15 +240,18 @@ EigenResult Lobpcg::solve(const EigenOptions& opt) {
       const double pp = 27.0 + xk * (18.0 + xk * (12.0 + 8.0 * xk));
       const double pre = xk < 1e20 ? pp / (pp + 16.0 * xk * xk * xk * xk) : 0.0;
       const double nrm = d_norm[v] > 0.0 ? 1.0 / sqrt(d_norm[v]) : 0.0;
-      w[i] = w[i] * (pre * nrm);
+      w[i] = w[i] * static_cast<R>(pre * nrm);
     });
     project_out(dev_, x_, nb, w_, nb, nks, npw);
     project_out(dev_, x_, nb, w_, nb, nks, npw);
     // unit columns again after the projection
-    reduce_rows(dev_, nvec, npw, [=] __device__(i64 v, i64 g) { return norm2(w[v * npw + g]); }, d_norm);
+    reduce_rows(dev_, nvec, npw, [=] __device__(i64 v, i64 g) {
+      const double re = w[v * npw + g].re, im = w[v * npw + g].im;
+      return re * re + im * im;
+    }, d_norm);
     parallel_for(dev_, nvec * npw, [=] __device__(i64 i) {
       const double n2 = d_norm[i / npw];
-      w[i] = w[i] * (n2 > 0.0 ? 1.0 / sqrt(n2) : 0.0);
+      w[i] = w[i] * static_cast<R>(n2 > 0.0 ? 1.0 / sqrt(n2) : 0.0);
     });
     ham_.apply(w_, hw_, nb);
     if (have_p) {
@@ -215,21 +270,21 @@ EigenResult Lobpcg::solve(const EigenOptions& opt) {
     const i64 sm = static_cast<i64>(m) * m;
     {
       ScopedTimer rr_timer(dev_, "Rayleigh-Ritz (GEMM + eig)");
-      const c64* v[3] = {x_, w_, p_};
-      const c64* hv[3] = {hx_, hw_, hp_};
-      dev_.zero(hs, static_cast<std::size_t>(nks) * sm * sizeof(c64));
+      const C* v[3] = {x_, w_, p_};
+      const C* hv[3] = {hx_, hw_, hp_};
+      dev_.zero(hs, static_cast<std::size_t>(nks) * sm * sizeof(C));
       for (int a = 0; a < nblk; ++a)
         for (int b = a; b < nblk; ++b)
           gemm_batched(dev_, 'C', 'N', nb, nb, npw, one, v[a], npw, sx, hv[b], npw, sx, zero,
                        hs + static_cast<i64>(b) * nb * m + a * nb, m, sm, nks);
-      heev_batched(dev_, hs, m, d_w, nks);
+      small_eig(hs, m, d_w);
       // new X and H X from all blocks; new P and H P from W and P only
       for (int a = 0; a < nblk; ++a) {
-        const c64 beta = a == 0 ? zero : one;
+        const C beta = a == 0 ? zero : one;
         gemm_batched(dev_, 'N', 'N', npw, nb, nb, one, v[a], npw, sx, hs + a * nb, m, sm, beta, t1_, npw, sx, nks);
         gemm_batched(dev_, 'N', 'N', npw, nb, nb, one, hv[a], npw, sx, hs + a * nb, m, sm, beta, t2_, npw, sx, nks);
         if (a >= 1) {
-          const c64 beta_p = a == 1 ? zero : one;
+          const C beta_p = a == 1 ? zero : one;
           gemm_batched(dev_, 'N', 'N', npw, nb, nb, one, v[a], npw, sx, hs + a * nb, m, sm, beta_p, t3_, npw, sx, nks);
           gemm_batched(dev_, 'N', 'N', npw, nb, nb, one, hv[a], npw, sx, hs + a * nb, m, sm, beta_p, t4_, npw, sx, nks);
         }
@@ -246,5 +301,10 @@ EigenResult Lobpcg::solve(const EigenOptions& opt) {
   dev_.download(eps_.data(), d_eps_, eps_.size() * sizeof(double));
   return res;
 }
+
+template class Lobpcg<double>;
+template class Lobpcg<float>;
+template void Lobpcg<double>::adopt<float>(const c32*);
+template void Lobpcg<float>::adopt<double>(const c64*);
 
 }  // namespace ldft

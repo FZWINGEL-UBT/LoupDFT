@@ -111,6 +111,14 @@ void parallel_for(const Device& dev, i64 n, F f) {
   LDFT_CUDA(cudaGetLastError());
 }
 
+// dst[i] = src[i] converted between single and double precision (src and dst must not overlap).
+template <class A, class B>
+void convert_complex(const Device& dev, const Cplx<A>* src, Cplx<B>* dst, i64 n) {
+  parallel_for(dev, n, [=] __device__(i64 i) {
+    dst[i] = Cplx<B>{static_cast<B>(src[i].re), static_cast<B>(src[i].im)};
+  });
+}
+
 // Sum of K accumulators over i in [0, n). Synchronises the stream.
 template <int K, class F>
 std::array<double, K> reduce_sum(const Device& dev, i64 n, F f) {

@@ -117,7 +117,7 @@ def main():
                 val = float(v)
             except ValueError:
                 val = v
-        (sysk if k in ("fft_batch", "arena_mb", "chefsi_degree", "gemm_emulation", "gemm_mantissa_bits") else scf)[k] = val
+        (sysk if k in ("fft_batch", "arena_mb", "chefsi_degree", "gemm_emulation", "gemm_mantissa_bits", "precision") else scf)[k] = val
     if args.nbands:
         sysk["nbands"] = args.nbands
 
@@ -138,7 +138,7 @@ def main():
                       f"fft batch {s.get_i('fft_batch')}, arena {s.get_d('arena_mb'):.0f} MiB "
                       f"(high water {s.get_d('arena_high_mb'):.0f} MiB)")
             print(f"run {rep}: setup {t1 - t0:.3f} s, SCF {t2 - t1:.3f} s ({r['iterations']} iterations, converged "
-                  f"{r['converged']}), H applications per band {r['h_applications'] / (s.nk * s.get_i('nspin') * s.get_i('nbands')):.1f}"
+                  f"{r['converged']}, {r['fp32_iterations']} in single precision), H applications per band {r['h_applications'] / (s.nk * s.get_i('nspin') * s.get_i('nbands')):.1f}"
                   + (f", forces+stress {t3 - t2:.3f} s" if args.forces else "")
                   + f", E = {r['energy']:.10f} Ha")
             if rep == args.repeat - 1:

@@ -8,6 +8,7 @@
 // Wavefunctions, densities and potentials stay on the device; the host sees eigenvalues, a handful of
 // scalars per iteration, and the small mixing matrices.
 #pragma once
+#include <functional>
 #include <vector>
 
 #include "core/device.hpp"
@@ -37,6 +38,11 @@ struct ScfOptions {
   unsigned seed = 1;
   std::vector<double> start_mag;  // per species, in [-1, 1] (nspin = 2)
   bool verbose = false;
+  // Precision schedule (needs a single-precision solver): single-precision wavefunctions until the density
+  // error falls below fp32_until or stops improving, then double precision to convergence.
+  bool mixed_precision = true;
+  double fp32_until = 1e-4;       // electrons per electron
+  double fp32_eig_floor = 2e-5;   // residual norm the single-precision solver is never asked to go below
 };
 
 struct ScfResult {
@@ -51,6 +57,7 @@ struct ScfResult {
   double rho_err = 0.0, de = 0.0, eig_residual = 0.0;
   double magnetization = 0.0, abs_magnetization = 0.0;
   i64 h_applications = 0;
+  int fp32_iterations = 0;     // SCF iterations done with single-precision wavefunctions
   std::vector<double> eigenvalues, occupations;  // [nks][nband]
   std::vector<double> energy_history;
 };
@@ -59,7 +66,8 @@ class ScfDriver {
  public:
   ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePotential& potential, Hamiltonian& ham,
             DensityBuilder& density, Eigensolver& davidson, const AtomList& atoms, const SpeciesTables& tables,
-            double nelec, DensitySymmetrizer* symmetrizer = nullptr);
+            double nelec, DensitySymmetrizer* symmetrizer = nullptr, EigensolverT<float>* solver32 = nullptr,
+            std::function<void()> promote = {});
 
   ScfResult run(const ScfOptions& opt);
 
@@ -82,9 +90,11 @@ class ScfDriver {
   const SpeciesTables& tables_;
   double nelec_;
   DensitySymmetrizer* symmetrizer_;
+  EigensolverT<float>* solver32_;   // optional single-precision solver sharing the work blocks
+  std::function<void()> promote_;   // hands its vectors to the double-precision solver
   int nspin_;
   double *rho_in_, *rho_out_, *veff_, *d_weight_;
-  bool have_waves_ = false;
+  bool have_waves_ = false, waves_single_ = false;
 };
 
 }  // namespace ldft

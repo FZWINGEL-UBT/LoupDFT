@@ -1,6 +1,8 @@
-// Layer 3 (operators): wavefunctions between their plane-wave spheres and the real-space grid, in batches.
+// Layer 3 (operators): wavefunctions between their plane-wave spheres and the real-space grid, in batches,
+// in single or double precision (R = float or double).
 //
-// One work buffer box[batch][nfft] is shared by every user (Hamiltonian, density, kinetic-energy density).
+// One work buffer of batch * nfft double-complex elements is shared by every user (Hamiltonian, density)
+// and by both precisions: box<R>() is the same memory seen as [batch][nfft] of Cplx<R>.
 // Wavefunctions are [nks][nband][npw_pad]; a batch is the `nb` wavefunctions starting at flat index w0.
 #pragma once
 #include "core/device.hpp"
@@ -15,12 +17,17 @@ class WaveFft {
 
   int batch() const { return batch_; }
   i64 nfft() const { return n_; }
-  c64* box() const { return box_; }
+  template <class R>
+  Cplx<R>* box() const {
+    return reinterpret_cast<Cplx<R>*>(box_);
+  }
   const PwBasis& basis() const { return basis_; }
 
   // box[j][r] = sum_G x[w0 + j][G] exp(i G.r), j < nb  (unnormalised inverse transform)
-  void to_real(const c64* x, i64 w0, int nb, int nband);
-  // forward transform of box[0..nb) in place (unnormalised)
+  template <class R>
+  void to_real(const Cplx<R>* x, i64 w0, int nb, int nband);
+  // forward transform of box<R>[0..nb) in place (unnormalised)
+  template <class R>
   void to_recip(int nb);
 
  private:
