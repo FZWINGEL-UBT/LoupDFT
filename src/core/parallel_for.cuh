@@ -42,7 +42,34 @@ __global__ void reduce_kernel(i64 n, F f, double* out) {
     for (int k = 0; k < K; ++k) out[blockIdx.x * K + k] = sh[k * bd];
 }
 
+template <class F>
+__global__ void row_reduce_kernel(i64 ncols, F f, double* out) {
+  extern __shared__ double sh[];
+  const i64 row = blockIdx.x;
+  const int bd = blockDim.x, t = threadIdx.x;
+  double acc = 0.0;
+  for (i64 c = t; c < ncols; c += bd) acc += f(row, c);
+  sh[t] = acc;
+  __syncthreads();
+  for (int s = bd / 2; s > 0; s >>= 1) {
+    if (t < s) sh[t] += sh[t + s];
+    __syncthreads();
+  }
+  if (t == 0) out[row] = sh[0];
+}
+
 }  // namespace detail
+
+// out[row] = sum over col in [0, ncols) of f(row, col), for row in [0, nrows); out is a device array.
+// Each row is summed by one block in a fixed order (reproducible). Does not synchronise.
+template <class F>
+void reduce_rows(const Device& dev, i64 nrows, i64 ncols, F f, double* out) {
+  if (nrows <= 0) return;
+  LDFT_REQUIRE(nrows < (i64(1) << 31), "reduce_rows: too many rows");
+  const int bs = 128;
+  detail::row_reduce_kernel<F><<<static_cast<unsigned>(nrows), bs, bs * sizeof(double), dev.stream()>>>(ncols, f, out);
+  LDFT_CUDA(cudaGetLastError());
+}
 
 template <class F>
 void parallel_for(const Device& dev, i64 n, F f) {

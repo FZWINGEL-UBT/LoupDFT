@@ -24,6 +24,7 @@
 #include "operators/nonlocal.hpp"
 #include "operators/species_tables.hpp"
 #include "operators/wave_fft.hpp"
+#include "solvers/davidson.hpp"
 
 namespace ldft {
 
@@ -75,6 +76,7 @@ class System {
   std::unique_ptr<NonlocalProjectors> nonlocal;
   std::unique_ptr<Hamiltonian> ham;
   std::unique_ptr<DensityBuilder> density;
+  std::unique_ptr<Davidson> davidson;
   int nbands = 0;
 
   // Operator-level test entry: runs the named operator on host buffers (sizes are checked).

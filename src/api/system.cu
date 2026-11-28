@@ -87,6 +87,7 @@ void System::commit() {
     const int nocc = static_cast<int>(std::ceil(nelec / 2.0));
     nbands = nocc + std::max(4, nocc / 5);
   }
+  davidson = std::make_unique<Davidson>(*dev, *ham, nbands);
 }
 
 i64 System::get_i(const std::string& key) const {

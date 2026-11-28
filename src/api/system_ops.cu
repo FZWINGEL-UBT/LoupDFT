@@ -3,6 +3,7 @@
 
 #include "api/system.hpp"
 #include "core/error.hpp"
+#include "solvers/subspace.hpp"
 
 namespace ldft {
 
@@ -94,6 +95,26 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     double* rho = ar.alloc<double>(nspin * n);
     density->build(x, w, nb, rho);
     d.download(out, rho, nspin * n * 8);
+  } else if (op == "eigensolve") {
+    // in: veff[nspin][nfft], then tol, max_iter, seed, nconv (doubles); out: eps[nks][nbands], then iterations,
+    // largest residual, orthonormality error of the vectors
+    const i64 nks = static_cast<i64>(nspin) * basis->nk();
+    need(nspin * n * 8 + 32, nks * nbands * 8 + 24);
+    double par[4];
+    std::memcpy(par, static_cast<const char*>(in) + nspin * n * 8, 32);
+    auto* veff = static_cast<double*>(up(nspin * n * 8));
+    ham->set_potential(veff);
+    davidson->randomize(static_cast<unsigned>(par[2]));
+    DavidsonOptions o;
+    o.tol = par[0];
+    o.max_iter = static_cast<int>(par[1]);
+    o.nconv = static_cast<int>(par[3]);
+    const DavidsonResult r = davidson->solve(o);
+    const double tail[3] = {static_cast<double>(r.iterations), r.max_residual,
+                            orthonormality_error(d, davidson->psi(), static_cast<int>(nks), nbands, basis->npw_pad())};
+    std::memcpy(out, davidson->eigenvalues().data(), nks * nbands * 8);
+    std::memcpy(static_cast<char*>(out) + nks * nbands * 8, tail, 24);
+    ham->set_potential(nullptr);
   } else {
     LDFT_FAIL("unknown test op '" << op << "'");
   }
