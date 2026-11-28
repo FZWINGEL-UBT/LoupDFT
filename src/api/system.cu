@@ -115,6 +115,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "search_metric") params.search_metric = v;
   else if (key == "chol_single") set_cholesky_single(v != 0);  // process-wide (for comparisons)
   else if (key == "host_eig") host_lapack::set_max_order(static_cast<int>(v));  // process-wide
+  else if (key == "rng_gpu") set_random_start_gpu(v != 0);                     // process-wide (comparisons)
   else if (key == "table_cache") params.table_cache = v;
   else if (key == "rho_real_fft") params.rho_real_fft = v;
   else if (key == "gemm_mantissa_bits") params.gemm_mantissa_bits = v;
@@ -805,6 +806,7 @@ i64 System::get_i(const std::string& key) const {
   if (key == "sym_orbits") return symmetrizer->norbits();
   if (key == "rho_real_fft") return grid->real_fft() ? 1 : 0;
   if (key == "npw_pad") return basis->npw_pad();
+  if (key == "solver_npw_pad") return gamma_real ? basis_g->npw_pad() : basis->npw_pad();  // the half sphere if real
   if (key == "npw_max") return basis->npw_max();
   if (key == "ng") return basis->ng();
   if (key == "fft1") return basis->fft_dims()[0];

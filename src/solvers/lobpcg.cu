@@ -38,28 +38,6 @@ Lobpcg<R>::Lobpcg(Device& dev, Hamiltonian& ham, int nband, WaveBlocks& blocks)
 }
 
 template <class R>
-void random_start(Device& dev, const PwBasis& basis, int nks, int nband, unsigned seed, Cplx<R>* x) {
-  using C = Cplx<R>;
-  const int nk = basis.nk(), npw = basis.npw_pad();
-  std::vector<C> h(static_cast<std::size_t>(nks) * nband * npw, C{0, 0});
-  std::mt19937_64 gen(seed);
-  std::normal_distribution<double> dist(0.0, 1.0);
-  for (int ks = 0; ks < nks; ++ks) {
-    const GSphere& s = basis.sphere(ks % nk);
-    for (int b = 0; b < nband; ++b)
-      for (int g = 0; g < s.n(); ++g) {
-        const double damp = 1.0 / (1.0 + 0.5 * s.q2[g]);
-        h[(static_cast<std::size_t>(ks) * nband + b) * npw + g] =
-            C{static_cast<R>(dist(gen) * damp), static_cast<R>(dist(gen) * damp)};
-      }
-    // real functions on the half sphere: the coefficient of G = 0 (first) is real
-    if (basis.gamma_half())
-      for (int b = 0; b < nband; ++b) h[(static_cast<std::size_t>(ks) * nband + b) * npw].im = 0;
-  }
-  dev.upload(x, h.data(), h.size() * sizeof(C));
-}
-
-template <class R>
 void Lobpcg<R>::randomize(unsigned seed) {
   random_start(dev_, ham_.basis(), nks_, nb_, seed, x_);
 }
@@ -631,8 +609,6 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
 
 template class Lobpcg<double>;
 template class Lobpcg<float>;
-template void random_start<double>(Device&, const PwBasis&, int, int, unsigned, c64*);
-template void random_start<float>(Device&, const PwBasis&, int, int, unsigned, c32*);
 template void orthonormalize_search_blocks<double>(Device&, c64*&, c64*&, c64*&, c64*&, int, int, int, bool, c64*&,
                                                    double*, double*, bool, c64*, c64*);
 template void orthonormalize_search_blocks<float>(Device&, c32*&, c32*&, c32*&, c32*&, int, int, int, bool, c32*&,

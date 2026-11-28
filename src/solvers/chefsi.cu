@@ -8,6 +8,7 @@
 #include "core/parallel_for.cuh"
 #include "numerics/blas.hpp"
 #include "numerics/dense_batched.hpp"
+#include "solvers/lobpcg.hpp"
 #include "solvers/subspace.hpp"
 
 namespace ldft {
@@ -26,20 +27,7 @@ Chefsi::Chefsi(Device& dev, Hamiltonian& ham, int nband, int degree)
 }
 
 void Chefsi::randomize(unsigned seed) {
-  const PwBasis& basis = ham_.basis();
-  const int nk = basis.nk();
-  std::vector<c64> h(static_cast<std::size_t>(nks_) * nb_ * npw_, c64{0.0, 0.0});
-  std::mt19937_64 gen(seed);
-  std::normal_distribution<double> dist(0.0, 1.0);
-  for (int ks = 0; ks < nks_; ++ks) {
-    const GSphere& s = basis.sphere(ks % nk);
-    for (int b = 0; b < nb_; ++b)
-      for (int g = 0; g < s.n(); ++g) {
-        const double damp = 1.0 / (1.0 + 0.5 * s.q2[g]);
-        h[(static_cast<std::size_t>(ks) * nb_ + b) * npw_ + g] = c64{dist(gen) * damp, dist(gen) * damp};
-      }
-  }
-  dev_.upload(x_, h.data(), h.size() * sizeof(c64));
+  random_start(dev_, ham_.basis(), nks_, nb_, seed, x_);
   have_ritz_ = false;
 }
 

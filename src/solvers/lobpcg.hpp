@@ -41,9 +41,13 @@ class WaveBlocks {
   i64 n_;
 };
 
-// Random starting vectors x[nks][nband][npw_pad], damped at large |k+G| (deterministic for a seed).
+// Random starting vectors x[nks][nband][npw_pad], normal coefficients damped by 1 / (1 + |k+G|^2 / 2): the
+// stream of std::normal_distribution over std::mt19937_64(seed), drawn on the GPU or on the host (the same
+// numbers; random_start.cu). where: 1 the GPU, 0 the host, -1 the process default (set_random_start_gpu,
+// initially the GPU). The GPU falls back to the host when its scratch does not fit in the arena.
 template <class R>
-void random_start(Device& dev, const PwBasis& basis, int nks, int nband, unsigned seed, Cplx<R>* x);
+void random_start(Device& dev, const PwBasis& basis, int nks, int nband, unsigned seed, Cplx<R>* x, int where = -1);
+void set_random_start_gpu(bool on);
 
 // Orthonormalise the search blocks W and (with_p) P of every channel, applying the same transformations to
 // H W and H P. W is orthonormalised first, P is scaled to unit columns, projected against W and then

@@ -262,6 +262,28 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     double* rho = ar.alloc<double>(nspin * n);
     density->build(x, w, nb, rho);
     d.download(out, rho, nspin * n * 8);
+  } else if (op == "random_start") {
+    // in: seed, bands, single precision (0/1), where (0 the host, 1 the GPU) as doubles; out: the starting
+    // vectors x[nks][bands][npw_pad] of the solver's basis (the half sphere for real wavefunctions), complex
+    double par[4];
+    LDFT_REQUIRE(in_bytes == 32, "random_start: four parameters");
+    std::memcpy(par, in, 32);
+    Hamiltonian& hs = scf_ham();
+    const PwBasis& b = hs.basis();
+    const int nks = hs.nks(), bands = static_cast<int>(par[1]);
+    const i64 cnt = static_cast<i64>(nks) * bands * b.npw_pad();
+    need(32, cnt * 16);
+    const auto seed = static_cast<unsigned>(par[0]);
+    const int where = static_cast<int>(par[3]);
+    c64* y = ar.alloc<c64>(cnt);
+    if (par[2] != 0.0) {
+      c32* x = ar.alloc<c32>(cnt);
+      random_start(d, b, nks, bands, seed, x, where);
+      parallel_for(d, cnt, [=] __device__(i64 i) { y[i] = c64{x[i].re, x[i].im}; });
+    } else {
+      random_start(d, b, nks, bands, seed, y, where);
+    }
+    d.download(out, y, cnt * 16);
   } else if (op == "eigensolve") {
     // in: veff[nspin][nfft], then tol, max_iter, seed, nconv (doubles); out: eps[nks][nbands], then iterations,
     // largest residual, orthonormality error of the vectors
