@@ -61,6 +61,7 @@ struct ScfOptions {
   // instead of 24 steps with the diagonal from the start, metallic Li54 8% more H applications).
   int precond = 1;
   double precond_eta = 0.3;     // Ha
+  double precond_ekin = 0.0;    // EigenOptions::precond_ekin
   // The eigensolver searches only along the bands that still have something to gain (EigenOptions::shrink),
   // once the occupations are known and none is fractional (as precond): 0 never, 1 in the double-precision
   // tail, 2 in the single-precision phase as well. There it costs SCF steps: far from self-consistency the

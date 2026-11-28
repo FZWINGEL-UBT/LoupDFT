@@ -127,6 +127,17 @@ def systems():
             ecut=25.0, kmesh=(4, 4, 4), scf={"nbands": 14, "nspin": 2, "smearing": "gaussian", "smearing_width": 0.02,
                                              "mix_alpha": 0.5, "start_mag:0": 0.5})
 
+    def h2():
+        # the molecule in a 16 Bohr box at 36 Ha: the case that took 32 instead of 24 steps with the
+        # Hamiltonian's diagonal from the first solve on (seventh review)
+        box, bond = 16.0, 1.6
+        direction = np.array([1.0, 0.29, -0.17])
+        direction /= np.linalg.norm(direction)
+        frac = 0.5 + np.array([-1, 1])[:, None] * (bond / 2 / box) * direction
+        return dict(cell=box * np.eye(3), species=[upf("H.dojo-sr04-pbe-standard.upf")], atom_species=[0, 0],
+                    frac=frac), dict(ecut=36.0, scf=dict(nbands=3, mix_alpha=0.35))
+
+    out["h2"] = h2
     out["gan"] = gan
     out["ar"] = ar
     out["water"] = water
