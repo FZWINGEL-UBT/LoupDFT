@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <utility>
 
 #include "core/parallel_for.cuh"
@@ -15,6 +16,27 @@ namespace {
 // H X is recomputed in double precision once the residual is below this fraction of its value at the last
 // recomputation (see the header).
 constexpr double kRefresh = 1e-2;
+
+void subtract_real_leakage(Device& dev, i64 small, c64* cx, const c32* cross) {
+  parallel_for(dev, small, [=] __device__(i64 i) { cx[i].re -= static_cast<double>(cross[i].re); });
+}
+
+void add_single_step(Device& dev, i64 n, c64* y, c64* hy, const c32* step, const c32* hstep) {
+  parallel_for(dev, n, [=] __device__(i64 i) {
+    y[i] += c64{step[i].re, step[i].im};
+    hy[i] += c64{hstep[i].re, hstep[i].im};
+  });
+}
+
+double pack_normalization_change(Device& dev, int nb, int nks, const c64* inverse, c32* correction) {
+  const i64 sg = static_cast<i64>(nb) * nb;
+  const auto norm = reduce_sum<1>(dev, nks * sg, [=] __device__(i64 i, double* acc) {
+    const double d = inverse[i].re - (i % nb == (i % sg) / nb ? 1. : 0.);
+    correction[i] = c32{static_cast<float>(d), 0.f};
+    acc[0] += d * d;
+  });
+  return norm[0];
+}
 }  // namespace
 
 LobpcgMixed::LobpcgMixed(Device& dev, Hamiltonian& ham, int nband, WaveBlocks& blocks)
@@ -63,6 +85,43 @@ void LobpcgMixed::randomize(unsigned seed) {
   hx_valid_ = false;
 }
 
+// Assemble the orbitals that will actually advance the iteration, then normalize those orbitals.
+// This needs one tall FP64 Gram product. The small XᵀT leakage correction influences the trial
+// direction, but the norm is evaluated from the actual FP64 trial vectors after that correction.
+void LobpcgMixed::direct_gram_update(c64* cx, c32* cross, c64* gram, c64* inverse, c32* correction) {
+  ScopedTimer timer(dev_, "tail: direct trial Gram and update");
+  const int nb = nb_, npw = npw_, nks = nks_;
+  const i64 sx = static_cast<i64>(nb) * npw, sg = static_cast<i64>(nb) * nb;
+  const i64 n = nks * sx, small = nks * sg;
+  const c64 one{1., 0.}, zero{0., 0.};
+  const c32 one_s{1.f, 0.f}, zero_s{0.f, 0.f};
+  wave_gemm(dev_, true, 'C', 'N', nb, nb, npw, one_s, xs_, npw, sx, tp_, npw, sx, zero_s, cross, nb, sg, nks);
+  subtract_real_leakage(dev_, small, cx, cross);
+  wave_gemm(dev_, true, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cx, nb, sg, zero, t1_, npw, sx, nks);
+  wave_gemm(dev_, true, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, cx, nb, sg, zero, t2_, npw, sx, nks);
+  c64 *y = t1_, *hy = t2_;
+  add_single_step(dev_, n, y, hy, tp_, thp_);
+  wave_gemm(dev_, true, 'C', 'N', nb, nb, npw, one, y, npw, sx, y, npw, sx, zero, gram, nb, sg, nks);
+  const int bad = cholesky_inverse(dev_, gram, nb, nks, true, inverse);
+  LDFT_REQUIRE(bad == 0, "LOBPCG: the updated block lost rank");
+  const double norm2 = pack_normalization_change(dev_, nb, nks, inverse, correction);
+  LDFT_REQUIRE(std::isfinite(norm2), "LOBPCG: non-finite normalization factor");
+  if (norm2 > 1e-10) {
+    // The correction is appreciable. Apply the complete normalizing factor at orbital precision.
+    wave_gemm(dev_, true, 'N', 'N', npw, nb, nb, one, y, npw, sx, inverse, nb, sg, zero, x_, npw, sx, nks);
+    wave_gemm(dev_, true, 'N', 'N', npw, nb, nb, one, hy, npw, sx, inverse, nb, sg, zero, hx_, npw, sx, nks);
+    std::swap(t1_, x_);
+    std::swap(t2_, hx_);
+    return;
+  }
+  // Multiply only the small difference from unity in FP32, then add back to the FP64 trial block.
+  convert_complex(dev_, y, xs_, n);
+  convert_complex(dev_, hy, hxs_, n);
+  wave_gemm(dev_, true, 'N', 'N', npw, nb, nb, one_s, xs_, npw, sx, correction, nb, sg, zero_s, w_, npw, sx, nks);
+  wave_gemm(dev_, true, 'N', 'N', npw, nb, nb, one_s, hxs_, npw, sx, correction, nb, sg, zero_s, hw_, npw, sx, nks);
+  add_single_step(dev_, n, y, hy, w_, hw_);
+}
+
 void LobpcgMixed::adopt(const c32* src) {
   // convert into a block that does not hold the source, then hand out the remaining blocks
   const i64 n = static_cast<i64>(nks_) * nb_ * npw_;
@@ -75,6 +134,8 @@ void LobpcgMixed::adopt(const c32* src) {
 EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
   const int nb = nb_, nks = nks_, npw = npw_, nk = ham_.basis().nk();
   const bool real = ham_.basis().gamma_half();  // real functions on the half sphere: real block algebra
+  const char* algebra = std::getenv("LDFT_SI216_ALGEBRA");
+  const int mode = real && algebra ? std::atoi(algebra) : 0;
   const int nconv = opt.nconv > 0 ? std::min(opt.nconv, nb) : nb;
   const i64 sx = static_cast<i64>(nb) * npw, sg = static_cast<i64>(nb) * nb;
   const i64 nvec = static_cast<i64>(nks) * nb, n = nvec * npw;
@@ -106,6 +167,8 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
   double* d_alive = ar.alloc<double>(2 * nvec);  // columns of W, then of P, that the orthonormalisation kept
   std::vector<double> norms(nvec);
   refreshes_ = 0;
+  const char* direct_setting = std::getenv("LDFT_SI216_DIRECT_GRAM");
+  const bool direct_gram = real && direct_setting && std::atoi(direct_setting) != 0;
   // the bands searched along in an iteration (EigenOptions::shrink): sel[nks][na], ascending per channel
   i32* d_sel = ar.alloc<i32>(nvec);
   std::vector<i32> selected;
@@ -295,7 +358,12 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       wave_gemm(dev_, real, 'N', 'N', npw, na, nb, minus_s, xs_, npw, sx, cs, nb, sga, one_s, p_, npw, sa, nks);
       wave_gemm(dev_, real, 'N', 'N', npw, na, nb, minus_s, hxs_, npw, sx, cs, nb, sga, one_s, hp_, npw, sa, nks);
     }
-    orthonormalize_search_blocks(dev_, w_, hw_, p_, hp_, nks, na, npw, have_p, tp_, d_alive, d_alive + nsearch, real);
+    ArenaScope metric_scope(ar);
+    const int ntrial = have_p ? 2 * na : na;
+    c32* u = (mode & 2) ? ar.alloc<c32>(static_cast<i64>(nks) * ntrial * ntrial) : nullptr;
+    const bool whitened = u && mixed_search_metric(dev_, nks, na, npw, have_p, w_, p_, u, d_alive);
+    if (!whitened)
+      orthonormalize_search_blocks(dev_, w_, hw_, p_, hp_, nks, na, npw, have_p, tp_, d_alive, d_alive + nsearch, real);
 
     // Rayleigh-Ritz in span[X, V], V = [W, P]. With V~ = V - X (X^H V), exactly orthogonal to X, the matrix
     // is [[theta, R^H V], [., V^H H V]] up to second order in the small X^H V.
@@ -334,6 +402,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       }
       g[idx] = val;
     });
+    if (whitened) mixed_whiten_ritz(dev_, nks, nb, mv, g, u);
     heev_lowest(dev_, g, m, d_w, nks, real, nb, tail_eig_);  // only the lowest nb pairs are used below
     parallel_for(dev_, nks * sg, [=] __device__(i64 idx) {
       const i64 ks = idx / sg;
@@ -347,6 +416,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       cv[idx] = c32{static_cast<float>(v.re), static_cast<float>(v.im)};
     });
 
+    if (whitened) mixed_unwhiten_coefficients(dev_, nks, nb, mv, cv, u);
     // the step V c_v and H V c_v in single precision: the next conjugate directions
     {
       ScopedTimer timer(dev_, "tail: step (single GEMM)");
@@ -356,6 +426,16 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
         wave_gemm(dev_, real, 'N', 'N', npw, nb, na, one_s, p_, npw, sa, cv + na, mv, scv, one_s, tp_, npw, sx, nks);
         wave_gemm(dev_, real, 'N', 'N', npw, nb, na, one_s, hp_, npw, sa, cv + na, mv, scv, one_s, thp_, npw, sx, nks);
       }
+    }
+    if (direct_gram) {
+      direct_gram_update(cx, cs, gram, dinv, dinv_s);
+      std::swap(x_, t1_);
+      std::swap(hx_, t2_);
+      std::swap(p_, tp_);
+      std::swap(hp_, thp_);
+      have_p = true;
+      ++it;
+      continue;
     }
     // Exact orthonormality of the new block X c + T (T = V c_v as stored): with F = X^H T and c = c_x - F,
     // its Gram matrix is c^H c + c^H F + F^H c + T^H T.

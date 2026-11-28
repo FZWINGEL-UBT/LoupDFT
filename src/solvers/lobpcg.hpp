@@ -28,6 +28,13 @@ namespace ldft {
 int select_search_bands(const EigenOptions& opt, const std::vector<double>& norms, int nks, int nband, int nconv,
                         std::vector<i32>& selected);
 
+// Single-precision search basis in the mixed solver. Only its small coefficient
+// blocks are whitened, including the cross term of the Ritz problem.
+bool mixed_search_metric(Device& dev, int nks, int na, int npw, bool have_p, const c32* w, const c32* p,
+                         c32* u, double* alive);
+void mixed_whiten_ritz(Device& dev, int nks, int nb, int d, c64* projected, const c32* u);
+void mixed_unwhiten_coefficients(Device& dev, int nks, int nb, int d, c32* coef, const c32* u);
+
 // Ten device blocks of nks * nband * npw_pad double-complex elements.
 class WaveBlocks {
  public:

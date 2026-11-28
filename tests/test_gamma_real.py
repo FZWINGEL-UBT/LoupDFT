@@ -91,10 +91,22 @@ def test_the_fused_x_transform_equals_the_library_one(n1):
     st = util.triclinic_sio()
     ecut = next(e for e in (7.0, 4.0, 2.5, 1.5) if default_fft(e, st)[0] <= n1)
     dims = dict(fft1=n1, fft2=default_fft(ecut, st)[1], fft3=default_fft(ecut, st)[2])
+    check_fused_hamiltonian(st, ecut, dims)
+
+
+def test_the_cooperative_fft_on_the_108_cubed_grid(monkeypatch):
+    # Only the cubic grid exercises the fused FP32 y-z plane kernel as well as fused x.
+    monkeypatch.setenv("LDFT_FFT108_COOP", "3")
+    check_fused_hamiltonian(util.triclinic_sio(), 7.0, dict(fft1=108, fft2=108, fft3=108))
+
+
+def check_fused_hamiltonian(st, ecut, dims):
     out = {}
     for fused in (2, 0):
         with System(ecut=ecut, nspin=2, fft_batch=3, nbands=12, fft_fused=fused, **dims, **st) as s:
-            assert s.get_i("fft1") == n1 and s.get_i("fft_prune") == 1 and s.get_i("fft_fused") == fused
+            assert s.get_i("dual_grid") == 0  # The density and wavefunction use the same grid.
+            assert s.fft_dims == tuple(dims[key] for key in ("fft1", "fft2", "fft3"))
+            assert s.get_i("fft_prune") == 1 and s.get_i("fft_fused") == fused
             rng = np.random.default_rng(83)
             x = real_waves(s, 7, rng, 2)
             veff = rng.standard_normal((2, s.nfft))
@@ -104,7 +116,7 @@ def test_the_fused_x_transform_equals_the_library_one(n1):
                           for op in ("apply_h_gamma", "apply_h_gamma32") for v in (zero, vtau)]
     for k, (got, ref) in enumerate(zip(out[2], out[0])):
         scale = np.abs(ref).max()
-        assert np.abs(got - ref).max() < (1e-12 if k < 2 else 2e-5) * scale, (n1, k)
+        assert np.abs(got - ref).max() < (1e-12 if k < 2 else 2e-5) * scale, (dims, k)
         assert np.all(got[:, :, -1] == 0)  # the padding stays empty
 
 

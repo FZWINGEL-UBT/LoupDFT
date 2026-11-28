@@ -1,6 +1,7 @@
 #include "operators/wave_fft.hpp"
 
 #include <cstdlib>
+#include <type_traits>
 
 #include "core/parallel_for.cuh"
 #include "operators/fused_x.hpp"
@@ -28,6 +29,11 @@ WaveFft::WaveFft(Device& dev, const PwBasis& basis, Fft3d& fft, int batch, c64* 
 template <class R>
 void WaveFft::to_recip_gamma(int nbox, bool yz_only) {
   LDFT_REQUIRE(slab_ || !yz_only, "the y-z part alone needs pruned transforms");
+  if constexpr (std::is_same_v<R, float>) {
+    if (yz_only && fft_.n1() == 108 && fft_.n2() == 108 && fft_.n3() == 108 &&
+        try_plane_fft108(dev_, box<R>(), nbox, gamma_mx_, false))
+      return;
+  }
   if (slab_) fft_.slab(box<R>(), nbox, gamma_mx_, false, yz_only);
   else fft_.forward(box<R>(), nbox);
 }
@@ -76,6 +82,11 @@ void WaveFft::to_real_gamma(const Cplx<R>* x, i64 w0, int nb, int nband, bool wi
       bx[lay.at(p, cidx[g])] = Cplx<R>{a.re + b.im, b.re - a.im};    // conj(a) + i conj(b) at -G
     }
   });
+  if constexpr (std::is_same_v<R, float>) {
+    if (yz_only && fft_.n1() == 108 && fft_.n2() == 108 && fft_.n3() == 108 &&
+        try_plane_fft108(dev_, bx, nbox, gamma_mx_, true))
+      return;
+  }
   if (slab_) fft_.slab(bx, nbox, gamma_mx_, true, yz_only);
   else fft_.inverse(bx, nbox);
 }

@@ -27,6 +27,7 @@
 //
 // The solver shares the WaveBlocks of the single-precision solver whose vectors it adopts.
 #pragma once
+#include <cstdlib>
 #include <vector>
 
 #include "core/device.hpp"
@@ -59,6 +60,7 @@ class LobpcgMixed : public EigensolverT<double> {
 
  private:
   void assign(int xblock);
+  void direct_gram_update(c64* cx, c32* cross, c64* gram, c64* inverse, c32* correction);
 
   Device& dev_;
   Hamiltonian& ham_;

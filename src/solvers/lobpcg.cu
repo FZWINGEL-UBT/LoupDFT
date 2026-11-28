@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <random>
 #include <type_traits>
 #include <utility>
@@ -330,6 +331,28 @@ void unwhiten_coefficients(Device& dev, bool real, int nks, int nb, int d, Cplx<
 
 }  // namespace
 
+bool mixed_search_metric(Device& dev, int nks, int na, int npw, bool have_p, const c32* w, const c32* p,
+                         c32* u, double* alive) {
+  return search_metric(dev, true, nks, na, npw, have_p, w, p, u, alive);
+}
+
+void mixed_whiten_ritz(Device& dev, int nks, int nb, int d, c64* projected, const c32* u) {
+  ArenaScope scope(dev.arena());
+  const int m = nb + d;
+  const i64 sm = static_cast<i64>(m) * m, n = sm * nks;
+  c32* a = dev.arena().alloc<c32>(n);
+  convert_complex(dev, projected, a, n);
+  whiten_ritz(dev, true, nks, nb, d, a, u);
+  // The leading Ritz values are double precision and stay untouched.
+  parallel_for(dev, n, [=] __device__(i64 i) {
+    if (i % sm / m >= nb) projected[i] = c64{a[i].re, a[i].im};
+  });
+}
+
+void mixed_unwhiten_coefficients(Device& dev, int nks, int nb, int d, c32* coef, const c32* u) {
+  unwhiten_coefficients(dev, true, nks, nb, d, coef, d, static_cast<i64>(d) * nb, u);
+}
+
 template <class R>
 void orthonormalize_search_blocks(Device& dev, Cplx<R>*& w, Cplx<R>*& hw, Cplx<R>*& p, Cplx<R>*& hp, int nks, int nband,
                                   int npw, bool with_p, Cplx<R>*& scratch, double* alive_w, double* alive_p,
@@ -380,6 +403,11 @@ template <class R>
 EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
   const int nb = nb_, nks = nks_, npw = npw_, nk = ham_.basis().nk();
   const bool real = ham_.basis().gamma_half();  // real functions on the half sphere: real block algebra
+  const char* algebra = std::getenv("LDFT_SI216_ALGEBRA");
+  // Reordering the early sums makes spin-polarised O2 stop sooner with a larger
+  // independent output-Hamiltonian residual. Keep its original orbital update.
+  const bool reuse_conjugate = real && nks == nk && std::is_same_v<R, float> && !ham_.has_overlap() &&
+                               algebra && (std::atoi(algebra) & 1);
   const int nconv = opt.nconv > 0 ? std::min(opt.nconv, nb) : nb;
   const i64 sx = static_cast<i64>(nb) * npw, sg = static_cast<i64>(nb) * nb;
   const i64 nvec = static_cast<i64>(nks) * nb;
@@ -601,8 +629,10 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
       // new X and H X from all blocks; new P and H P from W and P only
       for (int a = 0; a < nblk; ++a) {
         const C beta = a == 0 ? zero : one;
-        wave_gemm(dev_, real, 'N', 'N', npw, nb, wd[a], one, v[a], npw, st[a], hs + off[a], m, sm, beta, t1_, npw, sx, nks);
-        wave_gemm(dev_, real, 'N', 'N', npw, nb, wd[a], one, hv[a], npw, st[a], hs + off[a], m, sm, beta, t2_, npw, sx, nks);
+        if (!reuse_conjugate || a == 0) {
+          wave_gemm(dev_, real, 'N', 'N', npw, nb, wd[a], one, v[a], npw, st[a], hs + off[a], m, sm, beta, t1_, npw, sx, nks);
+          wave_gemm(dev_, real, 'N', 'N', npw, nb, wd[a], one, hv[a], npw, st[a], hs + off[a], m, sm, beta, t2_, npw, sx, nks);
+        }
         if (ov) wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sv[a], npw, sx, hs + a * nb, m, sm, beta, t5_, npw, sx, nks);
         if (a >= 1) {
           const C beta_p = a == 1 ? zero : one;
@@ -612,6 +642,14 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
             wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sv[a], npw, sx, hs + a * nb, m, sm, beta_p, t6_, npw, sx,
                       nks);
         }
+      }
+      if (reuse_conjugate) {
+        C *new_x = t1_, *new_hx = t2_;
+        const C *step = t3_, *hstep = t4_;
+        parallel_for(dev_, nks * sx, [=] __device__(i64 i) {
+          new_x[i] = new_x[i] + step[i];
+          new_hx[i] = new_hx[i] + hstep[i];
+        });
       }
       parallel_for(dev_, nvec, [=] __device__(i64 vv) { eps[vv] = d_w[(vv / nb) * m + vv % nb]; });
     }

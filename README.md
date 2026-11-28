@@ -138,6 +138,18 @@ atoms.calc = LoupDFT(pseudopotentials={"Si": "Si_ONCV_PBE-1.1.upf"}, ecut=400.0,
 print(atoms.get_potential_energy(), atoms.get_stress())
 ```
 
+## Si216 on a single GPU
+
+For mixed-precision calculations at Γ, set `LDFT_SI216_ALGEBRA=3` and
+`LDFT_SI216_DIRECT_GRAM=1` to reuse the conjugate search step, orthogonalize in the projected
+space when it is well conditioned, and normalize the updated orbitals from one FP64 Gram matrix.
+The conjugate-step reuse applies to spin-unpolarized, norm-conserving calculations.
+
+Set `LDFT_FFT108_COOP=2` for cooperative local transforms along an FFT axis of length 108 in x.
+On a 108³ grid, mode `3` also uses a shared-memory FP32 transform of each occupied y–z plane
+when the device supports it. Unset these variables for a baseline comparison. The corresponding
+operator test is `tests/test_gamma_real.py::test_the_cooperative_fft_on_the_108_cubed_grid`.
+
 ## Layout
 
 | Layer | Folder | Holds |
