@@ -70,7 +70,7 @@ struct ScfResult {
   double magnetization = 0.0, abs_magnetization = 0.0;
   i64 h_applications = 0;
   int fp32_iterations = 0;     // SCF iterations done with single-precision wavefunctions
-  double top_occupation = 0.0; // largest filling (0 .. 1) of the highest band over the k-points and spins
+  double top_occupation = 0.0; // largest |filling| (0 .. 1) of the highest band over the k-points and spins
   std::vector<double> eigenvalues, occupations;  // [nks][nband]
   std::vector<double> energy_history;
 };

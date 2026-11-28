@@ -35,6 +35,12 @@ class Symmetry {
   // grid would make "with symmetry" differ from "without" by the grid's egg-box error.
   Symmetry grid_compatible(const std::array<int, 3>& dims) const;
 
+  // The operations that map the Monkhorst-Pack mesh k = (i + shift/2) / n onto itself (with k -> -k if
+  // time_reversal). A sum over a mesh has only this symmetry: averaging its density, forces or stress over
+  // operations outside the subgroup changes the result (review of 28 Nov 2026: 4e-5 Ha/atom and
+  // 2.5e-4 Ha/Bohr^3 on Si2 with a 4x1x1 mesh).
+  Symmetry mesh_compatible(const std::array<int, 3>& n, const std::array<int, 3>& shift, bool time_reversal) const;
+
   int nops() const { return static_cast<int>(ops_.size()); }
   const SymOp& op(int s) const { return ops_[s]; }
   // image(s, a): the atom that operation s sends atom a to

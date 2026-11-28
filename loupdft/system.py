@@ -10,6 +10,22 @@ import numpy as np
 from ._lib import check, lib, ptr
 
 
+# Parameters that shape what the engine builds: they are accepted at construction only (the engine refuses
+# them afterwards). "smearing" may change later, but the default number of bands allows for it only when
+# it is known at construction.
+BUILD_KEYS = ("ecut", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin", "chefsi_degree",
+              "symmetry_all_translations", "gemm_emulation", "gemm_mantissa_bits", "xc", "eigensolver", "precision",
+              "profile", "smearing")
+BUILD_PREFIXES = ("hubbard_u:", "hubbard_shell:")
+
+
+def split_params(params: dict):
+    """(parameters for the System constructor, parameters for scf()) of a mixed dictionary."""
+    build = {k: v for k, v in params.items() if k in BUILD_KEYS or k.startswith(BUILD_PREFIXES)}
+    run = {k: v for k, v in params.items() if k not in build}
+    return build, run
+
+
 class System:
     """Builds and commits an ``ldft_system``.
 

@@ -10,7 +10,26 @@
 
 namespace ldft {
 
+namespace {
+// Parameters that shape what commit() builds. Setting one afterwards would silently have no effect (the
+// ASE calculator did exactly that with the Hubbard parameters: review of 28 Nov 2026), so it is refused.
+bool build_time_key(const std::string& key) {
+  static const char* const names[] = {"ecut", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin",
+                                      "chefsi_degree", "symmetry_all_translations", "gemm_emulation",
+                                      "gemm_mantissa_bits", "xc", "eigensolver", "precision"};
+  for (const char* n : names)
+    if (key == n) return true;
+  return key.rfind("hubbard_u:", 0) == 0 || key.rfind("hubbard_shell:", 0) == 0;
+}
+}  // namespace
+
+void System::check_settable(const std::string& key) const {
+  LDFT_REQUIRE(!committed() || !build_time_key(key),
+               "parameter '" << key << "' is fixed when the system is built: pass it at construction");
+}
+
 void System::set_d(const std::string& key, double v) {
+  check_settable(key);
   if (key == "ecut") params.ecut = v;
   else if (key == "arena_mb") params.arena_mb = v;
   else if (key == "smearing_width") params.scf.width = v;
@@ -39,6 +58,7 @@ void System::set_d(const std::string& key, double v) {
 }
 
 void System::set_i(const std::string& key, int v) {
+  check_settable(key);
   if (key == "fft1") params.fft[0] = v;
   else if (key == "fft2") params.fft[1] = v;
   else if (key == "fft3") params.fft[2] = v;
@@ -64,6 +84,7 @@ void System::set_i(const std::string& key, int v) {
 }
 
 void System::set_s(const std::string& key, const std::string& v) {
+  check_settable(key);
   if (key == "xc") params.xc = v;
   else if (key == "smearing") params.smearing = v;
   else if (key == "eigensolver") params.eigensolver = v;
@@ -134,6 +155,8 @@ void System::commit() {
     symmetry = symmetry.grid_compatible(dims);
   }
   if (have_kmesh) {
+    // only the operations that keep the mesh: the same group reduces it and completes its sums
+    if (use_symmetry) symmetry = symmetry.mesh_compatible(kmesh, kshift, true);
     const KMesh mesh = monkhorst_pack(kmesh, kshift, use_symmetry ? &symmetry : nullptr, use_symmetry);
     kfrac = mesh.k;
     kweight = mesh.w;

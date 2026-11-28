@@ -40,6 +40,38 @@ def special(xyz: np.ndarray, x: np.ndarray):
     return ylm, dylm, jl
 
 
+def special6(xyz: np.ndarray, x: np.ndarray):
+    """Device real spherical harmonics (n, 49) for l <= 6 and spherical Bessel functions (n, 7)."""
+    xyz = np.ascontiguousarray(xyz, dtype=np.float64).reshape(-1, 3)
+    x = np.ascontiguousarray(x, dtype=np.float64)
+    n = len(x)
+    assert len(xyz) == n
+    ylm = np.empty((n, 49))
+    jl = np.empty((n, 7))
+    check(lib().ldft_test_special6(ctypes.c_int64(n), ptr(xyz), ptr(x), ptr(ylm), ptr(jl)))
+    return ylm, jl
+
+
+def gaunt(lmax: int) -> np.ndarray:
+    """Gaunt coefficients of the real harmonics: [(2 lmax + 1)^2, (lmax + 1)^2, (lmax + 1)^2]."""
+    out = np.empty(((2 * lmax + 1) ** 2, (lmax + 1) ** 2, (lmax + 1) ** 2))
+    check(lib().ldft_test_gaunt(int(lmax), ptr(out)))
+    return out
+
+
+def occupations(eps, kweight, nelec: float, smearing: str, width: float, nspin: int = 1):
+    """The engine's occupations and Fermi level: eps[nspin * nk, nband] -> (occ, fermi)."""
+    eps = np.ascontiguousarray(eps, dtype=np.float64)
+    kweight = np.ascontiguousarray(kweight, dtype=np.float64)
+    nk, nband = len(kweight), eps.shape[-1]
+    assert eps.size == nspin * nk * nband
+    occ = np.empty_like(eps)
+    fermi = ctypes.c_double()
+    check(lib().ldft_test_occupations(nk, nband, nspin, ptr(eps), ptr(kweight), ctypes.c_double(nelec),
+                                      smearing.encode(), ctypes.c_double(width), ptr(occ), ctypes.byref(fermi)))
+    return occ, fermi.value
+
+
 def table_eval(system, species: int, kind: str, q: np.ndarray, ibeta: int = 0):
     """Device interpolation of a radial table of `system` at q; returns (values, d/dq)."""
     q = np.ascontiguousarray(q, dtype=np.float64)

@@ -79,6 +79,8 @@ class System {
   std::vector<std::string> hubbard_shell;
   SystemParams params;
 
+  // Fails for a parameter that only takes effect in commit() once the system is committed.
+  void check_settable(const std::string& key) const;
   void set_d(const std::string& key, double v);
   void set_i(const std::string& key, int v);
   void set_s(const std::string& key, const std::string& v);

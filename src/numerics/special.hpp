@@ -1,4 +1,6 @@
-// Layer 1 (numerics): spherical Bessel functions and real spherical harmonics up to l = 3 (host and device).
+// Layer 1 (numerics): spherical Bessel functions and real spherical harmonics (host and device).
+// Projectors go up to l = 3 (closed forms, with gradients); augmentation charges need the harmonics and
+// Bessel functions of the products, up to l = 6.
 #pragma once
 #include <cmath>
 
@@ -7,9 +9,10 @@
 namespace ldft {
 
 inline constexpr int kLMax = 3;
+inline constexpr int kLMaxAug = 6;
 
-// Spherical Bessel function j_l(x), 0 <= l <= 3, x >= 0. Power series below l + 1, closed form above:
-// both keep the relative error near machine precision (the closed forms cancel at small x).
+// Spherical Bessel function j_l(x), 0 <= l <= 6, x >= 0. Power series below l + 1, closed form above
+// (upward recurrence for l > 3, stable there): both keep the relative error near machine precision.
 LDFT_HD inline double sph_bessel(int l, double x) {
   if (x < l + 1.0) {
     // j_l(x) = x^l / (2l+1)!! * sum_k (-x^2/2)^k / (k! (2l+3)(2l+5)...(2l+2k+1))
@@ -29,8 +32,18 @@ LDFT_HD inline double sph_bessel(int l, double x) {
     case 0: return s * xi;
     case 1: return (s * xi - c) * xi;
     case 2: return ((3.0 * xi * xi - 1.0) * s - 3.0 * xi * c) * xi;
-    default: return ((15.0 * xi * xi - 6.0) * xi * s - (15.0 * xi * xi - 1.0) * c) * xi;
+    case 3: return ((15.0 * xi * xi - 6.0) * xi * s - (15.0 * xi * xi - 1.0) * c) * xi;
+    default: break;
   }
+  // j_{n+1} = (2n + 1) / x j_n - j_{n-1}, upwards from the closed forms of l = 2 and 3 (x >= l + 1 here)
+  double jm = ((3.0 * xi * xi - 1.0) * s - 3.0 * xi * c) * xi;
+  double jn = ((15.0 * xi * xi - 6.0) * xi * s - (15.0 * xi * xi - 1.0) * c) * xi;
+  for (int n = 3; n < l; ++n) {
+    const double jp = (2.0 * n + 1.0) * xi * jn - jm;
+    jm = jn;
+    jn = jp;
+  }
+  return jn;
 }
 
 // Number of (l, m) functions up to lmax and the index of (l, m), m = -l..l.
@@ -61,6 +74,51 @@ LDFT_HD inline void solid_harmonics(int lmax, double x, double y, double z, doub
   out[13] = 0.4570457994644658 * x * (5.0 * z * z - r2);
   out[14] = 1.445305721320277 * z * (x * x - y * y);
   out[15] = 0.5900435899266435 * x * (x * x - 3.0 * y * y);
+}
+
+// Real spherical harmonics Y_lm of the direction of (x, y, z) for l <= lmax <= 6, ordered by lm_index, in
+// the convention of solid_harmonics (m > 0: cos(m phi), m < 0: sin(|m| phi), no Condon-Shortley sign).
+// The zero vector is treated as the z direction. out has lm_count(lmax) entries.
+LDFT_HD inline void real_ylm(int lmax, double x, double y, double z, double* out) {
+  const double r = std::sqrt(x * x + y * y + z * z);
+  double ct = 1.0, st = 0.0, cp = 1.0, sp = 0.0;
+  if (r > 0.0) {
+    const double rho = std::sqrt(x * x + y * y);
+    ct = z / r;
+    st = rho / r;
+    if (rho > 0.0) {
+      cp = x / rho;
+      sp = y / rho;
+    }
+  }
+  double cm = 1.0, sm = 0.0;  // cos(m phi), sin(m phi)
+  double pmm = 1.0;           // P_m^m = (2m - 1)!! sin^m(theta)
+  for (int m = 0; m <= lmax; ++m) {
+    if (m > 0) {
+      const double c2 = cm * cp - sm * sp, s2 = sm * cp + cm * sp;
+      cm = c2;
+      sm = s2;
+      pmm *= (2.0 * m - 1.0) * st;
+    }
+    double p2 = 0.0, p1 = 0.0;
+    for (int l = m; l <= lmax; ++l) {
+      double plm;
+      if (l == m) plm = pmm;
+      else if (l == m + 1) plm = ct * (2.0 * m + 1.0) * pmm;
+      else plm = ((2.0 * l - 1.0) * ct * p1 - (l + m - 1.0) * p2) / (l - m);
+      p2 = p1;
+      p1 = plm;
+      double ratio = 1.0;  // (l - m)! / (l + m)!
+      for (int i = l - m + 1; i <= l + m; ++i) ratio /= i;
+      const double n = std::sqrt((2.0 * l + 1.0) / (4.0 * 3.14159265358979323846) * ratio);
+      if (m == 0) {
+        out[lm_index(l, 0)] = n * plm;
+      } else {
+        out[lm_index(l, m)] = 1.4142135623730951 * n * plm * cm;
+        out[lm_index(l, -m)] = 1.4142135623730951 * n * plm * sm;
+      }
+    }
+  }
 }
 
 // Gradients of the solid harmonics: grad[3 * lm + a] = d R_lm / d q_a.

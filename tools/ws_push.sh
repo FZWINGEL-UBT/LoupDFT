@@ -13,5 +13,6 @@ mkdir -p .scratch
 git archive --format=tar.gz -o .scratch/loupdft-$SHA.tar.gz HEAD
 $S/ssh.exe -o BatchMode=yes "$HOST" "mkdir -p $R/stage"
 $S/scp.exe -q -o BatchMode=yes .scratch/loupdft-$SHA.tar.gz tools/ws_setup.sh "$HOST":$R/stage/
-$S/ssh.exe -o BatchMode=yes "$HOST" "cd $R && bash stage/ws_setup.sh $R/$SHA-$ARCH stage/loupdft-$SHA.tar.gz $ARCH 2>&1 | tail -2 && ln -sfn $R/pseudo $R/$SHA-$ARCH/pseudo"
+# the build's exit status decides (its last lines are shown either way)
+$S/ssh.exe -o BatchMode=yes "$HOST" "cd $R && bash stage/ws_setup.sh $R/$SHA-$ARCH stage/loupdft-$SHA.tar.gz $ARCH > stage/setup-$SHA.log 2>&1; rc=\$?; tail -2 stage/setup-$SHA.log; [ \$rc -eq 0 ] && ln -sfn $R/pseudo $R/$SHA-$ARCH/pseudo; exit \$rc"
 echo "RUN=$R/$SHA-$ARCH"

@@ -84,23 +84,61 @@ Occupations compute_occupations(const std::vector<double>& eps, const std::vecto
     o.fermi = nocc < nband ? 0.5 * (top + bottom) : top;
   } else {
     LDFT_REQUIRE(width > 0.0, "smearing width must be positive");
-    auto count = [&](double mu) {
+    auto count_with = [&](Smearing sm, double mu) {
       double n = 0.0;
       for (int ks = 0; ks < nks; ++ks)
-        for (int b = 0; b < nband; ++b) n += kweight[ks % nk] * g * theta(smearing, (mu - eps[ks * nband + b]) / width);
+        for (int b = 0; b < nband; ++b) n += kweight[ks % nk] * g * theta(sm, (mu - eps[ks * nband + b]) / width);
       return n;
     };
-    double lo = *std::min_element(eps.begin(), eps.end()) - 10.0 * width;
-    double hi = *std::max_element(eps.begin(), eps.end()) + 10.0 * width;
-    LDFT_REQUIRE(count(lo) <= nelec && count(hi) >= nelec, "Fermi level not bracketed: add bands");
-    // bisection on the bracket: safe for the non-monotonic Methfessel-Paxton and cold smearings
-    for (int it = 0; it < 200; ++it) {
-      const double mid = 0.5 * (lo + hi);
-      if (count(mid) < nelec) lo = mid;
-      else hi = mid;
-      if (hi - lo < 1e-15 * std::max(1.0, std::fabs(mid))) break;
+    auto bisect = [&](Smearing sm, double lo, double hi) {
+      for (int it = 0; it < 200; ++it) {
+        const double mid = 0.5 * (lo + hi);
+        if (count_with(sm, mid) < nelec) lo = mid;
+        else hi = mid;
+        if (hi - lo < 1e-15 * std::max(1.0, std::fabs(mid))) break;
+      }
+      return 0.5 * (lo + hi);
+    };
+    const double emin = *std::min_element(eps.begin(), eps.end()) - 10.0 * width;
+    const double emax = *std::max_element(eps.begin(), eps.end()) + 10.0 * width;
+    // A monotone smearing has one Fermi level. The electron count of the Methfessel-Paxton and cold
+    // smearings is not monotone in mu and can have several roots; a bisection over the whole spectrum then
+    // lands on one that depends on where empty levels happen to lie (review of 28 Nov 2026; dos Santos and
+    // Marzari 2023). Take the root nearest to the Gaussian Fermi level of the same width instead.
+    const bool monotone = smearing == Smearing::Gaussian || smearing == Smearing::FermiDirac;
+    const Smearing first = monotone ? smearing : Smearing::Gaussian;
+    LDFT_REQUIRE(count_with(first, emin) <= nelec && count_with(first, emax) >= nelec,
+                 "Fermi level not bracketed: add bands");
+    double mu = bisect(first, emin, emax);
+    if (!monotone) {
+      const double f0 = count_with(smearing, mu) - nelec;
+      if (f0 != 0.0) {
+        // step outwards from the Gaussian level until the count crosses the electron number
+        const double step = 0.125 * width;
+        bool found = false;
+        for (int i = 1; i <= 4000 && !found; ++i)
+          for (int side = 0; side < 2 && !found; ++side) {
+            const double x = mu + (side == 0 ? -1.0 : 1.0) * i * step;
+            const double fx = count_with(smearing, x) - nelec;
+            if ((fx > 0.0) != (f0 > 0.0) || fx == 0.0) {
+              // the crossing lies in the last step on this side
+              const double inner = x - (side == 0 ? -1.0 : 1.0) * step;
+              const double lo = fx < 0.0 ? x : inner, hi = fx < 0.0 ? inner : x;
+              double a = lo, b = hi;
+              for (int it = 0; it < 200; ++it) {
+                const double mid = 0.5 * (a + b);
+                if (count_with(smearing, mid) < nelec) a = mid;
+                else b = mid;
+                if (std::fabs(b - a) < 1e-15 * std::max(1.0, std::fabs(mid))) break;
+              }
+              mu = 0.5 * (a + b);
+              found = true;
+            }
+          }
+        LDFT_REQUIRE(found, "Fermi level not found near the Gaussian estimate: add bands");
+      }
     }
-    o.fermi = 0.5 * (lo + hi);
+    o.fermi = mu;
     for (int ks = 0; ks < nks; ++ks)
       for (int b = 0; b < nband; ++b) {
         const double x = (o.fermi - eps[ks * nband + b]) / width;

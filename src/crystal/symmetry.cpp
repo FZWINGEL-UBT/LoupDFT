@@ -219,6 +219,42 @@ void Symmetry::symmetrize_tensor(const Lattice& lat, Mat3& m) const {
     for (int j = 0; j < 3; ++j) m.m[i][j] = out.m[i][j] / nops();
 }
 
+Symmetry Symmetry::mesh_compatible(const std::array<int, 3>& n, const std::array<int, 3>& shift,
+                                   bool time_reversal) const {
+  const int total = n[0] * n[1] * n[2];
+  auto on_mesh = [&](const double k[3]) {
+    for (int a = 0; a < 3; ++a) {
+      const double x = k[a] * n[a] - 0.5 * shift[a];
+      if (std::fabs(x - std::round(x)) > 1e-6) return false;
+    }
+    return true;
+  };
+  Symmetry out;
+  out.ops_.clear();
+  out.map_.clear();
+  for (std::size_t s = 0; s < ops_.size(); ++s) {
+    const auto r = recip(static_cast<int>(s));
+    bool ok = true;
+    for (int idx = 0; idx < total && ok; ++idx) {
+      const int i[3] = {idx / (n[1] * n[2]), (idx / n[2]) % n[1], idx % n[2]};
+      double k[3], kr[3], km[3];
+      for (int a = 0; a < 3; ++a) k[a] = (i[a] + 0.5 * shift[a]) / n[a];
+      for (int a = 0; a < 3; ++a) {
+        kr[a] = r[a][0] * k[0] + r[a][1] * k[1] + r[a][2] * k[2];
+        km[a] = -kr[a];
+      }
+      // the image, or with time reversal its negative, must be a mesh point
+      ok = on_mesh(kr) || (time_reversal && on_mesh(km));
+    }
+    if (ok) {
+      out.ops_.push_back(ops_[s]);
+      if (s < map_.size()) out.map_.push_back(map_[s]);
+    }
+  }
+  LDFT_REQUIRE(!out.ops_.empty(), "no symmetry operation keeps the k-mesh (the identity is missing)");
+  return out;
+}
+
 KMesh monkhorst_pack(const std::array<int, 3>& n, const std::array<int, 3>& shift, const Symmetry* sym,
                      bool time_reversal) {
   LDFT_REQUIRE(n[0] > 0 && n[1] > 0 && n[2] > 0, "k-mesh divisions must be positive");

@@ -95,6 +95,16 @@ int ldft_test_reduce_dot(int64_t n, const double* x, const double* y, double* re
  * gradients dylm[n][16][3]; x[n] -> spherical Bessel functions jl[n][4] (l = 0..3). */
 int ldft_test_special(int64_t n, const double* xyz, const double* x, double* ylm, double* dylm, double* jl);
 
+/* The same for the augmentation charges' range: real spherical harmonics ylm[n][49] (l <= 6) of the
+ * directions xyz[n][3] and spherical Bessel functions jl[n][7] (l = 0..6) of x[n]. */
+int ldft_test_special6(int64_t n, const double* xyz, const double* x, double* ylm, double* jl);
+/* Occupations occ[nspin * nk][nband] and Fermi level of eigenvalues eps (same layout) with k-weights
+ * kweight[nk]; smearing by name, width in the units of eps (host). */
+int ldft_test_occupations(int nk, int nband, int nspin, const double* eps, const double* kweight, double nelec,
+                          const char* smearing, double width, double* occ, double* fermi);
+/* Gaunt coefficients of the real harmonics, out[(2 lmax + 1)^2][(lmax + 1)^2][(lmax + 1)^2] (host). */
+int ldft_test_gaunt(int lmax, double* out);
+
 /* Device interpolation of a species' radial table at q[n]. kind: vloc_sr, rho_core, rho_atom, beta. */
 int ldft_test_table_eval(const ldft_system* s, int species, const char* kind, int ibeta, int64_t n, const double* q,
                          double* val, double* deriv);

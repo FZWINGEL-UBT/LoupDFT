@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from loupdft.system import System  # noqa: E402
+from loupdft.system import System, split_params  # noqa: E402
 
 PSEUDO = Path(os.environ.get("LOUPDFT_PSEUDO_DIR", Path.home() / "loupdft_pseudo"))
 
@@ -117,7 +117,9 @@ def main():
                 val = float(v)
             except ValueError:
                 val = v
-        (sysk if k in ("fft_batch", "arena_mb", "chefsi_degree", "gemm_emulation", "gemm_mantissa_bits", "precision") else scf)[k] = val
+        scf[k] = val
+    # parameters that shape the system go to its constructor (among them the smearing: it sets the bands)
+    sysk, scf = split_params(scf)
     if args.nbands:
         sysk["nbands"] = args.nbands
 

@@ -187,7 +187,8 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       }
     nconv = top;
     res.top_occupation = 0.0;
-    for (int ks = 0; ks < nks; ++ks) res.top_occupation = std::max(res.top_occupation, occ.occ[ks * nb + nb - 1] / g);
+    for (int ks = 0; ks < nks; ++ks)  // Methfessel-Paxton tails are negative: the size counts
+      res.top_occupation = std::max(res.top_occupation, std::fabs(occ.occ[ks * nb + nb - 1]) / g);
     dev_.upload(d_weight_, weights.data(), weights.size() * sizeof(double));
     if (single) density_.build(solver32_->psi(), d_weight_, nb, rho_out, tau_out);
     else density_.build(davidson_.psi(), d_weight_, nb, rho_out, tau_out);

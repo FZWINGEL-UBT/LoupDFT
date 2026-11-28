@@ -144,8 +144,22 @@ def run(nproc: int = 4, timeout: int = 1800, **kw) -> dict:
     text = write_input(**kw)
     key = hashlib.sha256((text + "".join(Path(p).name for p in species)).encode()).hexdigest()[:24]
     cache_file = CACHE / f"{key}.json"
+    # The key holds the input text and the pseudopotentials' file names; the entry also records their
+    # contents' hashes, so that another file under an old name cannot be served an old reference. Entries
+    # made before the hashes were recorded are stamped at their first use.
+    upf_hashes = {Path(p).name: hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in species}
     if cache_file.exists():
         res = json.loads(cache_file.read_text())
+        stored = res.get("upf_sha256")
+        if stored is None:
+            res["upf_sha256"] = upf_hashes
+            try:
+                cache_file.write_text(json.dumps(res))
+            except OSError:
+                pass
+        elif stored != upf_hashes:
+            raise RuntimeError(f"cached Quantum ESPRESSO result {key} was made with other pseudopotential files "
+                               f"than {sorted(upf_hashes)}: remove {cache_file} to recompute it")
         for k in ("forces", "stress"):
             if res.get(k) is not None:
                 res[k] = np.array(res[k])
@@ -166,6 +180,7 @@ def run(nproc: int = 4, timeout: int = 1800, **kw) -> dict:
         raise RuntimeError(f"pw.x failed in {work}:\n{out.stdout[-2000:]}\n{out.stderr[-2000:]}")
     res = parse_output(out.stdout)
     ser = {k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in res.items()}
+    ser["upf_sha256"] = upf_hashes
     cache_file.write_text(json.dumps(ser))
     shutil.rmtree(work / "out", ignore_errors=True)
     return res

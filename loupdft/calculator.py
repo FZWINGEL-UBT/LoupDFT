@@ -14,7 +14,7 @@ import numpy as np
 from ase.calculators.calculator import Calculator, all_changes
 from ase.units import Bohr, Hartree
 
-from .system import System
+from .system import System, split_params
 
 
 class LoupDFT(Calculator):
@@ -69,6 +69,10 @@ class LoupDFT(Calculator):
         elif spinpol:
             raise ValueError("spin-polarised calculations need a smearing")
 
+        # what shapes the system (Hubbard shells, precision, the smearing that sets the number of bands)
+        # must be there when it is built: passed to scf() it would be refused, and once was silently ignored
+        build, scf = split_params(scf)
+        params.update(build)
         with System(cell=np.asarray(atoms.cell) / Bohr, species=species, atom_species=atom_species,
                     frac=atoms.get_scaled_positions(wrap=False), ecut=float(p.ecut) / Hartree,
                     kmesh=tuple(int(k) for k in p.kpts), kshift=tuple(int(k) for k in p.kshift),
