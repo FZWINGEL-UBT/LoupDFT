@@ -111,6 +111,107 @@ def h_pbe(rho, z, sigma, ec_unif):
 
 
 # ----------------------------------------------------------------------------------------------
+# r2SCAN (Furness, Kaplan, Ning, Perdew, Sun, J. Phys. Chem. Lett. 11, 8208 (2020)), as in Libxc's
+# mgga_x_r2scan and mgga_c_r2scan. The iso-orbital indicator
+#   alpha_bar = (tau - tau_W) / (tau_unif d_s(zeta) + eta tau_W)
+# enters through a switching function made of three pieces (alpha_bar < 0, 0 <= alpha_bar <= 2.5,
+# alpha_bar > 2.5); each piece is generated as its own kernel and chosen at run time.
+# ----------------------------------------------------------------------------------------------
+
+R2_ETA = F("0.001")
+R2_DP2 = F("0.361")
+R2_BRANCHES = ("neg", "mid", "pos")
+R2X = dict(c1=F("0.667"), c2=F("0.8"), d=F("1.24"), k0=F("0.174"), k1=F("0.065"), a1=F("4.9479"),
+           poly=[F("1"), F("-0.667"), F("-0.4445555"), F("-0.663086601049"), F("1.451297044490"),
+                 F("-0.887998041597"), F("0.234528941479"), F("-0.023185843322")])
+R2C = dict(c1=F("0.64"), c2=F("1.5"), d=F("0.7"),
+           poly=[F("1"), F("-0.64"), F("-0.4352"), F("-1.535685604549"), F("3.061560252175"),
+                 F("-1.915710236206"), F("0.516884468372"), F("-0.051848879792")])
+SCAN_B1C, SCAN_B2C, SCAN_B3C = F("0.0285764"), F("0.0889"), F("0.125541")
+SCAN_CHI_INF = F("0.12802585262625815")
+SCAN_G = F("2.363")
+
+
+def tau_unif(rho):
+    return R(3, 10) * (3 * pi ** 2) ** R(2, 3) * rho ** R(5, 3)
+
+
+def r2_switch(a, par, branch):
+    """The switching function f(alpha_bar) on one of its three pieces."""
+    if branch == "neg":
+        return sp.exp(-par["c1"] * a / (1 - a))
+    if branch == "mid":
+        return sum(c * a ** i for i, c in enumerate(par["poly"]))
+    return -par["d"] * sp.exp(par["c2"] / (1 - a))
+
+
+def r2_dpoly(par):
+    """Slope sum of the polynomial piece at alpha_bar = 1 (Delta f_2 of the paper)."""
+    return sum(i * c for i, c in enumerate(par["poly"]))
+
+
+def ex_r2scan(rho, sigma, tau, branch):
+    """r2SCAN exchange energy density per volume, unpolarised form."""
+    p = sigma / (4 * kf(rho) ** 2 * rho ** 2)
+    tw = sigma / (8 * rho)
+    alpha = (tau - tw) / (tau_unif(rho) + R2_ETA * tw)
+    h0 = 1 + R2X["k0"]
+    c2 = -r2_dpoly(R2X) * (1 - h0)
+    ceta = R(20, 27) + R2_ETA * R(5, 3)
+    x = (ceta * c2 * sp.exp(-p ** 2 / R2_DP2 ** 4) + R(10, 81)) * p
+    h1 = 1 + R2X["k1"] - R2X["k1"] / (1 + x / R2X["k1"])
+    gx = 1 - sp.exp(-R2X["a1"] / p ** R(1, 4))
+    return ex_lda(rho) * (h1 + r2_switch(alpha, R2X, branch) * (h0 - h1)) * gx
+
+
+def scan_eclda0(rs):
+    return -SCAN_B1C / (1 + SCAN_B2C * sp.sqrt(rs) + SCAN_B3C * rs)
+
+
+def scan_gc(z):
+    dx = ((1 + z) ** R(4, 3) + (1 - z) ** R(4, 3)) / 2
+    return (1 - SCAN_G * (dx - 1)) * (1 - z ** 12)
+
+
+def ec_r2scan(ra, rb, sigma, tau, branch):
+    """r2SCAN correlation energy density per volume.
+
+    Constants as in Libxc 7, found by comparing energies (28 Nov 2026): the modified Perdew-Wang 1992
+    parametrisation, gamma = (1 - ln 2) / pi^2 and PBE's beta(0) = 0.06672455060314922. With the paper's
+    rounded 0.066725 the energy differs from Libxc's by up to 3e-6 relative; with these it agrees to 1e-14.
+    """
+    rt = ra + rb
+    z = (ra - rb) / rt
+    rs = rs_of(rt)
+    phi = phi_of(z)
+    ds = ((1 + z) ** R(5, 3) + (1 - z) ** R(5, 3)) / 2
+    p = sigma / (4 * kf(rt) ** 2 * rt ** 2)
+    tw = sigma / (8 * rt)
+    alpha = (tau - tw) / (tau_unif(rt) * ds + R2_ETA * tw)
+    # single-orbital limit
+    w0 = sp.exp(-scan_eclda0(rs) / SCAN_B1C) - 1
+    ginf = (1 + 4 * SCAN_CHI_INF * p) ** R(-1, 4)
+    e0 = (scan_eclda0(rs) + SCAN_B1C * sp.log(1 + w0 * (1 - ginf))) * scan_gc(z)
+    # slowly varying limit
+    ec1 = ec_pw(rs, z, PW_MOD)
+    w1 = sp.exp(-ec1 / (GAMMA_PBE * phi ** 3)) - 1
+    beta = BETA_PBE * (1 + F("0.1") * rs) / (1 + F("0.1778") * rs)
+    a = beta / (GAMMA_PBE * w1)
+    t2 = sigma / (4 * phi ** 2 * (4 * kf(rt) / pi) * rt ** 2)
+    # the correction that restores the second-order gradient expansion
+    rs_, z_ = sp.symbols("rs_ z_", real=True)
+    lsda0 = scan_eclda0(rs_) * scan_gc(z_)
+    lsda1 = ec_pw(rs_, z_, PW_MOD)
+    back = {rs_: rs, z_: z}
+    d_rs = (sp.diff(lsda0, rs_) - sp.diff(lsda1, rs_)).subs(back)
+    dy = (r2_dpoly(R2C) / (27 * GAMMA_PBE * ds * phi ** 3 * w1)
+          * (20 * rs * d_rs - 45 * R2_ETA * (lsda0 - lsda1).subs(back)) * p * sp.exp(-p ** 2 / R2_DP2 ** 4))
+    g = (1 + 4 * (a * t2 - dy)) ** R(-1, 4)
+    e1 = ec1 + GAMMA_PBE * phi ** 3 * sp.log(1 + w1 * (1 - g))
+    return rt * (e1 + r2_switch(alpha, R2C, branch) * (e0 - e1))
+
+
+# ----------------------------------------------------------------------------------------------
 # code emission
 # ----------------------------------------------------------------------------------------------
 
@@ -179,6 +280,14 @@ def main():
         ecu = ec_pw(rs, z, par)
         parts.append(emit(f"xcg_gga_c_{tag}", [ra, rb, sigma], rt * (ecu + h_pbe(rt, z, sigma, ecu)),
                           f"PBE correlation ({tag}): e(rho_up, rho_dn, sigma = |grad rho_total|^2) per volume"))
+
+    tau = sp.symbols("tau", positive=True)
+    for br in R2_BRANCHES:
+        parts.append(emit(f"xcg_mgga_x_r2scan_{br}", [rho, sigma, tau], ex_r2scan(rho, sigma, tau, br),
+                          f"r2SCAN exchange, unpolarised form, switching piece '{br}': e(rho, sigma, tau) per volume"))
+    for br in R2_BRANCHES:
+        parts.append(emit(f"xcg_mgga_c_r2scan_{br}", [ra, rb, sigma, tau], ec_r2scan(ra, rb, sigma, tau, br),
+                          f"r2SCAN correlation, switching piece '{br}': e(rho_up, rho_dn, sigma, tau) per volume"))
 
     header = """// Generated by tools/xcgen/gen_xc.py -- do not edit. Layer 3 (operators).
 // Straight-line exchange-correlation kernels: energy density per volume and first derivatives.

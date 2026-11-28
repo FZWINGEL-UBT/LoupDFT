@@ -10,7 +10,9 @@ from __future__ import annotations
 import numpy as np
 
 PI = np.pi
-FUNCTIONALS = {"lda_pz": 0, "lda_pw": 1, "pbe": 2, "lda_pw_qe": 3, "pbe_qe": 4}
+FUNCTIONALS = {"lda_pz": 0, "lda_pw": 1, "pbe": 2, "lda_pw_qe": 3, "pbe_qe": 4, "r2scan": 5}
+MGGA = ("r2scan",)
+LIBXC_NAMES = {"r2scan": "MGGA_X_R2SCAN,MGGA_C_R2SCAN"}
 
 _PW0 = (0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)
 _PW1 = (0.01554535, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517)

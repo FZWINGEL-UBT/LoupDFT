@@ -108,6 +108,10 @@ int ldft_test_ewald(const double* cell, int natoms, const double* frac, const do
  * in[n][5] = (rho_up, rho_dn, sigma_upup, sigma_updn, sigma_dndn);
  * out[n][6] = (e per volume, d/d rho_up, d/d rho_dn, d/d sigma_upup, d/d sigma_updn, d/d sigma_dndn). */
 int ldft_test_xc_points(int functional, int64_t n, const double* in, double* out);
+/* The same with kinetic energy densities (meta-GGAs; functional 5: r2scan).
+ * in[n][7] = (rho_up, rho_dn, sigma_upup, sigma_updn, sigma_dndn, tau_up, tau_dn);
+ * out[n][8] = the six values above, then d/d tau_up, d/d tau_dn. */
+int ldft_test_xc_points_tau(int functional, int64_t n, const double* in, double* out);
 
 #ifdef __cplusplus
 }
