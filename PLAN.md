@@ -450,3 +450,55 @@ Found by these runs and fixed: `tools/bench_path.py si2_k8` (512 k-points withou
 device workspace per matrix of a batch whatever the matrix size (1123 kB at n = 8, 1339 kB at n = 24), so
 512 k-points needed 685 MiB of scratch the estimate did not count. Batches are solved in chunks of 64 and
 the estimate counts that workspace (tests/test_review_findings.py).
+
+## 10. Next stage (written 28 Nov 2026, evening)
+
+### Ultrasoft, then PAW
+
+Oracle: the local Quantum ESPRESSO. An ultrasoft file without PAW terms is on the PC
+(`Au.pz-rrkjus_aewfc.UPF`, LDA PZ, shipped with QE): fcc Au with smearing is the first target, because the
+overlap operator, the augmentation charges and the screened D_ij can be gated there without the on-site
+terms. Then the JTH PAW data sets in UPF form (`~/loupdft_tables/jth11_paw_pbe_standard_upf`, 86 elements;
+Si: 4 projectors, l_max_aug = 2, BESSEL shape, 2342-point logarithmic mesh), which QE reads as PAW.
+
+1. Reader (`src/crystal/species.cpp`, mirrored in `loupdft/pyref/upf.py`): `PP_AUGMENTATION` (`PP_Q`,
+   `PP_MULTIPOLES`, `PP_QIJL.i.j.l` with `q_with_l`, or `PP_QIJ` with `PP_QFCOEF` for the Au file),
+   `PP_FULL_WFC`, `PP_PAW` (`PP_OCCUPATIONS`, `PP_AE_NLCC`, `PP_AE_VLOC`). The reader refuses these files
+   today.
+2. A density cutoff of its own: the density sphere and the FFT grid follow `ecut_rho >= 4 ecut` (ultrasoft
+   charges need 8 to 12 times the wavefunction cutoff). First version: one dense grid for everything.
+3. Q_ij(G) = sum_LM (-i)^L Y_LM(G) G(l_i m_i, l_j m_j, LM) q_ij^L(|G|): radial tables q_ij^L(q) (Bessel
+   transforms to L = 2 l_max; `sph_bessel` and `real_ylm` go to l = 6, `Gaunt` is built and tested).
+4. S = 1 + sum |beta_i> q_ij <beta_j|: `NonlocalProjectors` gets the q matrix; LOBPCG for the generalised
+   problem (S-orthonormal blocks, residual H x - eps S x, projections with S x); the mixed solver's exact
+   Gram terms become X^H S T and T^H S T.
+5. Density: rho = sum f |psi|^2 + sum_ij becsum_ij Q_ij(r), becsum_ij = sum f <psi|beta_i><beta_j|psi>
+   (symmetrised like the Hubbard occupations). D_ij = D0_ij + int V_eff Q_ij every SCF step.
+6. Energy against QE to 1e-7 Ha/atom; forces (terms with dQ/dR and with eps dS/dR), stress.
+7. PAW on top: on-site energies (radial integrals of Hartree and XC with the all-electron and pseudo partial
+   waves, angular quadrature for the XC of non-spherical densities), their contribution to D_ij, the
+   compensation charges' multipoles; r2SCAN on-site needs the on-site kinetic energy densities.
+
+### Speed candidates not done (in the order I would try them)
+
+- The dense eigensolver is the largest single item of a Gamma-point run with real wavefunctions (Si64:
+  0.80 of 3.28 s, 88 calls of a 459 x 459 real symmetric problem). To measure on a workstation: selected
+  eigenpairs (the lowest third), a single-precision solve in the single-precision phase.
+- Warm starts: wavefunction extrapolation (psi_n + a (psi_n - psi_n-1 U) with the Loewdin alignment U); a
+  warm SCF spends 12 steps in the tail solver from a density error of 3e-4.
+- Locking of converged bands in the LOBPCG (H is applied to every band in every iteration).
+- The first review's remaining items: one contraction of the projectors for forces and stress, Ewald once
+  per geometry, a Hermitian rank-k product for T^H T, zero-weight bands left out of the density.
+- The second review's: starting wavefunctions from a diagonalisation in a small plane-wave set (helped
+  LiF64 by 12% and H2, slowed water, lost the triplet of O2 with too few plane waves: needs a kinetic
+  cutoff for the trial set and a fallback); the charge on the sphere reused between mixing and the next
+  potential.
+- A smaller FFT lattice for the wavefunction transforms (body-centred sampling: 72^3 -> 54 x 54 x 108).
+- Hubbard shells with real wavefunctions (a system with U falls back to complex ones).
+
+### Precision programme (second review), not done
+
+- Raw net forces and failed starts in a scorecard; translations of molecules by fractions of a grid step.
+- A final residual from a Hamiltonian rebuilt at the output density and tau.
+- Core-corrected pseudopotentials with r2SCAN: a convention to qualify (section 5).
+- r2SCAN with vacuum below a density error of 1e-8 (section 8).
