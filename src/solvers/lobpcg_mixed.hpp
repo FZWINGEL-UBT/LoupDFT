@@ -45,6 +45,7 @@ class LobpcgMixed : public EigensolverT<double> {
   const std::vector<double>& eigenvalues() const override { return eps_; }
   void randomize(unsigned seed) override;
   EigenResult solve(const EigenOptions& opt) override;
+  void hamiltonian_changed() override { hx_valid_ = false; }
 
   // Take over single-precision vectors (src lives in one of the shared blocks or elsewhere).
   void adopt(const c32* src);

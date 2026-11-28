@@ -70,6 +70,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "mix_ldos") params.scf.mixer.ldos = v;
   else if (key == "mix_ldos_model") params.scf.mixer.ldos_model = v;
   else if (key == "eig_iter") params.scf.eig_iter = v;
+  else if (key == "restart_history") params.scf.restart_history = v;
   else if (key == "chefsi_degree") params.chefsi_degree = v;
   else if (key == "tau_gradient_form") params.tau_gradient_form = v;
   else if (key == "symmetry_all_translations") symmetry_all_translations = v != 0;
@@ -127,6 +128,7 @@ std::size_t System::estimate_arena_bytes() const {
   bytes += nks * (3.0 * nb) * (3.0 * nb) * 16.0 * 6.0;        // subspace matrices and the dense solver's work
   bytes += 3.0 * nspin * n * 8.0 + nks * nb * 8.0;            // SCF densities, potential, weights
   bytes += 3.0 * nspin * n * 8.0;                             // paired local field, the solver's previous fields
+  bytes += 3.0 * nspin * n * 8.0;                             // densities of earlier geometries (restarts)
   if (params.xc == "r2scan") bytes += 3.0 * nspin * n * 8.0 + nspin * ng * 16.0;  // tau in and out, v_tau
   bytes += (2.0 * params.scf.mixer.history + 5.0) * nspin * ng * 16.0 + 2.0 * n * 8.0;  // mixer, components
   bytes += (7.0 * nspin + 4.0) * n * 8.0 + 4.0 * ng * 16.0;   // potential scratch (gradients, h, divergence)
@@ -270,21 +272,53 @@ void System::commit() {
                                            nelec, symmetrizer.get(), solver32.get(), promote, hubbard.get());
 }
 
-void System::forces_and_stress() {
-  LDFT_REQUIRE(committed() && last_scf.iterations > 0, "run the SCF before asking for forces");
-  if (!forces) forces = std::make_unique<Forces>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
-  if (!stress) stress = std::make_unique<Stress>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
-  last_forces = forces->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau());
-  last_stress = stress->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau());
-  if (symmetry.nops() > 1) {
-    // sums over the irreducible k-points are completed by the crystal's operations
-    for (auto* f : {&last_forces.ewald, &last_forces.local, &last_forces.core, &last_forces.nonlocal,
-                    &last_forces.hubbard, &last_forces.total})
-      symmetry.symmetrize_forces(lat, *f);
-    for (auto* m : {&last_stress.kinetic, &last_stress.hartree, &last_stress.local, &last_stress.xc, &last_stress.core,
-                    &last_stress.nonlocal, &last_stress.hubbard, &last_stress.ewald, &last_stress.total})
-      symmetry.symmetrize_tensor(lat, *m);
+void System::derivatives(bool want_forces, bool want_stress) {
+  LDFT_REQUIRE(committed() && last_scf.iterations > 0, "run the SCF before asking for forces or stress");
+  // sums over the irreducible k-points are completed by the crystal's operations
+  if (want_forces) {
+    if (!forces) forces = std::make_unique<Forces>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
+    last_forces =
+        forces->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau());
+    if (symmetry.nops() > 1)
+      for (auto* f : {&last_forces.ewald, &last_forces.local, &last_forces.core, &last_forces.nonlocal,
+                      &last_forces.hubbard, &last_forces.total})
+        symmetry.symmetrize_forces(lat, *f);
   }
+  if (want_stress) {
+    if (!stress) stress = std::make_unique<Stress>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
+    last_stress =
+        stress->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau());
+    if (symmetry.nops() > 1)
+      for (auto* m : {&last_stress.kinetic, &last_stress.hartree, &last_stress.local, &last_stress.xc,
+                      &last_stress.core, &last_stress.nonlocal, &last_stress.hubbard, &last_stress.ewald,
+                      &last_stress.total})
+        symmetry.symmetrize_tensor(lat, *m);
+  }
+}
+
+void System::set_positions(const std::vector<Vec3>& frac) {
+  LDFT_REQUIRE(committed(), "system not committed");
+  LDFT_REQUIRE(static_cast<int>(frac.size()) == natoms(), "set_positions: " << frac.size() << " positions for "
+                                                                             << natoms() << " atoms");
+  Symmetry moved = symmetry;
+  LDFT_REQUIRE(moved.remap(lat, atom_species, frac),
+               "set_positions: the " << symmetry.nops() << " symmetry operations in use do not all map the new "
+                                        "positions onto themselves; build a new system for them");
+  scf_driver->before_move();
+  symmetry = moved;
+  atom_frac = frac;
+  for (int a = 0; a < natoms(); ++a) atom_cart[a] = lat.frac_to_cart(frac[a]);
+  atoms->set_positions(*dev, lat, frac);
+  ions->update(*atoms);
+  nonlocal->update(*atoms);
+  if (hubbard) {
+    hubbard->projectors().update(*atoms);
+    hubbard->set_symmetry(symmetry, lat);
+  }
+  scf_driver->after_move(params.scf.restart_history);
+  davidson->hamiltonian_changed();
+  if (solver32) solver32->hamiltonian_changed();
+  last_scf = ScfResult();  // forces and stress need a new SCF
 }
 
 void System::scf() {
@@ -299,6 +333,7 @@ i64 System::get_i(const std::string& key) const {
   if (key == "nsym") return symmetry.nops();
   if (key == "hubbard_nmax") return hubbard ? hubbard->nmax() : 0;
   if (key == "scf_converged") return last_scf.converged ? 1 : 0;
+  if (key == "scf_restarted") return scf_driver->restarted() ? 1 : 0;
   if (key == "scf_iterations") return last_scf.iterations;
   if (key == "h_applications") return last_scf.h_applications;
   if (key == "fp32_iterations") return last_scf.fp32_iterations;
@@ -330,8 +365,11 @@ i64 System::get_i(const std::string& key) const {
 
 double System::get_d(const std::string& key) const {
   LDFT_REQUIRE(committed(), "system not committed");
+  if (key == "move_a") return scf_driver->move_coefficients()[0];
+  if (key == "move_b") return scf_driver->move_coefficients()[1];
   if (key == "volume") return lat.volume();
   if (key == "energy") return last_scf.energy;
+  if (key == "rho_err_first") return last_scf.rho_err_first;
   if (key == "e_band") return last_scf.e_band;
   if (key == "e_one") return last_scf.e_one;
   if (key == "e_hartree") return last_scf.e_hartree;

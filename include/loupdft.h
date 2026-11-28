@@ -67,6 +67,15 @@ int ldft_system_set_basis_cell(ldft_system* s, const double* cell);
  * sigma = -(1/Omega) dE/d eps), and their terms forces_ewald/local/core/nonlocal,
  * stress_kinetic/hartree/local/xc/core/nonlocal/ewald. */
 int ldft_system_forces(ldft_system* s);
+/* Either of them alone (non-zero: compute). */
+int ldft_system_derivatives(ldft_system* s, int forces, int stress);
+
+/* After commit: new fractional positions [natoms][3] of the same atoms in the same cell. Basis, transforms
+ * and the electronic state stay; the next ldft_system_scf starts from the wavefunctions and the density it
+ * has, the density carried along with the atoms (integer scf_restarted tells). Fails, changing nothing,
+ * if a symmetry operation in use does not map the new positions onto themselves: such positions need a new
+ * system. */
+int ldft_system_set_positions(ldft_system* s, const double* frac);
 
 /* With the integer parameter profile = 1: wall time per phase since commit, one line per phase (name,
  * calls, seconds), sorted by time. The text stays valid until the next call. */

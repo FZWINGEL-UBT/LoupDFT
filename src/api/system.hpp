@@ -126,7 +126,14 @@ class System {
   // Run the self-consistent field loop with the current parameters; results in last_scf.
   void scf();
   // Forces and stress of the last SCF state; results in last_forces / last_stress.
-  void forces_and_stress();
+  void forces_and_stress() { derivatives(true, true); }
+  // ... either of them alone
+  void derivatives(bool want_forces, bool want_stress);
+  // New fractional positions of the same atoms in the same cell. Basis, transforms, tables and the
+  // electronic state stay: the next scf() starts from the wavefunctions and the density it has (the density
+  // carried along with the atoms). The symmetry operations in use must also map the new positions onto
+  // themselves (they shaped the k-points); otherwise the call fails and a new system is needed.
+  void set_positions(const std::vector<Vec3>& frac);
   std::unique_ptr<Forces> forces;
   std::unique_ptr<Stress> stress;
   ForceTerms last_forces;

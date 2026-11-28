@@ -168,9 +168,10 @@ class System:
         nb = self.get_i("nbands")
         res = {k: self.get_d(k) for k in ("energy", "e_band", "e_one", "e_hartree", "e_xc", "e_local", "e_ewald",
                                          "e_hubbard", "hubbard_err", "top_occupation",
-                                         "smearing_term", "fermi", "rho_err", "scf_de", "eig_residual",
+                                         "smearing_term", "fermi", "rho_err", "rho_err_first", "scf_de", "eig_residual",
                                          "magnetization", "abs_magnetization")}
         res["converged"] = bool(self.get_i("scf_converged"))
+        res["restarted"] = bool(self.get_i("scf_restarted"))  # started from the state before set_positions
         res["iterations"] = self.get_i("scf_iterations")
         res["h_applications"] = self.get_i("h_applications")
         res["fp32_iterations"] = self.get_i("fp32_iterations")
@@ -183,16 +184,40 @@ class System:
         nm = self.get_i("hubbard_nmax")
         return self.array("hubbard_ns", np.float64, (self.get_i("nspin"), len(self.atom_species), nm, nm))
 
-    def forces_and_stress(self) -> dict:
-        """Forces (natoms, 3) in Ha/Bohr and stress (3, 3) in Ha/Bohr^3 of the last SCF state, with terms."""
-        check(lib().ldft_system_forces(self._h))
+    def set_positions(self, frac) -> None:
+        """New fractional positions (natoms, 3) of the same atoms in the same cell.
+
+        Basis, transforms and the electronic state stay: the next scf() starts from the wavefunctions and the
+        density it has, the density carried along with the atoms (``restarted`` in its result). Raises
+        RuntimeError, changing nothing, if a symmetry operation in use does not map the new positions onto
+        themselves: those need a new System.
+        """
+        frac = np.ascontiguousarray(frac, dtype=np.float64).reshape(-1, 3)
+        if len(frac) != len(self.atom_species):
+            raise ValueError(f"{len(frac)} positions for {len(self.atom_species)} atoms")
+        check(lib().ldft_system_set_positions(self._h, ptr(frac)))
+        self.frac = frac
+
+    def forces(self) -> dict:
+        """Forces (natoms, 3) in Ha/Bohr of the last SCF state, with their terms (no stress is computed)."""
+        check(lib().ldft_system_derivatives(self._h, 1, 0))
         nat = len(self.atom_species)
-        out = {"forces": self.array("forces", np.float64, (nat, 3)), "stress": self.array("stress", np.float64, (3, 3))}
+        out = {"forces": self.array("forces", np.float64, (nat, 3))}
         for t in ("ewald", "local", "core", "nonlocal", "hubbard"):
             out["forces_" + t] = self.array("forces_" + t, np.float64, (nat, 3))
+        return out
+
+    def stress(self) -> dict:
+        """Stress (3, 3) in Ha/Bohr^3 of the last SCF state, with its terms (no forces are computed)."""
+        check(lib().ldft_system_derivatives(self._h, 0, 1))
+        out = {"stress": self.array("stress", np.float64, (3, 3))}
         for t in ("kinetic", "hartree", "local", "xc", "core", "nonlocal", "hubbard", "ewald"):
             out["stress_" + t] = self.array("stress_" + t, np.float64, (3, 3))
         return out
+
+    def forces_and_stress(self) -> dict:
+        """Forces (natoms, 3) in Ha/Bohr and stress (3, 3) in Ha/Bohr^3 of the last SCF state, with terms."""
+        return {**self.forces(), **self.stress()}
 
     @property
     def kpoints(self):

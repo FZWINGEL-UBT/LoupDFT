@@ -18,6 +18,8 @@ class AtomList {
   const std::vector<Vec3>& cart() const { return cart_; }
   // atoms of species s
   int count(int s) const;
+  // New fractional positions of the same atoms (host and device).
+  void set_positions(Device& dev, const Lattice& lat, const std::vector<Vec3>& frac);
 
   const double* d_cart() const { return d_cart_; }    // [natoms][3], Bohr
   const i32* d_species() const { return d_species_; }  // [natoms]

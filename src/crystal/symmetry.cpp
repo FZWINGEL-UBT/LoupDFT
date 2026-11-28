@@ -55,6 +55,17 @@ Symmetry Symmetry::from_ops(const Lattice& lat, const std::vector<int>& species,
   return s;
 }
 
+bool Symmetry::remap(const Lattice& lat, const std::vector<int>& species, const std::vector<Vec3>& frac, double tol) {
+  std::vector<std::vector<int>> map;
+  for (const SymOp& o : ops_) {
+    std::vector<int> img = map_atoms(lat, species, frac, o.w, o.t, tol);
+    if (img.empty()) return false;
+    map.push_back(std::move(img));
+  }
+  map_ = std::move(map);
+  return true;
+}
+
 Symmetry Symmetry::find(const Lattice& lat, const std::vector<int>& species, const std::vector<Vec3>& frac,
                         double tol) {
   const Mat3& A = lat.a();

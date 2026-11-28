@@ -35,6 +35,9 @@ class EigensolverT {
   virtual void randomize(unsigned seed) = 0;
   // Improve psi() towards the lowest eigenvectors of the Hamiltonian's current potential.
   virtual EigenResult solve(const EigenOptions& opt) = 0;
+  // The Hamiltonian changed in more than its local fields (the atoms moved: other projectors): a solver
+  // that carries H psi from one solve to the next must recompute it.
+  virtual void hamiltonian_changed() {}
 };
 
 using Eigensolver = EigensolverT<double>;

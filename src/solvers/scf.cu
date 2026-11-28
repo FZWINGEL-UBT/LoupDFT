@@ -39,6 +39,114 @@ ScfDriver::ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePot
     tau_out_ = ar.alloc_zero<double>(nspin_ * n);
     vtau_ = ar.alloc_zero<double>(nspin_ * n);
   }
+  for (int h = 0; h < kHistory; ++h) drho_hist_[h] = ar.alloc_zero<double>(nspin_ * n);
+}
+
+void ScfDriver::atomic_superposition(double* r) {
+  ArenaScope scope(dev_.arena());
+  c64* g = dev_.arena().alloc<c64>(grid_.ng());
+  const std::vector<double> w(tables_.nspecies(), 1.0);
+  ions_.atomic_density(atoms_, w, g);
+  grid_.g_to_r(g, r);
+  dev_.sync();
+}
+
+void ScfDriver::before_move() {
+  if (!have_state_) return;  // rho_out_ is not the converged density of the current positions
+  double* oldest = drho_hist_[kHistory - 1];
+  for (int h = kHistory - 1; h > 0; --h) {
+    drho_hist_[h] = drho_hist_[h - 1];
+    frac_hist_[h] = frac_hist_[h - 1];
+  }
+  drho_hist_[0] = oldest;
+  frac_hist_[0] = atoms_.frac();
+  nhist_ = std::min(nhist_ + 1, kHistory);
+  const i64 n = grid_.nfft();
+  const int nspin = nspin_;
+  ArenaScope scope(dev_.arena());
+  double* r = dev_.arena().alloc<double>(n);
+  atomic_superposition(r);
+  double* d = drho_hist_[0];
+  const double* rho = rho_out_;
+  const double share = 1.0 / nspin;
+  parallel_for(dev_, nspin * n, [=] __device__(i64 i) { d[i] = rho[i] - share * r[i % n]; });
+  dev_.sync();
+  have_state_ = false;
+}
+
+void ScfDriver::after_move(int history) {
+  if (nhist_ == 0) return;
+  const int nuse = std::max(1, std::min(nhist_, history));
+  // displacements between the geometries (nearest images), Cartesian
+  const Lattice& lat = grid_.basis().lattice();
+  const int natoms = atoms_.natoms();
+  auto step = [&](const std::vector<Vec3>& to, const std::vector<Vec3>& from) {
+    std::vector<double> d(3 * static_cast<std::size_t>(natoms));
+    for (int a = 0; a < natoms; ++a) {
+      Vec3 df;
+      for (int c = 0; c < 3; ++c) {
+        df[c] = to[a][c] - from[a][c];
+        df[c] -= std::round(df[c]);
+      }
+      const Vec3 dc = lat.frac_to_cart(df);
+      for (int c = 0; c < 3; ++c) d[3 * a + c] = dc[c];
+    }
+    return d;
+  };
+  auto dot = [](const std::vector<double>& x, const std::vector<double>& y) {
+    double s = 0.0;
+    for (std::size_t i = 0; i < x.size(); ++i) s += x[i] * y[i];
+    return s;
+  };
+  double a = 0.0, b = 0.0;
+  if (nuse >= 2) {
+    const std::vector<double> d1 = step(atoms_.frac(), frac_hist_[0]), d0 = step(frac_hist_[0], frac_hist_[1]);
+    const double s00 = dot(d0, d0), s10 = dot(d1, d0);
+    if (s00 > 1e-20) a = s10 / s00;
+    if (nuse >= 3) {
+      const std::vector<double> dm = step(frac_hist_[1], frac_hist_[2]);
+      const double smm = dot(dm, dm), s0m = dot(d0, dm), s1m = dot(d1, dm);
+      const double det = s00 * smm - s0m * s0m;
+      // two independent earlier steps: fit with both
+      if (det > 1e-8 * s00 * smm && s00 > 1e-20 && smm > 1e-20) {
+        a = (s10 * smm - s1m * s0m) / det;
+        b = (s1m * s00 - s10 * s0m) / det;
+      }
+    }
+    // a step far outside what the earlier ones span is not extrapolated
+    if (std::fabs(a) > 3.0 || std::fabs(b) > 3.0) a = b = 0.0;
+  }
+  move_a_ = a;
+  move_b_ = b;
+  const i64 n = grid_.nfft();
+  const int nspin = nspin_;
+  ArenaScope scope(dev_.arena());
+  double* r = dev_.arena().alloc<double>(n);
+  atomic_superposition(r);
+  double* rho = rho_out_;
+  const double *d0 = drho_hist_[0], *d1 = drho_hist_[1], *d2 = drho_hist_[2];
+  const double share = 1.0 / nspin;
+  parallel_for(dev_, nspin * n, [=] __device__(i64 i) {
+    rho[i] = share * r[i % n] + d0[i] + a * (d0[i] - d1[i]) + b * (d1[i] - d2[i]);
+  });
+  dev_.sync();
+  moved_ = true;
+}
+
+void ScfDriver::restart_density() {
+  // the moved output density, without the small negative values the shift can leave, with all electrons
+  const i64 n = grid_.nfft();
+  const int nspin = nspin_;
+  double* rin = rho_in_;
+  const double* rout = rho_out_;
+  const auto sum = reduce_sum<1>(dev_, nspin * n, [=] __device__(i64 i, double* acc) {
+    rin[i] = rout[i] > 0.0 ? rout[i] : 0.0;
+    acc[0] += rin[i];
+  });
+  const double dvol = grid_.basis().lattice().volume() / static_cast<double>(n);
+  LDFT_REQUIRE(sum[0] > 0.0, "restart density is empty");
+  const double scale = nelec_ / (sum[0] * dvol);
+  parallel_for(dev_, nspin * n, [=] __device__(i64 i) { rin[i] *= scale; });
 }
 
 void ScfDriver::starting_density(const ScfOptions& opt) {
@@ -87,7 +195,12 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   for (int a = 0; a < natoms; ++a) z[a] = tables_.zval(atoms_.species()[a]);
   res.e_ewald = Ewald::compute(grid_.basis().lattice(), atoms_.cart(), z).energy;
 
-  starting_density(opt);
+  // After a move of the atoms the last state is the start; otherwise the atoms' densities are.
+  const bool restart = moved_ && have_waves_;
+  if (restart) restart_density();
+  else starting_density(opt);
+  moved_ = false;
+  restarted_ = restart;
   // Precision schedule: single-precision wavefunctions while the density is far from self-consistent,
   // double precision for the rest. Convergence is only ever declared in double precision.
   bool single = solver32_ != nullptr && opt.mixed_precision;
@@ -111,6 +224,10 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   double *tau_in = tau_in_, *tau_out = tau_out_, *vtau = vtau_;
   c64* x_tau = mgga ? ar.alloc<c64>(static_cast<i64>(nspin) * ng) : nullptr;
   bool have_tau = false;  // tau_in holds the kinetic energy density of wavefunctions
+  if (restart && mgga) {
+    dev_.copy(tau_in, tau_out, static_cast<std::size_t>(nspin) * n * sizeof(double));
+    have_tau = true;
+  }
   // LDOS preconditioning of the mixing: the local density of states at the Fermi level, every step
   bool ldos = opt.mixer.ldos == 1;
   if (opt.mixer.ldos < 0) {
@@ -124,7 +241,10 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   std::vector<double> wdos(ldos ? static_cast<std::size_t>(nks) * nb : 0);
   // DFT+U: the occupations the Hubbard potential is made from, and those of the output wavefunctions
   std::vector<double> ns_in, ns_out;
-  if (hubbard_) ns_in = hubbard_->starting_occupations(opt.start_mag);
+  if (hubbard_) {
+    ns_in = hubbard_->starting_occupations(opt.start_mag);
+    if (restart && ns_last_.size() == ns_in.size()) ns_in = ns_last_;
+  }
 
   // (charge, magnetisation) on the sphere from spin densities on the grid, and back
   auto to_components = [&](const double* rho, c64* x) {
@@ -156,7 +276,8 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   // convergence weights of the eigensolver: the bands' occupations (relative), once they are known
   int nconv = std::min(nb, static_cast<int>(std::ceil(nelec_ / 2.0)) + 1);
   std::vector<double> eig_weight;
-  double e_prev = 0.0, rho_err = 1.0, rho_err_prev = 1.0, rho_err_prev2 = 1.0;
+  // (a restart begins near self-consistency: its first eigensolve is asked for more than a cold start's)
+  double e_prev = 0.0, rho_err = restart ? 1e-2 : 1.0, rho_err_prev = 1.0, rho_err_prev2 = 1.0;
   std::vector<double> weights(static_cast<std::size_t>(nks) * nb);
   const i64 napply0 = ham_.napply();
 
@@ -169,7 +290,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     dopt.nconv = nconv;
     if (!eig_weight.empty()) dopt.weights = &eig_weight;
     dopt.max_iter = it == 1 ? 2 * opt.eig_iter : opt.eig_iter;
-    dopt.tol = it == 1 ? 1e-2 : std::min(1e-2, std::max(opt.eig_tol_floor, opt.eig_tol_factor * rho_err));
+    dopt.tol = it == 1 && !restart ? 1e-2 : std::min(1e-2, std::max(opt.eig_tol_floor, opt.eig_tol_factor * rho_err));
     if (single) dopt.tol = std::max(dopt.tol, opt.fp32_eig_floor);
     const EigenResult dres = single ? solver32_->solve(dopt) : davidson_.solve(dopt);
     const std::vector<double>& eps = single ? solver32_->eigenvalues() : davidson_.eigenvalues();
@@ -252,6 +373,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     res.energy = res.e_one + en.hartree + en.xc + res.e_ewald + occ.smearing_term + e_u;
     res.fermi = occ.fermi;
     res.rho_err = rho_err;
+    if (it == 1) res.rho_err_first = rho_err;
     res.de = it > 1 ? res.energy - e_prev : 0.0;
     res.eig_residual = dres.max_residual;
     res.iterations = it;
@@ -317,6 +439,8 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   }
   res.h_applications = ham_.napply() - napply0;
   ham_.set_potential(veff_, vtau_);
+  have_state_ = true;
+  ns_last_ = res.hubbard_ns;
   LDFT_REQUIRE(opt.smearing == Smearing::None || res.top_occupation <= opt.max_top_occupation,
                "too few bands: the highest of " << nb << " bands is filled to " << res.top_occupation
                    << " of its capacity at a k-point, so states above it would hold electrons as well and the "

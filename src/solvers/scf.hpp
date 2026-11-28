@@ -12,6 +12,7 @@
 // Wavefunctions, densities and potentials stay on the device; the host sees eigenvalues, a handful of
 // scalars per iteration, and the small mixing matrices.
 #pragma once
+#include <array>
 #include <functional>
 #include <vector>
 
@@ -39,6 +40,9 @@ struct ScfOptions {
   double width = 0.0;   // Ha
   MixerOptions mixer;
   int eig_iter = 4;             // eigensolver iterations per SCF step
+  // After a move of the atoms: the earlier geometries the starting density is extrapolated from (1: the
+  // last density carried along with the atoms, 2: linear continuation, 3: a fit with the last two steps)
+  int restart_history = 3;
   double eig_tol_floor = 1e-11; // residual norm the eigensolver is never asked to go below
   double eig_tol_factor = 0.1;  // residual norm asked of the eigensolver, as a fraction of the density error
   // With a smearing, the run fails if the highest band is filled beyond this fraction at any k-point:
@@ -67,6 +71,7 @@ struct ScfResult {
   double smearing_term = 0.0;  // -TS
   double fermi = 0.0;
   double rho_err = 0.0, de = 0.0, eig_residual = 0.0;
+  double rho_err_first = 0.0;  // the density error of the first iteration: how good the start was
   double magnetization = 0.0, abs_magnetization = 0.0;
   i64 h_applications = 0;
   int fp32_iterations = 0;     // SCF iterations done with single-precision wavefunctions
@@ -83,6 +88,7 @@ class ScfDriver {
             std::function<void()> promote = {}, HubbardU* hubbard = nullptr);
 
   ScfResult run(const ScfOptions& opt);
+  static constexpr int kHistory = 3;
 
   // After run(): the output density [nspin][nfft] and the potential it was computed in.
   const double* rho() const { return rho_out_; }
@@ -92,6 +98,26 @@ class ScfDriver {
   const double* d_weights() const { return d_weight_; }  // [nks][nband]: w_k * occupation
   // Fills the input density with the scaled superposition of atomic densities (public: device lambdas).
   void starting_density(const ScfOptions& opt);
+
+  // The atoms move in a fixed cell: call before_move() while the atom list still holds the old positions
+  // and after_move() once it holds the new ones. The next run() then starts from a predicted density and
+  // the wavefunctions, kinetic energy density and Hubbard occupations it has, instead of the superposition
+  // of atomic densities. Without an earlier run() the calls do nothing.
+  //
+  // The prediction: what the converged densities of the last geometries had beyond the atoms'
+  // superposition, d_n = rho_n - rho_atoms(R_n), extrapolated to the new positions and added to their
+  // superposition. The coefficients fit the new displacement by the last two,
+  // R_new - R_n ~ a (R_n - R_n-1) + b (R_n-1 - R_n-2), and d_new = d_n + a (d_n - d_n-1) + b (d_n-1 - d_n-2):
+  // for a uniform motion the linear continuation, for the first move d_new = d_n (the density carried along
+  // with the atoms), for a return to an earlier geometry its density.
+  void before_move();
+  void after_move(int history = kHistory);
+  // The coefficients (a, b) of the last prediction.
+  std::array<double, 2> move_coefficients() const { return {move_a_, move_b_}; }
+  // Whether the last run() started from an earlier state that way.
+  bool restarted() const { return restarted_; }
+  // The input density of a restart from the moved output density (public: device lambdas).
+  void restart_density();
 
  private:
   Device& dev_;
@@ -112,6 +138,19 @@ class ScfDriver {
   double *rho_in_, *rho_out_, *veff_, *d_weight_;
   double *tau_in_ = nullptr, *tau_out_ = nullptr, *vtau_ = nullptr;  // meta-GGA only
   bool have_waves_ = false, waves_single_ = false;
+  double* drho_hist_[kHistory] = {nullptr, nullptr, nullptr};  // d_n, d_n-1, d_n-2 [nspin][nfft]
+  std::vector<Vec3> frac_hist_[kHistory];                      // their positions
+  int nhist_ = 0;
+  double move_a_ = 0.0, move_b_ = 0.0;
+  bool have_state_ = false;    // rho_out_ is the output density of a run at the current positions
+  bool moved_ = false;         // rho_out_ is a prediction for new positions: the next run restarts from it
+  // r[nfft] = the superposition of the atoms' densities at their current positions (public: device lambdas)
+ public:
+  void atomic_superposition(double* r);
+
+ private:
+  bool restarted_ = false;
+  std::vector<double> ns_last_;
 };
 
 }  // namespace ldft

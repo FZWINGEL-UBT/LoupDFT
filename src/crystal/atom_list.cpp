@@ -20,6 +20,17 @@ AtomList::AtomList(Device& dev, const Lattice& lat, const std::vector<int>& spec
   dev.upload(d_species_, sp.data(), sp.size() * sizeof(i32));
 }
 
+void AtomList::set_positions(Device& dev, const Lattice& lat, const std::vector<Vec3>& frac) {
+  LDFT_REQUIRE(frac.size() == species_.size(), "atom list: the number of atoms cannot change");
+  frac_ = frac;
+  std::vector<double> flat;
+  for (std::size_t a = 0; a < frac.size(); ++a) {
+    cart_[a] = lat.frac_to_cart(frac[a]);
+    for (int c = 0; c < 3; ++c) flat.push_back(cart_[a][c]);
+  }
+  dev.upload(d_cart_, flat.data(), flat.size() * sizeof(double));
+}
+
 int AtomList::count(int s) const {
   int n = 0;
   for (int x : species_) n += (x == s);

@@ -6,6 +6,18 @@
 
 ASE units on the outside (eV, Angstrom), Hartree atomic units inside. With a smearing, ``energy`` and
 ``free_energy`` are both the free energy F = E - TS, the quantity the forces and the stress derive from.
+
+The calculator keeps its engine system (and with it device memory) between calls:
+
+* When only the positions change (relaxation at a fixed cell, molecular dynamics), the system is kept and the
+  SCF starts from the previous wavefunctions and density, the density carried along with the atoms. A new
+  cell, other species or parameters, or positions that break a symmetry operation in use build a new
+  system and start cold. ``reuse=False`` always starts cold.
+* Forces and the stress are computed when they are asked for, from the converged state that is kept: an
+  energy costs no derivatives and a force no stress.
+
+``close()`` frees the device memory; a later calculation builds a new system. ``counts`` tells how many
+systems were built and how many SCF runs, force and stress evaluations were done.
 """
 
 from __future__ import annotations
@@ -19,6 +31,7 @@ from .system import System, split_params
 
 class LoupDFT(Calculator):
     implemented_properties = ["energy", "free_energy", "forces", "stress", "magmom"]
+    discard_results_on_any_change = True  # set(...) of another parameter value invalidates the results
 
     default_parameters = dict(
         pseudopotentials=None,   # {element symbol: UPF path}
@@ -32,19 +45,36 @@ class LoupDFT(Calculator):
         symmetry=True,
         remove_net_force=True,   # subtract the mean force (the grid's egg-box drift)
         d3=False,                # add the D3(BJ) dispersion correction (pbe, r2scan; needs the dftd3 package)
+        reuse=True,              # keep the system and its electronic state while only positions change
         scf=None,                # further engine parameters by name, e.g. {"scf_etol": 1e-9}
     )
 
     def __init__(self, restart=None, label=None, atoms=None, **kwargs):
         super().__init__(restart=restart, label=label, atoms=atoms, **kwargs)
-        self.last = None  # the engine's result dictionary of the last calculation
+        self.last = None      # the engine's result dictionary of the last SCF
+        self.counts = dict(systems=0, scf=0, restarts=0, forces=0, stress=0)
+        self._system = None   # the engine system of the current geometry
+        self._key = None      # what it was built for (everything but the positions)
+        self._disp = None     # dispersion terms of the current geometry
 
-    def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
-        super().calculate(atoms, properties, system_changes)
+    def close(self):
+        """Free the engine system (device memory). The results stay."""
+        if self._system is not None:
+            self._system.close()
+        self._system = None
+        self._key = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    # ---- the electronic state of the current geometry ----
+    def _converge(self, atoms):
         p = self.parameters
         if p.pseudopotentials is None or p.ecut is None:
             raise ValueError("LoupDFT needs pseudopotentials={element: UPF path} and ecut (eV)")
-        atoms = self.atoms
         if not all(atoms.pbc):
             raise ValueError("LoupDFT is a periodic code: set pbc=True (use vacuum for molecules and slabs)")
 
@@ -68,44 +98,79 @@ class LoupDFT(Calculator):
             scf["smearing_width"] = float(p.smearing[1]) / Hartree
         elif spinpol:
             raise ValueError("spin-polarised calculations need a smearing")
-
         # what shapes the system (Hubbard shells, precision, the smearing that sets the number of bands)
         # must be there when it is built: passed to scf() it would be refused, and once was silently ignored
         build, scf = split_params(scf)
         params.update(build)
-        with System(cell=np.asarray(atoms.cell) / Bohr, species=species, atom_species=atom_species,
-                    frac=atoms.get_scaled_positions(wrap=False), ecut=float(p.ecut) / Hartree,
-                    kmesh=tuple(int(k) for k in p.kpts), kshift=tuple(int(k) for k in p.kshift),
-                    symmetry=bool(p.symmetry), **params) as s:
+
+        cell = np.asarray(atoms.cell) / Bohr
+        frac = atoms.get_scaled_positions(wrap=False)
+        kmesh, kshift = tuple(int(k) for k in p.kpts), tuple(int(k) for k in p.kshift)
+        key = (cell.tobytes(), tuple(species), tuple(atom_species), tuple(keys), float(p.ecut), kmesh, kshift,
+               bool(p.symmetry), tuple(sorted((k, repr(v)) for k, v in params.items())))
+
+        s = None
+        if p.reuse and self._system is not None and self._key == key:
+            try:
+                self._system.set_positions(frac)
+                s = self._system
+            except RuntimeError:
+                s = None  # the positions break a symmetry operation in use: a new system
+        if s is None:
+            self.close()
+            s = System(cell=cell, species=species, atom_species=atom_species, frac=frac,
+                       ecut=float(p.ecut) / Hartree, kmesh=kmesh, kshift=kshift, symmetry=bool(p.symmetry), **params)
+            self._system, self._key = s, key
+            self.counts["systems"] += 1
             if spinpol:
                 for i, (sym, m) in enumerate(keys):
                     zval = s.get_d(f"zval:{i}")
                     scf[f"start_mag:{i}"] = float(np.clip(m / zval, -1.0, 1.0))
-            res = s.scf(**scf)
-            if not res["converged"]:
-                raise RuntimeError(f"SCF did not converge in {res['iterations']} iterations "
-                                   f"(density error {res['rho_err']:.2e})")
-            fs = s.forces_and_stress()
-            res["nk"] = s.nk
-            res["nsym"] = s.get_i("nsym")
+        res = s.scf(**scf)
+        self.counts["scf"] += 1
+        self.counts["restarts"] += int(res["restarted"])
+        if not res["converged"]:
+            self.close()
+            raise RuntimeError(f"SCF did not converge in {res['iterations']} iterations "
+                               f"(density error {res['rho_err']:.2e})")
+        res["nk"] = s.nk
+        res["nsym"] = s.get_i("nsym")
         self.last = res
-        forces = fs["forces"].copy()
-        if p.remove_net_force:
-            forces -= forces.mean(axis=0)
-        stress, energy = fs["stress"], res["energy"]
-        if p.d3:
+        self._disp = None
+
+    def _dispersion(self, atoms):
+        if self._disp is None:
             from .dispersion import d3
-            disp = d3(np.asarray(atoms.cell) / Bohr, atoms.get_atomic_numbers(), atoms.get_scaled_positions(wrap=False),
-                      p.xc)
-            res["e_dispersion"] = disp["energy"]
-            energy = energy + disp["energy"]
-            forces = forces + disp["forces"]
-            stress = stress + disp["stress"]
-        sig = -stress * Hartree / Bohr ** 3  # ASE: (1/V) dE/d eps
-        self.results = {
-            "energy": energy * Hartree,
-            "free_energy": energy * Hartree,
-            "forces": forces * Hartree / Bohr,
-            "stress": np.array([sig[0, 0], sig[1, 1], sig[2, 2], sig[1, 2], sig[0, 2], sig[0, 1]]),
-            "magmom": res["magnetization"],
-        }
+            self._disp = d3(np.asarray(atoms.cell) / Bohr, atoms.get_atomic_numbers(),
+                            atoms.get_scaled_positions(wrap=False), self.parameters.xc)
+        return self._disp
+
+    def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        p = self.parameters
+        atoms = self.atoms
+        if system_changes or self._system is None or self.last is None or "energy" not in self.results:
+            self.results = {}
+            self._converge(atoms)
+            energy = self.last["energy"]
+            if p.d3:
+                self.last["e_dispersion"] = self._dispersion(atoms)["energy"]
+                energy = energy + self.last["e_dispersion"]
+            self.results.update(energy=energy * Hartree, free_energy=energy * Hartree,
+                                magmom=self.last["magnetization"])
+        s = self._system
+        if "forces" in properties and "forces" not in self.results:
+            forces = s.forces()["forces"].copy()
+            self.counts["forces"] += 1
+            if p.remove_net_force:
+                forces -= forces.mean(axis=0)
+            if p.d3:
+                forces = forces + self._dispersion(atoms)["forces"]
+            self.results["forces"] = forces * Hartree / Bohr
+        if "stress" in properties and "stress" not in self.results:
+            stress = s.stress()["stress"]
+            self.counts["stress"] += 1
+            if p.d3:
+                stress = stress + self._dispersion(atoms)["stress"]
+            sig = -stress * Hartree / Bohr ** 3  # ASE: (1/V) dE/d eps
+            self.results["stress"] = np.array([sig[0, 0], sig[1, 1], sig[2, 2], sig[1, 2], sig[0, 2], sig[0, 1]])

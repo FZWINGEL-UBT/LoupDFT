@@ -41,6 +41,10 @@ class Symmetry {
   // 2.5e-4 Ha/Bohr^3 on Si2 with a 4x1x1 mesh).
   Symmetry mesh_compatible(const std::array<int, 3>& n, const std::array<int, 3>& shift, bool time_reversal) const;
 
+  // The same operations for other positions of the same atoms: the atom map is rebuilt. False, and
+  // nothing changes, if one of the operations does not map those atoms onto themselves.
+  bool remap(const Lattice& lat, const std::vector<int>& species, const std::vector<Vec3>& frac, double tol = 1e-5);
+
   int nops() const { return static_cast<int>(ops_.size()); }
   const SymOp& op(int s) const { return ops_[s]; }
   // image(s, a): the atom that operation s sends atom a to
