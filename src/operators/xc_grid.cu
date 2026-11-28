@@ -20,6 +20,7 @@ double XcGrid::evaluate(const double* rho, const double* rho_core, double* vxc, 
   const bool have_tau = tau != nullptr, want_vtau = vtau != nullptr;
   const bool have_core = rho_core != nullptr;
   const bool want_v = vxc != nullptr;
+  const double vtau_floor = vtau_floor_;
   const double dvol = grid_.basis().lattice().volume() / static_cast<double>(n);
   ArenaScope scope(dev_.arena());
   Arena& ar = dev_.arena();
@@ -78,8 +79,8 @@ double XcGrid::evaluate(const double* rho, const double* rho_core, double* vxc, 
     v[r] = p.vra;
     if (nspin == 2) v[n + r] = p.vrb;
     if (want_vtau) {
-      vtau[r] = p.vta;
-      if (nspin == 2) vtau[n + r] = p.vtb;
+      vtau[r] = p.vta > vtau_floor ? p.vta : vtau_floor;
+      if (nspin == 2) vtau[n + r] = p.vtb > vtau_floor ? p.vtb : vtau_floor;
     }
     if (gga) {
       for (int a = 0; a < 3; ++a) {
@@ -112,6 +113,7 @@ void XcGrid::strain_derivative(const double* rho, const double* rho_core, double
   const bool mgga = xc_is_mgga(id);
   LDFT_REQUIRE(!mgga || tau != nullptr, "the stress of a meta-GGA functional needs the kinetic energy density");
   const bool have_core = rho_core != nullptr;
+  const double vtau_floor = vtau_floor_;
   const double dvol = grid_.basis().lattice().volume() / static_cast<double>(n);
   ArenaScope scope(dev_.arena());
   Arena& ar = dev_.arena();
@@ -153,8 +155,10 @@ void XcGrid::strain_derivative(const double* rho, const double* rho_core, double
     }
     const XcPoint p = nspin == 1 ? xc_point_unpolarised(id, ra + rb, 4.0 * saa, ta + tb)
                                  : xc_point(id, ra, rb, saa, sab, sbb, ta, tb);
+    // (the v_tau the Hamiltonian applied: bounded below)
+    const double vta = p.vta > vtau_floor ? p.vta : vtau_floor, vtb = p.vtb > vtau_floor ? p.vtb : vtau_floor;
     const double iso = p.e - p.vra * ra - p.vrb * rb - 2.0 * (p.vsaa * saa + p.vsab * sab + p.vsbb * sbb) -
-                       p.vta * ta - p.vtb * tb;
+                       vta * ta - vtb * tb;
     const int ia[6] = {0, 1, 2, 1, 0, 0}, ib[6] = {0, 1, 2, 2, 2, 1};
     for (int c = 0; c < 6; ++c) {
       const int a = ia[c], b = ib[c];

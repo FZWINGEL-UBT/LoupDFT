@@ -55,6 +55,9 @@ struct SystemParams {
   // meta-GGA terms with Cartesian gradients, for comparison: the operator (four transform pairs instead of
   // two), the kinetic energy density (four transforms instead of two) and its stress (three pairs for one)
   int tau_gradient_form = 0;
+  // Lower bound on v_tau = d e_xc / d tau of meta-GGAs (see XcGrid): keeps the Hamiltonian bounded below
+  // where r2SCAN's v_tau diverges at low density. Below -1e10: no bound.
+  double mgga_vtau_floor = -0.9;
   // Real wavefunctions when the only k-point is Gamma (half the coefficients, two wavefunctions per
   // transform, real block algebra): -1 where possible (lobpcg, no Hubbard U, tau_gradient_form = 0), 0 never,
   // 1 required

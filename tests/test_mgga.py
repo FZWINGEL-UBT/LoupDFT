@@ -306,6 +306,52 @@ def test_r2scan_with_vacuum_in_the_cell_is_the_same_with_either_form(name):
     assert abs(r0.get("magnetization", 0.0) - mag) < 1e-6
 
 
+def h2_box(box, bond=1.6):
+    direction = np.array([1.0, 0.29, -0.17])
+    direction /= np.linalg.norm(direction)
+    frac = 0.5 + np.array([-1, 1])[:, None] * (bond / 2 / box) * direction
+    return dict(cell=box * np.eye(3), species=[util.upf("H")], atom_species=[0, 0], frac=frac), direction
+
+
+@pytest.mark.parametrize("precision", ["mixed", "double"])
+def test_r2scan_keeps_the_hamiltonian_bounded_where_its_v_tau_diverges(precision):
+    # H2 in a 16 Bohr box on a fine grid (second external review, 28 Nov 2026). Midway between the periodic
+    # images the density is 1e-9, its gradient vanishes and one orbital dominates: r2SCAN's v_tau is -34
+    # there, -(1/2) div ((1 + v_tau) grad) is negative, and without a bound the eigensolver found states at
+    # -8 Ha: SCF energies of +40 Ha between steps and no convergence in 160 steps. With the bound
+    # (mgga_vtau_floor = -0.9) the calculation converges like any other.
+    st, direction = h2_box(16.0)
+    build = dict(ecut=36.0, xc="r2scan", nbands=3, precision=precision)
+    run = dict(scf_etol=1e-9, scf_rtol=1e-7, scf_max_iter=60, mix_alpha=0.35)
+    with System(**build, **st) as s:
+        r = s.scf(**run)
+        assert r["converged"] and r["iterations"] <= 30
+        history = s.array("energy_history", np.float64, (r["iterations"],))
+        assert np.all(history[4:] < r["energy"] + 1e-3)  # no excursion to a state of high kinetic energy
+        vtau = s.array("vtau", np.float64, (s.nfft,))
+        rho = s.array("rho", np.float64, (s.nfft,))
+        assert vtau.min() == -0.9 and rho[vtau == -0.9].max() < 1e-5  # the bound acts, at low density only
+        f = s.forces()["forces"]
+        energy = r["energy"]
+    # the functional's own v_tau, without the bound, once the density has its tails
+    with System(mgga_vtau_floor=-1e30, **build, **st) as s:
+        s.scf(scf_max_iter=12, mix_alpha=0.35)
+        assert s.array("vtau", np.float64, (s.nfft,)).min() < -2.0
+    if precision == "mixed":
+        return
+    # the bond force is still the derivative of the energy
+    h = 0.01
+    e = []
+    for sign in (1, -1):
+        moved, _ = h2_box(16.0, bond=1.6 + sign * h)
+        with System(**build, **moved) as s:
+            rr = s.scf(**{**run, "scf_etol": 1e-11, "scf_rtol": 1e-8, "scf_max_iter": 120})
+            e.append(rr["energy"])
+    fd = -(e[0] - e[1]) / (2 * h)
+    bond_force = 0.5 * (f[1] - f[0]) @ direction
+    assert abs(bond_force - fd) < 2e-5, (bond_force, fd, energy)
+
+
 def test_r2scan_differs_from_pbe_by_a_plausible_amount():
     # no external reference for the total energy: a coarse sanity bound on the difference to PBE
     st = util.silicon()

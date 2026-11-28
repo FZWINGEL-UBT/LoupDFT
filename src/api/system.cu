@@ -34,6 +34,10 @@ void System::set_d(const std::string& key, double v) {
   check_settable(key);
   if (key == "ecut") params.ecut = v;
   else if (key == "arena_mb") params.arena_mb = v;
+  else if (key == "mgga_vtau_floor") {
+    params.mgga_vtau_floor = v;
+    if (potential) potential->xc().set_vtau_floor(v < -1e10 ? -1e300 : v);
+  }
   else if (key == "smearing_width") params.scf.width = v;
   else if (key == "scf_etol") params.scf.etol = v;
   else if (key == "scf_rtol") params.scf.rtol = v;
@@ -245,6 +249,7 @@ void System::commit() {
   ions = std::make_unique<IonicFields>(*dev, *grid, *tables);
   ions->update(*atoms);
   potential = std::make_unique<EffectivePotential>(*dev, *grid, *ions, xc_id, params.nspin);
+  potential->xc().set_vtau_floor(params.mgga_vtau_floor < -1e10 ? -1e300 : params.mgga_vtau_floor);
   wfft = std::make_unique<WaveFft>(*dev, *basis, *fft, batch);
   LDFT_REQUIRE(params.precision == "mixed" || params.precision == "double", "precision must be 'mixed' or 'double'");
   const bool mixed = params.precision == "mixed" && params.eigensolver == "lobpcg";
@@ -559,6 +564,12 @@ void System::get_array(const std::string& name, int index, void* buf, i64 bytes)
   if (name == "energy_history") return copy_host(last_scf.energy_history, buf, bytes, name);
   if (name == "rho") return dev_copy(scf_driver->rho(), params.nspin * basis->nfft() * sizeof(double));
   if (name == "veff") return dev_copy(scf_driver->veff(), params.nspin * basis->nfft() * sizeof(double));
+  if (name == "tau" || name == "vtau") {
+    // meta-GGA only: the kinetic energy density of the output state, and the v_tau of the last input potential
+    const double* field = name == "tau" ? scf_driver->tau() : (gamma_real ? ham_g : ham)->vtau();
+    LDFT_REQUIRE(field != nullptr, "'" << name << "' exists for meta-GGA functionals after an SCF run");
+    return dev_copy(field, params.nspin * basis->nfft() * sizeof(double));
+  }
   if (name == "rho_q2") return copy_host(basis->rho_sphere().q2, buf, bytes, name);
   if (name == "sphere_miller") return copy_host(basis->sphere(index).miller, buf, bytes, name);
   if (name == "sphere_q2") return copy_host(basis->sphere(index).q2, buf, bytes, name);

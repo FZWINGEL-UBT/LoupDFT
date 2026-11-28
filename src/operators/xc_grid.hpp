@@ -5,6 +5,17 @@
 // density sphere and the potential is v_s = d e / d rho_s - div (2 v_ss grad rho_s + v_ss' grad rho_s').
 // Meta-GGA functionals also take the kinetic energy densities tau[nspin][nfft] of the valence electrons and
 // return v_tau,s = d e / d tau_s, which the Hamiltonian applies as -(1/2) div (v_tau grad).
+//
+// The lower bound on v_tau. With the kinetic energy the meta-GGA term makes the operator
+// -(1/2) div ((1 + v_tau) grad), which is positive only while 1 + v_tau >= 0 on the grid. r2SCAN's v_tau is
+// positive wherever the density matters, but at points of low density where the density gradient vanishes
+// and one orbital dominates (alpha near 0, e.g. midway between the periodic images of a molecule) its
+// correlation part behaves like -0.2 rho^(-1/3) and falls far below -1: measured -34 for H2 in a 16 Bohr
+// box at rho = 1e-9. The Hamiltonian is then unbounded below on a fine grid, and the eigensolver follows:
+// SCF energies of +40 Ha between steps, no convergence. The v_tau handed out is therefore max(v_tau, floor)
+// with floor = -0.9 by default; the same value enters the stress. Where it acts the kinetic energy density
+// is of the order 1e-9 and smaller, so the energy functional the forces derive from is changed by less
+// than they are converged to (tests/test_mgga.py).
 #pragma once
 #include "core/device.hpp"
 #include "operators/rho_grid.hpp"
@@ -16,6 +27,8 @@ class XcGrid {
   XcGrid(Device& dev, RhoGrid& grid, int xc_id, int nspin);
 
   int xc_id() const { return xc_id_; }
+  void set_vtau_floor(double floor) { vtau_floor_ = floor; }
+  double vtau_floor() const { return vtau_floor_; }
   bool needs_tau() const;
   // Writes vxc[nspin][nfft] and vtau[nspin][nfft] (each if not null) and returns E_xc (Ha). rho_core may
   // be null. A meta-GGA functional called without tau uses the estimate tau_unif + tau_W of each spin
@@ -35,6 +48,7 @@ class XcGrid {
   Device& dev_;
   RhoGrid& grid_;
   int xc_id_, nspin_;
+  double vtau_floor_ = -0.9;
 };
 
 }  // namespace ldft
