@@ -41,6 +41,10 @@ struct ScfOptions {
   double width = 0.0;   // Ha
   MixerOptions mixer;
   int eig_iter = 4;             // eigensolver iterations per SCF step
+  // Wavefunctions of a cold start in the single-precision phase (solvers/start_guess.hpp): 0 damped random
+  // numbers, 1 low plane waves, 2 atomic orbitals, 3 both with a Ritz step. Which helps depends on the
+  // material, so the default stays 0 until that is measured more widely.
+  int start_guess = 0;
   // After a move of the atoms: the earlier geometries the starting density is extrapolated from (1: the
   // last density carried along with the atoms, 2: linear continuation, 3: a fit with the last two steps)
   int restart_history = 3;
@@ -91,6 +95,7 @@ struct ScfResult {
   i64 h_applications = 0;
   int fp32_iterations = 0;     // SCF iterations done with single-precision wavefunctions
   int repeated_steps = 0;      // of the iterations: repeated at the same potential (eig_noise_ratio)
+  int start_guess = 0;         // the starting guess that was built (it may be a simpler one than asked for)
   double top_occupation = 0.0; // largest |filling| (0 .. 1) of the highest band over the k-points and spins
   std::vector<double> eigenvalues, occupations;  // [nks][nband]
   std::vector<double> energy_history;

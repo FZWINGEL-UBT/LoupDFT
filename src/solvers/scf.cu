@@ -6,6 +6,7 @@
 
 #include "core/parallel_for.cuh"
 #include "operators/ewald.hpp"
+#include "solvers/start_guess.hpp"
 
 namespace ldft {
 
@@ -225,11 +226,13 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   // Precision schedule: single-precision wavefunctions while the density is far from self-consistent,
   // double precision for the rest. Convergence is only ever declared in double precision.
   bool single = solver32_ != nullptr && opt.mixed_precision;
+  bool cold = false;  // the wavefunctions are this call's random start
   if (!have_waves_) {
     if (single) solver32_->randomize(opt.seed);
     else davidson_.randomize(opt.seed);
     have_waves_ = true;
     waves_single_ = single;
+    cold = true;
   } else if (single && !waves_single_) {
     if (restart && opt.restart_fp32 && demote_) {
       // the atoms moved: the first steps run in single precision again
@@ -322,13 +325,23 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       }
     }
 
+    // the starting guess needs the first Hamiltonian (its Ritz step applies it)
+    if (it == 1 && cold && single && opt.start_guess != 0)
+      res.start_guess = static_cast<int>(start_guess(dev_, ham_, atoms_, tables_, nb, opt.seed,
+                                                     static_cast<StartGuess>(opt.start_guess), solver32_->psi()));
     EigenOptions dopt;
     dopt.nconv = nconv;
     if (!eig_weight.empty()) dopt.weights = &eig_weight;
     dopt.max_iter = it == 1 ? 2 * opt.eig_iter : opt.eig_iter;
     dopt.tol = it == 1 && !restart ? 1e-2 : std::min(1e-2, std::max(opt.eig_tol_floor, opt.eig_tol_factor * rho_err));
     if (single) dopt.tol = std::max(dopt.tol, opt.fp32_eig_floor);
-    const EigenResult dres = single ? solver32_->solve(dopt) : davidson_.solve(dopt);
+    EigenResult dres = single ? solver32_->solve(dopt) : davidson_.solve(dopt);
+    // The first density is not built from wavefunctions with a residual above 0.1 (ten times what the first
+    // solve is asked for; a random start ends near 5e-3). A start far from the eigenvectors does that:
+    // low plane waves for a molecule in a box ended the first solve at 0.3, and the SCF built on that
+    // density stayed 13 mHa above the ground state without converging.
+    for (int more = 0; it == 1 && cold && more < 6 && dres.max_residual > 0.1; ++more)
+      dres = single ? solver32_->solve(dopt) : davidson_.solve(dopt);
     const std::vector<double>& eps = single ? solver32_->eigenvalues() : davidson_.eigenvalues();
 
     const Occupations occ =

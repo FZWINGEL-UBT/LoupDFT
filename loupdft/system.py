@@ -176,6 +176,7 @@ class System:
         res["h_applications"] = self.get_i("h_applications")
         res["fp32_iterations"] = self.get_i("fp32_iterations")
         res["repeated_steps"] = self.get_i("repeated_steps")
+        res["start_guess"] = self.get_i("start_guess")
         res["eigenvalues"] = self.array("eigenvalues", np.float64, (nks, nb))
         res["occupations"] = self.array("occupations", np.float64, (nks, nb))
         return res

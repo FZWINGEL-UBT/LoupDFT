@@ -79,6 +79,10 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "mix_ldos") params.scf.mixer.ldos = v;
   else if (key == "mix_ldos_model") params.scf.mixer.ldos_model = v;
   else if (key == "eig_iter") params.scf.eig_iter = v;
+  else if (key == "start_guess") {
+    LDFT_REQUIRE(v >= 0 && v <= 3, "start_guess is 0 (random), 1 (kinetic), 2 (atomic) or 3 (mixed)");
+    params.scf.start_guess = static_cast<int>(v);
+  }
   else if (key == "restart_history") params.scf.restart_history = v;
   else if (key == "restart_fp32") params.scf.restart_fp32 = v != 0;
   else if (key == "chefsi_degree") params.chefsi_degree = v;
@@ -510,6 +514,7 @@ i64 System::get_i(const std::string& key) const {
   if (key == "h_applications") return last_scf.h_applications;
   if (key == "fp32_iterations") return last_scf.fp32_iterations;
   if (key == "repeated_steps") return last_scf.repeated_steps;
+  if (key == "start_guess") return last_scf.start_guess;
   if (key == "npw_pad") return basis->npw_pad();
   if (key == "npw_max") return basis->npw_max();
   if (key == "ng") return basis->ng();
