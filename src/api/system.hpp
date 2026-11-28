@@ -1,0 +1,66 @@
+// Layer 5 (api): one calculation: the inputs collected by the C interface and, after commit(),
+// every object built from them.
+#pragma once
+#include <array>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "core/device.hpp"
+#include "core/mat3.hpp"
+#include "crystal/form_factors.hpp"
+#include "crystal/lattice.hpp"
+#include "crystal/pw_basis.hpp"
+#include "crystal/species.hpp"
+
+namespace ldft {
+
+struct SystemParams {
+  double ecut = 0.0;                  // wavefunction cutoff, Ha
+  std::array<int, 3> fft{0, 0, 0};    // 0: smallest grid holding the density sphere
+  int nbands = 0;                     // 0: chosen from the electron count
+  int nspin = 1;
+  double arena_mb = 1024.0;
+  std::string xc = "pbe";
+};
+
+class System {
+ public:
+  // ---- inputs ----
+  Mat3 cell{};
+  bool have_cell = false;
+  std::vector<Species> species;
+  std::vector<int> atom_species;
+  std::vector<Vec3> atom_frac;
+  std::vector<Vec3> kfrac;
+  std::vector<double> kweight;
+  SystemParams params;
+
+  void set_d(const std::string& key, double v);
+  void set_i(const std::string& key, int v);
+  void set_s(const std::string& key, const std::string& v);
+
+  // Build everything from the inputs.
+  void commit();
+  bool committed() const { return static_cast<bool>(dev); }
+
+  // ---- built by commit() ----
+  std::unique_ptr<Device> dev;
+  Lattice lat;
+  std::unique_ptr<PwBasis> basis;
+  std::vector<FormFactors> ff;       // per species
+  std::vector<Vec3> atom_cart;       // Cartesian positions, Bohr
+  double nelec = 0.0;
+
+  int natoms() const { return static_cast<int>(atom_species.size()); }
+
+  // ---- introspection for tests: named integers, reals and arrays ----
+  i64 get_i(const std::string& key) const;
+  double get_d(const std::string& key) const;
+  // Copies the named array into buf (bytes must match exactly).
+  void get_array(const std::string& name, int index, void* buf, i64 bytes) const;
+};
+
+}  // namespace ldft

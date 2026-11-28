@@ -1,0 +1,36 @@
+// Layer 2 (crystal): radial Fourier transforms of one species' pseudopotential data, tabulated in q.
+//
+// All tables are free of the cell volume; the factors 4 pi / Omega etc. are applied where they are used.
+//   vloc_sr(q)  = int (r V(r) + Z erf(r)) sin(q r)/q dr          (short-range part of the local potential)
+//                 V_loc(q) = 4 pi / Omega [ vloc_sr(q) - Z exp(-q^2/4) / q^2 ],  q > 0
+//   vloc_g0     = int r (r V(r) + Z) dr                            (the "alpha Z" term at q = 0)
+//   rho_core(q) = int r^2 rho_c(r) j0(q r) dr                      (times 4 pi / Omega)
+//   rho_atom(q) = int [4 pi r^2 rho(r)] j0(q r) dr                 (times 1 / Omega)
+//   beta_i(q)   = int r^2 beta_i(r) j_l(q r) dr                    (times 4 pi / sqrt(Omega))
+// Integrals are Simpson sums over the same mesh ranges Quantum ESPRESSO uses.
+#pragma once
+#include <vector>
+
+#include "crystal/species.hpp"
+#include "numerics/radial_table.hpp"
+
+namespace ldft {
+
+class FormFactors {
+ public:
+  FormFactors() = default;
+  // qmax_rho: largest |G| of the density sphere; qmax_wfc: largest |k+G| of the wavefunction spheres.
+  FormFactors(const Species& sp, double qmax_rho, double qmax_wfc, double dq = 0.01);
+
+  RadialTable vloc_sr, rho_core, rho_atom;
+  std::vector<RadialTable> beta;
+  double vloc_g0 = 0.0;
+
+  // Direct quadrature at one q (the tables' definition; used to build them and by tests).
+  static double vloc_sr_at(const Species& sp, double q);
+  static double rho_core_at(const Species& sp, double q);
+  static double rho_atom_at(const Species& sp, double q);
+  static double beta_at(const Species& sp, int ibeta, double q);
+};
+
+}  // namespace ldft

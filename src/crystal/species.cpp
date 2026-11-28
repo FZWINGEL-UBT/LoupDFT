@@ -1,0 +1,190 @@
+#include "crystal/species.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <string_view>
+
+#include "core/constants.hpp"
+#include "core/error.hpp"
+
+namespace ldft {
+namespace {
+
+struct Elem {
+  bool found = false;
+  std::string_view attrs, body;
+};
+
+// First element <tag ...> ... </tag> (or <tag ... />) at or after `from`.
+Elem find_elem(std::string_view text, const std::string& tag, std::size_t from = 0) {
+  Elem e;
+  const std::string open = "<" + tag;
+  std::size_t p = from;
+  while (true) {
+    p = text.find(open, p);
+    if (p == std::string_view::npos) return e;
+    const char c = p + open.size() < text.size() ? text[p + open.size()] : '\0';
+    if (c == '>' || c == '/' || std::isspace(static_cast<unsigned char>(c))) break;
+    p += open.size();  // a longer tag with the same prefix (PP_BETA.1 vs PP_BETA.10)
+  }
+  const std::size_t gt = text.find('>', p);
+  LDFT_REQUIRE(gt != std::string_view::npos, "UPF: unterminated tag " << tag);
+  const bool self_closing = text[gt - 1] == '/';
+  e.found = true;
+  e.attrs = text.substr(p + open.size(), gt - (p + open.size()) - (self_closing ? 1 : 0));
+  if (!self_closing) {
+    const std::string close = "</" + tag + ">";
+    const std::size_t q = text.find(close, gt);
+    LDFT_REQUIRE(q != std::string_view::npos, "UPF: missing " << close);
+    e.body = text.substr(gt + 1, q - gt - 1);
+  }
+  return e;
+}
+
+// Value of attribute key="value" (or key='value'); empty if absent.
+std::string attr(std::string_view attrs, const std::string& key) {
+  std::size_t p = 0;
+  while ((p = attrs.find(key, p)) != std::string_view::npos) {
+    const bool start_ok = p == 0 || std::isspace(static_cast<unsigned char>(attrs[p - 1]));
+    std::size_t q = p + key.size();
+    while (q < attrs.size() && std::isspace(static_cast<unsigned char>(attrs[q]))) ++q;
+    if (start_ok && q < attrs.size() && attrs[q] == '=') {
+      ++q;
+      while (q < attrs.size() && std::isspace(static_cast<unsigned char>(attrs[q]))) ++q;
+      LDFT_REQUIRE(q < attrs.size() && (attrs[q] == '"' || attrs[q] == '\''), "UPF: malformed attribute " << key);
+      const char quote = attrs[q];
+      const std::size_t end = attrs.find(quote, q + 1);
+      LDFT_REQUIRE(end != std::string_view::npos, "UPF: malformed attribute " << key);
+      std::string v(attrs.substr(q + 1, end - q - 1));
+      const auto b = v.find_first_not_of(" \t\r\n");
+      const auto f = v.find_last_not_of(" \t\r\n");
+      return b == std::string::npos ? std::string() : v.substr(b, f - b + 1);
+    }
+    p += key.size();
+  }
+  return {};
+}
+
+bool truthy(const std::string& s) {
+  if (s.empty()) return false;
+  std::string t;
+  for (char c : s)
+    if (c != '.') t.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  return t == "t" || t == "true";
+}
+
+std::vector<double> reals(std::string_view body) {
+  std::vector<double> v;
+  std::string s(body);  // strtod needs a terminated buffer
+  // Fortran exponents may be written with D
+  for (char& c : s)
+    if (c == 'D' || c == 'd') c = 'E';
+  const char* p = s.c_str();
+  char* end = nullptr;
+  while (true) {
+    const double x = std::strtod(p, &end);
+    if (end == p) break;
+    v.push_back(x);
+    p = end;
+  }
+  return v;
+}
+
+}  // namespace
+
+Species Species::from_upf(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  LDFT_REQUIRE(in.good(), "cannot open pseudopotential file " << path);
+  std::stringstream ss;
+  ss << in.rdbuf();
+  const std::string text = ss.str();
+  LDFT_REQUIRE(text.find("<UPF version=\"2") != std::string::npos, "only UPF version 2 files are read: " << path);
+
+  Species sp;
+  sp.path = path;
+  const Elem head = find_elem(text, "PP_HEADER");
+  LDFT_REQUIRE(head.found, "UPF: no PP_HEADER in " << path);
+  sp.element = attr(head.attrs, "element");
+  sp.functional = attr(head.attrs, "functional");
+  sp.pseudo_type = attr(head.attrs, "pseudo_type");
+  LDFT_REQUIRE(!truthy(attr(head.attrs, "is_ultrasoft")) && !truthy(attr(head.attrs, "is_paw")) &&
+                   sp.pseudo_type != "US" && sp.pseudo_type != "USPP" && sp.pseudo_type != "PAW",
+               "ultrasoft and PAW data sets are not supported yet: " << path);
+  LDFT_REQUIRE(!truthy(attr(head.attrs, "has_so")), "fully relativistic pseudopotentials are not supported: " << path);
+  sp.zval = std::atof(attr(head.attrs, "z_valence").c_str());
+  sp.nlcc = truthy(attr(head.attrs, "core_correction"));
+  sp.lmax = std::atoi(attr(head.attrs, "l_max").c_str());
+  const int mesh = std::atoi(attr(head.attrs, "mesh_size").c_str());
+  const int nbeta = std::atoi(attr(head.attrs, "number_of_proj").c_str());
+  const int nwfc = std::atoi(attr(head.attrs, "number_of_wfc").c_str());
+  LDFT_REQUIRE(mesh > 0 && sp.zval > 0.0, "UPF: bad header in " << path);
+
+  auto field = [&](const std::string& tag, int expect) {
+    const Elem e = find_elem(text, tag);
+    LDFT_REQUIRE(e.found, "UPF: no " << tag << " in " << path);
+    std::vector<double> v = reals(e.body);
+    LDFT_REQUIRE(expect < 0 || static_cast<int>(v.size()) == expect,
+                 "UPF: " << tag << " has " << v.size() << " values, expected " << expect << " in " << path);
+    return v;
+  };
+
+  sp.r = field("PP_R", mesh);
+  sp.rab = field("PP_RAB", mesh);
+  sp.vloc = field("PP_LOCAL", mesh);
+  for (double& v : sp.vloc) v *= kRydbergToHartree;
+  if (sp.nlcc) sp.rho_core = field("PP_NLCC", mesh);
+  sp.rho_atom = field("PP_RHOATOM", mesh);
+
+  for (int ib = 1; ib <= nbeta; ++ib) {
+    const std::string tag = "PP_BETA." + std::to_string(ib);
+    const Elem e = find_elem(text, tag);
+    LDFT_REQUIRE(e.found, "UPF: no " << tag << " in " << path);
+    BetaProjector b;
+    b.l = std::atoi(attr(e.attrs, "angular_momentum").c_str());
+    b.rbeta = reals(e.body);
+    LDFT_REQUIRE(static_cast<int>(b.rbeta.size()) == mesh, "UPF: " << tag << " has the wrong length in " << path);
+    b.cutoff_index = std::atoi(attr(e.attrs, "cutoff_radius_index").c_str());
+    if (b.cutoff_index <= 0 || b.cutoff_index > mesh) b.cutoff_index = mesh;
+    LDFT_REQUIRE(b.l >= 0 && b.l <= 3, "UPF: projector with l = " << b.l << " in " << path);
+    sp.betas.push_back(std::move(b));
+  }
+  if (nbeta > 0) {
+    sp.dij = field("PP_DIJ", nbeta * nbeta);
+    for (double& v : sp.dij) v *= kRydbergToHartree;
+  }
+  for (int iw = 1; iw <= nwfc; ++iw) {
+    const std::string tag = "PP_CHI." + std::to_string(iw);
+    const Elem e = find_elem(text, tag);
+    if (!e.found) break;
+    AtomicWfc w;
+    w.l = std::atoi(attr(e.attrs, "l").c_str());
+    w.occupation = std::atof(attr(e.attrs, "occupation").c_str());
+    w.label = attr(e.attrs, "label");
+    w.rchi = reals(e.body);
+    if (static_cast<int>(w.rchi.size()) == mesh) sp.wfcs.push_back(std::move(w));
+  }
+  return sp;
+}
+
+int Species::msh() const {
+  const double rcut = 10.0;
+  int m = mesh();
+  for (int i = 0; i < mesh(); ++i) {
+    if (r[i] > rcut) {
+      m = i + 1;  // 1-based index of the first point beyond rcut
+      break;
+    }
+  }
+  return 2 * ((m + 1) / 2) - 1;
+}
+
+int Species::kkbeta() const {
+  int k = 0;
+  for (const auto& b : betas) k = std::max(k, b.cutoff_index);
+  return k;
+}
+
+}  // namespace ldft

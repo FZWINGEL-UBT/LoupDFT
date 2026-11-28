@@ -25,3 +25,26 @@ def reduce_dot(x: np.ndarray, y: np.ndarray) -> float:
     res = ctypes.c_double()
     check(lib().ldft_test_reduce_dot(ctypes.c_int64(x.size), ptr(x), ptr(y), ctypes.byref(res)))
     return res.value
+
+
+def special(xyz: np.ndarray, x: np.ndarray):
+    """Device solid harmonics (n, 16), their gradients (n, 16, 3) and spherical Bessel functions (n, 4)."""
+    xyz = np.ascontiguousarray(xyz, dtype=np.float64).reshape(-1, 3)
+    x = np.ascontiguousarray(x, dtype=np.float64)
+    n = len(x)
+    assert len(xyz) == n
+    ylm = np.empty((n, 16))
+    dylm = np.empty((n, 16, 3))
+    jl = np.empty((n, 4))
+    check(lib().ldft_test_special(ctypes.c_int64(n), ptr(xyz), ptr(x), ptr(ylm), ptr(dylm), ptr(jl)))
+    return ylm, dylm, jl
+
+
+def table_eval(system, species: int, kind: str, q: np.ndarray, ibeta: int = 0):
+    """Device interpolation of a radial table of `system` at q; returns (values, d/dq)."""
+    q = np.ascontiguousarray(q, dtype=np.float64)
+    val = np.empty_like(q)
+    der = np.empty_like(q)
+    check(lib().ldft_test_table_eval(system._h, species, kind.encode(), ibeta, ctypes.c_int64(q.size), ptr(q),
+                                     ptr(val), ptr(der)))
+    return val, der

@@ -1,0 +1,73 @@
+"""Shared test fixtures: pseudopotential files and a few small crystals (Bohr, fractional coordinates)."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import numpy as np
+
+PSEUDO_DIR = Path(os.environ.get("LOUPDFT_PSEUDO_DIR", Path.home() / "loupdft_pseudo"))
+
+UPF = {
+    "Si": "Si_ONCV_PBE-1.1.upf",
+    "O": "O_ONCV_PBE-1.0.upf",
+    "Ar": "Ar_ONCV_PBE-1.0.upf",
+    "Ag": "Ag_ONCV_PBE-1.0.upf",
+    "Li": "Li.upf",
+    "F": "F.upf",            # PBE, with non-linear core correction
+    "Fe": "Fe.pz-n-nc.UPF",  # LDA, with non-linear core correction
+    "Ga": "Ga_ONCV_LDA-1.0.upf",
+    "N": "N_ONCV_LDA-1.0.upf",
+}
+
+
+def upf(element: str) -> str:
+    p = PSEUDO_DIR / UPF[element]
+    if not p.exists():
+        raise FileNotFoundError(f"{p} missing: run tools/collect_pseudos.sh")
+    return str(p)
+
+
+def fcc_primitive(a: float) -> np.ndarray:
+    return 0.5 * a * np.array([[0.0, 1.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 0.0]])
+
+
+def bcc_primitive(a: float) -> np.ndarray:
+    return 0.5 * a * np.array([[-1.0, 1.0, 1.0], [1.0, -1.0, 1.0], [1.0, 1.0, -1.0]])
+
+
+def silicon(a: float = 10.2, displace: float = 0.0):
+    """Diamond Si, 2 atoms. `displace` shifts the second atom along (1, 0.3, -0.2) (fractional)."""
+    cell = fcc_primitive(a)
+    frac = np.array([[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]])
+    frac[1] += displace * np.array([1.0, 0.3, -0.2])
+    return dict(cell=cell, species=[upf("Si")], atom_species=[0, 0], frac=frac)
+
+
+def lif(a: float = 7.6, displace: float = 0.0):
+    """Rock-salt LiF, 2 atoms (F carries a non-linear core correction)."""
+    cell = fcc_primitive(a)
+    frac = np.array([[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]])
+    frac[1] += displace * np.array([1.0, -0.4, 0.3])
+    return dict(cell=cell, species=[upf("Li"), upf("F")], atom_species=[0, 1], frac=frac)
+
+
+def triclinic_sio(displace: float = 0.02):
+    """A low-symmetry Si2O2 cell for operator tests (not a real phase)."""
+    cell = np.array([[7.1, 0.3, -0.2], [0.9, 6.4, 0.5], [-0.4, 1.1, 8.3]])
+    frac = np.array([[0.02, 0.05, 0.01], [0.51, 0.47, 0.55], [0.27, 0.71, 0.22], [0.76, 0.24, 0.79]])
+    frac = frac + displace * np.array([[0.3, -0.2, 0.1], [0.0, 0.4, -0.3], [-0.1, 0.1, 0.5], [0.2, 0.0, -0.4]])
+    return dict(cell=cell, species=[upf("Si"), upf("O")], atom_species=[0, 0, 1, 1], frac=frac)
+
+
+def monkhorst_pack(n1: int, n2: int, n3: int, shift=(0, 0, 0)):
+    """Full Monkhorst-Pack grid (no symmetry reduction), fractional, with equal weights."""
+    pts = []
+    for i in range(n1):
+        for j in range(n2):
+            for k in range(n3):
+                pts.append([(i + 0.5 * shift[0]) / n1, (j + 0.5 * shift[1]) / n2, (k + 0.5 * shift[2]) / n3])
+    k = np.array(pts)
+    k = k - np.round(k)  # fold into (-0.5, 0.5]
+    return k, np.full(len(k), 1.0 / len(k))

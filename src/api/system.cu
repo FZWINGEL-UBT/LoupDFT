@@ -1,0 +1,129 @@
+#include "api/system.hpp"
+
+#include <cmath>
+#include <cstring>
+
+#include "core/error.hpp"
+
+namespace ldft {
+
+void System::set_d(const std::string& key, double v) {
+  if (key == "ecut") params.ecut = v;
+  else if (key == "arena_mb") params.arena_mb = v;
+  else LDFT_FAIL("unknown real parameter '" << key << "'");
+}
+
+void System::set_i(const std::string& key, int v) {
+  if (key == "fft1") params.fft[0] = v;
+  else if (key == "fft2") params.fft[1] = v;
+  else if (key == "fft3") params.fft[2] = v;
+  else if (key == "nbands") params.nbands = v;
+  else if (key == "nspin") params.nspin = v;
+  else LDFT_FAIL("unknown integer parameter '" << key << "'");
+}
+
+void System::set_s(const std::string& key, const std::string& v) {
+  if (key == "xc") params.xc = v;
+  else LDFT_FAIL("unknown string parameter '" << key << "'");
+}
+
+void System::commit() {
+  LDFT_REQUIRE(!committed(), "system already committed");
+  LDFT_REQUIRE(have_cell, "no cell set");
+  LDFT_REQUIRE(!atom_species.empty(), "no atoms set");
+  LDFT_REQUIRE(params.ecut > 0.0, "no plane-wave cutoff set (ecut)");
+  LDFT_REQUIRE(params.nspin == 1 || params.nspin == 2, "nspin must be 1 or 2");
+  if (kfrac.empty()) {
+    kfrac.push_back({{0.0, 0.0, 0.0}});
+    kweight.push_back(1.0);
+  }
+  lat = Lattice(cell);
+  atom_cart.clear();
+  nelec = 0.0;
+  for (int a = 0; a < natoms(); ++a) {
+    LDFT_REQUIRE(atom_species[a] >= 0 && atom_species[a] < static_cast<int>(species.size()),
+                 "atom " << a << " names species " << atom_species[a] << " which was not added");
+    atom_cart.push_back(lat.frac_to_cart(atom_frac[a]));
+    nelec += species[atom_species[a]].zval;
+  }
+  dev = std::make_unique<Device>(static_cast<std::size_t>(params.arena_mb * 1048576.0));
+  basis = std::make_unique<PwBasis>(*dev, lat, params.ecut, kfrac, kweight, params.fft);
+
+  const double qmax_rho = std::sqrt(8.0 * params.ecut) * 1.1;
+  const double qmax_wfc = std::sqrt(2.0 * params.ecut) * 1.1;
+  ff.clear();
+  for (const Species& sp : species) ff.emplace_back(sp, qmax_rho, qmax_wfc);
+}
+
+i64 System::get_i(const std::string& key) const {
+  LDFT_REQUIRE(committed(), "system not committed");
+  if (key == "nk") return basis->nk();
+  if (key == "npw_pad") return basis->npw_pad();
+  if (key == "npw_max") return basis->npw_max();
+  if (key == "ng") return basis->ng();
+  if (key == "fft1") return basis->fft_dims()[0];
+  if (key == "fft2") return basis->fft_dims()[1];
+  if (key == "fft3") return basis->fft_dims()[2];
+  if (key == "natoms") return natoms();
+  if (key == "nspecies") return static_cast<i64>(species.size());
+  if (key.rfind("npw:", 0) == 0) return basis->npw(std::stoi(key.substr(4)));
+  if (key.rfind("mesh:", 0) == 0) return species.at(std::stoi(key.substr(5))).mesh();
+  if (key.rfind("nbeta:", 0) == 0) return species.at(std::stoi(key.substr(6))).nbeta();
+  if (key.rfind("msh:", 0) == 0) return species.at(std::stoi(key.substr(4))).msh();
+  if (key.rfind("kkbeta:", 0) == 0) return species.at(std::stoi(key.substr(7))).kkbeta();
+  if (key.rfind("beta_l:", 0) == 0) {
+    // beta_l:<species>:<beta>
+    const auto p = key.find(':', 7);
+    return species.at(std::stoi(key.substr(7, p - 7))).betas.at(std::stoi(key.substr(p + 1))).l;
+  }
+  LDFT_FAIL("unknown integer query '" << key << "'");
+}
+
+double System::get_d(const std::string& key) const {
+  LDFT_REQUIRE(committed(), "system not committed");
+  if (key == "volume") return lat.volume();
+  if (key == "nelec") return nelec;
+  if (key == "arena_used_mb") return dev->arena().used() / 1048576.0;
+  if (key == "arena_high_mb") return dev->arena().high_water() / 1048576.0;
+  if (key.rfind("zval:", 0) == 0) return species.at(std::stoi(key.substr(5))).zval;
+  if (key.rfind("vloc_g0:", 0) == 0) return ff.at(std::stoi(key.substr(8))).vloc_g0;
+  LDFT_FAIL("unknown real query '" << key << "'");
+}
+
+namespace {
+template <class T>
+void copy_host(const std::vector<T>& v, void* buf, i64 bytes, const std::string& name) {
+  LDFT_REQUIRE(static_cast<i64>(v.size() * sizeof(T)) == bytes,
+               "array '" << name << "' has " << v.size() * sizeof(T) << " bytes, buffer has " << bytes);
+  std::memcpy(buf, v.data(), static_cast<std::size_t>(bytes));
+}
+}  // namespace
+
+void System::get_array(const std::string& name, int index, void* buf, i64 bytes) const {
+  LDFT_REQUIRE(committed(), "system not committed");
+  auto dev_copy = [&](const void* src, i64 n) {
+    LDFT_REQUIRE(n == bytes, "array '" << name << "' has " << n << " bytes, buffer has " << bytes);
+    dev->download(buf, src, static_cast<std::size_t>(n));
+  };
+  const i64 nk = basis->nk(), np = basis->npw_pad(), ng = basis->ng();
+  if (name == "rho_miller") return copy_host(basis->rho_sphere().miller, buf, bytes, name);
+  if (name == "rho_q2") return copy_host(basis->rho_sphere().q2, buf, bytes, name);
+  if (name == "sphere_miller") return copy_host(basis->sphere(index).miller, buf, bytes, name);
+  if (name == "sphere_q2") return copy_host(basis->sphere(index).q2, buf, bytes, name);
+  if (name == "d_fft_index") return dev_copy(basis->d_fft_index(), nk * np * sizeof(i32));
+  if (name == "d_kin") return dev_copy(basis->d_kin(), nk * np * sizeof(double));
+  if (name == "d_kpg") return dev_copy(basis->d_kpg(), nk * np * 3 * sizeof(double));
+  if (name == "d_rho_index") return dev_copy(basis->d_rho_index(), ng * sizeof(i32));
+  if (name == "d_rho_g") return dev_copy(basis->d_rho_g(), ng * 3 * sizeof(double));
+  const Species& sp = species.at(index < static_cast<int>(species.size()) ? index : 0);
+  if (name == "sp_r") return copy_host(sp.r, buf, bytes, name);
+  if (name == "sp_rab") return copy_host(sp.rab, buf, bytes, name);
+  if (name == "sp_vloc") return copy_host(sp.vloc, buf, bytes, name);
+  if (name == "sp_rho_atom") return copy_host(sp.rho_atom, buf, bytes, name);
+  if (name == "sp_rho_core") return copy_host(sp.rho_core, buf, bytes, name);
+  if (name == "sp_dij") return copy_host(sp.dij, buf, bytes, name);
+  if (name.rfind("sp_rbeta:", 0) == 0) return copy_host(sp.betas.at(std::stoi(name.substr(9))).rbeta, buf, bytes, name);
+  LDFT_FAIL("unknown array '" << name << "'");
+}
+
+}  // namespace ldft

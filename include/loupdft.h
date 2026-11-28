@@ -23,6 +23,33 @@ extern "C" {
 const char* ldft_version(void);
 const char* ldft_last_error(void);
 
+/* ---- A calculation ------------------------------------------------------------------- */
+
+typedef struct ldft_system ldft_system;
+
+ldft_system* ldft_system_new(void);
+void ldft_system_free(ldft_system* s);
+
+/* cell: 3x3, rows are the lattice vectors (Bohr). */
+int ldft_system_set_cell(ldft_system* s, const double* cell);
+/* Adds a species from a UPF file; species are numbered in the order they are added. */
+int ldft_system_add_species(ldft_system* s, const char* upf_path);
+/* species[natoms]: species number of each atom; frac[natoms][3]: fractional coordinates. */
+int ldft_system_set_atoms(ldft_system* s, int natoms, const int* species, const double* frac);
+/* kfrac[nk][3] in reciprocal-lattice units; weights sum to 1. Default: Gamma only. */
+int ldft_system_set_kpoints(ldft_system* s, int nk, const double* kfrac, const double* weights);
+/* Parameters by name. Real: ecut (Ha), arena_mb. Integer: fft1 fft2 fft3 nbands nspin. String: xc. */
+int ldft_system_set_d(ldft_system* s, const char* key, double value);
+int ldft_system_set_i(ldft_system* s, const char* key, int value);
+int ldft_system_set_s(ldft_system* s, const char* key, const char* value);
+/* Builds the basis, the tables and the device state. */
+int ldft_system_commit(ldft_system* s);
+
+/* Introspection (tests and tools): named integers, reals and arrays of a committed system. */
+int ldft_system_get_i(const ldft_system* s, const char* key, int64_t* value);
+int ldft_system_get_d(const ldft_system* s, const char* key, double* value);
+int ldft_system_get_array(const ldft_system* s, const char* name, int index, void* buf, int64_t bytes);
+
 /* ---- Test hooks (operator-level gates; not a stable interface) ------------------------ */
 
 /* Batched dense 3D FFT of [batch][n1][n2][n3] complex data. direction: +1 inverse (exp(+i)),
@@ -31,6 +58,14 @@ int ldft_test_fft3d(int n1, int n2, int n3, int batch, int direction, int single
 
 /* Sum of f(i) = x[i] * y[i] over n doubles through the device reduction (checks parallel_for / reduce_sum). */
 int ldft_test_reduce_dot(int64_t n, const double* x, const double* y, double* result);
+
+/* Device evaluation of the special functions: xyz[n][3] -> solid harmonics ylm[n][16] and their
+ * gradients dylm[n][16][3]; x[n] -> spherical Bessel functions jl[n][4] (l = 0..3). */
+int ldft_test_special(int64_t n, const double* xyz, const double* x, double* ylm, double* dylm, double* jl);
+
+/* Device interpolation of a species' radial table at q[n]. kind: vloc_sr, rho_core, rho_atom, beta. */
+int ldft_test_table_eval(const ldft_system* s, int species, const char* kind, int ibeta, int64_t n, const double* q,
+                         double* val, double* deriv);
 
 #ifdef __cplusplus
 }

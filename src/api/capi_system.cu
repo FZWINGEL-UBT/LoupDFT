@@ -1,0 +1,74 @@
+// Layer 5 (api): the C interface of the system object.
+#include "api/guard.hpp"
+#include "api/system.hpp"
+#include "loupdft.h"
+
+using namespace ldft;
+
+struct ldft_system {
+  System sys;
+};
+
+extern "C" {
+
+ldft_system* ldft_system_new(void) {
+  ldft_system* s = nullptr;
+  guarded([&] { s = new ldft_system(); });
+  return s;
+}
+
+void ldft_system_free(ldft_system* s) { delete s; }
+
+int ldft_system_set_cell(ldft_system* s, const double* cell) {
+  return guarded([&] {
+    for (int i = 0; i < 3; ++i)
+      for (int j = 0; j < 3; ++j) s->sys.cell.m[i][j] = cell[3 * i + j];
+    s->sys.have_cell = true;
+  });
+}
+
+int ldft_system_add_species(ldft_system* s, const char* upf_path) {
+  return guarded([&] { s->sys.species.push_back(Species::from_upf(upf_path)); });
+}
+
+int ldft_system_set_atoms(ldft_system* s, int natoms, const int* species, const double* frac) {
+  return guarded([&] {
+    LDFT_REQUIRE(natoms > 0, "natoms must be positive");
+    s->sys.atom_species.assign(species, species + natoms);
+    s->sys.atom_frac.resize(natoms);
+    for (int a = 0; a < natoms; ++a) s->sys.atom_frac[a] = {{frac[3 * a], frac[3 * a + 1], frac[3 * a + 2]}};
+  });
+}
+
+int ldft_system_set_kpoints(ldft_system* s, int nk, const double* kfrac, const double* weights) {
+  return guarded([&] {
+    LDFT_REQUIRE(nk > 0, "nk must be positive");
+    s->sys.kfrac.resize(nk);
+    for (int k = 0; k < nk; ++k) s->sys.kfrac[k] = {{kfrac[3 * k], kfrac[3 * k + 1], kfrac[3 * k + 2]}};
+    s->sys.kweight.assign(weights, weights + nk);
+  });
+}
+
+int ldft_system_set_d(ldft_system* s, const char* key, double v) {
+  return guarded([&] { s->sys.set_d(key, v); });
+}
+int ldft_system_set_i(ldft_system* s, const char* key, int v) {
+  return guarded([&] { s->sys.set_i(key, v); });
+}
+int ldft_system_set_s(ldft_system* s, const char* key, const char* v) {
+  return guarded([&] { s->sys.set_s(key, v); });
+}
+int ldft_system_commit(ldft_system* s) {
+  return guarded([&] { s->sys.commit(); });
+}
+int ldft_system_get_i(const ldft_system* s, const char* key, int64_t* v) {
+  return guarded([&] { *v = s->sys.get_i(key); });
+}
+int ldft_system_get_d(const ldft_system* s, const char* key, double* v) {
+  return guarded([&] { *v = s->sys.get_d(key); });
+}
+int ldft_system_get_array(const ldft_system* s, const char* name, int index, void* buf, int64_t bytes) {
+  return guarded([&] { s->sys.get_array(name, index, buf, bytes); });
+}
+
+}  // extern "C"

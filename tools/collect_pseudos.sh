@@ -1,0 +1,13 @@
+#!/bin/bash
+# Copy the norm-conserving UPF files already on this PC (shipped with Quantum ESPRESSO 7.5) into the
+# folder the tests read (LOUPDFT_PSEUDO_DIR, default ~/loupdft_pseudo). Nothing is downloaded.
+set -euo pipefail
+DST=${LOUPDFT_PSEUDO_DIR:-$HOME/loupdft_pseudo}
+QE=/mnt/d/Margraf/ResearchModule/qe-7.5-ReleasePack/qe-7.5
+mkdir -p "$DST"
+cp -n "$QE"/QEHeat/examples/pseudo/{Si_ONCV_PBE-1.1.upf,O_ONCV_PBE-1.0.upf,Ar_ONCV_PBE-1.0.upf,H_HSCV_PBE-1.0.upf,O_HSCV_PBE-1.0.upf} "$DST"/
+cp -n "$QE"/GWW/examples/example04/Ag_ONCV_PBE-1.0.upf "$DST"/
+cp -n "$QE"/EPW/examples/gan/pp/{Ga_ONCV_LDA-1.0.upf,N_ONCV_LDA-1.0.upf} "$DST"/
+cp -n "$QE"/EPW/examples/lif_hdf5/pseudos/{Li.upf,F.upf} "$DST"/
+cp -n "$QE"/pseudo/{B-PBE.upf,N-PBE.upf,S-PBE.upf,Mo-PBE.upf,Si_r.upf,Fe.pz-n-nc.UPF} "$DST"/
+ls -la "$DST"
