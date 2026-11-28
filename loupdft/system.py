@@ -249,6 +249,17 @@ class System:
         n = self.get_i("nsym")
         return self.array("sym_rot", np.int32, (n, 3, 3)), self.array("sym_trans", np.float64, (n, 3))
 
+    @property
+    def invariant_operations(self):
+        """(rotations (n, 3, 3) int, translations (n, 3), atom images (n, natoms)) in fractional coordinates:
+        the operations of the crystal at its present positions under which the calculation as discretised
+        (FFT grids, k-point mesh) is invariant, whether or not the system uses symmetry. An explicit list of
+        k-points other than Gamma alone leaves the identity."""
+        n = self.get_i("invariant_nsym")
+        nat = len(self.atom_species)
+        return (self.array("invariant_rot", np.int32, (n, 3, 3)), self.array("invariant_trans", np.float64, (n, 3)),
+                self.array("invariant_map", np.int32, (n, nat)))
+
     def profile(self) -> str:
         """Wall time per phase (needs the parameter profile=1 at construction)."""
         L = lib()

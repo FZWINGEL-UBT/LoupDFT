@@ -208,6 +208,17 @@ std::size_t System::estimate_arena_bytes() const {
   return static_cast<std::size_t>(bytes * 1.2) + (96u << 20);
 }
 
+Symmetry System::invariant_operations() const {
+  LDFT_REQUIRE(committed(), "system not committed");
+  const bool at_gamma = kfrac.size() == 1 && kfrac[0][0] == 0.0 && kfrac[0][1] == 0.0 && kfrac[0][2] == 0.0;
+  if (!have_kmesh && !at_gamma)  // the identity, with its atom map
+    return Symmetry::from_ops(lat, atom_species, atom_frac, {SymOp{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}, {0.0, 0.0, 0.0}}});
+  Symmetry s = Symmetry::find(lat, atom_species, atom_frac).grid_compatible(basis->fft_dims());
+  if (basis_w) s = s.grid_compatible(basis_w->fft_dims());
+  if (have_kmesh) s = s.mesh_compatible(kmesh, kshift, true);
+  return s;
+}
+
 const std::string& System::profile_report() {
   LDFT_REQUIRE(committed(), "system not committed");
   profile_text = dev->profiler().report();
@@ -720,6 +731,7 @@ i64 System::get_i(const std::string& key) const {
   LDFT_REQUIRE(committed(), "system not committed");
   if (key == "nk") return basis->nk();
   if (key == "nsym") return symmetry.nops();
+  if (key == "invariant_nsym") return invariant_operations().nops();
   if (key == "hubbard_nmax") return hubbard ? hubbard->nmax() : 0;
   if (key == "scf_converged") return last_scf.converged ? 1 : 0;
   if (key == "scf_restarted") return scf_driver->restarted() ? 1 : 0;
@@ -837,6 +849,22 @@ void System::get_array(const std::string& name, int index, void* buf, i64 bytes)
         for (int j = 0; j < 3; ++j) rot.push_back(symmetry.op(s).w[i][j]);
       }
     if (name == "sym_rot") return copy_host(rot, buf, bytes, name);
+    return copy_host(tr, buf, bytes, name);
+  }
+  if (name == "invariant_rot" || name == "invariant_trans" || name == "invariant_map") {
+    // [n][3][3] integers, [n][3] reals, [n][natoms] integers (the atom an operation sends each atom to)
+    const Symmetry s = invariant_operations();
+    std::vector<i32> rot, map;
+    std::vector<double> tr;
+    for (int o = 0; o < s.nops(); ++o) {
+      for (int i = 0; i < 3; ++i) {
+        tr.push_back(s.op(o).t[i]);
+        for (int j = 0; j < 3; ++j) rot.push_back(s.op(o).w[i][j]);
+      }
+      for (int a = 0; a < natoms(); ++a) map.push_back(s.image(o, a));
+    }
+    if (name == "invariant_rot") return copy_host(rot, buf, bytes, name);
+    if (name == "invariant_map") return copy_host(map, buf, bytes, name);
     return copy_host(tr, buf, bytes, name);
   }
   if (name == "forces") return vec3s(last_forces.total);
