@@ -245,7 +245,8 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   along the bands with something to gain (in the tail). Eighth review (of `0ec5413`): search vectors
   orthonormal in the small Rayleigh-Ritz problem, elastic constants, `adopt` through the stars of the
   source's k-points. Ninth (a study of what ten times faster would take): repeated cells calculated as
-  their motif. 382 tests at `4693921`. Not ported, with the reviews' numbers, in section 10.
+  their motif (`fold=True` in the ASE calculator). 382 tests at `4693921`. Not ported, with the reviews'
+  numbers, in section 10.
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -674,18 +675,19 @@ LiF64 r2SCAN from 11 to 12 steps in one run and not in others). Switches are the
 
 SCF of a cold start, seconds (single runs up to `0ec5413`, then the median of five starts):
 
-| System | `2d16bab` | `0a25d90` | `0ec5413` | `ffb07c2` |
-| --- | --- | --- | --- | --- |
-| Si64 PBE | 2.22 | 1.95 | 1.88 | 1.82 |
-| Si64 r2SCAN | 2.27 | 2.20 | 2.07 | 2.00 |
-| LiF64 PBE | 2.19 | 2.11 | 1.59 | 1.55 |
-| LiF64 r2SCAN | 2.84 | 2.77 | 1.89 to 2.32 | 1.81 |
-| Li54 PBE | 0.91 | 0.90 | 1.03 | 0.95 |
-| Si216 PBE | 59.4 | 36.5 | 28.8 | 27.6 |
-| O2 r2SCAN (16 Bohr box) | | 1.02 | 0.91 | 0.85 |
+| System | `2d16bab` | `0a25d90` | `0ec5413` | `ffb07c2` | `4693921` |
+| --- | --- | --- | --- | --- | --- |
+| Si64 PBE | 2.22 | 1.95 | 1.88 | 1.82 | 1.82 |
+| Si64 r2SCAN | 2.27 | 2.20 | 2.07 | 2.00 | 1.92 |
+| LiF64 PBE | 2.19 | 2.11 | 1.59 | 1.55 | 1.49 |
+| LiF64 r2SCAN | 2.84 | 2.77 | 1.89 to 2.32 | 1.81 | 1.74 |
+| Li54 PBE | 0.91 | 0.90 | 1.03 | 0.95 | 0.94 |
+| Si216 PBE | 59.4 | 36.5 | 28.8 | 27.6 | 25.8 |
+| O2 r2SCAN (16 Bohr box) | | 1.02 | 0.91 | 0.85 | 0.82 |
 
 `0a25d90`: orthonormalisation by products, emulated products. `0ec5413`: search directions, orbits, real
 transforms, the narrower search block of the tail. `ffb07c2`: no block copies, blocked Cholesky.
+`4693921`: search vectors orthonormal in the small problem.
 A step along a path (atoms moved by 0.01 Bohr; `tools/bench_path.py`): Si64 PBE 1.78 -> 1.53 s warm
 (2.5 s cold), LiF64 PBE 1.95 -> 1.27 s (1.7 s cold), LiF64 r2SCAN 2.16 -> 1.58 s (2.1 s cold); a
 restart now begins with the last run's occupations, so its first solve has the new search directions.
@@ -714,9 +716,18 @@ What each switch is worth (five starts, median SCF seconds at `ffb07c2`; the def
   crystal** (11 to 13 steps instead of 11): at Gamma its shells are closed, no occupation is fractional and
   the guard does not hold the diagonal back; a displaced Li54 has fractional occupations and keeps the
   kinetic form (path benchmark: identical times). With the diagonal from the first solve on (`precond=2`)
-  silicon and iron gain another 5 to 19% and a displaced Li54 loses 7 to 10%; the guard stays until the
-  metals are understood (a regulariser that follows the band's kinetic energy, `precond_ekin`, is in as
-  an experiment).
+  silicon and iron gain another 3 to 19% and H2 in its box loses nothing (0.39 s against 0.40 s; the
+  seventh review's 32 steps do not occur here), but LiF64 r2SCAN and O2 lose 5% and a displaced Li54 7 to
+  24% (cold and warm steps of its path): the guard stays. Two ways of telling lithium apart were tried and
+  dropped: a regulariser that follows the band's kinetic energy made single starts take 26 and 28 steps,
+  and the kinetic form for bands of low kinetic energy changed nothing (this Li pseudopotential keeps the
+  1s shell: 54 of the 81 occupied bands are semicore states).
+- **Search vectors orthonormal in the small problem** (`search_metric`, single-precision phase; against
+  the tall orthonormalisation, five starts at `4693921`): Si64 r2SCAN 2.00 -> 1.92 s, LiF64 PBE 1.55 ->
+  1.48 s, LiF64 r2SCAN 1.81 -> 1.74 s, LiF8 2x2x2 0.424 -> 0.403 s, O2 0.854 -> 0.822 s, GaN 0.115 ->
+  0.108 s, Si216 27.8 -> 25.8 s; Si64 PBE unchanged in the median (1.82 s; a start in five takes a step
+  more, the fastest goes from 1.75 to 1.65 s). The single-precision orthonormalisation of Si64 fell from
+  0.285 s to 0.114 s plus 0.044 s for the metric.
 - **Narrower search block in the tail** (`shrink`): 2 to 5% on 64 atoms, 12% on Si216 (32.6 -> 28.8 s);
   in the single-precision phase as well (`shrink=2`) it costs SCF steps (Si64: 2.46 and 2.53 s).
 - **Real transforms of the density grid**: 1 to 2% on 64 atoms, 4.5% on O2 in its box.
@@ -830,14 +841,14 @@ Done since the list of the night before: the narrower search block, the Ewald pa
 bands, Hubbard shells with real wavefunctions, molecules in the timing set. Open, with the measurements
 that exist:
 - The search directions on metals (section 9): the diagonal costs steps on perfect-crystal Li54 and helps
-  iron; a rule that tells them apart, or a regulariser that follows the band (`precond_ekin`).
+  iron; a rule that tells them apart is missing (two were tried).
 - r2SCAN evaluated once per symmetry orbit of grid points (eighth review: 3.7% of a whole calculation at
   twelve times the cutoff, 1.5% at four times).
 - Field transforms on the grid of the primitive translations (eighth review: a 64^3 field of an fcc
   crystal in its cubic cell on 64 x 32 x 32 points, 2.5 to 3.1 times on the transform chain; not yet in an
   SCF).
-- Ewald with phases factored by Miller axis (eighth review: 15.8 -> 5.8 ms for 512 atoms, once per
-  geometry); projector columns updated only for the atoms that moved (12.8 -> 3.7 ms on Si64).
+- Projector columns updated only for the atoms that moved (eighth review: 12.8 -> 3.7 ms on Si64, for
+  workflows that move one atom at a time). (The Ewald phases factored by Miller axis are in.)
 - Occupation searches that skip saturated smearing tails (seventh review: 27 -> 9 ms for 51200 states on a
   CPU), a spin sector seeded for molecules (seventh review, needs a known moment).
 - Folding (`loupdft/folding.py`; `fold=True` in the ASE calculator, off by default because the electronic

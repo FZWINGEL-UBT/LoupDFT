@@ -74,9 +74,9 @@ Measured on one RTX 4000 Ada (20 GB), SCF to 1e-9 Ha/atom from a cold start (see
 
 | System | PBE | r2SCAN |
 | --- | --- | --- |
-| Si, 64 atoms, Gamma point, 153 bands, 23.6k plane waves | 1.8 s | 2.0 s |
-| Si, 216 atoms, Gamma point, 518 bands, 79.5k plane waves | 28 s | |
-| LiF, 64 atoms, 30 Ha cutoff | 1.55 s | 1.8 s |
+| Si, 64 atoms, Gamma point, 153 bands, 23.6k plane waves | 1.8 s | 1.9 s |
+| Si, 216 atoms, Gamma point, 518 bands, 79.5k plane waves | 26 s | |
+| LiF, 64 atoms, 30 Ha cutoff | 1.5 s | 1.7 s |
 | Li, 54 atoms (metal) | 0.95 s | |
 | Si, 8 atoms, 3x3x3 mesh with symmetry | | 0.42 s |
 | Si, 2 atoms, 8x8x8 mesh (29 k-points) | | 0.12 s |
