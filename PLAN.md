@@ -111,5 +111,9 @@ A file includes only its own layer and lower ones. One class per file.
 - **Net force.** QE subtracts the mean force. The engine reports the raw analytic derivative, which carries
   the grid's egg-box net force (7e-4 Ha/Bohr for LiF with core correction at 18 Ha cutoff); comparisons
   with QE remove the mean.
-- **Eigensolver.** The two-block Davidson (X, W) reduces residuals by about 0.65 per iteration from random
-  vectors; a faster scheme (a third block or Chebyshev filtering) belongs to the performance stage.
+- **Eigensolvers (H applications per band, measured 28 Nov 2026).** Fixed potential, triclinic Si2O2,
+  10 Ha, residual 1e-8 from random vectors: two-block Davidson 47; CheFSI 141 / 111 / 103 at degree
+  6 / 10 / 16. SCF to 1e-10 Ha: Davidson 54-71 (Si, LiF); CheFSI with one filter per SCF step 212-275 (Si)
+  and about 900 (LiF, 63 SCF steps at degree 12). Unpreconditioned Chebyshev filtering pays for the wide
+  plane-wave spectrum; Davidson is the default, CheFSI the option where the Rayleigh-Ritz cost rules
+  (thousands of bands). A third (conjugate) block for Davidson is a candidate for the performance stage.

@@ -1,0 +1,223 @@
+#include "solvers/chefsi.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <random>
+#include <utility>
+
+#include "core/parallel_for.cuh"
+#include "numerics/blas.hpp"
+#include "numerics/dense_batched.hpp"
+#include "solvers/subspace.hpp"
+
+namespace ldft {
+
+Chefsi::Chefsi(Device& dev, Hamiltonian& ham, int nband, int degree)
+    : dev_(dev), ham_(ham), nb_(nband), nks_(ham.nks()), npw_(ham.basis().npw_pad()), degree_(degree) {
+  LDFT_REQUIRE(nband > 0 && degree >= 2, "CheFSI: nband must be positive and the degree at least 2");
+  Arena& ar = dev.arena();
+  const i64 n = static_cast<i64>(nks_) * nb_ * npw_;
+  x_ = ar.alloc_zero<c64>(n);
+  y_ = ar.alloc_zero<c64>(n);
+  z_ = ar.alloc_zero<c64>(n);
+  hx_ = ar.alloc_zero<c64>(n);
+  d_eps_ = ar.alloc_zero<double>(static_cast<i64>(nks_) * nb_);
+  eps_.assign(static_cast<std::size_t>(nks_) * nb_, 0.0);
+}
+
+void Chefsi::randomize(unsigned seed) {
+  const PwBasis& basis = ham_.basis();
+  const int nk = basis.nk();
+  std::vector<c64> h(static_cast<std::size_t>(nks_) * nb_ * npw_, c64{0.0, 0.0});
+  std::mt19937_64 gen(seed);
+  std::normal_distribution<double> dist(0.0, 1.0);
+  for (int ks = 0; ks < nks_; ++ks) {
+    const GSphere& s = basis.sphere(ks % nk);
+    for (int b = 0; b < nb_; ++b)
+      for (int g = 0; g < s.n(); ++g) {
+        const double damp = 1.0 / (1.0 + 0.5 * s.q2[g]);
+        h[(static_cast<std::size_t>(ks) * nb_ + b) * npw_ + g] = c64{dist(gen) * damp, dist(gen) * damp};
+      }
+  }
+  dev_.upload(x_, h.data(), h.size() * sizeof(c64));
+  have_ritz_ = false;
+}
+
+std::vector<double> Chefsi::upper_bounds(int steps, unsigned seed) {
+  // Lanczos on one vector per channel; bound = Gershgorin bound of the tridiagonal matrix + last beta.
+  const PwBasis& basis = ham_.basis();
+  const int nks = nks_, npw = npw_, nk = basis.nk();
+  ArenaScope scope(dev_.arena());
+  Arena& ar = dev_.arena();
+  const i64 n = static_cast<i64>(nks) * npw;
+  c64* v = ar.alloc<c64>(n);
+  c64* vp = ar.alloc_zero<c64>(n);
+  c64* w = ar.alloc<c64>(n);
+  double* d_s = ar.alloc<double>(nks);
+  {
+    std::vector<c64> h(static_cast<std::size_t>(n), c64{0.0, 0.0});
+    std::mt19937_64 gen(seed + 7919u);
+    std::normal_distribution<double> dist(0.0, 1.0);
+    for (int ks = 0; ks < nks; ++ks) {
+      const int m = basis.npw(ks % nk);
+      double nrm = 0.0;
+      for (int g = 0; g < m; ++g) {
+        c64 c{dist(gen), dist(gen)};
+        h[static_cast<std::size_t>(ks) * npw + g] = c;
+        nrm += norm2(c);
+      }
+      nrm = 1.0 / std::sqrt(nrm);
+      for (int g = 0; g < m; ++g) h[static_cast<std::size_t>(ks) * npw + g] = h[static_cast<std::size_t>(ks) * npw + g] * nrm;
+    }
+    dev_.upload(v, h.data(), h.size() * sizeof(c64));
+  }
+  std::vector<double> alpha(static_cast<std::size_t>(nks) * steps), beta(static_cast<std::size_t>(nks) * (steps + 1), 0.0);
+  std::vector<double> hs(nks);
+  double* d_b = ar.alloc_zero<double>(nks);
+  for (int j = 0; j < steps; ++j) {
+    ham_.apply(v, w, 1);
+    // alpha = Re <v|w>
+    reduce_rows(dev_, nks, npw, [=] __device__(i64 ks, i64 g) {
+      const c64 a = v[ks * npw + g], b = w[ks * npw + g];
+      return a.re * b.re + a.im * b.im;
+    }, d_s);
+    dev_.download(hs.data(), d_s, nks * sizeof(double));
+    for (int ks = 0; ks < nks; ++ks) alpha[static_cast<std::size_t>(ks) * steps + j] = hs[ks];
+    // w <- w - alpha v - beta v_prev ; beta_next = |w|
+    parallel_for(dev_, n, [=] __device__(i64 i) {
+      const i64 ks = i / npw;
+      w[i] = w[i] - v[i] * d_s[ks] - vp[i] * d_b[ks];
+    });
+    reduce_rows(dev_, nks, npw, [=] __device__(i64 ks, i64 g) { return norm2(w[ks * npw + g]); }, d_b);
+    dev_.download(hs.data(), d_b, nks * sizeof(double));
+    for (int ks = 0; ks < nks; ++ks) {
+      hs[ks] = std::sqrt(hs[ks]);
+      beta[static_cast<std::size_t>(ks) * (steps + 1) + j + 1] = hs[ks];
+    }
+    dev_.upload(d_b, hs.data(), nks * sizeof(double));
+    // v_prev <- v, v <- w / beta
+    parallel_for(dev_, n, [=] __device__(i64 i) {
+      const double b = d_b[i / npw];
+      vp[i] = v[i];
+      v[i] = b > 0.0 ? w[i] * (1.0 / b) : c64{0.0, 0.0};
+    });
+  }
+  std::vector<double> bound(nks);
+  for (int ks = 0; ks < nks; ++ks) {
+    double b = -1e300;
+    for (int j = 0; j < steps; ++j) {
+      const double bl = beta[static_cast<std::size_t>(ks) * (steps + 1) + j];
+      const double br = j + 1 < steps ? beta[static_cast<std::size_t>(ks) * (steps + 1) + j + 1] : 0.0;
+      b = std::max(b, alpha[static_cast<std::size_t>(ks) * steps + j] + bl + br);
+    }
+    bound[ks] = b + beta[static_cast<std::size_t>(ks) * (steps + 1) + steps];
+  }
+  return bound;
+}
+
+EigenResult Chefsi::solve(const EigenOptions& opt) {
+  const int nb = nb_, nks = nks_, npw = npw_;
+  const int nconv = opt.nconv > 0 ? std::min(opt.nconv, nb) : nb;
+  const i64 sx = static_cast<i64>(nb) * npw, sg = static_cast<i64>(nb) * nb;
+  const i64 nvec = static_cast<i64>(nks) * nb;
+  const i64 ntot = nvec * npw;
+  EigenResult res;
+  ArenaScope scope(dev_.arena());
+  Arena& ar = dev_.arena();
+  c64* hs = ar.alloc<c64>(nks * sg);
+  double* d_norm = ar.alloc<double>(nvec);
+  double* d_par = ar.alloc<double>(static_cast<i64>(nks) * 3);  // per channel: c, e, sigma1
+  double* d_coef = ar.alloc<double>(static_cast<i64>(nks) * 2);
+  std::vector<double> norms(nvec), par(static_cast<std::size_t>(nks) * 3);
+
+  // Rayleigh-Ritz of the current block: orthonormalise, H x, rotate; returns the residual maximum
+  auto rayleigh_ritz = [&]() {
+    orthonormalize(dev_, x_, nks, nb, npw);
+    ham_.apply(x_, hx_, nb);
+    gemm_batched(dev_, 'C', 'N', nb, nb, npw, c64{1.0, 0.0}, x_, npw, sx, hx_, npw, sx, c64{0.0, 0.0}, hs, nb, sg, nks);
+    heev_batched(dev_, hs, nb, d_eps_, nks);
+    gemm_batched(dev_, 'N', 'N', npw, nb, nb, c64{1.0, 0.0}, x_, npw, sx, hs, nb, sg, c64{0.0, 0.0}, y_, npw, sx, nks);
+    gemm_batched(dev_, 'N', 'N', npw, nb, nb, c64{1.0, 0.0}, hx_, npw, sx, hs, nb, sg, c64{0.0, 0.0}, z_, npw, sx, nks);
+    dev_.sync();
+    std::swap(x_, y_);
+    std::swap(hx_, z_);
+    dev_.download(eps_.data(), d_eps_, eps_.size() * sizeof(double));
+    c64 *x = x_, *hx = hx_;
+    double* eps = d_eps_;
+    reduce_rows(dev_, nvec, npw, [=] __device__(i64 v, i64 g) {
+      const c64 r = hx[v * npw + g] - x[v * npw + g] * eps[v];
+      return norm2(r);
+    }, d_norm);
+    dev_.download(norms.data(), d_norm, nvec * sizeof(double));
+    double rmax = 0.0;
+    for (int ks = 0; ks < nks; ++ks)
+      for (int b = 0; b < nconv; ++b) rmax = std::max(rmax, std::sqrt(norms[static_cast<std::size_t>(ks) * nb + b]));
+    return rmax;
+  };
+
+  // the potential may have changed since the last call: refresh H x and the Ritz values
+  res.max_residual = rayleigh_ritz();
+  have_ritz_ = true;
+  const std::vector<double> upper = upper_bounds(10, 12345u);
+
+  for (int it = 0;; ++it) {
+    res.iterations = it;
+    if (res.max_residual <= opt.tol) {
+      res.converged = true;
+      break;
+    }
+    if (it >= opt.max_iter) break;
+
+    // filter bounds per channel: damp [a, b], a = highest Ritz value of the block; a0 = lowest
+    for (int ks = 0; ks < nks; ++ks) {
+      const double a0 = eps_[static_cast<std::size_t>(ks) * nb];
+      double a = eps_[static_cast<std::size_t>(ks) * nb + nb - 1];
+      const double b = std::max(upper[ks], a + 1e-3);
+      if (a <= a0) a = a0 + 1e-3 * (b - a0);
+      const double e = 0.5 * (b - a), c = 0.5 * (b + a);
+      par[3 * ks] = c;
+      par[3 * ks + 1] = e;
+      par[3 * ks + 2] = e / (a0 - c);  // sigma_1
+    }
+    dev_.upload(d_par, par.data(), par.size() * sizeof(double));
+
+    // y = (H x - c x) sigma1 / e      (hx_ holds H x from the Rayleigh-Ritz step)
+    {
+      c64 *x = x_, *y = y_, *hx = hx_;
+      parallel_for(dev_, ntot, [=] __device__(i64 i) {
+        const i64 ks = (i / npw) / nb;
+        const double c = d_par[3 * ks], e = d_par[3 * ks + 1], s1 = d_par[3 * ks + 2];
+        y[i] = (hx[i] - x[i] * c) * (s1 / e);
+      });
+    }
+    // three-term recurrence; sigma is advanced on the host (scalars per channel)
+    std::vector<double> sigma(nks), sigma2(nks), coef(static_cast<std::size_t>(nks) * 2);
+    for (int ks = 0; ks < nks; ++ks) sigma[ks] = par[3 * ks + 2];
+    for (int k = 2; k <= degree_; ++k) {
+      for (int ks = 0; ks < nks; ++ks) {
+        const double s1 = par[3 * ks + 2];
+        sigma2[ks] = 1.0 / (2.0 / s1 - sigma[ks]);
+        coef[2 * ks] = 2.0 * sigma2[ks] / par[3 * ks + 1];  // multiplies (H y - c y)
+        coef[2 * ks + 1] = sigma[ks] * sigma2[ks];          // multiplies x
+        sigma[ks] = sigma2[ks];
+      }
+      dev_.upload(d_coef, coef.data(), coef.size() * sizeof(double));
+      ham_.apply(y_, z_, nb);
+      c64 *x = x_, *y = y_, *z = z_;
+      // z <- coef0 (H y - c y) - coef1 x ; then x <- y, y <- z by pointer rotation
+      parallel_for(dev_, ntot, [=] __device__(i64 i) {
+        const i64 ks = (i / npw) / nb;
+        z[i] = (z[i] - y[i] * d_par[3 * ks]) * d_coef[2 * ks] - x[i] * d_coef[2 * ks + 1];
+      });
+      c64* old_x = x_;
+      x_ = y_;
+      y_ = z_;
+      z_ = old_x;
+    }
+    std::swap(x_, y_);  // the filtered block is the last y
+    res.max_residual = rayleigh_ritz();
+  }
+  return res;
+}
+
+}  // namespace ldft

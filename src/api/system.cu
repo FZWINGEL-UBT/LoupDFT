@@ -37,6 +37,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "scf_max_iter") params.scf.max_iter = v;
   else if (key == "mix_history") params.scf.mixer.history = v;
   else if (key == "eig_iter") params.scf.eig_iter = v;
+  else if (key == "chefsi_degree") params.chefsi_degree = v;
   else if (key == "seed") params.scf.seed = static_cast<unsigned>(v);
   else if (key == "verbose") params.scf.verbose = v != 0;
   else if (key == "nspin") params.nspin = v;
@@ -46,6 +47,7 @@ void System::set_i(const std::string& key, int v) {
 void System::set_s(const std::string& key, const std::string& v) {
   if (key == "xc") params.xc = v;
   else if (key == "smearing") params.smearing = v;
+  else if (key == "eigensolver") params.eigensolver = v;
   else LDFT_FAIL("unknown string parameter '" << key << "'");
 }
 
@@ -109,7 +111,9 @@ void System::commit() {
     const int nocc = static_cast<int>(std::ceil(nelec / 2.0));
     nbands = nocc + std::max(4, nocc / 5);
   }
-  davidson = std::make_unique<Davidson>(*dev, *ham, nbands);
+  if (params.eigensolver == "davidson") davidson = std::make_unique<Davidson>(*dev, *ham, nbands);
+  else if (params.eigensolver == "chefsi") davidson = std::make_unique<Chefsi>(*dev, *ham, nbands, params.chefsi_degree);
+  else LDFT_FAIL("unknown eigensolver '" << params.eigensolver << "'");
   scf_driver = std::make_unique<ScfDriver>(*dev, *grid, *ions, *potential, *ham, *density, *davidson, *atoms, *tables,
                                            nelec);
 }

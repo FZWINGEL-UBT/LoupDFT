@@ -18,7 +18,7 @@
 #include "operators/ionic_fields.hpp"
 #include "operators/rho_grid.hpp"
 #include "operators/species_tables.hpp"
-#include "solvers/davidson.hpp"
+#include "solvers/eigensolver.hpp"
 #include "solvers/mixer.hpp"
 #include "solvers/occupations.hpp"
 
@@ -57,7 +57,7 @@ struct ScfResult {
 class ScfDriver {
  public:
   ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePotential& potential, Hamiltonian& ham,
-            DensityBuilder& density, Davidson& davidson, const AtomList& atoms, const SpeciesTables& tables,
+            DensityBuilder& density, Eigensolver& davidson, const AtomList& atoms, const SpeciesTables& tables,
             double nelec);
 
   ScfResult run(const ScfOptions& opt);
@@ -76,7 +76,7 @@ class ScfDriver {
   EffectivePotential& potential_;
   Hamiltonian& ham_;
   DensityBuilder& density_;
-  Davidson& davidson_;
+  Eigensolver& davidson_;
   const AtomList& atoms_;
   const SpeciesTables& tables_;
   double nelec_;

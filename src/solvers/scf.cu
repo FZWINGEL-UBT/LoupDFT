@@ -10,7 +10,7 @@
 namespace ldft {
 
 ScfDriver::ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePotential& potential, Hamiltonian& ham,
-                     DensityBuilder& density, Davidson& davidson, const AtomList& atoms, const SpeciesTables& tables,
+                     DensityBuilder& density, Eigensolver& davidson, const AtomList& atoms, const SpeciesTables& tables,
                      double nelec)
     : dev_(dev),
       grid_(grid),
@@ -126,11 +126,11 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     potential_.compute(rho_in, veff);
     ham_.set_potential(veff);
 
-    DavidsonOptions dopt;
+    EigenOptions dopt;
     dopt.nconv = nconv;
     dopt.max_iter = it == 1 ? 2 * opt.eig_iter : opt.eig_iter;
     dopt.tol = it == 1 ? 1e-2 : std::min(1e-2, std::max(opt.eig_tol_floor, 0.1 * rho_err));
-    const DavidsonResult dres = davidson_.solve(dopt);
+    const EigenResult dres = davidson_.solve(dopt);
     const std::vector<double>& eps = davidson_.eigenvalues();
 
     const Occupations occ =

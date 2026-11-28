@@ -47,6 +47,37 @@ def test_davidson_eigenvalues_match_dense_diagonalisation(structure, nspin):
             assert np.all(eps[ks] - ref > -1e-11) and np.abs(eps[ks] - ref).max() < 1e-3
 
 
+@pytest.mark.parametrize("degree", [8, 14])
+def test_chebyshev_filtered_subspace_iteration_gives_the_same_eigenvalues(degree):
+    st = util.triclinic_sio()
+    nb, nconv = 14, 11
+    with System(ecut=7.0, kpts=KPTS, weights=WEIGHTS, nbands=nb, xc="pbe", eigensolver="chefsi",
+                chefsi_degree=degree, **st) as s:
+        rng = np.random.default_rng(41)
+        _, rho = model_density(s, st, rng, 1)
+        veff, _ = s.potential(rho)
+        eps, iters, resid, ortho = eigensolve(s, veff, nb, tol=1e-9, max_iter=120, nconv=nconv)
+        assert resid < 1e-9 and ortho < 1e-12
+        upfs = [read_upf(p) for p in st["species"]]
+        for ik in range(s.nk):
+            m = s.array("sphere_miller", np.int32, (s.npw(ik), 3), ik).astype(int)
+            h = rh.dense_h(st["cell"], KPTS[ik], m, s.fft_dims, veff[0], upfs, st["atom_species"], st["frac"])
+            ref = np.linalg.eigvalsh(h)[:nb]
+            assert np.abs(eps[ik, :nconv] - ref[:nconv]).max() < 1e-10
+
+
+def test_scf_with_chebyshev_filtering_reaches_the_davidson_energy():
+    st = util.silicon()
+    k, w = util.monkhorst_pack(2, 2, 2)
+    energies = {}
+    for solver, extra in (("davidson", {}), ("chefsi", dict(chefsi_degree=12))):
+        with System(ecut=10.0, kpts=k, weights=w, nbands=8, xc="pbe", eigensolver=solver, **extra, **st) as s:
+            r = s.scf(scf_etol=1e-11, scf_rtol=1e-9, eig_iter=6 if solver == "davidson" else 1)
+            assert r["converged"]
+            energies[solver] = r["energy"]
+    assert abs(energies["davidson"] - energies["chefsi"]) < 1e-9
+
+
 def test_davidson_is_reproducible_and_independent_of_the_starting_vectors():
     st = util.silicon()
     with System(ecut=7.0, kpts=KPTS, weights=WEIGHTS, nbands=8, xc="lda_pw", **st) as s:

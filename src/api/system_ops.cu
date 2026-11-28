@@ -105,11 +105,11 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     auto* veff = static_cast<double*>(up(nspin * n * 8));
     ham->set_potential(veff);
     davidson->randomize(static_cast<unsigned>(par[2]));
-    DavidsonOptions o;
+    EigenOptions o;
     o.tol = par[0];
     o.max_iter = static_cast<int>(par[1]);
     o.nconv = static_cast<int>(par[3]);
-    const DavidsonResult r = davidson->solve(o);
+    const EigenResult r = davidson->solve(o);
     const double tail[3] = {static_cast<double>(r.iterations), r.max_residual,
                             orthonormality_error(d, davidson->psi(), static_cast<int>(nks), nbands, basis->npw_pad())};
     std::memcpy(out, davidson->eigenvalues().data(), nks * nbands * 8);

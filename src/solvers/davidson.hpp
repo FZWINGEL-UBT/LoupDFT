@@ -10,37 +10,23 @@
 
 #include "core/device.hpp"
 #include "operators/hamiltonian.hpp"
+#include "solvers/eigensolver.hpp"
 
 namespace ldft {
 
-struct DavidsonOptions {
-  int max_iter = 40;
-  double tol = 1e-9;  // residual norm |H x - eps x| per band
-  int nconv = 0;      // bands (lowest per channel) that must converge; 0: all
-};
+using DavidsonOptions = EigenOptions;
+using DavidsonResult = EigenResult;
 
-struct DavidsonResult {
-  int iterations = 0;
-  double max_residual = 0.0;  // over the nconv lowest bands of every channel
-  bool converged = false;
-};
-
-class Davidson {
+class Davidson : public Eigensolver {
  public:
   Davidson(Device& dev, Hamiltonian& ham, int nband);
 
-  int nband() const { return nb_; }
-  // The current vectors x[nks][nband][npw_pad] (device). Fill them before the first solve.
-  c64* psi() { return x_; }
-  const c64* psi() const { return x_; }
-  // Eigenvalues of the last solve, eps[nks][nband] on the host.
-  const std::vector<double>& eigenvalues() const { return eps_; }
-
+  int nband() const override { return nb_; }
+  c64* psi() override { return x_; }
+  const std::vector<double>& eigenvalues() const override { return eps_; }
   // Random starting vectors (deterministic for a seed), damped at high kinetic energy.
-  void randomize(unsigned seed);
-
-  // Improve psi() towards the lowest eigenvectors of the Hamiltonian's current potential.
-  DavidsonResult solve(const DavidsonOptions& opt);
+  void randomize(unsigned seed) override;
+  EigenResult solve(const EigenOptions& opt) override;
 
  private:
   void rayleigh_ritz_x();  // orthonormal x_, hx_ = H x_ -> Ritz vectors, hx_, eps (no device lambdas inside)

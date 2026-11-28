@@ -26,6 +26,7 @@
 #include "operators/nonlocal.hpp"
 #include "operators/species_tables.hpp"
 #include "operators/wave_fft.hpp"
+#include "solvers/chefsi.hpp"
 #include "solvers/davidson.hpp"
 #include "solvers/scf.hpp"
 
@@ -40,6 +41,8 @@ struct SystemParams {
   double arena_mb = 1024.0;
   std::string xc = "pbe";
   std::string smearing = "none";
+  std::string eigensolver = "davidson";  // or "chefsi"
+  int chefsi_degree = 8;
   ScfOptions scf;
 };
 
@@ -83,7 +86,7 @@ class System {
   std::unique_ptr<NonlocalProjectors> nonlocal;
   std::unique_ptr<Hamiltonian> ham;
   std::unique_ptr<DensityBuilder> density;
-  std::unique_ptr<Davidson> davidson;
+  std::unique_ptr<Eigensolver> davidson;
   std::unique_ptr<ScfDriver> scf_driver;
   ScfResult last_scf;
 
