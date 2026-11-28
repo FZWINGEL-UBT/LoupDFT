@@ -65,11 +65,19 @@ class Mixer {
   // lambdas, and the tests call it).
   int ldos_solve(const c64* b, c64* y, double tol = 1e-3, int max_iter = 30);
   int last_ldos_iterations() const { return last_ldos_it_; }
-  void reset() { count_ = 0; }
+  void reset() {
+    count_ = 0;
+    head_ = 0;
+  }
   int history_size() const { return count_; }
   // Weighted inner product (real part). Public because it holds a device lambda (nvcc refuses those in
   // private member functions).
   double dot(const c64* a, const c64* b) const;
+  // out[c] = dot(a[c], b[c]) for c < k, in one reduction per 16 products (the same sums as dot).
+  void dots(const c64* const* a, const c64* const* b, int k, double* out) const;
+  // x_next = x_in - sum_j gamma_j dx_j, res -= sum_j gamma_j dR_j, and (step) x_next += P res, in one pass per
+  // 16 history slots.
+  void combine(const c64* x_in, c64* x_next, const double* gamma, int m, bool step, double q0sq) const;
 
  private:
   Device& dev_;
@@ -84,6 +92,10 @@ class Mixer {
   c64* res_;      // work
   int count_ = 0, head_ = 0;
   bool have_last_ = false;
+  // Gram matrix of the residual differences [history][history] by slot: a slot's row is computed when the slot
+  // is written, so a step needs 2m + 1 products instead of 1 + m + m (m + 1) / 2 (45 synchronous reductions at
+  // m = 8 before, two now).
+  std::vector<double> gram_;
   // auxiliary quantities (host): differences of inputs and of residuals per history slot, previous values
   std::vector<std::vector<double>> hist_ax_, hist_ar_;
   std::vector<double> last_ax_, last_ar_;

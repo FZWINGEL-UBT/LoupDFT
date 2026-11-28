@@ -147,12 +147,100 @@ int Mixer::ldos_solve(const c64* b, c64* y, double tol, int max_iter) {
   return k;
 }
 
+namespace {
+
+constexpr int kFuse = 16;  // products of one reduction, history slots of one update pass
+
+struct DotSet {
+  const c64* a[kFuse];
+  const c64* b[kFuse];
+  int k;
+};
+
+template <int K>
+void weighted_dots(const Device& dev, i64 len, int ng, const double* g2v, double q1sq, const DotSet& set,
+                   double* out) {
+  // the weight and the products exactly as in Mixer::dot (the same sums: reduce_sum adds every component alike)
+  const auto s = reduce_sum<K>(dev, len, [=] __device__(i64 i, double* acc) {
+    const int g = static_cast<int>(i % ng);
+    const double g2 = g2v[g > 0 ? g : (ng > 1 ? 1 : 0)];
+    const double w = g2 > 1e-14 ? (g2 + q1sq) / g2 : 1.0;
+#pragma unroll
+    for (int c = 0; c < K; ++c)
+      if (c < set.k) acc[c] += w * (set.a[c][i].re * set.b[c][i].re + set.a[c][i].im * set.b[c][i].im);
+  });
+  for (int c = 0; c < set.k; ++c) out[c] = s[c];
+}
+
+struct Combination {
+  const c64* hx[kFuse];
+  const c64* hr[kFuse];
+  double g[kFuse];
+  int m;
+};
+
+}  // namespace
+
+void Mixer::dots(const c64* const* a, const c64* const* b, int k, double* out) const {
+  const double q1sq = opt_.metric_q1 * opt_.metric_q1;
+  for (int c0 = 0; c0 < k; c0 += kFuse) {
+    DotSet set{};
+    set.k = std::min(kFuse, k - c0);
+    for (int c = 0; c < set.k; ++c) {
+      set.a[c] = a[c0 + c];
+      set.b[c] = b[c0 + c];
+    }
+    if (set.k <= 4) weighted_dots<4>(dev_, len_, ng_, basis_.d_rho_g2(), q1sq, set, out + c0);
+    else if (set.k <= 8) weighted_dots<8>(dev_, len_, ng_, basis_.d_rho_g2(), q1sq, set, out + c0);
+    else weighted_dots<16>(dev_, len_, ng_, basis_.d_rho_g2(), q1sq, set, out + c0);
+  }
+}
+
+void Mixer::combine(const c64* x_from, c64* x_next, const double* gamma, int m, bool step, double q0sq) const {
+  const i64 len = len_;
+  const int ng = ng_;
+  c64* res = res_;
+  const double* g2v = basis_.d_rho_g2();
+  const double alpha = opt_.alpha, alpha_mag = opt_.alpha_mag;
+  int j0 = 0;
+  do {
+    Combination c{};
+    c.m = std::min(kFuse, m - j0);
+    for (int t = 0; t < c.m; ++t) {
+      c.hx[t] = hist_x_ + (j0 + t) * len;
+      c.hr[t] = hist_r_ + (j0 + t) * len;
+      c.g[t] = gamma[j0 + t];
+    }
+    const c64* from = j0 == 0 ? x_from : x_next;
+    const bool last = j0 + c.m >= m, with_step = step && last;
+    parallel_for(dev_, len, [=] __device__(i64 i) {
+      c64 x = from[i], r = res[i];
+      for (int t = 0; t < kFuse; ++t)
+        if (t < c.m) {
+          x -= c.hx[t][i] * c.g[t];
+          r -= c.hr[t][i] * c.g[t];
+        }
+      if (with_step) {
+        double p = alpha_mag;
+        if (i < ng) {
+          const double g2 = g2v[i];
+          p = (q0sq > 0.0 && g2 > 1e-14) ? alpha * g2 / (g2 + q0sq) : alpha;
+        }
+        x += r * p;
+      }
+      x_next[i] = x;
+      res[i] = r;
+    });
+    j0 += c.m;
+  } while (j0 < m);
+}
+
 double Mixer::mix(const c64* x_in, const c64* x_out, c64* x_next, const std::vector<double>* aux_in,
                   const std::vector<double>* aux_out, std::vector<double>* aux_next) {
   const i64 len = len_;
   const int ng = ng_, hist = opt_.history;
   c64 *res = res_, *last_x = last_x_, *last_r = last_r_;
-  parallel_for(dev_, len, [=] __device__(i64 i) { res[i] = x_out[i] - x_in[i]; });
+  if (gram_.empty()) gram_.assign(static_cast<std::size_t>(hist) * hist, 0.0);
   // auxiliary quantities: residual and inner product on the host
   const bool aux = aux_in != nullptr;
   LDFT_REQUIRE(!aux || (aux_out && aux_next && aux_in->size() == aux_out->size()), "mixer: auxiliary vectors do not fit");
@@ -170,43 +258,63 @@ double Mixer::mix(const c64* x_in, const c64* x_out, c64* x_next, const std::vec
     hist_ax_.assign(hist, std::vector<double>(na, 0.0));
     hist_ar_.assign(hist, std::vector<double>(na, 0.0));
   }
-  const double rnorm = std::sqrt(std::max(0.0, dot(res, res) + (aux ? adot(ares, ares) : 0.0)));
 
-  if (have_last_) {
-    // store the newest differences
-    c64* hx = hist_x_ + head_ * len;
-    c64* hr = hist_r_ + head_ * len;
-    parallel_for(dev_, len, [=] __device__(i64 i) {
-      hx[i] = x_in[i] - last_x[i];
-      hr[i] = res[i] - last_r[i];
-    });
+  // the residual, the newest differences (into slot head_) and the previous values, in one pass
+  const bool write = have_last_;
+  const int newest = head_;
+  c64* hx = hist_x_ + newest * len;
+  c64* hr = hist_r_ + newest * len;
+  parallel_for(dev_, len, [=] __device__(i64 i) {
+    const c64 x = x_in[i], r = x_out[i] - x;
+    res[i] = r;
+    if (write) {
+      hx[i] = x - last_x[i];
+      hr[i] = r - last_r[i];
+    }
+    last_x[i] = x;
+    last_r[i] = r;
+  });
+  if (write) {
     for (std::size_t i = 0; i < na; ++i) {
-      hist_ax_[head_][i] = (*aux_in)[i] - last_ax_[i];
-      hist_ar_[head_][i] = ares[i] - last_ar_[i];
+      hist_ax_[newest][i] = (*aux_in)[i] - last_ax_[i];
+      hist_ar_[newest][i] = ares[i] - last_ar_[i];
     }
     head_ = (head_ + 1) % hist;
     count_ = std::min(count_ + 1, hist);
   }
-  parallel_for(dev_, len, [=] __device__(i64 i) {
-    last_x[i] = x_in[i];
-    last_r[i] = res[i];
-  });
   have_last_ = true;
   if (aux) {
     last_ax_ = *aux_in;
     last_ar_ = ares;
   }
 
+  // products: |R|^2, b_i = dR_i . R, and the newest slot's row of the Gram matrix dR_newest . dR_j
+  int m = count_;
+  std::vector<const c64*> pa{res}, pb{res};
+  for (int i = 0; i < m; ++i) {
+    pa.push_back(hist_r_ + i * len);
+    pb.push_back(res);
+  }
+  if (write)
+    for (int j = 0; j < m; ++j) {
+      pa.push_back(hist_r_ + newest * len);
+      pb.push_back(hist_r_ + j * len);
+    }
+  std::vector<double> prod(pa.size());
+  dots(pa.data(), pb.data(), static_cast<int>(pa.size()), prod.data());
+  const double rnorm = std::sqrt(std::max(0.0, prod[0] + (aux ? adot(ares, ares) : 0.0)));
+  if (write)
+    for (int j = 0; j < m; ++j)
+      gram_[newest * hist + j] = gram_[j * hist + newest] =
+          prod[1 + m + j] + (aux ? adot(hist_ar_[newest], hist_ar_[j]) : 0.0);
+
   // least squares for the Anderson coefficients gamma: min | R - sum_j gamma_j dR_j |
   std::vector<double> gamma;
-  int m = count_;
   if (m > 0) {
     std::vector<double> a(static_cast<std::size_t>(m) * m), b(m);
     for (int i = 0; i < m; ++i) {
-      b[i] = dot(hist_r_ + i * len, res) + (aux ? adot(hist_ar_[i], ares) : 0.0);
-      for (int j = i; j < m; ++j)
-        a[i * m + j] = a[j * m + i] =
-            dot(hist_r_ + i * len, hist_r_ + j * len) + (aux ? adot(hist_ar_[i], hist_ar_[j]) : 0.0);
+      b[i] = prod[1 + i] + (aux ? adot(hist_ar_[i], ares) : 0.0);
+      for (int j = 0; j < m; ++j) a[i * m + j] = gram_[i * hist + j];
     }
     double dmax = 0.0, dmin = 1e300;
     for (int i = 0; i < m; ++i) {
@@ -252,42 +360,19 @@ double Mixer::mix(const c64* x_in, const c64* x_out, c64* x_next, const std::vec
   }
 
   // x_bar = x - sum gamma dx, r_bar = R - sum gamma dR, next = x_bar + P r_bar
-  c64* xbar = x_next;
-  parallel_for(dev_, len, [=] __device__(i64 i) { xbar[i] = x_in[i]; });
-  for (int j = 0; j < m; ++j) {
-    const double gj = gamma[j];
-    const c64* hx = hist_x_ + j * len;
-    const c64* hr = hist_r_ + j * len;
-    parallel_for(dev_, len, [=] __device__(i64 i) {
-      xbar[i] -= hx[i] * gj;
-      res[i] -= hr[i] * gj;
-    });
-  }
-  const double* g2v = basis_.d_rho_g2();
-  const double alpha = opt_.alpha, alpha_mag = opt_.alpha_mag;
-  double q0sq = opt_.kerker_q0 * opt_.kerker_q0;
   last_ldos_it_ = 0;
   if (ldos_r_) {
-    // the charge residual becomes the screened one; the plain step alpha follows below
+    // the charge residual becomes the screened one; the plain step alpha follows
+    combine(x_in, x_next, gamma.data(), m, false, 0.0);
     ArenaScope scope(dev_.arena());
     c64* y = dev_.arena().alloc<c64>(ng);
     last_ldos_it_ = ldos_solve(res, y);
     dev_.copy(res, y, static_cast<std::size_t>(ng) * sizeof(c64));
     dev_.sync();
-    q0sq = 0.0;
+    combine(x_next, x_next, nullptr, 0, true, 0.0);
+  } else {
+    combine(x_in, x_next, gamma.data(), m, true, opt_.kerker_q0 * opt_.kerker_q0);
   }
-  parallel_for(dev_, len, [=] __device__(i64 i) {
-    const int g = static_cast<int>(i % ng);
-    const int comp = static_cast<int>(i / ng);
-    double p;
-    if (comp == 0) {
-      const double g2 = g2v[g];
-      p = (q0sq > 0.0 && g2 > 1e-14) ? alpha * g2 / (g2 + q0sq) : alpha;
-    } else {
-      p = alpha_mag;
-    }
-    xbar[i] += res[i] * p;
-  });
   if (aux) {
     std::vector<double> next = *aux_in;
     for (int j = 0; j < m; ++j)
@@ -295,7 +380,7 @@ double Mixer::mix(const c64* x_in, const c64* x_out, c64* x_next, const std::vec
         next[i] -= gamma[j] * hist_ax_[j][i];
         ares[i] -= gamma[j] * hist_ar_[j][i];
       }
-    for (std::size_t i = 0; i < na; ++i) next[i] += alpha * ares[i];
+    for (std::size_t i = 0; i < na; ++i) next[i] += opt_.alpha * ares[i];
     *aux_next = std::move(next);
   }
   return rnorm;

@@ -12,7 +12,7 @@ from loupdft.system import System
 import util
 
 TIGHT = dict(scf_etol=1e-11, scf_rtol=1e-9, eig_tol_floor=1e-10)
-DEFAULT_ORDER = 96
+DEFAULT_ORDER = 192
 
 pytestmark = pytest.mark.skipif(not _lib.bundled_lapack(), reason="no OpenBLAS in the SciPy or NumPy wheel")
 
@@ -23,7 +23,7 @@ def restore():
     yield
     _lib.set_host_lapack("")
     with System(ecut=5.0, cell=6.0 * np.eye(3), species=[util.upf("Li")], atom_species=[0], frac=np.zeros((1, 3))) as s:
-        s.set(host_eig=DEFAULT_ORDER)
+        s.set(host_eig=DEFAULT_ORDER, host_eig_batch=8, host_eig_threads=1)
 
 
 def cases():

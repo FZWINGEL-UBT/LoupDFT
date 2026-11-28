@@ -15,9 +15,13 @@ namespace ldft::host_lapack {
 void set_library(const std::string& path);
 // path of the library in use ("" when none could be opened)
 std::string library();
-// largest order solved on the host (0 = never); a batch goes there while batch * n^3 stays within max^3
+// Largest order solved on the host (0 = never) and largest batch: many small matrices (k-points) are the
+// batched GPU solvers' case (measured on an RTX 4000 Ada, PLAN.md: up to 192 rows and 4 matrices gain, 16 and
+// 29 small ones lose). BLAS threads for matrices of 128 rows or more (smaller ones always take one).
 void set_max_order(int n);
 int max_order();
+void set_max_batch(int batch);
+void set_threads(int threads);
 bool use(int n, int batch);
 
 // Column-major, upper triangle referenced. Eigenvalues ascending, eigenvectors in the columns of a.

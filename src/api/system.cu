@@ -115,6 +115,8 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "search_metric") params.search_metric = v;
   else if (key == "chol_single") set_cholesky_single(v != 0);  // process-wide (for comparisons)
   else if (key == "host_eig") host_lapack::set_max_order(static_cast<int>(v));  // process-wide
+  else if (key == "host_eig_batch") host_lapack::set_max_batch(static_cast<int>(v));  // process-wide
+  else if (key == "host_eig_threads") host_lapack::set_threads(static_cast<int>(v));  // process-wide
   else if (key == "rng_gpu") set_random_start_gpu(v != 0);                     // process-wide (comparisons)
   else if (key == "table_cache") params.table_cache = v;
   else if (key == "rho_real_fft") params.rho_real_fft = v;

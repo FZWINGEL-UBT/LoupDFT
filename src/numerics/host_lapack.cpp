@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 
 #include <cstdint>
+#include <algorithm>
 #include <cstdlib>
 #include <mutex>
 #include <vector>
@@ -44,7 +45,9 @@ struct State {
   int (*threads_local)(int) = nullptr;  // OpenBLAS / MKL: set this thread's count, return the previous one
   void (*threads_set)(int) = nullptr;
   int (*threads_get)() = nullptr;
-  int max_order = 96;
+  int max_order = 192;
+  int max_batch = 8;
+  int threads = 1;      // BLAS threads for a matrix of at least kThreadOrder rows
 };
 
 State& state() {
@@ -119,21 +122,24 @@ State& ready() {
   return s;
 }
 
-// One BLAS thread for the call: a matrix of a hundred rows gains nothing from waking the pool.
-struct OneThread {
+constexpr int kThreadOrder = 128;
+
+// The BLAS threads of one call: one below kThreadOrder rows (a small matrix gains nothing from waking the
+// pool), else State::threads. The library's own setting is restored afterwards.
+struct Threads {
   State& s;
-  int previous = -1;
-  explicit OneThread(State& st) : s(st) {
-    if (s.threads_local) previous = s.threads_local(1);
+  int previous = -1, want = 1;
+  Threads(State& st, int n) : s(st), want(n >= kThreadOrder ? std::max(1, st.threads) : 1) {
+    if (s.threads_local) previous = s.threads_local(want);
     else if (s.threads_set) {
       previous = s.threads_get();
-      if (previous != 1) s.threads_set(1);
+      if (previous != want) s.threads_set(want);
     }
   }
-  ~OneThread() {
+  ~Threads() {
     if (previous < 1) return;
     if (s.threads_local) s.threads_local(previous);
-    else if (s.threads_set && previous != 1) s.threads_set(previous);
+    else if (s.threads_set && previous != want) s.threads_set(previous);
   }
 };
 
@@ -199,30 +205,30 @@ std::string library() { return ready().path; }
 
 void set_max_order(int n) { state().max_order = n < 0 ? 0 : n; }
 int max_order() { return state().max_order; }
+void set_max_batch(int b) { state().max_batch = b < 1 ? 1 : b; }
+void set_threads(int t) { state().threads = t < 1 ? 1 : t; }
 
 bool use(int n, int batch) {
   State& s = state();
-  const double m = s.max_order;
-  if (n <= 0 || batch <= 0 || n > s.max_order) return false;
-  if (static_cast<double>(batch) * n * n * n > m * m * m) return false;
+  if (n <= 0 || batch <= 0 || n > s.max_order || batch > s.max_batch) return false;
   return ready().handle != nullptr;
 }
 
 int syevd(int n, double* a, double* w) {
   State& s = ready();
-  OneThread one(s);
+  Threads one(s, n);
   return s.ilp64 ? run_syevd(s.ilp, n, a, w) : run_syevd(s.lp, n, a, w);
 }
 
 int heevd(int n, z64* a, double* w) {
   State& s = ready();
-  OneThread one(s);
+  Threads one(s, n);
   return s.ilp64 ? run_heevd(s.ilp, n, a, w) : run_heevd(s.lp, n, a, w);
 }
 
 int potrf(int n, z64* a) {
   State& s = ready();
-  OneThread one(s);
+  Threads one(s, n);
   if (s.ilp64) {
     const int64_t nn = n;
     int64_t info = 0;
@@ -237,14 +243,14 @@ int potrf(int n, z64* a) {
 
 int potrf_inverse(int n, double* a, double* inv) {
   State& s = ready();
-  OneThread one(s);
+  Threads one(s, n);
   return s.ilp64 ? run_potrf_inverse<int64_t>(s.ilp.dpotrf, s.ilp.dtrtri, n, a, inv)
                  : run_potrf_inverse<int32_t>(s.lp.dpotrf, s.lp.dtrtri, n, a, inv);
 }
 
 int potrf_inverse(int n, z64* a, z64* inv) {
   State& s = ready();
-  OneThread one(s);
+  Threads one(s, n);
   return s.ilp64 ? run_potrf_inverse<int64_t>(s.ilp.zpotrf, s.ilp.ztrtri, n, a, inv)
                  : run_potrf_inverse<int32_t>(s.lp.zpotrf, s.lp.ztrtri, n, a, inv);
 }
