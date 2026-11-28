@@ -14,8 +14,10 @@ blueprint's roofline projections as results.
   workstations (RTX 4000 Ada, `sm_89`), which need the owner's VPN.
 - Tests first: an operator gets its oracle test before it is used by a higher layer. No SCF loop on an
   operator that has not passed its gate.
-- Python for tests: `~/environments/mace_cueq_latest/bin/python`, read-only (numpy, scipy, ase, spglib,
-  sympy, pytest). Nothing is installed into it.
+- Python for tests: the project's own environment `~/environments/loupdft` (uv venv, Python 3.12; numpy,
+  scipy, pytest, ase, spglib, sympy, pyscf for Libxc, nanobind; frozen list in
+  `~/environments/loupdft.requirements.txt`). On the workstations the tests use the NFS environment
+  `mace_cueq_latest` read-only.
 
 ## 2. Layer map (one-way dependencies, checked by `tools/check_layers.py`)
 
@@ -69,7 +71,8 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
 
 - **Per-operator oracle.** DFTK.jl is not installed; the per-operator oracle is a NumPy reference
   (`loupdft/pyref/`, explicit plane-wave matrices, NumPy FFTs), itself checked end to end against QE.
-- **Python binding.** ctypes over the C interface for now; nanobind needs a download.
+- **Python binding.** ctypes over the C interface for now (nanobind is installed since 28 Nov 2026; the
+  switch is open).
 - **Pruned FFT.** cuFFTDx (MathDx) is not installed; the pruned transform is built from cuFFT batched
   1D and 2D plans over the occupied sticks.
 - **Symmetry.** The space group is found by the engine (`src/crystal/symmetry.cpp`, checked against
@@ -82,8 +85,8 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
 
 ## 6. Owner's decisions pending
 
-- Downloads: PyPI packages (pyscf as Libxc oracle, nanobind), PseudoDojo / SG15 / JTH tables,
-  optionally Julia + DFTK.jl and MathDx. Asked 28 November 2026.
+- Downloads: PyPI packages were allowed on 28 November 2026 ("Yes you can install pip") and are installed.
+  Still open: PseudoDojo / SG15 / JTH tables, optionally Julia + DFTK.jl and MathDx.
 - Licence of the code (blueprint: Apache-2.0 or MIT). No LICENSE file until decided.
 
 ## 7. Progress log
@@ -98,6 +101,10 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   constant-basis option for strained cells; G5 extended to metals and spin, G6 passed. 106 tests.
 - 28 Nov 2026: Chebyshev-filtered subspace iteration; crystal symmetry (finder, irreducible meshes,
   density symmetrisation on the device, symmetrised forces and stress). 119 tests, 3 min 18 s.
+- 28 Nov 2026: three-block LOBPCG (now the default) with an occupation-weighted convergence test; ASE
+  calculator; switch for cuBLAS fixed-point FP64 emulation; the precision schedule (single-precision
+  LOBPCG, then double-precision vectors with single-precision search directions, `LobpcgMixed`).
+  129 tests, 62 s. Timings in section 9.
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -134,3 +141,46 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   and about 900 (LiF, 63 SCF steps at degree 12). Unpreconditioned Chebyshev filtering pays for the wide
   plane-wave spectrum; Davidson is the default, CheFSI the option where the Rayleigh-Ritz cost rules
   (thousands of bands). A third (conjugate) block for Davidson is a candidate for the performance stage.
+- **LOBPCG (28 Nov 2026).** With the conjugate block: fixed potential 24 H applications per band against
+  46-47 for the two-block Davidson; SCF Si8 74 against about 200, Si2 8x8x8 34 against 51, LiF8 51
+  against 67. Two things were needed: (1) the convergence test weights each band's residual with its
+  occupation, otherwise the empty buffer bands hold up every SCF step (Si8 took 41 SCF steps);
+  (2) W and P get unit columns and P is dropped for an iteration when the Cholesky diagonal of [W, P]
+  falls below 1e-4 (3e-2 in single precision), otherwise a long fixed-potential solve blows up (residual
+  1e87 seen). LOBPCG is the default.
+
+## 9. Performance measurements (murphy, RTX 4000 Ada, `sm_89`; 28 Nov 2026)
+
+All runs: `tools/bench.py <system> --repeat 2`, second run reported, SCF to 1e-9 Ha/atom and a density
+residual of 1e-7, PBE, under the workstation's GPU guard. Si64: 64 atoms at Gamma, 153 bands, 23.6k
+plane waves, 72^3 grid. Si2 8x8x8: 29 irreducible k-points, 8 bands.
+
+| Build / setting | Si64 | Si2 8x8x8 | Si8 |
+| --- | --- | --- | --- |
+| two-block Davidson, FP64 | 29-30 s | | |
+| LOBPCG, FP64 | 34.0 s | 0.394 s | 0.53 s |
+| LOBPCG, FP64, cuBLAS emulation eager, dynamic mantissa | 39.9 s | | |
+| LOBPCG, FP64, cuBLAS emulation eager, 40 mantissa bits | 27.6 s | | |
+| single-precision start, FP64 LOBPCG finish (`fc3e9e7`) | 20.7 s | 0.205 s | |
+| single-precision start, mixed LOBPCG finish (`25c7112`) | 7.43 s | 0.121 s | 0.309 s |
+| the same, 40-bit emulated FP64 GEMMs | 6.91 s | | |
+| the same, `eig_iter=6` (15 SCF steps instead of 17) | 6.76 s | | |
+
+The energies of all rows agree to the printed 1e-10 Ha (Si64: -251.9619959200 Ha).
+
+- **FP64 is the bottleneck on this card.** A double-precision GEMM runs at about 0.34 TFLOP/s, a
+  single-precision one at about 12 TFLOP/s (non-local projection, 512 projectors x 153 bands x 23.6k:
+  88 ms against 2.5 ms). Everything that can run in single precision must.
+- **Where the single-precision phase ends does not matter.** `fp32_until` = 1e-4 ... 1e-7 all give
+  20.4-20.7 s with the FP64 finish: single precision stalls at a density residual of about 1e-5 by
+  itself, and the stall test moves the run to double precision.
+- **The mixed LOBPCG finish** keeps only X and H X in double precision (see
+  `src/solvers/lobpcg_mixed.hpp`). Per iteration it needs four double-precision GEMMs of band-block size
+  where the FP64 solver needs about fifty; one double-precision H application per SCF step remains.
+  It also passes the fixed-potential gate from random vectors (residual 1e-10, orthonormality 1e-12).
+- **Profile of the 7.43 s Si64 run:** FFTs of the single-precision H applications 1.47 s (65 calls),
+  dense eigensolver 1.06 s (73 calls, 459 x 459), update of X and H X 0.75 s, double-precision non-local
+  GEMM 0.70 s (8 calls), single-precision Rayleigh-Ritz 0.67 s, exact Gram terms 0.63 s,
+  single-precision orthonormalisation 0.60 s, double-precision FFTs 0.45 s, density 0.34 s,
+  potential 0.25 s. Next candidates: pruned FFTs, updating H X with the change of the local potential
+  instead of a full double-precision application, the 3 nb dense eigenproblem.
