@@ -24,6 +24,33 @@ double EffectivePotential::hartree(const c64* rho_g, c64* vh_g) {
   return 0.5 * vol * s[0];
 }
 
+PotentialEnergies EffectivePotential::energies(const double* rho, const double* tau) {
+  ScopedTimer timer(dev_, "energies of the output density");
+  const i64 n = grid_.nfft();
+  const int ng = grid_.ng();
+  const int nspin = nspin_;
+  const double vol = grid_.basis().lattice().volume();
+  PotentialEnergies en;
+  ArenaScope scope(dev_.arena());
+  Arena& ar = dev_.arena();
+  double* rtot = ar.alloc<double>(n);
+  parallel_for(dev_, n, [=] __device__(i64 r) { rtot[r] = nspin == 1 ? rho[r] : rho[r] + rho[n + r]; });
+  c64* rho_g = ar.alloc<c64>(ng);
+  grid_.r_to_g(rtot, rho_g);
+  // Hartree and local energies in one pass over the sphere
+  const double* g2v = grid_.basis().d_rho_g2();
+  const c64* vloc = ions_.vloc_g();
+  const auto s = reduce_sum<2>(dev_, ng, [=] __device__(i64 g, double* acc) {
+    const double g2 = g2v[g];
+    if (g2 >= 1e-14) acc[0] += 4.0 * 3.14159265358979323846 / g2 * norm2(rho_g[g]);
+    acc[1] += rho_g[g].re * vloc[g].re + rho_g[g].im * vloc[g].im;
+  });
+  en.hartree = 0.5 * vol * s[0];
+  en.local = vol * s[1];
+  en.xc = xc_.evaluate(rho, ions_.has_core() ? ions_.rho_core_r() : nullptr, nullptr, tau, nullptr);
+  return en;
+}
+
 PotentialEnergies EffectivePotential::compute(const double* rho, double* veff, const double* tau, double* vtau) {
   ScopedTimer timer(dev_, "potential (Hartree, XC)");
   const i64 n = grid_.nfft();

@@ -27,6 +27,10 @@ class EffectivePotential {
   // rho: [nspin][nfft] valence spin densities. Writes veff[nspin][nfft] (if not null).
   // Meta-GGA functionals: tau[nspin][nfft] in, vtau[nspin][nfft] out (see XcGrid::evaluate).
   PotentialEnergies compute(const double* rho, double* veff, const double* tau = nullptr, double* vtau = nullptr);
+  // The Hartree, local and exchange-correlation energies of a density alone (veff_rho is not set): the
+  // sums on the sphere and the energy density on the grid, without the potential's transforms back and
+  // the divergence of the gradient correction. What the SCF needs of its output density.
+  PotentialEnergies energies(const double* rho, const double* tau = nullptr);
 
   // Hartree potential V_H(G) = 4 pi rho(G) / G^2 on the sphere (zero at G = 0); returns E_H.
   double hartree(const c64* rho_g, c64* vh_g);

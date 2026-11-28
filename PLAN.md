@@ -68,6 +68,12 @@ A file includes only its own layer and lower ones. One class per file.
 
 | G5/G6 | DFT+U (Dudarev, atomic projectors) | NumPy reference for occupations and V_U (1e-12, 1e-10); Quantum ESPRESSO 7.5 for energy, forces, stress; finite differences | passed: ferromagnetic bcc Fe and a sheared Fe2 cell (U on 3d), LiF (U on F 2p): energy 7e-9 to 1.7e-8 Ha/atom, E_U to QE's printed digits, forces 2e-9 to 1e-8 Ha/Bohr, stress 2e-9 to 4e-9 Ha/Bohr^3 (tests/test_hubbard.py) |
 | G6 | D3(BJ) | simple-dftd3 itself supplies energy, forces, virial; finite differences check the wrapper's conventions | passed: forces 1e-9; stress to 1e-2 only, see section 8 (tests/test_d3.py) |
+| G3 | unpolarised kernels (nspin = 1) | the general kernel at equal spin densities, 200k samples per functional: energy 1e-11 relative, derivatives 1e-9 energy-weighted; Libxc for r2SCAN; vacuum and switching points | passed (tests/test_xc_unpolarised.py) |
+| G4 | two-transform meta-GGA forms: operator (psi, T psi), tau (identity with the Laplacian of the density), tau stress | the gradient forms and the dense reference, 1e-11 to 1e-12; whole calculations with either form (bulk, Li slab, O2 triplet in a box): 5e-11 Ha, 1e-8 Ha/Bohr | passed (tests/test_mgga.py) |
+| G5/G6 | r2SCAN against an independent code | Quantum ESPRESSO 7.5 built with Libxc 5.2.3 by the second external review (displaced Si at two cutoffs, LiF without core correction, N2, triplet O2; commit `ece9d06`): energy 7.4e-9 Ha/atom, centred forces 1.7e-8 Ha/Bohr, stress 9e-10 Ha/Bohr^3 | passed there (`D:/Margraf/LoupDFT-review-b4c1526/periodic`); not yet a test of this repository |
+| - | warm restart after a move of the atoms | a new system at the same positions: energy 5e-9 Ha, forces 2e-6 Ha/Bohr, stress 5e-8 Ha/Bohr^3 (PBE, double precision, r2SCAN, DFT+U, spin-polarised Fe2, symmetry kept and broken, ASE path) | passed (tests/test_restart.py) |
+| - | real wavefunctions at Gamma | the complex path: operators 1e-12; whole calculations 2e-9 Ha, 2e-7 Ha/Bohr, 2e-8 Ha/Bohr^3 (PBE mixed and double, core correction, r2SCAN, metal, O2 triplet) | passed (tests/test_gamma_real.py) |
+| - | findings of the first external review | symmetry on anisotropic meshes equals no symmetry (2e-8 Ha, 1e-7, 1e-8); build-time keys refused; Fermi level under Methfessel-Paxton | passed (tests/test_review_findings.py) |
 
 Invariance gate (blueprint, silent failure 4): a calculation with symmetry equals the one without,
 energy 1e-8 Ha/atom, forces 1e-7 Ha/Bohr, stress 1e-8 Ha/Bohr^3: passed for 5 cases, with the space-group
@@ -92,15 +98,30 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   (1 - chi0 v_c) y = R with a Kerker-type inner preconditioner), switched on automatically for cells with
   reciprocal vectors below 0.6 / Bohr; the dielectric model for gapped regions and the automatic damping
   are not. The kinetic energy density is not mixed.
+- **Lower bound on v_tau (meta-GGA).** r2SCAN's v_tau = d e_xc / d tau falls like -0.2 rho^(-1/3) at points
+  of low density where the density gradient vanishes and one orbital dominates (midway between the periodic
+  images of a molecule): -34 for H2 in a 16 Bohr box. There -(1/2) div ((1 + v_tau) grad) is negative and the
+  Hamiltonian unbounded below on a fine grid. The engine applies max(v_tau, -0.9) (`mgga_vtau_floor`); see
+  section 8. This changes the Hamiltonian only where tau is of the order 1e-9.
+- **Core correction with a meta-GGA.** The model core charge enters the density and its gradient; tau is the
+  valence one. The iso-orbital indicator can then be negative (the kernels have that piece). Quantum
+  ESPRESSO 7.5 uses another convention (core in the gradient only, and it warns): the two codes differ by
+  0.48 Ha/atom on LiF with the F core correction and agree to 6e-9 without it (second review). Which
+  convention to qualify against all-electron data is open; 65 of the 72 PseudoDojo elements carry a core
+  correction.
+- **Real wavefunctions at Gamma.** Not in the blueprint: with the single k-point Gamma the solvers work on
+  half the sphere in real arithmetic (section 9).
 - **Host-side control.** In the first stage the host reads eigenvalues, forms occupations and mixing
   coefficients and checks convergence; the wavefunctions, densities, potentials and projectors never
   leave the device. Removing the remaining synchronisations and CUDA Graphs belong to the performance stage.
 
 ## 6. Owner's decisions pending
 
-- Downloads: PyPI packages were allowed on 28 November 2026 ("Yes you can install pip") and are installed.
-  Still open: PseudoDojo / SG15 / JTH tables, optionally Julia + DFTK.jl and MathDx. PAW needs data sets:
-  the only ultrasoft or PAW file on this machine is QE's `Au.pz-rrkjus_aewfc.UPF`.
+- Downloads: PyPI packages were allowed on 28 November 2026 ("Yes you can install pip") and are installed;
+  the pseudopotential tables as well ("yes you can download them"): PseudoDojo NC SR 0.4 PBE standard, SG15
+  ONCV 2020-02-06, JTH 1.1 PAW PBE (XML and UPF), in `~/loupdft_tables`. Still open: Julia + DFTK.jl, MathDx.
+- The core-density convention for meta-GGAs with core-corrected pseudopotentials (section 5): a model
+  decision, to be qualified against all-electron energy differences.
 - Licence of the code (blueprint: Apache-2.0 or MIT). No LICENSE file until decided.
 
 ## 7. Progress log
@@ -130,6 +151,21 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
 - 28 Nov 2026: the 1e8 entry for removed columns replaced (it stalled SCF runs); H X of the mixed LOBPCG
   follows the potential by its difference. 177 tests, 2 min 34 s.
 - 28 Nov 2026: DFT+U with space-group symmetry (symmetrised occupation matrices). 179 tests.
+- 28 Nov 2026: first external review (of `aace513`). Its three correctness findings fixed with regression
+  tests (`d8913fe`): symmetry operations that do not keep the k-mesh are no longer used; parameters that
+  shape the system are refused after it is built (the ASE calculator had dropped a Hubbard U given in its
+  scf dictionary); the Fermi level under Methfessel-Paxton smearing is the root next to the Gaussian one
+  and the band guard takes the size of the top filling. Workstation scripts keep exit statuses; the QE
+  cache records the pseudopotential hashes. 188 tests.
+- 28 Nov 2026: r2SCAN with two transform pairs per wavefunction instead of four, and H X carried between
+  SCF steps for meta-GGAs (`6e08add`); unpolarised XC kernels, tau and its stress with two transforms
+  (`ece9d06`). 210 tests.
+- 28 Nov 2026: warm restarts when only the atoms move (density extrapolated from the last three
+  geometries), forces and stress on request, ASE calculator keeps its system (`1786f20`). 219 tests.
+- 28 Nov 2026: real wavefunctions at Gamma (`cec27c9`). 231 tests.
+- 28 Nov 2026: second external review (of `b4c1526` / `ece9d06`): its H2 convergence failure traced to
+  r2SCAN's v_tau below -1 in vacuum; lower bound on v_tau. Its energy-only output evaluation, its QE + Libxc
+  references as tests of this repository and the core-correction question are the next items.
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -271,6 +307,32 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   tight-tolerance tests at eigen-residuals of 1e-8 to 1e-7; taking the matrix elements from the triangle
   that uses the H x of the lower band cures that (all 64 pass). Not used with a meta-GGA or a Hubbard term.
 
+- **r2SCAN in vacuum: v_tau below -1.** H2 (PseudoDojo), 16 Bohr box, 36 Ha, 90^3 grid, three bands: the SCF
+  went to 1.5e-7 in the density in 15 steps and then to F = +41 Ha in the 16th, returned, and jumped again.
+  First suspects, each ruled out by measurement: the real symmetric eigensolver introduced the same day
+  (its decompositions hold to 1e-13 on the host), an inconsistent H P in the LOBPCG (carried H X, H W, H P
+  equal fresh applications to 1e-14, the basis is orthonormal to 4e-15). The Rayleigh-Ritz values of one
+  solve were -0.82, -6.27, -7.72 Ha against a ground state of -0.377: the operator itself has those states.
+  v_tau was -34 at points with rho = 1e-10 to 1e-8 and below -1 at 80 grid points (rho up to 1e-6), all
+  near the planes midway between periodic images, where grad rho = 0 and tau -> 0 (one orbital): alpha -> 0,
+  the denominator tau_unif + eta tau_W is tau_unif alone, and the correlation part of v_tau is
+  rho f_c'(0) (eps_c0 - eps_c1) / tau_unif ~ -0.2 rho^(-1/3). With max(v_tau, -0.9): 16 to 18 steps at the
+  standard tolerances in all four combinations of precision and wavefunction type, in 16 and 20 Bohr
+  boxes; the bond force equals the finite difference of the energy to 2e-5 Ha/Bohr. Still open: at a
+  density tolerance of 1e-9 the SCF ends in a cycle at 3e-9 (also with the eigensolver converged to 1e-10);
+  the potential's response to density changes is very large at low density. Quantum ESPRESSO's thresholds
+  (rho, tau > 1e-12, sigma > 1e-24) do not remove these points either.
+- **A test cell whose gap closes.** While testing restarts a Gamma-only Si8 cell at 12 Ha did not converge
+  after the third move. Not the restart: the gap of that cell falls from 0.007 to 0 Ha along the path, and a
+  cold start fails there as well (no smearing). Remembered because the first suspicion was the new code.
+- **What a warm start saves.** The first density error after a move is 3e-3 with the density carried along
+  and 3e-4 with the extrapolation, against 0.2 from atomic densities; the SCF then needs 7 to 12 steps
+  instead of 11 to 19 and about half the Hamiltonian applications. In time: 1.24x on Si64, nothing on LiF64
+  and Li54 with complex wavefunctions, because a warm SCF runs in the double-precision tail solver from its
+  first step while a cold one spends half its steps in single precision; with real wavefunctions (cheap
+  double GEMMs) 1.33x, 1.00x, 1.09x. Wavefunction extrapolation and a single-precision phase for warm starts
+  are the candidates.
+
 ## 9. Performance measurements (murphy, RTX 4000 Ada, `sm_89`; 28 Nov 2026)
 
 All runs: `tools/bench.py <system> --repeat 2`, second run reported, SCF to 1e-9 Ha/atom and a density
@@ -349,3 +411,39 @@ H X (40.3 s) and the rotations (11.1 s) are what remains in double precision.
   single-precision orthonormalisation 0.60 s, double-precision FFTs 0.45 s, density 0.34 s,
   potential 0.25 s. Next candidates: pruned FFTs, updating H X with the change of the local potential
   instead of a full double-precision application, the 3 nb dense eigenproblem.
+
+### Second half of 28 Nov 2026 (unprofiled runs, `tools/bench.py --no-profile`, second and third of three)
+
+SCF wall time; energies and SCF step counts are the same within each row unless noted.
+
+| System | `03910eb` (morning) | two-transform r2SCAN, unpolarised XC (`ece9d06`) | real wavefunctions at Gamma (`cec27c9`) |
+| --- | --- | --- | --- |
+| Si64, PBE | 6.21 s | 6.20 s | **3.28 s** (17 steps instead of 16) |
+| Si64, r2SCAN | 13.3 s | 8.29 s | **4.46 s** |
+| LiF64, PBE | 8.24 s | 8.26 s | **3.88 s** (12 steps instead of 11) |
+| LiF64, r2SCAN | | 11.85 s | |
+| Li54, PBE | 3.37 s | 3.05 s | **1.43 s** |
+| Li54, r2SCAN | | 5.03 s | |
+| Si8, PBE | 0.306 s | 0.295 s | 0.205 s |
+| LiF8, r2SCAN | 0.392 s | 0.284 s | 0.233 s |
+| Si2 8x8x8, PBE (k-points: complex) | 0.117 s | 0.115 s | 0.115 s |
+| Si2 8x8x8, r2SCAN | 0.325 s | 0.217 s | |
+| Si216, PBE | 211 s | | **70.2 s** (arena high water 5.5 GiB instead of 10.2) |
+
+Steps of the r2SCAN work on Si64 (same energy, 15 steps): gradient forms 13.31 s; operator with two
+transform pairs and H X carried between SCF steps 9.28 s; unpolarised kernels, tau and its stress with two
+transforms 8.29 s (forces and stress 0.82 -> 0.72 s); real wavefunctions 4.46 s.
+
+Profile of Si64 PBE with real wavefunctions (3.28 s): dense eigensolver 0.80 s (88 calls), single-precision
+FFTs 0.69 s, orthonormalisation 0.40 s, Rayleigh-Ritz GEMMs 0.39 s, the double-precision tail GEMMs
+0.23 + 0.20 + 0.06 s, density 0.17 s, potential 0.17 s. Stress (0.44 s) and forces (0.21 s) run on the
+expanded complex wavefunctions and are now a fifth of a single-point calculation. Si216 (70 s): Gram terms
+11.3 s, single-precision FFTs 10.7 s, update of X and H X 10.0 s, orthonormalisation 8.4 s, dense
+eigensolver 7.8 s.
+
+Warm against cold along a path (`tools/bench_path.py`, 0.01 Bohr rms per coordinate and step, real
+wavefunctions; setup or move plus SCF per geometry): Si64 2.87 s against 3.81 s, LiF64 3.57 s against
+3.57 s, Li54 1.51 s against 1.65 s; energies within 3e-12 Ha, forces within 4e-7 Ha/Bohr of the cold start.
+
+Known problem found by these runs: `tools/bench_path.py si2_k8` (512 k-points without symmetry) fails with
+"device arena exhausted: need 1268 MiB of 1225 MiB": the arena estimate is too small for many k-points.

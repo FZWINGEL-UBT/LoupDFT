@@ -43,8 +43,9 @@ double XcGrid::evaluate(const double* rho, const double* rho_core, double* vxc, 
   }
 
   // pointwise kernel: energy density, d e / d rho_s into v, and the vector h_s whose divergence is subtracted
-  double* v = want_v ? vxc : ar.alloc<double>(nspin * n);
-  double* h = gga ? ar.alloc<double>(nspin * 3 * n) : nullptr;
+  // (neither is stored when only the energy is asked for)
+  double* v = want_v ? vxc : nullptr;
+  double* h = gga && want_v ? ar.alloc<double>(nspin * 3 * n) : nullptr;
   const auto sum = reduce_sum<1>(dev_, n, [=] __device__(i64 r, double* acc) {
     double ra, rb, ga[3] = {0.0, 0.0, 0.0}, gb[3] = {0.0, 0.0, 0.0};
     if (nspin == 1) {
@@ -76,13 +77,15 @@ double XcGrid::evaluate(const double* rho, const double* rho_core, double* vxc, 
     const XcPoint p = nspin == 1 ? xc_point_unpolarised(id, ra + rb, 4.0 * saa, ta + tb)
                                  : xc_point(id, ra, rb, saa, sab, sbb, ta, tb);
     acc[0] += p.e;
-    v[r] = p.vra;
-    if (nspin == 2) v[n + r] = p.vrb;
+    if (want_v) {
+      v[r] = p.vra;
+      if (nspin == 2) v[n + r] = p.vrb;
+    }
     if (want_vtau) {
       vtau[r] = p.vta > vtau_floor ? p.vta : vtau_floor;
       if (nspin == 2) vtau[n + r] = p.vtb > vtau_floor ? p.vtb : vtau_floor;
     }
-    if (gga) {
+    if (gga && want_v) {
       for (int a = 0; a < 3; ++a) {
         const double ha = 2.0 * p.vsaa * ga[a] + p.vsab * gb[a];
         h[a * n + r] = ha;

@@ -350,7 +350,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       }
     }
 
-    const PotentialEnergies en = potential_.compute(rho_out, nullptr, tau_out, nullptr);
+    const PotentialEnergies en = potential_.energies(rho_out, tau_out);
     const auto sums = reduce_sum<3>(dev_, nspin * n, [=] __device__(i64 i, double* acc) {
       acc[0] += veff[i] * rho_out[i];
       acc[1] += fabs(rho_out[i] - rho_in[i]);

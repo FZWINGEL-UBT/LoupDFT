@@ -21,7 +21,12 @@ This is research code under construction. Read "What is not built" before relyin
 - Anderson mixing with LDOS preconditioning for metals in long cells (slabs), or a Kerker filter.
 - A precision schedule: single-precision wavefunctions first, then double-precision Ritz vectors with
   single-precision search directions; convergence is declared in double precision only.
-- A Python wrapper (`loupdft.System`) and an ASE calculator (`loupdft.calculator.LoupDFT`).
+- Real wavefunctions when the only k-point is Gamma: half the coefficients, two wavefunctions per transform,
+  real matrix products (chosen automatically; `real_gamma=0` switches it off).
+- Warm restarts: when only the atoms move, `System.set_positions` keeps the basis, the wavefunctions and a
+  density extrapolated from the last geometries.
+- A Python wrapper (`loupdft.System`) and an ASE calculator (`loupdft.calculator.LoupDFT`) that keeps its
+  system along a relaxation or a trajectory and computes forces and stress only when asked.
 
 ## How it was checked
 
@@ -48,19 +53,20 @@ finite differences of its own energy.
 
 Measured on one RTX 4000 Ada (20 GB), PBE, SCF to 1e-9 Ha/atom (see `PLAN.md`, section 9):
 
-| System | Time |
-| --- | --- |
-| Si, 64 atoms, Gamma point, 153 bands, 23.6k plane waves | 6.2 s |
-| Si, 216 atoms, Gamma point, 518 bands, 79.5k plane waves | 211 s (125 s with 40-bit emulated GEMMs) |
-| LiF, 64 atoms, 30 Ha cutoff | 8.2 s |
-| Li, 54 atoms (metal) | 3.4 s |
-| Si, 2 atoms, 8x8x8 mesh (29 k-points) | 0.12 s |
-| Si, 8 atoms, Gamma point | 0.31 s |
+| System | PBE | r2SCAN |
+| --- | --- | --- |
+| Si, 64 atoms, Gamma point, 153 bands, 23.6k plane waves | 3.3 s | 4.5 s |
+| Si, 216 atoms, Gamma point, 518 bands, 79.5k plane waves | 70 s | |
+| LiF, 64 atoms, 30 Ha cutoff | 3.9 s | |
+| Li, 54 atoms (metal) | 1.4 s | |
+| Si, 2 atoms, 8x8x8 mesh (29 k-points) | 0.12 s | 0.22 s |
+| Si, 8 atoms, Gamma point | 0.21 s | |
 
 Double-precision matrix products are about 35 times slower than single-precision ones on this class of
 card, which is why the precision schedule matters: the same 64-atom run takes 34 s in double precision
-throughout. r2SCAN costs about twice PBE (13.3 s for the 64-atom cell): its extra term needs three more
-pairs of FFTs per band.
+throughout and 6.2 s with complex wavefunctions. The Gamma-point rows use real wavefunctions. r2SCAN's
+extra term is applied with the wavefunction and its kinetic image in the same transforms (one pair per
+wavefunction at Gamma, two with k-points, instead of four with the Cartesian gradients).
 
 ## Build and test
 
@@ -125,6 +131,9 @@ A file includes only its own layer and lower ones (`tools/check_layers.py`). The
 - The dielectric part of the mixing preconditioner for gapped regions (Anderson mixing with LDOS
   preconditioning for metals in long cells, or a Kerker filter, is in).
 - Hybrid functionals, spin-orbit coupling, non-collinear magnetism, molecular dynamics drivers.
+- A qualified treatment of core-corrected pseudopotentials with r2SCAN (the core charge enters the density
+  and its gradient, the kinetic energy density is the valence one; Quantum ESPRESSO does it differently),
+  and r2SCAN calculations with vacuum converged below a density error of 1e-8 (`PLAN.md`, section 8).
 - Multi-GPU and MPI.
 
 No licence has been chosen yet; until one is, the code is not licensed for redistribution.
