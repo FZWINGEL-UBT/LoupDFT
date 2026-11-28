@@ -288,9 +288,7 @@ void System::commit() {
                  "real_gamma = 1 needs the single k-point Gamma, the lobpcg eigensolver, norm-conserving data "
                  "sets and tau_gradient_form = 0");
     gamma_real = can && params.real_gamma != 0;
-    if (gamma_real)
-      basis_g = std::make_unique<PwBasis>(lat, params.ecut, kfrac, kweight, basis->fft_dims(),
-                                          have_basis_cell ? &blat : nullptr, true, params.ecut_rho);
+    if (gamma_real) basis_g = std::make_unique<PwBasis>(*basis, PwBasis::HalfOf{});
   }
   nbands = params.nbands;
   if (nbands <= 0) {

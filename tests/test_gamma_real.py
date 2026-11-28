@@ -199,3 +199,21 @@ def test_real_wavefunctions_restart_after_a_move_and_are_refused_off_gamma():
         assert s.get_i("real_gamma") == 0
     with pytest.raises(RuntimeError, match="real_gamma = 1 needs"):
         System(ecut=8.0, kmesh=(2, 2, 2), real_gamma=1, **util.silicon())
+
+
+@pytest.mark.parametrize("name", ["silicon", "triclinic_sio", "strained_with_basis_cell"])
+def test_the_half_basis_from_the_full_one_equals_the_enumerated_one(name):
+    # PwBasis::HalfOf copies the density sphere and selects the plane waves from the full sphere instead of
+    # enumerating both again: the same sphere, order, wave vectors and +-G positions
+    if name == "silicon":
+        st, extra = util.silicon(displace=0.05), {}
+    elif name == "triclinic_sio":
+        st, extra = util.triclinic_sio(), {}
+    else:
+        st = util.triclinic_sio()
+        strain = np.eye(3) + np.array([[0.01, 0.004, 0.0], [0.004, -0.006, 0.002], [0.0, 0.002, 0.008]])
+        extra = dict(basis_cell=st["cell"])
+        st = dict(st, cell=st["cell"] @ strain)
+    with System(ecut=9.0, **extra, **st) as s:
+        assert s.get_i("real_gamma") == 1
+        assert s.op("half_basis_check", np.zeros(1), np.float64, (1,))[0] == 1.0

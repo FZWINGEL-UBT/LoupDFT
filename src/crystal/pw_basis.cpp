@@ -8,6 +8,32 @@
 #include "core/error.hpp"
 
 namespace ldft {
+namespace {
+
+// Of a full sphere at k = 0: G = 0 and, of each pair +-G, the one whose first non-zero Miller index is
+// positive; the order by |G|^2 stays, with G = 0 first. minus: the same plane waves negated; kept: their
+// positions in full.
+GSphere half_sphere(const GSphere& full, GSphere& minus, std::vector<i32>* kept) {
+  GSphere half;
+  for (int g = 0; g < full.n(); ++g) {
+    const i32* m = &full.miller[3 * g];
+    const int lead = m[0] != 0 ? m[0] : (m[1] != 0 ? m[1] : m[2]);
+    if (lead < 0) continue;
+    for (int c = 0; c < 3; ++c) {
+      half.miller.push_back(m[c]);
+      half.q.push_back(full.q[3 * g + c]);
+      minus.miller.push_back(-m[c]);
+      minus.q.push_back(-full.q[3 * g + c]);
+    }
+    half.q2.push_back(full.q2[g]);
+    minus.q2.push_back(full.q2[g]);
+    if (kept) kept->push_back(g);
+  }
+  LDFT_REQUIRE(half.n() > 0 && half.q2[0] == 0.0, "half sphere: G = 0 is not first");
+  return half;
+}
+
+}  // namespace
 
 std::array<int, 3> PwBasis::default_fft_dims(const Lattice& lat, double ecut, double ecut_rho) {
   return fft_dims_for(enumerate_sphere(lat, {{0.0, 0.0, 0.0}}, 2.0 * (ecut_rho > 0.0 ? ecut_rho : 4.0 * ecut)));
@@ -46,23 +72,8 @@ PwBasis::PwBasis(const Lattice& lat, double ecut, const std::vector<Vec3>& kfrac
     GSphere full = enumerate_sphere(ref, k, 2.0 * ecut);
     if (basis_lat) recompute_cartesian(full, lat, k);
     if (gamma_half) {
-      // keep G = 0 and, of each pair +-G, the one whose first non-zero Miller index is positive; the order
-      // by |G|^2 stays, with G = 0 first
-      GSphere half, minus;
-      for (int g = 0; g < full.n(); ++g) {
-        const i32* m = &full.miller[3 * g];
-        const int lead = m[0] != 0 ? m[0] : (m[1] != 0 ? m[1] : m[2]);
-        if (lead < 0) continue;
-        for (int c = 0; c < 3; ++c) {
-          half.miller.push_back(m[c]);
-          half.q.push_back(full.q[3 * g + c]);
-          minus.miller.push_back(-m[c]);
-          minus.q.push_back(-full.q[3 * g + c]);
-        }
-        half.q2.push_back(full.q2[g]);
-        minus.q2.push_back(full.q2[g]);
-      }
-      LDFT_REQUIRE(half.n() > 0 && half.q2[0] == 0.0, "half sphere: G = 0 is not first");
+      GSphere minus;
+      GSphere half = half_sphere(full, minus, nullptr);
       assign_fft_index(minus, dims_);
       conj_index_ = minus.fft_index;
       full = std::move(half);
@@ -74,8 +85,33 @@ PwBasis::PwBasis(const Lattice& lat, double ecut, const std::vector<Vec3>& kfrac
   npw_pad_ = (npw_max_ + 31) / 32 * 32;
 }
 
+PwBasis::PwBasis(const PwBasis& full, HalfOf)
+    : lat_(full.lat_), ecut_(full.ecut_), ecut_rho_(full.ecut_rho_), kfrac_(full.kfrac_), kweight_(full.kweight_),
+      rho_(full.rho_), dims_(full.dims_), gamma_half_(true), half_of_(&full) {
+  LDFT_REQUIRE(!full.gamma_half_ && full.nk() == 1 && kfrac_[0][0] == 0.0 && kfrac_[0][1] == 0.0 && kfrac_[0][2] == 0.0,
+               "HalfOf: a full basis with the single k-point Gamma");
+  const GSphere& fs = full.spheres_[0];
+  GSphere minus;
+  GSphere half = half_sphere(fs, minus, &plus_pos_);
+  assign_fft_index(minus, dims_);
+  conj_index_ = minus.fft_index;
+  // -G in the full sphere through its box position
+  std::vector<i32> at(static_cast<std::size_t>(full.nfft()), -1);
+  for (int g = 0; g < fs.n(); ++g) at[fs.fft_index[g]] = g;
+  minus_pos_.resize(conj_index_.size());
+  for (std::size_t g = 0; g < conj_index_.size(); ++g) {
+    minus_pos_[g] = at[conj_index_[g]];
+    LDFT_REQUIRE(minus_pos_[g] >= 0, "HalfOf: -G of a plane wave is missing from the full sphere");
+  }
+  spheres_.push_back(std::move(half));
+  assign_fft_index(spheres_.back(), dims_);
+  npw_max_ = spheres_.back().n();
+  npw_pad_ = (npw_max_ + 31) / 32 * 32;
+}
+
 std::vector<i32> PwBasis::positions_in(const PwBasis& full, bool negated) const {
   LDFT_REQUIRE(gamma_half_ && !full.gamma_half_ && full.nk() == 1, "positions_in: a half and a full Gamma basis");
+  if (&full == half_of_) return negated ? minus_pos_ : plus_pos_;
   std::map<std::array<i32, 3>, i32> where;
   const GSphere& fs = full.spheres_[0];
   for (int g = 0; g < fs.n(); ++g) where[{fs.miller[3 * g], fs.miller[3 * g + 1], fs.miller[3 * g + 2]}] = g;

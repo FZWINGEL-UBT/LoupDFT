@@ -262,6 +262,22 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     double* rho = ar.alloc<double>(nspin * n);
     density->build(x, w, nb, rho);
     d.download(out, rho, nspin * n * 8);
+  } else if (op == "half_basis_check") {
+    // out: 1 when the half sphere built from the full basis (PwBasis::HalfOf) equals the one the constructor
+    // enumerates with gamma_half = true: plane waves, order, wave vectors, box positions, positions of +-G
+    need(8, 8);
+    LDFT_REQUIRE(gamma_real, "half_basis_check needs a system of real wavefunctions");
+    Lattice blat;
+    if (have_basis_cell) blat = Lattice(basis_cell);
+    const PwBasis ref(basis->lattice(), basis->ecut(), basis->kfrac(), basis->kweight(), basis->fft_dims(),
+                      have_basis_cell ? &blat : nullptr, true, basis->ecut_rho());
+    const GSphere &a = basis_g->sphere(0), &b = ref.sphere(0);
+    bool same = a.miller == b.miller && a.q == b.q && a.q2 == b.q2 && a.fft_index == b.fft_index &&
+                basis_g->npw_pad() == ref.npw_pad() && basis_g->ng() == ref.ng() &&
+                basis_g->rho_sphere().miller == ref.rho_sphere().miller;
+    for (bool neg : {false, true}) same = same && basis_g->positions_in(*basis, neg) == ref.positions_in(*basis, neg);
+    const double flag = same ? 1.0 : 0.0;
+    std::memcpy(out, &flag, 8);
   } else if (op == "random_start") {
     // in: seed, bands, single precision (0/1), where (0 the host, 1 the GPU) as doubles; out: the starting
     // vectors x[nks][bands][npw_pad] of the solver's basis (the half sphere for real wavefunctions), complex

@@ -34,6 +34,12 @@ class PwBasis {
   PwBasis(const Lattice& lat, double ecut, const std::vector<Vec3>& kfrac, const std::vector<double>& kweight,
           std::array<int, 3> fft_dims, const Lattice* basis_lat = nullptr, bool gamma_half = false,
           double ecut_rho = 0.0);
+  // The gamma_half basis of a full basis at k = 0 (same cell, cutoffs, box): its density sphere is copied and its
+  // plane waves are selected from full's sphere, instead of enumerating and sorting both again (the density
+  // sphere is eight times the wavefunction sphere; the same spheres, in the same order, as the constructor
+  // with gamma_half = true). positions_in(full, ...) is then a lookup.
+  struct HalfOf {};
+  PwBasis(const PwBasis& full, HalfOf);
   double ecut_rho() const { return ecut_rho_; }
   bool gamma_half() const { return gamma_half_; }
   // Dimension of the space the wavefunctions of k-point ik live in, as the solvers count it (complex
@@ -90,6 +96,8 @@ class PwBasis {
   i32* d_rho_index_ = nullptr;
   double* d_rho_g2_ = nullptr;
   double* d_rho_g_ = nullptr;
+  const PwBasis* half_of_ = nullptr;     // HalfOf: the full basis (identity only, never dereferenced later)
+  std::vector<i32> plus_pos_, minus_pos_;  // HalfOf: positions of G and -G in its sphere
 };
 
 }  // namespace ldft
