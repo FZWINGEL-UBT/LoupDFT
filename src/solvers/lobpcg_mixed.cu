@@ -96,6 +96,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
   c32* kv = ar.alloc<c32>(static_cast<i64>(nks) * mvmax * mvmax);  // V^H H V
   c32* cv = ar.alloc<c32>(static_cast<i64>(nks) * mvmax * nb);     // coefficients of V
   double* eps = d_eps_;
+  double* d_alive = ar.alloc<double>(2 * nvec);  // columns of W, then of P, that the orthonormalisation kept
   std::vector<double> norms(nvec);
   refreshes_ = 0;
 
@@ -204,10 +205,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       gemm_batched(dev_, 'N', 'N', npw, nb, nb, minus_s, xs_, npw, sx, cs, nb, sg, one_s, p_, npw, sx, nks);
       gemm_batched(dev_, 'N', 'N', npw, nb, nb, minus_s, hxs_, npw, sx, cs, nb, sg, one_s, hp_, npw, sx, nks);
     }
-    if (have_p && !orthonormalize_search_blocks(dev_, w_, hw_, p_, hp_, nks, nb, npw, true)) have_p = false;
-    if (!have_p)
-      LDFT_REQUIRE(orthonormalize_search_blocks(dev_, w_, hw_, p_, hp_, nks, nb, npw, false),
-                   "LOBPCG: the residual block is rank deficient");
+    orthonormalize_search_blocks(dev_, w_, hw_, p_, hp_, nks, nb, npw, have_p, tp_, d_alive, d_alive + nvec);
 
     // Rayleigh-Ritz in span[X, V], V = [W, P]. With V~ = V - X (X^H V), exactly orthogonal to X, the matrix
     // is [[theta, R^H V], [., V^H H V]] up to second order in the small X^H V.
@@ -240,6 +238,8 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
         } else if (row - nb <= j) {
           const c32 k = kv[ks * sv + static_cast<i64>(j) * mv + (row - nb)];
           val = c64{static_cast<double>(k.re), static_cast<double>(k.im)};
+          // a column the orthonormalisation removed is zero: keep its (decoupled) Ritz value out of the way
+          if (row - nb == j && d_alive[(j / nb) * nvec + ks * nb + j % nb] < 0.5) val = c64{1e8, 0.0};
         }
       }
       g[idx] = val;

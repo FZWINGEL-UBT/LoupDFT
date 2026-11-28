@@ -41,6 +41,9 @@ struct ScfOptions {
   int eig_iter = 4;             // eigensolver iterations per SCF step
   double eig_tol_floor = 1e-11; // residual norm the eigensolver is never asked to go below
   double eig_tol_factor = 0.1;  // residual norm asked of the eigensolver, as a fraction of the density error
+  // With a smearing, the run fails if the highest band is filled beyond this fraction at any k-point:
+  // states above it would be occupied too, and the energy is wrong without any other sign of it.
+  double max_top_occupation = 1e-3;
   unsigned seed = 1;
   std::vector<double> start_mag;  // per species, in [-1, 1] (nspin = 2)
   bool verbose = false;
@@ -67,6 +70,7 @@ struct ScfResult {
   double magnetization = 0.0, abs_magnetization = 0.0;
   i64 h_applications = 0;
   int fp32_iterations = 0;     // SCF iterations done with single-precision wavefunctions
+  double top_occupation = 0.0; // largest filling (0 .. 1) of the highest band over the k-points and spins
   std::vector<double> eigenvalues, occupations;  // [nks][nband]
   std::vector<double> energy_history;
 };

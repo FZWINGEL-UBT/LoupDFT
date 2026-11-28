@@ -150,7 +150,7 @@ class System:
         nks = self.get_i("nspin") * self.nk
         nb = self.get_i("nbands")
         res = {k: self.get_d(k) for k in ("energy", "e_band", "e_one", "e_hartree", "e_xc", "e_local", "e_ewald",
-                                         "e_hubbard", "hubbard_err",
+                                         "e_hubbard", "hubbard_err", "top_occupation",
                                          "smearing_term", "fermi", "rho_err", "scf_de", "eig_residual",
                                          "magnetization", "abs_magnetization")}
         res["converged"] = bool(self.get_i("scf_converged"))

@@ -37,12 +37,21 @@ class WaveBlocks {
 template <class R>
 void random_start(Device& dev, const PwBasis& basis, int nks, int nband, unsigned seed, Cplx<R>* x);
 
-// Orthonormalise the search blocks [W, P] (or W alone) of every channel, applying the same transformation
-// to [HW, HP]. P and HP are first scaled to unit columns. Returns false if the block is ill-conditioned or
-// rank deficient; with P that is decided before anything but the scaling is done.
+// Orthonormalise the search blocks W and (with_p) P of every channel, applying the same transformations to
+// H W and H P. W is orthonormalised first, P is scaled to unit columns, projected against W and then
+// orthonormalised. Each block goes through two tiers:
+//   1. Cholesky QR twice, if the Gram matrix factorises with a diagonal that is not small;
+//   2. otherwise the eigen-decomposition of the Gram matrix (in double precision): directions whose
+//      eigenvalue is below a threshold are removed, the rest scaled to unit length.
+// Tier 2 always succeeds. Removed directions leave zero columns; alive_w / alive_p[nks][nband] (device) are
+// 1 for the columns that remain and 0 for those. Linearly dependent residuals (many nearly degenerate
+// bands; measured on a Li supercell with 16 semicore bands, where single-precision Cholesky QR failed
+// even with a shift) and residuals that vanish (converged bands) are thereby taken out of the search space
+// instead of stopping the solver.
+// scratch: nks * nband * npw elements of work space.
 template <class R>
-bool orthonormalize_search_blocks(Device& dev, Cplx<R>* w, Cplx<R>* hw, Cplx<R>* p, Cplx<R>* hp, int nks, int nband,
-                                  int npw, bool with_p);
+void orthonormalize_search_blocks(Device& dev, Cplx<R>* w, Cplx<R>* hw, Cplx<R>* p, Cplx<R>* hp, int nks, int nband,
+                                  int npw, bool with_p, Cplx<R>* scratch, double* alive_w, double* alive_p);
 
 template <class R>
 class Lobpcg : public EigensolverT<R> {

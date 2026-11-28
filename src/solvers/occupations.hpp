@@ -24,6 +24,10 @@ struct Occupations {
   double smearing_term = 0.0;   // -TS, Ha
   double band_energy = 0.0;     // sum_k w_k sum_n occ eps
   std::vector<double> nspin_electrons;  // electrons per spin channel
+  // [nks][nband], 1/Ha: each band's weight in the density of states at the Fermi level, modelled for
+  // every smearing by a Gaussian of the smearing width, g exp(-x^2) / (width sqrt(pi)) (zero without
+  // smearing). Positive by construction; used by the LDOS preconditioner of the mixing.
+  std::vector<double> dos_weight;
 };
 
 // eps[nks][nband] with ks = spin * nk + k; kweight[nk] sums to 1.

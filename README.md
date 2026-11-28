@@ -18,6 +18,7 @@ This is research code under construction. Read "What is not built" before relyin
 - DFT+U in Dudarev's form on an atomic shell of the pseudopotential file (per species, e.g. Fe 3d).
 - Eigensolvers: three-block LOBPCG (default), two-block Davidson, Chebyshev-filtered subspace iteration,
   all batched over k-points and spins.
+- Anderson mixing with LDOS preconditioning for metals in long cells (slabs), or a Kerker filter.
 - A precision schedule: single-precision wavefunctions first, then double-precision Ritz vectors with
   single-precision search directions; convergence is declared in double precision only.
 - A Python wrapper (`loupdft.System`) and an ASE calculator (`loupdft.calculator.LoupDFT`).
@@ -118,7 +119,8 @@ A file includes only its own layer and lower ones (`tools/check_layers.py`). The
 - Space-group symmetry together with DFT+U (the occupation matrices are not symmetrised; such runs use the
   full k-mesh), and orthogonalised Hubbard projectors.
 - Pruned FFTs, the randomised orthogonalisation ladder, CUDA Graphs, a device Ewald sum.
-- LDOS and dielectric preconditioning of the mixing (Anderson mixing with an optional Kerker filter is in).
+- The dielectric part of the mixing preconditioner for gapped regions (Anderson mixing with LDOS
+  preconditioning for metals in long cells, or a Kerker filter, is in).
 - Hybrid functionals, spin-orbit coupling, non-collinear magnetism, molecular dynamics drivers.
 - Multi-GPU and MPI.
 

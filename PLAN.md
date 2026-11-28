@@ -54,7 +54,7 @@ A file includes only its own layer and lower ones. One class per file.
 | Gate | Module | Oracle and bound | State |
 | --- | --- | --- | --- |
 | G0 | dense FFT, reductions | NumPy, 1e-13 relative | passed (tests/test_g0_core.py) |
-| G0 | pruned FFT, emulated GEMM, orthogonalisation ladder | dense cuFFT, native FP64 cuBLAS / cuSOLVER | open |
+| G0 | pruned FFT, emulated GEMM, orthogonalisation ladder | dense cuFFT, native FP64 cuBLAS / cuSOLVER | pruned FFT open; emulated GEMM switched and timed (section 9), no separate gate; ladder: two tiers for the search blocks (Cholesky QR twice, else eigen-decomposition of the Gram matrix with deflation), exercised by every SCF test, no randomised sketch |
 | G1 | Ewald energy, forces, stress | Madelung constants and an independent NumPy sum 1e-12, invariance to the splitting parameter, finite differences | passed (tests/test_g1_ewald.py) |
 | G2 | Hartree, local pseudopotential, ionic fields | NumPy reference on frozen densities: fields 1e-11, energies 1e-11, potential 1e-9 | passed (tests/test_g2_fields.py) |
 | G3 | LDA (PZ, PW92) and PBE kernels | hand-written NumPy formulas and Libxc 7 (through PySCF), 200k samples per functional: energy 1e-11 relative, derivatives 1e-11 energy-weighted; grid potential is the functional derivative (finite differences) | passed (tests/test_g3_xc_points.py, tests/test_g3_libxc.py) |
@@ -85,6 +85,13 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   spglib in the tests) instead of calling spglib's C library, which would have been a download. Only
   operations that map the FFT grid onto itself are used by default.
 - **Ewald on the host.** Once per geometry, OpenMP; a device version is a performance item.
+- **Orthogonalisation ladder.** The blueprint's randomised MRCQR is not built. The search blocks of the
+  LOBPCG solvers go through Cholesky QR twice and, when the Gram matrix does not factorise with a safe
+  diagonal, through its eigen-decomposition in double precision with removal of dependent directions.
+- **Mixing.** Of the blueprint's LDOS + dielectric stack the LDOS part is built (GMRES solve of
+  (1 - chi0 v_c) y = R with a Kerker-type inner preconditioner), switched on automatically for cells with
+  reciprocal vectors below 0.6 / Bohr; the dielectric model for gapped regions and the automatic damping
+  are not. The kinetic energy density is not mixed.
 - **Host-side control.** In the first stage the host reads eigenvalues, forms occupations and mixing
   coefficients and checks convergence; the wavefunctions, densities, potentials and projectors never
   leave the device. Removing the remaining synchronisations and CUDA Graphs belong to the performance stage.
@@ -118,6 +125,8 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
 - 28 Nov 2026: D3(BJ) through simple-dftd3; DFT+U (Hubbard shells as a second projector set, occupations
   mixed with the density's Anderson coefficients, energy, forces, stress, both precisions). README.
   173 tests, 2 min 22 s.
+- 28 Nov 2026: LDOS-preconditioned mixing; check against too few bands; two-tier orthonormalisation of the
+  LOBPCG search blocks with deflation. 177 tests, 2 min 26 s. Timings of r2SCAN and of larger cells.
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -207,6 +216,37 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   allocations are aligned; only buffers carved by hand are at risk.
 - **Space-group symmetry is switched off with U.** The occupation matrices are not symmetrised (that needs
   the rotation matrices of the real harmonics); a system with a Hubbard shell runs on the full k-mesh.
+
+- **Too few bands with a smearing is a silent failure (28 Nov 2026).** A 14-layer Li slab with the default
+  25 bands (21 + 4) had its highest band filled to 0.35 at a k-point; with a Kerker filter the SCF converged
+  to an energy 5.2e-4 Ha above the right one (-96.494544542 against -96.495067449 with 29 bands or more),
+  and with other mixers it wandered at a density error of 1e-3, which first looked like a mixing problem.
+  Now: a run with a smearing fails if the highest band is filled beyond 1e-3 anywhere
+  (`max_top_occupation`), and the default band count with a smearing known at construction is
+  nocc + max(8, 0.4 nocc).
+- **Single-precision Cholesky QR does fail in practice.** Li16 (2x2x2 bcc cells, 16 nearly degenerate
+  semicore bands, 34 bands): in one k-point channel the Gram matrix of the 34 preconditioned residuals did
+  not factorise, plain or with the 1e-5 shift, although every column had a sound norm. Before today that
+  raised "the residual block is rank deficient" (seen once on a slab); my first change turned it into a
+  silent stop of the eigensolver, after which the SCF reached a density error of 1e-15 and never declared
+  convergence because the eigen-residual stayed at 3e-6 with zero iterations per step. The two-tier
+  orthonormalisation removes the dependent directions instead (Li16 with a Kerker filter: 12 SCF steps).
+- **LDOS mixing (28 Nov 2026), SCF steps to 1e-9 Ha / 1e-7:**
+
+  | System | plain (alpha 0.6) | Kerker q0 = 0.8 | LDOS |
+  | --- | --- | --- | --- |
+  | Li slab, 8 layers + 22 Bohr vacuum | 35 | 26-29 | 19-20 |
+  | Li slab, 14 layers + 22 Bohr vacuum | 51 | 28 | 19 |
+  | Li16 bulk supercell | 18 | 12 | 16 |
+  | Li bcc, 1 atom, 4x4x4 | 8 | 10 | 18 |
+  | Fe bcc ferromagnetic, 3x3x3 | 11 | 10 | 24 |
+
+  The local model screens too much where every reciprocal vector is large, and its density of states is
+  noisy on coarse k-meshes (Li bcc: 47.6 / Ha from 4x4x4, 18.1 from 8x8x8, about 14 expected), hence the
+  automatic switch by the shortest reciprocal vector. The inner GMRES needs 4 to 18 iterations with its
+  Kerker-type preconditioner. Two wrong turns on the way: I blamed the inner solve's iteration limit for
+  the 14-layer failure (it was the band count), and before that the eigensolver tolerance for the DFT+U
+  stalls (it was the problem itself, see above).
 
 ## 9. Performance measurements (murphy, RTX 4000 Ada, `sm_89`; 28 Nov 2026)
 

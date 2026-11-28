@@ -32,6 +32,121 @@ double Mixer::dot(const c64* a, const c64* b) const {
   return s[0];
 }
 
+int Mixer::ldos_solve(const c64* b, c64* y, double tol, int max_iter) {
+  LDFT_REQUIRE(grid_ && ldos_r_, "LDOS preconditioner: no local density of states set");
+  const int ng = ng_;
+  const i64 n = grid_->nfft();
+  const double* g2v = basis_.d_rho_g2();
+  const double* dloc = ldos_r_;
+  ArenaScope scope(dev_.arena());
+  Arena& ar = dev_.arena();
+  double* vr = ar.alloc<double>(n);
+  c64* vg = ar.alloc<c64>(ng);
+  c64* w = ar.alloc<c64>(ng);
+  const int m = max_iter;
+  c64* basis = ar.alloc<c64>(static_cast<i64>(m + 1) * ng);
+  const auto dsum = reduce_sum<1>(dev_, n, [=] __device__(i64 r, double* acc) { acc[0] += dloc[r]; });
+  const double dtot = dsum[0];
+  // Right preconditioner of the Krylov solve: the operator of a homogeneous metal with the cell's mean
+  // density of states, whose inverse is the Kerker filter G^2 / (G^2 + 4 pi <D>). Without it the iteration
+  // count grows with the cell's longest dimension (condition number 1 + 4 pi D / G_min^2).
+  const double q2 = 4.0 * 3.14159265358979323846 * dtot / static_cast<double>(n);
+  c64* z = ar.alloc<c64>(ng);
+  auto precondition = [&](const c64* in, c64* out) {
+    parallel_for(dev_, ng, [=] __device__(i64 g) {
+      const double g2 = g2v[g];
+      out[g] = g2 > 1e-14 ? in[g] * (g2 / (g2 + q2)) : in[g];
+    });
+  };
+  auto rdot = [&](const c64* a, const c64* c) {
+    const auto t = reduce_sum<1>(dev_, ng, [=] __device__(i64 g, double* acc) { acc[0] += a[g].re * c[g].re + a[g].im * c[g].im; });
+    return t[0];
+  };
+  // out = (1 - chi0 v_c) in = in + D (v - <D v> / <D>), v = v_c in
+  auto apply = [&](const c64* in, c64* out) {
+    parallel_for(dev_, ng, [=] __device__(i64 g) {
+      const double g2 = g2v[g];
+      vg[g] = g2 > 1e-14 ? in[g] * (4.0 * 3.14159265358979323846 / g2) : c64{0.0, 0.0};
+    });
+    grid_->g_to_r(vg, vr);
+    double mean = 0.0;
+    if (dtot > 0.0) {
+      const auto t = reduce_sum<1>(dev_, n, [=] __device__(i64 r, double* acc) { acc[0] += dloc[r] * vr[r]; });
+      mean = t[0] / dtot;
+    }
+    parallel_for(dev_, n, [=] __device__(i64 r) { vr[r] = dloc[r] * (vr[r] - mean); });
+    grid_->r_to_g(vr, out);
+    parallel_for(dev_, ng, [=] __device__(i64 g) { out[g] += in[g]; });
+  };
+  const double bnorm = std::sqrt(rdot(b, b));
+  dev_.zero(y, static_cast<std::size_t>(ng) * sizeof(c64));
+  if (!(bnorm > 0.0) || !(dtot > 0.0)) {
+    // no metal anywhere (or nothing to solve): the operator is the identity
+    dev_.copy(y, b, static_cast<std::size_t>(ng) * sizeof(c64));
+    return 0;
+  }
+  // GMRES from y = 0 with modified Gram-Schmidt; the small least-squares problem on the host
+  std::vector<double> h(static_cast<std::size_t>(m + 1) * m, 0.0), cs(m), sn(m), gvec(m + 1, 0.0);
+  {
+    c64* v0 = basis;
+    const double inv = 1.0 / bnorm;
+    parallel_for(dev_, ng, [=] __device__(i64 g) { v0[g] = b[g] * inv; });
+  }
+  gvec[0] = bnorm;
+  int k = 0;
+  for (; k < m; ++k) {
+    c64* vk = basis + static_cast<i64>(k) * ng;
+    precondition(vk, z);
+    apply(z, w);
+    for (int j = 0; j <= k; ++j) {
+      const c64* vj = basis + static_cast<i64>(j) * ng;
+      const double hjk = rdot(vj, w);
+      h[j * m + k] = hjk;
+      parallel_for(dev_, ng, [=] __device__(i64 g) { w[g] -= vj[g] * hjk; });
+    }
+    const double hn = std::sqrt(rdot(w, w));
+    h[(k + 1) * m + k] = hn;
+    if (hn > 0.0) {
+      c64* vn = basis + static_cast<i64>(k + 1) * ng;
+      const double inv = 1.0 / hn;
+      parallel_for(dev_, ng, [=] __device__(i64 g) { vn[g] = w[g] * inv; });
+    }
+    // Givens rotations on column k
+    for (int j = 0; j < k; ++j) {
+      const double a = h[j * m + k], c = h[(j + 1) * m + k];
+      h[j * m + k] = cs[j] * a + sn[j] * c;
+      h[(j + 1) * m + k] = -sn[j] * a + cs[j] * c;
+    }
+    const double a = h[k * m + k], c = h[(k + 1) * m + k];
+    const double rr = std::hypot(a, c);
+    cs[k] = rr > 0.0 ? a / rr : 1.0;
+    sn[k] = rr > 0.0 ? c / rr : 0.0;
+    h[k * m + k] = rr;
+    h[(k + 1) * m + k] = 0.0;
+    gvec[k + 1] = -sn[k] * gvec[k];
+    gvec[k] = cs[k] * gvec[k];
+    if (std::fabs(gvec[k + 1]) <= tol * bnorm || hn == 0.0) {
+      ++k;
+      break;
+    }
+  }
+  // back substitution, y = M^-1 sum_j c_j v_j
+  std::vector<double> coef(k, 0.0);
+  for (int i = k - 1; i >= 0; --i) {
+    double t = gvec[i];
+    for (int j = i + 1; j < k; ++j) t -= h[i * m + j] * coef[j];
+    coef[i] = t / h[i * m + i];
+  }
+  for (int j = 0; j < k; ++j) {
+    const c64* vj = basis + static_cast<i64>(j) * ng;
+    const double cj = coef[j];
+    parallel_for(dev_, ng, [=] __device__(i64 g) { w[g] = (j == 0 ? c64{0.0, 0.0} : w[g]) + vj[g] * cj; });
+  }
+  if (k > 0) precondition(w, y);
+  dev_.sync();
+  return k;
+}
+
 double Mixer::mix(const c64* x_in, const c64* x_out, c64* x_next, const std::vector<double>* aux_in,
                   const std::vector<double>* aux_out, std::vector<double>* aux_next) {
   const i64 len = len_;
@@ -149,7 +264,18 @@ double Mixer::mix(const c64* x_in, const c64* x_out, c64* x_next, const std::vec
     });
   }
   const double* g2v = basis_.d_rho_g2();
-  const double alpha = opt_.alpha, alpha_mag = opt_.alpha_mag, q0sq = opt_.kerker_q0 * opt_.kerker_q0;
+  const double alpha = opt_.alpha, alpha_mag = opt_.alpha_mag;
+  double q0sq = opt_.kerker_q0 * opt_.kerker_q0;
+  last_ldos_it_ = 0;
+  if (ldos_r_) {
+    // the charge residual becomes the screened one; the plain step alpha follows below
+    ArenaScope scope(dev_.arena());
+    c64* y = dev_.arena().alloc<c64>(ng);
+    last_ldos_it_ = ldos_solve(res, y);
+    dev_.copy(res, y, static_cast<std::size_t>(ng) * sizeof(c64));
+    dev_.sync();
+    q0sq = 0.0;
+  }
   parallel_for(dev_, len, [=] __device__(i64 i) {
     const int g = static_cast<int>(i % ng);
     const int comp = static_cast<int>(i / ng);

@@ -64,6 +64,7 @@ Occupations compute_occupations(const std::vector<double>& eps, const std::vecto
   LDFT_REQUIRE(nelec <= g * nband * nspin + 1e-9, "not enough bands (" << nband << ") for " << nelec << " electrons");
   Occupations o;
   o.occ.assign(eps.size(), 0.0);
+  o.dos_weight.assign(eps.size(), 0.0);
   o.nspin_electrons.assign(nspin, 0.0);
 
   if (smearing == Smearing::None) {
@@ -104,6 +105,7 @@ Occupations compute_occupations(const std::vector<double>& eps, const std::vecto
       for (int b = 0; b < nband; ++b) {
         const double x = (o.fermi - eps[ks * nband + b]) / width;
         o.occ[ks * nband + b] = g * theta(smearing, x);
+        o.dos_weight[ks * nband + b] = g * std::exp(-std::min(200.0, x * x)) / (width * kSqrtPi);
         o.smearing_term += kweight[ks % nk] * g * width * entropy_term(smearing, x);
       }
   }

@@ -8,6 +8,14 @@
 //   magnetisation: alpha_mag                   (no long-wavelength suppression)
 // The history is restarted when its Gram matrix becomes ill-conditioned.
 //
+// LDOS preconditioning (Herbst and Levitt, J. Phys.: Condens. Matter 33, 085503 (2021)): in a metal the
+// density responds to a potential change V roughly by chi0 V = -D(r) V(r) + D(r) int D V / int D, with D
+// the local density of states at the Fermi level. The charge step is then alpha times the solution y of
+//   (1 - chi0 v_c) y = R,   v_c the Coulomb kernel,
+// found by GMRES on the density sphere. Where D vanishes (vacuum, a gap) the step is the plain one; in the
+// metal it is screened: the long-wavelength charge sloshing of slabs and elongated cells is damped
+// without a parameter. It replaces the Kerker filter when an LDOS is given.
+//
 // Auxiliary quantities (the Hubbard occupations of DFT+U) can ride along: a host vector that enters the
 // inner products with the weight 1 / Omega^2 per element (an occupation counts like the density n / Omega),
 // is combined with the same Anderson coefficients and takes the step alpha.
@@ -16,6 +24,7 @@
 
 #include "core/device.hpp"
 #include "crystal/pw_basis.hpp"
+#include "operators/rho_grid.hpp"
 
 namespace ldft {
 
@@ -25,6 +34,14 @@ struct MixerOptions {
   double kerker_q0 = 0.0;  // Bohr^-1; 0: no Kerker damping
   double metric_q1 = 0.8;  // Bohr^-1 (about 1.5 A^-1)
   int history = 8;
+  // LDOS preconditioning of the charge step (needs a smearing): 1 on, 0 off, -1 automatic: on when the cell
+  // has reciprocal vectors shorter than ldos_gmin. Measured (PLAN.md): it saves a third of the SCF steps of
+  // metal slabs against a Kerker filter, and costs twice the steps in small bulk cells, where every G is
+  // large and the local model screens too much.
+  int ldos = -1;
+  double ldos_gmin = 0.6;  // Bohr^-1
+  int ldos_model = 1;      // 1: the local density of states; 2: its cell average everywhere (a Kerker filter
+                           // with q0^2 = 4 pi D, for comparison)
   double aux_weight = 1.0; // weight of auxiliary quantities in the inner products, in units of 1 / Omega^2
 };
 
@@ -38,6 +55,16 @@ class Mixer {
   // The same with auxiliary quantities (all three vectors given, of equal length, or all null).
   double mix(const c64* x_in, const c64* x_out, c64* x_next, const std::vector<double>* aux_in,
              const std::vector<double>* aux_out, std::vector<double>* aux_next);
+  // The local density of states at the Fermi level on the grid (1 / (Ha Bohr^3), device, nfft values) for
+  // the next mix() calls; null switches the preconditioner off. The pointers are kept.
+  void set_ldos(RhoGrid* grid, const double* ldos_r) {
+    grid_ = grid;
+    ldos_r_ = ldos_r;
+  }
+  // y = (1 - chi0 v_c)^-1 b on the density sphere by GMRES; returns the iterations used (public: device
+  // lambdas, and the tests call it).
+  int ldos_solve(const c64* b, c64* y, double tol = 1e-3, int max_iter = 30);
+  int last_ldos_iterations() const { return last_ldos_it_; }
   void reset() { count_ = 0; }
   int history_size() const { return count_; }
   // Weighted inner product (real part). Public because it holds a device lambda (nvcc refuses those in
@@ -60,6 +87,9 @@ class Mixer {
   // auxiliary quantities (host): differences of inputs and of residuals per history slot, previous values
   std::vector<std::vector<double>> hist_ax_, hist_ar_;
   std::vector<double> last_ax_, last_ar_;
+  RhoGrid* grid_ = nullptr;
+  const double* ldos_r_ = nullptr;
+  int last_ldos_it_ = 0;
 };
 
 }  // namespace ldft

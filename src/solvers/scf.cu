@@ -111,6 +111,17 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   double *tau_in = tau_in_, *tau_out = tau_out_, *vtau = vtau_;
   c64* x_tau = mgga ? ar.alloc<c64>(static_cast<i64>(nspin) * ng) : nullptr;
   bool have_tau = false;  // tau_in holds the kinetic energy density of wavefunctions
+  // LDOS preconditioning of the mixing: the local density of states at the Fermi level, every step
+  bool ldos = opt.mixer.ldos == 1;
+  if (opt.mixer.ldos < 0) {
+    // automatic: only cells with long wavelengths can slosh (the sphere is sorted: entry 1 is the shortest G)
+    const std::vector<double>& q2 = grid_.basis().rho_sphere().q2;
+    ldos = q2.size() > 1 && std::sqrt(q2[1]) < opt.mixer.ldos_gmin;
+  }
+  ldos = ldos && opt.smearing != Smearing::None;
+  double* ldos_spin = ldos ? ar.alloc<double>(static_cast<i64>(nspin) * n) : nullptr;
+  double* d_wdos = ldos ? ar.alloc<double>(static_cast<i64>(nks) * nb) : nullptr;
+  std::vector<double> wdos(ldos ? static_cast<std::size_t>(nks) * nb : 0);
   // DFT+U: the occupations the Hubbard potential is made from, and those of the output wavefunctions
   std::vector<double> ns_in, ns_out;
   if (hubbard_) ns_in = hubbard_->starting_occupations(opt.start_mag);
@@ -175,9 +186,26 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
         if (occ.occ[ks * nb + b] > 1e-9 * g) top = std::max(top, b + 1);
       }
     nconv = top;
+    res.top_occupation = 0.0;
+    for (int ks = 0; ks < nks; ++ks) res.top_occupation = std::max(res.top_occupation, occ.occ[ks * nb + nb - 1] / g);
     dev_.upload(d_weight_, weights.data(), weights.size() * sizeof(double));
     if (single) density_.build(solver32_->psi(), d_weight_, nb, rho_out, tau_out);
     else density_.build(davidson_.psi(), d_weight_, nb, rho_out, tau_out);
+    if (ldos) {
+      for (int ks = 0; ks < nks; ++ks)
+        for (int b = 0; b < nb; ++b)
+          wdos[static_cast<std::size_t>(ks) * nb + b] = ham_.basis().kweight()[ks % nk] * occ.dos_weight[ks * nb + b];
+      dev_.upload(d_wdos, wdos.data(), wdos.size() * sizeof(double));
+      if (single) density_.build(solver32_->psi(), d_wdos, nb, ldos_spin);
+      else density_.build(davidson_.psi(), d_wdos, nb, ldos_spin);
+      if (nspin == 2) parallel_for(dev_, n, [=] __device__(i64 r) { ldos_spin[r] += ldos_spin[n + r]; });
+      if (opt.mixer.ldos_model == 2) {
+        const auto tot = reduce_sum<1>(dev_, n, [=] __device__(i64 r, double* acc) { acc[0] += ldos_spin[r]; });
+        const double mean = tot[0] / static_cast<double>(n);
+        parallel_for(dev_, n, [=] __device__(i64 r) { ldos_spin[r] = mean; });
+      }
+      mixer.set_ldos(&grid_, ldos_spin);
+    }
     double e_u = 0.0, vu_n = 0.0, ns_err = 0.0;
     if (hubbard_) {
       if (single) hubbard_->occupations(solver32_->psi(), d_weight_, nb, ns_out);
@@ -258,6 +286,12 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       if (hubbard_) mixer.mix(x_in, x_out, x_in, &ns_in, &ns_out, &ns_in);
       else mixer.mix(x_in, x_out, x_in);
     }
+    if (opt.verbose && ldos) {
+      double dos = 0.0;
+      for (double v : wdos) dos += v;
+      std::printf("         LDOS preconditioner: %d GMRES iterations, density of states at the Fermi level %.3f / Ha\n",
+                  mixer.last_ldos_iterations(), dos);
+    }
     from_components(x_in, rho_in);
     if (mgga) {
       dev_.copy(tau_in, tau_out, static_cast<std::size_t>(nspin) * n * sizeof(double));
@@ -281,6 +315,10 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   }
   res.h_applications = ham_.napply() - napply0;
   ham_.set_potential(veff_, vtau_);
+  LDFT_REQUIRE(opt.smearing == Smearing::None || res.top_occupation <= opt.max_top_occupation,
+               "too few bands: the highest of " << nb << " bands is filled to " << res.top_occupation
+                   << " of its capacity at a k-point, so states above it would hold electrons as well and the "
+                      "energy is wrong. Set nbands higher (or max_top_occupation, to accept it).");
   // forces and stress take the Hubbard potential of the output occupations (the derivative of E_U)
   if (hubbard_) hubbard_->set_potential(ns_out);
   return res;

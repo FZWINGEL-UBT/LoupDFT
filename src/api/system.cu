@@ -23,6 +23,7 @@ void System::set_d(const std::string& key, double v) {
   else if (key == "mix_aux_weight") params.scf.mixer.aux_weight = v;
   else if (key == "eig_tol_floor") params.scf.eig_tol_floor = v;
   else if (key == "eig_tol_factor") params.scf.eig_tol_factor = v;
+  else if (key == "max_top_occupation") params.scf.max_top_occupation = v;
   else if (key == "fp32_until") params.scf.fp32_until = v;
   else if (key.rfind("hubbard_u:", 0) == 0) {
     const std::size_t i = std::stoul(key.substr(10));
@@ -45,6 +46,8 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "fft_batch") params.fft_batch = v;
   else if (key == "scf_max_iter") params.scf.max_iter = v;
   else if (key == "mix_history") params.scf.mixer.history = v;
+  else if (key == "mix_ldos") params.scf.mixer.ldos = v;
+  else if (key == "mix_ldos_model") params.scf.mixer.ldos_model = v;
   else if (key == "eig_iter") params.scf.eig_iter = v;
   else if (key == "chefsi_degree") params.chefsi_degree = v;
   else if (key == "symmetry_all_translations") symmetry_all_translations = v != 0;
@@ -160,6 +163,8 @@ void System::commit() {
     // occupied bands plus a margin of empty ones
     const int nocc = static_cast<int>(std::ceil(nelec / 2.0));
     nbands = nocc + std::max(4, nocc / 5);
+    // with a smearing the states within a few widths above the Fermi level are needed as well
+    if (smearing_from_name(params.smearing) != Smearing::None) nbands = nocc + std::max(8, (2 * nocc + 4) / 5);
   }
   const std::size_t arena_bytes =
       params.arena_mb > 0.0 ? static_cast<std::size_t>(params.arena_mb * 1048576.0) : estimate_arena_bytes();
@@ -306,6 +311,7 @@ double System::get_d(const std::string& key) const {
   if (key == "e_local") return last_scf.e_local;
   if (key == "e_ewald") return last_scf.e_ewald;
   if (key == "e_hubbard") return last_scf.e_hubbard;
+  if (key == "top_occupation") return last_scf.top_occupation;
   if (key == "hubbard_err") return last_scf.hubbard_err;
   if (key == "smearing_term") return last_scf.smearing_term;
   if (key == "fermi") return last_scf.fermi;

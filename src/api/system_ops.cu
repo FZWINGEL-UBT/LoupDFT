@@ -104,6 +104,21 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     double* rho = ar.alloc<double>(2 * nspin * n);
     density->build(x, w, nb, rho, rho + nspin * n);
     d.download(out, rho, 2 * nspin * n * 8);
+  } else if (op == "ldos_solve") {
+    // in: D(r) [nfft] doubles, then b(G) [ng] complex; out: y = (1 - chi0 v_c)^-1 b [ng] complex, then the
+    // number of GMRES iterations (as one complex)
+    need(n * 8 + ng * 16, ng * 16 + 16);
+    double* dloc = ar.alloc<double>(n);
+    c64* b = ar.alloc<c64>(ng);
+    c64* y = ar.alloc<c64>(ng);
+    d.upload(dloc, in, n * 8);
+    d.upload(b, static_cast<const char*>(in) + n * 8, ng * 16);
+    Mixer mixer(d, *basis, 1, params.scf.mixer);
+    mixer.set_ldos(grid.get(), dloc);
+    const int its = mixer.ldos_solve(b, y, 1e-10, 60);
+    d.download(out, y, ng * 16);
+    const double tail[2] = {static_cast<double>(its), 0.0};
+    std::memcpy(static_cast<char*>(out) + ng * 16, tail, 16);
   } else if (op == "hubbard_ns") {
     // in: weight[nks][nb] doubles, then x[nks][nb][npw_pad] complex; out: occupations [nspin][natoms][nm][nm]
     LDFT_REQUIRE(hubbard != nullptr, "no Hubbard shells in this system");
