@@ -115,16 +115,33 @@ void ortho_block(Device& dev, Cplx<R>* v, Cplx<R>* hv, int nks, int m, int npw, 
     for (double x : rmin) well = well && x > diag_limit;
   }
   if (well) {
-    trsm_right_upper_batched(dev, g, m, m, sm, v, npw, npw, sx, nks);
-    trsm_right_upper_batched(dev, g, m, m, sm, hv, npw, npw, sx, nks);
-    if (sv) trsm_right_upper_batched(dev, g, m, m, sm, sv, npw, npw, sx, nks);
+    // V <- V U^-1 for the factor U in g: the small inverse (a triangular solve on the identity, in double
+    // precision) applied to the blocks by matrix products. A triangular solve on a block of npw rows is
+    // the slow way on a GPU; the second pass repairs what the explicit inverse loses.
+    c64* inv = ar.alloc<c64>(nks * sm);
+    C* t = ar.alloc<C>(nks * sm);
+    const std::size_t bytes = static_cast<std::size_t>(nks) * sx * sizeof(C);
+    auto apply_inverse = [&] {
+      parallel_for(dev, nks * sm, [=] __device__(i64 idx) {
+        const i64 e = idx % sm;
+        inv[idx] = c64{e / m == e % m ? 1.0 : 0.0, 0.0};
+      });
+      trsm_right_upper_batched(dev, g, m, m, sm, inv, m, m, sm, nks);
+      parallel_for(dev, nks * sm, [=] __device__(i64 idx) {
+        t[idx] = C{static_cast<R>(inv[idx].re), static_cast<R>(inv[idx].im)};
+      });
+      for (C* block : {v, hv, sv}) {
+        if (!block) continue;
+        wave_gemm(dev, real, 'N', 'N', npw, m, m, one, block, npw, sx, t, m, sm, zero, scratch, npw, sx, nks);
+        dev.copy(block, scratch, bytes);
+      }
+    };
+    apply_inverse();
     wave_gemm(dev, real, 'C', 'N', m, m, npw, one, v, npw, sx, sv ? sv : v, npw, sx, zero, gr, m, sm, nks);
     convert_complex(dev, gr, g, nks * sm);
     bad = potrf_batched(dev, g, m, nks);
     LDFT_REQUIRE(bad == 0, "search block: the second Cholesky pass failed in " << bad << " channels");
-    trsm_right_upper_batched(dev, g, m, m, sm, v, npw, npw, sx, nks);
-    trsm_right_upper_batched(dev, g, m, m, sm, hv, npw, npw, sx, nks);
-    if (sv) trsm_right_upper_batched(dev, g, m, m, sm, sv, npw, npw, sx, nks);
+    apply_inverse();
     parallel_for(dev, static_cast<i64>(nks) * m, [=] __device__(i64 i) { alive[i] = 1.0; });
     return;
   }
