@@ -59,3 +59,40 @@ def test_scf_free_energy_matches_quantum_espresso(name):
     # the 1e-6 level (QE evaluates them on its last input density). They are checked loosely.
     for key in ("e_one", "e_hartree", "e_xc"):
         assert abs(mine[key] - ref[key]) < 1e-5 * nat, (key, report(mine, ref))
+
+
+def li_bcc():
+    return dict(cell=util.bcc_primitive(6.5), species=[util.upf("Li")], atom_species=[0], frac=np.zeros((1, 3)))
+
+
+def fe_bcc():
+    return dict(cell=util.bcc_primitive(5.2), species=[util.upf("Fe")], atom_species=[0], frac=np.zeros((1, 3)))
+
+
+METALS = {
+    # name: (structure, engine xc, QE xc, bands, cutoff / Ha, k-mesh, nspin, smearing, width / Ha, start_mag)
+    "li_gaussian": (li_bcc, "pbe_qe", "pbe", 8, 20.0, (4, 4, 4), 1, "gaussian", 0.01, None),
+    "li_methfessel_paxton": (li_bcc, "pbe_qe", "pbe", 8, 20.0, (4, 4, 4), 1, "methfessel-paxton", 0.01, None),
+    "li_cold": (li_bcc, "pbe_qe", "pbe", 8, 20.0, (4, 4, 4), 1, "marzari-vanderbilt", 0.01, None),
+    "li_fermi_dirac": (li_bcc, "pbe_qe", "pbe", 8, 20.0, (4, 4, 4), 1, "fermi-dirac", 0.01, None),
+    "fe_spin_lda_pz_cold": (fe_bcc, "lda_pz", "lda_pz", 14, 30.0, (3, 3, 3), 2, "marzari-vanderbilt", 0.01, [0.5]),
+    "fe_spin_lda_pw_gaussian": (fe_bcc, "lda_pw_qe", "lda_pw", 14, 30.0, (3, 3, 3), 2, "gaussian", 0.01, [0.5]),
+}
+
+
+@pytest.mark.parametrize("name", sorted(METALS))
+def test_metallic_and_spin_polarised_scf_matches_quantum_espresso(name):
+    make, xc, qe_xc, nb, ecut, mesh, nspin, smearing, width, mag = METALS[name]
+    st = make()
+    k, w = util.monkhorst_pack(*mesh)
+    mine, ref = both(st, ecut, k, w, xc, nb, nspin=nspin, smearing=smearing, width=width, start_mag=mag, qe_xc=qe_xc,
+                     scf=dict(mix_alpha=0.5))
+    print(report(mine, ref))
+    assert mine["converged"] and ref["converged"]
+    nat = mine["natoms"]
+    assert abs(mine["energy"] - ref["energy"]) < GATE * nat, report(mine, ref)
+    assert abs(mine["smearing_term"] - ref["smearing_term"]) < GATE * nat
+    assert abs(mine["fermi"] * 27.211386245988 - ref["fermi_ev"]) < 2e-4  # QE prints four decimals (eV)
+    if nspin == 2:
+        assert abs(mine["magnetization"] - ref["magnetization"]) < 6e-3   # QE prints two decimals
+        assert mine["magnetization"] > 1.0
