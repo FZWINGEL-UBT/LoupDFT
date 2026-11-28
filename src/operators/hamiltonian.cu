@@ -19,26 +19,8 @@ void Hamiltonian::set_potential(const double* veff, const double* vtau) {
   if (!veff || !vtau || !tau_paired_) return;
   ScopedTimer timer(dev_, "v_tau Laplacian (FFT)");
   const i64 n = basis_.nfft();
-  const int ng = basis_.ng();
-  const i32* ridx = basis_.d_rho_index();
-  const double* g2 = basis_.d_rho_g2();
-  ArenaScope scope(dev_.arena());
-  c64* sphere = dev_.arena().alloc<c64>(ng);
-  c64* box = wfft_.box<double>();
-  const double scale = -0.25 / static_cast<double>(n);
-  for (int s = 0; s < nspin_; ++s) {
-    const double* field = vtau + s * n;
-    const double* v = veff + s * n;
-    double* prepared = prepared_ + s * n;
-    parallel_for(dev_, n, [=] __device__(i64 i) { box[i] = c64{field[i], 0.0}; });
-    wfft_.fft().forward(box, 1);
-    parallel_for(dev_, ng, [=] __device__(i64 g) { sphere[g] = box[ridx[g]] * (scale * g2[g]); });
-    dev_.zero(box, static_cast<std::size_t>(n) * sizeof(c64));
-    parallel_for(dev_, ng, [=] __device__(i64 g) { box[ridx[g]] = sphere[g]; });
-    wfft_.fft().inverse(box, 1);
-    parallel_for(dev_, n, [=] __device__(i64 i) { prepared[i] = v[i] + box[i].re; });
-  }
-  dev_.sync();  // sphere is scratch
+  dev_.copy(prepared_, veff, static_cast<std::size_t>(nspin_) * n * sizeof(double));
+  for (int s = 0; s < nspin_; ++s) wfft_.add_laplacian(vtau + s * n, prepared_ + s * n, 0.25);
 }
 
 template <class R>
@@ -177,6 +159,90 @@ void Hamiltonian::apply_potential(const Cplx<R>* x, Cplx<R>* out, int nband, con
 void Hamiltonian::tau_strain(const c64* x, const double* weight, int nband, double* out6) const {
   for (int c = 0; c < 6; ++c) out6[c] = 0.0;
   if (!vtau_) return;
+  if (!tau_paired_) {
+    tau_strain_gradient(x, weight, nband, out6);
+    return;
+  }
+  ScopedTimer timer(dev_, "tau stress (FFT)");
+  const int nk = basis_.nk(), npw = basis_.npw_pad();
+  const i64 n = basis_.nfft();
+  const i32* fidx = basis_.d_fft_index();
+  const double* vtau = vtau_;
+  const double* kpg = basis_.d_kpg();
+  c64* box = wfft_.box<double>();
+  const double inv_n = 1.0 / static_cast<double>(n);
+  const int batch = wfft_.batch();
+  ArenaScope scope(dev_.arena());
+  double* rho_w = dev_.arena().alloc_zero<double>(static_cast<i64>(nspin_) * n);
+  const i64 per_spin = static_cast<i64>(nk) * nband;
+  for (int s = 0; s < nspin_; ++s) {
+    double* rho_s = rho_w + s * n;
+    const double* vtau_s = vtau + s * n;
+    // chunks stay within one spin channel
+    for (i64 w0 = s * per_spin; w0 < (s + 1) * per_spin; w0 += batch) {
+      const int nb = static_cast<int>(std::min<i64>(batch, (s + 1) * per_spin - w0));
+      wfft_.to_real(x, w0, nb, nband);
+      parallel_for(dev_, n, [=] __device__(i64 r) {
+        double acc = 0.0;
+        for (int j = 0; j < nb; ++j) {
+          const double re = box[j * n + r].re, im = box[j * n + r].im;
+          acc += weight[w0 + j] * (re * re + im * im);
+        }
+        rho_s[r] += acc;
+      });
+      parallel_for(dev_, static_cast<i64>(nb) * n, [=] __device__(i64 i) { box[i] = box[i] * (vtau_s[i % n] * inv_n); });
+      wfft_.to_recip<double>(nb);
+      // sum_G q_a q_b Re[conj(c_G) (v_tau psi)(G)]
+      const auto t = reduce_sum<6>(dev_, static_cast<i64>(nb) * npw, [=] __device__(i64 i, double* acc) {
+        const int g = static_cast<int>(i % npw);
+        const i64 j = i / npw, w = w0 + j;
+        const int ik = static_cast<int>((w / nband) % nk);
+        const i64 kg = static_cast<i64>(ik) * npw + g;
+        const i32 idx = fidx[kg];
+        if (idx < 0) return;
+        const c64 u = box[j * n + idx], c = x[w * npw + g];
+        const double re = weight[w] * (c.re * u.re + c.im * u.im);
+        const double qx = kpg[3 * kg], qy = kpg[3 * kg + 1], qz = kpg[3 * kg + 2];
+        acc[0] += re * qx * qx;
+        acc[1] += re * qy * qy;
+        acc[2] += re * qz * qz;
+        acc[3] += re * qy * qz;
+        acc[4] += re * qx * qz;
+        acc[5] += re * qx * qy;
+      });
+      for (int c = 0; c < 6; ++c) out6[c] += t[c];
+    }
+    // (1/2) int rho_w d_a d_b v_tau = -(1/2) sum_G G_a G_b Re[v_tau(G) conj(rho_w(G))]; the density of
+    // wavefunction products lies in the density sphere, so the sum over it is complete
+    c64* box2 = box + n;
+    parallel_for(dev_, n, [=] __device__(i64 r) {
+      box[r] = c64{rho_s[r], 0.0};
+      box2[r] = c64{vtau_s[r], 0.0};
+    });
+    wfft_.fft().forward(box, 1);
+    wfft_.fft().forward(box2, 1);
+    const i32* ridx = basis_.d_rho_index();
+    const double* gv = basis_.d_rho_g();
+    const double scale = -0.5 * inv_n * inv_n;
+    const auto d = reduce_sum<6>(dev_, basis_.ng(), [=] __device__(i64 g, double* acc) {
+      const c64 r = box[ridx[g]], v = box2[ridx[g]];
+      const double re = scale * (v.re * r.re + v.im * r.im);
+      const double gx = gv[3 * g], gy = gv[3 * g + 1], gz = gv[3 * g + 2];
+      acc[0] += re * gx * gx;
+      acc[1] += re * gy * gy;
+      acc[2] += re * gz * gz;
+      acc[3] += re * gy * gz;
+      acc[4] += re * gx * gz;
+      acc[5] += re * gx * gy;
+    });
+    for (int c = 0; c < 6; ++c) out6[c] += d[c];
+  }
+}
+
+void Hamiltonian::tau_strain_gradient(const c64* x, const double* weight, int nband, double* out6) const {
+  for (int c = 0; c < 6; ++c) out6[c] = 0.0;
+  if (!vtau_) return;
+  ScopedTimer timer(dev_, "tau stress (FFT)");
   const int nk = basis_.nk(), npw = basis_.npw_pad();
   const i64 n = basis_.nfft();
   const i64 total = static_cast<i64>(nks()) * nband;

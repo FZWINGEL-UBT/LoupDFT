@@ -72,7 +72,8 @@ double XcGrid::evaluate(const double* rho, const double* rho_core, double* vxc, 
         tb = rb > 0.0 ? 0.5 * xc_tau_unif(2.0 * rb) + sbb / (8.0 * rb) : 0.0;
       }
     }
-    const XcPoint p = xc_point(id, ra, rb, saa, sab, sbb, ta, tb);
+    const XcPoint p = nspin == 1 ? xc_point_unpolarised(id, ra + rb, 4.0 * saa, ta + tb)
+                                 : xc_point(id, ra, rb, saa, sab, sbb, ta, tb);
     acc[0] += p.e;
     v[r] = p.vra;
     if (nspin == 2) v[n + r] = p.vrb;
@@ -150,7 +151,8 @@ void XcGrid::strain_derivative(const double* rho, const double* rho_core, double
       ta = nspin == 1 ? 0.5 * tau[r] : tau[r];
       tb = nspin == 1 ? ta : tau[n + r];
     }
-    const XcPoint p = xc_point(id, ra, rb, saa, sab, sbb, ta, tb);
+    const XcPoint p = nspin == 1 ? xc_point_unpolarised(id, ra + rb, 4.0 * saa, ta + tb)
+                                 : xc_point(id, ra, rb, saa, sab, sbb, ta, tb);
     const double iso = p.e - p.vra * ra - p.vrb * rb - 2.0 * (p.vsaa * saa + p.vsab * sab + p.vsbb * sbb) -
                        p.vta * ta - p.vtb * tb;
     const int ia[6] = {0, 1, 2, 1, 0, 0}, ib[6] = {0, 1, 2, 2, 2, 1};

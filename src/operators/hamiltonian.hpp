@@ -61,7 +61,14 @@ class Hamiltonian {
   // int v_tau,s(r) sum_n w_n Re[d_a psi_n^* d_b psi_n](r) d^3r summed over spins, as six components
   // (xx, yy, zz, yz, xz, xy): the strain derivative of the kinetic energy density, times -1. Zero without
   // a v_tau.
+  //
+  // With q = k+G, q' = k+G' and D = G - G': q_a q'_b + q_b q'_a = q_a q_b + q'_a q'_b - D_a D_b, so the
+  // tensor is sum_n w_n sum_G q_a q_b Re[c_G^* (v_tau psi_n)(G)] + (1/2) int rho_w d_a d_b v_tau with
+  // rho_w = sum_n w_n |psi_n|^2: one transform pair per wavefunction for all six components, and two
+  // transforms of fields per spin (paired form). The gradient form transforms the three gradients there
+  // and back.
   void tau_strain(const c64* x, const double* weight, int nband, double* out6) const;
+  void tau_strain_gradient(const c64* x, const double* weight, int nband, double* out6) const;
 
   // hx = H x for x[nks][nband][npw_pad].
   template <class R>

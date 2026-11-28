@@ -103,6 +103,15 @@ def xc_points(functional: int, ra, rb, saa, sab, sbb) -> np.ndarray:
     return out
 
 
+def xc_points_unpolarised(functional: int, rho, sigma, tau) -> np.ndarray:
+    """The unpolarised point kernel: (e, vra, vrb, vsaa, vsab, vsbb, vta, vtb) per point, from the total
+    density, sigma = |grad rho|^2 and tau."""
+    inp = np.ascontiguousarray(np.stack([rho, sigma, tau], axis=1), dtype=np.float64)
+    out = np.empty((len(inp), 8))
+    check(lib().ldft_test_xc_points_unpolarised(functional, ctypes.c_int64(len(inp)), ptr(inp), ptr(out)))
+    return out
+
+
 def xc_points_tau(functional: int, ra, rb, saa, sab, sbb, ta, tb) -> np.ndarray:
     """Device meta-GGA kernel at points; returns (n, 8): e, vra, vrb, vsaa, vsab, vsbb, vta, vtb."""
     inp = np.ascontiguousarray(np.stack([ra, rb, saa, sab, sbb, ta, tb], axis=1), dtype=np.float64)

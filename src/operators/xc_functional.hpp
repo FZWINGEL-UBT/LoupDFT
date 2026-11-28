@@ -4,6 +4,9 @@
 // meta-GGAs, the kinetic energy densities tau_s = (1/2) sum_n f_n |grad psi_n,s|^2.
 // The result is the energy density per volume and its first derivatives. Exchange follows the
 // spin-scaling relation E_x[rho_up, rho_dn] = (E_x[2 rho_up] + E_x[2 rho_dn]) / 2.
+//
+// xc_point takes two spin densities; xc_point_unpolarised is the same evaluation for equal ones, from the
+// total density, with exchange evaluated once and correlation at zero polarisation (about half the work).
 #pragma once
 #include <cmath>
 
@@ -139,6 +142,49 @@ LDFT_HD inline XcPoint xc_point(int id, double ra, double rb, double saa, double
   p.vsbb += ds;
   p.vta += dt;
   p.vtb += dt;
+  return p;
+}
+
+// xc_point(id, rho/2, rho/2, sigma/4, sigma/4, sigma/4, tau/2, tau/2) from the total density, its
+// sigma = |grad rho|^2 and its tau. The derivatives come back in xc_point's layout (with respect to the spin
+// quantities, the two spins' equal).
+LDFT_HD inline XcPoint xc_point_unpolarised(int id, double rho, double sigma, double tau = 0.0) {
+  XcPoint p{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  const bool gga = xc_is_gga(id), mgga = xc_is_mgga(id);
+  if (rho <= (mgga ? kXcMggaDensityThreshold : kXcDensityThreshold)) return p;
+  if (sigma < 0.0) sigma = 0.0;
+  if (tau < 0.0) tau = 0.0;
+  double ex, dx, sx = 0.0, tx = 0.0;
+  if (mgga) xc_r2scan_x(rho, sigma, tau, ex, dx, sx, tx);
+  else if (gga) xcg_gga_x_pbe(rho, sigma, ex, dx, sx);
+  else xcg_lda_x(rho, ex, dx);
+  double ec = 0.0, dc = 0.0, sc = 0.0, tc = 0.0;
+  switch (id) {
+    case kXcLdaPz: {
+      const double rs = std::cbrt(3.0 / (4.0 * 3.14159265358979323846 * rho));
+      if (rs >= 1.0) xcg_lda_c_pz_hi_u(rho, ec, dc);
+      else xcg_lda_c_pz_lo_u(rho, ec, dc);
+      break;
+    }
+    case kXcLdaPw: xcg_lda_c_pw_u(rho, ec, dc); break;
+    case kXcLdaPwQe: xcg_lda_c_pwqe_u(rho, ec, dc); break;
+    case kXcPbe: xcg_gga_c_pbe_u(rho, sigma, ec, dc, sc); break;
+    case kXcPbeQe: xcg_gga_c_pbeqe_u(rho, sigma, ec, dc, sc); break;
+    case kXcR2scan: {
+      const double tw = sigma / (8.0 * rho);
+      const double alpha = (tau - tw) / (xc_tau_unif(rho) + 0.001 * tw);
+      if (alpha < 0.0) xcg_mgga_c_r2scan_neg_u(rho, sigma, tau, ec, dc, sc, tc);
+      else if (alpha <= 2.5) xcg_mgga_c_r2scan_mid_u(rho, sigma, tau, ec, dc, sc, tc);
+      else xcg_mgga_c_r2scan_pos_u(rho, sigma, tau, ec, dc, sc, tc);
+      break;
+    }
+    default: break;
+  }
+  p.e = ex + ec;
+  p.vra = p.vrb = dx + dc;
+  p.vsaa = p.vsbb = 2.0 * sx + sc;
+  p.vsab = 2.0 * sc;
+  p.vta = p.vtb = tx + tc;
   return p;
 }
 

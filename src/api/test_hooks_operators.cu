@@ -69,4 +69,21 @@ int ldft_test_xc_points_tau(int functional, int64_t n, const double* in, double*
   });
 }
 
+int ldft_test_xc_points_unpolarised(int functional, int64_t n, const double* in, double* out) {
+  return guarded([&] {
+    Device& dev = test_device();
+    ArenaScope scope(dev.arena());
+    double* d_in = dev.arena().alloc<double>(3 * n);
+    double* d_out = dev.arena().alloc<double>(8 * n);
+    dev.upload(d_in, in, 3 * n * sizeof(double));
+    parallel_for(dev, n, [=] __device__(i64 i) {
+      const double* a = d_in + 3 * i;
+      const XcPoint p = xc_point_unpolarised(functional, a[0], a[1], a[2]);
+      double* o = d_out + 8 * i;
+      o[0] = p.e; o[1] = p.vra; o[2] = p.vrb; o[3] = p.vsaa; o[4] = p.vsab; o[5] = p.vsbb; o[6] = p.vta; o[7] = p.vtb;
+    });
+    dev.download(out, d_out, 8 * n * sizeof(double));
+  });
+}
+
 }  // extern "C"

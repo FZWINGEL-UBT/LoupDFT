@@ -246,6 +246,7 @@ void System::commit() {
     ham->set_hubbard(&hubbard->projectors());
   }
   density = std::make_unique<DensityBuilder>(*dev, *wfft, params.nspin);
+  density->set_tau_form(params.tau_gradient_form == 0);
   std::function<void()> promote;
   if (params.eigensolver == "lobpcg") {
     blocks = std::make_unique<WaveBlocks>(*dev, static_cast<i64>(params.nspin) * basis->nk() * nbands * basis->npw_pad());

@@ -7,6 +7,15 @@
 //   tau_s(r) = (1 / (2 Omega)) sum_k w_k sum_n f_nks sum_a |IFFT[(k+G)_a c_nks](r)|^2
 //
 // accumulated in double precision on the real-space grid, whatever the precision R of the wavefunctions.
+// Since |grad psi|^2 / 2 = Re[psi^* (T psi)] + (1/4) lap |psi|^2 with T = |k+G|^2 / 2 on the coefficients,
+//
+//   tau_s(r) = (1 / Omega) sum_k w_k sum_n f_nks Re[psi^* (T psi)](r) + (1/4) lap rho_s(r)
+//
+// needs psi and T psi on the grid (two transforms per wavefunction instead of four); the density of
+// wavefunction products lies in the density sphere, where the Laplacian is taken, so this is the same
+// tau to rounding. The sum of squares is positive term by term; the second form is positive only up to
+// the rounding of the transforms (1e-16 of the largest values, as the gradient of the density is that the
+// functional takes with it). It is the default; set_tau_form(false) selects the gradients.
 // `weight` holds w_k f_nks for every (ks, band): with f in [0, 2] for nspin = 1 and in [0, 1] for nspin = 2.
 #pragma once
 #include "core/device.hpp"
@@ -20,15 +29,17 @@ class DensityBuilder {
   DensityBuilder(Device& dev, WaveFft& wfft, int nspin);
 
   // x[nks][nband][npw_pad], weight[nks][nband] (device) -> rho[nspin][nfft] (device, overwritten)
-  // and, if tau is not null, tau[nspin][nfft] (three more transforms per wavefunction).
+  // and, if tau is not null, tau[nspin][nfft] (one more transform per wavefunction; three with gradients).
   template <class R>
   void build(const Cplx<R>* x, const double* weight, int nband, double* rho, double* tau = nullptr);
+  void set_tau_form(bool paired) { tau_paired_ = paired; }
 
  private:
   Device& dev_;
   const PwBasis& basis_;
   WaveFft& wfft_;
   int nspin_;
+  bool tau_paired_ = true;
 };
 
 }  // namespace ldft

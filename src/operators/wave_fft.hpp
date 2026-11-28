@@ -53,6 +53,9 @@ class WaveFft {
   // forward transforms of box<R>[0..nb) and pair_box<R>[0..nb)
   template <class R>
   void to_recip_pair(int nb);
+  // out[r] += scale * (lap f)(r) for a real field f[nfft], the Laplacian taken on the density sphere
+  // (-|G|^2 there, nothing outside). Uses the first grid of the buffer.
+  void add_laplacian(const double* f, double* out, double scale);
 
  private:
   Device& dev_;

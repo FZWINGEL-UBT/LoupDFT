@@ -87,6 +87,25 @@ void WaveFft::to_recip_pair(int nb) {
   fft_.forward(pair_box<R>(), nb);
 }
 
+void WaveFft::add_laplacian(const double* f, double* out, double scale) {
+  const i64 n = n_;
+  const int ng = basis_.ng();
+  const i32* ridx = basis_.d_rho_index();
+  const double* g2 = basis_.d_rho_g2();
+  ArenaScope scope(dev_.arena());
+  c64* sphere = dev_.arena().alloc<c64>(ng);
+  c64* bx = box_;
+  const double fac = -scale / static_cast<double>(n);
+  parallel_for(dev_, n, [=] __device__(i64 i) { bx[i] = c64{f[i], 0.0}; });
+  fft_.forward(bx, 1);
+  parallel_for(dev_, ng, [=] __device__(i64 g) { sphere[g] = bx[ridx[g]] * (fac * g2[g]); });
+  dev_.zero(bx, static_cast<std::size_t>(n) * sizeof(c64));
+  parallel_for(dev_, ng, [=] __device__(i64 g) { bx[ridx[g]] = sphere[g]; });
+  fft_.inverse(bx, 1);
+  parallel_for(dev_, n, [=] __device__(i64 i) { out[i] += bx[i].re; });
+  dev_.sync();  // sphere is scratch
+}
+
 template void WaveFft::to_real<double>(const c64*, i64, int, int);
 template void WaveFft::to_real<float>(const c32*, i64, int, int);
 template void WaveFft::to_real_grad<double>(const c64*, i64, int, int, int);

@@ -38,10 +38,14 @@ def smooth_waves(s, st, nb, rng, nspin, kpts=KPTS):
     return x / np.linalg.norm(x, axis=2, keepdims=True)
 
 
-@pytest.mark.parametrize("nspin", [1, 2])
-def test_the_kinetic_energy_density_matches_the_reference(nspin):
+@pytest.mark.parametrize("nspin,gradient_form,batch", [(1, 0, 4), (2, 0, 4), (1, 1, 4), (2, 1, 4), (2, 0, 1),
+                                                       (1, 0, 64)])
+def test_the_kinetic_energy_density_matches_the_reference(nspin, gradient_form, batch):
+    # both forms: from psi and T psi with the Laplacian of the density (two transforms per wavefunction),
+    # and from the three gradients (four)
     st = util.triclinic_sio()
-    with System(ecut=6.0, kpts=KPTS, weights=WEIGHTS, nspin=nspin, fft_batch=4, **st) as s:
+    with System(ecut=6.0, kpts=KPTS, weights=WEIGHTS, nspin=nspin, fft_batch=batch,
+                tau_gradient_form=gradient_form, **st) as s:
         rng = np.random.default_rng(41)
         nb = 6
         x = random_waves(s, nb, rng, nspin)
@@ -51,7 +55,9 @@ def test_the_kinetic_energy_density_matches_the_reference(nspin):
         inp = np.concatenate([w.ravel().view(np.uint8), x.ravel().view(np.uint8)])
         out = s.op("density_tau", inp, np.float64, (2, nspin, s.nfft))
         rho, tau = out[0], out[1]
-        assert np.array_equal(rho, s.op("density", inp, np.float64, (nspin, s.nfft)))
+        # the density beside tau is the density (summed in other chunks in the paired form)
+        plain = s.op("density", inp, np.float64, (nspin, s.nfft))
+        assert np.abs(rho - plain).max() < 1e-14 * np.abs(plain).max()
         sph = spheres_of(s)
         dvol = s.get_d("volume") / s.nfft
         recip = rb.reciprocal(st["cell"])
@@ -260,6 +266,44 @@ def test_r2scan_with_the_paired_operator_equals_the_gradient_form(precision):
     # the paired form applies H to fewer wavefunctions in mixed precision (H X is updated, not recomputed)
     if precision == "mixed":
         assert r0["h_applications"] < r1["h_applications"]
+
+
+def vacuum_cases():
+    a, layers, vacuum = 6.5, 4, 16.0
+    c = layers * a / 2 + vacuum
+    frac = [[0.5 * (j % 2), 0.5 * (j % 2), (j * a / 2 + 0.5 * vacuum) / c] for j in range(layers)]
+    slab = dict(cell=np.diag([a, a, c]), species=[util.upf("Li")], atom_species=[0] * layers, frac=np.array(frac))
+    box = 12.0
+    o2 = dict(cell=box * np.eye(3), species=[util.upf("O")], atom_species=[0, 0],
+              frac=(np.array([[0, 0, -1.14], [0, 0, 1.14]]) + box / 2) / box)
+    return {
+        # a metal slab: the density falls by ten orders of magnitude into the vacuum
+        "li_slab": (slab, dict(ecut=12.0, kmesh=(4, 4, 1), symmetry=True, smearing="gaussian"),
+                    dict(smearing_width=0.01), 0.0),
+        # a spin-polarised molecule in a box (the triplet of O2)
+        "o2_triplet": (o2, dict(ecut=25.0, symmetry=False, nspin=2, smearing="gaussian", nbands=10),
+                       {"smearing_width": 0.005, "start_mag:0": 0.5}, 2.0),
+    }
+
+
+@pytest.mark.parametrize("name", ["li_slab", "o2_triplet"])
+def test_r2scan_with_vacuum_in_the_cell_is_the_same_with_either_form(name):
+    # Where the density is small the kinetic energy density from psi and T psi is a difference of larger
+    # terms, and v_tau is rough: the two-transform forms must not change the result there. Measured
+    # (28 Nov 2026): energies within 5e-11 Ha, forces within 1e-8 Ha/Bohr, in mixed and double precision.
+    st, build, run, mag = vacuum_cases()[name]
+    out = {}
+    for form in (0, 1):
+        with System(xc="r2scan", tau_gradient_form=form, **build, **st) as s:
+            r = s.scf(scf_etol=1e-10, scf_rtol=1e-8, scf_max_iter=120, **run)
+            assert r["converged"], form
+            out[form] = (r, s.forces_and_stress())
+    (r0, f0), (r1, f1) = out[0], out[1]
+    assert abs(r0["energy"] - r1["energy"]) < 2e-9
+    assert np.abs(f0["forces"] - f1["forces"]).max() < 2e-7
+    assert np.abs(f0["stress"] - f1["stress"]).max() < 2e-9
+    assert abs(r0["iterations"] - r1["iterations"]) <= 3
+    assert abs(r0.get("magnetization", 0.0) - mag) < 1e-6
 
 
 def test_r2scan_differs_from_pbe_by_a_plausible_amount():
