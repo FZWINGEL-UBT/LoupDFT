@@ -24,6 +24,10 @@ class PwBasis {
   PwBasis(Device& dev, const Lattice& lat, double ecut, const std::vector<Vec3>& kfrac,
           const std::vector<double>& kweight, std::array<int, 3> fft_dims, const Lattice* basis_lat = nullptr);
 
+  // The FFT grid the constructor chooses for this lattice and cutoff (the smallest that holds the
+  // density sphere).
+  static std::array<int, 3> default_fft_dims(const Lattice& lat, double ecut);
+
   const Lattice& lattice() const { return lat_; }
   double ecut() const { return ecut_; }
   int nk() const { return static_cast<int>(spheres_.size()); }

@@ -81,6 +81,17 @@ extern "C" int ldft_system_set_basis_cell(ldft_system* s, const double* cell) {
   });
 }
 
+extern "C" int ldft_system_set_kmesh(ldft_system* s, const int* n, const int* shift, int use_symmetry) {
+  return guarded([&] {
+    for (int i = 0; i < 3; ++i) {
+      s->sys.kmesh[i] = n[i];
+      s->sys.kshift[i] = shift ? shift[i] : 0;
+    }
+    s->sys.have_kmesh = true;
+    s->sys.use_symmetry = use_symmetry != 0;
+  });
+}
+
 extern "C" int ldft_system_forces(ldft_system* s) {
   return guarded([&] { s->sys.forces_and_stress(); });
 }

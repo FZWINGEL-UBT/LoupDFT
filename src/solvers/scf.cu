@@ -11,7 +11,7 @@ namespace ldft {
 
 ScfDriver::ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePotential& potential, Hamiltonian& ham,
                      DensityBuilder& density, Eigensolver& davidson, const AtomList& atoms, const SpeciesTables& tables,
-                     double nelec)
+                     double nelec, DensitySymmetrizer* symmetrizer)
     : dev_(dev),
       grid_(grid),
       ions_(ions),
@@ -22,6 +22,7 @@ ScfDriver::ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePot
       atoms_(atoms),
       tables_(tables),
       nelec_(nelec),
+      symmetrizer_(symmetrizer),
       nspin_(potential.nspin()) {
   Arena& ar = dev.arena();
   const i64 n = grid.nfft();
@@ -144,6 +145,13 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     nconv = std::min(nb, top + 2);
     dev_.upload(d_weight_, weights.data(), weights.size() * sizeof(double));
     density_.build(davidson_.psi(), d_weight_, nb, rho_out);
+    const bool symmetrize = symmetrizer_ && !symmetrizer_->trivial();
+    if (symmetrize) {
+      // the density of the irreducible k-points is completed by the crystal's operations
+      to_components(rho_out, x_out);
+      symmetrizer_->apply(x_out, nspin);
+      from_components(x_out, rho_out);
+    }
 
     const PotentialEnergies en = potential_.compute(rho_out, nullptr);
     const auto sums = reduce_sum<2>(dev_, nspin * n, [=] __device__(i64 i, double* acc) {
@@ -180,7 +188,9 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       std::printf("scf %3d  F = %.12f  dE = %9.2e  drho = %8.2e  eig = %8.2e (%d it)  nconv = %d\n", it, res.energy,
                   res.de, rho_err, dres.max_residual, dres.iterations, nconv);
 
-    const double eig_needed = std::max(opt.eig_tol_floor, 0.1 * std::sqrt(opt.etol));
+    // The energy is second order in the eigenvector error, the density and the forces first order: the
+    // residual must come down with the density tolerance, not only with the energy tolerance.
+    const double eig_needed = std::max(opt.eig_tol_floor, std::min(0.1 * std::sqrt(opt.etol), opt.rtol));
     if (it > 1 && std::fabs(res.de) < opt.etol * natoms && rho_err < opt.rtol && dres.max_residual < eig_needed) {
       res.converged = true;
       break;
@@ -188,7 +198,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     e_prev = res.energy;
 
     to_components(rho_in, x_in);
-    to_components(rho_out, x_out);
+    if (!symmetrize) to_components(rho_out, x_out);
     mixer.mix(x_in, x_out, x_in);
     from_components(x_in, rho_in);
   }

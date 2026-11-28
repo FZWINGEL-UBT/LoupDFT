@@ -7,6 +7,10 @@
 
 namespace ldft {
 
+std::array<int, 3> PwBasis::default_fft_dims(const Lattice& lat, double ecut) {
+  return fft_dims_for(enumerate_sphere(lat, {{0.0, 0.0, 0.0}}, 8.0 * ecut));
+}
+
 PwBasis::PwBasis(Device& dev, const Lattice& lat, double ecut, const std::vector<Vec3>& kfrac,
                  const std::vector<double>& kweight, std::array<int, 3> fft_dims, const Lattice* basis_lat)
     : lat_(lat), ecut_(ecut), kfrac_(kfrac), kweight_(kweight) {

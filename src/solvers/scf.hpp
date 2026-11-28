@@ -18,6 +18,7 @@
 #include "operators/ionic_fields.hpp"
 #include "operators/rho_grid.hpp"
 #include "operators/species_tables.hpp"
+#include "operators/symmetrizer.hpp"
 #include "solvers/eigensolver.hpp"
 #include "solvers/mixer.hpp"
 #include "solvers/occupations.hpp"
@@ -58,7 +59,7 @@ class ScfDriver {
  public:
   ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePotential& potential, Hamiltonian& ham,
             DensityBuilder& density, Eigensolver& davidson, const AtomList& atoms, const SpeciesTables& tables,
-            double nelec);
+            double nelec, DensitySymmetrizer* symmetrizer = nullptr);
 
   ScfResult run(const ScfOptions& opt);
 
@@ -80,6 +81,7 @@ class ScfDriver {
   const AtomList& atoms_;
   const SpeciesTables& tables_;
   double nelec_;
+  DensitySymmetrizer* symmetrizer_;
   int nspin_;
   double *rho_in_, *rho_out_, *veff_, *d_weight_;
   bool have_waves_ = false;

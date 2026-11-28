@@ -38,6 +38,11 @@ int ldft_system_add_species(ldft_system* s, const char* upf_path);
 int ldft_system_set_atoms(ldft_system* s, int natoms, const int* species, const double* frac);
 /* kfrac[nk][3] in reciprocal-lattice units; weights sum to 1. Default: Gamma only. */
 int ldft_system_set_kpoints(ldft_system* s, int nk, const double* kfrac, const double* weights);
+/* Monkhorst-Pack mesh k = (i + shift/2) / n instead of an explicit list. With use_symmetry the crystal's
+ * space group (found by the engine) and time reversal reduce the mesh to its irreducible points, and
+ * density, forces and stress are symmetrised. Atoms meant to differ (e.g. antiferromagnetic sublattices)
+ * must be given as different species. */
+int ldft_system_set_kmesh(ldft_system* s, const int* n, const int* shift, int use_symmetry);
 /* Parameters by name. Real: ecut (Ha), arena_mb. Integer: fft1 fft2 fft3 nbands nspin. String: xc. */
 int ldft_system_set_d(ldft_system* s, const char* key, double value);
 int ldft_system_set_i(ldft_system* s, const char* key, int value);

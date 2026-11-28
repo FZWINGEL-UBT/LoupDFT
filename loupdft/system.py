@@ -19,7 +19,7 @@ class System:
     """
 
     def __init__(self, cell, species: Sequence[str], atom_species, frac, ecut: float, kpts=None, weights=None,
-                 basis_cell=None, **params):
+                 basis_cell=None, kmesh=None, kshift=(0, 0, 0), symmetry=False, **params):
         L = lib()
         L.ldft_system_new.restype = ctypes.c_void_p
         self._h = ctypes.c_void_p(L.ldft_system_new())
@@ -37,7 +37,13 @@ class System:
         for p in self.species:
             check(L.ldft_system_add_species(self._h, p.encode()))
         check(L.ldft_system_set_atoms(self._h, len(self.atom_species), ptr(self.atom_species), ptr(self.frac)))
-        if kpts is not None:
+        if kmesh is not None:
+            assert kpts is None, "give either kpts or kmesh"
+            n = np.ascontiguousarray(kmesh, dtype=np.int32)
+            sh = np.ascontiguousarray(kshift, dtype=np.int32)
+            check(L.ldft_system_set_kmesh(self._h, ptr(n), ptr(sh), int(bool(symmetry))))
+            self.kpts = self.weights = None
+        elif kpts is not None:
             self.kpts = np.ascontiguousarray(kpts, dtype=np.float64).reshape(-1, 3)
             self.weights = (np.full(len(self.kpts), 1.0 / len(self.kpts)) if weights is None
                             else np.ascontiguousarray(weights, dtype=np.float64))
@@ -163,3 +169,15 @@ class System:
         for t in ("kinetic", "hartree", "local", "xc", "core", "nonlocal", "ewald"):
             out["stress_" + t] = self.array("stress_" + t, np.float64, (3, 3))
         return out
+
+    @property
+    def kpoints(self):
+        """(k-points (nk, 3) fractional, weights (nk,)) of the committed system."""
+        nk = self.nk
+        return self.array("kpoints", np.float64, (nk, 3)), self.array("kweights", np.float64, (nk,))
+
+    @property
+    def symmetry_ops(self):
+        """(rotations (nsym, 3, 3) int, translations (nsym, 3)) in fractional coordinates."""
+        n = self.get_i("nsym")
+        return self.array("sym_rot", np.int32, (n, 3, 3)), self.array("sym_trans", np.float64, (n, 3))

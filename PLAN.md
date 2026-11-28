@@ -61,6 +61,10 @@ A file includes only its own layer and lower ones. One class per file.
 | G5 | SCF free energy | Quantum ESPRESSO 7.5 (`~/wei-qe-7.5`), bound 1e-7 Ha/atom | passed for 15 cases: 9 insulators (2e-9 to 7e-9 Ha/atom), Li with four smearings (2.7e-8), spin-polarised Fe with core correction (5e-9, 8e-9) (tests/test_g5_scf_qe.py) |
 | G6 | forces, stress | central finite differences of the SCF free energy, 1e-6 Ha/Bohr and Ha/Bohr^3 (stress at a constant plane-wave set); QE forces and stress, 1e-6 | passed for LDA and PBE, core correction, triclinic cell, metal with smearing (16 tests, tests/test_g6_forces_stress.py); stress agrees with QE to 3e-9 Ha/Bohr^3. Spin-polarised and r2SCAN cases open |
 
+Invariance gate (blueprint, silent failure 4): a calculation with symmetry equals the one without,
+energy 1e-8 Ha/atom, forces 1e-7 Ha/Bohr, stress 1e-8 Ha/Bohr^3: passed for 5 cases, with the space-group
+finder and the irreducible meshes checked against spglib (tests/test_symmetry.py).
+
 ## 5. Deviations from the blueprint (and why)
 
 - **Per-operator oracle.** DFTK.jl is not installed; the per-operator oracle is a NumPy reference
@@ -68,6 +72,10 @@ A file includes only its own layer and lower ones. One class per file.
 - **Python binding.** ctypes over the C interface for now; nanobind needs a download.
 - **Pruned FFT.** cuFFTDx (MathDx) is not installed; the pruned transform is built from cuFFT batched
   1D and 2D plans over the occupied sticks.
+- **Symmetry.** The space group is found by the engine (`src/crystal/symmetry.cpp`, checked against
+  spglib in the tests) instead of calling spglib's C library, which would have been a download. Only
+  operations that map the FFT grid onto itself are used by default.
+- **Ewald on the host.** Once per geometry, OpenMP; a device version is a performance item.
 - **Host-side control.** In the first stage the host reads eigenvalues, forms occupations and mixing
   coefficients and checks convergence; the wavefunctions, densities, potentials and projectors never
   leave the device. Removing the remaining synchronisations and CUDA Graphs belong to the performance stage.
@@ -88,6 +96,8 @@ A file includes only its own layer and lower ones. One class per file.
   even number of points, and that QE's table interpolation is not a limit at 1e-9 Ha.
 - 28 Nov 2026: analytic forces and stress (all norm-conserving terms incl. GGA and core correction), the
   constant-basis option for strained cells; G5 extended to metals and spin, G6 passed. 106 tests.
+- 28 Nov 2026: Chebyshev-filtered subspace iteration; crystal symmetry (finder, irreducible meshes,
+  density symmetrisation on the device, symmetrised forces and stress). 119 tests, 3 min 18 s.
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -111,6 +121,13 @@ A file includes only its own layer and lower ones. One class per file.
 - **Net force.** QE subtracts the mean force. The engine reports the raw analytic derivative, which carries
   the grid's egg-box net force (7e-4 Ha/Bohr for LiF with core correction at 18 Ha cutoff); comparisons
   with QE remove the mean.
+- **Symmetry operations off the FFT grid.** Displaced diamond has an inversion centre with translation
+  (0.27, 0.27, 0.27), not a vector of the 24^3 grid. Using it removed a real egg-box net force of
+  9e-7 Ha/Bohr, so "with symmetry" differed from "without" by 4e-7 Ha/Bohr. Such operations are left out
+  by default (as QE does); `symmetry_all_translations` keeps them.
+- **Forces need converged eigenvectors.** The free energy is second order in the eigenvector error,
+  forces and the density first order. The SCF loop now asks the eigensolver for a residual below the
+  density tolerance before it reports convergence.
 - **Eigensolvers (H applications per band, measured 28 Nov 2026).** Fixed potential, triclinic Si2O2,
   10 Ha, residual 1e-8 from random vectors: two-block Davidson 47; CheFSI 141 / 111 / 103 at degree
   6 / 10 / 16. SCF to 1e-10 Ha: Davidson 54-71 (Si, LiF); CheFSI with one filter per SCF step 212-275 (Si)

@@ -38,6 +38,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "mix_history") params.scf.mixer.history = v;
   else if (key == "eig_iter") params.scf.eig_iter = v;
   else if (key == "chefsi_degree") params.chefsi_degree = v;
+  else if (key == "symmetry_all_translations") symmetry_all_translations = v != 0;
   else if (key == "seed") params.scf.seed = static_cast<unsigned>(v);
   else if (key == "verbose") params.scf.verbose = v != 0;
   else if (key == "nspin") params.nspin = v;
@@ -57,11 +58,23 @@ void System::commit() {
   LDFT_REQUIRE(!atom_species.empty(), "no atoms set");
   LDFT_REQUIRE(params.ecut > 0.0, "no plane-wave cutoff set (ecut)");
   LDFT_REQUIRE(params.nspin == 1 || params.nspin == 2, "nspin must be 1 or 2");
+  lat = Lattice(cell);
+  symmetry = use_symmetry ? Symmetry::find(lat, atom_species, atom_frac) : Symmetry();
+  if (use_symmetry && !symmetry_all_translations) {
+    std::array<int, 3> dims = params.fft;
+    if (dims[0] == 0 && dims[1] == 0 && dims[2] == 0)
+      dims = PwBasis::default_fft_dims(have_basis_cell ? Lattice(basis_cell) : lat, params.ecut);
+    symmetry = symmetry.grid_compatible(dims);
+  }
+  if (have_kmesh) {
+    const KMesh mesh = monkhorst_pack(kmesh, kshift, use_symmetry ? &symmetry : nullptr, use_symmetry);
+    kfrac = mesh.k;
+    kweight = mesh.w;
+  }
   if (kfrac.empty()) {
     kfrac.push_back({{0.0, 0.0, 0.0}});
     kweight.push_back(1.0);
   }
-  lat = Lattice(cell);
   atom_cart.clear();
   nelec = 0.0;
   for (int a = 0; a < natoms(); ++a) {
@@ -114,8 +127,9 @@ void System::commit() {
   if (params.eigensolver == "davidson") davidson = std::make_unique<Davidson>(*dev, *ham, nbands);
   else if (params.eigensolver == "chefsi") davidson = std::make_unique<Chefsi>(*dev, *ham, nbands, params.chefsi_degree);
   else LDFT_FAIL("unknown eigensolver '" << params.eigensolver << "'");
+  symmetrizer = std::make_unique<DensitySymmetrizer>(*dev, *basis, symmetry);
   scf_driver = std::make_unique<ScfDriver>(*dev, *grid, *ions, *potential, *ham, *density, *davidson, *atoms, *tables,
-                                           nelec);
+                                           nelec, symmetrizer.get());
 }
 
 void System::forces_and_stress() {
@@ -124,6 +138,14 @@ void System::forces_and_stress() {
   if (!stress) stress = std::make_unique<Stress>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
   last_forces = forces->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho());
   last_stress = stress->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho());
+  if (symmetry.nops() > 1) {
+    // sums over the irreducible k-points are completed by the crystal's operations
+    for (auto* f : {&last_forces.ewald, &last_forces.local, &last_forces.core, &last_forces.nonlocal, &last_forces.total})
+      symmetry.symmetrize_forces(lat, *f);
+    for (auto* m : {&last_stress.kinetic, &last_stress.hartree, &last_stress.local, &last_stress.xc, &last_stress.core,
+                    &last_stress.nonlocal, &last_stress.ewald, &last_stress.total})
+      symmetry.symmetrize_tensor(lat, *m);
+  }
 }
 
 void System::scf() {
@@ -135,6 +157,7 @@ void System::scf() {
 i64 System::get_i(const std::string& key) const {
   LDFT_REQUIRE(committed(), "system not committed");
   if (key == "nk") return basis->nk();
+  if (key == "nsym") return symmetry.nops();
   if (key == "scf_converged") return last_scf.converged ? 1 : 0;
   if (key == "scf_iterations") return last_scf.iterations;
   if (key == "h_applications") return last_scf.h_applications;
@@ -213,6 +236,19 @@ void System::get_array(const std::string& name, int index, void* buf, i64 bytes)
     LDFT_REQUIRE(bytes == 72, "array '" << name << "' has 72 bytes, buffer has " << bytes);
     std::memcpy(buf, m.m, 72);
   };
+  if (name == "kpoints") return vec3s(kfrac);
+  if (name == "kweights") return copy_host(kweight, buf, bytes, name);
+  if (name == "sym_rot" || name == "sym_trans") {
+    std::vector<i32> rot;
+    std::vector<double> tr;
+    for (int s = 0; s < symmetry.nops(); ++s)
+      for (int i = 0; i < 3; ++i) {
+        tr.push_back(symmetry.op(s).t[i]);
+        for (int j = 0; j < 3; ++j) rot.push_back(symmetry.op(s).w[i][j]);
+      }
+    if (name == "sym_rot") return copy_host(rot, buf, bytes, name);
+    return copy_host(tr, buf, bytes, name);
+  }
   if (name == "forces") return vec3s(last_forces.total);
   if (name == "forces_ewald") return vec3s(last_forces.ewald);
   if (name == "forces_local") return vec3s(last_forces.local);

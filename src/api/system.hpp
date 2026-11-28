@@ -15,6 +15,7 @@
 #include "crystal/pw_basis.hpp"
 #include "crystal/atom_list.hpp"
 #include "crystal/species.hpp"
+#include "crystal/symmetry.hpp"
 #include "derived/forces.hpp"
 #include "derived/stress.hpp"
 #include "numerics/fft3d.hpp"
@@ -25,6 +26,7 @@
 #include "operators/rho_grid.hpp"
 #include "operators/nonlocal.hpp"
 #include "operators/species_tables.hpp"
+#include "operators/symmetrizer.hpp"
 #include "operators/wave_fft.hpp"
 #include "solvers/chefsi.hpp"
 #include "solvers/davidson.hpp"
@@ -58,6 +60,12 @@ class System {
   std::vector<Vec3> atom_frac;
   std::vector<Vec3> kfrac;
   std::vector<double> kweight;
+  // A Monkhorst-Pack mesh generated at commit (instead of an explicit k-point list), and whether the
+  // crystal's symmetry reduces it and symmetrises density, forces and stress.
+  bool have_kmesh = false;
+  std::array<int, 3> kmesh{1, 1, 1}, kshift{0, 0, 0};
+  bool use_symmetry = false;
+  bool symmetry_all_translations = false;  // keep operations whose translation is not a grid vector
   SystemParams params;
 
   void set_d(const std::string& key, double v);
@@ -76,6 +84,8 @@ class System {
   std::vector<Vec3> atom_cart;       // Cartesian positions, Bohr
   double nelec = 0.0;
   int xc_id = 0;
+  Symmetry symmetry;
+  std::unique_ptr<DensitySymmetrizer> symmetrizer;
   std::unique_ptr<AtomList> atoms;
   std::unique_ptr<SpeciesTables> tables;
   std::unique_ptr<Fft3d> fft;
