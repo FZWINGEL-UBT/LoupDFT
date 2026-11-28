@@ -6,6 +6,9 @@
 //   core (NLCC): -4 pi sum_G rho_c,s(|G|) G Im[conj(v_xc(G)) exp(-i G.R_a)]   (v_xc: spin average)
 //   non-local:  -2 sum_ks w f sum_{i in a} Re[conj(dP_i) (D P)_i],  dP_i = sum_G conj(B_i) i (k+G) psi
 //   Hubbard (DFT+U): the non-local formula with the atomic shells as projectors and D = U (1/2 - n)
+// Ultrasoft data sets (UltrasoftForce): the non-local formula with D - eps_n q for band n (the wavefunctions
+// are S-orthonormal and S moves with the atoms), D screened by the potential of the output density, and
+// the force of the augmentation charges in that potential (Augmentation::add_forces).
 // With a smearing these are derivatives of the free energy.
 #pragma once
 #include <vector>
@@ -13,6 +16,7 @@
 #include "core/device.hpp"
 #include "core/mat3.hpp"
 #include "crystal/atom_list.hpp"
+#include "operators/augmentation.hpp"
 #include "operators/effective_potential.hpp"
 #include "operators/hamiltonian.hpp"
 #include "operators/ionic_fields.hpp"
@@ -22,7 +26,17 @@
 namespace ldft {
 
 struct ForceTerms {
-  std::vector<Vec3> ewald, local, core, nonlocal, hubbard, total;
+  std::vector<Vec3> ewald, local, core, nonlocal, hubbard, augmentation, total;
+};
+
+// What the ultrasoft terms need beside the wavefunctions: the augmentation object, the effective potential
+// of the output density [nspin][nfft] (the projectors' D must be screened by it), becsum, and the
+// eigenvalues [nks][nband] on the device.
+struct UltrasoftForce {
+  Augmentation* aug = nullptr;
+  const double* veff = nullptr;
+  const std::vector<double>* bec = nullptr;
+  const double* d_eps = nullptr;
 };
 
 class Forces {
@@ -31,7 +45,8 @@ class Forces {
          const AtomList& atoms, const SpeciesTables& tables);
 
   // psi[nks][nband][npw_pad], weight[nks][nband] = w_k f, rho[nspin][nfft]: the converged state (device).
-  ForceTerms compute(const c64* psi, const double* weight, int nband, const double* rho, const double* tau = nullptr);
+  ForceTerms compute(const c64* psi, const double* weight, int nband, const double* rho, const double* tau = nullptr,
+                     const UltrasoftForce* us = nullptr);
 
  private:
   Device& dev_;

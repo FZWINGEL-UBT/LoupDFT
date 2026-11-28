@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "core/device.hpp"
+#include "core/mat3.hpp"
 #include "crystal/atom_list.hpp"
 #include "crystal/species.hpp"
 #include "operators/nonlocal.hpp"
@@ -46,6 +47,11 @@ class Augmentation {
   void add_density(const std::vector<double>& bec, double* rho);
   // dmat[nspin][natoms][nmax][nmax] = D0 + int veff Q for veff[nspin][nfft].
   void screened_d(const double* veff, std::vector<double>& dmat);
+  // The force of the augmentation charges moving with their atoms in the potential veff[nspin][nfft]:
+  //   F_a = -sum_s int V_s(r) sum_ij bec_ij dQ_ij(r - R_a)/dR_a d^3r
+  //       = -Omega sum_s sum_G G Im[ conj(V_s(G)) sum_ij bec_ij Q_ij(G) exp(-i G.R_a) ]
+  // added to f[natoms] (Ha/Bohr).
+  void add_forces(const double* veff, const std::vector<double>& bec, std::vector<Vec3>& f);
   // sum_ij bec_ij q_ij over atoms and spins: the electrons in the augmentation charges.
   double charge(const std::vector<double>& bec) const;
   // Q_ij(G) of one species from its terms (pair, LM, radial function, coefficient): called by the constructor

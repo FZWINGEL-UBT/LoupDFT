@@ -287,6 +287,58 @@ void Augmentation::screened_d(const double* veff, std::vector<double>& dmat) {
   }
 }
 
+void Augmentation::add_forces(const double* veff, const std::vector<double>& bec, std::vector<Vec3>& f) {
+  if (npair_max_ == 0) return;
+  ScopedTimer timer(dev_, "augmentation: forces");
+  LDFT_REQUIRE(bec.size() == static_cast<std::size_t>(nspin_) * block(), "becsum has the wrong size");
+  const i64 n = grid_.nfft();
+  const int ng = grid_.ng(), natoms = natoms_, npm = npair_max_, nm = nmax_;
+  const double vol = grid_.basis().lattice().volume();
+  ArenaScope scope(dev_.arena());
+  std::vector<double> packed(static_cast<std::size_t>(natoms) * npm, 0.0), out(static_cast<std::size_t>(natoms) * 3);
+  double* d_pack = dev_.arena().alloc<double>(packed.size());
+  double* d_out = dev_.arena().alloc<double>(out.size());
+  c64* vg = dev_.arena().alloc<c64>(ng);
+  QPointers qp;
+  for (int s = 0; s < kMaxSpecies; ++s) qp.q[s] = d_qg_[s];
+  const i32* a_spec = d_atom_species_;
+  const i32* s_nh = d_species_nh_;
+  const double* cart = atoms_.d_cart();
+  const double* gv = grid_.basis().d_rho_g();
+  for (int s = 0; s < nspin_; ++s) {
+    for (int a = 0; a < natoms; ++a) {
+      const int nh = nh_[atoms_.species()[a]];
+      for (int i = 0; i < nh; ++i)
+        for (int j = i; j < nh; ++j)
+          packed[static_cast<std::size_t>(a) * npm + pair_index(i, j, nh)] =
+              (i == j ? 1.0 : 2.0) * bec[((static_cast<std::size_t>(s) * natoms + a) * nm + i) * nm + j];
+    }
+    dev_.upload(d_pack, packed.data(), packed.size() * sizeof(double));
+    grid_.r_to_g(veff + s * n, vg);
+    reduce_rows_k<3>(dev_, natoms, ng, [=] __device__(i64 a, i64 g, double* acc) {
+      const int sp = a_spec[a];
+      const c64* q = qp.q[sp];
+      if (!q) return;
+      const int nh = s_nh[sp], npair = nh * (nh + 1) / 2;
+      c64 sum{0.0, 0.0};
+      for (int pr = 0; pr < npair; ++pr) sum += q[static_cast<i64>(pr) * ng + g] * d_pack[a * npm + pr];
+      const double gx = gv[3 * g], gy = gv[3 * g + 1], gz = gv[3 * g + 2];
+      const double ph = -(gx * cart[3 * a] + gy * cart[3 * a + 1] + gz * cart[3 * a + 2]);
+      double sn, cs;
+      sincos(ph, &sn, &cs);
+      const c64 t = sum * c64{cs, sn};
+      // Re[ conj(V) (-i G) t ] = G (V.re t.im - V.im t.re)
+      const double w = vg[g].re * t.im - vg[g].im * t.re;
+      acc[0] -= gx * w;
+      acc[1] -= gy * w;
+      acc[2] -= gz * w;
+    }, d_out);
+    dev_.download(out.data(), d_out, out.size() * sizeof(double));
+    for (int a = 0; a < natoms; ++a)
+      for (int c = 0; c < 3; ++c) f[a][c] += vol * out[3 * a + c];
+  }
+}
+
 double Augmentation::charge(const std::vector<double>& bec) const {
   double q = 0.0;
   for (int s = 0; s < nspin_; ++s)

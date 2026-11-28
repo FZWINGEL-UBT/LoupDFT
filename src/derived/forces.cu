@@ -12,7 +12,8 @@ Forces::Forces(Device& dev, RhoGrid& grid, const IonicFields& ions, EffectivePot
                const Hamiltonian& ham, const AtomList& atoms, const SpeciesTables& tables)
     : dev_(dev), grid_(grid), ions_(ions), potential_(potential), ham_(ham), atoms_(atoms), tables_(tables) {}
 
-ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, const double* rho, const double* tau) {
+ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, const double* rho, const double* tau,
+                           const UltrasoftForce* us) {
   ScopedTimer timer(dev_, "forces");
   const PwBasis& basis = grid_.basis();
   const i64 n = grid_.nfft();
@@ -24,6 +25,7 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
   out.core.assign(natoms, zero);
   out.nonlocal.assign(natoms, zero);
   out.hubbard.assign(natoms, zero);
+  out.augmentation.assign(natoms, zero);
   out.total.assign(natoms, zero);
 
   // ---- Ewald ----
@@ -107,6 +109,13 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
       gemm_batched(dev_, 'C', 'N', nproj, nband, npw, c64{1.0, 0.0}, nl.d_table(), npw, nl.table_stride(),
                    psi + s * nk * sx, npw, sx, c64{0.0, 0.0}, p + s * nk * sp, nproj, sp, nk);
     nl.apply_d(p, dp, nvec, nband);
+    if (us && iset == 0 && nl.has_overlap()) {
+      // (D - eps_n q) P: the term of the overlap operator moving with the atoms
+      c64* qp = ar.alloc<c64>(nvec * nproj);
+      nl.apply_q(p, qp, nvec, nband);
+      const double* eps = us->d_eps;
+      parallel_for(dev_, nvec * nproj, [=] __device__(i64 i) { dp[i] = dp[i] - qp[i] * eps[i / nproj]; });
+    }
     const double* kpg = basis.d_kpg();
     std::vector<double> gh(static_cast<std::size_t>(nproj) * 3, 0.0), col(nproj);
     for (int c = 0; c < 3; ++c) {
@@ -131,9 +140,11 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
       for (int c = 0; c < 3; ++c) (*targets[iset])[nl.proj_atom()[q]][c] -= 2.0 * gh[3 * q + c];
   }
 
+  if (us) us->aug->add_forces(us->veff, *us->bec, out.augmentation);
   for (int a = 0; a < natoms; ++a)
     for (int c = 0; c < 3; ++c)
-      out.total[a][c] = out.ewald[a][c] + out.local[a][c] + out.core[a][c] + out.nonlocal[a][c] + out.hubbard[a][c];
+      out.total[a][c] = out.ewald[a][c] + out.local[a][c] + out.core[a][c] + out.nonlocal[a][c] + out.hubbard[a][c] +
+                        out.augmentation[a][c];
   (void)vol;
   return out;
 }

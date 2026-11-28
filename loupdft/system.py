@@ -203,7 +203,7 @@ class System:
         check(lib().ldft_system_derivatives(self._h, 1, 0))
         nat = len(self.atom_species)
         out = {"forces": self.array("forces", np.float64, (nat, 3))}
-        for t in ("ewald", "local", "core", "nonlocal", "hubbard"):
+        for t in ("ewald", "local", "core", "nonlocal", "hubbard", "augmentation"):
             out["forces_" + t] = self.array("forces_" + t, np.float64, (nat, 3))
         return out
 

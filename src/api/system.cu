@@ -389,7 +389,25 @@ c64* System::contract_gamma(const c64* full, int nband) {
 
 void System::derivatives(bool want_forces, bool want_stress) {
   LDFT_REQUIRE(committed() && last_scf.iterations > 0, "run the SCF before asking for forces or stress");
-  LDFT_REQUIRE(!augmentation, "forces and stress with ultrasoft data sets are not built yet");
+  LDFT_REQUIRE(!augmentation || !want_stress, "the stress with ultrasoft data sets is not built yet");
+  if (augmentation) {
+    // the potential of the output density screens D and holds the augmentation charges
+    ArenaScope scope(dev->arena());
+    const i64 nv = static_cast<i64>(params.nspin) * basis->nfft();
+    double* veff = dev->arena().alloc<double>(nv);
+    potential->compute(scf_driver->rho(), veff);
+    std::vector<double> dmat, bec;
+    augmentation->screened_d(veff, dmat);
+    nonlocal->set_dmat(dmat);
+    augmentation->becsum(davidson->psi(), scf_driver->d_weights(), nbands, bec);
+    double* d_eps = dev->arena().alloc<double>(last_scf.eigenvalues.size());
+    dev->upload(d_eps, last_scf.eigenvalues.data(), last_scf.eigenvalues.size() * sizeof(double));
+    UltrasoftForce us{augmentation.get(), veff, &bec, d_eps};
+    if (!forces) forces = std::make_unique<Forces>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
+    last_forces = forces->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), nullptr, &us);
+    dev->sync();
+    return;
+  }
   if (gamma_real) {
     // real wavefunctions: expanded to the full sphere, with full-sphere projectors built for this call
     // (the persistent ones if an operator test made them)
@@ -585,6 +603,7 @@ void System::get_array(const std::string& name, int index, void* buf, i64 bytes)
   if (name == "forces_core") return vec3s(last_forces.core);
   if (name == "forces_nonlocal") return vec3s(last_forces.nonlocal);
   if (name == "forces_hubbard") return vec3s(last_forces.hubbard);
+  if (name == "forces_augmentation") return vec3s(last_forces.augmentation);
   if (name == "stress_hubbard") return mat3(last_stress.hubbard);
   if (name == "hubbard_ns") return copy_host(last_scf.hubbard_ns, buf, bytes, name);
   if (name == "stress") return mat3(last_stress.total);
