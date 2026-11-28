@@ -66,6 +66,34 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     d.download(out, veff, nspin * n * 8);
     const double e[4] = {en.hartree, en.xc, en.local, en.veff_rho};
     std::memcpy(static_cast<char*>(out) + nspin * n * 8, e, 32);
+  } else if (op == "apply_h" || op == "apply_h_local") {
+    // in: veff[nspin][nfft] doubles, then x[nks][nb][npw_pad] complex; out: H x
+    const i64 nks = static_cast<i64>(nspin) * basis->nk(), np = basis->npw_pad();
+    const i64 xbytes = in_bytes - nspin * n * 8;
+    LDFT_REQUIRE(xbytes > 0 && xbytes % (nks * np * 16) == 0, "apply_h: input size does not fit");
+    const int nb = static_cast<int>(xbytes / (nks * np * 16));
+    need(nspin * n * 8 + nks * nb * np * 16, nks * nb * np * 16);
+    auto* buf = static_cast<char*>(up(in_bytes));
+    auto* veff = reinterpret_cast<double*>(buf);
+    auto* x = reinterpret_cast<c64*>(buf + nspin * n * 8);
+    c64* hx = ar.alloc<c64>(nks * nb * np);
+    ham->set_potential(veff);
+    if (op == "apply_h") ham->apply(x, hx, nb);
+    else ham->apply_local(x, hx, nb);
+    d.download(out, hx, nks * nb * np * 16);
+    ham->set_potential(nullptr);
+  } else if (op == "density") {
+    // in: weight[nks][nb] doubles, then x[nks][nb][npw_pad] complex; out: rho[nspin][nfft]
+    const i64 nks = static_cast<i64>(nspin) * basis->nk(), np = basis->npw_pad();
+    LDFT_REQUIRE(in_bytes % (nks * (8 + np * 16)) == 0, "density: input size does not fit");
+    const int nb = static_cast<int>(in_bytes / (nks * (8 + np * 16)));
+    need(nks * nb * (8 + np * 16), nspin * n * 8);
+    auto* buf = static_cast<char*>(up(in_bytes));
+    auto* w = reinterpret_cast<double*>(buf);
+    auto* x = reinterpret_cast<c64*>(buf + nks * nb * 8);
+    double* rho = ar.alloc<double>(nspin * n);
+    density->build(x, w, nb, rho);
+    d.download(out, rho, nspin * n * 8);
   } else {
     LDFT_FAIL("unknown test op '" << op << "'");
   }

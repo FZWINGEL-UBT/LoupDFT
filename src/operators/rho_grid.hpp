@@ -11,7 +11,7 @@ namespace ldft {
 
 class RhoGrid {
  public:
-  RhoGrid(Device& dev, const PwBasis& basis);
+  RhoGrid(Device& dev, const PwBasis& basis, Fft3d& fft);  // fft: at least batch 3
 
   const PwBasis& basis() const { return basis_; }
   i64 nfft() const { return n_; }
@@ -30,7 +30,7 @@ class RhoGrid {
  private:
   Device& dev_;
   const PwBasis& basis_;
-  Fft3d fft_;
+  Fft3d& fft_;
   i64 n_;
   int ng_;
   c64* box_;  // [3][nfft] work boxes

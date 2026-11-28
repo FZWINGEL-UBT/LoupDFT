@@ -12,7 +12,7 @@ int ldft_test_fft3d(int n1, int n2, int n3, int batch, int direction, int single
   return guarded([&] {
     Device& dev = test_device();
     ArenaScope scope(dev.arena());
-    Fft3d fft(dev, n1, n2, n3);
+    Fft3d fft(dev, n1, n2, n3, batch);
     const i64 count = fft.size() * batch;
     const std::size_t bytes = static_cast<std::size_t>(count) * (single ? sizeof(c32) : sizeof(c64));
     void* d = dev.arena().alloc_bytes(bytes);

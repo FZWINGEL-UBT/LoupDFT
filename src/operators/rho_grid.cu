@@ -4,15 +4,10 @@
 
 namespace ldft {
 
-RhoGrid::RhoGrid(Device& dev, const PwBasis& basis)
-    : dev_(dev),
-      basis_(basis),
-      fft_(dev, basis.fft_dims()[0], basis.fft_dims()[1], basis.fft_dims()[2]),
-      n_(basis.nfft()),
-      ng_(basis.ng()) {
+RhoGrid::RhoGrid(Device& dev, const PwBasis& basis, Fft3d& fft)
+    : dev_(dev), basis_(basis), fft_(fft), n_(basis.nfft()), ng_(basis.ng()) {
+  LDFT_REQUIRE(fft.max_batch() >= 3, "RhoGrid needs an FFT object planned for batches of 3");
   box_ = dev.arena().alloc<c64>(3 * n_);
-  fft_.prepare(1, false);
-  fft_.prepare(3, false);
 }
 
 void RhoGrid::g_to_r(const c64* fg, double* fr) {

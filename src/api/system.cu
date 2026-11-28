@@ -1,5 +1,6 @@
 #include "api/system.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -19,6 +20,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "fft2") params.fft[1] = v;
   else if (key == "fft3") params.fft[2] = v;
   else if (key == "nbands") params.nbands = v;
+  else if (key == "fft_batch") params.fft_batch = v;
   else if (key == "nspin") params.nspin = v;
   else LDFT_FAIL("unknown integer parameter '" << key << "'");
 }
@@ -64,10 +66,27 @@ void System::commit() {
 
   atoms = std::make_unique<AtomList>(*dev, lat, atom_species, atom_frac);
   tables = std::make_unique<SpeciesTables>(*dev, species, ff);
-  grid = std::make_unique<RhoGrid>(*dev, *basis);
+  int batch = params.fft_batch;
+  if (batch <= 0) {
+    // about 128 MB of double-complex work boxes
+    batch = static_cast<int>(std::min<i64>(256, std::max<i64>(1, (128ll << 20) / (basis->nfft() * 16))));
+  }
+  fft = std::make_unique<Fft3d>(*dev, basis->fft_dims()[0], basis->fft_dims()[1], basis->fft_dims()[2],
+                                std::max(batch, 3));
+  grid = std::make_unique<RhoGrid>(*dev, *basis, *fft);
   ions = std::make_unique<IonicFields>(*dev, *grid, *tables);
   ions->update(*atoms);
   potential = std::make_unique<EffectivePotential>(*dev, *grid, *ions, xc_id, params.nspin);
+  wfft = std::make_unique<WaveFft>(*dev, *basis, *fft, batch);
+  nonlocal = std::make_unique<NonlocalProjectors>(*dev, *basis, *tables, species, *atoms);
+  ham = std::make_unique<Hamiltonian>(*dev, *wfft, *nonlocal, params.nspin);
+  density = std::make_unique<DensityBuilder>(*dev, *wfft, params.nspin);
+  nbands = params.nbands;
+  if (nbands <= 0) {
+    // occupied bands plus a margin of empty ones
+    const int nocc = static_cast<int>(std::ceil(nelec / 2.0));
+    nbands = nocc + std::max(4, nocc / 5);
+  }
 }
 
 i64 System::get_i(const std::string& key) const {
@@ -80,6 +99,11 @@ i64 System::get_i(const std::string& key) const {
   if (key == "fft2") return basis->fft_dims()[1];
   if (key == "fft3") return basis->fft_dims()[2];
   if (key == "natoms") return natoms();
+  if (key == "nbands") return nbands;
+  if (key == "nspin") return params.nspin;
+  if (key == "nproj") return nonlocal->nproj();
+  if (key == "nmax") return nonlocal->nmax();
+  if (key == "fft_batch") return wfft->batch();
   if (key == "nspecies") return static_cast<i64>(species.size());
   if (key.rfind("npw:", 0) == 0) return basis->npw(std::stoi(key.substr(4)));
   if (key.rfind("mesh:", 0) == 0) return species.at(std::stoi(key.substr(5))).mesh();
@@ -130,6 +154,9 @@ void System::get_array(const std::string& name, int index, void* buf, i64 bytes)
   if (name == "d_kpg") return dev_copy(basis->d_kpg(), nk * np * 3 * sizeof(double));
   if (name == "d_rho_index") return dev_copy(basis->d_rho_index(), ng * sizeof(i32));
   if (name == "d_rho_g") return dev_copy(basis->d_rho_g(), ng * 3 * sizeof(double));
+  if (name == "nl_table") return dev_copy(nonlocal->d_table(), nk * nonlocal->nproj() * np * sizeof(c64));
+  if (name == "nl_dmat")
+    return dev_copy(nonlocal->d_dmat(), static_cast<i64>(natoms()) * nonlocal->nmax() * nonlocal->nmax() * sizeof(double));
   if (name == "vloc_g") return dev_copy(ions->vloc_g(), ng * sizeof(c64));
   if (name == "rho_core_g") return dev_copy(ions->rho_core_g(), ng * sizeof(c64));
   if (name == "rho_atom_g") return dev_copy(ions->rho_atom_g(), ng * sizeof(c64));

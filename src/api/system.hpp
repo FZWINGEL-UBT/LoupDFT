@@ -15,10 +15,15 @@
 #include "crystal/pw_basis.hpp"
 #include "crystal/atom_list.hpp"
 #include "crystal/species.hpp"
+#include "numerics/fft3d.hpp"
+#include "operators/density.hpp"
 #include "operators/effective_potential.hpp"
+#include "operators/hamiltonian.hpp"
 #include "operators/ionic_fields.hpp"
 #include "operators/rho_grid.hpp"
+#include "operators/nonlocal.hpp"
 #include "operators/species_tables.hpp"
+#include "operators/wave_fft.hpp"
 
 namespace ldft {
 
@@ -27,6 +32,7 @@ struct SystemParams {
   std::array<int, 3> fft{0, 0, 0};    // 0: smallest grid holding the density sphere
   int nbands = 0;                     // 0: chosen from the electron count
   int nspin = 1;
+  int fft_batch = 0;                  // wavefunctions per batched FFT; 0: chosen from the grid size
   double arena_mb = 1024.0;
   std::string xc = "pbe";
 };
@@ -61,9 +67,15 @@ class System {
   int xc_id = 0;
   std::unique_ptr<AtomList> atoms;
   std::unique_ptr<SpeciesTables> tables;
+  std::unique_ptr<Fft3d> fft;
   std::unique_ptr<RhoGrid> grid;
   std::unique_ptr<IonicFields> ions;
   std::unique_ptr<EffectivePotential> potential;
+  std::unique_ptr<WaveFft> wfft;
+  std::unique_ptr<NonlocalProjectors> nonlocal;
+  std::unique_ptr<Hamiltonian> ham;
+  std::unique_ptr<DensityBuilder> density;
+  int nbands = 0;
 
   // Operator-level test entry: runs the named operator on host buffers (sizes are checked).
   void test_op(const std::string& op, const void* in, i64 in_bytes, void* out, i64 out_bytes);
