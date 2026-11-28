@@ -322,6 +322,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   // convergence weights of the eigensolver: the bands' occupations (relative), once they are known
   int nconv = std::min(nb, static_cast<int>(std::ceil(nelec_ / 2.0)) + 1);
   std::vector<double> eig_weight;
+  bool fractional = false;  // ... and whether any of them is partly filled (ScfOptions::precond)
   // (a restart begins near self-consistency: its first eigensolve is asked for more than a cold start's)
   double e_prev = 0.0, rho_err = restart ? 1e-2 : 1.0, rho_err_prev = 1.0, rho_err_prev2 = 1.0;
   std::vector<double> weights(static_cast<std::size_t>(nks) * nb);
@@ -348,6 +349,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     EigenOptions dopt;
     dopt.nconv = nconv;
     if (!eig_weight.empty()) dopt.weights = &eig_weight;
+    if (opt.precond == 2 || (opt.precond == 1 && !eig_weight.empty() && !fractional)) dopt.precond_eta = opt.precond_eta;
     dopt.max_iter = it == 1 ? 2 * opt.eig_iter : opt.eig_iter;
     dopt.tol = it == 1 && !restart ? 1e-2 : std::min(1e-2, std::max(opt.eig_tol_floor, opt.eig_tol_factor * rho_err));
     if (single)
@@ -365,11 +367,14 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
         compute_occupations(eps, ham_.basis().kweight(), nspin, nb, nelec_, opt.smearing, opt.width);
     int top = 0;
     eig_weight.assign(static_cast<std::size_t>(nks) * nb, 0.0);
+    fractional = false;
     for (int ks = 0; ks < nks; ++ks)
       for (int b = 0; b < nb; ++b) {
         weights[static_cast<std::size_t>(ks) * nb + b] = ham_.basis().kweight()[ks % nk] * occ.occ[ks * nb + b];
         // a band enters the density with its occupation: its residual counts in that proportion
-        eig_weight[static_cast<std::size_t>(ks) * nb + b] = std::min(1.0, std::fabs(occ.occ[ks * nb + b]) / g);
+        const double filled = std::min(1.0, std::fabs(occ.occ[ks * nb + b]) / g);
+        eig_weight[static_cast<std::size_t>(ks) * nb + b] = filled;
+        fractional = fractional || (filled > 1e-3 && filled < 1.0 - 1e-3);
         if (occ.occ[ks * nb + b] > 1e-9 * g) top = std::max(top, b + 1);
       }
     nconv = top;

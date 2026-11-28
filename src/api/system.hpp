@@ -48,6 +48,7 @@ struct SystemParams {
   int gemm_emulation = 3;             // cuBLAS FP64 fixed-point emulation: 0 off, 1 performant, 2 eager,
                                       // 3 per product from the device's measured crossover on
   int gemm_mantissa_bits = 0;         // 0: dynamic (mode 3: 46 bits)
+  int sym_orbits = 1;                 // density symmetrisation by orbits of the sphere (0: the group sum)
   double gemm_emulation_work = 0.0;   // mode 3: emulate products of at least this many real
                                       // multiplications; 0: measured on the device
   int profile = 0;                    // 1: account wall time per phase (see ldft_system_profile)

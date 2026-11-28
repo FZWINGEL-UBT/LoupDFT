@@ -56,6 +56,11 @@ class Hamiltonian {
   bool tau_paired() const { return tau_paired_; }
   // The field that multiplies psi(r) in apply_local: veff, or A in the paired meta-GGA form.
   const double* local_field() const { return vtau_ && tau_paired_ ? prepared_ : veff_; }
+  // The means of veff and of v_tau per spin, [nspin][2] on the device (zero without a v_tau; made by
+  // set_potential). Between plane waves the diagonal of the local part is T (1 + <v_tau>) + <veff>: the
+  // Laplacian term of the paired form has no mean. The eigensolvers' search directions use it
+  // (EigenOptions::precond_eta).
+  const double* field_means() const { return means_; }
   // out = FFT[ v(r) IFFT[x] ] for any real field v[nspin][nfft] (device): what a change v of the local
   // potential adds to H x. No kinetic term; padded slots are zero. With dvtau, v is a change of
   // local_field() in the paired form and the change dvtau of v_tau is applied with it.
@@ -135,6 +140,7 @@ class Hamiltonian {
   const double* veff_ = nullptr;
   const double* vtau_ = nullptr;
   double* prepared_ = nullptr;  // A = veff + (1/4) lap vtau [nspin][nfft]
+  double* means_ = nullptr;     // [nspin][2]: <veff>, <vtau>
   bool tau_paired_ = true;
   const NonlocalProjectors* hub_ = nullptr;
   i64 napply_ = 0;

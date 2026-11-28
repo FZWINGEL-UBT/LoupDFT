@@ -129,3 +129,51 @@ def test_a_calculation_with_symmetry_equals_the_one_without(name):
     assert np.abs(f0["stress"] - f1["stress"]).max() < 1e-8
     for key in f0:
         assert np.abs(f0[key] - f1[key]).max() < 1e-6, key
+
+
+def silicon_conventional(shift=(0.0, 0.0, 0.0)):
+    """The 8-atom cubic cell of diamond: 192 operations (48 rotations, four translations)."""
+    base = np.array([[0, 0, 0], [0, 0.5, 0.5], [0.5, 0, 0.5], [0.5, 0.5, 0]])
+    frac = np.concatenate([base, base + 0.25]) + np.asarray(shift)
+    return dict(cell=10.2 * np.eye(3), species=[util.upf("Si")], atom_species=[0] * 8, frac=frac % 1.0)
+
+
+ORBIT_CASES = {
+    "silicon": (util.silicon, {}),
+    "silicon_111_off_grid": (silicon_111, dict(symmetry_all_translations=1)),
+    "lif_tetragonal": (lif_tetragonal, {}),
+    "hexagonal_si2": (hexagonal_si2, {}),
+    "li_bcc": (STRUCTURES["li_bcc"], {}),
+    "silicon_conventional_on_grid": (silicon_conventional, {}),  # the operations of the grid only
+    "silicon_conventional": (silicon_conventional, dict(symmetry_all_translations=1)),
+    # the whole crystal moved by a vector that is on no grid: every operation's translation is off it
+    "silicon_conventional_moved": (lambda: silicon_conventional((0.137, 0.291, 0.058)), dict(symmetry_all_translations=1)),
+}
+
+
+@pytest.mark.parametrize("name", sorted(ORBIT_CASES))
+def test_the_orbit_projection_equals_the_group_sum(name):
+    # the density's symmetrisation: one mean per orbit of the sphere against the sum over all operations,
+    # on random complex fields (phases of nonsymmorphic operations, systematic extinctions, translations
+    # off the grid, the sphere's edge)
+    make, extra = ORBIT_CASES[name]
+    st = make()
+    out = {}
+    for orbits in (1, 0):
+        with System(ecut=9.0, kmesh=(2, 2, 2), symmetry=True, sym_orbits=orbits, **extra, **st) as s:
+            nsym = s.get_i("nsym")
+            assert nsym > 1
+            assert (s.get_i("sym_orbits") > 0) == bool(orbits)
+            rng = np.random.default_rng(5)
+            x = rng.standard_normal((2, s.ng)) + 1j * rng.standard_normal((2, s.ng))
+            y = s.op("symmetrize", x, np.complex128, x.shape)
+            again = s.op("symmetrize", y, np.complex128, x.shape)
+            assert np.abs(again - y).max() < 1e-13  # a projection
+            out[orbits] = (y, s.get_i("sym_orbits"), nsym)
+    (y1, norb, nsym), (y0, _, _) = out[1], out[0]
+    assert np.abs(y1 - y0).max() < 2e-13, np.abs(y1 - y0).max()
+    # the field is not trivial, and the orbits are fewer than the vectors
+    assert np.abs(y0).max() > 0.05 and norb < y0.shape[1]
+    if extra and name.startswith("silicon_conventional"):
+        assert nsym == 192
+        assert (np.abs(y0).max(axis=0) < 1e-13).sum() > y0.shape[1] // 2  # extinctions of the face-centred lattice

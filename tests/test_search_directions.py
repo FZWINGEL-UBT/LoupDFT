@@ -1,0 +1,64 @@
+"""The eigensolvers' search directions (precond): residuals preconditioned with the kinetic energy alone (0),
+or with the diagonal of the current Hamiltonian between plane waves, T (1 + <v_tau>) + <veff> - eps (2:
+always; 1, the default: once the occupations are known and none is fractional). Only the path to the
+solution may differ: energies, forces and stress agree, and on an ionic crystal the diagonal needs fewer
+applications of H."""
+
+import numpy as np
+import pytest
+
+from loupdft.system import System
+
+import util
+
+TIGHT = dict(scf_etol=1e-11, scf_rtol=1e-9, eig_tol_floor=1e-10)
+
+
+def run(st, precond, **kw):
+    scf = {k: kw.pop(k) for k in list(kw) if k in ("smearing_width", "start_mag:0")}
+    with System(**kw, **st) as s:
+        r = s.scf(precond=precond, **TIGHT, **scf)
+        assert r["converged"]
+        return r, s.forces_and_stress()
+
+
+def cases():
+    box = 12.0
+    o2 = dict(cell=box * np.eye(3), species=[util.upf("O")], atom_species=[0, 0],
+              frac=(np.array([[0, 0, -1.14], [0, 0, 1.14]]) + box / 2) / box)
+    li2 = dict(cell=6.5 * np.eye(3), species=[util.upf("Li")], atom_species=[0, 0],
+               frac=np.array([[0.0, 0.0, 0.0], [0.52, 0.49, 0.5]]))
+    kpts, weights = util.monkhorst_pack(2, 2, 2, shift=(0.5, 0.5, 0.5))
+    return {
+        "sio_r2scan": (util.triclinic_sio(), dict(ecut=12.0, xc="r2scan", nbands=12)),
+        "sio_pbe_double": (util.triclinic_sio(), dict(ecut=12.0, xc="pbe", nbands=12, precision="double")),
+        "lif_r2scan_kpoints": (util.lif(displace=0.03), dict(ecut=18.0, xc="r2scan", nbands=9, kpts=kpts, weights=weights)),
+        "li2_metal": (li2, dict(ecut=14.0, xc="pbe", smearing="marzari-vanderbilt", smearing_width=0.02)),
+        "o2_triplet_r2scan": (o2, dict(ecut=22.0, xc="r2scan", nspin=2, smearing="gaussian", nbands=10,
+                                       **{"smearing_width": 0.005, "start_mag:0": 0.5})),
+    }
+
+
+@pytest.mark.parametrize("name", sorted(cases()))
+def test_the_search_directions_change_the_path_not_the_result(name):
+    st, kw = cases()[name]
+    r0, f0 = run(st, 0, **dict(kw))
+    for precond in (1, 2):
+        r, f = run(st, precond, **dict(kw))
+        assert abs(r["energy"] - r0["energy"]) < 5e-9, (precond, r["energy"] - r0["energy"])
+        assert np.abs(f["forces"] - f0["forces"]).max() < 5e-7
+        assert np.abs(f["stress"] - f0["stress"]).max() < 5e-8
+        # a different path, not a worse one
+        assert r["iterations"] <= r0["iterations"] + 4, (precond, r["iterations"], r0["iterations"])
+
+
+def test_the_hamiltonian_diagonal_saves_applications_on_an_ionic_crystal():
+    st, kw = cases()["lif_r2scan_kpoints"]
+    scf = dict(scf_etol=1e-9, scf_rtol=1e-7)
+    counts = {}
+    for precond in (0, 1):
+        with System(**kw, **st) as s:
+            r = s.scf(precond=precond, **scf)
+            assert r["converged"]
+            counts[precond] = r["h_applications"]
+    assert counts[1] < counts[0], counts

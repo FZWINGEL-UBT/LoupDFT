@@ -12,6 +12,7 @@ namespace ldft {
 Hamiltonian::Hamiltonian(Device& dev, WaveFft& wfft, const NonlocalProjectors& nl, int nspin)
     : dev_(dev), basis_(wfft.basis()), wfft_(wfft), nl_(nl), nspin_(nspin) {
   prepared_ = dev.arena().alloc_zero<double>(static_cast<i64>(nspin) * basis_.nfft());
+  means_ = dev.arena().alloc_zero<double>(2 * nspin);
 }
 
 void Hamiltonian::set_potential(const double* veff, const double* vtau) {
@@ -26,9 +27,16 @@ void Hamiltonian::set_potential(const double* veff, const double* vtau) {
   }
   veff_ = veff;
   vtau_ = vtau;
+  const i64 n = basis_.nfft();
+  if (veff) {
+    const double inv_n = 1.0 / static_cast<double>(n);
+    reduce_rows_k<2>(dev_, nspin_, n, [=] __device__(i64 s, i64 r, double* acc) {
+      acc[0] += veff[s * n + r] * inv_n;
+      if (vtau) acc[1] += vtau[s * n + r] * inv_n;
+    }, means_);
+  }
   if (!veff || !vtau || !tau_paired_) return;
   ScopedTimer timer(dev_, "v_tau Laplacian (FFT)");
-  const i64 n = basis_.nfft();
   dev_.copy(prepared_, veff, static_cast<std::size_t>(nspin_) * n * sizeof(double));
   for (int s = 0; s < nspin_; ++s) wfft_.add_laplacian(vtau + s * n, prepared_ + s * n, 0.25);
 }

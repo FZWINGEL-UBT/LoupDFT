@@ -21,7 +21,7 @@ bool build_time_key(const std::string& key) {
                                       "chefsi_degree", "symmetry_all_translations", "gemm_emulation",
                                       "gemm_mantissa_bits", "gemm_emulation_work", "xc", "eigensolver", "precision",
                                       "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid",
-                                      "fft_prune", "fft_fused"};
+                                      "fft_prune", "fft_fused", "sym_orbits"};
   for (const char* n : names)
     if (key == n) return true;
   return key.rfind("hubbard_u:", 0) == 0 || key.rfind("hubbard_shell:", 0) == 0;
@@ -54,6 +54,7 @@ void System::set_d(const std::string& key, double v) {
   else if (key == "eig_tol_floor") params.scf.eig_tol_floor = v;
   else if (key == "eig_tol_factor") params.scf.eig_tol_factor = v;
   else if (key == "eig_noise_ratio") params.scf.eig_noise_ratio = v;
+  else if (key == "precond_eta") params.scf.precond_eta = v;
   else if (key == "fp32_eig_floor_per_ecut") params.scf.fp32_eig_floor_per_ecut = v;
   else if (key == "max_top_occupation") params.scf.max_top_occupation = v;
   else if (key == "fp32_until") params.scf.fp32_until = v;
@@ -82,6 +83,10 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "mix_ldos") params.scf.mixer.ldos = v;
   else if (key == "mix_ldos_model") params.scf.mixer.ldos_model = v;
   else if (key == "eig_iter") params.scf.eig_iter = v;
+  else if (key == "precond") {
+    LDFT_REQUIRE(v >= 0 && v <= 2, "precond must be 0 (kinetic), 1 (the Hamiltonian's diagonal, guarded) or 2 (always)");
+    params.scf.precond = v;
+  }
   else if (key == "start_guess") {
     LDFT_REQUIRE(v >= 0 && v <= 3, "start_guess is 0 (random), 1 (kinetic), 2 (atomic) or 3 (mixed)");
     params.scf.start_guess = static_cast<int>(v);
@@ -101,6 +106,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "fft_fused") params.fft_fused = v;
   else if (key == "symmetry_all_translations") symmetry_all_translations = v != 0;
   else if (key == "gemm_emulation") params.gemm_emulation = v;
+  else if (key == "sym_orbits") params.sym_orbits = v;
   else if (key == "gemm_mantissa_bits") params.gemm_mantissa_bits = v;
   else if (key == "profile") {
     params.profile = v;
@@ -176,7 +182,13 @@ std::size_t System::estimate_arena_bytes() const {
     for (const Species& sp : species)
       if (sp.ultrasoft) bytes += 0.5 * sp.nproj() * (sp.nproj() + 1.0) * ng * 16.0;
   }
-  bytes += nspin * nks > 0 ? symmetry.nops() * ng * 4.0 + ng * 12.0 : 0.0;  // symmetriser tables
+  if (symmetry.nops() > 1) {
+    // The symmetriser: the group sum's tables (a lookup on the grid, Miller indices, the operations) and
+    // its copy of the components, or the orbits' (offsets, members, phases, extinct members). (Until 28
+    // Nov 2026 four bytes per operation and vector were reserved here, for a dense table that no longer
+    // exists: 1.2 GiB of a symmetric Si64's reservation; seventh external review.)
+    bytes += std::max(4.0 * n + 12.0 * ng + 60.0 * symmetry.nops() + 16.0 * nspin * ng, 24.0 * ng + 4.0) + 2048.0;
+  }
   return static_cast<std::size_t>(bytes * 1.2) + (96u << 20);
 }
 
@@ -408,7 +420,7 @@ void System::commit() {
   else if (params.eigensolver == "chefsi") davidson = std::make_unique<Chefsi>(*dev, *ham, nbands, params.chefsi_degree);
   else LDFT_FAIL("unknown eigensolver '" << params.eigensolver << "'");
   if (solver32) solver32->set_fp32_ritz(params.fp32_ritz != 0);
-  symmetrizer = std::make_unique<DensitySymmetrizer>(*dev, *basis, symmetry);
+  symmetrizer = std::make_unique<DensitySymmetrizer>(*dev, *basis, symmetry, params.sym_orbits != 0);
   scf_driver = std::make_unique<ScfDriver>(*dev, *grid, *ions, *potential, *ham_scf,
                                            gamma_real ? *density_g : *density, *davidson, *atoms, *tables,
                                            nelec, symmetrizer.get(), solver32.get(), promote, hubbard.get(),
@@ -680,6 +692,7 @@ i64 System::get_i(const std::string& key) const {
   if (key == "fp32_iterations") return last_scf.fp32_iterations;
   if (key == "repeated_steps") return last_scf.repeated_steps;
   if (key == "start_guess") return last_scf.start_guess;
+  if (key == "sym_orbits") return symmetrizer->norbits();
   if (key == "npw_pad") return basis->npw_pad();
   if (key == "npw_max") return basis->npw_max();
   if (key == "ng") return basis->ng();

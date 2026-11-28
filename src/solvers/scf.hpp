@@ -54,6 +54,13 @@ struct ScfOptions {
   // Si64 steps, but from a well-predicted start at tight tolerances it costs steps (Si2 path: 28 instead of
   // 14; the extrapolation test: 16 and 18 instead of 9 and 8).
   bool restart_fp32 = true;
+  // The eigensolver's search directions (EigenOptions::precond_eta): 0 the kinetic preconditioner, 2 the
+  // Hamiltonian's diagonal in every solve, 1 the diagonal once the bands' occupations are known and none
+  // of them is fractional (between 0.001 and 0.999 of a full band). The guard is the seventh review's:
+  // the first solve of a cold start and metals keep their established directions (H2 in a box took 32
+  // instead of 24 steps with the diagonal from the start, metallic Li54 8% more H applications).
+  int precond = 1;
+  double precond_eta = 0.3;     // Ha
   double eig_tol_floor = 1e-11; // residual norm the eigensolver is never asked to go below
   double eig_tol_factor = 0.1;  // residual norm asked of the eigensolver, as a fraction of the density error
   // A step whose eigenvector residual is more than eig_noise_ratio times its density error measured the

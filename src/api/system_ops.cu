@@ -54,6 +54,13 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     c64* fg = ar.alloc<c64>(ng);
     grid->div_r_to_g(h, fg);
     d.download(out, fg, ng * 16);
+  } else if (op == "symmetrize") {
+    // in and out: fields x[ncomp][ng] on the density sphere
+    LDFT_REQUIRE(in_bytes % (ng * 16) == 0, "symmetrize: input size does not fit");
+    need(in_bytes, in_bytes);
+    auto* x = static_cast<c64*>(up(in_bytes));
+    symmetrizer->apply(x, static_cast<int>(in_bytes / (ng * 16)));
+    d.download(out, x, in_bytes);
   } else if (op == "hartree") {
     // out: V_H(G) [ng] complex, then E_H
     need(ng * 16, ng * 16 + 8);

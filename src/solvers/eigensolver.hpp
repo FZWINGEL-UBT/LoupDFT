@@ -14,6 +14,14 @@ struct EigenOptions {
   // max(weight * residual) <= tol. The SCF loop passes the bands' occupations, so that empty bands, which
   // do not enter the density, never hold up a step.
   const std::vector<double>* weights = nullptr;
+  // Search directions (the LOBPCG solvers). 0: the residuals are preconditioned with the kinetic energy
+  // alone (Teter, Payne and Allan: a function of T / T_band). eta > 0: with the diagonal of the current
+  // Hamiltonian between plane waves, d = T (1 + <v_tau>) + <veff> - eps_band, as
+  // 1 / [eta + (d + hypot(d, eta)) / 2]: 1 / d far above the band, bounded by 1 / eta near and below it.
+  // It follows the zero of energy and the meta-GGA's response to the orbitals' gradients, which the
+  // kinetic form does not know (seventh external review, 28 Nov 2026: a quarter fewer H applications on
+  // LiF, 13% on Si64). Only the search direction changes; the residual and the stopping tests do not.
+  double precond_eta = 0.0;
 };
 
 struct EigenResult {

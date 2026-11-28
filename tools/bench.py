@@ -98,6 +98,39 @@ def systems():
                             "nbands": 10})
 
     out["o2"] = o2
+
+    # The seventh external review's systems for the eigensolver's search directions (28 Nov 2026): its
+    # counterexample (displaced zinc-blende GaN took four more SCF steps with the Hamiltonian's diagonal),
+    # two molecules or atoms in much vacuum, and a magnetic metal.
+    def fcc(a):
+        return 0.5 * a * np.array([[0.0, 1, 1], [1, 0, 1], [1, 1, 0]])
+
+    def gan():
+        return dict(cell=fcc(8.50), species=[upf("Ga_ONCV_LDA-1.0.upf"), upf("N_ONCV_LDA-1.0.upf")], atom_species=[0, 1],
+                    frac=np.array([[0.0, 0.0, 0.0], [0.261, 0.248, 0.253]])), dict(ecut=26.0, kmesh=(2, 2, 2), kshift=(1, 1, 1))
+
+    def ar():
+        return dict(cell=fcc(10.0), species=[upf("Ar_ONCV_PBE-1.0.upf")], atom_species=[0],
+                    frac=np.zeros((1, 3))), dict(ecut=25.0, kmesh=(3, 3, 3))
+
+    def water():
+        box = 8.0 / 0.529177210903  # 8 Angstrom
+        pos = np.array([[0.0, 0.0, 0.119262], [0.0, 0.763239, -0.477047], [0.0, -0.763239, -0.477047]]) / 0.529177210903
+        frac = (pos - pos.mean(axis=0)) / box + 0.5
+        return dict(cell=box * np.eye(3), species=[upf("O_ONCV_PBE-1.0.upf"), upf("H.dojo-sr04-pbe-standard.upf")],
+                    atom_species=[0, 1, 1], frac=frac), dict(ecut=24.0, scf=dict(nbands=7))
+
+    def fe():
+        a = 5.2
+        cell = 0.5 * a * np.array([[-1.0, 1, 1], [1, -1, 1], [1, 1, -1]])
+        return dict(cell=cell, species=[upf("Fe.pz-n-nc.UPF")], atom_species=[0], frac=np.zeros((1, 3))), dict(
+            ecut=25.0, kmesh=(4, 4, 4), scf={"nbands": 14, "nspin": 2, "smearing": "gaussian", "smearing_width": 0.02,
+                                             "mix_alpha": 0.5, "start_mag:0": 0.5})
+
+    out["gan"] = gan
+    out["ar"] = ar
+    out["water"] = water
+    out["fe"] = fe
     return out
 
 
@@ -119,6 +152,7 @@ def main():
     st, defaults = systems()[args.system]()
     ecut = args.ecut or defaults["ecut"]
     kmesh = tuple(args.kmesh) if args.kmesh else defaults.get("kmesh", (1, 1, 1))
+    kshift = defaults.get("kshift", (0, 0, 0))
     scf = dict(defaults.get("scf", {}))
     sysk = {}
     for kv in args.set:
@@ -138,7 +172,7 @@ def main():
 
     for rep in range(args.repeat):
         t0 = time.perf_counter()
-        with System(ecut=ecut, kmesh=kmesh, symmetry=not args.no_symmetry, xc=args.xc, eigensolver=args.solver,
+        with System(ecut=ecut, kmesh=kmesh, kshift=kshift, symmetry=not args.no_symmetry, xc=args.xc, eigensolver=args.solver,
                     profile=0 if args.no_profile else 1, **sysk, **st) as s:
             t1 = time.perf_counter()
             r = s.scf(**scf)
