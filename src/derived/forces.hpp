@@ -5,6 +5,10 @@
 //   local:      -Omega sum_G V_s(|G|) G Im[conj(rho(G)) exp(-i G.R_a)]
 //   core (NLCC): -4 pi sum_G rho_c,s(|G|) G Im[conj(v_xc(G)) exp(-i G.R_a)]   (v_xc: spin average)
 //   non-local:  -2 sum_ks w f sum_{i in a} Re[conj(dP_i) (D P)_i],  dP_i = sum_G conj(B_i) i (k+G) psi
+//               evaluated as -2 sum_k sum_G (k+G) Im[B_i(G) conj(Y_i(G))] with Y_i = sum_n w f psi_n conj((D P)_ni):
+//               one contraction of the wavefunctions with their weighted overlaps instead of three projections
+//               of derivatives. The wavefunctions may be the real ones of a gamma_half basis (the sums over the
+//               half sphere with its scaling are the full ones).
 //   Hubbard (DFT+U): the non-local formula with the atomic shells as projectors and D = U (1/2 - n)
 // Ultrasoft data sets (UltrasoftForce): the non-local formula with D - eps_n q for band n (the wavefunctions
 // are S-orthonormal and S moves with the atoms), D screened by the potential of the output density, and

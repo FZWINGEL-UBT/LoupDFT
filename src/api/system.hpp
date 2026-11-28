@@ -63,6 +63,8 @@ struct SystemParams {
   // transform, real block algebra): -1 where possible (lobpcg, no Hubbard U, tau_gradient_form = 0), 0 never,
   // 1 required
   int real_gamma = -1;
+  // real wavefunctions, single-precision phase: Rayleigh-Ritz problems solved in single precision (1) or double (0)
+  int fp32_ritz = 1;
   ScfOptions scf;
 };
 

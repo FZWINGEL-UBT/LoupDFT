@@ -33,5 +33,9 @@ inline constexpr int kHeevChunk = 64;
 // Scratch one call needs at most (bytes), for the arena's size.
 std::size_t heev_workspace_bound(int n, int batch);
 void heev_batched(Device& dev, c64* a, int n, double* w, int batch, bool real_valued = false);
+// The real symmetric problem in single precision, for single-precision Rayleigh-Ritz matrices with zero
+// imaginary parts (the single-precision solver with real wavefunctions): eigenvectors replace a,
+// eigenvalues (converted) go to w. Same chunking.
+void syev_single_batched(Device& dev, c32* a, int n, double* w, int batch);
 
 }  // namespace ldft

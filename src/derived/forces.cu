@@ -97,17 +97,21 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
     const NonlocalProjectors& nl = *sets[iset];
     const int nproj = nl.nproj();
     ArenaScope set_scope(dev_.arena());
-    const int nk = basis.nk(), npw = basis.npw_pad(), nks = ham_.nks();
+    // the wavefunctions' own basis (the half sphere for real wavefunctions)
+    const PwBasis& wb = ham_.basis();
+    const bool real = wb.gamma_half();
+    const int nk = wb.nk(), npw = wb.npw_pad(), nks = ham_.nks();
     const i64 nvec = static_cast<i64>(nks) * nband;
     const i64 sx = static_cast<i64>(nband) * npw, sp = static_cast<i64>(nband) * nproj;
+    const i64 st = static_cast<i64>(nproj) * npw;
     c64* p = ar.alloc<c64>(nvec * nproj);
     c64* dp = ar.alloc<c64>(nvec * nproj);
-    c64* dpa = ar.alloc<c64>(nvec * nproj);
-    c64* xa = ar.alloc<c64>(nvec * npw);
+    c64* dpt = ar.alloc<c64>(nvec * nproj);
+    c64* y = ar.alloc<c64>(static_cast<i64>(nks) * st);
     double* d_g = ar.alloc<double>(static_cast<i64>(nproj) * 3);
     for (int s = 0; s < nspin; ++s)
-      gemm_batched(dev_, 'C', 'N', nproj, nband, npw, c64{1.0, 0.0}, nl.d_table(), npw, nl.table_stride(),
-                   psi + s * nk * sx, npw, sx, c64{0.0, 0.0}, p + s * nk * sp, nproj, sp, nk);
+      wave_gemm(dev_, real, 'C', 'N', nproj, nband, npw, c64{1.0, 0.0}, nl.d_table(), npw, nl.table_stride(),
+                psi + s * nk * sx, npw, sx, c64{0.0, 0.0}, p + s * nk * sp, nproj, sp, nk);
     nl.apply_d(p, dp, nvec, nband);
     if (us && iset == 0 && nl.has_overlap()) {
       // (D - eps_n q) P: the term of the overlap operator moving with the atoms
@@ -116,26 +120,35 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
       const double* eps = us->d_eps;
       parallel_for(dev_, nvec * nproj, [=] __device__(i64 i) { dp[i] = dp[i] - qp[i] * eps[i / nproj]; });
     }
-    const double* kpg = basis.d_kpg();
-    std::vector<double> gh(static_cast<std::size_t>(nproj) * 3, 0.0), col(nproj);
-    for (int c = 0; c < 3; ++c) {
-      // xa = i (k+G)_c psi
-      parallel_for(dev_, nvec * npw, [=] __device__(i64 i) {
-        const int g = static_cast<int>(i % npw);
-        const int ik = static_cast<int>(((i / npw) / nband) % nk);
-        const double qc = kpg[(static_cast<i64>(ik) * npw + g) * 3 + c];
-        xa[i] = c64{-qc * psi[i].im, qc * psi[i].re};
-      });
-      for (int s = 0; s < nspin; ++s)
-        gemm_batched(dev_, 'C', 'N', nproj, nband, npw, c64{1.0, 0.0}, nl.d_table(), npw, nl.table_stride(),
-                     xa + s * nk * sx, npw, sx, c64{0.0, 0.0}, dpa + s * nk * sp, nproj, sp, nk);
-      reduce_rows(dev_, nproj, nvec, [=] __device__(i64 q, i64 w) {
-        const c64 a = dpa[w * nproj + q], b = dp[w * nproj + q];
-        return weight[w] * (a.re * b.re + a.im * b.im);
-      }, d_g);
-      dev_.download(col.data(), d_g, nproj * sizeof(double));
-      for (int q = 0; q < nproj; ++q) gh[3 * q + c] = col[q];
-    }
+    // dpt[ks] (nband x nproj, column-major): element (b, q) = w f conj((D P)[ks, b][q])
+    parallel_for(dev_, nvec * nproj, [=] __device__(i64 i) {
+      const i64 ks = i / sp;
+      const int q = static_cast<int>((i % sp) / nband), bnd = static_cast<int>((i % sp) % nband);
+      const i64 w = ks * nband + bnd;
+      const c64 v = dp[w * nproj + q];
+      dpt[i] = c64{weight[w] * v.re, -weight[w] * v.im};
+    });
+    // Y[ks] (npw x nproj) = psi[ks] dpt[ks]
+    for (int s = 0; s < nspin; ++s)
+      wave_gemm(dev_, real, 'N', 'N', npw, nproj, nband, c64{1.0, 0.0}, psi + s * nk * sx, npw, sx,
+                dpt + s * nk * sp, nband, sp, c64{0.0, 0.0}, y + s * nk * st, npw, st, nk);
+    const c64* table = nl.d_table();
+    const double* kpg = wb.d_kpg();
+    reduce_rows_k<3>(dev_, nproj, static_cast<i64>(nks) * npw, [=] __device__(i64 q, i64 col, double* acc) {
+      const i64 ks = col / npw;
+      const int g = static_cast<int>(col % npw);
+      const int ik = static_cast<int>(ks % nk);
+      const c64 bq = table[(static_cast<i64>(ik) * nproj + q) * npw + g];
+      const c64 yv = y[(ks * nproj + q) * npw + g];
+      // Re[ B (-i (k+G)) conj(Y) ] = (k+G) Im[B conj(Y)]
+      const double zi = bq.im * yv.re - bq.re * yv.im;
+      const i64 kg = (static_cast<i64>(ik) * npw + g) * 3;
+      acc[0] += kpg[kg] * zi;
+      acc[1] += kpg[kg + 1] * zi;
+      acc[2] += kpg[kg + 2] * zi;
+    }, d_g);
+    std::vector<double> gh(static_cast<std::size_t>(nproj) * 3, 0.0);
+    dev_.download(gh.data(), d_g, gh.size() * sizeof(double));
     for (int q = 0; q < nproj; ++q)
       for (int c = 0; c < 3; ++c) (*targets[iset])[nl.proj_atom()[q]][c] -= 2.0 * gh[3 * q + c];
   }

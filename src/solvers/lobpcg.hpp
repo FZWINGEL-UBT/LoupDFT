@@ -75,6 +75,9 @@ class Lobpcg : public EigensolverT<R> {
   // Take over vectors held in the other precision (src lives in one of the shared blocks or elsewhere).
   template <class S>
   void adopt(const Cplx<S>* src);
+  // Single-precision solver with real wavefunctions: solve the Rayleigh-Ritz problems in single precision
+  // (default) or in double precision.
+  void set_fp32_ritz(bool on) { fp32_ritz_ = on; }
 
  private:
   Device& dev_;
@@ -86,6 +89,7 @@ class Lobpcg : public EigensolverT<R> {
   C *sx_ = nullptr, *sw_ = nullptr, *sp_ = nullptr, *t5_ = nullptr, *t6_ = nullptr;
   double* d_eps_;
   std::vector<double> eps_;
+  bool fp32_ritz_ = true;
 };
 
 }  // namespace ldft

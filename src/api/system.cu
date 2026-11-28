@@ -19,7 +19,7 @@ bool build_time_key(const std::string& key) {
   static const char* const names[] = {"ecut", "ecut_rho", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin",
                                       "chefsi_degree", "symmetry_all_translations", "gemm_emulation",
                                       "gemm_mantissa_bits", "xc", "eigensolver", "precision",
-                                      "tau_gradient_form", "real_gamma"};
+                                      "tau_gradient_form", "real_gamma", "fp32_ritz"};
   for (const char* n : names)
     if (key == n) return true;
   return key.rfind("hubbard_u:", 0) == 0 || key.rfind("hubbard_shell:", 0) == 0;
@@ -81,6 +81,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "chefsi_degree") params.chefsi_degree = v;
   else if (key == "tau_gradient_form") params.tau_gradient_form = v;
   else if (key == "real_gamma") params.real_gamma = v;
+  else if (key == "fp32_ritz") params.fp32_ritz = v;
   else if (key == "symmetry_all_translations") symmetry_all_translations = v != 0;
   else if (key == "gemm_emulation") params.gemm_emulation = v;
   else if (key == "gemm_mantissa_bits") params.gemm_mantissa_bits = v;
@@ -339,6 +340,7 @@ void System::commit() {
   else if (params.eigensolver == "davidson") davidson = std::make_unique<Davidson>(*dev, *ham, nbands);
   else if (params.eigensolver == "chefsi") davidson = std::make_unique<Chefsi>(*dev, *ham, nbands, params.chefsi_degree);
   else LDFT_FAIL("unknown eigensolver '" << params.eigensolver << "'");
+  if (solver32) solver32->set_fp32_ritz(params.fp32_ritz != 0);
   symmetrizer = std::make_unique<DensitySymmetrizer>(*dev, *basis, symmetry);
   scf_driver = std::make_unique<ScfDriver>(*dev, *grid, *ions, *potential, *ham_scf,
                                            gamma_real ? *density_g : *density, *davidson, *atoms, *tables,
@@ -408,9 +410,17 @@ void System::derivatives(bool want_forces, bool want_stress) {
     dev->sync();
     return;
   }
+  if (gamma_real && want_forces) {
+    // forces come directly from the half sphere (every term but the projectors' is a sum over the density)
+    Forces f(*dev, *grid, *ions, *potential, *ham_g, *atoms, *tables);
+    last_forces = f.compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau());
+    dev->sync();
+    want_forces = false;
+  }
   if (gamma_real) {
-    // real wavefunctions: expanded to the full sphere, with full-sphere projectors built for this call
-    // (the persistent ones if an operator test made them)
+    if (!want_stress) return;
+    // the stress of real wavefunctions: expanded to the full sphere, with full-sphere projectors built for
+    // this call (the persistent ones if an operator test made them)
     ArenaScope scope(dev->arena());
     std::unique_ptr<NonlocalProjectors> nl_tmp;
     std::unique_ptr<Hamiltonian> ham_tmp;

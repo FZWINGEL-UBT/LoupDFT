@@ -226,6 +226,14 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
 
   // Hermitian eigenproblem of small matrices a[nks][m][m] in the working precision, solved in double
   auto small_eig = [&](C* a, int m, double* w) {
+    // Real wavefunctions in the single-precision solver: the real symmetric problem in single precision
+    // (third external review: 6% of a Si64 SCF, with the same step counts). Small problems stay in double.
+    if constexpr (std::is_same_v<R, float>) {
+      if (real && m > 32 && fp32_ritz_) {
+        syev_single_batched(dev_, a, m, w, nks);
+        return;
+      }
+    }
     ArenaScope inner(dev_.arena());
     const i64 n = static_cast<i64>(nks) * m * m;
     c64* a64 = promoted(dev_, a, n);

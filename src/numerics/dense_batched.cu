@@ -106,6 +106,50 @@ void syev_real_chunk(Device& dev, c64* a, int n, double* w, int batch) {
 
 void heev_complex_chunk(Device& dev, c64* a, int n, double* w, int batch);
 
+namespace {
+
+void syev_single_chunk(Device& dev, c32* a, int n, double* w, int batch) {
+  ArenaScope scope(dev.arena());
+  const i64 nn = static_cast<i64>(n) * n;
+  float* r = dev.arena().alloc<float>(static_cast<i64>(batch) * nn);
+  float* wf = dev.arena().alloc<float>(static_cast<i64>(batch) * n);
+  parallel_for(dev, static_cast<i64>(batch) * nn, [=] __device__(i64 i) { r[i] = a[i].re; });
+  cusolverDnParams_t params = nullptr;
+  LDFT_LIB("cuSOLVER", cusolverDnCreateParams(&params));
+  std::size_t wdev = 0, whost = 0;
+  int status = cusolverDnXsyevBatched_bufferSize(dev.solver(), params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
+                                                 n, CUDA_R_32F, r, n, CUDA_R_32F, wf, CUDA_R_32F, &wdev, &whost, batch);
+  if (status != 0) {
+    cusolverDnDestroyParams(params);
+    LDFT_FAIL("cuSOLVER status " << status << " in cusolverDnXsyevBatched_bufferSize (single)");
+  }
+  void* bdev = dev.arena().alloc_bytes(wdev > 0 ? wdev : 256);
+  std::vector<char> bhost(whost);
+  int* info = dev.arena().alloc<int>(batch);
+  status = cusolverDnXsyevBatched(dev.solver(), params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER, n, CUDA_R_32F,
+                                  r, n, CUDA_R_32F, wf, CUDA_R_32F, bdev, wdev, whost ? bhost.data() : nullptr, whost,
+                                  info, batch);
+  cusolverDnDestroyParams(params);
+  LDFT_REQUIRE(status == 0, "cuSOLVER status " << status << " in cusolverDnXsyevBatched (single)");
+  std::vector<int> h(batch);
+  dev.download(h.data(), info, batch * sizeof(int));
+  for (int b = 0; b < batch; ++b)
+    LDFT_REQUIRE(h[b] == 0, "dense eigensolver failed for matrix " << b << " of the batch (info " << h[b] << ")");
+  parallel_for(dev, static_cast<i64>(batch) * nn, [=] __device__(i64 i) { a[i] = c32{r[i], 0.0f}; });
+  parallel_for(dev, static_cast<i64>(batch) * n, [=] __device__(i64 i) { w[i] = static_cast<double>(wf[i]); });
+  dev.sync();  // r and wf are scratch
+}
+
+}  // namespace
+
+void syev_single_batched(Device& dev, c32* a, int n, double* w, int batch) {
+  if (batch == 0 || n == 0) return;
+  ScopedTimer timer(dev, "dense eigensolver (single)");
+  const i64 nn = static_cast<i64>(n) * n;
+  for (int b0 = 0; b0 < batch; b0 += kHeevChunk)
+    syev_single_chunk(dev, a + b0 * nn, n, w + static_cast<i64>(b0) * n, std::min(kHeevChunk, batch - b0));
+}
+
 std::size_t heev_workspace_bound(int n, int batch) {
   const std::size_t per = (3u << 19) + static_cast<std::size_t>(700) * n * n;  // 1.5 MiB + 700 B per element
   return static_cast<std::size_t>(std::min(batch, kHeevChunk)) * per;

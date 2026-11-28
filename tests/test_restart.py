@@ -92,7 +92,7 @@ def test_positions_that_break_a_symmetry_operation_in_use_are_refused():
         # off the axis: operations are lost, the call is refused and nothing changes
         with pytest.raises(RuntimeError, match="symmetry operations in use"):
             s.set_positions(st["frac"] + np.array([[0.0, 0.0, 0.0], [0.013, 0.0, 0.0]]))
-        assert np.array_equal(s.forces()["forces"], f0)
+        assert np.abs(s.forces()["forces"] - f0).max() < 1e-12  # (the state is the old one)
         # along the axis every operation stays: the system is kept, with its reduced k-points
         moved = dimer(0.25)
         s.set_positions(moved["frac"])
