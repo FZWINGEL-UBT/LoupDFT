@@ -416,38 +416,19 @@ void System::derivatives(bool want_forces, bool want_stress) {
     dev->sync();
     return;
   }
-  if (gamma_real && want_forces) {
-    // forces come directly from the half sphere (every term but the projectors' is a sum over the density)
-    Forces f(*dev, *grid, *ions, *potential, *ham_g, *atoms, *tables);
-    last_forces = f.compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau());
-    dev->sync();
-    want_forces = false;
-  }
   if (gamma_real) {
-    if (!want_stress) return;
-    // the stress of real wavefunctions: expanded to the full sphere, with full-sphere projectors built for
-    // this call (the persistent ones if an operator test made them)
-    ArenaScope scope(dev->arena());
-    std::unique_ptr<NonlocalProjectors> nl_tmp;
-    std::unique_ptr<Hamiltonian> ham_tmp;
-    Hamiltonian* hd = ham.get();
-    if (!hd) {
-      nl_tmp = std::make_unique<NonlocalProjectors>(*dev, *basis, *tables, species, *atoms, false);
-      ham_tmp = std::make_unique<Hamiltonian>(*dev, *wfft, *nl_tmp, params.nspin);
-      hd = ham_tmp.get();
-    }
-    hd->set_potential(ham_g->veff(), ham_g->vtau());
-    const c64* psi = expand_gamma(davidson->psi(), nbands);
+    // real wavefunctions: forces and stress come directly from the half sphere (their sums over it with the
+    // scaled coefficients are the full-sphere sums; a single complete k-point needs no symmetry operations)
     if (want_forces) {
-      Forces f(*dev, *grid, *ions, *potential, *hd, *atoms, *tables);
-      last_forces = f.compute(psi, scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau());
+      Forces f(*dev, *grid, *ions, *potential, *ham_g, *atoms, *tables);
+      last_forces = f.compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau());
     }
     if (want_stress) {
-      Stress s(*dev, *grid, *ions, *potential, *hd, *atoms, *tables);
-      last_stress = s.compute(psi, scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau());
+      Stress s(*dev, *grid, *ions, *potential, *ham_g, *atoms, *tables);
+      last_stress = s.compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau());
     }
     dev->sync();
-    return;  // (a single complete k-point: no symmetry operations are in use)
+    return;
   }
   // sums over the irreducible k-points are completed by the crystal's operations
   if (want_forces) {

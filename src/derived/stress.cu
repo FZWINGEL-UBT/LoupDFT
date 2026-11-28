@@ -31,7 +31,11 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
   const PwBasis& basis = grid_.basis();
   const i64 n = grid_.nfft();
   const int ng = grid_.ng(), nspin = potential_.nspin(), natoms = atoms_.natoms();
-  const int nk = basis.nk(), npw = basis.npw_pad(), nks = ham_.nks();
+  // the wavefunctions' own basis: the half sphere for real wavefunctions, whose scaled coefficients give
+  // the full-sphere sums of the kinetic and projector terms directly
+  const PwBasis& wb = ham_.basis();
+  const bool real = wb.gamma_half();
+  const int nk = wb.nk(), npw = wb.npw_pad(), nks = ham_.nks();
   const i64 nvec = static_cast<i64>(nks) * nband;
   const double vol = basis.lattice().volume();
   StressTerms out;
@@ -45,7 +49,7 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
 
   // ---- kinetic ----
   {
-    const double* kpg = basis.d_kpg();
+    const double* kpg = wb.d_kpg();
     const auto s = reduce_sum<6>(dev_, nvec * npw, [=] __device__(i64 i, double* acc) {
       const int g = static_cast<int>(i % npw);
       const i64 w = i / npw;
@@ -179,22 +183,34 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
     const int nproj = nl.nproj();
     ArenaScope set_scope(dev_.arena());
     const i64 sx = static_cast<i64>(nband) * npw, sp = static_cast<i64>(nband) * nproj;
+    const i64 st = static_cast<i64>(nproj) * npw;
     c64* p = ar.alloc<c64>(nvec * nproj);
     c64* dp = ar.alloc<c64>(nvec * nproj);
-    c64* dps = ar.alloc<c64>(nvec * nproj);
-    c64* dtab = ar.alloc<c64>(static_cast<i64>(nk) * nproj * npw);
+    c64* dpt = ar.alloc<c64>(nvec * nproj);
+    c64* y = ar.alloc<c64>(static_cast<i64>(nks) * st);
+    c64* dtab = ar.alloc<c64>(static_cast<i64>(nk) * st);
     for (int s = 0; s < nspin; ++s)
-      gemm_batched(dev_, 'C', 'N', nproj, nband, npw, c64{1.0, 0.0}, nl.d_table(), npw, nl.table_stride(),
-                   psi + s * nk * sx, npw, sx, c64{0.0, 0.0}, p + s * nk * sp, nproj, sp, nk);
+      wave_gemm(dev_, real, 'C', 'N', nproj, nband, npw, c64{1.0, 0.0}, nl.d_table(), npw, nl.table_stride(),
+                psi + s * nk * sx, npw, sx, c64{0.0, 0.0}, p + s * nk * sp, nproj, sp, nk);
     nl.apply_d(p, dp, nvec, nband);
+    // Y = sum_n w f psi_n conj((D P)_n), as in the forces: 2 sum w f Re[conj(dP) (D P)] = 2 Re sum_G dB conj(Y)
+    parallel_for(dev_, nvec * nproj, [=] __device__(i64 i) {
+      const i64 ks = i / sp;
+      const int q = static_cast<int>((i % sp) / nband), bnd = static_cast<int>((i % sp) % nband);
+      const i64 w = ks * nband + bnd;
+      const c64 v = dp[w * nproj + q];
+      dpt[i] = c64{weight[w] * v.re, -weight[w] * v.im};
+    });
+    for (int s = 0; s < nspin; ++s)
+      wave_gemm(dev_, real, 'N', 'N', npw, nproj, nband, c64{1.0, 0.0}, psi + s * nk * sx, npw, sx,
+                dpt + s * nk * sp, nband, sp, c64{0.0, 0.0}, y + s * nk * st, npw, st, nk);
     double v6[6];
     for (int c = 0; c < 6; ++c) {
       nl.strain_table(atoms_, kA[c], kB[c], dtab);
-      for (int s = 0; s < nspin; ++s)
-        gemm_batched(dev_, 'C', 'N', nproj, nband, npw, c64{1.0, 0.0}, dtab, npw, nl.table_stride(),
-                     psi + s * nk * sx, npw, sx, c64{0.0, 0.0}, dps + s * nk * sp, nproj, sp, nk);
-      const auto s2 = reduce_sum<1>(dev_, nvec * nproj, [=] __device__(i64 i, double* acc) {
-        acc[0] += weight[i / nproj] * (dps[i].re * dp[i].re + dps[i].im * dp[i].im);
+      const auto s2 = reduce_sum<1>(dev_, static_cast<i64>(nks) * st, [=] __device__(i64 i, double* acc) {
+        const i64 ks = i / st;
+        const c64 d = dtab[(ks % nk) * st + i % st], yv = y[i];
+        acc[0] += d.re * yv.re + d.im * yv.im;
       });
       v6[c] = 2.0 * s2[0];
     }

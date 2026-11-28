@@ -185,6 +185,7 @@ void NonlocalProjectors::strain_table(const AtomList& atoms, int ea, int eb, c64
   const i32* p_l = d_proj_l_;
   const i32* p_lm = d_proj_lm_;
   const double pref = 4.0 * 3.14159265358979323846 / std::sqrt(basis_.lattice().volume());
+  const bool half = basis_.gamma_half();  // the scaling of the half sphere, as in update()
   parallel_for(dev_, static_cast<i64>(nk) * nproj * npw, [=] __device__(i64 i) {
     const int g = static_cast<int>(i % npw);
     const int p = static_cast<int>((i / npw) % nproj);
@@ -227,7 +228,7 @@ void NonlocalProjectors::strain_table(const AtomList& atoms, int ea, int eb, c64
       case 2: v = c64{-cs, -sn}; break;
       default: v = c64{-sn, cs}; break;
     }
-    out[i] = v * (pref * val);
+    out[i] = v * (pref * val * (half && g > 0 ? 1.4142135623730951 : 1.0));
   });
 }
 

@@ -246,39 +246,82 @@ void Hamiltonian::tau_strain(const c64* x, const double* weight, int nband, doub
   for (int s = 0; s < nspin_; ++s) {
     double* rho_s = rho_w + s * n;
     const double* vtau_s = vtau + s * n;
-    // chunks stay within one spin channel
-    for (i64 w0 = s * per_spin; w0 < (s + 1) * per_spin; w0 += batch) {
-      const int nb = static_cast<int>(std::min<i64>(batch, (s + 1) * per_spin - w0));
-      wfft_.to_real(x, w0, nb, nband);
-      parallel_for(dev_, n, [=] __device__(i64 r) {
-        double acc = 0.0;
-        for (int j = 0; j < nb; ++j) {
-          const double re = box[j * n + r].re, im = box[j * n + r].im;
-          acc += weight[w0 + j] * (re * re + im * im);
-        }
-        rho_s[r] += acc;
-      });
-      parallel_for(dev_, static_cast<i64>(nb) * n, [=] __device__(i64 i) { box[i] = box[i] * (vtau_s[i % n] * inv_n); });
-      wfft_.to_recip<double>(nb);
-      // sum_G q_a q_b Re[conj(c_G) (v_tau psi)(G)]
-      const auto t = reduce_sum<6>(dev_, static_cast<i64>(nb) * npw, [=] __device__(i64 i, double* acc) {
-        const int g = static_cast<int>(i % npw);
-        const i64 j = i / npw, w = w0 + j;
-        const int ik = static_cast<int>((w / nband) % nk);
-        const i64 kg = static_cast<i64>(ik) * npw + g;
-        const i32 idx = fidx[kg];
-        if (idx < 0) return;
-        const c64 u = box[j * n + idx], c = x[w * npw + g];
-        const double re = weight[w] * (c.re * u.re + c.im * u.im);
-        const double qx = kpg[3 * kg], qy = kpg[3 * kg + 1], qz = kpg[3 * kg + 2];
-        acc[0] += re * qx * qx;
-        acc[1] += re * qy * qy;
-        acc[2] += re * qz * qz;
-        acc[3] += re * qy * qz;
-        acc[4] += re * qx * qz;
-        acc[5] += re * qx * qy;
-      });
-      for (int c = 0; c < 6; ++c) out6[c] += t[c];
+    if (basis_.gamma_half()) {
+      // real wavefunctions, two to a transform: box = psi_a + i psi_b
+      const i32* cidx = basis_.d_fft_index_conj();
+      for (i64 w0 = s * per_spin; w0 < (s + 1) * per_spin; w0 += 2 * batch) {
+        const int nb = static_cast<int>(std::min<i64>(2 * batch, (s + 1) * per_spin - w0));
+        const int nbox = (nb + 1) / 2;
+        wfft_.to_real_gamma(x, w0, nb, nband, false);
+        const BoxLayout lay = wfft_.layout(nbox);
+        parallel_for(dev_, n, [=] __device__(i64 r) {
+          double acc = 0.0;
+          for (int pb = 0; pb < nbox; ++pb) {
+            const c64 v = box[lay.at(pb, r)];
+            acc += weight[w0 + 2 * pb] * v.re * v.re;
+            if (2 * pb + 1 < nb) acc += weight[w0 + 2 * pb + 1] * v.im * v.im;
+          }
+          rho_s[r] += acc;
+        });
+        parallel_for(dev_, static_cast<i64>(nbox) * n, [=] __device__(i64 i) {
+          const i64 r = i % n, e = lay.at(i / n, r);
+          box[e] = box[e] * (vtau_s[r] * inv_n);
+        });
+        wfft_.to_recip_gamma<double>(nbox);
+        // sum over the half sphere of q_a q_b Re[conj(s) (v_tau psi)_s]: the full-sphere sum
+        const auto t = reduce_sum<6>(dev_, static_cast<i64>(nb) * npw, [=] __device__(i64 i, double* acc) {
+          const int g = static_cast<int>(i % npw);
+          const i64 j = i / npw, w = w0 + j;
+          const i32 idx = fidx[g];
+          if (idx < 0) return;
+          const c64 u = gamma_gather(box, lay.at(j / 2, idx), lay.at(j / 2, cidx[g]), (j & 1) != 0, g == 0);
+          const c64 c = x[w * npw + g];
+          const double re = weight[w] * (c.re * u.re + c.im * u.im);
+          const double qx = kpg[3 * g], qy = kpg[3 * g + 1], qz = kpg[3 * g + 2];
+          acc[0] += re * qx * qx;
+          acc[1] += re * qy * qy;
+          acc[2] += re * qz * qz;
+          acc[3] += re * qy * qz;
+          acc[4] += re * qx * qz;
+          acc[5] += re * qx * qy;
+        });
+        for (int c = 0; c < 6; ++c) out6[c] += t[c];
+      }
+    } else {
+      // chunks stay within one spin channel
+      for (i64 w0 = s * per_spin; w0 < (s + 1) * per_spin; w0 += batch) {
+        const int nb = static_cast<int>(std::min<i64>(batch, (s + 1) * per_spin - w0));
+        wfft_.to_real(x, w0, nb, nband);
+        parallel_for(dev_, n, [=] __device__(i64 r) {
+          double acc = 0.0;
+          for (int j = 0; j < nb; ++j) {
+            const double re = box[j * n + r].re, im = box[j * n + r].im;
+            acc += weight[w0 + j] * (re * re + im * im);
+          }
+          rho_s[r] += acc;
+        });
+        parallel_for(dev_, static_cast<i64>(nb) * n, [=] __device__(i64 i) { box[i] = box[i] * (vtau_s[i % n] * inv_n); });
+        wfft_.to_recip<double>(nb);
+        // sum_G q_a q_b Re[conj(c_G) (v_tau psi)(G)]
+        const auto t = reduce_sum<6>(dev_, static_cast<i64>(nb) * npw, [=] __device__(i64 i, double* acc) {
+          const int g = static_cast<int>(i % npw);
+          const i64 j = i / npw, w = w0 + j;
+          const int ik = static_cast<int>((w / nband) % nk);
+          const i64 kg = static_cast<i64>(ik) * npw + g;
+          const i32 idx = fidx[kg];
+          if (idx < 0) return;
+          const c64 u = box[j * n + idx], c = x[w * npw + g];
+          const double re = weight[w] * (c.re * u.re + c.im * u.im);
+          const double qx = kpg[3 * kg], qy = kpg[3 * kg + 1], qz = kpg[3 * kg + 2];
+          acc[0] += re * qx * qx;
+          acc[1] += re * qy * qy;
+          acc[2] += re * qz * qz;
+          acc[3] += re * qy * qz;
+          acc[4] += re * qx * qz;
+          acc[5] += re * qx * qy;
+        });
+        for (int c = 0; c < 6; ++c) out6[c] += t[c];
+      }
     }
     // (1/2) int rho_w d_a d_b v_tau = -(1/2) sum_G G_a G_b Re[v_tau(G) conj(rho_w(G))]; the density of
     // wavefunction products lies in the density sphere, so the sum over it is complete
