@@ -9,8 +9,11 @@
 namespace ldft {
 
 NonlocalProjectors::NonlocalProjectors(Device& dev, const PwBasis& basis, const SpeciesTables& tables,
-                                       const std::vector<Species>& species, const AtomList& atoms, bool with_single)
-    : dev_(dev), basis_(basis), views_(tables.d_betas()), npw_pad_(basis.npw_pad()), natoms_(atoms.natoms()) {
+                                       const std::vector<Species>& species, const AtomList& atoms, bool with_single,
+                                       int nspin_d)
+    : dev_(dev), basis_(basis), views_(tables.d_betas()), npw_pad_(basis.npw_pad()), natoms_(atoms.natoms()),
+      nspin_d_(nspin_d) {
+  LDFT_REQUIRE(nspin_d == 1 || nspin_d == 2, "one or two spin blocks of coupling matrices");
   std::vector<std::vector<ProjectorChannel>> channels(species.size());
   int nmax = 0;
   for (std::size_t s = 0; s < species.size(); ++s) {
@@ -32,7 +35,19 @@ NonlocalProjectors::NonlocalProjectors(Device& dev, const PwBasis& basis, const 
               dmat[(static_cast<std::size_t>(a) * nmax + i) * nmax + j] = sp.dij[b * sp.nbeta() + b2];
       }
   }
+  if (nspin_d == 2) dmat.insert(dmat.end(), dmat.begin(), dmat.begin() + dmat.size());  // the same for both spins
   init(channels, atoms, &dmat, with_single);
+}
+
+void NonlocalProjectors::set_qmat(const std::vector<double>& qmat) {
+  if (nproj_ == 0) return;
+  const std::size_t qsize = static_cast<std::size_t>(natoms_) * nmax_ * nmax_;
+  LDFT_REQUIRE(qmat.size() == qsize, "overlap matrices have the wrong size");
+  bool any = false;
+  for (double v : qmat) any = any || v != 0.0;
+  if (!any) return;
+  if (!d_qmat_) d_qmat_ = dev_.arena().alloc<double>(qsize);
+  dev_.upload(d_qmat_, qmat.data(), qsize * sizeof(double));
 }
 
 NonlocalProjectors::NonlocalProjectors(Device& dev, const PwBasis& basis, const BetaView* views,
@@ -238,6 +253,30 @@ void NonlocalProjectors::apply_d(const Cplx<R>* p, Cplx<R>* dp, i64 nvec, int nb
   });
 }
 
+template <class R>
+void NonlocalProjectors::apply_q(const Cplx<R>* p, Cplx<R>* qp, i64 nvec, int nband) const {
+  (void)nband;
+  if (nproj_ == 0 || !d_qmat_) return;
+  const int nproj = nproj_, nmax = nmax_;
+  const i32* p_atom = d_proj_atom_;
+  const i32* p_local = d_proj_local_;
+  const i32* a_off = d_atom_off_;
+  const i32* a_n = d_atom_n_;
+  const double* qmat = d_qmat_;
+  parallel_for(dev_, nvec * nproj, [=] __device__(i64 i) {
+    const int q = static_cast<int>(i % nproj);
+    const i64 w = i / nproj;
+    const int a = p_atom[q];
+    const double* row = qmat + (static_cast<i64>(a) * nmax + p_local[q]) * nmax;
+    const Cplx<R>* pv = p + w * nproj + a_off[a];
+    Cplx<R> s{0, 0};
+    for (int j = 0; j < a_n[a]; ++j) s += pv[j] * static_cast<R>(row[j]);
+    qp[i] = s;
+  });
+}
+
+template void NonlocalProjectors::apply_q<double>(const c64*, c64*, i64, int) const;
+template void NonlocalProjectors::apply_q<float>(const c32*, c32*, i64, int) const;
 template void NonlocalProjectors::apply_d<double>(const c64*, c64*, i64, int) const;
 template void NonlocalProjectors::apply_d<float>(const c32*, c32*, i64, int) const;
 

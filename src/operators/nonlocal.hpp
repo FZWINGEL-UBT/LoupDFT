@@ -31,7 +31,8 @@ class NonlocalProjectors {
   // The pseudopotential's projectors with their coupling matrices.
   // with_single: also keep the table rounded to single precision (for single-precision wavefunctions)
   NonlocalProjectors(Device& dev, const PwBasis& basis, const SpeciesTables& tables,
-                     const std::vector<Species>& species, const AtomList& atoms, bool with_single = false);
+                     const std::vector<Species>& species, const AtomList& atoms, bool with_single = false,
+                     int nspin_d = 1);
   // A projector set over any radial functions: channels[s] lists those of species s as entries of `views`
   // (device array). The coupling matrices start at zero, one block per spin (nspin_d) and atom; see
   // set_dmat. Used for the Hubbard shells of DFT+U.
@@ -44,7 +45,13 @@ class NonlocalProjectors {
 
   int nproj() const { return nproj_; }
   int nmax() const { return nmax_; }          // largest number of projectors on one atom
-  bool has_overlap() const { return false; }  // norm-conserving: S = 1
+  // Ultrasoft data sets: S = 1 + B q B^H with the matrices q[natoms][nmax][nmax] (set_qmat; all zero or
+  // never set: S = 1).
+  bool has_overlap() const { return d_qmat_ != nullptr; }
+  void set_qmat(const std::vector<double>& qmat);
+  // qp[w][p] = sum_j q^a_ij p[w][off_a + j]
+  template <class R>
+  void apply_q(const Cplx<R>* p, Cplx<R>* qp, i64 nvec, int nband) const;
   const c64* d_table() const { return d_table_; }  // [nk][nproj][npw_pad]
   // the table in precision R (the single-precision copy exists only if asked for at construction)
   template <class R>
@@ -90,6 +97,7 @@ class NonlocalProjectors {
   i32* d_atom_off_ = nullptr;
   i32* d_atom_n_ = nullptr;
   double* d_dmat_ = nullptr;  // [nspin_d][natoms][nmax][nmax]
+  double* d_qmat_ = nullptr;  // [natoms][nmax][nmax], null without an overlap
   c64* d_table_ = nullptr;
   c32* d_table32_ = nullptr;
 };

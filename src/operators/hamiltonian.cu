@@ -380,12 +380,39 @@ void Hamiltonian::add_projectors(const NonlocalProjectors& nl_, const Cplx<R>* x
 }
 
 template <class R>
+void Hamiltonian::apply_s(const Cplx<R>* x, Cplx<R>* sx, int nband) {
+  const int nk = basis_.nk(), npw = basis_.npw_pad();
+  const i64 nvec = static_cast<i64>(nks()) * nband;
+  dev_.copy(sx, x, static_cast<std::size_t>(nvec) * npw * sizeof(Cplx<R>));
+  const int nproj = nl_.nproj();
+  if (!nl_.has_overlap() || nproj == 0) return;
+  ScopedTimer timer(dev_, std::is_same_v<R, double> ? "S (GEMM)" : "S (GEMM, single)");
+  ArenaScope scope(dev_.arena());
+  Cplx<R>* p = dev_.arena().alloc<Cplx<R>>(nvec * nproj);
+  Cplx<R>* qp = dev_.arena().alloc<Cplx<R>>(nvec * nproj);
+  const Cplx<R>* table = nl_.table<R>();
+  LDFT_REQUIRE(table != nullptr, "projectors were not built in this precision");
+  const i64 sx_ = static_cast<i64>(nband) * npw, sp = static_cast<i64>(nband) * nproj;
+  const bool real = basis_.gamma_half();
+  for (int s = 0; s < nspin_; ++s)
+    wave_gemm(dev_, real, 'C', 'N', nproj, nband, npw, Cplx<R>{1, 0}, table, npw, nl_.table_stride(),
+              x + s * nk * sx_, npw, sx_, Cplx<R>{0, 0}, p + s * nk * sp, nproj, sp, nk);
+  nl_.apply_q(p, qp, nvec, nband);
+  for (int s = 0; s < nspin_; ++s)
+    wave_gemm(dev_, real, 'N', 'N', npw, nband, nproj, Cplx<R>{1, 0}, table, npw, nl_.table_stride(),
+              qp + s * nk * sp, nproj, sp, Cplx<R>{1, 0}, sx + s * nk * sx_, npw, sx_, nk);
+  dev_.sync();  // p and qp are scratch
+}
+
+template <class R>
 void Hamiltonian::apply(const Cplx<R>* x, Cplx<R>* hx, int nband) {
   apply_local(x, hx, nband);
   add_nonlocal(x, hx, nband);
   napply_ += static_cast<i64>(nks()) * nband;
 }
 
+template void Hamiltonian::apply_s<double>(const c64*, c64*, int);
+template void Hamiltonian::apply_s<float>(const c32*, c32*, int);
 template void Hamiltonian::apply<double>(const c64*, c64*, int);
 template void Hamiltonian::apply<float>(const c32*, c32*, int);
 template void Hamiltonian::apply_local<double>(const c64*, c64*, int);

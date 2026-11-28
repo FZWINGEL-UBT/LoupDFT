@@ -110,9 +110,9 @@ Species Species::from_upf(const std::string& path) {
   sp.element = attr(head.attrs, "element");
   sp.functional = attr(head.attrs, "functional");
   sp.pseudo_type = attr(head.attrs, "pseudo_type");
-  LDFT_REQUIRE(!truthy(attr(head.attrs, "is_ultrasoft")) && !truthy(attr(head.attrs, "is_paw")) &&
-                   sp.pseudo_type != "US" && sp.pseudo_type != "USPP" && sp.pseudo_type != "PAW",
-               "ultrasoft and PAW data sets are not supported yet: " << path);
+  LDFT_REQUIRE(!truthy(attr(head.attrs, "is_paw")) && sp.pseudo_type != "PAW",
+               "PAW data sets are not supported yet: " << path);
+  sp.ultrasoft = truthy(attr(head.attrs, "is_ultrasoft")) || sp.pseudo_type == "US" || sp.pseudo_type == "USPP";
   LDFT_REQUIRE(!truthy(attr(head.attrs, "has_so")), "fully relativistic pseudopotentials are not supported: " << path);
   sp.zval = std::atof(attr(head.attrs, "z_valence").c_str());
   sp.nlcc = truthy(attr(head.attrs, "core_correction"));
@@ -154,6 +154,33 @@ Species Species::from_upf(const std::string& path) {
   if (nbeta > 0) {
     sp.dij = field("PP_DIJ", nbeta * nbeta);
     for (double& v : sp.dij) v *= kRydbergToHartree;
+  }
+  if (sp.ultrasoft) {
+    const Elem aug = find_elem(text, "PP_AUGMENTATION");
+    LDFT_REQUIRE(aug.found, "UPF: ultrasoft data set without PP_AUGMENTATION: " << path);
+    const bool with_l = truthy(attr(aug.attrs, "q_with_l"));
+    const int nqf = std::atoi(attr(aug.attrs, "nqf").c_str());
+    LDFT_REQUIRE(with_l || nqf == 0, "ultrasoft data sets with pseudised inner augmentation functions "
+                                     "(nqf > 0, PP_QFCOEF) are not supported: " << path);
+    sp.qqq = field("PP_Q", nbeta * nbeta);
+    for (int ib = 0; ib < nbeta; ++ib)
+      for (int jb = ib; jb < nbeta; ++jb) {
+        const int li = sp.betas[ib].l, lj = sp.betas[jb].l;
+        for (int L = std::abs(li - lj); L <= li + lj; L += 2) {
+          const std::string tag = (with_l ? "PP_QIJL." : "PP_QIJ.") + std::to_string(ib + 1) + "." +
+                                  std::to_string(jb + 1) + (with_l ? "." + std::to_string(L) : "");
+          const Elem e = find_elem(text, tag);
+          if (!e.found) continue;  // a pair without augmentation charge
+          AugmentationFunction q;
+          q.ib = ib;
+          q.jb = jb;
+          q.L = L;
+          q.q = reals(e.body);
+          LDFT_REQUIRE(static_cast<int>(q.q.size()) == mesh, "UPF: " << tag << " has the wrong length in " << path);
+          sp.qfunc.push_back(std::move(q));
+        }
+      }
+    LDFT_REQUIRE(sp.lmax <= 3, "UPF: projectors up to l = 3 are supported: " << path);
   }
   for (int iw = 1; iw <= nwfc; ++iw) {
     const std::string tag = "PP_CHI." + std::to_string(iw);

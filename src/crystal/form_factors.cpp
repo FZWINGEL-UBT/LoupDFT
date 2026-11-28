@@ -50,6 +50,15 @@ double FormFactors::wfc_at(const Species& sp, int iw, double q) {
   return simpson(n, aux.data(), sp.rab.data());
 }
 
+double FormFactors::qaug_at(const Species& sp, int iq, double q) {
+  // the range of the projectors, as Quantum ESPRESSO integrates the augmentation functions
+  const int n = sp.kkbeta();
+  const AugmentationFunction& f = sp.qfunc[iq];
+  std::vector<double> aux(n);
+  for (int i = 0; i < n; ++i) aux[i] = f.q[i] * sph_bessel(f.L, q * sp.r[i]);
+  return simpson(n, aux.data(), sp.rab.data());
+}
+
 FormFactors::FormFactors(const Species& sp, double qmax_rho, double qmax_wfc, double dq) {
   LDFT_REQUIRE(dq > 0.0 && qmax_rho > 0.0 && qmax_wfc > 0.0, "bad form-factor table range");
   const int n_rho = static_cast<int>(std::ceil(qmax_rho / dq)) + 8;
@@ -79,6 +88,13 @@ FormFactors::FormFactors(const Species& sp, double qmax_rho, double qmax_wfc, do
 #pragma omp parallel for schedule(static)
     for (int i = 0; i < n_wfc; ++i) t[i] = beta_at(sp, ib, i * dq);
     beta[ib] = RadialTable(dq, std::move(t), sp.betas[ib].l % 2 == 0 ? +1 : -1);
+  }
+  qaug.resize(sp.qfunc.size());
+  for (int iq = 0; iq < static_cast<int>(sp.qfunc.size()); ++iq) {
+    std::vector<double> t(n_rho);
+#pragma omp parallel for schedule(static)
+    for (int i = 0; i < n_rho; ++i) t[i] = qaug_at(sp, iq, i * dq);
+    qaug[iq] = RadialTable(dq, std::move(t), sp.qfunc[iq].L % 2 == 0 ? +1 : -1);
   }
   wfc.resize(sp.wfcs.size());
   for (int iw = 0; iw < static_cast<int>(sp.wfcs.size()); ++iw) {

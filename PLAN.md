@@ -71,6 +71,8 @@ A file includes only its own layer and lower ones. One class per file.
 | G3 | unpolarised kernels (nspin = 1) | the general kernel at equal spin densities, 200k samples per functional: energy 1e-11 relative, derivatives 1e-9 energy-weighted; Libxc for r2SCAN; vacuum and switching points | passed (tests/test_xc_unpolarised.py) |
 | G4 | two-transform meta-GGA forms: operator (psi, T psi), tau (identity with the Laplacian of the density), tau stress | the gradient forms and the dense reference, 1e-11 to 1e-12; whole calculations with either form (bulk, Li slab, O2 triplet in a box): 5e-11 Ha, 1e-8 Ha/Bohr | passed (tests/test_mgga.py) |
 | G5/G6 | r2SCAN against an independent code | Quantum ESPRESSO 7.5 built with Libxc 5.2.3 by the second external review (displaced Si at two cutoffs, LiF without core correction, N2, triplet O2; commit `ece9d06`): energy 7.4e-9 Ha/atom, centred forces 1.7e-8 Ha/Bohr, stress 9e-10 Ha/Bohr^3 | passed; the records are in `tests/refs/r2scan_qe` and compared by tests/test_r2scan_qe.py (bounds 2e-8, 5e-8, 3e-9; 7 cases, mixed and double precision, with the bound on v_tau and real wavefunctions for the two molecules). The local QE has no Libxc: the records cannot be regenerated here (build and inputs: `D:/Margraf/LoupDFT-review-b4c1526/periodic`) |
+| G5 | ultrasoft data sets: energy | Quantum ESPRESSO 7.5 with the same file (`Au.pz-rrkjus_aewfc.UPF`), fcc Au, 2x2x2 k-points, ecut 12.5 Ha, ecut_rho 150 Ha, cold smearing: 7.7e-9 Ha (bound 1e-7), mixed and double precision; soft plus augmentation charge = 11 electrons to 1e-9 | passed (tests/test_ultrasoft.py); forces, stress, symmetry-reduced meshes, PAW open |
+| G5/G6 | a density cutoff of its own (ecut_rho > 4 ecut) | QE at the same ecutrho and FFT grid: Si at 10 ecut, LiF with core correction at 8 ecut: 2e-8 Ha/atom, forces and stress 1e-6 | passed (tests/test_dense_grid.py) |
 | - | warm restart after a move of the atoms | a new system at the same positions: energy 5e-9 Ha, forces 2e-6 Ha/Bohr, stress 5e-8 Ha/Bohr^3 (PBE, double precision, r2SCAN, DFT+U, spin-polarised Fe2, symmetry kept and broken, ASE path) | passed (tests/test_restart.py) |
 | - | real wavefunctions at Gamma | the complex path: operators 1e-12; whole calculations 2e-9 Ha, 2e-7 Ha/Bohr, 2e-8 Ha/Bohr^3 (PBE mixed and double, core correction, r2SCAN, metal, O2 triplet) | passed (tests/test_gamma_real.py) |
 | - | findings of the first external review | symmetry on anisotropic meshes equals no symmetry (2e-8 Ha, 1e-7, 1e-8); build-time keys refused; Fermi level under Methfessel-Paxton | passed (tests/test_review_findings.py) |
@@ -163,6 +165,11 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
 - 28 Nov 2026: warm restarts when only the atoms move (density extrapolated from the last three
   geometries), forces and stress on request, ASE calculator keeps its system (`1786f20`). 219 tests.
 - 28 Nov 2026: real wavefunctions at Gamma (`cec27c9`). 231 tests.
+- 28 Nov 2026: a density cutoff of its own (`baa0eeb`); ultrasoft data sets for energies: reader for
+  augmentation functions given on the mesh, their transforms Q_ij(G) with Gaunt coefficients, the overlap
+  S = 1 + B q B^H in the projectors and the Hamiltonian, LOBPCG for the generalised problem (S X, S W, S P
+  carried like H X, H W, H P), augmentation charge in the output density, D_ij screened by the input potential
+  in every SCF step. Right against QE at the first run of the test (7.7e-9 Ha on fcc Au).
 - 28 Nov 2026: second external review (of `b4c1526` / `ece9d06`): its H2 convergence failure traced to
   r2SCAN's v_tau below -1 in vacuum; lower bound on v_tau. Its energy-only output evaluation, its QE + Libxc
   references as tests of this repository and the core-correction question are the next items.
@@ -454,6 +461,12 @@ the estimate counts that workspace (tests/test_review_findings.py).
 ## 10. Next stage (written 28 Nov 2026, evening)
 
 ### Ultrasoft, then PAW
+
+State (28 Nov 2026, late): steps 1 to 5 below are built for energies and step 6's energy gate is passed.
+Not built for ultrasoft data sets: forces and stress (refused), symmetry-reduced k-points (refused: becsum
+is not symmetrised), the mixed-precision tail solver (the double-precision LOBPCG finishes), real
+wavefunctions at Gamma, meta-GGAs, DFT+U, pseudised inner augmentation functions (`nqf > 0`), and the
+screened D and augmentation density are plain loops over atoms, pairs and G (fine for small cells).
 
 Oracle: the local Quantum ESPRESSO. An ultrasoft file without PAW terms is on the PC
 (`Au.pz-rrkjus_aewfc.UPF`, LDA PZ, shipped with QE): fcc Au with smearing is the first target, because the

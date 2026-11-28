@@ -123,6 +123,8 @@ class System {
   std::unique_ptr<WaveFft> wfft;
   std::unique_ptr<NonlocalProjectors> nonlocal;
   std::unique_ptr<HubbardU> hubbard;
+  bool ultrasoft = false;                       // a species with augmentation charges
+  std::unique_ptr<Augmentation> augmentation;
   std::unique_ptr<Hamiltonian> ham;
   std::unique_ptr<DensityBuilder> density;
   // Real wavefunctions at Gamma (gamma_real): the solvers and the SCF work with these objects on the half

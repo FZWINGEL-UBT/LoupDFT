@@ -35,17 +35,22 @@ class SpeciesTables {
   // atomic wavefunctions of species s: [wfc_offset(s), wfc_offset(s + 1)) of d_wfcs()
   const BetaView* d_wfcs() const { return d_wfcs_; }
   int wfc_offset(int s) const { return wfc_off_[s]; }
+  // augmentation tables of species s: [qaug_offset(s), qaug_offset(s + 1)) of d_qaug(), in the order of
+  // Species::qfunc; the view's l is the L of the function
+  const BetaView* d_qaug() const { return d_qaug_; }
+  int qaug_offset(int s) const { return qaug_off_[s]; }
   bool nlcc(int s) const { return nlcc_[s]; }
   double zval(int s) const { return zval_[s]; }
 
  private:
   int nspecies_ = 0;
-  std::vector<int> beta_off_, wfc_off_;
+  std::vector<int> beta_off_, wfc_off_, qaug_off_;
   std::vector<bool> nlcc_;
   std::vector<double> zval_;
   SpeciesView* d_species_ = nullptr;
   BetaView* d_betas_ = nullptr;
   BetaView* d_wfcs_ = nullptr;
+  BetaView* d_qaug_ = nullptr;
 };
 
 }  // namespace ldft

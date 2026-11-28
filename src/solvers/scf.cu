@@ -12,7 +12,8 @@ namespace ldft {
 ScfDriver::ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePotential& potential, Hamiltonian& ham,
                      DensityBuilder& density, Eigensolver& davidson, const AtomList& atoms, const SpeciesTables& tables,
                      double nelec, DensitySymmetrizer* symmetrizer, EigensolverT<float>* solver32,
-                     std::function<void()> promote, HubbardU* hubbard)
+                     std::function<void()> promote, HubbardU* hubbard, Augmentation* augmentation,
+                     NonlocalProjectors* nonlocal)
     : dev_(dev),
       grid_(grid),
       ions_(ions),
@@ -27,7 +28,13 @@ ScfDriver::ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePot
       solver32_(solver32),
       promote_(std::move(promote)),
       hubbard_(hubbard),
+      aug_(augmentation),
+      nonlocal_(nonlocal),
       nspin_(potential.nspin()) {
+  LDFT_REQUIRE(!aug_ || nonlocal_, "the augmentation charges need the projectors they screen");
+  LDFT_REQUIRE(!aug_ || !potential.xc().needs_tau(), "meta-GGA functionals with ultrasoft data sets are not built");
+  LDFT_REQUIRE(!aug_ || !symmetrizer || symmetrizer->trivial(),
+               "ultrasoft data sets with symmetry-reduced k-points are not built: use the full mesh");
   Arena& ar = dev.arena();
   const i64 n = grid.nfft();
   rho_in_ = ar.alloc_zero<double>(nspin_ * n);
@@ -285,6 +292,11 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     potential_.compute(rho_in, veff, have_tau ? tau_in : nullptr, vtau);
     ham_.set_potential(veff, vtau);
     if (hubbard_) hubbard_->set_potential(ns_in);
+    if (aug_) {
+      // D_ij = D0_ij + int V_eff Q_ij with the input potential
+      aug_->screened_d(veff, dmat_);
+      nonlocal_->set_dmat(dmat_);
+    }
 
     EigenOptions dopt;
     dopt.nconv = nconv;
@@ -313,6 +325,12 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     dev_.upload(d_weight_, weights.data(), weights.size() * sizeof(double));
     if (single) density_.build(solver32_->psi(), d_weight_, nb, rho_out, tau_out);
     else density_.build(davidson_.psi(), d_weight_, nb, rho_out, tau_out);
+    if (aug_) {
+      if (single) aug_->becsum(solver32_->psi(), d_weight_, nb, bec_);
+      else aug_->becsum(davidson_.psi(), d_weight_, nb, bec_);
+      aug_->add_density(bec_, rho_out);
+      res.aug_charge = aug_->charge(bec_);
+    }
     if (ldos) {
       for (int ks = 0; ks < nks; ++ks)
         for (int b = 0; b < nb; ++b)

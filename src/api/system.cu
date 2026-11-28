@@ -146,6 +146,12 @@ std::size_t System::estimate_arena_bytes() const {
   bytes += (7.0 * nspin + 4.0) * n * 8.0 + 4.0 * ng * 16.0;   // potential scratch (gradients, h, divergence)
   bytes += psi + 4.0 * nks * nb * nproj * 16.0;               // forces / stress scratch
   if (gamma_real) bytes += nks * nb * npw_full * 16.0 + nproj * npw_full * 16.0 + nspin * static_cast<double>(n) * 8.0;
+  if (ultrasoft) {
+    // S X, S W, S P and two targets in both precisions; the Q_ij(G) tables of the species
+    bytes += 7.5 * psi;
+    for (const Species& sp : species)
+      if (sp.ultrasoft) bytes += 0.5 * sp.nproj() * (sp.nproj() + 1.0) * ng * 16.0;
+  }
   bytes += nspin * nks > 0 ? symmetry.nops() * ng * 4.0 + ng * 12.0 : 0.0;  // symmetriser tables
   return static_cast<std::size_t>(bytes * 1.2) + (96u << 20);
 }
@@ -166,6 +172,12 @@ void System::commit() {
   bool with_u = false;
   for (double u : hubbard_u) with_u = with_u || u != 0.0;
   symmetry = use_symmetry ? Symmetry::find(lat, atom_species, atom_frac) : Symmetry();
+  ultrasoft = false;
+  for (int a = 0; a < natoms(); ++a)
+    if (atom_species[a] >= 0 && atom_species[a] < static_cast<int>(species.size()))
+      ultrasoft = ultrasoft || species[atom_species[a]].ultrasoft;
+  LDFT_REQUIRE(!ultrasoft || params.eigensolver == "lobpcg", "ultrasoft data sets need the lobpcg eigensolver");
+  LDFT_REQUIRE(!ultrasoft || !with_u, "DFT+U with ultrasoft data sets is not built");
   if (use_symmetry && !symmetry_all_translations) {
     std::array<int, 3> dims = params.fft;
     if (dims[0] == 0 && dims[1] == 0 && dims[2] == 0)
@@ -200,7 +212,8 @@ void System::commit() {
                                     false, params.ecut_rho);
   {
     const bool at_gamma = kfrac.size() == 1 && kfrac[0][0] == 0.0 && kfrac[0][1] == 0.0 && kfrac[0][2] == 0.0;
-    const bool can = at_gamma && params.eigensolver == "lobpcg" && !with_u && params.tau_gradient_form == 0;
+    const bool can =
+        at_gamma && params.eigensolver == "lobpcg" && !with_u && params.tau_gradient_form == 0 && !ultrasoft;
     LDFT_REQUIRE(params.real_gamma != 1 || can,
                  "real_gamma = 1 needs the single k-point Gamma, the lobpcg eigensolver, no Hubbard U and "
                  "tau_gradient_form = 0");
@@ -263,9 +276,15 @@ void System::commit() {
     ham_g = std::make_unique<Hamiltonian>(*dev, *wfft_g, *nonlocal_g, params.nspin);
     density_g = std::make_unique<DensityBuilder>(*dev, *wfft_g, params.nspin);
   } else {
-    nonlocal = std::make_unique<NonlocalProjectors>(*dev, *basis, *tables, species, *atoms, mixed);
+    nonlocal = std::make_unique<NonlocalProjectors>(*dev, *basis, *tables, species, *atoms, mixed,
+                                                    ultrasoft ? params.nspin : 1);
     ham = std::make_unique<Hamiltonian>(*dev, *wfft, *nonlocal, params.nspin);
     ham->set_tau_form(params.tau_gradient_form == 0);
+    if (ultrasoft) {
+      augmentation =
+          std::make_unique<Augmentation>(*dev, *grid, *tables, species, *atoms, *nonlocal, params.nspin);
+      nonlocal->set_qmat(augmentation->qmat());  // before the solvers are built: they carry S X then
+    }
   }
   if (with_u) {
     std::vector<int> shell(species.size(), -1);
@@ -297,7 +316,15 @@ void System::commit() {
   if (params.eigensolver == "lobpcg") {
     blocks = std::make_unique<WaveBlocks>(
         *dev, static_cast<i64>(params.nspin) * basis->nk() * nbands * ham_scf->basis().npw_pad());
-    if (mixed) {
+    if (mixed && ultrasoft) {
+      // single precision first, then the double-precision solver (the mixed one has no overlap operator yet)
+      auto tail = std::make_unique<Lobpcg<double>>(*dev, *ham_scf, nbands, *blocks);
+      solver32 = std::make_unique<Lobpcg<float>>(*dev, *ham_scf, nbands, *blocks);
+      Lobpcg<double>* s64 = tail.get();
+      Lobpcg<float>* s32 = solver32.get();
+      promote = [s64, s32] { s64->adopt(s32->psi()); };
+      davidson = std::move(tail);
+    } else if (mixed) {
       // single precision first; then double-precision vectors with single-precision search directions
       auto tail = std::make_unique<LobpcgMixed>(*dev, *ham_scf, nbands, *blocks);
       solver32 = std::make_unique<Lobpcg<float>>(*dev, *ham_scf, nbands, *blocks);
@@ -315,7 +342,8 @@ void System::commit() {
   symmetrizer = std::make_unique<DensitySymmetrizer>(*dev, *basis, symmetry);
   scf_driver = std::make_unique<ScfDriver>(*dev, *grid, *ions, *potential, *ham_scf,
                                            gamma_real ? *density_g : *density, *davidson, *atoms, *tables,
-                                           nelec, symmetrizer.get(), solver32.get(), promote, hubbard.get());
+                                           nelec, symmetrizer.get(), solver32.get(), promote, hubbard.get(),
+                                           augmentation.get(), nonlocal.get());
 }
 
 void System::ensure_full() {
@@ -361,6 +389,7 @@ c64* System::contract_gamma(const c64* full, int nband) {
 
 void System::derivatives(bool want_forces, bool want_stress) {
   LDFT_REQUIRE(committed() && last_scf.iterations > 0, "run the SCF before asking for forces or stress");
+  LDFT_REQUIRE(!augmentation, "forces and stress with ultrasoft data sets are not built yet");
   if (gamma_real) {
     // real wavefunctions: expanded to the full sphere, with full-sphere projectors built for this call
     // (the persistent ones if an operator test made them)
@@ -462,6 +491,7 @@ i64 System::get_i(const std::string& key) const {
   if (key == "nproj") return (nonlocal ? nonlocal : nonlocal_g)->nproj();
   if (key == "nmax") return (nonlocal ? nonlocal : nonlocal_g)->nmax();
   if (key == "real_gamma") return gamma_real ? 1 : 0;
+  if (key == "ultrasoft") return ultrasoft ? 1 : 0;
   if (key == "fft_batch") return wfft->batch();
   if (key == "nspecies") return static_cast<i64>(species.size());
   if (key.rfind("npw:", 0) == 0) return basis->npw(std::stoi(key.substr(4)));
@@ -492,6 +522,7 @@ double System::get_d(const std::string& key) const {
   if (key == "e_local") return last_scf.e_local;
   if (key == "e_ewald") return last_scf.e_ewald;
   if (key == "e_hubbard") return last_scf.e_hubbard;
+  if (key == "aug_charge") return last_scf.aug_charge;
   if (key == "top_occupation") return last_scf.top_occupation;
   if (key == "hubbard_err") return last_scf.hubbard_err;
   if (key == "smearing_term") return last_scf.smearing_term;

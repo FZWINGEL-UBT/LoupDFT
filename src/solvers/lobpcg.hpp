@@ -58,7 +58,7 @@ inline constexpr double kDeadColumnEnergy = 1.0e3;
 template <class R>
 void orthonormalize_search_blocks(Device& dev, Cplx<R>* w, Cplx<R>* hw, Cplx<R>* p, Cplx<R>* hp, int nks, int nband,
                                   int npw, bool with_p, Cplx<R>* scratch, double* alive_w, double* alive_p,
-                                  bool real = false);
+                                  bool real = false, Cplx<R>* sw = nullptr, Cplx<R>* sp = nullptr);
 
 template <class R>
 class Lobpcg : public EigensolverT<R> {
@@ -82,6 +82,8 @@ class Lobpcg : public EigensolverT<R> {
   WaveBlocks& blocks_;
   int nb_, nks_, npw_;
   C *x_, *hx_, *w_, *hw_, *p_, *hp_, *t1_, *t2_, *t3_, *t4_;
+  // with an overlap operator (ultrasoft): S X, S W, S P carried like H X, H W, H P, and two more targets
+  C *sx_ = nullptr, *sw_ = nullptr, *sp_ = nullptr, *t5_ = nullptr, *t6_ = nullptr;
   double* d_eps_;
   std::vector<double> eps_;
 };

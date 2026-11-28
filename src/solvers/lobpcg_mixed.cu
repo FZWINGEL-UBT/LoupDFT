@@ -20,6 +20,7 @@ constexpr double kRefresh = 1e-2;
 LobpcgMixed::LobpcgMixed(Device& dev, Hamiltonian& ham, int nband, WaveBlocks& blocks)
     : dev_(dev), ham_(ham), blocks_(blocks), nb_(nband), nks_(ham.nks()), npw_(ham.basis().npw_pad()) {
   LDFT_REQUIRE(nband > 0, "LOBPCG: nband must be positive");
+  LDFT_REQUIRE(!ham.has_overlap(), "the mixed-precision solver does not take an overlap operator yet");
   for (int ik = 0; ik < ham.basis().nk(); ++ik)
     LDFT_REQUIRE(3 * nband <= ham.basis().ndim(ik),
                  "LOBPCG: " << nband << " bands need at least " << 3 * nband << " plane waves, k-point " << ik

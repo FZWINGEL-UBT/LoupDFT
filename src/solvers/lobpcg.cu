@@ -30,6 +30,11 @@ Lobpcg<R>::Lobpcg(Device& dev, Hamiltonian& ham, int nband, WaveBlocks& blocks)
   for (int i = 0; i < WaveBlocks::kCount; ++i) *roles[i] = static_cast<C*>(blocks.block(i));
   d_eps_ = dev.arena().alloc_zero<double>(static_cast<i64>(nks_) * nb_);
   eps_.assign(static_cast<std::size_t>(nks_) * nb_, 0.0);
+  if (ham.has_overlap()) {
+    const i64 n = static_cast<i64>(nks_) * nb_ * npw_;
+    C** extra[5] = {&sx_, &sw_, &sp_, &t5_, &t6_};
+    for (C** e : extra) *e = dev.arena().alloc_zero<C>(n);
+  }
 }
 
 template <class R>
@@ -83,7 +88,7 @@ namespace {
 // most unit length); tau: Gram eigenvalues below it are removed in the second tier.
 template <class R>
 void ortho_block(Device& dev, Cplx<R>* v, Cplx<R>* hv, int nks, int m, int npw, Cplx<R>* scratch, double* alive,
-                 double diag_limit, double tau, bool real) {
+                 double diag_limit, double tau, bool real, Cplx<R>* sv) {
   using C = Cplx<R>;
   const i64 sx = static_cast<i64>(m) * npw, sm = static_cast<i64>(m) * m;
   const C one{1, 0}, zero{0, 0};
@@ -95,7 +100,7 @@ void ortho_block(Device& dev, Cplx<R>* v, Cplx<R>* hv, int nks, int m, int npw, 
   double* d_min = ar.alloc<double>(nks);
   std::vector<double> rmin(nks);
 
-  wave_gemm(dev, real, 'C', 'N', m, m, npw, one, v, npw, sx, v, npw, sx, zero, gr, m, sm, nks);
+  wave_gemm(dev, real, 'C', 'N', m, m, npw, one, v, npw, sx, sv ? sv : v, npw, sx, zero, gr, m, sm, nks);
   convert_complex(dev, gr, g, nks * sm);
   dev.copy(g_keep, g, static_cast<std::size_t>(nks) * sm * sizeof(c64));
   int bad = potrf_batched(dev, g, m, nks);
@@ -113,12 +118,14 @@ void ortho_block(Device& dev, Cplx<R>* v, Cplx<R>* hv, int nks, int m, int npw, 
   if (well) {
     trsm_right_upper_batched(dev, g, m, m, sm, v, npw, npw, sx, nks);
     trsm_right_upper_batched(dev, g, m, m, sm, hv, npw, npw, sx, nks);
-    wave_gemm(dev, real, 'C', 'N', m, m, npw, one, v, npw, sx, v, npw, sx, zero, gr, m, sm, nks);
+    if (sv) trsm_right_upper_batched(dev, g, m, m, sm, sv, npw, npw, sx, nks);
+    wave_gemm(dev, real, 'C', 'N', m, m, npw, one, v, npw, sx, sv ? sv : v, npw, sx, zero, gr, m, sm, nks);
     convert_complex(dev, gr, g, nks * sm);
     bad = potrf_batched(dev, g, m, nks);
     LDFT_REQUIRE(bad == 0, "search block: the second Cholesky pass failed in " << bad << " channels");
     trsm_right_upper_batched(dev, g, m, m, sm, v, npw, npw, sx, nks);
     trsm_right_upper_batched(dev, g, m, m, sm, hv, npw, npw, sx, nks);
+    if (sv) trsm_right_upper_batched(dev, g, m, m, sm, sv, npw, npw, sx, nks);
     parallel_for(dev, static_cast<i64>(nks) * m, [=] __device__(i64 i) { alive[i] = 1.0; });
     dev.sync();
     return;
@@ -141,6 +148,10 @@ void ortho_block(Device& dev, Cplx<R>* v, Cplx<R>* hv, int nks, int m, int npw, 
   dev.copy(v, scratch, bytes);
   wave_gemm(dev, real, 'N', 'N', npw, m, m, one, hv, npw, sx, t, m, sm, zero, scratch, npw, sx, nks);
   dev.copy(hv, scratch, bytes);
+  if (sv) {
+    wave_gemm(dev, real, 'N', 'N', npw, m, m, one, sv, npw, sx, t, m, sm, zero, scratch, npw, sx, nks);
+    dev.copy(sv, scratch, bytes);
+  }
   dev.sync();
 }
 
@@ -149,14 +160,14 @@ void ortho_block(Device& dev, Cplx<R>* v, Cplx<R>* hv, int nks, int m, int npw, 
 template <class R>
 void orthonormalize_search_blocks(Device& dev, Cplx<R>* w, Cplx<R>* hw, Cplx<R>* p, Cplx<R>* hp, int nks, int nband,
                                   int npw, bool with_p, Cplx<R>* scratch, double* alive_w, double* alive_p,
-                                  bool real) {
+                                  bool real, Cplx<R>* sw, Cplx<R>* sp) {
   using C = Cplx<R>;
   ScopedTimer timer(dev, std::is_same_v<R, double> ? "orthonormalise" : "orthonormalise (single)");
   const int nb = nband;
   const bool dbl = std::is_same_v<R, double>;
   // W: Cholesky QR twice is safe up to a condition number of about 1 / sqrt(eps); Gram eigenvalues below
   // the second number are rounding noise of the Gram matrix or directions already in the span.
-  ortho_block(dev, w, hw, nks, nb, npw, scratch, alive_w, dbl ? 1e-6 : 3e-3, dbl ? 1e-12 : 1e-4, real);
+  ortho_block(dev, w, hw, nks, nb, npw, scratch, alive_w, dbl ? 1e-6 : 3e-3, dbl ? 1e-12 : 1e-4, real, sw);
   if (!with_p) return;
   const i64 sx = static_cast<i64>(nb) * npw, sg = static_cast<i64>(nb) * nb;
   const C one{1, 0}, zero{0, 0}, minus{-1, 0};
@@ -174,20 +185,22 @@ void orthonormalize_search_blocks(Device& dev, Cplx<R>* w, Cplx<R>* hw, Cplx<R>*
       const R s = static_cast<R>(n2 > 0.0 ? 1.0 / sqrt(n2) : 0.0);
       p[i] = p[i] * s;
       hp[i] = hp[i] * s;
+      if (sp) sp[i] = sp[i] * s;
     });
   }
   // P <- P - W (W^H P), H P <- H P - H W (W^H P), twice
   C* c = dev.arena().alloc<C>(nks * sg);
   for (int pass = 0; pass < 2; ++pass) {
-    wave_gemm(dev, real, 'C', 'N', nb, nb, npw, one, w, npw, sx, p, npw, sx, zero, c, nb, sg, nks);
+    wave_gemm(dev, real, 'C', 'N', nb, nb, npw, one, sw ? sw : w, npw, sx, p, npw, sx, zero, c, nb, sg, nks);
     wave_gemm(dev, real, 'N', 'N', npw, nb, nb, minus, w, npw, sx, c, nb, sg, one, p, npw, sx, nks);
     wave_gemm(dev, real, 'N', 'N', npw, nb, nb, minus, hw, npw, sx, c, nb, sg, one, hp, npw, sx, nks);
+    if (sp) wave_gemm(dev, real, 'N', 'N', npw, nb, nb, minus, sw, npw, sx, c, nb, sg, one, sp, npw, sx, nks);
   }
   // P: stricter. What is left of a unit column of P after the projection against W is scaled back to unit
   // length, and with it the rounding of P and H P; a remainder below 3e-2 (1e-4 in double precision) is
   // removed. These are the limits at which the whole conjugate block used to be dropped, a rule that came
   // from a fixed-potential solve whose residual grew to 1e87 with an ill-conditioned [W, P].
-  ortho_block(dev, p, hp, nks, nb, npw, scratch, alive_p, dbl ? 1e-4 : 3e-2, dbl ? 1e-8 : 1e-3, real);
+  ortho_block(dev, p, hp, nks, nb, npw, scratch, alive_p, dbl ? 1e-4 : 3e-2, dbl ? 1e-8 : 1e-3, real, sp);
 }
 
 template <class R>
@@ -221,22 +234,32 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
     dev_.sync();
   };
 
-  // start: orthonormal X, H X, Rayleigh-Ritz within the block
-  orthonormalize(dev_, x_, nks, nb, npw, real);
+  // start: orthonormal X (S-orthonormal with an overlap operator), H X, Rayleigh-Ritz within the block
+  const bool ov = ham_.has_overlap();
+  LDFT_REQUIRE(!ov || sx_ != nullptr, "LOBPCG: the overlap operator was set after the solver was built");
+  if (ov) {
+    ham_.apply_s(x_, sx_, nb);
+    orthonormalize_s(dev_, x_, sx_, nks, nb, npw, real);
+  } else {
+    orthonormalize(dev_, x_, nks, nb, npw, real);
+  }
   ham_.apply(x_, hx_, nb);
   wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, x_, npw, sx, hx_, npw, sx, zero, cc, nb, sg, nks);
   small_eig(cc, nb, d_eps_);
   wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cc, nb, sg, zero, t1_, npw, sx, nks);
   wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, cc, nb, sg, zero, t2_, npw, sx, nks);
+  if (ov) wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sx_, npw, sx, cc, nb, sg, zero, t5_, npw, sx, nks);
   dev_.sync();
   std::swap(x_, t1_);
   std::swap(hx_, t2_);
+  if (ov) std::swap(sx_, t5_);
   bool have_p = false;
 
   for (int it = 0;; ++it) {
     C *x = x_, *hx = hx_, *w = w_;
+    const C* sxr = ov ? sx_ : x_;  // the residual H x - eps S x
     double* eps = d_eps_;
-    parallel_for(dev_, nvec * npw, [=] __device__(i64 i) { w[i] = hx[i] - x[i] * static_cast<R>(eps[i / npw]); });
+    parallel_for(dev_, nvec * npw, [=] __device__(i64 i) { w[i] = hx[i] - sxr[i] * static_cast<R>(eps[i / npw]); });
     reduce_rows(dev_, nvec, npw, [=] __device__(i64 v, i64 g) {
       const double re = w[v * npw + g].re, im = w[v * npw + g].im;
       return re * re + im * im;
@@ -275,8 +298,8 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
       const double nrm = d_norm[v] > 0.0 ? 1.0 / sqrt(d_norm[v]) : 0.0;
       w[i] = w[i] * static_cast<R>(pre * nrm);
     });
-    project_out(dev_, x_, nb, w_, nb, nks, npw, real);
-    project_out(dev_, x_, nb, w_, nb, nks, npw, real);
+    project_out(dev_, x_, nb, w_, nb, nks, npw, real, ov ? sx_ : nullptr);
+    project_out(dev_, x_, nb, w_, nb, nks, npw, real, ov ? sx_ : nullptr);
     // unit columns again after the projection
     reduce_rows(dev_, nvec, npw, [=] __device__(i64 v, i64 g) {
       const double re = w[v * npw + g].re, im = w[v * npw + g].im;
@@ -287,14 +310,17 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
       w[i] = w[i] * static_cast<R>(n2 > 0.0 ? 1.0 / sqrt(n2) : 0.0);
     });
     ham_.apply(w_, hw_, nb);
+    if (ov) ham_.apply_s(w_, sw_, nb);
     if (have_p) {
-      // P <- P - X (X^H P), H P <- H P - H X (X^H P)
+      // P <- P - X (X^H S P), and H P, S P alike
       ScopedTimer timer(dev_, std::is_same_v<R, double> ? "project out (GEMM)" : "project out (GEMM, single)");
-      wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, x_, npw, sx, p_, npw, sx, zero, cc, nb, sg, nks);
+      wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, ov ? sx_ : x_, npw, sx, p_, npw, sx, zero, cc, nb, sg, nks);
       wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, minus, x_, npw, sx, cc, nb, sg, one, p_, npw, sx, nks);
       wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, minus, hx_, npw, sx, cc, nb, sg, one, hp_, npw, sx, nks);
+      if (ov) wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, minus, sx_, npw, sx, cc, nb, sg, one, sp_, npw, sx, nks);
     }
-    orthonormalize_search_blocks(dev_, w_, hw_, p_, hp_, nks, nb, npw, have_p, t1_, d_alive, d_alive + nvec, real);
+    orthonormalize_search_blocks(dev_, w_, hw_, p_, hp_, nks, nb, npw, have_p, t1_, d_alive, d_alive + nvec, real,
+                                 ov ? sw_ : nullptr, ov ? sp_ : nullptr);
 
     // Rayleigh-Ritz in span[X, W, P]
     const int nblk = have_p ? 3 : 2;
@@ -305,6 +331,7 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
                                                              : "Rayleigh-Ritz (GEMM + eig, single)");
       const C* v[3] = {x_, w_, p_};
       const C* hv[3] = {hx_, hw_, hp_};
+      const C* sv[3] = {sx_, sw_, sp_};
       dev_.zero(hs, static_cast<std::size_t>(nks) * sm * sizeof(C));
       for (int a = 0; a < nblk; ++a)
         for (int b = a; b < nblk; ++b)
@@ -325,10 +352,14 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
         const C beta = a == 0 ? zero : one;
         wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, v[a], npw, sx, hs + a * nb, m, sm, beta, t1_, npw, sx, nks);
         wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hv[a], npw, sx, hs + a * nb, m, sm, beta, t2_, npw, sx, nks);
+        if (ov) wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sv[a], npw, sx, hs + a * nb, m, sm, beta, t5_, npw, sx, nks);
         if (a >= 1) {
           const C beta_p = a == 1 ? zero : one;
           wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, v[a], npw, sx, hs + a * nb, m, sm, beta_p, t3_, npw, sx, nks);
           wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hv[a], npw, sx, hs + a * nb, m, sm, beta_p, t4_, npw, sx, nks);
+          if (ov)
+            wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sv[a], npw, sx, hs + a * nb, m, sm, beta_p, t6_, npw, sx,
+                      nks);
         }
       }
       parallel_for(dev_, nvec, [=] __device__(i64 vv) { eps[vv] = d_w[(vv / nb) * m + vv % nb]; });
@@ -338,6 +369,10 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
     std::swap(hx_, t2_);
     std::swap(p_, t3_);
     std::swap(hp_, t4_);
+    if (ov) {
+      std::swap(sx_, t5_);
+      std::swap(sp_, t6_);
+    }
     have_p = true;
   }
   dev_.download(eps_.data(), d_eps_, eps_.size() * sizeof(double));
@@ -349,9 +384,9 @@ template class Lobpcg<float>;
 template void random_start<double>(Device&, const PwBasis&, int, int, unsigned, c64*);
 template void random_start<float>(Device&, const PwBasis&, int, int, unsigned, c32*);
 template void orthonormalize_search_blocks<double>(Device&, c64*, c64*, c64*, c64*, int, int, int, bool, c64*, double*,
-                                                   double*, bool);
+                                                   double*, bool, c64*, c64*);
 template void orthonormalize_search_blocks<float>(Device&, c32*, c32*, c32*, c32*, int, int, int, bool, c32*, double*,
-                                                  double*, bool);
+                                                  double*, bool, c32*, c32*);
 template void Lobpcg<double>::adopt<float>(const c32*);
 template void Lobpcg<float>::adopt<double>(const c64*);
 

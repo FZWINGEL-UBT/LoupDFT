@@ -17,9 +17,16 @@ namespace ldft {
 template <class R>
 int orthonormalize(Device& dev, Cplx<R>* x, int nks, int nband, int npw, bool real = false);
 
-// w <- w - x (x^H w) for orthonormal x[nks][nbx][npw] and w[nks][nbw][npw].
+// w <- w - x (x^H w) for orthonormal x[nks][nbx][npw] and w[nks][nbw][npw]. With sx = S x (x S-orthonormal):
+// w <- w - x (sx^H w).
 template <class R>
-void project_out(Device& dev, const Cplx<R>* x, int nbx, Cplx<R>* w, int nbw, int nks, int npw, bool real = false);
+void project_out(Device& dev, const Cplx<R>* x, int nbx, Cplx<R>* w, int nbw, int nks, int npw, bool real = false,
+                 const Cplx<R>* sx = nullptr);
+
+// With an overlap operator S: make the columns S-orthonormal, x^H S x = 1, given sx = S x (transformed
+// alike). Cholesky QR twice; fails if the Gram matrix x^H S x is not positive definite.
+template <class R>
+void orthonormalize_s(Device& dev, Cplx<R>* x, Cplx<R>* sx, int nks, int nband, int npw, bool real = false);
 
 // Largest deviation |(x^H x - 1)_ij| over all channels (a check; synchronises).
 template <class R>

@@ -85,12 +85,31 @@ int orthonormalize(Device& dev, Cplx<R>* x, int nks, int nband, int npw, bool re
 }
 
 template <class R>
-void project_out(Device& dev, const Cplx<R>* x, int nbx, Cplx<R>* w, int nbw, int nks, int npw, bool real) {
+void orthonormalize_s(Device& dev, Cplx<R>* x, Cplx<R>* sx, int nks, int nband, int npw, bool real) {
+  ScopedTimer timer(dev, std::is_same_v<R, double> ? "orthonormalise" : "orthonormalise (single)");
+  const i64 st = static_cast<i64>(nband) * npw, sg = static_cast<i64>(nband) * nband;
+  for (int pass = 0; pass < 2; ++pass) {
+    ArenaScope scope(dev.arena());
+    Cplx<R>* gr = dev.arena().alloc<Cplx<R>>(nks * sg);
+    wave_gemm(dev, real, 'C', 'N', nband, nband, npw, Cplx<R>{1, 0}, x, npw, st, sx, npw, st, Cplx<R>{0, 0}, gr, nband,
+              sg, nks);
+    c64* g = promoted(dev, gr, nks * sg);
+    const int bad = potrf_batched(dev, g, nband, nks);
+    LDFT_REQUIRE(bad == 0, "S-orthonormalisation failed: x^H S x is not positive definite in " << bad << " channels");
+    trsm_right_upper_batched(dev, g, nband, nband, sg, x, npw, npw, st, nks);
+    trsm_right_upper_batched(dev, g, nband, nband, sg, sx, npw, npw, st, nks);
+  }
+}
+
+template <class R>
+void project_out(Device& dev, const Cplx<R>* x, int nbx, Cplx<R>* w, int nbw, int nks, int npw, bool real,
+                 const Cplx<R>* sx_block) {
   ScopedTimer timer(dev, std::is_same_v<R, double> ? "project out (GEMM)" : "project out (GEMM, single)");
   ArenaScope scope(dev.arena());
   const i64 sx = static_cast<i64>(nbx) * npw, sw = static_cast<i64>(nbw) * npw, sc = static_cast<i64>(nbx) * nbw;
   Cplx<R>* c = dev.arena().alloc<Cplx<R>>(nks * sc);
-  wave_gemm(dev, real, 'C', 'N', nbx, nbw, npw, Cplx<R>{1, 0}, x, npw, sx, w, npw, sw, Cplx<R>{0, 0}, c, nbx, sc, nks);
+  wave_gemm(dev, real, 'C', 'N', nbx, nbw, npw, Cplx<R>{1, 0}, sx_block ? sx_block : x, npw, sx, w, npw, sw,
+            Cplx<R>{0, 0}, c, nbx, sc, nks);
   wave_gemm(dev, real, 'N', 'N', npw, nbw, nbx, Cplx<R>{-1, 0}, x, npw, sx, c, nbx, sc, Cplx<R>{1, 0}, w, npw, sw, nks);
   dev.sync();  // c is scratch
 }
@@ -120,8 +139,10 @@ template void demote<double>(Device&, const c64*, c64*, i64);
 template void demote<float>(Device&, const c64*, c32*, i64);
 template int orthonormalize<double>(Device&, c64*, int, int, int, bool);
 template int orthonormalize<float>(Device&, c32*, int, int, int, bool);
-template void project_out<double>(Device&, const c64*, int, c64*, int, int, int, bool);
-template void project_out<float>(Device&, const c32*, int, c32*, int, int, int, bool);
+template void project_out<double>(Device&, const c64*, int, c64*, int, int, int, bool, const c64*);
+template void project_out<float>(Device&, const c32*, int, c32*, int, int, int, bool, const c32*);
+template void orthonormalize_s<double>(Device&, c64*, c64*, int, int, int, bool);
+template void orthonormalize_s<float>(Device&, c32*, c32*, int, int, int, bool);
 template double orthonormality_error<double>(Device&, const c64*, int, int, int, bool);
 template double orthonormality_error<float>(Device&, const c32*, int, int, int, bool);
 

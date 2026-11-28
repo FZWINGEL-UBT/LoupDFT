@@ -18,6 +18,7 @@
 
 #include "core/device.hpp"
 #include "crystal/atom_list.hpp"
+#include "operators/augmentation.hpp"
 #include "operators/density.hpp"
 #include "operators/effective_potential.hpp"
 #include "operators/hamiltonian.hpp"
@@ -66,6 +67,7 @@ struct ScfResult {
   double e_one = 0.0;          // kinetic + non-local + local: e_band - int V_in rho_out + E_loc
   double e_hartree = 0.0, e_xc = 0.0, e_local = 0.0, e_ewald = 0.0;
   double e_hubbard = 0.0;      // E_U of DFT+U
+  double aug_charge = 0.0;     // electrons in the augmentation charges of ultrasoft data sets
   double hubbard_err = 0.0;    // largest change of a Hubbard occupation in the last step
   std::vector<double> hubbard_ns;  // output occupations [nspin][natoms][nmax][nmax]
   double smearing_term = 0.0;  // -TS
@@ -85,7 +87,8 @@ class ScfDriver {
   ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePotential& potential, Hamiltonian& ham,
             DensityBuilder& density, Eigensolver& davidson, const AtomList& atoms, const SpeciesTables& tables,
             double nelec, DensitySymmetrizer* symmetrizer = nullptr, EigensolverT<float>* solver32 = nullptr,
-            std::function<void()> promote = {}, HubbardU* hubbard = nullptr);
+            std::function<void()> promote = {}, HubbardU* hubbard = nullptr, Augmentation* augmentation = nullptr,
+            NonlocalProjectors* nonlocal = nullptr);
 
   ScfResult run(const ScfOptions& opt);
   static constexpr int kHistory = 3;
@@ -134,6 +137,11 @@ class ScfDriver {
   EigensolverT<float>* solver32_;   // optional single-precision solver sharing the work blocks
   std::function<void()> promote_;   // hands its vectors to the double-precision solver
   HubbardU* hubbard_;               // DFT+U: occupations join the mixed variables and the energy
+  // ultrasoft: the augmentation charge joins the output density; the projectors' coupling matrices are
+  // screened by the input potential in every step
+  Augmentation* aug_;
+  NonlocalProjectors* nonlocal_;
+  std::vector<double> bec_, dmat_;
   int nspin_;
   double *rho_in_, *rho_out_, *veff_, *d_weight_;
   double *tau_in_ = nullptr, *tau_out_ = nullptr, *vtau_ = nullptr;  // meta-GGA only

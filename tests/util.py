@@ -19,6 +19,7 @@ UPF = {
     "Fe": "Fe.pz-n-nc.UPF",  # LDA, with non-linear core correction
     "Ga": "Ga_ONCV_LDA-1.0.upf",
     "N": "N_ONCV_LDA-1.0.upf",
+    "Au_us": "Au.pz-rrkjus_aewfc.UPF",   # ultrasoft, LDA (shipped with Quantum ESPRESSO)
     "H": "H.dojo-sr04-pbe-standard.upf",  # PseudoDojo NC SR v0.4 PBE standard (tools/collect_pseudos.sh)
 }
 
