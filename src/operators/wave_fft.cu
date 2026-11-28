@@ -1,5 +1,7 @@
 #include "operators/wave_fft.hpp"
 
+#include <cstdlib>
+
 #include "core/parallel_for.cuh"
 
 namespace ldft {
@@ -8,6 +10,18 @@ WaveFft::WaveFft(Device& dev, const PwBasis& basis, Fft3d& fft, int batch, c64* 
     : dev_(dev), basis_(basis), fft_(fft), batch_(batch), n_(basis.nfft()) {
   LDFT_REQUIRE(batch > 0 && fft.max_batch() >= batch, "FFT object planned for too small a batch");
   box_ = shared_box ? shared_box : dev.arena().alloc<c64>(static_cast<i64>(std::max(batch, 2)) * n_);
+  if (basis.gamma_half()) {
+    const GSphere& s = basis.sphere(0);
+    gamma_mx_ = 0;
+    for (int g = 0; g < s.n(); ++g) gamma_mx_ = std::max(gamma_mx_, std::abs(static_cast<int>(s.miller[3 * g])));
+    set_pruning(true);
+  }
+}
+
+template <class R>
+void WaveFft::to_recip_gamma(int nbox) {
+  if (slab_) fft_.slab(box<R>(), nbox, gamma_mx_, false);
+  else fft_.forward(box<R>(), nbox);
 }
 
 template <class R>
@@ -22,6 +36,7 @@ void WaveFft::to_real_gamma(const Cplx<R>* x, i64 w0, int nb, int nband, bool wi
   const i32* cidx = basis_.d_fft_index_conj();
   const double* kin = basis_.d_kin();
   Cplx<R>* bx = box<R>();
+  const BoxLayout lay = layout(nbox);
   dev_.zero(bx, static_cast<std::size_t>(nbox) * n * sizeof(Cplx<R>));
   parallel_for(dev_, static_cast<i64>(nbox) * npw, [=] __device__(i64 i) {
     const int g = static_cast<int>(i % npw);
@@ -39,13 +54,14 @@ void WaveFft::to_real_gamma(const Cplx<R>* x, i64 w0, int nb, int nband, bool wi
       b = 2 * p + 1 < nb ? x[(w0 + 2 * p + 1) * npw + g] * f : Cplx<R>{0, 0};
     }
     if (g == 0) {
-      bx[p * n + idx] = Cplx<R>{a.re, b.re};
+      bx[lay.at(p, idx)] = Cplx<R>{a.re, b.re};
     } else {
-      bx[p * n + idx] = Cplx<R>{a.re - b.im, a.im + b.re};        // a + i b at G
-      bx[p * n + cidx[g]] = Cplx<R>{a.re + b.im, b.re - a.im};    // conj(a) + i conj(b) at -G
+      bx[lay.at(p, idx)] = Cplx<R>{a.re - b.im, a.im + b.re};        // a + i b at G
+      bx[lay.at(p, cidx[g])] = Cplx<R>{a.re + b.im, b.re - a.im};    // conj(a) + i conj(b) at -G
     }
   });
-  fft_.inverse(bx, nbox);
+  if (slab_) fft_.slab(bx, nbox, gamma_mx_, true);
+  else fft_.inverse(bx, nbox);
 }
 
 template <class R>
@@ -154,6 +170,8 @@ template void WaveFft::to_real_pair<double>(const c64*, i64, int, int);
 template void WaveFft::to_real_pair<float>(const c32*, i64, int, int);
 template void WaveFft::to_recip_pair<double>(int);
 template void WaveFft::to_recip_pair<float>(int);
+template void WaveFft::to_recip_gamma<double>(int);
+template void WaveFft::to_recip_gamma<float>(int);
 template void WaveFft::to_real_gamma<double>(const c64*, i64, int, int, bool);
 template void WaveFft::to_real_gamma<float>(const c32*, i64, int, int, bool);
 

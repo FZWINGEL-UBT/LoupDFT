@@ -6,9 +6,18 @@
 // All plans of one object share a single work area in the arena, allocated at construction for
 // `max_batch` grids. Plans for smaller batches are made on first use and allocate nothing, so
 // a transform may run inside an arena scratch scope.
+//
+// Pruned transforms (slab). A field whose Fourier coefficients vanish for |m_x| > mx (wavefunctions: half
+// of the grid's range) needs the two-dimensional y-z transforms only on the 2 mx + 1 occupied x slabs; the
+// one-dimensional x transforms run on every line. The data is laid out with x outermost, [x][box][ny][nz],
+// so that the occupied slabs of all boxes are two contiguous ranges. About a third of the work of the full
+// transform is saved (second and third external reviews, 28 Nov 2026). These plans take their work areas
+// from the shared one when it is large enough and from the device's allocator otherwise.
 #pragma once
 #include <map>
+#include <tuple>
 #include <utility>
+#include <vector>
 
 #include "core/device.hpp"
 #include "core/types.hpp"
@@ -28,6 +37,12 @@ class Fft3d {
   i64 size() const { return static_cast<i64>(n_[0]) * n_[1] * n_[2]; }
   int max_batch() const { return max_batch_; }
 
+  // Pruned transform of nbox grids laid out [x][box][ny][nz], in place: inverse (coefficients on the slabs
+  // |m_x| <= mx, zeros elsewhere, to all grid points) or forward (to the coefficients on those slabs; the
+  // other slabs are left partially transformed and must not be read).
+  template <class R>
+  void slab(Cplx<R>* data, int nbox, int mx, bool inverse);
+
   void inverse(c64* data, int batch);
   void forward(c64* data, int batch);
   void inverse(c32* data, int batch);
@@ -35,6 +50,9 @@ class Fft3d {
 
  private:
   int plan(int batch, bool single);
+  int slab_plan(int batch, bool single, bool x_axis);
+  std::map<std::tuple<int, bool, bool>, int> slab_plans_;
+  std::vector<void*> extra_work_;
   Device& dev_;
   int n_[3];
   int max_batch_;

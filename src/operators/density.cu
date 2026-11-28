@@ -30,12 +30,13 @@ void DensityBuilder::build(const Cplx<R>* x, const double* weight, int nband, do
       for (i64 w0 = s * per_spin; w0 < (s + 1) * per_spin; w0 += per_chunk) {
         const int nb = static_cast<int>(std::min<i64>(per_chunk, (s + 1) * per_spin - w0));
         wfft_.to_real_gamma(x, w0, nb, nband, with_tau);
+        const BoxLayout lay = wfft_.layout(with_tau ? nb : (nb + 1) / 2);
         if (with_tau) {
           // box = psi + i T psi
           parallel_for(dev_, n, [=] __device__(i64 r) {
             double acc = 0.0, acc_t = 0.0;
             for (int j = 0; j < nb; ++j) {
-              const double re = box[j * n + r].re, im = box[j * n + r].im;
+              const double re = box[lay.at(j, r)].re, im = box[lay.at(j, r)].im;
               acc += weight[w0 + j] * re * re;
               acc_t += weight[w0 + j] * re * im;
             }
@@ -48,7 +49,7 @@ void DensityBuilder::build(const Cplx<R>* x, const double* weight, int nband, do
           parallel_for(dev_, n, [=] __device__(i64 r) {
             double acc = 0.0;
             for (int p = 0; p < nbox; ++p) {
-              const double re = box[p * n + r].re, im = box[p * n + r].im;
+              const double re = box[lay.at(p, r)].re, im = box[lay.at(p, r)].im;
               acc += weight[w0 + 2 * p] * re * re;
               if (2 * p + 1 < nb) acc += weight[w0 + 2 * p + 1] * im * im;
             }

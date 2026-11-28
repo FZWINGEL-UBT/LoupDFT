@@ -24,12 +24,20 @@ namespace ldft {
 // f_b, second = true) at the plane wave with box positions idx (G) and cidx (-G), in the scaled half-sphere
 // storage (times sqrt(2) except at G = 0, where idx = cidx and the coefficient is real).
 template <class R>
-LDFT_HD inline Cplx<R> gamma_gather(const Cplx<R>* box, i32 idx, i32 cidx, bool second, bool at_zero) {
+LDFT_HD inline Cplx<R> gamma_gather(const Cplx<R>* box, i64 idx, i64 cidx, bool second, bool at_zero) {
   const Cplx<R> a = box[idx], b = box[cidx];
   const Cplx<R> v = second ? Cplx<R>{(a.im + b.im) * R(0.5), (b.re - a.re) * R(0.5)}
                            : Cplx<R>{(a.re + b.re) * R(0.5), (a.im - b.im) * R(0.5)};
   return at_zero ? Cplx<R>{v.re, R(0)} : v * R(1.4142135623730951);
 }
+
+// Where the grid value r of box j lives in the work buffer, for a chunk of nbox boxes: box by box,
+// [box][nfft], or with the x index outermost, [x][box][ny nz], for pruned transforms.
+struct BoxLayout {
+  i64 n, yz, nbox;
+  bool slab;
+  LDFT_HD i64 at(i64 j, i64 r) const { return slab ? (r / yz) * nbox * yz + j * yz + r % yz : j * n + r; }
+};
 
 class WaveFft {
  public:
@@ -70,6 +78,17 @@ class WaveFft {
   // forward transforms of box<R>[0..nb) and pair_box<R>[0..nb)
   template <class R>
   void to_recip_pair(int nb);
+  // gamma_half basis: the transforms of to_real_gamma / to_recip_gamma skip the x slabs outside the
+  // wavefunction sphere (set_pruning; on by default when at least a quarter of the slabs is empty). The
+  // boxes of a chunk are then laid out as layout(nbox) says, also for the plain layout.
+  void set_pruning(bool on) { slab_ = on && gamma_mx_ >= 0 && 4 * (2 * gamma_mx_ + 1) <= 3 * fft_.n1(); }
+  bool pruned() const { return slab_; }
+  BoxLayout layout(int nbox) const {
+    return {n_, static_cast<i64>(fft_.n2()) * fft_.n3(), nbox, slab_};
+  }
+  // forward transform of the nbox boxes filled by to_real_gamma (and multiplied on the grid)
+  template <class R>
+  void to_recip_gamma(int nbox);
   // gamma_half basis: real functions packed into boxes. with_kinetic = false: box[p] = psi_a + i psi_b for
   // the pair a = w0 + 2 p, b = a + 1 (nb wavefunctions fill (nb + 1) / 2 boxes; an odd last one stands
   // alone). with_kinetic = true: box[j] = psi + i (T psi) for wavefunction w0 + j, T = |G|^2 / 2.
@@ -85,6 +104,8 @@ class WaveFft {
   Fft3d& fft_;
   int batch_;
   i64 n_;
+  int gamma_mx_ = -1;  // gamma_half: the largest |m_x| of the wavefunction sphere
+  bool slab_ = false;
   c64* box_;
 };
 

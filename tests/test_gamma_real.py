@@ -30,11 +30,12 @@ def cat(*arrays):
     return np.concatenate([np.ascontiguousarray(a).ravel().view(np.uint8) for a in arrays])
 
 
-@pytest.mark.parametrize("nspin,batch", [(1, 3), (2, 3), (1, 64)])
-def test_the_hamiltonian_on_the_half_sphere_equals_the_complex_one(nspin, batch):
+@pytest.mark.parametrize("nspin,batch,prune", [(1, 3, 1), (2, 3, 1), (1, 64, 1), (1, 3, 0), (2, 64, 0)])
+def test_the_hamiltonian_on_the_half_sphere_equals_the_complex_one(nspin, batch, prune):
+    # prune: the transforms skip the x slabs outside the wavefunction sphere (the default) or are full ones
     st = util.triclinic_sio()
-    with System(ecut=7.0, nspin=nspin, fft_batch=batch, nbands=12, **st) as s:
-        assert s.get_i("real_gamma") == 1
+    with System(ecut=7.0, nspin=nspin, fft_batch=batch, nbands=12, fft_prune=prune, **st) as s:
+        assert s.get_i("real_gamma") == 1 and s.get_i("fft_prune") == prune
         rng = np.random.default_rng(71)
         nb = 7  # odd: the last wavefunction of a chunk stands alone in its transform
         x = real_waves(s, nb, rng, nspin)
@@ -58,10 +59,11 @@ def test_the_hamiltonian_on_the_half_sphere_equals_the_complex_one(nspin, batch)
         assert np.abs(got_tau32 - ref_tau).max() < 2e-5 * np.abs(ref_tau).max()
 
 
-@pytest.mark.parametrize("nspin,batch", [(1, 2), (2, 5)])
-def test_the_density_of_real_wavefunctions_equals_the_complex_one(nspin, batch):
+@pytest.mark.parametrize("nspin,batch,prune", [(1, 2, 1), (2, 5, 1), (1, 2, 0)])
+def test_the_density_of_real_wavefunctions_equals_the_complex_one(nspin, batch, prune):
     st = util.triclinic_sio()
-    with System(ecut=7.0, nspin=nspin, fft_batch=batch, nbands=12, **st) as s:
+    with System(ecut=7.0, nspin=nspin, fft_batch=batch, nbands=12, fft_prune=prune, **st) as s:
+        assert s.get_i("fft_prune") == prune
         rng = np.random.default_rng(73)
         nb = 5
         x = real_waves(s, nb, rng, nspin)

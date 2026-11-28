@@ -65,6 +65,8 @@ struct SystemParams {
   int real_gamma = -1;
   // real wavefunctions, single-precision phase: Rayleigh-Ritz problems solved in single precision (1) or double (0)
   int fp32_ritz = 1;
+  // real wavefunctions: transforms that skip the x slabs outside the wavefunction sphere (1) or full ones (0)
+  int fft_prune = 1;
   ScfOptions scf;
 };
 

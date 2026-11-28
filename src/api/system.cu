@@ -19,7 +19,8 @@ bool build_time_key(const std::string& key) {
   static const char* const names[] = {"ecut", "ecut_rho", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin",
                                       "chefsi_degree", "symmetry_all_translations", "gemm_emulation",
                                       "gemm_mantissa_bits", "xc", "eigensolver", "precision",
-                                      "tau_gradient_form", "real_gamma", "fp32_ritz"};
+                                      "tau_gradient_form", "real_gamma", "fp32_ritz",
+                                      "fft_prune"};
   for (const char* n : names)
     if (key == n) return true;
   return key.rfind("hubbard_u:", 0) == 0 || key.rfind("hubbard_shell:", 0) == 0;
@@ -82,6 +83,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "tau_gradient_form") params.tau_gradient_form = v;
   else if (key == "real_gamma") params.real_gamma = v;
   else if (key == "fp32_ritz") params.fp32_ritz = v;
+  else if (key == "fft_prune") params.fft_prune = v;
   else if (key == "symmetry_all_translations") symmetry_all_translations = v != 0;
   else if (key == "gemm_emulation") params.gemm_emulation = v;
   else if (key == "gemm_mantissa_bits") params.gemm_mantissa_bits = v;
@@ -273,6 +275,7 @@ void System::commit() {
   const bool mixed = params.precision == "mixed" && params.eigensolver == "lobpcg";
   if (gamma_real) {
     wfft_g = std::make_unique<WaveFft>(*dev, *basis_g, *fft, batch, wfft->buffer());
+    wfft_g->set_pruning(params.fft_prune != 0);
     nonlocal_g = std::make_unique<NonlocalProjectors>(*dev, *basis_g, *tables, species, *atoms, mixed);
     ham_g = std::make_unique<Hamiltonian>(*dev, *wfft_g, *nonlocal_g, params.nspin);
     density_g = std::make_unique<DensityBuilder>(*dev, *wfft_g, params.nspin);
@@ -519,6 +522,7 @@ i64 System::get_i(const std::string& key) const {
   if (key == "nproj") return (nonlocal ? nonlocal : nonlocal_g)->nproj();
   if (key == "nmax") return (nonlocal ? nonlocal : nonlocal_g)->nmax();
   if (key == "real_gamma") return gamma_real ? 1 : 0;
+  if (key == "fft_prune") return wfft_g && wfft_g->pruned() ? 1 : 0;
   if (key == "ultrasoft") return ultrasoft ? 1 : 0;
   if (key == "fft_batch") return wfft->batch();
   if (key == "nspecies") return static_cast<i64>(species.size());

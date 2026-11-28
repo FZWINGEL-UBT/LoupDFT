@@ -44,20 +44,22 @@ void Hamiltonian::apply_gamma(const Cplx<R>* x, Cplx<R>* out, int nband, const d
       const int nb = static_cast<int>(std::min<i64>(per_chunk, end - w0));
       const int nbox = tau ? nb : (nb + 1) / 2;
       wfft_.to_real_gamma(x, w0, nb, nband, tau);
+      const BoxLayout lay = wfft_.layout(nbox);
       if (tau) {
         // box = psi + i T psi  ->  (a psi + (vtau / 2) T psi) + i (vtau / 2) psi
         parallel_for(dev_, static_cast<i64>(nbox) * n, [=] __device__(i64 i) {
-          const i64 r = i % n;
-          const R psi = box[i].re, tpsi = box[i].im;
+          const i64 r = i % n, e = lay.at(i / n, r);
+          const R psi = box[e].re, tpsi = box[e].im;
           const R v = static_cast<R>(a_s[r] * inv_n), t = static_cast<R>(0.5 * t_s[r] * inv_n);
-          box[i] = Cplx<R>{psi * v + tpsi * t, psi * t};
+          box[e] = Cplx<R>{psi * v + tpsi * t, psi * t};
         });
       } else {
         parallel_for(dev_, static_cast<i64>(nbox) * n, [=] __device__(i64 i) {
-          box[i] = box[i] * static_cast<R>(a_s[i % n] * inv_n);
+          const i64 r = i % n, e = lay.at(i / n, r);
+          box[e] = box[e] * static_cast<R>(a_s[r] * inv_n);
         });
       }
-      wfft_.to_recip<R>(nbox);
+      wfft_.to_recip_gamma<R>(nbox);
       parallel_for(dev_, static_cast<i64>(nb) * npw, [=] __device__(i64 i) {
         const int g = static_cast<int>(i % npw);
         const i64 j = i / npw, w = w0 + j;
@@ -66,10 +68,11 @@ void Hamiltonian::apply_gamma(const Cplx<R>* x, Cplx<R>* out, int nband, const d
         if (idx >= 0) {
           const R t = static_cast<R>(kin[g]);
           if (tau) {
-            const Cplx<R>* b = box + j * n;
-            val = gamma_gather(b, idx, cidx[g], false, g == 0) + gamma_gather(b, idx, cidx[g], true, g == 0) * t;
+            const i64 e = lay.at(j, idx), ec = lay.at(j, cidx[g]);
+            val = gamma_gather(box, e, ec, false, g == 0) + gamma_gather(box, e, ec, true, g == 0) * t;
           } else {
-            val = gamma_gather(box + (j / 2) * n, idx, cidx[g], (j & 1) != 0, g == 0);
+            const i64 e = lay.at(j / 2, idx), ec = lay.at(j / 2, cidx[g]);
+            val = gamma_gather(box, e, ec, (j & 1) != 0, g == 0);
           }
           if (kinetic) val = val + x[w * npw + g] * t;
         }
