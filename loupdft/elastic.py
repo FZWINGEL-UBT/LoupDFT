@@ -57,12 +57,18 @@ class _Strainer:
     def _parent_for(self, s):
         if not self.parent_tried:
             self.parent_tried = True
-            p = System(**self.params, **self.st)
-            same = p.nk == s.nk and np.allclose(p.kpoints[0], s.kpoints[0], atol=1e-12)
-            if same and p.scf(**self.scf)["converged"]:
-                self.parent = p
-            else:
-                p.close()
+            # what System.adopt is built for: mixed precision, no Hubbard shells; a strained cell of lower
+            # symmetry finds its extra k-points in the reference's stars without spin, and needs the same
+            # k-points with it
+            fits = self.params.get("precision", "mixed") == "mixed" and not any(
+                str(k).startswith("hubbard_u") for k in self.params)
+            if fits:
+                p = System(**self.params, **self.st)
+                same = p.nk == s.nk and np.allclose(p.kpoints[0], s.kpoints[0], atol=1e-12)
+                if (same or self.params.get("nspin", 1) == 1) and p.scf(**self.scf)["converged"]:
+                    self.parent = p
+                else:
+                    p.close()
         return self.parent
 
     def stress(self, voigt) -> np.ndarray:
