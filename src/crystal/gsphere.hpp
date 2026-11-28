@@ -20,6 +20,9 @@ struct GSphere {
 // All integer m with |(k + m) B|^2 <= q2max, sorted by |q|^2, ties by Miller index.
 GSphere enumerate_sphere(const Lattice& lat, const Vec3& kfrac, double q2max);
 
+// Recompute q and q2 of the same Miller indices in another lattice (the plane-wave set is kept).
+void recompute_cartesian(GSphere& sphere, const Lattice& lat, const Vec3& kfrac);
+
 // Smallest n >= `n` whose prime factors are 2, 3 and 5.
 int good_fft_order(int n);
 

@@ -1,0 +1,45 @@
+// Layer 5 (derived): the stress tensor of a converged ground state (norm-conserving),
+//   sigma_ab = -(1 / Omega) dE / d eps_ab     (Ha/Bohr^3; a negative diagonal is compression),
+// the derivative being taken at fixed plane-wave coefficients (constant set of plane waves).
+//
+//   kinetic    (1/Omega) sum_ks w f sum_G q_a q_b |c|^2,  q = k + G
+//   Hartree    delta_ab E_H / Omega - 4 pi sum_G |rho(G)|^2 G_a G_b / G^4
+//   local      delta_ab E_loc / Omega + (1/Omega) sum_G Re[conj(rho(G)) sum_s S_s(G) v_s'(|G|)] G_a G_b / |G|
+//   XC         -(1/Omega) [ delta_ab int (e - v rho - 2 v_sigma sigma) - 2 int v_sigma d_a rho d_b rho ]
+//   core       (1/Omega) sum_G Re[conj(v_xc(G)) sum_s S_s(G) 4 pi rho_c,s'(|G|)] G_a G_b / |G|
+//   non-local  -(1/Omega) sum_ks w f 2 Re sum_i conj(dP_i^ab) (D P)_i,  dP^ab = (dB / d eps_ab)^H psi
+//   Ewald      (Ewald::compute)
+#pragma once
+#include "core/device.hpp"
+#include "core/mat3.hpp"
+#include "crystal/atom_list.hpp"
+#include "operators/effective_potential.hpp"
+#include "operators/hamiltonian.hpp"
+#include "operators/ionic_fields.hpp"
+#include "operators/rho_grid.hpp"
+#include "operators/species_tables.hpp"
+
+namespace ldft {
+
+struct StressTerms {
+  Mat3 kinetic{}, hartree{}, local{}, xc{}, core{}, nonlocal{}, ewald{}, total{};
+};
+
+class Stress {
+ public:
+  Stress(Device& dev, RhoGrid& grid, const IonicFields& ions, EffectivePotential& potential, const Hamiltonian& ham,
+         const AtomList& atoms, const SpeciesTables& tables);
+
+  StressTerms compute(const c64* psi, const double* weight, int nband, const double* rho);
+
+ private:
+  Device& dev_;
+  RhoGrid& grid_;
+  const IonicFields& ions_;
+  EffectivePotential& potential_;
+  const Hamiltonian& ham_;
+  const AtomList& atoms_;
+  const SpeciesTables& tables_;
+};
+
+}  // namespace ldft

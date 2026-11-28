@@ -17,6 +17,12 @@ class XcGrid {
   // Writes vxc[nspin][nfft] (if not null) and returns E_xc (Ha). rho_core may be null.
   double evaluate(const double* rho, const double* rho_core, double* vxc);
 
+  // dE_xc / d eps_ab for strain at fixed plane-wave coefficients of the total density (valence + core),
+  // as six components (xx, yy, zz, yz, xz, xy) in Ha:
+  //   delta_ab int (e - sum_s v_s rho_s - 2 sum v_ss' sigma_ss') - 2 int sum v_ss' d_a rho_s d_b rho_s'
+  // The explicit strain dependence of the core charge is a separate term (Stress).
+  void strain_derivative(const double* rho, const double* rho_core, double* out6);
+
  private:
   Device& dev_;
   RhoGrid& grid_;

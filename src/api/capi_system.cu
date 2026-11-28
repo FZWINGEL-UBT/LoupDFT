@@ -73,6 +73,18 @@ int ldft_system_get_array(const ldft_system* s, const char* name, int index, voi
 
 }  // extern "C"
 
+extern "C" int ldft_system_set_basis_cell(ldft_system* s, const double* cell) {
+  return guarded([&] {
+    for (int i = 0; i < 3; ++i)
+      for (int j = 0; j < 3; ++j) s->sys.basis_cell.m[i][j] = cell[3 * i + j];
+    s->sys.have_basis_cell = true;
+  });
+}
+
+extern "C" int ldft_system_forces(ldft_system* s) {
+  return guarded([&] { s->sys.forces_and_stress(); });
+}
+
 extern "C" int ldft_system_scf(ldft_system* s) {
   return guarded([&] { s->sys.scf(); });
 }

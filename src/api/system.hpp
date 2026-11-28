@@ -15,6 +15,8 @@
 #include "crystal/pw_basis.hpp"
 #include "crystal/atom_list.hpp"
 #include "crystal/species.hpp"
+#include "derived/forces.hpp"
+#include "derived/stress.hpp"
 #include "numerics/fft3d.hpp"
 #include "operators/density.hpp"
 #include "operators/effective_potential.hpp"
@@ -46,6 +48,8 @@ class System {
   // ---- inputs ----
   Mat3 cell{};
   bool have_cell = false;
+  Mat3 basis_cell{};  // optional: the cell whose plane-wave sets are used (constant basis under strain)
+  bool have_basis_cell = false;
   std::vector<Species> species;
   std::vector<int> atom_species;
   std::vector<Vec3> atom_frac;
@@ -85,6 +89,12 @@ class System {
 
   // Run the self-consistent field loop with the current parameters; results in last_scf.
   void scf();
+  // Forces and stress of the last SCF state; results in last_forces / last_stress.
+  void forces_and_stress();
+  std::unique_ptr<Forces> forces;
+  std::unique_ptr<Stress> stress;
+  ForceTerms last_forces;
+  StressTerms last_stress;
   int nbands = 0;
 
   // Operator-level test entry: runs the named operator on host buffers (sizes are checked).

@@ -19,7 +19,7 @@ class System:
     """
 
     def __init__(self, cell, species: Sequence[str], atom_species, frac, ecut: float, kpts=None, weights=None,
-                 **params):
+                 basis_cell=None, **params):
         L = lib()
         L.ldft_system_new.restype = ctypes.c_void_p
         self._h = ctypes.c_void_p(L.ldft_system_new())
@@ -31,6 +31,9 @@ class System:
         self.frac = np.ascontiguousarray(frac, dtype=np.float64).reshape(-1, 3)
         self.ecut = float(ecut)
         check(L.ldft_system_set_cell(self._h, ptr(self.cell)))
+        if basis_cell is not None:
+            bc = np.ascontiguousarray(basis_cell, dtype=np.float64).reshape(3, 3)
+            check(L.ldft_system_set_basis_cell(self._h, ptr(bc)))
         for p in self.species:
             check(L.ldft_system_add_species(self._h, p.encode()))
         check(L.ldft_system_set_atoms(self._h, len(self.atom_species), ptr(self.atom_species), ptr(self.frac)))
@@ -149,3 +152,14 @@ class System:
         res["eigenvalues"] = self.array("eigenvalues", np.float64, (nks, nb))
         res["occupations"] = self.array("occupations", np.float64, (nks, nb))
         return res
+
+    def forces_and_stress(self) -> dict:
+        """Forces (natoms, 3) in Ha/Bohr and stress (3, 3) in Ha/Bohr^3 of the last SCF state, with terms."""
+        check(lib().ldft_system_forces(self._h))
+        nat = len(self.atom_species)
+        out = {"forces": self.array("forces", np.float64, (nat, 3)), "stress": self.array("stress", np.float64, (3, 3))}
+        for t in ("ewald", "local", "core", "nonlocal"):
+            out["forces_" + t] = self.array("forces_" + t, np.float64, (nat, 3))
+        for t in ("kinetic", "hartree", "local", "xc", "core", "nonlocal", "ewald"):
+            out["stress_" + t] = self.array("stress_" + t, np.float64, (3, 3))
+        return out

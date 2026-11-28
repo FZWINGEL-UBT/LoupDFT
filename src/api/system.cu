@@ -69,7 +69,10 @@ void System::commit() {
     nelec += species[atom_species[a]].zval;
   }
   dev = std::make_unique<Device>(static_cast<std::size_t>(params.arena_mb * 1048576.0));
-  basis = std::make_unique<PwBasis>(*dev, lat, params.ecut, kfrac, kweight, params.fft);
+  Lattice blat;
+  if (have_basis_cell) blat = Lattice(basis_cell);
+  basis = std::make_unique<PwBasis>(*dev, lat, params.ecut, kfrac, kweight, params.fft,
+                                    have_basis_cell ? &blat : nullptr);
 
   const double qmax_rho = std::sqrt(8.0 * params.ecut) * 1.1;
   const double qmax_wfc = std::sqrt(2.0 * params.ecut) * 1.1;
@@ -109,6 +112,14 @@ void System::commit() {
   davidson = std::make_unique<Davidson>(*dev, *ham, nbands);
   scf_driver = std::make_unique<ScfDriver>(*dev, *grid, *ions, *potential, *ham, *density, *davidson, *atoms, *tables,
                                            nelec);
+}
+
+void System::forces_and_stress() {
+  LDFT_REQUIRE(committed() && last_scf.iterations > 0, "run the SCF before asking for forces");
+  if (!forces) forces = std::make_unique<Forces>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
+  if (!stress) stress = std::make_unique<Stress>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
+  last_forces = forces->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho());
+  last_stress = stress->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho());
 }
 
 void System::scf() {
@@ -190,6 +201,27 @@ void System::get_array(const std::string& name, int index, void* buf, i64 bytes)
     dev->download(buf, src, static_cast<std::size_t>(n));
   };
   const i64 nk = basis->nk(), np = basis->npw_pad(), ng = basis->ng();
+  auto vec3s = [&](const std::vector<Vec3>& v) {
+    LDFT_REQUIRE(static_cast<i64>(v.size() * 24) == bytes, "array '" << name << "' has " << v.size() * 24 << " bytes, buffer has " << bytes);
+    std::memcpy(buf, v.data(), static_cast<std::size_t>(bytes));
+  };
+  auto mat3 = [&](const Mat3& m) {
+    LDFT_REQUIRE(bytes == 72, "array '" << name << "' has 72 bytes, buffer has " << bytes);
+    std::memcpy(buf, m.m, 72);
+  };
+  if (name == "forces") return vec3s(last_forces.total);
+  if (name == "forces_ewald") return vec3s(last_forces.ewald);
+  if (name == "forces_local") return vec3s(last_forces.local);
+  if (name == "forces_core") return vec3s(last_forces.core);
+  if (name == "forces_nonlocal") return vec3s(last_forces.nonlocal);
+  if (name == "stress") return mat3(last_stress.total);
+  if (name == "stress_kinetic") return mat3(last_stress.kinetic);
+  if (name == "stress_hartree") return mat3(last_stress.hartree);
+  if (name == "stress_local") return mat3(last_stress.local);
+  if (name == "stress_xc") return mat3(last_stress.xc);
+  if (name == "stress_core") return mat3(last_stress.core);
+  if (name == "stress_nonlocal") return mat3(last_stress.nonlocal);
+  if (name == "stress_ewald") return mat3(last_stress.ewald);
   if (name == "rho_miller") return copy_host(basis->rho_sphere().miller, buf, bytes, name);
   if (name == "eigenvalues") return copy_host(last_scf.eigenvalues, buf, bytes, name);
   if (name == "occupations") return copy_host(last_scf.occupations, buf, bytes, name);

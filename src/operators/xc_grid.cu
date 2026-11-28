@@ -85,4 +85,56 @@ double XcGrid::evaluate(const double* rho, const double* rho_core, double* vxc) 
   return exc;
 }
 
+void XcGrid::strain_derivative(const double* rho, const double* rho_core, double* out6) {
+  const i64 n = grid_.nfft();
+  const int nspin = nspin_;
+  const int id = xc_id_;
+  const bool gga = xc_is_gga(id);
+  const bool have_core = rho_core != nullptr;
+  const double dvol = grid_.basis().lattice().volume() / static_cast<double>(n);
+  ArenaScope scope(dev_.arena());
+  Arena& ar = dev_.arena();
+  double* rt = ar.alloc<double>(nspin * n);
+  parallel_for(dev_, nspin * n, [=] __device__(i64 i) {
+    rt[i] = rho[i] + (have_core ? rho_core[i % n] / nspin : 0.0);
+  });
+  double* grad = nullptr;
+  if (gga) {
+    grad = ar.alloc<double>(nspin * 3 * n);
+    c64* rg = ar.alloc<c64>(grid_.ng());
+    for (int s = 0; s < nspin; ++s) {
+      grid_.r_to_g(rt + s * n, rg);
+      grid_.grad_g_to_r(rg, grad + s * 3 * n);
+    }
+  }
+  const auto sum = reduce_sum<6>(dev_, n, [=] __device__(i64 r, double* acc) {
+    double ra, rb, ga[3] = {0.0, 0.0, 0.0}, gb[3] = {0.0, 0.0, 0.0};
+    if (nspin == 1) {
+      ra = rb = 0.5 * rt[r];
+      if (gga)
+        for (int a = 0; a < 3; ++a) ga[a] = gb[a] = 0.5 * grad[a * n + r];
+    } else {
+      ra = rt[r];
+      rb = rt[n + r];
+      if (gga)
+        for (int a = 0; a < 3; ++a) {
+          ga[a] = grad[a * n + r];
+          gb[a] = grad[(3 + a) * n + r];
+        }
+    }
+    const double saa = ga[0] * ga[0] + ga[1] * ga[1] + ga[2] * ga[2];
+    const double sab = ga[0] * gb[0] + ga[1] * gb[1] + ga[2] * gb[2];
+    const double sbb = gb[0] * gb[0] + gb[1] * gb[1] + gb[2] * gb[2];
+    const XcPoint p = xc_point(id, ra, rb, saa, sab, sbb);
+    const double iso = p.e - p.vra * ra - p.vrb * rb - 2.0 * (p.vsaa * saa + p.vsab * sab + p.vsbb * sbb);
+    const int ia[6] = {0, 1, 2, 1, 0, 0}, ib[6] = {0, 1, 2, 2, 2, 1};
+    for (int c = 0; c < 6; ++c) {
+      const int a = ia[c], b = ib[c];
+      const double aniso = p.vsaa * ga[a] * ga[b] + 0.5 * p.vsab * (ga[a] * gb[b] + ga[b] * gb[a]) + p.vsbb * gb[a] * gb[b];
+      acc[c] += (a == b ? iso : 0.0) - 2.0 * aniso;
+    }
+  });
+  for (int c = 0; c < 6; ++c) out6[c] = sum[c] * dvol;
+}
+
 }  // namespace ldft

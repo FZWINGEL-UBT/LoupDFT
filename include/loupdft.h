@@ -54,6 +54,15 @@ int ldft_system_commit(ldft_system* s);
  * mix_history, eig_iter, seed, verbose, start_mag:<species>. */
 int ldft_system_scf(ldft_system* s);
 
+/* Optional, before commit: the cell whose plane-wave sets and FFT grid are used, while wave vectors follow
+ * the actual cell. Keeps the basis constant under strain (finite-difference stress, variable-cell work). */
+int ldft_system_set_basis_cell(ldft_system* s, const double* cell);
+
+/* Forces and stress of the last SCF state. Arrays: forces [natoms][3] (Ha/Bohr), stress [3][3] (Ha/Bohr^3,
+ * sigma = -(1/Omega) dE/d eps), and their terms forces_ewald/local/core/nonlocal,
+ * stress_kinetic/hartree/local/xc/core/nonlocal/ewald. */
+int ldft_system_forces(ldft_system* s);
+
 /* Introspection (tests and tools): named integers, reals and arrays of a committed system. */
 int ldft_system_get_i(const ldft_system* s, const char* key, int64_t* value);
 int ldft_system_get_d(const ldft_system* s, const char* key, double* value);

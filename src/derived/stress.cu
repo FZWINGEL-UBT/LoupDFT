@@ -1,0 +1,200 @@
+#include "derived/stress.hpp"
+
+#include <cmath>
+#include <vector>
+
+#include "core/parallel_for.cuh"
+#include "numerics/blas.hpp"
+#include "operators/ewald.hpp"
+
+namespace ldft {
+namespace {
+
+// components (xx, yy, zz, yz, xz, xy)
+const int kA[6] = {0, 1, 2, 1, 0, 0};
+const int kB[6] = {0, 1, 2, 2, 2, 1};
+
+Mat3 from6(const double* v, double scale) {
+  Mat3 m{};
+  for (int c = 0; c < 6; ++c) m.m[kA[c]][kB[c]] = m.m[kB[c]][kA[c]] = v[c] * scale;
+  return m;
+}
+
+}  // namespace
+
+Stress::Stress(Device& dev, RhoGrid& grid, const IonicFields& ions, EffectivePotential& potential,
+               const Hamiltonian& ham, const AtomList& atoms, const SpeciesTables& tables)
+    : dev_(dev), grid_(grid), ions_(ions), potential_(potential), ham_(ham), atoms_(atoms), tables_(tables) {}
+
+StressTerms Stress::compute(const c64* psi, const double* weight, int nband, const double* rho) {
+  const PwBasis& basis = grid_.basis();
+  const i64 n = grid_.nfft();
+  const int ng = grid_.ng(), nspin = potential_.nspin(), natoms = atoms_.natoms();
+  const int nk = basis.nk(), npw = basis.npw_pad(), nks = ham_.nks();
+  const i64 nvec = static_cast<i64>(nks) * nband;
+  const double vol = basis.lattice().volume();
+  StressTerms out;
+  ArenaScope scope(dev_.arena());
+  Arena& ar = dev_.arena();
+
+  // ---- Ewald ----
+  std::vector<double> z(natoms);
+  for (int a = 0; a < natoms; ++a) z[a] = tables_.zval(atoms_.species()[a]);
+  out.ewald = Ewald::compute(basis.lattice(), atoms_.cart(), z).stress;
+
+  // ---- kinetic ----
+  {
+    const double* kpg = basis.d_kpg();
+    const auto s = reduce_sum<6>(dev_, nvec * npw, [=] __device__(i64 i, double* acc) {
+      const int g = static_cast<int>(i % npw);
+      const i64 w = i / npw;
+      const int ik = static_cast<int>((w / nband) % nk);
+      const double* q = kpg + (static_cast<i64>(ik) * npw + g) * 3;
+      const double c2 = weight[w] * norm2(psi[i]);
+      acc[0] += c2 * q[0] * q[0];
+      acc[1] += c2 * q[1] * q[1];
+      acc[2] += c2 * q[2] * q[2];
+      acc[3] += c2 * q[1] * q[2];
+      acc[4] += c2 * q[0] * q[2];
+      acc[5] += c2 * q[0] * q[1];
+    });
+    out.kinetic = from6(s.data(), 1.0 / vol);
+  }
+
+  // ---- Hartree, local and core terms on the density sphere ----
+  double* rtot = ar.alloc<double>(n);
+  parallel_for(dev_, n, [=] __device__(i64 r) { rtot[r] = nspin == 1 ? rho[r] : rho[r] + rho[n + r]; });
+  c64* rho_g = ar.alloc<c64>(ng);
+  grid_.r_to_g(rtot, rho_g);
+  const bool core = ions_.has_core();
+  c64* vxc_g = ar.alloc_zero<c64>(ng);
+  if (core) {
+    double* vxc = ar.alloc<double>(nspin * n);
+    potential_.xc().evaluate(rho, ions_.rho_core_r(), vxc);
+    parallel_for(dev_, n, [=] __device__(i64 r) { rtot[r] = nspin == 1 ? vxc[r] : 0.5 * (vxc[r] + vxc[n + r]); });
+    grid_.r_to_g(rtot, vxc_g);
+  }
+  {
+    const double* gv = basis.d_rho_g();
+    const double* g2v = basis.d_rho_g2();
+    const double* cart = atoms_.d_cart();
+    const i32* spec = atoms_.d_species();
+    const SpeciesView* sv = tables_.d_species();
+    const int nsp = tables_.nspecies();
+    const c64* vloc = ions_.vloc_g();
+    // acc: 0..5 Hartree anisotropic, 6..11 local anisotropic, 12 E_H / (Omega/2), 13 E_loc / Omega ... core 14, 15 unused
+    // (the core term is reduced separately below to stay within 16 accumulators)
+    const auto s = reduce_sum<14>(dev_, ng, [=] __device__(i64 g, double* acc) {
+      const double g2 = g2v[g];
+      acc[13] += rho_g[g].re * vloc[g].re + rho_g[g].im * vloc[g].im;
+      if (g2 < 1e-14) return;
+      const double q = sqrt(g2);
+      const double gx = gv[3 * g], gy = gv[3 * g + 1], gz = gv[3 * g + 2];
+      const double gg[6] = {gx * gx, gy * gy, gz * gz, gy * gz, gx * gz, gx * gy};
+      const double r2 = norm2(rho_g[g]);
+      const double fourpi = 4.0 * 3.14159265358979323846;
+      acc[12] += fourpi * r2 / g2;
+      const double h = -fourpi * r2 / (g2 * g2);
+      // structure factors per species
+      double sre[kMaxSpecies], sim[kMaxSpecies];
+      for (int t = 0; t < nsp; ++t) sre[t] = sim[t] = 0.0;
+      for (int a = 0; a < natoms; ++a) {
+        double sn, cs;
+        sincos(gx * cart[3 * a] + gy * cart[3 * a + 1] + gz * cart[3 * a + 2], &sn, &cs);
+        sre[spec[a]] += cs;
+        sim[spec[a]] -= sn;
+      }
+      double loc = 0.0;
+      for (int t = 0; t < nsp; ++t) {
+        double dv;
+        table_eval(sv[t].vloc_sr, q, &dv);
+        dv = fourpi * (dv + sv[t].zval * exp(-0.25 * g2) * (0.5 / q + 2.0 / (q * g2)));
+        loc += dv * (rho_g[g].re * sre[t] + rho_g[g].im * sim[t]);
+      }
+      loc /= q;
+      for (int c = 0; c < 6; ++c) {
+        acc[c] += h * gg[c];
+        acc[6 + c] += loc * gg[c];
+      }
+    });
+    const double e_h = 0.5 * vol * s[12];
+    const double e_loc = vol * s[13];
+    double hart[6], loc[6];
+    for (int c = 0; c < 6; ++c) {
+      hart[c] = s[c] + (kA[c] == kB[c] ? e_h / vol : 0.0);
+      loc[c] = s[6 + c] / vol + (kA[c] == kB[c] ? e_loc / vol : 0.0);
+    }
+    out.hartree = from6(hart, 1.0);
+    out.local = from6(loc, 1.0);
+
+    if (core) {
+      const auto sc = reduce_sum<6>(dev_, ng, [=] __device__(i64 g, double* acc) {
+        const double g2 = g2v[g];
+        if (g2 < 1e-14) return;
+        const double q = sqrt(g2);
+        const double gx = gv[3 * g], gy = gv[3 * g + 1], gz = gv[3 * g + 2];
+        const double gg[6] = {gx * gx, gy * gy, gz * gz, gy * gz, gx * gz, gx * gy};
+        double sre[kMaxSpecies], sim[kMaxSpecies];
+        for (int t = 0; t < nsp; ++t) sre[t] = sim[t] = 0.0;
+        for (int a = 0; a < natoms; ++a) {
+          double sn, cs;
+          sincos(gx * cart[3 * a] + gy * cart[3 * a + 1] + gz * cart[3 * a + 2], &sn, &cs);
+          sre[spec[a]] += cs;
+          sim[spec[a]] -= sn;
+        }
+        double val = 0.0;
+        for (int t = 0; t < nsp; ++t) {
+          if (!sv[t].nlcc) continue;
+          double dc;
+          table_eval(sv[t].rho_core, q, &dc);
+          val += 4.0 * 3.14159265358979323846 * dc * (vxc_g[g].re * sre[t] + vxc_g[g].im * sim[t]);
+        }
+        val /= q;
+        for (int c = 0; c < 6; ++c) acc[c] += val * gg[c];
+      });
+      out.core = from6(sc.data(), 1.0 / vol);
+    }
+  }
+
+  // ---- exchange-correlation ----
+  {
+    double d6[6];
+    potential_.xc().strain_derivative(rho, core ? ions_.rho_core_r() : nullptr, d6);
+    out.xc = from6(d6, -1.0 / vol);
+  }
+
+  // ---- non-local ----
+  const NonlocalProjectors& nl = ham_.nonlocal();
+  const int nproj = nl.nproj();
+  if (nproj > 0) {
+    const i64 sx = static_cast<i64>(nband) * npw, sp = static_cast<i64>(nband) * nproj;
+    c64* p = ar.alloc<c64>(nvec * nproj);
+    c64* dp = ar.alloc<c64>(nvec * nproj);
+    c64* dps = ar.alloc<c64>(nvec * nproj);
+    c64* dtab = ar.alloc<c64>(static_cast<i64>(nk) * nproj * npw);
+    for (int s = 0; s < nspin; ++s)
+      gemm_batched(dev_, 'C', 'N', nproj, nband, npw, c64{1.0, 0.0}, nl.d_table(), npw, nl.table_stride(),
+                   psi + s * nk * sx, npw, sx, c64{0.0, 0.0}, p + s * nk * sp, nproj, sp, nk);
+    nl.apply_d(p, dp, nvec, nband);
+    double v6[6];
+    for (int c = 0; c < 6; ++c) {
+      nl.strain_table(atoms_, kA[c], kB[c], dtab);
+      for (int s = 0; s < nspin; ++s)
+        gemm_batched(dev_, 'C', 'N', nproj, nband, npw, c64{1.0, 0.0}, dtab, npw, nl.table_stride(),
+                     psi + s * nk * sx, npw, sx, c64{0.0, 0.0}, dps + s * nk * sp, nproj, sp, nk);
+      const auto s2 = reduce_sum<1>(dev_, nvec * nproj, [=] __device__(i64 i, double* acc) {
+        acc[0] += weight[i / nproj] * (dps[i].re * dp[i].re + dps[i].im * dp[i].im);
+      });
+      v6[c] = 2.0 * s2[0];
+    }
+    out.nonlocal = from6(v6, -1.0 / vol);
+  }
+
+  for (int i = 0; i < 3; ++i)
+    for (int j = 0; j < 3; ++j)
+      out.total.m[i][j] = out.kinetic.m[i][j] + out.hartree.m[i][j] + out.local.m[i][j] + out.xc.m[i][j] +
+                          out.core.m[i][j] + out.nonlocal.m[i][j] + out.ewald.m[i][j];
+  return out;
+}
+
+}  // namespace ldft

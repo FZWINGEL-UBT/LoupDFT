@@ -8,8 +8,9 @@
 namespace ldft {
 
 PwBasis::PwBasis(Device& dev, const Lattice& lat, double ecut, const std::vector<Vec3>& kfrac,
-                 const std::vector<double>& kweight, std::array<int, 3> fft_dims)
+                 const std::vector<double>& kweight, std::array<int, 3> fft_dims, const Lattice* basis_lat)
     : lat_(lat), ecut_(ecut), kfrac_(kfrac), kweight_(kweight) {
+  const Lattice& ref = basis_lat ? *basis_lat : lat;
   LDFT_REQUIRE(ecut > 0.0, "plane-wave cutoff must be positive");
   LDFT_REQUIRE(!kfrac.empty() && kfrac.size() == kweight.size(), "k-points and weights do not match");
   double wsum = 0.0;
@@ -17,7 +18,8 @@ PwBasis::PwBasis(Device& dev, const Lattice& lat, double ecut, const std::vector
   LDFT_REQUIRE(std::fabs(wsum - 1.0) < 1e-10, "k-point weights must sum to 1 (sum = " << wsum << ")");
 
   // density sphere: |G|^2 / 2 <= 4 ecut
-  rho_ = enumerate_sphere(lat, {{0.0, 0.0, 0.0}}, 8.0 * ecut);
+  rho_ = enumerate_sphere(ref, {{0.0, 0.0, 0.0}}, 8.0 * ecut);
+  if (basis_lat) recompute_cartesian(rho_, lat, {{0.0, 0.0, 0.0}});
   const auto min_dims = fft_dims_for(rho_);
   if (fft_dims[0] == 0 && fft_dims[1] == 0 && fft_dims[2] == 0) {
     dims_ = min_dims;
@@ -27,7 +29,8 @@ PwBasis::PwBasis(Device& dev, const Lattice& lat, double ecut, const std::vector
   assign_fft_index(rho_, dims_);
 
   for (const Vec3& k : kfrac) {
-    spheres_.push_back(enumerate_sphere(lat, k, 2.0 * ecut));
+    spheres_.push_back(enumerate_sphere(ref, k, 2.0 * ecut));
+    if (basis_lat) recompute_cartesian(spheres_.back(), lat, k);
     assign_fft_index(spheres_.back(), dims_);
     npw_max_ = std::max(npw_max_, spheres_.back().n());
   }

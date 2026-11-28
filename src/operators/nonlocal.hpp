@@ -38,6 +38,10 @@ class NonlocalProjectors {
   // (w runs over [nks][nband] flattened; spin of w = (w / nband) / nk selects the spin block of D).
   void apply_d(const c64* p, c64* dp, i64 nvec, int nband) const;
 
+  // Strain derivative of the table, d B / d eps_ab (symmetric strain), into out[nk][nproj][npw_pad]:
+  //   -1/2 delta_ab B - 1/2 (q_b d/dq_a + q_a d/dq_b) of the radial-angular factor, times the phase.
+  void strain_table(const AtomList& atoms, int a, int b, c64* out) const;
+
   const std::vector<int>& proj_atom() const { return proj_atom_; }
   const double* d_dmat() const { return d_dmat_; }
 

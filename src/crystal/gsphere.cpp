@@ -52,6 +52,14 @@ GSphere enumerate_sphere(const Lattice& lat, const Vec3& k, double q2max) {
   return s;
 }
 
+void recompute_cartesian(GSphere& s, const Lattice& lat, const Vec3& k) {
+  for (int i = 0; i < s.n(); ++i) {
+    const Vec3 q = lat.recip_to_cart({{k[0] + s.miller[3 * i], k[1] + s.miller[3 * i + 1], k[2] + s.miller[3 * i + 2]}});
+    for (int a = 0; a < 3; ++a) s.q[3 * i + a] = q[a];
+    s.q2[i] = dot(q, q);
+  }
+}
+
 int good_fft_order(int n) {
   for (int m = std::max(n, 1);; ++m) {
     int r = m;

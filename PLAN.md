@@ -58,8 +58,8 @@ A file includes only its own layer and lower ones. One class per file.
 | G3 | LDA (PZ, PW92) and PBE kernels | hand-written NumPy formulas, 200k samples per functional: energy 1e-11 relative, derivatives 1e-11 energy-weighted; grid potential is the functional derivative (finite differences) | passed without Libxc (tests/test_g3_xc_points.py); Libxc comparison and r2SCAN open |
 | G4 | kinetic + local + non-local `H psi`, density | explicit dense plane-wave matrices (NumPy reference), 1e-11 relative | passed (tests/test_g4_hamiltonian.py) |
 | G5 | fixed-potential diagonalisation | dense `eigh` of the reference Hamiltonian, 1e-10 Ha | passed (tests/test_g5_eigensolver.py) |
-| G5 | SCF free energy | Quantum ESPRESSO 7.5 (`~/wei-qe-7.5`), bound 1e-7 Ha/atom | passed for 9 insulating cases, measured 2e-9 to 7e-9 Ha/atom (tests/test_g5_scf_qe.py); metals and spin open |
-| G6 | forces, stress | central finite differences, 1e-6 Ha/Bohr and Ha/Bohr^3 | open |
+| G5 | SCF free energy | Quantum ESPRESSO 7.5 (`~/wei-qe-7.5`), bound 1e-7 Ha/atom | passed for 15 cases: 9 insulators (2e-9 to 7e-9 Ha/atom), Li with four smearings (2.7e-8), spin-polarised Fe with core correction (5e-9, 8e-9) (tests/test_g5_scf_qe.py) |
+| G6 | forces, stress | central finite differences of the SCF free energy, 1e-6 Ha/Bohr and Ha/Bohr^3 (stress at a constant plane-wave set); QE forces and stress, 1e-6 | passed for LDA and PBE, core correction, triclinic cell, metal with smearing (16 tests, tests/test_g6_forces_stress.py); stress agrees with QE to 3e-9 Ha/Bohr^3. Spin-polarised and r2SCAN cases open |
 
 ## 5. Deviations from the blueprint (and why)
 
@@ -86,6 +86,8 @@ A file includes only its own layer and lower ones. One class per file.
   occupations, Anderson mixing, SCF. First end-to-end comparison with QE: 75 tests in the suite.
   What the oracle taught (each measured, see section 8): QE's PW92 constants, QE's Simpson rule for an
   even number of points, and that QE's table interpolation is not a limit at 1e-9 Ha.
+- 28 Nov 2026: analytic forces and stress (all norm-conserving terms incl. GGA and core correction), the
+  constant-basis option for strained cells; G5 extended to metals and spin, G6 passed. 106 tests.
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -101,5 +103,13 @@ A file includes only its own layer and lower ones. One class per file.
   1e-9 Ha (LiF, Si), so it was removed again.
 - **Energy terms.** Only the total free energy is stationary. QE's printed one-electron, Hartree and XC
   terms differ from the engine's by up to 7e-7 Ha while the totals agree to 7e-9 Ha.
+- **PZ81 is discontinuous at rs = 1.** The two branches of the Perdew-Zunger 1981 correlation differ by
+  3.2e-5 Ha per electron where they meet. On a grid, every point whose density crosses 3/(4 pi) = 0.2387
+  shifts E_xc by a step (9e-8 Ha in Li2O at 18 Ha cutoff), so finite differences of the energy are noisy
+  for systems with such densities (Li 1s, O, F), while the analytic force is the derivative between steps.
+  Finite-difference tests use PW92 or PBE for those systems.
+- **Net force.** QE subtracts the mean force. The engine reports the raw analytic derivative, which carries
+  the grid's egg-box net force (7e-4 Ha/Bohr for LiF with core correction at 18 Ha cutoff); comparisons
+  with QE remove the mean.
 - **Eigensolver.** The two-block Davidson (X, W) reduces residuals by about 0.65 per iteration from random
   vectors; a faster scheme (a third block or Chebyshev filtering) belongs to the performance stage.

@@ -19,8 +19,10 @@ inline constexpr double kPadKinetic = 1.0e30;
 class PwBasis {
  public:
   // fft_dims: all zero to choose the smallest grid that holds the density sphere.
+  // basis_lat: if given, the plane-wave sets (Miller indices) and the grid are those of this lattice at
+  // the cutoff, and only the wave vectors are taken from lat: a constant basis under strain.
   PwBasis(Device& dev, const Lattice& lat, double ecut, const std::vector<Vec3>& kfrac,
-          const std::vector<double>& kweight, std::array<int, 3> fft_dims);
+          const std::vector<double>& kweight, std::array<int, 3> fft_dims, const Lattice* basis_lat = nullptr);
 
   const Lattice& lattice() const { return lat_; }
   double ecut() const { return ecut_; }
