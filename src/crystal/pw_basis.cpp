@@ -9,14 +9,15 @@
 
 namespace ldft {
 
-std::array<int, 3> PwBasis::default_fft_dims(const Lattice& lat, double ecut) {
-  return fft_dims_for(enumerate_sphere(lat, {{0.0, 0.0, 0.0}}, 8.0 * ecut));
+std::array<int, 3> PwBasis::default_fft_dims(const Lattice& lat, double ecut, double ecut_rho) {
+  return fft_dims_for(enumerate_sphere(lat, {{0.0, 0.0, 0.0}}, 2.0 * (ecut_rho > 0.0 ? ecut_rho : 4.0 * ecut)));
 }
 
 PwBasis::PwBasis(const Lattice& lat, double ecut, const std::vector<Vec3>& kfrac,
                  const std::vector<double>& kweight, std::array<int, 3> fft_dims, const Lattice* basis_lat,
-                 bool gamma_half)
-    : lat_(lat), ecut_(ecut), kfrac_(kfrac), kweight_(kweight), gamma_half_(gamma_half) {
+                 bool gamma_half, double ecut_rho)
+    : lat_(lat), ecut_(ecut), ecut_rho_(ecut_rho > 0.0 ? ecut_rho : 4.0 * ecut), kfrac_(kfrac), kweight_(kweight),
+      gamma_half_(gamma_half) {
   const Lattice& ref = basis_lat ? *basis_lat : lat;
   LDFT_REQUIRE(ecut > 0.0, "plane-wave cutoff must be positive");
   LDFT_REQUIRE(!kfrac.empty() && kfrac.size() == kweight.size(), "k-points and weights do not match");
@@ -24,8 +25,10 @@ PwBasis::PwBasis(const Lattice& lat, double ecut, const std::vector<Vec3>& kfrac
   for (double w : kweight) wsum += w;
   LDFT_REQUIRE(std::fabs(wsum - 1.0) < 1e-10, "k-point weights must sum to 1 (sum = " << wsum << ")");
 
-  // density sphere: |G|^2 / 2 <= 4 ecut
-  rho_ = enumerate_sphere(ref, {{0.0, 0.0, 0.0}}, 8.0 * ecut);
+  // density sphere: |G|^2 / 2 <= ecut_rho; it must hold every difference of two wavefunction plane waves
+  LDFT_REQUIRE(ecut_rho_ >= 4.0 * ecut * (1.0 - 1e-12),
+               "the density cutoff " << ecut_rho_ << " Ha is below four times the wavefunction cutoff " << ecut);
+  rho_ = enumerate_sphere(ref, {{0.0, 0.0, 0.0}}, 2.0 * ecut_rho_);
   if (basis_lat) recompute_cartesian(rho_, lat, {{0.0, 0.0, 0.0}});
   const auto min_dims = fft_dims_for(rho_);
   if (fft_dims[0] == 0 && fft_dims[1] == 0 && fft_dims[2] == 0) {

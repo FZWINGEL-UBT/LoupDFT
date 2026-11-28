@@ -13,7 +13,7 @@ from ._lib import check, lib, ptr
 # Parameters that shape what the engine builds: they are accepted at construction only (the engine refuses
 # them afterwards). "smearing" may change later, but the default number of bands allows for it only when
 # it is known at construction.
-BUILD_KEYS = ("ecut", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin", "chefsi_degree",
+BUILD_KEYS = ("ecut", "ecut_rho", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin", "chefsi_degree",
               "symmetry_all_translations", "gemm_emulation", "gemm_mantissa_bits", "xc", "eigensolver", "precision",
               "tau_gradient_form", "real_gamma",
               "profile", "smearing")

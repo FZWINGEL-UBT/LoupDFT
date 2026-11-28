@@ -39,6 +39,7 @@ namespace ldft {
 
 struct SystemParams {
   double ecut = 0.0;                  // wavefunction cutoff, Ha
+  double ecut_rho = 0.0;              // density cutoff, Ha (0: four times ecut)
   std::array<int, 3> fft{0, 0, 0};    // 0: smallest grid holding the density sphere
   int nbands = 0;                     // 0: chosen from the electron count
   int nspin = 1;

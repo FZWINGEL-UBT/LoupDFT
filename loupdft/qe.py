@@ -36,8 +36,9 @@ def available() -> bool:
 
 def write_input(cell, species, atom_species, frac, ecut, kpts, weights, xc, nbnd=None, nspin=1, smearing="none",
                 width=0.0, fft=None, start_mag=None, forces=True, pseudo_dir=".", nosym=True, conv_thr=1e-13,
-                mixing_beta=0.5, hubbard=None):
-    """pw.x input text. species: UPF file names (in pseudo_dir); ecut and width in Hartree.
+                mixing_beta=0.5, hubbard=None, ecut_rho=None):
+    """pw.x input text. species: UPF file names (in pseudo_dir); ecut, ecut_rho (default 4 ecut) and width
+    in Hartree.
 
     hubbard: {species index: (shell, U in Hartree)}, e.g. {0: ("3d", 0.15)}: Dudarev's DFT+U with the
     atomic wavefunctions of the pseudopotential file as projectors."""
@@ -46,7 +47,7 @@ def write_input(cell, species, atom_species, frac, ecut, kpts, weights, xc, nbnd
     if forces:
         lines += ["  tprnfor = .true.", "  tstress = .true."]
     lines += ["/", "&system", "  ibrav = 0", f"  nat = {len(atom_species)}", f"  ntyp = {len(species)}",
-              f"  ecutwfc = {2.0 * ecut:.12f}", f"  ecutrho = {8.0 * ecut:.12f}", f"  input_dft = '{XC_NAMES[xc]}'"]
+              f"  ecutwfc = {2.0 * ecut:.12f}", f"  ecutrho = {2.0 * ecut_rho if ecut_rho else 8.0 * ecut:.12f}", f"  input_dft = '{XC_NAMES[xc]}'"]
     if nosym:
         lines += ["  nosym = .true.", "  noinv = .true."]
     if nbnd:

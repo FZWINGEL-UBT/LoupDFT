@@ -3,7 +3,9 @@
 // Every k-point's sphere (|k+G|^2 / 2 <= ecut) is padded to the same length npw_pad (a multiple of 32),
 // so wavefunctions are one strided tensor [nk * nspin][nband][npw_pad]. Padded slots carry FFT index -1,
 // zero k+G and the kinetic sentinel kPadKinetic; their coefficients are zero by construction.
-// The density sphere (|G|^2 / 2 <= 4 ecut) carries rho(G), the Hartree and local potentials.
+// The density sphere (|G|^2 / 2 <= ecut_rho, by default 4 ecut: every product of two wavefunctions) carries
+// rho(G), the Hartree and local potentials. A larger ecut_rho gives a finer grid for the density (ultrasoft
+// augmentation charges need 8 to 12 times the wavefunction cutoff).
 //
 // gamma_half: one k-point, k = 0, whose wavefunctions are real functions. Their coefficients obey
 // c(-G) = conj(c(G)), so the sphere keeps G = 0 (first) and one of every pair +-G (npw is that half count),
@@ -30,7 +32,9 @@ class PwBasis {
   // the cutoff, and only the wave vectors are taken from lat: a constant basis under strain.
   // The constructor works on the host only; upload() places the device arrays in a device's arena.
   PwBasis(const Lattice& lat, double ecut, const std::vector<Vec3>& kfrac, const std::vector<double>& kweight,
-          std::array<int, 3> fft_dims, const Lattice* basis_lat = nullptr, bool gamma_half = false);
+          std::array<int, 3> fft_dims, const Lattice* basis_lat = nullptr, bool gamma_half = false,
+          double ecut_rho = 0.0);
+  double ecut_rho() const { return ecut_rho_; }
   bool gamma_half() const { return gamma_half_; }
   // Dimension of the space the wavefunctions of k-point ik live in, as the solvers count it (complex
   // dimensions, or real ones for gamma_half).
@@ -41,8 +45,8 @@ class PwBasis {
   void upload(Device& dev);
 
   // The FFT grid the constructor chooses for this lattice and cutoff (the smallest that holds the
-  // density sphere).
-  static std::array<int, 3> default_fft_dims(const Lattice& lat, double ecut);
+  // density sphere). ecut_rho = 0: 4 ecut.
+  static std::array<int, 3> default_fft_dims(const Lattice& lat, double ecut, double ecut_rho = 0.0);
 
   const Lattice& lattice() const { return lat_; }
   double ecut() const { return ecut_; }
@@ -70,6 +74,7 @@ class PwBasis {
  private:
   Lattice lat_;
   double ecut_;
+  double ecut_rho_ = 0.0;
   std::vector<Vec3> kfrac_;
   std::vector<double> kweight_;
   std::vector<GSphere> spheres_;

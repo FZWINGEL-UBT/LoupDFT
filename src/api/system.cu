@@ -16,7 +16,7 @@ namespace {
 // Parameters that shape what commit() builds. Setting one afterwards would silently have no effect (the
 // ASE calculator did exactly that with the Hubbard parameters: review of 28 Nov 2026), so it is refused.
 bool build_time_key(const std::string& key) {
-  static const char* const names[] = {"ecut", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin",
+  static const char* const names[] = {"ecut", "ecut_rho", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin",
                                       "chefsi_degree", "symmetry_all_translations", "gemm_emulation",
                                       "gemm_mantissa_bits", "xc", "eigensolver", "precision",
                                       "tau_gradient_form", "real_gamma"};
@@ -34,6 +34,7 @@ void System::check_settable(const std::string& key) const {
 void System::set_d(const std::string& key, double v) {
   check_settable(key);
   if (key == "ecut") params.ecut = v;
+  else if (key == "ecut_rho") params.ecut_rho = v;
   else if (key == "arena_mb") params.arena_mb = v;
   else if (key == "mgga_vtau_floor") {
     params.mgga_vtau_floor = v;
@@ -168,7 +169,7 @@ void System::commit() {
   if (use_symmetry && !symmetry_all_translations) {
     std::array<int, 3> dims = params.fft;
     if (dims[0] == 0 && dims[1] == 0 && dims[2] == 0)
-      dims = PwBasis::default_fft_dims(have_basis_cell ? Lattice(basis_cell) : lat, params.ecut);
+      dims = PwBasis::default_fft_dims(have_basis_cell ? Lattice(basis_cell) : lat, params.ecut, params.ecut_rho);
     symmetry = symmetry.grid_compatible(dims);
   }
   if (have_kmesh) {
@@ -195,7 +196,8 @@ void System::commit() {
   }
   Lattice blat;
   if (have_basis_cell) blat = Lattice(basis_cell);
-  basis = std::make_unique<PwBasis>(lat, params.ecut, kfrac, kweight, params.fft, have_basis_cell ? &blat : nullptr);
+  basis = std::make_unique<PwBasis>(lat, params.ecut, kfrac, kweight, params.fft, have_basis_cell ? &blat : nullptr,
+                                    false, params.ecut_rho);
   {
     const bool at_gamma = kfrac.size() == 1 && kfrac[0][0] == 0.0 && kfrac[0][1] == 0.0 && kfrac[0][2] == 0.0;
     const bool can = at_gamma && params.eigensolver == "lobpcg" && !with_u && params.tau_gradient_form == 0;
@@ -205,7 +207,7 @@ void System::commit() {
     gamma_real = can && params.real_gamma != 0;
     if (gamma_real)
       basis_g = std::make_unique<PwBasis>(lat, params.ecut, kfrac, kweight, basis->fft_dims(),
-                                          have_basis_cell ? &blat : nullptr, true);
+                                          have_basis_cell ? &blat : nullptr, true, params.ecut_rho);
   }
   nbands = params.nbands;
   if (nbands <= 0) {
@@ -230,7 +232,7 @@ void System::commit() {
     dev->upload(d_gamma_neg, neg.data(), neg.size() * sizeof(i32));
   }
 
-  const double qmax_rho = std::sqrt(8.0 * params.ecut) * 1.1;
+  const double qmax_rho = std::sqrt(2.0 * basis->ecut_rho()) * 1.1;
   const double qmax_wfc = std::sqrt(2.0 * params.ecut) * 1.1;
   ff.clear();
   for (const Species& sp : species) ff.emplace_back(sp, qmax_rho, qmax_wfc);
@@ -480,6 +482,7 @@ double System::get_d(const std::string& key) const {
   if (key == "move_a") return scf_driver->move_coefficients()[0];
   if (key == "move_b") return scf_driver->move_coefficients()[1];
   if (key == "volume") return lat.volume();
+  if (key == "ecut_rho") return basis->ecut_rho();
   if (key == "energy") return last_scf.energy;
   if (key == "rho_err_first") return last_scf.rho_err_first;
   if (key == "e_band") return last_scf.e_band;

@@ -9,11 +9,15 @@ from loupdft.system import System
 
 
 def both(st, ecut, kpts, weights, xc, nbands, nspin=1, smearing="none", width=0.0, start_mag=None, forces=False,
-         scf=None, qe_xc=None, sys_params=None):
+         scf=None, qe_xc=None, sys_params=None, ecut_rho=None):
     """(engine result dict, QE result dict, System kept open is not returned)."""
     scf = dict(scf or {})
     # sys_params are fixed when the system is committed (e.g. table_order); scf parameters may change later
     params = dict(ecut=ecut, kpts=kpts, weights=weights, xc=xc, nbands=nbands, nspin=nspin, **(sys_params or {}))
+    qe_extra = {}
+    if ecut_rho is not None:
+        params["ecut_rho"] = ecut_rho
+        qe_extra["ecut_rho"] = ecut_rho
     with System(**st, **params) as s:
         fft = s.fft_dims
         extra = dict(scf_etol=1e-11, scf_rtol=1e-9, scf_max_iter=150)
@@ -28,7 +32,7 @@ def both(st, ecut, kpts, weights, xc, nbands, nspin=1, smearing="none", width=0.
         mine["natoms"] = len(st["atom_species"])
     ref = qe.run(cell=st["cell"], species=st["species"], atom_species=st["atom_species"], frac=st["frac"], ecut=ecut,
                  kpts=kpts, weights=weights, xc=qe_xc or xc, nbnd=nbands, nspin=nspin, smearing=smearing, width=width,
-                 fft=fft, start_mag=start_mag, forces=forces)
+                 fft=fft, start_mag=start_mag, forces=forces, **qe_extra)
     return mine, ref
 
 
