@@ -445,5 +445,8 @@ Warm against cold along a path (`tools/bench_path.py`, 0.01 Bohr rms per coordin
 wavefunctions; setup or move plus SCF per geometry): Si64 2.87 s against 3.81 s, LiF64 3.57 s against
 3.57 s, Li54 1.51 s against 1.65 s; energies within 3e-12 Ha, forces within 4e-7 Ha/Bohr of the cold start.
 
-Known problem found by these runs: `tools/bench_path.py si2_k8` (512 k-points without symmetry) fails with
-"device arena exhausted: need 1268 MiB of 1225 MiB": the arena estimate is too small for many k-points.
+Found by these runs and fixed: `tools/bench_path.py si2_k8` (512 k-points without symmetry) failed with
+"device arena exhausted: need 1268 MiB of 1225 MiB". cuSOLVER's batched eigensolver takes about 1.2 MiB of
+device workspace per matrix of a batch whatever the matrix size (1123 kB at n = 8, 1339 kB at n = 24), so
+512 k-points needed 685 MiB of scratch the estimate did not count. Batches are solved in chunks of 64 and
+the estimate counts that workspace (tests/test_review_findings.py).

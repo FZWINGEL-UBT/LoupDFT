@@ -118,3 +118,19 @@ def test_the_band_guard_reports_the_size_of_the_filling_under_methfessel_paxton(
             s.scf(**scf)
         r = s.scf(max_top_occupation=10.0, **scf)  # (parameters stay set: the refusal is tested first)
         assert r["top_occupation"] > 1e-3
+
+
+def test_the_arena_holds_a_calculation_with_many_k_points():
+    # 512 k-points without symmetry failed with "device arena exhausted: need 1268 MiB of 1225 MiB"
+    # (28 Nov 2026): the library's batched eigensolver takes about 1.2 MiB of workspace per matrix of a
+    # batch, whatever its size. Batches are now solved in chunks of 64, and the estimate counts them.
+    st = util.silicon(displace=0.02)
+    with System(ecut=15.0, kmesh=(8, 8, 8), symmetry=False, xc="pbe", **st) as s:
+        assert s.nk == 512
+        r = s.scf(scf_etol=1e-8, scf_rtol=1e-6, scf_max_iter=30)
+        assert r["converged"]
+        s.forces_and_stress()
+        capacity, peak = s.get_d("arena_mb"), s.get_d("arena_high_mb")
+        assert peak < 0.9 * capacity, (peak, capacity)
+        # what the eigensolver's scratch would have been unchunked: 512 x 1.3 MiB
+        assert peak - s.get_d("arena_used_mb") < 300.0

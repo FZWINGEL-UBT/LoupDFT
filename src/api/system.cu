@@ -7,6 +7,7 @@
 
 #include "core/error.hpp"
 #include "core/parallel_for.cuh"
+#include "numerics/dense_batched.hpp"
 #include "operators/xc_functional.hpp"
 
 namespace ldft {
@@ -134,7 +135,8 @@ std::size_t System::estimate_arena_bytes() const {
   bytes += 3.0 * ng * 16.0 + n * 8.0;                         // ionic fields
   bytes += nk * nproj * npw * 16.0 * 2.5;                     // projector table (both precisions), strain derivative
   bytes += (params.eigensolver == "chefsi" ? 4.0 : params.eigensolver == "davidson" ? 6.0 : 10.0) * psi;  // blocks
-  bytes += nks * (3.0 * nb) * (3.0 * nb) * 16.0 * 6.0;        // subspace matrices and the dense solver's work
+  bytes += nks * (3.0 * nb) * (3.0 * nb) * 16.0 * 6.0;        // subspace matrices
+  bytes += static_cast<double>(heev_workspace_bound(3 * nbands, static_cast<int>(nks)));  // dense solver's work
   bytes += 3.0 * nspin * n * 8.0 + nks * nb * 8.0;            // SCF densities, potential, weights
   bytes += 3.0 * nspin * n * 8.0;                             // paired local field, the solver's previous fields
   bytes += 3.0 * nspin * n * 8.0;                             // densities of earlier geometries (restarts)
@@ -500,6 +502,7 @@ double System::get_d(const std::string& key) const {
   if (key == "arena_used_mb") return dev->arena().used() / 1048576.0;
   if (key == "arena_mb") return dev->arena().capacity() / 1048576.0;
   if (key == "arena_high_mb") return dev->arena().high_water() / 1048576.0;
+  if (key == "arena_used_mb") return dev->arena().used() / 1048576.0;  // persistent buffers (outside any call)
   if (key.rfind("zval:", 0) == 0) return species.at(std::stoi(key.substr(5))).zval;
   if (key.rfind("vloc_g0:", 0) == 0) return ff.at(std::stoi(key.substr(8))).vloc_g0;
   LDFT_FAIL("unknown real query '" << key << "'");

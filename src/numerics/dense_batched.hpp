@@ -26,6 +26,12 @@ void trsm_right_upper_batched(Device& dev, const c64* r, int n, int ldr, i64 str
 // go to w[batch][n] in ascending order. Fails if any decomposition did not converge. Synchronises.
 // real_valued: the matrices are real symmetric (their imaginary parts are not read); the real problem is
 // solved and the eigenvectors come back with zero imaginary parts.
+// The library's device workspace is about 1.2 MiB per matrix of a batch whatever n is (measured: 1123 kB
+// at n = 8, 1339 kB at n = 24, plus about 0.5 kB per element for large n), so batches are solved in chunks
+// of at most kHeevChunk matrices: 512 k-points would otherwise take 685 MiB of scratch.
+inline constexpr int kHeevChunk = 64;
+// Scratch one call needs at most (bytes), for the arena's size.
+std::size_t heev_workspace_bound(int n, int batch);
 void heev_batched(Device& dev, c64* a, int n, double* w, int batch, bool real_valued = false);
 
 }  // namespace ldft

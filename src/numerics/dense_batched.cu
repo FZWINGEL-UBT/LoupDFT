@@ -3,6 +3,7 @@
 #include <cublas_v2.h>
 #include <cusolverDn.h>
 
+#include <algorithm>
 #include <vector>
 
 #include "core/error.hpp"
@@ -71,7 +72,7 @@ void trsm_right_upper_batched(Device& dev, const c64* r, int n, int ldr, i64 str
 
 namespace {
 
-void syev_real_batched(Device& dev, c64* a, int n, double* w, int batch) {
+void syev_real_chunk(Device& dev, c64* a, int n, double* w, int batch) {
   ArenaScope scope(dev.arena());
   const i64 nn = static_cast<i64>(n) * n;
   double* r = dev.arena().alloc<double>(static_cast<i64>(batch) * nn);
@@ -103,13 +104,25 @@ void syev_real_batched(Device& dev, c64* a, int n, double* w, int batch) {
 
 }  // namespace
 
+void heev_complex_chunk(Device& dev, c64* a, int n, double* w, int batch);
+
+std::size_t heev_workspace_bound(int n, int batch) {
+  const std::size_t per = (3u << 19) + static_cast<std::size_t>(700) * n * n;  // 1.5 MiB + 700 B per element
+  return static_cast<std::size_t>(std::min(batch, kHeevChunk)) * per;
+}
+
 void heev_batched(Device& dev, c64* a, int n, double* w, int batch, bool real_valued) {
   if (batch == 0 || n == 0) return;
   ScopedTimer timer(dev, "dense eigensolver");
-  if (real_valued) {
-    syev_real_batched(dev, a, n, w, batch);
-    return;
+  const i64 nn = static_cast<i64>(n) * n;
+  for (int b0 = 0; b0 < batch; b0 += kHeevChunk) {
+    const int nb = std::min(kHeevChunk, batch - b0);
+    if (real_valued) syev_real_chunk(dev, a + b0 * nn, n, w + static_cast<i64>(b0) * n, nb);
+    else heev_complex_chunk(dev, a + b0 * nn, n, w + static_cast<i64>(b0) * n, nb);
   }
+}
+
+void heev_complex_chunk(Device& dev, c64* a, int n, double* w, int batch) {
   ArenaScope scope(dev.arena());
   cusolverDnParams_t params = nullptr;
   LDFT_LIB("cuSOLVER", cusolverDnCreateParams(&params));
