@@ -21,12 +21,16 @@ void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, 
                   i64 stride_a, const c64* b, int ldb, i64 stride_b, c64 beta, c64* c, int ldc, i64 stride_c,
                   int batch) {
   if (m == 0 || n == 0 || batch == 0) return;
+  // The fixed-point emulation is chosen per product, not per batch (its fixed cost is paid by every
+  // member), and only this call runs in that mode.
+  const bool emulated = dev.begin_gemm(4.0 * m * n * k);
   LDFT_LIB("cuBLAS", cublasZgemmStridedBatched(dev.blas(), op_of(op_a), op_of(op_b), m, n, k,
                                                reinterpret_cast<const cuDoubleComplex*>(&alpha),
                                                reinterpret_cast<const cuDoubleComplex*>(a), lda, stride_a,
                                                reinterpret_cast<const cuDoubleComplex*>(b), ldb, stride_b,
                                                reinterpret_cast<const cuDoubleComplex*>(&beta),
                                                reinterpret_cast<cuDoubleComplex*>(c), ldc, stride_c, batch));
+  if (emulated) dev.end_gemm();
 }
 
 void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, c32 alpha, const c32* a, int lda,
@@ -45,8 +49,10 @@ void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, 
                   int lda, i64 stride_a, const double* b, int ldb, i64 stride_b, double beta, double* c, int ldc,
                   i64 stride_c, int batch) {
   if (m == 0 || n == 0 || batch == 0) return;
+  const bool emulated = dev.begin_gemm(static_cast<double>(m) * n * k);
   LDFT_LIB("cuBLAS", cublasDgemmStridedBatched(dev.blas(), op_of(op_a), op_of(op_b), m, n, k, &alpha, a, lda,
                                                stride_a, b, ldb, stride_b, &beta, c, ldc, stride_c, batch));
+  if (emulated) dev.end_gemm();
 }
 
 void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, float alpha, const float* a, int lda,

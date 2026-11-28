@@ -19,7 +19,7 @@ namespace {
 bool build_time_key(const std::string& key) {
   static const char* const names[] = {"ecut", "ecut_rho", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin",
                                       "chefsi_degree", "symmetry_all_translations", "gemm_emulation",
-                                      "gemm_mantissa_bits", "xc", "eigensolver", "precision",
+                                      "gemm_mantissa_bits", "gemm_emulation_work", "xc", "eigensolver", "precision",
                                       "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid",
                                       "fft_prune", "fft_fused"};
   for (const char* n : names)
@@ -38,6 +38,7 @@ void System::set_d(const std::string& key, double v) {
   if (key == "ecut") params.ecut = v;
   else if (key == "ecut_rho") params.ecut_rho = v;
   else if (key == "arena_mb") params.arena_mb = v;
+  else if (key == "gemm_emulation_work") params.gemm_emulation_work = v;
   else if (key == "mgga_vtau_floor") {
     params.mgga_vtau_floor = v;
     if (potential) potential->xc().set_vtau_floor(v < -1e10 ? -1e300 : v);
@@ -257,7 +258,18 @@ void System::commit() {
       params.arena_mb > 0.0 ? static_cast<std::size_t>(params.arena_mb * 1048576.0) : estimate_arena_bytes();
   dev = std::make_unique<Device>(arena_bytes);
   dev->profiler().enabled = params.profile != 0;
-  if (params.gemm_emulation) dev->set_gemm_emulation(params.gemm_emulation, params.gemm_mantissa_bits);
+  if (params.gemm_emulation) {
+    const bool per_product = params.gemm_emulation == 3;
+    dev->set_gemm_emulation(params.gemm_emulation,
+                            per_product && params.gemm_mantissa_bits == 0 ? 46 : params.gemm_mantissa_bits);
+    if (per_product) {
+      // The largest double-precision products are the band blocks' (bands x bands x coefficients): a
+      // system whose largest is below any crossover seen so far (1e9 on an RTX 4000 Ada) is not measured for.
+      const double largest = static_cast<double>(nbands) * nbands * 4.0 * basis->npw_pad() * (gamma_real ? 0.25 : 1.0);
+      if (params.gemm_emulation_work > 0.0) dev->set_gemm_emulation_work(params.gemm_emulation_work);
+      else if (largest > 2e8) dev->calibrate_gemm_emulation();
+    }
+  }
   basis->upload(*dev);
   if (gamma_real) {
     basis_g->upload(*dev);
@@ -732,6 +744,7 @@ double System::get_d(const std::string& key) const {
   if (key == "nelec") return nelec;
   if (key == "arena_used_mb") return dev->arena().used() / 1048576.0;
   if (key == "arena_mb") return dev->arena().capacity() / 1048576.0;
+  if (key == "gemm_emulation_work") return dev->gemm_emulation_work();
   if (key == "arena_high_mb") return dev->arena().high_water() / 1048576.0;
   if (key == "arena_used_mb") return dev->arena().used() / 1048576.0;  // persistent buffers (outside any call)
   if (key.rfind("zval:", 0) == 0) return species.at(std::stoi(key.substr(5))).zval;

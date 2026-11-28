@@ -34,9 +34,24 @@ class Device {
   Profiler& profiler() const { return prof_; }
 
   // Fixed-point emulation of double-precision GEMMs on the tensor cores (cuBLAS, CUDA 13).
-  // mode: 0 native FP64, 1 where cuBLAS expects a gain ("performant"), 2 wherever possible ("eager").
+  // mode: 0 native FP64, 1 where cuBLAS expects a gain ("performant"), 2 wherever possible ("eager"),
+  // 3 per product: emulated from a number of multiplications on at which it wins on this device
+  // (calibrate_gemm_emulation; the wrappers of numerics/blas bracket each product by begin_gemm and
+  // end_gemm, so that nothing else runs in the emulated mode).
   // mantissa_bits: 0 lets cuBLAS choose per call (dynamic), otherwise a fixed number of mantissa bits.
+  // On a card whose double-precision rate is a thirty-fifth of its single-precision rate (RTX 4000 Ada)
+  // an emulated product costs about 5 ms and then runs five times as fast as a native one: slower for 64
+  // atoms, 59 -> 37 s of SCF for 216 (28 Nov 2026).
   void set_gemm_emulation(int mode, int mantissa_bits);
+  // Mode 3: times native and emulated products of two sizes (0.1 s, once per process and mantissa) and
+  // sets the crossover: the real multiplications of one product (m n k, four times that for complex
+  // factors) from which it is emulated; 1e300 where emulation does not win. Returns it.
+  double calibrate_gemm_emulation();
+  double gemm_emulation_work() const { return emu_min_work_; }
+  void set_gemm_emulation_work(double work) { emu_min_work_ = work; }
+  // Around a double-precision product of `work` real multiplications (mode 3; nothing otherwise).
+  bool begin_gemm(double work) const;
+  void end_gemm() const;
 
   // Compute capability, e.g. 120 for sm_120.
   int compute_capability() const { return cc_; }
@@ -56,6 +71,9 @@ class Device {
   cusolverDnContext* solver_ = nullptr;
   double* reduce_buf_ = nullptr;
   int cc_ = 0;
+  int emu_mode_ = 0;
+  int emu_bits_ = 0;
+  double emu_min_work_ = 1e300;
   mutable Profiler prof_;
 };
 

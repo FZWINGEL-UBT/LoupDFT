@@ -14,7 +14,7 @@ from ._lib import check, lib, ptr
 # them afterwards). "smearing" may change later, but the default number of bands allows for it only when
 # it is known at construction.
 BUILD_KEYS = ("ecut", "ecut_rho", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin", "chefsi_degree",
-              "symmetry_all_translations", "gemm_emulation", "gemm_mantissa_bits", "xc", "eigensolver", "precision",
+              "symmetry_all_translations", "gemm_emulation", "gemm_mantissa_bits", "gemm_emulation_work", "xc", "eigensolver", "precision",
               "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid", "fft_prune", "fft_fused",
               "profile", "smearing")
 BUILD_PREFIXES = ("hubbard_u:", "hubbard_shell:")
