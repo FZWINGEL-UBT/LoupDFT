@@ -163,7 +163,9 @@ iterations with these settings and 33 with the original mixer at the same tolera
 Setup, SCF, forces and stress together took about 29 s with screening and 76–78 s with the
 original mixer. The largest force difference across the two cells was 3.6 × 10⁻⁷ eV/Å.
 These measurements used 518 bands, a 15 Ha cutoff, Γ sampling, no symmetry, and FFT mode 2.
-For an ASE calculation pass the four settings in the calculator's `scf` dictionary.
+On displaced Si64 the same settings reduced 27 iterations to 14. On Si8 they increased
+21 to 36, so choose them for the cell size being run. For ASE, pass the four settings in
+the calculator's `scf` dictionary.
 
 ## Layout
 
