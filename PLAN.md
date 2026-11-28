@@ -227,6 +227,27 @@ plane waves, 72^3 grid. Si2 8x8x8: 29 irreducible k-points, 8 bands.
 
 The energies of all rows agree to the printed 1e-10 Ha (Si64: -251.9619959200 Ha).
 
+Further systems with the build `92dd8d2` (the same settings; second run of two):
+
+| System | Bands, plane waves, grid | SCF steps | Time |
+| --- | --- | --- | --- |
+| Si64, r2SCAN | 153, 23.6k, 72^3 | 15 | 13.4 s |
+| Si2 8x8x8, r2SCAN | 8, 754, 25^3, 29 k-points | 13 | 0.33 s |
+| LiF64 (30 Ha cutoff) | 192, 27.6k, 75^3 | 11 | 8.9 s |
+| Li54 (metal, Kerker) | 97, 31.6k, 80^3 | 12 | 3.3 s |
+| Si216 | 518, 79.5k, 108^3 | 19 | 224 s |
+
+- **r2SCAN costs FFTs.** The tau term adds three pairs of transforms per band to every H application:
+  the single-precision FFT time of Si64 goes from 1.47 s to 5.33 s, the density (with tau) from 0.34 s to
+  1.19 s. Everything else is unchanged.
+- **Si216 is ruled by the double-precision GEMMs that are left.** Of 224 s: the two exact Gram terms of the
+  mixed LOBPCG 43 s, its update of X and H X 36 s, the double-precision non-local projection (once per SCF
+  step) 30 s, the rotation at each refresh 9 s; the single-precision FFTs take 20 s, single-precision
+  orthonormalisation 18 s, the 1554 x 1554 dense eigenproblems 16 s. The arena holds 15.9 GiB (10.1 GiB
+  high water) of the card's 20 GiB. Candidates, in order of expected gain: one Gram matrix of the updated
+  block instead of the two terms (4 -> 3 double-precision GEMMs per iteration); updating H X with the
+  change of the local potential instead of a full double-precision application; 40-bit emulated GEMMs.
+
 - **FP64 is the bottleneck on this card.** A double-precision GEMM runs at about 0.34 TFLOP/s, a
   single-precision one at about 12 TFLOP/s (non-local projection, 512 projectors x 153 bands x 23.6k:
   88 ms against 2.5 ms). Everything that can run in single precision must.
