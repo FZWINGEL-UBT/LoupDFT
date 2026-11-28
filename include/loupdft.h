@@ -52,6 +52,11 @@ int ldft_system_get_array(const ldft_system* s, const char* name, int index, voi
 
 /* ---- Test hooks (operator-level gates; not a stable interface) ------------------------ */
 
+/* Runs the named operator of a committed system on host buffers (see src/api/system_ops.cu for the names
+ * and layouts). Buffer sizes are checked. */
+int ldft_system_test_op(ldft_system* s, const char* op, const void* in, int64_t in_bytes, void* out,
+                        int64_t out_bytes);
+
 /* Batched dense 3D FFT of [batch][n1][n2][n3] complex data. direction: +1 inverse (exp(+i)),
  * -1 forward (exp(-i)); both unnormalised. single: 0 complex128, 1 complex64. */
 int ldft_test_fft3d(int n1, int n2, int n3, int batch, int direction, int single, const void* in, void* out);

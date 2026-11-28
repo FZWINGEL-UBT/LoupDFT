@@ -1,0 +1,67 @@
+#include "operators/ionic_fields.hpp"
+
+#include <cmath>
+
+#include "core/constants.hpp"
+#include "core/parallel_for.cuh"
+
+namespace ldft {
+
+IonicFields::IonicFields(Device& dev, RhoGrid& grid, const SpeciesTables& tables)
+    : dev_(dev), grid_(grid), tables_(tables) {
+  Arena& ar = dev.arena();
+  vloc_g_ = ar.alloc_zero<c64>(grid.ng());
+  rho_core_g_ = ar.alloc_zero<c64>(grid.ng());
+  rho_atom_g_ = ar.alloc_zero<c64>(grid.ng());
+  rho_core_r_ = ar.alloc_zero<double>(grid.nfft());
+}
+
+void IonicFields::update(const AtomList& atoms) {
+  const PwBasis& basis = grid_.basis();
+  const double* gv = basis.d_rho_g();
+  const double* g2v = basis.d_rho_g2();
+  const double* cart = atoms.d_cart();
+  const i32* spec = atoms.d_species();
+  const SpeciesView* sv = tables_.d_species();
+  const int nat = atoms.natoms();
+  const int nsp = tables_.nspecies();
+  const double vol = basis.lattice().volume();
+  c64* vloc = vloc_g_;
+  c64* core = rho_core_g_;
+  c64* atom = rho_atom_g_;
+  parallel_for(dev_, grid_.ng(), [=] __device__(i64 g) {
+    double sre[kMaxSpecies], sim[kMaxSpecies];
+    for (int s = 0; s < nsp; ++s) sre[s] = sim[s] = 0.0;
+    const double gx = gv[3 * g], gy = gv[3 * g + 1], gz = gv[3 * g + 2];
+    for (int a = 0; a < nat; ++a) {
+      const double ph = gx * cart[3 * a] + gy * cart[3 * a + 1] + gz * cart[3 * a + 2];
+      double sn, cs;
+      sincos(ph, &sn, &cs);
+      sre[spec[a]] += cs;
+      sim[spec[a]] -= sn;  // exp(-i G.r)
+    }
+    const double g2 = g2v[g];
+    const double q = sqrt(g2);
+    c64 v{0.0, 0.0}, c{0.0, 0.0}, r{0.0, 0.0};
+    for (int s = 0; s < nsp; ++s) {
+      const SpeciesView& sp = sv[s];
+      double fv;
+      if (g2 < 1e-14) fv = sp.vloc_g0;
+      else fv = table_eval(sp.vloc_sr, q) - sp.zval * exp(-0.25 * g2) / g2;
+      const double fc = sp.nlcc ? table_eval(sp.rho_core, q) : 0.0;
+      const double fa = table_eval(sp.rho_atom, q);
+      v.re += fv * sre[s]; v.im += fv * sim[s];
+      c.re += fc * sre[s]; c.im += fc * sim[s];
+      r.re += fa * sre[s]; r.im += fa * sim[s];
+    }
+    const double four_pi_v = 4.0 * 3.14159265358979323846 / vol;
+    vloc[g] = v * four_pi_v;
+    core[g] = c * four_pi_v;
+    atom[g] = r * (1.0 / vol);
+  });
+  grid_.g_to_r(rho_core_g_, rho_core_r_);
+  has_core_ = false;
+  for (int a = 0; a < nat; ++a) has_core_ = has_core_ || tables_.nlcc(atoms.species()[a]);
+}
+
+}  // namespace ldft

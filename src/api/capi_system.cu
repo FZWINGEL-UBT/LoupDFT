@@ -72,3 +72,8 @@ int ldft_system_get_array(const ldft_system* s, const char* name, int index, voi
 }
 
 }  // extern "C"
+
+extern "C" int ldft_system_test_op(ldft_system* s, const char* op, const void* in, int64_t in_bytes, void* out,
+                                   int64_t out_bytes) {
+  return guarded([&] { s->sys.test_op(op, in, in_bytes, out, out_bytes); });
+}

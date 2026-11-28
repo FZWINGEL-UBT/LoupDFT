@@ -107,3 +107,28 @@ class System:
 
     def npw(self, ik: int) -> int:
         return self.get_i(f"npw:{ik}")
+
+    def op(self, name: str, inp: np.ndarray, out_dtype, out_shape) -> np.ndarray:
+        """Run an operator-level test entry (``ldft_system_test_op``) on host arrays."""
+        inp = np.ascontiguousarray(inp)
+        out = np.empty(out_shape, dtype=out_dtype)
+        check(lib().ldft_system_test_op(self._h, name.encode(), ptr(inp), ctypes.c_int64(inp.nbytes), ptr(out),
+                                        ctypes.c_int64(out.nbytes)))
+        return out
+
+    @property
+    def nfft(self):
+        n1, n2, n3 = self.fft_dims
+        return n1 * n2 * n3
+
+    @property
+    def nspin(self):
+        return self._nspin if hasattr(self, "_nspin") else 1
+
+    def potential(self, rho: np.ndarray):
+        """Effective potential of rho[nspin, nfft]: (veff[nspin, nfft], dict of energies)."""
+        rho = np.ascontiguousarray(rho, dtype=np.float64).reshape(-1, self.nfft)
+        ns = rho.shape[0]
+        raw = self.op("potential", rho, np.float64, (ns * self.nfft + 4,))
+        e = raw[-4:]
+        return raw[:-4].reshape(ns, self.nfft), dict(hartree=e[0], xc=e[1], local=e[2], veff_rho=e[3])

@@ -1,0 +1,43 @@
+// Layer 3 (operators): fields of the ions on the density sphere, for one set of atomic positions:
+// the local pseudopotential, the core charge of the non-linear core correction, and the superposition
+// of atomic valence densities (the starting density).
+//
+//   V_loc(G)    = 4 pi / Omega sum_s S_s(G) [ vloc_sr_s(|G|) - Z_s exp(-G^2/4) / G^2 ]     (G != 0)
+//   V_loc(0)    = 4 pi / Omega sum_s N_s vloc_g0_s
+//   rho_core(G) = 4 pi / Omega sum_s S_s(G) rho_core_s(|G|)
+//   rho_atom(G) = 1 / Omega sum_s S_s(G) rho_atom_s(|G|)
+// with the structure factor S_s(G) = sum_{a in s} exp(-i G.r_a).
+#pragma once
+#include "core/device.hpp"
+#include "crystal/atom_list.hpp"
+#include "crystal/pw_basis.hpp"
+#include "operators/rho_grid.hpp"
+#include "operators/species_tables.hpp"
+
+namespace ldft {
+
+class IonicFields {
+ public:
+  IonicFields(Device& dev, RhoGrid& grid, const SpeciesTables& tables);
+
+  // Recompute for these positions.
+  void update(const AtomList& atoms);
+
+  const c64* vloc_g() const { return vloc_g_; }          // [ng]
+  const c64* rho_core_g() const { return rho_core_g_; }  // [ng]
+  const c64* rho_atom_g() const { return rho_atom_g_; }  // [ng]
+  const double* rho_core_r() const { return rho_core_r_; }  // [nfft]
+  bool has_core() const { return has_core_; }
+
+ private:
+  Device& dev_;
+  RhoGrid& grid_;
+  const SpeciesTables& tables_;
+  c64* vloc_g_;
+  c64* rho_core_g_;
+  c64* rho_atom_g_;
+  double* rho_core_r_;
+  bool has_core_ = false;
+};
+
+}  // namespace ldft

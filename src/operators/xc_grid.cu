@@ -1,0 +1,88 @@
+#include "operators/xc_grid.hpp"
+
+#include "core/parallel_for.cuh"
+#include "operators/xc_functional.hpp"
+
+namespace ldft {
+
+XcGrid::XcGrid(Device& dev, RhoGrid& grid, int xc_id, int nspin) : dev_(dev), grid_(grid), xc_id_(xc_id), nspin_(nspin) {
+  LDFT_REQUIRE(nspin == 1 || nspin == 2, "nspin must be 1 or 2");
+}
+
+double XcGrid::evaluate(const double* rho, const double* rho_core, double* vxc) {
+  const i64 n = grid_.nfft();
+  const int nspin = nspin_;
+  const int id = xc_id_;
+  const bool gga = xc_is_gga(id);
+  const bool have_core = rho_core != nullptr;
+  const bool want_v = vxc != nullptr;
+  const double dvol = grid_.basis().lattice().volume() / static_cast<double>(n);
+  ArenaScope scope(dev_.arena());
+  Arena& ar = dev_.arena();
+
+  // total spin densities (valence + core / nspin)
+  double* rt = ar.alloc<double>(nspin * n);
+  parallel_for(dev_, nspin * n, [=] __device__(i64 i) {
+    const i64 r = i % n;
+    rt[i] = rho[i] + (have_core ? rho_core[r] / nspin : 0.0);
+  });
+
+  double* grad = nullptr;  // [nspin][3][nfft]
+  if (gga) {
+    grad = ar.alloc<double>(nspin * 3 * n);
+    c64* rg = ar.alloc<c64>(grid_.ng());
+    for (int s = 0; s < nspin; ++s) {
+      grid_.r_to_g(rt + s * n, rg);
+      grid_.grad_g_to_r(rg, grad + s * 3 * n);
+    }
+  }
+
+  // pointwise kernel: energy density, d e / d rho_s into v, and the vector h_s whose divergence is subtracted
+  double* v = want_v ? vxc : ar.alloc<double>(nspin * n);
+  double* h = gga ? ar.alloc<double>(nspin * 3 * n) : nullptr;
+  const auto sum = reduce_sum<1>(dev_, n, [=] __device__(i64 r, double* acc) {
+    double ra, rb, ga[3] = {0.0, 0.0, 0.0}, gb[3] = {0.0, 0.0, 0.0};
+    if (nspin == 1) {
+      ra = rb = 0.5 * rt[r];
+      if (gga)
+        for (int a = 0; a < 3; ++a) ga[a] = gb[a] = 0.5 * grad[a * n + r];
+    } else {
+      ra = rt[r];
+      rb = rt[n + r];
+      if (gga)
+        for (int a = 0; a < 3; ++a) {
+          ga[a] = grad[a * n + r];
+          gb[a] = grad[(3 + a) * n + r];
+        }
+    }
+    const double saa = ga[0] * ga[0] + ga[1] * ga[1] + ga[2] * ga[2];
+    const double sab = ga[0] * gb[0] + ga[1] * gb[1] + ga[2] * gb[2];
+    const double sbb = gb[0] * gb[0] + gb[1] * gb[1] + gb[2] * gb[2];
+    const XcPoint p = xc_point(id, ra, rb, saa, sab, sbb);
+    acc[0] += p.e;
+    v[r] = p.vra;
+    if (nspin == 2) v[n + r] = p.vrb;
+    if (gga) {
+      for (int a = 0; a < 3; ++a) {
+        const double ha = 2.0 * p.vsaa * ga[a] + p.vsab * gb[a];
+        h[a * n + r] = ha;
+        if (nspin == 2) h[(3 + a) * n + r] = 2.0 * p.vsbb * gb[a] + p.vsab * ga[a];
+      }
+    }
+  });
+  const double exc = sum[0] * dvol;
+
+  if (gga && want_v) {
+    c64* dg = ar.alloc<c64>(grid_.ng());
+    double* dr = ar.alloc<double>(n);
+    for (int s = 0; s < nspin; ++s) {
+      grid_.div_r_to_g(h + s * 3 * n, dg);
+      grid_.g_to_r(dg, dr);
+      double* vs = v + s * n;
+      parallel_for(dev_, n, [=] __device__(i64 r) { vs[r] -= dr[r]; });
+    }
+  }
+  return exc;
+}
+
+}  // namespace ldft

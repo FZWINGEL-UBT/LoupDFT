@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "core/error.hpp"
+#include "operators/xc_functional.hpp"
 
 namespace ldft {
 
@@ -53,6 +54,20 @@ void System::commit() {
   const double qmax_wfc = std::sqrt(2.0 * params.ecut) * 1.1;
   ff.clear();
   for (const Species& sp : species) ff.emplace_back(sp, qmax_rho, qmax_wfc);
+
+  static const std::map<std::string, int> xc_names = {
+      {"lda_pz", kXcLdaPz}, {"pz", kXcLdaPz},       {"lda_pw", kXcLdaPw},   {"pw", kXcLdaPw}, {"pbe", kXcPbe},
+      {"lda_pw_qe", kXcLdaPwQe}, {"pbe_qe", kXcPbeQe}};
+  const auto it = xc_names.find(params.xc);
+  LDFT_REQUIRE(it != xc_names.end(), "unknown exchange-correlation functional '" << params.xc << "'");
+  xc_id = it->second;
+
+  atoms = std::make_unique<AtomList>(*dev, lat, atom_species, atom_frac);
+  tables = std::make_unique<SpeciesTables>(*dev, species, ff);
+  grid = std::make_unique<RhoGrid>(*dev, *basis);
+  ions = std::make_unique<IonicFields>(*dev, *grid, *tables);
+  ions->update(*atoms);
+  potential = std::make_unique<EffectivePotential>(*dev, *grid, *ions, xc_id, params.nspin);
 }
 
 i64 System::get_i(const std::string& key) const {
@@ -115,6 +130,10 @@ void System::get_array(const std::string& name, int index, void* buf, i64 bytes)
   if (name == "d_kpg") return dev_copy(basis->d_kpg(), nk * np * 3 * sizeof(double));
   if (name == "d_rho_index") return dev_copy(basis->d_rho_index(), ng * sizeof(i32));
   if (name == "d_rho_g") return dev_copy(basis->d_rho_g(), ng * 3 * sizeof(double));
+  if (name == "vloc_g") return dev_copy(ions->vloc_g(), ng * sizeof(c64));
+  if (name == "rho_core_g") return dev_copy(ions->rho_core_g(), ng * sizeof(c64));
+  if (name == "rho_atom_g") return dev_copy(ions->rho_atom_g(), ng * sizeof(c64));
+  if (name == "rho_core_r") return dev_copy(ions->rho_core_r(), basis->nfft() * sizeof(double));
   const Species& sp = species.at(index < static_cast<int>(species.size()) ? index : 0);
   if (name == "sp_r") return copy_host(sp.r, buf, bytes, name);
   if (name == "sp_rab") return copy_host(sp.rab, buf, bytes, name);

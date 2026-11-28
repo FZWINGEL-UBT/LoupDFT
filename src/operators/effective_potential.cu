@@ -1,0 +1,66 @@
+#include "operators/effective_potential.hpp"
+
+#include "core/parallel_for.cuh"
+
+namespace ldft {
+
+EffectivePotential::EffectivePotential(Device& dev, RhoGrid& grid, const IonicFields& ions, int xc_id, int nspin)
+    : dev_(dev), grid_(grid), ions_(ions), xc_(dev, grid, xc_id, nspin), nspin_(nspin) {}
+
+double EffectivePotential::hartree(const c64* rho_g, c64* vh_g) {
+  const double* g2v = grid_.basis().d_rho_g2();
+  const double vol = grid_.basis().lattice().volume();
+  const bool write = vh_g != nullptr;
+  const auto s = reduce_sum<1>(dev_, grid_.ng(), [=] __device__(i64 g, double* acc) {
+    const double g2 = g2v[g];
+    if (g2 < 1e-14) {
+      if (write) vh_g[g] = c64{0.0, 0.0};
+      return;
+    }
+    const double k = 4.0 * 3.14159265358979323846 / g2;
+    if (write) vh_g[g] = rho_g[g] * k;
+    acc[0] += k * norm2(rho_g[g]);
+  });
+  return 0.5 * vol * s[0];
+}
+
+PotentialEnergies EffectivePotential::compute(const double* rho, double* veff) {
+  const i64 n = grid_.nfft();
+  const int ng = grid_.ng();
+  const int nspin = nspin_;
+  const double vol = grid_.basis().lattice().volume();
+  PotentialEnergies en;
+  ArenaScope scope(dev_.arena());
+  Arena& ar = dev_.arena();
+
+  // total valence density on the sphere
+  double* rtot = ar.alloc<double>(n);
+  parallel_for(dev_, n, [=] __device__(i64 r) { rtot[r] = nspin == 1 ? rho[r] : rho[r] + rho[n + r]; });
+  c64* rho_g = ar.alloc<c64>(ng);
+  grid_.r_to_g(rtot, rho_g);
+
+  // Hartree + local, summed on the sphere and transformed once
+  c64* vhl_g = ar.alloc<c64>(ng);
+  en.hartree = hartree(rho_g, vhl_g);
+  const c64* vloc = ions_.vloc_g();
+  const auto el = reduce_sum<1>(dev_, ng, [=] __device__(i64 g, double* acc) {
+    acc[0] += rho_g[g].re * vloc[g].re + rho_g[g].im * vloc[g].im;
+    vhl_g[g] += vloc[g];
+  });
+  en.local = vol * el[0];
+
+  double* vhl_r = ar.alloc<double>(n);
+  grid_.g_to_r(vhl_g, vhl_r);
+
+  double* v = veff ? veff : ar.alloc<double>(nspin * n);
+  en.xc = xc_.evaluate(rho, ions_.has_core() ? ions_.rho_core_r() : nullptr, v);
+  const double dvol = vol / static_cast<double>(n);
+  const auto vr = reduce_sum<1>(dev_, nspin * n, [=] __device__(i64 i, double* acc) {
+    v[i] += vhl_r[i % n];
+    acc[0] += v[i] * rho[i];
+  });
+  en.veff_rho = vr[0] * dvol;
+  return en;
+}
+
+}  // namespace ldft

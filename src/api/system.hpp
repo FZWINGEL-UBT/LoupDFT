@@ -13,7 +13,12 @@
 #include "crystal/form_factors.hpp"
 #include "crystal/lattice.hpp"
 #include "crystal/pw_basis.hpp"
+#include "crystal/atom_list.hpp"
 #include "crystal/species.hpp"
+#include "operators/effective_potential.hpp"
+#include "operators/ionic_fields.hpp"
+#include "operators/rho_grid.hpp"
+#include "operators/species_tables.hpp"
 
 namespace ldft {
 
@@ -53,6 +58,15 @@ class System {
   std::vector<FormFactors> ff;       // per species
   std::vector<Vec3> atom_cart;       // Cartesian positions, Bohr
   double nelec = 0.0;
+  int xc_id = 0;
+  std::unique_ptr<AtomList> atoms;
+  std::unique_ptr<SpeciesTables> tables;
+  std::unique_ptr<RhoGrid> grid;
+  std::unique_ptr<IonicFields> ions;
+  std::unique_ptr<EffectivePotential> potential;
+
+  // Operator-level test entry: runs the named operator on host buffers (sizes are checked).
+  void test_op(const std::string& op, const void* in, i64 in_bytes, void* out, i64 out_bytes);
 
   int natoms() const { return static_cast<int>(atom_species.size()); }
 
