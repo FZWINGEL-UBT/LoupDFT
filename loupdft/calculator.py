@@ -31,6 +31,7 @@ class LoupDFT(Calculator):
         smearing=None,           # None or (name, width in eV), e.g. ("marzari-vanderbilt", 0.2)
         symmetry=True,
         remove_net_force=True,   # subtract the mean force (the grid's egg-box drift)
+        d3=False,                # add the D3(BJ) dispersion correction (pbe, r2scan; needs the dftd3 package)
         scf=None,                # further engine parameters by name, e.g. {"scf_etol": 1e-9}
     )
 
@@ -87,10 +88,19 @@ class LoupDFT(Calculator):
         forces = fs["forces"].copy()
         if p.remove_net_force:
             forces -= forces.mean(axis=0)
-        sig = -fs["stress"] * Hartree / Bohr ** 3  # ASE: (1/V) dE/d eps
+        stress, energy = fs["stress"], res["energy"]
+        if p.d3:
+            from .dispersion import d3
+            disp = d3(np.asarray(atoms.cell) / Bohr, atoms.get_atomic_numbers(), atoms.get_scaled_positions(wrap=False),
+                      p.xc)
+            res["e_dispersion"] = disp["energy"]
+            energy = energy + disp["energy"]
+            forces = forces + disp["forces"]
+            stress = stress + disp["stress"]
+        sig = -stress * Hartree / Bohr ** 3  # ASE: (1/V) dE/d eps
         self.results = {
-            "energy": res["energy"] * Hartree,
-            "free_energy": res["energy"] * Hartree,
+            "energy": energy * Hartree,
+            "free_energy": energy * Hartree,
             "forces": forces * Hartree / Bohr,
             "stress": np.array([sig[0, 0], sig[1, 1], sig[2, 2], sig[1, 2], sig[0, 2], sig[0, 1]]),
             "magmom": res["magnetization"],
