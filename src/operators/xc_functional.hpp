@@ -12,6 +12,7 @@
 
 #include "core/types.hpp"
 #include "operators/xc_generated.hpp"
+#include "operators/xc_r2scan_generated.hpp"
 
 namespace ldft {
 
@@ -47,30 +48,26 @@ LDFT_HD inline double xc_tau_unif(double rho) {
   return 0.3 * kf * kf * rho;
 }
 
-// r2SCAN exchange, unpolarised form. The switching piece is chosen by alpha_bar.
+// r2SCAN exchange, unpolarised form (tools/xcgen/gen_r2scan.py: the energy and its derivatives through shared
+// intermediate variables; the switching piece is chosen by alpha_bar inside).
 LDFT_HD inline void xc_r2scan_x(double rho, double sigma, double tau, double& e, double& dr, double& ds, double& dt) {
   // exp(-a1 / p^(1/4)) and its derivative need p > 0: p is kept above 1e-40, where the factor is 1 exactly
   const double kf = std::cbrt(3.0 * 9.8696044010893586188 * rho);
   const double smin = 4.0e-40 * kf * kf * rho * rho;
   if (sigma < smin) sigma = smin;
-  const double tw = sigma / (8.0 * rho);
-  const double alpha = (tau - tw) / (0.3 * kf * kf * rho + 0.001 * tw);
-  if (alpha < 0.0) xcg_mgga_x_r2scan_neg(rho, sigma, tau, e, dr, ds, dt);
-  else if (alpha <= 2.5) xcg_mgga_x_r2scan_mid(rho, sigma, tau, e, dr, ds, dt);
-  else xcg_mgga_x_r2scan_pos(rho, sigma, tau, e, dr, ds, dt);
+  xcg_r2scan_x(rho, sigma, tau, e, dr, ds, dt);
 }
 
 // r2SCAN correlation; sigma and tau are those of the total density.
 LDFT_HD inline void xc_r2scan_c(double ra, double rb, double sigma, double tau, double& e, double& da, double& db,
                                 double& ds, double& dt) {
+  // the kernel works with the total density and the polarisation: d/d rho_up = d/dn + (1 - z) / n d/dz,
+  // d/d rho_dn = d/dn - (1 + z) / n d/dz
   const double rt = ra + rb, z = (ra - rb) / rt;
-  const double up = 1.0 + z, dn = 1.0 - z;
-  const double dsz = 0.5 * (up * std::cbrt(up * up) + dn * std::cbrt(dn * dn));
-  const double tw = sigma / (8.0 * rt);
-  const double alpha = (tau - tw) / (xc_tau_unif(rt) * dsz + 0.001 * tw);
-  if (alpha < 0.0) xcg_mgga_c_r2scan_neg(ra, rb, sigma, tau, e, da, db, ds, dt);
-  else if (alpha <= 2.5) xcg_mgga_c_r2scan_mid(ra, rb, sigma, tau, e, da, db, ds, dt);
-  else xcg_mgga_c_r2scan_pos(ra, rb, sigma, tau, e, da, db, ds, dt);
+  double dn, dz;
+  xcg_r2scan_c(rt, z, sigma, tau, e, dn, dz, ds, dt);
+  da = dn + (1.0 - z) * (dz / rt);
+  db = dn - (1.0 + z) * (dz / rt);
 }
 
 LDFT_HD inline XcPoint xc_point(int id, double ra, double rb, double saa, double sab, double sbb, double ta = 0.0,
@@ -171,11 +168,7 @@ LDFT_HD inline XcPoint xc_point_unpolarised(int id, double rho, double sigma, do
     case kXcPbe: xcg_gga_c_pbe_u(rho, sigma, ec, dc, sc); break;
     case kXcPbeQe: xcg_gga_c_pbeqe_u(rho, sigma, ec, dc, sc); break;
     case kXcR2scan: {
-      const double tw = sigma / (8.0 * rho);
-      const double alpha = (tau - tw) / (xc_tau_unif(rho) + 0.001 * tw);
-      if (alpha < 0.0) xcg_mgga_c_r2scan_neg_u(rho, sigma, tau, ec, dc, sc, tc);
-      else if (alpha <= 2.5) xcg_mgga_c_r2scan_mid_u(rho, sigma, tau, ec, dc, sc, tc);
-      else xcg_mgga_c_r2scan_pos_u(rho, sigma, tau, ec, dc, sc, tc);
+      xcg_r2scan_c_u(rho, sigma, tau, ec, dc, sc, tc);
       break;
     }
     default: break;

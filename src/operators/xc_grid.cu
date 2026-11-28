@@ -11,6 +11,46 @@ XcGrid::XcGrid(Device& dev, RhoGrid& grid, int xc_id, int nspin) : dev_(dev), gr
 
 bool XcGrid::needs_tau() const { return xc_is_mgga(xc_id_); }
 
+namespace {
+
+// The arguments of the point kernels at grid point r: spin densities, their gradients and tau.
+struct XcArgs {
+  double ra, rb, ga[3], gb[3], saa, sab, sbb, ta, tb;
+};
+
+LDFT_HD inline XcArgs xc_args(i64 r, i64 n, int nspin, bool gga, bool mgga, const double* rt, const double* grad,
+                              const double* tau) {
+  XcArgs x{0.0, 0.0, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, 0.0, 0.0, 0.0, 0.0, 0.0};
+  if (nspin == 1) {
+    x.ra = x.rb = 0.5 * rt[r];
+    if (gga)
+      for (int a = 0; a < 3; ++a) x.ga[a] = x.gb[a] = 0.5 * grad[a * n + r];
+  } else {
+    x.ra = rt[r];
+    x.rb = rt[n + r];
+    if (gga)
+      for (int a = 0; a < 3; ++a) {
+        x.ga[a] = grad[a * n + r];
+        x.gb[a] = grad[(3 + a) * n + r];
+      }
+  }
+  x.saa = x.ga[0] * x.ga[0] + x.ga[1] * x.ga[1] + x.ga[2] * x.ga[2];
+  x.sab = x.ga[0] * x.gb[0] + x.ga[1] * x.gb[1] + x.ga[2] * x.gb[2];
+  x.sbb = x.gb[0] * x.gb[0] + x.gb[1] * x.gb[1] + x.gb[2] * x.gb[2];
+  if (mgga) {
+    if (tau) {
+      x.ta = nspin == 1 ? 0.5 * tau[r] : tau[r];
+      x.tb = nspin == 1 ? x.ta : tau[n + r];
+    } else {
+      x.ta = x.ra > 0.0 ? 0.5 * xc_tau_unif(2.0 * x.ra) + x.saa / (8.0 * x.ra) : 0.0;
+      x.tb = x.rb > 0.0 ? 0.5 * xc_tau_unif(2.0 * x.rb) + x.sbb / (8.0 * x.rb) : 0.0;
+    }
+  }
+  return x;
+}
+
+}  // namespace
+
 double XcGrid::evaluate(const double* rho, const double* rho_core, double* vxc, const double* tau, double* vtau) {
   const i64 n = grid_.nfft();
   const int nspin = nspin_;
@@ -42,40 +82,26 @@ double XcGrid::evaluate(const double* rho, const double* rho_core, double* vxc, 
     }
   }
 
+  if (!want_v && !want_vtau) {
+    // The energy alone (the output density's, every SCF step): a kernel of its own, in which the point
+    // kernels' derivatives have no user and their arithmetic is dropped by the compiler.
+    const auto esum = reduce_sum<1>(dev_, n, [=] __device__(i64 r, double* acc) {
+      const XcArgs x = xc_args(r, n, nspin, gga, mgga, rt, grad, have_tau ? tau : nullptr);
+      acc[0] += nspin == 1 ? xc_point_unpolarised(id, x.ra + x.rb, 4.0 * x.saa, x.ta + x.tb).e
+                           : xc_point(id, x.ra, x.rb, x.saa, x.sab, x.sbb, x.ta, x.tb).e;
+    });
+    return esum[0] * dvol;
+  }
+
   // pointwise kernel: energy density, d e / d rho_s into v, and the vector h_s whose divergence is subtracted
-  // (neither is stored when only the energy is asked for)
   double* v = want_v ? vxc : nullptr;
   double* h = gga && want_v ? ar.alloc<double>(nspin * 3 * n) : nullptr;
   const auto sum = reduce_sum<1>(dev_, n, [=] __device__(i64 r, double* acc) {
-    double ra, rb, ga[3] = {0.0, 0.0, 0.0}, gb[3] = {0.0, 0.0, 0.0};
-    if (nspin == 1) {
-      ra = rb = 0.5 * rt[r];
-      if (gga)
-        for (int a = 0; a < 3; ++a) ga[a] = gb[a] = 0.5 * grad[a * n + r];
-    } else {
-      ra = rt[r];
-      rb = rt[n + r];
-      if (gga)
-        for (int a = 0; a < 3; ++a) {
-          ga[a] = grad[a * n + r];
-          gb[a] = grad[(3 + a) * n + r];
-        }
-    }
-    const double saa = ga[0] * ga[0] + ga[1] * ga[1] + ga[2] * ga[2];
-    const double sab = ga[0] * gb[0] + ga[1] * gb[1] + ga[2] * gb[2];
-    const double sbb = gb[0] * gb[0] + gb[1] * gb[1] + gb[2] * gb[2];
-    double ta = 0.0, tb = 0.0;
-    if (mgga) {
-      if (have_tau) {
-        ta = nspin == 1 ? 0.5 * tau[r] : tau[r];
-        tb = nspin == 1 ? ta : tau[n + r];
-      } else {
-        ta = ra > 0.0 ? 0.5 * xc_tau_unif(2.0 * ra) + saa / (8.0 * ra) : 0.0;
-        tb = rb > 0.0 ? 0.5 * xc_tau_unif(2.0 * rb) + sbb / (8.0 * rb) : 0.0;
-      }
-    }
-    const XcPoint p = nspin == 1 ? xc_point_unpolarised(id, ra + rb, 4.0 * saa, ta + tb)
-                                 : xc_point(id, ra, rb, saa, sab, sbb, ta, tb);
+    const XcArgs x = xc_args(r, n, nspin, gga, mgga, rt, grad, have_tau ? tau : nullptr);
+    const double* ga = x.ga;
+    const double* gb = x.gb;
+    const XcPoint p = nspin == 1 ? xc_point_unpolarised(id, x.ra + x.rb, 4.0 * x.saa, x.ta + x.tb)
+                                 : xc_point(id, x.ra, x.rb, x.saa, x.sab, x.sbb, x.ta, x.tb);
     acc[0] += p.e;
     if (want_v) {
       v[r] = p.vra;
