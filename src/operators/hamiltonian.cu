@@ -5,6 +5,7 @@
 
 #include "core/parallel_for.cuh"
 #include "numerics/blas.hpp"
+#include "operators/fused_x.hpp"
 
 namespace ldft {
 
@@ -36,16 +37,29 @@ void Hamiltonian::apply_gamma(const Cplx<R>* x, Cplx<R>* out, int nband, const d
   const bool tau = vtau != nullptr;
   // two wavefunctions to a box, or one with its T psi
   const int per_chunk = tau ? wfft_.batch() : 2 * wfft_.batch();
+  // fused: the transforms along x and the product in one kernel, with the field prepared in the
+  // wavefunctions' precision as (a / N, v_tau / (2 N))
+  const bool fused = wfft_.template fused<R>();
+  const int nx = wfft_.fft().n1();
+  const i64 yz = n / nx;
+  ArenaScope scope(dev_.arena());
+  Cplx<R>* field = fused ? dev_.arena().alloc<Cplx<R>>(n) : nullptr;
   for (int s = 0; s < nspin_; ++s) {
     const double* a_s = afield + s * n;
     const double* t_s = tau ? vtau + s * n : nullptr;
+    if (fused)
+      parallel_for(dev_, n, [=] __device__(i64 r) {
+        field[r] = Cplx<R>{static_cast<R>(a_s[r] * inv_n), tau ? static_cast<R>(0.5 * t_s[r] * inv_n) : R(0)};
+      });
     const i64 end = static_cast<i64>(s + 1) * nband;
     for (i64 w0 = static_cast<i64>(s) * nband; w0 < end; w0 += per_chunk) {
       const int nb = static_cast<int>(std::min<i64>(per_chunk, end - w0));
       const int nbox = tau ? nb : (nb + 1) / 2;
-      wfft_.to_real_gamma(x, w0, nb, nband, tau);
+      wfft_.to_real_gamma(x, w0, nb, nband, tau, fused);
       const BoxLayout lay = wfft_.layout(nbox);
-      if (tau) {
+      if (fused) {
+        fused_x_local(dev_, nx, box, nbox, yz, wfft_.gamma_mx(), field, tau);
+      } else if (tau) {
         // box = psi + i T psi  ->  (a psi + (vtau / 2) T psi) + i (vtau / 2) psi
         parallel_for(dev_, static_cast<i64>(nbox) * n, [=] __device__(i64 i) {
           const i64 r = i % n, e = lay.at(i / n, r);
@@ -59,7 +73,7 @@ void Hamiltonian::apply_gamma(const Cplx<R>* x, Cplx<R>* out, int nband, const d
           box[e] = box[e] * static_cast<R>(a_s[r] * inv_n);
         });
       }
-      wfft_.to_recip_gamma<R>(nbox);
+      wfft_.template to_recip_gamma<R>(nbox, fused);
       parallel_for(dev_, static_cast<i64>(nb) * npw, [=] __device__(i64 i) {
         const int g = static_cast<int>(i % npw);
         const i64 j = i / npw, w = w0 + j;

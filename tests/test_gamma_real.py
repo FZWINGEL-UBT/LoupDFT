@@ -76,6 +76,48 @@ def test_the_density_of_real_wavefunctions_equals_the_complex_one(nspin, batch, 
         assert np.abs(got[2] - ref[0]).max() < 1e-12 * np.abs(ref[0]).max()
 
 
+def default_fft(ecut, st, cache={}):
+    if ecut not in cache:
+        with System(ecut=ecut, nbands=12, **st) as s:
+            cache[ecut] = tuple(s.get_i(k) for k in ("fft1", "fft2", "fft3"))
+    return cache[ecut]
+
+
+@pytest.mark.parametrize("n1", [16, 18, 20, 24, 25, 27, 30, 32, 36, 40, 45, 48, 50, 54, 60, 64, 72, 75, 80, 81, 90,
+                                96, 100, 108])
+def test_the_fused_x_transform_equals_the_library_one(n1):
+    # every generated line length, in both precisions, for two wavefunctions per transform and for the
+    # meta-GGA pair; against the pruned library transforms of the same grid
+    st = util.triclinic_sio()
+    ecut = next(e for e in (7.0, 4.0, 2.5, 1.5) if default_fft(e, st)[0] <= n1)
+    dims = dict(fft1=n1, fft2=default_fft(ecut, st)[1], fft3=default_fft(ecut, st)[2])
+    out = {}
+    for fused in (2, 0):
+        with System(ecut=ecut, nspin=2, fft_batch=3, nbands=12, fft_fused=fused, **dims, **st) as s:
+            assert s.get_i("fft1") == n1 and s.get_i("fft_prune") == 1 and s.get_i("fft_fused") == fused
+            rng = np.random.default_rng(83)
+            x = real_waves(s, 7, rng, 2)
+            veff = rng.standard_normal((2, s.nfft))
+            vtau = rng.standard_normal((2, s.nfft))
+            zero = np.zeros((2, s.nfft))
+            out[fused] = [s.op(op, cat(veff, v, x), np.complex128, x.shape)
+                          for op in ("apply_h_gamma", "apply_h_gamma32") for v in (zero, vtau)]
+    for k, (got, ref) in enumerate(zip(out[2], out[0])):
+        scale = np.abs(ref).max()
+        assert np.abs(got - ref).max() < (1e-12 if k < 2 else 2e-5) * scale, (n1, k)
+        assert np.all(got[:, :, -1] == 0)  # the padding stays empty
+
+
+def test_the_fused_transform_is_the_default_in_single_precision_only():
+    st = util.triclinic_sio()
+    d = default_fft(7.0, st)
+    dims = dict(fft1=max(36, d[0]), fft2=d[1], fft3=d[2])
+    with System(ecut=7.0, nbands=12, **dims, **st) as s:
+        assert s.get_i("fft_fused") == 1
+    with System(ecut=7.0, nbands=12, fft_prune=0, **dims, **st) as s:
+        assert s.get_i("fft_fused") == 0
+
+
 def gamma_cases():
     box = 12.0
     o2 = dict(cell=box * np.eye(3), species=[util.upf("O")], atom_species=[0, 0],

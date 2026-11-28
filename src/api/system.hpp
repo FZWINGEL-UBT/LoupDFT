@@ -67,6 +67,7 @@ struct SystemParams {
   int fp32_ritz = 1;
   // real wavefunctions: transforms that skip the x slabs outside the wavefunction sphere (1) or full ones (0)
   int fft_prune = 1;
+  int fft_fused = 1;  // x transforms in registers with the local product: 0 never, 1 single precision, 2 both
   ScfOptions scf;
 };
 

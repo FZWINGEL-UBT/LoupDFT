@@ -3,6 +3,7 @@
 #include <cstdlib>
 
 #include "core/parallel_for.cuh"
+#include "operators/fused_x.hpp"
 
 namespace ldft {
 
@@ -15,17 +16,20 @@ WaveFft::WaveFft(Device& dev, const PwBasis& basis, Fft3d& fft, int batch, c64* 
     gamma_mx_ = 0;
     for (int g = 0; g < s.n(); ++g) gamma_mx_ = std::max(gamma_mx_, std::abs(static_cast<int>(s.miller[3 * g])));
     set_pruning(true);
+    fused_ok_ = fused_x_supported(fft_.n1());
   }
 }
 
 template <class R>
-void WaveFft::to_recip_gamma(int nbox) {
-  if (slab_) fft_.slab(box<R>(), nbox, gamma_mx_, false);
+void WaveFft::to_recip_gamma(int nbox, bool yz_only) {
+  LDFT_REQUIRE(slab_ || !yz_only, "the y-z part alone needs pruned transforms");
+  if (slab_) fft_.slab(box<R>(), nbox, gamma_mx_, false, yz_only);
   else fft_.forward(box<R>(), nbox);
 }
 
 template <class R>
-void WaveFft::to_real_gamma(const Cplx<R>* x, i64 w0, int nb, int nband, bool with_kinetic) {
+void WaveFft::to_real_gamma(const Cplx<R>* x, i64 w0, int nb, int nband, bool with_kinetic, bool yz_only) {
+  LDFT_REQUIRE(slab_ || !yz_only, "the y-z part alone needs pruned transforms");
   (void)nband;
   LDFT_REQUIRE(basis_.gamma_half(), "to_real_gamma needs a basis of real wavefunctions");
   const int nbox = with_kinetic ? nb : (nb + 1) / 2;
@@ -37,7 +41,14 @@ void WaveFft::to_real_gamma(const Cplx<R>* x, i64 w0, int nb, int nband, bool wi
   const double* kin = basis_.d_kin();
   Cplx<R>* bx = box<R>();
   const BoxLayout lay = layout(nbox);
-  dev_.zero(bx, static_cast<std::size_t>(nbox) * n * sizeof(Cplx<R>));
+  if (yz_only) {
+    // only the occupied slabs are read: x = 0 .. mx and x = n1 - mx .. n1 - 1
+    const std::size_t slab = static_cast<std::size_t>(nbox) * lay.yz * sizeof(Cplx<R>);
+    dev_.zero(bx, (gamma_mx_ + 1) * slab);
+    if (gamma_mx_ > 0) dev_.zero(bx + static_cast<i64>(fft_.n1() - gamma_mx_) * nbox * lay.yz, gamma_mx_ * slab);
+  } else {
+    dev_.zero(bx, static_cast<std::size_t>(nbox) * n * sizeof(Cplx<R>));
+  }
   parallel_for(dev_, static_cast<i64>(nbox) * npw, [=] __device__(i64 i) {
     const int g = static_cast<int>(i % npw);
     const i64 p = i / npw;
@@ -60,7 +71,7 @@ void WaveFft::to_real_gamma(const Cplx<R>* x, i64 w0, int nb, int nband, bool wi
       bx[lay.at(p, cidx[g])] = Cplx<R>{a.re + b.im, b.re - a.im};    // conj(a) + i conj(b) at -G
     }
   });
-  if (slab_) fft_.slab(bx, nbox, gamma_mx_, true);
+  if (slab_) fft_.slab(bx, nbox, gamma_mx_, true, yz_only);
   else fft_.inverse(bx, nbox);
 }
 
@@ -170,9 +181,9 @@ template void WaveFft::to_real_pair<double>(const c64*, i64, int, int);
 template void WaveFft::to_real_pair<float>(const c32*, i64, int, int);
 template void WaveFft::to_recip_pair<double>(int);
 template void WaveFft::to_recip_pair<float>(int);
-template void WaveFft::to_recip_gamma<double>(int);
-template void WaveFft::to_recip_gamma<float>(int);
-template void WaveFft::to_real_gamma<double>(const c64*, i64, int, int, bool);
-template void WaveFft::to_real_gamma<float>(const c32*, i64, int, int, bool);
+template void WaveFft::to_recip_gamma<double>(int, bool);
+template void WaveFft::to_recip_gamma<float>(int, bool);
+template void WaveFft::to_real_gamma<double>(const c64*, i64, int, int, bool, bool);
+template void WaveFft::to_real_gamma<float>(const c32*, i64, int, int, bool, bool);
 
 }  // namespace ldft

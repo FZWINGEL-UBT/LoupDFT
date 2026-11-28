@@ -41,7 +41,9 @@ class Fft3d {
   // |m_x| <= mx, zeros elsewhere, to all grid points) or forward (to the coefficients on those slabs; the
   // other slabs are left partially transformed and must not be read).
   template <class R>
-  void slab(Cplx<R>* data, int nbox, int mx, bool inverse);
+  // yz_only: the y-z transforms of the occupied slabs alone (the caller transforms along x: fused_x_local);
+  // the other slabs are then not touched at all.
+  void slab(Cplx<R>* data, int nbox, int mx, bool inverse, bool yz_only = false);
 
   void inverse(c64* data, int batch);
   void forward(c64* data, int batch);

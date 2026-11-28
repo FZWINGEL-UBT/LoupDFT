@@ -59,7 +59,7 @@ int Fft3d::slab_plan(int batch, bool single, bool x_axis) {
 }
 
 template <class R>
-void Fft3d::slab(Cplx<R>* data, int nbox, int mx, bool inverse) {
+void Fft3d::slab(Cplx<R>* data, int nbox, int mx, bool inverse, bool yz_only) {
   LDFT_REQUIRE(nbox > 0 && mx >= 0 && 2 * mx + 1 <= n_[0], "pruned transform: bad arguments");
   const bool single = sizeof(R) == sizeof(float);
   const int dir = inverse ? CUFFT_INVERSE : CUFFT_FORWARD;
@@ -79,12 +79,12 @@ void Fft3d::slab(Cplx<R>* data, int nbox, int mx, bool inverse) {
     if (mx > 0) run(slab_plan(mx * nbox, single, false), data + (n_[0] - mx) * slab);
   };
   if (inverse) yz();
-  run(slab_plan(static_cast<int>(slab), single, true), data);
+  if (!yz_only) run(slab_plan(static_cast<int>(slab), single, true), data);
   if (!inverse) yz();
 }
 
-template void Fft3d::slab<float>(c32*, int, int, bool);
-template void Fft3d::slab<double>(c64*, int, int, bool);
+template void Fft3d::slab<float>(c32*, int, int, bool, bool);
+template void Fft3d::slab<double>(c64*, int, int, bool, bool);
 
 int Fft3d::plan(int batch, bool single) {
   LDFT_REQUIRE(batch > 0 && batch <= max_batch_, "FFT batch " << batch << " exceeds the planned maximum " << max_batch_);

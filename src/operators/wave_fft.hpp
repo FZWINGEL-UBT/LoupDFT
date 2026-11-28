@@ -86,14 +86,24 @@ class WaveFft {
   BoxLayout layout(int nbox) const {
     return {n_, static_cast<i64>(fft_.n2()) * fft_.n3(), nbox, slab_};
   }
+  // The transforms along x of a pruned chunk in registers, fused with the local product (fused_x_local):
+  // mode 0 never, 1 in single precision (the default), 2 in both precisions. Needs pruning and a line
+  // length with a generated kernel. The caller then asks to_real_gamma / to_recip_gamma for the y-z part
+  // alone (yz_only) and transforms along x itself.
+  void set_fused(int mode) { fused_mode_ = mode; }
+  template <class R>
+  bool fused() const {
+    return slab_ && fused_ok_ && (fused_mode_ >= 2 || (fused_mode_ == 1 && sizeof(R) == sizeof(float)));
+  }
+  int gamma_mx() const { return gamma_mx_; }
   // forward transform of the nbox boxes filled by to_real_gamma (and multiplied on the grid)
   template <class R>
-  void to_recip_gamma(int nbox);
+  void to_recip_gamma(int nbox, bool yz_only = false);
   // gamma_half basis: real functions packed into boxes. with_kinetic = false: box[p] = psi_a + i psi_b for
   // the pair a = w0 + 2 p, b = a + 1 (nb wavefunctions fill (nb + 1) / 2 boxes; an odd last one stands
   // alone). with_kinetic = true: box[j] = psi + i (T psi) for wavefunction w0 + j, T = |G|^2 / 2.
   template <class R>
-  void to_real_gamma(const Cplx<R>* x, i64 w0, int nb, int nband, bool with_kinetic);
+  void to_real_gamma(const Cplx<R>* x, i64 w0, int nb, int nband, bool with_kinetic, bool yz_only = false);
   // out[r] += scale * (lap f)(r) for a real field f[nfft], the Laplacian taken on the density sphere
   // (-|G|^2 there, nothing outside). Uses the first grid of the buffer.
   void add_laplacian(const double* f, double* out, double scale);
@@ -106,6 +116,8 @@ class WaveFft {
   i64 n_;
   int gamma_mx_ = -1;  // gamma_half: the largest |m_x| of the wavefunction sphere
   bool slab_ = false;
+  bool fused_ok_ = false;  // a generated kernel exists for the grid's x length
+  int fused_mode_ = 1;
   c64* box_;
 };
 
