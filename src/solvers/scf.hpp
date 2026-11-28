@@ -44,6 +44,12 @@ struct ScfOptions {
   // After a move of the atoms: the earlier geometries the starting density is extrapolated from (1: the
   // last density carried along with the atoms, 2: linear continuation, 3: a fit with the last two steps)
   int restart_history = 3;
+  // After a move: hand the wavefunctions back to the single-precision solver for the first steps (until
+  // the density error is below fp32_until, as in a cold start) instead of running the whole SCF in the
+  // double-precision tail solver. Off by default: the third external review measured 13% on three warm
+  // Si64 steps, but from a well-predicted start at tight tolerances it costs steps (Si2 path: 28 instead of
+  // 14; the extrapolation test: 16 and 18 instead of 9 and 8).
+  bool restart_fp32 = false;
   double eig_tol_floor = 1e-11; // residual norm the eigensolver is never asked to go below
   double eig_tol_factor = 0.1;  // residual norm asked of the eigensolver, as a fraction of the density error
   // With a smearing, the run fails if the highest band is filled beyond this fraction at any k-point:
@@ -88,7 +94,7 @@ class ScfDriver {
             DensityBuilder& density, Eigensolver& davidson, const AtomList& atoms, const SpeciesTables& tables,
             double nelec, DensitySymmetrizer* symmetrizer = nullptr, EigensolverT<float>* solver32 = nullptr,
             std::function<void()> promote = {}, HubbardU* hubbard = nullptr, Augmentation* augmentation = nullptr,
-            NonlocalProjectors* nonlocal = nullptr);
+            NonlocalProjectors* nonlocal = nullptr, std::function<void()> demote = {});
 
   ScfResult run(const ScfOptions& opt);
   static constexpr int kHistory = 3;
@@ -136,6 +142,7 @@ class ScfDriver {
   DensitySymmetrizer* symmetrizer_;
   EigensolverT<float>* solver32_;   // optional single-precision solver sharing the work blocks
   std::function<void()> promote_;   // hands its vectors to the double-precision solver
+  std::function<void()> demote_;    // ... and back to the single-precision solver (warm restarts)
   HubbardU* hubbard_;               // DFT+U: occupations join the mixed variables and the energy
   // ultrasoft: the augmentation charge joins the output density; the projectors' coupling matrices are
   // screened by the input potential in every step

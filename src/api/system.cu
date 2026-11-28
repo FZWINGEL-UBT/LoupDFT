@@ -79,6 +79,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "mix_ldos_model") params.scf.mixer.ldos_model = v;
   else if (key == "eig_iter") params.scf.eig_iter = v;
   else if (key == "restart_history") params.scf.restart_history = v;
+  else if (key == "restart_fp32") params.scf.restart_fp32 = v != 0;
   else if (key == "chefsi_degree") params.chefsi_degree = v;
   else if (key == "tau_gradient_form") params.tau_gradient_form = v;
   else if (key == "real_gamma") params.real_gamma = v;
@@ -316,7 +317,7 @@ void System::commit() {
     density->set_tau_form(params.tau_gradient_form == 0);
   }
   Hamiltonian* const ham_scf = &scf_ham();  // (the name ham below: the one the solvers and the SCF use)
-  std::function<void()> promote;
+  std::function<void()> promote, demote;
   if (params.eigensolver == "lobpcg") {
     blocks = std::make_unique<WaveBlocks>(
         *dev, static_cast<i64>(params.nspin) * basis->nk() * nbands * ham_scf->basis().npw_pad());
@@ -327,6 +328,7 @@ void System::commit() {
       Lobpcg<double>* s64 = tail.get();
       Lobpcg<float>* s32 = solver32.get();
       promote = [s64, s32] { s64->adopt(s32->psi()); };
+      demote = [s64, s32] { s32->adopt(s64->psi()); };
       davidson = std::move(tail);
     } else if (mixed) {
       // single precision first; then double-precision vectors with single-precision search directions
@@ -335,6 +337,7 @@ void System::commit() {
       LobpcgMixed* s64 = tail.get();
       Lobpcg<float>* s32 = solver32.get();
       promote = [s64, s32] { s64->adopt(s32->psi()); };
+      demote = [s64, s32] { s32->adopt(s64->psi()); };
       davidson = std::move(tail);
     } else {
       davidson = std::make_unique<Lobpcg<double>>(*dev, *ham_scf, nbands, *blocks);
@@ -348,7 +351,7 @@ void System::commit() {
   scf_driver = std::make_unique<ScfDriver>(*dev, *grid, *ions, *potential, *ham_scf,
                                            gamma_real ? *density_g : *density, *davidson, *atoms, *tables,
                                            nelec, symmetrizer.get(), solver32.get(), promote, hubbard.get(),
-                                           augmentation.get(), nonlocal.get());
+                                           augmentation.get(), nonlocal.get(), demote);
 }
 
 void System::ensure_full() {

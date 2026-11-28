@@ -13,7 +13,7 @@ ScfDriver::ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePot
                      DensityBuilder& density, Eigensolver& davidson, const AtomList& atoms, const SpeciesTables& tables,
                      double nelec, DensitySymmetrizer* symmetrizer, EigensolverT<float>* solver32,
                      std::function<void()> promote, HubbardU* hubbard, Augmentation* augmentation,
-                     NonlocalProjectors* nonlocal)
+                     NonlocalProjectors* nonlocal, std::function<void()> demote)
     : dev_(dev),
       grid_(grid),
       ions_(ions),
@@ -27,6 +27,7 @@ ScfDriver::ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePot
       symmetrizer_(symmetrizer),
       solver32_(solver32),
       promote_(std::move(promote)),
+      demote_(std::move(demote)),
       hubbard_(hubbard),
       aug_(augmentation),
       nonlocal_(nonlocal),
@@ -217,7 +218,13 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     have_waves_ = true;
     waves_single_ = single;
   } else if (single && !waves_single_) {
-    single = false;  // vectors of an earlier run are already in double precision
+    if (restart && opt.restart_fp32 && demote_) {
+      // the atoms moved: the first steps run in single precision again
+      demote_();
+      waves_single_ = true;
+    } else {
+      single = false;  // vectors of an earlier run are already in double precision
+    }
   }
 
   ArenaScope scope(dev_.arena());
