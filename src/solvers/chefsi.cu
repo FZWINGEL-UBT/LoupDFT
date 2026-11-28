@@ -150,8 +150,12 @@ EigenResult Chefsi::solve(const EigenOptions& opt) {
     }, d_norm);
     dev_.download(norms.data(), d_norm, nvec * sizeof(double));
     double rmax = 0.0;
-    for (int ks = 0; ks < nks; ++ks)
-      for (int b = 0; b < nconv; ++b) rmax = std::max(rmax, std::sqrt(norms[static_cast<std::size_t>(ks) * nb + b]));
+    if (opt.weights) {
+      for (i64 v = 0; v < nvec; ++v) rmax = std::max(rmax, (*opt.weights)[v] * std::sqrt(norms[v]));
+    } else {
+      for (int ks = 0; ks < nks; ++ks)
+        for (int b = 0; b < nconv; ++b) rmax = std::max(rmax, std::sqrt(norms[static_cast<std::size_t>(ks) * nb + b]));
+    }
     return rmax;
   };
 

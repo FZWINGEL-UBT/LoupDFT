@@ -28,7 +28,7 @@ int cholqr_pass(Device& dev, c64* x, int nks, int nb, int npw, double shift) {
     });
   }
   const int bad = potrf_batched(dev, g, nb, nks);
-  if (bad == 0) trsm_right_upper_batched(dev, g, nb, x, npw, npw, sx, nks);
+  if (bad == 0) trsm_right_upper_batched(dev, g, nb, nb, sg, x, npw, npw, sx, nks);
   return bad;
 }
 

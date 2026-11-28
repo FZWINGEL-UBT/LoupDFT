@@ -80,8 +80,8 @@ std::size_t System::estimate_arena_bytes() const {
   bytes += 2.0 * batch * n * 16.0 + 3.0 * n * 16.0;           // FFT work area, wavefunction boxes, grid boxes
   bytes += 3.0 * ng * 16.0 + n * 8.0;                         // ionic fields
   bytes += nk * nproj * npw * 16.0 * 2.0;                     // projector table and its strain derivative
-  bytes += (params.eigensolver == "chefsi" ? 4.0 : 6.0) * psi;  // eigensolver blocks
-  bytes += nks * (2.0 * nb) * (2.0 * nb) * 16.0 * 6.0;        // subspace matrices and the dense solver's work
+  bytes += (params.eigensolver == "chefsi" ? 4.0 : params.eigensolver == "davidson" ? 6.0 : 10.0) * psi;  // blocks
+  bytes += nks * (3.0 * nb) * (3.0 * nb) * 16.0 * 6.0;        // subspace matrices and the dense solver's work
   bytes += 3.0 * nspin * n * 8.0 + nks * nb * 8.0;            // SCF densities, potential, weights
   bytes += (2.0 * params.scf.mixer.history + 5.0) * nspin * ng * 16.0 + 2.0 * n * 8.0;  // mixer, components
   bytes += (7.0 * nspin + 4.0) * n * 8.0 + 4.0 * ng * 16.0;   // potential scratch (gradients, h, divergence)
@@ -114,6 +114,9 @@ void System::commit() {
     const KMesh mesh = monkhorst_pack(kmesh, kshift, use_symmetry ? &symmetry : nullptr, use_symmetry);
     kfrac = mesh.k;
     kweight = mesh.w;
+    // A mesh the operations did not reduce (e.g. the Gamma point alone) is complete: density, forces and
+    // stress come out symmetric by themselves, and the operations (thousands in a supercell) are dropped.
+    if (static_cast<int>(kfrac.size()) == kmesh[0] * kmesh[1] * kmesh[2]) symmetry = Symmetry();
   }
   if (kfrac.empty()) {
     kfrac.push_back({{0.0, 0.0, 0.0}});
@@ -167,7 +170,8 @@ void System::commit() {
   nonlocal = std::make_unique<NonlocalProjectors>(*dev, *basis, *tables, species, *atoms);
   ham = std::make_unique<Hamiltonian>(*dev, *wfft, *nonlocal, params.nspin);
   density = std::make_unique<DensityBuilder>(*dev, *wfft, params.nspin);
-  if (params.eigensolver == "davidson") davidson = std::make_unique<Davidson>(*dev, *ham, nbands);
+  if (params.eigensolver == "lobpcg") davidson = std::make_unique<Lobpcg>(*dev, *ham, nbands);
+  else if (params.eigensolver == "davidson") davidson = std::make_unique<Davidson>(*dev, *ham, nbands);
   else if (params.eigensolver == "chefsi") davidson = std::make_unique<Chefsi>(*dev, *ham, nbands, params.chefsi_degree);
   else LDFT_FAIL("unknown eigensolver '" << params.eigensolver << "'");
   symmetrizer = std::make_unique<DensitySymmetrizer>(*dev, *basis, symmetry);

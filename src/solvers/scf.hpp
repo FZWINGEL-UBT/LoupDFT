@@ -32,7 +32,7 @@ struct ScfOptions {
   Smearing smearing = Smearing::None;
   double width = 0.0;   // Ha
   MixerOptions mixer;
-  int eig_iter = 6;             // Davidson iterations per SCF step
+  int eig_iter = 4;             // eigensolver iterations per SCF step
   double eig_tol_floor = 1e-11; // residual norm the eigensolver is never asked to go below
   unsigned seed = 1;
   std::vector<double> start_mag;  // per species, in [-1, 1] (nspin = 2)

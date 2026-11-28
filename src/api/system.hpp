@@ -30,6 +30,7 @@
 #include "operators/wave_fft.hpp"
 #include "solvers/chefsi.hpp"
 #include "solvers/davidson.hpp"
+#include "solvers/lobpcg.hpp"
 #include "solvers/scf.hpp"
 
 namespace ldft {
@@ -44,7 +45,7 @@ struct SystemParams {
   int profile = 0;                    // 1: account wall time per phase (see ldft_system_profile)
   std::string xc = "pbe";
   std::string smearing = "none";
-  std::string eigensolver = "davidson";  // or "chefsi"
+  std::string eigensolver = "lobpcg";  // "lobpcg" (three blocks), "davidson" (two blocks) or "chefsi"
   int chefsi_degree = 8;
   ScfOptions scf;
 };

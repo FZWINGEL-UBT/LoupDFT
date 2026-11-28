@@ -34,15 +34,16 @@ int potrf_batched(Device& dev, c64* a, int n, int batch) {
   return bad;
 }
 
-void trsm_right_upper_batched(Device& dev, const c64* r, int n, c64* x, int m, int ldx, i64 stride_x, int batch) {
+void trsm_right_upper_batched(Device& dev, const c64* r, int n, int ldr, i64 stride_r, c64* x, int m, int ldx,
+                              i64 stride_x, int batch) {
   if (batch == 0 || n == 0 || m == 0) return;
   ArenaScope scope(dev.arena());
-  auto** rp = pointer_array(dev, const_cast<cuDoubleComplex*>(reinterpret_cast<const cuDoubleComplex*>(r)),
-                            static_cast<i64>(n) * n, batch);
+  auto** rp = pointer_array(dev, const_cast<cuDoubleComplex*>(reinterpret_cast<const cuDoubleComplex*>(r)), stride_r,
+                            batch);
   auto** xp = pointer_array(dev, reinterpret_cast<cuDoubleComplex*>(x), stride_x, batch);
   const cuDoubleComplex one = {1.0, 0.0};
   LDFT_LIB("cuBLAS", cublasZtrsmBatched(dev.blas(), CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N,
-                                        CUBLAS_DIAG_NON_UNIT, m, n, &one, rp, n, xp, ldx, batch));
+                                        CUBLAS_DIAG_NON_UNIT, m, n, &one, rp, ldr, xp, ldx, batch));
   // the pointer arrays live in scratch: finish before the scope releases them
   dev.sync();
 }

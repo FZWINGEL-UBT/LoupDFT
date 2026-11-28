@@ -92,8 +92,12 @@ DavidsonResult Davidson::solve(const DavidsonOptions& opt) {
     reduce_rows(dev_, nvec, npw, [=] __device__(i64 v, i64 g) { return norm2(w[v * npw + g]); }, d_norm);
     dev_.download(norms.data(), d_norm, nvec * sizeof(double));
     double rmax = 0.0;
-    for (int ks = 0; ks < nks; ++ks)
-      for (int b = 0; b < nconv; ++b) rmax = std::max(rmax, std::sqrt(norms[static_cast<std::size_t>(ks) * nb + b]));
+    if (opt.weights) {
+      for (i64 v = 0; v < nvec; ++v) rmax = std::max(rmax, (*opt.weights)[v] * std::sqrt(norms[v]));
+    } else {
+      for (int ks = 0; ks < nks; ++ks)
+        for (int b = 0; b < nconv; ++b) rmax = std::max(rmax, std::sqrt(norms[static_cast<std::size_t>(ks) * nb + b]));
+    }
     res.max_residual = rmax;
     res.iterations = it;
     if (rmax <= opt.tol) {
@@ -120,9 +124,9 @@ DavidsonResult Davidson::solve(const DavidsonOptions& opt) {
       w[i] = w[i] * (pre * nrm);
     });
 
-    // orthonormal block W orthogonal to X
+    // orthonormal block W orthogonal to X: project twice (the second pass removes what cancellation
+    // left behind), then one CholeskyQR2, which mixes the columns of W only
     project_out(dev_, x_, nb, w_, nb, nks, npw);
-    orthonormalize(dev_, w_, nks, nb, npw);
     project_out(dev_, x_, nb, w_, nb, nks, npw);
     orthonormalize(dev_, w_, nks, nb, npw);
     ham_.apply(w_, hw_, nb);

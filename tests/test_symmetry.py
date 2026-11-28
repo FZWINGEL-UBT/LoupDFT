@@ -56,7 +56,8 @@ def op_set(rot, trans):
 def test_space_group_operations_match_spglib(name):
     st = STRUCTURES[name]()
     # every operation of the crystal, including translations that are not vectors of the FFT grid
-    with System(ecut=4.0, kmesh=(1, 1, 1), symmetry=True, symmetry_all_translations=1, **st) as s:
+    # (a mesh that the operations reduce: for an unreduced mesh the engine drops them)
+    with System(ecut=4.0, kmesh=(2, 2, 2), symmetry=True, symmetry_all_translations=1, **st) as s:
         rot, trans = s.symmetry_ops
     ref = spglib.get_symmetry((st["cell"], st["frac"], list(st["atom_species"])), symprec=1e-5)
     assert len(rot) == len(ref["rotations"]), (len(rot), len(ref["rotations"]))

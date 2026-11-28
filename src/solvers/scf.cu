@@ -119,7 +119,9 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   };
 
   const double g = 2.0 / nspin;
-  int nconv = std::min(nb, static_cast<int>(std::ceil(nelec_ / 2.0)) + 2);
+  // convergence weights of the eigensolver: the bands' occupations (relative), once they are known
+  int nconv = std::min(nb, static_cast<int>(std::ceil(nelec_ / 2.0)) + 1);
+  std::vector<double> eig_weight;
   double e_prev = 0.0, rho_err = 1.0;
   std::vector<double> weights(static_cast<std::size_t>(nks) * nb);
   const i64 napply0 = ham_.napply();
@@ -130,6 +132,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
 
     EigenOptions dopt;
     dopt.nconv = nconv;
+    if (!eig_weight.empty()) dopt.weights = &eig_weight;
     dopt.max_iter = it == 1 ? 2 * opt.eig_iter : opt.eig_iter;
     dopt.tol = it == 1 ? 1e-2 : std::min(1e-2, std::max(opt.eig_tol_floor, 0.1 * rho_err));
     const EigenResult dres = davidson_.solve(dopt);
@@ -138,12 +141,15 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     const Occupations occ =
         compute_occupations(eps, ham_.basis().kweight(), nspin, nb, nelec_, opt.smearing, opt.width);
     int top = 0;
+    eig_weight.assign(static_cast<std::size_t>(nks) * nb, 0.0);
     for (int ks = 0; ks < nks; ++ks)
       for (int b = 0; b < nb; ++b) {
         weights[static_cast<std::size_t>(ks) * nb + b] = ham_.basis().kweight()[ks % nk] * occ.occ[ks * nb + b];
+        // a band enters the density with its occupation: its residual counts in that proportion
+        eig_weight[static_cast<std::size_t>(ks) * nb + b] = std::min(1.0, std::fabs(occ.occ[ks * nb + b]) / g);
         if (occ.occ[ks * nb + b] > 1e-9 * g) top = std::max(top, b + 1);
       }
-    nconv = std::min(nb, top + 2);
+    nconv = top;
     dev_.upload(d_weight_, weights.data(), weights.size() * sizeof(double));
     density_.build(davidson_.psi(), d_weight_, nb, rho_out);
     const bool symmetrize = symmetrizer_ && !symmetrizer_->trivial();

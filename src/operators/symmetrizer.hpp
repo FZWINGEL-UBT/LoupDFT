@@ -4,6 +4,8 @@
 //
 // for Miller indices m' and the operations x' = W x + t of the crystal. Used for the density built from
 // the irreducible k-points; no restriction on the translations (they need not be grid vectors).
+// The source index of each term is found on the fly through one map from FFT-box positions to sphere
+// indices, so the memory does not grow with the number of operations (supercells have thousands).
 #pragma once
 #include "core/device.hpp"
 #include "crystal/pw_basis.hpp"
@@ -23,9 +25,11 @@ class DensitySymmetrizer {
  private:
   Device& dev_;
   int nops_, ng_;
-  i32* d_src_ = nullptr;      // [nops][ng]: index of W^-T m'
-  i32* d_miller_ = nullptr;   // [ng][3]
-  double* d_t_ = nullptr;     // [nops][3]
+  int dims_[3];
+  i32* d_box_to_sphere_ = nullptr;  // [nfft]: sphere index of a box position, -1 outside the sphere
+  i32* d_miller_ = nullptr;         // [ng][3]
+  i32* d_recip_ = nullptr;          // [nops][9]: W^-T
+  double* d_t_ = nullptr;           // [nops][3]
 };
 
 }  // namespace ldft
