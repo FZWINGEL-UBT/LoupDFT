@@ -67,7 +67,9 @@ struct SystemParams {
   int fp32_ritz = 1;
   // a grid of their own for the wavefunctions where the density cutoff exceeds four times theirs (0: never)
   int dual_grid = 1;
-  int tail_eig = 0;  // the mixed tail's projected eigenproblem: see LobpcgMixed::set_tail_eig
+  // the mixed tail's projected eigenproblem (LobpcgMixed::set_tail_eig): only its lowest pairs, 1 to 1.6% of
+  // an SCF with real wavefunctions (0: the batched routine for all pairs)
+  int tail_eig = 2;
   // real wavefunctions: transforms that skip the x slabs outside the wavefunction sphere (1) or full ones (0)
   int fft_prune = 1;
   // x transforms in registers with the local product: 0 never, 1 single precision, 2 both (RTX 4000 Ada,

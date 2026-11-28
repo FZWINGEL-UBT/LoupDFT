@@ -541,7 +541,6 @@ c64* System::contract_gamma(const c64* full, int nband) {
 
 void System::derivatives(bool want_forces, bool want_stress) {
   LDFT_REQUIRE(committed() && last_scf.iterations > 0, "run the SCF before asking for forces or stress");
-  LDFT_REQUIRE(!augmentation || !want_stress, "the stress with ultrasoft data sets is not built yet");
   if (augmentation) {
     // the potential of the output density screens D and holds the augmentation charges
     ArenaScope scope(dev->arena());
@@ -554,10 +553,29 @@ void System::derivatives(bool want_forces, bool want_stress) {
     augmentation->becsum(davidson->psi(), scf_driver->d_weights(), nbands, bec);
     double* d_eps = dev->arena().alloc<double>(last_scf.eigenvalues.size());
     dev->upload(d_eps, last_scf.eigenvalues.data(), last_scf.eigenvalues.size() * sizeof(double));
-    UltrasoftForce us{augmentation.get(), veff, &bec, d_eps};
-    if (!forces) forces = std::make_unique<Forces>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
-    last_forces = forces->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), nullptr, &us);
+    UltrasoftState us{augmentation.get(), veff, &bec, d_eps};
+    if (want_forces) {
+      if (!forces) forces = std::make_unique<Forces>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
+      last_forces = forces->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), nullptr, &us);
+    }
+    if (want_stress) {
+      if (!stress) stress = std::make_unique<Stress>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
+      last_stress =
+          stress->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), nullptr, nullptr, &us);
+    }
     dev->sync();
+    // sums over the irreducible k-points (and the becsum made from them) are completed by the operations
+    if (symmetry.nops() > 1) {
+      if (want_forces)
+        for (auto* f : {&last_forces.ewald, &last_forces.local, &last_forces.core, &last_forces.nonlocal,
+                        &last_forces.hubbard, &last_forces.augmentation, &last_forces.total})
+          symmetry.symmetrize_forces(lat, *f);
+      if (want_stress)
+        for (auto* m : {&last_stress.kinetic, &last_stress.hartree, &last_stress.local, &last_stress.xc,
+                        &last_stress.core, &last_stress.nonlocal, &last_stress.hubbard, &last_stress.augmentation,
+                        &last_stress.ewald, &last_stress.total})
+          symmetry.symmetrize_tensor(lat, *m);
+    }
     return;
   }
   // asked for together, forces and stress share the density-sphere fields and the bands' adjoint
@@ -766,6 +784,7 @@ void System::get_array(const std::string& name, int index, void* buf, i64 bytes)
   if (name == "forces_hubbard") return vec3s(last_forces.hubbard);
   if (name == "forces_augmentation") return vec3s(last_forces.augmentation);
   if (name == "stress_hubbard") return mat3(last_stress.hubbard);
+  if (name == "stress_augmentation") return mat3(last_stress.augmentation);
   if (name == "hubbard_ns") return copy_host(last_scf.hubbard_ns, buf, bytes, name);
   if (name == "stress") return mat3(last_stress.total);
   if (name == "stress_kinetic") return mat3(last_stress.kinetic);

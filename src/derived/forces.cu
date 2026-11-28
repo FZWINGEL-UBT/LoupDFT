@@ -13,7 +13,7 @@ Forces::Forces(Device& dev, RhoGrid& grid, const IonicFields& ions, EffectivePot
     : dev_(dev), grid_(grid), ions_(ions), potential_(potential), ham_(ham), atoms_(atoms), tables_(tables) {}
 
 ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, const double* rho, const double* tau,
-                           const UltrasoftForce* us, DerivativeShare* share) {
+                           const UltrasoftState* us, DerivativeShare* share) {
   ScopedTimer timer(dev_, "forces");
   const PwBasis& basis = grid_.basis();
   const i64 n = grid_.nfft();

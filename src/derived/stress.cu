@@ -27,7 +27,7 @@ Stress::Stress(Device& dev, RhoGrid& grid, const IonicFields& ions, EffectivePot
     : dev_(dev), grid_(grid), ions_(ions), potential_(potential), ham_(ham), atoms_(atoms), tables_(tables) {}
 
 StressTerms Stress::compute(const c64* psi, const double* weight, int nband, const double* rho, const double* tau,
-                            DerivativeShare* share) {
+                            DerivativeShare* share, const UltrasoftState* us) {
   ScopedTimer timer(dev_, "stress");
   const PwBasis& basis = grid_.basis();
   const i64 n = grid_.nfft();
@@ -178,10 +178,12 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
     ArenaScope set_scope(dev_.arena());
     // Y = sum_n w f psi_n conj((D P)_n), as in the forces: 2 sum w f Re[conj(dP) (D P)] = 2 Re sum_G dB conj(Y)
     const i64 st = static_cast<i64>(nproj) * npw;
-    const bool shared = share && share->y[iset];
+    // (with an overlap operator: (D - eps_n q) P, as in the forces, and not shared)
+    const bool overlap = us && iset == 0 && nl.has_overlap();
+    const bool shared = share && share->y[iset] && !overlap;
     c64* y = shared ? share->y[iset] : ar.alloc<c64>(static_cast<i64>(nks) * st);
     if (!shared || !share->have_y[iset]) {
-      projector_adjoint(dev_, ham_, nl, psi, weight, nband, nspin, nullptr, y);
+      projector_adjoint(dev_, ham_, nl, psi, weight, nband, nspin, overlap ? us->d_eps : nullptr, y);
       if (shared) share->have_y[iset] = true;
     }
     double v6[6];
@@ -189,10 +191,12 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
     *targets[iset] = from6(v6, -1.0 / vol);
   }
 
+  if (us) us->aug->add_stress(us->veff, *us->bec, out.augmentation);
   for (int i = 0; i < 3; ++i)
     for (int j = 0; j < 3; ++j)
       out.total.m[i][j] = out.kinetic.m[i][j] + out.hartree.m[i][j] + out.local.m[i][j] + out.xc.m[i][j] +
-                          out.core.m[i][j] + out.nonlocal.m[i][j] + out.hubbard.m[i][j] + out.ewald.m[i][j];
+                          out.core.m[i][j] + out.nonlocal.m[i][j] + out.hubbard.m[i][j] +
+                          out.augmentation.m[i][j] + out.ewald.m[i][j];
   return out;
 }
 

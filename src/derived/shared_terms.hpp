@@ -11,6 +11,7 @@
 #pragma once
 #include "core/device.hpp"
 #include "core/types.hpp"
+#include "operators/augmentation.hpp"
 #include "operators/effective_potential.hpp"
 #include "operators/hamiltonian.hpp"
 #include "operators/ionic_fields.hpp"
@@ -18,6 +19,16 @@
 #include "operators/rho_grid.hpp"
 
 namespace ldft {
+
+// What the ultrasoft terms need beside the wavefunctions: the augmentation object, the effective potential
+// of the output density [nspin][nfft] (the projectors' D must be screened by it), becsum, and the
+// eigenvalues [nks][nband] on the device.
+struct UltrasoftState {
+  Augmentation* aug = nullptr;
+  const double* veff = nullptr;
+  const std::vector<double>* bec = nullptr;
+  const double* d_eps = nullptr;
+};
 
 // Storage for the common terms of one state, and whether each is filled: the first of Forces::compute and
 // Stress::compute fills, the second reads.

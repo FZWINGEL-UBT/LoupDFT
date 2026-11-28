@@ -33,11 +33,12 @@ def test_the_augmentation_charge_completes_the_electron_count():
         # the wavefunctions are S-orthonormal: soft charge plus augmentation charge is the electron count
         assert abs(nelec - 11.0) < 1e-9
         assert 0.5 < s.get_d("aug_charge") < 11.0
-        # one atom on a site of full symmetry: no force; the stress is not built yet
+        # one atom on a site of full symmetry: no force, and an isotropic stress
         f = s.forces()
         assert np.abs(f["forces"]).max() < 1e-7 and np.abs(f["forces_augmentation"]).max() < 1e-7
-        with pytest.raises(RuntimeError, match="not built yet"):
-            s.stress()
+        sig = s.stress()
+        assert np.abs(sig["stress"] - sig["stress"][0, 0] * np.eye(3)).max() < 1e-8
+        assert abs(sig["stress_augmentation"][0, 0]) > 1e-4
 
 
 @pytest.mark.parametrize("name", ["fcc", "fcc_double"])
@@ -51,11 +52,15 @@ def test_ultrasoft_gold_matches_quantum_espresso(name):
         fft = s.fft_dims
         r = s.scf(smearing_width=width, **TIGHT)
         assert r["converged"]
+        sig = s.stress()["stress"]
     ref = qe.run(cell=st["cell"], species=st["species"], atom_species=st["atom_species"], frac=st["frac"], ecut=ecut,
-                 ecut_rho=ecut_rho, kpts=k, weights=w, xc="lda_pz", nbnd=nb, fft=fft, forces=False,
+                 ecut_rho=ecut_rho, kpts=k, weights=w, xc="lda_pz", nbnd=nb, fft=fft, forces=True,
                  smearing="marzari-vanderbilt", width=width)
     assert tuple(ref["fft"]) == tuple(fft)
     assert abs(r["energy"] - ref["energy"]) < 1e-7, (r["energy"], ref["energy"], r["energy"] - ref["energy"])
+    # QE prints the stress to 1e-8 Ry/Bohr^3
+    assert np.abs(ref["stress"]).max() > 1e-5
+    assert np.abs(sig - ref["stress"]).max() < 2e-7, (sig, ref["stress"])
 
 
 def gold_pair(shift=(0.02, 0.03, -0.01)):
@@ -73,11 +78,11 @@ def test_ultrasoft_forces_match_quantum_espresso_and_the_energy():
     build = dict(ecut=ecut, ecut_rho=ecut_rho, kpts=k, weights=w, xc="lda_pz", nbands=nb,
                  smearing="marzari-vanderbilt")
 
-    def run(structure, forces=True):
-        with System(**build, **structure) as s:
+    def run(structure, forces=True, **more):
+        with System(**build, **more, **structure) as s:
             r = s.scf(smearing_width=width, **TIGHT)
             assert r["converged"]
-            return r, (s.forces() if forces else None), s.fft_dims
+            return r, (s.forces_and_stress() if forces else None), s.fft_dims
 
     r, f, fft = run(st)
     ref = qe.run(cell=st["cell"], species=st["species"], atom_species=st["atom_species"], frac=st["frac"], ecut=ecut,
@@ -101,3 +106,45 @@ def test_ultrasoft_forces_match_quantum_espresso_and_the_energy():
         e.append(run(moved, forces=False)[0]["energy"])
     fd = -(e[0] - e[1]) / (2 * h)
     assert abs(f["forces"][1] @ direction - fd) < 3e-5, (f["forces"][1] @ direction, fd)
+    # the stress against QE, and as the derivative of the free energy at a constant set of plane waves
+    sig = f["stress"]
+    assert np.abs(sig - sig.T).max() < 1e-12
+    assert np.abs(sig - ref["stress"]).max() < 2e-7, (sig, ref["stress"])
+    assert np.abs(f["stress_augmentation"]).max() > 1e-4
+    from loupdft.pyref.ewald import strained
+    vol = abs(np.linalg.det(st["cell"]))
+    step = 1e-3
+    for e in (np.eye(3), np.array([[0.3, 0.5, -0.2], [0.5, -0.4, 0.1], [-0.2, 0.1, 0.6]])):
+        energies = []
+        for sign in (1, -1):
+            moved = dict(st)
+            moved["cell"] = strained(st["cell"], sign * step * e)
+            energies.append(run(moved, forces=False, basis_cell=st["cell"])[0]["energy"])
+        de = (energies[0] - energies[1]) / (2 * step)
+        # dE/dh = -Omega sum_ab sigma_ab e_ab
+        assert abs(de / vol + (sig * e).sum()) < 2e-6, (de / vol, -(sig * e).sum())
+
+
+@pytest.mark.parametrize("name", ["fcc", "pair"])
+def test_ultrasoft_with_symmetry_reduced_k_points_equals_the_full_mesh(name):
+    # becsum comes from the irreducible wavefunctions; the density, the forces and the stress made from it
+    # are completed by the crystal's operations
+    st = gold() if name == "fcc" else gold_pair(shift=(0.02, 0.0, 0.0))
+    mesh = (4, 4, 4) if name == "fcc" else (2, 4, 4)
+    build = dict(ecut=12.5, ecut_rho=100.0, kmesh=mesh, xc="lda_pz", nbands=10 if name == "fcc" else 18,
+                 smearing="marzari-vanderbilt")
+    out = {}
+    for sym in (True, False):
+        with System(symmetry=sym, **build, **st) as s:
+            r = s.scf(smearing_width=0.02, **TIGHT)
+            assert r["converged"]
+            out[sym] = (r, s.forces_and_stress(), s.nk, s.get_i("nsym"), s.get_d("aug_charge"))
+    (r1, f1, nk1, nsym, q1), (r0, f0, nk0, _, q0) = out[True], out[False]
+    assert nsym > 1 and nk1 < nk0
+    assert abs(r1["energy"] - r0["energy"]) < 5e-9, r1["energy"] - r0["energy"]
+    assert abs(q1 - q0) < 1e-7 and q0 > 0.5
+    assert np.abs(f1["forces"] - f0["forces"]).max() < 2e-7
+    assert np.abs(f1["stress"] - f0["stress"]).max() < 5e-8
+    assert np.abs(f1["stress_augmentation"] - f0["stress_augmentation"]).max() < 5e-8
+    if name == "pair":
+        assert np.abs(f0["forces"]).max() > 1e-3

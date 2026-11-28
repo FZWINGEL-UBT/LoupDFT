@@ -214,9 +214,15 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   deferring the output energies of intermediate steps (to be measured again now that they are cheap),
   building the plane-wave basis once (19 to 25 ms of a constructor), half-precision projector products
   early in the SCF (an experiment). 319 tests at `22c53e0`.
-- 28 Nov 2026: the D3 energy alone for energy-only requests (sixth review); the single-precision solver's
-  residual floor follows the cutoff and both LOBPCG solvers end a solve whose residual turns up, which
-  explains and removes the Fe failure of section 9.
+- 28 Nov 2026: the D3 energy alone for energy-only requests (sixth review); both LOBPCG solvers end a
+  solve whose residual turns up, which explains and removes the Fe failure of section 9 (a floor of the
+  single-precision tolerance that follows the cutoff exists as an option and is off).
+- 28 Nov 2026: a grid of their own for the wavefunctions above four times their cutoff (`dual_grid`,
+  fourth review); the tail's eigenproblem for its lowest pairs only (`tail_eig`); the stress with
+  ultrasoft data sets (projector term with D - eps q, augmentation term from the strain derivative of
+  Omega Q_ij(G)): against QE 2e-7 Ha/Bohr^3 on fcc Au and a displaced Au pair, against the finite
+  difference of the free energy at constant basis 2e-6. 327 tests at `27564ff`; first timings of Quantum
+  ESPRESSO itself (section 9).
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -591,13 +597,13 @@ step; its second and fourth geometries):
 | Si64 displaced, r2SCAN | 3.14, 3.89 | 3.37, 3.87 | 3.31, 3.91 | 3.28, 3.84 |
 | LiF64 displaced, r2SCAN | 2.99, 3.16 | 3.12, 3.24 | 2.90, 3.04 | 2.97, 3.12 |
 
-No start is better throughout, and two are much worse somewhere (atomic Gaussians on ideal silicon: 32
+No start is better throughout, and two were much worse somewhere (atomic Gaussians on ideal silicon: 32
 and 33 steps; low plane waves on Si216: 39 steps), so the default stays the random start. The mixed
 start is the safest of the three (-7% to +4%). The fifth review's gain on Li54 (20 or 21 steps to 14 with
-the kinetic start) does not appear here: this base converges the random start in 11 to 14 steps. Open:
-the bad cases leave the single-precision phase after five steps and then need 28 in double precision,
-which looks like the repeat rule of the SCF acting on a start whose density error is small against its
-residual; not examined.
+the kinetic start) does not appear here: this base converges the random start in 11 to 14 steps. The bad
+cases were the single-precision solver's divergence described above, not the starts: with solves that
+end when their residual turns up, the atomic start on Si8 takes 15 steps on the same GPU (not measured
+again for the others).
 
 r2SCAN through shared intermediate variables, the energy-only reduction and zero-weight bands left out of
 the density (`22c53e0` against `68c12b2`, SCF):
@@ -621,6 +627,56 @@ timers): the tail's double-precision eigenproblems 0.36 s, single-precision orth
 tail's Gram terms 0.21 s and updates 0.19 s, density 0.20 s, single-precision transforms 0.19 s,
 Rayleigh-Ritz in single precision 0.13 + 0.09 s.
 
+Switches measured at `27564ff` (SCF):
+
+| System | `tail_eig` 0 / 2 | cutoff-scaled floor 3e-6 / off |
+| --- | --- | --- |
+| Si64, PBE | 2.245 / 2.226 s | 2.250 / 2.238 s |
+| LiF64, PBE | 2.292 / 2.264 s | 2.289 / 2.211 s |
+| Li54, PBE | 0.932 / 0.931 s | 0.932 / 0.912 s |
+| Si8, PBE | 0.180 / 0.180 s | 0.180 (19 steps) / 0.156 s (16 steps) |
+| Si216, PBE | 60.7 / 59.8 s (dense eigensolver 4.72 / 3.79 s) | |
+| O2 in a 16 Bohr box, PBE | | 0.908 / 0.934 s |
+
+The wavefunctions' own grid (`dual_grid` off / on) at a density cutoff of eight times the wavefunction
+cutoff: Si8 r2SCAN 0.211 / 0.199 s (0.240 / 0.218 s at twelve times), Si2 on an 8x8x8 mesh r2SCAN 0.216 /
+0.139 s, Si64 PBE 3.27 / 2.69 s, LiF8 on a 2x2x2 mesh r2SCAN 1.117 / 0.809 s.
+
+### Against Quantum ESPRESSO itself (first timings, night of 28 Nov 2026)
+
+Quantum ESPRESSO had only been the correctness reference. Timed now: QE 7.5, the PC's build (MPI, FFTW3),
+16 MPI processes on a Core Ultra 7 270K Plus under WSL2 (8 processes: 4.2 s on Si64; 24: 61 s), cells at
+Gamma with `K_POINTS gamma`, default Davidson, `mixing_beta` 0.7, symmetry on, the SCF alone (QE's
+`electrons` timer). That build is linked with the reference BLAS and LAPACK, in which it spent 85% of its
+time (Si64: 13.9 s; projector products 7.9 s, transforms 1.2 s); for these timings it was given OpenBLAS
+0.3.29 through `LD_LIBRARY_PATH` (Si64: 3.9 s), which is the number to compare with. LoupDFT: murphy's RTX
+4000 Ada, defaults, another machine. `.scratch/qe_time.py`, `.scratch/qe_force_cal.py`.
+
+| System (PBE) | QE, `conv_thr` 2e-9 Ry per atom | QE, 1e-12 Ry | LoupDFT |
+| --- | --- | --- | --- |
+| Si64 | 3.93 s (14 steps, 128 bands; 3.60 s with 153 bands) | 5.39 s (24 steps) | 2.22 s (17 steps, 153 bands) |
+| LiF64 | 2.21 s (7 steps, 160 bands) | 4.10 s (14 steps) | 2.21 s (12 steps, 192 bands) |
+| Li54 | 1.45 s (7 steps) | 2.76 s (15 steps) | 0.91 s (11 steps) |
+| Si216 | 65.9 s (14 steps, 432 bands) | | 60 s (21 steps, 518 bands) |
+| Si8 | 0.10 s (8 processes) | | 0.156 s |
+| Si2, 8x8x8 mesh | 0.12 s (8 pools) | | 0.103 s |
+
+The two stopping rules are not the same thing, so the forces were calibrated on cells displaced by
+0.05 Bohr per coordinate (each code against its own tightest run):
+
+| Displaced cell | QE threshold: SCF time, force error | LoupDFT default: force error, time |
+| --- | --- | --- |
+| Si64 | 1.3e-7 Ry: 3.72 s, 1.7e-5 Ha/Bohr; 1e-9 Ry: 4.79 s, 2.8e-7; 1e-12 Ry: 5.79 s, 5.5e-8 | 2.8e-7 Ha/Bohr; 2.5 to 2.7 s (cold starts of the path benchmark) |
+| LiF64 | 1.3e-7 Ry: 3.09 s, 1.9e-7; 1e-9 Ry: 3.49 s, 1.0e-7; 1e-12 Ry: 5.46 s, 5e-9 | 9.4e-8 Ha/Bohr; 2.4 to 2.5 s |
+
+So at equal force accuracy LoupDFT on this GPU is 1.8 times as fast as QE on 16 cores of that CPU for
+Si64 and 1.4 times for LiF64, about level on Si216 and at QE's looser thresholds, and slower on eight
+atoms. The card's double-precision rate is a thirty-fifth of its single-precision rate and below that of
+the 16 cores; what keeps LoupDFT ahead is the single-precision phase and the transforms. At equal force
+accuracy the two take about the same number of SCF steps (Si64: 18 and 18; LiF64: 11 and 13); QE's
+loose default-like threshold stops much earlier (7 steps on LiF64). Not measured: QE with r2SCAN (the local build has no Libxc; LoupDFT's r2SCAN costs 3% more
+than its PBE on Si64), forces and stress in QE, QE's GPU version, a workstation CPU.
+
 Profile of Si64 r2SCAN at `5241cd1` (2.70 s): dense eigensolver 0.36 s (40 calls, double precision, the tail),
 orthonormalisation in single precision 0.35 s, potential 0.25 s and the energies of the output density
 0.24 s (32 evaluations of the r2SCAN kernel on 373k points), density 0.23 s, the tail's Gram terms 0.21 s
@@ -632,8 +688,12 @@ and updates 0.19 s, single-precision transforms 0.19 s (0.76 s before pruning an
 
 State (28 Nov 2026, late): steps 1 to 5 below are built for energies and step 6's energy gate is passed;
 forces are built and gated (`ea3ee4b`).
-Not built for ultrasoft data sets: stress (refused), symmetry-reduced k-points (refused: becsum
-is not symmetrised), the mixed-precision tail solver (the double-precision LOBPCG finishes), real
+The stress is built and gated as well (28 Nov 2026, night), and symmetry-reduced k-points are allowed:
+becsum of the irreducible wavefunctions is not symmetrised by itself, but its augmentation density is
+added before the density is completed by the crystal's operations, and the augmentation charge, forces
+and stress are linear in it and invariant or symmetrised afterwards (fcc Au on a 4x4x4 mesh and a
+displaced pair equal the full mesh to 5e-9 Ha, 2e-7 Ha/Bohr, 5e-8 Ha/Bohr^3).
+Not built for ultrasoft data sets: the mixed-precision tail solver (the double-precision LOBPCG finishes), real
 wavefunctions at Gamma, meta-GGAs, DFT+U, pseudised inner augmentation functions (`nqf > 0`), and the
 screened D and augmentation density are plain loops over atoms, pairs and G (fine for small cells).
 
@@ -671,10 +731,11 @@ From the profile of Si64 r2SCAN (section 9), in the order I would try them:
   while the wavefunctions are.
 - Starting guesses (fifth review): low-kinetic-energy plane waves for simple metals (Li54: 20 or 21 steps
   to 14), atomic trial orbitals elsewhere; slower on ferromagnetic Fe, so selected per system.
-- The smaller orbital grid: for density cutoffs above four times the wavefunction cutoff (ultrasoft: 8 to
-  12 times) the Hamiltonian and the density accumulation on a grid that holds the momentum transfers only
-  (fourth review: 2.2 times on r2SCAN Si8 at eight times the cutoff together with the fused transforms);
-  body-centred sampling at the standard cutoff by grid shape (fifth review).
+- Body-centred sampling of the wavefunction grid at the standard cutoff, chosen by grid shape (fifth
+  review: 7% on shifted-k Si8, 2% slower on Si64 at Gamma). The second grid for larger density cutoffs is
+  built (`dual_grid`).
+- Against Quantum ESPRESSO (section 9) the SCF step count is where time goes at loose thresholds, and
+  the double-precision tail: both argue for the shrinking search block and for a cheaper tail.
 - Ewald with unordered pairs and one of each G, -G (fourth review: 3 to 4 times on the sum itself, 95 to
   23 ms for 512 atoms).
 - tau mixed with the density's Anderson coefficients (fourth review: 7% on Si64, slower on two other

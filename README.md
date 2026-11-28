@@ -10,7 +10,7 @@ This is research code under construction. Read "What is not built" before relyin
 ## What it computes
 
 - Norm-conserving pseudopotentials (UPF v2), with or without a non-linear core correction. Ultrasoft data
-  sets for energies and forces (LDA and GGA, all k-points given explicitly; see "What is not built").
+  sets for energies, forces and stress (LDA and GGA; see "What is not built").
 - Exchange-correlation: LDA (PZ81, PW92), PBE and the r2SCAN meta-GGA; kernels are generated (SymPy; r2SCAN
   by a generator that shares the functional's intermediate variables between the energy and its
   derivatives) and agree pointwise with Libxc 7.
@@ -65,16 +65,20 @@ Measured on one RTX 4000 Ada (20 GB), SCF to 1e-9 Ha/atom from a cold start (see
 
 | System | PBE | r2SCAN |
 | --- | --- | --- |
-| Si, 64 atoms, Gamma point, 153 bands, 23.6k plane waves | 2.2 s | 2.7 s |
-| Si, 216 atoms, Gamma point, 518 bands, 79.5k plane waves | 58 to 61 s | |
-| LiF, 64 atoms, 30 Ha cutoff | 2.2 s | 3.2 s |
-| Li, 54 atoms (metal) | 0.92 s | |
-| Si, 64 atoms, 2x2x1 mesh (complex wavefunctions) | | 13.2 s |
-| Si, 8 atoms, 2x2x2 mesh without symmetry | 0.52 s | 0.62 s |
-| Si, 2 atoms, 8x8x8 mesh (29 k-points) | 0.10 s | 0.15 s |
+| Si, 64 atoms, Gamma point, 153 bands, 23.6k plane waves | 2.2 s | 2.3 s |
+| Si, 216 atoms, Gamma point, 518 bands, 79.5k plane waves | 60 s | |
+| LiF, 64 atoms, 30 Ha cutoff | 2.2 s | 2.9 s |
+| Li, 54 atoms (metal) | 0.91 s | 1.3 s |
+| Si, 8 atoms, 2x2x2 mesh without symmetry | 0.52 s | 0.58 s |
+| Si, 2 atoms, 8x8x8 mesh (29 k-points) | 0.10 s | 0.13 s |
 
-Forces and stress of a converged 64-atom cell take 0.04 to 0.16 s in one request; a step along a path
-(atoms moved by 0.01 Bohr) takes 1.8 s for Si64 in PBE and 2.1 s in r2SCAN instead of 3.4 and 4.4 s cold.
+Against Quantum ESPRESSO 7.5 on 16 cores of a desktop CPU (Core Ultra 7 270K Plus, optimised BLAS,
+Gamma-point mode), at equal force accuracy: 1.8 times as fast on the 64-atom silicon cell and 1.4 times on
+LiF, about level on 216 atoms, slower on eight (`PLAN.md`, section 9: two machines, PBE, the SCF alone;
+QE's GPU version and r2SCAN in QE were not timed).
+
+Forces and stress of a converged 64-atom cell take 0.04 to 0.13 s in one request; a step along a path
+(atoms moved by 0.01 Bohr) takes 1.8 s for Si64 in PBE or r2SCAN instead of 2.6 and 2.9 s cold.
 
 Double-precision matrix products are about 35 times slower than single-precision ones on this class of
 card, which is why the precision schedule matters: the 64-atom silicon run took 34 s in double precision
@@ -139,9 +143,8 @@ A file includes only its own layer and lower ones (`tools/check_layers.py`). The
 
 ## What is not built
 
-- PAW data sets. For ultrasoft ones: the stress, symmetry-reduced k-points, meta-GGAs, DFT+U, real
-  wavefunctions and the mixed-precision tail solver (energies and forces are gated against Quantum ESPRESSO
-  on fcc Au).
+- PAW data sets. For ultrasoft ones: meta-GGAs, DFT+U, real wavefunctions and the mixed-precision tail
+  solver (energies, forces and stress are gated against Quantum ESPRESSO on Au).
 - Orthogonalised Hubbard projectors (the atomic wavefunctions are used as they stand).
 - The randomised orthogonalisation ladder, CUDA Graphs, a device Ewald sum (the host sum is computed once
   per geometry); pruned transforms for the density and the stress, which still use library transforms.

@@ -70,7 +70,7 @@ class LobpcgMixed : public EigensolverT<double> {
   std::vector<double> eps_;
   bool need_ortho_ = true;
   int refreshes_ = 0;
-  int tail_eig_ = 0;
+  int tail_eig_ = 2;
   double* v_prev_ = nullptr;   // the local field H X was last made consistent with [nspin][nfft]
   double* vtau_prev_ = nullptr;  // and the v_tau, when there was one (prev_tau_)
   bool prev_tau_ = false;

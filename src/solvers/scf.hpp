@@ -76,8 +76,10 @@ struct ScfOptions {
   double fp32_eig_floor = 2e-5;   // residual norm the single-precision solver is never asked to go below
   // ... nor below this times the plane-wave cutoff (Ha): the rounding of H x grows with the kinetic
   // energies. At 30 Ha a solve asked for 6e-5 improved to 8.5e-5 and then diverged (spin-polarised Fe,
-  // 27 k-points: 3.3e-4 and 1.4e-3 in the next two iterations).
-  double fp32_eig_floor_per_ecut = 3e-6;
+  // 27 k-points: 3.3e-4 and 1.4e-3 in the next two iterations). Off by default: the solvers end a solve
+  // whose residual turns up, which was enough for that case, and a floor of 3e-6 per Hartree cost steps
+  // elsewhere (Si8: 19 instead of 16; LiF64: 2.29 instead of 2.21 s).
+  double fp32_eig_floor_per_ecut = 0.0;
 };
 
 struct ScfResult {

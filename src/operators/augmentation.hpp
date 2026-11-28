@@ -52,6 +52,12 @@ class Augmentation {
   //       = -Omega sum_s sum_G G Im[ conj(V_s(G)) sum_ij bec_ij Q_ij(G) exp(-i G.R_a) ]
   // added to f[natoms] (Ha/Bohr).
   void add_forces(const double* veff, const std::vector<double>& bec, std::vector<Vec3>& f);
+  // The stress of the augmentation charges, whose shape follows the strain: with N(G) = Omega rho(G),
+  //   sigma_ab -= (1 / Omega) sum_s sum_a sum_G Re[ conj(V_s(G)) exp(-i G.R_a) sum_ij bec_ij d(Omega Q_ij(G)) / d eps_ab ]
+  // (the potential's coefficients and the atoms' phases held fixed; G follows the strain, G -> G - eps G).
+  // The derivative of Y_LM(G) q^L(|G|) along the strain is a central difference in G of relative step 1e-4
+  // (error 1e-8 of the term), which spares gradients of the harmonics up to L = 6. Added to out (Ha/Bohr^3).
+  void add_stress(const double* veff, const std::vector<double>& bec, Mat3& out);
   // sum_ij bec_ij q_ij over atoms and spins: the electrons in the augmentation charges.
   double charge(const std::vector<double>& bec) const;
   // Q_ij(G) of one species from its terms (pair, LM, radial function, coefficient): called by the constructor
@@ -69,6 +75,15 @@ class Augmentation {
   std::vector<double> qmat_, d0_;
   std::vector<int> nh_;                  // projector functions per species
   c64* d_qg_[kMaxSpecies] = {};          // per species: [npair][ng], null without augmentation
+  // the terms of Q_ij(G) of each species (pair, LM, radial function, L, Gaunt coefficient), kept on the
+  // device for the strain derivative
+  struct Terms {
+    const i32 *pair = nullptr, *lm = nullptr, *rad = nullptr, *L = nullptr;
+    const double* coef = nullptr;
+    const BetaView* views = nullptr;
+    int nterm = 0, nrad = 0, lmax = 0;
+  };
+  Terms terms_[kMaxSpecies];
   i32* d_atom_species_ = nullptr;        // [natoms]
   i32* d_species_nh_ = nullptr;          // [nspecies]
 };

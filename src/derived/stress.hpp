@@ -24,7 +24,7 @@
 namespace ldft {
 
 struct StressTerms {
-  Mat3 kinetic{}, hartree{}, local{}, xc{}, core{}, nonlocal{}, hubbard{}, ewald{}, total{};
+  Mat3 kinetic{}, hartree{}, local{}, xc{}, core{}, nonlocal{}, hubbard{}, augmentation{}, ewald{}, total{};
 };
 
 class Stress {
@@ -33,8 +33,10 @@ class Stress {
          const AtomList& atoms, const SpeciesTables& tables);
 
   // share: the terms in common with the forces of the same state, when both are computed.
+  // us: ultrasoft data sets (the projector term then carries (D - eps q) with the screened D, and the
+  // augmentation charges add their own term).
   StressTerms compute(const c64* psi, const double* weight, int nband, const double* rho, const double* tau = nullptr,
-                      DerivativeShare* share = nullptr);
+                      DerivativeShare* share = nullptr, const UltrasoftState* us = nullptr);
 
  private:
   Device& dev_;

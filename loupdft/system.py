@@ -226,7 +226,7 @@ class System:
 
     def _stress_terms(self) -> dict:
         out = {"stress": self.array("stress", np.float64, (3, 3))}
-        for t in ("kinetic", "hartree", "local", "xc", "core", "nonlocal", "hubbard", "ewald"):
+        for t in ("kinetic", "hartree", "local", "xc", "core", "nonlocal", "hubbard", "augmentation", "ewald"):
             out["stress_" + t] = self.array("stress_" + t, np.float64, (3, 3))
         return out
 

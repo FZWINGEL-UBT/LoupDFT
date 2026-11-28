@@ -36,8 +36,10 @@ ScfDriver::ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePot
       nspin_(potential.nspin()) {
   LDFT_REQUIRE(!aug_ || nonlocal_, "the augmentation charges need the projectors they screen");
   LDFT_REQUIRE(!aug_ || !potential.xc().needs_tau(), "meta-GGA functionals with ultrasoft data sets are not built");
-  LDFT_REQUIRE(!aug_ || !symmetrizer || symmetrizer->trivial(),
-               "ultrasoft data sets with symmetry-reduced k-points are not built: use the full mesh");
+  // (Symmetry-reduced k-points: becsum of the irreducible wavefunctions is not symmetrised by itself. Its
+  // augmentation density is added before the density is completed by the crystal's operations, and
+  // everything else made from it -- the augmentation charge, forces and stress -- is linear in it and
+  // invariant or symmetrised afterwards; the screened D comes from the symmetric potential.)
   Arena& ar = dev.arena();
   const i64 n = grid.nfft();
   rho_in_ = ar.alloc_zero<double>(nspin_ * n);
