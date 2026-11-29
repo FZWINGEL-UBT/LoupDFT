@@ -60,16 +60,20 @@ class LobpcgMixed : public EigensolverT<double> {
   // search metric) instead of as tall blocks; the tall blocks remain the fallback.
   void set_tail_metric(bool on) { tail_metric_ = on; }
   // The new block's normalisation: 0 from its Gram matrix assembled from X^H T and T^H T (two tall
-  // double-precision products), 1 from the Gram matrix of the new vectors themselves (one; direct_update).
+  // double-precision products), 1 from the Gram matrix of the new vectors themselves (one; direct_update),
+  // 2 as 1 on the first update of a solve and afterwards from c, X_s^H T and T^H T in single precision while
+  // the converged bands' steps are small (direct_update).
   void set_tail_gram(int mode) { tail_gram_ = mode; }
   // With the direct Gram matrix: X c and H X c as a block-diagonal part of c in double precision (the
   // diagonal and the rotations inside degenerate levels) and the small rest in single precision, instead of
-  // two double-precision products (falls back to those when the blocks are wide).
-  void set_tail_rot(bool on) { tail_rot_ = on; }
+  // two double-precision products (falls back to those when the blocks are wide). 0 off, 1 in the update,
+  // 2 also in the Rayleigh-Ritz rotation after H X is made consistent with the potential.
+  void set_tail_rot(int mode) { tail_rot_ = mode; }
 
  private:
   void assign(int xblock);
-  void direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* inverse, c32* correction);
+  void direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* inverse, c32* correction, bool exact,
+                     int nconv);
 
   Device& dev_;
   Hamiltonian& ham_;
@@ -84,7 +88,7 @@ class LobpcgMixed : public EigensolverT<double> {
   int tail_eig_ = 2;
   bool tail_metric_ = true;
   int tail_gram_ = 1;
-  bool tail_rot_ = false;
+  int tail_rot_ = 0;
   double* v_prev_ = nullptr;   // the local field H X was last made consistent with [nspin][nfft]
   double* vtau_prev_ = nullptr;  // and the v_tau, when there was one (prev_tau_)
   bool prev_tau_ = false;

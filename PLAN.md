@@ -920,6 +920,40 @@ others 11 or 12 either way): Li54's SCF path is chaotic in the start, not harmed
 stay on. Not ported: the review's FFT108 y-z plane kernel in shared memory (its mode 3; one force component
 1.2e-6 eV/A over its target); its x transform split across lanes is generalised below.
 
+### Automatic Kerker filter for bulk insulators (29 Nov 2026, `5d09f0d`)
+
+The next external review (branch `codex/si216-screened-scf`, `732b16b`, Trillian's RTX A4000) cut Si216
+r2SCAN from 24 to 12 SCF steps (53.1 -> 22.7 s; at scf_rtol 1e-9, scf_etol 1e-11 33 -> 15 steps, 75.7 -> 29.4
+s, displaced atoms 77.9 -> 29.6 s) with the mixer's Kerker filter, q0 = 0.65 / Bohr and alpha 0.9, and kept it
+as a recipe because Si8 went from 21 to 36 steps. Silicon screens long wavelengths almost like a metal (eps
+11.7): with the plain step the charge residual's longest waves swing, more so the longer the cell, and
+G^2 / (G^2 + q0^2) is 0.18 at Si216's shortest reciprocal vector (0.31 / Bohr), close to 1 / eps. The engine
+now chooses: with fixed occupations, a shortest reciprocal vector below 0.45 / Bohr (cells longer than about
+14 Bohr in every direction; Si8's cube has 0.61 and keeps the plain step) and less than 2% of the grid points
+below 1e-4 e/Bohr^3 in the starting density (vacuum: molecules, slabs and water in a box keep the plain step;
+water would go from 13 to 19 steps), the filter takes q0 = 0.65 and alpha 0.9; otherwise alpha 0.6 without
+the filter as before. Smearing keeps its LDOS screening. Explicit `mix_kerker_q0` or `mix_alpha` win, and the
+SCF result reports the values used (`mix_kerker_q0`, `mix_alpha`).
+
+Murphy, `b2e4cf9`, median SCF seconds (steps), five starts unless said:
+
+| System | automatic | before (no filter, alpha 0.6) |
+| --- | --- | --- |
+| Si64 PBE / r2SCAN | 0.908 (11) / 1.038 (10) | 1.487 (16.6) / 1.671 (16) |
+| Si64 PBE / r2SCAN, atoms displaced by 0.12 Bohr | 0.919 (11) / 1.039 (11) | 1.990 (20.6) / 1.935 (19) |
+| Si216 PBE, three starts | 11.12 (11) | 22.65 (19) |
+| Si216 r2SCAN, displaced by 0.12 Bohr, two starts | 13.23 (11) | 33.59 (23.5) |
+| LiF64 PBE / r2SCAN | 1.346 (11) / 1.688 (11) | 1.307 (11) / 1.582 (11.4) |
+| GaN PBE, water PBE (filter not chosen) | 0.077 (12), 0.147 (13) | the same |
+
+LiF (eps 1.9) gains no step and on murphy runs 3% (PBE) and 7% (r2SCAN) slower per step; q0 = 0.3 with alpha
+0.9 or q0 = 0.65 with alpha 0.6 are no better (1.82 and 1.96 s). Locally both mixers take the same numbers of
+steps and single-precision steps on LiF64 (PBE 11 and 6 either way, r2SCAN 11 and 6 against 12 and 7), so the
+difference is in the cost of the steps, not their number (to be profiled). A displaced Si8 cell (numpy seed
+703) failed to converge with either mixer: its highest occupied and lowest empty bands are 1 meV apart, which
+fixed occupations cannot settle; the SCF result now has the band gap (`gap`), and a failed SCF whose gap is
+below 0.1 eV warns that it needs a smearing (`b128a2a`).
+
 ## 10. Next stage (written 28 Nov 2026, evening)
 
 ### Ultrasoft, then PAW

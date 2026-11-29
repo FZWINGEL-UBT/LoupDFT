@@ -80,7 +80,8 @@ struct SystemParams {
   // the new X of a LOBPCG iteration as X c_x + P_new (Lobpcg::set_conj_reuse; 0: every block's product)
   int conj_reuse = 1;
   // the mixed tail: search vectors orthonormal in the small problem (LobpcgMixed::set_tail_metric), and the
-  // new block normalised from its own Gram matrix (1) or from X^H T and T^H T (0) (set_tail_gram)
+  // new block normalised from its own Gram matrix (1), from X^H T and T^H T (0), or after a solve's first
+  // update from c and single-precision terms (2) (set_tail_gram)
   int tail_metric = 1;
   int tail_gram = 1;
   int tail_rot = 0;  // LobpcgMixed::set_tail_rot

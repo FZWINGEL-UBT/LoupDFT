@@ -120,9 +120,12 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "search_metric") params.search_metric = v;
   else if (key == "conj_reuse") params.conj_reuse = v;
   else if (key == "tail_metric") params.tail_metric = v;
-  else if (key == "tail_rot") params.tail_rot = v;
+  else if (key == "tail_rot") {
+    LDFT_REQUIRE(v >= 0 && v <= 2, "tail_rot is 0, 1 or 2");
+    params.tail_rot = static_cast<int>(v);
+  }
   else if (key == "tail_gram") {
-    LDFT_REQUIRE(v == 0 || v == 1, "tail_gram is 0 or 1");
+    LDFT_REQUIRE(v == 0 || v == 1 || v == 2, "tail_gram is 0, 1 or 2");
     params.tail_gram = static_cast<int>(v);
   }
   else if (key == "chol_single") set_cholesky_single(v != 0);  // process-wide (for comparisons)
@@ -464,7 +467,7 @@ void System::commit() {
       tail->set_tail_eig(params.tail_eig);
       tail->set_tail_metric(params.tail_metric != 0);
       tail->set_tail_gram(params.tail_gram);
-      tail->set_tail_rot(params.tail_rot != 0);
+      tail->set_tail_rot(params.tail_rot);
       LobpcgMixed* s64 = tail.get();
       Lobpcg<float>* s32 = solver32.get();
       promote = [s64, s32] { s64->adopt(s32->psi()); };

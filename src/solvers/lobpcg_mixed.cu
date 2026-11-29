@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <utility>
 
 #include "core/parallel_for.cuh"
@@ -20,6 +21,9 @@ constexpr double kRefresh = 1e-2;
 // 6e-8 kRotationTol per coefficient, below that of the step T itself, which is held in single precision.
 constexpr double kRotationTol = 1e-3;
 constexpr int kRotationMaxBlock = 32;
+// tail_gram = 2: the Gram matrix from c, X_s^H T and T^H T in single precision while the converged bands'
+// steps are at most this long (an error of about 1e-7 of the step in the Gram matrix's converged block).
+constexpr double kSingleGramStep = 1e-3;
 
 // a -= b for small matrices (b in single precision)
 void subtract_single(Device& dev, i64 n, c64* a, const c32* b) {
@@ -145,6 +149,45 @@ void block_combine(Device& dev, bool real, int nks, int nb, int npw, const c64* 
   }
 }
 
+// the largest of the first m diagonal elements of nks matrices of order nb (single precision, >= 0)
+double max_leading_diagonal(Device& dev, int nb, int nks, int m, const c32* g) {
+  const i64 sg = static_cast<i64>(nb) * nb;
+  int* out = dev.arena().alloc_zero<int>(1);
+  parallel_for(dev, static_cast<i64>(nks) * m, [=] __device__(i64 idx) {
+    const i64 ks = idx / m;
+    const int j = static_cast<int>(idx % m);
+    const float v = g[ks * sg + static_cast<i64>(j) * nb + j].re;
+    atomicMax(out, __float_as_int(v == v ? (v > 0.0f ? v : 0.0f) : 3.0e38f));  // NaN counts as long
+  });
+  int w = 0;
+  dev.download(&w, out, sizeof(int));
+  float v = 0.0f;
+  static_assert(sizeof(float) == sizeof(int), "float and int differ in size");
+  std::memcpy(&v, &w, sizeof v);
+  return v;
+}
+
+// gram = c^H c + c^H F + F^H c + T^H T for nks matrices of order nb, F (cross) and T^H T (tt) in single
+// precision; fd and tmp are work matrices
+void assemble_gram(Device& dev, int nb, int nks, const c64* c, const c32* cross, const c32* tt, c64* fd, c64* tmp,
+                   c64* gram) {
+  const i64 sg = static_cast<i64>(nb) * nb, small = nks * sg;
+  const c64 one{1, 0}, zero{0, 0};
+  parallel_for(dev, small, [=] __device__(i64 i) {
+    fd[i] = c64{static_cast<double>(cross[i].re), static_cast<double>(cross[i].im)};
+    gram[i] = c64{static_cast<double>(tt[i].re), static_cast<double>(tt[i].im)};
+  });
+  gemm_batched(dev, 'C', 'N', nb, nb, nb, one, c, nb, sg, fd, nb, sg, zero, tmp, nb, sg, nks);
+  gemm_batched(dev, 'C', 'N', nb, nb, nb, one, c, nb, sg, c, nb, sg, one, gram, nb, sg, nks);
+  parallel_for(dev, small, [=] __device__(i64 idx) {
+    const i64 ks = idx / sg;
+    const int col = static_cast<int>((idx % sg) / nb), row = static_cast<int>((idx % sg) % nb);
+    const c64 a = tmp[idx], b = tmp[ks * sg + static_cast<i64>(row) * nb + col];
+    gram[idx].re += a.re + b.re;
+    gram[idx].im += a.im - b.im;
+  });
+}
+
 // correction = inverse - 1 in single precision for nks matrices of order nb; returns its sum of squares
 double minus_unit(Device& dev, int nb, int nks, const c64* inverse, c32* correction) {
   const i64 sg = static_cast<i64>(nb) * nb;
@@ -212,7 +255,8 @@ void LobpcgMixed::randomize(unsigned seed) {
 // 1e-10, the usual case near convergence) as Y + Y_s (R^-1 - 1) in single precision (error 1e-12 of the
 // unit length at most, and gone with the next step's normalisation), otherwise by two double products.
 // The conjugate directions stay T and H T (tp_, thp_).
-void LobpcgMixed::direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* inverse, c32* correction) {
+void LobpcgMixed::direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* inverse, c32* correction,
+                                bool exact, int nconv) {
   ScopedTimer timer(dev_, "tail: direct Gram and update");
   const int nb = nb_, npw = npw_, nks = nks_;
   const i64 sx = static_cast<i64>(nb) * npw, sg = static_cast<i64>(nb) * nb;
@@ -246,7 +290,26 @@ void LobpcgMixed::direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* 
     }
     add_single(dev_, n, t1_, t2_, tp_, thp_);
   }
-  {
+  bool assembled = false;
+  if (!exact) {
+    // Y = X c + T with c = c_x - X_s^H T: Y^H Y = c^H c + c^H F + F^H c + T^H T, F = X^H T taken as the
+    // single-precision X_s^H T (cross) and T^H T in single precision, X^H X = 1 assumed (the update of the
+    // solve's first iteration takes the exact Gram matrix and restores it). The errors, about 1e-7 of the
+    // steps, enter a column with its own step; the Cholesky factor's leading block, which normalises the
+    // converged bands, sees only theirs.
+    ScopedTimer t(dev_, "tail: direct, Gram from c and single-precision T^H T");
+    ArenaScope scope(dev_.arena());
+    c32* tt = dev_.arena().alloc<c32>(small);
+    c64* fd = dev_.arena().alloc<c64>(small);
+    c64* tmp = dev_.arena().alloc<c64>(small);
+    wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one_s, tp_, npw, sx, tp_, npw, sx, zero_s, tt, nb, sg, nks);
+    const double step2 = max_leading_diagonal(dev_, nb, nks, std::max(1, std::min(nconv, nb)), tt);
+    if (step2 <= kSingleGramStep * kSingleGramStep) {
+      assembled = true;
+      assemble_gram(dev_, nb, nks, cx, cross, tt, fd, tmp, gram);
+    }
+  }
+  if (!assembled) {
     ScopedTimer t(dev_, "tail: direct, Gram (double GEMM)");
     wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, t1_, npw, sx, t1_, npw, sx, zero, gram, nb, sg, nks);
   }
@@ -378,7 +441,27 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       }
     });
     heev_batched(dev_, cx, nb, d_eps_, nks, real);
-    {
+    bool split = false;
+    if (tail_rot_ >= 2) {
+      // near convergence the eigenvectors are the unit matrix up to rotations inside degenerate levels and
+      // small entries: those in double precision by blocks, the rest in single (as in direct_update)
+      ScopedTimer timer(dev_, "tail: rotate X, H X by blocks and a single-precision rest");
+      ArenaScope inner(dev_.arena());
+      int* range = dev_.arena().alloc<int>(2 * nvec);
+      c32* e = dev_.arena().alloc<c32>(nks * sg);
+      const int width = split_coefficients(dev_, nks, nb, cx, kRotationTol, range, e);
+      if (width > 0 && width <= kRotationMaxBlock) {
+        split = true;
+        convert_complex(dev_, x_, xs_, n);
+        convert_complex(dev_, hx_, hxs_, n);
+        block_combine(dev_, real, nks, nb, npw, x_, cx, range, t1_);
+        block_combine(dev_, real, nks, nb, npw, hx_, cx, range, t2_);
+        wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, xs_, npw, sx, e, nb, sg, zero_s, w_, npw, sx, nks);
+        wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, hxs_, npw, sx, e, nb, sg, zero_s, hw_, npw, sx, nks);
+        add_single(dev_, n, t1_, t2_, w_, hw_);
+      }
+    }
+    if (!split) {
       ScopedTimer timer(dev_, "tail: rotate X, H X (double GEMM)");
       wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cx, nb, sg, zero, t1_, npw, sx, nks);
       wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, cx, nb, sg, zero, t2_, npw, sx, nks);
@@ -391,6 +474,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
                              (!ham_.has_tau() || ham_.tau_paired());
   refresh(!by_difference);
   bool have_p = false, fresh = !by_difference;
+  bool direct_done = false;  // tail_gram = 2: the first direct update of a solve takes the exact Gram matrix
   double r_ref = by_difference ? r_full_ : 0.0;
   double r_last = 0.0;  // the residual of the iteration before
 
@@ -576,8 +660,9 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
         wave_gemm(dev_, real, 'N', 'N', npw, nb, na, one_s, hp_, npw, sa, cv + na, mv, scv, one_s, thp_, npw, sx, nks);
       }
     }
-    if (tail_gram_ == 1) {
-      direct_update(real, cx, cs, gram, dinv, dinv_s);
+    if (tail_gram_ >= 1) {
+      direct_update(real, cx, cs, gram, dinv, dinv_s, tail_gram_ == 1 || !direct_done, nconv);
+      direct_done = true;
       std::swap(p_, tp_);
       std::swap(hp_, thp_);
       have_p = true;

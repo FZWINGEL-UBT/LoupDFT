@@ -161,6 +161,33 @@ def test_the_tail_update_by_blocks_and_a_single_precision_rest_reaches_the_same_
     assert abs(r["iterations"] - r0["iterations"]) <= 2
 
 
+@pytest.mark.parametrize("case", ["sio", "si8_ideal", "si8_r2scan", "si8_kpoints"])
+def test_the_tail_gram_matrix_from_single_precision_terms_reaches_the_same_state(case):
+    # tail_gram=2: after a solve's first update the new block's Gram matrix from c, X_s^H T and T^H T in
+    # single precision; with tail_rot=2 as well neither the update nor the Rayleigh-Ritz rotation after H X has
+    # a tall double-precision product left
+    a = 10.2
+    base = np.array([[0, 0, 0], [0, 0.5, 0.5], [0.5, 0, 0.5], [0.5, 0.5, 0]])
+    si8 = dict(cell=a * np.eye(3), species=[util.upf("Si")], atom_species=[0] * 8, frac=np.concatenate([base, base + 0.25]))
+    si8d = dict(si8, frac=si8["frac"] + np.random.default_rng(5).normal(0.0, 0.004, (8, 3)))
+    st, build = {"sio": (util.triclinic_sio(), dict(xc="pbe", nbands=12)),
+                 "si8_ideal": (si8, dict(xc="pbe")), "si8_r2scan": (si8, dict(xc="r2scan")),
+                 "si8_kpoints": (si8d, dict(xc="pbe", kmesh=(2, 2, 2)))}[case]
+    out = {}
+    for name, kw in (("ref", dict(tail_gram=1)), ("gram", dict(tail_gram=2)), ("both", dict(tail_gram=2, tail_rot=2))):
+        with System(ecut=12.0, **kw, **build, **st) as s:
+            r = s.scf(**TIGHT)
+            assert r["converged"]
+            out[name] = (r, s.forces_and_stress())
+    r0, f0 = out["ref"]
+    for name in ("gram", "both"):
+        r, f = out[name]
+        assert abs(r["energy"] - r0["energy"]) < 2e-9, name
+        assert np.abs(f["forces"] - f0["forces"]).max() < 2e-7, name
+        assert np.abs(f["stress"] - f0["stress"]).max() < 2e-8, name
+        assert abs(r["iterations"] - r0["iterations"]) <= 2, name
+
+
 def gamma_cases():
     box = 12.0
     o2 = dict(cell=box * np.eye(3), species=[util.upf("O")], atom_species=[0, 0],
