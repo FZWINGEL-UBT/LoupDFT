@@ -203,7 +203,8 @@ def test_spin_polarised_paw_iron_matches_quantum_espresso():
     assert np.abs(f["stress"] - ref["stress"]).max() < 2e-7, (f["stress"], ref["stress"])
 
 
-def test_paw_dft_u_iron_matches_quantum_espresso(tmp_path):
+@pytest.mark.parametrize("projectors", ["atomic", "ortho-atomic"])
+def test_paw_dft_u_iron_matches_quantum_espresso(tmp_path, projectors):
     # Fe2 as above with U on 3d: the projectors S phi, the occupations mixed with the becsum (only they are
     # measured). JTH 1.1 names none of its wavefunctions (util.labelled_fe_paw), and its 3d is off norm 1 by
     # 1e-5, which QE corrects and so does the engine (29 Nov 2026: without it e_U was 2e-6 Ha apart; with it
@@ -215,14 +216,15 @@ def test_paw_dft_u_iron_matches_quantum_espresso(tmp_path):
     k, w = util.monkhorst_pack(2, 2, 2)
     with System(kpts=k, weights=w, symmetry=False, ecut=15.0, ecut_rho=60.0, xc="pbe_qe", nbands=24, nspin=2,
                 smearing="gaussian", cell=cell, species=[fe], atom_species=[0, 0], frac=frac,
-                **{"hubbard_u:0": U, "hubbard_shell:0": "3D"}) as s:
+                hubbard_projectors=projectors, **{"hubbard_u:0": U, "hubbard_shell:0": "3D"}) as s:
         r = s.scf(**TIGHT, smearing_width=0.05, mix_alpha=0.5, **{"start_mag:0": 0.5})
         assert r["converged"]
         f = s.forces_and_stress()
         fft = s.fft_dims
     ref = qe.run(cell=cell, species=[fe], atom_species=[0, 0], frac=frac, ecut=15.0, ecut_rho=60.0, kpts=k, weights=w,
                  xc="pbe", nbnd=24, fft=fft, nspin=2, start_mag=[0.5], forces=True, smearing="gaussian", width=0.05,
-                 diagonalization="cg", hubbard={0: ("3d", U)})
+                 diagonalization="cg", hubbard={0: ("3d", U)},
+                 **({} if projectors == "atomic" else dict(hubbard_projectors=projectors)))
     assert ref["converged"] and tuple(ref["fft"]) == tuple(fft)
     assert abs(r["energy"] - ref["energy"]) < 1e-7, r["energy"] - ref["energy"]
     assert r["e_hubbard"] > 0.05 and abs(r["e_hubbard"] - ref["e_hubbard"]) < 2e-8

@@ -126,19 +126,30 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
     // Y = sum_n w f psi_n conj((D P)_n); with an overlap operator (D - eps_n q) P, which the stress does
     // not share
     const bool overlap = us && iset == 0 && nl.has_overlap();
-    // Hubbard projectors S phi (ultrasoft, PAW): phi and the pseudopotential's B move, each with its adjoint
-    const NonlocalProjectors* dress = iset == 1 ? nl.overlap_set() : nullptr;
+    // Hubbard projectors S phi (ultrasoft, PAW): phi and the pseudopotential's B move, each with its adjoint.
+    // Orthogonalised ones S Phi X E: all atomic wavefunctions Phi and B, with the adjoints of OrthoAtomic.
+    const OrthoAtomic* ortho = iset == 1 ? ham_.hubbard_ortho() : nullptr;
+    const NonlocalProjectors* dress = iset == 1 ? (ortho ? ortho->overlap_set() : nl.overlap_set()) : nullptr;
+    const NonlocalProjectors& yset = ortho ? ortho->atomic() : nl;  // the set whose table y belongs to
     const bool shared = share && share->y[iset] && !overlap;
-    c64* y = shared ? share->y[iset] : ar.alloc<c64>(static_cast<i64>(nks) * st);
+    c64* y = shared ? share->y[iset] : ar.alloc<c64>(static_cast<i64>(nks) * yset.nproj() * npw);
     c64* yb = nullptr;
     if (dress)
       yb = shared ? share->y_hub_beta : ar.alloc<c64>(static_cast<i64>(nks) * dress->nproj() * npw);
     if (!shared || !share->have_y[iset]) {
-      if (dress) hubbard_overlap_adjoints(dev_, ham_, nl, psi, weight, nband, nspin, y, yb);
-      else projector_adjoint(dev_, ham_, nl, psi, weight, nband, nspin, overlap ? us->d_eps : nullptr, y);
+      if (ortho) {
+        ArenaScope yt_scope(dev_.arena());
+        c64* yt = ar.alloc<c64>(static_cast<i64>(nks) * st);
+        projector_adjoint(dev_, ham_, nl, psi, weight, nband, nspin, nullptr, yt);
+        ortho->adjoints(yt, nspin, y, yb);
+      } else if (dress) {
+        hubbard_overlap_adjoints(dev_, ham_, nl, psi, weight, nband, nspin, y, yb);
+      } else {
+        projector_adjoint(dev_, ham_, nl, psi, weight, nband, nspin, overlap ? us->d_eps : nullptr, y);
+      }
       if (shared) share->have_y[iset] = true;
     }
-    add_set_forces(dev_, wb, nks, nl, nl.d_plain_table(), y, *targets[iset]);
+    add_set_forces(dev_, wb, nks, yset, ortho ? yset.d_table() : nl.d_plain_table(), y, *targets[iset]);
     if (dress) add_set_forces(dev_, wb, nks, *dress, dress->d_table(), yb, *targets[iset]);
   }
 

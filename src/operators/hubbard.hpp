@@ -9,6 +9,8 @@
 //
 // With ultrasoft and PAW data sets the projections are <S phi^a_m|psi> (Quantum ESPRESSO's "atomic"
 // projectors with S; NonlocalProjectors::dress_with_overlap on projectors()), and V_U is built on S phi.
+// With ortho = true the phi^a_m are Loewdin-orthogonalised over all atomic wavefunctions of all atoms
+// first (Quantum ESPRESSO's "ortho-atomic": OrthoAtomic writes S phi~ into the projector set's table).
 // For nspin = 1 each spin holds half of the summed occupations and E_U counts both. The projections are
 // those of a non-local pseudopotential, so the shells are a projector set (NonlocalProjectors) whose
 // coupling matrices are U (1/2 - n): the Hamiltonian, the forces and the stress use it like the
@@ -21,6 +23,7 @@
 //   n^{a'} = (1/N) sum_s D(R_s) n^{a} D(R_s)^T,   a' = image of atom a under s,
 // with D(R) the rotation matrix of the shell's real harmonics, Y_m(R^T x) = sum_m' D_m'm Y_m'(x).
 #pragma once
+#include <memory>
 #include <vector>
 
 #include "core/device.hpp"
@@ -29,6 +32,7 @@
 #include "crystal/species.hpp"
 #include "crystal/symmetry.hpp"
 #include "operators/nonlocal.hpp"
+#include "operators/ortho_atomic.hpp"
 #include "operators/species_tables.hpp"
 
 namespace ldft {
@@ -36,13 +40,22 @@ namespace ldft {
 class HubbardU {
  public:
   // shell[s]: index of the atomic wavefunction of species s that carries the correction, -1 for none;
-  // u[s]: its U in Ha. with_single: also keep single-precision projectors.
+  // u[s]: its U in Ha. with_single: also keep single-precision projectors. ortho: orthogonalised atomic
+  // projectors.
   HubbardU(Device& dev, const PwBasis& basis, const SpeciesTables& tables, const std::vector<Species>& species,
            const AtomList& atoms, const std::vector<int>& shell, const std::vector<double>& u, int nspin,
-           bool with_single);
+           bool with_single, bool ortho = false);
+  ~HubbardU();
 
   NonlocalProjectors& projectors() { return proj_; }
   const NonlocalProjectors& projectors() const { return proj_; }
+  // The overlap of ultrasoft and PAW data sets (the pseudopotential's projector set on the same basis): the
+  // projectors become S phi (or S phi~).
+  void set_overlap(const NonlocalProjectors* beta, const AtomList& atoms);
+  // The projectors for the atoms' current positions (after the update of the overlap's set).
+  void update(const AtomList& atoms);
+  // The orthogonalisation (null for atomic projectors): forces and stress go through its adjoints.
+  const OrthoAtomic* ortho() const { return ortho_.get(); }
   int nmax() const { return proj_.nmax(); }
   std::size_t size() const { return static_cast<std::size_t>(nspin_) * natoms_ * nmax() * nmax(); }
 
@@ -75,6 +88,7 @@ class HubbardU {
   std::vector<std::vector<int>> sym_image_;
   std::vector<std::vector<double>> sym_d_;
   NonlocalProjectors proj_;
+  std::unique_ptr<OrthoAtomic> ortho_;
 };
 
 }  // namespace ldft

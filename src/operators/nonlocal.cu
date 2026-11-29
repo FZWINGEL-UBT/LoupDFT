@@ -175,6 +175,14 @@ void NonlocalProjectors::update(const AtomList& atoms) {
   if (d_table32_) convert_complex(dev_, d_table_, d_table32_, static_cast<i64>(nk) * nproj * npw);
 }
 
+void NonlocalProjectors::assign_table(const c64* table) {
+  const i64 nt = static_cast<i64>(basis_.nk()) * nproj_ * npw_pad_;
+  if (nt == 0) return;
+  LDFT_REQUIRE(!dress_, "a dressed projector set keeps its own table");
+  dev_.copy(d_table_, table, static_cast<std::size_t>(nt) * sizeof(c64));
+  if (d_table32_) convert_complex(dev_, d_table_, d_table32_, nt);
+}
+
 void NonlocalProjectors::dress_with_overlap(const NonlocalProjectors* beta) {
   if (!beta || nproj_ == 0 || beta->nproj() == 0 || !beta->has_overlap()) return;
   LDFT_REQUIRE(&beta->basis() == &basis_, "the overlap's projectors live on another basis");

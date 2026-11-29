@@ -149,14 +149,17 @@ def test_ultrasoft_forces_match_quantum_espresso_and_the_energy():
 AU_U = {"hubbard_u:0": 0.15, "hubbard_shell:0": "5D"}
 
 
-def test_ultrasoft_dft_u_matches_quantum_espresso_and_the_energy():
-    # the Hubbard projectors are S phi (QE's "atomic" ones with the overlap); their forces and stress carry
-    # the derivative of S. 29 Nov 2026: energy 4e-8 Ha, forces 3e-8 Ha/Bohr, stress 1.3e-8 Ha/Bohr^3, the force
-    # against the central difference 1.3e-5 (h = 0.01 Bohr)
+@pytest.mark.parametrize("projectors", ["atomic", "ortho-atomic"])
+def test_ultrasoft_dft_u_matches_quantum_espresso_and_the_energy(projectors):
+    # the Hubbard projectors are S phi (QE's "atomic" ones with the overlap), or S Phi O^{-1/2} with
+    # O = Phi^H S Phi over all atomic wavefunctions ("ortho-atomic"); their forces and stress carry the
+    # derivative of S (and of O^{-1/2}). 29 Nov 2026, atomic: energy 4e-8 Ha, forces 3e-8 Ha/Bohr, stress
+    # 1.3e-8 Ha/Bohr^3, the force against the central difference 1.3e-5 (h = 0.01 Bohr)
     st = gold_pair()
     k, w = util.monkhorst_pack(1, 2, 2)
     build = dict(ecut=12.5, ecut_rho=100.0, kpts=k, weights=w, xc="lda_pz", nbands=18,
-                 smearing="marzari-vanderbilt", **AU_U)
+                 smearing="marzari-vanderbilt", hubbard_projectors=projectors, **AU_U)
+    extra = {} if projectors == "atomic" else dict(hubbard_projectors=projectors)
 
     def run(structure, forces=True):
         with System(**build, **structure) as s:
@@ -167,7 +170,7 @@ def test_ultrasoft_dft_u_matches_quantum_espresso_and_the_energy():
     r, f, fft = run(st)
     ref = qe.run(cell=st["cell"], species=st["species"], atom_species=st["atom_species"], frac=st["frac"], ecut=12.5,
                  ecut_rho=100.0, kpts=k, weights=w, xc="lda_pz", nbnd=18, fft=fft, forces=True,
-                 smearing="marzari-vanderbilt", width=0.02, hubbard={0: ("5d", AU_U["hubbard_u:0"])})
+                 smearing="marzari-vanderbilt", width=0.02, hubbard={0: ("5d", AU_U["hubbard_u:0"])}, **extra)
     assert abs(r["energy"] - ref["energy"]) < 2e-7, r["energy"] - ref["energy"]
     assert r["e_hubbard"] > 1e-3 and abs(r["e_hubbard"] - ref["e_hubbard"]) < 2e-8
     mine = f["forces"] - f["forces"].mean(0)

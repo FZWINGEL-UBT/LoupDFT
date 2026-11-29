@@ -42,6 +42,9 @@ class NonlocalProjectors {
 
   // Rebuild the table for the atoms' current positions.
   void update(const AtomList& atoms);
+  // Replace the table by another one of the same layout [nk][nproj][npw_pad] (device), in both precisions:
+  // the orthogonalised Hubbard projectors (OrthoAtomic). update() would rebuild it from the radial functions.
+  void assign_table(const c64* table);
 
   int nproj() const { return nproj_; }
   int nmax() const { return nmax_; }          // largest number of projectors on one atom

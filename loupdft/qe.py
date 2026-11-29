@@ -43,12 +43,14 @@ def available() -> bool:
 
 def write_input(cell, species, atom_species, frac, ecut, kpts, weights, xc, nbnd=None, nspin=1, smearing="none",
                 width=0.0, fft=None, start_mag=None, forces=True, pseudo_dir=".", nosym=True, conv_thr=1e-13,
-                mixing_beta=0.5, hubbard=None, ecut_rho=None, startingwfc=None, diagonalization=None):
+                mixing_beta=0.5, hubbard=None, ecut_rho=None, startingwfc=None, diagonalization=None,
+                hubbard_projectors="atomic"):
     """pw.x input text. species: UPF file names (in pseudo_dir); ecut, ecut_rho (default 4 ecut) and width
     in Hartree.
 
     hubbard: {species index: (shell, U in Hartree)}, e.g. {0: ("3d", 0.15)}: Dudarev's DFT+U with the
-    atomic wavefunctions of the pseudopotential file as projectors."""
+    atomic wavefunctions of the pseudopotential file as projectors ("atomic") or those orthogonalised over
+    all atomic wavefunctions ("ortho-atomic")."""
     lines = ["&control", "  calculation = 'scf'", "  prefix = 'ldft'", "  outdir = './out'",
              f"  pseudo_dir = '{pseudo_dir}'", "  verbosity = 'high'", "  disk_io = 'none'"]
     if forces:
@@ -92,7 +94,7 @@ def write_input(cell, species, atom_species, frac, ecut, kpts, weights, xc, nbnd
     for k, w in zip(np.asarray(kpts), np.asarray(weights)):
         lines.append(" ".join(f"{v:.14f}" for v in k) + f" {w:.14f}")
     if hubbard:
-        lines.append("HUBBARD {atomic}")
+        lines.append(f"HUBBARD {{{hubbard_projectors}}}")
         for i in sorted(hubbard):
             shell, u = hubbard[i]
             lines.append(f"U X{int(i) + 1}-{shell.lower()} {u * 27.211386245988:.12f}")

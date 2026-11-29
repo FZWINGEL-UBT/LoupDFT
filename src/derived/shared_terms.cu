@@ -11,12 +11,14 @@ DerivativeShare DerivativeShare::allocate(Device& dev, const RhoGrid& grid, cons
   s.rho_g = ar.alloc<c64>(grid.ng());
   s.vxc_g = ar.alloc<c64>(grid.ng());
   const NonlocalProjectors* sets[2] = {&ham.nonlocal(), ham.hubbard()};
+  // (orthogonalised Hubbard projectors: the adjoints belong to all atomic wavefunctions and to B)
+  const OrthoAtomic* ortho = ham.hubbard_ortho();
+  if (sets[1] && ortho) sets[1] = &ortho->atomic();
   for (int iset = 0; iset < 2; ++iset)
     if (sets[iset] && sets[iset]->nproj() > 0)
       s.y[iset] = ar.alloc<c64>(static_cast<i64>(ham.nks()) * sets[iset]->nproj() * ham.basis().npw_pad());
-  if (s.y[1] && sets[1]->overlap_set())
-    s.y_hub_beta =
-        ar.alloc<c64>(static_cast<i64>(ham.nks()) * sets[1]->overlap_set()->nproj() * ham.basis().npw_pad());
+  const NonlocalProjectors* dress = !s.y[1] ? nullptr : ortho ? ortho->overlap_set() : sets[1]->overlap_set();
+  if (dress) s.y_hub_beta = ar.alloc<c64>(static_cast<i64>(ham.nks()) * dress->nproj() * ham.basis().npw_pad());
   return s;
 }
 

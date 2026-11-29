@@ -28,7 +28,7 @@ std::vector<std::vector<ProjectorChannel>> hubbard_channels(const SpeciesTables&
 
 HubbardU::HubbardU(Device& dev, const PwBasis& basis, const SpeciesTables& tables, const std::vector<Species>& species,
                    const AtomList& atoms, const std::vector<int>& shell, const std::vector<double>& u, int nspin,
-                   bool with_single)
+                   bool with_single, bool ortho)
     : dev_(dev),
       basis_(basis),
       nspin_(nspin),
@@ -43,6 +43,26 @@ HubbardU::HubbardU(Device& dev, const PwBasis& basis, const SpeciesTables& table
     l_atom_.push_back(shell[s] >= 0 ? species[s].wfcs[shell[s]].l : -1);
   }
   LDFT_REQUIRE(proj_.nproj() > 0, "DFT+U: no atom carries a Hubbard shell");
+  if (ortho) {
+    ortho_ = std::make_unique<OrthoAtomic>(dev, basis, tables, species, atoms, shell);
+    ortho_->build(atoms, proj_);
+  }
+}
+
+HubbardU::~HubbardU() = default;
+
+void HubbardU::set_overlap(const NonlocalProjectors* beta, const AtomList& atoms) {
+  if (ortho_) {
+    ortho_->set_overlap(beta);
+    ortho_->build(atoms, proj_);
+  } else {
+    proj_.dress_with_overlap(beta);
+  }
+}
+
+void HubbardU::update(const AtomList& atoms) {
+  if (ortho_) ortho_->build(atoms, proj_);
+  else proj_.update(atoms);
 }
 
 template <class R>

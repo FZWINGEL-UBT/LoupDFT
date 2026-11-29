@@ -29,6 +29,7 @@
 #include "core/device.hpp"
 #include "crystal/pw_basis.hpp"
 #include "operators/nonlocal.hpp"
+#include "operators/ortho_atomic.hpp"
 #include "operators/rho_grid.hpp"
 #include "operators/wave_fft.hpp"
 
@@ -67,8 +68,13 @@ class Hamiltonian {
   template <class R>
   void apply_potential(const Cplx<R>* x, Cplx<R>* out, int nband, const double* v, const double* dvtau = nullptr);
   // A second projector set applied like the pseudopotential's (the Hubbard shells of DFT+U); null: none.
-  void set_hubbard(const NonlocalProjectors* hub) { hub_ = hub; }
+  // ortho: the orthogonalisation of orthogonalised atomic projectors (their forces and stress), else null
+  void set_hubbard(const NonlocalProjectors* hub, const OrthoAtomic* ortho = nullptr) {
+    hub_ = hub;
+    hub_ortho_ = ortho;
+  }
   const NonlocalProjectors* hubbard() const { return hub_; }
+  const OrthoAtomic* hubbard_ortho() const { return hub_ortho_; }
   // int v_tau,s(r) sum_n w_n Re[d_a psi_n^* d_b psi_n](r) d^3r summed over spins, as six components
   // (xx, yy, zz, yz, xz, xy): the strain derivative of the kinetic energy density, times -1. Zero without
   // a v_tau.
@@ -143,6 +149,7 @@ class Hamiltonian {
   double* means_ = nullptr;     // [nspin][2]: <veff>, <vtau>
   bool tau_paired_ = true;
   const NonlocalProjectors* hub_ = nullptr;
+  const OrthoAtomic* hub_ortho_ = nullptr;
   i64 napply_ = 0;
 };
 

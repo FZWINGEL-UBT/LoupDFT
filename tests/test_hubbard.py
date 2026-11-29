@@ -75,13 +75,42 @@ def run(name, st=None, basis_cell=None, want_forces=False, hub=None, **extra):
         return r
 
 
-def qe_run(name, fft):
+def qe_run(name, fft, projectors="atomic"):
     make, mesh, nb, ecut, xc, nspin, _, qe_hub, width = CASES[name]
     st = make()
     k, w = util.monkhorst_pack(*mesh)
+    extra = {} if projectors == "atomic" else dict(hubbard_projectors=projectors)
     return qe.run(cell=st["cell"], species=st["species"], atom_species=st["atom_species"], frac=st["frac"], ecut=ecut,
                   kpts=k, weights=w, xc=xc, nbnd=nb, fft=fft, nspin=nspin, start_mag=[0.5] if nspin == 2 else None,
-                  forces=True, smearing="gaussian" if width > 0.0 else "none", width=width, hubbard=qe_hub)
+                  forces=True, smearing="gaussian" if width > 0.0 else "none", width=width, hubbard=qe_hub, **extra)
+
+
+ORTHO = {"hubbard_projectors": "ortho-atomic"}
+
+
+def all_atomic_wavefunctions(cell, kfrac, miller, upfs, atom_species, frac):
+    """Every atomic wavefunction of non-negative occupation (Quantum ESPRESSO's natomwfc) in the plane-wave
+    basis: (Phi[npw, M], atom of each column, label of each column), grouped by label."""
+    cols, owner, label = [], [], []
+    for s, u in enumerate(upfs):
+        for iw, lab in enumerate(u.wfc_label):
+            if u.wfc_occ[iw] < 0.0:
+                continue
+            shells = [None] * len(upfs)
+            shells[s] = lab
+            phi, own = rh.hubbard_projectors(cell, kfrac, miller, upfs, atom_species, frac, shells)
+            cols.append(phi)
+            owner += list(own)
+            label += [lab] * len(own)
+    return np.hstack(cols), np.array(owner), np.array(label)
+
+
+def ortho_projectors(phi, owner, label, shell):
+    """Loewdin: phi~ = Phi O^{-1/2} with O = Phi^H Phi; the columns of the shell and their atoms."""
+    lam, v = np.linalg.eigh(phi.conj().T @ phi)
+    x = (v / np.sqrt(lam)) @ v.conj().T
+    keep = label == shell
+    return (phi @ x)[:, keep], owner[keep]
 
 
 @pytest.mark.parametrize("nspin", [1, 2])
@@ -135,6 +164,83 @@ def test_hubbard_occupations_and_potential_match_the_reference(nspin):
             assert np.all(vx[ks, :, npw:] == 0)
 
 
+@pytest.mark.parametrize("nspin", [1, 2])
+def test_ortho_atomic_occupations_match_the_reference(nspin):
+    """Operator level: the orthogonalised projectors phi~ = Phi O^{-1/2} over every atomic wavefunction (Fe:
+    3d, 4s and 4p of both atoms) against dense matrices, and V_U on them."""
+    st = fe2()
+    with System(ecut=8.0, kpts=KPTS, weights=WEIGHTS, nspin=nspin, xc="lda_pz", **HUB, **ORTHO, **st) as s:
+        rng = np.random.default_rng(54)
+        nb, nat, nm = 9, 2, 5
+        x = random_waves(s, nb, rng, nspin)
+        x /= np.linalg.norm(x, axis=2, keepdims=True)
+        occ = rng.uniform(0.0, 2.0 / nspin, (nspin * s.nk, nb))
+        w = occ * np.tile(WEIGHTS, nspin)[:, None]
+        inp = np.concatenate([w.ravel().view(np.uint8), x.ravel().view(np.uint8)])
+        ns = s.op("hubbard_ns", inp, np.float64, (nspin, nat, nm, nm))
+        upfs = [read_upf(p) for p in st["species"]]
+        sph = spheres_of(s)
+        proj = []
+        for ik in range(s.nk):
+            phi, owner, label = all_atomic_wavefunctions(st["cell"], KPTS[ik], sph[ik], upfs, st["atom_species"],
+                                                         st["frac"])
+            assert phi.shape[1] > 2 * nm  # more than the shells themselves
+            proj.append(ortho_projectors(phi, owner, label, "3D"))
+        ref = np.zeros((nspin, nat, nm, nm))
+        atomic = np.zeros_like(ref)
+        for ks in range(nspin * s.nk):
+            ik, spin = ks % s.nk, ks // s.nk
+            pt, own = proj[ik]
+            phi0, own0 = rh.hubbard_projectors(st["cell"], KPTS[ik], sph[ik], upfs, st["atom_species"], st["frac"],
+                                               ["3D"])
+            for t, o, out in ((pt, own, ref), (phi0, own0, atomic)):
+                p = x[ks, :, :len(sph[ik])] @ t.conj()
+                for a in range(nat):
+                    pa = p[:, o == a]
+                    out[spin, a] += np.einsum("n,nm,nk->mk", w[ks], pa, pa.conj()).real
+        if nspin == 1:
+            ref *= 0.5
+            atomic *= 0.5
+        # (the engine interpolates chi(q) from tables, as for the atomic projectors)
+        assert np.abs(ns - ref).max() < 1e-10 * max(1.0, np.abs(ref).max()), np.abs(ns - ref).max()
+        assert np.abs(ns - atomic).max() > 1e-3  # the orthogonalisation is visible
+        buf = np.concatenate([ns.ravel().view(np.uint8), x.ravel().view(np.uint8)])
+        out = s.op("hubbard_apply", buf, np.complex128, (x.size + 1,))
+        vx = out[:-1].reshape(x.shape)
+        for ks in range(nspin * s.nk):
+            ik, spin = ks % s.nk, ks // s.nk
+            pt, own = proj[ik]
+            d = np.zeros((pt.shape[1], pt.shape[1]))
+            for a in range(nat):
+                idx = np.nonzero(own == a)[0]
+                d[np.ix_(idx, idx)] = U * (0.5 * np.eye(nm) - ns[spin, a].T)
+            npw = len(sph[ik])
+            want = x[ks, :, :npw] @ (pt @ d @ pt.conj().T).T
+            # (relative to U: with two spins U (1/2 - n) nearly cancels, and V_U x is small)
+            assert np.abs(vx[ks, :, :npw] - want).max() < 1e-10 * max(np.abs(want).max(), U)
+
+
+@pytest.mark.qe
+@pytest.mark.skipif(not qe.available(), reason="pw.x not found")
+@pytest.mark.parametrize("name", sorted(CASES))
+def test_ortho_atomic_dft_u_matches_quantum_espresso(name):
+    """HUBBARD {ortho-atomic}: the energy, and the forces and stress with the derivatives of O^{-1/2}."""
+    r = run(name, want_forces=True, hub={**CASES[name][6], **ORTHO})
+    ref = qe_run(name, r["fft"], projectors="ortho-atomic")
+    nat = len(r["forces"])
+    assert abs(r["energy"] - ref["energy"]) < 1e-7 * nat, r["energy"] - ref["energy"]
+    assert abs(r["e_hubbard"] - ref["e_hubbard"]) < 1e-7, r["e_hubbard"] - ref["e_hubbard"]
+    mine = r["forces"] - r["forces"].mean(0)
+    assert np.abs(mine - ref["forces"]).max() < 1e-6, np.abs(mine - ref["forces"]).max()
+    assert np.abs(r["stress"] - ref["stress"]).max() < 1e-6, np.abs(r["stress"] - ref["stress"]).max()
+    # not the atomic projectors' answer
+    assert abs(ref["e_hubbard"] - qe_run(name, r["fft"])["e_hubbard"]) > 1e-4
+    if name == "fe_bcc":
+        assert abs(r["magnetization"] - ref["magnetization"]) < 6e-3
+    else:
+        assert np.abs(r["forces_hubbard"]).max() > 1e-4 and np.abs(r["stress_hubbard"]).max() > 5e-5
+
+
 @pytest.mark.qe
 @pytest.mark.skipif(not qe.available(), reason="pw.x not found")
 @pytest.mark.parametrize("name", sorted(CASES))
@@ -176,10 +282,12 @@ def test_the_occupation_matrices_are_symmetric_with_eigenvalues_between_zero_and
     assert abs(e_u - r["e_hubbard"]) < 1e-12
 
 
-def test_dft_u_forces_match_finite_differences():
+@pytest.mark.parametrize("projectors", ["atomic", "ortho-atomic"])
+def test_dft_u_forces_match_finite_differences(projectors):
     name = "lif"
     st = CASES[name][0]()
-    r = run(name, want_forces=True)
+    hub = {**CASES[name][6], "hubbard_projectors": projectors}
+    r = run(name, want_forces=True, hub=hub)
     f = r["forces"]
     rng = np.random.default_rng(3)
     inv = np.linalg.inv(st["cell"])
@@ -190,16 +298,18 @@ def test_dft_u_forces_match_finite_differences():
         plus, minus = dict(st), dict(st)
         plus["frac"] = st["frac"] + h * d @ inv
         minus["frac"] = st["frac"] - h * d @ inv
-        return (run(name, st=plus)["energy"] - run(name, st=minus)["energy"]) / (2 * h)
+        return (run(name, st=plus, hub=hub)["energy"] - run(name, st=minus, hub=hub)["energy"]) / (2 * h)
 
     de = (4.0 * quotient(1e-3) - quotient(2e-3)) / 3.0
     assert abs(de + (f * d).sum()) < 1e-7 * np.sqrt(d.size), (de, -(f * d).sum())
 
 
-def test_dft_u_stress_matches_finite_differences_at_constant_basis():
+@pytest.mark.parametrize("projectors", ["atomic", "ortho-atomic"])
+def test_dft_u_stress_matches_finite_differences_at_constant_basis(projectors):
     name = "lif"
     st = CASES[name][0]()
-    r = run(name, want_forces=True)
+    hub = {**CASES[name][6], "hubbard_projectors": projectors}
+    r = run(name, want_forces=True, hub=hub)
     sig, vol = r["stress"], r["volume"]
     rng = np.random.default_rng(5)
     h = 1e-3
@@ -208,8 +318,8 @@ def test_dft_u_stress_matches_finite_differences_at_constant_basis():
         plus, minus = dict(st), dict(st)
         plus["cell"] = strained(st["cell"], h * e)
         minus["cell"] = strained(st["cell"], -h * e)
-        de = (run(name, st=plus, basis_cell=st["cell"])["energy"] -
-              run(name, st=minus, basis_cell=st["cell"])["energy"]) / (2 * h)
+        de = (run(name, st=plus, basis_cell=st["cell"], hub=hub)["energy"] -
+              run(name, st=minus, basis_cell=st["cell"], hub=hub)["energy"]) / (2 * h)
         assert abs(de / vol + (sig * e).sum()) < 1e-6, (de / vol, -(sig * e).sum())
 
 
@@ -225,11 +335,13 @@ def test_dft_u_in_mixed_precision_matches_double_precision(name):
 
 
 def symmetric_case(name):
-    if name == "lif_111":
+    if name.startswith("lif_111"):
         # F moved along [111]: the three-fold axis and its mirror planes remain
         st = util.lif()
         st["frac"] = st["frac"] + np.array([[0.0, 0.0, 0.0], [0.02, 0.02, 0.02]])
-        return st, dict(ecut=18.0, xc="pbe", nbands=10, **{"hubbard_u:1": 0.2, "hubbard_shell:1": "2P"}), {}
+        proj = "ortho-atomic" if name.endswith("ortho") else "atomic"
+        return st, dict(ecut=18.0, xc="pbe", nbands=10, hubbard_projectors=proj,
+                        **{"hubbard_u:1": 0.2, "hubbard_shell:1": "2P"}), {}
     # body-centred tetragonal Fe: 16 operations, the d shell splits
     a, c = 5.2, 5.6
     cell = 0.5 * np.array([[-a, a, c], [a, -a, c], [a, a, -c]])
@@ -238,7 +350,7 @@ def symmetric_case(name):
         smearing_width=0.02, mix_alpha=0.5, **{"start_mag:0": 0.5})
 
 
-@pytest.mark.parametrize("name", ["lif_111", "fe_tetragonal"])
+@pytest.mark.parametrize("name", ["lif_111", "lif_111_ortho", "fe_tetragonal"])
 def test_dft_u_with_symmetry_equals_the_calculation_without(name):
     """The occupations of the irreducible k-points are completed by the crystal's operations (rotation
     matrices of the real harmonics): energy, forces, stress and occupations of the full mesh come back."""
@@ -259,8 +371,10 @@ def test_dft_u_with_symmetry_equals_the_calculation_without(name):
     assert np.abs(f1["stress"] - f0["stress"]).max() < 1e-8
     # the occupation matrix is not a multiple of the unit matrix: the rotation matrices mattered
     blk = n1[0, -1]
-    deg = 3 if name == "lif_111" else 5
-    assert np.abs(blk[:deg, :deg] - np.eye(deg) * np.trace(blk) / deg).max() > 1e-5
+    deg = 3 if name.startswith("lif_111") else 5
+    # (the orthogonalised F 2p splits less: 4.2e-6 against the agreement of 1e-7 above)
+    split = 2e-6 if name.endswith("ortho") else 1e-5
+    assert np.abs(blk[:deg, :deg] - np.eye(deg) * np.trace(blk) / deg).max() > split
 
 
 def test_a_missing_shell_is_refused():
@@ -274,6 +388,8 @@ GAMMA_CASES = {
     "lif_r2scan": (lambda: util.lif(displace=0.03), 10, 18.0, "r2scan", 1, {"hubbard_u:1": 0.2, "hubbard_shell:1": "2P"}, 0.0),
     "lif_pbe_double": (lambda: util.lif(displace=0.03), 10, 18.0, "pbe", 1, {"hubbard_u:1": 0.2, "hubbard_shell:1": "2P"}, 0.0),
     "fe2_spin": (fe2, 24, 20.0, "lda_pz", 2, HUB, 0.05),
+    "lif_ortho": (lambda: util.lif(displace=0.03), 10, 18.0, "pbe", 1,
+                  {"hubbard_u:1": 0.2, "hubbard_shell:1": "2P", **ORTHO}, 0.0),
 }
 
 

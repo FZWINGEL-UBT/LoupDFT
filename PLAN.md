@@ -74,6 +74,7 @@ A file includes only its own layer and lower ones. One class per file.
 | G5 | ultrasoft data sets: energy | Quantum ESPRESSO 7.5 with the same file (`Au.pz-rrkjus_aewfc.UPF`), fcc Au, 2x2x2 k-points, ecut 12.5 Ha, ecut_rho 150 Ha, cold smearing: 7.7e-9 Ha (bound 1e-7), mixed and double precision; soft plus augmentation charge = 11 electrons to 1e-9 | passed (tests/test_ultrasoft.py); forces, stress and symmetry-reduced meshes since (section 10) |
 | G5/G6 | PAW data sets | Quantum ESPRESSO 7.6 with the same file (JTH 1.1 Si, PBE) and FFT grid, displaced Si2, 2x2x2 k-points, ecut 15 Ha, ecut_rho 60 Ha: energy 1.9e-8 Ha (bound 2e-7), one-centre energy 1.9e-7 Ha, forces 1.0e-8 Ha/Bohr, stress 3.7e-9 Ha/Bohr^3; D1 against central differences of the one-centre energy (LDA and PBE, one and two spins); a force against a central difference of the energy; the symmetry-reduced mesh against the full one; a warm restart against a new system; spin-polarised Fe2 (JTH 1.1 Fe, PBE, 2.6 mu_B): energy 1.6e-8 Ha, forces 3.4e-8 Ha/Bohr, stress 2.2e-8 Ha/Bohr^3 | passed (tests/test_paw.py; section 10, "PAW") |
 | G5/G6 | DFT+U with ultrasoft and PAW data sets (projectors S phi) | Quantum ESPRESSO 7.6 (HUBBARD {atomic}) with the same files and FFT grids: displaced Au pair (ultrasoft, U = 0.15 Ha on 5d): energy 4e-8 Ha, E_U to QE's printed digits, forces 3e-8 Ha/Bohr, stress 1.3e-8 Ha/Bohr^3, a force against a central difference 1.3e-5 (h = 0.01 Bohr); spin-polarised Fe2 (PAW, U = 0.1 Ha on 3d): energy 1.6e-8 Ha, E_U 5e-9 Ha, forces 1.6e-8 Ha/Bohr, stress 5e-8 Ha/Bohr^3; real wavefunctions in mixed precision against complex ones in double; the symmetry-reduced mesh against the full one | passed (tests/test_ultrasoft.py, tests/test_paw.py; section 10, "DFT+U with ultrasoft and PAW data sets") |
+| G5/G6 | DFT+U with orthogonalised atomic projectors (ortho-atomic) | Quantum ESPRESSO 7.6 (HUBBARD {ortho-atomic}) with the same files and FFT grids: bcc Fe, Fe2, LiF (norm-conserving), the Au pair (ultrasoft), Fe2 (PAW): energy 6e-9 to 3.9e-8 Ha, E_U 7e-10 to 2e-8 Ha, forces to 8.1e-8 Ha/Bohr, stress to 4.8e-8 Ha/Bohr^3; occupations and V_U against dense NumPy matrices (1e-10); LiF forces and stress against central differences; real wavefunctions; the reduced mesh against the full one | passed (tests/test_hubbard.py, test_ultrasoft.py, test_paw.py; section 10, "Orthogonalised atomic Hubbard projectors") |
 | G5/G6 | a density cutoff of its own (ecut_rho > 4 ecut) | QE at the same ecutrho and FFT grid: Si at 10 ecut, LiF with core correction at 8 ecut: 2e-8 Ha/atom, forces and stress 1e-6 | passed (tests/test_dense_grid.py) |
 | - | warm restart after a move of the atoms | a new system at the same positions: energy 5e-9 Ha, forces 2e-6 Ha/Bohr, stress 5e-8 Ha/Bohr^3 (PBE, double precision, r2SCAN, DFT+U, spin-polarised Fe2, symmetry kept and broken, ASE path) | passed (tests/test_restart.py) |
 | - | real wavefunctions at Gamma | the complex path: operators 1e-12; whole calculations 2e-9 Ha, 2e-7 Ha/Bohr, 2e-8 Ha/Bohr^3 (PBE mixed and double, core correction, r2SCAN, metal, O2 triplet) | passed (tests/test_gamma_real.py) |
@@ -250,6 +251,9 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   source's k-points. Ninth (a study of what ten times faster would take): repeated cells calculated as
   their motif (`fold=True` in the ASE calculator). 382 tests at `4693921`. Not ported, with the reviews'
   numbers, in section 10.
+- 29 Nov 2026: Quantum ESPRESSO's ortho-atomic Hubbard projectors with forces and stress (reverse mode
+  through O^{-1/2}), gated against QE 7.6 for norm-conserving, ultrasoft and PAW data sets (section 10).
+  456 tests.
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -1351,6 +1355,41 @@ double, and the symmetry-reduced mesh against the full one, are gated as well.
 
 Not built or not gated:
 - Meta-GGAs with PAW and ultrasoft data sets.
+
+### Orthogonalised atomic Hubbard projectors (29 Nov 2026)
+
+Quantum ESPRESSO's "ortho-atomic" projectors (orthoUwfc_k and ortho_swfc in the 7.6 source): with Phi the
+atomic wavefunctions of every atom (each of the files' wavefunctions with an occupation >= 0, QE's
+natomwfc), O = Phi^H S Phi, the projectors are the Hubbard shells' columns of S Phi O^{-1/2}. Built as
+`OrthoAtomic` (`hubbard_projectors="ortho-atomic"`):
+- Phi is a projector set over all atomic wavefunctions; per k-point O, its eigenpairs (batched solver), X =
+  O^{-1/2} and the table T = S Phi X E (E: the Hubbard columns) are made once per geometry, and T replaces
+  the Hubbard set's table. The Hamiltonian, the occupations, the mixed-precision solver and the
+  symmetrisation use it as they stand (Loewdin orthogonalisation commutes with the crystal's operations).
+- Forces and stress in reverse mode instead of QE's derivative of O atom by atom: with y the Hubbard
+  table's adjoint (dE = 2 Re sum conj(y) dT), O = U diag(lam) U^H and the divided differences
+  F_ij = -1/(sqrt(lam_i) sqrt(lam_j) (sqrt(lam_i) + sqrt(lam_j))) of lam^{-1/2},
+  W = (S Phi)^H y E^T, Z = U [F o (U^H W U)] U^H, L = y E^T X + Phi Z,
+  y_Phi = S L + S Phi Z^H and y_B = L (q B^H Phi)^H + Phi (q B^H L)^H
+  are the adjoints of the two projector sets Phi and B, whose existing contractions give the forces and the
+  stress: a few products of M columns per k-point, whatever the number of atoms.
+
+Against Quantum ESPRESSO 7.6 (HUBBARD {ortho-atomic}, the same files, k-points and FFT grids; the forces
+with the mean removed):
+
+| Case | Energy | E_U | Forces | Stress |
+|---|---|---|---|---|
+| bcc Fe, NC, LDA, two spins, U = 0.15 Ha on 3d (3d 4s 4p orthogonalised) | 3.6e-8 Ha | 1.1e-9 Ha | (zero) | 3.5e-9 Ha/Bohr^3 |
+| sheared Fe2, NC, LDA, two spins, U = 0.15 Ha on 3d | 1.2e-8 Ha | 2.0e-8 Ha | 4.5e-9 Ha/Bohr | 3.8e-9 Ha/Bohr^3 |
+| displaced LiF, NC, PBE, U = 0.2 Ha on F 2p | 1.3e-8 Ha | 2.7e-9 Ha | 2.1e-8 Ha/Bohr | 1.8e-9 Ha/Bohr^3 |
+| Au pair, ultrasoft, LDA, U = 0.15 Ha on 5d | 3.9e-8 Ha | 7e-10 Ha | 8.1e-8 Ha/Bohr | 9.9e-9 Ha/Bohr^3 |
+| Fe2, PAW (JTH), PBE, two spins, U = 0.1 Ha on 3d | 6.3e-9 Ha | 5.2e-9 Ha | 1.0e-8 Ha/Bohr | 4.8e-8 Ha/Bohr^3 |
+
+The orthogonalisation moves E_U by 6e-4 Ha (bcc Fe) to 2.8e-2 Ha (Au) from the atomic projectors'. The
+occupations and V_U against dense NumPy matrices (Loewdin over all atomic wavefunctions; 1e-10), LiF's
+forces and stress against central differences of the energy, real wavefunctions at Gamma against complex
+ones, and LiF with its 111 axis on the reduced k-mesh against the full one pass as for the atomic
+projectors (tests/test_hubbard.py, test_ultrasoft.py, test_paw.py; full suite on leto: 456 passed).
 
 ### Speed candidates not done (state of the late night of 28 Nov 2026)
 

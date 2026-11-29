@@ -24,7 +24,7 @@ bool build_time_key(const std::string& key) {
                                       "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid",
                                       "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache", "search_metric",
                                       "conj_reuse", "tail_metric", "tail_gram", "fft_coop", "tail_rot",
-                                      "tail_ortho", "paw_device", "paw_device_share"};
+                                      "tail_ortho", "paw_device", "paw_device_share", "hubbard_projectors"};
   for (const char* n : names)
     if (key == n) return true;
   return key.rfind("hubbard_u:", 0) == 0 || key.rfind("hubbard_shell:", 0) == 0;
@@ -163,6 +163,11 @@ void System::set_s(const std::string& key, const std::string& v) {
     if (hubbard_shell.size() <= i) hubbard_shell.resize(i + 1);
     hubbard_shell[i] = v;
   }
+  else if (key == "hubbard_projectors") {
+    LDFT_REQUIRE(v == "atomic" || v == "ortho-atomic",
+                 "hubbard_projectors must be 'atomic' or 'ortho-atomic', not '" << v << "'");
+    hubbard_projectors = v;
+  }
   else LDFT_FAIL("unknown string parameter '" << key << "'");
 }
 
@@ -219,6 +224,21 @@ std::size_t System::estimate_arena_bytes() const {
     const auto d = PwBasis::default_fft_dims(have_basis_cell ? Lattice(basis_cell) : lat, params.ecut);
     const double ns = static_cast<double>(d[0]) * d[1] * d[2];
     bytes += (batch + 3.0) * ns * 16.0 + 8.0 * nspin * ns * 8.0 + nk * npw * 36.0 + ng * 36.0;
+  }
+  bool with_u = false;
+  for (double v : hubbard_u) with_u = with_u || v != 0.0;
+  if (with_u && hubbard_projectors == "ortho-atomic") {
+    // all atomic wavefunctions Phi (and S Phi) on the solvers' basis and, with real wavefunctions, on the
+    // full sphere; the adjoints of the forces and stress (y_Phi, L, y_B); the small matrices and the solver
+    double natwfc = 0.0;
+    for (int s : atom_species)
+      for (const auto& w : species[s].wfcs)
+        if (w.occupation >= 0.0) natwfc += 2.0 * w.l + 1.0;
+    const double tab = ultrasoft ? 2.0 : 1.0;
+    bytes += natwfc * nk * 16.0 * tab * (npw + (gamma_real ? npw_full : 0.0));
+    bytes += natwfc * nk * npw_full * 16.0 * (nspin + 1.0) + (ultrasoft ? nks * nproj * npw_full * 16.0 : 0.0);
+    bytes += nk * natwfc * natwfc * 16.0 * 8.0 +
+             static_cast<double>(heev_workspace_bound(static_cast<int>(natwfc), static_cast<int>(nk)));
   }
   if (ultrasoft) {
     // S X, S W, S P and two targets in single precision, and in double (the mixed tail's S X and its target
@@ -423,11 +443,11 @@ void System::commit() {
     // on the half sphere like the pseudopotential's projectors (seventh external review, 28 Nov 2026: a
     // system with U used to fall back to complex wavefunctions; LiF8 and Fe2 with r2SCAN+U 39% faster).
     hubbard = std::make_unique<HubbardU>(*dev, gamma_real ? *basis_g : *basis, *tables, species, *atoms, shell, u,
-                                         params.nspin, mixed);
+                                         params.nspin, mixed, hubbard_projectors == "ortho-atomic");
     // (with ultrasoft and PAW data sets the projectors are S phi: the overlap was set above)
-    if (ultrasoft) hubbard->projectors().dress_with_overlap(&scf_nonlocal());
+    if (ultrasoft) hubbard->set_overlap(&scf_nonlocal(), *atoms);
     hubbard->set_symmetry(symmetry, lat);
-    scf_ham().set_hubbard(&hubbard->projectors());
+    scf_ham().set_hubbard(&hubbard->projectors(), hubbard->ortho());
     hubbard_shell_index = shell;
     hubbard_u_species = u;
   }
@@ -664,11 +684,11 @@ void System::ensure_full() {
   density = std::make_unique<DensityBuilder>(*dev, *wfft, params.nspin);
   if (hubbard) {
     hubbard_full = std::make_unique<HubbardU>(*dev, *basis, *tables, species, *atoms, hubbard_shell_index,
-                                              hubbard_u_species, params.nspin, false);
-    if (ultrasoft) hubbard_full->projectors().dress_with_overlap(nonlocal.get());
+                                              hubbard_u_species, params.nspin, false, hubbard->ortho() != nullptr);
+    if (ultrasoft) hubbard_full->set_overlap(nonlocal.get(), *atoms);
     hubbard_full->set_symmetry(symmetry, lat);
     if (!last_scf.hubbard_ns.empty()) hubbard_full->set_potential(last_scf.hubbard_ns);
-    ham->set_hubbard(&hubbard_full->projectors());
+    ham->set_hubbard(&hubbard_full->projectors(), hubbard_full->ortho());
   }
 }
 
@@ -815,11 +835,11 @@ void System::set_positions(const std::vector<Vec3>& frac) {
   if (nonlocal_g) nonlocal_g->update(*atoms);
   if (paw) paw->set_symmetry(symmetry, lat);  // the operations' atom maps after the move
   if (hubbard) {
-    hubbard->projectors().update(*atoms);
+    hubbard->update(*atoms);
     hubbard->set_symmetry(symmetry, lat);
   }
   if (hubbard_full) {
-    hubbard_full->projectors().update(*atoms);
+    hubbard_full->update(*atoms);
     hubbard_full->set_symmetry(symmetry, lat);
   }
   scf_driver->after_move(params.scf.restart_history);

@@ -126,6 +126,9 @@ class System {
   // (e.g. "3D"; set with the keys hubbard_u:<species> and hubbard_shell:<species>)
   std::vector<double> hubbard_u;
   std::vector<std::string> hubbard_shell;
+  // "atomic" (the wavefunctions as they stand) or "ortho-atomic" (Loewdin-orthogonalised over all atomic
+  // wavefunctions of all atoms), as Quantum ESPRESSO's Hubbard_projectors (key hubbard_projectors)
+  std::string hubbard_projectors = "atomic";
   SystemParams params;
 
   // Fails for a parameter that only takes effect in commit() once the system is committed.

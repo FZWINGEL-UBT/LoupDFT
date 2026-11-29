@@ -18,7 +18,9 @@ This is research code under construction. Read "What is not built" before relyin
   crystal's space group (found by the engine).
 - Total (free) energy, forces and the stress tensor; D3(BJ) dispersion through simple-dftd3.
 - DFT+U in Dudarev's form on an atomic shell of the pseudopotential file (per species, e.g. Fe 3d), with
-  norm-conserving, ultrasoft and PAW data sets (projectors S phi, as Quantum ESPRESSO's "atomic" ones).
+  norm-conserving, ultrasoft and PAW data sets: Quantum ESPRESSO's "atomic" projectors (S phi) or its
+  "ortho-atomic" ones (`hubbard_projectors="ortho-atomic"`: Loewdin-orthogonalised over all atomic
+  wavefunctions of all atoms), with forces and stress for both.
 - Derived workflows in Python: force constants by finite differences, with only the symmetry-inequivalent
   displacements calculated (`loupdft.phonons`); elastic constants from the stress, the three cubic ones
   from one composite strain (`loupdft.elastic`); a cell that is an exact repeat of a smaller one
@@ -62,6 +64,7 @@ This is research code under construction. Read "What is not built" before relyin
 | r2SCAN forces and stress | finite differences (Richardson for forces) | 1e-7 Ha/Bohr, 1e-6 Ha/Bohr^3 |
 | DFT+U energy, forces, stress (Fe 3d, F 2p) | Quantum ESPRESSO 7.6; finite differences | 2e-8 Ha/atom, 1e-8 Ha/Bohr, 4e-9 Ha/Bohr^3 |
 | DFT+U with ultrasoft and PAW data sets (Au 5d, Fe 3d) | Quantum ESPRESSO 7.6; finite differences | 4e-8 Ha, 3e-8 Ha/Bohr, 5e-8 Ha/Bohr^3 |
+| DFT+U, ortho-atomic projectors (NC, ultrasoft, PAW) | Quantum ESPRESSO 7.6; finite differences | 4e-8 Ha, 8e-8 Ha/Bohr, 5e-8 Ha/Bohr^3 |
 | With symmetry against without | the same engine | 1e-8 Ha/atom, 1e-7 Ha/Bohr |
 | Mixed against double precision | the same engine | 1e-8 eV/atom, 1e-6 eV/A |
 
@@ -162,9 +165,10 @@ A file includes only its own layer and lower ones (`tools/check_layers.py`). The
   ESPRESSO on Au (ultrasoft), Si and ferromagnetic Fe2 (PAW, JTH 1.1), with DFT+U on Au 5d and Fe 3d. They
   take the precision schedule and real wavefunctions at Gamma like norm-conserving ones. The PAW one-centre
   exchange and correlation runs on the device, shared with the host's threads where the device's double
-  precision is slow. On the RTX 4000 Ada the one-centre terms still take 1.2 s of a 4.4 s SCF for 64 Si
+  precision is slow. On the RTX 4000 Ada the one-centre terms still take 1.2 s of a 4.1 s SCF for 64 Si
   atoms at Gamma (0.76 s norm-conserving).
-- Orthogonalised Hubbard projectors (the atomic wavefunctions are used as they stand).
+- Hubbard projectors other than "atomic" and "ortho-atomic" (Wannier functions, "norm-atomic"), DFT+U+V,
+  and Hubbard background shells.
 - The randomised orthogonalisation ladder, CUDA Graphs, a device Ewald sum (the host sum is computed once
   per geometry); pruned transforms for the density and the stress, which still use library transforms.
 - The dielectric part of the mixing preconditioner for gapped regions (Anderson mixing with LDOS
