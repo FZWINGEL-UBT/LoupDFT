@@ -27,9 +27,11 @@
 // Not built: meta-GGAs, non-collinear spins. Spin-polarised cells use the polarised functional on
 // (n_up + n_c / 2, n_dn + n_c / 2).
 //
-// After set_device, exchange and correlation (nearly all of the work: the functional at some 10^5 points per
-// atom and part) are evaluated on the device for all atoms at once (PawXcDevice); densities, Hartree terms and
-// the D integrals stay on the host.
+// Exchange and correlation are nearly all of the work: the functional at some 10^5 points per atom and part.
+// Beyond the pair and augmentation functions' range both parts are their cores alone, so those points' energy
+// is a constant of the species, computed once (SpeciesData::xc_end). After set_device the points are
+// evaluated on the device for all atoms at once (PawXcDevice), where its double precision is slow some of
+// them on the host's threads at the same time; densities, Hartree terms and the D integrals stay on the host.
 #pragma once
 #include <memory>
 #include <vector>
@@ -57,9 +59,15 @@ class PawOneCentre {
   ~PawOneCentre();
 
   // Exchange and correlation on this device from now on (nullptr: on the host). Its tables are persistent
-  // buffers of the device's arena: call once, at set-up.
-  void set_device(Device* dev);
+  // buffers of the device's arena: call once, at set-up. share: the fraction of the atoms (of each species
+  // and part) whose points the device evaluates while the host's threads take the others at the same time;
+  // negative: all on devices with fast double precision (fp64_ratio <= 4), else split by a cost model
+  // (evaluate_device; RTX 4000 Ada with 36 host threads: the device's points of Si64 took 1.64 s and the
+  // host's 2.1 s). The split is fixed by the data, the share and the thread count, so results repeat; host
+  // and device points agree to some 1e-14 relative.
+  void set_device(Device* dev, double share = -1.0);
   bool on_device() const { return gpu_ != nullptr; }
+  double device_share() const { return share_; }  // -1: the cost model's
 
   bool active() const { return active_; }  // some atom has PAW data
   int nmax() const { return nmax_; }
@@ -92,6 +100,12 @@ class PawOneCentre {
   struct SpeciesData {
     bool paw = false;
     int mesh = 0, kkbeta = 0, nbeta = 0, nh = 0, lmax_rho = 0, l1 = 0, l2 = 0, nx = 0;
+    // From xc_end on, both parts' valence densities and those of their neighbours (the radial stencil) vanish
+    // (the pair and augmentation functions end at iraug): the points there see the cores alone, so their
+    // exchange-correlation energies are constants (tail_ae, tail_ps), and D1 integrates below kkbeta <
+    // xc_end. Points evaluated per part: [0, xc_end) (JTH Si and Fe: 1933 and 1953 of 2342).
+    int xc_end = 0;
+    double tail_ae = 0.0, tail_ps = 0.0;
     double dx = 0.0;
     std::vector<double> r, rab, r2, sqr, sw_mesh, sw_kk;  // mesh; Simpson weights over the mesh and kkbeta
     std::vector<int> proj_beta, proj_l, proj_lm;           // [nh]
@@ -115,9 +129,13 @@ class PawOneCentre {
   void part_density(const SpeciesData& P, const double* bpack, bool ae, double* rho) const;
   // its Hartree energy and potential's harmonics vh [l1][mesh]
   double part_hartree(const SpeciesData& P, const double* rho, std::vector<double>& vh) const;
-  // the XC energy of one part; with want_v also its potential's harmonics (vxc)
-  double xc_part(const SpeciesData& P, const std::vector<double>& rho_lm, const std::vector<double>& core,
-                 std::vector<double>& vxc, bool want_v) const;
+  // the XC energy of one part (the tail's constant included); with want_v also its potential's harmonics
+  // (vxc) on the D1 window [0, kkbeta), zero beyond
+  double xc_part(const SpeciesData& P, bool ae, const std::vector<double>& rho_lm, std::vector<double>& vxc,
+                 bool want_v) const;
+  // the XC energy of the points [kbeg, kend) of one part; with want_v the potential, valid below kend - 1
+  double xc_points(const SpeciesData& P, const std::vector<double>& rho_lm, const std::vector<double>& core,
+                   std::vector<double>& vxc, bool want_v, int kbeg, int kend) const;
   // D1 of one part added to the atom's block of d: sgn int (p_ij [+ Q_ij]) (vxc + vh)
   void add_d1(int a, const SpeciesData& P, bool ae, const double* vxc, const double* vh, std::vector<double>& d) const;
 
@@ -129,6 +147,7 @@ class PawOneCentre {
   std::vector<std::vector<int>> sym_image_;
   std::vector<std::vector<double>> sym_d_;
   std::unique_ptr<PawXcDevice> gpu_;
+  double share_ = 1.0;  // the device's fraction of each group's atoms (-1: by the cost model)
 };
 
 }  // namespace ldft

@@ -90,6 +90,9 @@ struct SystemParams {
   int tail_ortho = 1;  // LobpcgMixed::set_tail_ortho
   // PAW one-centre exchange and correlation on the device (1) or the host (0) (PawOneCentre::set_device)
   int paw_device = 1;
+  // the device's fraction of the one-centre points, the host's threads taking the rest at the same time;
+  // negative: automatic, by the device's double-precision speed and a cost model (PawOneCentre::set_device)
+  double paw_device_share = -1.0;
   // real wavefunctions: transforms that skip the x slabs outside the wavefunction sphere (1) or full ones (0)
   int fft_prune = 1;
   // x transforms in registers with the local product: 0 never, 1 single precision, 2 both (RTX 4000 Ada,

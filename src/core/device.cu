@@ -26,7 +26,11 @@ Device::Device(std::size_t arena_bytes) : arena_(arena_bytes) {
   LDFT_CUDA(cudaGetDevice(&dev));
   LDFT_CUDA(cudaGetDeviceProperties(&prop, dev));
   cc_ = prop.major * 10 + prop.minor;
+  LDFT_CUDA(cudaDeviceGetAttribute(&fp64_ratio_, cudaDevAttrSingleToDoublePrecisionPerfRatio, dev));
+  id_ = dev;
 }
+
+void Device::make_current() const { LDFT_CUDA(cudaSetDevice(id_)); }
 
 Device::~Device() {
   if (stream_) cudaStreamSynchronize(stream_);

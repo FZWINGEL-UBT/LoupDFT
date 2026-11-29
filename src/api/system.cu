@@ -24,7 +24,7 @@ bool build_time_key(const std::string& key) {
                                       "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid",
                                       "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache", "search_metric",
                                       "conj_reuse", "tail_metric", "tail_gram", "fft_coop", "tail_rot",
-                                      "tail_ortho", "paw_device"};
+                                      "tail_ortho", "paw_device", "paw_device_share"};
   for (const char* n : names)
     if (key == n) return true;
   return key.rfind("hubbard_u:", 0) == 0 || key.rfind("hubbard_shell:", 0) == 0;
@@ -42,6 +42,7 @@ void System::set_d(const std::string& key, double v) {
   else if (key == "ecut_rho") params.ecut_rho = v;
   else if (key == "arena_mb") params.arena_mb = v;
   else if (key == "gemm_emulation_work") params.gemm_emulation_work = v;
+  else if (key == "paw_device_share") params.paw_device_share = v;
   else if (key == "mgga_vtau_floor") {
     params.mgga_vtau_floor = v;
     if (potential) potential->xc().set_vtau_floor(v < -1e10 ? -1e300 : v);
@@ -124,6 +125,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "tail_metric") params.tail_metric = v;
   else if (key == "tail_ortho") params.tail_ortho = v;
   else if (key == "paw_device") params.paw_device = v;
+  else if (key == "paw_device_share") params.paw_device_share = v;  // 0 or 1 given as integers
   else if (key == "tail_rot") {
     LDFT_REQUIRE(v >= 0 && v <= 2, "tail_rot is 0, 1 or 2");
     params.tail_rot = static_cast<int>(v);
@@ -394,7 +396,7 @@ void System::commit() {
     paw = std::make_unique<PawOneCentre>(species, *atoms, augmentation->nmax(), params.nspin, xc_id);
     if (paw->active()) {
       paw->set_symmetry(symmetry, lat);
-      if (params.paw_device) paw->set_device(dev.get());
+      if (params.paw_device) paw->set_device(dev.get(), params.paw_device_share);
     } else {
       paw.reset();
     }
@@ -895,6 +897,7 @@ double System::get_d(const std::string& key) const {
   LDFT_REQUIRE(committed(), "system not committed");
   if (key == "move_a") return scf_driver->move_coefficients()[0];
   if (key == "move_b") return scf_driver->move_coefficients()[1];
+  if (key == "paw_device_share") return paw && paw->on_device() ? paw->device_share() : 0.0;
   if (key == "volume") return lat.volume();
   if (key == "ecut_rho") return basis->ecut_rho();
   if (key == "energy") return last_scf.energy;

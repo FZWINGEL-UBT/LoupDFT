@@ -1,9 +1,13 @@
 #include "operators/paw.hpp"
 
+#include <omp.h>
+
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <exception>
 #include <optional>
+#include <thread>
 
 #include "core/error.hpp"
 #include "numerics/gaunt.hpp"
@@ -203,11 +207,16 @@ std::vector<double> harmonic_rotation(int l, const Mat3& r) {
   return d;
 }
 
-// f(t) for t in [0, n) in parallel; the first exception is rethrown afterwards
+// A host thread's time for a part's exchange-correlation points over the device's (RTX 4000 Ada beside
+// murphy's 36 threads, Si64 split 58 : 70: 0.67 ms a part on the device, 33.5 ms on one of 35 busy host
+// threads; 29 Nov 2026). The automatic split of PawOneCentre::set_device is built on it.
+constexpr double kHostRatio = 50.0;
+
+// f(t) for t in [0, n) in parallel (on that many threads, or all); the first exception is rethrown afterwards
 template <class F>
-void parallel_tasks(int n, F f) {
+void parallel_tasks(int n, F f, int threads = 0) {
   std::exception_ptr failure;
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 1) num_threads(threads > 0 ? threads : omp_get_max_threads())
   for (int t = 0; t < n; ++t) {
     try {
       f(t);
@@ -337,16 +346,41 @@ PawOneCentre::PawOneCentre(const std::vector<Species>& species, const AtomList& 
           }
       }
   }
+  // The points beyond the valence data (SpeciesData::xc_end): evaluated once, with the cores alone
+  for (SpeciesData& P : data_) {
+    if (!P.paw) continue;
+    const int M = P.mesh;
+    int last = -1;  // the last point where a pair or augmentation function is nonzero
+    for (std::size_t i = 0; i < P.pfunc.size(); ++i)
+      if (P.pfunc[i] != 0.0 || P.ptfunc[i] != 0.0) last = std::max(last, static_cast<int>(i % M));
+    for (std::size_t i = 0; i < P.qfunc.size(); ++i)
+      if (P.qfunc[i] != 0.0) last = std::max(last, static_cast<int>(i % M));
+    P.xc_end = std::min(M, std::max(P.kkbeta + 1, last + 2));
+    const std::vector<double> none(static_cast<std::size_t>(nspin_) * P.l1 * M, 0.0);
+    std::vector<double> unused;
+    P.tail_ae = xc_points(P, none, P.core_ae, unused, false, P.xc_end, M);
+    P.tail_ps = xc_points(P, none, P.core_ps, unused, false, P.xc_end, M);
+  }
 }
 
-double PawOneCentre::xc_part(const SpeciesData& P, const std::vector<double>& rho, const std::vector<double>& core,
-                             std::vector<double>& vxc, bool want_v) const {
+double PawOneCentre::xc_part(const SpeciesData& P, bool ae, const std::vector<double>& rho, std::vector<double>& vxc,
+                             bool want_v) const {
+  const double e = xc_points(P, rho, ae ? P.core_ae : P.core_ps, vxc, want_v, 0, P.xc_end);
+  if (want_v)
+    for (std::size_t o = 0; o < vxc.size(); o += P.mesh)
+      std::fill(vxc.begin() + o + P.kkbeta, vxc.begin() + o + P.mesh, 0.0);
+  return e + (ae ? P.tail_ae : P.tail_ps);
+}
+
+double PawOneCentre::xc_points(const SpeciesData& P, const std::vector<double>& rho, const std::vector<double>& core,
+                               std::vector<double>& vxc, bool want_v, int kbeg, int kend) const {
   // The radial mesh in blocks of kBlock points: every array of the directions (densities, gradients, the
   // functional's derivatives, the projected h) is a block's, so that they stay in the core's cache (whole-mesh
   // arrays streamed some 190 MB per atom and part through memory for JTH Si with PBE; 29 Nov 2026). Only the
   // radial derivative of the projected h needs the whole mesh and comes at the end. Every sum is taken in the
   // order of the whole-mesh version, so the results are the same to the last bit. Without want_v the
-  // potential's projections are left out (the energy of the output becsum).
+  // potential's projections are left out (the energy of the output becsum). The densities are read on the
+  // whole mesh (the stencil reaches kend); h's projections are zero from kend on.
   constexpr int kBlock = 64;
   const int M = P.mesh, nx = P.nx, l1 = P.l1, l2 = P.l2, ns = nspin_;
   const std::size_t sM = M, sl1 = static_cast<std::size_t>(l1) * M;
@@ -367,8 +401,8 @@ double PawOneCentre::xc_part(const SpeciesData& P, const std::vector<double>& rh
   std::vector<double> eix(nx, 0.0);
   if (want_v) vxc.assign(static_cast<std::size_t>(ns) * l1 * M, 0.0);
   else vxc.clear();
-  for (int k0 = 0; k0 < M; k0 += kBlock) {
-    const int k1 = std::min(M, k0 + kBlock), nk = k1 - k0;
+  for (int k0 = kbeg; k0 < kend; k0 += kBlock) {
+    const int k1 = std::min(kend, k0 + kBlock), nk = k1 - k0;
     // the densities in the directions over [lo, hi): rad[s][ix][k - lo] = sum_LM Y_LM(ix) rho_LM(k)
     const int lo = std::max(0, k0 - 1);
     const int hi = k0 == 0 ? std::min(M, std::max(k1 + 1, 4)) : std::min(M, k1 + 1);
@@ -628,7 +662,7 @@ PawEnergy PawOneCentre::atom_terms(int a, const std::vector<double>& bec, std::v
     std::fill(rho.begin(), rho.end(), 0.0);
     part_density(P, bp.data(), ae, rho.data());
     const double eh = part_hartree(P, rho.data(), vh);
-    const double exc = xc_part(P, rho, ae ? P.core_ae : P.core_ps, vxc, d != nullptr);
+    const double exc = xc_part(P, ae, rho, vxc, d != nullptr);
     (ae ? E.hartree_ae : E.hartree_ps) += eh;
     (ae ? E.xc_ae : E.xc_ps) += exc;
     if (d) add_d1(a, P, ae, vxc.data(), vh.data(), *d);
@@ -689,8 +723,87 @@ PawEnergy PawOneCentre::evaluate_device(const std::vector<double>& bec, std::vec
     G.eh[j] = part_hartree(P, rho, G.vh[j]);
   });
   tm.reset();
-  for (Group& G : groups)
-    gpu_->run(G.sp, G.ae, static_cast<int>(G.atoms.size()), G.rho.data(), G.exc.data(), d ? G.vxc.data() : nullptr);
+  // Exchange and correlation: the first ndev[g] members of every group on the device (queued from a thread of
+  // its own), the others on the host's threads meanwhile (one core left to the device's thread). A fixed
+  // share puts share_ of every group's members on the device. The automatic one (share_ < 0) weighs a part
+  // by its points times directions, a host thread taking kHostRatio times the device's time for it: the
+  // host takes whole rounds of parts from the end of the list while that shortens the evaluation (Si64 on
+  // 35 threads: 35 of 128; two Si atoms: none). Which part goes where depends only on the data, the share
+  // and the thread count, so results repeat.
+  const int nthreads = std::max(1, omp_get_max_threads() - 1);
+  std::vector<int> ndev(groups.size());
+  for (std::size_t g = 0; g < groups.size(); ++g) {
+    const int nc = static_cast<int>(groups[g].atoms.size());
+    ndev[g] = share_ >= 0.0 ? std::min(nc, std::max(0, static_cast<int>(std::lround(share_ * nc)))) : nc;
+  }
+  if (share_ < 0.0) {
+    std::vector<double> cost;  // per part, in the list's order
+    for (const Group& G : groups)
+      cost.insert(cost.end(), G.atoms.size(), static_cast<double>(data_[G.sp].nx) * data_[G.sp].xc_end);
+    const int nparts = static_cast<int>(cost.size());
+    double total = 0.0;
+    for (const double c : cost) total += c;
+    int best_h = 0;
+    double best = total;
+    for (int h = std::min(nthreads, nparts); h > 0; h = h == nparts ? 0 : std::min(h + nthreads, nparts)) {
+      double sum = 0.0, top = 0.0;
+      for (int p = nparts - h; p < nparts; ++p) {
+        sum += cost[p];
+        top = std::max(top, cost[p]);
+      }
+      const double t = std::max(total - sum, kHostRatio * std::max(sum / nthreads, top));
+      if (t < best) {
+        best = t;
+        best_h = h;
+      }
+    }
+    for (int g = static_cast<int>(groups.size()) - 1; g >= 0 && best_h > 0; --g) {
+      const int take = std::min(ndev[g], best_h);
+      ndev[g] -= take;
+      best_h -= take;
+    }
+  }
+  std::vector<std::pair<int, int>> host_tasks;
+  for (std::size_t g = 0; g < groups.size(); ++g)
+    for (int j = ndev[g]; j < static_cast<int>(groups[g].atoms.size()); ++j) host_tasks.emplace_back(static_cast<int>(g), j);
+  std::exception_ptr dev_error;
+  auto device_part = [&] {
+    try {
+      dev.make_current();
+      for (std::size_t g = 0; g < groups.size(); ++g) {
+        Group& G = groups[g];
+        if (ndev[g] > 0) gpu_->run(G.sp, G.ae, ndev[g], G.rho.data(), G.exc.data(), d ? G.vxc.data() : nullptr);
+      }
+    } catch (...) {
+      dev_error = std::current_exception();
+    }
+  };
+  if (host_tasks.empty()) {
+    device_part();
+  } else {
+    std::thread device_thread(device_part);
+    std::exception_ptr host_error;
+    const auto t0 = std::chrono::steady_clock::now();
+    try {
+      parallel_tasks(static_cast<int>(host_tasks.size()), [&](int t) {
+        Group& G = groups[host_tasks[t].first];
+        const int j = host_tasks[t].second;
+        const SpeciesData& P = data_[G.sp];
+        const std::size_t n = static_cast<std::size_t>(nspin_) * P.l1 * P.mesh;
+        const std::vector<double> rho(G.rho.begin() + j * n, G.rho.begin() + (j + 1) * n);
+        std::vector<double> vxc;
+        G.exc[j] = xc_part(P, G.ae, rho, vxc, d != nullptr);
+        if (d) std::copy(vxc.begin(), vxc.end(), G.vxc.begin() + j * n);
+      }, nthreads);
+    } catch (...) {
+      host_error = std::current_exception();
+    }
+    const double t_host = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    device_thread.join();
+    if (host_error) std::rethrow_exception(host_error);
+    if (dev.profiler().enabled) dev.profiler().add("PAW XC (host share): points", t_host);
+  }
+  if (dev_error) std::rethrow_exception(dev_error);
   if (d) {
     tm.emplace(dev, "PAW one-centre: D1 integrals (host)");
     parallel_tasks(natoms_, [&](int a) {
@@ -719,9 +832,12 @@ PawEnergy PawOneCentre::evaluate_device(const std::vector<double>& bec, std::vec
   return E;
 }
 
-void PawOneCentre::set_device(Device* dev) {
+void PawOneCentre::set_device(Device* dev, double share) {
   gpu_.reset();
-  if (dev && active_) gpu_ = std::make_unique<PawXcDevice>(*dev, data_, nspin_, xc_, xc_lda_);
+  share_ = 1.0;
+  if (!dev || !active_) return;
+  gpu_ = std::make_unique<PawXcDevice>(*dev, data_, nspin_, xc_, xc_lda_);
+  share_ = share >= 0.0 ? std::min(share, 1.0) : (dev->fp64_ratio() > 0 && dev->fp64_ratio() <= 4 ? 1.0 : -1.0);
 }
 
 PawOneCentre::~PawOneCentre() = default;

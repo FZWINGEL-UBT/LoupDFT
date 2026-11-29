@@ -1235,6 +1235,7 @@ Speed of a larger PAW cell (29 Nov 2026, night). Si64 at Gamma, PBE, 15/60 Ha, 1
 | `8a5b555` one-centre XC on the device | 8.65 s | 0.33 s | one-centre 3.19 s (28 calls): the device's points 2.84 s |
 | `99e8d83` one one-centre evaluation per step | 7.19 s | 0.33 s | (measured on `f4ba624` with `real_gamma=0`) |
 | `f4ba624` real wavefunctions at Gamma | 4.93 s | 0.28 s | one-centre 1.94 s (16 calls): the device's points 1.64 s; dense eigensolver 0.39 s, screened D 0.38 s |
+| one-centre core tails skipped, points shared with the host | 4.39 s | 0.24 s | one-centre 1.2-1.3 s (17 calls): device 62 ms and host 40 ms a call at once; dense eigensolver 0.39 s, screened D 0.38 s |
 
 Norm-conserving Si64 in the same cell (ONCV, real wavefunctions): 0.96 s.
 - The mixed tail (`756107d`) is the norm-conserving one with S. It holds S X beside H X in double
@@ -1282,10 +1283,29 @@ Norm-conserving Si64 in the same cell (ONCV, real wavefunctions): 0.96 s.
   the step energy of `99e8d83` saved 1.46 s of the 8.65 s). Energies equal to 1e-11 Ha, forces to 3e-8
   Ha/Bohr, stress to 4e-12 Ha/Bohr^3. Forces and stress 0.28 s. The norm-conserving cell: 0.76 s. Of the
   4.93 s the one-centre terms take 1.94 s, 1.64 s of it the device's points.
-- Next: the one-centre points (on the A100 they should cost a few ms a call); the remaining double-precision
-  H X and S X of every solve; the points shared between host and device where the device's double precision
-  is weak (on Ada both are about equally fast; the split would have to be fixed per device to keep results
-  reproducible).
+- The core tails (29 Nov 2026, afternoon). QE zeroes the pair functions phi_i phi_j beyond iraug and the
+  augmentation functions end there, so from one point past iraug on (the radial stencil) both parts see
+  their spherical cores alone: the exchange-correlation energy of those points is a constant of the
+  species and part, computed once at set-up (`SpeciesData::xc_end`, `tail_ae`, `tail_ps`). D1 integrates
+  below kkbeta = iraug, so the potential is formed on [0, kkbeta) only. JTH Si and Fe: 1933 and 1953 of 2342
+  radial points evaluated (17% fewer). Energies as before to 5e-13 Ha, forces to 1e-15 Ha/Bohr (Si64).
+- Points shared between host and device (`paw_device_share`). The device evaluates the first members of
+  every group (species and part) on a thread of its own; meanwhile the host's threads, one core left to
+  the device's thread, take the rest. A fixed share puts that fraction of every group on the device. The
+  automatic one is all on the device where double precision is fast (fp64_ratio <= 4: A100, H100), else a
+  cost model: a part costs points times directions, a host thread takes 50 times the device's time for it
+  (measured on murphy), and the host takes whole rounds of parts while that shortens the call. Si64 on 35
+  threads: 35 of the 128 parts on the host; two-atom test cells: none (with a fixed 0.55, one atom of two
+  on one host thread, tests/test_paw.py took 49 s on murphy against 18 s on leto unsplit). The split
+  depends on the data, the share and the thread count only, so results repeat; host and device agree to
+  1e-12 (gated: shares 1 and 0.5 against the host).
+- Si64 on murphy, medians of three: 4.93 s (`d08354c`), 4.74 s with the tails skipped, 4.34-4.40 s with
+  the split as well (automatic, or 35, 58 or 70 parts on the host: within 1%), 5.43 s all on the host.
+  Energies to 3e-12 Ha of `d08354c`, forces to 2e-9 Ha/Bohr. Forces and stress 0.28 -> 0.24 s.
+- Next: the one-centre points are still 1.2 s; finer host tasks (a part's directions split in two: the
+  energy and the projections are sums over directions) would balance the two sides better (ideal about
+  51 ms a call against 62). Evaluating the functional in pairs of singles on Ada's single-precision units
+  is the larger lever, a project of its own. The remaining double-precision H X and S X of every solve.
 
 ### DFT+U with ultrasoft and PAW data sets (29 Nov 2026)
 

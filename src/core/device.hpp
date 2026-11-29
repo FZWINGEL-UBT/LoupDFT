@@ -55,6 +55,10 @@ class Device {
 
   // Compute capability, e.g. 120 for sm_120.
   int compute_capability() const { return cc_; }
+  // Single- over double-precision throughput (2 on an A100 or H100, 64 on Ada and Blackwell desktop parts).
+  int fp64_ratio() const { return fp64_ratio_; }
+  // Make this the calling thread's current device (for work queued from another host thread).
+  void make_current() const;
   // Wait for everything queued on the stream.
   void sync() const;
 
@@ -71,6 +75,8 @@ class Device {
   cusolverDnContext* solver_ = nullptr;
   double* reduce_buf_ = nullptr;
   int cc_ = 0;
+  int fp64_ratio_ = 0;
+  int id_ = 0;
   int emu_mode_ = 0;
   int emu_bits_ = 0;
   double emu_min_work_ = 1e300;

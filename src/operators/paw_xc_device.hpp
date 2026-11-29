@@ -29,6 +29,9 @@ class PawXcDevice {
  private:
   struct Tables {
     int mesh = 0, l1 = 0, nx = 0;
+    // points evaluated: [0, kx) (SpeciesData::xc_end), the tails' energies added; the potential on [0, kd)
+    int kx = 0, kd = 0;
+    double tail_ae = 0.0, tail_ps = 0.0;
     const double *r2 = nullptr, *ir2 = nullptr, *ir3 = nullptr, *sw = nullptr;  // [mesh]: r^2, 1/r^2, 1/r^3, Simpson
     const double *cs_ae = nullptr, *cs_ps = nullptr;                          // [mesh]: the cores / nspin
     // QE's radial gradient as g_k = sm_k f_(k-1) + s0_k f_k + sp_k f_(k+1) [mesh], at k = 0 over f_0 .. f_3 (e0)

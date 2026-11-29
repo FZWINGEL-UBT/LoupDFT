@@ -161,8 +161,9 @@ A file includes only its own layer and lower ones (`tools/check_layers.py`). The
 - For ultrasoft and PAW data sets: meta-GGAs. Energies, forces and stress are gated against Quantum
   ESPRESSO on Au (ultrasoft), Si and ferromagnetic Fe2 (PAW, JTH 1.1), with DFT+U on Au 5d and Fe 3d. They
   take the precision schedule and real wavefunctions at Gamma like norm-conserving ones. The PAW one-centre
-  exchange and correlation runs on the device; on the RTX 4000 Ada, whose double precision is slow, the
-  one-centre terms still take 1.9 s of a 4.9 s SCF for 64 Si atoms at Gamma (0.76 s norm-conserving).
+  exchange and correlation runs on the device, shared with the host's threads where the device's double
+  precision is slow. On the RTX 4000 Ada the one-centre terms still take 1.2 s of a 4.4 s SCF for 64 Si
+  atoms at Gamma (0.76 s norm-conserving).
 - Orthogonalised Hubbard projectors (the atomic wavefunctions are used as they stand).
 - The randomised orthogonalisation ladder, CUDA Graphs, a device Ewald sum (the host sum is computed once
   per geometry); pruned transforms for the density and the stress, which still use library transforms.

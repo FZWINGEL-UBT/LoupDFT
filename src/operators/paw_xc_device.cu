@@ -26,6 +26,11 @@ PawXcDevice::PawXcDevice(Device& dev, const std::vector<PawOneCentre::SpeciesDat
     T.mesh = P.mesh;
     T.l1 = l1;
     T.nx = nx;
+    T.kx = P.xc_end;
+    T.kd = P.kkbeta;
+    T.tail_ae = P.tail_ae;
+    T.tail_ps = P.tail_ps;
+    LDFT_REQUIRE(T.kd < T.kx || T.kx == P.mesh, "PawXcDevice: the evaluated points must cover the D1 window");
     const int M = P.mesh;
     LDFT_REQUIRE(M >= 4, "PawXcDevice: radial mesh too short");
     std::vector<double> ir2(M), ir3(M), cs_ae(M), cs_ps(M), sm(M, 0.0), s0(M, 0.0), sp(M, 0.0);
@@ -111,7 +116,7 @@ void PawXcDevice::run(int sp, bool ae, int nc, const double* rho, double* exc, d
   LDFT_REQUIRE(sp >= 0 && sp < static_cast<int>(t_.size()) && t_[sp].mesh > 0, "PawXcDevice: no PAW data");
   if (nc <= 0) return;
   const Tables& T = t_[sp];
-  const int M = T.mesh, l1 = T.l1, nx = T.nx, ns = ns_, xc = xc_, xl = xc_lda_;
+  const int M = T.mesh, K = T.kx, KD = T.kd, l1 = T.l1, nx = T.nx, ns = ns_, xc = xc_, xl = xc_lda_;
   const bool gga = gga_, want = vxc != nullptr;
   Device& dev = *dev_;
   Arena& ar = dev.arena();
@@ -153,10 +158,10 @@ void PawXcDevice::run(int sp, bool ae, int nc, const double* rho, double* exc, d
     tm.emplace(dev, "PAW XC (device): points");
     const double* rh = d_rho;
     double *ew = d_ew, *v1 = d_v1, *hv = d_hv;
-    // the functional at every point of every part (PawOneCentre::xc_part)
-    parallel_for(dev, static_cast<i64>(m) * nx * M, [=] __device__(i64 i) {
-      const int k = static_cast<int>(i % M);
-      const i64 q = i / M;
+    // the functional at every point below K of every part (PawOneCentre::xc_part), arrays strided by M
+    parallel_for(dev, static_cast<i64>(m) * nx * K, [=] __device__(i64 j) {
+      const int k = static_cast<int>(j % K);
+      const i64 q = j / K, i = q * M + k;
       const int ix = static_cast<int>(q % nx), c = static_cast<int>(q / nx);
       const double* yx = y + static_cast<i64>(ix) * l1;
       double n[2], g[6], v[2], h[6];
@@ -199,12 +204,12 @@ void PawXcDevice::run(int sp, bool ae, int nc, const double* rho, double* exc, d
       }
     });
     // E_xc = sum_ix w(ix) sum_k (Simpson) e r^2
-    reduce_rows(dev, static_cast<i64>(m) * nx, M, [=] __device__(i64 row, i64 k) { return ew[row * M + k]; }, d_eix);
+    reduce_rows(dev, static_cast<i64>(m) * nx, K, [=] __device__(i64 row, i64 k) { return ew[row * M + k]; }, d_eix);
     dev.download(eix.data(), d_eix, static_cast<std::size_t>(m) * nx * sizeof(double));
     for (int j = 0; j < m; ++j) {
       double e = 0.0;
       for (int ix = 0; ix < nx; ++ix) e += T.ww[ix] * eix[static_cast<std::size_t>(j) * nx + ix];
-      exc[c0 + j] = e;
+      exc[c0 + j] = e + (ae ? T.tail_ae : T.tail_ps);
     }
     if (!want) continue;
     tm.reset();
@@ -217,11 +222,16 @@ void PawXcDevice::run(int sp, bool ae, int nc, const double* rho, double* exc, d
       const i64 q = i / M;
       const int L = static_cast<int>(q % l1);
       const i64 cs = q / l1;
+      if (k >= K) {  // not evaluated (and outside the D1 window)
+        out[i] = 0.0;
+        if (gga) h0[i] = dv[i] = 0.0;
+        return;
+      }
       const double* wl = w + static_cast<i64>(L) * nx;
       const double* vv = v1 + cs * nx * M + k;
       double a0 = 0.0;
       for (int ix = 0; ix < nx; ++ix) a0 += wl[ix] * vv[static_cast<i64>(ix) * M];
-      out[i] = a0;
+      out[i] = gga || k < KD ? a0 : 0.0;
       if (!gga) return;
       const double* hb = hv + cs * 3 * nx * M + k;
       const double *bpl = bp + static_cast<i64>(L) * nx, *btl = bt + static_cast<i64>(L) * nx;
@@ -236,6 +246,10 @@ void PawXcDevice::run(int sp, bool ae, int nc, const double* rho, double* exc, d
     if (gga) {
       parallel_for(dev, static_cast<i64>(m) * ns * l1 * M, [=] __device__(i64 i) {
         const int k = static_cast<int>(i % M);
+        if (k >= KD) {  // the potential on the D1 window only (h0 is zero from K on)
+          out[i] = 0.0;
+          return;
+        }
         const double* f = h0 + (i - k);
         double gk;
         if (k == M - 1) gk = 0.0;

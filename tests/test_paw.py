@@ -72,18 +72,24 @@ def test_one_centre_exchange_correlation_on_the_device_equals_the_host(element, 
     more = {"nspin": 2, "start_mag:0": 0.3} if nspin == 2 else {}
     st = dict(cell=util.fcc_primitive(10.26 if element == "Si_paw" else 6.8), species=[util.upf(element)],
               atom_species=[0, 0], frac=np.array([[0.0, 0.0, 0.0], [0.27, 0.256, 0.246]]))
+    # (all points on the device, and one atom each on the device and the host at the same time)
     out = []
-    for device in (0, 1):
+    for device, share in ((0, -1.0), (1, 1.0), (1, 0.5)):
         with System(kpts=k, weights=w, symmetry=False, ecut=15.0, ecut_rho=60.0, xc="pbe_qe",
-                    nbands=8 if element == "Si_paw" else 24, paw_device=device, **more, **st) as s:
+                    nbands=8 if element == "Si_paw" else 24, paw_device=device, paw_device_share=share, **more,
+                    **st) as s:
+            assert s.get_d("paw_device_share") == (share if device else 0.0)
             nm, nat, ns = (int(x) for x in s.op("paw_info", np.zeros(0), np.float64, (3,)))
             b0 = s.op("paw_starting_becsum", np.array([0.3 if nspin == 2 else 0.0]), np.float64, (ns, nat, nm, nm))
             rng = np.random.default_rng(7)
             a_ = rng.normal(scale=0.03, size=b0.shape)
             out.append(onecentre(s, b0 + a_ @ a_.swapaxes(-1, -2)))
-    (eh, dh), (ed, dd) = out
-    assert np.abs(ed - eh).max() < 1e-12, ed - eh
-    assert np.abs(dd - dh).max() < 1e-12 * np.abs(dh).max()
+    eh, dh = out[0]
+    for ed, dd in out[1:]:
+        assert np.abs(ed - eh).max() < 1e-12, ed - eh
+        assert np.abs(dd - dh).max() < 1e-12 * np.abs(dh).max()
+    # the split halves differ from all-device in the host atom's sums only
+    assert np.abs(out[2][0] - out[1][0]).max() < 1e-12
 
 
 def test_symmetrised_becsum_has_the_site_symmetry():
