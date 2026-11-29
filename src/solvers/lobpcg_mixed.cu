@@ -27,6 +27,9 @@ constexpr double kSingleGramStep = 1e-3;
 // tail_ortho: the block is orthonormalised by a single-precision correction while the sum of squares of
 // R^-1 - 1 over all channels is at most this (entries of at most 1e-3; errors of 6e-11 at most)
 constexpr double kNearUnit = 1e-6;
+// ... and within this of the unit matrix one Cholesky-QR pass in double precision is enough (an extrapolated
+// block: its condition number is then below 1.3, the orthonormality after the pass of the order 1e-16)
+constexpr double kOnePass = 1e-2;
 
 // a -= b for small matrices (b in single precision)
 void subtract_single(Device& dev, i64 n, c64* a, const c32* b) {
@@ -297,7 +300,17 @@ bool LobpcgMixed::orthonormalize_near(bool real) {
   wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, x_, npw, sx, ov ? sx_ : x_, npw, sx, zero, gram, nb, sg, nks);
   if (cholesky_inverse(dev_, gram, nb, nks, real, inverse) != 0) return false;
   const double dev2 = minus_unit(dev_, nb, nks, inverse, correction);
-  if (!(dev2 <= kNearUnit)) return false;
+  if (!(dev2 <= kOnePass)) return false;
+  if (dev2 > kNearUnit) {
+    // X' = X R^-1 (and S X' = S X R^-1) in double precision
+    wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, inverse, nb, sg, zero, t1_, npw, sx, nks);
+    std::swap(x_, t1_);
+    if (ov) {
+      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sx_, npw, sx, inverse, nb, sg, zero, t2_, npw, sx, nks);
+      std::swap(sx_, t2_);
+    }
+    return true;
+  }
   convert_complex(dev_, x_, xs_, n);
   wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, xs_, npw, sx, correction, nb, sg, zero_s, w_, npw, sx, nks);
   if (ov) {

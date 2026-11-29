@@ -18,6 +18,7 @@ IonicFields::IonicFields(Device& dev, RhoGrid& grid, const SpeciesTables& tables
 
 const EwaldResult& IonicFields::ewald(const AtomList& atoms) const {
   if (!have_ewald_) {
+    ScopedTimer timer(dev_, "Ewald (host)");
     std::vector<double> z(atoms.natoms());
     for (int a = 0; a < atoms.natoms(); ++a) z[a] = tables_.zval(atoms.species()[a]);
     ewald_ = Ewald::compute(grid_.basis().lattice(), atoms.cart(), z);

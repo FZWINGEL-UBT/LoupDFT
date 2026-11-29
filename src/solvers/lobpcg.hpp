@@ -92,6 +92,7 @@ class Lobpcg : public EigensolverT<R> {
   const std::vector<double>& eigenvalues() const override { return eps_; }
   void randomize(unsigned seed) override;
   EigenResult solve(const EigenOptions& opt) override;
+  bool vectors_changed() override { return true; }  // (each solve starts by orthonormalising its block)
 
   // Take over vectors held in the other precision (src lives in one of the shared blocks or elsewhere).
   template <class S>

@@ -1,5 +1,7 @@
 #include "derived/shared_terms.hpp"
 
+#include <vector>
+
 #include "core/parallel_for.cuh"
 #include "numerics/blas.hpp"
 
@@ -41,6 +43,25 @@ void density_sphere_fields(Device& dev, RhoGrid& grid, const IonicFields& ions, 
   }
 }
 
+namespace {
+
+// the leading bands that carry weight (of any k-point and spin): the empty bands of an insulator have
+// none, and the products below need not run over them (Si64: 128 of 153 bands)
+int weighted_bands(Device& dev, const double* weight, i64 nks, int nband) {
+  std::vector<double> w(static_cast<std::size_t>(nks) * nband);
+  dev.download(w.data(), weight, w.size() * sizeof(double));
+  int m = 0;
+  for (i64 ks = 0; ks < nks; ++ks)
+    for (int b = nband - 1; b >= m; --b)
+      if (w[ks * nband + b] != 0.0) {
+        m = b + 1;
+        break;
+      }
+  return m;
+}
+
+}  // namespace
+
 void projector_adjoint(Device& dev, const Hamiltonian& ham, const NonlocalProjectors& nl, const c64* psi,
                        const double* weight, int nband, int nspin, const double* d_eps, c64* y) {
   const PwBasis& wb = ham.basis();
@@ -49,13 +70,14 @@ void projector_adjoint(Device& dev, const Hamiltonian& ham, const NonlocalProjec
   const i64 nvec = static_cast<i64>(nks) * nband;
   const i64 sx = static_cast<i64>(nband) * npw, sp = static_cast<i64>(nband) * nproj;
   const i64 st = static_cast<i64>(nproj) * npw;
+  const int nuse = weighted_bands(dev, weight, nks, nband);
   ArenaScope scope(dev.arena());
   Arena& ar = dev.arena();
-  c64* p = ar.alloc<c64>(nvec * nproj);
+  c64* p = ar.alloc_zero<c64>(nvec * nproj);  // (the columns of bands without weight stay zero)
   c64* dp = ar.alloc<c64>(nvec * nproj);
   c64* dpt = ar.alloc<c64>(nvec * nproj);
   for (int s = 0; s < nspin; ++s)
-    wave_gemm(dev, real, 'C', 'N', nproj, nband, npw, c64{1.0, 0.0}, nl.d_table(), npw, nl.table_stride(),
+    wave_gemm(dev, real, 'C', 'N', nproj, nuse, npw, c64{1.0, 0.0}, nl.d_table(), npw, nl.table_stride(),
               psi + s * nk * sx, npw, sx, c64{0.0, 0.0}, p + s * nk * sp, nproj, sp, nk);
   nl.apply_d(p, dp, nvec, nband);
   if (d_eps) {
@@ -74,7 +96,7 @@ void projector_adjoint(Device& dev, const Hamiltonian& ham, const NonlocalProjec
   });
   // Y[ks] (npw x nproj) = psi[ks] dpt[ks]
   for (int s = 0; s < nspin; ++s)
-    wave_gemm(dev, real, 'N', 'N', npw, nproj, nband, c64{1.0, 0.0}, psi + s * nk * sx, npw, sx, dpt + s * nk * sp,
+    wave_gemm(dev, real, 'N', 'N', npw, nproj, nuse, c64{1.0, 0.0}, psi + s * nk * sx, npw, sx, dpt + s * nk * sp,
               nband, sp, c64{0.0, 0.0}, y + s * nk * st, npw, st, nk);
 }
 

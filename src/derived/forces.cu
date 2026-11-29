@@ -59,13 +59,17 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
   out.total.assign(natoms, zero);
 
   // ---- Ewald ----
-  out.ewald = ions_.ewald(atoms_).forces;
+  {
+    ScopedTimer t(dev_, "forces: Ewald");
+    out.ewald = ions_.ewald(atoms_).forces;
+  }
 
   ArenaScope scope(dev_.arena());
   Arena& ar = dev_.arena();
 
   // ---- local and core terms: one sum over the density sphere per atom ----
   {
+    ScopedTimer t(dev_, "forces: local and core");
     c64* rho_g = share ? share->rho_g : ar.alloc<c64>(ng);
     c64* vxc_g = share ? share->vxc_g : ar.alloc<c64>(ng);  // (only needed with a core charge)
     if (!share || !share->have_fields) {
@@ -79,24 +83,42 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
     const i32* spec = atoms_.d_species();
     const SpeciesView* sv = tables_.d_species();
     double* d_f = ar.alloc<double>(static_cast<i64>(natoms) * 6);
-    reduce_rows_tiled_k<6>(dev_, natoms, ng, [=] __device__(i64 a, i64 g, double* acc) {
+    // The species' form factors times the fields, once per G instead of once per atom and G (Si64: 5.5 ms
+    // of the forces' 20.5): fv[s][g] = V_s(G) rho(G), fc[s][g] = rho_core,s(G) v_xc(G), complex.
+    const int nsp = tables_.nspecies();
+    c64* fv = ar.alloc<c64>(static_cast<i64>(nsp) * ng);
+    c64* fc = core ? ar.alloc<c64>(static_cast<i64>(nsp) * ng) : nullptr;
+    parallel_for(dev_, static_cast<i64>(nsp) * ng, [=] __device__(i64 i) {
+      const int s = static_cast<int>(i / ng);
+      const i64 g = i % ng;
       const double g2 = g2v[g];
-      if (g2 < 1e-14) return;
+      const SpeciesView& sp = sv[s];
+      if (g2 < 1e-14) {
+        fv[i] = c64{0.0, 0.0};
+        if (fc) fc[i] = c64{0.0, 0.0};
+        return;
+      }
       const double q = sqrt(g2);
+      const double vl = 4.0 * 3.14159265358979323846 * (table_eval(sp.vloc_sr, q) - sp.zval * exp(-0.25 * g2) / g2);
+      fv[i] = c64{vl * rho_g[g].re, vl * rho_g[g].im};
+      if (fc) {
+        const double vc = sp.nlcc ? 4.0 * 3.14159265358979323846 * table_eval(sp.rho_core, q) : 0.0;
+        fc[i] = c64{vc * vxc_g[g].re, vc * vxc_g[g].im};
+      }
+    });
+    reduce_rows_tiled_k<6>(dev_, natoms, ng, [=] __device__(i64 a, i64 g, double* acc) {
       const double gx = gv[3 * g], gy = gv[3 * g + 1], gz = gv[3 * g + 2];
       const double ph = -(gx * cart[3 * a] + gy * cart[3 * a + 1] + gz * cart[3 * a + 2]);
       double sn, cs;
       sincos(ph, &sn, &cs);
-      const SpeciesView& sp = sv[spec[a]];
+      const i64 sg = static_cast<i64>(spec[a]) * ng + g;
       // Im[conj(f) exp(i ph)] = f.re * sn - f.im * cs
-      const double vl = 4.0 * 3.14159265358979323846 * (table_eval(sp.vloc_sr, q) - sp.zval * exp(-0.25 * g2) / g2);
-      const double il = vl * (rho_g[g].re * sn - rho_g[g].im * cs);
+      const double il = fv[sg].re * sn - fv[sg].im * cs;
       acc[0] -= il * gx;
       acc[1] -= il * gy;
       acc[2] -= il * gz;
-      if (core && sp.nlcc) {
-        const double vc = 4.0 * 3.14159265358979323846 * table_eval(sp.rho_core, q);
-        const double ic = vc * (vxc_g[g].re * sn - vxc_g[g].im * cs);
+      if (fc) {
+        const double ic = fc[sg].re * sn - fc[sg].im * cs;
         acc[3] -= ic * gx;
         acc[4] -= ic * gy;
         acc[5] -= ic * gz;
@@ -137,6 +159,7 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
     if (dress)
       yb = shared ? share->y_hub_beta : ar.alloc<c64>(static_cast<i64>(nks) * dress->nproj() * npw);
     if (!shared || !share->have_y[iset]) {
+      ScopedTimer t(dev_, "forces: projector adjoints");
       if (ortho) {
         ArenaScope yt_scope(dev_.arena());
         c64* yt = ar.alloc<c64>(static_cast<i64>(nks) * st);
@@ -149,6 +172,7 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
       }
       if (shared) share->have_y[iset] = true;
     }
+    ScopedTimer t(dev_, "forces: projector sums");
     add_set_forces(dev_, wb, nks, yset, ortho ? yset.d_table() : nl.d_plain_table(), y, *targets[iset]);
     if (dress) add_set_forces(dev_, wb, nks, *dress, dress->d_table(), yb, *targets[iset]);
   }

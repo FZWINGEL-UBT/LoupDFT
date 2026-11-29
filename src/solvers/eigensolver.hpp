@@ -58,6 +58,9 @@ class EigensolverT {
   // The Hamiltonian changed in more than its local fields (the atoms moved: other projectors): a solver
   // that carries H psi from one solve to the next must recompute it.
   virtual void hamiltonian_changed() {}
+  // psi() was written from outside (an extrapolation of the wavefunctions): true when the solver makes the
+  // vectors orthonormal itself before its next solve, false when the caller has to.
+  virtual bool vectors_changed() { return false; }
 };
 
 using Eigensolver = EigensolverT<double>;

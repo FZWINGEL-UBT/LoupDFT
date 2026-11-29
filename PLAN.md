@@ -274,7 +274,9 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   tests. The blueprint's XL-BOMD: the density propagated along trajectories (`restart_xl`), step budgets
   (`restart_xl_steps`) in single precision without a smearing, extrapolated wavefunctions with them, a
   reset for starts gone astray (section 9: NVE Si64 2.6 times and Li54 1.9 times faster a step, drift
-  within 0.1 meV/atom/ps). 535 tests.
+  within 0.1 meV/atom/ps). 535 tests. Forces over the bands with weight and with the local form
+  factors once per G (Si64 20.5 -> 13.7 ms), the extrapolated wavefunctions orthonormalised once by the
+  solver (XL frames Si64 0.206 -> 0.192 s).
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -1373,6 +1375,33 @@ cuSOLVER's dense solves (11 a frame at 2.6 ms). A microbenchmark of one matrix (
 320, 2.7 ms at 400). Jacobi (`syevj`) is faster only on nearly diagonal matrices (1.86 against 2.05 ms at
 320), and twice as slow on dense ones. The forces' 20.5 ms are 14.4 ms of projector adjoints (two FP64
 products over the occupied and empty bands), 5.5 ms of the local term and 0.5 ms of the sums.
+
+### Forces and the extrapolated start of MD frames (29 Nov 2026, night)
+
+With three SCF steps a geometry the fixed costs of a frame weigh more. Profile of 30 Si64 frames after a
+warm-up (leeloo, RTX 4000 Ada) and the two changes made:
+- Forces 20.5 ms: the projector adjoints 14.4, the local term 5.5, the projector sums 0.5. The adjoints'
+  two FP64 products now run over the bands that carry weight only (Si64 128 of 153; the empty bands of
+  an insulator have none). The local term took the radial table and the Gaussian of every species form
+  factor once per atom and G; they are now made once per G and species. Forces 13.7 ms: adjoints 11.6,
+  local term 1.6.
+- The wavefunction extrapolation took 17.2 ms a frame, 13.2 of it a double-precision orthonormalisation
+  (two Cholesky-QR passes) of a block the next solver orthonormalises anyway. The extrapolation now leaves
+  that to the solver (`Eigensolver::vectors_changed`). The single-precision solver does it in its own
+  precision, and the double-precision one with one Cholesky-QR pass when the block is within 0.1 of the
+  unit (sum of squares of R^-1 - 1 below 1e-2; condition number below 1.3).
+
+The move takes 7.5 ms (projectors 2.8, density history 1.6, ionic fields 1.6, start density 1.5), the
+Ewald sum on the host 1.1 ms. Default XL frames (`restart_xl=5, restart_xl_steps=3`), leeloo, before and
+after the second change, both with the first:
+
+| | s/step before | after |
+| --- | --- | --- |
+| Si64, 2 fs (single precision before the last step) | 0.206 | 0.192 |
+| Li54, 1 fs (double precision) | 0.350 | 0.342 |
+
+The drift and fluctuation are unchanged (Li54 bit for bit). Against the default restart (0.574 and
+0.682 s before the force change) that is 3.0 and 2.0 times.
 
 ## 10. Next stage (written 28 Nov 2026, evening)
 

@@ -59,7 +59,7 @@ This is research code under construction. Read "What is not built" before relyin
   density along a trajectory instead of extrapolating it, and `restart_xl_steps=3` then accepts each
   geometry after three SCF steps. The steps before the last run in single precision without a smearing,
   and the wavefunctions are extrapolated as well. A start that went astray converges and restarts the
-  history. NVE on an RTX 4000 Ada: Si64 0.22 s per 2 fs step against 0.57 s, metallic Li54 0.36 s against
+  history. NVE on an RTX 4000 Ada: Si64 0.19 s per 2 fs step against 0.57 s, metallic Li54 0.34 s against
   0.68 s, both with an energy drift within 0.1 meV/atom/ps.
 - Optional starting guesses for a cold start (`start_guess`: low plane waves, atomic orbitals, or both
   with a Ritz step); off by default, because which helps depends on the material.

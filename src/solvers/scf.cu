@@ -233,7 +233,10 @@ void ScfDriver::extrapolate_waves(double a, double b, int nuse) {
       x[i].im += a * (x[i].im - static_cast<double>(w1[i].im));
     });
   }
-  orthonormalize(dev_, x, nks, nb, npw, real);
+  // (the solver that takes them next makes them orthonormal, in its own precision: a run that starts in
+  // single precision does not pay for a double-precision orthonormalisation here, 13 of the extrapolation's
+  // 17 ms on Si64)
+  if (!davidson_.vectors_changed()) orthonormalize(dev_, x, nks, nb, npw, real);
   dev_.sync();
 }
 
