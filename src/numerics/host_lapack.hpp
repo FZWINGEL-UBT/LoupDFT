@@ -34,5 +34,10 @@ int potrf(int n, std::complex<double>* a);
 // step that failed.
 int potrf_inverse(int n, double* a, double* inv);
 int potrf_inverse(int n, std::complex<double>* a, std::complex<double>* inv);
+// Householder QR of the m x n matrix a (m >= n, leading dimension lda): R into the upper triangle (below it
+// LAPACK's reflectors, or zeros). LAPACK's geqrf when the library has it, else a plain loop on this thread
+// (used for the small randomised sketches of the orthonormalisation ladder, not limited by use()).
+int geqrf(int m, int n, double* a, int lda);
+int geqrf(int m, int n, std::complex<double>* a, int lda);
 
 }  // namespace ldft::host_lapack

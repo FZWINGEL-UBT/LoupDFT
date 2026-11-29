@@ -148,6 +148,11 @@ int ldft_test_fft3d(int n1, int n2, int n3, int batch, int direction, int single
 /* Sum of f(i) = x[i] * y[i] over n doubles through the device reduction (checks parallel_for / reduce_sum). */
 int ldft_test_reduce_dot(int64_t n, const double* x, const double* y, double* result);
 
+/* The orthonormalisation ladder on sets x[nks][nb][npw] (complex128): orthonormalised columns into out, the
+ * tier used into tier. real: the columns are real functions on the half sphere (real inner product of the
+ * coefficients); single: the ladder in single precision (inputs rounded). */
+int ldft_test_orthonormalize(int npw, int nb, int nks, int real, int single, const void* x, void* out, int* tier);
+
 /* Device evaluation of the special functions: xyz[n][3] -> solid harmonics ylm[n][16] and their
  * gradients dylm[n][16][3]; x[n] -> spherical Bessel functions jl[n][4] (l = 0..3). */
 int ldft_test_special(int64_t n, const double* xyz, const double* x, double* ylm, double* dylm, double* jl);

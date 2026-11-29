@@ -54,7 +54,7 @@ A file includes only its own layer and lower ones. One class per file.
 | Gate | Module | Oracle and bound | State |
 | --- | --- | --- | --- |
 | G0 | dense FFT, reductions | NumPy, 1e-13 relative | passed (tests/test_g0_core.py) |
-| G0 | pruned FFT, emulated GEMM, orthogonalisation ladder | dense cuFFT, native FP64 cuBLAS / cuSOLVER | pruned FFT open; emulated GEMM switched and timed (section 9), no separate gate; ladder: two tiers for the search blocks (Cholesky QR twice, else eigen-decomposition of the Gram matrix with deflation), exercised by every SCF test, no randomised sketch |
+| G0 | pruned FFT, emulated GEMM, orthogonalisation ladder | dense cuFFT, native FP64 cuBLAS / cuSOLVER | pruned FFT open; emulated GEMM switched and timed (section 9), no separate gate; ladder passed (tests/test_g0_ladder.py, 30 Nov): sets with log-spaced singular values up to kappa 1e14, complex and real, come out orthonormal to 1e-12 with their span kept; nearly dependent sets (kappa 1e18, a duplicate column) keep their padded rows zero; single precision passes up to kappa 1e5; repeats are bitwise identical |
 | G1 | Ewald energy, forces, stress | Madelung constants and an independent NumPy sum 1e-12, invariance to the splitting parameter, finite differences | passed (tests/test_g1_ewald.py) |
 | G2 | Hartree, local pseudopotential, ionic fields | NumPy reference on frozen densities: fields 1e-11, energies 1e-11, potential 1e-9 | passed (tests/test_g2_fields.py) |
 | G3 | LDA (PZ, PW92) and PBE kernels | hand-written NumPy formulas and Libxc 7 (through PySCF), 200k samples per functional: energy 1e-11 relative, derivatives 1e-11 energy-weighted; grid potential is the functional derivative (finite differences) | passed (tests/test_g3_xc_points.py, tests/test_g3_libxc.py) |
@@ -96,9 +96,20 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   spglib in the tests) instead of calling spglib's C library, which would have been a download. Only
   operations that map the FFT grid onto itself are used by default.
 - **Ewald on the host.** Once per geometry, OpenMP; a device version is a performance item.
-- **Orthogonalisation ladder.** The blueprint's randomised MRCQR is not built. The search blocks of the
-  LOBPCG solvers go through Cholesky QR twice and, when the Gram matrix does not factorise with a safe
-  diagonal, through its eigen-decomposition in double precision with removal of dependent directions.
+- **Orthogonalisation ladder.** The blueprint has four tiers. Three are built
+  (`src/solvers/subspace.cu`, since 30 Nov):
+  - Cholesky QR twice, while the first factor's diagonal ratio stays below 1e6 (1e2 in single precision).
+  - MRCQR, then one Cholesky-QR pass, checked against the orthonormality error:
+    - the sketch is a subsampled randomised trigonometric transform of 3 nb rows (`src/numerics/sketch.cu`, on cuFFT);
+    - it runs in double precision, where the blueprint has FP32 or BF16;
+    - the sketch's QR runs on the host, because cuSOLVER's geqrf in CUDA 13 asks for 768 MiB of workspace at any size (section 9).
+  - A shifted Cholesky QR.
+
+  There is no Householder tier: MRCQR passed every set of the gate, exactly dependent columns included.
+  The search blocks of the LOBPCG solvers keep their own ladder:
+  - Cholesky QR twice;
+  - when the Gram matrix does not factorise with a safe diagonal, its eigen-decomposition in double
+    precision, with dependent directions removed.
 - **Mixing.** The blueprint's LDOS + dielectric stack is built (GMRES solve of (1 - chi0 v_c) y = R with
   the homogeneous medium as inner preconditioner): the LDOS term switched on automatically for metals in
   cells with reciprocal vectors below 0.6 / Bohr, the dielectric term (Resta's model, localised by the
@@ -126,6 +137,10 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   single precision, whose density error is within 1.5 times that precision's residual floor) is solved
   again at the same potential in double precision instead of being mixed (`eig_noise_ratio`; at most three
   in a row). See section 9 for what it buys and what it costs.
+- **LOBPCG as the primary eigensolver.** The blueprint ranks block Davidson first and excludes LOBPCG from
+  the primary path. Both are built (and CheFSI); measured, the three-block LOBPCG needs half of Davidson's
+  H applications at a fixed potential (24 against 46 per band) and fewer SCF steps (section 8, "LOBPCG"),
+  and its single-precision and mixed forms carry the precision schedule. Davidson stays an option.
 - **Search directions from the Hamiltonian's diagonal.** Not in the blueprint (which names the kinetic
   preconditioner): the LOBPCG residuals are preconditioned with 1 / [eta + (d + hypot(d, eta)) / 2],
   d = T (1 + <v_tau>) + <veff> - eps_band, eta = 0.3 Ha, once the occupations are known and none is
@@ -277,6 +292,15 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   within 0.1 meV/atom/ps). 535 tests. Forces over the bands with weight and with the local form
   factors once per G (Si64 20.5 -> 13.7 ms), the extrapolated wavefunctions orthonormalised once by the
   solver (XL frames Si64 0.206 -> 0.192 s).
+- 30 Nov 2026: the build set against the blueprint, item by item (section 11). Work this day:
+  - the MRCQR tier of the orthogonalisation ladder: a trigonometric sketch on cuFFT, the sketch's QR on
+    the host, a shifted Cholesky QR as the last tier, and the G0 ladder gate (`tests/test_g0_ladder.py`);
+  - the checks for silent failures 5, 6 and 10: smearing forces at 0.05 Ha, the egg-box and
+    translations, bitwise repeats (`tests/test_silent_failures.py`);
+  - `tools/sanitize.sh`, with the arena's checked mode for compute-sanitizer;
+  - Ewald's sums made deterministic.
+
+  Section 9 has the numbers. 572 tests (leto).
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -1551,6 +1575,72 @@ Full suite on `d7b78e7`: 544 passed (leto). Still the largest items of a Si64 fr
 Rayleigh-Ritz problems in single precision (17 ms), the last step's one of order nb + na in double
 (7 ms), the search blocks' Gram matrices and Cholesky factors on the host (about 15 ms in all).
 
+### The orthogonalisation ladder and the silent-failure checks (30 Nov 2026)
+
+The blueprint's MRCQR tier and the checks for its silent failures 5, 6, 8 and 10 (section 11):
+
+- **Cholesky QR twice fails loudly on these sets.** The gate's sets have log-spaced singular values.
+  LAPACK's CholQR2 (NumPy) keeps their orthogonality at 3e-15 up to kappa 1e8. Its first factorisation
+  breaks down at about 3e8. The blueprint's silent mode, where the factorisation succeeds but
+  orthogonality is lost, did not appear on these sets. Tier 0 hands over at an estimated kappa of 1e6,
+  well inside that window. The estimate is the first factor's diagonal ratio, which bounds kappa from
+  below.
+- **cuSOLVER's geqrf in CUDA 13 asks for 50M elements of workspace whatever the size.** That is
+  805306368 bytes complex and 402653312 real, on both the legacy and the 64-bit interfaces; the 3 nb x nb
+  sketches would have needed kilobytes. The sketch's QR therefore runs on the host (LAPACK, or a portable
+  Householder fallback): one download of nks 3nb x nb matrices and one upload of the R factors. It runs
+  only for sets that tier 0 hands over.
+- **Zero rows stay zero.** The triangular solve and the Cholesky pass combine columns row by row, so
+  padded plane-wave slots stay zero at any kappa. A set with an exactly duplicated column therefore comes
+  out orthonormal on the sphere, its extra direction drawn from the set's rounding. MRCQR rejects a set
+  only when the R factor's diagonal ratio is not finite; the orthonormality check after the pass decides
+  the rest.
+- **Ewald's sums were not deterministic.** With OpenMP's dynamic schedule and a critical section, the
+  order in which threads added their partial sums changed from run to run, and the forces differed by
+  1e-17 between identical runs (`tools/sanitize.sh --repeat`). Static round-robin and partials added in
+  thread order now make five runs bitwise identical in energy, forces and stress.
+- **compute-sanitizer** (leeloo and murphy, toolchain 13, the arena in checked mode with one cudaMalloc
+  per buffer). The 8 cases cover:
+  - k-points, the XL path and its restarts;
+  - symmetry;
+  - SiO at the Gamma point (real wavefunctions);
+  - spin-polarised Fe with smearing;
+  - r2SCAN;
+  - DFT+U;
+  - PAW;
+  - ultrasoft Au.
+
+  Results by tool:
+  - initcheck: no errors;
+  - synccheck: no errors;
+  - memcheck: 168 reports, every one a CUDA API error from cuBLASLt's own kernel lookups inside
+    `cublasLtDDDMatmulAlgoGetHeuristic` (`$__internal_*_$__cuda_sm20_div_u64 cannot be found in library`),
+    none in the engine's kernels;
+  - racecheck: pending.
+
+  The energies under the sanitizers equal those of plain runs to all 12 printed digits.
+- **Egg-box and translations** (`tests/test_silent_failures.py`, Si with k-points, triclinic SiO at Gamma,
+  LiF with core correction, tight tolerances):
+  - a shift by whole grid steps changes E by 1e-14 Ha;
+  - a shift of (0.13, 0.27, 0.41) grid steps changes it by up to 4.3e-6 Ha/atom.
+- **Smearing at 0.05 Ha.** Displaced fcc Al (4 atoms), Marzari-Vanderbilt, Methfessel-Paxton, Gaussian
+  and Fermi-Dirac smearing:
+  - the electron count holds to 1e-9;
+  - the free energy's central difference (h = 2e-3 Bohr) matches the forces to 4e-9 to 9e-9 Ha/Bohr.
+- **The ladder costs nothing measurable on ordinary sets.** The A/B ran on leeloo against `d7b78e7` (the
+  same code without the ladder's condition estimate): two rounds, four starts each, the first start
+  dropped. Energies are identical in every digit; the medians (s) are:
+
+  | system | before | now |
+  | --- | --- | --- |
+  | si8 | 0.0725 / 0.0722 | 0.0724 / 0.0724 |
+  | water | 0.1385 / 0.1382 | 0.1386 / 0.1385 |
+  | gan | 0.0987 / 0.0987 | 0.0988 / 0.0988 |
+  | si64 | 0.8495 / 0.8502 | 0.8500 / 0.8509 |
+
+  The estimate (one small kernel and a download) costs 50 µs a call: Si64's 6 single-precision calls take
+  9.09 ms against 8.79 ms. Si64's SCF never reached tier 1: its profile has no MRCQR timer.
+
 ## 10. Next stage (written 28 Nov 2026, evening)
 
 ### Ultrasoft, then PAW
@@ -1958,3 +2048,110 @@ that exist:
 - A final residual from a Hamiltonian rebuilt at the output density and tau.
 - Core-corrected pseudopotentials with r2SCAN: a convention to qualify (section 5).
 - r2SCAN with vacuum below a density error of 1e-8 (section 8).
+
+## 11. The build against the blueprint (state of 30 Nov 2026)
+
+Each item of `Architecture.md.txt`, in its order, is marked as one of four states:
+- built;
+- built another way (the reason is in section 5);
+- partly built;
+- not built (with what stands in the way).
+
+Sections 4, 9 and 10 hold the evidence.
+
+### Track 1: pseudopotentials and the oracles
+
+| Blueprint item | State |
+| --- | --- |
+| Norm-conserving UPF v2 first, gated against QE | built; G5/G6 against QE 7.5 and 7.6 (15 SCF cases, forces, stress) |
+| PAW (JTH, generalised H psi = eps S psi, augmentation on a dense grid, one-centre D_ij, Torrent forces and stress) | built from UPF files; gated against QE 7.6 (Si2, spin-polarised Fe2, with DFT+U) |
+| PAW-XML (GPAW format) reader | not built: the JTH table is read as UPF (the same data sets); the XML files are in `~/loupdft_tables`. An XML reader would have to map GPAW's conventions (the zero potential vbar, the compensation charges' shape functions) onto the UPF quantities the engine uses, and no GPAW is installed to check it against |
+| GPAW as the PAW oracle, DFTK.jl as the CI oracle | built another way: QE 7.6 for PAW, NumPy references for the operators (DFTK.jl and Julia not approved; GPAW not installed) |
+| Ultrasoft data sets | built (not in the blueprint), gated against QE |
+
+### Track 2: the VRAM-resident engine
+
+| Blueprint item | State |
+| --- | --- |
+| Static VRAM arena, no allocation per step | built (`src/core/arena.*`; a checked mode for compute-sanitizer since 29 Nov) |
+| Unified padded [N_kspin, N_band_pad, N_pw_pad] layout | built (the L2 plane-wave layout) |
+| Multi-structure batching | partly: several systems at once from host threads (`loupdft.concurrent`), not packed into one launch |
+| CUDA Graphs | not built: between launches the host still reads eigenvalues and solves small factorisations |
+| Pruned FFTs with the V_loc psi product fused | built with cuFFT and generated register kernels for the x transforms (cuFFTDx not approved) |
+| Fused PBE and r2SCAN XC kernels in FP64 | built (generated), gated against Libxc 7 |
+| Reciprocal / real-space projector dispatch | partly: reciprocal-space projectors only |
+
+### Track 3: precision
+
+| Blueprint item | State |
+| --- | --- |
+| Emulated FP64 products (Ozaki-II) | built as cuBLAS's fixed-point emulation, chosen per product from a measured crossover (`gemm_emulation = 3`) |
+| G-shell blocking of the emulated products | not built |
+| BF16x9 on datacenter Blackwell only | not built (no such card available) |
+| Precision schedule: FP32 early, FP64 polish; density, XC and mixing in FP64 | built: single-precision LOBPCG, a mixed tail (FP64 X, FP32 search blocks), FP64 fields; single-precision XL-BOMD budget steps |
+| Promotion state machine | built as the SCF's precision switch, with steps repeated on eigenvector noise (`eig_noise_ratio`) |
+
+### Track 4: solvers
+
+| Blueprint item | State |
+| --- | --- |
+| Block Davidson | built (an option); LOBPCG is the default (section 5) |
+| CheFSI with Lanczos bounds and adaptive degree for N_b > 1000; S^-1 by Woodbury under PAW | partly: CheFSI with a fixed degree, norm-conserving only; no Lanczos bounds, adaptive degree or Woodbury inverse |
+| Grassmann (direct minimisation) fallback | not built |
+| MRCQR and the four-tier orthogonalisation ladder | built in three tiers (section 5): Cholesky QR twice, MRCQR with a trigonometric sketch in FP64 and its QR on the host, a shifted Cholesky QR; no Householder tier. Gated in tests/test_g0_ladder.py |
+| ML-initialised density (ELECTRAFI, AugNet) | not built: needs trained models (blueprint: optional, Phase 4) |
+| Subspace extrapolation for MD and relaxations | built (`restart_waves`, Loewdin-aligned; off by default, as measured) |
+| Dissipative XL-BOMD, 3 to 5 steps a frame | built (`restart_xl`, step budgets of 3; NVE drift within 1 meV/atom/ps on Si64, Li54, and SiO2 at 1160 K) |
+| LDOS + dielectric preconditioned mixing | built (a GMRES solve; LDOS for metals with long cells, Resta's model for insulators with vacuum) |
+| Metric-weighted Anderson (q1), Tikhonov, restart on an ill-conditioned history | built (history 8) |
+| Charge and magnetisation mixed apart | built (`alpha_mag`) |
+| Automatic damping on oscillating slabs | not built |
+| tau and PAW rho_ij mixed with the density's coefficients | partly: Hubbard occupations and the PAW becsum as auxiliary vectors; tau is not mixed |
+
+### Track 5: roofline
+
+Track 5 is not a build item. Section 9 records measurements in place of the model:
+- the RTX 4000 Ada and the A100 on Colab;
+- the comparisons against QE 7.6 on the same cards.
+
+The blueprint's four PAW regimes have not been run:
+- R1 and R3B need r2SCAN with PAW, which is open;
+- R2 needs an 80-atom slab with D3;
+- R3A needs 384 atoms.
+
+### Track 6: build or reuse
+
+- **Built as planned:** a clean-sheet C++20/CUDA engine with one-way layers (`tools/check_layers.py`).
+- **Off the shelf, as planned:** cuBLAS, cuSOLVER, cuFFT, and simple-dftd3 for D3(BJ) on the CPU.
+- **Built another way:**
+  - the space-group finder (own code, checked against spglib);
+  - the Python binding (ctypes; nanobind is installed);
+  - the pruned FFT (no cuFFTDx).
+- **Custom CUDA, as planned:** the XC kernels, the PAW one-centre terms and the LDOS preconditioner.
+- **The MRCQR sketch:** cuFFT with sign and row-selection kernels rather than a kernel of its own.
+
+### Track 7: derivatives and verification
+
+| Blueprint item | State |
+| --- | --- |
+| Meta-GGA stress (tau terms) | built, against finite differences on triclinic and spin-polarised cells |
+| PAW stress (six terms) | built, against QE 7.6 |
+| Dudarev DFT+U energy, potential, forces and stress, with S under PAW | built, against QE 7.6 (atomic and ortho-atomic projectors) |
+| Six-layer graph, one class per file | built |
+| Gates G0 to G6 | passed, except G0 for the pruned FFT (section 4) |
+| Stress-test suite (five tiers) | partly: Si, LiF, SiO, Li, Fe, Au, and Li and H-Si(111) slabs are covered. Not covered: GaAs, MgO, BaTiO3, Ni, AFM NiO, LiFePO4, Al slabs, Pt+CO. The ACWF suite needs its reference data (a download) |
+
+The ten silent failure modes:
+
+| # | Trap | State |
+| --- | --- | --- |
+| 1 | spin-polarised meta-GGA forces and stress against finite differences | built (spin-polarised Li); not on FeO |
+| 2 | tau stress against finite differences on a sheared cell | built |
+| 3 | PAW stress at high pressure | partly: against QE at one volume |
+| 4 | symmetry on against symmetry off | built (5 cases, plus the PAW and DFT+U ones; no AFM cell) |
+| 5 | non-monotonic smearing: the Fermi level, and -dF/dR = F at 0.05 Ha | built (tests/test_silent_failures.py): on displaced fcc Al (4 atoms) at 0.05 Ha, the electron count holds to 1e-9 and the free energy's finite difference matches the forces to 4e-9 to 9e-9 Ha/Bohr, for Marzari-Vanderbilt, Methfessel-Paxton, Gaussian and Fermi-Dirac smearing |
+| 6 | rigid translation (egg-box) | built (tests/test_silent_failures.py): a shift by whole grid steps changes E by 1e-14 Ha; a shift of (0.13, 0.27, 0.41) steps changes it by up to 4.3e-6 Ha/atom; forces and stress are bounded with it (Si, triclinic SiO, LiF with core correction) |
+| 7 | mixed precision against FP64 | built on small cells (tests/test_mixed_precision.py); not on a 100k plane-wave cell |
+| 8 | orthogonality loss in Cholesky QR | built: the G0 ladder gate with synthetic sets from kappa 1e2 to 1e18, padded rows included (tests/test_g0_ladder.py). On these sets, Cholesky QR twice by itself failed loudly (the factorisation broke down at kappa 3e8), not silently (section 9) |
+| 9 | premature convergence under heavy damping | partly: convergence needs the density error, not only the energy change |
+| 10 | stream races, uninitialised buffers, run-to-run bits | built: `tools/sanitize.sh` runs memcheck, initcheck, racecheck and synccheck over 8 cases, with the arena in checked mode. memcheck, initcheck and synccheck report nothing in the engine's kernels; racecheck is pending (section 9). Ewald's sums are now deterministic, and five runs are bitwise identical |

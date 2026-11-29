@@ -12,7 +12,7 @@ cp -n "$QE"/EPW/examples/lif_hdf5/pseudos/{Li.upf,F.upf} "$DST"/
 cp -n "$QE"/pseudo/{B-PBE.upf,N-PBE.upf,S-PBE.upf,Mo-PBE.upf,Si_r.upf,Fe.pz-n-nc.UPF,Au.pz-rrkjus_aewfc.UPF} "$DST"/
 # from the PseudoDojo table downloaded on 28 Nov 2026 (~/loupdft_tables), if it is there
 DOJO=$HOME/loupdft_tables/pseudodojo_nc_sr04_pbe_standard_upf/files
-[ -f "$DOJO/H.upf" ] && cp -n "$DOJO/H.upf" "$DST"/H.dojo-sr04-pbe-standard.upf
+for el in H Al; do [ -f "$DOJO/$el.upf" ] && cp -n "$DOJO/$el.upf" "$DST"/$el.dojo-sr04-pbe-standard.upf; done
 # ... and from the JTH 1.1 PAW table downloaded the same day
 JTH=$HOME/loupdft_tables/jth11_paw_pbe_standard_upf/files
 for el in Si Fe; do [ -f "$JTH/$el.upf" ] && cp -n "$JTH/$el.upf" "$DST"/$el.jth11-paw-pbe-standard.upf; done

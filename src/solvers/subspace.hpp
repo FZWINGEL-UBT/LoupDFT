@@ -11,9 +11,11 @@
 
 namespace ldft {
 
-// Orthonormalise the columns of every channel in place (Cholesky QR, twice). If a Gram matrix is not
-// numerically positive definite, a shifted pass is done first. Returns the tier used:
-// 0 plain CholeskyQR2, 1 shifted CholeskyQR3. Fails if the shifted pass breaks down as well.
+// Orthonormalise the columns of every channel in place, by the tier of the ladder the set's condition
+// estimate calls for. Returns the tier used: 0 Cholesky QR twice (condition estimate up to 1e6, single
+// precision 1e2), 1 MRCQR (a randomised sketch's QR factor as preconditioner, then Cholesky QR; checked to
+// 1e-12, single precision 1e-5), 2 shifted Cholesky QR three times (nearly dependent vectors). Fails if the
+// shifted pass breaks down as well.
 template <class R>
 int orthonormalize(Device& dev, Cplx<R>* x, int nks, int nband, int npw, bool real = false);
 

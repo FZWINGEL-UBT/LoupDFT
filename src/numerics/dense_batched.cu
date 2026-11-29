@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <complex>
+#include <limits>
 #include <vector>
 
 #include "core/error.hpp"
@@ -190,6 +191,68 @@ int cholesky_inverse(Device& dev, c64* a, int n, int batch, bool real_valued, c6
   LDFT_REQUIRE(status == 0, "cuSOLVER status " << status << " in the Cholesky factorisation");
   dev.sync();  // r is scratch
   return bad;
+}
+
+int geqrf_r_batched(Device& dev, void* a, int m, int n, int lda, i64 stride, int batch, bool real_valued, c64* r) {
+  if (batch == 0 || n == 0) return 0;
+  LDFT_REQUIRE(m >= n && lda >= m, "geqrf_r_batched: needs m >= n rows (" << m << " x " << n << ")");
+  // On the host (LAPACK, else a plain Householder loop): cuSOLVER's geqrf asked for a work area of 50M
+  // elements whatever the matrix (768 MiB for a 120 x 40 complex one, legacy and 64-bit interfaces alike,
+  // CUDA 13, 30 Nov 2026), and the sketches are small (3 n rows).
+  ScopedTimer timer(dev, "host QR of the sketches");
+  const std::size_t elem = real_valued ? sizeof(double) : sizeof(c64);
+  const std::size_t one = static_cast<std::size_t>(lda) * n;
+  const std::size_t nn = static_cast<std::size_t>(n) * n;
+  std::vector<c64> hr(nn * batch);
+  std::vector<double> hd(real_valued ? one : 0);
+  std::vector<std::complex<double>> hz(real_valued ? 0 : one);
+  int bad = 0;
+  for (int b = 0; b < batch; ++b) {
+    const char* src = static_cast<const char*>(a) + static_cast<std::size_t>(b) * stride * elem;
+    c64* rb = hr.data() + b * nn;
+    if (real_valued) {
+      dev.download(hd.data(), src, one * elem);
+      bad += host_lapack::geqrf(m, n, hd.data(), lda) != 0;
+      for (int j = 0; j < n; ++j)
+        for (int i = 0; i < n; ++i) rb[j * n + i] = c64{i <= j ? hd[static_cast<std::size_t>(j) * lda + i] : 0.0, 0.0};
+    } else {
+      dev.download(hz.data(), src, one * elem);
+      bad += host_lapack::geqrf(m, n, hz.data(), lda) != 0;
+      for (int j = 0; j < n; ++j)
+        for (int i = 0; i < n; ++i) {
+          const std::complex<double> v = i <= j ? hz[static_cast<std::size_t>(j) * lda + i] : 0.0;
+          rb[j * n + i] = c64{v.real(), v.imag()};
+        }
+    }
+  }
+  dev.upload(r, hr.data(), hr.size() * sizeof(c64));
+  return bad;
+}
+
+double diag_ratio(Device& dev, const c64* r, int n, int ldr, i64 stride, int batch) {
+  if (batch == 0 || n == 0) return 1.0;
+  ArenaScope scope(dev.arena());
+  double* mm = dev.arena().alloc<double>(2 * static_cast<i64>(batch));
+  parallel_for(dev, batch, [=] __device__(i64 b) {
+    double hi = 0.0, lo = 1e308;
+    for (int i = 0; i < n; ++i) {
+      const c64 v = r[b * stride + static_cast<i64>(i) * ldr + i];
+      const double a = sqrt(v.re * v.re + v.im * v.im);
+      hi = fmax(hi, a);
+      lo = fmin(lo, a);
+    }
+    mm[2 * b] = hi;
+    mm[2 * b + 1] = lo;
+  });
+  std::vector<double> h(2 * static_cast<std::size_t>(batch));
+  dev.download(h.data(), mm, h.size() * sizeof(double));
+  double worst = 1.0;
+  for (int b = 0; b < batch; ++b) {
+    const double hi = h[2 * b], lo = h[2 * b + 1];
+    if (!(lo > 0.0)) return std::numeric_limits<double>::infinity();
+    worst = std::max(worst, hi / lo);
+  }
+  return worst;
 }
 
 void trsm_right_upper_batched(Device& dev, const c64* r, int n, int ldr, i64 stride_r, c64* x, int m, int ldx,

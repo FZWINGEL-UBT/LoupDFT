@@ -3,8 +3,15 @@
 // One cudaMalloc at construction; every device buffer of the engine is carved from it.
 // Persistent buffers are allocated once at set-up. Scratch follows stack discipline:
 // take a Mark, allocate, release the Mark (ArenaScope does it on scope exit).
+//
+// Checked mode (environment LOUPDFT_ARENA_CHECK=1, for compute-sanitizer runs, tools/sanitize.sh): every
+// allocation is a cudaMalloc of its own, freed when its mark is released, so memcheck sees a read or write
+// past the end of a buffer and initcheck a read of scratch that this use did not write (in the one block a
+// scratch region holds whatever its previous user left). The offsets and the accounting are unchanged.
 #pragma once
 #include <cstddef>
+#include <utility>
+#include <vector>
 
 #include "core/error.hpp"
 #include "core/types.hpp"
@@ -49,6 +56,7 @@ class Arena {
   std::size_t capacity() const { return cap_; }
   std::size_t used() const { return top_; }
   std::size_t high_water() const { return high_; }
+  bool checked() const { return checked_; }
   // Back to mark m with the high-water mark there as well (a pooled device handed to its next user).
   void reset_to(Mark m) {
     release(m);
@@ -60,6 +68,9 @@ class Arena {
   CUstream_st* stream_ = nullptr;
   char* base_ = nullptr;
   std::size_t cap_ = 0, top_ = 0, high_ = 0;
+  bool checked_ = false;
+  std::vector<std::pair<std::size_t, void*>> own_;  // checked mode: (offset, allocation), in offset order
+  void* empty_ = nullptr;                             // checked mode: the stand-in for empty buffers
 };
 
 class ArenaScope {

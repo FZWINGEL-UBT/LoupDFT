@@ -19,6 +19,17 @@ def fft3d(x: np.ndarray, direction: int) -> np.ndarray:
     return out
 
 
+def orthonormalize(x: np.ndarray, real: bool = False, single: bool = False):
+    """The orthonormalisation ladder on ``x[nks, nb, npw]`` (complex128): (orthonormal columns, tier used)."""
+    assert x.ndim == 3
+    x = np.ascontiguousarray(x, dtype=np.complex128)
+    out = np.empty_like(x)
+    nks, nb, npw = x.shape
+    tier = ctypes.c_int()
+    check(lib().ldft_test_orthonormalize(npw, nb, nks, int(real), int(single), ptr(x), ptr(out), ctypes.byref(tier)))
+    return out, tier.value
+
+
 def reduce_dot(x: np.ndarray, y: np.ndarray) -> float:
     x = np.ascontiguousarray(x, dtype=np.float64)
     y = np.ascontiguousarray(y, dtype=np.float64)

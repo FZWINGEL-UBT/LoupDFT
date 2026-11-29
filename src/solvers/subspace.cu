@@ -8,6 +8,7 @@
 #include "core/parallel_for.cuh"
 #include "numerics/blas.hpp"
 #include "numerics/dense_batched.hpp"
+#include "numerics/sketch.hpp"
 
 namespace ldft {
 
@@ -39,9 +40,10 @@ void demote(Device& dev, const c64* src, Cplx<R>* dst, i64 n) {
 namespace {
 
 // One Cholesky-QR pass; shift > 0 adds shift * trace(G) / n to the diagonal of each Gram matrix.
-// Returns the number of channels whose factorisation failed (x is then left unchanged for all).
+// Returns the number of channels whose factorisation failed (x is then left unchanged for all). With kappa
+// set: the factors' condition estimate (diag_ratio), when the factorisation succeeded.
 template <class R>
-int cholqr_pass(Device& dev, Cplx<R>* x, int nks, int nb, int npw, double shift, bool real) {
+int cholqr_pass(Device& dev, Cplx<R>* x, int nks, int nb, int npw, double shift, bool real, double* kappa = nullptr) {
   ArenaScope scope(dev.arena());
   const i64 sx = static_cast<i64>(nb) * npw, sg = static_cast<i64>(nb) * nb;
   Cplx<R>* gr = dev.arena().alloc<Cplx<R>>(nks * sg);
@@ -57,8 +59,33 @@ int cholqr_pass(Device& dev, Cplx<R>* x, int nks, int nb, int npw, double shift,
     });
   }
   const int bad = potrf_batched(dev, g, nb, nks);
+  if (bad == 0 && kappa) *kappa = diag_ratio(dev, g, nb, nb, sg, nks);
   if (bad == 0) trsm_right_upper_batched(dev, g, nb, nb, sg, x, npw, npw, sx, nks);
   return bad;
+}
+
+// Tier 1 of the ladder: MRCQR (blueprint, Track 4: mixed-precision randomised preconditioned Cholesky QR),
+// here with the sketch in double precision. A QR factor R_s of the 3 nb row sketch (numerics/sketch.hpp)
+// preconditions the set, X <- X R_s^-1 (condition number O(1) up to kappa(X) of about 1/u, O(u kappa) beyond),
+// and one Cholesky-QR pass orthonormalises it. The solve and the pass combine columns row by row: rows that
+// are zero (padded plane-wave slots) stay zero, so nearly dependent columns become orthonormal directions of
+// the set's rounding instead of leaving the sphere; the caller checks the result. false: a diagonal entry of
+// R_s is zero or the pass failed (x then spans what it spanned).
+template <class R>
+bool mrcqr(Device& dev, Cplx<R>* x, int nks, int nb, int npw, bool real) {
+  ScopedTimer timer(dev, "orthonormalise: MRCQR");
+  ArenaScope scope(dev.arena());
+  const int c = std::min(3 * nb, npw);
+  const int rows = real ? 2 * c : c;
+  if (rows < nb) return false;
+  const i64 sg = static_cast<i64>(nb) * nb, sy = static_cast<i64>(rows) * nb;
+  void* y = dev.arena().alloc_bytes(static_cast<std::size_t>(nks) * nb * c * sizeof(c64));
+  srtt_sketch(dev, x, npw, nb, nks, c, real, y);
+  c64* r = dev.arena().alloc<c64>(nks * sg);
+  if (geqrf_r_batched(dev, y, rows, nb, rows, sy, nks, real, r) != 0) return false;
+  if (!std::isfinite(diag_ratio(dev, r, nb, nb, sg, nks))) return false;
+  trsm_right_upper_batched(dev, r, nb, nb, sg, x, npw, npw, static_cast<i64>(nb) * npw, nks);
+  return cholqr_pass(dev, x, nks, nb, npw, 0.0, real) == 0;
 }
 
 }  // namespace
@@ -66,22 +93,38 @@ int cholqr_pass(Device& dev, Cplx<R>* x, int nks, int nb, int npw, double shift,
 template <class R>
 int orthonormalize(Device& dev, Cplx<R>* x, int nks, int nband, int npw, bool real) {
   ScopedTimer timer(dev, std::is_same_v<R, double> ? "orthonormalise" : "orthonormalise (single)");
-  // the shift must dominate the rounding of the Gram matrix in the working precision
-  const double shift = std::is_same_v<R, double> ? 1e-10 : 1e-5;
-  int tier = 0;
-  if (cholqr_pass(dev, x, nks, nband, npw, 0.0, real) != 0) {
-    // shifted pass: G + s I is safely positive definite; two plain passes then restore orthonormality
-    tier = 1;
-    const int bad = cholqr_pass(dev, x, nks, nband, npw, shift, real);
-    LDFT_REQUIRE(bad == 0, "orthonormalisation failed: " << bad << " channels have linearly dependent vectors");
+  constexpr bool dbl = std::is_same_v<R, double>;
+  // Tier 0: Cholesky QR twice. Its bound holds orthogonality to O(u) for kappa(X) below about u^-1/2 (1e8
+  // in double, 4e3 in single precision); beyond, the first factorisation may still succeed and leave the
+  // set non-orthogonal (blueprint, silent failure 8). (Measured on the gate's sets with log-spaced singular
+  // values, LAPACK's CholQR2 stayed at 3e-15 up to the factorisation's breakdown at kappa 3e8: there the
+  // failure is loud.) The first factor's diagonal estimates kappa from below: above 1e6 (1e2 in single
+  // precision) the set goes to tier 1.
+  double kappa = 0.0;
+  if (cholqr_pass(dev, x, nks, nband, npw, 0.0, real, &kappa) == 0 && kappa <= (dbl ? 1e6 : 1e2)) {
+    const int bad2 = cholqr_pass(dev, x, nks, nband, npw, 0.0, real);
+    LDFT_REQUIRE(bad2 == 0, "orthonormalisation failed in the second Cholesky pass (" << bad2 << " channels)");
+    return 0;
   }
-  const int bad2 = cholqr_pass(dev, x, nks, nband, npw, 0.0, real);
-  LDFT_REQUIRE(bad2 == 0, "orthonormalisation failed in the second Cholesky pass (" << bad2 << " channels)");
-  if (tier == 1) {
-    const int bad3 = cholqr_pass(dev, x, nks, nband, npw, 0.0, real);
-    LDFT_REQUIRE(bad3 == 0, "orthonormalisation failed in the third Cholesky pass (" << bad3 << " channels)");
+  // Tier 1: MRCQR, checked (a second plain pass where the first left more than the rounding)
+  const double tol = dbl ? 1e-12 : 1e-5;
+  if (mrcqr(dev, x, nks, nband, npw, real)) {
+    double err = orthonormality_error(dev, x, nks, nband, npw, real);
+    if (err > 0.1 * tol && cholqr_pass(dev, x, nks, nband, npw, 0.0, real) == 0)
+      err = orthonormality_error(dev, x, nks, nband, npw, real);
+    if (err <= tol) return 1;
   }
-  return tier;
+  // Tier 2: shifted Cholesky QR three times: G + s I is safely positive definite, two plain passes then
+  // restore orthonormality (nearly dependent vectors). The shift dominates the Gram matrix's rounding.
+  const double shift = dbl ? 1e-10 : 1e-5;
+  const int bad = cholqr_pass(dev, x, nks, nband, npw, shift, real);
+  LDFT_REQUIRE(bad == 0, "orthonormalisation failed: " << bad << " channels have linearly dependent vectors");
+  for (int pass = 0; pass < 2; ++pass) {
+    const int b = cholqr_pass(dev, x, nks, nband, npw, 0.0, real);
+    LDFT_REQUIRE(b == 0, "orthonormalisation failed in a plain Cholesky pass after the shifted one (" << b
+                                                                                                   << " channels)");
+  }
+  return 2;
 }
 
 template <class R>

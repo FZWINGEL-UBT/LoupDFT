@@ -19,6 +19,16 @@ int cholesky_inverse(Device& dev, c64* a, int n, int batch, bool real_valued, c6
 // false: cholesky_inverse always takes the batched routines (for comparisons).
 void set_cholesky_single(bool on);
 
+// The upper triangular factors R of QR factorisations of m x n matrices (m >= n), column-major with leading
+// dimension lda, stride elements apart: complex, or real when real_valued (the array is then read as doubles,
+// lda and stride counted in doubles). R goes to r[batch][n * n] (column-major, zeros below the diagonal,
+// complex-typed); the matrices are left as they were. On the host, one matrix at a time (host_lapack::geqrf;
+// for the small randomised sketches of the orthonormalisation ladder). Returns the number of failures.
+int geqrf_r_batched(Device& dev, void* a, int m, int n, int lda, i64 stride, int batch, bool real_valued, c64* r);
+// Largest ratio max_i |r_ii| / min_i |r_ii| over upper factors r[batch] (leading dimension ldr, stride
+// elements apart): the condition estimate of the ladder (infinite if a diagonal entry is zero). Synchronises.
+double diag_ratio(Device& dev, const c64* r, int n, int ldr, i64 stride, int batch);
+
 // X[b] <- X[b] R[b]^{-1} for m x n matrices X (leading dimension ldx, stride_x elements apart) and
 // upper-triangular n x n factors R[b] with leading dimension ldr, stride_r elements apart (so R may be a
 // diagonal block of a larger factor of potrf_batched).

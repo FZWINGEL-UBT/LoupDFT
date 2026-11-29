@@ -6,8 +6,33 @@
 #include "core/error.hpp"
 
 #include <array>
+#include <utility>
+
+#include <omp.h>
 
 namespace ldft {
+
+namespace {
+
+// One thread's share of a lattice sum: energy, strain derivative, forces.
+struct Partial {
+  double e = 0.0, s[3][3] = {};
+  std::vector<double> f;
+  void keep(double e_loc, const double (&s_loc)[3][3], std::vector<double>&& f_loc) {
+    e = e_loc;
+    for (int c = 0; c < 3; ++c)
+      for (int d = 0; d < 3; ++d) s[c][d] = s_loc[c][d];
+    f = std::move(f_loc);
+  }
+  void add_to(double& e_sum, double (&s_sum)[3][3], std::vector<double>& f_sum) const {
+    e_sum += e;
+    for (int c = 0; c < 3; ++c)
+      for (int d = 0; d < 3; ++d) s_sum[c][d] += s[c][d];
+    for (std::size_t i = 0; i < f.size(); ++i) f_sum[i] += f[i];
+  }
+};
+
+}  // namespace
 
 EwaldResult Ewald::compute(const Lattice& lat, const std::vector<Vec3>& cart, const std::vector<double>& z,
                            double eta_scale) {
@@ -57,11 +82,18 @@ EwaldResult Ewald::compute(const Lattice& lat, const std::vector<Vec3>& cart, co
   double s_real[3][3] = {};
   std::vector<double> fr(3 * n, 0.0);
   const double two_seta_pi = 2.0 * seta / std::sqrt(kPi);
-#pragma omp parallel
+  // The threads' partial sums are added in thread order after the loops, and the loops are scheduled
+  // statically (round robin, which balances the triangle of pairs): the same positions give the same bits
+  // (blueprint, silent failure 10). With a dynamic schedule and the partial sums added in a critical
+  // section as the threads finished, the forces of two identical runs differed by 1e-17 (tools/sanitize.sh
+  // --repeat, 29 Nov 2026).
+  const int nt = omp_get_max_threads();
+  std::vector<Partial> part(nt);
+#pragma omp parallel num_threads(nt)
   {
     double e_loc = 0.0, s_loc[3][3] = {};
     std::vector<double> f_loc(3 * n, 0.0);
-#pragma omp for schedule(dynamic, 1) nowait
+#pragma omp for schedule(static, 1) nowait
     for (int a = 0; a < n; ++a) {
       // each unordered pair once, with equal and opposite forces; an atom with its own images at half weight
       for (int b = a; b < n; ++b) {
@@ -95,14 +127,9 @@ EwaldResult Ewald::compute(const Lattice& lat, const std::vector<Vec3>& cart, co
         }
       }
     }
-#pragma omp critical
-    {
-      e_real += e_loc;
-      for (int i = 0; i < 3 * n; ++i) fr[i] += f_loc[i];
-      for (int c = 0; c < 3; ++c)
-        for (int e = 0; e < 3; ++e) s_real[c][e] += s_loc[c][e];
-    }
+    part[omp_get_thread_num()].keep(e_loc, s_loc, std::move(f_loc));
   }
+  for (const Partial& q : part) q.add_to(e_real, s_real, fr);
 
   // ---- reciprocal-space sum ----
   // exp(i G.R) = exp(i m1 b1.R) exp(i m2 b2.R) exp(i m3 b3.R): the factors are tabulated per axis, Miller
@@ -124,11 +151,12 @@ EwaldResult Ewald::compute(const Lattice& lat, const std::vector<Vec3>& cart, co
   double e_rec = 0.0;
   double s_rec[3][3] = {};
   std::vector<double> fg(3 * n, 0.0);
-#pragma omp parallel
+  for (Partial& q : part) q = Partial{};
+#pragma omp parallel num_threads(nt)
   {
     double e_loc = 0.0, s_loc[3][3] = {};
     std::vector<double> f_loc(3 * n, 0.0), cs(n), sn(n);
-#pragma omp for collapse(2) schedule(dynamic,1) nowait
+#pragma omp for collapse(2) schedule(static, 1) nowait
     for (int m1 = 0; m1 <= ng[0]; ++m1) {
       for (int m2 = -ng[1]; m2 <= ng[1]; ++m2)
         for (int m3 = -ng[2]; m3 <= ng[2]; ++m3) {
@@ -164,14 +192,9 @@ EwaldResult Ewald::compute(const Lattice& lat, const std::vector<Vec3>& cart, co
             for (int e = 0; e < 3; ++e) s_loc[c][e] += f * s2 * (w * g[c] * g[e] - (c == e ? 1.0 : 0.0));
         }
     }
-#pragma omp critical
-    {
-      e_rec += e_loc;
-      for (int i = 0; i < 3 * n; ++i) fg[i] += f_loc[i];
-      for (int c = 0; c < 3; ++c)
-        for (int e = 0; e < 3; ++e) s_rec[c][e] += s_loc[c][e];
-    }
+    part[omp_get_thread_num()].keep(e_loc, s_loc, std::move(f_loc));
   }
+  for (const Partial& q : part) q.add_to(e_rec, s_rec, fg);
   const double pref = kTwoPi / vol;
   const double e_self = -seta / std::sqrt(kPi) * z2;
   const double e_bg = -kPi * ztot * ztot / (2.0 * vol * eta);

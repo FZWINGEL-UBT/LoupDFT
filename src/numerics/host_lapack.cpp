@@ -24,12 +24,16 @@ struct Api {
   using zpotrf_t = void (*)(const char*, const I*, z64*, const I*, I*, std::size_t);
   using dtrtri_t = void (*)(const char*, const char*, const I*, double*, const I*, I*, std::size_t, std::size_t);
   using ztrtri_t = void (*)(const char*, const char*, const I*, z64*, const I*, I*, std::size_t, std::size_t);
+  using dgeqrf_t = void (*)(const I*, const I*, double*, const I*, double*, double*, const I*, I*);
+  using zgeqrf_t = void (*)(const I*, const I*, z64*, const I*, z64*, z64*, const I*, I*);
   syevd_t dsyevd = nullptr;
   heevd_t zheevd = nullptr;
   dpotrf_t dpotrf = nullptr;
   zpotrf_t zpotrf = nullptr;
   dtrtri_t dtrtri = nullptr;
   ztrtri_t ztrtri = nullptr;
+  dgeqrf_t dgeqrf = nullptr;  // optional (geqrf has a portable fallback)
+  zgeqrf_t zgeqrf = nullptr;
   bool complete() const { return dsyevd && zheevd && dpotrf && zpotrf && dtrtri && ztrtri; }
 };
 
@@ -66,7 +70,11 @@ bool bind(void* h, Api<I>& api, const std::vector<std::pair<std::string, std::st
     api.zpotrf = reinterpret_cast<typename Api<I>::zpotrf_t>(symbol(h, pre + "zpotrf" + post));
     api.dtrtri = reinterpret_cast<typename Api<I>::dtrtri_t>(symbol(h, pre + "dtrtri" + post));
     api.ztrtri = reinterpret_cast<typename Api<I>::ztrtri_t>(symbol(h, pre + "ztrtri" + post));
-    if (api.complete()) return true;
+    if (api.complete()) {
+      api.dgeqrf = reinterpret_cast<typename Api<I>::dgeqrf_t>(symbol(h, pre + "dgeqrf" + post));
+      api.zgeqrf = reinterpret_cast<typename Api<I>::zgeqrf_t>(symbol(h, pre + "zgeqrf" + post));
+      return true;
+    }
   }
   api = Api<I>{};
   return false;
@@ -183,6 +191,54 @@ int run_potrf_inverse(Potrf potrf, Trtri trtri, int n, T* a, T* inv) {
   return static_cast<int>(info);
 }
 
+// LAPACK's geqrf (workspace query, then the factorisation); R in the upper triangle of a.
+template <class I, class T, class Geqrf>
+int run_geqrf(Geqrf geqrf, int m, int n, T* a, int lda) {
+  const I mm = m, nn = n, ld = lda;
+  I info = 0, query = -1;
+  T size(0);
+  std::vector<T> tau(std::max(1, n));
+  geqrf(&mm, &nn, a, &ld, tau.data(), &size, &query, &info);
+  if (info != 0) return static_cast<int>(info);
+  const I lwork = std::max<I>(1, static_cast<I>(std::real(size)));
+  std::vector<T> work(lwork);
+  geqrf(&mm, &nn, a, &ld, tau.data(), work.data(), &lwork, &info);
+  return static_cast<int>(info);
+}
+
+inline double cj(double v) { return v; }
+inline z64 cj(z64 v) { return std::conj(v); }
+
+// Householder QR without a library: reflectors P = 1 - 2 u u^H / |u|^2 with u = x - beta e1,
+// beta = -exp(i arg x0) |x|, so that P x = beta e1 (R's diagonal carries the column norms with phases).
+template <class T>
+int portable_geqrf(int m, int n, T* a, int lda) {
+  std::vector<T> u(m);
+  for (int k = 0; k < n; ++k) {
+    T* col = a + static_cast<std::size_t>(k) * lda;
+    double xn2 = 0.0;
+    for (int i = k; i < m; ++i) xn2 += std::norm(col[i]);
+    const double xn = std::sqrt(xn2);
+    if (xn == 0.0) continue;
+    const double a0 = std::abs(col[k]);
+    const T phase = a0 > 0.0 ? col[k] / a0 : T(1);
+    const T beta = -phase * xn;
+    for (int i = k; i < m; ++i) u[i] = col[i];
+    u[k] -= beta;
+    const double un2 = 2.0 * (xn2 + xn * a0);  // |u|^2
+    for (int j = k + 1; j < n; ++j) {
+      T* cj_col = a + static_cast<std::size_t>(j) * lda;
+      T d(0);
+      for (int i = k; i < m; ++i) d += cj(u[i]) * cj_col[i];
+      const T f = T(2.0 / un2) * d;
+      for (int i = k; i < m; ++i) cj_col[i] -= f * u[i];
+    }
+    col[k] = beta;
+    for (int i = k + 1; i < m; ++i) col[i] = T(0);
+  }
+  return 0;
+}
+
 }  // namespace
 
 void set_library(const std::string& path) {
@@ -253,6 +309,24 @@ int potrf_inverse(int n, z64* a, z64* inv) {
   Threads one(s, n);
   return s.ilp64 ? run_potrf_inverse<int64_t>(s.ilp.zpotrf, s.ilp.ztrtri, n, a, inv)
                  : run_potrf_inverse<int32_t>(s.lp.zpotrf, s.lp.ztrtri, n, a, inv);
+}
+
+int geqrf(int m, int n, double* a, int lda) {
+  State& s = ready();
+  if (s.handle && (s.ilp64 ? s.ilp.dgeqrf != nullptr : s.lp.dgeqrf != nullptr)) {
+    Threads one(s, n);
+    return s.ilp64 ? run_geqrf<int64_t>(s.ilp.dgeqrf, m, n, a, lda) : run_geqrf<int32_t>(s.lp.dgeqrf, m, n, a, lda);
+  }
+  return portable_geqrf(m, n, a, lda);
+}
+
+int geqrf(int m, int n, z64* a, int lda) {
+  State& s = ready();
+  if (s.handle && (s.ilp64 ? s.ilp.zgeqrf != nullptr : s.lp.zgeqrf != nullptr)) {
+    Threads one(s, n);
+    return s.ilp64 ? run_geqrf<int64_t>(s.ilp.zgeqrf, m, n, a, lda) : run_geqrf<int32_t>(s.lp.zgeqrf, m, n, a, lda);
+  }
+  return portable_geqrf(m, n, a, lda);
 }
 
 }  // namespace ldft::host_lapack

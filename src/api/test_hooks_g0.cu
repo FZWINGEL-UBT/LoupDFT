@@ -3,10 +3,30 @@
 #include "core/parallel_for.cuh"
 #include "loupdft.h"
 #include "numerics/fft3d.hpp"
+#include "solvers/subspace.hpp"
 
 using namespace ldft;
 
 extern "C" {
+
+int ldft_test_orthonormalize(int npw, int nb, int nks, int real, int single, const void* x, void* out, int* tier) {
+  return guarded([&] {
+    Device& dev = test_device();
+    ArenaScope scope(dev.arena());
+    const i64 n = static_cast<i64>(nks) * nb * npw;
+    c64* d = dev.arena().alloc<c64>(n);
+    dev.upload(d, x, n * sizeof(c64));
+    if (single) {
+      c32* s = dev.arena().alloc<c32>(n);
+      convert_complex(dev, d, s, n);
+      *tier = orthonormalize(dev, s, nks, nb, npw, real != 0);
+      convert_complex(dev, s, d, n);
+    } else {
+      *tier = orthonormalize(dev, d, nks, nb, npw, real != 0);
+    }
+    dev.download(out, d, n * sizeof(c64));
+  });
+}
 
 int ldft_test_fft3d(int n1, int n2, int n3, int batch, int direction, int single, const void* in, void* out) {
   return guarded([&] {
