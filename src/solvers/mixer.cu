@@ -2,29 +2,91 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 #include "core/parallel_for.cuh"
 
 namespace ldft {
+namespace {
+
+// Solve the regularized Anderson normal equations; an empty result signals a history restart.
+std::vector<double> solve_history(std::vector<double> a, const std::vector<double>& b) {
+  const int m = static_cast<int>(b.size());
+  double dmax = 0.0, dmin = 1e300;
+  for (int i = 0; i < m; ++i) {
+    dmax = std::max(dmax, a[i * m + i]);
+    dmin = std::min(dmin, a[i * m + i]);
+  }
+  for (int i = 0; i < m; ++i) a[i * m + i] += 1e-12 * dmax;  // Tikhonov
+  if (!(dmax > 0.0 && dmin > 1e-14 * dmax)) return {};
+  std::vector<double>& l = a;
+  for (int j = 0; j < m; ++j) {
+    double d = l[j * m + j];
+    for (int k = 0; k < j; ++k) d -= l[j * m + k] * l[j * m + k];
+    if (!(d > 1e-13 * dmax)) return {};
+    l[j * m + j] = std::sqrt(d);
+    for (int i = j + 1; i < m; ++i) {
+      double v = l[i * m + j];
+      for (int k = 0; k < j; ++k) v -= l[i * m + k] * l[j * m + k];
+      l[i * m + j] = v / l[j * m + j];
+    }
+  }
+  std::vector<double> gamma(m, 0.0);
+  std::vector<double> y(m);
+  for (int i = 0; i < m; ++i) {
+    double v = b[i];
+    for (int k = 0; k < i; ++k) v -= l[i * m + k] * y[k];
+    y[i] = v / l[i * m + i];
+  }
+  for (int i = m - 1; i >= 0; --i) {
+    double v = y[i];
+    for (int k = i + 1; k < m; ++k) v -= l[k * m + i] * gamma[k];
+    gamma[i] = v / l[i * m + i];
+  }
+  return gamma;
+}
+
+}  // namespace
 
 Mixer::Mixer(Device& dev, const PwBasis& basis, int ncomp, const MixerOptions& opt)
     : dev_(dev), basis_(basis), ncomp_(ncomp), ng_(basis.ng()), opt_(opt), len_(static_cast<i64>(ncomp) * basis.ng()) {
   LDFT_REQUIRE(opt.history >= 1, "mixer history must be at least 1");
+  LDFT_REQUIRE(opt.fcc_repeats >= 0, "mix_fcc_repeats must be nonnegative");
   Arena& ar = dev.arena();
   hist_x_ = ar.alloc_zero<c64>(opt.history * len_);
   hist_r_ = ar.alloc_zero<c64>(opt.history * len_);
   last_x_ = ar.alloc_zero<c64>(len_);
   last_r_ = ar.alloc_zero<c64>(len_);
   res_ = ar.alloc_zero<c64>(len_);
+  if (ncomp == 1 && opt.fcc_repeats > 0) {
+    const int repeats = opt.fcc_repeats;
+    const auto& miller = basis.rho_sphere().miller;
+    std::vector<unsigned char> mask(ng_);
+    for (int g = 0; g < ng_; ++g) {
+      const auto* hkl = miller.data() + 3 * static_cast<std::size_t>(g);
+      // Conventional FCC reciprocal indices are either all even or all odd.
+      const int h = hkl[0], k = hkl[1], l = hkl[2];
+      mask[g] = h % repeats == 0 && k % repeats == 0 && l % repeats == 0 &&
+                ((h / repeats) & 1) == ((k / repeats) & 1) && ((k / repeats) & 1) == ((l / repeats) & 1);
+    }
+    const auto members = std::count(mask.begin(), mask.end(), 1);
+    if (members > 1 && members < ng_) {  // G=0 alone cannot supply a charge-conserving history.
+      fcc_group_ = ar.alloc<unsigned char>(ng_);
+      dev_.upload(fcc_group_, mask.data(), mask.size());
+      dev_.sync();
+    }
+  }
 }
 
-double Mixer::dot(const c64* a, const c64* b) const {
+double Mixer::dot(const c64* a, const c64* b, int group) const {
+  const auto* fcc = group >= 0 ? fcc_group_ : nullptr;
   const double* g2v = basis_.d_rho_g2();
   const int ng = ng_;
   const double q1sq = opt_.metric_q1 * opt_.metric_q1;
   // weight of the G = 0 component: that of the shortest non-zero G (index 1 in the sorted sphere)
   const auto s = reduce_sum<1>(dev_, len_, [=] __device__(i64 i, double* acc) {
     const int g = static_cast<int>(i % ng);
+    if (fcc && fcc[g] != group) return;
     const double g2 = g2v[g > 0 ? g : (ng > 1 ? 1 : 0)];
     const double w = g2 > 1e-14 ? (g2 + q1sq) / g2 : 1.0;
     acc[0] += w * (a[i].re * b[i].re + a[i].im * b[i].im);
@@ -198,53 +260,29 @@ double Mixer::mix(const c64* x_in, const c64* x_out, c64* x_next, const std::vec
   }
 
   // least squares for the Anderson coefficients gamma: min | R - sum_j gamma_j dR_j |
-  std::vector<double> gamma;
+  const unsigned char* groups = !aux && !ldos_r_ ? fcc_group_ : nullptr;
   int m = count_;
-  if (m > 0) {
+  auto fit = [&](int group) {
     std::vector<double> a(static_cast<std::size_t>(m) * m), b(m);
     for (int i = 0; i < m; ++i) {
-      b[i] = dot(hist_r_ + i * len, res) + (aux ? adot(hist_ar_[i], ares) : 0.0);
+      b[i] = dot(hist_r_ + i * len, res, group) + (aux ? adot(hist_ar_[i], ares) : 0.0);
       for (int j = i; j < m; ++j)
         a[i * m + j] = a[j * m + i] =
-            dot(hist_r_ + i * len, hist_r_ + j * len) + (aux ? adot(hist_ar_[i], hist_ar_[j]) : 0.0);
+            dot(hist_r_ + i * len, hist_r_ + j * len, group) + (aux ? adot(hist_ar_[i], hist_ar_[j]) : 0.0);
     }
-    double dmax = 0.0, dmin = 1e300;
-    for (int i = 0; i < m; ++i) {
-      dmax = std::max(dmax, a[i * m + i]);
-      dmin = std::min(dmin, a[i * m + i]);
+    return solve_history(std::move(a), b);
+  };
+  std::vector<double> gamma, gamma_fcc;
+  if (m > 0) {
+    if (groups) {
+      gamma = fit(0);
+      gamma_fcc = fit(1);
+      // Perfect translations or a sparse residual may leave one group's history singular.
+      // In that case recover the usual joint fit, including the standard restart if necessary.
+      if (gamma.empty() || gamma_fcc.empty()) groups = nullptr;
     }
-    for (int i = 0; i < m; ++i) a[i * m + i] += 1e-12 * dmax;  // Tikhonov
-    // Cholesky solve on the host; an indefinite or ill-conditioned matrix restarts the history
-    bool ok = dmax > 0.0 && dmin > 1e-14 * dmax;
-    std::vector<double> l(a);
-    for (int j = 0; j < m && ok; ++j) {
-      double d = l[j * m + j];
-      for (int k = 0; k < j; ++k) d -= l[j * m + k] * l[j * m + k];
-      if (d <= 1e-13 * dmax) {
-        ok = false;
-        break;
-      }
-      l[j * m + j] = std::sqrt(d);
-      for (int i = j + 1; i < m; ++i) {
-        double v = l[i * m + j];
-        for (int k = 0; k < j; ++k) v -= l[i * m + k] * l[j * m + k];
-        l[i * m + j] = v / l[j * m + j];
-      }
-    }
-    if (ok) {
-      gamma.assign(m, 0.0);
-      std::vector<double> y(m);
-      for (int i = 0; i < m; ++i) {
-        double v = b[i];
-        for (int k = 0; k < i; ++k) v -= l[i * m + k] * y[k];
-        y[i] = v / l[i * m + i];
-      }
-      for (int i = m - 1; i >= 0; --i) {
-        double v = y[i];
-        for (int k = i + 1; k < m; ++k) v -= l[k * m + i] * gamma[k];
-        gamma[i] = v / l[i * m + i];
-      }
-    } else {
+    if (!groups) gamma = fit(-1);
+    if (gamma.empty()) {
       count_ = 0;
       head_ = 0;
       m = 0;
@@ -255,12 +293,13 @@ double Mixer::mix(const c64* x_in, const c64* x_out, c64* x_next, const std::vec
   c64* xbar = x_next;
   parallel_for(dev_, len, [=] __device__(i64 i) { xbar[i] = x_in[i]; });
   for (int j = 0; j < m; ++j) {
-    const double gj = gamma[j];
+    const double gj = gamma[j], fj = groups ? gamma_fcc[j] : gj;
     const c64* hx = hist_x_ + j * len;
     const c64* hr = hist_r_ + j * len;
     parallel_for(dev_, len, [=] __device__(i64 i) {
-      xbar[i] -= hx[i] * gj;
-      res[i] -= hr[i] * gj;
+      const double coefficient = groups && groups[i] ? fj : gj;
+      xbar[i] -= hx[i] * coefficient;
+      res[i] -= hr[i] * coefficient;
     });
   }
   const double* g2v = basis_.d_rho_g2();

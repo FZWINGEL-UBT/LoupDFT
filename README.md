@@ -26,6 +26,10 @@ This is research code under construction. Read "What is not built" before relyin
 - Eigensolvers: three-block LOBPCG (default), two-block Davidson, Chebyshev-filtered subspace iteration,
   all batched over k-points and spins.
 - Anderson mixing with LDOS preconditioning for metals in long cells (slabs), or a Kerker filter.
+  For a distorted N × N × N repetition of a conventional FCC cell aligned with the supercell axes,
+  `scf(mix_fcc_repeats=N)` fits separate Anderson coefficients for parent-lattice and other
+  density Fourier components. All atoms and plane waves enter the SCF. The default is zero. Spin
+  polarization, Hubbard occupations, and active LDOS preconditioning use the global fit.
 - A precision schedule: single-precision wavefunctions first, then double-precision Ritz vectors with
   single-precision search directions; convergence is declared in double precision only. Search directions
   from the diagonal of the current Hamiltonian, and in the tail only along the bands that have not

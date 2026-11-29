@@ -34,6 +34,7 @@ struct MixerOptions {
   double kerker_q0 = 0.0;  // Bohr^-1; 0: no Kerker damping
   double metric_q1 = 0.8;  // Bohr^-1 (about 1.5 A^-1)
   int history = 8;
+  int fcc_repeats = 0;   // conventional FCC cells along each axis; 0 uses one global history fit
   // LDOS preconditioning of the charge step (needs a smearing): 1 on, 0 off, -1 automatic: on when the cell
   // has reciprocal vectors shorter than ldos_gmin. Measured (PLAN.md): it saves a third of the SCF steps of
   // metal slabs against a Kerker filter, and costs twice the steps in small bulk cells, where every G is
@@ -69,7 +70,7 @@ class Mixer {
   int history_size() const { return count_; }
   // Weighted inner product (real part). Public because it holds a device lambda (nvcc refuses those in
   // private member functions).
-  double dot(const c64* a, const c64* b) const;
+  double dot(const c64* a, const c64* b, int group = -1) const;
 
  private:
   Device& dev_;
@@ -82,6 +83,7 @@ class Mixer {
   c64* last_x_;   // previous input
   c64* last_r_;   // previous residual
   c64* res_;      // work
+  unsigned char* fcc_group_ = nullptr;  // [ng] conventional FCC parent reciprocal vectors
   int count_ = 0, head_ = 0;
   bool have_last_ = false;
   // auxiliary quantities (host): differences of inputs and of residuals per history slot, previous values
