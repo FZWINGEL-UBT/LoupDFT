@@ -172,8 +172,9 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     ham->apply_potential(xs, hx, nb, da, dt);
     d.download(out, hx, nks * nb * np * 8);
     ham->set_potential(nullptr);
-  } else if (op == "density_tau") {
+  } else if (op == "density_tau" || op == "density_tau32") {
     // in: weight[nks][nb] doubles, then x[nks][nb][npw_pad] complex; out: rho[nspin][nfft], tau[nspin][nfft]
+    // (density_tau32: from the wavefunctions rounded to single precision)
     const i64 nks = static_cast<i64>(nspin) * basis->nk(), np = basis->npw_pad();
     LDFT_REQUIRE(in_bytes % (nks * (8 + np * 16)) == 0, "density_tau: input size does not fit");
     const int nb = static_cast<int>(in_bytes / (nks * (8 + np * 16)));
@@ -182,7 +183,13 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     auto* w = reinterpret_cast<double*>(buf);
     auto* x = reinterpret_cast<c64*>(buf + nks * nb * 8);
     double* rho = ar.alloc<double>(2 * nspin * n);
-    density->build(x, w, nb, rho, rho + nspin * n);
+    if (op == "density_tau") {
+      density->build(x, w, nb, rho, rho + nspin * n);
+    } else {
+      c32* xs = ar.alloc<c32>(nks * nb * np);
+      convert_complex(d, x, xs, nks * nb * np);
+      density->build(xs, w, nb, rho, rho + nspin * n);
+    }
     d.download(out, rho, 2 * nspin * n * 8);
   } else if (op == "ldos_solve") {
     // in: D(r) [nfft] doubles, then b(G) [ng] complex; out: y = (1 - chi0 v_c)^-1 b [ng] complex, then the
@@ -261,8 +268,9 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     c64* sx = ar.alloc<c64>(nks * nb * np);
     ham->apply_s(x, sx, nb);
     d.download(out, sx, in_bytes);
-  } else if (op == "density") {
+  } else if (op == "density" || op == "density32") {
     // in: weight[nks][nb] doubles, then x[nks][nb][npw_pad] complex; out: rho[nspin][nfft]
+    // (density32: from the wavefunctions rounded to single precision)
     const i64 nks = static_cast<i64>(nspin) * basis->nk(), np = basis->npw_pad();
     LDFT_REQUIRE(in_bytes % (nks * (8 + np * 16)) == 0, "density: input size does not fit");
     const int nb = static_cast<int>(in_bytes / (nks * (8 + np * 16)));
@@ -271,7 +279,13 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     auto* w = reinterpret_cast<double*>(buf);
     auto* x = reinterpret_cast<c64*>(buf + nks * nb * 8);
     double* rho = ar.alloc<double>(nspin * n);
-    density->build(x, w, nb, rho);
+    if (op == "density") {
+      density->build(x, w, nb, rho);
+    } else {
+      c32* xs = ar.alloc<c32>(nks * nb * np);
+      convert_complex(d, x, xs, nks * nb * np);
+      density->build(xs, w, nb, rho);
+    }
     d.download(out, rho, nspin * n * 8);
   } else if (op == "half_basis_check") {
     // out: 1 when the half sphere built from the full basis (PwBasis::HalfOf) equals the one the constructor

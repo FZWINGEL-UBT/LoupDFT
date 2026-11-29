@@ -20,6 +20,14 @@ The product is a functor of the sample and its x:
            (y, z) sit in the two halves of a warp (lanes l and l + 16) and exchange their samples by warp
            shuffles: the psi lane leaves with a psi + t T psi, the T psi lane with t psi.
 
+The density of complex wavefunctions needs the inverse transform alone (fused_x_inv_<n>, coop_x_inv_<n>):
+DensityOp adds w |psi(x)|^2 of each sample to a density line in double precision, and nothing is stored
+back. No atomics: the grids of a chunk go to ngroup partial densities, grid j to partial j % ngroup, and the
+thread of a (partial, y, z) runs its grids one after the other, so every sum has a fixed order and the
+density is the same bit for bit from run to run. With the meta-GGA term the grids come in pairs (psi, T psi)
+as for PairOp: PairDensityOp's psi lane adds w |psi|^2 to the density, its T psi lane w Re(psi^* T psi) to
+the kinetic energy density.
+
     python tools/fftgen/gen_fused_x.py              # writes the header
     python tools/fftgen/gen_fused_x.py --check      # fails when the header on disk is out of date
     python tools/fftgen/gen_fused_x.py --selftest   # the plan against numpy (needs numpy)
@@ -130,16 +138,23 @@ def stage_lines(stage, sign):
     return ([b] + tw) if sign > 0 else (tw + [b])
 
 
-def generate(n):
+def generate(n, inverse_only=False):
     stages, order = plan(n)
+    name = f"fused_x_inv_{n}" if inverse_only else f"fused_x_line_{n}"
+    qual = "const Cplx<R>*" if inverse_only else "Cplx<R>*"
     out = ["template <class R, class Op>",
-           f"__device__ __forceinline__ void fused_x_line_{n}(Cplx<R>* b, i64 pitch, int mx, const Op& op) {{",
+           f"__device__ __forceinline__ void {name}({qual} b, i64 pitch, int mx, const Op& op) {{",
            "  const Cplx<R> zero{0, 0};"]
     for j in range(n):
         src = f"b[{j} * pitch]" if j else "b[0]"
         out.append(f"  Cplx<R> f{j} = mx >= {min(j, n - j)} ? {src} : zero;")
     for st in stages:
         out.append("  " + " ".join(stage_lines(st, +1)))
+    if inverse_only:
+        for j, x in enumerate(order):
+            out.append(f"  op(f{j}, {x});")
+        out.append("}")
+        return "\n".join(out)
     for j, x in enumerate(order):
         out.append(f"  f{j} = op(f{j}, {x});")
     for st in reversed(stages):
@@ -151,7 +166,7 @@ def generate(n):
     return "\n".join(out)
 
 
-def generate_coop(n):
+def generate_coop(n, inverse_only=False):
     q = coop_q(n)
     h = n // q
     stages, order = plan(h)
@@ -162,13 +177,16 @@ def generate_coop(n):
             a = 2 * math.pi * k * res[g] / n
             tw += [math.cos(a), math.sin(a)]
     out = []
-    for kind, fmt in (("double", "{:.17g}"), ("float", "{:.9e}f")):
-        out.append(f"__device__ const {kind} coop_tw{kind[0]}_{n}[{2 * q * h}] = {{")
-        for i in range(0, len(tw), 4):
-            out.append("    " + ", ".join(fmt.format(v) for v in tw[i:i + 4]) + ",")
-        out.append("};")
+    if not inverse_only:  # (the twiddle tables are shared by both variants)
+        for kind, fmt in (("double", "{:.17g}"), ("float", "{:.9e}f")):
+            out.append(f"__device__ const {kind} coop_tw{kind[0]}_{n}[{2 * q * h}] = {{")
+            for i in range(0, len(tw), 4):
+                out.append("    " + ", ".join(fmt.format(v) for v in tw[i:i + 4]) + ",")
+            out.append("};")
+    name = f"coop_x_inv_{n}" if inverse_only else f"coop_x_line_{n}"
+    qual = "const Cplx<R>*" if inverse_only else "Cplx<R>*"
     out += ["template <class R, class Op>",
-            f"__device__ __forceinline__ void coop_x_line_{n}(Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {{",
+            f"__device__ __forceinline__ void {name}({qual} b, i64 pitch, int mx, int g, const Op& op) {{",
             "  const Cplx<R> zero{0, 0};",
             f"  const R* tw = fx_pick<R>(coop_twf_{n}, coop_twd_{n}) + 2 * g;",
             f"  const int r = {'g / 2 + 2 * (g % 2)' if q == 4 else 'g'};"]
@@ -178,6 +196,11 @@ def generate_coop(n):
         out.append(f"    f{k} = fx_mul(fx_lanes{q}_inv(in, g), tw[{2 * q * k}], tw[{2 * q * k + 1}]); }}")
     for st in stages:
         out.append("  " + " ".join(stage_lines(st, +1)))
+    if inverse_only:
+        for j, x in enumerate(order):
+            out.append(f"  op(f{j}, r + {q * x});")
+        out.append("}")
+        return "\n".join(out)
     for j, x in enumerate(order):
         out.append(f"  f{j} = op(f{j}, r + {q * x});")
     for st in reversed(stages):
@@ -309,6 +332,38 @@ struct PairOp {
     return psi ? Cplx<R>{f.re * v.re + o.re * v.im, f.im * v.re + o.im * v.im} : Cplx<R>{o.re * v.im, o.im * v.im};
   }
 };
+
+// The density of complex wavefunctions: acc[x * yz] += w |f|^2 (acc: the thread's own density line at
+// x = 0), in double precision. w = 0: no line.
+template <class R>
+struct DensityOp {
+  double* acc;
+  i64 yz;
+  double w;
+  __device__ __forceinline__ void operator()(Cplx<R> f, int x) const {
+    if (w != 0.0) {
+      const double re = f.re, im = f.im;
+      acc[x * yz] += w * (re * re + im * im);
+    }
+  }
+};
+
+// The pair (psi, T psi) of a complex wavefunction in lanes l and l + 16: the psi lane adds w |psi|^2 to its
+// density line, the T psi lane w Re(psi^* T psi) to its line of the kinetic energy density.
+template <class R>
+struct PairDensityOp {
+  double* acc;
+  i64 yz;
+  double w;
+  bool psi;
+  __device__ __forceinline__ void operator()(Cplx<R> f, int x) const {
+    const R ore = __shfl_xor_sync(0xffffffffu, f.re, 16), oim = __shfl_xor_sync(0xffffffffu, f.im, 16);
+    if (w != 0.0) {
+      const double re = f.re, im = f.im;
+      acc[x * yz] += w * (psi ? re * re + im * im : re * static_cast<double>(ore) + im * static_cast<double>(oim));
+    }
+  }
+};
 """
 
 
@@ -326,8 +381,12 @@ def build():
     for n in LENGTHS:
         parts.append(generate(n))
         parts.append("")
+        parts.append(generate(n, inverse_only=True))
+        parts.append("")
     for n in COOP_LENGTHS:
         parts.append(generate_coop(n))
+        parts.append("")
+        parts.append(generate_coop(n, inverse_only=True))
         parts.append("")
     parts.append("inline constexpr int kLengths[] = {" + ", ".join(str(n) for n in LENGTHS) + "};")
     parts.append("inline constexpr int kCoopLengths[] = {" + ", ".join(str(n) for n in COOP_LENGTHS) + "};")
@@ -399,6 +458,89 @@ def build():
         parts.append("                        PairOp<R>{field + ((first + j) / per_field) * n + ry, yz, psi});")
         parts.append("      });")
         parts.append("      break;")
+    parts.append("    default:")
+    parts.append('      LDFT_FAIL("no fused x transform of length " << nx);')
+    parts.append("  }")
+    parts.append("}")
+    parts.append("")
+    parts.append("// The density of nbox complex wavefunctions whose y-z transforms are done (box laid out [x][box][ny nz]):")
+    parts.append("// partial g of ngroup gets w[j] |psi_j|^2 of the grids j = g (mod ngroup), in that order: partial 0 is")
+    parts.append("// rho, partial g > 0 is part + (g - 1) n. One thread (or lane group, coop) per (partial, y, z).")
+    parts.append("template <class R>")
+    parts.append("void launch_density(const Device& dev, int nx, const Cplx<R>* box, i64 nbox, i64 yz, int mx, double* rho,")
+    parts.append("                    double* part, int ngroup, i64 n, const double* w, bool coop) {")
+    parts.append("  const i64 pitch = nbox * yz, lines = ngroup * yz;")
+    parts.append("  const int rounds = static_cast<int>((nbox + ngroup - 1) / ngroup);")
+    parts.append("  if (coop) {")
+    parts.append("    switch (nx) {")
+    for n in COOP_LENGTHS:
+        lpw = 32 // coop_q(n)
+        parts.append(f"      case {n}:")
+        parts.append(f"        parallel_for(dev, 32 * ((lines + {lpw - 1}) / {lpw}), [=] __device__(i64 i) {{")
+        parts.append("          const int lane = static_cast<int>(i & 31);")
+        parts.append(f"          const i64 line = (i >> 5) * {lpw} + lane % {lpw};")
+        parts.append("          const bool valid = line < lines;")
+        parts.append("          const int g = valid ? static_cast<int>(line / yz) : 0;")
+        parts.append("          const i64 ry = valid ? line % yz : 0;")
+        parts.append("          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;")
+        parts.append("          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)")
+        parts.append("          for (int r = 0; r < rounds; ++r) {")
+        parts.append("            const i64 j = g + static_cast<i64>(r) * ngroup;")
+        parts.append("            const bool on = valid && j < nbox;")
+        parts.append(f"            coop_x_inv_{n}(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / {lpw},")
+        parts.append("                           DensityOp<R>{acc, yz, on ? w[j] : 0.0});")
+        parts.append("          }")
+        parts.append("        });")
+        parts.append("        return;")
+    parts.append("      default:")
+    parts.append('        LDFT_FAIL("no lane-split x transform of length " << nx);')
+    parts.append("    }")
+    parts.append("  }")
+    parts.append("  switch (nx) {")
+    for n in LENGTHS:
+        parts.append(f"    case {n}:")
+        parts.append("      parallel_for(dev, lines, [=] __device__(i64 i) {")
+        parts.append("        const int g = static_cast<int>(i / yz);")
+        parts.append("        const i64 ry = i % yz;")
+        parts.append("        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;")
+        parts.append("        for (i64 j = g; j < nbox; j += ngroup)")
+        parts.append(f"          fused_x_inv_{n}(box + j * yz + ry, pitch, mx, DensityOp<R>{{acc, yz, w[j]}});")
+        parts.append("      });")
+        parts.append("      return;")
+    parts.append("    default:")
+    parts.append('      LDFT_FAIL("no fused x transform of length " << nx);')
+    parts.append("  }")
+    parts.append("}")
+    parts.append("")
+    parts.append("// The same for nb pairs of grids (psi_j, T psi_j) laid out [x][2 j + which][ny nz]: partial g of rho")
+    parts.append("// (rho, then rpart) and of tau (tau, then tpart) from the pairs j = g (mod ngroup); one warp per 16")
+    parts.append("// positions (partial, y, z), the psi line in lane l, the T psi line in lane l + 16")
+    parts.append("template <class R>")
+    parts.append("void launch_density_pair(const Device& dev, int nx, const Cplx<R>* box, i64 nb, i64 yz, int mx, double* rho,")
+    parts.append("                         double* rpart, double* tau, double* tpart, int ngroup, i64 n, const double* w) {")
+    parts.append("  const i64 pitch = 2 * nb * yz, npos = ngroup * yz;")
+    parts.append("  const i64 nthreads = 32 * ((npos + 15) / 16);")
+    parts.append("  const int rounds = static_cast<int>((nb + ngroup - 1) / ngroup);")
+    parts.append("  switch (nx) {")
+    for n in LENGTHS:
+        parts.append(f"    case {n}:")
+        parts.append("      parallel_for(dev, nthreads, [=] __device__(i64 i) {")
+        parts.append("        const int lane = static_cast<int>(i & 31);")
+        parts.append("        const bool psi = lane < 16;")
+        parts.append("        const i64 q = (i >> 5) * 16 + (lane & 15);")
+        parts.append("        const bool valid = q < npos;")
+        parts.append("        const int g = valid ? static_cast<int>(q / yz) : 0;")
+        parts.append("        const i64 ry = valid ? q % yz : 0;")
+        parts.append("        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;")
+        parts.append("        // (every lane of a warp runs the same rounds: the pairs exchange their samples)")
+        parts.append("        for (int r = 0; r < rounds; ++r) {")
+        parts.append("          const i64 j = g + static_cast<i64>(r) * ngroup;")
+        parts.append("          const bool on = valid && j < nb;")
+        parts.append(f"          fused_x_inv_{n}(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,")
+        parts.append("                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});")
+        parts.append("        }")
+        parts.append("      });")
+        parts.append("      return;")
     parts.append("    default:")
     parts.append('      LDFT_FAIL("no fused x transform of length " << nx);')
     parts.append("  }")

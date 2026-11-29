@@ -253,7 +253,8 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   numbers, in section 10.
 - 29 Nov 2026: Quantum ESPRESSO's ortho-atomic Hubbard projectors with forces and stress (reverse mode
   through O^{-1/2}), gated against QE 7.6 for norm-conserving, ultrasoft and PAW data sets (section 10).
-  456 tests.
+  456 tests. The density and tau of complex wavefunctions from the fused pruned transforms, without
+  atomics (section 9: Li54 2x2x2 -13% at equal steps). 480 tests.
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -1077,6 +1078,32 @@ Libxc 5.2.3: the local build has no Libxc. The PAW sources the spec was read fro
 paw_init, paw_symmetry, radial grids, Simpson) are unchanged in 7.6; the mixing type only moved from
 scf_mod to mix_rho.
 
+### The density of complex wavefunctions from the fused transforms (29 Nov 2026)
+
+The density of k-point systems still took full library transforms of every wavefunction: Li54 2x2x2
+spent 2.77 s of 11.3 s there (30 calls: 15 densities and 15 LDOS densities of the preconditioner). Now
+it takes the H's pruned path: `WaveFft::to_slabs` (y-z transforms of the occupied slabs |m_x| <= mx) and
+an inverse-only x transform in registers per line (`fused_x_inv_<n>`, `coop_x_inv_<n>`, generated)
+whose per-sample functor adds w |psi|^2 in double precision. With the meta-GGA term the chunk holds the
+pairs (psi, T psi) as for the H, the psi lane of a (y, z) adds w |psi|^2 to rho and its partner lane
+w Re(psi^* T psi) to tau after one warp shuffle (`fused_x_density_pair`, one thread per line). Only the
+wavefunctions whose weight is not exactly zero are transformed (`to_slabs` takes a selection list): the
+empty bands of insulators, the deep or far-off states of the LDOS weights. No atomics: the grids of a
+chunk go to up to 8 partial densities (about 64 Ki lines in flight; the partials are the arena's
+scratch, the first is rho itself), each (partial, y, z) line owned by one thread that adds its grids in
+order, and the partials are summed in a fixed order: the same density bit for bit from run to run (gated,
+as is agreement with the library transforms for all 24 generated lengths: 1e-13 in double, 1e-5 in
+single precision, rho and tau, with zero and negative weights). The gradient form of tau
+(`set_tau_form(false)`) and grids without a generated length keep the library transforms.
+
+Murphy, A/B against `2afb1df` on one host, fresh caches. One seed, three runs: Li54 2x2x2 SCF
+11.15-11.22 -> 9.68-9.75 s at the same 15 steps, density 2.77 -> 1.66 s (si8 3x3x3 density 14.1 ->
+8.4 ms per 12 calls, lif8 19.8 -> 11.3 ms, fe 7.3 -> 6.1 ms). That seed took one step more on si8 3x3x3
+and fe and one fewer on lif8 2x2x2 (FFT batch sizes 7, 33 and 100 move fe between 11 and 12 steps in
+both trees): medians of 9 seeds (`tools/bench_seeds.py`), A -> B: si8 3x3x3 0.297 -> 0.286 s (11.8 steps
+both), fe 0.100 -> 0.098, lif8 3x3x3 0.216 -> 0.211, si8 r2SCAN 0.301 -> 0.285, lif8 r2SCAN 0.284 ->
+0.262 s (11.0 steps both); Li54 over 3 seeds 11.24 -> 10.82 s (15.7 and 16.3 steps).
+
 ## 10. Next stage (written 28 Nov 2026, evening)
 
 ### Ultrasoft, then PAW
@@ -1410,7 +1437,8 @@ that exist:
 - Folding (`loupdft/folding.py`; `fold=True` in the ASE calculator, off by default because the electronic
   state must repeat as the atoms do): a cell whose motif lattice is oblique gets the motif's own grid
   without a statement of the equivalent supercell grid, and the engine itself does not look for repeats.
-- The density with the fused inverse transform, and in single precision while the wavefunctions are.
+- The density of real wavefunctions (Gamma) with the fused inverse transform; complex ones take it since
+  29 Nov 2026 (section 9).
 - Starting guesses (fifth review), body-centred sampling of the wavefunction grid (fifth review), tau
   mixing (fourth review; the Si216 review's joint density and tau mixing saved 4% of the H applications
   and no step), wavefunction extrapolation for warm starts.

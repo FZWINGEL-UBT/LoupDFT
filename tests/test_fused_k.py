@@ -66,6 +66,44 @@ def test_the_fused_transforms_of_complex_wavefunctions_equal_the_dense_ones(n1):
             assert np.abs(got - ref).max() < (1e-12 if k < 2 else 2e-5) * scale, (n1, key, k)
 
 
+@pytest.mark.parametrize("n1", LENGTHS)
+def test_the_fused_density_of_complex_wavefunctions_equals_the_dense_one(n1):
+    # the y-z transforms of the occupied slabs and the x transforms adding w |psi|^2 into partial densities,
+    # for the wavefunctions whose weight is not zero, in both precisions
+    st = util.triclinic_sio()
+    ecut = next(e for e in (7.0, 4.0, 2.5, 1.5) if default_fft(e, st)[0] <= n1)
+    dims = dict(fft1=n1, fft2=default_fft(ecut, st)[1], fft3=default_fft(ecut, st)[2])
+    out = {}
+    coop = 2 if n1 % 2 == 0 and n1 >= 40 else 0
+    for fused, cp in {(2, 0), (2, coop), (0, 0)}:
+        with System(ecut=ecut, nspin=2, fft_batch=5, nbands=12, kpts=KPTS, weights=WEIGHTS, fft_fused=fused,
+                    fft_coop=cp, smearing="gaussian", **dims, **st) as s:
+            rng = np.random.default_rng(97)
+            x = random_waves(s, 8, rng, 2)
+            w = rng.uniform(0.0, 0.5, (4, 8))
+            w[:, 6:] = 0.0  # empty bands
+            w[1, 2] = 0.0
+            w[2, 1] = -0.01  # (cold smearing has negative occupations)
+            w[3] = 0.0  # a channel without electrons
+            inp = cat(w, x)
+            # rho alone, then rho and tau (psi and T psi side by side), each in both precisions
+            got = [s.op(op, inp, np.float64, shape) for op, shape in (
+                ("density", (2, s.nfft)), ("density32", (2, s.nfft)),
+                ("density_tau", (2, 2, s.nfft)), ("density_tau32", (2, 2, s.nfft)))]
+            # no atomics: the same sums bit for bit
+            assert np.array_equal(got[0], s.op("density", inp, np.float64, (2, s.nfft)))
+            assert np.array_equal(got[2], s.op("density_tau", inp, np.float64, (2, 2, s.nfft)))
+            out[fused, cp] = got
+    for key in {(2, 0), (2, coop)}:
+        for k, (got, ref) in enumerate(zip(out[key], out[0, 0])):
+            pairs = [(got, ref)] if k < 2 else [(got[0], ref[0]), (got[1], ref[1])]
+            for g, r in pairs:
+                scale = np.abs(r).max()
+                assert np.abs(g - r).max() < (1e-13 if k % 2 == 0 else 1e-5) * scale, (n1, key, k)
+    # rho of the tau path is the rho of the density alone
+    assert np.abs(out[2, 0][2][0] - out[2, 0][0]).max() < 1e-13 * np.abs(out[2, 0][0]).max()
+
+
 def test_fused_complex_transforms_are_the_default_and_leave_a_calculation_unchanged():
     st = util.silicon(displace=0.03)
     build = dict(ecut=12.0, kmesh=(2, 2, 2), kshift=(1, 1, 1), symmetry=False, nbands=8)

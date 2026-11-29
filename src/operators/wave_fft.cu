@@ -82,7 +82,7 @@ void WaveFft::to_real_gamma(const Cplx<R>* x, i64 w0, int nb, int nband, bool wi
 }
 
 template <class R>
-void WaveFft::to_slabs(const Cplx<R>* x, i64 w0, int nb, int nband, bool pair) {
+void WaveFft::to_slabs(const Cplx<R>* x, i64 w0, int nb, int nband, bool pair, const i64* sel) {
   LDFT_REQUIRE(kslab_, "to_slabs needs pruned grids of complex wavefunctions");
   const int nbox = pair ? 2 * nb : nb;
   // the buffer holds batch grids in double precision, twice as many in single
@@ -99,7 +99,7 @@ void WaveFft::to_slabs(const Cplx<R>* x, i64 w0, int nb, int nband, bool pair) {
   if (k_mx_ > 0) dev_.zero(bx + static_cast<i64>(fft_.n1() - k_mx_) * nbox * lay.yz, k_mx_ * slab);
   parallel_for(dev_, static_cast<i64>(nb) * npw, [=] __device__(i64 i) {
     const int g = static_cast<int>(i % npw);
-    const i64 j = i / npw, w = w0 + j;
+    const i64 j = i / npw, w = sel ? sel[w0 + j] : w0 + j;
     const int ik = static_cast<int>((w / nband) % nk);
     const i64 kg = static_cast<i64>(ik) * npw + g;
     const i32 idx = fidx[kg];
@@ -226,8 +226,8 @@ template void WaveFft::to_real_pair<double>(const c64*, i64, int, int);
 template void WaveFft::to_real_pair<float>(const c32*, i64, int, int);
 template void WaveFft::to_recip_pair<double>(int);
 template void WaveFft::to_recip_pair<float>(int);
-template void WaveFft::to_slabs<double>(const c64*, i64, int, int, bool);
-template void WaveFft::to_slabs<float>(const c32*, i64, int, int, bool);
+template void WaveFft::to_slabs<double>(const c64*, i64, int, int, bool, const i64*);
+template void WaveFft::to_slabs<float>(const c32*, i64, int, int, bool, const i64*);
 template void WaveFft::from_slabs<double>(int);
 template void WaveFft::from_slabs<float>(int);
 template void WaveFft::to_recip_gamma<double>(int, bool);

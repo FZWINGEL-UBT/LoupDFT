@@ -31,6 +31,22 @@ template <class R>
 void fused_x_local(const Device& dev, int nx, Cplx<R>* box, int nbox, i64 yz, int mx, const Cplx<R>* field, i64 n,
                    i64 first, i64 per_field, bool paired, bool coop = false);
 
+// The density of nbox complex wavefunctions whose y-z transforms are done (the grids laid out
+// [x][box][ny nz], the coefficients on the slabs |m_x| <= mx): the inverse transform along x of each line in
+// registers, and w[j] |psi_j(r)|^2 added in double precision to partial density j % ngroup, w[nbox] on the
+// device. Partial 0 is rho[n], partial g > 0 is part[g - 1][n] (n = nx yz). Each partial's lines belong to
+// one thread, which adds its grids in order: no atomics, and the same sums bit for bit from run to run.
+template <class R>
+void fused_x_density(const Device& dev, int nx, const Cplx<R>* box, int nbox, i64 yz, int mx, double* rho,
+                     double* part, int ngroup, const double* w, bool coop = false);
+
+// The same with the meta-GGA term: nb pairs of grids (psi_j, T psi_j) laid out [x][2 j + which][ny nz] add
+// w[j] |psi_j|^2 to the partial densities (rho, rpart) and w[j] Re(psi_j^* T psi_j) to those of tau (tau,
+// tpart), partial j % ngroup. One thread per line (no lane-split variant).
+template <class R>
+void fused_x_density_pair(const Device& dev, int nx, const Cplx<R>* box, int nb, i64 yz, int mx, double* rho,
+                          double* rpart, double* tau, double* tpart, int ngroup, const double* w);
+
 // Complex wavefunctions with the meta-GGA term: nb pairs of grids (psi_j, T psi_j) laid out
 // [x][2 j + which][ny nz]. In place:  psi -> a psi + t T psi,  T psi -> t psi  (the two lines of a (y, z)
 // exchange their samples inside a warp). Pair j takes the field (first + j) / per_field.

@@ -1,8 +1,10 @@
 #include "operators/density.hpp"
 
 #include <algorithm>
+#include <vector>
 
 #include "core/parallel_for.cuh"
+#include "operators/fused_x.hpp"
 
 namespace ldft {
 
@@ -73,6 +75,10 @@ void DensityBuilder::build(const Cplx<R>* x, const double* weight, int nband, do
     }
     return;
   }
+  if (wfft_.template fused_k<R>() && (!tau || tau_paired_)) {
+    build_fused_k(x, weight, nband, rho, tau);
+    return;
+  }
   if (tau && tau_paired_) {
     Cplx<R>* tbox = wfft_.pair_box<R>();
     const int pbatch = wfft_.pair_batch<R>();
@@ -128,6 +134,75 @@ void DensityBuilder::build(const Cplx<R>* x, const double* weight, int nband, do
   }
 }
 
+template <class R>
+void DensityBuilder::build_fused_k(const Cplx<R>* x, const double* weight, int nband, double* rho, double* tau) {
+  const int nk = basis_.nk();
+  const i64 n = basis_.nfft();
+  const int nx = wfft_.fft().n1(), mx = wfft_.slab_mx();
+  const i64 yz = n / nx;
+  const i64 per_spin = static_cast<i64>(nk) * nband, total = nspin_ * per_spin;
+  const double inv_vol = 1.0 / basis_.lattice().volume();
+  // the wavefunctions with a weight, spin by spin (the empty bands of an insulator, those of a smearing that
+  // underflow, and the LDOS weights far from the Fermi level are exactly zero)
+  std::vector<double> w(total);
+  dev_.download(w.data(), weight, static_cast<std::size_t>(total) * sizeof(double));
+  std::vector<i64> sel, start(nspin_ + 1, 0);
+  for (int s = 0; s < nspin_; ++s) {
+    start[s] = static_cast<i64>(sel.size());
+    for (i64 i = s * per_spin; i < (s + 1) * per_spin; ++i)
+      if (w[i] != 0.0) sel.push_back(i);
+  }
+  start[nspin_] = static_cast<i64>(sel.size());
+  if (sel.empty()) return;
+  ArenaScope scope(dev_.arena());
+  i64* d_sel = dev_.arena().alloc<i64>(sel.size());
+  dev_.upload(d_sel, sel.data(), sel.size() * sizeof(i64));
+  // (wavefunctions per chunk: the buffer holds twice as many grids in single precision, and with tau
+  // each wavefunction takes two, psi and T psi)
+  const bool with_tau = tau != nullptr;
+  const int batch = with_tau ? wfft_.template pair_batch<R>()
+                             : static_cast<int>(sizeof(R) == sizeof(float) ? 2 * wfft_.batch() : wfft_.batch());
+  i64 most = 0;
+  for (int s = 0; s < nspin_; ++s) most = std::max(most, start[s + 1] - start[s]);
+  // partial densities: enough (y, z) lines for the device (about 64 Ki threads), at most 8 (7 grids of
+  // scratch per field), never more than a chunk has wavefunctions
+  const int ngroup = static_cast<int>(std::max<i64>(1, std::min<i64>({8, std::min<i64>(batch, most), (65536 + yz - 1) / yz})));
+  const std::size_t npart = static_cast<std::size_t>(ngroup - 1) * n;
+  double* part = ngroup > 1 ? dev_.arena().alloc<double>((with_tau ? 2 : 1) * npart) : nullptr;
+  double* tpart = part && with_tau ? part + npart : nullptr;
+  double* d_w = dev_.arena().alloc<double>(batch);
+  const Cplx<R>* box = wfft_.template box<R>();
+  const bool coop = wfft_.template coop<R>();
+  for (int s = 0; s < nspin_; ++s) {
+    if (start[s + 1] == start[s]) continue;
+    double* rho_s = rho + s * n;
+    double* tau_s = with_tau ? tau + s * n : nullptr;
+    if (part) dev_.zero(part, (with_tau ? 2 : 1) * npart * sizeof(double));
+    for (i64 c0 = start[s]; c0 < start[s + 1]; c0 += batch) {
+      const int nb = static_cast<int>(std::min<i64>(batch, start[s + 1] - c0));
+      wfft_.to_slabs(x, c0, nb, nband, with_tau, d_sel);
+      parallel_for(dev_, nb, [=] __device__(i64 j) { d_w[j] = weight[d_sel[c0 + j]] * inv_vol; });
+      if (with_tau) fused_x_density_pair(dev_, nx, box, nb, yz, mx, rho_s, part, tau_s, tpart, ngroup, d_w);
+      else fused_x_density(dev_, nx, box, nb, yz, mx, rho_s, part, ngroup, d_w, coop);
+    }
+    if (part) {
+      // the partials in a fixed order
+      parallel_for(dev_, n, [=] __device__(i64 r) {
+        double acc = rho_s[r];
+        for (int g = 1; g < ngroup; ++g) acc += part[(g - 1) * n + r];
+        rho_s[r] = acc;
+        if (!tpart) return;
+        double acc_t = tau_s[r];
+        for (int g = 1; g < ngroup; ++g) acc_t += tpart[(g - 1) * n + r];
+        tau_s[r] = acc_t;
+      });
+    }
+    if (with_tau) wfft_.add_laplacian(rho_s, tau_s, 0.25);
+  }
+}
+
+template void DensityBuilder::build_fused_k<double>(const c64*, const double*, int, double*, double*);
+template void DensityBuilder::build_fused_k<float>(const c32*, const double*, int, double*, double*);
 template void DensityBuilder::build<double>(const c64*, const double*, int, double*, double*, int);
 template void DensityBuilder::build<float>(const c32*, const double*, int, double*, double*, int);
 

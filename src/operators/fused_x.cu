@@ -32,6 +32,30 @@ void fused_x_pair(const Device& dev, int nx, Cplx<R>* box, int nb, i64 yz, int m
   fusedx::launch_pair(dev, nx, box, nb, yz, mx, field, n, first, per_field);
 }
 
+template <class R>
+void fused_x_density(const Device& dev, int nx, const Cplx<R>* box, int nbox, i64 yz, int mx, double* rho,
+                     double* part, int ngroup, const double* w, bool coop) {
+  LDFT_REQUIRE(nbox > 0 && yz > 0 && mx >= 0 && 2 * mx + 1 <= nx && ngroup >= 1 && (ngroup == 1 || part),
+               "fused x density: bad arguments");
+  fusedx::launch_density(dev, nx, box, nbox, yz, mx, rho, part, ngroup, nx * yz, w, coop);
+}
+
+template <class R>
+void fused_x_density_pair(const Device& dev, int nx, const Cplx<R>* box, int nb, i64 yz, int mx, double* rho,
+                          double* rpart, double* tau, double* tpart, int ngroup, const double* w) {
+  LDFT_REQUIRE(nb > 0 && yz > 0 && mx >= 0 && 2 * mx + 1 <= nx && ngroup >= 1 && (ngroup == 1 || (rpart && tpart)),
+               "fused x density: bad arguments");
+  fusedx::launch_density_pair(dev, nx, box, nb, yz, mx, rho, rpart, tau, tpart, ngroup, nx * yz, w);
+}
+
+template void fused_x_density_pair<float>(const Device&, int, const c32*, int, i64, int, double*, double*, double*,
+                                          double*, int, const double*);
+template void fused_x_density_pair<double>(const Device&, int, const c64*, int, i64, int, double*, double*, double*,
+                                           double*, int, const double*);
+template void fused_x_density<float>(const Device&, int, const c32*, int, i64, int, double*, double*, int,
+                                     const double*, bool);
+template void fused_x_density<double>(const Device&, int, const c64*, int, i64, int, double*, double*, int,
+                                      const double*, bool);
 template void fused_x_local<float>(const Device&, int, c32*, int, i64, int, const c32*, i64, i64, i64, bool, bool);
 template void fused_x_local<double>(const Device&, int, c64*, int, i64, int, const c64*, i64, i64, i64, bool, bool);
 template void fused_x_pair<float>(const Device&, int, c32*, int, i64, int, const c32*, i64, i64, i64);

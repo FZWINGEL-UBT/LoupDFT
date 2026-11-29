@@ -119,8 +119,9 @@ class WaveFft {
     return kslab_ && fused_ok_ && (fused_mode_ >= 2 || (fused_mode_ == 1 && sizeof(R) == sizeof(float)));
   }
   int slab_mx() const { return k_mx_; }
+  // sel (device, optional): the chunk's wavefunctions are sel[w0 .. w0 + nb) instead of w0 .. w0 + nb.
   template <class R>
-  void to_slabs(const Cplx<R>* x, i64 w0, int nb, int nband, bool pair);
+  void to_slabs(const Cplx<R>* x, i64 w0, int nb, int nband, bool pair, const i64* sel = nullptr);
   template <class R>
   void from_slabs(int nbox);
   // forward transform of the nbox boxes filled by to_real_gamma (and multiplied on the grid)

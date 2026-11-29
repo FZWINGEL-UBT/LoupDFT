@@ -127,6 +127,38 @@ struct PairOp {
   }
 };
 
+// The density of complex wavefunctions: acc[x * yz] += w |f|^2 (acc: the thread's own density line at
+// x = 0), in double precision. w = 0: no line.
+template <class R>
+struct DensityOp {
+  double* acc;
+  i64 yz;
+  double w;
+  __device__ __forceinline__ void operator()(Cplx<R> f, int x) const {
+    if (w != 0.0) {
+      const double re = f.re, im = f.im;
+      acc[x * yz] += w * (re * re + im * im);
+    }
+  }
+};
+
+// The pair (psi, T psi) of a complex wavefunction in lanes l and l + 16: the psi lane adds w |psi|^2 to its
+// density line, the T psi lane w Re(psi^* T psi) to its line of the kinetic energy density.
+template <class R>
+struct PairDensityOp {
+  double* acc;
+  i64 yz;
+  double w;
+  bool psi;
+  __device__ __forceinline__ void operator()(Cplx<R> f, int x) const {
+    const R ore = __shfl_xor_sync(0xffffffffu, f.re, 16), oim = __shfl_xor_sync(0xffffffffu, f.im, 16);
+    if (w != 0.0) {
+      const double re = f.re, im = f.im;
+      acc[x * yz] += w * (psi ? re * re + im * im : re * static_cast<double>(ore) + im * static_cast<double>(oim));
+    }
+  }
+};
+
 template <class R, class Op>
 __device__ __forceinline__ void fused_x_line_16(Cplx<R>* b, i64 pitch, int mx, const Op& op) {
   const Cplx<R> zero{0, 0};
@@ -194,6 +226,51 @@ __device__ __forceinline__ void fused_x_line_16(Cplx<R>* b, i64 pitch, int mx, c
   if (mx >= 3) b[13 * pitch] = f13;
   if (mx >= 2) b[14 * pitch] = f14;
   if (mx >= 1) b[15 * pitch] = f15;
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void fused_x_inv_16(const Cplx<R>* b, i64 pitch, int mx, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  Cplx<R> f0 = mx >= 0 ? b[0] : zero;
+  Cplx<R> f1 = mx >= 1 ? b[1 * pitch] : zero;
+  Cplx<R> f2 = mx >= 2 ? b[2 * pitch] : zero;
+  Cplx<R> f3 = mx >= 3 ? b[3 * pitch] : zero;
+  Cplx<R> f4 = mx >= 4 ? b[4 * pitch] : zero;
+  Cplx<R> f5 = mx >= 5 ? b[5 * pitch] : zero;
+  Cplx<R> f6 = mx >= 6 ? b[6 * pitch] : zero;
+  Cplx<R> f7 = mx >= 7 ? b[7 * pitch] : zero;
+  Cplx<R> f8 = mx >= 8 ? b[8 * pitch] : zero;
+  Cplx<R> f9 = mx >= 7 ? b[9 * pitch] : zero;
+  Cplx<R> f10 = mx >= 6 ? b[10 * pitch] : zero;
+  Cplx<R> f11 = mx >= 5 ? b[11 * pitch] : zero;
+  Cplx<R> f12 = mx >= 4 ? b[12 * pitch] : zero;
+  Cplx<R> f13 = mx >= 3 ? b[13 * pitch] : zero;
+  Cplx<R> f14 = mx >= 2 ? b[14 * pitch] : zero;
+  Cplx<R> f15 = mx >= 1 ? b[15 * pitch] : zero;
+  fx_r4p(f0, f4, f8, f12);
+  fx_r4p(f1, f5, f9, f13); f5 = fx_mul(f5, R(0.92387953251128674), R(0.38268343236508978)); f9 = fx_mul(f9, R(0.70710678118654757), R(0.70710678118654746)); f13 = fx_mul(f13, R(0.38268343236508984), R(0.92387953251128674));
+  fx_r4p(f2, f6, f10, f14); f6 = fx_mul(f6, R(0.70710678118654757), R(0.70710678118654746)); f10 = fx_rot(f10); f14 = fx_mul(f14, R(-0.70710678118654746), R(0.70710678118654757));
+  fx_r4p(f3, f7, f11, f15); f7 = fx_mul(f7, R(0.38268343236508984), R(0.92387953251128674)); f11 = fx_mul(f11, R(-0.70710678118654746), R(0.70710678118654757)); f15 = fx_mul(f15, R(-0.92387953251128685), R(-0.38268343236508967));
+  fx_r4p(f0, f1, f2, f3);
+  fx_r4p(f4, f5, f6, f7);
+  fx_r4p(f8, f9, f10, f11);
+  fx_r4p(f12, f13, f14, f15);
+  op(f0, 0);
+  op(f1, 4);
+  op(f2, 8);
+  op(f3, 12);
+  op(f4, 1);
+  op(f5, 5);
+  op(f6, 9);
+  op(f7, 13);
+  op(f8, 2);
+  op(f9, 6);
+  op(f10, 10);
+  op(f11, 14);
+  op(f12, 3);
+  op(f13, 7);
+  op(f14, 11);
+  op(f15, 15);
 }
 
 template <class R, class Op>
@@ -298,6 +375,68 @@ __device__ __forceinline__ void fused_x_line_18(Cplx<R>* b, i64 pitch, int mx, c
 }
 
 template <class R, class Op>
+__device__ __forceinline__ void fused_x_inv_18(const Cplx<R>* b, i64 pitch, int mx, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  Cplx<R> f0 = mx >= 0 ? b[0] : zero;
+  Cplx<R> f1 = mx >= 1 ? b[1 * pitch] : zero;
+  Cplx<R> f2 = mx >= 2 ? b[2 * pitch] : zero;
+  Cplx<R> f3 = mx >= 3 ? b[3 * pitch] : zero;
+  Cplx<R> f4 = mx >= 4 ? b[4 * pitch] : zero;
+  Cplx<R> f5 = mx >= 5 ? b[5 * pitch] : zero;
+  Cplx<R> f6 = mx >= 6 ? b[6 * pitch] : zero;
+  Cplx<R> f7 = mx >= 7 ? b[7 * pitch] : zero;
+  Cplx<R> f8 = mx >= 8 ? b[8 * pitch] : zero;
+  Cplx<R> f9 = mx >= 9 ? b[9 * pitch] : zero;
+  Cplx<R> f10 = mx >= 8 ? b[10 * pitch] : zero;
+  Cplx<R> f11 = mx >= 7 ? b[11 * pitch] : zero;
+  Cplx<R> f12 = mx >= 6 ? b[12 * pitch] : zero;
+  Cplx<R> f13 = mx >= 5 ? b[13 * pitch] : zero;
+  Cplx<R> f14 = mx >= 4 ? b[14 * pitch] : zero;
+  Cplx<R> f15 = mx >= 3 ? b[15 * pitch] : zero;
+  Cplx<R> f16 = mx >= 2 ? b[16 * pitch] : zero;
+  Cplx<R> f17 = mx >= 1 ? b[17 * pitch] : zero;
+  fx_r2(f0, f9);
+  fx_r2(f1, f10); f10 = fx_mul(f10, R(0.93969262078590843), R(0.34202014332566871));
+  fx_r2(f2, f11); f11 = fx_mul(f11, R(0.76604444311897801), R(0.64278760968653925));
+  fx_r2(f3, f12); f12 = fx_mul(f12, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f4, f13); f13 = fx_mul(f13, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r2(f5, f14); f14 = fx_mul(f14, R(-0.1736481776669303), R(0.98480775301220802));
+  fx_r2(f6, f15); f15 = fx_mul(f15, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r2(f7, f16); f16 = fx_mul(f16, R(-0.7660444431189779), R(0.64278760968653947));
+  fx_r2(f8, f17); f17 = fx_mul(f17, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f0, f3, f6, R(0.8660254037844386));
+  fx_r3(f1, f4, f7, R(0.8660254037844386)); f4 = fx_mul(f4, R(0.76604444311897801), R(0.64278760968653925)); f7 = fx_mul(f7, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f2, f5, f8, R(0.8660254037844386)); f5 = fx_mul(f5, R(0.17364817766693041), R(0.98480775301220802)); f8 = fx_mul(f8, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f0, f1, f2, R(0.8660254037844386));
+  fx_r3(f3, f4, f5, R(0.8660254037844386));
+  fx_r3(f6, f7, f8, R(0.8660254037844386));
+  fx_r3(f9, f12, f15, R(0.8660254037844386));
+  fx_r3(f10, f13, f16, R(0.8660254037844386)); f13 = fx_mul(f13, R(0.76604444311897801), R(0.64278760968653925)); f16 = fx_mul(f16, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f11, f14, f17, R(0.8660254037844386)); f14 = fx_mul(f14, R(0.17364817766693041), R(0.98480775301220802)); f17 = fx_mul(f17, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f9, f10, f11, R(0.8660254037844386));
+  fx_r3(f12, f13, f14, R(0.8660254037844386));
+  fx_r3(f15, f16, f17, R(0.8660254037844386));
+  op(f0, 0);
+  op(f1, 6);
+  op(f2, 12);
+  op(f3, 2);
+  op(f4, 8);
+  op(f5, 14);
+  op(f6, 4);
+  op(f7, 10);
+  op(f8, 16);
+  op(f9, 1);
+  op(f10, 7);
+  op(f11, 13);
+  op(f12, 3);
+  op(f13, 9);
+  op(f14, 15);
+  op(f15, 5);
+  op(f16, 11);
+  op(f17, 17);
+}
+
+template <class R, class Op>
 __device__ __forceinline__ void fused_x_line_20(Cplx<R>* b, i64 pitch, int mx, const Op& op) {
   const Cplx<R> zero{0, 0};
   Cplx<R> f0 = mx >= 0 ? b[0] : zero;
@@ -378,6 +517,60 @@ __device__ __forceinline__ void fused_x_line_20(Cplx<R>* b, i64 pitch, int mx, c
   if (mx >= 3) b[17 * pitch] = f17;
   if (mx >= 2) b[18 * pitch] = f18;
   if (mx >= 1) b[19 * pitch] = f19;
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void fused_x_inv_20(const Cplx<R>* b, i64 pitch, int mx, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  Cplx<R> f0 = mx >= 0 ? b[0] : zero;
+  Cplx<R> f1 = mx >= 1 ? b[1 * pitch] : zero;
+  Cplx<R> f2 = mx >= 2 ? b[2 * pitch] : zero;
+  Cplx<R> f3 = mx >= 3 ? b[3 * pitch] : zero;
+  Cplx<R> f4 = mx >= 4 ? b[4 * pitch] : zero;
+  Cplx<R> f5 = mx >= 5 ? b[5 * pitch] : zero;
+  Cplx<R> f6 = mx >= 6 ? b[6 * pitch] : zero;
+  Cplx<R> f7 = mx >= 7 ? b[7 * pitch] : zero;
+  Cplx<R> f8 = mx >= 8 ? b[8 * pitch] : zero;
+  Cplx<R> f9 = mx >= 9 ? b[9 * pitch] : zero;
+  Cplx<R> f10 = mx >= 10 ? b[10 * pitch] : zero;
+  Cplx<R> f11 = mx >= 9 ? b[11 * pitch] : zero;
+  Cplx<R> f12 = mx >= 8 ? b[12 * pitch] : zero;
+  Cplx<R> f13 = mx >= 7 ? b[13 * pitch] : zero;
+  Cplx<R> f14 = mx >= 6 ? b[14 * pitch] : zero;
+  Cplx<R> f15 = mx >= 5 ? b[15 * pitch] : zero;
+  Cplx<R> f16 = mx >= 4 ? b[16 * pitch] : zero;
+  Cplx<R> f17 = mx >= 3 ? b[17 * pitch] : zero;
+  Cplx<R> f18 = mx >= 2 ? b[18 * pitch] : zero;
+  Cplx<R> f19 = mx >= 1 ? b[19 * pitch] : zero;
+  fx_r4p(f0, f5, f10, f15);
+  fx_r4p(f1, f6, f11, f16); f6 = fx_mul(f6, R(0.95105651629515353), R(0.3090169943749474)); f11 = fx_mul(f11, R(0.80901699437494745), R(0.58778525229247314)); f16 = fx_mul(f16, R(0.58778525229247314), R(0.80901699437494745));
+  fx_r4p(f2, f7, f12, f17); f7 = fx_mul(f7, R(0.80901699437494745), R(0.58778525229247314)); f12 = fx_mul(f12, R(0.30901699437494745), R(0.95105651629515353)); f17 = fx_mul(f17, R(-0.30901699437494734), R(0.95105651629515364));
+  fx_r4p(f3, f8, f13, f18); f8 = fx_mul(f8, R(0.58778525229247314), R(0.80901699437494745)); f13 = fx_mul(f13, R(-0.30901699437494734), R(0.95105651629515364)); f18 = fx_mul(f18, R(-0.95105651629515353), R(0.30901699437494751));
+  fx_r4p(f4, f9, f14, f19); f9 = fx_mul(f9, R(0.30901699437494745), R(0.95105651629515353)); f14 = fx_mul(f14, R(-0.80901699437494734), R(0.58778525229247325)); f19 = fx_mul(f19, R(-0.80901699437494756), R(-0.58778525229247303));
+  fx_r5(f0, f1, f2, f3, f4, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f5, f6, f7, f8, f9, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f10, f11, f12, f13, f14, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f15, f16, f17, f18, f19, R(0.95105651629515353), R(0.58778525229247325));
+  op(f0, 0);
+  op(f1, 4);
+  op(f2, 8);
+  op(f3, 12);
+  op(f4, 16);
+  op(f5, 1);
+  op(f6, 5);
+  op(f7, 9);
+  op(f8, 13);
+  op(f9, 17);
+  op(f10, 2);
+  op(f11, 6);
+  op(f12, 10);
+  op(f13, 14);
+  op(f14, 18);
+  op(f15, 3);
+  op(f16, 7);
+  op(f17, 11);
+  op(f18, 15);
+  op(f19, 19);
 }
 
 template <class R, class Op>
@@ -510,6 +703,85 @@ __device__ __forceinline__ void fused_x_line_24(Cplx<R>* b, i64 pitch, int mx, c
 }
 
 template <class R, class Op>
+__device__ __forceinline__ void fused_x_inv_24(const Cplx<R>* b, i64 pitch, int mx, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  Cplx<R> f0 = mx >= 0 ? b[0] : zero;
+  Cplx<R> f1 = mx >= 1 ? b[1 * pitch] : zero;
+  Cplx<R> f2 = mx >= 2 ? b[2 * pitch] : zero;
+  Cplx<R> f3 = mx >= 3 ? b[3 * pitch] : zero;
+  Cplx<R> f4 = mx >= 4 ? b[4 * pitch] : zero;
+  Cplx<R> f5 = mx >= 5 ? b[5 * pitch] : zero;
+  Cplx<R> f6 = mx >= 6 ? b[6 * pitch] : zero;
+  Cplx<R> f7 = mx >= 7 ? b[7 * pitch] : zero;
+  Cplx<R> f8 = mx >= 8 ? b[8 * pitch] : zero;
+  Cplx<R> f9 = mx >= 9 ? b[9 * pitch] : zero;
+  Cplx<R> f10 = mx >= 10 ? b[10 * pitch] : zero;
+  Cplx<R> f11 = mx >= 11 ? b[11 * pitch] : zero;
+  Cplx<R> f12 = mx >= 12 ? b[12 * pitch] : zero;
+  Cplx<R> f13 = mx >= 11 ? b[13 * pitch] : zero;
+  Cplx<R> f14 = mx >= 10 ? b[14 * pitch] : zero;
+  Cplx<R> f15 = mx >= 9 ? b[15 * pitch] : zero;
+  Cplx<R> f16 = mx >= 8 ? b[16 * pitch] : zero;
+  Cplx<R> f17 = mx >= 7 ? b[17 * pitch] : zero;
+  Cplx<R> f18 = mx >= 6 ? b[18 * pitch] : zero;
+  Cplx<R> f19 = mx >= 5 ? b[19 * pitch] : zero;
+  Cplx<R> f20 = mx >= 4 ? b[20 * pitch] : zero;
+  Cplx<R> f21 = mx >= 3 ? b[21 * pitch] : zero;
+  Cplx<R> f22 = mx >= 2 ? b[22 * pitch] : zero;
+  Cplx<R> f23 = mx >= 1 ? b[23 * pitch] : zero;
+  fx_r4p(f0, f6, f12, f18);
+  fx_r4p(f1, f7, f13, f19); f7 = fx_mul(f7, R(0.96592582628906831), R(0.25881904510252074)); f13 = fx_mul(f13, R(0.86602540378443871), R(0.49999999999999994)); f19 = fx_mul(f19, R(0.70710678118654757), R(0.70710678118654746));
+  fx_r4p(f2, f8, f14, f20); f8 = fx_mul(f8, R(0.86602540378443871), R(0.49999999999999994)); f14 = fx_mul(f14, R(0.50000000000000011), R(0.8660254037844386)); f20 = fx_rot(f20);
+  fx_r4p(f3, f9, f15, f21); f9 = fx_mul(f9, R(0.70710678118654757), R(0.70710678118654746)); f15 = fx_rot(f15); f21 = fx_mul(f21, R(-0.70710678118654746), R(0.70710678118654757));
+  fx_r4p(f4, f10, f16, f22); f10 = fx_mul(f10, R(0.50000000000000011), R(0.8660254037844386)); f16 = fx_mul(f16, R(-0.49999999999999978), R(0.86602540378443871)); f22 = fx_neg(f22);
+  fx_r4p(f5, f11, f17, f23); f11 = fx_mul(f11, R(0.25881904510252074), R(0.96592582628906831)); f17 = fx_mul(f17, R(-0.86602540378443871), R(0.49999999999999994)); f23 = fx_mul(f23, R(-0.70710678118654791), R(-0.70710678118654713));
+  fx_r2(f0, f3);
+  fx_r2(f1, f4); f4 = fx_mul(f4, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f2, f5); f5 = fx_mul(f5, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r3(f0, f1, f2, R(0.8660254037844386));
+  fx_r3(f3, f4, f5, R(0.8660254037844386));
+  fx_r2(f6, f9);
+  fx_r2(f7, f10); f10 = fx_mul(f10, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f8, f11); f11 = fx_mul(f11, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r3(f6, f7, f8, R(0.8660254037844386));
+  fx_r3(f9, f10, f11, R(0.8660254037844386));
+  fx_r2(f12, f15);
+  fx_r2(f13, f16); f16 = fx_mul(f16, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f14, f17); f17 = fx_mul(f17, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r3(f12, f13, f14, R(0.8660254037844386));
+  fx_r3(f15, f16, f17, R(0.8660254037844386));
+  fx_r2(f18, f21);
+  fx_r2(f19, f22); f22 = fx_mul(f22, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f20, f23); f23 = fx_mul(f23, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r3(f18, f19, f20, R(0.8660254037844386));
+  fx_r3(f21, f22, f23, R(0.8660254037844386));
+  op(f0, 0);
+  op(f1, 8);
+  op(f2, 16);
+  op(f3, 4);
+  op(f4, 12);
+  op(f5, 20);
+  op(f6, 1);
+  op(f7, 9);
+  op(f8, 17);
+  op(f9, 5);
+  op(f10, 13);
+  op(f11, 21);
+  op(f12, 2);
+  op(f13, 10);
+  op(f14, 18);
+  op(f15, 6);
+  op(f16, 14);
+  op(f17, 22);
+  op(f18, 3);
+  op(f19, 11);
+  op(f20, 19);
+  op(f21, 7);
+  op(f22, 15);
+  op(f23, 23);
+}
+
+template <class R, class Op>
 __device__ __forceinline__ void fused_x_line_25(Cplx<R>* b, i64 pitch, int mx, const Op& op) {
   const Cplx<R> zero{0, 0};
   Cplx<R> f0 = mx >= 0 ? b[0] : zero;
@@ -607,6 +879,71 @@ __device__ __forceinline__ void fused_x_line_25(Cplx<R>* b, i64 pitch, int mx, c
   if (mx >= 3) b[22 * pitch] = f22;
   if (mx >= 2) b[23 * pitch] = f23;
   if (mx >= 1) b[24 * pitch] = f24;
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void fused_x_inv_25(const Cplx<R>* b, i64 pitch, int mx, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  Cplx<R> f0 = mx >= 0 ? b[0] : zero;
+  Cplx<R> f1 = mx >= 1 ? b[1 * pitch] : zero;
+  Cplx<R> f2 = mx >= 2 ? b[2 * pitch] : zero;
+  Cplx<R> f3 = mx >= 3 ? b[3 * pitch] : zero;
+  Cplx<R> f4 = mx >= 4 ? b[4 * pitch] : zero;
+  Cplx<R> f5 = mx >= 5 ? b[5 * pitch] : zero;
+  Cplx<R> f6 = mx >= 6 ? b[6 * pitch] : zero;
+  Cplx<R> f7 = mx >= 7 ? b[7 * pitch] : zero;
+  Cplx<R> f8 = mx >= 8 ? b[8 * pitch] : zero;
+  Cplx<R> f9 = mx >= 9 ? b[9 * pitch] : zero;
+  Cplx<R> f10 = mx >= 10 ? b[10 * pitch] : zero;
+  Cplx<R> f11 = mx >= 11 ? b[11 * pitch] : zero;
+  Cplx<R> f12 = mx >= 12 ? b[12 * pitch] : zero;
+  Cplx<R> f13 = mx >= 12 ? b[13 * pitch] : zero;
+  Cplx<R> f14 = mx >= 11 ? b[14 * pitch] : zero;
+  Cplx<R> f15 = mx >= 10 ? b[15 * pitch] : zero;
+  Cplx<R> f16 = mx >= 9 ? b[16 * pitch] : zero;
+  Cplx<R> f17 = mx >= 8 ? b[17 * pitch] : zero;
+  Cplx<R> f18 = mx >= 7 ? b[18 * pitch] : zero;
+  Cplx<R> f19 = mx >= 6 ? b[19 * pitch] : zero;
+  Cplx<R> f20 = mx >= 5 ? b[20 * pitch] : zero;
+  Cplx<R> f21 = mx >= 4 ? b[21 * pitch] : zero;
+  Cplx<R> f22 = mx >= 3 ? b[22 * pitch] : zero;
+  Cplx<R> f23 = mx >= 2 ? b[23 * pitch] : zero;
+  Cplx<R> f24 = mx >= 1 ? b[24 * pitch] : zero;
+  fx_r5(f0, f5, f10, f15, f20, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f1, f6, f11, f16, f21, R(0.95105651629515353), R(0.58778525229247325)); f6 = fx_mul(f6, R(0.96858316112863108), R(0.24868988716485479)); f11 = fx_mul(f11, R(0.87630668004386358), R(0.48175367410171532)); f16 = fx_mul(f16, R(0.72896862742141155), R(0.68454710592868862)); f21 = fx_mul(f21, R(0.53582679497899655), R(0.84432792550201508));
+  fx_r5(f2, f7, f12, f17, f22, R(0.95105651629515353), R(0.58778525229247325)); f7 = fx_mul(f7, R(0.87630668004386358), R(0.48175367410171532)); f12 = fx_mul(f12, R(0.53582679497899655), R(0.84432792550201508)); f17 = fx_mul(f17, R(0.062790519529313527), R(0.99802672842827156)); f22 = fx_mul(f22, R(-0.42577929156507272), R(0.90482705246601947));
+  fx_r5(f3, f8, f13, f18, f23, R(0.95105651629515353), R(0.58778525229247325)); f8 = fx_mul(f8, R(0.72896862742141155), R(0.68454710592868862)); f13 = fx_mul(f13, R(0.062790519529313527), R(0.99802672842827156)); f18 = fx_mul(f18, R(-0.63742398974868975), R(0.77051324277578925)); f23 = fx_mul(f23, R(-0.99211470131447776), R(0.12533323356430454));
+  fx_r5(f4, f9, f14, f19, f24, R(0.95105651629515353), R(0.58778525229247325)); f9 = fx_mul(f9, R(0.53582679497899655), R(0.84432792550201508)); f14 = fx_mul(f14, R(-0.42577929156507272), R(0.90482705246601947)); f19 = fx_mul(f19, R(-0.99211470131447776), R(0.12533323356430454)); f24 = fx_mul(f24, R(-0.63742398974868952), R(-0.77051324277578936));
+  fx_r5(f0, f1, f2, f3, f4, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f5, f6, f7, f8, f9, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f10, f11, f12, f13, f14, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f15, f16, f17, f18, f19, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f20, f21, f22, f23, f24, R(0.95105651629515353), R(0.58778525229247325));
+  op(f0, 0);
+  op(f1, 5);
+  op(f2, 10);
+  op(f3, 15);
+  op(f4, 20);
+  op(f5, 1);
+  op(f6, 6);
+  op(f7, 11);
+  op(f8, 16);
+  op(f9, 21);
+  op(f10, 2);
+  op(f11, 7);
+  op(f12, 12);
+  op(f13, 17);
+  op(f14, 22);
+  op(f15, 3);
+  op(f16, 8);
+  op(f17, 13);
+  op(f18, 18);
+  op(f19, 23);
+  op(f20, 4);
+  op(f21, 9);
+  op(f22, 14);
+  op(f23, 19);
+  op(f24, 24);
 }
 
 template <class R, class Op>
@@ -747,6 +1084,92 @@ __device__ __forceinline__ void fused_x_line_27(Cplx<R>* b, i64 pitch, int mx, c
   if (mx >= 3) b[24 * pitch] = f24;
   if (mx >= 2) b[25 * pitch] = f25;
   if (mx >= 1) b[26 * pitch] = f26;
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void fused_x_inv_27(const Cplx<R>* b, i64 pitch, int mx, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  Cplx<R> f0 = mx >= 0 ? b[0] : zero;
+  Cplx<R> f1 = mx >= 1 ? b[1 * pitch] : zero;
+  Cplx<R> f2 = mx >= 2 ? b[2 * pitch] : zero;
+  Cplx<R> f3 = mx >= 3 ? b[3 * pitch] : zero;
+  Cplx<R> f4 = mx >= 4 ? b[4 * pitch] : zero;
+  Cplx<R> f5 = mx >= 5 ? b[5 * pitch] : zero;
+  Cplx<R> f6 = mx >= 6 ? b[6 * pitch] : zero;
+  Cplx<R> f7 = mx >= 7 ? b[7 * pitch] : zero;
+  Cplx<R> f8 = mx >= 8 ? b[8 * pitch] : zero;
+  Cplx<R> f9 = mx >= 9 ? b[9 * pitch] : zero;
+  Cplx<R> f10 = mx >= 10 ? b[10 * pitch] : zero;
+  Cplx<R> f11 = mx >= 11 ? b[11 * pitch] : zero;
+  Cplx<R> f12 = mx >= 12 ? b[12 * pitch] : zero;
+  Cplx<R> f13 = mx >= 13 ? b[13 * pitch] : zero;
+  Cplx<R> f14 = mx >= 13 ? b[14 * pitch] : zero;
+  Cplx<R> f15 = mx >= 12 ? b[15 * pitch] : zero;
+  Cplx<R> f16 = mx >= 11 ? b[16 * pitch] : zero;
+  Cplx<R> f17 = mx >= 10 ? b[17 * pitch] : zero;
+  Cplx<R> f18 = mx >= 9 ? b[18 * pitch] : zero;
+  Cplx<R> f19 = mx >= 8 ? b[19 * pitch] : zero;
+  Cplx<R> f20 = mx >= 7 ? b[20 * pitch] : zero;
+  Cplx<R> f21 = mx >= 6 ? b[21 * pitch] : zero;
+  Cplx<R> f22 = mx >= 5 ? b[22 * pitch] : zero;
+  Cplx<R> f23 = mx >= 4 ? b[23 * pitch] : zero;
+  Cplx<R> f24 = mx >= 3 ? b[24 * pitch] : zero;
+  Cplx<R> f25 = mx >= 2 ? b[25 * pitch] : zero;
+  Cplx<R> f26 = mx >= 1 ? b[26 * pitch] : zero;
+  fx_r3(f0, f9, f18, R(0.8660254037844386));
+  fx_r3(f1, f10, f19, R(0.8660254037844386)); f10 = fx_mul(f10, R(0.97304487057982381), R(0.23061587074244017)); f19 = fx_mul(f19, R(0.89363264032341228), R(0.44879918020046217));
+  fx_r3(f2, f11, f20, R(0.8660254037844386)); f11 = fx_mul(f11, R(0.89363264032341228), R(0.44879918020046217)); f20 = fx_mul(f20, R(0.59715859170278618), R(0.80212319275504373));
+  fx_r3(f3, f12, f21, R(0.8660254037844386)); f12 = fx_mul(f12, R(0.76604444311897801), R(0.64278760968653925)); f21 = fx_mul(f21, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f4, f13, f22, R(0.8660254037844386)); f13 = fx_mul(f13, R(0.59715859170278618), R(0.80212319275504373)); f22 = fx_mul(f22, R(-0.28680323271109021), R(0.9579895123154889));
+  fx_r3(f5, f14, f23, R(0.8660254037844386)); f14 = fx_mul(f14, R(0.3960797660391569), R(0.918216106880274)); f23 = fx_mul(f23, R(-0.68624163786873349), R(0.72737364157304885));
+  fx_r3(f6, f15, f24, R(0.8660254037844386)); f15 = fx_mul(f15, R(0.17364817766693041), R(0.98480775301220802)); f24 = fx_mul(f24, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f7, f16, f25, R(0.8660254037844386)); f16 = fx_mul(f16, R(-0.058144828910475774), R(0.99830815827126818)); f25 = fx_mul(f25, R(-0.99323835774194302), R(-0.11609291412523012));
+  fx_r3(f8, f17, f26, R(0.8660254037844386)); f17 = fx_mul(f17, R(-0.28680323271109021), R(0.9579895123154889)); f26 = fx_mul(f26, R(-0.83548781141293649), R(-0.54950897807080601));
+  fx_r3(f0, f3, f6, R(0.8660254037844386));
+  fx_r3(f1, f4, f7, R(0.8660254037844386)); f4 = fx_mul(f4, R(0.76604444311897801), R(0.64278760968653925)); f7 = fx_mul(f7, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f2, f5, f8, R(0.8660254037844386)); f5 = fx_mul(f5, R(0.17364817766693041), R(0.98480775301220802)); f8 = fx_mul(f8, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f0, f1, f2, R(0.8660254037844386));
+  fx_r3(f3, f4, f5, R(0.8660254037844386));
+  fx_r3(f6, f7, f8, R(0.8660254037844386));
+  fx_r3(f9, f12, f15, R(0.8660254037844386));
+  fx_r3(f10, f13, f16, R(0.8660254037844386)); f13 = fx_mul(f13, R(0.76604444311897801), R(0.64278760968653925)); f16 = fx_mul(f16, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f11, f14, f17, R(0.8660254037844386)); f14 = fx_mul(f14, R(0.17364817766693041), R(0.98480775301220802)); f17 = fx_mul(f17, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f9, f10, f11, R(0.8660254037844386));
+  fx_r3(f12, f13, f14, R(0.8660254037844386));
+  fx_r3(f15, f16, f17, R(0.8660254037844386));
+  fx_r3(f18, f21, f24, R(0.8660254037844386));
+  fx_r3(f19, f22, f25, R(0.8660254037844386)); f22 = fx_mul(f22, R(0.76604444311897801), R(0.64278760968653925)); f25 = fx_mul(f25, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f20, f23, f26, R(0.8660254037844386)); f23 = fx_mul(f23, R(0.17364817766693041), R(0.98480775301220802)); f26 = fx_mul(f26, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f18, f19, f20, R(0.8660254037844386));
+  fx_r3(f21, f22, f23, R(0.8660254037844386));
+  fx_r3(f24, f25, f26, R(0.8660254037844386));
+  op(f0, 0);
+  op(f1, 9);
+  op(f2, 18);
+  op(f3, 3);
+  op(f4, 12);
+  op(f5, 21);
+  op(f6, 6);
+  op(f7, 15);
+  op(f8, 24);
+  op(f9, 1);
+  op(f10, 10);
+  op(f11, 19);
+  op(f12, 4);
+  op(f13, 13);
+  op(f14, 22);
+  op(f15, 7);
+  op(f16, 16);
+  op(f17, 25);
+  op(f18, 2);
+  op(f19, 11);
+  op(f20, 20);
+  op(f21, 5);
+  op(f22, 14);
+  op(f23, 23);
+  op(f24, 8);
+  op(f25, 17);
+  op(f26, 26);
 }
 
 template <class R, class Op>
@@ -904,6 +1327,102 @@ __device__ __forceinline__ void fused_x_line_30(Cplx<R>* b, i64 pitch, int mx, c
   if (mx >= 3) b[27 * pitch] = f27;
   if (mx >= 2) b[28 * pitch] = f28;
   if (mx >= 1) b[29 * pitch] = f29;
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void fused_x_inv_30(const Cplx<R>* b, i64 pitch, int mx, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  Cplx<R> f0 = mx >= 0 ? b[0] : zero;
+  Cplx<R> f1 = mx >= 1 ? b[1 * pitch] : zero;
+  Cplx<R> f2 = mx >= 2 ? b[2 * pitch] : zero;
+  Cplx<R> f3 = mx >= 3 ? b[3 * pitch] : zero;
+  Cplx<R> f4 = mx >= 4 ? b[4 * pitch] : zero;
+  Cplx<R> f5 = mx >= 5 ? b[5 * pitch] : zero;
+  Cplx<R> f6 = mx >= 6 ? b[6 * pitch] : zero;
+  Cplx<R> f7 = mx >= 7 ? b[7 * pitch] : zero;
+  Cplx<R> f8 = mx >= 8 ? b[8 * pitch] : zero;
+  Cplx<R> f9 = mx >= 9 ? b[9 * pitch] : zero;
+  Cplx<R> f10 = mx >= 10 ? b[10 * pitch] : zero;
+  Cplx<R> f11 = mx >= 11 ? b[11 * pitch] : zero;
+  Cplx<R> f12 = mx >= 12 ? b[12 * pitch] : zero;
+  Cplx<R> f13 = mx >= 13 ? b[13 * pitch] : zero;
+  Cplx<R> f14 = mx >= 14 ? b[14 * pitch] : zero;
+  Cplx<R> f15 = mx >= 15 ? b[15 * pitch] : zero;
+  Cplx<R> f16 = mx >= 14 ? b[16 * pitch] : zero;
+  Cplx<R> f17 = mx >= 13 ? b[17 * pitch] : zero;
+  Cplx<R> f18 = mx >= 12 ? b[18 * pitch] : zero;
+  Cplx<R> f19 = mx >= 11 ? b[19 * pitch] : zero;
+  Cplx<R> f20 = mx >= 10 ? b[20 * pitch] : zero;
+  Cplx<R> f21 = mx >= 9 ? b[21 * pitch] : zero;
+  Cplx<R> f22 = mx >= 8 ? b[22 * pitch] : zero;
+  Cplx<R> f23 = mx >= 7 ? b[23 * pitch] : zero;
+  Cplx<R> f24 = mx >= 6 ? b[24 * pitch] : zero;
+  Cplx<R> f25 = mx >= 5 ? b[25 * pitch] : zero;
+  Cplx<R> f26 = mx >= 4 ? b[26 * pitch] : zero;
+  Cplx<R> f27 = mx >= 3 ? b[27 * pitch] : zero;
+  Cplx<R> f28 = mx >= 2 ? b[28 * pitch] : zero;
+  Cplx<R> f29 = mx >= 1 ? b[29 * pitch] : zero;
+  fx_r2(f0, f15);
+  fx_r2(f1, f16); f16 = fx_mul(f16, R(0.97814760073380569), R(0.20791169081775931));
+  fx_r2(f2, f17); f17 = fx_mul(f17, R(0.91354545764260087), R(0.40673664307580015));
+  fx_r2(f3, f18); f18 = fx_mul(f18, R(0.80901699437494745), R(0.58778525229247314));
+  fx_r2(f4, f19); f19 = fx_mul(f19, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r2(f5, f20); f20 = fx_mul(f20, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f6, f21); f21 = fx_mul(f21, R(0.30901699437494745), R(0.95105651629515353));
+  fx_r2(f7, f22); f22 = fx_mul(f22, R(0.10452846326765346), R(0.99452189536827329));
+  fx_r2(f8, f23); f23 = fx_mul(f23, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r2(f9, f24); f24 = fx_mul(f24, R(-0.30901699437494734), R(0.95105651629515364));
+  fx_r2(f10, f25); f25 = fx_mul(f25, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r2(f11, f26); f26 = fx_mul(f26, R(-0.6691306063588579), R(0.74314482547739447));
+  fx_r2(f12, f27); f27 = fx_mul(f27, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r2(f13, f28); f28 = fx_mul(f28, R(-0.91354545764260098), R(0.40673664307580004));
+  fx_r2(f14, f29); f29 = fx_mul(f29, R(-0.97814760073380569), R(0.20791169081775931));
+  fx_r3(f0, f5, f10, R(0.8660254037844386));
+  fx_r3(f1, f6, f11, R(0.8660254037844386)); f6 = fx_mul(f6, R(0.91354545764260087), R(0.40673664307580015)); f11 = fx_mul(f11, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r3(f2, f7, f12, R(0.8660254037844386)); f7 = fx_mul(f7, R(0.66913060635885824), R(0.74314482547739413)); f12 = fx_mul(f12, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r3(f3, f8, f13, R(0.8660254037844386)); f8 = fx_mul(f8, R(0.30901699437494745), R(0.95105651629515353)); f13 = fx_mul(f13, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r3(f4, f9, f14, R(0.8660254037844386)); f9 = fx_mul(f9, R(-0.10452846326765333), R(0.9945218953682734)); f14 = fx_mul(f14, R(-0.97814760073380569), R(-0.20791169081775907));
+  fx_r5(f0, f1, f2, f3, f4, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f5, f6, f7, f8, f9, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f10, f11, f12, f13, f14, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r3(f15, f20, f25, R(0.8660254037844386));
+  fx_r3(f16, f21, f26, R(0.8660254037844386)); f21 = fx_mul(f21, R(0.91354545764260087), R(0.40673664307580015)); f26 = fx_mul(f26, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r3(f17, f22, f27, R(0.8660254037844386)); f22 = fx_mul(f22, R(0.66913060635885824), R(0.74314482547739413)); f27 = fx_mul(f27, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r3(f18, f23, f28, R(0.8660254037844386)); f23 = fx_mul(f23, R(0.30901699437494745), R(0.95105651629515353)); f28 = fx_mul(f28, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r3(f19, f24, f29, R(0.8660254037844386)); f24 = fx_mul(f24, R(-0.10452846326765333), R(0.9945218953682734)); f29 = fx_mul(f29, R(-0.97814760073380569), R(-0.20791169081775907));
+  fx_r5(f15, f16, f17, f18, f19, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f20, f21, f22, f23, f24, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f25, f26, f27, f28, f29, R(0.95105651629515353), R(0.58778525229247325));
+  op(f0, 0);
+  op(f1, 6);
+  op(f2, 12);
+  op(f3, 18);
+  op(f4, 24);
+  op(f5, 2);
+  op(f6, 8);
+  op(f7, 14);
+  op(f8, 20);
+  op(f9, 26);
+  op(f10, 4);
+  op(f11, 10);
+  op(f12, 16);
+  op(f13, 22);
+  op(f14, 28);
+  op(f15, 1);
+  op(f16, 7);
+  op(f17, 13);
+  op(f18, 19);
+  op(f19, 25);
+  op(f20, 3);
+  op(f21, 9);
+  op(f22, 15);
+  op(f23, 21);
+  op(f24, 27);
+  op(f25, 5);
+  op(f26, 11);
+  op(f27, 17);
+  op(f28, 23);
+  op(f29, 29);
 }
 
 template <class R, class Op>
@@ -1069,6 +1588,107 @@ __device__ __forceinline__ void fused_x_line_32(Cplx<R>* b, i64 pitch, int mx, c
   if (mx >= 3) b[29 * pitch] = f29;
   if (mx >= 2) b[30 * pitch] = f30;
   if (mx >= 1) b[31 * pitch] = f31;
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void fused_x_inv_32(const Cplx<R>* b, i64 pitch, int mx, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  Cplx<R> f0 = mx >= 0 ? b[0] : zero;
+  Cplx<R> f1 = mx >= 1 ? b[1 * pitch] : zero;
+  Cplx<R> f2 = mx >= 2 ? b[2 * pitch] : zero;
+  Cplx<R> f3 = mx >= 3 ? b[3 * pitch] : zero;
+  Cplx<R> f4 = mx >= 4 ? b[4 * pitch] : zero;
+  Cplx<R> f5 = mx >= 5 ? b[5 * pitch] : zero;
+  Cplx<R> f6 = mx >= 6 ? b[6 * pitch] : zero;
+  Cplx<R> f7 = mx >= 7 ? b[7 * pitch] : zero;
+  Cplx<R> f8 = mx >= 8 ? b[8 * pitch] : zero;
+  Cplx<R> f9 = mx >= 9 ? b[9 * pitch] : zero;
+  Cplx<R> f10 = mx >= 10 ? b[10 * pitch] : zero;
+  Cplx<R> f11 = mx >= 11 ? b[11 * pitch] : zero;
+  Cplx<R> f12 = mx >= 12 ? b[12 * pitch] : zero;
+  Cplx<R> f13 = mx >= 13 ? b[13 * pitch] : zero;
+  Cplx<R> f14 = mx >= 14 ? b[14 * pitch] : zero;
+  Cplx<R> f15 = mx >= 15 ? b[15 * pitch] : zero;
+  Cplx<R> f16 = mx >= 16 ? b[16 * pitch] : zero;
+  Cplx<R> f17 = mx >= 15 ? b[17 * pitch] : zero;
+  Cplx<R> f18 = mx >= 14 ? b[18 * pitch] : zero;
+  Cplx<R> f19 = mx >= 13 ? b[19 * pitch] : zero;
+  Cplx<R> f20 = mx >= 12 ? b[20 * pitch] : zero;
+  Cplx<R> f21 = mx >= 11 ? b[21 * pitch] : zero;
+  Cplx<R> f22 = mx >= 10 ? b[22 * pitch] : zero;
+  Cplx<R> f23 = mx >= 9 ? b[23 * pitch] : zero;
+  Cplx<R> f24 = mx >= 8 ? b[24 * pitch] : zero;
+  Cplx<R> f25 = mx >= 7 ? b[25 * pitch] : zero;
+  Cplx<R> f26 = mx >= 6 ? b[26 * pitch] : zero;
+  Cplx<R> f27 = mx >= 5 ? b[27 * pitch] : zero;
+  Cplx<R> f28 = mx >= 4 ? b[28 * pitch] : zero;
+  Cplx<R> f29 = mx >= 3 ? b[29 * pitch] : zero;
+  Cplx<R> f30 = mx >= 2 ? b[30 * pitch] : zero;
+  Cplx<R> f31 = mx >= 1 ? b[31 * pitch] : zero;
+  fx_r4p(f0, f8, f16, f24);
+  fx_r4p(f1, f9, f17, f25); f9 = fx_mul(f9, R(0.98078528040323043), R(0.19509032201612825)); f17 = fx_mul(f17, R(0.92387953251128674), R(0.38268343236508978)); f25 = fx_mul(f25, R(0.83146961230254524), R(0.55557023301960218));
+  fx_r4p(f2, f10, f18, f26); f10 = fx_mul(f10, R(0.92387953251128674), R(0.38268343236508978)); f18 = fx_mul(f18, R(0.70710678118654757), R(0.70710678118654746)); f26 = fx_mul(f26, R(0.38268343236508984), R(0.92387953251128674));
+  fx_r4p(f3, f11, f19, f27); f11 = fx_mul(f11, R(0.83146961230254524), R(0.55557023301960218)); f19 = fx_mul(f19, R(0.38268343236508984), R(0.92387953251128674)); f27 = fx_mul(f27, R(-0.19509032201612819), R(0.98078528040323043));
+  fx_r4p(f4, f12, f20, f28); f12 = fx_mul(f12, R(0.70710678118654757), R(0.70710678118654746)); f20 = fx_rot(f20); f28 = fx_mul(f28, R(-0.70710678118654746), R(0.70710678118654757));
+  fx_r4p(f5, f13, f21, f29); f13 = fx_mul(f13, R(0.55557023301960229), R(0.83146961230254524)); f21 = fx_mul(f21, R(-0.38268343236508973), R(0.92387953251128674)); f29 = fx_mul(f29, R(-0.98078528040323043), R(0.19509032201612861));
+  fx_r4p(f6, f14, f22, f30); f14 = fx_mul(f14, R(0.38268343236508984), R(0.92387953251128674)); f22 = fx_mul(f22, R(-0.70710678118654746), R(0.70710678118654757)); f30 = fx_mul(f30, R(-0.92387953251128685), R(-0.38268343236508967));
+  fx_r4p(f7, f15, f23, f31); f15 = fx_mul(f15, R(0.19509032201612833), R(0.98078528040323043)); f23 = fx_mul(f23, R(-0.92387953251128674), R(0.38268343236508989)); f31 = fx_mul(f31, R(-0.55557023301960218), R(-0.83146961230254524));
+  fx_r4p(f0, f2, f4, f6);
+  fx_r4p(f1, f3, f5, f7); f3 = fx_mul(f3, R(0.70710678118654757), R(0.70710678118654746)); f5 = fx_rot(f5); f7 = fx_mul(f7, R(-0.70710678118654746), R(0.70710678118654757));
+  fx_r2(f0, f1);
+  fx_r2(f2, f3);
+  fx_r2(f4, f5);
+  fx_r2(f6, f7);
+  fx_r4p(f8, f10, f12, f14);
+  fx_r4p(f9, f11, f13, f15); f11 = fx_mul(f11, R(0.70710678118654757), R(0.70710678118654746)); f13 = fx_rot(f13); f15 = fx_mul(f15, R(-0.70710678118654746), R(0.70710678118654757));
+  fx_r2(f8, f9);
+  fx_r2(f10, f11);
+  fx_r2(f12, f13);
+  fx_r2(f14, f15);
+  fx_r4p(f16, f18, f20, f22);
+  fx_r4p(f17, f19, f21, f23); f19 = fx_mul(f19, R(0.70710678118654757), R(0.70710678118654746)); f21 = fx_rot(f21); f23 = fx_mul(f23, R(-0.70710678118654746), R(0.70710678118654757));
+  fx_r2(f16, f17);
+  fx_r2(f18, f19);
+  fx_r2(f20, f21);
+  fx_r2(f22, f23);
+  fx_r4p(f24, f26, f28, f30);
+  fx_r4p(f25, f27, f29, f31); f27 = fx_mul(f27, R(0.70710678118654757), R(0.70710678118654746)); f29 = fx_rot(f29); f31 = fx_mul(f31, R(-0.70710678118654746), R(0.70710678118654757));
+  fx_r2(f24, f25);
+  fx_r2(f26, f27);
+  fx_r2(f28, f29);
+  fx_r2(f30, f31);
+  op(f0, 0);
+  op(f1, 16);
+  op(f2, 4);
+  op(f3, 20);
+  op(f4, 8);
+  op(f5, 24);
+  op(f6, 12);
+  op(f7, 28);
+  op(f8, 1);
+  op(f9, 17);
+  op(f10, 5);
+  op(f11, 21);
+  op(f12, 9);
+  op(f13, 25);
+  op(f14, 13);
+  op(f15, 29);
+  op(f16, 2);
+  op(f17, 18);
+  op(f18, 6);
+  op(f19, 22);
+  op(f20, 10);
+  op(f21, 26);
+  op(f22, 14);
+  op(f23, 30);
+  op(f24, 3);
+  op(f25, 19);
+  op(f26, 7);
+  op(f27, 23);
+  op(f28, 11);
+  op(f29, 27);
+  op(f30, 15);
+  op(f31, 31);
 }
 
 template <class R, class Op>
@@ -1248,6 +1868,116 @@ __device__ __forceinline__ void fused_x_line_36(Cplx<R>* b, i64 pitch, int mx, c
   if (mx >= 3) b[33 * pitch] = f33;
   if (mx >= 2) b[34 * pitch] = f34;
   if (mx >= 1) b[35 * pitch] = f35;
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void fused_x_inv_36(const Cplx<R>* b, i64 pitch, int mx, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  Cplx<R> f0 = mx >= 0 ? b[0] : zero;
+  Cplx<R> f1 = mx >= 1 ? b[1 * pitch] : zero;
+  Cplx<R> f2 = mx >= 2 ? b[2 * pitch] : zero;
+  Cplx<R> f3 = mx >= 3 ? b[3 * pitch] : zero;
+  Cplx<R> f4 = mx >= 4 ? b[4 * pitch] : zero;
+  Cplx<R> f5 = mx >= 5 ? b[5 * pitch] : zero;
+  Cplx<R> f6 = mx >= 6 ? b[6 * pitch] : zero;
+  Cplx<R> f7 = mx >= 7 ? b[7 * pitch] : zero;
+  Cplx<R> f8 = mx >= 8 ? b[8 * pitch] : zero;
+  Cplx<R> f9 = mx >= 9 ? b[9 * pitch] : zero;
+  Cplx<R> f10 = mx >= 10 ? b[10 * pitch] : zero;
+  Cplx<R> f11 = mx >= 11 ? b[11 * pitch] : zero;
+  Cplx<R> f12 = mx >= 12 ? b[12 * pitch] : zero;
+  Cplx<R> f13 = mx >= 13 ? b[13 * pitch] : zero;
+  Cplx<R> f14 = mx >= 14 ? b[14 * pitch] : zero;
+  Cplx<R> f15 = mx >= 15 ? b[15 * pitch] : zero;
+  Cplx<R> f16 = mx >= 16 ? b[16 * pitch] : zero;
+  Cplx<R> f17 = mx >= 17 ? b[17 * pitch] : zero;
+  Cplx<R> f18 = mx >= 18 ? b[18 * pitch] : zero;
+  Cplx<R> f19 = mx >= 17 ? b[19 * pitch] : zero;
+  Cplx<R> f20 = mx >= 16 ? b[20 * pitch] : zero;
+  Cplx<R> f21 = mx >= 15 ? b[21 * pitch] : zero;
+  Cplx<R> f22 = mx >= 14 ? b[22 * pitch] : zero;
+  Cplx<R> f23 = mx >= 13 ? b[23 * pitch] : zero;
+  Cplx<R> f24 = mx >= 12 ? b[24 * pitch] : zero;
+  Cplx<R> f25 = mx >= 11 ? b[25 * pitch] : zero;
+  Cplx<R> f26 = mx >= 10 ? b[26 * pitch] : zero;
+  Cplx<R> f27 = mx >= 9 ? b[27 * pitch] : zero;
+  Cplx<R> f28 = mx >= 8 ? b[28 * pitch] : zero;
+  Cplx<R> f29 = mx >= 7 ? b[29 * pitch] : zero;
+  Cplx<R> f30 = mx >= 6 ? b[30 * pitch] : zero;
+  Cplx<R> f31 = mx >= 5 ? b[31 * pitch] : zero;
+  Cplx<R> f32 = mx >= 4 ? b[32 * pitch] : zero;
+  Cplx<R> f33 = mx >= 3 ? b[33 * pitch] : zero;
+  Cplx<R> f34 = mx >= 2 ? b[34 * pitch] : zero;
+  Cplx<R> f35 = mx >= 1 ? b[35 * pitch] : zero;
+  fx_r4p(f0, f9, f18, f27);
+  fx_r4p(f1, f10, f19, f28); f10 = fx_mul(f10, R(0.98480775301220802), R(0.17364817766693033)); f19 = fx_mul(f19, R(0.93969262078590843), R(0.34202014332566871)); f28 = fx_mul(f28, R(0.86602540378443871), R(0.49999999999999994));
+  fx_r4p(f2, f11, f20, f29); f11 = fx_mul(f11, R(0.93969262078590843), R(0.34202014332566871)); f20 = fx_mul(f20, R(0.76604444311897801), R(0.64278760968653925)); f29 = fx_mul(f29, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r4p(f3, f12, f21, f30); f12 = fx_mul(f12, R(0.86602540378443871), R(0.49999999999999994)); f21 = fx_mul(f21, R(0.50000000000000011), R(0.8660254037844386)); f30 = fx_rot(f30);
+  fx_r4p(f4, f13, f22, f31); f13 = fx_mul(f13, R(0.76604444311897801), R(0.64278760968653925)); f22 = fx_mul(f22, R(0.17364817766693041), R(0.98480775301220802)); f31 = fx_mul(f31, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r4p(f5, f14, f23, f32); f14 = fx_mul(f14, R(0.64278760968653936), R(0.76604444311897801)); f23 = fx_mul(f23, R(-0.1736481776669303), R(0.98480775301220802)); f32 = fx_mul(f32, R(-0.86602540378443849), R(0.50000000000000033));
+  fx_r4p(f6, f15, f24, f33); f15 = fx_mul(f15, R(0.50000000000000011), R(0.8660254037844386)); f24 = fx_mul(f24, R(-0.49999999999999978), R(0.86602540378443871)); f33 = fx_neg(f33);
+  fx_r4p(f7, f16, f25, f34); f16 = fx_mul(f16, R(0.34202014332566882), R(0.93969262078590832)); f25 = fx_mul(f25, R(-0.7660444431189779), R(0.64278760968653947)); f34 = fx_mul(f34, R(-0.8660254037844386), R(-0.50000000000000011));
+  fx_r4p(f8, f17, f26, f35); f17 = fx_mul(f17, R(0.17364817766693041), R(0.98480775301220802)); f26 = fx_mul(f26, R(-0.93969262078590832), R(0.34202014332566888)); f35 = fx_mul(f35, R(-0.50000000000000044), R(-0.86602540378443837));
+  fx_r3(f0, f3, f6, R(0.8660254037844386));
+  fx_r3(f1, f4, f7, R(0.8660254037844386)); f4 = fx_mul(f4, R(0.76604444311897801), R(0.64278760968653925)); f7 = fx_mul(f7, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f2, f5, f8, R(0.8660254037844386)); f5 = fx_mul(f5, R(0.17364817766693041), R(0.98480775301220802)); f8 = fx_mul(f8, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f0, f1, f2, R(0.8660254037844386));
+  fx_r3(f3, f4, f5, R(0.8660254037844386));
+  fx_r3(f6, f7, f8, R(0.8660254037844386));
+  fx_r3(f9, f12, f15, R(0.8660254037844386));
+  fx_r3(f10, f13, f16, R(0.8660254037844386)); f13 = fx_mul(f13, R(0.76604444311897801), R(0.64278760968653925)); f16 = fx_mul(f16, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f11, f14, f17, R(0.8660254037844386)); f14 = fx_mul(f14, R(0.17364817766693041), R(0.98480775301220802)); f17 = fx_mul(f17, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f9, f10, f11, R(0.8660254037844386));
+  fx_r3(f12, f13, f14, R(0.8660254037844386));
+  fx_r3(f15, f16, f17, R(0.8660254037844386));
+  fx_r3(f18, f21, f24, R(0.8660254037844386));
+  fx_r3(f19, f22, f25, R(0.8660254037844386)); f22 = fx_mul(f22, R(0.76604444311897801), R(0.64278760968653925)); f25 = fx_mul(f25, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f20, f23, f26, R(0.8660254037844386)); f23 = fx_mul(f23, R(0.17364817766693041), R(0.98480775301220802)); f26 = fx_mul(f26, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f18, f19, f20, R(0.8660254037844386));
+  fx_r3(f21, f22, f23, R(0.8660254037844386));
+  fx_r3(f24, f25, f26, R(0.8660254037844386));
+  fx_r3(f27, f30, f33, R(0.8660254037844386));
+  fx_r3(f28, f31, f34, R(0.8660254037844386)); f31 = fx_mul(f31, R(0.76604444311897801), R(0.64278760968653925)); f34 = fx_mul(f34, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f29, f32, f35, R(0.8660254037844386)); f32 = fx_mul(f32, R(0.17364817766693041), R(0.98480775301220802)); f35 = fx_mul(f35, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f27, f28, f29, R(0.8660254037844386));
+  fx_r3(f30, f31, f32, R(0.8660254037844386));
+  fx_r3(f33, f34, f35, R(0.8660254037844386));
+  op(f0, 0);
+  op(f1, 12);
+  op(f2, 24);
+  op(f3, 4);
+  op(f4, 16);
+  op(f5, 28);
+  op(f6, 8);
+  op(f7, 20);
+  op(f8, 32);
+  op(f9, 1);
+  op(f10, 13);
+  op(f11, 25);
+  op(f12, 5);
+  op(f13, 17);
+  op(f14, 29);
+  op(f15, 9);
+  op(f16, 21);
+  op(f17, 33);
+  op(f18, 2);
+  op(f19, 14);
+  op(f20, 26);
+  op(f21, 6);
+  op(f22, 18);
+  op(f23, 30);
+  op(f24, 10);
+  op(f25, 22);
+  op(f26, 34);
+  op(f27, 3);
+  op(f28, 15);
+  op(f29, 27);
+  op(f30, 7);
+  op(f31, 19);
+  op(f32, 31);
+  op(f33, 11);
+  op(f34, 23);
+  op(f35, 35);
 }
 
 template <class R, class Op>
@@ -1449,6 +2179,129 @@ __device__ __forceinline__ void fused_x_line_40(Cplx<R>* b, i64 pitch, int mx, c
   if (mx >= 3) b[37 * pitch] = f37;
   if (mx >= 2) b[38 * pitch] = f38;
   if (mx >= 1) b[39 * pitch] = f39;
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void fused_x_inv_40(const Cplx<R>* b, i64 pitch, int mx, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  Cplx<R> f0 = mx >= 0 ? b[0] : zero;
+  Cplx<R> f1 = mx >= 1 ? b[1 * pitch] : zero;
+  Cplx<R> f2 = mx >= 2 ? b[2 * pitch] : zero;
+  Cplx<R> f3 = mx >= 3 ? b[3 * pitch] : zero;
+  Cplx<R> f4 = mx >= 4 ? b[4 * pitch] : zero;
+  Cplx<R> f5 = mx >= 5 ? b[5 * pitch] : zero;
+  Cplx<R> f6 = mx >= 6 ? b[6 * pitch] : zero;
+  Cplx<R> f7 = mx >= 7 ? b[7 * pitch] : zero;
+  Cplx<R> f8 = mx >= 8 ? b[8 * pitch] : zero;
+  Cplx<R> f9 = mx >= 9 ? b[9 * pitch] : zero;
+  Cplx<R> f10 = mx >= 10 ? b[10 * pitch] : zero;
+  Cplx<R> f11 = mx >= 11 ? b[11 * pitch] : zero;
+  Cplx<R> f12 = mx >= 12 ? b[12 * pitch] : zero;
+  Cplx<R> f13 = mx >= 13 ? b[13 * pitch] : zero;
+  Cplx<R> f14 = mx >= 14 ? b[14 * pitch] : zero;
+  Cplx<R> f15 = mx >= 15 ? b[15 * pitch] : zero;
+  Cplx<R> f16 = mx >= 16 ? b[16 * pitch] : zero;
+  Cplx<R> f17 = mx >= 17 ? b[17 * pitch] : zero;
+  Cplx<R> f18 = mx >= 18 ? b[18 * pitch] : zero;
+  Cplx<R> f19 = mx >= 19 ? b[19 * pitch] : zero;
+  Cplx<R> f20 = mx >= 20 ? b[20 * pitch] : zero;
+  Cplx<R> f21 = mx >= 19 ? b[21 * pitch] : zero;
+  Cplx<R> f22 = mx >= 18 ? b[22 * pitch] : zero;
+  Cplx<R> f23 = mx >= 17 ? b[23 * pitch] : zero;
+  Cplx<R> f24 = mx >= 16 ? b[24 * pitch] : zero;
+  Cplx<R> f25 = mx >= 15 ? b[25 * pitch] : zero;
+  Cplx<R> f26 = mx >= 14 ? b[26 * pitch] : zero;
+  Cplx<R> f27 = mx >= 13 ? b[27 * pitch] : zero;
+  Cplx<R> f28 = mx >= 12 ? b[28 * pitch] : zero;
+  Cplx<R> f29 = mx >= 11 ? b[29 * pitch] : zero;
+  Cplx<R> f30 = mx >= 10 ? b[30 * pitch] : zero;
+  Cplx<R> f31 = mx >= 9 ? b[31 * pitch] : zero;
+  Cplx<R> f32 = mx >= 8 ? b[32 * pitch] : zero;
+  Cplx<R> f33 = mx >= 7 ? b[33 * pitch] : zero;
+  Cplx<R> f34 = mx >= 6 ? b[34 * pitch] : zero;
+  Cplx<R> f35 = mx >= 5 ? b[35 * pitch] : zero;
+  Cplx<R> f36 = mx >= 4 ? b[36 * pitch] : zero;
+  Cplx<R> f37 = mx >= 3 ? b[37 * pitch] : zero;
+  Cplx<R> f38 = mx >= 2 ? b[38 * pitch] : zero;
+  Cplx<R> f39 = mx >= 1 ? b[39 * pitch] : zero;
+  fx_r4p(f0, f10, f20, f30);
+  fx_r4p(f1, f11, f21, f31); f11 = fx_mul(f11, R(0.98768834059513777), R(0.15643446504023087)); f21 = fx_mul(f21, R(0.95105651629515353), R(0.3090169943749474)); f31 = fx_mul(f31, R(0.8910065241883679), R(0.45399049973954675));
+  fx_r4p(f2, f12, f22, f32); f12 = fx_mul(f12, R(0.95105651629515353), R(0.3090169943749474)); f22 = fx_mul(f22, R(0.80901699437494745), R(0.58778525229247314)); f32 = fx_mul(f32, R(0.58778525229247314), R(0.80901699437494745));
+  fx_r4p(f3, f13, f23, f33); f13 = fx_mul(f13, R(0.8910065241883679), R(0.45399049973954675)); f23 = fx_mul(f23, R(0.58778525229247314), R(0.80901699437494745)); f33 = fx_mul(f33, R(0.15643446504023092), R(0.98768834059513777));
+  fx_r4p(f4, f14, f24, f34); f14 = fx_mul(f14, R(0.80901699437494745), R(0.58778525229247314)); f24 = fx_mul(f24, R(0.30901699437494745), R(0.95105651629515353)); f34 = fx_mul(f34, R(-0.30901699437494734), R(0.95105651629515364));
+  fx_r4p(f5, f15, f25, f35); f15 = fx_mul(f15, R(0.70710678118654757), R(0.70710678118654746)); f25 = fx_rot(f25); f35 = fx_mul(f35, R(-0.70710678118654746), R(0.70710678118654757));
+  fx_r4p(f6, f16, f26, f36); f16 = fx_mul(f16, R(0.58778525229247314), R(0.80901699437494745)); f26 = fx_mul(f26, R(-0.30901699437494734), R(0.95105651629515364)); f36 = fx_mul(f36, R(-0.95105651629515353), R(0.30901699437494751));
+  fx_r4p(f7, f17, f27, f37); f17 = fx_mul(f17, R(0.4539904997395468), R(0.89100652418836779)); f27 = fx_mul(f27, R(-0.58778525229247303), R(0.80901699437494745)); f37 = fx_mul(f37, R(-0.98768834059513777), R(-0.15643446504023073));
+  fx_r4p(f8, f18, f28, f38); f18 = fx_mul(f18, R(0.30901699437494745), R(0.95105651629515353)); f28 = fx_mul(f28, R(-0.80901699437494734), R(0.58778525229247325)); f38 = fx_mul(f38, R(-0.80901699437494756), R(-0.58778525229247303));
+  fx_r4p(f9, f19, f29, f39); f19 = fx_mul(f19, R(0.15643446504023092), R(0.98768834059513777)); f29 = fx_mul(f29, R(-0.95105651629515353), R(0.30901699437494751)); f39 = fx_mul(f39, R(-0.45399049973954692), R(-0.89100652418836779));
+  fx_r2(f0, f5);
+  fx_r2(f1, f6); f6 = fx_mul(f6, R(0.80901699437494745), R(0.58778525229247314));
+  fx_r2(f2, f7); f7 = fx_mul(f7, R(0.30901699437494745), R(0.95105651629515353));
+  fx_r2(f3, f8); f8 = fx_mul(f8, R(-0.30901699437494734), R(0.95105651629515364));
+  fx_r2(f4, f9); f9 = fx_mul(f9, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r5(f0, f1, f2, f3, f4, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f5, f6, f7, f8, f9, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r2(f10, f15);
+  fx_r2(f11, f16); f16 = fx_mul(f16, R(0.80901699437494745), R(0.58778525229247314));
+  fx_r2(f12, f17); f17 = fx_mul(f17, R(0.30901699437494745), R(0.95105651629515353));
+  fx_r2(f13, f18); f18 = fx_mul(f18, R(-0.30901699437494734), R(0.95105651629515364));
+  fx_r2(f14, f19); f19 = fx_mul(f19, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r5(f10, f11, f12, f13, f14, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f15, f16, f17, f18, f19, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r2(f20, f25);
+  fx_r2(f21, f26); f26 = fx_mul(f26, R(0.80901699437494745), R(0.58778525229247314));
+  fx_r2(f22, f27); f27 = fx_mul(f27, R(0.30901699437494745), R(0.95105651629515353));
+  fx_r2(f23, f28); f28 = fx_mul(f28, R(-0.30901699437494734), R(0.95105651629515364));
+  fx_r2(f24, f29); f29 = fx_mul(f29, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r5(f20, f21, f22, f23, f24, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f25, f26, f27, f28, f29, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r2(f30, f35);
+  fx_r2(f31, f36); f36 = fx_mul(f36, R(0.80901699437494745), R(0.58778525229247314));
+  fx_r2(f32, f37); f37 = fx_mul(f37, R(0.30901699437494745), R(0.95105651629515353));
+  fx_r2(f33, f38); f38 = fx_mul(f38, R(-0.30901699437494734), R(0.95105651629515364));
+  fx_r2(f34, f39); f39 = fx_mul(f39, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r5(f30, f31, f32, f33, f34, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f35, f36, f37, f38, f39, R(0.95105651629515353), R(0.58778525229247325));
+  op(f0, 0);
+  op(f1, 8);
+  op(f2, 16);
+  op(f3, 24);
+  op(f4, 32);
+  op(f5, 4);
+  op(f6, 12);
+  op(f7, 20);
+  op(f8, 28);
+  op(f9, 36);
+  op(f10, 1);
+  op(f11, 9);
+  op(f12, 17);
+  op(f13, 25);
+  op(f14, 33);
+  op(f15, 5);
+  op(f16, 13);
+  op(f17, 21);
+  op(f18, 29);
+  op(f19, 37);
+  op(f20, 2);
+  op(f21, 10);
+  op(f22, 18);
+  op(f23, 26);
+  op(f24, 34);
+  op(f25, 6);
+  op(f26, 14);
+  op(f27, 22);
+  op(f28, 30);
+  op(f29, 38);
+  op(f30, 3);
+  op(f31, 11);
+  op(f32, 19);
+  op(f33, 27);
+  op(f34, 35);
+  op(f35, 7);
+  op(f36, 15);
+  op(f37, 23);
+  op(f38, 31);
+  op(f39, 39);
 }
 
 template <class R, class Op>
@@ -1667,6 +2520,140 @@ __device__ __forceinline__ void fused_x_line_45(Cplx<R>* b, i64 pitch, int mx, c
   if (mx >= 3) b[42 * pitch] = f42;
   if (mx >= 2) b[43 * pitch] = f43;
   if (mx >= 1) b[44 * pitch] = f44;
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void fused_x_inv_45(const Cplx<R>* b, i64 pitch, int mx, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  Cplx<R> f0 = mx >= 0 ? b[0] : zero;
+  Cplx<R> f1 = mx >= 1 ? b[1 * pitch] : zero;
+  Cplx<R> f2 = mx >= 2 ? b[2 * pitch] : zero;
+  Cplx<R> f3 = mx >= 3 ? b[3 * pitch] : zero;
+  Cplx<R> f4 = mx >= 4 ? b[4 * pitch] : zero;
+  Cplx<R> f5 = mx >= 5 ? b[5 * pitch] : zero;
+  Cplx<R> f6 = mx >= 6 ? b[6 * pitch] : zero;
+  Cplx<R> f7 = mx >= 7 ? b[7 * pitch] : zero;
+  Cplx<R> f8 = mx >= 8 ? b[8 * pitch] : zero;
+  Cplx<R> f9 = mx >= 9 ? b[9 * pitch] : zero;
+  Cplx<R> f10 = mx >= 10 ? b[10 * pitch] : zero;
+  Cplx<R> f11 = mx >= 11 ? b[11 * pitch] : zero;
+  Cplx<R> f12 = mx >= 12 ? b[12 * pitch] : zero;
+  Cplx<R> f13 = mx >= 13 ? b[13 * pitch] : zero;
+  Cplx<R> f14 = mx >= 14 ? b[14 * pitch] : zero;
+  Cplx<R> f15 = mx >= 15 ? b[15 * pitch] : zero;
+  Cplx<R> f16 = mx >= 16 ? b[16 * pitch] : zero;
+  Cplx<R> f17 = mx >= 17 ? b[17 * pitch] : zero;
+  Cplx<R> f18 = mx >= 18 ? b[18 * pitch] : zero;
+  Cplx<R> f19 = mx >= 19 ? b[19 * pitch] : zero;
+  Cplx<R> f20 = mx >= 20 ? b[20 * pitch] : zero;
+  Cplx<R> f21 = mx >= 21 ? b[21 * pitch] : zero;
+  Cplx<R> f22 = mx >= 22 ? b[22 * pitch] : zero;
+  Cplx<R> f23 = mx >= 22 ? b[23 * pitch] : zero;
+  Cplx<R> f24 = mx >= 21 ? b[24 * pitch] : zero;
+  Cplx<R> f25 = mx >= 20 ? b[25 * pitch] : zero;
+  Cplx<R> f26 = mx >= 19 ? b[26 * pitch] : zero;
+  Cplx<R> f27 = mx >= 18 ? b[27 * pitch] : zero;
+  Cplx<R> f28 = mx >= 17 ? b[28 * pitch] : zero;
+  Cplx<R> f29 = mx >= 16 ? b[29 * pitch] : zero;
+  Cplx<R> f30 = mx >= 15 ? b[30 * pitch] : zero;
+  Cplx<R> f31 = mx >= 14 ? b[31 * pitch] : zero;
+  Cplx<R> f32 = mx >= 13 ? b[32 * pitch] : zero;
+  Cplx<R> f33 = mx >= 12 ? b[33 * pitch] : zero;
+  Cplx<R> f34 = mx >= 11 ? b[34 * pitch] : zero;
+  Cplx<R> f35 = mx >= 10 ? b[35 * pitch] : zero;
+  Cplx<R> f36 = mx >= 9 ? b[36 * pitch] : zero;
+  Cplx<R> f37 = mx >= 8 ? b[37 * pitch] : zero;
+  Cplx<R> f38 = mx >= 7 ? b[38 * pitch] : zero;
+  Cplx<R> f39 = mx >= 6 ? b[39 * pitch] : zero;
+  Cplx<R> f40 = mx >= 5 ? b[40 * pitch] : zero;
+  Cplx<R> f41 = mx >= 4 ? b[41 * pitch] : zero;
+  Cplx<R> f42 = mx >= 3 ? b[42 * pitch] : zero;
+  Cplx<R> f43 = mx >= 2 ? b[43 * pitch] : zero;
+  Cplx<R> f44 = mx >= 1 ? b[44 * pitch] : zero;
+  fx_r3(f0, f15, f30, R(0.8660254037844386));
+  fx_r3(f1, f16, f31, R(0.8660254037844386)); f16 = fx_mul(f16, R(0.99026806874157036), R(0.13917310096006544)); f31 = fx_mul(f31, R(0.96126169593831889), R(0.27563735581699916));
+  fx_r3(f2, f17, f32, R(0.8660254037844386)); f17 = fx_mul(f17, R(0.96126169593831889), R(0.27563735581699916)); f32 = fx_mul(f32, R(0.84804809615642596), R(0.5299192642332049));
+  fx_r3(f3, f18, f33, R(0.8660254037844386)); f18 = fx_mul(f18, R(0.91354545764260087), R(0.40673664307580015)); f33 = fx_mul(f33, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r3(f4, f19, f34, R(0.8660254037844386)); f19 = fx_mul(f19, R(0.84804809615642596), R(0.5299192642332049)); f34 = fx_mul(f34, R(0.43837114678907746), R(0.89879404629916704));
+  fx_r3(f5, f20, f35, R(0.8660254037844386)); f20 = fx_mul(f20, R(0.76604444311897801), R(0.64278760968653925)); f35 = fx_mul(f35, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f6, f21, f36, R(0.8660254037844386)); f21 = fx_mul(f21, R(0.66913060635885824), R(0.74314482547739413)); f36 = fx_mul(f36, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r3(f7, f22, f37, R(0.8660254037844386)); f22 = fx_mul(f22, R(0.55919290347074679), R(0.82903757255504174)); f37 = fx_mul(f37, R(-0.37460659341591207), R(0.92718385456678742));
+  fx_r3(f8, f23, f38, R(0.8660254037844386)); f23 = fx_mul(f23, R(0.43837114678907746), R(0.89879404629916704)); f38 = fx_mul(f38, R(-0.61566147532565829), R(0.78801075360672201));
+  fx_r3(f9, f24, f39, R(0.8660254037844386)); f24 = fx_mul(f24, R(0.30901699437494745), R(0.95105651629515353)); f39 = fx_mul(f39, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r3(f10, f25, f40, R(0.8660254037844386)); f25 = fx_mul(f25, R(0.17364817766693041), R(0.98480775301220802)); f40 = fx_mul(f40, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f11, f26, f41, R(0.8660254037844386)); f26 = fx_mul(f26, R(0.03489949670250108), R(0.99939082701909576)); f41 = fx_mul(f41, R(-0.9975640502598242), R(0.069756473744125524));
+  fx_r3(f12, f27, f42, R(0.8660254037844386)); f27 = fx_mul(f27, R(-0.10452846326765333), R(0.9945218953682734)); f42 = fx_mul(f42, R(-0.97814760073380569), R(-0.20791169081775907));
+  fx_r3(f13, f28, f43, R(0.8660254037844386)); f28 = fx_mul(f28, R(-0.24192189559966779), R(0.97029572627599647)); f43 = fx_mul(f43, R(-0.88294759285892688), R(-0.46947156278589086));
+  fx_r3(f14, f29, f44, R(0.8660254037844386)); f29 = fx_mul(f29, R(-0.37460659341591207), R(0.92718385456678742)); f44 = fx_mul(f44, R(-0.71933980033865108), R(-0.69465837045899737));
+  fx_r3(f0, f5, f10, R(0.8660254037844386));
+  fx_r3(f1, f6, f11, R(0.8660254037844386)); f6 = fx_mul(f6, R(0.91354545764260087), R(0.40673664307580015)); f11 = fx_mul(f11, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r3(f2, f7, f12, R(0.8660254037844386)); f7 = fx_mul(f7, R(0.66913060635885824), R(0.74314482547739413)); f12 = fx_mul(f12, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r3(f3, f8, f13, R(0.8660254037844386)); f8 = fx_mul(f8, R(0.30901699437494745), R(0.95105651629515353)); f13 = fx_mul(f13, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r3(f4, f9, f14, R(0.8660254037844386)); f9 = fx_mul(f9, R(-0.10452846326765333), R(0.9945218953682734)); f14 = fx_mul(f14, R(-0.97814760073380569), R(-0.20791169081775907));
+  fx_r5(f0, f1, f2, f3, f4, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f5, f6, f7, f8, f9, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f10, f11, f12, f13, f14, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r3(f15, f20, f25, R(0.8660254037844386));
+  fx_r3(f16, f21, f26, R(0.8660254037844386)); f21 = fx_mul(f21, R(0.91354545764260087), R(0.40673664307580015)); f26 = fx_mul(f26, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r3(f17, f22, f27, R(0.8660254037844386)); f22 = fx_mul(f22, R(0.66913060635885824), R(0.74314482547739413)); f27 = fx_mul(f27, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r3(f18, f23, f28, R(0.8660254037844386)); f23 = fx_mul(f23, R(0.30901699437494745), R(0.95105651629515353)); f28 = fx_mul(f28, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r3(f19, f24, f29, R(0.8660254037844386)); f24 = fx_mul(f24, R(-0.10452846326765333), R(0.9945218953682734)); f29 = fx_mul(f29, R(-0.97814760073380569), R(-0.20791169081775907));
+  fx_r5(f15, f16, f17, f18, f19, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f20, f21, f22, f23, f24, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f25, f26, f27, f28, f29, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r3(f30, f35, f40, R(0.8660254037844386));
+  fx_r3(f31, f36, f41, R(0.8660254037844386)); f36 = fx_mul(f36, R(0.91354545764260087), R(0.40673664307580015)); f41 = fx_mul(f41, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r3(f32, f37, f42, R(0.8660254037844386)); f37 = fx_mul(f37, R(0.66913060635885824), R(0.74314482547739413)); f42 = fx_mul(f42, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r3(f33, f38, f43, R(0.8660254037844386)); f38 = fx_mul(f38, R(0.30901699437494745), R(0.95105651629515353)); f43 = fx_mul(f43, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r3(f34, f39, f44, R(0.8660254037844386)); f39 = fx_mul(f39, R(-0.10452846326765333), R(0.9945218953682734)); f44 = fx_mul(f44, R(-0.97814760073380569), R(-0.20791169081775907));
+  fx_r5(f30, f31, f32, f33, f34, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f35, f36, f37, f38, f39, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f40, f41, f42, f43, f44, R(0.95105651629515353), R(0.58778525229247325));
+  op(f0, 0);
+  op(f1, 9);
+  op(f2, 18);
+  op(f3, 27);
+  op(f4, 36);
+  op(f5, 3);
+  op(f6, 12);
+  op(f7, 21);
+  op(f8, 30);
+  op(f9, 39);
+  op(f10, 6);
+  op(f11, 15);
+  op(f12, 24);
+  op(f13, 33);
+  op(f14, 42);
+  op(f15, 1);
+  op(f16, 10);
+  op(f17, 19);
+  op(f18, 28);
+  op(f19, 37);
+  op(f20, 4);
+  op(f21, 13);
+  op(f22, 22);
+  op(f23, 31);
+  op(f24, 40);
+  op(f25, 7);
+  op(f26, 16);
+  op(f27, 25);
+  op(f28, 34);
+  op(f29, 43);
+  op(f30, 2);
+  op(f31, 11);
+  op(f32, 20);
+  op(f33, 29);
+  op(f34, 38);
+  op(f35, 5);
+  op(f36, 14);
+  op(f37, 23);
+  op(f38, 32);
+  op(f39, 41);
+  op(f40, 8);
+  op(f41, 17);
+  op(f42, 26);
+  op(f43, 35);
+  op(f44, 44);
 }
 
 template <class R, class Op>
@@ -1896,6 +2883,147 @@ __device__ __forceinline__ void fused_x_line_48(Cplx<R>* b, i64 pitch, int mx, c
   if (mx >= 3) b[45 * pitch] = f45;
   if (mx >= 2) b[46 * pitch] = f46;
   if (mx >= 1) b[47 * pitch] = f47;
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void fused_x_inv_48(const Cplx<R>* b, i64 pitch, int mx, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  Cplx<R> f0 = mx >= 0 ? b[0] : zero;
+  Cplx<R> f1 = mx >= 1 ? b[1 * pitch] : zero;
+  Cplx<R> f2 = mx >= 2 ? b[2 * pitch] : zero;
+  Cplx<R> f3 = mx >= 3 ? b[3 * pitch] : zero;
+  Cplx<R> f4 = mx >= 4 ? b[4 * pitch] : zero;
+  Cplx<R> f5 = mx >= 5 ? b[5 * pitch] : zero;
+  Cplx<R> f6 = mx >= 6 ? b[6 * pitch] : zero;
+  Cplx<R> f7 = mx >= 7 ? b[7 * pitch] : zero;
+  Cplx<R> f8 = mx >= 8 ? b[8 * pitch] : zero;
+  Cplx<R> f9 = mx >= 9 ? b[9 * pitch] : zero;
+  Cplx<R> f10 = mx >= 10 ? b[10 * pitch] : zero;
+  Cplx<R> f11 = mx >= 11 ? b[11 * pitch] : zero;
+  Cplx<R> f12 = mx >= 12 ? b[12 * pitch] : zero;
+  Cplx<R> f13 = mx >= 13 ? b[13 * pitch] : zero;
+  Cplx<R> f14 = mx >= 14 ? b[14 * pitch] : zero;
+  Cplx<R> f15 = mx >= 15 ? b[15 * pitch] : zero;
+  Cplx<R> f16 = mx >= 16 ? b[16 * pitch] : zero;
+  Cplx<R> f17 = mx >= 17 ? b[17 * pitch] : zero;
+  Cplx<R> f18 = mx >= 18 ? b[18 * pitch] : zero;
+  Cplx<R> f19 = mx >= 19 ? b[19 * pitch] : zero;
+  Cplx<R> f20 = mx >= 20 ? b[20 * pitch] : zero;
+  Cplx<R> f21 = mx >= 21 ? b[21 * pitch] : zero;
+  Cplx<R> f22 = mx >= 22 ? b[22 * pitch] : zero;
+  Cplx<R> f23 = mx >= 23 ? b[23 * pitch] : zero;
+  Cplx<R> f24 = mx >= 24 ? b[24 * pitch] : zero;
+  Cplx<R> f25 = mx >= 23 ? b[25 * pitch] : zero;
+  Cplx<R> f26 = mx >= 22 ? b[26 * pitch] : zero;
+  Cplx<R> f27 = mx >= 21 ? b[27 * pitch] : zero;
+  Cplx<R> f28 = mx >= 20 ? b[28 * pitch] : zero;
+  Cplx<R> f29 = mx >= 19 ? b[29 * pitch] : zero;
+  Cplx<R> f30 = mx >= 18 ? b[30 * pitch] : zero;
+  Cplx<R> f31 = mx >= 17 ? b[31 * pitch] : zero;
+  Cplx<R> f32 = mx >= 16 ? b[32 * pitch] : zero;
+  Cplx<R> f33 = mx >= 15 ? b[33 * pitch] : zero;
+  Cplx<R> f34 = mx >= 14 ? b[34 * pitch] : zero;
+  Cplx<R> f35 = mx >= 13 ? b[35 * pitch] : zero;
+  Cplx<R> f36 = mx >= 12 ? b[36 * pitch] : zero;
+  Cplx<R> f37 = mx >= 11 ? b[37 * pitch] : zero;
+  Cplx<R> f38 = mx >= 10 ? b[38 * pitch] : zero;
+  Cplx<R> f39 = mx >= 9 ? b[39 * pitch] : zero;
+  Cplx<R> f40 = mx >= 8 ? b[40 * pitch] : zero;
+  Cplx<R> f41 = mx >= 7 ? b[41 * pitch] : zero;
+  Cplx<R> f42 = mx >= 6 ? b[42 * pitch] : zero;
+  Cplx<R> f43 = mx >= 5 ? b[43 * pitch] : zero;
+  Cplx<R> f44 = mx >= 4 ? b[44 * pitch] : zero;
+  Cplx<R> f45 = mx >= 3 ? b[45 * pitch] : zero;
+  Cplx<R> f46 = mx >= 2 ? b[46 * pitch] : zero;
+  Cplx<R> f47 = mx >= 1 ? b[47 * pitch] : zero;
+  fx_r4p(f0, f12, f24, f36);
+  fx_r4p(f1, f13, f25, f37); f13 = fx_mul(f13, R(0.99144486137381038), R(0.13052619222005157)); f25 = fx_mul(f25, R(0.96592582628906831), R(0.25881904510252074)); f37 = fx_mul(f37, R(0.92387953251128674), R(0.38268343236508978));
+  fx_r4p(f2, f14, f26, f38); f14 = fx_mul(f14, R(0.96592582628906831), R(0.25881904510252074)); f26 = fx_mul(f26, R(0.86602540378443871), R(0.49999999999999994)); f38 = fx_mul(f38, R(0.70710678118654757), R(0.70710678118654746));
+  fx_r4p(f3, f15, f27, f39); f15 = fx_mul(f15, R(0.92387953251128674), R(0.38268343236508978)); f27 = fx_mul(f27, R(0.70710678118654757), R(0.70710678118654746)); f39 = fx_mul(f39, R(0.38268343236508984), R(0.92387953251128674));
+  fx_r4p(f4, f16, f28, f40); f16 = fx_mul(f16, R(0.86602540378443871), R(0.49999999999999994)); f28 = fx_mul(f28, R(0.50000000000000011), R(0.8660254037844386)); f40 = fx_rot(f40);
+  fx_r4p(f5, f17, f29, f41); f17 = fx_mul(f17, R(0.79335334029123517), R(0.60876142900872066)); f29 = fx_mul(f29, R(0.25881904510252074), R(0.96592582628906831)); f41 = fx_mul(f41, R(-0.3826834323650895), R(0.92387953251128685));
+  fx_r4p(f6, f18, f30, f42); f18 = fx_mul(f18, R(0.70710678118654757), R(0.70710678118654746)); f30 = fx_rot(f30); f42 = fx_mul(f42, R(-0.70710678118654746), R(0.70710678118654757));
+  fx_r4p(f7, f19, f31, f43); f19 = fx_mul(f19, R(0.60876142900872066), R(0.79335334029123517)); f31 = fx_mul(f31, R(-0.25881904510252063), R(0.96592582628906831)); f43 = fx_mul(f43, R(-0.92387953251128674), R(0.38268343236508989));
+  fx_r4p(f8, f20, f32, f44); f20 = fx_mul(f20, R(0.50000000000000011), R(0.8660254037844386)); f32 = fx_mul(f32, R(-0.49999999999999978), R(0.86602540378443871)); f44 = fx_neg(f44);
+  fx_r4p(f9, f21, f33, f45); f21 = fx_mul(f21, R(0.38268343236508984), R(0.92387953251128674)); f33 = fx_mul(f33, R(-0.70710678118654746), R(0.70710678118654757)); f45 = fx_mul(f45, R(-0.92387953251128685), R(-0.38268343236508967));
+  fx_r4p(f10, f22, f34, f46); f22 = fx_mul(f22, R(0.25881904510252074), R(0.96592582628906831)); f34 = fx_mul(f34, R(-0.86602540378443871), R(0.49999999999999994)); f46 = fx_mul(f46, R(-0.70710678118654791), R(-0.70710678118654713));
+  fx_r4p(f11, f23, f35, f47); f23 = fx_mul(f23, R(0.13052619222005171), R(0.99144486137381038)); f35 = fx_mul(f35, R(-0.9659258262890682), R(0.25881904510252102)); f47 = fx_mul(f47, R(-0.38268343236509034), R(-0.92387953251128652));
+  fx_r4p(f0, f3, f6, f9);
+  fx_r4p(f1, f4, f7, f10); f4 = fx_mul(f4, R(0.86602540378443871), R(0.49999999999999994)); f7 = fx_mul(f7, R(0.50000000000000011), R(0.8660254037844386)); f10 = fx_rot(f10);
+  fx_r4p(f2, f5, f8, f11); f5 = fx_mul(f5, R(0.50000000000000011), R(0.8660254037844386)); f8 = fx_mul(f8, R(-0.49999999999999978), R(0.86602540378443871)); f11 = fx_neg(f11);
+  fx_r3(f0, f1, f2, R(0.8660254037844386));
+  fx_r3(f3, f4, f5, R(0.8660254037844386));
+  fx_r3(f6, f7, f8, R(0.8660254037844386));
+  fx_r3(f9, f10, f11, R(0.8660254037844386));
+  fx_r4p(f12, f15, f18, f21);
+  fx_r4p(f13, f16, f19, f22); f16 = fx_mul(f16, R(0.86602540378443871), R(0.49999999999999994)); f19 = fx_mul(f19, R(0.50000000000000011), R(0.8660254037844386)); f22 = fx_rot(f22);
+  fx_r4p(f14, f17, f20, f23); f17 = fx_mul(f17, R(0.50000000000000011), R(0.8660254037844386)); f20 = fx_mul(f20, R(-0.49999999999999978), R(0.86602540378443871)); f23 = fx_neg(f23);
+  fx_r3(f12, f13, f14, R(0.8660254037844386));
+  fx_r3(f15, f16, f17, R(0.8660254037844386));
+  fx_r3(f18, f19, f20, R(0.8660254037844386));
+  fx_r3(f21, f22, f23, R(0.8660254037844386));
+  fx_r4p(f24, f27, f30, f33);
+  fx_r4p(f25, f28, f31, f34); f28 = fx_mul(f28, R(0.86602540378443871), R(0.49999999999999994)); f31 = fx_mul(f31, R(0.50000000000000011), R(0.8660254037844386)); f34 = fx_rot(f34);
+  fx_r4p(f26, f29, f32, f35); f29 = fx_mul(f29, R(0.50000000000000011), R(0.8660254037844386)); f32 = fx_mul(f32, R(-0.49999999999999978), R(0.86602540378443871)); f35 = fx_neg(f35);
+  fx_r3(f24, f25, f26, R(0.8660254037844386));
+  fx_r3(f27, f28, f29, R(0.8660254037844386));
+  fx_r3(f30, f31, f32, R(0.8660254037844386));
+  fx_r3(f33, f34, f35, R(0.8660254037844386));
+  fx_r4p(f36, f39, f42, f45);
+  fx_r4p(f37, f40, f43, f46); f40 = fx_mul(f40, R(0.86602540378443871), R(0.49999999999999994)); f43 = fx_mul(f43, R(0.50000000000000011), R(0.8660254037844386)); f46 = fx_rot(f46);
+  fx_r4p(f38, f41, f44, f47); f41 = fx_mul(f41, R(0.50000000000000011), R(0.8660254037844386)); f44 = fx_mul(f44, R(-0.49999999999999978), R(0.86602540378443871)); f47 = fx_neg(f47);
+  fx_r3(f36, f37, f38, R(0.8660254037844386));
+  fx_r3(f39, f40, f41, R(0.8660254037844386));
+  fx_r3(f42, f43, f44, R(0.8660254037844386));
+  fx_r3(f45, f46, f47, R(0.8660254037844386));
+  op(f0, 0);
+  op(f1, 16);
+  op(f2, 32);
+  op(f3, 4);
+  op(f4, 20);
+  op(f5, 36);
+  op(f6, 8);
+  op(f7, 24);
+  op(f8, 40);
+  op(f9, 12);
+  op(f10, 28);
+  op(f11, 44);
+  op(f12, 1);
+  op(f13, 17);
+  op(f14, 33);
+  op(f15, 5);
+  op(f16, 21);
+  op(f17, 37);
+  op(f18, 9);
+  op(f19, 25);
+  op(f20, 41);
+  op(f21, 13);
+  op(f22, 29);
+  op(f23, 45);
+  op(f24, 2);
+  op(f25, 18);
+  op(f26, 34);
+  op(f27, 6);
+  op(f28, 22);
+  op(f29, 38);
+  op(f30, 10);
+  op(f31, 26);
+  op(f32, 42);
+  op(f33, 14);
+  op(f34, 30);
+  op(f35, 46);
+  op(f36, 3);
+  op(f37, 19);
+  op(f38, 35);
+  op(f39, 7);
+  op(f40, 23);
+  op(f41, 39);
+  op(f42, 11);
+  op(f43, 27);
+  op(f44, 43);
+  op(f45, 15);
+  op(f46, 31);
+  op(f47, 47);
 }
 
 template <class R, class Op>
@@ -2141,6 +3269,156 @@ __device__ __forceinline__ void fused_x_line_50(Cplx<R>* b, i64 pitch, int mx, c
   if (mx >= 3) b[47 * pitch] = f47;
   if (mx >= 2) b[48 * pitch] = f48;
   if (mx >= 1) b[49 * pitch] = f49;
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void fused_x_inv_50(const Cplx<R>* b, i64 pitch, int mx, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  Cplx<R> f0 = mx >= 0 ? b[0] : zero;
+  Cplx<R> f1 = mx >= 1 ? b[1 * pitch] : zero;
+  Cplx<R> f2 = mx >= 2 ? b[2 * pitch] : zero;
+  Cplx<R> f3 = mx >= 3 ? b[3 * pitch] : zero;
+  Cplx<R> f4 = mx >= 4 ? b[4 * pitch] : zero;
+  Cplx<R> f5 = mx >= 5 ? b[5 * pitch] : zero;
+  Cplx<R> f6 = mx >= 6 ? b[6 * pitch] : zero;
+  Cplx<R> f7 = mx >= 7 ? b[7 * pitch] : zero;
+  Cplx<R> f8 = mx >= 8 ? b[8 * pitch] : zero;
+  Cplx<R> f9 = mx >= 9 ? b[9 * pitch] : zero;
+  Cplx<R> f10 = mx >= 10 ? b[10 * pitch] : zero;
+  Cplx<R> f11 = mx >= 11 ? b[11 * pitch] : zero;
+  Cplx<R> f12 = mx >= 12 ? b[12 * pitch] : zero;
+  Cplx<R> f13 = mx >= 13 ? b[13 * pitch] : zero;
+  Cplx<R> f14 = mx >= 14 ? b[14 * pitch] : zero;
+  Cplx<R> f15 = mx >= 15 ? b[15 * pitch] : zero;
+  Cplx<R> f16 = mx >= 16 ? b[16 * pitch] : zero;
+  Cplx<R> f17 = mx >= 17 ? b[17 * pitch] : zero;
+  Cplx<R> f18 = mx >= 18 ? b[18 * pitch] : zero;
+  Cplx<R> f19 = mx >= 19 ? b[19 * pitch] : zero;
+  Cplx<R> f20 = mx >= 20 ? b[20 * pitch] : zero;
+  Cplx<R> f21 = mx >= 21 ? b[21 * pitch] : zero;
+  Cplx<R> f22 = mx >= 22 ? b[22 * pitch] : zero;
+  Cplx<R> f23 = mx >= 23 ? b[23 * pitch] : zero;
+  Cplx<R> f24 = mx >= 24 ? b[24 * pitch] : zero;
+  Cplx<R> f25 = mx >= 25 ? b[25 * pitch] : zero;
+  Cplx<R> f26 = mx >= 24 ? b[26 * pitch] : zero;
+  Cplx<R> f27 = mx >= 23 ? b[27 * pitch] : zero;
+  Cplx<R> f28 = mx >= 22 ? b[28 * pitch] : zero;
+  Cplx<R> f29 = mx >= 21 ? b[29 * pitch] : zero;
+  Cplx<R> f30 = mx >= 20 ? b[30 * pitch] : zero;
+  Cplx<R> f31 = mx >= 19 ? b[31 * pitch] : zero;
+  Cplx<R> f32 = mx >= 18 ? b[32 * pitch] : zero;
+  Cplx<R> f33 = mx >= 17 ? b[33 * pitch] : zero;
+  Cplx<R> f34 = mx >= 16 ? b[34 * pitch] : zero;
+  Cplx<R> f35 = mx >= 15 ? b[35 * pitch] : zero;
+  Cplx<R> f36 = mx >= 14 ? b[36 * pitch] : zero;
+  Cplx<R> f37 = mx >= 13 ? b[37 * pitch] : zero;
+  Cplx<R> f38 = mx >= 12 ? b[38 * pitch] : zero;
+  Cplx<R> f39 = mx >= 11 ? b[39 * pitch] : zero;
+  Cplx<R> f40 = mx >= 10 ? b[40 * pitch] : zero;
+  Cplx<R> f41 = mx >= 9 ? b[41 * pitch] : zero;
+  Cplx<R> f42 = mx >= 8 ? b[42 * pitch] : zero;
+  Cplx<R> f43 = mx >= 7 ? b[43 * pitch] : zero;
+  Cplx<R> f44 = mx >= 6 ? b[44 * pitch] : zero;
+  Cplx<R> f45 = mx >= 5 ? b[45 * pitch] : zero;
+  Cplx<R> f46 = mx >= 4 ? b[46 * pitch] : zero;
+  Cplx<R> f47 = mx >= 3 ? b[47 * pitch] : zero;
+  Cplx<R> f48 = mx >= 2 ? b[48 * pitch] : zero;
+  Cplx<R> f49 = mx >= 1 ? b[49 * pitch] : zero;
+  fx_r2(f0, f25);
+  fx_r2(f1, f26); f26 = fx_mul(f26, R(0.99211470131447788), R(0.12533323356430426));
+  fx_r2(f2, f27); f27 = fx_mul(f27, R(0.96858316112863108), R(0.24868988716485479));
+  fx_r2(f3, f28); f28 = fx_mul(f28, R(0.92977648588825146), R(0.36812455268467792));
+  fx_r2(f4, f29); f29 = fx_mul(f29, R(0.87630668004386358), R(0.48175367410171532));
+  fx_r2(f5, f30); f30 = fx_mul(f30, R(0.80901699437494745), R(0.58778525229247314));
+  fx_r2(f6, f31); f31 = fx_mul(f31, R(0.72896862742141155), R(0.68454710592868862));
+  fx_r2(f7, f32); f32 = fx_mul(f32, R(0.63742398974868975), R(0.77051324277578925));
+  fx_r2(f8, f33); f33 = fx_mul(f33, R(0.53582679497899655), R(0.84432792550201508));
+  fx_r2(f9, f34); f34 = fx_mul(f34, R(0.42577929156507266), R(0.90482705246601958));
+  fx_r2(f10, f35); f35 = fx_mul(f35, R(0.30901699437494745), R(0.95105651629515353));
+  fx_r2(f11, f36); f36 = fx_mul(f36, R(0.18738131458572474), R(0.98228725072868861));
+  fx_r2(f12, f37); f37 = fx_mul(f37, R(0.062790519529313527), R(0.99802672842827156));
+  fx_r2(f13, f38); f38 = fx_mul(f38, R(-0.062790519529313402), R(0.99802672842827156));
+  fx_r2(f14, f39); f39 = fx_mul(f39, R(-0.1873813145857246), R(0.98228725072868872));
+  fx_r2(f15, f40); f40 = fx_mul(f40, R(-0.30901699437494712), R(0.95105651629515364));
+  fx_r2(f16, f41); f41 = fx_mul(f41, R(-0.42577929156507272), R(0.90482705246601947));
+  fx_r2(f17, f42); f42 = fx_mul(f42, R(-0.53582679497899688), R(0.84432792550201496));
+  fx_r2(f18, f43); f43 = fx_mul(f43, R(-0.63742398974868975), R(0.77051324277578925));
+  fx_r2(f19, f44); f44 = fx_mul(f44, R(-0.72896862742141133), R(0.68454710592868884));
+  fx_r2(f20, f45); f45 = fx_mul(f45, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r2(f21, f46); f46 = fx_mul(f46, R(-0.87630668004386358), R(0.48175367410171521));
+  fx_r2(f22, f47); f47 = fx_mul(f47, R(-0.92977648588825135), R(0.36812455268467814));
+  fx_r2(f23, f48); f48 = fx_mul(f48, R(-0.96858316112863097), R(0.24868988716485524));
+  fx_r2(f24, f49); f49 = fx_mul(f49, R(-0.99211470131447776), R(0.12533323356430454));
+  fx_r5(f0, f5, f10, f15, f20, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f1, f6, f11, f16, f21, R(0.95105651629515353), R(0.58778525229247325)); f6 = fx_mul(f6, R(0.96858316112863108), R(0.24868988716485479)); f11 = fx_mul(f11, R(0.87630668004386358), R(0.48175367410171532)); f16 = fx_mul(f16, R(0.72896862742141155), R(0.68454710592868862)); f21 = fx_mul(f21, R(0.53582679497899655), R(0.84432792550201508));
+  fx_r5(f2, f7, f12, f17, f22, R(0.95105651629515353), R(0.58778525229247325)); f7 = fx_mul(f7, R(0.87630668004386358), R(0.48175367410171532)); f12 = fx_mul(f12, R(0.53582679497899655), R(0.84432792550201508)); f17 = fx_mul(f17, R(0.062790519529313527), R(0.99802672842827156)); f22 = fx_mul(f22, R(-0.42577929156507272), R(0.90482705246601947));
+  fx_r5(f3, f8, f13, f18, f23, R(0.95105651629515353), R(0.58778525229247325)); f8 = fx_mul(f8, R(0.72896862742141155), R(0.68454710592868862)); f13 = fx_mul(f13, R(0.062790519529313527), R(0.99802672842827156)); f18 = fx_mul(f18, R(-0.63742398974868975), R(0.77051324277578925)); f23 = fx_mul(f23, R(-0.99211470131447776), R(0.12533323356430454));
+  fx_r5(f4, f9, f14, f19, f24, R(0.95105651629515353), R(0.58778525229247325)); f9 = fx_mul(f9, R(0.53582679497899655), R(0.84432792550201508)); f14 = fx_mul(f14, R(-0.42577929156507272), R(0.90482705246601947)); f19 = fx_mul(f19, R(-0.99211470131447776), R(0.12533323356430454)); f24 = fx_mul(f24, R(-0.63742398974868952), R(-0.77051324277578936));
+  fx_r5(f0, f1, f2, f3, f4, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f5, f6, f7, f8, f9, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f10, f11, f12, f13, f14, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f15, f16, f17, f18, f19, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f20, f21, f22, f23, f24, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f25, f30, f35, f40, f45, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f26, f31, f36, f41, f46, R(0.95105651629515353), R(0.58778525229247325)); f31 = fx_mul(f31, R(0.96858316112863108), R(0.24868988716485479)); f36 = fx_mul(f36, R(0.87630668004386358), R(0.48175367410171532)); f41 = fx_mul(f41, R(0.72896862742141155), R(0.68454710592868862)); f46 = fx_mul(f46, R(0.53582679497899655), R(0.84432792550201508));
+  fx_r5(f27, f32, f37, f42, f47, R(0.95105651629515353), R(0.58778525229247325)); f32 = fx_mul(f32, R(0.87630668004386358), R(0.48175367410171532)); f37 = fx_mul(f37, R(0.53582679497899655), R(0.84432792550201508)); f42 = fx_mul(f42, R(0.062790519529313527), R(0.99802672842827156)); f47 = fx_mul(f47, R(-0.42577929156507272), R(0.90482705246601947));
+  fx_r5(f28, f33, f38, f43, f48, R(0.95105651629515353), R(0.58778525229247325)); f33 = fx_mul(f33, R(0.72896862742141155), R(0.68454710592868862)); f38 = fx_mul(f38, R(0.062790519529313527), R(0.99802672842827156)); f43 = fx_mul(f43, R(-0.63742398974868975), R(0.77051324277578925)); f48 = fx_mul(f48, R(-0.99211470131447776), R(0.12533323356430454));
+  fx_r5(f29, f34, f39, f44, f49, R(0.95105651629515353), R(0.58778525229247325)); f34 = fx_mul(f34, R(0.53582679497899655), R(0.84432792550201508)); f39 = fx_mul(f39, R(-0.42577929156507272), R(0.90482705246601947)); f44 = fx_mul(f44, R(-0.99211470131447776), R(0.12533323356430454)); f49 = fx_mul(f49, R(-0.63742398974868952), R(-0.77051324277578936));
+  fx_r5(f25, f26, f27, f28, f29, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f30, f31, f32, f33, f34, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f35, f36, f37, f38, f39, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f40, f41, f42, f43, f44, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f45, f46, f47, f48, f49, R(0.95105651629515353), R(0.58778525229247325));
+  op(f0, 0);
+  op(f1, 10);
+  op(f2, 20);
+  op(f3, 30);
+  op(f4, 40);
+  op(f5, 2);
+  op(f6, 12);
+  op(f7, 22);
+  op(f8, 32);
+  op(f9, 42);
+  op(f10, 4);
+  op(f11, 14);
+  op(f12, 24);
+  op(f13, 34);
+  op(f14, 44);
+  op(f15, 6);
+  op(f16, 16);
+  op(f17, 26);
+  op(f18, 36);
+  op(f19, 46);
+  op(f20, 8);
+  op(f21, 18);
+  op(f22, 28);
+  op(f23, 38);
+  op(f24, 48);
+  op(f25, 1);
+  op(f26, 11);
+  op(f27, 21);
+  op(f28, 31);
+  op(f29, 41);
+  op(f30, 3);
+  op(f31, 13);
+  op(f32, 23);
+  op(f33, 33);
+  op(f34, 43);
+  op(f35, 5);
+  op(f36, 15);
+  op(f37, 25);
+  op(f38, 35);
+  op(f39, 45);
+  op(f40, 7);
+  op(f41, 17);
+  op(f42, 27);
+  op(f43, 37);
+  op(f44, 47);
+  op(f45, 9);
+  op(f46, 19);
+  op(f47, 29);
+  op(f48, 39);
+  op(f49, 49);
 }
 
 template <class R, class Op>
@@ -2473,6 +3751,200 @@ __device__ __forceinline__ void fused_x_line_54(Cplx<R>* b, i64 pitch, int mx, c
 }
 
 template <class R, class Op>
+__device__ __forceinline__ void fused_x_inv_54(const Cplx<R>* b, i64 pitch, int mx, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  Cplx<R> f0 = mx >= 0 ? b[0] : zero;
+  Cplx<R> f1 = mx >= 1 ? b[1 * pitch] : zero;
+  Cplx<R> f2 = mx >= 2 ? b[2 * pitch] : zero;
+  Cplx<R> f3 = mx >= 3 ? b[3 * pitch] : zero;
+  Cplx<R> f4 = mx >= 4 ? b[4 * pitch] : zero;
+  Cplx<R> f5 = mx >= 5 ? b[5 * pitch] : zero;
+  Cplx<R> f6 = mx >= 6 ? b[6 * pitch] : zero;
+  Cplx<R> f7 = mx >= 7 ? b[7 * pitch] : zero;
+  Cplx<R> f8 = mx >= 8 ? b[8 * pitch] : zero;
+  Cplx<R> f9 = mx >= 9 ? b[9 * pitch] : zero;
+  Cplx<R> f10 = mx >= 10 ? b[10 * pitch] : zero;
+  Cplx<R> f11 = mx >= 11 ? b[11 * pitch] : zero;
+  Cplx<R> f12 = mx >= 12 ? b[12 * pitch] : zero;
+  Cplx<R> f13 = mx >= 13 ? b[13 * pitch] : zero;
+  Cplx<R> f14 = mx >= 14 ? b[14 * pitch] : zero;
+  Cplx<R> f15 = mx >= 15 ? b[15 * pitch] : zero;
+  Cplx<R> f16 = mx >= 16 ? b[16 * pitch] : zero;
+  Cplx<R> f17 = mx >= 17 ? b[17 * pitch] : zero;
+  Cplx<R> f18 = mx >= 18 ? b[18 * pitch] : zero;
+  Cplx<R> f19 = mx >= 19 ? b[19 * pitch] : zero;
+  Cplx<R> f20 = mx >= 20 ? b[20 * pitch] : zero;
+  Cplx<R> f21 = mx >= 21 ? b[21 * pitch] : zero;
+  Cplx<R> f22 = mx >= 22 ? b[22 * pitch] : zero;
+  Cplx<R> f23 = mx >= 23 ? b[23 * pitch] : zero;
+  Cplx<R> f24 = mx >= 24 ? b[24 * pitch] : zero;
+  Cplx<R> f25 = mx >= 25 ? b[25 * pitch] : zero;
+  Cplx<R> f26 = mx >= 26 ? b[26 * pitch] : zero;
+  Cplx<R> f27 = mx >= 27 ? b[27 * pitch] : zero;
+  Cplx<R> f28 = mx >= 26 ? b[28 * pitch] : zero;
+  Cplx<R> f29 = mx >= 25 ? b[29 * pitch] : zero;
+  Cplx<R> f30 = mx >= 24 ? b[30 * pitch] : zero;
+  Cplx<R> f31 = mx >= 23 ? b[31 * pitch] : zero;
+  Cplx<R> f32 = mx >= 22 ? b[32 * pitch] : zero;
+  Cplx<R> f33 = mx >= 21 ? b[33 * pitch] : zero;
+  Cplx<R> f34 = mx >= 20 ? b[34 * pitch] : zero;
+  Cplx<R> f35 = mx >= 19 ? b[35 * pitch] : zero;
+  Cplx<R> f36 = mx >= 18 ? b[36 * pitch] : zero;
+  Cplx<R> f37 = mx >= 17 ? b[37 * pitch] : zero;
+  Cplx<R> f38 = mx >= 16 ? b[38 * pitch] : zero;
+  Cplx<R> f39 = mx >= 15 ? b[39 * pitch] : zero;
+  Cplx<R> f40 = mx >= 14 ? b[40 * pitch] : zero;
+  Cplx<R> f41 = mx >= 13 ? b[41 * pitch] : zero;
+  Cplx<R> f42 = mx >= 12 ? b[42 * pitch] : zero;
+  Cplx<R> f43 = mx >= 11 ? b[43 * pitch] : zero;
+  Cplx<R> f44 = mx >= 10 ? b[44 * pitch] : zero;
+  Cplx<R> f45 = mx >= 9 ? b[45 * pitch] : zero;
+  Cplx<R> f46 = mx >= 8 ? b[46 * pitch] : zero;
+  Cplx<R> f47 = mx >= 7 ? b[47 * pitch] : zero;
+  Cplx<R> f48 = mx >= 6 ? b[48 * pitch] : zero;
+  Cplx<R> f49 = mx >= 5 ? b[49 * pitch] : zero;
+  Cplx<R> f50 = mx >= 4 ? b[50 * pitch] : zero;
+  Cplx<R> f51 = mx >= 3 ? b[51 * pitch] : zero;
+  Cplx<R> f52 = mx >= 2 ? b[52 * pitch] : zero;
+  Cplx<R> f53 = mx >= 1 ? b[53 * pitch] : zero;
+  fx_r2(f0, f27);
+  fx_r2(f1, f28); f28 = fx_mul(f28, R(0.99323835774194302), R(0.11609291412523023));
+  fx_r2(f2, f29); f29 = fx_mul(f29, R(0.97304487057982381), R(0.23061587074244017));
+  fx_r2(f3, f30); f30 = fx_mul(f30, R(0.93969262078590843), R(0.34202014332566871));
+  fx_r2(f4, f31); f31 = fx_mul(f31, R(0.89363264032341228), R(0.44879918020046217));
+  fx_r2(f5, f32); f32 = fx_mul(f32, R(0.83548781141293649), R(0.54950897807080601));
+  fx_r2(f6, f33); f33 = fx_mul(f33, R(0.76604444311897801), R(0.64278760968653925));
+  fx_r2(f7, f34); f34 = fx_mul(f34, R(0.6862416378687336), R(0.72737364157304862));
+  fx_r2(f8, f35); f35 = fx_mul(f35, R(0.59715859170278618), R(0.80212319275504373));
+  fx_r2(f9, f36); f36 = fx_mul(f36, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f10, f37); f37 = fx_mul(f37, R(0.3960797660391569), R(0.918216106880274));
+  fx_r2(f11, f38); f38 = fx_mul(f38, R(0.28680323271109032), R(0.9579895123154889));
+  fx_r2(f12, f39); f39 = fx_mul(f39, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r2(f13, f40); f40 = fx_mul(f40, R(0.058144828910475677), R(0.99830815827126818));
+  fx_r2(f14, f41); f41 = fx_mul(f41, R(-0.058144828910475774), R(0.99830815827126818));
+  fx_r2(f15, f42); f42 = fx_mul(f42, R(-0.17364817766693008), R(0.98480775301220813));
+  fx_r2(f16, f43); f43 = fx_mul(f43, R(-0.28680323271109021), R(0.9579895123154889));
+  fx_r2(f17, f44); f44 = fx_mul(f44, R(-0.39607976603915679), R(0.918216106880274));
+  fx_r2(f18, f45); f45 = fx_mul(f45, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r2(f19, f46); f46 = fx_mul(f46, R(-0.59715859170278596), R(0.80212319275504396));
+  fx_r2(f20, f47); f47 = fx_mul(f47, R(-0.68624163786873349), R(0.72737364157304885));
+  fx_r2(f21, f48); f48 = fx_mul(f48, R(-0.76604444311897824), R(0.64278760968653914));
+  fx_r2(f22, f49); f49 = fx_mul(f49, R(-0.83548781141293627), R(0.54950897807080623));
+  fx_r2(f23, f50); f50 = fx_mul(f50, R(-0.89363264032341216), R(0.44879918020046233));
+  fx_r2(f24, f51); f51 = fx_mul(f51, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r2(f25, f52); f52 = fx_mul(f52, R(-0.97304487057982381), R(0.23061587074244033));
+  fx_r2(f26, f53); f53 = fx_mul(f53, R(-0.99323835774194302), R(0.11609291412522993));
+  fx_r3(f0, f9, f18, R(0.8660254037844386));
+  fx_r3(f1, f10, f19, R(0.8660254037844386)); f10 = fx_mul(f10, R(0.97304487057982381), R(0.23061587074244017)); f19 = fx_mul(f19, R(0.89363264032341228), R(0.44879918020046217));
+  fx_r3(f2, f11, f20, R(0.8660254037844386)); f11 = fx_mul(f11, R(0.89363264032341228), R(0.44879918020046217)); f20 = fx_mul(f20, R(0.59715859170278618), R(0.80212319275504373));
+  fx_r3(f3, f12, f21, R(0.8660254037844386)); f12 = fx_mul(f12, R(0.76604444311897801), R(0.64278760968653925)); f21 = fx_mul(f21, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f4, f13, f22, R(0.8660254037844386)); f13 = fx_mul(f13, R(0.59715859170278618), R(0.80212319275504373)); f22 = fx_mul(f22, R(-0.28680323271109021), R(0.9579895123154889));
+  fx_r3(f5, f14, f23, R(0.8660254037844386)); f14 = fx_mul(f14, R(0.3960797660391569), R(0.918216106880274)); f23 = fx_mul(f23, R(-0.68624163786873349), R(0.72737364157304885));
+  fx_r3(f6, f15, f24, R(0.8660254037844386)); f15 = fx_mul(f15, R(0.17364817766693041), R(0.98480775301220802)); f24 = fx_mul(f24, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f7, f16, f25, R(0.8660254037844386)); f16 = fx_mul(f16, R(-0.058144828910475774), R(0.99830815827126818)); f25 = fx_mul(f25, R(-0.99323835774194302), R(-0.11609291412523012));
+  fx_r3(f8, f17, f26, R(0.8660254037844386)); f17 = fx_mul(f17, R(-0.28680323271109021), R(0.9579895123154889)); f26 = fx_mul(f26, R(-0.83548781141293649), R(-0.54950897807080601));
+  fx_r3(f0, f3, f6, R(0.8660254037844386));
+  fx_r3(f1, f4, f7, R(0.8660254037844386)); f4 = fx_mul(f4, R(0.76604444311897801), R(0.64278760968653925)); f7 = fx_mul(f7, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f2, f5, f8, R(0.8660254037844386)); f5 = fx_mul(f5, R(0.17364817766693041), R(0.98480775301220802)); f8 = fx_mul(f8, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f0, f1, f2, R(0.8660254037844386));
+  fx_r3(f3, f4, f5, R(0.8660254037844386));
+  fx_r3(f6, f7, f8, R(0.8660254037844386));
+  fx_r3(f9, f12, f15, R(0.8660254037844386));
+  fx_r3(f10, f13, f16, R(0.8660254037844386)); f13 = fx_mul(f13, R(0.76604444311897801), R(0.64278760968653925)); f16 = fx_mul(f16, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f11, f14, f17, R(0.8660254037844386)); f14 = fx_mul(f14, R(0.17364817766693041), R(0.98480775301220802)); f17 = fx_mul(f17, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f9, f10, f11, R(0.8660254037844386));
+  fx_r3(f12, f13, f14, R(0.8660254037844386));
+  fx_r3(f15, f16, f17, R(0.8660254037844386));
+  fx_r3(f18, f21, f24, R(0.8660254037844386));
+  fx_r3(f19, f22, f25, R(0.8660254037844386)); f22 = fx_mul(f22, R(0.76604444311897801), R(0.64278760968653925)); f25 = fx_mul(f25, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f20, f23, f26, R(0.8660254037844386)); f23 = fx_mul(f23, R(0.17364817766693041), R(0.98480775301220802)); f26 = fx_mul(f26, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f18, f19, f20, R(0.8660254037844386));
+  fx_r3(f21, f22, f23, R(0.8660254037844386));
+  fx_r3(f24, f25, f26, R(0.8660254037844386));
+  fx_r3(f27, f36, f45, R(0.8660254037844386));
+  fx_r3(f28, f37, f46, R(0.8660254037844386)); f37 = fx_mul(f37, R(0.97304487057982381), R(0.23061587074244017)); f46 = fx_mul(f46, R(0.89363264032341228), R(0.44879918020046217));
+  fx_r3(f29, f38, f47, R(0.8660254037844386)); f38 = fx_mul(f38, R(0.89363264032341228), R(0.44879918020046217)); f47 = fx_mul(f47, R(0.59715859170278618), R(0.80212319275504373));
+  fx_r3(f30, f39, f48, R(0.8660254037844386)); f39 = fx_mul(f39, R(0.76604444311897801), R(0.64278760968653925)); f48 = fx_mul(f48, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f31, f40, f49, R(0.8660254037844386)); f40 = fx_mul(f40, R(0.59715859170278618), R(0.80212319275504373)); f49 = fx_mul(f49, R(-0.28680323271109021), R(0.9579895123154889));
+  fx_r3(f32, f41, f50, R(0.8660254037844386)); f41 = fx_mul(f41, R(0.3960797660391569), R(0.918216106880274)); f50 = fx_mul(f50, R(-0.68624163786873349), R(0.72737364157304885));
+  fx_r3(f33, f42, f51, R(0.8660254037844386)); f42 = fx_mul(f42, R(0.17364817766693041), R(0.98480775301220802)); f51 = fx_mul(f51, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f34, f43, f52, R(0.8660254037844386)); f43 = fx_mul(f43, R(-0.058144828910475774), R(0.99830815827126818)); f52 = fx_mul(f52, R(-0.99323835774194302), R(-0.11609291412523012));
+  fx_r3(f35, f44, f53, R(0.8660254037844386)); f44 = fx_mul(f44, R(-0.28680323271109021), R(0.9579895123154889)); f53 = fx_mul(f53, R(-0.83548781141293649), R(-0.54950897807080601));
+  fx_r3(f27, f30, f33, R(0.8660254037844386));
+  fx_r3(f28, f31, f34, R(0.8660254037844386)); f31 = fx_mul(f31, R(0.76604444311897801), R(0.64278760968653925)); f34 = fx_mul(f34, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f29, f32, f35, R(0.8660254037844386)); f32 = fx_mul(f32, R(0.17364817766693041), R(0.98480775301220802)); f35 = fx_mul(f35, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f27, f28, f29, R(0.8660254037844386));
+  fx_r3(f30, f31, f32, R(0.8660254037844386));
+  fx_r3(f33, f34, f35, R(0.8660254037844386));
+  fx_r3(f36, f39, f42, R(0.8660254037844386));
+  fx_r3(f37, f40, f43, R(0.8660254037844386)); f40 = fx_mul(f40, R(0.76604444311897801), R(0.64278760968653925)); f43 = fx_mul(f43, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f38, f41, f44, R(0.8660254037844386)); f41 = fx_mul(f41, R(0.17364817766693041), R(0.98480775301220802)); f44 = fx_mul(f44, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f36, f37, f38, R(0.8660254037844386));
+  fx_r3(f39, f40, f41, R(0.8660254037844386));
+  fx_r3(f42, f43, f44, R(0.8660254037844386));
+  fx_r3(f45, f48, f51, R(0.8660254037844386));
+  fx_r3(f46, f49, f52, R(0.8660254037844386)); f49 = fx_mul(f49, R(0.76604444311897801), R(0.64278760968653925)); f52 = fx_mul(f52, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f47, f50, f53, R(0.8660254037844386)); f50 = fx_mul(f50, R(0.17364817766693041), R(0.98480775301220802)); f53 = fx_mul(f53, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f45, f46, f47, R(0.8660254037844386));
+  fx_r3(f48, f49, f50, R(0.8660254037844386));
+  fx_r3(f51, f52, f53, R(0.8660254037844386));
+  op(f0, 0);
+  op(f1, 18);
+  op(f2, 36);
+  op(f3, 6);
+  op(f4, 24);
+  op(f5, 42);
+  op(f6, 12);
+  op(f7, 30);
+  op(f8, 48);
+  op(f9, 2);
+  op(f10, 20);
+  op(f11, 38);
+  op(f12, 8);
+  op(f13, 26);
+  op(f14, 44);
+  op(f15, 14);
+  op(f16, 32);
+  op(f17, 50);
+  op(f18, 4);
+  op(f19, 22);
+  op(f20, 40);
+  op(f21, 10);
+  op(f22, 28);
+  op(f23, 46);
+  op(f24, 16);
+  op(f25, 34);
+  op(f26, 52);
+  op(f27, 1);
+  op(f28, 19);
+  op(f29, 37);
+  op(f30, 7);
+  op(f31, 25);
+  op(f32, 43);
+  op(f33, 13);
+  op(f34, 31);
+  op(f35, 49);
+  op(f36, 3);
+  op(f37, 21);
+  op(f38, 39);
+  op(f39, 9);
+  op(f40, 27);
+  op(f41, 45);
+  op(f42, 15);
+  op(f43, 33);
+  op(f44, 51);
+  op(f45, 5);
+  op(f46, 23);
+  op(f47, 41);
+  op(f48, 11);
+  op(f49, 29);
+  op(f50, 47);
+  op(f51, 17);
+  op(f52, 35);
+  op(f53, 53);
+}
+
+template <class R, class Op>
 __device__ __forceinline__ void fused_x_line_60(Cplx<R>* b, i64 pitch, int mx, const Op& op) {
   const Cplx<R> zero{0, 0};
   Cplx<R> f0 = mx >= 0 ? b[0] : zero;
@@ -2749,6 +4221,178 @@ __device__ __forceinline__ void fused_x_line_60(Cplx<R>* b, i64 pitch, int mx, c
   if (mx >= 3) b[57 * pitch] = f57;
   if (mx >= 2) b[58 * pitch] = f58;
   if (mx >= 1) b[59 * pitch] = f59;
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void fused_x_inv_60(const Cplx<R>* b, i64 pitch, int mx, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  Cplx<R> f0 = mx >= 0 ? b[0] : zero;
+  Cplx<R> f1 = mx >= 1 ? b[1 * pitch] : zero;
+  Cplx<R> f2 = mx >= 2 ? b[2 * pitch] : zero;
+  Cplx<R> f3 = mx >= 3 ? b[3 * pitch] : zero;
+  Cplx<R> f4 = mx >= 4 ? b[4 * pitch] : zero;
+  Cplx<R> f5 = mx >= 5 ? b[5 * pitch] : zero;
+  Cplx<R> f6 = mx >= 6 ? b[6 * pitch] : zero;
+  Cplx<R> f7 = mx >= 7 ? b[7 * pitch] : zero;
+  Cplx<R> f8 = mx >= 8 ? b[8 * pitch] : zero;
+  Cplx<R> f9 = mx >= 9 ? b[9 * pitch] : zero;
+  Cplx<R> f10 = mx >= 10 ? b[10 * pitch] : zero;
+  Cplx<R> f11 = mx >= 11 ? b[11 * pitch] : zero;
+  Cplx<R> f12 = mx >= 12 ? b[12 * pitch] : zero;
+  Cplx<R> f13 = mx >= 13 ? b[13 * pitch] : zero;
+  Cplx<R> f14 = mx >= 14 ? b[14 * pitch] : zero;
+  Cplx<R> f15 = mx >= 15 ? b[15 * pitch] : zero;
+  Cplx<R> f16 = mx >= 16 ? b[16 * pitch] : zero;
+  Cplx<R> f17 = mx >= 17 ? b[17 * pitch] : zero;
+  Cplx<R> f18 = mx >= 18 ? b[18 * pitch] : zero;
+  Cplx<R> f19 = mx >= 19 ? b[19 * pitch] : zero;
+  Cplx<R> f20 = mx >= 20 ? b[20 * pitch] : zero;
+  Cplx<R> f21 = mx >= 21 ? b[21 * pitch] : zero;
+  Cplx<R> f22 = mx >= 22 ? b[22 * pitch] : zero;
+  Cplx<R> f23 = mx >= 23 ? b[23 * pitch] : zero;
+  Cplx<R> f24 = mx >= 24 ? b[24 * pitch] : zero;
+  Cplx<R> f25 = mx >= 25 ? b[25 * pitch] : zero;
+  Cplx<R> f26 = mx >= 26 ? b[26 * pitch] : zero;
+  Cplx<R> f27 = mx >= 27 ? b[27 * pitch] : zero;
+  Cplx<R> f28 = mx >= 28 ? b[28 * pitch] : zero;
+  Cplx<R> f29 = mx >= 29 ? b[29 * pitch] : zero;
+  Cplx<R> f30 = mx >= 30 ? b[30 * pitch] : zero;
+  Cplx<R> f31 = mx >= 29 ? b[31 * pitch] : zero;
+  Cplx<R> f32 = mx >= 28 ? b[32 * pitch] : zero;
+  Cplx<R> f33 = mx >= 27 ? b[33 * pitch] : zero;
+  Cplx<R> f34 = mx >= 26 ? b[34 * pitch] : zero;
+  Cplx<R> f35 = mx >= 25 ? b[35 * pitch] : zero;
+  Cplx<R> f36 = mx >= 24 ? b[36 * pitch] : zero;
+  Cplx<R> f37 = mx >= 23 ? b[37 * pitch] : zero;
+  Cplx<R> f38 = mx >= 22 ? b[38 * pitch] : zero;
+  Cplx<R> f39 = mx >= 21 ? b[39 * pitch] : zero;
+  Cplx<R> f40 = mx >= 20 ? b[40 * pitch] : zero;
+  Cplx<R> f41 = mx >= 19 ? b[41 * pitch] : zero;
+  Cplx<R> f42 = mx >= 18 ? b[42 * pitch] : zero;
+  Cplx<R> f43 = mx >= 17 ? b[43 * pitch] : zero;
+  Cplx<R> f44 = mx >= 16 ? b[44 * pitch] : zero;
+  Cplx<R> f45 = mx >= 15 ? b[45 * pitch] : zero;
+  Cplx<R> f46 = mx >= 14 ? b[46 * pitch] : zero;
+  Cplx<R> f47 = mx >= 13 ? b[47 * pitch] : zero;
+  Cplx<R> f48 = mx >= 12 ? b[48 * pitch] : zero;
+  Cplx<R> f49 = mx >= 11 ? b[49 * pitch] : zero;
+  Cplx<R> f50 = mx >= 10 ? b[50 * pitch] : zero;
+  Cplx<R> f51 = mx >= 9 ? b[51 * pitch] : zero;
+  Cplx<R> f52 = mx >= 8 ? b[52 * pitch] : zero;
+  Cplx<R> f53 = mx >= 7 ? b[53 * pitch] : zero;
+  Cplx<R> f54 = mx >= 6 ? b[54 * pitch] : zero;
+  Cplx<R> f55 = mx >= 5 ? b[55 * pitch] : zero;
+  Cplx<R> f56 = mx >= 4 ? b[56 * pitch] : zero;
+  Cplx<R> f57 = mx >= 3 ? b[57 * pitch] : zero;
+  Cplx<R> f58 = mx >= 2 ? b[58 * pitch] : zero;
+  Cplx<R> f59 = mx >= 1 ? b[59 * pitch] : zero;
+  fx_r4p(f0, f15, f30, f45);
+  fx_r4p(f1, f16, f31, f46); f16 = fx_mul(f16, R(0.99452189536827329), R(0.10452846326765346)); f31 = fx_mul(f31, R(0.97814760073380569), R(0.20791169081775931)); f46 = fx_mul(f46, R(0.95105651629515353), R(0.3090169943749474));
+  fx_r4p(f2, f17, f32, f47); f17 = fx_mul(f17, R(0.97814760073380569), R(0.20791169081775931)); f32 = fx_mul(f32, R(0.91354545764260087), R(0.40673664307580015)); f47 = fx_mul(f47, R(0.80901699437494745), R(0.58778525229247314));
+  fx_r4p(f3, f18, f33, f48); f18 = fx_mul(f18, R(0.95105651629515353), R(0.3090169943749474)); f33 = fx_mul(f33, R(0.80901699437494745), R(0.58778525229247314)); f48 = fx_mul(f48, R(0.58778525229247314), R(0.80901699437494745));
+  fx_r4p(f4, f19, f34, f49); f19 = fx_mul(f19, R(0.91354545764260087), R(0.40673664307580015)); f34 = fx_mul(f34, R(0.66913060635885824), R(0.74314482547739413)); f49 = fx_mul(f49, R(0.30901699437494745), R(0.95105651629515353));
+  fx_r4p(f5, f20, f35, f50); f20 = fx_mul(f20, R(0.86602540378443871), R(0.49999999999999994)); f35 = fx_mul(f35, R(0.50000000000000011), R(0.8660254037844386)); f50 = fx_rot(f50);
+  fx_r4p(f6, f21, f36, f51); f21 = fx_mul(f21, R(0.80901699437494745), R(0.58778525229247314)); f36 = fx_mul(f36, R(0.30901699437494745), R(0.95105651629515353)); f51 = fx_mul(f51, R(-0.30901699437494734), R(0.95105651629515364));
+  fx_r4p(f7, f22, f37, f52); f22 = fx_mul(f22, R(0.74314482547739424), R(0.66913060635885824)); f37 = fx_mul(f37, R(0.10452846326765346), R(0.99452189536827329)); f52 = fx_mul(f52, R(-0.58778525229247303), R(0.80901699437494745));
+  fx_r4p(f8, f23, f38, f53); f23 = fx_mul(f23, R(0.66913060635885824), R(0.74314482547739413)); f38 = fx_mul(f38, R(-0.10452846326765333), R(0.9945218953682734)); f53 = fx_mul(f53, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r4p(f9, f24, f39, f54); f24 = fx_mul(f24, R(0.58778525229247314), R(0.80901699437494745)); f39 = fx_mul(f39, R(-0.30901699437494734), R(0.95105651629515364)); f54 = fx_mul(f54, R(-0.95105651629515353), R(0.30901699437494751));
+  fx_r4p(f10, f25, f40, f55); f25 = fx_mul(f25, R(0.50000000000000011), R(0.8660254037844386)); f40 = fx_mul(f40, R(-0.49999999999999978), R(0.86602540378443871)); f55 = fx_neg(f55);
+  fx_r4p(f11, f26, f41, f56); f26 = fx_mul(f26, R(0.40673664307580037), R(0.91354545764260087)); f41 = fx_mul(f41, R(-0.6691306063588579), R(0.74314482547739447)); f56 = fx_mul(f56, R(-0.95105651629515375), R(-0.3090169943749469));
+  fx_r4p(f12, f27, f42, f57); f27 = fx_mul(f27, R(0.30901699437494745), R(0.95105651629515353)); f42 = fx_mul(f42, R(-0.80901699437494734), R(0.58778525229247325)); f57 = fx_mul(f57, R(-0.80901699437494756), R(-0.58778525229247303));
+  fx_r4p(f13, f28, f43, f58); f28 = fx_mul(f28, R(0.20791169081775923), R(0.97814760073380569)); f43 = fx_mul(f43, R(-0.91354545764260098), R(0.40673664307580004)); f58 = fx_mul(f58, R(-0.58778525229247325), R(-0.80901699437494734));
+  fx_r4p(f14, f29, f44, f59); f29 = fx_mul(f29, R(0.10452846326765346), R(0.99452189536827329)); f44 = fx_mul(f44, R(-0.97814760073380569), R(0.20791169081775931)); f59 = fx_mul(f59, R(-0.30901699437494756), R(-0.95105651629515353));
+  fx_r3(f0, f5, f10, R(0.8660254037844386));
+  fx_r3(f1, f6, f11, R(0.8660254037844386)); f6 = fx_mul(f6, R(0.91354545764260087), R(0.40673664307580015)); f11 = fx_mul(f11, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r3(f2, f7, f12, R(0.8660254037844386)); f7 = fx_mul(f7, R(0.66913060635885824), R(0.74314482547739413)); f12 = fx_mul(f12, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r3(f3, f8, f13, R(0.8660254037844386)); f8 = fx_mul(f8, R(0.30901699437494745), R(0.95105651629515353)); f13 = fx_mul(f13, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r3(f4, f9, f14, R(0.8660254037844386)); f9 = fx_mul(f9, R(-0.10452846326765333), R(0.9945218953682734)); f14 = fx_mul(f14, R(-0.97814760073380569), R(-0.20791169081775907));
+  fx_r5(f0, f1, f2, f3, f4, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f5, f6, f7, f8, f9, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f10, f11, f12, f13, f14, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r3(f15, f20, f25, R(0.8660254037844386));
+  fx_r3(f16, f21, f26, R(0.8660254037844386)); f21 = fx_mul(f21, R(0.91354545764260087), R(0.40673664307580015)); f26 = fx_mul(f26, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r3(f17, f22, f27, R(0.8660254037844386)); f22 = fx_mul(f22, R(0.66913060635885824), R(0.74314482547739413)); f27 = fx_mul(f27, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r3(f18, f23, f28, R(0.8660254037844386)); f23 = fx_mul(f23, R(0.30901699437494745), R(0.95105651629515353)); f28 = fx_mul(f28, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r3(f19, f24, f29, R(0.8660254037844386)); f24 = fx_mul(f24, R(-0.10452846326765333), R(0.9945218953682734)); f29 = fx_mul(f29, R(-0.97814760073380569), R(-0.20791169081775907));
+  fx_r5(f15, f16, f17, f18, f19, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f20, f21, f22, f23, f24, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f25, f26, f27, f28, f29, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r3(f30, f35, f40, R(0.8660254037844386));
+  fx_r3(f31, f36, f41, R(0.8660254037844386)); f36 = fx_mul(f36, R(0.91354545764260087), R(0.40673664307580015)); f41 = fx_mul(f41, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r3(f32, f37, f42, R(0.8660254037844386)); f37 = fx_mul(f37, R(0.66913060635885824), R(0.74314482547739413)); f42 = fx_mul(f42, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r3(f33, f38, f43, R(0.8660254037844386)); f38 = fx_mul(f38, R(0.30901699437494745), R(0.95105651629515353)); f43 = fx_mul(f43, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r3(f34, f39, f44, R(0.8660254037844386)); f39 = fx_mul(f39, R(-0.10452846326765333), R(0.9945218953682734)); f44 = fx_mul(f44, R(-0.97814760073380569), R(-0.20791169081775907));
+  fx_r5(f30, f31, f32, f33, f34, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f35, f36, f37, f38, f39, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f40, f41, f42, f43, f44, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r3(f45, f50, f55, R(0.8660254037844386));
+  fx_r3(f46, f51, f56, R(0.8660254037844386)); f51 = fx_mul(f51, R(0.91354545764260087), R(0.40673664307580015)); f56 = fx_mul(f56, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r3(f47, f52, f57, R(0.8660254037844386)); f52 = fx_mul(f52, R(0.66913060635885824), R(0.74314482547739413)); f57 = fx_mul(f57, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r3(f48, f53, f58, R(0.8660254037844386)); f53 = fx_mul(f53, R(0.30901699437494745), R(0.95105651629515353)); f58 = fx_mul(f58, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r3(f49, f54, f59, R(0.8660254037844386)); f54 = fx_mul(f54, R(-0.10452846326765333), R(0.9945218953682734)); f59 = fx_mul(f59, R(-0.97814760073380569), R(-0.20791169081775907));
+  fx_r5(f45, f46, f47, f48, f49, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f50, f51, f52, f53, f54, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f55, f56, f57, f58, f59, R(0.95105651629515353), R(0.58778525229247325));
+  op(f0, 0);
+  op(f1, 12);
+  op(f2, 24);
+  op(f3, 36);
+  op(f4, 48);
+  op(f5, 4);
+  op(f6, 16);
+  op(f7, 28);
+  op(f8, 40);
+  op(f9, 52);
+  op(f10, 8);
+  op(f11, 20);
+  op(f12, 32);
+  op(f13, 44);
+  op(f14, 56);
+  op(f15, 1);
+  op(f16, 13);
+  op(f17, 25);
+  op(f18, 37);
+  op(f19, 49);
+  op(f20, 5);
+  op(f21, 17);
+  op(f22, 29);
+  op(f23, 41);
+  op(f24, 53);
+  op(f25, 9);
+  op(f26, 21);
+  op(f27, 33);
+  op(f28, 45);
+  op(f29, 57);
+  op(f30, 2);
+  op(f31, 14);
+  op(f32, 26);
+  op(f33, 38);
+  op(f34, 50);
+  op(f35, 6);
+  op(f36, 18);
+  op(f37, 30);
+  op(f38, 42);
+  op(f39, 54);
+  op(f40, 10);
+  op(f41, 22);
+  op(f42, 34);
+  op(f43, 46);
+  op(f44, 58);
+  op(f45, 3);
+  op(f46, 15);
+  op(f47, 27);
+  op(f48, 39);
+  op(f49, 51);
+  op(f50, 7);
+  op(f51, 19);
+  op(f52, 31);
+  op(f53, 43);
+  op(f54, 55);
+  op(f55, 11);
+  op(f56, 23);
+  op(f57, 35);
+  op(f58, 47);
+  op(f59, 59);
 }
 
 template <class R, class Op>
@@ -3042,6 +4686,187 @@ __device__ __forceinline__ void fused_x_line_64(Cplx<R>* b, i64 pitch, int mx, c
   if (mx >= 3) b[61 * pitch] = f61;
   if (mx >= 2) b[62 * pitch] = f62;
   if (mx >= 1) b[63 * pitch] = f63;
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void fused_x_inv_64(const Cplx<R>* b, i64 pitch, int mx, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  Cplx<R> f0 = mx >= 0 ? b[0] : zero;
+  Cplx<R> f1 = mx >= 1 ? b[1 * pitch] : zero;
+  Cplx<R> f2 = mx >= 2 ? b[2 * pitch] : zero;
+  Cplx<R> f3 = mx >= 3 ? b[3 * pitch] : zero;
+  Cplx<R> f4 = mx >= 4 ? b[4 * pitch] : zero;
+  Cplx<R> f5 = mx >= 5 ? b[5 * pitch] : zero;
+  Cplx<R> f6 = mx >= 6 ? b[6 * pitch] : zero;
+  Cplx<R> f7 = mx >= 7 ? b[7 * pitch] : zero;
+  Cplx<R> f8 = mx >= 8 ? b[8 * pitch] : zero;
+  Cplx<R> f9 = mx >= 9 ? b[9 * pitch] : zero;
+  Cplx<R> f10 = mx >= 10 ? b[10 * pitch] : zero;
+  Cplx<R> f11 = mx >= 11 ? b[11 * pitch] : zero;
+  Cplx<R> f12 = mx >= 12 ? b[12 * pitch] : zero;
+  Cplx<R> f13 = mx >= 13 ? b[13 * pitch] : zero;
+  Cplx<R> f14 = mx >= 14 ? b[14 * pitch] : zero;
+  Cplx<R> f15 = mx >= 15 ? b[15 * pitch] : zero;
+  Cplx<R> f16 = mx >= 16 ? b[16 * pitch] : zero;
+  Cplx<R> f17 = mx >= 17 ? b[17 * pitch] : zero;
+  Cplx<R> f18 = mx >= 18 ? b[18 * pitch] : zero;
+  Cplx<R> f19 = mx >= 19 ? b[19 * pitch] : zero;
+  Cplx<R> f20 = mx >= 20 ? b[20 * pitch] : zero;
+  Cplx<R> f21 = mx >= 21 ? b[21 * pitch] : zero;
+  Cplx<R> f22 = mx >= 22 ? b[22 * pitch] : zero;
+  Cplx<R> f23 = mx >= 23 ? b[23 * pitch] : zero;
+  Cplx<R> f24 = mx >= 24 ? b[24 * pitch] : zero;
+  Cplx<R> f25 = mx >= 25 ? b[25 * pitch] : zero;
+  Cplx<R> f26 = mx >= 26 ? b[26 * pitch] : zero;
+  Cplx<R> f27 = mx >= 27 ? b[27 * pitch] : zero;
+  Cplx<R> f28 = mx >= 28 ? b[28 * pitch] : zero;
+  Cplx<R> f29 = mx >= 29 ? b[29 * pitch] : zero;
+  Cplx<R> f30 = mx >= 30 ? b[30 * pitch] : zero;
+  Cplx<R> f31 = mx >= 31 ? b[31 * pitch] : zero;
+  Cplx<R> f32 = mx >= 32 ? b[32 * pitch] : zero;
+  Cplx<R> f33 = mx >= 31 ? b[33 * pitch] : zero;
+  Cplx<R> f34 = mx >= 30 ? b[34 * pitch] : zero;
+  Cplx<R> f35 = mx >= 29 ? b[35 * pitch] : zero;
+  Cplx<R> f36 = mx >= 28 ? b[36 * pitch] : zero;
+  Cplx<R> f37 = mx >= 27 ? b[37 * pitch] : zero;
+  Cplx<R> f38 = mx >= 26 ? b[38 * pitch] : zero;
+  Cplx<R> f39 = mx >= 25 ? b[39 * pitch] : zero;
+  Cplx<R> f40 = mx >= 24 ? b[40 * pitch] : zero;
+  Cplx<R> f41 = mx >= 23 ? b[41 * pitch] : zero;
+  Cplx<R> f42 = mx >= 22 ? b[42 * pitch] : zero;
+  Cplx<R> f43 = mx >= 21 ? b[43 * pitch] : zero;
+  Cplx<R> f44 = mx >= 20 ? b[44 * pitch] : zero;
+  Cplx<R> f45 = mx >= 19 ? b[45 * pitch] : zero;
+  Cplx<R> f46 = mx >= 18 ? b[46 * pitch] : zero;
+  Cplx<R> f47 = mx >= 17 ? b[47 * pitch] : zero;
+  Cplx<R> f48 = mx >= 16 ? b[48 * pitch] : zero;
+  Cplx<R> f49 = mx >= 15 ? b[49 * pitch] : zero;
+  Cplx<R> f50 = mx >= 14 ? b[50 * pitch] : zero;
+  Cplx<R> f51 = mx >= 13 ? b[51 * pitch] : zero;
+  Cplx<R> f52 = mx >= 12 ? b[52 * pitch] : zero;
+  Cplx<R> f53 = mx >= 11 ? b[53 * pitch] : zero;
+  Cplx<R> f54 = mx >= 10 ? b[54 * pitch] : zero;
+  Cplx<R> f55 = mx >= 9 ? b[55 * pitch] : zero;
+  Cplx<R> f56 = mx >= 8 ? b[56 * pitch] : zero;
+  Cplx<R> f57 = mx >= 7 ? b[57 * pitch] : zero;
+  Cplx<R> f58 = mx >= 6 ? b[58 * pitch] : zero;
+  Cplx<R> f59 = mx >= 5 ? b[59 * pitch] : zero;
+  Cplx<R> f60 = mx >= 4 ? b[60 * pitch] : zero;
+  Cplx<R> f61 = mx >= 3 ? b[61 * pitch] : zero;
+  Cplx<R> f62 = mx >= 2 ? b[62 * pitch] : zero;
+  Cplx<R> f63 = mx >= 1 ? b[63 * pitch] : zero;
+  fx_r4p(f0, f16, f32, f48);
+  fx_r4p(f1, f17, f33, f49); f17 = fx_mul(f17, R(0.99518472667219693), R(0.098017140329560604)); f33 = fx_mul(f33, R(0.98078528040323043), R(0.19509032201612825)); f49 = fx_mul(f49, R(0.95694033573220882), R(0.29028467725446233));
+  fx_r4p(f2, f18, f34, f50); f18 = fx_mul(f18, R(0.98078528040323043), R(0.19509032201612825)); f34 = fx_mul(f34, R(0.92387953251128674), R(0.38268343236508978)); f50 = fx_mul(f50, R(0.83146961230254524), R(0.55557023301960218));
+  fx_r4p(f3, f19, f35, f51); f19 = fx_mul(f19, R(0.95694033573220882), R(0.29028467725446233)); f35 = fx_mul(f35, R(0.83146961230254524), R(0.55557023301960218)); f51 = fx_mul(f51, R(0.63439328416364549), R(0.77301045336273699));
+  fx_r4p(f4, f20, f36, f52); f20 = fx_mul(f20, R(0.92387953251128674), R(0.38268343236508978)); f36 = fx_mul(f36, R(0.70710678118654757), R(0.70710678118654746)); f52 = fx_mul(f52, R(0.38268343236508984), R(0.92387953251128674));
+  fx_r4p(f5, f21, f37, f53); f21 = fx_mul(f21, R(0.88192126434835505), R(0.47139673682599764)); f37 = fx_mul(f37, R(0.55557023301960229), R(0.83146961230254524)); f53 = fx_mul(f53, R(0.09801714032956077), R(0.99518472667219682));
+  fx_r4p(f6, f22, f38, f54); f22 = fx_mul(f22, R(0.83146961230254524), R(0.55557023301960218)); f38 = fx_mul(f38, R(0.38268343236508984), R(0.92387953251128674)); f54 = fx_mul(f54, R(-0.19509032201612819), R(0.98078528040323043));
+  fx_r4p(f7, f23, f39, f55); f23 = fx_mul(f23, R(0.77301045336273699), R(0.63439328416364549)); f39 = fx_mul(f39, R(0.19509032201612833), R(0.98078528040323043)); f55 = fx_mul(f55, R(-0.4713967368259977), R(0.88192126434835505));
+  fx_r4p(f8, f24, f40, f56); f24 = fx_mul(f24, R(0.70710678118654757), R(0.70710678118654746)); f40 = fx_rot(f40); f56 = fx_mul(f56, R(-0.70710678118654746), R(0.70710678118654757));
+  fx_r4p(f9, f25, f41, f57); f25 = fx_mul(f25, R(0.63439328416364549), R(0.77301045336273699)); f41 = fx_mul(f41, R(-0.19509032201612819), R(0.98078528040323043)); f57 = fx_mul(f57, R(-0.88192126434835494), R(0.47139673682599786));
+  fx_r4p(f10, f26, f42, f58); f26 = fx_mul(f26, R(0.55557023301960229), R(0.83146961230254524)); f42 = fx_mul(f42, R(-0.38268343236508973), R(0.92387953251128674)); f58 = fx_mul(f58, R(-0.98078528040323043), R(0.19509032201612861));
+  fx_r4p(f11, f27, f43, f59); f27 = fx_mul(f27, R(0.47139673682599781), R(0.88192126434835494)); f43 = fx_mul(f43, R(-0.55557023301960196), R(0.83146961230254546)); f59 = fx_mul(f59, R(-0.99518472667219693), R(-0.098017140329560146));
+  fx_r4p(f12, f28, f44, f60); f28 = fx_mul(f28, R(0.38268343236508984), R(0.92387953251128674)); f44 = fx_mul(f44, R(-0.70710678118654746), R(0.70710678118654757)); f60 = fx_mul(f60, R(-0.92387953251128685), R(-0.38268343236508967));
+  fx_r4p(f13, f29, f45, f61); f29 = fx_mul(f29, R(0.29028467725446233), R(0.95694033573220894)); f45 = fx_mul(f45, R(-0.83146961230254535), R(0.55557023301960218)); f61 = fx_mul(f61, R(-0.77301045336273688), R(-0.6343932841636456));
+  fx_r4p(f14, f30, f46, f62); f30 = fx_mul(f30, R(0.19509032201612833), R(0.98078528040323043)); f46 = fx_mul(f46, R(-0.92387953251128674), R(0.38268343236508989)); f62 = fx_mul(f62, R(-0.55557023301960218), R(-0.83146961230254524));
+  fx_r4p(f15, f31, f47, f63); f31 = fx_mul(f31, R(0.09801714032956077), R(0.99518472667219682)); f47 = fx_mul(f47, R(-0.98078528040323043), R(0.19509032201612861)); f63 = fx_mul(f63, R(-0.29028467725446327), R(-0.9569403357322086));
+  fx_r4p(f0, f4, f8, f12);
+  fx_r4p(f1, f5, f9, f13); f5 = fx_mul(f5, R(0.92387953251128674), R(0.38268343236508978)); f9 = fx_mul(f9, R(0.70710678118654757), R(0.70710678118654746)); f13 = fx_mul(f13, R(0.38268343236508984), R(0.92387953251128674));
+  fx_r4p(f2, f6, f10, f14); f6 = fx_mul(f6, R(0.70710678118654757), R(0.70710678118654746)); f10 = fx_rot(f10); f14 = fx_mul(f14, R(-0.70710678118654746), R(0.70710678118654757));
+  fx_r4p(f3, f7, f11, f15); f7 = fx_mul(f7, R(0.38268343236508984), R(0.92387953251128674)); f11 = fx_mul(f11, R(-0.70710678118654746), R(0.70710678118654757)); f15 = fx_mul(f15, R(-0.92387953251128685), R(-0.38268343236508967));
+  fx_r4p(f0, f1, f2, f3);
+  fx_r4p(f4, f5, f6, f7);
+  fx_r4p(f8, f9, f10, f11);
+  fx_r4p(f12, f13, f14, f15);
+  fx_r4p(f16, f20, f24, f28);
+  fx_r4p(f17, f21, f25, f29); f21 = fx_mul(f21, R(0.92387953251128674), R(0.38268343236508978)); f25 = fx_mul(f25, R(0.70710678118654757), R(0.70710678118654746)); f29 = fx_mul(f29, R(0.38268343236508984), R(0.92387953251128674));
+  fx_r4p(f18, f22, f26, f30); f22 = fx_mul(f22, R(0.70710678118654757), R(0.70710678118654746)); f26 = fx_rot(f26); f30 = fx_mul(f30, R(-0.70710678118654746), R(0.70710678118654757));
+  fx_r4p(f19, f23, f27, f31); f23 = fx_mul(f23, R(0.38268343236508984), R(0.92387953251128674)); f27 = fx_mul(f27, R(-0.70710678118654746), R(0.70710678118654757)); f31 = fx_mul(f31, R(-0.92387953251128685), R(-0.38268343236508967));
+  fx_r4p(f16, f17, f18, f19);
+  fx_r4p(f20, f21, f22, f23);
+  fx_r4p(f24, f25, f26, f27);
+  fx_r4p(f28, f29, f30, f31);
+  fx_r4p(f32, f36, f40, f44);
+  fx_r4p(f33, f37, f41, f45); f37 = fx_mul(f37, R(0.92387953251128674), R(0.38268343236508978)); f41 = fx_mul(f41, R(0.70710678118654757), R(0.70710678118654746)); f45 = fx_mul(f45, R(0.38268343236508984), R(0.92387953251128674));
+  fx_r4p(f34, f38, f42, f46); f38 = fx_mul(f38, R(0.70710678118654757), R(0.70710678118654746)); f42 = fx_rot(f42); f46 = fx_mul(f46, R(-0.70710678118654746), R(0.70710678118654757));
+  fx_r4p(f35, f39, f43, f47); f39 = fx_mul(f39, R(0.38268343236508984), R(0.92387953251128674)); f43 = fx_mul(f43, R(-0.70710678118654746), R(0.70710678118654757)); f47 = fx_mul(f47, R(-0.92387953251128685), R(-0.38268343236508967));
+  fx_r4p(f32, f33, f34, f35);
+  fx_r4p(f36, f37, f38, f39);
+  fx_r4p(f40, f41, f42, f43);
+  fx_r4p(f44, f45, f46, f47);
+  fx_r4p(f48, f52, f56, f60);
+  fx_r4p(f49, f53, f57, f61); f53 = fx_mul(f53, R(0.92387953251128674), R(0.38268343236508978)); f57 = fx_mul(f57, R(0.70710678118654757), R(0.70710678118654746)); f61 = fx_mul(f61, R(0.38268343236508984), R(0.92387953251128674));
+  fx_r4p(f50, f54, f58, f62); f54 = fx_mul(f54, R(0.70710678118654757), R(0.70710678118654746)); f58 = fx_rot(f58); f62 = fx_mul(f62, R(-0.70710678118654746), R(0.70710678118654757));
+  fx_r4p(f51, f55, f59, f63); f55 = fx_mul(f55, R(0.38268343236508984), R(0.92387953251128674)); f59 = fx_mul(f59, R(-0.70710678118654746), R(0.70710678118654757)); f63 = fx_mul(f63, R(-0.92387953251128685), R(-0.38268343236508967));
+  fx_r4p(f48, f49, f50, f51);
+  fx_r4p(f52, f53, f54, f55);
+  fx_r4p(f56, f57, f58, f59);
+  fx_r4p(f60, f61, f62, f63);
+  op(f0, 0);
+  op(f1, 16);
+  op(f2, 32);
+  op(f3, 48);
+  op(f4, 4);
+  op(f5, 20);
+  op(f6, 36);
+  op(f7, 52);
+  op(f8, 8);
+  op(f9, 24);
+  op(f10, 40);
+  op(f11, 56);
+  op(f12, 12);
+  op(f13, 28);
+  op(f14, 44);
+  op(f15, 60);
+  op(f16, 1);
+  op(f17, 17);
+  op(f18, 33);
+  op(f19, 49);
+  op(f20, 5);
+  op(f21, 21);
+  op(f22, 37);
+  op(f23, 53);
+  op(f24, 9);
+  op(f25, 25);
+  op(f26, 41);
+  op(f27, 57);
+  op(f28, 13);
+  op(f29, 29);
+  op(f30, 45);
+  op(f31, 61);
+  op(f32, 2);
+  op(f33, 18);
+  op(f34, 34);
+  op(f35, 50);
+  op(f36, 6);
+  op(f37, 22);
+  op(f38, 38);
+  op(f39, 54);
+  op(f40, 10);
+  op(f41, 26);
+  op(f42, 42);
+  op(f43, 58);
+  op(f44, 14);
+  op(f45, 30);
+  op(f46, 46);
+  op(f47, 62);
+  op(f48, 3);
+  op(f49, 19);
+  op(f50, 35);
+  op(f51, 51);
+  op(f52, 7);
+  op(f53, 23);
+  op(f54, 39);
+  op(f55, 55);
+  op(f56, 11);
+  op(f57, 27);
+  op(f58, 43);
+  op(f59, 59);
+  op(f60, 15);
+  op(f61, 31);
+  op(f62, 47);
+  op(f63, 63);
 }
 
 template <class R, class Op>
@@ -3470,6 +5295,257 @@ __device__ __forceinline__ void fused_x_line_72(Cplx<R>* b, i64 pitch, int mx, c
 }
 
 template <class R, class Op>
+__device__ __forceinline__ void fused_x_inv_72(const Cplx<R>* b, i64 pitch, int mx, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  Cplx<R> f0 = mx >= 0 ? b[0] : zero;
+  Cplx<R> f1 = mx >= 1 ? b[1 * pitch] : zero;
+  Cplx<R> f2 = mx >= 2 ? b[2 * pitch] : zero;
+  Cplx<R> f3 = mx >= 3 ? b[3 * pitch] : zero;
+  Cplx<R> f4 = mx >= 4 ? b[4 * pitch] : zero;
+  Cplx<R> f5 = mx >= 5 ? b[5 * pitch] : zero;
+  Cplx<R> f6 = mx >= 6 ? b[6 * pitch] : zero;
+  Cplx<R> f7 = mx >= 7 ? b[7 * pitch] : zero;
+  Cplx<R> f8 = mx >= 8 ? b[8 * pitch] : zero;
+  Cplx<R> f9 = mx >= 9 ? b[9 * pitch] : zero;
+  Cplx<R> f10 = mx >= 10 ? b[10 * pitch] : zero;
+  Cplx<R> f11 = mx >= 11 ? b[11 * pitch] : zero;
+  Cplx<R> f12 = mx >= 12 ? b[12 * pitch] : zero;
+  Cplx<R> f13 = mx >= 13 ? b[13 * pitch] : zero;
+  Cplx<R> f14 = mx >= 14 ? b[14 * pitch] : zero;
+  Cplx<R> f15 = mx >= 15 ? b[15 * pitch] : zero;
+  Cplx<R> f16 = mx >= 16 ? b[16 * pitch] : zero;
+  Cplx<R> f17 = mx >= 17 ? b[17 * pitch] : zero;
+  Cplx<R> f18 = mx >= 18 ? b[18 * pitch] : zero;
+  Cplx<R> f19 = mx >= 19 ? b[19 * pitch] : zero;
+  Cplx<R> f20 = mx >= 20 ? b[20 * pitch] : zero;
+  Cplx<R> f21 = mx >= 21 ? b[21 * pitch] : zero;
+  Cplx<R> f22 = mx >= 22 ? b[22 * pitch] : zero;
+  Cplx<R> f23 = mx >= 23 ? b[23 * pitch] : zero;
+  Cplx<R> f24 = mx >= 24 ? b[24 * pitch] : zero;
+  Cplx<R> f25 = mx >= 25 ? b[25 * pitch] : zero;
+  Cplx<R> f26 = mx >= 26 ? b[26 * pitch] : zero;
+  Cplx<R> f27 = mx >= 27 ? b[27 * pitch] : zero;
+  Cplx<R> f28 = mx >= 28 ? b[28 * pitch] : zero;
+  Cplx<R> f29 = mx >= 29 ? b[29 * pitch] : zero;
+  Cplx<R> f30 = mx >= 30 ? b[30 * pitch] : zero;
+  Cplx<R> f31 = mx >= 31 ? b[31 * pitch] : zero;
+  Cplx<R> f32 = mx >= 32 ? b[32 * pitch] : zero;
+  Cplx<R> f33 = mx >= 33 ? b[33 * pitch] : zero;
+  Cplx<R> f34 = mx >= 34 ? b[34 * pitch] : zero;
+  Cplx<R> f35 = mx >= 35 ? b[35 * pitch] : zero;
+  Cplx<R> f36 = mx >= 36 ? b[36 * pitch] : zero;
+  Cplx<R> f37 = mx >= 35 ? b[37 * pitch] : zero;
+  Cplx<R> f38 = mx >= 34 ? b[38 * pitch] : zero;
+  Cplx<R> f39 = mx >= 33 ? b[39 * pitch] : zero;
+  Cplx<R> f40 = mx >= 32 ? b[40 * pitch] : zero;
+  Cplx<R> f41 = mx >= 31 ? b[41 * pitch] : zero;
+  Cplx<R> f42 = mx >= 30 ? b[42 * pitch] : zero;
+  Cplx<R> f43 = mx >= 29 ? b[43 * pitch] : zero;
+  Cplx<R> f44 = mx >= 28 ? b[44 * pitch] : zero;
+  Cplx<R> f45 = mx >= 27 ? b[45 * pitch] : zero;
+  Cplx<R> f46 = mx >= 26 ? b[46 * pitch] : zero;
+  Cplx<R> f47 = mx >= 25 ? b[47 * pitch] : zero;
+  Cplx<R> f48 = mx >= 24 ? b[48 * pitch] : zero;
+  Cplx<R> f49 = mx >= 23 ? b[49 * pitch] : zero;
+  Cplx<R> f50 = mx >= 22 ? b[50 * pitch] : zero;
+  Cplx<R> f51 = mx >= 21 ? b[51 * pitch] : zero;
+  Cplx<R> f52 = mx >= 20 ? b[52 * pitch] : zero;
+  Cplx<R> f53 = mx >= 19 ? b[53 * pitch] : zero;
+  Cplx<R> f54 = mx >= 18 ? b[54 * pitch] : zero;
+  Cplx<R> f55 = mx >= 17 ? b[55 * pitch] : zero;
+  Cplx<R> f56 = mx >= 16 ? b[56 * pitch] : zero;
+  Cplx<R> f57 = mx >= 15 ? b[57 * pitch] : zero;
+  Cplx<R> f58 = mx >= 14 ? b[58 * pitch] : zero;
+  Cplx<R> f59 = mx >= 13 ? b[59 * pitch] : zero;
+  Cplx<R> f60 = mx >= 12 ? b[60 * pitch] : zero;
+  Cplx<R> f61 = mx >= 11 ? b[61 * pitch] : zero;
+  Cplx<R> f62 = mx >= 10 ? b[62 * pitch] : zero;
+  Cplx<R> f63 = mx >= 9 ? b[63 * pitch] : zero;
+  Cplx<R> f64 = mx >= 8 ? b[64 * pitch] : zero;
+  Cplx<R> f65 = mx >= 7 ? b[65 * pitch] : zero;
+  Cplx<R> f66 = mx >= 6 ? b[66 * pitch] : zero;
+  Cplx<R> f67 = mx >= 5 ? b[67 * pitch] : zero;
+  Cplx<R> f68 = mx >= 4 ? b[68 * pitch] : zero;
+  Cplx<R> f69 = mx >= 3 ? b[69 * pitch] : zero;
+  Cplx<R> f70 = mx >= 2 ? b[70 * pitch] : zero;
+  Cplx<R> f71 = mx >= 1 ? b[71 * pitch] : zero;
+  fx_r4p(f0, f18, f36, f54);
+  fx_r4p(f1, f19, f37, f55); f19 = fx_mul(f19, R(0.99619469809174555), R(0.087155742747658166)); f37 = fx_mul(f37, R(0.98480775301220802), R(0.17364817766693033)); f55 = fx_mul(f55, R(0.96592582628906831), R(0.25881904510252074));
+  fx_r4p(f2, f20, f38, f56); f20 = fx_mul(f20, R(0.98480775301220802), R(0.17364817766693033)); f38 = fx_mul(f38, R(0.93969262078590843), R(0.34202014332566871)); f56 = fx_mul(f56, R(0.86602540378443871), R(0.49999999999999994));
+  fx_r4p(f3, f21, f39, f57); f21 = fx_mul(f21, R(0.96592582628906831), R(0.25881904510252074)); f39 = fx_mul(f39, R(0.86602540378443871), R(0.49999999999999994)); f57 = fx_mul(f57, R(0.70710678118654757), R(0.70710678118654746));
+  fx_r4p(f4, f22, f40, f58); f22 = fx_mul(f22, R(0.93969262078590843), R(0.34202014332566871)); f40 = fx_mul(f40, R(0.76604444311897801), R(0.64278760968653925)); f58 = fx_mul(f58, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r4p(f5, f23, f41, f59); f23 = fx_mul(f23, R(0.90630778703664994), R(0.42261826174069944)); f41 = fx_mul(f41, R(0.64278760968653936), R(0.76604444311897801)); f59 = fx_mul(f59, R(0.25881904510252096), R(0.9659258262890682));
+  fx_r4p(f6, f24, f42, f60); f24 = fx_mul(f24, R(0.86602540378443871), R(0.49999999999999994)); f42 = fx_mul(f42, R(0.50000000000000011), R(0.8660254037844386)); f60 = fx_rot(f60);
+  fx_r4p(f7, f25, f43, f61); f25 = fx_mul(f25, R(0.8191520442889918), R(0.57357643635104605)); f43 = fx_mul(f43, R(0.34202014332566882), R(0.93969262078590832)); f61 = fx_mul(f61, R(-0.25881904510252085), R(0.96592582628906831));
+  fx_r4p(f8, f26, f44, f62); f26 = fx_mul(f26, R(0.76604444311897801), R(0.64278760968653925)); f44 = fx_mul(f44, R(0.17364817766693041), R(0.98480775301220802)); f62 = fx_mul(f62, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r4p(f9, f27, f45, f63); f27 = fx_mul(f27, R(0.70710678118654757), R(0.70710678118654746)); f45 = fx_rot(f45); f63 = fx_mul(f63, R(-0.70710678118654746), R(0.70710678118654757));
+  fx_r4p(f10, f28, f46, f64); f28 = fx_mul(f28, R(0.64278760968653936), R(0.76604444311897801)); f46 = fx_mul(f46, R(-0.1736481776669303), R(0.98480775301220802)); f64 = fx_mul(f64, R(-0.86602540378443849), R(0.50000000000000033));
+  fx_r4p(f11, f29, f47, f65); f29 = fx_mul(f29, R(0.57357643635104616), R(0.81915204428899169)); f47 = fx_mul(f47, R(-0.34202014332566849), R(0.93969262078590843)); f65 = fx_mul(f65, R(-0.9659258262890682), R(0.25881904510252102));
+  fx_r4p(f12, f30, f48, f66); f30 = fx_mul(f30, R(0.50000000000000011), R(0.8660254037844386)); f48 = fx_mul(f48, R(-0.49999999999999978), R(0.86602540378443871)); f66 = fx_neg(f66);
+  fx_r4p(f13, f31, f49, f67); f31 = fx_mul(f31, R(0.42261826174069944), R(0.90630778703664994)); f49 = fx_mul(f49, R(-0.64278760968653936), R(0.76604444311897801)); f67 = fx_mul(f67, R(-0.96592582628906831), R(-0.25881904510252079));
+  fx_r4p(f14, f32, f50, f68); f32 = fx_mul(f32, R(0.34202014332566882), R(0.93969262078590832)); f50 = fx_mul(f50, R(-0.7660444431189779), R(0.64278760968653947)); f68 = fx_mul(f68, R(-0.8660254037844386), R(-0.50000000000000011));
+  fx_r4p(f15, f33, f51, f69); f33 = fx_mul(f33, R(0.25881904510252096), R(0.9659258262890682)); f51 = fx_mul(f51, R(-0.86602540378443849), R(0.50000000000000033)); f69 = fx_mul(f69, R(-0.70710678118654824), R(-0.7071067811865468));
+  fx_r4p(f16, f34, f52, f70); f34 = fx_mul(f34, R(0.17364817766693041), R(0.98480775301220802)); f52 = fx_mul(f52, R(-0.93969262078590832), R(0.34202014332566888)); f70 = fx_mul(f70, R(-0.50000000000000044), R(-0.86602540378443837));
+  fx_r4p(f17, f35, f53, f71); f35 = fx_mul(f35, R(0.087155742747658138), R(0.99619469809174555)); f53 = fx_mul(f53, R(-0.98480775301220802), R(0.17364817766693028)); f71 = fx_mul(f71, R(-0.25881904510252063), R(-0.96592582628906831));
+  fx_r2(f0, f9);
+  fx_r2(f1, f10); f10 = fx_mul(f10, R(0.93969262078590843), R(0.34202014332566871));
+  fx_r2(f2, f11); f11 = fx_mul(f11, R(0.76604444311897801), R(0.64278760968653925));
+  fx_r2(f3, f12); f12 = fx_mul(f12, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f4, f13); f13 = fx_mul(f13, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r2(f5, f14); f14 = fx_mul(f14, R(-0.1736481776669303), R(0.98480775301220802));
+  fx_r2(f6, f15); f15 = fx_mul(f15, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r2(f7, f16); f16 = fx_mul(f16, R(-0.7660444431189779), R(0.64278760968653947));
+  fx_r2(f8, f17); f17 = fx_mul(f17, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f0, f3, f6, R(0.8660254037844386));
+  fx_r3(f1, f4, f7, R(0.8660254037844386)); f4 = fx_mul(f4, R(0.76604444311897801), R(0.64278760968653925)); f7 = fx_mul(f7, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f2, f5, f8, R(0.8660254037844386)); f5 = fx_mul(f5, R(0.17364817766693041), R(0.98480775301220802)); f8 = fx_mul(f8, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f0, f1, f2, R(0.8660254037844386));
+  fx_r3(f3, f4, f5, R(0.8660254037844386));
+  fx_r3(f6, f7, f8, R(0.8660254037844386));
+  fx_r3(f9, f12, f15, R(0.8660254037844386));
+  fx_r3(f10, f13, f16, R(0.8660254037844386)); f13 = fx_mul(f13, R(0.76604444311897801), R(0.64278760968653925)); f16 = fx_mul(f16, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f11, f14, f17, R(0.8660254037844386)); f14 = fx_mul(f14, R(0.17364817766693041), R(0.98480775301220802)); f17 = fx_mul(f17, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f9, f10, f11, R(0.8660254037844386));
+  fx_r3(f12, f13, f14, R(0.8660254037844386));
+  fx_r3(f15, f16, f17, R(0.8660254037844386));
+  fx_r2(f18, f27);
+  fx_r2(f19, f28); f28 = fx_mul(f28, R(0.93969262078590843), R(0.34202014332566871));
+  fx_r2(f20, f29); f29 = fx_mul(f29, R(0.76604444311897801), R(0.64278760968653925));
+  fx_r2(f21, f30); f30 = fx_mul(f30, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f22, f31); f31 = fx_mul(f31, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r2(f23, f32); f32 = fx_mul(f32, R(-0.1736481776669303), R(0.98480775301220802));
+  fx_r2(f24, f33); f33 = fx_mul(f33, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r2(f25, f34); f34 = fx_mul(f34, R(-0.7660444431189779), R(0.64278760968653947));
+  fx_r2(f26, f35); f35 = fx_mul(f35, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f18, f21, f24, R(0.8660254037844386));
+  fx_r3(f19, f22, f25, R(0.8660254037844386)); f22 = fx_mul(f22, R(0.76604444311897801), R(0.64278760968653925)); f25 = fx_mul(f25, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f20, f23, f26, R(0.8660254037844386)); f23 = fx_mul(f23, R(0.17364817766693041), R(0.98480775301220802)); f26 = fx_mul(f26, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f18, f19, f20, R(0.8660254037844386));
+  fx_r3(f21, f22, f23, R(0.8660254037844386));
+  fx_r3(f24, f25, f26, R(0.8660254037844386));
+  fx_r3(f27, f30, f33, R(0.8660254037844386));
+  fx_r3(f28, f31, f34, R(0.8660254037844386)); f31 = fx_mul(f31, R(0.76604444311897801), R(0.64278760968653925)); f34 = fx_mul(f34, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f29, f32, f35, R(0.8660254037844386)); f32 = fx_mul(f32, R(0.17364817766693041), R(0.98480775301220802)); f35 = fx_mul(f35, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f27, f28, f29, R(0.8660254037844386));
+  fx_r3(f30, f31, f32, R(0.8660254037844386));
+  fx_r3(f33, f34, f35, R(0.8660254037844386));
+  fx_r2(f36, f45);
+  fx_r2(f37, f46); f46 = fx_mul(f46, R(0.93969262078590843), R(0.34202014332566871));
+  fx_r2(f38, f47); f47 = fx_mul(f47, R(0.76604444311897801), R(0.64278760968653925));
+  fx_r2(f39, f48); f48 = fx_mul(f48, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f40, f49); f49 = fx_mul(f49, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r2(f41, f50); f50 = fx_mul(f50, R(-0.1736481776669303), R(0.98480775301220802));
+  fx_r2(f42, f51); f51 = fx_mul(f51, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r2(f43, f52); f52 = fx_mul(f52, R(-0.7660444431189779), R(0.64278760968653947));
+  fx_r2(f44, f53); f53 = fx_mul(f53, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f36, f39, f42, R(0.8660254037844386));
+  fx_r3(f37, f40, f43, R(0.8660254037844386)); f40 = fx_mul(f40, R(0.76604444311897801), R(0.64278760968653925)); f43 = fx_mul(f43, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f38, f41, f44, R(0.8660254037844386)); f41 = fx_mul(f41, R(0.17364817766693041), R(0.98480775301220802)); f44 = fx_mul(f44, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f36, f37, f38, R(0.8660254037844386));
+  fx_r3(f39, f40, f41, R(0.8660254037844386));
+  fx_r3(f42, f43, f44, R(0.8660254037844386));
+  fx_r3(f45, f48, f51, R(0.8660254037844386));
+  fx_r3(f46, f49, f52, R(0.8660254037844386)); f49 = fx_mul(f49, R(0.76604444311897801), R(0.64278760968653925)); f52 = fx_mul(f52, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f47, f50, f53, R(0.8660254037844386)); f50 = fx_mul(f50, R(0.17364817766693041), R(0.98480775301220802)); f53 = fx_mul(f53, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f45, f46, f47, R(0.8660254037844386));
+  fx_r3(f48, f49, f50, R(0.8660254037844386));
+  fx_r3(f51, f52, f53, R(0.8660254037844386));
+  fx_r2(f54, f63);
+  fx_r2(f55, f64); f64 = fx_mul(f64, R(0.93969262078590843), R(0.34202014332566871));
+  fx_r2(f56, f65); f65 = fx_mul(f65, R(0.76604444311897801), R(0.64278760968653925));
+  fx_r2(f57, f66); f66 = fx_mul(f66, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f58, f67); f67 = fx_mul(f67, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r2(f59, f68); f68 = fx_mul(f68, R(-0.1736481776669303), R(0.98480775301220802));
+  fx_r2(f60, f69); f69 = fx_mul(f69, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r2(f61, f70); f70 = fx_mul(f70, R(-0.7660444431189779), R(0.64278760968653947));
+  fx_r2(f62, f71); f71 = fx_mul(f71, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f54, f57, f60, R(0.8660254037844386));
+  fx_r3(f55, f58, f61, R(0.8660254037844386)); f58 = fx_mul(f58, R(0.76604444311897801), R(0.64278760968653925)); f61 = fx_mul(f61, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f56, f59, f62, R(0.8660254037844386)); f59 = fx_mul(f59, R(0.17364817766693041), R(0.98480775301220802)); f62 = fx_mul(f62, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f54, f55, f56, R(0.8660254037844386));
+  fx_r3(f57, f58, f59, R(0.8660254037844386));
+  fx_r3(f60, f61, f62, R(0.8660254037844386));
+  fx_r3(f63, f66, f69, R(0.8660254037844386));
+  fx_r3(f64, f67, f70, R(0.8660254037844386)); f67 = fx_mul(f67, R(0.76604444311897801), R(0.64278760968653925)); f70 = fx_mul(f70, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f65, f68, f71, R(0.8660254037844386)); f68 = fx_mul(f68, R(0.17364817766693041), R(0.98480775301220802)); f71 = fx_mul(f71, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f63, f64, f65, R(0.8660254037844386));
+  fx_r3(f66, f67, f68, R(0.8660254037844386));
+  fx_r3(f69, f70, f71, R(0.8660254037844386));
+  op(f0, 0);
+  op(f1, 24);
+  op(f2, 48);
+  op(f3, 8);
+  op(f4, 32);
+  op(f5, 56);
+  op(f6, 16);
+  op(f7, 40);
+  op(f8, 64);
+  op(f9, 4);
+  op(f10, 28);
+  op(f11, 52);
+  op(f12, 12);
+  op(f13, 36);
+  op(f14, 60);
+  op(f15, 20);
+  op(f16, 44);
+  op(f17, 68);
+  op(f18, 1);
+  op(f19, 25);
+  op(f20, 49);
+  op(f21, 9);
+  op(f22, 33);
+  op(f23, 57);
+  op(f24, 17);
+  op(f25, 41);
+  op(f26, 65);
+  op(f27, 5);
+  op(f28, 29);
+  op(f29, 53);
+  op(f30, 13);
+  op(f31, 37);
+  op(f32, 61);
+  op(f33, 21);
+  op(f34, 45);
+  op(f35, 69);
+  op(f36, 2);
+  op(f37, 26);
+  op(f38, 50);
+  op(f39, 10);
+  op(f40, 34);
+  op(f41, 58);
+  op(f42, 18);
+  op(f43, 42);
+  op(f44, 66);
+  op(f45, 6);
+  op(f46, 30);
+  op(f47, 54);
+  op(f48, 14);
+  op(f49, 38);
+  op(f50, 62);
+  op(f51, 22);
+  op(f52, 46);
+  op(f53, 70);
+  op(f54, 3);
+  op(f55, 27);
+  op(f56, 51);
+  op(f57, 11);
+  op(f58, 35);
+  op(f59, 59);
+  op(f60, 19);
+  op(f61, 43);
+  op(f62, 67);
+  op(f63, 7);
+  op(f64, 31);
+  op(f65, 55);
+  op(f66, 15);
+  op(f67, 39);
+  op(f68, 63);
+  op(f69, 23);
+  op(f70, 47);
+  op(f71, 71);
+}
+
+template <class R, class Op>
 __device__ __forceinline__ void fused_x_line_75(Cplx<R>* b, i64 pitch, int mx, const Op& op) {
   const Cplx<R> zero{0, 0};
   Cplx<R> f0 = mx >= 0 ? b[0] : zero;
@@ -3807,6 +5883,216 @@ __device__ __forceinline__ void fused_x_line_75(Cplx<R>* b, i64 pitch, int mx, c
   if (mx >= 3) b[72 * pitch] = f72;
   if (mx >= 2) b[73 * pitch] = f73;
   if (mx >= 1) b[74 * pitch] = f74;
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void fused_x_inv_75(const Cplx<R>* b, i64 pitch, int mx, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  Cplx<R> f0 = mx >= 0 ? b[0] : zero;
+  Cplx<R> f1 = mx >= 1 ? b[1 * pitch] : zero;
+  Cplx<R> f2 = mx >= 2 ? b[2 * pitch] : zero;
+  Cplx<R> f3 = mx >= 3 ? b[3 * pitch] : zero;
+  Cplx<R> f4 = mx >= 4 ? b[4 * pitch] : zero;
+  Cplx<R> f5 = mx >= 5 ? b[5 * pitch] : zero;
+  Cplx<R> f6 = mx >= 6 ? b[6 * pitch] : zero;
+  Cplx<R> f7 = mx >= 7 ? b[7 * pitch] : zero;
+  Cplx<R> f8 = mx >= 8 ? b[8 * pitch] : zero;
+  Cplx<R> f9 = mx >= 9 ? b[9 * pitch] : zero;
+  Cplx<R> f10 = mx >= 10 ? b[10 * pitch] : zero;
+  Cplx<R> f11 = mx >= 11 ? b[11 * pitch] : zero;
+  Cplx<R> f12 = mx >= 12 ? b[12 * pitch] : zero;
+  Cplx<R> f13 = mx >= 13 ? b[13 * pitch] : zero;
+  Cplx<R> f14 = mx >= 14 ? b[14 * pitch] : zero;
+  Cplx<R> f15 = mx >= 15 ? b[15 * pitch] : zero;
+  Cplx<R> f16 = mx >= 16 ? b[16 * pitch] : zero;
+  Cplx<R> f17 = mx >= 17 ? b[17 * pitch] : zero;
+  Cplx<R> f18 = mx >= 18 ? b[18 * pitch] : zero;
+  Cplx<R> f19 = mx >= 19 ? b[19 * pitch] : zero;
+  Cplx<R> f20 = mx >= 20 ? b[20 * pitch] : zero;
+  Cplx<R> f21 = mx >= 21 ? b[21 * pitch] : zero;
+  Cplx<R> f22 = mx >= 22 ? b[22 * pitch] : zero;
+  Cplx<R> f23 = mx >= 23 ? b[23 * pitch] : zero;
+  Cplx<R> f24 = mx >= 24 ? b[24 * pitch] : zero;
+  Cplx<R> f25 = mx >= 25 ? b[25 * pitch] : zero;
+  Cplx<R> f26 = mx >= 26 ? b[26 * pitch] : zero;
+  Cplx<R> f27 = mx >= 27 ? b[27 * pitch] : zero;
+  Cplx<R> f28 = mx >= 28 ? b[28 * pitch] : zero;
+  Cplx<R> f29 = mx >= 29 ? b[29 * pitch] : zero;
+  Cplx<R> f30 = mx >= 30 ? b[30 * pitch] : zero;
+  Cplx<R> f31 = mx >= 31 ? b[31 * pitch] : zero;
+  Cplx<R> f32 = mx >= 32 ? b[32 * pitch] : zero;
+  Cplx<R> f33 = mx >= 33 ? b[33 * pitch] : zero;
+  Cplx<R> f34 = mx >= 34 ? b[34 * pitch] : zero;
+  Cplx<R> f35 = mx >= 35 ? b[35 * pitch] : zero;
+  Cplx<R> f36 = mx >= 36 ? b[36 * pitch] : zero;
+  Cplx<R> f37 = mx >= 37 ? b[37 * pitch] : zero;
+  Cplx<R> f38 = mx >= 37 ? b[38 * pitch] : zero;
+  Cplx<R> f39 = mx >= 36 ? b[39 * pitch] : zero;
+  Cplx<R> f40 = mx >= 35 ? b[40 * pitch] : zero;
+  Cplx<R> f41 = mx >= 34 ? b[41 * pitch] : zero;
+  Cplx<R> f42 = mx >= 33 ? b[42 * pitch] : zero;
+  Cplx<R> f43 = mx >= 32 ? b[43 * pitch] : zero;
+  Cplx<R> f44 = mx >= 31 ? b[44 * pitch] : zero;
+  Cplx<R> f45 = mx >= 30 ? b[45 * pitch] : zero;
+  Cplx<R> f46 = mx >= 29 ? b[46 * pitch] : zero;
+  Cplx<R> f47 = mx >= 28 ? b[47 * pitch] : zero;
+  Cplx<R> f48 = mx >= 27 ? b[48 * pitch] : zero;
+  Cplx<R> f49 = mx >= 26 ? b[49 * pitch] : zero;
+  Cplx<R> f50 = mx >= 25 ? b[50 * pitch] : zero;
+  Cplx<R> f51 = mx >= 24 ? b[51 * pitch] : zero;
+  Cplx<R> f52 = mx >= 23 ? b[52 * pitch] : zero;
+  Cplx<R> f53 = mx >= 22 ? b[53 * pitch] : zero;
+  Cplx<R> f54 = mx >= 21 ? b[54 * pitch] : zero;
+  Cplx<R> f55 = mx >= 20 ? b[55 * pitch] : zero;
+  Cplx<R> f56 = mx >= 19 ? b[56 * pitch] : zero;
+  Cplx<R> f57 = mx >= 18 ? b[57 * pitch] : zero;
+  Cplx<R> f58 = mx >= 17 ? b[58 * pitch] : zero;
+  Cplx<R> f59 = mx >= 16 ? b[59 * pitch] : zero;
+  Cplx<R> f60 = mx >= 15 ? b[60 * pitch] : zero;
+  Cplx<R> f61 = mx >= 14 ? b[61 * pitch] : zero;
+  Cplx<R> f62 = mx >= 13 ? b[62 * pitch] : zero;
+  Cplx<R> f63 = mx >= 12 ? b[63 * pitch] : zero;
+  Cplx<R> f64 = mx >= 11 ? b[64 * pitch] : zero;
+  Cplx<R> f65 = mx >= 10 ? b[65 * pitch] : zero;
+  Cplx<R> f66 = mx >= 9 ? b[66 * pitch] : zero;
+  Cplx<R> f67 = mx >= 8 ? b[67 * pitch] : zero;
+  Cplx<R> f68 = mx >= 7 ? b[68 * pitch] : zero;
+  Cplx<R> f69 = mx >= 6 ? b[69 * pitch] : zero;
+  Cplx<R> f70 = mx >= 5 ? b[70 * pitch] : zero;
+  Cplx<R> f71 = mx >= 4 ? b[71 * pitch] : zero;
+  Cplx<R> f72 = mx >= 3 ? b[72 * pitch] : zero;
+  Cplx<R> f73 = mx >= 2 ? b[73 * pitch] : zero;
+  Cplx<R> f74 = mx >= 1 ? b[74 * pitch] : zero;
+  fx_r3(f0, f25, f50, R(0.8660254037844386));
+  fx_r3(f1, f26, f51, R(0.8660254037844386)); f26 = fx_mul(f26, R(0.99649285924950437), R(0.083677843332315482)); f51 = fx_mul(f51, R(0.98599603707050498), R(0.16676874671610226));
+  fx_r3(f2, f27, f52, R(0.8660254037844386)); f27 = fx_mul(f27, R(0.98599603707050498), R(0.16676874671610226)); f52 = fx_mul(f52, R(0.94437637023748111), R(0.32886664673858323));
+  fx_r3(f3, f28, f53, R(0.8660254037844386)); f28 = fx_mul(f28, R(0.96858316112863108), R(0.24868988716485479)); f53 = fx_mul(f53, R(0.87630668004386358), R(0.48175367410171532));
+  fx_r3(f4, f29, f54, R(0.8660254037844386)); f29 = fx_mul(f29, R(0.94437637023748111), R(0.32886664673858323)); f54 = fx_mul(f54, R(0.78369345732583984), R(0.6211477802783103));
+  fx_r3(f5, f30, f55, R(0.8660254037844386)); f30 = fx_mul(f30, R(0.91354545764260087), R(0.40673664307580015)); f55 = fx_mul(f55, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r3(f6, f31, f56, R(0.8660254037844386)); f31 = fx_mul(f31, R(0.87630668004386358), R(0.48175367410171532)); f56 = fx_mul(f56, R(0.53582679497899655), R(0.84432792550201508));
+  fx_r3(f7, f32, f57, R(0.8660254037844386)); f32 = fx_mul(f32, R(0.83292124071009943), R(0.55339154924334411)); f57 = fx_mul(f57, R(0.38751558645210293), R(0.92186315158850052));
+  fx_r3(f8, f33, f58, R(0.8660254037844386)); f33 = fx_mul(f33, R(0.78369345732583984), R(0.6211477802783103)); f58 = fx_mul(f58, R(0.22835087011065588), R(0.97357890287316018));
+  fx_r3(f9, f34, f59, R(0.8660254037844386)); f34 = fx_mul(f34, R(0.72896862742141155), R(0.68454710592868862)); f59 = fx_mul(f59, R(0.062790519529313527), R(0.99802672842827156));
+  fx_r3(f10, f35, f60, R(0.8660254037844386)); f35 = fx_mul(f35, R(0.66913060635885824), R(0.74314482547739413)); f60 = fx_mul(f60, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r3(f11, f36, f61, R(0.8660254037844386)); f36 = fx_mul(f36, R(0.60459911486237505), R(0.79652991802419615)); f61 = fx_mul(f61, R(-0.26891982061526537), R(0.96316256679765822));
+  fx_r3(f12, f37, f62, R(0.8660254037844386)); f37 = fx_mul(f37, R(0.53582679497899655), R(0.84432792550201508)); f62 = fx_mul(f62, R(-0.42577929156507272), R(0.90482705246601947));
+  fx_r3(f13, f38, f63, R(0.8660254037844386)); f38 = fx_mul(f38, R(0.46329603511986178), R(0.88620357923121473)); f63 = fx_mul(f63, R(-0.5707135676844316), R(0.82114920913370415));
+  fx_r3(f14, f39, f64, R(0.8660254037844386)); f39 = fx_mul(f39, R(0.38751558645210293), R(0.92186315158850052)); f64 = fx_mul(f64, R(-0.69966334051336554), R(0.71447267963280325));
+  fx_r3(f15, f40, f65, R(0.8660254037844386)); f40 = fx_mul(f40, R(0.30901699437494745), R(0.95105651629515353)); f65 = fx_mul(f65, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r3(f16, f41, f66, R(0.8660254037844386)); f41 = fx_mul(f41, R(0.22835087011065588), R(0.97357890287316018)); f66 = fx_mul(f66, R(-0.89571176023941268), R(0.44463517918492779));
+  fx_r3(f17, f42, f67, R(0.8660254037844386)); f42 = fx_mul(f42, R(0.14608302856241165), R(0.98927233296298833)); f67 = fx_mul(f67, R(-0.95731949753206724), R(0.28903179694447168));
+  fx_r3(f18, f43, f68, R(0.8660254037844386)); f43 = fx_mul(f43, R(0.062790519529313527), R(0.99802672842827156)); f68 = fx_mul(f68, R(-0.99211470131447776), R(0.12533323356430454));
+  fx_r3(f19, f44, f69, R(0.8660254037844386)); f44 = fx_mul(f44, R(-0.020942419883356704), R(0.9997806834748455)); f69 = fx_mul(f69, R(-0.99912283009885838), R(-0.041875653729199123));
+  fx_r3(f20, f45, f70, R(0.8660254037844386)); f45 = fx_mul(f45, R(-0.10452846326765333), R(0.9945218953682734)); f70 = fx_mul(f70, R(-0.97814760073380569), R(-0.20791169081775907));
+  fx_r3(f21, f46, f71, R(0.8660254037844386)); f46 = fx_mul(f46, R(-0.1873813145857246), R(0.98228725072868872)); f71 = fx_mul(f71, R(-0.92977648588825146), R(-0.36812455268467792));
+  fx_r3(f22, f47, f72, R(0.8660254037844386)); f47 = fx_mul(f47, R(-0.26891982061526537), R(0.96316256679765822)); f72 = fx_mul(f72, R(-0.85536426016050704), R(-0.51802700937312962));
+  fx_r3(f23, f48, f73, R(0.8660254037844386)); f48 = fx_mul(f48, R(-0.34857204732181502), R(0.93728198949189157)); f73 = fx_mul(f73, R(-0.75699505565175673), R(-0.65342060399010504));
+  fx_r3(f24, f49, f74, R(0.8660254037844386)); f49 = fx_mul(f49, R(-0.42577929156507272), R(0.90482705246601947)); f74 = fx_mul(f74, R(-0.63742398974868952), R(-0.77051324277578936));
+  fx_r5(f0, f5, f10, f15, f20, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f1, f6, f11, f16, f21, R(0.95105651629515353), R(0.58778525229247325)); f6 = fx_mul(f6, R(0.96858316112863108), R(0.24868988716485479)); f11 = fx_mul(f11, R(0.87630668004386358), R(0.48175367410171532)); f16 = fx_mul(f16, R(0.72896862742141155), R(0.68454710592868862)); f21 = fx_mul(f21, R(0.53582679497899655), R(0.84432792550201508));
+  fx_r5(f2, f7, f12, f17, f22, R(0.95105651629515353), R(0.58778525229247325)); f7 = fx_mul(f7, R(0.87630668004386358), R(0.48175367410171532)); f12 = fx_mul(f12, R(0.53582679497899655), R(0.84432792550201508)); f17 = fx_mul(f17, R(0.062790519529313527), R(0.99802672842827156)); f22 = fx_mul(f22, R(-0.42577929156507272), R(0.90482705246601947));
+  fx_r5(f3, f8, f13, f18, f23, R(0.95105651629515353), R(0.58778525229247325)); f8 = fx_mul(f8, R(0.72896862742141155), R(0.68454710592868862)); f13 = fx_mul(f13, R(0.062790519529313527), R(0.99802672842827156)); f18 = fx_mul(f18, R(-0.63742398974868975), R(0.77051324277578925)); f23 = fx_mul(f23, R(-0.99211470131447776), R(0.12533323356430454));
+  fx_r5(f4, f9, f14, f19, f24, R(0.95105651629515353), R(0.58778525229247325)); f9 = fx_mul(f9, R(0.53582679497899655), R(0.84432792550201508)); f14 = fx_mul(f14, R(-0.42577929156507272), R(0.90482705246601947)); f19 = fx_mul(f19, R(-0.99211470131447776), R(0.12533323356430454)); f24 = fx_mul(f24, R(-0.63742398974868952), R(-0.77051324277578936));
+  fx_r5(f0, f1, f2, f3, f4, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f5, f6, f7, f8, f9, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f10, f11, f12, f13, f14, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f15, f16, f17, f18, f19, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f20, f21, f22, f23, f24, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f25, f30, f35, f40, f45, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f26, f31, f36, f41, f46, R(0.95105651629515353), R(0.58778525229247325)); f31 = fx_mul(f31, R(0.96858316112863108), R(0.24868988716485479)); f36 = fx_mul(f36, R(0.87630668004386358), R(0.48175367410171532)); f41 = fx_mul(f41, R(0.72896862742141155), R(0.68454710592868862)); f46 = fx_mul(f46, R(0.53582679497899655), R(0.84432792550201508));
+  fx_r5(f27, f32, f37, f42, f47, R(0.95105651629515353), R(0.58778525229247325)); f32 = fx_mul(f32, R(0.87630668004386358), R(0.48175367410171532)); f37 = fx_mul(f37, R(0.53582679497899655), R(0.84432792550201508)); f42 = fx_mul(f42, R(0.062790519529313527), R(0.99802672842827156)); f47 = fx_mul(f47, R(-0.42577929156507272), R(0.90482705246601947));
+  fx_r5(f28, f33, f38, f43, f48, R(0.95105651629515353), R(0.58778525229247325)); f33 = fx_mul(f33, R(0.72896862742141155), R(0.68454710592868862)); f38 = fx_mul(f38, R(0.062790519529313527), R(0.99802672842827156)); f43 = fx_mul(f43, R(-0.63742398974868975), R(0.77051324277578925)); f48 = fx_mul(f48, R(-0.99211470131447776), R(0.12533323356430454));
+  fx_r5(f29, f34, f39, f44, f49, R(0.95105651629515353), R(0.58778525229247325)); f34 = fx_mul(f34, R(0.53582679497899655), R(0.84432792550201508)); f39 = fx_mul(f39, R(-0.42577929156507272), R(0.90482705246601947)); f44 = fx_mul(f44, R(-0.99211470131447776), R(0.12533323356430454)); f49 = fx_mul(f49, R(-0.63742398974868952), R(-0.77051324277578936));
+  fx_r5(f25, f26, f27, f28, f29, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f30, f31, f32, f33, f34, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f35, f36, f37, f38, f39, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f40, f41, f42, f43, f44, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f45, f46, f47, f48, f49, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f50, f55, f60, f65, f70, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f51, f56, f61, f66, f71, R(0.95105651629515353), R(0.58778525229247325)); f56 = fx_mul(f56, R(0.96858316112863108), R(0.24868988716485479)); f61 = fx_mul(f61, R(0.87630668004386358), R(0.48175367410171532)); f66 = fx_mul(f66, R(0.72896862742141155), R(0.68454710592868862)); f71 = fx_mul(f71, R(0.53582679497899655), R(0.84432792550201508));
+  fx_r5(f52, f57, f62, f67, f72, R(0.95105651629515353), R(0.58778525229247325)); f57 = fx_mul(f57, R(0.87630668004386358), R(0.48175367410171532)); f62 = fx_mul(f62, R(0.53582679497899655), R(0.84432792550201508)); f67 = fx_mul(f67, R(0.062790519529313527), R(0.99802672842827156)); f72 = fx_mul(f72, R(-0.42577929156507272), R(0.90482705246601947));
+  fx_r5(f53, f58, f63, f68, f73, R(0.95105651629515353), R(0.58778525229247325)); f58 = fx_mul(f58, R(0.72896862742141155), R(0.68454710592868862)); f63 = fx_mul(f63, R(0.062790519529313527), R(0.99802672842827156)); f68 = fx_mul(f68, R(-0.63742398974868975), R(0.77051324277578925)); f73 = fx_mul(f73, R(-0.99211470131447776), R(0.12533323356430454));
+  fx_r5(f54, f59, f64, f69, f74, R(0.95105651629515353), R(0.58778525229247325)); f59 = fx_mul(f59, R(0.53582679497899655), R(0.84432792550201508)); f64 = fx_mul(f64, R(-0.42577929156507272), R(0.90482705246601947)); f69 = fx_mul(f69, R(-0.99211470131447776), R(0.12533323356430454)); f74 = fx_mul(f74, R(-0.63742398974868952), R(-0.77051324277578936));
+  fx_r5(f50, f51, f52, f53, f54, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f55, f56, f57, f58, f59, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f60, f61, f62, f63, f64, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f65, f66, f67, f68, f69, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f70, f71, f72, f73, f74, R(0.95105651629515353), R(0.58778525229247325));
+  op(f0, 0);
+  op(f1, 15);
+  op(f2, 30);
+  op(f3, 45);
+  op(f4, 60);
+  op(f5, 3);
+  op(f6, 18);
+  op(f7, 33);
+  op(f8, 48);
+  op(f9, 63);
+  op(f10, 6);
+  op(f11, 21);
+  op(f12, 36);
+  op(f13, 51);
+  op(f14, 66);
+  op(f15, 9);
+  op(f16, 24);
+  op(f17, 39);
+  op(f18, 54);
+  op(f19, 69);
+  op(f20, 12);
+  op(f21, 27);
+  op(f22, 42);
+  op(f23, 57);
+  op(f24, 72);
+  op(f25, 1);
+  op(f26, 16);
+  op(f27, 31);
+  op(f28, 46);
+  op(f29, 61);
+  op(f30, 4);
+  op(f31, 19);
+  op(f32, 34);
+  op(f33, 49);
+  op(f34, 64);
+  op(f35, 7);
+  op(f36, 22);
+  op(f37, 37);
+  op(f38, 52);
+  op(f39, 67);
+  op(f40, 10);
+  op(f41, 25);
+  op(f42, 40);
+  op(f43, 55);
+  op(f44, 70);
+  op(f45, 13);
+  op(f46, 28);
+  op(f47, 43);
+  op(f48, 58);
+  op(f49, 73);
+  op(f50, 2);
+  op(f51, 17);
+  op(f52, 32);
+  op(f53, 47);
+  op(f54, 62);
+  op(f55, 5);
+  op(f56, 20);
+  op(f57, 35);
+  op(f58, 50);
+  op(f59, 65);
+  op(f60, 8);
+  op(f61, 23);
+  op(f62, 38);
+  op(f63, 53);
+  op(f64, 68);
+  op(f65, 11);
+  op(f66, 26);
+  op(f67, 41);
+  op(f68, 56);
+  op(f69, 71);
+  op(f70, 14);
+  op(f71, 29);
+  op(f72, 44);
+  op(f73, 59);
+  op(f74, 74);
 }
 
 template <class R, class Op>
@@ -4164,6 +6450,227 @@ __device__ __forceinline__ void fused_x_line_80(Cplx<R>* b, i64 pitch, int mx, c
   if (mx >= 3) b[77 * pitch] = f77;
   if (mx >= 2) b[78 * pitch] = f78;
   if (mx >= 1) b[79 * pitch] = f79;
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void fused_x_inv_80(const Cplx<R>* b, i64 pitch, int mx, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  Cplx<R> f0 = mx >= 0 ? b[0] : zero;
+  Cplx<R> f1 = mx >= 1 ? b[1 * pitch] : zero;
+  Cplx<R> f2 = mx >= 2 ? b[2 * pitch] : zero;
+  Cplx<R> f3 = mx >= 3 ? b[3 * pitch] : zero;
+  Cplx<R> f4 = mx >= 4 ? b[4 * pitch] : zero;
+  Cplx<R> f5 = mx >= 5 ? b[5 * pitch] : zero;
+  Cplx<R> f6 = mx >= 6 ? b[6 * pitch] : zero;
+  Cplx<R> f7 = mx >= 7 ? b[7 * pitch] : zero;
+  Cplx<R> f8 = mx >= 8 ? b[8 * pitch] : zero;
+  Cplx<R> f9 = mx >= 9 ? b[9 * pitch] : zero;
+  Cplx<R> f10 = mx >= 10 ? b[10 * pitch] : zero;
+  Cplx<R> f11 = mx >= 11 ? b[11 * pitch] : zero;
+  Cplx<R> f12 = mx >= 12 ? b[12 * pitch] : zero;
+  Cplx<R> f13 = mx >= 13 ? b[13 * pitch] : zero;
+  Cplx<R> f14 = mx >= 14 ? b[14 * pitch] : zero;
+  Cplx<R> f15 = mx >= 15 ? b[15 * pitch] : zero;
+  Cplx<R> f16 = mx >= 16 ? b[16 * pitch] : zero;
+  Cplx<R> f17 = mx >= 17 ? b[17 * pitch] : zero;
+  Cplx<R> f18 = mx >= 18 ? b[18 * pitch] : zero;
+  Cplx<R> f19 = mx >= 19 ? b[19 * pitch] : zero;
+  Cplx<R> f20 = mx >= 20 ? b[20 * pitch] : zero;
+  Cplx<R> f21 = mx >= 21 ? b[21 * pitch] : zero;
+  Cplx<R> f22 = mx >= 22 ? b[22 * pitch] : zero;
+  Cplx<R> f23 = mx >= 23 ? b[23 * pitch] : zero;
+  Cplx<R> f24 = mx >= 24 ? b[24 * pitch] : zero;
+  Cplx<R> f25 = mx >= 25 ? b[25 * pitch] : zero;
+  Cplx<R> f26 = mx >= 26 ? b[26 * pitch] : zero;
+  Cplx<R> f27 = mx >= 27 ? b[27 * pitch] : zero;
+  Cplx<R> f28 = mx >= 28 ? b[28 * pitch] : zero;
+  Cplx<R> f29 = mx >= 29 ? b[29 * pitch] : zero;
+  Cplx<R> f30 = mx >= 30 ? b[30 * pitch] : zero;
+  Cplx<R> f31 = mx >= 31 ? b[31 * pitch] : zero;
+  Cplx<R> f32 = mx >= 32 ? b[32 * pitch] : zero;
+  Cplx<R> f33 = mx >= 33 ? b[33 * pitch] : zero;
+  Cplx<R> f34 = mx >= 34 ? b[34 * pitch] : zero;
+  Cplx<R> f35 = mx >= 35 ? b[35 * pitch] : zero;
+  Cplx<R> f36 = mx >= 36 ? b[36 * pitch] : zero;
+  Cplx<R> f37 = mx >= 37 ? b[37 * pitch] : zero;
+  Cplx<R> f38 = mx >= 38 ? b[38 * pitch] : zero;
+  Cplx<R> f39 = mx >= 39 ? b[39 * pitch] : zero;
+  Cplx<R> f40 = mx >= 40 ? b[40 * pitch] : zero;
+  Cplx<R> f41 = mx >= 39 ? b[41 * pitch] : zero;
+  Cplx<R> f42 = mx >= 38 ? b[42 * pitch] : zero;
+  Cplx<R> f43 = mx >= 37 ? b[43 * pitch] : zero;
+  Cplx<R> f44 = mx >= 36 ? b[44 * pitch] : zero;
+  Cplx<R> f45 = mx >= 35 ? b[45 * pitch] : zero;
+  Cplx<R> f46 = mx >= 34 ? b[46 * pitch] : zero;
+  Cplx<R> f47 = mx >= 33 ? b[47 * pitch] : zero;
+  Cplx<R> f48 = mx >= 32 ? b[48 * pitch] : zero;
+  Cplx<R> f49 = mx >= 31 ? b[49 * pitch] : zero;
+  Cplx<R> f50 = mx >= 30 ? b[50 * pitch] : zero;
+  Cplx<R> f51 = mx >= 29 ? b[51 * pitch] : zero;
+  Cplx<R> f52 = mx >= 28 ? b[52 * pitch] : zero;
+  Cplx<R> f53 = mx >= 27 ? b[53 * pitch] : zero;
+  Cplx<R> f54 = mx >= 26 ? b[54 * pitch] : zero;
+  Cplx<R> f55 = mx >= 25 ? b[55 * pitch] : zero;
+  Cplx<R> f56 = mx >= 24 ? b[56 * pitch] : zero;
+  Cplx<R> f57 = mx >= 23 ? b[57 * pitch] : zero;
+  Cplx<R> f58 = mx >= 22 ? b[58 * pitch] : zero;
+  Cplx<R> f59 = mx >= 21 ? b[59 * pitch] : zero;
+  Cplx<R> f60 = mx >= 20 ? b[60 * pitch] : zero;
+  Cplx<R> f61 = mx >= 19 ? b[61 * pitch] : zero;
+  Cplx<R> f62 = mx >= 18 ? b[62 * pitch] : zero;
+  Cplx<R> f63 = mx >= 17 ? b[63 * pitch] : zero;
+  Cplx<R> f64 = mx >= 16 ? b[64 * pitch] : zero;
+  Cplx<R> f65 = mx >= 15 ? b[65 * pitch] : zero;
+  Cplx<R> f66 = mx >= 14 ? b[66 * pitch] : zero;
+  Cplx<R> f67 = mx >= 13 ? b[67 * pitch] : zero;
+  Cplx<R> f68 = mx >= 12 ? b[68 * pitch] : zero;
+  Cplx<R> f69 = mx >= 11 ? b[69 * pitch] : zero;
+  Cplx<R> f70 = mx >= 10 ? b[70 * pitch] : zero;
+  Cplx<R> f71 = mx >= 9 ? b[71 * pitch] : zero;
+  Cplx<R> f72 = mx >= 8 ? b[72 * pitch] : zero;
+  Cplx<R> f73 = mx >= 7 ? b[73 * pitch] : zero;
+  Cplx<R> f74 = mx >= 6 ? b[74 * pitch] : zero;
+  Cplx<R> f75 = mx >= 5 ? b[75 * pitch] : zero;
+  Cplx<R> f76 = mx >= 4 ? b[76 * pitch] : zero;
+  Cplx<R> f77 = mx >= 3 ? b[77 * pitch] : zero;
+  Cplx<R> f78 = mx >= 2 ? b[78 * pitch] : zero;
+  Cplx<R> f79 = mx >= 1 ? b[79 * pitch] : zero;
+  fx_r4p(f0, f20, f40, f60);
+  fx_r4p(f1, f21, f41, f61); f21 = fx_mul(f21, R(0.99691733373312796), R(0.078459095727844944)); f41 = fx_mul(f41, R(0.98768834059513777), R(0.15643446504023087)); f61 = fx_mul(f61, R(0.97236992039767656), R(0.23344536385590539));
+  fx_r4p(f2, f22, f42, f62); f22 = fx_mul(f22, R(0.98768834059513777), R(0.15643446504023087)); f42 = fx_mul(f42, R(0.95105651629515353), R(0.3090169943749474)); f62 = fx_mul(f62, R(0.8910065241883679), R(0.45399049973954675));
+  fx_r4p(f3, f23, f43, f63); f23 = fx_mul(f23, R(0.97236992039767656), R(0.23344536385590539)); f43 = fx_mul(f43, R(0.8910065241883679), R(0.45399049973954675)); f63 = fx_mul(f63, R(0.76040596560003093), R(0.64944804833018366));
+  fx_r4p(f4, f24, f44, f64); f24 = fx_mul(f24, R(0.95105651629515353), R(0.3090169943749474)); f44 = fx_mul(f44, R(0.80901699437494745), R(0.58778525229247314)); f64 = fx_mul(f64, R(0.58778525229247314), R(0.80901699437494745));
+  fx_r4p(f5, f25, f45, f65); f25 = fx_mul(f25, R(0.92387953251128674), R(0.38268343236508978)); f45 = fx_mul(f45, R(0.70710678118654757), R(0.70710678118654746)); f65 = fx_mul(f65, R(0.38268343236508984), R(0.92387953251128674));
+  fx_r4p(f6, f26, f46, f66); f26 = fx_mul(f26, R(0.8910065241883679), R(0.45399049973954675)); f46 = fx_mul(f46, R(0.58778525229247314), R(0.80901699437494745)); f66 = fx_mul(f66, R(0.15643446504023092), R(0.98768834059513777));
+  fx_r4p(f7, f27, f47, f67); f27 = fx_mul(f27, R(0.85264016435409218), R(0.5224985647159488)); f47 = fx_mul(f47, R(0.4539904997395468), R(0.89100652418836779)); f67 = fx_mul(f67, R(-0.078459095727844874), R(0.99691733373312796));
+  fx_r4p(f8, f28, f48, f68); f28 = fx_mul(f28, R(0.80901699437494745), R(0.58778525229247314)); f48 = fx_mul(f48, R(0.30901699437494745), R(0.95105651629515353)); f68 = fx_mul(f68, R(-0.30901699437494734), R(0.95105651629515364));
+  fx_r4p(f9, f29, f49, f69); f29 = fx_mul(f29, R(0.76040596560003093), R(0.64944804833018366)); f49 = fx_mul(f49, R(0.15643446504023092), R(0.98768834059513777)); f69 = fx_mul(f69, R(-0.5224985647159488), R(0.85264016435409229));
+  fx_r4p(f10, f30, f50, f70); f30 = fx_mul(f30, R(0.70710678118654757), R(0.70710678118654746)); f50 = fx_rot(f50); f70 = fx_mul(f70, R(-0.70710678118654746), R(0.70710678118654757));
+  fx_r4p(f11, f31, f51, f71); f31 = fx_mul(f31, R(0.64944804833018377), R(0.76040596560003082)); f51 = fx_mul(f51, R(-0.15643446504023059), R(0.98768834059513777)); f71 = fx_mul(f71, R(-0.85264016435409196), R(0.52249856471594935));
+  fx_r4p(f12, f32, f52, f72); f32 = fx_mul(f32, R(0.58778525229247314), R(0.80901699437494745)); f52 = fx_mul(f52, R(-0.30901699437494734), R(0.95105651629515364)); f72 = fx_mul(f72, R(-0.95105651629515353), R(0.30901699437494751));
+  fx_r4p(f13, f33, f53, f73); f33 = fx_mul(f33, R(0.52249856471594891), R(0.85264016435409218)); f53 = fx_mul(f53, R(-0.45399049973954669), R(0.8910065241883679)); f73 = fx_mul(f73, R(-0.99691733373312796), R(0.078459095727844624));
+  fx_r4p(f14, f34, f54, f74); f34 = fx_mul(f34, R(0.4539904997395468), R(0.89100652418836779)); f54 = fx_mul(f54, R(-0.58778525229247303), R(0.80901699437494745)); f74 = fx_mul(f74, R(-0.98768834059513777), R(-0.15643446504023073));
+  fx_r4p(f15, f35, f55, f75); f35 = fx_mul(f35, R(0.38268343236508984), R(0.92387953251128674)); f55 = fx_mul(f55, R(-0.70710678118654746), R(0.70710678118654757)); f75 = fx_mul(f75, R(-0.92387953251128696), R(-0.38268343236508923));
+  fx_r4p(f16, f36, f56, f76); f36 = fx_mul(f36, R(0.30901699437494745), R(0.95105651629515353)); f56 = fx_mul(f56, R(-0.80901699437494734), R(0.58778525229247325)); f76 = fx_mul(f76, R(-0.80901699437494756), R(-0.58778525229247303));
+  fx_r4p(f17, f37, f57, f77); f37 = fx_mul(f37, R(0.23344536385590547), R(0.97236992039767656)); f57 = fx_mul(f57, R(-0.89100652418836779), R(0.45399049973954686)); f77 = fx_mul(f77, R(-0.64944804833018344), R(-0.76040596560003115));
+  fx_r4p(f18, f38, f58, f78); f38 = fx_mul(f38, R(0.15643446504023092), R(0.98768834059513777)); f58 = fx_mul(f58, R(-0.95105651629515353), R(0.30901699437494751)); f78 = fx_mul(f78, R(-0.45399049973954692), R(-0.89100652418836779));
+  fx_r4p(f19, f39, f59, f79); f39 = fx_mul(f39, R(0.078459095727844999), R(0.99691733373312796)); f59 = fx_mul(f59, R(-0.98768834059513766), R(0.15643446504023098)); f79 = fx_mul(f79, R(-0.233445363855906), R(-0.97236992039767645));
+  fx_r4p(f0, f5, f10, f15);
+  fx_r4p(f1, f6, f11, f16); f6 = fx_mul(f6, R(0.95105651629515353), R(0.3090169943749474)); f11 = fx_mul(f11, R(0.80901699437494745), R(0.58778525229247314)); f16 = fx_mul(f16, R(0.58778525229247314), R(0.80901699437494745));
+  fx_r4p(f2, f7, f12, f17); f7 = fx_mul(f7, R(0.80901699437494745), R(0.58778525229247314)); f12 = fx_mul(f12, R(0.30901699437494745), R(0.95105651629515353)); f17 = fx_mul(f17, R(-0.30901699437494734), R(0.95105651629515364));
+  fx_r4p(f3, f8, f13, f18); f8 = fx_mul(f8, R(0.58778525229247314), R(0.80901699437494745)); f13 = fx_mul(f13, R(-0.30901699437494734), R(0.95105651629515364)); f18 = fx_mul(f18, R(-0.95105651629515353), R(0.30901699437494751));
+  fx_r4p(f4, f9, f14, f19); f9 = fx_mul(f9, R(0.30901699437494745), R(0.95105651629515353)); f14 = fx_mul(f14, R(-0.80901699437494734), R(0.58778525229247325)); f19 = fx_mul(f19, R(-0.80901699437494756), R(-0.58778525229247303));
+  fx_r5(f0, f1, f2, f3, f4, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f5, f6, f7, f8, f9, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f10, f11, f12, f13, f14, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f15, f16, f17, f18, f19, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r4p(f20, f25, f30, f35);
+  fx_r4p(f21, f26, f31, f36); f26 = fx_mul(f26, R(0.95105651629515353), R(0.3090169943749474)); f31 = fx_mul(f31, R(0.80901699437494745), R(0.58778525229247314)); f36 = fx_mul(f36, R(0.58778525229247314), R(0.80901699437494745));
+  fx_r4p(f22, f27, f32, f37); f27 = fx_mul(f27, R(0.80901699437494745), R(0.58778525229247314)); f32 = fx_mul(f32, R(0.30901699437494745), R(0.95105651629515353)); f37 = fx_mul(f37, R(-0.30901699437494734), R(0.95105651629515364));
+  fx_r4p(f23, f28, f33, f38); f28 = fx_mul(f28, R(0.58778525229247314), R(0.80901699437494745)); f33 = fx_mul(f33, R(-0.30901699437494734), R(0.95105651629515364)); f38 = fx_mul(f38, R(-0.95105651629515353), R(0.30901699437494751));
+  fx_r4p(f24, f29, f34, f39); f29 = fx_mul(f29, R(0.30901699437494745), R(0.95105651629515353)); f34 = fx_mul(f34, R(-0.80901699437494734), R(0.58778525229247325)); f39 = fx_mul(f39, R(-0.80901699437494756), R(-0.58778525229247303));
+  fx_r5(f20, f21, f22, f23, f24, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f25, f26, f27, f28, f29, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f30, f31, f32, f33, f34, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f35, f36, f37, f38, f39, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r4p(f40, f45, f50, f55);
+  fx_r4p(f41, f46, f51, f56); f46 = fx_mul(f46, R(0.95105651629515353), R(0.3090169943749474)); f51 = fx_mul(f51, R(0.80901699437494745), R(0.58778525229247314)); f56 = fx_mul(f56, R(0.58778525229247314), R(0.80901699437494745));
+  fx_r4p(f42, f47, f52, f57); f47 = fx_mul(f47, R(0.80901699437494745), R(0.58778525229247314)); f52 = fx_mul(f52, R(0.30901699437494745), R(0.95105651629515353)); f57 = fx_mul(f57, R(-0.30901699437494734), R(0.95105651629515364));
+  fx_r4p(f43, f48, f53, f58); f48 = fx_mul(f48, R(0.58778525229247314), R(0.80901699437494745)); f53 = fx_mul(f53, R(-0.30901699437494734), R(0.95105651629515364)); f58 = fx_mul(f58, R(-0.95105651629515353), R(0.30901699437494751));
+  fx_r4p(f44, f49, f54, f59); f49 = fx_mul(f49, R(0.30901699437494745), R(0.95105651629515353)); f54 = fx_mul(f54, R(-0.80901699437494734), R(0.58778525229247325)); f59 = fx_mul(f59, R(-0.80901699437494756), R(-0.58778525229247303));
+  fx_r5(f40, f41, f42, f43, f44, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f45, f46, f47, f48, f49, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f50, f51, f52, f53, f54, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f55, f56, f57, f58, f59, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r4p(f60, f65, f70, f75);
+  fx_r4p(f61, f66, f71, f76); f66 = fx_mul(f66, R(0.95105651629515353), R(0.3090169943749474)); f71 = fx_mul(f71, R(0.80901699437494745), R(0.58778525229247314)); f76 = fx_mul(f76, R(0.58778525229247314), R(0.80901699437494745));
+  fx_r4p(f62, f67, f72, f77); f67 = fx_mul(f67, R(0.80901699437494745), R(0.58778525229247314)); f72 = fx_mul(f72, R(0.30901699437494745), R(0.95105651629515353)); f77 = fx_mul(f77, R(-0.30901699437494734), R(0.95105651629515364));
+  fx_r4p(f63, f68, f73, f78); f68 = fx_mul(f68, R(0.58778525229247314), R(0.80901699437494745)); f73 = fx_mul(f73, R(-0.30901699437494734), R(0.95105651629515364)); f78 = fx_mul(f78, R(-0.95105651629515353), R(0.30901699437494751));
+  fx_r4p(f64, f69, f74, f79); f69 = fx_mul(f69, R(0.30901699437494745), R(0.95105651629515353)); f74 = fx_mul(f74, R(-0.80901699437494734), R(0.58778525229247325)); f79 = fx_mul(f79, R(-0.80901699437494756), R(-0.58778525229247303));
+  fx_r5(f60, f61, f62, f63, f64, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f65, f66, f67, f68, f69, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f70, f71, f72, f73, f74, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f75, f76, f77, f78, f79, R(0.95105651629515353), R(0.58778525229247325));
+  op(f0, 0);
+  op(f1, 16);
+  op(f2, 32);
+  op(f3, 48);
+  op(f4, 64);
+  op(f5, 4);
+  op(f6, 20);
+  op(f7, 36);
+  op(f8, 52);
+  op(f9, 68);
+  op(f10, 8);
+  op(f11, 24);
+  op(f12, 40);
+  op(f13, 56);
+  op(f14, 72);
+  op(f15, 12);
+  op(f16, 28);
+  op(f17, 44);
+  op(f18, 60);
+  op(f19, 76);
+  op(f20, 1);
+  op(f21, 17);
+  op(f22, 33);
+  op(f23, 49);
+  op(f24, 65);
+  op(f25, 5);
+  op(f26, 21);
+  op(f27, 37);
+  op(f28, 53);
+  op(f29, 69);
+  op(f30, 9);
+  op(f31, 25);
+  op(f32, 41);
+  op(f33, 57);
+  op(f34, 73);
+  op(f35, 13);
+  op(f36, 29);
+  op(f37, 45);
+  op(f38, 61);
+  op(f39, 77);
+  op(f40, 2);
+  op(f41, 18);
+  op(f42, 34);
+  op(f43, 50);
+  op(f44, 66);
+  op(f45, 6);
+  op(f46, 22);
+  op(f47, 38);
+  op(f48, 54);
+  op(f49, 70);
+  op(f50, 10);
+  op(f51, 26);
+  op(f52, 42);
+  op(f53, 58);
+  op(f54, 74);
+  op(f55, 14);
+  op(f56, 30);
+  op(f57, 46);
+  op(f58, 62);
+  op(f59, 78);
+  op(f60, 3);
+  op(f61, 19);
+  op(f62, 35);
+  op(f63, 51);
+  op(f64, 67);
+  op(f65, 7);
+  op(f66, 23);
+  op(f67, 39);
+  op(f68, 55);
+  op(f69, 71);
+  op(f70, 11);
+  op(f71, 27);
+  op(f72, 43);
+  op(f73, 59);
+  op(f74, 75);
+  op(f75, 15);
+  op(f76, 31);
+  op(f77, 47);
+  op(f78, 63);
+  op(f79, 79);
 }
 
 template <class R, class Op>
@@ -4628,6 +7135,281 @@ __device__ __forceinline__ void fused_x_line_81(Cplx<R>* b, i64 pitch, int mx, c
   if (mx >= 3) b[78 * pitch] = f78;
   if (mx >= 2) b[79 * pitch] = f79;
   if (mx >= 1) b[80 * pitch] = f80;
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void fused_x_inv_81(const Cplx<R>* b, i64 pitch, int mx, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  Cplx<R> f0 = mx >= 0 ? b[0] : zero;
+  Cplx<R> f1 = mx >= 1 ? b[1 * pitch] : zero;
+  Cplx<R> f2 = mx >= 2 ? b[2 * pitch] : zero;
+  Cplx<R> f3 = mx >= 3 ? b[3 * pitch] : zero;
+  Cplx<R> f4 = mx >= 4 ? b[4 * pitch] : zero;
+  Cplx<R> f5 = mx >= 5 ? b[5 * pitch] : zero;
+  Cplx<R> f6 = mx >= 6 ? b[6 * pitch] : zero;
+  Cplx<R> f7 = mx >= 7 ? b[7 * pitch] : zero;
+  Cplx<R> f8 = mx >= 8 ? b[8 * pitch] : zero;
+  Cplx<R> f9 = mx >= 9 ? b[9 * pitch] : zero;
+  Cplx<R> f10 = mx >= 10 ? b[10 * pitch] : zero;
+  Cplx<R> f11 = mx >= 11 ? b[11 * pitch] : zero;
+  Cplx<R> f12 = mx >= 12 ? b[12 * pitch] : zero;
+  Cplx<R> f13 = mx >= 13 ? b[13 * pitch] : zero;
+  Cplx<R> f14 = mx >= 14 ? b[14 * pitch] : zero;
+  Cplx<R> f15 = mx >= 15 ? b[15 * pitch] : zero;
+  Cplx<R> f16 = mx >= 16 ? b[16 * pitch] : zero;
+  Cplx<R> f17 = mx >= 17 ? b[17 * pitch] : zero;
+  Cplx<R> f18 = mx >= 18 ? b[18 * pitch] : zero;
+  Cplx<R> f19 = mx >= 19 ? b[19 * pitch] : zero;
+  Cplx<R> f20 = mx >= 20 ? b[20 * pitch] : zero;
+  Cplx<R> f21 = mx >= 21 ? b[21 * pitch] : zero;
+  Cplx<R> f22 = mx >= 22 ? b[22 * pitch] : zero;
+  Cplx<R> f23 = mx >= 23 ? b[23 * pitch] : zero;
+  Cplx<R> f24 = mx >= 24 ? b[24 * pitch] : zero;
+  Cplx<R> f25 = mx >= 25 ? b[25 * pitch] : zero;
+  Cplx<R> f26 = mx >= 26 ? b[26 * pitch] : zero;
+  Cplx<R> f27 = mx >= 27 ? b[27 * pitch] : zero;
+  Cplx<R> f28 = mx >= 28 ? b[28 * pitch] : zero;
+  Cplx<R> f29 = mx >= 29 ? b[29 * pitch] : zero;
+  Cplx<R> f30 = mx >= 30 ? b[30 * pitch] : zero;
+  Cplx<R> f31 = mx >= 31 ? b[31 * pitch] : zero;
+  Cplx<R> f32 = mx >= 32 ? b[32 * pitch] : zero;
+  Cplx<R> f33 = mx >= 33 ? b[33 * pitch] : zero;
+  Cplx<R> f34 = mx >= 34 ? b[34 * pitch] : zero;
+  Cplx<R> f35 = mx >= 35 ? b[35 * pitch] : zero;
+  Cplx<R> f36 = mx >= 36 ? b[36 * pitch] : zero;
+  Cplx<R> f37 = mx >= 37 ? b[37 * pitch] : zero;
+  Cplx<R> f38 = mx >= 38 ? b[38 * pitch] : zero;
+  Cplx<R> f39 = mx >= 39 ? b[39 * pitch] : zero;
+  Cplx<R> f40 = mx >= 40 ? b[40 * pitch] : zero;
+  Cplx<R> f41 = mx >= 40 ? b[41 * pitch] : zero;
+  Cplx<R> f42 = mx >= 39 ? b[42 * pitch] : zero;
+  Cplx<R> f43 = mx >= 38 ? b[43 * pitch] : zero;
+  Cplx<R> f44 = mx >= 37 ? b[44 * pitch] : zero;
+  Cplx<R> f45 = mx >= 36 ? b[45 * pitch] : zero;
+  Cplx<R> f46 = mx >= 35 ? b[46 * pitch] : zero;
+  Cplx<R> f47 = mx >= 34 ? b[47 * pitch] : zero;
+  Cplx<R> f48 = mx >= 33 ? b[48 * pitch] : zero;
+  Cplx<R> f49 = mx >= 32 ? b[49 * pitch] : zero;
+  Cplx<R> f50 = mx >= 31 ? b[50 * pitch] : zero;
+  Cplx<R> f51 = mx >= 30 ? b[51 * pitch] : zero;
+  Cplx<R> f52 = mx >= 29 ? b[52 * pitch] : zero;
+  Cplx<R> f53 = mx >= 28 ? b[53 * pitch] : zero;
+  Cplx<R> f54 = mx >= 27 ? b[54 * pitch] : zero;
+  Cplx<R> f55 = mx >= 26 ? b[55 * pitch] : zero;
+  Cplx<R> f56 = mx >= 25 ? b[56 * pitch] : zero;
+  Cplx<R> f57 = mx >= 24 ? b[57 * pitch] : zero;
+  Cplx<R> f58 = mx >= 23 ? b[58 * pitch] : zero;
+  Cplx<R> f59 = mx >= 22 ? b[59 * pitch] : zero;
+  Cplx<R> f60 = mx >= 21 ? b[60 * pitch] : zero;
+  Cplx<R> f61 = mx >= 20 ? b[61 * pitch] : zero;
+  Cplx<R> f62 = mx >= 19 ? b[62 * pitch] : zero;
+  Cplx<R> f63 = mx >= 18 ? b[63 * pitch] : zero;
+  Cplx<R> f64 = mx >= 17 ? b[64 * pitch] : zero;
+  Cplx<R> f65 = mx >= 16 ? b[65 * pitch] : zero;
+  Cplx<R> f66 = mx >= 15 ? b[66 * pitch] : zero;
+  Cplx<R> f67 = mx >= 14 ? b[67 * pitch] : zero;
+  Cplx<R> f68 = mx >= 13 ? b[68 * pitch] : zero;
+  Cplx<R> f69 = mx >= 12 ? b[69 * pitch] : zero;
+  Cplx<R> f70 = mx >= 11 ? b[70 * pitch] : zero;
+  Cplx<R> f71 = mx >= 10 ? b[71 * pitch] : zero;
+  Cplx<R> f72 = mx >= 9 ? b[72 * pitch] : zero;
+  Cplx<R> f73 = mx >= 8 ? b[73 * pitch] : zero;
+  Cplx<R> f74 = mx >= 7 ? b[74 * pitch] : zero;
+  Cplx<R> f75 = mx >= 6 ? b[75 * pitch] : zero;
+  Cplx<R> f76 = mx >= 5 ? b[76 * pitch] : zero;
+  Cplx<R> f77 = mx >= 4 ? b[77 * pitch] : zero;
+  Cplx<R> f78 = mx >= 3 ? b[78 * pitch] : zero;
+  Cplx<R> f79 = mx >= 2 ? b[79 * pitch] : zero;
+  Cplx<R> f80 = mx >= 1 ? b[80 * pitch] : zero;
+  fx_r3(f0, f27, f54, R(0.8660254037844386));
+  fx_r3(f1, f28, f55, R(0.8660254037844386)); f28 = fx_mul(f28, R(0.99699294116779202), R(0.077492420671930934)); f55 = fx_mul(f55, R(0.98798984947680901), R(0.15451879280784048));
+  fx_r3(f2, f29, f56, R(0.8660254037844386)); f29 = fx_mul(f29, R(0.98798984947680901), R(0.15451879280784048)); f56 = fx_mul(f56, R(0.95224788533841531), R(0.30532599769511309));
+  fx_r3(f3, f30, f57, R(0.8660254037844386)); f30 = fx_mul(f30, R(0.97304487057982381), R(0.23061587074244017)); f57 = fx_mul(f57, R(0.89363264032341228), R(0.44879918020046217));
+  fx_r3(f4, f31, f58, R(0.8660254037844386)); f31 = fx_mul(f31, R(0.95224788533841531), R(0.30532599769511309)); f58 = fx_mul(f58, R(0.81355207026296761), R(0.5814920712880266));
+  fx_r3(f5, f32, f59, R(0.8660254037844386)); f32 = fx_mul(f32, R(0.92572396926889045), R(0.37819985817164248)); f59 = fx_mul(f59, R(0.7139297345578991), R(0.70021734776716849));
+  fx_r3(f6, f33, f60, R(0.8660254037844386)); f33 = fx_mul(f33, R(0.89363264032341228), R(0.44879918020046217)); f60 = fx_mul(f60, R(0.59715859170278618), R(0.80212319275504373));
+  fx_r3(f7, f34, f61, R(0.8660254037844386)); f34 = fx_mul(f34, R(0.85616689953026648), R(0.51669937115186282)); f61 = fx_mul(f61, R(0.46604351970253893), R(0.8847617971766577));
+  fx_r3(f8, f35, f62, R(0.8660254037844386)); f35 = fx_mul(f35, R(0.81355207026296761), R(0.5814920712880266)); f62 = fx_mul(f62, R(0.32373394205832112), R(0.94614815687575038));
+  fx_r3(f9, f36, f63, R(0.8660254037844386)); f36 = fx_mul(f36, R(0.76604444311897801), R(0.64278760968653925)); f63 = fx_mul(f63, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f10, f37, f64, R(0.8660254037844386)); f37 = fx_mul(f37, R(0.7139297345578991), R(0.70021734776716849)); f64 = fx_mul(f64, R(0.019391331771824435), R(0.99981197044850145));
+  fx_r3(f11, f38, f65, R(0.8660254037844386)); f38 = fx_mul(f38, R(0.65752136856906374), R(0.75343589632766061)); f65 = fx_mul(f65, R(-0.13533129975013083), R(0.99080040336484532));
+  fx_r3(f12, f39, f66, R(0.8660254037844386)); f39 = fx_mul(f39, R(0.59715859170278618), R(0.80212319275504373)); f66 = fx_mul(f66, R(-0.28680323271109021), R(0.9579895123154889));
+  fx_r3(f13, f40, f67, R(0.8660254037844386)); f40 = fx_mul(f40, R(0.53320443280169116), R(0.84598642591984108)); f67 = fx_mul(f67, R(-0.43138606568125365), R(0.90216742478103762));
+  fx_r3(f14, f41, f68, R(0.8660254037844386)); f41 = fx_mul(f41, R(0.46604351970253893), R(0.8847617971766577)); f68 = fx_mul(f68, R(-0.56560687548653843), R(0.82467500410910688));
+  fx_r3(f15, f42, f69, R(0.8660254037844386)); f42 = fx_mul(f42, R(0.3960797660391569), R(0.918216106880274)); f69 = fx_mul(f69, R(-0.68624163786873349), R(0.72737364157304885));
+  fx_r3(f16, f43, f70, R(0.8660254037844386)); f43 = fx_mul(f43, R(0.32373394205832112), R(0.94614815687575038)); f70 = fx_mul(f70, R(-0.79039266951875919), R(0.61260054519320295));
+  fx_r3(f17, f44, f71, R(0.8660254037844386)); f44 = fx_mul(f44, R(0.24944114405798115), R(0.9683899605278059)); f71 = fx_mul(f71, R(-0.87555823130209098), R(0.48311259929663825));
+  fx_r3(f18, f45, f72, R(0.8660254037844386)); f45 = fx_mul(f45, R(0.17364817766693041), R(0.98480775301220802)); f72 = fx_mul(f72, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f19, f46, f73, R(0.8660254037844386)); f46 = fx_mul(f46, R(0.096810870703179161), R(0.99530279579316583)); f73 = fx_mul(f73, R(-0.98125531062738469), R(0.19271226054808982));
+  fx_r3(f20, f47, f74, R(0.8660254037844386)); f47 = fx_mul(f47, R(0.019391331771824435), R(0.99981197044850145)); f74 = fx_mul(f74, R(-0.99924795250423004), R(0.038775371256816835));
+  fx_r3(f21, f48, f75, R(0.8660254037844386)); f48 = fx_mul(f48, R(-0.058144828910475774), R(0.99830815827126818)); f75 = fx_mul(f75, R(-0.99323835774194302), R(-0.11609291412523012));
+  fx_r3(f22, f49, f76, R(0.8660254037844386)); f49 = fx_mul(f49, R(-0.13533129975013083), R(0.99080040336484532)); f76 = fx_mul(f76, R(-0.96337087861588044), R(-0.26817261276063686));
+  fx_r3(f23, f50, f77, R(0.8660254037844386)); f50 = fx_mul(f50, R(-0.21170387222941048), R(0.97733385825063557)); f77 = fx_mul(f77, R(-0.91036294096614689), R(-0.41381072450513867));
+  fx_r3(f24, f51, f78, R(0.8660254037844386)); f51 = fx_mul(f51, R(-0.28680323271109021), R(0.9579895123154889)); f78 = fx_mul(f78, R(-0.83548781141293649), R(-0.54950897807080601));
+  fx_r3(f25, f52, f79, R(0.8660254037844386)); f52 = fx_mul(f52, R(-0.36017772480471039), R(0.93288370473200055)); f79 = fx_mul(f79, R(-0.74054401310900464), R(-0.67200786055552242));
+  fx_r3(f26, f53, f80, R(0.8660254037844386)); f53 = fx_mul(f53, R(-0.43138606568125365), R(0.90216742478103762)); f80 = fx_mul(f80, R(-0.62781212467209824), R(-0.77836491192416024));
+  fx_r3(f0, f9, f18, R(0.8660254037844386));
+  fx_r3(f1, f10, f19, R(0.8660254037844386)); f10 = fx_mul(f10, R(0.97304487057982381), R(0.23061587074244017)); f19 = fx_mul(f19, R(0.89363264032341228), R(0.44879918020046217));
+  fx_r3(f2, f11, f20, R(0.8660254037844386)); f11 = fx_mul(f11, R(0.89363264032341228), R(0.44879918020046217)); f20 = fx_mul(f20, R(0.59715859170278618), R(0.80212319275504373));
+  fx_r3(f3, f12, f21, R(0.8660254037844386)); f12 = fx_mul(f12, R(0.76604444311897801), R(0.64278760968653925)); f21 = fx_mul(f21, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f4, f13, f22, R(0.8660254037844386)); f13 = fx_mul(f13, R(0.59715859170278618), R(0.80212319275504373)); f22 = fx_mul(f22, R(-0.28680323271109021), R(0.9579895123154889));
+  fx_r3(f5, f14, f23, R(0.8660254037844386)); f14 = fx_mul(f14, R(0.3960797660391569), R(0.918216106880274)); f23 = fx_mul(f23, R(-0.68624163786873349), R(0.72737364157304885));
+  fx_r3(f6, f15, f24, R(0.8660254037844386)); f15 = fx_mul(f15, R(0.17364817766693041), R(0.98480775301220802)); f24 = fx_mul(f24, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f7, f16, f25, R(0.8660254037844386)); f16 = fx_mul(f16, R(-0.058144828910475774), R(0.99830815827126818)); f25 = fx_mul(f25, R(-0.99323835774194302), R(-0.11609291412523012));
+  fx_r3(f8, f17, f26, R(0.8660254037844386)); f17 = fx_mul(f17, R(-0.28680323271109021), R(0.9579895123154889)); f26 = fx_mul(f26, R(-0.83548781141293649), R(-0.54950897807080601));
+  fx_r3(f0, f3, f6, R(0.8660254037844386));
+  fx_r3(f1, f4, f7, R(0.8660254037844386)); f4 = fx_mul(f4, R(0.76604444311897801), R(0.64278760968653925)); f7 = fx_mul(f7, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f2, f5, f8, R(0.8660254037844386)); f5 = fx_mul(f5, R(0.17364817766693041), R(0.98480775301220802)); f8 = fx_mul(f8, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f0, f1, f2, R(0.8660254037844386));
+  fx_r3(f3, f4, f5, R(0.8660254037844386));
+  fx_r3(f6, f7, f8, R(0.8660254037844386));
+  fx_r3(f9, f12, f15, R(0.8660254037844386));
+  fx_r3(f10, f13, f16, R(0.8660254037844386)); f13 = fx_mul(f13, R(0.76604444311897801), R(0.64278760968653925)); f16 = fx_mul(f16, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f11, f14, f17, R(0.8660254037844386)); f14 = fx_mul(f14, R(0.17364817766693041), R(0.98480775301220802)); f17 = fx_mul(f17, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f9, f10, f11, R(0.8660254037844386));
+  fx_r3(f12, f13, f14, R(0.8660254037844386));
+  fx_r3(f15, f16, f17, R(0.8660254037844386));
+  fx_r3(f18, f21, f24, R(0.8660254037844386));
+  fx_r3(f19, f22, f25, R(0.8660254037844386)); f22 = fx_mul(f22, R(0.76604444311897801), R(0.64278760968653925)); f25 = fx_mul(f25, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f20, f23, f26, R(0.8660254037844386)); f23 = fx_mul(f23, R(0.17364817766693041), R(0.98480775301220802)); f26 = fx_mul(f26, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f18, f19, f20, R(0.8660254037844386));
+  fx_r3(f21, f22, f23, R(0.8660254037844386));
+  fx_r3(f24, f25, f26, R(0.8660254037844386));
+  fx_r3(f27, f36, f45, R(0.8660254037844386));
+  fx_r3(f28, f37, f46, R(0.8660254037844386)); f37 = fx_mul(f37, R(0.97304487057982381), R(0.23061587074244017)); f46 = fx_mul(f46, R(0.89363264032341228), R(0.44879918020046217));
+  fx_r3(f29, f38, f47, R(0.8660254037844386)); f38 = fx_mul(f38, R(0.89363264032341228), R(0.44879918020046217)); f47 = fx_mul(f47, R(0.59715859170278618), R(0.80212319275504373));
+  fx_r3(f30, f39, f48, R(0.8660254037844386)); f39 = fx_mul(f39, R(0.76604444311897801), R(0.64278760968653925)); f48 = fx_mul(f48, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f31, f40, f49, R(0.8660254037844386)); f40 = fx_mul(f40, R(0.59715859170278618), R(0.80212319275504373)); f49 = fx_mul(f49, R(-0.28680323271109021), R(0.9579895123154889));
+  fx_r3(f32, f41, f50, R(0.8660254037844386)); f41 = fx_mul(f41, R(0.3960797660391569), R(0.918216106880274)); f50 = fx_mul(f50, R(-0.68624163786873349), R(0.72737364157304885));
+  fx_r3(f33, f42, f51, R(0.8660254037844386)); f42 = fx_mul(f42, R(0.17364817766693041), R(0.98480775301220802)); f51 = fx_mul(f51, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f34, f43, f52, R(0.8660254037844386)); f43 = fx_mul(f43, R(-0.058144828910475774), R(0.99830815827126818)); f52 = fx_mul(f52, R(-0.99323835774194302), R(-0.11609291412523012));
+  fx_r3(f35, f44, f53, R(0.8660254037844386)); f44 = fx_mul(f44, R(-0.28680323271109021), R(0.9579895123154889)); f53 = fx_mul(f53, R(-0.83548781141293649), R(-0.54950897807080601));
+  fx_r3(f27, f30, f33, R(0.8660254037844386));
+  fx_r3(f28, f31, f34, R(0.8660254037844386)); f31 = fx_mul(f31, R(0.76604444311897801), R(0.64278760968653925)); f34 = fx_mul(f34, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f29, f32, f35, R(0.8660254037844386)); f32 = fx_mul(f32, R(0.17364817766693041), R(0.98480775301220802)); f35 = fx_mul(f35, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f27, f28, f29, R(0.8660254037844386));
+  fx_r3(f30, f31, f32, R(0.8660254037844386));
+  fx_r3(f33, f34, f35, R(0.8660254037844386));
+  fx_r3(f36, f39, f42, R(0.8660254037844386));
+  fx_r3(f37, f40, f43, R(0.8660254037844386)); f40 = fx_mul(f40, R(0.76604444311897801), R(0.64278760968653925)); f43 = fx_mul(f43, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f38, f41, f44, R(0.8660254037844386)); f41 = fx_mul(f41, R(0.17364817766693041), R(0.98480775301220802)); f44 = fx_mul(f44, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f36, f37, f38, R(0.8660254037844386));
+  fx_r3(f39, f40, f41, R(0.8660254037844386));
+  fx_r3(f42, f43, f44, R(0.8660254037844386));
+  fx_r3(f45, f48, f51, R(0.8660254037844386));
+  fx_r3(f46, f49, f52, R(0.8660254037844386)); f49 = fx_mul(f49, R(0.76604444311897801), R(0.64278760968653925)); f52 = fx_mul(f52, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f47, f50, f53, R(0.8660254037844386)); f50 = fx_mul(f50, R(0.17364817766693041), R(0.98480775301220802)); f53 = fx_mul(f53, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f45, f46, f47, R(0.8660254037844386));
+  fx_r3(f48, f49, f50, R(0.8660254037844386));
+  fx_r3(f51, f52, f53, R(0.8660254037844386));
+  fx_r3(f54, f63, f72, R(0.8660254037844386));
+  fx_r3(f55, f64, f73, R(0.8660254037844386)); f64 = fx_mul(f64, R(0.97304487057982381), R(0.23061587074244017)); f73 = fx_mul(f73, R(0.89363264032341228), R(0.44879918020046217));
+  fx_r3(f56, f65, f74, R(0.8660254037844386)); f65 = fx_mul(f65, R(0.89363264032341228), R(0.44879918020046217)); f74 = fx_mul(f74, R(0.59715859170278618), R(0.80212319275504373));
+  fx_r3(f57, f66, f75, R(0.8660254037844386)); f66 = fx_mul(f66, R(0.76604444311897801), R(0.64278760968653925)); f75 = fx_mul(f75, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f58, f67, f76, R(0.8660254037844386)); f67 = fx_mul(f67, R(0.59715859170278618), R(0.80212319275504373)); f76 = fx_mul(f76, R(-0.28680323271109021), R(0.9579895123154889));
+  fx_r3(f59, f68, f77, R(0.8660254037844386)); f68 = fx_mul(f68, R(0.3960797660391569), R(0.918216106880274)); f77 = fx_mul(f77, R(-0.68624163786873349), R(0.72737364157304885));
+  fx_r3(f60, f69, f78, R(0.8660254037844386)); f69 = fx_mul(f69, R(0.17364817766693041), R(0.98480775301220802)); f78 = fx_mul(f78, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f61, f70, f79, R(0.8660254037844386)); f70 = fx_mul(f70, R(-0.058144828910475774), R(0.99830815827126818)); f79 = fx_mul(f79, R(-0.99323835774194302), R(-0.11609291412523012));
+  fx_r3(f62, f71, f80, R(0.8660254037844386)); f71 = fx_mul(f71, R(-0.28680323271109021), R(0.9579895123154889)); f80 = fx_mul(f80, R(-0.83548781141293649), R(-0.54950897807080601));
+  fx_r3(f54, f57, f60, R(0.8660254037844386));
+  fx_r3(f55, f58, f61, R(0.8660254037844386)); f58 = fx_mul(f58, R(0.76604444311897801), R(0.64278760968653925)); f61 = fx_mul(f61, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f56, f59, f62, R(0.8660254037844386)); f59 = fx_mul(f59, R(0.17364817766693041), R(0.98480775301220802)); f62 = fx_mul(f62, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f54, f55, f56, R(0.8660254037844386));
+  fx_r3(f57, f58, f59, R(0.8660254037844386));
+  fx_r3(f60, f61, f62, R(0.8660254037844386));
+  fx_r3(f63, f66, f69, R(0.8660254037844386));
+  fx_r3(f64, f67, f70, R(0.8660254037844386)); f67 = fx_mul(f67, R(0.76604444311897801), R(0.64278760968653925)); f70 = fx_mul(f70, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f65, f68, f71, R(0.8660254037844386)); f68 = fx_mul(f68, R(0.17364817766693041), R(0.98480775301220802)); f71 = fx_mul(f71, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f63, f64, f65, R(0.8660254037844386));
+  fx_r3(f66, f67, f68, R(0.8660254037844386));
+  fx_r3(f69, f70, f71, R(0.8660254037844386));
+  fx_r3(f72, f75, f78, R(0.8660254037844386));
+  fx_r3(f73, f76, f79, R(0.8660254037844386)); f76 = fx_mul(f76, R(0.76604444311897801), R(0.64278760968653925)); f79 = fx_mul(f79, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f74, f77, f80, R(0.8660254037844386)); f77 = fx_mul(f77, R(0.17364817766693041), R(0.98480775301220802)); f80 = fx_mul(f80, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f72, f73, f74, R(0.8660254037844386));
+  fx_r3(f75, f76, f77, R(0.8660254037844386));
+  fx_r3(f78, f79, f80, R(0.8660254037844386));
+  op(f0, 0);
+  op(f1, 27);
+  op(f2, 54);
+  op(f3, 9);
+  op(f4, 36);
+  op(f5, 63);
+  op(f6, 18);
+  op(f7, 45);
+  op(f8, 72);
+  op(f9, 3);
+  op(f10, 30);
+  op(f11, 57);
+  op(f12, 12);
+  op(f13, 39);
+  op(f14, 66);
+  op(f15, 21);
+  op(f16, 48);
+  op(f17, 75);
+  op(f18, 6);
+  op(f19, 33);
+  op(f20, 60);
+  op(f21, 15);
+  op(f22, 42);
+  op(f23, 69);
+  op(f24, 24);
+  op(f25, 51);
+  op(f26, 78);
+  op(f27, 1);
+  op(f28, 28);
+  op(f29, 55);
+  op(f30, 10);
+  op(f31, 37);
+  op(f32, 64);
+  op(f33, 19);
+  op(f34, 46);
+  op(f35, 73);
+  op(f36, 4);
+  op(f37, 31);
+  op(f38, 58);
+  op(f39, 13);
+  op(f40, 40);
+  op(f41, 67);
+  op(f42, 22);
+  op(f43, 49);
+  op(f44, 76);
+  op(f45, 7);
+  op(f46, 34);
+  op(f47, 61);
+  op(f48, 16);
+  op(f49, 43);
+  op(f50, 70);
+  op(f51, 25);
+  op(f52, 52);
+  op(f53, 79);
+  op(f54, 2);
+  op(f55, 29);
+  op(f56, 56);
+  op(f57, 11);
+  op(f58, 38);
+  op(f59, 65);
+  op(f60, 20);
+  op(f61, 47);
+  op(f62, 74);
+  op(f63, 5);
+  op(f64, 32);
+  op(f65, 59);
+  op(f66, 14);
+  op(f67, 41);
+  op(f68, 68);
+  op(f69, 23);
+  op(f70, 50);
+  op(f71, 77);
+  op(f72, 8);
+  op(f73, 35);
+  op(f74, 62);
+  op(f75, 17);
+  op(f76, 44);
+  op(f77, 71);
+  op(f78, 26);
+  op(f79, 53);
+  op(f80, 80);
 }
 
 template <class R, class Op>
@@ -5149,6 +7931,314 @@ __device__ __forceinline__ void fused_x_line_90(Cplx<R>* b, i64 pitch, int mx, c
   if (mx >= 3) b[87 * pitch] = f87;
   if (mx >= 2) b[88 * pitch] = f88;
   if (mx >= 1) b[89 * pitch] = f89;
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void fused_x_inv_90(const Cplx<R>* b, i64 pitch, int mx, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  Cplx<R> f0 = mx >= 0 ? b[0] : zero;
+  Cplx<R> f1 = mx >= 1 ? b[1 * pitch] : zero;
+  Cplx<R> f2 = mx >= 2 ? b[2 * pitch] : zero;
+  Cplx<R> f3 = mx >= 3 ? b[3 * pitch] : zero;
+  Cplx<R> f4 = mx >= 4 ? b[4 * pitch] : zero;
+  Cplx<R> f5 = mx >= 5 ? b[5 * pitch] : zero;
+  Cplx<R> f6 = mx >= 6 ? b[6 * pitch] : zero;
+  Cplx<R> f7 = mx >= 7 ? b[7 * pitch] : zero;
+  Cplx<R> f8 = mx >= 8 ? b[8 * pitch] : zero;
+  Cplx<R> f9 = mx >= 9 ? b[9 * pitch] : zero;
+  Cplx<R> f10 = mx >= 10 ? b[10 * pitch] : zero;
+  Cplx<R> f11 = mx >= 11 ? b[11 * pitch] : zero;
+  Cplx<R> f12 = mx >= 12 ? b[12 * pitch] : zero;
+  Cplx<R> f13 = mx >= 13 ? b[13 * pitch] : zero;
+  Cplx<R> f14 = mx >= 14 ? b[14 * pitch] : zero;
+  Cplx<R> f15 = mx >= 15 ? b[15 * pitch] : zero;
+  Cplx<R> f16 = mx >= 16 ? b[16 * pitch] : zero;
+  Cplx<R> f17 = mx >= 17 ? b[17 * pitch] : zero;
+  Cplx<R> f18 = mx >= 18 ? b[18 * pitch] : zero;
+  Cplx<R> f19 = mx >= 19 ? b[19 * pitch] : zero;
+  Cplx<R> f20 = mx >= 20 ? b[20 * pitch] : zero;
+  Cplx<R> f21 = mx >= 21 ? b[21 * pitch] : zero;
+  Cplx<R> f22 = mx >= 22 ? b[22 * pitch] : zero;
+  Cplx<R> f23 = mx >= 23 ? b[23 * pitch] : zero;
+  Cplx<R> f24 = mx >= 24 ? b[24 * pitch] : zero;
+  Cplx<R> f25 = mx >= 25 ? b[25 * pitch] : zero;
+  Cplx<R> f26 = mx >= 26 ? b[26 * pitch] : zero;
+  Cplx<R> f27 = mx >= 27 ? b[27 * pitch] : zero;
+  Cplx<R> f28 = mx >= 28 ? b[28 * pitch] : zero;
+  Cplx<R> f29 = mx >= 29 ? b[29 * pitch] : zero;
+  Cplx<R> f30 = mx >= 30 ? b[30 * pitch] : zero;
+  Cplx<R> f31 = mx >= 31 ? b[31 * pitch] : zero;
+  Cplx<R> f32 = mx >= 32 ? b[32 * pitch] : zero;
+  Cplx<R> f33 = mx >= 33 ? b[33 * pitch] : zero;
+  Cplx<R> f34 = mx >= 34 ? b[34 * pitch] : zero;
+  Cplx<R> f35 = mx >= 35 ? b[35 * pitch] : zero;
+  Cplx<R> f36 = mx >= 36 ? b[36 * pitch] : zero;
+  Cplx<R> f37 = mx >= 37 ? b[37 * pitch] : zero;
+  Cplx<R> f38 = mx >= 38 ? b[38 * pitch] : zero;
+  Cplx<R> f39 = mx >= 39 ? b[39 * pitch] : zero;
+  Cplx<R> f40 = mx >= 40 ? b[40 * pitch] : zero;
+  Cplx<R> f41 = mx >= 41 ? b[41 * pitch] : zero;
+  Cplx<R> f42 = mx >= 42 ? b[42 * pitch] : zero;
+  Cplx<R> f43 = mx >= 43 ? b[43 * pitch] : zero;
+  Cplx<R> f44 = mx >= 44 ? b[44 * pitch] : zero;
+  Cplx<R> f45 = mx >= 45 ? b[45 * pitch] : zero;
+  Cplx<R> f46 = mx >= 44 ? b[46 * pitch] : zero;
+  Cplx<R> f47 = mx >= 43 ? b[47 * pitch] : zero;
+  Cplx<R> f48 = mx >= 42 ? b[48 * pitch] : zero;
+  Cplx<R> f49 = mx >= 41 ? b[49 * pitch] : zero;
+  Cplx<R> f50 = mx >= 40 ? b[50 * pitch] : zero;
+  Cplx<R> f51 = mx >= 39 ? b[51 * pitch] : zero;
+  Cplx<R> f52 = mx >= 38 ? b[52 * pitch] : zero;
+  Cplx<R> f53 = mx >= 37 ? b[53 * pitch] : zero;
+  Cplx<R> f54 = mx >= 36 ? b[54 * pitch] : zero;
+  Cplx<R> f55 = mx >= 35 ? b[55 * pitch] : zero;
+  Cplx<R> f56 = mx >= 34 ? b[56 * pitch] : zero;
+  Cplx<R> f57 = mx >= 33 ? b[57 * pitch] : zero;
+  Cplx<R> f58 = mx >= 32 ? b[58 * pitch] : zero;
+  Cplx<R> f59 = mx >= 31 ? b[59 * pitch] : zero;
+  Cplx<R> f60 = mx >= 30 ? b[60 * pitch] : zero;
+  Cplx<R> f61 = mx >= 29 ? b[61 * pitch] : zero;
+  Cplx<R> f62 = mx >= 28 ? b[62 * pitch] : zero;
+  Cplx<R> f63 = mx >= 27 ? b[63 * pitch] : zero;
+  Cplx<R> f64 = mx >= 26 ? b[64 * pitch] : zero;
+  Cplx<R> f65 = mx >= 25 ? b[65 * pitch] : zero;
+  Cplx<R> f66 = mx >= 24 ? b[66 * pitch] : zero;
+  Cplx<R> f67 = mx >= 23 ? b[67 * pitch] : zero;
+  Cplx<R> f68 = mx >= 22 ? b[68 * pitch] : zero;
+  Cplx<R> f69 = mx >= 21 ? b[69 * pitch] : zero;
+  Cplx<R> f70 = mx >= 20 ? b[70 * pitch] : zero;
+  Cplx<R> f71 = mx >= 19 ? b[71 * pitch] : zero;
+  Cplx<R> f72 = mx >= 18 ? b[72 * pitch] : zero;
+  Cplx<R> f73 = mx >= 17 ? b[73 * pitch] : zero;
+  Cplx<R> f74 = mx >= 16 ? b[74 * pitch] : zero;
+  Cplx<R> f75 = mx >= 15 ? b[75 * pitch] : zero;
+  Cplx<R> f76 = mx >= 14 ? b[76 * pitch] : zero;
+  Cplx<R> f77 = mx >= 13 ? b[77 * pitch] : zero;
+  Cplx<R> f78 = mx >= 12 ? b[78 * pitch] : zero;
+  Cplx<R> f79 = mx >= 11 ? b[79 * pitch] : zero;
+  Cplx<R> f80 = mx >= 10 ? b[80 * pitch] : zero;
+  Cplx<R> f81 = mx >= 9 ? b[81 * pitch] : zero;
+  Cplx<R> f82 = mx >= 8 ? b[82 * pitch] : zero;
+  Cplx<R> f83 = mx >= 7 ? b[83 * pitch] : zero;
+  Cplx<R> f84 = mx >= 6 ? b[84 * pitch] : zero;
+  Cplx<R> f85 = mx >= 5 ? b[85 * pitch] : zero;
+  Cplx<R> f86 = mx >= 4 ? b[86 * pitch] : zero;
+  Cplx<R> f87 = mx >= 3 ? b[87 * pitch] : zero;
+  Cplx<R> f88 = mx >= 2 ? b[88 * pitch] : zero;
+  Cplx<R> f89 = mx >= 1 ? b[89 * pitch] : zero;
+  fx_r2(f0, f45);
+  fx_r2(f1, f46); f46 = fx_mul(f46, R(0.9975640502598242), R(0.069756473744125302));
+  fx_r2(f2, f47); f47 = fx_mul(f47, R(0.99026806874157036), R(0.13917310096006544));
+  fx_r2(f3, f48); f48 = fx_mul(f48, R(0.97814760073380569), R(0.20791169081775931));
+  fx_r2(f4, f49); f49 = fx_mul(f49, R(0.96126169593831889), R(0.27563735581699916));
+  fx_r2(f5, f50); f50 = fx_mul(f50, R(0.93969262078590843), R(0.34202014332566871));
+  fx_r2(f6, f51); f51 = fx_mul(f51, R(0.91354545764260087), R(0.40673664307580015));
+  fx_r2(f7, f52); f52 = fx_mul(f52, R(0.88294759285892699), R(0.46947156278589081));
+  fx_r2(f8, f53); f53 = fx_mul(f53, R(0.84804809615642596), R(0.5299192642332049));
+  fx_r2(f9, f54); f54 = fx_mul(f54, R(0.80901699437494745), R(0.58778525229247314));
+  fx_r2(f10, f55); f55 = fx_mul(f55, R(0.76604444311897801), R(0.64278760968653925));
+  fx_r2(f11, f56); f56 = fx_mul(f56, R(0.71933980033865119), R(0.69465837045899725));
+  fx_r2(f12, f57); f57 = fx_mul(f57, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r2(f13, f58); f58 = fx_mul(f58, R(0.61566147532565829), R(0.78801075360672201));
+  fx_r2(f14, f59); f59 = fx_mul(f59, R(0.55919290347074679), R(0.82903757255504174));
+  fx_r2(f15, f60); f60 = fx_mul(f60, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f16, f61); f61 = fx_mul(f61, R(0.43837114678907746), R(0.89879404629916704));
+  fx_r2(f17, f62); f62 = fx_mul(f62, R(0.37460659341591196), R(0.92718385456678742));
+  fx_r2(f18, f63); f63 = fx_mul(f63, R(0.30901699437494745), R(0.95105651629515353));
+  fx_r2(f19, f64); f64 = fx_mul(f64, R(0.2419218955996679), R(0.97029572627599647));
+  fx_r2(f20, f65); f65 = fx_mul(f65, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r2(f21, f66); f66 = fx_mul(f66, R(0.10452846326765346), R(0.99452189536827329));
+  fx_r2(f22, f67); f67 = fx_mul(f67, R(0.03489949670250108), R(0.99939082701909576));
+  fx_r2(f23, f68); f68 = fx_mul(f68, R(-0.034899496702500733), R(0.99939082701909576));
+  fx_r2(f24, f69); f69 = fx_mul(f69, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r2(f25, f70); f70 = fx_mul(f70, R(-0.1736481776669303), R(0.98480775301220802));
+  fx_r2(f26, f71); f71 = fx_mul(f71, R(-0.24192189559966779), R(0.97029572627599647));
+  fx_r2(f27, f72); f72 = fx_mul(f72, R(-0.30901699437494734), R(0.95105651629515364));
+  fx_r2(f28, f73); f73 = fx_mul(f73, R(-0.37460659341591207), R(0.92718385456678742));
+  fx_r2(f29, f74); f74 = fx_mul(f74, R(-0.43837114678907751), R(0.89879404629916693));
+  fx_r2(f30, f75); f75 = fx_mul(f75, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r2(f31, f76); f76 = fx_mul(f76, R(-0.55919290347074668), R(0.82903757255504174));
+  fx_r2(f32, f77); f77 = fx_mul(f77, R(-0.61566147532565829), R(0.78801075360672201));
+  fx_r2(f33, f78); f78 = fx_mul(f78, R(-0.66913060635885824), R(0.74314482547739424));
+  fx_r2(f34, f79); f79 = fx_mul(f79, R(-0.71933980033865119), R(0.69465837045899714));
+  fx_r2(f35, f80); f80 = fx_mul(f80, R(-0.7660444431189779), R(0.64278760968653947));
+  fx_r2(f36, f81); f81 = fx_mul(f81, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r2(f37, f82); f82 = fx_mul(f82, R(-0.84804809615642596), R(0.5299192642332049));
+  fx_r2(f38, f83); f83 = fx_mul(f83, R(-0.88294759285892677), R(0.46947156278589108));
+  fx_r2(f39, f84); f84 = fx_mul(f84, R(-0.91354545764260076), R(0.40673664307580043));
+  fx_r2(f40, f85); f85 = fx_mul(f85, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r2(f41, f86); f86 = fx_mul(f86, R(-0.96126169593831867), R(0.27563735581699966));
+  fx_r2(f42, f87); f87 = fx_mul(f87, R(-0.97814760073380569), R(0.20791169081775931));
+  fx_r2(f43, f88); f88 = fx_mul(f88, R(-0.99026806874157025), R(0.13917310096006574));
+  fx_r2(f44, f89); f89 = fx_mul(f89, R(-0.9975640502598242), R(0.069756473744125524));
+  fx_r3(f0, f15, f30, R(0.8660254037844386));
+  fx_r3(f1, f16, f31, R(0.8660254037844386)); f16 = fx_mul(f16, R(0.99026806874157036), R(0.13917310096006544)); f31 = fx_mul(f31, R(0.96126169593831889), R(0.27563735581699916));
+  fx_r3(f2, f17, f32, R(0.8660254037844386)); f17 = fx_mul(f17, R(0.96126169593831889), R(0.27563735581699916)); f32 = fx_mul(f32, R(0.84804809615642596), R(0.5299192642332049));
+  fx_r3(f3, f18, f33, R(0.8660254037844386)); f18 = fx_mul(f18, R(0.91354545764260087), R(0.40673664307580015)); f33 = fx_mul(f33, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r3(f4, f19, f34, R(0.8660254037844386)); f19 = fx_mul(f19, R(0.84804809615642596), R(0.5299192642332049)); f34 = fx_mul(f34, R(0.43837114678907746), R(0.89879404629916704));
+  fx_r3(f5, f20, f35, R(0.8660254037844386)); f20 = fx_mul(f20, R(0.76604444311897801), R(0.64278760968653925)); f35 = fx_mul(f35, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f6, f21, f36, R(0.8660254037844386)); f21 = fx_mul(f21, R(0.66913060635885824), R(0.74314482547739413)); f36 = fx_mul(f36, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r3(f7, f22, f37, R(0.8660254037844386)); f22 = fx_mul(f22, R(0.55919290347074679), R(0.82903757255504174)); f37 = fx_mul(f37, R(-0.37460659341591207), R(0.92718385456678742));
+  fx_r3(f8, f23, f38, R(0.8660254037844386)); f23 = fx_mul(f23, R(0.43837114678907746), R(0.89879404629916704)); f38 = fx_mul(f38, R(-0.61566147532565829), R(0.78801075360672201));
+  fx_r3(f9, f24, f39, R(0.8660254037844386)); f24 = fx_mul(f24, R(0.30901699437494745), R(0.95105651629515353)); f39 = fx_mul(f39, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r3(f10, f25, f40, R(0.8660254037844386)); f25 = fx_mul(f25, R(0.17364817766693041), R(0.98480775301220802)); f40 = fx_mul(f40, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f11, f26, f41, R(0.8660254037844386)); f26 = fx_mul(f26, R(0.03489949670250108), R(0.99939082701909576)); f41 = fx_mul(f41, R(-0.9975640502598242), R(0.069756473744125524));
+  fx_r3(f12, f27, f42, R(0.8660254037844386)); f27 = fx_mul(f27, R(-0.10452846326765333), R(0.9945218953682734)); f42 = fx_mul(f42, R(-0.97814760073380569), R(-0.20791169081775907));
+  fx_r3(f13, f28, f43, R(0.8660254037844386)); f28 = fx_mul(f28, R(-0.24192189559966779), R(0.97029572627599647)); f43 = fx_mul(f43, R(-0.88294759285892688), R(-0.46947156278589086));
+  fx_r3(f14, f29, f44, R(0.8660254037844386)); f29 = fx_mul(f29, R(-0.37460659341591207), R(0.92718385456678742)); f44 = fx_mul(f44, R(-0.71933980033865108), R(-0.69465837045899737));
+  fx_r3(f0, f5, f10, R(0.8660254037844386));
+  fx_r3(f1, f6, f11, R(0.8660254037844386)); f6 = fx_mul(f6, R(0.91354545764260087), R(0.40673664307580015)); f11 = fx_mul(f11, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r3(f2, f7, f12, R(0.8660254037844386)); f7 = fx_mul(f7, R(0.66913060635885824), R(0.74314482547739413)); f12 = fx_mul(f12, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r3(f3, f8, f13, R(0.8660254037844386)); f8 = fx_mul(f8, R(0.30901699437494745), R(0.95105651629515353)); f13 = fx_mul(f13, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r3(f4, f9, f14, R(0.8660254037844386)); f9 = fx_mul(f9, R(-0.10452846326765333), R(0.9945218953682734)); f14 = fx_mul(f14, R(-0.97814760073380569), R(-0.20791169081775907));
+  fx_r5(f0, f1, f2, f3, f4, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f5, f6, f7, f8, f9, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f10, f11, f12, f13, f14, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r3(f15, f20, f25, R(0.8660254037844386));
+  fx_r3(f16, f21, f26, R(0.8660254037844386)); f21 = fx_mul(f21, R(0.91354545764260087), R(0.40673664307580015)); f26 = fx_mul(f26, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r3(f17, f22, f27, R(0.8660254037844386)); f22 = fx_mul(f22, R(0.66913060635885824), R(0.74314482547739413)); f27 = fx_mul(f27, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r3(f18, f23, f28, R(0.8660254037844386)); f23 = fx_mul(f23, R(0.30901699437494745), R(0.95105651629515353)); f28 = fx_mul(f28, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r3(f19, f24, f29, R(0.8660254037844386)); f24 = fx_mul(f24, R(-0.10452846326765333), R(0.9945218953682734)); f29 = fx_mul(f29, R(-0.97814760073380569), R(-0.20791169081775907));
+  fx_r5(f15, f16, f17, f18, f19, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f20, f21, f22, f23, f24, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f25, f26, f27, f28, f29, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r3(f30, f35, f40, R(0.8660254037844386));
+  fx_r3(f31, f36, f41, R(0.8660254037844386)); f36 = fx_mul(f36, R(0.91354545764260087), R(0.40673664307580015)); f41 = fx_mul(f41, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r3(f32, f37, f42, R(0.8660254037844386)); f37 = fx_mul(f37, R(0.66913060635885824), R(0.74314482547739413)); f42 = fx_mul(f42, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r3(f33, f38, f43, R(0.8660254037844386)); f38 = fx_mul(f38, R(0.30901699437494745), R(0.95105651629515353)); f43 = fx_mul(f43, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r3(f34, f39, f44, R(0.8660254037844386)); f39 = fx_mul(f39, R(-0.10452846326765333), R(0.9945218953682734)); f44 = fx_mul(f44, R(-0.97814760073380569), R(-0.20791169081775907));
+  fx_r5(f30, f31, f32, f33, f34, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f35, f36, f37, f38, f39, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f40, f41, f42, f43, f44, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r3(f45, f60, f75, R(0.8660254037844386));
+  fx_r3(f46, f61, f76, R(0.8660254037844386)); f61 = fx_mul(f61, R(0.99026806874157036), R(0.13917310096006544)); f76 = fx_mul(f76, R(0.96126169593831889), R(0.27563735581699916));
+  fx_r3(f47, f62, f77, R(0.8660254037844386)); f62 = fx_mul(f62, R(0.96126169593831889), R(0.27563735581699916)); f77 = fx_mul(f77, R(0.84804809615642596), R(0.5299192642332049));
+  fx_r3(f48, f63, f78, R(0.8660254037844386)); f63 = fx_mul(f63, R(0.91354545764260087), R(0.40673664307580015)); f78 = fx_mul(f78, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r3(f49, f64, f79, R(0.8660254037844386)); f64 = fx_mul(f64, R(0.84804809615642596), R(0.5299192642332049)); f79 = fx_mul(f79, R(0.43837114678907746), R(0.89879404629916704));
+  fx_r3(f50, f65, f80, R(0.8660254037844386)); f65 = fx_mul(f65, R(0.76604444311897801), R(0.64278760968653925)); f80 = fx_mul(f80, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f51, f66, f81, R(0.8660254037844386)); f66 = fx_mul(f66, R(0.66913060635885824), R(0.74314482547739413)); f81 = fx_mul(f81, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r3(f52, f67, f82, R(0.8660254037844386)); f67 = fx_mul(f67, R(0.55919290347074679), R(0.82903757255504174)); f82 = fx_mul(f82, R(-0.37460659341591207), R(0.92718385456678742));
+  fx_r3(f53, f68, f83, R(0.8660254037844386)); f68 = fx_mul(f68, R(0.43837114678907746), R(0.89879404629916704)); f83 = fx_mul(f83, R(-0.61566147532565829), R(0.78801075360672201));
+  fx_r3(f54, f69, f84, R(0.8660254037844386)); f69 = fx_mul(f69, R(0.30901699437494745), R(0.95105651629515353)); f84 = fx_mul(f84, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r3(f55, f70, f85, R(0.8660254037844386)); f70 = fx_mul(f70, R(0.17364817766693041), R(0.98480775301220802)); f85 = fx_mul(f85, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f56, f71, f86, R(0.8660254037844386)); f71 = fx_mul(f71, R(0.03489949670250108), R(0.99939082701909576)); f86 = fx_mul(f86, R(-0.9975640502598242), R(0.069756473744125524));
+  fx_r3(f57, f72, f87, R(0.8660254037844386)); f72 = fx_mul(f72, R(-0.10452846326765333), R(0.9945218953682734)); f87 = fx_mul(f87, R(-0.97814760073380569), R(-0.20791169081775907));
+  fx_r3(f58, f73, f88, R(0.8660254037844386)); f73 = fx_mul(f73, R(-0.24192189559966779), R(0.97029572627599647)); f88 = fx_mul(f88, R(-0.88294759285892688), R(-0.46947156278589086));
+  fx_r3(f59, f74, f89, R(0.8660254037844386)); f74 = fx_mul(f74, R(-0.37460659341591207), R(0.92718385456678742)); f89 = fx_mul(f89, R(-0.71933980033865108), R(-0.69465837045899737));
+  fx_r3(f45, f50, f55, R(0.8660254037844386));
+  fx_r3(f46, f51, f56, R(0.8660254037844386)); f51 = fx_mul(f51, R(0.91354545764260087), R(0.40673664307580015)); f56 = fx_mul(f56, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r3(f47, f52, f57, R(0.8660254037844386)); f52 = fx_mul(f52, R(0.66913060635885824), R(0.74314482547739413)); f57 = fx_mul(f57, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r3(f48, f53, f58, R(0.8660254037844386)); f53 = fx_mul(f53, R(0.30901699437494745), R(0.95105651629515353)); f58 = fx_mul(f58, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r3(f49, f54, f59, R(0.8660254037844386)); f54 = fx_mul(f54, R(-0.10452846326765333), R(0.9945218953682734)); f59 = fx_mul(f59, R(-0.97814760073380569), R(-0.20791169081775907));
+  fx_r5(f45, f46, f47, f48, f49, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f50, f51, f52, f53, f54, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f55, f56, f57, f58, f59, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r3(f60, f65, f70, R(0.8660254037844386));
+  fx_r3(f61, f66, f71, R(0.8660254037844386)); f66 = fx_mul(f66, R(0.91354545764260087), R(0.40673664307580015)); f71 = fx_mul(f71, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r3(f62, f67, f72, R(0.8660254037844386)); f67 = fx_mul(f67, R(0.66913060635885824), R(0.74314482547739413)); f72 = fx_mul(f72, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r3(f63, f68, f73, R(0.8660254037844386)); f68 = fx_mul(f68, R(0.30901699437494745), R(0.95105651629515353)); f73 = fx_mul(f73, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r3(f64, f69, f74, R(0.8660254037844386)); f69 = fx_mul(f69, R(-0.10452846326765333), R(0.9945218953682734)); f74 = fx_mul(f74, R(-0.97814760073380569), R(-0.20791169081775907));
+  fx_r5(f60, f61, f62, f63, f64, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f65, f66, f67, f68, f69, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f70, f71, f72, f73, f74, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r3(f75, f80, f85, R(0.8660254037844386));
+  fx_r3(f76, f81, f86, R(0.8660254037844386)); f81 = fx_mul(f81, R(0.91354545764260087), R(0.40673664307580015)); f86 = fx_mul(f86, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r3(f77, f82, f87, R(0.8660254037844386)); f82 = fx_mul(f82, R(0.66913060635885824), R(0.74314482547739413)); f87 = fx_mul(f87, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r3(f78, f83, f88, R(0.8660254037844386)); f83 = fx_mul(f83, R(0.30901699437494745), R(0.95105651629515353)); f88 = fx_mul(f88, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r3(f79, f84, f89, R(0.8660254037844386)); f84 = fx_mul(f84, R(-0.10452846326765333), R(0.9945218953682734)); f89 = fx_mul(f89, R(-0.97814760073380569), R(-0.20791169081775907));
+  fx_r5(f75, f76, f77, f78, f79, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f80, f81, f82, f83, f84, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f85, f86, f87, f88, f89, R(0.95105651629515353), R(0.58778525229247325));
+  op(f0, 0);
+  op(f1, 18);
+  op(f2, 36);
+  op(f3, 54);
+  op(f4, 72);
+  op(f5, 6);
+  op(f6, 24);
+  op(f7, 42);
+  op(f8, 60);
+  op(f9, 78);
+  op(f10, 12);
+  op(f11, 30);
+  op(f12, 48);
+  op(f13, 66);
+  op(f14, 84);
+  op(f15, 2);
+  op(f16, 20);
+  op(f17, 38);
+  op(f18, 56);
+  op(f19, 74);
+  op(f20, 8);
+  op(f21, 26);
+  op(f22, 44);
+  op(f23, 62);
+  op(f24, 80);
+  op(f25, 14);
+  op(f26, 32);
+  op(f27, 50);
+  op(f28, 68);
+  op(f29, 86);
+  op(f30, 4);
+  op(f31, 22);
+  op(f32, 40);
+  op(f33, 58);
+  op(f34, 76);
+  op(f35, 10);
+  op(f36, 28);
+  op(f37, 46);
+  op(f38, 64);
+  op(f39, 82);
+  op(f40, 16);
+  op(f41, 34);
+  op(f42, 52);
+  op(f43, 70);
+  op(f44, 88);
+  op(f45, 1);
+  op(f46, 19);
+  op(f47, 37);
+  op(f48, 55);
+  op(f49, 73);
+  op(f50, 7);
+  op(f51, 25);
+  op(f52, 43);
+  op(f53, 61);
+  op(f54, 79);
+  op(f55, 13);
+  op(f56, 31);
+  op(f57, 49);
+  op(f58, 67);
+  op(f59, 85);
+  op(f60, 3);
+  op(f61, 21);
+  op(f62, 39);
+  op(f63, 57);
+  op(f64, 75);
+  op(f65, 9);
+  op(f66, 27);
+  op(f67, 45);
+  op(f68, 63);
+  op(f69, 81);
+  op(f70, 15);
+  op(f71, 33);
+  op(f72, 51);
+  op(f73, 69);
+  op(f74, 87);
+  op(f75, 5);
+  op(f76, 23);
+  op(f77, 41);
+  op(f78, 59);
+  op(f79, 77);
+  op(f80, 11);
+  op(f81, 29);
+  op(f82, 47);
+  op(f83, 65);
+  op(f84, 83);
+  op(f85, 17);
+  op(f86, 35);
+  op(f87, 53);
+  op(f88, 71);
+  op(f89, 89);
 }
 
 template <class R, class Op>
@@ -5701,6 +8791,331 @@ __device__ __forceinline__ void fused_x_line_96(Cplx<R>* b, i64 pitch, int mx, c
 }
 
 template <class R, class Op>
+__device__ __forceinline__ void fused_x_inv_96(const Cplx<R>* b, i64 pitch, int mx, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  Cplx<R> f0 = mx >= 0 ? b[0] : zero;
+  Cplx<R> f1 = mx >= 1 ? b[1 * pitch] : zero;
+  Cplx<R> f2 = mx >= 2 ? b[2 * pitch] : zero;
+  Cplx<R> f3 = mx >= 3 ? b[3 * pitch] : zero;
+  Cplx<R> f4 = mx >= 4 ? b[4 * pitch] : zero;
+  Cplx<R> f5 = mx >= 5 ? b[5 * pitch] : zero;
+  Cplx<R> f6 = mx >= 6 ? b[6 * pitch] : zero;
+  Cplx<R> f7 = mx >= 7 ? b[7 * pitch] : zero;
+  Cplx<R> f8 = mx >= 8 ? b[8 * pitch] : zero;
+  Cplx<R> f9 = mx >= 9 ? b[9 * pitch] : zero;
+  Cplx<R> f10 = mx >= 10 ? b[10 * pitch] : zero;
+  Cplx<R> f11 = mx >= 11 ? b[11 * pitch] : zero;
+  Cplx<R> f12 = mx >= 12 ? b[12 * pitch] : zero;
+  Cplx<R> f13 = mx >= 13 ? b[13 * pitch] : zero;
+  Cplx<R> f14 = mx >= 14 ? b[14 * pitch] : zero;
+  Cplx<R> f15 = mx >= 15 ? b[15 * pitch] : zero;
+  Cplx<R> f16 = mx >= 16 ? b[16 * pitch] : zero;
+  Cplx<R> f17 = mx >= 17 ? b[17 * pitch] : zero;
+  Cplx<R> f18 = mx >= 18 ? b[18 * pitch] : zero;
+  Cplx<R> f19 = mx >= 19 ? b[19 * pitch] : zero;
+  Cplx<R> f20 = mx >= 20 ? b[20 * pitch] : zero;
+  Cplx<R> f21 = mx >= 21 ? b[21 * pitch] : zero;
+  Cplx<R> f22 = mx >= 22 ? b[22 * pitch] : zero;
+  Cplx<R> f23 = mx >= 23 ? b[23 * pitch] : zero;
+  Cplx<R> f24 = mx >= 24 ? b[24 * pitch] : zero;
+  Cplx<R> f25 = mx >= 25 ? b[25 * pitch] : zero;
+  Cplx<R> f26 = mx >= 26 ? b[26 * pitch] : zero;
+  Cplx<R> f27 = mx >= 27 ? b[27 * pitch] : zero;
+  Cplx<R> f28 = mx >= 28 ? b[28 * pitch] : zero;
+  Cplx<R> f29 = mx >= 29 ? b[29 * pitch] : zero;
+  Cplx<R> f30 = mx >= 30 ? b[30 * pitch] : zero;
+  Cplx<R> f31 = mx >= 31 ? b[31 * pitch] : zero;
+  Cplx<R> f32 = mx >= 32 ? b[32 * pitch] : zero;
+  Cplx<R> f33 = mx >= 33 ? b[33 * pitch] : zero;
+  Cplx<R> f34 = mx >= 34 ? b[34 * pitch] : zero;
+  Cplx<R> f35 = mx >= 35 ? b[35 * pitch] : zero;
+  Cplx<R> f36 = mx >= 36 ? b[36 * pitch] : zero;
+  Cplx<R> f37 = mx >= 37 ? b[37 * pitch] : zero;
+  Cplx<R> f38 = mx >= 38 ? b[38 * pitch] : zero;
+  Cplx<R> f39 = mx >= 39 ? b[39 * pitch] : zero;
+  Cplx<R> f40 = mx >= 40 ? b[40 * pitch] : zero;
+  Cplx<R> f41 = mx >= 41 ? b[41 * pitch] : zero;
+  Cplx<R> f42 = mx >= 42 ? b[42 * pitch] : zero;
+  Cplx<R> f43 = mx >= 43 ? b[43 * pitch] : zero;
+  Cplx<R> f44 = mx >= 44 ? b[44 * pitch] : zero;
+  Cplx<R> f45 = mx >= 45 ? b[45 * pitch] : zero;
+  Cplx<R> f46 = mx >= 46 ? b[46 * pitch] : zero;
+  Cplx<R> f47 = mx >= 47 ? b[47 * pitch] : zero;
+  Cplx<R> f48 = mx >= 48 ? b[48 * pitch] : zero;
+  Cplx<R> f49 = mx >= 47 ? b[49 * pitch] : zero;
+  Cplx<R> f50 = mx >= 46 ? b[50 * pitch] : zero;
+  Cplx<R> f51 = mx >= 45 ? b[51 * pitch] : zero;
+  Cplx<R> f52 = mx >= 44 ? b[52 * pitch] : zero;
+  Cplx<R> f53 = mx >= 43 ? b[53 * pitch] : zero;
+  Cplx<R> f54 = mx >= 42 ? b[54 * pitch] : zero;
+  Cplx<R> f55 = mx >= 41 ? b[55 * pitch] : zero;
+  Cplx<R> f56 = mx >= 40 ? b[56 * pitch] : zero;
+  Cplx<R> f57 = mx >= 39 ? b[57 * pitch] : zero;
+  Cplx<R> f58 = mx >= 38 ? b[58 * pitch] : zero;
+  Cplx<R> f59 = mx >= 37 ? b[59 * pitch] : zero;
+  Cplx<R> f60 = mx >= 36 ? b[60 * pitch] : zero;
+  Cplx<R> f61 = mx >= 35 ? b[61 * pitch] : zero;
+  Cplx<R> f62 = mx >= 34 ? b[62 * pitch] : zero;
+  Cplx<R> f63 = mx >= 33 ? b[63 * pitch] : zero;
+  Cplx<R> f64 = mx >= 32 ? b[64 * pitch] : zero;
+  Cplx<R> f65 = mx >= 31 ? b[65 * pitch] : zero;
+  Cplx<R> f66 = mx >= 30 ? b[66 * pitch] : zero;
+  Cplx<R> f67 = mx >= 29 ? b[67 * pitch] : zero;
+  Cplx<R> f68 = mx >= 28 ? b[68 * pitch] : zero;
+  Cplx<R> f69 = mx >= 27 ? b[69 * pitch] : zero;
+  Cplx<R> f70 = mx >= 26 ? b[70 * pitch] : zero;
+  Cplx<R> f71 = mx >= 25 ? b[71 * pitch] : zero;
+  Cplx<R> f72 = mx >= 24 ? b[72 * pitch] : zero;
+  Cplx<R> f73 = mx >= 23 ? b[73 * pitch] : zero;
+  Cplx<R> f74 = mx >= 22 ? b[74 * pitch] : zero;
+  Cplx<R> f75 = mx >= 21 ? b[75 * pitch] : zero;
+  Cplx<R> f76 = mx >= 20 ? b[76 * pitch] : zero;
+  Cplx<R> f77 = mx >= 19 ? b[77 * pitch] : zero;
+  Cplx<R> f78 = mx >= 18 ? b[78 * pitch] : zero;
+  Cplx<R> f79 = mx >= 17 ? b[79 * pitch] : zero;
+  Cplx<R> f80 = mx >= 16 ? b[80 * pitch] : zero;
+  Cplx<R> f81 = mx >= 15 ? b[81 * pitch] : zero;
+  Cplx<R> f82 = mx >= 14 ? b[82 * pitch] : zero;
+  Cplx<R> f83 = mx >= 13 ? b[83 * pitch] : zero;
+  Cplx<R> f84 = mx >= 12 ? b[84 * pitch] : zero;
+  Cplx<R> f85 = mx >= 11 ? b[85 * pitch] : zero;
+  Cplx<R> f86 = mx >= 10 ? b[86 * pitch] : zero;
+  Cplx<R> f87 = mx >= 9 ? b[87 * pitch] : zero;
+  Cplx<R> f88 = mx >= 8 ? b[88 * pitch] : zero;
+  Cplx<R> f89 = mx >= 7 ? b[89 * pitch] : zero;
+  Cplx<R> f90 = mx >= 6 ? b[90 * pitch] : zero;
+  Cplx<R> f91 = mx >= 5 ? b[91 * pitch] : zero;
+  Cplx<R> f92 = mx >= 4 ? b[92 * pitch] : zero;
+  Cplx<R> f93 = mx >= 3 ? b[93 * pitch] : zero;
+  Cplx<R> f94 = mx >= 2 ? b[94 * pitch] : zero;
+  Cplx<R> f95 = mx >= 1 ? b[95 * pitch] : zero;
+  fx_r4p(f0, f24, f48, f72);
+  fx_r4p(f1, f25, f49, f73); f25 = fx_mul(f25, R(0.99785892323860348), R(0.065403129230143062)); f49 = fx_mul(f49, R(0.99144486137381038), R(0.13052619222005157)); f73 = fx_mul(f73, R(0.98078528040323043), R(0.19509032201612825));
+  fx_r4p(f2, f26, f50, f74); f26 = fx_mul(f26, R(0.99144486137381038), R(0.13052619222005157)); f50 = fx_mul(f50, R(0.96592582628906831), R(0.25881904510252074)); f74 = fx_mul(f74, R(0.92387953251128674), R(0.38268343236508978));
+  fx_r4p(f3, f27, f51, f75); f27 = fx_mul(f27, R(0.98078528040323043), R(0.19509032201612825)); f51 = fx_mul(f51, R(0.92387953251128674), R(0.38268343236508978)); f75 = fx_mul(f75, R(0.83146961230254524), R(0.55557023301960218));
+  fx_r4p(f4, f28, f52, f76); f28 = fx_mul(f28, R(0.96592582628906831), R(0.25881904510252074)); f52 = fx_mul(f52, R(0.86602540378443871), R(0.49999999999999994)); f76 = fx_mul(f76, R(0.70710678118654757), R(0.70710678118654746));
+  fx_r4p(f5, f29, f53, f77); f29 = fx_mul(f29, R(0.94693012949510569), R(0.32143946530316159)); f53 = fx_mul(f53, R(0.79335334029123517), R(0.60876142900872066)); f77 = fx_mul(f77, R(0.5555702330196024), R(0.83146961230254512));
+  fx_r4p(f6, f30, f54, f78); f30 = fx_mul(f30, R(0.92387953251128674), R(0.38268343236508978)); f54 = fx_mul(f54, R(0.70710678118654757), R(0.70710678118654746)); f78 = fx_mul(f78, R(0.38268343236508984), R(0.92387953251128674));
+  fx_r4p(f7, f31, f55, f79); f31 = fx_mul(f31, R(0.89687274153268837), R(0.44228869021900125)); f55 = fx_mul(f55, R(0.60876142900872066), R(0.79335334029123517)); f79 = fx_mul(f79, R(0.19509032201612833), R(0.98078528040323043));
+  fx_r4p(f8, f32, f56, f80); f32 = fx_mul(f32, R(0.86602540378443871), R(0.49999999999999994)); f56 = fx_mul(f56, R(0.50000000000000011), R(0.8660254037844386)); f80 = fx_rot(f80);
+  fx_r4p(f9, f33, f57, f81); f33 = fx_mul(f33, R(0.83146961230254524), R(0.55557023301960218)); f57 = fx_mul(f57, R(0.38268343236508984), R(0.92387953251128674)); f81 = fx_mul(f81, R(-0.19509032201612819), R(0.98078528040323043));
+  fx_r4p(f10, f34, f58, f82); f34 = fx_mul(f34, R(0.79335334029123517), R(0.60876142900872066)); f58 = fx_mul(f58, R(0.25881904510252074), R(0.96592582628906831)); f82 = fx_mul(f82, R(-0.3826834323650895), R(0.92387953251128685));
+  fx_r4p(f11, f35, f59, f83); f35 = fx_mul(f35, R(0.75183980747897738), R(0.65934581510006884)); f59 = fx_mul(f59, R(0.13052619222005171), R(0.99144486137381038)); f83 = fx_mul(f83, R(-0.55557023301960196), R(0.83146961230254546));
+  fx_r4p(f12, f36, f60, f84); f36 = fx_mul(f36, R(0.70710678118654757), R(0.70710678118654746)); f60 = fx_rot(f60); f84 = fx_mul(f84, R(-0.70710678118654746), R(0.70710678118654757));
+  fx_r4p(f13, f37, f61, f85); f37 = fx_mul(f37, R(0.65934581510006884), R(0.75183980747897738)); f61 = fx_mul(f61, R(-0.1305261922200516), R(0.99144486137381038)); f85 = fx_mul(f85, R(-0.83146961230254535), R(0.55557023301960218));
+  fx_r4p(f14, f38, f62, f86); f38 = fx_mul(f38, R(0.60876142900872066), R(0.79335334029123517)); f62 = fx_mul(f62, R(-0.25881904510252063), R(0.96592582628906831)); f86 = fx_mul(f86, R(-0.92387953251128674), R(0.38268343236508989));
+  fx_r4p(f15, f39, f63, f87); f39 = fx_mul(f39, R(0.5555702330196024), R(0.83146961230254512)); f63 = fx_mul(f63, R(-0.3826834323650895), R(0.92387953251128685)); f87 = fx_mul(f87, R(-0.98078528040323032), R(0.19509032201612903));
+  fx_r4p(f16, f40, f64, f88); f40 = fx_mul(f40, R(0.50000000000000011), R(0.8660254037844386)); f64 = fx_mul(f64, R(-0.49999999999999978), R(0.86602540378443871)); f88 = fx_neg(f88);
+  fx_r4p(f17, f41, f65, f89); f41 = fx_mul(f41, R(0.44228869021900125), R(0.89687274153268837)); f65 = fx_mul(f65, R(-0.60876142900872066), R(0.79335334029123517)); f89 = fx_mul(f89, R(-0.98078528040323032), R(-0.1950903220161288));
+  fx_r4p(f18, f42, f66, f90); f42 = fx_mul(f42, R(0.38268343236508984), R(0.92387953251128674)); f66 = fx_mul(f66, R(-0.70710678118654746), R(0.70710678118654757)); f90 = fx_mul(f90, R(-0.92387953251128685), R(-0.38268343236508967));
+  fx_r4p(f19, f43, f67, f91); f43 = fx_mul(f43, R(0.3214394653031617), R(0.94693012949510558)); f67 = fx_mul(f67, R(-0.79335334029123505), R(0.60876142900872088)); f91 = fx_mul(f91, R(-0.83146961230254546), R(-0.55557023301960196));
+  fx_r4p(f20, f44, f68, f92); f44 = fx_mul(f44, R(0.25881904510252074), R(0.96592582628906831)); f68 = fx_mul(f68, R(-0.86602540378443871), R(0.49999999999999994)); f92 = fx_mul(f92, R(-0.70710678118654791), R(-0.70710678118654713));
+  fx_r4p(f21, f45, f69, f93); f45 = fx_mul(f45, R(0.19509032201612833), R(0.98078528040323043)); f69 = fx_mul(f69, R(-0.92387953251128674), R(0.38268343236508989)); f93 = fx_mul(f93, R(-0.55557023301960218), R(-0.83146961230254524));
+  fx_r4p(f22, f46, f70, f94); f46 = fx_mul(f46, R(0.13052619222005171), R(0.99144486137381038)); f70 = fx_mul(f70, R(-0.9659258262890682), R(0.25881904510252102)); f94 = fx_mul(f94, R(-0.38268343236509034), R(-0.92387953251128652));
+  fx_r4p(f23, f47, f71, f95); f47 = fx_mul(f47, R(0.06540312923014327), R(0.99785892323860348)); f71 = fx_mul(f71, R(-0.99144486137381038), R(0.13052619222005199)); f95 = fx_mul(f95, R(-0.19509032201612866), R(-0.98078528040323032));
+  fx_r4p(f0, f6, f12, f18);
+  fx_r4p(f1, f7, f13, f19); f7 = fx_mul(f7, R(0.96592582628906831), R(0.25881904510252074)); f13 = fx_mul(f13, R(0.86602540378443871), R(0.49999999999999994)); f19 = fx_mul(f19, R(0.70710678118654757), R(0.70710678118654746));
+  fx_r4p(f2, f8, f14, f20); f8 = fx_mul(f8, R(0.86602540378443871), R(0.49999999999999994)); f14 = fx_mul(f14, R(0.50000000000000011), R(0.8660254037844386)); f20 = fx_rot(f20);
+  fx_r4p(f3, f9, f15, f21); f9 = fx_mul(f9, R(0.70710678118654757), R(0.70710678118654746)); f15 = fx_rot(f15); f21 = fx_mul(f21, R(-0.70710678118654746), R(0.70710678118654757));
+  fx_r4p(f4, f10, f16, f22); f10 = fx_mul(f10, R(0.50000000000000011), R(0.8660254037844386)); f16 = fx_mul(f16, R(-0.49999999999999978), R(0.86602540378443871)); f22 = fx_neg(f22);
+  fx_r4p(f5, f11, f17, f23); f11 = fx_mul(f11, R(0.25881904510252074), R(0.96592582628906831)); f17 = fx_mul(f17, R(-0.86602540378443871), R(0.49999999999999994)); f23 = fx_mul(f23, R(-0.70710678118654791), R(-0.70710678118654713));
+  fx_r2(f0, f3);
+  fx_r2(f1, f4); f4 = fx_mul(f4, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f2, f5); f5 = fx_mul(f5, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r3(f0, f1, f2, R(0.8660254037844386));
+  fx_r3(f3, f4, f5, R(0.8660254037844386));
+  fx_r2(f6, f9);
+  fx_r2(f7, f10); f10 = fx_mul(f10, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f8, f11); f11 = fx_mul(f11, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r3(f6, f7, f8, R(0.8660254037844386));
+  fx_r3(f9, f10, f11, R(0.8660254037844386));
+  fx_r2(f12, f15);
+  fx_r2(f13, f16); f16 = fx_mul(f16, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f14, f17); f17 = fx_mul(f17, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r3(f12, f13, f14, R(0.8660254037844386));
+  fx_r3(f15, f16, f17, R(0.8660254037844386));
+  fx_r2(f18, f21);
+  fx_r2(f19, f22); f22 = fx_mul(f22, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f20, f23); f23 = fx_mul(f23, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r3(f18, f19, f20, R(0.8660254037844386));
+  fx_r3(f21, f22, f23, R(0.8660254037844386));
+  fx_r4p(f24, f30, f36, f42);
+  fx_r4p(f25, f31, f37, f43); f31 = fx_mul(f31, R(0.96592582628906831), R(0.25881904510252074)); f37 = fx_mul(f37, R(0.86602540378443871), R(0.49999999999999994)); f43 = fx_mul(f43, R(0.70710678118654757), R(0.70710678118654746));
+  fx_r4p(f26, f32, f38, f44); f32 = fx_mul(f32, R(0.86602540378443871), R(0.49999999999999994)); f38 = fx_mul(f38, R(0.50000000000000011), R(0.8660254037844386)); f44 = fx_rot(f44);
+  fx_r4p(f27, f33, f39, f45); f33 = fx_mul(f33, R(0.70710678118654757), R(0.70710678118654746)); f39 = fx_rot(f39); f45 = fx_mul(f45, R(-0.70710678118654746), R(0.70710678118654757));
+  fx_r4p(f28, f34, f40, f46); f34 = fx_mul(f34, R(0.50000000000000011), R(0.8660254037844386)); f40 = fx_mul(f40, R(-0.49999999999999978), R(0.86602540378443871)); f46 = fx_neg(f46);
+  fx_r4p(f29, f35, f41, f47); f35 = fx_mul(f35, R(0.25881904510252074), R(0.96592582628906831)); f41 = fx_mul(f41, R(-0.86602540378443871), R(0.49999999999999994)); f47 = fx_mul(f47, R(-0.70710678118654791), R(-0.70710678118654713));
+  fx_r2(f24, f27);
+  fx_r2(f25, f28); f28 = fx_mul(f28, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f26, f29); f29 = fx_mul(f29, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r3(f24, f25, f26, R(0.8660254037844386));
+  fx_r3(f27, f28, f29, R(0.8660254037844386));
+  fx_r2(f30, f33);
+  fx_r2(f31, f34); f34 = fx_mul(f34, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f32, f35); f35 = fx_mul(f35, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r3(f30, f31, f32, R(0.8660254037844386));
+  fx_r3(f33, f34, f35, R(0.8660254037844386));
+  fx_r2(f36, f39);
+  fx_r2(f37, f40); f40 = fx_mul(f40, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f38, f41); f41 = fx_mul(f41, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r3(f36, f37, f38, R(0.8660254037844386));
+  fx_r3(f39, f40, f41, R(0.8660254037844386));
+  fx_r2(f42, f45);
+  fx_r2(f43, f46); f46 = fx_mul(f46, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f44, f47); f47 = fx_mul(f47, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r3(f42, f43, f44, R(0.8660254037844386));
+  fx_r3(f45, f46, f47, R(0.8660254037844386));
+  fx_r4p(f48, f54, f60, f66);
+  fx_r4p(f49, f55, f61, f67); f55 = fx_mul(f55, R(0.96592582628906831), R(0.25881904510252074)); f61 = fx_mul(f61, R(0.86602540378443871), R(0.49999999999999994)); f67 = fx_mul(f67, R(0.70710678118654757), R(0.70710678118654746));
+  fx_r4p(f50, f56, f62, f68); f56 = fx_mul(f56, R(0.86602540378443871), R(0.49999999999999994)); f62 = fx_mul(f62, R(0.50000000000000011), R(0.8660254037844386)); f68 = fx_rot(f68);
+  fx_r4p(f51, f57, f63, f69); f57 = fx_mul(f57, R(0.70710678118654757), R(0.70710678118654746)); f63 = fx_rot(f63); f69 = fx_mul(f69, R(-0.70710678118654746), R(0.70710678118654757));
+  fx_r4p(f52, f58, f64, f70); f58 = fx_mul(f58, R(0.50000000000000011), R(0.8660254037844386)); f64 = fx_mul(f64, R(-0.49999999999999978), R(0.86602540378443871)); f70 = fx_neg(f70);
+  fx_r4p(f53, f59, f65, f71); f59 = fx_mul(f59, R(0.25881904510252074), R(0.96592582628906831)); f65 = fx_mul(f65, R(-0.86602540378443871), R(0.49999999999999994)); f71 = fx_mul(f71, R(-0.70710678118654791), R(-0.70710678118654713));
+  fx_r2(f48, f51);
+  fx_r2(f49, f52); f52 = fx_mul(f52, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f50, f53); f53 = fx_mul(f53, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r3(f48, f49, f50, R(0.8660254037844386));
+  fx_r3(f51, f52, f53, R(0.8660254037844386));
+  fx_r2(f54, f57);
+  fx_r2(f55, f58); f58 = fx_mul(f58, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f56, f59); f59 = fx_mul(f59, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r3(f54, f55, f56, R(0.8660254037844386));
+  fx_r3(f57, f58, f59, R(0.8660254037844386));
+  fx_r2(f60, f63);
+  fx_r2(f61, f64); f64 = fx_mul(f64, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f62, f65); f65 = fx_mul(f65, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r3(f60, f61, f62, R(0.8660254037844386));
+  fx_r3(f63, f64, f65, R(0.8660254037844386));
+  fx_r2(f66, f69);
+  fx_r2(f67, f70); f70 = fx_mul(f70, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f68, f71); f71 = fx_mul(f71, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r3(f66, f67, f68, R(0.8660254037844386));
+  fx_r3(f69, f70, f71, R(0.8660254037844386));
+  fx_r4p(f72, f78, f84, f90);
+  fx_r4p(f73, f79, f85, f91); f79 = fx_mul(f79, R(0.96592582628906831), R(0.25881904510252074)); f85 = fx_mul(f85, R(0.86602540378443871), R(0.49999999999999994)); f91 = fx_mul(f91, R(0.70710678118654757), R(0.70710678118654746));
+  fx_r4p(f74, f80, f86, f92); f80 = fx_mul(f80, R(0.86602540378443871), R(0.49999999999999994)); f86 = fx_mul(f86, R(0.50000000000000011), R(0.8660254037844386)); f92 = fx_rot(f92);
+  fx_r4p(f75, f81, f87, f93); f81 = fx_mul(f81, R(0.70710678118654757), R(0.70710678118654746)); f87 = fx_rot(f87); f93 = fx_mul(f93, R(-0.70710678118654746), R(0.70710678118654757));
+  fx_r4p(f76, f82, f88, f94); f82 = fx_mul(f82, R(0.50000000000000011), R(0.8660254037844386)); f88 = fx_mul(f88, R(-0.49999999999999978), R(0.86602540378443871)); f94 = fx_neg(f94);
+  fx_r4p(f77, f83, f89, f95); f83 = fx_mul(f83, R(0.25881904510252074), R(0.96592582628906831)); f89 = fx_mul(f89, R(-0.86602540378443871), R(0.49999999999999994)); f95 = fx_mul(f95, R(-0.70710678118654791), R(-0.70710678118654713));
+  fx_r2(f72, f75);
+  fx_r2(f73, f76); f76 = fx_mul(f76, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f74, f77); f77 = fx_mul(f77, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r3(f72, f73, f74, R(0.8660254037844386));
+  fx_r3(f75, f76, f77, R(0.8660254037844386));
+  fx_r2(f78, f81);
+  fx_r2(f79, f82); f82 = fx_mul(f82, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f80, f83); f83 = fx_mul(f83, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r3(f78, f79, f80, R(0.8660254037844386));
+  fx_r3(f81, f82, f83, R(0.8660254037844386));
+  fx_r2(f84, f87);
+  fx_r2(f85, f88); f88 = fx_mul(f88, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f86, f89); f89 = fx_mul(f89, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r3(f84, f85, f86, R(0.8660254037844386));
+  fx_r3(f87, f88, f89, R(0.8660254037844386));
+  fx_r2(f90, f93);
+  fx_r2(f91, f94); f94 = fx_mul(f94, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f92, f95); f95 = fx_mul(f95, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r3(f90, f91, f92, R(0.8660254037844386));
+  fx_r3(f93, f94, f95, R(0.8660254037844386));
+  op(f0, 0);
+  op(f1, 32);
+  op(f2, 64);
+  op(f3, 16);
+  op(f4, 48);
+  op(f5, 80);
+  op(f6, 4);
+  op(f7, 36);
+  op(f8, 68);
+  op(f9, 20);
+  op(f10, 52);
+  op(f11, 84);
+  op(f12, 8);
+  op(f13, 40);
+  op(f14, 72);
+  op(f15, 24);
+  op(f16, 56);
+  op(f17, 88);
+  op(f18, 12);
+  op(f19, 44);
+  op(f20, 76);
+  op(f21, 28);
+  op(f22, 60);
+  op(f23, 92);
+  op(f24, 1);
+  op(f25, 33);
+  op(f26, 65);
+  op(f27, 17);
+  op(f28, 49);
+  op(f29, 81);
+  op(f30, 5);
+  op(f31, 37);
+  op(f32, 69);
+  op(f33, 21);
+  op(f34, 53);
+  op(f35, 85);
+  op(f36, 9);
+  op(f37, 41);
+  op(f38, 73);
+  op(f39, 25);
+  op(f40, 57);
+  op(f41, 89);
+  op(f42, 13);
+  op(f43, 45);
+  op(f44, 77);
+  op(f45, 29);
+  op(f46, 61);
+  op(f47, 93);
+  op(f48, 2);
+  op(f49, 34);
+  op(f50, 66);
+  op(f51, 18);
+  op(f52, 50);
+  op(f53, 82);
+  op(f54, 6);
+  op(f55, 38);
+  op(f56, 70);
+  op(f57, 22);
+  op(f58, 54);
+  op(f59, 86);
+  op(f60, 10);
+  op(f61, 42);
+  op(f62, 74);
+  op(f63, 26);
+  op(f64, 58);
+  op(f65, 90);
+  op(f66, 14);
+  op(f67, 46);
+  op(f68, 78);
+  op(f69, 30);
+  op(f70, 62);
+  op(f71, 94);
+  op(f72, 3);
+  op(f73, 35);
+  op(f74, 67);
+  op(f75, 19);
+  op(f76, 51);
+  op(f77, 83);
+  op(f78, 7);
+  op(f79, 39);
+  op(f80, 71);
+  op(f81, 23);
+  op(f82, 55);
+  op(f83, 87);
+  op(f84, 11);
+  op(f85, 43);
+  op(f86, 75);
+  op(f87, 27);
+  op(f88, 59);
+  op(f89, 91);
+  op(f90, 15);
+  op(f91, 47);
+  op(f92, 79);
+  op(f93, 31);
+  op(f94, 63);
+  op(f95, 95);
+}
+
+template <class R, class Op>
 __device__ __forceinline__ void fused_x_line_100(Cplx<R>* b, i64 pitch, int mx, const Op& op) {
   const Cplx<R> zero{0, 0};
   Cplx<R> f0 = mx >= 0 ? b[0] : zero;
@@ -6133,6 +9548,276 @@ __device__ __forceinline__ void fused_x_line_100(Cplx<R>* b, i64 pitch, int mx, 
   if (mx >= 3) b[97 * pitch] = f97;
   if (mx >= 2) b[98 * pitch] = f98;
   if (mx >= 1) b[99 * pitch] = f99;
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void fused_x_inv_100(const Cplx<R>* b, i64 pitch, int mx, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  Cplx<R> f0 = mx >= 0 ? b[0] : zero;
+  Cplx<R> f1 = mx >= 1 ? b[1 * pitch] : zero;
+  Cplx<R> f2 = mx >= 2 ? b[2 * pitch] : zero;
+  Cplx<R> f3 = mx >= 3 ? b[3 * pitch] : zero;
+  Cplx<R> f4 = mx >= 4 ? b[4 * pitch] : zero;
+  Cplx<R> f5 = mx >= 5 ? b[5 * pitch] : zero;
+  Cplx<R> f6 = mx >= 6 ? b[6 * pitch] : zero;
+  Cplx<R> f7 = mx >= 7 ? b[7 * pitch] : zero;
+  Cplx<R> f8 = mx >= 8 ? b[8 * pitch] : zero;
+  Cplx<R> f9 = mx >= 9 ? b[9 * pitch] : zero;
+  Cplx<R> f10 = mx >= 10 ? b[10 * pitch] : zero;
+  Cplx<R> f11 = mx >= 11 ? b[11 * pitch] : zero;
+  Cplx<R> f12 = mx >= 12 ? b[12 * pitch] : zero;
+  Cplx<R> f13 = mx >= 13 ? b[13 * pitch] : zero;
+  Cplx<R> f14 = mx >= 14 ? b[14 * pitch] : zero;
+  Cplx<R> f15 = mx >= 15 ? b[15 * pitch] : zero;
+  Cplx<R> f16 = mx >= 16 ? b[16 * pitch] : zero;
+  Cplx<R> f17 = mx >= 17 ? b[17 * pitch] : zero;
+  Cplx<R> f18 = mx >= 18 ? b[18 * pitch] : zero;
+  Cplx<R> f19 = mx >= 19 ? b[19 * pitch] : zero;
+  Cplx<R> f20 = mx >= 20 ? b[20 * pitch] : zero;
+  Cplx<R> f21 = mx >= 21 ? b[21 * pitch] : zero;
+  Cplx<R> f22 = mx >= 22 ? b[22 * pitch] : zero;
+  Cplx<R> f23 = mx >= 23 ? b[23 * pitch] : zero;
+  Cplx<R> f24 = mx >= 24 ? b[24 * pitch] : zero;
+  Cplx<R> f25 = mx >= 25 ? b[25 * pitch] : zero;
+  Cplx<R> f26 = mx >= 26 ? b[26 * pitch] : zero;
+  Cplx<R> f27 = mx >= 27 ? b[27 * pitch] : zero;
+  Cplx<R> f28 = mx >= 28 ? b[28 * pitch] : zero;
+  Cplx<R> f29 = mx >= 29 ? b[29 * pitch] : zero;
+  Cplx<R> f30 = mx >= 30 ? b[30 * pitch] : zero;
+  Cplx<R> f31 = mx >= 31 ? b[31 * pitch] : zero;
+  Cplx<R> f32 = mx >= 32 ? b[32 * pitch] : zero;
+  Cplx<R> f33 = mx >= 33 ? b[33 * pitch] : zero;
+  Cplx<R> f34 = mx >= 34 ? b[34 * pitch] : zero;
+  Cplx<R> f35 = mx >= 35 ? b[35 * pitch] : zero;
+  Cplx<R> f36 = mx >= 36 ? b[36 * pitch] : zero;
+  Cplx<R> f37 = mx >= 37 ? b[37 * pitch] : zero;
+  Cplx<R> f38 = mx >= 38 ? b[38 * pitch] : zero;
+  Cplx<R> f39 = mx >= 39 ? b[39 * pitch] : zero;
+  Cplx<R> f40 = mx >= 40 ? b[40 * pitch] : zero;
+  Cplx<R> f41 = mx >= 41 ? b[41 * pitch] : zero;
+  Cplx<R> f42 = mx >= 42 ? b[42 * pitch] : zero;
+  Cplx<R> f43 = mx >= 43 ? b[43 * pitch] : zero;
+  Cplx<R> f44 = mx >= 44 ? b[44 * pitch] : zero;
+  Cplx<R> f45 = mx >= 45 ? b[45 * pitch] : zero;
+  Cplx<R> f46 = mx >= 46 ? b[46 * pitch] : zero;
+  Cplx<R> f47 = mx >= 47 ? b[47 * pitch] : zero;
+  Cplx<R> f48 = mx >= 48 ? b[48 * pitch] : zero;
+  Cplx<R> f49 = mx >= 49 ? b[49 * pitch] : zero;
+  Cplx<R> f50 = mx >= 50 ? b[50 * pitch] : zero;
+  Cplx<R> f51 = mx >= 49 ? b[51 * pitch] : zero;
+  Cplx<R> f52 = mx >= 48 ? b[52 * pitch] : zero;
+  Cplx<R> f53 = mx >= 47 ? b[53 * pitch] : zero;
+  Cplx<R> f54 = mx >= 46 ? b[54 * pitch] : zero;
+  Cplx<R> f55 = mx >= 45 ? b[55 * pitch] : zero;
+  Cplx<R> f56 = mx >= 44 ? b[56 * pitch] : zero;
+  Cplx<R> f57 = mx >= 43 ? b[57 * pitch] : zero;
+  Cplx<R> f58 = mx >= 42 ? b[58 * pitch] : zero;
+  Cplx<R> f59 = mx >= 41 ? b[59 * pitch] : zero;
+  Cplx<R> f60 = mx >= 40 ? b[60 * pitch] : zero;
+  Cplx<R> f61 = mx >= 39 ? b[61 * pitch] : zero;
+  Cplx<R> f62 = mx >= 38 ? b[62 * pitch] : zero;
+  Cplx<R> f63 = mx >= 37 ? b[63 * pitch] : zero;
+  Cplx<R> f64 = mx >= 36 ? b[64 * pitch] : zero;
+  Cplx<R> f65 = mx >= 35 ? b[65 * pitch] : zero;
+  Cplx<R> f66 = mx >= 34 ? b[66 * pitch] : zero;
+  Cplx<R> f67 = mx >= 33 ? b[67 * pitch] : zero;
+  Cplx<R> f68 = mx >= 32 ? b[68 * pitch] : zero;
+  Cplx<R> f69 = mx >= 31 ? b[69 * pitch] : zero;
+  Cplx<R> f70 = mx >= 30 ? b[70 * pitch] : zero;
+  Cplx<R> f71 = mx >= 29 ? b[71 * pitch] : zero;
+  Cplx<R> f72 = mx >= 28 ? b[72 * pitch] : zero;
+  Cplx<R> f73 = mx >= 27 ? b[73 * pitch] : zero;
+  Cplx<R> f74 = mx >= 26 ? b[74 * pitch] : zero;
+  Cplx<R> f75 = mx >= 25 ? b[75 * pitch] : zero;
+  Cplx<R> f76 = mx >= 24 ? b[76 * pitch] : zero;
+  Cplx<R> f77 = mx >= 23 ? b[77 * pitch] : zero;
+  Cplx<R> f78 = mx >= 22 ? b[78 * pitch] : zero;
+  Cplx<R> f79 = mx >= 21 ? b[79 * pitch] : zero;
+  Cplx<R> f80 = mx >= 20 ? b[80 * pitch] : zero;
+  Cplx<R> f81 = mx >= 19 ? b[81 * pitch] : zero;
+  Cplx<R> f82 = mx >= 18 ? b[82 * pitch] : zero;
+  Cplx<R> f83 = mx >= 17 ? b[83 * pitch] : zero;
+  Cplx<R> f84 = mx >= 16 ? b[84 * pitch] : zero;
+  Cplx<R> f85 = mx >= 15 ? b[85 * pitch] : zero;
+  Cplx<R> f86 = mx >= 14 ? b[86 * pitch] : zero;
+  Cplx<R> f87 = mx >= 13 ? b[87 * pitch] : zero;
+  Cplx<R> f88 = mx >= 12 ? b[88 * pitch] : zero;
+  Cplx<R> f89 = mx >= 11 ? b[89 * pitch] : zero;
+  Cplx<R> f90 = mx >= 10 ? b[90 * pitch] : zero;
+  Cplx<R> f91 = mx >= 9 ? b[91 * pitch] : zero;
+  Cplx<R> f92 = mx >= 8 ? b[92 * pitch] : zero;
+  Cplx<R> f93 = mx >= 7 ? b[93 * pitch] : zero;
+  Cplx<R> f94 = mx >= 6 ? b[94 * pitch] : zero;
+  Cplx<R> f95 = mx >= 5 ? b[95 * pitch] : zero;
+  Cplx<R> f96 = mx >= 4 ? b[96 * pitch] : zero;
+  Cplx<R> f97 = mx >= 3 ? b[97 * pitch] : zero;
+  Cplx<R> f98 = mx >= 2 ? b[98 * pitch] : zero;
+  Cplx<R> f99 = mx >= 1 ? b[99 * pitch] : zero;
+  fx_r4p(f0, f25, f50, f75);
+  fx_r4p(f1, f26, f51, f76); f26 = fx_mul(f26, R(0.99802672842827156), R(0.062790519529313374)); f51 = fx_mul(f51, R(0.99211470131447788), R(0.12533323356430426)); f76 = fx_mul(f76, R(0.98228725072868872), R(0.1873813145857246));
+  fx_r4p(f2, f27, f52, f77); f27 = fx_mul(f27, R(0.99211470131447788), R(0.12533323356430426)); f52 = fx_mul(f52, R(0.96858316112863108), R(0.24868988716485479)); f77 = fx_mul(f77, R(0.92977648588825146), R(0.36812455268467792));
+  fx_r4p(f3, f28, f53, f78); f28 = fx_mul(f28, R(0.98228725072868872), R(0.1873813145857246)); f53 = fx_mul(f53, R(0.92977648588825146), R(0.36812455268467792)); f78 = fx_mul(f78, R(0.84432792550201508), R(0.53582679497899666));
+  fx_r4p(f4, f29, f54, f79); f29 = fx_mul(f29, R(0.96858316112863108), R(0.24868988716485479)); f54 = fx_mul(f54, R(0.87630668004386358), R(0.48175367410171532)); f79 = fx_mul(f79, R(0.72896862742141155), R(0.68454710592868862));
+  fx_r4p(f5, f30, f55, f80); f30 = fx_mul(f30, R(0.95105651629515353), R(0.3090169943749474)); f55 = fx_mul(f55, R(0.80901699437494745), R(0.58778525229247314)); f80 = fx_mul(f80, R(0.58778525229247325), R(0.80901699437494734));
+  fx_r4p(f6, f31, f56, f81); f31 = fx_mul(f31, R(0.92977648588825146), R(0.36812455268467792)); f56 = fx_mul(f56, R(0.72896862742141155), R(0.68454710592868862)); f81 = fx_mul(f81, R(0.42577929156507266), R(0.90482705246601958));
+  fx_r4p(f7, f32, f57, f82); f32 = fx_mul(f32, R(0.90482705246601958), R(0.42577929156507266)); f57 = fx_mul(f57, R(0.63742398974868975), R(0.77051324277578925)); f82 = fx_mul(f82, R(0.24868988716485474), R(0.96858316112863108));
+  fx_r4p(f8, f33, f58, f83); f33 = fx_mul(f33, R(0.87630668004386358), R(0.48175367410171532)); f58 = fx_mul(f58, R(0.53582679497899655), R(0.84432792550201508)); f83 = fx_mul(f83, R(0.062790519529313527), R(0.99802672842827156));
+  fx_r4p(f9, f34, f59, f84); f34 = fx_mul(f34, R(0.84432792550201508), R(0.53582679497899666)); f59 = fx_mul(f59, R(0.42577929156507266), R(0.90482705246601958)); f84 = fx_mul(f84, R(-0.12533323356430415), R(0.99211470131447788));
+  fx_r4p(f10, f35, f60, f85); f35 = fx_mul(f35, R(0.80901699437494745), R(0.58778525229247314)); f60 = fx_mul(f60, R(0.30901699437494745), R(0.95105651629515353)); f85 = fx_mul(f85, R(-0.30901699437494712), R(0.95105651629515364));
+  fx_r4p(f11, f36, f61, f86); f36 = fx_mul(f36, R(0.77051324277578925), R(0.63742398974868963)); f61 = fx_mul(f61, R(0.18738131458572474), R(0.98228725072868861)); f86 = fx_mul(f86, R(-0.48175367410171505), R(0.87630668004386369));
+  fx_r4p(f12, f37, f62, f87); f37 = fx_mul(f37, R(0.72896862742141155), R(0.68454710592868862)); f62 = fx_mul(f62, R(0.062790519529313527), R(0.99802672842827156)); f87 = fx_mul(f87, R(-0.63742398974868975), R(0.77051324277578925));
+  fx_r4p(f13, f38, f63, f88); f38 = fx_mul(f38, R(0.68454710592868862), R(0.72896862742141155)); f63 = fx_mul(f63, R(-0.062790519529313402), R(0.99802672842827156)); f88 = fx_mul(f88, R(-0.77051324277578936), R(0.63742398974868952));
+  fx_r4p(f14, f39, f64, f89); f39 = fx_mul(f39, R(0.63742398974868975), R(0.77051324277578925)); f64 = fx_mul(f64, R(-0.1873813145857246), R(0.98228725072868872)); f89 = fx_mul(f89, R(-0.87630668004386358), R(0.48175367410171521));
+  fx_r4p(f15, f40, f65, f90); f40 = fx_mul(f40, R(0.58778525229247325), R(0.80901699437494734)); f65 = fx_mul(f65, R(-0.30901699437494712), R(0.95105651629515364)); f90 = fx_mul(f90, R(-0.95105651629515342), R(0.30901699437494795));
+  fx_r4p(f16, f41, f66, f91); f41 = fx_mul(f41, R(0.53582679497899655), R(0.84432792550201508)); f66 = fx_mul(f66, R(-0.42577929156507272), R(0.90482705246601947)); f91 = fx_mul(f91, R(-0.99211470131447776), R(0.12533323356430454));
+  fx_r4p(f17, f42, f67, f92); f42 = fx_mul(f42, R(0.48175367410171516), R(0.87630668004386369)); f67 = fx_mul(f67, R(-0.53582679497899688), R(0.84432792550201496)); f92 = fx_mul(f92, R(-0.99802672842827156), R(-0.062790519529313776));
+  fx_r4p(f18, f43, f68, f93); f43 = fx_mul(f43, R(0.42577929156507266), R(0.90482705246601958)); f68 = fx_mul(f68, R(-0.63742398974868975), R(0.77051324277578925)); f93 = fx_mul(f93, R(-0.96858316112863119), R(-0.24868988716485457));
+  fx_r4p(f19, f44, f69, f94); f44 = fx_mul(f44, R(0.36812455268467809), R(0.92977648588825135)); f69 = fx_mul(f69, R(-0.72896862742141133), R(0.68454710592868884)); f94 = fx_mul(f94, R(-0.90482705246601969), R(-0.42577929156507227));
+  fx_r4p(f20, f45, f70, f95); f45 = fx_mul(f45, R(0.30901699437494745), R(0.95105651629515353)); f70 = fx_mul(f70, R(-0.80901699437494734), R(0.58778525229247325)); f95 = fx_mul(f95, R(-0.80901699437494778), R(-0.58778525229247269));
+  fx_r4p(f21, f46, f71, f96); f46 = fx_mul(f46, R(0.24868988716485474), R(0.96858316112863108)); f71 = fx_mul(f71, R(-0.87630668004386358), R(0.48175367410171521)); f96 = fx_mul(f96, R(-0.68454710592868862), R(-0.72896862742141155));
+  fx_r4p(f22, f47, f72, f97); f47 = fx_mul(f47, R(0.18738131458572474), R(0.98228725072868861)); f72 = fx_mul(f72, R(-0.92977648588825135), R(0.36812455268467814)); f97 = fx_mul(f97, R(-0.5358267949789971), R(-0.84432792550201485));
+  fx_r4p(f23, f48, f73, f98); f48 = fx_mul(f48, R(0.12533323356430448), R(0.99211470131447776)); f73 = fx_mul(f73, R(-0.96858316112863097), R(0.24868988716485524)); f98 = fx_mul(f98, R(-0.36812455268467781), R(-0.92977648588825146));
+  fx_r4p(f24, f49, f74, f99); f49 = fx_mul(f49, R(0.062790519529313527), R(0.99802672842827156)); f74 = fx_mul(f74, R(-0.99211470131447776), R(0.12533323356430454)); f99 = fx_mul(f99, R(-0.18738131458572463), R(-0.98228725072868872));
+  fx_r5(f0, f5, f10, f15, f20, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f1, f6, f11, f16, f21, R(0.95105651629515353), R(0.58778525229247325)); f6 = fx_mul(f6, R(0.96858316112863108), R(0.24868988716485479)); f11 = fx_mul(f11, R(0.87630668004386358), R(0.48175367410171532)); f16 = fx_mul(f16, R(0.72896862742141155), R(0.68454710592868862)); f21 = fx_mul(f21, R(0.53582679497899655), R(0.84432792550201508));
+  fx_r5(f2, f7, f12, f17, f22, R(0.95105651629515353), R(0.58778525229247325)); f7 = fx_mul(f7, R(0.87630668004386358), R(0.48175367410171532)); f12 = fx_mul(f12, R(0.53582679497899655), R(0.84432792550201508)); f17 = fx_mul(f17, R(0.062790519529313527), R(0.99802672842827156)); f22 = fx_mul(f22, R(-0.42577929156507272), R(0.90482705246601947));
+  fx_r5(f3, f8, f13, f18, f23, R(0.95105651629515353), R(0.58778525229247325)); f8 = fx_mul(f8, R(0.72896862742141155), R(0.68454710592868862)); f13 = fx_mul(f13, R(0.062790519529313527), R(0.99802672842827156)); f18 = fx_mul(f18, R(-0.63742398974868975), R(0.77051324277578925)); f23 = fx_mul(f23, R(-0.99211470131447776), R(0.12533323356430454));
+  fx_r5(f4, f9, f14, f19, f24, R(0.95105651629515353), R(0.58778525229247325)); f9 = fx_mul(f9, R(0.53582679497899655), R(0.84432792550201508)); f14 = fx_mul(f14, R(-0.42577929156507272), R(0.90482705246601947)); f19 = fx_mul(f19, R(-0.99211470131447776), R(0.12533323356430454)); f24 = fx_mul(f24, R(-0.63742398974868952), R(-0.77051324277578936));
+  fx_r5(f0, f1, f2, f3, f4, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f5, f6, f7, f8, f9, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f10, f11, f12, f13, f14, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f15, f16, f17, f18, f19, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f20, f21, f22, f23, f24, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f25, f30, f35, f40, f45, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f26, f31, f36, f41, f46, R(0.95105651629515353), R(0.58778525229247325)); f31 = fx_mul(f31, R(0.96858316112863108), R(0.24868988716485479)); f36 = fx_mul(f36, R(0.87630668004386358), R(0.48175367410171532)); f41 = fx_mul(f41, R(0.72896862742141155), R(0.68454710592868862)); f46 = fx_mul(f46, R(0.53582679497899655), R(0.84432792550201508));
+  fx_r5(f27, f32, f37, f42, f47, R(0.95105651629515353), R(0.58778525229247325)); f32 = fx_mul(f32, R(0.87630668004386358), R(0.48175367410171532)); f37 = fx_mul(f37, R(0.53582679497899655), R(0.84432792550201508)); f42 = fx_mul(f42, R(0.062790519529313527), R(0.99802672842827156)); f47 = fx_mul(f47, R(-0.42577929156507272), R(0.90482705246601947));
+  fx_r5(f28, f33, f38, f43, f48, R(0.95105651629515353), R(0.58778525229247325)); f33 = fx_mul(f33, R(0.72896862742141155), R(0.68454710592868862)); f38 = fx_mul(f38, R(0.062790519529313527), R(0.99802672842827156)); f43 = fx_mul(f43, R(-0.63742398974868975), R(0.77051324277578925)); f48 = fx_mul(f48, R(-0.99211470131447776), R(0.12533323356430454));
+  fx_r5(f29, f34, f39, f44, f49, R(0.95105651629515353), R(0.58778525229247325)); f34 = fx_mul(f34, R(0.53582679497899655), R(0.84432792550201508)); f39 = fx_mul(f39, R(-0.42577929156507272), R(0.90482705246601947)); f44 = fx_mul(f44, R(-0.99211470131447776), R(0.12533323356430454)); f49 = fx_mul(f49, R(-0.63742398974868952), R(-0.77051324277578936));
+  fx_r5(f25, f26, f27, f28, f29, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f30, f31, f32, f33, f34, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f35, f36, f37, f38, f39, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f40, f41, f42, f43, f44, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f45, f46, f47, f48, f49, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f50, f55, f60, f65, f70, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f51, f56, f61, f66, f71, R(0.95105651629515353), R(0.58778525229247325)); f56 = fx_mul(f56, R(0.96858316112863108), R(0.24868988716485479)); f61 = fx_mul(f61, R(0.87630668004386358), R(0.48175367410171532)); f66 = fx_mul(f66, R(0.72896862742141155), R(0.68454710592868862)); f71 = fx_mul(f71, R(0.53582679497899655), R(0.84432792550201508));
+  fx_r5(f52, f57, f62, f67, f72, R(0.95105651629515353), R(0.58778525229247325)); f57 = fx_mul(f57, R(0.87630668004386358), R(0.48175367410171532)); f62 = fx_mul(f62, R(0.53582679497899655), R(0.84432792550201508)); f67 = fx_mul(f67, R(0.062790519529313527), R(0.99802672842827156)); f72 = fx_mul(f72, R(-0.42577929156507272), R(0.90482705246601947));
+  fx_r5(f53, f58, f63, f68, f73, R(0.95105651629515353), R(0.58778525229247325)); f58 = fx_mul(f58, R(0.72896862742141155), R(0.68454710592868862)); f63 = fx_mul(f63, R(0.062790519529313527), R(0.99802672842827156)); f68 = fx_mul(f68, R(-0.63742398974868975), R(0.77051324277578925)); f73 = fx_mul(f73, R(-0.99211470131447776), R(0.12533323356430454));
+  fx_r5(f54, f59, f64, f69, f74, R(0.95105651629515353), R(0.58778525229247325)); f59 = fx_mul(f59, R(0.53582679497899655), R(0.84432792550201508)); f64 = fx_mul(f64, R(-0.42577929156507272), R(0.90482705246601947)); f69 = fx_mul(f69, R(-0.99211470131447776), R(0.12533323356430454)); f74 = fx_mul(f74, R(-0.63742398974868952), R(-0.77051324277578936));
+  fx_r5(f50, f51, f52, f53, f54, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f55, f56, f57, f58, f59, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f60, f61, f62, f63, f64, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f65, f66, f67, f68, f69, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f70, f71, f72, f73, f74, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f75, f80, f85, f90, f95, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f76, f81, f86, f91, f96, R(0.95105651629515353), R(0.58778525229247325)); f81 = fx_mul(f81, R(0.96858316112863108), R(0.24868988716485479)); f86 = fx_mul(f86, R(0.87630668004386358), R(0.48175367410171532)); f91 = fx_mul(f91, R(0.72896862742141155), R(0.68454710592868862)); f96 = fx_mul(f96, R(0.53582679497899655), R(0.84432792550201508));
+  fx_r5(f77, f82, f87, f92, f97, R(0.95105651629515353), R(0.58778525229247325)); f82 = fx_mul(f82, R(0.87630668004386358), R(0.48175367410171532)); f87 = fx_mul(f87, R(0.53582679497899655), R(0.84432792550201508)); f92 = fx_mul(f92, R(0.062790519529313527), R(0.99802672842827156)); f97 = fx_mul(f97, R(-0.42577929156507272), R(0.90482705246601947));
+  fx_r5(f78, f83, f88, f93, f98, R(0.95105651629515353), R(0.58778525229247325)); f83 = fx_mul(f83, R(0.72896862742141155), R(0.68454710592868862)); f88 = fx_mul(f88, R(0.062790519529313527), R(0.99802672842827156)); f93 = fx_mul(f93, R(-0.63742398974868975), R(0.77051324277578925)); f98 = fx_mul(f98, R(-0.99211470131447776), R(0.12533323356430454));
+  fx_r5(f79, f84, f89, f94, f99, R(0.95105651629515353), R(0.58778525229247325)); f84 = fx_mul(f84, R(0.53582679497899655), R(0.84432792550201508)); f89 = fx_mul(f89, R(-0.42577929156507272), R(0.90482705246601947)); f94 = fx_mul(f94, R(-0.99211470131447776), R(0.12533323356430454)); f99 = fx_mul(f99, R(-0.63742398974868952), R(-0.77051324277578936));
+  fx_r5(f75, f76, f77, f78, f79, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f80, f81, f82, f83, f84, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f85, f86, f87, f88, f89, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f90, f91, f92, f93, f94, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f95, f96, f97, f98, f99, R(0.95105651629515353), R(0.58778525229247325));
+  op(f0, 0);
+  op(f1, 20);
+  op(f2, 40);
+  op(f3, 60);
+  op(f4, 80);
+  op(f5, 4);
+  op(f6, 24);
+  op(f7, 44);
+  op(f8, 64);
+  op(f9, 84);
+  op(f10, 8);
+  op(f11, 28);
+  op(f12, 48);
+  op(f13, 68);
+  op(f14, 88);
+  op(f15, 12);
+  op(f16, 32);
+  op(f17, 52);
+  op(f18, 72);
+  op(f19, 92);
+  op(f20, 16);
+  op(f21, 36);
+  op(f22, 56);
+  op(f23, 76);
+  op(f24, 96);
+  op(f25, 1);
+  op(f26, 21);
+  op(f27, 41);
+  op(f28, 61);
+  op(f29, 81);
+  op(f30, 5);
+  op(f31, 25);
+  op(f32, 45);
+  op(f33, 65);
+  op(f34, 85);
+  op(f35, 9);
+  op(f36, 29);
+  op(f37, 49);
+  op(f38, 69);
+  op(f39, 89);
+  op(f40, 13);
+  op(f41, 33);
+  op(f42, 53);
+  op(f43, 73);
+  op(f44, 93);
+  op(f45, 17);
+  op(f46, 37);
+  op(f47, 57);
+  op(f48, 77);
+  op(f49, 97);
+  op(f50, 2);
+  op(f51, 22);
+  op(f52, 42);
+  op(f53, 62);
+  op(f54, 82);
+  op(f55, 6);
+  op(f56, 26);
+  op(f57, 46);
+  op(f58, 66);
+  op(f59, 86);
+  op(f60, 10);
+  op(f61, 30);
+  op(f62, 50);
+  op(f63, 70);
+  op(f64, 90);
+  op(f65, 14);
+  op(f66, 34);
+  op(f67, 54);
+  op(f68, 74);
+  op(f69, 94);
+  op(f70, 18);
+  op(f71, 38);
+  op(f72, 58);
+  op(f73, 78);
+  op(f74, 98);
+  op(f75, 3);
+  op(f76, 23);
+  op(f77, 43);
+  op(f78, 63);
+  op(f79, 83);
+  op(f80, 7);
+  op(f81, 27);
+  op(f82, 47);
+  op(f83, 67);
+  op(f84, 87);
+  op(f85, 11);
+  op(f86, 31);
+  op(f87, 51);
+  op(f88, 71);
+  op(f89, 91);
+  op(f90, 15);
+  op(f91, 35);
+  op(f92, 55);
+  op(f93, 75);
+  op(f94, 95);
+  op(f95, 19);
+  op(f96, 39);
+  op(f97, 59);
+  op(f98, 79);
+  op(f99, 99);
 }
 
 template <class R, class Op>
@@ -6734,6 +10419,362 @@ __device__ __forceinline__ void fused_x_line_108(Cplx<R>* b, i64 pitch, int mx, 
   if (mx >= 1) b[107 * pitch] = f107;
 }
 
+template <class R, class Op>
+__device__ __forceinline__ void fused_x_inv_108(const Cplx<R>* b, i64 pitch, int mx, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  Cplx<R> f0 = mx >= 0 ? b[0] : zero;
+  Cplx<R> f1 = mx >= 1 ? b[1 * pitch] : zero;
+  Cplx<R> f2 = mx >= 2 ? b[2 * pitch] : zero;
+  Cplx<R> f3 = mx >= 3 ? b[3 * pitch] : zero;
+  Cplx<R> f4 = mx >= 4 ? b[4 * pitch] : zero;
+  Cplx<R> f5 = mx >= 5 ? b[5 * pitch] : zero;
+  Cplx<R> f6 = mx >= 6 ? b[6 * pitch] : zero;
+  Cplx<R> f7 = mx >= 7 ? b[7 * pitch] : zero;
+  Cplx<R> f8 = mx >= 8 ? b[8 * pitch] : zero;
+  Cplx<R> f9 = mx >= 9 ? b[9 * pitch] : zero;
+  Cplx<R> f10 = mx >= 10 ? b[10 * pitch] : zero;
+  Cplx<R> f11 = mx >= 11 ? b[11 * pitch] : zero;
+  Cplx<R> f12 = mx >= 12 ? b[12 * pitch] : zero;
+  Cplx<R> f13 = mx >= 13 ? b[13 * pitch] : zero;
+  Cplx<R> f14 = mx >= 14 ? b[14 * pitch] : zero;
+  Cplx<R> f15 = mx >= 15 ? b[15 * pitch] : zero;
+  Cplx<R> f16 = mx >= 16 ? b[16 * pitch] : zero;
+  Cplx<R> f17 = mx >= 17 ? b[17 * pitch] : zero;
+  Cplx<R> f18 = mx >= 18 ? b[18 * pitch] : zero;
+  Cplx<R> f19 = mx >= 19 ? b[19 * pitch] : zero;
+  Cplx<R> f20 = mx >= 20 ? b[20 * pitch] : zero;
+  Cplx<R> f21 = mx >= 21 ? b[21 * pitch] : zero;
+  Cplx<R> f22 = mx >= 22 ? b[22 * pitch] : zero;
+  Cplx<R> f23 = mx >= 23 ? b[23 * pitch] : zero;
+  Cplx<R> f24 = mx >= 24 ? b[24 * pitch] : zero;
+  Cplx<R> f25 = mx >= 25 ? b[25 * pitch] : zero;
+  Cplx<R> f26 = mx >= 26 ? b[26 * pitch] : zero;
+  Cplx<R> f27 = mx >= 27 ? b[27 * pitch] : zero;
+  Cplx<R> f28 = mx >= 28 ? b[28 * pitch] : zero;
+  Cplx<R> f29 = mx >= 29 ? b[29 * pitch] : zero;
+  Cplx<R> f30 = mx >= 30 ? b[30 * pitch] : zero;
+  Cplx<R> f31 = mx >= 31 ? b[31 * pitch] : zero;
+  Cplx<R> f32 = mx >= 32 ? b[32 * pitch] : zero;
+  Cplx<R> f33 = mx >= 33 ? b[33 * pitch] : zero;
+  Cplx<R> f34 = mx >= 34 ? b[34 * pitch] : zero;
+  Cplx<R> f35 = mx >= 35 ? b[35 * pitch] : zero;
+  Cplx<R> f36 = mx >= 36 ? b[36 * pitch] : zero;
+  Cplx<R> f37 = mx >= 37 ? b[37 * pitch] : zero;
+  Cplx<R> f38 = mx >= 38 ? b[38 * pitch] : zero;
+  Cplx<R> f39 = mx >= 39 ? b[39 * pitch] : zero;
+  Cplx<R> f40 = mx >= 40 ? b[40 * pitch] : zero;
+  Cplx<R> f41 = mx >= 41 ? b[41 * pitch] : zero;
+  Cplx<R> f42 = mx >= 42 ? b[42 * pitch] : zero;
+  Cplx<R> f43 = mx >= 43 ? b[43 * pitch] : zero;
+  Cplx<R> f44 = mx >= 44 ? b[44 * pitch] : zero;
+  Cplx<R> f45 = mx >= 45 ? b[45 * pitch] : zero;
+  Cplx<R> f46 = mx >= 46 ? b[46 * pitch] : zero;
+  Cplx<R> f47 = mx >= 47 ? b[47 * pitch] : zero;
+  Cplx<R> f48 = mx >= 48 ? b[48 * pitch] : zero;
+  Cplx<R> f49 = mx >= 49 ? b[49 * pitch] : zero;
+  Cplx<R> f50 = mx >= 50 ? b[50 * pitch] : zero;
+  Cplx<R> f51 = mx >= 51 ? b[51 * pitch] : zero;
+  Cplx<R> f52 = mx >= 52 ? b[52 * pitch] : zero;
+  Cplx<R> f53 = mx >= 53 ? b[53 * pitch] : zero;
+  Cplx<R> f54 = mx >= 54 ? b[54 * pitch] : zero;
+  Cplx<R> f55 = mx >= 53 ? b[55 * pitch] : zero;
+  Cplx<R> f56 = mx >= 52 ? b[56 * pitch] : zero;
+  Cplx<R> f57 = mx >= 51 ? b[57 * pitch] : zero;
+  Cplx<R> f58 = mx >= 50 ? b[58 * pitch] : zero;
+  Cplx<R> f59 = mx >= 49 ? b[59 * pitch] : zero;
+  Cplx<R> f60 = mx >= 48 ? b[60 * pitch] : zero;
+  Cplx<R> f61 = mx >= 47 ? b[61 * pitch] : zero;
+  Cplx<R> f62 = mx >= 46 ? b[62 * pitch] : zero;
+  Cplx<R> f63 = mx >= 45 ? b[63 * pitch] : zero;
+  Cplx<R> f64 = mx >= 44 ? b[64 * pitch] : zero;
+  Cplx<R> f65 = mx >= 43 ? b[65 * pitch] : zero;
+  Cplx<R> f66 = mx >= 42 ? b[66 * pitch] : zero;
+  Cplx<R> f67 = mx >= 41 ? b[67 * pitch] : zero;
+  Cplx<R> f68 = mx >= 40 ? b[68 * pitch] : zero;
+  Cplx<R> f69 = mx >= 39 ? b[69 * pitch] : zero;
+  Cplx<R> f70 = mx >= 38 ? b[70 * pitch] : zero;
+  Cplx<R> f71 = mx >= 37 ? b[71 * pitch] : zero;
+  Cplx<R> f72 = mx >= 36 ? b[72 * pitch] : zero;
+  Cplx<R> f73 = mx >= 35 ? b[73 * pitch] : zero;
+  Cplx<R> f74 = mx >= 34 ? b[74 * pitch] : zero;
+  Cplx<R> f75 = mx >= 33 ? b[75 * pitch] : zero;
+  Cplx<R> f76 = mx >= 32 ? b[76 * pitch] : zero;
+  Cplx<R> f77 = mx >= 31 ? b[77 * pitch] : zero;
+  Cplx<R> f78 = mx >= 30 ? b[78 * pitch] : zero;
+  Cplx<R> f79 = mx >= 29 ? b[79 * pitch] : zero;
+  Cplx<R> f80 = mx >= 28 ? b[80 * pitch] : zero;
+  Cplx<R> f81 = mx >= 27 ? b[81 * pitch] : zero;
+  Cplx<R> f82 = mx >= 26 ? b[82 * pitch] : zero;
+  Cplx<R> f83 = mx >= 25 ? b[83 * pitch] : zero;
+  Cplx<R> f84 = mx >= 24 ? b[84 * pitch] : zero;
+  Cplx<R> f85 = mx >= 23 ? b[85 * pitch] : zero;
+  Cplx<R> f86 = mx >= 22 ? b[86 * pitch] : zero;
+  Cplx<R> f87 = mx >= 21 ? b[87 * pitch] : zero;
+  Cplx<R> f88 = mx >= 20 ? b[88 * pitch] : zero;
+  Cplx<R> f89 = mx >= 19 ? b[89 * pitch] : zero;
+  Cplx<R> f90 = mx >= 18 ? b[90 * pitch] : zero;
+  Cplx<R> f91 = mx >= 17 ? b[91 * pitch] : zero;
+  Cplx<R> f92 = mx >= 16 ? b[92 * pitch] : zero;
+  Cplx<R> f93 = mx >= 15 ? b[93 * pitch] : zero;
+  Cplx<R> f94 = mx >= 14 ? b[94 * pitch] : zero;
+  Cplx<R> f95 = mx >= 13 ? b[95 * pitch] : zero;
+  Cplx<R> f96 = mx >= 12 ? b[96 * pitch] : zero;
+  Cplx<R> f97 = mx >= 11 ? b[97 * pitch] : zero;
+  Cplx<R> f98 = mx >= 10 ? b[98 * pitch] : zero;
+  Cplx<R> f99 = mx >= 9 ? b[99 * pitch] : zero;
+  Cplx<R> f100 = mx >= 8 ? b[100 * pitch] : zero;
+  Cplx<R> f101 = mx >= 7 ? b[101 * pitch] : zero;
+  Cplx<R> f102 = mx >= 6 ? b[102 * pitch] : zero;
+  Cplx<R> f103 = mx >= 5 ? b[103 * pitch] : zero;
+  Cplx<R> f104 = mx >= 4 ? b[104 * pitch] : zero;
+  Cplx<R> f105 = mx >= 3 ? b[105 * pitch] : zero;
+  Cplx<R> f106 = mx >= 2 ? b[106 * pitch] : zero;
+  Cplx<R> f107 = mx >= 1 ? b[107 * pitch] : zero;
+  fx_r4p(f0, f27, f54, f81);
+  fx_r4p(f1, f28, f55, f82); f28 = fx_mul(f28, R(0.99830815827126818), R(0.058144828910475829)); f55 = fx_mul(f55, R(0.99323835774194302), R(0.11609291412523023)); f82 = fx_mul(f82, R(0.98480775301220802), R(0.17364817766693033));
+  fx_r4p(f2, f29, f56, f83); f29 = fx_mul(f29, R(0.99323835774194302), R(0.11609291412523023)); f56 = fx_mul(f56, R(0.97304487057982381), R(0.23061587074244017)); f83 = fx_mul(f83, R(0.93969262078590843), R(0.34202014332566871));
+  fx_r4p(f3, f30, f57, f84); f30 = fx_mul(f30, R(0.98480775301220802), R(0.17364817766693033)); f57 = fx_mul(f57, R(0.93969262078590843), R(0.34202014332566871)); f84 = fx_mul(f84, R(0.86602540378443871), R(0.49999999999999994));
+  fx_r4p(f4, f31, f58, f85); f31 = fx_mul(f31, R(0.97304487057982381), R(0.23061587074244017)); f58 = fx_mul(f58, R(0.89363264032341228), R(0.44879918020046217)); f85 = fx_mul(f85, R(0.76604444311897801), R(0.64278760968653925));
+  fx_r4p(f5, f32, f59, f86); f32 = fx_mul(f32, R(0.9579895123154889), R(0.28680323271109021)); f59 = fx_mul(f59, R(0.83548781141293649), R(0.54950897807080601)); f86 = fx_mul(f86, R(0.64278760968653947), R(0.7660444431189779));
+  fx_r4p(f6, f33, f60, f87); f33 = fx_mul(f33, R(0.93969262078590843), R(0.34202014332566871)); f60 = fx_mul(f60, R(0.76604444311897801), R(0.64278760968653925)); f87 = fx_mul(f87, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r4p(f7, f34, f61, f88); f34 = fx_mul(f34, R(0.918216106880274), R(0.39607976603915679)); f61 = fx_mul(f61, R(0.6862416378687336), R(0.72737364157304862)); f88 = fx_mul(f88, R(0.3420201433256686), R(0.93969262078590843));
+  fx_r4p(f8, f35, f62, f89); f35 = fx_mul(f35, R(0.89363264032341228), R(0.44879918020046217)); f62 = fx_mul(f62, R(0.59715859170278618), R(0.80212319275504373)); f89 = fx_mul(f89, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r4p(f9, f36, f63, f90); f36 = fx_mul(f36, R(0.86602540378443871), R(0.49999999999999994)); f63 = fx_mul(f63, R(0.50000000000000011), R(0.8660254037844386)); f90 = fx_rot(f90);
+  fx_r4p(f10, f37, f64, f91); f37 = fx_mul(f37, R(0.83548781141293649), R(0.54950897807080601)); f64 = fx_mul(f64, R(0.3960797660391569), R(0.918216106880274)); f91 = fx_mul(f91, R(-0.17364817766693008), R(0.98480775301220813));
+  fx_r4p(f11, f38, f65, f92); f38 = fx_mul(f38, R(0.80212319275504385), R(0.59715859170278618)); f65 = fx_mul(f65, R(0.28680323271109032), R(0.9579895123154889)); f92 = fx_mul(f92, R(-0.34202014332566849), R(0.93969262078590843));
+  fx_r4p(f12, f39, f66, f93); f39 = fx_mul(f39, R(0.76604444311897801), R(0.64278760968653925)); f66 = fx_mul(f66, R(0.17364817766693041), R(0.98480775301220802)); f93 = fx_mul(f93, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r4p(f13, f40, f67, f94); f40 = fx_mul(f40, R(0.72737364157304862), R(0.6862416378687336)); f67 = fx_mul(f67, R(0.058144828910475677), R(0.99830815827126818)); f94 = fx_mul(f94, R(-0.64278760968653936), R(0.76604444311897801));
+  fx_r4p(f14, f41, f68, f95); f41 = fx_mul(f41, R(0.6862416378687336), R(0.72737364157304862)); f68 = fx_mul(f68, R(-0.058144828910475774), R(0.99830815827126818)); f95 = fx_mul(f95, R(-0.76604444311897824), R(0.64278760968653914));
+  fx_r4p(f15, f42, f69, f96); f42 = fx_mul(f42, R(0.64278760968653947), R(0.7660444431189779)); f69 = fx_mul(f69, R(-0.17364817766693008), R(0.98480775301220813)); f96 = fx_mul(f96, R(-0.86602540378443849), R(0.50000000000000033));
+  fx_r4p(f16, f43, f70, f97); f43 = fx_mul(f43, R(0.59715859170278618), R(0.80212319275504373)); f70 = fx_mul(f70, R(-0.28680323271109021), R(0.9579895123154889)); f97 = fx_mul(f97, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r4p(f17, f44, f71, f98); f44 = fx_mul(f44, R(0.54950897807080601), R(0.83548781141293638)); f71 = fx_mul(f71, R(-0.39607976603915679), R(0.918216106880274)); f98 = fx_mul(f98, R(-0.98480775301220813), R(0.17364817766692983));
+  fx_r4p(f18, f45, f72, f99); f45 = fx_mul(f45, R(0.50000000000000011), R(0.8660254037844386)); f72 = fx_mul(f72, R(-0.49999999999999978), R(0.86602540378443871)); f99 = fx_neg(f99);
+  fx_r4p(f19, f46, f73, f100); f46 = fx_mul(f46, R(0.44879918020046228), R(0.89363264032341216)); f73 = fx_mul(f73, R(-0.59715859170278596), R(0.80212319275504396)); f100 = fx_mul(f100, R(-0.98480775301220813), R(-0.17364817766693003));
+  fx_r4p(f20, f47, f74, f101); f47 = fx_mul(f47, R(0.3960797660391569), R(0.918216106880274)); f74 = fx_mul(f74, R(-0.68624163786873349), R(0.72737364157304885)); f101 = fx_mul(f101, R(-0.93969262078590854), R(-0.34202014332566821));
+  fx_r4p(f21, f48, f75, f102); f48 = fx_mul(f48, R(0.3420201433256686), R(0.93969262078590843)); f75 = fx_mul(f75, R(-0.76604444311897824), R(0.64278760968653914)); f102 = fx_mul(f102, R(-0.8660254037844386), R(-0.50000000000000011));
+  fx_r4p(f22, f49, f76, f103); f49 = fx_mul(f49, R(0.28680323271109032), R(0.9579895123154889)); f76 = fx_mul(f76, R(-0.83548781141293627), R(0.54950897807080623)); f103 = fx_mul(f103, R(-0.76604444311897835), R(-0.64278760968653892));
+  fx_r4p(f23, f50, f77, f104); f50 = fx_mul(f50, R(0.23061587074244025), R(0.97304487057982381)); f77 = fx_mul(f77, R(-0.89363264032341216), R(0.44879918020046233)); f104 = fx_mul(f104, R(-0.64278760968653947), R(-0.7660444431189779));
+  fx_r4p(f24, f51, f78, f105); f51 = fx_mul(f51, R(0.17364817766693041), R(0.98480775301220802)); f78 = fx_mul(f78, R(-0.93969262078590832), R(0.34202014332566888)); f105 = fx_mul(f105, R(-0.50000000000000044), R(-0.86602540378443837));
+  fx_r4p(f25, f52, f79, f106); f52 = fx_mul(f52, R(0.1160929141252303), R(0.99323835774194302)); f79 = fx_mul(f79, R(-0.97304487057982381), R(0.23061587074244033)); f106 = fx_mul(f106, R(-0.34202014332566938), R(-0.93969262078590821));
+  fx_r4p(f26, f53, f80, f107); f53 = fx_mul(f53, R(0.058144828910475677), R(0.99830815827126818)); f80 = fx_mul(f80, R(-0.99323835774194302), R(0.11609291412522993)); f107 = fx_mul(f107, R(-0.17364817766693033), R(-0.98480775301220802));
+  fx_r3(f0, f9, f18, R(0.8660254037844386));
+  fx_r3(f1, f10, f19, R(0.8660254037844386)); f10 = fx_mul(f10, R(0.97304487057982381), R(0.23061587074244017)); f19 = fx_mul(f19, R(0.89363264032341228), R(0.44879918020046217));
+  fx_r3(f2, f11, f20, R(0.8660254037844386)); f11 = fx_mul(f11, R(0.89363264032341228), R(0.44879918020046217)); f20 = fx_mul(f20, R(0.59715859170278618), R(0.80212319275504373));
+  fx_r3(f3, f12, f21, R(0.8660254037844386)); f12 = fx_mul(f12, R(0.76604444311897801), R(0.64278760968653925)); f21 = fx_mul(f21, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f4, f13, f22, R(0.8660254037844386)); f13 = fx_mul(f13, R(0.59715859170278618), R(0.80212319275504373)); f22 = fx_mul(f22, R(-0.28680323271109021), R(0.9579895123154889));
+  fx_r3(f5, f14, f23, R(0.8660254037844386)); f14 = fx_mul(f14, R(0.3960797660391569), R(0.918216106880274)); f23 = fx_mul(f23, R(-0.68624163786873349), R(0.72737364157304885));
+  fx_r3(f6, f15, f24, R(0.8660254037844386)); f15 = fx_mul(f15, R(0.17364817766693041), R(0.98480775301220802)); f24 = fx_mul(f24, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f7, f16, f25, R(0.8660254037844386)); f16 = fx_mul(f16, R(-0.058144828910475774), R(0.99830815827126818)); f25 = fx_mul(f25, R(-0.99323835774194302), R(-0.11609291412523012));
+  fx_r3(f8, f17, f26, R(0.8660254037844386)); f17 = fx_mul(f17, R(-0.28680323271109021), R(0.9579895123154889)); f26 = fx_mul(f26, R(-0.83548781141293649), R(-0.54950897807080601));
+  fx_r3(f0, f3, f6, R(0.8660254037844386));
+  fx_r3(f1, f4, f7, R(0.8660254037844386)); f4 = fx_mul(f4, R(0.76604444311897801), R(0.64278760968653925)); f7 = fx_mul(f7, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f2, f5, f8, R(0.8660254037844386)); f5 = fx_mul(f5, R(0.17364817766693041), R(0.98480775301220802)); f8 = fx_mul(f8, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f0, f1, f2, R(0.8660254037844386));
+  fx_r3(f3, f4, f5, R(0.8660254037844386));
+  fx_r3(f6, f7, f8, R(0.8660254037844386));
+  fx_r3(f9, f12, f15, R(0.8660254037844386));
+  fx_r3(f10, f13, f16, R(0.8660254037844386)); f13 = fx_mul(f13, R(0.76604444311897801), R(0.64278760968653925)); f16 = fx_mul(f16, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f11, f14, f17, R(0.8660254037844386)); f14 = fx_mul(f14, R(0.17364817766693041), R(0.98480775301220802)); f17 = fx_mul(f17, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f9, f10, f11, R(0.8660254037844386));
+  fx_r3(f12, f13, f14, R(0.8660254037844386));
+  fx_r3(f15, f16, f17, R(0.8660254037844386));
+  fx_r3(f18, f21, f24, R(0.8660254037844386));
+  fx_r3(f19, f22, f25, R(0.8660254037844386)); f22 = fx_mul(f22, R(0.76604444311897801), R(0.64278760968653925)); f25 = fx_mul(f25, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f20, f23, f26, R(0.8660254037844386)); f23 = fx_mul(f23, R(0.17364817766693041), R(0.98480775301220802)); f26 = fx_mul(f26, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f18, f19, f20, R(0.8660254037844386));
+  fx_r3(f21, f22, f23, R(0.8660254037844386));
+  fx_r3(f24, f25, f26, R(0.8660254037844386));
+  fx_r3(f27, f36, f45, R(0.8660254037844386));
+  fx_r3(f28, f37, f46, R(0.8660254037844386)); f37 = fx_mul(f37, R(0.97304487057982381), R(0.23061587074244017)); f46 = fx_mul(f46, R(0.89363264032341228), R(0.44879918020046217));
+  fx_r3(f29, f38, f47, R(0.8660254037844386)); f38 = fx_mul(f38, R(0.89363264032341228), R(0.44879918020046217)); f47 = fx_mul(f47, R(0.59715859170278618), R(0.80212319275504373));
+  fx_r3(f30, f39, f48, R(0.8660254037844386)); f39 = fx_mul(f39, R(0.76604444311897801), R(0.64278760968653925)); f48 = fx_mul(f48, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f31, f40, f49, R(0.8660254037844386)); f40 = fx_mul(f40, R(0.59715859170278618), R(0.80212319275504373)); f49 = fx_mul(f49, R(-0.28680323271109021), R(0.9579895123154889));
+  fx_r3(f32, f41, f50, R(0.8660254037844386)); f41 = fx_mul(f41, R(0.3960797660391569), R(0.918216106880274)); f50 = fx_mul(f50, R(-0.68624163786873349), R(0.72737364157304885));
+  fx_r3(f33, f42, f51, R(0.8660254037844386)); f42 = fx_mul(f42, R(0.17364817766693041), R(0.98480775301220802)); f51 = fx_mul(f51, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f34, f43, f52, R(0.8660254037844386)); f43 = fx_mul(f43, R(-0.058144828910475774), R(0.99830815827126818)); f52 = fx_mul(f52, R(-0.99323835774194302), R(-0.11609291412523012));
+  fx_r3(f35, f44, f53, R(0.8660254037844386)); f44 = fx_mul(f44, R(-0.28680323271109021), R(0.9579895123154889)); f53 = fx_mul(f53, R(-0.83548781141293649), R(-0.54950897807080601));
+  fx_r3(f27, f30, f33, R(0.8660254037844386));
+  fx_r3(f28, f31, f34, R(0.8660254037844386)); f31 = fx_mul(f31, R(0.76604444311897801), R(0.64278760968653925)); f34 = fx_mul(f34, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f29, f32, f35, R(0.8660254037844386)); f32 = fx_mul(f32, R(0.17364817766693041), R(0.98480775301220802)); f35 = fx_mul(f35, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f27, f28, f29, R(0.8660254037844386));
+  fx_r3(f30, f31, f32, R(0.8660254037844386));
+  fx_r3(f33, f34, f35, R(0.8660254037844386));
+  fx_r3(f36, f39, f42, R(0.8660254037844386));
+  fx_r3(f37, f40, f43, R(0.8660254037844386)); f40 = fx_mul(f40, R(0.76604444311897801), R(0.64278760968653925)); f43 = fx_mul(f43, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f38, f41, f44, R(0.8660254037844386)); f41 = fx_mul(f41, R(0.17364817766693041), R(0.98480775301220802)); f44 = fx_mul(f44, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f36, f37, f38, R(0.8660254037844386));
+  fx_r3(f39, f40, f41, R(0.8660254037844386));
+  fx_r3(f42, f43, f44, R(0.8660254037844386));
+  fx_r3(f45, f48, f51, R(0.8660254037844386));
+  fx_r3(f46, f49, f52, R(0.8660254037844386)); f49 = fx_mul(f49, R(0.76604444311897801), R(0.64278760968653925)); f52 = fx_mul(f52, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f47, f50, f53, R(0.8660254037844386)); f50 = fx_mul(f50, R(0.17364817766693041), R(0.98480775301220802)); f53 = fx_mul(f53, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f45, f46, f47, R(0.8660254037844386));
+  fx_r3(f48, f49, f50, R(0.8660254037844386));
+  fx_r3(f51, f52, f53, R(0.8660254037844386));
+  fx_r3(f54, f63, f72, R(0.8660254037844386));
+  fx_r3(f55, f64, f73, R(0.8660254037844386)); f64 = fx_mul(f64, R(0.97304487057982381), R(0.23061587074244017)); f73 = fx_mul(f73, R(0.89363264032341228), R(0.44879918020046217));
+  fx_r3(f56, f65, f74, R(0.8660254037844386)); f65 = fx_mul(f65, R(0.89363264032341228), R(0.44879918020046217)); f74 = fx_mul(f74, R(0.59715859170278618), R(0.80212319275504373));
+  fx_r3(f57, f66, f75, R(0.8660254037844386)); f66 = fx_mul(f66, R(0.76604444311897801), R(0.64278760968653925)); f75 = fx_mul(f75, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f58, f67, f76, R(0.8660254037844386)); f67 = fx_mul(f67, R(0.59715859170278618), R(0.80212319275504373)); f76 = fx_mul(f76, R(-0.28680323271109021), R(0.9579895123154889));
+  fx_r3(f59, f68, f77, R(0.8660254037844386)); f68 = fx_mul(f68, R(0.3960797660391569), R(0.918216106880274)); f77 = fx_mul(f77, R(-0.68624163786873349), R(0.72737364157304885));
+  fx_r3(f60, f69, f78, R(0.8660254037844386)); f69 = fx_mul(f69, R(0.17364817766693041), R(0.98480775301220802)); f78 = fx_mul(f78, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f61, f70, f79, R(0.8660254037844386)); f70 = fx_mul(f70, R(-0.058144828910475774), R(0.99830815827126818)); f79 = fx_mul(f79, R(-0.99323835774194302), R(-0.11609291412523012));
+  fx_r3(f62, f71, f80, R(0.8660254037844386)); f71 = fx_mul(f71, R(-0.28680323271109021), R(0.9579895123154889)); f80 = fx_mul(f80, R(-0.83548781141293649), R(-0.54950897807080601));
+  fx_r3(f54, f57, f60, R(0.8660254037844386));
+  fx_r3(f55, f58, f61, R(0.8660254037844386)); f58 = fx_mul(f58, R(0.76604444311897801), R(0.64278760968653925)); f61 = fx_mul(f61, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f56, f59, f62, R(0.8660254037844386)); f59 = fx_mul(f59, R(0.17364817766693041), R(0.98480775301220802)); f62 = fx_mul(f62, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f54, f55, f56, R(0.8660254037844386));
+  fx_r3(f57, f58, f59, R(0.8660254037844386));
+  fx_r3(f60, f61, f62, R(0.8660254037844386));
+  fx_r3(f63, f66, f69, R(0.8660254037844386));
+  fx_r3(f64, f67, f70, R(0.8660254037844386)); f67 = fx_mul(f67, R(0.76604444311897801), R(0.64278760968653925)); f70 = fx_mul(f70, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f65, f68, f71, R(0.8660254037844386)); f68 = fx_mul(f68, R(0.17364817766693041), R(0.98480775301220802)); f71 = fx_mul(f71, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f63, f64, f65, R(0.8660254037844386));
+  fx_r3(f66, f67, f68, R(0.8660254037844386));
+  fx_r3(f69, f70, f71, R(0.8660254037844386));
+  fx_r3(f72, f75, f78, R(0.8660254037844386));
+  fx_r3(f73, f76, f79, R(0.8660254037844386)); f76 = fx_mul(f76, R(0.76604444311897801), R(0.64278760968653925)); f79 = fx_mul(f79, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f74, f77, f80, R(0.8660254037844386)); f77 = fx_mul(f77, R(0.17364817766693041), R(0.98480775301220802)); f80 = fx_mul(f80, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f72, f73, f74, R(0.8660254037844386));
+  fx_r3(f75, f76, f77, R(0.8660254037844386));
+  fx_r3(f78, f79, f80, R(0.8660254037844386));
+  fx_r3(f81, f90, f99, R(0.8660254037844386));
+  fx_r3(f82, f91, f100, R(0.8660254037844386)); f91 = fx_mul(f91, R(0.97304487057982381), R(0.23061587074244017)); f100 = fx_mul(f100, R(0.89363264032341228), R(0.44879918020046217));
+  fx_r3(f83, f92, f101, R(0.8660254037844386)); f92 = fx_mul(f92, R(0.89363264032341228), R(0.44879918020046217)); f101 = fx_mul(f101, R(0.59715859170278618), R(0.80212319275504373));
+  fx_r3(f84, f93, f102, R(0.8660254037844386)); f93 = fx_mul(f93, R(0.76604444311897801), R(0.64278760968653925)); f102 = fx_mul(f102, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f85, f94, f103, R(0.8660254037844386)); f94 = fx_mul(f94, R(0.59715859170278618), R(0.80212319275504373)); f103 = fx_mul(f103, R(-0.28680323271109021), R(0.9579895123154889));
+  fx_r3(f86, f95, f104, R(0.8660254037844386)); f95 = fx_mul(f95, R(0.3960797660391569), R(0.918216106880274)); f104 = fx_mul(f104, R(-0.68624163786873349), R(0.72737364157304885));
+  fx_r3(f87, f96, f105, R(0.8660254037844386)); f96 = fx_mul(f96, R(0.17364817766693041), R(0.98480775301220802)); f105 = fx_mul(f105, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f88, f97, f106, R(0.8660254037844386)); f97 = fx_mul(f97, R(-0.058144828910475774), R(0.99830815827126818)); f106 = fx_mul(f106, R(-0.99323835774194302), R(-0.11609291412523012));
+  fx_r3(f89, f98, f107, R(0.8660254037844386)); f98 = fx_mul(f98, R(-0.28680323271109021), R(0.9579895123154889)); f107 = fx_mul(f107, R(-0.83548781141293649), R(-0.54950897807080601));
+  fx_r3(f81, f84, f87, R(0.8660254037844386));
+  fx_r3(f82, f85, f88, R(0.8660254037844386)); f85 = fx_mul(f85, R(0.76604444311897801), R(0.64278760968653925)); f88 = fx_mul(f88, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f83, f86, f89, R(0.8660254037844386)); f86 = fx_mul(f86, R(0.17364817766693041), R(0.98480775301220802)); f89 = fx_mul(f89, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f81, f82, f83, R(0.8660254037844386));
+  fx_r3(f84, f85, f86, R(0.8660254037844386));
+  fx_r3(f87, f88, f89, R(0.8660254037844386));
+  fx_r3(f90, f93, f96, R(0.8660254037844386));
+  fx_r3(f91, f94, f97, R(0.8660254037844386)); f94 = fx_mul(f94, R(0.76604444311897801), R(0.64278760968653925)); f97 = fx_mul(f97, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f92, f95, f98, R(0.8660254037844386)); f95 = fx_mul(f95, R(0.17364817766693041), R(0.98480775301220802)); f98 = fx_mul(f98, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f90, f91, f92, R(0.8660254037844386));
+  fx_r3(f93, f94, f95, R(0.8660254037844386));
+  fx_r3(f96, f97, f98, R(0.8660254037844386));
+  fx_r3(f99, f102, f105, R(0.8660254037844386));
+  fx_r3(f100, f103, f106, R(0.8660254037844386)); f103 = fx_mul(f103, R(0.76604444311897801), R(0.64278760968653925)); f106 = fx_mul(f106, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f101, f104, f107, R(0.8660254037844386)); f104 = fx_mul(f104, R(0.17364817766693041), R(0.98480775301220802)); f107 = fx_mul(f107, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f99, f100, f101, R(0.8660254037844386));
+  fx_r3(f102, f103, f104, R(0.8660254037844386));
+  fx_r3(f105, f106, f107, R(0.8660254037844386));
+  op(f0, 0);
+  op(f1, 36);
+  op(f2, 72);
+  op(f3, 12);
+  op(f4, 48);
+  op(f5, 84);
+  op(f6, 24);
+  op(f7, 60);
+  op(f8, 96);
+  op(f9, 4);
+  op(f10, 40);
+  op(f11, 76);
+  op(f12, 16);
+  op(f13, 52);
+  op(f14, 88);
+  op(f15, 28);
+  op(f16, 64);
+  op(f17, 100);
+  op(f18, 8);
+  op(f19, 44);
+  op(f20, 80);
+  op(f21, 20);
+  op(f22, 56);
+  op(f23, 92);
+  op(f24, 32);
+  op(f25, 68);
+  op(f26, 104);
+  op(f27, 1);
+  op(f28, 37);
+  op(f29, 73);
+  op(f30, 13);
+  op(f31, 49);
+  op(f32, 85);
+  op(f33, 25);
+  op(f34, 61);
+  op(f35, 97);
+  op(f36, 5);
+  op(f37, 41);
+  op(f38, 77);
+  op(f39, 17);
+  op(f40, 53);
+  op(f41, 89);
+  op(f42, 29);
+  op(f43, 65);
+  op(f44, 101);
+  op(f45, 9);
+  op(f46, 45);
+  op(f47, 81);
+  op(f48, 21);
+  op(f49, 57);
+  op(f50, 93);
+  op(f51, 33);
+  op(f52, 69);
+  op(f53, 105);
+  op(f54, 2);
+  op(f55, 38);
+  op(f56, 74);
+  op(f57, 14);
+  op(f58, 50);
+  op(f59, 86);
+  op(f60, 26);
+  op(f61, 62);
+  op(f62, 98);
+  op(f63, 6);
+  op(f64, 42);
+  op(f65, 78);
+  op(f66, 18);
+  op(f67, 54);
+  op(f68, 90);
+  op(f69, 30);
+  op(f70, 66);
+  op(f71, 102);
+  op(f72, 10);
+  op(f73, 46);
+  op(f74, 82);
+  op(f75, 22);
+  op(f76, 58);
+  op(f77, 94);
+  op(f78, 34);
+  op(f79, 70);
+  op(f80, 106);
+  op(f81, 3);
+  op(f82, 39);
+  op(f83, 75);
+  op(f84, 15);
+  op(f85, 51);
+  op(f86, 87);
+  op(f87, 27);
+  op(f88, 63);
+  op(f89, 99);
+  op(f90, 7);
+  op(f91, 43);
+  op(f92, 79);
+  op(f93, 19);
+  op(f94, 55);
+  op(f95, 91);
+  op(f96, 31);
+  op(f97, 67);
+  op(f98, 103);
+  op(f99, 11);
+  op(f100, 47);
+  op(f101, 83);
+  op(f102, 23);
+  op(f103, 59);
+  op(f104, 95);
+  op(f105, 35);
+  op(f106, 71);
+  op(f107, 107);
+}
+
 __device__ const double coop_twd_40[80] = {
     1, 0, 1, 0,
     1, 0, 1, 0,
@@ -6867,6 +10908,60 @@ __device__ __forceinline__ void coop_x_line_40(Cplx<R>* b, i64 pitch, int mx, in
   { const int x = g * 10 + 9;
     const Cplx<R> v = fx_lanes4_fwd(fx_mul(f9, tw[72], -tw[73]), g);
     if (mx >= (x < 40 - x ? x : 40 - x)) b[x * pitch] = v; }
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void coop_x_inv_40(const Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  const R* tw = fx_pick<R>(coop_twf_40, coop_twd_40) + 2 * g;
+  const int r = g / 2 + 2 * (g % 2);
+  Cplx<R> f0;
+  { const int x = g * 10 + 0; const Cplx<R> in = mx >= (x < 40 - x ? x : 40 - x) ? b[x * pitch] : zero;
+    f0 = fx_mul(fx_lanes4_inv(in, g), tw[0], tw[1]); }
+  Cplx<R> f1;
+  { const int x = g * 10 + 1; const Cplx<R> in = mx >= (x < 40 - x ? x : 40 - x) ? b[x * pitch] : zero;
+    f1 = fx_mul(fx_lanes4_inv(in, g), tw[8], tw[9]); }
+  Cplx<R> f2;
+  { const int x = g * 10 + 2; const Cplx<R> in = mx >= (x < 40 - x ? x : 40 - x) ? b[x * pitch] : zero;
+    f2 = fx_mul(fx_lanes4_inv(in, g), tw[16], tw[17]); }
+  Cplx<R> f3;
+  { const int x = g * 10 + 3; const Cplx<R> in = mx >= (x < 40 - x ? x : 40 - x) ? b[x * pitch] : zero;
+    f3 = fx_mul(fx_lanes4_inv(in, g), tw[24], tw[25]); }
+  Cplx<R> f4;
+  { const int x = g * 10 + 4; const Cplx<R> in = mx >= (x < 40 - x ? x : 40 - x) ? b[x * pitch] : zero;
+    f4 = fx_mul(fx_lanes4_inv(in, g), tw[32], tw[33]); }
+  Cplx<R> f5;
+  { const int x = g * 10 + 5; const Cplx<R> in = mx >= (x < 40 - x ? x : 40 - x) ? b[x * pitch] : zero;
+    f5 = fx_mul(fx_lanes4_inv(in, g), tw[40], tw[41]); }
+  Cplx<R> f6;
+  { const int x = g * 10 + 6; const Cplx<R> in = mx >= (x < 40 - x ? x : 40 - x) ? b[x * pitch] : zero;
+    f6 = fx_mul(fx_lanes4_inv(in, g), tw[48], tw[49]); }
+  Cplx<R> f7;
+  { const int x = g * 10 + 7; const Cplx<R> in = mx >= (x < 40 - x ? x : 40 - x) ? b[x * pitch] : zero;
+    f7 = fx_mul(fx_lanes4_inv(in, g), tw[56], tw[57]); }
+  Cplx<R> f8;
+  { const int x = g * 10 + 8; const Cplx<R> in = mx >= (x < 40 - x ? x : 40 - x) ? b[x * pitch] : zero;
+    f8 = fx_mul(fx_lanes4_inv(in, g), tw[64], tw[65]); }
+  Cplx<R> f9;
+  { const int x = g * 10 + 9; const Cplx<R> in = mx >= (x < 40 - x ? x : 40 - x) ? b[x * pitch] : zero;
+    f9 = fx_mul(fx_lanes4_inv(in, g), tw[72], tw[73]); }
+  fx_r2(f0, f5);
+  fx_r2(f1, f6); f6 = fx_mul(f6, R(0.80901699437494745), R(0.58778525229247314));
+  fx_r2(f2, f7); f7 = fx_mul(f7, R(0.30901699437494745), R(0.95105651629515353));
+  fx_r2(f3, f8); f8 = fx_mul(f8, R(-0.30901699437494734), R(0.95105651629515364));
+  fx_r2(f4, f9); f9 = fx_mul(f9, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r5(f0, f1, f2, f3, f4, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f5, f6, f7, f8, f9, R(0.95105651629515353), R(0.58778525229247325));
+  op(f0, r + 0);
+  op(f1, r + 8);
+  op(f2, r + 16);
+  op(f3, r + 24);
+  op(f4, r + 32);
+  op(f5, r + 4);
+  op(f6, r + 12);
+  op(f7, r + 20);
+  op(f8, r + 28);
+  op(f9, r + 36);
 }
 
 __device__ const double coop_twd_48[96] = {
@@ -7024,6 +11119,68 @@ __device__ __forceinline__ void coop_x_line_48(Cplx<R>* b, i64 pitch, int mx, in
   { const int x = g * 12 + 11;
     const Cplx<R> v = fx_lanes4_fwd(fx_mul(f11, tw[88], -tw[89]), g);
     if (mx >= (x < 48 - x ? x : 48 - x)) b[x * pitch] = v; }
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void coop_x_inv_48(const Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  const R* tw = fx_pick<R>(coop_twf_48, coop_twd_48) + 2 * g;
+  const int r = g / 2 + 2 * (g % 2);
+  Cplx<R> f0;
+  { const int x = g * 12 + 0; const Cplx<R> in = mx >= (x < 48 - x ? x : 48 - x) ? b[x * pitch] : zero;
+    f0 = fx_mul(fx_lanes4_inv(in, g), tw[0], tw[1]); }
+  Cplx<R> f1;
+  { const int x = g * 12 + 1; const Cplx<R> in = mx >= (x < 48 - x ? x : 48 - x) ? b[x * pitch] : zero;
+    f1 = fx_mul(fx_lanes4_inv(in, g), tw[8], tw[9]); }
+  Cplx<R> f2;
+  { const int x = g * 12 + 2; const Cplx<R> in = mx >= (x < 48 - x ? x : 48 - x) ? b[x * pitch] : zero;
+    f2 = fx_mul(fx_lanes4_inv(in, g), tw[16], tw[17]); }
+  Cplx<R> f3;
+  { const int x = g * 12 + 3; const Cplx<R> in = mx >= (x < 48 - x ? x : 48 - x) ? b[x * pitch] : zero;
+    f3 = fx_mul(fx_lanes4_inv(in, g), tw[24], tw[25]); }
+  Cplx<R> f4;
+  { const int x = g * 12 + 4; const Cplx<R> in = mx >= (x < 48 - x ? x : 48 - x) ? b[x * pitch] : zero;
+    f4 = fx_mul(fx_lanes4_inv(in, g), tw[32], tw[33]); }
+  Cplx<R> f5;
+  { const int x = g * 12 + 5; const Cplx<R> in = mx >= (x < 48 - x ? x : 48 - x) ? b[x * pitch] : zero;
+    f5 = fx_mul(fx_lanes4_inv(in, g), tw[40], tw[41]); }
+  Cplx<R> f6;
+  { const int x = g * 12 + 6; const Cplx<R> in = mx >= (x < 48 - x ? x : 48 - x) ? b[x * pitch] : zero;
+    f6 = fx_mul(fx_lanes4_inv(in, g), tw[48], tw[49]); }
+  Cplx<R> f7;
+  { const int x = g * 12 + 7; const Cplx<R> in = mx >= (x < 48 - x ? x : 48 - x) ? b[x * pitch] : zero;
+    f7 = fx_mul(fx_lanes4_inv(in, g), tw[56], tw[57]); }
+  Cplx<R> f8;
+  { const int x = g * 12 + 8; const Cplx<R> in = mx >= (x < 48 - x ? x : 48 - x) ? b[x * pitch] : zero;
+    f8 = fx_mul(fx_lanes4_inv(in, g), tw[64], tw[65]); }
+  Cplx<R> f9;
+  { const int x = g * 12 + 9; const Cplx<R> in = mx >= (x < 48 - x ? x : 48 - x) ? b[x * pitch] : zero;
+    f9 = fx_mul(fx_lanes4_inv(in, g), tw[72], tw[73]); }
+  Cplx<R> f10;
+  { const int x = g * 12 + 10; const Cplx<R> in = mx >= (x < 48 - x ? x : 48 - x) ? b[x * pitch] : zero;
+    f10 = fx_mul(fx_lanes4_inv(in, g), tw[80], tw[81]); }
+  Cplx<R> f11;
+  { const int x = g * 12 + 11; const Cplx<R> in = mx >= (x < 48 - x ? x : 48 - x) ? b[x * pitch] : zero;
+    f11 = fx_mul(fx_lanes4_inv(in, g), tw[88], tw[89]); }
+  fx_r4p(f0, f3, f6, f9);
+  fx_r4p(f1, f4, f7, f10); f4 = fx_mul(f4, R(0.86602540378443871), R(0.49999999999999994)); f7 = fx_mul(f7, R(0.50000000000000011), R(0.8660254037844386)); f10 = fx_rot(f10);
+  fx_r4p(f2, f5, f8, f11); f5 = fx_mul(f5, R(0.50000000000000011), R(0.8660254037844386)); f8 = fx_mul(f8, R(-0.49999999999999978), R(0.86602540378443871)); f11 = fx_neg(f11);
+  fx_r3(f0, f1, f2, R(0.8660254037844386));
+  fx_r3(f3, f4, f5, R(0.8660254037844386));
+  fx_r3(f6, f7, f8, R(0.8660254037844386));
+  fx_r3(f9, f10, f11, R(0.8660254037844386));
+  op(f0, r + 0);
+  op(f1, r + 16);
+  op(f2, r + 32);
+  op(f3, r + 4);
+  op(f4, r + 20);
+  op(f5, r + 36);
+  op(f6, r + 8);
+  op(f7, r + 24);
+  op(f8, r + 40);
+  op(f9, r + 12);
+  op(f10, r + 28);
+  op(f11, r + 44);
 }
 
 __device__ const double coop_twd_50[100] = {
@@ -7280,6 +11437,123 @@ __device__ __forceinline__ void coop_x_line_50(Cplx<R>* b, i64 pitch, int mx, in
   { const int x = g * 25 + 24;
     const Cplx<R> v = fx_lanes2_fwd(fx_mul(f24, tw[96], -tw[97]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void coop_x_inv_50(const Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  const R* tw = fx_pick<R>(coop_twf_50, coop_twd_50) + 2 * g;
+  const int r = g;
+  Cplx<R> f0;
+  { const int x = g * 25 + 0; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f0 = fx_mul(fx_lanes2_inv(in, g), tw[0], tw[1]); }
+  Cplx<R> f1;
+  { const int x = g * 25 + 1; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f1 = fx_mul(fx_lanes2_inv(in, g), tw[4], tw[5]); }
+  Cplx<R> f2;
+  { const int x = g * 25 + 2; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f2 = fx_mul(fx_lanes2_inv(in, g), tw[8], tw[9]); }
+  Cplx<R> f3;
+  { const int x = g * 25 + 3; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f3 = fx_mul(fx_lanes2_inv(in, g), tw[12], tw[13]); }
+  Cplx<R> f4;
+  { const int x = g * 25 + 4; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f4 = fx_mul(fx_lanes2_inv(in, g), tw[16], tw[17]); }
+  Cplx<R> f5;
+  { const int x = g * 25 + 5; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f5 = fx_mul(fx_lanes2_inv(in, g), tw[20], tw[21]); }
+  Cplx<R> f6;
+  { const int x = g * 25 + 6; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f6 = fx_mul(fx_lanes2_inv(in, g), tw[24], tw[25]); }
+  Cplx<R> f7;
+  { const int x = g * 25 + 7; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f7 = fx_mul(fx_lanes2_inv(in, g), tw[28], tw[29]); }
+  Cplx<R> f8;
+  { const int x = g * 25 + 8; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f8 = fx_mul(fx_lanes2_inv(in, g), tw[32], tw[33]); }
+  Cplx<R> f9;
+  { const int x = g * 25 + 9; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f9 = fx_mul(fx_lanes2_inv(in, g), tw[36], tw[37]); }
+  Cplx<R> f10;
+  { const int x = g * 25 + 10; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f10 = fx_mul(fx_lanes2_inv(in, g), tw[40], tw[41]); }
+  Cplx<R> f11;
+  { const int x = g * 25 + 11; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f11 = fx_mul(fx_lanes2_inv(in, g), tw[44], tw[45]); }
+  Cplx<R> f12;
+  { const int x = g * 25 + 12; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f12 = fx_mul(fx_lanes2_inv(in, g), tw[48], tw[49]); }
+  Cplx<R> f13;
+  { const int x = g * 25 + 13; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f13 = fx_mul(fx_lanes2_inv(in, g), tw[52], tw[53]); }
+  Cplx<R> f14;
+  { const int x = g * 25 + 14; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f14 = fx_mul(fx_lanes2_inv(in, g), tw[56], tw[57]); }
+  Cplx<R> f15;
+  { const int x = g * 25 + 15; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f15 = fx_mul(fx_lanes2_inv(in, g), tw[60], tw[61]); }
+  Cplx<R> f16;
+  { const int x = g * 25 + 16; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f16 = fx_mul(fx_lanes2_inv(in, g), tw[64], tw[65]); }
+  Cplx<R> f17;
+  { const int x = g * 25 + 17; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f17 = fx_mul(fx_lanes2_inv(in, g), tw[68], tw[69]); }
+  Cplx<R> f18;
+  { const int x = g * 25 + 18; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f18 = fx_mul(fx_lanes2_inv(in, g), tw[72], tw[73]); }
+  Cplx<R> f19;
+  { const int x = g * 25 + 19; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f19 = fx_mul(fx_lanes2_inv(in, g), tw[76], tw[77]); }
+  Cplx<R> f20;
+  { const int x = g * 25 + 20; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f20 = fx_mul(fx_lanes2_inv(in, g), tw[80], tw[81]); }
+  Cplx<R> f21;
+  { const int x = g * 25 + 21; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f21 = fx_mul(fx_lanes2_inv(in, g), tw[84], tw[85]); }
+  Cplx<R> f22;
+  { const int x = g * 25 + 22; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f22 = fx_mul(fx_lanes2_inv(in, g), tw[88], tw[89]); }
+  Cplx<R> f23;
+  { const int x = g * 25 + 23; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f23 = fx_mul(fx_lanes2_inv(in, g), tw[92], tw[93]); }
+  Cplx<R> f24;
+  { const int x = g * 25 + 24; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
+    f24 = fx_mul(fx_lanes2_inv(in, g), tw[96], tw[97]); }
+  fx_r5(f0, f5, f10, f15, f20, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f1, f6, f11, f16, f21, R(0.95105651629515353), R(0.58778525229247325)); f6 = fx_mul(f6, R(0.96858316112863108), R(0.24868988716485479)); f11 = fx_mul(f11, R(0.87630668004386358), R(0.48175367410171532)); f16 = fx_mul(f16, R(0.72896862742141155), R(0.68454710592868862)); f21 = fx_mul(f21, R(0.53582679497899655), R(0.84432792550201508));
+  fx_r5(f2, f7, f12, f17, f22, R(0.95105651629515353), R(0.58778525229247325)); f7 = fx_mul(f7, R(0.87630668004386358), R(0.48175367410171532)); f12 = fx_mul(f12, R(0.53582679497899655), R(0.84432792550201508)); f17 = fx_mul(f17, R(0.062790519529313527), R(0.99802672842827156)); f22 = fx_mul(f22, R(-0.42577929156507272), R(0.90482705246601947));
+  fx_r5(f3, f8, f13, f18, f23, R(0.95105651629515353), R(0.58778525229247325)); f8 = fx_mul(f8, R(0.72896862742141155), R(0.68454710592868862)); f13 = fx_mul(f13, R(0.062790519529313527), R(0.99802672842827156)); f18 = fx_mul(f18, R(-0.63742398974868975), R(0.77051324277578925)); f23 = fx_mul(f23, R(-0.99211470131447776), R(0.12533323356430454));
+  fx_r5(f4, f9, f14, f19, f24, R(0.95105651629515353), R(0.58778525229247325)); f9 = fx_mul(f9, R(0.53582679497899655), R(0.84432792550201508)); f14 = fx_mul(f14, R(-0.42577929156507272), R(0.90482705246601947)); f19 = fx_mul(f19, R(-0.99211470131447776), R(0.12533323356430454)); f24 = fx_mul(f24, R(-0.63742398974868952), R(-0.77051324277578936));
+  fx_r5(f0, f1, f2, f3, f4, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f5, f6, f7, f8, f9, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f10, f11, f12, f13, f14, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f15, f16, f17, f18, f19, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f20, f21, f22, f23, f24, R(0.95105651629515353), R(0.58778525229247325));
+  op(f0, r + 0);
+  op(f1, r + 10);
+  op(f2, r + 20);
+  op(f3, r + 30);
+  op(f4, r + 40);
+  op(f5, r + 2);
+  op(f6, r + 12);
+  op(f7, r + 22);
+  op(f8, r + 32);
+  op(f9, r + 42);
+  op(f10, r + 4);
+  op(f11, r + 14);
+  op(f12, r + 24);
+  op(f13, r + 34);
+  op(f14, r + 44);
+  op(f15, r + 6);
+  op(f16, r + 16);
+  op(f17, r + 26);
+  op(f18, r + 36);
+  op(f19, r + 46);
+  op(f20, r + 8);
+  op(f21, r + 18);
+  op(f22, r + 28);
+  op(f23, r + 38);
+  op(f24, r + 48);
 }
 
 __device__ const double coop_twd_54[108] = {
@@ -7590,6 +11864,148 @@ __device__ __forceinline__ void coop_x_line_54(Cplx<R>* b, i64 pitch, int mx, in
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
 }
 
+template <class R, class Op>
+__device__ __forceinline__ void coop_x_inv_54(const Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  const R* tw = fx_pick<R>(coop_twf_54, coop_twd_54) + 2 * g;
+  const int r = g;
+  Cplx<R> f0;
+  { const int x = g * 27 + 0; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f0 = fx_mul(fx_lanes2_inv(in, g), tw[0], tw[1]); }
+  Cplx<R> f1;
+  { const int x = g * 27 + 1; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f1 = fx_mul(fx_lanes2_inv(in, g), tw[4], tw[5]); }
+  Cplx<R> f2;
+  { const int x = g * 27 + 2; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f2 = fx_mul(fx_lanes2_inv(in, g), tw[8], tw[9]); }
+  Cplx<R> f3;
+  { const int x = g * 27 + 3; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f3 = fx_mul(fx_lanes2_inv(in, g), tw[12], tw[13]); }
+  Cplx<R> f4;
+  { const int x = g * 27 + 4; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f4 = fx_mul(fx_lanes2_inv(in, g), tw[16], tw[17]); }
+  Cplx<R> f5;
+  { const int x = g * 27 + 5; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f5 = fx_mul(fx_lanes2_inv(in, g), tw[20], tw[21]); }
+  Cplx<R> f6;
+  { const int x = g * 27 + 6; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f6 = fx_mul(fx_lanes2_inv(in, g), tw[24], tw[25]); }
+  Cplx<R> f7;
+  { const int x = g * 27 + 7; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f7 = fx_mul(fx_lanes2_inv(in, g), tw[28], tw[29]); }
+  Cplx<R> f8;
+  { const int x = g * 27 + 8; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f8 = fx_mul(fx_lanes2_inv(in, g), tw[32], tw[33]); }
+  Cplx<R> f9;
+  { const int x = g * 27 + 9; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f9 = fx_mul(fx_lanes2_inv(in, g), tw[36], tw[37]); }
+  Cplx<R> f10;
+  { const int x = g * 27 + 10; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f10 = fx_mul(fx_lanes2_inv(in, g), tw[40], tw[41]); }
+  Cplx<R> f11;
+  { const int x = g * 27 + 11; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f11 = fx_mul(fx_lanes2_inv(in, g), tw[44], tw[45]); }
+  Cplx<R> f12;
+  { const int x = g * 27 + 12; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f12 = fx_mul(fx_lanes2_inv(in, g), tw[48], tw[49]); }
+  Cplx<R> f13;
+  { const int x = g * 27 + 13; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f13 = fx_mul(fx_lanes2_inv(in, g), tw[52], tw[53]); }
+  Cplx<R> f14;
+  { const int x = g * 27 + 14; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f14 = fx_mul(fx_lanes2_inv(in, g), tw[56], tw[57]); }
+  Cplx<R> f15;
+  { const int x = g * 27 + 15; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f15 = fx_mul(fx_lanes2_inv(in, g), tw[60], tw[61]); }
+  Cplx<R> f16;
+  { const int x = g * 27 + 16; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f16 = fx_mul(fx_lanes2_inv(in, g), tw[64], tw[65]); }
+  Cplx<R> f17;
+  { const int x = g * 27 + 17; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f17 = fx_mul(fx_lanes2_inv(in, g), tw[68], tw[69]); }
+  Cplx<R> f18;
+  { const int x = g * 27 + 18; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f18 = fx_mul(fx_lanes2_inv(in, g), tw[72], tw[73]); }
+  Cplx<R> f19;
+  { const int x = g * 27 + 19; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f19 = fx_mul(fx_lanes2_inv(in, g), tw[76], tw[77]); }
+  Cplx<R> f20;
+  { const int x = g * 27 + 20; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f20 = fx_mul(fx_lanes2_inv(in, g), tw[80], tw[81]); }
+  Cplx<R> f21;
+  { const int x = g * 27 + 21; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f21 = fx_mul(fx_lanes2_inv(in, g), tw[84], tw[85]); }
+  Cplx<R> f22;
+  { const int x = g * 27 + 22; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f22 = fx_mul(fx_lanes2_inv(in, g), tw[88], tw[89]); }
+  Cplx<R> f23;
+  { const int x = g * 27 + 23; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f23 = fx_mul(fx_lanes2_inv(in, g), tw[92], tw[93]); }
+  Cplx<R> f24;
+  { const int x = g * 27 + 24; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f24 = fx_mul(fx_lanes2_inv(in, g), tw[96], tw[97]); }
+  Cplx<R> f25;
+  { const int x = g * 27 + 25; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f25 = fx_mul(fx_lanes2_inv(in, g), tw[100], tw[101]); }
+  Cplx<R> f26;
+  { const int x = g * 27 + 26; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
+    f26 = fx_mul(fx_lanes2_inv(in, g), tw[104], tw[105]); }
+  fx_r3(f0, f9, f18, R(0.8660254037844386));
+  fx_r3(f1, f10, f19, R(0.8660254037844386)); f10 = fx_mul(f10, R(0.97304487057982381), R(0.23061587074244017)); f19 = fx_mul(f19, R(0.89363264032341228), R(0.44879918020046217));
+  fx_r3(f2, f11, f20, R(0.8660254037844386)); f11 = fx_mul(f11, R(0.89363264032341228), R(0.44879918020046217)); f20 = fx_mul(f20, R(0.59715859170278618), R(0.80212319275504373));
+  fx_r3(f3, f12, f21, R(0.8660254037844386)); f12 = fx_mul(f12, R(0.76604444311897801), R(0.64278760968653925)); f21 = fx_mul(f21, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f4, f13, f22, R(0.8660254037844386)); f13 = fx_mul(f13, R(0.59715859170278618), R(0.80212319275504373)); f22 = fx_mul(f22, R(-0.28680323271109021), R(0.9579895123154889));
+  fx_r3(f5, f14, f23, R(0.8660254037844386)); f14 = fx_mul(f14, R(0.3960797660391569), R(0.918216106880274)); f23 = fx_mul(f23, R(-0.68624163786873349), R(0.72737364157304885));
+  fx_r3(f6, f15, f24, R(0.8660254037844386)); f15 = fx_mul(f15, R(0.17364817766693041), R(0.98480775301220802)); f24 = fx_mul(f24, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f7, f16, f25, R(0.8660254037844386)); f16 = fx_mul(f16, R(-0.058144828910475774), R(0.99830815827126818)); f25 = fx_mul(f25, R(-0.99323835774194302), R(-0.11609291412523012));
+  fx_r3(f8, f17, f26, R(0.8660254037844386)); f17 = fx_mul(f17, R(-0.28680323271109021), R(0.9579895123154889)); f26 = fx_mul(f26, R(-0.83548781141293649), R(-0.54950897807080601));
+  fx_r3(f0, f3, f6, R(0.8660254037844386));
+  fx_r3(f1, f4, f7, R(0.8660254037844386)); f4 = fx_mul(f4, R(0.76604444311897801), R(0.64278760968653925)); f7 = fx_mul(f7, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f2, f5, f8, R(0.8660254037844386)); f5 = fx_mul(f5, R(0.17364817766693041), R(0.98480775301220802)); f8 = fx_mul(f8, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f0, f1, f2, R(0.8660254037844386));
+  fx_r3(f3, f4, f5, R(0.8660254037844386));
+  fx_r3(f6, f7, f8, R(0.8660254037844386));
+  fx_r3(f9, f12, f15, R(0.8660254037844386));
+  fx_r3(f10, f13, f16, R(0.8660254037844386)); f13 = fx_mul(f13, R(0.76604444311897801), R(0.64278760968653925)); f16 = fx_mul(f16, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f11, f14, f17, R(0.8660254037844386)); f14 = fx_mul(f14, R(0.17364817766693041), R(0.98480775301220802)); f17 = fx_mul(f17, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f9, f10, f11, R(0.8660254037844386));
+  fx_r3(f12, f13, f14, R(0.8660254037844386));
+  fx_r3(f15, f16, f17, R(0.8660254037844386));
+  fx_r3(f18, f21, f24, R(0.8660254037844386));
+  fx_r3(f19, f22, f25, R(0.8660254037844386)); f22 = fx_mul(f22, R(0.76604444311897801), R(0.64278760968653925)); f25 = fx_mul(f25, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f20, f23, f26, R(0.8660254037844386)); f23 = fx_mul(f23, R(0.17364817766693041), R(0.98480775301220802)); f26 = fx_mul(f26, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f18, f19, f20, R(0.8660254037844386));
+  fx_r3(f21, f22, f23, R(0.8660254037844386));
+  fx_r3(f24, f25, f26, R(0.8660254037844386));
+  op(f0, r + 0);
+  op(f1, r + 18);
+  op(f2, r + 36);
+  op(f3, r + 6);
+  op(f4, r + 24);
+  op(f5, r + 42);
+  op(f6, r + 12);
+  op(f7, r + 30);
+  op(f8, r + 48);
+  op(f9, r + 2);
+  op(f10, r + 20);
+  op(f11, r + 38);
+  op(f12, r + 8);
+  op(f13, r + 26);
+  op(f14, r + 44);
+  op(f15, r + 14);
+  op(f16, r + 32);
+  op(f17, r + 50);
+  op(f18, r + 4);
+  op(f19, r + 22);
+  op(f20, r + 40);
+  op(f21, r + 10);
+  op(f22, r + 28);
+  op(f23, r + 46);
+  op(f24, r + 16);
+  op(f25, r + 34);
+  op(f26, r + 52);
+}
+
 __device__ const double coop_twd_60[120] = {
     1, 0, 1, 0,
     1, 0, 1, 0,
@@ -7780,6 +12196,81 @@ __device__ __forceinline__ void coop_x_line_60(Cplx<R>* b, i64 pitch, int mx, in
   { const int x = g * 15 + 14;
     const Cplx<R> v = fx_lanes4_fwd(fx_mul(f14, tw[112], -tw[113]), g);
     if (mx >= (x < 60 - x ? x : 60 - x)) b[x * pitch] = v; }
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void coop_x_inv_60(const Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  const R* tw = fx_pick<R>(coop_twf_60, coop_twd_60) + 2 * g;
+  const int r = g / 2 + 2 * (g % 2);
+  Cplx<R> f0;
+  { const int x = g * 15 + 0; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
+    f0 = fx_mul(fx_lanes4_inv(in, g), tw[0], tw[1]); }
+  Cplx<R> f1;
+  { const int x = g * 15 + 1; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
+    f1 = fx_mul(fx_lanes4_inv(in, g), tw[8], tw[9]); }
+  Cplx<R> f2;
+  { const int x = g * 15 + 2; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
+    f2 = fx_mul(fx_lanes4_inv(in, g), tw[16], tw[17]); }
+  Cplx<R> f3;
+  { const int x = g * 15 + 3; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
+    f3 = fx_mul(fx_lanes4_inv(in, g), tw[24], tw[25]); }
+  Cplx<R> f4;
+  { const int x = g * 15 + 4; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
+    f4 = fx_mul(fx_lanes4_inv(in, g), tw[32], tw[33]); }
+  Cplx<R> f5;
+  { const int x = g * 15 + 5; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
+    f5 = fx_mul(fx_lanes4_inv(in, g), tw[40], tw[41]); }
+  Cplx<R> f6;
+  { const int x = g * 15 + 6; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
+    f6 = fx_mul(fx_lanes4_inv(in, g), tw[48], tw[49]); }
+  Cplx<R> f7;
+  { const int x = g * 15 + 7; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
+    f7 = fx_mul(fx_lanes4_inv(in, g), tw[56], tw[57]); }
+  Cplx<R> f8;
+  { const int x = g * 15 + 8; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
+    f8 = fx_mul(fx_lanes4_inv(in, g), tw[64], tw[65]); }
+  Cplx<R> f9;
+  { const int x = g * 15 + 9; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
+    f9 = fx_mul(fx_lanes4_inv(in, g), tw[72], tw[73]); }
+  Cplx<R> f10;
+  { const int x = g * 15 + 10; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
+    f10 = fx_mul(fx_lanes4_inv(in, g), tw[80], tw[81]); }
+  Cplx<R> f11;
+  { const int x = g * 15 + 11; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
+    f11 = fx_mul(fx_lanes4_inv(in, g), tw[88], tw[89]); }
+  Cplx<R> f12;
+  { const int x = g * 15 + 12; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
+    f12 = fx_mul(fx_lanes4_inv(in, g), tw[96], tw[97]); }
+  Cplx<R> f13;
+  { const int x = g * 15 + 13; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
+    f13 = fx_mul(fx_lanes4_inv(in, g), tw[104], tw[105]); }
+  Cplx<R> f14;
+  { const int x = g * 15 + 14; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
+    f14 = fx_mul(fx_lanes4_inv(in, g), tw[112], tw[113]); }
+  fx_r3(f0, f5, f10, R(0.8660254037844386));
+  fx_r3(f1, f6, f11, R(0.8660254037844386)); f6 = fx_mul(f6, R(0.91354545764260087), R(0.40673664307580015)); f11 = fx_mul(f11, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r3(f2, f7, f12, R(0.8660254037844386)); f7 = fx_mul(f7, R(0.66913060635885824), R(0.74314482547739413)); f12 = fx_mul(f12, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r3(f3, f8, f13, R(0.8660254037844386)); f8 = fx_mul(f8, R(0.30901699437494745), R(0.95105651629515353)); f13 = fx_mul(f13, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r3(f4, f9, f14, R(0.8660254037844386)); f9 = fx_mul(f9, R(-0.10452846326765333), R(0.9945218953682734)); f14 = fx_mul(f14, R(-0.97814760073380569), R(-0.20791169081775907));
+  fx_r5(f0, f1, f2, f3, f4, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f5, f6, f7, f8, f9, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f10, f11, f12, f13, f14, R(0.95105651629515353), R(0.58778525229247325));
+  op(f0, r + 0);
+  op(f1, r + 12);
+  op(f2, r + 24);
+  op(f3, r + 36);
+  op(f4, r + 48);
+  op(f5, r + 4);
+  op(f6, r + 16);
+  op(f7, r + 28);
+  op(f8, r + 40);
+  op(f9, r + 52);
+  op(f10, r + 8);
+  op(f11, r + 20);
+  op(f12, r + 32);
+  op(f13, r + 44);
+  op(f14, r + 56);
 }
 
 __device__ const double coop_twd_64[128] = {
@@ -7983,6 +12474,85 @@ __device__ __forceinline__ void coop_x_line_64(Cplx<R>* b, i64 pitch, int mx, in
   { const int x = g * 16 + 15;
     const Cplx<R> v = fx_lanes4_fwd(fx_mul(f15, tw[120], -tw[121]), g);
     if (mx >= (x < 64 - x ? x : 64 - x)) b[x * pitch] = v; }
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void coop_x_inv_64(const Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  const R* tw = fx_pick<R>(coop_twf_64, coop_twd_64) + 2 * g;
+  const int r = g / 2 + 2 * (g % 2);
+  Cplx<R> f0;
+  { const int x = g * 16 + 0; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
+    f0 = fx_mul(fx_lanes4_inv(in, g), tw[0], tw[1]); }
+  Cplx<R> f1;
+  { const int x = g * 16 + 1; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
+    f1 = fx_mul(fx_lanes4_inv(in, g), tw[8], tw[9]); }
+  Cplx<R> f2;
+  { const int x = g * 16 + 2; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
+    f2 = fx_mul(fx_lanes4_inv(in, g), tw[16], tw[17]); }
+  Cplx<R> f3;
+  { const int x = g * 16 + 3; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
+    f3 = fx_mul(fx_lanes4_inv(in, g), tw[24], tw[25]); }
+  Cplx<R> f4;
+  { const int x = g * 16 + 4; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
+    f4 = fx_mul(fx_lanes4_inv(in, g), tw[32], tw[33]); }
+  Cplx<R> f5;
+  { const int x = g * 16 + 5; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
+    f5 = fx_mul(fx_lanes4_inv(in, g), tw[40], tw[41]); }
+  Cplx<R> f6;
+  { const int x = g * 16 + 6; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
+    f6 = fx_mul(fx_lanes4_inv(in, g), tw[48], tw[49]); }
+  Cplx<R> f7;
+  { const int x = g * 16 + 7; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
+    f7 = fx_mul(fx_lanes4_inv(in, g), tw[56], tw[57]); }
+  Cplx<R> f8;
+  { const int x = g * 16 + 8; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
+    f8 = fx_mul(fx_lanes4_inv(in, g), tw[64], tw[65]); }
+  Cplx<R> f9;
+  { const int x = g * 16 + 9; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
+    f9 = fx_mul(fx_lanes4_inv(in, g), tw[72], tw[73]); }
+  Cplx<R> f10;
+  { const int x = g * 16 + 10; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
+    f10 = fx_mul(fx_lanes4_inv(in, g), tw[80], tw[81]); }
+  Cplx<R> f11;
+  { const int x = g * 16 + 11; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
+    f11 = fx_mul(fx_lanes4_inv(in, g), tw[88], tw[89]); }
+  Cplx<R> f12;
+  { const int x = g * 16 + 12; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
+    f12 = fx_mul(fx_lanes4_inv(in, g), tw[96], tw[97]); }
+  Cplx<R> f13;
+  { const int x = g * 16 + 13; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
+    f13 = fx_mul(fx_lanes4_inv(in, g), tw[104], tw[105]); }
+  Cplx<R> f14;
+  { const int x = g * 16 + 14; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
+    f14 = fx_mul(fx_lanes4_inv(in, g), tw[112], tw[113]); }
+  Cplx<R> f15;
+  { const int x = g * 16 + 15; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
+    f15 = fx_mul(fx_lanes4_inv(in, g), tw[120], tw[121]); }
+  fx_r4p(f0, f4, f8, f12);
+  fx_r4p(f1, f5, f9, f13); f5 = fx_mul(f5, R(0.92387953251128674), R(0.38268343236508978)); f9 = fx_mul(f9, R(0.70710678118654757), R(0.70710678118654746)); f13 = fx_mul(f13, R(0.38268343236508984), R(0.92387953251128674));
+  fx_r4p(f2, f6, f10, f14); f6 = fx_mul(f6, R(0.70710678118654757), R(0.70710678118654746)); f10 = fx_rot(f10); f14 = fx_mul(f14, R(-0.70710678118654746), R(0.70710678118654757));
+  fx_r4p(f3, f7, f11, f15); f7 = fx_mul(f7, R(0.38268343236508984), R(0.92387953251128674)); f11 = fx_mul(f11, R(-0.70710678118654746), R(0.70710678118654757)); f15 = fx_mul(f15, R(-0.92387953251128685), R(-0.38268343236508967));
+  fx_r4p(f0, f1, f2, f3);
+  fx_r4p(f4, f5, f6, f7);
+  fx_r4p(f8, f9, f10, f11);
+  fx_r4p(f12, f13, f14, f15);
+  op(f0, r + 0);
+  op(f1, r + 16);
+  op(f2, r + 32);
+  op(f3, r + 48);
+  op(f4, r + 4);
+  op(f5, r + 20);
+  op(f6, r + 36);
+  op(f7, r + 52);
+  op(f8, r + 8);
+  op(f9, r + 24);
+  op(f10, r + 40);
+  op(f11, r + 56);
+  op(f12, r + 12);
+  op(f13, r + 28);
+  op(f14, r + 44);
+  op(f15, r + 60);
 }
 
 __device__ const double coop_twd_72[144] = {
@@ -8236,6 +12806,106 @@ __device__ __forceinline__ void coop_x_line_72(Cplx<R>* b, i64 pitch, int mx, in
     if (mx >= (x < 72 - x ? x : 72 - x)) b[x * pitch] = v; }
 }
 
+template <class R, class Op>
+__device__ __forceinline__ void coop_x_inv_72(const Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  const R* tw = fx_pick<R>(coop_twf_72, coop_twd_72) + 2 * g;
+  const int r = g / 2 + 2 * (g % 2);
+  Cplx<R> f0;
+  { const int x = g * 18 + 0; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
+    f0 = fx_mul(fx_lanes4_inv(in, g), tw[0], tw[1]); }
+  Cplx<R> f1;
+  { const int x = g * 18 + 1; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
+    f1 = fx_mul(fx_lanes4_inv(in, g), tw[8], tw[9]); }
+  Cplx<R> f2;
+  { const int x = g * 18 + 2; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
+    f2 = fx_mul(fx_lanes4_inv(in, g), tw[16], tw[17]); }
+  Cplx<R> f3;
+  { const int x = g * 18 + 3; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
+    f3 = fx_mul(fx_lanes4_inv(in, g), tw[24], tw[25]); }
+  Cplx<R> f4;
+  { const int x = g * 18 + 4; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
+    f4 = fx_mul(fx_lanes4_inv(in, g), tw[32], tw[33]); }
+  Cplx<R> f5;
+  { const int x = g * 18 + 5; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
+    f5 = fx_mul(fx_lanes4_inv(in, g), tw[40], tw[41]); }
+  Cplx<R> f6;
+  { const int x = g * 18 + 6; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
+    f6 = fx_mul(fx_lanes4_inv(in, g), tw[48], tw[49]); }
+  Cplx<R> f7;
+  { const int x = g * 18 + 7; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
+    f7 = fx_mul(fx_lanes4_inv(in, g), tw[56], tw[57]); }
+  Cplx<R> f8;
+  { const int x = g * 18 + 8; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
+    f8 = fx_mul(fx_lanes4_inv(in, g), tw[64], tw[65]); }
+  Cplx<R> f9;
+  { const int x = g * 18 + 9; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
+    f9 = fx_mul(fx_lanes4_inv(in, g), tw[72], tw[73]); }
+  Cplx<R> f10;
+  { const int x = g * 18 + 10; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
+    f10 = fx_mul(fx_lanes4_inv(in, g), tw[80], tw[81]); }
+  Cplx<R> f11;
+  { const int x = g * 18 + 11; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
+    f11 = fx_mul(fx_lanes4_inv(in, g), tw[88], tw[89]); }
+  Cplx<R> f12;
+  { const int x = g * 18 + 12; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
+    f12 = fx_mul(fx_lanes4_inv(in, g), tw[96], tw[97]); }
+  Cplx<R> f13;
+  { const int x = g * 18 + 13; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
+    f13 = fx_mul(fx_lanes4_inv(in, g), tw[104], tw[105]); }
+  Cplx<R> f14;
+  { const int x = g * 18 + 14; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
+    f14 = fx_mul(fx_lanes4_inv(in, g), tw[112], tw[113]); }
+  Cplx<R> f15;
+  { const int x = g * 18 + 15; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
+    f15 = fx_mul(fx_lanes4_inv(in, g), tw[120], tw[121]); }
+  Cplx<R> f16;
+  { const int x = g * 18 + 16; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
+    f16 = fx_mul(fx_lanes4_inv(in, g), tw[128], tw[129]); }
+  Cplx<R> f17;
+  { const int x = g * 18 + 17; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
+    f17 = fx_mul(fx_lanes4_inv(in, g), tw[136], tw[137]); }
+  fx_r2(f0, f9);
+  fx_r2(f1, f10); f10 = fx_mul(f10, R(0.93969262078590843), R(0.34202014332566871));
+  fx_r2(f2, f11); f11 = fx_mul(f11, R(0.76604444311897801), R(0.64278760968653925));
+  fx_r2(f3, f12); f12 = fx_mul(f12, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f4, f13); f13 = fx_mul(f13, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r2(f5, f14); f14 = fx_mul(f14, R(-0.1736481776669303), R(0.98480775301220802));
+  fx_r2(f6, f15); f15 = fx_mul(f15, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r2(f7, f16); f16 = fx_mul(f16, R(-0.7660444431189779), R(0.64278760968653947));
+  fx_r2(f8, f17); f17 = fx_mul(f17, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f0, f3, f6, R(0.8660254037844386));
+  fx_r3(f1, f4, f7, R(0.8660254037844386)); f4 = fx_mul(f4, R(0.76604444311897801), R(0.64278760968653925)); f7 = fx_mul(f7, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f2, f5, f8, R(0.8660254037844386)); f5 = fx_mul(f5, R(0.17364817766693041), R(0.98480775301220802)); f8 = fx_mul(f8, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f0, f1, f2, R(0.8660254037844386));
+  fx_r3(f3, f4, f5, R(0.8660254037844386));
+  fx_r3(f6, f7, f8, R(0.8660254037844386));
+  fx_r3(f9, f12, f15, R(0.8660254037844386));
+  fx_r3(f10, f13, f16, R(0.8660254037844386)); f13 = fx_mul(f13, R(0.76604444311897801), R(0.64278760968653925)); f16 = fx_mul(f16, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f11, f14, f17, R(0.8660254037844386)); f14 = fx_mul(f14, R(0.17364817766693041), R(0.98480775301220802)); f17 = fx_mul(f17, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f9, f10, f11, R(0.8660254037844386));
+  fx_r3(f12, f13, f14, R(0.8660254037844386));
+  fx_r3(f15, f16, f17, R(0.8660254037844386));
+  op(f0, r + 0);
+  op(f1, r + 24);
+  op(f2, r + 48);
+  op(f3, r + 8);
+  op(f4, r + 32);
+  op(f5, r + 56);
+  op(f6, r + 16);
+  op(f7, r + 40);
+  op(f8, r + 64);
+  op(f9, r + 4);
+  op(f10, r + 28);
+  op(f11, r + 52);
+  op(f12, r + 12);
+  op(f13, r + 36);
+  op(f14, r + 60);
+  op(f15, r + 20);
+  op(f16, r + 44);
+  op(f17, r + 68);
+}
+
 __device__ const double coop_twd_80[160] = {
     1, 0, 1, 0,
     1, 0, 1, 0,
@@ -8483,6 +13153,102 @@ __device__ __forceinline__ void coop_x_line_80(Cplx<R>* b, i64 pitch, int mx, in
   { const int x = g * 20 + 19;
     const Cplx<R> v = fx_lanes4_fwd(fx_mul(f19, tw[152], -tw[153]), g);
     if (mx >= (x < 80 - x ? x : 80 - x)) b[x * pitch] = v; }
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void coop_x_inv_80(const Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  const R* tw = fx_pick<R>(coop_twf_80, coop_twd_80) + 2 * g;
+  const int r = g / 2 + 2 * (g % 2);
+  Cplx<R> f0;
+  { const int x = g * 20 + 0; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
+    f0 = fx_mul(fx_lanes4_inv(in, g), tw[0], tw[1]); }
+  Cplx<R> f1;
+  { const int x = g * 20 + 1; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
+    f1 = fx_mul(fx_lanes4_inv(in, g), tw[8], tw[9]); }
+  Cplx<R> f2;
+  { const int x = g * 20 + 2; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
+    f2 = fx_mul(fx_lanes4_inv(in, g), tw[16], tw[17]); }
+  Cplx<R> f3;
+  { const int x = g * 20 + 3; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
+    f3 = fx_mul(fx_lanes4_inv(in, g), tw[24], tw[25]); }
+  Cplx<R> f4;
+  { const int x = g * 20 + 4; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
+    f4 = fx_mul(fx_lanes4_inv(in, g), tw[32], tw[33]); }
+  Cplx<R> f5;
+  { const int x = g * 20 + 5; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
+    f5 = fx_mul(fx_lanes4_inv(in, g), tw[40], tw[41]); }
+  Cplx<R> f6;
+  { const int x = g * 20 + 6; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
+    f6 = fx_mul(fx_lanes4_inv(in, g), tw[48], tw[49]); }
+  Cplx<R> f7;
+  { const int x = g * 20 + 7; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
+    f7 = fx_mul(fx_lanes4_inv(in, g), tw[56], tw[57]); }
+  Cplx<R> f8;
+  { const int x = g * 20 + 8; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
+    f8 = fx_mul(fx_lanes4_inv(in, g), tw[64], tw[65]); }
+  Cplx<R> f9;
+  { const int x = g * 20 + 9; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
+    f9 = fx_mul(fx_lanes4_inv(in, g), tw[72], tw[73]); }
+  Cplx<R> f10;
+  { const int x = g * 20 + 10; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
+    f10 = fx_mul(fx_lanes4_inv(in, g), tw[80], tw[81]); }
+  Cplx<R> f11;
+  { const int x = g * 20 + 11; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
+    f11 = fx_mul(fx_lanes4_inv(in, g), tw[88], tw[89]); }
+  Cplx<R> f12;
+  { const int x = g * 20 + 12; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
+    f12 = fx_mul(fx_lanes4_inv(in, g), tw[96], tw[97]); }
+  Cplx<R> f13;
+  { const int x = g * 20 + 13; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
+    f13 = fx_mul(fx_lanes4_inv(in, g), tw[104], tw[105]); }
+  Cplx<R> f14;
+  { const int x = g * 20 + 14; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
+    f14 = fx_mul(fx_lanes4_inv(in, g), tw[112], tw[113]); }
+  Cplx<R> f15;
+  { const int x = g * 20 + 15; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
+    f15 = fx_mul(fx_lanes4_inv(in, g), tw[120], tw[121]); }
+  Cplx<R> f16;
+  { const int x = g * 20 + 16; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
+    f16 = fx_mul(fx_lanes4_inv(in, g), tw[128], tw[129]); }
+  Cplx<R> f17;
+  { const int x = g * 20 + 17; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
+    f17 = fx_mul(fx_lanes4_inv(in, g), tw[136], tw[137]); }
+  Cplx<R> f18;
+  { const int x = g * 20 + 18; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
+    f18 = fx_mul(fx_lanes4_inv(in, g), tw[144], tw[145]); }
+  Cplx<R> f19;
+  { const int x = g * 20 + 19; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
+    f19 = fx_mul(fx_lanes4_inv(in, g), tw[152], tw[153]); }
+  fx_r4p(f0, f5, f10, f15);
+  fx_r4p(f1, f6, f11, f16); f6 = fx_mul(f6, R(0.95105651629515353), R(0.3090169943749474)); f11 = fx_mul(f11, R(0.80901699437494745), R(0.58778525229247314)); f16 = fx_mul(f16, R(0.58778525229247314), R(0.80901699437494745));
+  fx_r4p(f2, f7, f12, f17); f7 = fx_mul(f7, R(0.80901699437494745), R(0.58778525229247314)); f12 = fx_mul(f12, R(0.30901699437494745), R(0.95105651629515353)); f17 = fx_mul(f17, R(-0.30901699437494734), R(0.95105651629515364));
+  fx_r4p(f3, f8, f13, f18); f8 = fx_mul(f8, R(0.58778525229247314), R(0.80901699437494745)); f13 = fx_mul(f13, R(-0.30901699437494734), R(0.95105651629515364)); f18 = fx_mul(f18, R(-0.95105651629515353), R(0.30901699437494751));
+  fx_r4p(f4, f9, f14, f19); f9 = fx_mul(f9, R(0.30901699437494745), R(0.95105651629515353)); f14 = fx_mul(f14, R(-0.80901699437494734), R(0.58778525229247325)); f19 = fx_mul(f19, R(-0.80901699437494756), R(-0.58778525229247303));
+  fx_r5(f0, f1, f2, f3, f4, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f5, f6, f7, f8, f9, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f10, f11, f12, f13, f14, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f15, f16, f17, f18, f19, R(0.95105651629515353), R(0.58778525229247325));
+  op(f0, r + 0);
+  op(f1, r + 16);
+  op(f2, r + 32);
+  op(f3, r + 48);
+  op(f4, r + 64);
+  op(f5, r + 4);
+  op(f6, r + 20);
+  op(f7, r + 36);
+  op(f8, r + 52);
+  op(f9, r + 68);
+  op(f10, r + 8);
+  op(f11, r + 24);
+  op(f12, r + 40);
+  op(f13, r + 56);
+  op(f14, r + 72);
+  op(f15, r + 12);
+  op(f16, r + 28);
+  op(f17, r + 44);
+  op(f18, r + 60);
+  op(f19, r + 76);
 }
 
 __device__ const double coop_twd_90[180] = {
@@ -8979,6 +13745,232 @@ __device__ __forceinline__ void coop_x_line_90(Cplx<R>* b, i64 pitch, int mx, in
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
 }
 
+template <class R, class Op>
+__device__ __forceinline__ void coop_x_inv_90(const Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  const R* tw = fx_pick<R>(coop_twf_90, coop_twd_90) + 2 * g;
+  const int r = g;
+  Cplx<R> f0;
+  { const int x = g * 45 + 0; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f0 = fx_mul(fx_lanes2_inv(in, g), tw[0], tw[1]); }
+  Cplx<R> f1;
+  { const int x = g * 45 + 1; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f1 = fx_mul(fx_lanes2_inv(in, g), tw[4], tw[5]); }
+  Cplx<R> f2;
+  { const int x = g * 45 + 2; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f2 = fx_mul(fx_lanes2_inv(in, g), tw[8], tw[9]); }
+  Cplx<R> f3;
+  { const int x = g * 45 + 3; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f3 = fx_mul(fx_lanes2_inv(in, g), tw[12], tw[13]); }
+  Cplx<R> f4;
+  { const int x = g * 45 + 4; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f4 = fx_mul(fx_lanes2_inv(in, g), tw[16], tw[17]); }
+  Cplx<R> f5;
+  { const int x = g * 45 + 5; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f5 = fx_mul(fx_lanes2_inv(in, g), tw[20], tw[21]); }
+  Cplx<R> f6;
+  { const int x = g * 45 + 6; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f6 = fx_mul(fx_lanes2_inv(in, g), tw[24], tw[25]); }
+  Cplx<R> f7;
+  { const int x = g * 45 + 7; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f7 = fx_mul(fx_lanes2_inv(in, g), tw[28], tw[29]); }
+  Cplx<R> f8;
+  { const int x = g * 45 + 8; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f8 = fx_mul(fx_lanes2_inv(in, g), tw[32], tw[33]); }
+  Cplx<R> f9;
+  { const int x = g * 45 + 9; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f9 = fx_mul(fx_lanes2_inv(in, g), tw[36], tw[37]); }
+  Cplx<R> f10;
+  { const int x = g * 45 + 10; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f10 = fx_mul(fx_lanes2_inv(in, g), tw[40], tw[41]); }
+  Cplx<R> f11;
+  { const int x = g * 45 + 11; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f11 = fx_mul(fx_lanes2_inv(in, g), tw[44], tw[45]); }
+  Cplx<R> f12;
+  { const int x = g * 45 + 12; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f12 = fx_mul(fx_lanes2_inv(in, g), tw[48], tw[49]); }
+  Cplx<R> f13;
+  { const int x = g * 45 + 13; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f13 = fx_mul(fx_lanes2_inv(in, g), tw[52], tw[53]); }
+  Cplx<R> f14;
+  { const int x = g * 45 + 14; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f14 = fx_mul(fx_lanes2_inv(in, g), tw[56], tw[57]); }
+  Cplx<R> f15;
+  { const int x = g * 45 + 15; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f15 = fx_mul(fx_lanes2_inv(in, g), tw[60], tw[61]); }
+  Cplx<R> f16;
+  { const int x = g * 45 + 16; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f16 = fx_mul(fx_lanes2_inv(in, g), tw[64], tw[65]); }
+  Cplx<R> f17;
+  { const int x = g * 45 + 17; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f17 = fx_mul(fx_lanes2_inv(in, g), tw[68], tw[69]); }
+  Cplx<R> f18;
+  { const int x = g * 45 + 18; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f18 = fx_mul(fx_lanes2_inv(in, g), tw[72], tw[73]); }
+  Cplx<R> f19;
+  { const int x = g * 45 + 19; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f19 = fx_mul(fx_lanes2_inv(in, g), tw[76], tw[77]); }
+  Cplx<R> f20;
+  { const int x = g * 45 + 20; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f20 = fx_mul(fx_lanes2_inv(in, g), tw[80], tw[81]); }
+  Cplx<R> f21;
+  { const int x = g * 45 + 21; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f21 = fx_mul(fx_lanes2_inv(in, g), tw[84], tw[85]); }
+  Cplx<R> f22;
+  { const int x = g * 45 + 22; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f22 = fx_mul(fx_lanes2_inv(in, g), tw[88], tw[89]); }
+  Cplx<R> f23;
+  { const int x = g * 45 + 23; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f23 = fx_mul(fx_lanes2_inv(in, g), tw[92], tw[93]); }
+  Cplx<R> f24;
+  { const int x = g * 45 + 24; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f24 = fx_mul(fx_lanes2_inv(in, g), tw[96], tw[97]); }
+  Cplx<R> f25;
+  { const int x = g * 45 + 25; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f25 = fx_mul(fx_lanes2_inv(in, g), tw[100], tw[101]); }
+  Cplx<R> f26;
+  { const int x = g * 45 + 26; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f26 = fx_mul(fx_lanes2_inv(in, g), tw[104], tw[105]); }
+  Cplx<R> f27;
+  { const int x = g * 45 + 27; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f27 = fx_mul(fx_lanes2_inv(in, g), tw[108], tw[109]); }
+  Cplx<R> f28;
+  { const int x = g * 45 + 28; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f28 = fx_mul(fx_lanes2_inv(in, g), tw[112], tw[113]); }
+  Cplx<R> f29;
+  { const int x = g * 45 + 29; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f29 = fx_mul(fx_lanes2_inv(in, g), tw[116], tw[117]); }
+  Cplx<R> f30;
+  { const int x = g * 45 + 30; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f30 = fx_mul(fx_lanes2_inv(in, g), tw[120], tw[121]); }
+  Cplx<R> f31;
+  { const int x = g * 45 + 31; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f31 = fx_mul(fx_lanes2_inv(in, g), tw[124], tw[125]); }
+  Cplx<R> f32;
+  { const int x = g * 45 + 32; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f32 = fx_mul(fx_lanes2_inv(in, g), tw[128], tw[129]); }
+  Cplx<R> f33;
+  { const int x = g * 45 + 33; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f33 = fx_mul(fx_lanes2_inv(in, g), tw[132], tw[133]); }
+  Cplx<R> f34;
+  { const int x = g * 45 + 34; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f34 = fx_mul(fx_lanes2_inv(in, g), tw[136], tw[137]); }
+  Cplx<R> f35;
+  { const int x = g * 45 + 35; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f35 = fx_mul(fx_lanes2_inv(in, g), tw[140], tw[141]); }
+  Cplx<R> f36;
+  { const int x = g * 45 + 36; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f36 = fx_mul(fx_lanes2_inv(in, g), tw[144], tw[145]); }
+  Cplx<R> f37;
+  { const int x = g * 45 + 37; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f37 = fx_mul(fx_lanes2_inv(in, g), tw[148], tw[149]); }
+  Cplx<R> f38;
+  { const int x = g * 45 + 38; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f38 = fx_mul(fx_lanes2_inv(in, g), tw[152], tw[153]); }
+  Cplx<R> f39;
+  { const int x = g * 45 + 39; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f39 = fx_mul(fx_lanes2_inv(in, g), tw[156], tw[157]); }
+  Cplx<R> f40;
+  { const int x = g * 45 + 40; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f40 = fx_mul(fx_lanes2_inv(in, g), tw[160], tw[161]); }
+  Cplx<R> f41;
+  { const int x = g * 45 + 41; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f41 = fx_mul(fx_lanes2_inv(in, g), tw[164], tw[165]); }
+  Cplx<R> f42;
+  { const int x = g * 45 + 42; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f42 = fx_mul(fx_lanes2_inv(in, g), tw[168], tw[169]); }
+  Cplx<R> f43;
+  { const int x = g * 45 + 43; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f43 = fx_mul(fx_lanes2_inv(in, g), tw[172], tw[173]); }
+  Cplx<R> f44;
+  { const int x = g * 45 + 44; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
+    f44 = fx_mul(fx_lanes2_inv(in, g), tw[176], tw[177]); }
+  fx_r3(f0, f15, f30, R(0.8660254037844386));
+  fx_r3(f1, f16, f31, R(0.8660254037844386)); f16 = fx_mul(f16, R(0.99026806874157036), R(0.13917310096006544)); f31 = fx_mul(f31, R(0.96126169593831889), R(0.27563735581699916));
+  fx_r3(f2, f17, f32, R(0.8660254037844386)); f17 = fx_mul(f17, R(0.96126169593831889), R(0.27563735581699916)); f32 = fx_mul(f32, R(0.84804809615642596), R(0.5299192642332049));
+  fx_r3(f3, f18, f33, R(0.8660254037844386)); f18 = fx_mul(f18, R(0.91354545764260087), R(0.40673664307580015)); f33 = fx_mul(f33, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r3(f4, f19, f34, R(0.8660254037844386)); f19 = fx_mul(f19, R(0.84804809615642596), R(0.5299192642332049)); f34 = fx_mul(f34, R(0.43837114678907746), R(0.89879404629916704));
+  fx_r3(f5, f20, f35, R(0.8660254037844386)); f20 = fx_mul(f20, R(0.76604444311897801), R(0.64278760968653925)); f35 = fx_mul(f35, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f6, f21, f36, R(0.8660254037844386)); f21 = fx_mul(f21, R(0.66913060635885824), R(0.74314482547739413)); f36 = fx_mul(f36, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r3(f7, f22, f37, R(0.8660254037844386)); f22 = fx_mul(f22, R(0.55919290347074679), R(0.82903757255504174)); f37 = fx_mul(f37, R(-0.37460659341591207), R(0.92718385456678742));
+  fx_r3(f8, f23, f38, R(0.8660254037844386)); f23 = fx_mul(f23, R(0.43837114678907746), R(0.89879404629916704)); f38 = fx_mul(f38, R(-0.61566147532565829), R(0.78801075360672201));
+  fx_r3(f9, f24, f39, R(0.8660254037844386)); f24 = fx_mul(f24, R(0.30901699437494745), R(0.95105651629515353)); f39 = fx_mul(f39, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r3(f10, f25, f40, R(0.8660254037844386)); f25 = fx_mul(f25, R(0.17364817766693041), R(0.98480775301220802)); f40 = fx_mul(f40, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f11, f26, f41, R(0.8660254037844386)); f26 = fx_mul(f26, R(0.03489949670250108), R(0.99939082701909576)); f41 = fx_mul(f41, R(-0.9975640502598242), R(0.069756473744125524));
+  fx_r3(f12, f27, f42, R(0.8660254037844386)); f27 = fx_mul(f27, R(-0.10452846326765333), R(0.9945218953682734)); f42 = fx_mul(f42, R(-0.97814760073380569), R(-0.20791169081775907));
+  fx_r3(f13, f28, f43, R(0.8660254037844386)); f28 = fx_mul(f28, R(-0.24192189559966779), R(0.97029572627599647)); f43 = fx_mul(f43, R(-0.88294759285892688), R(-0.46947156278589086));
+  fx_r3(f14, f29, f44, R(0.8660254037844386)); f29 = fx_mul(f29, R(-0.37460659341591207), R(0.92718385456678742)); f44 = fx_mul(f44, R(-0.71933980033865108), R(-0.69465837045899737));
+  fx_r3(f0, f5, f10, R(0.8660254037844386));
+  fx_r3(f1, f6, f11, R(0.8660254037844386)); f6 = fx_mul(f6, R(0.91354545764260087), R(0.40673664307580015)); f11 = fx_mul(f11, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r3(f2, f7, f12, R(0.8660254037844386)); f7 = fx_mul(f7, R(0.66913060635885824), R(0.74314482547739413)); f12 = fx_mul(f12, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r3(f3, f8, f13, R(0.8660254037844386)); f8 = fx_mul(f8, R(0.30901699437494745), R(0.95105651629515353)); f13 = fx_mul(f13, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r3(f4, f9, f14, R(0.8660254037844386)); f9 = fx_mul(f9, R(-0.10452846326765333), R(0.9945218953682734)); f14 = fx_mul(f14, R(-0.97814760073380569), R(-0.20791169081775907));
+  fx_r5(f0, f1, f2, f3, f4, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f5, f6, f7, f8, f9, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f10, f11, f12, f13, f14, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r3(f15, f20, f25, R(0.8660254037844386));
+  fx_r3(f16, f21, f26, R(0.8660254037844386)); f21 = fx_mul(f21, R(0.91354545764260087), R(0.40673664307580015)); f26 = fx_mul(f26, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r3(f17, f22, f27, R(0.8660254037844386)); f22 = fx_mul(f22, R(0.66913060635885824), R(0.74314482547739413)); f27 = fx_mul(f27, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r3(f18, f23, f28, R(0.8660254037844386)); f23 = fx_mul(f23, R(0.30901699437494745), R(0.95105651629515353)); f28 = fx_mul(f28, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r3(f19, f24, f29, R(0.8660254037844386)); f24 = fx_mul(f24, R(-0.10452846326765333), R(0.9945218953682734)); f29 = fx_mul(f29, R(-0.97814760073380569), R(-0.20791169081775907));
+  fx_r5(f15, f16, f17, f18, f19, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f20, f21, f22, f23, f24, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f25, f26, f27, f28, f29, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r3(f30, f35, f40, R(0.8660254037844386));
+  fx_r3(f31, f36, f41, R(0.8660254037844386)); f36 = fx_mul(f36, R(0.91354545764260087), R(0.40673664307580015)); f41 = fx_mul(f41, R(0.66913060635885824), R(0.74314482547739413));
+  fx_r3(f32, f37, f42, R(0.8660254037844386)); f37 = fx_mul(f37, R(0.66913060635885824), R(0.74314482547739413)); f42 = fx_mul(f42, R(-0.10452846326765333), R(0.9945218953682734));
+  fx_r3(f33, f38, f43, R(0.8660254037844386)); f38 = fx_mul(f38, R(0.30901699437494745), R(0.95105651629515353)); f43 = fx_mul(f43, R(-0.80901699437494734), R(0.58778525229247325));
+  fx_r3(f34, f39, f44, R(0.8660254037844386)); f39 = fx_mul(f39, R(-0.10452846326765333), R(0.9945218953682734)); f44 = fx_mul(f44, R(-0.97814760073380569), R(-0.20791169081775907));
+  fx_r5(f30, f31, f32, f33, f34, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f35, f36, f37, f38, f39, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f40, f41, f42, f43, f44, R(0.95105651629515353), R(0.58778525229247325));
+  op(f0, r + 0);
+  op(f1, r + 18);
+  op(f2, r + 36);
+  op(f3, r + 54);
+  op(f4, r + 72);
+  op(f5, r + 6);
+  op(f6, r + 24);
+  op(f7, r + 42);
+  op(f8, r + 60);
+  op(f9, r + 78);
+  op(f10, r + 12);
+  op(f11, r + 30);
+  op(f12, r + 48);
+  op(f13, r + 66);
+  op(f14, r + 84);
+  op(f15, r + 2);
+  op(f16, r + 20);
+  op(f17, r + 38);
+  op(f18, r + 56);
+  op(f19, r + 74);
+  op(f20, r + 8);
+  op(f21, r + 26);
+  op(f22, r + 44);
+  op(f23, r + 62);
+  op(f24, r + 80);
+  op(f25, r + 14);
+  op(f26, r + 32);
+  op(f27, r + 50);
+  op(f28, r + 68);
+  op(f29, r + 86);
+  op(f30, r + 4);
+  op(f31, r + 22);
+  op(f32, r + 40);
+  op(f33, r + 58);
+  op(f34, r + 76);
+  op(f35, r + 10);
+  op(f36, r + 28);
+  op(f37, r + 46);
+  op(f38, r + 64);
+  op(f39, r + 82);
+  op(f40, r + 16);
+  op(f41, r + 34);
+  op(f42, r + 52);
+  op(f43, r + 70);
+  op(f44, r + 88);
+}
+
 __device__ const double coop_twd_96[192] = {
     1, 0, 1, 0,
     1, 0, 1, 0,
@@ -9306,6 +14298,135 @@ __device__ __forceinline__ void coop_x_line_96(Cplx<R>* b, i64 pitch, int mx, in
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
 }
 
+template <class R, class Op>
+__device__ __forceinline__ void coop_x_inv_96(const Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  const R* tw = fx_pick<R>(coop_twf_96, coop_twd_96) + 2 * g;
+  const int r = g / 2 + 2 * (g % 2);
+  Cplx<R> f0;
+  { const int x = g * 24 + 0; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
+    f0 = fx_mul(fx_lanes4_inv(in, g), tw[0], tw[1]); }
+  Cplx<R> f1;
+  { const int x = g * 24 + 1; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
+    f1 = fx_mul(fx_lanes4_inv(in, g), tw[8], tw[9]); }
+  Cplx<R> f2;
+  { const int x = g * 24 + 2; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
+    f2 = fx_mul(fx_lanes4_inv(in, g), tw[16], tw[17]); }
+  Cplx<R> f3;
+  { const int x = g * 24 + 3; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
+    f3 = fx_mul(fx_lanes4_inv(in, g), tw[24], tw[25]); }
+  Cplx<R> f4;
+  { const int x = g * 24 + 4; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
+    f4 = fx_mul(fx_lanes4_inv(in, g), tw[32], tw[33]); }
+  Cplx<R> f5;
+  { const int x = g * 24 + 5; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
+    f5 = fx_mul(fx_lanes4_inv(in, g), tw[40], tw[41]); }
+  Cplx<R> f6;
+  { const int x = g * 24 + 6; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
+    f6 = fx_mul(fx_lanes4_inv(in, g), tw[48], tw[49]); }
+  Cplx<R> f7;
+  { const int x = g * 24 + 7; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
+    f7 = fx_mul(fx_lanes4_inv(in, g), tw[56], tw[57]); }
+  Cplx<R> f8;
+  { const int x = g * 24 + 8; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
+    f8 = fx_mul(fx_lanes4_inv(in, g), tw[64], tw[65]); }
+  Cplx<R> f9;
+  { const int x = g * 24 + 9; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
+    f9 = fx_mul(fx_lanes4_inv(in, g), tw[72], tw[73]); }
+  Cplx<R> f10;
+  { const int x = g * 24 + 10; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
+    f10 = fx_mul(fx_lanes4_inv(in, g), tw[80], tw[81]); }
+  Cplx<R> f11;
+  { const int x = g * 24 + 11; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
+    f11 = fx_mul(fx_lanes4_inv(in, g), tw[88], tw[89]); }
+  Cplx<R> f12;
+  { const int x = g * 24 + 12; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
+    f12 = fx_mul(fx_lanes4_inv(in, g), tw[96], tw[97]); }
+  Cplx<R> f13;
+  { const int x = g * 24 + 13; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
+    f13 = fx_mul(fx_lanes4_inv(in, g), tw[104], tw[105]); }
+  Cplx<R> f14;
+  { const int x = g * 24 + 14; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
+    f14 = fx_mul(fx_lanes4_inv(in, g), tw[112], tw[113]); }
+  Cplx<R> f15;
+  { const int x = g * 24 + 15; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
+    f15 = fx_mul(fx_lanes4_inv(in, g), tw[120], tw[121]); }
+  Cplx<R> f16;
+  { const int x = g * 24 + 16; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
+    f16 = fx_mul(fx_lanes4_inv(in, g), tw[128], tw[129]); }
+  Cplx<R> f17;
+  { const int x = g * 24 + 17; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
+    f17 = fx_mul(fx_lanes4_inv(in, g), tw[136], tw[137]); }
+  Cplx<R> f18;
+  { const int x = g * 24 + 18; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
+    f18 = fx_mul(fx_lanes4_inv(in, g), tw[144], tw[145]); }
+  Cplx<R> f19;
+  { const int x = g * 24 + 19; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
+    f19 = fx_mul(fx_lanes4_inv(in, g), tw[152], tw[153]); }
+  Cplx<R> f20;
+  { const int x = g * 24 + 20; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
+    f20 = fx_mul(fx_lanes4_inv(in, g), tw[160], tw[161]); }
+  Cplx<R> f21;
+  { const int x = g * 24 + 21; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
+    f21 = fx_mul(fx_lanes4_inv(in, g), tw[168], tw[169]); }
+  Cplx<R> f22;
+  { const int x = g * 24 + 22; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
+    f22 = fx_mul(fx_lanes4_inv(in, g), tw[176], tw[177]); }
+  Cplx<R> f23;
+  { const int x = g * 24 + 23; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
+    f23 = fx_mul(fx_lanes4_inv(in, g), tw[184], tw[185]); }
+  fx_r4p(f0, f6, f12, f18);
+  fx_r4p(f1, f7, f13, f19); f7 = fx_mul(f7, R(0.96592582628906831), R(0.25881904510252074)); f13 = fx_mul(f13, R(0.86602540378443871), R(0.49999999999999994)); f19 = fx_mul(f19, R(0.70710678118654757), R(0.70710678118654746));
+  fx_r4p(f2, f8, f14, f20); f8 = fx_mul(f8, R(0.86602540378443871), R(0.49999999999999994)); f14 = fx_mul(f14, R(0.50000000000000011), R(0.8660254037844386)); f20 = fx_rot(f20);
+  fx_r4p(f3, f9, f15, f21); f9 = fx_mul(f9, R(0.70710678118654757), R(0.70710678118654746)); f15 = fx_rot(f15); f21 = fx_mul(f21, R(-0.70710678118654746), R(0.70710678118654757));
+  fx_r4p(f4, f10, f16, f22); f10 = fx_mul(f10, R(0.50000000000000011), R(0.8660254037844386)); f16 = fx_mul(f16, R(-0.49999999999999978), R(0.86602540378443871)); f22 = fx_neg(f22);
+  fx_r4p(f5, f11, f17, f23); f11 = fx_mul(f11, R(0.25881904510252074), R(0.96592582628906831)); f17 = fx_mul(f17, R(-0.86602540378443871), R(0.49999999999999994)); f23 = fx_mul(f23, R(-0.70710678118654791), R(-0.70710678118654713));
+  fx_r2(f0, f3);
+  fx_r2(f1, f4); f4 = fx_mul(f4, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f2, f5); f5 = fx_mul(f5, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r3(f0, f1, f2, R(0.8660254037844386));
+  fx_r3(f3, f4, f5, R(0.8660254037844386));
+  fx_r2(f6, f9);
+  fx_r2(f7, f10); f10 = fx_mul(f10, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f8, f11); f11 = fx_mul(f11, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r3(f6, f7, f8, R(0.8660254037844386));
+  fx_r3(f9, f10, f11, R(0.8660254037844386));
+  fx_r2(f12, f15);
+  fx_r2(f13, f16); f16 = fx_mul(f16, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f14, f17); f17 = fx_mul(f17, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r3(f12, f13, f14, R(0.8660254037844386));
+  fx_r3(f15, f16, f17, R(0.8660254037844386));
+  fx_r2(f18, f21);
+  fx_r2(f19, f22); f22 = fx_mul(f22, R(0.50000000000000011), R(0.8660254037844386));
+  fx_r2(f20, f23); f23 = fx_mul(f23, R(-0.49999999999999978), R(0.86602540378443871));
+  fx_r3(f18, f19, f20, R(0.8660254037844386));
+  fx_r3(f21, f22, f23, R(0.8660254037844386));
+  op(f0, r + 0);
+  op(f1, r + 32);
+  op(f2, r + 64);
+  op(f3, r + 16);
+  op(f4, r + 48);
+  op(f5, r + 80);
+  op(f6, r + 4);
+  op(f7, r + 36);
+  op(f8, r + 68);
+  op(f9, r + 20);
+  op(f10, r + 52);
+  op(f11, r + 84);
+  op(f12, r + 8);
+  op(f13, r + 40);
+  op(f14, r + 72);
+  op(f15, r + 24);
+  op(f16, r + 56);
+  op(f17, r + 88);
+  op(f18, r + 12);
+  op(f19, r + 44);
+  op(f20, r + 76);
+  op(f21, r + 28);
+  op(f22, r + 60);
+  op(f23, r + 92);
+}
+
 __device__ const double coop_twd_100[200] = {
     1, 0, 1, 0,
     1, 0, 1, 0,
@@ -9610,6 +14731,123 @@ __device__ __forceinline__ void coop_x_line_100(Cplx<R>* b, i64 pitch, int mx, i
   { const int x = g * 25 + 24;
     const Cplx<R> v = fx_lanes4_fwd(fx_mul(f24, tw[192], -tw[193]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void coop_x_inv_100(const Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  const R* tw = fx_pick<R>(coop_twf_100, coop_twd_100) + 2 * g;
+  const int r = g / 2 + 2 * (g % 2);
+  Cplx<R> f0;
+  { const int x = g * 25 + 0; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f0 = fx_mul(fx_lanes4_inv(in, g), tw[0], tw[1]); }
+  Cplx<R> f1;
+  { const int x = g * 25 + 1; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f1 = fx_mul(fx_lanes4_inv(in, g), tw[8], tw[9]); }
+  Cplx<R> f2;
+  { const int x = g * 25 + 2; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f2 = fx_mul(fx_lanes4_inv(in, g), tw[16], tw[17]); }
+  Cplx<R> f3;
+  { const int x = g * 25 + 3; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f3 = fx_mul(fx_lanes4_inv(in, g), tw[24], tw[25]); }
+  Cplx<R> f4;
+  { const int x = g * 25 + 4; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f4 = fx_mul(fx_lanes4_inv(in, g), tw[32], tw[33]); }
+  Cplx<R> f5;
+  { const int x = g * 25 + 5; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f5 = fx_mul(fx_lanes4_inv(in, g), tw[40], tw[41]); }
+  Cplx<R> f6;
+  { const int x = g * 25 + 6; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f6 = fx_mul(fx_lanes4_inv(in, g), tw[48], tw[49]); }
+  Cplx<R> f7;
+  { const int x = g * 25 + 7; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f7 = fx_mul(fx_lanes4_inv(in, g), tw[56], tw[57]); }
+  Cplx<R> f8;
+  { const int x = g * 25 + 8; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f8 = fx_mul(fx_lanes4_inv(in, g), tw[64], tw[65]); }
+  Cplx<R> f9;
+  { const int x = g * 25 + 9; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f9 = fx_mul(fx_lanes4_inv(in, g), tw[72], tw[73]); }
+  Cplx<R> f10;
+  { const int x = g * 25 + 10; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f10 = fx_mul(fx_lanes4_inv(in, g), tw[80], tw[81]); }
+  Cplx<R> f11;
+  { const int x = g * 25 + 11; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f11 = fx_mul(fx_lanes4_inv(in, g), tw[88], tw[89]); }
+  Cplx<R> f12;
+  { const int x = g * 25 + 12; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f12 = fx_mul(fx_lanes4_inv(in, g), tw[96], tw[97]); }
+  Cplx<R> f13;
+  { const int x = g * 25 + 13; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f13 = fx_mul(fx_lanes4_inv(in, g), tw[104], tw[105]); }
+  Cplx<R> f14;
+  { const int x = g * 25 + 14; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f14 = fx_mul(fx_lanes4_inv(in, g), tw[112], tw[113]); }
+  Cplx<R> f15;
+  { const int x = g * 25 + 15; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f15 = fx_mul(fx_lanes4_inv(in, g), tw[120], tw[121]); }
+  Cplx<R> f16;
+  { const int x = g * 25 + 16; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f16 = fx_mul(fx_lanes4_inv(in, g), tw[128], tw[129]); }
+  Cplx<R> f17;
+  { const int x = g * 25 + 17; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f17 = fx_mul(fx_lanes4_inv(in, g), tw[136], tw[137]); }
+  Cplx<R> f18;
+  { const int x = g * 25 + 18; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f18 = fx_mul(fx_lanes4_inv(in, g), tw[144], tw[145]); }
+  Cplx<R> f19;
+  { const int x = g * 25 + 19; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f19 = fx_mul(fx_lanes4_inv(in, g), tw[152], tw[153]); }
+  Cplx<R> f20;
+  { const int x = g * 25 + 20; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f20 = fx_mul(fx_lanes4_inv(in, g), tw[160], tw[161]); }
+  Cplx<R> f21;
+  { const int x = g * 25 + 21; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f21 = fx_mul(fx_lanes4_inv(in, g), tw[168], tw[169]); }
+  Cplx<R> f22;
+  { const int x = g * 25 + 22; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f22 = fx_mul(fx_lanes4_inv(in, g), tw[176], tw[177]); }
+  Cplx<R> f23;
+  { const int x = g * 25 + 23; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f23 = fx_mul(fx_lanes4_inv(in, g), tw[184], tw[185]); }
+  Cplx<R> f24;
+  { const int x = g * 25 + 24; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
+    f24 = fx_mul(fx_lanes4_inv(in, g), tw[192], tw[193]); }
+  fx_r5(f0, f5, f10, f15, f20, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f1, f6, f11, f16, f21, R(0.95105651629515353), R(0.58778525229247325)); f6 = fx_mul(f6, R(0.96858316112863108), R(0.24868988716485479)); f11 = fx_mul(f11, R(0.87630668004386358), R(0.48175367410171532)); f16 = fx_mul(f16, R(0.72896862742141155), R(0.68454710592868862)); f21 = fx_mul(f21, R(0.53582679497899655), R(0.84432792550201508));
+  fx_r5(f2, f7, f12, f17, f22, R(0.95105651629515353), R(0.58778525229247325)); f7 = fx_mul(f7, R(0.87630668004386358), R(0.48175367410171532)); f12 = fx_mul(f12, R(0.53582679497899655), R(0.84432792550201508)); f17 = fx_mul(f17, R(0.062790519529313527), R(0.99802672842827156)); f22 = fx_mul(f22, R(-0.42577929156507272), R(0.90482705246601947));
+  fx_r5(f3, f8, f13, f18, f23, R(0.95105651629515353), R(0.58778525229247325)); f8 = fx_mul(f8, R(0.72896862742141155), R(0.68454710592868862)); f13 = fx_mul(f13, R(0.062790519529313527), R(0.99802672842827156)); f18 = fx_mul(f18, R(-0.63742398974868975), R(0.77051324277578925)); f23 = fx_mul(f23, R(-0.99211470131447776), R(0.12533323356430454));
+  fx_r5(f4, f9, f14, f19, f24, R(0.95105651629515353), R(0.58778525229247325)); f9 = fx_mul(f9, R(0.53582679497899655), R(0.84432792550201508)); f14 = fx_mul(f14, R(-0.42577929156507272), R(0.90482705246601947)); f19 = fx_mul(f19, R(-0.99211470131447776), R(0.12533323356430454)); f24 = fx_mul(f24, R(-0.63742398974868952), R(-0.77051324277578936));
+  fx_r5(f0, f1, f2, f3, f4, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f5, f6, f7, f8, f9, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f10, f11, f12, f13, f14, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f15, f16, f17, f18, f19, R(0.95105651629515353), R(0.58778525229247325));
+  fx_r5(f20, f21, f22, f23, f24, R(0.95105651629515353), R(0.58778525229247325));
+  op(f0, r + 0);
+  op(f1, r + 20);
+  op(f2, r + 40);
+  op(f3, r + 60);
+  op(f4, r + 80);
+  op(f5, r + 4);
+  op(f6, r + 24);
+  op(f7, r + 44);
+  op(f8, r + 64);
+  op(f9, r + 84);
+  op(f10, r + 8);
+  op(f11, r + 28);
+  op(f12, r + 48);
+  op(f13, r + 68);
+  op(f14, r + 88);
+  op(f15, r + 12);
+  op(f16, r + 32);
+  op(f17, r + 52);
+  op(f18, r + 72);
+  op(f19, r + 92);
+  op(f20, r + 16);
+  op(f21, r + 36);
+  op(f22, r + 56);
+  op(f23, r + 76);
+  op(f24, r + 96);
 }
 
 __device__ const double coop_twd_108[216] = {
@@ -9972,6 +15210,148 @@ __device__ __forceinline__ void coop_x_line_108(Cplx<R>* b, i64 pitch, int mx, i
   { const int x = g * 27 + 26;
     const Cplx<R> v = fx_lanes4_fwd(fx_mul(f26, tw[208], -tw[209]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
+}
+
+template <class R, class Op>
+__device__ __forceinline__ void coop_x_inv_108(const Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {
+  const Cplx<R> zero{0, 0};
+  const R* tw = fx_pick<R>(coop_twf_108, coop_twd_108) + 2 * g;
+  const int r = g / 2 + 2 * (g % 2);
+  Cplx<R> f0;
+  { const int x = g * 27 + 0; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f0 = fx_mul(fx_lanes4_inv(in, g), tw[0], tw[1]); }
+  Cplx<R> f1;
+  { const int x = g * 27 + 1; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f1 = fx_mul(fx_lanes4_inv(in, g), tw[8], tw[9]); }
+  Cplx<R> f2;
+  { const int x = g * 27 + 2; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f2 = fx_mul(fx_lanes4_inv(in, g), tw[16], tw[17]); }
+  Cplx<R> f3;
+  { const int x = g * 27 + 3; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f3 = fx_mul(fx_lanes4_inv(in, g), tw[24], tw[25]); }
+  Cplx<R> f4;
+  { const int x = g * 27 + 4; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f4 = fx_mul(fx_lanes4_inv(in, g), tw[32], tw[33]); }
+  Cplx<R> f5;
+  { const int x = g * 27 + 5; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f5 = fx_mul(fx_lanes4_inv(in, g), tw[40], tw[41]); }
+  Cplx<R> f6;
+  { const int x = g * 27 + 6; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f6 = fx_mul(fx_lanes4_inv(in, g), tw[48], tw[49]); }
+  Cplx<R> f7;
+  { const int x = g * 27 + 7; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f7 = fx_mul(fx_lanes4_inv(in, g), tw[56], tw[57]); }
+  Cplx<R> f8;
+  { const int x = g * 27 + 8; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f8 = fx_mul(fx_lanes4_inv(in, g), tw[64], tw[65]); }
+  Cplx<R> f9;
+  { const int x = g * 27 + 9; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f9 = fx_mul(fx_lanes4_inv(in, g), tw[72], tw[73]); }
+  Cplx<R> f10;
+  { const int x = g * 27 + 10; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f10 = fx_mul(fx_lanes4_inv(in, g), tw[80], tw[81]); }
+  Cplx<R> f11;
+  { const int x = g * 27 + 11; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f11 = fx_mul(fx_lanes4_inv(in, g), tw[88], tw[89]); }
+  Cplx<R> f12;
+  { const int x = g * 27 + 12; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f12 = fx_mul(fx_lanes4_inv(in, g), tw[96], tw[97]); }
+  Cplx<R> f13;
+  { const int x = g * 27 + 13; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f13 = fx_mul(fx_lanes4_inv(in, g), tw[104], tw[105]); }
+  Cplx<R> f14;
+  { const int x = g * 27 + 14; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f14 = fx_mul(fx_lanes4_inv(in, g), tw[112], tw[113]); }
+  Cplx<R> f15;
+  { const int x = g * 27 + 15; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f15 = fx_mul(fx_lanes4_inv(in, g), tw[120], tw[121]); }
+  Cplx<R> f16;
+  { const int x = g * 27 + 16; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f16 = fx_mul(fx_lanes4_inv(in, g), tw[128], tw[129]); }
+  Cplx<R> f17;
+  { const int x = g * 27 + 17; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f17 = fx_mul(fx_lanes4_inv(in, g), tw[136], tw[137]); }
+  Cplx<R> f18;
+  { const int x = g * 27 + 18; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f18 = fx_mul(fx_lanes4_inv(in, g), tw[144], tw[145]); }
+  Cplx<R> f19;
+  { const int x = g * 27 + 19; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f19 = fx_mul(fx_lanes4_inv(in, g), tw[152], tw[153]); }
+  Cplx<R> f20;
+  { const int x = g * 27 + 20; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f20 = fx_mul(fx_lanes4_inv(in, g), tw[160], tw[161]); }
+  Cplx<R> f21;
+  { const int x = g * 27 + 21; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f21 = fx_mul(fx_lanes4_inv(in, g), tw[168], tw[169]); }
+  Cplx<R> f22;
+  { const int x = g * 27 + 22; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f22 = fx_mul(fx_lanes4_inv(in, g), tw[176], tw[177]); }
+  Cplx<R> f23;
+  { const int x = g * 27 + 23; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f23 = fx_mul(fx_lanes4_inv(in, g), tw[184], tw[185]); }
+  Cplx<R> f24;
+  { const int x = g * 27 + 24; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f24 = fx_mul(fx_lanes4_inv(in, g), tw[192], tw[193]); }
+  Cplx<R> f25;
+  { const int x = g * 27 + 25; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f25 = fx_mul(fx_lanes4_inv(in, g), tw[200], tw[201]); }
+  Cplx<R> f26;
+  { const int x = g * 27 + 26; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
+    f26 = fx_mul(fx_lanes4_inv(in, g), tw[208], tw[209]); }
+  fx_r3(f0, f9, f18, R(0.8660254037844386));
+  fx_r3(f1, f10, f19, R(0.8660254037844386)); f10 = fx_mul(f10, R(0.97304487057982381), R(0.23061587074244017)); f19 = fx_mul(f19, R(0.89363264032341228), R(0.44879918020046217));
+  fx_r3(f2, f11, f20, R(0.8660254037844386)); f11 = fx_mul(f11, R(0.89363264032341228), R(0.44879918020046217)); f20 = fx_mul(f20, R(0.59715859170278618), R(0.80212319275504373));
+  fx_r3(f3, f12, f21, R(0.8660254037844386)); f12 = fx_mul(f12, R(0.76604444311897801), R(0.64278760968653925)); f21 = fx_mul(f21, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f4, f13, f22, R(0.8660254037844386)); f13 = fx_mul(f13, R(0.59715859170278618), R(0.80212319275504373)); f22 = fx_mul(f22, R(-0.28680323271109021), R(0.9579895123154889));
+  fx_r3(f5, f14, f23, R(0.8660254037844386)); f14 = fx_mul(f14, R(0.3960797660391569), R(0.918216106880274)); f23 = fx_mul(f23, R(-0.68624163786873349), R(0.72737364157304885));
+  fx_r3(f6, f15, f24, R(0.8660254037844386)); f15 = fx_mul(f15, R(0.17364817766693041), R(0.98480775301220802)); f24 = fx_mul(f24, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f7, f16, f25, R(0.8660254037844386)); f16 = fx_mul(f16, R(-0.058144828910475774), R(0.99830815827126818)); f25 = fx_mul(f25, R(-0.99323835774194302), R(-0.11609291412523012));
+  fx_r3(f8, f17, f26, R(0.8660254037844386)); f17 = fx_mul(f17, R(-0.28680323271109021), R(0.9579895123154889)); f26 = fx_mul(f26, R(-0.83548781141293649), R(-0.54950897807080601));
+  fx_r3(f0, f3, f6, R(0.8660254037844386));
+  fx_r3(f1, f4, f7, R(0.8660254037844386)); f4 = fx_mul(f4, R(0.76604444311897801), R(0.64278760968653925)); f7 = fx_mul(f7, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f2, f5, f8, R(0.8660254037844386)); f5 = fx_mul(f5, R(0.17364817766693041), R(0.98480775301220802)); f8 = fx_mul(f8, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f0, f1, f2, R(0.8660254037844386));
+  fx_r3(f3, f4, f5, R(0.8660254037844386));
+  fx_r3(f6, f7, f8, R(0.8660254037844386));
+  fx_r3(f9, f12, f15, R(0.8660254037844386));
+  fx_r3(f10, f13, f16, R(0.8660254037844386)); f13 = fx_mul(f13, R(0.76604444311897801), R(0.64278760968653925)); f16 = fx_mul(f16, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f11, f14, f17, R(0.8660254037844386)); f14 = fx_mul(f14, R(0.17364817766693041), R(0.98480775301220802)); f17 = fx_mul(f17, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f9, f10, f11, R(0.8660254037844386));
+  fx_r3(f12, f13, f14, R(0.8660254037844386));
+  fx_r3(f15, f16, f17, R(0.8660254037844386));
+  fx_r3(f18, f21, f24, R(0.8660254037844386));
+  fx_r3(f19, f22, f25, R(0.8660254037844386)); f22 = fx_mul(f22, R(0.76604444311897801), R(0.64278760968653925)); f25 = fx_mul(f25, R(0.17364817766693041), R(0.98480775301220802));
+  fx_r3(f20, f23, f26, R(0.8660254037844386)); f23 = fx_mul(f23, R(0.17364817766693041), R(0.98480775301220802)); f26 = fx_mul(f26, R(-0.93969262078590832), R(0.34202014332566888));
+  fx_r3(f18, f19, f20, R(0.8660254037844386));
+  fx_r3(f21, f22, f23, R(0.8660254037844386));
+  fx_r3(f24, f25, f26, R(0.8660254037844386));
+  op(f0, r + 0);
+  op(f1, r + 36);
+  op(f2, r + 72);
+  op(f3, r + 12);
+  op(f4, r + 48);
+  op(f5, r + 84);
+  op(f6, r + 24);
+  op(f7, r + 60);
+  op(f8, r + 96);
+  op(f9, r + 4);
+  op(f10, r + 40);
+  op(f11, r + 76);
+  op(f12, r + 16);
+  op(f13, r + 52);
+  op(f14, r + 88);
+  op(f15, r + 28);
+  op(f16, r + 64);
+  op(f17, r + 100);
+  op(f18, r + 8);
+  op(f19, r + 44);
+  op(f20, r + 80);
+  op(f21, r + 20);
+  op(f22, r + 56);
+  op(f23, r + 92);
+  op(f24, r + 32);
+  op(f25, r + 68);
+  op(f26, r + 104);
 }
 
 inline constexpr int kLengths[] = {16, 18, 20, 24, 25, 27, 30, 32, 36, 40, 45, 48, 50, 54, 60, 64, 72, 75, 80, 81, 90, 96, 100, 108};
@@ -10561,6 +15941,893 @@ void launch_pair(const Device& dev, int nx, Cplx<R>* box, i64 nb, i64 yz, int mx
                         PairOp<R>{field + ((first + j) / per_field) * n + ry, yz, psi});
       });
       break;
+    default:
+      LDFT_FAIL("no fused x transform of length " << nx);
+  }
+}
+
+// The density of nbox complex wavefunctions whose y-z transforms are done (box laid out [x][box][ny nz]):
+// partial g of ngroup gets w[j] |psi_j|^2 of the grids j = g (mod ngroup), in that order: partial 0 is
+// rho, partial g > 0 is part + (g - 1) n. One thread (or lane group, coop) per (partial, y, z).
+template <class R>
+void launch_density(const Device& dev, int nx, const Cplx<R>* box, i64 nbox, i64 yz, int mx, double* rho,
+                    double* part, int ngroup, i64 n, const double* w, bool coop) {
+  const i64 pitch = nbox * yz, lines = ngroup * yz;
+  const int rounds = static_cast<int>((nbox + ngroup - 1) / ngroup);
+  if (coop) {
+    switch (nx) {
+      case 40:
+        parallel_for(dev, 32 * ((lines + 7) / 8), [=] __device__(i64 i) {
+          const int lane = static_cast<int>(i & 31);
+          const i64 line = (i >> 5) * 8 + lane % 8;
+          const bool valid = line < lines;
+          const int g = valid ? static_cast<int>(line / yz) : 0;
+          const i64 ry = valid ? line % yz : 0;
+          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)
+          for (int r = 0; r < rounds; ++r) {
+            const i64 j = g + static_cast<i64>(r) * ngroup;
+            const bool on = valid && j < nbox;
+            coop_x_inv_40(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / 8,
+                           DensityOp<R>{acc, yz, on ? w[j] : 0.0});
+          }
+        });
+        return;
+      case 48:
+        parallel_for(dev, 32 * ((lines + 7) / 8), [=] __device__(i64 i) {
+          const int lane = static_cast<int>(i & 31);
+          const i64 line = (i >> 5) * 8 + lane % 8;
+          const bool valid = line < lines;
+          const int g = valid ? static_cast<int>(line / yz) : 0;
+          const i64 ry = valid ? line % yz : 0;
+          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)
+          for (int r = 0; r < rounds; ++r) {
+            const i64 j = g + static_cast<i64>(r) * ngroup;
+            const bool on = valid && j < nbox;
+            coop_x_inv_48(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / 8,
+                           DensityOp<R>{acc, yz, on ? w[j] : 0.0});
+          }
+        });
+        return;
+      case 50:
+        parallel_for(dev, 32 * ((lines + 15) / 16), [=] __device__(i64 i) {
+          const int lane = static_cast<int>(i & 31);
+          const i64 line = (i >> 5) * 16 + lane % 16;
+          const bool valid = line < lines;
+          const int g = valid ? static_cast<int>(line / yz) : 0;
+          const i64 ry = valid ? line % yz : 0;
+          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)
+          for (int r = 0; r < rounds; ++r) {
+            const i64 j = g + static_cast<i64>(r) * ngroup;
+            const bool on = valid && j < nbox;
+            coop_x_inv_50(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / 16,
+                           DensityOp<R>{acc, yz, on ? w[j] : 0.0});
+          }
+        });
+        return;
+      case 54:
+        parallel_for(dev, 32 * ((lines + 15) / 16), [=] __device__(i64 i) {
+          const int lane = static_cast<int>(i & 31);
+          const i64 line = (i >> 5) * 16 + lane % 16;
+          const bool valid = line < lines;
+          const int g = valid ? static_cast<int>(line / yz) : 0;
+          const i64 ry = valid ? line % yz : 0;
+          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)
+          for (int r = 0; r < rounds; ++r) {
+            const i64 j = g + static_cast<i64>(r) * ngroup;
+            const bool on = valid && j < nbox;
+            coop_x_inv_54(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / 16,
+                           DensityOp<R>{acc, yz, on ? w[j] : 0.0});
+          }
+        });
+        return;
+      case 60:
+        parallel_for(dev, 32 * ((lines + 7) / 8), [=] __device__(i64 i) {
+          const int lane = static_cast<int>(i & 31);
+          const i64 line = (i >> 5) * 8 + lane % 8;
+          const bool valid = line < lines;
+          const int g = valid ? static_cast<int>(line / yz) : 0;
+          const i64 ry = valid ? line % yz : 0;
+          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)
+          for (int r = 0; r < rounds; ++r) {
+            const i64 j = g + static_cast<i64>(r) * ngroup;
+            const bool on = valid && j < nbox;
+            coop_x_inv_60(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / 8,
+                           DensityOp<R>{acc, yz, on ? w[j] : 0.0});
+          }
+        });
+        return;
+      case 64:
+        parallel_for(dev, 32 * ((lines + 7) / 8), [=] __device__(i64 i) {
+          const int lane = static_cast<int>(i & 31);
+          const i64 line = (i >> 5) * 8 + lane % 8;
+          const bool valid = line < lines;
+          const int g = valid ? static_cast<int>(line / yz) : 0;
+          const i64 ry = valid ? line % yz : 0;
+          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)
+          for (int r = 0; r < rounds; ++r) {
+            const i64 j = g + static_cast<i64>(r) * ngroup;
+            const bool on = valid && j < nbox;
+            coop_x_inv_64(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / 8,
+                           DensityOp<R>{acc, yz, on ? w[j] : 0.0});
+          }
+        });
+        return;
+      case 72:
+        parallel_for(dev, 32 * ((lines + 7) / 8), [=] __device__(i64 i) {
+          const int lane = static_cast<int>(i & 31);
+          const i64 line = (i >> 5) * 8 + lane % 8;
+          const bool valid = line < lines;
+          const int g = valid ? static_cast<int>(line / yz) : 0;
+          const i64 ry = valid ? line % yz : 0;
+          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)
+          for (int r = 0; r < rounds; ++r) {
+            const i64 j = g + static_cast<i64>(r) * ngroup;
+            const bool on = valid && j < nbox;
+            coop_x_inv_72(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / 8,
+                           DensityOp<R>{acc, yz, on ? w[j] : 0.0});
+          }
+        });
+        return;
+      case 80:
+        parallel_for(dev, 32 * ((lines + 7) / 8), [=] __device__(i64 i) {
+          const int lane = static_cast<int>(i & 31);
+          const i64 line = (i >> 5) * 8 + lane % 8;
+          const bool valid = line < lines;
+          const int g = valid ? static_cast<int>(line / yz) : 0;
+          const i64 ry = valid ? line % yz : 0;
+          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)
+          for (int r = 0; r < rounds; ++r) {
+            const i64 j = g + static_cast<i64>(r) * ngroup;
+            const bool on = valid && j < nbox;
+            coop_x_inv_80(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / 8,
+                           DensityOp<R>{acc, yz, on ? w[j] : 0.0});
+          }
+        });
+        return;
+      case 90:
+        parallel_for(dev, 32 * ((lines + 15) / 16), [=] __device__(i64 i) {
+          const int lane = static_cast<int>(i & 31);
+          const i64 line = (i >> 5) * 16 + lane % 16;
+          const bool valid = line < lines;
+          const int g = valid ? static_cast<int>(line / yz) : 0;
+          const i64 ry = valid ? line % yz : 0;
+          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)
+          for (int r = 0; r < rounds; ++r) {
+            const i64 j = g + static_cast<i64>(r) * ngroup;
+            const bool on = valid && j < nbox;
+            coop_x_inv_90(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / 16,
+                           DensityOp<R>{acc, yz, on ? w[j] : 0.0});
+          }
+        });
+        return;
+      case 96:
+        parallel_for(dev, 32 * ((lines + 7) / 8), [=] __device__(i64 i) {
+          const int lane = static_cast<int>(i & 31);
+          const i64 line = (i >> 5) * 8 + lane % 8;
+          const bool valid = line < lines;
+          const int g = valid ? static_cast<int>(line / yz) : 0;
+          const i64 ry = valid ? line % yz : 0;
+          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)
+          for (int r = 0; r < rounds; ++r) {
+            const i64 j = g + static_cast<i64>(r) * ngroup;
+            const bool on = valid && j < nbox;
+            coop_x_inv_96(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / 8,
+                           DensityOp<R>{acc, yz, on ? w[j] : 0.0});
+          }
+        });
+        return;
+      case 100:
+        parallel_for(dev, 32 * ((lines + 7) / 8), [=] __device__(i64 i) {
+          const int lane = static_cast<int>(i & 31);
+          const i64 line = (i >> 5) * 8 + lane % 8;
+          const bool valid = line < lines;
+          const int g = valid ? static_cast<int>(line / yz) : 0;
+          const i64 ry = valid ? line % yz : 0;
+          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)
+          for (int r = 0; r < rounds; ++r) {
+            const i64 j = g + static_cast<i64>(r) * ngroup;
+            const bool on = valid && j < nbox;
+            coop_x_inv_100(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / 8,
+                           DensityOp<R>{acc, yz, on ? w[j] : 0.0});
+          }
+        });
+        return;
+      case 108:
+        parallel_for(dev, 32 * ((lines + 7) / 8), [=] __device__(i64 i) {
+          const int lane = static_cast<int>(i & 31);
+          const i64 line = (i >> 5) * 8 + lane % 8;
+          const bool valid = line < lines;
+          const int g = valid ? static_cast<int>(line / yz) : 0;
+          const i64 ry = valid ? line % yz : 0;
+          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)
+          for (int r = 0; r < rounds; ++r) {
+            const i64 j = g + static_cast<i64>(r) * ngroup;
+            const bool on = valid && j < nbox;
+            coop_x_inv_108(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / 8,
+                           DensityOp<R>{acc, yz, on ? w[j] : 0.0});
+          }
+        });
+        return;
+      default:
+        LDFT_FAIL("no lane-split x transform of length " << nx);
+    }
+  }
+  switch (nx) {
+    case 16:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        for (i64 j = g; j < nbox; j += ngroup)
+          fused_x_inv_16(box + j * yz + ry, pitch, mx, DensityOp<R>{acc, yz, w[j]});
+      });
+      return;
+    case 18:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        for (i64 j = g; j < nbox; j += ngroup)
+          fused_x_inv_18(box + j * yz + ry, pitch, mx, DensityOp<R>{acc, yz, w[j]});
+      });
+      return;
+    case 20:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        for (i64 j = g; j < nbox; j += ngroup)
+          fused_x_inv_20(box + j * yz + ry, pitch, mx, DensityOp<R>{acc, yz, w[j]});
+      });
+      return;
+    case 24:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        for (i64 j = g; j < nbox; j += ngroup)
+          fused_x_inv_24(box + j * yz + ry, pitch, mx, DensityOp<R>{acc, yz, w[j]});
+      });
+      return;
+    case 25:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        for (i64 j = g; j < nbox; j += ngroup)
+          fused_x_inv_25(box + j * yz + ry, pitch, mx, DensityOp<R>{acc, yz, w[j]});
+      });
+      return;
+    case 27:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        for (i64 j = g; j < nbox; j += ngroup)
+          fused_x_inv_27(box + j * yz + ry, pitch, mx, DensityOp<R>{acc, yz, w[j]});
+      });
+      return;
+    case 30:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        for (i64 j = g; j < nbox; j += ngroup)
+          fused_x_inv_30(box + j * yz + ry, pitch, mx, DensityOp<R>{acc, yz, w[j]});
+      });
+      return;
+    case 32:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        for (i64 j = g; j < nbox; j += ngroup)
+          fused_x_inv_32(box + j * yz + ry, pitch, mx, DensityOp<R>{acc, yz, w[j]});
+      });
+      return;
+    case 36:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        for (i64 j = g; j < nbox; j += ngroup)
+          fused_x_inv_36(box + j * yz + ry, pitch, mx, DensityOp<R>{acc, yz, w[j]});
+      });
+      return;
+    case 40:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        for (i64 j = g; j < nbox; j += ngroup)
+          fused_x_inv_40(box + j * yz + ry, pitch, mx, DensityOp<R>{acc, yz, w[j]});
+      });
+      return;
+    case 45:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        for (i64 j = g; j < nbox; j += ngroup)
+          fused_x_inv_45(box + j * yz + ry, pitch, mx, DensityOp<R>{acc, yz, w[j]});
+      });
+      return;
+    case 48:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        for (i64 j = g; j < nbox; j += ngroup)
+          fused_x_inv_48(box + j * yz + ry, pitch, mx, DensityOp<R>{acc, yz, w[j]});
+      });
+      return;
+    case 50:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        for (i64 j = g; j < nbox; j += ngroup)
+          fused_x_inv_50(box + j * yz + ry, pitch, mx, DensityOp<R>{acc, yz, w[j]});
+      });
+      return;
+    case 54:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        for (i64 j = g; j < nbox; j += ngroup)
+          fused_x_inv_54(box + j * yz + ry, pitch, mx, DensityOp<R>{acc, yz, w[j]});
+      });
+      return;
+    case 60:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        for (i64 j = g; j < nbox; j += ngroup)
+          fused_x_inv_60(box + j * yz + ry, pitch, mx, DensityOp<R>{acc, yz, w[j]});
+      });
+      return;
+    case 64:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        for (i64 j = g; j < nbox; j += ngroup)
+          fused_x_inv_64(box + j * yz + ry, pitch, mx, DensityOp<R>{acc, yz, w[j]});
+      });
+      return;
+    case 72:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        for (i64 j = g; j < nbox; j += ngroup)
+          fused_x_inv_72(box + j * yz + ry, pitch, mx, DensityOp<R>{acc, yz, w[j]});
+      });
+      return;
+    case 75:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        for (i64 j = g; j < nbox; j += ngroup)
+          fused_x_inv_75(box + j * yz + ry, pitch, mx, DensityOp<R>{acc, yz, w[j]});
+      });
+      return;
+    case 80:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        for (i64 j = g; j < nbox; j += ngroup)
+          fused_x_inv_80(box + j * yz + ry, pitch, mx, DensityOp<R>{acc, yz, w[j]});
+      });
+      return;
+    case 81:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        for (i64 j = g; j < nbox; j += ngroup)
+          fused_x_inv_81(box + j * yz + ry, pitch, mx, DensityOp<R>{acc, yz, w[j]});
+      });
+      return;
+    case 90:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        for (i64 j = g; j < nbox; j += ngroup)
+          fused_x_inv_90(box + j * yz + ry, pitch, mx, DensityOp<R>{acc, yz, w[j]});
+      });
+      return;
+    case 96:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        for (i64 j = g; j < nbox; j += ngroup)
+          fused_x_inv_96(box + j * yz + ry, pitch, mx, DensityOp<R>{acc, yz, w[j]});
+      });
+      return;
+    case 100:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        for (i64 j = g; j < nbox; j += ngroup)
+          fused_x_inv_100(box + j * yz + ry, pitch, mx, DensityOp<R>{acc, yz, w[j]});
+      });
+      return;
+    case 108:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        for (i64 j = g; j < nbox; j += ngroup)
+          fused_x_inv_108(box + j * yz + ry, pitch, mx, DensityOp<R>{acc, yz, w[j]});
+      });
+      return;
+    default:
+      LDFT_FAIL("no fused x transform of length " << nx);
+  }
+}
+
+// The same for nb pairs of grids (psi_j, T psi_j) laid out [x][2 j + which][ny nz]: partial g of rho
+// (rho, then rpart) and of tau (tau, then tpart) from the pairs j = g (mod ngroup); one warp per 16
+// positions (partial, y, z), the psi line in lane l, the T psi line in lane l + 16
+template <class R>
+void launch_density_pair(const Device& dev, int nx, const Cplx<R>* box, i64 nb, i64 yz, int mx, double* rho,
+                         double* rpart, double* tau, double* tpart, int ngroup, i64 n, const double* w) {
+  const i64 pitch = 2 * nb * yz, npos = ngroup * yz;
+  const i64 nthreads = 32 * ((npos + 15) / 16);
+  const int rounds = static_cast<int>((nb + ngroup - 1) / ngroup);
+  switch (nx) {
+    case 16:
+      parallel_for(dev, nthreads, [=] __device__(i64 i) {
+        const int lane = static_cast<int>(i & 31);
+        const bool psi = lane < 16;
+        const i64 q = (i >> 5) * 16 + (lane & 15);
+        const bool valid = q < npos;
+        const int g = valid ? static_cast<int>(q / yz) : 0;
+        const i64 ry = valid ? q % yz : 0;
+        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;
+        // (every lane of a warp runs the same rounds: the pairs exchange their samples)
+        for (int r = 0; r < rounds; ++r) {
+          const i64 j = g + static_cast<i64>(r) * ngroup;
+          const bool on = valid && j < nb;
+          fused_x_inv_16(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
+                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
+    case 18:
+      parallel_for(dev, nthreads, [=] __device__(i64 i) {
+        const int lane = static_cast<int>(i & 31);
+        const bool psi = lane < 16;
+        const i64 q = (i >> 5) * 16 + (lane & 15);
+        const bool valid = q < npos;
+        const int g = valid ? static_cast<int>(q / yz) : 0;
+        const i64 ry = valid ? q % yz : 0;
+        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;
+        // (every lane of a warp runs the same rounds: the pairs exchange their samples)
+        for (int r = 0; r < rounds; ++r) {
+          const i64 j = g + static_cast<i64>(r) * ngroup;
+          const bool on = valid && j < nb;
+          fused_x_inv_18(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
+                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
+    case 20:
+      parallel_for(dev, nthreads, [=] __device__(i64 i) {
+        const int lane = static_cast<int>(i & 31);
+        const bool psi = lane < 16;
+        const i64 q = (i >> 5) * 16 + (lane & 15);
+        const bool valid = q < npos;
+        const int g = valid ? static_cast<int>(q / yz) : 0;
+        const i64 ry = valid ? q % yz : 0;
+        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;
+        // (every lane of a warp runs the same rounds: the pairs exchange their samples)
+        for (int r = 0; r < rounds; ++r) {
+          const i64 j = g + static_cast<i64>(r) * ngroup;
+          const bool on = valid && j < nb;
+          fused_x_inv_20(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
+                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
+    case 24:
+      parallel_for(dev, nthreads, [=] __device__(i64 i) {
+        const int lane = static_cast<int>(i & 31);
+        const bool psi = lane < 16;
+        const i64 q = (i >> 5) * 16 + (lane & 15);
+        const bool valid = q < npos;
+        const int g = valid ? static_cast<int>(q / yz) : 0;
+        const i64 ry = valid ? q % yz : 0;
+        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;
+        // (every lane of a warp runs the same rounds: the pairs exchange their samples)
+        for (int r = 0; r < rounds; ++r) {
+          const i64 j = g + static_cast<i64>(r) * ngroup;
+          const bool on = valid && j < nb;
+          fused_x_inv_24(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
+                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
+    case 25:
+      parallel_for(dev, nthreads, [=] __device__(i64 i) {
+        const int lane = static_cast<int>(i & 31);
+        const bool psi = lane < 16;
+        const i64 q = (i >> 5) * 16 + (lane & 15);
+        const bool valid = q < npos;
+        const int g = valid ? static_cast<int>(q / yz) : 0;
+        const i64 ry = valid ? q % yz : 0;
+        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;
+        // (every lane of a warp runs the same rounds: the pairs exchange their samples)
+        for (int r = 0; r < rounds; ++r) {
+          const i64 j = g + static_cast<i64>(r) * ngroup;
+          const bool on = valid && j < nb;
+          fused_x_inv_25(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
+                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
+    case 27:
+      parallel_for(dev, nthreads, [=] __device__(i64 i) {
+        const int lane = static_cast<int>(i & 31);
+        const bool psi = lane < 16;
+        const i64 q = (i >> 5) * 16 + (lane & 15);
+        const bool valid = q < npos;
+        const int g = valid ? static_cast<int>(q / yz) : 0;
+        const i64 ry = valid ? q % yz : 0;
+        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;
+        // (every lane of a warp runs the same rounds: the pairs exchange their samples)
+        for (int r = 0; r < rounds; ++r) {
+          const i64 j = g + static_cast<i64>(r) * ngroup;
+          const bool on = valid && j < nb;
+          fused_x_inv_27(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
+                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
+    case 30:
+      parallel_for(dev, nthreads, [=] __device__(i64 i) {
+        const int lane = static_cast<int>(i & 31);
+        const bool psi = lane < 16;
+        const i64 q = (i >> 5) * 16 + (lane & 15);
+        const bool valid = q < npos;
+        const int g = valid ? static_cast<int>(q / yz) : 0;
+        const i64 ry = valid ? q % yz : 0;
+        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;
+        // (every lane of a warp runs the same rounds: the pairs exchange their samples)
+        for (int r = 0; r < rounds; ++r) {
+          const i64 j = g + static_cast<i64>(r) * ngroup;
+          const bool on = valid && j < nb;
+          fused_x_inv_30(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
+                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
+    case 32:
+      parallel_for(dev, nthreads, [=] __device__(i64 i) {
+        const int lane = static_cast<int>(i & 31);
+        const bool psi = lane < 16;
+        const i64 q = (i >> 5) * 16 + (lane & 15);
+        const bool valid = q < npos;
+        const int g = valid ? static_cast<int>(q / yz) : 0;
+        const i64 ry = valid ? q % yz : 0;
+        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;
+        // (every lane of a warp runs the same rounds: the pairs exchange their samples)
+        for (int r = 0; r < rounds; ++r) {
+          const i64 j = g + static_cast<i64>(r) * ngroup;
+          const bool on = valid && j < nb;
+          fused_x_inv_32(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
+                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
+    case 36:
+      parallel_for(dev, nthreads, [=] __device__(i64 i) {
+        const int lane = static_cast<int>(i & 31);
+        const bool psi = lane < 16;
+        const i64 q = (i >> 5) * 16 + (lane & 15);
+        const bool valid = q < npos;
+        const int g = valid ? static_cast<int>(q / yz) : 0;
+        const i64 ry = valid ? q % yz : 0;
+        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;
+        // (every lane of a warp runs the same rounds: the pairs exchange their samples)
+        for (int r = 0; r < rounds; ++r) {
+          const i64 j = g + static_cast<i64>(r) * ngroup;
+          const bool on = valid && j < nb;
+          fused_x_inv_36(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
+                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
+    case 40:
+      parallel_for(dev, nthreads, [=] __device__(i64 i) {
+        const int lane = static_cast<int>(i & 31);
+        const bool psi = lane < 16;
+        const i64 q = (i >> 5) * 16 + (lane & 15);
+        const bool valid = q < npos;
+        const int g = valid ? static_cast<int>(q / yz) : 0;
+        const i64 ry = valid ? q % yz : 0;
+        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;
+        // (every lane of a warp runs the same rounds: the pairs exchange their samples)
+        for (int r = 0; r < rounds; ++r) {
+          const i64 j = g + static_cast<i64>(r) * ngroup;
+          const bool on = valid && j < nb;
+          fused_x_inv_40(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
+                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
+    case 45:
+      parallel_for(dev, nthreads, [=] __device__(i64 i) {
+        const int lane = static_cast<int>(i & 31);
+        const bool psi = lane < 16;
+        const i64 q = (i >> 5) * 16 + (lane & 15);
+        const bool valid = q < npos;
+        const int g = valid ? static_cast<int>(q / yz) : 0;
+        const i64 ry = valid ? q % yz : 0;
+        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;
+        // (every lane of a warp runs the same rounds: the pairs exchange their samples)
+        for (int r = 0; r < rounds; ++r) {
+          const i64 j = g + static_cast<i64>(r) * ngroup;
+          const bool on = valid && j < nb;
+          fused_x_inv_45(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
+                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
+    case 48:
+      parallel_for(dev, nthreads, [=] __device__(i64 i) {
+        const int lane = static_cast<int>(i & 31);
+        const bool psi = lane < 16;
+        const i64 q = (i >> 5) * 16 + (lane & 15);
+        const bool valid = q < npos;
+        const int g = valid ? static_cast<int>(q / yz) : 0;
+        const i64 ry = valid ? q % yz : 0;
+        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;
+        // (every lane of a warp runs the same rounds: the pairs exchange their samples)
+        for (int r = 0; r < rounds; ++r) {
+          const i64 j = g + static_cast<i64>(r) * ngroup;
+          const bool on = valid && j < nb;
+          fused_x_inv_48(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
+                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
+    case 50:
+      parallel_for(dev, nthreads, [=] __device__(i64 i) {
+        const int lane = static_cast<int>(i & 31);
+        const bool psi = lane < 16;
+        const i64 q = (i >> 5) * 16 + (lane & 15);
+        const bool valid = q < npos;
+        const int g = valid ? static_cast<int>(q / yz) : 0;
+        const i64 ry = valid ? q % yz : 0;
+        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;
+        // (every lane of a warp runs the same rounds: the pairs exchange their samples)
+        for (int r = 0; r < rounds; ++r) {
+          const i64 j = g + static_cast<i64>(r) * ngroup;
+          const bool on = valid && j < nb;
+          fused_x_inv_50(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
+                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
+    case 54:
+      parallel_for(dev, nthreads, [=] __device__(i64 i) {
+        const int lane = static_cast<int>(i & 31);
+        const bool psi = lane < 16;
+        const i64 q = (i >> 5) * 16 + (lane & 15);
+        const bool valid = q < npos;
+        const int g = valid ? static_cast<int>(q / yz) : 0;
+        const i64 ry = valid ? q % yz : 0;
+        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;
+        // (every lane of a warp runs the same rounds: the pairs exchange their samples)
+        for (int r = 0; r < rounds; ++r) {
+          const i64 j = g + static_cast<i64>(r) * ngroup;
+          const bool on = valid && j < nb;
+          fused_x_inv_54(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
+                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
+    case 60:
+      parallel_for(dev, nthreads, [=] __device__(i64 i) {
+        const int lane = static_cast<int>(i & 31);
+        const bool psi = lane < 16;
+        const i64 q = (i >> 5) * 16 + (lane & 15);
+        const bool valid = q < npos;
+        const int g = valid ? static_cast<int>(q / yz) : 0;
+        const i64 ry = valid ? q % yz : 0;
+        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;
+        // (every lane of a warp runs the same rounds: the pairs exchange their samples)
+        for (int r = 0; r < rounds; ++r) {
+          const i64 j = g + static_cast<i64>(r) * ngroup;
+          const bool on = valid && j < nb;
+          fused_x_inv_60(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
+                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
+    case 64:
+      parallel_for(dev, nthreads, [=] __device__(i64 i) {
+        const int lane = static_cast<int>(i & 31);
+        const bool psi = lane < 16;
+        const i64 q = (i >> 5) * 16 + (lane & 15);
+        const bool valid = q < npos;
+        const int g = valid ? static_cast<int>(q / yz) : 0;
+        const i64 ry = valid ? q % yz : 0;
+        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;
+        // (every lane of a warp runs the same rounds: the pairs exchange their samples)
+        for (int r = 0; r < rounds; ++r) {
+          const i64 j = g + static_cast<i64>(r) * ngroup;
+          const bool on = valid && j < nb;
+          fused_x_inv_64(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
+                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
+    case 72:
+      parallel_for(dev, nthreads, [=] __device__(i64 i) {
+        const int lane = static_cast<int>(i & 31);
+        const bool psi = lane < 16;
+        const i64 q = (i >> 5) * 16 + (lane & 15);
+        const bool valid = q < npos;
+        const int g = valid ? static_cast<int>(q / yz) : 0;
+        const i64 ry = valid ? q % yz : 0;
+        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;
+        // (every lane of a warp runs the same rounds: the pairs exchange their samples)
+        for (int r = 0; r < rounds; ++r) {
+          const i64 j = g + static_cast<i64>(r) * ngroup;
+          const bool on = valid && j < nb;
+          fused_x_inv_72(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
+                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
+    case 75:
+      parallel_for(dev, nthreads, [=] __device__(i64 i) {
+        const int lane = static_cast<int>(i & 31);
+        const bool psi = lane < 16;
+        const i64 q = (i >> 5) * 16 + (lane & 15);
+        const bool valid = q < npos;
+        const int g = valid ? static_cast<int>(q / yz) : 0;
+        const i64 ry = valid ? q % yz : 0;
+        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;
+        // (every lane of a warp runs the same rounds: the pairs exchange their samples)
+        for (int r = 0; r < rounds; ++r) {
+          const i64 j = g + static_cast<i64>(r) * ngroup;
+          const bool on = valid && j < nb;
+          fused_x_inv_75(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
+                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
+    case 80:
+      parallel_for(dev, nthreads, [=] __device__(i64 i) {
+        const int lane = static_cast<int>(i & 31);
+        const bool psi = lane < 16;
+        const i64 q = (i >> 5) * 16 + (lane & 15);
+        const bool valid = q < npos;
+        const int g = valid ? static_cast<int>(q / yz) : 0;
+        const i64 ry = valid ? q % yz : 0;
+        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;
+        // (every lane of a warp runs the same rounds: the pairs exchange their samples)
+        for (int r = 0; r < rounds; ++r) {
+          const i64 j = g + static_cast<i64>(r) * ngroup;
+          const bool on = valid && j < nb;
+          fused_x_inv_80(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
+                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
+    case 81:
+      parallel_for(dev, nthreads, [=] __device__(i64 i) {
+        const int lane = static_cast<int>(i & 31);
+        const bool psi = lane < 16;
+        const i64 q = (i >> 5) * 16 + (lane & 15);
+        const bool valid = q < npos;
+        const int g = valid ? static_cast<int>(q / yz) : 0;
+        const i64 ry = valid ? q % yz : 0;
+        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;
+        // (every lane of a warp runs the same rounds: the pairs exchange their samples)
+        for (int r = 0; r < rounds; ++r) {
+          const i64 j = g + static_cast<i64>(r) * ngroup;
+          const bool on = valid && j < nb;
+          fused_x_inv_81(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
+                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
+    case 90:
+      parallel_for(dev, nthreads, [=] __device__(i64 i) {
+        const int lane = static_cast<int>(i & 31);
+        const bool psi = lane < 16;
+        const i64 q = (i >> 5) * 16 + (lane & 15);
+        const bool valid = q < npos;
+        const int g = valid ? static_cast<int>(q / yz) : 0;
+        const i64 ry = valid ? q % yz : 0;
+        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;
+        // (every lane of a warp runs the same rounds: the pairs exchange their samples)
+        for (int r = 0; r < rounds; ++r) {
+          const i64 j = g + static_cast<i64>(r) * ngroup;
+          const bool on = valid && j < nb;
+          fused_x_inv_90(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
+                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
+    case 96:
+      parallel_for(dev, nthreads, [=] __device__(i64 i) {
+        const int lane = static_cast<int>(i & 31);
+        const bool psi = lane < 16;
+        const i64 q = (i >> 5) * 16 + (lane & 15);
+        const bool valid = q < npos;
+        const int g = valid ? static_cast<int>(q / yz) : 0;
+        const i64 ry = valid ? q % yz : 0;
+        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;
+        // (every lane of a warp runs the same rounds: the pairs exchange their samples)
+        for (int r = 0; r < rounds; ++r) {
+          const i64 j = g + static_cast<i64>(r) * ngroup;
+          const bool on = valid && j < nb;
+          fused_x_inv_96(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
+                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
+    case 100:
+      parallel_for(dev, nthreads, [=] __device__(i64 i) {
+        const int lane = static_cast<int>(i & 31);
+        const bool psi = lane < 16;
+        const i64 q = (i >> 5) * 16 + (lane & 15);
+        const bool valid = q < npos;
+        const int g = valid ? static_cast<int>(q / yz) : 0;
+        const i64 ry = valid ? q % yz : 0;
+        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;
+        // (every lane of a warp runs the same rounds: the pairs exchange their samples)
+        for (int r = 0; r < rounds; ++r) {
+          const i64 j = g + static_cast<i64>(r) * ngroup;
+          const bool on = valid && j < nb;
+          fused_x_inv_100(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
+                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
+    case 108:
+      parallel_for(dev, nthreads, [=] __device__(i64 i) {
+        const int lane = static_cast<int>(i & 31);
+        const bool psi = lane < 16;
+        const i64 q = (i >> 5) * 16 + (lane & 15);
+        const bool valid = q < npos;
+        const int g = valid ? static_cast<int>(q / yz) : 0;
+        const i64 ry = valid ? q % yz : 0;
+        double* acc = (psi ? (g == 0 ? rho : rpart + (g - 1) * n) : (g == 0 ? tau : tpart + (g - 1) * n)) + ry;
+        // (every lane of a warp runs the same rounds: the pairs exchange their samples)
+        for (int r = 0; r < rounds; ++r) {
+          const i64 j = g + static_cast<i64>(r) * ngroup;
+          const bool on = valid && j < nb;
+          fused_x_inv_108(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
+                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
     default:
       LDFT_FAIL("no fused x transform of length " << nx);
   }

@@ -39,6 +39,8 @@ This is research code under construction. Read "What is not built" before relyin
 - Wavefunction transforms on the slabs their plane-wave sphere occupies, with the transforms along one axis
   and the product with the potential in generated register kernels (`fft_fused`; any k-points, with the
   meta-GGA term; grids whose first length is not among the generated ones take the library transforms).
+  The density and kinetic energy density of complex wavefunctions come from the same transforms, for the
+  wavefunctions whose weight is not zero, summed in a fixed order (the same bits from run to run).
 - Warm restarts: when only the atoms move, `System.set_positions` keeps the basis, the wavefunctions and a
   density (and kinetic energy density) extrapolated from the last geometries. When the cell changes a
   little, a new system takes over the old one's converged wavefunctions (`System.adopt`; the ASE
@@ -170,7 +172,7 @@ A file includes only its own layer and lower ones (`tools/check_layers.py`). The
 - Hubbard projectors other than "atomic" and "ortho-atomic" (Wannier functions, "norm-atomic"), DFT+U+V,
   and Hubbard background shells.
 - The randomised orthogonalisation ladder, CUDA Graphs, a device Ewald sum (the host sum is computed once
-  per geometry); pruned transforms for the density and the stress, which still use library transforms.
+  per geometry); pruned transforms for the meta-GGA stress, which still uses library transforms.
 - The dielectric part of the mixing preconditioner for gapped regions (Anderson mixing with LDOS
   preconditioning for metals in long cells, or a Kerker filter, is in).
 - Hybrid functionals, spin-orbit coupling, non-collinear magnetism, molecular dynamics drivers.

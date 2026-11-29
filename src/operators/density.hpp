@@ -33,10 +33,18 @@ class DensityBuilder {
   // x[nks][nband][npw_pad], weight[nks][nband] (device) -> rho[nspin][nfft] (device, overwritten)
   // and, if tau is not null, tau[nspin][nfft] (one more transform per wavefunction; three with gradients).
   // nused: bands from nused on have weight exactly zero in every channel and are left out (a real
-  // wavefunction basis only: there a channel's bands are one run; -1: all bands).
+  // wavefunction basis only: there a channel's bands are one run; -1: all bands). The fused path of complex
+  // wavefunctions leaves out every wavefunction of weight exactly zero by itself.
   template <class R>
   void build(const Cplx<R>* x, const double* weight, int nband, double* rho, double* tau = nullptr, int nused = -1);
   void set_tau_form(bool paired) { tau_paired_ = paired; }
+  // Complex wavefunctions on pruned grids (WaveFft::fused_k): the y-z transforms of the occupied slabs, then
+  // the x transforms in registers adding w |psi|^2 into rho (fused_x_density), and with tau (the paired
+  // form only) psi and T psi side by side (fused_x_density_pair), for the wavefunctions whose weight is not
+  // exactly zero. No atomics: the same density bit for bit from run to run (called by build; public for its
+  // device lambdas).
+  template <class R>
+  void build_fused_k(const Cplx<R>* x, const double* weight, int nband, double* rho, double* tau);
   // A grid of their own for the wavefunctions (see Hamiltonian::set_dual): build() then lets `on_small`
   // accumulate on the small grid, where the density and tau of the wavefunctions are exact, and carries
   // them to this builder's fine grid by their Fourier coefficients.
