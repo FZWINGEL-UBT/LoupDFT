@@ -81,9 +81,10 @@ struct SystemParams {
   int conj_reuse = 1;
   // the mixed tail: search vectors orthonormal in the small problem (LobpcgMixed::set_tail_metric), and the
   // new block normalised from its own Gram matrix (1), from X^H T and T^H T (0), or after a solve's first
-  // update from c and single-precision terms (2) (set_tail_gram)
+  // update from c and single-precision terms (2) (set_tail_gram; 2 is no faster since 930fc8f made it exact
+  // for the bands beyond nconv: PLAN.md section 9, r22)
   int tail_metric = 1;
-  int tail_gram = 2;
+  int tail_gram = 1;
   int tail_rot = 2;  // LobpcgMixed::set_tail_rot
   int tail_ortho = 1;  // LobpcgMixed::set_tail_ortho
   // real wavefunctions: transforms that skip the x slabs outside the wavefunction sphere (1) or full ones (0)

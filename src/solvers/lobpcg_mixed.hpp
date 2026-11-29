@@ -63,7 +63,8 @@ class LobpcgMixed : public EigensolverT<double> {
   // double-precision products), 1 from the Gram matrix of the new vectors themselves (one; direct_update),
   // 2 as 1, but the converged bands' part from c, X_s^H T and T^H T in single precision while their steps are
   // small (the other bands' columns from Y^H Y; direct_update), the block's orthonormality restored once at
-  // the end of a solve that did so.
+  // the end of a solve that did so. Default 1: with the other bands' columns exact, 2 saves nothing (PLAN.md,
+  // r22: 1 to 4% slower on Si216, O2 and Si8 3x3x3).
   void set_tail_gram(int mode) { tail_gram_ = mode; }
   // With the direct Gram matrix: X c and H X c as a block-diagonal part of c in double precision (the
   // diagonal and the rotations inside degenerate levels) and the small rest in single precision, instead of
@@ -96,7 +97,7 @@ class LobpcgMixed : public EigensolverT<double> {
   int refreshes_ = 0;
   int tail_eig_ = 2;
   bool tail_metric_ = true;
-  int tail_gram_ = 2;
+  int tail_gram_ = 1;
   int tail_rot_ = 2;
   bool tail_ortho_ = true;
   double* v_prev_ = nullptr;   // the local field H X was last made consistent with [nspin][nfft]
