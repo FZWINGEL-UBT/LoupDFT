@@ -1047,13 +1047,15 @@ fastest of its switches:
 | Si64 PBE | 0.43 s (fft_coop=2; default the same) | 1.32 s (TF, beta 0.7, 1e-10) | 3.09 | 3.57 |
 | LiF64 PBE | 0.63 s (mix_kerker_q0=0 mix_alpha=0.6) | 1.54 s (plain, beta 0.4, 1e-13) | 2.46 | 3.13 |
 | Li54 PBE | 0.34 s (defaults within 1%) | 1.21 s (local-TF, beta 0.7, 1e-11) | 3.52 | 4.03 |
-| Si216 PBE | 4.15 s (nbands=486) | 8.06 s (local-TF, beta 0.7, 1e-9) | 1.94 | 2.15 |
+| Si216 PBE | 4.14 s (nbands=486) | 8.06 s (local-TF, beta 0.7, 1e-9) | 1.95 | 2.15 |
 
-At the defaults: LiF64 0.74 s (1.83), Si216 5.86 s (1.37). Si216's defaults take 17 steps on the A100
-(6 single precision), against 11 on the Ada cards and 10 in double precision throughout or with
-fp32_until=1e-2 (4.48 s): the hand-over from single precision costs steps there. Its tight run with
-nbands=486 ended at the 200-step limit, so that row's force error (4.4e-7) is against an unconverged
-reference. Re-run at `6afb0ce` started (results below when in).
+(Si216 row: the re-run at `6afb0ce`, the same 4.14 s; its tight run converged in 16 steps, force error
+1.9e-7. At `f5056f0` that tight run had stopped at the 200-step limit.) At the defaults: LiF64 0.74 s
+(1.83), Si216 5.84 s (1.37). The displaced Si216 cell takes 17 steps at the defaults (6 in single
+precision), and 10 with nbands=486, in double precision throughout, or with fp32_until=1e-2 (4.46 s); the
+ideal cell takes 11 at the defaults on the A100 as on the Ada cards (verbose trace, 29 Nov 2026). So the
+displaced cell's double-precision steps after the hand-over are where the time goes; whether the Ada
+cards behave the same on that cell is not measured yet.
 
 ### The QE oracle is 7.6 (29 Nov 2026)
 
