@@ -255,43 +255,61 @@ void Augmentation::screened_d(const double* veff, std::vector<double>& dmat) {
   for (int s = 0; s < nspin_; ++s) std::copy(d0_.begin(), d0_.end(), dmat.begin() + s * block());
   if (npm == 0) return;
   const i64 n = grid_.nfft();
-  const int ng = grid_.ng();
+  const int ng = grid_.ng(), nsp = static_cast<int>(nh_.size());
   const double vol = grid_.basis().lattice().volume();
-  ArenaScope scope(dev_.arena());
-  c64* vg = dev_.arena().alloc<c64>(ng);
-  const i64 rows = static_cast<i64>(natoms) * npm;
-  double* d_out = dev_.arena().alloc<double>(rows);
-  std::vector<double> out(rows);
-  QPointers qp;
-  for (int s = 0; s < kMaxSpecies; ++s) qp.q[s] = d_qg_[s];
-  const i32* a_spec = d_atom_species_;
-  const i32* s_nh = d_species_nh_;
+  Arena& ar = dev_.arena();
+  ArenaScope scope(ar);
+  c64* vg = ar.alloc<c64>(ng);
+  // Omega sum_G Re[ conj(V(G)) exp(-i G.R_a) Q_ij(G) ]: per species the matrix product of the tables
+  // Q[pair][G] with W[G][atom] = conj(V(G)) exp(-i G.R_a), the atoms taken in chunks whose W fits in half of
+  // the free arena (at most 256 MiB). (Until 29 Nov 2026 one reduction per atom and pair, with its own sine
+  // and cosine per G: 77 ms a step for Si64 PAW at Gamma.)
+  const std::size_t free_bytes = ar.capacity() - ar.used();
+  const std::size_t per_atom = static_cast<std::size_t>(ng) * sizeof(c64) + 64;
+  const int chunk = static_cast<int>(std::clamp<std::size_t>(std::min<std::size_t>(free_bytes / 2, 256u << 20) / per_atom,
+                                                             1, static_cast<std::size_t>(natoms)));
+  c64* wph = ar.alloc<c64>(static_cast<i64>(chunk) * ng);
+  c64* d_c = ar.alloc<c64>(static_cast<i64>(npm) * chunk);
+  i32* d_idx = ar.alloc<i32>(chunk);
+  std::vector<c64> c(static_cast<std::size_t>(npm) * chunk);
   const double* cart = atoms_.d_cart();
   const double* gv = grid_.basis().d_rho_g();
+  std::vector<std::vector<i32>> members(nsp);
+  for (int a = 0; a < natoms; ++a) members[atoms_.species()[a]].push_back(a);
   for (int s = 0; s < nspin_; ++s) {
     grid_.r_to_g(veff + s * n, vg);
-    // Omega sum_G Re[ conj(V(G)) Q_ij(G) exp(-i G.R) ]
-    reduce_rows(dev_, rows, ng, [=] __device__(i64 row, i64 g) {
-      const int a = static_cast<int>(row / npm), pr = static_cast<int>(row % npm);
-      const int sp = a_spec[a];
-      const c64* q = qp.q[sp];
-      const int nh = s_nh[sp];
-      if (!q || pr >= nh * (nh + 1) / 2) return 0.0;
-      const double ph = -(gv[3 * g] * cart[3 * a] + gv[3 * g + 1] * cart[3 * a + 1] + gv[3 * g + 2] * cart[3 * a + 2]);
-      double sn, cs;
-      sincos(ph, &sn, &cs);
-      const c64 t = q[static_cast<i64>(pr) * ng + g] * c64{cs, sn};
-      return vg[g].re * t.re + vg[g].im * t.im;
-    }, d_out);
-    dev_.download(out.data(), d_out, rows * sizeof(double));
-    for (int a = 0; a < natoms; ++a) {
-      const int nh = nh_[atoms_.species()[a]];
-      for (int i = 0; i < nh; ++i)
-        for (int j = i; j < nh; ++j) {
-          const double v = vol * out[static_cast<std::size_t>(a) * npm + pair_index(i, j, nh)];
-          dmat[((static_cast<std::size_t>(s) * natoms + a) * nm + i) * nm + j] += v;
-          if (j != i) dmat[((static_cast<std::size_t>(s) * natoms + a) * nm + j) * nm + i] += v;
+    const c64* v = vg;
+    for (int sp = 0; sp < nsp; ++sp) {
+      const c64* q = d_qg_[sp];
+      if (!q || members[sp].empty()) continue;
+      const int nh = nh_[sp], npair = nh * (nh + 1) / 2;
+      const std::vector<i32>& list = members[sp];
+      for (std::size_t first = 0; first < list.size(); first += chunk) {
+        const int na = static_cast<int>(std::min<std::size_t>(chunk, list.size() - first));
+        dev_.upload(d_idx, list.data() + first, na * sizeof(i32));
+        const i32* idx = d_idx;
+        c64* w = wph;
+        parallel_for(dev_, static_cast<i64>(na) * ng, [=] __device__(i64 i) {
+          const int a = idx[i / ng];
+          const i64 g = i % ng;
+          const double ph = -(gv[3 * g] * cart[3 * a] + gv[3 * g + 1] * cart[3 * a + 1] + gv[3 * g + 2] * cart[3 * a + 2]);
+          double sn, cs;
+          sincos(ph, &sn, &cs);
+          const c64 vv = v[g];  // conj(V) (cs + i sn)
+          w[i] = c64{vv.re * cs + vv.im * sn, vv.re * sn - vv.im * cs};
+        });
+        gemm_batched(dev_, 'T', 'N', npair, na, ng, c64{1, 0}, q, ng, 0, wph, ng, 0, c64{0, 0}, d_c, npair, 0, 1);
+        dev_.download(c.data(), d_c, static_cast<std::size_t>(npair) * na * sizeof(c64));
+        for (int j = 0; j < na; ++j) {
+          const int a = list[first + j];
+          for (int i1 = 0; i1 < nh; ++i1)
+            for (int i2 = i1; i2 < nh; ++i2) {
+              const double val = vol * c[static_cast<std::size_t>(j) * npair + pair_index(i1, i2, nh)].re;
+              dmat[((static_cast<std::size_t>(s) * natoms + a) * nm + i1) * nm + i2] += val;
+              if (i2 != i1) dmat[((static_cast<std::size_t>(s) * natoms + a) * nm + i2) * nm + i1] += val;
+            }
         }
+      }
     }
   }
 }
@@ -348,101 +366,113 @@ void Augmentation::add_forces(const double* veff, const std::vector<double>& bec
   }
 }
 
-namespace {
-struct AllTerms {
-  const i32 *pair[kMaxSpecies], *lm[kMaxSpecies], *rad[kMaxSpecies], *L[kMaxSpecies];
-  const double* coef[kMaxSpecies];
-  const BetaView* views[kMaxSpecies];
-  int nterm[kMaxSpecies], nrad[kMaxSpecies], lmax[kMaxSpecies];
-};
-}  // namespace
-
 void Augmentation::add_stress(const double* veff, const std::vector<double>& bec, Mat3& out) {
   if (npair_max_ == 0) return;
   ScopedTimer timer(dev_, "augmentation: stress");
   LDFT_REQUIRE(bec.size() == static_cast<std::size_t>(nspin_) * block(), "becsum has the wrong size");
   const i64 n = grid_.nfft();
-  const int ng = grid_.ng(), natoms = natoms_, npm = npair_max_, nm = nmax_;
+  const int ng = grid_.ng(), natoms = natoms_, npm = npair_max_, nm = nmax_, nsp = static_cast<int>(nh_.size());
   const double vol = grid_.basis().lattice().volume();
-  ArenaScope scope(dev_.arena());
-  std::vector<double> packed(static_cast<std::size_t>(natoms) * npm, 0.0);
-  double* d_pack = dev_.arena().alloc<double>(packed.size());
-  c64* vg = dev_.arena().alloc<c64>(ng);
-  AllTerms tp;
-  for (int s = 0; s < kMaxSpecies; ++s) {
-    tp.pair[s] = terms_[s].pair;
-    tp.lm[s] = terms_[s].lm;
-    tp.rad[s] = terms_[s].rad;
-    tp.L[s] = terms_[s].L;
-    tp.coef[s] = terms_[s].coef;
-    tp.views[s] = terms_[s].views;
-    tp.nterm[s] = terms_[s].nterm;
-    tp.nrad[s] = terms_[s].nrad;
-    tp.lmax[s] = terms_[s].lmax;
-  }
-  const i32* a_spec = d_atom_species_;
+  Arena& ar = dev_.arena();
+  ArenaScope scope(ar);
+  c64* vg = ar.alloc<c64>(ng);
+  // sum_a Re[ conj(V(G)) exp(-i G.R_a) d(Omega Q_ij(G)) / d eps ] becsum_a,ij: the atoms first, as
+  // U[G][pair] = sum_a W[G][a] B[a][pair] (W = conj(V) exp(-i G.R_a), B the packed becsum; a matrix product
+  // per species and block of G), then one evaluation of the strained Y_LM and radial tables per G. (Until 29
+  // Nov 2026 those were evaluated per atom and G: 0.95 s for Si64 PAW at Gamma.)
+  constexpr int kBlockG = 16384;
+  const int gb = std::min(ng, kBlockG);
+  std::vector<std::vector<i32>> members(nsp);
+  for (int a = 0; a < natoms; ++a) members[atoms_.species()[a]].push_back(a);
+  std::size_t na_max = 1;
+  for (const auto& m : members) na_max = std::max(na_max, m.size());
+  c64* w = ar.alloc<c64>(static_cast<i64>(gb) * na_max);
+  c64* u = ar.alloc<c64>(static_cast<i64>(gb) * npm);
+  c64* d_pk = ar.alloc<c64>(static_cast<i64>(na_max) * npm);
+  i32* d_idx = ar.alloc<i32>(na_max);
+  std::vector<c64> pk(na_max * npm);
   const double* cart = atoms_.d_cart();
   const double* gv = grid_.basis().d_rho_g();
   const double h = 1e-4;
   double total[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
   for (int s = 0; s < nspin_; ++s) {
-    for (int a = 0; a < natoms; ++a) {
-      const int nh = nh_[atoms_.species()[a]];
-      for (int i = 0; i < nh; ++i)
-        for (int j = i; j < nh; ++j)
-          packed[static_cast<std::size_t>(a) * npm + pair_index(i, j, nh)] =
-              (i == j ? 1.0 : 2.0) * bec[((static_cast<std::size_t>(s) * natoms + a) * nm + i) * nm + j];
-    }
-    dev_.upload(d_pack, packed.data(), packed.size() * sizeof(double));
     grid_.r_to_g(veff + s * n, vg);
-    const auto sum = reduce_sum<6>(dev_, static_cast<i64>(natoms) * ng, [=] __device__(i64 idx, double* acc) {
-      const int a = static_cast<int>(idx / ng);
-      const i64 g = idx % ng;
-      const int sp = a_spec[a], nterm = tp.nterm[sp];
-      if (nterm == 0) return;
-      const double gvec[3] = {gv[3 * g], gv[3 * g + 1], gv[3 * g + 2]};
-      if (gvec[0] * gvec[0] + gvec[1] * gvec[1] + gvec[2] * gvec[2] < 1e-14) return;  // G = 0 does not move
-      const double ph = -(gvec[0] * cart[3 * a] + gvec[1] * cart[3 * a + 1] + gvec[2] * cart[3 * a + 2]);
-      double sn, cs;
-      sincos(ph, &sn, &cs);
-      // conj(V(G)) exp(-i G.R)
-      const c64 w = c64{vg[g].re, -vg[g].im} * c64{cs, sn};
-      const int row[6] = {0, 1, 2, 1, 0, 0}, col[6] = {0, 1, 2, 2, 2, 1};
-      for (int c = 0; c < 6; ++c) {
-        const int ea = row[c], eb = col[c];
-        c64 d{0.0, 0.0};
-        for (int side = 0; side < 2; ++side) {
-          // G at the strain +h (side 0) or -h (side 1) of the symmetric unit strain (a, b): G -> G - eps G
-          const double st = side == 0 ? -h : h;
-          double q3[3] = {gvec[0], gvec[1], gvec[2]};
-          if (ea == eb) {
-            q3[ea] += st * gvec[ea];
-          } else {
-            q3[ea] += 0.5 * st * gvec[eb];
-            q3[eb] += 0.5 * st * gvec[ea];
-          }
-          const double q = sqrt(q3[0] * q3[0] + q3[1] * q3[1] + q3[2] * q3[2]);
-          double ylm[(kLMaxAug + 1) * (kLMaxAug + 1)];
-          real_ylm(tp.lmax[sp], q3[0], q3[1], q3[2], ylm);
-          double rad[kMaxRadial];
-          for (int r = 0; r < tp.nrad[sp]; ++r) rad[r] = table_eval(tp.views[sp][r].table, q);
-          c64 x{0.0, 0.0};
-          for (int t = 0; t < nterm; ++t) {
-            const double v = tp.coef[sp][t] * rad[tp.rad[sp][t]] * ylm[tp.lm[sp][t]] * d_pack[a * npm + tp.pair[sp][t]];
-            switch (tp.L[sp][t] & 3) {  // (-i)^L
-              case 0: x.re += v; break;
-              case 1: x.im -= v; break;
-              case 2: x.re -= v; break;
-              default: x.im += v; break;
+    const c64* v = vg;
+    for (int sp = 0; sp < nsp; ++sp) {
+      if (terms_[sp].nterm == 0 || members[sp].empty()) continue;
+      const i32 *t_pair = terms_[sp].pair, *t_lm = terms_[sp].lm, *t_rad = terms_[sp].rad, *t_L = terms_[sp].L;
+      const double* t_coef = terms_[sp].coef;
+      const BetaView* t_views = terms_[sp].views;
+      const int nterm = terms_[sp].nterm, nrad = terms_[sp].nrad, lmax = terms_[sp].lmax;
+      const std::vector<i32>& list = members[sp];
+      const int na = static_cast<int>(list.size()), nh = nh_[sp], npair = nh * (nh + 1) / 2;
+      // B [na][npair], column-major (off-diagonal pairs counted twice)
+      for (int j = 0; j < na; ++j)
+        for (int i1 = 0; i1 < nh; ++i1)
+          for (int i2 = i1; i2 < nh; ++i2)
+            pk[static_cast<std::size_t>(pair_index(i1, i2, nh)) * na + j] =
+                c64{(i1 == i2 ? 1.0 : 2.0) * bec[((static_cast<std::size_t>(s) * natoms + list[j]) * nm + i1) * nm + i2], 0.0};
+      dev_.upload(d_pk, pk.data(), static_cast<std::size_t>(na) * npair * sizeof(c64));
+      dev_.upload(d_idx, list.data(), na * sizeof(i32));
+      const i32* idx = d_idx;
+      for (int g0 = 0; g0 < ng; g0 += gb) {
+        const int nbk = std::min(gb, ng - g0);
+        c64* wb = w;
+        parallel_for(dev_, static_cast<i64>(na) * nbk, [=] __device__(i64 i) {
+          const int a = idx[i / nbk];
+          const i64 g = g0 + i % nbk;
+          const double ph = -(gv[3 * g] * cart[3 * a] + gv[3 * g + 1] * cart[3 * a + 1] + gv[3 * g + 2] * cart[3 * a + 2]);
+          double sn, cs;
+          sincos(ph, &sn, &cs);
+          const c64 vv = v[g];  // conj(V) (cs + i sn)
+          wb[i] = c64{vv.re * cs + vv.im * sn, vv.re * sn - vv.im * cs};
+        });
+        gemm_batched(dev_, 'N', 'N', nbk, npair, na, c64{1, 0}, w, nbk, 0, d_pk, na, 0, c64{0, 0}, u, nbk, 0, 1);
+        const c64* ub = u;
+        const auto sum = reduce_sum<6>(dev_, nbk, [=] __device__(i64 gl, double* acc) {
+          const i64 g = g0 + gl;
+          const double gvec[3] = {gv[3 * g], gv[3 * g + 1], gv[3 * g + 2]};
+          if (gvec[0] * gvec[0] + gvec[1] * gvec[1] + gvec[2] * gvec[2] < 1e-14) return;  // G = 0 does not move
+          const int row[6] = {0, 1, 2, 1, 0, 0}, col[6] = {0, 1, 2, 2, 2, 1};
+          for (int c = 0; c < 6; ++c) {
+            const int ea = row[c], eb = col[c];
+            double d = 0.0;
+            for (int side = 0; side < 2; ++side) {
+              // G at the strain +h (side 0) or -h (side 1) of the symmetric unit strain (a, b): G -> G - eps G
+              const double st = side == 0 ? -h : h;
+              double q3[3] = {gvec[0], gvec[1], gvec[2]};
+              if (ea == eb) {
+                q3[ea] += st * gvec[ea];
+              } else {
+                q3[ea] += 0.5 * st * gvec[eb];
+                q3[eb] += 0.5 * st * gvec[ea];
+              }
+              const double q = sqrt(q3[0] * q3[0] + q3[1] * q3[1] + q3[2] * q3[2]);
+              double ylm[(kLMaxAug + 1) * (kLMaxAug + 1)];
+              real_ylm(lmax, q3[0], q3[1], q3[2], ylm);
+              double rad[kMaxRadial];
+              for (int r = 0; r < nrad; ++r) rad[r] = table_eval(t_views[r].table, q);
+              // Re[ (-i)^L U ] times the real factor of each term
+              double x = 0.0;
+              for (int t = 0; t < nterm; ++t) {
+                const double f = t_coef[t] * rad[t_rad[t]] * ylm[t_lm[t]];
+                const c64 uu = ub[static_cast<i64>(t_pair[t]) * nbk + gl];
+                switch (t_L[t] & 3) {
+                  case 0: x += f * uu.re; break;
+                  case 1: x += f * uu.im; break;
+                  case 2: x -= f * uu.re; break;
+                  default: x -= f * uu.im; break;
+                }
+              }
+              d += side == 0 ? x : -x;
             }
+            // d(Omega Q) / d eps, Omega Q = 4 pi sum ...
+            acc[c] += d * (4.0 * 3.14159265358979323846 / (2.0 * h));
           }
-          d = side == 0 ? d + x : d - x;
-        }
-        // Re[ conj(V) exp(-i G.R) d(Omega Q) / d eps ], Omega Q = 4 pi sum ...
-        acc[c] += (w.re * d.re - w.im * d.im) * (4.0 * 3.14159265358979323846 / (2.0 * h));
+        });
+        for (int c = 0; c < 6; ++c) total[c] += sum[c];
       }
-    });
-    for (int c = 0; c < 6; ++c) total[c] += sum[c];
+    }
   }
   const int row[6] = {0, 1, 2, 1, 0, 0}, col[6] = {0, 1, 2, 2, 2, 1};
   for (int c = 0; c < 6; ++c) {

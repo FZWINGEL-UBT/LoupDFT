@@ -376,6 +376,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
         // D_ij = D0_ij + int V_eff Q_ij with the input potential
         aug_->screened_d(veff, dmat_);
         if (paw_) {
+          ScopedTimer paw_timer(dev_, "PAW one-centre energy and D1 (host)");
           paw_->evaluate(pb_in, &pd1);
           paw_->symmetrize(pd1);
           for (std::size_t i = 0; i < dmat_.size(); ++i) dmat_[i] += pd1[i];
@@ -442,6 +443,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       aug_->add_density(bec_, rho_out);
       res.aug_charge = aug_->charge(bec_);
       if (paw_) {
+        ScopedTimer paw_timer(dev_, "PAW one-centre energy (host)");
         pb_out = bec_;
         paw_->symmetrize(pb_out);  // (the irreducible k-points' becsum completed by the operations)
         pe_out = paw_->evaluate(pb_out, nullptr);
