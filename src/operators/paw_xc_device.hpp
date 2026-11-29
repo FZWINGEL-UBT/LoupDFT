@@ -29,7 +29,10 @@ class PawXcDevice {
  private:
   struct Tables {
     int mesh = 0, l1 = 0, nx = 0;
-    const double *r = nullptr, *r2 = nullptr, *sw = nullptr, *core_ae = nullptr, *core_ps = nullptr;
+    const double *r2 = nullptr, *ir2 = nullptr, *ir3 = nullptr, *sw = nullptr;  // [mesh]: r^2, 1/r^2, 1/r^3, Simpson
+    const double *cs_ae = nullptr, *cs_ps = nullptr;                          // [mesh]: the cores / nspin
+    // QE's radial gradient as g_k = sm_k f_(k-1) + s0_k f_k + sp_k f_(k+1) [mesh], at k = 0 over f_0 .. f_3 (e0)
+    const double *sm = nullptr, *s0 = nullptr, *sp = nullptr, *e0 = nullptr;
     const double *ist = nullptr;                                     // [nx]: 1 / sin theta
     const double *y = nullptr, *dp = nullptr, *dt = nullptr;         // [nx][l1]: Y, dY/dphi / sin, dY/dtheta
     const double *w = nullptr, *bp = nullptr, *bt = nullptr;         // [l1][nx]: w Y; the divergence's B

@@ -26,11 +26,35 @@ PawXcDevice::PawXcDevice(Device& dev, const std::vector<PawOneCentre::SpeciesDat
     T.mesh = P.mesh;
     T.l1 = l1;
     T.nx = nx;
-    T.r = put(P.r);
+    const int M = P.mesh;
+    LDFT_REQUIRE(M >= 4, "PawXcDevice: radial mesh too short");
+    std::vector<double> ir2(M), ir3(M), cs_ae(M), cs_ps(M), sm(M, 0.0), s0(M, 0.0), sp(M, 0.0);
+    const std::vector<double>& r = P.r;
+    for (int k = 0; k < M; ++k) {
+      ir2[k] = 1.0 / P.r2[k];
+      ir3[k] = 1.0 / (P.r2[k] * r[k]);
+      cs_ae[k] = P.core_ae[k] / nspin;
+      cs_ps[k] = P.core_ps[k] / nspin;
+    }
+    for (int k = 1; k < M - 1; ++k) {
+      const double ap = r[k + 1] - r[k], bm = r[k - 1] - r[k], den = ap * bm * (r[k + 1] - r[k - 1]);
+      sm[k] = ap * ap / den;
+      sp[k] = -bm * bm / den;
+      s0[k] = (bm * bm - ap * ap) / den;
+    }
+    const double t0 = (r[0] - r[1]) / (r[2] - r[1]);  // g_0 = g_1 + (g_2 - g_1) t0
+    const std::vector<double> e0 = {(1.0 - t0) * sm[1], (1.0 - t0) * s0[1] + t0 * sm[2],
+                                    (1.0 - t0) * sp[1] + t0 * s0[2], t0 * sp[2]};
     T.r2 = put(P.r2);
+    T.ir2 = put(ir2);
+    T.ir3 = put(ir3);
     T.sw = put(P.sw_mesh);
-    T.core_ae = put(P.core_ae);
-    T.core_ps = put(P.core_ps);
+    T.cs_ae = put(cs_ae);
+    T.cs_ps = put(cs_ps);
+    T.sm = put(sm);
+    T.s0 = put(s0);
+    T.sp = put(sp);
+    T.e0 = put(e0);
     T.ww = P.ww;
     std::vector<double> ist(nx), y(static_cast<std::size_t>(nx) * l1), dp(y.size()), dt(y.size()), w(y.size());
     std::vector<double> bp(y.size(), 0.0), bt(y.size(), 0.0);
@@ -116,7 +140,8 @@ void PawXcDevice::run(int sp, bool ae, int nc, const double* rho, double* exc, d
     }
   }
   std::vector<double> eix(static_cast<std::size_t>(chunk) * nx);
-  const double *r = T.r, *r2 = T.r2, *sw = T.sw, *core = ae ? T.core_ae : T.core_ps, *ist = T.ist;
+  const double *r2 = T.r2, *ir2 = T.ir2, *ir3 = T.ir3, *sw = T.sw, *cs = ae ? T.cs_ae : T.cs_ps, *ist = T.ist;
+  const double *gsm = T.sm, *gs0 = T.s0, *gsp = T.sp, *e0 = T.e0;
   const double *y = T.y, *dp = T.dp, *dt = T.dt, *w = T.w, *bp = T.bp, *bt = T.bt;
   for (int c0 = 0; c0 < nc; c0 += chunk) {
     const int m = std::min(chunk, nc - c0);
@@ -142,36 +167,25 @@ void PawXcDevice::run(int sp, bool ae, int nc, const double* rho, double* exc, d
           for (int L = 0; L < l1; ++L) t += yx[L] * rc[static_cast<i64>(L) * M + kp];
           return t;
         };
-        const double r0 = rad(k);
-        n[s] = r0 / r2[k] + (ns == 1 ? core[k] : 0.5 * core[k]);
+        // the spin's density with its share of the core
+        auto a = [&](int kp) { return rad(kp) * ir2[kp] + cs[kp]; };
+        const double a0 = a(k);
+        n[s] = a0;
         if (gga) {
-          // the radial gradient of the spin's density with its share of the core (QE's radial_gradient)
-          auto a = [&](int kp) { return rad(kp) / r2[kp] + core[kp] / ns; };
-          auto stencil = [&](int j, double fm, double f0, double fp) {
-            const double ap = r[j + 1] - r[j], bm = r[j - 1] - r[j];
-            return (ap * ap * (fm - f0) - bm * bm * (fp - f0)) / (ap * bm * (r[j + 1] - r[j - 1]));
-          };
-          const double a0 = r0 / r2[k] + core[k] / ns;
+          // its radial gradient (QE's radial_gradient)
           double gr;
-          if (k == M - 1) {
-            gr = 0.0;
-          } else if (k == 0) {
-            const double a1 = a(1), a2 = a(2), a3 = a(3);
-            const double g1 = stencil(1, a0, a1, a2), g2 = stencil(2, a1, a2, a3);
-            gr = g1 + (g2 - g1) * (r[0] - r[1]) / (r[2] - r[1]);
-          } else {
-            gr = stencil(k, a(k - 1), a0, a(k + 1));
-          }
+          if (k == M - 1) gr = 0.0;
+          else if (k == 0) gr = e0[0] * a0 + e0[1] * a(1) + e0[2] * a(2) + e0[3] * a(3);
+          else gr = gsm[k] * a(k - 1) + gs0[k] * a0 + gsp[k] * a(k + 1);
           double gp = 0.0, gt = 0.0;
           for (int L = 1; L < l1; ++L) {
             const double x = rc[static_cast<i64>(L) * M + k];
             gp += dp[static_cast<i64>(ix) * l1 + L] * x;
             gt += dt[static_cast<i64>(ix) * l1 + L] * x;
           }
-          const double ir3 = 1.0 / (r2[k] * r[k]);
           g[3 * s] = gr;
-          g[3 * s + 1] = gp * ir3;
-          g[3 * s + 2] = gt * ir3;
+          g[3 * s + 1] = gp * ir3[k];
+          g[3 * s + 2] = gt * ir3[k];
         }
       }
       const double e = paw_xc_point(ns, gga, xc, xl, n, g, r2[k], ist[ix], v, h);
@@ -223,20 +237,11 @@ void PawXcDevice::run(int sp, bool ae, int nc, const double* rho, double* exc, d
       parallel_for(dev, static_cast<i64>(m) * ns * l1 * M, [=] __device__(i64 i) {
         const int k = static_cast<int>(i % M);
         const double* f = h0 + (i - k);
-        auto stencil = [&](int j) {
-          const double ap = r[j + 1] - r[j], bm = r[j - 1] - r[j];
-          return (ap * ap * (f[j - 1] - f[j]) - bm * bm * (f[j + 1] - f[j])) / (ap * bm * (r[j + 1] - r[j - 1]));
-        };
         double gk;
-        if (k == M - 1) {
-          gk = 0.0;
-        } else if (k == 0) {
-          const double g1 = stencil(1), g2 = stencil(2);
-          gk = g1 + (g2 - g1) * (r[0] - r[1]) / (r[2] - r[1]);
-        } else {
-          gk = stencil(k);
-        }
-        out[i] -= dv[i] / (r2[k] * r[k]) + gk / r2[k];
+        if (k == M - 1) gk = 0.0;
+        else if (k == 0) gk = e0[0] * f[0] + e0[1] * f[1] + e0[2] * f[2] + e0[3] * f[3];
+        else gk = gsm[k] * f[k - 1] + gs0[k] * f[k] + gsp[k] * f[k + 1];
+        out[i] -= dv[i] * ir3[k] + gk * ir2[k];
       });
     }
     tm.reset();
