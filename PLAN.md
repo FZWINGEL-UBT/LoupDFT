@@ -1083,10 +1083,10 @@ becsum of the irreducible wavefunctions is not symmetrised by itself, but its au
 added before the density is completed by the crystal's operations, and the augmentation charge, forces
 and stress are linear in it and invariant or symmetrised afterwards (fcc Au on a 4x4x4 mesh and a
 displaced pair equal the full mesh to 5e-9 Ha, 2e-7 Ha/Bohr, 5e-8 Ha/Bohr^3).
-Not built for ultrasoft data sets: real wavefunctions at Gamma, meta-GGAs, DFT+U and pseudised inner
+Not built for ultrasoft data sets: meta-GGAs, DFT+U and pseudised inner
 augmentation functions (`nqf > 0`). The augmentation density is a plain loop over atoms and pairs per G
-(7 ms a step for Si64). The mixed-precision tail with S, and the screened D and augmentation stress as
-matrix products, came on 29 Nov 2026 (night; PAW section below).
+(7 ms a step for Si64). The mixed-precision tail with S, the screened D and augmentation stress as
+matrix products, and real wavefunctions at Gamma came on 29 Nov 2026 (night; PAW section below).
 
 Oracle: the local Quantum ESPRESSO. An ultrasoft file without PAW terms is on the PC
 (`Au.pz-rrkjus_aewfc.UPF`, LDA PZ, shipped with QE): fcc Au with smearing is the first target, because the
@@ -1231,6 +1231,7 @@ Speed of a larger PAW cell (29 Nov 2026, night). Si64 at Gamma, PBE, 15/60 Ha, 1
 | `756107d` mixed tail with S | 10.55 s | 1.34 s | PAW one-centre (host, untimed then), dense eigensolver 1.2 s, screened D 1.07 s, augmentation stress 0.95 s |
 | `f02f094` screened D and augmentation stress as matrix products | 9.77 s | 0.37 s | one-centre 4.3 s (27 calls), screened D 0.33 s, augmentation stress 0.031 s |
 | `b955629` one-centre XC in radial blocks | 9.29 s | 0.35 s | one-centre 3.8 s |
+| `8a5b555` one-centre XC on the device | 8.65 s | 0.33 s | one-centre 3.19 s (28 calls): the device's points 2.84 s |
 
 Norm-conserving Si64 in the same cell (ONCV, real wavefunctions): 0.96 s.
 - The mixed tail (`756107d`) is the norm-conserving one with S. It holds S X beside H X in double
@@ -1247,11 +1248,40 @@ Norm-conserving Si64 in the same cell (ONCV, real wavefunctions): 0.96 s.
 - The one-centre XC part is bound by the functional, not by memory. Working through the radial mesh in
   blocks of 64 points (identical to the last bit) gained 0.4 s. The rest is about 150 ns per point and
   core: 13.5 M points (64 atoms, 2 parts, 45 directions, 2342 radial points) per call, 27 calls per SCF.
-- Next: those points on the GPU. Also the dense eigensolver (complex, 3 x 153 bands: 1.2 s) and the
-  double-precision H X and S X of every solve, which real wavefunctions at Gamma would halve or more.
+- The one-centre exchange and correlation on the device (`8a5b555`, PawXcDevice): one thread per part,
+  direction and radial point with the host's discretisation, the per-point physics shared with the host
+  (`paw_xc_point.hpp`), the potential's harmonics as sums over the directions. The host's two projections
+  of the divergence (onto the harmonics up to lmax_rho + 2, the angular divergence in the directions, back
+  onto the density's harmonics) are one matrix over the directions per component, formed once. Densities,
+  Hartree terms and the D integrals stay on the host. Device against host: 4e-14 Ha in the energy, D1 to
+  8e-15 relative (Si, Fe; LDA, PBE; one and two spins); the host path (`paw_device=0`) kept its bits.
+- On the RTX 4000 Ada this gained only 15%: of the 3.19 s, the device's points took 2.84 s, 100 ms per
+  call. The kernel is bound by double-precision arithmetic, which Ada runs at 1/64 of single (offline
+  census for sm_89: some 520 double-precision instructions for the PBE functional, 140 for the kernel's
+  own densities and gradients, of which nine divisions per point and spin, now tables: `6b135fd`). 36 host
+  threads were about as fast. On an A100 (double precision at half of single) the same kernel should take
+  a few ms per call; not measured yet. The other parts together: 0.47 s (set-up 0.17, densities and
+  Hartree 0.13, D integrals 0.05, transfers 0.07, harmonics 0.05).
+- One evaluation per step (`99e8d83`): the SCF evaluated the one-centre terms at the input becsum (for D1)
+  and again at the output becsum (for E_PAW of the step's energy, a functional of the output density). The
+  second is now E_PAW(B_in) + D1(B_in) (B_out - B_in) from the first, as QE's iterations take epaw and
+  deband at the input; the last step's E_PAW(B_out) is evaluated exactly, so the converged energy is
+  unchanged. Si2 on 2x2x2: the same steps and H applications, final energies equal to 1e-12, step energies
+  apart at second order in B_out - B_in. `paw_step_energy=1` evaluates every step.
+- Real wavefunctions at Gamma for ultrasoft and PAW data sets (`f4ba624`): the Hamiltonian's non-local
+  and overlap products, the solvers, forces and stress already worked from the wavefunctions' own basis;
+  becsum now projects in the basis of its projectors (real products on the half sphere), and the
+  augmentation charges, the overlap and the per-spin screened D are built on the half sphere's
+  projectors. Real against complex: 1e-13 Ha, 1.5e-9 Ha/Bohr, 2e-10 Ha/Bohr^3 (PAW Si8, spin-polarised
+  PAW Fe2, ultrasoft Au2 in mixed and double precision). Speed on Si64: to be measured (the workstations'
+  GPUs were taken by other jobs on the evening of 29 Nov 2026).
+- Next: Si64 at Gamma with real wavefunctions on a workstation; the remaining double-precision H X and S X
+  of every solve; the one-centre points shared between host and device where the device's double
+  precision is weak (on Ada both are about equally fast; the split would have to be fixed per device to
+  keep results reproducible).
 
 Not built or not gated:
-- Meta-GGAs and DFT+U with PAW, and the mixed-precision tail (as for ultrasoft data sets).
+- Meta-GGAs and DFT+U with PAW (and with ultrasoft data sets).
 
 ### Speed candidates not done (state of the late night of 28 Nov 2026)
 
