@@ -26,7 +26,12 @@
 //
 // Not built: meta-GGAs, non-collinear spins. Spin-polarised cells use the polarised functional on
 // (n_up + n_c / 2, n_dn + n_c / 2).
+//
+// After set_device, exchange and correlation (nearly all of the work: the functional at some 10^5 points per
+// atom and part) are evaluated on the device for all atoms at once (PawXcDevice); densities, Hartree terms and
+// the D integrals stay on the host.
 #pragma once
+#include <memory>
 #include <vector>
 
 #include "crystal/atom_list.hpp"
@@ -35,6 +40,9 @@
 #include "crystal/symmetry.hpp"
 
 namespace ldft {
+
+class Device;
+class PawXcDevice;
 
 struct PawEnergy {
   double total = 0.0;  // E_PAW, Ha
@@ -46,6 +54,12 @@ class PawOneCentre {
  public:
   // xc: the functional's XcId (LDA or GGA). nmax: the becsum block size (Augmentation::nmax()).
   PawOneCentre(const std::vector<Species>& species, const AtomList& atoms, int nmax, int nspin, int xc);
+  ~PawOneCentre();
+
+  // Exchange and correlation on this device from now on (nullptr: on the host). Its tables are persistent
+  // buffers of the device's arena: call once, at set-up.
+  void set_device(Device* dev);
+  bool on_device() const { return gpu_ != nullptr; }
 
   bool active() const { return active_; }  // some atom has PAW data
   int nmax() const { return nmax_; }
@@ -93,11 +107,19 @@ class PawOneCentre {
 
  private:
   PawEnergy atom_terms(int a, const std::vector<double>& bec, std::vector<double>* d) const;  // one atom's part
-  double one_part(const SpeciesData& P, const double* bpack, bool ae, std::vector<double>* v, double* eh,
-                  double* exc) const;
+  PawEnergy evaluate_device(const std::vector<double>& bec, std::vector<double>* d) const;
+  // the atom's becsum packed as QE's (off-diagonal pairs twice) [nspin][nh][nh]
+  void pack_becsum(int a, const std::vector<double>& bec, std::vector<double>& bp) const;
+  // one part's (all-electron or pseudo) density harmonics, added to rho [nspin][l1][mesh] (r^2 included,
+  // without the core)
+  void part_density(const SpeciesData& P, const double* bpack, bool ae, double* rho) const;
+  // its Hartree energy and potential's harmonics vh [l1][mesh]
+  double part_hartree(const SpeciesData& P, const double* rho, std::vector<double>& vh) const;
   // the XC energy of one part; with want_v also its potential's harmonics (vxc)
   double xc_part(const SpeciesData& P, const std::vector<double>& rho_lm, const std::vector<double>& core,
                  std::vector<double>& vxc, bool want_v) const;
+  // D1 of one part added to the atom's block of d: sgn int (p_ij [+ Q_ij]) (vxc + vh)
+  void add_d1(int a, const SpeciesData& P, bool ae, const double* vxc, const double* vh, std::vector<double>& d) const;
 
   int nspin_, natoms_, nmax_, xc_, xc_lda_;
   bool gga_ = false, active_ = false;
@@ -106,6 +128,7 @@ class PawOneCentre {
   // per operation: the atom map and, per atom, the block-diagonal rotation [nmax][nmax]
   std::vector<std::vector<int>> sym_image_;
   std::vector<std::vector<double>> sym_d_;
+  std::unique_ptr<PawXcDevice> gpu_;
 };
 
 }  // namespace ldft

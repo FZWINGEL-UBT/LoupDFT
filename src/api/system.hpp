@@ -88,6 +88,8 @@ struct SystemParams {
   int tail_gram = 1;
   int tail_rot = 2;  // LobpcgMixed::set_tail_rot
   int tail_ortho = 1;  // LobpcgMixed::set_tail_ortho
+  // PAW one-centre exchange and correlation on the device (1) or the host (0) (PawOneCentre::set_device)
+  int paw_device = 1;
   // real wavefunctions: transforms that skip the x slabs outside the wavefunction sphere (1) or full ones (0)
   int fft_prune = 1;
   // x transforms in registers with the local product: 0 never, 1 single precision, 2 both (RTX 4000 Ada,

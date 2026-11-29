@@ -24,7 +24,7 @@ bool build_time_key(const std::string& key) {
                                       "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid",
                                       "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache", "search_metric",
                                       "conj_reuse", "tail_metric", "tail_gram", "fft_coop", "tail_rot",
-                                      "tail_ortho"};
+                                      "tail_ortho", "paw_device"};
   for (const char* n : names)
     if (key == n) return true;
   return key.rfind("hubbard_u:", 0) == 0 || key.rfind("hubbard_shell:", 0) == 0;
@@ -122,6 +122,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "conj_reuse") params.conj_reuse = v;
   else if (key == "tail_metric") params.tail_metric = v;
   else if (key == "tail_ortho") params.tail_ortho = v;
+  else if (key == "paw_device") params.paw_device = v;
   else if (key == "tail_rot") {
     LDFT_REQUIRE(v >= 0 && v <= 2, "tail_rot is 0, 1 or 2");
     params.tail_rot = static_cast<int>(v);
@@ -389,8 +390,12 @@ void System::commit() {
           std::make_unique<Augmentation>(*dev, *grid, *tables, species, *atoms, *nonlocal, params.nspin);
       nonlocal->set_qmat(augmentation->qmat());  // before the solvers are built: they carry S X then
       paw = std::make_unique<PawOneCentre>(species, *atoms, augmentation->nmax(), params.nspin, xc_id);
-      if (paw->active()) paw->set_symmetry(symmetry, lat);
-      else paw.reset();
+      if (paw->active()) {
+        paw->set_symmetry(symmetry, lat);
+        if (params.paw_device) paw->set_device(dev.get());
+      } else {
+        paw.reset();
+      }
     }
   }
   if (with_u) {

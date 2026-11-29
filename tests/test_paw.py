@@ -64,6 +64,28 @@ def test_d1_is_the_derivative_of_the_one_centre_energy(nspin, xc, tol):
             assert abs(fd - an) < tol * abs(an), (fd, an, (fd - an) / an)
 
 
+@pytest.mark.parametrize("element,nspin", [("Si_paw", 1), ("Si_paw", 2), ("Fe_paw", 2)])
+def test_one_centre_exchange_correlation_on_the_device_equals_the_host(element, nspin):
+    # PawXcDevice against PawOneCentre::xc_part at a becsum with every pair coupled (PBE; Fe: l_max_rho = 4,
+    # 120 directions). They differ in the order of the sums only (29 Nov 2026: 4e-14 Ha, D1 3e-15 relative)
+    k, w = util.monkhorst_pack(1, 1, 1)
+    more = {"nspin": 2, "start_mag:0": 0.3} if nspin == 2 else {}
+    st = dict(cell=util.fcc_primitive(10.26 if element == "Si_paw" else 6.8), species=[util.upf(element)],
+              atom_species=[0, 0], frac=np.array([[0.0, 0.0, 0.0], [0.27, 0.256, 0.246]]))
+    out = []
+    for device in (0, 1):
+        with System(kpts=k, weights=w, symmetry=False, ecut=15.0, ecut_rho=60.0, xc="pbe_qe",
+                    nbands=8 if element == "Si_paw" else 24, paw_device=device, **more, **st) as s:
+            nm, nat, ns = (int(x) for x in s.op("paw_info", np.zeros(0), np.float64, (3,)))
+            b0 = s.op("paw_starting_becsum", np.array([0.3 if nspin == 2 else 0.0]), np.float64, (ns, nat, nm, nm))
+            rng = np.random.default_rng(7)
+            a_ = rng.normal(scale=0.03, size=b0.shape)
+            out.append(onecentre(s, b0 + a_ @ a_.swapaxes(-1, -2)))
+    (eh, dh), (ed, dd) = out
+    assert np.abs(ed - eh).max() < 1e-12, ed - eh
+    assert np.abs(dd - dh).max() < 1e-12 * np.abs(dh).max()
+
+
 def test_symmetrised_becsum_has_the_site_symmetry():
     # diamond: each site has the point group Td, under which s and p do not mix and a symmetric p-p block
     # is a multiple of the identity; the operations also exchange the two sites (those with a quarter
