@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <exception>
+#include <optional>
 
 #include "core/error.hpp"
 #include "numerics/gaunt.hpp"
@@ -646,6 +647,9 @@ PawEnergy PawOneCentre::evaluate_device(const std::vector<double>& bec, std::vec
     std::vector<double> rho, vxc, exc, eh;
     std::vector<std::vector<double>> vh;
   };
+  const Device& dev = gpu_->device();
+  std::optional<ScopedTimer> tm;
+  tm.emplace(dev, "PAW one-centre: set-up (host)");
   std::vector<Group> groups;
   std::vector<int> slot_ae(natoms_, -1), slot_ps(natoms_, -1);  // group * natoms + member
   const int nsp = static_cast<int>(data_.size());
@@ -671,6 +675,8 @@ PawEnergy PawOneCentre::evaluate_device(const std::vector<double>& bec, std::vec
   std::vector<std::pair<int, int>> tasks;
   for (std::size_t g = 0; g < groups.size(); ++g)
     for (std::size_t j = 0; j < groups[g].atoms.size(); ++j) tasks.emplace_back(static_cast<int>(g), static_cast<int>(j));
+  tm.reset();
+  tm.emplace(dev, "PAW one-centre: densities and Hartree (host)");
   parallel_tasks(static_cast<int>(tasks.size()), [&](int t) {
     Group& G = groups[tasks[t].first];
     const int j = tasks[t].second;
@@ -682,9 +688,11 @@ PawEnergy PawOneCentre::evaluate_device(const std::vector<double>& bec, std::vec
     part_density(P, bp.data(), G.ae, rho);
     G.eh[j] = part_hartree(P, rho, G.vh[j]);
   });
+  tm.reset();
   for (Group& G : groups)
     gpu_->run(G.sp, G.ae, static_cast<int>(G.atoms.size()), G.rho.data(), G.exc.data(), d ? G.vxc.data() : nullptr);
   if (d) {
+    tm.emplace(dev, "PAW one-centre: D1 integrals (host)");
     parallel_tasks(natoms_, [&](int a) {
       if (slot_ae[a] < 0) return;
       for (const int slot : {slot_ae[a], slot_ps[a]}) {

@@ -24,6 +24,7 @@ class PawXcDevice {
   // (host; r^2 included, without the core) -> exc[nc] and, with vxc, the potential's harmonics
   // [nc][nspin][l1][mesh] (host). Synchronises.
   void run(int sp, bool ae, int nc, const double* rho, double* exc, double* vxc) const;
+  const Device& device() const { return *dev_; }
 
  private:
   struct Tables {

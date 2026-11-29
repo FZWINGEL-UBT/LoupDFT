@@ -1,6 +1,7 @@
 #include "operators/paw_xc_device.hpp"
 
 #include <algorithm>
+#include <optional>
 
 #include "core/parallel_for.cuh"
 #include "operators/paw_xc_point.hpp"
@@ -119,7 +120,12 @@ void PawXcDevice::run(int sp, bool ae, int nc, const double* rho, double* exc, d
   const double *y = T.y, *dp = T.dp, *dt = T.dt, *w = T.w, *bp = T.bp, *bt = T.bt;
   for (int c0 = 0; c0 < nc; c0 += chunk) {
     const int m = std::min(chunk, nc - c0);
-    dev.upload(d_rho, rho + c0 * n_rho, static_cast<std::size_t>(m * n_rho) * sizeof(double));
+    {
+      ScopedTimer timer(dev, "PAW XC (device): transfers");
+      dev.upload(d_rho, rho + c0 * n_rho, static_cast<std::size_t>(m * n_rho) * sizeof(double));
+    }
+    std::optional<ScopedTimer> tm;
+    tm.emplace(dev, "PAW XC (device): points");
     const double* rh = d_rho;
     double *ew = d_ew, *v1 = d_v1, *hv = d_hv;
     // the functional at every point of every part (PawOneCentre::xc_part)
@@ -187,6 +193,8 @@ void PawXcDevice::run(int sp, bool ae, int nc, const double* rho, double* exc, d
       exc[c0 + j] = e;
     }
     if (!want) continue;
+    tm.reset();
+    tm.emplace(dev, "PAW XC (device): harmonics");
     // the potential's harmonics: v_LM = sum_ix w Y_LM v1 - (div h)_LM, the divergence as the host's
     // (1 / r^2) d/dr (r^2 h_r)_LM + (angular part)_LM / r^3 with h_r's harmonics differentiated on the mesh
     double *out = d_out, *h0 = d_h0, *dv = d_dv;
@@ -231,6 +239,8 @@ void PawXcDevice::run(int sp, bool ae, int nc, const double* rho, double* exc, d
         out[i] -= dv[i] / (r2[k] * r[k]) + gk / r2[k];
       });
     }
+    tm.reset();
+    tm.emplace(dev, "PAW XC (device): transfers");
     dev.download(vxc + c0 * n_rho, d_out, static_cast<std::size_t>(m * n_rho) * sizeof(double));
   }
 }
