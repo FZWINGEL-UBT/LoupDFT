@@ -6,6 +6,7 @@
 namespace ldft::molecular {
 // Device arrays. The ncart by nsph Cartesian-to-spherical transform is column major.
 // The caller generates atom-centred quadrature in Bohr and volumes in Bohr cubed.
+struct GridTiles;
 struct MoleculeView {
   const Gaussian* basis;
   const Primitive* primitives;
@@ -14,6 +15,8 @@ struct MoleculeView {
   const double* points_xyzw;
   int ncart, nsph, natoms, npoints, nocc;
   double nuclear_repulsion;
+  const GridTiles* tiles=nullptr;
+  const int* tile_indices=nullptr;
 };
 struct MolecularScfResult { bool converged; int iterations; double energy, density_rms; };
 // Writes the last orbital density and energy-weighted density in the Cartesian basis.

@@ -9,7 +9,7 @@ from ._lib import lib, LoupDFTError
 class MolecularDFT(Calculator):
     """Native CUDA Gaussian calculator. Positions and results follow ASE units."""
     implemented_properties = ["energy", "forces"]
-    default_parameters = dict(charge=0, radial_order=75, integral_tol=1e-14, exchange="direct")
+    default_parameters = dict(charge=0, radial_order=75, integral_tol=1e-14, exchange="direct", grid_tol=0.0)
 
     def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
         super().calculate(atoms, properties, system_changes)
@@ -32,11 +32,18 @@ class MolecularDFT(Calculator):
         mode = self.parameters.exchange
         if mode not in ("direct", "df"):
             raise ValueError("exchange must be 'direct' or 'df'")
-        func = lib().ldft_molecular_df_label if mode == "df" else lib().ldft_molecular_label
+        grid_tol = float(self.parameters.grid_tol)
+        if not np.isfinite(grid_tol) or grid_tol < 0 or (grid_tol and mode != "df"):
+            raise ValueError("grid_tol must be finite, nonnegative, and zero for direct exchange")
+        extra = [grid_tol] if grid_tol else []
+        if grid_tol:
+            func = lib().ldft_molecular_screened_df_label
+        else:
+            func = lib().ldft_molecular_df_label if mode == "df" else lib().ldft_molecular_label
         func.argtypes = [ct.c_int, ct.c_void_p, ct.c_void_p, ct.c_int, ct.c_int,
-                         ct.c_double, ct.POINTER(ct.c_double), ct.c_void_p, ct.POINTER(ct.c_int),
+                         ct.c_double, *([ct.c_double] if extra else []), ct.POINTER(ct.c_double), ct.c_void_p, ct.POINTER(ct.c_int),
                          ct.c_char_p, ct.c_size_t]
-        status = func(len(z), z.ctypes.data, pos.ctypes.data, int(charge), int(nr), float(self.parameters.integral_tol), ct.byref(energy),
+        status = func(len(z), z.ctypes.data, pos.ctypes.data, int(charge), int(nr), float(self.parameters.integral_tol), *extra, ct.byref(energy),
                       force.ctypes.data if force is not None else None, ct.byref(iterations), error, len(error))
         if status:
             raise LoupDFTError(error.value.decode())

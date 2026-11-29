@@ -2,6 +2,7 @@
 #include "solvers/molecular_fit.hpp"
 #include "crystal/molecular_setup.hpp"
 #include "operators/molecular_grid.hpp"
+#include "operators/screened_molecular_grid.hpp"
 #include "operators/molecular_d3.hpp"
 #include "core/parallel_for.cuh"
 #include <algorithm>
@@ -43,7 +44,9 @@ void fitted_local_gradient(Device& dev,const GaussianMolecule& h,const MoleculeV
   LDFT_CUDA(one_electron_gradient(dev.stream(),m.basis,n,m.primitives,m.atoms,na,owners,d,w,grad));
   auto* scratch=dev.arena().alloc<double>(128LL*(12*n+6));
   auto* energy=dev.arena().alloc_zero<double>(1);
-  for(int off=0;off<m.npoints;off+=128){
+  if(m.tiles)screened_xc_grid(dev,*m.tiles,m.tile_indices,m.basis,n,m.primitives,m.points_xyzw,
+                              c,no,energy,nullptr,m.atoms,na,owners,grid_owner,grad);
+  else for(int off=0;off<m.npoints;off+=128){
     LDFT_CUDA(xc_force_tile(dev.blas(),m.basis,n,m.primitives,m.atoms,na,owners,grid_owner+off,
               m.points_xyzw+4LL*off,std::min(128,m.npoints-off),c,no,scratch,energy,grad));
   }
@@ -69,7 +72,7 @@ void ee_gradient(Device& dev,const MoleculeView& m,const std::vector<int>& owner
 }
 // Positions in Bohr; energy and forces are returned in atomic units. No Python dependencies.
 static int label(int nat,const int* z,const double* xyz,int charge,int radial_order,
-                                    double integral_tol,double* energy,double* forces,int* iterations,char* errmsg,size_t errlen,bool fitted){
+                                    double integral_tol,double* energy,double* forces,int* iterations,char* errmsg,size_t errlen,bool fitted,double grid_tol=0){
   using namespace ldft;using namespace ldft::molecular;
   try {
     LDFT_REQUIRE(nat>0 && z && xyz && energy && iterations,"invalid molecular label arguments");
@@ -82,7 +85,16 @@ static int label(int nat,const int* z,const double* xyz,int charge,int radial_or
     // Dense matrices, eigensolver workspace, quadrature, plus the simultaneously live displaced grid.
     size_t bytes=(48ULL<<20)+8*(16*n*n+9*h*h+6*n*h+12*n*128+3*host.points_xyzw.size());
     if(fitted)bytes+=8*(2*n*n+2*n*host.nocc+4*n+128*host.nocc*host.nocc)+(64ULL<<20);
+    GridTiles tiles;
+    LDFT_REQUIRE(std::isfinite(grid_tol) && grid_tol>=0,"invalid grid tolerance");
+    if(grid_tol>0){
+      tiles=prepare_grid_tiles(host,grid_tol);
+      size_t cap=tiles.largest;
+      bytes+=tiles.basis.size()*sizeof(int)+8*(cap*cap+cap*host.nocc+128*(12*cap+4*host.nocc+6))+cap*(sizeof(Gaussian)+sizeof(int));
+      if(std::getenv("LOUPDFT_FIT_TIMING"))std::fprintf(stderr,"Grid screening %.1e tiles %zu mean active %.1f/%zu max %zu\n",grid_tol,tiles.tiles.size(),double(tiles.basis.size())/tiles.tiles.size(),n,cap);
+    }
     Device dev(bytes);auto m=upload(dev,host);auto& ar=dev.arena();
+    if(grid_tol>0){m.tiles=&tiles;if(!tiles.basis.empty())m.tile_indices=send(dev,tiles.basis);}
     auto *d=ar.alloc<double>(n*n),*w=ar.alloc<double>(n*n),*grad=ar.alloc<double>(3*nat);
     std::unique_ptr<QuartetList> quartets;
     std::unique_ptr<MolecularFit> fit;
@@ -122,4 +134,8 @@ extern "C" int ldft_molecular_label(int nat,const int* z,const double* xyz,int c
 extern "C" int ldft_molecular_df_label(int nat,const int* z,const double* xyz,int charge,int radial_order,
                                     double integral_tol,double* energy,double* forces,int* iterations,char* errmsg,size_t errlen){
   return label(nat,z,xyz,charge,radial_order,integral_tol,energy,forces,iterations,errmsg,errlen,true);
+}
+extern "C" int ldft_molecular_screened_df_label(int nat,const int* z,const double* xyz,int charge,int radial_order,
+                                    double integral_tol,double grid_tol,double* energy,double* forces,int* iterations,char* errmsg,size_t errlen){
+  return label(nat,z,xyz,charge,radial_order,integral_tol,energy,forces,iterations,errmsg,errlen,true,grid_tol);
 }

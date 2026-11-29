@@ -1,10 +1,14 @@
 #include "molecular_scf.hpp"
 #include "molecular_fit.hpp"
 #include "operators/molecular_grid.hpp"
+#include "operators/screened_molecular_grid.hpp"
 #include "core/parallel_for.cuh"
 #include <cublas_v2.h>
 #include <cusolverDn.h>
 #include <cmath>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
 namespace ldft::molecular {
 namespace {
@@ -63,11 +67,15 @@ static MolecularScfResult solve(Device& dev,const MoleculeView& m,double* d,doub
   diagonalize(core,d);
   double prev=0;
   MolecularScfResult result{};
+  const bool time_iterations=fit && std::getenv("LOUPDFT_FIT_TIMING");
   for(int it=1;it<=max_iter;++it){
+    const auto start=std::chrono::steady_clock::now();
     if(fit)fit->build(d,cs,j,k);
     else jk_build(dev,m,d,*quartets,j,k);
     dev.zero(v,nn*sizeof(double)); dev.zero(exc,sizeof(double));
-    for(int offset=0;offset<m.npoints;offset+=tile){
+    if(m.tiles)screened_xc_grid(dev,*m.tiles,m.tile_indices,m.basis,n,m.primitives,m.points_xyzw,
+                                cs,occ,exc,v);
+    else for(int offset=0;offset<m.npoints;offset+=tile){
       int count=std::min(tile,m.npoints-offset);
       LDFT_CUDA(xc_tile(dev.blas(),m.basis,n,m.primitives,m.points_xyzw+4LL*offset,count,d,grid_work,exc,v,fit?cs:nullptr,occ));
     }
@@ -82,6 +90,8 @@ static MolecularScfResult solve(Device& dev,const MoleculeView& m,double* d,doub
     diagonalize(f,trial);
     auto err=reduce_sum<1>(dev,nn,[=] __device__(i64 i,double* acc){ double x=trial[i]-d[i];acc[0]+=x*x; });
     double rms=std::sqrt(err[0]/nn);
+    if(time_iterations)std::fprintf(stderr,"SCF %d wall %.3f s energy %.12f Ha density RMS %.4g\n",it,
+                          std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count(),e,rms);
     bool ok=it>1 && rms<dtol && std::abs(e-prev)<etol;
     result={ok,it,e,rms};
     if(ok || it==max_iter) {
