@@ -265,10 +265,6 @@ void System::commit() {
       ultrasoft = ultrasoft || species[atom_species[a]].ultrasoft;
   LDFT_REQUIRE(!ultrasoft || params.eigensolver == "lobpcg", "ultrasoft data sets need the lobpcg eigensolver");
   LDFT_REQUIRE(!ultrasoft || !with_u, "DFT+U with ultrasoft data sets is not built");
-  for (int a = 0; a < natoms(); ++a)
-    if (atom_species[a] >= 0 && atom_species[a] < static_cast<int>(species.size()))
-      LDFT_REQUIRE(!species[atom_species[a]].paw,
-                   "PAW data sets are read, but their one-centre terms are not built yet: " << species[atom_species[a]].path);
   if (use_symmetry && !symmetry_all_translations) {
     std::array<int, 3> dims = params.fft;
     if (dims[0] == 0 && dims[1] == 0 && dims[2] == 0)
@@ -391,6 +387,9 @@ void System::commit() {
       augmentation =
           std::make_unique<Augmentation>(*dev, *grid, *tables, species, *atoms, *nonlocal, params.nspin);
       nonlocal->set_qmat(augmentation->qmat());  // before the solvers are built: they carry S X then
+      paw = std::make_unique<PawOneCentre>(species, *atoms, augmentation->nmax(), params.nspin, xc_id);
+      if (paw->active()) paw->set_symmetry(symmetry, lat);
+      else paw.reset();
     }
   }
   if (with_u) {
@@ -495,7 +494,7 @@ void System::commit() {
   scf_driver = std::make_unique<ScfDriver>(*dev, *grid, *ions, *potential, *ham_scf,
                                            gamma_real ? *density_g : *density, *davidson, *atoms, *tables,
                                            nelec, symmetrizer.get(), solver32.get(), promote, hubbard.get(),
-                                           augmentation.get(), nonlocal.get(), demote);
+                                           augmentation.get(), nonlocal.get(), demote, paw.get());
 }
 
 void System::adopt(System& src) {
@@ -708,6 +707,13 @@ void System::derivatives(bool want_forces, bool want_stress) {
     potential->compute(scf_driver->rho(), veff);
     std::vector<double> dmat, bec;
     augmentation->screened_d(veff, dmat);
+    if (paw) {
+      // PAW: D1 of the output becsum (QE's deeq after its last PAW_potential)
+      std::vector<double> d1;
+      paw->evaluate(scf_driver->paw_becsum(), &d1);
+      paw->symmetrize(d1);
+      for (std::size_t i = 0; i < dmat.size(); ++i) dmat[i] += d1[i];
+    }
     nonlocal->set_dmat(dmat);
     augmentation->becsum(davidson->psi(), scf_driver->d_weights(), nbands, bec);
     double* d_eps = dev->arena().alloc<double>(last_scf.eigenvalues.size());
@@ -799,6 +805,7 @@ void System::set_positions(const std::vector<Vec3>& frac) {
   ions->update(*atoms);
   if (nonlocal) nonlocal->update(*atoms);
   if (nonlocal_g) nonlocal_g->update(*atoms);
+  if (paw) paw->set_symmetry(symmetry, lat);  // the operations' atom maps after the move
   if (hubbard) {
     hubbard->projectors().update(*atoms);
     hubbard->set_symmetry(symmetry, lat);
@@ -896,6 +903,11 @@ double System::get_d(const std::string& key) const {
   if (key == "e_ewald") return last_scf.e_ewald;
   if (key == "e_hubbard") return last_scf.e_hubbard;
   if (key == "aug_charge") return last_scf.aug_charge;
+  if (key == "e_paw") return last_scf.e_paw;
+  if (key == "e_paw_hartree_ae") return last_scf.paw.hartree_ae;
+  if (key == "e_paw_hartree_ps") return last_scf.paw.hartree_ps;
+  if (key == "e_paw_xc_ae") return last_scf.paw.xc_ae;
+  if (key == "e_paw_xc_ps") return last_scf.paw.xc_ps;
   if (key == "top_occupation") return last_scf.top_occupation;
   if (key == "hubbard_err") return last_scf.hubbard_err;
   if (key == "smearing_term") return last_scf.smearing_term;

@@ -439,7 +439,7 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
   std::swap(hx_, t2_);
   if (ov) std::swap(sx_, t5_);
   bool have_p = false;
-  double r_last = 0.0;  // the residual of the iteration before
+  double r_last = 0.0, r_best = 1e300;  // the residual of the iteration before, the smallest so far
 
   for (int it = 0;; ++it) {
     C *x = x_, *hx = hx_, *w = w_;
@@ -468,8 +468,14 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
     // A residual that turns up by half after the second iteration has reached what this precision resolves
     // (or a search space gone bad): further iterations made it worse every time it was seen. The caller
     // gets the residual it has and decides.
-    if (it >= 2 && rmax > 1.5 * r_last) break;
+    // With an overlap the residual is not monotone: it doubles now and then on its way down (JTH Si PAW), and
+    // the rule above ended every solve of that SCF after three iterations, 45 steps where 26 do. There a
+    // solve ends when the residual has risen to ten times its smallest: the overlap of such a data set is
+    // indefinite in the plane-wave basis (one eigenvalue near -4e-3 per atom), and from a residual near 1e-10
+    // the search space loses its S-orthonormal basis and the vectors collapse (0.5 within 30 iterations).
+    if (it >= 2 && (ov ? rmax > 10.0 * r_best : rmax > 1.5 * r_last)) break;
     r_last = rmax;
+    r_best = std::min(r_best, rmax);
 
     // W: preconditioned residuals, columns normalised: Teter, Payne and Allan's function of the kinetic
     // energy, or the Hamiltonian's diagonal (EigenOptions::precond_eta)

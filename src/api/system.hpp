@@ -26,6 +26,7 @@
 #include "operators/ionic_fields.hpp"
 #include "operators/rho_grid.hpp"
 #include "operators/nonlocal.hpp"
+#include "operators/paw.hpp"
 #include "operators/species_tables.hpp"
 #include "operators/symmetrizer.hpp"
 #include "operators/wave_fft.hpp"
@@ -162,6 +163,7 @@ class System {
   std::vector<double> hubbard_u_species;
   bool ultrasoft = false;                       // a species with augmentation charges
   std::unique_ptr<Augmentation> augmentation;
+  std::unique_ptr<PawOneCentre> paw;          // PAW data sets: the one-centre terms (null without)
   std::unique_ptr<Hamiltonian> ham;
   std::unique_ptr<DensityBuilder> density;
   // Real wavefunctions at Gamma (gamma_real): the solvers and the SCF work with these objects on the half

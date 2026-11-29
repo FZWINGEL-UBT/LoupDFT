@@ -15,7 +15,7 @@ ScfDriver::ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePot
                      DensityBuilder& density, Eigensolver& davidson, const AtomList& atoms, const SpeciesTables& tables,
                      double nelec, DensitySymmetrizer* symmetrizer, EigensolverT<float>* solver32,
                      std::function<void()> promote, HubbardU* hubbard, Augmentation* augmentation,
-                     NonlocalProjectors* nonlocal, std::function<void()> demote)
+                     NonlocalProjectors* nonlocal, std::function<void()> demote, PawOneCentre* paw)
     : dev_(dev),
       grid_(grid),
       ions_(ions),
@@ -36,6 +36,9 @@ ScfDriver::ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePot
       nspin_(potential.nspin()) {
   LDFT_REQUIRE(!aug_ || nonlocal_, "the augmentation charges need the projectors they screen");
   LDFT_REQUIRE(!aug_ || !potential.xc().needs_tau(), "meta-GGA functionals with ultrasoft data sets are not built");
+  paw_ = paw;
+  LDFT_REQUIRE(!paw_ || aug_, "the PAW one-centre terms need the augmentation charges");
+  LDFT_REQUIRE(!paw_ || !hubbard_, "DFT+U with PAW data sets is not built");
   // (Symmetry-reduced k-points: becsum of the irreducible wavefunctions is not symmetrised by itself. Its
   // augmentation density is added before the density is completed by the crystal's operations, and
   // everything else made from it -- the augmentation charge, forces and stress -- is linear in it and
@@ -278,6 +281,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     }
     mix_opt = resolve_mixer(mix_opt, gmin, opt.smearing == Smearing::None, vacuum);
   }
+  if (paw_) mix_opt.aux_weight = 0.0;  // the becsum is mixed, not measured (QE's rho_ddot)
   res.mix_kerker_q0 = mix_opt.kerker_q0;
   res.mix_alpha = mix_opt.alpha;
   Mixer mixer(dev_, grid_.basis(), nspin, mix_opt);
@@ -309,6 +313,14 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   if (hubbard_) {
     ns_in = hubbard_->starting_occupations(opt.start_mag);
     if (restart && ns_last_.size() == ns_in.size()) ns_in = ns_last_;
+  }
+  // PAW: the becsum the one-centre D1 is made from (mixed with the density), D1 itself, and the
+  // symmetrised becsum of the output wavefunctions with its one-centre energy
+  std::vector<double> pb_in, pb_out, pd1;
+  PawEnergy pe_out;
+  if (paw_) {
+    pb_in = paw_->starting_becsum(opt.start_mag);
+    if (restart && paw_out_.size() == pb_in.size()) pb_in = paw_out_;
   }
 
   // (charge, magnetisation) on the sphere from spin densities on the grid, and back
@@ -363,6 +375,11 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       if (aug_) {
         // D_ij = D0_ij + int V_eff Q_ij with the input potential
         aug_->screened_d(veff, dmat_);
+        if (paw_) {
+          paw_->evaluate(pb_in, &pd1);
+          paw_->symmetrize(pd1);
+          for (std::size_t i = 0; i < dmat_.size(); ++i) dmat_[i] += pd1[i];
+        }
         nonlocal_->set_dmat(dmat_);
       }
     }
@@ -424,6 +441,11 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       else aug_->becsum(davidson_.psi(), d_weight_, nb, bec_);
       aug_->add_density(bec_, rho_out);
       res.aug_charge = aug_->charge(bec_);
+      if (paw_) {
+        pb_out = bec_;
+        paw_->symmetrize(pb_out);  // (the irreducible k-points' becsum completed by the operations)
+        pe_out = paw_->evaluate(pb_out, nullptr);
+      }
     }
     if (ldos) {
       for (int ks = 0; ks < nks; ++ks)
@@ -483,6 +505,14 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     res.hubbard_err = ns_err;
     res.hubbard_ns = ns_out;
     res.energy = res.e_one + en.hartree + en.xc + res.e_ewald + occ.smearing_term + e_u;
+    if (paw_) {
+      // the band energy holds sum D1(B_in) B_out: replaced by E_PAW(B_out) (QE's deband and epaw)
+      const double dc = paw_->dot(pd1, pb_out);
+      res.e_one -= dc;
+      res.energy += pe_out.total - dc;
+      res.e_paw = pe_out.total;
+      res.paw = pe_out;
+    }
     res.fermi = occ.fermi;
     res.rho_err = rho_err;
     if (it == 1) res.rho_err_first = rho_err;
@@ -544,6 +574,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     {
       ScopedTimer mix_timer(dev_, "mixing");
       if (hubbard_) mixer.mix(x_in, x_out, x_in, &ns_in, &ns_out, &ns_in);
+      else if (paw_) mixer.mix(x_in, x_out, x_in, &pb_in, &pb_out, &pb_in);
       else mixer.mix(x_in, x_out, x_in);
     }
     if (opt.verbose && ldos) {
@@ -577,6 +608,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   ham_.set_potential(veff_, vtau_);
   have_state_ = true;
   ns_last_ = res.hubbard_ns;
+  paw_out_ = pb_out;
   LDFT_REQUIRE(opt.smearing == Smearing::None || res.top_occupation <= opt.max_top_occupation,
                "too few bands: the highest of " << nb << " bands is filled to " << res.top_occupation
                    << " of its capacity at a k-point, so states above it would hold electrons as well and the "

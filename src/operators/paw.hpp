@@ -1,0 +1,110 @@
+// Layer 3 (operators): the one-centre terms of the projector augmented-wave method (PAW).
+//
+// Inside each atom's augmentation sphere the all-electron density is built from the partial waves phi_i,
+// the plane-wave density there from the pseudo partial waves phi~_i plus the compensation charges Q_ij, and
+// their difference enters through energies on the atom's radial mesh (Kresse and Joubert 1999). The
+// discretisation is Quantum ESPRESSO's (7.5 and 7.6 alike, PW/src/paw_onecenter.f90), so the energies
+// agree with that code to rounding:
+//
+//   E_PAW = sum_a ( E_H[n1] + E_xc[n1 + n_c] - E_H[n~1] - E_xc[n~1 + n~_c] )
+//   n1(r)  = sum_ij B_ij phi_i(r) phi_j(r)                    (B: the atom's becsum, sum_n f_n <psi|p_i><p_j|psi>)
+//   n~1(r) = sum_ij B_ij (phi~_i(r) phi~_j(r) + Q_ij(r))      (the pseudo density with its compensation charge)
+//
+// with the all-electron core n_c and the pseudo core n~_c (PP_AE_NLCC, PP_NLCC). Its derivative
+// D1_ij = dE_PAW / dB_ij joins the screened D of the ultrasoft part (D0 + int V_eff Q_ij): the Hamiltonian,
+// the forces and the stress need nothing else.
+//
+// The densities are expanded in real spherical harmonics up to L = 2 l_max of the projectors on the radial
+// mesh. Hartree potentials are Numerov solutions on the logarithmic mesh (QE's radial_grids::hartree);
+// exchange and correlation are evaluated on a product grid of directions (Gauss-Legendre in cos theta, equal
+// steps in phi) that integrates products of three harmonics of the densities' degree exactly (two degrees
+// more for GGA gradients), with the gradient's angular parts from the harmonics' derivatives. Integrals are
+// QE's Simpson rule: energies over the whole mesh, D over the projectors' range (kkbeta).
+//
+// becsum and D arrays use Augmentation's layout [nspin][natoms][nmax][nmax], real and symmetric (both
+// triangles hold B_ij; QE's packed becsum counts off-diagonal pairs twice, which is the same sum).
+//
+// Not built: meta-GGAs, non-collinear spins. Spin-polarised cells use the polarised functional on
+// (n_up + n_c / 2, n_dn + n_c / 2).
+#pragma once
+#include <vector>
+
+#include "crystal/atom_list.hpp"
+#include "crystal/lattice.hpp"
+#include "crystal/species.hpp"
+#include "crystal/symmetry.hpp"
+
+namespace ldft {
+
+struct PawEnergy {
+  double total = 0.0;  // E_PAW, Ha
+  // sums over the atoms: total = hartree_ae + xc_ae - hartree_ps - xc_ps
+  double hartree_ae = 0.0, hartree_ps = 0.0, xc_ae = 0.0, xc_ps = 0.0;
+};
+
+class PawOneCentre {
+ public:
+  // xc: the functional's XcId (LDA or GGA). nmax: the becsum block size (Augmentation::nmax()).
+  PawOneCentre(const std::vector<Species>& species, const AtomList& atoms, int nmax, int nspin, int xc);
+
+  bool active() const { return active_; }  // some atom has PAW data
+  int nmax() const { return nmax_; }
+  std::size_t size() const { return static_cast<std::size_t>(nspin_) * natoms_ * nmax_ * nmax_; }
+
+  // E_PAW of these becsums; with d, also D1 = dE_PAW / dB (zero for atoms without PAW data). D1 is QE's:
+  // exact for LDA (1e-9 of the central differences of E, JTH Si), not quite for GGA, whose potential
+  // takes the divergence of the gradient term after projecting it onto the harmonics up to lmax_rho + 2
+  // (5e-6 of D at the free atoms' becsum, more for strongly anisotropic ones).
+  PawEnergy evaluate(const std::vector<double>& bec, std::vector<double>* d) const;
+  // The free atoms' becsum: occupations of the partial waves (PP_OCCUPATIONS) spread evenly over m, on the
+  // diagonal (QE's PAW_atomic_becsum without its noise); with nspin = 2 split by the species' starting
+  // magnetisation (1 + m) / 2 and (1 - m) / 2.
+  std::vector<double> starting_becsum(const std::vector<double>& start_mag) const;
+
+  // The operations to symmetrise becsums and D with: B_image(a) = (1/N) sum_s R_s B_a R_s^T with R_s the
+  // block-diagonal rotation of the atom's projector harmonics (as HubbardU's occupations). Without this
+  // call, none.
+  void set_symmetry(const Symmetry& sym, const Lattice& lat);
+  void symmetrize(std::vector<double>& m) const;
+
+  // sum over spins and atoms of sum_ij a_ij b_ij (e.g. D1 . B, the one-centre part of the band energy)
+  double dot(const std::vector<double>& a, const std::vector<double>& b) const;
+
+  // Per species: the radial and angular data (public for the test hooks).
+  struct Term {
+    int i, j, nmb, LM;  // projector pair i <= j, its beta pair, the density's harmonic
+    double ap;          // Gaunt coefficient int Y_LM Y_lm(i) Y_lm(j)
+  };
+  struct SpeciesData {
+    bool paw = false;
+    int mesh = 0, kkbeta = 0, nbeta = 0, nh = 0, lmax_rho = 0, l1 = 0, l2 = 0, nx = 0;
+    double dx = 0.0;
+    std::vector<double> r, rab, r2, sqr, sw_mesh, sw_kk;  // mesh; Simpson weights over the mesh and kkbeta
+    std::vector<int> proj_beta, proj_l, proj_lm;           // [nh]
+    std::vector<double> proj_occ;                          // [nh]: the starting becsum's diagonal
+    std::vector<double> pfunc, ptfunc;                     // [nbp][mesh]: phi_n phi_m, phi~_n phi~_m (r^2 included)
+    std::vector<double> qfunc;                             // [nbp][lmax_rho + 1][mesh]: r^2 Q^L_nm
+    std::vector<double> core_ae, core_ps;                  // [mesh]
+    std::vector<double> ww, cos_th, sin_th;                // [nx]
+    std::vector<double> ylm, dylmt, dylmp;                 // [nx][l2]
+    std::vector<Term> terms;
+  };
+  const SpeciesData& species_data(int s) const { return data_[s]; }
+
+ private:
+  PawEnergy atom_terms(int a, const std::vector<double>& bec, std::vector<double>* d) const;  // one atom's part
+  double one_part(const SpeciesData& P, const double* bpack, bool ae, std::vector<double>* v, double* eh,
+                  double* exc) const;
+  double xc_part(const SpeciesData& P, const std::vector<double>& rho_lm, const std::vector<double>& core,
+                 std::vector<double>& vxc) const;
+
+  int nspin_, natoms_, nmax_, xc_, xc_lda_;
+  bool gga_ = false, active_ = false;
+  std::vector<int> atom_species_;
+  std::vector<SpeciesData> data_;
+  // per operation: the atom map and, per atom, the block-diagonal rotation [nmax][nmax]
+  std::vector<std::vector<int>> sym_image_;
+  std::vector<std::vector<double>> sym_d_;
+};
+
+}  // namespace ldft

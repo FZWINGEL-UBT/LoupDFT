@@ -21,6 +21,7 @@ UPF = {
     "N": "N_ONCV_LDA-1.0.upf",
     "Au_us": "Au.pz-rrkjus_aewfc.UPF",   # ultrasoft, LDA (shipped with Quantum ESPRESSO)
     "H": "H.dojo-sr04-pbe-standard.upf",  # PseudoDojo NC SR v0.4 PBE standard (tools/collect_pseudos.sh)
+    "Si_paw": "Si.jth11-paw-pbe-standard.upf",  # JTH 1.1 PAW, PBE standard (tools/collect_pseudos.sh)
 }
 
 

@@ -1,0 +1,193 @@
+"""PAW data sets: the one-centre terms (operators/paw.hpp, Quantum ESPRESSO's paw_onecenter.f90) with the
+JTH 1.1 silicon data set (PBE, two s and two p projectors), against Quantum ESPRESSO 7.6 with the same file."""
+
+import numpy as np
+import pytest
+
+from loupdft import qe
+from loupdft.system import System
+
+import util
+
+TIGHT = dict(scf_etol=1e-11, scf_rtol=1e-9, scf_max_iter=150)
+BUILD = dict(ecut=15.0, ecut_rho=60.0, xc="pbe_qe", nbands=8)
+
+
+def si2(displaced=True):
+    frac = np.array([[0.0, 0.0, 0.0], [0.27, 0.256, 0.246] if displaced else [0.25, 0.25, 0.25]])
+    return dict(cell=util.fcc_primitive(10.26), species=[util.upf("Si_paw")], atom_species=[0, 0], frac=frac)
+
+
+def onecentre(s, bec):
+    raw = s.op("paw_onecentre", bec, np.float64, (5 + bec.size,))
+    return raw[:5], raw[5:].reshape(bec.shape)
+
+
+# D1 is exact for LDA; for GGA, QE's potential takes the divergence of the gradient term after projecting it
+# onto finitely many harmonics, which is not the discrete derivative of its energy (PawOneCentre::evaluate)
+# (LDA: 1e-8 at the free atoms' becsum, 4e-7 at the perturbed one below)
+@pytest.mark.parametrize("nspin,xc,tol", [(1, "lda_pw_qe", 1e-6), (2, "lda_pw_qe", 1e-6), (1, "pbe_qe", 1e-4),
+                                          (2, "pbe_qe", 1e-4)])
+def test_d1_is_the_derivative_of_the_one_centre_energy(nspin, xc, tol):
+    k, w = util.monkhorst_pack(1, 1, 1)
+    more = {"nspin": 2, "start_mag:0": 0.3} if nspin == 2 else {}
+    build = dict(BUILD, xc=xc)
+    with System(kpts=k, weights=w, symmetry=False, **build, **more, **si2()) as s:
+        nm, nat, ns = (int(x) for x in s.op("paw_info", np.zeros(0), np.float64, (3,)))
+        assert (nat, ns) == (2, nspin) and nm == 8
+        mag = np.array([0.3 if nspin == 2 else 0.0])
+        b0 = s.op("paw_starting_becsum", mag, np.float64, (ns, nat, nm, nm))
+        # the free atom: 3s^2 3p^2 on the first s and p partial waves (PP_OCCUPATIONS 2, 0, 2, 0), spread over m
+        tot = b0.sum(0)
+        for a in range(nat):
+            assert np.abs(tot[a] - np.diag([2, 0, 2 / 3, 2 / 3, 2 / 3, 0, 0, 0])).max() < 1e-14
+        if nspin == 2:
+            assert abs(b0[0].sum() - 1.3 / 0.7 * b0[1].sum()) < 1e-12
+        # a becsum as wavefunctions make it: positive semidefinite, here with every pair coupled (small enough
+        # that neither spin's density turns negative: the polarised functional clamps it there)
+        rng = np.random.default_rng(7)
+        a_ = rng.normal(scale=0.03, size=b0.shape)
+        b = b0 + a_ @ a_.swapaxes(-1, -2)
+        e, d = onecentre(s, b)
+        total, h_ae, h_ps, xc_ae, xc_ps = e
+        assert abs(total - (h_ae + xc_ae - h_ps - xc_ps)) < 1e-12
+        assert h_ae > 0 and h_ps > 0 and xc_ae < -10.0 and xc_ps < 0
+        assert np.abs(d - d.swapaxes(-1, -2)).max() < 1e-12
+        # central differences along symmetric directions: dE = sum_ij D_ij dB_ij
+        h = 1e-4
+        for trial in range(3):
+            step = rng.normal(size=b0.shape)
+            step = 0.5 * (step + step.swapaxes(-1, -2))
+            fd = (onecentre(s, b + h * step)[0][0] - onecentre(s, b - h * step)[0][0]) / (2 * h)
+            an = (d * step).sum()
+            assert abs(an) > 1e-2
+            assert abs(fd - an) < tol * abs(an), (fd, an, (fd - an) / an)
+
+
+def test_symmetrised_becsum_has_the_site_symmetry():
+    # diamond: each site has the point group Td, under which s and p do not mix and a symmetric p-p block
+    # is a multiple of the identity; the operations also exchange the two sites (those with a quarter
+    # translation: the FFT grid must carry it)
+    with System(kmesh=(2, 2, 2), symmetry=True, fft1=28, fft2=28, fft3=28, **BUILD, **si2(displaced=False)) as s:
+        assert s.get_i("nsym") == 48
+        nm, nat, ns = (int(x) for x in s.op("paw_info", np.zeros(0), np.float64, (3,)))
+        b0 = s.op("paw_starting_becsum", np.zeros(0), np.float64, (ns, nat, nm, nm))
+        sym = lambda m: s.op("paw_symmetrize", m, np.float64, m.shape)
+        assert np.abs(sym(b0) - b0).max() < 1e-14
+        rng = np.random.default_rng(3)
+        x = rng.normal(size=b0.shape)
+        x = x + x.swapaxes(-1, -2)
+        y = sym(x)
+        assert np.abs(sym(y) - y).max() < 1e-12
+        assert np.abs(y[:, 0] - y[:, 1]).max() < 1e-12
+        # projectors: s (0), s (1), p (2-4), p (5-7)
+        s_idx, p_idx = [0, 1], [[2, 3, 4], [5, 6, 7]]
+        for a in range(nat):
+            m = y[0, a]
+            for i in s_idx:
+                for blk in p_idx:
+                    assert np.abs(m[i, blk]).max() < 1e-12
+            for b1 in p_idx:
+                for b2 in p_idx:
+                    blk = m[np.ix_(b1, b2)]
+                    assert np.abs(blk - np.trace(blk) / 3 * np.eye(3)).max() < 1e-12
+        # the trace of each block is the average over the sites
+        assert abs(np.trace(y[0, 0]) - 0.5 * (np.trace(x[0, 0]) + np.trace(x[0, 1]))) < 1e-12
+
+
+def test_paw_silicon_matches_quantum_espresso():
+    st = si2()
+    k, w = util.monkhorst_pack(2, 2, 2)
+
+    def run(structure, forces=True, **more):
+        with System(kpts=k, weights=w, symmetry=False, **BUILD, **more, **structure) as s:
+            r = s.scf(**TIGHT)
+            assert r["converged"]
+            return r, (s.forces_and_stress() if forces else None), s.fft_dims
+
+    r, f, fft = run(st)
+    # cg: Davidson's reduced overlap loses definiteness with this data set (QE 7.5 and 7.6: "S matrix not
+    # positive definite" in cdiaghg; the overlap itself has one eigenvalue near -4e-3 per atom)
+    ref = qe.run(cell=st["cell"], species=st["species"], atom_species=st["atom_species"], frac=st["frac"],
+                 ecut=BUILD["ecut"], ecut_rho=BUILD["ecut_rho"], kpts=k, weights=w, xc="pbe", nbnd=BUILD["nbands"],
+                 fft=fft, forces=True, diagonalization="cg")
+    assert ref["converged"] and tuple(ref["fft"]) == tuple(fft)
+    report = {key: (r[key], ref[key], r[key] - ref[key]) for key in
+              ("energy", "e_one", "e_hartree", "e_xc", "e_ewald", "e_paw", "e_paw_hartree_ae", "e_paw_hartree_ps",
+               "e_paw_xc_ae", "e_paw_xc_ps")}
+    print(report)
+    assert abs(r["energy"] - ref["energy"]) < 2e-7, report["energy"]
+    assert abs(r["e_ewald"] - ref["e_ewald"]) < 1e-7
+    # The parts are not stationary one by one. QE prints the four from another becsum than its one-centre
+    # energy (they sum to 1.6e-7 Ha off it): each moves by 5e-5 Ha, AE and PS together
+    assert abs(r["e_paw"] - ref["e_paw"]) < 1e-6, report["e_paw"]
+    for part in ("hartree", "xc"):
+        d_mine = r[f"e_paw_{part}_ae"] - r[f"e_paw_{part}_ps"]
+        d_ref = ref[f"e_paw_{part}_ae"] - ref[f"e_paw_{part}_ps"]
+        assert abs(d_mine - d_ref) < 1e-6, (part, d_mine, d_ref)
+    for key in ("e_paw_hartree_ae", "e_paw_hartree_ps", "e_paw_xc_ae", "e_paw_xc_ps"):
+        assert abs(r[key] - ref[key]) < 2e-4, (key, report[key])
+    mine = f["forces"] - f["forces"].mean(0)
+    assert np.abs(ref["forces"]).max() > 1e-2
+    assert np.abs(mine - ref["forces"]).max() < 2e-6, (mine, ref["forces"])
+    sig = f["stress"]
+    assert np.abs(sig - sig.T).max() < 1e-12
+    assert np.abs(sig - ref["stress"]).max() < 2e-7, (sig, ref["stress"])
+    # the force is the derivative of the energy (central difference, error of order h^2): D1 is in the
+    # projectors' force through the screened D
+    h = 0.01
+    direction = np.array([0.6, -0.5, 0.62])
+    direction /= np.linalg.norm(direction)
+    e = []
+    for sign in (1, -1):
+        moved = si2()
+        moved["frac"] = moved["frac"].copy()
+        moved["frac"][1] += sign * h * direction @ np.linalg.inv(moved["cell"])
+        e.append(run(moved, forces=False)[0]["energy"])
+    fd = -(e[0] - e[1]) / (2 * h)
+    assert abs(f["forces"][1] @ direction - fd) < 3e-5, (f["forces"][1] @ direction, fd)
+
+
+def test_paw_with_symmetry_reduced_k_points_equals_the_full_mesh():
+    # becsum comes from the irreducible wavefunctions; its symmetrisation completes the one-centre terms
+    st = si2(displaced=False)
+    st["frac"] = st["frac"] + np.array([[0.0, 0.0, 0.0], [0.01, 0.01, 0.01]])  # along the 3-fold axis
+    out = {}
+    for sym in (True, False):
+        with System(kmesh=(3, 3, 3), symmetry=sym, **BUILD, **st) as s:
+            r = s.scf(**TIGHT)
+            assert r["converged"]
+            out[sym] = (r, s.forces_and_stress(), s.nk, s.get_i("nsym"))
+    (r1, f1, nk1, nsym), (r0, f0, nk0, _) = out[True], out[False]
+    assert nsym > 1 and nk1 < nk0
+    assert abs(r1["energy"] - r0["energy"]) < 5e-9, r1["energy"] - r0["energy"]
+    assert abs(r1["e_paw"] - r0["e_paw"]) < 1e-8
+    assert np.abs(f0["forces"]).max() > 1e-3
+    assert np.abs(f1["forces"] - f0["forces"]).max() < 2e-7
+    assert np.abs(f1["stress"] - f0["stress"]).max() < 5e-8
+
+
+def test_paw_restart_after_a_move_equals_a_new_system():
+    # the moved atoms start from the last converged becsum (with the density carried along)
+    st = si2()
+    build = dict(kmesh=(2, 2, 2), symmetry=False, **BUILD)
+    rng = np.random.default_rng(5)
+    frac1 = st["frac"] + rng.uniform(-0.01, 0.01, st["frac"].shape)
+    with System(**build, **st) as s:
+        r0 = s.scf(**TIGHT)
+        assert r0["converged"] and not r0["restarted"]
+        s.set_positions(frac1)
+        r = s.scf(**TIGHT)
+        assert r["converged"] and r["restarted"]
+        f = s.forces_and_stress()
+    with System(**build, **{**st, "frac": frac1}) as s:
+        rc = s.scf(**TIGHT)
+        fc = s.forces_and_stress()
+    assert abs(r["energy"] - rc["energy"]) < 5e-9, r["energy"] - rc["energy"]
+    assert abs(r["e_paw"] - rc["e_paw"]) < 1e-7
+    assert np.abs(f["forces"] - fc["forces"]).max() < 2e-6
+    assert np.abs(f["stress"] - fc["stress"]).max() < 5e-8
+    # after this random move (0.07 Bohr) the warm start takes more steps than the cold one (29 against 26;
+    # norm-conserving Si 16 against 14) but fewer of them in full: 6976 Hamiltonian applications against 8128
+    assert r["iterations"] <= rc["iterations"] + 4, (r["iterations"], rc["iterations"])
+    assert r["h_applications"] < rc["h_applications"], (r["h_applications"], rc["h_applications"])

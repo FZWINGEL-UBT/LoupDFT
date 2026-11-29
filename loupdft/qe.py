@@ -116,6 +116,16 @@ def parse_output(text: str) -> dict:
         res[key] = None if v is None else v * RY
     v = last(r"Hubbard energy\s+=\s+" + num)
     res["e_hubbard"] = None if v is None else v * RY
+    # PAW: the one-centre energy and its parts (verbosity 'high'). QE prints the parts in Hartree although
+    # it labels them Ry (they sum to half the one-centre energy in Ry), the pseudo parts with their sign in
+    # the energy: e_paw_hartree_ps and e_paw_xc_ps here are E_H[n~1] and E_xc[n~1 + n~_c] themselves.
+    v = last(r"one-center paw contrib\.\s+=\s+" + num)
+    res["e_paw"] = None if v is None else v * RY
+    for key, label, sign in (("e_paw_hartree_ae", "PAW hartree energy AE", 1.0),
+                             ("e_paw_hartree_ps", "PAW hartree energy PS", -1.0),
+                             ("e_paw_xc_ae", "PAW xc energy AE", 1.0), ("e_paw_xc_ps", "PAW xc energy PS", -1.0)):
+        v = last(r"-> " + label + r"\s+=\s+" + num)
+        res[key] = None if v is None else sign * v
     v = last(r"the Fermi energy is\s+" + num)
     res["fermi_ev"] = v
     m = re.search(r"FFT dimensions:\s*\(\s*(\d+),\s*(\d+),\s*(\d+)\)", text)

@@ -71,7 +71,8 @@ A file includes only its own layer and lower ones. One class per file.
 | G3 | unpolarised kernels (nspin = 1) | the general kernel at equal spin densities, 200k samples per functional: energy 1e-11 relative, derivatives 1e-9 energy-weighted; Libxc for r2SCAN; vacuum and switching points | passed (tests/test_xc_unpolarised.py) |
 | G4 | two-transform meta-GGA forms: operator (psi, T psi), tau (identity with the Laplacian of the density), tau stress | the gradient forms and the dense reference, 1e-11 to 1e-12; whole calculations with either form (bulk, Li slab, O2 triplet in a box): 5e-11 Ha, 1e-8 Ha/Bohr | passed (tests/test_mgga.py) |
 | G5/G6 | r2SCAN against an independent code | Quantum ESPRESSO 7.5 built with Libxc 5.2.3 by the second external review (displaced Si at two cutoffs, LiF without core correction, N2, triplet O2; commit `ece9d06`): energy 7.4e-9 Ha/atom, centred forces 1.7e-8 Ha/Bohr, stress 9e-10 Ha/Bohr^3 | passed; the records are in `tests/refs/r2scan_qe` and compared by tests/test_r2scan_qe.py (bounds 2e-8, 5e-8, 3e-9; 7 cases, mixed and double precision, with the bound on v_tau and real wavefunctions for the two molecules). The local QE has no Libxc: the records cannot be regenerated here (build and inputs: `D:/Margraf/LoupDFT-review-b4c1526/periodic`) |
-| G5 | ultrasoft data sets: energy | Quantum ESPRESSO 7.5 with the same file (`Au.pz-rrkjus_aewfc.UPF`), fcc Au, 2x2x2 k-points, ecut 12.5 Ha, ecut_rho 150 Ha, cold smearing: 7.7e-9 Ha (bound 1e-7), mixed and double precision; soft plus augmentation charge = 11 electrons to 1e-9 | passed (tests/test_ultrasoft.py); forces, stress, symmetry-reduced meshes, PAW open |
+| G5 | ultrasoft data sets: energy | Quantum ESPRESSO 7.5 with the same file (`Au.pz-rrkjus_aewfc.UPF`), fcc Au, 2x2x2 k-points, ecut 12.5 Ha, ecut_rho 150 Ha, cold smearing: 7.7e-9 Ha (bound 1e-7), mixed and double precision; soft plus augmentation charge = 11 electrons to 1e-9 | passed (tests/test_ultrasoft.py); forces, stress and symmetry-reduced meshes since (section 10) |
+| G5/G6 | PAW data sets | Quantum ESPRESSO 7.6 with the same file (JTH 1.1 Si, PBE) and FFT grid, displaced Si2, 2x2x2 k-points, ecut 15 Ha, ecut_rho 60 Ha: energy 1.9e-8 Ha (bound 2e-7), one-centre energy 1.9e-7 Ha, forces 1.0e-8 Ha/Bohr, stress 3.7e-9 Ha/Bohr^3; D1 against central differences of the one-centre energy (LDA and PBE, one and two spins); a force against a central difference of the energy; the symmetry-reduced mesh against the full one; a warm restart against a new system | passed (tests/test_paw.py; section 10, "PAW") |
 | G5/G6 | a density cutoff of its own (ecut_rho > 4 ecut) | QE at the same ecutrho and FFT grid: Si at 10 ecut, LiF with core correction at 8 ecut: 2e-8 Ha/atom, forces and stress 1e-6 | passed (tests/test_dense_grid.py) |
 | - | warm restart after a move of the atoms | a new system at the same positions: energy 5e-9 Ha, forces 2e-6 Ha/Bohr, stress 5e-8 Ha/Bohr^3 (PBE, double precision, r2SCAN, DFT+U, spin-polarised Fe2, symmetry kept and broken, ASE path) | passed (tests/test_restart.py) |
 | - | real wavefunctions at Gamma | the complex path: operators 1e-12; whole calculations 2e-9 Ha, 2e-7 Ha/Bohr, 2e-8 Ha/Bohr^3 (PBE mixed and double, core correction, r2SCAN, metal, O2 triplet) | passed (tests/test_gamma_real.py) |
@@ -1075,7 +1076,7 @@ scf_mod to mix_rho.
 ### Ultrasoft, then PAW
 
 State (28 Nov 2026, late): steps 1 to 5 below are built for energies and step 6's energy gate is passed;
-forces are built and gated (`ea3ee4b`).
+forces are built and gated (`ea3ee4b`). Step 7, PAW, is built and gated since 29 Nov 2026 (below).
 The stress is built and gated as well (28 Nov 2026, night), and symmetry-reduced k-points are allowed:
 becsum of the irreducible wavefunctions is not symmetrised by itself, but its augmentation density is
 added before the density is completed by the crystal's operations, and the augmentation charge, forces
@@ -1108,6 +1109,82 @@ Si: 4 projectors, l_max_aug = 2, BESSEL shape, 2342-point logarithmic mesh), whi
 7. PAW on top: on-site energies (radial integrals of Hartree and XC with the all-electron and pseudo partial
    waves, angular quadrature for the XC of non-spherical densities), their contribution to D_ij, the
    compensation charges' multipoles; r2SCAN on-site needs the on-site kinetic energy densities.
+
+### PAW (29 Nov 2026)
+
+Step 7 is built for LDA and GGA. `src/operators/paw.{hpp,cpp}` (PawOneCentre) ports Quantum ESPRESSO's
+paw_onecenter.f90 (unchanged from 7.5 to 7.6). Hartree potentials are Numerov solutions on the logarithmic
+mesh. Exchange and correlation run on a product grid of directions (Gauss-Legendre in cos theta, equal steps
+in phi). The integrals use QE's Simpson weights: energies over the whole mesh, D over the projectors' range.
+In the SCF:
+- the mixed becsum gives D1 = dE_PAW/dB, which joins the screened D;
+- the energy takes E_PAW of the output becsum and removes D1 . B_out from the band energy;
+- becsum is mixed with the density as an auxiliary block of weight zero in the metric (QE's rho_ddot has no
+  PAW term);
+- a restart after a move starts from the last output becsum;
+- forces and stress need only the symmetrised D1 in the screened D.
+becsum and D1 are symmetrised with the site rotations of the projector harmonics, as the Hubbard occupations
+are. The one-centre terms run on the CPU with the atoms in parallel (OpenMP), summed in the atoms' order.
+DFT+U with PAW is refused.
+
+Gate (tests/test_paw.py). JTH 1.1 Si (PBE, the UPF form), displaced Si2, 2x2x2 k-points, ecut 15 Ha,
+ecut_rho 60 Ha, against QE 7.6 with the same file and FFT grid:
+
+| Quantity | Difference |
+|---|---|
+| energy | 1.9e-8 Ha |
+| E_PAW | 1.9e-7 Ha |
+| forces | 1.0e-8 Ha/Bohr (largest force 0.024) |
+| stress | 3.7e-9 Ha/Bohr^3 |
+
+The force also agrees with a central difference of the energy (h = 0.01 Bohr) to 3e-5 Ha/Bohr. The
+symmetry-reduced 3x3x3 mesh equals the full mesh, and a restart after a move equals a new system.
+
+D1 against central differences of E_PAW:
+- LDA agrees to the differences' own error.
+- PBE agrees to 5e-6 at the free atoms' becsum, and to 0.5% for strongly anisotropic ones. QE's potential
+  takes the divergence of the gradient term after projecting it onto the harmonics up to lmax_rho + 2, so it
+  is not the exact derivative of its energy. Both codes do the same, so the forces are those of QE's D.
+
+QE's printed parts ("PAW hartree energy AE" and so on) are in Ha despite the Ry label, and the PS parts
+carry the opposite sign. They also come from a different becsum than the one-centre energy: they sum to
+1.6e-7 Ha off it. Each part differs by 5e-5 Ha between the codes while AE - PS agrees to 4e-7 Ha, so the
+test compares the differences.
+
+The overlap of this data set is indefinite in the plane-wave basis. At k = (0.1, 0.2, 0.3) it has one
+eigenvalue per atom near -4e-3 (-3.7e-3 and -3.5e-3 at 15 Ha, -4.4e-3 at 25 Ha); the others lie between 0.50
+and 1.16. QE 7.6's Davidson stops on it ("S matrix not positive definite" in cdiaghg), but its CG runs, and
+the reference uses CG.
+
+LOBPCG works with this overlap, but the residual does not fall monotonically: now and then it doubles on the
+way down.
+- The old rule ended a solve once the residual rose by half after the second iteration. Here it cut every
+  solve after three iterations: 45 SCF steps.
+- With an overlap, a solve now ends when the residual exceeds ten times its smallest value: 26 steps (25 on
+  the gate's mesh, 7808 H applications).
+- Without any rule, a fixed-potential solve reaches 1.5e-10 and then collapses (0.5 within 30 iterations).
+  The ten-times rule stops it at 2.3e-9.
+
+Tried with no effect:
+- refreshing S X and re-S-orthonormalising X in every iteration;
+- projecting P out of X twice;
+- mixer history, metric and the eigensolver's iteration cap.
+A two-step orthonormalisation of the blocks (plain, then the S-Gram eigenbasis without its small S-quotients)
+was slower at every threshold.
+
+After a random move of 0.07 Bohr the warm start takes more SCF steps than a cold one but fewer H
+applications, because its eigensolves stop early while the density error is small:
+
+| Case | Warm: steps, H applications | Cold: steps, H applications |
+|---|---|---|
+| Si2 PAW | 29, 6976 | 26, 8128 |
+| Si2 norm-conserving, same cell | 16, 2304 | 14, 2432 |
+
+Not built or not gated:
+- Spin-polarised PAW is built, and D1 is checked against differences for two spins, but it is not compared
+  with QE. QE's GGA clamps the spin polarisation; this code clamps the spin densities n_s + n_c / 2.
+- Meta-GGAs and DFT+U with PAW, and the mixed-precision tail (as for ultrasoft data sets).
+- Speed candidate: a preconditioner with S and D, as QE's h_diag - eps s_diag.
 
 ### Speed candidates not done (state of the late night of 28 Nov 2026)
 

@@ -23,6 +23,7 @@
 #include "operators/effective_potential.hpp"
 #include "operators/hamiltonian.hpp"
 #include "operators/hubbard.hpp"
+#include "operators/paw.hpp"
 #include "operators/ionic_fields.hpp"
 #include "operators/rho_grid.hpp"
 #include "operators/species_tables.hpp"
@@ -104,6 +105,8 @@ struct ScfResult {
   double e_hartree = 0.0, e_xc = 0.0, e_local = 0.0, e_ewald = 0.0;
   double e_hubbard = 0.0;      // E_U of DFT+U
   double aug_charge = 0.0;     // electrons in the augmentation charges of ultrasoft data sets
+  double e_paw = 0.0;          // PAW: the one-centre energy of the output becsum (part of energy)
+  PawEnergy paw;               // ... and its parts
   double hubbard_err = 0.0;    // largest change of a Hubbard occupation in the last step
   std::vector<double> hubbard_ns;  // output occupations [nspin][natoms][nmax][nmax]
   double smearing_term = 0.0;  // -TS
@@ -127,7 +130,7 @@ class ScfDriver {
             DensityBuilder& density, Eigensolver& davidson, const AtomList& atoms, const SpeciesTables& tables,
             double nelec, DensitySymmetrizer* symmetrizer = nullptr, EigensolverT<float>* solver32 = nullptr,
             std::function<void()> promote = {}, HubbardU* hubbard = nullptr, Augmentation* augmentation = nullptr,
-            NonlocalProjectors* nonlocal = nullptr, std::function<void()> demote = {});
+            NonlocalProjectors* nonlocal = nullptr, std::function<void()> demote = {}, PawOneCentre* paw = nullptr);
 
   // A fresh driver whose single-precision solver holds wavefunctions brought from elsewhere (another
   // cell's converged ones on this basis): they are orthonormalised, the density and tau of the weights
@@ -142,6 +145,8 @@ class ScfDriver {
   // The kinetic energy density [nspin][nfft] of the output state (null unless the functional is a meta-GGA).
   const double* tau() const { return tau_out_; }
   const double* d_weights() const { return d_weight_; }  // [nks][nband]: w_k * occupation
+  // PAW: the symmetrised becsum of the output wavefunctions [nspin][natoms][nmax][nmax]
+  const std::vector<double>& paw_becsum() const { return paw_out_; }
   // Fills the input density with the scaled superposition of atomic densities (public: device lambdas).
   void starting_density(const ScfOptions& opt);
 
@@ -186,6 +191,10 @@ class ScfDriver {
   Augmentation* aug_;
   NonlocalProjectors* nonlocal_;
   std::vector<double> bec_, dmat_;
+  // PAW: the one-centre terms; the mixed input becsum's D1 joins the screened D, the symmetrised output
+  // becsum the energy, and the becsum is mixed with the density (QE's rho%bec)
+  PawOneCentre* paw_ = nullptr;
+  std::vector<double> paw_out_;
   int nspin_;
   double *rho_in_, *rho_out_, *veff_, *d_weight_;
   double *tau_in_ = nullptr, *tau_out_ = nullptr, *vtau_ = nullptr;  // meta-GGA only

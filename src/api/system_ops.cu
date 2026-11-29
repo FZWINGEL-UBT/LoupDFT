@@ -250,6 +250,17 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     else ham->apply_local(x, hx, nb);
     d.download(out, hx, nks * nb * np * 16);
     ham->set_potential(nullptr);
+  } else if (op == "apply_s") {
+    // ultrasoft and PAW: in: x[nks][nb][npw_pad] complex; out: S x = x + sum_ij |beta_i> q_ij <beta_j|x>
+    LDFT_REQUIRE(ham->has_overlap(), "apply_s: this system has no overlap operator");
+    const i64 nks = static_cast<i64>(nspin) * basis->nk(), np = basis->npw_pad();
+    LDFT_REQUIRE(in_bytes > 0 && in_bytes % (nks * np * 16) == 0, "apply_s: input size does not fit");
+    const int nb = static_cast<int>(in_bytes / (nks * np * 16));
+    need(in_bytes, in_bytes);
+    auto* x = static_cast<c64*>(up(in_bytes));
+    c64* sx = ar.alloc<c64>(nks * nb * np);
+    ham->apply_s(x, sx, nb);
+    d.download(out, sx, in_bytes);
   } else if (op == "density") {
     // in: weight[nks][nb] doubles, then x[nks][nb][npw_pad] complex; out: rho[nspin][nfft]
     const i64 nks = static_cast<i64>(nspin) * basis->nk(), np = basis->npw_pad();
@@ -368,6 +379,42 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     density_g->build(xh, w, nb, rho, rho + nspin * n);
     density_g->build(xh, w, nb, rho + 2 * nspin * n);
     d.download(out, rho, 3 * nspin * n * 8);
+  } else if (op == "paw_info") {
+    // out: nmax, natoms, nspin (as doubles); the becsum arrays below are [nspin][natoms][nmax][nmax]
+    LDFT_REQUIRE(paw != nullptr, "no PAW data sets in this system");
+    need(0, 24);
+    const double info[3] = {static_cast<double>(paw->nmax()), static_cast<double>(natoms()),
+                            static_cast<double>(nspin)};
+    std::memcpy(out, info, 24);
+  } else if (op == "paw_onecentre") {
+    // in: becsum; out: E_PAW, E_H(AE), E_H(PS), E_xc(AE), E_xc(PS), then D1 = dE_PAW / dB (unsymmetrised)
+    LDFT_REQUIRE(paw != nullptr, "no PAW data sets in this system");
+    const i64 nb = static_cast<i64>(paw->size()) * 8;
+    need(nb, 40 + nb);
+    std::vector<double> bec(paw->size()), d1;
+    std::memcpy(bec.data(), in, nb);
+    const PawEnergy e = paw->evaluate(bec, &d1);
+    const double head[5] = {e.total, e.hartree_ae, e.hartree_ps, e.xc_ae, e.xc_ps};
+    std::memcpy(out, head, 40);
+    std::memcpy(static_cast<char*>(out) + 40, d1.data(), nb);
+  } else if (op == "paw_starting_becsum") {
+    // in: the starting magnetisation per species (none: zero); out: the starting becsum
+    LDFT_REQUIRE(paw != nullptr, "no PAW data sets in this system");
+    LDFT_REQUIRE(in_bytes % 8 == 0, "paw_starting_becsum: input size does not fit");
+    need(in_bytes, static_cast<i64>(paw->size()) * 8);
+    std::vector<double> mag(static_cast<std::size_t>(in_bytes / 8));
+    if (in_bytes > 0) std::memcpy(mag.data(), in, in_bytes);
+    const std::vector<double> b = paw->starting_becsum(mag);
+    std::memcpy(out, b.data(), b.size() * 8);
+  } else if (op == "paw_symmetrize") {
+    // in and out: a becsum (or D) array, symmetrised by the system's operations
+    LDFT_REQUIRE(paw != nullptr, "no PAW data sets in this system");
+    const i64 nb = static_cast<i64>(paw->size()) * 8;
+    need(nb, nb);
+    std::vector<double> m(paw->size());
+    std::memcpy(m.data(), in, nb);
+    paw->symmetrize(m);
+    std::memcpy(out, m.data(), nb);
   } else {
     LDFT_FAIL("unknown test op '" << op << "'");
   }

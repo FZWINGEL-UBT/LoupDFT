@@ -9,8 +9,8 @@ This is research code under construction. Read "What is not built" before relyin
 
 ## What it computes
 
-- Norm-conserving pseudopotentials (UPF v2), with or without a non-linear core correction. Ultrasoft data
-  sets for energies, forces and stress (LDA and GGA; see "What is not built").
+- Norm-conserving pseudopotentials (UPF v2), with or without a non-linear core correction. Ultrasoft and
+  PAW data sets (UPF) for energies, forces and stress (LDA and GGA; see "What is not built").
 - Exchange-correlation: LDA (PZ81, PW92), PBE and the r2SCAN meta-GGA; kernels are generated (SymPy; r2SCAN
   by a generator that shares the functional's intermediate variables between the energy and its
   derivatives) and agree pointwise with Libxc 7.
@@ -156,8 +156,9 @@ A file includes only its own layer and lower ones (`tools/check_layers.py`). The
 
 ## What is not built
 
-- PAW data sets. For ultrasoft ones: meta-GGAs, DFT+U, real wavefunctions and the mixed-precision tail
-  solver (energies, forces and stress are gated against Quantum ESPRESSO on Au).
+- For ultrasoft and PAW data sets: meta-GGAs, DFT+U, real wavefunctions and the mixed-precision tail
+  solver. Energies, forces and stress are gated against Quantum ESPRESSO on Au (ultrasoft) and Si (PAW,
+  JTH 1.1); spin-polarised PAW runs but is not compared with Quantum ESPRESSO.
 - Orthogonalised Hubbard projectors (the atomic wavefunctions are used as they stand).
 - The randomised orthogonalisation ladder, CUDA Graphs, a device Ewald sum (the host sum is computed once
   per geometry); pruned transforms for the density and the stress, which still use library transforms.

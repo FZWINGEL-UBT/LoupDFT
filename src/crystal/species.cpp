@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -122,6 +123,7 @@ Species Species::from_upf(const std::string& path) {
   {
     const Elem m = find_elem(text, "PP_MESH");
     if (m.found && !attr(m.attrs, "mesh").empty()) mesh = std::atoi(attr(m.attrs, "mesh").c_str());
+    if (m.found && !attr(m.attrs, "dx").empty()) sp.dx = std::atof(attr(m.attrs, "dx").c_str());
   }
   const int nbeta = std::atoi(attr(head.attrs, "number_of_proj").c_str());
   const int nwfc = std::atoi(attr(head.attrs, "number_of_wfc").c_str());
@@ -187,12 +189,27 @@ Species Species::from_upf(const std::string& path) {
       }
     LDFT_REQUIRE(sp.lmax <= 3, "UPF: projectors up to l = 3 are supported: " << path);
     sp.aug_shape = attr(aug.attrs, "shape");
-    sp.iraug = std::atoi(attr(aug.attrs, "iraug").c_str());
-    if (sp.iraug <= 0) sp.iraug = std::atoi(attr(aug.attrs, "cutoff_r_index").c_str());
+    // QE reads the cutoff from cutoff_r_index (files also carry iraug, the same number in the JTH tables)
+    sp.iraug = std::atoi(attr(aug.attrs, "cutoff_r_index").c_str());
+    if (sp.iraug <= 0) sp.iraug = std::atoi(attr(aug.attrs, "iraug").c_str());
     sp.lmax_aug = std::atoi(attr(aug.attrs, "lmax_aug").c_str());
     if (sp.paw) {
       LDFT_REQUIRE(sp.iraug > 0 && sp.iraug <= mesh, "UPF: PAW data set without the augmentation's cutoff: " << path);
       sp.multipoles = field("PP_MULTIPOLES", (sp.lmax_aug + 1) * nbeta * nbeta);
+      // as QE (read_upf_new, upf_to_internal): an augmentation function counts only where its multipole
+      // (column-major [L][jb][ib]) reaches augmentation_epsilon, and it ends at the cutoff
+      std::string eps = attr(aug.attrs, "augmentation_epsilon");
+      for (char& c : eps)
+        if (c == 'd' || c == 'D') c = 'e';
+      const double qeps = eps.empty() ? 0.0 : std::atof(eps.c_str());
+      std::vector<AugmentationFunction> kept;
+      for (AugmentationFunction& q : sp.qfunc) {
+        const double m = sp.multipoles[(static_cast<std::size_t>(q.L) * nbeta + q.jb) * nbeta + q.ib];
+        if (std::fabs(m) < qeps) continue;
+        std::fill(q.q.begin() + sp.iraug, q.q.end(), 0.0);
+        kept.push_back(std::move(q));
+      }
+      sp.qfunc = std::move(kept);
     }
   }
   if (sp.paw) {
@@ -238,6 +255,7 @@ int Species::msh() const {
 int Species::kkbeta() const {
   int k = 0;
   for (const auto& b : betas) k = std::max(k, b.cutoff_index);
+  if (paw) k = std::max(k, iraug);  // QE's kkbeta = max(kbeta, iraug) for PAW
   return k;
 }
 

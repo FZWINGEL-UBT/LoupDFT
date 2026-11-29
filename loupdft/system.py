@@ -186,7 +186,8 @@ class System:
         res = {k: self.get_d(k) for k in ("energy", "e_band", "e_one", "e_hartree", "e_xc", "e_local", "e_ewald",
                                          "e_hubbard", "hubbard_err", "top_occupation",
                                          "smearing_term", "fermi", "rho_err", "rho_err_first", "scf_de", "eig_residual",
-                                         "magnetization", "abs_magnetization")}
+                                         "magnetization", "abs_magnetization", "e_paw", "e_paw_hartree_ae",
+                                         "e_paw_hartree_ps", "e_paw_xc_ae", "e_paw_xc_ps")}
         res["converged"] = bool(self.get_i("scf_converged"))
         res["restarted"] = bool(self.get_i("scf_restarted"))  # started from the state before set_positions
         res["iterations"] = self.get_i("scf_iterations")
