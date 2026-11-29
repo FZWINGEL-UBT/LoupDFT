@@ -64,6 +64,10 @@ __device__ __forceinline__ void fx_r5(Cplx<R>& a, Cplx<R>& b, Cplx<R>& c, Cplx<R
 }
 
 // Lane-split lines (coop_x_line_<n>): the first stage across the lane groups of a warp.
+template <class R> __device__ __forceinline__ const R* fx_pick(const float* f, const double* d) {
+  if constexpr (sizeof(R) == sizeof(float)) return f;
+  else return d;
+}
 template <class R> __device__ __forceinline__ Cplx<R> fx_shfl(Cplx<R> v, int mask) {
   return {__shfl_xor_sync(0xffffffffu, v.re, mask), __shfl_xor_sync(0xffffffffu, v.im, mask)};
 }
@@ -6730,63 +6734,85 @@ __device__ __forceinline__ void fused_x_line_108(Cplx<R>* b, i64 pitch, int mx, 
   if (mx >= 1) b[107 * pitch] = f107;
 }
 
-__device__ __constant__ double coop_tw_40[80] = {
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
+__device__ const double coop_twd_40[80] = {
     1, 0, 1, 0,
     1, 0, 1, 0,
     1, 0, 0.95105651629515353, 0.3090169943749474,
-    0.80901699437494745, 0.58778525229247314, 0.58778525229247314, 0.80901699437494745,
-    0.30901699437494745, 0.95105651629515353, 6.123233995736766e-17, 1,
-    -0.30901699437494734, 0.95105651629515364, -0.58778525229247303, 0.80901699437494745,
-    -0.80901699437494734, 0.58778525229247325, -0.95105651629515353, 0.30901699437494751,
-    1, 0, 0.98768834059513777, 0.15643446504023087,
-    0.95105651629515353, 0.3090169943749474, 0.8910065241883679, 0.45399049973954675,
-    0.80901699437494745, 0.58778525229247314, 0.70710678118654757, 0.70710678118654746,
-    0.58778525229247314, 0.80901699437494745, 0.4539904997395468, 0.89100652418836779,
-    0.30901699437494745, 0.95105651629515353, 0.15643446504023092, 0.98768834059513777,
-    1, 0, 0.8910065241883679, 0.45399049973954675,
-    0.58778525229247314, 0.80901699437494745, 0.15643446504023092, 0.98768834059513777,
-    -0.30901699437494734, 0.95105651629515364, -0.70710678118654746, 0.70710678118654757,
-    -0.95105651629515353, 0.30901699437494751, -0.98768834059513777, -0.15643446504023073,
-    -0.80901699437494756, -0.58778525229247303, -0.45399049973954692, -0.89100652418836779,
+    0.98768834059513777, 0.15643446504023087, 0.8910065241883679, 0.45399049973954675,
+    1, 0, 0.80901699437494745, 0.58778525229247314,
+    0.95105651629515353, 0.3090169943749474, 0.58778525229247314, 0.80901699437494745,
+    1, 0, 0.58778525229247314, 0.80901699437494745,
+    0.8910065241883679, 0.45399049973954675, 0.15643446504023092, 0.98768834059513777,
+    1, 0, 0.30901699437494745, 0.95105651629515353,
+    0.80901699437494745, 0.58778525229247314, -0.30901699437494734, 0.95105651629515364,
+    1, 0, 6.123233995736766e-17, 1,
+    0.70710678118654757, 0.70710678118654746, -0.70710678118654746, 0.70710678118654757,
+    1, 0, -0.30901699437494734, 0.95105651629515364,
+    0.58778525229247314, 0.80901699437494745, -0.95105651629515353, 0.30901699437494751,
+    1, 0, -0.58778525229247303, 0.80901699437494745,
+    0.4539904997395468, 0.89100652418836779, -0.98768834059513777, -0.15643446504023073,
+    1, 0, -0.80901699437494734, 0.58778525229247325,
+    0.30901699437494745, 0.95105651629515353, -0.80901699437494756, -0.58778525229247303,
+    1, 0, -0.95105651629515353, 0.30901699437494751,
+    0.15643446504023092, 0.98768834059513777, -0.45399049973954692, -0.89100652418836779,
+};
+__device__ const float coop_twf_40[80] = {
+    1.000000000e+00f, 0.000000000e+00f, 1.000000000e+00f, 0.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 1.000000000e+00f, 0.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 9.510565163e-01f, 3.090169944e-01f,
+    9.876883406e-01f, 1.564344650e-01f, 8.910065242e-01f, 4.539904997e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 8.090169944e-01f, 5.877852523e-01f,
+    9.510565163e-01f, 3.090169944e-01f, 5.877852523e-01f, 8.090169944e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 5.877852523e-01f, 8.090169944e-01f,
+    8.910065242e-01f, 4.539904997e-01f, 1.564344650e-01f, 9.876883406e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 3.090169944e-01f, 9.510565163e-01f,
+    8.090169944e-01f, 5.877852523e-01f, -3.090169944e-01f, 9.510565163e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 6.123233996e-17f, 1.000000000e+00f,
+    7.071067812e-01f, 7.071067812e-01f, -7.071067812e-01f, 7.071067812e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -3.090169944e-01f, 9.510565163e-01f,
+    5.877852523e-01f, 8.090169944e-01f, -9.510565163e-01f, 3.090169944e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -5.877852523e-01f, 8.090169944e-01f,
+    4.539904997e-01f, 8.910065242e-01f, -9.876883406e-01f, -1.564344650e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -8.090169944e-01f, 5.877852523e-01f,
+    3.090169944e-01f, 9.510565163e-01f, -8.090169944e-01f, -5.877852523e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.510565163e-01f, 3.090169944e-01f,
+    1.564344650e-01f, 9.876883406e-01f, -4.539904997e-01f, -8.910065242e-01f,
 };
 template <class R, class Op>
 __device__ __forceinline__ void coop_x_line_40(Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {
   const Cplx<R> zero{0, 0};
-  const double* tw = coop_tw_40 + 20 * g;
+  const R* tw = fx_pick<R>(coop_twf_40, coop_twd_40) + 2 * g;
   const int r = g / 2 + 2 * (g % 2);
   Cplx<R> f0;
   { const int x = g * 10 + 0; const Cplx<R> in = mx >= (x < 40 - x ? x : 40 - x) ? b[x * pitch] : zero;
-    f0 = fx_mul(fx_lanes4_inv(in, g), R(tw[0]), R(tw[1])); }
+    f0 = fx_mul(fx_lanes4_inv(in, g), tw[0], tw[1]); }
   Cplx<R> f1;
   { const int x = g * 10 + 1; const Cplx<R> in = mx >= (x < 40 - x ? x : 40 - x) ? b[x * pitch] : zero;
-    f1 = fx_mul(fx_lanes4_inv(in, g), R(tw[2]), R(tw[3])); }
+    f1 = fx_mul(fx_lanes4_inv(in, g), tw[8], tw[9]); }
   Cplx<R> f2;
   { const int x = g * 10 + 2; const Cplx<R> in = mx >= (x < 40 - x ? x : 40 - x) ? b[x * pitch] : zero;
-    f2 = fx_mul(fx_lanes4_inv(in, g), R(tw[4]), R(tw[5])); }
+    f2 = fx_mul(fx_lanes4_inv(in, g), tw[16], tw[17]); }
   Cplx<R> f3;
   { const int x = g * 10 + 3; const Cplx<R> in = mx >= (x < 40 - x ? x : 40 - x) ? b[x * pitch] : zero;
-    f3 = fx_mul(fx_lanes4_inv(in, g), R(tw[6]), R(tw[7])); }
+    f3 = fx_mul(fx_lanes4_inv(in, g), tw[24], tw[25]); }
   Cplx<R> f4;
   { const int x = g * 10 + 4; const Cplx<R> in = mx >= (x < 40 - x ? x : 40 - x) ? b[x * pitch] : zero;
-    f4 = fx_mul(fx_lanes4_inv(in, g), R(tw[8]), R(tw[9])); }
+    f4 = fx_mul(fx_lanes4_inv(in, g), tw[32], tw[33]); }
   Cplx<R> f5;
   { const int x = g * 10 + 5; const Cplx<R> in = mx >= (x < 40 - x ? x : 40 - x) ? b[x * pitch] : zero;
-    f5 = fx_mul(fx_lanes4_inv(in, g), R(tw[10]), R(tw[11])); }
+    f5 = fx_mul(fx_lanes4_inv(in, g), tw[40], tw[41]); }
   Cplx<R> f6;
   { const int x = g * 10 + 6; const Cplx<R> in = mx >= (x < 40 - x ? x : 40 - x) ? b[x * pitch] : zero;
-    f6 = fx_mul(fx_lanes4_inv(in, g), R(tw[12]), R(tw[13])); }
+    f6 = fx_mul(fx_lanes4_inv(in, g), tw[48], tw[49]); }
   Cplx<R> f7;
   { const int x = g * 10 + 7; const Cplx<R> in = mx >= (x < 40 - x ? x : 40 - x) ? b[x * pitch] : zero;
-    f7 = fx_mul(fx_lanes4_inv(in, g), R(tw[14]), R(tw[15])); }
+    f7 = fx_mul(fx_lanes4_inv(in, g), tw[56], tw[57]); }
   Cplx<R> f8;
   { const int x = g * 10 + 8; const Cplx<R> in = mx >= (x < 40 - x ? x : 40 - x) ? b[x * pitch] : zero;
-    f8 = fx_mul(fx_lanes4_inv(in, g), R(tw[16]), R(tw[17])); }
+    f8 = fx_mul(fx_lanes4_inv(in, g), tw[64], tw[65]); }
   Cplx<R> f9;
   { const int x = g * 10 + 9; const Cplx<R> in = mx >= (x < 40 - x ? x : 40 - x) ? b[x * pitch] : zero;
-    f9 = fx_mul(fx_lanes4_inv(in, g), R(tw[18]), R(tw[19])); }
+    f9 = fx_mul(fx_lanes4_inv(in, g), tw[72], tw[73]); }
   fx_r2(f0, f5);
   fx_r2(f1, f6); f6 = fx_mul(f6, R(0.80901699437494745), R(0.58778525229247314));
   fx_r2(f2, f7); f7 = fx_mul(f7, R(0.30901699437494745), R(0.95105651629515353));
@@ -6812,104 +6838,130 @@ __device__ __forceinline__ void coop_x_line_40(Cplx<R>* b, i64 pitch, int mx, in
   f6 = fx_mul(f6, R(0.80901699437494745), R(-0.58778525229247314)); fx_r2(f1, f6);
   fx_r2(f0, f5);
   { const int x = g * 10 + 0;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f0, R(tw[0]), -R(tw[1])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f0, tw[0], -tw[1]), g);
     if (mx >= (x < 40 - x ? x : 40 - x)) b[x * pitch] = v; }
   { const int x = g * 10 + 1;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f1, R(tw[2]), -R(tw[3])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f1, tw[8], -tw[9]), g);
     if (mx >= (x < 40 - x ? x : 40 - x)) b[x * pitch] = v; }
   { const int x = g * 10 + 2;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f2, R(tw[4]), -R(tw[5])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f2, tw[16], -tw[17]), g);
     if (mx >= (x < 40 - x ? x : 40 - x)) b[x * pitch] = v; }
   { const int x = g * 10 + 3;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f3, R(tw[6]), -R(tw[7])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f3, tw[24], -tw[25]), g);
     if (mx >= (x < 40 - x ? x : 40 - x)) b[x * pitch] = v; }
   { const int x = g * 10 + 4;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f4, R(tw[8]), -R(tw[9])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f4, tw[32], -tw[33]), g);
     if (mx >= (x < 40 - x ? x : 40 - x)) b[x * pitch] = v; }
   { const int x = g * 10 + 5;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f5, R(tw[10]), -R(tw[11])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f5, tw[40], -tw[41]), g);
     if (mx >= (x < 40 - x ? x : 40 - x)) b[x * pitch] = v; }
   { const int x = g * 10 + 6;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f6, R(tw[12]), -R(tw[13])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f6, tw[48], -tw[49]), g);
     if (mx >= (x < 40 - x ? x : 40 - x)) b[x * pitch] = v; }
   { const int x = g * 10 + 7;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f7, R(tw[14]), -R(tw[15])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f7, tw[56], -tw[57]), g);
     if (mx >= (x < 40 - x ? x : 40 - x)) b[x * pitch] = v; }
   { const int x = g * 10 + 8;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f8, R(tw[16]), -R(tw[17])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f8, tw[64], -tw[65]), g);
     if (mx >= (x < 40 - x ? x : 40 - x)) b[x * pitch] = v; }
   { const int x = g * 10 + 9;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f9, R(tw[18]), -R(tw[19])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f9, tw[72], -tw[73]), g);
     if (mx >= (x < 40 - x ? x : 40 - x)) b[x * pitch] = v; }
 }
 
-__device__ __constant__ double coop_tw_48[96] = {
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
+__device__ const double coop_twd_48[96] = {
     1, 0, 1, 0,
     1, 0, 1, 0,
     1, 0, 0.96592582628906831, 0.25881904510252074,
-    0.86602540378443871, 0.49999999999999994, 0.70710678118654757, 0.70710678118654746,
-    0.50000000000000011, 0.8660254037844386, 0.25881904510252074, 0.96592582628906831,
-    6.123233995736766e-17, 1, -0.25881904510252063, 0.96592582628906831,
-    -0.49999999999999978, 0.86602540378443871, -0.70710678118654746, 0.70710678118654757,
-    -0.86602540378443871, 0.49999999999999994, -0.9659258262890682, 0.25881904510252102,
-    1, 0, 0.99144486137381038, 0.13052619222005157,
-    0.96592582628906831, 0.25881904510252074, 0.92387953251128674, 0.38268343236508978,
-    0.86602540378443871, 0.49999999999999994, 0.79335334029123517, 0.60876142900872066,
-    0.70710678118654757, 0.70710678118654746, 0.60876142900872066, 0.79335334029123517,
-    0.50000000000000011, 0.8660254037844386, 0.38268343236508984, 0.92387953251128674,
-    0.25881904510252074, 0.96592582628906831, 0.13052619222005171, 0.99144486137381038,
-    1, 0, 0.92387953251128674, 0.38268343236508978,
-    0.70710678118654757, 0.70710678118654746, 0.38268343236508984, 0.92387953251128674,
-    6.123233995736766e-17, 1, -0.3826834323650895, 0.92387953251128685,
-    -0.70710678118654746, 0.70710678118654757, -0.92387953251128674, 0.38268343236508989,
-    -1, 1.2246467991473532e-16, -0.92387953251128685, -0.38268343236508967,
-    -0.70710678118654791, -0.70710678118654713, -0.38268343236509034, -0.92387953251128652,
+    0.99144486137381038, 0.13052619222005157, 0.92387953251128674, 0.38268343236508978,
+    1, 0, 0.86602540378443871, 0.49999999999999994,
+    0.96592582628906831, 0.25881904510252074, 0.70710678118654757, 0.70710678118654746,
+    1, 0, 0.70710678118654757, 0.70710678118654746,
+    0.92387953251128674, 0.38268343236508978, 0.38268343236508984, 0.92387953251128674,
+    1, 0, 0.50000000000000011, 0.8660254037844386,
+    0.86602540378443871, 0.49999999999999994, 6.123233995736766e-17, 1,
+    1, 0, 0.25881904510252074, 0.96592582628906831,
+    0.79335334029123517, 0.60876142900872066, -0.3826834323650895, 0.92387953251128685,
+    1, 0, 6.123233995736766e-17, 1,
+    0.70710678118654757, 0.70710678118654746, -0.70710678118654746, 0.70710678118654757,
+    1, 0, -0.25881904510252063, 0.96592582628906831,
+    0.60876142900872066, 0.79335334029123517, -0.92387953251128674, 0.38268343236508989,
+    1, 0, -0.49999999999999978, 0.86602540378443871,
+    0.50000000000000011, 0.8660254037844386, -1, 1.2246467991473532e-16,
+    1, 0, -0.70710678118654746, 0.70710678118654757,
+    0.38268343236508984, 0.92387953251128674, -0.92387953251128685, -0.38268343236508967,
+    1, 0, -0.86602540378443871, 0.49999999999999994,
+    0.25881904510252074, 0.96592582628906831, -0.70710678118654791, -0.70710678118654713,
+    1, 0, -0.9659258262890682, 0.25881904510252102,
+    0.13052619222005171, 0.99144486137381038, -0.38268343236509034, -0.92387953251128652,
+};
+__device__ const float coop_twf_48[96] = {
+    1.000000000e+00f, 0.000000000e+00f, 1.000000000e+00f, 0.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 1.000000000e+00f, 0.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 9.659258263e-01f, 2.588190451e-01f,
+    9.914448614e-01f, 1.305261922e-01f, 9.238795325e-01f, 3.826834324e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 8.660254038e-01f, 5.000000000e-01f,
+    9.659258263e-01f, 2.588190451e-01f, 7.071067812e-01f, 7.071067812e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 7.071067812e-01f, 7.071067812e-01f,
+    9.238795325e-01f, 3.826834324e-01f, 3.826834324e-01f, 9.238795325e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 5.000000000e-01f, 8.660254038e-01f,
+    8.660254038e-01f, 5.000000000e-01f, 6.123233996e-17f, 1.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 2.588190451e-01f, 9.659258263e-01f,
+    7.933533403e-01f, 6.087614290e-01f, -3.826834324e-01f, 9.238795325e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 6.123233996e-17f, 1.000000000e+00f,
+    7.071067812e-01f, 7.071067812e-01f, -7.071067812e-01f, 7.071067812e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -2.588190451e-01f, 9.659258263e-01f,
+    6.087614290e-01f, 7.933533403e-01f, -9.238795325e-01f, 3.826834324e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -5.000000000e-01f, 8.660254038e-01f,
+    5.000000000e-01f, 8.660254038e-01f, -1.000000000e+00f, 1.224646799e-16f,
+    1.000000000e+00f, 0.000000000e+00f, -7.071067812e-01f, 7.071067812e-01f,
+    3.826834324e-01f, 9.238795325e-01f, -9.238795325e-01f, -3.826834324e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -8.660254038e-01f, 5.000000000e-01f,
+    2.588190451e-01f, 9.659258263e-01f, -7.071067812e-01f, -7.071067812e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.659258263e-01f, 2.588190451e-01f,
+    1.305261922e-01f, 9.914448614e-01f, -3.826834324e-01f, -9.238795325e-01f,
 };
 template <class R, class Op>
 __device__ __forceinline__ void coop_x_line_48(Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {
   const Cplx<R> zero{0, 0};
-  const double* tw = coop_tw_48 + 24 * g;
+  const R* tw = fx_pick<R>(coop_twf_48, coop_twd_48) + 2 * g;
   const int r = g / 2 + 2 * (g % 2);
   Cplx<R> f0;
   { const int x = g * 12 + 0; const Cplx<R> in = mx >= (x < 48 - x ? x : 48 - x) ? b[x * pitch] : zero;
-    f0 = fx_mul(fx_lanes4_inv(in, g), R(tw[0]), R(tw[1])); }
+    f0 = fx_mul(fx_lanes4_inv(in, g), tw[0], tw[1]); }
   Cplx<R> f1;
   { const int x = g * 12 + 1; const Cplx<R> in = mx >= (x < 48 - x ? x : 48 - x) ? b[x * pitch] : zero;
-    f1 = fx_mul(fx_lanes4_inv(in, g), R(tw[2]), R(tw[3])); }
+    f1 = fx_mul(fx_lanes4_inv(in, g), tw[8], tw[9]); }
   Cplx<R> f2;
   { const int x = g * 12 + 2; const Cplx<R> in = mx >= (x < 48 - x ? x : 48 - x) ? b[x * pitch] : zero;
-    f2 = fx_mul(fx_lanes4_inv(in, g), R(tw[4]), R(tw[5])); }
+    f2 = fx_mul(fx_lanes4_inv(in, g), tw[16], tw[17]); }
   Cplx<R> f3;
   { const int x = g * 12 + 3; const Cplx<R> in = mx >= (x < 48 - x ? x : 48 - x) ? b[x * pitch] : zero;
-    f3 = fx_mul(fx_lanes4_inv(in, g), R(tw[6]), R(tw[7])); }
+    f3 = fx_mul(fx_lanes4_inv(in, g), tw[24], tw[25]); }
   Cplx<R> f4;
   { const int x = g * 12 + 4; const Cplx<R> in = mx >= (x < 48 - x ? x : 48 - x) ? b[x * pitch] : zero;
-    f4 = fx_mul(fx_lanes4_inv(in, g), R(tw[8]), R(tw[9])); }
+    f4 = fx_mul(fx_lanes4_inv(in, g), tw[32], tw[33]); }
   Cplx<R> f5;
   { const int x = g * 12 + 5; const Cplx<R> in = mx >= (x < 48 - x ? x : 48 - x) ? b[x * pitch] : zero;
-    f5 = fx_mul(fx_lanes4_inv(in, g), R(tw[10]), R(tw[11])); }
+    f5 = fx_mul(fx_lanes4_inv(in, g), tw[40], tw[41]); }
   Cplx<R> f6;
   { const int x = g * 12 + 6; const Cplx<R> in = mx >= (x < 48 - x ? x : 48 - x) ? b[x * pitch] : zero;
-    f6 = fx_mul(fx_lanes4_inv(in, g), R(tw[12]), R(tw[13])); }
+    f6 = fx_mul(fx_lanes4_inv(in, g), tw[48], tw[49]); }
   Cplx<R> f7;
   { const int x = g * 12 + 7; const Cplx<R> in = mx >= (x < 48 - x ? x : 48 - x) ? b[x * pitch] : zero;
-    f7 = fx_mul(fx_lanes4_inv(in, g), R(tw[14]), R(tw[15])); }
+    f7 = fx_mul(fx_lanes4_inv(in, g), tw[56], tw[57]); }
   Cplx<R> f8;
   { const int x = g * 12 + 8; const Cplx<R> in = mx >= (x < 48 - x ? x : 48 - x) ? b[x * pitch] : zero;
-    f8 = fx_mul(fx_lanes4_inv(in, g), R(tw[16]), R(tw[17])); }
+    f8 = fx_mul(fx_lanes4_inv(in, g), tw[64], tw[65]); }
   Cplx<R> f9;
   { const int x = g * 12 + 9; const Cplx<R> in = mx >= (x < 48 - x ? x : 48 - x) ? b[x * pitch] : zero;
-    f9 = fx_mul(fx_lanes4_inv(in, g), R(tw[18]), R(tw[19])); }
+    f9 = fx_mul(fx_lanes4_inv(in, g), tw[72], tw[73]); }
   Cplx<R> f10;
   { const int x = g * 12 + 10; const Cplx<R> in = mx >= (x < 48 - x ? x : 48 - x) ? b[x * pitch] : zero;
-    f10 = fx_mul(fx_lanes4_inv(in, g), R(tw[20]), R(tw[21])); }
+    f10 = fx_mul(fx_lanes4_inv(in, g), tw[80], tw[81]); }
   Cplx<R> f11;
   { const int x = g * 12 + 11; const Cplx<R> in = mx >= (x < 48 - x ? x : 48 - x) ? b[x * pitch] : zero;
-    f11 = fx_mul(fx_lanes4_inv(in, g), R(tw[22]), R(tw[23])); }
+    f11 = fx_mul(fx_lanes4_inv(in, g), tw[88], tw[89]); }
   fx_r4p(f0, f3, f6, f9);
   fx_r4p(f1, f4, f7, f10); f4 = fx_mul(f4, R(0.86602540378443871), R(0.49999999999999994)); f7 = fx_mul(f7, R(0.50000000000000011), R(0.8660254037844386)); f10 = fx_rot(f10);
   fx_r4p(f2, f5, f8, f11); f5 = fx_mul(f5, R(0.50000000000000011), R(0.8660254037844386)); f8 = fx_mul(f8, R(-0.49999999999999978), R(0.86602540378443871)); f11 = fx_neg(f11);
@@ -6937,150 +6989,177 @@ __device__ __forceinline__ void coop_x_line_48(Cplx<R>* b, i64 pitch, int mx, in
   f4 = fx_mul(f4, R(0.86602540378443871), R(-0.49999999999999994)); f7 = fx_mul(f7, R(0.50000000000000011), R(-0.8660254037844386)); f10 = fx_rotm(f10); fx_r4m(f1, f4, f7, f10);
   fx_r4m(f0, f3, f6, f9);
   { const int x = g * 12 + 0;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f0, R(tw[0]), -R(tw[1])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f0, tw[0], -tw[1]), g);
     if (mx >= (x < 48 - x ? x : 48 - x)) b[x * pitch] = v; }
   { const int x = g * 12 + 1;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f1, R(tw[2]), -R(tw[3])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f1, tw[8], -tw[9]), g);
     if (mx >= (x < 48 - x ? x : 48 - x)) b[x * pitch] = v; }
   { const int x = g * 12 + 2;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f2, R(tw[4]), -R(tw[5])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f2, tw[16], -tw[17]), g);
     if (mx >= (x < 48 - x ? x : 48 - x)) b[x * pitch] = v; }
   { const int x = g * 12 + 3;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f3, R(tw[6]), -R(tw[7])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f3, tw[24], -tw[25]), g);
     if (mx >= (x < 48 - x ? x : 48 - x)) b[x * pitch] = v; }
   { const int x = g * 12 + 4;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f4, R(tw[8]), -R(tw[9])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f4, tw[32], -tw[33]), g);
     if (mx >= (x < 48 - x ? x : 48 - x)) b[x * pitch] = v; }
   { const int x = g * 12 + 5;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f5, R(tw[10]), -R(tw[11])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f5, tw[40], -tw[41]), g);
     if (mx >= (x < 48 - x ? x : 48 - x)) b[x * pitch] = v; }
   { const int x = g * 12 + 6;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f6, R(tw[12]), -R(tw[13])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f6, tw[48], -tw[49]), g);
     if (mx >= (x < 48 - x ? x : 48 - x)) b[x * pitch] = v; }
   { const int x = g * 12 + 7;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f7, R(tw[14]), -R(tw[15])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f7, tw[56], -tw[57]), g);
     if (mx >= (x < 48 - x ? x : 48 - x)) b[x * pitch] = v; }
   { const int x = g * 12 + 8;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f8, R(tw[16]), -R(tw[17])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f8, tw[64], -tw[65]), g);
     if (mx >= (x < 48 - x ? x : 48 - x)) b[x * pitch] = v; }
   { const int x = g * 12 + 9;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f9, R(tw[18]), -R(tw[19])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f9, tw[72], -tw[73]), g);
     if (mx >= (x < 48 - x ? x : 48 - x)) b[x * pitch] = v; }
   { const int x = g * 12 + 10;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f10, R(tw[20]), -R(tw[21])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f10, tw[80], -tw[81]), g);
     if (mx >= (x < 48 - x ? x : 48 - x)) b[x * pitch] = v; }
   { const int x = g * 12 + 11;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f11, R(tw[22]), -R(tw[23])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f11, tw[88], -tw[89]), g);
     if (mx >= (x < 48 - x ? x : 48 - x)) b[x * pitch] = v; }
 }
 
-__device__ __constant__ double coop_tw_50[100] = {
+__device__ const double coop_twd_50[100] = {
     1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    0.99211470131447788, 0.12533323356430426, 0.96858316112863108, 0.24868988716485479,
-    0.92977648588825146, 0.36812455268467792, 0.87630668004386358, 0.48175367410171532,
-    0.80901699437494745, 0.58778525229247314, 0.72896862742141155, 0.68454710592868862,
-    0.63742398974868975, 0.77051324277578925, 0.53582679497899655, 0.84432792550201508,
-    0.42577929156507266, 0.90482705246601958, 0.30901699437494745, 0.95105651629515353,
-    0.18738131458572474, 0.98228725072868861, 0.062790519529313527, 0.99802672842827156,
-    -0.062790519529313402, 0.99802672842827156, -0.1873813145857246, 0.98228725072868872,
-    -0.30901699437494712, 0.95105651629515364, -0.42577929156507272, 0.90482705246601947,
-    -0.53582679497899688, 0.84432792550201496, -0.63742398974868975, 0.77051324277578925,
-    -0.72896862742141133, 0.68454710592868884, -0.80901699437494734, 0.58778525229247325,
-    -0.87630668004386358, 0.48175367410171521, -0.92977648588825135, 0.36812455268467814,
-    -0.96858316112863097, 0.24868988716485524, -0.99211470131447776, 0.12533323356430454,
+    1, 0, 0.99211470131447788, 0.12533323356430426,
+    1, 0, 0.96858316112863108, 0.24868988716485479,
+    1, 0, 0.92977648588825146, 0.36812455268467792,
+    1, 0, 0.87630668004386358, 0.48175367410171532,
+    1, 0, 0.80901699437494745, 0.58778525229247314,
+    1, 0, 0.72896862742141155, 0.68454710592868862,
+    1, 0, 0.63742398974868975, 0.77051324277578925,
+    1, 0, 0.53582679497899655, 0.84432792550201508,
+    1, 0, 0.42577929156507266, 0.90482705246601958,
+    1, 0, 0.30901699437494745, 0.95105651629515353,
+    1, 0, 0.18738131458572474, 0.98228725072868861,
+    1, 0, 0.062790519529313527, 0.99802672842827156,
+    1, 0, -0.062790519529313402, 0.99802672842827156,
+    1, 0, -0.1873813145857246, 0.98228725072868872,
+    1, 0, -0.30901699437494712, 0.95105651629515364,
+    1, 0, -0.42577929156507272, 0.90482705246601947,
+    1, 0, -0.53582679497899688, 0.84432792550201496,
+    1, 0, -0.63742398974868975, 0.77051324277578925,
+    1, 0, -0.72896862742141133, 0.68454710592868884,
+    1, 0, -0.80901699437494734, 0.58778525229247325,
+    1, 0, -0.87630668004386358, 0.48175367410171521,
+    1, 0, -0.92977648588825135, 0.36812455268467814,
+    1, 0, -0.96858316112863097, 0.24868988716485524,
+    1, 0, -0.99211470131447776, 0.12533323356430454,
+};
+__device__ const float coop_twf_50[100] = {
+    1.000000000e+00f, 0.000000000e+00f, 1.000000000e+00f, 0.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 9.921147013e-01f, 1.253332336e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 9.685831611e-01f, 2.486898872e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 9.297764859e-01f, 3.681245527e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 8.763066800e-01f, 4.817536741e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 8.090169944e-01f, 5.877852523e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 7.289686274e-01f, 6.845471059e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 6.374239897e-01f, 7.705132428e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 5.358267950e-01f, 8.443279255e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 4.257792916e-01f, 9.048270525e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 3.090169944e-01f, 9.510565163e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 1.873813146e-01f, 9.822872507e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 6.279051953e-02f, 9.980267284e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -6.279051953e-02f, 9.980267284e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -1.873813146e-01f, 9.822872507e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -3.090169944e-01f, 9.510565163e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -4.257792916e-01f, 9.048270525e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -5.358267950e-01f, 8.443279255e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -6.374239897e-01f, 7.705132428e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -7.289686274e-01f, 6.845471059e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -8.090169944e-01f, 5.877852523e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -8.763066800e-01f, 4.817536741e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.297764859e-01f, 3.681245527e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.685831611e-01f, 2.486898872e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.921147013e-01f, 1.253332336e-01f,
 };
 template <class R, class Op>
 __device__ __forceinline__ void coop_x_line_50(Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {
   const Cplx<R> zero{0, 0};
-  const double* tw = coop_tw_50 + 50 * g;
+  const R* tw = fx_pick<R>(coop_twf_50, coop_twd_50) + 2 * g;
   const int r = g;
   Cplx<R> f0;
   { const int x = g * 25 + 0; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f0 = fx_mul(fx_lanes2_inv(in, g), R(tw[0]), R(tw[1])); }
+    f0 = fx_mul(fx_lanes2_inv(in, g), tw[0], tw[1]); }
   Cplx<R> f1;
   { const int x = g * 25 + 1; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f1 = fx_mul(fx_lanes2_inv(in, g), R(tw[2]), R(tw[3])); }
+    f1 = fx_mul(fx_lanes2_inv(in, g), tw[4], tw[5]); }
   Cplx<R> f2;
   { const int x = g * 25 + 2; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f2 = fx_mul(fx_lanes2_inv(in, g), R(tw[4]), R(tw[5])); }
+    f2 = fx_mul(fx_lanes2_inv(in, g), tw[8], tw[9]); }
   Cplx<R> f3;
   { const int x = g * 25 + 3; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f3 = fx_mul(fx_lanes2_inv(in, g), R(tw[6]), R(tw[7])); }
+    f3 = fx_mul(fx_lanes2_inv(in, g), tw[12], tw[13]); }
   Cplx<R> f4;
   { const int x = g * 25 + 4; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f4 = fx_mul(fx_lanes2_inv(in, g), R(tw[8]), R(tw[9])); }
+    f4 = fx_mul(fx_lanes2_inv(in, g), tw[16], tw[17]); }
   Cplx<R> f5;
   { const int x = g * 25 + 5; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f5 = fx_mul(fx_lanes2_inv(in, g), R(tw[10]), R(tw[11])); }
+    f5 = fx_mul(fx_lanes2_inv(in, g), tw[20], tw[21]); }
   Cplx<R> f6;
   { const int x = g * 25 + 6; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f6 = fx_mul(fx_lanes2_inv(in, g), R(tw[12]), R(tw[13])); }
+    f6 = fx_mul(fx_lanes2_inv(in, g), tw[24], tw[25]); }
   Cplx<R> f7;
   { const int x = g * 25 + 7; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f7 = fx_mul(fx_lanes2_inv(in, g), R(tw[14]), R(tw[15])); }
+    f7 = fx_mul(fx_lanes2_inv(in, g), tw[28], tw[29]); }
   Cplx<R> f8;
   { const int x = g * 25 + 8; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f8 = fx_mul(fx_lanes2_inv(in, g), R(tw[16]), R(tw[17])); }
+    f8 = fx_mul(fx_lanes2_inv(in, g), tw[32], tw[33]); }
   Cplx<R> f9;
   { const int x = g * 25 + 9; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f9 = fx_mul(fx_lanes2_inv(in, g), R(tw[18]), R(tw[19])); }
+    f9 = fx_mul(fx_lanes2_inv(in, g), tw[36], tw[37]); }
   Cplx<R> f10;
   { const int x = g * 25 + 10; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f10 = fx_mul(fx_lanes2_inv(in, g), R(tw[20]), R(tw[21])); }
+    f10 = fx_mul(fx_lanes2_inv(in, g), tw[40], tw[41]); }
   Cplx<R> f11;
   { const int x = g * 25 + 11; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f11 = fx_mul(fx_lanes2_inv(in, g), R(tw[22]), R(tw[23])); }
+    f11 = fx_mul(fx_lanes2_inv(in, g), tw[44], tw[45]); }
   Cplx<R> f12;
   { const int x = g * 25 + 12; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f12 = fx_mul(fx_lanes2_inv(in, g), R(tw[24]), R(tw[25])); }
+    f12 = fx_mul(fx_lanes2_inv(in, g), tw[48], tw[49]); }
   Cplx<R> f13;
   { const int x = g * 25 + 13; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f13 = fx_mul(fx_lanes2_inv(in, g), R(tw[26]), R(tw[27])); }
+    f13 = fx_mul(fx_lanes2_inv(in, g), tw[52], tw[53]); }
   Cplx<R> f14;
   { const int x = g * 25 + 14; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f14 = fx_mul(fx_lanes2_inv(in, g), R(tw[28]), R(tw[29])); }
+    f14 = fx_mul(fx_lanes2_inv(in, g), tw[56], tw[57]); }
   Cplx<R> f15;
   { const int x = g * 25 + 15; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f15 = fx_mul(fx_lanes2_inv(in, g), R(tw[30]), R(tw[31])); }
+    f15 = fx_mul(fx_lanes2_inv(in, g), tw[60], tw[61]); }
   Cplx<R> f16;
   { const int x = g * 25 + 16; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f16 = fx_mul(fx_lanes2_inv(in, g), R(tw[32]), R(tw[33])); }
+    f16 = fx_mul(fx_lanes2_inv(in, g), tw[64], tw[65]); }
   Cplx<R> f17;
   { const int x = g * 25 + 17; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f17 = fx_mul(fx_lanes2_inv(in, g), R(tw[34]), R(tw[35])); }
+    f17 = fx_mul(fx_lanes2_inv(in, g), tw[68], tw[69]); }
   Cplx<R> f18;
   { const int x = g * 25 + 18; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f18 = fx_mul(fx_lanes2_inv(in, g), R(tw[36]), R(tw[37])); }
+    f18 = fx_mul(fx_lanes2_inv(in, g), tw[72], tw[73]); }
   Cplx<R> f19;
   { const int x = g * 25 + 19; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f19 = fx_mul(fx_lanes2_inv(in, g), R(tw[38]), R(tw[39])); }
+    f19 = fx_mul(fx_lanes2_inv(in, g), tw[76], tw[77]); }
   Cplx<R> f20;
   { const int x = g * 25 + 20; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f20 = fx_mul(fx_lanes2_inv(in, g), R(tw[40]), R(tw[41])); }
+    f20 = fx_mul(fx_lanes2_inv(in, g), tw[80], tw[81]); }
   Cplx<R> f21;
   { const int x = g * 25 + 21; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f21 = fx_mul(fx_lanes2_inv(in, g), R(tw[42]), R(tw[43])); }
+    f21 = fx_mul(fx_lanes2_inv(in, g), tw[84], tw[85]); }
   Cplx<R> f22;
   { const int x = g * 25 + 22; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f22 = fx_mul(fx_lanes2_inv(in, g), R(tw[44]), R(tw[45])); }
+    f22 = fx_mul(fx_lanes2_inv(in, g), tw[88], tw[89]); }
   Cplx<R> f23;
   { const int x = g * 25 + 23; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f23 = fx_mul(fx_lanes2_inv(in, g), R(tw[46]), R(tw[47])); }
+    f23 = fx_mul(fx_lanes2_inv(in, g), tw[92], tw[93]); }
   Cplx<R> f24;
   { const int x = g * 25 + 24; const Cplx<R> in = mx >= (x < 50 - x ? x : 50 - x) ? b[x * pitch] : zero;
-    f24 = fx_mul(fx_lanes2_inv(in, g), R(tw[48]), R(tw[49])); }
+    f24 = fx_mul(fx_lanes2_inv(in, g), tw[96], tw[97]); }
   fx_r5(f0, f5, f10, f15, f20, R(0.95105651629515353), R(0.58778525229247325));
   fx_r5(f1, f6, f11, f16, f21, R(0.95105651629515353), R(0.58778525229247325)); f6 = fx_mul(f6, R(0.96858316112863108), R(0.24868988716485479)); f11 = fx_mul(f11, R(0.87630668004386358), R(0.48175367410171532)); f16 = fx_mul(f16, R(0.72896862742141155), R(0.68454710592868862)); f21 = fx_mul(f21, R(0.53582679497899655), R(0.84432792550201508));
   fx_r5(f2, f7, f12, f17, f22, R(0.95105651629515353), R(0.58778525229247325)); f7 = fx_mul(f7, R(0.87630668004386358), R(0.48175367410171532)); f12 = fx_mul(f12, R(0.53582679497899655), R(0.84432792550201508)); f17 = fx_mul(f17, R(0.062790519529313527), R(0.99802672842827156)); f22 = fx_mul(f22, R(-0.42577929156507272), R(0.90482705246601947));
@@ -7127,197 +7206,226 @@ __device__ __forceinline__ void coop_x_line_50(Cplx<R>* b, i64 pitch, int mx, in
   f6 = fx_mul(f6, R(0.96858316112863108), R(-0.24868988716485479)); f11 = fx_mul(f11, R(0.87630668004386358), R(-0.48175367410171532)); f16 = fx_mul(f16, R(0.72896862742141155), R(-0.68454710592868862)); f21 = fx_mul(f21, R(0.53582679497899655), R(-0.84432792550201508)); fx_r5(f1, f6, f11, f16, f21, R(-0.95105651629515353), R(-0.58778525229247325));
   fx_r5(f0, f5, f10, f15, f20, R(-0.95105651629515353), R(-0.58778525229247325));
   { const int x = g * 25 + 0;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f0, R(tw[0]), -R(tw[1])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f0, tw[0], -tw[1]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 1;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f1, R(tw[2]), -R(tw[3])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f1, tw[4], -tw[5]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 2;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f2, R(tw[4]), -R(tw[5])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f2, tw[8], -tw[9]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 3;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f3, R(tw[6]), -R(tw[7])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f3, tw[12], -tw[13]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 4;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f4, R(tw[8]), -R(tw[9])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f4, tw[16], -tw[17]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 5;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f5, R(tw[10]), -R(tw[11])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f5, tw[20], -tw[21]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 6;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f6, R(tw[12]), -R(tw[13])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f6, tw[24], -tw[25]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 7;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f7, R(tw[14]), -R(tw[15])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f7, tw[28], -tw[29]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 8;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f8, R(tw[16]), -R(tw[17])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f8, tw[32], -tw[33]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 9;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f9, R(tw[18]), -R(tw[19])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f9, tw[36], -tw[37]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 10;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f10, R(tw[20]), -R(tw[21])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f10, tw[40], -tw[41]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 11;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f11, R(tw[22]), -R(tw[23])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f11, tw[44], -tw[45]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 12;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f12, R(tw[24]), -R(tw[25])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f12, tw[48], -tw[49]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 13;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f13, R(tw[26]), -R(tw[27])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f13, tw[52], -tw[53]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 14;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f14, R(tw[28]), -R(tw[29])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f14, tw[56], -tw[57]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 15;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f15, R(tw[30]), -R(tw[31])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f15, tw[60], -tw[61]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 16;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f16, R(tw[32]), -R(tw[33])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f16, tw[64], -tw[65]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 17;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f17, R(tw[34]), -R(tw[35])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f17, tw[68], -tw[69]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 18;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f18, R(tw[36]), -R(tw[37])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f18, tw[72], -tw[73]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 19;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f19, R(tw[38]), -R(tw[39])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f19, tw[76], -tw[77]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 20;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f20, R(tw[40]), -R(tw[41])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f20, tw[80], -tw[81]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 21;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f21, R(tw[42]), -R(tw[43])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f21, tw[84], -tw[85]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 22;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f22, R(tw[44]), -R(tw[45])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f22, tw[88], -tw[89]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 23;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f23, R(tw[46]), -R(tw[47])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f23, tw[92], -tw[93]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 24;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f24, R(tw[48]), -R(tw[49])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f24, tw[96], -tw[97]), g);
     if (mx >= (x < 50 - x ? x : 50 - x)) b[x * pitch] = v; }
 }
 
-__device__ __constant__ double coop_tw_54[108] = {
+__device__ const double coop_twd_54[108] = {
     1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    0.99323835774194302, 0.11609291412523023, 0.97304487057982381, 0.23061587074244017,
-    0.93969262078590843, 0.34202014332566871, 0.89363264032341228, 0.44879918020046217,
-    0.83548781141293649, 0.54950897807080601, 0.76604444311897801, 0.64278760968653925,
-    0.6862416378687336, 0.72737364157304862, 0.59715859170278618, 0.80212319275504373,
-    0.50000000000000011, 0.8660254037844386, 0.3960797660391569, 0.918216106880274,
-    0.28680323271109032, 0.9579895123154889, 0.17364817766693041, 0.98480775301220802,
-    0.058144828910475677, 0.99830815827126818, -0.058144828910475774, 0.99830815827126818,
-    -0.17364817766693008, 0.98480775301220813, -0.28680323271109021, 0.9579895123154889,
-    -0.39607976603915679, 0.918216106880274, -0.49999999999999978, 0.86602540378443871,
-    -0.59715859170278596, 0.80212319275504396, -0.68624163786873349, 0.72737364157304885,
-    -0.76604444311897824, 0.64278760968653914, -0.83548781141293627, 0.54950897807080623,
-    -0.89363264032341216, 0.44879918020046233, -0.93969262078590832, 0.34202014332566888,
-    -0.97304487057982381, 0.23061587074244033, -0.99323835774194302, 0.11609291412522993,
+    1, 0, 0.99323835774194302, 0.11609291412523023,
+    1, 0, 0.97304487057982381, 0.23061587074244017,
+    1, 0, 0.93969262078590843, 0.34202014332566871,
+    1, 0, 0.89363264032341228, 0.44879918020046217,
+    1, 0, 0.83548781141293649, 0.54950897807080601,
+    1, 0, 0.76604444311897801, 0.64278760968653925,
+    1, 0, 0.6862416378687336, 0.72737364157304862,
+    1, 0, 0.59715859170278618, 0.80212319275504373,
+    1, 0, 0.50000000000000011, 0.8660254037844386,
+    1, 0, 0.3960797660391569, 0.918216106880274,
+    1, 0, 0.28680323271109032, 0.9579895123154889,
+    1, 0, 0.17364817766693041, 0.98480775301220802,
+    1, 0, 0.058144828910475677, 0.99830815827126818,
+    1, 0, -0.058144828910475774, 0.99830815827126818,
+    1, 0, -0.17364817766693008, 0.98480775301220813,
+    1, 0, -0.28680323271109021, 0.9579895123154889,
+    1, 0, -0.39607976603915679, 0.918216106880274,
+    1, 0, -0.49999999999999978, 0.86602540378443871,
+    1, 0, -0.59715859170278596, 0.80212319275504396,
+    1, 0, -0.68624163786873349, 0.72737364157304885,
+    1, 0, -0.76604444311897824, 0.64278760968653914,
+    1, 0, -0.83548781141293627, 0.54950897807080623,
+    1, 0, -0.89363264032341216, 0.44879918020046233,
+    1, 0, -0.93969262078590832, 0.34202014332566888,
+    1, 0, -0.97304487057982381, 0.23061587074244033,
+    1, 0, -0.99323835774194302, 0.11609291412522993,
+};
+__device__ const float coop_twf_54[108] = {
+    1.000000000e+00f, 0.000000000e+00f, 1.000000000e+00f, 0.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 9.932383577e-01f, 1.160929141e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 9.730448706e-01f, 2.306158707e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 9.396926208e-01f, 3.420201433e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 8.936326403e-01f, 4.487991802e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 8.354878114e-01f, 5.495089781e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 7.660444431e-01f, 6.427876097e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 6.862416379e-01f, 7.273736416e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 5.971585917e-01f, 8.021231928e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 5.000000000e-01f, 8.660254038e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 3.960797660e-01f, 9.182161069e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 2.868032327e-01f, 9.579895123e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 1.736481777e-01f, 9.848077530e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 5.814482891e-02f, 9.983081583e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -5.814482891e-02f, 9.983081583e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -1.736481777e-01f, 9.848077530e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -2.868032327e-01f, 9.579895123e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -3.960797660e-01f, 9.182161069e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -5.000000000e-01f, 8.660254038e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -5.971585917e-01f, 8.021231928e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -6.862416379e-01f, 7.273736416e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -7.660444431e-01f, 6.427876097e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -8.354878114e-01f, 5.495089781e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -8.936326403e-01f, 4.487991802e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.396926208e-01f, 3.420201433e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.730448706e-01f, 2.306158707e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.932383577e-01f, 1.160929141e-01f,
 };
 template <class R, class Op>
 __device__ __forceinline__ void coop_x_line_54(Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {
   const Cplx<R> zero{0, 0};
-  const double* tw = coop_tw_54 + 54 * g;
+  const R* tw = fx_pick<R>(coop_twf_54, coop_twd_54) + 2 * g;
   const int r = g;
   Cplx<R> f0;
   { const int x = g * 27 + 0; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f0 = fx_mul(fx_lanes2_inv(in, g), R(tw[0]), R(tw[1])); }
+    f0 = fx_mul(fx_lanes2_inv(in, g), tw[0], tw[1]); }
   Cplx<R> f1;
   { const int x = g * 27 + 1; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f1 = fx_mul(fx_lanes2_inv(in, g), R(tw[2]), R(tw[3])); }
+    f1 = fx_mul(fx_lanes2_inv(in, g), tw[4], tw[5]); }
   Cplx<R> f2;
   { const int x = g * 27 + 2; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f2 = fx_mul(fx_lanes2_inv(in, g), R(tw[4]), R(tw[5])); }
+    f2 = fx_mul(fx_lanes2_inv(in, g), tw[8], tw[9]); }
   Cplx<R> f3;
   { const int x = g * 27 + 3; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f3 = fx_mul(fx_lanes2_inv(in, g), R(tw[6]), R(tw[7])); }
+    f3 = fx_mul(fx_lanes2_inv(in, g), tw[12], tw[13]); }
   Cplx<R> f4;
   { const int x = g * 27 + 4; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f4 = fx_mul(fx_lanes2_inv(in, g), R(tw[8]), R(tw[9])); }
+    f4 = fx_mul(fx_lanes2_inv(in, g), tw[16], tw[17]); }
   Cplx<R> f5;
   { const int x = g * 27 + 5; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f5 = fx_mul(fx_lanes2_inv(in, g), R(tw[10]), R(tw[11])); }
+    f5 = fx_mul(fx_lanes2_inv(in, g), tw[20], tw[21]); }
   Cplx<R> f6;
   { const int x = g * 27 + 6; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f6 = fx_mul(fx_lanes2_inv(in, g), R(tw[12]), R(tw[13])); }
+    f6 = fx_mul(fx_lanes2_inv(in, g), tw[24], tw[25]); }
   Cplx<R> f7;
   { const int x = g * 27 + 7; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f7 = fx_mul(fx_lanes2_inv(in, g), R(tw[14]), R(tw[15])); }
+    f7 = fx_mul(fx_lanes2_inv(in, g), tw[28], tw[29]); }
   Cplx<R> f8;
   { const int x = g * 27 + 8; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f8 = fx_mul(fx_lanes2_inv(in, g), R(tw[16]), R(tw[17])); }
+    f8 = fx_mul(fx_lanes2_inv(in, g), tw[32], tw[33]); }
   Cplx<R> f9;
   { const int x = g * 27 + 9; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f9 = fx_mul(fx_lanes2_inv(in, g), R(tw[18]), R(tw[19])); }
+    f9 = fx_mul(fx_lanes2_inv(in, g), tw[36], tw[37]); }
   Cplx<R> f10;
   { const int x = g * 27 + 10; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f10 = fx_mul(fx_lanes2_inv(in, g), R(tw[20]), R(tw[21])); }
+    f10 = fx_mul(fx_lanes2_inv(in, g), tw[40], tw[41]); }
   Cplx<R> f11;
   { const int x = g * 27 + 11; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f11 = fx_mul(fx_lanes2_inv(in, g), R(tw[22]), R(tw[23])); }
+    f11 = fx_mul(fx_lanes2_inv(in, g), tw[44], tw[45]); }
   Cplx<R> f12;
   { const int x = g * 27 + 12; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f12 = fx_mul(fx_lanes2_inv(in, g), R(tw[24]), R(tw[25])); }
+    f12 = fx_mul(fx_lanes2_inv(in, g), tw[48], tw[49]); }
   Cplx<R> f13;
   { const int x = g * 27 + 13; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f13 = fx_mul(fx_lanes2_inv(in, g), R(tw[26]), R(tw[27])); }
+    f13 = fx_mul(fx_lanes2_inv(in, g), tw[52], tw[53]); }
   Cplx<R> f14;
   { const int x = g * 27 + 14; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f14 = fx_mul(fx_lanes2_inv(in, g), R(tw[28]), R(tw[29])); }
+    f14 = fx_mul(fx_lanes2_inv(in, g), tw[56], tw[57]); }
   Cplx<R> f15;
   { const int x = g * 27 + 15; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f15 = fx_mul(fx_lanes2_inv(in, g), R(tw[30]), R(tw[31])); }
+    f15 = fx_mul(fx_lanes2_inv(in, g), tw[60], tw[61]); }
   Cplx<R> f16;
   { const int x = g * 27 + 16; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f16 = fx_mul(fx_lanes2_inv(in, g), R(tw[32]), R(tw[33])); }
+    f16 = fx_mul(fx_lanes2_inv(in, g), tw[64], tw[65]); }
   Cplx<R> f17;
   { const int x = g * 27 + 17; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f17 = fx_mul(fx_lanes2_inv(in, g), R(tw[34]), R(tw[35])); }
+    f17 = fx_mul(fx_lanes2_inv(in, g), tw[68], tw[69]); }
   Cplx<R> f18;
   { const int x = g * 27 + 18; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f18 = fx_mul(fx_lanes2_inv(in, g), R(tw[36]), R(tw[37])); }
+    f18 = fx_mul(fx_lanes2_inv(in, g), tw[72], tw[73]); }
   Cplx<R> f19;
   { const int x = g * 27 + 19; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f19 = fx_mul(fx_lanes2_inv(in, g), R(tw[38]), R(tw[39])); }
+    f19 = fx_mul(fx_lanes2_inv(in, g), tw[76], tw[77]); }
   Cplx<R> f20;
   { const int x = g * 27 + 20; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f20 = fx_mul(fx_lanes2_inv(in, g), R(tw[40]), R(tw[41])); }
+    f20 = fx_mul(fx_lanes2_inv(in, g), tw[80], tw[81]); }
   Cplx<R> f21;
   { const int x = g * 27 + 21; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f21 = fx_mul(fx_lanes2_inv(in, g), R(tw[42]), R(tw[43])); }
+    f21 = fx_mul(fx_lanes2_inv(in, g), tw[84], tw[85]); }
   Cplx<R> f22;
   { const int x = g * 27 + 22; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f22 = fx_mul(fx_lanes2_inv(in, g), R(tw[44]), R(tw[45])); }
+    f22 = fx_mul(fx_lanes2_inv(in, g), tw[88], tw[89]); }
   Cplx<R> f23;
   { const int x = g * 27 + 23; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f23 = fx_mul(fx_lanes2_inv(in, g), R(tw[46]), R(tw[47])); }
+    f23 = fx_mul(fx_lanes2_inv(in, g), tw[92], tw[93]); }
   Cplx<R> f24;
   { const int x = g * 27 + 24; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f24 = fx_mul(fx_lanes2_inv(in, g), R(tw[48]), R(tw[49])); }
+    f24 = fx_mul(fx_lanes2_inv(in, g), tw[96], tw[97]); }
   Cplx<R> f25;
   { const int x = g * 27 + 25; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f25 = fx_mul(fx_lanes2_inv(in, g), R(tw[50]), R(tw[51])); }
+    f25 = fx_mul(fx_lanes2_inv(in, g), tw[100], tw[101]); }
   Cplx<R> f26;
   { const int x = g * 27 + 26; const Cplx<R> in = mx >= (x < 54 - x ? x : 54 - x) ? b[x * pitch] : zero;
-    f26 = fx_mul(fx_lanes2_inv(in, g), R(tw[52]), R(tw[53])); }
+    f26 = fx_mul(fx_lanes2_inv(in, g), tw[104], tw[105]); }
   fx_r3(f0, f9, f18, R(0.8660254037844386));
   fx_r3(f1, f10, f19, R(0.8660254037844386)); f10 = fx_mul(f10, R(0.97304487057982381), R(0.23061587074244017)); f19 = fx_mul(f19, R(0.89363264032341228), R(0.44879918020046217));
   fx_r3(f2, f11, f20, R(0.8660254037844386)); f11 = fx_mul(f11, R(0.89363264032341228), R(0.44879918020046217)); f20 = fx_mul(f20, R(0.59715859170278618), R(0.80212319275504373));
@@ -7400,170 +7508,202 @@ __device__ __forceinline__ void coop_x_line_54(Cplx<R>* b, i64 pitch, int mx, in
   f10 = fx_mul(f10, R(0.97304487057982381), R(-0.23061587074244017)); f19 = fx_mul(f19, R(0.89363264032341228), R(-0.44879918020046217)); fx_r3(f1, f10, f19, R(-0.8660254037844386));
   fx_r3(f0, f9, f18, R(-0.8660254037844386));
   { const int x = g * 27 + 0;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f0, R(tw[0]), -R(tw[1])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f0, tw[0], -tw[1]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 1;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f1, R(tw[2]), -R(tw[3])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f1, tw[4], -tw[5]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 2;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f2, R(tw[4]), -R(tw[5])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f2, tw[8], -tw[9]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 3;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f3, R(tw[6]), -R(tw[7])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f3, tw[12], -tw[13]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 4;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f4, R(tw[8]), -R(tw[9])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f4, tw[16], -tw[17]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 5;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f5, R(tw[10]), -R(tw[11])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f5, tw[20], -tw[21]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 6;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f6, R(tw[12]), -R(tw[13])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f6, tw[24], -tw[25]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 7;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f7, R(tw[14]), -R(tw[15])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f7, tw[28], -tw[29]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 8;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f8, R(tw[16]), -R(tw[17])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f8, tw[32], -tw[33]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 9;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f9, R(tw[18]), -R(tw[19])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f9, tw[36], -tw[37]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 10;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f10, R(tw[20]), -R(tw[21])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f10, tw[40], -tw[41]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 11;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f11, R(tw[22]), -R(tw[23])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f11, tw[44], -tw[45]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 12;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f12, R(tw[24]), -R(tw[25])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f12, tw[48], -tw[49]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 13;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f13, R(tw[26]), -R(tw[27])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f13, tw[52], -tw[53]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 14;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f14, R(tw[28]), -R(tw[29])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f14, tw[56], -tw[57]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 15;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f15, R(tw[30]), -R(tw[31])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f15, tw[60], -tw[61]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 16;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f16, R(tw[32]), -R(tw[33])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f16, tw[64], -tw[65]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 17;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f17, R(tw[34]), -R(tw[35])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f17, tw[68], -tw[69]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 18;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f18, R(tw[36]), -R(tw[37])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f18, tw[72], -tw[73]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 19;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f19, R(tw[38]), -R(tw[39])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f19, tw[76], -tw[77]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 20;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f20, R(tw[40]), -R(tw[41])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f20, tw[80], -tw[81]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 21;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f21, R(tw[42]), -R(tw[43])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f21, tw[84], -tw[85]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 22;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f22, R(tw[44]), -R(tw[45])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f22, tw[88], -tw[89]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 23;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f23, R(tw[46]), -R(tw[47])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f23, tw[92], -tw[93]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 24;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f24, R(tw[48]), -R(tw[49])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f24, tw[96], -tw[97]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 25;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f25, R(tw[50]), -R(tw[51])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f25, tw[100], -tw[101]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 26;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f26, R(tw[52]), -R(tw[53])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f26, tw[104], -tw[105]), g);
     if (mx >= (x < 54 - x ? x : 54 - x)) b[x * pitch] = v; }
 }
 
-__device__ __constant__ double coop_tw_60[120] = {
+__device__ const double coop_twd_60[120] = {
     1, 0, 1, 0,
     1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    0.97814760073380569, 0.20791169081775931, 0.91354545764260087, 0.40673664307580015,
-    0.80901699437494745, 0.58778525229247314, 0.66913060635885824, 0.74314482547739413,
-    0.50000000000000011, 0.8660254037844386, 0.30901699437494745, 0.95105651629515353,
-    0.10452846326765346, 0.99452189536827329, -0.10452846326765333, 0.9945218953682734,
-    -0.30901699437494734, 0.95105651629515364, -0.49999999999999978, 0.86602540378443871,
-    -0.6691306063588579, 0.74314482547739447, -0.80901699437494734, 0.58778525229247325,
-    -0.91354545764260098, 0.40673664307580004, -0.97814760073380569, 0.20791169081775931,
-    1, 0, 0.99452189536827329, 0.10452846326765346,
-    0.97814760073380569, 0.20791169081775931, 0.95105651629515353, 0.3090169943749474,
-    0.91354545764260087, 0.40673664307580015, 0.86602540378443871, 0.49999999999999994,
-    0.80901699437494745, 0.58778525229247314, 0.74314482547739424, 0.66913060635885824,
-    0.66913060635885824, 0.74314482547739413, 0.58778525229247314, 0.80901699437494745,
-    0.50000000000000011, 0.8660254037844386, 0.40673664307580037, 0.91354545764260087,
-    0.30901699437494745, 0.95105651629515353, 0.20791169081775923, 0.97814760073380569,
-    0.10452846326765346, 0.99452189536827329, 1, 0,
-    0.95105651629515353, 0.3090169943749474, 0.80901699437494745, 0.58778525229247314,
-    0.58778525229247314, 0.80901699437494745, 0.30901699437494745, 0.95105651629515353,
-    2.8327694488239898e-16, 1, -0.30901699437494734, 0.95105651629515364,
-    -0.58778525229247303, 0.80901699437494745, -0.80901699437494734, 0.58778525229247325,
-    -0.95105651629515353, 0.30901699437494751, -1, 5.6655388976479796e-16,
-    -0.95105651629515375, -0.3090169943749469, -0.80901699437494756, -0.58778525229247303,
-    -0.58778525229247325, -0.80901699437494734, -0.30901699437494756, -0.95105651629515353,
+    1, 0, 0.97814760073380569, 0.20791169081775931,
+    0.99452189536827329, 0.10452846326765346, 0.95105651629515353, 0.3090169943749474,
+    1, 0, 0.91354545764260087, 0.40673664307580015,
+    0.97814760073380569, 0.20791169081775931, 0.80901699437494745, 0.58778525229247314,
+    1, 0, 0.80901699437494745, 0.58778525229247314,
+    0.95105651629515353, 0.3090169943749474, 0.58778525229247314, 0.80901699437494745,
+    1, 0, 0.66913060635885824, 0.74314482547739413,
+    0.91354545764260087, 0.40673664307580015, 0.30901699437494745, 0.95105651629515353,
+    1, 0, 0.50000000000000011, 0.8660254037844386,
+    0.86602540378443871, 0.49999999999999994, 2.8327694488239898e-16, 1,
+    1, 0, 0.30901699437494745, 0.95105651629515353,
+    0.80901699437494745, 0.58778525229247314, -0.30901699437494734, 0.95105651629515364,
+    1, 0, 0.10452846326765346, 0.99452189536827329,
+    0.74314482547739424, 0.66913060635885824, -0.58778525229247303, 0.80901699437494745,
+    1, 0, -0.10452846326765333, 0.9945218953682734,
+    0.66913060635885824, 0.74314482547739413, -0.80901699437494734, 0.58778525229247325,
+    1, 0, -0.30901699437494734, 0.95105651629515364,
+    0.58778525229247314, 0.80901699437494745, -0.95105651629515353, 0.30901699437494751,
+    1, 0, -0.49999999999999978, 0.86602540378443871,
+    0.50000000000000011, 0.8660254037844386, -1, 5.6655388976479796e-16,
+    1, 0, -0.6691306063588579, 0.74314482547739447,
+    0.40673664307580037, 0.91354545764260087, -0.95105651629515375, -0.3090169943749469,
+    1, 0, -0.80901699437494734, 0.58778525229247325,
+    0.30901699437494745, 0.95105651629515353, -0.80901699437494756, -0.58778525229247303,
+    1, 0, -0.91354545764260098, 0.40673664307580004,
+    0.20791169081775923, 0.97814760073380569, -0.58778525229247325, -0.80901699437494734,
+    1, 0, -0.97814760073380569, 0.20791169081775931,
+    0.10452846326765346, 0.99452189536827329, -0.30901699437494756, -0.95105651629515353,
+};
+__device__ const float coop_twf_60[120] = {
+    1.000000000e+00f, 0.000000000e+00f, 1.000000000e+00f, 0.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 1.000000000e+00f, 0.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 9.781476007e-01f, 2.079116908e-01f,
+    9.945218954e-01f, 1.045284633e-01f, 9.510565163e-01f, 3.090169944e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 9.135454576e-01f, 4.067366431e-01f,
+    9.781476007e-01f, 2.079116908e-01f, 8.090169944e-01f, 5.877852523e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 8.090169944e-01f, 5.877852523e-01f,
+    9.510565163e-01f, 3.090169944e-01f, 5.877852523e-01f, 8.090169944e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 6.691306064e-01f, 7.431448255e-01f,
+    9.135454576e-01f, 4.067366431e-01f, 3.090169944e-01f, 9.510565163e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 5.000000000e-01f, 8.660254038e-01f,
+    8.660254038e-01f, 5.000000000e-01f, 2.832769449e-16f, 1.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 3.090169944e-01f, 9.510565163e-01f,
+    8.090169944e-01f, 5.877852523e-01f, -3.090169944e-01f, 9.510565163e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 1.045284633e-01f, 9.945218954e-01f,
+    7.431448255e-01f, 6.691306064e-01f, -5.877852523e-01f, 8.090169944e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -1.045284633e-01f, 9.945218954e-01f,
+    6.691306064e-01f, 7.431448255e-01f, -8.090169944e-01f, 5.877852523e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -3.090169944e-01f, 9.510565163e-01f,
+    5.877852523e-01f, 8.090169944e-01f, -9.510565163e-01f, 3.090169944e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -5.000000000e-01f, 8.660254038e-01f,
+    5.000000000e-01f, 8.660254038e-01f, -1.000000000e+00f, 5.665538898e-16f,
+    1.000000000e+00f, 0.000000000e+00f, -6.691306064e-01f, 7.431448255e-01f,
+    4.067366431e-01f, 9.135454576e-01f, -9.510565163e-01f, -3.090169944e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -8.090169944e-01f, 5.877852523e-01f,
+    3.090169944e-01f, 9.510565163e-01f, -8.090169944e-01f, -5.877852523e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.135454576e-01f, 4.067366431e-01f,
+    2.079116908e-01f, 9.781476007e-01f, -5.877852523e-01f, -8.090169944e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.781476007e-01f, 2.079116908e-01f,
+    1.045284633e-01f, 9.945218954e-01f, -3.090169944e-01f, -9.510565163e-01f,
 };
 template <class R, class Op>
 __device__ __forceinline__ void coop_x_line_60(Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {
   const Cplx<R> zero{0, 0};
-  const double* tw = coop_tw_60 + 30 * g;
+  const R* tw = fx_pick<R>(coop_twf_60, coop_twd_60) + 2 * g;
   const int r = g / 2 + 2 * (g % 2);
   Cplx<R> f0;
   { const int x = g * 15 + 0; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
-    f0 = fx_mul(fx_lanes4_inv(in, g), R(tw[0]), R(tw[1])); }
+    f0 = fx_mul(fx_lanes4_inv(in, g), tw[0], tw[1]); }
   Cplx<R> f1;
   { const int x = g * 15 + 1; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
-    f1 = fx_mul(fx_lanes4_inv(in, g), R(tw[2]), R(tw[3])); }
+    f1 = fx_mul(fx_lanes4_inv(in, g), tw[8], tw[9]); }
   Cplx<R> f2;
   { const int x = g * 15 + 2; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
-    f2 = fx_mul(fx_lanes4_inv(in, g), R(tw[4]), R(tw[5])); }
+    f2 = fx_mul(fx_lanes4_inv(in, g), tw[16], tw[17]); }
   Cplx<R> f3;
   { const int x = g * 15 + 3; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
-    f3 = fx_mul(fx_lanes4_inv(in, g), R(tw[6]), R(tw[7])); }
+    f3 = fx_mul(fx_lanes4_inv(in, g), tw[24], tw[25]); }
   Cplx<R> f4;
   { const int x = g * 15 + 4; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
-    f4 = fx_mul(fx_lanes4_inv(in, g), R(tw[8]), R(tw[9])); }
+    f4 = fx_mul(fx_lanes4_inv(in, g), tw[32], tw[33]); }
   Cplx<R> f5;
   { const int x = g * 15 + 5; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
-    f5 = fx_mul(fx_lanes4_inv(in, g), R(tw[10]), R(tw[11])); }
+    f5 = fx_mul(fx_lanes4_inv(in, g), tw[40], tw[41]); }
   Cplx<R> f6;
   { const int x = g * 15 + 6; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
-    f6 = fx_mul(fx_lanes4_inv(in, g), R(tw[12]), R(tw[13])); }
+    f6 = fx_mul(fx_lanes4_inv(in, g), tw[48], tw[49]); }
   Cplx<R> f7;
   { const int x = g * 15 + 7; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
-    f7 = fx_mul(fx_lanes4_inv(in, g), R(tw[14]), R(tw[15])); }
+    f7 = fx_mul(fx_lanes4_inv(in, g), tw[56], tw[57]); }
   Cplx<R> f8;
   { const int x = g * 15 + 8; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
-    f8 = fx_mul(fx_lanes4_inv(in, g), R(tw[16]), R(tw[17])); }
+    f8 = fx_mul(fx_lanes4_inv(in, g), tw[64], tw[65]); }
   Cplx<R> f9;
   { const int x = g * 15 + 9; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
-    f9 = fx_mul(fx_lanes4_inv(in, g), R(tw[18]), R(tw[19])); }
+    f9 = fx_mul(fx_lanes4_inv(in, g), tw[72], tw[73]); }
   Cplx<R> f10;
   { const int x = g * 15 + 10; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
-    f10 = fx_mul(fx_lanes4_inv(in, g), R(tw[20]), R(tw[21])); }
+    f10 = fx_mul(fx_lanes4_inv(in, g), tw[80], tw[81]); }
   Cplx<R> f11;
   { const int x = g * 15 + 11; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
-    f11 = fx_mul(fx_lanes4_inv(in, g), R(tw[22]), R(tw[23])); }
+    f11 = fx_mul(fx_lanes4_inv(in, g), tw[88], tw[89]); }
   Cplx<R> f12;
   { const int x = g * 15 + 12; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
-    f12 = fx_mul(fx_lanes4_inv(in, g), R(tw[24]), R(tw[25])); }
+    f12 = fx_mul(fx_lanes4_inv(in, g), tw[96], tw[97]); }
   Cplx<R> f13;
   { const int x = g * 15 + 13; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
-    f13 = fx_mul(fx_lanes4_inv(in, g), R(tw[26]), R(tw[27])); }
+    f13 = fx_mul(fx_lanes4_inv(in, g), tw[104], tw[105]); }
   Cplx<R> f14;
   { const int x = g * 15 + 14; const Cplx<R> in = mx >= (x < 60 - x ? x : 60 - x) ? b[x * pitch] : zero;
-    f14 = fx_mul(fx_lanes4_inv(in, g), R(tw[28]), R(tw[29])); }
+    f14 = fx_mul(fx_lanes4_inv(in, g), tw[112], tw[113]); }
   fx_r3(f0, f5, f10, R(0.8660254037844386));
   fx_r3(f1, f6, f11, R(0.8660254037844386)); f6 = fx_mul(f6, R(0.91354545764260087), R(0.40673664307580015)); f11 = fx_mul(f11, R(0.66913060635885824), R(0.74314482547739413));
   fx_r3(f2, f7, f12, R(0.8660254037844386)); f7 = fx_mul(f7, R(0.66913060635885824), R(0.74314482547739413)); f12 = fx_mul(f12, R(-0.10452846326765333), R(0.9945218953682734));
@@ -7596,139 +7736,173 @@ __device__ __forceinline__ void coop_x_line_60(Cplx<R>* b, i64 pitch, int mx, in
   f6 = fx_mul(f6, R(0.91354545764260087), R(-0.40673664307580015)); f11 = fx_mul(f11, R(0.66913060635885824), R(-0.74314482547739413)); fx_r3(f1, f6, f11, R(-0.8660254037844386));
   fx_r3(f0, f5, f10, R(-0.8660254037844386));
   { const int x = g * 15 + 0;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f0, R(tw[0]), -R(tw[1])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f0, tw[0], -tw[1]), g);
     if (mx >= (x < 60 - x ? x : 60 - x)) b[x * pitch] = v; }
   { const int x = g * 15 + 1;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f1, R(tw[2]), -R(tw[3])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f1, tw[8], -tw[9]), g);
     if (mx >= (x < 60 - x ? x : 60 - x)) b[x * pitch] = v; }
   { const int x = g * 15 + 2;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f2, R(tw[4]), -R(tw[5])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f2, tw[16], -tw[17]), g);
     if (mx >= (x < 60 - x ? x : 60 - x)) b[x * pitch] = v; }
   { const int x = g * 15 + 3;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f3, R(tw[6]), -R(tw[7])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f3, tw[24], -tw[25]), g);
     if (mx >= (x < 60 - x ? x : 60 - x)) b[x * pitch] = v; }
   { const int x = g * 15 + 4;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f4, R(tw[8]), -R(tw[9])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f4, tw[32], -tw[33]), g);
     if (mx >= (x < 60 - x ? x : 60 - x)) b[x * pitch] = v; }
   { const int x = g * 15 + 5;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f5, R(tw[10]), -R(tw[11])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f5, tw[40], -tw[41]), g);
     if (mx >= (x < 60 - x ? x : 60 - x)) b[x * pitch] = v; }
   { const int x = g * 15 + 6;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f6, R(tw[12]), -R(tw[13])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f6, tw[48], -tw[49]), g);
     if (mx >= (x < 60 - x ? x : 60 - x)) b[x * pitch] = v; }
   { const int x = g * 15 + 7;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f7, R(tw[14]), -R(tw[15])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f7, tw[56], -tw[57]), g);
     if (mx >= (x < 60 - x ? x : 60 - x)) b[x * pitch] = v; }
   { const int x = g * 15 + 8;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f8, R(tw[16]), -R(tw[17])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f8, tw[64], -tw[65]), g);
     if (mx >= (x < 60 - x ? x : 60 - x)) b[x * pitch] = v; }
   { const int x = g * 15 + 9;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f9, R(tw[18]), -R(tw[19])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f9, tw[72], -tw[73]), g);
     if (mx >= (x < 60 - x ? x : 60 - x)) b[x * pitch] = v; }
   { const int x = g * 15 + 10;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f10, R(tw[20]), -R(tw[21])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f10, tw[80], -tw[81]), g);
     if (mx >= (x < 60 - x ? x : 60 - x)) b[x * pitch] = v; }
   { const int x = g * 15 + 11;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f11, R(tw[22]), -R(tw[23])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f11, tw[88], -tw[89]), g);
     if (mx >= (x < 60 - x ? x : 60 - x)) b[x * pitch] = v; }
   { const int x = g * 15 + 12;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f12, R(tw[24]), -R(tw[25])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f12, tw[96], -tw[97]), g);
     if (mx >= (x < 60 - x ? x : 60 - x)) b[x * pitch] = v; }
   { const int x = g * 15 + 13;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f13, R(tw[26]), -R(tw[27])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f13, tw[104], -tw[105]), g);
     if (mx >= (x < 60 - x ? x : 60 - x)) b[x * pitch] = v; }
   { const int x = g * 15 + 14;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f14, R(tw[28]), -R(tw[29])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f14, tw[112], -tw[113]), g);
     if (mx >= (x < 60 - x ? x : 60 - x)) b[x * pitch] = v; }
 }
 
-__device__ __constant__ double coop_tw_64[128] = {
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
+__device__ const double coop_twd_64[128] = {
     1, 0, 1, 0,
     1, 0, 1, 0,
     1, 0, 0.98078528040323043, 0.19509032201612825,
-    0.92387953251128674, 0.38268343236508978, 0.83146961230254524, 0.55557023301960218,
-    0.70710678118654757, 0.70710678118654746, 0.55557023301960229, 0.83146961230254524,
-    0.38268343236508984, 0.92387953251128674, 0.19509032201612833, 0.98078528040323043,
-    6.123233995736766e-17, 1, -0.19509032201612819, 0.98078528040323043,
-    -0.38268343236508973, 0.92387953251128674, -0.55557023301960196, 0.83146961230254546,
-    -0.70710678118654746, 0.70710678118654757, -0.83146961230254535, 0.55557023301960218,
-    -0.92387953251128674, 0.38268343236508989, -0.98078528040323043, 0.19509032201612861,
-    1, 0, 0.99518472667219693, 0.098017140329560604,
-    0.98078528040323043, 0.19509032201612825, 0.95694033573220882, 0.29028467725446233,
-    0.92387953251128674, 0.38268343236508978, 0.88192126434835505, 0.47139673682599764,
-    0.83146961230254524, 0.55557023301960218, 0.77301045336273699, 0.63439328416364549,
-    0.70710678118654757, 0.70710678118654746, 0.63439328416364549, 0.77301045336273699,
-    0.55557023301960229, 0.83146961230254524, 0.47139673682599781, 0.88192126434835494,
-    0.38268343236508984, 0.92387953251128674, 0.29028467725446233, 0.95694033573220894,
-    0.19509032201612833, 0.98078528040323043, 0.09801714032956077, 0.99518472667219682,
-    1, 0, 0.95694033573220882, 0.29028467725446233,
-    0.83146961230254524, 0.55557023301960218, 0.63439328416364549, 0.77301045336273699,
-    0.38268343236508984, 0.92387953251128674, 0.09801714032956077, 0.99518472667219682,
-    -0.19509032201612819, 0.98078528040323043, -0.4713967368259977, 0.88192126434835505,
-    -0.70710678118654746, 0.70710678118654757, -0.88192126434835494, 0.47139673682599786,
-    -0.98078528040323043, 0.19509032201612861, -0.99518472667219693, -0.098017140329560146,
-    -0.92387953251128685, -0.38268343236508967, -0.77301045336273688, -0.6343932841636456,
-    -0.55557023301960218, -0.83146961230254524, -0.29028467725446327, -0.9569403357322086,
+    0.99518472667219693, 0.098017140329560604, 0.95694033573220882, 0.29028467725446233,
+    1, 0, 0.92387953251128674, 0.38268343236508978,
+    0.98078528040323043, 0.19509032201612825, 0.83146961230254524, 0.55557023301960218,
+    1, 0, 0.83146961230254524, 0.55557023301960218,
+    0.95694033573220882, 0.29028467725446233, 0.63439328416364549, 0.77301045336273699,
+    1, 0, 0.70710678118654757, 0.70710678118654746,
+    0.92387953251128674, 0.38268343236508978, 0.38268343236508984, 0.92387953251128674,
+    1, 0, 0.55557023301960229, 0.83146961230254524,
+    0.88192126434835505, 0.47139673682599764, 0.09801714032956077, 0.99518472667219682,
+    1, 0, 0.38268343236508984, 0.92387953251128674,
+    0.83146961230254524, 0.55557023301960218, -0.19509032201612819, 0.98078528040323043,
+    1, 0, 0.19509032201612833, 0.98078528040323043,
+    0.77301045336273699, 0.63439328416364549, -0.4713967368259977, 0.88192126434835505,
+    1, 0, 6.123233995736766e-17, 1,
+    0.70710678118654757, 0.70710678118654746, -0.70710678118654746, 0.70710678118654757,
+    1, 0, -0.19509032201612819, 0.98078528040323043,
+    0.63439328416364549, 0.77301045336273699, -0.88192126434835494, 0.47139673682599786,
+    1, 0, -0.38268343236508973, 0.92387953251128674,
+    0.55557023301960229, 0.83146961230254524, -0.98078528040323043, 0.19509032201612861,
+    1, 0, -0.55557023301960196, 0.83146961230254546,
+    0.47139673682599781, 0.88192126434835494, -0.99518472667219693, -0.098017140329560146,
+    1, 0, -0.70710678118654746, 0.70710678118654757,
+    0.38268343236508984, 0.92387953251128674, -0.92387953251128685, -0.38268343236508967,
+    1, 0, -0.83146961230254535, 0.55557023301960218,
+    0.29028467725446233, 0.95694033573220894, -0.77301045336273688, -0.6343932841636456,
+    1, 0, -0.92387953251128674, 0.38268343236508989,
+    0.19509032201612833, 0.98078528040323043, -0.55557023301960218, -0.83146961230254524,
+    1, 0, -0.98078528040323043, 0.19509032201612861,
+    0.09801714032956077, 0.99518472667219682, -0.29028467725446327, -0.9569403357322086,
+};
+__device__ const float coop_twf_64[128] = {
+    1.000000000e+00f, 0.000000000e+00f, 1.000000000e+00f, 0.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 1.000000000e+00f, 0.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 9.807852804e-01f, 1.950903220e-01f,
+    9.951847267e-01f, 9.801714033e-02f, 9.569403357e-01f, 2.902846773e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 9.238795325e-01f, 3.826834324e-01f,
+    9.807852804e-01f, 1.950903220e-01f, 8.314696123e-01f, 5.555702330e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 8.314696123e-01f, 5.555702330e-01f,
+    9.569403357e-01f, 2.902846773e-01f, 6.343932842e-01f, 7.730104534e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 7.071067812e-01f, 7.071067812e-01f,
+    9.238795325e-01f, 3.826834324e-01f, 3.826834324e-01f, 9.238795325e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 5.555702330e-01f, 8.314696123e-01f,
+    8.819212643e-01f, 4.713967368e-01f, 9.801714033e-02f, 9.951847267e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 3.826834324e-01f, 9.238795325e-01f,
+    8.314696123e-01f, 5.555702330e-01f, -1.950903220e-01f, 9.807852804e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 1.950903220e-01f, 9.807852804e-01f,
+    7.730104534e-01f, 6.343932842e-01f, -4.713967368e-01f, 8.819212643e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 6.123233996e-17f, 1.000000000e+00f,
+    7.071067812e-01f, 7.071067812e-01f, -7.071067812e-01f, 7.071067812e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -1.950903220e-01f, 9.807852804e-01f,
+    6.343932842e-01f, 7.730104534e-01f, -8.819212643e-01f, 4.713967368e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -3.826834324e-01f, 9.238795325e-01f,
+    5.555702330e-01f, 8.314696123e-01f, -9.807852804e-01f, 1.950903220e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -5.555702330e-01f, 8.314696123e-01f,
+    4.713967368e-01f, 8.819212643e-01f, -9.951847267e-01f, -9.801714033e-02f,
+    1.000000000e+00f, 0.000000000e+00f, -7.071067812e-01f, 7.071067812e-01f,
+    3.826834324e-01f, 9.238795325e-01f, -9.238795325e-01f, -3.826834324e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -8.314696123e-01f, 5.555702330e-01f,
+    2.902846773e-01f, 9.569403357e-01f, -7.730104534e-01f, -6.343932842e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.238795325e-01f, 3.826834324e-01f,
+    1.950903220e-01f, 9.807852804e-01f, -5.555702330e-01f, -8.314696123e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.807852804e-01f, 1.950903220e-01f,
+    9.801714033e-02f, 9.951847267e-01f, -2.902846773e-01f, -9.569403357e-01f,
 };
 template <class R, class Op>
 __device__ __forceinline__ void coop_x_line_64(Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {
   const Cplx<R> zero{0, 0};
-  const double* tw = coop_tw_64 + 32 * g;
+  const R* tw = fx_pick<R>(coop_twf_64, coop_twd_64) + 2 * g;
   const int r = g / 2 + 2 * (g % 2);
   Cplx<R> f0;
   { const int x = g * 16 + 0; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
-    f0 = fx_mul(fx_lanes4_inv(in, g), R(tw[0]), R(tw[1])); }
+    f0 = fx_mul(fx_lanes4_inv(in, g), tw[0], tw[1]); }
   Cplx<R> f1;
   { const int x = g * 16 + 1; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
-    f1 = fx_mul(fx_lanes4_inv(in, g), R(tw[2]), R(tw[3])); }
+    f1 = fx_mul(fx_lanes4_inv(in, g), tw[8], tw[9]); }
   Cplx<R> f2;
   { const int x = g * 16 + 2; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
-    f2 = fx_mul(fx_lanes4_inv(in, g), R(tw[4]), R(tw[5])); }
+    f2 = fx_mul(fx_lanes4_inv(in, g), tw[16], tw[17]); }
   Cplx<R> f3;
   { const int x = g * 16 + 3; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
-    f3 = fx_mul(fx_lanes4_inv(in, g), R(tw[6]), R(tw[7])); }
+    f3 = fx_mul(fx_lanes4_inv(in, g), tw[24], tw[25]); }
   Cplx<R> f4;
   { const int x = g * 16 + 4; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
-    f4 = fx_mul(fx_lanes4_inv(in, g), R(tw[8]), R(tw[9])); }
+    f4 = fx_mul(fx_lanes4_inv(in, g), tw[32], tw[33]); }
   Cplx<R> f5;
   { const int x = g * 16 + 5; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
-    f5 = fx_mul(fx_lanes4_inv(in, g), R(tw[10]), R(tw[11])); }
+    f5 = fx_mul(fx_lanes4_inv(in, g), tw[40], tw[41]); }
   Cplx<R> f6;
   { const int x = g * 16 + 6; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
-    f6 = fx_mul(fx_lanes4_inv(in, g), R(tw[12]), R(tw[13])); }
+    f6 = fx_mul(fx_lanes4_inv(in, g), tw[48], tw[49]); }
   Cplx<R> f7;
   { const int x = g * 16 + 7; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
-    f7 = fx_mul(fx_lanes4_inv(in, g), R(tw[14]), R(tw[15])); }
+    f7 = fx_mul(fx_lanes4_inv(in, g), tw[56], tw[57]); }
   Cplx<R> f8;
   { const int x = g * 16 + 8; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
-    f8 = fx_mul(fx_lanes4_inv(in, g), R(tw[16]), R(tw[17])); }
+    f8 = fx_mul(fx_lanes4_inv(in, g), tw[64], tw[65]); }
   Cplx<R> f9;
   { const int x = g * 16 + 9; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
-    f9 = fx_mul(fx_lanes4_inv(in, g), R(tw[18]), R(tw[19])); }
+    f9 = fx_mul(fx_lanes4_inv(in, g), tw[72], tw[73]); }
   Cplx<R> f10;
   { const int x = g * 16 + 10; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
-    f10 = fx_mul(fx_lanes4_inv(in, g), R(tw[20]), R(tw[21])); }
+    f10 = fx_mul(fx_lanes4_inv(in, g), tw[80], tw[81]); }
   Cplx<R> f11;
   { const int x = g * 16 + 11; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
-    f11 = fx_mul(fx_lanes4_inv(in, g), R(tw[22]), R(tw[23])); }
+    f11 = fx_mul(fx_lanes4_inv(in, g), tw[88], tw[89]); }
   Cplx<R> f12;
   { const int x = g * 16 + 12; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
-    f12 = fx_mul(fx_lanes4_inv(in, g), R(tw[24]), R(tw[25])); }
+    f12 = fx_mul(fx_lanes4_inv(in, g), tw[96], tw[97]); }
   Cplx<R> f13;
   { const int x = g * 16 + 13; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
-    f13 = fx_mul(fx_lanes4_inv(in, g), R(tw[26]), R(tw[27])); }
+    f13 = fx_mul(fx_lanes4_inv(in, g), tw[104], tw[105]); }
   Cplx<R> f14;
   { const int x = g * 16 + 14; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
-    f14 = fx_mul(fx_lanes4_inv(in, g), R(tw[28]), R(tw[29])); }
+    f14 = fx_mul(fx_lanes4_inv(in, g), tw[112], tw[113]); }
   Cplx<R> f15;
   { const int x = g * 16 + 15; const Cplx<R> in = mx >= (x < 64 - x ? x : 64 - x) ? b[x * pitch] : zero;
-    f15 = fx_mul(fx_lanes4_inv(in, g), R(tw[30]), R(tw[31])); }
+    f15 = fx_mul(fx_lanes4_inv(in, g), tw[120], tw[121]); }
   fx_r4p(f0, f4, f8, f12);
   fx_r4p(f1, f5, f9, f13); f5 = fx_mul(f5, R(0.92387953251128674), R(0.38268343236508978)); f9 = fx_mul(f9, R(0.70710678118654757), R(0.70710678118654746)); f13 = fx_mul(f13, R(0.38268343236508984), R(0.92387953251128674));
   fx_r4p(f2, f6, f10, f14); f6 = fx_mul(f6, R(0.70710678118654757), R(0.70710678118654746)); f10 = fx_rot(f10); f14 = fx_mul(f14, R(-0.70710678118654746), R(0.70710678118654757));
@@ -7762,152 +7936,190 @@ __device__ __forceinline__ void coop_x_line_64(Cplx<R>* b, i64 pitch, int mx, in
   f5 = fx_mul(f5, R(0.92387953251128674), R(-0.38268343236508978)); f9 = fx_mul(f9, R(0.70710678118654757), R(-0.70710678118654746)); f13 = fx_mul(f13, R(0.38268343236508984), R(-0.92387953251128674)); fx_r4m(f1, f5, f9, f13);
   fx_r4m(f0, f4, f8, f12);
   { const int x = g * 16 + 0;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f0, R(tw[0]), -R(tw[1])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f0, tw[0], -tw[1]), g);
     if (mx >= (x < 64 - x ? x : 64 - x)) b[x * pitch] = v; }
   { const int x = g * 16 + 1;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f1, R(tw[2]), -R(tw[3])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f1, tw[8], -tw[9]), g);
     if (mx >= (x < 64 - x ? x : 64 - x)) b[x * pitch] = v; }
   { const int x = g * 16 + 2;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f2, R(tw[4]), -R(tw[5])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f2, tw[16], -tw[17]), g);
     if (mx >= (x < 64 - x ? x : 64 - x)) b[x * pitch] = v; }
   { const int x = g * 16 + 3;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f3, R(tw[6]), -R(tw[7])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f3, tw[24], -tw[25]), g);
     if (mx >= (x < 64 - x ? x : 64 - x)) b[x * pitch] = v; }
   { const int x = g * 16 + 4;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f4, R(tw[8]), -R(tw[9])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f4, tw[32], -tw[33]), g);
     if (mx >= (x < 64 - x ? x : 64 - x)) b[x * pitch] = v; }
   { const int x = g * 16 + 5;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f5, R(tw[10]), -R(tw[11])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f5, tw[40], -tw[41]), g);
     if (mx >= (x < 64 - x ? x : 64 - x)) b[x * pitch] = v; }
   { const int x = g * 16 + 6;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f6, R(tw[12]), -R(tw[13])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f6, tw[48], -tw[49]), g);
     if (mx >= (x < 64 - x ? x : 64 - x)) b[x * pitch] = v; }
   { const int x = g * 16 + 7;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f7, R(tw[14]), -R(tw[15])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f7, tw[56], -tw[57]), g);
     if (mx >= (x < 64 - x ? x : 64 - x)) b[x * pitch] = v; }
   { const int x = g * 16 + 8;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f8, R(tw[16]), -R(tw[17])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f8, tw[64], -tw[65]), g);
     if (mx >= (x < 64 - x ? x : 64 - x)) b[x * pitch] = v; }
   { const int x = g * 16 + 9;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f9, R(tw[18]), -R(tw[19])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f9, tw[72], -tw[73]), g);
     if (mx >= (x < 64 - x ? x : 64 - x)) b[x * pitch] = v; }
   { const int x = g * 16 + 10;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f10, R(tw[20]), -R(tw[21])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f10, tw[80], -tw[81]), g);
     if (mx >= (x < 64 - x ? x : 64 - x)) b[x * pitch] = v; }
   { const int x = g * 16 + 11;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f11, R(tw[22]), -R(tw[23])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f11, tw[88], -tw[89]), g);
     if (mx >= (x < 64 - x ? x : 64 - x)) b[x * pitch] = v; }
   { const int x = g * 16 + 12;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f12, R(tw[24]), -R(tw[25])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f12, tw[96], -tw[97]), g);
     if (mx >= (x < 64 - x ? x : 64 - x)) b[x * pitch] = v; }
   { const int x = g * 16 + 13;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f13, R(tw[26]), -R(tw[27])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f13, tw[104], -tw[105]), g);
     if (mx >= (x < 64 - x ? x : 64 - x)) b[x * pitch] = v; }
   { const int x = g * 16 + 14;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f14, R(tw[28]), -R(tw[29])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f14, tw[112], -tw[113]), g);
     if (mx >= (x < 64 - x ? x : 64 - x)) b[x * pitch] = v; }
   { const int x = g * 16 + 15;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f15, R(tw[30]), -R(tw[31])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f15, tw[120], -tw[121]), g);
     if (mx >= (x < 64 - x ? x : 64 - x)) b[x * pitch] = v; }
 }
 
-__device__ __constant__ double coop_tw_72[144] = {
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
+__device__ const double coop_twd_72[144] = {
     1, 0, 1, 0,
     1, 0, 1, 0,
     1, 0, 0.98480775301220802, 0.17364817766693033,
-    0.93969262078590843, 0.34202014332566871, 0.86602540378443871, 0.49999999999999994,
-    0.76604444311897801, 0.64278760968653925, 0.64278760968653936, 0.76604444311897801,
-    0.50000000000000011, 0.8660254037844386, 0.34202014332566882, 0.93969262078590832,
-    0.17364817766693041, 0.98480775301220802, 6.123233995736766e-17, 1,
-    -0.1736481776669303, 0.98480775301220802, -0.34202014332566849, 0.93969262078590843,
-    -0.49999999999999978, 0.86602540378443871, -0.64278760968653936, 0.76604444311897801,
-    -0.7660444431189779, 0.64278760968653947, -0.86602540378443849, 0.50000000000000033,
-    -0.93969262078590832, 0.34202014332566888, -0.98480775301220802, 0.17364817766693028,
-    1, 0, 0.99619469809174555, 0.087155742747658166,
-    0.98480775301220802, 0.17364817766693033, 0.96592582628906831, 0.25881904510252074,
-    0.93969262078590843, 0.34202014332566871, 0.90630778703664994, 0.42261826174069944,
-    0.86602540378443871, 0.49999999999999994, 0.8191520442889918, 0.57357643635104605,
-    0.76604444311897801, 0.64278760968653925, 0.70710678118654757, 0.70710678118654746,
-    0.64278760968653936, 0.76604444311897801, 0.57357643635104616, 0.81915204428899169,
-    0.50000000000000011, 0.8660254037844386, 0.42261826174069944, 0.90630778703664994,
-    0.34202014332566882, 0.93969262078590832, 0.25881904510252096, 0.9659258262890682,
-    0.17364817766693041, 0.98480775301220802, 0.087155742747658138, 0.99619469809174555,
-    1, 0, 0.96592582628906831, 0.25881904510252074,
-    0.86602540378443871, 0.49999999999999994, 0.70710678118654757, 0.70710678118654746,
-    0.50000000000000011, 0.8660254037844386, 0.25881904510252096, 0.9659258262890682,
-    6.123233995736766e-17, 1, -0.25881904510252085, 0.96592582628906831,
-    -0.49999999999999978, 0.86602540378443871, -0.70710678118654746, 0.70710678118654757,
-    -0.86602540378443849, 0.50000000000000033, -0.9659258262890682, 0.25881904510252102,
-    -1, 1.2246467991473532e-16, -0.96592582628906831, -0.25881904510252079,
-    -0.8660254037844386, -0.50000000000000011, -0.70710678118654824, -0.7071067811865468,
-    -0.50000000000000044, -0.86602540378443837, -0.25881904510252063, -0.96592582628906831,
+    0.99619469809174555, 0.087155742747658166, 0.96592582628906831, 0.25881904510252074,
+    1, 0, 0.93969262078590843, 0.34202014332566871,
+    0.98480775301220802, 0.17364817766693033, 0.86602540378443871, 0.49999999999999994,
+    1, 0, 0.86602540378443871, 0.49999999999999994,
+    0.96592582628906831, 0.25881904510252074, 0.70710678118654757, 0.70710678118654746,
+    1, 0, 0.76604444311897801, 0.64278760968653925,
+    0.93969262078590843, 0.34202014332566871, 0.50000000000000011, 0.8660254037844386,
+    1, 0, 0.64278760968653936, 0.76604444311897801,
+    0.90630778703664994, 0.42261826174069944, 0.25881904510252096, 0.9659258262890682,
+    1, 0, 0.50000000000000011, 0.8660254037844386,
+    0.86602540378443871, 0.49999999999999994, 6.123233995736766e-17, 1,
+    1, 0, 0.34202014332566882, 0.93969262078590832,
+    0.8191520442889918, 0.57357643635104605, -0.25881904510252085, 0.96592582628906831,
+    1, 0, 0.17364817766693041, 0.98480775301220802,
+    0.76604444311897801, 0.64278760968653925, -0.49999999999999978, 0.86602540378443871,
+    1, 0, 6.123233995736766e-17, 1,
+    0.70710678118654757, 0.70710678118654746, -0.70710678118654746, 0.70710678118654757,
+    1, 0, -0.1736481776669303, 0.98480775301220802,
+    0.64278760968653936, 0.76604444311897801, -0.86602540378443849, 0.50000000000000033,
+    1, 0, -0.34202014332566849, 0.93969262078590843,
+    0.57357643635104616, 0.81915204428899169, -0.9659258262890682, 0.25881904510252102,
+    1, 0, -0.49999999999999978, 0.86602540378443871,
+    0.50000000000000011, 0.8660254037844386, -1, 1.2246467991473532e-16,
+    1, 0, -0.64278760968653936, 0.76604444311897801,
+    0.42261826174069944, 0.90630778703664994, -0.96592582628906831, -0.25881904510252079,
+    1, 0, -0.7660444431189779, 0.64278760968653947,
+    0.34202014332566882, 0.93969262078590832, -0.8660254037844386, -0.50000000000000011,
+    1, 0, -0.86602540378443849, 0.50000000000000033,
+    0.25881904510252096, 0.9659258262890682, -0.70710678118654824, -0.7071067811865468,
+    1, 0, -0.93969262078590832, 0.34202014332566888,
+    0.17364817766693041, 0.98480775301220802, -0.50000000000000044, -0.86602540378443837,
+    1, 0, -0.98480775301220802, 0.17364817766693028,
+    0.087155742747658138, 0.99619469809174555, -0.25881904510252063, -0.96592582628906831,
+};
+__device__ const float coop_twf_72[144] = {
+    1.000000000e+00f, 0.000000000e+00f, 1.000000000e+00f, 0.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 1.000000000e+00f, 0.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 9.848077530e-01f, 1.736481777e-01f,
+    9.961946981e-01f, 8.715574275e-02f, 9.659258263e-01f, 2.588190451e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 9.396926208e-01f, 3.420201433e-01f,
+    9.848077530e-01f, 1.736481777e-01f, 8.660254038e-01f, 5.000000000e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 8.660254038e-01f, 5.000000000e-01f,
+    9.659258263e-01f, 2.588190451e-01f, 7.071067812e-01f, 7.071067812e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 7.660444431e-01f, 6.427876097e-01f,
+    9.396926208e-01f, 3.420201433e-01f, 5.000000000e-01f, 8.660254038e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 6.427876097e-01f, 7.660444431e-01f,
+    9.063077870e-01f, 4.226182617e-01f, 2.588190451e-01f, 9.659258263e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 5.000000000e-01f, 8.660254038e-01f,
+    8.660254038e-01f, 5.000000000e-01f, 6.123233996e-17f, 1.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 3.420201433e-01f, 9.396926208e-01f,
+    8.191520443e-01f, 5.735764364e-01f, -2.588190451e-01f, 9.659258263e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 1.736481777e-01f, 9.848077530e-01f,
+    7.660444431e-01f, 6.427876097e-01f, -5.000000000e-01f, 8.660254038e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 6.123233996e-17f, 1.000000000e+00f,
+    7.071067812e-01f, 7.071067812e-01f, -7.071067812e-01f, 7.071067812e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -1.736481777e-01f, 9.848077530e-01f,
+    6.427876097e-01f, 7.660444431e-01f, -8.660254038e-01f, 5.000000000e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -3.420201433e-01f, 9.396926208e-01f,
+    5.735764364e-01f, 8.191520443e-01f, -9.659258263e-01f, 2.588190451e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -5.000000000e-01f, 8.660254038e-01f,
+    5.000000000e-01f, 8.660254038e-01f, -1.000000000e+00f, 1.224646799e-16f,
+    1.000000000e+00f, 0.000000000e+00f, -6.427876097e-01f, 7.660444431e-01f,
+    4.226182617e-01f, 9.063077870e-01f, -9.659258263e-01f, -2.588190451e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -7.660444431e-01f, 6.427876097e-01f,
+    3.420201433e-01f, 9.396926208e-01f, -8.660254038e-01f, -5.000000000e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -8.660254038e-01f, 5.000000000e-01f,
+    2.588190451e-01f, 9.659258263e-01f, -7.071067812e-01f, -7.071067812e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.396926208e-01f, 3.420201433e-01f,
+    1.736481777e-01f, 9.848077530e-01f, -5.000000000e-01f, -8.660254038e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.848077530e-01f, 1.736481777e-01f,
+    8.715574275e-02f, 9.961946981e-01f, -2.588190451e-01f, -9.659258263e-01f,
 };
 template <class R, class Op>
 __device__ __forceinline__ void coop_x_line_72(Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {
   const Cplx<R> zero{0, 0};
-  const double* tw = coop_tw_72 + 36 * g;
+  const R* tw = fx_pick<R>(coop_twf_72, coop_twd_72) + 2 * g;
   const int r = g / 2 + 2 * (g % 2);
   Cplx<R> f0;
   { const int x = g * 18 + 0; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
-    f0 = fx_mul(fx_lanes4_inv(in, g), R(tw[0]), R(tw[1])); }
+    f0 = fx_mul(fx_lanes4_inv(in, g), tw[0], tw[1]); }
   Cplx<R> f1;
   { const int x = g * 18 + 1; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
-    f1 = fx_mul(fx_lanes4_inv(in, g), R(tw[2]), R(tw[3])); }
+    f1 = fx_mul(fx_lanes4_inv(in, g), tw[8], tw[9]); }
   Cplx<R> f2;
   { const int x = g * 18 + 2; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
-    f2 = fx_mul(fx_lanes4_inv(in, g), R(tw[4]), R(tw[5])); }
+    f2 = fx_mul(fx_lanes4_inv(in, g), tw[16], tw[17]); }
   Cplx<R> f3;
   { const int x = g * 18 + 3; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
-    f3 = fx_mul(fx_lanes4_inv(in, g), R(tw[6]), R(tw[7])); }
+    f3 = fx_mul(fx_lanes4_inv(in, g), tw[24], tw[25]); }
   Cplx<R> f4;
   { const int x = g * 18 + 4; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
-    f4 = fx_mul(fx_lanes4_inv(in, g), R(tw[8]), R(tw[9])); }
+    f4 = fx_mul(fx_lanes4_inv(in, g), tw[32], tw[33]); }
   Cplx<R> f5;
   { const int x = g * 18 + 5; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
-    f5 = fx_mul(fx_lanes4_inv(in, g), R(tw[10]), R(tw[11])); }
+    f5 = fx_mul(fx_lanes4_inv(in, g), tw[40], tw[41]); }
   Cplx<R> f6;
   { const int x = g * 18 + 6; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
-    f6 = fx_mul(fx_lanes4_inv(in, g), R(tw[12]), R(tw[13])); }
+    f6 = fx_mul(fx_lanes4_inv(in, g), tw[48], tw[49]); }
   Cplx<R> f7;
   { const int x = g * 18 + 7; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
-    f7 = fx_mul(fx_lanes4_inv(in, g), R(tw[14]), R(tw[15])); }
+    f7 = fx_mul(fx_lanes4_inv(in, g), tw[56], tw[57]); }
   Cplx<R> f8;
   { const int x = g * 18 + 8; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
-    f8 = fx_mul(fx_lanes4_inv(in, g), R(tw[16]), R(tw[17])); }
+    f8 = fx_mul(fx_lanes4_inv(in, g), tw[64], tw[65]); }
   Cplx<R> f9;
   { const int x = g * 18 + 9; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
-    f9 = fx_mul(fx_lanes4_inv(in, g), R(tw[18]), R(tw[19])); }
+    f9 = fx_mul(fx_lanes4_inv(in, g), tw[72], tw[73]); }
   Cplx<R> f10;
   { const int x = g * 18 + 10; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
-    f10 = fx_mul(fx_lanes4_inv(in, g), R(tw[20]), R(tw[21])); }
+    f10 = fx_mul(fx_lanes4_inv(in, g), tw[80], tw[81]); }
   Cplx<R> f11;
   { const int x = g * 18 + 11; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
-    f11 = fx_mul(fx_lanes4_inv(in, g), R(tw[22]), R(tw[23])); }
+    f11 = fx_mul(fx_lanes4_inv(in, g), tw[88], tw[89]); }
   Cplx<R> f12;
   { const int x = g * 18 + 12; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
-    f12 = fx_mul(fx_lanes4_inv(in, g), R(tw[24]), R(tw[25])); }
+    f12 = fx_mul(fx_lanes4_inv(in, g), tw[96], tw[97]); }
   Cplx<R> f13;
   { const int x = g * 18 + 13; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
-    f13 = fx_mul(fx_lanes4_inv(in, g), R(tw[26]), R(tw[27])); }
+    f13 = fx_mul(fx_lanes4_inv(in, g), tw[104], tw[105]); }
   Cplx<R> f14;
   { const int x = g * 18 + 14; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
-    f14 = fx_mul(fx_lanes4_inv(in, g), R(tw[28]), R(tw[29])); }
+    f14 = fx_mul(fx_lanes4_inv(in, g), tw[112], tw[113]); }
   Cplx<R> f15;
   { const int x = g * 18 + 15; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
-    f15 = fx_mul(fx_lanes4_inv(in, g), R(tw[30]), R(tw[31])); }
+    f15 = fx_mul(fx_lanes4_inv(in, g), tw[120], tw[121]); }
   Cplx<R> f16;
   { const int x = g * 18 + 16; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
-    f16 = fx_mul(fx_lanes4_inv(in, g), R(tw[32]), R(tw[33])); }
+    f16 = fx_mul(fx_lanes4_inv(in, g), tw[128], tw[129]); }
   Cplx<R> f17;
   { const int x = g * 18 + 17; const Cplx<R> in = mx >= (x < 72 - x ? x : 72 - x) ? b[x * pitch] : zero;
-    f17 = fx_mul(fx_lanes4_inv(in, g), R(tw[34]), R(tw[35])); }
+    f17 = fx_mul(fx_lanes4_inv(in, g), tw[136], tw[137]); }
   fx_r2(f0, f9);
   fx_r2(f1, f10); f10 = fx_mul(f10, R(0.93969262078590843), R(0.34202014332566871));
   fx_r2(f2, f11); f11 = fx_mul(f11, R(0.76604444311897801), R(0.64278760968653925));
@@ -7969,168 +8181,210 @@ __device__ __forceinline__ void coop_x_line_72(Cplx<R>* b, i64 pitch, int mx, in
   f10 = fx_mul(f10, R(0.93969262078590843), R(-0.34202014332566871)); fx_r2(f1, f10);
   fx_r2(f0, f9);
   { const int x = g * 18 + 0;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f0, R(tw[0]), -R(tw[1])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f0, tw[0], -tw[1]), g);
     if (mx >= (x < 72 - x ? x : 72 - x)) b[x * pitch] = v; }
   { const int x = g * 18 + 1;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f1, R(tw[2]), -R(tw[3])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f1, tw[8], -tw[9]), g);
     if (mx >= (x < 72 - x ? x : 72 - x)) b[x * pitch] = v; }
   { const int x = g * 18 + 2;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f2, R(tw[4]), -R(tw[5])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f2, tw[16], -tw[17]), g);
     if (mx >= (x < 72 - x ? x : 72 - x)) b[x * pitch] = v; }
   { const int x = g * 18 + 3;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f3, R(tw[6]), -R(tw[7])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f3, tw[24], -tw[25]), g);
     if (mx >= (x < 72 - x ? x : 72 - x)) b[x * pitch] = v; }
   { const int x = g * 18 + 4;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f4, R(tw[8]), -R(tw[9])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f4, tw[32], -tw[33]), g);
     if (mx >= (x < 72 - x ? x : 72 - x)) b[x * pitch] = v; }
   { const int x = g * 18 + 5;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f5, R(tw[10]), -R(tw[11])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f5, tw[40], -tw[41]), g);
     if (mx >= (x < 72 - x ? x : 72 - x)) b[x * pitch] = v; }
   { const int x = g * 18 + 6;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f6, R(tw[12]), -R(tw[13])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f6, tw[48], -tw[49]), g);
     if (mx >= (x < 72 - x ? x : 72 - x)) b[x * pitch] = v; }
   { const int x = g * 18 + 7;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f7, R(tw[14]), -R(tw[15])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f7, tw[56], -tw[57]), g);
     if (mx >= (x < 72 - x ? x : 72 - x)) b[x * pitch] = v; }
   { const int x = g * 18 + 8;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f8, R(tw[16]), -R(tw[17])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f8, tw[64], -tw[65]), g);
     if (mx >= (x < 72 - x ? x : 72 - x)) b[x * pitch] = v; }
   { const int x = g * 18 + 9;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f9, R(tw[18]), -R(tw[19])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f9, tw[72], -tw[73]), g);
     if (mx >= (x < 72 - x ? x : 72 - x)) b[x * pitch] = v; }
   { const int x = g * 18 + 10;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f10, R(tw[20]), -R(tw[21])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f10, tw[80], -tw[81]), g);
     if (mx >= (x < 72 - x ? x : 72 - x)) b[x * pitch] = v; }
   { const int x = g * 18 + 11;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f11, R(tw[22]), -R(tw[23])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f11, tw[88], -tw[89]), g);
     if (mx >= (x < 72 - x ? x : 72 - x)) b[x * pitch] = v; }
   { const int x = g * 18 + 12;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f12, R(tw[24]), -R(tw[25])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f12, tw[96], -tw[97]), g);
     if (mx >= (x < 72 - x ? x : 72 - x)) b[x * pitch] = v; }
   { const int x = g * 18 + 13;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f13, R(tw[26]), -R(tw[27])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f13, tw[104], -tw[105]), g);
     if (mx >= (x < 72 - x ? x : 72 - x)) b[x * pitch] = v; }
   { const int x = g * 18 + 14;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f14, R(tw[28]), -R(tw[29])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f14, tw[112], -tw[113]), g);
     if (mx >= (x < 72 - x ? x : 72 - x)) b[x * pitch] = v; }
   { const int x = g * 18 + 15;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f15, R(tw[30]), -R(tw[31])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f15, tw[120], -tw[121]), g);
     if (mx >= (x < 72 - x ? x : 72 - x)) b[x * pitch] = v; }
   { const int x = g * 18 + 16;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f16, R(tw[32]), -R(tw[33])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f16, tw[128], -tw[129]), g);
     if (mx >= (x < 72 - x ? x : 72 - x)) b[x * pitch] = v; }
   { const int x = g * 18 + 17;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f17, R(tw[34]), -R(tw[35])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f17, tw[136], -tw[137]), g);
     if (mx >= (x < 72 - x ? x : 72 - x)) b[x * pitch] = v; }
 }
 
-__device__ __constant__ double coop_tw_80[160] = {
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
+__device__ const double coop_twd_80[160] = {
     1, 0, 1, 0,
     1, 0, 1, 0,
     1, 0, 0.98768834059513777, 0.15643446504023087,
-    0.95105651629515353, 0.3090169943749474, 0.8910065241883679, 0.45399049973954675,
-    0.80901699437494745, 0.58778525229247314, 0.70710678118654757, 0.70710678118654746,
-    0.58778525229247314, 0.80901699437494745, 0.4539904997395468, 0.89100652418836779,
-    0.30901699437494745, 0.95105651629515353, 0.15643446504023092, 0.98768834059513777,
-    6.123233995736766e-17, 1, -0.15643446504023059, 0.98768834059513777,
-    -0.30901699437494734, 0.95105651629515364, -0.45399049973954669, 0.8910065241883679,
-    -0.58778525229247303, 0.80901699437494745, -0.70710678118654746, 0.70710678118654757,
-    -0.80901699437494734, 0.58778525229247325, -0.89100652418836779, 0.45399049973954686,
-    -0.95105651629515353, 0.30901699437494751, -0.98768834059513766, 0.15643446504023098,
-    1, 0, 0.99691733373312796, 0.078459095727844944,
-    0.98768834059513777, 0.15643446504023087, 0.97236992039767656, 0.23344536385590539,
-    0.95105651629515353, 0.3090169943749474, 0.92387953251128674, 0.38268343236508978,
-    0.8910065241883679, 0.45399049973954675, 0.85264016435409218, 0.5224985647159488,
-    0.80901699437494745, 0.58778525229247314, 0.76040596560003093, 0.64944804833018366,
-    0.70710678118654757, 0.70710678118654746, 0.64944804833018377, 0.76040596560003082,
-    0.58778525229247314, 0.80901699437494745, 0.52249856471594891, 0.85264016435409218,
-    0.4539904997395468, 0.89100652418836779, 0.38268343236508984, 0.92387953251128674,
-    0.30901699437494745, 0.95105651629515353, 0.23344536385590547, 0.97236992039767656,
-    0.15643446504023092, 0.98768834059513777, 0.078459095727844999, 0.99691733373312796,
-    1, 0, 0.97236992039767656, 0.23344536385590539,
-    0.8910065241883679, 0.45399049973954675, 0.76040596560003093, 0.64944804833018366,
-    0.58778525229247314, 0.80901699437494745, 0.38268343236508984, 0.92387953251128674,
-    0.15643446504023092, 0.98768834059513777, -0.078459095727844874, 0.99691733373312796,
-    -0.30901699437494734, 0.95105651629515364, -0.5224985647159488, 0.85264016435409229,
-    -0.70710678118654746, 0.70710678118654757, -0.85264016435409196, 0.52249856471594935,
-    -0.95105651629515353, 0.30901699437494751, -0.99691733373312796, 0.078459095727844624,
-    -0.98768834059513777, -0.15643446504023073, -0.92387953251128696, -0.38268343236508923,
-    -0.80901699437494756, -0.58778525229247303, -0.64944804833018344, -0.76040596560003115,
-    -0.45399049973954692, -0.89100652418836779, -0.233445363855906, -0.97236992039767645,
+    0.99691733373312796, 0.078459095727844944, 0.97236992039767656, 0.23344536385590539,
+    1, 0, 0.95105651629515353, 0.3090169943749474,
+    0.98768834059513777, 0.15643446504023087, 0.8910065241883679, 0.45399049973954675,
+    1, 0, 0.8910065241883679, 0.45399049973954675,
+    0.97236992039767656, 0.23344536385590539, 0.76040596560003093, 0.64944804833018366,
+    1, 0, 0.80901699437494745, 0.58778525229247314,
+    0.95105651629515353, 0.3090169943749474, 0.58778525229247314, 0.80901699437494745,
+    1, 0, 0.70710678118654757, 0.70710678118654746,
+    0.92387953251128674, 0.38268343236508978, 0.38268343236508984, 0.92387953251128674,
+    1, 0, 0.58778525229247314, 0.80901699437494745,
+    0.8910065241883679, 0.45399049973954675, 0.15643446504023092, 0.98768834059513777,
+    1, 0, 0.4539904997395468, 0.89100652418836779,
+    0.85264016435409218, 0.5224985647159488, -0.078459095727844874, 0.99691733373312796,
+    1, 0, 0.30901699437494745, 0.95105651629515353,
+    0.80901699437494745, 0.58778525229247314, -0.30901699437494734, 0.95105651629515364,
+    1, 0, 0.15643446504023092, 0.98768834059513777,
+    0.76040596560003093, 0.64944804833018366, -0.5224985647159488, 0.85264016435409229,
+    1, 0, 6.123233995736766e-17, 1,
+    0.70710678118654757, 0.70710678118654746, -0.70710678118654746, 0.70710678118654757,
+    1, 0, -0.15643446504023059, 0.98768834059513777,
+    0.64944804833018377, 0.76040596560003082, -0.85264016435409196, 0.52249856471594935,
+    1, 0, -0.30901699437494734, 0.95105651629515364,
+    0.58778525229247314, 0.80901699437494745, -0.95105651629515353, 0.30901699437494751,
+    1, 0, -0.45399049973954669, 0.8910065241883679,
+    0.52249856471594891, 0.85264016435409218, -0.99691733373312796, 0.078459095727844624,
+    1, 0, -0.58778525229247303, 0.80901699437494745,
+    0.4539904997395468, 0.89100652418836779, -0.98768834059513777, -0.15643446504023073,
+    1, 0, -0.70710678118654746, 0.70710678118654757,
+    0.38268343236508984, 0.92387953251128674, -0.92387953251128696, -0.38268343236508923,
+    1, 0, -0.80901699437494734, 0.58778525229247325,
+    0.30901699437494745, 0.95105651629515353, -0.80901699437494756, -0.58778525229247303,
+    1, 0, -0.89100652418836779, 0.45399049973954686,
+    0.23344536385590547, 0.97236992039767656, -0.64944804833018344, -0.76040596560003115,
+    1, 0, -0.95105651629515353, 0.30901699437494751,
+    0.15643446504023092, 0.98768834059513777, -0.45399049973954692, -0.89100652418836779,
+    1, 0, -0.98768834059513766, 0.15643446504023098,
+    0.078459095727844999, 0.99691733373312796, -0.233445363855906, -0.97236992039767645,
+};
+__device__ const float coop_twf_80[160] = {
+    1.000000000e+00f, 0.000000000e+00f, 1.000000000e+00f, 0.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 1.000000000e+00f, 0.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 9.876883406e-01f, 1.564344650e-01f,
+    9.969173337e-01f, 7.845909573e-02f, 9.723699204e-01f, 2.334453639e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 9.510565163e-01f, 3.090169944e-01f,
+    9.876883406e-01f, 1.564344650e-01f, 8.910065242e-01f, 4.539904997e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 8.910065242e-01f, 4.539904997e-01f,
+    9.723699204e-01f, 2.334453639e-01f, 7.604059656e-01f, 6.494480483e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 8.090169944e-01f, 5.877852523e-01f,
+    9.510565163e-01f, 3.090169944e-01f, 5.877852523e-01f, 8.090169944e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 7.071067812e-01f, 7.071067812e-01f,
+    9.238795325e-01f, 3.826834324e-01f, 3.826834324e-01f, 9.238795325e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 5.877852523e-01f, 8.090169944e-01f,
+    8.910065242e-01f, 4.539904997e-01f, 1.564344650e-01f, 9.876883406e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 4.539904997e-01f, 8.910065242e-01f,
+    8.526401644e-01f, 5.224985647e-01f, -7.845909573e-02f, 9.969173337e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 3.090169944e-01f, 9.510565163e-01f,
+    8.090169944e-01f, 5.877852523e-01f, -3.090169944e-01f, 9.510565163e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 1.564344650e-01f, 9.876883406e-01f,
+    7.604059656e-01f, 6.494480483e-01f, -5.224985647e-01f, 8.526401644e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 6.123233996e-17f, 1.000000000e+00f,
+    7.071067812e-01f, 7.071067812e-01f, -7.071067812e-01f, 7.071067812e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -1.564344650e-01f, 9.876883406e-01f,
+    6.494480483e-01f, 7.604059656e-01f, -8.526401644e-01f, 5.224985647e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -3.090169944e-01f, 9.510565163e-01f,
+    5.877852523e-01f, 8.090169944e-01f, -9.510565163e-01f, 3.090169944e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -4.539904997e-01f, 8.910065242e-01f,
+    5.224985647e-01f, 8.526401644e-01f, -9.969173337e-01f, 7.845909573e-02f,
+    1.000000000e+00f, 0.000000000e+00f, -5.877852523e-01f, 8.090169944e-01f,
+    4.539904997e-01f, 8.910065242e-01f, -9.876883406e-01f, -1.564344650e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -7.071067812e-01f, 7.071067812e-01f,
+    3.826834324e-01f, 9.238795325e-01f, -9.238795325e-01f, -3.826834324e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -8.090169944e-01f, 5.877852523e-01f,
+    3.090169944e-01f, 9.510565163e-01f, -8.090169944e-01f, -5.877852523e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -8.910065242e-01f, 4.539904997e-01f,
+    2.334453639e-01f, 9.723699204e-01f, -6.494480483e-01f, -7.604059656e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.510565163e-01f, 3.090169944e-01f,
+    1.564344650e-01f, 9.876883406e-01f, -4.539904997e-01f, -8.910065242e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.876883406e-01f, 1.564344650e-01f,
+    7.845909573e-02f, 9.969173337e-01f, -2.334453639e-01f, -9.723699204e-01f,
 };
 template <class R, class Op>
 __device__ __forceinline__ void coop_x_line_80(Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {
   const Cplx<R> zero{0, 0};
-  const double* tw = coop_tw_80 + 40 * g;
+  const R* tw = fx_pick<R>(coop_twf_80, coop_twd_80) + 2 * g;
   const int r = g / 2 + 2 * (g % 2);
   Cplx<R> f0;
   { const int x = g * 20 + 0; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
-    f0 = fx_mul(fx_lanes4_inv(in, g), R(tw[0]), R(tw[1])); }
+    f0 = fx_mul(fx_lanes4_inv(in, g), tw[0], tw[1]); }
   Cplx<R> f1;
   { const int x = g * 20 + 1; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
-    f1 = fx_mul(fx_lanes4_inv(in, g), R(tw[2]), R(tw[3])); }
+    f1 = fx_mul(fx_lanes4_inv(in, g), tw[8], tw[9]); }
   Cplx<R> f2;
   { const int x = g * 20 + 2; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
-    f2 = fx_mul(fx_lanes4_inv(in, g), R(tw[4]), R(tw[5])); }
+    f2 = fx_mul(fx_lanes4_inv(in, g), tw[16], tw[17]); }
   Cplx<R> f3;
   { const int x = g * 20 + 3; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
-    f3 = fx_mul(fx_lanes4_inv(in, g), R(tw[6]), R(tw[7])); }
+    f3 = fx_mul(fx_lanes4_inv(in, g), tw[24], tw[25]); }
   Cplx<R> f4;
   { const int x = g * 20 + 4; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
-    f4 = fx_mul(fx_lanes4_inv(in, g), R(tw[8]), R(tw[9])); }
+    f4 = fx_mul(fx_lanes4_inv(in, g), tw[32], tw[33]); }
   Cplx<R> f5;
   { const int x = g * 20 + 5; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
-    f5 = fx_mul(fx_lanes4_inv(in, g), R(tw[10]), R(tw[11])); }
+    f5 = fx_mul(fx_lanes4_inv(in, g), tw[40], tw[41]); }
   Cplx<R> f6;
   { const int x = g * 20 + 6; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
-    f6 = fx_mul(fx_lanes4_inv(in, g), R(tw[12]), R(tw[13])); }
+    f6 = fx_mul(fx_lanes4_inv(in, g), tw[48], tw[49]); }
   Cplx<R> f7;
   { const int x = g * 20 + 7; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
-    f7 = fx_mul(fx_lanes4_inv(in, g), R(tw[14]), R(tw[15])); }
+    f7 = fx_mul(fx_lanes4_inv(in, g), tw[56], tw[57]); }
   Cplx<R> f8;
   { const int x = g * 20 + 8; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
-    f8 = fx_mul(fx_lanes4_inv(in, g), R(tw[16]), R(tw[17])); }
+    f8 = fx_mul(fx_lanes4_inv(in, g), tw[64], tw[65]); }
   Cplx<R> f9;
   { const int x = g * 20 + 9; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
-    f9 = fx_mul(fx_lanes4_inv(in, g), R(tw[18]), R(tw[19])); }
+    f9 = fx_mul(fx_lanes4_inv(in, g), tw[72], tw[73]); }
   Cplx<R> f10;
   { const int x = g * 20 + 10; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
-    f10 = fx_mul(fx_lanes4_inv(in, g), R(tw[20]), R(tw[21])); }
+    f10 = fx_mul(fx_lanes4_inv(in, g), tw[80], tw[81]); }
   Cplx<R> f11;
   { const int x = g * 20 + 11; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
-    f11 = fx_mul(fx_lanes4_inv(in, g), R(tw[22]), R(tw[23])); }
+    f11 = fx_mul(fx_lanes4_inv(in, g), tw[88], tw[89]); }
   Cplx<R> f12;
   { const int x = g * 20 + 12; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
-    f12 = fx_mul(fx_lanes4_inv(in, g), R(tw[24]), R(tw[25])); }
+    f12 = fx_mul(fx_lanes4_inv(in, g), tw[96], tw[97]); }
   Cplx<R> f13;
   { const int x = g * 20 + 13; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
-    f13 = fx_mul(fx_lanes4_inv(in, g), R(tw[26]), R(tw[27])); }
+    f13 = fx_mul(fx_lanes4_inv(in, g), tw[104], tw[105]); }
   Cplx<R> f14;
   { const int x = g * 20 + 14; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
-    f14 = fx_mul(fx_lanes4_inv(in, g), R(tw[28]), R(tw[29])); }
+    f14 = fx_mul(fx_lanes4_inv(in, g), tw[112], tw[113]); }
   Cplx<R> f15;
   { const int x = g * 20 + 15; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
-    f15 = fx_mul(fx_lanes4_inv(in, g), R(tw[30]), R(tw[31])); }
+    f15 = fx_mul(fx_lanes4_inv(in, g), tw[120], tw[121]); }
   Cplx<R> f16;
   { const int x = g * 20 + 16; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
-    f16 = fx_mul(fx_lanes4_inv(in, g), R(tw[32]), R(tw[33])); }
+    f16 = fx_mul(fx_lanes4_inv(in, g), tw[128], tw[129]); }
   Cplx<R> f17;
   { const int x = g * 20 + 17; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
-    f17 = fx_mul(fx_lanes4_inv(in, g), R(tw[34]), R(tw[35])); }
+    f17 = fx_mul(fx_lanes4_inv(in, g), tw[136], tw[137]); }
   Cplx<R> f18;
   { const int x = g * 20 + 18; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
-    f18 = fx_mul(fx_lanes4_inv(in, g), R(tw[36]), R(tw[37])); }
+    f18 = fx_mul(fx_lanes4_inv(in, g), tw[144], tw[145]); }
   Cplx<R> f19;
   { const int x = g * 20 + 19; const Cplx<R> in = mx >= (x < 80 - x ? x : 80 - x) ? b[x * pitch] : zero;
-    f19 = fx_mul(fx_lanes4_inv(in, g), R(tw[38]), R(tw[39])); }
+    f19 = fx_mul(fx_lanes4_inv(in, g), tw[152], tw[153]); }
   fx_r4p(f0, f5, f10, f15);
   fx_r4p(f1, f6, f11, f16); f6 = fx_mul(f6, R(0.95105651629515353), R(0.3090169943749474)); f11 = fx_mul(f11, R(0.80901699437494745), R(0.58778525229247314)); f16 = fx_mul(f16, R(0.58778525229247314), R(0.80901699437494745));
   fx_r4p(f2, f7, f12, f17); f7 = fx_mul(f7, R(0.80901699437494745), R(0.58778525229247314)); f12 = fx_mul(f12, R(0.30901699437494745), R(0.95105651629515353)); f17 = fx_mul(f17, R(-0.30901699437494734), R(0.95105651629515364));
@@ -8170,254 +8424,301 @@ __device__ __forceinline__ void coop_x_line_80(Cplx<R>* b, i64 pitch, int mx, in
   f6 = fx_mul(f6, R(0.95105651629515353), R(-0.3090169943749474)); f11 = fx_mul(f11, R(0.80901699437494745), R(-0.58778525229247314)); f16 = fx_mul(f16, R(0.58778525229247314), R(-0.80901699437494745)); fx_r4m(f1, f6, f11, f16);
   fx_r4m(f0, f5, f10, f15);
   { const int x = g * 20 + 0;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f0, R(tw[0]), -R(tw[1])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f0, tw[0], -tw[1]), g);
     if (mx >= (x < 80 - x ? x : 80 - x)) b[x * pitch] = v; }
   { const int x = g * 20 + 1;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f1, R(tw[2]), -R(tw[3])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f1, tw[8], -tw[9]), g);
     if (mx >= (x < 80 - x ? x : 80 - x)) b[x * pitch] = v; }
   { const int x = g * 20 + 2;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f2, R(tw[4]), -R(tw[5])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f2, tw[16], -tw[17]), g);
     if (mx >= (x < 80 - x ? x : 80 - x)) b[x * pitch] = v; }
   { const int x = g * 20 + 3;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f3, R(tw[6]), -R(tw[7])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f3, tw[24], -tw[25]), g);
     if (mx >= (x < 80 - x ? x : 80 - x)) b[x * pitch] = v; }
   { const int x = g * 20 + 4;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f4, R(tw[8]), -R(tw[9])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f4, tw[32], -tw[33]), g);
     if (mx >= (x < 80 - x ? x : 80 - x)) b[x * pitch] = v; }
   { const int x = g * 20 + 5;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f5, R(tw[10]), -R(tw[11])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f5, tw[40], -tw[41]), g);
     if (mx >= (x < 80 - x ? x : 80 - x)) b[x * pitch] = v; }
   { const int x = g * 20 + 6;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f6, R(tw[12]), -R(tw[13])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f6, tw[48], -tw[49]), g);
     if (mx >= (x < 80 - x ? x : 80 - x)) b[x * pitch] = v; }
   { const int x = g * 20 + 7;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f7, R(tw[14]), -R(tw[15])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f7, tw[56], -tw[57]), g);
     if (mx >= (x < 80 - x ? x : 80 - x)) b[x * pitch] = v; }
   { const int x = g * 20 + 8;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f8, R(tw[16]), -R(tw[17])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f8, tw[64], -tw[65]), g);
     if (mx >= (x < 80 - x ? x : 80 - x)) b[x * pitch] = v; }
   { const int x = g * 20 + 9;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f9, R(tw[18]), -R(tw[19])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f9, tw[72], -tw[73]), g);
     if (mx >= (x < 80 - x ? x : 80 - x)) b[x * pitch] = v; }
   { const int x = g * 20 + 10;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f10, R(tw[20]), -R(tw[21])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f10, tw[80], -tw[81]), g);
     if (mx >= (x < 80 - x ? x : 80 - x)) b[x * pitch] = v; }
   { const int x = g * 20 + 11;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f11, R(tw[22]), -R(tw[23])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f11, tw[88], -tw[89]), g);
     if (mx >= (x < 80 - x ? x : 80 - x)) b[x * pitch] = v; }
   { const int x = g * 20 + 12;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f12, R(tw[24]), -R(tw[25])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f12, tw[96], -tw[97]), g);
     if (mx >= (x < 80 - x ? x : 80 - x)) b[x * pitch] = v; }
   { const int x = g * 20 + 13;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f13, R(tw[26]), -R(tw[27])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f13, tw[104], -tw[105]), g);
     if (mx >= (x < 80 - x ? x : 80 - x)) b[x * pitch] = v; }
   { const int x = g * 20 + 14;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f14, R(tw[28]), -R(tw[29])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f14, tw[112], -tw[113]), g);
     if (mx >= (x < 80 - x ? x : 80 - x)) b[x * pitch] = v; }
   { const int x = g * 20 + 15;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f15, R(tw[30]), -R(tw[31])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f15, tw[120], -tw[121]), g);
     if (mx >= (x < 80 - x ? x : 80 - x)) b[x * pitch] = v; }
   { const int x = g * 20 + 16;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f16, R(tw[32]), -R(tw[33])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f16, tw[128], -tw[129]), g);
     if (mx >= (x < 80 - x ? x : 80 - x)) b[x * pitch] = v; }
   { const int x = g * 20 + 17;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f17, R(tw[34]), -R(tw[35])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f17, tw[136], -tw[137]), g);
     if (mx >= (x < 80 - x ? x : 80 - x)) b[x * pitch] = v; }
   { const int x = g * 20 + 18;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f18, R(tw[36]), -R(tw[37])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f18, tw[144], -tw[145]), g);
     if (mx >= (x < 80 - x ? x : 80 - x)) b[x * pitch] = v; }
   { const int x = g * 20 + 19;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f19, R(tw[38]), -R(tw[39])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f19, tw[152], -tw[153]), g);
     if (mx >= (x < 80 - x ? x : 80 - x)) b[x * pitch] = v; }
 }
 
-__device__ __constant__ double coop_tw_90[180] = {
+__device__ const double coop_twd_90[180] = {
     1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    0.9975640502598242, 0.069756473744125302, 0.99026806874157036, 0.13917310096006544,
-    0.97814760073380569, 0.20791169081775931, 0.96126169593831889, 0.27563735581699916,
-    0.93969262078590843, 0.34202014332566871, 0.91354545764260087, 0.40673664307580015,
-    0.88294759285892699, 0.46947156278589081, 0.84804809615642596, 0.5299192642332049,
-    0.80901699437494745, 0.58778525229247314, 0.76604444311897801, 0.64278760968653925,
-    0.71933980033865119, 0.69465837045899725, 0.66913060635885824, 0.74314482547739413,
-    0.61566147532565829, 0.78801075360672201, 0.55919290347074679, 0.82903757255504174,
-    0.50000000000000011, 0.8660254037844386, 0.43837114678907746, 0.89879404629916704,
-    0.37460659341591196, 0.92718385456678742, 0.30901699437494745, 0.95105651629515353,
-    0.2419218955996679, 0.97029572627599647, 0.17364817766693041, 0.98480775301220802,
-    0.10452846326765346, 0.99452189536827329, 0.03489949670250108, 0.99939082701909576,
-    -0.034899496702500733, 0.99939082701909576, -0.10452846326765333, 0.9945218953682734,
-    -0.1736481776669303, 0.98480775301220802, -0.24192189559966779, 0.97029572627599647,
-    -0.30901699437494734, 0.95105651629515364, -0.37460659341591207, 0.92718385456678742,
-    -0.43837114678907751, 0.89879404629916693, -0.49999999999999978, 0.86602540378443871,
-    -0.55919290347074668, 0.82903757255504174, -0.61566147532565829, 0.78801075360672201,
-    -0.66913060635885824, 0.74314482547739424, -0.71933980033865119, 0.69465837045899714,
-    -0.7660444431189779, 0.64278760968653947, -0.80901699437494734, 0.58778525229247325,
-    -0.84804809615642596, 0.5299192642332049, -0.88294759285892677, 0.46947156278589108,
-    -0.91354545764260076, 0.40673664307580043, -0.93969262078590832, 0.34202014332566888,
-    -0.96126169593831867, 0.27563735581699966, -0.97814760073380569, 0.20791169081775931,
-    -0.99026806874157025, 0.13917310096006574, -0.9975640502598242, 0.069756473744125524,
+    1, 0, 0.9975640502598242, 0.069756473744125302,
+    1, 0, 0.99026806874157036, 0.13917310096006544,
+    1, 0, 0.97814760073380569, 0.20791169081775931,
+    1, 0, 0.96126169593831889, 0.27563735581699916,
+    1, 0, 0.93969262078590843, 0.34202014332566871,
+    1, 0, 0.91354545764260087, 0.40673664307580015,
+    1, 0, 0.88294759285892699, 0.46947156278589081,
+    1, 0, 0.84804809615642596, 0.5299192642332049,
+    1, 0, 0.80901699437494745, 0.58778525229247314,
+    1, 0, 0.76604444311897801, 0.64278760968653925,
+    1, 0, 0.71933980033865119, 0.69465837045899725,
+    1, 0, 0.66913060635885824, 0.74314482547739413,
+    1, 0, 0.61566147532565829, 0.78801075360672201,
+    1, 0, 0.55919290347074679, 0.82903757255504174,
+    1, 0, 0.50000000000000011, 0.8660254037844386,
+    1, 0, 0.43837114678907746, 0.89879404629916704,
+    1, 0, 0.37460659341591196, 0.92718385456678742,
+    1, 0, 0.30901699437494745, 0.95105651629515353,
+    1, 0, 0.2419218955996679, 0.97029572627599647,
+    1, 0, 0.17364817766693041, 0.98480775301220802,
+    1, 0, 0.10452846326765346, 0.99452189536827329,
+    1, 0, 0.03489949670250108, 0.99939082701909576,
+    1, 0, -0.034899496702500733, 0.99939082701909576,
+    1, 0, -0.10452846326765333, 0.9945218953682734,
+    1, 0, -0.1736481776669303, 0.98480775301220802,
+    1, 0, -0.24192189559966779, 0.97029572627599647,
+    1, 0, -0.30901699437494734, 0.95105651629515364,
+    1, 0, -0.37460659341591207, 0.92718385456678742,
+    1, 0, -0.43837114678907751, 0.89879404629916693,
+    1, 0, -0.49999999999999978, 0.86602540378443871,
+    1, 0, -0.55919290347074668, 0.82903757255504174,
+    1, 0, -0.61566147532565829, 0.78801075360672201,
+    1, 0, -0.66913060635885824, 0.74314482547739424,
+    1, 0, -0.71933980033865119, 0.69465837045899714,
+    1, 0, -0.7660444431189779, 0.64278760968653947,
+    1, 0, -0.80901699437494734, 0.58778525229247325,
+    1, 0, -0.84804809615642596, 0.5299192642332049,
+    1, 0, -0.88294759285892677, 0.46947156278589108,
+    1, 0, -0.91354545764260076, 0.40673664307580043,
+    1, 0, -0.93969262078590832, 0.34202014332566888,
+    1, 0, -0.96126169593831867, 0.27563735581699966,
+    1, 0, -0.97814760073380569, 0.20791169081775931,
+    1, 0, -0.99026806874157025, 0.13917310096006574,
+    1, 0, -0.9975640502598242, 0.069756473744125524,
+};
+__device__ const float coop_twf_90[180] = {
+    1.000000000e+00f, 0.000000000e+00f, 1.000000000e+00f, 0.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 9.975640503e-01f, 6.975647374e-02f,
+    1.000000000e+00f, 0.000000000e+00f, 9.902680687e-01f, 1.391731010e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 9.781476007e-01f, 2.079116908e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 9.612616959e-01f, 2.756373558e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 9.396926208e-01f, 3.420201433e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 9.135454576e-01f, 4.067366431e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 8.829475929e-01f, 4.694715628e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 8.480480962e-01f, 5.299192642e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 8.090169944e-01f, 5.877852523e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 7.660444431e-01f, 6.427876097e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 7.193398003e-01f, 6.946583705e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 6.691306064e-01f, 7.431448255e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 6.156614753e-01f, 7.880107536e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 5.591929035e-01f, 8.290375726e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 5.000000000e-01f, 8.660254038e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 4.383711468e-01f, 8.987940463e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 3.746065934e-01f, 9.271838546e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 3.090169944e-01f, 9.510565163e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 2.419218956e-01f, 9.702957263e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 1.736481777e-01f, 9.848077530e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 1.045284633e-01f, 9.945218954e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 3.489949670e-02f, 9.993908270e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -3.489949670e-02f, 9.993908270e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -1.045284633e-01f, 9.945218954e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -1.736481777e-01f, 9.848077530e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -2.419218956e-01f, 9.702957263e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -3.090169944e-01f, 9.510565163e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -3.746065934e-01f, 9.271838546e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -4.383711468e-01f, 8.987940463e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -5.000000000e-01f, 8.660254038e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -5.591929035e-01f, 8.290375726e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -6.156614753e-01f, 7.880107536e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -6.691306064e-01f, 7.431448255e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -7.193398003e-01f, 6.946583705e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -7.660444431e-01f, 6.427876097e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -8.090169944e-01f, 5.877852523e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -8.480480962e-01f, 5.299192642e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -8.829475929e-01f, 4.694715628e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.135454576e-01f, 4.067366431e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.396926208e-01f, 3.420201433e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.612616959e-01f, 2.756373558e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.781476007e-01f, 2.079116908e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.902680687e-01f, 1.391731010e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.975640503e-01f, 6.975647374e-02f,
 };
 template <class R, class Op>
 __device__ __forceinline__ void coop_x_line_90(Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {
   const Cplx<R> zero{0, 0};
-  const double* tw = coop_tw_90 + 90 * g;
+  const R* tw = fx_pick<R>(coop_twf_90, coop_twd_90) + 2 * g;
   const int r = g;
   Cplx<R> f0;
   { const int x = g * 45 + 0; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f0 = fx_mul(fx_lanes2_inv(in, g), R(tw[0]), R(tw[1])); }
+    f0 = fx_mul(fx_lanes2_inv(in, g), tw[0], tw[1]); }
   Cplx<R> f1;
   { const int x = g * 45 + 1; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f1 = fx_mul(fx_lanes2_inv(in, g), R(tw[2]), R(tw[3])); }
+    f1 = fx_mul(fx_lanes2_inv(in, g), tw[4], tw[5]); }
   Cplx<R> f2;
   { const int x = g * 45 + 2; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f2 = fx_mul(fx_lanes2_inv(in, g), R(tw[4]), R(tw[5])); }
+    f2 = fx_mul(fx_lanes2_inv(in, g), tw[8], tw[9]); }
   Cplx<R> f3;
   { const int x = g * 45 + 3; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f3 = fx_mul(fx_lanes2_inv(in, g), R(tw[6]), R(tw[7])); }
+    f3 = fx_mul(fx_lanes2_inv(in, g), tw[12], tw[13]); }
   Cplx<R> f4;
   { const int x = g * 45 + 4; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f4 = fx_mul(fx_lanes2_inv(in, g), R(tw[8]), R(tw[9])); }
+    f4 = fx_mul(fx_lanes2_inv(in, g), tw[16], tw[17]); }
   Cplx<R> f5;
   { const int x = g * 45 + 5; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f5 = fx_mul(fx_lanes2_inv(in, g), R(tw[10]), R(tw[11])); }
+    f5 = fx_mul(fx_lanes2_inv(in, g), tw[20], tw[21]); }
   Cplx<R> f6;
   { const int x = g * 45 + 6; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f6 = fx_mul(fx_lanes2_inv(in, g), R(tw[12]), R(tw[13])); }
+    f6 = fx_mul(fx_lanes2_inv(in, g), tw[24], tw[25]); }
   Cplx<R> f7;
   { const int x = g * 45 + 7; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f7 = fx_mul(fx_lanes2_inv(in, g), R(tw[14]), R(tw[15])); }
+    f7 = fx_mul(fx_lanes2_inv(in, g), tw[28], tw[29]); }
   Cplx<R> f8;
   { const int x = g * 45 + 8; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f8 = fx_mul(fx_lanes2_inv(in, g), R(tw[16]), R(tw[17])); }
+    f8 = fx_mul(fx_lanes2_inv(in, g), tw[32], tw[33]); }
   Cplx<R> f9;
   { const int x = g * 45 + 9; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f9 = fx_mul(fx_lanes2_inv(in, g), R(tw[18]), R(tw[19])); }
+    f9 = fx_mul(fx_lanes2_inv(in, g), tw[36], tw[37]); }
   Cplx<R> f10;
   { const int x = g * 45 + 10; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f10 = fx_mul(fx_lanes2_inv(in, g), R(tw[20]), R(tw[21])); }
+    f10 = fx_mul(fx_lanes2_inv(in, g), tw[40], tw[41]); }
   Cplx<R> f11;
   { const int x = g * 45 + 11; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f11 = fx_mul(fx_lanes2_inv(in, g), R(tw[22]), R(tw[23])); }
+    f11 = fx_mul(fx_lanes2_inv(in, g), tw[44], tw[45]); }
   Cplx<R> f12;
   { const int x = g * 45 + 12; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f12 = fx_mul(fx_lanes2_inv(in, g), R(tw[24]), R(tw[25])); }
+    f12 = fx_mul(fx_lanes2_inv(in, g), tw[48], tw[49]); }
   Cplx<R> f13;
   { const int x = g * 45 + 13; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f13 = fx_mul(fx_lanes2_inv(in, g), R(tw[26]), R(tw[27])); }
+    f13 = fx_mul(fx_lanes2_inv(in, g), tw[52], tw[53]); }
   Cplx<R> f14;
   { const int x = g * 45 + 14; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f14 = fx_mul(fx_lanes2_inv(in, g), R(tw[28]), R(tw[29])); }
+    f14 = fx_mul(fx_lanes2_inv(in, g), tw[56], tw[57]); }
   Cplx<R> f15;
   { const int x = g * 45 + 15; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f15 = fx_mul(fx_lanes2_inv(in, g), R(tw[30]), R(tw[31])); }
+    f15 = fx_mul(fx_lanes2_inv(in, g), tw[60], tw[61]); }
   Cplx<R> f16;
   { const int x = g * 45 + 16; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f16 = fx_mul(fx_lanes2_inv(in, g), R(tw[32]), R(tw[33])); }
+    f16 = fx_mul(fx_lanes2_inv(in, g), tw[64], tw[65]); }
   Cplx<R> f17;
   { const int x = g * 45 + 17; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f17 = fx_mul(fx_lanes2_inv(in, g), R(tw[34]), R(tw[35])); }
+    f17 = fx_mul(fx_lanes2_inv(in, g), tw[68], tw[69]); }
   Cplx<R> f18;
   { const int x = g * 45 + 18; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f18 = fx_mul(fx_lanes2_inv(in, g), R(tw[36]), R(tw[37])); }
+    f18 = fx_mul(fx_lanes2_inv(in, g), tw[72], tw[73]); }
   Cplx<R> f19;
   { const int x = g * 45 + 19; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f19 = fx_mul(fx_lanes2_inv(in, g), R(tw[38]), R(tw[39])); }
+    f19 = fx_mul(fx_lanes2_inv(in, g), tw[76], tw[77]); }
   Cplx<R> f20;
   { const int x = g * 45 + 20; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f20 = fx_mul(fx_lanes2_inv(in, g), R(tw[40]), R(tw[41])); }
+    f20 = fx_mul(fx_lanes2_inv(in, g), tw[80], tw[81]); }
   Cplx<R> f21;
   { const int x = g * 45 + 21; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f21 = fx_mul(fx_lanes2_inv(in, g), R(tw[42]), R(tw[43])); }
+    f21 = fx_mul(fx_lanes2_inv(in, g), tw[84], tw[85]); }
   Cplx<R> f22;
   { const int x = g * 45 + 22; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f22 = fx_mul(fx_lanes2_inv(in, g), R(tw[44]), R(tw[45])); }
+    f22 = fx_mul(fx_lanes2_inv(in, g), tw[88], tw[89]); }
   Cplx<R> f23;
   { const int x = g * 45 + 23; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f23 = fx_mul(fx_lanes2_inv(in, g), R(tw[46]), R(tw[47])); }
+    f23 = fx_mul(fx_lanes2_inv(in, g), tw[92], tw[93]); }
   Cplx<R> f24;
   { const int x = g * 45 + 24; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f24 = fx_mul(fx_lanes2_inv(in, g), R(tw[48]), R(tw[49])); }
+    f24 = fx_mul(fx_lanes2_inv(in, g), tw[96], tw[97]); }
   Cplx<R> f25;
   { const int x = g * 45 + 25; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f25 = fx_mul(fx_lanes2_inv(in, g), R(tw[50]), R(tw[51])); }
+    f25 = fx_mul(fx_lanes2_inv(in, g), tw[100], tw[101]); }
   Cplx<R> f26;
   { const int x = g * 45 + 26; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f26 = fx_mul(fx_lanes2_inv(in, g), R(tw[52]), R(tw[53])); }
+    f26 = fx_mul(fx_lanes2_inv(in, g), tw[104], tw[105]); }
   Cplx<R> f27;
   { const int x = g * 45 + 27; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f27 = fx_mul(fx_lanes2_inv(in, g), R(tw[54]), R(tw[55])); }
+    f27 = fx_mul(fx_lanes2_inv(in, g), tw[108], tw[109]); }
   Cplx<R> f28;
   { const int x = g * 45 + 28; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f28 = fx_mul(fx_lanes2_inv(in, g), R(tw[56]), R(tw[57])); }
+    f28 = fx_mul(fx_lanes2_inv(in, g), tw[112], tw[113]); }
   Cplx<R> f29;
   { const int x = g * 45 + 29; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f29 = fx_mul(fx_lanes2_inv(in, g), R(tw[58]), R(tw[59])); }
+    f29 = fx_mul(fx_lanes2_inv(in, g), tw[116], tw[117]); }
   Cplx<R> f30;
   { const int x = g * 45 + 30; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f30 = fx_mul(fx_lanes2_inv(in, g), R(tw[60]), R(tw[61])); }
+    f30 = fx_mul(fx_lanes2_inv(in, g), tw[120], tw[121]); }
   Cplx<R> f31;
   { const int x = g * 45 + 31; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f31 = fx_mul(fx_lanes2_inv(in, g), R(tw[62]), R(tw[63])); }
+    f31 = fx_mul(fx_lanes2_inv(in, g), tw[124], tw[125]); }
   Cplx<R> f32;
   { const int x = g * 45 + 32; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f32 = fx_mul(fx_lanes2_inv(in, g), R(tw[64]), R(tw[65])); }
+    f32 = fx_mul(fx_lanes2_inv(in, g), tw[128], tw[129]); }
   Cplx<R> f33;
   { const int x = g * 45 + 33; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f33 = fx_mul(fx_lanes2_inv(in, g), R(tw[66]), R(tw[67])); }
+    f33 = fx_mul(fx_lanes2_inv(in, g), tw[132], tw[133]); }
   Cplx<R> f34;
   { const int x = g * 45 + 34; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f34 = fx_mul(fx_lanes2_inv(in, g), R(tw[68]), R(tw[69])); }
+    f34 = fx_mul(fx_lanes2_inv(in, g), tw[136], tw[137]); }
   Cplx<R> f35;
   { const int x = g * 45 + 35; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f35 = fx_mul(fx_lanes2_inv(in, g), R(tw[70]), R(tw[71])); }
+    f35 = fx_mul(fx_lanes2_inv(in, g), tw[140], tw[141]); }
   Cplx<R> f36;
   { const int x = g * 45 + 36; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f36 = fx_mul(fx_lanes2_inv(in, g), R(tw[72]), R(tw[73])); }
+    f36 = fx_mul(fx_lanes2_inv(in, g), tw[144], tw[145]); }
   Cplx<R> f37;
   { const int x = g * 45 + 37; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f37 = fx_mul(fx_lanes2_inv(in, g), R(tw[74]), R(tw[75])); }
+    f37 = fx_mul(fx_lanes2_inv(in, g), tw[148], tw[149]); }
   Cplx<R> f38;
   { const int x = g * 45 + 38; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f38 = fx_mul(fx_lanes2_inv(in, g), R(tw[76]), R(tw[77])); }
+    f38 = fx_mul(fx_lanes2_inv(in, g), tw[152], tw[153]); }
   Cplx<R> f39;
   { const int x = g * 45 + 39; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f39 = fx_mul(fx_lanes2_inv(in, g), R(tw[78]), R(tw[79])); }
+    f39 = fx_mul(fx_lanes2_inv(in, g), tw[156], tw[157]); }
   Cplx<R> f40;
   { const int x = g * 45 + 40; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f40 = fx_mul(fx_lanes2_inv(in, g), R(tw[80]), R(tw[81])); }
+    f40 = fx_mul(fx_lanes2_inv(in, g), tw[160], tw[161]); }
   Cplx<R> f41;
   { const int x = g * 45 + 41; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f41 = fx_mul(fx_lanes2_inv(in, g), R(tw[82]), R(tw[83])); }
+    f41 = fx_mul(fx_lanes2_inv(in, g), tw[164], tw[165]); }
   Cplx<R> f42;
   { const int x = g * 45 + 42; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f42 = fx_mul(fx_lanes2_inv(in, g), R(tw[84]), R(tw[85])); }
+    f42 = fx_mul(fx_lanes2_inv(in, g), tw[168], tw[169]); }
   Cplx<R> f43;
   { const int x = g * 45 + 43; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f43 = fx_mul(fx_lanes2_inv(in, g), R(tw[86]), R(tw[87])); }
+    f43 = fx_mul(fx_lanes2_inv(in, g), tw[172], tw[173]); }
   Cplx<R> f44;
   { const int x = g * 45 + 44; const Cplx<R> in = mx >= (x < 90 - x ? x : 90 - x) ? b[x * pitch] : zero;
-    f44 = fx_mul(fx_lanes2_inv(in, g), R(tw[88]), R(tw[89])); }
+    f44 = fx_mul(fx_lanes2_inv(in, g), tw[176], tw[177]); }
   fx_r3(f0, f15, f30, R(0.8660254037844386));
   fx_r3(f1, f16, f31, R(0.8660254037844386)); f16 = fx_mul(f16, R(0.99026806874157036), R(0.13917310096006544)); f31 = fx_mul(f31, R(0.96126169593831889), R(0.27563735581699916));
   fx_r3(f2, f17, f32, R(0.8660254037844386)); f17 = fx_mul(f17, R(0.96126169593831889), R(0.27563735581699916)); f32 = fx_mul(f32, R(0.84804809615642596), R(0.5299192642332049));
@@ -8542,269 +8843,319 @@ __device__ __forceinline__ void coop_x_line_90(Cplx<R>* b, i64 pitch, int mx, in
   f16 = fx_mul(f16, R(0.99026806874157036), R(-0.13917310096006544)); f31 = fx_mul(f31, R(0.96126169593831889), R(-0.27563735581699916)); fx_r3(f1, f16, f31, R(-0.8660254037844386));
   fx_r3(f0, f15, f30, R(-0.8660254037844386));
   { const int x = g * 45 + 0;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f0, R(tw[0]), -R(tw[1])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f0, tw[0], -tw[1]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 1;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f1, R(tw[2]), -R(tw[3])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f1, tw[4], -tw[5]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 2;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f2, R(tw[4]), -R(tw[5])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f2, tw[8], -tw[9]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 3;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f3, R(tw[6]), -R(tw[7])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f3, tw[12], -tw[13]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 4;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f4, R(tw[8]), -R(tw[9])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f4, tw[16], -tw[17]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 5;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f5, R(tw[10]), -R(tw[11])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f5, tw[20], -tw[21]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 6;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f6, R(tw[12]), -R(tw[13])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f6, tw[24], -tw[25]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 7;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f7, R(tw[14]), -R(tw[15])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f7, tw[28], -tw[29]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 8;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f8, R(tw[16]), -R(tw[17])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f8, tw[32], -tw[33]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 9;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f9, R(tw[18]), -R(tw[19])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f9, tw[36], -tw[37]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 10;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f10, R(tw[20]), -R(tw[21])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f10, tw[40], -tw[41]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 11;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f11, R(tw[22]), -R(tw[23])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f11, tw[44], -tw[45]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 12;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f12, R(tw[24]), -R(tw[25])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f12, tw[48], -tw[49]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 13;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f13, R(tw[26]), -R(tw[27])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f13, tw[52], -tw[53]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 14;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f14, R(tw[28]), -R(tw[29])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f14, tw[56], -tw[57]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 15;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f15, R(tw[30]), -R(tw[31])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f15, tw[60], -tw[61]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 16;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f16, R(tw[32]), -R(tw[33])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f16, tw[64], -tw[65]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 17;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f17, R(tw[34]), -R(tw[35])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f17, tw[68], -tw[69]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 18;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f18, R(tw[36]), -R(tw[37])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f18, tw[72], -tw[73]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 19;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f19, R(tw[38]), -R(tw[39])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f19, tw[76], -tw[77]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 20;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f20, R(tw[40]), -R(tw[41])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f20, tw[80], -tw[81]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 21;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f21, R(tw[42]), -R(tw[43])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f21, tw[84], -tw[85]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 22;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f22, R(tw[44]), -R(tw[45])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f22, tw[88], -tw[89]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 23;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f23, R(tw[46]), -R(tw[47])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f23, tw[92], -tw[93]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 24;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f24, R(tw[48]), -R(tw[49])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f24, tw[96], -tw[97]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 25;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f25, R(tw[50]), -R(tw[51])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f25, tw[100], -tw[101]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 26;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f26, R(tw[52]), -R(tw[53])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f26, tw[104], -tw[105]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 27;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f27, R(tw[54]), -R(tw[55])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f27, tw[108], -tw[109]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 28;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f28, R(tw[56]), -R(tw[57])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f28, tw[112], -tw[113]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 29;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f29, R(tw[58]), -R(tw[59])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f29, tw[116], -tw[117]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 30;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f30, R(tw[60]), -R(tw[61])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f30, tw[120], -tw[121]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 31;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f31, R(tw[62]), -R(tw[63])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f31, tw[124], -tw[125]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 32;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f32, R(tw[64]), -R(tw[65])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f32, tw[128], -tw[129]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 33;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f33, R(tw[66]), -R(tw[67])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f33, tw[132], -tw[133]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 34;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f34, R(tw[68]), -R(tw[69])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f34, tw[136], -tw[137]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 35;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f35, R(tw[70]), -R(tw[71])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f35, tw[140], -tw[141]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 36;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f36, R(tw[72]), -R(tw[73])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f36, tw[144], -tw[145]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 37;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f37, R(tw[74]), -R(tw[75])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f37, tw[148], -tw[149]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 38;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f38, R(tw[76]), -R(tw[77])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f38, tw[152], -tw[153]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 39;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f39, R(tw[78]), -R(tw[79])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f39, tw[156], -tw[157]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 40;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f40, R(tw[80]), -R(tw[81])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f40, tw[160], -tw[161]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 41;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f41, R(tw[82]), -R(tw[83])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f41, tw[164], -tw[165]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 42;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f42, R(tw[84]), -R(tw[85])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f42, tw[168], -tw[169]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 43;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f43, R(tw[86]), -R(tw[87])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f43, tw[172], -tw[173]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
   { const int x = g * 45 + 44;
-    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f44, R(tw[88]), -R(tw[89])), g);
+    const Cplx<R> v = fx_lanes2_fwd(fx_mul(f44, tw[176], -tw[177]), g);
     if (mx >= (x < 90 - x ? x : 90 - x)) b[x * pitch] = v; }
 }
 
-__device__ __constant__ double coop_tw_96[192] = {
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
+__device__ const double coop_twd_96[192] = {
     1, 0, 1, 0,
     1, 0, 1, 0,
     1, 0, 0.99144486137381038, 0.13052619222005157,
-    0.96592582628906831, 0.25881904510252074, 0.92387953251128674, 0.38268343236508978,
-    0.86602540378443871, 0.49999999999999994, 0.79335334029123517, 0.60876142900872066,
-    0.70710678118654757, 0.70710678118654746, 0.60876142900872066, 0.79335334029123517,
-    0.50000000000000011, 0.8660254037844386, 0.38268343236508984, 0.92387953251128674,
-    0.25881904510252074, 0.96592582628906831, 0.13052619222005171, 0.99144486137381038,
-    6.123233995736766e-17, 1, -0.1305261922200516, 0.99144486137381038,
-    -0.25881904510252063, 0.96592582628906831, -0.3826834323650895, 0.92387953251128685,
-    -0.49999999999999978, 0.86602540378443871, -0.60876142900872066, 0.79335334029123517,
-    -0.70710678118654746, 0.70710678118654757, -0.79335334029123505, 0.60876142900872088,
-    -0.86602540378443871, 0.49999999999999994, -0.92387953251128674, 0.38268343236508989,
-    -0.9659258262890682, 0.25881904510252102, -0.99144486137381038, 0.13052619222005199,
-    1, 0, 0.99785892323860348, 0.065403129230143062,
-    0.99144486137381038, 0.13052619222005157, 0.98078528040323043, 0.19509032201612825,
-    0.96592582628906831, 0.25881904510252074, 0.94693012949510569, 0.32143946530316159,
-    0.92387953251128674, 0.38268343236508978, 0.89687274153268837, 0.44228869021900125,
-    0.86602540378443871, 0.49999999999999994, 0.83146961230254524, 0.55557023301960218,
-    0.79335334029123517, 0.60876142900872066, 0.75183980747897738, 0.65934581510006884,
-    0.70710678118654757, 0.70710678118654746, 0.65934581510006884, 0.75183980747897738,
-    0.60876142900872066, 0.79335334029123517, 0.5555702330196024, 0.83146961230254512,
-    0.50000000000000011, 0.8660254037844386, 0.44228869021900125, 0.89687274153268837,
-    0.38268343236508984, 0.92387953251128674, 0.3214394653031617, 0.94693012949510558,
-    0.25881904510252074, 0.96592582628906831, 0.19509032201612833, 0.98078528040323043,
-    0.13052619222005171, 0.99144486137381038, 0.06540312923014327, 0.99785892323860348,
-    1, 0, 0.98078528040323043, 0.19509032201612825,
-    0.92387953251128674, 0.38268343236508978, 0.83146961230254524, 0.55557023301960218,
-    0.70710678118654757, 0.70710678118654746, 0.5555702330196024, 0.83146961230254512,
-    0.38268343236508984, 0.92387953251128674, 0.19509032201612833, 0.98078528040323043,
-    6.123233995736766e-17, 1, -0.19509032201612819, 0.98078528040323043,
-    -0.3826834323650895, 0.92387953251128685, -0.55557023301960196, 0.83146961230254546,
-    -0.70710678118654746, 0.70710678118654757, -0.83146961230254535, 0.55557023301960218,
-    -0.92387953251128674, 0.38268343236508989, -0.98078528040323032, 0.19509032201612903,
-    -1, 1.2246467991473532e-16, -0.98078528040323032, -0.1950903220161288,
-    -0.92387953251128685, -0.38268343236508967, -0.83146961230254546, -0.55557023301960196,
-    -0.70710678118654791, -0.70710678118654713, -0.55557023301960218, -0.83146961230254524,
-    -0.38268343236509034, -0.92387953251128652, -0.19509032201612866, -0.98078528040323032,
+    0.99785892323860348, 0.065403129230143062, 0.98078528040323043, 0.19509032201612825,
+    1, 0, 0.96592582628906831, 0.25881904510252074,
+    0.99144486137381038, 0.13052619222005157, 0.92387953251128674, 0.38268343236508978,
+    1, 0, 0.92387953251128674, 0.38268343236508978,
+    0.98078528040323043, 0.19509032201612825, 0.83146961230254524, 0.55557023301960218,
+    1, 0, 0.86602540378443871, 0.49999999999999994,
+    0.96592582628906831, 0.25881904510252074, 0.70710678118654757, 0.70710678118654746,
+    1, 0, 0.79335334029123517, 0.60876142900872066,
+    0.94693012949510569, 0.32143946530316159, 0.5555702330196024, 0.83146961230254512,
+    1, 0, 0.70710678118654757, 0.70710678118654746,
+    0.92387953251128674, 0.38268343236508978, 0.38268343236508984, 0.92387953251128674,
+    1, 0, 0.60876142900872066, 0.79335334029123517,
+    0.89687274153268837, 0.44228869021900125, 0.19509032201612833, 0.98078528040323043,
+    1, 0, 0.50000000000000011, 0.8660254037844386,
+    0.86602540378443871, 0.49999999999999994, 6.123233995736766e-17, 1,
+    1, 0, 0.38268343236508984, 0.92387953251128674,
+    0.83146961230254524, 0.55557023301960218, -0.19509032201612819, 0.98078528040323043,
+    1, 0, 0.25881904510252074, 0.96592582628906831,
+    0.79335334029123517, 0.60876142900872066, -0.3826834323650895, 0.92387953251128685,
+    1, 0, 0.13052619222005171, 0.99144486137381038,
+    0.75183980747897738, 0.65934581510006884, -0.55557023301960196, 0.83146961230254546,
+    1, 0, 6.123233995736766e-17, 1,
+    0.70710678118654757, 0.70710678118654746, -0.70710678118654746, 0.70710678118654757,
+    1, 0, -0.1305261922200516, 0.99144486137381038,
+    0.65934581510006884, 0.75183980747897738, -0.83146961230254535, 0.55557023301960218,
+    1, 0, -0.25881904510252063, 0.96592582628906831,
+    0.60876142900872066, 0.79335334029123517, -0.92387953251128674, 0.38268343236508989,
+    1, 0, -0.3826834323650895, 0.92387953251128685,
+    0.5555702330196024, 0.83146961230254512, -0.98078528040323032, 0.19509032201612903,
+    1, 0, -0.49999999999999978, 0.86602540378443871,
+    0.50000000000000011, 0.8660254037844386, -1, 1.2246467991473532e-16,
+    1, 0, -0.60876142900872066, 0.79335334029123517,
+    0.44228869021900125, 0.89687274153268837, -0.98078528040323032, -0.1950903220161288,
+    1, 0, -0.70710678118654746, 0.70710678118654757,
+    0.38268343236508984, 0.92387953251128674, -0.92387953251128685, -0.38268343236508967,
+    1, 0, -0.79335334029123505, 0.60876142900872088,
+    0.3214394653031617, 0.94693012949510558, -0.83146961230254546, -0.55557023301960196,
+    1, 0, -0.86602540378443871, 0.49999999999999994,
+    0.25881904510252074, 0.96592582628906831, -0.70710678118654791, -0.70710678118654713,
+    1, 0, -0.92387953251128674, 0.38268343236508989,
+    0.19509032201612833, 0.98078528040323043, -0.55557023301960218, -0.83146961230254524,
+    1, 0, -0.9659258262890682, 0.25881904510252102,
+    0.13052619222005171, 0.99144486137381038, -0.38268343236509034, -0.92387953251128652,
+    1, 0, -0.99144486137381038, 0.13052619222005199,
+    0.06540312923014327, 0.99785892323860348, -0.19509032201612866, -0.98078528040323032,
+};
+__device__ const float coop_twf_96[192] = {
+    1.000000000e+00f, 0.000000000e+00f, 1.000000000e+00f, 0.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 1.000000000e+00f, 0.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 9.914448614e-01f, 1.305261922e-01f,
+    9.978589232e-01f, 6.540312923e-02f, 9.807852804e-01f, 1.950903220e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 9.659258263e-01f, 2.588190451e-01f,
+    9.914448614e-01f, 1.305261922e-01f, 9.238795325e-01f, 3.826834324e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 9.238795325e-01f, 3.826834324e-01f,
+    9.807852804e-01f, 1.950903220e-01f, 8.314696123e-01f, 5.555702330e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 8.660254038e-01f, 5.000000000e-01f,
+    9.659258263e-01f, 2.588190451e-01f, 7.071067812e-01f, 7.071067812e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 7.933533403e-01f, 6.087614290e-01f,
+    9.469301295e-01f, 3.214394653e-01f, 5.555702330e-01f, 8.314696123e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 7.071067812e-01f, 7.071067812e-01f,
+    9.238795325e-01f, 3.826834324e-01f, 3.826834324e-01f, 9.238795325e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 6.087614290e-01f, 7.933533403e-01f,
+    8.968727415e-01f, 4.422886902e-01f, 1.950903220e-01f, 9.807852804e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 5.000000000e-01f, 8.660254038e-01f,
+    8.660254038e-01f, 5.000000000e-01f, 6.123233996e-17f, 1.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 3.826834324e-01f, 9.238795325e-01f,
+    8.314696123e-01f, 5.555702330e-01f, -1.950903220e-01f, 9.807852804e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 2.588190451e-01f, 9.659258263e-01f,
+    7.933533403e-01f, 6.087614290e-01f, -3.826834324e-01f, 9.238795325e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 1.305261922e-01f, 9.914448614e-01f,
+    7.518398075e-01f, 6.593458151e-01f, -5.555702330e-01f, 8.314696123e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 6.123233996e-17f, 1.000000000e+00f,
+    7.071067812e-01f, 7.071067812e-01f, -7.071067812e-01f, 7.071067812e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -1.305261922e-01f, 9.914448614e-01f,
+    6.593458151e-01f, 7.518398075e-01f, -8.314696123e-01f, 5.555702330e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -2.588190451e-01f, 9.659258263e-01f,
+    6.087614290e-01f, 7.933533403e-01f, -9.238795325e-01f, 3.826834324e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -3.826834324e-01f, 9.238795325e-01f,
+    5.555702330e-01f, 8.314696123e-01f, -9.807852804e-01f, 1.950903220e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -5.000000000e-01f, 8.660254038e-01f,
+    5.000000000e-01f, 8.660254038e-01f, -1.000000000e+00f, 1.224646799e-16f,
+    1.000000000e+00f, 0.000000000e+00f, -6.087614290e-01f, 7.933533403e-01f,
+    4.422886902e-01f, 8.968727415e-01f, -9.807852804e-01f, -1.950903220e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -7.071067812e-01f, 7.071067812e-01f,
+    3.826834324e-01f, 9.238795325e-01f, -9.238795325e-01f, -3.826834324e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -7.933533403e-01f, 6.087614290e-01f,
+    3.214394653e-01f, 9.469301295e-01f, -8.314696123e-01f, -5.555702330e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -8.660254038e-01f, 5.000000000e-01f,
+    2.588190451e-01f, 9.659258263e-01f, -7.071067812e-01f, -7.071067812e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.238795325e-01f, 3.826834324e-01f,
+    1.950903220e-01f, 9.807852804e-01f, -5.555702330e-01f, -8.314696123e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.659258263e-01f, 2.588190451e-01f,
+    1.305261922e-01f, 9.914448614e-01f, -3.826834324e-01f, -9.238795325e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.914448614e-01f, 1.305261922e-01f,
+    6.540312923e-02f, 9.978589232e-01f, -1.950903220e-01f, -9.807852804e-01f,
 };
 template <class R, class Op>
 __device__ __forceinline__ void coop_x_line_96(Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {
   const Cplx<R> zero{0, 0};
-  const double* tw = coop_tw_96 + 48 * g;
+  const R* tw = fx_pick<R>(coop_twf_96, coop_twd_96) + 2 * g;
   const int r = g / 2 + 2 * (g % 2);
   Cplx<R> f0;
   { const int x = g * 24 + 0; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
-    f0 = fx_mul(fx_lanes4_inv(in, g), R(tw[0]), R(tw[1])); }
+    f0 = fx_mul(fx_lanes4_inv(in, g), tw[0], tw[1]); }
   Cplx<R> f1;
   { const int x = g * 24 + 1; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
-    f1 = fx_mul(fx_lanes4_inv(in, g), R(tw[2]), R(tw[3])); }
+    f1 = fx_mul(fx_lanes4_inv(in, g), tw[8], tw[9]); }
   Cplx<R> f2;
   { const int x = g * 24 + 2; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
-    f2 = fx_mul(fx_lanes4_inv(in, g), R(tw[4]), R(tw[5])); }
+    f2 = fx_mul(fx_lanes4_inv(in, g), tw[16], tw[17]); }
   Cplx<R> f3;
   { const int x = g * 24 + 3; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
-    f3 = fx_mul(fx_lanes4_inv(in, g), R(tw[6]), R(tw[7])); }
+    f3 = fx_mul(fx_lanes4_inv(in, g), tw[24], tw[25]); }
   Cplx<R> f4;
   { const int x = g * 24 + 4; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
-    f4 = fx_mul(fx_lanes4_inv(in, g), R(tw[8]), R(tw[9])); }
+    f4 = fx_mul(fx_lanes4_inv(in, g), tw[32], tw[33]); }
   Cplx<R> f5;
   { const int x = g * 24 + 5; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
-    f5 = fx_mul(fx_lanes4_inv(in, g), R(tw[10]), R(tw[11])); }
+    f5 = fx_mul(fx_lanes4_inv(in, g), tw[40], tw[41]); }
   Cplx<R> f6;
   { const int x = g * 24 + 6; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
-    f6 = fx_mul(fx_lanes4_inv(in, g), R(tw[12]), R(tw[13])); }
+    f6 = fx_mul(fx_lanes4_inv(in, g), tw[48], tw[49]); }
   Cplx<R> f7;
   { const int x = g * 24 + 7; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
-    f7 = fx_mul(fx_lanes4_inv(in, g), R(tw[14]), R(tw[15])); }
+    f7 = fx_mul(fx_lanes4_inv(in, g), tw[56], tw[57]); }
   Cplx<R> f8;
   { const int x = g * 24 + 8; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
-    f8 = fx_mul(fx_lanes4_inv(in, g), R(tw[16]), R(tw[17])); }
+    f8 = fx_mul(fx_lanes4_inv(in, g), tw[64], tw[65]); }
   Cplx<R> f9;
   { const int x = g * 24 + 9; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
-    f9 = fx_mul(fx_lanes4_inv(in, g), R(tw[18]), R(tw[19])); }
+    f9 = fx_mul(fx_lanes4_inv(in, g), tw[72], tw[73]); }
   Cplx<R> f10;
   { const int x = g * 24 + 10; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
-    f10 = fx_mul(fx_lanes4_inv(in, g), R(tw[20]), R(tw[21])); }
+    f10 = fx_mul(fx_lanes4_inv(in, g), tw[80], tw[81]); }
   Cplx<R> f11;
   { const int x = g * 24 + 11; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
-    f11 = fx_mul(fx_lanes4_inv(in, g), R(tw[22]), R(tw[23])); }
+    f11 = fx_mul(fx_lanes4_inv(in, g), tw[88], tw[89]); }
   Cplx<R> f12;
   { const int x = g * 24 + 12; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
-    f12 = fx_mul(fx_lanes4_inv(in, g), R(tw[24]), R(tw[25])); }
+    f12 = fx_mul(fx_lanes4_inv(in, g), tw[96], tw[97]); }
   Cplx<R> f13;
   { const int x = g * 24 + 13; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
-    f13 = fx_mul(fx_lanes4_inv(in, g), R(tw[26]), R(tw[27])); }
+    f13 = fx_mul(fx_lanes4_inv(in, g), tw[104], tw[105]); }
   Cplx<R> f14;
   { const int x = g * 24 + 14; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
-    f14 = fx_mul(fx_lanes4_inv(in, g), R(tw[28]), R(tw[29])); }
+    f14 = fx_mul(fx_lanes4_inv(in, g), tw[112], tw[113]); }
   Cplx<R> f15;
   { const int x = g * 24 + 15; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
-    f15 = fx_mul(fx_lanes4_inv(in, g), R(tw[30]), R(tw[31])); }
+    f15 = fx_mul(fx_lanes4_inv(in, g), tw[120], tw[121]); }
   Cplx<R> f16;
   { const int x = g * 24 + 16; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
-    f16 = fx_mul(fx_lanes4_inv(in, g), R(tw[32]), R(tw[33])); }
+    f16 = fx_mul(fx_lanes4_inv(in, g), tw[128], tw[129]); }
   Cplx<R> f17;
   { const int x = g * 24 + 17; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
-    f17 = fx_mul(fx_lanes4_inv(in, g), R(tw[34]), R(tw[35])); }
+    f17 = fx_mul(fx_lanes4_inv(in, g), tw[136], tw[137]); }
   Cplx<R> f18;
   { const int x = g * 24 + 18; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
-    f18 = fx_mul(fx_lanes4_inv(in, g), R(tw[36]), R(tw[37])); }
+    f18 = fx_mul(fx_lanes4_inv(in, g), tw[144], tw[145]); }
   Cplx<R> f19;
   { const int x = g * 24 + 19; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
-    f19 = fx_mul(fx_lanes4_inv(in, g), R(tw[38]), R(tw[39])); }
+    f19 = fx_mul(fx_lanes4_inv(in, g), tw[152], tw[153]); }
   Cplx<R> f20;
   { const int x = g * 24 + 20; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
-    f20 = fx_mul(fx_lanes4_inv(in, g), R(tw[40]), R(tw[41])); }
+    f20 = fx_mul(fx_lanes4_inv(in, g), tw[160], tw[161]); }
   Cplx<R> f21;
   { const int x = g * 24 + 21; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
-    f21 = fx_mul(fx_lanes4_inv(in, g), R(tw[42]), R(tw[43])); }
+    f21 = fx_mul(fx_lanes4_inv(in, g), tw[168], tw[169]); }
   Cplx<R> f22;
   { const int x = g * 24 + 22; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
-    f22 = fx_mul(fx_lanes4_inv(in, g), R(tw[44]), R(tw[45])); }
+    f22 = fx_mul(fx_lanes4_inv(in, g), tw[176], tw[177]); }
   Cplx<R> f23;
   { const int x = g * 24 + 23; const Cplx<R> in = mx >= (x < 96 - x ? x : 96 - x) ? b[x * pitch] : zero;
-    f23 = fx_mul(fx_lanes4_inv(in, g), R(tw[46]), R(tw[47])); }
+    f23 = fx_mul(fx_lanes4_inv(in, g), tw[184], tw[185]); }
   fx_r4p(f0, f6, f12, f18);
   fx_r4p(f1, f7, f13, f19); f7 = fx_mul(f7, R(0.96592582628906831), R(0.25881904510252074)); f13 = fx_mul(f13, R(0.86602540378443871), R(0.49999999999999994)); f19 = fx_mul(f19, R(0.70710678118654757), R(0.70710678118654746));
   fx_r4p(f2, f8, f14, f20); f8 = fx_mul(f8, R(0.86602540378443871), R(0.49999999999999994)); f14 = fx_mul(f14, R(0.50000000000000011), R(0.8660254037844386)); f20 = fx_rot(f20);
@@ -8882,211 +9233,263 @@ __device__ __forceinline__ void coop_x_line_96(Cplx<R>* b, i64 pitch, int mx, in
   f7 = fx_mul(f7, R(0.96592582628906831), R(-0.25881904510252074)); f13 = fx_mul(f13, R(0.86602540378443871), R(-0.49999999999999994)); f19 = fx_mul(f19, R(0.70710678118654757), R(-0.70710678118654746)); fx_r4m(f1, f7, f13, f19);
   fx_r4m(f0, f6, f12, f18);
   { const int x = g * 24 + 0;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f0, R(tw[0]), -R(tw[1])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f0, tw[0], -tw[1]), g);
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
   { const int x = g * 24 + 1;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f1, R(tw[2]), -R(tw[3])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f1, tw[8], -tw[9]), g);
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
   { const int x = g * 24 + 2;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f2, R(tw[4]), -R(tw[5])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f2, tw[16], -tw[17]), g);
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
   { const int x = g * 24 + 3;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f3, R(tw[6]), -R(tw[7])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f3, tw[24], -tw[25]), g);
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
   { const int x = g * 24 + 4;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f4, R(tw[8]), -R(tw[9])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f4, tw[32], -tw[33]), g);
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
   { const int x = g * 24 + 5;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f5, R(tw[10]), -R(tw[11])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f5, tw[40], -tw[41]), g);
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
   { const int x = g * 24 + 6;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f6, R(tw[12]), -R(tw[13])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f6, tw[48], -tw[49]), g);
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
   { const int x = g * 24 + 7;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f7, R(tw[14]), -R(tw[15])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f7, tw[56], -tw[57]), g);
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
   { const int x = g * 24 + 8;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f8, R(tw[16]), -R(tw[17])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f8, tw[64], -tw[65]), g);
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
   { const int x = g * 24 + 9;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f9, R(tw[18]), -R(tw[19])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f9, tw[72], -tw[73]), g);
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
   { const int x = g * 24 + 10;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f10, R(tw[20]), -R(tw[21])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f10, tw[80], -tw[81]), g);
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
   { const int x = g * 24 + 11;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f11, R(tw[22]), -R(tw[23])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f11, tw[88], -tw[89]), g);
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
   { const int x = g * 24 + 12;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f12, R(tw[24]), -R(tw[25])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f12, tw[96], -tw[97]), g);
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
   { const int x = g * 24 + 13;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f13, R(tw[26]), -R(tw[27])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f13, tw[104], -tw[105]), g);
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
   { const int x = g * 24 + 14;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f14, R(tw[28]), -R(tw[29])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f14, tw[112], -tw[113]), g);
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
   { const int x = g * 24 + 15;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f15, R(tw[30]), -R(tw[31])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f15, tw[120], -tw[121]), g);
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
   { const int x = g * 24 + 16;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f16, R(tw[32]), -R(tw[33])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f16, tw[128], -tw[129]), g);
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
   { const int x = g * 24 + 17;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f17, R(tw[34]), -R(tw[35])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f17, tw[136], -tw[137]), g);
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
   { const int x = g * 24 + 18;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f18, R(tw[36]), -R(tw[37])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f18, tw[144], -tw[145]), g);
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
   { const int x = g * 24 + 19;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f19, R(tw[38]), -R(tw[39])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f19, tw[152], -tw[153]), g);
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
   { const int x = g * 24 + 20;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f20, R(tw[40]), -R(tw[41])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f20, tw[160], -tw[161]), g);
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
   { const int x = g * 24 + 21;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f21, R(tw[42]), -R(tw[43])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f21, tw[168], -tw[169]), g);
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
   { const int x = g * 24 + 22;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f22, R(tw[44]), -R(tw[45])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f22, tw[176], -tw[177]), g);
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
   { const int x = g * 24 + 23;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f23, R(tw[46]), -R(tw[47])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f23, tw[184], -tw[185]), g);
     if (mx >= (x < 96 - x ? x : 96 - x)) b[x * pitch] = v; }
 }
 
-__device__ __constant__ double coop_tw_100[200] = {
+__device__ const double coop_twd_100[200] = {
     1, 0, 1, 0,
     1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    0.99211470131447788, 0.12533323356430426, 0.96858316112863108, 0.24868988716485479,
-    0.92977648588825146, 0.36812455268467792, 0.87630668004386358, 0.48175367410171532,
-    0.80901699437494745, 0.58778525229247314, 0.72896862742141155, 0.68454710592868862,
-    0.63742398974868975, 0.77051324277578925, 0.53582679497899655, 0.84432792550201508,
-    0.42577929156507266, 0.90482705246601958, 0.30901699437494745, 0.95105651629515353,
-    0.18738131458572474, 0.98228725072868861, 0.062790519529313527, 0.99802672842827156,
-    -0.062790519529313402, 0.99802672842827156, -0.1873813145857246, 0.98228725072868872,
-    -0.30901699437494712, 0.95105651629515364, -0.42577929156507272, 0.90482705246601947,
-    -0.53582679497899688, 0.84432792550201496, -0.63742398974868975, 0.77051324277578925,
-    -0.72896862742141133, 0.68454710592868884, -0.80901699437494734, 0.58778525229247325,
-    -0.87630668004386358, 0.48175367410171521, -0.92977648588825135, 0.36812455268467814,
-    -0.96858316112863097, 0.24868988716485524, -0.99211470131447776, 0.12533323356430454,
-    1, 0, 0.99802672842827156, 0.062790519529313374,
-    0.99211470131447788, 0.12533323356430426, 0.98228725072868872, 0.1873813145857246,
-    0.96858316112863108, 0.24868988716485479, 0.95105651629515353, 0.3090169943749474,
-    0.92977648588825146, 0.36812455268467792, 0.90482705246601958, 0.42577929156507266,
-    0.87630668004386358, 0.48175367410171532, 0.84432792550201508, 0.53582679497899666,
-    0.80901699437494745, 0.58778525229247314, 0.77051324277578925, 0.63742398974868963,
-    0.72896862742141155, 0.68454710592868862, 0.68454710592868862, 0.72896862742141155,
-    0.63742398974868975, 0.77051324277578925, 0.58778525229247325, 0.80901699437494734,
-    0.53582679497899655, 0.84432792550201508, 0.48175367410171516, 0.87630668004386369,
-    0.42577929156507266, 0.90482705246601958, 0.36812455268467809, 0.92977648588825135,
-    0.30901699437494745, 0.95105651629515353, 0.24868988716485474, 0.96858316112863108,
-    0.18738131458572474, 0.98228725072868861, 0.12533323356430448, 0.99211470131447776,
-    0.062790519529313527, 0.99802672842827156, 1, 0,
-    0.98228725072868872, 0.1873813145857246, 0.92977648588825146, 0.36812455268467792,
-    0.84432792550201508, 0.53582679497899666, 0.72896862742141155, 0.68454710592868862,
-    0.58778525229247325, 0.80901699437494734, 0.42577929156507266, 0.90482705246601958,
-    0.24868988716485474, 0.96858316112863108, 0.062790519529313527, 0.99802672842827156,
-    -0.12533323356430415, 0.99211470131447788, -0.30901699437494712, 0.95105651629515364,
-    -0.48175367410171505, 0.87630668004386369, -0.63742398974868975, 0.77051324277578925,
-    -0.77051324277578936, 0.63742398974868952, -0.87630668004386358, 0.48175367410171521,
-    -0.95105651629515342, 0.30901699437494795, -0.99211470131447776, 0.12533323356430454,
-    -0.99802672842827156, -0.062790519529313776, -0.96858316112863119, -0.24868988716485457,
-    -0.90482705246601969, -0.42577929156507227, -0.80901699437494778, -0.58778525229247269,
-    -0.68454710592868862, -0.72896862742141155, -0.5358267949789971, -0.84432792550201485,
-    -0.36812455268467781, -0.92977648588825146, -0.18738131458572463, -0.98228725072868872,
+    1, 0, 0.99211470131447788, 0.12533323356430426,
+    0.99802672842827156, 0.062790519529313374, 0.98228725072868872, 0.1873813145857246,
+    1, 0, 0.96858316112863108, 0.24868988716485479,
+    0.99211470131447788, 0.12533323356430426, 0.92977648588825146, 0.36812455268467792,
+    1, 0, 0.92977648588825146, 0.36812455268467792,
+    0.98228725072868872, 0.1873813145857246, 0.84432792550201508, 0.53582679497899666,
+    1, 0, 0.87630668004386358, 0.48175367410171532,
+    0.96858316112863108, 0.24868988716485479, 0.72896862742141155, 0.68454710592868862,
+    1, 0, 0.80901699437494745, 0.58778525229247314,
+    0.95105651629515353, 0.3090169943749474, 0.58778525229247325, 0.80901699437494734,
+    1, 0, 0.72896862742141155, 0.68454710592868862,
+    0.92977648588825146, 0.36812455268467792, 0.42577929156507266, 0.90482705246601958,
+    1, 0, 0.63742398974868975, 0.77051324277578925,
+    0.90482705246601958, 0.42577929156507266, 0.24868988716485474, 0.96858316112863108,
+    1, 0, 0.53582679497899655, 0.84432792550201508,
+    0.87630668004386358, 0.48175367410171532, 0.062790519529313527, 0.99802672842827156,
+    1, 0, 0.42577929156507266, 0.90482705246601958,
+    0.84432792550201508, 0.53582679497899666, -0.12533323356430415, 0.99211470131447788,
+    1, 0, 0.30901699437494745, 0.95105651629515353,
+    0.80901699437494745, 0.58778525229247314, -0.30901699437494712, 0.95105651629515364,
+    1, 0, 0.18738131458572474, 0.98228725072868861,
+    0.77051324277578925, 0.63742398974868963, -0.48175367410171505, 0.87630668004386369,
+    1, 0, 0.062790519529313527, 0.99802672842827156,
+    0.72896862742141155, 0.68454710592868862, -0.63742398974868975, 0.77051324277578925,
+    1, 0, -0.062790519529313402, 0.99802672842827156,
+    0.68454710592868862, 0.72896862742141155, -0.77051324277578936, 0.63742398974868952,
+    1, 0, -0.1873813145857246, 0.98228725072868872,
+    0.63742398974868975, 0.77051324277578925, -0.87630668004386358, 0.48175367410171521,
+    1, 0, -0.30901699437494712, 0.95105651629515364,
+    0.58778525229247325, 0.80901699437494734, -0.95105651629515342, 0.30901699437494795,
+    1, 0, -0.42577929156507272, 0.90482705246601947,
+    0.53582679497899655, 0.84432792550201508, -0.99211470131447776, 0.12533323356430454,
+    1, 0, -0.53582679497899688, 0.84432792550201496,
+    0.48175367410171516, 0.87630668004386369, -0.99802672842827156, -0.062790519529313776,
+    1, 0, -0.63742398974868975, 0.77051324277578925,
+    0.42577929156507266, 0.90482705246601958, -0.96858316112863119, -0.24868988716485457,
+    1, 0, -0.72896862742141133, 0.68454710592868884,
+    0.36812455268467809, 0.92977648588825135, -0.90482705246601969, -0.42577929156507227,
+    1, 0, -0.80901699437494734, 0.58778525229247325,
+    0.30901699437494745, 0.95105651629515353, -0.80901699437494778, -0.58778525229247269,
+    1, 0, -0.87630668004386358, 0.48175367410171521,
+    0.24868988716485474, 0.96858316112863108, -0.68454710592868862, -0.72896862742141155,
+    1, 0, -0.92977648588825135, 0.36812455268467814,
+    0.18738131458572474, 0.98228725072868861, -0.5358267949789971, -0.84432792550201485,
+    1, 0, -0.96858316112863097, 0.24868988716485524,
+    0.12533323356430448, 0.99211470131447776, -0.36812455268467781, -0.92977648588825146,
+    1, 0, -0.99211470131447776, 0.12533323356430454,
+    0.062790519529313527, 0.99802672842827156, -0.18738131458572463, -0.98228725072868872,
+};
+__device__ const float coop_twf_100[200] = {
+    1.000000000e+00f, 0.000000000e+00f, 1.000000000e+00f, 0.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 1.000000000e+00f, 0.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 9.921147013e-01f, 1.253332336e-01f,
+    9.980267284e-01f, 6.279051953e-02f, 9.822872507e-01f, 1.873813146e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 9.685831611e-01f, 2.486898872e-01f,
+    9.921147013e-01f, 1.253332336e-01f, 9.297764859e-01f, 3.681245527e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 9.297764859e-01f, 3.681245527e-01f,
+    9.822872507e-01f, 1.873813146e-01f, 8.443279255e-01f, 5.358267950e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 8.763066800e-01f, 4.817536741e-01f,
+    9.685831611e-01f, 2.486898872e-01f, 7.289686274e-01f, 6.845471059e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 8.090169944e-01f, 5.877852523e-01f,
+    9.510565163e-01f, 3.090169944e-01f, 5.877852523e-01f, 8.090169944e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 7.289686274e-01f, 6.845471059e-01f,
+    9.297764859e-01f, 3.681245527e-01f, 4.257792916e-01f, 9.048270525e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 6.374239897e-01f, 7.705132428e-01f,
+    9.048270525e-01f, 4.257792916e-01f, 2.486898872e-01f, 9.685831611e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 5.358267950e-01f, 8.443279255e-01f,
+    8.763066800e-01f, 4.817536741e-01f, 6.279051953e-02f, 9.980267284e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 4.257792916e-01f, 9.048270525e-01f,
+    8.443279255e-01f, 5.358267950e-01f, -1.253332336e-01f, 9.921147013e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 3.090169944e-01f, 9.510565163e-01f,
+    8.090169944e-01f, 5.877852523e-01f, -3.090169944e-01f, 9.510565163e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 1.873813146e-01f, 9.822872507e-01f,
+    7.705132428e-01f, 6.374239897e-01f, -4.817536741e-01f, 8.763066800e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 6.279051953e-02f, 9.980267284e-01f,
+    7.289686274e-01f, 6.845471059e-01f, -6.374239897e-01f, 7.705132428e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -6.279051953e-02f, 9.980267284e-01f,
+    6.845471059e-01f, 7.289686274e-01f, -7.705132428e-01f, 6.374239897e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -1.873813146e-01f, 9.822872507e-01f,
+    6.374239897e-01f, 7.705132428e-01f, -8.763066800e-01f, 4.817536741e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -3.090169944e-01f, 9.510565163e-01f,
+    5.877852523e-01f, 8.090169944e-01f, -9.510565163e-01f, 3.090169944e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -4.257792916e-01f, 9.048270525e-01f,
+    5.358267950e-01f, 8.443279255e-01f, -9.921147013e-01f, 1.253332336e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -5.358267950e-01f, 8.443279255e-01f,
+    4.817536741e-01f, 8.763066800e-01f, -9.980267284e-01f, -6.279051953e-02f,
+    1.000000000e+00f, 0.000000000e+00f, -6.374239897e-01f, 7.705132428e-01f,
+    4.257792916e-01f, 9.048270525e-01f, -9.685831611e-01f, -2.486898872e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -7.289686274e-01f, 6.845471059e-01f,
+    3.681245527e-01f, 9.297764859e-01f, -9.048270525e-01f, -4.257792916e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -8.090169944e-01f, 5.877852523e-01f,
+    3.090169944e-01f, 9.510565163e-01f, -8.090169944e-01f, -5.877852523e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -8.763066800e-01f, 4.817536741e-01f,
+    2.486898872e-01f, 9.685831611e-01f, -6.845471059e-01f, -7.289686274e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.297764859e-01f, 3.681245527e-01f,
+    1.873813146e-01f, 9.822872507e-01f, -5.358267950e-01f, -8.443279255e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.685831611e-01f, 2.486898872e-01f,
+    1.253332336e-01f, 9.921147013e-01f, -3.681245527e-01f, -9.297764859e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.921147013e-01f, 1.253332336e-01f,
+    6.279051953e-02f, 9.980267284e-01f, -1.873813146e-01f, -9.822872507e-01f,
 };
 template <class R, class Op>
 __device__ __forceinline__ void coop_x_line_100(Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {
   const Cplx<R> zero{0, 0};
-  const double* tw = coop_tw_100 + 50 * g;
+  const R* tw = fx_pick<R>(coop_twf_100, coop_twd_100) + 2 * g;
   const int r = g / 2 + 2 * (g % 2);
   Cplx<R> f0;
   { const int x = g * 25 + 0; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f0 = fx_mul(fx_lanes4_inv(in, g), R(tw[0]), R(tw[1])); }
+    f0 = fx_mul(fx_lanes4_inv(in, g), tw[0], tw[1]); }
   Cplx<R> f1;
   { const int x = g * 25 + 1; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f1 = fx_mul(fx_lanes4_inv(in, g), R(tw[2]), R(tw[3])); }
+    f1 = fx_mul(fx_lanes4_inv(in, g), tw[8], tw[9]); }
   Cplx<R> f2;
   { const int x = g * 25 + 2; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f2 = fx_mul(fx_lanes4_inv(in, g), R(tw[4]), R(tw[5])); }
+    f2 = fx_mul(fx_lanes4_inv(in, g), tw[16], tw[17]); }
   Cplx<R> f3;
   { const int x = g * 25 + 3; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f3 = fx_mul(fx_lanes4_inv(in, g), R(tw[6]), R(tw[7])); }
+    f3 = fx_mul(fx_lanes4_inv(in, g), tw[24], tw[25]); }
   Cplx<R> f4;
   { const int x = g * 25 + 4; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f4 = fx_mul(fx_lanes4_inv(in, g), R(tw[8]), R(tw[9])); }
+    f4 = fx_mul(fx_lanes4_inv(in, g), tw[32], tw[33]); }
   Cplx<R> f5;
   { const int x = g * 25 + 5; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f5 = fx_mul(fx_lanes4_inv(in, g), R(tw[10]), R(tw[11])); }
+    f5 = fx_mul(fx_lanes4_inv(in, g), tw[40], tw[41]); }
   Cplx<R> f6;
   { const int x = g * 25 + 6; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f6 = fx_mul(fx_lanes4_inv(in, g), R(tw[12]), R(tw[13])); }
+    f6 = fx_mul(fx_lanes4_inv(in, g), tw[48], tw[49]); }
   Cplx<R> f7;
   { const int x = g * 25 + 7; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f7 = fx_mul(fx_lanes4_inv(in, g), R(tw[14]), R(tw[15])); }
+    f7 = fx_mul(fx_lanes4_inv(in, g), tw[56], tw[57]); }
   Cplx<R> f8;
   { const int x = g * 25 + 8; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f8 = fx_mul(fx_lanes4_inv(in, g), R(tw[16]), R(tw[17])); }
+    f8 = fx_mul(fx_lanes4_inv(in, g), tw[64], tw[65]); }
   Cplx<R> f9;
   { const int x = g * 25 + 9; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f9 = fx_mul(fx_lanes4_inv(in, g), R(tw[18]), R(tw[19])); }
+    f9 = fx_mul(fx_lanes4_inv(in, g), tw[72], tw[73]); }
   Cplx<R> f10;
   { const int x = g * 25 + 10; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f10 = fx_mul(fx_lanes4_inv(in, g), R(tw[20]), R(tw[21])); }
+    f10 = fx_mul(fx_lanes4_inv(in, g), tw[80], tw[81]); }
   Cplx<R> f11;
   { const int x = g * 25 + 11; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f11 = fx_mul(fx_lanes4_inv(in, g), R(tw[22]), R(tw[23])); }
+    f11 = fx_mul(fx_lanes4_inv(in, g), tw[88], tw[89]); }
   Cplx<R> f12;
   { const int x = g * 25 + 12; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f12 = fx_mul(fx_lanes4_inv(in, g), R(tw[24]), R(tw[25])); }
+    f12 = fx_mul(fx_lanes4_inv(in, g), tw[96], tw[97]); }
   Cplx<R> f13;
   { const int x = g * 25 + 13; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f13 = fx_mul(fx_lanes4_inv(in, g), R(tw[26]), R(tw[27])); }
+    f13 = fx_mul(fx_lanes4_inv(in, g), tw[104], tw[105]); }
   Cplx<R> f14;
   { const int x = g * 25 + 14; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f14 = fx_mul(fx_lanes4_inv(in, g), R(tw[28]), R(tw[29])); }
+    f14 = fx_mul(fx_lanes4_inv(in, g), tw[112], tw[113]); }
   Cplx<R> f15;
   { const int x = g * 25 + 15; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f15 = fx_mul(fx_lanes4_inv(in, g), R(tw[30]), R(tw[31])); }
+    f15 = fx_mul(fx_lanes4_inv(in, g), tw[120], tw[121]); }
   Cplx<R> f16;
   { const int x = g * 25 + 16; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f16 = fx_mul(fx_lanes4_inv(in, g), R(tw[32]), R(tw[33])); }
+    f16 = fx_mul(fx_lanes4_inv(in, g), tw[128], tw[129]); }
   Cplx<R> f17;
   { const int x = g * 25 + 17; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f17 = fx_mul(fx_lanes4_inv(in, g), R(tw[34]), R(tw[35])); }
+    f17 = fx_mul(fx_lanes4_inv(in, g), tw[136], tw[137]); }
   Cplx<R> f18;
   { const int x = g * 25 + 18; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f18 = fx_mul(fx_lanes4_inv(in, g), R(tw[36]), R(tw[37])); }
+    f18 = fx_mul(fx_lanes4_inv(in, g), tw[144], tw[145]); }
   Cplx<R> f19;
   { const int x = g * 25 + 19; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f19 = fx_mul(fx_lanes4_inv(in, g), R(tw[38]), R(tw[39])); }
+    f19 = fx_mul(fx_lanes4_inv(in, g), tw[152], tw[153]); }
   Cplx<R> f20;
   { const int x = g * 25 + 20; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f20 = fx_mul(fx_lanes4_inv(in, g), R(tw[40]), R(tw[41])); }
+    f20 = fx_mul(fx_lanes4_inv(in, g), tw[160], tw[161]); }
   Cplx<R> f21;
   { const int x = g * 25 + 21; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f21 = fx_mul(fx_lanes4_inv(in, g), R(tw[42]), R(tw[43])); }
+    f21 = fx_mul(fx_lanes4_inv(in, g), tw[168], tw[169]); }
   Cplx<R> f22;
   { const int x = g * 25 + 22; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f22 = fx_mul(fx_lanes4_inv(in, g), R(tw[44]), R(tw[45])); }
+    f22 = fx_mul(fx_lanes4_inv(in, g), tw[176], tw[177]); }
   Cplx<R> f23;
   { const int x = g * 25 + 23; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f23 = fx_mul(fx_lanes4_inv(in, g), R(tw[46]), R(tw[47])); }
+    f23 = fx_mul(fx_lanes4_inv(in, g), tw[184], tw[185]); }
   Cplx<R> f24;
   { const int x = g * 25 + 24; const Cplx<R> in = mx >= (x < 100 - x ? x : 100 - x) ? b[x * pitch] : zero;
-    f24 = fx_mul(fx_lanes4_inv(in, g), R(tw[48]), R(tw[49])); }
+    f24 = fx_mul(fx_lanes4_inv(in, g), tw[192], tw[193]); }
   fx_r5(f0, f5, f10, f15, f20, R(0.95105651629515353), R(0.58778525229247325));
   fx_r5(f1, f6, f11, f16, f21, R(0.95105651629515353), R(0.58778525229247325)); f6 = fx_mul(f6, R(0.96858316112863108), R(0.24868988716485479)); f11 = fx_mul(f11, R(0.87630668004386358), R(0.48175367410171532)); f16 = fx_mul(f16, R(0.72896862742141155), R(0.68454710592868862)); f21 = fx_mul(f21, R(0.53582679497899655), R(0.84432792550201508));
   fx_r5(f2, f7, f12, f17, f22, R(0.95105651629515353), R(0.58778525229247325)); f7 = fx_mul(f7, R(0.87630668004386358), R(0.48175367410171532)); f12 = fx_mul(f12, R(0.53582679497899655), R(0.84432792550201508)); f17 = fx_mul(f17, R(0.062790519529313527), R(0.99802672842827156)); f22 = fx_mul(f22, R(-0.42577929156507272), R(0.90482705246601947));
@@ -9133,224 +9536,280 @@ __device__ __forceinline__ void coop_x_line_100(Cplx<R>* b, i64 pitch, int mx, i
   f6 = fx_mul(f6, R(0.96858316112863108), R(-0.24868988716485479)); f11 = fx_mul(f11, R(0.87630668004386358), R(-0.48175367410171532)); f16 = fx_mul(f16, R(0.72896862742141155), R(-0.68454710592868862)); f21 = fx_mul(f21, R(0.53582679497899655), R(-0.84432792550201508)); fx_r5(f1, f6, f11, f16, f21, R(-0.95105651629515353), R(-0.58778525229247325));
   fx_r5(f0, f5, f10, f15, f20, R(-0.95105651629515353), R(-0.58778525229247325));
   { const int x = g * 25 + 0;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f0, R(tw[0]), -R(tw[1])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f0, tw[0], -tw[1]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 1;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f1, R(tw[2]), -R(tw[3])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f1, tw[8], -tw[9]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 2;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f2, R(tw[4]), -R(tw[5])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f2, tw[16], -tw[17]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 3;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f3, R(tw[6]), -R(tw[7])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f3, tw[24], -tw[25]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 4;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f4, R(tw[8]), -R(tw[9])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f4, tw[32], -tw[33]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 5;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f5, R(tw[10]), -R(tw[11])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f5, tw[40], -tw[41]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 6;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f6, R(tw[12]), -R(tw[13])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f6, tw[48], -tw[49]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 7;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f7, R(tw[14]), -R(tw[15])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f7, tw[56], -tw[57]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 8;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f8, R(tw[16]), -R(tw[17])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f8, tw[64], -tw[65]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 9;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f9, R(tw[18]), -R(tw[19])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f9, tw[72], -tw[73]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 10;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f10, R(tw[20]), -R(tw[21])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f10, tw[80], -tw[81]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 11;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f11, R(tw[22]), -R(tw[23])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f11, tw[88], -tw[89]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 12;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f12, R(tw[24]), -R(tw[25])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f12, tw[96], -tw[97]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 13;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f13, R(tw[26]), -R(tw[27])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f13, tw[104], -tw[105]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 14;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f14, R(tw[28]), -R(tw[29])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f14, tw[112], -tw[113]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 15;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f15, R(tw[30]), -R(tw[31])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f15, tw[120], -tw[121]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 16;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f16, R(tw[32]), -R(tw[33])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f16, tw[128], -tw[129]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 17;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f17, R(tw[34]), -R(tw[35])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f17, tw[136], -tw[137]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 18;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f18, R(tw[36]), -R(tw[37])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f18, tw[144], -tw[145]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 19;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f19, R(tw[38]), -R(tw[39])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f19, tw[152], -tw[153]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 20;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f20, R(tw[40]), -R(tw[41])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f20, tw[160], -tw[161]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 21;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f21, R(tw[42]), -R(tw[43])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f21, tw[168], -tw[169]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 22;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f22, R(tw[44]), -R(tw[45])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f22, tw[176], -tw[177]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 23;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f23, R(tw[46]), -R(tw[47])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f23, tw[184], -tw[185]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
   { const int x = g * 25 + 24;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f24, R(tw[48]), -R(tw[49])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f24, tw[192], -tw[193]), g);
     if (mx >= (x < 100 - x ? x : 100 - x)) b[x * pitch] = v; }
 }
 
-__device__ __constant__ double coop_tw_108[216] = {
+__device__ const double coop_twd_108[216] = {
     1, 0, 1, 0,
     1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    1, 0, 1, 0,
-    0.99323835774194302, 0.11609291412523023, 0.97304487057982381, 0.23061587074244017,
-    0.93969262078590843, 0.34202014332566871, 0.89363264032341228, 0.44879918020046217,
-    0.83548781141293649, 0.54950897807080601, 0.76604444311897801, 0.64278760968653925,
-    0.6862416378687336, 0.72737364157304862, 0.59715859170278618, 0.80212319275504373,
-    0.50000000000000011, 0.8660254037844386, 0.3960797660391569, 0.918216106880274,
-    0.28680323271109032, 0.9579895123154889, 0.17364817766693041, 0.98480775301220802,
-    0.058144828910475677, 0.99830815827126818, -0.058144828910475774, 0.99830815827126818,
-    -0.17364817766693008, 0.98480775301220813, -0.28680323271109021, 0.9579895123154889,
-    -0.39607976603915679, 0.918216106880274, -0.49999999999999978, 0.86602540378443871,
-    -0.59715859170278596, 0.80212319275504396, -0.68624163786873349, 0.72737364157304885,
-    -0.76604444311897824, 0.64278760968653914, -0.83548781141293627, 0.54950897807080623,
-    -0.89363264032341216, 0.44879918020046233, -0.93969262078590832, 0.34202014332566888,
-    -0.97304487057982381, 0.23061587074244033, -0.99323835774194302, 0.11609291412522993,
-    1, 0, 0.99830815827126818, 0.058144828910475829,
-    0.99323835774194302, 0.11609291412523023, 0.98480775301220802, 0.17364817766693033,
-    0.97304487057982381, 0.23061587074244017, 0.9579895123154889, 0.28680323271109021,
-    0.93969262078590843, 0.34202014332566871, 0.918216106880274, 0.39607976603915679,
-    0.89363264032341228, 0.44879918020046217, 0.86602540378443871, 0.49999999999999994,
-    0.83548781141293649, 0.54950897807080601, 0.80212319275504385, 0.59715859170278618,
-    0.76604444311897801, 0.64278760968653925, 0.72737364157304862, 0.6862416378687336,
-    0.6862416378687336, 0.72737364157304862, 0.64278760968653947, 0.7660444431189779,
-    0.59715859170278618, 0.80212319275504373, 0.54950897807080601, 0.83548781141293638,
-    0.50000000000000011, 0.8660254037844386, 0.44879918020046228, 0.89363264032341216,
-    0.3960797660391569, 0.918216106880274, 0.3420201433256686, 0.93969262078590843,
-    0.28680323271109032, 0.9579895123154889, 0.23061587074244025, 0.97304487057982381,
-    0.17364817766693041, 0.98480775301220802, 0.1160929141252303, 0.99323835774194302,
-    0.058144828910475677, 0.99830815827126818, 1, 0,
-    0.98480775301220802, 0.17364817766693033, 0.93969262078590843, 0.34202014332566871,
-    0.86602540378443871, 0.49999999999999994, 0.76604444311897801, 0.64278760968653925,
-    0.64278760968653947, 0.7660444431189779, 0.50000000000000011, 0.8660254037844386,
-    0.3420201433256686, 0.93969262078590843, 0.17364817766693041, 0.98480775301220802,
-    6.123233995736766e-17, 1, -0.17364817766693008, 0.98480775301220813,
-    -0.34202014332566849, 0.93969262078590843, -0.49999999999999978, 0.86602540378443871,
-    -0.64278760968653936, 0.76604444311897801, -0.76604444311897824, 0.64278760968653914,
-    -0.86602540378443849, 0.50000000000000033, -0.93969262078590832, 0.34202014332566888,
-    -0.98480775301220813, 0.17364817766692983, -1, 1.2246467991473532e-16,
-    -0.98480775301220813, -0.17364817766693003, -0.93969262078590854, -0.34202014332566821,
-    -0.8660254037844386, -0.50000000000000011, -0.76604444311897835, -0.64278760968653892,
-    -0.64278760968653947, -0.7660444431189779, -0.50000000000000044, -0.86602540378443837,
-    -0.34202014332566938, -0.93969262078590821, -0.17364817766693033, -0.98480775301220802,
+    1, 0, 0.99323835774194302, 0.11609291412523023,
+    0.99830815827126818, 0.058144828910475829, 0.98480775301220802, 0.17364817766693033,
+    1, 0, 0.97304487057982381, 0.23061587074244017,
+    0.99323835774194302, 0.11609291412523023, 0.93969262078590843, 0.34202014332566871,
+    1, 0, 0.93969262078590843, 0.34202014332566871,
+    0.98480775301220802, 0.17364817766693033, 0.86602540378443871, 0.49999999999999994,
+    1, 0, 0.89363264032341228, 0.44879918020046217,
+    0.97304487057982381, 0.23061587074244017, 0.76604444311897801, 0.64278760968653925,
+    1, 0, 0.83548781141293649, 0.54950897807080601,
+    0.9579895123154889, 0.28680323271109021, 0.64278760968653947, 0.7660444431189779,
+    1, 0, 0.76604444311897801, 0.64278760968653925,
+    0.93969262078590843, 0.34202014332566871, 0.50000000000000011, 0.8660254037844386,
+    1, 0, 0.6862416378687336, 0.72737364157304862,
+    0.918216106880274, 0.39607976603915679, 0.3420201433256686, 0.93969262078590843,
+    1, 0, 0.59715859170278618, 0.80212319275504373,
+    0.89363264032341228, 0.44879918020046217, 0.17364817766693041, 0.98480775301220802,
+    1, 0, 0.50000000000000011, 0.8660254037844386,
+    0.86602540378443871, 0.49999999999999994, 6.123233995736766e-17, 1,
+    1, 0, 0.3960797660391569, 0.918216106880274,
+    0.83548781141293649, 0.54950897807080601, -0.17364817766693008, 0.98480775301220813,
+    1, 0, 0.28680323271109032, 0.9579895123154889,
+    0.80212319275504385, 0.59715859170278618, -0.34202014332566849, 0.93969262078590843,
+    1, 0, 0.17364817766693041, 0.98480775301220802,
+    0.76604444311897801, 0.64278760968653925, -0.49999999999999978, 0.86602540378443871,
+    1, 0, 0.058144828910475677, 0.99830815827126818,
+    0.72737364157304862, 0.6862416378687336, -0.64278760968653936, 0.76604444311897801,
+    1, 0, -0.058144828910475774, 0.99830815827126818,
+    0.6862416378687336, 0.72737364157304862, -0.76604444311897824, 0.64278760968653914,
+    1, 0, -0.17364817766693008, 0.98480775301220813,
+    0.64278760968653947, 0.7660444431189779, -0.86602540378443849, 0.50000000000000033,
+    1, 0, -0.28680323271109021, 0.9579895123154889,
+    0.59715859170278618, 0.80212319275504373, -0.93969262078590832, 0.34202014332566888,
+    1, 0, -0.39607976603915679, 0.918216106880274,
+    0.54950897807080601, 0.83548781141293638, -0.98480775301220813, 0.17364817766692983,
+    1, 0, -0.49999999999999978, 0.86602540378443871,
+    0.50000000000000011, 0.8660254037844386, -1, 1.2246467991473532e-16,
+    1, 0, -0.59715859170278596, 0.80212319275504396,
+    0.44879918020046228, 0.89363264032341216, -0.98480775301220813, -0.17364817766693003,
+    1, 0, -0.68624163786873349, 0.72737364157304885,
+    0.3960797660391569, 0.918216106880274, -0.93969262078590854, -0.34202014332566821,
+    1, 0, -0.76604444311897824, 0.64278760968653914,
+    0.3420201433256686, 0.93969262078590843, -0.8660254037844386, -0.50000000000000011,
+    1, 0, -0.83548781141293627, 0.54950897807080623,
+    0.28680323271109032, 0.9579895123154889, -0.76604444311897835, -0.64278760968653892,
+    1, 0, -0.89363264032341216, 0.44879918020046233,
+    0.23061587074244025, 0.97304487057982381, -0.64278760968653947, -0.7660444431189779,
+    1, 0, -0.93969262078590832, 0.34202014332566888,
+    0.17364817766693041, 0.98480775301220802, -0.50000000000000044, -0.86602540378443837,
+    1, 0, -0.97304487057982381, 0.23061587074244033,
+    0.1160929141252303, 0.99323835774194302, -0.34202014332566938, -0.93969262078590821,
+    1, 0, -0.99323835774194302, 0.11609291412522993,
+    0.058144828910475677, 0.99830815827126818, -0.17364817766693033, -0.98480775301220802,
+};
+__device__ const float coop_twf_108[216] = {
+    1.000000000e+00f, 0.000000000e+00f, 1.000000000e+00f, 0.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 1.000000000e+00f, 0.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 9.932383577e-01f, 1.160929141e-01f,
+    9.983081583e-01f, 5.814482891e-02f, 9.848077530e-01f, 1.736481777e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 9.730448706e-01f, 2.306158707e-01f,
+    9.932383577e-01f, 1.160929141e-01f, 9.396926208e-01f, 3.420201433e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 9.396926208e-01f, 3.420201433e-01f,
+    9.848077530e-01f, 1.736481777e-01f, 8.660254038e-01f, 5.000000000e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 8.936326403e-01f, 4.487991802e-01f,
+    9.730448706e-01f, 2.306158707e-01f, 7.660444431e-01f, 6.427876097e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 8.354878114e-01f, 5.495089781e-01f,
+    9.579895123e-01f, 2.868032327e-01f, 6.427876097e-01f, 7.660444431e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 7.660444431e-01f, 6.427876097e-01f,
+    9.396926208e-01f, 3.420201433e-01f, 5.000000000e-01f, 8.660254038e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 6.862416379e-01f, 7.273736416e-01f,
+    9.182161069e-01f, 3.960797660e-01f, 3.420201433e-01f, 9.396926208e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 5.971585917e-01f, 8.021231928e-01f,
+    8.936326403e-01f, 4.487991802e-01f, 1.736481777e-01f, 9.848077530e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 5.000000000e-01f, 8.660254038e-01f,
+    8.660254038e-01f, 5.000000000e-01f, 6.123233996e-17f, 1.000000000e+00f,
+    1.000000000e+00f, 0.000000000e+00f, 3.960797660e-01f, 9.182161069e-01f,
+    8.354878114e-01f, 5.495089781e-01f, -1.736481777e-01f, 9.848077530e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 2.868032327e-01f, 9.579895123e-01f,
+    8.021231928e-01f, 5.971585917e-01f, -3.420201433e-01f, 9.396926208e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 1.736481777e-01f, 9.848077530e-01f,
+    7.660444431e-01f, 6.427876097e-01f, -5.000000000e-01f, 8.660254038e-01f,
+    1.000000000e+00f, 0.000000000e+00f, 5.814482891e-02f, 9.983081583e-01f,
+    7.273736416e-01f, 6.862416379e-01f, -6.427876097e-01f, 7.660444431e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -5.814482891e-02f, 9.983081583e-01f,
+    6.862416379e-01f, 7.273736416e-01f, -7.660444431e-01f, 6.427876097e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -1.736481777e-01f, 9.848077530e-01f,
+    6.427876097e-01f, 7.660444431e-01f, -8.660254038e-01f, 5.000000000e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -2.868032327e-01f, 9.579895123e-01f,
+    5.971585917e-01f, 8.021231928e-01f, -9.396926208e-01f, 3.420201433e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -3.960797660e-01f, 9.182161069e-01f,
+    5.495089781e-01f, 8.354878114e-01f, -9.848077530e-01f, 1.736481777e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -5.000000000e-01f, 8.660254038e-01f,
+    5.000000000e-01f, 8.660254038e-01f, -1.000000000e+00f, 1.224646799e-16f,
+    1.000000000e+00f, 0.000000000e+00f, -5.971585917e-01f, 8.021231928e-01f,
+    4.487991802e-01f, 8.936326403e-01f, -9.848077530e-01f, -1.736481777e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -6.862416379e-01f, 7.273736416e-01f,
+    3.960797660e-01f, 9.182161069e-01f, -9.396926208e-01f, -3.420201433e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -7.660444431e-01f, 6.427876097e-01f,
+    3.420201433e-01f, 9.396926208e-01f, -8.660254038e-01f, -5.000000000e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -8.354878114e-01f, 5.495089781e-01f,
+    2.868032327e-01f, 9.579895123e-01f, -7.660444431e-01f, -6.427876097e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -8.936326403e-01f, 4.487991802e-01f,
+    2.306158707e-01f, 9.730448706e-01f, -6.427876097e-01f, -7.660444431e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.396926208e-01f, 3.420201433e-01f,
+    1.736481777e-01f, 9.848077530e-01f, -5.000000000e-01f, -8.660254038e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.730448706e-01f, 2.306158707e-01f,
+    1.160929141e-01f, 9.932383577e-01f, -3.420201433e-01f, -9.396926208e-01f,
+    1.000000000e+00f, 0.000000000e+00f, -9.932383577e-01f, 1.160929141e-01f,
+    5.814482891e-02f, 9.983081583e-01f, -1.736481777e-01f, -9.848077530e-01f,
 };
 template <class R, class Op>
 __device__ __forceinline__ void coop_x_line_108(Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {
   const Cplx<R> zero{0, 0};
-  const double* tw = coop_tw_108 + 54 * g;
+  const R* tw = fx_pick<R>(coop_twf_108, coop_twd_108) + 2 * g;
   const int r = g / 2 + 2 * (g % 2);
   Cplx<R> f0;
   { const int x = g * 27 + 0; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f0 = fx_mul(fx_lanes4_inv(in, g), R(tw[0]), R(tw[1])); }
+    f0 = fx_mul(fx_lanes4_inv(in, g), tw[0], tw[1]); }
   Cplx<R> f1;
   { const int x = g * 27 + 1; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f1 = fx_mul(fx_lanes4_inv(in, g), R(tw[2]), R(tw[3])); }
+    f1 = fx_mul(fx_lanes4_inv(in, g), tw[8], tw[9]); }
   Cplx<R> f2;
   { const int x = g * 27 + 2; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f2 = fx_mul(fx_lanes4_inv(in, g), R(tw[4]), R(tw[5])); }
+    f2 = fx_mul(fx_lanes4_inv(in, g), tw[16], tw[17]); }
   Cplx<R> f3;
   { const int x = g * 27 + 3; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f3 = fx_mul(fx_lanes4_inv(in, g), R(tw[6]), R(tw[7])); }
+    f3 = fx_mul(fx_lanes4_inv(in, g), tw[24], tw[25]); }
   Cplx<R> f4;
   { const int x = g * 27 + 4; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f4 = fx_mul(fx_lanes4_inv(in, g), R(tw[8]), R(tw[9])); }
+    f4 = fx_mul(fx_lanes4_inv(in, g), tw[32], tw[33]); }
   Cplx<R> f5;
   { const int x = g * 27 + 5; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f5 = fx_mul(fx_lanes4_inv(in, g), R(tw[10]), R(tw[11])); }
+    f5 = fx_mul(fx_lanes4_inv(in, g), tw[40], tw[41]); }
   Cplx<R> f6;
   { const int x = g * 27 + 6; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f6 = fx_mul(fx_lanes4_inv(in, g), R(tw[12]), R(tw[13])); }
+    f6 = fx_mul(fx_lanes4_inv(in, g), tw[48], tw[49]); }
   Cplx<R> f7;
   { const int x = g * 27 + 7; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f7 = fx_mul(fx_lanes4_inv(in, g), R(tw[14]), R(tw[15])); }
+    f7 = fx_mul(fx_lanes4_inv(in, g), tw[56], tw[57]); }
   Cplx<R> f8;
   { const int x = g * 27 + 8; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f8 = fx_mul(fx_lanes4_inv(in, g), R(tw[16]), R(tw[17])); }
+    f8 = fx_mul(fx_lanes4_inv(in, g), tw[64], tw[65]); }
   Cplx<R> f9;
   { const int x = g * 27 + 9; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f9 = fx_mul(fx_lanes4_inv(in, g), R(tw[18]), R(tw[19])); }
+    f9 = fx_mul(fx_lanes4_inv(in, g), tw[72], tw[73]); }
   Cplx<R> f10;
   { const int x = g * 27 + 10; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f10 = fx_mul(fx_lanes4_inv(in, g), R(tw[20]), R(tw[21])); }
+    f10 = fx_mul(fx_lanes4_inv(in, g), tw[80], tw[81]); }
   Cplx<R> f11;
   { const int x = g * 27 + 11; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f11 = fx_mul(fx_lanes4_inv(in, g), R(tw[22]), R(tw[23])); }
+    f11 = fx_mul(fx_lanes4_inv(in, g), tw[88], tw[89]); }
   Cplx<R> f12;
   { const int x = g * 27 + 12; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f12 = fx_mul(fx_lanes4_inv(in, g), R(tw[24]), R(tw[25])); }
+    f12 = fx_mul(fx_lanes4_inv(in, g), tw[96], tw[97]); }
   Cplx<R> f13;
   { const int x = g * 27 + 13; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f13 = fx_mul(fx_lanes4_inv(in, g), R(tw[26]), R(tw[27])); }
+    f13 = fx_mul(fx_lanes4_inv(in, g), tw[104], tw[105]); }
   Cplx<R> f14;
   { const int x = g * 27 + 14; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f14 = fx_mul(fx_lanes4_inv(in, g), R(tw[28]), R(tw[29])); }
+    f14 = fx_mul(fx_lanes4_inv(in, g), tw[112], tw[113]); }
   Cplx<R> f15;
   { const int x = g * 27 + 15; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f15 = fx_mul(fx_lanes4_inv(in, g), R(tw[30]), R(tw[31])); }
+    f15 = fx_mul(fx_lanes4_inv(in, g), tw[120], tw[121]); }
   Cplx<R> f16;
   { const int x = g * 27 + 16; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f16 = fx_mul(fx_lanes4_inv(in, g), R(tw[32]), R(tw[33])); }
+    f16 = fx_mul(fx_lanes4_inv(in, g), tw[128], tw[129]); }
   Cplx<R> f17;
   { const int x = g * 27 + 17; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f17 = fx_mul(fx_lanes4_inv(in, g), R(tw[34]), R(tw[35])); }
+    f17 = fx_mul(fx_lanes4_inv(in, g), tw[136], tw[137]); }
   Cplx<R> f18;
   { const int x = g * 27 + 18; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f18 = fx_mul(fx_lanes4_inv(in, g), R(tw[36]), R(tw[37])); }
+    f18 = fx_mul(fx_lanes4_inv(in, g), tw[144], tw[145]); }
   Cplx<R> f19;
   { const int x = g * 27 + 19; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f19 = fx_mul(fx_lanes4_inv(in, g), R(tw[38]), R(tw[39])); }
+    f19 = fx_mul(fx_lanes4_inv(in, g), tw[152], tw[153]); }
   Cplx<R> f20;
   { const int x = g * 27 + 20; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f20 = fx_mul(fx_lanes4_inv(in, g), R(tw[40]), R(tw[41])); }
+    f20 = fx_mul(fx_lanes4_inv(in, g), tw[160], tw[161]); }
   Cplx<R> f21;
   { const int x = g * 27 + 21; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f21 = fx_mul(fx_lanes4_inv(in, g), R(tw[42]), R(tw[43])); }
+    f21 = fx_mul(fx_lanes4_inv(in, g), tw[168], tw[169]); }
   Cplx<R> f22;
   { const int x = g * 27 + 22; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f22 = fx_mul(fx_lanes4_inv(in, g), R(tw[44]), R(tw[45])); }
+    f22 = fx_mul(fx_lanes4_inv(in, g), tw[176], tw[177]); }
   Cplx<R> f23;
   { const int x = g * 27 + 23; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f23 = fx_mul(fx_lanes4_inv(in, g), R(tw[46]), R(tw[47])); }
+    f23 = fx_mul(fx_lanes4_inv(in, g), tw[184], tw[185]); }
   Cplx<R> f24;
   { const int x = g * 27 + 24; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f24 = fx_mul(fx_lanes4_inv(in, g), R(tw[48]), R(tw[49])); }
+    f24 = fx_mul(fx_lanes4_inv(in, g), tw[192], tw[193]); }
   Cplx<R> f25;
   { const int x = g * 27 + 25; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f25 = fx_mul(fx_lanes4_inv(in, g), R(tw[50]), R(tw[51])); }
+    f25 = fx_mul(fx_lanes4_inv(in, g), tw[200], tw[201]); }
   Cplx<R> f26;
   { const int x = g * 27 + 26; const Cplx<R> in = mx >= (x < 108 - x ? x : 108 - x) ? b[x * pitch] : zero;
-    f26 = fx_mul(fx_lanes4_inv(in, g), R(tw[52]), R(tw[53])); }
+    f26 = fx_mul(fx_lanes4_inv(in, g), tw[208], tw[209]); }
   fx_r3(f0, f9, f18, R(0.8660254037844386));
   fx_r3(f1, f10, f19, R(0.8660254037844386)); f10 = fx_mul(f10, R(0.97304487057982381), R(0.23061587074244017)); f19 = fx_mul(f19, R(0.89363264032341228), R(0.44879918020046217));
   fx_r3(f2, f11, f20, R(0.8660254037844386)); f11 = fx_mul(f11, R(0.89363264032341228), R(0.44879918020046217)); f20 = fx_mul(f20, R(0.59715859170278618), R(0.80212319275504373));
@@ -9433,85 +9892,85 @@ __device__ __forceinline__ void coop_x_line_108(Cplx<R>* b, i64 pitch, int mx, i
   f10 = fx_mul(f10, R(0.97304487057982381), R(-0.23061587074244017)); f19 = fx_mul(f19, R(0.89363264032341228), R(-0.44879918020046217)); fx_r3(f1, f10, f19, R(-0.8660254037844386));
   fx_r3(f0, f9, f18, R(-0.8660254037844386));
   { const int x = g * 27 + 0;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f0, R(tw[0]), -R(tw[1])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f0, tw[0], -tw[1]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 1;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f1, R(tw[2]), -R(tw[3])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f1, tw[8], -tw[9]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 2;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f2, R(tw[4]), -R(tw[5])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f2, tw[16], -tw[17]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 3;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f3, R(tw[6]), -R(tw[7])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f3, tw[24], -tw[25]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 4;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f4, R(tw[8]), -R(tw[9])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f4, tw[32], -tw[33]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 5;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f5, R(tw[10]), -R(tw[11])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f5, tw[40], -tw[41]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 6;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f6, R(tw[12]), -R(tw[13])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f6, tw[48], -tw[49]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 7;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f7, R(tw[14]), -R(tw[15])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f7, tw[56], -tw[57]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 8;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f8, R(tw[16]), -R(tw[17])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f8, tw[64], -tw[65]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 9;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f9, R(tw[18]), -R(tw[19])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f9, tw[72], -tw[73]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 10;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f10, R(tw[20]), -R(tw[21])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f10, tw[80], -tw[81]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 11;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f11, R(tw[22]), -R(tw[23])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f11, tw[88], -tw[89]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 12;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f12, R(tw[24]), -R(tw[25])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f12, tw[96], -tw[97]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 13;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f13, R(tw[26]), -R(tw[27])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f13, tw[104], -tw[105]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 14;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f14, R(tw[28]), -R(tw[29])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f14, tw[112], -tw[113]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 15;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f15, R(tw[30]), -R(tw[31])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f15, tw[120], -tw[121]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 16;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f16, R(tw[32]), -R(tw[33])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f16, tw[128], -tw[129]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 17;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f17, R(tw[34]), -R(tw[35])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f17, tw[136], -tw[137]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 18;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f18, R(tw[36]), -R(tw[37])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f18, tw[144], -tw[145]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 19;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f19, R(tw[38]), -R(tw[39])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f19, tw[152], -tw[153]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 20;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f20, R(tw[40]), -R(tw[41])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f20, tw[160], -tw[161]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 21;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f21, R(tw[42]), -R(tw[43])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f21, tw[168], -tw[169]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 22;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f22, R(tw[44]), -R(tw[45])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f22, tw[176], -tw[177]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 23;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f23, R(tw[46]), -R(tw[47])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f23, tw[184], -tw[185]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 24;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f24, R(tw[48]), -R(tw[49])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f24, tw[192], -tw[193]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 25;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f25, R(tw[50]), -R(tw[51])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f25, tw[200], -tw[201]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
   { const int x = g * 27 + 26;
-    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f26, R(tw[52]), -R(tw[53])), g);
+    const Cplx<R> v = fx_lanes4_fwd(fx_mul(f26, tw[208], -tw[209]), g);
     if (mx >= (x < 108 - x ? x : 108 - x)) b[x * pitch] = v; }
 }
 

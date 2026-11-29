@@ -70,7 +70,7 @@ void System::set_d(const std::string& key, double v) {
     if (params.scf.start_mag.size() <= i) params.scf.start_mag.resize(i + 1, 0.0);
     params.scf.start_mag[i] = v;
   }
-  else LDFT_FAIL("unknown real parameter '" << key << "'");
+  else LDFT_FAIL("unknown parameter '" << key << "'");
 }
 
 void System::set_i(const std::string& key, int v) {
@@ -139,7 +139,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "seed") params.scf.seed = static_cast<unsigned>(v);
   else if (key == "verbose") params.scf.verbose = v != 0;
   else if (key == "nspin") params.nspin = v;
-  else LDFT_FAIL("unknown integer parameter '" << key << "'");
+  else set_d(key, static_cast<double>(v));  // a whole number for a real parameter (mix_kerker_q0=0)
 }
 
 void System::set_s(const std::string& key, const std::string& v) {

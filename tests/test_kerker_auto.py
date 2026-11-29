@@ -26,7 +26,7 @@ def h2_box(box=16.0):
 @pytest.mark.parametrize("case,build,run,q0,alpha", [
     ("si64", {}, {}, 0.65, 0.9),
     ("si64", {}, dict(mix_alpha=0.7), 0.65, 0.7),
-    ("si64", {}, dict(mix_kerker_q0=0.0), 0.0, 0.6),
+    ("si64", {}, dict(mix_kerker_q0=0), 0.0, 0.6),  # a whole number for a real parameter
     ("si64", {}, dict(mix_kerker_q0=0.3), 0.3, 0.9),
     ("si64", dict(smearing="gaussian"), dict(smearing_width=0.01), 0.0, 0.6),
     ("si8", {}, {}, 0.0, 0.6),

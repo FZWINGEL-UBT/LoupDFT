@@ -156,24 +156,26 @@ def generate_coop(n):
     h = n // q
     stages, order = plan(h)
     res = [0, 2, 1, 3] if q == 4 else [0, 1]
-    tw = []
-    for g in range(q):
-        for k in range(h):
+    tw = []  # [k][group][re, im]: the q values of one k next to each other
+    for k in range(h):
+        for g in range(q):
             a = 2 * math.pi * k * res[g] / n
             tw += [math.cos(a), math.sin(a)]
-    out = [f"__device__ __constant__ double coop_tw_{n}[{2 * q * h}] = {{"]
-    for i in range(0, len(tw), 4):
-        out.append("    " + ", ".join(f"{v:.17g}" for v in tw[i:i + 4]) + ",")
-    out.append("};")
+    out = []
+    for kind, fmt in (("double", "{:.17g}"), ("float", "{:.9e}f")):
+        out.append(f"__device__ const {kind} coop_tw{kind[0]}_{n}[{2 * q * h}] = {{")
+        for i in range(0, len(tw), 4):
+            out.append("    " + ", ".join(fmt.format(v) for v in tw[i:i + 4]) + ",")
+        out.append("};")
     out += ["template <class R, class Op>",
             f"__device__ __forceinline__ void coop_x_line_{n}(Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {{",
             "  const Cplx<R> zero{0, 0};",
-            f"  const double* tw = coop_tw_{n} + {2 * h} * g;",
+            f"  const R* tw = fx_pick<R>(coop_twf_{n}, coop_twd_{n}) + 2 * g;",
             f"  const int r = {'g / 2 + 2 * (g % 2)' if q == 4 else 'g'};"]
     for k in range(h):
         out.append(f"  Cplx<R> f{k};")
         out.append(f"  {{ const int x = g * {h} + {k}; const Cplx<R> in = mx >= (x < {n} - x ? x : {n} - x) ? b[x * pitch] : zero;")
-        out.append(f"    f{k} = fx_mul(fx_lanes{q}_inv(in, g), R(tw[{2 * k}]), R(tw[{2 * k + 1}])); }}")
+        out.append(f"    f{k} = fx_mul(fx_lanes{q}_inv(in, g), tw[{2 * q * k}], tw[{2 * q * k + 1}]); }}")
     for st in stages:
         out.append("  " + " ".join(stage_lines(st, +1)))
     for j, x in enumerate(order):
@@ -182,7 +184,7 @@ def generate_coop(n):
         out.append("  " + " ".join(stage_lines(st, -1)))
     for k in range(h):
         out.append(f"  {{ const int x = g * {h} + {k};")
-        out.append(f"    const Cplx<R> v = fx_lanes{q}_fwd(fx_mul(f{k}, R(tw[{2 * k}]), -R(tw[{2 * k + 1}])), g);")
+        out.append(f"    const Cplx<R> v = fx_lanes{q}_fwd(fx_mul(f{k}, tw[{2 * q * k}], -tw[{2 * q * k + 1}]), g);")
         out.append(f"    if (mx >= (x < {n} - x ? x : {n} - x)) b[x * pitch] = v; }}")
     out.append("}")
     return "\n".join(out)
@@ -245,6 +247,10 @@ __device__ __forceinline__ void fx_r5(Cplx<R>& a, Cplx<R>& b, Cplx<R>& c, Cplx<R
 }
 
 // Lane-split lines (coop_x_line_<n>): the first stage across the lane groups of a warp.
+template <class R> __device__ __forceinline__ const R* fx_pick(const float* f, const double* d) {
+  if constexpr (sizeof(R) == sizeof(float)) return f;
+  else return d;
+}
 template <class R> __device__ __forceinline__ Cplx<R> fx_shfl(Cplx<R> v, int mask) {
   return {__shfl_xor_sync(0xffffffffu, v.re, mask), __shfl_xor_sync(0xffffffffu, v.im, mask)};
 }

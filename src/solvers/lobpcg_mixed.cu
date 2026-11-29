@@ -110,16 +110,27 @@ void LobpcgMixed::direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* 
   const c32 one_s{1, 0}, zero_s{0, 0};
   wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one_s, xs_, npw, sx, tp_, npw, sx, zero_s, cross, nb, sg, nks);
   subtract_single(dev_, small, cx, cross);
-  wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cx, nb, sg, zero, t1_, npw, sx, nks);
-  wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, cx, nb, sg, zero, t2_, npw, sx, nks);
+  {
+    ScopedTimer t(dev_, "tail: direct, X c and H X c (double GEMM)");
+    wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cx, nb, sg, zero, t1_, npw, sx, nks);
+    wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, cx, nb, sg, zero, t2_, npw, sx, nks);
+  }
   add_single(dev_, n, t1_, t2_, tp_, thp_);
-  wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, t1_, npw, sx, t1_, npw, sx, zero, gram, nb, sg, nks);
-  const int bad = cholesky_inverse(dev_, gram, nb, nks, real, inverse);
-  LDFT_REQUIRE(bad == 0, "LOBPCG: the updated block lost its rank in " << bad << " channels");
-  const double dev2 = minus_unit(dev_, nb, nks, inverse, correction);
+  {
+    ScopedTimer t(dev_, "tail: direct, Gram (double GEMM)");
+    wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, t1_, npw, sx, t1_, npw, sx, zero, gram, nb, sg, nks);
+  }
+  double dev2 = 0.0;
+  {
+    ScopedTimer t(dev_, "tail: direct, Cholesky and inverse");
+    const int bad = cholesky_inverse(dev_, gram, nb, nks, real, inverse);
+    LDFT_REQUIRE(bad == 0, "LOBPCG: the updated block lost its rank in " << bad << " channels");
+    dev2 = minus_unit(dev_, nb, nks, inverse, correction);
+  }
   LDFT_REQUIRE(std::isfinite(dev2), "LOBPCG: the updated block's normalisation is not finite");
   if (dev2 > 1e-10) {
     // far from the unit matrix: X' = Y R^-1 in double precision (the old X and H X are no longer needed)
+    ScopedTimer t(dev_, "tail: direct, far from the unit matrix (double GEMM)");
     wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, t1_, npw, sx, inverse, nb, sg, zero, x_, npw, sx, nks);
     wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, t2_, npw, sx, inverse, nb, sg, zero, hx_, npw, sx, nks);
     return;
