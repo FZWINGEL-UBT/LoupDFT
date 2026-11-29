@@ -391,9 +391,11 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
   Arena& ar = dev_.arena();
   double* d_norm = ar.alloc<double>(nvec);
   double* d_ekin = ar.alloc_zero<double>(nvec);
-  // search directions from the Hamiltonian's diagonal (not with an overlap: its diagonal would enter)
+  // search directions from the Hamiltonian's diagonal, also with an overlap: the kinetic and mean-field
+  // terms alone (adding the projector diagonals of D and q, Quantum ESPRESSO's h_diag - e s_diag, changed
+  // the steps by one either way on Si2 and Si8 PAW), against the kinetic one 26 -> 20 and 31 -> 22 steps
   const double eta = opt.precond_eta;
-  const double* av = eta > 0.0 && !ham_.has_overlap() && ham_.veff() ? ham_.field_means() : nullptr;
+  const double* av = eta > 0.0 && ham_.veff() ? ham_.field_means() : nullptr;
   const int mmax = 3 * nb;
   C* hs = ar.alloc<C>(static_cast<i64>(nks) * mmax * mmax);
   C* cc = ar.alloc<C>(nks * sg);

@@ -125,7 +125,8 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
 - **Search directions from the Hamiltonian's diagonal.** Not in the blueprint (which names the kinetic
   preconditioner): the LOBPCG residuals are preconditioned with 1 / [eta + (d + hypot(d, eta)) / 2],
   d = T (1 + <v_tau>) + <veff> - eps_band, eta = 0.3 Ha, once the occupations are known and none is
-  fractional (`precond`; seventh review). Section 9 has what it gains and where it does not.
+  fractional (`precond`; seventh review), with an ultrasoft or PAW overlap as well (the kinetic and
+  mean-field terms only; section 10, PAW). Section 9 has what it gains and where it does not.
 - **A search block narrower than the bands.** In the double-precision tail the eigensolver searches only
   along the bands that still have something to gain (`shrink`; fourth review), and the single-precision
   solver makes its search vectors orthonormal in the small Rayleigh-Ritz problem instead of as tall
@@ -1161,7 +1162,7 @@ way down.
 - The old rule ended a solve once the residual rose by half after the second iteration. Here it cut every
   solve after three iterations: 45 SCF steps.
 - With an overlap, a solve now ends when the residual exceeds ten times its smallest value: 26 steps (25 on
-  the gate's mesh, 7808 H applications).
+  the gate's mesh, 7808 H applications); 20 with the diagonal preconditioner (below).
 - Without any rule, a fixed-potential solve reaches 1.5e-10 and then collapses (0.5 within 30 iterations).
   The ten-times rule stops it at 2.3e-9.
 
@@ -1205,9 +1206,23 @@ The one-centre spin XC now follows QE's conventions where they differ from the p
 - the correlation gradient correction with zeta kept within 1 - 1e-6, none at n <= 1e-6 or |grad n| <= 1e-6.
 They change nothing measurable in these cases (no negative spin density occurs), but they are QE's.
 
+Search directions with an overlap (29 Nov 2026, later). The Hamiltonian-diagonal preconditioner had been
+left off with an overlap, which left the kinetic one. Steps and H applications to 1e-11 Ha:
+
+| Case | Kinetic (old) | Diagonal: kinetic and mean field | Diagonal plus D and q of the projectors |
+|---|---|---|---|
+| Si2 PAW, 2x2x2 | 26, 8128 | 20, 6208 | 21, 6400 |
+| Si8 PAW (random 0.01 shifts), 2x2x2 | 31, 24800 | 22, 17440 | 21, 16640 |
+| Fe2 PAW spin (metal, forced on) | 25, 34560 | 26, 35328 | 25, 34176 |
+| Au ultrasoft (metal, forced on) | 20, 3840 | 22, 4400 | 20, 4240 |
+
+The third column is QE's h_diag - eps s_diag, with D^spin_ij and q_ij weighted by Re(beta_i conj beta_j)
+per plane wave. It moved the steps by one either way and needs a kernel over every atom's projector pairs
+each solve, so it was not kept. The diagonal is now used with an overlap as without one. The metals keep
+the kinetic preconditioner by the existing rule. QE's Si2 PAW takes 13 steps (CG, its own stopping rule).
+
 Not built or not gated:
 - Meta-GGAs and DFT+U with PAW, and the mixed-precision tail (as for ultrasoft data sets).
-- Speed candidate: a preconditioner with S and D, as QE's h_diag - eps s_diag.
 
 ### Speed candidates not done (state of the late night of 28 Nov 2026)
 
