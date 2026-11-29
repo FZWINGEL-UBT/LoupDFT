@@ -141,8 +141,16 @@ class PawOneCentre {
   double xc_part(const SpeciesData& P, bool ae, const std::vector<double>& rho_lm, std::vector<double>& vxc,
                  bool want_v) const;
   // the XC energy of the points [kbeg, kend) of one part; with want_v the potential, valid below kend - 1
-  double xc_points(const SpeciesData& P, const std::vector<double>& rho_lm, const std::vector<double>& core,
+  double xc_points(const SpeciesData& P, const double* rho_lm, const std::vector<double>& core,
                    std::vector<double>& vxc, bool want_v, int kbeg, int kend) const;
+  // its work on [kbeg, kend) in blocks of 64 points from kbeg: eix[ix] += the points' weighted energies per
+  // direction; with want_v added to vxc the potential's harmonics there without the divergence's radial
+  // part, and (GGA) to h0 and divs h's radial harmonics and the angular divergence ([nspin][l1][mesh] each).
+  // Ranges that start on block boundaries give the whole range's vxc, h0 and divs bit for bit.
+  void xc_range(const SpeciesData& P, const double* rho_lm, const std::vector<double>& core, bool want_v,
+                int kbeg, int kend, double* eix, double* vxc, double* h0, double* divs) const;
+  // vxc -= divs / r^3 + (d h0 / dr) / r^2: the divergence's radial part, on the whole mesh
+  void xc_divergence(const SpeciesData& P, double* vxc, const double* h0, const double* divs) const;
   // D1 of one part added to the atom's block of d: sgn int (p_ij [+ Q_ij]) (vxc + vh)
   void add_d1(int a, const SpeciesData& P, bool ae, const double* vxc, const double* vh, std::vector<double>& d) const;
 
@@ -166,6 +174,7 @@ class PawOneCentre {
   };
   mutable std::vector<Group> groups_;
   mutable std::vector<int> slot_ae_, slot_ps_;  // group * natoms + member
+  mutable std::vector<double> host_scratch_;     // the host share's sums by direction, h0 and divs per part
   double share_ = 1.0;  // the device's fraction of each group's atoms (-1: by the cost model)
   int single_mode_ = 1;
   bool slow_fp64_ = false;  // the device's double precision is slow (fp64_ratio > 4)

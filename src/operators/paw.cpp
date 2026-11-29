@@ -358,22 +358,55 @@ PawOneCentre::PawOneCentre(const std::vector<Species>& species, const AtomList& 
     P.xc_end = std::min(M, std::max(P.kkbeta + 1, last + 2));
     const std::vector<double> none(static_cast<std::size_t>(nspin_) * P.l1 * M, 0.0);
     std::vector<double> unused;
-    P.tail_ae = xc_points(P, none, P.core_ae, unused, false, P.xc_end, M);
-    P.tail_ps = xc_points(P, none, P.core_ps, unused, false, P.xc_end, M);
+    P.tail_ae = xc_points(P, none.data(), P.core_ae, unused, false, P.xc_end, M);
+    P.tail_ps = xc_points(P, none.data(), P.core_ps, unused, false, P.xc_end, M);
   }
 }
 
 double PawOneCentre::xc_part(const SpeciesData& P, bool ae, const std::vector<double>& rho, std::vector<double>& vxc,
                              bool want_v) const {
-  const double e = xc_points(P, rho, ae ? P.core_ae : P.core_ps, vxc, want_v, 0, P.xc_end);
+  const double e = xc_points(P, rho.data(), ae ? P.core_ae : P.core_ps, vxc, want_v, 0, P.xc_end);
   if (want_v)
     for (std::size_t o = 0; o < vxc.size(); o += P.mesh)
       std::fill(vxc.begin() + o + P.kkbeta, vxc.begin() + o + P.mesh, 0.0);
   return e + (ae ? P.tail_ae : P.tail_ps);
 }
 
-double PawOneCentre::xc_points(const SpeciesData& P, const std::vector<double>& rho, const std::vector<double>& core,
+double PawOneCentre::xc_points(const SpeciesData& P, const double* rho, const std::vector<double>& core,
                                std::vector<double>& vxc, bool want_v, int kbeg, int kend) const {
+  const std::size_t n = static_cast<std::size_t>(nspin_) * P.l1 * P.mesh;
+  std::vector<double> eix(P.nx, 0.0), h0, divs;
+  if (want_v) {
+    vxc.assign(n, 0.0);
+    if (gga_) {
+      h0.assign(n, 0.0);
+      divs.assign(n, 0.0);
+    }
+  } else {
+    vxc.clear();
+  }
+  xc_range(P, rho, core, want_v, kbeg, kend, eix.data(), want_v ? vxc.data() : nullptr, h0.data(), divs.data());
+  double energy = 0.0;
+  for (int ix = 0; ix < P.nx; ++ix) energy += P.ww[ix] * eix[ix];
+  if (gga_ && want_v) xc_divergence(P, vxc.data(), h0.data(), divs.data());
+  return energy;
+}
+
+void PawOneCentre::xc_divergence(const SpeciesData& P, double* vxc, const double* h0, const double* divs) const {
+  const int M = P.mesh;
+  const std::size_t sM = M, sl1 = static_cast<std::size_t>(P.l1) * M;
+  std::vector<double> gr(M);
+  for (int s = 0; s < nspin_; ++s)
+    for (int LM = 0; LM < P.l1; ++LM) {
+      double* o = vxc + s * sl1 + LM * sM;
+      const double* dv = divs + s * sl1 + LM * sM;
+      radial_gradient(M, h0 + s * sl1 + LM * sM, P.r.data(), gr.data());
+      for (int k = 0; k < M; ++k) o[k] -= dv[k] / (P.r2[k] * P.r[k]) + gr[k] / P.r2[k];
+    }
+}
+
+void PawOneCentre::xc_range(const SpeciesData& P, const double* rho, const std::vector<double>& core, bool want_v,
+                            int kbeg, int kend, double* eix, double* vxc, double* h0, double* divs) const {
   // The radial mesh in blocks of kBlock points: every array of the directions (densities, gradients, the
   // functional's derivatives, the projected h) is a block's, so that they stay in the core's cache (whole-mesh
   // arrays streamed some 190 MB per atom and part through memory for JTH Si with PBE; 29 Nov 2026). Only the
@@ -386,21 +419,15 @@ double PawOneCentre::xc_points(const SpeciesData& P, const std::vector<double>& 
   const std::size_t sM = M, sl1 = static_cast<std::size_t>(l1) * M;
   constexpr int kHalo = kBlock + 4;  // the densities of a block and its neighbours (the radial stencil)
   std::vector<double> rad(static_cast<std::size_t>(ns) * nx * kHalo), a(kHalo);
-  std::vector<double> grad, hv, h12, ang, h0, divs;
+  std::vector<double> grad, hv, h12, ang;
   std::vector<double> v1(static_cast<std::size_t>(ns) * nx * kBlock);
   if (gga_) {
     grad.resize(static_cast<std::size_t>(ns) * 3 * nx * kBlock);
     hv.resize(static_cast<std::size_t>(ns) * 3 * nx * kBlock);
     h12.resize(static_cast<std::size_t>(2) * l2 * kBlock);
     ang.resize(static_cast<std::size_t>(nx) * kBlock);
-    if (want_v) {
-      h0.assign(static_cast<std::size_t>(ns) * l1 * M, 0.0);    // the radial part of h projected, whole mesh
-      divs.assign(static_cast<std::size_t>(ns) * l1 * M, 0.0);  // the angular divergence projected, whole mesh
-    }
   }
-  std::vector<double> eix(nx, 0.0);
-  if (want_v) vxc.assign(static_cast<std::size_t>(ns) * l1 * M, 0.0);
-  else vxc.clear();
+  // (h0: the radial part of h projected; divs: the angular divergence projected)
   for (int k0 = kbeg; k0 < kend; k0 += kBlock) {
     const int k1 = std::min(kend, k0 + kBlock), nk = k1 - k0;
     // the densities in the directions over [lo, hi): rad[s][ix][k - lo] = sum_LM Y_LM(ix) rho_LM(k)
@@ -413,7 +440,7 @@ double PawOneCentre::xc_points(const SpeciesData& P, const std::vector<double>& 
         const double* y = P.ylm.data() + static_cast<std::size_t>(ix) * l2;
         for (int LM = 0; LM < l1; ++LM) {
           const double c = y[LM];
-          const double* rl = rho.data() + s * sl1 + LM * sM;
+          const double* rl = rho + s * sl1 + LM * sM;
           for (int k = lo; k < hi; ++k) o[k - lo] += c * rl[k];
         }
       }
@@ -449,7 +476,7 @@ double PawOneCentre::xc_points(const SpeciesData& P, const std::vector<double>& 
           const double* dp = P.dylmp.data() + static_cast<std::size_t>(ix) * l2;
           const double* dt = P.dylmt.data() + static_cast<std::size_t>(ix) * l2;
           for (int LM = 1; LM < l1; ++LM) {
-            const double* rl = rho.data() + s * sl1 + LM * sM;
+            const double* rl = rho + s * sl1 + LM * sM;
             for (int k = k0; k < k1; ++k) {
               gp[k - k0] += dp[LM] * rl[k];
               gt[k - k0] += dt[LM] * rl[k];
@@ -492,7 +519,7 @@ double PawOneCentre::xc_points(const SpeciesData& P, const std::vector<double>& 
         const double* y = P.ylm.data() + static_cast<std::size_t>(ix) * l2;
         for (int LM = 0; LM < l1; ++LM) {
           const double c = P.ww[ix] * y[LM];
-          double* o = vxc.data() + s * sl1 + LM * sM + k0;
+          double* o = vxc + s * sl1 + LM * sM + k0;
           for (int kk = 0; kk < nk; ++kk) o[kk] += c * vi[kk];
         }
       }
@@ -507,7 +534,7 @@ double PawOneCentre::xc_points(const SpeciesData& P, const std::vector<double>& 
             const int nlm = c == 0 ? l1 : l2;
             for (int LM = 0; LM < nlm; ++LM) {
               const double w = P.ww[ix] * y[LM];
-              double* o = c == 0 ? h0.data() + s * sl1 + LM * sM + k0
+              double* o = c == 0 ? h0 + s * sl1 + LM * sM + k0
                                  : h12.data() + (static_cast<std::size_t>(c - 1) * l2 + LM) * kBlock;
               for (int kk = 0; kk < nk; ++kk) o[kk] += w * hi_[kk];
             }
@@ -527,7 +554,7 @@ double PawOneCentre::xc_points(const SpeciesData& P, const std::vector<double>& 
           }
         }
         for (int LM = 0; LM < l1; ++LM) {
-          double* dv = divs.data() + s * sl1 + LM * sM + k0;
+          double* dv = divs + s * sl1 + LM * sM + k0;
           for (int ix = 0; ix < nx; ++ix) {
             const double w = P.ww[ix] * P.ylm[static_cast<std::size_t>(ix) * l2 + LM];
             const double* ai = ang.data() + static_cast<std::size_t>(ix) * kBlock;
@@ -537,19 +564,6 @@ double PawOneCentre::xc_points(const SpeciesData& P, const std::vector<double>& 
       }
     }
   }
-  double energy = 0.0;
-  for (int ix = 0; ix < nx; ++ix) energy += P.ww[ix] * eix[ix];
-  if (gga_ && want_v) {
-    std::vector<double> gr(M);
-    for (int s = 0; s < ns; ++s)
-      for (int LM = 0; LM < l1; ++LM) {
-        double* o = vxc.data() + s * sl1 + LM * sM;
-        const double* dv = divs.data() + s * sl1 + LM * sM;
-        radial_gradient(M, h0.data() + s * sl1 + LM * sM, P.r.data(), gr.data());
-        for (int k = 0; k < M; ++k) o[k] -= dv[k] / (P.r2[k] * P.r[k]) + gr[k] / P.r2[k];
-      }
-  }
-  return energy;
 }
 
 void PawOneCentre::pack_becsum(int a, const std::vector<double>& bec, std::vector<double>& bp) const {
@@ -731,9 +745,9 @@ PawEnergy PawOneCentre::evaluate_device(const std::vector<double>& bec, std::vec
   // its own), the others on the host's threads meanwhile (one core left to the device's thread). A fixed
   // share puts share_ of every group's members on the device. The automatic one (share_ < 0) weighs a part
   // by its points times directions, a host thread taking kHostRatio times the device's time for it: the
-  // host takes whole rounds of parts from the end of the list while that shortens the evaluation (Si64 on
-  // 35 threads: 35 of 128; two Si atoms: none). Which part goes where depends only on the data, the share
-  // and the thread count, so results repeat.
+  // host takes the parts from the end of the list, each as two half-range tasks, as many as make the
+  // evaluation shortest (Si64 on 35 threads: about 50 of 128; two Si atoms: none). Which part goes where
+  // depends only on the data, the share and the thread count, so results repeat.
   const int nthreads = std::max(1, omp_get_max_threads() - 1);
   std::vector<int> ndev(groups.size());
   for (std::size_t g = 0; g < groups.size(); ++g) {
@@ -748,15 +762,15 @@ PawEnergy PawOneCentre::evaluate_device(const std::vector<double>& bec, std::vec
     const int nparts = static_cast<int>(cost.size());
     double total = 0.0;
     for (const double c : cost) total += c;
+    // (the host's parts go to its threads as halves of their radial range: rounds of half parts)
     int best_h = 0;
     double best = total;
-    for (int h = std::min(nthreads, nparts); h > 0; h = h == nparts ? 0 : std::min(h + nthreads, nparts)) {
-      double sum = 0.0, top = 0.0;
-      for (int p = nparts - h; p < nparts; ++p) {
-        sum += cost[p];
-        top = std::max(top, cost[p]);
-      }
-      const double t = std::max(total - sum, kHostRatio * std::max(sum / nthreads, top));
+    double sum = 0.0, top = 0.0;
+    for (int h = 1; h <= nparts; ++h) {
+      sum += cost[nparts - h];
+      top = std::max(top, cost[nparts - h]);
+      const double rounds = std::ceil(2.0 * h / nthreads);
+      const double t = std::max(total - sum, kHostRatio * std::max(sum / nthreads, 0.5 * rounds * top));
       if (t < best) {
         best = t;
         best_h = h;
@@ -790,15 +804,61 @@ PawEnergy PawOneCentre::evaluate_device(const std::vector<double>& bec, std::vec
     std::exception_ptr host_error;
     const auto t0 = std::chrono::steady_clock::now();
     try {
-      parallel_tasks(static_cast<int>(host_tasks.size()), [&](int t) {
+      // Each host part in two tasks, the halves of its radial range split on a block boundary (xc_range), so
+      // that the threads' last round is half as long; then per part the energy from both halves' sums by
+      // direction, and the divergence's radial part on the whole mesh. The potential is the whole range's
+      // bit for bit; the energy's sum is split in two.
+      const bool want_v = d != nullptr;
+      const int nh = static_cast<int>(host_tasks.size());
+      std::vector<std::size_t> off(nh + 1, 0);  // each part's scratch in host_scratch_: eix of both halves, h0, divs
+      for (int t = 0; t < nh; ++t) {
+        const SpeciesData& P = data_[groups[host_tasks[t].first].sp];
+        const std::size_t n = static_cast<std::size_t>(nspin_) * P.l1 * P.mesh;
+        off[t + 1] = off[t] + 2 * static_cast<std::size_t>(P.nx) + (want_v && gga_ ? 2 * n : 0);
+      }
+      if (host_scratch_.size() < off[nh]) host_scratch_.resize(off[nh]);
+      auto part_of = [&](int t, const SpeciesData*& P, double*& rho, double*& vxc, std::size_t& n) {
         Group& G = groups[host_tasks[t].first];
         const int j = host_tasks[t].second;
-        const SpeciesData& P = data_[G.sp];
-        const std::size_t n = static_cast<std::size_t>(nspin_) * P.l1 * P.mesh;
-        const std::vector<double> rho(G.rho.begin() + j * n, G.rho.begin() + (j + 1) * n);
-        std::vector<double> vxc;
-        G.exc[j] = xc_part(P, G.ae, rho, vxc, d != nullptr);
-        if (d) std::copy(vxc.begin(), vxc.end(), G.vxc.begin() + j * n);
+        P = &data_[G.sp];
+        n = static_cast<std::size_t>(nspin_) * P->l1 * P->mesh;
+        rho = G.rho.data() + j * n;
+        vxc = want_v ? G.vxc.data() + j * n : nullptr;
+      };
+      parallel_tasks(nh, [&](int t) {
+        const SpeciesData* P;
+        double *rho, *vxc;
+        std::size_t n;
+        part_of(t, P, rho, vxc, n);
+        std::fill(host_scratch_.begin() + off[t], host_scratch_.begin() + off[t + 1], 0.0);
+        if (vxc) std::fill(vxc, vxc + n, 0.0);
+      }, nthreads);
+      parallel_tasks(2 * nh, [&](int task) {
+        const int t = task / 2, half = task % 2;
+        const SpeciesData* P;
+        double *rho, *vxc;
+        std::size_t n;
+        part_of(t, P, rho, vxc, n);
+        const bool ae = groups[host_tasks[t].first].ae;
+        const int mid = std::min(P->xc_end, 64 * ((P->xc_end + 127) / 128));
+        double* s = host_scratch_.data() + off[t];
+        double* h0 = want_v && gga_ ? s + 2 * P->nx : nullptr;
+        xc_range(*P, rho, ae ? P->core_ae : P->core_ps, want_v, half ? mid : 0, half ? P->xc_end : mid,
+                 s + half * P->nx, vxc, h0, h0 ? h0 + n : nullptr);
+      }, nthreads);
+      parallel_tasks(nh, [&](int t) {
+        const SpeciesData* P;
+        double *rho, *vxc;
+        std::size_t n;
+        part_of(t, P, rho, vxc, n);
+        Group& G = groups[host_tasks[t].first];
+        const double* s = host_scratch_.data() + off[t];
+        double e = 0.0;
+        for (int ix = 0; ix < P->nx; ++ix) e += P->ww[ix] * (s[ix] + s[P->nx + ix]);
+        G.exc[host_tasks[t].second] = e + (G.ae ? P->tail_ae : P->tail_ps);
+        if (!vxc) return;
+        if (gga_) xc_divergence(*P, vxc, s + 2 * P->nx, s + 2 * P->nx + n);
+        for (std::size_t o = 0; o < n; o += P->mesh) std::fill(vxc + o + P->kkbeta, vxc + o + P->mesh, 0.0);
       }, nthreads);
     } catch (...) {
       host_error = std::current_exception();

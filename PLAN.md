@@ -260,7 +260,8 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   transforms (section 9: about neutral on the Ada card), the mixer's history at the precision switch
   measured (section 10). 509 tests. The PAW one-centre buffers kept between calls (Si64 PAW -5.5%), and
   the mixer's history emptied when an insulator leaves single precision on the eigenvectors' noise (Si64
-  PAW mean -10% over 10 seeds, norm-conserving cells unchanged).
+  PAW mean -10% over 10 seeds, norm-conserving cells unchanged). The host's share of the one-centre
+  points in half-range tasks (a double-precision call 74 -> 61 ms on Si64).
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -1403,9 +1404,17 @@ Norm-conserving Si64 in the same cell (ONCV, real wavefunctions): 0.96 s.
   zeroed in its own task and the vectors keep their pages. Si64 PAW on leeloo, two alternations: SCF
   3.54-3.57 -> 3.35-3.38 s at the same 15 steps; the single-precision calls 77 instead of 144-170 ms, the
   D1 integrals 24 instead of 63-67 ms.
-- Next: finer host tasks for the double-precision steps (a part's directions split in two: the energy and
-  the projections are sums over directions) would balance the two sides better (ideal about 51 ms a call
-  against 62). The remaining double-precision H X and S X of every solve.
+- Finer host tasks (29 Nov 2026, evening): a host part is two tasks, the halves of its radial range split
+  on a block boundary (`xc_range`: the potential's harmonics, h's projections and the angular divergence
+  of a block depend on that block alone, so the halves give the whole range's potential bit for bit; the
+  energy's sums by direction come in two halves; the divergence's radial derivative follows per part on
+  the whole mesh, `xc_divergence`). The cost model counts rounds of half parts and tries every count of
+  host parts: Si64 on 35 threads puts about 52 of 128 there instead of 35. Leeloo, two alternations
+  against `d695be1`: a double-precision one-centre call 74 -> 61 ms (8 calls 594 -> 486-496 ms), profiled
+  SCF 3.27 -> 3.16-3.17 s at the same 15 steps, forces and stress 0.191 -> 0.177 s.
+- Next: the remaining double-precision H X and S X of every solve (they share B^H X: the projection after
+  orthonormalize_near is (B^H X) R^-1, about 1.3% of Si64 PAW); the functional in pairs of singles for the
+  double-precision steps on cards with slow double precision (the device's points are 0.5 s of 3.2 s).
 
 ### DFT+U with ultrasoft and PAW data sets (29 Nov 2026)
 

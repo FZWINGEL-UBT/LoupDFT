@@ -169,7 +169,7 @@ A file includes only its own layer and lower ones (`tools/check_layers.py`). The
   take the precision schedule and real wavefunctions at Gamma like norm-conserving ones. The PAW one-centre
   exchange and correlation runs on the device, shared with the host's threads where the device's double
   precision is slow, and in single precision during the single-precision SCF steps there (`paw_single`).
-  On the RTX 4000 Ada the one-centre terms still take 0.75 s of a 3.4 s SCF for 64 Si atoms at Gamma
+  On the RTX 4000 Ada the one-centre terms still take 0.6 s of a 3.2 s SCF for 64 Si atoms at Gamma
   (0.73 s norm-conserving).
 - Hubbard projectors other than "atomic" and "ortho-atomic" (Wannier functions, "norm-atomic"), DFT+U+V,
   and Hubbard background shells.
