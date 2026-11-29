@@ -77,6 +77,10 @@ struct ScfOptions {
   // length (23 steps instead of 4 moving back to known positions) -- but repeated at the same potential
   // with the tolerance its density error asks for. 0: every step is mixed.
   double eig_noise_ratio = 5.0;
+  // PAW: 1 evaluates the one-centre energy of every step's output becsum; 0 takes it to first order from
+  // the input's evaluation (which D1 needs anyway) and exactly at the last step only (one evaluation less a
+  // step: 1.5 s of 8.7 s for Si64 at Gamma on an RTX 4000 Ada). The converged energy is the same.
+  int paw_step_energy = 0;
   // With a smearing, the run fails if the highest band is filled beyond this fraction at any k-point:
   // states above it would be occupied too, and the energy is wrong without any other sign of it.
   double max_top_occupation = 1e-3;

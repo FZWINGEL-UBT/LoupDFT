@@ -216,6 +216,24 @@ def test_paw_mixed_precision_tail_matches_double_precision():
     assert np.abs(fd["stress"] - fm["stress"]).max() < 1e-9
 
 
+def test_first_order_step_energies_end_at_the_exact_energy():
+    # paw_step_energy = 0 (default): E_PAW of a step's output becsum to first order from the input's
+    # evaluation, exact at the end; 1: exact at every step. The same steps and the same converged energy;
+    # the step energies differ at second order in B_out - B_in
+    out = {}
+    for mode in (0, 1):
+        with System(kmesh=(2, 2, 2), symmetry=False, **BUILD, **si2()) as s:
+            r = s.scf(**TIGHT, paw_step_energy=mode)
+            assert r["converged"]
+            out[mode] = (r, s.array("energy_history", np.float64, (r["iterations"],)))
+    (r0, h0), (r1, h1) = out[0], out[1]
+    assert r0["iterations"] == r1["iterations"] and r0["h_applications"] == r1["h_applications"]
+    assert abs(r0["energy"] - r1["energy"]) < 1e-12 and abs(r0["e_paw"] - r1["e_paw"]) < 1e-12
+    assert h0[-1] == r0["energy"]
+    assert 0 < np.abs(h0[:-1] - h1[:-1]).max() < 1e-2
+    assert abs(h0[-2] - h1[-2]) < 1e-9
+
+
 def test_paw_with_symmetry_reduced_k_points_equals_the_full_mesh():
     # becsum comes from the irreducible wavefunctions; its symmetrisation completes the one-centre terms
     st = si2(displaced=False)

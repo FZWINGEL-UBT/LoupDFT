@@ -57,6 +57,7 @@ void System::set_d(const std::string& key, double v) {
   else if (key == "eig_tol_floor") params.scf.eig_tol_floor = v;
   else if (key == "eig_tol_factor") params.scf.eig_tol_factor = v;
   else if (key == "eig_noise_ratio") params.scf.eig_noise_ratio = v;
+  else if (key == "paw_step_energy") params.scf.paw_step_energy = v != 0.0;
   else if (key == "precond_eta") params.scf.precond_eta = v;
   else if (key == "fp32_eig_floor_per_ecut") params.scf.fp32_eig_floor_per_ecut = v;
   else if (key == "max_top_occupation") params.scf.max_top_occupation = v;

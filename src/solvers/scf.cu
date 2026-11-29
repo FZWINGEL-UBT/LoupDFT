@@ -317,7 +317,8 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   // PAW: the becsum the one-centre D1 is made from (mixed with the density), D1 itself, and the
   // symmetrised becsum of the output wavefunctions with its one-centre energy
   std::vector<double> pb_in, pb_out, pd1;
-  PawEnergy pe_out;
+  PawEnergy pe_in, pe_out;
+  double d1_in = 0.0, paw_part = 0.0;  // D1(B_in) . B_in; the PAW part of the step's energy
   if (paw_) {
     pb_in = paw_->starting_becsum(opt.start_mag);
     if (restart && paw_out_.size() == pb_in.size()) pb_in = paw_out_;
@@ -377,8 +378,9 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
         aug_->screened_d(veff, dmat_);
         if (paw_) {
           ScopedTimer paw_timer(dev_, "PAW one-centre energy and D1");
-          paw_->evaluate(pb_in, &pd1);
+          pe_in = paw_->evaluate(pb_in, &pd1);
           paw_->symmetrize(pd1);
+          d1_in = paw_->dot(pd1, pb_in);
           for (std::size_t i = 0; i < dmat_.size(); ++i) dmat_[i] += pd1[i];
         }
         nonlocal_->set_dmat(dmat_);
@@ -443,10 +445,12 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       aug_->add_density(bec_, rho_out);
       res.aug_charge = aug_->charge(bec_);
       if (paw_) {
-        ScopedTimer paw_timer(dev_, "PAW one-centre energy");
         pb_out = bec_;
         paw_->symmetrize(pb_out);  // (the irreducible k-points' becsum completed by the operations)
-        pe_out = paw_->evaluate(pb_out, nullptr);
+        if (opt.paw_step_energy) {
+          ScopedTimer paw_timer(dev_, "PAW one-centre energy");
+          pe_out = paw_->evaluate(pb_out, nullptr);
+        }
       }
     }
     if (ldos) {
@@ -508,12 +512,21 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     res.hubbard_ns = ns_out;
     res.energy = res.e_one + en.hartree + en.xc + res.e_ewald + occ.smearing_term + e_u;
     if (paw_) {
-      // the band energy holds sum D1(B_in) B_out: replaced by E_PAW(B_out) (QE's deband and epaw)
+      // the band energy holds sum D1(B_in) B_out: replaced by E_PAW(B_out) (QE's deband and epaw). Between
+      // the steps (paw_step_energy = 0) E_PAW(B_out) is taken to first order from the input's evaluation,
+      // E_PAW(B_in) + D1(B_in) (B_out - B_in), as in QE's iterations; the last step's exactly (below)
       const double dc = paw_->dot(pd1, pb_out);
       res.e_one -= dc;
-      res.energy += pe_out.total - dc;
-      res.e_paw = pe_out.total;
-      res.paw = pe_out;
+      if (opt.paw_step_energy) {
+        paw_part = pe_out.total - dc;
+        res.e_paw = pe_out.total;
+        res.paw = pe_out;
+      } else {
+        paw_part = pe_in.total - d1_in;
+        res.e_paw = pe_in.total + dc - d1_in;
+        res.paw = pe_in;
+      }
+      res.energy += paw_part;
     }
     res.fermi = occ.fermi;
     res.rho_err = rho_err;
@@ -605,6 +618,17 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   if (single) {
     promote_();
     waves_single_ = false;
+  }
+  if (paw_ && !opt.paw_step_energy && !pb_out.empty()) {
+    // the last output becsum's E_PAW exactly in place of its first-order value (QE: PAW_potential of the
+    // output becsum once converged)
+    ScopedTimer paw_timer(dev_, "PAW one-centre energy");
+    pe_out = paw_->evaluate(pb_out, nullptr);
+    const double corr = pe_out.total - paw_->dot(pd1, pb_out) - paw_part;
+    res.energy += corr;
+    if (!res.energy_history.empty()) res.energy_history.back() += corr;
+    res.e_paw = pe_out.total;
+    res.paw = pe_out;
   }
   res.h_applications = ham_.napply() - napply0;
   ham_.set_potential(veff_, vtau_);
