@@ -142,6 +142,25 @@ atoms.calc = LoupDFT(pseudopotentials={"Si": "Si_ONCV_PBE-1.1.upf"}, ecut=400.0,
 print(atoms.get_potential_energy(), atoms.get_stress())
 ```
 
+### Cold r²SCAN starts on displaced Si216
+
+For a 3 × 3 × 3 repeat of the conventional eight-atom diamond cell, the following settings
+reduced the cold SCF from 15 to 13 iterations on two independently displaced geometries.
+The comparison used 15 Ha, Γ sampling, 518 bands, mixed precision and disabled symmetry.
+
+```python
+result = silicon216_system.scf(
+    mix_kerker_q0=0.65, mix_alpha=0.9,
+    fp32_until=0.003, eig_tol_factor=0.18, mix_fcc_repeats=3,
+    scf_rtol=1e-9, scf_etol=1e-11,
+)
+```
+
+On Trillian's RTX A4000, median times including setup, forces and stress fell from 29.59 to
+25.24 s and from 28.52 to 25.39 s. With global mixing, the same precision and eigensolver
+schedule took 14 iterations on both cells. On a third displaced Si216 geometry, both versions
+of that schedule took 14 iterations. On smaller LiF cells the FCC fit increased the count.
+
 ## Layout
 
 | Layer | Folder | Holds |
