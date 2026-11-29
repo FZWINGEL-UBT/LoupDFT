@@ -93,8 +93,15 @@ int ldft_system_derivatives(ldft_system* s, int forces, int stress);
  * has, the density carried along with the atoms (integer scf_restarted tells). Fails, changing nothing,
  * if a symmetry operation in use does not map the new positions onto themselves: such positions need a new
  * system. From the second move on the density is extrapolated from the last three geometries (integer
- * parameter restart_history), with restart_waves = 1 the wavefunctions as well (integer waves_extrapolated
- * tells). */
+ * parameter restart_history), with restart_waves = 1 the wavefunctions as well (-1, the default: with an
+ * XL-BOMD step budget, below, unless all its steps are in single precision; integer waves_extrapolated
+ * tells). For dynamics, restart_xl = K (3 to 7) propagates the density instead once K + 1 geometries are
+ * known (dissipative extended-Lagrangian Born-Oppenheimer dynamics, Niklasson 2009: the start of each SCF
+ * follows a time-reversible integration of the earlier starts and outputs); restart_xl_steps = N > 0
+ * then ends each such SCF after at most N steps and accepts its state (integers xl_propagated and
+ * xl_accepted tell; scf_converged stays 0 for an accepted state that did not reach the tolerances), with
+ * restart_xl_fp32 = 1 the steps before the last in single precision, 2 all of them, 0 none (-1, the
+ * default: 1 with fixed occupations, 0 with a smearing). */
 int ldft_system_set_positions(ldft_system* s, const double* frac);
 
 /* After commit and before the first SCF of s: start s from the converged state of source, a system of the
@@ -105,7 +112,8 @@ int ldft_system_set_positions(ldft_system* s, const double* frac);
  * no Hubbard shells. */
 int ldft_system_adopt(ldft_system* s, ldft_system* source);
 
-/* With the integer parameter profile = 1: wall time per phase since commit, one line per phase (name,
+/* With the integer parameter profile = 1: wall time per phase since commit or since profile was last set
+ * (the count starts again), one line per phase (name,
  * calls, seconds), sorted by time. The text stays valid until the next call. */
 const char* ldft_system_profile(ldft_system* s);
 

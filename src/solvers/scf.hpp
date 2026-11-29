@@ -58,13 +58,43 @@ struct ScfOptions {
   // start are set by the density's first error, which the wavefunctions do not change; with the
   // single-precision restart it cost steps (Si64 0.70 -> 0.94 s per geometry, Li54 0.64 -> 1.17 s on an
   // RTX 4000 Ada, PLAN.md section 9), in double precision 3 to 16% fewer H applications at the same steps.
-  int restart_waves = 0;
+  // -1 (the default): 1 for an XL-BOMD step budget (restart_xl_steps) unless all its steps are in single
+  // precision, 0 otherwise. With a fixed number of steps the nearer start is what it saves: NVE Si64, three
+  // steps with the last in double 0.235 -> 0.217 s, two in double 0.314 -> 0.244 s; Li54, three in double
+  // 0.450 -> 0.356 s, at the same fluctuation; one single-precision step tripled the fluctuation.
+  int restart_waves = -1;
   // After a move: hand the wavefunctions back to the single-precision solver for the first steps (until
   // the density error is below fp32_until, as in a cold start) instead of running the whole SCF in the
   // double-precision tail solver. Off by default: the third external review measured 13% on three warm
   // Si64 steps, but from a well-predicted start at tight tolerances it costs steps (Si2 path: 28 instead of
   // 14; the extrapolation test: 16 and 18 instead of 9 and 8).
   bool restart_fp32 = true;
+  // After a move: the dissipative extended-Lagrangian propagation of the density for dynamics (XL-BOMD,
+  // Niklasson et al., J. Chem. Phys. 130, 214109 (2009)). An auxiliary density n, beyond the atoms'
+  // superposition as the extrapolation's, follows
+  //   n_k+1 = 2 n_k - n_k-1 + kappa (d[n_k] - n_k) + alpha sum_m=0..K c_m n_k-m,
+  // where d[n_k] is what the output of the SCF started from n_k has beyond the superposition, and the next
+  // SCF starts from n_k+1. The integration is time-reversible but for the weak dissipation term, so an
+  // error of d[n] does not accumulate along a trajectory as it does when each start is extrapolated from
+  // earlier outputs. restart_xl: the order K (3 to 7; the dissipation is weaker the higher), 0 off. The
+  // first K + 1 geometries start from the extrapolation and fill the history with their outputs.
+  // restart_xl_steps: at most this many SCF steps from a propagated start, the state then accepted as it is
+  // (ScfResult::xl_accepted; 0: to the tolerances).
+  int restart_xl = 0;
+  int restart_xl_steps = 0;
+  // The precision of such a budgeted run: 0 double throughout; 1 single for the steps before the last,
+  // whose solve is in double precision; 2 single throughout (the state promoted to double precision
+  // after it, for forces and stress); -1 (the default) 1 with fixed occupations and 0 with a smearing.
+  // NVE Si64 at Gamma, 2 ps of 2 fs steps on an RTX 4000 Ada: three steps a geometry 0.393 s in double,
+  // 0.235 s with 1, drift and fluctuation unchanged; metallic Li54 (Marzari-Vanderbilt): single-precision
+  // steps made the propagated starts' first density errors five times larger, the drift 10 to 40 times.
+  int restart_xl_fp32 = -1;
+  // A propagated start whose first density error is above this has gone astray (the integration unstable,
+  // or a jump of the trajectory): that geometry runs to the tolerances and the history starts again from
+  // its density (ScfResult::xl_reset). On the gated cells an extrapolated start's is 1e-5 to 2.5e-4, a
+  // propagated one's 2e-5 to 1.2e-3 (the most while the integration settles after the history filled), the
+  // second geometry's (a linear extrapolation from two) 2e-3 to 5e-3. 0: never.
+  double restart_xl_reset = 1e-2;
   // The eigensolver's search directions (EigenOptions::precond_eta): 0 the kinetic preconditioner, 2 the
   // Hamiltonian's diagonal in every solve, 1 the diagonal once the bands' occupations are known and none
   // of them is fractional (between 0.001 and 0.999 of a full band). The guard is the seventh review's:
@@ -139,6 +169,9 @@ struct ScfResult {
   int fp32_iterations = 0;     // SCF iterations done with single-precision wavefunctions
   int repeated_steps = 0;      // of the iterations: repeated at the same potential (eig_noise_ratio)
   int start_guess = 0;         // the starting guess that was built (it may be a simpler one than asked for)
+  bool xl_propagated = false;  // started from the propagated density (ScfOptions::restart_xl)
+  bool xl_accepted = false;    // ... and stopped after restart_xl_steps steps, not by the tolerances
+  bool xl_reset = false;       // ... or its start was too far off (restart_xl_reset): converged, history anew
   double top_occupation = 0.0; // largest |filling| (0 .. 1) of the highest band over the k-points and spins
   double mix_kerker_q0 = 0.0, mix_alpha = 0.0;  // the mixing parameters used (automatic ones resolved)
   int mix_diel_local = -1;  // the dielectric model: -1 off, 0 uniform, 1 localised by the density
@@ -190,8 +223,11 @@ class ScfDriver {
   // waves (ScfOptions::restart_waves): the wavefunctions alike, X_new = X_n + a (X_n - X_n-1 U_1)
   // + b (X_n-1 U_1 - X_n-2 U_2) with U_1 the unitary closest to X_n-1^H X_n and U_2 to X_n-2^H X_n-1 U_1
   // (per k-point and spin over all bands), then orthonormalised.
-  void before_move(bool waves = false);
+  // xl (ScfOptions::restart_xl): the order of the density's propagation; it replaces the extrapolated
+  // start once the history holds K + 1 geometries (0: none, and its history is dropped).
+  void before_move(bool waves = false, int xl = 0);
   void after_move(int history = kHistory, bool waves = false);
+  static constexpr int kXlMaxOrder = 7;
   // The coefficients (a, b) of the last prediction, and whether the wavefunctions were extrapolated with them.
   std::array<double, 2> move_coefficients() const { return {move_a_, move_b_}; }
   bool waves_extrapolated() const { return waves_extrapolated_; }
@@ -241,9 +277,20 @@ class ScfDriver {
   int nwave_ = 0;
   bool waves_extrapolated_ = false;
   double move_a_ = 0.0, move_b_ = 0.0;
+  // XL-BOMD: the auxiliary densities n_k (the start of the current geometry's run, or its output during
+  // the first K + 1 geometries), n_k-1, ..., n_k-K, and a spare slot [nspin][nfft] each (one allocation of
+  // their own, made at the first move with restart_xl)
+  double* xl_[kXlMaxOrder + 2] = {};
+  double* xl_mem_ = nullptr;
+  int xl_order_ = 0, nxl_ = 0;
+  bool xl_next_ = false;        // after_move: the next run starts from xl_[0]
+  bool xl_pending_ = false;     // xl_[0] is the start of the coming (or last) run
+  bool xl_propagated_ = false;  // the last run started from it
+  bool xl_mixed_ = false;       // ... and ended by its step budget: its result is the mixed input
  public:  // (device lambdas)
   void push_waves();
   void extrapolate_waves(double a, double b, int nuse);
+  void xl_update(int order, const double* sup);
 
  private:
   bool have_state_ = false;    // rho_out_ is the output density of a run at the current positions

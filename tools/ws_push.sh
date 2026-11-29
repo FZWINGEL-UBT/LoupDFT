@@ -3,6 +3,7 @@
 #   tools/ws_push.sh [host] [arch]        (default murphy, sm_89)
 # WORKTREE=1: the tracked files as they are in the working tree (a commit object of git stash create, no ref
 # changed), for testing before a commit; the run directory is named after that object.
+# REV=<commit>: that tree instead (e.g. a git stash create object made earlier: a snapshot to test while editing).
 # Prints the run directory. Needs the university VPN; uses Windows OpenSSH (the host aliases live there).
 set -euo pipefail
 HOST=${1:-murphy}
@@ -10,7 +11,7 @@ ARCH=${2:-sm_89}
 S=/c/Windows/System32/OpenSSH
 R=/mnt/homes/zwingel/loupdft
 cd "$(dirname "$0")/.."
-REV=HEAD
+REV=${REV:-HEAD}
 if [ "${WORKTREE:-0}" = 1 ]; then REV=$(git stash create); REV=${REV:-HEAD}; fi
 SHA=$(git rev-parse --short "$REV")
 mkdir -p .scratch

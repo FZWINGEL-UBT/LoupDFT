@@ -68,6 +68,7 @@ void System::set_d(const std::string& key, double v) {
   else if (key == "fp32_eig_floor_per_ecut") params.scf.fp32_eig_floor_per_ecut = v;
   else if (key == "max_top_occupation") params.scf.max_top_occupation = v;
   else if (key == "fp32_until") params.scf.fp32_until = v;
+  else if (key == "restart_xl_reset") params.scf.restart_xl_reset = v;
   else if (key == "fp32_mix_reset") params.scf.fp32_mix_reset = static_cast<int>(v);
   else if (key.rfind("hubbard_u:", 0) == 0) {
     const std::size_t i = std::stoul(key.substr(10));
@@ -110,6 +111,16 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "restart_history") params.scf.restart_history = v;
   else if (key == "restart_fp32") params.scf.restart_fp32 = v != 0;
   else if (key == "restart_waves") params.scf.restart_waves = static_cast<int>(v);
+  else if (key == "restart_xl") {
+    LDFT_REQUIRE(v == 0 || (v >= 3 && v <= ScfDriver::kXlMaxOrder), "restart_xl is 0 (off) or an order from 3 to "
+                                                                        << ScfDriver::kXlMaxOrder);
+    params.scf.restart_xl = static_cast<int>(v);
+  }
+  else if (key == "restart_xl_steps") params.scf.restart_xl_steps = static_cast<int>(v);
+  else if (key == "restart_xl_fp32") {
+    LDFT_REQUIRE(v >= -1 && v <= 2, "restart_xl_fp32 is -1 (automatic), 0, 1 or 2");
+    params.scf.restart_xl_fp32 = static_cast<int>(v);
+  }
   else if (key == "chefsi_degree") params.chefsi_degree = v;
   else if (key == "tau_gradient_form") params.tau_gradient_form = v;
   else if (key == "real_gamma") params.real_gamma = v;
@@ -156,8 +167,12 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "rho_real_fft") params.rho_real_fft = v;
   else if (key == "gemm_mantissa_bits") params.gemm_mantissa_bits = v;
   else if (key == "profile") {
+    // (on a built system the count starts again: a profile of the steps after a warm-up)
     params.profile = v;
-    if (dev) dev->profiler().enabled = v != 0;
+    if (dev) {
+      dev->profiler().enabled = v != 0;
+      dev->profiler().reset();
+    }
   }
   else if (key == "seed") params.scf.seed = static_cast<unsigned>(v);
   else if (key == "verbose") params.scf.verbose = v != 0;
@@ -831,6 +846,14 @@ void System::derivatives(bool want_forces, bool want_stress) {
   }
 }
 
+bool System::extrapolate_waves() const {
+  const ScfOptions& o = params.scf;
+  if (o.restart_waves >= 0) return o.restart_waves != 0;
+  if (o.restart_xl == 0 || o.restart_xl_steps <= 0) return false;
+  const bool fixed = smearing_from_name(params.smearing) == Smearing::None;
+  return (o.restart_xl_fp32 >= 0 ? o.restart_xl_fp32 : fixed ? 1 : 0) != 2;
+}
+
 void System::set_positions(const std::vector<Vec3>& frac) {
   LDFT_REQUIRE(committed(), "system not committed");
   LDFT_REQUIRE(static_cast<int>(frac.size()) == natoms(), "set_positions: " << frac.size() << " positions for "
@@ -839,14 +862,23 @@ void System::set_positions(const std::vector<Vec3>& frac) {
   LDFT_REQUIRE(moved.remap(lat, atom_species, frac),
                "set_positions: the " << symmetry.nops() << " symmetry operations in use do not all map the new "
                                         "positions onto themselves; build a new system for them");
-  scf_driver->before_move(params.scf.restart_waves != 0);
+  {
+    ScopedTimer t(*dev, "move: density history");
+    scf_driver->before_move(extrapolate_waves(), params.scf.restart_xl);
+  }
   symmetry = moved;
   atom_frac = frac;
   for (int a = 0; a < natoms(); ++a) atom_cart[a] = lat.frac_to_cart(frac[a]);
   atoms->set_positions(*dev, lat, frac);
-  ions->update(*atoms);
-  if (nonlocal) nonlocal->update(*atoms);
-  if (nonlocal_g) nonlocal_g->update(*atoms);
+  {
+    ScopedTimer t(*dev, "move: ionic fields");
+    ions->update(*atoms);
+  }
+  {
+    ScopedTimer t(*dev, "move: projectors");
+    if (nonlocal) nonlocal->update(*atoms);
+    if (nonlocal_g) nonlocal_g->update(*atoms);
+  }
   if (paw) paw->set_symmetry(symmetry, lat);  // the operations' atom maps after the move
   if (hubbard) {
     hubbard->update(*atoms);
@@ -856,7 +888,10 @@ void System::set_positions(const std::vector<Vec3>& frac) {
     hubbard_full->update(*atoms);
     hubbard_full->set_symmetry(symmetry, lat);
   }
-  scf_driver->after_move(params.scf.restart_history, params.scf.restart_waves != 0);
+  {
+    ScopedTimer t(*dev, "move: start density");
+    scf_driver->after_move(params.scf.restart_history, extrapolate_waves());
+  }
   davidson->hamiltonian_changed();
   if (solver32) solver32->hamiltonian_changed();
   last_scf = ScfResult();  // forces and stress need a new SCF
@@ -878,6 +913,9 @@ i64 System::get_i(const std::string& key) const {
   if (key == "scf_converged") return last_scf.converged ? 1 : 0;
   if (key == "scf_restarted") return scf_driver->restarted() ? 1 : 0;
   if (key == "waves_extrapolated") return scf_driver->waves_extrapolated() ? 1 : 0;
+  if (key == "xl_propagated") return last_scf.xl_propagated ? 1 : 0;
+  if (key == "xl_accepted") return last_scf.xl_accepted ? 1 : 0;
+  if (key == "xl_reset") return last_scf.xl_reset ? 1 : 0;
   if (key == "cached_fft_plans") return dev->cached_fft_plans();  // freed transforms' plans left on the device
   if (key == "scf_iterations") return last_scf.iterations;
   if (key == "h_applications") return last_scf.h_applications;

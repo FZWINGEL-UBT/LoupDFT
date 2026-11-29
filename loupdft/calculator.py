@@ -169,7 +169,7 @@ class LoupDFT(Calculator):
         res = s.scf(**scf)
         self.counts["scf"] += 1
         self.counts["restarts"] += int(res["restarted"])
-        if not res["converged"]:
+        if not res["converged"] and not res["xl_accepted"]:
             self.close()
             gap = res.get("gap", float("nan"))
             hint = (f"; the gap between occupied and empty bands is {gap * 27.211386245988:.3f} eV: use a smearing"

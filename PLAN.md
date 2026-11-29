@@ -271,7 +271,10 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   mixer's history carried across moves tried and dropped. 521 tests. Freed systems' devices kept with
   their cuFFT plans for the next system, and the plane-wave spheres in a counting sort (section 9:
   building a small system 9-15 -> 3-6 ms, small cells 13.9 -> 16.4 per second from four threads). 525
-  tests.
+  tests. The blueprint's XL-BOMD: the density propagated along trajectories (`restart_xl`), step budgets
+  (`restart_xl_steps`) in single precision without a smearing, extrapolated wavefunctions with them, a
+  reset for starts gone astray (section 9: NVE Si64 2.6 times and Li54 1.9 times faster a step, drift
+  within 0.1 meV/atom/ps). 535 tests.
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -1229,6 +1232,7 @@ the last restart's first density error (no consistent change, one path 20 steps 
 mixer's history carried into the next geometry (its measured response as the start of the new one: -3 to +3
 steps over seven moves). What would cut the steps of dynamics is fewer SCF steps per geometry with a
 propagated density (extended Lagrangian Born-Oppenheimer dynamics), not a better start of tight ones.
+(Since the XL-BOMD below, on by default for its step budgets, where the steps are fixed.)
 
 ### Building and freeing systems (29 Nov 2026, night)
 
@@ -1271,6 +1275,104 @@ its first steps no longer make plans. Label throughput, cells per second, mean o
 
 What is left of a small system's 3 to 6 ms: the k-point spheres and the density sphere (water 2 to 3 ms),
 the uploads, and setting up the grid and ions (about 1 ms).
+
+### Extended-Lagrangian propagation of the density (29 Nov 2026, night)
+
+The blueprint's XL-BOMD (dissipative extended-Lagrangian Born-Oppenheimer dynamics, Niklasson et al.,
+J. Chem. Phys. 130, 214109 (2009)). Along a trajectory each SCF starts from an auxiliary density that is
+integrated time-reversibly from the earlier ones and the SCF's results:
+n_k+1 = 2 n_k - n_k-1 + kappa (d_k - n_k) + alpha sum_m c_m n_k-m. The density is taken beyond the atomic
+superposition, kappa, alpha and c_m come from the paper's table for the order K, and the m-sum runs from 0
+to K. Controls:
+- `restart_xl = K` (3 to 7) propagates the density once K + 1 geometries are known.
+- `restart_xl_steps = N` ends each such SCF after N steps and accepts its state (`xl_accepted`;
+  `converged` stays false).
+
+The start no longer comes from converged densities, so the SCF's error is damped by the integration
+instead of accumulating along the trajectory. Further details:
+- d is the mixed density of the last step, not the raw output of the last solve. With the raw output, one
+  step a geometry was unstable on Si2: one solve over-responds at long wavelengths, and with kappa near 2
+  that is outside the integration's stability region.
+- Budgeted geometries repeat no steps.
+- `restart_xl_fp32` sets their precision:
+  - 1 runs the steps before the last in single precision;
+  - 2 runs all of them in single precision, promoting the state afterwards;
+  - 0 runs in double;
+  - the default (-1) is 1 with fixed occupations and 0 with a smearing.
+
+  The usual exit from single precision (`fp32_until`) does not apply: the propagated start is already
+  below it.
+- `restart_xl_reset` (1e-2) catches a start that went astray: that geometry converges and the history
+  starts again. On the gated cells, the first density errors were 1e-5 to 2.5e-4 for extrapolated starts
+  and 2e-5 to 1.2e-3 for propagated ones (the largest while the integration settles).
+
+Gated in `tests/test_xlbomd.py`:
+- With K = 3 at the tight tolerances, the propagated starts reach the extrapolated starts' states within
+  5e-9 Ha (forces 2e-6 Ha/Bohr). This holds for complex and real wavefunctions and for two spins with a
+  smearing.
+- Along a prescribed path, two steps a geometry follow the tight states within 2e-9 Ha on Si2 (forces
+  2e-5 Ha/Bohr). Two steps from the extrapolated start leave 3e-4 Ha.
+- One step a geometry is stable.
+- Mode 1 is as accurate as double precision. Mode 2 costs 4e-7 Ha of energy and nothing in the forces.
+- The reset rule triggers as specified.
+
+NVE with velocity Verlet on the `System`, leto, RTX 4000 Ada:
+- Si64 at Gamma, 12 Ha, PBE: 1000 steps of 2 fs at about 375 K (2 ps).
+- Li54 bcc at Gamma, 20 Ha, Marzari-Vanderbilt 0.01 Ha: 200 steps of 1 fs at about 315 K.
+
+Drift of the total energy in meV/atom/ps (the slopes of the two halves in brackets), fluctuation about
+the fit in meV/atom, seconds per step (move, SCF and forces; median), with K = 5:
+
+| Si64 | drift | fluctuation | s/step |
+| --- | --- | --- | --- |
+| default restart, default tolerances (7 steps) | +0.006 (+0.004, +0.004) | 0.029 | 0.574 |
+| 3 steps, double | -0.015 (-0.016, -0.001) | 0.027 | 0.393 |
+| 2 steps, double | +0.015 (+0.049, -0.074) | 0.072 | 0.318 |
+| 3 steps, mode 1 (the default without smearing) | -0.068 (-0.001, -0.072) | 0.034 | 0.235 |
+| 2 steps, mode 1 | -0.132 (-0.053, -0.226) | 0.080 | 0.192 |
+| 3 steps, mode 2 | -0.028 (-0.141, +0.087) | 0.063 | 0.162 |
+| 1 step, mode 2 | +0.007 (+0.108, -0.077) | 0.059 | 0.108 |
+| 3 steps a geometry without the propagation (`scf_max_iter=3`, 120 steps) | +5.8 | | 0.143 |
+
+| Li54 | drift | fluctuation | s/step | first density error |
+| --- | --- | --- | --- | --- |
+| default restart (7 steps) | -0.021 | 0.0045 | 0.682 | 5.8e-5 |
+| 4 steps, double | +0.010 | 0.0073 | 0.551 | 2.0e-4 |
+| 3 steps, double (the default with a smearing) | -0.016 | 0.0066 | 0.455 | 2.0e-4 |
+| 2 steps, double | -0.32 | 0.056 | 0.392 | 2.0e-4 |
+| 4 steps, mode 1 | -0.15 | 0.018 | 0.294 | 9.1e-4 |
+| 3 steps, mode 1 | -0.18, -0.43 (two runs) | 0.10 | 0.250 | 9.5e-4 |
+| 1 step, mode 2 | +4.5 | 0.27 | 0.114 | 4.3e-3 |
+
+Over 2 ps the drifts of every budget stay within the scatter of their halves (0.1 meV/atom/ps). Over
+0.6 ps the two-step single-precision runs had read -0.45 and -0.49. The metal is what sets the default
+precision: in Li54, single-precision steps raise the propagated starts' errors fivefold.
+
+Tried and dropped:
+- Emptying the mixer at the precision switch (`fp32_mix_reset=2`). Si64 was unchanged within the
+  scatter, and Li54 came out at +0.69 against -0.43.
+
+With a step budget the extrapolated wavefunctions of `restart_waves` pay: the steps are fixed, so the
+nearer start of the first eigensolve is what they save (300 steps):
+- Si64: three steps in mode 1 0.235 -> 0.217 s, two in double 0.314 -> 0.244 s. One step in mode 2
+  0.109 -> 0.099 s, but its fluctuation went 0.045 -> 0.127, so all-single-precision budgets go without.
+- Li54: three steps in double 0.450 -> 0.356 s, two 0.392 -> 0.297 s, four 0.551 -> 0.450 s, at the same
+  fluctuation.
+
+So `restart_waves` defaults to -1: on for a budget unless all its steps are in single precision, off
+otherwise as before. What a dynamics run sets is `restart_xl=5, restart_xl_steps=3`:
+- Si64 0.217 s a step (mode 1 and the wavefunctions, drift -0.005 over 300 steps) against 0.574 s, 2.6
+  times;
+- Li54 0.356 s (double and the wavefunctions, drift +0.08 over 0.2 ps, fluctuation as the default's)
+  against 0.682 s, 1.9 times.
+
+Where a mode-1 frame of three steps goes (leeloo, profile of 30 frames after a warm-up, 203 ms of SCF,
+20.5 ms forces, 7.5 ms move): the single-precision Rayleigh-Ritz steps, 37 ms a frame, 29 ms of it
+cuSOLVER's dense solves (11 a frame at 2.6 ms). A microbenchmark of one matrix (orders 100 to 460) found
+`XsyevBatched` with a batch of one, `Xsyevd` and `Xsyevdx` for the lowest third equally fast (2.05 ms at
+320, 2.7 ms at 400). Jacobi (`syevj`) is faster only on nearly diagonal matrices (1.86 against 2.05 ms at
+320), and twice as slow on dense ones. The forces' 20.5 ms are 14.4 ms of projector adjoints (two FP64
+products over the occupied and empty bands), 5.5 ms of the local term and 0.5 ms of the sums.
 
 ## 10. Next stage (written 28 Nov 2026, evening)
 

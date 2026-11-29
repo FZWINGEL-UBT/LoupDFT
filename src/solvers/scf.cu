@@ -73,6 +73,86 @@ void ScfDriver::atomic_superposition(double* r) {
 
 ScfDriver::~ScfDriver() {
   if (wave_mem_) cudaFree(wave_mem_);
+  if (xl_mem_) cudaFree(xl_mem_);
+}
+
+namespace {
+
+// Niklasson et al., J. Chem. Phys. 130, 214109 (2009), table I: kappa, alpha and c_0 .. c_K of the
+// dissipation for the orders K = 3 .. 7 (each set's c sum to zero: the electrons stay as they are)
+struct XlCoefficients {
+  double kappa, alpha;
+  double c[ScfDriver::kXlMaxOrder + 1];
+};
+constexpr XlCoefficients kXlTable[5] = {
+    {1.69, 0.150, {-2, 3, 0, -1}},
+    {1.75, 0.057, {-3, 6, -2, -2, 1}},
+    {1.82, 0.018, {-6, 14, -8, -3, 4, -1}},
+    {1.84, 0.0055, {-14, 36, -27, -2, 12, -6, 1}},
+    {1.86, 0.0016, {-36, 99, -88, 11, 32, -25, 8, -1}},
+};
+
+struct XlTerms {
+  const double* h[ScfDriver::kXlMaxOrder + 1];
+  double w[ScfDriver::kXlMaxOrder + 1];
+};
+
+}  // namespace
+
+void ScfDriver::xl_update(int order, const double* sup) {
+  LDFT_REQUIRE(order >= 3 && order <= kXlMaxOrder, "restart_xl must be 0 or an order from 3 to " << kXlMaxOrder);
+  const i64 len = static_cast<i64>(nspin_) * grid_.nfft();
+  if (!xl_mem_) {
+    LDFT_CUDA(cudaMalloc(&xl_mem_, static_cast<std::size_t>(kXlMaxOrder + 2) * len * sizeof(double)));
+    for (int h = 0; h < kXlMaxOrder + 2; ++h) xl_[h] = xl_mem_ + h * len;
+  }
+  if (order != xl_order_) {
+    nxl_ = 0;
+    xl_pending_ = false;
+    xl_order_ = order;
+  }
+  // n into the spare slot past the history, which then becomes its first (the oldest one the spare)
+  auto push = [&] {
+    double* spare = xl_[order + 1];
+    for (int h = order + 1; h > 0; --h) xl_[h] = xl_[h - 1];
+    xl_[0] = spare;
+    nxl_ = std::min(nxl_ + 1, order + 1);
+  };
+  // d[n_k]: this geometry's SCF result beyond the superposition: the output density of a converged run,
+  // the last mixed input of one that ended by its step budget (the preconditioned step: the raw output of
+  // one solve over-responds at long wavelengths, and the integration is then unstable)
+  const i64 n = grid_.nfft();
+  const double share = 1.0 / nspin_;
+  const double* src = xl_mixed_ ? rho_in_ : rho_out_;
+  ArenaScope scope(dev_.arena());
+  double* d = dev_.arena().alloc<double>(len);
+  parallel_for(dev_, len, [=] __device__(i64 i) { d[i] = src[i] - share * sup[i % n]; });
+  if (!xl_pending_) {
+    // the run did not start from a propagated density: its result is the auxiliary density
+    dev_.copy(xl_[order + 1], d, static_cast<std::size_t>(len) * sizeof(double));
+    push();
+  }
+  xl_next_ = false;
+  if (nxl_ < order + 1) return;
+  // n_k+1 = (2 - kappa) n_k - n_k-1 + kappa d + alpha sum_m c_m n_k-m
+  const XlCoefficients& co = kXlTable[order - 3];
+  XlTerms t{};
+  for (int m = 0; m <= order; ++m) {
+    t.h[m] = xl_[m];
+    t.w[m] = co.alpha * co.c[m];
+  }
+  t.w[0] += 2.0 - co.kappa;
+  t.w[1] -= 1.0;
+  const double kappa = co.kappa;
+  const int nterm = order + 1;
+  double* out = xl_[order + 1];
+  parallel_for(dev_, len, [=] __device__(i64 i) {
+    double s = kappa * d[i];
+    for (int m = 0; m < nterm; ++m) s += t.w[m] * t.h[m][i];
+    out[i] = s;
+  });
+  push();
+  xl_next_ = true;
 }
 
 void ScfDriver::push_waves() {
@@ -157,7 +237,7 @@ void ScfDriver::extrapolate_waves(double a, double b, int nuse) {
   dev_.sync();
 }
 
-void ScfDriver::before_move(bool waves) {
+void ScfDriver::before_move(bool waves, int xl) {
   if (!have_state_) return;  // rho_out_ is not the converged density of the current positions
   double *oldest = drho_hist_[kHistory - 1], *oldest_tau = tau_hist_[kHistory - 1];
   for (int h = kHistory - 1; h > 0; --h) {
@@ -181,6 +261,12 @@ void ScfDriver::before_move(bool waves) {
   if (tau_out_) dev_.copy(tau_hist_[0], tau_out_, static_cast<std::size_t>(nspin) * n * sizeof(double));
   if (waves) push_waves();
   else nwave_ = 0;
+  if (xl > 0) {
+    xl_update(xl, r);
+  } else {
+    nxl_ = 0;
+    xl_next_ = xl_pending_ = false;
+  }
   dev_.sync();
   have_state_ = false;
 }
@@ -238,9 +324,16 @@ void ScfDriver::after_move(int history, bool waves) {
   double* rho = rho_out_;
   const double *d0 = drho_hist_[0], *d1 = drho_hist_[1], *d2 = drho_hist_[2];
   const double share = 1.0 / nspin;
-  parallel_for(dev_, nspin * n, [=] __device__(i64 i) {
-    rho[i] = share * r[i % n] + d0[i] + a * (d0[i] - d1[i]) + b * (d1[i] - d2[i]);
-  });
+  xl_pending_ = xl_next_;
+  if (xl_next_) {
+    // the propagated auxiliary density on the new positions' superposition
+    const double* x = xl_[0];
+    parallel_for(dev_, nspin * n, [=] __device__(i64 i) { rho[i] = share * r[i % n] + x[i]; });
+  } else {
+    parallel_for(dev_, nspin * n, [=] __device__(i64 i) {
+      rho[i] = share * r[i % n] + d0[i] + a * (d0[i] - d1[i]) + b * (d1[i] - d2[i]);
+    });
+  }
   if (tau_out_) {
     // the kinetic energy density follows the same fit of the steps (to first order in them; it has no
     // atomic reference to carry along), kept non-negative
@@ -342,6 +435,15 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   moved_ = false;
   restarted_ = restart;
   if (!restart) waves_extrapolated_ = false;
+  // XL-BOMD: a start from the propagated density (with a step budget in the precision restart_xl_fp32 sets)
+  xl_propagated_ = restart && xl_pending_;
+  if (!restart) {
+    nxl_ = 0;
+    xl_pending_ = xl_next_ = false;
+  }
+  int xl_budget = xl_propagated_ ? std::max(0, opt.restart_xl_steps) : 0;
+  const int xl_fp32 = opt.restart_xl_fp32 >= 0 ? opt.restart_xl_fp32 : opt.smearing == Smearing::None ? 1 : 0;
+  res.xl_propagated = xl_propagated_;
   // Precision schedule: single-precision wavefunctions while the density is far from self-consistent,
   // double precision for the rest. Convergence is only ever declared in double precision.
   bool single = solver32_ != nullptr && opt.mixed_precision;
@@ -353,7 +455,9 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     waves_single_ = single;
     cold = true;
   } else if (single && !waves_single_) {
-    if (restart && opt.restart_fp32 && demote_) {
+    // (a budgeted XL-BOMD run by restart_xl_fp32: 1 its steps before the last, 2 all of them)
+    const bool xl_single = xl_fp32 == 2 || (xl_fp32 == 1 && xl_budget > 1);
+    if (restart && demote_ && (xl_budget == 0 ? opt.restart_fp32 : xl_single)) {
       // the atoms moved: the first steps run in single precision again
       demote_();
       waves_single_ = true;
@@ -500,7 +604,9 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     nconv = last_nconv_;
   }
   // (a restart begins near self-consistency: its first eigensolve is asked for more than a cold start's)
-  double e_prev = 0.0, rho_err = restart ? 1e-2 : 1.0, rho_err_prev = 1.0, rho_err_prev2 = 1.0;
+  // (a propagated start with a step budget is near self-consistency: its first solve is asked for 1e-5, its
+  // density error being of the order of 1e-4)
+  double e_prev = 0.0, rho_err = restart ? (xl_budget > 0 ? 1e-4 : 1e-2) : 1.0, rho_err_prev = 1.0, rho_err_prev2 = 1.0;
   std::vector<double> weights(static_cast<std::size_t>(nks) * nb);
   const i64 napply0 = ham_.napply();
 
@@ -683,6 +789,11 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     res.fermi = occ.fermi;
     res.rho_err = rho_err;
     if (it == 1) res.rho_err_first = rho_err;
+    if (it == 1 && xl_propagated_ && opt.restart_xl_reset > 0.0 && rho_err > opt.restart_xl_reset) {
+      // the propagated start is far off: this geometry converges, and the history starts from its density
+      xl_budget = 0;
+      res.xl_reset = true;
+    }
     res.de = it > 1 ? res.energy - e_prev : 0.0;
     res.eig_residual = dres.max_residual;
     res.iterations = it;
@@ -710,6 +821,9 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       res.converged = true;
       break;
     }
+    // XL-BOMD with a step budget: the last step is still mixed (below), and the mixed density, the SCF's
+    // preconditioned estimate, is what the propagation takes; the state is that of this step's solve
+    const bool xl_stop = xl_budget > 0 && it >= xl_budget && (!single || xl_fp32 == 2);
     e_prev = res.energy;
 
     // the density error is the eigenvectors': solve further at this potential before anything is mixed
@@ -721,7 +835,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     // Fe on 27 k-points: one solve whose residual rose from 3e-4 to 1.4e-3 was repeated in single
     // precision at the same potential, rose further, and never left the loop). No more than three such
     // steps in a row: after that the step is mixed as it is.
-    repeat = opt.eig_noise_ratio > 0.0 && it < opt.max_iter && repeats < 3 &&
+    repeat = opt.eig_noise_ratio > 0.0 && it < opt.max_iter && repeats < 3 && xl_budget == 0 &&
              dres.max_residual > opt.eig_tol_floor &&
              (dres.max_residual > opt.eig_noise_ratio * rho_err || (single && rho_err < 1.5 * opt.fp32_eig_floor));
     if (repeat) {
@@ -794,12 +908,22 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       dev_.copy(tau_in, tau_out, static_cast<std::size_t>(nspin) * n * sizeof(double));
       have_tau = true;
     }
+    if (xl_stop) {
+      res.xl_accepted = true;
+      break;
+    }
 
     if (single) {
       // leave single precision once the density error is in the range of its rounding, or when it
       // stops improving there
       const bool stalled = it >= 4 && rho_err > 0.7 * rho_err_prev2;
-      if (rho_err < opt.fp32_until || stalled || it == opt.max_iter) {
+      // A budgeted XL-BOMD run in single precision (restart_xl_fp32) keeps its fixed schedule: 1 the last
+      // step in double precision, 2 none. Its propagated start is already below fp32_until (Si2: 4e-5 after
+      // the first step), which would otherwise leave single precision after one step.
+      const bool xl_fixed = xl_budget > 0 && xl_fp32 > 0;
+      const bool leave = xl_fixed ? xl_fp32 == 1 && it + 1 >= xl_budget
+                                  : rho_err < opt.fp32_until || stalled;
+      if (leave || it == opt.max_iter) {
         promote_();
         single = false;
         waves_single_ = false;
@@ -828,6 +952,11 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   res.h_applications = ham_.napply() - napply0;
   ham_.set_potential(veff_, vtau_);
   have_state_ = true;
+  xl_mixed_ = res.xl_accepted;  // rho_in_ holds the last mixed density
+  if (res.xl_reset) {
+    nxl_ = 0;
+    xl_pending_ = false;
+  }
   ns_last_ = res.hubbard_ns;
   paw_out_ = pb_out;
   LDFT_REQUIRE(opt.smearing == Smearing::None || res.top_occupation <= opt.max_top_occupation,

@@ -1,0 +1,165 @@
+"""Extended-Lagrangian propagation of the density along a path of geometries (restart_xl, restart_xl_steps):
+the dissipative XL-BOMD of Niklasson et al. (2009) in ScfDriver::before_move / after_move."""
+
+import numpy as np
+import pytest
+from ase.units import Hartree
+
+from loupdft import LoupDFTError
+from loupdft.system import System
+
+import util
+
+TIGHT = dict(scf_etol=1e-11, scf_rtol=1e-9, scf_max_iter=150)
+
+
+def case(name):
+    """(structure, build parameters, SCF parameters)"""
+    if name == "si_k":
+        return util.silicon(displace=0.02), dict(ecut=10.0, kmesh=(2, 2, 2), symmetry=False, xc="pbe", nbands=8), {}
+    if name == "sio_gamma":  # real wavefunctions on the half sphere
+        return util.triclinic_sio(), dict(ecut=10.0, xc="pbe", nbands=12), {}
+    from test_restart import li_fe_cases
+    return li_fe_cases()["fe2_spin"]  # two spins and a smearing
+
+
+def path(st, t):
+    # a smooth motion with a period of about 60 frames: a dynamics of 1 to 2 fs steps
+    rng = np.random.default_rng(5)
+    d = rng.normal(0.0, 1.0, st["frac"].shape)
+    d /= np.abs(d).max()
+    return st["frac"] + 0.01 * np.sin(0.1 * t) * d + 0.004 * np.sin(0.23 * t + 0.3) * d[::-1]
+
+
+def along(st, build, nframe, run=None, **scf):
+    scf = {**(run or {}), **scf}
+    rows = []
+    with System(**build, **st) as s:
+        for t in range(nframe):
+            if t:
+                s.set_positions(path(st, t))
+            r = s.scf(**scf)
+            rows.append(dict(energy=r["energy"], forces=s.forces()["forces"], iterations=r["iterations"],
+                             propagated=r["xl_propagated"], accepted=r["xl_accepted"], converged=r["converged"],
+                             reset=r["xl_reset"], first=r["rho_err_first"], waves=r["waves_extrapolated"],
+                             magnetization=r["magnetization"]))
+    return rows
+
+
+@pytest.mark.parametrize("name", ["si_k", "sio_gamma", "fe2_spin"])
+def test_a_propagated_start_reaches_the_same_states(name):
+    st, build, run = case(name)
+    ref = along(st, build, 9, run, **TIGHT)
+    xl = along(st, build, 9, run, restart_xl=3, **TIGHT)
+    # the first K + 1 = 4 geometries fill the history; the later ones start from the propagated density
+    assert [r["propagated"] for r in xl] == [False] * 4 + [True] * 5
+    for a, b in zip(ref, xl):
+        assert b["converged"] and not b["accepted"]
+        assert abs(a["energy"] - b["energy"]) < 5e-9 and abs(a["magnetization"] - b["magnetization"]) < 1e-5
+        assert np.abs(a["forces"] - b["forces"]).max() < 2e-6
+
+
+@pytest.mark.filterwarnings("ignore:the SCF did not converge")  # (the capped comparison runs)
+@pytest.mark.parametrize("name, steps, de_max, df_max, vs_cap",
+                         [("si_k", 2, 5e-8, 1e-4, 0.05), ("sio_gamma", 4, 2e-8, 5e-4, None)])
+def test_a_step_budget_follows_the_tight_states(name, steps, de_max, df_max, vs_cap):
+    # The SiO cell takes 10 to 12 steps to the tight tolerances from a restart (Si2 8 to 9): with two
+    # steps a geometry its forces were 2e-3 Ha/Bohr off (stable, not growing), with four 1e-4.
+    st, build, _ = case(name)
+    n = 20
+    ref = along(st, build, n, **TIGHT)
+    xl = along(st, build, n, restart_xl=5, restart_xl_steps=steps, **TIGHT)
+    cap = along(st, build, n, scf_etol=1e-11, scf_rtol=1e-9, scf_max_iter=steps)
+    tail = range(6, n)  # propagated, `steps` steps each
+    assert all(xl[t]["propagated"] and xl[t]["accepted"] and xl[t]["iterations"] == steps for t in tail)
+    assert not any(r["reset"] for r in xl)
+    # with a step budget the wavefunctions are extrapolated too (restart_waves=-1), from the third geometry
+    assert [r["waves"] for r in xl] == [False] * 2 + [True] * (n - 2)
+    assert not any(r["waves"] for r in ref)
+    de = max(abs(xl[t]["energy"] - ref[t]["energy"]) for t in tail)
+    df = max(np.abs(xl[t]["forces"] - ref[t]["forces"]).max() for t in tail)
+    de_cap = max(abs(cap[t]["energy"] - ref[t]["energy"]) for t in tail)
+    # the energy is second order in the density's error (Si2: 2e-9 Ha, forces 2e-5 Ha/Bohr); two steps from
+    # the extrapolated start, without the propagation, leave 3e-4 Ha (four on the SiO cell 4e-9: there the
+    # difference shows along a trajectory, as drift, not in a prescribed path's single frames)
+    assert de < de_max and df < df_max, (de, df)
+    if vs_cap:
+        assert de < vs_cap * de_cap, (de, de_cap)
+    # no growth along the path
+    late = max(abs(xl[t]["energy"] - ref[t]["energy"]) for t in range(n - 5, n))
+    assert late < 3 * max(abs(xl[t]["energy"] - ref[t]["energy"]) for t in range(6, n - 5)) + 1e-10
+
+
+def test_one_step_a_geometry_stays_stable():
+    # the propagation takes the mixed density of the step (the raw output of one solve over-responds)
+    st, build, _ = case("si_k")
+    n = 16
+    ref = along(st, build, n, **TIGHT)
+    xl = along(st, build, n, restart_xl=5, restart_xl_steps=1, **TIGHT)
+    assert all(xl[t]["iterations"] == 1 and xl[t]["accepted"] for t in range(6, n))
+    assert max(abs(xl[t]["energy"] - ref[t]["energy"]) for t in range(6, n)) < 1e-7
+
+
+def test_single_precision_steps_of_a_budget():
+    # restart_xl_fp32 = 1: the steps before the last in single precision, the last in double (as accurate as
+    # all in double: Si2 2e-10 Ha with three steps); 2: all in single precision, the state promoted after
+    # it (the energy of single-precision eigenvectors, 4e-7 Ha off; the forces as accurate)
+    st, build, _ = case("si_k")
+    n = 14
+    ref = along(st, build, n, **TIGHT)
+    tail = range(6, n)
+    for fp, de_max in ((1, 2e-9), (2, 2e-6)):
+        xl = along(st, build, n, restart_xl=5, restart_xl_steps=3, restart_xl_fp32=fp, **TIGHT)
+        assert all(xl[t]["accepted"] and xl[t]["iterations"] == 3 for t in tail)
+        assert all(xl[t]["waves"] == (fp == 1) for t in tail)  # (not with all steps in single precision)
+        de = max(abs(xl[t]["energy"] - ref[t]["energy"]) for t in tail)
+        df = max(np.abs(xl[t]["forces"] - ref[t]["forces"]).max() for t in tail)
+        assert de < de_max and df < 2e-5, (fp, de, df)
+
+
+def test_a_start_too_far_off_converges_and_starts_the_history_again():
+    # restart_xl_reset below every propagated start's first density error: each propagated geometry
+    # converges instead, and the next K start from the extrapolation while the history fills again
+    st, build, _ = case("si_k")
+    n = 13
+    ref = along(st, build, n, **TIGHT)
+    xl = along(st, build, n, restart_xl=3, restart_xl_steps=2, restart_xl_reset=1e-12, **TIGHT)
+    pattern = [False] * 4 + [True, False, False, False] * 2 + [True]
+    assert [r["propagated"] for r in xl] == pattern and [r["reset"] for r in xl] == pattern
+    for a, b in zip(ref, xl):
+        assert b["converged"] and not b["accepted"]
+        assert abs(a["energy"] - b["energy"]) < 5e-9 and np.abs(a["forces"] - b["forces"]).max() < 2e-6
+    # the default threshold is far above a propagated start's first density error
+    xl = along(st, build, n, restart_xl=3, restart_xl_steps=2, **TIGHT)
+    # (Si2: the propagated starts' first density errors 4e-5 to 3e-4; 1.2e-3 the most on the gated cells)
+    assert not any(r["reset"] for r in xl) and max(r["first"] for r in xl[4:]) < 1e-3
+
+
+def test_the_order_is_checked():
+    st, build, _ = case("si_k")
+    with System(**build, **st) as s:
+        for bad in (1, 2, 8):
+            with pytest.raises(LoupDFTError, match="restart_xl"):
+                s.set(restart_xl=bad)
+        s.set(restart_xl=0)
+        s.set(restart_xl=7)
+        with pytest.raises(LoupDFTError, match="restart_xl_fp32"):
+            s.set(restart_xl_fp32=3)
+        s.set(restart_xl_fp32=2)
+
+
+def test_the_ase_calculator_accepts_the_budgeted_states():
+    from ase import Atoms
+    from loupdft.calculator import LoupDFT
+
+    st, _, _ = case("si_k")
+    calc = LoupDFT(pseudopotentials={"Si": util.upf("Si")}, ecut=10.0 * Hartree, kpts=(2, 2, 2), xc="pbe", nbands=8,
+                   symmetry=False, scf=dict(restart_xl=3, restart_xl_steps=2))
+    atoms = Atoms("Si2", cell=st["cell"] * 0.529177210903, scaled_positions=st["frac"], pbc=True, calculator=calc)
+    for t in range(1, 8):
+        atoms.set_scaled_positions(path(st, t))
+        atoms.get_potential_energy()
+        atoms.get_forces()
+    # the first geometry is the system's cold start; the K + 1 = 4 after it fill the history
+    assert calc.counts["systems"] == 1 and calc.counts["scf"] == 7 and calc.counts["restarts"] == 6
+    assert calc.last["xl_propagated"] and (calc.last["xl_accepted"] or calc.last["converged"])

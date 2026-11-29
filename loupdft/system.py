@@ -191,6 +191,9 @@ class System:
         res["converged"] = bool(self.get_i("scf_converged"))
         res["restarted"] = bool(self.get_i("scf_restarted"))  # started from the state before set_positions
         res["waves_extrapolated"] = bool(self.get_i("waves_extrapolated"))  # ... with extrapolated wavefunctions
+        res["xl_propagated"] = bool(self.get_i("xl_propagated"))  # ... from the propagated density (restart_xl)
+        res["xl_accepted"] = bool(self.get_i("xl_accepted"))  # ... and ended by restart_xl_steps
+        res["xl_reset"] = bool(self.get_i("xl_reset"))  # ... or too far off (restart_xl_reset): converged
         res["iterations"] = self.get_i("scf_iterations")
         res["h_applications"] = self.get_i("h_applications")
         res["fp32_iterations"] = self.get_i("fp32_iterations")
@@ -203,7 +206,7 @@ class System:
         res["eigenvalues"] = self.array("eigenvalues", np.float64, (nks, nb))
         res["occupations"] = self.array("occupations", np.float64, (nks, nb))
         res["gap"] = band_gap(res["eigenvalues"], res["occupations"])
-        if not res["converged"] and res["gap"] < 0.1 / 27.211386245988:
+        if not res["converged"] and not res["xl_accepted"] and res["gap"] < 0.1 / 27.211386245988:
             warnings.warn(f"the SCF did not converge and the gap between the occupied and the empty bands is "
                           f"{res['gap'] * 27.211386245988:.3f} eV: with fixed occupations the occupied set can switch "
                           f"between steps; use a smearing (smearing='gaussian', smearing_width=...)", RuntimeWarning,
@@ -290,7 +293,8 @@ class System:
                 self.array("invariant_map", np.int32, (n, nat)))
 
     def profile(self) -> str:
-        """Wall time per phase (needs the parameter profile=1 at construction)."""
+        """Wall time per phase (needs the parameter profile=1, at construction or later: setting it starts the
+        count again)."""
         L = lib()
         L.ldft_system_profile.restype = ctypes.c_char_p
         return L.ldft_system_profile(self._h).decode()

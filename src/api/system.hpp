@@ -235,6 +235,8 @@ class System {
   // carried along with the atoms). The symmetry operations in use must also map the new positions onto
   // themselves (they shaped the k-points); otherwise the call fails and a new system is needed.
   void set_positions(const std::vector<Vec3>& frac);
+  // the wavefunctions extrapolated after a move (ScfOptions::restart_waves, its automatic choice resolved)
+  bool extrapolate_waves() const;
   std::unique_ptr<Forces> forces;
   std::unique_ptr<Stress> stress;
   ForceTerms last_forces;
