@@ -12,6 +12,14 @@ from loupdft.system import System
 import util
 
 
+def ties_in_miller_order(m, q2):
+    """Plane waves of equal |q|^2 come in increasing (m1, m2, m3) order."""
+    d = m[1:].astype(int) - m[:-1].astype(int)
+    up = (d[:, 0] > 0) | ((d[:, 0] == 0) & ((d[:, 1] > 0) | ((d[:, 1] == 0) & (d[:, 2] > 0))))
+    tie = np.diff(q2) == 0  # at k = 0 at least the pairs +-G
+    return bool(np.all(up[tie]))
+
+
 def test_spherical_bessel_functions_match_scipy():
     x = np.concatenate([[0.0, 1e-12, 1e-6, 1e-3], np.linspace(0.01, 6.0, 400), np.linspace(6.0, 80.0, 300)])
     _, _, jl = hooks.special(np.ones((len(x), 3)), x)
@@ -62,6 +70,7 @@ def test_plane_wave_spheres_and_fft_grid_match_the_reference(kfrac):
         m = s.array("sphere_miller", np.int32, (npw, 3))
         q2 = s.array("sphere_q2", np.float64, (npw,))
         assert np.all(np.diff(q2) >= 0)
+        assert ties_in_miller_order(m, q2)
         assert {tuple(x) for x in m} == {tuple(x) for x in m_ref}
         assert np.abs(np.sort(q2) - q2_ref).max() < 1e-12
 
@@ -69,6 +78,8 @@ def test_plane_wave_spheres_and_fft_grid_match_the_reference(kfrac):
         assert s.ng == len(mr_ref)
         assert s.fft_dims == rb.fft_dims(mr_ref)
         mr = s.array("rho_miller", np.int32, (s.ng, 3))
+        qr2 = s.array("rho_q2", np.float64, (s.ng,))
+        assert np.all(np.diff(qr2) >= 0) and ties_in_miller_order(mr, qr2)
         assert {tuple(x) for x in mr} == {tuple(x) for x in mr_ref}
 
         # device layout: padding and index map

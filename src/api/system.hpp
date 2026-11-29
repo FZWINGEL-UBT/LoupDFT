@@ -150,7 +150,9 @@ class System {
   const std::string& profile_report();
 
   // ---- built by commit() ----
-  std::unique_ptr<Device> dev;
+  // (from the process's pool of devices and back into it: Device::acquire, Device::release; declared before
+  // everything that uses it, so it is released last)
+  std::unique_ptr<Device, Device::Release> dev;
   Lattice lat;
   std::unique_ptr<PwBasis> basis;
   std::vector<FormFactors> ff;       // per species

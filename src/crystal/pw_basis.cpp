@@ -36,7 +36,7 @@ GSphere half_sphere(const GSphere& full, GSphere& minus, std::vector<i32>* kept)
 }  // namespace
 
 std::array<int, 3> PwBasis::default_fft_dims(const Lattice& lat, double ecut, double ecut_rho) {
-  return fft_dims_for(enumerate_sphere(lat, {{0.0, 0.0, 0.0}}, 2.0 * (ecut_rho > 0.0 ? ecut_rho : 4.0 * ecut)));
+  return fft_dims_for(lat, 2.0 * (ecut_rho > 0.0 ? ecut_rho : 4.0 * ecut));
 }
 
 PwBasis::PwBasis(const Lattice& lat, double ecut, const std::vector<Vec3>& kfrac,

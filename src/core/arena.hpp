@@ -49,6 +49,11 @@ class Arena {
   std::size_t capacity() const { return cap_; }
   std::size_t used() const { return top_; }
   std::size_t high_water() const { return high_; }
+  // Back to mark m with the high-water mark there as well (a pooled device handed to its next user).
+  void reset_to(Mark m) {
+    release(m);
+    high_ = m;
+  }
 
  private:
   void zero(void* p, std::size_t bytes);

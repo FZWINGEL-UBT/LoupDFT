@@ -2,14 +2,17 @@
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
+#include <cufft.h>
 #include <cusolverDn.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 #include "core/parallel_for.cuh"
 
@@ -31,12 +34,175 @@ Device::Device(std::size_t arena_bytes) : arena_(arena_bytes) {
   cc_ = prop.major * 10 + prop.minor;
   LDFT_CUDA(cudaDeviceGetAttribute(&fp64_ratio_, cudaDevAttrSingleToDoublePrecisionPerfRatio, dev));
   id_ = dev;
+  base_mark_ = arena_.mark();
+}
+
+namespace {
+
+struct DevicePool {
+  std::mutex mutex;
+  std::vector<Device*> free;
+  std::size_t bytes = 0;
+};
+
+// Never destroyed: the devices it still holds at exit go with the CUDA context.
+DevicePool& device_pool() {
+  static DevicePool* p = new DevicePool;
+  return *p;
+}
+
+bool pool_enabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("LOUPDFT_DEVICE_POOL");
+    return !(v && std::strcmp(v, "0") == 0);
+  }();
+  return on;
+}
+
+std::size_t gpu_memory(int id) {
+  static std::mutex m;
+  static std::map<int, std::size_t> known;
+  const std::lock_guard<std::mutex> lock(m);
+  auto it = known.find(id);
+  if (it != known.end()) return it->second;
+  cudaDeviceProp prop;
+  const std::size_t total = cudaGetDeviceProperties(&prop, id) == cudaSuccess ? prop.totalGlobalMem : 0;
+  known[id] = total;
+  return total;
+}
+
+}  // namespace
+
+Device* Device::acquire(std::size_t arena_bytes) {
+  if (pool_enabled()) {
+    int id = 0;
+    LDFT_CUDA(cudaGetDevice(&id));
+    const std::size_t upper = std::max(2 * arena_bytes, arena_bytes + (std::size_t(64) << 20));
+    DevicePool& p = device_pool();
+    Device* d = nullptr;
+    {
+      const std::lock_guard<std::mutex> lock(p.mutex);
+      auto best = p.free.end();
+      for (auto it = p.free.begin(); it != p.free.end(); ++it) {
+        const std::size_t cap = (*it)->arena_.capacity();
+        if ((*it)->id_ != id || cap < arena_bytes || cap > upper) continue;
+        if (best == p.free.end() || cap < (*best)->arena_.capacity()) best = it;
+      }
+      if (best != p.free.end()) {
+        d = *best;
+        p.free.erase(best);
+        p.bytes -= d->pooled_bytes_;
+      }
+    }
+    if (d) {
+      d->recycle();
+      return d;
+    }
+  }
+  return new Device(arena_bytes);
+}
+
+void Device::release(Device* d) {
+  if (!d) return;
+  if (pool_enabled()) {
+    std::size_t own = 0;
+    {
+      const std::lock_guard<std::mutex> lock(d->fft_lock_);
+      own = d->fft_own_bytes_;
+    }
+    const std::size_t total = gpu_memory(d->id_), cap = d->arena_.capacity() + own;
+    // only a device whose stream finished cleanly is handed on
+    const bool clean = cudaStreamSynchronize(d->stream_) == cudaSuccess;
+    if (clean && total > 0 && cap <= total / 16) {
+      DevicePool& p = device_pool();
+      const std::lock_guard<std::mutex> lock(p.mutex);
+      if (p.free.size() < 8 && p.bytes + cap <= total / 8) {
+        p.free.push_back(d);
+        d->pooled_bytes_ = cap;
+        p.bytes += cap;
+        return;
+      }
+    }
+  }
+  delete d;
+}
+
+int Device::drain_pool() {
+  DevicePool& p = device_pool();
+  std::vector<Device*> all;
+  {
+    const std::lock_guard<std::mutex> lock(p.mutex);
+    all.swap(p.free);
+    p.bytes = 0;
+  }
+  for (Device* d : all) delete d;
+  return static_cast<int>(all.size());
+}
+
+int Device::pooled() {
+  DevicePool& p = device_pool();
+  const std::lock_guard<std::mutex> lock(p.mutex);
+  return static_cast<int>(p.free.size());
+}
+
+void Device::recycle() {
+  sync();
+  arena_.reset_to(base_mark_);
+  set_gemm_emulation(0, 0);
+  emu_min_work_ = 1e300;
+  prof_.reset();
+  prof_.enabled = false;
+}
+
+void Device::destroy_fft_plan(FftPlan& p) noexcept {
+  cufftDestroy(p.handle);
+  if (p.own_area) cudaFree(p.own_area);
+  p.own_area = nullptr;
+}
+
+bool Device::take_fft_plan(const FftPlanKey& key, FftPlan& plan) {
+  const std::lock_guard<std::mutex> lock(fft_lock_);
+  for (auto it = fft_plans_.rbegin(); it != fft_plans_.rend(); ++it) {
+    if (it->first != key) continue;
+    plan = it->second;
+    if (plan.own_area) fft_own_bytes_ -= plan.work;
+    fft_plans_.erase(std::next(it).base());
+    return true;
+  }
+  return false;
+}
+
+void Device::keep_fft_plan(const FftPlanKey& key, FftPlan plan) noexcept {
+  try {
+    const std::lock_guard<std::mutex> lock(fft_lock_);
+    if (plan.own_area && fft_own_bytes_ + plan.work > kFftOwnBytes) {
+      cudaFree(plan.own_area);
+      plan.own_area = nullptr;
+    }
+    if (plan.own_area) fft_own_bytes_ += plan.work;
+    fft_plans_.emplace_back(key, plan);
+    while (fft_plans_.size() > kFftPlans) {
+      FftPlan& old = fft_plans_.front().second;
+      if (old.own_area) fft_own_bytes_ -= old.work;
+      destroy_fft_plan(old);
+      fft_plans_.erase(fft_plans_.begin());
+    }
+  } catch (...) {
+    destroy_fft_plan(plan);
+  }
+}
+
+int Device::cached_fft_plans() const {
+  const std::lock_guard<std::mutex> lock(fft_lock_);
+  return static_cast<int>(fft_plans_.size());
 }
 
 void Device::make_current() const { LDFT_CUDA(cudaSetDevice(id_)); }
 
 Device::~Device() {
   if (stream_) cudaStreamSynchronize(stream_);
+  for (auto& kv : fft_plans_) destroy_fft_plan(kv.second);
+  fft_plans_.clear();
   if (bounce_) cudaFreeHost(bounce_);
   if (solver_) cusolverDnDestroy(solver_);
   if (blas_) cublasDestroy(blas_);

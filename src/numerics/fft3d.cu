@@ -7,55 +7,90 @@
 
 namespace ldft {
 
+namespace {
+
+// The shape a plan is made for: rank, transform type, lengths, batch, layout (1: the x lines of the pruned
+// transform, stride batch between the samples of a line; 0: contiguous).
+Device::FftPlanKey plan_key(int rank, int type, int a, int b, int c, int batch, int layout) {
+  return {rank, type, a, b, c, batch, layout, 0};
+}
+
+int new_handle() {
+  cufftHandle h;
+  LDFT_LIB("cuFFT", cufftCreate(&h));
+  LDFT_LIB("cuFFT", cufftSetAutoAllocation(h, 0));
+  return h;
+}
+
+}  // namespace
+
 Fft3d::Fft3d(Device& dev, int n1, int n2, int n3, int max_batch) : dev_(dev), n_{n1, n2, n3}, max_batch_(max_batch) {
   LDFT_REQUIRE(n1 > 0 && n2 > 0 && n3 > 0, "FFT grid dimensions must be positive");
   LDFT_REQUIRE(max_batch > 0, "FFT batch must be positive");
   // the double-precision plan of the largest batch needs the largest work area
-  std::size_t work = 0;
-  int n[3] = {n1, n2, n3};
-  LDFT_LIB("cuFFT", cufftEstimateMany(3, n, nullptr, 1, 0, nullptr, 1, 0, CUFFT_Z2Z, max_batch, &work));
-  cufftHandle h;
-  LDFT_LIB("cuFFT", cufftCreate(&h));
-  LDFT_LIB("cuFFT", cufftSetAutoAllocation(h, 0));
-  LDFT_LIB("cuFFT", cufftMakePlanMany(h, 3, n, nullptr, 1, 0, nullptr, 1, 0, CUFFT_Z2Z, max_batch, &work));
-  work_bytes_ = work > 0 ? work : 256;
+  const auto key = plan_key(3, CUFFT_Z2Z, n1, n2, n3, max_batch, 0);
+  Device::FftPlan p;
+  if (!dev_.take_fft_plan(key, p)) {
+    p.handle = new_handle();
+    held_.push_back({key, p});
+    std::size_t work = 0;
+    int n[3] = {n1, n2, n3};
+    LDFT_LIB("cuFFT", cufftMakePlanMany(p.handle, 3, n, nullptr, 1, 0, nullptr, 1, 0, CUFFT_Z2Z, max_batch, &work));
+    p.work = work;
+    held_.back().second = p;
+  } else {
+    held_.push_back({key, p});
+  }
+  work_bytes_ = p.work > 0 ? p.work : 256;
   work_ = dev_.arena().alloc_bytes(work_bytes_);
-  LDFT_LIB("cuFFT", cufftSetWorkArea(h, work_));
-  LDFT_LIB("cuFFT", cufftSetStream(h, dev_.stream()));
-  plans_[std::make_pair(max_batch, false)] = h;
+  bind(held_.size() - 1, false);
+  plans_[std::make_pair(max_batch, false)] = p.handle;
 }
 
 Fft3d::~Fft3d() {
-  for (auto& kv : plans_) cufftDestroy(kv.second);
-  for (auto& kv : slab_plans_) cufftDestroy(kv.second);
-  for (auto& kv : real_plans_) cufftDestroy(kv.second);
-  for (void* p : extra_work_) cudaFree(p);
+  // the plans stay on the device for the next transform of the same shape
+  for (const auto& kv : held_) dev_.keep_fft_plan(kv.first, kv.second);
+}
+
+int Fft3d::bind(std::size_t i, bool may_own) {
+  Device::FftPlan& p = held_[i].second;
+  void* area = work_;
+  if (p.own_area) {
+    area = p.own_area;
+  } else if (p.work > work_bytes_) {
+    LDFT_REQUIRE(may_own, "cuFFT plan needs " << p.work << " bytes of work area, more than the shared " << work_bytes_);
+    LDFT_CUDA(cudaMalloc(&p.own_area, p.work));
+    area = p.own_area;
+  }
+  LDFT_LIB("cuFFT", cufftSetWorkArea(p.handle, area));
+  LDFT_LIB("cuFFT", cufftSetStream(p.handle, dev_.stream()));
+  return p.handle;
 }
 
 int Fft3d::slab_plan(int batch, bool single, bool x_axis) {
-  const auto key = std::make_tuple(batch, single, x_axis);
-  const auto it = slab_plans_.find(key);
+  const auto skey = std::make_tuple(batch, single, x_axis);
+  const auto it = slab_plans_.find(skey);
   if (it != slab_plans_.end()) return it->second;
-  cufftHandle h;
-  LDFT_LIB("cuFFT", cufftCreate(&h));
-  LDFT_LIB("cuFFT", cufftSetAutoAllocation(h, 0));
   const auto kind = single ? CUFFT_C2C : CUFFT_Z2Z;
-  std::size_t work = 0;
-  int yz[2] = {n_[1], n_[2]}, x[1] = {n_[0]};
-  if (x_axis) {
-    // `batch` lines along x, one per (box, y, z): stride batch between the samples of a line
-    LDFT_LIB("cuFFT", cufftMakePlanMany(h, 1, x, x, batch, 1, x, batch, 1, kind, batch, &work));
+  const auto key = x_axis ? plan_key(1, kind, n_[0], 0, 0, batch, 1) : plan_key(2, kind, n_[1], n_[2], 0, batch, 0);
+  Device::FftPlan p;
+  if (!dev_.take_fft_plan(key, p)) {
+    p.handle = new_handle();
+    held_.push_back({key, p});
+    std::size_t work = 0;
+    int yz[2] = {n_[1], n_[2]}, x[1] = {n_[0]};
+    if (x_axis) {
+      // `batch` lines along x, one per (box, y, z): stride batch between the samples of a line
+      LDFT_LIB("cuFFT", cufftMakePlanMany(p.handle, 1, x, x, batch, 1, x, batch, 1, kind, batch, &work));
+    } else {
+      LDFT_LIB("cuFFT", cufftMakePlanMany(p.handle, 2, yz, nullptr, 1, 0, nullptr, 1, 0, kind, batch, &work));
+    }
+    held_.back().second.work = work;
   } else {
-    LDFT_LIB("cuFFT", cufftMakePlanMany(h, 2, yz, nullptr, 1, 0, nullptr, 1, 0, kind, batch, &work));
+    held_.push_back({key, p});
   }
-  void* area = work_;
-  if (work > work_bytes_) {
-    LDFT_CUDA(cudaMalloc(&area, work));
-    extra_work_.push_back(area);
-  }
-  LDFT_LIB("cuFFT", cufftSetWorkArea(h, area));
-  LDFT_LIB("cuFFT", cufftSetStream(h, dev_.stream()));
-  slab_plans_[key] = h;
+  const int h = bind(held_.size() - 1, true);
+  slab_plans_[skey] = h;
   return h;
 }
 
@@ -89,44 +124,46 @@ template void Fft3d::slab<double>(c64*, int, int, bool, bool);
 
 int Fft3d::plan(int batch, bool single) {
   LDFT_REQUIRE(batch > 0 && batch <= max_batch_, "FFT batch " << batch << " exceeds the planned maximum " << max_batch_);
-  auto key = std::make_pair(batch, single);
-  auto it = plans_.find(key);
+  const auto pkey = std::make_pair(batch, single);
+  const auto it = plans_.find(pkey);
   if (it != plans_.end()) return it->second;
-  cufftHandle h;
-  LDFT_LIB("cuFFT", cufftCreate(&h));
-  LDFT_LIB("cuFFT", cufftSetAutoAllocation(h, 0));
-  std::size_t work = 0;
-  int n[3] = {n_[0], n_[1], n_[2]};
-  LDFT_LIB("cuFFT", cufftMakePlanMany(h, 3, n, nullptr, 1, 0, nullptr, 1, 0, single ? CUFFT_C2C : CUFFT_Z2Z, batch,
-                                      &work));
-  LDFT_REQUIRE(work <= work_bytes_, "cuFFT plan for batch " << batch << " needs " << work
-                                                             << " bytes of work area, more than the shared "
-                                                             << work_bytes_);
-  LDFT_LIB("cuFFT", cufftSetWorkArea(h, work_));
-  LDFT_LIB("cuFFT", cufftSetStream(h, dev_.stream()));
-  plans_[key] = h;
+  const auto kind = single ? CUFFT_C2C : CUFFT_Z2Z;
+  const auto key = plan_key(3, kind, n_[0], n_[1], n_[2], batch, 0);
+  Device::FftPlan p;
+  if (!dev_.take_fft_plan(key, p)) {
+    p.handle = new_handle();
+    held_.push_back({key, p});
+    std::size_t work = 0;
+    int n[3] = {n_[0], n_[1], n_[2]};
+    LDFT_LIB("cuFFT", cufftMakePlanMany(p.handle, 3, n, nullptr, 1, 0, nullptr, 1, 0, kind, batch, &work));
+    held_.back().second.work = work;
+  } else {
+    held_.push_back({key, p});
+  }
+  const int h = bind(held_.size() - 1, false);
+  plans_[pkey] = h;
   return h;
 }
 
 int Fft3d::real_plan(int batch, bool forward) {
-  const auto key = std::make_pair(batch, forward);
-  const auto it = real_plans_.find(key);
+  const auto rkey = std::make_pair(batch, forward);
+  const auto it = real_plans_.find(rkey);
   if (it != real_plans_.end()) return it->second;
-  cufftHandle h;
-  LDFT_LIB("cuFFT", cufftCreate(&h));
-  LDFT_LIB("cuFFT", cufftSetAutoAllocation(h, 0));
-  std::size_t work = 0;
-  int n[3] = {n_[0], n_[1], n_[2]};
-  LDFT_LIB("cuFFT", cufftMakePlanMany(h, 3, n, nullptr, 1, 0, nullptr, 1, 0, forward ? CUFFT_D2Z : CUFFT_Z2D, batch,
-                                      &work));
-  void* area = work_;
-  if (work > work_bytes_) {
-    LDFT_CUDA(cudaMalloc(&area, work));
-    extra_work_.push_back(area);
+  const auto kind = forward ? CUFFT_D2Z : CUFFT_Z2D;
+  const auto key = plan_key(3, kind, n_[0], n_[1], n_[2], batch, 0);
+  Device::FftPlan p;
+  if (!dev_.take_fft_plan(key, p)) {
+    p.handle = new_handle();
+    held_.push_back({key, p});
+    std::size_t work = 0;
+    int n[3] = {n_[0], n_[1], n_[2]};
+    LDFT_LIB("cuFFT", cufftMakePlanMany(p.handle, 3, n, nullptr, 1, 0, nullptr, 1, 0, kind, batch, &work));
+    held_.back().second.work = work;
+  } else {
+    held_.push_back({key, p});
   }
-  LDFT_LIB("cuFFT", cufftSetWorkArea(h, area));
-  LDFT_LIB("cuFFT", cufftSetStream(h, dev_.stream()));
-  real_plans_[key] = h;
+  const int h = bind(held_.size() - 1, true);
+  real_plans_[rkey] = h;
   return h;
 }
 

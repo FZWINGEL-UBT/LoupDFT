@@ -30,6 +30,15 @@ void ldft_set_host_lapack(const char* path);
 /* the library in use ("" if none could be opened) */
 const char* ldft_host_lapack(void);
 
+/* A freed system's device (stream, library handles, memory arena and the cuFFT plans of its grids) is kept
+ * for the next system of a similar size in the process (up to eight of them, at most an eighth of the GPU's
+ * memory; LOUPDFT_DEVICE_POOL=0 in the environment turns this off): building a system of a few atoms takes
+ * 3-6 ms instead of 9-15, and freeing it no longer waits for the GPU. The results are those of a new device.
+ * ldft_release_cached_devices frees the kept ones and returns their number; ldft_cached_devices: their
+ * number. (Integer cached_fft_plans of a system: the plans waiting on its device.) */
+int ldft_release_cached_devices(void);
+int ldft_cached_devices(void);
+
 /* ---- A calculation ------------------------------------------------------------------- */
 
 typedef struct ldft_system ldft_system;

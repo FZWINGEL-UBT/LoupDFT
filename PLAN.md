@@ -268,7 +268,10 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   9: H-Si(111) slabs of 8 to 16 bilayers 13 to 15 steps instead of 26 to 43 or no convergence). Several
   cells at once from host threads (`loupdft.concurrent`; small cells 8.4 -> 14.0 per second).
   Wavefunction extrapolation after moves (`restart_waves`, off by default: measured, section 9); the
-  mixer's history carried across moves tried and dropped. 521 tests.
+  mixer's history carried across moves tried and dropped. 521 tests. Freed systems' devices kept with
+  their cuFFT plans for the next system, and the plane-wave spheres in a counting sort (section 9:
+  building a small system 9-15 -> 3-6 ms, small cells 13.9 -> 16.4 per second from four threads). 525
+  tests.
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -1191,7 +1194,8 @@ Leto, RTX 4000 Ada, SCF with forces and stress per cell, cells per second:
 (The 2, 3 and 6 thread figures before the page-locked buffer, which added 6% at 4 threads on the small set
 and left single systems within 1%.) The device reads 80 to 97% busy with one cell at a time: the gain is
 in filling its multiprocessors, not in hiding idle time, and stops at three threads. Per small cell 11 ms
-go to building the System (96 ms SCF): pooled arenas and plans would take part of that.
+went to building the System (96 ms SCF): since the device pool below 3 to 6 ms, and 16.4 cells per second
+from four threads.
 
 ### Wavefunction extrapolation along paths (29 Nov 2026, night)
 
@@ -1225,6 +1229,48 @@ the last restart's first density error (no consistent change, one path 20 steps 
 mixer's history carried into the next geometry (its measured response as the start of the new one: -3 to +3
 steps over seven moves). What would cut the steps of dynamics is fewer SCF steps per geometry with a
 propagated density (extended Lagrangian Born-Oppenheimer dynamics), not a better start of tight ones.
+
+### Building and freeing systems (29 Nov 2026, night)
+
+A small cell's label took 9 to 15 ms to build its System and 1.2 ms to free it, against about 100 ms of SCF
+(leto; the phases of `commit` timed with a temporary trace). The host's plane-wave spheres took 3.2 ms for
+Si2 with its 36 k-points and 7 ms for water, whose density sphere of 78 000 G was enumerated and sorted
+twice. The device took 1 to 6 ms: a stream, the cuBLAS and cuSOLVER handles, a cudaMalloc of the arena and
+a cudaMallocHost of the bounce buffer, the last two waiting for the whole GPU, other threads' systems
+included. Nine to fifteen cuFFT plans took 0.3 ms each, most of them made during the first SCF steps.
+Three changes:
+
+- A process-wide pool of devices (`Device::acquire`, `Device::release`): a freed system's device, its arena
+  emptied, goes to the next system whose arena fits (at most twice the size, or 64 MiB more). It holds at
+  most eight devices and an eighth of the GPU's memory. `LOUPDFT_DEVICE_POOL=0` turns it off and
+  `loupdft.release_cached_devices()` frees the kept devices.
+- cuFFT plans outlive their transforms. They stay on the device, at most 64 with the oldest dropped first,
+  and the next transform of the same shape takes them; only the work area and the stream are bound again.
+- The spheres: the box loops produce the packed Miller indices in increasing order, so a stable counting
+  sort by |q|^3, with one bucket a plane wave and insertion within, gives the order of the full sort of
+  (|q|^2, m) bit for bit. This was checked on fcc, cubic, hexagonal, triclinic and slab cells, and the test
+  of the spheres now checks that ties come in Miller order. The default grid takes only the density
+  sphere's extent, without building it. Water's density sphere: 8.1 -> 1.9 ms on the PC's host.
+
+Results are those of a new device (gated: a reused device after another grid, plans taken, two systems at
+once, the switch). Leto, RTX 4000 Ada, medians per cell in ms:
+
+| Cell | System() before | after | after, pool off | freeing before | after |
+| --- | --- | --- | --- | --- | --- |
+| Si2 4x4x4, 15 Ha | 11.9 | 3.1 | 11.1 | 1.18 | 0.02 |
+| GaN 2x2x2, 26 Ha | 8.5 | 3.1 | 8.2 | 1.21 | 0.01 |
+| water at Gamma, 12 Bohr box, 24 Ha | 14.9 | 6.3 | 12.3 | 1.20 | 0.01 |
+
+The SCF is 2 to 3 ms shorter as well (Si2 130 -> 128, GaN 94.7 -> 91.7, water 96.3 -> 93.4 ms), because
+its first steps no longer make plans. Label throughput, cells per second, mean of two alternating rounds:
+
+| Set | 1 thread before | after | 4 threads before | after |
+| --- | --- | --- | --- | --- |
+| 24 small cells (Si2, GaN, water) | 8.2 | 9.2 | 13.9 | 16.4 |
+| 16 medium cells (Si8 3x3x3, LiF8 2x2x2) | 1.75 | 1.77 | 2.37 | 2.55 |
+
+What is left of a small system's 3 to 6 ms: the k-point spheres and the density sphere (water 2 to 3 ms),
+the uploads, and setting up the grid and ions (about 1 ms).
 
 ## 10. Next stage (written 28 Nov 2026, evening)
 

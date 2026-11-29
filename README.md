@@ -29,8 +29,10 @@ This is research code under construction. Read "What is not built" before relyin
 - Eigensolvers: three-block LOBPCG (default), two-block Davidson, Chebyshev-filtered subspace iteration,
   all batched over k-points and spins.
 - Several cells at once on one GPU from host threads (`loupdft.concurrent.label`: energy, forces and stress
-  of many structures, e.g. training data for interatomic potentials; small cells 1.7 times the throughput
-  of one after another).
+  of many structures, e.g. training data for interatomic potentials; small cells 1.8 times the throughput
+  of one after another). A freed system's device (stream, library handles, memory, FFT plans) is kept for
+  the next one, so building a system of a few atoms takes 3 to 6 ms (`loupdft.release_cached_devices()`
+  frees them; `LOUPDFT_DEVICE_POOL=0` turns this off).
 - Anderson mixing with LDOS preconditioning for metals in long cells (slabs), a dielectric model for
   insulators next to vacuum (its permittivity estimated from the band gap: H-terminated Si(111) slabs of 8
   to 16 bilayers in 13 to 15 SCF steps instead of 26 to 43 or none), or a Kerker filter in bulk insulators.

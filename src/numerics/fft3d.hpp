@@ -13,6 +13,10 @@
 // so that the occupied slabs of all boxes are two contiguous ranges. About a third of the work of the full
 // transform is saved (second and third external reviews, 28 Nov 2026). These plans take their work areas
 // from the shared one when it is large enough and from the device's allocator otherwise.
+//
+// Plans outlive the object: on destruction they are left on the device (Device::keep_fft_plan), and the next
+// transform of the same shape there takes them instead of planning again (about 0.3 ms a plan; a system of
+// a few atoms makes nine to fifteen, 3-5 ms of its 100, 29 Nov 2026).
 #pragma once
 #include <map>
 #include <tuple>
@@ -62,9 +66,12 @@ class Fft3d {
   int plan(int batch, bool single);
   int slab_plan(int batch, bool single, bool x_axis);
   int real_plan(int batch, bool forward);
+  // points plan i of held_ at its work area (its own, else the shared one if large enough, else a new own
+  // one where may_own) and the stream; returns its handle
+  int bind(std::size_t i, bool may_own);
   std::map<std::pair<int, bool>, int> real_plans_;
   std::map<std::tuple<int, bool, bool>, int> slab_plans_;
-  std::vector<void*> extra_work_;
+  std::vector<std::pair<Device::FftPlanKey, Device::FftPlan>> held_;  // every plan of this object
   Device& dev_;
   int n_[3];
   int max_batch_;

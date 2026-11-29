@@ -2,8 +2,11 @@
 #pragma once
 #include <cstddef>
 
+#include <array>
 #include <chrono>
 #include <mutex>
+#include <utility>
+#include <vector>
 
 #include "core/arena.hpp"
 #include "core/profiler.hpp"
@@ -25,6 +28,43 @@ class Device {
   ~Device();
   Device(const Device&) = delete;
   Device& operator=(const Device&) = delete;
+
+  // A process-wide pool of devices, for the many small systems of a training set: a released device keeps
+  // its stream, library handles, arena, page-locked buffer and cuFFT plans (below), and the next acquire of a
+  // similar size on the same GPU takes it instead of creating them (cudaMalloc, cudaFree and cudaMallocHost
+  // wait for the whole GPU, other systems' streams included; the handles take milliseconds, a plan 0.3 ms).
+  // acquire: a pooled device whose arena holds arena_bytes and is at most twice as large (or 64 MiB larger),
+  // emptied, its GEMM emulation off and its profile empty, or a new one. release: into the pool if its arena
+  // and its plans' own work areas are at most a sixteenth of the GPU's memory and the pool then holds at
+  // most eight devices and an eighth of the memory; destroyed otherwise. LOUPDFT_DEVICE_POOL=0 in the
+  // environment turns the pool off. Small cells on leto (RTX 4000 Ada): building a system 11.9 -> 3.1 ms
+  // (Si2, 4x4x4 k), 14.9 -> 6.3 ms (water, 12 Bohr box), freeing it 1.2 -> 0.02 ms; labels of 24 small cells
+  // from four host threads 13.9 -> 16.4 cells/s (29 Nov 2026, with the bucket-sorted spheres of gsphere).
+  static Device* acquire(std::size_t arena_bytes);
+  static void release(Device* d);
+  // Destroys every pooled device (frees their memory); returns how many there were.
+  static int drain_pool();
+  static int pooled();
+  struct Release {
+    void operator()(Device* d) const { release(d); }
+  };
+
+  // cuFFT plans that freed transforms left on this device, for the next transform of the same shape (Fft3d;
+  // the device's pool keeps them with it): the handle, bound to this device's stream, the size of the work
+  // area it needs and the work area of its own it holds, if any. take: the most recently kept plan of that
+  // shape, removed from the cache; false if there is none. keep: into the cache; the oldest plans are
+  // destroyed beyond kFftPlans, and own work areas freed beyond kFftOwnBytes.
+  struct FftPlan {
+    int handle = 0;
+    std::size_t work = 0;
+    void* own_area = nullptr;
+  };
+  using FftPlanKey = std::array<long long, 8>;
+  static constexpr std::size_t kFftPlans = 64;
+  static constexpr std::size_t kFftOwnBytes = std::size_t(256) << 20;
+  bool take_fft_plan(const FftPlanKey& key, FftPlan& plan);
+  void keep_fft_plan(const FftPlanKey& key, FftPlan plan) noexcept;
+  int cached_fft_plans() const;
 
   Arena& arena() { return arena_; }
   CUstream_st* stream() const { return stream_; }
@@ -74,7 +114,14 @@ class Device {
   void zero(void* dst, std::size_t bytes) const;
 
  private:
+  void recycle();  // the state of a new device (pool reuse)
+  static void destroy_fft_plan(FftPlan& p) noexcept;
   Arena arena_;
+  mutable std::mutex fft_lock_;
+  std::vector<std::pair<FftPlanKey, FftPlan>> fft_plans_;  // oldest first
+  std::size_t fft_own_bytes_ = 0;                          // their own work areas
+  std::size_t pooled_bytes_ = 0;                           // what the pool counted for this device
+  Arena::Mark base_mark_ = 0;  // the arena after the device's own buffers
   CUstream_st* stream_ = nullptr;
   cublasContext* blas_ = nullptr;
   cusolverDnContext* solver_ = nullptr;

@@ -28,6 +28,8 @@ int good_fft_order(int n);
 
 // Grid that holds every G of the sphere without wrap-around: 2 max|m_i| + 1, rounded up by good_fft_order.
 std::array<int, 3> fft_dims_for(const GSphere& sphere);
+// The same for the sphere enumerate_sphere(lat, 0, q2max) would give, without building it.
+std::array<int, 3> fft_dims_for(const Lattice& lat, double q2max);
 
 // fft_index = ((m1 mod n1) n2 + (m2 mod n2)) n3 + (m3 mod n3); fails if the sphere does not fit.
 void assign_fft_index(GSphere& sphere, const std::array<int, 3>& dims);

@@ -68,6 +68,16 @@ def lib() -> ctypes.CDLL:
     return _lib
 
 
+def release_cached_devices() -> int:
+    """Free the devices (stream, handles, memory arena) that freed systems left for reuse; returns how many."""
+    return int(lib().ldft_release_cached_devices())
+
+
+def cached_devices() -> int:
+    """How many freed systems' devices the process keeps for reuse."""
+    return int(lib().ldft_cached_devices())
+
+
 def host_lapack() -> str:
     """Path of the host LAPACK the library uses for small dense problems ("" if none)."""
     return lib().ldft_host_lapack().decode()

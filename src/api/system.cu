@@ -352,7 +352,7 @@ void System::commit() {
   }
   const std::size_t arena_bytes =
       params.arena_mb > 0.0 ? static_cast<std::size_t>(params.arena_mb * 1048576.0) : estimate_arena_bytes();
-  dev = std::make_unique<Device>(arena_bytes);
+  dev.reset(Device::acquire(arena_bytes));
   dev->profiler().enabled = params.profile != 0;
   if (params.gemm_emulation) {
     const bool per_product = params.gemm_emulation == 3;
@@ -878,6 +878,7 @@ i64 System::get_i(const std::string& key) const {
   if (key == "scf_converged") return last_scf.converged ? 1 : 0;
   if (key == "scf_restarted") return scf_driver->restarted() ? 1 : 0;
   if (key == "waves_extrapolated") return scf_driver->waves_extrapolated() ? 1 : 0;
+  if (key == "cached_fft_plans") return dev->cached_fft_plans();  // freed transforms' plans left on the device
   if (key == "scf_iterations") return last_scf.iterations;
   if (key == "h_applications") return last_scf.h_applications;
   if (key == "fp32_iterations") return last_scf.fp32_iterations;
