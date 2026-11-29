@@ -16,7 +16,7 @@ from ._lib import check, lib, ptr
 BUILD_KEYS = ("ecut", "ecut_rho", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin", "chefsi_degree",
               "symmetry_all_translations", "gemm_emulation", "gemm_mantissa_bits", "gemm_emulation_work", "xc", "eigensolver", "precision",
               "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid", "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache", "search_metric",
-              "conj_reuse", "tail_metric", "tail_gram",
+              "conj_reuse", "tail_metric", "tail_gram", "fft_coop",
               "profile", "smearing")
 BUILD_PREFIXES = ("hubbard_u:", "hubbard_shell:")
 
@@ -178,6 +178,8 @@ class System:
         res["fp32_iterations"] = self.get_i("fp32_iterations")
         res["repeated_steps"] = self.get_i("repeated_steps")
         res["start_guess"] = self.get_i("start_guess")
+        res["mix_kerker_q0"] = self.get_d("mix_kerker_q0_used")  # the mixing parameters used (automatic resolved)
+        res["mix_alpha"] = self.get_d("mix_alpha_used")
         res["eigenvalues"] = self.array("eigenvalues", np.float64, (nks, nb))
         res["occupations"] = self.array("occupations", np.float64, (nks, nb))
         return res

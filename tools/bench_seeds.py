@@ -35,11 +35,19 @@ def main():
     ap.add_argument("--xc", default="pbe")
     ap.add_argument("--kmesh", type=int, nargs=3)
     ap.add_argument("--no-symmetry", action="store_true")
+    ap.add_argument("--displace", type=float, default=0.0,
+                    help="random displacements of the atoms, normal with this deviation in Bohr (numpy seed 703); "
+                         "implies --no-symmetry")
     ap.add_argument("--seeds", type=int, default=5)
     ap.add_argument("--variants", nargs="+", default=["default"])
     args = ap.parse_args()
 
     st, defaults = bench.systems()[args.system]()
+    if args.displace > 0:
+        import numpy as np
+        d = np.random.default_rng(703).normal(0.0, args.displace, np.shape(st["frac"]))
+        st["frac"] = np.asarray(st["frac"]) + d @ np.linalg.inv(np.asarray(st["cell"], float))
+        args.no_symmetry = True
     kmesh = tuple(args.kmesh) if args.kmesh else defaults.get("kmesh", (1, 1, 1))
     kshift = defaults.get("kshift", (0, 0, 0))
 
@@ -56,7 +64,7 @@ def main():
             if not r["converged"]:
                 print(f"NOT CONVERGED: {variant}, seed {seed}")
             bands = s.nk * s.get_i("nspin") * s.get_i("nbands")
-            return t1 - t0, r["iterations"], r["h_applications"] / bands, r["energy"]
+            return t1 - t0, r["iterations"], r["h_applications"] / bands, r["energy"], r["mix_kerker_q0"], r["mix_alpha"]
 
     run(args.variants[0], 1)  # warm-up
     rows = {v: [] for v in args.variants}
@@ -65,14 +73,16 @@ def main():
         for v in order:
             rows[v].append(run(v, seed))
     e0 = rows[args.variants[0]][0][3]
-    print(f"{args.system} {args.xc}, {args.seeds} seeds: median SCF time, steps (mean, range), H applications per band (mean)")
+    disp = f", displaced {args.displace} Bohr" if args.displace > 0 else ""
+    print(f"{args.system} {args.xc}{disp}, {args.seeds} seeds: median SCF time, steps (mean, range), H applications per band (mean)")
     for v in args.variants:
         t = [r[0] for r in rows[v]]
         it = [r[1] for r in rows[v]]
         h = [r[2] for r in rows[v]]
         de = max(abs(r[3] - e0) for r in rows[v])
         print(f"  {v:34s} {statistics.median(t):8.3f} s  (min {min(t):.3f}, max {max(t):.3f})  steps {statistics.mean(it):5.1f} "
-              f"({min(it)}-{max(it)})  H/band {statistics.mean(h):5.1f}  max |dE| {de:.1e}")
+              f"({min(it)}-{max(it)})  H/band {statistics.mean(h):5.1f}  max |dE| {de:.1e}  "
+              f"mixing q0 {rows[v][-1][4]:.2f} alpha {rows[v][-1][5]:.2f}")
 
 
 if __name__ == "__main__":

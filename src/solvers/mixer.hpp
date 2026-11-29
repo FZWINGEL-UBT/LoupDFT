@@ -29,9 +29,21 @@
 namespace ldft {
 
 struct MixerOptions {
-  double alpha = 0.6;      // charge mixing fraction
+  // Charge mixing fraction; < 0: automatic, 0.9 with a Kerker filter and 0.6 without.
+  double alpha = -1.0;
   double alpha_mag = 1.0;  // magnetisation mixing fraction
-  double kerker_q0 = 0.0;  // Bohr^-1; 0: no Kerker damping
+  // Bohr^-1; 0: no Kerker damping; < 0: automatic (resolve_mixer): kerker_auto_q0 for fixed occupations (the
+  // metals have the LDOS rule below) in a cell with reciprocal vectors shorter than kerker_gmin and without
+  // vacuum (fewer than vacuum_fraction of the grid points below vacuum_rho in the starting density), else 0.
+  // A bulk insulator screens its long-wavelength response (Si: epsilon about 12), and the plain step
+  // overshoots there by that factor; G^2 / (G^2 + q0^2) at q0 = 0.65 brings it to about 1 / epsilon at the
+  // shortest G of Si216. In vacuum the response is unscreened and the filter only slows the steps (water in
+  // an 8 A box: 19 steps instead of 13), and small cells have no long wavelengths to damp.
+  double kerker_q0 = -1.0;
+  double kerker_auto_q0 = 0.65;   // Bohr^-1
+  double kerker_gmin = 0.45;      // Bohr^-1 (cells longer than about 14 Bohr)
+  double vacuum_rho = 1e-4;       // electrons / Bohr^3
+  double vacuum_fraction = 0.02;
   double metric_q1 = 0.8;  // Bohr^-1 (about 1.5 A^-1)
   int history = 8;
   // LDOS preconditioning of the charge step (needs a smearing): 1 on, 0 off, -1 automatic: on when the cell
@@ -44,6 +56,10 @@ struct MixerOptions {
                            // with q0^2 = 4 pi D, for comparison)
   double aux_weight = 1.0; // weight of auxiliary quantities in the inner products, in units of 1 / Omega^2
 };
+
+// The automatic choices of opt (kerker_q0 < 0, alpha < 0) for a cell whose shortest reciprocal vector is gmin,
+// with fixed occupations or not, and the fraction of its grid points in vacuum.
+MixerOptions resolve_mixer(const MixerOptions& opt, double gmin, bool fixed_occupations, double vacuum);
 
 class Mixer {
  public:

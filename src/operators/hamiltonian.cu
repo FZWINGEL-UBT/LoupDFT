@@ -75,7 +75,8 @@ void Hamiltonian::apply_gamma(const Cplx<R>* x, Cplx<R>* out, int nband, const d
       wfft_.to_real_gamma(x, w0, nb, nband, tau, fused);
       const BoxLayout lay = wfft_.layout(nbox);
       if (fused) {
-        fused_x_local(dev_, nx, box, nbox, yz, wfft_.gamma_mx(), field, n, 0, i64(1) << 62, tau);
+        fused_x_local(dev_, nx, box, nbox, yz, wfft_.gamma_mx(), field, n, 0, i64(1) << 62, tau,
+                      wfft_.template coop<R>());
       } else if (tau) {
         // box = psi + i T psi  ->  (a psi + (vtau / 2) T psi) + i (vtau / 2) psi
         parallel_for(dev_, static_cast<i64>(nbox) * n, [=] __device__(i64 i) {
@@ -140,7 +141,7 @@ void Hamiltonian::apply_fused_k(const Cplx<R>* x, Cplx<R>* out, int nband, const
     const int nbox = pair ? 2 * nb : nb;
     wfft_.to_slabs(x, w0, nb, nband, pair);
     if (pair) fused_x_pair(dev_, nx, box, nb, yz, mx, field, n, w0, per_spin);
-    else fused_x_local(dev_, nx, box, nbox, yz, mx, field, n, w0, per_spin, false);
+    else fused_x_local(dev_, nx, box, nbox, yz, mx, field, n, w0, per_spin, false, wfft_.template coop<R>());
     wfft_.template from_slabs<R>(nbox);
     const BoxLayout lay{n, yz, nbox, true};
     parallel_for(dev_, static_cast<i64>(nb) * npw, [=] __device__(i64 i) {

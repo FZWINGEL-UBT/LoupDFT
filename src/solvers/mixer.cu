@@ -7,9 +7,20 @@
 
 namespace ldft {
 
+MixerOptions resolve_mixer(const MixerOptions& opt, double gmin, bool fixed_occupations, double vacuum) {
+  MixerOptions o = opt;
+  if (o.kerker_q0 < 0)
+    o.kerker_q0 = fixed_occupations && gmin < o.kerker_gmin && vacuum < o.vacuum_fraction ? o.kerker_auto_q0 : 0.0;
+  if (o.alpha < 0) o.alpha = o.kerker_q0 > 0 ? 0.9 : 0.6;
+  return o;
+}
+
 Mixer::Mixer(Device& dev, const PwBasis& basis, int ncomp, const MixerOptions& opt)
     : dev_(dev), basis_(basis), ncomp_(ncomp), ng_(basis.ng()), opt_(opt), len_(static_cast<i64>(ncomp) * basis.ng()) {
   LDFT_REQUIRE(opt.history >= 1, "mixer history must be at least 1");
+  // automatic values not resolved by the caller (resolve_mixer): no filter
+  if (opt_.kerker_q0 < 0) opt_.kerker_q0 = 0.0;
+  if (opt_.alpha < 0) opt_.alpha = opt_.kerker_q0 > 0 ? 0.9 : 0.6;
   Arena& ar = dev.arena();
   hist_x_ = ar.alloc_zero<c64>(opt.history * len_);
   hist_r_ = ar.alloc_zero<c64>(opt.history * len_);

@@ -41,25 +41,29 @@ def test_the_fused_transforms_of_complex_wavefunctions_equal_the_dense_ones(n1):
     ecut = next(e for e in (7.0, 4.0, 2.5, 1.5) if default_fft(e, st)[0] <= n1)
     dims = dict(fft1=n1, fft2=default_fft(ecut, st)[1], fft3=default_fft(ecut, st)[2])
     out = {}
-    for fused in (2, 0):
+    coop = 2 if n1 % 2 == 0 and n1 >= 40 else 0
+    for fused, cp in {(2, 0), (2, coop), (0, 0)}:
         # two k-points and two spins: a chunk of the batch crosses k-points and the spin boundary; the
-        # y-z plane is not a multiple of the 16 positions of a warp in general
+        # y-z plane is not a multiple of the 16 positions of a warp in general (nor of the 8 or 16 lines of a
+        # warp of lane-split lines, fft_coop)
         with System(ecut=ecut, nspin=2, fft_batch=5, nbands=12, kpts=KPTS, weights=WEIGHTS, fft_fused=fused,
-                    smearing="gaussian", **dims, **st) as s:
+                    fft_coop=cp, smearing="gaussian", **dims, **st) as s:
             assert s.get_i("fft1") == n1 and s.get_i("fft_fused") == fused and s.get_i("real_gamma") == 0
+            assert s.get_i("fft_coop") == (cp if fused else 0)
             rng = np.random.default_rng(89)
             x = random_waves(s, 7, rng, 2)
             veff = rng.standard_normal((2, s.nfft))
             vtau = rng.standard_normal((2, s.nfft))
-            out[fused] = [s.op("apply_h_local", cat(veff, x), np.complex128, x.shape),
+            out[fused, cp] = [s.op("apply_h_local", cat(veff, x), np.complex128, x.shape),
                           s.op("apply_h_tau", cat(veff, vtau, x), np.complex128, x.shape),
                           s.op("apply_h_local32", cat(veff, x), np.complex64, x.shape),
                           s.op("apply_h_tau32", cat(veff, vtau, x), np.complex64, x.shape)]
             for ks in range(4):  # the padding stays empty
-                assert all(np.all(o[ks, :, s.npw(ks % 2):] == 0) for o in out[fused])
-    for k, (got, ref) in enumerate(zip(out[2], out[0])):
-        scale = np.abs(ref).max()
-        assert np.abs(got - ref).max() < (1e-12 if k < 2 else 2e-5) * scale, (n1, k)
+                assert all(np.all(o[ks, :, s.npw(ks % 2):] == 0) for o in out[fused, cp])
+    for key in {(2, 0), (2, coop)}:
+        for k, (got, ref) in enumerate(zip(out[key], out[0, 0])):
+            scale = np.abs(ref).max()
+            assert np.abs(got - ref).max() < (1e-12 if k < 2 else 2e-5) * scale, (n1, key, k)
 
 
 def test_fused_complex_transforms_are_the_default_and_leave_a_calculation_unchanged():

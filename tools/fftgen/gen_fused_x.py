@@ -23,6 +23,15 @@ The product is a functor of the sample and its x:
     python tools/fftgen/gen_fused_x.py              # writes the header
     python tools/fftgen/gen_fused_x.py --check      # fails when the header on disk is out of date
     python tools/fftgen/gen_fused_x.py --selftest   # the plan against numpy (needs numpy)
+
+Lines split across lanes (coop_x_line_<n>, launch_coop): long lines spill the registers of one thread
+(single precision from about 80 samples, double from 45). An even length n = q h (q = 4 when 4 divides n,
+else 2) is spread over q lanes of a warp, lanes l, l + 32/q, ...: lane group g loads the contiguous chunk
+x = g h + k, the first decimation-in-frequency stage (radix q) runs across the groups by warp shuffles
+(xor 16, then xor 8 for q = 4), after which group g holds sub-block r(g) (r = 0, 2, 1, 3 for q = 4: the
+butterfly's bit-reversed outputs) and runs the remaining size-h transform in its registers; its samples are
+x = r + q order_h[j]. The forward transform reverses the steps. The twiddles e^(2 pi i k r / n) come from a
+table per length (__constant__, indexed by the lane's group). Odd lengths keep one thread per line.
 """
 import math
 import pathlib
@@ -100,6 +109,14 @@ def butterfly(p, v, sign):
     return f"fx_r5({a}, {num(s1)}, {num(s2)});"
 
 
+def coop_q(n):
+    return 4 if n % 4 == 0 else 2 if n % 2 == 0 else 0
+
+
+# lengths with a lane-split variant (the dispatcher decides per precision which ones it uses)
+COOP_LENGTHS = [n for n in LENGTHS if coop_q(n) and n >= 40]
+
+
 def stage_lines(stage, sign):
     size, p, k, idx = stage
     v = [f"f{i}" for i in idx]
@@ -130,6 +147,43 @@ def generate(n):
     for j in range(n):
         dst = f"b[{j} * pitch]" if j else "b[0]"
         out.append(f"  if (mx >= {min(j, n - j)}) {dst} = f{j};")
+    out.append("}")
+    return "\n".join(out)
+
+
+def generate_coop(n):
+    q = coop_q(n)
+    h = n // q
+    stages, order = plan(h)
+    res = [0, 2, 1, 3] if q == 4 else [0, 1]
+    tw = []
+    for g in range(q):
+        for k in range(h):
+            a = 2 * math.pi * k * res[g] / n
+            tw += [math.cos(a), math.sin(a)]
+    out = [f"__device__ __constant__ double coop_tw_{n}[{2 * q * h}] = {{"]
+    for i in range(0, len(tw), 4):
+        out.append("    " + ", ".join(f"{v:.17g}" for v in tw[i:i + 4]) + ",")
+    out.append("};")
+    out += ["template <class R, class Op>",
+            f"__device__ __forceinline__ void coop_x_line_{n}(Cplx<R>* b, i64 pitch, int mx, int g, const Op& op) {{",
+            "  const Cplx<R> zero{0, 0};",
+            f"  const double* tw = coop_tw_{n} + {2 * h} * g;",
+            f"  const int r = {'g / 2 + 2 * (g % 2)' if q == 4 else 'g'};"]
+    for k in range(h):
+        out.append(f"  Cplx<R> f{k};")
+        out.append(f"  {{ const int x = g * {h} + {k}; const Cplx<R> in = mx >= (x < {n} - x ? x : {n} - x) ? b[x * pitch] : zero;")
+        out.append(f"    f{k} = fx_mul(fx_lanes{q}_inv(in, g), R(tw[{2 * k}]), R(tw[{2 * k + 1}])); }}")
+    for st in stages:
+        out.append("  " + " ".join(stage_lines(st, +1)))
+    for j, x in enumerate(order):
+        out.append(f"  f{j} = op(f{j}, r + {q * x});")
+    for st in reversed(stages):
+        out.append("  " + " ".join(stage_lines(st, -1)))
+    for k in range(h):
+        out.append(f"  {{ const int x = g * {h} + {k};")
+        out.append(f"    const Cplx<R> v = fx_lanes{q}_fwd(fx_mul(f{k}, R(tw[{2 * k}]), -R(tw[{2 * k + 1}])), g);")
+        out.append(f"    if (mx >= (x < {n} - x ? x : {n} - x)) b[x * pitch] = v; }}")
     out.append("}")
     return "\n".join(out)
 
@@ -190,6 +244,36 @@ __device__ __forceinline__ void fx_r5(Cplx<R>& a, Cplx<R>& b, Cplx<R>& c, Cplx<R
   e = fx_sub(a1, b1);
 }
 
+// Lane-split lines (coop_x_line_<n>): the first stage across the lane groups of a warp.
+template <class R> __device__ __forceinline__ Cplx<R> fx_shfl(Cplx<R> v, int mask) {
+  return {__shfl_xor_sync(0xffffffffu, v.re, mask), __shfl_xor_sync(0xffffffffu, v.im, mask)};
+}
+// q = 2, groups g = lane / 16 holding c[k + g h]: g gets y_g of y_l = sum_j c_j (-1)^(j l)
+template <class R> __device__ __forceinline__ Cplx<R> fx_lanes2_inv(Cplx<R> in, int g) {
+  const Cplx<R> v = fx_shfl(in, 16);
+  return g ? fx_sub(v, in) : fx_add(in, v);
+}
+template <class R> __device__ __forceinline__ Cplx<R> fx_lanes2_fwd(Cplx<R> y, int g) {
+  const Cplx<R> v = fx_shfl(y, 16);
+  return g ? fx_sub(v, y) : fx_add(y, v);
+}
+// q = 4, groups g = lane / 8 holding c[k + g h]: g gets y_r, r = g / 2 + 2 (g % 2), of y_l = sum_j c_j i^(j l)
+template <class R> __device__ __forceinline__ Cplx<R> fx_lanes4_inv(Cplx<R> in, int g) {
+  const Cplx<R> v = fx_shfl(in, 16);
+  Cplx<R> u = g < 2 ? fx_add(in, v) : fx_sub(v, in);
+  if (g == 3) u = fx_rot(u);
+  const Cplx<R> w = fx_shfl(u, 8);
+  return g & 1 ? fx_sub(w, u) : fx_add(u, w);
+}
+// its adjoint: group g holds d_r and gets c'_g = sum_l d_l (-i)^(g l)
+template <class R> __device__ __forceinline__ Cplx<R> fx_lanes4_fwd(Cplx<R> y, int g) {
+  const Cplx<R> v = fx_shfl(y, 8);
+  Cplx<R> u = g & 1 ? fx_sub(v, y) : fx_add(y, v);
+  if (g == 3) u = fx_rotm(u);
+  const Cplx<R> w = fx_shfl(u, 16);
+  return g < 2 ? fx_add(u, w) : fx_sub(w, u);
+}
+
 // The local product of one grid with the prepared field (a, t), field[x * yz] being this line's value at x:
 //   paired (the sample is psi + i T psi of a real wavefunction):  (a psi + t T psi) + i t psi
 //   otherwise (two real wavefunctions psi_a + i psi_b, or one complex one):  a times the sample
@@ -236,7 +320,11 @@ def build():
     for n in LENGTHS:
         parts.append(generate(n))
         parts.append("")
+    for n in COOP_LENGTHS:
+        parts.append(generate_coop(n))
+        parts.append("")
     parts.append("inline constexpr int kLengths[] = {" + ", ".join(str(n) for n in LENGTHS) + "};")
+    parts.append("inline constexpr int kCoopLengths[] = {" + ", ".join(str(n) for n in COOP_LENGTHS) + "};")
     parts.append("")
     parts.append("// box: nbox grids laid out [x][box][ny nz]; field: [fields][x][ny nz], grid j taking field")
     parts.append("// (first + j) / per_field; one thread per (grid, y, z)")
@@ -256,6 +344,30 @@ def build():
         parts.append("      break;")
     parts.append("    default:")
     parts.append('      LDFT_FAIL("no fused x transform of length " << nx);')
+    parts.append("  }")
+    parts.append("}")
+    parts.append("")
+    parts.append("// the same with the lines split across lanes (coop_x_line_<n>): q lanes per line, 32 / q lines per warp")
+    parts.append("template <class R>")
+    parts.append("void launch_coop(const Device& dev, int nx, Cplx<R>* box, i64 nbox, i64 yz, int mx, const Cplx<R>* field, "
+                 "i64 n,")
+    parts.append("                 i64 first, i64 per_field, bool paired) {")
+    parts.append("  const i64 pitch = nbox * yz;")
+    parts.append("  switch (nx) {")
+    for n in COOP_LENGTHS:
+        lpw = 32 // coop_q(n)
+        parts.append(f"    case {n}:")
+        parts.append(f"      parallel_for(dev, 32 * ((pitch + {lpw - 1}) / {lpw}), [=] __device__(i64 i) {{")
+        parts.append("        const int lane = static_cast<int>(i & 31);")
+        parts.append(f"        const i64 line = (i >> 5) * {lpw} + lane % {lpw};")
+        parts.append("        const bool valid = line < pitch;")
+        parts.append("        const i64 j = valid ? line / yz : 0, ry = valid ? line % yz : 0;")
+        parts.append(f"        coop_x_line_{n}(box + (valid ? line : 0), pitch, valid ? mx : -1, lane / {lpw},")
+        parts.append("                        LocalOp<R>{field + ((first + j) / per_field) * n + ry, yz, paired});")
+        parts.append("      });")
+        parts.append("      break;")
+    parts.append("    default:")
+    parts.append('      LDFT_FAIL("no lane-split x transform of length " << nx);')
     parts.append("  }")
     parts.append("}")
     parts.append("")
@@ -317,7 +429,38 @@ def selftest():
             for j, i in enumerate(idx):
                 f[i] = y[j]
         worst = max(worst, np.abs(np.array(f) - np.fft.fft(real * w)).max() / n)
-    print(f"selftest: largest deviation from numpy {worst:.2e} over lengths {LENGTHS}")
+    for n in COOP_LENGTHS:
+        q = coop_q(n)
+        h = n // q
+        res = [0, 2, 1, 3] if q == 4 else [0, 1]
+        stages, order = plan(h)
+        c = rng.standard_normal(n) + 1j * rng.standard_normal(n)
+        real = np.fft.ifft(c) * n
+        w = rng.standard_normal(n)
+        samples = {}
+        subs = []
+        for g in range(q):
+            r = res[g]
+            f = [sum(c[k + j * h] * 1j ** (j * r) if q == 4 else c[k + j * h] * (-1) ** (j * r) for j in range(q))
+                 * np.exp(2j * np.pi * k * r / n) for k in range(h)]
+            for size, p, k, idx in stages:
+                y = bf(p, [f[i] for i in idx], +1)
+                for l, i in enumerate(idx):
+                    f[i] = y[l] * np.exp(2j * np.pi * k * l / size)
+            for j in range(h):
+                samples[r + q * order[j]] = f[j]
+            f = [f[j] * w[r + q * order[j]] for j in range(h)]
+            for size, p, k, idx in reversed(stages):
+                y = bf(p, [f[i] * np.exp(-2j * np.pi * k * l / size) for l, i in enumerate(idx)], -1)
+                for j, i in enumerate(idx):
+                    f[i] = y[j]
+            subs.append((r, [f[k] * np.exp(-2j * np.pi * k * r / n) for k in range(h)]))
+        worst = max(worst, max(abs(samples[x] - real[x]) for x in range(n)))
+        d = dict(subs)
+        out = [sum(d[l][k] * ((-1j) ** (j * l) if q == 4 else (-1) ** (j * l)) for l in range(q))
+               for j in range(q) for k in range(h)]
+        worst = max(worst, np.abs(np.array(out) - np.fft.fft(real * w)).max() / n)
+    print(f"selftest: largest deviation from numpy {worst:.2e} over lengths {LENGTHS} (lane-split {COOP_LENGTHS})")
     return 0 if worst < 1e-11 else 1
 
 

@@ -22,6 +22,7 @@ WaveFft::WaveFft(Device& dev, const PwBasis& basis, Fft3d& fft, int batch, c64* 
     }
   }
   fused_ok_ = fused_x_supported(fft_.n1());
+  coop_ok_ = fused_x_coop_supported(fft_.n1());
   set_pruning(true);
 }
 

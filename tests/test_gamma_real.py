@@ -91,21 +91,25 @@ def test_the_fused_x_transform_equals_the_library_one(n1):
     st = util.triclinic_sio()
     ecut = next(e for e in (7.0, 4.0, 2.5, 1.5) if default_fft(e, st)[0] <= n1)
     dims = dict(fft1=n1, fft2=default_fft(ecut, st)[1], fft3=default_fft(ecut, st)[2])
+    # (fft_fused, fft_coop): one thread per line, lines split across lanes (even lengths >= 40), the library
     out = {}
-    for fused in (2, 0):
-        with System(ecut=ecut, nspin=2, fft_batch=3, nbands=12, fft_fused=fused, **dims, **st) as s:
+    coop = 2 if n1 % 2 == 0 and n1 >= 40 else 0
+    for fused, cp in {(2, 0), (2, coop), (0, 0)}:
+        with System(ecut=ecut, nspin=2, fft_batch=3, nbands=12, fft_fused=fused, fft_coop=cp, **dims, **st) as s:
             assert s.get_i("fft1") == n1 and s.get_i("fft_prune") == 1 and s.get_i("fft_fused") == fused
+            assert s.get_i("fft_coop") == (cp if fused else 0)
             rng = np.random.default_rng(83)
             x = real_waves(s, 7, rng, 2)
             veff = rng.standard_normal((2, s.nfft))
             vtau = rng.standard_normal((2, s.nfft))
             zero = np.zeros((2, s.nfft))
-            out[fused] = [s.op(op, cat(veff, v, x), np.complex128, x.shape)
-                          for op in ("apply_h_gamma", "apply_h_gamma32") for v in (zero, vtau)]
-    for k, (got, ref) in enumerate(zip(out[2], out[0])):
-        scale = np.abs(ref).max()
-        assert np.abs(got - ref).max() < (1e-12 if k < 2 else 2e-5) * scale, (n1, k)
-        assert np.all(got[:, :, -1] == 0)  # the padding stays empty
+            out[fused, cp] = [s.op(op, cat(veff, v, x), np.complex128, x.shape)
+                              for op in ("apply_h_gamma", "apply_h_gamma32") for v in (zero, vtau)]
+    for key in {(2, 0), (2, coop)}:
+        for k, (got, ref) in enumerate(zip(out[key], out[0, 0])):
+            scale = np.abs(ref).max()
+            assert np.abs(got - ref).max() < (1e-12 if k < 2 else 2e-5) * scale, (n1, key, k)
+            assert np.all(got[:, :, -1] == 0)  # the padding stays empty
 
 
 def test_the_fused_transform_is_the_default_where_the_transforms_are_pruned():

@@ -14,6 +14,9 @@ namespace ldft {
 
 // Whether a generated kernel exists for lines of length nx.
 bool fused_x_supported(int nx);
+// Whether lines of length nx can be split across lanes (coop: q = 4 or 2 lanes per line, each with n / q of
+// the samples in its registers, the first stage across the lanes by warp shuffles; even lengths >= 40).
+bool fused_x_coop_supported(int nx);
 
 // nbox grids laid out [x][box][ny nz] whose y-z transforms are done, so that along x they hold the
 // coefficients on the slabs |m_x| <= mx (the other slabs are neither read nor written). In place: inverse
@@ -23,9 +26,10 @@ bool fused_x_supported(int nx);
 //   paired: the sample is psi + i T psi  ->  (a psi + t T psi) + i t psi   (real wavefunction with the
 //           meta-GGA term, t = v_tau / 2)
 //   otherwise: a times the sample (two real wavefunctions psi_a + i psi_b, or one complex one)
+// coop: the lines split across lanes (needs fused_x_coop_supported(nx)).
 template <class R>
 void fused_x_local(const Device& dev, int nx, Cplx<R>* box, int nbox, i64 yz, int mx, const Cplx<R>* field, i64 n,
-                   i64 first, i64 per_field, bool paired);
+                   i64 first, i64 per_field, bool paired, bool coop = false);
 
 // Complex wavefunctions with the meta-GGA term: nb pairs of grids (psi_j, T psi_j) laid out
 // [x][2 j + which][ny nz]. In place:  psi -> a psi + t T psi,  T psi -> t psi  (the two lines of a (y, z)

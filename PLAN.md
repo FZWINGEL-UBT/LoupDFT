@@ -796,6 +796,130 @@ orthonormalisation in single precision 0.35 s, potential 0.25 s and the energies
 0.24 s (32 evaluations of the r2SCAN kernel on 373k points), density 0.23 s, the tail's Gram terms 0.21 s
 and updates 0.19 s, single-precision transforms 0.19 s (0.76 s before pruning and fusion).
 
+### Against Quantum ESPRESSO 7.6 on an A100 (29 Nov 2026, Colab)
+
+Both codes on one Colab A100-SXM4-40GB (12 Cascade Lake vCPUs). QE 7.6 (tag `qe-7.6`) built with the NVIDIA
+HPC SDK 25.11 (CUDA 13.0): `--with-gpu=cuda --with-cuda-cc=80 --enable-openmp --disable-parallel`; Colab's
+MKL has no headers, so `make.inc` takes NVHPC's BLAS and LAPACK and QE's own FFTW for the CPU side (the GPU
+work is cuFFT, cuBLAS and cuSOLVER either way; every run reports "GPU acceleration is ACTIVE"). The same
+cells displaced by 0.05 Bohr per coordinate, the same pseudopotentials and cutoffs, PBE, `K_POINTS gamma`,
+`mixing_beta` 0.7, QE's own band count (the occupied bands of an insulator). The fastest settings of each
+were searched on the machine: QE's Davidson with 12, 4 and 1 threads and with `diago_david_ndim = 4`, PPCG
+(fails at once in this build), ParO and RMM-Davidson -- Davidson with `ndim 4` won on all four cells;
+LoupDFT (`92e256c`, sm_80 build): defaults, double precision throughout, the switch to double precision at
+`fp32_until` 1e-3 and 1e-2, `shrink=2`, nocc + 4 and nocc + nocc/10 bands. Each code's force error is measured
+against its own tight run; QE is taken at its loosest threshold whose forces are as accurate as LoupDFT's.
+`.scratch/colab/a100_compare.py`, `a100_loup.py`, results in `.scratch/colab/results.txt`.
+
+| Displaced cell | QE 7.6 GPU: `conv_thr`, SCF (whole run) | LoupDFT defaults: SCF (whole call) | LoupDFT fastest: SCF (whole call) | QE / LoupDFT |
+| --- | --- | --- | --- | --- |
+| Si64 | 1e-9 Ry, 1.50 s (1.92 s), 14 steps, 128 bands | 0.98 s (1.04 s), 19 steps | 140 bands: 0.86 s (0.92 s) | 1.74 (2.08) |
+| LiF64 | 1e-13 Ry, 1.47 s (2.16 s), 13 steps, 160 bands | 0.66 s (0.74 s), 11 steps | the defaults | 2.23 (2.93) |
+| Li54 | 1e-10 Ry, 1.59 s (2.12 s), 15 steps, 97 bands | 0.37 s (0.44 s), 12 steps | `shrink=2`: 0.36 s (0.44 s) | 4.44 (4.78) |
+| Si216 | 1e-9 Ry, 11.23 s (12.71 s), 19 steps, 432 bands | 13.75 s (14.03 s), 25 steps | 475 bands: 11.96 s (12.24 s) | 0.94 (1.04) |
+
+- The A100 does double-precision products on tensor cores at the rate of its single-precision cores (19.5
+  TFLOP/s both). The single-precision phase gains it memory traffic, not arithmetic, and still pays: double
+  precision throughout was slower on every cell (Si64 1.08 s, LiF64 0.88 s, Li54 0.49 s, Si216 16.3 s).
+- On Si216 one SCF step costs the two codes about the same (0.55 s and 0.59 s); LoupDFT took 25 steps to
+  QE's 19. An earlier switch to double precision (`fp32_until=1e-2`: 23 steps, 12.95 s) and fewer empty bands
+  (475: 23 steps, 11.96 s) close most of the gap. Profile at 475 bands: single-precision local H 1.90 s,
+  Rayleigh-Ritz 1.89 s, orthonormalisation 1.49 s, non-local H 1.47 s, projections 1.14 s, dense
+  eigenproblems 0.92 s (double) and 0.82 s (single), the tail's updates 0.48 s and Rayleigh-Ritz blocks 0.42 s.
+- The earlier run at `7eb9d51` (before the cpu-sync ports): Si64 0.96 s, LiF64 0.73 s, Li54 0.46 s, Si216 15.0 s.
+
+### Small eigenproblems on the CPU and the other ports of the cpu-sync review (29 Nov 2026)
+
+- **Host LAPACK** (`d308b27`, limits `dffa089`): eigenproblems (`dsyevd`, `zheevd`) and Cholesky factors with
+  their inverses (`potrf` + `trtri`) of order up to `host_eig` (192) in batches of up to `host_eig_batch` (8)
+  go to the CPU, through the LAPACK of the Python environment (the OpenBLAS of the SciPy or NumPy wheel,
+  found at run time with `dlopen`; `LOUPDFT_LAPACK` or `set_host_lapack` names another, "none" switches it
+  off), with one BLAS thread (`host_eig_threads`; threads only from order 128).
+- **Random start on the GPU** (`9067203`): libstdc++'s `mt19937_64` and polar normal distribution replayed on
+  the device (state snapshots every 16 twists), bit-identical in single precision and to the rounding of
+  the logarithm in double.
+- **Mixer in one pass** (`dffa089`): residual, history and update fused, the Gram rows cached, the 2m + 1
+  products in one reduction with the sums of the separate ones (same steps and H applications as before).
+- **Real-Gamma half basis taken from the full one** (`92e256c`) instead of a second enumeration.
+
+Five starts each, murphy (median SCF seconds, host eigensolver off / on; second column at `dffa089`):
+
+| System | `d308b27`: off / on | `dffa089`: off / on |
+| --- | --- | --- |
+| Si8 r2SCAN / PBE | 0.132 / 0.083, 0.143 / 0.086 | |
+| LiF8 r2SCAN | 0.091 / 0.062 | |
+| Si8 r2SCAN, 3x3x3 / LiF8 r2SCAN, 2x2x2 | 0.411 / 0.364, 0.401 / 0.329 | 0.397 / 0.357, 0.391 / 0.317 |
+| GaN r2SCAN, Ar r2SCAN, water r2SCAN | 0.107 / 0.084, 0.112 / 0.101, 0.166 / 0.152 | 0.109 / 0.080 (GaN) |
+| O2 r2SCAN, H2 r2SCAN | 0.816 / 0.788, 0.397 / 0.396 | 0.803 / 0.775 (O2) |
+| Li54 PBE | 0.938 / 0.823 | 0.886 / 0.775 |
+| Si64 PBE / r2SCAN | 1.815 / 1.746, 1.918 / 1.844 | 1.757 / 1.690, 1.863 / 1.787 |
+| LiF64 PBE / r2SCAN | 1.484 / 1.461 | 1.413 / 1.387, 1.666 / 1.651 |
+| Si216 PBE (one run) | 25.80 / 25.80 | 25.25 / 25.15 |
+
+Limits: order 512 was slower than 192 on the 64-atom cells (Si64 PBE 1.89 s against 1.75 s), and BLAS
+threads did not help there (4 and 8 threads at order 512: 1.82 and 1.80 s); 1600 rows on the CPU cost Si216
+4 s. Without a batch limit Fe (4x4x4, two spins) went from 0.114 to 0.127 s and Si2 on an 8x8x8 mesh from
+0.116 to 0.141 s; with 8 they stay on the GPU (unchanged). The random start on the GPU: Si64 PBE 1.734 ->
+1.689 s, LiF64 r2SCAN 1.714 -> 1.645 s, Si216 25.83 -> 25.15 s. Not ported: dm_qe's smaller transform batch
+(the review measured it 1.5% slower on 64 atoms).
+
+### The number of empty bands (29 Nov 2026)
+
+An insulator gets nocc + max(4, nocc/5) bands; QE carries none. Median SCF seconds on murphy (`92e256c`, four
+to seven starts; the default first):
+
+| System | bands: seconds |
+| --- | --- |
+| Si216 PBE | 518: 25.05, 476: 22.77, 490: 22.42 (436: 26.5, 448: 24.9, single runs) |
+| Si64 PBE / r2SCAN | 153: 1.693 / 1.795, 141: 1.650 / 1.859, 145: 1.677 / 1.821 |
+| LiF64 PBE / r2SCAN | 192: 1.388 / 1.650, 176: 1.251 / 1.918 (1.56 to 1.97), 184: 1.287 / 1.626 |
+| Si8 r2SCAN, Gamma / 3x3x3 | 20: 0.077 / 0.358, 22: 0.058 / 0.238, 24: 0.057 / 0.262, 28: 0.049 / 0.244 |
+| LiF8 r2SCAN, Gamma / 2x2x2 | 24: 0.059 / 0.317, 26: 0.057 / 0.328, 28: 0.054 / 0.344, 32: 0.057 / 0.413 |
+| GaN r2SCAN, shifted 2x2x2 | 13: 0.080, 15: 0.086, 17: 0.090, 21: 0.104 |
+| Ar, water, Si2 8x8x8 (r2SCAN) | 8 / 7 / 8: 0.097 / 0.144 / 0.109; +2: 0.094 / 0.150 / 0.135; +8: 0.102 / 0.149 / 0.174 |
+
+On the A100: Si64 140 bands 0.86 s against 0.98 s (132: 1.03 s), LiF64 best at its 192 (164: 0.69 s, 176:
+0.70 s, 192: 0.66 s), Si216 475 bands 11.96 s against 13.75 s. Si8 is a perfect cubic cell: bands 16 to 21
+(counted from 0) are a six-fold level 0.71 eV above the valence band top (folded X states) and 20 bands cut
+it; 22 and 28 end on complete levels, 24 cuts the next (three-fold, 2.69 eV). A block that ends inside a
+degenerate level converges slowly; the rule cannot see the spectrum when it sets the bands (open item).
+With the solver changes below (`c3eaf0a`, murphy, five starts) nocc + nocc/8 gave Si64 PBE 1.519 against
+1.498 s, Si64 r2SCAN 1.650 against 1.673 s, LiF64 PBE 1.223 against 1.311 s, LiF64 r2SCAN 1.901 against
+1.590 s, Si216 PBE (486 bands, three starts) 20.89 against 23.33 s: the gains are on Si216 alone and LiF64
+r2SCAN loses 20%, so the rule stays.
+
+### Si216 review: the solver's search step and Gram matrix (29 Nov 2026, `c3eaf0a`)
+
+The external review of Si216 r2SCAN on Trillian's RTX A4000 (branch `codex/si216-r2scan-trillian`,
+`e95dfbe`; 60.0 -> 53.0 s for energy, forces and stress) changed the subspace work and the FFTs. Ported:
+- `conj_reuse` (both LOBPCGs): the new X is X c_x + P', P' = W c_w + P c_p the new conjugate block, instead of
+  a product with all three blocks: saves the W and P products with X's rows.
+- `tail_metric` (mixed tail): the search vectors whitened in the small problem (the single-precision
+  solver's search metric: U with (V U)^H (V U) = 1, the projected matrix transformed by U, the coefficients
+  back) instead of orthonormalised as tall blocks; the tall blocks stay the fallback.
+- `tail_gram` (mixed tail, 1): the new block's Gram matrix from the new vectors themselves (one double
+  product) instead of X^H T and T^H T (two); its inverse Cholesky factor applied in single precision as
+  Y + Y_s (R^-1 - 1) while |R^-1 - 1|^2 <= 1e-10, otherwise by two double products.
+
+Five starts, murphy, median SCF seconds, all three on / all off / each one off:
+
+| System | on | off | `conj_reuse=0` | `tail_metric=0` | `tail_gram=0` |
+| --- | --- | --- | --- | --- | --- |
+| Si64 PBE | 1.484 | 1.685 | 1.550 | 1.506 | 1.580 |
+| Si64 r2SCAN | 1.668 | 1.785 | 1.666 | 1.685 | 1.762 |
+| LiF64 PBE / r2SCAN | 1.309 / 1.588 | 1.385 / 1.642 | 1.317 / 1.589 | 1.327 / 1.593 | 1.362 / 1.632 |
+| Li54 PBE | 0.814 | 0.779 | 0.754 | 0.817 | 0.837 |
+| O2 r2SCAN | 0.644 | 0.775 | 0.647 | 0.652 | 0.764 |
+| Si8 r2SCAN, Gamma / 3x3x3 | 0.074 / 0.324 | 0.077 / 0.355 | 0.071 / 0.316 | 0.076 / 0.322 | 0.076 / 0.355 |
+| Fe PBE | 0.101 | 0.108 | 0.106 | 0.101 | 0.102 |
+| Si216 PBE (three starts) | 23.33 | 25.20 | | | |
+
+Steps and H applications are unchanged except on Li54, where one start of five took 28 steps with
+`conj_reuse` on; locally the same system took 27 steps on start 2 with it off and 13 with it on (the
+others 11 or 12 either way): Li54's SCF path is chaotic in the start, not harmed by the switch. All three
+stay on. Not ported: the review's FFT108 y-z plane kernel in shared memory (its mode 3; one force component
+1.2e-6 eV/A over its target); its x transform split across lanes is generalised below.
+
 ## 10. Next stage (written 28 Nov 2026, evening)
 
 ### Ultrasoft, then PAW

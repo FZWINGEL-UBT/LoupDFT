@@ -261,7 +261,26 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
 
   ArenaScope scope(dev_.arena());
   Arena& ar = dev_.arena();
-  Mixer mixer(dev_, grid_.basis(), nspin, opt.mixer);
+  // the automatic mixing parameters: the Kerker filter for bulk cells with fixed occupations (MixerOptions)
+  MixerOptions mix_opt = opt.mixer;
+  {
+    const std::vector<double>& q2 = grid_.basis().rho_sphere().q2;
+    const double gmin = q2.size() > 1 ? std::sqrt(q2[1]) : 1e300;
+    double vacuum = 0.0;
+    if (mix_opt.kerker_q0 < 0) {
+      const double* r = rho_in_;
+      const double thr = mix_opt.vacuum_rho;
+      const bool two = nspin == 2;
+      const auto s = reduce_sum<1>(dev_, n, [=] __device__(i64 i, double* acc) {
+        acc[0] += (two ? r[i] + r[n + i] : r[i]) < thr ? 1.0 : 0.0;
+      });
+      vacuum = s[0] / static_cast<double>(n);
+    }
+    mix_opt = resolve_mixer(mix_opt, gmin, opt.smearing == Smearing::None, vacuum);
+  }
+  res.mix_kerker_q0 = mix_opt.kerker_q0;
+  res.mix_alpha = mix_opt.alpha;
+  Mixer mixer(dev_, grid_.basis(), nspin, mix_opt);
   c64* x_in = ar.alloc<c64>(static_cast<i64>(nspin) * ng);
   c64* x_out = ar.alloc<c64>(static_cast<i64>(nspin) * ng);
   double* tmp = ar.alloc<double>(2 * n);

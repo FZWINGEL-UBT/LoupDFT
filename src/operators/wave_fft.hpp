@@ -98,6 +98,17 @@ class WaveFft {
   bool fused() const {
     return slab_ && fused_ok_ && (fused_mode_ >= 2 || (fused_mode_ == 1 && sizeof(R) == sizeof(float)));
   }
+  // The fused x transforms with each line split across 4 or 2 lanes (fused_x_coop_supported): one thread's
+  // registers hold a whole line otherwise, and long lines spill (single precision from about 80 samples,
+  // double from about 45). Mode 0 never, 1 from the lengths that spill (single precision >= 80, double
+  // >= 48), 2 for every length that can be split.
+  void set_coop(int mode) { coop_mode_ = mode; }
+  template <class R>
+  bool coop() const {
+    const int n = fft_.n1();
+    if (coop_mode_ <= 0 || !coop_ok_) return false;
+    return coop_mode_ >= 2 || n >= (sizeof(R) == sizeof(float) ? 80 : 48);
+  }
   int gamma_mx() const { return gamma_mx_; }
   // Complex wavefunctions (any k-points): the fused transforms are the only pruned path. to_slabs lays a
   // chunk out [x][box][ny nz], one box per wavefunction or two (psi, T psi) with pair, scatters the
@@ -136,6 +147,8 @@ class WaveFft {
   bool kslab_ = false;  // ... and whether their grids are pruned (fused transforms only)
   bool fused_ok_ = false;  // a generated kernel exists for the grid's x length
   int fused_mode_ = 2;
+  bool coop_ok_ = false;   // ... and a lane-split one
+  int coop_mode_ = 1;
   c64* box_;
 };
 

@@ -88,6 +88,9 @@ struct SystemParams {
   // x transforms in registers with the local product: 0 never, 1 single precision, 2 both (RTX 4000 Ada,
   // 64 atoms: 12 to 26% of the SCF time in single precision, another 0.3 to 1.5% in double)
   int fft_fused = 2;
+  // the fused x transforms with each line split across lanes: 0 never, 1 for lines that spill one thread's
+  // registers (single precision >= 80, double >= 48), 2 for every even length >= 40 (WaveFft::set_coop)
+  int fft_coop = 1;
   ScfOptions scf;
 };
 

@@ -23,7 +23,7 @@ bool build_time_key(const std::string& key) {
                                       "gemm_mantissa_bits", "gemm_emulation_work", "xc", "eigensolver", "precision",
                                       "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid",
                                       "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache", "search_metric",
-                                      "conj_reuse", "tail_metric", "tail_gram"};
+                                      "conj_reuse", "tail_metric", "tail_gram", "fft_coop"};
   for (const char* n : names)
     if (key == n) return true;
   return key.rfind("hubbard_u:", 0) == 0 || key.rfind("hubbard_shell:", 0) == 0;
@@ -110,6 +110,10 @@ void System::set_i(const std::string& key, int v) {
   }
   else if (key == "fft_prune") params.fft_prune = v;
   else if (key == "fft_fused") params.fft_fused = v;
+  else if (key == "fft_coop") {
+    LDFT_REQUIRE(v >= 0 && v <= 2, "fft_coop is 0, 1 or 2");
+    params.fft_coop = static_cast<int>(v);
+  }
   else if (key == "symmetry_all_translations") symmetry_all_translations = v != 0;
   else if (key == "gemm_emulation") params.gemm_emulation = v;
   else if (key == "sym_orbits") params.sym_orbits = v;
@@ -357,12 +361,14 @@ void System::commit() {
   wfft = std::make_unique<WaveFft>(*dev, *basis, *fft, batch);
   wfft->set_pruning(params.fft_prune != 0);
   wfft->set_fused(params.fft_fused);
+  wfft->set_coop(params.fft_coop);
   LDFT_REQUIRE(params.precision == "mixed" || params.precision == "double", "precision must be 'mixed' or 'double'");
   const bool mixed = params.precision == "mixed" && params.eigensolver == "lobpcg";
   if (gamma_real) {
     wfft_g = std::make_unique<WaveFft>(*dev, *basis_g, *fft, batch, wfft->buffer());
     wfft_g->set_pruning(params.fft_prune != 0);
     wfft_g->set_fused(params.fft_fused);
+    wfft_g->set_coop(params.fft_coop);
     nonlocal_g = std::make_unique<NonlocalProjectors>(*dev, *basis_g, *tables, species, *atoms, mixed);
     ham_g = std::make_unique<Hamiltonian>(*dev, *wfft_g, *nonlocal_g, params.nspin);
     density_g = std::make_unique<DensityBuilder>(*dev, *wfft_g, params.nspin);
@@ -428,6 +434,7 @@ void System::commit() {
       wfft_w = std::make_unique<WaveFft>(*dev, *basis_w, *fft_w, batch, wfft->buffer());
       wfft_w->set_pruning(params.fft_prune != 0);
       wfft_w->set_fused(params.fft_fused);
+      wfft_w->set_coop(params.fft_coop);
       ham_w = std::make_unique<Hamiltonian>(*dev, *wfft_w, ham_scf->nonlocal(), params.nspin);
       ham_w->set_tau_form(params.tau_gradient_form == 0);
       ham_scf->set_dual(*grid, *grid_w, *ham_w);
@@ -837,6 +844,12 @@ i64 System::get_i(const std::string& key) const {
     if (wfft_g) return wfft_g->fused<double>() ? 2 : wfft_g->fused<float>() ? 1 : 0;
     return wfft->fused_k<double>() ? 2 : wfft->fused_k<float>() ? 1 : 0;
   }
+  if (key == "fft_coop") {
+    // 2: lane-split in both precisions, 1: in single precision only, 0: never (of the fused transforms)
+    const WaveFft& w = wfft_g ? *wfft_g : *wfft;
+    const bool f64 = wfft_g ? w.fused<double>() : w.fused_k<double>(), f32 = wfft_g ? w.fused<float>() : w.fused_k<float>();
+    return f64 && w.coop<double>() ? 2 : f32 && w.coop<float>() ? 1 : 0;
+  }
   if (key == "ultrasoft") return ultrasoft ? 1 : 0;
   if (key == "fft_batch") return wfft->batch();
   if (key == "nspecies") return static_cast<i64>(species.size());
@@ -861,6 +874,8 @@ double System::get_d(const std::string& key) const {
   if (key == "ecut_rho") return basis->ecut_rho();
   if (key == "energy") return last_scf.energy;
   if (key == "rho_err_first") return last_scf.rho_err_first;
+  if (key == "mix_kerker_q0_used") return last_scf.mix_kerker_q0;
+  if (key == "mix_alpha_used") return last_scf.mix_alpha;
   if (key == "e_band") return last_scf.e_band;
   if (key == "e_one") return last_scf.e_one;
   if (key == "e_hartree") return last_scf.e_hartree;

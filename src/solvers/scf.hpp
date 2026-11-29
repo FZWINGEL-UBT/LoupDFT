@@ -116,6 +116,7 @@ struct ScfResult {
   int repeated_steps = 0;      // of the iterations: repeated at the same potential (eig_noise_ratio)
   int start_guess = 0;         // the starting guess that was built (it may be a simpler one than asked for)
   double top_occupation = 0.0; // largest |filling| (0 .. 1) of the highest band over the k-points and spins
+  double mix_kerker_q0 = 0.0, mix_alpha = 0.0;  // the mixing parameters used (automatic ones resolved)
   std::vector<double> eigenvalues, occupations;  // [nks][nband]
   std::vector<double> energy_history;
 };
