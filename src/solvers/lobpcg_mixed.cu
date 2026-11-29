@@ -199,6 +199,19 @@ void assemble_gram(Device& dev, int nb, int nks, const c64* c, const c32* cross,
   });
 }
 
+// the lower left block of nks Hermitian matrices of order nb (rows nlead .. nb - 1, columns 0 .. nlead - 1)
+// from the upper right one
+void mirror_lower_left(Device& dev, int nb, int nks, int nlead, c64* gram) {
+  const int nrest = nb - nlead;
+  const i64 sg = static_cast<i64>(nb) * nb, block = static_cast<i64>(nrest) * nlead;
+  parallel_for(dev, nks * block, [=] __device__(i64 idx) {
+    const i64 ks = idx / block;
+    const int col = static_cast<int>((idx % block) / nrest), row = nlead + static_cast<int>((idx % block) % nrest);
+    const c64 u = gram[ks * sg + static_cast<i64>(row) * nb + col];
+    gram[ks * sg + static_cast<i64>(col) * nb + row] = c64{u.re, -u.im};
+  });
+}
+
 // correction = inverse - 1 in single precision for nks matrices of order nb; returns its sum of squares
 double minus_unit(Device& dev, int nb, int nks, const c64* inverse, c32* correction) {
   const i64 sg = static_cast<i64>(nb) * nb;
@@ -288,7 +301,7 @@ void LobpcgMixed::randomize(unsigned seed) {
 // 1e-10, the usual case near convergence) as Y + Y_s (R^-1 - 1) in single precision (error 1e-12 of the
 // unit length at most, and gone with the next step's normalisation), otherwise by two double products.
 // The conjugate directions stay T and H T (tp_, thp_).
-void LobpcgMixed::direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* inverse, c32* correction,
+bool LobpcgMixed::direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* inverse, c32* correction,
                                 bool exact, int nconv) {
   ScopedTimer timer(dev_, "tail: direct Gram and update");
   const int nb = nb_, npw = npw_, nks = nks_;
@@ -326,20 +339,28 @@ void LobpcgMixed::direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* 
   bool assembled = false;
   if (!exact) {
     // Y = X c + T with c = c_x - X_s^H T: Y^H Y = c^H c + c^H F + F^H c + T^H T, F = X^H T taken as the
-    // single-precision X_s^H T (cross) and T^H T in single precision, X^H X = 1 assumed (the update of the
-    // solve's first iteration takes the exact Gram matrix and restores it). The errors, about 1e-7 of the
-    // steps, enter a column with its own step; the Cholesky factor's leading block, which normalises the
-    // converged bands, sees only theirs.
+    // single-precision X_s^H T (cross) and T^H T in single precision, X^H X = 1 assumed (solve restores it
+    // at the end). The errors, about 1e-7 of the steps, enter a column with its own step: this holds for
+    // the bands that must converge (nconv) while their steps are below kSingleGramStep. The columns of the
+    // others come exactly from Y^H Y_rest, a product nb - nconv wide: their steps stay large, and errors of
+    // 1e-7 of those, left in the block's orthogonality, kept the converged bands' residuals from falling
+    // (a fixed-potential solve of triclinic SiO with two such bands went to residuals of 1 at 1e-10 asked).
     ScopedTimer t(dev_, "tail: direct, Gram from c and single-precision T^H T");
     ArenaScope scope(dev_.arena());
+    const int nlead = std::max(1, std::min(nconv, nb)), nrest = nb - nlead;
     c32* tt = dev_.arena().alloc<c32>(small);
     c64* fd = dev_.arena().alloc<c64>(small);
     c64* tmp = dev_.arena().alloc<c64>(small);
     wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one_s, tp_, npw, sx, tp_, npw, sx, zero_s, tt, nb, sg, nks);
-    const double step2 = max_leading_diagonal(dev_, nb, nks, std::max(1, std::min(nconv, nb)), tt);
+    const double step2 = max_leading_diagonal(dev_, nb, nks, nlead, tt);
     if (step2 <= kSingleGramStep * kSingleGramStep) {
       assembled = true;
       assemble_gram(dev_, nb, nks, cx, cross, tt, fd, tmp, gram);
+      if (nrest > 0) {
+        wave_gemm(dev_, real, 'C', 'N', nb, nrest, npw, one, t1_, npw, sx, t1_ + static_cast<i64>(nlead) * npw, npw, sx,
+                  zero, gram + static_cast<i64>(nlead) * nb, nb, sg, nks);
+        mirror_lower_left(dev_, nb, nks, nlead, gram);
+      }
     }
   }
   if (!assembled) {
@@ -359,7 +380,7 @@ void LobpcgMixed::direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* 
     ScopedTimer t(dev_, "tail: direct, far from the unit matrix (double GEMM)");
     wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, t1_, npw, sx, inverse, nb, sg, zero, x_, npw, sx, nks);
     wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, t2_, npw, sx, inverse, nb, sg, zero, hx_, npw, sx, nks);
-    return;
+    return assembled;
   }
   // X' = Y + Y_s (R^-1 - 1): the W blocks are free and take the single-precision products
   convert_complex(dev_, t1_, xs_, n);
@@ -369,6 +390,39 @@ void LobpcgMixed::direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* 
   add_single(dev_, n, t1_, t2_, w_, hw_);
   std::swap(x_, t1_);
   std::swap(hx_, t2_);
+  return assembled;
+}
+
+// X' = X R^-1 and H X' = H X R^-1 with R^H R = X^H X in double precision, the products as in
+// orthonormalize_near: after updates whose Gram matrices were assembled from single-precision terms
+// (tail_gram = 2), each leaving errors of up to 1e-10 in X^H X
+void LobpcgMixed::restore_orthonormality(bool real) {
+  ScopedTimer timer(dev_, "tail: restore orthonormality (double Gram)");
+  const int nb = nb_, npw = npw_, nks = nks_;
+  const i64 sx = static_cast<i64>(nb) * npw, sg = static_cast<i64>(nb) * nb, n = nks * sx;
+  const c64 one{1, 0}, zero{0, 0};
+  const c32 one_s{1, 0}, zero_s{0, 0};
+  ArenaScope scope(dev_.arena());
+  c64* gram = dev_.arena().alloc<c64>(nks * sg);
+  c64* inverse = dev_.arena().alloc<c64>(nks * sg);
+  c32* correction = dev_.arena().alloc<c32>(nks * sg);
+  wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, x_, npw, sx, x_, npw, sx, zero, gram, nb, sg, nks);
+  const int bad = cholesky_inverse(dev_, gram, nb, nks, real, inverse);
+  LDFT_REQUIRE(bad == 0, "LOBPCG: the block lost its rank in " << bad << " channels");
+  const double dev2 = minus_unit(dev_, nb, nks, inverse, correction);
+  LDFT_REQUIRE(std::isfinite(dev2), "LOBPCG: the block's normalisation is not finite");
+  if (!(dev2 <= kNearUnit)) {
+    wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, inverse, nb, sg, zero, t1_, npw, sx, nks);
+    wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, inverse, nb, sg, zero, t2_, npw, sx, nks);
+    std::swap(x_, t1_);
+    std::swap(hx_, t2_);
+    return;
+  }
+  convert_complex(dev_, x_, xs_, n);
+  convert_complex(dev_, hx_, hxs_, n);
+  wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, xs_, npw, sx, correction, nb, sg, zero_s, w_, npw, sx, nks);
+  wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, hxs_, npw, sx, correction, nb, sg, zero_s, hw_, npw, sx, nks);
+  add_single(dev_, n, x_, hx_, w_, hw_);
 }
 
 void LobpcgMixed::adopt(const c32* src) {
@@ -507,7 +561,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
                              (!ham_.has_tau() || ham_.tau_paired());
   refresh(!by_difference);
   bool have_p = false, fresh = !by_difference;
-  bool direct_done = false;  // tail_gram = 2: the first direct update of a solve takes the exact Gram matrix
+  bool assembled = false;  // tail_gram = 2: an update took its Gram matrix from single-precision terms
   double r_ref = by_difference ? r_full_ : 0.0;
   double r_last = 0.0;  // the residual of the iteration before
 
@@ -694,8 +748,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       }
     }
     if (tail_gram_ >= 1) {
-      direct_update(real, cx, cs, gram, dinv, dinv_s, tail_gram_ == 1 || !direct_done, nconv);
-      direct_done = true;
+      assembled = direct_update(real, cx, cs, gram, dinv, dinv_s, tail_gram_ == 1, nconv) || assembled;
       std::swap(p_, tp_);
       std::swap(hp_, thp_);
       have_p = true;
@@ -757,6 +810,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     have_p = true;
     ++it;
   }
+  if (assembled) restore_orthonormality(real);
   r_full_ = r_ref;
   dev_.download(eps_.data(), d_eps_, eps_.size() * sizeof(double));
   return res;

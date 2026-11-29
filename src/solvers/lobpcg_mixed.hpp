@@ -61,8 +61,9 @@ class LobpcgMixed : public EigensolverT<double> {
   void set_tail_metric(bool on) { tail_metric_ = on; }
   // The new block's normalisation: 0 from its Gram matrix assembled from X^H T and T^H T (two tall
   // double-precision products), 1 from the Gram matrix of the new vectors themselves (one; direct_update),
-  // 2 as 1 on the first update of a solve and afterwards from c, X_s^H T and T^H T in single precision while
-  // the converged bands' steps are small (direct_update).
+  // 2 as 1, but the converged bands' part from c, X_s^H T and T^H T in single precision while their steps are
+  // small (the other bands' columns from Y^H Y; direct_update), the block's orthonormality restored once at
+  // the end of a solve that did so.
   void set_tail_gram(int mode) { tail_gram_ = mode; }
   // With the direct Gram matrix: X c and H X c as a block-diagonal part of c in double precision (the
   // diagonal and the rotations inside degenerate levels) and the small rest in single precision, instead of
@@ -78,7 +79,9 @@ class LobpcgMixed : public EigensolverT<double> {
  private:
   void assign(int xblock);
   bool orthonormalize_near(bool real);
-  void direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* inverse, c32* correction, bool exact,
+  void restore_orthonormality(bool real);
+  // returns whether the Gram matrix was assembled from single-precision terms (else Y^H Y exactly)
+  bool direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* inverse, c32* correction, bool exact,
                      int nconv);
 
   Device& dev_;
