@@ -171,8 +171,11 @@ class LoupDFT(Calculator):
         self.counts["restarts"] += int(res["restarted"])
         if not res["converged"]:
             self.close()
+            gap = res.get("gap", float("nan"))
+            hint = (f"; the gap between occupied and empty bands is {gap * 27.211386245988:.3f} eV: use a smearing"
+                    if gap < 0.1 / 27.211386245988 else "")
             raise RuntimeError(f"SCF did not converge in {res['iterations']} iterations "
-                               f"(density error {res['rho_err']:.2e})")
+                               f"(density error {res['rho_err']:.2e}){hint}")
         res["nk"] = s.nk
         res["nsym"] = s.get_i("nsym")
         res["copies"] = 1 if fold is None else fold.copies

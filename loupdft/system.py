@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import warnings
 from typing import Sequence
 
 import numpy as np
@@ -26,6 +27,21 @@ def split_params(params: dict):
     build = {k: v for k, v in params.items() if k in BUILD_KEYS or k.startswith(BUILD_PREFIXES)}
     run = {k: v for k, v in params.items() if k not in build}
     return build, run
+
+
+def band_gap(eigenvalues: np.ndarray, occupations: np.ndarray) -> float:
+    """Lowest empty minus highest filled band energy (Ha) over all k-points and spins, when every band is
+    either filled or empty (fixed occupations); NaN otherwise (a smearing, or no empty band)."""
+    occ = np.asarray(occupations)
+    if occ.size == 0:
+        return float("nan")
+    top = np.abs(occ).max(axis=1, keepdims=True)  # the filling of a full band at each k-point and spin
+    empty = np.abs(occ) <= 1e-12 * np.maximum(top, 1e-300)
+    full = np.abs(occ - top) <= 1e-12 * np.maximum(top, 1e-300)
+    if not np.all(empty | full) or not empty.any() or not full.any():
+        return float("nan")
+    e = np.asarray(eigenvalues)
+    return float(e[empty].min() - e[full].max())
 
 
 class System:
@@ -182,6 +198,12 @@ class System:
         res["mix_alpha"] = self.get_d("mix_alpha_used")
         res["eigenvalues"] = self.array("eigenvalues", np.float64, (nks, nb))
         res["occupations"] = self.array("occupations", np.float64, (nks, nb))
+        res["gap"] = band_gap(res["eigenvalues"], res["occupations"])
+        if not res["converged"] and res["gap"] < 0.1 / 27.211386245988:
+            warnings.warn(f"the SCF did not converge and the gap between the occupied and the empty bands is "
+                          f"{res['gap'] * 27.211386245988:.3f} eV: with fixed occupations the occupied set can switch "
+                          f"between steps; use a smearing (smearing='gaussian', smearing_width=...)", RuntimeWarning,
+                          stacklevel=2)
         return res
 
     def hubbard_occupations(self) -> np.ndarray:
