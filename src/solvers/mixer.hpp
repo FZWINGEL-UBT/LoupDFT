@@ -46,6 +46,7 @@ struct MixerOptions {
   double vacuum_fraction = 0.02;
   double metric_q1 = 0.8;  // Bohr^-1 (about 1.5 A^-1)
   int history = 8;
+  int fcc_repeats = 0;  // N repeats per conventional FCC axis; 0 uses one fit for the full density sphere
   // LDOS preconditioning of the charge step (needs a smearing): 1 on, 0 off, -1 automatic: on when the cell
   // has reciprocal vectors shorter than ldos_gmin. Measured (PLAN.md): it saves a third of the SCF steps of
   // metal slabs against a Kerker filter, and costs twice the steps in small bulk cells, where every G is
@@ -90,10 +91,13 @@ class Mixer {
   // private member functions).
   double dot(const c64* a, const c64* b) const;
   // out[c] = dot(a[c], b[c]) for c < k, in one reduction per 16 products (the same sums as dot).
-  void dots(const c64* const* a, const c64* const* b, int k, double* out) const;
+  template <bool Partitioned = false>
+  void dots(const c64* const* a, const c64* const* b, int k, double* out, int group = -1) const;
   // x_next = x_in - sum_j gamma_j dx_j, res -= sum_j gamma_j dR_j, and (step) x_next += P res, in one pass per
   // 16 history slots.
-  void combine(const c64* x_in, c64* x_next, const double* gamma, int m, bool step, double q0sq) const;
+  template <bool Partitioned = false>
+  void combine(const c64* x_in, c64* x_next, const double* gamma, int m, bool step, double q0sq,
+               const double* gamma_fcc = nullptr) const;
 
  private:
   Device& dev_;
@@ -111,7 +115,9 @@ class Mixer {
   // Gram matrix of the residual differences [history][history] by slot: a slot's row is computed when the slot
   // is written, so a step needs 2m + 1 products instead of 1 + m + m (m + 1) / 2 (45 synchronous reductions at
   // m = 8 before, two now).
-  std::vector<double> gram_;
+  std::vector<double> gram_, gram_fcc_;
+  unsigned char* fcc_group_ = nullptr;
+  bool split_was_active_ = false;
   // auxiliary quantities (host): differences of inputs and of residuals per history slot, previous values
   std::vector<std::vector<double>> hist_ax_, hist_ar_;
   std::vector<double> last_ax_, last_ar_;
