@@ -225,7 +225,7 @@ std::size_t System::estimate_arena_bytes() const {
     // in double, S W, S P, S T and S X in single: 4 of these 5); the Q_ij(G) tables of the species
     bytes += 7.5 * psi;
     for (const Species& sp : species)
-      if (sp.ultrasoft) bytes += 0.5 * sp.nproj() * (sp.nproj() + 1.0) * ng * 16.0;
+      if (sp.ultrasoft) bytes += 0.5 * sp.nproj() * (sp.nproj() + 1.0) * (0.5 * ng + 1.0) * 16.0;  // half sphere
   }
   if (symmetry.nops() > 1) {
     // The symmetriser: the group sum's tables (a lookup on the grid, Miller indices, the operations) and

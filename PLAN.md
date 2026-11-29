@@ -1235,7 +1235,8 @@ Speed of a larger PAW cell (29 Nov 2026, night). Si64 at Gamma, PBE, 15/60 Ha, 1
 | `8a5b555` one-centre XC on the device | 8.65 s | 0.33 s | one-centre 3.19 s (28 calls): the device's points 2.84 s |
 | `99e8d83` one one-centre evaluation per step | 7.19 s | 0.33 s | (measured on `f4ba624` with `real_gamma=0`) |
 | `f4ba624` real wavefunctions at Gamma | 4.93 s | 0.28 s | one-centre 1.94 s (16 calls): the device's points 1.64 s; dense eigensolver 0.39 s, screened D 0.38 s |
-| one-centre core tails skipped, points shared with the host | 4.39 s | 0.24 s | one-centre 1.2-1.3 s (17 calls): device 62 ms and host 40 ms a call at once; dense eigensolver 0.39 s, screened D 0.38 s |
+| `a2406cf` one-centre core tails skipped, points shared with the host | 4.39 s | 0.24 s | one-centre 1.2-1.3 s (17 calls): device 62 ms and host 40 ms a call at once; dense eigensolver 0.39 s, screened D 0.38 s |
+| augmentation on the half sphere, screened D a real product | 4.07 s | 0.21 s | screened D 0.088 s, augmentation density 0.056 s, becsum 0.106 s |
 
 Norm-conserving Si64 in the same cell (ONCV, real wavefunctions): 0.96 s.
 - The mixed tail (`756107d`) is the norm-conserving one with S. It holds S X beside H X in double
@@ -1302,6 +1303,16 @@ Norm-conserving Si64 in the same cell (ONCV, real wavefunctions): 0.96 s.
 - Si64 on murphy, medians of three: 4.93 s (`d08354c`), 4.74 s with the tails skipped, 4.34-4.40 s with
   the split as well (automatic, or 35, 58 or 70 parts on the host: within 1%), 5.43 s all on the host.
   Energies to 3e-12 Ha of `d08354c`, forces to 2e-9 Ha/Bohr. Forces and stress 0.28 -> 0.24 s.
+- The augmentation on the half sphere (29 Nov 2026, afternoon). Q_ij(r) and the potentials are real, so
+  every sum over G of the augmentation (screened D, forces, stress) pairs G with -G into twice the real
+  part, and the augmentation density at -G is the conjugate of that at G. The Q tables hold half of the
+  sphere (half the memory), the sums run over it with weight 2 (1 at G = 0), and the screened D is a real
+  product of the tables (2 nhalf reals per pair) with w conj(W): a quarter of the complex product's
+  arithmetic, its contraction split into slices of 8192 reals (a batched product summed in a fixed order;
+  the output, 36 pairs by 64 atoms, gave cuBLAS too few tiles). Si64 PAW at Gamma on murphy: SCF 4.38 ->
+  4.07 s, screened D 379 -> 88 ms (16 calls), density 108 -> 56 ms, stress 31 -> 16 ms, forces 10 -> 6 ms;
+  energy to 1e-12 Ha, forces to 1e-9 Ha/Bohr. Suite: 445 passed (the QE gates of ultrasoft and PAW
+  unchanged).
 - Next: the one-centre points are still 1.2 s; finer host tasks (a part's directions split in two: the
   energy and the projections are sums over directions) would balance the two sides better (ideal about
   51 ms a call against 62). Evaluating the functional in pairs of singles on Ada's single-precision units

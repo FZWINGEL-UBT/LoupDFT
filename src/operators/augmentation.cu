@@ -34,6 +34,33 @@ Augmentation::Augmentation(Device& dev, RhoGrid& grid, const SpeciesTables& tabl
   Arena& ar = dev.arena();
   const Gaunt gaunt(kLMax);
 
+  // the half sphere (class comment): G with a sphere index not above that of -G
+  {
+    const auto dims = grid.basis().fft_dims();
+    const int nx = dims[0], ny = dims[1], nz = dims[2];
+    const auto& idx = grid.basis().rho_sphere().fft_index;
+    std::vector<i32> where(static_cast<std::size_t>(nx) * ny * nz, -1), half, neg;
+    std::vector<double> w;
+    for (int g = 0; g < ng; ++g) where[idx[g]] = g;
+    for (int g = 0; g < ng; ++g) {
+      const int x = idx[g] / (ny * nz), y = (idx[g] / nz) % ny, z = idx[g] % nz;
+      const int xn = x ? nx - x : 0, yn = y ? ny - y : 0, zn = z ? nz - z : 0;
+      const int p = where[(static_cast<std::size_t>(xn) * ny + yn) * nz + zn];
+      LDFT_REQUIRE(p >= 0, "augmentation: the density sphere holds a vector without its negative");
+      if (g > p) continue;
+      half.push_back(g);
+      neg.push_back(p);
+      w.push_back(g == p ? 1.0 : 2.0);
+    }
+    nhalf_ = static_cast<int>(half.size());
+    d_half_ = ar.alloc<i32>(nhalf_);
+    d_half_neg_ = ar.alloc<i32>(nhalf_);
+    d_half_w_ = ar.alloc<double>(nhalf_);
+    dev.upload(d_half_, half.data(), half.size() * sizeof(i32));
+    dev.upload(d_half_neg_, neg.data(), neg.size() * sizeof(i32));
+    dev.upload(d_half_w_, w.data(), w.size() * sizeof(double));
+  }
+
   // per species: the projector functions (beta, l, m) in the order of NonlocalProjectors
   std::vector<std::vector<std::array<int, 3>>> funcs(nsp);
   for (int s = 0; s < nsp; ++s) {
@@ -91,7 +118,7 @@ Augmentation::Augmentation(Device& dev, RhoGrid& grid, const SpeciesTables& tabl
         }
       }
     const int nterm = static_cast<int>(t_pair.size());
-    c64* qg = ar.alloc_zero<c64>(static_cast<i64>(npair) * ng);
+    c64* qg = ar.alloc_zero<c64>(static_cast<i64>(npair) * nhalf_);
     d_qg_[s] = qg;
     if (nterm == 0) continue;
     LDFT_REQUIRE(2 * sp.lmax <= kLMaxAug, "augmentation charges up to L = " << kLMaxAug << " are supported");
@@ -123,7 +150,8 @@ void Augmentation::fill_q(c64* qg, const std::vector<i32>& t_pair, const std::ve
                           const std::vector<double>& t_coef, const BetaView* views, int nrad, int lmax_aug) {
   Arena& ar = dev_.arena();
   ArenaScope scope(ar);
-  const int nterm = static_cast<int>(t_pair.size()), ng = grid_.ng();
+  const int nterm = static_cast<int>(t_pair.size()), nhalf = nhalf_;
+  const i32* half = d_half_;
   auto put = [&](const std::vector<i32>& v) {
     i32* d = ar.alloc<i32>(v.size());
     dev_.upload(d, v.data(), v.size() * sizeof(i32));
@@ -137,7 +165,8 @@ void Augmentation::fill_q(c64* qg, const std::vector<i32>& t_pair, const std::ve
   dev_.upload(dc, t_coef.data(), nterm * sizeof(double));
   const double* gv = grid_.basis().d_rho_g();
   const double pref = 4.0 * 3.14159265358979323846 / grid_.basis().lattice().volume();
-  parallel_for(dev_, ng, [=] __device__(i64 g) {
+  parallel_for(dev_, nhalf, [=] __device__(i64 k) {
+    const i64 g = half[k];
     const double x = gv[3 * g], y = gv[3 * g + 1], z = gv[3 * g + 2];
     const double q = sqrt(x * x + y * y + z * z);
     double ylm[(kLMaxAug + 1) * (kLMaxAug + 1)];
@@ -154,7 +183,7 @@ void Augmentation::fill_q(c64* qg, const std::vector<i32>& t_pair, const std::ve
         case 2: add = c64{-v, 0.0}; break;
         default: add = c64{0.0, v}; break;
       }
-      qg[static_cast<i64>(dp[t]) * ng + g] += add;
+      qg[static_cast<i64>(dp[t]) * nhalf + k] += add;
     }
   });
   dev_.sync();
@@ -219,6 +248,8 @@ void Augmentation::add_density(const std::vector<double>& bec, double* rho) {
   const i32* s_nh = d_species_nh_;
   const double* cart = atoms_.d_cart();
   const double* gv = grid_.basis().d_rho_g();
+  const int nhalf = nhalf_;
+  const i32 *half = d_half_, *neg = d_half_neg_;
   for (int s = 0; s < nspin_; ++s) {
     for (int a = 0; a < natoms; ++a) {
       const int nh = nh_[atoms_.species()[a]];
@@ -228,7 +259,9 @@ void Augmentation::add_density(const std::vector<double>& bec, double* rho) {
               (i == j ? 1.0 : 2.0) * bec[((static_cast<std::size_t>(s) * natoms + a) * nm + i) * nm + j];
     }
     dev_.upload(d_pack, packed.data(), packed.size() * sizeof(double));
-    parallel_for(dev_, ng, [=] __device__(i64 g) {
+    // on the half sphere; the charge is real, so its coefficient at -G is the conjugate
+    parallel_for(dev_, nhalf, [=] __device__(i64 k) {
+      const i64 g = half[k];
       c64 acc{0.0, 0.0};
       for (int a = 0; a < natoms; ++a) {
         const int sp = a_spec[a];
@@ -236,13 +269,19 @@ void Augmentation::add_density(const std::vector<double>& bec, double* rho) {
         if (!q) continue;
         const int nh = s_nh[sp], npair = nh * (nh + 1) / 2;
         c64 sum{0.0, 0.0};
-        for (int pr = 0; pr < npair; ++pr) sum += q[static_cast<i64>(pr) * ng + g] * d_pack[a * npm + pr];
+        for (int pr = 0; pr < npair; ++pr) sum += q[static_cast<i64>(pr) * nhalf + k] * d_pack[a * npm + pr];
         const double ph = -(gv[3 * g] * cart[3 * a] + gv[3 * g + 1] * cart[3 * a + 1] + gv[3 * g + 2] * cart[3 * a + 2]);
         double sn, cs;
         sincos(ph, &sn, &cs);
         acc += sum * c64{cs, sn};
       }
-      aug[g] = acc;
+      const i64 gn = neg[k];
+      if (gn == g) {
+        aug[g] = c64{acc.re, 0.0};
+      } else {
+        aug[g] = acc;
+        aug[gn] = c64{acc.re, -acc.im};
+      }
     });
     grid_.g_to_r(aug, r);
     double* rho_s = rho + s * n;
@@ -263,20 +302,31 @@ void Augmentation::screened_d(const double* veff, std::vector<double>& dmat) {
   Arena& ar = dev_.arena();
   ArenaScope scope(ar);
   c64* vg = ar.alloc<c64>(ng);
-  // Omega sum_G Re[ conj(V(G)) exp(-i G.R_a) Q_ij(G) ]: per species the matrix product of the tables
-  // Q[pair][G] with W[G][atom] = conj(V(G)) exp(-i G.R_a), the atoms taken in chunks whose W fits in half of
-  // the free arena (at most 256 MiB). (Until 29 Nov 2026 one reduction per atom and pair, with its own sine
-  // and cosine per G: 77 ms a step for Si64 PAW at Gamma.)
+  // Omega sum_G Re[ conj(V(G)) exp(-i G.R_a) Q_ij(G) ] = Omega sum_half w Re[Q W], W[G][atom] = conj(V(G))
+  // exp(-i G.R_a): per species a real matrix product of the tables, read as 2 nhalf reals (re, im) per pair,
+  // with w conj(W) read alike. The contraction (some 2e5 reals against outputs of pairs x atoms) is split
+  // into kSplit-real slices, a batched product, summed in a fixed order afterwards. The atoms in chunks whose
+  // W fits in half of the free arena (at most 256 MiB). (Until 29 Nov 2026, morning, one reduction per atom
+  // and pair with a sine and cosine per G, 77 ms a step for Si64 PAW at Gamma; then a complex product over
+  // the whole sphere, 24 ms.)
+  constexpr int kSplit = 8192;
+  const int nhalf = nhalf_;
+  const i64 kr = 2 * static_cast<i64>(nhalf);
+  const int nslice = static_cast<int>((kr + kSplit - 1) / kSplit), nfull = static_cast<int>(kr / kSplit);
   const std::size_t free_bytes = ar.capacity() - ar.used();
-  const std::size_t per_atom = static_cast<std::size_t>(ng) * sizeof(c64) + 64;
+  const std::size_t per_atom =
+      static_cast<std::size_t>(nhalf) * sizeof(c64) + static_cast<std::size_t>(nslice + 1) * npm * sizeof(double) + 64;
   const int chunk = static_cast<int>(std::clamp<std::size_t>(std::min<std::size_t>(free_bytes / 2, 256u << 20) / per_atom,
                                                              1, static_cast<std::size_t>(natoms)));
-  c64* wph = ar.alloc<c64>(static_cast<i64>(chunk) * ng);
-  c64* d_c = ar.alloc<c64>(static_cast<i64>(npm) * chunk);
+  c64* wph = ar.alloc<c64>(static_cast<i64>(chunk) * nhalf);
+  double* d_part = ar.alloc<double>(static_cast<i64>(nslice) * npm * chunk);
+  double* d_c = ar.alloc<double>(static_cast<i64>(npm) * chunk);
   i32* d_idx = ar.alloc<i32>(chunk);
-  std::vector<c64> c(static_cast<std::size_t>(npm) * chunk);
+  std::vector<double> c(static_cast<std::size_t>(npm) * chunk);
   const double* cart = atoms_.d_cart();
   const double* gv = grid_.basis().d_rho_g();
+  const i32* half = d_half_;
+  const double* hw = d_half_w_;
   std::vector<std::vector<i32>> members(nsp);
   for (int a = 0; a < natoms; ++a) members[atoms_.species()[a]].push_back(a);
   for (int s = 0; s < nspin_; ++s) {
@@ -292,22 +342,40 @@ void Augmentation::screened_d(const double* veff, std::vector<double>& dmat) {
         dev_.upload(d_idx, list.data() + first, na * sizeof(i32));
         const i32* idx = d_idx;
         c64* w = wph;
-        parallel_for(dev_, static_cast<i64>(na) * ng, [=] __device__(i64 i) {
-          const int a = idx[i / ng];
-          const i64 g = i % ng;
+        parallel_for(dev_, static_cast<i64>(na) * nhalf, [=] __device__(i64 i) {
+          const int a = idx[i / nhalf];
+          const i64 k = i % nhalf, g = half[k];
           const double ph = -(gv[3 * g] * cart[3 * a] + gv[3 * g + 1] * cart[3 * a + 1] + gv[3 * g + 2] * cart[3 * a + 2]);
           double sn, cs;
           sincos(ph, &sn, &cs);
-          const c64 vv = v[g];  // conj(V) (cs + i sn)
-          w[i] = c64{vv.re * cs + vv.im * sn, vv.re * sn - vv.im * cs};
+          const c64 vv = v[g];  // W = conj(V) (cs + i sn); stored: w conj(W), so that Q.re W.re - Q.im W.im is a dot
+          const double wk = hw[k];
+          w[i] = c64{wk * (vv.re * cs + vv.im * sn), -wk * (vv.re * sn - vv.im * cs)};
         });
-        gemm_batched(dev_, 'T', 'N', npair, na, ng, c64{1, 0}, q, ng, 0, wph, ng, 0, c64{0, 0}, d_c, npair, 0, 1);
-        dev_.download(c.data(), d_c, static_cast<std::size_t>(npair) * na * sizeof(c64));
+        const double* qr = reinterpret_cast<const double*>(q);
+        const double* wr = reinterpret_cast<const double*>(wph);
+        const i64 sc = static_cast<i64>(npair) * na;
+        if (nfull > 0)
+          gemm_batched(dev_, 'T', 'N', npair, na, kSplit, 1.0, qr, static_cast<int>(kr), kSplit, wr, static_cast<int>(kr),
+                       kSplit, 0.0, d_part, npair, sc, nfull);
+        if (nslice > nfull)
+          gemm_batched(dev_, 'T', 'N', npair, na, static_cast<int>(kr - static_cast<i64>(nfull) * kSplit), 1.0,
+                       qr + static_cast<i64>(nfull) * kSplit, static_cast<int>(kr), 0, wr + static_cast<i64>(nfull) * kSplit,
+                       static_cast<int>(kr), 0, 0.0, d_part + nfull * sc, npair, 0, 1);
+        const double* part = d_part;
+        double* cc = d_c;
+        const int ns_ = nslice;
+        parallel_for(dev_, sc, [=] __device__(i64 e) {
+          double t = 0.0;
+          for (int p = 0; p < ns_; ++p) t += part[p * sc + e];
+          cc[e] = t;
+        });
+        dev_.download(c.data(), d_c, static_cast<std::size_t>(sc) * sizeof(double));
         for (int j = 0; j < na; ++j) {
           const int a = list[first + j];
           for (int i1 = 0; i1 < nh; ++i1)
             for (int i2 = i1; i2 < nh; ++i2) {
-              const double val = vol * c[static_cast<std::size_t>(j) * npair + pair_index(i1, i2, nh)].re;
+              const double val = vol * c[static_cast<std::size_t>(j) * npair + pair_index(i1, i2, nh)];
               dmat[((static_cast<std::size_t>(s) * natoms + a) * nm + i1) * nm + i2] += val;
               if (i2 != i1) dmat[((static_cast<std::size_t>(s) * natoms + a) * nm + i2) * nm + i1] += val;
             }
@@ -345,20 +413,24 @@ void Augmentation::add_forces(const double* veff, const std::vector<double>& bec
     }
     dev_.upload(d_pack, packed.data(), packed.size() * sizeof(double));
     grid_.r_to_g(veff + s * n, vg);
-    reduce_rows_k<3>(dev_, natoms, ng, [=] __device__(i64 a, i64 g, double* acc) {
+    const int nhalf = nhalf_;
+    const i32* half = d_half_;
+    const double* hw = d_half_w_;
+    reduce_rows_k<3>(dev_, natoms, nhalf, [=] __device__(i64 a, i64 k, double* acc) {
       const int sp = a_spec[a];
       const c64* q = qp.q[sp];
       if (!q) return;
+      const i64 g = half[k];
       const int nh = s_nh[sp], npair = nh * (nh + 1) / 2;
       c64 sum{0.0, 0.0};
-      for (int pr = 0; pr < npair; ++pr) sum += q[static_cast<i64>(pr) * ng + g] * d_pack[a * npm + pr];
+      for (int pr = 0; pr < npair; ++pr) sum += q[static_cast<i64>(pr) * nhalf + k] * d_pack[a * npm + pr];
       const double gx = gv[3 * g], gy = gv[3 * g + 1], gz = gv[3 * g + 2];
       const double ph = -(gx * cart[3 * a] + gy * cart[3 * a + 1] + gz * cart[3 * a + 2]);
       double sn, cs;
       sincos(ph, &sn, &cs);
       const c64 t = sum * c64{cs, sn};
-      // Re[ conj(V) (-i G) t ] = G (V.re t.im - V.im t.re)
-      const double w = vg[g].re * t.im - vg[g].im * t.re;
+      // Re[ conj(V) (-i G) t ] = G (V.re t.im - V.im t.re), the same at -G: weight w
+      const double w = hw[k] * (vg[g].re * t.im - vg[g].im * t.re);
       acc[0] -= gx * w;
       acc[1] -= gy * w;
       acc[2] -= gz * w;
@@ -383,8 +455,12 @@ void Augmentation::add_stress(const double* veff, const std::vector<double>& bec
   // U[G][pair] = sum_a W[G][a] B[a][pair] (W = conj(V) exp(-i G.R_a), B the packed becsum; a matrix product
   // per species and block of G), then one evaluation of the strained Y_LM and radial tables per G. (Until 29
   // Nov 2026 those were evaluated per atom and G: 0.95 s for Si64 PAW at Gamma.)
+  // (over the half sphere, weight 2: the term at -G is the conjugate of that at G)
   constexpr int kBlockG = 16384;
-  const int gb = std::min(ng, kBlockG);
+  const int nhalf = nhalf_;
+  const i32* half = d_half_;
+  const double* hw = d_half_w_;
+  const int gb = std::min(nhalf, kBlockG);
   std::vector<std::vector<i32>> members(nsp);
   for (int a = 0; a < natoms; ++a) members[atoms_.species()[a]].push_back(a);
   std::size_t na_max = 1;
@@ -418,12 +494,12 @@ void Augmentation::add_stress(const double* veff, const std::vector<double>& bec
       dev_.upload(d_pk, pk.data(), static_cast<std::size_t>(na) * npair * sizeof(c64));
       dev_.upload(d_idx, list.data(), na * sizeof(i32));
       const i32* idx = d_idx;
-      for (int g0 = 0; g0 < ng; g0 += gb) {
-        const int nbk = std::min(gb, ng - g0);
+      for (int g0 = 0; g0 < nhalf; g0 += gb) {
+        const int nbk = std::min(gb, nhalf - g0);
         c64* wb = w;
         parallel_for(dev_, static_cast<i64>(na) * nbk, [=] __device__(i64 i) {
           const int a = idx[i / nbk];
-          const i64 g = g0 + i % nbk;
+          const i64 g = half[g0 + i % nbk];
           const double ph = -(gv[3 * g] * cart[3 * a] + gv[3 * g + 1] * cart[3 * a + 1] + gv[3 * g + 2] * cart[3 * a + 2]);
           double sn, cs;
           sincos(ph, &sn, &cs);
@@ -433,7 +509,8 @@ void Augmentation::add_stress(const double* veff, const std::vector<double>& bec
         gemm_batched(dev_, 'N', 'N', nbk, npair, na, c64{1, 0}, w, nbk, 0, d_pk, na, 0, c64{0, 0}, u, nbk, 0, 1);
         const c64* ub = u;
         const auto sum = reduce_sum<6>(dev_, nbk, [=] __device__(i64 gl, double* acc) {
-          const i64 g = g0 + gl;
+          const i64 g = half[g0 + gl];
+          const double wk = hw[g0 + gl];
           const double gvec[3] = {gv[3 * g], gv[3 * g + 1], gv[3 * g + 2]};
           if (gvec[0] * gvec[0] + gvec[1] * gvec[1] + gvec[2] * gvec[2] < 1e-14) return;  // G = 0 does not move
           const int row[6] = {0, 1, 2, 1, 0, 0}, col[6] = {0, 1, 2, 2, 2, 1};
@@ -470,7 +547,7 @@ void Augmentation::add_stress(const double* veff, const std::vector<double>& bec
               d += side == 0 ? x : -x;
             }
             // d(Omega Q) / d eps, Omega Q = 4 pi sum ...
-            acc[c] += d * (4.0 * 3.14159265358979323846 / (2.0 * h));
+            acc[c] += wk * d * (4.0 * 3.14159265358979323846 / (2.0 * h));
           }
         });
         for (int c = 0; c < 6; ++c) total[c] += sum[c];

@@ -15,6 +15,12 @@
 // Matrices are [natoms][nmax][nmax] (per spin where the name says so), nmax the largest number of projector
 // functions on one atom, in the order of NonlocalProjectors. Atoms of norm-conserving species have zero
 // q and only D0.
+//
+// Q_ij(r) and the potentials are real, so Q_ij(-G) = conj Q_ij(G) and every sum over G above pairs G with
+// -G into twice the real part: the tables hold half of the sphere (G = 0 and one of every pair +-G), the
+// sums over G run over that half with weight 2 (1 at G = 0), and the augmentation density is written at
+// -G as the conjugate. The screened D is then a real matrix product over the half (a quarter of the
+// complex product's arithmetic over the whole sphere).
 #pragma once
 #include <vector>
 
@@ -74,7 +80,11 @@ class Augmentation {
   int nspin_, natoms_, nmax_ = 0, npair_max_ = 0;
   std::vector<double> qmat_, d0_;
   std::vector<int> nh_;                  // projector functions per species
-  c64* d_qg_[kMaxSpecies] = {};          // per species: [npair][ng], null without augmentation
+  c64* d_qg_[kMaxSpecies] = {};          // per species: [npair][nhalf], null without augmentation
+  // the half sphere: [nhalf] sphere indices of G and of -G (equal at G = 0), and the weights 2 or 1
+  int nhalf_ = 0;
+  i32 *d_half_ = nullptr, *d_half_neg_ = nullptr;
+  double* d_half_w_ = nullptr;
   // the terms of Q_ij(G) of each species (pair, LM, radial function, L, Gaunt coefficient), kept on the
   // device for the strain derivative
   struct Terms {
