@@ -146,6 +146,70 @@ def test_ultrasoft_forces_match_quantum_espresso_and_the_energy():
         assert abs(de / vol + (sig * e).sum()) < 2e-6, (de / vol, -(sig * e).sum())
 
 
+AU_U = {"hubbard_u:0": 0.15, "hubbard_shell:0": "5D"}
+
+
+def test_ultrasoft_dft_u_matches_quantum_espresso_and_the_energy():
+    # the Hubbard projectors are S phi (QE's "atomic" ones with the overlap); their forces and stress carry
+    # the derivative of S. 29 Nov 2026: energy 4e-8 Ha, forces 3e-8 Ha/Bohr, stress 1.3e-8 Ha/Bohr^3, the force
+    # against the central difference 1.3e-5 (h = 0.01 Bohr)
+    st = gold_pair()
+    k, w = util.monkhorst_pack(1, 2, 2)
+    build = dict(ecut=12.5, ecut_rho=100.0, kpts=k, weights=w, xc="lda_pz", nbands=18,
+                 smearing="marzari-vanderbilt", **AU_U)
+
+    def run(structure, forces=True):
+        with System(**build, **structure) as s:
+            r = s.scf(smearing_width=0.02, **TIGHT)
+            assert r["converged"]
+            return r, (s.forces_and_stress() if forces else None), s.fft_dims
+
+    r, f, fft = run(st)
+    ref = qe.run(cell=st["cell"], species=st["species"], atom_species=st["atom_species"], frac=st["frac"], ecut=12.5,
+                 ecut_rho=100.0, kpts=k, weights=w, xc="lda_pz", nbnd=18, fft=fft, forces=True,
+                 smearing="marzari-vanderbilt", width=0.02, hubbard={0: ("5d", AU_U["hubbard_u:0"])})
+    assert abs(r["energy"] - ref["energy"]) < 2e-7, r["energy"] - ref["energy"]
+    assert r["e_hubbard"] > 1e-3 and abs(r["e_hubbard"] - ref["e_hubbard"]) < 2e-8
+    mine = f["forces"] - f["forces"].mean(0)
+    assert np.abs(mine - ref["forces"]).max() < 2e-7, np.abs(mine - ref["forces"]).max()
+    assert np.abs(f["stress"] - ref["stress"]).max() < 2e-7, (f["stress"], ref["stress"])
+    # the terms of S are there: without them the Hubbard force and stress would be those of phi alone
+    assert np.abs(f["forces_hubbard"]).max() > 1e-3 and np.abs(f["stress_hubbard"]).max() > 1e-3
+    h = 0.01
+    direction = np.array([0.6, -0.5, 0.62])
+    direction /= np.linalg.norm(direction)
+    e = []
+    for sign in (1, -1):
+        moved = gold_pair()
+        moved["frac"] = moved["frac"].copy()
+        moved["frac"][1] += sign * h * direction @ np.linalg.inv(moved["cell"])
+        e.append(run(moved, forces=False)[0]["energy"])
+    fd = -(e[0] - e[1]) / (2 * h)
+    assert abs(f["forces"][1] @ direction - fd) < 3e-5, (f["forces"][1] @ direction, fd)
+
+
+def test_ultrasoft_dft_u_real_wavefunctions_and_mixed_precision_equal_the_reference():
+    # Au2 at Gamma with U: real wavefunctions in mixed precision against complex ones in double precision
+    st = dict(cell=5.7525 * np.eye(3), species=[util.upf("Au_us")], atom_species=[0, 0],
+              frac=np.array([[0, 0, 0], [0.52, 0.47, 0.5]]))
+    k, w = util.monkhorst_pack(1, 1, 1)
+    out = {}
+    for rg, precision in ((1, "mixed"), (0, "double")):
+        with System(ecut=12.5, ecut_rho=100.0, kpts=k, weights=w, xc="lda_pz", nbands=18, symmetry=False,
+                    smearing="marzari-vanderbilt", real_gamma=rg, precision=precision, **AU_U, **st) as s:
+            assert s.get_i("real_gamma") == rg
+            r = s.scf(smearing_width=0.02, **TIGHT)
+            assert r["converged"]
+            out[rg] = (r, s.forces_and_stress(), s.hubbard_occupations())
+    (r1, d1, n1), (r0, d0, n0) = out[1], out[0]
+    assert r1["fp32_iterations"] >= 3 and r0["fp32_iterations"] == 0
+    assert abs(r1["energy"] - r0["energy"]) < 1e-9 and abs(r1["e_hubbard"] - r0["e_hubbard"]) < 1e-10
+    assert np.abs(n1 - n0).max() < 1e-9
+    assert np.abs(d0["forces_hubbard"]).max() > 1e-3
+    assert np.abs(d1["forces"] - d0["forces"]).max() < 1e-7
+    assert np.abs(d1["stress"] - d0["stress"]).max() < 1e-9
+
+
 def test_ultrasoft_mixed_precision_tail_matches_double_precision():
     # the mixed tail with the overlap operator against the double-precision solver throughout (a metal: the
     # residuals are weighted by the occupations)
@@ -167,14 +231,14 @@ def test_ultrasoft_mixed_precision_tail_matches_double_precision():
     assert np.abs(fd["stress"] - fm["stress"]).max() < 1e-9
 
 
-@pytest.mark.parametrize("name", ["fcc", "pair"])
+@pytest.mark.parametrize("name", ["fcc", "pair", "pair_u"])
 def test_ultrasoft_with_symmetry_reduced_k_points_equals_the_full_mesh(name):
     # becsum comes from the irreducible wavefunctions; the density, the forces and the stress made from it
-    # are completed by the crystal's operations
+    # are completed by the crystal's operations (with U: and the Hubbard occupations)
     st = gold() if name == "fcc" else gold_pair(shift=(0.02, 0.0, 0.0))
     mesh = (4, 4, 4) if name == "fcc" else (2, 4, 4)
     build = dict(ecut=12.5, ecut_rho=100.0, kmesh=mesh, xc="lda_pz", nbands=10 if name == "fcc" else 18,
-                 smearing="marzari-vanderbilt")
+                 smearing="marzari-vanderbilt", **(AU_U if name.endswith("_u") else {}))
     out = {}
     for sym in (True, False):
         with System(symmetry=sym, **build, **st) as s:
@@ -188,5 +252,7 @@ def test_ultrasoft_with_symmetry_reduced_k_points_equals_the_full_mesh(name):
     assert np.abs(f1["forces"] - f0["forces"]).max() < 2e-7
     assert np.abs(f1["stress"] - f0["stress"]).max() < 5e-8
     assert np.abs(f1["stress_augmentation"] - f0["stress_augmentation"]).max() < 5e-8
-    if name == "pair":
+    if name.startswith("pair"):
         assert np.abs(f0["forces"]).max() > 1e-3
+    if name.endswith("_u"):
+        assert r0["e_hubbard"] > 1e-3 and abs(r1["e_hubbard"] - r0["e_hubbard"]) < 5e-9

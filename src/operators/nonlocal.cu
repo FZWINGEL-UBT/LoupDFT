@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "core/parallel_for.cuh"
+#include "numerics/blas.hpp"
 #include "numerics/special.hpp"
 
 namespace ldft {
@@ -170,7 +171,35 @@ void NonlocalProjectors::update(const AtomList& atoms) {
     }
     table[i] = v * amp;
   });
+  if (dress_) dress_table();
   if (d_table32_) convert_complex(dev_, d_table_, d_table32_, static_cast<i64>(nk) * nproj * npw);
+}
+
+void NonlocalProjectors::dress_with_overlap(const NonlocalProjectors* beta) {
+  if (!beta || nproj_ == 0 || beta->nproj() == 0 || !beta->has_overlap()) return;
+  LDFT_REQUIRE(&beta->basis() == &basis_, "the overlap's projectors live on another basis");
+  LDFT_REQUIRE(!dress_, "the projectors are dressed already");
+  const i64 nt = static_cast<i64>(basis_.nk()) * nproj_ * npw_pad_;
+  dress_ = beta;
+  d_plain_ = dev_.arena().alloc<c64>(nt);
+  d_bphi_ = dev_.arena().alloc<c64>(static_cast<i64>(basis_.nk()) * nproj_ * beta->nproj());
+  dress_table();
+  if (d_table32_) convert_complex(dev_, d_table_, d_table32_, nt);
+}
+
+void NonlocalProjectors::dress_table() {
+  const int nk = basis_.nk(), np = nproj_, nb = dress_->nproj(), npw = npw_pad_;
+  const bool real = basis_.gamma_half();
+  const i64 sbp = static_cast<i64>(nb) * np;
+  dev_.copy(d_plain_, d_table_, static_cast<std::size_t>(nk) * np * npw * sizeof(c64));
+  // B^H phi (real products on the half sphere), then S phi = phi + B (q B^H phi)
+  wave_gemm(dev_, real, 'C', 'N', nb, np, npw, c64{1.0, 0.0}, dress_->d_table(), npw, dress_->table_stride(), d_plain_,
+            npw, table_stride(), c64{0.0, 0.0}, d_bphi_, nb, sbp, nk);
+  ArenaScope scope(dev_.arena());
+  c64* qb = dev_.arena().alloc<c64>(static_cast<i64>(nk) * sbp);
+  dress_->apply_q(d_bphi_, qb, static_cast<i64>(nk) * np, np);
+  wave_gemm(dev_, real, 'N', 'N', npw, np, nb, c64{1.0, 0.0}, dress_->d_table(), npw, dress_->table_stride(), qb, nb,
+            sbp, c64{1.0, 0.0}, d_table_, npw, table_stride(), nk);
 }
 
 void NonlocalProjectors::contract_strain(const AtomList& atoms, const c64* y, int nspin, double* out6) const {

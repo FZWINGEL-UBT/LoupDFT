@@ -73,6 +73,7 @@ A file includes only its own layer and lower ones. One class per file.
 | G5/G6 | r2SCAN against an independent code | Quantum ESPRESSO 7.5 built with Libxc 5.2.3 by the second external review (displaced Si at two cutoffs, LiF without core correction, N2, triplet O2; commit `ece9d06`): energy 7.4e-9 Ha/atom, centred forces 1.7e-8 Ha/Bohr, stress 9e-10 Ha/Bohr^3 | passed; the records are in `tests/refs/r2scan_qe` and compared by tests/test_r2scan_qe.py (bounds 2e-8, 5e-8, 3e-9; 7 cases, mixed and double precision, with the bound on v_tau and real wavefunctions for the two molecules). The local QE has no Libxc: the records cannot be regenerated here (build and inputs: `D:/Margraf/LoupDFT-review-b4c1526/periodic`) |
 | G5 | ultrasoft data sets: energy | Quantum ESPRESSO 7.5 with the same file (`Au.pz-rrkjus_aewfc.UPF`), fcc Au, 2x2x2 k-points, ecut 12.5 Ha, ecut_rho 150 Ha, cold smearing: 7.7e-9 Ha (bound 1e-7), mixed and double precision; soft plus augmentation charge = 11 electrons to 1e-9 | passed (tests/test_ultrasoft.py); forces, stress and symmetry-reduced meshes since (section 10) |
 | G5/G6 | PAW data sets | Quantum ESPRESSO 7.6 with the same file (JTH 1.1 Si, PBE) and FFT grid, displaced Si2, 2x2x2 k-points, ecut 15 Ha, ecut_rho 60 Ha: energy 1.9e-8 Ha (bound 2e-7), one-centre energy 1.9e-7 Ha, forces 1.0e-8 Ha/Bohr, stress 3.7e-9 Ha/Bohr^3; D1 against central differences of the one-centre energy (LDA and PBE, one and two spins); a force against a central difference of the energy; the symmetry-reduced mesh against the full one; a warm restart against a new system; spin-polarised Fe2 (JTH 1.1 Fe, PBE, 2.6 mu_B): energy 1.6e-8 Ha, forces 3.4e-8 Ha/Bohr, stress 2.2e-8 Ha/Bohr^3 | passed (tests/test_paw.py; section 10, "PAW") |
+| G5/G6 | DFT+U with ultrasoft and PAW data sets (projectors S phi) | Quantum ESPRESSO 7.6 (HUBBARD {atomic}) with the same files and FFT grids: displaced Au pair (ultrasoft, U = 0.15 Ha on 5d): energy 4e-8 Ha, E_U to QE's printed digits, forces 3e-8 Ha/Bohr, stress 1.3e-8 Ha/Bohr^3, a force against a central difference 1.3e-5 (h = 0.01 Bohr); spin-polarised Fe2 (PAW, U = 0.1 Ha on 3d): energy 1.6e-8 Ha, E_U 5e-9 Ha, forces 1.6e-8 Ha/Bohr, stress 5e-8 Ha/Bohr^3; real wavefunctions in mixed precision against complex ones in double; the symmetry-reduced mesh against the full one | passed (tests/test_ultrasoft.py, tests/test_paw.py; section 10, "DFT+U with ultrasoft and PAW data sets") |
 | G5/G6 | a density cutoff of its own (ecut_rho > 4 ecut) | QE at the same ecutrho and FFT grid: Si at 10 ecut, LiF with core correction at 8 ecut: 2e-8 Ha/atom, forces and stress 1e-6 | passed (tests/test_dense_grid.py) |
 | - | warm restart after a move of the atoms | a new system at the same positions: energy 5e-9 Ha, forces 2e-6 Ha/Bohr, stress 5e-8 Ha/Bohr^3 (PBE, double precision, r2SCAN, DFT+U, spin-polarised Fe2, symmetry kept and broken, ASE path) | passed (tests/test_restart.py) |
 | - | real wavefunctions at Gamma | the complex path: operators 1e-12; whole calculations 2e-9 Ha, 2e-7 Ha/Bohr, 2e-8 Ha/Bohr^3 (PBE mixed and double, core correction, r2SCAN, metal, O2 triplet) | passed (tests/test_gamma_real.py) |
@@ -1083,7 +1084,7 @@ becsum of the irreducible wavefunctions is not symmetrised by itself, but its au
 added before the density is completed by the crystal's operations, and the augmentation charge, forces
 and stress are linear in it and invariant or symmetrised afterwards (fcc Au on a 4x4x4 mesh and a
 displaced pair equal the full mesh to 5e-9 Ha, 2e-7 Ha/Bohr, 5e-8 Ha/Bohr^3).
-Not built for ultrasoft data sets: meta-GGAs, DFT+U and pseudised inner
+Not built for ultrasoft data sets: meta-GGAs and pseudised inner
 augmentation functions (`nqf > 0`). The augmentation density is a plain loop over atoms and pairs per G
 (7 ms a step for Si64). The mixed-precision tail with S, the screened D and augmentation stress as
 matrix products, and real wavefunctions at Gamma came on 29 Nov 2026 (night; PAW section below).
@@ -1127,7 +1128,7 @@ In the SCF:
 - forces and stress need only the symmetrised D1 in the screened D.
 becsum and D1 are symmetrised with the site rotations of the projector harmonics, as the Hubbard occupations
 are. The one-centre terms run on the CPU with the atoms in parallel (OpenMP), summed in the atoms' order.
-DFT+U with PAW is refused.
+DFT+U with PAW and ultrasoft data sets: below.
 
 Gate (tests/test_paw.py). JTH 1.1 Si (PBE, the UPF form), displaced Si2, 2x2x2 k-points, ecut 15 Ha,
 ecut_rho 60 Ha, against QE 7.6 with the same file and FFT grid:
@@ -1232,6 +1233,8 @@ Speed of a larger PAW cell (29 Nov 2026, night). Si64 at Gamma, PBE, 15/60 Ha, 1
 | `f02f094` screened D and augmentation stress as matrix products | 9.77 s | 0.37 s | one-centre 4.3 s (27 calls), screened D 0.33 s, augmentation stress 0.031 s |
 | `b955629` one-centre XC in radial blocks | 9.29 s | 0.35 s | one-centre 3.8 s |
 | `8a5b555` one-centre XC on the device | 8.65 s | 0.33 s | one-centre 3.19 s (28 calls): the device's points 2.84 s |
+| `99e8d83` one one-centre evaluation per step | 7.19 s | 0.33 s | (measured on `f4ba624` with `real_gamma=0`) |
+| `f4ba624` real wavefunctions at Gamma | 4.93 s | 0.28 s | one-centre 1.94 s (16 calls): the device's points 1.64 s; dense eigensolver 0.39 s, screened D 0.38 s |
 
 Norm-conserving Si64 in the same cell (ONCV, real wavefunctions): 0.96 s.
 - The mixed tail (`756107d`) is the norm-conserving one with S. It holds S X beside H X in double
@@ -1273,15 +1276,50 @@ Norm-conserving Si64 in the same cell (ONCV, real wavefunctions): 0.96 s.
   becsum now projects in the basis of its projectors (real products on the half sphere), and the
   augmentation charges, the overlap and the per-spin screened D are built on the half sphere's
   projectors. Real against complex: 1e-13 Ha, 1.5e-9 Ha/Bohr, 2e-10 Ha/Bohr^3 (PAW Si8, spin-polarised
-  PAW Fe2, ultrasoft Au2 in mixed and double precision). Speed on Si64: to be measured (the workstations'
-  GPUs were taken by other jobs on the evening of 29 Nov 2026).
-- Next: Si64 at Gamma with real wavefunctions on a workstation; the remaining double-precision H X and S X
-  of every solve; the one-centre points shared between host and device where the device's double
-  precision is weak (on Ada both are about equally fast; the split would have to be fixed per device to
-  keep results reproducible).
+  PAW Fe2, ultrasoft Au2 in mixed and double precision).
+- Si64 on murphy (medians of three cold starts; tree `f4ba624`): real wavefunctions with the one-centre XC
+  on the device 4.93 s (16 steps), on the host 5.35 s, complex wavefunctions on the device 7.19 s (14 steps;
+  the step energy of `99e8d83` saved 1.46 s of the 8.65 s). Energies equal to 1e-11 Ha, forces to 3e-8
+  Ha/Bohr, stress to 4e-12 Ha/Bohr^3. Forces and stress 0.28 s. The norm-conserving cell: 0.76 s. Of the
+  4.93 s the one-centre terms take 1.94 s, 1.64 s of it the device's points.
+- Next: the one-centre points (on the A100 they should cost a few ms a call); the remaining double-precision
+  H X and S X of every solve; the points shared between host and device where the device's double precision
+  is weak (on Ada both are about equally fast; the split would have to be fixed per device to keep results
+  reproducible).
+
+### DFT+U with ultrasoft and PAW data sets (29 Nov 2026)
+
+Quantum ESPRESSO's "atomic" Hubbard projectors with an overlap operator are S phi (orthoUwfc: copy_U_wfc of
+s_psi applied to the atomic wavefunctions; checked in the 7.6 source). Built that way:
+- `NonlocalProjectors::dress_with_overlap`: the Hubbard set's table becomes S phi = phi + B q B^H phi in
+  both precisions, after every update of the positions; phi and B^H phi are kept for the derivatives. The
+  Hamiltonian, the occupations and the mixed-precision solver use the table as before.
+- Forces and stress (`hubbard_overlap_adjoints`): at fixed wavefunctions dp = <d phi|S psi> + <phi|dS|psi>,
+  so with c = V_U p the derivative is 2 Re sum [d phi conj(y_phi) + d B conj(y_beta)] with
+  y_phi = sum w f (S psi) conj(c)^T and y_beta = sum w f psi conj(q B^H phi c)^T + phi M^H,
+  M = q sum w f (B^H psi) conj(c)^T. The atoms' and the strain's derivatives of phi and B are the existing
+  contractions of each table with its adjoint; S-orthonormality is the pseudopotential set's eps q term,
+  with the eigenvalues of the Hamiltonian that includes V_U.
+- PAW: the Hubbard occupations and the becsum are mixed as one auxiliary vector, the occupations measured
+  (QE's ns_ddot) and the becsum not (`aux_measured`).
+- The reader scales atomic wavefunctions to norm 1 as QE does (upf_check_atwfc_norm: occupation >= 0, norm
+  with the file's q for ultrasoft and PAW data, off by more than 1e-6). Of the test tables this changes the
+  JTH Fe 4s 3p 4p 3d 4d (the 3d by 1e-5) and the 2s of the two Li tables cut at 8 and 10 Bohr; QE's output
+  names the same ones. Without it, E_U of the PAW Fe2 cell was 2.0e-6 Ha below QE's at equal forces.
+- JTH 1.1 names none of its atomic wavefunctions, and QE chooses Hubbard shells by name: the test labels
+  the Fe table (3s 4s 3p 4p 3d 4d, `tests/util.py`).
+
+| Case | Energy | E_U | Forces | Stress |
+|---|---|---|---|---|
+| Au pair, ultrasoft, LDA, U = 0.15 Ha on 5d, 1x2x2 k-points | 4e-8 Ha | QE's digits | 3e-8 Ha/Bohr | 1.3e-8 Ha/Bohr^3 |
+| Fe2, PAW, PBE, two spins, U = 0.1 Ha on 3d, 2x2x2 k-points | 1.6e-8 Ha | 5e-9 Ha | 1.6e-8 Ha/Bohr | 5e-8 Ha/Bohr^3 |
+
+The Au force against the central difference of the energy: 1.3e-5 Ha/Bohr at h = 0.01 Bohr (the plain
+ultrasoft force: the same bound). Real wavefunctions at Gamma in mixed precision against complex ones in
+double, and the symmetry-reduced mesh against the full one, are gated as well.
 
 Not built or not gated:
-- Meta-GGAs and DFT+U with PAW (and with ultrasoft data sets).
+- Meta-GGAs with PAW and ultrasoft data sets.
 
 ### Speed candidates not done (state of the late night of 28 Nov 2026)
 

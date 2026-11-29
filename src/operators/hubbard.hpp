@@ -7,6 +7,8 @@
 //   E_U         = sum_{a,s} (U_a / 2) Tr[ n^{a,s} (1 - n^{a,s}) ]
 //   V_U         = sum_{a,s} sum_mm' U_a (delta_mm' / 2 - n^{a,s}_mm') |phi^a_m> <phi^a_m'|
 //
+// With ultrasoft and PAW data sets the projections are <S phi^a_m|psi> (Quantum ESPRESSO's "atomic"
+// projectors with S; NonlocalProjectors::dress_with_overlap on projectors()), and V_U is built on S phi.
 // For nspin = 1 each spin holds half of the summed occupations and E_U counts both. The projections are
 // those of a non-local pseudopotential, so the shells are a projector set (NonlocalProjectors) whose
 // coupling matrices are U (1/2 - n): the Hamiltonian, the forces and the stress use it like the

@@ -38,7 +38,6 @@ ScfDriver::ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePot
   LDFT_REQUIRE(!aug_ || !potential.xc().needs_tau(), "meta-GGA functionals with ultrasoft data sets are not built");
   paw_ = paw;
   LDFT_REQUIRE(!paw_ || aug_, "the PAW one-centre terms need the augmentation charges");
-  LDFT_REQUIRE(!paw_ || !hubbard_, "DFT+U with PAW data sets is not built");
   // (Symmetry-reduced k-points: becsum of the irreducible wavefunctions is not symmetrised by itself. Its
   // augmentation density is added before the density is completed by the crystal's operations, and
   // everything else made from it -- the augmentation charge, forces and stress -- is linear in it and
@@ -281,7 +280,9 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     }
     mix_opt = resolve_mixer(mix_opt, gmin, opt.smearing == Smearing::None, vacuum);
   }
-  if (paw_) mix_opt.aux_weight = 0.0;  // the becsum is mixed, not measured (QE's rho_ddot)
+  // the becsum is mixed, not measured (QE's rho_ddot); with DFT+U the Hubbard occupations are, and come first
+  if (paw_ && hubbard_) mix_opt.aux_measured = static_cast<long>(hubbard_->size());
+  else if (paw_) mix_opt.aux_weight = 0.0;
   res.mix_kerker_q0 = mix_opt.kerker_q0;
   res.mix_alpha = mix_opt.alpha;
   Mixer mixer(dev_, grid_.basis(), nspin, mix_opt);
@@ -588,9 +589,21 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     if (!symmetrize) to_components(rho_out, x_out);
     {
       ScopedTimer mix_timer(dev_, "mixing");
-      if (hubbard_) mixer.mix(x_in, x_out, x_in, &ns_in, &ns_out, &ns_in);
-      else if (paw_) mixer.mix(x_in, x_out, x_in, &pb_in, &pb_out, &pb_in);
-      else mixer.mix(x_in, x_out, x_in);
+      if (hubbard_ && paw_) {
+        // one auxiliary vector: the occupations, then the becsum
+        std::vector<double> a_in(ns_in), a_out(ns_out);
+        a_in.insert(a_in.end(), pb_in.begin(), pb_in.end());
+        a_out.insert(a_out.end(), pb_out.begin(), pb_out.end());
+        mixer.mix(x_in, x_out, x_in, &a_in, &a_out, &a_in);
+        std::copy(a_in.begin(), a_in.begin() + ns_in.size(), ns_in.begin());
+        std::copy(a_in.begin() + ns_in.size(), a_in.end(), pb_in.begin());
+      } else if (hubbard_) {
+        mixer.mix(x_in, x_out, x_in, &ns_in, &ns_out, &ns_in);
+      } else if (paw_) {
+        mixer.mix(x_in, x_out, x_in, &pb_in, &pb_out, &pb_in);
+      } else {
+        mixer.mix(x_in, x_out, x_in);
+      }
     }
     if (opt.verbose && ldos) {
       double dos = 0.0;

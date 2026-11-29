@@ -13,7 +13,8 @@ JOB=$1
 shift
 HOSTS=${*:-murphy trillian leeloo leto}
 cd "$(dirname "$0")/.."
-SHA=$(git rev-parse --short HEAD)
+# SHA=<commit> runs in an earlier pushed tree (when later commits changed only documents)
+SHA=${SHA:-$(git rev-parse --short HEAD)}
 RUN=$R/$SHA-$ARCH
 NAME=$(basename "$JOB")
 HOST=""

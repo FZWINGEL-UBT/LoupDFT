@@ -33,6 +33,29 @@ def upf(element: str) -> str:
     return str(p)
 
 
+# The JTH 1.1 Fe table names none of its atomic wavefunctions, and Quantum ESPRESSO's Hubbard shells are
+# chosen by those names: in order 3s, 4s, 3p, 4p (unbound), 3d, 4d (unbound).
+FE_PAW_LABELS = ["3S", "4S", "3P", "4P", "3D", "4D"]
+
+
+def labelled_fe_paw(directory) -> str:
+    """The JTH Fe table with labels on its atomic wavefunctions, written to directory (the same bytes every
+    time, so Quantum ESPRESSO's cached results stay valid)."""
+    import re
+
+    text = Path(upf("Fe_paw")).read_text()
+
+    def add(match):
+        i = int(match.group(1))
+        return f'<PP_CHI.{i} label="{FE_PAW_LABELS[i - 1]}"'
+
+    out, n = re.subn(r"<PP_CHI\.(\d+)(?= )", add, text)
+    assert n == len(FE_PAW_LABELS), n
+    p = Path(directory) / "Fe.jth11-paw-pbe-standard-labelled.upf"
+    p.write_text(out)
+    return str(p)
+
+
 def fcc_primitive(a: float) -> np.ndarray:
     return 0.5 * a * np.array([[0.0, 1.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 0.0]])
 

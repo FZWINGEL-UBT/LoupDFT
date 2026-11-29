@@ -180,14 +180,26 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
     const i64 st = static_cast<i64>(nproj) * npw;
     // (with an overlap operator: (D - eps_n q) P, as in the forces, and not shared)
     const bool overlap = us && iset == 0 && nl.has_overlap();
+    // Hubbard projectors S phi (ultrasoft, PAW): phi and the pseudopotential's B, each with its adjoint (the
+    // radial functions of contract_strain are phi's, not S phi's)
+    const NonlocalProjectors* dress = iset == 1 ? nl.overlap_set() : nullptr;
     const bool shared = share && share->y[iset] && !overlap;
     c64* y = shared ? share->y[iset] : ar.alloc<c64>(static_cast<i64>(nks) * st);
+    c64* yb = nullptr;
+    if (dress)
+      yb = shared ? share->y_hub_beta : ar.alloc<c64>(static_cast<i64>(nks) * dress->nproj() * npw);
     if (!shared || !share->have_y[iset]) {
-      projector_adjoint(dev_, ham_, nl, psi, weight, nband, nspin, overlap ? us->d_eps : nullptr, y);
+      if (dress) hubbard_overlap_adjoints(dev_, ham_, nl, psi, weight, nband, nspin, y, yb);
+      else projector_adjoint(dev_, ham_, nl, psi, weight, nband, nspin, overlap ? us->d_eps : nullptr, y);
       if (shared) share->have_y[iset] = true;
     }
     double v6[6];
     nl.contract_strain(atoms_, y, nspin, v6);
+    if (dress) {
+      double b6[6];
+      dress->contract_strain(atoms_, yb, nspin, b6);
+      for (int c = 0; c < 6; ++c) v6[c] += b6[c];
+    }
     *targets[iset] = from6(v6, -1.0 / vol);
   }
 

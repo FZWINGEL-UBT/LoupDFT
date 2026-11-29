@@ -258,9 +258,11 @@ double Mixer::mix(const c64* x_in, const c64* x_out, c64* x_next, const std::vec
   const std::size_t na = aux ? aux_in->size() : 0;
   const double vol = basis_.lattice().volume();
   const double aw = opt_.aux_weight / (vol * vol);
+  const std::size_t nmeas =
+      opt_.aux_measured < 0 ? na : std::min(na, static_cast<std::size_t>(opt_.aux_measured));
   auto adot = [&](const std::vector<double>& a, const std::vector<double>& b) {
     double t = 0.0;
-    for (std::size_t i = 0; i < na; ++i) t += a[i] * b[i];
+    for (std::size_t i = 0; i < nmeas; ++i) t += a[i] * b[i];
     return aw * t;
   };
   std::vector<double> ares(na);

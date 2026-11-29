@@ -38,6 +38,9 @@ struct DerivativeShare {
   bool have_fields = false;
   c64* y[2] = {nullptr, nullptr};  // pseudopotential and Hubbard projectors: [nks][nproj][npw_pad]
   bool have_y[2] = {false, false};
+  // Hubbard projectors dressed with the overlap: y[1] is y_phi and this y_beta of hubbard_overlap_adjoints
+  // (filled with y[1])
+  c64* y_hub_beta = nullptr;  // [nks][nproj of the pseudopotential][npw_pad]
 
   // Storage from the device's arena: the caller's ArenaScope must outlive every use.
   static DerivativeShare allocate(Device& dev, const RhoGrid& grid, const Hamiltonian& ham);
@@ -53,5 +56,19 @@ void density_sphere_fields(Device& dev, RhoGrid& grid, const IonicFields& ions, 
 // in place of D P (the forces of ultrasoft data sets).
 void projector_adjoint(Device& dev, const Hamiltonian& ham, const NonlocalProjectors& nl, const c64* psi,
                        const double* weight, int nband, int nspin, const double* d_eps, c64* y);
+
+// DFT+U with an overlap operator: the Hubbard projectors are S phi (NonlocalProjectors::dress_with_overlap
+// with the set B), and at fixed wavefunctions the projections p = <S phi|psi> = <phi|S psi> move as
+//   dp = <d phi|S psi> + <phi|dS|psi>,   dS = sum_a sum_ij (|dB_ai> q^a_ij <B_aj| + |B_ai> q^a_ij <dB_aj|),
+// with the atoms or the strain. With c_n = V_U p_n, the energy's derivative is
+//   2 Re sum_n w f conj(dp_n) c_n = 2 Re sum_G [ d phi conj(y_phi) + d B conj(y_beta) ]
+// over both tables, where
+//   y_phi  = sum_n w f (S psi_n) conj(c_n)^T = sum_n w f psi_n conj(c_n)^T + B M,   M = q sum_n w f (B^H psi_n) conj(c_n)^T
+//   y_beta = sum_n w f psi_n conj(e_n)^T + phi M^H,                                    e_n = q (B^H phi) c_n
+// (M and the last term carry the derivative of B q B^H on either side). The forces and the stress contract
+// y_phi with phi (not S phi) and y_beta with B, as projector_adjoint's y with its own table.
+// y_phi[nks][nproj(hub)][npw_pad], y_beta[nks][nproj(B)][npw_pad].
+void hubbard_overlap_adjoints(Device& dev, const Hamiltonian& ham, const NonlocalProjectors& hub, const c64* psi,
+                              const double* weight, int nband, int nspin, c64* y_phi, c64* y_beta);
 
 }  // namespace ldft

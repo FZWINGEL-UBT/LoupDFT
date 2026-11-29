@@ -10,6 +10,7 @@
 
 #include "core/constants.hpp"
 #include "core/error.hpp"
+#include "numerics/simpson.hpp"
 
 namespace ldft {
 namespace {
@@ -236,6 +237,34 @@ Species Species::from_upf(const std::string& path) {
     w.label = attr(e.attrs, "label");
     w.rchi = reals(e.body);
     if (static_cast<int>(w.rchi.size()) == mesh) sp.wfcs.push_back(std::move(w));
+  }
+  // As Quantum ESPRESSO reads them (upflib upf_check_atwfc_norm): an atomic wavefunction of occupation >= 0
+  // whose norm -- with the overlap of ultrasoft and PAW data sets, from the file's q -- is off 1 by more than
+  // 1e-6 is scaled to norm 1, and one of zero norm is given a small negative occupation (no starting
+  // wavefunction). The Hubbard projectors are made from these (JTH 1.1 Fe: 4s 3p 4p 3d 4d, the 3d by 1e-5).
+  std::vector<double> g(mesh), work(sp.nbeta());
+  for (AtomicWfc& w : sp.wfcs) {
+    if (w.occupation < 0.0) continue;
+    for (int i = 0; i < mesh; ++i) g[i] = w.rchi[i] * w.rchi[i];
+    double norm = simpson(mesh, g.data(), sp.rab.data());
+    if (norm < 1e-8) {
+      w.occupation = -1e-8;
+      continue;
+    }
+    if (sp.ultrasoft && static_cast<int>(sp.qqq.size()) == sp.nbeta() * sp.nbeta()) {
+      const int kk = sp.kkbeta();
+      for (int b = 0; b < sp.nbeta(); ++b) {
+        work[b] = 0.0;
+        if (sp.betas[b].l != w.l) continue;
+        for (int i = 0; i < kk; ++i) g[i] = sp.betas[b].rbeta[i] * w.rchi[i];
+        work[b] = simpson(kk, g.data(), sp.rab.data());
+      }
+      for (int b1 = 0; b1 < sp.nbeta(); ++b1)
+        for (int b2 = 0; b2 < sp.nbeta(); ++b2) norm += sp.qqq[b1 * sp.nbeta() + b2] * work[b1] * work[b2];
+    }
+    norm = std::sqrt(norm);
+    if (std::fabs(norm - 1.0) > 1e-6)
+      for (double& v : w.rchi) v /= norm;
   }
   return sp;
 }

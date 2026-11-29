@@ -55,6 +55,7 @@ struct MixerOptions {
   int ldos_model = 1;      // 1: the local density of states; 2: its cell average everywhere (a Kerker filter
                            // with q0^2 = 4 pi D, for comparison)
   double aux_weight = 1.0; // weight of auxiliary quantities in the inner products, in units of 1 / Omega^2
+  long aux_measured = -1;  // how many of them (the first ones) enter the inner products; -1: all
 };
 
 // The automatic choices of opt (kerker_q0 < 0, alpha < 0) for a cell whose shortest reciprocal vector is gmin,

@@ -72,6 +72,17 @@ class NonlocalProjectors {
   // the six (fourth external review, 28 Nov 2026: a third of the stress of 64 atoms).
   void contract_strain(const AtomList& atoms, const c64* y, int nspin, double* out6) const;
 
+  // DFT+U with an overlap operator (ultrasoft and PAW data sets): the projectors become
+  //   S phi = phi + B q B^H phi
+  // with the pseudopotential's set B on the same basis (Quantum ESPRESSO's "atomic" Hubbard projectors),
+  // now and after every update(), which must follow that of B. table() and d_table() then hold S phi in
+  // both precisions; d_plain_table() keeps phi, and d_bphi() = B^H phi [nk][nproj][nproj of B] (a
+  // column-major nproj(B) x nproj matrix per k-point), for the derivatives. Null undoes nothing.
+  void dress_with_overlap(const NonlocalProjectors* beta);
+  const NonlocalProjectors* overlap_set() const { return dress_; }
+  const c64* d_plain_table() const { return d_plain_ ? d_plain_ : d_table_; }
+  const c64* d_bphi() const { return d_bphi_; }
+
   const std::vector<int>& proj_atom() const { return proj_atom_; }
   const double* d_dmat() const { return d_dmat_; }
   int nspin_d() const { return nspin_d_; }
@@ -87,6 +98,7 @@ class NonlocalProjectors {
  private:
   void init(const std::vector<std::vector<ProjectorChannel>>& channels, const AtomList& atoms,
             const std::vector<double>* dmat, bool with_single);
+  void dress_table();  // d_table_ (phi) -> S phi, keeping phi in d_plain_
 
   Device& dev_;
   const PwBasis& basis_;
@@ -105,6 +117,9 @@ class NonlocalProjectors {
   double* d_qmat_ = nullptr;  // [natoms][nmax][nmax], null without an overlap
   c64* d_table_ = nullptr;
   c32* d_table32_ = nullptr;
+  const NonlocalProjectors* dress_ = nullptr;  // the set whose overlap dresses this one
+  c64* d_plain_ = nullptr;                     // [nk][nproj][npw_pad]: phi, when dressed
+  c64* d_bphi_ = nullptr;                      // [nk][nproj][nproj of dress_]
 };
 
 template <>

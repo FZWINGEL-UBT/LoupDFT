@@ -267,7 +267,6 @@ void System::commit() {
     if (atom_species[a] >= 0 && atom_species[a] < static_cast<int>(species.size()))
       ultrasoft = ultrasoft || species[atom_species[a]].ultrasoft;
   LDFT_REQUIRE(!ultrasoft || params.eigensolver == "lobpcg", "ultrasoft data sets need the lobpcg eigensolver");
-  LDFT_REQUIRE(!ultrasoft || !with_u, "DFT+U with ultrasoft data sets is not built");
   if (use_symmetry && !symmetry_all_translations) {
     std::array<int, 3> dims = params.fft;
     if (dims[0] == 0 && dims[1] == 0 && dims[2] == 0)
@@ -423,6 +422,8 @@ void System::commit() {
     // system with U used to fall back to complex wavefunctions; LiF8 and Fe2 with r2SCAN+U 39% faster).
     hubbard = std::make_unique<HubbardU>(*dev, gamma_real ? *basis_g : *basis, *tables, species, *atoms, shell, u,
                                          params.nspin, mixed);
+    // (with ultrasoft and PAW data sets the projectors are S phi: the overlap was set above)
+    if (ultrasoft) hubbard->projectors().dress_with_overlap(&scf_nonlocal());
     hubbard->set_symmetry(symmetry, lat);
     scf_ham().set_hubbard(&hubbard->projectors());
     hubbard_shell_index = shell;
@@ -662,6 +663,7 @@ void System::ensure_full() {
   if (hubbard) {
     hubbard_full = std::make_unique<HubbardU>(*dev, *basis, *tables, species, *atoms, hubbard_shell_index,
                                               hubbard_u_species, params.nspin, false);
+    if (ultrasoft) hubbard_full->projectors().dress_with_overlap(nonlocal.get());
     hubbard_full->set_symmetry(symmetry, lat);
     if (!last_scf.hubbard_ns.empty()) hubbard_full->set_potential(last_scf.hubbard_ns);
     ham->set_hubbard(&hubbard_full->projectors());

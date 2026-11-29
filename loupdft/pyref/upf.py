@@ -89,4 +89,36 @@ def read_upf(path) -> Upf:
         u.wfc_l.append(int(a["l"]))
         u.wfc_occ.append(float(a.get("occupation", "0").replace("D", "E")))
         u.rchi.append(c)
+    _normalise_wfcs(u, text, head, truth)
     return u
+
+
+def _normalise_wfcs(u, text, head, truth):
+    """Quantum ESPRESSO's upf_check_atwfc_norm, as the engine reads the files: an atomic wavefunction of
+    occupation >= 0 whose norm (with the overlap of ultrasoft and PAW data sets, from the file's q) is off 1
+    by more than 1e-6 is scaled to norm 1."""
+    from loupdft.pyref.basis import simpson
+
+    us = truth(head.get("is_ultrasoft", "F")) or truth(head.get("is_paw", "F"))
+    nbeta = len(u.rbeta)
+    q = _block(text, "PP_Q")[1] if us and nbeta else None
+    qqq = q.reshape(nbeta, nbeta) if q is not None else None
+    kk = max(u.beta_cut) if nbeta else 0
+    if us and truth(head.get("is_paw", "F")):
+        aug = re.search(r"<PP_AUGMENTATION(.*?)>", text, re.S)
+        a = _attrs(aug.group(1)) if aug else {}
+        kk = max(kk, int(a.get("cutoff_r_index", a.get("iraug", 0))))
+    for i, c in enumerate(u.rchi):
+        if u.wfc_occ[i] < 0.0:
+            continue
+        norm = simpson(c * c, u.rab)
+        if norm < 1e-8:
+            u.wfc_occ[i] = -1e-8
+            continue
+        if qqq is not None:
+            work = np.array([simpson(u.rbeta[b][:kk] * c[:kk], u.rab[:kk]) if u.beta_l[b] == u.wfc_l[i] else 0.0
+                             for b in range(nbeta)])
+            norm += float(work @ qqq @ work)
+        norm = np.sqrt(norm)
+        if abs(norm - 1.0) > 1e-6:
+            u.rchi[i] = c / norm
