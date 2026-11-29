@@ -1,0 +1,244 @@
+#include "direct_gaussian.hpp"
+#include <cmath>
+
+namespace ldft::molecular {
+namespace {
+struct PairAxis { double e[8]; int degree; };
+__device__ PairAxis hermite(int la, int lb, double pa, double pb, double p) {
+  PairAxis a{};
+  a.e[0] = 1;
+  for (int k=0; k<la+lb; ++k) {
+    double next[8]{};
+    double shift = k<la ? pa : pb;
+    for (int t=0; t<=k+1; ++t) {
+      if (t<=k) next[t] += shift*a.e[t];
+      if (t>0) next[t] += a.e[t-1]/(2*p);
+      if (t<k) next[t] += (t+1)*a.e[t+1];
+    }
+    for (int t=0; t<=k+1; ++t) a.e[t]=next[t];
+  }
+  a.degree=la+lb;
+  return a;
+}
+struct Axis { double e[14], delta; int degree; };
+// Gaussian derivatives are finite polynomials in the squared integration coordinate.
+struct Moments { double c[14]; int degree; };
+__device__ Moments polynomial(const Axis* a,double rho) {
+  Moments product{};product.c[0]=1;
+  for(int k=0;k<3;++k){
+    Moments axis{};
+    for(int n=0;n<=a[k].degree;++n){
+      double factor=1;
+      for(int j=0;j<=n/2;++j){
+        double x=1;
+        for(int t=0;t<n-2*j;++t)x*=a[k].delta;
+        axis.c[n-j]+=a[k].e[n]*factor*x;
+        factor*=double((n-2*j)*(n-2*j-1))/(2*(j+1));
+      }
+    }
+    axis.degree=a[k].degree;
+    Moments next{};next.degree=product.degree+axis.degree;
+    for(int i=0;i<=product.degree;++i)for(int j=0;j<=axis.degree;++j)
+      next.c[i+j]+=product.c[i]*axis.c[j];
+    product=next;
+  }
+  double scale=1;
+  for(int i=0;i<=product.degree;++i){product.c[i]*=scale;scale*=-2*rho;}
+  return product;
+}
+__device__ double integrate(const Moments& m,double T,double upper) {
+  double x=T*upper*upper,F[14];
+  int n=m.degree;
+  if(x>n+1 || (n==0 && x>1e-10)){
+    F[0]=.88622692545275801365*erf(sqrt(x))/sqrt(x);
+    double ex=exp(-x);
+    for(int i=1;i<=n;++i)F[i]=((2*i-1)*F[i-1]-ex)/(2*x);
+  } else {
+    // Positive series for the highest Boys order; downward recurrence is stable here.
+    double term=1./(2*n+1),sum=term;
+    for(int k=1;k<128;++k){
+      term*=2*x/(2*n+2*k+1);sum+=term;
+      if(term<2e-16*sum) break;
+    }
+    double ex=exp(-x); F[n]=ex*sum;
+    for(int i=n;i>0;--i) F[i-1]=(2*x*F[i]+ex)/(2*i-1);
+  }
+  double u2=upper*upper,acc=m.c[n]*F[n];
+  for(int i=n-1;i>=0;--i)acc=acc*u2+m.c[i]*F[i];
+  return upper*acc;
+}
+__device__ void integrals(const Gaussian* g, const Primitive* ps, Quartet ids, double omega,
+                          double& full, double& lr,int slot=-1,int axis=0,int shift=0) {
+  Gaussian selected[4]={g[ids.a],g[ids.b],g[ids.c],g[ids.d]};
+  int degree=0;
+  if(slot>=0) {
+    degree=selected[slot].power[axis];
+    if(shift<0 && !degree) return;
+    selected[slot].power[axis]+=shift;
+  }
+  const auto &a=selected[0], &b=selected[1], &c=selected[2], &d=selected[3];
+  for (int ia=a.first;ia<a.first+a.count;++ia)
+  for (int ib=b.first;ib<b.first+b.count;++ib)
+  for (int ic=c.first;ic<c.first+c.count;++ic)
+  for (int id=d.first;id<d.first+d.count;++id) {
+    const auto A=ps[ia], B=ps[ib], C=ps[ic], D=ps[id];
+    double p=A.exponent+B.exponent, q=C.exponent+D.exponent, rho=p*q/(p+q);
+    Axis axes[3]{};
+    double dist2=0, decay=0;
+    for (int k=0;k<3;++k) {
+      double ab=b.center[k]-a.center[k], cd=d.center[k]-c.center[k];
+      double pa=B.exponent/p*ab, qc=D.exponent/q*cd;
+      auto e=hermite(a.power[k],b.power[k],pa,pa-ab,p);
+      auto f=hermite(c.power[k],d.power[k],qc,qc-cd,q);
+      auto& ax=axes[k];
+      ax.degree=e.degree+f.degree;
+      ax.delta=(a.center[k]-c.center[k])+pa-qc;
+      for (int i=0;i<=e.degree;++i)
+        for (int j=0;j<=f.degree;++j) ax.e[i+j]+=e.e[i]*f.e[j]*(j%2 ? -1 : 1);
+      dist2+=ax.delta*ax.delta;
+      decay+=A.exponent*B.exponent/p*ab*ab+C.exponent*D.exponent/q*cd*cd;
+    }
+    double pref=34.986836655249725*exp(-decay)*A.coefficient*B.coefficient*C.coefficient*D.coefficient/(p*q*sqrt(p+q));
+    if(slot>=0) {
+      double exponents[4]={A.exponent,B.exponent,C.exponent,D.exponent};
+      pref*=shift>0 ? 2*exponents[slot] : -degree;
+    }
+    auto poly=polynomial(axes,rho);
+    full+=pref*integrate(poly,rho*dist2,1);
+    if (omega>0) lr+=pref*integrate(poly,rho*dist2,omega/hypot(omega,sqrt(rho)));
+  }
+}
+
+__device__ double overlap_axis(int la,int lb,double pa,double pb,double p) {
+  // Gaussian product moments for a shifted monomial. Kinetic integrals raise lb by two.
+  if (lb<0) return 0;
+  double poly[9]{1};
+  for (int k=0;k<la+lb;++k) {
+    double shift=k<la?pa:pb;
+    for (int i=k+1;i>0;--i) poly[i]=poly[i]*shift+poly[i-1];
+    poly[0]*=shift;
+  }
+  double moment=1, sum=poly[0];
+  for(int i=2;i<=la+lb;i+=2) {
+    moment*=(i-1)/(2*p);
+    sum+=poly[i]*moment;
+  }
+  return sum;
+}
+__global__ void one_body(const Gaussian* g,int n,const Primitive* ps,const Nucleus* atoms,
+                         int nat,double* s,double* t,double* v) {
+  int a=blockIdx.y*blockDim.y+threadIdx.y, b=blockIdx.x*blockDim.x+threadIdx.x;
+  if(a>=n || b>a) return;
+  double ov=0,kin=0,attr=0;
+  for(int i=g[a].first;i<g[a].first+g[a].count;++i)
+  for(int j=g[b].first;j<g[b].first+g[b].count;++j) {
+    double alpha=ps[i].exponent,beta=ps[j].exponent,p=alpha+beta,decay=0;
+    double center[3],z[3],lap[3];
+    Axis axes[3]{};
+    for(int k=0;k<3;++k) {
+      double ab=g[b].center[k]-g[a].center[k],pa=beta*ab/p,pb=pa-ab;
+      int la=g[a].power[k],lb=g[b].power[k];
+      center[k]=g[a].center[k]+pa;
+      decay+=alpha*beta*ab*ab/p;
+      auto e=hermite(la,lb,pa,pb,p);
+      axes[k].degree=e.degree;
+      for(int l=0;l<=e.degree;++l) axes[k].e[l]=e.e[l];
+      z[k]=e.e[0];
+      lap[k]=lb*(lb-1)*overlap_axis(la,lb-2,pa,pb,p)
+             -2*beta*(2*lb+1)*z[k]+4*beta*beta*overlap_axis(la,lb+2,pa,pb,p);
+    }
+    double fac=ps[i].coefficient*ps[j].coefficient*exp(-decay);
+    double vol=fac*pow(3.14159265358979323846/p,1.5);
+    ov+=vol*z[0]*z[1]*z[2];
+    kin-=.5*vol*(lap[0]*z[1]*z[2]+lap[1]*z[0]*z[2]+lap[2]*z[0]*z[1]);
+    for(int c=0;c<nat;++c) {
+      double rr=0;
+      for(int k=0;k<3;++k) {
+        axes[k].delta=center[k]-atoms[c].center[k];
+        rr+=axes[k].delta*axes[k].delta;
+      }
+      attr-=fac*2*3.14159265358979323846/p*atoms[c].charge*integrate(polynomial(axes,p),p*rr,1);
+    }
+  }
+  s[a*n+b]=s[b*n+a]=ov;
+  t[a*n+b]=t[b*n+a]=kin;
+  v[a*n+b]=v[b*n+a]=attr;
+}
+// Differentiate the closed-shell two-electron energy at fixed spin-summed density.
+__global__ void gradient(const Gaussian* g,const Primitive* ps,const Quartet* tasks,int n,
+                         const int* owner,const double* den,int nao,double omega,double sr,double lr,double* grad) {
+  int i=blockIdx.x*blockDim.x+threadIdx.x;
+  if(i>=n) return;
+  Quartet v=tasks[i];
+  int ids[4]={v.a,v.b,v.c,v.d};
+  int mult=(v.a==v.b?1:2)*(v.c==v.d?1:2)*(v.a==v.c && v.b==v.d?1:2);
+  double wj=.5*mult*den[v.a*nao+v.b]*den[v.c*nao+v.d];
+  double wk=-.125*mult*(den[v.a*nao+v.c]*den[v.b*nao+v.d]+den[v.a*nao+v.d]*den[v.b*nao+v.c]);
+  // Translational invariance supplies the fourth center derivative exactly.
+  for(int axis=0;axis<3;++axis) {
+    for(int slot=0;slot<3;++slot) {
+      if(owner[ids[slot]]==owner[v.d]) continue;
+      double full=0,erf_eri=0;
+      integrals(g,ps,v,omega,full,erf_eri,slot,axis,1);
+      integrals(g,ps,v,omega,full,erf_eri,slot,axis,-1);
+      double value=wj*full+wk*(sr*full+(lr-sr)*erf_eri);
+      atomicAdd(grad+3*owner[ids[slot]]+axis,value);
+      atomicAdd(grad+3*owner[v.d]+axis,-value);
+    }
+  }
+}
+__global__ void diagonal_bounds(const Gaussian* basis,const Primitive* ps,int nao,double* bounds) {
+  int a=blockIdx.y*blockDim.y+threadIdx.y,b=blockIdx.x*blockDim.x+threadIdx.x;
+  if(a>=nao || b>a) return;
+  double val=0,unused=0;
+  integrals(basis,ps,{a,b,a,b},0.,val,unused);
+  bounds[static_cast<long long>(a)*(a+1)/2+b]=sqrt(fabs(val));
+}
+__global__ void contract(const Gaussian* g,const Primitive* ps,const Quartet* tasks,int n,
+                         const double* den,int nao,double omega,double sr,double lr,double* j,double* k) {
+  int i=blockIdx.x*blockDim.x+threadIdx.x;
+  if (i>=n) return;
+  Quartet v=tasks[i];
+  double eri=0, erf_eri=0;
+  integrals(g,ps,v,omega,eri,erf_eri);
+  double exch=sr*eri+(lr-sr)*erf_eri;
+  int pair_swaps=v.a==v.c && v.b==v.d ? 1 : 2;
+  for(int swap=0;swap<pair_swaps;++swap) {
+    int a=swap?v.c:v.a, b=swap?v.d:v.b, c=swap?v.a:v.c, d=swap?v.b:v.d;
+    for(int ab=0;ab<(a==b?1:2);++ab)
+      for(int cd=0;cd<(c==d?1:2);++cd) {
+        int m=ab?b:a,n1=ab?a:b,p=cd?d:c,q=cd?c:d;
+        atomicAdd(j+m*nao+n1,eri*den[p*nao+q]);
+        atomicAdd(k+m*nao+p,exch*den[n1*nao+q]);
+      }
+  }
+}
+}
+cudaError_t schwarz_bounds(cudaStream_t stream,const Gaussian* basis,const Primitive* primitives,int nao,double* bounds) {
+  if(nao<=0) return cudaErrorInvalidValue;
+  diagonal_bounds<<<dim3((nao+15)/16,(nao+7)/8),dim3(16,8),0,stream>>>(basis,primitives,nao,bounds);
+  return cudaGetLastError();
+}
+cudaError_t one_electron(cudaStream_t stream,const Gaussian* g,int n,const Primitive* p,
+                         const Nucleus* a,int nat,double* s,double* t,double* v) {
+  if(n<=0 || nat<=0) return cudaErrorInvalidValue;
+  dim3 threads(8,8),blocks((n+7)/8,(n+7)/8);
+  one_body<<<blocks,threads,0,stream>>>(g,n,p,a,nat,s,t,v);
+  return cudaGetLastError();
+}
+cudaError_t direct_jk_gradient(cudaStream_t stream,const Gaussian* g,const Primitive* ps,const Quartet* q,
+                               int n,const int* owner,const double* density,int nao,double omega,
+                               double sr,double lr,double* grad) {
+  if(n<0 || nao<=0 || omega<0) return cudaErrorInvalidValue;
+  if(!n) return cudaSuccess;
+  gradient<<<1+(n-1)/64,64,0,stream>>>(g,ps,q,n,owner,density,nao,omega,sr,lr,grad);
+  return cudaGetLastError();
+}
+cudaError_t direct_jk(cudaStream_t stream,const Gaussian* g,const Primitive* ps,const Quartet* tasks,
+                      int n,const double* den,int nao,double omega,double sr,double lr,double* j,double* k) {
+  if(n<0 || nao<=0 || omega<0) return cudaErrorInvalidValue;
+  if(!n) return cudaSuccess;
+  contract<<<1+(n-1)/64,64,0,stream>>>(g,ps,tasks,n,den,nao,omega,sr,lr,j,k);
+  return cudaGetLastError();
+}
+}

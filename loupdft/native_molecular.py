@@ -1,0 +1,43 @@
+"""Native all-electron ωB97M-D3BJ/def2-TZVPPD for closed-shell isolated CHNO."""
+import ctypes as ct
+import numpy as np
+from ase.calculators.calculator import Calculator, all_changes
+from ase.units import Bohr, Hartree
+from ._lib import lib, LoupDFTError
+
+
+class MolecularDFT(Calculator):
+    """Native CUDA Gaussian calculator. Positions and results follow ASE units."""
+    implemented_properties = ["energy", "forces"]
+    default_parameters = dict(charge=0, radial_order=75, integral_tol=1e-14)
+
+    def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+        super().calculate(atoms, properties, system_changes)
+        atoms = self.atoms
+        if atoms.pbc.any() or not set(atoms.numbers) <= {1, 6, 7, 8} or any(atoms.get_initial_magnetic_moments()):
+            raise ValueError("MolecularDFT requires an isolated closed-shell CHNO cluster")
+        charge = self.parameters.charge
+        nr = self.parameters.radial_order
+        if int(charge) != charge or int(nr) != nr:
+            raise ValueError("charge and radial_order must be integers")
+        for key in self.parameters:
+            if key not in self.default_parameters:
+                raise ValueError(f"Unknown native molecular option: {key}")
+        z = np.ascontiguousarray(atoms.numbers, dtype=np.int32)
+        pos = np.ascontiguousarray(atoms.positions / Bohr, dtype=np.float64)
+        force = np.empty_like(pos) if "forces" in properties else None
+        energy = ct.c_double()
+        iterations = ct.c_int()
+        error = ct.create_string_buffer(2048)
+        func = lib().ldft_molecular_label
+        func.argtypes = [ct.c_int, ct.c_void_p, ct.c_void_p, ct.c_int, ct.c_int,
+                         ct.c_double, ct.POINTER(ct.c_double), ct.c_void_p, ct.POINTER(ct.c_int),
+                         ct.c_char_p, ct.c_size_t]
+        status = func(len(z), z.ctypes.data, pos.ctypes.data, int(charge), int(nr), float(self.parameters.integral_tol), ct.byref(energy),
+                      force.ctypes.data if force is not None else None, ct.byref(iterations), error, len(error))
+        if status:
+            raise LoupDFTError(error.value.decode())
+        self.iterations = iterations.value
+        self.results = {"energy": energy.value * Hartree}
+        if force is not None:
+            self.results["forces"] = force * (Hartree / Bohr)
