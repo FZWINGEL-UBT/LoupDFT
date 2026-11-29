@@ -265,6 +265,10 @@ void System::commit() {
       ultrasoft = ultrasoft || species[atom_species[a]].ultrasoft;
   LDFT_REQUIRE(!ultrasoft || params.eigensolver == "lobpcg", "ultrasoft data sets need the lobpcg eigensolver");
   LDFT_REQUIRE(!ultrasoft || !with_u, "DFT+U with ultrasoft data sets is not built");
+  for (int a = 0; a < natoms(); ++a)
+    if (atom_species[a] >= 0 && atom_species[a] < static_cast<int>(species.size()))
+      LDFT_REQUIRE(!species[atom_species[a]].paw,
+                   "PAW data sets are read, but their one-centre terms are not built yet: " << species[atom_species[a]].path);
   if (use_symmetry && !symmetry_all_translations) {
     std::array<int, 3> dims = params.fft;
     if (dims[0] == 0 && dims[1] == 0 && dims[2] == 0)

@@ -28,7 +28,8 @@ struct AtomicWfc {
 class Species {
  public:
   // Reads a UPF version 2 file: norm-conserving, or ultrasoft with its augmentation functions given on the
-  // mesh (PP_QIJ without pseudised inner parts, or PP_QIJL). PAW data sets are refused for now.
+  // mesh (PP_QIJ without pseudised inner parts, or PP_QIJL), or PAW (ultrasoft, plus the partial waves and
+  // the all-electron atom's core density and local potential).
   static Species from_upf(const std::string& path);
 
   std::string path, element, functional, pseudo_type;
@@ -48,6 +49,17 @@ class Species {
   bool ultrasoft = false;
   std::vector<AugmentationFunction> qfunc;
   std::vector<double> qqq;         // [nbeta][nbeta]: int Q_ij as the file states it (the engine integrates qfunc)
+  // PAW: r phi_i(r) and r phi~_i(r) of the all-electron and pseudo partial waves (PP_AEWFC.i, PP_PSWFC.i, one
+  // per projector), the all-electron core density (true density, PP_AE_NLCC) and local potential (Ha,
+  // PP_AE_VLOC), the partial waves' occupations in the atom (PP_OCCUPATIONS), the augmentation's shape and
+  // cutoff index (PP_AUGMENTATION shape, iraug: points 0 .. iraug - 1), its multipoles
+  // [lmax_aug + 1][nbeta][nbeta] (PP_MULTIPOLES) and the core energy (Ha; 0 when the file has none)
+  bool paw = false;
+  std::vector<std::vector<double>> ae_wfc, ps_wfc;
+  std::vector<double> ae_core, ae_vloc, paw_occ, multipoles;
+  std::string aug_shape;
+  int iraug = 0, lmax_aug = 0;
+  double core_energy = 0.0;
 
   int mesh() const { return static_cast<int>(r.size()); }
   int nbeta() const { return static_cast<int>(betas.size()); }

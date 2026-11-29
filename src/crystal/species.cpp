@@ -110,14 +110,19 @@ Species Species::from_upf(const std::string& path) {
   sp.element = attr(head.attrs, "element");
   sp.functional = attr(head.attrs, "functional");
   sp.pseudo_type = attr(head.attrs, "pseudo_type");
-  LDFT_REQUIRE(!truthy(attr(head.attrs, "is_paw")) && sp.pseudo_type != "PAW",
-               "PAW data sets are not supported yet: " << path);
-  sp.ultrasoft = truthy(attr(head.attrs, "is_ultrasoft")) || sp.pseudo_type == "US" || sp.pseudo_type == "USPP";
+  sp.paw = truthy(attr(head.attrs, "is_paw")) || sp.pseudo_type == "PAW";
+  sp.ultrasoft = sp.paw || truthy(attr(head.attrs, "is_ultrasoft")) || sp.pseudo_type == "US" ||
+                 sp.pseudo_type == "USPP";
   LDFT_REQUIRE(!truthy(attr(head.attrs, "has_so")), "fully relativistic pseudopotentials are not supported: " << path);
   sp.zval = std::atof(attr(head.attrs, "z_valence").c_str());
   sp.nlcc = truthy(attr(head.attrs, "core_correction"));
   sp.lmax = std::atoi(attr(head.attrs, "l_max").c_str());
-  const int mesh = std::atoi(attr(head.attrs, "mesh_size").c_str());
+  // the mesh's own size (PP_MESH) wins over the header's (JTH files state 2000 there and give 2342 points)
+  int mesh = std::atoi(attr(head.attrs, "mesh_size").c_str());
+  {
+    const Elem m = find_elem(text, "PP_MESH");
+    if (m.found && !attr(m.attrs, "mesh").empty()) mesh = std::atoi(attr(m.attrs, "mesh").c_str());
+  }
   const int nbeta = std::atoi(attr(head.attrs, "number_of_proj").c_str());
   const int nwfc = std::atoi(attr(head.attrs, "number_of_wfc").c_str());
   LDFT_REQUIRE(mesh > 0 && sp.zval > 0.0, "UPF: bad header in " << path);
@@ -181,6 +186,28 @@ Species Species::from_upf(const std::string& path) {
         }
       }
     LDFT_REQUIRE(sp.lmax <= 3, "UPF: projectors up to l = 3 are supported: " << path);
+    sp.aug_shape = attr(aug.attrs, "shape");
+    sp.iraug = std::atoi(attr(aug.attrs, "iraug").c_str());
+    if (sp.iraug <= 0) sp.iraug = std::atoi(attr(aug.attrs, "cutoff_r_index").c_str());
+    sp.lmax_aug = std::atoi(attr(aug.attrs, "lmax_aug").c_str());
+    if (sp.paw) {
+      LDFT_REQUIRE(sp.iraug > 0 && sp.iraug <= mesh, "UPF: PAW data set without the augmentation's cutoff: " << path);
+      sp.multipoles = field("PP_MULTIPOLES", (sp.lmax_aug + 1) * nbeta * nbeta);
+    }
+  }
+  if (sp.paw) {
+    const Elem pw = find_elem(text, "PP_PAW");
+    LDFT_REQUIRE(pw.found, "UPF: PAW data set without PP_PAW: " << path);
+    const std::string ce = attr(pw.attrs, "core_energy");
+    sp.core_energy = ce.empty() ? 0.0 : std::atof(ce.c_str()) * kRydbergToHartree;
+    sp.paw_occ = field("PP_OCCUPATIONS", nbeta);
+    sp.ae_core = field("PP_AE_NLCC", mesh);
+    sp.ae_vloc = field("PP_AE_VLOC", mesh);
+    for (double& v : sp.ae_vloc) v *= kRydbergToHartree;
+    for (int ib = 1; ib <= nbeta; ++ib) {
+      sp.ae_wfc.push_back(field("PP_AEWFC." + std::to_string(ib), mesh));
+      sp.ps_wfc.push_back(field("PP_PSWFC." + std::to_string(ib), mesh));
+    }
   }
   for (int iw = 1; iw <= nwfc; ++iw) {
     const std::string tag = "PP_CHI." + std::to_string(iw);
