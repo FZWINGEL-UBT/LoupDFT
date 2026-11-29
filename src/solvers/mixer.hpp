@@ -16,6 +16,19 @@
 // metal it is screened: the long-wavelength charge sloshing of slabs and elongated cells is damped
 // without a parameter. It replaces the Kerker filter when an LDOS is given.
 //
+// Dielectric model for gapped regions (the second half of Herbst and Levitt's stack, in the form of DFTK's
+// DielectricModel: Resta's model of a semiconductor, Phys. Rev. B 16, 2717 (1977), without its oscillating
+// part): chi0 V = w - L <w> / <L>, w = sqrt(L) K sqrt(L) V, with
+//   K(G) = -(eps - 1) kTF^2 G^2 / (4 pi (kTF^2 + (eps - 1) G^2))
+// (the second term keeps the cell's charge, which DFTK's form moves where L varies),
+// which makes 1 - chi0 v_c tend to eps at long wavelengths and to 1 at short ones (kTF: the Thomas-Fermi wave
+// vector of the valence electrons, 1.1 / Bohr in Si). L(r) in [0, 1] says where the dielectric is. With L = 1
+// the step is diagonal on the sphere,
+//   alpha (kTF^2 + (eps - 1) G^2) / (eps kTF^2 + (eps - 1) G^2),
+// the Kerker filter's limit eps -> infinity with q0 = kTF; with a local L (vacuum next to the material: slabs,
+// molecules on surfaces) it is solved by the same GMRES as the LDOS term, both terms together for a metal on
+// an insulator.
+//
 // Auxiliary quantities (the Hubbard occupations of DFT+U) can ride along: a host vector that enters the
 // inner products with the weight 1 / Omega^2 per element (an occupation counts like the density n / Omega),
 // is combined with the same Anderson coefficients and takes the step alpha.
@@ -54,13 +67,34 @@ struct MixerOptions {
   double ldos_gmin = 0.6;  // Bohr^-1
   int ldos_model = 1;      // 1: the local density of states; 2: its cell average everywhere (a Kerker filter
                            // with q0^2 = 4 pi D, for comparison)
+  // The dielectric model: relative permittivity (0 or 1: off; < 0: automatic) and Thomas-Fermi wave vector
+  // (Bohr^-1). It replaces the Kerker filter (an automatic kerker_q0 becomes 0; both explicitly set is an
+  // error). Automatic: on for fixed occupations in a cell with reciprocal vectors shorter than kerker_gmin and
+  // vacuum (vacuum_fraction; bulk cells keep the Kerker rule), with eps from each step's band gap,
+  //   eps = 1 + (diel_gap_ref / gap)^0.92, at most diel_eps_max,
+  // a fit to the PBE gaps and measured eps_inf of Si, LiF, GaN, MgO, NaCl, SiC, SiO2 and Ar (within a factor 2
+  // but for diamond and ZnO). Measured (PLAN.md): H-terminated Si(111) slabs of 8 to 16 bilayers take 14 to 18
+  // steps against 20 to 29 with a Kerker filter and 33 to over 80 with the plain step; an ionic slab (LiF(001))
+  // with eps 2 as many as with the plain step, with eps 12 a third more.
+  double diel_eps = -1.0;
+  double diel_ktf = 0.8;
+  double diel_gap_ref = 0.29;  // Ha (7.9 eV)
+  double diel_eps_max = 20.0;
+  // Its localisation L = rho / (rho + diel_rho0) from the input density of each step: 1 always, 0 never
+  // (L = 1, the diagonal step), -1 where the starting density has vacuum (vacuum_fraction, as for Kerker).
+  int diel_local = -1;
+  double diel_rho0 = 1e-3;  // electrons / Bohr^3
   double aux_weight = 1.0; // weight of auxiliary quantities in the inner products, in units of 1 / Omega^2
   long aux_measured = -1;  // how many of them (the first ones) enter the inner products; -1: all
 };
 
-// The automatic choices of opt (kerker_q0 < 0, alpha < 0) for a cell whose shortest reciprocal vector is gmin,
-// with fixed occupations or not, and the fraction of its grid points in vacuum.
+// The automatic choices of opt (kerker_q0 < 0, alpha < 0, diel_eps < 0, diel_local < 0) for a cell whose
+// shortest reciprocal vector is gmin, with fixed occupations or not, and the fraction of its grid points in
+// vacuum. An automatic dielectric model comes back with diel_eps = diel_eps_max until the gap is known
+// (diel_eps_from_gap, Mixer::set_diel_eps).
 MixerOptions resolve_mixer(const MixerOptions& opt, double gmin, bool fixed_occupations, double vacuum);
+// The automatic model's permittivity for a band gap (Ha; <= 0: diel_eps_max).
+double diel_eps_from_gap(const MixerOptions& opt, double gap);
 
 class Mixer {
  public:
@@ -78,10 +112,23 @@ class Mixer {
     grid_ = grid;
     ldos_r_ = ldos_r;
   }
-  // y = (1 - chi0 v_c)^-1 b on the density sphere by GMRES; returns the iterations used (public: device
-  // lambdas, and the tests call it).
-  int ldos_solve(const c64* b, c64* y, double tol = 1e-3, int max_iter = 30);
-  int last_ldos_iterations() const { return last_ldos_it_; }
+  // The dielectric model's localisation L(r) on the grid (device, nfft values in [0, 1]) for the next mix()
+  // calls; null: L = 1 (the diagonal step, unless an LDOS is set). The pointers are kept. Needs diel_eps > 1.
+  void set_dielectric(RhoGrid* grid, const double* l_r) {
+    grid_ = grid;
+    diel_l_ = l_r;
+  }
+  bool dielectric() const { return opt_.diel_eps > 1.0; }
+  // A new permittivity for the next steps (the automatic model's, from the gap); the model must be on.
+  void set_diel_eps(double eps) {
+    LDFT_REQUIRE(dielectric() && eps > 1.0, "mixer: set_diel_eps needs the dielectric model and eps > 1");
+    opt_.diel_eps = eps;
+  }
+  double diel_eps() const { return opt_.diel_eps; }
+  // y = (1 - chi0 v_c)^-1 b on the density sphere by GMRES, chi0 the LDOS term and the dielectric one (each
+  // where set); returns the iterations used (public: device lambdas, and the tests call it).
+  int screening_solve(const c64* b, c64* y, double tol = 1e-3, int max_iter = 30);
+  int last_solve_iterations() const { return last_solve_it_; }
   // Empties the history; forget_last also drops the previous input, so the next step is a plain one.
   void reset(bool forget_last = false) {
     count_ = 0;
@@ -95,8 +142,9 @@ class Mixer {
   // out[c] = dot(a[c], b[c]) for c < k, in one reduction per 16 products (the same sums as dot).
   void dots(const c64* const* a, const c64* const* b, int k, double* out) const;
   // x_next = x_in - sum_j gamma_j dx_j, res -= sum_j gamma_j dR_j, and (step) x_next += P res, in one pass per
-  // 16 history slots.
-  void combine(const c64* x_in, c64* x_next, const double* gamma, int m, bool step, double q0sq) const;
+  // 16 history slots; the charge's P = alpha (fa + G^2) / (fb + G^2) for fb > 0 (Kerker: fa = 0, fb = q0^2;
+  // the uniform dielectric model), alpha for fb = 0.
+  void combine(const c64* x_in, c64* x_next, const double* gamma, int m, bool step, double fa, double fb) const;
 
  private:
   Device& dev_;
@@ -120,7 +168,8 @@ class Mixer {
   std::vector<double> last_ax_, last_ar_;
   RhoGrid* grid_ = nullptr;
   const double* ldos_r_ = nullptr;
-  int last_ldos_it_ = 0;
+  const double* diel_l_ = nullptr;
+  int last_solve_it_ = 0;
 };
 
 }  // namespace ldft

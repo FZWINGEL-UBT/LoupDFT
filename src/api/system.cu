@@ -55,6 +55,11 @@ void System::set_d(const std::string& key, double v) {
   else if (key == "mix_kerker_q0") params.scf.mixer.kerker_q0 = v;
   else if (key == "mix_metric_q1") params.scf.mixer.metric_q1 = v;
   else if (key == "mix_aux_weight") params.scf.mixer.aux_weight = v;
+  else if (key == "mix_diel_eps") params.scf.mixer.diel_eps = v;
+  else if (key == "mix_diel_ktf") params.scf.mixer.diel_ktf = v;
+  else if (key == "mix_diel_rho0") params.scf.mixer.diel_rho0 = v;
+  else if (key == "mix_diel_gap_ref") params.scf.mixer.diel_gap_ref = v;
+  else if (key == "mix_diel_eps_max") params.scf.mixer.diel_eps_max = v;
   else if (key == "eig_tol_floor") params.scf.eig_tol_floor = v;
   else if (key == "eig_tol_factor") params.scf.eig_tol_factor = v;
   else if (key == "eig_noise_ratio") params.scf.eig_noise_ratio = v;
@@ -88,6 +93,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "mix_history") params.scf.mixer.history = v;
   else if (key == "mix_ldos") params.scf.mixer.ldos = v;
   else if (key == "mix_ldos_model") params.scf.mixer.ldos_model = v;
+  else if (key == "mix_diel_local") params.scf.mixer.diel_local = v;
   else if (key == "eig_iter") params.scf.eig_iter = v;
   else if (key == "shrink") {
     LDFT_REQUIRE(v >= 0 && v <= 2, "shrink must be 0 (never), 1 (the tail solver) or 2 (the single-precision phase as well)");
@@ -873,6 +879,7 @@ i64 System::get_i(const std::string& key) const {
   if (key == "scf_iterations") return last_scf.iterations;
   if (key == "h_applications") return last_scf.h_applications;
   if (key == "fp32_iterations") return last_scf.fp32_iterations;
+  if (key == "mix_diel_local_used") return last_scf.mix_diel_local;
   if (key == "repeated_steps") return last_scf.repeated_steps;
   if (key == "start_guess") return last_scf.start_guess;
   if (key == "sym_orbits") return symmetrizer->norbits();
@@ -933,6 +940,7 @@ double System::get_d(const std::string& key) const {
   if (key == "rho_err_first") return last_scf.rho_err_first;
   if (key == "mix_kerker_q0_used") return last_scf.mix_kerker_q0;
   if (key == "mix_alpha_used") return last_scf.mix_alpha;
+  if (key == "mix_diel_eps_used") return last_scf.mix_diel_eps;
   if (key == "e_band") return last_scf.e_band;
   if (key == "e_one") return last_scf.e_one;
   if (key == "e_hartree") return last_scf.e_hartree;

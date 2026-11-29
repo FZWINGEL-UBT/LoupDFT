@@ -99,10 +99,12 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
 - **Orthogonalisation ladder.** The blueprint's randomised MRCQR is not built. The search blocks of the
   LOBPCG solvers go through Cholesky QR twice and, when the Gram matrix does not factorise with a safe
   diagonal, through its eigen-decomposition in double precision with removal of dependent directions.
-- **Mixing.** Of the blueprint's LDOS + dielectric stack the LDOS part is built (GMRES solve of
-  (1 - chi0 v_c) y = R with a Kerker-type inner preconditioner), switched on automatically for cells with
-  reciprocal vectors below 0.6 / Bohr; the dielectric model for gapped regions and the automatic damping
-  are not. The kinetic energy density is not mixed.
+- **Mixing.** The blueprint's LDOS + dielectric stack is built (GMRES solve of (1 - chi0 v_c) y = R with
+  the homogeneous medium as inner preconditioner): the LDOS term switched on automatically for metals in
+  cells with reciprocal vectors below 0.6 / Bohr, the dielectric term (Resta's model, localised by the
+  density) for insulators with vacuum, its permittivity from the band gap by a fitted formula rather than
+  a parameter (section 9). Bulk insulators keep a Kerker filter, which took as few steps. The automatic
+  damping is not built. The kinetic energy density is not mixed.
 - **Lower bound on v_tau (meta-GGA).** r2SCAN's v_tau = d e_xc / d tau falls like -0.2 rho^(-1/3) at points
   of low density where the density gradient vanishes and one orbital dominates (midway between the periodic
   images of a molecule): -34 for H2 in a 16 Bohr box. There -(1/2) div ((1 + v_tau) grad) is negative and the
@@ -261,7 +263,9 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   measured (section 10). 509 tests. The PAW one-centre buffers kept between calls (Si64 PAW -5.5%), and
   the mixer's history emptied when an insulator leaves single precision on the eigenvectors' noise (Si64
   PAW mean -10% over 10 seeds, norm-conserving cells unchanged). The host's share of the one-centre
-  points in half-range tasks (a double-precision call 74 -> 61 ms on Si64).
+  points in half-range tasks (a double-precision call 74 -> 61 ms on Si64). The dielectric term of the
+  mixing preconditioner, chosen for insulators with vacuum, its permittivity from the band gap (section
+  9: H-Si(111) slabs of 8 to 16 bilayers 13 to 15 steps instead of 26 to 43 or no convergence).
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -1122,6 +1126,45 @@ bound by the 1/64-rate double arithmetic: about 0.14 ms per grid for Si216, as m
 the fusion saves (cuFFT's transform along x does the same arithmetic). The gain is in the single-precision
 steps and on cards with fast double precision (A100: not measured yet).
 
+### The dielectric model of the mixing (29 Nov 2026, night)
+
+The blueprint's second preconditioning term, for gapped regions: Resta's model of a semiconductor in DFTK's
+form, chi0 V = w - L <w> / <L> with w = sqrt(L) K sqrt(L) V and K(G) = -(eps - 1) kTF^2 G^2 / (4 pi (kTF^2 +
+(eps - 1) G^2)), so that 1 - chi0 v_c tends to eps at long wavelengths and to 1 at short ones. The second
+term is mine: DFTK's sqrt(L) K sqrt(L) moves charge wherever L varies (the gate found the step's G = 0
+coefficient changed by 3% of the residual's norm), and the step must keep the cell's charge. L = rho / (rho +
+1e-3) from each step's input density says where the material is; the term joins the LDOS one in the same
+GMRES solve, whose right preconditioner is the homogeneous medium of mean D and mean L. With L = 1 the step
+is diagonal, alpha (kTF^2 + (eps - 1) G^2) / (eps kTF^2 + (eps - 1) G^2): the Kerker filter is its limit eps
+-> infinity. Gates: the solve against a NumPy application of the operator (1e-9, with and without an LDOS),
+the uniform model against the diagonal formula (both the GMRES path and the mixer's step).
+
+Automatic (`mix_diel_eps < 0`, the default): fixed occupations, a reciprocal vector shorter than 0.45 / Bohr,
+vacuum (2% of the starting density's points below 1e-4), and material that spans the cell along some axis
+(every lattice plane of the grid along it holds at least a quarter of the mean plane's electrons: slabs and
+wires, not molecules, whose GMRES cost 20% of water's 0.14 s for no step). Bulk cells keep the Kerker
+filter: the uniform model with eps 12 took Si216 11-12 steps against 11, Si64 10 against 11.5, LiF64 12
+against 11. eps comes from each step's band gap, eps = 1 + (7.9 eV / gap)^0.92 (at most 20), a fit to PBE
+gaps and measured eps_inf of Si, LiF, GaN, MgO, NaCl, SiC, SiO2 and Ar, within a factor two but for diamond
+and ZnO; kTF = 0.8 / Bohr (DFTK's default), alpha 0.9. Why eps matters: LiF(001) slabs took 14 and 15 steps
+with eps 2 or the plain step, 19 and 21 with eps 12; the Si slabs 15 to 18 with eps 4 or 6 against 13 to 15
+with 12. kTF 0.6, 0.8 or 1.1 and L's density scale 1e-4 to 1e-2 moved the 8-bilayer slab by a step or two.
+
+Leto, RTX 4000 Ada, `0d12a26` against the same tree with `mix_diel_eps=0` (the defaults before), H-terminated
+Si(111) 1x1 slabs and LiF(001) 1x1 slabs with 20 Bohr of vacuum (6x6x1, 15 and 30 Ha), steps per seed and
+median seconds:
+
+| System | before | dielectric model (eps chosen) |
+| --- | --- | --- |
+| H-Si(111), 4 bilayers (gap 0.95 eV) | 18, 17: 0.91 s | 16, 13: 0.68 s (8.0) |
+| H-Si(111), 8 bilayers (0.77 eV) | 43, 33: 6.03 s | 13, 13: 1.58 s (9.5) |
+| H-Si(111), 12 bilayers (0.73 eV) | 26, 33: 7.99 s | 14, 14: 3.63 s (10.0) |
+| H-Si(111), 16 bilayers (0.71 eV) | not converged in 80 (a wrong state, gap -0.1 eV) | 15, 14: 6.45 s (10.2) |
+| LiF(001), 6 / 12 layers (6.4 eV) | 14, 14 / 15, 15 | 14, 14 / 14, 15 (2.2) |
+
+A Kerker filter (q0 0.65) took the Si slabs 18 to 29 steps and the LiF slabs 21 to 35. Water, H2, Si8, Si64,
+LiF64, GaN and Ar take the same steps as before, bit for bit (the rule does not choose the model there).
+
 ## 10. Next stage (written 28 Nov 2026, evening)
 
 ### Ultrasoft, then PAW
@@ -1513,10 +1556,8 @@ that exist:
   converged bands in the tails (a draft was reverted); the A100's TF32 or 3xTF32 products for the
   single-precision phase; the Si216 review's y-z planes of a 108 grid in shared memory (its mode 3, 1 s of
   53 s on an A4000).
-- (29 Nov 2026) A screening model for insulators with vacuum (slabs, molecules on surfaces): the automatic
-  Kerker filter is off wherever there is vacuum; a local dielectric term next to the LDOS one
-  (chi0 V = div(L(r) (eps - 1) / (4 pi) grad V), L from the density, solved by the same GMRES) would extend
-  it there.
+- (Done 29 Nov 2026, night: the dielectric model for insulators with vacuum, section 9; H-Si(111) slabs of
+  8 to 16 bilayers 13 to 15 steps instead of 26 to 43 or none.)
 - For ten times more on disordered cells the ninth review's budget is the measure: 0.17 s (Si64) and
   0.07 s (LiF64) would be left for the whole electronic solution, and a restart at identical positions
   already takes 0.44 and 0.83 s. Its proposals: a localised representation of the occupied space for

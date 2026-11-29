@@ -200,12 +200,52 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     c64* y = ar.alloc<c64>(ng);
     d.upload(dloc, in, n * 8);
     d.upload(b, static_cast<const char*>(in) + n * 8, ng * 16);
-    Mixer mixer(d, *basis, 1, params.scf.mixer);
+    MixerOptions mo = params.scf.mixer;
+    mo.diel_eps = 0.0;
+    mo.kerker_q0 = 0.0;
+    Mixer mixer(d, *basis, 1, mo);
     mixer.set_ldos(grid.get(), dloc);
-    const int its = mixer.ldos_solve(b, y, 1e-10, 60);
+    const int its = mixer.screening_solve(b, y, 1e-10, 60);
     d.download(out, y, ng * 16);
     const double tail[2] = {static_cast<double>(its), 0.0};
     std::memcpy(static_cast<char*>(out) + ng * 16, tail, 16);
+  } else if (op == "screening_solve") {
+    // in: D(r) [nfft], L(r) [nfft] doubles (a negative first L value: L = 1 everywhere; all D zero: no LDOS
+    // term), then b(G) [ng] complex; out: y = (1 - chi0 v_c)^-1 b with the LDOS and the dielectric terms
+    // (mix_diel_eps, mix_diel_ktf), then the GMRES iterations; then the diagonal step's y for L = 1 without
+    // an LDOS (the mixer's alpha = 1 step of a zero history), [ng] complex
+    need(2 * n * 8 + ng * 16, 2 * ng * 16 + 16);
+    double* dloc = ar.alloc<double>(n);
+    double* lloc = ar.alloc<double>(n);
+    c64* b = ar.alloc<c64>(ng);
+    c64* y = ar.alloc<c64>(ng);
+    d.upload(dloc, in, n * 8);
+    d.upload(lloc, static_cast<const char*>(in) + n * 8, n * 8);
+    d.upload(b, static_cast<const char*>(in) + 2 * n * 8, ng * 16);
+    const auto* hin = static_cast<const double*>(in);
+    bool any_d = false;
+    for (i64 r = 0; r < n && !any_d; ++r) any_d = hin[r] != 0.0;
+    const bool uniform = hin[n] < 0.0;
+    MixerOptions mo = params.scf.mixer;
+    mo.kerker_q0 = 0.0;
+    mo.alpha = 1.0;
+    LDFT_REQUIRE(mo.diel_eps > 1.0, "screening_solve: set mix_diel_eps > 1");
+    {
+      Mixer mixer(d, *basis, 1, mo);
+      if (any_d) mixer.set_ldos(grid.get(), dloc);
+      mixer.set_dielectric(grid.get(), uniform ? nullptr : lloc);
+      const int its = mixer.screening_solve(b, y, 1e-10, 60);
+      d.download(out, y, ng * 16);
+      const double tail[2] = {static_cast<double>(its), 0.0};
+      std::memcpy(static_cast<char*>(out) + ng * 16, tail, 16);
+    }
+    {
+      // the diagonal step: x_in = 0, x_out = b, first mix: x_next = alpha P b
+      Mixer mixer(d, *basis, 1, mo);
+      c64* x0 = ar.alloc_zero<c64>(ng);
+      mixer.mix(x0, b, y);
+      d.download(static_cast<char*>(out) + ng * 16 + 16, y, ng * 16);
+    }
   } else if (op == "hubbard_ns") {
     // in: weight[nks][nb] doubles, then x[nks][nb][npw_pad] complex; out: occupations [nspin][natoms][nm][nm]
     LDFT_REQUIRE(hubbard != nullptr, "no Hubbard shells in this system");

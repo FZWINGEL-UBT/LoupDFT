@@ -63,7 +63,9 @@ int ldft_system_commit(ldft_system* s);
  * occupations [nks][nbands], rho and veff [nspin][nfft].
  * Parameters: smearing (none, gaussian, fermi-dirac, methfessel-paxton, marzari-vanderbilt),
  * smearing_width (Ha), scf_max_iter, scf_etol (Ha/atom), scf_rtol, mix_alpha, mix_alpha_mag, mix_kerker_q0,
- * mix_history, eig_iter, seed, verbose, start_mag:<species>. */
+ * mix_history, mix_ldos, mix_diel_eps (0: off, < 0: automatic), mix_diel_ktf (Bohr^-1), mix_diel_local,
+ * eig_iter, seed, verbose, start_mag:<species>. After the SCF: reals mix_kerker_q0_used, mix_alpha_used,
+ * mix_diel_eps_used, integer mix_diel_local_used (the automatic choices resolved). */
 int ldft_system_scf(ldft_system* s);
 
 /* Optional, before commit: the cell whose plane-wave sets and FFT grid are used, while wave vectors follow

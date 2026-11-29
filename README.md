@@ -28,7 +28,9 @@ This is research code under construction. Read "What is not built" before relyin
   calculator).
 - Eigensolvers: three-block LOBPCG (default), two-block Davidson, Chebyshev-filtered subspace iteration,
   all batched over k-points and spins.
-- Anderson mixing with LDOS preconditioning for metals in long cells (slabs), or a Kerker filter.
+- Anderson mixing with LDOS preconditioning for metals in long cells (slabs), a dielectric model for
+  insulators next to vacuum (its permittivity estimated from the band gap: H-terminated Si(111) slabs of 8
+  to 16 bilayers in 13 to 15 SCF steps instead of 26 to 43 or none), or a Kerker filter in bulk insulators.
 - A precision schedule: single-precision wavefunctions first, then double-precision Ritz vectors with
   single-precision search directions; convergence is declared in double precision only. Search directions
   from the diagonal of the current Hamiltonian, and in the tail only along the bands that have not
@@ -175,8 +177,6 @@ A file includes only its own layer and lower ones (`tools/check_layers.py`). The
   and Hubbard background shells.
 - The randomised orthogonalisation ladder, CUDA Graphs, a device Ewald sum (the host sum is computed once
   per geometry); pruned transforms for the meta-GGA stress, which still uses library transforms.
-- The dielectric part of the mixing preconditioner for gapped regions (Anderson mixing with LDOS
-  preconditioning for metals in long cells, or a Kerker filter, is in).
 - Hybrid functionals, spin-orbit coupling, non-collinear magnetism, molecular dynamics drivers.
 - A qualified treatment of core-corrected pseudopotentials with r2SCAN (the core charge enters the density
   and its gradient, the kinetic energy density is the valence one; Quantum ESPRESSO does it differently),

@@ -197,6 +197,8 @@ class System:
         res["start_guess"] = self.get_i("start_guess")
         res["mix_kerker_q0"] = self.get_d("mix_kerker_q0_used")  # the mixing parameters used (automatic resolved)
         res["mix_alpha"] = self.get_d("mix_alpha_used")
+        res["mix_diel_local"] = self.get_i("mix_diel_local_used")  # dielectric model: -1 off, 0 uniform, 1 local
+        res["mix_diel_eps"] = self.get_d("mix_diel_eps_used")  # its permittivity in the last step (0: off)
         res["eigenvalues"] = self.array("eigenvalues", np.float64, (nks, nb))
         res["occupations"] = self.array("occupations", np.float64, (nks, nb))
         res["gap"] = band_gap(res["eigenvalues"], res["occupations"])

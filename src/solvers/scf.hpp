@@ -131,6 +131,8 @@ struct ScfResult {
   int start_guess = 0;         // the starting guess that was built (it may be a simpler one than asked for)
   double top_occupation = 0.0; // largest |filling| (0 .. 1) of the highest band over the k-points and spins
   double mix_kerker_q0 = 0.0, mix_alpha = 0.0;  // the mixing parameters used (automatic ones resolved)
+  int mix_diel_local = -1;  // the dielectric model: -1 off, 0 uniform, 1 localised by the density
+  double mix_diel_eps = 0.0;  // its permittivity in the last step (0: off)
   std::vector<double> eigenvalues, occupations;  // [nks][nband]
   std::vector<double> energy_history;
 };

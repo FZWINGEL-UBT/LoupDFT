@@ -269,7 +269,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     const std::vector<double>& q2 = grid_.basis().rho_sphere().q2;
     const double gmin = q2.size() > 1 ? std::sqrt(q2[1]) : 1e300;
     double vacuum = 0.0;
-    if (mix_opt.kerker_q0 < 0) {
+    if (mix_opt.kerker_q0 < 0 || mix_opt.diel_eps < 0 || (mix_opt.diel_eps > 1.0 && mix_opt.diel_local < 0)) {
       const double* r = rho_in_;
       const double thr = mix_opt.vacuum_rho;
       const bool two = nspin == 2;
@@ -278,14 +278,49 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       });
       vacuum = s[0] / static_cast<double>(n);
     }
+    if (mix_opt.diel_eps < 0 && vacuum >= mix_opt.vacuum_fraction && opt.smearing == Smearing::None &&
+        gmin < mix_opt.kerker_gmin) {
+      // the automatic dielectric model wants material that spans the cell along some axis (a slab, a wire):
+      // an isolated molecule has no long waves inside it to screen, and the solve costs it some 20% (water).
+      // Along such an axis every lattice plane of the grid holds a fair share of the electrons (at least a
+      // quarter of the mean plane's); the planes far from a molecule hold next to none.
+      std::vector<double> h(static_cast<std::size_t>(nspin) * n);
+      dev_.download(h.data(), rho_in_, h.size() * sizeof(double));
+      const std::array<int, 3> d = grid_.basis().fft_dims();
+      std::vector<double> psum[3] = {std::vector<double>(d[0], 0.0), std::vector<double>(d[1], 0.0),
+                                     std::vector<double>(d[2], 0.0)};
+      double total = 0.0;
+      for (int i1 = 0; i1 < d[0]; ++i1)
+        for (int i2 = 0; i2 < d[1]; ++i2)
+          for (int i3 = 0; i3 < d[2]; ++i3) {
+            const i64 i = (static_cast<i64>(i1) * d[1] + i2) * d[2] + i3;
+            const double v = nspin == 2 ? h[i] + h[n + i] : h[i];
+            psum[0][i1] += v;
+            psum[1][i2] += v;
+            psum[2][i3] += v;
+            total += v;
+          }
+      bool spans = false;
+      for (int a = 0; a < 3; ++a)
+        spans = spans || *std::min_element(psum[a].begin(), psum[a].end()) >= 0.25 * total / d[a];
+      if (!spans) mix_opt.diel_eps = 0.0;
+    }
     mix_opt = resolve_mixer(mix_opt, gmin, opt.smearing == Smearing::None, vacuum);
   }
+  // the automatic dielectric model takes its permittivity from each step's band gap
+  const bool diel_auto = opt.mixer.diel_eps < 0 && mix_opt.diel_eps > 1.0;
+  double step_gap = 0.0;
   // the becsum is mixed, not measured (QE's rho_ddot); with DFT+U the Hubbard occupations are, and come first
   if (paw_ && hubbard_) mix_opt.aux_measured = static_cast<long>(hubbard_->size());
   else if (paw_) mix_opt.aux_weight = 0.0;
   res.mix_kerker_q0 = mix_opt.kerker_q0;
   res.mix_alpha = mix_opt.alpha;
+  res.mix_diel_local = mix_opt.diel_eps > 1.0 ? mix_opt.diel_local : -1;
+  res.mix_diel_eps = mix_opt.diel_eps > 1.0 ? mix_opt.diel_eps : 0.0;
   Mixer mixer(dev_, grid_.basis(), nspin, mix_opt);
+  // the dielectric model's localisation, from each step's input density
+  double* diel_l = mix_opt.diel_eps > 1.0 && mix_opt.diel_local == 1 ? ar.alloc<double>(n) : nullptr;
+  if (diel_l) mixer.set_dielectric(&grid_, diel_l);
   c64* x_in = ar.alloc<c64>(static_cast<i64>(nspin) * ng);
   c64* x_out = ar.alloc<c64>(static_cast<i64>(nspin) * ng);
   double* tmp = ar.alloc<double>(2 * n);
@@ -429,6 +464,17 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
         if (occ.occ[ks * nb + b] > 1e-9 * g) top = std::max(top, b + 1);
       }
     nconv = top;
+    if (diel_auto) {
+      // fixed occupations: the lowest empty band's eigenvalue less the highest filled one's
+      double vbm = -1e300, cbm = 1e300;
+      for (int ks = 0; ks < nks; ++ks)
+        for (int b = 0; b < nb; ++b) {
+          const double e = eps[static_cast<std::size_t>(ks) * nb + b];
+          if (occ.occ[ks * nb + b] > 0.5 * g) vbm = std::max(vbm, e);
+          else cbm = std::min(cbm, e);
+        }
+      step_gap = cbm < 1e299 && vbm > -1e299 ? cbm - vbm : 0.0;
+    }
     last_eig_weight_ = eig_weight;
     last_fractional_ = fractional;
     last_nconv_ = top;
@@ -605,6 +651,19 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     if (!symmetrize) to_components(rho_out, x_out);
     {
       ScopedTimer mix_timer(dev_, "mixing");
+      if (diel_auto) {
+        mixer.set_diel_eps(diel_eps_from_gap(mix_opt, step_gap));
+        res.mix_diel_eps = mixer.diel_eps();
+      }
+      if (diel_l) {
+        const double* r = rho_in;
+        const double r0 = mix_opt.diel_rho0;
+        const bool two = nspin == 2;
+        parallel_for(dev_, n, [=] __device__(i64 i) {
+          const double t = fmax(two ? r[i] + r[n + i] : r[i], 0.0);
+          diel_l[i] = t / (t + r0);
+        });
+      }
       if (hubbard_ && paw_) {
         // one auxiliary vector: the occupations, then the becsum
         std::vector<double> a_in(ns_in), a_out(ns_out);
@@ -625,7 +684,9 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       double dos = 0.0;
       for (double v : wdos) dos += v;
       std::printf("         LDOS preconditioner: %d GMRES iterations, density of states at the Fermi level %.3f / Ha\n",
-                  mixer.last_ldos_iterations(), dos);
+                  mixer.last_solve_iterations(), dos);
+    } else if (opt.verbose && diel_l) {
+      std::printf("         dielectric preconditioner: %d GMRES iterations\n", mixer.last_solve_iterations());
     }
     from_components(x_in, rho_in);
     if (mgga) {

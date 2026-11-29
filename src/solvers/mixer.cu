@@ -9,18 +9,33 @@ namespace ldft {
 
 MixerOptions resolve_mixer(const MixerOptions& opt, double gmin, bool fixed_occupations, double vacuum) {
   MixerOptions o = opt;
+  if (o.diel_eps < 0)
+    o.diel_eps = o.kerker_q0 <= 0 && fixed_occupations && gmin < o.kerker_gmin && vacuum >= o.vacuum_fraction
+                     ? o.diel_eps_max
+                     : 0.0;
+  const bool diel = o.diel_eps > 1.0;
+  if (diel && o.diel_local < 0) o.diel_local = vacuum >= o.vacuum_fraction ? 1 : 0;
   if (o.kerker_q0 < 0)
-    o.kerker_q0 = fixed_occupations && gmin < o.kerker_gmin && vacuum < o.vacuum_fraction ? o.kerker_auto_q0 : 0.0;
-  if (o.alpha < 0) o.alpha = o.kerker_q0 > 0 ? 0.9 : 0.6;
+    o.kerker_q0 = !diel && fixed_occupations && gmin < o.kerker_gmin && vacuum < o.vacuum_fraction ? o.kerker_auto_q0
+                                                                                                     : 0.0;
+  if (o.alpha < 0) o.alpha = o.kerker_q0 > 0 || diel ? 0.9 : 0.6;
   return o;
+}
+
+double diel_eps_from_gap(const MixerOptions& opt, double gap) {
+  if (!(gap > 0.0)) return opt.diel_eps_max;
+  return std::min(opt.diel_eps_max, 1.0 + std::pow(opt.diel_gap_ref / gap, 0.92));
 }
 
 Mixer::Mixer(Device& dev, const PwBasis& basis, int ncomp, const MixerOptions& opt)
     : dev_(dev), basis_(basis), ncomp_(ncomp), ng_(basis.ng()), opt_(opt), len_(static_cast<i64>(ncomp) * basis.ng()) {
   LDFT_REQUIRE(opt.history >= 1, "mixer history must be at least 1");
+  LDFT_REQUIRE(!(opt.diel_eps > 1.0 && opt.kerker_q0 > 0.0),
+               "mixer: a Kerker filter and the dielectric model together (set one of mix_kerker_q0, mix_diel_eps)");
+  LDFT_REQUIRE(!(opt.diel_eps > 1.0) || opt.diel_ktf > 0.0, "mixer: the dielectric model needs mix_diel_ktf > 0");
   // automatic values not resolved by the caller (resolve_mixer): no filter
   if (opt_.kerker_q0 < 0) opt_.kerker_q0 = 0.0;
-  if (opt_.alpha < 0) opt_.alpha = opt_.kerker_q0 > 0 ? 0.9 : 0.6;
+  if (opt_.alpha < 0) opt_.alpha = opt_.kerker_q0 > 0 || opt_.diel_eps > 1.0 ? 0.9 : 0.6;
   Arena& ar = dev.arena();
   hist_x_ = ar.alloc_zero<c64>(opt.history * len_);
   hist_r_ = ar.alloc_zero<c64>(opt.history * len_);
@@ -43,41 +58,51 @@ double Mixer::dot(const c64* a, const c64* b) const {
   return s[0];
 }
 
-int Mixer::ldos_solve(const c64* b, c64* y, double tol, int max_iter) {
-  LDFT_REQUIRE(grid_ && ldos_r_, "LDOS preconditioner: no local density of states set");
+int Mixer::screening_solve(const c64* b, c64* y, double tol, int max_iter) {
+  const bool diel = dielectric();
+  LDFT_REQUIRE(grid_ && (ldos_r_ || diel), "screening solve: neither a local density of states nor a dielectric model");
+  constexpr double kPi = 3.14159265358979323846;
   const int ng = ng_;
   const i64 n = grid_->nfft();
   const double* g2v = basis_.d_rho_g2();
   const double* dloc = ldos_r_;
+  const double* lloc = diel_l_;
   ArenaScope scope(dev_.arena());
   Arena& ar = dev_.arena();
   double* vr = ar.alloc<double>(n);
+  double* tr = diel ? ar.alloc<double>(n) : nullptr;
   c64* vg = ar.alloc<c64>(ng);
   c64* w = ar.alloc<c64>(ng);
   const int m = max_iter;
   c64* basis = ar.alloc<c64>(static_cast<i64>(m + 1) * ng);
-  const auto dsum = reduce_sum<1>(dev_, n, [=] __device__(i64 r, double* acc) { acc[0] += dloc[r]; });
-  const double dtot = dsum[0];
-  // Right preconditioner of the Krylov solve: the operator of a homogeneous metal with the cell's mean
-  // density of states, whose inverse is the Kerker filter G^2 / (G^2 + 4 pi <D>). Without it the iteration
-  // count grows with the cell's longest dimension (condition number 1 + 4 pi D / G_min^2).
-  const double q2 = 4.0 * 3.14159265358979323846 * dtot / static_cast<double>(n);
+  double dtot = 0.0, lmean = 0.0;
+  if (dloc) dtot = reduce_sum<1>(dev_, n, [=] __device__(i64 r, double* acc) { acc[0] += dloc[r]; })[0];
+  if (diel)
+    lmean = lloc ? reduce_sum<1>(dev_, n, [=] __device__(i64 r, double* acc) { acc[0] += lloc[r]; })[0] /
+                       static_cast<double>(n)
+                 : 1.0;
+  const double em1 = diel ? opt_.diel_eps - 1.0 : 0.0, kt2 = opt_.diel_ktf * opt_.diel_ktf;
+  // Right preconditioner of the Krylov solve: the operator of the homogeneous medium with the cell's mean
+  // density of states and localisation, 1 + 4 pi <D> / G^2 + <L> (eps - 1) kTF^2 / (kTF^2 + (eps - 1) G^2),
+  // inverted (for the metal alone the Kerker filter G^2 / (G^2 + 4 pi <D>)). Without it the iteration count
+  // grows with the cell's longest dimension (condition number 1 + 4 pi D / G_min^2).
+  const double q2 = 4.0 * kPi * dtot / static_cast<double>(n);
   c64* z = ar.alloc<c64>(ng);
   auto precondition = [&](const c64* in, c64* out) {
     parallel_for(dev_, ng, [=] __device__(i64 g) {
       const double g2 = g2v[g];
-      out[g] = g2 > 1e-14 ? in[g] * (g2 / (g2 + q2)) : in[g];
+      out[g] = g2 > 1e-14 ? in[g] * (1.0 / (1.0 + q2 / g2 + lmean * em1 * kt2 / (kt2 + em1 * g2))) : in[g];
     });
   };
   auto rdot = [&](const c64* a, const c64* c) {
     const auto t = reduce_sum<1>(dev_, ng, [=] __device__(i64 g, double* acc) { acc[0] += a[g].re * c[g].re + a[g].im * c[g].im; });
     return t[0];
   };
-  // out = (1 - chi0 v_c) in = in + D (v - <D v> / <D>), v = v_c in
+  // out = (1 - chi0 v_c) in = in + D (v - <D v> / <D>) + w - L <w> / <L>, w = sqrt(L) |K| sqrt(L) v, v = v_c in
   auto apply = [&](const c64* in, c64* out) {
     parallel_for(dev_, ng, [=] __device__(i64 g) {
       const double g2 = g2v[g];
-      vg[g] = g2 > 1e-14 ? in[g] * (4.0 * 3.14159265358979323846 / g2) : c64{0.0, 0.0};
+      vg[g] = g2 > 1e-14 ? in[g] * (4.0 * kPi / g2) : c64{0.0, 0.0};
     });
     grid_->g_to_r(vg, vr);
     double mean = 0.0;
@@ -85,14 +110,35 @@ int Mixer::ldos_solve(const c64* b, c64* y, double tol, int max_iter) {
       const auto t = reduce_sum<1>(dev_, n, [=] __device__(i64 r, double* acc) { acc[0] += dloc[r] * vr[r]; });
       mean = t[0] / dtot;
     }
-    parallel_for(dev_, n, [=] __device__(i64 r) { vr[r] = dloc[r] * (vr[r] - mean); });
+    if (diel) {
+      parallel_for(dev_, n, [=] __device__(i64 r) { tr[r] = (lloc ? sqrt(lloc[r]) : 1.0) * vr[r]; });
+      grid_->r_to_g(tr, vg);
+      parallel_for(dev_, ng, [=] __device__(i64 g) {
+        const double g2 = g2v[g];
+        vg[g] = vg[g] * (em1 * kt2 * g2 / (4.0 * kPi * (kt2 + em1 * g2)));
+      });
+      grid_->g_to_r(vg, tr);
+      if (lloc) {
+        // sqrt(L) |K| sqrt(L) v holds charge where L varies; it goes back where the dielectric is (minus
+        // L / <L> times its sum), so that the term keeps the cell's charge as the LDOS term does
+        parallel_for(dev_, n, [=] __device__(i64 r) { tr[r] *= sqrt(lloc[r]); });
+        const double s = reduce_sum<1>(dev_, n, [=] __device__(i64 r, double* acc) { acc[0] += tr[r]; })[0];
+        const double c = lmean > 0.0 ? s / (lmean * static_cast<double>(n)) : 0.0;
+        parallel_for(dev_, n, [=] __device__(i64 r) { tr[r] -= c * lloc[r]; });
+      }
+    }
+    parallel_for(dev_, n, [=] __device__(i64 r) {
+      double t = dloc ? dloc[r] * (vr[r] - mean) : 0.0;
+      if (tr) t += tr[r];
+      vr[r] = t;
+    });
     grid_->r_to_g(vr, out);
     parallel_for(dev_, ng, [=] __device__(i64 g) { out[g] += in[g]; });
   };
   const double bnorm = std::sqrt(rdot(b, b));
   dev_.zero(y, static_cast<std::size_t>(ng) * sizeof(c64));
-  if (!(bnorm > 0.0) || !(dtot > 0.0)) {
-    // no metal anywhere (or nothing to solve): the operator is the identity
+  if (!(bnorm > 0.0) || !(dtot > 0.0 || lmean > 0.0)) {
+    // no metal and no dielectric anywhere (or nothing to solve): the operator is the identity
     dev_.copy(y, b, static_cast<std::size_t>(ng) * sizeof(c64));
     return 0;
   }
@@ -207,7 +253,7 @@ void Mixer::dots(const c64* const* a, const c64* const* b, int k, double* out) c
   }
 }
 
-void Mixer::combine(const c64* x_from, c64* x_next, const double* gamma, int m, bool step, double q0sq) const {
+void Mixer::combine(const c64* x_from, c64* x_next, const double* gamma, int m, bool step, double fa, double fb) const {
   const i64 len = len_;
   const int ng = ng_;
   c64* res = res_;
@@ -235,7 +281,7 @@ void Mixer::combine(const c64* x_from, c64* x_next, const double* gamma, int m, 
         double p = alpha_mag;
         if (i < ng) {
           const double g2 = g2v[i];
-          p = (q0sq > 0.0 && g2 > 1e-14) ? alpha * g2 / (g2 + q0sq) : alpha;
+          p = (fb > 0.0 && g2 > 1e-14) ? alpha * (fa + g2) / (fb + g2) : alpha;
         }
         x += r * p;
       }
@@ -373,18 +419,22 @@ double Mixer::mix(const c64* x_in, const c64* x_out, c64* x_next, const std::vec
   }
 
   // x_bar = x - sum gamma dx, r_bar = R - sum gamma dR, next = x_bar + P r_bar
-  last_ldos_it_ = 0;
-  if (ldos_r_) {
+  last_solve_it_ = 0;
+  if (ldos_r_ || (dielectric() && diel_l_)) {
     // the charge residual becomes the screened one; the plain step alpha follows
-    combine(x_in, x_next, gamma.data(), m, false, 0.0);
+    combine(x_in, x_next, gamma.data(), m, false, 0.0, 0.0);
     ArenaScope scope(dev_.arena());
     c64* y = dev_.arena().alloc<c64>(ng);
-    last_ldos_it_ = ldos_solve(res, y);
+    last_solve_it_ = screening_solve(res, y);
     dev_.copy(res, y, static_cast<std::size_t>(ng) * sizeof(c64));
     dev_.sync();
-    combine(x_next, x_next, nullptr, 0, true, 0.0);
+    combine(x_next, x_next, nullptr, 0, true, 0.0, 0.0);
+  } else if (dielectric()) {
+    // the uniform dielectric: (1 - chi0 v_c)^-1 = (kTF^2 + (eps - 1) G^2) / (eps kTF^2 + (eps - 1) G^2)
+    const double em1 = opt_.diel_eps - 1.0, kt2 = opt_.diel_ktf * opt_.diel_ktf;
+    combine(x_in, x_next, gamma.data(), m, true, kt2 / em1, opt_.diel_eps * kt2 / em1);
   } else {
-    combine(x_in, x_next, gamma.data(), m, true, opt_.kerker_q0 * opt_.kerker_q0);
+    combine(x_in, x_next, gamma.data(), m, true, 0.0, opt_.kerker_q0 * opt_.kerker_q0);
   }
   if (aux) {
     std::vector<double> next = *aux_in;
