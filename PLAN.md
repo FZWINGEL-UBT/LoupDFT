@@ -1013,6 +1013,61 @@ search metric 0.62 s, the single-precision dense eigensolver 0.53 s, two full do
 tail's start 0.78 s (transforms 0.48 s, projectors 0.30 s), the hand-over's orthonormalisation 0.39 s
 (`tail_ortho`, since).
 
+### tail_gram=2 made exact beyond nconv; back to tail_gram=1 (29 Nov 2026)
+
+tests/test_g5_eigensolver.py failed 4 of 4 at `f5056f0`: the assembled Gram matrix's guard watched only the
+bands that must converge, and the two buffer bands' steps of 1e-2 left 1e-7 in the block's orthogonality,
+which held the converged bands' residuals up (triclinic SiO: residual 1 after 111 iterations). `930fc8f`:
+the columns of the bands beyond nconv come from Y^H Y_rest exactly, and a solve that assembled any Gram
+matrix restores X^H X = 1 once at its end. Full suite on murphy: 421 passed.
+
+Known limit, written into the test: a buffer band's eigenvalue is a Rayleigh quotient with the solver's own
+H X, which nothing refreshes for that band. When the search metric refuses a nearly parallel W and P of a
+slow band (scaled Cholesky diagonal below 0.07), the tall single-precision fallback (P - W (W^H P)) cancels
+and leaves up to 1e-9 in that band's H X, so its reported value can sit 5.6e-10 below the exact eigenvalue
+(SiO's top band at Gamma); the vector's quotient with an exact H X stays above it (four seeds). The bound
+on buffer bands is -2e-9 now. Not tried: dropping near-dependent P columns instead of the tall fallback.
+
+r22, leeloo (RTX 4000 Ada), `930fc8f`, median SCF seconds, tail_gram=1 / 2 (five starts; Si216 three and
+two), steps and H applications equal: Si64 PBE 0.782 / 0.775, r2SCAN 0.900 / 0.891, displaced 0.724 /
+0.736, LiF64 PBE 1.175 / 1.184, r2SCAN 1.498 / 1.493, Li54 0.719 / 0.726, Si8 3x3x3 r2SCAN 0.299 / 0.313,
+O2 r2SCAN 0.616 / 0.660, Si216 PBE 9.811 / 10.176, r2SCAN 10.164 / 10.494. With the rest exact, the
+assembled matrix no longer pays: `6afb0ce` makes tail_gram=1 the default again (tail_rot=2, tail_ortho=1
+stay). README's speed table is these medians.
+
+### A100 against Quantum ESPRESSO 7.6 (Colab, 29 Nov 2026)
+
+A100-SXM4-40GB, 12 CPU cores; QE 7.6 built for the GPU with NVHPC 25.11 (CUDA 13.0, cc 8.0); LoupDFT
+`f5056f0` (tail_gram=2) for sm_80. Displaced cells, the same pseudopotentials, each code's error measured
+against its own tight run; QE's fastest mixing and conv_thr reaching LoupDFT's force error; LoupDFT's
+fastest of its switches:
+
+| System | LoupDFT SCF (settings) | QE SCF (settings) | SCF ratio | whole call ratio |
+| --- | --- | --- | --- | --- |
+| Si64 PBE | 0.43 s (fft_coop=2; default the same) | 1.32 s (TF, beta 0.7, 1e-10) | 3.09 | 3.57 |
+| LiF64 PBE | 0.63 s (mix_kerker_q0=0 mix_alpha=0.6) | 1.54 s (plain, beta 0.4, 1e-13) | 2.46 | 3.13 |
+| Li54 PBE | 0.34 s (defaults within 1%) | 1.21 s (local-TF, beta 0.7, 1e-11) | 3.52 | 4.03 |
+| Si216 PBE | 4.15 s (nbands=486) | 8.06 s (local-TF, beta 0.7, 1e-9) | 1.94 | 2.15 |
+
+At the defaults: LiF64 0.74 s (1.83), Si216 5.86 s (1.37). Si216's defaults take 17 steps on the A100
+(6 single precision), against 11 on the Ada cards and 10 in double precision throughout or with
+fp32_until=1e-2 (4.48 s): the hand-over from single precision costs steps there. Its tight run with
+nbands=486 ended at the 200-step limit, so that row's force error (4.4e-7) is against an unconverged
+reference. Re-run at `6afb0ce` started (results below when in).
+
+### The QE oracle is 7.6 (29 Nov 2026)
+
+`loupdft/qe.py` runs Quantum ESPRESSO 7.6 (released 9 Jul 2026, the newest; ~/qe-7.6, built like the 7.5
+before it: MPI, OpenMP, FFTW, no Libxc). Cache keys hold the version (7.5's entries keep their old keys;
+LOUPDFT_QE_VERSION=7.5 serves them), and a run checks the version pw.x prints. All 42 cached inputs re-run
+with 7.6 agree with 7.5 to its printed digits (energies equal, forces equal but 5e-9 Ha/Bohr on one LiF
+case and 3.5e-8 on an Fe run that converged in 262 instead of 288 steps); the 65 QE tests pass on the 7.6
+entries. 7.6's fixes that touch this project: the meta-GGA stress (broken before 7.6) and NLCC for
+norm-conserving meta-GGA data sets (new). The r2SCAN records (tests/refs/r2scan_qe) stay the review's 7.5 +
+Libxc 5.2.3: the local build has no Libxc. The PAW sources the spec was read from (paw_onecenter,
+paw_init, paw_symmetry, radial grids, Simpson) are unchanged in 7.6; the mixing type only moved from
+scf_mod to mix_rho.
+
 ## 10. Next stage (written 28 Nov 2026, evening)
 
 ### Ultrasoft, then PAW

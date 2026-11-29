@@ -1,7 +1,7 @@
 """DFT+U (Dudarev's form, atomic projectors).
 
 * operator level: occupations and V_U against dense matrices of the NumPy reference;
-* energies, forces and stress against Quantum ESPRESSO 7.5 (HUBBARD {atomic});
+* energies, forces and stress against Quantum ESPRESSO 7.6 (HUBBARD {atomic});
 * forces and stress against finite differences of the free energy;
 * the precision schedule.
 

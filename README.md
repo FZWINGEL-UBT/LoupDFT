@@ -56,10 +56,10 @@ This is research code under construction. Read "What is not built" before relyin
 | LDA, PBE, r2SCAN kernels | Libxc 7 (through PySCF), 200000 points each | 1e-11 (r2SCAN 1e-10) |
 | `H psi`, density, kinetic energy density | explicit dense plane-wave matrices | 1e-11 |
 | Fixed-potential eigenvalues | dense diagonalisation | 1e-10 Ha |
-| SCF free energy, 15 systems | Quantum ESPRESSO 7.5 | 2e-9 to 2.7e-8 Ha/atom |
+| SCF free energy, 15 systems | Quantum ESPRESSO 7.6 | 2e-9 to 2.7e-8 Ha/atom |
 | Forces and stress (LDA, PBE) | finite differences; Quantum ESPRESSO | 1e-6; stress 3e-9 Ha/Bohr^3 |
 | r2SCAN forces and stress | finite differences (Richardson for forces) | 1e-7 Ha/Bohr, 1e-6 Ha/Bohr^3 |
-| DFT+U energy, forces, stress (Fe 3d, F 2p) | Quantum ESPRESSO 7.5; finite differences | 2e-8 Ha/atom, 1e-8 Ha/Bohr, 4e-9 Ha/Bohr^3 |
+| DFT+U energy, forces, stress (Fe 3d, F 2p) | Quantum ESPRESSO 7.6; finite differences | 2e-8 Ha/atom, 1e-8 Ha/Bohr, 4e-9 Ha/Bohr^3 |
 | With symmetry against without | the same engine | 1e-8 Ha/atom, 1e-7 Ha/Bohr |
 | Mixed against double precision | the same engine | 1e-8 eV/atom, 1e-6 eV/A |
 
@@ -74,17 +74,19 @@ Measured on one RTX 4000 Ada (20 GB), SCF to 1e-9 Ha/atom from a cold start (see
 
 | System | PBE | r2SCAN |
 | --- | --- | --- |
-| Si, 64 atoms, Gamma point, 153 bands, 23.6k plane waves | 1.8 s | 1.9 s |
-| Si, 216 atoms, Gamma point, 518 bands, 79.5k plane waves | 26 s | |
-| LiF, 64 atoms, 30 Ha cutoff | 1.5 s | 1.7 s |
-| Li, 54 atoms (metal) | 0.95 s | |
-| Si, 8 atoms, 3x3x3 mesh with symmetry | | 0.42 s |
-| Si, 2 atoms, 8x8x8 mesh (29 k-points) | | 0.12 s |
+| Si, 64 atoms, Gamma point, 153 bands, 23.6k plane waves | 0.78 s | 0.90 s |
+| Si, 216 atoms, Gamma point, 518 bands, 79.5k plane waves | 9.8 s | 10.2 s |
+| LiF, 64 atoms, 30 Ha cutoff | 1.18 s | 1.50 s |
+| Li, 54 atoms (metal) | 0.72 s | |
+| Si, 8 atoms, 3x3x3 mesh with symmetry | | 0.30 s |
+| Si, 2 atoms, 8x8x8 mesh (29 k-points) | | 0.10 s |
 
-Against Quantum ESPRESSO 7.5 on 16 cores of a desktop CPU (Core Ultra 7 270K Plus, optimised BLAS,
-Gamma-point mode), at equal force accuracy: about twice as fast on the 64-atom silicon and LiF cells and
-on 216 atoms, slower on eight (`PLAN.md`, section 9: two machines, PBE, the SCF alone; QE's GPU version
-and r2SCAN in QE were not timed).
+(Medians of five starts, 29 Nov 2026, `6afb0ce`'s defaults.) On one A100 (SXM4, 40 GB) against Quantum
+ESPRESSO 7.6's GPU build, at equal force accuracy and with the fastest settings found for each code: the
+SCF 3.1 times as fast on Si64 PBE, 2.5 on LiF64, 3.5 on Li54 and 1.9 on Si216 (whole calls with setup,
+forces and stress 3.6, 3.1, 4.0 and 2.2; `PLAN.md`, section 9). Against QE 7.5 on 16 cores of a desktop
+CPU (Core Ultra 7 270K Plus, optimised BLAS, Gamma-point mode) an earlier build was about twice as fast on
+the 64-atom cells and on 216 atoms, slower on eight.
 
 Forces and stress of a converged 64-atom cell take 0.04 to 0.11 s in one request; a step along a path
 (atoms moved by 0.01 Bohr) takes 1.5 s for Si64 and 1.3 s for LiF64 in PBE instead of 2.5 and 1.7 s cold.

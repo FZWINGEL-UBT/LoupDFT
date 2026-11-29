@@ -1,7 +1,12 @@
 """Quantum ESPRESSO (pw.x) as the end-to-end oracle of gates G5 and G6.
 
-Runs are cached under ``tests/_qe_cache`` keyed by the input text, so a repeated test costs nothing.
-Energies are returned in Hartree, forces in Ha/Bohr, stresses in Ha/Bohr^3 (QE prints Rydberg units).
+Runs are cached under ``tests/_qe_cache`` keyed by the input text and the QE version, so a repeated test
+costs nothing. Energies are returned in Hartree, forces in Ha/Bohr, stresses in Ha/Bohr^3 (QE prints
+Rydberg units).
+
+The oracle is the newest release, 7.6 (9 Jul 2026), built in ~/qe-7.6 as 7.5 was before it (MPI, OpenMP,
+FFTW, no Libxc). LOUPDFT_QE_VERSION=7.5 with LOUPDFT_PW at that build serves the older results: their keys
+hold no version.
 """
 
 from __future__ import annotations
@@ -16,7 +21,9 @@ from pathlib import Path
 
 import numpy as np
 
-PW = Path(os.environ.get("LOUPDFT_PW", Path.home() / "wei-qe-7.5" / "source" / "bin" / "pw.x"))
+QE_VERSION = os.environ.get("LOUPDFT_QE_VERSION", "7.6")
+PW = Path(os.environ.get("LOUPDFT_PW", Path.home() / ("wei-qe-7.5" if QE_VERSION == "7.5" else f"qe-{QE_VERSION}")
+                         / "source" / "bin" / "pw.x"))
 CACHE = Path(os.environ.get("LOUPDFT_QE_CACHE", Path(__file__).resolve().parents[1] / "tests" / "_qe_cache"))
 RY = 0.5
 
@@ -146,11 +153,24 @@ def parse_output(text: str) -> dict:
     return res
 
 
+def cache_key(text: str, species) -> str:
+    """The cache entry of an input: its text, the pseudopotentials' file names and the QE version (none
+    for 7.5, whose entries were made before the version was part of the key)."""
+    tag = "" if QE_VERSION == "7.5" else f"\nqe-{QE_VERSION}"
+    return hashlib.sha256((text + "".join(Path(p).name for p in species) + tag).encode()).hexdigest()[:24]
+
+
+def pw_version(out: str) -> str:
+    """The release pw.x states in its header ("Program PWSCF v.7.6 starts on ...")."""
+    m = re.search(r"Program PWSCF v\.(\S+)", out)
+    return m.group(1) if m else "unknown"
+
+
 def run(nproc: int = 4, timeout: int = 1800, **kw) -> dict:
     """Run pw.x for the given calculation (see write_input) or return the cached result."""
     species = [str(p) for p in kw["species"]]
     text = write_input(**kw)
-    key = hashlib.sha256((text + "".join(Path(p).name for p in species)).encode()).hexdigest()[:24]
+    key = cache_key(text, species)
     cache_file = CACHE / f"{key}.json"
     # The key holds the input text and the pseudopotentials' file names; the entry also records their
     # contents' hashes, so that another file under an old name cannot be served an old reference. Entries
@@ -186,9 +206,13 @@ def run(nproc: int = 4, timeout: int = 1800, **kw) -> dict:
     (work / "pw.out").write_text(out.stdout)
     if "JOB DONE" not in out.stdout:
         raise RuntimeError(f"pw.x failed in {work}:\n{out.stdout[-2000:]}\n{out.stderr[-2000:]}")
+    version = pw_version(out.stdout)
+    if version != QE_VERSION:
+        raise RuntimeError(f"{PW} is Quantum ESPRESSO {version}, not {QE_VERSION} (LOUPDFT_QE_VERSION)")
     res = parse_output(out.stdout)
     ser = {k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in res.items()}
     ser["upf_sha256"] = upf_hashes
+    ser["qe_version"] = version
     cache_file.write_text(json.dumps(ser))
     shutil.rmtree(work / "out", ignore_errors=True)
     return res

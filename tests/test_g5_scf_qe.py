@@ -1,4 +1,4 @@
-"""Gate G5, part 2: converged SCF free energies against Quantum ESPRESSO 7.5 (pw.x).
+"""Gate G5, part 2: converged SCF free energies against Quantum ESPRESSO 7.6 (pw.x).
 
 Both codes run the same cell, pseudopotential files, cutoff, FFT grid, k-points and band count, without
 symmetry. Bound of the gate: 1e-7 Ha per atom. For oracle runs the engine uses the functional variants
