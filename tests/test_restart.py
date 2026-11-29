@@ -154,6 +154,49 @@ def test_the_restart_density_is_extrapolated_along_a_uniform_motion():
         assert rb["converged"] and rb["restarted"]
 
 
+@pytest.mark.parametrize("name", ["si_k", "sio_gamma", "fe2_spin", "si_paw"])
+def test_the_wavefunctions_are_extrapolated_along_a_uniform_motion(name):
+    # The converged wavefunctions of the last geometries, each rotated onto the next by the closest unitary,
+    # continue with the density's fit: the first eigensolves start nearer, the state reached is the same.
+    if name == "si_k":
+        st, build, run = util.silicon(displace=0.03), dict(ecut=10.0, kmesh=(2, 2, 2), symmetry=False, xc="pbe",
+                                                           nbands=8), {}
+    elif name == "sio_gamma":  # real wavefunctions on the half sphere
+        st, build, run = util.triclinic_sio(), dict(ecut=12.0, xc="pbe", nbands=12), {}
+    elif name == "si_paw":  # an overlap operator that moves with the atoms
+        from test_paw import BUILD, si2
+        st, build, run = si2(), dict(kmesh=(2, 2, 2), symmetry=False, **BUILD), {}
+    else:
+        st, build, run = li_fe_cases()["fe2_spin"]
+    run = {**TIGHT, "restart_fp32": 0, **run}
+    rng = np.random.default_rng(11)
+    step = rng.uniform(-0.004, 0.004, st["frac"].shape)
+    out = {}
+    for waves in (0, 1):
+        with System(**build, **st) as s:
+            s.scf(restart_waves=waves, **run)
+            rows = []
+            for n in range(1, 5):
+                s.set_positions(st["frac"] + n * step)
+                r = s.scf(restart_waves=waves, **run)
+                assert r["converged"] and r["restarted"]
+                # from the second move on (two geometries behind) when asked for
+                assert r["waves_extrapolated"] == (waves == 1 and n >= 2), (n, r["waves_extrapolated"])
+                rows.append((r["energy"], r["h_applications"], r["magnetization"]))
+            out[waves] = rows
+            if waves:
+                f1 = s.forces()["forces"]
+            else:
+                f0 = s.forces()["forces"]
+    for a, b in zip(out[0], out[1]):
+        assert abs(a[0] - b[0]) < 5e-9 and abs(a[2] - b[2]) < 1e-5
+    assert np.abs(f1 - f0).max() < 2e-6
+    # moves 2 to 4: fewer applications of H (the silicon cell 9%, the SiO cell 4%: the first density error,
+    # not the eigensolver's start, sets the steps)
+    h0, h1 = sum(r[1] for r in out[0][1:]), sum(r[1] for r in out[1][1:])
+    assert h1 < (0.95 if name == "si_k" else 1.0) * h0, (name, h0, h1)
+
+
 def test_the_ase_calculator_restarts_along_a_path_and_computes_derivatives_on_request():
     pp = {"Si": util.upf("Si")}
     kw = dict(pseudopotentials=pp, ecut=10.0 * Hartree, kpts=(2, 2, 2), xc="pbe", nbands=8, symmetry=False,

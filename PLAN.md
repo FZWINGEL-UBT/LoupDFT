@@ -267,6 +267,8 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   mixing preconditioner, chosen for insulators with vacuum, its permittivity from the band gap (section
   9: H-Si(111) slabs of 8 to 16 bilayers 13 to 15 steps instead of 26 to 43 or no convergence). Several
   cells at once from host threads (`loupdft.concurrent`; small cells 8.4 -> 14.0 per second).
+  Wavefunction extrapolation after moves (`restart_waves`, off by default: measured, section 9); the
+  mixer's history carried across moves tried and dropped. 521 tests.
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -1191,6 +1193,39 @@ and left single systems within 1%.) The device reads 80 to 97% busy with one cel
 in filling its multiprocessors, not in hiding idle time, and stops at three threads. Per small cell 11 ms
 go to building the System (96 ms SCF): pooled arenas and plans would take part of that.
 
+### Wavefunction extrapolation along paths (29 Nov 2026, night)
+
+The blueprint's subspace extrapolation for dynamics and relaxations: after a move the converged
+wavefunctions of the last three geometries continue with the density's fit of the displacements,
+X = X_n + a (X_n - X_n-1 U_1) + b (X_n-1 U_1 - X_n-2 U_2), where U_1 is the unitary closest to X_n-1^H X_n
+(the polar factor from the eigenpairs of M^H M, per k-point and spin over all bands: bands that crossed or
+mixed line up again) and U_2 that of X_n-2 onto X_n-1 U_1; then orthonormalised (`restart_waves=1`; three
+single-precision copies, allocated outside the arena at the first move). Gated: the states reached are the
+same as without (5e-9 Ha, forces 2e-6 Ha/Bohr) for complex and real wavefunctions, two spins and PAW, with
+fewer H applications in each case.
+
+The first eigensolve after a move does start nearer (one iteration instead of three to the first step's
+tolerance), but the steps of a warm start are set by the first density error, about 2.5e-4 on these cells
+with or without it, and the mixing takes 8 to 9 steps from there. Leto, RTX 4000 Ada, `tools/bench_path.py`
+with eight steps of 0.01 Bohr (rms per coordinate), seconds per geometry (move and SCF, median from the
+second move):
+
+| Restart | Si64 | LiF64 | Si2 8x8x8 | Li54 |
+| --- | --- | --- | --- | --- |
+| single-precision start (the default) | 0.70 | 0.91 | 0.51 | 0.64 |
+| ... with extrapolated wavefunctions | 0.94 | 1.02 | 0.60 | 1.17 |
+| double precision from the start | 0.83 | 1.31 | 0.69 | 0.90 |
+| ... with extrapolated wavefunctions | 0.84 | 1.21 | 0.69 | 0.81 |
+
+With the single-precision start the extrapolated wavefunctions cost steps (Si64 10 to 11 instead of 9; Li54
+19 to 30 on four of seven geometries, which the default shows once); in double precision they save 3 to 16%
+of the H applications at the same steps, not enough to beat the single-precision start on this card. So the
+option stays off. Also tried on the small gated cells and dropped: the first eigensolve's tolerance from
+the last restart's first density error (no consistent change, one path 20 steps instead of 10), and the
+mixer's history carried into the next geometry (its measured response as the start of the new one: -3 to +3
+steps over seven moves). What would cut the steps of dynamics is fewer SCF steps per geometry with a
+propagated density (extended Lagrangian Born-Oppenheimer dynamics), not a better start of tight ones.
+
 ## 10. Next stage (written 28 Nov 2026, evening)
 
 ### Ultrasoft, then PAW
@@ -1577,7 +1612,8 @@ that exist:
   neutral on the Ada card, section 9; to be measured on an A100.)
 - Starting guesses (fifth review), body-centred sampling of the wavefunction grid (fifth review), tau
   mixing (fourth review; the Si216 review's joint density and tau mixing saved 4% of the H applications
-  and no step), wavefunction extrapolation for warm starts.
+  and no step). (Measured 29 Nov 2026, night: wavefunction extrapolation for warm starts, section 9, off by
+  default.)
 - (29 Nov 2026) A band count that ends on a complete degenerate level (section 9, Si8); hard locking of
   converged bands in the tails (a draft was reverted); the A100's TF32 or 3xTF32 products for the
   single-precision phase; the Si216 review's y-z planes of a 108 grid in shared memory (its mode 3, 1 s of

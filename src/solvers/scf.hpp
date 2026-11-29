@@ -49,6 +49,16 @@ struct ScfOptions {
   // After a move of the atoms: the earlier geometries the starting density is extrapolated from (1: the
   // last density carried along with the atoms, 2: linear continuation, 3: a fit with the last two steps)
   int restart_history = 3;
+  // After a move: the wavefunctions follow the same fit (ScfDriver::after_move): 1 extrapolated from the
+  // last geometries' converged ones, each first rotated onto the next by the unitary closest to their
+  // overlap (the polar factor: bands that crossed or mixed between the geometries line up again); 0 the
+  // last ones carried along as they are. The history is three single-precision copies of the wavefunctions,
+  // allocated at the first move outside the arena (without it, when the device has no room). Off by
+  // default: the first eigensolve starts nearer (one iteration instead of three), but the steps of a warm
+  // start are set by the density's first error, which the wavefunctions do not change; with the
+  // single-precision restart it cost steps (Si64 0.70 -> 0.94 s per geometry, Li54 0.64 -> 1.17 s on an
+  // RTX 4000 Ada, PLAN.md section 9), in double precision 3 to 16% fewer H applications at the same steps.
+  int restart_waves = 0;
   // After a move: hand the wavefunctions back to the single-precision solver for the first steps (until
   // the density error is below fp32_until, as in a cold start) instead of running the whole SCF in the
   // double-precision tail solver. Off by default: the third external review measured 13% on three warm
@@ -144,6 +154,9 @@ class ScfDriver {
             double nelec, DensitySymmetrizer* symmetrizer = nullptr, EigensolverT<float>* solver32 = nullptr,
             std::function<void()> promote = {}, HubbardU* hubbard = nullptr, Augmentation* augmentation = nullptr,
             NonlocalProjectors* nonlocal = nullptr, std::function<void()> demote = {}, PawOneCentre* paw = nullptr);
+  ~ScfDriver();
+  ScfDriver(const ScfDriver&) = delete;
+  ScfDriver& operator=(const ScfDriver&) = delete;
 
   // A fresh driver whose single-precision solver holds wavefunctions brought from elsewhere (another
   // cell's converged ones on this basis): they are orthonormalised, the density and tau of the weights
@@ -174,10 +187,14 @@ class ScfDriver {
   // R_new - R_n ~ a (R_n - R_n-1) + b (R_n-1 - R_n-2), and d_new = d_n + a (d_n - d_n-1) + b (d_n-1 - d_n-2):
   // for a uniform motion the linear continuation, for the first move d_new = d_n (the density carried along
   // with the atoms), for a return to an earlier geometry its density.
-  void before_move();
-  void after_move(int history = kHistory);
-  // The coefficients (a, b) of the last prediction.
+  // waves (ScfOptions::restart_waves): the wavefunctions alike, X_new = X_n + a (X_n - X_n-1 U_1)
+  // + b (X_n-1 U_1 - X_n-2 U_2) with U_1 the unitary closest to X_n-1^H X_n and U_2 to X_n-2^H X_n-1 U_1
+  // (per k-point and spin over all bands), then orthonormalised.
+  void before_move(bool waves = false);
+  void after_move(int history = kHistory, bool waves = false);
+  // The coefficients (a, b) of the last prediction, and whether the wavefunctions were extrapolated with them.
   std::array<double, 2> move_coefficients() const { return {move_a_, move_b_}; }
+  bool waves_extrapolated() const { return waves_extrapolated_; }
   // Whether the last run() started from an earlier state that way.
   bool restarted() const { return restarted_; }
   // The input density of a restart from the moved output density (public: device lambdas).
@@ -216,7 +233,19 @@ class ScfDriver {
   double* tau_hist_[kHistory] = {nullptr, nullptr, nullptr};   // meta-GGA: tau_n, tau_n-1, tau_n-2
   std::vector<Vec3> frac_hist_[kHistory];                      // their positions
   int nhist_ = 0;
+  // the converged wavefunctions of the same geometries, X_n, X_n-1, X_n-2 in single precision (one
+  // allocation of their own, made at the first move; null if the device had no room)
+  c32* wave_hist_[kHistory] = {nullptr, nullptr, nullptr};
+  void* wave_mem_ = nullptr;
+  bool wave_mem_failed_ = false;
+  int nwave_ = 0;
+  bool waves_extrapolated_ = false;
   double move_a_ = 0.0, move_b_ = 0.0;
+ public:  // (device lambdas)
+  void push_waves();
+  void extrapolate_waves(double a, double b, int nuse);
+
+ private:
   bool have_state_ = false;    // rho_out_ is the output density of a run at the current positions
   bool moved_ = false;         // rho_out_ is a prediction for new positions: the next run restarts from it
   // r[nfft] = the superposition of the atoms' densities at their current positions (public: device lambdas)

@@ -4,7 +4,11 @@
 #include <cmath>
 #include <cstdio>
 
+#include <cuda_runtime.h>
+
 #include "core/parallel_for.cuh"
+#include "numerics/blas.hpp"
+#include "numerics/dense_batched.hpp"
 #include "operators/ewald.hpp"
 #include "solvers/start_guess.hpp"
 #include "solvers/subspace.hpp"
@@ -67,7 +71,93 @@ void ScfDriver::atomic_superposition(double* r) {
   dev_.sync();
 }
 
-void ScfDriver::before_move() {
+ScfDriver::~ScfDriver() {
+  if (wave_mem_) cudaFree(wave_mem_);
+}
+
+void ScfDriver::push_waves() {
+  // X_n: the converged wavefunctions of the current positions (the double-precision solver holds them
+  // after run()), into the slot of the oldest
+  const i64 n = static_cast<i64>(ham_.nks()) * davidson_.nband() * ham_.basis().npw_pad();
+  if (!wave_mem_ && !wave_mem_failed_) {
+    if (cudaMalloc(&wave_mem_, static_cast<std::size_t>(kHistory) * n * sizeof(c32)) != cudaSuccess) {
+      cudaGetLastError();  // no room on the device: the wavefunctions are carried along as they are
+      wave_mem_ = nullptr;
+      wave_mem_failed_ = true;
+    } else {
+      for (int h = 0; h < kHistory; ++h) wave_hist_[h] = static_cast<c32*>(wave_mem_) + h * n;
+    }
+  }
+  if (!wave_mem_) {
+    nwave_ = 0;
+    return;
+  }
+  c32* oldest = wave_hist_[kHistory - 1];
+  for (int h = kHistory - 1; h > 0; --h) wave_hist_[h] = wave_hist_[h - 1];
+  wave_hist_[0] = oldest;
+  demote(dev_, davidson_.psi(), wave_hist_[0], n);
+  nwave_ = std::min(nwave_ + 1, kHistory);
+}
+
+void ScfDriver::extrapolate_waves(double a, double b, int nuse) {
+  const int nks = ham_.nks(), nb = davidson_.nband(), npw = ham_.basis().npw_pad();
+  const bool real = ham_.basis().gamma_half();
+  const i64 sx = static_cast<i64>(nb) * npw, sg = static_cast<i64>(nb) * nb, n = nks * sx;
+  const c64 one{1, 0}, zero{0, 0};
+  const c32 one_s{1, 0}, zero_s{0, 0};
+  ScopedTimer timer(dev_, "wavefunction extrapolation");
+  ArenaScope scope(dev_.arena());
+  Arena& ar = dev_.arena();
+  c32* t = ar.alloc<c32>(n);
+  c32* ms = ar.alloc<c32>(nks * sg);
+  c64* q = ar.alloc<c64>(nks * sg);
+  c64* v = ar.alloc<c64>(nks * sg);
+  c64* p = ar.alloc<c64>(nks * sg);
+  double* lam = ar.alloc<double>(static_cast<i64>(nks) * nb);
+  // w <- w U with U the unitary closest to M = w^H ref: M = W S Z^H, U = W Z^H = M Z S^-1 Z^H, with Z and
+  // S^2 the eigenpairs of M^H M. Directions in which w and ref share next to nothing (S below 1e-2: a band
+  // that left the block) are not scaled up beyond that; the orthonormalisation at the end evens them out.
+  auto align = [&](c32* w, const c32* ref) {
+    wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one_s, w, npw, sx, ref, npw, sx, zero_s, ms, nb, sg, nks);
+    c64* m = promoted(dev_, ms, nks * sg);
+    gemm_batched(dev_, 'C', 'N', nb, nb, nb, one, m, nb, sg, m, nb, sg, zero, q, nb, sg, nks);
+    heev_batched(dev_, q, nb, lam, nks, real);
+    const c64* qq = q;
+    const double* ll = lam;
+    const int nbb = nb;
+    parallel_for(dev_, nks * sg, [=] __device__(i64 i) {
+      const i64 k = i / sg;
+      const int col = static_cast<int>((i % sg) / nbb);
+      v[i] = qq[i] * (1.0 / sqrt(fmax(ll[k * nbb + col], 1e-4)));
+    });
+    gemm_batched(dev_, 'N', 'C', nb, nb, nb, one, v, nb, sg, q, nb, sg, zero, p, nb, sg, nks);  // Z S^-1 Z^H
+    gemm_batched(dev_, 'N', 'N', nb, nb, nb, one, m, nb, sg, p, nb, sg, zero, v, nb, sg, nks);  // U
+    demote(dev_, v, ms, nks * sg);
+    wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, w, npw, sx, ms, nb, sg, zero_s, t, npw, sx, nks);
+    dev_.copy(w, t, static_cast<std::size_t>(n) * sizeof(c32));
+  };
+  align(wave_hist_[1], wave_hist_[0]);
+  const bool second = nuse >= 3 && b != 0.0;
+  if (second) align(wave_hist_[2], wave_hist_[1]);
+  c64* x = davidson_.psi();
+  const c32 *w1 = wave_hist_[1], *w2 = wave_hist_[2];
+  if (second) {
+    parallel_for(dev_, n, [=] __device__(i64 i) {
+      const double r1 = w1[i].re, i1 = w1[i].im, r2 = w2[i].re, i2 = w2[i].im;
+      x[i].re += a * (x[i].re - r1) + b * (r1 - r2);
+      x[i].im += a * (x[i].im - i1) + b * (i1 - i2);
+    });
+  } else {
+    parallel_for(dev_, n, [=] __device__(i64 i) {
+      x[i].re += a * (x[i].re - static_cast<double>(w1[i].re));
+      x[i].im += a * (x[i].im - static_cast<double>(w1[i].im));
+    });
+  }
+  orthonormalize(dev_, x, nks, nb, npw, real);
+  dev_.sync();
+}
+
+void ScfDriver::before_move(bool waves) {
   if (!have_state_) return;  // rho_out_ is not the converged density of the current positions
   double *oldest = drho_hist_[kHistory - 1], *oldest_tau = tau_hist_[kHistory - 1];
   for (int h = kHistory - 1; h > 0; --h) {
@@ -89,11 +179,14 @@ void ScfDriver::before_move() {
   const double share = 1.0 / nspin;
   parallel_for(dev_, nspin * n, [=] __device__(i64 i) { d[i] = rho[i] - share * r[i % n]; });
   if (tau_out_) dev_.copy(tau_hist_[0], tau_out_, static_cast<std::size_t>(nspin) * n * sizeof(double));
+  if (waves) push_waves();
+  else nwave_ = 0;
   dev_.sync();
   have_state_ = false;
 }
 
-void ScfDriver::after_move(int history) {
+void ScfDriver::after_move(int history, bool waves) {
+  waves_extrapolated_ = false;
   if (nhist_ == 0) return;
   const int nuse = std::max(1, std::min(nhist_, history));
   // displacements between the geometries (nearest images), Cartesian
@@ -157,6 +250,13 @@ void ScfDriver::after_move(int history) {
       const double t = t0[i] + a * (t0[i] - t1[i]) + b * (t1[i] - t2[i]);
       tau[i] = t > 0.0 ? t : 0.0;
     });
+  }
+  // the wavefunctions with the same coefficients, from as many geometries as the density (the history
+  // holds them for the same geometries: both are pushed by before_move)
+  const int nw = std::min(nwave_, nuse);
+  if (waves && nw >= 2 && (a != 0.0 || b != 0.0)) {
+    extrapolate_waves(a, b, nw);
+    waves_extrapolated_ = true;
   }
   dev_.sync();
   moved_ = true;
@@ -241,6 +341,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   else starting_density(opt);
   moved_ = false;
   restarted_ = restart;
+  if (!restart) waves_extrapolated_ = false;
   // Precision schedule: single-precision wavefunctions while the density is far from self-consistent,
   // double precision for the rest. Convergence is only ever declared in double precision.
   bool single = solver32_ != nullptr && opt.mixed_precision;

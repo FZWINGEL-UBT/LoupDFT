@@ -190,6 +190,7 @@ class System:
                                          "e_paw_hartree_ps", "e_paw_xc_ae", "e_paw_xc_ps")}
         res["converged"] = bool(self.get_i("scf_converged"))
         res["restarted"] = bool(self.get_i("scf_restarted"))  # started from the state before set_positions
+        res["waves_extrapolated"] = bool(self.get_i("waves_extrapolated"))  # ... with extrapolated wavefunctions
         res["iterations"] = self.get_i("scf_iterations")
         res["h_applications"] = self.get_i("h_applications")
         res["fp32_iterations"] = self.get_i("fp32_iterations")

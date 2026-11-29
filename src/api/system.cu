@@ -109,6 +109,7 @@ void System::set_i(const std::string& key, int v) {
   }
   else if (key == "restart_history") params.scf.restart_history = v;
   else if (key == "restart_fp32") params.scf.restart_fp32 = v != 0;
+  else if (key == "restart_waves") params.scf.restart_waves = static_cast<int>(v);
   else if (key == "chefsi_degree") params.chefsi_degree = v;
   else if (key == "tau_gradient_form") params.tau_gradient_form = v;
   else if (key == "real_gamma") params.real_gamma = v;
@@ -838,7 +839,7 @@ void System::set_positions(const std::vector<Vec3>& frac) {
   LDFT_REQUIRE(moved.remap(lat, atom_species, frac),
                "set_positions: the " << symmetry.nops() << " symmetry operations in use do not all map the new "
                                         "positions onto themselves; build a new system for them");
-  scf_driver->before_move();
+  scf_driver->before_move(params.scf.restart_waves != 0);
   symmetry = moved;
   atom_frac = frac;
   for (int a = 0; a < natoms(); ++a) atom_cart[a] = lat.frac_to_cart(frac[a]);
@@ -855,7 +856,7 @@ void System::set_positions(const std::vector<Vec3>& frac) {
     hubbard_full->update(*atoms);
     hubbard_full->set_symmetry(symmetry, lat);
   }
-  scf_driver->after_move(params.scf.restart_history);
+  scf_driver->after_move(params.scf.restart_history, params.scf.restart_waves != 0);
   davidson->hamiltonian_changed();
   if (solver32) solver32->hamiltonian_changed();
   last_scf = ScfResult();  // forces and stress need a new SCF
@@ -876,6 +877,7 @@ i64 System::get_i(const std::string& key) const {
   if (key == "hubbard_nmax") return hubbard ? hubbard->nmax() : 0;
   if (key == "scf_converged") return last_scf.converged ? 1 : 0;
   if (key == "scf_restarted") return scf_driver->restarted() ? 1 : 0;
+  if (key == "waves_extrapolated") return scf_driver->waves_extrapolated() ? 1 : 0;
   if (key == "scf_iterations") return last_scf.iterations;
   if (key == "h_applications") return last_scf.h_applications;
   if (key == "fp32_iterations") return last_scf.fp32_iterations;

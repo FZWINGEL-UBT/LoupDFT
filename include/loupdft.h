@@ -83,7 +83,9 @@ int ldft_system_derivatives(ldft_system* s, int forces, int stress);
  * and the electronic state stay; the next ldft_system_scf starts from the wavefunctions and the density it
  * has, the density carried along with the atoms (integer scf_restarted tells). Fails, changing nothing,
  * if a symmetry operation in use does not map the new positions onto themselves: such positions need a new
- * system. */
+ * system. From the second move on the density is extrapolated from the last three geometries (integer
+ * parameter restart_history), with restart_waves = 1 the wavefunctions as well (integer waves_extrapolated
+ * tells). */
 int ldft_system_set_positions(ldft_system* s, const double* frac);
 
 /* After commit and before the first SCF of s: start s from the converged state of source, a system of the

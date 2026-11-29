@@ -48,7 +48,8 @@ This is research code under construction. Read "What is not built" before relyin
   transform, complex ones for the wavefunctions whose weight is not zero), summed in a fixed order (the
   same bits from run to run).
 - Warm restarts: when only the atoms move, `System.set_positions` keeps the basis, the wavefunctions and a
-  density (and kinetic energy density) extrapolated from the last geometries. When the cell changes a
+  density (and kinetic energy density) extrapolated from the last geometries (optionally the wavefunctions
+  too, aligned by polar factors: `restart_waves=1`). When the cell changes a
   little, a new system takes over the old one's converged wavefunctions (`System.adopt`; the ASE
   calculator does it for changes below 0.5%), also when the change lowers the symmetry and the new cell
   needs more k-points (they are in the stars of the old ones).
