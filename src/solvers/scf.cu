@@ -320,6 +320,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   std::vector<double> pb_in, pb_out, pd1;
   PawEnergy pe_in, pe_out;
   double d1_in = 0.0, paw_part = 0.0;  // D1(B_in) . B_in; the PAW part of the step's energy
+  bool d1_single = false;              // pd1 (and pe_in) were evaluated in single precision
   if (paw_) {
     pb_in = paw_->starting_becsum(opt.start_mag);
     if (restart && paw_out_.size() == pb_in.size()) pb_in = paw_out_;
@@ -378,8 +379,11 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
         // D_ij = D0_ij + int V_eff Q_ij with the input potential
         aug_->screened_d(veff, dmat_);
         if (paw_) {
-          ScopedTimer paw_timer(dev_, "PAW one-centre energy and D1");
-          pe_in = paw_->evaluate(pb_in, &pd1);
+          // (in single precision for a single-precision solve, where the device's double precision is slow;
+          // a repeated step that leaves single precision takes it again in double, below)
+          d1_single = single && paw_->single_ok();
+          ScopedTimer paw_timer(dev_, d1_single ? "PAW one-centre energy and D1 (single)" : "PAW one-centre energy and D1");
+          pe_in = paw_->evaluate(pb_in, &pd1, d1_single);
           paw_->symmetrize(pd1);
           d1_in = paw_->dot(pd1, pb_in);
           for (std::size_t i = 0; i < dmat_.size(); ++i) dmat_[i] += pd1[i];
@@ -580,6 +584,18 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
         promote_();
         single = false;
         waves_single_ = false;
+        if (opt.fp32_mix_reset >= 2) mixer.reset(true);
+        if (d1_single) {
+          // the double-precision solve at this potential takes the one-centre D1 in double precision
+          ScopedTimer paw_timer(dev_, "PAW one-centre energy and D1");
+          for (std::size_t i = 0; i < dmat_.size(); ++i) dmat_[i] -= pd1[i];
+          pe_in = paw_->evaluate(pb_in, &pd1);
+          paw_->symmetrize(pd1);
+          d1_in = paw_->dot(pd1, pb_in);
+          for (std::size_t i = 0; i < dmat_.size(); ++i) dmat_[i] += pd1[i];
+          nonlocal_->set_dmat(dmat_);
+          d1_single = false;
+        }
       }
       continue;
     }
@@ -625,6 +641,8 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
         promote_();
         single = false;
         waves_single_ = false;
+        if (opt.fp32_mix_reset >= 2 || (opt.fp32_mix_reset == 1 && stalled && rho_err >= opt.fp32_until))
+          mixer.reset(true);
       }
     }
   }

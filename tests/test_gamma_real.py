@@ -112,6 +112,37 @@ def test_the_fused_x_transform_equals_the_library_one(n1):
             assert np.all(got[:, :, -1] == 0)  # the padding stays empty
 
 
+@pytest.mark.parametrize("n1", [16, 18, 20, 24, 25, 27, 30, 32, 36, 40, 45, 48, 50, 54, 60, 64, 72, 75, 80, 81, 90,
+                                96, 100, 108])
+def test_the_fused_density_of_real_wavefunctions_equals_the_library_one(n1):
+    # the y-z transforms of the occupied slabs and the x transforms adding the weighted squares into partial
+    # densities, two wavefunctions to a grid (rho) or one with its T psi (rho and tau), in both precisions
+    st = util.triclinic_sio()
+    ecut = next(e for e in (7.0, 4.0, 2.5, 1.5) if default_fft(e, st)[0] <= n1)
+    dims = dict(fft1=n1, fft2=default_fft(ecut, st)[1], fft3=default_fft(ecut, st)[2])
+    out = {}
+    coop = 2 if n1 % 2 == 0 and n1 >= 40 else 0
+    for fused, cp in {(2, 0), (2, coop), (0, 0)}:
+        with System(ecut=ecut, nspin=2, fft_batch=3, nbands=12, fft_fused=fused, fft_coop=cp, **dims, **st) as s:
+            assert s.get_i("fft1") == n1 and s.get_i("fft_prune") == 1 and s.get_i("fft_fused") == fused
+            rng = np.random.default_rng(79)
+            x = real_waves(s, 9, rng, 2)  # odd: the last wavefunction of a chunk stands alone in its grid
+            w = rng.uniform(0.0, 1.0, (2, 9))
+            w[0, 2:4] = 0.0  # a grid whose pair has no weight
+            w[0, 5] = 0.0  # a pair with one weight
+            w[1, 1] = -0.01  # (cold smearing has negative occupations)
+            inp = cat(w, x)
+            got = [s.op(op, inp, np.float64, (3, 2, s.nfft)) for op in ("density_gamma", "density_gamma32")]
+            # no atomics: the same sums bit for bit
+            assert np.array_equal(got[0], s.op("density_gamma", inp, np.float64, (3, 2, s.nfft)))
+            out[fused, cp] = got
+    for key in {(2, 0), (2, coop)}:
+        for k, (got, ref) in enumerate(zip(out[key], out[0, 0])):
+            for part in range(3):
+                scale = np.abs(ref[part]).max()
+                assert np.abs(got[part] - ref[part]).max() < (1e-13 if k == 0 else 1e-5) * scale, (n1, key, k, part)
+
+
 def test_the_fused_transform_is_the_default_where_the_transforms_are_pruned():
     st = util.triclinic_sio()
     d = default_fft(7.0, st)

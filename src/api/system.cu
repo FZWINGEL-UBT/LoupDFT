@@ -63,6 +63,7 @@ void System::set_d(const std::string& key, double v) {
   else if (key == "fp32_eig_floor_per_ecut") params.scf.fp32_eig_floor_per_ecut = v;
   else if (key == "max_top_occupation") params.scf.max_top_occupation = v;
   else if (key == "fp32_until") params.scf.fp32_until = v;
+  else if (key == "fp32_mix_reset") params.scf.fp32_mix_reset = static_cast<int>(v);
   else if (key.rfind("hubbard_u:", 0) == 0) {
     const std::size_t i = std::stoul(key.substr(10));
     if (hubbard_u.size() <= i) hubbard_u.resize(i + 1, 0.0);
@@ -126,6 +127,11 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "tail_ortho") params.tail_ortho = v;
   else if (key == "paw_device") params.paw_device = v;
   else if (key == "paw_device_share") params.paw_device_share = v;  // 0 or 1 given as integers
+  else if (key == "paw_single") {
+    LDFT_REQUIRE(v >= 0 && v <= 2, "paw_single is 0, 1 or 2");
+    params.paw_single = static_cast<int>(v);
+    if (paw) paw->set_single(params.paw_single);
+  }
   else if (key == "tail_rot") {
     LDFT_REQUIRE(v >= 0 && v <= 2, "tail_rot is 0, 1 or 2");
     params.tail_rot = static_cast<int>(v);
@@ -417,6 +423,7 @@ void System::commit() {
     if (paw->active()) {
       paw->set_symmetry(symmetry, lat);
       if (params.paw_device) paw->set_device(dev.get(), params.paw_device_share);
+      paw->set_single(params.paw_single);
     } else {
       paw.reset();
     }
@@ -898,6 +905,8 @@ i64 System::get_i(const std::string& key) const {
     return f64 && w.coop<double>() ? 2 : f32 && w.coop<float>() ? 1 : 0;
   }
   if (key == "ultrasoft") return ultrasoft ? 1 : 0;
+  // 1: the single-precision SCF steps take the PAW one-centre terms in single precision (paw_single)
+  if (key == "paw_single") return paw && paw->single_ok() ? 1 : 0;
   if (key == "fft_batch") return wfft->batch();
   if (key == "nspecies") return static_cast<i64>(species.size());
   if (key.rfind("npw:", 0) == 0) return basis->npw(std::stoi(key.substr(4)));

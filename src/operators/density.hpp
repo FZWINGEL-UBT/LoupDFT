@@ -45,6 +45,11 @@ class DensityBuilder {
   // device lambdas).
   template <class R>
   void build_fused_k(const Cplx<R>* x, const double* weight, int nband, double* rho, double* tau);
+  // Real wavefunctions on pruned grids (WaveFft::fused): the boxes of to_real_gamma's y-z transforms, then
+  // the x transforms in registers adding the weighted squares (fused_x_density_gamma), the same bit for bit
+  // from run to run.
+  template <class R>
+  void build_fused_gamma(const Cplx<R>* x, const double* weight, int nband, double* rho, double* tau, int nused);
   // A grid of their own for the wavefunctions (see Hamiltonian::set_dual): build() then lets `on_small`
   // accumulate on the small grid, where the density and tau of the wavefunctions are exact, and carries
   // them to this builder's fine grid by their Fourier coefficients.

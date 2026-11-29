@@ -91,6 +91,9 @@ struct ScfOptions {
   // error falls below fp32_until or stops improving, then double precision to convergence.
   bool mixed_precision = true;
   double fp32_until = 1e-4;       // electrons per electron
+  // The mixer's history at the switch to double precision: 0 kept, 1 emptied (with the last input, so the
+  // next step is a plain one) when single precision is left because it stalled, 2 emptied at every switch.
+  int fp32_mix_reset = 0;
   double fp32_eig_floor = 2e-5;   // residual norm the single-precision solver is never asked to go below
   // ... nor below this times the plane-wave cutoff (Ha): the rounding of H x grows with the kinetic
   // energies. At 30 Ha a solve asked for 6e-5 improved to 8.5e-5 and then diverged (spin-polarised Fe,

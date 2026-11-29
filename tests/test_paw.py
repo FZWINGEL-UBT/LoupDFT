@@ -18,8 +18,8 @@ def si2(displaced=True):
     return dict(cell=util.fcc_primitive(10.26), species=[util.upf("Si_paw")], atom_species=[0, 0], frac=frac)
 
 
-def onecentre(s, bec):
-    raw = s.op("paw_onecentre", bec, np.float64, (5 + bec.size,))
+def onecentre(s, bec, op="paw_onecentre"):
+    raw = s.op(op, bec, np.float64, (5 + bec.size,))
     return raw[:5], raw[5:].reshape(bec.shape)
 
 
@@ -90,6 +90,50 @@ def test_one_centre_exchange_correlation_on_the_device_equals_the_host(element, 
         assert np.abs(dd - dh).max() < 1e-12 * np.abs(dh).max()
     # the split halves differ from all-device in the host atom's sums only
     assert np.abs(out[2][0] - out[1][0]).max() < 1e-12
+
+
+@pytest.mark.parametrize("element,nspin,xc", [("Si_paw", 1, "pbe_qe"), ("Si_paw", 2, "pbe_qe"), ("Fe_paw", 2, "pbe_qe"),
+                                              ("Si_paw", 1, "lda_pw_qe")])
+def test_one_centre_exchange_correlation_in_single_precision_is_close_to_double(element, nspin, xc):
+    # PawXcDevice in single precision (the single-precision SCF steps, paw_single) against double precision
+    k, w = util.monkhorst_pack(1, 1, 1)
+    more = {"nspin": 2, "start_mag:0": 0.3} if nspin == 2 else {}
+    st = dict(cell=util.fcc_primitive(10.26 if element == "Si_paw" else 6.8), species=[util.upf(element)],
+              atom_species=[0, 0], frac=np.array([[0.0, 0.0, 0.0], [0.27, 0.256, 0.246]]))
+    with System(kpts=k, weights=w, symmetry=False, ecut=15.0, ecut_rho=60.0, xc=xc,
+                nbands=8 if element == "Si_paw" else 24, paw_single=2, **more, **st) as s:
+        assert s.get_i("paw_single") == 1
+        nm, nat, ns = (int(x) for x in s.op("paw_info", np.zeros(0), np.float64, (3,)))
+        b0 = s.op("paw_starting_becsum", np.array([0.3 if nspin == 2 else 0.0]), np.float64, (ns, nat, nm, nm))
+        rng = np.random.default_rng(7)
+        a_ = rng.normal(scale=0.03, size=b0.shape)
+        b = b0 + a_ @ a_.swapaxes(-1, -2)
+        (e64, d64), (e32, d32) = onecentre(s, b), onecentre(s, b, "paw_onecentre32")
+    # the Hartree terms are the host's in both
+    assert e32[1] == e64[1] and e32[2] == e64[2]
+    for i in (3, 4):
+        assert abs(e32[i] - e64[i]) < 2e-6 * abs(e64[i]), (i, e32[i] - e64[i], e64[i])
+    assert np.abs(d32 - d64).max() < 2e-5 * np.abs(d64).max(), np.abs(d32 - d64).max() / np.abs(d64).max()
+    assert np.abs(d32 - d64).max() > 0  # (it is the other precision)
+
+
+def test_single_precision_one_centre_terms_leave_a_calculation_unchanged():
+    # the single-precision SCF steps with the one-centre terms in single precision (paw_single = 2) against
+    # double precision (0): the same converged energy, forces and stress
+    out = {}
+    for mode in (0, 2):
+        with System(kmesh=(2, 2, 2), symmetry=False, precision="mixed", profile=1, paw_single=mode, **BUILD,
+                    **si2()) as s:
+            assert s.get_i("paw_single") == (1 if mode else 0)
+            r = s.scf(**TIGHT)
+            assert r["converged"] and r["fp32_iterations"] >= 3
+            out[mode] = (r, s.forces_and_stress(), s.profile())
+    (d, fd, pd), (m, fm, pm) = out[0], out[2]
+    assert "PAW one-centre energy and D1 (single)" in pm and "PAW one-centre energy and D1 (single)" not in pd
+    assert abs(d["energy"] - m["energy"]) < 1e-9, d["energy"] - m["energy"]
+    assert abs(d["e_paw"] - m["e_paw"]) < 1e-8
+    assert np.abs(fd["forces"] - fm["forces"]).max() < 1e-7
+    assert np.abs(fd["stress"] - fm["stress"]).max() < 1e-9
 
 
 def test_symmetrised_becsum_has_the_site_symmetry():

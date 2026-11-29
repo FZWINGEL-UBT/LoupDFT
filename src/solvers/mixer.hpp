@@ -82,9 +82,11 @@ class Mixer {
   // lambdas, and the tests call it).
   int ldos_solve(const c64* b, c64* y, double tol = 1e-3, int max_iter = 30);
   int last_ldos_iterations() const { return last_ldos_it_; }
-  void reset() {
+  // Empties the history; forget_last also drops the previous input, so the next step is a plain one.
+  void reset(bool forget_last = false) {
     count_ = 0;
     head_ = 0;
+    if (forget_last) have_last_ = false;
   }
   int history_size() const { return count_; }
   // Weighted inner product (real part). Public because it holds a device lambda (nvcc refuses those in

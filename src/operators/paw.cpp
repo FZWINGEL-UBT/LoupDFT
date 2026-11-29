@@ -632,10 +632,10 @@ void PawOneCentre::add_d1(int a, const SpeciesData& P, bool ae, const double* vx
     }
 }
 
-PawEnergy PawOneCentre::evaluate(const std::vector<double>& bec, std::vector<double>* d) const {
+PawEnergy PawOneCentre::evaluate(const std::vector<double>& bec, std::vector<double>* d, bool single) const {
   LDFT_REQUIRE(bec.size() == size(), "PAW: becsum has the wrong size");
   if (d) d->assign(size(), 0.0);
-  if (gpu_) return evaluate_device(bec, d);
+  if (gpu_) return evaluate_device(bec, d, single && single_ok());
   // The atoms are independent: in parallel, each into its own energies and its own block of D, summed in
   // the atoms' order afterwards (the same sums at any thread count).
   std::vector<PawEnergy> per(natoms_);
@@ -670,7 +670,7 @@ PawEnergy PawOneCentre::atom_terms(int a, const std::vector<double>& bec, std::v
   return E;
 }
 
-PawEnergy PawOneCentre::evaluate_device(const std::vector<double>& bec, std::vector<double>* d) const {
+PawEnergy PawOneCentre::evaluate_device(const std::vector<double>& bec, std::vector<double>* d, bool single) const {
   // The parts (an atom's all-electron or pseudo terms) in groups of one species and kind: densities and
   // Hartree terms on the host in parallel, exchange and correlation of each group in one go on the device,
   // D1 on the host again, atom by atom (each its own block of D). Sums in the atoms' order, as on the host.
@@ -734,9 +734,10 @@ PawEnergy PawOneCentre::evaluate_device(const std::vector<double>& bec, std::vec
   std::vector<int> ndev(groups.size());
   for (std::size_t g = 0; g < groups.size(); ++g) {
     const int nc = static_cast<int>(groups[g].atoms.size());
-    ndev[g] = share_ >= 0.0 ? std::min(nc, std::max(0, static_cast<int>(std::lround(share_ * nc)))) : nc;
+    ndev[g] = share_ >= 0.0 && !single ? std::min(nc, std::max(0, static_cast<int>(std::lround(share_ * nc)))) : nc;
   }
-  if (share_ < 0.0) {
+  // (single precision: every part on the device, which is then far faster than the host's threads)
+  if (share_ < 0.0 && !single) {
     std::vector<double> cost;  // per part, in the list's order
     for (const Group& G : groups)
       cost.insert(cost.end(), G.atoms.size(), static_cast<double>(data_[G.sp].nx) * data_[G.sp].xc_end);
@@ -772,7 +773,7 @@ PawEnergy PawOneCentre::evaluate_device(const std::vector<double>& bec, std::vec
       dev.make_current();
       for (std::size_t g = 0; g < groups.size(); ++g) {
         Group& G = groups[g];
-        if (ndev[g] > 0) gpu_->run(G.sp, G.ae, ndev[g], G.rho.data(), G.exc.data(), d ? G.vxc.data() : nullptr);
+        if (ndev[g] > 0) gpu_->run(G.sp, G.ae, ndev[g], G.rho.data(), G.exc.data(), d ? G.vxc.data() : nullptr, single);
       }
     } catch (...) {
       dev_error = std::current_exception();
@@ -837,7 +838,9 @@ void PawOneCentre::set_device(Device* dev, double share) {
   share_ = 1.0;
   if (!dev || !active_) return;
   gpu_ = std::make_unique<PawXcDevice>(*dev, data_, nspin_, xc_, xc_lda_);
-  share_ = share >= 0.0 ? std::min(share, 1.0) : (dev->fp64_ratio() > 0 && dev->fp64_ratio() <= 4 ? 1.0 : -1.0);
+  const bool fast = dev->fp64_ratio() > 0 && dev->fp64_ratio() <= 4;
+  slow_fp64_ = !fast;
+  share_ = share >= 0.0 ? std::min(share, 1.0) : (fast ? 1.0 : -1.0);
 }
 
 PawOneCentre::~PawOneCentre() = default;

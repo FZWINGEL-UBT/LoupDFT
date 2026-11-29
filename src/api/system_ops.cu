@@ -377,9 +377,10 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     const c64* hx = expand_gamma(hxh, nb);
     d.download(out, hx, nspin * nb * np * 16);
     ham_g->set_potential(nullptr);
-  } else if (op == "density_gamma") {
+  } else if (op == "density_gamma" || op == "density_gamma32") {
     // real wavefunctions: in: weight[nspin][nb] doubles, then x on the full sphere (as apply_h_gamma);
     // out: rho[nspin][nfft], tau[nspin][nfft], then rho alone once more (built without tau: in pairs)
+    // (density_gamma32: from the half-sphere coefficients rounded to single precision)
     LDFT_REQUIRE(gamma_real, "density_gamma needs a system of real wavefunctions");
     const i64 np = basis->npw_pad();
     LDFT_REQUIRE(in_bytes % (nspin * (8 + np * 16)) == 0, "density_gamma: input size does not fit");
@@ -390,8 +391,16 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     auto* x = reinterpret_cast<c64*>(buf + nspin * nb * 8);
     c64* xh = contract_gamma(x, nb);
     double* rho = ar.alloc<double>(3 * nspin * n);
-    density_g->build(xh, w, nb, rho, rho + nspin * n);
-    density_g->build(xh, w, nb, rho + 2 * nspin * n);
+    if (op == "density_gamma") {
+      density_g->build(xh, w, nb, rho, rho + nspin * n);
+      density_g->build(xh, w, nb, rho + 2 * nspin * n);
+    } else {
+      const i64 nh = static_cast<i64>(nspin) * nb * basis_g->npw_pad();
+      c32* xs = ar.alloc<c32>(nh);
+      convert_complex(d, xh, xs, nh);
+      density_g->build(xs, w, nb, rho, rho + nspin * n);
+      density_g->build(xs, w, nb, rho + 2 * nspin * n);
+    }
     d.download(out, rho, 3 * nspin * n * 8);
   } else if (op == "paw_info") {
     // out: nmax, natoms, nspin (as doubles); the becsum arrays below are [nspin][natoms][nmax][nmax]
@@ -400,14 +409,15 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     const double info[3] = {static_cast<double>(paw->nmax()), static_cast<double>(natoms()),
                             static_cast<double>(nspin)};
     std::memcpy(out, info, 24);
-  } else if (op == "paw_onecentre") {
+  } else if (op == "paw_onecentre" || op == "paw_onecentre32") {
     // in: becsum; out: E_PAW, E_H(AE), E_H(PS), E_xc(AE), E_xc(PS), then D1 = dE_PAW / dB (unsymmetrised)
+    // (paw_onecentre32: as a single-precision SCF step evaluates it, PawOneCentre::set_single)
     LDFT_REQUIRE(paw != nullptr, "no PAW data sets in this system");
     const i64 nb = static_cast<i64>(paw->size()) * 8;
     need(nb, 40 + nb);
     std::vector<double> bec(paw->size()), d1;
     std::memcpy(bec.data(), in, nb);
-    const PawEnergy e = paw->evaluate(bec, &d1);
+    const PawEnergy e = paw->evaluate(bec, &d1, op == "paw_onecentre32");
     const double head[5] = {e.total, e.hartree_ae, e.hartree_ps, e.xc_ae, e.xc_ps};
     std::memcpy(out, head, 40);
     std::memcpy(static_cast<char*>(out) + 40, d1.data(), nb);

@@ -10,12 +10,17 @@ zeta vanish before the common subexpressions are sought (calculations with nspin
 
     python tools/xcgen/gen_xc.py            # rewrites src/operators/xc_generated.hpp
 
+The kernels are templates over the real type R (double everywhere but the PAW one-centre terms of the
+single-precision SCF steps, PawXcDevice): every literal is printed as R(...), so the double instances are
+the arithmetic of plain double code and the float ones have no double operation.
+
 Definitions and constants follow Libxc 7 (lda_x, lda_c_pw / pw_mod, lda_c_pz, gga_x_pbe, gga_c_pbe,
 mgga_x_r2scan, mgga_c_r2scan).
 """
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -223,8 +228,9 @@ def ec_r2scan(ra, rb, sigma, tau, branch):
 # ----------------------------------------------------------------------------------------------
 
 class Printer(C99CodePrinter):
-    """Prints only double-typed arithmetic. A math call with an integer argument (sqrt(3), pow(6, x))
-    resolves to a host-only library overload, which is undefined behaviour in device code."""
+    """Prints only floating-point arithmetic (emit then types the literals). A math call with an integer
+    argument (sqrt(3), pow(6, x)) resolves to a host-only library overload, which is undefined behaviour in
+    device code."""
 
     def _print_Integer(self, expr):
         return f"{int(expr)}.0"
@@ -246,18 +252,26 @@ def fold(expr):
     return expr.replace(lambda x: x.is_number and not x.is_Number, lambda x: sp.Float(x.evalf(34), 30))
 
 
+LITERAL = re.compile(r"(?<![\w.])(\d+\.\d*(?:[eE][-+]?\d+)?)")
+
+
+def typed(code):
+    """Every floating-point literal of printed code as R(literal)."""
+    return LITERAL.sub(r"R(\1)", code)
+
+
 def emit(name, args, expr, doc):
-    """C++ function computing expr and its first derivatives with respect to args."""
+    """C++ function template (real type R) computing expr and its first derivatives with respect to args."""
     exprs = [expr] + [sp.diff(expr, a) for a in args]
     repl, red = sp.cse(exprs, symbols=sp.numbered_symbols("t"), optimizations="basic")
     pr = Printer()
     outs = ["e"] + [f"d_{a}" for a in args]
-    sig = ", ".join(f"double {a}" for a in args) + ", " + ", ".join(f"double& {o}" for o in outs)
-    lines = [f"// {doc}", f"LDFT_HD inline void {name}({sig}) {{"]
+    sig = ", ".join(f"R {a}" for a in args) + ", " + ", ".join(f"R& {o}" for o in outs)
+    lines = [f"// {doc}", "template <class R>", f"LDFT_HD inline void {name}({sig}) {{"]
     for s, e in repl:
-        lines.append(f"  const double {s} = {pr.doprint(fold(e))};")
+        lines.append(f"  const R {s} = {typed(pr.doprint(fold(e)))};")
     for o, e in zip(outs, red):
-        lines.append(f"  {o} = {pr.doprint(fold(e))};")
+        lines.append(f"  {o} = {typed(pr.doprint(fold(e)))};")
     lines.append("}")
     text = "\n".join(lines) + "\n"
     assert "M_PI" not in text, name

@@ -254,7 +254,11 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
 - 29 Nov 2026: Quantum ESPRESSO's ortho-atomic Hubbard projectors with forces and stress (reverse mode
   through O^{-1/2}), gated against QE 7.6 for norm-conserving, ultrasoft and PAW data sets (section 10).
   456 tests. The density and tau of complex wavefunctions from the fused pruned transforms, without
-  atomics (section 9: Li54 2x2x2 -13% at equal steps). 480 tests.
+  atomics (section 9: Li54 2x2x2 -13% at equal steps). 480 tests. The PAW one-centre exchange and
+  correlation in single precision during the single-precision steps where double precision is slow
+  (section 10: 24 against 88 ms a call on Si64), the density of real wavefunctions from the fused
+  transforms (section 9: about neutral on the Ada card), the mixer's history at the precision switch
+  measured (section 10). 509 tests.
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -1104,6 +1108,17 @@ both trees): medians of 9 seeds (`tools/bench_seeds.py`), A -> B: si8 3x3x3 0.29
 both), fe 0.100 -> 0.098, lif8 3x3x3 0.216 -> 0.211, si8 r2SCAN 0.301 -> 0.285, lif8 r2SCAN 0.284 ->
 0.262 s (11.0 steps both); Li54 over 3 seeds 11.24 -> 10.82 s (15.7 and 16.3 steps).
 
+The density of real wavefunctions (Gamma) takes the same path (29 Nov 2026, evening): `to_real_gamma`'s
+y-z transforms alone, then `fused_x_density_gamma`, whose functor adds wa psi_a^2 + wb psi_b^2 of a grid
+psi_a + i psi_b, or wa psi^2 to rho and wa psi (T psi) to tau of a grid psi + i T psi; partials and fixed
+order as above (gated for all 24 lengths, both precisions, zero, one-sided and negative weights). On the
+Ada card it is about neutral (leeloo, two alternations of each tree, medians of three): Si64 ONCV PBE
+density 53 -> 49 ms per 10 calls, Si216 794 -> 785 ms per 11 calls, Si64 r2SCAN 121 -> 123 ms; the SCF
+times equal (0.74 / 0.72, 9.9-10.0, 0.91-0.92 s). In double precision the 108-point line transforms are
+bound by the 1/64-rate double arithmetic: about 0.14 ms per grid for Si216, as much as the memory traffic
+the fusion saves (cuFFT's transform along x does the same arithmetic). The gain is in the single-precision
+steps and on cards with fast double precision (A100: not measured yet).
+
 ## 10. Next stage (written 28 Nov 2026, evening)
 
 ### Ultrasoft, then PAW
@@ -1344,10 +1359,37 @@ Norm-conserving Si64 in the same cell (ONCV, real wavefunctions): 0.96 s.
   4.07 s, screened D 379 -> 88 ms (16 calls), density 108 -> 56 ms, stress 31 -> 16 ms, forces 10 -> 6 ms;
   energy to 1e-12 Ha, forces to 1e-9 Ha/Bohr. Suite: 445 passed (the QE gates of ultrasoft and PAW
   unchanged).
-- Next: the one-centre points are still 1.2 s; finer host tasks (a part's directions split in two: the
-  energy and the projections are sums over directions) would balance the two sides better (ideal about
-  51 ms a call against 62). Evaluating the functional in pairs of singles on Ada's single-precision units
-  is the larger lever, a project of its own. The remaining double-precision H X and S X of every solve.
+- The one-centre exchange and correlation in single precision for the single-precision SCF steps
+  (29 Nov 2026, evening; `paw_single`: 0 never, 1 where double precision is slow (fp64_ratio > 4, the
+  default), 2 always). The functionals (`xc_generated.hpp`, generated with `R` literals), the per-point
+  physics (`paw_xc_point.hpp`) and PawXcDevice's kernels are templates of the real type; the tables are
+  uploaded in both precisions, densities and the energy sums stay double. The single-precision kernel has
+  one double-precision instruction left (cuobjdump of the sm_89 build: 1 against 15367). In that mode all
+  parts go to the device (no host share). The double-precision steps and the final energy are unchanged;
+  a repeated step that leaves single precision evaluates D1 again in double. Single against double (two
+  atoms, random becsum): E_xc 1.3-2.1e-7 relative, D1 at most 1.1e-7 of its largest element (Si and Fe,
+  LDA and PBE, one and two spins), below the noise of the single-precision wavefunctions. Gated: 2e-6 and
+  2e-5 of those; a whole calculation with `paw_single` 0 and 2 agrees to 1e-9 Ha, 1e-7 Ha/Bohr.
+- Si64 PAW at Gamma on murphy: a single-precision call takes 24 ms against 88 ms (7 of 16 steps), SCF
+  4.05 -> 3.70 s at the same 16 steps (profile: one-centre 1.31 s -> 0.79 + 0.17 s). Over five seeds the
+  step counts split into two groups in both modes, 15-16 and 22-23 steps (paw_single 0: 15, 15, 15, 16,
+  22; 1: 15, 16, 18, 23, 23), which hides the gain in the medians (3.88 and 3.90 s). The long runs leave
+  single precision by the stall rule after 7-8 mixed single-precision steps; after the switch their
+  density error falls by a quarter a step for eight steps (the eigensolver at 0-1 iterations: the bands
+  are converged, the mixing stalls), against a factor 3 a step in the short runs, which leave by a
+  repeated step (that step is not mixed). See the mixer's history at the switch below.
+- The mixer's history at the switch to double precision (`fp32_mix_reset`, off by default). Emptying it
+  (with the last input, so the next step is a plain one) at every switch: Si64 PAW over 8 seeds 15-22 ->
+  15-17 steps (median 3.59 -> 3.53 s), but norm-conserving cells lose half a step to a step over 6 seeds
+  (si64 10.2 -> 11.2, lif64 11.0 -> 11.7, o2 11.2 -> 12.3; li54, si2 8x8x8, Si64 r2SCAN equal): there the
+  single-precision steps' differences are worth keeping. Only when single precision is left because it
+  stalled (1): every norm-conserving case identical (si64, lif64, li54, o2, si2, fe, si8 3x3x3, r2SCAN),
+  Si64 PAW one of four long runs fixed (10 seeds: 23 -> 16), the others leave by a repeated step. Being
+  measured on more augmented cells (PAW Si8 and Fe16, ultrasoft Au32) for a default that empties the
+  history at every switch with augmentation only.
+- Next: finer host tasks for the double-precision steps (a part's directions split in two: the energy and
+  the projections are sums over directions) would balance the two sides better (ideal about 51 ms a call
+  against 62). The remaining double-precision H X and S X of every solve.
 
 ### DFT+U with ultrasoft and PAW data sets (29 Nov 2026)
 

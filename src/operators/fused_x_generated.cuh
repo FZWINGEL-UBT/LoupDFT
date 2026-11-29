@@ -159,6 +159,27 @@ struct PairDensityOp {
   }
 };
 
+// Real wavefunctions two to a grid, f = psi_a + i psi_b: acc[x * yz] += wa psi_a^2 + wb psi_b^2. With tacc
+// (the meta-GGA term) the grid is f = psi + i T psi instead: acc += wa psi^2, tacc += wa psi (T psi).
+template <class R>
+struct GammaDensityOp {
+  double* acc;
+  double* tacc;
+  i64 yz;
+  double wa, wb;
+  __device__ __forceinline__ void operator()(Cplx<R> f, int x) const {
+    const double re = f.re, im = f.im;
+    if (tacc) {
+      if (wa != 0.0) {
+        acc[x * yz] += wa * (re * re);
+        tacc[x * yz] += wa * (re * im);
+      }
+    } else if (wa != 0.0 || wb != 0.0) {
+      acc[x * yz] += wa * (re * re) + wb * (im * im);
+    }
+  }
+};
+
 template <class R, class Op>
 __device__ __forceinline__ void fused_x_line_16(Cplx<R>* b, i64 pitch, int mx, const Op& op) {
   const Cplx<R> zero{0, 0};
@@ -16825,6 +16846,556 @@ void launch_density_pair(const Device& dev, int nx, const Cplx<R>* box, i64 nb, 
           const bool on = valid && j < nb;
           fused_x_inv_108(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,
                           PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});
+        }
+      });
+      return;
+    default:
+      LDFT_FAIL("no fused x transform of length " << nx);
+  }
+}
+
+// The density of real wavefunctions (box laid out [x][box][ny nz] as for launch_density): grid j holds
+// psi_a + i psi_b with the weights (w[2 j], w[2 j + 1]), or with tau (not null) psi + i T psi with the
+// weight w[2 j]; partial g of rho (rho, then part) and of tau (tau, then tpart) from the grids
+// j = g (mod ngroup), in that order. One thread (or lane group, coop) per (partial, y, z).
+template <class R>
+void launch_density_gamma(const Device& dev, int nx, const Cplx<R>* box, i64 nbox, i64 yz, int mx, double* rho,
+                          double* part, double* tau, double* tpart, int ngroup, i64 n, const double* w,
+                          bool coop) {
+  const i64 pitch = nbox * yz, lines = ngroup * yz;
+  const int rounds = static_cast<int>((nbox + ngroup - 1) / ngroup);
+  if (coop) {
+    switch (nx) {
+      case 40:
+        parallel_for(dev, 32 * ((lines + 7) / 8), [=] __device__(i64 i) {
+          const int lane = static_cast<int>(i & 31);
+          const i64 line = (i >> 5) * 8 + lane % 8;
+          const bool valid = line < lines;
+          const int g = valid ? static_cast<int>(line / yz) : 0;
+          const i64 ry = valid ? line % yz : 0;
+          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+          double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)
+          for (int r = 0; r < rounds; ++r) {
+            const i64 j = g + static_cast<i64>(r) * ngroup;
+            const bool on = valid && j < nbox;
+            coop_x_inv_40(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / 8,
+                           GammaDensityOp<R>{acc, tacc, yz, on ? w[2 * j] : 0.0, on ? w[2 * j + 1] : 0.0});
+          }
+        });
+        return;
+      case 48:
+        parallel_for(dev, 32 * ((lines + 7) / 8), [=] __device__(i64 i) {
+          const int lane = static_cast<int>(i & 31);
+          const i64 line = (i >> 5) * 8 + lane % 8;
+          const bool valid = line < lines;
+          const int g = valid ? static_cast<int>(line / yz) : 0;
+          const i64 ry = valid ? line % yz : 0;
+          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+          double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)
+          for (int r = 0; r < rounds; ++r) {
+            const i64 j = g + static_cast<i64>(r) * ngroup;
+            const bool on = valid && j < nbox;
+            coop_x_inv_48(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / 8,
+                           GammaDensityOp<R>{acc, tacc, yz, on ? w[2 * j] : 0.0, on ? w[2 * j + 1] : 0.0});
+          }
+        });
+        return;
+      case 50:
+        parallel_for(dev, 32 * ((lines + 15) / 16), [=] __device__(i64 i) {
+          const int lane = static_cast<int>(i & 31);
+          const i64 line = (i >> 5) * 16 + lane % 16;
+          const bool valid = line < lines;
+          const int g = valid ? static_cast<int>(line / yz) : 0;
+          const i64 ry = valid ? line % yz : 0;
+          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+          double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)
+          for (int r = 0; r < rounds; ++r) {
+            const i64 j = g + static_cast<i64>(r) * ngroup;
+            const bool on = valid && j < nbox;
+            coop_x_inv_50(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / 16,
+                           GammaDensityOp<R>{acc, tacc, yz, on ? w[2 * j] : 0.0, on ? w[2 * j + 1] : 0.0});
+          }
+        });
+        return;
+      case 54:
+        parallel_for(dev, 32 * ((lines + 15) / 16), [=] __device__(i64 i) {
+          const int lane = static_cast<int>(i & 31);
+          const i64 line = (i >> 5) * 16 + lane % 16;
+          const bool valid = line < lines;
+          const int g = valid ? static_cast<int>(line / yz) : 0;
+          const i64 ry = valid ? line % yz : 0;
+          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+          double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)
+          for (int r = 0; r < rounds; ++r) {
+            const i64 j = g + static_cast<i64>(r) * ngroup;
+            const bool on = valid && j < nbox;
+            coop_x_inv_54(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / 16,
+                           GammaDensityOp<R>{acc, tacc, yz, on ? w[2 * j] : 0.0, on ? w[2 * j + 1] : 0.0});
+          }
+        });
+        return;
+      case 60:
+        parallel_for(dev, 32 * ((lines + 7) / 8), [=] __device__(i64 i) {
+          const int lane = static_cast<int>(i & 31);
+          const i64 line = (i >> 5) * 8 + lane % 8;
+          const bool valid = line < lines;
+          const int g = valid ? static_cast<int>(line / yz) : 0;
+          const i64 ry = valid ? line % yz : 0;
+          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+          double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)
+          for (int r = 0; r < rounds; ++r) {
+            const i64 j = g + static_cast<i64>(r) * ngroup;
+            const bool on = valid && j < nbox;
+            coop_x_inv_60(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / 8,
+                           GammaDensityOp<R>{acc, tacc, yz, on ? w[2 * j] : 0.0, on ? w[2 * j + 1] : 0.0});
+          }
+        });
+        return;
+      case 64:
+        parallel_for(dev, 32 * ((lines + 7) / 8), [=] __device__(i64 i) {
+          const int lane = static_cast<int>(i & 31);
+          const i64 line = (i >> 5) * 8 + lane % 8;
+          const bool valid = line < lines;
+          const int g = valid ? static_cast<int>(line / yz) : 0;
+          const i64 ry = valid ? line % yz : 0;
+          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+          double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)
+          for (int r = 0; r < rounds; ++r) {
+            const i64 j = g + static_cast<i64>(r) * ngroup;
+            const bool on = valid && j < nbox;
+            coop_x_inv_64(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / 8,
+                           GammaDensityOp<R>{acc, tacc, yz, on ? w[2 * j] : 0.0, on ? w[2 * j + 1] : 0.0});
+          }
+        });
+        return;
+      case 72:
+        parallel_for(dev, 32 * ((lines + 7) / 8), [=] __device__(i64 i) {
+          const int lane = static_cast<int>(i & 31);
+          const i64 line = (i >> 5) * 8 + lane % 8;
+          const bool valid = line < lines;
+          const int g = valid ? static_cast<int>(line / yz) : 0;
+          const i64 ry = valid ? line % yz : 0;
+          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+          double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)
+          for (int r = 0; r < rounds; ++r) {
+            const i64 j = g + static_cast<i64>(r) * ngroup;
+            const bool on = valid && j < nbox;
+            coop_x_inv_72(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / 8,
+                           GammaDensityOp<R>{acc, tacc, yz, on ? w[2 * j] : 0.0, on ? w[2 * j + 1] : 0.0});
+          }
+        });
+        return;
+      case 80:
+        parallel_for(dev, 32 * ((lines + 7) / 8), [=] __device__(i64 i) {
+          const int lane = static_cast<int>(i & 31);
+          const i64 line = (i >> 5) * 8 + lane % 8;
+          const bool valid = line < lines;
+          const int g = valid ? static_cast<int>(line / yz) : 0;
+          const i64 ry = valid ? line % yz : 0;
+          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+          double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)
+          for (int r = 0; r < rounds; ++r) {
+            const i64 j = g + static_cast<i64>(r) * ngroup;
+            const bool on = valid && j < nbox;
+            coop_x_inv_80(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / 8,
+                           GammaDensityOp<R>{acc, tacc, yz, on ? w[2 * j] : 0.0, on ? w[2 * j + 1] : 0.0});
+          }
+        });
+        return;
+      case 90:
+        parallel_for(dev, 32 * ((lines + 15) / 16), [=] __device__(i64 i) {
+          const int lane = static_cast<int>(i & 31);
+          const i64 line = (i >> 5) * 16 + lane % 16;
+          const bool valid = line < lines;
+          const int g = valid ? static_cast<int>(line / yz) : 0;
+          const i64 ry = valid ? line % yz : 0;
+          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+          double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)
+          for (int r = 0; r < rounds; ++r) {
+            const i64 j = g + static_cast<i64>(r) * ngroup;
+            const bool on = valid && j < nbox;
+            coop_x_inv_90(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / 16,
+                           GammaDensityOp<R>{acc, tacc, yz, on ? w[2 * j] : 0.0, on ? w[2 * j + 1] : 0.0});
+          }
+        });
+        return;
+      case 96:
+        parallel_for(dev, 32 * ((lines + 7) / 8), [=] __device__(i64 i) {
+          const int lane = static_cast<int>(i & 31);
+          const i64 line = (i >> 5) * 8 + lane % 8;
+          const bool valid = line < lines;
+          const int g = valid ? static_cast<int>(line / yz) : 0;
+          const i64 ry = valid ? line % yz : 0;
+          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+          double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)
+          for (int r = 0; r < rounds; ++r) {
+            const i64 j = g + static_cast<i64>(r) * ngroup;
+            const bool on = valid && j < nbox;
+            coop_x_inv_96(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / 8,
+                           GammaDensityOp<R>{acc, tacc, yz, on ? w[2 * j] : 0.0, on ? w[2 * j + 1] : 0.0});
+          }
+        });
+        return;
+      case 100:
+        parallel_for(dev, 32 * ((lines + 7) / 8), [=] __device__(i64 i) {
+          const int lane = static_cast<int>(i & 31);
+          const i64 line = (i >> 5) * 8 + lane % 8;
+          const bool valid = line < lines;
+          const int g = valid ? static_cast<int>(line / yz) : 0;
+          const i64 ry = valid ? line % yz : 0;
+          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+          double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)
+          for (int r = 0; r < rounds; ++r) {
+            const i64 j = g + static_cast<i64>(r) * ngroup;
+            const bool on = valid && j < nbox;
+            coop_x_inv_100(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / 8,
+                           GammaDensityOp<R>{acc, tacc, yz, on ? w[2 * j] : 0.0, on ? w[2 * j + 1] : 0.0});
+          }
+        });
+        return;
+      case 108:
+        parallel_for(dev, 32 * ((lines + 7) / 8), [=] __device__(i64 i) {
+          const int lane = static_cast<int>(i & 31);
+          const i64 line = (i >> 5) * 8 + lane % 8;
+          const bool valid = line < lines;
+          const int g = valid ? static_cast<int>(line / yz) : 0;
+          const i64 ry = valid ? line % yz : 0;
+          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+          double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)
+          for (int r = 0; r < rounds; ++r) {
+            const i64 j = g + static_cast<i64>(r) * ngroup;
+            const bool on = valid && j < nbox;
+            coop_x_inv_108(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / 8,
+                           GammaDensityOp<R>{acc, tacc, yz, on ? w[2 * j] : 0.0, on ? w[2 * j + 1] : 0.0});
+          }
+        });
+        return;
+      default:
+        LDFT_FAIL("no lane-split x transform of length " << nx);
+    }
+  }
+  switch (nx) {
+    case 16:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+        for (i64 j = g; j < nbox; j += ngroup) {
+          const double wa = w[2 * j], wb = w[2 * j + 1];
+          if (wa != 0.0 || wb != 0.0)
+            fused_x_inv_16(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{acc, tacc, yz, wa, wb});
+        }
+      });
+      return;
+    case 18:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+        for (i64 j = g; j < nbox; j += ngroup) {
+          const double wa = w[2 * j], wb = w[2 * j + 1];
+          if (wa != 0.0 || wb != 0.0)
+            fused_x_inv_18(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{acc, tacc, yz, wa, wb});
+        }
+      });
+      return;
+    case 20:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+        for (i64 j = g; j < nbox; j += ngroup) {
+          const double wa = w[2 * j], wb = w[2 * j + 1];
+          if (wa != 0.0 || wb != 0.0)
+            fused_x_inv_20(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{acc, tacc, yz, wa, wb});
+        }
+      });
+      return;
+    case 24:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+        for (i64 j = g; j < nbox; j += ngroup) {
+          const double wa = w[2 * j], wb = w[2 * j + 1];
+          if (wa != 0.0 || wb != 0.0)
+            fused_x_inv_24(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{acc, tacc, yz, wa, wb});
+        }
+      });
+      return;
+    case 25:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+        for (i64 j = g; j < nbox; j += ngroup) {
+          const double wa = w[2 * j], wb = w[2 * j + 1];
+          if (wa != 0.0 || wb != 0.0)
+            fused_x_inv_25(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{acc, tacc, yz, wa, wb});
+        }
+      });
+      return;
+    case 27:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+        for (i64 j = g; j < nbox; j += ngroup) {
+          const double wa = w[2 * j], wb = w[2 * j + 1];
+          if (wa != 0.0 || wb != 0.0)
+            fused_x_inv_27(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{acc, tacc, yz, wa, wb});
+        }
+      });
+      return;
+    case 30:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+        for (i64 j = g; j < nbox; j += ngroup) {
+          const double wa = w[2 * j], wb = w[2 * j + 1];
+          if (wa != 0.0 || wb != 0.0)
+            fused_x_inv_30(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{acc, tacc, yz, wa, wb});
+        }
+      });
+      return;
+    case 32:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+        for (i64 j = g; j < nbox; j += ngroup) {
+          const double wa = w[2 * j], wb = w[2 * j + 1];
+          if (wa != 0.0 || wb != 0.0)
+            fused_x_inv_32(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{acc, tacc, yz, wa, wb});
+        }
+      });
+      return;
+    case 36:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+        for (i64 j = g; j < nbox; j += ngroup) {
+          const double wa = w[2 * j], wb = w[2 * j + 1];
+          if (wa != 0.0 || wb != 0.0)
+            fused_x_inv_36(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{acc, tacc, yz, wa, wb});
+        }
+      });
+      return;
+    case 40:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+        for (i64 j = g; j < nbox; j += ngroup) {
+          const double wa = w[2 * j], wb = w[2 * j + 1];
+          if (wa != 0.0 || wb != 0.0)
+            fused_x_inv_40(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{acc, tacc, yz, wa, wb});
+        }
+      });
+      return;
+    case 45:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+        for (i64 j = g; j < nbox; j += ngroup) {
+          const double wa = w[2 * j], wb = w[2 * j + 1];
+          if (wa != 0.0 || wb != 0.0)
+            fused_x_inv_45(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{acc, tacc, yz, wa, wb});
+        }
+      });
+      return;
+    case 48:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+        for (i64 j = g; j < nbox; j += ngroup) {
+          const double wa = w[2 * j], wb = w[2 * j + 1];
+          if (wa != 0.0 || wb != 0.0)
+            fused_x_inv_48(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{acc, tacc, yz, wa, wb});
+        }
+      });
+      return;
+    case 50:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+        for (i64 j = g; j < nbox; j += ngroup) {
+          const double wa = w[2 * j], wb = w[2 * j + 1];
+          if (wa != 0.0 || wb != 0.0)
+            fused_x_inv_50(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{acc, tacc, yz, wa, wb});
+        }
+      });
+      return;
+    case 54:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+        for (i64 j = g; j < nbox; j += ngroup) {
+          const double wa = w[2 * j], wb = w[2 * j + 1];
+          if (wa != 0.0 || wb != 0.0)
+            fused_x_inv_54(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{acc, tacc, yz, wa, wb});
+        }
+      });
+      return;
+    case 60:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+        for (i64 j = g; j < nbox; j += ngroup) {
+          const double wa = w[2 * j], wb = w[2 * j + 1];
+          if (wa != 0.0 || wb != 0.0)
+            fused_x_inv_60(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{acc, tacc, yz, wa, wb});
+        }
+      });
+      return;
+    case 64:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+        for (i64 j = g; j < nbox; j += ngroup) {
+          const double wa = w[2 * j], wb = w[2 * j + 1];
+          if (wa != 0.0 || wb != 0.0)
+            fused_x_inv_64(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{acc, tacc, yz, wa, wb});
+        }
+      });
+      return;
+    case 72:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+        for (i64 j = g; j < nbox; j += ngroup) {
+          const double wa = w[2 * j], wb = w[2 * j + 1];
+          if (wa != 0.0 || wb != 0.0)
+            fused_x_inv_72(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{acc, tacc, yz, wa, wb});
+        }
+      });
+      return;
+    case 75:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+        for (i64 j = g; j < nbox; j += ngroup) {
+          const double wa = w[2 * j], wb = w[2 * j + 1];
+          if (wa != 0.0 || wb != 0.0)
+            fused_x_inv_75(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{acc, tacc, yz, wa, wb});
+        }
+      });
+      return;
+    case 80:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+        for (i64 j = g; j < nbox; j += ngroup) {
+          const double wa = w[2 * j], wb = w[2 * j + 1];
+          if (wa != 0.0 || wb != 0.0)
+            fused_x_inv_80(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{acc, tacc, yz, wa, wb});
+        }
+      });
+      return;
+    case 81:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+        for (i64 j = g; j < nbox; j += ngroup) {
+          const double wa = w[2 * j], wb = w[2 * j + 1];
+          if (wa != 0.0 || wb != 0.0)
+            fused_x_inv_81(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{acc, tacc, yz, wa, wb});
+        }
+      });
+      return;
+    case 90:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+        for (i64 j = g; j < nbox; j += ngroup) {
+          const double wa = w[2 * j], wb = w[2 * j + 1];
+          if (wa != 0.0 || wb != 0.0)
+            fused_x_inv_90(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{acc, tacc, yz, wa, wb});
+        }
+      });
+      return;
+    case 96:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+        for (i64 j = g; j < nbox; j += ngroup) {
+          const double wa = w[2 * j], wb = w[2 * j + 1];
+          if (wa != 0.0 || wb != 0.0)
+            fused_x_inv_96(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{acc, tacc, yz, wa, wb});
+        }
+      });
+      return;
+    case 100:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+        for (i64 j = g; j < nbox; j += ngroup) {
+          const double wa = w[2 * j], wb = w[2 * j + 1];
+          if (wa != 0.0 || wb != 0.0)
+            fused_x_inv_100(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{acc, tacc, yz, wa, wb});
+        }
+      });
+      return;
+    case 108:
+      parallel_for(dev, lines, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i / yz);
+        const i64 ry = i % yz;
+        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;
+        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;
+        for (i64 j = g; j < nbox; j += ngroup) {
+          const double wa = w[2 * j], wb = w[2 * j + 1];
+          if (wa != 0.0 || wb != 0.0)
+            fused_x_inv_108(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{acc, tacc, yz, wa, wb});
         }
       });
       return;

@@ -21,69 +21,70 @@ namespace ldft {
 
 // n[s]: the spin densities with their share of the core (n[0] alone for ns = 1). With gga, g[3 s + c]: their
 // gradients (c: r, phi, theta). Returns the energy density; v[s] = d e / d n_s and, with gga,
-// h[3 s + c] = r2 d e / d (grad n_s)_c, the theta part also times ist = 1 / sin theta.
-LDFT_HD inline double paw_xc_point(int ns, bool gga, int xc, int xc_lda, const double* n, const double* g, double r2,
-                                   double ist, double* v, double* h) {
+// h[3 s + c] = r2 d e / d (grad n_s)_c, the theta part also times ist = 1 / sin theta. R = double, or float
+// for the single-precision SCF steps (PawXcDevice).
+template <class R>
+LDFT_HD inline R paw_xc_point(int ns, bool gga, int xc, int xc_lda, const R* n, const R* g, R r2, R ist, R* v, R* h) {
   for (int s = 0; s < ns; ++s) {
-    v[s] = 0.0;
-    if (gga) h[3 * s] = h[3 * s + 1] = h[3 * s + 2] = 0.0;
+    v[s] = R(0);
+    if (gga) h[3 * s] = h[3 * s + 1] = h[3 * s + 2] = R(0);
   }
   if (ns == 1) {
-    const double nn = n[0], an = std::fabs(nn);
-    if (an <= 1e-10) return 0.0;
-    double sigma = 0.0;
+    const R nn = n[0], an = fabs(nn);
+    if (an <= R(1e-10)) return R(0);
+    R sigma = R(0);
     if (gga) sigma = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
-    if (!gga || an <= 1e-6 || sigma <= 1e-10) {
-      const XcPoint p = xc_point_unpolarised(xc_lda, an, 0.0);
+    if (!gga || an <= R(1e-6) || sigma <= R(1e-10)) {
+      const XcPointT<R> p = xc_point_unpolarised(xc_lda, an, R(0));
       v[0] = p.vra;
-      return nn < 0.0 ? -p.e : p.e;
+      return nn < R(0) ? -p.e : p.e;
     }
-    const XcPoint p = xc_point_unpolarised(xc, an, sigma);
-    double e = p.e;
-    if (nn < 0.0) e -= 2.0 * xc_point_unpolarised(xc_lda, an, 0.0).e;
+    const XcPointT<R> p = xc_point_unpolarised(xc, an, sigma);
+    R e = p.e;
+    if (nn < R(0)) e -= R(2) * xc_point_unpolarised(xc_lda, an, R(0)).e;
     v[0] = p.vra;
-    const double v2 = (p.vsaa + 0.5 * p.vsab) * r2;
+    const R v2 = (p.vsaa + R(0.5) * p.vsab) * r2;
     h[0] = v2 * g[0];
     h[1] = v2 * g[1];
     h[2] = v2 * g[2] * ist;
     return e;
   }
-  const double na = n[0], nb = n[1];
-  const double nt = na + nb, an = std::fabs(nt);
-  if (an <= 1e-10) return 0.0;
-  const double z = std::fmin(std::fmax((na - nb) / an, -1.0), 1.0);
-  const XcPoint pl = xc_point(xc_lda, 0.5 * (1.0 + z) * an, 0.5 * (1.0 - z) * an, 0.0, 0.0, 0.0);
-  double e = nt < 0.0 ? -pl.e : pl.e;
-  double va = pl.vra, vb = pl.vrb;
+  const R na = n[0], nb = n[1];
+  const R nt = na + nb, an = fabs(nt);
+  if (an <= R(1e-10)) return R(0);
+  const R z = fmin(fmax((na - nb) / an, R(-1)), R(1));
+  const XcPointT<R> pl = xc_point(xc_lda, R(0.5) * (R(1) + z) * an, R(0.5) * (R(1) - z) * an, R(0), R(0), R(0));
+  R e = nt < R(0) ? -pl.e : pl.e;
+  R va = pl.vra, vb = pl.vrb;
   if (gga) {
-    const double* ga = g;
-    const double* gb = g + 3;
-    double ha[3] = {0.0, 0.0, 0.0}, hb[3] = {0.0, 0.0, 0.0};  // d e / d grad n_s
-    const double saa = ga[0] * ga[0] + ga[1] * ga[1] + ga[2] * ga[2];
-    const double sbb = gb[0] * gb[0] + gb[1] * gb[1] + gb[2] * gb[2];
-    if (nt > 1e-10) {
+    const R* ga = g;
+    const R* gb = g + 3;
+    R ha[3] = {R(0), R(0), R(0)}, hb[3] = {R(0), R(0), R(0)};  // d e / d grad n_s
+    const R saa = ga[0] * ga[0] + ga[1] * ga[1] + ga[2] * ga[2];
+    const R sbb = gb[0] * gb[0] + gb[1] * gb[1] + gb[2] * gb[2];
+    if (nt > R(1e-10)) {
       // E_x[n_s] = E_x[2 n_s] / 2
       for (int s = 0; s < 2; ++s) {
-        const double rs = s == 0 ? na : nb, ss = s == 0 ? saa : sbb;
-        if (rs <= 1e-10 || std::sqrt(ss) <= 1e-10) continue;
-        double ep, dp, sp, el, dl;
-        xcg_gga_x_pbe(2.0 * rs, 4.0 * ss, ep, dp, sp);
-        xcg_lda_x(2.0 * rs, el, dl);
-        e += 0.5 * (ep - el);
-        double* hs = s == 0 ? ha : hb;
-        const double* gs = s == 0 ? ga : gb;
+        const R rs = s == 0 ? na : nb, ss = s == 0 ? saa : sbb;
+        if (rs <= R(1e-10) || sqrt(ss) <= R(1e-10)) continue;
+        R ep, dp, sp, el, dl;
+        xcg_gga_x_pbe(R(2) * rs, R(4) * ss, ep, dp, sp);
+        xcg_lda_x(R(2) * rs, el, dl);
+        e += R(0.5) * (ep - el);
+        R* hs = s == 0 ? ha : hb;
+        const R* gs = s == 0 ? ga : gb;
         (s == 0 ? va : vb) += dp - dl;
-        for (int c = 0; c < 3; ++c) hs[c] += 4.0 * sp * gs[c];
+        for (int c = 0; c < 3; ++c) hs[c] += R(4) * sp * gs[c];
       }
     }
-    if (nt > 1e-6) {
-      double zc = (na - nb) / nt;
-      const double gt[3] = {ga[0] + gb[0], ga[1] + gb[1], ga[2] + gb[2]};
-      const double st = gt[0] * gt[0] + gt[1] * gt[1] + gt[2] * gt[2];
-      if (std::fabs(zc) <= 1.0 && std::sqrt(st) > 1e-6) {
-        zc = std::fmin(std::fmax(zc, -(1.0 - 1e-6)), 1.0 - 1e-6);
-        const double ca = 0.5 * (1.0 + zc) * nt, cb = 0.5 * (1.0 - zc) * nt;
-        double ep, da, db, ds, el, la, lb;
+    if (nt > R(1e-6)) {
+      R zc = (na - nb) / nt;
+      const R gt[3] = {ga[0] + gb[0], ga[1] + gb[1], ga[2] + gb[2]};
+      const R st = gt[0] * gt[0] + gt[1] * gt[1] + gt[2] * gt[2];
+      if (fabs(zc) <= R(1) && sqrt(st) > R(1e-6)) {
+        zc = fmin(fmax(zc, -(R(1) - R(1e-6))), R(1) - R(1e-6));
+        const R ca = R(0.5) * (R(1) + zc) * nt, cb = R(0.5) * (R(1) - zc) * nt;
+        R ep, da, db, ds, el, la, lb;
         if (xc == kXcPbe) {
           xcg_gga_c_pbe(ca, cb, st, ep, da, db, ds);
           xcg_lda_c_pw(ca, cb, el, la, lb);
@@ -95,13 +96,13 @@ LDFT_HD inline double paw_xc_point(int ns, bool gga, int xc, int xc_lda, const d
         va += da - la;
         vb += db - lb;
         for (int c = 0; c < 3; ++c) {
-          ha[c] += 2.0 * ds * gt[c];
-          hb[c] += 2.0 * ds * gt[c];
+          ha[c] += R(2) * ds * gt[c];
+          hb[c] += R(2) * ds * gt[c];
         }
       }
     }
     for (int c = 0; c < 3; ++c) {
-      const double f = (c == 2 ? ist : 1.0) * r2;
+      const R f = (c == 2 ? ist : R(1)) * r2;
       h[c] = ha[c] * f;
       h[3 + c] = hb[c] * f;
     }

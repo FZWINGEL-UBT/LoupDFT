@@ -93,6 +93,10 @@ struct SystemParams {
   // the device's fraction of the one-centre points, the host's threads taking the rest at the same time;
   // negative: automatic, by the device's double-precision speed and a cost model (PawOneCentre::set_device)
   double paw_device_share = -1.0;
+  // the one-centre exchange and correlation of the single-precision SCF steps in single precision on the
+  // device: 0 never, 1 where its double precision is slow (fp64_ratio > 4), 2 on any device
+  // (PawOneCentre::set_single)
+  int paw_single = 1;
   // real wavefunctions: transforms that skip the x slabs outside the wavefunction sphere (1) or full ones (0)
   int fft_prune = 1;
   // x transforms in registers with the local product: 0 never, 1 single precision, 2 both (RTX 4000 Ada,

@@ -39,8 +39,9 @@ This is research code under construction. Read "What is not built" before relyin
 - Wavefunction transforms on the slabs their plane-wave sphere occupies, with the transforms along one axis
   and the product with the potential in generated register kernels (`fft_fused`; any k-points, with the
   meta-GGA term; grids whose first length is not among the generated ones take the library transforms).
-  The density and kinetic energy density of complex wavefunctions come from the same transforms, for the
-  wavefunctions whose weight is not zero, summed in a fixed order (the same bits from run to run).
+  The density and kinetic energy density come from the same transforms (real wavefunctions two to a
+  transform, complex ones for the wavefunctions whose weight is not zero), summed in a fixed order (the
+  same bits from run to run).
 - Warm restarts: when only the atoms move, `System.set_positions` keeps the basis, the wavefunctions and a
   density (and kinetic energy density) extrapolated from the last geometries. When the cell changes a
   little, a new system takes over the old one's converged wavefunctions (`System.adopt`; the ASE
@@ -167,8 +168,9 @@ A file includes only its own layer and lower ones (`tools/check_layers.py`). The
   ESPRESSO on Au (ultrasoft), Si and ferromagnetic Fe2 (PAW, JTH 1.1), with DFT+U on Au 5d and Fe 3d. They
   take the precision schedule and real wavefunctions at Gamma like norm-conserving ones. The PAW one-centre
   exchange and correlation runs on the device, shared with the host's threads where the device's double
-  precision is slow. On the RTX 4000 Ada the one-centre terms still take 1.2 s of a 4.1 s SCF for 64 Si
-  atoms at Gamma (0.76 s norm-conserving).
+  precision is slow, and in single precision during the single-precision SCF steps there (`paw_single`).
+  On the RTX 4000 Ada the one-centre terms still take about 1 s of a 3.7 s SCF for 64 Si atoms at Gamma
+  (0.76 s norm-conserving).
 - Hubbard projectors other than "atomic" and "ortho-atomic" (Wannier functions, "norm-atomic"), DFT+U+V,
   and Hubbard background shells.
 - The randomised orthogonalisation ladder, CUDA Graphs, a device Ewald sum (the host sum is computed once

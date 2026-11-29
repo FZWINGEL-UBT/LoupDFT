@@ -33,6 +33,10 @@ void DensityBuilder::build(const Cplx<R>* x, const double* weight, int nband, do
   if (tau) dev_.zero(tau, static_cast<std::size_t>(nspin_) * n * sizeof(double));
   // chunks never straddle a spin boundary, so each chunk adds into one spin channel
   const i64 per_spin = static_cast<i64>(nk) * nband;
+  if (basis_.gamma_half() && wfft_.template fused<R>()) {
+    build_fused_gamma(x, weight, nband, rho, tau, nused);
+    return;
+  }
   if (basis_.gamma_half()) {
     const bool with_tau = tau != nullptr;
     const int per_chunk = with_tau ? batch : 2 * batch;
@@ -201,6 +205,68 @@ void DensityBuilder::build_fused_k(const Cplx<R>* x, const double* weight, int n
   }
 }
 
+template <class R>
+void DensityBuilder::build_fused_gamma(const Cplx<R>* x, const double* weight, int nband, double* rho, double* tau,
+                                       int nused) {
+  const i64 n = basis_.nfft();
+  const int nx = wfft_.fft().n1(), mx = wfft_.gamma_mx();
+  const i64 yz = n / nx;
+  const double inv_vol = 1.0 / basis_.lattice().volume();
+  const bool with_tau = tau != nullptr;
+  // two wavefunctions to a box, or one with its T psi
+  const int per_chunk = with_tau ? wfft_.batch() : 2 * wfft_.batch();
+  const int used = nused >= 0 && nused < nband ? nused : nband;
+  if (used == 0) return;
+  const int most = std::min(per_chunk, used);
+  const int maxbox = with_tau ? most : (most + 1) / 2;
+  // partial densities as for complex wavefunctions: about 64 Ki (y, z) lines, at most 8, at most a chunk's boxes
+  const int ngroup = static_cast<int>(std::max<i64>(1, std::min<i64>({8, maxbox, (65536 + yz - 1) / yz})));
+  const std::size_t npart = static_cast<std::size_t>(ngroup - 1) * n;
+  ArenaScope scope(dev_.arena());
+  double* part = ngroup > 1 ? dev_.arena().alloc<double>((with_tau ? 2 : 1) * npart) : nullptr;
+  double* tpart = part && with_tau ? part + npart : nullptr;
+  double* d_w = dev_.arena().alloc<double>(2 * static_cast<std::size_t>(maxbox));
+  const Cplx<R>* box = wfft_.template box<R>();
+  const bool coop = wfft_.template coop<R>();
+  for (int s = 0; s < nspin_; ++s) {
+    double* rho_s = rho + s * n;
+    double* tau_s = with_tau ? tau + s * n : nullptr;
+    if (part) dev_.zero(part, (with_tau ? 2 : 1) * npart * sizeof(double));
+    // (one k-point: the spin's bands are w0 = s nband ..., and the zero-weight tail is skipped)
+    const i64 end = static_cast<i64>(s) * nband + used;
+    for (i64 w0 = static_cast<i64>(s) * nband; w0 < end; w0 += per_chunk) {
+      const int nb = static_cast<int>(std::min<i64>(per_chunk, end - w0));
+      const int nbox = with_tau ? nb : (nb + 1) / 2;
+      wfft_.to_real_gamma(x, w0, nb, nband, with_tau, true);
+      parallel_for(dev_, nbox, [=] __device__(i64 j) {
+        if (with_tau) {
+          d_w[2 * j] = weight[w0 + j] * inv_vol;
+          d_w[2 * j + 1] = 0.0;
+        } else {
+          d_w[2 * j] = weight[w0 + 2 * j] * inv_vol;
+          d_w[2 * j + 1] = 2 * j + 1 < nb ? weight[w0 + 2 * j + 1] * inv_vol : 0.0;
+        }
+      });
+      fused_x_density_gamma(dev_, nx, box, nbox, yz, mx, rho_s, part, tau_s, tpart, ngroup, d_w, coop);
+    }
+    if (part) {
+      // the partials in a fixed order
+      parallel_for(dev_, n, [=] __device__(i64 r) {
+        double acc = rho_s[r];
+        for (int g = 1; g < ngroup; ++g) acc += part[(g - 1) * n + r];
+        rho_s[r] = acc;
+        if (!tpart) return;
+        double acc_t = tau_s[r];
+        for (int g = 1; g < ngroup; ++g) acc_t += tpart[(g - 1) * n + r];
+        tau_s[r] = acc_t;
+      });
+    }
+    if (with_tau) wfft_.add_laplacian(rho_s, tau_s, 0.25);
+  }
+}
+
+template void DensityBuilder::build_fused_gamma<double>(const c64*, const double*, int, double*, double*, int);
+template void DensityBuilder::build_fused_gamma<float>(const c32*, const double*, int, double*, double*, int);
 template void DensityBuilder::build_fused_k<double>(const c64*, const double*, int, double*, double*);
 template void DensityBuilder::build_fused_k<float>(const c32*, const double*, int, double*, double*);
 template void DensityBuilder::build<double>(const c64*, const double*, int, double*, double*, int);

@@ -7,8 +7,11 @@
 //
 // xc_point takes two spin densities; xc_point_unpolarised is the same evaluation for equal ones, from the
 // total density, with exchange evaluated once and correlation at zero polarisation (about half the work).
+// Both are templates over the real type R: double everywhere, float for the PAW one-centre terms of the
+// single-precision SCF steps (PawXcDevice), where the meta-GGA has no kernels (it gives zero).
 #pragma once
 #include <cmath>
+#include <type_traits>
 
 #include "core/types.hpp"
 #include "operators/xc_generated.hpp"
@@ -30,12 +33,14 @@ LDFT_HD inline bool xc_is_mgga(int id) { return id == kXcR2scan; }
 // The functional needs density gradients (GGAs and meta-GGAs).
 LDFT_HD inline bool xc_is_gga(int id) { return id == kXcPbe || id == kXcPbeQe || xc_is_mgga(id); }
 
-struct XcPoint {
-  double e;                 // energy density per volume
-  double vra, vrb;          // d e / d rho_up, d rho_dn
-  double vsaa, vsab, vsbb;  // d e / d sigma_upup, sigma_updn, sigma_dndn
-  double vta, vtb;          // d e / d tau_up, tau_dn
+template <class R>
+struct XcPointT {
+  R e;                 // energy density per volume
+  R vra, vrb;          // d e / d rho_up, d rho_dn
+  R vsaa, vsab, vsbb;  // d e / d sigma_upup, sigma_updn, sigma_dndn
+  R vta, vtb;          // d e / d tau_up, tau_dn
 };
+using XcPoint = XcPointT<double>;
 
 // Densities below this total are treated as vacuum (zero energy and potential).
 inline constexpr double kXcDensityThreshold = 1e-25;
@@ -70,50 +75,61 @@ LDFT_HD inline void xc_r2scan_c(double ra, double rb, double sigma, double tau, 
   db = dn - (1.0 + z) * (dz / rt);
 }
 
-LDFT_HD inline XcPoint xc_point(int id, double ra, double rb, double saa, double sab, double sbb, double ta = 0.0,
-                                double tb = 0.0) {
-  XcPoint p{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-  if (ra < 0.0) ra = 0.0;
-  if (rb < 0.0) rb = 0.0;
-  const double rt = ra + rb;
+template <class R>
+LDFT_HD inline XcPointT<R> xc_point(int id, R ra, R rb, R saa, R sab, R sbb, R ta = R(0), R tb = R(0)) {
+  constexpr bool dbl = std::is_same_v<R, double>;
+  XcPointT<R> p{R(0), R(0), R(0), R(0), R(0), R(0), R(0), R(0)};
+  if (ra < R(0)) ra = R(0);
+  if (rb < R(0)) rb = R(0);
+  const R rt = ra + rb;
   const bool gga = xc_is_gga(id), mgga = xc_is_mgga(id);
-  const double vacuum = mgga ? kXcMggaDensityThreshold : kXcDensityThreshold;
-  if (rt <= vacuum) return p;
-  if (saa < 0.0) saa = 0.0;
-  if (sbb < 0.0) sbb = 0.0;
-  if (ta < 0.0) ta = 0.0;
-  if (tb < 0.0) tb = 0.0;
+  const R vacuum = mgga ? R(kXcMggaDensityThreshold) : R(kXcDensityThreshold);
+  if (rt <= vacuum || (!dbl && mgga)) return p;
+  if (saa < R(0)) saa = R(0);
+  if (sbb < R(0)) sbb = R(0);
+  if (ta < R(0)) ta = R(0);
+  if (tb < R(0)) tb = R(0);
 
   // ---- exchange ----
-  if (ra > 0.5 * vacuum) {
-    double e, dr, ds = 0.0, dt = 0.0;
-    if (mgga) xc_r2scan_x(2.0 * ra, 4.0 * saa, 2.0 * ta, e, dr, ds, dt);
-    else if (gga) xcg_gga_x_pbe(2.0 * ra, 4.0 * saa, e, dr, ds);
-    else xcg_lda_x(2.0 * ra, e, dr);
-    p.e += 0.5 * e;
+  if (ra > R(0.5) * vacuum) {
+    R e, dr, ds = R(0), dt = R(0);
+    if constexpr (dbl) {
+      if (mgga) xc_r2scan_x(2.0 * ra, 4.0 * saa, 2.0 * ta, e, dr, ds, dt);
+      else if (gga) xcg_gga_x_pbe(R(2) * ra, R(4) * saa, e, dr, ds);
+      else xcg_lda_x(R(2) * ra, e, dr);
+    } else {
+      if (gga) xcg_gga_x_pbe(R(2) * ra, R(4) * saa, e, dr, ds);
+      else xcg_lda_x(R(2) * ra, e, dr);
+    }
+    p.e += R(0.5) * e;
     p.vra += dr;
-    p.vsaa += 2.0 * ds;
+    p.vsaa += R(2) * ds;
     p.vta += dt;
   }
-  if (rb > 0.5 * vacuum) {
-    double e, dr, ds = 0.0, dt = 0.0;
-    if (mgga) xc_r2scan_x(2.0 * rb, 4.0 * sbb, 2.0 * tb, e, dr, ds, dt);
-    else if (gga) xcg_gga_x_pbe(2.0 * rb, 4.0 * sbb, e, dr, ds);
-    else xcg_lda_x(2.0 * rb, e, dr);
-    p.e += 0.5 * e;
+  if (rb > R(0.5) * vacuum) {
+    R e, dr, ds = R(0), dt = R(0);
+    if constexpr (dbl) {
+      if (mgga) xc_r2scan_x(2.0 * rb, 4.0 * sbb, 2.0 * tb, e, dr, ds, dt);
+      else if (gga) xcg_gga_x_pbe(R(2) * rb, R(4) * sbb, e, dr, ds);
+      else xcg_lda_x(R(2) * rb, e, dr);
+    } else {
+      if (gga) xcg_gga_x_pbe(R(2) * rb, R(4) * sbb, e, dr, ds);
+      else xcg_lda_x(R(2) * rb, e, dr);
+    }
+    p.e += R(0.5) * e;
     p.vrb += dr;
-    p.vsbb += 2.0 * ds;
+    p.vsbb += R(2) * ds;
     p.vtb += dt;
   }
 
   // ---- correlation ---- (the polarisation is kept off |zeta| = 1, where d phi / d zeta diverges)
-  const double lo = 2.3e-16 * rt;
-  const double ca = ra < lo ? lo : ra, cb = rb < lo ? lo : rb;
-  double e = 0.0, da = 0.0, db = 0.0, ds = 0.0, dt = 0.0;
+  const R lo = R(2.3e-16) * rt;
+  const R ca = ra < lo ? lo : ra, cb = rb < lo ? lo : rb;
+  R e = R(0), da = R(0), db = R(0), ds = R(0), dt = R(0);
   switch (id) {
     case kXcLdaPz: {
-      const double rs = std::cbrt(3.0 / (4.0 * 3.14159265358979323846 * (ca + cb)));
-      if (rs >= 1.0) xcg_lda_c_pz_hi(ca, cb, e, da, db);
+      const R rs = cbrt(R(3) / (R(4) * R(3.14159265358979323846) * (ca + cb)));
+      if (rs >= R(1)) xcg_lda_c_pz_hi(ca, cb, e, da, db);
       else xcg_lda_c_pz_lo(ca, cb, e, da, db);
       break;
     }
@@ -122,11 +138,11 @@ LDFT_HD inline XcPoint xc_point(int id, double ra, double rb, double saa, double
     case kXcPbe:
     case kXcPbeQe:
     case kXcR2scan: {
-      double st = saa + 2.0 * sab + sbb;
-      if (st < 0.0) st = 0.0;
+      R st = saa + R(2) * sab + sbb;
+      if (st < R(0)) st = R(0);
       if (id == kXcPbe) xcg_gga_c_pbe(ca, cb, st, e, da, db, ds);
       else if (id == kXcPbeQe) xcg_gga_c_pbeqe(ca, cb, st, e, da, db, ds);
-      else xc_r2scan_c(ca, cb, st, ta + tb, e, da, db, ds, dt);
+      else if constexpr (dbl) xc_r2scan_c(ca, cb, st, ta + tb, e, da, db, ds, dt);
       break;
     }
     default: break;
@@ -135,7 +151,7 @@ LDFT_HD inline XcPoint xc_point(int id, double ra, double rb, double saa, double
   p.vra += da;
   p.vrb += db;
   p.vsaa += ds;
-  p.vsab += 2.0 * ds;
+  p.vsab += R(2) * ds;
   p.vsbb += ds;
   p.vta += dt;
   p.vtb += dt;
@@ -145,21 +161,28 @@ LDFT_HD inline XcPoint xc_point(int id, double ra, double rb, double saa, double
 // xc_point(id, rho/2, rho/2, sigma/4, sigma/4, sigma/4, tau/2, tau/2) from the total density, its
 // sigma = |grad rho|^2 and its tau. The derivatives come back in xc_point's layout (with respect to the spin
 // quantities, the two spins' equal).
-LDFT_HD inline XcPoint xc_point_unpolarised(int id, double rho, double sigma, double tau = 0.0) {
-  XcPoint p{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+template <class R>
+LDFT_HD inline XcPointT<R> xc_point_unpolarised(int id, R rho, R sigma, R tau = R(0)) {
+  constexpr bool dbl = std::is_same_v<R, double>;
+  XcPointT<R> p{R(0), R(0), R(0), R(0), R(0), R(0), R(0), R(0)};
   const bool gga = xc_is_gga(id), mgga = xc_is_mgga(id);
-  if (rho <= (mgga ? kXcMggaDensityThreshold : kXcDensityThreshold)) return p;
-  if (sigma < 0.0) sigma = 0.0;
-  if (tau < 0.0) tau = 0.0;
-  double ex, dx, sx = 0.0, tx = 0.0;
-  if (mgga) xc_r2scan_x(rho, sigma, tau, ex, dx, sx, tx);
-  else if (gga) xcg_gga_x_pbe(rho, sigma, ex, dx, sx);
-  else xcg_lda_x(rho, ex, dx);
-  double ec = 0.0, dc = 0.0, sc = 0.0, tc = 0.0;
+  if (rho <= (mgga ? R(kXcMggaDensityThreshold) : R(kXcDensityThreshold)) || (!dbl && mgga)) return p;
+  if (sigma < R(0)) sigma = R(0);
+  if (tau < R(0)) tau = R(0);
+  R ex, dx, sx = R(0), tx = R(0);
+  if constexpr (dbl) {
+    if (mgga) xc_r2scan_x(rho, sigma, tau, ex, dx, sx, tx);
+    else if (gga) xcg_gga_x_pbe(rho, sigma, ex, dx, sx);
+    else xcg_lda_x(rho, ex, dx);
+  } else {
+    if (gga) xcg_gga_x_pbe(rho, sigma, ex, dx, sx);
+    else xcg_lda_x(rho, ex, dx);
+  }
+  R ec = R(0), dc = R(0), sc = R(0), tc = R(0);
   switch (id) {
     case kXcLdaPz: {
-      const double rs = std::cbrt(3.0 / (4.0 * 3.14159265358979323846 * rho));
-      if (rs >= 1.0) xcg_lda_c_pz_hi_u(rho, ec, dc);
+      const R rs = cbrt(R(3) / (R(4) * R(3.14159265358979323846) * rho));
+      if (rs >= R(1)) xcg_lda_c_pz_hi_u(rho, ec, dc);
       else xcg_lda_c_pz_lo_u(rho, ec, dc);
       break;
     }
@@ -168,15 +191,15 @@ LDFT_HD inline XcPoint xc_point_unpolarised(int id, double rho, double sigma, do
     case kXcPbe: xcg_gga_c_pbe_u(rho, sigma, ec, dc, sc); break;
     case kXcPbeQe: xcg_gga_c_pbeqe_u(rho, sigma, ec, dc, sc); break;
     case kXcR2scan: {
-      xcg_r2scan_c_u(rho, sigma, tau, ec, dc, sc, tc);
+      if constexpr (dbl) xcg_r2scan_c_u(rho, sigma, tau, ec, dc, sc, tc);
       break;
     }
     default: break;
   }
   p.e = ex + ec;
   p.vra = p.vrb = dx + dc;
-  p.vsaa = p.vsbb = 2.0 * sx + sc;
-  p.vsab = 2.0 * sc;
+  p.vsaa = p.vsbb = R(2) * sx + sc;
+  p.vsab = R(2) * sc;
   p.vta = p.vtb = tx + tc;
   return p;
 }

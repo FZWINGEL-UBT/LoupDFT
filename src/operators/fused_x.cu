@@ -48,6 +48,19 @@ void fused_x_density_pair(const Device& dev, int nx, const Cplx<R>* box, int nb,
   fusedx::launch_density_pair(dev, nx, box, nb, yz, mx, rho, rpart, tau, tpart, ngroup, nx * yz, w);
 }
 
+template <class R>
+void fused_x_density_gamma(const Device& dev, int nx, const Cplx<R>* box, int nbox, i64 yz, int mx, double* rho,
+                           double* part, double* tau, double* tpart, int ngroup, const double* w, bool coop) {
+  LDFT_REQUIRE(nbox > 0 && yz > 0 && mx >= 0 && 2 * mx + 1 <= nx && ngroup >= 1 &&
+                   (ngroup == 1 || (part && (!tau || tpart))),
+               "fused x density: bad arguments");
+  fusedx::launch_density_gamma(dev, nx, box, nbox, yz, mx, rho, part, tau, tpart, ngroup, nx * yz, w, coop);
+}
+
+template void fused_x_density_gamma<float>(const Device&, int, const c32*, int, i64, int, double*, double*, double*,
+                                           double*, int, const double*, bool);
+template void fused_x_density_gamma<double>(const Device&, int, const c64*, int, i64, int, double*, double*,
+                                            double*, double*, int, const double*, bool);
 template void fused_x_density_pair<float>(const Device&, int, const c32*, int, i64, int, double*, double*, double*,
                                           double*, int, const double*);
 template void fused_x_density_pair<double>(const Device&, int, const c64*, int, i64, int, double*, double*, double*,

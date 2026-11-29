@@ -26,7 +26,8 @@ back. No atomics: the grids of a chunk go to ngroup partial densities, grid j to
 thread of a (partial, y, z) runs its grids one after the other, so every sum has a fixed order and the
 density is the same bit for bit from run to run. With the meta-GGA term the grids come in pairs (psi, T psi)
 as for PairOp: PairDensityOp's psi lane adds w |psi|^2 to the density, its T psi lane w Re(psi^* T psi) to
-the kinetic energy density.
+the kinetic energy density. Real wavefunctions (GammaDensityOp) come two to a grid, psi_a + i psi_b with a
+weight each, or one with its kinetic image, psi + i T psi, which adds w psi^2 and w psi (T psi).
 
     python tools/fftgen/gen_fused_x.py              # writes the header
     python tools/fftgen/gen_fused_x.py --check      # fails when the header on disk is out of date
@@ -364,6 +365,27 @@ struct PairDensityOp {
     }
   }
 };
+
+// Real wavefunctions two to a grid, f = psi_a + i psi_b: acc[x * yz] += wa psi_a^2 + wb psi_b^2. With tacc
+// (the meta-GGA term) the grid is f = psi + i T psi instead: acc += wa psi^2, tacc += wa psi (T psi).
+template <class R>
+struct GammaDensityOp {
+  double* acc;
+  double* tacc;
+  i64 yz;
+  double wa, wb;
+  __device__ __forceinline__ void operator()(Cplx<R> f, int x) const {
+    const double re = f.re, im = f.im;
+    if (tacc) {
+      if (wa != 0.0) {
+        acc[x * yz] += wa * (re * re);
+        tacc[x * yz] += wa * (re * im);
+      }
+    } else if (wa != 0.0 || wb != 0.0) {
+      acc[x * yz] += wa * (re * re) + wb * (im * im);
+    }
+  }
+};
 """
 
 
@@ -538,6 +560,62 @@ def build():
         parts.append("          const bool on = valid && j < nb;")
         parts.append(f"          fused_x_inv_{n}(box + ((on ? 2 * j : 0) + (psi ? 0 : 1)) * yz + ry, pitch, on ? mx : -1,")
         parts.append("                          PairDensityOp<R>{acc, yz, on ? w[j] : 0.0, psi});")
+        parts.append("        }")
+        parts.append("      });")
+        parts.append("      return;")
+    parts.append("    default:")
+    parts.append('      LDFT_FAIL("no fused x transform of length " << nx);')
+    parts.append("  }")
+    parts.append("}")
+    parts.append("")
+    parts.append("// The density of real wavefunctions (box laid out [x][box][ny nz] as for launch_density): grid j holds")
+    parts.append("// psi_a + i psi_b with the weights (w[2 j], w[2 j + 1]), or with tau (not null) psi + i T psi with the")
+    parts.append("// weight w[2 j]; partial g of rho (rho, then part) and of tau (tau, then tpart) from the grids")
+    parts.append("// j = g (mod ngroup), in that order. One thread (or lane group, coop) per (partial, y, z).")
+    parts.append("template <class R>")
+    parts.append("void launch_density_gamma(const Device& dev, int nx, const Cplx<R>* box, i64 nbox, i64 yz, int mx, double* rho,")
+    parts.append("                          double* part, double* tau, double* tpart, int ngroup, i64 n, const double* w,")
+    parts.append("                          bool coop) {")
+    parts.append("  const i64 pitch = nbox * yz, lines = ngroup * yz;")
+    parts.append("  const int rounds = static_cast<int>((nbox + ngroup - 1) / ngroup);")
+    parts.append("  if (coop) {")
+    parts.append("    switch (nx) {")
+    for n in COOP_LENGTHS:
+        lpw = 32 // coop_q(n)
+        parts.append(f"      case {n}:")
+        parts.append(f"        parallel_for(dev, 32 * ((lines + {lpw - 1}) / {lpw}), [=] __device__(i64 i) {{")
+        parts.append("          const int lane = static_cast<int>(i & 31);")
+        parts.append(f"          const i64 line = (i >> 5) * {lpw} + lane % {lpw};")
+        parts.append("          const bool valid = line < lines;")
+        parts.append("          const int g = valid ? static_cast<int>(line / yz) : 0;")
+        parts.append("          const i64 ry = valid ? line % yz : 0;")
+        parts.append("          double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;")
+        parts.append("          double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;")
+        parts.append("          // (every lane of a warp runs the same rounds: the transforms shuffle across lanes)")
+        parts.append("          for (int r = 0; r < rounds; ++r) {")
+        parts.append("            const i64 j = g + static_cast<i64>(r) * ngroup;")
+        parts.append("            const bool on = valid && j < nbox;")
+        parts.append(f"            coop_x_inv_{n}(box + (on ? j * yz + ry : 0), pitch, on ? mx : -1, lane / {lpw},")
+        parts.append("                           GammaDensityOp<R>{acc, tacc, yz, on ? w[2 * j] : 0.0, on ? w[2 * j + 1] : 0.0});")
+        parts.append("          }")
+        parts.append("        });")
+        parts.append("        return;")
+    parts.append("      default:")
+    parts.append('        LDFT_FAIL("no lane-split x transform of length " << nx);')
+    parts.append("    }")
+    parts.append("  }")
+    parts.append("  switch (nx) {")
+    for n in LENGTHS:
+        parts.append(f"    case {n}:")
+        parts.append("      parallel_for(dev, lines, [=] __device__(i64 i) {")
+        parts.append("        const int g = static_cast<int>(i / yz);")
+        parts.append("        const i64 ry = i % yz;")
+        parts.append("        double* acc = (g == 0 ? rho : part + (g - 1) * n) + ry;")
+        parts.append("        double* tacc = tau ? (g == 0 ? tau : tpart + (g - 1) * n) + ry : nullptr;")
+        parts.append("        for (i64 j = g; j < nbox; j += ngroup) {")
+        parts.append("          const double wa = w[2 * j], wb = w[2 * j + 1];")
+        parts.append("          if (wa != 0.0 || wb != 0.0)")
+        parts.append(f"            fused_x_inv_{n}(box + j * yz + ry, pitch, mx, GammaDensityOp<R>{{acc, tacc, yz, wa, wb}});")
         parts.append("        }")
         parts.append("      });")
         parts.append("      return;")

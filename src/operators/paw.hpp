@@ -67,6 +67,10 @@ class PawOneCentre {
   // and device points agree to some 1e-14 relative.
   void set_device(Device* dev, double share = -1.0);
   bool on_device() const { return gpu_ != nullptr; }
+  // evaluate(..., single = true) in single precision on the device: mode 0 never, 1 where its double
+  // precision is slow (fp64_ratio > 4; the default), 2 on any device. single_ok(): the mode applies here.
+  void set_single(int mode) { single_mode_ = mode; }
+  bool single_ok() const { return gpu_ && (single_mode_ >= 2 || (single_mode_ == 1 && slow_fp64_)); }
   double device_share() const { return share_; }  // -1: the cost model's
 
   bool active() const { return active_; }  // some atom has PAW data
@@ -77,7 +81,10 @@ class PawOneCentre {
   // exact for LDA (1e-9 of the central differences of E, JTH Si), not quite for GGA, whose potential
   // takes the divergence of the gradient term after projecting it onto the harmonics up to lmax_rho + 2
   // (5e-6 of D at the free atoms' becsum, more for strongly anisotropic ones).
-  PawEnergy evaluate(const std::vector<double>& bec, std::vector<double>* d) const;
+  // single: the device evaluates exchange and correlation in single precision, all parts on it (for the SCF
+  // steps whose wavefunctions are single-precision: some 1e-6 of E_xc and D1, against the device's slow double
+  // precision); ignored on the host and on devices with fast double precision.
+  PawEnergy evaluate(const std::vector<double>& bec, std::vector<double>* d, bool single = false) const;
   // The free atoms' becsum: occupations of the partial waves (PP_OCCUPATIONS) spread evenly over m, on the
   // diagonal (QE's PAW_atomic_becsum without its noise); with nspin = 2 split by the species' starting
   // magnetisation (1 + m) / 2 and (1 - m) / 2.
@@ -121,7 +128,7 @@ class PawOneCentre {
 
  private:
   PawEnergy atom_terms(int a, const std::vector<double>& bec, std::vector<double>* d) const;  // one atom's part
-  PawEnergy evaluate_device(const std::vector<double>& bec, std::vector<double>* d) const;
+  PawEnergy evaluate_device(const std::vector<double>& bec, std::vector<double>* d, bool single) const;
   // the atom's becsum packed as QE's (off-diagonal pairs twice) [nspin][nh][nh]
   void pack_becsum(int a, const std::vector<double>& bec, std::vector<double>& bp) const;
   // one part's (all-electron or pseudo) density harmonics, added to rho [nspin][l1][mesh] (r^2 included,
@@ -148,6 +155,8 @@ class PawOneCentre {
   std::vector<std::vector<double>> sym_d_;
   std::unique_ptr<PawXcDevice> gpu_;
   double share_ = 1.0;  // the device's fraction of each group's atoms (-1: by the cost model)
+  int single_mode_ = 1;
+  bool slow_fp64_ = false;  // the device's double precision is slow (fp64_ratio > 4)
 };
 
 }  // namespace ldft

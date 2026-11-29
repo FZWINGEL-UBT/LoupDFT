@@ -47,6 +47,14 @@ template <class R>
 void fused_x_density_pair(const Device& dev, int nx, const Cplx<R>* box, int nb, i64 yz, int mx, double* rho,
                           double* rpart, double* tau, double* tpart, int ngroup, const double* w);
 
+// Real wavefunctions (gamma_half), nbox grids laid out [x][box][ny nz] as above. Without tau grid j is
+// psi_a + i psi_b and adds w[2 j] psi_a^2 + w[2 j + 1] psi_b^2; with tau it is psi + i T psi and adds
+// w[2 j] psi^2 to the density, w[2 j] psi (T psi) to tau. Partial j % ngroup as above: rho, then part; tau,
+// then tpart. w[2 nbox] on the device.
+template <class R>
+void fused_x_density_gamma(const Device& dev, int nx, const Cplx<R>* box, int nbox, i64 yz, int mx, double* rho,
+                           double* part, double* tau, double* tpart, int ngroup, const double* w, bool coop = false);
+
 // Complex wavefunctions with the meta-GGA term: nb pairs of grids (psi_j, T psi_j) laid out
 // [x][2 j + which][ny nz]. In place:  psi -> a psi + t T psi,  T psi -> t psi  (the two lines of a (y, z)
 // exchange their samples inside a warp). Pair j takes the field (first + j) / per_field.
