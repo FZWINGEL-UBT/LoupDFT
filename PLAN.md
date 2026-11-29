@@ -258,7 +258,9 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   correlation in single precision during the single-precision steps where double precision is slow
   (section 10: 24 against 88 ms a call on Si64), the density of real wavefunctions from the fused
   transforms (section 9: about neutral on the Ada card), the mixer's history at the precision switch
-  measured (section 10). 509 tests.
+  measured (section 10). 509 tests. The PAW one-centre buffers kept between calls (Si64 PAW -5.5%), and
+  the mixer's history emptied when an insulator leaves single precision on the eigenvectors' noise (Si64
+  PAW mean -10% over 10 seeds, norm-conserving cells unchanged).
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -1378,15 +1380,29 @@ Norm-conserving Si64 in the same cell (ONCV, real wavefunctions): 0.96 s.
   density error falls by a quarter a step for eight steps (the eigensolver at 0-1 iterations: the bands
   are converged, the mixing stalls), against a factor 3 a step in the short runs, which leave by a
   repeated step (that step is not mixed). See the mixer's history at the switch below.
-- The mixer's history at the switch to double precision (`fp32_mix_reset`, off by default). Emptying it
+- The mixer's history at the switch to double precision (`fp32_mix_reset`; the default 3 since 29 Nov
+  2026, evening, see the end of this item). Emptying it
   (with the last input, so the next step is a plain one) at every switch: Si64 PAW over 8 seeds 15-22 ->
   15-17 steps (median 3.59 -> 3.53 s), but norm-conserving cells lose half a step to a step over 6 seeds
   (si64 10.2 -> 11.2, lif64 11.0 -> 11.7, o2 11.2 -> 12.3; li54, si2 8x8x8, Si64 r2SCAN equal): there the
   single-precision steps' differences are worth keeping. Only when single precision is left because it
   stalled (1): every norm-conserving case identical (si64, lif64, li54, o2, si2, fe, si8 3x3x3, r2SCAN),
-  Si64 PAW one of four long runs fixed (10 seeds: 23 -> 16), the others leave by a repeated step. Being
-  measured on more augmented cells (PAW Si8 and Fe16, ultrasoft Au32) for a default that empties the
-  history at every switch with augmentation only.
+  Si64 PAW one of four long runs fixed (10 seeds: 23 -> 16), the others leave by a repeated step. At every
+  switch on augmented cells (2): Si64 PAW mean 3.89 -> 3.50 s, Si8 PAW 3x3x3 1.71 -> 1.65 s, Au32
+  ultrasoft 2x2x2 equal steps, Fe16 PAW spin-polarised 2x2x2 31 -> 32 steps on every seed (+3.6%).
+  Emptied when single precision is left by a stall or a repeated step, the exits where the density error
+  is the eigenvectors' noise (3): norm-conserving cells as before (8 cases, 6 seeds: medians equal, one
+  si64 and one fe seed a step more), Si64 PAW 15-23 -> 15-17 steps (10 seeds on leeloo: mean 3.75 ->
+  3.37 s, median 3.46 -> 3.36 s; 8 on murphy: 3.80 -> 3.49 s), Si8 PAW unchanged (it leaves cleanly),
+  Au32 equal steps, Fe16 again a step more. Metals keep the history: the plain step that follows an empty
+  one takes their small mixing factor, and their history holds the long-wavelength response. The default
+  is therefore 3 with fixed occupations only.
+- The one-centre buffers kept from call to call (PawOneCentre::groups_): the radial densities and
+  potentials of all parts (some 120 MB for 64 Si atoms) were allocated and zeroed on one thread at every
+  call ("set-up", 9 ms), and the Hartree potentials allocated in the threads; now each part's density is
+  zeroed in its own task and the vectors keep their pages. Si64 PAW on leeloo, two alternations: SCF
+  3.54-3.57 -> 3.35-3.38 s at the same 15 steps; the single-precision calls 77 instead of 144-170 ms, the
+  D1 integrals 24 instead of 63-67 ms.
 - Next: finer host tasks for the double-precision steps (a part's directions split in two: the energy and
   the projections are sums over directions) would balance the two sides better (ideal about 51 ms a call
   against 62). The remaining double-precision H X and S X of every solve.
@@ -1479,8 +1495,8 @@ that exist:
 - Folding (`loupdft/folding.py`; `fold=True` in the ASE calculator, off by default because the electronic
   state must repeat as the atoms do): a cell whose motif lattice is oblique gets the motif's own grid
   without a statement of the equivalent supercell grid, and the engine itself does not look for repeats.
-- The density of real wavefunctions (Gamma) with the fused inverse transform; complex ones take it since
-  29 Nov 2026 (section 9).
+- (Done 29 Nov 2026, evening: the density of real wavefunctions with the fused inverse transform, about
+  neutral on the Ada card, section 9; to be measured on an A100.)
 - Starting guesses (fifth review), body-centred sampling of the wavefunction grid (fifth review), tau
   mixing (fourth review; the Si216 review's joint density and tau mixing saved 4% of the H applications
   and no step), wavefunction extrapolation for warm starts.

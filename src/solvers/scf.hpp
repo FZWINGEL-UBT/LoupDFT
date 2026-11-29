@@ -92,8 +92,12 @@ struct ScfOptions {
   bool mixed_precision = true;
   double fp32_until = 1e-4;       // electrons per electron
   // The mixer's history at the switch to double precision: 0 kept, 1 emptied (with the last input, so the
-  // next step is a plain one) when single precision is left because it stalled, 2 emptied at every switch.
-  int fp32_mix_reset = 0;
+  // next step is a plain one) when single precision is left because it stalled, 2 emptied at every switch,
+  // 3 (the default) emptied with fixed occupations when it is left by a stall or a repeated step (a step
+  // whose density error is the noise of the eigenvectors), not when the density error fell below
+  // fp32_until. Si64 PAW over 10 seeds: 15-23 steps -> 15-17, mean 3.75 -> 3.37 s; norm-conserving
+  // insulators unchanged; with a smearing it cost Fe16 PAW a step on every seed, so metals keep it.
+  int fp32_mix_reset = 3;
   double fp32_eig_floor = 2e-5;   // residual norm the single-precision solver is never asked to go below
   // ... nor below this times the plane-wave cutoff (Ha): the rounding of H x grows with the kinetic
   // energies. At 30 Ha a solve asked for 6e-5 improved to 8.5e-5 and then diverged (spin-polarised Fe,

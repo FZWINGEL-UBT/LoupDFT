@@ -154,6 +154,18 @@ class PawOneCentre {
   std::vector<std::vector<int>> sym_image_;
   std::vector<std::vector<double>> sym_d_;
   std::unique_ptr<PawXcDevice> gpu_;
+  // evaluate_device's parts in groups of one species and kind (all-electron or pseudo), with their radial
+  // densities, potentials and Hartree potentials, kept from call to call: allocating and zeroing them (some
+  // 120 MB for 64 Si atoms) took 9 ms a call on one thread
+  struct Group {
+    int sp;
+    bool ae;
+    std::vector<int> atoms;
+    std::vector<double> rho, vxc, exc, eh;
+    std::vector<std::vector<double>> vh;
+  };
+  mutable std::vector<Group> groups_;
+  mutable std::vector<int> slot_ae_, slot_ps_;  // group * natoms + member
   double share_ = 1.0;  // the device's fraction of each group's atoms (-1: by the cost model)
   int single_mode_ = 1;
   bool slow_fp64_ = false;  // the device's double precision is slow (fp64_ratio > 4)

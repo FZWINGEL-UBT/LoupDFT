@@ -584,7 +584,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
         promote_();
         single = false;
         waves_single_ = false;
-        if (opt.fp32_mix_reset >= 2) mixer.reset(true);
+        if (opt.fp32_mix_reset == 2 || (opt.fp32_mix_reset == 3 && opt.smearing == Smearing::None)) mixer.reset(true);
         if (d1_single) {
           // the double-precision solve at this potential takes the one-centre D1 in double precision
           ScopedTimer paw_timer(dev_, "PAW one-centre energy and D1");
@@ -641,7 +641,9 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
         promote_();
         single = false;
         waves_single_ = false;
-        if (opt.fp32_mix_reset >= 2 || (opt.fp32_mix_reset == 1 && stalled && rho_err >= opt.fp32_until))
+        const bool noisy = stalled && rho_err >= opt.fp32_until;
+        if (opt.fp32_mix_reset == 2 || (opt.fp32_mix_reset == 1 && noisy) ||
+            (opt.fp32_mix_reset == 3 && noisy && opt.smearing == Smearing::None))
           mixer.reset(true);
       }
     }

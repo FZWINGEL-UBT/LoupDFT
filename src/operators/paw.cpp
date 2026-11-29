@@ -674,37 +674,40 @@ PawEnergy PawOneCentre::evaluate_device(const std::vector<double>& bec, std::vec
   // The parts (an atom's all-electron or pseudo terms) in groups of one species and kind: densities and
   // Hartree terms on the host in parallel, exchange and correlation of each group in one go on the device,
   // D1 on the host again, atom by atom (each its own block of D). Sums in the atoms' order, as on the host.
-  struct Group {
-    int sp;
-    bool ae;
-    std::vector<int> atoms;
-    std::vector<double> rho, vxc, exc, eh;
-    std::vector<std::vector<double>> vh;
-  };
+  // The groups and their buffers are the object's (groups_), built at the first call.
   const Device& dev = gpu_->device();
   std::optional<ScopedTimer> tm;
   tm.emplace(dev, "PAW one-centre: set-up (host)");
-  std::vector<Group> groups;
-  std::vector<int> slot_ae(natoms_, -1), slot_ps(natoms_, -1);  // group * natoms + member
-  const int nsp = static_cast<int>(data_.size());
-  for (int sp = 0; sp < nsp; ++sp) {
-    if (!data_[sp].paw) continue;
-    std::vector<int> members;
-    for (int a = 0; a < natoms_; ++a)
-      if (atom_species_[a] == sp) members.push_back(a);
-    if (members.empty()) continue;
-    for (int part = 0; part < 2; ++part) {
-      Group g{sp, part == 0, members, {}, {}, {}, {}, {}};
-      const std::size_t n = static_cast<std::size_t>(nspin_) * data_[sp].l1 * data_[sp].mesh, nc = members.size();
-      g.rho.assign(nc * n, 0.0);
-      g.exc.assign(nc, 0.0);
-      g.eh.assign(nc, 0.0);
-      g.vh.resize(nc);
-      if (d) g.vxc.assign(nc * n, 0.0);
-      for (std::size_t j = 0; j < nc; ++j)
-        (part == 0 ? slot_ae : slot_ps)[members[j]] = static_cast<int>(groups.size()) * natoms_ + static_cast<int>(j);
-      groups.push_back(std::move(g));
+  std::vector<Group>& groups = groups_;
+  if (groups.empty()) {
+    slot_ae_.assign(natoms_, -1);
+    slot_ps_.assign(natoms_, -1);
+    const int nsp = static_cast<int>(data_.size());
+    for (int sp = 0; sp < nsp; ++sp) {
+      if (!data_[sp].paw) continue;
+      std::vector<int> members;
+      for (int a = 0; a < natoms_; ++a)
+        if (atom_species_[a] == sp) members.push_back(a);
+      if (members.empty()) continue;
+      for (int part = 0; part < 2; ++part) {
+        Group g{sp, part == 0, members, {}, {}, {}, {}, {}};
+        const std::size_t n = static_cast<std::size_t>(nspin_) * data_[sp].l1 * data_[sp].mesh, nc = members.size();
+        g.rho.resize(nc * n);
+        g.vh.resize(nc);
+        for (std::size_t j = 0; j < nc; ++j)
+          (part == 0 ? slot_ae_ : slot_ps_)[members[j]] = static_cast<int>(groups.size()) * natoms_ + static_cast<int>(j);
+        groups.push_back(std::move(g));
+      }
     }
+  }
+  const std::vector<int>& slot_ae = slot_ae_;
+  const std::vector<int>& slot_ps = slot_ps_;
+  for (Group& g : groups) {
+    const std::size_t nc = g.atoms.size();
+    g.exc.assign(nc, 0.0);
+    g.eh.assign(nc, 0.0);
+    // (every value of vxc is written: the device's parts in full, the host's by copy)
+    if (d && g.vxc.size() != g.rho.size()) g.vxc.resize(g.rho.size());
   }
   std::vector<std::pair<int, int>> tasks;
   for (std::size_t g = 0; g < groups.size(); ++g)
@@ -719,6 +722,7 @@ PawEnergy PawOneCentre::evaluate_device(const std::vector<double>& bec, std::vec
     std::vector<double> bp;
     pack_becsum(G.atoms[j], bec, bp);
     double* rho = G.rho.data() + j * n;
+    std::fill(rho, rho + n, 0.0);
     part_density(P, bp.data(), G.ae, rho);
     G.eh[j] = part_hartree(P, rho, G.vh[j]);
   });
