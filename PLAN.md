@@ -62,7 +62,7 @@ A file includes only its own layer and lower ones. One class per file.
 | G4 | kinetic energy density, -(1/2) div (v_tau grad), r2SCAN on the grid | NumPy reference (dense matrices; Libxc on the reference grid): tau 1e-12, operator 1e-11, energies 1e-10, potentials 1e-8 | passed (tests/test_mgga.py) |
 | G4 | kinetic + local + non-local `H psi`, density | explicit dense plane-wave matrices (NumPy reference), 1e-11 relative | passed (tests/test_g4_hamiltonian.py) |
 | G5 | fixed-potential diagonalisation | dense `eigh` of the reference Hamiltonian, 1e-10 Ha | passed (tests/test_g5_eigensolver.py) |
-| G5 | SCF free energy | Quantum ESPRESSO 7.5 (`~/wei-qe-7.5`), bound 1e-7 Ha/atom | passed for 15 cases: 9 insulators (2e-9 to 7e-9 Ha/atom), Li with four smearings (2.7e-8), spin-polarised Fe with core correction (5e-9, 8e-9) (tests/test_g5_scf_qe.py) |
+| G5 | SCF free energy | Quantum ESPRESSO 7.5 (`~/wei-qe-7.5`), bound 1e-7 Ha/atom | passed for 15 cases: 9 insulators (2e-9 to 7e-9 Ha/atom), Li with four smearings (2.7e-8), spin-polarised Fe with core correction (5e-9, 8e-9), and with PBE since 29 Nov 2026 (8.3e-9; QE's spin-polarised PBE correlation rounds gamma, section 10, "PAW") (tests/test_g5_scf_qe.py) |
 | G6 | forces, stress | central finite differences of the SCF free energy, 1e-6 Ha/Bohr and Ha/Bohr^3 (stress at a constant plane-wave set); QE forces and stress, 1e-6 | passed for LDA and PBE, core correction, triclinic cell, metal with smearing (16 tests, tests/test_g6_forces_stress.py); stress agrees with QE to 3e-9 Ha/Bohr^3 |
 | G6 | r2SCAN forces, stress | finite differences only (the local QE has no Libxc, hence no SCAN family): forces against a Richardson-extrapolated difference quotient 1e-7 Ha/Bohr, stress 1e-6 Ha/Bohr^3 | passed: Si, LiF with core correction, triclinic Si2O2, spin-polarised Li with smearing; symmetry and mixed precision give the same state (tests/test_mgga.py) |
 
@@ -72,7 +72,7 @@ A file includes only its own layer and lower ones. One class per file.
 | G4 | two-transform meta-GGA forms: operator (psi, T psi), tau (identity with the Laplacian of the density), tau stress | the gradient forms and the dense reference, 1e-11 to 1e-12; whole calculations with either form (bulk, Li slab, O2 triplet in a box): 5e-11 Ha, 1e-8 Ha/Bohr | passed (tests/test_mgga.py) |
 | G5/G6 | r2SCAN against an independent code | Quantum ESPRESSO 7.5 built with Libxc 5.2.3 by the second external review (displaced Si at two cutoffs, LiF without core correction, N2, triplet O2; commit `ece9d06`): energy 7.4e-9 Ha/atom, centred forces 1.7e-8 Ha/Bohr, stress 9e-10 Ha/Bohr^3 | passed; the records are in `tests/refs/r2scan_qe` and compared by tests/test_r2scan_qe.py (bounds 2e-8, 5e-8, 3e-9; 7 cases, mixed and double precision, with the bound on v_tau and real wavefunctions for the two molecules). The local QE has no Libxc: the records cannot be regenerated here (build and inputs: `D:/Margraf/LoupDFT-review-b4c1526/periodic`) |
 | G5 | ultrasoft data sets: energy | Quantum ESPRESSO 7.5 with the same file (`Au.pz-rrkjus_aewfc.UPF`), fcc Au, 2x2x2 k-points, ecut 12.5 Ha, ecut_rho 150 Ha, cold smearing: 7.7e-9 Ha (bound 1e-7), mixed and double precision; soft plus augmentation charge = 11 electrons to 1e-9 | passed (tests/test_ultrasoft.py); forces, stress and symmetry-reduced meshes since (section 10) |
-| G5/G6 | PAW data sets | Quantum ESPRESSO 7.6 with the same file (JTH 1.1 Si, PBE) and FFT grid, displaced Si2, 2x2x2 k-points, ecut 15 Ha, ecut_rho 60 Ha: energy 1.9e-8 Ha (bound 2e-7), one-centre energy 1.9e-7 Ha, forces 1.0e-8 Ha/Bohr, stress 3.7e-9 Ha/Bohr^3; D1 against central differences of the one-centre energy (LDA and PBE, one and two spins); a force against a central difference of the energy; the symmetry-reduced mesh against the full one; a warm restart against a new system | passed (tests/test_paw.py; section 10, "PAW") |
+| G5/G6 | PAW data sets | Quantum ESPRESSO 7.6 with the same file (JTH 1.1 Si, PBE) and FFT grid, displaced Si2, 2x2x2 k-points, ecut 15 Ha, ecut_rho 60 Ha: energy 1.9e-8 Ha (bound 2e-7), one-centre energy 1.9e-7 Ha, forces 1.0e-8 Ha/Bohr, stress 3.7e-9 Ha/Bohr^3; D1 against central differences of the one-centre energy (LDA and PBE, one and two spins); a force against a central difference of the energy; the symmetry-reduced mesh against the full one; a warm restart against a new system; spin-polarised Fe2 (JTH 1.1 Fe, PBE, 2.6 mu_B): energy 1.6e-8 Ha, forces 3.4e-8 Ha/Bohr, stress 2.2e-8 Ha/Bohr^3 | passed (tests/test_paw.py; section 10, "PAW") |
 | G5/G6 | a density cutoff of its own (ecut_rho > 4 ecut) | QE at the same ecutrho and FFT grid: Si at 10 ecut, LiF with core correction at 8 ecut: 2e-8 Ha/atom, forces and stress 1e-6 | passed (tests/test_dense_grid.py) |
 | - | warm restart after a move of the atoms | a new system at the same positions: energy 5e-9 Ha, forces 2e-6 Ha/Bohr, stress 5e-8 Ha/Bohr^3 (PBE, double precision, r2SCAN, DFT+U, spin-polarised Fe2, symmetry kept and broken, ASE path) | passed (tests/test_restart.py) |
 | - | real wavefunctions at Gamma | the complex path: operators 1e-12; whole calculations 2e-9 Ha, 2e-7 Ha/Bohr, 2e-8 Ha/Bohr^3 (PBE mixed and double, core correction, r2SCAN, metal, O2 triplet) | passed (tests/test_gamma_real.py) |
@@ -1180,9 +1180,32 @@ applications, because its eigensolves stop early while the density error is smal
 | Si2 PAW | 29, 6976 | 26, 8128 |
 | Si2 norm-conserving, same cell | 16, 2304 | 14, 2432 |
 
+Spin-polarised PAW (29 Nov 2026, later). Ferromagnetic Fe2 in a sheared cubic cell (JTH 1.1 Fe: 3s 3p 3d
+4s, 18 projectors, l_max_rho 4), 2x2x2 k-points, Gaussian smearing 0.05 Ha, against QE 7.6:
+
+| Functional | Energy | Forces | Stress |
+|---|---|---|---|
+| LDA (PW), a = 5.6 Bohr, 3.76 mu_B | 1.5e-8 Ha | 2.0e-8 Ha/Bohr | 6.3e-9 Ha/Bohr^3 |
+| PBE, a = 5.3 Bohr, 2.59 mu_B, before | 8.3e-6 Ha | 3.3e-8 | 2.2e-8 |
+| PBE, after | 1.6e-8 Ha | 3.4e-8 | 2.2e-8 |
+
+The PBE difference was not PAW's. QE's spin-polarised PBE correlation (XClib pbec_spin) rounds gamma to
+0.031091, while its unpolarised pbec has the exact (1 - ln 2) / pi^2. Norm-conserving bcc Fe with PBE in
+both codes was 7.4e-7 Ha per atom off for the same reason, and no gate had a spin-polarised GGA before
+(the iron gates were LDA). pbe_qe's two-spin kernel now takes the rounded gamma
+(tools/xcgen/gen_xc.py, loupdft/pyref/xc.py); its unpolarised kernel keeps the exact one, as QE does. So
+at nspin = 2 a system without a moment differs from its nspin = 1 calculation by that rounding (1e-5 of
+the correlation gradient correction), in both codes. The NC iron case is now a gate in
+tests/test_g5_scf_qe.py (8.3e-9 Ha); the PAW one is in tests/test_paw.py.
+
+QE prints the total magnetisation with two decimals (F9.2): differences of 2e-3 mu_B are its rounding.
+The one-centre spin XC now follows QE's conventions where they differ from the plane-wave part's:
+- the LDA of |n| and zeta = m / |n| kept within [-1, 1];
+- exchange gradient corrections per spin, none below 1e-10;
+- the correlation gradient correction with zeta kept within 1 - 1e-6, none at n <= 1e-6 or |grad n| <= 1e-6.
+They change nothing measurable in these cases (no negative spin density occurs), but they are QE's.
+
 Not built or not gated:
-- Spin-polarised PAW is built, and D1 is checked against differences for two spins, but it is not compared
-  with QE. QE's GGA clamps the spin polarisation; this code clamps the spin densities n_s + n_c / 2.
 - Meta-GGAs and DFT+U with PAW, and the mixed-precision tail (as for ultrasoft data sets).
 - Speed candidate: a preconditioner with S and D, as QE's h_diag - eps s_diag.
 

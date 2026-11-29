@@ -100,7 +100,7 @@ def xc(func, cell, miller, dims, rho, rho_core=None, tau=None):
         e, vra, vrb, vsaa, vsab, vsbb, vta, vtb = rxc.evaluate_mgga(func, ra, rb_, saa, sab, sbb, ta, tb)
     else:
         with np.errstate(all="ignore"):
-            e, vra, vrb, vsaa, vsab, vsbb = rxc.evaluate(func, ra, rb_, saa, sab, sbb)
+            e, vra, vrb, vsaa, vsab, vsbb = rxc.evaluate(func, ra, rb_, saa, sab, sbb, polarised=nspin == 2)
     exc = float(e.sum()) * vol / n
     v = [vra] if nspin == 1 else [vra, vrb]
     if gga:

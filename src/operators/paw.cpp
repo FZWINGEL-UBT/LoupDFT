@@ -400,28 +400,78 @@ double PawOneCentre::xc_part(const SpeciesData& P, const std::vector<double>& rh
           hv[(2 * static_cast<std::size_t>(nx) + ix) * M + k] = v2 * g[2] * ist;
         }
       } else {
+        // Quantum ESPRESSO's spin conventions (xc_lsda, gcx_spin, gcc_spin), which differ from the plane-wave
+        // part's where a spin density is negative (pseudo densities with compensation charges) or small:
+        // - the LDA of |n| (n = n_up + n_dn with the core) and zeta = m / |n| kept within [-1, 1], its energy
+        //   with the sign of n, nothing at |n| <= 1e-10;
+        // - exchange gradient corrections per spin, none for a spin at or below 1e-10 or with |grad| <= 1e-10;
+        // - the correlation gradient correction of (n, zeta, |grad n|), none at n <= 1e-6, |grad n| <= 1e-6
+        //   or |zeta| > 1, with zeta kept within 1 - 1e-6.
+        // The corrections are the full GGA kernels less their LDA parts.
         const std::size_t ou = static_cast<std::size_t>(ix) * M + k, od = (static_cast<std::size_t>(nx) + ix) * M + k;
         const double na = rad[ou] / P.r2[k] + 0.5 * core[k], nb = rad[od] / P.r2[k] + 0.5 * core[k];
-        if (std::fabs(na + nb) <= 1e-10) continue;
-        double ga[3] = {0.0, 0.0, 0.0}, gb[3] = {0.0, 0.0, 0.0};
-        if (gga_)
+        const double n = na + nb, an = std::fabs(n);
+        if (an <= 1e-10) continue;
+        const double z = std::clamp((na - nb) / an, -1.0, 1.0);
+        const XcPoint pl = xc_point(xc_lda_, 0.5 * (1.0 + z) * an, 0.5 * (1.0 - z) * an, 0.0, 0.0, 0.0);
+        e = n < 0.0 ? -pl.e : pl.e;
+        double va = pl.vra, vb = pl.vrb;
+        if (gga_) {
+          double ga[3], gb[3], ha[3] = {0.0, 0.0, 0.0}, hb[3] = {0.0, 0.0, 0.0};  // h_s = d e / d grad n_s
           for (int c = 0; c < 3; ++c) {
             ga[c] = grad[((0 * 3 + static_cast<std::size_t>(c)) * nx + ix) * M + k];
             gb[c] = grad[((1 * 3 + static_cast<std::size_t>(c)) * nx + ix) * M + k];
           }
-        const double saa = ga[0] * ga[0] + ga[1] * ga[1] + ga[2] * ga[2];
-        const double sab = ga[0] * gb[0] + ga[1] * gb[1] + ga[2] * gb[2];
-        const double sbb = gb[0] * gb[0] + gb[1] * gb[1] + gb[2] * gb[2];
-        const XcPoint p = xc_point(xc_, na, nb, saa, sab, sbb);
-        e = p.e;
-        v1[ou] = p.vra;
-        v1[od] = p.vrb;
-        if (gga_)
+          const double saa = ga[0] * ga[0] + ga[1] * ga[1] + ga[2] * ga[2];
+          const double sbb = gb[0] * gb[0] + gb[1] * gb[1] + gb[2] * gb[2];
+          if (n > 1e-10) {
+            const double rs[2] = {na, nb}, ss[2] = {saa, sbb};
+            double* vs[2] = {&va, &vb};
+            double* hs[2] = {ha, hb};
+            const double* gs[2] = {ga, gb};
+            for (int s = 0; s < 2; ++s) {
+              if (rs[s] <= 1e-10 || std::sqrt(ss[s]) <= 1e-10) continue;
+              // E_x[n_s] = E_x[2 n_s] / 2
+              double ep, dp, sp, el, dl;
+              xcg_gga_x_pbe(2.0 * rs[s], 4.0 * ss[s], ep, dp, sp);
+              xcg_lda_x(2.0 * rs[s], el, dl);
+              e += 0.5 * (ep - el);
+              *vs[s] += dp - dl;
+              for (int c = 0; c < 3; ++c) hs[s][c] += 4.0 * sp * gs[s][c];
+            }
+          }
+          if (n > 1e-6) {
+            double zc = (na - nb) / n;
+            const double gt[3] = {ga[0] + gb[0], ga[1] + gb[1], ga[2] + gb[2]};
+            const double st = gt[0] * gt[0] + gt[1] * gt[1] + gt[2] * gt[2];
+            if (std::fabs(zc) <= 1.0 && std::sqrt(st) > 1e-6) {
+              zc = std::clamp(zc, -(1.0 - 1e-6), 1.0 - 1e-6);
+              const double ca = 0.5 * (1.0 + zc) * n, cb = 0.5 * (1.0 - zc) * n;
+              double ep, da, db, ds, el, la, lb;
+              if (xc_ == kXcPbe) {
+                xcg_gga_c_pbe(ca, cb, st, ep, da, db, ds);
+                xcg_lda_c_pw(ca, cb, el, la, lb);
+              } else {
+                xcg_gga_c_pbeqe(ca, cb, st, ep, da, db, ds);
+                xcg_lda_c_pwqe(ca, cb, el, la, lb);
+              }
+              e += ep - el;
+              va += da - la;
+              vb += db - lb;
+              for (int c = 0; c < 3; ++c) {
+                ha[c] += 2.0 * ds * gt[c];
+                hb[c] += 2.0 * ds * gt[c];
+              }
+            }
+          }
           for (int c = 0; c < 3; ++c) {
             const double f = (c == 2 ? ist : 1.0) * P.r2[k];
-            hv[((0 * 3 + static_cast<std::size_t>(c)) * nx + ix) * M + k] = (2.0 * p.vsaa * ga[c] + p.vsab * gb[c]) * f;
-            hv[((1 * 3 + static_cast<std::size_t>(c)) * nx + ix) * M + k] = (2.0 * p.vsbb * gb[c] + p.vsab * ga[c]) * f;
+            hv[((0 * 3 + static_cast<std::size_t>(c)) * nx + ix) * M + k] = ha[c] * f;
+            hv[((1 * 3 + static_cast<std::size_t>(c)) * nx + ix) * M + k] = hb[c] * f;
           }
+        }
+        v1[ou] = va;
+        v1[od] = vb;
       }
       eix += P.sw_mesh[k] * e * P.r2[k];
     }

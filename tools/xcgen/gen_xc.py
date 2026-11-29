@@ -91,6 +91,11 @@ def ec_pz(rs, z, high):
 
 BETA_PBE = F("0.06672455060314922")
 GAMMA_PBE = (1 - sp.log(2)) / pi ** 2
+# Quantum ESPRESSO's spin-polarised PBE correlation (XClib pbec_spin, 7.5 and 7.6) rounds gamma to 0.031091;
+# its unpolarised pbec has the exact value. "pbeqe" follows both: the general kernel (used at nspin = 2, also
+# at zero polarisation) the rounded gamma, the unpolarised one (nspin = 1) the exact. The two differ by 1e-5
+# of the gradient correction: 7e-7 Ha per atom in ferromagnetic bcc Fe, 8e-6 Ha in a PAW Fe2 cell.
+GAMMA_QE_SPIN = F("0.031091")
 KAPPA_PBE = F("0.804")
 MU_PBE = BETA_PBE * pi ** 2 / 3
 
@@ -103,13 +108,13 @@ def phi_of(z):
     return ((1 + z) ** R(2, 3) + (1 - z) ** R(2, 3)) / 2
 
 
-def h_pbe(rho, z, sigma, ec_unif):
+def h_pbe(rho, z, sigma, ec_unif, gamma=GAMMA_PBE):
     phi = phi_of(z)
     ks2 = 4 * kf(rho) / pi
     t2 = sigma / (4 * phi ** 2 * ks2 * rho ** 2)
-    bg = BETA_PBE / GAMMA_PBE
-    A = bg / (sp.exp(-ec_unif / (GAMMA_PBE * phi ** 3)) - 1)
-    return GAMMA_PBE * phi ** 3 * sp.log(1 + bg * t2 * (1 + A * t2) / (1 + A * t2 + A ** 2 * t2 ** 2))
+    bg = BETA_PBE / gamma
+    A = bg / (sp.exp(-ec_unif / (gamma * phi ** 3)) - 1)
+    return gamma * phi ** 3 * sp.log(1 + bg * t2 * (1 + A * t2) / (1 + A * t2 + A ** 2 * t2 ** 2))
 
 
 # ----------------------------------------------------------------------------------------------
@@ -278,9 +283,9 @@ def main():
     for tag, high in (("hi", True), ("lo", False)):
         parts.append(emit(f"xcg_lda_c_pz_{tag}", [ra, rb], rt * ec_pz(rs, z, high),
                           f"Perdew-Zunger 1981 correlation, branch rs {'>= 1' if high else '< 1'}"))
-    for tag, par in (("pbe", PW_MOD), ("pbeqe", PW_QE)):
+    for tag, par, gam in (("pbe", PW_MOD, GAMMA_PBE), ("pbeqe", PW_QE, GAMMA_QE_SPIN)):
         ecu = ec_pw(rs, z, par)
-        parts.append(emit(f"xcg_gga_c_{tag}", [ra, rb, sigma], rt * (ecu + h_pbe(rt, z, sigma, ecu)),
+        parts.append(emit(f"xcg_gga_c_{tag}", [ra, rb, sigma], rt * (ecu + h_pbe(rt, z, sigma, ecu, gam)),
                           f"PBE correlation ({tag}): e(rho_up, rho_dn, sigma = |grad rho_total|^2) per volume"))
 
     tau = sp.symbols("tau", positive=True)

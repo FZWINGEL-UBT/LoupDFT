@@ -77,6 +77,9 @@ METALS = {
     "li_fermi_dirac": (li_bcc, "pbe_qe", "pbe", 8, 20.0, (4, 4, 4), 1, "fermi-dirac", 0.01, None),
     "fe_spin_lda_pz_cold": (fe_bcc, "lda_pz", "lda_pz", 14, 30.0, (3, 3, 3), 2, "marzari-vanderbilt", 0.01, [0.5]),
     "fe_spin_lda_pw_gaussian": (fe_bcc, "lda_pw_qe", "lda_pw", 14, 30.0, (3, 3, 3), 2, "gaussian", 0.01, [0.5]),
+    # the LDA data set with PBE in both codes (a test of the spin-polarised functional, not of the data set):
+    # QE's pbec_spin rounds gamma to 0.031091, which pbe_qe's two-spin kernel follows (7.4e-7 Ha off without)
+    "fe_spin_pbe_gaussian": (fe_bcc, "pbe_qe", "pbe", 14, 30.0, (3, 3, 3), 2, "gaussian", 0.01, [0.5]),
 }
 
 

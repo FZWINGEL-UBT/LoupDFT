@@ -36,7 +36,24 @@ def weighted(diff, ref_e, rho, sigma, tau):
     return np.abs(diff[:, 1:] * w).max(axis=1) / scale
 
 
-@pytest.mark.parametrize("name", ["lda_pz", "lda_pw", "pbe", "lda_pw_qe", "pbe_qe", "r2scan"])
+def test_pbe_qe_rounds_gamma_in_its_two_spin_kernel_only():
+    # Quantum ESPRESSO's pbec_spin has gamma = 0.031091, its pbec the exact (1 - ln 2) / pi^2; pbe_qe's general
+    # kernel (nspin = 2) and its unpolarised one (nspin = 1) follow, so at equal spin densities they differ by
+    # that rounding, 1e-5 of the gradient correction
+    fid = rxc.FUNCTIONALS["pbe_qe"]
+    rho, sigma, tau = samples(50_000, 6)
+    unp = hooks.xc_points_unpolarised(fid, rho, sigma, tau)
+    gen = general(fid, rho, sigma, tau)
+    q = sigma / 4
+    with np.errstate(all="ignore"):
+        for got, pol in ((unp, False), (gen, True)):
+            ref = rxc.evaluate("pbe_qe", rho / 2, rho / 2, q, q, q, polarised=pol)
+            assert (np.abs(got[:, 0] - ref[0]) / np.abs(ref[0])).max() < 1e-11, pol
+    rel = np.abs(unp[:, 0] - gen[:, 0]) / np.abs(gen[:, 0])
+    assert 1e-9 < rel.max() < 1e-6
+
+
+@pytest.mark.parametrize("name", ["lda_pz", "lda_pw", "pbe", "lda_pw_qe", "r2scan"])
 def test_the_unpolarised_kernel_equals_the_general_one_at_equal_spin_densities(name):
     fid = rxc.FUNCTIONALS[name]
     rho, sigma, tau = samples(200_000, 5)

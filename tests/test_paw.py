@@ -148,6 +148,33 @@ def test_paw_silicon_matches_quantum_espresso():
     assert abs(f["forces"][1] @ direction - fd) < 3e-5, (f["forces"][1] @ direction, fd)
 
 
+def test_spin_polarised_paw_iron_matches_quantum_espresso():
+    # ferromagnetic Fe2 in a sheared cubic cell (JTH 1.1 Fe: 3s 3p 3d 4s, 18 projectors, l_max_rho = 4), with
+    # a wide smearing for a short SCF. Before pbe_qe's two-spin kernel took QE's rounded gamma (pbec_spin):
+    # 8.3e-6 Ha (forces and stress agreed to 3e-8 already)
+    cell = 5.3 * np.array([[1.0, 0.03, 0.0], [0.0, 1.0, 0.02], [0.01, 0.0, 1.04]])
+    frac = np.array([[0.0, 0.0, 0.0], [0.53, 0.48, 0.51]])
+    st = dict(cell=cell, species=[util.upf("Fe_paw")], atom_species=[0, 0], frac=frac)
+    k, w = util.monkhorst_pack(2, 2, 2)
+    with System(kpts=k, weights=w, symmetry=False, ecut=15.0, ecut_rho=60.0, xc="pbe_qe", nbands=24, nspin=2,
+                smearing="gaussian", **st) as s:
+        r = s.scf(**TIGHT, smearing_width=0.05, mix_alpha=0.5, **{"start_mag:0": 0.5})
+        assert r["converged"]
+        f = s.forces_and_stress()
+        fft = s.fft_dims
+    ref = qe.run(cell=cell, species=st["species"], atom_species=st["atom_species"], frac=frac, ecut=15.0,
+                 ecut_rho=60.0, kpts=k, weights=w, xc="pbe", nbnd=24, fft=fft, nspin=2, start_mag=[0.5],
+                 forces=True, smearing="gaussian", width=0.05, diagonalization="cg")
+    assert ref["converged"] and tuple(ref["fft"]) == tuple(fft)
+    assert abs(r["energy"] - ref["energy"]) < 1e-7, r["energy"] - ref["energy"]
+    assert abs(r["e_paw"] - ref["e_paw"]) < 1e-6
+    assert r["magnetization"] > 2.0 and abs(r["magnetization"] - ref["magnetization"]) < 6e-3  # two decimals
+    mine = f["forces"] - f["forces"].mean(0)
+    assert np.abs(ref["forces"]).max() > 5e-3
+    assert np.abs(mine - ref["forces"]).max() < 2e-7, (mine, ref["forces"])
+    assert np.abs(f["stress"] - ref["stress"]).max() < 2e-7, (f["stress"], ref["stress"])
+
+
 def test_paw_with_symmetry_reduced_k_points_equals_the_full_mesh():
     # becsum comes from the irreducible wavefunctions; its symmetrisation completes the one-centre terms
     st = si2(displaced=False)

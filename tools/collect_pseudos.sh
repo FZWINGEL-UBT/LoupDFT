@@ -15,5 +15,5 @@ DOJO=$HOME/loupdft_tables/pseudodojo_nc_sr04_pbe_standard_upf/files
 [ -f "$DOJO/H.upf" ] && cp -n "$DOJO/H.upf" "$DST"/H.dojo-sr04-pbe-standard.upf
 # ... and from the JTH 1.1 PAW table downloaded the same day
 JTH=$HOME/loupdft_tables/jth11_paw_pbe_standard_upf/files
-[ -f "$JTH/Si.upf" ] && cp -n "$JTH/Si.upf" "$DST"/Si.jth11-paw-pbe-standard.upf
+for el in Si Fe; do [ -f "$JTH/$el.upf" ] && cp -n "$JTH/$el.upf" "$DST"/$el.jth11-paw-pbe-standard.upf; done
 ls -la "$DST"

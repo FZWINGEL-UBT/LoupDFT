@@ -25,6 +25,7 @@ _PWA_QE = (0.016887,) + _PWA[1:]
 _FZ0_QE = 1.709921
 _BETA = 0.06672455060314922
 _GAMMA = (1.0 - np.log(2.0)) / PI ** 2
+_GAMMA_QE_SPIN = 0.031091  # Quantum ESPRESSO's pbec_spin (its pbec has _GAMMA): pbe_qe at nspin = 2
 _KAPPA = 0.804
 _MU = _BETA * PI ** 2 / 3.0
 
@@ -66,8 +67,11 @@ def _ec_pz(rs, z):
     return eu + _fz(z) * (ep - eu)
 
 
-def energy(func: str, ra, rb, saa, sab, sbb):
-    """Energy density per volume. Inputs may be complex (for the complex-step derivative)."""
+def energy(func: str, ra, rb, saa, sab, sbb, polarised=True):
+    """Energy density per volume. Inputs may be complex (for the complex-step derivative).
+
+    polarised: the two-spin kernel (nspin = 2); False for the unpolarised one, which differs for pbe_qe only
+    (Quantum ESPRESSO's PBE correlation rounds gamma in its spin-polarised routine alone)."""
     ra, rb, saa, sab, sbb = (np.asarray(x) for x in (ra, rb, saa, sab, sbb))
     gga = func in ("pbe", "pbe_qe")
     rt = ra + rb
@@ -86,9 +90,10 @@ def energy(func: str, ra, rb, saa, sab, sbb):
         kf = (3.0 * PI ** 2 * rt) ** (1.0 / 3.0)
         ks2 = 4.0 * kf / PI
         t2 = (saa + 2.0 * sab + sbb) / (4.0 * phi ** 2 * ks2 * rt ** 2)
-        bg = _BETA / _GAMMA
-        A = bg / (np.exp(-ec / (_GAMMA * phi ** 3)) - 1.0)
-        ec = ec + _GAMMA * phi ** 3 * np.log(1.0 + bg * t2 * (1.0 + A * t2) / (1.0 + A * t2 + A ** 2 * t2 ** 2))
+        gam = _GAMMA_QE_SPIN if func == "pbe_qe" and polarised else _GAMMA
+        bg = _BETA / gam
+        A = bg / (np.exp(-ec / (gam * phi ** 3)) - 1.0)
+        ec = ec + gam * phi ** 3 * np.log(1.0 + bg * t2 * (1.0 + A * t2) / (1.0 + A * t2 + A ** 2 * t2 ** 2))
     return ex + rt * ec
 
 
@@ -111,16 +116,16 @@ def evaluate_mgga(func: str, ra, rb, saa, sab, sbb, ta, tb):
             vxc[3][:, 0], vxc[3][:, 1])
 
 
-def evaluate(func: str, ra, rb, saa, sab, sbb):
+def evaluate(func: str, ra, rb, saa, sab, sbb, polarised=True):
     """(e, vra, vrb, vsaa, vsab, vsbb) by complex-step differentiation of `energy`."""
     args = [np.asarray(x, dtype=float) for x in (ra, rb, saa, sab, sbb)]
-    e = np.real(energy(func, *args))
+    e = np.real(energy(func, *args, polarised=polarised))
     out = [e]
     for i in range(5):
         h = 1e-30 * np.maximum(np.abs(args[i]), 1e-30)
         stepped = [a.astype(complex) for a in args]
         stepped[i] = stepped[i] + 1j * h
-        out.append(np.imag(energy(func, *stepped)) / h)
+        out.append(np.imag(energy(func, *stepped, polarised=polarised)) / h)
     if func not in ("pbe", "pbe_qe"):
         out[3:] = [np.zeros_like(e)] * 3
     return tuple(out)

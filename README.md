@@ -157,8 +157,8 @@ A file includes only its own layer and lower ones (`tools/check_layers.py`). The
 ## What is not built
 
 - For ultrasoft and PAW data sets: meta-GGAs, DFT+U, real wavefunctions and the mixed-precision tail
-  solver. Energies, forces and stress are gated against Quantum ESPRESSO on Au (ultrasoft) and Si (PAW,
-  JTH 1.1); spin-polarised PAW runs but is not compared with Quantum ESPRESSO.
+  solver. Energies, forces and stress are gated against Quantum ESPRESSO on Au (ultrasoft), Si and
+  ferromagnetic Fe2 (PAW, JTH 1.1).
 - Orthogonalised Hubbard projectors (the atomic wavefunctions are used as they stand).
 - The randomised orthogonalisation ladder, CUDA Graphs, a device Ewald sum (the host sum is computed once
   per geometry); pruned transforms for the density and the stress, which still use library transforms.
