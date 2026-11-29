@@ -17,11 +17,16 @@ SHA=$(git rev-parse --short HEAD)
 RUN=$R/$SHA-$ARCH
 NAME=$(basename "$JOB")
 HOST=""
+# a host qualifies when its GPU has no process and is of the build's architecture (sm_89 -> 8.9: trillian's
+# 8.6 cannot run an sm_89 build)
+CAP=$(echo "${ARCH#sm_}" | sed 's/\(.*\)\(.\)$/\1.\2/')
 for h in $HOSTS; do
-  n=$($S/ssh.exe -o BatchMode=yes -o ConnectTimeout=8 "$h" "nvidia-smi --query-compute-apps=pid --format=csv,noheader | wc -l" 2>/dev/null || echo 99)
+  q=$($S/ssh.exe -o BatchMode=yes -o ConnectTimeout=8 "$h" "echo \$(nvidia-smi --query-compute-apps=pid --format=csv,noheader | wc -l) \$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1)" 2>/dev/null || echo "99 none")
+  read -r n cap <<< "$q"
+  if [ "$cap" != "$CAP" ]; then echo "skip $h: compute capability $cap, the build is $ARCH"; continue; fi
   if [ "$n" = "0" ]; then HOST=$h; break; fi
 done
-[ -n "$HOST" ] || { echo "no workstation with a free GPU"; exit 2; }
+[ -n "$HOST" ] || { echo "no workstation with a free GPU of $ARCH"; exit 2; }
 $S/scp.exe -q -o BatchMode=yes "$JOB" "$HOST":$R/stage/$NAME
 echo "job $NAME on $HOST in $RUN"
 set +e
