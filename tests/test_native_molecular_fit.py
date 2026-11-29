@@ -8,6 +8,7 @@ from loupdft.native_molecular import MolecularDFT
 @pytest.mark.parametrize("symbols,positions", [
     ("H2", [[0,0,0],[0,0,1.49]]),
     ("OH2", [[0,0,0],[0,1.49,1.08],[.05,-1.49,1.08]]),
+    ("HNCO", [[-2.95,1.75,.08],[-2.30,.04,0],[0,0,0],[2.20,-.02,.06]]),
 ])
 def test_fit_label(symbols, positions):
     gto = pytest.importorskip("pyscf.gto")
