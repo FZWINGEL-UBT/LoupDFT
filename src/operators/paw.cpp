@@ -321,214 +321,271 @@ PawOneCentre::PawOneCentre(const std::vector<Species>& species, const AtomList& 
 }
 
 double PawOneCentre::xc_part(const SpeciesData& P, const std::vector<double>& rho, const std::vector<double>& core,
-                             std::vector<double>& vxc) const {
+                             std::vector<double>& vxc, bool want_v) const {
+  // The radial mesh in blocks of kBlock points: every array of the directions (densities, gradients, the
+  // functional's derivatives, the projected h) is a block's, so that they stay in the core's cache (whole-mesh
+  // arrays streamed some 190 MB per atom and part through memory for JTH Si with PBE; 29 Nov 2026). Only the
+  // radial derivative of the projected h needs the whole mesh and comes at the end. Every sum is taken in the
+  // order of the whole-mesh version, so the results are the same to the last bit. Without want_v the
+  // potential's projections are left out (the energy of the output becsum).
+  constexpr int kBlock = 64;
   const int M = P.mesh, nx = P.nx, l1 = P.l1, l2 = P.l2, ns = nspin_;
   const std::size_t sM = M, sl1 = static_cast<std::size_t>(l1) * M;
-  // the densities in the directions: rad[s][ix][k] = sum_LM Y_LM(ix) rho_LM(k)
-  std::vector<double> rad(static_cast<std::size_t>(ns) * nx * M, 0.0);
-  for (int s = 0; s < ns; ++s)
-    for (int ix = 0; ix < nx; ++ix) {
-      double* o = rad.data() + (static_cast<std::size_t>(s) * nx + ix) * M;
-      const double* y = P.ylm.data() + static_cast<std::size_t>(ix) * l2;
-      for (int LM = 0; LM < l1; ++LM) {
-        const double c = y[LM];
-        const double* rl = rho.data() + s * sl1 + LM * sM;
-        for (int k = 0; k < M; ++k) o[k] += c * rl[k];
-      }
-    }
-  // gradients (r, phi, theta) of each spin's density with its share of the core
-  std::vector<double> grad;
+  constexpr int kHalo = kBlock + 4;  // the densities of a block and its neighbours (the radial stencil)
+  std::vector<double> rad(static_cast<std::size_t>(ns) * nx * kHalo), a(kHalo);
+  std::vector<double> grad, hv, h12, ang, h0, divs;
+  std::vector<double> v1(static_cast<std::size_t>(ns) * nx * kBlock);
   if (gga_) {
-    grad.assign(static_cast<std::size_t>(ns) * 3 * nx * M, 0.0);
-    std::vector<double> a(M);
+    grad.resize(static_cast<std::size_t>(ns) * 3 * nx * kBlock);
+    hv.resize(static_cast<std::size_t>(ns) * 3 * nx * kBlock);
+    h12.resize(static_cast<std::size_t>(2) * l2 * kBlock);
+    ang.resize(static_cast<std::size_t>(nx) * kBlock);
+    if (want_v) {
+      h0.assign(static_cast<std::size_t>(ns) * l1 * M, 0.0);    // the radial part of h projected, whole mesh
+      divs.assign(static_cast<std::size_t>(ns) * l1 * M, 0.0);  // the angular divergence projected, whole mesh
+    }
+  }
+  std::vector<double> eix(nx, 0.0);
+  if (want_v) vxc.assign(static_cast<std::size_t>(ns) * l1 * M, 0.0);
+  else vxc.clear();
+  for (int k0 = 0; k0 < M; k0 += kBlock) {
+    const int k1 = std::min(M, k0 + kBlock), nk = k1 - k0;
+    // the densities in the directions over [lo, hi): rad[s][ix][k - lo] = sum_LM Y_LM(ix) rho_LM(k)
+    const int lo = std::max(0, k0 - 1);
+    const int hi = k0 == 0 ? std::min(M, std::max(k1 + 1, 4)) : std::min(M, k1 + 1);
     for (int s = 0; s < ns; ++s)
       for (int ix = 0; ix < nx; ++ix) {
-        const double* ra = rad.data() + (static_cast<std::size_t>(s) * nx + ix) * M;
-        double* gr = grad.data() + ((static_cast<std::size_t>(s) * 3 + 0) * nx + ix) * M;
-        double* gp = grad.data() + ((static_cast<std::size_t>(s) * 3 + 1) * nx + ix) * M;
-        double* gt = grad.data() + ((static_cast<std::size_t>(s) * 3 + 2) * nx + ix) * M;
-        for (int k = 0; k < M; ++k) a[k] = ra[k] / P.r2[k] + core[k] / ns;
-        radial_gradient(M, a.data(), P.r.data(), gr);
-        const double* dp = P.dylmp.data() + static_cast<std::size_t>(ix) * l2;
-        const double* dt = P.dylmt.data() + static_cast<std::size_t>(ix) * l2;
-        for (int LM = 1; LM < l1; ++LM) {
-          const double* rl = rho.data() + s * sl1 + LM * sM;
-          for (int k = 0; k < M; ++k) {
-            gp[k] += dp[LM] * rl[k];
-            gt[k] += dt[LM] * rl[k];
-          }
-        }
-        for (int k = 0; k < M; ++k) {
-          const double ir3 = 1.0 / (P.r2[k] * P.r[k]);
-          gp[k] *= ir3;
-          gt[k] *= ir3;
-        }
-      }
-  }
-  // the functional at every point: energy, v1 = d e / d n and h = (d e / d grad n) r^2 (theta part / sin theta)
-  std::vector<double> v1(static_cast<std::size_t>(ns) * nx * M, 0.0), hv;
-  if (gga_) hv.assign(static_cast<std::size_t>(ns) * 3 * nx * M, 0.0);
-  double energy = 0.0;
-  for (int ix = 0; ix < nx; ++ix) {
-    double eix = 0.0;
-    const double ist = 1.0 / P.sin_th[ix];
-    for (int k = 0; k < M; ++k) {
-      double e = 0.0;
-      if (ns == 1) {
-        const std::size_t o = static_cast<std::size_t>(ix) * M + k;
-        const double n = rad[o] / P.r2[k] + core[k], an = std::fabs(n);
-        // Quantum ESPRESSO's conventions: the functional of |n|, the LDA energy with the sign of n, the
-        // gradient correction only above n = 1e-6 and |grad n|^2 = 1e-10, nothing at |n| <= 1e-10
-        if (an <= 1e-10) continue;
-        double sigma = 0.0, g[3] = {0.0, 0.0, 0.0};
-        if (gga_) {
-          for (int c = 0; c < 3; ++c) g[c] = grad[(static_cast<std::size_t>(c) * nx + ix) * M + k];
-          sigma = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
-        }
-        if (!gga_ || an <= 1e-6 || sigma <= 1e-10) {
-          const XcPoint p = xc_point_unpolarised(xc_lda_, an, 0.0);
-          e = n < 0.0 ? -p.e : p.e;
-          v1[o] = p.vra;
-        } else {
-          const XcPoint p = xc_point_unpolarised(xc_, an, sigma);
-          e = p.e;
-          if (n < 0.0) e -= 2.0 * xc_point_unpolarised(xc_lda_, an, 0.0).e;
-          v1[o] = p.vra;
-          const double v2 = (p.vsaa + 0.5 * p.vsab) * P.r2[k];
-          hv[(0 * static_cast<std::size_t>(nx) + ix) * M + k] = v2 * g[0];
-          hv[(1 * static_cast<std::size_t>(nx) + ix) * M + k] = v2 * g[1];
-          hv[(2 * static_cast<std::size_t>(nx) + ix) * M + k] = v2 * g[2] * ist;
-        }
-      } else {
-        // Quantum ESPRESSO's spin conventions (xc_lsda, gcx_spin, gcc_spin), which differ from the plane-wave
-        // part's where a spin density is negative (pseudo densities with compensation charges) or small:
-        // - the LDA of |n| (n = n_up + n_dn with the core) and zeta = m / |n| kept within [-1, 1], its energy
-        //   with the sign of n, nothing at |n| <= 1e-10;
-        // - exchange gradient corrections per spin, none for a spin at or below 1e-10 or with |grad| <= 1e-10;
-        // - the correlation gradient correction of (n, zeta, |grad n|), none at n <= 1e-6, |grad n| <= 1e-6
-        //   or |zeta| > 1, with zeta kept within 1 - 1e-6.
-        // The corrections are the full GGA kernels less their LDA parts.
-        const std::size_t ou = static_cast<std::size_t>(ix) * M + k, od = (static_cast<std::size_t>(nx) + ix) * M + k;
-        const double na = rad[ou] / P.r2[k] + 0.5 * core[k], nb = rad[od] / P.r2[k] + 0.5 * core[k];
-        const double n = na + nb, an = std::fabs(n);
-        if (an <= 1e-10) continue;
-        const double z = std::clamp((na - nb) / an, -1.0, 1.0);
-        const XcPoint pl = xc_point(xc_lda_, 0.5 * (1.0 + z) * an, 0.5 * (1.0 - z) * an, 0.0, 0.0, 0.0);
-        e = n < 0.0 ? -pl.e : pl.e;
-        double va = pl.vra, vb = pl.vrb;
-        if (gga_) {
-          double ga[3], gb[3], ha[3] = {0.0, 0.0, 0.0}, hb[3] = {0.0, 0.0, 0.0};  // h_s = d e / d grad n_s
-          for (int c = 0; c < 3; ++c) {
-            ga[c] = grad[((0 * 3 + static_cast<std::size_t>(c)) * nx + ix) * M + k];
-            gb[c] = grad[((1 * 3 + static_cast<std::size_t>(c)) * nx + ix) * M + k];
-          }
-          const double saa = ga[0] * ga[0] + ga[1] * ga[1] + ga[2] * ga[2];
-          const double sbb = gb[0] * gb[0] + gb[1] * gb[1] + gb[2] * gb[2];
-          if (n > 1e-10) {
-            const double rs[2] = {na, nb}, ss[2] = {saa, sbb};
-            double* vs[2] = {&va, &vb};
-            double* hs[2] = {ha, hb};
-            const double* gs[2] = {ga, gb};
-            for (int s = 0; s < 2; ++s) {
-              if (rs[s] <= 1e-10 || std::sqrt(ss[s]) <= 1e-10) continue;
-              // E_x[n_s] = E_x[2 n_s] / 2
-              double ep, dp, sp, el, dl;
-              xcg_gga_x_pbe(2.0 * rs[s], 4.0 * ss[s], ep, dp, sp);
-              xcg_lda_x(2.0 * rs[s], el, dl);
-              e += 0.5 * (ep - el);
-              *vs[s] += dp - dl;
-              for (int c = 0; c < 3; ++c) hs[s][c] += 4.0 * sp * gs[s][c];
-            }
-          }
-          if (n > 1e-6) {
-            double zc = (na - nb) / n;
-            const double gt[3] = {ga[0] + gb[0], ga[1] + gb[1], ga[2] + gb[2]};
-            const double st = gt[0] * gt[0] + gt[1] * gt[1] + gt[2] * gt[2];
-            if (std::fabs(zc) <= 1.0 && std::sqrt(st) > 1e-6) {
-              zc = std::clamp(zc, -(1.0 - 1e-6), 1.0 - 1e-6);
-              const double ca = 0.5 * (1.0 + zc) * n, cb = 0.5 * (1.0 - zc) * n;
-              double ep, da, db, ds, el, la, lb;
-              if (xc_ == kXcPbe) {
-                xcg_gga_c_pbe(ca, cb, st, ep, da, db, ds);
-                xcg_lda_c_pw(ca, cb, el, la, lb);
-              } else {
-                xcg_gga_c_pbeqe(ca, cb, st, ep, da, db, ds);
-                xcg_lda_c_pwqe(ca, cb, el, la, lb);
-              }
-              e += ep - el;
-              va += da - la;
-              vb += db - lb;
-              for (int c = 0; c < 3; ++c) {
-                ha[c] += 2.0 * ds * gt[c];
-                hb[c] += 2.0 * ds * gt[c];
-              }
-            }
-          }
-          for (int c = 0; c < 3; ++c) {
-            const double f = (c == 2 ? ist : 1.0) * P.r2[k];
-            hv[((0 * 3 + static_cast<std::size_t>(c)) * nx + ix) * M + k] = ha[c] * f;
-            hv[((1 * 3 + static_cast<std::size_t>(c)) * nx + ix) * M + k] = hb[c] * f;
-          }
-        }
-        v1[ou] = va;
-        v1[od] = vb;
-      }
-      eix += P.sw_mesh[k] * e * P.r2[k];
-    }
-    energy += P.ww[ix] * eix;
-  }
-  // potentials projected onto the harmonics: v_LM = sum_ix w Y_LM v1 - div h
-  vxc.assign(static_cast<std::size_t>(ns) * l1 * M, 0.0);
-  for (int s = 0; s < ns; ++s)
-    for (int ix = 0; ix < nx; ++ix) {
-      const double* vi = v1.data() + (static_cast<std::size_t>(s) * nx + ix) * M;
-      const double* y = P.ylm.data() + static_cast<std::size_t>(ix) * l2;
-      for (int LM = 0; LM < l1; ++LM) {
-        const double c = P.ww[ix] * y[LM];
-        double* o = vxc.data() + s * sl1 + LM * sM;
-        for (int k = 0; k < M; ++k) o[k] += c * vi[k];
-      }
-    }
-  if (gga_) {
-    std::vector<double> H(static_cast<std::size_t>(3) * l2 * M), A(static_cast<std::size_t>(nx) * M), gr(M);
-    for (int s = 0; s < ns; ++s) {
-      std::fill(H.begin(), H.end(), 0.0);
-      for (int c = 0; c < 3; ++c)
-        for (int ix = 0; ix < nx; ++ix) {
-          const double* hi = hv.data() + ((static_cast<std::size_t>(s) * 3 + c) * nx + ix) * M;
-          const double* y = P.ylm.data() + static_cast<std::size_t>(ix) * l2;
-          for (int LM = 0; LM < l2; ++LM) {
-            const double w = P.ww[ix] * y[LM];
-            double* o = H.data() + (static_cast<std::size_t>(c) * l2 + LM) * M;
-            for (int k = 0; k < M; ++k) o[k] += w * hi[k];
-          }
-        }
-      // angular divergence in the directions: sum_LM dY/dphi / sin H_phi + H_theta (dY/dtheta sin + 2 Y cos)
-      std::fill(A.begin(), A.end(), 0.0);
-      for (int ix = 0; ix < nx; ++ix) {
-        double* ai = A.data() + static_cast<std::size_t>(ix) * M;
+        double* o = rad.data() + (static_cast<std::size_t>(s) * nx + ix) * kHalo;
+        std::fill(o, o + (hi - lo), 0.0);
         const double* y = P.ylm.data() + static_cast<std::size_t>(ix) * l2;
-        const double* dp = P.dylmp.data() + static_cast<std::size_t>(ix) * l2;
-        const double* dt = P.dylmt.data() + static_cast<std::size_t>(ix) * l2;
-        for (int LM = 0; LM < l2; ++LM) {
-          const double cp = dp[LM], ct = dt[LM] * P.sin_th[ix] + 2.0 * y[LM] * P.cos_th[ix];
-          const double* hp = H.data() + (static_cast<std::size_t>(1) * l2 + LM) * M;
-          const double* ht = H.data() + (static_cast<std::size_t>(2) * l2 + LM) * M;
-          for (int k = 0; k < M; ++k) ai[k] += cp * hp[k] + ct * ht[k];
+        for (int LM = 0; LM < l1; ++LM) {
+          const double c = y[LM];
+          const double* rl = rho.data() + s * sl1 + LM * sM;
+          for (int k = lo; k < hi; ++k) o[k - lo] += c * rl[k];
         }
       }
-      for (int LM = 0; LM < l1; ++LM) {
-        double* o = vxc.data() + s * sl1 + LM * sM;
-        radial_gradient(M, H.data() + static_cast<std::size_t>(LM) * M, P.r.data(), gr.data());
-        std::vector<double> div(M, 0.0);
+    // gradients (r, phi, theta) of each spin's density with its share of the core
+    if (gga_) {
+      std::fill(grad.begin(), grad.end(), 0.0);
+      for (int s = 0; s < ns; ++s)
         for (int ix = 0; ix < nx; ++ix) {
-          const double w = P.ww[ix] * P.ylm[static_cast<std::size_t>(ix) * l2 + LM];
-          const double* ai = A.data() + static_cast<std::size_t>(ix) * M;
-          for (int k = 0; k < M; ++k) div[k] += w * ai[k];
+          const double* ra = rad.data() + (static_cast<std::size_t>(s) * nx + ix) * kHalo;
+          double* gr = grad.data() + ((static_cast<std::size_t>(s) * 3 + 0) * nx + ix) * kBlock;
+          double* gp = grad.data() + ((static_cast<std::size_t>(s) * 3 + 1) * nx + ix) * kBlock;
+          double* gt = grad.data() + ((static_cast<std::size_t>(s) * 3 + 2) * nx + ix) * kBlock;
+          for (int k = lo; k < hi; ++k) a[k - lo] = ra[k - lo] / P.r2[k] + core[k] / ns;
+          // QE's radial_gradient (iflag = 0) at the block's points
+          auto stencil = [&](int i) {
+            const double* r = P.r.data();
+            const double ap = r[i + 1] - r[i], bm = r[i - 1] - r[i];
+            const double fm = a[i - 1 - lo], f0 = a[i - lo], fp = a[i + 1 - lo];
+            return (ap * ap * (fm - f0) - bm * bm * (fp - f0)) / (ap * bm * (r[i + 1] - r[i - 1]));
+          };
+          for (int k = k0; k < k1; ++k) {
+            double g;
+            if (k == M - 1) {
+              g = 0.0;
+            } else if (k == 0) {
+              const double g1 = stencil(1), g2 = stencil(2);
+              g = g1 + (g2 - g1) * (P.r[0] - P.r[1]) / (P.r[2] - P.r[1]);
+            } else {
+              g = stencil(k);
+            }
+            gr[k - k0] = g;
+          }
+          const double* dp = P.dylmp.data() + static_cast<std::size_t>(ix) * l2;
+          const double* dt = P.dylmt.data() + static_cast<std::size_t>(ix) * l2;
+          for (int LM = 1; LM < l1; ++LM) {
+            const double* rl = rho.data() + s * sl1 + LM * sM;
+            for (int k = k0; k < k1; ++k) {
+              gp[k - k0] += dp[LM] * rl[k];
+              gt[k - k0] += dt[LM] * rl[k];
+            }
+          }
+          for (int k = k0; k < k1; ++k) {
+            const double ir3 = 1.0 / (P.r2[k] * P.r[k]);
+            gp[k - k0] *= ir3;
+            gt[k - k0] *= ir3;
+          }
         }
-        for (int k = 0; k < M; ++k) o[k] -= div[k] / (P.r2[k] * P.r[k]) + gr[k] / P.r2[k];
+      std::fill(hv.begin(), hv.end(), 0.0);
+    }
+    // the functional at every point: energy, v1 = d e / d n and h = (d e / d grad n) r^2 (theta part / sin theta)
+    std::fill(v1.begin(), v1.end(), 0.0);
+    for (int ix = 0; ix < nx; ++ix) {
+      double& e_ix = eix[ix];  // summed point by point, as over the whole mesh
+      const double ist = 1.0 / P.sin_th[ix];
+      for (int k = k0; k < k1; ++k) {
+        const int kk = k - k0;
+        double e = 0.0;
+        if (ns == 1) {
+          const std::size_t o = static_cast<std::size_t>(ix) * kBlock + kk;
+          const double n = rad[static_cast<std::size_t>(ix) * kHalo + (k - lo)] / P.r2[k] + core[k], an = std::fabs(n);
+          // Quantum ESPRESSO's conventions: the functional of |n|, the LDA energy with the sign of n, the
+          // gradient correction only above n = 1e-6 and |grad n|^2 = 1e-10, nothing at |n| <= 1e-10
+          if (an <= 1e-10) continue;
+          double sigma = 0.0, g[3] = {0.0, 0.0, 0.0};
+          if (gga_) {
+            for (int c = 0; c < 3; ++c) g[c] = grad[(static_cast<std::size_t>(c) * nx + ix) * kBlock + kk];
+            sigma = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
+          }
+          if (!gga_ || an <= 1e-6 || sigma <= 1e-10) {
+            const XcPoint p = xc_point_unpolarised(xc_lda_, an, 0.0);
+            e = n < 0.0 ? -p.e : p.e;
+            v1[o] = p.vra;
+          } else {
+            const XcPoint p = xc_point_unpolarised(xc_, an, sigma);
+            e = p.e;
+            if (n < 0.0) e -= 2.0 * xc_point_unpolarised(xc_lda_, an, 0.0).e;
+            v1[o] = p.vra;
+            const double v2 = (p.vsaa + 0.5 * p.vsab) * P.r2[k];
+            hv[(0 * static_cast<std::size_t>(nx) + ix) * kBlock + kk] = v2 * g[0];
+            hv[(1 * static_cast<std::size_t>(nx) + ix) * kBlock + kk] = v2 * g[1];
+            hv[(2 * static_cast<std::size_t>(nx) + ix) * kBlock + kk] = v2 * g[2] * ist;
+          }
+        } else {
+          // Quantum ESPRESSO's spin conventions (xc_lsda, gcx_spin, gcc_spin), which differ from the plane-wave
+          // part's where a spin density is negative (pseudo densities with compensation charges) or small:
+          // - the LDA of |n| (n = n_up + n_dn with the core) and zeta = m / |n| kept within [-1, 1], its energy
+          //   with the sign of n, nothing at |n| <= 1e-10;
+          // - exchange gradient corrections per spin, none for a spin at or below 1e-10 or with |grad| <= 1e-10;
+          // - the correlation gradient correction of (n, zeta, |grad n|), none at n <= 1e-6, |grad n| <= 1e-6
+          //   or |zeta| > 1, with zeta kept within 1 - 1e-6.
+          // The corrections are the full GGA kernels less their LDA parts.
+          const std::size_t ou = static_cast<std::size_t>(ix) * kBlock + kk;
+          const std::size_t od = (static_cast<std::size_t>(nx) + ix) * kBlock + kk;
+          const double na = rad[static_cast<std::size_t>(ix) * kHalo + (k - lo)] / P.r2[k] + 0.5 * core[k];
+          const double nb = rad[(static_cast<std::size_t>(nx) + ix) * kHalo + (k - lo)] / P.r2[k] + 0.5 * core[k];
+          const double n = na + nb, an = std::fabs(n);
+          if (an <= 1e-10) continue;
+          const double z = std::clamp((na - nb) / an, -1.0, 1.0);
+          const XcPoint pl = xc_point(xc_lda_, 0.5 * (1.0 + z) * an, 0.5 * (1.0 - z) * an, 0.0, 0.0, 0.0);
+          e = n < 0.0 ? -pl.e : pl.e;
+          double va = pl.vra, vb = pl.vrb;
+          if (gga_) {
+            double ga[3], gb[3], ha[3] = {0.0, 0.0, 0.0}, hb[3] = {0.0, 0.0, 0.0};  // h_s = d e / d grad n_s
+            for (int c = 0; c < 3; ++c) {
+              ga[c] = grad[((0 * 3 + static_cast<std::size_t>(c)) * nx + ix) * kBlock + kk];
+              gb[c] = grad[((1 * 3 + static_cast<std::size_t>(c)) * nx + ix) * kBlock + kk];
+            }
+            const double saa = ga[0] * ga[0] + ga[1] * ga[1] + ga[2] * ga[2];
+            const double sbb = gb[0] * gb[0] + gb[1] * gb[1] + gb[2] * gb[2];
+            if (n > 1e-10) {
+              const double rs[2] = {na, nb}, ss[2] = {saa, sbb};
+              double* vs[2] = {&va, &vb};
+              double* hs[2] = {ha, hb};
+              const double* gs[2] = {ga, gb};
+              for (int s = 0; s < 2; ++s) {
+                if (rs[s] <= 1e-10 || std::sqrt(ss[s]) <= 1e-10) continue;
+                // E_x[n_s] = E_x[2 n_s] / 2
+                double ep, dp, sp, el, dl;
+                xcg_gga_x_pbe(2.0 * rs[s], 4.0 * ss[s], ep, dp, sp);
+                xcg_lda_x(2.0 * rs[s], el, dl);
+                e += 0.5 * (ep - el);
+                *vs[s] += dp - dl;
+                for (int c = 0; c < 3; ++c) hs[s][c] += 4.0 * sp * gs[s][c];
+              }
+            }
+            if (n > 1e-6) {
+              double zc = (na - nb) / n;
+              const double gt[3] = {ga[0] + gb[0], ga[1] + gb[1], ga[2] + gb[2]};
+              const double st = gt[0] * gt[0] + gt[1] * gt[1] + gt[2] * gt[2];
+              if (std::fabs(zc) <= 1.0 && std::sqrt(st) > 1e-6) {
+                zc = std::clamp(zc, -(1.0 - 1e-6), 1.0 - 1e-6);
+                const double ca = 0.5 * (1.0 + zc) * n, cb = 0.5 * (1.0 - zc) * n;
+                double ep, da, db, ds, el, la, lb;
+                if (xc_ == kXcPbe) {
+                  xcg_gga_c_pbe(ca, cb, st, ep, da, db, ds);
+                  xcg_lda_c_pw(ca, cb, el, la, lb);
+                } else {
+                  xcg_gga_c_pbeqe(ca, cb, st, ep, da, db, ds);
+                  xcg_lda_c_pwqe(ca, cb, el, la, lb);
+                }
+                e += ep - el;
+                va += da - la;
+                vb += db - lb;
+                for (int c = 0; c < 3; ++c) {
+                  ha[c] += 2.0 * ds * gt[c];
+                  hb[c] += 2.0 * ds * gt[c];
+                }
+              }
+            }
+            for (int c = 0; c < 3; ++c) {
+              const double f = (c == 2 ? ist : 1.0) * P.r2[k];
+              hv[((0 * 3 + static_cast<std::size_t>(c)) * nx + ix) * kBlock + kk] = ha[c] * f;
+              hv[((1 * 3 + static_cast<std::size_t>(c)) * nx + ix) * kBlock + kk] = hb[c] * f;
+            }
+          }
+          v1[ou] = va;
+          v1[od] = vb;
+        }
+        e_ix += P.sw_mesh[k] * e * P.r2[k];
       }
     }
+    if (!want_v) continue;
+    // potentials projected onto the harmonics: v_LM = sum_ix w Y_LM v1 - div h
+    for (int s = 0; s < ns; ++s)
+      for (int ix = 0; ix < nx; ++ix) {
+        const double* vi = v1.data() + (static_cast<std::size_t>(s) * nx + ix) * kBlock;
+        const double* y = P.ylm.data() + static_cast<std::size_t>(ix) * l2;
+        for (int LM = 0; LM < l1; ++LM) {
+          const double c = P.ww[ix] * y[LM];
+          double* o = vxc.data() + s * sl1 + LM * sM + k0;
+          for (int kk = 0; kk < nk; ++kk) o[kk] += c * vi[kk];
+        }
+      }
+    if (gga_) {
+      for (int s = 0; s < ns; ++s) {
+        // h projected: the radial part (LM < l1, whole mesh) and the angular ones of this block
+        std::fill(h12.begin(), h12.end(), 0.0);
+        for (int c = 0; c < 3; ++c)
+          for (int ix = 0; ix < nx; ++ix) {
+            const double* hi_ = hv.data() + ((static_cast<std::size_t>(s) * 3 + c) * nx + ix) * kBlock;
+            const double* y = P.ylm.data() + static_cast<std::size_t>(ix) * l2;
+            const int nlm = c == 0 ? l1 : l2;
+            for (int LM = 0; LM < nlm; ++LM) {
+              const double w = P.ww[ix] * y[LM];
+              double* o = c == 0 ? h0.data() + s * sl1 + LM * sM + k0
+                                 : h12.data() + (static_cast<std::size_t>(c - 1) * l2 + LM) * kBlock;
+              for (int kk = 0; kk < nk; ++kk) o[kk] += w * hi_[kk];
+            }
+          }
+        // angular divergence in the directions: sum_LM dY/dphi / sin H_phi + H_theta (dY/dtheta sin + 2 Y cos)
+        std::fill(ang.begin(), ang.end(), 0.0);
+        for (int ix = 0; ix < nx; ++ix) {
+          double* ai = ang.data() + static_cast<std::size_t>(ix) * kBlock;
+          const double* y = P.ylm.data() + static_cast<std::size_t>(ix) * l2;
+          const double* dp = P.dylmp.data() + static_cast<std::size_t>(ix) * l2;
+          const double* dt = P.dylmt.data() + static_cast<std::size_t>(ix) * l2;
+          for (int LM = 0; LM < l2; ++LM) {
+            const double cp = dp[LM], ct = dt[LM] * P.sin_th[ix] + 2.0 * y[LM] * P.cos_th[ix];
+            const double* hp = h12.data() + static_cast<std::size_t>(LM) * kBlock;
+            const double* ht = h12.data() + (static_cast<std::size_t>(l2) + LM) * kBlock;
+            for (int kk = 0; kk < nk; ++kk) ai[kk] += cp * hp[kk] + ct * ht[kk];
+          }
+        }
+        for (int LM = 0; LM < l1; ++LM) {
+          double* dv = divs.data() + s * sl1 + LM * sM + k0;
+          for (int ix = 0; ix < nx; ++ix) {
+            const double w = P.ww[ix] * P.ylm[static_cast<std::size_t>(ix) * l2 + LM];
+            const double* ai = ang.data() + static_cast<std::size_t>(ix) * kBlock;
+            for (int kk = 0; kk < nk; ++kk) dv[kk] += w * ai[kk];
+          }
+        }
+      }
+    }
+  }
+  double energy = 0.0;
+  for (int ix = 0; ix < nx; ++ix) energy += P.ww[ix] * eix[ix];
+  if (gga_ && want_v) {
+    std::vector<double> gr(M);
+    for (int s = 0; s < ns; ++s)
+      for (int LM = 0; LM < l1; ++LM) {
+        double* o = vxc.data() + s * sl1 + LM * sM;
+        const double* dv = divs.data() + s * sl1 + LM * sM;
+        radial_gradient(M, h0.data() + s * sl1 + LM * sM, P.r.data(), gr.data());
+        for (int k = 0; k < M; ++k) o[k] -= dv[k] / (P.r2[k] * P.r[k]) + gr[k] / P.r2[k];
+      }
   }
   return energy;
 }
@@ -569,7 +626,7 @@ double PawOneCentre::one_part(const SpeciesData& P, const double* bpack, bool ae
     for (int k = 0; k < M; ++k) e_h += 0.5 * P.sw_mesh[k] * vo[k] * tot[k];
   }
   std::vector<double> vxc;
-  const double e_xc = xc_part(P, rho, ae ? P.core_ae : P.core_ps, vxc);
+  const double e_xc = xc_part(P, rho, ae ? P.core_ae : P.core_ps, vxc, v != nullptr);
   *eh = e_h;
   *exc = e_xc;
   if (v) {

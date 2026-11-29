@@ -95,8 +95,9 @@ class PawOneCentre {
   PawEnergy atom_terms(int a, const std::vector<double>& bec, std::vector<double>* d) const;  // one atom's part
   double one_part(const SpeciesData& P, const double* bpack, bool ae, std::vector<double>* v, double* eh,
                   double* exc) const;
+  // the XC energy of one part; with want_v also its potential's harmonics (vxc)
   double xc_part(const SpeciesData& P, const std::vector<double>& rho_lm, const std::vector<double>& core,
-                 std::vector<double>& vxc) const;
+                 std::vector<double>& vxc, bool want_v) const;
 
   int nspin_, natoms_, nmax_, xc_, xc_lda_;
   bool gga_ = false, active_ = false;
