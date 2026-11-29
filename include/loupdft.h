@@ -107,10 +107,12 @@ int ldft_system_derivatives(ldft_system* s, int forces, int stress);
  * LOBPCG, the last step then searching along the empty bands as well (0, the default: LOBPCG; RMM-DIIS
  * heated beta-cristobalite SiO2 NVE at 1160 K by 23 meV/atom/ps);
  * restart_xl_eig = m: the eigensolver iterations of each step of a budget, the first twice as many (2, the
- * default; 0: eig_iter). The forces
- * of an accepted state take the non-local term's products in single precision (restart_xl_forces_fp32: 1 on,
- * 0 off, -1 the default: on when the budget has single-precision steps and the device's double precision
- * is slow, not on an A100 or H100). The single-precision steps
+ * default; 0: eig_iter), restart_xl_eig_last those of its last step (1, the default; 0: restart_xl_eig).
+ * Where the device's double precision is slow (not on an A100 or H100), the budget's double-precision
+ * steps compute H applied to the moved wavefunctions in single precision (restart_xl_h_fp32: 1 on, 0 off,
+ * -1 the default: on there), and the forces of an accepted state take the non-local term's products in
+ * single precision (restart_xl_forces_fp32: 1 on, 0 off, -1 the default: on there when the budget has
+ * single-precision steps). The single-precision steps
  * before the last evaluate no energy (NaN in the array energy_history). */
 int ldft_system_set_positions(ldft_system* s, const double* frac);
 

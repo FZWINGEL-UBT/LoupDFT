@@ -105,6 +105,18 @@ struct ScfOptions {
   // (One iteration in the double-precision last step alone: Li54 unchanged, Si64 after RMM-DIIS steps
   // +13 meV/atom/ps.)
   int restart_xl_eig = 2;
+  // ... and of its last step (0: restart_xl_eig). One: Si64 0.159 -> 0.139 s a frame (-0.011 -> +0.026
+  // meV/atom/ps, fluctuation 0.036 -> 0.038), SiO2 at 1160 K 0.070 -> 0.061 s (+0.91 -> +0.60 and +0.70),
+  // Li54 unchanged. (The first step's count matters more: two instead of four heated SiO2 by 17 meV/atom/ps.)
+  int restart_xl_eig_last = 1;
+  // The full H X at the start of such a budget's double-precision steps (after the atoms moved) in single
+  // precision (EigenOptions::single_refresh): 1 on, 0 off, -1 (the default) on where the device's double
+  // precision is slow (as restart_xl_forces_fp32). The eigenvalues are then 1e-7 |H x| off (Si2: their sum
+  // 5e-7 Ha), so such a step's band energy comes from the wavefunctions instead (kinetic and non-local terms
+  // in double precision, one projection; Hamiltonian::kinetic_nonlocal_energy). NVE on an RTX 4000 Ada, with
+  // one iteration in the last step: Si64 0.138 -> 0.115 s a frame, SiO2 0.060 -> 0.053 s, Li54 0.333 ->
+  // 0.269 s, drifts unchanged.
+  int restart_xl_h_fp32 = -1;
   // The forces of an accepted state of such a budget (ScfResult::xl_accepted) with the non-local term's
   // products of the wavefunctions and the projectors in single precision (Forces::set_single_adjoints;
   // Si64 on an RTX 4000 Ada 11.9 of the forces' 14.1 ms in double): 1 on, 0 off, -1 (the default) on when

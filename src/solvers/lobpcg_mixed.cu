@@ -561,7 +561,20 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       // the unit matrix by as much
       if (ov && !sx_exact) s_orthonormalize();
       sx_exact = false;
-      ham_.apply(x_, hx_, nb);
+      if (opt.single_refresh && !ov) {
+        // (both parts round alike: on Si2 the local one alone left the eigenvalue sum 4e-7 Ha off, the
+        // non-local one alone 2e-7, the whole 5e-7)
+        ScopedTimer timer(dev_, "tail: H X in single precision");
+        convert_complex(dev_, x_, xs_, n);
+        ham_.apply(xs_, w_, nb);
+        c64* hx = hx_;
+        const c32* hw = w_;
+        parallel_for(dev_, n, [=] __device__(i64 i) {
+          hx[i] = c64{static_cast<double>(hw[i].re), static_cast<double>(hw[i].im)};
+        });
+      } else {
+        ham_.apply(x_, hx_, nb);
+      }
       ++refreshes_;
     } else {
       ArenaScope inner(dev_.arena());

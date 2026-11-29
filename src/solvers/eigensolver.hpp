@@ -37,6 +37,10 @@ struct EigenOptions {
   // RMM-DIIS instead of LOBPCG (Lobpcg::solve_rmm; norm-conserving, no overlap operator): this many
   // residual-minimisation steps per band, at most 4. 0: LOBPCG.
   int rmm = 0;
+  // LobpcgMixed, norm-conserving: a full recomputation of H X (the start of a solve after the atoms moved)
+  // in single precision instead of double. Its rounding, about 1e-7 |H x|, bounds the residuals the solve
+  // can reach: for an XL-BOMD budget's steps, whose state is accepted at residuals near 1e-5.
+  bool single_refresh = false;
 };
 
 struct EigenResult {

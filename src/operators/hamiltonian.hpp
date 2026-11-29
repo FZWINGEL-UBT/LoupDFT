@@ -95,6 +95,10 @@ class Hamiltonian {
   void apply_local(const Cplx<R>* x, Cplx<R>* hx, int nband);
   template <class R>
   void add_nonlocal(const Cplx<R>* x, Cplx<R>* hx, int nband);
+  // sum_v weight[v] <x_v| T + V_nl |x_v> in double precision (weight [nks][nband] on the device): with the
+  // local field's term, int v rho, the band energy of the vectors without their eigenvalues. Norm-conserving
+  // projectors; no meta-GGA kinetic term or Hubbard projectors (the caller checks). Synchronises.
+  double kinetic_nonlocal_energy(const c64* x, const double* weight, int nband);
   // sx = S x = x + B q B^H x, the overlap of ultrasoft data sets (a copy of x without one).
   template <class R>
   void apply_s(const Cplx<R>* x, Cplx<R>* sx, int nband);

@@ -129,7 +129,13 @@ void System::set_i(const std::string& key, int v) {
     LDFT_REQUIRE(v >= -1 && v <= 1, "restart_xl_forces_fp32 is -1 (automatic), 0 or 1");
     params.scf.restart_xl_forces_fp32 = static_cast<int>(v);
   }
-  else if (key == "restart_xl_eig") {
+  else if (key == "restart_xl_eig_last") {
+    LDFT_REQUIRE(v >= 0, "restart_xl_eig_last is 0 (restart_xl_eig) or an iteration count");
+    params.scf.restart_xl_eig_last = static_cast<int>(v);
+  } else if (key == "restart_xl_h_fp32") {
+    LDFT_REQUIRE(v >= -1 && v <= 1, "restart_xl_h_fp32 is -1 (automatic), 0 or 1");
+    params.scf.restart_xl_h_fp32 = static_cast<int>(v);
+  } else if (key == "restart_xl_eig") {
     LDFT_REQUIRE(v >= 0, "restart_xl_eig is 0 (eig_iter) or an iteration count");
     params.scf.restart_xl_eig = static_cast<int>(v);
   }

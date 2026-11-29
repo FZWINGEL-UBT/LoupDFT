@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 #include <cuda_runtime.h>
 
@@ -533,6 +534,10 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   double* tmp = ar.alloc<double>(2 * n);
   double *rho_in = rho_in_, *rho_out = rho_out_, *veff = veff_;
   const bool mgga = tau_out_ != nullptr;
+  // a solve's H X made in single precision (EigenOptions::single_refresh): its eigenvalues are 1e-7 |H x|
+  // off, so the band energy is taken from the wavefunctions instead (Hamiltonian::kinetic_nonlocal_energy)
+  bool hx_single = false;
+  const bool slow_fp64 = dev_.fp64_ratio() <= 0 || dev_.fp64_ratio() > 4;
   double *tau_in = tau_in_, *tau_out = tau_out_, *vtau = vtau_;
   c64* x_tau = mgga ? ar.alloc<c64>(static_cast<i64>(nspin) * ng) : nullptr;
   bool have_tau = false;  // tau_in holds the kinetic energy density of wavefunctions
@@ -656,10 +661,16 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     dopt.shrink = !eig_weight.empty() && !fractional && (opt.shrink == 2 || (opt.shrink == 1 && !single && !rmm_budget));
     const int eig_iter = xl_budget > 0 && opt.restart_xl_eig > 0 ? opt.restart_xl_eig : opt.eig_iter;
     dopt.max_iter = it == 1 ? 2 * eig_iter : eig_iter;
+    if (xl_budget > 1 && it == xl_budget && opt.restart_xl_eig_last > 0) dopt.max_iter = opt.restart_xl_eig_last;
     dopt.tol = it == 1 && !restart ? 1e-2 : std::min(1e-2, std::max(opt.eig_tol_floor, opt.eig_tol_factor * rho_err));
     if (single)
       dopt.tol = std::max({dopt.tol, opt.fp32_eig_floor, opt.fp32_eig_floor_per_ecut * ham_.basis().ecut()});
     if (single && rmm_budget && it < xl_budget) dopt.rmm = opt.restart_xl_rmm;
+    // a budget's double-precision steps: H X of the moved wavefunctions in single precision where double is
+    // slow (norm-conserving, no meta-GGA or Hubbard term: kinetic_nonlocal_energy covers the band energy)
+    dopt.single_refresh = xl_budget > 0 && !single && !mgga && !hubbard_ && !ham_.has_overlap() &&
+                          (opt.restart_xl_h_fp32 > 0 || (opt.restart_xl_h_fp32 < 0 && slow_fp64));
+    if (dopt.single_refresh) hx_single = true;
     EigenResult dres = single ? solver32_->solve(dopt) : davidson_.solve(dopt);
     // The first density is not built from wavefunctions with a residual above 0.1 (ten times what the first
     // solve is asked for; a random start ends near 5e-3). A start far from the eigenvectors does that:
@@ -783,6 +794,13 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     res.e_xc = en.xc;
     res.e_local = en.local;
     res.e_one = occ.band_energy - vin_rho_out - vu_n + en.local;
+    // After a single-precision H X: sum w eps = <T + V_nl> + int veff rho_out for the output density of the
+    // same vectors and weights, from the wavefunctions. For the state a budget accepts (its last step, or a
+    // step that converges, below); the steps before keep the eigenvalues' sum (one projection less a step:
+    // Li54, whose steps are all in double precision, 0.299 -> 0.279 s a frame).
+    const bool exact_band = hx_single && !single && !no_energy;
+    auto band_from_waves = [&] { return ham_.kinetic_nonlocal_energy(davidson_.psi(), d_weight_, nb) + en.local; };
+    if (exact_band && (xl_budget == 0 || it >= xl_budget)) res.e_one = band_from_waves();
     res.smearing_term = occ.smearing_term;
     res.e_hubbard = e_u;
     res.hubbard_err = ns_err;
@@ -838,6 +856,12 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     const double eig_needed = std::max(opt.eig_tol_floor, std::min(0.1 * std::sqrt(opt.etol), opt.rtol));
     if (!single && it > 1 && std::fabs(res.de) < opt.etol * natoms && rho_err < opt.rtol &&
         ns_err < 10.0 * opt.rtol && dres.max_residual < eig_needed) {
+      if (exact_band && xl_budget > 0 && it < xl_budget) {  // (a budget's step before the last converged)
+        const double e1 = band_from_waves();
+        res.energy += e1 - res.e_one;
+        res.e_one = e1;
+        res.energy_history.back() = res.energy;
+      }
       res.converged = true;
       break;
     }

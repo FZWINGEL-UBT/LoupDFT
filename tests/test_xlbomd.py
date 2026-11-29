@@ -181,6 +181,26 @@ def test_the_forces_of_an_accepted_state_take_single_precision_projector_product
     assert np.array_equal(f1["forces_local"], f0["forces_local"])
 
 
+@pytest.mark.parametrize("name, fp", [("si_k", 1), ("sio_gamma", 1), ("si_k", 0)])
+def test_a_budget_applies_h_to_the_moved_wavefunctions_in_single_precision(name, fp):
+    # restart_xl_h_fp32 = 1: the full H X at the start of a budget's double-precision steps in single
+    # precision (with restart_xl_fp32 = 0 the first step's, after the move); its rounding, about 1e-7 |H x|,
+    # is far below the error of the accepted state
+    st, build, _ = case(name)
+    n = 14
+    ref = along(st, build, n, **TIGHT)
+    tail = range(6, n)
+    runs, err = {}, {}
+    for h in (0, 1):
+        xl = along(st, build, n, restart_xl=5, restart_xl_steps=3, restart_xl_fp32=fp, restart_xl_h_fp32=h, **TIGHT)
+        assert all(xl[t]["accepted"] and xl[t]["iterations"] == 3 for t in tail)
+        runs[h] = xl
+        err[h] = (max(abs(xl[t]["energy"] - ref[t]["energy"]) for t in tail),
+                  max(np.abs(xl[t]["forces"] - ref[t]["forces"]).max() for t in tail))
+    assert any(abs(a["energy"] - b["energy"]) > 1e-13 for a, b in zip(runs[0][6:], runs[1][6:]))  # (it is used)
+    assert err[1][0] < max(2e-9, 3 * err[0][0]) and err[1][1] < max(2e-5, 3 * err[0][1]), err
+
+
 def test_a_start_too_far_off_converges_and_starts_the_history_again():
     # restart_xl_reset below every propagated start's first density error: each propagated geometry
     # converges instead, and the next K start from the extrapolation while the history fills again
@@ -210,7 +230,8 @@ def test_the_order_is_checked():
         with pytest.raises(LoupDFTError, match="restart_xl_fp32"):
             s.set(restart_xl_fp32=3)
         s.set(restart_xl_fp32=2)
-        for key, bad, good in (("restart_xl_rmm", 5, 4), ("restart_xl_forces_fp32", 2, -1), ("restart_xl_eig", -1, 2)):
+        for key, bad, good in (("restart_xl_rmm", 5, 4), ("restart_xl_forces_fp32", 2, -1), ("restart_xl_eig", -1, 2),
+                               ("restart_xl_eig_last", -1, 0), ("restart_xl_h_fp32", 2, -1)):
             with pytest.raises(LoupDFTError, match=key):
                 s.set(**{key: bad})
             s.set(**{key: good})

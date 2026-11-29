@@ -1480,7 +1480,7 @@ The defaults on `52ed62d` (leto, Si64 as above): RMM-DIIS 2 with `restart_xl_eig
 0.134 s / 1377 applications, LOBPCG with `restart_xl_eig` 2 -0.045 / 0.034 / 0.159 s / 1512.
 
 A second cell decided against RMM-DIIS as the default. Beta-cristobalite SiO2 (24 atoms, 25 Ha, PBE,
-500 steps of 1 fs at about 1160 K, `8f11d43`, murphy):
+1000 steps of 1 fs at about 1160 K, `8f11d43`, murphy):
 
 | | drift | fluctuation | s/frame |
 | --- | --- | --- | --- |
@@ -1496,6 +1496,60 @@ velocities: its power F_err.v was positive in 8 of 9 samples, a mean of about +2
 changes sign, a mean of about +4). That is the heating. Taking each RMM-DIIS direction's part in span X
 out (two products with the block a direction) left it as it was (+29 on average, 8 of 9 positive), and
 was removed again. So `restart_xl_rmm` is 0 by default; RMM-DIIS stays an option for cells like Si64.
+
+### The budget's double-precision step: one iteration, H X in single precision (29 Nov 2026, night)
+
+Profile of the default above (`f56ecd2`, Si64, 30 frames, murphy): SCF 151 ms a frame, of it the dense
+eigensolvers 41 ms (the double-precision last step's 23.6, the single steps' 17.5) and the one
+double-precision H X after the move 24.6 ms (non-local GEMMs 14.2, local FFTs 10.4). The RTX 4000 Ada runs
+double precision at 1/64 of single. cuSOLVER on it (`.scratch/bench_eig.sh`, leeloo), orders of the
+projected problems for nb = 153:
+
+| order | syevd double | syevdx double (lowest nb) | syevd single | syevj double | host dsyevd (1 thread) |
+| --- | --- | --- | --- | --- | --- |
+| 153 | 2.98 ms | 2.97 | 0.70 | (diagonal: 0.12) | 0.47 |
+| 283 | 7.40 | 7.30 | 1.79 | 33.1 | 4.13 |
+| 413 | 10.9 | 10.5 | 2.71 | 70.1 | 9.91 |
+| 459 | 12.2 | 11.5 | 3.10 | 86.4 | 13.0 |
+
+The batched routine matches syevd; a double GEMM of 413 x 153 x 413 takes 0.21 ms. Moving problems up to
+order 320 to the host (`host_eig=320`) cost more than it saved: the single steps' problems went there too
+(SCF 127.5 -> 132.2 ms). A single-precision solve refined in double was not built: the refinement and a
+Rayleigh-Ritz step in double take back most of the 8 ms.
+
+Two cheaper changes instead, NVE as above (drift meV/atom/ps / fluctuation meV/atom / s a frame):
+
+- One eigensolver iteration in the budget's last step (`restart_xl_eig_last`, default 1; the other steps
+  keep `restart_xl_eig` 2, the first twice as many). Si64 (leto): -0.011 / 0.036 / 0.159 -> +0.026 /
+  0.038 / 0.139. SiO2 at 1160 K (murphy): +0.91 / 0.24 / 0.070 -> +0.70 / 0.25 / 0.061 and, a second
+  run, +0.60. Li54 as before. The first step is what matters: two iterations there instead of four heated
+  SiO2 by +16.6 (Si64 was fine), and six with one in the last step gave +0.36 / 0.064 s (not taken).
+  Two-step budgets left SiO2 at -2.2 to -2.9 with twice the fluctuation (0.58).
+- The full H X of a budget's double-precision step after the move in single precision
+  (`restart_xl_h_fp32`, -1: where the device's double precision is slow; `EigenOptions::single_refresh`).
+  The step's state is accepted at residuals near 5e-5, far above single-precision rounding. But its
+  eigenvalues carry that rounding, 1e-7 |H x| (Si2: their sum 5e-7 Ha off, the local part 4e-7 and the
+  non-local part 2e-7 of it), and the band energy took them. Such a step now takes its band energy from
+  the wavefunctions: sum w <x|T + V_nl|x> in double precision (one projection) plus int veff rho_out, the
+  same quantity (1e-12 Ha apart on Si2 and SiO in double precision; `Hamiltonian::kinetic_nonlocal_energy`).
+  Si64 +0.021 / 0.037 / 0.138 -> +0.039 / 0.038 / 0.115; SiO2 +0.58 / 0.24 / 0.060 -> +0.49 / 0.25 /
+  0.053; Li54 (all steps in double precision) +0.040 / 0.0096 / 0.333 -> +0.038 / 0.0104 / 0.269.
+
+Taking the band energy from the wavefunctions at every step of an all-double budget cost Li54 a projection
+a step (0.269 -> 0.299 s); it is now taken for the state a budget accepts only (its last step, or a step
+before it that passes the convergence test), the steps before keeping the eigenvalues' sum. The defaults
+against those of `f56ecd2` (`restart_xl_eig_last=0, restart_xl_h_fp32=0`), tree `d7b78e7` (SiO2 `3670587`,
+the same code but for that restriction):
+
+| | before | now |
+| --- | --- | --- |
+| Si64, 1000 x 2 fs (murphy) | +0.008 / 0.034 / 0.160 s | -0.002 / 0.035 / 0.124 s |
+| SiO2 at 1160 K, 1000 x 1 fs (leeloo) | +0.93 / 0.24 / 0.069 s | +0.56 / 0.24 / 0.053 s |
+| Li54, 400 x 1 fs (leeloo) | +0.024 / 0.0095 / 0.334 s | +0.041 / 0.0095 / 0.279 s |
+
+Full suite on `d7b78e7`: 544 passed (leto). Still the largest items of a Si64 frame: the single steps'
+Rayleigh-Ritz problems in single precision (17 ms), the last step's one of order nb + na in double
+(7 ms), the search blocks' Gram matrices and Cholesky factors on the host (about 15 ms in all).
 
 ## 10. Next stage (written 28 Nov 2026, evening)
 

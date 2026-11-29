@@ -531,6 +531,44 @@ void Hamiltonian::add_projectors(const NonlocalProjectors& nl_, const Cplx<R>* x
   dev_.sync();  // p and dp are scratch
 }
 
+double Hamiltonian::kinetic_nonlocal_energy(const c64* x, const double* weight, int nband) {
+  ScopedTimer timer(dev_, "energy: kinetic and non-local terms of the wavefunctions");
+  const int nk = basis_.nk(), npw = basis_.npw_pad();
+  const i64 nvec = static_cast<i64>(nks()) * nband;
+  const double* kin = basis_.d_kin();
+  ArenaScope scope(dev_.arena());
+  double* t = dev_.arena().alloc<double>(nvec);
+  reduce_rows_k<1>(dev_, nvec, npw, [=] __device__(i64 v, i64 g, double* acc) {
+    const double k2 = kin[((v / nband) % nk) * npw + g];
+    const c64 a = x[v * npw + g];
+    if (k2 < 1e29) acc[0] += k2 * (a.re * a.re + a.im * a.im);  // (padding: no kinetic energy)
+  }, t);
+  const int nproj = nl_.nproj();
+  double* e = nullptr;
+  if (nproj > 0) {
+    c64* p = dev_.arena().alloc<c64>(nvec * nproj);
+    c64* dp = dev_.arena().alloc<c64>(nvec * nproj);
+    const c64* table = nl_.table<double>();
+    LDFT_REQUIRE(table != nullptr, "projectors were not built in double precision");
+    const i64 sx = static_cast<i64>(nband) * npw, sp = static_cast<i64>(nband) * nproj;
+    const bool real = basis_.gamma_half();
+    for (int s = 0; s < nspin_; ++s)  // P = B^H X
+      wave_gemm(dev_, real, 'C', 'N', nproj, nband, npw, c64{1, 0}, table, npw, nl_.table_stride(), x + s * nk * sx, npw,
+                sx, c64{0, 0}, p + s * nk * sp, nproj, sp, nk);
+    nl_.apply_d(p, dp, nvec, nband);
+    e = dev_.arena().alloc<double>(nvec);
+    reduce_rows_k<1>(dev_, nvec, nproj, [=] __device__(i64 v, i64 a, double* acc) {
+      const c64 u = p[v * nproj + a], d = dp[v * nproj + a];
+      acc[0] += u.re * d.re + u.im * d.im;
+    }, e);
+  }
+  const double* ev = e;
+  const auto s = reduce_sum<1>(dev_, nvec, [=] __device__(i64 v, double* acc) {
+    acc[0] += weight[v] * (t[v] + (ev ? ev[v] : 0.0));
+  });
+  return s[0];
+}
+
 template <class R>
 void Hamiltonian::apply_s(const Cplx<R>* x, Cplx<R>* sx, int nband) {
   const int nk = basis_.nk(), npw = basis_.npw_pad();
