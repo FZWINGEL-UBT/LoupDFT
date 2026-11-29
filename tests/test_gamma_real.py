@@ -151,7 +151,7 @@ def test_the_tail_update_by_blocks_and_a_single_precision_rest_reaches_the_same_
                  "si8_ideal": (si8, dict(xc="pbe")), "si8_r2scan": (si8, dict(xc="r2scan"))}[case]
     out = {}
     for rot in (0, 1):
-        with System(ecut=12.0, tail_rot=rot, **build, **st) as s:
+        with System(ecut=12.0, tail_rot=rot, tail_gram=1, **build, **st) as s:
             r = s.scf(**TIGHT)
             assert r["converged"]
             out[rot] = (r, s.forces_and_stress())
@@ -176,8 +176,8 @@ def test_the_tail_gram_matrix_from_single_precision_terms_reaches_the_same_state
     out = {}
     # (tail_ortho: the block handed over by the single-precision phase orthonormalised by a single-precision
     # correction)
-    variants = {"ref": dict(tail_gram=1, tail_ortho=0), "ortho": dict(tail_gram=1, tail_ortho=1),
-                "gram": dict(tail_gram=2, tail_ortho=0), "all": dict(tail_gram=2, tail_rot=2, tail_ortho=1)}
+    variants = {"ref": dict(tail_gram=1, tail_rot=0, tail_ortho=0), "ortho": dict(tail_gram=1, tail_rot=0, tail_ortho=1),
+                "gram": dict(tail_gram=2, tail_rot=0, tail_ortho=0), "all": dict(tail_gram=2, tail_rot=2, tail_ortho=1)}
     for name, kw in variants.items():
         with System(ecut=12.0, **kw, **build, **st) as s:
             r = s.scf(**TIGHT)

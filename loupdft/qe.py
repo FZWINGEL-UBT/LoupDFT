@@ -36,7 +36,7 @@ def available() -> bool:
 
 def write_input(cell, species, atom_species, frac, ecut, kpts, weights, xc, nbnd=None, nspin=1, smearing="none",
                 width=0.0, fft=None, start_mag=None, forces=True, pseudo_dir=".", nosym=True, conv_thr=1e-13,
-                mixing_beta=0.5, hubbard=None, ecut_rho=None):
+                mixing_beta=0.5, hubbard=None, ecut_rho=None, startingwfc=None, diagonalization=None):
     """pw.x input text. species: UPF file names (in pseudo_dir); ecut, ecut_rho (default 4 ecut) and width
     in Hartree.
 
@@ -64,7 +64,14 @@ def write_input(cell, species, atom_species, frac, ecut, kpts, weights, xc, nbnd
             m = 0.0 if start_mag is None else start_mag[i]
             lines.append(f"  starting_magnetization({i + 1}) = {m}")
     lines += ["/", "&electrons", f"  conv_thr = {conv_thr:.3e}", f"  mixing_beta = {mixing_beta}",
-              "  electron_maxstep = 300", "  diago_thr_init = 1.0d-6", "/", "ATOMIC_SPECIES"]
+              "  electron_maxstep = 300", "  diago_thr_init = 1.0d-6"]
+    if startingwfc:
+        # 'random' for data sets whose atomic wavefunctions overlap too much for an atomic start (JTH PAW)
+        lines.append(f"  startingwfc = '{startingwfc}'")
+    if diagonalization:
+        # 'cg' where Davidson's reduced overlap loses definiteness (JTH 1.1 Si PAW in QE 7.5)
+        lines.append(f"  diagonalization = '{diagonalization}'")
+    lines += ["/", "ATOMIC_SPECIES"]
     for i, f in enumerate(species):
         lines.append(f"X{i + 1} 1.0 {Path(f).name}")
     lines.append("CELL_PARAMETERS bohr")

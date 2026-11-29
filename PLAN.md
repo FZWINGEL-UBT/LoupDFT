@@ -952,7 +952,66 @@ steps and single-precision steps on LiF64 (PBE 11 and 6 either way, r2SCAN 11 an
 difference is in the cost of the steps, not their number (to be profiled). A displaced Si8 cell (numpy seed
 703) failed to converge with either mixer: its highest occupied and lowest empty bands are 1 meV apart, which
 fixed occupations cannot settle; the SCF result now has the band gap (`gap`), and a failed SCF whose gap is
-below 0.1 eV warns that it needs a smearing (`b128a2a`).
+below 0.1 eV warns that it needs a smearing (`b128a2a`). The profiles of one LiF64 r2SCAN run each (r19)
+read 1.73 s with the filter and 1.97 s without (11 and 12 steps): the per-step difference of the five-start
+medians is not in the steps' own costs and is left as the noise of the comparison.
+
+### x transforms split across lanes (29 Nov 2026, `5d09f0d`, `b2e4cf9`)
+
+The Si216 review's 108-point x transform, which splits each line over lanes, is generalised by the
+generator (`tools/fftgen/gen_fused_x.py`): for every even length from 40, q = 4 lanes per line when 4
+divides it (else 2), the first radix-q stage across the lane groups by warp shuffles, the rest of the line
+in each lane's registers, the twiddles from tables in global memory in the kernel's precision (constant
+memory serialised the lanes' different addresses). `fft_coop`: 0 never, 1 (default) single precision from
+80 points and double from 48, 2 every such length. Murphy, `b2e4cf9`, median SCF seconds, 0 / 1 / 2: Si64
+PBE 0.911 / 0.913 / 0.921 (five starts), Si64 r2SCAN 1.038 / 1.044 / 1.059, O2 r2SCAN 0.644 / 0.652 / 0.645,
+Si216 PBE 11.378 / 11.141 / 11.130 (three), Si216 r2SCAN 11.962 / 11.370 (two): -2% and -5% on the 108
+grid, neutral on 72-point grids, mode 2 no better.
+
+### The mixed tail without tall double-precision products (29 Nov 2026)
+
+Si216 PBE's tail (murphy, `b2e4cf9`, 11.0 s): the direct update 1.52 s, of it X c and H X c 0.71 s and the
+Gram matrix 0.45 s (double products, emulated on integer tensor cores where large); the rotation after H X
+0.34 s; the hand-over's orthonormalisation 0.39 s. Near convergence c is the unit matrix up to small entries,
+apart from rotations inside degenerate levels:
+- `tail_rot` (`fad4a3b`, `9a5c4e8`): c = B + E, B block-diagonal on contiguous ranges of bands that hold
+  every entry above 1e-3 (blocks of at most 32 bands, otherwise the double products), applied in double by a
+  kernel, E in one single-precision product (an error of 6e-8 per unit of E, below that of the step T, held
+  in single precision); 1 the update, 2 also the rotation after H X.
+- `tail_gram=2` (`9a5c4e8`): after a solve's first update (exact, which restores orthonormality), the Gram
+  matrix of Y = X c + T assembled as c^H c + c^H F + F^H c + T^H T from small double products, F = X_s^H T
+  (already formed for the direction) and T^H T in single precision, while the converged bands' steps are at
+  most 1e-3 long; the Cholesky factor's leading block, which normalises the converged bands, sees only their
+  errors.
+- `tail_ortho` (`3ec7c38`, default 1): the handed-over block orthonormalised by its double Gram matrix and
+  X + X_s (R^-1 - 1) in single precision while R^-1 - 1 is small, instead of two Cholesky QR passes with
+  triangular solves at the FP64 rate.
+
+tail_rot = 0 / 1, murphy, `fad4a3b`, median SCF seconds, five starts: Si64 PBE 0.910 / 0.837, r2SCAN 1.043 /
+0.970, displaced PBE 0.919 / 0.856, LiF64 PBE 1.347 / 1.252, r2SCAN 1.690 / 1.594, Li54 0.817 / 0.774, Si8
+3x3x3 r2SCAN 0.321 / 0.304, O2 r2SCAN, Fe, GaN r2SCAN unchanged (0.645, 0.101, 0.076), Si216 PBE 11.130 /
+10.600 (three starts), Si216 r2SCAN displaced 13.235 / 12.709 (two). Steps and H applications unchanged.
+
+All of them, murphy, `9a5c4e8`, median SCF seconds (five starts; Si216 three and two), steps unchanged:
+
+| System | before | tail_rot=1 | tail_rot=2 | tail_gram=2 | both 2 (now the defaults) |
+| --- | --- | --- | --- | --- | --- |
+| Si64 PBE / r2SCAN | 0.911 / 1.043 | 0.844 / 0.969 | 0.807 / 0.939 | 0.885 / 1.015 | 0.781 / 0.911 |
+| Si64 PBE displaced | 0.921 | 0.857 | 0.826 | 0.898 | 0.802 |
+| LiF64 PBE / r2SCAN | 1.350 / 1.694 | 1.253 / 1.595 | 1.227 / 1.553 | 1.324 / 1.667 | 1.205 / 1.528 |
+| O2 r2SCAN | 0.645 | 0.645 | 0.645 | 0.565 | 0.565 |
+| Si8 r2SCAN 3x3x3 | 0.323 | 0.305 | 0.308 | 0.301 | 0.280 |
+| Li54 PBE | 0.817 | 0.774 | 0.748 | 0.809 | 0.740 |
+| Fe, GaN r2SCAN, water | 0.102, 0.076, 0.147 | | | | 0.100, 0.077, 0.145 |
+| Si216 PBE | 11.129 | | 10.472 | | 10.312 |
+| Si216 r2SCAN / displaced | 11.345 / 13.264 | | | | 10.687 / 12.307 |
+
+Energies agree to 2e-10 Ha. Si216 PBE's profile now (10.19 s): single-precision Rayleigh-Ritz 1.28 s,
+projector products in single precision 0.91 s, the tail's dense eigensolver (double) 0.85 s, the direct
+update 0.82 s, density 0.81 s, transforms in single precision 0.79 s, projections out of X 0.76 s, the
+search metric 0.62 s, the single-precision dense eigensolver 0.53 s, two full double-precision H X at the
+tail's start 0.78 s (transforms 0.48 s, projectors 0.30 s), the hand-over's orthonormalisation 0.39 s
+(`tail_ortho`, since).
 
 ## 10. Next stage (written 28 Nov 2026, evening)
 

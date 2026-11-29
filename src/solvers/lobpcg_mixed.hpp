@@ -93,8 +93,8 @@ class LobpcgMixed : public EigensolverT<double> {
   int refreshes_ = 0;
   int tail_eig_ = 2;
   bool tail_metric_ = true;
-  int tail_gram_ = 1;
-  int tail_rot_ = 0;
+  int tail_gram_ = 2;
+  int tail_rot_ = 2;
   bool tail_ortho_ = true;
   double* v_prev_ = nullptr;   // the local field H X was last made consistent with [nspin][nfft]
   double* vtau_prev_ = nullptr;  // and the v_tau, when there was one (prev_tau_)
