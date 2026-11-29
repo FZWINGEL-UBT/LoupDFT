@@ -101,7 +101,17 @@ int ldft_system_derivatives(ldft_system* s, int forces, int stress);
  * then ends each such SCF after at most N steps and accepts its state (integers xl_propagated and
  * xl_accepted tell; scf_converged stays 0 for an accepted state that did not reach the tolerances), with
  * restart_xl_fp32 = 1 the steps before the last in single precision, 2 all of them, 0 none (-1, the
- * default: 1 with fixed occupations, 0 with a smearing). */
+ * default: 1 with fixed occupations, 0 with a smearing); restart_xl_rmm = n (1 to 4) solves the
+ * single-precision steps before a double-precision last one (restart_xl_fp32 = 1, wavefunctions
+ * extrapolated, norm-conserving data sets) by RMM-DIIS with n residual directions per band instead of
+ * LOBPCG, the last step then searching along the empty bands as well (0, the default: LOBPCG; RMM-DIIS
+ * heated beta-cristobalite SiO2 NVE at 1160 K by 23 meV/atom/ps);
+ * restart_xl_eig = m: the eigensolver iterations of each step of a budget, the first twice as many (2, the
+ * default; 0: eig_iter). The forces
+ * of an accepted state take the non-local term's products in single precision (restart_xl_forces_fp32: 1 on,
+ * 0 off, -1 the default: on when the budget has single-precision steps and the device's double precision
+ * is slow, not on an A100 or H100). The single-precision steps
+ * before the last evaluate no energy (NaN in the array energy_history). */
 int ldft_system_set_positions(ldft_system* s, const double* frac);
 
 /* After commit and before the first SCF of s: start s from the converged state of source, a system of the

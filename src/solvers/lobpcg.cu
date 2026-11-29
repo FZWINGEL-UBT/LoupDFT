@@ -379,6 +379,7 @@ void orthonormalize_search_blocks(Device& dev, Cplx<R>*& w, Cplx<R>*& hw, Cplx<R
 
 template <class R>
 EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
+  if (opt.rmm > 0 && !ham_.has_overlap()) return solve_rmm(opt);
   const int nb = nb_, nks = nks_, npw = npw_, nk = ham_.basis().nk();
   const bool real = ham_.basis().gamma_half();  // real functions on the half sphere: real block algebra
   const int nconv = opt.nconv > 0 ? std::min(opt.nconv, nb) : nb;

@@ -97,6 +97,8 @@ class NonlocalProjectors {
   const std::vector<int>& atom_count() const { return atom_n_; }
   // Replace the coupling matrices: dmat[nspin_d][natoms][nmax][nmax].
   void set_dmat(const std::vector<double>& dmat);
+  // (internal, public for the device lambda) the shapes from the first projector of each
+  void compute_shapes(const i32* first);
 
  private:
   void init(const std::vector<std::vector<ProjectorChannel>>& channels, const AtomList& atoms,
@@ -120,6 +122,11 @@ class NonlocalProjectors {
   double* d_qmat_ = nullptr;  // [natoms][nmax][nmax], null without an overlap
   c64* d_table_ = nullptr;
   c32* d_table32_ = nullptr;
+  // the position-independent factor of the projectors of one (radial table, lm) pair:
+  // [nk][nshape][npw_pad], and the pair of every projector [nproj]
+  int nshape_ = 0;
+  c64* d_shape_ = nullptr;
+  i32* d_proj_shape_ = nullptr;
   const NonlocalProjectors* dress_ = nullptr;  // the set whose overlap dresses this one
   c64* d_plain_ = nullptr;                     // [nk][nproj][npw_pad]: phi, when dressed
   c64* d_bphi_ = nullptr;                      // [nk][nproj][nproj of dress_]

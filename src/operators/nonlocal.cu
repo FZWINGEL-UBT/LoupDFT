@@ -106,39 +106,42 @@ void NonlocalProjectors::init(const std::vector<std::vector<ProjectorChannel>>& 
   }
   d_table_ = ar.alloc<c64>(static_cast<i64>(basis_.nk()) * nproj_ * npw_pad_);
   if (with_single) d_table32_ = ar.alloc<c32>(static_cast<i64>(basis_.nk()) * nproj_ * npw_pad_);
+  // the distinct (radial table, lm) pairs: a projector is its pair's shape times its atom's phase
+  std::vector<i32> p_shape, s_first;
+  for (int p = 0; p < nproj_; ++p) {
+    std::size_t s = 0;
+    while (s < s_first.size() && !(p_beta[s_first[s]] == p_beta[p] && p_lm[s_first[s]] == p_lm[p])) ++s;
+    if (s == s_first.size()) s_first.push_back(p);
+    p_shape.push_back(static_cast<i32>(s));
+  }
+  nshape_ = static_cast<int>(s_first.size());
+  d_proj_shape_ = put(p_shape);
+  d_shape_ = ar.alloc<c64>(static_cast<i64>(basis_.nk()) * nshape_ * npw_pad_);
+  compute_shapes(put(s_first));
   update(atoms);
 }
 
-void NonlocalProjectors::set_dmat(const std::vector<double>& dmat) {
-  if (nproj_ == 0) return;
-  const std::size_t dsize = static_cast<std::size_t>(nspin_d_) * natoms_ * nmax_ * nmax_;
-  LDFT_REQUIRE(dmat.size() == dsize, "coupling matrices have the wrong size");
-  dev_.upload(d_dmat_, dmat.data(), dsize * sizeof(double));
-}
-
-void NonlocalProjectors::update(const AtomList& atoms) {
-  if (nproj_ == 0) return;
-  const int nk = basis_.nk(), nproj = nproj_, npw = npw_pad_;
+void NonlocalProjectors::compute_shapes(const i32* first) {
+  // shape[ik][s][g] = 4 pi / sqrt(Omega) beta_l(q) Y_lm(q) (-i)^l, q = k + G (zero on the padding)
+  const int nk = basis_.nk(), nshape = nshape_, npw = npw_pad_;
   const double* kpg = basis_.d_kpg();
   const i32* fidx = basis_.d_fft_index();
-  const double* cart = atoms.d_cart();
   const BetaView* betas = views_;
-  const i32* p_atom = d_proj_atom_;
   const i32* p_beta = d_proj_beta_;
   const i32* p_l = d_proj_l_;
   const i32* p_lm = d_proj_lm_;
-  c64* table = d_table_;
+  c64* shape = d_shape_;
   const double pref = 4.0 * 3.14159265358979323846 / std::sqrt(basis_.lattice().volume());
   // real wavefunctions on half the sphere: the projectors are real functions as well (beta(-G) =
   // conj(beta(G)) with the factor (-i)^l), stored with the same scaling, sqrt(2) beta(G) for G != 0
   const bool half = basis_.gamma_half();
-  parallel_for(dev_, static_cast<i64>(nk) * nproj * npw, [=] __device__(i64 i) {
+  parallel_for(dev_, static_cast<i64>(nk) * nshape * npw, [=] __device__(i64 i) {
     const int g = static_cast<int>(i % npw);
-    const int p = static_cast<int>((i / npw) % nproj);
-    const int ik = static_cast<int>(i / (static_cast<i64>(npw) * nproj));
+    const int p = first[(i / npw) % nshape];
+    const int ik = static_cast<int>(i / (static_cast<i64>(npw) * nshape));
     const i64 kg = static_cast<i64>(ik) * npw + g;
     if (fidx[kg] < 0) {
-      table[i] = c64{0.0, 0.0};
+      shape[i] = c64{0.0, 0.0};
       return;
     }
     const double qx = kpg[3 * kg], qy = kpg[3 * kg + 1], qz = kpg[3 * kg + 2];
@@ -155,24 +158,62 @@ void NonlocalProjectors::update(const AtomList& atoms) {
       ang = y[p_lm[p]];
       for (int j = 0; j < l; ++j) ang /= q;
     }
-    const double rad = table_eval(betas[p_beta[p]].table, q);
-    const int a = p_atom[p];
-    const double ph = -(qx * cart[3 * a] + qy * cart[3 * a + 1] + qz * cart[3 * a + 2]);
-    double sn, cs;
-    sincos(ph, &sn, &cs);
-    const double amp = pref * rad * ang * (half && g > 0 ? 1.4142135623730951 : 1.0);
-    // (-i)^l (cs + i sn)
-    c64 v;
-    switch (l & 3) {
-      case 0: v = c64{cs, sn}; break;
-      case 1: v = c64{sn, -cs}; break;
-      case 2: v = c64{-cs, -sn}; break;
-      default: v = c64{-sn, cs}; break;
+    const double amp = pref * table_eval(betas[p_beta[p]].table, q) * ang * (half && g > 0 ? 1.4142135623730951 : 1.0);
+    switch (l & 3) {  // (-i)^l
+      case 0: shape[i] = c64{amp, 0.0}; break;
+      case 1: shape[i] = c64{0.0, -amp}; break;
+      case 2: shape[i] = c64{-amp, 0.0}; break;
+      default: shape[i] = c64{0.0, amp}; break;
     }
-    table[i] = v * amp;
   });
-  if (dress_) dress_table();
-  if (d_table32_) convert_complex(dev_, d_table_, d_table32_, static_cast<i64>(nk) * nproj * npw);
+}
+
+void NonlocalProjectors::set_dmat(const std::vector<double>& dmat) {
+  if (nproj_ == 0) return;
+  const std::size_t dsize = static_cast<std::size_t>(nspin_d_) * natoms_ * nmax_ * nmax_;
+  LDFT_REQUIRE(dmat.size() == dsize, "coupling matrices have the wrong size");
+  dev_.upload(d_dmat_, dmat.data(), dsize * sizeof(double));
+}
+
+void NonlocalProjectors::update(const AtomList& atoms) {
+  if (nproj_ == 0) return;
+  // table[ik][p][g] = shape of p times exp(-i (k + G).r_a): one phase per atom and plane wave for all of
+  // the atom's projectors, and the single-precision copy in the same pass (the radial tables, harmonics
+  // and a phase per projector took 2.8 ms of a Si64 MD frame on an RTX 4000 Ada)
+  const int nk = basis_.nk(), nproj = nproj_, npw = npw_pad_, nat = natoms_, nshape = nshape_;
+  const double* kpg = basis_.d_kpg();
+  const i32* fidx = basis_.d_fft_index();
+  const double* cart = atoms.d_cart();
+  const i32* a_off = d_atom_off_;
+  const i32* a_n = d_atom_n_;
+  const i32* p_shape = d_proj_shape_;
+  const c64* shape = d_shape_;
+  c64* table = d_table_;
+  c32* t32 = dress_ ? nullptr : d_table32_;  // (a dressed set converts after dress_table)
+  parallel_for(dev_, static_cast<i64>(nk) * nat * npw, [=] __device__(i64 i) {
+    const int g = static_cast<int>(i % npw);
+    const int a = static_cast<int>((i / npw) % nat);
+    const int ik = static_cast<int>(i / (static_cast<i64>(npw) * nat));
+    const int np = a_n[a];
+    if (np == 0) return;
+    const i64 kg = static_cast<i64>(ik) * npw + g;
+    c64 ph{0.0, 0.0};  // (the shapes are zero on the padding)
+    if (fidx[kg] >= 0) {
+      double sn, cs;
+      sincos(-(kpg[3 * kg] * cart[3 * a] + kpg[3 * kg + 1] * cart[3 * a + 1] + kpg[3 * kg + 2] * cart[3 * a + 2]), &sn, &cs);
+      ph = c64{cs, sn};
+    }
+    for (int p = a_off[a]; p < a_off[a] + np; ++p) {
+      const i64 t = (static_cast<i64>(ik) * nproj + p) * npw + g;
+      const c64 v = shape[(static_cast<i64>(ik) * nshape + p_shape[p]) * npw + g] * ph;
+      table[t] = v;
+      if (t32) t32[t] = c32{static_cast<float>(v.re), static_cast<float>(v.im)};
+    }
+  });
+  if (dress_) {
+    dress_table();
+    if (d_table32_) convert_complex(dev_, d_table_, d_table32_, static_cast<i64>(nk) * nproj * npw);
+  }
 }
 
 void NonlocalProjectors::assign_table(const c64* table) {

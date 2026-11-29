@@ -63,7 +63,7 @@ int weighted_bands(Device& dev, const double* weight, i64 nks, int nband) {
 }  // namespace
 
 void projector_adjoint(Device& dev, const Hamiltonian& ham, const NonlocalProjectors& nl, const c64* psi,
-                       const double* weight, int nband, int nspin, const double* d_eps, c64* y) {
+                       const double* weight, int nband, int nspin, const double* d_eps, c64* y, bool single) {
   const PwBasis& wb = ham.basis();
   const bool real = wb.gamma_half();
   const int nk = wb.nk(), npw = wb.npw_pad(), nks = ham.nks(), nproj = nl.nproj();
@@ -73,6 +73,34 @@ void projector_adjoint(Device& dev, const Hamiltonian& ham, const NonlocalProjec
   const int nuse = weighted_bands(dev, weight, nks, nband);
   ArenaScope scope(dev.arena());
   Arena& ar = dev.arena();
+  if (single && !d_eps && nl.table<float>()) {
+    // both products in single precision (the coupling D P in double): Si64 on an RTX 4000 Ada, whose double
+    // precision is slow, 11.9 ms in double
+    c32* ps = ar.alloc<c32>(nvec * npw);
+    convert_complex(dev, psi, ps, nvec * npw);
+    c32* p32 = ar.alloc_zero<c32>(nvec * nproj);
+    for (int s = 0; s < nspin; ++s)
+      wave_gemm(dev, real, 'C', 'N', nproj, nuse, npw, c32{1.0f, 0.0f}, nl.table<float>(), npw, nl.table_stride(),
+                ps + s * nk * sx, npw, sx, c32{0.0f, 0.0f}, p32 + s * nk * sp, nproj, sp, nk);
+    c64* p = ar.alloc<c64>(nvec * nproj);
+    c64* dp = ar.alloc<c64>(nvec * nproj);
+    convert_complex(dev, p32, p, nvec * nproj);
+    nl.apply_d(p, dp, nvec, nband);
+    c32* dpt = p32;  // (p32 is free again)
+    parallel_for(dev, nvec * nproj, [=] __device__(i64 i) {
+      const i64 ks = i / sp;
+      const int q = static_cast<int>((i % sp) / nband), bnd = static_cast<int>((i % sp) % nband);
+      const i64 w = ks * nband + bnd;
+      const c64 v = dp[w * nproj + q];
+      dpt[i] = c32{static_cast<float>(weight[w] * v.re), static_cast<float>(-weight[w] * v.im)};
+    });
+    c32* y32 = ar.alloc<c32>(static_cast<i64>(nks) * st);
+    for (int s = 0; s < nspin; ++s)
+      wave_gemm(dev, real, 'N', 'N', npw, nproj, nuse, c32{1.0f, 0.0f}, ps + s * nk * sx, npw, sx, dpt + s * nk * sp,
+                nband, sp, c32{0.0f, 0.0f}, y32 + s * nk * st, npw, st, nk);
+    convert_complex(dev, y32, y, static_cast<i64>(nks) * st);
+    return;
+  }
   c64* p = ar.alloc_zero<c64>(nvec * nproj);  // (the columns of bands without weight stay zero)
   c64* dp = ar.alloc<c64>(nvec * nproj);
   c64* dpt = ar.alloc<c64>(nvec * nproj);

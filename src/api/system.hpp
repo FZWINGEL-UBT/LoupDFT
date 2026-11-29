@@ -237,6 +237,8 @@ class System {
   void set_positions(const std::vector<Vec3>& frac);
   // the wavefunctions extrapolated after a move (ScfOptions::restart_waves, its automatic choice resolved)
   bool extrapolate_waves() const;
+  // the precision of an XL-BOMD step budget's steps (ScfOptions::restart_xl_fp32 resolved; 0 without a budget)
+  int xl_fp32_mode() const;
   std::unique_ptr<Forces> forces;
   std::unique_ptr<Stress> stress;
   ForceTerms last_forces;

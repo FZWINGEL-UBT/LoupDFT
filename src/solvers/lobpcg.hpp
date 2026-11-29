@@ -93,6 +93,14 @@ class Lobpcg : public EigensolverT<R> {
   void randomize(unsigned seed) override;
   EigenResult solve(const EigenOptions& opt) override;
   bool vectors_changed() override { return true; }  // (each solve starts by orthonormalising its block)
+  // RMM-DIIS (Wood and Zunger 1985; Kresse and Furthmueller 1996), what solve() does for opt.rmm > 0
+  // without an overlap operator (rmm_diis.cu): a Rayleigh-Ritz step in span X, then for every band apart
+  // the residual minimised, min |(H - e) x| / |x| with e its Rayleigh quotient, over x0 and the successive
+  // preconditioned residuals (opt.rmm of them, one application of H each), then the Rayleigh-Ritz step in
+  // the span of the new vectors with their overlap. No subspace problem of the search block (3 nband) and
+  // no orthonormalisation of search blocks: what a step of a molecular dynamics frame near its states pays
+  // per iteration of solve().
+  EigenResult solve_rmm(const EigenOptions& opt);
 
   // Take over vectors held in the other precision (src lives in one of the shared blocks or elsewhere).
   template <class S>

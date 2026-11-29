@@ -117,6 +117,70 @@ def test_single_precision_steps_of_a_budget():
         assert de < de_max and df < 2e-5, (fp, de, df)
 
 
+@pytest.mark.parametrize("name, steps", [("si_k", 3), ("sio_gamma", 4)])
+def test_rmm_diis_steps_of_a_budget(name, steps):
+    # restart_xl_rmm: the single-precision steps before the last by RMM-DIIS instead of LOBPCG; the last step
+    # in double precision makes the state as accurate (complex wavefunctions on Si2, real ones on SiO)
+    st, build, _ = case(name)
+    n = 14
+    ref = along(st, build, n, **TIGHT)
+    tail = range(6, n)
+    xl = along(st, build, n, restart_xl=5, restart_xl_steps=steps, restart_xl_fp32=1, restart_xl_rmm=3, **TIGHT)
+    lob = along(st, build, n, restart_xl=5, restart_xl_steps=steps, restart_xl_fp32=1, restart_xl_rmm=0, **TIGHT)
+    assert all(xl[t]["accepted"] and xl[t]["iterations"] == steps for t in tail)
+    assert not any(r["reset"] for r in xl)
+    de = max(abs(xl[t]["energy"] - ref[t]["energy"]) for t in tail)
+    df = max(np.abs(xl[t]["forces"] - ref[t]["forces"]).max() for t in tail)
+    de_lob = max(abs(lob[t]["energy"] - ref[t]["energy"]) for t in tail)
+    df_lob = max(np.abs(lob[t]["forces"] - ref[t]["forces"]).max() for t in tail)
+    assert de < max(2e-9, 3 * de_lob) and df < max(5e-5, 3 * df_lob), (de, df, de_lob, df_lob)
+
+
+def test_rmm_diis_is_not_used_without_a_double_precision_last_step():
+    # restart_xl_fp32 = 2: no extrapolated wavefunctions and no double-precision step to search along the
+    # empty bands (RMM-DIIS in every step heated Si64 NVE to 5700 K), so the budget stays LOBPCG
+    st, build, _ = case("si_k")
+    n = 9
+    rmm = along(st, build, n, restart_xl=5, restart_xl_steps=3, restart_xl_fp32=2, restart_xl_rmm=2, **TIGHT)
+    lob = along(st, build, n, restart_xl=5, restart_xl_steps=3, restart_xl_fp32=2, restart_xl_rmm=0, **TIGHT)
+    assert rmm[-1]["accepted"]
+    # (the same run twice differs by up to 4e-15 Ha)
+    assert max(abs(a["energy"] - b["energy"]) for a, b in zip(rmm, lob)) < 1e-12
+
+
+def test_a_budget_evaluates_the_energy_of_its_last_step_only():
+    # the single-precision steps before the last have no convergence test: their output density's energy
+    # terms are not evaluated (NaN in the history); the last step's is the state's energy
+    st, build, _ = case("si_k")
+    with System(**build, **st) as s:
+        for t in range(9):
+            if t:
+                s.set_positions(path(st, t))
+            r = s.scf(restart_xl=5, restart_xl_steps=3, restart_xl_fp32=1, **TIGHT)
+        h = s.array("energy_history", np.float64, (r["iterations"],))
+    assert r["xl_propagated"] and r["xl_accepted"] and r["iterations"] == 3
+    assert np.isnan(h[:2]).all() and h[2] == r["energy"] and np.isfinite(r["energy"])
+
+
+@pytest.mark.parametrize("name", ["si_k", "sio_gamma"])
+def test_the_forces_of_an_accepted_state_take_single_precision_projector_products(name):
+    # restart_xl_forces_fp32 (-1: on with single-precision budget steps): the non-local term's products in
+    # single precision, a millionth of the term; the budgeted state itself is 1e-5 Ha/Bohr off
+    st, build, _ = case(name)
+    with System(**build, **st) as s:
+        for t in range(9):
+            if t:
+                s.set_positions(path(st, t))
+            r = s.scf(restart_xl=5, restart_xl_steps=3, restart_xl_fp32=1, **TIGHT)
+        f1 = s.forces()
+        s.set(restart_xl_forces_fp32=0)
+        f0 = s.forces()
+    assert r["xl_accepted"]
+    d = np.abs(f1["forces_nonlocal"] - f0["forces_nonlocal"]).max()
+    assert 0.0 < d < 1e-6 * max(1.0, np.abs(f0["forces_nonlocal"]).max()), d
+    assert np.array_equal(f1["forces_local"], f0["forces_local"])
+
+
 def test_a_start_too_far_off_converges_and_starts_the_history_again():
     # restart_xl_reset below every propagated start's first density error: each propagated geometry
     # converges instead, and the next K start from the extrapolation while the history fills again
@@ -146,6 +210,10 @@ def test_the_order_is_checked():
         with pytest.raises(LoupDFTError, match="restart_xl_fp32"):
             s.set(restart_xl_fp32=3)
         s.set(restart_xl_fp32=2)
+        for key, bad, good in (("restart_xl_rmm", 5, 4), ("restart_xl_forces_fp32", 2, -1), ("restart_xl_eig", -1, 2)):
+            with pytest.raises(LoupDFTError, match=key):
+                s.set(**{key: bad})
+            s.set(**{key: good})
 
 
 def test_the_ase_calculator_accepts_the_budgeted_states():

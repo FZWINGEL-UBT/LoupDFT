@@ -57,10 +57,13 @@ This is research code under construction. Read "What is not built" before relyin
   needs more k-points (they are in the stars of the old ones).
 - Extended-Lagrangian Born-Oppenheimer dynamics (dissipative XL-BOMD): `restart_xl=5` propagates the start
   density along a trajectory instead of extrapolating it, and `restart_xl_steps=3` then accepts each
-  geometry after three SCF steps. The steps before the last run in single precision without a smearing,
-  and the wavefunctions are extrapolated as well. A start that went astray converges and restarts the
-  history. NVE on an RTX 4000 Ada: Si64 0.19 s per 2 fs step against 0.57 s, metallic Li54 0.34 s against
-  0.68 s, both with an energy drift within 0.1 meV/atom/ps.
+  geometry after three SCF steps of two eigensolver iterations each. The wavefunctions are extrapolated as
+  well. Without a smearing the steps before the last run in single precision and the last in double
+  precision. Where the GPU's double precision is slow, the forces of such a state take their projector
+  products in single precision. A start that went astray converges and restarts the history. RMM-DIIS for
+  the single-precision steps (`restart_xl_rmm=2`) is opt-in: 15% faster on Si64, but it heated hot SiO2.
+  NVE on an RTX 4000 Ada: Si64 0.16 s per 2 fs step against 0.57 s,
+  metallic Li54 0.34 s against 0.68 s, both with an energy drift within 0.1 meV/atom/ps.
 - Optional starting guesses for a cold start (`start_guess`: low plane waves, atomic orbitals, or both
   with a Ritz step); off by default, because which helps depends on the material.
 - A Python wrapper (`loupdft.System`) and an ASE calculator (`loupdft.calculator.LoupDFT`) that keeps its

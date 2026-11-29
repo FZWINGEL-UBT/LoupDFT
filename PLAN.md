@@ -1403,6 +1403,100 @@ after the second change, both with the first:
 The drift and fluctuation are unchanged (Li54 bit for bit). Against the default restart (0.574 and
 0.682 s before the force change) that is 3.0 and 2.0 times.
 
+### The budgeted frame: the move, RMM-DIIS, the energies and the forces (29 Nov 2026, late night)
+
+Profile of 30 Si64 frames (`restart_xl=5, restart_xl_steps=3`, murphy): move 6.3 ms, SCF 167.9 ms, forces
+14.1 ms. Changes, each gated in `tests/test_xlbomd.py` and the full suite:
+
+- The move. The projector table is now shape x phase. The shape (radial table, harmonic and (-i)^l of
+  each (radial table, lm) pair of a species) is computed once at construction. The phase e^{-i(k+G).r_a}
+  takes one sincos per atom and G for all its projectors (2.8 -> 0.32 ms). The density history reads the
+  atomic superposition the ionic fields already hold instead of making it again (1.6 -> 0.24 ms).
+- RMM-DIIS for the single-precision steps before the last (`restart_xl_rmm = n`, `rmm_diis.cu`;
+  Wood-Zunger, Kresse-Furthmueller). It runs a Rayleigh-Ritz step in span X, then works on every band at
+  once. Each band minimises |(H - e) x| / |x| over [x0, d1, ..., dn], with d_j+1 = K (H - e) xbar_j, where
+  e is the band's Rayleigh quotient (two passes) and K the solver's preconditioner. The per-band
+  problems are a few rows and are solved on the host. A generalised Rayleigh-Ritz step (Cholesky inverse of
+  X^H X) closes the solve. There is one application of H per direction, with no 3nb subspace and no dense
+  eigensolve of order 3nb.
+- The single-precision steps before the last evaluate no energy of their output density (2.2 ms each;
+  nothing reads it, `energy_history` holds NaN there).
+- The forces of an accepted state take the non-local term's two products with the wavefunctions in
+  single precision (`restart_xl_forces_fp32`, -1: on with single-precision steps where the device's
+  double precision is slow, not on an A100 or H100): 11.9 -> about 1 ms. The term moves by a millionth
+  (gated below 1e-6 of the term); the budgeted state is 1e-5 Ha/Bohr off anyway.
+
+RMM-DIIS needs two guards, found along NVE trajectories (Si64 at Gamma, 12 Ha, PBE, 1000 steps of 2 fs at
+375 K, leeloo and leto):
+- It lets the empty bands drift, and the double-precision step searched only along the bands that carry
+  weight (`shrink`). With two LOBPCG iterations there the occupied residual went 2e-5 -> 1e-4 over 450
+  frames and the run heated to 415 K (+15 meV/atom/ps). With four iterations it stayed at 4e-6. After
+  RMM-DIIS steps the last step now searches along all bands, and with two iterations the residual is flat
+  at 1e-5 (3% more applications of H).
+- It needs a start near the eigenvectors. With `restart_xl_fp32 = 2` the wavefunctions are not
+  extrapolated, and RMM-DIIS in every step heated the cell to 5700 K. It is used only before a
+  double-precision last step and from extrapolated wavefunctions; otherwise LOBPCG.
+
+Si64, drift in meV/atom/ps (halves), fluctuation in meV/atom, seconds per frame (median), mode 1:
+
+| | drift | fluctuation | s/frame | H applications |
+| --- | --- | --- | --- | --- |
+| LOBPCG, `eig_iter` 4 (the default until now; `79933cd`) | +0.071 (+0.017, +0.075) | 0.038 | 0.190 | 1759 |
+| LOBPCG, `eig_iter` 2 | -0.001 (-0.074, +0.051) | 0.036 | 0.172 | 1509 |
+| RMM-DIIS 2 directions, `eig_iter` 4, shrink in the last step | +0.006 (+0.043, +0.001) | 0.028 | 0.160 | 1470 |
+| RMM-DIIS 3 directions, `eig_iter` 4, shrink | +0.015 (+0.043, +0.010) | 0.028 | 0.167 | 1767 |
+| RMM-DIIS 2, `eig_iter` 2, shrink | +15.0 (415 K) | 1.34 | 0.145 | 1335 |
+| RMM-DIIS 3, `eig_iter` 2, shrink | +0.45 | 0.031 | 0.144 | 1488 |
+| RMM-DIIS 2, four steps, `eig_iter` 2, shrink | +0.010 | 0.029 | 0.161 | 1793 |
+| RMM-DIIS 3, two steps, `eig_iter` 2, shrink | +1.18 | 0.088 | 0.125 | 1029 |
+| RMM-DIIS 2, `eig_iter` 2, no shrink, single-precision force products (`bbbef99`) | +0.068 (+0.148, +0.046) | 0.034 | 0.134 | 1377 |
+| the same, double-precision force products | +0.074 (+0.158, +0.046) | 0.034 | 0.145 | 1377 |
+| RMM-DIIS 2, `eig_iter` 4, no shrink | -0.065 (+0.010, -0.093) | 0.033 | 0.161 | 1528 |
+| RMM-DIIS 2, `eig_iter` 2, no shrink, one iteration in the last step | +13.2 (419 K) | 0.39 | 0.112 | 1224 |
+
+Profile of the RMM-DIIS row at 0.134 s (30 frames, leto): move 6.3 ms, SCF 125.7 ms, forces 3.0 ms (14.1
+before; projector adjoints 0.8 ms). Per frame in the SCF:
+- dense eigensolves 29.9 ms: the last step's two Rayleigh-Ritz problems of order 3nb on the GPU in
+  double precision, 20 ms, and the host's problems of order nb, 10 ms;
+- the two RMM-DIIS solves 26.2 ms, 10.9 of it their four Rayleigh-Ritz steps;
+- the last step's double-precision H X, 25 ms (non-local 14.4, local 10.6);
+- its Gram matrix and update, 10.7 ms;
+- potential 8.5 ms, density 7.8 ms;
+- the search block's orthonormalisation now that the last step searches along all bands, 3.9 ms (searching
+  along all bands costs 6.5 ms a frame).
+
+The energies of the output density are now 2.2 ms a frame instead of 6.6.
+
+The `eig_iter` study before it (LOBPCG, `2912d19`, same cell): 3 iterations +0.048 / 0.034 / 0.190 s,
+2 +0.004 / 0.031 / 0.177 s, 1 +0.156 / 0.030 / 0.134 s. Li54 (Marzari-Vanderbilt, all three steps in
+double precision, 400 steps of 1 fs): 4, 3 and 2 iterations give the same run (drift +0.025, fluctuation
+0.0095, 0.337 s), one iteration +1.15 meV/atom/ps. So a budget's steps take their own count,
+`restart_xl_eig` (2; the first step twice as many as usual), and `eig_iter` (4) stays what the
+converging SCF uses. A last step of one iteration alone (tried as `restart_xl_eig_last=1`, then removed)
+left Li54 as it was (+0.039, 0.0096, 0.340 s) and heated Si64 after RMM-DIIS steps to 419 K
+(+13 meV/atom/ps, 0.112 s).
+
+The defaults on `52ed62d` (leto, Si64 as above): RMM-DIIS 2 with `restart_xl_eig` 2 +0.067 / 0.034 /
+0.134 s / 1377 applications, LOBPCG with `restart_xl_eig` 2 -0.045 / 0.034 / 0.159 s / 1512.
+
+A second cell decided against RMM-DIIS as the default. Beta-cristobalite SiO2 (24 atoms, 25 Ha, PBE,
+500 steps of 1 fs at about 1160 K, `8f11d43`, murphy):
+
+| | drift | fluctuation | s/frame |
+| --- | --- | --- | --- |
+| LOBPCG, `restart_xl_eig` 2 | +0.92 | 0.24 | 0.070 |
+| LOBPCG, `restart_xl_eig` 4 | +0.92 | 0.26 | 0.083 |
+| RMM-DIIS 2 (guards as above) | +22.8 | 0.56 | 0.057 |
+| converged SCF every step (about 8 steps) | -0.080 | 0.089 | 0.265 |
+
+The diagnostic (`.scratch/md_sio2_diag.py`, local, 250 fs, every 25 frames against a tight SCF of the
+same geometry) found no failing solve: the gap stays 4-5.5 eV, the residuals and density errors are as
+LOBPCG's (2-3e-5, 1e-4), the energy error is below 0.001 meV/atom. But the force error works along the
+velocities: its power F_err.v was positive in 8 of 9 samples, a mean of about +22 meV/atom/ps (LOBPCG's
+changes sign, a mean of about +4). That is the heating. Taking each RMM-DIIS direction's part in span X
+out (two products with the block a direction) left it as it was (+29 on average, 8 of 9 positive), and
+was removed again. So `restart_xl_rmm` is 0 by default; RMM-DIIS stays an option for cells like Si64.
+
 ## 10. Next stage (written 28 Nov 2026, evening)
 
 ### Ultrasoft, then PAW

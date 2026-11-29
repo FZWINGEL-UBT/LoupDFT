@@ -63,11 +63,10 @@ ScfDriver::ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePot
 }
 
 void ScfDriver::atomic_superposition(double* r) {
-  ArenaScope scope(dev_.arena());
-  c64* g = dev_.arena().alloc<c64>(grid_.ng());
-  const std::vector<double> w(tables_.nspecies(), 1.0);
-  ions_.atomic_density(atoms_, w, g);
-  grid_.g_to_r(g, r);
+  // the ionic fields hold the superposition of the current positions (IonicFields::update, run whenever the
+  // atoms move: before_move sees the old positions' fields, after_move the new ones'), the same sums as
+  // atomic_density with unit weights
+  grid_.g_to_r(ions_.rho_atom_g(), r);
   dev_.sync();
 }
 
@@ -645,11 +644,22 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     dopt.nconv = nconv;
     if (!eig_weight.empty()) dopt.weights = &eig_weight;
     if (opt.precond == 2 || (opt.precond == 1 && !eig_weight.empty() && !fractional)) dopt.precond_eta = opt.precond_eta;
-    dopt.shrink = !eig_weight.empty() && !fractional && (opt.shrink == 2 || (opt.shrink == 1 && !single));
-    dopt.max_iter = it == 1 ? 2 * opt.eig_iter : opt.eig_iter;
+    // RMM-DIIS for a budget's single-precision steps (restart_xl_rmm): only before a last step in double
+    // precision (restart_xl_fp32 = 1) and from extrapolated wavefunctions. It needs a start near the
+    // eigenvectors, and it lets the empty bands drift, which that step's LOBPCG then searches along as well
+    // (no shrink). Si64 NVE, 2 fs: with two LOBPCG iterations in the last step and the shrink, the residual
+    // went 2e-5 -> 1e-4 over 450 frames, +15 meV/atom/ps (flat at 1e-5 without the shrink); in every step of
+    // restart_xl_fp32 = 2, whose wavefunctions are not extrapolated, it heated to 5700 K. Opt-in: with
+    // these guards SiO2 at 1160 K still drifted +22.8 meV/atom/ps (LOBPCG +0.9).
+    const bool rmm_budget =
+        xl_budget > 0 && xl_fp32 == 1 && opt.restart_xl_rmm > 0 && waves_extrapolated_ && !ham_.has_overlap();
+    dopt.shrink = !eig_weight.empty() && !fractional && (opt.shrink == 2 || (opt.shrink == 1 && !single && !rmm_budget));
+    const int eig_iter = xl_budget > 0 && opt.restart_xl_eig > 0 ? opt.restart_xl_eig : opt.eig_iter;
+    dopt.max_iter = it == 1 ? 2 * eig_iter : eig_iter;
     dopt.tol = it == 1 && !restart ? 1e-2 : std::min(1e-2, std::max(opt.eig_tol_floor, opt.eig_tol_factor * rho_err));
     if (single)
       dopt.tol = std::max({dopt.tol, opt.fp32_eig_floor, opt.fp32_eig_floor_per_ecut * ham_.basis().ecut()});
+    if (single && rmm_budget && it < xl_budget) dopt.rmm = opt.restart_xl_rmm;
     EigenResult dres = single ? solver32_->solve(dopt) : davidson_.solve(dopt);
     // The first density is not built from wavefunctions with a residual above 0.1 (ten times what the first
     // solve is asked for; a random start ends near 5e-3). A start far from the eigenvectors does that:
@@ -751,7 +761,6 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       }
     }
 
-    const PotentialEnergies en = potential_.energies(rho_out, tau_out);
     const auto sums = reduce_sum<3>(dev_, nspin * n, [=] __device__(i64 i, double* acc) {
       acc[0] += veff[i] * rho_out[i];
       acc[1] += fabs(rho_out[i] - rho_in[i]);
@@ -761,6 +770,13 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     rho_err_prev2 = rho_err_prev;
     rho_err_prev = rho_err;
     rho_err = sums[1] * dvol / nelec_;
+    // The single-precision steps before the last of an XL-BOMD budget: nothing reads their energy (no
+    // convergence test, the state accepted is the last step's), so the output density's Hartree, local and
+    // XC terms are not evaluated (2.2 ms a step on Si64; the energy NaN in the history). A start that goes
+    // astray (restart_xl_reset, below) converges instead and has them.
+    const bool astray = it == 1 && xl_propagated_ && opt.restart_xl_reset > 0.0 && rho_err > opt.restart_xl_reset;
+    const bool no_energy = xl_budget > 0 && single && it < xl_budget && it < opt.max_iter && !astray;
+    const PotentialEnergies en = no_energy ? PotentialEnergies{} : potential_.energies(rho_out, tau_out);
 
     res.e_band = occ.band_energy;
     res.e_hartree = en.hartree;
@@ -789,10 +805,11 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       }
       res.energy += paw_part;
     }
+    if (no_energy) res.energy = res.e_hartree = res.e_xc = res.e_local = res.e_one = std::nan("");
     res.fermi = occ.fermi;
     res.rho_err = rho_err;
     if (it == 1) res.rho_err_first = rho_err;
-    if (it == 1 && xl_propagated_ && opt.restart_xl_reset > 0.0 && rho_err > opt.restart_xl_reset) {
+    if (astray) {
       // the propagated start is far off: this geometry converges, and the history starts from its density
       xl_budget = 0;
       res.xl_reset = true;

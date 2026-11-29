@@ -168,7 +168,8 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
       } else if (dress) {
         hubbard_overlap_adjoints(dev_, ham_, nl, psi, weight, nband, nspin, y, yb);
       } else {
-        projector_adjoint(dev_, ham_, nl, psi, weight, nband, nspin, overlap ? us->d_eps : nullptr, y);
+        projector_adjoint(dev_, ham_, nl, psi, weight, nband, nspin, overlap ? us->d_eps : nullptr, y,
+                          single_adjoints_ && iset == 0 && !us);
       }
       if (shared) share->have_y[iset] = true;
     }

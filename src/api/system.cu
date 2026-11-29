@@ -121,6 +121,18 @@ void System::set_i(const std::string& key, int v) {
     LDFT_REQUIRE(v >= -1 && v <= 2, "restart_xl_fp32 is -1 (automatic), 0, 1 or 2");
     params.scf.restart_xl_fp32 = static_cast<int>(v);
   }
+  else if (key == "restart_xl_rmm") {
+    LDFT_REQUIRE(v >= 0 && v <= 4, "restart_xl_rmm is 0 (LOBPCG) or 1 to 4 RMM-DIIS directions");
+    params.scf.restart_xl_rmm = static_cast<int>(v);
+  }
+  else if (key == "restart_xl_forces_fp32") {
+    LDFT_REQUIRE(v >= -1 && v <= 1, "restart_xl_forces_fp32 is -1 (automatic), 0 or 1");
+    params.scf.restart_xl_forces_fp32 = static_cast<int>(v);
+  }
+  else if (key == "restart_xl_eig") {
+    LDFT_REQUIRE(v >= 0, "restart_xl_eig is 0 (eig_iter) or an iteration count");
+    params.scf.restart_xl_eig = static_cast<int>(v);
+  }
   else if (key == "chefsi_degree") params.chefsi_degree = v;
   else if (key == "tau_gradient_form") params.tau_gradient_form = v;
   else if (key == "real_gamma") params.real_gamma = v;
@@ -236,6 +248,11 @@ std::size_t System::estimate_arena_bytes() const {
   bytes += 2.0 * batch * n * 16.0 + 3.0 * n * 16.0;           // FFT work area, wavefunction boxes, grid boxes
   bytes += 3.0 * ng * 16.0 + n * 8.0;                         // ionic fields
   bytes += nk * nproj * npw * 16.0 * 2.5;                     // projector table (both precisions), strain derivative
+  double nshape = 0.0;  // the projectors' position-independent factors: one set per species
+  for (std::size_t s = 0; s < species.size(); ++s)
+    if (std::find(atom_species.begin(), atom_species.end(), static_cast<int>(s)) != atom_species.end())
+      nshape += species[s].nproj();
+  bytes += nshape * nk * (npw + (gamma_real ? npw_full : 0.0)) * 16.0;
   bytes += (params.eigensolver == "chefsi" ? 4.0 : params.eigensolver == "davidson" ? 6.0 : 10.0) * psi;  // blocks
   bytes += nks * (3.0 * nb) * (3.0 * nb) * 16.0 * 6.0;        // subspace matrices
   bytes += static_cast<double>(heev_workspace_bound(3 * nbands, static_cast<int>(nks)));  // dense solver's work
@@ -246,6 +263,7 @@ std::size_t System::estimate_arena_bytes() const {
   bytes += (2.0 * params.scf.mixer.history + 5.0) * nspin * ng * 16.0 + 2.0 * n * 8.0;  // mixer, components
   bytes += (7.0 * nspin + 4.0) * n * 8.0 + 4.0 * ng * 16.0;   // potential scratch (gradients, h, divergence)
   bytes += psi + 4.0 * nks * nb * nproj * 16.0;               // forces / stress scratch
+  bytes += 0.5 * psi + nks * nproj * npw * 8.0;               // ... single-precision copies (XL-BOMD budgets)
   if (gamma_real) bytes += nks * nb * npw_full * 16.0 + nproj * npw_full * 16.0 + nspin * static_cast<double>(n) * 8.0;
   if (params.dual_grid != 0 && basis->ecut_rho() > 4.0 * params.ecut * (1.0 + 1e-12)) {
     // the wavefunctions' own grid: its transforms' work area, boxes, basis arrays and field copies
@@ -800,6 +818,13 @@ void System::derivatives(bool want_forces, bool want_stress) {
     }
     return;
   }
+  // an accepted state of a budget with single-precision steps, on a device whose double precision is slow
+  // (an A100's or H100's is half its single-precision rate, an RTX 4000 Ada's a 64th): the projector
+  // products in single precision
+  const int xl_forces = params.scf.restart_xl_forces_fp32;
+  const bool slow_fp64 = dev->fp64_ratio() <= 0 || dev->fp64_ratio() > 4;
+  const bool single_adjoints =
+      last_scf.xl_accepted && (xl_forces >= 0 ? xl_forces == 1 : xl_fp32_mode() > 0 && slow_fp64);
   // asked for together, forces and stress share the density-sphere fields and the bands' adjoint
   ArenaScope share_scope(dev->arena());
   DerivativeShare share_storage;
@@ -813,6 +838,7 @@ void System::derivatives(bool want_forces, bool want_stress) {
     // scaled coefficients are the full-sphere sums; a single complete k-point needs no symmetry operations)
     if (want_forces) {
       Forces f(*dev, *grid, *ions, *potential, *ham_g, *atoms, *tables);
+      f.set_single_adjoints(single_adjoints);
       last_forces = f.compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau(),
                               nullptr, share);
     }
@@ -827,6 +853,7 @@ void System::derivatives(bool want_forces, bool want_stress) {
   // sums over the irreducible k-points are completed by the crystal's operations
   if (want_forces) {
     if (!forces) forces = std::make_unique<Forces>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
+    forces->set_single_adjoints(single_adjoints);
     last_forces = forces->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(),
                                   scf_driver->tau(), nullptr, share);
     if (symmetry.nops() > 1)
@@ -846,12 +873,18 @@ void System::derivatives(bool want_forces, bool want_stress) {
   }
 }
 
+int System::xl_fp32_mode() const {
+  const ScfOptions& o = params.scf;
+  if (o.restart_xl == 0 || o.restart_xl_steps <= 0) return 0;
+  const bool fixed = smearing_from_name(params.smearing) == Smearing::None;
+  return o.restart_xl_fp32 >= 0 ? o.restart_xl_fp32 : fixed ? 1 : 0;
+}
+
 bool System::extrapolate_waves() const {
   const ScfOptions& o = params.scf;
   if (o.restart_waves >= 0) return o.restart_waves != 0;
   if (o.restart_xl == 0 || o.restart_xl_steps <= 0) return false;
-  const bool fixed = smearing_from_name(params.smearing) == Smearing::None;
-  return (o.restart_xl_fp32 >= 0 ? o.restart_xl_fp32 : fixed ? 1 : 0) != 2;
+  return xl_fp32_mode() != 2;
 }
 
 void System::set_positions(const std::vector<Vec3>& frac) {

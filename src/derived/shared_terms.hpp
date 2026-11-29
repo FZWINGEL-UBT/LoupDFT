@@ -53,9 +53,11 @@ void density_sphere_fields(Device& dev, RhoGrid& grid, const IonicFields& ions, 
 
 // The bands' adjoint of one projector set into y[nks][nproj][npw_pad], on the wavefunctions' own basis
 // (the half sphere for real wavefunctions). d_eps[nks][nband]: with an overlap operator, (D - eps_n q) P
-// in place of D P (the forces of ultrasoft data sets).
+// in place of D P (the forces of ultrasoft data sets). single: both products with the wavefunctions in
+// single precision where the set has a single-precision table and no d_eps is given (relative error of
+// the order of 1e-6; Forces::set_single_adjoints).
 void projector_adjoint(Device& dev, const Hamiltonian& ham, const NonlocalProjectors& nl, const c64* psi,
-                       const double* weight, int nband, int nspin, const double* d_eps, c64* y);
+                       const double* weight, int nband, int nspin, const double* d_eps, c64* y, bool single = false);
 
 // DFT+U with an overlap operator: the Hubbard projectors are S phi (NonlocalProjectors::dress_with_overlap
 // with the set B), and at fixed wavefunctions the projections p = <S phi|psi> = <phi|S psi> move as

@@ -43,6 +43,10 @@ class Forces {
   // share: the terms in common with the stress of the same state, when both are computed.
   ForceTerms compute(const c64* psi, const double* weight, int nband, const double* rho, const double* tau = nullptr,
                      const UltrasoftState* us = nullptr, DerivativeShare* share = nullptr);
+  // The non-local term's products of the wavefunctions with the projectors in single precision (relative
+  // error of the order of 1e-6, the norm-conserving pseudopotential set only): for states that are not
+  // converged to that accuracy anyway, the accepted states of a mixed-precision XL-BOMD budget.
+  void set_single_adjoints(bool on) { single_adjoints_ = on; }
 
  private:
   Device& dev_;
@@ -52,6 +56,7 @@ class Forces {
   const Hamiltonian& ham_;
   const AtomList& atoms_;
   const SpeciesTables& tables_;
+  bool single_adjoints_ = false;
 };
 
 }  // namespace ldft

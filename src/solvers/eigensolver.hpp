@@ -34,6 +34,9 @@ struct EigenOptions {
   // 28 Nov 2026: 13% fewer applications on Si64 and LiF64 at the same step counts; a metal took a step
   // more, so the SCF asks for it with integer occupations only).
   bool shrink = false;
+  // RMM-DIIS instead of LOBPCG (Lobpcg::solve_rmm; norm-conserving, no overlap operator): this many
+  // residual-minimisation steps per band, at most 4. 0: LOBPCG.
+  int rmm = 0;
 };
 
 struct EigenResult {

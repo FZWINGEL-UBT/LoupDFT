@@ -89,6 +89,28 @@ struct ScfOptions {
   // 0.235 s with 1, drift and fluctuation unchanged; metallic Li54 (Marzari-Vanderbilt): single-precision
   // steps made the propagated starts' first density errors five times larger, the drift 10 to 40 times.
   int restart_xl_fp32 = -1;
+  // The eigensolver of such a budget's single-precision steps before the last: 0 LOBPCG (eig_iter
+  // iterations), n = 1 to 4 RMM-DIIS with n residual directions per band (EigenOptions::rmm; norm-conserving
+  // data sets). The last step stays LOBPCG and searches along all bands (EigenOptions::shrink off): RMM-DIIS
+  // lets the empty bands drift. Used only before a double-precision last step and from extrapolated
+  // wavefunctions (otherwise LOBPCG). NVE Si64, 2 fs: drift and fluctuation as LOBPCG's, 0.134 s a frame
+  // against 0.159 s; but beta-cristobalite SiO2 (1 fs, 1160 K) drifted +22.8 meV/atom/ps against
+  // LOBPCG's +0.9, from a force error along the velocities (its power F_err.v biased positive), without a
+  // larger residual or a smaller gap; taking each direction's part in span X out did not change it
+  // (PLAN.md section 9). Opt-in for that reason.
+  int restart_xl_rmm = 0;
+  // The eigensolver iterations of each step of such a budget, the first step twice as many (0: eig_iter).
+  // NVE Si64 (LOBPCG, mode 1): 4 iterations 0.190 s a frame, 2 0.172 s at the same drift and fluctuation,
+  // 1 +0.16 meV/atom/ps; Li54 (double precision): 4, 3 and 2 the same run, 1 +1.15 meV/atom/ps.
+  // (One iteration in the double-precision last step alone: Li54 unchanged, Si64 after RMM-DIIS steps
+  // +13 meV/atom/ps.)
+  int restart_xl_eig = 2;
+  // The forces of an accepted state of such a budget (ScfResult::xl_accepted) with the non-local term's
+  // products of the wavefunctions and the projectors in single precision (Forces::set_single_adjoints;
+  // Si64 on an RTX 4000 Ada 11.9 of the forces' 14.1 ms in double): 1 on, 0 off, -1 (the default) on when
+  // the budget has single-precision steps (restart_xl_fp32 resolved to 1 or 2) and the device's double
+  // precision is slow (single to double rate above 4: not on an A100 or H100).
+  int restart_xl_forces_fp32 = -1;
   // A propagated start whose first density error is above this has gone astray (the integration unstable,
   // or a jump of the trajectory): that geometry runs to the tolerances and the history starts again from
   // its density (ScfResult::xl_reset). On the gated cells an extrapolated start's is 1e-5 to 2.5e-4, a
