@@ -1083,9 +1083,10 @@ becsum of the irreducible wavefunctions is not symmetrised by itself, but its au
 added before the density is completed by the crystal's operations, and the augmentation charge, forces
 and stress are linear in it and invariant or symmetrised afterwards (fcc Au on a 4x4x4 mesh and a
 displaced pair equal the full mesh to 5e-9 Ha, 2e-7 Ha/Bohr, 5e-8 Ha/Bohr^3).
-Not built for ultrasoft data sets: the mixed-precision tail solver (the double-precision LOBPCG finishes), real
-wavefunctions at Gamma, meta-GGAs, DFT+U, pseudised inner augmentation functions (`nqf > 0`), and the
-screened D and augmentation density are plain loops over atoms, pairs and G (fine for small cells).
+Not built for ultrasoft data sets: real wavefunctions at Gamma, meta-GGAs, DFT+U and pseudised inner
+augmentation functions (`nqf > 0`). The augmentation density is a plain loop over atoms and pairs per G
+(7 ms a step for Si64). The mixed-precision tail with S, and the screened D and augmentation stress as
+matrix products, came on 29 Nov 2026 (night; PAW section below).
 
 Oracle: the local Quantum ESPRESSO. An ultrasoft file without PAW terms is on the PC
 (`Au.pz-rrkjus_aewfc.UPF`, LDA PZ, shipped with QE): fcc Au with smearing is the first target, because the
@@ -1220,6 +1221,34 @@ The third column is QE's h_diag - eps s_diag, with D^spin_ij and q_ij weighted b
 per plane wave. It moved the steps by one either way and needs a kernel over every atom's projector pairs
 each solve, so it was not kept. The diagonal is now used with an overlap as without one. The metals keep
 the kinetic preconditioner by the existing rule. QE's Si2 PAW takes 13 steps (CG, its own stopping rule).
+
+Speed of a larger PAW cell (29 Nov 2026, night). Si64 at Gamma, PBE, 15/60 Ha, 153 bands, displaced by
+0.02 Bohr, JTH 1.1. One RTX 4000 Ada (murphy, 36 host threads), cold SCF to the defaults (14 steps):
+
+| Build | SCF | Forces and stress | Main costs |
+|---|---|---|---|
+| `702560a` (double-precision tail with S) | 26.8 s | 1.34 s | the double LOBPCG: orthonormalisation 7.2 s, Rayleigh-Ritz 5.2 s, products with the inverse 3.3 s |
+| `756107d` mixed tail with S | 10.55 s | 1.34 s | PAW one-centre (host, untimed then), dense eigensolver 1.2 s, screened D 1.07 s, augmentation stress 0.95 s |
+| `f02f094` screened D and augmentation stress as matrix products | 9.77 s | 0.37 s | one-centre 4.3 s (27 calls), screened D 0.33 s, augmentation stress 0.031 s |
+| `b955629` one-centre XC in radial blocks | 9.29 s | 0.35 s | one-centre 3.8 s |
+
+Norm-conserving Si64 in the same cell (ONCV, real wavefunctions): 0.96 s.
+- The mixed tail (`756107d`) is the norm-conserving one with S. It holds S X beside H X in double
+  precision, and S W, S P, S T in single. The Gram matrix of the new block is Y^H S Y, and the search
+  blocks are S-orthonormalised as tall blocks. H X and S X are recomputed in full at every solve, since
+  the D_ij change with the potential.
+- Against the double tail it takes at most one step more (Si2 21 against 20, Si8 23 against 22). The
+  energies agree to 1e-12 Ha. New tests compare it with double precision on Si2 PAW and an Au pair:
+  1e-9 Ha, 1e-7 Ha/Bohr, 1e-9 Ha/Bohr^3.
+- The screened D was one reduction per (atom, pair) with a sincos per G: 77 ms a step. It is now a
+  product of the Q tables with W[G][atom] = conj(V) exp(-i G.R) per species: 24 ms.
+- The augmentation stress evaluated the strained Y_LM and radial tables per atom and G. Summing the atoms
+  first (U = W B, one product per block of G) makes it 31 times faster.
+- The one-centre XC part is bound by the functional, not by memory. Working through the radial mesh in
+  blocks of 64 points (identical to the last bit) gained 0.4 s. The rest is about 150 ns per point and
+  core: 13.5 M points (64 atoms, 2 parts, 45 directions, 2342 radial points) per call, 27 calls per SCF.
+- Next: those points on the GPU. Also the dense eigensolver (complex, 3 x 153 bands: 1.2 s) and the
+  double-precision H X and S X of every solve, which real wavefunctions at Gamma would halve or more.
 
 Not built or not gated:
 - Meta-GGAs and DFT+U with PAW, and the mixed-precision tail (as for ultrasoft data sets).
