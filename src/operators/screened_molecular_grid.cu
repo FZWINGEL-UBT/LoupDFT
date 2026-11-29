@@ -26,6 +26,7 @@ void screened_xc_grid(Device& dev,const GridTiles& tiles,const int* indices,
     });
     parallel_for(dev,i64(k)*nocc,[=] __device__(i64 i){coefficients[i]=occupied[rows[i%k]+(i/k)*n];});
     const double* xyz=points+4LL*tile.point;
+    const bool emulated=dev.begin_gemm(4.*tile.count*k*(gradient?nocc:k));
     if(gradient){
       LDFT_CUDA(xc_force_tile(dev.blas(),local_basis,k,primitives,atoms,nat,local_owner,
                   grid_owner+tile.point,xyz,tile.count,coefficients,nocc,scratch,energy,gradient));
@@ -37,6 +38,7 @@ void screened_xc_grid(Device& dev,const GridTiles& tiles,const int* indices,
         potential[rows[i%k]+i64(rows[i/k])*n]+=block[i];
       });
     }
+    if(emulated)dev.end_gemm();
   }
 }
 }

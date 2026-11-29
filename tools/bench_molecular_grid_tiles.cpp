@@ -1,4 +1,5 @@
 #include "crystal/molecular_tiles.hpp"
+#include "solvers/molecular_fit.hpp"
 #include "operators/molecular_grid.hpp"
 #include "operators/screened_molecular_grid.hpp"
 #include <chrono>
@@ -47,6 +48,7 @@ int main(int argc,char** argv){
   for(auto t:sample.tiles)sample.largest=std::max(sample.largest,t.active);
   int n=m.orbitals.size(),nat=m.nuclei.size();long long nn=1LL*n*n;
   Device dev((512ULL<<20)+8*(2*nn+3LL*n*m.nocc+4096LL*n));
+  configure_molecular_blas(dev);
   auto* basis=upload_vec(dev,m.orbitals);auto* prim=upload_vec(dev,m.primitives);auto* atoms=upload_vec(dev,m.nuclei);
   auto* pts=upload_vec(dev,m.points_xyzw);auto* owners=upload_vec(dev,m.ao_to_atom);auto* go=upload_vec(dev,m.grid_owner);
   auto* ids=upload_vec(dev,sample.basis);

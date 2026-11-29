@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <memory>
 namespace ldft::molecular {
+// Opt-in cuBLAS double-precision emulation for the native molecular DF path.
+void configure_molecular_blas(Device& dev);
 class MolecularFit {
   Device& dev;
   int n,occ,aux;

@@ -93,7 +93,9 @@ static int label(int nat,const int* z,const double* xyz,int charge,int radial_or
       bytes+=tiles.basis.size()*sizeof(int)+8*(cap*cap+cap*host.nocc+128*(12*cap+4*host.nocc+6))+cap*(sizeof(Gaussian)+sizeof(int));
       if(std::getenv("LOUPDFT_FIT_TIMING"))std::fprintf(stderr,"Grid screening %.1e tiles %zu mean active %.1f/%zu max %zu\n",grid_tol,tiles.tiles.size(),double(tiles.basis.size())/tiles.tiles.size(),n,cap);
     }
-    Device dev(bytes);auto m=upload(dev,host);auto& ar=dev.arena();
+    Device dev(bytes);
+    if(fitted)configure_molecular_blas(dev);
+    auto m=upload(dev,host);auto& ar=dev.arena();
     if(grid_tol>0){m.tiles=&tiles;if(!tiles.basis.empty())m.tile_indices=send(dev,tiles.basis);}
     auto *d=ar.alloc<double>(n*n),*w=ar.alloc<double>(n*n),*grad=ar.alloc<double>(3*nat);
     std::unique_ptr<QuartetList> quartets;

@@ -1,5 +1,7 @@
 #include "molecular_scf.hpp"
 #include "molecular_fit.hpp"
+#include "molecular_fock_mixer.hpp"
+#include <cstring>
 #include "operators/molecular_grid.hpp"
 #include "operators/screened_molecular_grid.hpp"
 #include "core/parallel_for.cuh"
@@ -64,6 +66,12 @@ static MolecularScfResult solve(Device& dev,const MoleculeView& m,double* d,doub
     gemm(dev,false,true,n,n,occ,2,cs,n,cs,n,next,n);
   };
   auto* previous_f=fit?ar.alloc<double>(nn):nullptr;
+  const char* mixer_mode=std::getenv("LOUPDFT_MOLECULAR_MIXER");
+  if(fit && mixer_mode)LDFT_REQUIRE(std::strcmp(mixer_mode,"anderson")==0 || std::strcmp(mixer_mode,"damped")==0,
+                                    "unknown molecular Fock mixer");
+  const bool anderson=fit && mixer_mode && std::strcmp(mixer_mode,"anderson")==0;
+  MolecularFockMixer mixer;
+  if(anderson)dev.copy(previous_f,core,nn*sizeof(double));
   diagonalize(core,d);
   double prev=0;
   MolecularScfResult result{};
@@ -84,7 +92,8 @@ static MolecularScfResult solve(Device& dev,const MoleculeView& m,double* d,doub
     double xc; dev.download(&xc,exc,sizeof(double));
     double e=trace[0]+xc+m.nuclear_repulsion;
     if(fit){
-      if(it>1)parallel_for(dev,nn,[=] __device__(i64 i){f[i]=.5*(f[i]+previous_f[i]);});
+      if(anderson)mixer.mix(dev,f,previous_f,nn);
+      else if(it>1)parallel_for(dev,nn,[=] __device__(i64 i){f[i]=.5*(f[i]+previous_f[i]);});
       dev.copy(previous_f,f,nn*sizeof(double));
     }
     diagonalize(f,trial);
@@ -93,6 +102,13 @@ static MolecularScfResult solve(Device& dev,const MoleculeView& m,double* d,doub
     if(time_iterations)std::fprintf(stderr,"SCF %d wall %.3f s energy %.12f Ha density RMS %.4g\n",it,
                           std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count(),e,rms);
     bool ok=it>1 && rms<dtol && std::abs(e-prev)<etol;
+    if(anderson && ok){
+      mixer.restore_raw(dev,f);
+      diagonalize(f,trial);
+      auto raw_err=reduce_sum<1>(dev,nn,[=] __device__(i64 i,double* acc){double x=trial[i]-d[i];acc[0]+=x*x;});
+      rms=std::sqrt(raw_err[0]/nn);ok=rms<dtol;
+      if(!ok){mixer.reset();dev.copy(previous_f,f,nn*sizeof(double));}
+    }
     result={ok,it,e,rms};
     if(ok || it==max_iter) {
       if(occupied)dev.copy(occupied,cs,i64(n)*occ*sizeof(double));

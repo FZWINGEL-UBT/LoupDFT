@@ -27,8 +27,10 @@ struct DeviceBasis {
 };
 void product(Device& d,bool trans_a,bool trans_b,int m,int n,int k,double alpha,
              const double* a,int lda,const double* b,int ldb,double beta,double* c,int ldc){
+  const bool emulated=d.begin_gemm(double(m)*n*k);
   LDFT_LIB("RI gemm",cublasDgemm(d.blas(),trans_a?CUBLAS_OP_T:CUBLAS_OP_N,
            trans_b?CUBLAS_OP_T:CUBLAS_OP_N,m,n,k,&alpha,a,lda,b,ldb,&beta,c,ldc));
+  if(emulated)d.end_gemm();
 }
 void row_io(FILE* f,i64 offset,double* buf,size_t count,bool write){
   const int fd=fileno(f);
@@ -48,6 +50,16 @@ void unpack(Device& dev,const int* pair,int count,int n,const double* packed,dou
     matrix[a+i64(b)*n]=matrix[b+i64(a)*n]=packed[i];
   });
 }
+}
+
+void configure_molecular_blas(Device& dev){
+  const char* mode=std::getenv("LOUPDFT_MOLECULAR_GEMM");
+  if(!mode || std::strcmp(mode,"native")==0)return;
+  LDFT_REQUIRE(std::strcmp(mode,"emulated")==0,"LOUPDFT_MOLECULAR_GEMM must be native or emulated");
+  // On the A4000 the 1764-by-1764, 102-occupied test did not benefit; both
+  // larger cases did. Ordinary FP64 remains active outside selected products.
+  dev.set_gemm_emulation(3,0);
+  dev.set_gemm_emulation_work(1e9);
 }
 
 MolecularFit::Channel MolecularFit::factor(const GaussianMolecule& mol,double w,bool inverse){

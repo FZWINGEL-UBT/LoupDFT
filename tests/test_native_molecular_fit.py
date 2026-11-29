@@ -44,3 +44,18 @@ def test_fit_label(symbols, positions):
             displaced.append(atoms.get_potential_energy()/Hartree)
         assert abs(f[1,2]+(displaced[1]-displaced[0])/2e-4)<2e-7
 
+
+def test_fitted_mixer_stationarity(monkeypatch):
+    atoms = Atoms("OH2", positions=np.array([[0, 0, 0], [0, 1.49, 1.08],
+                                              [.05, -1.49, 1.08]]) * Bohr)
+    results = []
+    for mixer in ("damped", "anderson"):
+        monkeypatch.setenv("LOUPDFT_MOLECULAR_MIXER", mixer)
+        atoms.calc = MolecularDFT(exchange="df", grid_tol=1e-14, integral_tol=1e-12)
+        forces = atoms.get_forces()
+        results.append((atoms.get_potential_energy(), forces, atoms.calc.iterations))
+    baseline, accelerated = results
+    assert abs(baseline[0] - accelerated[0]) < 1e-7
+    assert np.max(np.abs(baseline[1] - accelerated[1])) < 2e-6
+    assert accelerated[2] < baseline[2]
+
