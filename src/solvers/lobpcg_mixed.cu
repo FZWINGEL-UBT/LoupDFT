@@ -24,6 +24,9 @@ constexpr int kRotationMaxBlock = 32;
 // tail_gram = 2: the Gram matrix from c, X_s^H T and T^H T in single precision while the converged bands'
 // steps are at most this long (an error of about 1e-7 of the step in the Gram matrix's converged block).
 constexpr double kSingleGramStep = 1e-3;
+// tail_ortho: the block is orthonormalised by a single-precision correction while the sum of squares of
+// R^-1 - 1 over all channels is at most this (entries of at most 1e-3; errors of 6e-11 at most)
+constexpr double kNearUnit = 1e-6;
 
 // a -= b for small matrices (b in single precision)
 void subtract_single(Device& dev, i64 n, c64* a, const c32* b) {
@@ -40,6 +43,14 @@ void add_single(Device& dev, i64 n, c64* y, c64* hy, const c32* t, const c32* ht
     y[i].im += static_cast<double>(t[i].im);
     hy[i].re += static_cast<double>(ht[i].re);
     hy[i].im += static_cast<double>(ht[i].im);
+  });
+}
+
+// y += t (t in single precision)
+void add_single1(Device& dev, i64 n, c64* y, const c32* t) {
+  parallel_for(dev, n, [=] __device__(i64 i) {
+    y[i].re += static_cast<double>(t[i].re);
+    y[i].im += static_cast<double>(t[i].im);
   });
 }
 
@@ -241,6 +252,28 @@ void LobpcgMixed::assign(int xblock) {
   hx_valid_ = false;
 }
 
+bool LobpcgMixed::orthonormalize_near(bool real) {
+  // R^H R = X^H X; X' = X R^-1 = X + X (R^-1 - 1), the second term formed in single precision: with R^-1 - 1
+  // of 1e-6 (a block orthonormalised in single precision) an error of 1e-13
+  ScopedTimer timer(dev_, "orthonormalise near the unit (double Gram, single correction)");
+  const int nb = nb_, npw = npw_, nks = nks_;
+  const i64 sx = static_cast<i64>(nb) * npw, sg = static_cast<i64>(nb) * nb, n = nks * sx;
+  const c64 one{1, 0}, zero{0, 0};
+  const c32 one_s{1, 0}, zero_s{0, 0};
+  ArenaScope scope(dev_.arena());
+  c64* gram = dev_.arena().alloc<c64>(nks * sg);
+  c64* inverse = dev_.arena().alloc<c64>(nks * sg);
+  c32* correction = dev_.arena().alloc<c32>(nks * sg);
+  wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, x_, npw, sx, x_, npw, sx, zero, gram, nb, sg, nks);
+  if (cholesky_inverse(dev_, gram, nb, nks, real, inverse) != 0) return false;
+  const double dev2 = minus_unit(dev_, nb, nks, inverse, correction);
+  if (!(dev2 <= kNearUnit)) return false;
+  convert_complex(dev_, x_, xs_, n);
+  wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, xs_, npw, sx, correction, nb, sg, zero_s, w_, npw, sx, nks);
+  add_single1(dev_, n, x_, w_);
+  return true;
+}
+
 void LobpcgMixed::randomize(unsigned seed) {
   random_start(dev_, ham_.basis(), nks_, nb_, seed, x_);
   need_ortho_ = true;
@@ -386,7 +419,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
   std::vector<i32> selected;
 
   if (need_ortho_) {
-    orthonormalize(dev_, x_, nks, nb, npw, real);
+    if (!(tail_ortho_ && orthonormalize_near(real))) orthonormalize(dev_, x_, nks, nb, npw, real);
     need_ortho_ = false;
     hx_valid_ = false;
   }

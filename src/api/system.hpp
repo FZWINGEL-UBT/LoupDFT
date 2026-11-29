@@ -85,6 +85,7 @@ struct SystemParams {
   int tail_metric = 1;
   int tail_gram = 1;
   int tail_rot = 0;  // LobpcgMixed::set_tail_rot
+  int tail_ortho = 1;  // LobpcgMixed::set_tail_ortho
   // real wavefunctions: transforms that skip the x slabs outside the wavefunction sphere (1) or full ones (0)
   int fft_prune = 1;
   // x transforms in registers with the local product: 0 never, 1 single precision, 2 both (RTX 4000 Ada,

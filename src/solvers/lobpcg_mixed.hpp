@@ -69,9 +69,15 @@ class LobpcgMixed : public EigensolverT<double> {
   // two double-precision products (falls back to those when the blocks are wide). 0 off, 1 in the update,
   // 2 also in the Rayleigh-Ritz rotation after H X is made consistent with the potential.
   void set_tail_rot(int mode) { tail_rot_ = mode; }
+  // A block that is orthonormal to about single precision (the single-precision phase's, handed over) is
+  // orthonormalised by its double-precision Gram matrix and a single-precision correction X + X_s (R^-1 - 1)
+  // instead of two Cholesky QR passes with triangular solves in double precision; blocks further from
+  // orthonormal take those passes.
+  void set_tail_ortho(bool on) { tail_ortho_ = on; }
 
  private:
   void assign(int xblock);
+  bool orthonormalize_near(bool real);
   void direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* inverse, c32* correction, bool exact,
                      int nconv);
 
@@ -89,6 +95,7 @@ class LobpcgMixed : public EigensolverT<double> {
   bool tail_metric_ = true;
   int tail_gram_ = 1;
   int tail_rot_ = 0;
+  bool tail_ortho_ = true;
   double* v_prev_ = nullptr;   // the local field H X was last made consistent with [nspin][nfft]
   double* vtau_prev_ = nullptr;  // and the v_tau, when there was one (prev_tau_)
   bool prev_tau_ = false;

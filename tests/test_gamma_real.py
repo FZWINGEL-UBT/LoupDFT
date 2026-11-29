@@ -174,13 +174,17 @@ def test_the_tail_gram_matrix_from_single_precision_terms_reaches_the_same_state
                  "si8_ideal": (si8, dict(xc="pbe")), "si8_r2scan": (si8, dict(xc="r2scan")),
                  "si8_kpoints": (si8d, dict(xc="pbe", kmesh=(2, 2, 2)))}[case]
     out = {}
-    for name, kw in (("ref", dict(tail_gram=1)), ("gram", dict(tail_gram=2)), ("both", dict(tail_gram=2, tail_rot=2))):
+    # (tail_ortho: the block handed over by the single-precision phase orthonormalised by a single-precision
+    # correction)
+    variants = {"ref": dict(tail_gram=1, tail_ortho=0), "ortho": dict(tail_gram=1, tail_ortho=1),
+                "gram": dict(tail_gram=2, tail_ortho=0), "all": dict(tail_gram=2, tail_rot=2, tail_ortho=1)}
+    for name, kw in variants.items():
         with System(ecut=12.0, **kw, **build, **st) as s:
             r = s.scf(**TIGHT)
             assert r["converged"]
             out[name] = (r, s.forces_and_stress())
     r0, f0 = out["ref"]
-    for name in ("gram", "both"):
+    for name in ("ortho", "gram", "all"):
         r, f = out[name]
         assert abs(r["energy"] - r0["energy"]) < 2e-9, name
         assert np.abs(f["forces"] - f0["forces"]).max() < 2e-7, name
