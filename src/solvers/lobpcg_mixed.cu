@@ -15,6 +15,11 @@ namespace {
 // H X is recomputed in double precision once the residual is below this fraction of its value at the last
 // recomputation (see the header).
 constexpr double kRefresh = 1e-2;
+// tail_rot: coefficients of the new block above this modulus are applied in double precision, in diagonal
+// blocks of at most kRotationMaxBlock bands; the rest (at most this large) in single precision, an error of
+// 6e-8 kRotationTol per coefficient, below that of the step T itself, which is held in single precision.
+constexpr double kRotationTol = 1e-3;
+constexpr int kRotationMaxBlock = 32;
 
 // a -= b for small matrices (b in single precision)
 void subtract_single(Device& dev, i64 n, c64* a, const c32* b) {
@@ -32,6 +37,112 @@ void add_single(Device& dev, i64 n, c64* y, c64* hy, const c32* t, const c32* ht
     hy[i].re += static_cast<double>(ht[i].re);
     hy[i].im += static_cast<double>(ht[i].im);
   });
+}
+
+// y += t + u and hy += ht + hu (t, u, ht, hu in single precision)
+void add_single2(Device& dev, i64 n, c64* y, c64* hy, const c32* t, const c32* ht, const c32* u, const c32* hu) {
+  parallel_for(dev, n, [=] __device__(i64 i) {
+    y[i].re += static_cast<double>(t[i].re) + static_cast<double>(u[i].re);
+    y[i].im += static_cast<double>(t[i].im) + static_cast<double>(u[i].im);
+    hy[i].re += static_cast<double>(ht[i].re) + static_cast<double>(hu[i].re);
+    hy[i].im += static_cast<double>(ht[i].im) + static_cast<double>(hu[i].im);
+  });
+}
+
+// The coefficients c [nks][nb x nb] (column-major) of the new block split into c = B + E: B block-diagonal
+// on contiguous ranges of bands that hold every entry above tol in modulus (the diagonal, and whole
+// rotations inside a degenerate level, whose basis the Rayleigh-Ritz step picks anew each time), E the
+// rest, written to e in single precision. range[ks][j] = the first and last band of j's block. Returns the
+// widest block, or 0 when an entry above tol is left outside the blocks (the split then is not used).
+int split_coefficients(Device& dev, int nks, int nb, const c64* c, double tol, int* range, c32* e) {
+  const i64 sg = static_cast<i64>(nb) * nb;
+  const double tol2 = tol * tol;
+  // the rows of column j's large entries: [lo, hi] including j
+  parallel_for(dev, static_cast<i64>(nks) * nb, [=] __device__(i64 idx) {
+    const i64 ks = idx / nb;
+    const int j = static_cast<int>(idx % nb);
+    const c64* col = c + ks * sg + static_cast<i64>(j) * nb;
+    int lo = j, hi = j;
+    for (int i = 0; i < nb; ++i) {
+      const double a = col[i].re * col[i].re + col[i].im * col[i].im;
+      if (i != j && a > tol2) {
+        lo = i < lo ? i : lo;
+        hi = i > hi ? i : hi;
+      }
+    }
+    range[2 * idx] = lo;
+    range[2 * idx + 1] = hi;
+  });
+  // blocks: merge the overlapping ranges in band order (one thread per channel), check that every column's
+  // range lies in its block, write the blocks' ranges
+  int* width = dev.arena().alloc_zero<int>(1);
+  parallel_for(dev, nks, [=] __device__(i64 ks) {
+    int* r = range + 2 * ks * nb;
+    int widest = 0;
+    bool ok = true;
+    int a = 0;
+    while (a < nb) {
+      int b = r[2 * a + 1];
+      int j = a + 1;
+      for (; j < nb && j <= b; ++j) b = r[2 * j + 1] > b ? r[2 * j + 1] : b;
+      for (int k = a; k < j; ++k) ok = ok && r[2 * k] >= a;
+      for (int k = a; k < j; ++k) {
+        r[2 * k] = a;
+        r[2 * k + 1] = j - 1;
+      }
+      widest = j - a > widest ? j - a : widest;
+      a = j;
+    }
+    atomicMax(width, ok ? widest : 1 << 30);
+  });
+  int w = 0;
+  dev.download(&w, width, sizeof(int));
+  if (w >= (1 << 30)) return 0;
+  parallel_for(dev, static_cast<i64>(nks) * sg, [=] __device__(i64 idx) {
+    const i64 ks = idx / sg;
+    const int j = static_cast<int>((idx % sg) / nb), i = static_cast<int>((idx % sg) % nb);
+    const int* r = range + 2 * (ks * nb + j);
+    const c64 v = c[idx];
+    e[idx] = i >= r[0] && i <= r[1] ? c32{0.0f, 0.0f} : c32{static_cast<float>(v.re), static_cast<float>(v.im)};
+  });
+  return w;
+}
+
+// out[ks][j] = sum over i in j's block of a[ks][i] c[ks][j][i] (columns of npw complex numbers; real: 2 npw
+// reals and the real parts of c), in double precision
+void block_combine(Device& dev, bool real, int nks, int nb, int npw, const c64* a, const c64* c, const int* range,
+                   c64* out) {
+  const i64 sx = static_cast<i64>(nb) * npw, sg = static_cast<i64>(nb) * nb;
+  if (real) {
+    const i64 len = 2 * static_cast<i64>(npw);
+    const double* ar = reinterpret_cast<const double*>(a);
+    double* o = reinterpret_cast<double*>(out);
+    parallel_for(dev, nks * nb * len, [=] __device__(i64 idx) {
+      const i64 ks = idx / (nb * len), rem = idx % (nb * len), g = rem % len;
+      const int j = static_cast<int>(rem / len);
+      const int* r = range + 2 * (ks * nb + j);
+      const c64* cj = c + ks * sg + static_cast<i64>(j) * nb;
+      const double* ak = ar + ks * 2 * sx + g;
+      double s = 0.0;
+      for (int i = r[0]; i <= r[1]; ++i) s += ak[i * len] * cj[i].re;
+      o[ks * 2 * sx + j * len + g] = s;
+    });
+  } else {
+    parallel_for(dev, nks * sx, [=] __device__(i64 idx) {
+      const i64 ks = idx / sx, rem = idx % sx, g = rem % npw;
+      const int j = static_cast<int>(rem / npw);
+      const int* r = range + 2 * (ks * nb + j);
+      const c64* cj = c + ks * sg + static_cast<i64>(j) * nb;
+      const c64* ak = a + ks * sx + g;
+      double sr = 0.0, si = 0.0;
+      for (int i = r[0]; i <= r[1]; ++i) {
+        const c64 x = ak[static_cast<i64>(i) * npw], y = cj[i];
+        sr += x.re * y.re - x.im * y.im;
+        si += x.re * y.im + x.im * y.re;
+      }
+      out[ks * sx + static_cast<i64>(j) * npw + g] = c64{sr, si};
+    });
+  }
 }
 
 // correction = inverse - 1 in single precision for nks matrices of order nb; returns its sum of squares
@@ -110,12 +221,31 @@ void LobpcgMixed::direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* 
   const c32 one_s{1, 0}, zero_s{0, 0};
   wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one_s, xs_, npw, sx, tp_, npw, sx, zero_s, cross, nb, sg, nks);
   subtract_single(dev_, small, cx, cross);
-  {
-    ScopedTimer t(dev_, "tail: direct, X c and H X c (double GEMM)");
-    wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cx, nb, sg, zero, t1_, npw, sx, nks);
-    wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, cx, nb, sg, zero, t2_, npw, sx, nks);
+  bool split = false;
+  if (tail_rot_) {
+    // c = B + E: X B and H X B in double precision by blocks, X_s E and H X_s E in single (tail_rot)
+    ScopedTimer t(dev_, "tail: direct, X c and H X c by blocks and a single-precision rest");
+    ArenaScope scope(dev_.arena());
+    int* range = dev_.arena().alloc<int>(2 * nks * static_cast<i64>(nb));
+    c32* e = dev_.arena().alloc<c32>(small);
+    const int width = split_coefficients(dev_, nks, nb, cx, kRotationTol, range, e);
+    if (width > 0 && width <= kRotationMaxBlock) {
+      split = true;
+      block_combine(dev_, real, nks, nb, npw, x_, cx, range, t1_);
+      block_combine(dev_, real, nks, nb, npw, hx_, cx, range, t2_);
+      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, xs_, npw, sx, e, nb, sg, zero_s, w_, npw, sx, nks);
+      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, hxs_, npw, sx, e, nb, sg, zero_s, hw_, npw, sx, nks);
+      add_single2(dev_, n, t1_, t2_, tp_, thp_, w_, hw_);
+    }
   }
-  add_single(dev_, n, t1_, t2_, tp_, thp_);
+  if (!split) {
+    {
+      ScopedTimer t(dev_, "tail: direct, X c and H X c (double GEMM)");
+      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cx, nb, sg, zero, t1_, npw, sx, nks);
+      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, cx, nb, sg, zero, t2_, npw, sx, nks);
+    }
+    add_single(dev_, n, t1_, t2_, tp_, thp_);
+  }
   {
     ScopedTimer t(dev_, "tail: direct, Gram (double GEMM)");
     wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, t1_, npw, sx, t1_, npw, sx, zero, gram, nb, sg, nks);

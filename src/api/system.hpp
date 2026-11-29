@@ -83,6 +83,7 @@ struct SystemParams {
   // new block normalised from its own Gram matrix (1) or from X^H T and T^H T (0) (set_tail_gram)
   int tail_metric = 1;
   int tail_gram = 1;
+  int tail_rot = 0;  // LobpcgMixed::set_tail_rot
   // real wavefunctions: transforms that skip the x slabs outside the wavefunction sphere (1) or full ones (0)
   int fft_prune = 1;
   // x transforms in registers with the local product: 0 never, 1 single precision, 2 both (RTX 4000 Ada,

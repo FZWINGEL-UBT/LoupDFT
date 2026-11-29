@@ -980,7 +980,16 @@ that exist:
   without a statement of the equivalent supercell grid, and the engine itself does not look for repeats.
 - The density with the fused inverse transform, and in single precision while the wavefunctions are.
 - Starting guesses (fifth review), body-centred sampling of the wavefunction grid (fifth review), tau
-  mixing (fourth review), wavefunction extrapolation for warm starts, a direct Gram product in the tail.
+  mixing (fourth review; the Si216 review's joint density and tau mixing saved 4% of the H applications
+  and no step), wavefunction extrapolation for warm starts.
+- (29 Nov 2026) A band count that ends on a complete degenerate level (section 9, Si8); hard locking of
+  converged bands in the tails (a draft was reverted); the A100's TF32 or 3xTF32 products for the
+  single-precision phase; the Si216 review's y-z planes of a 108 grid in shared memory (its mode 3, 1 s of
+  53 s on an A4000).
+- (29 Nov 2026) A screening model for insulators with vacuum (slabs, molecules on surfaces): the automatic
+  Kerker filter is off wherever there is vacuum; a local dielectric term next to the LDOS one
+  (chi0 V = div(L(r) (eps - 1) / (4 pi) grad V), L from the density, solved by the same GMRES) would extend
+  it there.
 - For ten times more on disordered cells the ninth review's budget is the measure: 0.17 s (Si64) and
   0.07 s (LiF64) would be left for the whole electronic solution, and a restart at identical positions
   already takes 0.44 and 0.83 s. Its proposals: a localised representation of the occupied space for

@@ -140,6 +140,27 @@ def test_the_tail_solver_reaches_the_same_state_with_a_single_matrix_eigensolver
     assert abs(r["iterations"] - r0["iterations"]) <= 3
 
 
+@pytest.mark.parametrize("case", ["sio", "si8_ideal", "si8_r2scan"])
+def test_the_tail_update_by_blocks_and_a_single_precision_rest_reaches_the_same_state(case):
+    # tail_rot: X c with c split into diagonal blocks (double) and a small rest (single); the ideal Si8 cell
+    # has degenerate levels, whose rotations go into the blocks
+    a = 10.2
+    base = np.array([[0, 0, 0], [0, 0.5, 0.5], [0.5, 0, 0.5], [0.5, 0.5, 0]])
+    si8 = dict(cell=a * np.eye(3), species=[util.upf("Si")], atom_species=[0] * 8, frac=np.concatenate([base, base + 0.25]))
+    st, build = {"sio": (util.triclinic_sio(), dict(xc="pbe", nbands=12)),
+                 "si8_ideal": (si8, dict(xc="pbe")), "si8_r2scan": (si8, dict(xc="r2scan"))}[case]
+    out = {}
+    for rot in (0, 1):
+        with System(ecut=12.0, tail_rot=rot, **build, **st) as s:
+            r = s.scf(**TIGHT)
+            assert r["converged"]
+            out[rot] = (r, s.forces_and_stress())
+    (r, f), (r0, f0) = out[1], out[0]
+    assert abs(r["energy"] - r0["energy"]) < 2e-9
+    assert np.abs(f["forces"] - f0["forces"]).max() < 2e-7 and np.abs(f["stress"] - f0["stress"]).max() < 2e-8
+    assert abs(r["iterations"] - r0["iterations"]) <= 2
+
+
 def gamma_cases():
     box = 12.0
     o2 = dict(cell=box * np.eye(3), species=[util.upf("O")], atom_species=[0, 0],

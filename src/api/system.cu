@@ -23,7 +23,7 @@ bool build_time_key(const std::string& key) {
                                       "gemm_mantissa_bits", "gemm_emulation_work", "xc", "eigensolver", "precision",
                                       "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid",
                                       "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache", "search_metric",
-                                      "conj_reuse", "tail_metric", "tail_gram", "fft_coop"};
+                                      "conj_reuse", "tail_metric", "tail_gram", "fft_coop", "tail_rot"};
   for (const char* n : names)
     if (key == n) return true;
   return key.rfind("hubbard_u:", 0) == 0 || key.rfind("hubbard_shell:", 0) == 0;
@@ -120,6 +120,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "search_metric") params.search_metric = v;
   else if (key == "conj_reuse") params.conj_reuse = v;
   else if (key == "tail_metric") params.tail_metric = v;
+  else if (key == "tail_rot") params.tail_rot = v;
   else if (key == "tail_gram") {
     LDFT_REQUIRE(v == 0 || v == 1, "tail_gram is 0 or 1");
     params.tail_gram = static_cast<int>(v);
@@ -463,6 +464,7 @@ void System::commit() {
       tail->set_tail_eig(params.tail_eig);
       tail->set_tail_metric(params.tail_metric != 0);
       tail->set_tail_gram(params.tail_gram);
+      tail->set_tail_rot(params.tail_rot != 0);
       LobpcgMixed* s64 = tail.get();
       Lobpcg<float>* s32 = solver32.get();
       promote = [s64, s32] { s64->adopt(s32->psi()); };

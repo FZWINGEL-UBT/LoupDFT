@@ -62,6 +62,10 @@ class LobpcgMixed : public EigensolverT<double> {
   // The new block's normalisation: 0 from its Gram matrix assembled from X^H T and T^H T (two tall
   // double-precision products), 1 from the Gram matrix of the new vectors themselves (one; direct_update).
   void set_tail_gram(int mode) { tail_gram_ = mode; }
+  // With the direct Gram matrix: X c and H X c as a block-diagonal part of c in double precision (the
+  // diagonal and the rotations inside degenerate levels) and the small rest in single precision, instead of
+  // two double-precision products (falls back to those when the blocks are wide).
+  void set_tail_rot(bool on) { tail_rot_ = on; }
 
  private:
   void assign(int xblock);
@@ -80,6 +84,7 @@ class LobpcgMixed : public EigensolverT<double> {
   int tail_eig_ = 2;
   bool tail_metric_ = true;
   int tail_gram_ = 1;
+  bool tail_rot_ = false;
   double* v_prev_ = nullptr;   // the local field H X was last made consistent with [nspin][nfft]
   double* vtau_prev_ = nullptr;  // and the v_tau, when there was one (prev_tau_)
   bool prev_tau_ = false;
