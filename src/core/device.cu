@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <utility>
@@ -16,11 +17,13 @@ namespace ldft {
 
 Device::Device(std::size_t arena_bytes) : arena_(arena_bytes) {
   LDFT_CUDA(cudaStreamCreate(&stream_));
+  arena_.set_stream(stream_);
   LDFT_LIB("cuBLAS", cublasCreate(&blas_));
   LDFT_LIB("cuBLAS", cublasSetStream(blas_, stream_));
   LDFT_LIB("cuSOLVER", cusolverDnCreate(&solver_));
   LDFT_LIB("cuSOLVER", cusolverDnSetStream(solver_, stream_));
   reduce_buf_ = arena_.alloc<double>(static_cast<i64>(kReduceBlocks) * kReduceMaxK);
+  LDFT_CUDA(cudaMallocHost(reinterpret_cast<void**>(&bounce_), kBounceBytes));
   int dev = 0;
   cudaDeviceProp prop;
   LDFT_CUDA(cudaGetDevice(&dev));
@@ -34,6 +37,7 @@ void Device::make_current() const { LDFT_CUDA(cudaSetDevice(id_)); }
 
 Device::~Device() {
   if (stream_) cudaStreamSynchronize(stream_);
+  if (bounce_) cudaFreeHost(bounce_);
   if (solver_) cusolverDnDestroy(solver_);
   if (blas_) cublasDestroy(blas_);
   if (stream_) cudaStreamDestroy(stream_);
@@ -126,11 +130,25 @@ void Device::sync() const { LDFT_CUDA(cudaStreamSynchronize(stream_)); }
 
 void Device::upload(void* dst, const void* src, std::size_t bytes) const {
   if (!bytes) return;
+  if (bytes <= kBounceBytes) {
+    const std::lock_guard<std::mutex> lock(bounce_lock_);
+    std::memcpy(bounce_, src, bytes);
+    LDFT_CUDA(cudaMemcpyAsync(dst, bounce_, bytes, cudaMemcpyHostToDevice, stream_));
+    sync();
+    return;
+  }
   LDFT_CUDA(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream_));
   sync();
 }
 void Device::download(void* dst, const void* src, std::size_t bytes) const {
   if (!bytes) return;
+  if (bytes <= kBounceBytes) {
+    const std::lock_guard<std::mutex> lock(bounce_lock_);
+    LDFT_CUDA(cudaMemcpyAsync(bounce_, src, bytes, cudaMemcpyDeviceToHost, stream_));
+    sync();
+    std::memcpy(dst, bounce_, bytes);
+    return;
+  }
   LDFT_CUDA(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, stream_));
   sync();
 }

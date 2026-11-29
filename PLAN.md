@@ -265,7 +265,8 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   PAW mean -10% over 10 seeds, norm-conserving cells unchanged). The host's share of the one-centre
   points in half-range tasks (a double-precision call 74 -> 61 ms on Si64). The dielectric term of the
   mixing preconditioner, chosen for insulators with vacuum, its permittivity from the band gap (section
-  9: H-Si(111) slabs of 8 to 16 bilayers 13 to 15 steps instead of 26 to 43 or no convergence).
+  9: H-Si(111) slabs of 8 to 16 bilayers 13 to 15 steps instead of 26 to 43 or no convergence). Several
+  cells at once from host threads (`loupdft.concurrent`; small cells 8.4 -> 14.0 per second).
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -1164,6 +1165,31 @@ median seconds:
 
 A Kerker filter (q0 0.65) took the Si slabs 18 to 29 steps and the LiF slabs 21 to 35. Water, H2, Si8, Si64,
 LiF64, GaN and Ar take the same steps as before, bit for bit (the rule does not choose the model there).
+
+### Several cells at once (29 Nov 2026, night)
+
+The blueprint's multi-structure execution, for training sets of interatomic potentials: `loupdft.concurrent`
+runs many cells from host threads (`label(structures, workers=4, **params)` returns energy, forces and
+stress per cell; `map_concurrent(fn, items, workers)` for anything else). Every System already owned its
+stream, cuBLAS and cuSOLVER handles and arena, the shared caches (radial tables, the GEMM crossover) are
+guarded, and ctypes releases the GIL for each library call. Two changes made the systems independent on
+the device: the arena's zeroing went from the legacy default stream, which waits for every other blocking
+stream of the process, to the system's own stream; and transfers up to 1 MiB pass through a page-locked
+buffer of the device instead of the driver's shared staging of pageable memory. The results agree with one
+after another to 1e-13 Ha (forces 1e-15), not bit for bit (gated: six Si2 cells with two functionals and
+an Ar cell, and an error in one cell reaching the caller).
+
+Leto, RTX 4000 Ada, SCF with forces and stress per cell, cells per second:
+
+| Set | one after another | 2 threads | 3 | 4 | 6 |
+| --- | --- | --- | --- | --- | --- |
+| 24 small cells (Si2 4x4x4, GaN 2x2x2, water at Gamma) | 8.35 | 11.8 | 13.1 | 14.0 | 13.0 |
+| 12 to 24 medium cells (Si8 3x3x3, LiF8 2x2x2) | 1.76 | 2.24 | 2.35 | 2.38 | 2.36 |
+
+(The 2, 3 and 6 thread figures before the page-locked buffer, which added 6% at 4 threads on the small set
+and left single systems within 1%.) The device reads 80 to 97% busy with one cell at a time: the gain is
+in filling its multiprocessors, not in hiding idle time, and stops at three threads. Per small cell 11 ms
+go to building the System (96 ms SCF): pooled arenas and plans would take part of that.
 
 ## 10. Next stage (written 28 Nov 2026, evening)
 

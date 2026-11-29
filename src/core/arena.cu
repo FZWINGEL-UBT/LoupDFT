@@ -37,7 +37,7 @@ void Arena::release(Mark m) {
 }
 
 void Arena::zero(void* p, std::size_t bytes) {
-  if (bytes) LDFT_CUDA(cudaMemset(p, 0, bytes));
+  if (bytes) LDFT_CUDA(cudaMemsetAsync(p, 0, bytes, stream_));
 }
 
 }  // namespace ldft

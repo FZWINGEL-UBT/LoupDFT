@@ -28,6 +28,9 @@ This is research code under construction. Read "What is not built" before relyin
   calculator).
 - Eigensolvers: three-block LOBPCG (default), two-block Davidson, Chebyshev-filtered subspace iteration,
   all batched over k-points and spins.
+- Several cells at once on one GPU from host threads (`loupdft.concurrent.label`: energy, forces and stress
+  of many structures, e.g. training data for interatomic potentials; small cells 1.7 times the throughput
+  of one after another).
 - Anderson mixing with LDOS preconditioning for metals in long cells (slabs), a dielectric model for
   insulators next to vacuum (its permittivity estimated from the band gap: H-terminated Si(111) slabs of 8
   to 16 bilayers in 13 to 15 SCF steps instead of 26 to 43 or none), or a Kerker filter in bulk insulators.

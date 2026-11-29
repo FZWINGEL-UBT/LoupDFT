@@ -3,6 +3,7 @@
 #include <cstddef>
 
 #include <chrono>
+#include <mutex>
 
 #include "core/arena.hpp"
 #include "core/profiler.hpp"
@@ -62,7 +63,11 @@ class Device {
   // Wait for everything queued on the stream.
   void sync() const;
 
-  // Host <-> device copies on the stream (synchronous).
+  // Host <-> device copies on the stream (synchronous). Up to kBounceBytes they pass through a page-locked
+  // buffer of the device: a copy from pageable memory goes through the driver's staging buffer, which
+  // systems running side by side in one process share, and takes longer for the small transfers of the
+  // SCF's reductions.
+  static constexpr std::size_t kBounceBytes = std::size_t(1) << 20;
   void upload(void* dst, const void* src, std::size_t bytes) const;
   void download(void* dst, const void* src, std::size_t bytes) const;
   void copy(void* dst, const void* src, std::size_t bytes) const;
@@ -74,6 +79,8 @@ class Device {
   cublasContext* blas_ = nullptr;
   cusolverDnContext* solver_ = nullptr;
   double* reduce_buf_ = nullptr;
+  char* bounce_ = nullptr;          // page-locked, kBounceBytes
+  mutable std::mutex bounce_lock_;  // host threads of one system (the PAW host share) may copy at once
   int cc_ = 0;
   int fp64_ratio_ = 0;
   int id_ = 0;
