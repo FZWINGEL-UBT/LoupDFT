@@ -125,6 +125,27 @@ def test_ultrasoft_forces_match_quantum_espresso_and_the_energy():
         assert abs(de / vol + (sig * e).sum()) < 2e-6, (de / vol, -(sig * e).sum())
 
 
+def test_ultrasoft_mixed_precision_tail_matches_double_precision():
+    # the mixed tail with the overlap operator against the double-precision solver throughout (a metal: the
+    # residuals are weighted by the occupations)
+    st = gold_pair()
+    k, w = util.monkhorst_pack(1, 2, 2)
+    out = {}
+    for precision in ("double", "mixed"):
+        with System(ecut=12.5, ecut_rho=100.0, kpts=k, weights=w, xc="lda_pz", nbands=18,
+                    smearing="marzari-vanderbilt", precision=precision, profile=1, **st) as s:
+            r = s.scf(smearing_width=0.02, **TIGHT)
+            assert r["converged"]
+            out[precision] = (r, s.forces_and_stress(), s.profile())
+    (d, fd, pd), (m, fm, pm) = out["double"], out["mixed"]
+    assert d["fp32_iterations"] == 0 and m["fp32_iterations"] >= 3
+    assert "tail: direct Gram and update" in pm and "tail: direct" not in pd
+    assert abs(d["energy"] - m["energy"]) < 1e-9, d["energy"] - m["energy"]
+    assert np.abs(fd["forces"]).max() > 1e-3
+    assert np.abs(fd["forces"] - fm["forces"]).max() < 1e-7
+    assert np.abs(fd["stress"] - fm["stress"]).max() < 1e-9
+
+
 @pytest.mark.parametrize("name", ["fcc", "pair"])
 def test_ultrasoft_with_symmetry_reduced_k_points_equals_the_full_mesh(name):
     # becsum comes from the irreducible wavefunctions; the density, the forces and the stress made from it

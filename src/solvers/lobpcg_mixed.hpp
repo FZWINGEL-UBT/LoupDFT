@@ -25,6 +25,14 @@
 // double-precision application is then needed only when the 1/100 rule above asks for it, counted across
 // solves.
 //
+// With an overlap operator S (ultrasoft and PAW data sets) X is S-orthonormal: S X is held in double
+// precision beside H X and updated with it, S W, S P and the step's S T are single precision, the
+// projections take S X, the residual is H X - S X theta and the new block's Gram matrix is Y^H S Y (from the
+// tall product, never assembled from single-precision terms). The search vectors are made S-orthonormal as
+// tall blocks. Such data sets have D_ij that change with the potential, so H X is recomputed in double
+// precision at the start of every solve, and S X with it (the updates carry the drift of single-precision
+// S T, so X is S-orthonormalised again first).
+//
 // The solver shares the WaveBlocks of the single-precision solver whose vectors it adopts.
 #pragma once
 #include <vector>
@@ -91,6 +99,10 @@ class LobpcgMixed : public EigensolverT<double> {
   int nb_, nks_, npw_;
   c64 *x_, *hx_, *t1_, *t2_;
   c32 *w_, *hw_, *p_, *hp_, *tp_, *thp_, *xs_, *hxs_, *rs_;
+  // with an overlap operator (the solver's own arrays, not shared blocks): S X and a work block for it in
+  // double precision; S W, S P, S T and S X in single precision
+  c64 *sx_ = nullptr, *t3_ = nullptr;
+  c32 *sw_ = nullptr, *sp_ = nullptr, *tsp_ = nullptr, *sxs_ = nullptr;
   double* d_eps_;
   std::vector<double> eps_;
   bool need_ortho_ = true;

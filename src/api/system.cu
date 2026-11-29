@@ -217,7 +217,8 @@ std::size_t System::estimate_arena_bytes() const {
     bytes += (batch + 3.0) * ns * 16.0 + 8.0 * nspin * ns * 8.0 + nk * npw * 36.0 + ng * 36.0;
   }
   if (ultrasoft) {
-    // S X, S W, S P and two targets in both precisions; the Q_ij(G) tables of the species
+    // S X, S W, S P and two targets in single precision, and in double (the mixed tail's S X and its target
+    // in double, S W, S P, S T and S X in single: 4 of these 5); the Q_ij(G) tables of the species
     bytes += 7.5 * psi;
     for (const Species& sp : species)
       if (sp.ultrasoft) bytes += 0.5 * sp.nproj() * (sp.nproj() + 1.0) * ng * 16.0;
@@ -456,17 +457,9 @@ void System::commit() {
   if (params.eigensolver == "lobpcg") {
     blocks = std::make_unique<WaveBlocks>(
         *dev, static_cast<i64>(params.nspin) * basis->nk() * nbands * ham_scf->basis().npw_pad());
-    if (mixed && ultrasoft) {
-      // single precision first, then the double-precision solver (the mixed one has no overlap operator yet)
-      auto tail = std::make_unique<Lobpcg<double>>(*dev, *ham_scf, nbands, *blocks);
-      solver32 = std::make_unique<Lobpcg<float>>(*dev, *ham_scf, nbands, *blocks);
-      Lobpcg<double>* s64 = tail.get();
-      Lobpcg<float>* s32 = solver32.get();
-      promote = [s64, s32] { s64->adopt(s32->psi()); };
-      demote = [s64, s32] { s32->adopt(s64->psi()); };
-      davidson = std::move(tail);
-    } else if (mixed) {
-      // single precision first; then double-precision vectors with single-precision search directions
+    if (mixed) {
+      // single precision first; then double-precision vectors with single-precision search directions (with
+      // an overlap operator as well)
       auto tail = std::make_unique<LobpcgMixed>(*dev, *ham_scf, nbands, *blocks);
       solver32 = std::make_unique<Lobpcg<float>>(*dev, *ham_scf, nbands, *blocks);
       tail->set_tail_eig(params.tail_eig);

@@ -175,6 +175,25 @@ def test_spin_polarised_paw_iron_matches_quantum_espresso():
     assert np.abs(f["stress"] - ref["stress"]).max() < 2e-7, (f["stress"], ref["stress"])
 
 
+def test_paw_mixed_precision_tail_matches_double_precision():
+    # the mixed tail with the overlap operator (S X in double precision, S W, S P, S T in single) against the
+    # double-precision solver throughout
+    out = {}
+    for precision in ("double", "mixed"):
+        with System(kmesh=(2, 2, 2), symmetry=False, precision=precision, profile=1, **BUILD, **si2()) as s:
+            r = s.scf(**TIGHT)
+            assert r["converged"]
+            out[precision] = (r, s.forces_and_stress(), s.profile())
+    (d, fd, pd), (m, fm, pm) = out["double"], out["mixed"]
+    assert d["fp32_iterations"] == 0 and m["fp32_iterations"] >= 3
+    assert "tail: direct Gram and update" in pm and "tail: direct" not in pd
+    assert abs(d["energy"] - m["energy"]) < 1e-9, d["energy"] - m["energy"]
+    assert abs(d["e_paw"] - m["e_paw"]) < 1e-8
+    assert np.abs(fd["forces"]).max() > 1e-3
+    assert np.abs(fd["forces"] - fm["forces"]).max() < 1e-7
+    assert np.abs(fd["stress"] - fm["stress"]).max() < 1e-9
+
+
 def test_paw_with_symmetry_reduced_k_points_equals_the_full_mesh():
     # becsum comes from the irreducible wavefunctions; its symmetrisation completes the one-centre terms
     st = si2(displaced=False)
@@ -214,7 +233,8 @@ def test_paw_restart_after_a_move_equals_a_new_system():
     assert abs(r["e_paw"] - rc["e_paw"]) < 1e-7
     assert np.abs(f["forces"] - fc["forces"]).max() < 2e-6
     assert np.abs(f["stress"] - fc["stress"]).max() < 5e-8
-    # after this random move (0.07 Bohr) the warm start takes more steps than the cold one (29 against 26;
-    # norm-conserving Si 16 against 14) but fewer of them in full: 6976 Hamiltonian applications against 8128
+    # after this random move (0.07 Bohr) the warm start may take more steps than the cold one (norm-conserving
+    # Si 16 against 14; here 29 against 26 with the kinetic preconditioner and the double-precision tail, 21
+    # against 22 since) but fewer Hamiltonian applications (5696 against 6848; before, 6976 against 8128)
     assert r["iterations"] <= rc["iterations"] + 4, (r["iterations"], rc["iterations"])
     assert r["h_applications"] < rc["h_applications"], (r["h_applications"], rc["h_applications"])
