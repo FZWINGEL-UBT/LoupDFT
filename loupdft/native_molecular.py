@@ -9,7 +9,7 @@ from ._lib import lib, LoupDFTError
 class MolecularDFT(Calculator):
     """Native CUDA Gaussian calculator. Positions and results follow ASE units."""
     implemented_properties = ["energy", "forces"]
-    default_parameters = dict(charge=0, radial_order=75, integral_tol=1e-14)
+    default_parameters = dict(charge=0, radial_order=75, integral_tol=1e-14, exchange="direct")
 
     def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
         super().calculate(atoms, properties, system_changes)
@@ -29,7 +29,10 @@ class MolecularDFT(Calculator):
         energy = ct.c_double()
         iterations = ct.c_int()
         error = ct.create_string_buffer(2048)
-        func = lib().ldft_molecular_label
+        mode = self.parameters.exchange
+        if mode not in ("direct", "df"):
+            raise ValueError("exchange must be 'direct' or 'df'")
+        func = lib().ldft_molecular_df_label if mode == "df" else lib().ldft_molecular_label
         func.argtypes = [ct.c_int, ct.c_void_p, ct.c_void_p, ct.c_int, ct.c_int,
                          ct.c_double, ct.POINTER(ct.c_double), ct.c_void_p, ct.POINTER(ct.c_int),
                          ct.c_char_p, ct.c_size_t]

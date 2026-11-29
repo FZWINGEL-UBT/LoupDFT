@@ -1,4 +1,5 @@
 #include "direct_gaussian.hpp"
+#include "molecular_fit_integrals.hpp"
 #include <cmath>
 
 namespace ldft::molecular {
@@ -112,7 +113,7 @@ __device__ void integrals(const Gaussian* g, const Primitive* ps, Quartet ids, d
 __device__ double overlap_axis(int la,int lb,double pa,double pb,double p) {
   // Gaussian product moments for a shifted monomial. Kinetic integrals raise lb by two.
   if (lb<0) return 0;
-  double poly[9]{1};
+  double poly[10]{1};
   for (int k=0;k<la+lb;++k) {
     double shift=k<la?pa:pb;
     for (int i=k+1;i>0;--i) poly[i]=poly[i]*shift+poly[i-1];
@@ -213,6 +214,147 @@ __global__ void contract(const Gaussian* g,const Primitive* ps,const Quartet* ta
       }
   }
 }
+}
+namespace {
+__global__ void fit_kernel(const Gaussian* g,const Primitive* ps,int unit,const FitFunction* funcs,
+                           const FitTerm* terms,int naux,bool metric,long long first,int count,
+                           double omega,double* out,const int* pairs) {
+  long long idx=static_cast<long long>(blockIdx.x)*blockDim.x+threadIdx.x;
+  int rows=metric?1:naux;
+  if(idx>=static_cast<long long>(count)*rows) return;
+  long long pair=pairs?pairs[idx/rows]:first+idx/rows;
+  int a=int((sqrt(8.*pair+1)-1)*.5);
+  int b=int(pair-static_cast<long long>(a)*(a+1)/2);
+  const FitFunction f=funcs[metric?a:idx%rows];
+  double sum=0;
+  for(int k=f.first;k<f.first+f.count;++k){
+    FitTerm p=terms[k];
+    if(metric){
+      const FitFunction h=funcs[b];
+      for(int l=h.first;l<h.first+h.count;++l){
+        FitTerm q=terms[l]; double full=0,lr=0;
+        integrals(g,ps,{p.gaussian,unit,q.gaussian,unit},omega,full,lr);
+        sum+=p.coefficient*q.coefficient*(omega>0?lr:full);
+      }
+    } else {
+      double full=0,lr=0;
+      integrals(g,ps,{a,b,p.gaussian,unit},omega,full,lr);
+      sum+=p.coefficient*(omega>0?lr:full);
+    }
+  }
+  out[idx]=sum;
+}
+}
+cudaError_t fit_integrals(cudaStream_t stream,const Gaussian* g,const Primitive* ps,int unit,
+                          const FitFunction* funcs,const FitTerm* terms,int naux,bool metric,
+                          long long first,int count,double omega,double* out,const int* pairs){
+  if(count<1 || naux<1 || omega<0 || first<0) return cudaErrorInvalidValue;
+  long long total=static_cast<long long>(count)*(metric?1:naux);
+  fit_kernel<<<(total+63)/64,64,0,stream>>>(g,ps,unit,funcs,terms,naux,metric,first,count,omega,out,pairs);
+  return cudaGetLastError();
+}
+namespace {
+__global__ void fit_grad_kernel(const Gaussian* g,const Primitive* ps,int unit,const FitFunction* funcs,
+  const FitTerm* terms,const int* ao_atom,const int* aux_atom,int aux,const int* pairs,int count,int n,
+  bool metric,double omega,const double* weights,double* grad,int first=0){
+  int i=blockIdx.x*blockDim.x+threadIdx.x;
+  if(i>=count) return;
+  i+=first;
+  int a=0,b=0;
+  if(!metric){int pair=pairs[i]; a=int((sqrt(8.*pair+1)-1)*.5); b=pair-static_cast<long long>(a)*(a+1)/2;}
+  double weight=metric?weights[i]*(i==aux?1:2):weights[a+static_cast<long long>(b)*n]*(a==b?1:2);
+  if(weight==0) return;
+  auto f=funcs[aux];
+  auto h=metric?funcs[i]:FitFunction{0,1};
+  for(int slot=0;slot<(metric?1:2);++slot){
+    int owner=metric?aux_atom[aux]:ao_atom[slot?b:a], opposite=metric?aux_atom[i]:aux_atom[aux];
+    if(owner==opposite) continue;
+    for(int axis=0;axis<3;++axis){
+      double sum=0;
+      for(int t=f.first;t<f.first+f.count;++t)for(int u=h.first;u<h.first+h.count;++u){
+        auto p=terms[t];
+        Quartet q=metric?Quartet{p.gaussian,unit,terms[u].gaussian,unit}:Quartet{a,b,p.gaussian,unit};
+        double full=0,lr=0;
+        integrals(g,ps,q,omega,full,lr,slot,axis,1);
+        integrals(g,ps,q,omega,full,lr,slot,axis,-1);
+        sum+=p.coefficient*(metric?terms[u].coefficient:1.)*(omega>0?lr:full);
+      }
+      atomicAdd(grad+3*owner+axis,weight*sum);
+      atomicAdd(grad+3*opposite+axis,-weight*sum);
+    }
+  }
+}
+}
+cudaError_t fit_derivative(cudaStream_t stream,const Gaussian* g,const Primitive* ps,int unit,
+                           const FitFunction* funcs,const FitTerm* terms,const int* ao_atom,const int* aux_atom,
+                           int aux,const int* pairs,int count,int n,bool metric,double omega,
+                           const double* weights,double* grad){
+  if(count<=0) return cudaErrorInvalidValue;
+  fit_grad_kernel<<<(count+63)/64,64,0,stream>>>(g,ps,unit,funcs,terms,ao_atom,aux_atom,
+    aux,pairs,count,n,metric,omega,weights,grad);
+  return cudaGetLastError();
+}
+cudaError_t fit_metric_derivative(cudaStream_t stream,const Gaussian* g,const Primitive* ps,int unit,
+  const FitFunction* funcs,const FitTerm* terms,const int* owner,int aux,int first,int count,
+  double omega,const double* weights,double* grad){
+  if(count<=0) return cudaErrorInvalidValue;
+  fit_grad_kernel<<<(count+63)/64,64,0,stream>>>(g,ps,unit,funcs,terms,nullptr,owner,
+    aux,nullptr,count,0,true,omega,weights,grad,first);
+  return cudaGetLastError();
+}
+namespace {
+// A center derivative raises or lowers one Cartesian power. The nuclear attraction
+// center derivative follows from translating the two orbitals and the nucleus together.
+__global__ void core_gradient(const Gaussian* gs,int n,const Primitive* ps,const Nucleus* atoms,
+                              int nat,const int* owner,const double* den,const double* weighted,double* grad){
+  int pair=blockIdx.x*blockDim.x+threadIdx.x;
+  if(pair>=static_cast<long long>(n)*(n+1)/2) return;
+  int a=int((sqrt(8.*pair+1)-1)*.5),b=pair-static_cast<long long>(a)*(a+1)/2;
+  int axis=blockIdx.y,slot=blockIdx.z;
+  int oa=owner[slot?b:a];double mult=a==b?1.:2.;
+  double d=mult*den[a+static_cast<long long>(b)*n],w=mult*weighted[a+static_cast<long long>(b)*n];
+  double local=0;
+  for(int ia=gs[a].first;ia<gs[a].first+gs[a].count;++ia)
+  for(int ib=gs[b].first;ib<gs[b].first+gs[b].count;++ib){
+    auto A=ps[ia],B=ps[ib];double p=A.exponent+B.exponent;
+    for(int sh=-1;sh<=1;sh+=2){
+      auto ga=gs[a],gb=gs[b];int degree=slot?gb.power[axis]:ga.power[axis];
+      if(sh<0 && degree==0)continue;
+      if(slot)gb.power[axis]+=sh;else ga.power[axis]+=sh;
+      double z[3],lap[3],center[3],decay=0;
+      Axis axes[3]{};
+      for(int k=0;k<3;++k){
+        double ab=gb.center[k]-ga.center[k],pa=B.exponent/p*ab,pb=pa-ab;
+        int la=ga.power[k],lb=gb.power[k];
+        center[k]=ga.center[k]+pa;decay+=A.exponent*B.exponent/p*ab*ab;
+        auto h=hermite(la,lb,pa,pb,p); axes[k].degree=h.degree;
+        for(int u=0;u<=h.degree;++u)axes[k].e[u]=h.e[u];
+        z[k]=h.e[0];
+        lap[k]=lb*(lb-1)*overlap_axis(la,lb-2,pa,pb,p)
+              -2*B.exponent*(2*lb+1)*z[k]+4*B.exponent*B.exponent*overlap_axis(la,lb+2,pa,pb,p);
+      }
+      double fac=A.coefficient*B.coefficient*exp(-decay)*(sh<0?-degree:2*(slot?B.exponent:A.exponent));
+      double vol=fac*pow(3.14159265358979323846/p,1.5);
+      double term=vol*(-.5*d*(lap[0]*z[1]*z[2]+z[0]*lap[1]*z[2]+z[0]*z[1]*lap[2])-w*z[0]*z[1]*z[2]);
+      local+=term;
+      for(int c=0;c<nat;++c)if(c!=oa){
+        double rr=0;
+        for(int k=0;k<3;++k){axes[k].delta=center[k]-atoms[c].center[k];rr+=axes[k].delta*axes[k].delta;}
+        double v=-d*fac*(6.2831853071795864769/p)*atoms[c].charge*integrate(polynomial(axes,p),p*rr,1);
+        local+=v;atomicAdd(grad+3*c+axis,-v);
+      }
+    }
+  }
+  atomicAdd(grad+3*oa+axis,local);
+}
+}
+cudaError_t one_electron_gradient(cudaStream_t stream,const Gaussian* g,int n,const Primitive* p,
+                                  const Nucleus* atoms,int nat,const int* owner,const double* density,
+                                  const double* weighted,double* grad){
+  long long pairs=static_cast<long long>(n)*(n+1)/2;
+  if(n<1 || pairs>INT32_MAX) return cudaErrorInvalidValue;
+  core_gradient<<<dim3((pairs+63)/64,3,2),64,0,stream>>>(g,n,p,atoms,nat,owner,density,weighted,grad);
+  return cudaGetLastError();
 }
 cudaError_t schwarz_bounds(cudaStream_t stream,const Gaussian* basis,const Primitive* primitives,int nao,double* bounds) {
   if(nao<=0) return cudaErrorInvalidValue;

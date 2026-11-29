@@ -31,4 +31,7 @@ cudaError_t direct_jk_gradient(cudaStream_t stream,const Gaussian* basis,const P
                                const Quartet* quartets,int count,const int* ao_to_atom,
                                const double* density,int nao,double omega,double short_exchange,
                                double long_exchange,double* atomic_gradient);
+cudaError_t one_electron_gradient(cudaStream_t stream,const Gaussian* g,int n,const Primitive* p,
+                                  const Nucleus* atoms,int nat,const int* owner,const double* density,
+                                  const double* weighted,double* grad);
 }

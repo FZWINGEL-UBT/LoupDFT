@@ -1,4 +1,5 @@
 #include "molecular_scf.hpp"
+#include "molecular_fit.hpp"
 #include "operators/molecular_grid.hpp"
 #include "core/parallel_for.cuh"
 #include <cublas_v2.h>
@@ -22,8 +23,9 @@ void jk_build(Device& dev,const MoleculeView& m,const double* d,const QuartetLis
   });
 }
 }
-MolecularScfResult molecular_scf(Device& dev,const MoleculeView& m,double* d,double* weighted,
-                                 const QuartetList& quartets,int max_iter,double dtol,double etol){
+static MolecularScfResult solve(Device& dev,const MoleculeView& m,double* d,double* weighted,
+                                 const QuartetList* quartets,MolecularFit* fit,double* occupied,
+                                 int max_iter,double dtol,double etol){
   const int n=m.ncart,h=m.nsph,occ=m.nocc;
   LDFT_REQUIRE(n>=h && h>=occ && occ>0 && m.npoints>0 && max_iter>1 && dtol>0 && etol>0,"invalid molecular SCF dimensions or thresholds");
   ArenaScope scope(dev.arena()); auto& ar=dev.arena();
@@ -57,34 +59,48 @@ MolecularScfResult molecular_scf(Device& dev,const MoleculeView& m,double* d,dou
     gemm(dev,false,false,n,occ,h,1,m.cart_to_sph,n,fs,h,cs,n);
     gemm(dev,false,true,n,n,occ,2,cs,n,cs,n,next,n);
   };
+  auto* previous_f=fit?ar.alloc<double>(nn):nullptr;
   diagonalize(core,d);
   double prev=0;
   MolecularScfResult result{};
   for(int it=1;it<=max_iter;++it){
-    jk_build(dev,m,d,quartets,j,k);
+    if(fit)fit->build(d,cs,j,k);
+    else jk_build(dev,m,d,*quartets,j,k);
     dev.zero(v,nn*sizeof(double)); dev.zero(exc,sizeof(double));
     for(int offset=0;offset<m.npoints;offset+=tile){
       int count=std::min(tile,m.npoints-offset);
-      LDFT_CUDA(xc_tile(dev.blas(),m.basis,n,m.primitives,m.points_xyzw+4LL*offset,count,d,grid_work,exc,v));
+      LDFT_CUDA(xc_tile(dev.blas(),m.basis,n,m.primitives,m.points_xyzw+4LL*offset,count,d,grid_work,exc,v,fit?cs:nullptr,occ));
     }
     parallel_for(dev,nn,[=] __device__(i64 i){ f[i]=core[i]+j[i]-.5*k[i]+v[i]; });
     auto trace=reduce_sum<1>(dev,nn,[=] __device__(i64 i,double* acc){ acc[0]+=d[i]*(core[i]+.5*j[i]-.25*k[i]); });
     double xc; dev.download(&xc,exc,sizeof(double));
     double e=trace[0]+xc+m.nuclear_repulsion;
+    if(fit){
+      if(it>1)parallel_for(dev,nn,[=] __device__(i64 i){f[i]=.5*(f[i]+previous_f[i]);});
+      dev.copy(previous_f,f,nn*sizeof(double));
+    }
     diagonalize(f,trial);
     auto err=reduce_sum<1>(dev,nn,[=] __device__(i64 i,double* acc){ double x=trial[i]-d[i];acc[0]+=x*x; });
     double rms=std::sqrt(err[0]/nn);
     bool ok=it>1 && rms<dtol && std::abs(e-prev)<etol;
     result={ok,it,e,rms};
     if(ok || it==max_iter) {
+      if(occupied)dev.copy(occupied,cs,i64(n)*occ*sizeof(double));
       dev.copy(d,trial,nn*sizeof(double));
       parallel_for(dev,i64(n)*occ,[=] __device__(i64 i){trial[i]=cs[i]*eps[i/n];});
       gemm(dev,false,true,n,n,occ,2,trial,n,cs,n,weighted,n);
       break;
     }
-    parallel_for(dev,nn,[=] __device__(i64 i){d[i]=.5*(trial[i]+d[i]);});
+    if(fit)dev.copy(d,trial,nn*sizeof(double));
+    else parallel_for(dev,nn,[=] __device__(i64 i){d[i]=.5*(trial[i]+d[i]);});
     prev=e;
   }
   return result;
+}
+MolecularScfResult molecular_scf(Device& dev,const MoleculeView& m,double* d,double* w,const QuartetList& q,int it,double dt,double et){
+  return solve(dev,m,d,w,&q,nullptr,nullptr,it,dt,et);
+}
+MolecularScfResult molecular_df_scf(Device& dev,const MoleculeView& m,double* d,double* w,MolecularFit& fit,double* c){
+  return solve(dev,m,d,w,nullptr,&fit,c,120,1e-9,1e-10);
 }
 }

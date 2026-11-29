@@ -9,6 +9,9 @@ extern "C" {
  */
 int ldft_molecular_label(int nat,const int* z,const double* xyz,int charge,int radial_order,
                          double integral_tol,double* energy,double* forces,int* iterations,char* errmsg,size_t errlen);
+/* Native RI-JK, spherical def2-universal-jkfit; integral_tol screens AO pair self-norms. */
+int ldft_molecular_df_label(int nat,const int* z,const double* xyz,int charge,int radial_order,
+                            double integral_tol,double* energy,double* forces,int* iterations,char* errmsg,size_t errlen);
 #ifdef __cplusplus
 }
 #endif

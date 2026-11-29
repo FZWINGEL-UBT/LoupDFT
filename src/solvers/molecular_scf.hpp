@@ -20,4 +20,7 @@ struct MolecularScfResult { bool converged; int iterations; double energy, densi
 // Energy includes nuclear repulsion. Dispersion is a geometry-only correction applied separately.
 MolecularScfResult molecular_scf(Device& dev,const MoleculeView& m,double* density,double* weighted,
                                  const QuartetList& quartets,int max_iter=120,double density_tol=1e-9,double energy_tol=1e-10);
+class MolecularFit;
+MolecularScfResult molecular_df_scf(Device&,const MoleculeView&,double* density,double* weighted,
+                                    MolecularFit&,double* occupied);
 }

@@ -1,4 +1,5 @@
 #include "solvers/molecular_scf.hpp"
+#include "solvers/molecular_fit.hpp"
 #include "crystal/molecular_setup.hpp"
 #include "operators/molecular_grid.hpp"
 #include "operators/molecular_d3.hpp"
@@ -35,6 +36,29 @@ double local_lagrangian(Device& dev,const std::vector<Nucleus>& a,int charge,int
   double e;dev.download(&e,xc,sizeof(double));
   return sum[0]+e+m.nuclear_repulsion;
 }
+void fitted_local_gradient(Device& dev,const GaussianMolecule& h,const MoleculeView& m,
+                           const double* d,const double* w,const double* c,double* grad){
+  ArenaScope scope(dev.arena());int no=m.nocc,n=m.ncart,na=m.natoms;
+  auto* owners=send(dev,h.ao_to_atom);auto* grid_owner=send(dev,h.grid_owner);
+  LDFT_CUDA(one_electron_gradient(dev.stream(),m.basis,n,m.primitives,m.atoms,na,owners,d,w,grad));
+  auto* scratch=dev.arena().alloc<double>(128LL*(12*n+6));
+  auto* energy=dev.arena().alloc_zero<double>(1);
+  for(int off=0;off<m.npoints;off+=128){
+    LDFT_CUDA(xc_force_tile(dev.blas(),m.basis,n,m.primitives,m.atoms,na,owners,grid_owner+off,
+              m.points_xyzw+4LL*off,std::min(128,m.npoints-off),c,no,scratch,energy,grad));
+  }
+  std::vector<double> nuclear(3*na,0.);
+  for(int i=0;i<na;++i)for(int j=0;j<i;++j){
+    auto& a=h.nuclei[i];auto& b=h.nuclei[j];
+    double delta[3],rr=0;
+    for(int k=0;k<3;++k){delta[k]=a.center[k]-b.center[k];rr+=delta[k]*delta[k];}
+    for(int k=0;k<3;++k){
+      double x=-a.charge*b.charge*delta[k]/(rr*std::sqrt(rr));
+      nuclear[3*i+k]+=x;nuclear[3*j+k]-=x;
+    }
+  }
+  auto* ng=send(dev,nuclear);parallel_for(dev,3*na,[=] __device__(i64 i){grad[i]+=ng[i];});
+}
 void ee_gradient(Device& dev,const MoleculeView& m,const std::vector<int>& owners,const double* d,const QuartetList& quartets,double* grad){
   ArenaScope scope(dev.arena());auto* at=send(dev,owners);
   quartets.batches(dev,[&](const Quartet* q,int count){
@@ -44,29 +68,43 @@ void ee_gradient(Device& dev,const MoleculeView& m,const std::vector<int>& owner
 }
 }
 // Positions in Bohr; energy and forces are returned in atomic units. No Python dependencies.
-extern "C" int ldft_molecular_label(int nat,const int* z,const double* xyz,int charge,int radial_order,
-                                    double integral_tol,double* energy,double* forces,int* iterations,char* errmsg,size_t errlen){
+static int label(int nat,const int* z,const double* xyz,int charge,int radial_order,
+                                    double integral_tol,double* energy,double* forces,int* iterations,char* errmsg,size_t errlen,bool fitted){
   using namespace ldft;using namespace ldft::molecular;
   try {
     LDFT_REQUIRE(nat>0 && z && xyz && energy && iterations,"invalid molecular label arguments");
     std::vector<Nucleus> atoms(nat);
     for(int i=0;i<nat;++i){std::copy_n(xyz+3*i,3,atoms[i].center);atoms[i].charge=z[i];}
+    if(fitted && std::getenv("LOUPDFT_FIT_TIMING"))std::fprintf(stderr,"Preparing %d-atom basis and grid\n",nat);
     auto host=prepare_def2(atoms,charge,radial_order);
+    if(fitted && std::getenv("LOUPDFT_FIT_TIMING"))std::fprintf(stderr,"Grid %zu points; basis %zu Cartesian\n",host.points_xyzw.size()/4,host.orbitals.size());
     size_t n=host.orbitals.size(),h=host.nsph;
     // Dense matrices, eigensolver workspace, quadrature, plus the simultaneously live displaced grid.
     size_t bytes=(48ULL<<20)+8*(16*n*n+9*h*h+6*n*h+12*n*128+3*host.points_xyzw.size());
+    if(fitted)bytes+=8*(2*n*n+2*n*host.nocc+4*n+128*host.nocc*host.nocc)+(64ULL<<20);
     Device dev(bytes);auto m=upload(dev,host);auto& ar=dev.arena();
     auto *d=ar.alloc<double>(n*n),*w=ar.alloc<double>(n*n),*grad=ar.alloc<double>(3*nat);
-    QuartetList quartets(dev,m.basis,m.primitives,m.ncart,integral_tol);
-    auto result=molecular_scf(dev,m,d,w,quartets);
+    std::unique_ptr<QuartetList> quartets;
+    std::unique_ptr<MolecularFit> fit;
+    double* occupied=nullptr;
+    MolecularScfResult result;
+    if(fitted){
+      occupied=ar.alloc<double>(n*host.nocc);
+      fit=std::make_unique<MolecularFit>(dev,host,integral_tol);
+      result=molecular_df_scf(dev,m,d,w,*fit,occupied);
+    }else{
+      quartets=std::make_unique<QuartetList>(dev,m.basis,m.primitives,m.ncart,integral_tol);
+      result=molecular_scf(dev,m,d,w,*quartets);
+    }
     *iterations=result.iterations;
     LDFT_REQUIRE(result.converged,"molecular SCF did not converge, density rms "<<result.density_rms);
     double e=result.energy+molecular_d3(dev,m.atoms,nat,grad);
     if(forces){
-      ee_gradient(dev,m,host.ao_to_atom,d,quartets,grad);
+      if(fitted){fit->gradient(host,d,occupied,grad);fitted_local_gradient(dev,host,m,d,w,occupied,grad);}
+      else ee_gradient(dev,m,host.ao_to_atom,d,*quartets,grad);
       std::vector<double> g(3*nat);dev.download(g.data(),grad,g.size()*sizeof(double));
       constexpr double step=1e-4;
-      for(int i=0;i<nat;++i)for(int k=0;k<3;++k){
+      if(!fitted)for(int i=0;i<nat;++i)for(int k=0;k<3;++k){
         double x=atoms[i].center[k];
         atoms[i].center[k]=x+step;double ep=local_lagrangian(dev,atoms,charge,radial_order,d,w);
         atoms[i].center[k]=x-step;double em=local_lagrangian(dev,atoms,charge,radial_order,d,w);
@@ -76,4 +114,12 @@ extern "C" int ldft_molecular_label(int nat,const int* z,const double* xyz,int c
     }
     *energy=e;return 0;
   } catch(const std::exception& ex) { if(errmsg && errlen)std::snprintf(errmsg,errlen,"%s",ex.what());return 1; }
+}
+extern "C" int ldft_molecular_label(int nat,const int* z,const double* xyz,int charge,int radial_order,
+                                    double integral_tol,double* energy,double* forces,int* iterations,char* errmsg,size_t errlen){
+  return label(nat,z,xyz,charge,radial_order,integral_tol,energy,forces,iterations,errmsg,errlen,false);
+}
+extern "C" int ldft_molecular_df_label(int nat,const int* z,const double* xyz,int charge,int radial_order,
+                                    double integral_tol,double* energy,double* forces,int* iterations,char* errmsg,size_t errlen){
+  return label(nat,z,xyz,charge,radial_order,integral_tol,energy,forces,iterations,errmsg,errlen,true);
 }

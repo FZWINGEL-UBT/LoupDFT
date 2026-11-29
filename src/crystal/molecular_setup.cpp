@@ -41,6 +41,7 @@ void build_grid(GaussianMolecule& m,int nr) {
       if(part[owner]==0.)continue;
       double sum=0;for(double v:part)sum+=v;
       m.points_xyzw.insert(m.points_xyzw.end(),{pos[0],pos[1],pos[2],wr*dir[3]*part[owner]/sum});
+      m.grid_owner.push_back(owner);
     }
   }
 }
