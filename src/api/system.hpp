@@ -190,6 +190,7 @@ class System {
   i32* d_gamma_neg = nullptr;  // ... of -G
   void ensure_full();
   Hamiltonian& scf_ham() { return gamma_real ? *ham_g : *ham; }
+  NonlocalProjectors& scf_nonlocal() { return gamma_real ? *nonlocal_g : *nonlocal; }
   // The operations of the crystal at its present positions under which the calculation as discretised is
   // invariant, whether or not the system uses any: those of the FFT grid (and of the wavefunctions' own
   // grid), and of the k-point mesh; a single k-point at Gamma keeps them all, any other explicit list of

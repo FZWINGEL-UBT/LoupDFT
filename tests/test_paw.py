@@ -216,6 +216,37 @@ def test_paw_mixed_precision_tail_matches_double_precision():
     assert np.abs(fd["stress"] - fm["stress"]).max() < 1e-9
 
 
+@pytest.mark.parametrize("case", ["si8", "fe2_spin"])
+def test_real_wavefunctions_at_gamma_equal_complex_ones(case):
+    # the half sphere's real products for the projections, the overlap and becsum (29 Nov 2026: energy
+    # 6e-14 Ha, forces 8e-10 Ha/Bohr, stress 2e-10 Ha/Bohr^3)
+    rng = np.random.default_rng(5)
+    if case == "si8":
+        base = np.array([[0, 0, 0], [0, .5, .5], [.5, 0, .5], [.5, .5, 0]], float)
+        build = dict(cell=10.26 * np.eye(3), species=[util.upf("Si_paw")], atom_species=[0] * 8,
+                     frac=np.vstack([base, base + 0.25]) + rng.normal(0, 0.01, (8, 3)), ecut=15.0, ecut_rho=60.0,
+                     xc="pbe_qe")
+        run = {}
+    else:
+        build = dict(cell=5.3 * np.array([[1.0, 0.03, 0.0], [0.0, 1.0, 0.02], [0.01, 0.0, 1.04]]),
+                     species=[util.upf("Fe_paw")], atom_species=[0, 0], frac=np.array([[0.0, 0.0, 0.0], [0.53, 0.48, 0.51]]),
+                     ecut=15.0, ecut_rho=60.0, xc="pbe_qe", nbands=24, nspin=2, smearing="gaussian")
+        run = dict(smearing_width=0.05, mix_alpha=0.5, **{"start_mag:0": 0.5})
+    k, w = util.monkhorst_pack(1, 1, 1)
+    out = {}
+    for rg in (1, 0):
+        with System(kpts=k, weights=w, symmetry=False, real_gamma=rg, **build) as s:
+            assert s.get_i("real_gamma") == rg
+            r = s.scf(**TIGHT, **run)
+            assert r["converged"]
+            out[rg] = (r, s.forces_and_stress())
+    (r1, d1), (r0, d0) = out[1], out[0]
+    assert abs(r1["energy"] - r0["energy"]) < 1e-10
+    assert np.abs(d0["forces"]).max() > 1e-3
+    assert np.abs(d1["forces"] - d0["forces"]).max() < 1e-8
+    assert np.abs(d1["stress"] - d0["stress"]).max() < 1e-9
+
+
 def test_first_order_step_energies_end_at_the_exact_energy():
     # paw_step_energy = 0 (default): E_PAW of a step's output becsum to first order from the input's
     # evaluation, exact at the end; 1: exact at every step. The same steps and the same converged energy;

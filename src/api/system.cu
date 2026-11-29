@@ -302,11 +302,9 @@ void System::commit() {
                                     false, params.ecut_rho);
   {
     const bool at_gamma = kfrac.size() == 1 && kfrac[0][0] == 0.0 && kfrac[0][1] == 0.0 && kfrac[0][2] == 0.0;
-    const bool can =
-        at_gamma && params.eigensolver == "lobpcg" && params.tau_gradient_form == 0 && !ultrasoft;
+    const bool can = at_gamma && params.eigensolver == "lobpcg" && params.tau_gradient_form == 0;
     LDFT_REQUIRE(params.real_gamma != 1 || can,
-                 "real_gamma = 1 needs the single k-point Gamma, the lobpcg eigensolver, norm-conserving data "
-                 "sets and tau_gradient_form = 0");
+                 "real_gamma = 1 needs the single k-point Gamma, the lobpcg eigensolver and tau_gradient_form = 0");
     gamma_real = can && params.real_gamma != 0;
     if (gamma_real) basis_g = std::make_unique<PwBasis>(*basis, PwBasis::HalfOf{});
   }
@@ -378,7 +376,8 @@ void System::commit() {
     wfft_g->set_pruning(params.fft_prune != 0);
     wfft_g->set_fused(params.fft_fused);
     wfft_g->set_coop(params.fft_coop);
-    nonlocal_g = std::make_unique<NonlocalProjectors>(*dev, *basis_g, *tables, species, *atoms, mixed);
+    nonlocal_g = std::make_unique<NonlocalProjectors>(*dev, *basis_g, *tables, species, *atoms, mixed,
+                                                      ultrasoft ? params.nspin : 1);
     ham_g = std::make_unique<Hamiltonian>(*dev, *wfft_g, *nonlocal_g, params.nspin);
     density_g = std::make_unique<DensityBuilder>(*dev, *wfft_g, params.nspin);
   } else {
@@ -386,17 +385,19 @@ void System::commit() {
                                                     ultrasoft ? params.nspin : 1);
     ham = std::make_unique<Hamiltonian>(*dev, *wfft, *nonlocal, params.nspin);
     ham->set_tau_form(params.tau_gradient_form == 0);
-    if (ultrasoft) {
-      augmentation =
-          std::make_unique<Augmentation>(*dev, *grid, *tables, species, *atoms, *nonlocal, params.nspin);
-      nonlocal->set_qmat(augmentation->qmat());  // before the solvers are built: they carry S X then
-      paw = std::make_unique<PawOneCentre>(species, *atoms, augmentation->nmax(), params.nspin, xc_id);
-      if (paw->active()) {
-        paw->set_symmetry(symmetry, lat);
-        if (params.paw_device) paw->set_device(dev.get());
-      } else {
-        paw.reset();
-      }
+  }
+  if (ultrasoft) {
+    // the projectors of the wavefunctions' basis (the half sphere for real wavefunctions) carry the overlap
+    // and the screened D; the augmentation charges and the one-centre terms live on the density grid
+    NonlocalProjectors& nl = scf_nonlocal();
+    augmentation = std::make_unique<Augmentation>(*dev, *grid, *tables, species, *atoms, nl, params.nspin);
+    nl.set_qmat(augmentation->qmat());  // before the solvers are built: they carry S X then
+    paw = std::make_unique<PawOneCentre>(species, *atoms, augmentation->nmax(), params.nspin, xc_id);
+    if (paw->active()) {
+      paw->set_symmetry(symmetry, lat);
+      if (params.paw_device) paw->set_device(dev.get());
+    } else {
+      paw.reset();
     }
   }
   if (with_u) {
@@ -493,7 +494,8 @@ void System::commit() {
   scf_driver = std::make_unique<ScfDriver>(*dev, *grid, *ions, *potential, *ham_scf,
                                            gamma_real ? *density_g : *density, *davidson, *atoms, *tables,
                                            nelec, symmetrizer.get(), solver32.get(), promote, hubbard.get(),
-                                           augmentation.get(), nonlocal.get(), demote, paw.get());
+                                           augmentation.get(), ultrasoft ? &scf_nonlocal() : nullptr, demote,
+                                           paw.get());
 }
 
 void System::adopt(System& src) {
@@ -651,7 +653,10 @@ void System::adopt(System& src) {
 void System::ensure_full() {
   if (ham) return;
   LDFT_REQUIRE(gamma_real, "the system has no Hamiltonian");
-  nonlocal = std::make_unique<NonlocalProjectors>(*dev, *basis, *tables, species, *atoms, false);
+  // (with ultrasoft data sets the overlap operator, and the bare D: the screened one is the half sphere's)
+  nonlocal = std::make_unique<NonlocalProjectors>(*dev, *basis, *tables, species, *atoms, false,
+                                                  ultrasoft ? params.nspin : 1);
+  if (augmentation) nonlocal->set_qmat(augmentation->qmat());
   ham = std::make_unique<Hamiltonian>(*dev, *wfft, *nonlocal, params.nspin);
   density = std::make_unique<DensityBuilder>(*dev, *wfft, params.nspin);
   if (hubbard) {
@@ -713,17 +718,17 @@ void System::derivatives(bool want_forces, bool want_stress) {
       paw->symmetrize(d1);
       for (std::size_t i = 0; i < dmat.size(); ++i) dmat[i] += d1[i];
     }
-    nonlocal->set_dmat(dmat);
+    scf_nonlocal().set_dmat(dmat);
     augmentation->becsum(davidson->psi(), scf_driver->d_weights(), nbands, bec);
     double* d_eps = dev->arena().alloc<double>(last_scf.eigenvalues.size());
     dev->upload(d_eps, last_scf.eigenvalues.data(), last_scf.eigenvalues.size() * sizeof(double));
     UltrasoftState us{augmentation.get(), veff, &bec, d_eps};
     if (want_forces) {
-      if (!forces) forces = std::make_unique<Forces>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
+      if (!forces) forces = std::make_unique<Forces>(*dev, *grid, *ions, *potential, scf_ham(), *atoms, *tables);
       last_forces = forces->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), nullptr, &us);
     }
     if (want_stress) {
-      if (!stress) stress = std::make_unique<Stress>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
+      if (!stress) stress = std::make_unique<Stress>(*dev, *grid, *ions, *potential, scf_ham(), *atoms, *tables);
       last_stress =
           stress->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), nullptr, nullptr, &us);
     }

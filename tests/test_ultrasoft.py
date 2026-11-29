@@ -41,6 +41,27 @@ def test_the_augmentation_charge_completes_the_electron_count():
         assert abs(sig["stress_augmentation"][0, 0]) > 1e-4
 
 
+@pytest.mark.parametrize("precision", ["mixed", "double"])
+def test_real_wavefunctions_at_gamma_equal_complex_ones(precision):
+    # Au2 at Gamma (29 Nov 2026: energy 1e-14 Ha, forces 1.5e-9 Ha/Bohr, stress 6e-12 Ha/Bohr^3)
+    st = dict(cell=5.7525 * np.eye(3), species=[util.upf("Au_us")], atom_species=[0, 0],
+              frac=np.array([[0, 0, 0], [0.52, 0.47, 0.5]]))
+    k, w = util.monkhorst_pack(1, 1, 1)
+    out = {}
+    for rg in (1, 0):
+        with System(ecut=12.5, ecut_rho=100.0, kpts=k, weights=w, xc="lda_pz", nbands=18, symmetry=False,
+                    smearing="marzari-vanderbilt", real_gamma=rg, precision=precision, **st) as s:
+            assert s.get_i("real_gamma") == rg
+            r = s.scf(smearing_width=0.02, **TIGHT)
+            assert r["converged"]
+            out[rg] = (r, s.forces_and_stress())
+    (r1, d1), (r0, d0) = out[1], out[0]
+    assert abs(r1["energy"] - r0["energy"]) < 1e-10
+    assert np.abs(d0["forces"]).max() > 1e-3
+    assert np.abs(d1["forces"] - d0["forces"]).max() < 1e-8
+    assert np.abs(d1["stress"] - d0["stress"]).max() < 1e-9
+
+
 @pytest.mark.parametrize("name", ["fcc", "fcc_double"])
 def test_ultrasoft_gold_matches_quantum_espresso(name):
     st = gold()

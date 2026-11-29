@@ -45,6 +45,7 @@ class NonlocalProjectors {
 
   int nproj() const { return nproj_; }
   int nmax() const { return nmax_; }          // largest number of projectors on one atom
+  const PwBasis& basis() const { return basis_; }  // the wavefunctions' (the half sphere for real ones)
   // Ultrasoft data sets: S = 1 + B q B^H with the matrices q[natoms][nmax][nmax] (set_qmat; all zero or
   // never set: S = 1).
   bool has_overlap() const { return d_qmat_ != nullptr; }

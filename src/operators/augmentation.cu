@@ -163,7 +163,10 @@ void Augmentation::fill_q(c64* qg, const std::vector<i32>& t_pair, const std::ve
 template <class R>
 void Augmentation::becsum(const Cplx<R>* psi, const double* weight, int nband, std::vector<double>& bec) const {
   ScopedTimer timer(dev_, "augmentation: becsum");
-  const PwBasis& basis = grid_.basis();
+  // the projections in the wavefunctions' basis: with real wavefunctions at Gamma the half sphere, whose
+  // real products give <beta|psi> with zero imaginary parts
+  const PwBasis& basis = nl_.basis();
+  const bool real = basis.gamma_half();
   const int nk = basis.nk(), nproj = nl_.nproj(), nm = nmax_, natoms = natoms_;
   const int npw = basis.npw_pad();
   const i64 per_spin = static_cast<i64>(nk) * nband, nvec = nspin_ * per_spin;
@@ -175,8 +178,8 @@ void Augmentation::becsum(const Cplx<R>* psi, const double* weight, int nband, s
   const Cplx<R>* table = nl_.table<R>();
   LDFT_REQUIRE(table != nullptr, "projectors were not built in this precision");
   for (int s = 0; s < nspin_; ++s)
-    gemm_batched(dev_, 'C', 'N', nproj, nband, npw, Cplx<R>{1, 0}, table, npw, nl_.table_stride(), psi + s * nk * sx,
-                 npw, sx, Cplx<R>{0, 0}, p + s * nk * sp, nproj, sp, nk);
+    wave_gemm(dev_, real, 'C', 'N', nproj, nband, npw, Cplx<R>{1, 0}, table, npw, nl_.table_stride(), psi + s * nk * sx,
+              npw, sx, Cplx<R>{0, 0}, p + s * nk * sp, nproj, sp, nk);
   const i64 rows = static_cast<i64>(bec.size());
   double* d_bec = dev_.arena().alloc<double>(rows);
   const i32* a_off = nl_.d_atom_offset();
