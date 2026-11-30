@@ -226,7 +226,11 @@ def cases():
     b_lfp, r_lfp = metal(0.005)
     out.append(Case("lifepo4_u", 2, lifepo4, 25.0, (1, 2, 2), nspin=2,
                     build=dict(b_lfp, **{"hubbard_u:1": 0.16, "hubbard_shell:1": "3D"}),
-                    run=dict(r_lfp, mix_alpha=0.4, **{"start_mag:1": 0.25}), nsym_min=1))
+                    run=dict(r_lfp, mix_alpha=0.4, fixed_moment=16.0, **{"start_mag:1": 0.25}), nsym_min=1))
+    # (fixed_moment 16: four high-spin Fe2+. The free moment is 16.000 as well, but the sheared cell of the
+    # finite-difference check then wandered between states 0.1 mHa apart for 300 steps under every mixing
+    # variant tried; with the moment fixed it converges in 170. One of the difference quotients' cells still
+    # does not converge: the case fails its finite-difference check. PLAN.md, section 9)
     # (nsym_min 1: Pnma's eight operations do not reduce the 1x2x2 mesh, whose four points are each their own
     # star, and the engine drops the operations of a mesh they do not reduce; spglib and the finder agree on 8)
     # tier 3
@@ -366,13 +370,18 @@ def main():
     ap.add_argument("--case", nargs="*")
     ap.add_argument("--list", action="store_true")
     a = ap.parse_args()
-    todo = [c for c in cases() if (not a.tier or c.tier in a.tier) and (not a.case or c.name in a.case)]
+    every = cases()
+    todo = [c for c in every if (not a.tier or c.tier in a.tier) and (not a.case or c.name in a.case)]
+    # the random draws (strain, displacements, directions) of a case: its place within its tier, whatever
+    # else is selected (so --case reproduces the --tier run)
+    place = {c.name: [d.name for d in every if d.tier == c.tier].index(c.name) for c in every}
     if a.list:
         for c in todo:
             print(f"T{c.tier} {c.name:<16} {','.join(c.xcs):<11} {','.join(c.checks)}")
         return 0
     t0 = time.time()
-    for i, c in enumerate(todo):
+    for c in todo:
+        i = place[c.name]
         for xc in c.xcs:
             t = time.time()
             try:

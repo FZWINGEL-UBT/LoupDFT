@@ -167,6 +167,11 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
 - The core-density convention for meta-GGAs with core-corrected pseudopotentials (section 5): a model
   decision, to be qualified against all-electron energy differences.
 - Licence of the code (blueprint: Apache-2.0 or MIT). No LICENSE file until decided.
+- The ACWF reference data for the stress suite's tier 5: a download, not yet asked for. Libxc: not
+  approved as an install of its own (the XC kernels are gated against the Libxc 7 that PySCF brings).
+- CheFSI with a PAW data set whose S is indefinite on the basis (JTH Si; section 9, 30 Nov): refused for
+  now. Deflating the complex pairs would need a non-Hermitian eigensolve per k-point and SCF step; whether
+  that is worth building, given that LOBPCG handles these sets, is the owner's call.
 
 ## 7. Progress log
 
@@ -315,6 +320,13 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   - a fixed total moment (`fixed_moment`), which allows fixed occupations with two spins;
   - CheFSI's adaptive degree (`chefsi_degree = 0`);
   - the screening GMRES restarted, with a budget of 90.
+
+  Day of 30 Nov (section 9; commits `f920ba3` to `f407991`):
+  - the night's work committed after the full suite (588 passed); tiers 2 and 3 rerun on it;
+  - CheFSI under ultrasoft and PAW data sets (S^-1 by Woodbury), with real vectors at Gamma, and with its
+    filter in single precision; an indefinite S (JTH Si) is detected and refused;
+  - CheFSI timed against LOBPCG, up to 1000 bands (`tools/time_chefsi.py`);
+  - the suite's symmetry bound for LiFePO4 corrected.
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -1868,6 +1880,99 @@ exit status is 1 if any fails. `--tier`, `--case`, `--list`.
   is 13 to 15 times slower than LOBPCG at 64 atoms (24000 against 3200 to 4500 H applications): its
   case is N_b > 1000, where LOBPCG's Rayleigh-Ritz of 3 N_b dominates, not yet measured here.
 
+### CheFSI with an overlap, real vectors and a single-precision filter (30 Nov 2026, day)
+
+Commits `1cac1d1`, `1e9221c`, `f407991`; the full suite on each (594, 596 and 600 passed; murphy, leeloo).
+
+- **S^-1 by Woodbury** (`Hamiltonian::apply_s_inv`). S = 1 + B q B^H; per atom q = U L U^T on the host
+  (Jacobi), dropping eigenvalues below 1e-12 of the atom's largest, so S^-1 = 1 - B K B^H with
+  K = U (L^-1 + U^T B^H B U)^-1 U^T per k-point. The small matrix is Hermitian and may be indefinite: it
+  is inverted through `heev_batched`. K is kept and rebuilt when the projectors change
+  (`NonlocalProjectors::version`). |S^-1 S x - x| / |x|: 6e-13 (ultrasoft Au2), 5e-11 (PAW Si2).
+- **CheFSI of S^-1 H** (`Chefsi`): plain orthonormalisation, then in the S metric; residual
+  |H x - eps S x|; Lanczos bounds in the S inner product; one more block (S x). Against LOBPCG in double
+  precision: ultrasoft Au2 (one and two spins) within 1e-9 Ha, spin-polarised PAW Fe2 within 5e-13 Ha in
+  the same 25 steps; eigenvalues 1e-8, forces 1e-7 (tests/test_chefsi_overlap.py).
+- **An indefinite S.** JTH 1.1 silicon has q eigenvalues from -9.24 to +0.008, and S on the plane-wave
+  basis has one negative eigenvalue per atom: -0.0034 at 15 Ha, -0.0043 at 20 Ha, -0.0044 at 25 Ha (Si2,
+  Gamma, displaced or not): it is the data set, not the cutoff (at 10 Ha S is still positive, 0.010).
+  H x = eps S x then has complex eigenvalue pairs (with the local part of H alone: 31.7 +- 15.6i Ha, of
+  zero S norm), which a Chebyshev polynomial of S^-1 H amplifies: the first try ended in a failed
+  eigensolve. LOBPCG never leaves the span of the bands and does not meet them (the QE gates pass). The
+  number of negative eigenvalues of S is pos(M) - pos(L) for M = L^-1 + U^T B^H B U (inertia of the
+  bordered matrix), free from the Woodbury setup: `Hamiltonian::s_negative_directions`. CheFSI refuses
+  such a system with a message naming lobpcg. JTH Fe (18 projectors, q indefinite as well) has a
+  positive S. Not built: deflating the 2 n_neg-dimensional invariant subspace of the complex pairs (a
+  non-Hermitian eigenproblem per k-point and SCF step).
+- **Real wavefunctions at Gamma**: the block products through `wave_gemm`, a real symmetric
+  Rayleigh-Ritz problem, the Lanczos start from `random_start`. Equal to complex vectors and to LOBPCG
+  within 1e-9 Ha (triclinic SiO, ultrasoft Au2).
+- **The filter in single precision** (`Chefsi::filter_single`; `precision = "mixed"`, the default, with
+  `eigensolver = "chefsi"`). For a Ritz pair (x, eps) with residual r = A x - eps x, p(A) x = p(eps) x + d.
+  The scalars p_k(eps) follow the recurrence on the host; d_k follows it with the source
+  a_k p_{k-1}(eps) r and is of the size of r. Computing d in single precision leaves an error relative to
+  the residual, so the filter stays single down to convergence (the same idea as the mixed LOBPCG tail);
+  the Rayleigh-Ritz step is double. Against the double-precision filter: energy within 1e-9 Ha,
+  eigenvalues 1e-8, forces 1e-7, step counts within 2 (Si with k-points, ultrasoft Au2 complex and real,
+  PAW Fe2).
+- **Timings** (`tools/time_chefsi.py`, RTX 4000 Ada, default tolerances, medians over 2 or 3 seeds after
+  a warm-up, variants alternating; every energy within 2e-10 Ha of the others):
+
+  | system (leto / leeloo) | LOBPCG mixed | LOBPCG double | CheFSI double | CheFSI mixed |
+  | --- | --- | --- | --- | --- |
+  | PAW Fe16, 2 spins, 8 k, 160 bands, 5536 pw | 58 s, 33.5 steps, 140 H/band | 304 s, 33 | 369 s, 32, 612 H/band | 126 s, 32.5 |
+  | ultrasoft Au32, 8 k, 224 bands, 7712 pw | 17.1 s, 10, 38 | 84 s, 9 | 112 s, 11, 117 | 50 s, 10.5 |
+  | Si216, 1000 bands, 1 k, 8 Ha, 30976 pw | 39 s, 9, 21 | 203 s, 10 | 76 s, 11, 84 | 48 s, 11 |
+  | Si216, 1000 bands, 1 k, 10 Ha, 43264 pw | does not fit (22.3 GiB) | does not fit | 246 s, 11, 94 | 225 s, 11 |
+  | Si512, 1100 bands, 8 Ha | 44.8 GiB | 44.8 GiB | 36.0 GiB | not run |
+
+  - **N_b = 1000 is CheFSI's case against double-precision LOBPCG** (2.7 times faster on Si216 with four
+    times the H applications: LOBPCG's Rayleigh-Ritz of 3 N_b dominates), and it runs where LOBPCG's ten
+    blocks do not fit the 20 GiB card. Against the mixed-precision LOBPCG it is still 1.2 times slower
+    at 8 Ha.
+  - The single-precision filter takes 2.9 times off PAW Fe16, 2.2 off Au32 and 1.6 off Si216 at 8 Ha,
+    but only 9% at 10 Ha: what is left is the double-precision Rayleigh-Ritz step (orthonormalisation,
+    Gram matrix and three rotations of 1000 x 1000 x N_pw), on a card whose double precision is a
+    fraction of its single. Next for this track: that step with single-precision tall products (the
+    mixed LOBPCG tail's direct Gram and update), and a timing on an A100, where double precision is half
+    of single and the balance differs.
+  - Below 1000 bands LOBPCG in mixed precision stays the default: 2 to 3 times faster than CheFSI.
+
+### The stress suite on the committed tree (30 Nov 2026, day; `f920ba3`)
+
+- **Tier 3** (leto, 62 s): Al(100) 22 steps, Pt(111)+CO 39 steps (60 s): as before, both above the gate
+  of 20.
+- **Tier 2** (murphy, 1032 s): 46 of 48. Both failures are `lifepo4_u`:
+  - "at least 8 operations": a wrong bound in the suite. Pnma does not reduce the 1x2x2 mesh (each of
+    its four points is its own star), and the engine drops the operations of a mesh they do not reduce.
+    The finder and spglib agree on 8 operations. The bound is now 1 (`1e9221c`).
+  - the finite-difference check: the sheared, displaced cell (the suite's draw) did not converge in 300
+    steps. Probes on that cell (murphy, suite tolerances, 300 steps at most):
+
+    | variant | result |
+    | --- | --- |
+    | the suite's settings | not converged (564 s) |
+    | alpha_mag 0.5; alpha 0.2; alpha 0.1; history 12; smearing 0.01 | not converged |
+    | double precision throughout | not converged (1798 s) |
+    | smearing 0.02 | not converged, another state (m = 15.94, 9 mHa higher) |
+    | eig_iter 6 | 253 steps |
+    | fixed_moment 16 | 170 steps (313 s) |
+    | fixed_moment 16 and eig_iter 6 | 190 steps |
+
+    The runs that fail end within 0.1 mHa of the converged energy (-820.99830640 Ha) and with m = 16.000:
+    the density switches between nearly degenerate arrangements of the minority d electrons. Another
+    draw of the displacements converged in 121 steps with the suite's settings, and 191 at alpha_mag 0.3;
+    with alpha 0.2 and alpha_mag 0.3 it sat 5 mHa higher after 200 steps. The suite now fixes the moment
+    at 16 for this case. The draw of a case no longer depends on which cases are selected (its place
+    within its tier), so `--case` reproduces the `--tier` run.
+  - **Rerun with the moment fixed** (`3e71c7f`, murphy): the sheared cell converges and its forces are
+    made, but one of the displaced or strained cells of the difference quotients again does not
+    converge in 300 steps (1830 s): 5 of the case's 6 checks, so tier 2 stands at 47 of 48. Not solved.
+    Tiers 1 and 4 on the same tree: 78 of 78 (251 s; tier 4's draws differ from the earlier run's, which
+    counted cases across tiers 3 and 4).
+  - What this case wants is the blueprint's fallback, direct minimisation, which does not yet take a
+    U or a smearing (section 11).
+
 ## 10. Next stage (written 28 Nov 2026, evening)
 
 ### Ultrasoft, then PAW
@@ -2323,7 +2428,7 @@ Sections 4, 9 and 10 hold the evidence.
 | Blueprint item | State |
 | --- | --- |
 | Block Davidson | built (an option); LOBPCG is the default (section 5) |
-| CheFSI with Lanczos bounds and adaptive degree for N_b > 1000; S^-1 by Woodbury under PAW | partly: CheFSI with Lanczos upper bounds (10 steps a channel, `Chefsi::upper_bounds`) and, since 30 Nov, an adaptive degree (`chefsi_degree = 0`, section 9); norm-conserving and complex vectors only, no Woodbury inverse |
+| CheFSI with Lanczos bounds and adaptive degree for N_b > 1000; S^-1 by Woodbury under PAW | built (section 9, 30 Nov): Lanczos upper bounds, an adaptive degree, S^-1 by Woodbury for ultrasoft and PAW data sets, real vectors at Gamma, the filter in single precision. At 1000 bands it is 2.7 times faster than double-precision LOBPCG and fits where LOBPCG does not; the mixed LOBPCG is still 1.2 times faster there. Limit: a data set whose S is indefinite on the basis (JTH Si) is refused, with a message; its Rayleigh-Ritz step is double precision throughout |
 | Grassmann (direct minimisation) fallback | built (`direct_min`, section 9): preconditioned CG on the occupied subspace with a secant line search on the gradient, as a fallback or after a few SCF steps; norm-conserving, fixed occupations (two spins with `fixed_moment`), no U. It is no faster than the SCF on the cells tried (Si 52 iterations against 15 steps) |
 | MRCQR and the four-tier orthogonalisation ladder | built in three tiers (section 5): Cholesky QR twice, MRCQR with a trigonometric sketch in FP64 and its QR on the host, a shifted Cholesky QR; no Householder tier. Gated in tests/test_g0_ladder.py |
 | ML-initialised density (ELECTRAFI, AugNet) | not built: needs trained models (blueprint: optional, Phase 4) |
@@ -2366,7 +2471,7 @@ The blueprint's four PAW regimes have not been run:
 | Dudarev DFT+U energy, potential, forces and stress, with S under PAW | built, against QE 7.6 (atomic and ortho-atomic projectors) |
 | Six-layer graph, one class per file | built |
 | Gates G0 to G6 | passed, except G0 for the pruned FFT (section 4) |
-| Stress-test suite (five tiers) | partly: tiers 1 to 4 are `tools/stress_suite.py` (section 9): Si, diamond, GaAs, MgO, BaTiO3; bcc Fe, fcc Ni, AFM NiO with r2SCAN and with PBE+U, LiFePO4 with U; the Al(100) slab and Pt(111)+CO; diamond, Fe and ReO3 at +-15% volume and 15% shear. Every force, stress and symmetry check passes. Pt+CO takes more than the gate's 20 SCF steps. Not built: the Al/SiO2 interface, and tier 5 (the ACWF set needs its reference data, a download not yet asked for) |
+| Stress-test suite (five tiers) | partly: tiers 1 to 4 are `tools/stress_suite.py` (section 9): Si, diamond, GaAs, MgO, BaTiO3; bcc Fe, fcc Ni, AFM NiO with r2SCAN and with PBE+U, LiFePO4 with U; the Al(100) slab and Pt(111)+CO; diamond, Fe and ReO3 at +-15% volume and 15% shear. Every force, stress and symmetry check passes except LiFePO4's finite-difference check, whose sheared cell does not converge (section 9). Al(100) (22) and Pt+CO (39) take more than the gate's 20 SCF steps. Not built: the Al/SiO2 interface, and tier 5 (the ACWF set needs its reference data, a download not yet asked for) |
 
 The ten silent failure modes:
 
