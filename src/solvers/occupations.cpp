@@ -56,62 +56,74 @@ Smearing smearing_from_name(const std::string& n) {
 }
 
 Occupations compute_occupations(const std::vector<double>& eps, const std::vector<double>& kweight, int nspin,
-                                int nband, double nelec, Smearing smearing, double width) {
+                                int nband, double nelec, Smearing smearing, double width, double moment) {
   const int nk = static_cast<int>(kweight.size());
   const int nks = nspin * nk;
   LDFT_REQUIRE(static_cast<int>(eps.size()) == nks * nband, "occupations: eigenvalue array has the wrong size");
   const double g = 2.0 / nspin;
   LDFT_REQUIRE(nelec <= g * nband * nspin + 1e-9, "not enough bands (" << nband << ") for " << nelec << " electrons");
+  const bool fixed_moment = nspin == 2 && std::isfinite(moment);
+  LDFT_REQUIRE(smearing != Smearing::None || nspin == 1 || fixed_moment,
+               "fixed occupations with nspin = 2 need a fixed total moment (fixed_moment), or use a smearing");
   Occupations o;
   o.occ.assign(eps.size(), 0.0);
   o.dos_weight.assign(eps.size(), 0.0);
   o.nspin_electrons.assign(nspin, 0.0);
+  if (smearing != Smearing::None) LDFT_REQUIRE(width > 0.0, "smearing width must be positive");
 
-  if (smearing == Smearing::None) {
-    LDFT_REQUIRE(nspin == 1, "fixed occupations with nspin = 2 are not supported: use a smearing");
-    const double nfill = nelec / g;
-    const int nocc = static_cast<int>(std::lround(nfill));
-    LDFT_REQUIRE(std::fabs(nfill - nocc) < 1e-8, "fixed occupations need an even number of electrons (" << nelec << ")");
-    LDFT_REQUIRE(nocc <= nband, "not enough bands for the occupied states");
-    double top = -1e300, bottom = 1e300;
-    for (int ks = 0; ks < nks; ++ks) {
-      for (int b = 0; b < nocc; ++b) {
-        o.occ[ks * nband + b] = g;
-        top = std::max(top, eps[ks * nband + b]);
+  // The channels [ks0, ks1) filled with ne electrons; returns their Fermi level.
+  auto fill = [&](int ks0, int ks1, double ne) {
+    if (smearing == Smearing::None) {
+      const double nfill = ne / g;
+      const int nocc = static_cast<int>(std::lround(nfill));
+      LDFT_REQUIRE(std::fabs(nfill - nocc) < 1e-8 && nocc >= 0,
+                   (fixed_moment ? "fixed occupations need a whole number of electrons in each spin channel ("
+                                 : "fixed occupations need an even number of electrons (")
+                       << (fixed_moment ? ne : nelec) << ")");
+      LDFT_REQUIRE(nocc <= nband, "not enough bands for the occupied states");
+      double top = -1e300, bottom = 1e300;
+      for (int ks = ks0; ks < ks1; ++ks) {
+        for (int b = 0; b < nocc; ++b) {
+          o.occ[ks * nband + b] = g;
+          top = std::max(top, eps[ks * nband + b]);
+        }
+        if (nocc < nband) bottom = std::min(bottom, eps[ks * nband + nocc]);
       }
-      if (nocc < nband) bottom = std::min(bottom, eps[ks * nband + nocc]);
+      if (nocc == 0) return bottom;
+      return nocc < nband ? 0.5 * (top + bottom) : top;
     }
-    o.fermi = nocc < nband ? 0.5 * (top + bottom) : top;
-  } else {
-    LDFT_REQUIRE(width > 0.0, "smearing width must be positive");
     auto count_with = [&](Smearing sm, double mu) {
       double n = 0.0;
-      for (int ks = 0; ks < nks; ++ks)
+      for (int ks = ks0; ks < ks1; ++ks)
         for (int b = 0; b < nband; ++b) n += kweight[ks % nk] * g * theta(sm, (mu - eps[ks * nband + b]) / width);
       return n;
     };
     auto bisect = [&](Smearing sm, double lo, double hi) {
       for (int it = 0; it < 200; ++it) {
         const double mid = 0.5 * (lo + hi);
-        if (count_with(sm, mid) < nelec) lo = mid;
+        if (count_with(sm, mid) < ne) lo = mid;
         else hi = mid;
         if (hi - lo < 1e-15 * std::max(1.0, std::fabs(mid))) break;
       }
       return 0.5 * (lo + hi);
     };
-    const double emin = *std::min_element(eps.begin(), eps.end()) - 10.0 * width;
-    const double emax = *std::max_element(eps.begin(), eps.end()) + 10.0 * width;
+    const auto lo_it = std::min_element(eps.begin() + static_cast<std::ptrdiff_t>(ks0) * nband,
+                                        eps.begin() + static_cast<std::ptrdiff_t>(ks1) * nband);
+    const auto hi_it = std::max_element(eps.begin() + static_cast<std::ptrdiff_t>(ks0) * nband,
+                                        eps.begin() + static_cast<std::ptrdiff_t>(ks1) * nband);
+    const double emin = *lo_it - 10.0 * width;
+    const double emax = *hi_it + 10.0 * width;
     // A monotone smearing has one Fermi level. The electron count of the Methfessel-Paxton and cold
     // smearings is not monotone in mu and can have several roots; a bisection over the whole spectrum then
     // lands on one that depends on where empty levels happen to lie (review of 28 Nov 2026; dos Santos and
     // Marzari 2023). Take the root nearest to the Gaussian Fermi level of the same width instead.
     const bool monotone = smearing == Smearing::Gaussian || smearing == Smearing::FermiDirac;
     const Smearing first = monotone ? smearing : Smearing::Gaussian;
-    LDFT_REQUIRE(count_with(first, emin) <= nelec && count_with(first, emax) >= nelec,
+    LDFT_REQUIRE(count_with(first, emin) <= ne && count_with(first, emax) >= ne,
                  "Fermi level not bracketed: add bands");
     double mu = bisect(first, emin, emax);
     if (!monotone) {
-      const double f0 = count_with(smearing, mu) - nelec;
+      const double f0 = count_with(smearing, mu) - ne;
       if (f0 != 0.0) {
         // step outwards from the Gaussian level until the count crosses the electron number
         const double step = 0.125 * width;
@@ -119,7 +131,7 @@ Occupations compute_occupations(const std::vector<double>& eps, const std::vecto
         for (int i = 1; i <= 4000 && !found; ++i)
           for (int side = 0; side < 2 && !found; ++side) {
             const double x = mu + (side == 0 ? -1.0 : 1.0) * i * step;
-            const double fx = count_with(smearing, x) - nelec;
+            const double fx = count_with(smearing, x) - ne;
             if ((fx > 0.0) != (f0 > 0.0) || fx == 0.0) {
               // the crossing lies in the last step on this side
               const double inner = x - (side == 0 ? -1.0 : 1.0) * step;
@@ -127,7 +139,7 @@ Occupations compute_occupations(const std::vector<double>& eps, const std::vecto
               double a = lo, b = hi;
               for (int it = 0; it < 200; ++it) {
                 const double mid = 0.5 * (a + b);
-                if (count_with(smearing, mid) < nelec) a = mid;
+                if (count_with(smearing, mid) < ne) a = mid;
                 else b = mid;
                 if (std::fabs(b - a) < 1e-15 * std::max(1.0, std::fabs(mid))) break;
               }
@@ -138,14 +150,24 @@ Occupations compute_occupations(const std::vector<double>& eps, const std::vecto
         LDFT_REQUIRE(found, "Fermi level not found near the Gaussian estimate: add bands");
       }
     }
-    o.fermi = mu;
-    for (int ks = 0; ks < nks; ++ks)
+    for (int ks = ks0; ks < ks1; ++ks)
       for (int b = 0; b < nband; ++b) {
-        const double x = (o.fermi - eps[ks * nband + b]) / width;
+        const double x = (mu - eps[ks * nband + b]) / width;
         o.occ[ks * nband + b] = g * theta(smearing, x);
         o.dos_weight[ks * nband + b] = g * std::exp(-std::min(200.0, x * x)) / (width * kSqrtPi);
         o.smearing_term += kweight[ks % nk] * g * width * entropy_term(smearing, x);
       }
+    return mu;
+  };
+
+  if (fixed_moment) {
+    // each spin channel with its own electron count and Fermi level (QE: tot_magnetization)
+    const double nup = 0.5 * (nelec + moment), ndn = 0.5 * (nelec - moment);
+    LDFT_REQUIRE(nup >= -1e-9 && ndn >= -1e-9, "fixed_moment " << moment << " exceeds the " << nelec << " electrons");
+    o.fermi_spin = {fill(0, nk, std::max(0.0, nup)), fill(nk, nks, std::max(0.0, ndn))};
+    o.fermi = 0.5 * (o.fermi_spin[0] + o.fermi_spin[1]);
+  } else {
+    o.fermi = fill(0, nks, nelec);
   }
   for (int ks = 0; ks < nks; ++ks)
     for (int b = 0; b < nband; ++b) {

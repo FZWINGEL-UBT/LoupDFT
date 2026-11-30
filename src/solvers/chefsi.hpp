@@ -5,6 +5,10 @@
 // nband x nband Rayleigh-Ritz step. The polynomial sweep is back-to-back H applications with no
 // factorisation or host round trip in between. Bounds per channel: the upper end of the spectrum from a
 // few Lanczos steps, the lower filter edge from the highest Ritz value of the block.
+// Degree 0: adaptive. Each iteration takes the degree that would bring the slowest wanted band still above
+// the tolerance down to it: a band at t = (eps - c) / e (|t| > 1 below the damped interval) gains
+// |t| + sqrt(t^2 - 1) a degree against the interval, so it needs log(residual / tol) / log of that
+// (Zhou and Saad; ChASE takes the same estimate per vector). Between kMinDegree and kMaxDegree.
 #pragma once
 #include <vector>
 
@@ -24,7 +28,9 @@ class Chefsi : public Eigensolver {
   void randomize(unsigned seed) override;
   EigenResult solve(const EigenOptions& opt) override;
 
-  int degree() const { return degree_; }
+  static constexpr int kMinDegree = 4, kMaxDegree = 40;
+  int degree() const { return degree_; }  // 0: adaptive
+  int last_degree() const { return last_degree_; }  // of the last filter applied
   // Upper bounds of the spectrum per channel from `steps` Lanczos iterations (public: device lambdas).
   std::vector<double> upper_bounds(int steps, unsigned seed);
 
@@ -32,6 +38,7 @@ class Chefsi : public Eigensolver {
   Device& dev_;
   Hamiltonian& ham_;
   int nb_, nks_, npw_, degree_;
+  int last_degree_ = 0;
   c64 *x_, *y_, *z_, *hx_;
   double* d_eps_;
   std::vector<double> eps_;

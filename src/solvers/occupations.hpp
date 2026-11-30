@@ -9,6 +9,7 @@
 //   marzari-vanderbilt  theta = erf(xp)/2 + exp(-xp^2)/sqrt(2 pi) + 1/2, s = xp exp(-xp^2) / sqrt(2 pi),
 //                       xp = x - 1/sqrt(2)
 #pragma once
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -20,6 +21,7 @@ Smearing smearing_from_name(const std::string& name);
 
 struct Occupations {
   double fermi = 0.0;
+  std::vector<double> fermi_spin;  // with a fixed moment: the Fermi levels of the two spins (fermi: their mean)
   std::vector<double> occ;      // [nks][nband], electrons per band (0 .. 2 / nspin)
   double smearing_term = 0.0;   // -TS, Ha
   double band_energy = 0.0;     // sum_k w_k sum_n occ eps
@@ -31,8 +33,11 @@ struct Occupations {
 };
 
 // eps[nks][nband] with ks = spin * nk + k; kweight[nk] sums to 1.
-// Without smearing the lowest nelec / g bands of every channel are filled (nspin = 1 only).
+// Without smearing the lowest nelec / g bands of every channel are filled (nspin = 1), or, with a fixed
+// total moment (nspin = 2), the lowest (nelec +- moment) / 2 of each spin's channels. A finite moment with
+// nspin = 2 fills the two spins apart with a smearing as well, each to its own Fermi level.
 Occupations compute_occupations(const std::vector<double>& eps, const std::vector<double>& kweight, int nspin,
-                                int nband, double nelec, Smearing smearing, double width);
+                                int nband, double nelec, Smearing smearing, double width,
+                                double moment = std::numeric_limits<double>::quiet_NaN());
 
 }  // namespace ldft

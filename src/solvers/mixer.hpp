@@ -47,6 +47,8 @@
 
 namespace ldft {
 
+constexpr int kScreenKrylov = 30;  // the Krylov space of one GMRES cycle (Mixer::screening_solve)
+
 struct MixerOptions {
   // Charge mixing fraction; < 0: automatic, 0.9 with a Kerker filter and 0.6 without.
   double alpha = -1.0;
@@ -90,6 +92,13 @@ struct MixerOptions {
   // (L = 1, the diagonal step), -1 where the starting density has vacuum (vacuum_fraction, as for Kerker).
   int diel_local = -1;
   double diel_rho0 = 1e-3;  // electrons / Bohr^3
+  // The screening solve of the LDOS and dielectric terms (GMRES, restarted every kScreenKrylov iterations):
+  // the relative residual it stops at, and the most operator applications it may spend. The cases measured
+  // before 30 Nov 2026 stop within 30. Pt(111)+CO (4 layers, 4x4x1) needs 60 to 100 for 1e-4: capped at 30
+  // its SCF took 44 steps; at 90, 39; at tolerances 1e-2 to 1e-5 without a cap, 37 to 42 (leto). The
+  // accuracy hardly matters; a solve cut off before its tolerance (a different operator each step) does.
+  double screen_tol = 1e-3;
+  int screen_iter = 90;
   double aux_weight = 1.0; // weight of auxiliary quantities in the inner products, in units of 1 / Omega^2
   long aux_measured = -1;  // how many of them (the first ones) enter the inner products; -1: all
 };
@@ -144,6 +153,7 @@ class Mixer {
   // where set); returns the iterations used (public: device lambdas, and the tests call it).
   int screening_solve(const c64* b, c64* y, double tol = 1e-3, int max_iter = 30);
   int last_solve_iterations() const { return last_solve_it_; }
+  double last_solve_residual() const { return last_solve_res_; }  // |b - A y| / |b| of the last solve
   // Empties the history; forget_last also drops the previous input, so the next step is a plain one.
   void reset(bool forget_last = false) {
     count_ = 0;
@@ -188,6 +198,7 @@ class Mixer {
   const double* ldos_r_ = nullptr;
   const double* diel_l_ = nullptr;
   int last_solve_it_ = 0;
+  double last_solve_res_ = 0.0;
   // the passenger: [history][plen] differences of inputs and of residuals, previous values, residual
   i64 plen_ = 0;
   double *hist_px_ = nullptr, *hist_pr_ = nullptr, *last_px_ = nullptr, *last_pr_ = nullptr, *pres_ = nullptr;

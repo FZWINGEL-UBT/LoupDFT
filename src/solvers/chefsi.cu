@@ -15,7 +15,8 @@ namespace ldft {
 
 Chefsi::Chefsi(Device& dev, Hamiltonian& ham, int nband, int degree)
     : dev_(dev), ham_(ham), nb_(nband), nks_(ham.nks()), npw_(ham.basis().npw_pad()), degree_(degree) {
-  LDFT_REQUIRE(nband > 0 && degree >= 2, "CheFSI: nband must be positive and the degree at least 2");
+  LDFT_REQUIRE(nband > 0 && (degree == 0 || degree >= 2),
+               "CheFSI: nband must be positive and the degree at least 2 (or 0: adaptive)");
   Arena& ar = dev.arena();
   const i64 n = static_cast<i64>(nks_) * nb_ * npw_;
   x_ = ar.alloc_zero<c64>(n);
@@ -172,6 +173,27 @@ EigenResult Chefsi::solve(const EigenOptions& opt) {
       par[3 * ks + 2] = e / (a0 - c);  // sigma_1
     }
     dev_.upload(d_par, par.data(), par.size() * sizeof(double));
+    int degree = degree_;
+    if (degree == 0) {
+      // the slowest band that still has to converge (norms: the last Rayleigh-Ritz step's residuals)
+      int need = kMinDegree;
+      for (int ks = 0; ks < nks; ++ks)
+        for (int b = 0; b < nb; ++b) {
+          const std::size_t v = static_cast<std::size_t>(ks) * nb + b;
+          const double w = opt.weights ? (*opt.weights)[v] : (b < nconv ? 1.0 : 0.0);
+          const double r = w * std::sqrt(norms[v]);
+          if (!(r > opt.tol)) continue;
+          const double t = std::fabs((eps_[v] - par[3 * ks]) / par[3 * ks + 1]);
+          if (t <= 1.0 + 1e-9) {
+            need = kMaxDegree;
+            continue;
+          }
+          const double gain = std::log(t + std::sqrt(t * t - 1.0));
+          need = std::max(need, static_cast<int>(std::ceil(std::log(r / opt.tol) / gain)));
+        }
+      degree = std::min(need, kMaxDegree);
+    }
+    last_degree_ = degree;
 
     // y = (H x - c x) sigma1 / e      (hx_ holds H x from the Rayleigh-Ritz step)
     {
@@ -185,7 +207,7 @@ EigenResult Chefsi::solve(const EigenOptions& opt) {
     // three-term recurrence; sigma is advanced on the host (scalars per channel)
     std::vector<double> sigma(nks), sigma2(nks), coef(static_cast<std::size_t>(nks) * 2);
     for (int ks = 0; ks < nks; ++ks) sigma[ks] = par[3 * ks + 2];
-    for (int k = 2; k <= degree_; ++k) {
+    for (int k = 2; k <= degree; ++k) {
       for (int ks = 0; ks < nks; ++ks) {
         const double s1 = par[3 * ks + 2];
         sigma2[ks] = 1.0 / (2.0 / s1 - sigma[ks]);

@@ -60,7 +60,7 @@ struct SystemParams {
   std::string smearing = "none";
   std::string precision = "mixed";    // "mixed": single-precision start, double-precision finish; "double"
   std::string eigensolver = "lobpcg";  // "lobpcg" (three blocks), "davidson" (two blocks) or "chefsi"
-  int chefsi_degree = 8;
+  int chefsi_degree = 8;  // 0: adaptive (Chefsi)
   // meta-GGA terms with Cartesian gradients, for comparison: the operator (four transform pairs instead of
   // two), the kinetic energy density (four transforms instead of two) and its stress (three pairs for one)
   int tau_gradient_form = 0;

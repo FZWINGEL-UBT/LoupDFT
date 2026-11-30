@@ -185,7 +185,7 @@ class System:
         nb = self.get_i("nbands")
         res = {k: self.get_d(k) for k in ("energy", "e_band", "e_one", "e_hartree", "e_xc", "e_local", "e_ewald",
                                          "e_hubbard", "hubbard_err", "top_occupation",
-                                         "smearing_term", "fermi", "rho_err", "rho_err_first", "tau_err", "scf_de", "eig_residual",
+                                         "smearing_term", "fermi", "fermi_up", "fermi_down", "rho_err", "rho_err_first", "tau_err", "scf_de", "eig_residual",
                                          "magnetization", "abs_magnetization", "e_paw", "e_paw_hartree_ae",
                                          "e_paw_hartree_ps", "e_paw_xc_ae", "e_paw_xc_ps")}
         res["converged"] = bool(self.get_i("scf_converged"))
@@ -198,6 +198,7 @@ class System:
         res["h_applications"] = self.get_i("h_applications")
         res["fp32_iterations"] = self.get_i("fp32_iterations")
         res["repeated_steps"] = self.get_i("repeated_steps")
+        res["direct_iterations"] = self.get_i("direct_iterations")  # of the iterations: direct_min
         res["start_guess"] = self.get_i("start_guess")
         res["mix_kerker_q0"] = self.get_d("mix_kerker_q0_used")  # the mixing parameters used (automatic resolved)
         res["mix_alpha"] = self.get_d("mix_alpha_used")
@@ -205,7 +206,13 @@ class System:
         res["mix_diel_eps"] = self.get_d("mix_diel_eps_used")  # its permittivity in the last step (0: off)
         res["eigenvalues"] = self.array("eigenvalues", np.float64, (nks, nb))
         res["occupations"] = self.array("occupations", np.float64, (nks, nb))
-        res["gap"] = band_gap(res["eigenvalues"], res["occupations"])
+        if self.get_i("nspin") == 2:
+            # per spin: with a fixed moment the two spins fill to their own levels
+            gaps = [band_gap(res["eigenvalues"][h], res["occupations"][h]) for h in (slice(0, self.nk), slice(self.nk, None))]
+            gaps = [g for g in gaps if not np.isnan(g)]
+            res["gap"] = min(gaps) if gaps else float("nan")
+        else:
+            res["gap"] = band_gap(res["eigenvalues"], res["occupations"])
         if not res["converged"] and not res["xl_accepted"] and res["gap"] < 0.1 / 27.211386245988:
             warnings.warn(f"the SCF did not converge and the gap between the occupied and the empty bands is "
                           f"{res['gap'] * 27.211386245988:.3f} eV: with fixed occupations the occupied set can switch "

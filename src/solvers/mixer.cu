@@ -139,8 +139,10 @@ int Mixer::screening_solve(const c64* b, c64* y, double tol, int max_iter) {
   double* tr = diel ? ar.alloc<double>(n) : nullptr;
   c64* vg = ar.alloc<c64>(ng);
   c64* w = ar.alloc<c64>(ng);
-  const int m = max_iter;
+  // the Krylov space of one cycle (restarted beyond it: its basis takes (m + 1) ng of the arena)
+  const int m = std::max(1, std::min(max_iter, kScreenKrylov));
   c64* basis = ar.alloc<c64>(static_cast<i64>(m + 1) * ng);
+  c64* rres = ar.alloc<c64>(ng);
   double dtot = 0.0, lmean = 0.0;
   if (dloc) dtot = reduce_sum<1>(dev_, n, [=] __device__(i64 r, double* acc) { acc[0] += dloc[r]; })[0];
   if (diel)
@@ -203,71 +205,100 @@ int Mixer::screening_solve(const c64* b, c64* y, double tol, int max_iter) {
   };
   const double bnorm = std::sqrt(rdot(b, b));
   dev_.zero(y, static_cast<std::size_t>(ng) * sizeof(c64));
+  last_solve_res_ = 0.0;
   if (!(bnorm > 0.0) || !(dtot > 0.0 || lmean > 0.0)) {
     // no metal and no dielectric anywhere (or nothing to solve): the operator is the identity
     dev_.copy(y, b, static_cast<std::size_t>(ng) * sizeof(c64));
     return 0;
   }
-  // GMRES from y = 0 with modified Gram-Schmidt; the small least-squares problem on the host
-  std::vector<double> h(static_cast<std::size_t>(m + 1) * m, 0.0), cs(m), sn(m), gvec(m + 1, 0.0);
-  {
-    c64* v0 = basis;
-    const double inv = 1.0 / bnorm;
-    parallel_for(dev_, ng, [=] __device__(i64 g) { v0[g] = b[g] * inv; });
-  }
-  gvec[0] = bnorm;
-  int k = 0;
-  for (; k < m; ++k) {
-    c64* vk = basis + static_cast<i64>(k) * ng;
-    precondition(vk, z);
-    apply(z, w);
-    for (int j = 0; j <= k; ++j) {
-      const c64* vj = basis + static_cast<i64>(j) * ng;
-      const double hjk = rdot(vj, w);
-      h[j * m + k] = hjk;
-      parallel_for(dev_, ng, [=] __device__(i64 g) { w[g] -= vj[g] * hjk; });
+  // GMRES(m) from y = 0 with modified Gram-Schmidt, restarted from the true residual b - A y until it is
+  // below tol |b| or max_iter applications are spent; the small least-squares problems on the host
+  std::vector<double> h(static_cast<std::size_t>(m + 1) * m, 0.0), cs(m), sn(m), gvec(m + 1, 0.0), coef;
+  dev_.copy(rres, b, static_cast<std::size_t>(ng) * sizeof(c64));
+  double rnorm = bnorm;
+  int total = 0;
+  for (;;) {
+    const int mk = std::min(m, max_iter - total);
+    std::fill(h.begin(), h.end(), 0.0);
+    std::fill(gvec.begin(), gvec.end(), 0.0);
+    {
+      c64* v0 = basis;
+      const double inv = 1.0 / rnorm;
+      const c64* src = rres;
+      parallel_for(dev_, ng, [=] __device__(i64 g) { v0[g] = src[g] * inv; });
     }
-    const double hn = std::sqrt(rdot(w, w));
-    h[(k + 1) * m + k] = hn;
-    if (hn > 0.0) {
-      c64* vn = basis + static_cast<i64>(k + 1) * ng;
-      const double inv = 1.0 / hn;
-      parallel_for(dev_, ng, [=] __device__(i64 g) { vn[g] = w[g] * inv; });
+    gvec[0] = rnorm;
+    int k = 0;
+    bool breakdown = false;
+    for (; k < mk; ++k) {
+      c64* vk = basis + static_cast<i64>(k) * ng;
+      precondition(vk, z);
+      apply(z, w);
+      for (int j = 0; j <= k; ++j) {
+        const c64* vj = basis + static_cast<i64>(j) * ng;
+        const double hjk = rdot(vj, w);
+        h[j * m + k] = hjk;
+        parallel_for(dev_, ng, [=] __device__(i64 g) { w[g] -= vj[g] * hjk; });
+      }
+      const double hn = std::sqrt(rdot(w, w));
+      h[(k + 1) * m + k] = hn;
+      if (hn > 0.0) {
+        c64* vn = basis + static_cast<i64>(k + 1) * ng;
+        const double inv = 1.0 / hn;
+        parallel_for(dev_, ng, [=] __device__(i64 g) { vn[g] = w[g] * inv; });
+      }
+      // Givens rotations on column k
+      for (int j = 0; j < k; ++j) {
+        const double a = h[j * m + k], c = h[(j + 1) * m + k];
+        h[j * m + k] = cs[j] * a + sn[j] * c;
+        h[(j + 1) * m + k] = -sn[j] * a + cs[j] * c;
+      }
+      const double a = h[k * m + k], c = h[(k + 1) * m + k];
+      const double rr = std::hypot(a, c);
+      cs[k] = rr > 0.0 ? a / rr : 1.0;
+      sn[k] = rr > 0.0 ? c / rr : 0.0;
+      h[k * m + k] = rr;
+      h[(k + 1) * m + k] = 0.0;
+      gvec[k + 1] = -sn[k] * gvec[k];
+      gvec[k] = cs[k] * gvec[k];
+      if (std::fabs(gvec[k + 1]) <= tol * bnorm || hn == 0.0) {
+        breakdown = hn == 0.0;
+        ++k;
+        break;
+      }
     }
-    // Givens rotations on column k
+    // back substitution, y += M^-1 sum_j c_j v_j
+    coef.assign(k, 0.0);
+    for (int i = k - 1; i >= 0; --i) {
+      double t = gvec[i];
+      for (int j = i + 1; j < k; ++j) t -= h[i * m + j] * coef[j];
+      coef[i] = t / h[i * m + i];
+    }
     for (int j = 0; j < k; ++j) {
-      const double a = h[j * m + k], c = h[(j + 1) * m + k];
-      h[j * m + k] = cs[j] * a + sn[j] * c;
-      h[(j + 1) * m + k] = -sn[j] * a + cs[j] * c;
+      const c64* vj = basis + static_cast<i64>(j) * ng;
+      const double cj = coef[j];
+      parallel_for(dev_, ng, [=] __device__(i64 g) { w[g] = (j == 0 ? c64{0.0, 0.0} : w[g]) + vj[g] * cj; });
     }
-    const double a = h[k * m + k], c = h[(k + 1) * m + k];
-    const double rr = std::hypot(a, c);
-    cs[k] = rr > 0.0 ? a / rr : 1.0;
-    sn[k] = rr > 0.0 ? c / rr : 0.0;
-    h[k * m + k] = rr;
-    h[(k + 1) * m + k] = 0.0;
-    gvec[k + 1] = -sn[k] * gvec[k];
-    gvec[k] = cs[k] * gvec[k];
-    if (std::fabs(gvec[k + 1]) <= tol * bnorm || hn == 0.0) {
-      ++k;
-      break;
+    if (k > 0) {
+      precondition(w, z);
+      parallel_for(dev_, ng, [=] __device__(i64 g) { y[g] += z[g]; });
     }
+    total += k;
+    last_solve_res_ = k > 0 ? std::fabs(gvec[k]) / bnorm : rnorm / bnorm;
+    if (last_solve_res_ <= tol || breakdown || total >= max_iter || k == 0) break;
+    // the true residual of the restart
+    apply(y, w);
+    {
+      const c64* bb = b;
+      c64* rr = rres;
+      parallel_for(dev_, ng, [=] __device__(i64 g) { rr[g] = bb[g] - w[g]; });
+    }
+    rnorm = std::sqrt(rdot(rres, rres));
+    last_solve_res_ = rnorm / bnorm;
+    if (last_solve_res_ <= tol || !(rnorm > 0.0)) break;
   }
-  // back substitution, y = M^-1 sum_j c_j v_j
-  std::vector<double> coef(k, 0.0);
-  for (int i = k - 1; i >= 0; --i) {
-    double t = gvec[i];
-    for (int j = i + 1; j < k; ++j) t -= h[i * m + j] * coef[j];
-    coef[i] = t / h[i * m + i];
-  }
-  for (int j = 0; j < k; ++j) {
-    const c64* vj = basis + static_cast<i64>(j) * ng;
-    const double cj = coef[j];
-    parallel_for(dev_, ng, [=] __device__(i64 g) { w[g] = (j == 0 ? c64{0.0, 0.0} : w[g]) + vj[g] * cj; });
-  }
-  if (k > 0) precondition(w, y);
   dev_.sync();
-  return k;
+  return total;
 }
 
 namespace {
@@ -492,7 +523,7 @@ double Mixer::mix(const c64* x_in, const c64* x_out, c64* x_next, const std::vec
     combine(x_in, x_next, gamma.data(), m, false, 0.0, 0.0);
     ArenaScope scope(dev_.arena());
     c64* y = dev_.arena().alloc<c64>(ng);
-    last_solve_it_ = screening_solve(res, y);
+    last_solve_it_ = screening_solve(res, y, opt_.screen_tol, opt_.screen_iter);
     dev_.copy(res, y, static_cast<std::size_t>(ng) * sizeof(c64));
     dev_.sync();
     combine(x_next, x_next, nullptr, 0, true, 0.0, 0.0);

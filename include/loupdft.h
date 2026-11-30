@@ -74,8 +74,12 @@ int ldft_system_commit(ldft_system* s);
  * smearing_width (Ha), scf_max_iter, scf_etol (Ha/atom), scf_rtol, mix_alpha, mix_alpha_mag, mix_kerker_q0,
  * mix_history, mix_tau (meta-GGA: 1 tau mixed with the density, 0 taken from the last output), mix_ldos,
  * mix_diel_eps (0: off, < 0: automatic), mix_diel_ktf (Bohr^-1), mix_diel_local,
- * eig_iter, seed, verbose, start_mag:<species>. After the SCF: reals mix_kerker_q0_used, mix_alpha_used,
- * mix_diel_eps_used, integer mix_diel_local_used (the automatic choices resolved). */
+ * eig_iter, seed, verbose, start_mag:<species>, fixed_moment (nspin = 2: N_up - N_down held, each spin
+ * filled to its own Fermi level, fermi_up / fermi_down; needed for fixed occupations), direct_min (norm-conserving, fixed occupations: 1 direct
+ * minimisation of the energy when the SCF has not converged, 2 after direct_min_start SCF steps;
+ * direct_min_iter iterations at most; set it before commit to reserve its memory). After the SCF: reals
+ * mix_kerker_q0_used, mix_alpha_used, mix_diel_eps_used, integers mix_diel_local_used (the automatic
+ * choices resolved) and direct_iterations (of scf_iterations). */
 int ldft_system_scf(ldft_system* s);
 
 /* Optional, before commit: the cell whose plane-wave sets and FFT grid are used, while wave vectors follow

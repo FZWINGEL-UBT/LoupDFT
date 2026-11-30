@@ -48,6 +48,7 @@ void System::set_d(const std::string& key, double v) {
     if (potential) potential->xc().set_vtau_floor(v < -1e10 ? -1e300 : v);
   }
   else if (key == "smearing_width") params.scf.width = v;
+  else if (key == "fixed_moment") params.scf.fixed_moment = v;
   else if (key == "scf_etol") params.scf.etol = v;
   else if (key == "scf_rtol") params.scf.rtol = v;
   else if (key == "mix_alpha") params.scf.mixer.alpha = v;
@@ -56,6 +57,7 @@ void System::set_d(const std::string& key, double v) {
   else if (key == "mix_metric_q1") params.scf.mixer.metric_q1 = v;
   else if (key == "mix_aux_weight") params.scf.mixer.aux_weight = v;
   else if (key == "mix_diel_eps") params.scf.mixer.diel_eps = v;
+  else if (key == "mix_screen_tol") params.scf.mixer.screen_tol = v;
   else if (key == "mix_diel_ktf") params.scf.mixer.diel_ktf = v;
   else if (key == "mix_diel_rho0") params.scf.mixer.diel_rho0 = v;
   else if (key == "mix_diel_gap_ref") params.scf.mixer.diel_gap_ref = v;
@@ -92,7 +94,11 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "fft_batch") params.fft_batch = v;
   else if (key == "scf_max_iter") params.scf.max_iter = v;
   else if (key == "mix_history") params.scf.mixer.history = v;
+  else if (key == "mix_screen_iter") params.scf.mixer.screen_iter = v;
   else if (key == "mix_tau") params.scf.mix_tau = v != 0;
+  else if (key == "direct_min") params.scf.direct_min = v;
+  else if (key == "direct_min_start") params.scf.direct_min_start = v;
+  else if (key == "direct_min_iter") params.scf.direct_min_iter = v;
   else if (key == "mix_ldos") params.scf.mixer.ldos = v;
   else if (key == "mix_ldos_model") params.scf.mixer.ldos_model = v;
   else if (key == "mix_diel_local") params.scf.mixer.diel_local = v;
@@ -270,6 +276,7 @@ std::size_t System::estimate_arena_bytes() const {
   bytes += (2.0 * params.scf.mixer.history + 5.0) * nspin * ng * 16.0 + 2.0 * n * 8.0;  // mixer, components
   bytes += (7.0 * nspin + 4.0) * n * 8.0 + 4.0 * ng * 16.0;   // potential scratch (gradients, h, divergence)
   bytes += psi + 4.0 * nks * nb * nproj * 16.0;               // forces / stress scratch
+  if (params.scf.direct_min != 0) bytes += 5.0 * psi;         // direct minimisation (ScfDriver::direct_minimize)
   bytes += 0.5 * psi + nks * nproj * npw * 8.0;               // ... single-precision copies (XL-BOMD budgets)
   if (gamma_real) bytes += nks * nb * npw_full * 16.0 + nproj * npw_full * 16.0 + nspin * static_cast<double>(n) * 8.0;
   if (params.dual_grid != 0 && basis->ecut_rho() > 4.0 * params.ecut * (1.0 + 1e-12)) {
@@ -384,8 +391,9 @@ void System::commit() {
   }
   nbands = params.nbands;
   if (nbands <= 0) {
-    // occupied bands plus a margin of empty ones
-    const int nocc = static_cast<int>(std::ceil(nelec / 2.0));
+    // occupied bands plus a margin of empty ones (with a fixed moment, those of the majority spin)
+    const double moment = params.nspin == 2 && std::isfinite(params.scf.fixed_moment) ? std::fabs(params.scf.fixed_moment) : 0.0;
+    const int nocc = static_cast<int>(std::ceil((nelec + moment) / 2.0 - 1e-9));
     nbands = nocc + std::max(4, nocc / 5);
     // with a smearing the states within a few widths above the Fermi level are needed as well
     if (smearing_from_name(params.smearing) != Smearing::None) nbands = nocc + std::max(8, (2 * nocc + 4) / 5);
@@ -962,6 +970,7 @@ i64 System::get_i(const std::string& key) const {
   if (key == "fp32_iterations") return last_scf.fp32_iterations;
   if (key == "mix_diel_local_used") return last_scf.mix_diel_local;
   if (key == "repeated_steps") return last_scf.repeated_steps;
+  if (key == "direct_iterations") return last_scf.direct_iterations;
   if (key == "start_guess") return last_scf.start_guess;
   if (key == "sym_orbits") return symmetrizer->norbits();
   if (key == "rho_real_fft") return grid->real_fft() ? 1 : 0;
@@ -1039,6 +1048,8 @@ double System::get_d(const std::string& key) const {
   if (key == "hubbard_err") return last_scf.hubbard_err;
   if (key == "smearing_term") return last_scf.smearing_term;
   if (key == "fermi") return last_scf.fermi;
+  if (key == "fermi_up") return last_scf.fermi_spin.size() == 2 ? last_scf.fermi_spin[0] : std::nan("");
+  if (key == "fermi_down") return last_scf.fermi_spin.size() == 2 ? last_scf.fermi_spin[1] : std::nan("");
   if (key == "rho_err") return last_scf.rho_err;
   if (key == "tau_err") return last_scf.tau_err;
   if (key == "scf_de") return last_scf.de;

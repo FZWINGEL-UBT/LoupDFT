@@ -419,8 +419,14 @@ void ScfDriver::seed_from_waves(const std::vector<double>& weight) {
   dev_.sync();
 }
 
-ScfResult ScfDriver::run(const ScfOptions& opt) {
+ScfResult ScfDriver::run(const ScfOptions& opt_in) {
   ScopedTimer total_timer(dev_, "SCF total");
+  // direct minimisation (ScfOptions::direct_min) after the SCF's steps; with 2 they are only its start
+  const bool direct_ok = opt_in.direct_min != 0 && !aug_ && !hubbard_ && opt_in.smearing == Smearing::None;
+  LDFT_REQUIRE(opt_in.direct_min != 2 || direct_ok,
+               "direct_min = 2: norm-conserving data sets with fixed occupations and without DFT+U only");
+  ScfOptions opt = opt_in;
+  if (direct_ok && opt_in.direct_min == 2) opt.max_iter = std::max(1, std::min(opt.max_iter, opt.direct_min_start));
   const i64 n = grid_.nfft();
   const int ng = grid_.ng(), nspin = nspin_;
   const int nks = ham_.nks(), nk = ham_.basis().nk(), nb = davidson_.nband();
@@ -689,7 +695,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     const std::vector<double>& eps = single ? solver32_->eigenvalues() : davidson_.eigenvalues();
 
     const Occupations occ =
-        compute_occupations(eps, ham_.basis().kweight(), nspin, nb, nelec_, opt.smearing, opt.width);
+        compute_occupations(eps, ham_.basis().kweight(), nspin, nb, nelec_, opt.smearing, opt.width, opt.fixed_moment);
     int top = 0;
     eig_weight.assign(static_cast<std::size_t>(nks) * nb, 0.0);
     fractional = false;
@@ -704,15 +710,23 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       }
     nconv = top;
     if (diel_auto) {
-      // fixed occupations: the lowest empty band's eigenvalue less the highest filled one's
-      double vbm = -1e300, cbm = 1e300;
+      // fixed occupations: the lowest empty band's eigenvalue less the highest filled one's, per spin (with
+      // a fixed moment the spins fill to their own levels), the smaller of the two
+      double vbm[2] = {-1e300, -1e300}, cbm[2] = {1e300, 1e300};
       for (int ks = 0; ks < nks; ++ks)
         for (int b = 0; b < nb; ++b) {
           const double e = eps[static_cast<std::size_t>(ks) * nb + b];
-          if (occ.occ[ks * nb + b] > 0.5 * g) vbm = std::max(vbm, e);
-          else cbm = std::min(cbm, e);
+          const int sp = ks / nk;
+          if (occ.occ[ks * nb + b] > 0.5 * g) vbm[sp] = std::max(vbm[sp], e);
+          else cbm[sp] = std::min(cbm[sp], e);
         }
-      step_gap = cbm < 1e299 && vbm > -1e299 ? cbm - vbm : 0.0;
+      step_gap = 0.0;
+      bool any = false;
+      for (int sp = 0; sp < nspin; ++sp)
+        if (cbm[sp] < 1e299 && vbm[sp] > -1e299) {
+          step_gap = any ? std::min(step_gap, cbm[sp] - vbm[sp]) : cbm[sp] - vbm[sp];
+          any = true;
+        }
     }
     last_eig_weight_ = eig_weight;
     last_fractional_ = fractional;
@@ -840,6 +854,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     }
     if (no_energy) res.energy = res.e_hartree = res.e_xc = res.e_local = res.e_one = std::nan("");
     res.fermi = occ.fermi;
+    res.fermi_spin = occ.fermi_spin;
     res.rho_err = rho_err;
     res.tau_err = tau_err;
     if (it == 1) res.rho_err_first = rho_err;
@@ -967,10 +982,11 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     if (opt.verbose && ldos) {
       double dos = 0.0;
       for (double v : wdos) dos += v;
-      std::printf("         LDOS preconditioner: %d GMRES iterations, density of states at the Fermi level %.3f / Ha\n",
-                  mixer.last_solve_iterations(), dos);
+      std::printf("         LDOS preconditioner: %d GMRES iterations (residual %.1e), density of states at the Fermi "
+                  "level %.3f / Ha\n", mixer.last_solve_iterations(), mixer.last_solve_residual(), dos);
     } else if (opt.verbose && diel_l) {
-      std::printf("         dielectric preconditioner: %d GMRES iterations\n", mixer.last_solve_iterations());
+      std::printf("         dielectric preconditioner: %d GMRES iterations (residual %.1e)\n", mixer.last_solve_iterations(),
+                  mixer.last_solve_residual());
     }
     from_components(x_in, rho_in);
     if (mgga) {
@@ -1007,6 +1023,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     promote_();
     waves_single_ = false;
   }
+  if (direct_ok && !res.converged && xl_budget == 0 && !res.xl_accepted) direct_minimize(opt_in, res);
   if (paw_ && !opt.paw_step_energy && !pb_out.empty()) {
     // the last output becsum's E_PAW exactly in place of its first-order value (QE: PAW_potential of the
     // output becsum once converged)

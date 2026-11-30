@@ -51,7 +51,7 @@ def test_davidson_eigenvalues_match_dense_diagonalisation(structure, nspin):
             assert np.all(eps[ks] - ref > -2e-9) and np.abs(eps[ks] - ref).max() < 1e-3
 
 
-@pytest.mark.parametrize("degree", [8, 14])
+@pytest.mark.parametrize("degree", [8, 14, 0])  # 0: adaptive
 def test_chebyshev_filtered_subspace_iteration_gives_the_same_eigenvalues(degree):
     st = util.triclinic_sio()
     nb, nconv = 14, 11
@@ -74,12 +74,14 @@ def test_scf_with_chebyshev_filtering_reaches_the_davidson_energy():
     st = util.silicon()
     k, w = util.monkhorst_pack(2, 2, 2)
     energies = {}
-    for solver, extra in (("davidson", {}), ("chefsi", dict(chefsi_degree=12))):
-        with System(ecut=10.0, kpts=k, weights=w, nbands=8, xc="pbe", eigensolver=solver, **extra, **st) as s:
+    for solver, extra in (("davidson", {}), ("chefsi", dict(chefsi_degree=12)), ("chefsi_adaptive", dict(chefsi_degree=0))):
+        with System(ecut=10.0, kpts=k, weights=w, nbands=8, xc="pbe", eigensolver=solver.split("_")[0], **extra,
+                    **st) as s:
             r = s.scf(scf_etol=1e-11, scf_rtol=1e-9, eig_iter=6 if solver == "davidson" else 1)
             assert r["converged"]
             energies[solver] = r["energy"]
     assert abs(energies["davidson"] - energies["chefsi"]) < 1e-9
+    assert abs(energies["davidson"] - energies["chefsi_adaptive"]) < 1e-9
 
 
 def test_davidson_is_reproducible_and_independent_of_the_starting_vectors():

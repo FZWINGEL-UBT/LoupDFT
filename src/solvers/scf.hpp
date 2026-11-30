@@ -14,6 +14,7 @@
 #pragma once
 #include <array>
 #include <functional>
+#include <limits>
 #include <vector>
 
 #include "core/device.hpp"
@@ -45,6 +46,16 @@ struct ScfOptions {
   // its relative residual int |tau_out - tau_in| / int tau below 10 rtol for convergence; 0 takes each step's
   // output tau whole (the earlier way)
   int mix_tau = 1;
+  // Direct minimisation of the energy over the occupied subspace (blueprint, Track 4: the Grassmann
+  // fallback; ScfDriver::direct_minimize): preconditioned conjugate gradients on the occupied bands with a
+  // parabolic line search, the density and potential rebuilt from the vectors at every trial point, no
+  // mixing. Norm-conserving data sets with fixed occupations, no DFT+U. 0 off; 1 when the SCF has not
+  // converged within max_iter; 2 after direct_min_start SCF steps in any case. At most direct_min_iter
+  // iterations; the convergence test is the SCF's energy change and eigenvector residual. The arena
+  // reserves its five blocks of wavefunctions when this is set before the system is built.
+  int direct_min = 0;
+  int direct_min_start = 4;
+  int direct_min_iter = 200;
   int eig_iter = 4;             // eigensolver iterations per SCF step
   // Wavefunctions of a cold start in the single-precision phase (solvers/start_guess.hpp): 0 damped random
   // numbers, 1 low plane waves, 2 atomic orbitals, 3 both with a Ritz step. Which helps depends on the
@@ -164,6 +175,9 @@ struct ScfOptions {
   double max_top_occupation = 1e-3;
   unsigned seed = 1;
   std::vector<double> start_mag;  // per species, in [-1, 1] (nspin = 2)
+  // nspin = 2: the total moment N_up - N_down held fixed (each spin filled to its own Fermi level; with
+  // fixed occupations, required). NaN: free.
+  double fixed_moment = std::numeric_limits<double>::quiet_NaN();
   bool verbose = false;
   // Precision schedule (needs a single-precision solver): single-precision wavefunctions until the density
   // error falls below fp32_until or stops improving, then double precision to convergence.
@@ -200,6 +214,7 @@ struct ScfResult {
   std::vector<double> hubbard_ns;  // output occupations [nspin][natoms][nmax][nmax]
   double smearing_term = 0.0;  // -TS
   double fermi = 0.0;
+  std::vector<double> fermi_spin;  // fixed_moment: the two spins' Fermi levels
   double rho_err = 0.0, de = 0.0, eig_residual = 0.0;
   double tau_err = 0.0;  // meta-GGA with mix_tau: int |tau_out - tau_in| / int tau_out of the last step
   double rho_err_first = 0.0;  // the density error of the first iteration: how good the start was
@@ -207,6 +222,7 @@ struct ScfResult {
   i64 h_applications = 0;
   int fp32_iterations = 0;     // SCF iterations done with single-precision wavefunctions
   int repeated_steps = 0;      // of the iterations: repeated at the same potential (eig_noise_ratio)
+  int direct_iterations = 0;   // of the iterations: direct minimisation (ScfOptions::direct_min)
   int start_guess = 0;         // the starting guess that was built (it may be a simpler one than asked for)
   bool xl_propagated = false;  // started from the propagated density (ScfOptions::restart_xl)
   bool xl_accepted = false;    // ... and stopped after restart_xl_steps steps, not by the tolerances
@@ -340,6 +356,12 @@ class ScfDriver {
 
  private:
   bool restarted_ = false;
+ public:  // (device lambdas)
+  // ScfOptions::direct_min after the SCF steps of run() (scf_direct.cu): from the current vectors with the
+  // occupations of d_weight_, until converged or opt.direct_min_iter iterations; fills res.
+  void direct_minimize(const ScfOptions& opt, ScfResult& res);
+
+ private:
   // The bands' relative occupations of the last run, and whether any was fractional: a restart after a
   // move begins with them (the eigensolver's convergence weights, search directions and search block of
   // its first solve), as a cold start cannot.
