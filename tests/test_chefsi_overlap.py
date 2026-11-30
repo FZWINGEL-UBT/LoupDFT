@@ -91,3 +91,32 @@ def test_chefsi_with_paw_iron_reaches_the_lobpcg_energy():
     occ = ref["occupations"] > 1e-6
     assert np.abs((r["eigenvalues"] - ref["eigenvalues"])[occ]).max() < 1e-8
     assert np.abs(f["forces"] - fref["forces"]).max() < 1e-7
+
+
+@pytest.mark.parametrize("case", ["norm-conserving", "ultrasoft"])
+def test_chefsi_with_real_wavefunctions_at_gamma_equals_complex_ones(case):
+    k, w = util.monkhorst_pack(1, 1, 1)
+    if case == "norm-conserving":
+        st = util.triclinic_sio()
+        build, args = dict(ecut=12.0, xc="pbe", nbands=14), dict(TIGHT)
+    else:  # Au2, the cell of tests/test_ultrasoft.py
+        st = dict(cell=5.7525 * np.eye(3), species=[util.upf("Au_us")], atom_species=[0, 0],
+                  frac=np.array([[0, 0, 0], [0.52, 0.47, 0.5]]))
+        build = dict(ecut=12.5, ecut_rho=100.0, xc="lda_pz", nbands=18, smearing="marzari-vanderbilt")
+        args = dict(smearing_width=0.02, **TIGHT)
+    out = {}
+    for rg in (1, 0):
+        with System(kpts=k, weights=w, symmetry=False, precision="double", eigensolver="chefsi", chefsi_degree=0,
+                    real_gamma=rg, **build, **st) as s:
+            assert s.get_i("real_gamma") == rg
+            r = s.scf(**args, eig_iter=1)
+            assert r["converged"]
+            out[rg] = (r, s.forces_and_stress())
+    (r1, d1), (r0, d0) = out[1], out[0]
+    assert abs(r1["energy"] - r0["energy"]) < 1e-9, r1["energy"] - r0["energy"]
+    assert np.abs(d1["forces"] - d0["forces"]).max() < 1e-7
+    assert np.abs(d1["stress"] - d0["stress"]).max() < 1e-9
+    # and against LOBPCG with real wavefunctions
+    with System(kpts=k, weights=w, symmetry=False, precision="double", real_gamma=1, **build, **st) as s:
+        ref = s.scf(**args)
+    assert abs(r1["energy"] - ref["energy"]) < 1e-9, r1["energy"] - ref["energy"]

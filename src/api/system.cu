@@ -387,9 +387,11 @@ void System::commit() {
                                     false, params.ecut_rho);
   {
     const bool at_gamma = kfrac.size() == 1 && kfrac[0][0] == 0.0 && kfrac[0][1] == 0.0 && kfrac[0][2] == 0.0;
-    const bool can = at_gamma && params.eigensolver == "lobpcg" && params.tau_gradient_form == 0;
+    const bool can = at_gamma && (params.eigensolver == "lobpcg" || params.eigensolver == "chefsi") &&
+                     params.tau_gradient_form == 0;
     LDFT_REQUIRE(params.real_gamma != 1 || can,
-                 "real_gamma = 1 needs the single k-point Gamma, the lobpcg eigensolver and tau_gradient_form = 0");
+                 "real_gamma = 1 needs the single k-point Gamma, the lobpcg or chefsi eigensolver and "
+                 "tau_gradient_form = 0");
     gamma_real = can && params.real_gamma != 0;
     if (gamma_real) basis_g = std::make_unique<PwBasis>(*basis, PwBasis::HalfOf{});
   }
@@ -573,7 +575,7 @@ void System::commit() {
     }
   }
   else if (params.eigensolver == "davidson") davidson = std::make_unique<Davidson>(*dev, *ham, nbands);
-  else if (params.eigensolver == "chefsi") davidson = std::make_unique<Chefsi>(*dev, *ham, nbands, params.chefsi_degree);
+  else if (params.eigensolver == "chefsi") davidson = std::make_unique<Chefsi>(*dev, *ham_scf, nbands, params.chefsi_degree);
   else LDFT_FAIL("unknown eigensolver '" << params.eigensolver << "'");
   if (solver32) solver32->set_fp32_ritz(params.fp32_ritz != 0);
   if (solver32) solver32->set_search_metric(params.search_metric);

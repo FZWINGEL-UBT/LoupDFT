@@ -8,6 +8,7 @@ Cases:
   si512_nb1100  Si, 4x4x4 conventional cells, norm-conserving, 1100 bands at one general k-point
                 (complex vectors for both solvers), 8 Ha
   si216_nb1000  Si216 with 1000 bands (568 of them empty) at one general k-point, 10 Ha
+  si216_nb1000_8ha  the same at 8 Ha (LOBPCG's ten blocks then fit a 20 GiB card)
 Variants: LOBPCG (the default, mixed precision), LOBPCG in double precision, CheFSI with the adaptive degree.
 """
 import argparse
@@ -74,6 +75,7 @@ def cases():
     out["au32_us"] = au32
     out["si512_nb1100"] = lambda: si((4, 4, 4), 1100, 8.0)
     out["si216_nb1000"] = lambda: si((3, 3, 3), 1000, 10.0)
+    out["si216_nb1000_8ha"] = lambda: si((3, 3, 3), 1000, 8.0)
     return out
 
 

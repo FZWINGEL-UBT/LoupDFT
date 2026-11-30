@@ -24,6 +24,7 @@ Chefsi::Chefsi(Device& dev, Hamiltonian& ham, int nband, int degree)
   z_ = ar.alloc_zero<c64>(n);
   hx_ = ar.alloc_zero<c64>(n);
   ov_ = ham.has_overlap();
+  real_ = ham.basis().gamma_half();
   if (ov_) {
     sx_ = ar.alloc_zero<c64>(n);
     ham.enable_s_inv();
@@ -40,7 +41,7 @@ void Chefsi::randomize(unsigned seed) {
 std::vector<double> Chefsi::upper_bounds(int steps, unsigned seed) {
   // Lanczos on one vector per channel; bound = Gershgorin bound of the tridiagonal matrix + last beta.
   const PwBasis& basis = ham_.basis();
-  const int nks = nks_, npw = npw_, nk = basis.nk();
+  const int nks = nks_, npw = npw_;
   ArenaScope scope(dev_.arena());
   Arena& ar = dev_.arena();
   const i64 n = static_cast<i64>(nks) * npw;
@@ -48,23 +49,9 @@ std::vector<double> Chefsi::upper_bounds(int steps, unsigned seed) {
   c64* vp = ar.alloc_zero<c64>(n);
   c64* w = ar.alloc<c64>(n);
   double* d_s = ar.alloc<double>(nks);
-  {
-    std::vector<c64> h(static_cast<std::size_t>(n), c64{0.0, 0.0});
-    std::mt19937_64 gen(seed + 7919u);
-    std::normal_distribution<double> dist(0.0, 1.0);
-    for (int ks = 0; ks < nks; ++ks) {
-      const int m = basis.npw(ks % nk);
-      double nrm = 0.0;
-      for (int g = 0; g < m; ++g) {
-        c64 c{dist(gen), dist(gen)};
-        h[static_cast<std::size_t>(ks) * npw + g] = c;
-        nrm += norm2(c);
-      }
-      nrm = 1.0 / std::sqrt(nrm);
-      for (int g = 0; g < m; ++g) h[static_cast<std::size_t>(ks) * npw + g] = h[static_cast<std::size_t>(ks) * npw + g] * nrm;
-    }
-    dev_.upload(v, h.data(), h.size() * sizeof(c64));
-  }
+  random_start(dev_, basis, nks, 1, seed + 7919u, v);
+  reduce_rows(dev_, nks, npw, [=] __device__(i64 ks, i64 g) { return norm2(v[ks * npw + g]); }, d_s);
+  parallel_for(dev_, n, [=] __device__(i64 i) { v[i] = v[i] * (1.0 / sqrt(d_s[i / npw])); });
   // With an overlap: Lanczos of S^-1 H in the S inner product (sw holds S w for the norms)
   c64* sw = ov_ ? ar.alloc<c64>(n) : nullptr;
   auto s_norm2 = [&](c64* a, double* out) {  // out[ks] = a^H S a (or |a|^2)
@@ -151,21 +138,21 @@ EigenResult Chefsi::solve(const EigenOptions& opt) {
 
   // Rayleigh-Ritz of the current block: orthonormalise, H x, rotate; returns the residual maximum
   auto rayleigh_ritz = [&]() {
-    orthonormalize(dev_, x_, nks, nb, npw);
+    orthonormalize(dev_, x_, nks, nb, npw, real_);
     if (ov_) {
       ham_.apply_s(x_, sx_, nb);
-      orthonormalize_s(dev_, x_, sx_, nks, nb, npw);
+      orthonormalize_s(dev_, x_, sx_, nks, nb, npw, real_);
     }
     ham_.apply(x_, hx_, nb);
-    gemm_batched(dev_, 'C', 'N', nb, nb, npw, c64{1.0, 0.0}, x_, npw, sx, hx_, npw, sx, c64{0.0, 0.0}, hs, nb, sg, nks);
-    heev_batched(dev_, hs, nb, d_eps_, nks);
-    gemm_batched(dev_, 'N', 'N', npw, nb, nb, c64{1.0, 0.0}, x_, npw, sx, hs, nb, sg, c64{0.0, 0.0}, y_, npw, sx, nks);
-    gemm_batched(dev_, 'N', 'N', npw, nb, nb, c64{1.0, 0.0}, hx_, npw, sx, hs, nb, sg, c64{0.0, 0.0}, z_, npw, sx, nks);
+    wave_gemm(dev_, real_, 'C', 'N', nb, nb, npw, c64{1.0, 0.0}, x_, npw, sx, hx_, npw, sx, c64{0.0, 0.0}, hs, nb, sg, nks);
+    heev_batched(dev_, hs, nb, d_eps_, nks, real_);
+    wave_gemm(dev_, real_, 'N', 'N', npw, nb, nb, c64{1.0, 0.0}, x_, npw, sx, hs, nb, sg, c64{0.0, 0.0}, y_, npw, sx, nks);
+    wave_gemm(dev_, real_, 'N', 'N', npw, nb, nb, c64{1.0, 0.0}, hx_, npw, sx, hs, nb, sg, c64{0.0, 0.0}, z_, npw, sx, nks);
     dev_.sync();
     std::swap(x_, y_);
     std::swap(hx_, z_);
     if (ov_) {  // y_ (the old x) is free: rotate S x into it
-      gemm_batched(dev_, 'N', 'N', npw, nb, nb, c64{1.0, 0.0}, sx_, npw, sx, hs, nb, sg, c64{0.0, 0.0}, y_, npw, sx, nks);
+      wave_gemm(dev_, real_, 'N', 'N', npw, nb, nb, c64{1.0, 0.0}, sx_, npw, sx, hs, nb, sg, c64{0.0, 0.0}, y_, npw, sx, nks);
       dev_.sync();
       std::swap(sx_, y_);
     }

@@ -13,6 +13,8 @@
 // self-adjoint in the S inner product (S^-1 by Woodbury, Hamiltonian::apply_s_inv); the Rayleigh-Ritz step
 // orthonormalises plainly first (the filtered block is ill-conditioned), then in the S metric, and the
 // Lanczos bounds run in the S inner product. One more block (S x).
+// Real wavefunctions at Gamma (a Hamiltonian on the half sphere): the block products are real GEMMs
+// (wave_gemm) and the Rayleigh-Ritz problem is real symmetric.
 #pragma once
 #include <vector>
 
@@ -46,6 +48,7 @@ class Chefsi : public Eigensolver {
   c64 *x_, *y_, *z_, *hx_;
   c64* sx_ = nullptr;  // S x, with an overlap operator
   bool ov_ = false;
+  bool real_ = false;  // real wavefunctions at Gamma (the Hamiltonian's basis is a half sphere)
   double* d_eps_;
   std::vector<double> eps_;
   bool have_ritz_ = false;

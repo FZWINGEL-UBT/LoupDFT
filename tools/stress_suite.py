@@ -226,7 +226,9 @@ def cases():
     b_lfp, r_lfp = metal(0.005)
     out.append(Case("lifepo4_u", 2, lifepo4, 25.0, (1, 2, 2), nspin=2,
                     build=dict(b_lfp, **{"hubbard_u:1": 0.16, "hubbard_shell:1": "3D"}),
-                    run=dict(r_lfp, mix_alpha=0.4, **{"start_mag:1": 0.25}), nsym_min=8))
+                    run=dict(r_lfp, mix_alpha=0.4, **{"start_mag:1": 0.25}), nsym_min=1))
+    # (nsym_min 1: Pnma's eight operations do not reduce the 1x2x2 mesh, whose four points are each their own
+    # star, and the engine drops the operations of a mesh they do not reduce; spglib and the finder agree on 8)
     # tier 3
     b_al, r_al = metal(0.01)
     # (the default 26 bands for 36 electrons leave the highest filled to 1.3e-3 at a k-point: too few)
