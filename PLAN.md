@@ -179,6 +179,8 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   to be built.
 - (Decided 30 Nov.) Licence: MIT, as LoupMD's own code (`LICENSE`, the same text and holder). Nothing
   third-party is bundled: simple-dftd3, PySCF's Libxc and spglib are imported packages.
+- (Decided 30 Nov, late.) Tier 5 is not run in full: ACWF is not needed for labelling machine-learned
+  potentials (section 9).
 - The ACWF reference data for tier 5: allowed and downloaded on 30 Nov (the all-electron averages and the
   960 structures, from github.com/aiidateam/acwf-verification-scripts; `.scratch/acwf`, and
   `/mnt/homes/zwingel/loupdft/acwf` on the workstations).
@@ -347,6 +349,11 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   - direct minimisation with DFT+U; it converges the LiFePO4 cell;
   - the Al/SiO2 superlattice in tier 3 (20 steps);
   - tier 5's driver and a first slice of the ACWF set; most of the set does not fit a 20 GiB card.
+
+  Night of 30 Nov (section 9):
+  - k-points in windows with the wavefunctions in host memory (`k_window`), approved by the owner;
+  - tier 5 then stopped by the owner (ACWF is not needed for the potentials' labels): the queued run
+    cancelled, the driver and 104 results kept.
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -2040,6 +2047,46 @@ Full suite on the tree: 603 passed (leeloo).
     fit) is running.
   - The table has 72 elements, the JTH PAW table about as many: the blueprint's 96 are out of reach
     with the data sets at hand whatever the engine does.
+  - **The slice at 0.10 1/A** (murphy, the same 10 elements, resident): 82 equations of state, 18 did not
+    fit (X2O3 and X2O5); median nu 0.168, 27% below 0.10, 73% below 0.33. Its metals are not to be
+    trusted: Cu comes out at nu 1.4 to 2.2 with V0 off by -1.7% (BCC) and +2.0% (FCC), Li at 0.50 to 0.69
+    where the protocol's mesh gave 0.09 to 0.13, and Li-X2O3's fit leaves 6 meV. A looser mesh with a
+    Fermi-Dirac width of 0.0045 Ry is noise, read so from the opposite signs between phases; the run at
+    0.06 that would confirm it was not made (below). The insulating oxides are 0.02 to 0.45.
+  - **Tier 5 is not run in full, by the owner's decision of 30 Nov.** ACWF verifies codes and
+    pseudopotential tables against all-electron results on artificial cubic crystals; it is not a data
+    set of the machine-learned potentials the engine labels for, and what it measures here is mostly
+    the table, not the engine (whose energies, forces and stresses are gated against QE and finite
+    differences). The run of the 78 cases with k-point windows was queued behind the other session's
+    workstation jobs and cancelled before it started. `tools/acwf.py` and the 104 results stay
+    (`/mnt/homes/zwingel/loupdft/acwf/results_dojo04*.json`); its use from here on: a slice over the
+    elements of a labelling campaign, to choose between pseudopotential tables.
+
+### k-points in windows (30 Nov 2026, night; `56127c3`)
+
+The owner's answer to tier 5 not fitting the card: "Yes go ahead" with k-points that are not all resident.
+Full suite: 608 passed (leeloo).
+
+- **What it is** (`k_window`, `src/solvers/kwindows.*`). The wavefunctions of all k-points live in host
+  memory; the device holds a window of consecutive k-points. The basis of the window is a view of the
+  full basis's device arrays that moves (`PwBasis::move_window`), the projector table is rebuilt for it
+  (`NonlocalProjectors::rebuild`), and the solver (LOBPCG, double precision), the Hamiltonian and the
+  density builder have the window's size. An SCF step is two passes: the eigensolve per window, then,
+  with the occupations of all k-points, the density (and tau) per window. Device memory grows with the
+  number of k-points only through the basis arrays (36 bytes per plane wave and k-point). The last
+  window starts at nk - n: its overlap is solved twice and counted once.
+- **What it gives up.** Energies only: forces, stress, restarts from wavefunctions, DFT+U, ultrasoft and
+  PAW data sets and direct minimisation are refused with it. Two uploads and one download of every
+  vector per SCF step, and no single-precision phase.
+- **Check** (tests/test_kwindows.py): Si (36 k-points), fcc Al with Fermi-Dirac smearing, spin-polarised
+  LiF with r2SCAN, in windows of 1, 3, 4 and nk - 1 against the resident run: energy within 1e-9 Ha,
+  eigenvalues and occupations 1e-7. A window of at least nk is the resident mode.
+- **Use.** Built for the ACWF meshes, which then were not run (tier 5, above): tested, but with no
+  production run behind it, and no timing on a workstation.
+- **Step counts.** The same 13 steps as the resident run on Si from a random start (windows of 1 and 3).
+  A second SCF on the same system took 13 / 14 steps with windows of 3 and 28 / 16 with windows of 1,
+  against 13 resident (local card, counts only): each window stops its solve at its own residual, so
+  the k-points are less evenly converged than when they iterate together. Not looked into further.
 
 ## 10. Next stage (written 28 Nov 2026, evening)
 
@@ -2476,6 +2523,7 @@ Sections 4, 9 and 10 hold the evidence.
 | Static VRAM arena, no allocation per step | built (`src/core/arena.*`; a checked mode for compute-sanitizer since 29 Nov) |
 | Unified padded [N_kspin, N_band_pad, N_pw_pad] layout | built (the L2 plane-wave layout) |
 | Multi-structure batching | partly: several systems at once from host threads (`loupdft.concurrent`), not packed into one launch |
+| (not in the blueprint) k-points beyond the card's memory | built as windows of k-points with the wavefunctions in host memory (`k_window`, section 9): energies only, norm-conserving. A deviation from "100% VRAM-resident", approved by the owner on 30 Nov for the ACWF meshes |
 | CUDA Graphs | not built: between launches the host still reads eigenvalues and solves small factorisations |
 | Pruned FFTs with the V_loc psi product fused | built with cuFFT and generated register kernels for the x transforms (cuFFTDx not approved) |
 | Fused PBE and r2SCAN XC kernels in FP64 | built (generated), gated against Libxc 7 |
@@ -2539,7 +2587,7 @@ The blueprint's four PAW regimes have not been run:
 | Dudarev DFT+U energy, potential, forces and stress, with S under PAW | built, against QE 7.6 (atomic and ortho-atomic projectors) |
 | Six-layer graph, one class per file | built |
 | Gates G0 to G6 | passed, except G0 for the pruned FFT (section 4) |
-| Stress-test suite (five tiers) | partly. Tiers 1 and 4: 78 of 78. Tier 2: 47 of 48; LiFePO4 with U fails its finite-difference check (one cell's SCF does not converge; direct minimisation converges it, too slowly for the check). Tier 3: no case under the gate of 20 SCF steps: the Al/SiO2 superlattice 20, Al(100) 22, Pt(111)+CO 39. Tier 5: `tools/acwf.py` with the ACWF data; of a first slice 22 equations of state ran (median nu 0.142 with PseudoDojo 0.4) and 78 did not fit a 20 GiB card with every k-point resident; the data sets at hand cover 72 of the 96 elements (section 9) |
+| Stress-test suite (five tiers) | partly. Tiers 1 and 4: 78 of 78. Tier 2: 47 of 48; LiFePO4 with U fails its finite-difference check (one cell's SCF does not converge; direct minimisation converges it, too slowly for the check). Tier 3: no case under the gate of 20 SCF steps: the Al/SiO2 superlattice 20, Al(100) 22, Pt(111)+CO 39. Tier 5: the driver is built (`tools/acwf.py`, with k-point windows for what does not fit the card) and not run in full, by the owner's decision of 30 Nov (not needed for labelling machine-learned potentials): 22 equations of state at ACWF's mesh (median nu 0.142 with PseudoDojo 0.4) and 82 at a looser one; the data sets at hand cover 72 of the 96 elements (section 9) |
 
 The ten silent failure modes:
 
