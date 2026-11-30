@@ -158,6 +158,13 @@ CASES = {
                                       species=[util.upf("Li")], atom_species=[0], frac=np.zeros((1, 3))),
                          8, 16.0, (3, 3, 3), 2, dict(smearing="gaussian", smearing_width=0.02, mix_alpha=0.5,
                                                       **{"start_mag:0": 0.4})),
+    # The blueprint's silent failure 1: spin-polarised meta-GGA forces and stress on an antiferromagnet
+    # with unequal moments (distorted AFM-II FeO, a net moment of 0.006). Measured 30 Nov 2026: the
+    # extrapolated force quotient 1.2e-10 Ha/Bohr, the stress quotient 1.9e-8 Ha/Bohr^3 from the analytic
+    # values. Before tau was mixed with the density (mix_tau) its SCF did not converge.
+    "feo_afm": (lambda: util.feo_afm(distort=True), 20, 20.0, (2, 2, 2), 2,
+                dict(smearing="marzari-vanderbilt", smearing_width=0.01, mix_alpha=0.4,
+                     **{"start_mag:0": 0.5, "start_mag:1": -0.5})),
 }
 
 
@@ -179,7 +186,7 @@ def ground_state(st, nb, ecut, mesh, nspin, extra):
         return r, fs
 
 
-@pytest.mark.parametrize("name", ["si", "lif_nlcc", "triclinic_sio"])
+@pytest.mark.parametrize("name", ["si", "lif_nlcc", "triclinic_sio", "feo_afm"])
 def test_r2scan_forces_match_finite_differences(name):
     make, nb, ecut, mesh, nspin, extra = CASES[name]
     st = make()
@@ -245,6 +252,31 @@ def test_r2scan_with_symmetry_and_in_mixed_precision_gives_the_same_state():
         assert abs(r["energy"] - r0["energy"]) < 2e-8, key
         assert np.abs(f["forces"] - f0["forces"]).max() < 1e-7, key
         assert np.abs(f["stress"] - f0["stress"]).max() < 1e-8, key
+
+
+def test_antiferromagnetic_feo_with_symmetry_equals_without():
+    # The blueprint's silent failure 4 on an antiferromagnet: the two Fe sublattices are different species,
+    # so the group is AFM-II's 12 operations (the rock salt's 48 would map the up moments onto the down ones
+    # and average the order away). Measured 30 Nov 2026: 4 k-points against 8; the energy 1.3e-13 Ha, the
+    # forces 1.1e-10 Ha/Bohr, the stress 9e-13 Ha/Bohr^3 apart.
+    st = util.feo_afm()
+    run = dict(scf_etol=1e-12, scf_rtol=1e-10, scf_max_iter=200, smearing_width=0.01, mix_alpha=0.4,
+               **{"start_mag:0": 0.5, "start_mag:1": -0.5})
+    k, w = util.monkhorst_pack(2, 2, 2)
+    out = {}
+    for sym in (True, False):
+        mesh = dict(kmesh=(2, 2, 2), symmetry=True) if sym else dict(kpts=k, weights=w, symmetry=False)
+        with System(ecut=20.0, xc="r2scan", nbands=20, nspin=2, smearing="marzari-vanderbilt", **mesh, **st) as s:
+            r = s.scf(**run)
+            assert r["converged"]
+            out[sym] = (r, s.forces_and_stress(), s.get_i("nk"), s.get_i("nsym"))
+    (r1, f1, nk1, nsym1), (r0, f0, nk0, _) = out[True], out[False]
+    assert nsym1 == 12 and nk1 < nk0
+    assert abs(r0["magnetization"]) < 1e-3 and r0["abs_magnetization"] > 6.0  # the order survives
+    assert abs(r1["energy"] - r0["energy"]) < 1e-10
+    assert abs(r1["abs_magnetization"] - r0["abs_magnetization"]) < 1e-8
+    assert np.abs(f1["forces"] - f0["forces"]).max() < 1e-8
+    assert np.abs(f1["stress"] - f0["stress"]).max() < 1e-10
 
 
 @pytest.mark.parametrize("precision", ["double", "mixed"])
@@ -319,13 +351,16 @@ def test_r2scan_keeps_the_hamiltonian_bounded_where_its_v_tau_diverges(precision
     # images the density is 1e-9, its gradient vanishes and one orbital dominates: r2SCAN's v_tau is -34
     # there, -(1/2) div ((1 + v_tau) grad) is negative, and without a bound the eigensolver found states at
     # -8 Ha: SCF energies of +40 Ha between steps and no convergence in 160 steps. With the bound
-    # (mgga_vtau_floor = -0.9) the calculation converges like any other.
+    # (mgga_vtau_floor = -0.9) the calculation converges like any other. Steps (30 Nov 2026): 15 in double
+    # precision; in mixed precision 19 with each step's output tau taken whole, 20 (sm_120) to 29 (sm_89)
+    # with tau mixed: where the floor acts the functional is not stationary, the energy moves by 5e-8 Ha at a
+    # density error of 1e-7, and the single-precision noise walks the last steps about etol.
     st, direction = h2_box(16.0)
     build = dict(ecut=36.0, xc="r2scan", nbands=3, precision=precision)
     run = dict(scf_etol=1e-9, scf_rtol=1e-7, scf_max_iter=60, mix_alpha=0.35)
     with System(**build, **st) as s:
         r = s.scf(**run)
-        assert r["converged"] and r["iterations"] <= 30
+        assert r["converged"] and r["iterations"] <= (20 if precision == "double" else 40)
         history = s.array("energy_history", np.float64, (r["iterations"],))
         assert np.all(history[4:] < r["energy"] + 1e-3)  # no excursion to a state of high kinetic energy
         vtau = s.array("vtau", np.float64, (s.nfft,))

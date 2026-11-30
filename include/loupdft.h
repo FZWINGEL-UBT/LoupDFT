@@ -68,11 +68,12 @@ int ldft_system_commit(ldft_system* s);
 
 /* Self-consistent field calculation with the current parameters. Results are read with the getters:
  * reals energy (free energy, Ha), e_one, e_hartree, e_xc, e_local, e_ewald, smearing_term, fermi, rho_err,
- * magnetization; integers scf_converged, scf_iterations, h_applications; arrays eigenvalues and
- * occupations [nks][nbands], rho and veff [nspin][nfft].
+ * tau_err (meta-GGA), magnetization; integers scf_converged, scf_iterations, h_applications; arrays
+ * eigenvalues and occupations [nks][nbands], rho and veff [nspin][nfft].
  * Parameters: smearing (none, gaussian, fermi-dirac, methfessel-paxton, marzari-vanderbilt),
  * smearing_width (Ha), scf_max_iter, scf_etol (Ha/atom), scf_rtol, mix_alpha, mix_alpha_mag, mix_kerker_q0,
- * mix_history, mix_ldos, mix_diel_eps (0: off, < 0: automatic), mix_diel_ktf (Bohr^-1), mix_diel_local,
+ * mix_history, mix_tau (meta-GGA: 1 tau mixed with the density, 0 taken from the last output), mix_ldos,
+ * mix_diel_eps (0: off, < 0: automatic), mix_diel_ktf (Bohr^-1), mix_diel_local,
  * eig_iter, seed, verbose, start_mag:<species>. After the SCF: reals mix_kerker_q0_used, mix_alpha_used,
  * mix_diel_eps_used, integer mix_diel_local_used (the automatic choices resolved). */
 int ldft_system_scf(ldft_system* s);

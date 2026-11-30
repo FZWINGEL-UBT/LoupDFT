@@ -92,6 +92,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "fft_batch") params.fft_batch = v;
   else if (key == "scf_max_iter") params.scf.max_iter = v;
   else if (key == "mix_history") params.scf.mixer.history = v;
+  else if (key == "mix_tau") params.scf.mix_tau = v != 0;
   else if (key == "mix_ldos") params.scf.mixer.ldos = v;
   else if (key == "mix_ldos_model") params.scf.mixer.ldos_model = v;
   else if (key == "mix_diel_local") params.scf.mixer.diel_local = v;
@@ -1039,6 +1040,7 @@ double System::get_d(const std::string& key) const {
   if (key == "smearing_term") return last_scf.smearing_term;
   if (key == "fermi") return last_scf.fermi;
   if (key == "rho_err") return last_scf.rho_err;
+  if (key == "tau_err") return last_scf.tau_err;
   if (key == "scf_de") return last_scf.de;
   if (key == "eig_residual") return last_scf.eig_residual;
   if (key == "magnetization") return last_scf.magnetization;

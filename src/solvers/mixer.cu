@@ -7,6 +7,16 @@
 
 namespace ldft {
 
+namespace {
+constexpr int kPassengerFuse = 16;  // history slots of one passenger update pass
+struct PassengerSlots {
+  const double* hx[kPassengerFuse];
+  const double* hr[kPassengerFuse];
+  double g[kPassengerFuse];
+  int m;
+};
+}  // namespace
+
 MixerOptions resolve_mixer(const MixerOptions& opt, double gmin, bool fixed_occupations, double vacuum) {
   MixerOptions o = opt;
   if (o.diel_eps < 0)
@@ -27,8 +37,9 @@ double diel_eps_from_gap(const MixerOptions& opt, double gap) {
   return std::min(opt.diel_eps_max, 1.0 + std::pow(opt.diel_gap_ref / gap, 0.92));
 }
 
-Mixer::Mixer(Device& dev, const PwBasis& basis, int ncomp, const MixerOptions& opt)
-    : dev_(dev), basis_(basis), ncomp_(ncomp), ng_(basis.ng()), opt_(opt), len_(static_cast<i64>(ncomp) * basis.ng()) {
+Mixer::Mixer(Device& dev, const PwBasis& basis, int ncomp, const MixerOptions& opt, i64 passenger)
+    : dev_(dev), basis_(basis), ncomp_(ncomp), ng_(basis.ng()), opt_(opt), len_(static_cast<i64>(ncomp) * basis.ng()),
+      plen_(passenger) {
   LDFT_REQUIRE(opt.history >= 1, "mixer history must be at least 1");
   LDFT_REQUIRE(!(opt.diel_eps > 1.0 && opt.kerker_q0 > 0.0),
                "mixer: a Kerker filter and the dielectric model together (set one of mix_kerker_q0, mix_diel_eps)");
@@ -42,6 +53,61 @@ Mixer::Mixer(Device& dev, const PwBasis& basis, int ncomp, const MixerOptions& o
   last_x_ = ar.alloc_zero<c64>(len_);
   last_r_ = ar.alloc_zero<c64>(len_);
   res_ = ar.alloc_zero<c64>(len_);
+  if (plen_ > 0) {
+    hist_px_ = ar.alloc_zero<double>(opt.history * plen_);
+    hist_pr_ = ar.alloc_zero<double>(opt.history * plen_);
+    last_px_ = ar.alloc_zero<double>(plen_);
+    last_pr_ = ar.alloc_zero<double>(plen_);
+    pres_ = ar.alloc_zero<double>(plen_);
+  }
+}
+
+void Mixer::passenger_record(bool write, int newest) {
+  LDFT_REQUIRE(p_in_ && p_out_ && p_next_, "mixer: a passenger is declared but its vectors are not set");
+  const double *in = p_in_, *out = p_out_;
+  double *res = pres_, *last_x = last_px_, *last_r = last_pr_;
+  double* hx = hist_px_ + newest * plen_;
+  double* hr = hist_pr_ + newest * plen_;
+  parallel_for(dev_, plen_, [=] __device__(i64 i) {
+    const double x = in[i], r = out[i] - x;
+    res[i] = r;
+    if (write) {
+      hx[i] = x - last_x[i];
+      hr[i] = r - last_r[i];
+    }
+    last_x[i] = x;
+    last_r[i] = r;
+  });
+}
+
+void Mixer::passenger_combine(const double* gamma, int m) {
+  const double alpha = opt_.alpha;
+  const double* from = p_in_;
+  double *next = p_next_, *res = pres_;
+  int j0 = 0;
+  do {
+    PassengerSlots s{};
+    s.m = std::min(kPassengerFuse, m - j0);
+    for (int t = 0; t < s.m; ++t) {
+      s.hx[t] = hist_px_ + (j0 + t) * plen_;
+      s.hr[t] = hist_pr_ + (j0 + t) * plen_;
+      s.g[t] = gamma[j0 + t];
+    }
+    const bool last = j0 + s.m >= m;
+    const double* src = j0 == 0 ? from : next;
+    parallel_for(dev_, plen_, [=] __device__(i64 i) {
+      double x = src[i], r = res[i];
+      for (int t = 0; t < kPassengerFuse; ++t)
+        if (t < s.m) {
+          x -= s.hx[t][i] * s.g[t];
+          r -= s.hr[t][i] * s.g[t];
+        }
+      if (last) x += alpha * r;
+      next[i] = x;
+      res[i] = r;
+    });
+    j0 += s.m;
+  } while (j0 < m);
 }
 
 double Mixer::dot(const c64* a, const c64* b) const {
@@ -333,6 +399,7 @@ double Mixer::mix(const c64* x_in, const c64* x_out, c64* x_next, const std::vec
     last_x[i] = x;
     last_r[i] = r;
   });
+  if (plen_ > 0) passenger_record(write, newest);
   if (write) {
     for (std::size_t i = 0; i < na; ++i) {
       hist_ax_[newest][i] = (*aux_in)[i] - last_ax_[i];
@@ -436,6 +503,7 @@ double Mixer::mix(const c64* x_in, const c64* x_out, c64* x_next, const std::vec
   } else {
     combine(x_in, x_next, gamma.data(), m, true, 0.0, opt_.kerker_q0 * opt_.kerker_q0);
   }
+  if (plen_ > 0) passenger_combine(gamma.data(), m);
   if (aux) {
     std::vector<double> next = *aux_in;
     for (int j = 0; j < m; ++j)

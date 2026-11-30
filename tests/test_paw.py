@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from loupdft import qe
+from loupdft.pyref.ewald import strained
 from loupdft.system import System
 
 import util
@@ -345,6 +346,42 @@ def test_first_order_step_energies_end_at_the_exact_energy():
     assert h0[-1] == r0["energy"]
     assert 0 < np.abs(h0[:-1] - h1[:-1]).max() < 1e-2
     assert abs(h0[-2] - h1[-2]) < 1e-9
+
+
+def test_paw_stress_at_high_pressure_matches_quantum_espresso_and_the_energy():
+    # The blueprint's silent failure 3: Si2 compressed to a = 9.0 Bohr (V / V0 = 0.68); the bond (3.90 Bohr)
+    # leaves 0.08 Bohr between the augmentation spheres (r_c = 1.91 Bohr). The stress against QE 7.6 and
+    # against the free energy's derivative at constant basis (the same plane waves). Measured 30 Nov 2026:
+    # pressure 3.68e-3 Ha/Bohr^3 (108 GPa); against QE energy 2.4e-8 Ha, stress 3e-9; the difference 3.6e-9.
+    st = si2()
+    st["cell"] = util.fcc_primitive(9.0)
+    k, w = util.monkhorst_pack(2, 2, 2)
+
+    def run(structure, forces=True, basis_cell=None):
+        with System(kpts=k, weights=w, symmetry=False, basis_cell=basis_cell, **BUILD, **structure) as s:
+            r = s.scf(**TIGHT)
+            assert r["converged"]
+            return r, (s.forces_and_stress() if forces else None), s.fft_dims, s.get_d("volume")
+
+    r, f, fft, vol = run(st)
+    ref = qe.run(cell=st["cell"], species=st["species"], atom_species=st["atom_species"], frac=st["frac"],
+                 ecut=BUILD["ecut"], ecut_rho=BUILD["ecut_rho"], kpts=k, weights=w, xc="pbe", nbnd=BUILD["nbands"],
+                 fft=fft, forces=True, diagonalization="cg")
+    assert ref["converged"] and tuple(ref["fft"]) == tuple(fft)
+    sig = f["stress"]
+    assert np.trace(sig) / 3 > 3e-3  # compressed: a positive pressure above 88 GPa
+    assert abs(r["energy"] - ref["energy"]) < 1e-7, r["energy"] - ref["energy"]
+    mine = f["forces"] - f["forces"].mean(0)
+    assert np.abs(mine - ref["forces"]).max() < 2e-6, (mine, ref["forces"])
+    assert np.abs(sig - ref["stress"]).max() < 5e-8, (sig, ref["stress"])
+    rng = np.random.default_rng(7)
+    e = rng.standard_normal((3, 3))
+    e = 0.5 * (e + e.T) / np.abs(e).max()
+    h = 1e-3
+    ep = run({**st, "cell": strained(st["cell"], h * e)}, forces=False, basis_cell=st["cell"])[0]["energy"]
+    em = run({**st, "cell": strained(st["cell"], -h * e)}, forces=False, basis_cell=st["cell"])[0]["energy"]
+    de = (ep - em) / (2 * h)
+    assert abs(de / vol + (sig * e).sum()) < 1e-7, (de / vol, -(sig * e).sum())
 
 
 def test_paw_with_symmetry_reduced_k_points_equals_the_full_mesh():

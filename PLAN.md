@@ -302,6 +302,12 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
 
   Section 9 has the numbers. 572 tests (leto).
 
+  Later that day:
+  - tau mixed with the density's coefficients (`mix_tau`): AFM-II FeO with r2SCAN converges, where it
+    did not before;
+  - the remaining silent failures: 1 and 4 on FeO, 3 (PAW stress at 108 GPa against QE 7.6), 7 (Si216
+    at 104415 plane waves, `tools/check_precision_large.py`) and 9 (heavy damping).
+
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
 - **PW92 constants.** QE's `pw` / `pw_spin` use A = 0.031091, 0.015545, 0.016887 and f''(0) = 1.709921
@@ -1616,7 +1622,7 @@ The blueprint's MRCQR tier and the checks for its silent failures 5, 6, 8 and 10
   - memcheck: 168 reports, every one a CUDA API error from cuBLASLt's own kernel lookups inside
     `cublasLtDDDMatmulAlgoGetHeuristic` (`$__internal_*_$__cuda_sm20_div_u64 cannot be found in library`),
     none in the engine's kernels;
-  - racecheck: pending.
+  - racecheck (murphy, `--racecheck-report hazard`): 0 hazards, neither errors nor warnings.
 
   The energies under the sanitizers equal those of plain runs to all 12 printed digits.
 - **Egg-box and translations** (`tests/test_silent_failures.py`, Si with k-points, triclinic SiO at Gamma,
@@ -1640,6 +1646,73 @@ The blueprint's MRCQR tier and the checks for its silent failures 5, 6, 8 and 10
 
   The estimate (one small kernel and a download) costs 50 µs a call: Si64's 6 single-precision calls take
   9.09 ms against 8.79 ms. Si64's SCF never reached tier 1: its profile has no MRCQR timer.
+- **tau mixed with the density.** Blueprint, Track 4; the cell is AFM-II FeO (Fe of alternate (111)
+  planes as two species), NC Fe and O, r2SCAN, 20 Ha, 2x2x2 k-points, cold smearing 0.01 Ha.
+  - The failure: the SCF oscillated with period two (energies alternating by 0.05 Ha, the density error
+    3e-2 / 1.5e-2) and did not converge in 300 steps. PBE on the same cell converged in 28.
+  - The cause: each step paired the mixed density with the last output's tau, taken whole.
+  - The fix: tau now rides along on the device with the density's Anderson coefficients and the plain
+    step (`mix_tau`, `Mixer::set_passenger`). Its residual int |tau_out - tau_in| / int tau must also
+    fall below 10 rtol. FeO then converges in 27 steps (31 in mixed precision).
+  - The other r2SCAN cells of the tests are within a step either way (Si, LiF, triclinic SiO,
+    spin-polarised Li, the Li slab, triplet O2, H2 in a 16 Bohr box). The exception is H2 in a 10 Bohr
+    box at tight tolerances in mixed precision: 23 steps become 36; in double precision 44 become 42.
+  - Measuring tau's residual in the inner products as well, with weights 0.1 to 10, gained nothing, so
+    it was not kept.
+  - The instability is linear: tau must be mixed at every density error. Mixing it only while the
+    density error was above a threshold and taking it whole below (leeloo, sm_89, steps double / mixed;
+    200 is the limit):
+
+    | cell | tau whole | tau mixed | whole below 1e-3 | 1e-4 | 1e-5 | 1e-6 |
+    |---|---|---|---|---|---|---|
+    | AFM-II FeO | 200 / 200 | 27 / 31 | 200 / 200 | 200 / 200 | 184 / 200 | 126 / 180 |
+    | FeO, distorted | 200 / 200 | 34 / 34 | 200 / 200 | 200 / 200 | 200 / 200 | 200 / 200 |
+    | spin-polarised Li | 15 / 15 | 15 / 16 | 15 / 16 | 16 / 16 | 15 / 16 | 15 / 16 |
+    | H2, 16 Bohr box | 15 / 19 | 15 / 29 | 14 / 17 | 16 / 19 | 15 / 17 | 15 / 23 |
+    | H2, 10 Bohr box | 44 / 23 | 43 / 39 | 44 / 43 | 43 / 44 | 44 / 37 | 44 / 39 |
+
+    So there is no option for it. The cost is H2 in the 16 Bohr box in mixed precision (19 steps become
+    20 on sm_120, 29 on sm_89, the energy within 2e-8 Ha of double precision): where the v_tau floor
+    acts, the functional is not stationary, its energy moves by 5e-8 Ha at a density error of 1e-7, and
+    the single-precision noise walks the last steps around etol. Its test allows 40 steps.
+  - Wall times with r2SCAN (murphy, two rounds of two warm runs, the same build with `mix_tau` 0 and 1):
+    Si64 0.926 -> 0.920 s (10 steps each); LiF64 1.502 -> 1.449 s (11 steps, H applications per band
+    35.1 -> 34.5).
+- **Automatic damping, measured and dropped.** The detector: when the energy change of three
+  double-precision steps in a row alternated in sign and the density error had not halved over two steps
+  (and was above 1000 rtol), it halved the charge and magnetisation steps (down to 0.05) and restarted the
+  history.
+  - On ordinary cells it never acted (Si, triclinic SiO, bulk Al, spin-polarised bcc Fe).
+  - Where it acted, it cost steps: a Li slab of 8 layers mixed at alpha 0.9 without the LDOS term went
+    from 36 to 51 steps, one of 14 layers at 0.6 from 52 to 53. The Anderson history had been damping the
+    oscillation already, and the restart threw that history away.
+  - On FeO with tau taken whole it halved the steps three times and the SCF still oscillated: the
+    overshoot was in tau, which a density step does not damp.
+- **The FeO checks (silent failures 1 and 4, `tests/test_mgga.py`):**
+  - with symmetry, the AFM-II group of 12 operations: 4 k-points against 8; energy 1.3e-13 Ha, forces
+    1.1e-10 Ha/Bohr, stress 9e-13 Ha/Bohr^3 from the run without symmetry;
+  - the distorted cell (net moment 0.006, |m| 7.17): the Richardson-extrapolated force quotient within
+    1.2e-10 Ha/Bohr, the stress quotient at constant basis within 1.9e-8 Ha/Bohr^3.
+- **PAW stress at high pressure (silent failure 3, `tests/test_paw.py`):** Si2 compressed to a = 9.0 Bohr
+  (V/V0 = 0.68, 108 GPa), its augmentation spheres 0.08 Bohr apart. Against QE 7.6 the energy is 2.4e-8 Ha
+  and the stress 3e-9 Ha/Bohr^3 apart; the stress quotient at constant basis is within 3.6e-9.
+- **Mixed precision at 100k plane waves (silent failure 7, `tools/check_precision_large.py`, murphy).**
+  Si216 with displacements at 18 Ha (104415 plane waves, 518 bands, Gamma), 15 steps each. Mixed and
+  double precision agree to 2.2e-12 eV/atom in the energy, 1.9e-8 eV/A in the forces, 8.6e-14 Ha/Bohr^3
+  in the stress and 1.3e-11 Ha in the occupied eigenvalues. The SCF takes 25.6 s mixed against 183 s in
+  double precision.
+- **Heavy damping (silent failure 9, `tests/test_silent_failures.py`).** Displaced Al, cold smearing
+  0.02 Ha. Under heavy damping, an energy-only stop (scf_rtol out of the way) left the density error at
+  6e-5 to 2e-4 and the forces 1e-5 to 4e-5 Ha/Bohr off; the energies were within 1e-9 to 9e-9 Ha of the
+  converged one, inside the energy tolerance, so only the forces showed it. With the residual criterion
+  the forces are within 2.4e-7.
+
+  | mixing | energy-only stop | with the residual |
+  | --- | --- | --- |
+  | plain, alpha 0.1 | 19 steps | 29 steps |
+  | plain, alpha 0.05 | 19 steps | 43 steps |
+  | plain, alpha 0.02 | 69 steps | 315 steps |
+  | Anderson (history 8), alpha 0.02 | 17 steps | 30 steps |
 
 ## 10. Next stage (written 28 Nov 2026, evening)
 
@@ -2096,7 +2169,7 @@ Sections 4, 9 and 10 hold the evidence.
 | Blueprint item | State |
 | --- | --- |
 | Block Davidson | built (an option); LOBPCG is the default (section 5) |
-| CheFSI with Lanczos bounds and adaptive degree for N_b > 1000; S^-1 by Woodbury under PAW | partly: CheFSI with a fixed degree, norm-conserving only; no Lanczos bounds, adaptive degree or Woodbury inverse |
+| CheFSI with Lanczos bounds and adaptive degree for N_b > 1000; S^-1 by Woodbury under PAW | partly: CheFSI with Lanczos upper bounds (10 steps a channel, `Chefsi::upper_bounds`) and a fixed degree, norm-conserving only; no adaptive degree or Woodbury inverse |
 | Grassmann (direct minimisation) fallback | not built |
 | MRCQR and the four-tier orthogonalisation ladder | built in three tiers (section 5): Cholesky QR twice, MRCQR with a trigonometric sketch in FP64 and its QR on the host, a shifted Cholesky QR; no Householder tier. Gated in tests/test_g0_ladder.py |
 | ML-initialised density (ELECTRAFI, AugNet) | not built: needs trained models (blueprint: optional, Phase 4) |
@@ -2105,8 +2178,8 @@ Sections 4, 9 and 10 hold the evidence.
 | LDOS + dielectric preconditioned mixing | built (a GMRES solve; LDOS for metals with long cells, Resta's model for insulators with vacuum) |
 | Metric-weighted Anderson (q1), Tikhonov, restart on an ill-conditioned history | built (history 8) |
 | Charge and magnetisation mixed apart | built (`alpha_mag`) |
-| Automatic damping on oscillating slabs | not built |
-| tau and PAW rho_ij mixed with the density's coefficients | partly: Hubbard occupations and the PAW becsum as auxiliary vectors; tau is not mixed |
+| Automatic damping on oscillating slabs | built another way: the LDOS preconditioner takes the slabs (Al(001), 9 layers: 13 steps against 34 without it). A detector that halved the steps when the energy change alternated in sign was built and measured; it cost steps (section 9) and was dropped |
+| tau and PAW rho_ij mixed with the density's coefficients | built: the Hubbard occupations and the PAW becsum are auxiliary vectors; since 30 Nov tau rides along on the device (`mix_tau`), which made AFM-II FeO with r2SCAN converge (section 9) |
 
 ### Track 5: roofline
 
@@ -2139,19 +2212,19 @@ The blueprint's four PAW regimes have not been run:
 | Dudarev DFT+U energy, potential, forces and stress, with S under PAW | built, against QE 7.6 (atomic and ortho-atomic projectors) |
 | Six-layer graph, one class per file | built |
 | Gates G0 to G6 | passed, except G0 for the pruned FFT (section 4) |
-| Stress-test suite (five tiers) | partly: Si, LiF, SiO, Li, Fe, Au, and Li and H-Si(111) slabs are covered. Not covered: GaAs, MgO, BaTiO3, Ni, AFM NiO, LiFePO4, Al slabs, Pt+CO. The ACWF suite needs its reference data (a download) |
+| Stress-test suite (five tiers) | partly: Si, LiF, SiO, Li, Fe, Au, AFM-II FeO with r2SCAN, and Li and H-Si(111) slabs are covered. Not covered: GaAs, MgO, BaTiO3, Ni, AFM NiO (FeO is its kind), LiFePO4, Al slabs, Pt+CO. The ACWF suite needs its reference data (a download) |
 
 The ten silent failure modes:
 
 | # | Trap | State |
 | --- | --- | --- |
-| 1 | spin-polarised meta-GGA forces and stress against finite differences | built (spin-polarised Li); not on FeO |
+| 1 | spin-polarised meta-GGA forces and stress against finite differences | built (tests/test_mgga.py): spin-polarised Li, and distorted AFM-II FeO with unequal moments (net 0.006). On FeO the extrapolated force quotient is within 1.2e-10 Ha/Bohr and the stress quotient within 1.9e-8 Ha/Bohr^3 |
 | 2 | tau stress against finite differences on a sheared cell | built |
-| 3 | PAW stress at high pressure | partly: against QE at one volume |
-| 4 | symmetry on against symmetry off | built (5 cases, plus the PAW and DFT+U ones; no AFM cell) |
+| 3 | PAW stress at high pressure | built (tests/test_paw.py): Si2 compressed to V/V0 = 0.68 (108 GPa), its augmentation spheres 0.08 Bohr apart; against QE 7.6 the energy is 2.4e-8 Ha and the stress 3e-9 Ha/Bohr^3 apart; against the free energy's difference at constant basis, 3.6e-9 |
+| 4 | symmetry on against symmetry off | built: 5 cases, plus the PAW and DFT+U ones, and AFM-II FeO with r2SCAN (tests/test_mgga.py). FeO keeps its 12 operations and runs 4 k-points against 8; energy and forces agree to 1.3e-13 Ha and 1.1e-10 Ha/Bohr |
 | 5 | non-monotonic smearing: the Fermi level, and -dF/dR = F at 0.05 Ha | built (tests/test_silent_failures.py): on displaced fcc Al (4 atoms) at 0.05 Ha, the electron count holds to 1e-9 and the free energy's finite difference matches the forces to 4e-9 to 9e-9 Ha/Bohr, for Marzari-Vanderbilt, Methfessel-Paxton, Gaussian and Fermi-Dirac smearing |
 | 6 | rigid translation (egg-box) | built (tests/test_silent_failures.py): a shift by whole grid steps changes E by 1e-14 Ha; a shift of (0.13, 0.27, 0.41) steps changes it by up to 4.3e-6 Ha/atom; forces and stress are bounded with it (Si, triclinic SiO, LiF with core correction) |
-| 7 | mixed precision against FP64 | built on small cells (tests/test_mixed_precision.py); not on a 100k plane-wave cell |
+| 7 | mixed precision against FP64 | built: small cells (tests/test_mixed_precision.py) and Si216 at 104415 plane waves (`tools/check_precision_large.py`, a workstation job). Si216 is within 2.2e-12 eV/atom and 1.9e-8 eV/A of double precision, against the blueprint's bounds of 1e-7 and 1e-4 |
 | 8 | orthogonality loss in Cholesky QR | built: the G0 ladder gate with synthetic sets from kappa 1e2 to 1e18, padded rows included (tests/test_g0_ladder.py). On these sets, Cholesky QR twice by itself failed loudly (the factorisation broke down at kappa 3e8), not silently (section 9) |
-| 9 | premature convergence under heavy damping | partly: convergence needs the density error, not only the energy change |
-| 10 | stream races, uninitialised buffers, run-to-run bits | built: `tools/sanitize.sh` runs memcheck, initcheck, racecheck and synccheck over 8 cases, with the arena in checked mode. memcheck, initcheck and synccheck report nothing in the engine's kernels; racecheck is pending (section 9). Ewald's sums are now deterministic, and five runs are bitwise identical |
+| 9 | premature convergence under heavy damping | built (tests/test_silent_failures.py): convergence needs the residual int abs(rho_out - rho_in) / N, not only the energy change. Under plain mixing at alpha = 0.05 on displaced Al, the energy criterion alone stopped after 19 steps with the forces 2.7e-5 Ha/Bohr off; with the residual, 43 steps and 2.4e-7 |
+| 10 | stream races, uninitialised buffers, run-to-run bits | built: `tools/sanitize.sh` runs memcheck, initcheck, racecheck and synccheck over 8 cases, with the arena in checked mode. None of the four reports anything in the engine's kernels; racecheck finds 0 hazards (section 9). Ewald's sums are now deterministic, and five runs are bitwise identical |

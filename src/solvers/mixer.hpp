@@ -32,6 +32,12 @@
 // Auxiliary quantities (the Hubbard occupations of DFT+U) can ride along: a host vector that enters the
 // inner products with the weight 1 / Omega^2 per element (an occupation counts like the density n / Omega),
 // is combined with the same Anderson coefficients and takes the step alpha.
+//
+// A passenger (the meta-GGA's kinetic energy density tau on the grid; blueprint, Track 4: tau mixed with the
+// density's coefficients) is a device vector that takes the density's Anderson coefficients and the plain
+// step alpha without entering the inner products. It is not clipped: the output tau of the two-transform
+// forms dips below zero where the density is 1e-9, and a clipped input never met it there (H2 in a 16 Bohr
+// box in mixed precision on sm_89: 34 steps clipped, 29 unclipped).
 #pragma once
 #include <vector>
 
@@ -98,7 +104,16 @@ double diel_eps_from_gap(const MixerOptions& opt, double gap);
 
 class Mixer {
  public:
-  Mixer(Device& dev, const PwBasis& basis, int ncomp, const MixerOptions& opt);
+  // passenger: the length of the passenger vector (0: none)
+  Mixer(Device& dev, const PwBasis& basis, int ncomp, const MixerOptions& opt, i64 passenger = 0);
+
+  // The passenger's input, output and next input (device, `passenger` values; next may alias in) for the
+  // next mix() calls; every mix() of a mixer with a passenger needs them. The pointers are kept.
+  void set_passenger(const double* in, const double* out, double* next) {
+    p_in_ = in;
+    p_out_ = out;
+    p_next_ = next;
+  }
 
   // x_in, x_out: [ncomp][ng] on the device (component 0 the charge, component 1 the magnetisation).
   // Writes the next input into x_next (may alias x_in). Returns the weighted residual norm.
@@ -145,6 +160,9 @@ class Mixer {
   // 16 history slots; the charge's P = alpha (fa + G^2) / (fb + G^2) for fb > 0 (Kerker: fa = 0, fb = q0^2;
   // the uniform dielectric model), alpha for fb = 0.
   void combine(const c64* x_in, c64* x_next, const double* gamma, int m, bool step, double fa, double fb) const;
+  // The passenger's residual and history slot (the first pass of mix()), and its next value.
+  void passenger_record(bool write, int newest);
+  void passenger_combine(const double* gamma, int m);
 
  private:
   Device& dev_;
@@ -170,6 +188,11 @@ class Mixer {
   const double* ldos_r_ = nullptr;
   const double* diel_l_ = nullptr;
   int last_solve_it_ = 0;
+  // the passenger: [history][plen] differences of inputs and of residuals, previous values, residual
+  i64 plen_ = 0;
+  double *hist_px_ = nullptr, *hist_pr_ = nullptr, *last_px_ = nullptr, *last_pr_ = nullptr, *pres_ = nullptr;
+  const double *p_in_ = nullptr, *p_out_ = nullptr;
+  double* p_next_ = nullptr;
 };
 
 }  // namespace ldft

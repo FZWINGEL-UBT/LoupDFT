@@ -1,7 +1,8 @@
 """The blueprint's silent failure modes (Track 7) that the gates G0 to G6 do not already trap: a rigid
-translation of all atoms (6), forces at a high smearing with non-monotonic occupation functions (5), and
-calculations repeated bit for bit (10; the compute-sanitizer half is tools/sanitize.sh). The orthogonality of
-the Cholesky-QR ladder (8) is tests/test_g0_ladder.py."""
+translation of all atoms (6), forces at a high smearing with non-monotonic occupation functions (5), an SCF
+under heavy damping (9), and calculations repeated bit for bit (10; the compute-sanitizer half is
+tools/sanitize.sh). The orthogonality of the Cholesky-QR ladder (8) is tests/test_g0_ladder.py, PAW stress at
+high pressure (3) tests/test_paw.py."""
 
 import numpy as np
 import pytest
@@ -89,6 +90,32 @@ def test_at_a_high_smearing_the_forces_are_the_derivative_of_the_free_energy(sme
     em = solve({**st, "frac": st["frac"] - h * d @ inv}, build, scf)[0]["energy"]
     de = (ep - em) / (2 * h)
     assert abs(de + (f * d).sum()) < 1e-7, (de, -(f * d).sum())
+
+
+def test_heavy_damping_does_not_end_the_scf_early():
+    # Silent failure 9: plain mixing at alpha = 0.05 moves the density by a twentieth of its residual a
+    # step, so the energy changes by less than its tolerance long before the density is self-consistent.
+    # The convergence test asks for the residual itself (int |rho_out - rho_in| / N below scf_rtol). Measured
+    # 30 Nov 2026 on displaced Al: the energy criterion alone stopped after 19 steps with the density
+    # 2.1e-4 off and the forces 2.7e-5 Ha/Bohr off; with the residual, 43 steps, forces 2.4e-7 off.
+    st = aluminium()
+    k, w = util.monkhorst_pack(2, 2, 2)
+    build = dict(ecut=10.0, kpts=k, weights=w, symmetry=False, xc="pbe", nbands=14, smearing="marzari-vanderbilt")
+    base = {"smearing_width": 0.02}
+    r0, f0, _, _ = solve(st, build, base)
+    damped = dict(base, mix_alpha=0.05, mix_history=1, scf_etol=1e-8, scf_max_iter=200)
+
+    def run(rtol):
+        with System(**build, **st) as s:
+            r = s.scf(**damped, scf_rtol=rtol)
+            assert r["converged"]
+            return r, np.asarray(s.forces_and_stress()["forces"])
+
+    r, f = run(1e-6)
+    assert abs(r["energy"] - r0["energy"]) < 1e-10 and np.abs(f - f0).max() < 1e-6, np.abs(f - f0).max()
+    # the case does exercise the trap: without the residual, the same run stops short
+    r_e, f_e = run(1e3)
+    assert r_e["iterations"] < r["iterations"] and r_e["rho_err"] > 1e-5 and np.abs(f_e - f0).max() > 5e-6
 
 
 @pytest.mark.parametrize("name", ["si_k", "sio_gamma"])

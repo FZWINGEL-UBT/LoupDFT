@@ -34,6 +34,14 @@ def upf(element: str) -> str:
     return str(p)
 
 
+def dojo(element: str) -> str:
+    """The PseudoDojo NC SR v0.4 PBE standard file of an element (tools/collect_pseudos.sh copies them)."""
+    p = PSEUDO_DIR / f"{element}.dojo-sr04-pbe-standard.upf"
+    if not p.exists():
+        raise FileNotFoundError(f"{p} missing: run tools/collect_pseudos.sh")
+    return str(p)
+
+
 # The JTH 1.1 Fe table names none of its atomic wavefunctions, and Quantum ESPRESSO's Hubbard shells are
 # chosen by those names: in order 3s, 4s, 3p, 4p (unbound), 3d, 4d (unbound).
 FE_PAW_LABELS = ["3S", "4S", "3P", "4P", "3D", "4D"]
@@ -87,6 +95,18 @@ def triclinic_sio(displace: float = 0.02):
     frac = np.array([[0.02, 0.05, 0.01], [0.51, 0.47, 0.55], [0.27, 0.71, 0.22], [0.76, 0.24, 0.79]])
     frac = frac + displace * np.array([[0.3, -0.2, 0.1], [0.0, 0.4, -0.3], [-0.1, 0.1, 0.5], [0.2, 0.0, -0.4]])
     return dict(cell=cell, species=[upf("Si"), upf("O")], atom_species=[0, 0, 1, 1], frac=frac)
+
+
+def feo_afm(a: float = 8.18, distort: bool = False):
+    """Antiferromagnetic (AFM-II) FeO: rock salt doubled along [111], the Fe of alternate (111) planes as two
+    species (start their moments with opposite signs). `distort`: a triclinic strain and displacements that
+    leave no operation and unequal moments."""
+    cell = a * np.array([[1.0, 0.5, 0.5], [0.5, 1.0, 0.5], [0.5, 0.5, 1.0]])
+    frac = np.array([[0.0, 0.0, 0.0], [0.5, 0.5, 0.5], [0.25, 0.25, 0.25], [0.75, 0.75, 0.75]])
+    if distort:
+        cell = cell @ np.array([[1.0, 0.02, -0.01], [0.0, 0.99, 0.015], [0.0, 0.0, 1.01]])
+        frac = frac + np.array([[0.0, 0.0, 0.0], [0.004, -0.003, 0.002], [0.006, 0.002, -0.004], [-0.003, 0.005, 0.001]])
+    return dict(cell=cell, species=[upf("Fe"), upf("Fe"), upf("O")], atom_species=[0, 1, 2, 2], frac=frac)
 
 
 def monkhorst_pack(n1: int, n2: int, n3: int, shift=(0, 0, 0)):

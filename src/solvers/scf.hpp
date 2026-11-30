@@ -41,6 +41,10 @@ struct ScfOptions {
   Smearing smearing = Smearing::None;
   double width = 0.0;   // Ha
   MixerOptions mixer;
+  // meta-GGA: 1 mixes tau with the density's Anderson coefficients and the plain step (blueprint, Track 4),
+  // its relative residual int |tau_out - tau_in| / int tau below 10 rtol for convergence; 0 takes each step's
+  // output tau whole (the earlier way)
+  int mix_tau = 1;
   int eig_iter = 4;             // eigensolver iterations per SCF step
   // Wavefunctions of a cold start in the single-precision phase (solvers/start_guess.hpp): 0 damped random
   // numbers, 1 low plane waves, 2 atomic orbitals, 3 both with a Ritz step. Which helps depends on the
@@ -197,6 +201,7 @@ struct ScfResult {
   double smearing_term = 0.0;  // -TS
   double fermi = 0.0;
   double rho_err = 0.0, de = 0.0, eig_residual = 0.0;
+  double tau_err = 0.0;  // meta-GGA with mix_tau: int |tau_out - tau_in| / int tau_out of the last step
   double rho_err_first = 0.0;  // the density error of the first iteration: how good the start was
   double magnetization = 0.0, abs_magnetization = 0.0;
   i64 h_applications = 0;

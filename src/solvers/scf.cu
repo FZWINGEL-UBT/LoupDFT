@@ -525,7 +525,15 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
   res.mix_alpha = mix_opt.alpha;
   res.mix_diel_local = mix_opt.diel_eps > 1.0 ? mix_opt.diel_local : -1;
   res.mix_diel_eps = mix_opt.diel_eps > 1.0 ? mix_opt.diel_eps : 0.0;
-  Mixer mixer(dev_, grid_.basis(), nspin, mix_opt);
+  // meta-GGA: tau rides along with the density's Anderson coefficients (opt.mix_tau; blueprint, Track 4).
+  // Taken whole from the output wavefunctions instead, a step's potential pairs the mixed density with the
+  // last output's tau, which overshoots where the d states move: AFM-II FeO with r2SCAN oscillated with
+  // period two and did not converge in 300 steps (PBE: 28); mixed, 27 steps (31 in mixed precision). The
+  // other r2SCAN cells of the tests are within a step either way but H2 in a 10 Bohr box at tight
+  // tolerances in mixed precision (23 -> 36; in double 44 -> 42). Measuring tau's residual in the mixer's
+  // inner products as well (weights 0.1 to 10 against the density's coefficients) gained nothing.
+  const bool mix_tau = tau_out_ != nullptr && opt.mix_tau != 0;
+  Mixer mixer(dev_, grid_.basis(), nspin, mix_opt, mix_tau ? static_cast<i64>(nspin) * n : 0);
   // the dielectric model's localisation, from each step's input density
   double* diel_l = mix_opt.diel_eps > 1.0 && mix_opt.diel_local == 1 ? ar.alloc<double>(n) : nullptr;
   if (diel_l) mixer.set_dielectric(&grid_, diel_l);
@@ -772,15 +780,22 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       }
     }
 
-    const auto sums = reduce_sum<3>(dev_, nspin * n, [=] __device__(i64 i, double* acc) {
+    // (with tau mixed: its own residual, relative, for the convergence test)
+    const bool tau_mixed = mix_tau && have_tau;
+    const auto sums = reduce_sum<5>(dev_, nspin * n, [=] __device__(i64 i, double* acc) {
       acc[0] += veff[i] * rho_out[i];
       acc[1] += fabs(rho_out[i] - rho_in[i]);
       if (mgga) acc[2] += vtau[i] * tau_out[i];
+      if (tau_mixed) {
+        acc[3] += fabs(tau_out[i] - tau_in[i]);
+        acc[4] += tau_out[i];
+      }
     });
     const double vin_rho_out = (sums[0] + sums[2]) * dvol;
     rho_err_prev2 = rho_err_prev;
     rho_err_prev = rho_err;
     rho_err = sums[1] * dvol / nelec_;
+    const double tau_err = tau_mixed && sums[4] > 0.0 ? sums[3] / sums[4] : 0.0;
     // The single-precision steps before the last of an XL-BOMD budget: nothing reads their energy (no
     // convergence test, the state accepted is the last step's), so the output density's Hartree, local and
     // XC terms are not evaluated (2.2 ms a step on Si64; the energy NaN in the history). A start that goes
@@ -826,6 +841,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     if (no_energy) res.energy = res.e_hartree = res.e_xc = res.e_local = res.e_one = std::nan("");
     res.fermi = occ.fermi;
     res.rho_err = rho_err;
+    res.tau_err = tau_err;
     if (it == 1) res.rho_err_first = rho_err;
     if (astray) {
       // the propagated start is far off: this geometry converges, and the history starts from its density
@@ -847,15 +863,18 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
       res.magnetization = ms[0] * dvol;
       res.abs_magnetization = ms[1] * dvol;
     }
-    if (opt.verbose)
-      std::printf("scf %3d  F = %.12f  dE = %9.2e  drho = %8.2e  eig = %8.2e (%d it)  nconv = %d  %s\n", it, res.energy,
+    if (opt.verbose) {
+      std::printf("scf %3d  F = %.12f  dE = %9.2e  drho = %8.2e  eig = %8.2e (%d it)  nconv = %d  %s", it, res.energy,
                   res.de, rho_err, dres.max_residual, dres.iterations, nconv, single ? "single" : "double");
+      if (tau_mixed) std::printf("  dtau = %8.2e", tau_err);
+      std::printf("\n");
+    }
 
     // The energy is second order in the eigenvector error, the density and the forces first order: the
     // residual must come down with the density tolerance, not only with the energy tolerance.
     const double eig_needed = std::max(opt.eig_tol_floor, std::min(0.1 * std::sqrt(opt.etol), opt.rtol));
     if (!single && it > 1 && std::fabs(res.de) < opt.etol * natoms && rho_err < opt.rtol &&
-        ns_err < 10.0 * opt.rtol && dres.max_residual < eig_needed) {
+        ns_err < 10.0 * opt.rtol && tau_err < 10.0 * opt.rtol && dres.max_residual < eig_needed) {
       if (exact_band && xl_budget > 0 && it < xl_budget) {  // (a budget's step before the last converged)
         const double e1 = band_from_waves();
         res.energy += e1 - res.e_one;
@@ -914,6 +933,12 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
         mixer.set_diel_eps(diel_eps_from_gap(mix_opt, step_gap));
         res.mix_diel_eps = mixer.diel_eps();
       }
+      if (mix_tau) {
+        // before the first wavefunctions' tau (a cold start's first potential has none) tau starts from this
+        // step's output, its residual zero
+        if (!have_tau) dev_.copy(tau_in, tau_out, static_cast<std::size_t>(nspin) * n * sizeof(double));
+        mixer.set_passenger(tau_in, tau_out, tau_in);
+      }
       if (diel_l) {
         const double* r = rho_in;
         const double r0 = mix_opt.diel_rho0;
@@ -949,7 +974,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt) {
     }
     from_components(x_in, rho_in);
     if (mgga) {
-      dev_.copy(tau_in, tau_out, static_cast<std::size_t>(nspin) * n * sizeof(double));
+      if (!mix_tau) dev_.copy(tau_in, tau_out, static_cast<std::size_t>(nspin) * n * sizeof(double));
       have_tau = true;
     }
     if (xl_stop) {
