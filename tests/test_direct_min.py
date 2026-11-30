@@ -18,6 +18,11 @@ CASES = {
     "silicon_k222": (dict(ecut=10.0, kmesh=(2, 2, 2)), lambda: util.silicon(displace=0.05)),
     "lif_gamma_pbe": (dict(ecut=14.0, xc="pbe"), lambda: util.lif(displace=0.03)),
     "sio_gamma_r2scan": (dict(ecut=10.0, xc="r2scan", nbands=12), util.triclinic_sio),
+    # DFT+U (F 2p): the occupation matrices and E_U of the vectors themselves; real vectors and k-points
+    "lif_gamma_pbe_u": (dict(ecut=14.0, xc="pbe", **{"hubbard_u:1": 0.2, "hubbard_shell:1": "2P"}),
+                        lambda: util.lif(displace=0.03)),
+    "lif_k222_pbe_u": (dict(ecut=14.0, xc="pbe", kmesh=(2, 2, 2), **{"hubbard_u:1": 0.2, "hubbard_shell:1": "2P"}),
+                       lambda: util.lif(displace=0.03)),
 }
 
 
@@ -41,7 +46,9 @@ def test_direct_minimisation_reaches_the_scf_ground_state(name):
     assert abs(r1["energy"] - r0["energy"]) < 2e-9 * len(st["frac"])
     assert np.abs(f1["forces"] - f0["forces"]).max() < 2e-6
     assert np.abs(f1["stress"] - f0["stress"]).max() < 2e-7
-    nocc = {"silicon_k222": 4, "lif_gamma_pbe": 5, "sio_gamma_r2scan": 10}[name]
+    nocc = {"silicon_k222": 4, "lif_gamma_pbe": 5, "sio_gamma_r2scan": 10, "lif_gamma_pbe_u": 5, "lif_k222_pbe_u": 5}[name]
+    if name.endswith("_u"):
+        assert abs(r0["e_hubbard"]) > 1e-4 and abs(r1["e_hubbard"] - r0["e_hubbard"]) < 1e-8
     assert np.abs(r1["eigenvalues"][:, :nocc] - r0["eigenvalues"][:, :nocc]).max() < 1e-6
     # the energy goes down along the minimisation
     hist = r1["energy_history"][-r1["direct_iterations"]:]

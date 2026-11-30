@@ -80,3 +80,21 @@ def test_fixed_occupations_with_two_spins_need_the_moment():
     with System(**BUILD, fixed_moment=1.5, **o2()) as s:
         with pytest.raises(RuntimeError, match="whole number of electrons"):
             s.scf(fixed_moment=1.5, scf_max_iter=2)
+
+
+def test_direct_minimisation_with_u_and_unequal_spins_reaches_the_scf_ground_state():
+    # triplet O2 with U on O 2p: 7 and 5 occupied bands, the occupation matrices of both spins from the vectors
+    # (the PseudoDojo oxygen: it carries its atomic wavefunctions; at 22 Ha not even its SCF converges)
+    hub = {"hubbard_u:0": 0.15, "hubbard_shell:0": "2P"}
+    st = dict(o2(), species=[util.dojo("O")])
+
+    def go(**more):
+        with System(**dict(BUILD, ecut=40.0), fixed_moment=2.0, **hub, **more, **st) as s:
+            r = s.scf(**TIGHT, fixed_moment=2.0, **more)
+            return r, s.forces_and_stress()
+    r0, f0 = go()
+    r1, f1 = go(direct_min=2)
+    assert r0["converged"] and r1["converged"] and r1["direct_iterations"] > 0
+    assert abs(r0["e_hubbard"]) > 1e-4 and abs(r1["e_hubbard"] - r0["e_hubbard"]) < 1e-8
+    assert abs(r1["energy"] - r0["energy"]) < 4e-9
+    assert np.abs(f1["forces"] - f0["forces"]).max() < 2e-6

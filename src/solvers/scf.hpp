@@ -49,7 +49,8 @@ struct ScfOptions {
   // Direct minimisation of the energy over the occupied subspace (blueprint, Track 4: the Grassmann
   // fallback; ScfDriver::direct_minimize): preconditioned conjugate gradients on the occupied bands with a
   // parabolic line search, the density and potential rebuilt from the vectors at every trial point, no
-  // mixing. Norm-conserving data sets with fixed occupations, no DFT+U. 0 off; 1 when the SCF has not
+  // mixing. Norm-conserving data sets with fixed occupations; DFT+U included (the occupation matrices of
+  // the vectors at every point). 0 off; 1 when the SCF has not
   // converged within max_iter; 2 after direct_min_start SCF steps in any case. At most direct_min_iter
   // iterations; the convergence test is the SCF's energy change and eigenvector residual. The arena
   // reserves its five blocks of wavefunctions when this is set before the system is built.

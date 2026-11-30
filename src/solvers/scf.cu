@@ -422,9 +422,9 @@ void ScfDriver::seed_from_waves(const std::vector<double>& weight) {
 ScfResult ScfDriver::run(const ScfOptions& opt_in) {
   ScopedTimer total_timer(dev_, "SCF total");
   // direct minimisation (ScfOptions::direct_min) after the SCF's steps; with 2 they are only its start
-  const bool direct_ok = opt_in.direct_min != 0 && !aug_ && !hubbard_ && opt_in.smearing == Smearing::None;
+  const bool direct_ok = opt_in.direct_min != 0 && !aug_ && opt_in.smearing == Smearing::None;
   LDFT_REQUIRE(opt_in.direct_min != 2 || direct_ok,
-               "direct_min = 2: norm-conserving data sets with fixed occupations and without DFT+U only");
+               "direct_min = 2: norm-conserving data sets with fixed occupations only");
   ScfOptions opt = opt_in;
   if (direct_ok && opt_in.direct_min == 2) opt.max_iter = std::max(1, std::min(opt.max_iter, opt.direct_min_start));
   const i64 n = grid_.nfft();
@@ -1023,7 +1023,10 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     promote_();
     waves_single_ = false;
   }
-  if (direct_ok && !res.converged && xl_budget == 0 && !res.xl_accepted) direct_minimize(opt_in, res);
+  if (direct_ok && !res.converged && xl_budget == 0 && !res.xl_accepted) {
+    direct_minimize(opt_in, res);
+    if (hubbard_) ns_out = res.hubbard_ns;
+  }
   if (paw_ && !opt.paw_step_energy && !pb_out.empty()) {
     // the last output becsum's E_PAW exactly in place of its first-order value (QE: PAW_potential of the
     // output becsum once converged)

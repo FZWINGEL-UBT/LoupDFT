@@ -12,6 +12,8 @@
 //   - the step from a parabola through E(0), dE/dl(0) = 2 Re sum w <D|G> and one trial E(l_t).
 // Channels of a spin-polarised cell may hold different numbers of occupied bands: the block has the
 // largest number, and the columns beyond a channel's own are masked (weight zero, no gradient, no step).
+// DFT+U (norm-conserving): the occupation matrices n are those of X at every evaluation, E gains E_U(n) and
+// H the Hubbard potential of n (dE_U / dX* = w V_U[n] X for projectors that do not depend on X).
 // After the minimisation one eigensolve at the final potential makes the vectors eigenvectors again and
 // gives the empty bands; the SCF's state (density, tau, potential, weights) is that of the result.
 #include "solvers/scf.hpp"
@@ -28,8 +30,8 @@ namespace ldft {
 
 void ScfDriver::direct_minimize(const ScfOptions& opt, ScfResult& res) {
   ScopedTimer timer(dev_, "direct minimisation");
-  LDFT_REQUIRE(!aug_ && !hubbard_ && opt.smearing == Smearing::None,
-               "direct minimisation: norm-conserving data sets with fixed occupations and without DFT+U only");
+  LDFT_REQUIRE(!aug_ && opt.smearing == Smearing::None,
+               "direct minimisation: norm-conserving data sets with fixed occupations only");
   const i64 n = grid_.nfft();
   const int ng = grid_.ng(), nspin = nspin_;
   const int nks = ham_.nks(), nk = ham_.basis().nk(), nb = davidson_.nband();
@@ -104,9 +106,14 @@ void ScfDriver::direct_minimize(const ScfOptions& opt, ScfResult& res) {
       f[n + i] = 0.5 * (tmp[i] - tmp[n + i]);
     });
   };
-  // the density and tau of vectors y into rho_out_ / tau_out_
+  // the density and tau of vectors y into rho_out_ / tau_out_, and their Hubbard occupations into ns
+  std::vector<double> ns;
   auto density_of = [&](const c64* y) {
     density_.build(y, dw, m, rho_out_, tau_out_, -1);
+    if (hubbard_) {
+      hubbard_->occupations(y, dw, m, ns);
+      hubbard_->symmetrize(ns);
+    }
     if (symmetrize) {
       symmetrize_field(rho_out_);
       if (mgga) symmetrize_field(tau_out_);
@@ -115,7 +122,8 @@ void ScfDriver::direct_minimize(const ScfOptions& opt, ScfResult& res) {
   // E(y) from its density (rho_out_, tau_out_ built): sum w <y|T + V_nl|y> + the density's terms
   PotentialEnergies en_last;
   auto energy_of = [&](const c64* y, const PotentialEnergies& en) {
-    return ham_.kinetic_nonlocal_energy(y, dw, m) + en.local + en.hartree + en.xc + res.e_ewald;
+    return ham_.kinetic_nonlocal_energy(y, dw, m) + en.local + en.hartree + en.xc + res.e_ewald +
+           (hubbard_ ? hubbard_->energy(ns) : 0.0);
   };
   // sum_ks sum_b w Re <a_b|c_b> (with mask: the masked columns' weights are zero)
   auto wdot = [&](const c64* a, const c64* c, const double* weight) {
@@ -146,6 +154,7 @@ void ScfDriver::direct_minimize(const ScfOptions& opt, ScfResult& res) {
     density_of(x);
     en_last = potential_.compute(rho_out_, veff_, mgga ? tau_out_ : nullptr, mgga ? vtau_ : nullptr);
     ham_.set_potential(veff_, vtau_);
+    if (hubbard_) hubbard_->set_potential(ns);
     const double e = energy_of(x, en_last);
     ham_.apply(x, g, m);
     project(g);
@@ -304,6 +313,20 @@ void ScfDriver::direct_minimize(const ScfOptions& opt, ScfResult& res) {
   const std::vector<double>& eps = davidson_.eigenvalues();
   // the state the forces and stress take: the density, tau and potential of the final vectors
   density_.build(davidson_.psi(), d_weight_, nb, rho_out_, tau_out_, -1);
+  double e_u = 0.0;
+  if (hubbard_) {
+    // the occupations of the eigenvectors: the Hubbard potential the forces and stress take
+    std::vector<double> ns_x = ns;
+    hubbard_->occupations(davidson_.psi(), d_weight_, nb, ns);
+    hubbard_->symmetrize(ns);
+    e_u = hubbard_->energy(ns);
+    double err = 0.0;
+    for (std::size_t i = 0; i < ns.size(); ++i) err = std::max(err, std::fabs(ns[i] - ns_x[i]));
+    res.hubbard_err = err;
+    res.hubbard_ns = ns;
+    res.e_hubbard = e_u;
+    hubbard_->set_potential(ns);
+  }
   if (symmetrize) {
     symmetrize_field(rho_out_);
     if (mgga) symmetrize_field(tau_out_);
@@ -334,7 +357,7 @@ void ScfDriver::direct_minimize(const ScfOptions& opt, ScfResult& res) {
   res.e_hartree = en.hartree;
   res.e_xc = en.xc;
   res.e_local = en.local;
-  res.energy = e_one + en.hartree + en.xc + res.e_ewald;
+  res.energy = e_one + en.hartree + en.xc + res.e_ewald + e_u;
   res.de = std::fabs(res.energy - e) > std::fabs(de) ? res.energy - e : de;
   res.e_band = 0.0;
   for (int ks = 0; ks < nks; ++ks)

@@ -124,9 +124,20 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
 - **Core correction with a meta-GGA.** The model core charge enters the density and its gradient; tau is the
   valence one. The iso-orbital indicator can then be negative (the kernels have that piece). Quantum
   ESPRESSO 7.5 uses another convention (core in the gradient only, and it warns): the two codes differ by
-  0.48 Ha/atom on LiF with the F core correction and agree to 6e-9 without it (second review). Which
-  convention to qualify against all-electron data is open; 65 of the 72 PseudoDojo elements carry a core
-  correction.
+  0.48 Ha/atom on LiF with the F core correction and agree to 6e-9 without it (second review). 65 of the
+  72 PseudoDojo elements carry a core correction.
+  **Decided 30 Nov 2026 (the owner left it to the build): the core's kinetic energy density goes with
+  the core's density.** Wherever a core density enters rho and its gradient, tau gains the core's tau:
+  the data set's own where it has one (PAW: the all-electron core's in the one-centre terms, the pseudo
+  core's on the grid), and otherwise the von Weizsaecker form of the model core, tau_W[rho_c] =
+  |grad rho_c|^2 / (8 rho_c). Reasons: (1) tau_W is subadditive, tau_v + tau_W[rho_c] >= tau_W[rho_v] +
+  tau_W[rho_c] >= tau_W[rho_v + rho_c], so the iso-orbital indicator stays >= 0, inside the range r2SCAN
+  was built for (today it goes negative near cores, and section 9 traces ReO3's large higher-order
+  strain terms to exactly that region); (2) it is the same rule for norm-conserving and PAW data sets,
+  which a PAW meta-GGA needs anyway; (3) QE's convention (core in the gradient only) has no such
+  property and warns about itself. Not built yet: the core's tau field, its term in the forces and the
+  stress (int v_tau d tau_c), and the gates redone; until then the engine keeps the convention above.
+  No all-electron r2SCAN reference is at hand to qualify either against (the ACWF set is PBE).
 - **Real wavefunctions at Gamma.** Not in the blueprint: with the single k-point Gamma the solvers work on
   half the sphere in real arithmetic (section 9).
 - **Pruned and fused wavefunction transforms.** The blueprint's pruned FFT is built as: y-z transforms by
@@ -164,14 +175,17 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
 - Downloads: PyPI packages were allowed on 28 November 2026 ("Yes you can install pip") and are installed;
   the pseudopotential tables as well ("yes you can download them"): PseudoDojo NC SR 0.4 PBE standard, SG15
   ONCV 2020-02-06, JTH 1.1 PAW PBE (XML and UPF), in `~/loupdft_tables`. Still open: Julia + DFTK.jl, MathDx.
-- The core-density convention for meta-GGAs with core-corrected pseudopotentials (section 5): a model
-  decision, to be qualified against all-electron energy differences.
-- Licence of the code (blueprint: Apache-2.0 or MIT). No LICENSE file until decided.
-- The ACWF reference data for the stress suite's tier 5: a download, not yet asked for. Libxc: not
-  approved as an install of its own (the XC kernels are gated against the Libxc 7 that PySCF brings).
-- CheFSI with a PAW data set whose S is indefinite on the basis (JTH Si; section 9, 30 Nov): refused for
-  now. Deflating the complex pairs would need a non-Hermitian eigensolve per k-point and SCF step; whether
-  that is worth building, given that LOBPCG handles these sets, is the owner's call.
+- (Decided 30 Nov.) The core convention for meta-GGAs: the core's tau goes with its density (section 5);
+  to be built.
+- (Decided 30 Nov.) Licence: MIT, as LoupMD's own code (`LICENSE`, the same text and holder). Nothing
+  third-party is bundled: simple-dftd3, PySCF's Libxc and spglib are imported packages.
+- The ACWF reference data for tier 5: allowed and downloaded on 30 Nov (the all-electron averages and the
+  960 structures, from github.com/aiidateam/acwf-verification-scripts; `.scratch/acwf`, and
+  `/mnt/homes/zwingel/loupdft/acwf` on the workstations).
+- Libxc as an install of its own, MathDx/cuFFTDx, Julia + DFTK.jl: still unanswered ("I don't know",
+  30 Nov): not installed.
+- (Decided 30 Nov.) CheFSI with a PAW data set whose S is indefinite on the basis (JTH Si): the refusal
+  stays; no deflation.
 
 ## 7. Progress log
 
@@ -327,6 +341,12 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
     filter in single precision; an indefinite S (JTH Si) is detected and refused;
   - CheFSI timed against LOBPCG, up to 1000 bands (`tools/time_chefsi.py`);
   - the suite's symmetry bound for LiFePO4 corrected.
+
+  Evening of 30 Nov (section 9), after the owner's answers (sections 5 and 6):
+  - LICENSE (MIT, as LoupMD); the core's tau decided for meta-GGAs (to be built);
+  - direct minimisation with DFT+U; it converges the LiFePO4 cell;
+  - the Al/SiO2 superlattice in tier 3 (20 steps);
+  - tier 5's driver and a first slice of the ACWF set; most of the set does not fit a 20 GiB card.
 
 ## 8. Oracle notes (measured against Quantum ESPRESSO 7.5)
 
@@ -1973,6 +1993,54 @@ Commits `1cac1d1`, `1e9221c`, `f407991`; the full suite on each (594, 596 and 60
   - What this case wants is the blueprint's fallback, direct minimisation, which does not yet take a
     U or a smearing (section 11).
 
+### Direct minimisation with U, the Al/SiO2 case, tier 5's first slice (30 Nov 2026, evening)
+
+Full suite on the tree: 603 passed (leeloo).
+
+- **Direct minimisation with DFT+U** (`scf_direct.cu`; norm-conserving, fixed occupations). The
+  occupation matrices are those of the vectors at every evaluation, E gains E_U(n) and H the Hubbard
+  potential of n. Tests: LiF with U on F 2p, real vectors at Gamma and 2x2x2 k-points, against the SCF
+  (energy 2e-9 Ha per atom, forces 2e-6, E_U 1e-8); triplet O2 with U on O 2p at a fixed moment (7 and 5
+  occupied bands). The PseudoDojo oxygen needs 40 Ha there: at 22 Ha not even its SCF converges.
+- **LiFePO4 with U, the cell the SCF does not converge** (the suite's draw; leeloo, fixed occupations at
+  moment 16, the suite's tolerances):
+
+  | run | result |
+  | --- | --- |
+  | SCF, fixed occupations | not converged in 300 steps; the occupied set switches (gap -0.03 eV), E 67 mHa too high |
+  | direct_min = 2, 400 iterations | E 1.2e-9 Ha above the minimum, gap 0.109 Ha, not yet within the tolerances (584 s) |
+  | direct_min = 1 after 40 SCF steps, 400 iterations | 1.3e-4 Ha above |
+  | direct_min = 2, 1500 iterations | converged after 1059 iterations (1565 s): E = -820.9983064014 Ha, the energy of the fixed-moment SCF with smearing (170 steps, 313 s) |
+
+  The fallback does what the blueprint wants it for: a monotone descent to the ground state where the
+  mixed SCF wanders or switches levels. It is five times slower than an SCF that happens to converge,
+  and its last digits are slow (660 iterations for the last 1e-9 Ha). The suite's finite-difference
+  check would need nine such runs (4 h): the case stays as it is, failing, in tier 2. Smearing is not
+  taken (the occupations would have to become variables); for this insulator fixed occupations suffice.
+- **Al/SiO2** (`al_sio2` in tier 3): six layers of Al(100) in a 2x2 surface cell on one cell of ideal
+  beta-cristobalite along [001], a superlattice without vacuum, 36 atoms, unrelaxed. The oxide's square
+  (5.06 A) is strained by 13% onto the metal's (5.71 A) at constant volume; a lattice-matched pair (5 Al
+  cells on 4 of the oxide) would hold several hundred atoms. 4x4x1, cold smearing 0.01: **20 SCF steps**
+  (murphy, 29 s), at the gate of "fewer than 20" and so counted as failed by one step.
+- **Tier 5** (`tools/acwf.py`; the reference data downloaded with the owner's yes). ACWF's protocol:
+  seven volumes from 94 to 106%, PBE without spin, k-spacing 0.06 1/A, Fermi-Dirac 0.0045 Ry, a
+  Birch-Murnaghan fit, nu against the all-electron average. PseudoDojo NC SR 0.4 standard at 50 Ha (60 for
+  the 3d metals). First slice, 10 elements (murphy):
+  - 22 equations of state of 8 elements ran (54 to 160 s each, 816 to 5728 k-points): median nu 0.142,
+    36% below 0.10, 77% below 0.33. Si 0.03 to 0.08, Li 0.07 to 0.13, Ti (SC) 0.02, C diamond 0.05, Na 0.12 to
+    0.19, Mg 0.20 to 0.24, Al 0.23 to 0.35, C's metallic phases 0.42 to 0.52. The deviations are in V0
+    (Al -0.34%, C +0.5%), and the engine's energies agree with QE's for the same files to 1e-7 Ha (G5):
+    these are the data sets' numbers rather than the engine's, but that is an inference, not yet
+    checked against QE on these cells.
+  - **78 cases did not fit the card.** The engine holds every k-point in VRAM, and ACWF's meshes at these
+    cutoffs ask for 22 to 220 GiB (all the oxides: X2O 62, XO 42, X2O3 143, XO2 52, X2O5 220, XO3 49 GiB
+    for Cu). Tier 5 as the blueprint states it needs either k-points in batches that are not all
+    resident (not built; the blueprint's own design is 100% resident) or a much larger card. A second
+    slice at a spacing of 0.10 1/A (a deviation from the protocol; 8 of the 10 structure types then
+    fit) is running.
+  - The table has 72 elements, the JTH PAW table about as many: the blueprint's 96 are out of reach
+    with the data sets at hand whatever the engine does.
+
 ## 10. Next stage (written 28 Nov 2026, evening)
 
 ### Ultrasoft, then PAW
@@ -2429,7 +2497,7 @@ Sections 4, 9 and 10 hold the evidence.
 | --- | --- |
 | Block Davidson | built (an option); LOBPCG is the default (section 5) |
 | CheFSI with Lanczos bounds and adaptive degree for N_b > 1000; S^-1 by Woodbury under PAW | built (section 9, 30 Nov): Lanczos upper bounds, an adaptive degree, S^-1 by Woodbury for ultrasoft and PAW data sets, real vectors at Gamma, the filter in single precision. At 1000 bands it is 2.7 times faster than double-precision LOBPCG and fits where LOBPCG does not; the mixed LOBPCG is still 1.2 times faster there. Limit: a data set whose S is indefinite on the basis (JTH Si) is refused, with a message; its Rayleigh-Ritz step is double precision throughout |
-| Grassmann (direct minimisation) fallback | built (`direct_min`, section 9): preconditioned CG on the occupied subspace with a secant line search on the gradient, as a fallback or after a few SCF steps; norm-conserving, fixed occupations (two spins with `fixed_moment`), no U. It is no faster than the SCF on the cells tried (Si 52 iterations against 15 steps) |
+| Grassmann (direct minimisation) fallback | built (`direct_min`, section 9): preconditioned CG on the occupied subspace with a secant line search on the gradient, as a fallback or after a few SCF steps; norm-conserving, fixed occupations (two spins with `fixed_moment`), with or without U (it converges the LiFePO4 cell the SCF does not, in 1059 iterations); no smearing. It is no faster than the SCF on the cells tried (Si 52 iterations against 15 steps) |
 | MRCQR and the four-tier orthogonalisation ladder | built in three tiers (section 5): Cholesky QR twice, MRCQR with a trigonometric sketch in FP64 and its QR on the host, a shifted Cholesky QR; no Householder tier. Gated in tests/test_g0_ladder.py |
 | ML-initialised density (ELECTRAFI, AugNet) | not built: needs trained models (blueprint: optional, Phase 4) |
 | Subspace extrapolation for MD and relaxations | built (`restart_waves`, Loewdin-aligned; off by default, as measured) |
@@ -2471,7 +2539,7 @@ The blueprint's four PAW regimes have not been run:
 | Dudarev DFT+U energy, potential, forces and stress, with S under PAW | built, against QE 7.6 (atomic and ortho-atomic projectors) |
 | Six-layer graph, one class per file | built |
 | Gates G0 to G6 | passed, except G0 for the pruned FFT (section 4) |
-| Stress-test suite (five tiers) | partly: tiers 1 to 4 are `tools/stress_suite.py` (section 9): Si, diamond, GaAs, MgO, BaTiO3; bcc Fe, fcc Ni, AFM NiO with r2SCAN and with PBE+U, LiFePO4 with U; the Al(100) slab and Pt(111)+CO; diamond, Fe and ReO3 at +-15% volume and 15% shear. Every force, stress and symmetry check passes except LiFePO4's finite-difference check, whose sheared cell does not converge (section 9). Al(100) (22) and Pt+CO (39) take more than the gate's 20 SCF steps. Not built: the Al/SiO2 interface, and tier 5 (the ACWF set needs its reference data, a download not yet asked for) |
+| Stress-test suite (five tiers) | partly. Tiers 1 and 4: 78 of 78. Tier 2: 47 of 48; LiFePO4 with U fails its finite-difference check (one cell's SCF does not converge; direct minimisation converges it, too slowly for the check). Tier 3: no case under the gate of 20 SCF steps: the Al/SiO2 superlattice 20, Al(100) 22, Pt(111)+CO 39. Tier 5: `tools/acwf.py` with the ACWF data; of a first slice 22 equations of state ran (median nu 0.142 with PseudoDojo 0.4) and 78 did not fit a 20 GiB card with every k-point resident; the data sets at hand cover 72 of the 96 elements (section 9) |
 
 The ten silent failure modes:
 

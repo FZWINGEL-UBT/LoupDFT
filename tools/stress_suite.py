@@ -149,6 +149,40 @@ def pt111_co(layers=4, vacuum=15.0 * ANG, a=7.41):
                 frac=np.array(frac))
 
 
+def al_sio2(al_layers=6, a_al=7.63, a_ox=7.16 * ANG, gap=2.0 * ANG):
+    """An Al(100) / SiO2 superlattice without vacuum: six layers of Al in a 2x2 surface cell (24 atoms) on one
+    cell of ideal beta-cristobalite along [001] (Si4O8), unrelaxed. The oxide's primitive square (a / sqrt 2 =
+    5.06 A) is strained by 13% onto the metal's (5.71 A) at constant volume: a lattice-matched pair (5 Al
+    cells on 4 of the oxide) would hold several hundred atoms. One interface is Al-Si, the other O-Al, both
+    `gap` apart. A test of the mixing across a metal and an insulator, not a model of the real interface."""
+    s, d = a_al * np.sqrt(2.0), a_al / 2.0
+    c_ox = a_ox * (a_ox / np.sqrt(2.0) / s) ** 2
+    top = (al_layers - 1) * d
+    c = top + gap + 0.875 * c_ox + gap
+    frac, kinds = [], []
+    for j in range(al_layers):
+        for i1 in range(2):
+            for i2 in range(2):
+                frac.append([(i1 + 0.5 * (j % 2)) / 2, (i2 + 0.5 * (j % 2)) / 2, j * d / c])
+                kinds.append(0)
+    # the oxide in the square cell a1 = (a/2)(1, 1, 0), a2 = (a/2)(-1, 1, 0), a3 = (0, 0, a): u = x + y, v = y - x
+    z0 = top + gap
+    si = [(0.0, 0.0, 0.0), (0.5, 0.0, 0.25), (0.5, 0.5, 0.5), (0.0, 0.5, 0.75)]
+    oxy = []
+    for x, y, z in ((0.0, 0.0, 0.0), (0.0, 0.5, 0.5)):  # sublattice A, conventional coordinates
+        for dx, dy, dz in ((1, 1, 1), (1, -1, -1), (-1, 1, -1), (-1, -1, 1)):
+            q = np.array([x + dx / 8 + y + dy / 8, y + dy / 8 - x - dx / 8, z + dz / 8]) % 1.0
+            if not any(np.abs((q - o + 0.5) % 1.0 - 0.5).max() < 1e-9 for o in oxy):
+                oxy.append(q)
+    assert len(oxy) == 8
+    for kind, sites in ((1, si), (2, oxy)):
+        for u, v, w in sites:
+            frac.append([u, v, (z0 + w * c_ox) / c])
+            kinds.append(kind)
+    return dict(cell=np.diag([s, s, c]), species=[util.dojo("Al"), util.upf("Si"), util.dojo("O")], atom_species=kinds,
+                frac=np.array(frac))
+
+
 SHEAR = np.array([[1.0, 0.03, -0.02], [0.01, 0.98, 0.025], [-0.015, 0.02, 1.03]])
 
 
@@ -239,6 +273,7 @@ def cases():
     out.append(Case("al100_slab", 3, al100_slab, 12.0, (8, 8, 1), build=dict(b_al, nbands=32), run=r_al,
                     checks=("steps",)))
     out.append(Case("pt111_co", 3, pt111_co, 25.0, (4, 4, 1), build=b_al, run=r_al, checks=("steps",)))
+    out.append(Case("al_sio2", 3, al_sio2, 30.0, (4, 4, 1), build=b_al, run=r_al, checks=("steps",)))
     # tier 4
     for name, make, ecut, mesh, xcs, nspin, build, run in (
             ("diamond", lambda: zincblende(6.74, c_, c_), 25.0, (3, 3, 3), ("pbe", "r2scan"), 1, {}, {}),
