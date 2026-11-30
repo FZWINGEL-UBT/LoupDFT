@@ -9,7 +9,8 @@ Cases:
                 (complex vectors for both solvers), 8 Ha
   si216_nb1000  Si216 with 1000 bands (568 of them empty) at one general k-point, 10 Ha
   si216_nb1000_8ha  the same at 8 Ha (LOBPCG's ten blocks then fit a 20 GiB card)
-Variants: LOBPCG (the default, mixed precision), LOBPCG in double precision, CheFSI with the adaptive degree.
+Variants: LOBPCG (the default, mixed precision), LOBPCG in double precision, CheFSI with the adaptive degree in
+double precision and with its filter in single precision (mixed).
 """
 import argparse
 import statistics
@@ -83,6 +84,7 @@ VARIANTS = {
     "lobpcg (mixed)": (dict(), dict()),
     "lobpcg (double)": (dict(precision="double"), dict()),
     "chefsi (adaptive)": (dict(precision="double", eigensolver="chefsi", chefsi_degree=0), dict(eig_iter=1)),
+    "chefsi (mixed)": (dict(eigensolver="chefsi", chefsi_degree=0), dict(eig_iter=1)),
 }
 
 

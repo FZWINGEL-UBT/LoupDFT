@@ -15,6 +15,14 @@
 // Lanczos bounds run in the S inner product. One more block (S x).
 // Real wavefunctions at Gamma (a Hamiltonian on the half sphere): the block products are real GEMMs
 // (wave_gemm) and the Rayleigh-Ritz problem is real symmetric.
+// The filter in single precision (single_filter). With A = H (or S^-1 H), a Ritz pair (x, eps) and its
+// residual r = A x - eps x, the filtered vector is p(A) x = p(eps) x + d: the scalars c_k = p_k(eps) follow
+// the recurrence at eps, and d_k = y_k - c_k x follows it with a source,
+//   d_1 = (sigma_1 / e) r,   d_k = a_k (A - c) d_{k-1} - b_k d_{k-2} + a_k c_{k-1} r.
+// d is of the size of the residual, so computing it in single precision leaves an error relative to the
+// residual, not to the vector: every application of H inside the filter is single precision down to
+// convergence, and the block is c_m x (double) + d. The Rayleigh-Ritz step stays double. Four
+// single-precision blocks (two double ones) more.
 #pragma once
 #include <vector>
 
@@ -26,7 +34,10 @@ namespace ldft {
 
 class Chefsi : public Eigensolver {
  public:
-  Chefsi(Device& dev, Hamiltonian& ham, int nband, int degree);
+  // single_filter: the polynomial in single precision (the Hamiltonian's projectors need their
+  // single-precision table), see the notes above.
+  Chefsi(Device& dev, Hamiltonian& ham, int nband, int degree, bool single_filter = false);
+  bool single_filter() const { return single_; }
 
   int nband() const override { return nb_; }
   c64* psi() override { return x_; }
@@ -39,6 +50,8 @@ class Chefsi : public Eigensolver {
   int last_degree() const { return last_degree_; }  // of the last filter applied
   // Upper bounds of the spectrum per channel from `steps` Lanczos iterations (public: device lambdas).
   std::vector<double> upper_bounds(int steps, unsigned seed);
+  // (public: device lambdas) one filter of the given degree in single precision; par[nks][3] = c, e, sigma_1
+  void filter_single(int degree, const std::vector<double>& par, const double* d_par, double* d_coef);
 
  private:
   Device& dev_;
@@ -49,6 +62,9 @@ class Chefsi : public Eigensolver {
   c64* sx_ = nullptr;  // S x, with an overlap operator
   bool ov_ = false;
   bool real_ = false;  // real wavefunctions at Gamma (the Hamiltonian's basis is a half sphere)
+  bool single_ = false;
+  c32 *x32_ = nullptr, *y32_ = nullptr, *z32_ = nullptr, *r32_ = nullptr;  // the filter's blocks, single precision
+  double* d_band_ = nullptr;  // [nks][nband]: the scalar the residual enters the recurrence with
   double* d_eps_;
   std::vector<double> eps_;
   bool have_ritz_ = false;

@@ -13,7 +13,7 @@
 
 namespace ldft {
 
-Chefsi::Chefsi(Device& dev, Hamiltonian& ham, int nband, int degree)
+Chefsi::Chefsi(Device& dev, Hamiltonian& ham, int nband, int degree, bool single_filter)
     : dev_(dev), ham_(ham), nb_(nband), nks_(ham.nks()), npw_(ham.basis().npw_pad()), degree_(degree) {
   LDFT_REQUIRE(nband > 0 && (degree == 0 || degree >= 2),
                "CheFSI: nband must be positive and the degree at least 2 (or 0: adaptive)");
@@ -25,9 +25,17 @@ Chefsi::Chefsi(Device& dev, Hamiltonian& ham, int nband, int degree)
   hx_ = ar.alloc_zero<c64>(n);
   ov_ = ham.has_overlap();
   real_ = ham.basis().gamma_half();
+  single_ = single_filter;
   if (ov_) {
     sx_ = ar.alloc_zero<c64>(n);
-    ham.enable_s_inv();
+    ham.enable_s_inv(single_);
+  }
+  if (single_) {
+    x32_ = ar.alloc_zero<c32>(n);
+    y32_ = ar.alloc_zero<c32>(n);
+    z32_ = ar.alloc_zero<c32>(n);
+    r32_ = ar.alloc_zero<c32>(n);
+    d_band_ = ar.alloc_zero<double>(static_cast<i64>(nks_) * nb_);
   }
   d_eps_ = ar.alloc_zero<double>(static_cast<i64>(nks_) * nb_);
   eps_.assign(static_cast<std::size_t>(nks_) * nb_, 0.0);
@@ -113,6 +121,76 @@ std::vector<double> Chefsi::upper_bounds(int steps, unsigned seed) {
     bound[ks] = b + beta[static_cast<std::size_t>(ks) * (steps + 1) + steps];
   }
   return bound;
+}
+
+void Chefsi::filter_single(int degree, const std::vector<double>& par, const double* d_par, double* d_coef) {
+  const int nb = nb_, nks = nks_, npw = npw_;
+  const i64 nvec = static_cast<i64>(nks) * nb, ntot = nvec * npw;
+  // r = A x - eps x in double, rounded; d_0 = 0, d_1 = (sigma_1 / e) r
+  {
+    const c64 *x = x_, *hx = hx_;
+    const double* eps = d_eps_;
+    c32 *r = r32_, *d0 = x32_, *d1 = y32_;
+    parallel_for(dev_, ntot, [=] __device__(i64 i) {
+      const i64 v = i / npw, ks = v / nb;
+      const c64 res = hx[i] - x[i] * eps[v];
+      const double f = d_par[3 * ks + 2] / d_par[3 * ks + 1];
+      r[i] = c32{static_cast<float>(res.re), static_cast<float>(res.im)};
+      d0[i] = c32{0.0f, 0.0f};
+      d1[i] = c32{static_cast<float>(res.re * f), static_cast<float>(res.im * f)};
+    });
+  }
+  // the scalars c_k = p_k(eps) per band, on the host
+  std::vector<double> cprev(static_cast<std::size_t>(nvec), 1.0), ccur(static_cast<std::size_t>(nvec)), g(static_cast<std::size_t>(nvec));
+  for (int ks = 0; ks < nks; ++ks)
+    for (int b = 0; b < nb; ++b) {
+      const std::size_t v = static_cast<std::size_t>(ks) * nb + b;
+      ccur[v] = (eps_[v] - par[3 * ks]) * par[3 * ks + 2] / par[3 * ks + 1];
+    }
+  std::vector<double> sigma(nks), coef(static_cast<std::size_t>(nks) * 2);
+  for (int ks = 0; ks < nks; ++ks) sigma[ks] = par[3 * ks + 2];
+  double* d_g = d_band_;
+  for (int k = 2; k <= degree; ++k) {
+    for (int ks = 0; ks < nks; ++ks) {
+      const double s2 = 1.0 / (2.0 / par[3 * ks + 2] - sigma[ks]);
+      coef[2 * ks] = 2.0 * s2 / par[3 * ks + 1];
+      coef[2 * ks + 1] = sigma[ks] * s2;
+      sigma[ks] = s2;
+      for (int b = 0; b < nb; ++b) {
+        const std::size_t v = static_cast<std::size_t>(ks) * nb + b;
+        g[v] = coef[2 * ks] * ccur[v];
+        const double cn = coef[2 * ks] * (eps_[v] - par[3 * ks]) * ccur[v] - coef[2 * ks + 1] * cprev[v];
+        cprev[v] = ccur[v];
+        ccur[v] = cn;
+      }
+    }
+    dev_.upload(d_coef, coef.data(), coef.size() * sizeof(double));
+    dev_.upload(d_g, g.data(), g.size() * sizeof(double));
+    ham_.apply(y32_, z32_, nb);
+    if (ov_) ham_.apply_s_inv(z32_, z32_, nb);
+    c32 *x = x32_, *y = y32_, *z = z32_;
+    const c32* r = r32_;
+    parallel_for(dev_, ntot, [=] __device__(i64 i) {
+      const i64 v = i / npw, ks = v / nb;
+      const float c = static_cast<float>(d_par[3 * ks]), a = static_cast<float>(d_coef[2 * ks]);
+      const float b = static_cast<float>(d_coef[2 * ks + 1]), gv = static_cast<float>(d_g[v]);
+      z[i] = (z[i] - y[i] * c) * a - x[i] * b + r[i] * gv;
+    });
+    c32* old = x32_;
+    x32_ = y32_;
+    y32_ = z32_;
+    z32_ = old;
+  }
+  // the filtered block: c_m x + d_m
+  dev_.upload(d_g, ccur.data(), ccur.size() * sizeof(double));
+  {
+    c64* x = x_;
+    const c32* d = y32_;
+    parallel_for(dev_, ntot, [=] __device__(i64 i) {
+      const double cm = d_g[i / npw];
+      x[i] = c64{x[i].re * cm + static_cast<double>(d[i].re), x[i].im * cm + static_cast<double>(d[i].im)};
+    });
+  }
 }
 
 EigenResult Chefsi::solve(const EigenOptions& opt) {
@@ -221,6 +299,11 @@ EigenResult Chefsi::solve(const EigenOptions& opt) {
       degree = std::min(need, kMaxDegree);
     }
     last_degree_ = degree;
+    if (single_) {
+      filter_single(degree, par, d_par, d_coef);
+      res.max_residual = rayleigh_ritz();
+      continue;
+    }
 
     // y = (H x - c x) sigma1 / e      (hx_ holds H x from the Rayleigh-Ritz step; S^-1 H x with S)
     {

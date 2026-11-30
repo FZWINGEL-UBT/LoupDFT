@@ -110,8 +110,11 @@ class Hamiltonian {
   // inverted through its eigen-decomposition. K [nk][nproj][nproj] is kept and rebuilt when the projectors'
   // version changes. enable_s_inv allocates it (persistent arena memory: call outside any ArenaScope, at
   // setup); apply_s_inv without it fails. Double precision.
-  void enable_s_inv();
-  void apply_s_inv(const c64* x, c64* y, int nband);
+  // with_single: also keep K rounded to single precision, for apply_s_inv on single-precision vectors
+  // (the projectors must have their single-precision table).
+  void enable_s_inv(bool with_single = false);
+  template <class R>
+  void apply_s_inv(const Cplx<R>* x, Cplx<R>* y, int nband);
   // The largest number of negative eigenvalues of S over the k-points (from the inertia of the Woodbury
   // matrix; builds K if stale). PAW data sets can have an indefinite S on the plane-wave basis (JTH 1.1
   // silicon: one direction per atom at -0.004, at any cutoff): H x = eps S x then has complex eigenvalue
@@ -174,6 +177,7 @@ class Hamiltonian {
   const OrthoAtomic* hub_ortho_ = nullptr;
   i64 napply_ = 0;
   c64* sinv_k_ = nullptr;  // [nk][nproj][nproj]
+  c32* sinv_k32_ = nullptr;
   unsigned long long sinv_version_ = 0;
   int sinv_negative_ = 0;
 };

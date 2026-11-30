@@ -120,3 +120,40 @@ def test_chefsi_with_real_wavefunctions_at_gamma_equals_complex_ones(case):
     with System(kpts=k, weights=w, symmetry=False, precision="double", real_gamma=1, **build, **st) as s:
         ref = s.scf(**args)
     assert abs(r1["energy"] - ref["energy"]) < 1e-9, r1["energy"] - ref["energy"]
+
+
+@pytest.mark.parametrize("case", ["silicon", "gold", "gold-real", "iron-paw"])
+def test_chefsi_with_the_filter_in_single_precision_reaches_the_double_precision_energy(case):
+    # precision = "mixed": the polynomial acts on the residual's part of the block in single precision
+    # (Chefsi::filter_single); the result must not carry single-precision errors
+    args = dict(TIGHT)
+    if case == "silicon":
+        k, w = util.monkhorst_pack(2, 2, 2)
+        st, build = util.silicon(displace=0.02), dict(ecut=12.0, kpts=k, weights=w, nbands=8, xc="pbe", symmetry=False)
+    elif case == "iron-paw":
+        cell = 5.3 * np.array([[1.0, 0.03, 0.0], [0.0, 1.0, 0.02], [0.01, 0.0, 1.04]])
+        st = dict(cell=cell, species=[util.upf("Fe_paw")], atom_species=[0, 0],
+                  frac=np.array([[0.0, 0.0, 0.0], [0.53, 0.48, 0.51]]))
+        k, w = util.monkhorst_pack(2, 2, 2)
+        build = dict(kpts=k, weights=w, symmetry=False, ecut=15.0, ecut_rho=60.0, xc="pbe_qe", nbands=24, nspin=2,
+                     smearing="gaussian")
+        args.update(smearing_width=0.05, mix_alpha=0.5, **{"start_mag:0": 0.5})
+    else:
+        real = case == "gold-real"
+        k, w = util.monkhorst_pack(1, 1, 1) if real else util.monkhorst_pack(1, 2, 2)
+        st = gold_pair()
+        build = dict(ecut=12.5, ecut_rho=100.0, kpts=k, weights=w, xc="lda_pz", nbands=18, symmetry=False,
+                     smearing="marzari-vanderbilt", real_gamma=1 if real else 0)
+        args.update(smearing_width=0.02)
+    out = {}
+    for precision in ("double", "mixed"):
+        with System(precision=precision, eigensolver="chefsi", chefsi_degree=0, profile=1, **build, **st) as s:
+            r = s.scf(**args, eig_iter=1)
+            assert r["converged"]
+            out[precision] = (r, s.forces(), s.profile())
+    (d, fd, pd), (m, fm, pm) = out["double"], out["mixed"]
+    assert "single" in pm and abs(m["iterations"] - d["iterations"]) <= 2
+    assert abs(m["energy"] - d["energy"]) < 1e-9, m["energy"] - d["energy"]
+    occ = d["occupations"] > 1e-6
+    assert np.abs((m["eigenvalues"] - d["eigenvalues"])[occ]).max() < 1e-8
+    assert np.abs(fm["forces"] - fd["forces"]).max() < 1e-7

@@ -642,10 +642,15 @@ void jacobi_eigen(std::vector<double> a, int n, std::vector<double>& w, std::vec
 }
 }  // namespace
 
-void Hamiltonian::enable_s_inv() {
+void Hamiltonian::enable_s_inv(bool with_single) {
   const int nproj = nl_.nproj();
-  if (!nl_.has_overlap() || nproj == 0 || sinv_k_) return;
-  sinv_k_ = dev_.arena().alloc<c64>(static_cast<i64>(basis_.nk()) * nproj * nproj);
+  if (!nl_.has_overlap() || nproj == 0) return;
+  const i64 n = static_cast<i64>(basis_.nk()) * nproj * nproj;
+  if (!sinv_k_) sinv_k_ = dev_.arena().alloc<c64>(n);
+  if (with_single && !sinv_k32_) {
+    LDFT_REQUIRE(nl_.table<float>() != nullptr, "S^-1 in single precision: the projectors have no single-precision table");
+    sinv_k32_ = dev_.arena().alloc<c32>(n);
+  }
   sinv_version_ = 0;
 }
 
@@ -682,6 +687,7 @@ void Hamiltonian::build_s_inv() {
   const i64 kk = static_cast<i64>(nproj) * nproj;
   if (r == 0) {
     dev_.zero(sinv_k_, static_cast<std::size_t>(nk) * kk * sizeof(c64));
+    if (sinv_k32_) dev_.zero(sinv_k32_, static_cast<std::size_t>(nk) * kk * sizeof(c32));
     sinv_negative_ = 0;
     sinv_version_ = nl_.version();
     return;
@@ -744,6 +750,7 @@ void Hamiltonian::build_s_inv() {
     wd[i] = t[i] * (1.0 / mu[k * r + c]);
   });
   gemm_batched(dev_, 'N', 'C', nproj, nproj, r, one, wd, nproj, nu, t, nproj, nu, zero, sinv_k_, nproj, kk, nk);
+  if (sinv_k32_) convert_complex(dev_, sinv_k_, sinv_k32_, nk * kk);
   dev_.sync();
   sinv_version_ = nl_.version();
 }
@@ -755,33 +762,37 @@ int Hamiltonian::s_negative_directions() {
   return sinv_negative_;
 }
 
-void Hamiltonian::apply_s_inv(const c64* x, c64* y, int nband) {
+template <class R>
+void Hamiltonian::apply_s_inv(const Cplx<R>* x, Cplx<R>* y, int nband) {
   const int nk = basis_.nk(), npw = basis_.npw_pad();
   const i64 nvec = static_cast<i64>(nks()) * nband;
   const int nproj = nl_.nproj();
   if (!nl_.has_overlap() || nproj == 0) {
-    if (y != x) dev_.copy(y, x, static_cast<std::size_t>(nvec) * npw * sizeof(c64));
+    if (y != x) dev_.copy(y, x, static_cast<std::size_t>(nvec) * npw * sizeof(Cplx<R>));
     return;
   }
-  LDFT_REQUIRE(sinv_k_ != nullptr, "apply_s_inv: enable_s_inv was not called");
+  using C = Cplx<R>;
+  const bool dbl = std::is_same_v<R, double>;
+  LDFT_REQUIRE(sinv_k_ != nullptr && (dbl || sinv_k32_ != nullptr), "apply_s_inv: enable_s_inv was not called");
   if (sinv_version_ != nl_.version()) build_s_inv();
-  ScopedTimer timer(dev_, "S^-1 (GEMM)");
+  ScopedTimer timer(dev_, dbl ? "S^-1 (GEMM)" : "S^-1 (GEMM, single)");
   ArenaScope scope(dev_.arena());
-  c64* p = dev_.arena().alloc<c64>(nvec * nproj);
-  c64* kp = dev_.arena().alloc<c64>(nvec * nproj);
-  const c64* table = nl_.table<double>();
+  C* p = dev_.arena().alloc<C>(nvec * nproj);
+  C* kp = dev_.arena().alloc<C>(nvec * nproj);
+  const C* table = nl_.table<R>();
+  const C* kmat = dbl ? reinterpret_cast<const C*>(sinv_k_) : reinterpret_cast<const C*>(sinv_k32_);
   const i64 sx = static_cast<i64>(nband) * npw, sp = static_cast<i64>(nband) * nproj, kk = static_cast<i64>(nproj) * nproj;
   const bool real = basis_.gamma_half();
   for (int s = 0; s < nspin_; ++s)
-    wave_gemm(dev_, real, 'C', 'N', nproj, nband, npw, c64{1, 0}, table, npw, nl_.table_stride(), x + s * nk * sx, npw,
-              sx, c64{0, 0}, p + s * nk * sp, nproj, sp, nk);
-  if (y != x) dev_.copy(y, x, static_cast<std::size_t>(nvec) * npw * sizeof(c64));
+    wave_gemm(dev_, real, 'C', 'N', nproj, nband, npw, C{1, 0}, table, npw, nl_.table_stride(), x + s * nk * sx, npw,
+              sx, C{0, 0}, p + s * nk * sp, nproj, sp, nk);
+  if (y != x) dev_.copy(y, x, static_cast<std::size_t>(nvec) * npw * sizeof(C));
   for (int s = 0; s < nspin_; ++s)
-    gemm_batched(dev_, 'N', 'N', nproj, nband, nproj, c64{1, 0}, sinv_k_, nproj, kk, p + s * nk * sp, nproj, sp,
-                 c64{0, 0}, kp + s * nk * sp, nproj, sp, nk);
+    gemm_batched(dev_, 'N', 'N', nproj, nband, nproj, C{1, 0}, kmat, nproj, kk, p + s * nk * sp, nproj, sp,
+                 C{0, 0}, kp + s * nk * sp, nproj, sp, nk);
   for (int s = 0; s < nspin_; ++s)
-    wave_gemm(dev_, real, 'N', 'N', npw, nband, nproj, c64{-1, 0}, table, npw, nl_.table_stride(), kp + s * nk * sp,
-              nproj, sp, c64{1, 0}, y + s * nk * sx, npw, sx, nk);
+    wave_gemm(dev_, real, 'N', 'N', npw, nband, nproj, C{-1, 0}, table, npw, nl_.table_stride(), kp + s * nk * sp,
+              nproj, sp, C{1, 0}, y + s * nk * sx, npw, sx, nk);
   dev_.sync();  // p and kp are scratch
 }
 
@@ -793,6 +804,8 @@ void Hamiltonian::apply(const Cplx<R>* x, Cplx<R>* hx, int nband) {
 }
 
 template void Hamiltonian::apply_s<double>(const c64*, c64*, int);
+template void Hamiltonian::apply_s_inv<double>(const c64*, c64*, int);
+template void Hamiltonian::apply_s_inv<float>(const c32*, c32*, int);
 template void Hamiltonian::apply_s<float>(const c32*, c32*, int);
 template void Hamiltonian::apply<double>(const c64*, c64*, int);
 template void Hamiltonian::apply<float>(const c32*, c32*, int);

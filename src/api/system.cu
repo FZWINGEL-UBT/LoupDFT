@@ -269,7 +269,8 @@ std::size_t System::estimate_arena_bytes() const {
   bytes += (params.eigensolver == "chefsi" ? (ultrasoft ? 5.0 : 4.0) : params.eigensolver == "davidson" ? 6.0 : 10.0) *
            psi;  // blocks (CheFSI: one more, S x, with an overlap)
   // CheFSI's S^-1 (Woodbury): K [nk][nproj][nproj] and its setup's scratch (B^H B and three nproj^2 blocks)
-  if (params.eigensolver == "chefsi" && ultrasoft) bytes += 5.0 * nk * nproj * nproj * 16.0;
+  if (params.eigensolver == "chefsi" && ultrasoft) bytes += 5.5 * nk * nproj * nproj * 16.0;
+  if (params.eigensolver == "chefsi" && params.precision == "mixed") bytes += 2.0 * psi;  // the filter's single blocks
   bytes += nks * (3.0 * nb) * (3.0 * nb) * 16.0 * 6.0;        // subspace matrices
   bytes += static_cast<double>(heev_workspace_bound(3 * nbands, static_cast<int>(nks)));  // dense solver's work
   bytes += 3.0 * nspin * n * 8.0 + nks * nb * 8.0;            // SCF densities, potential, weights
@@ -459,17 +460,20 @@ void System::commit() {
   wfft->set_coop(params.fft_coop);
   LDFT_REQUIRE(params.precision == "mixed" || params.precision == "double", "precision must be 'mixed' or 'double'");
   const bool mixed = params.precision == "mixed" && params.eigensolver == "lobpcg";
+  // CheFSI's filter in single precision needs the single-precision projector tables as well
+  const bool chefsi_single = params.precision == "mixed" && params.eigensolver == "chefsi";
+  const bool tables32 = mixed || chefsi_single;
   if (gamma_real) {
     wfft_g = std::make_unique<WaveFft>(*dev, *basis_g, *fft, batch, wfft->buffer());
     wfft_g->set_pruning(params.fft_prune != 0);
     wfft_g->set_fused(params.fft_fused);
     wfft_g->set_coop(params.fft_coop);
-    nonlocal_g = std::make_unique<NonlocalProjectors>(*dev, *basis_g, *tables, species, *atoms, mixed,
+    nonlocal_g = std::make_unique<NonlocalProjectors>(*dev, *basis_g, *tables, species, *atoms, tables32,
                                                       ultrasoft ? params.nspin : 1);
     ham_g = std::make_unique<Hamiltonian>(*dev, *wfft_g, *nonlocal_g, params.nspin);
     density_g = std::make_unique<DensityBuilder>(*dev, *wfft_g, params.nspin);
   } else {
-    nonlocal = std::make_unique<NonlocalProjectors>(*dev, *basis, *tables, species, *atoms, mixed,
+    nonlocal = std::make_unique<NonlocalProjectors>(*dev, *basis, *tables, species, *atoms, tables32,
                                                     ultrasoft ? params.nspin : 1);
     ham = std::make_unique<Hamiltonian>(*dev, *wfft, *nonlocal, params.nspin);
     ham->set_tau_form(params.tau_gradient_form == 0);
@@ -511,7 +515,7 @@ void System::commit() {
     // on the half sphere like the pseudopotential's projectors (seventh external review, 28 Nov 2026: a
     // system with U used to fall back to complex wavefunctions; LiF8 and Fe2 with r2SCAN+U 39% faster).
     hubbard = std::make_unique<HubbardU>(*dev, gamma_real ? *basis_g : *basis, *tables, species, *atoms, shell, u,
-                                         params.nspin, mixed, hubbard_projectors == "ortho-atomic");
+                                         params.nspin, tables32, hubbard_projectors == "ortho-atomic");
     // (with ultrasoft and PAW data sets the projectors are S phi: the overlap was set above)
     if (ultrasoft) hubbard->set_overlap(&scf_nonlocal(), *atoms);
     hubbard->set_symmetry(symmetry, lat);
@@ -575,7 +579,7 @@ void System::commit() {
     }
   }
   else if (params.eigensolver == "davidson") davidson = std::make_unique<Davidson>(*dev, *ham, nbands);
-  else if (params.eigensolver == "chefsi") davidson = std::make_unique<Chefsi>(*dev, *ham_scf, nbands, params.chefsi_degree);
+  else if (params.eigensolver == "chefsi") davidson = std::make_unique<Chefsi>(*dev, *ham_scf, nbands, params.chefsi_degree, chefsi_single);
   else LDFT_FAIL("unknown eigensolver '" << params.eigensolver << "'");
   if (solver32) solver32->set_fp32_ritz(params.fp32_ritz != 0);
   if (solver32) solver32->set_search_metric(params.search_metric);
