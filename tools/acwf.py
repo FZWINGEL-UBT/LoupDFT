@@ -15,7 +15,8 @@ A third-order Birch-Murnaghan fit gives V0, B0, B1; the measure is
     nu = 100 sqrt( dV0^2 + (dB0 / 20)^2 + (dB1 / 400)^2 ),  dY = 2 (Y - Y_AE) / (Y + Y_AE);
 nu < 0.10 is excellent, nu < 0.33 good. The blueprint's gate: median nu < 0.10, and nu < 0.33 for at least
 98% of the elements.
-PseudoDojo NC SR 0.4 PBE standard (72 elements). Results are appended to --out, and cases already there are
+PseudoDojo NC SR 0.4 PBE standard (72 elements). Where the k-points of a case do not all fit the card, they are
+taken in windows (k_window, the largest that fits; --resident: fail instead). Results are appended to --out, and cases already there are
 skipped: the run can be stopped and resumed.
 """
 import argparse
@@ -86,7 +87,23 @@ def nu(v0, b0, b1, ref):
     return 100.0 * float(np.sqrt(d[0] ** 2 + (d[1] / 20.0) ** 2 + (d[2] / 400.0) ** 2)), d
 
 
-def run_case(element, config, data, pseudo_dir, ecut, spacing):
+def open_system(windows, **build):
+    """The system with every k-point on the device if that fits, else with the largest window of k-points that
+    does (k_window: the wavefunctions then live in host memory)."""
+    if not windows:
+        return System(**build)
+    last = None
+    for window in (0, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1):
+        try:
+            return System(k_window=window, **build)
+        except Exception as exc:
+            if "exceeds the free device memory" not in str(exc):
+                raise
+            last = exc
+    raise last
+
+
+def run_case(element, config, data, pseudo_dir, ecut, spacing, windows=True):
     cell, symbols, cart = read_xsf(xsf_path(data, element, config))
     kinds = sorted(set(symbols), key=symbols.index)
     species = [str(Path(pseudo_dir) / f"{s}.upf") for s in kinds]
@@ -95,13 +112,14 @@ def run_case(element, config, data, pseudo_dir, ecut, spacing):
             raise FileNotFoundError(p)
     frac = cart @ np.linalg.inv(cell)
     cut = ecut if ecut else max(ECUT.get(s, 50.0) for s in kinds)
-    volumes, energies, steps = [], [], []
+    volumes, energies, steps, nwin = [], [], [], 1
     for scale in (0.94, 0.96, 0.98, 1.00, 1.02, 1.04, 1.06):
         c = cell * scale ** (1.0 / 3.0)
         b = 2.0 * np.pi * np.linalg.norm(np.linalg.inv(c).T, axis=1)  # 1/Angstrom
         mesh = tuple(int(max(1, np.ceil(x / spacing))) for x in b)
-        with System(cell=c * ANG, species=species, atom_species=[kinds.index(s) for s in symbols], frac=frac,
-                    ecut=cut, xc="pbe", kmesh=mesh, symmetry=True, smearing="fermi-dirac", profile=0) as s:
+        with open_system(windows, cell=c * ANG, species=species, atom_species=[kinds.index(s) for s in symbols],
+                         frac=frac, ecut=cut, xc="pbe", kmesh=mesh, symmetry=True, smearing="fermi-dirac",
+                         profile=0) as s:
             r = s.scf(smearing_width=0.00225, scf_etol=1e-10, scf_rtol=1e-8, scf_max_iter=150)
             if not r["converged"]:
                 raise RuntimeError(f"SCF not converged at volume scale {scale} ({r['iterations']} steps)")
@@ -109,9 +127,10 @@ def run_case(element, config, data, pseudo_dir, ecut, spacing):
             energies.append(r["energy"] * HA_EV)
             steps.append(r["iterations"])
             nk = s.nk
+            nwin = max(nwin, s.get_i("k_windows"))
     v0, b0, b1, resid = birch_murnaghan(volumes, energies)
     return dict(v0=v0, b0=b0, b1=b1, fit_residual_ev=resid, volumes=volumes, energies=energies, steps=steps,
-                ecut=cut, kmesh=list(mesh), nk=nk, natoms=len(symbols))
+                ecut=cut, kmesh=list(mesh), nk=nk, natoms=len(symbols), k_windows=nwin)
 
 
 def summary(results, refs):
@@ -144,6 +163,8 @@ def main():
     ap.add_argument("--configs", nargs="*", default=UNARIES + OXIDES)
     ap.add_argument("--ecut", type=float, default=0.0, help="Ha; 0: the table in this file (50, hard elements 60)")
     ap.add_argument("--spacing", type=float, default=0.06, help="k-point spacing, 1/Angstrom")
+    ap.add_argument("--resident", action="store_true",
+                    help="every k-point on the device or fail (default: windows of k-points where they do not fit)")
     ap.add_argument("--summary", action="store_true")
     ap.add_argument("--retry", action="store_true", help="run cases again that failed before")
     a = ap.parse_args()
@@ -162,10 +183,12 @@ def main():
                 continue
             t = time.time()
             try:
-                row = run_case(el, config, a.data, a.pseudo, a.ecut, a.spacing)
+                row = run_case(el, config, a.data, a.pseudo, a.ecut, a.spacing, not a.resident)
                 row["nu"], row["rel"] = nu(row["v0"], row["b0"], row["b1"], refs[key])
                 print(f"{key:<14} nu {row['nu']:6.3f}  dV0 {100 * row['rel'][0]:+.3f}%  dB0 {100 * row['rel'][1]:+.2f}%  "
-                      f"dB1 {100 * row['rel'][2]:+.2f}%  {row['nk']} k, {max(row['steps'])} steps, {time.time() - t:.0f} s",
+                      f"dB1 {100 * row['rel'][2]:+.2f}%  {row['nk']} k"
+                      f"{' in ' + str(row['k_windows']) + ' windows' if row['k_windows'] > 1 else ''}, "
+                      f"{max(row['steps'])} steps, {time.time() - t:.0f} s",
                       flush=True)
             except Exception as exc:  # a failed case is recorded and the run goes on
                 row = dict(error=f"{type(exc).__name__}: {exc}")

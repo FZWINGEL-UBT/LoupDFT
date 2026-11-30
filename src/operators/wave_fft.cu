@@ -16,10 +16,7 @@ WaveFft::WaveFft(Device& dev, const PwBasis& basis, Fft3d& fft, int batch, c64* 
     gamma_mx_ = 0;
     for (int g = 0; g < s.n(); ++g) gamma_mx_ = std::max(gamma_mx_, std::abs(static_cast<int>(s.miller[3 * g])));
   } else {
-    for (int ik = 0; ik < basis.nk(); ++ik) {
-      const GSphere& s = basis.sphere(ik);
-      for (int g = 0; g < s.n(); ++g) k_mx_ = std::max(k_mx_, std::abs(static_cast<int>(s.miller[3 * g])));
-    }
+    k_mx_ = basis.miller_x_max();  // (of every k-point behind a window)
   }
   fused_ok_ = fused_x_supported(fft_.n1());
   coop_ok_ = fused_x_coop_supported(fft_.n1());

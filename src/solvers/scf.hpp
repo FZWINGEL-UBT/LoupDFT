@@ -30,6 +30,7 @@
 #include "operators/species_tables.hpp"
 #include "operators/symmetrizer.hpp"
 #include "solvers/eigensolver.hpp"
+#include "solvers/kwindows.hpp"
 #include "solvers/mixer.hpp"
 #include "solvers/occupations.hpp"
 
@@ -361,6 +362,13 @@ class ScfDriver {
   // ScfOptions::direct_min after the SCF steps of run() (scf_direct.cu): from the current vectors with the
   // occupations of d_weight_, until converged or opt.direct_min_iter iterations; fills res.
   void direct_minimize(const ScfOptions& opt, ScfResult& res);
+ public:
+  // k-points in windows (solvers/kwindows.hpp): the eigensolver given at construction is this object, the
+  // Hamiltonian and the density builder are its window's. run() then takes the k-points and their weights
+  // from it and lets it build the densities.
+  void set_kwindows(KWindows* kw) { kw_ = kw; }
+ private:
+  KWindows* kw_ = nullptr;
 
  private:
   // The bands' relative occupations of the last run, and whether any was fractional: a restart after a

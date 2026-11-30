@@ -119,7 +119,15 @@ void NonlocalProjectors::init(const std::vector<std::vector<ProjectorChannel>>& 
   nshape_ = static_cast<int>(s_first.size());
   d_proj_shape_ = put(p_shape);
   d_shape_ = ar.alloc<c64>(static_cast<i64>(basis_.nk()) * nshape_ * npw_pad_);
-  compute_shapes(put(s_first));
+  d_shape_first_ = put(s_first);
+  compute_shapes(d_shape_first_);
+  update(atoms);
+}
+
+void NonlocalProjectors::rebuild(const AtomList& atoms) {
+  if (nproj_ == 0) return;
+  LDFT_REQUIRE(!dress_, "rebuild: a dressed projector set follows its overlap's");
+  compute_shapes(d_shape_first_);
   update(atoms);
 }
 

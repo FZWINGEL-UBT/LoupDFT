@@ -109,6 +109,35 @@ PwBasis::PwBasis(const PwBasis& full, HalfOf)
   npw_pad_ = (npw_max_ + 31) / 32 * 32;
 }
 
+PwBasis::PwBasis(const PwBasis& all, Window w)
+    : lat_(all.lat_), ecut_(all.ecut_), ecut_rho_(all.ecut_rho_), rho_(all.rho_), dims_(all.dims_),
+      npw_pad_(all.npw_pad_), npw_max_(all.npw_max_), d_rho_index_(all.d_rho_index_), d_rho_g2_(all.d_rho_g2_),
+      d_rho_g_(all.d_rho_g_), window_n_(w.n) {
+  LDFT_REQUIRE(!all.gamma_half_ && all.d_kin_ != nullptr, "a k-point window needs an uploaded basis of complex wavefunctions");
+  LDFT_REQUIRE(w.n > 0 && w.n <= all.nk(), "a k-point window holds between one and all k-points");
+  mx_all_ = all.miller_x_max();
+  move_window(all, w.k0);
+}
+
+void PwBasis::move_window(const PwBasis& all, int k0) {
+  LDFT_REQUIRE(window_n_ > 0 && k0 >= 0 && k0 + window_n_ <= all.nk(), "k-point window out of range");
+  kfrac_.assign(all.kfrac_.begin() + k0, all.kfrac_.begin() + k0 + window_n_);
+  kweight_.assign(all.kweight_.begin() + k0, all.kweight_.begin() + k0 + window_n_);
+  spheres_.assign(all.spheres_.begin() + k0, all.spheres_.begin() + k0 + window_n_);
+  const i64 off = static_cast<i64>(k0) * npw_pad_;
+  d_fft_index_ = all.d_fft_index_ + off;
+  d_kin_ = all.d_kin_ + off;
+  d_kpg_ = all.d_kpg_ + 3 * off;
+}
+
+int PwBasis::miller_x_max() const {
+  if (mx_all_ >= 0) return mx_all_;
+  int mx = 0;
+  for (const GSphere& s : spheres_)
+    for (int g = 0; g < s.n(); ++g) mx = std::max(mx, std::abs(static_cast<int>(s.miller[3 * g])));
+  return mx;
+}
+
 std::vector<i32> PwBasis::positions_in(const PwBasis& full, bool negated) const {
   LDFT_REQUIRE(gamma_half_ && !full.gamma_half_ && full.nk() == 1, "positions_in: a half and a full Gamma basis");
   if (&full == half_of_) return negated ? minus_pos_ : plus_pos_;

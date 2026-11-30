@@ -422,14 +422,18 @@ void ScfDriver::seed_from_waves(const std::vector<double>& weight) {
 ScfResult ScfDriver::run(const ScfOptions& opt_in) {
   ScopedTimer total_timer(dev_, "SCF total");
   // direct minimisation (ScfOptions::direct_min) after the SCF's steps; with 2 they are only its start
-  const bool direct_ok = opt_in.direct_min != 0 && !aug_ && opt_in.smearing == Smearing::None;
+  const bool direct_ok = opt_in.direct_min != 0 && !aug_ && opt_in.smearing == Smearing::None && !kw_;
   LDFT_REQUIRE(opt_in.direct_min != 2 || direct_ok,
                "direct_min = 2: norm-conserving data sets with fixed occupations only");
   ScfOptions opt = opt_in;
   if (direct_ok && opt_in.direct_min == 2) opt.max_iter = std::max(1, std::min(opt.max_iter, opt.direct_min_start));
   const i64 n = grid_.nfft();
   const int ng = grid_.ng(), nspin = nspin_;
-  const int nks = ham_.nks(), nk = ham_.basis().nk(), nb = davidson_.nband();
+  // (k-point windows: all k-points, not the window's the Hamiltonian stands at)
+  const int nk = kw_ ? kw_->nk() : ham_.basis().nk(), nks = nspin * nk, nb = davidson_.nband();
+  const std::vector<double>& kweight = kw_ ? kw_->kweight() : ham_.basis().kweight();
+  LDFT_REQUIRE(!kw_ || (!aug_ && !hubbard_ && !solver32_ && opt_in.restart_xl_steps >= 0),
+               "k-point windows: norm-conserving data sets in double precision, without DFT+U");
   const double vol = grid_.basis().lattice().volume();
   const double dvol = vol / static_cast<double>(n);
   const int natoms = atoms_.natoms();
@@ -695,13 +699,13 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     const std::vector<double>& eps = single ? solver32_->eigenvalues() : davidson_.eigenvalues();
 
     const Occupations occ =
-        compute_occupations(eps, ham_.basis().kweight(), nspin, nb, nelec_, opt.smearing, opt.width, opt.fixed_moment);
+        compute_occupations(eps, kweight, nspin, nb, nelec_, opt.smearing, opt.width, opt.fixed_moment);
     int top = 0;
     eig_weight.assign(static_cast<std::size_t>(nks) * nb, 0.0);
     fractional = false;
     for (int ks = 0; ks < nks; ++ks)
       for (int b = 0; b < nb; ++b) {
-        weights[static_cast<std::size_t>(ks) * nb + b] = ham_.basis().kweight()[ks % nk] * occ.occ[ks * nb + b];
+        weights[static_cast<std::size_t>(ks) * nb + b] = kweight[ks % nk] * occ.occ[ks * nb + b];
         // a band enters the density with its occupation: its residual counts in that proportion
         const double filled = std::min(1.0, std::fabs(occ.occ[ks * nb + b]) / g);
         eig_weight[static_cast<std::size_t>(ks) * nb + b] = filled;
@@ -734,14 +738,15 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     res.top_occupation = 0.0;
     for (int ks = 0; ks < nks; ++ks)  // Methfessel-Paxton tails are negative: the size counts
       res.top_occupation = std::max(res.top_occupation, std::fabs(occ.occ[ks * nb + nb - 1]) / g);
-    dev_.upload(d_weight_, weights.data(), weights.size() * sizeof(double));
+    if (!kw_) dev_.upload(d_weight_, weights.data(), weights.size() * sizeof(double));
     // bands whose weight is exactly zero in every channel add nothing to the density (the empty bands of
     // an insulator; a smearing's small signed weights are not zero and stay)
     int nused = 0;
     for (int ks = 0; ks < nks; ++ks)
       for (int b = nused; b < nb; ++b)
         if (weights[static_cast<std::size_t>(ks) * nb + b] != 0.0) nused = b + 1;
-    if (single) density_.build(solver32_->psi(), d_weight_, nb, rho_out, tau_out, nused);
+    if (kw_) kw_->build_density(weights, rho_out, tau_out);
+    else if (single) density_.build(solver32_->psi(), d_weight_, nb, rho_out, tau_out, nused);
     else density_.build(davidson_.psi(), d_weight_, nb, rho_out, tau_out, nused);
     if (aug_) {
       if (single) aug_->becsum(solver32_->psi(), d_weight_, nb, bec_);
@@ -760,9 +765,10 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     if (ldos) {
       for (int ks = 0; ks < nks; ++ks)
         for (int b = 0; b < nb; ++b)
-          wdos[static_cast<std::size_t>(ks) * nb + b] = ham_.basis().kweight()[ks % nk] * occ.dos_weight[ks * nb + b];
+          wdos[static_cast<std::size_t>(ks) * nb + b] = kweight[ks % nk] * occ.dos_weight[ks * nb + b];
       dev_.upload(d_wdos, wdos.data(), wdos.size() * sizeof(double));
-      if (single) density_.build(solver32_->psi(), d_wdos, nb, ldos_spin);
+      if (kw_) kw_->build_density(wdos, ldos_spin, nullptr);
+      else if (single) density_.build(solver32_->psi(), d_wdos, nb, ldos_spin);
       else density_.build(davidson_.psi(), d_wdos, nb, ldos_spin);
       if (nspin == 2) parallel_for(dev_, n, [=] __device__(i64 r) { ldos_spin[r] += ldos_spin[n + r]; });
       if (opt.mixer.ldos_model == 2) {

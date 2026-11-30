@@ -19,7 +19,7 @@ namespace {
 // ASE calculator did exactly that with the Hubbard parameters: review of 28 Nov 2026), so it is refused.
 bool build_time_key(const std::string& key) {
   static const char* const names[] = {"ecut", "ecut_rho", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin",
-                                      "chefsi_degree", "symmetry_all_translations", "gemm_emulation",
+                                      "chefsi_degree", "symmetry_all_translations", "gemm_emulation", "k_window",
                                       "gemm_mantissa_bits", "gemm_emulation_work", "xc", "eigensolver", "precision",
                                       "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid",
                                       "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache", "search_metric",
@@ -92,6 +92,10 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "fft3") params.fft[2] = v;
   else if (key == "nbands") params.nbands = v;
   else if (key == "fft_batch") params.fft_batch = v;
+  else if (key == "k_window") {
+    LDFT_REQUIRE(v >= 0, "k_window is 0 (all k-points on the device) or a number of k-points");
+    params.k_window = v;
+  }
   else if (key == "scf_max_iter") params.scf.max_iter = v;
   else if (key == "mix_history") params.scf.mixer.history = v;
   else if (key == "mix_screen_iter") params.scf.mixer.screen_iter = v;
@@ -241,7 +245,10 @@ std::size_t System::estimate_arena_bytes() const {
   // (real wavefunctions at Gamma: half the coefficients in the blocks and the projector table; forces and
   // stress then expand the wavefunctions and build a full-sphere table as scratch)
   const double npw_full = basis->npw_pad(), npw = gamma_real ? basis_g->npw_pad() : npw_full;
-  const double nk = basis->nk(), nspin = params.nspin, nks = nk * nspin, nb = nbands;
+  // (k-point windows: only the basis arrays are those of all k-points)
+  const double nk_all = basis->nk();
+  const double nk = params.k_window > 0 && params.k_window < basis->nk() ? params.k_window : nk_all;
+  const double nspin = params.nspin, nks = nk * nspin, nb = nbands;
   const double batch = std::max(3, fft_batch_for(*this));
   double nproj = 0.0;
   for (int a = 0; a < natoms(); ++a) nproj += species[atom_species[a]].nproj();
@@ -257,7 +264,8 @@ std::size_t System::estimate_arena_bytes() const {
     }
   const double psi = nks * nb * npw * 16.0;
   double bytes = static_cast<double>(nhub) * nk * (40.0 * npw + 16.0 * npw_full);
-  bytes += nk * npw * 36.0 + ng * 36.0;                       // basis
+  bytes += nk_all * npw * 36.0 + ng * 36.0;                   // basis
+  if (nk < nk_all) bytes += 2.0 * nspin * n * 8.0 + nks * nb * 8.0;  // a window's density, tau and weights
   bytes += 2.0 * batch * n * 16.0 + 3.0 * n * 16.0;           // FFT work area, wavefunction boxes, grid boxes
   bytes += 3.0 * ng * 16.0 + n * 8.0;                         // ionic fields
   bytes += nk * nproj * npw * 16.0 * 2.5;                     // projector table (both precisions), strain derivative
@@ -422,6 +430,15 @@ void System::commit() {
     }
   }
   basis->upload(*dev);
+  const bool windows = params.k_window > 0 && params.k_window < basis->nk();
+  if (windows) {
+    LDFT_REQUIRE(!ultrasoft && !with_u && !gamma_real && params.eigensolver == "lobpcg" && params.scf.direct_min == 0 &&
+                     !(basis->ecut_rho() > 4.0 * params.ecut * (1.0 + 1e-12)),
+                 "k_window: norm-conserving data sets without DFT+U, the lobpcg eigensolver, no direct_min, a "
+                 "density cutoff of four times the wavefunctions'");
+    basis_k = std::make_unique<PwBasis>(*basis, PwBasis::Window{0, params.k_window});
+  }
+  const PwBasis& wave_basis = windows ? *basis_k : *basis;  // what the wavefunctions' objects are built on
   if (gamma_real) {
     basis_g->upload(*dev);
     const std::vector<i32> pos = basis_g->positions_in(*basis, false), neg = basis_g->positions_in(*basis, true);
@@ -454,12 +471,12 @@ void System::commit() {
   ions->update(*atoms);
   potential = std::make_unique<EffectivePotential>(*dev, *grid, *ions, xc_id, params.nspin);
   potential->xc().set_vtau_floor(params.mgga_vtau_floor < -1e10 ? -1e300 : params.mgga_vtau_floor);
-  wfft = std::make_unique<WaveFft>(*dev, *basis, *fft, batch);
+  wfft = std::make_unique<WaveFft>(*dev, wave_basis, *fft, batch);
   wfft->set_pruning(params.fft_prune != 0);
   wfft->set_fused(params.fft_fused);
   wfft->set_coop(params.fft_coop);
   LDFT_REQUIRE(params.precision == "mixed" || params.precision == "double", "precision must be 'mixed' or 'double'");
-  const bool mixed = params.precision == "mixed" && params.eigensolver == "lobpcg";
+  const bool mixed = params.precision == "mixed" && params.eigensolver == "lobpcg" && !windows;
   // CheFSI's filter in single precision needs the single-precision projector tables as well
   const bool chefsi_single = params.precision == "mixed" && params.eigensolver == "chefsi";
   const bool tables32 = mixed || chefsi_single;
@@ -473,7 +490,7 @@ void System::commit() {
     ham_g = std::make_unique<Hamiltonian>(*dev, *wfft_g, *nonlocal_g, params.nspin);
     density_g = std::make_unique<DensityBuilder>(*dev, *wfft_g, params.nspin);
   } else {
-    nonlocal = std::make_unique<NonlocalProjectors>(*dev, *basis, *tables, species, *atoms, tables32,
+    nonlocal = std::make_unique<NonlocalProjectors>(*dev, wave_basis, *tables, species, *atoms, tables32,
                                                     ultrasoft ? params.nspin : 1);
     ham = std::make_unique<Hamiltonian>(*dev, *wfft, *nonlocal, params.nspin);
     ham->set_tau_form(params.tau_gradient_form == 0);
@@ -558,7 +575,7 @@ void System::commit() {
   std::function<void()> promote, demote;
   if (params.eigensolver == "lobpcg") {
     blocks = std::make_unique<WaveBlocks>(
-        *dev, static_cast<i64>(params.nspin) * basis->nk() * nbands * ham_scf->basis().npw_pad());
+        *dev, static_cast<i64>(ham_scf->nks()) * nbands * ham_scf->basis().npw_pad());
     if (mixed) {
       // single precision first; then double-precision vectors with single-precision search directions (with
       // an overlap operator as well)
@@ -586,11 +603,16 @@ void System::commit() {
   if (solver32) solver32->set_conj_reuse(params.conj_reuse != 0);
   if (auto* l = dynamic_cast<Lobpcg<double>*>(davidson.get())) l->set_conj_reuse(params.conj_reuse != 0);
   symmetrizer = std::make_unique<DensitySymmetrizer>(*dev, *basis, symmetry, params.sym_orbits != 0);
+  if (windows)
+    kwindows = std::make_unique<KWindows>(*dev, *basis, *basis_k, *nonlocal, *atoms, *ham, *density, *davidson,
+                                          params.nspin);
   scf_driver = std::make_unique<ScfDriver>(*dev, *grid, *ions, *potential, *ham_scf,
-                                           gamma_real ? *density_g : *density, *davidson, *atoms, *tables,
+                                           gamma_real ? *density_g : *density,
+                                           windows ? static_cast<Eigensolver&>(*kwindows) : *davidson, *atoms, *tables,
                                            nelec, symmetrizer.get(), solver32.get(), promote, hubbard.get(),
                                            augmentation.get(), ultrasoft ? &scf_nonlocal() : nullptr, demote,
                                            paw.get());
+  if (windows) scf_driver->set_kwindows(kwindows.get());
 }
 
 void System::adopt(System& src) {
@@ -798,6 +820,8 @@ c64* System::contract_gamma(const c64* full, int nband) {
 }
 
 void System::derivatives(bool want_forces, bool want_stress) {
+  LDFT_REQUIRE(!kwindows, "forces and stress are not available with k_window: the wavefunctions of all "
+                          "k-points are not on the device");
   LDFT_REQUIRE(committed() && last_scf.iterations > 0, "run the SCF before asking for forces or stress");
   if (augmentation) {
     // the potential of the output density screens D and holds the augmentation charges
@@ -1015,6 +1039,7 @@ i64 System::get_i(const std::string& key) const {
   // 1: the single-precision SCF steps take the PAW one-centre terms in single precision (paw_single)
   if (key == "paw_single") return paw && paw->single_ok() ? 1 : 0;
   if (key == "fft_batch") return wfft->batch();
+  if (key == "k_windows") return kwindows ? kwindows->nwindows() : 1;
   if (key == "nspecies") return static_cast<i64>(species.size());
   if (key.rfind("npw:", 0) == 0) return basis->npw(std::stoi(key.substr(4)));
   if (key.rfind("mesh:", 0) == 0) return species.at(std::stoi(key.substr(5))).mesh();

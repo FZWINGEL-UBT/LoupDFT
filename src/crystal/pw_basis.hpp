@@ -40,6 +40,17 @@ class PwBasis {
   // with gamma_half = true). positions_in(full, ...) is then a lookup.
   struct HalfOf {};
   PwBasis(const PwBasis& full, HalfOf);
+  // A view of n consecutive k-points of `all`, from k0 on (k-point windows, solvers/kwindows.hpp): its own
+  // host data for those k-points, the device arrays of `all` (which must be uploaded and outlive the view)
+  // at their offsets, the same padded length and density sphere. move_window re-points it.
+  struct Window {
+    int k0;
+    int n;
+  };
+  PwBasis(const PwBasis& all, Window w);
+  void move_window(const PwBasis& all, int k0);
+  // The largest |m_x| over the spheres (of all the k-points behind a window): what the pruned transforms keep.
+  int miller_x_max() const;
   double ecut_rho() const { return ecut_rho_; }
   bool gamma_half() const { return gamma_half_; }
   // Dimension of the space the wavefunctions of k-point ik live in, as the solvers count it (complex
@@ -96,6 +107,8 @@ class PwBasis {
   i32* d_rho_index_ = nullptr;
   double* d_rho_g2_ = nullptr;
   double* d_rho_g_ = nullptr;
+  int window_n_ = 0;   // Window: its number of k-points
+  int mx_all_ = -1;    // Window: miller_x_max of the full basis
   const PwBasis* half_of_ = nullptr;     // HalfOf: the full basis (identity only, never dereferenced later)
   std::vector<i32> plus_pos_, minus_pos_;  // HalfOf: positions of G and -G in its sphere
 };

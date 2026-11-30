@@ -45,6 +45,10 @@ struct SystemParams {
   int nbands = 0;                     // 0: chosen from the electron count
   int nspin = 1;
   int fft_batch = 0;                  // wavefunctions per batched FFT; 0: chosen from the grid size
+  // k-points held on the device at a time (solvers/kwindows.hpp); 0, or at least the number of k-points:
+  // all of them. With fewer, the wavefunctions live in host memory: energies only (no forces or stress),
+  // norm-conserving data sets, the lobpcg solver in double precision.
+  int k_window = 0;
   double arena_mb = 0.0;              // 0: sized from the system (see System::estimate_arena_bytes)
   int gemm_emulation = 3;             // cuBLAS FP64 fixed-point emulation: 0 off, 1 performant, 2 eager,
                                       // 3 per product from the device's measured crossover on
@@ -215,6 +219,8 @@ class System {
   std::unique_ptr<WaveBlocks> blocks;
   std::unique_ptr<Lobpcg<float>> solver32;
   std::unique_ptr<Eigensolver> davidson;
+  std::unique_ptr<PwBasis> basis_k;   // k-point windows: the moving view of `basis`
+  std::unique_ptr<KWindows> kwindows;
   std::unique_ptr<ScfDriver> scf_driver;
   ScfResult last_scf;
 

@@ -42,6 +42,9 @@ class NonlocalProjectors {
 
   // Rebuild the table for the atoms' current positions.
   void update(const AtomList& atoms);
+  // The basis now holds other k-points (a moved window, PwBasis::move_window): the position-independent
+  // factors again, then the table.
+  void rebuild(const AtomList& atoms);
   // Replace the table by another one of the same layout [nk][nproj][npw_pad] (device), in both precisions:
   // the orthogonalised Hubbard projectors (OrthoAtomic). update() would rebuild it from the radial functions.
   void assign_table(const c64* table);
@@ -133,6 +136,7 @@ class NonlocalProjectors {
   int nshape_ = 0;
   c64* d_shape_ = nullptr;
   i32* d_proj_shape_ = nullptr;
+  i32* d_shape_first_ = nullptr;  // [nshape]: a projector of each
   const NonlocalProjectors* dress_ = nullptr;  // the set whose overlap dresses this one
   c64* d_plain_ = nullptr;                     // [nk][nproj][npw_pad]: phi, when dressed
   c64* d_bphi_ = nullptr;                      // [nk][nproj][nproj of dress_]
