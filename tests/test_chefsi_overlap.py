@@ -1,0 +1,93 @@
+"""CheFSI with an overlap operator (ultrasoft and PAW data sets): the filter is a polynomial of S^-1 H with
+S^-1 by Woodbury (Hamiltonian::apply_s_inv). Against the double-precision LOBPCG solver."""
+
+import numpy as np
+import pytest
+
+from loupdft._lib import LoupDFTError
+from loupdft.system import System
+
+import util
+from test_paw import BUILD as PAW_BUILD, si2
+from test_ultrasoft import gold_pair
+
+TIGHT = dict(scf_etol=1e-11, scf_rtol=1e-9, scf_max_iter=150)
+
+
+def run(build, structure, scf_args, solver, degree=0):
+    extra = dict(eigensolver="chefsi", chefsi_degree=degree) if solver == "chefsi" else {}
+    with System(precision="double", **build, **extra, **structure) as s:
+        r = s.scf(**scf_args, eig_iter=1 if solver == "chefsi" else 6)
+        assert r["converged"]
+        return r, s.forces()
+
+
+def paw_build():
+    k, w = util.monkhorst_pack(2, 2, 2)
+    return dict(kpts=k, weights=w, symmetry=False, **PAW_BUILD)
+
+
+@pytest.mark.parametrize("case", ["paw", "ultrasoft"])
+def test_the_woodbury_inverse_undoes_the_overlap(case):
+    # q is indefinite for the PAW set (eigenvalues from -9.2 to 0.008) and singular for the ultrasoft one
+    if case == "paw":
+        build, st = paw_build(), si2()
+    else:
+        k, w = util.monkhorst_pack(1, 2, 2)
+        build, st = dict(ecut=12.5, ecut_rho=100.0, kpts=k, weights=w, xc="lda_pz", nbands=18), gold_pair()
+    with System(precision="double", eigensolver="chefsi", **build, **st) as s:
+        rng = np.random.default_rng(5)
+        x = np.zeros((s.nk, 3, s.npw_pad), complex)
+        for ik in range(s.nk):
+            m = s.npw(ik)
+            x[ik, :, :m] = rng.normal(size=(3, m)) + 1j * rng.normal(size=(3, m))
+        sx = s.op("apply_s", x, np.complex128, x.shape)
+        assert np.abs(sx - x).max() > 1e-2
+        y = s.op("apply_s_inv", sx, np.complex128, x.shape)
+        z = s.op("apply_s", s.op("apply_s_inv", x, np.complex128, x.shape), np.complex128, x.shape)
+        # (the PAW set's S has eigenvalues of -0.004: a condition number near 300)
+        tol = 1e-9 if case == "paw" else 1e-11
+        assert np.abs(y - x).max() < tol and np.abs(z - x).max() < tol
+
+
+def test_chefsi_refuses_an_indefinite_overlap():
+    # JTH 1.1 silicon: S has one negative eigenvalue per atom (-0.004, at any cutoff). H x = eps S x then has
+    # complex eigenvalue pairs and a Chebyshev filter of S^-1 H amplifies them: the solver must say so
+    # (the inertia of the Woodbury matrix counts the directions).
+    with System(precision="double", eigensolver="chefsi", **paw_build(), **si2()) as s:
+        with pytest.raises(LoupDFTError, match="indefinite"):
+            s.scf(**TIGHT, eig_iter=1)
+
+
+@pytest.mark.parametrize("nspin", [1, 2])
+def test_chefsi_with_an_ultrasoft_metal_reaches_the_lobpcg_energy(nspin):
+    k, w = util.monkhorst_pack(1, 2, 2)
+    build = dict(ecut=12.5, ecut_rho=100.0, kpts=k, weights=w, xc="lda_pz", nbands=18, nspin=nspin,
+                 smearing="marzari-vanderbilt")
+    args = dict(smearing_width=0.02, **TIGHT)
+    if nspin == 2:
+        args["start_mag:0"] = 0.3
+    ref, fref = run(build, gold_pair(), args, "lobpcg")
+    r, f = run(build, gold_pair(), args, "chefsi")
+    assert abs(r["energy"] - ref["energy"]) < 1e-9, r["energy"] - ref["energy"]
+    occ = ref["occupations"] > 1e-6
+    assert np.abs((r["eigenvalues"] - ref["eigenvalues"])[occ]).max() < 1e-8
+    assert np.abs(f["forces"] - fref["forces"]).max() < 1e-7
+
+
+def test_chefsi_with_paw_iron_reaches_the_lobpcg_energy():
+    # JTH 1.1 Fe (18 projectors, q indefinite, S positive definite), two spins, the cell of tests/test_paw.py
+    cell = 5.3 * np.array([[1.0, 0.03, 0.0], [0.0, 1.0, 0.02], [0.01, 0.0, 1.04]])
+    frac = np.array([[0.0, 0.0, 0.0], [0.53, 0.48, 0.51]])
+    st = dict(cell=cell, species=[util.upf("Fe_paw")], atom_species=[0, 0], frac=frac)
+    k, w = util.monkhorst_pack(2, 2, 2)
+    build = dict(kpts=k, weights=w, symmetry=False, ecut=15.0, ecut_rho=60.0, xc="pbe_qe", nbands=24, nspin=2,
+                 smearing="gaussian")
+    args = dict(smearing_width=0.05, mix_alpha=0.5, **TIGHT, **{"start_mag:0": 0.5})
+    ref, fref = run(build, st, args, "lobpcg")
+    r, f = run(build, st, args, "chefsi")
+    assert abs(r["energy"] - ref["energy"]) < 1e-9, r["energy"] - ref["energy"]
+    assert abs(r["e_paw"] - ref["e_paw"]) < 1e-8 and abs(r["magnetization"] - ref["magnetization"]) < 1e-6
+    occ = ref["occupations"] > 1e-6
+    assert np.abs((r["eigenvalues"] - ref["eigenvalues"])[occ]).max() < 1e-8
+    assert np.abs(f["forces"] - fref["forces"]).max() < 1e-7

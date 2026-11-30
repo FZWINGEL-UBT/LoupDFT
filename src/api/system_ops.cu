@@ -308,6 +308,17 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     c64* sx = ar.alloc<c64>(nks * nb * np);
     ham->apply_s(x, sx, nb);
     d.download(out, sx, in_bytes);
+  } else if (op == "apply_s_inv") {
+    // the Woodbury inverse of S (systems with eigensolver = chefsi): in: x[nks][nb][npw_pad]; out: S^-1 x
+    LDFT_REQUIRE(ham->has_overlap(), "apply_s_inv: this system has no overlap operator");
+    const i64 nks = static_cast<i64>(nspin) * basis->nk(), np = basis->npw_pad();
+    LDFT_REQUIRE(in_bytes > 0 && in_bytes % (nks * np * 16) == 0, "apply_s_inv: input size does not fit");
+    const int nb = static_cast<int>(in_bytes / (nks * np * 16));
+    need(in_bytes, in_bytes);
+    auto* x = static_cast<c64*>(up(in_bytes));
+    c64* y = ar.alloc<c64>(nks * nb * np);
+    ham->apply_s_inv(x, y, nb);
+    d.download(out, y, in_bytes);
   } else if (op == "density" || op == "density32") {
     // in: weight[nks][nb] doubles, then x[nks][nb][npw_pad] complex; out: rho[nspin][nfft]
     // (density32: from the wavefunctions rounded to single precision)

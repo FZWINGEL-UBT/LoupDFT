@@ -53,6 +53,10 @@ class NonlocalProjectors {
   // never set: S = 1).
   bool has_overlap() const { return d_qmat_ != nullptr; }
   void set_qmat(const std::vector<double>& qmat);
+  const std::vector<double>& qmat() const { return qmat_host_; }  // host copy (empty without an overlap)
+  // Bumped whenever the table or q changes (update, assign_table, set_qmat): caches built from them
+  // (the Woodbury inverse of S, Hamiltonian::apply_s_inv) compare it.
+  unsigned long long version() const { return version_; }
   // qp[w][p] = sum_j q^a_ij p[w][off_a + j]
   template <class R>
   void apply_q(const Cplx<R>* p, Cplx<R>* qp, i64 nvec, int nband) const;
@@ -120,6 +124,8 @@ class NonlocalProjectors {
   i32* d_atom_n_ = nullptr;
   double* d_dmat_ = nullptr;  // [nspin_d][natoms][nmax][nmax]
   double* d_qmat_ = nullptr;  // [natoms][nmax][nmax], null without an overlap
+  std::vector<double> qmat_host_;
+  unsigned long long version_ = 1;
   c64* d_table_ = nullptr;
   c32* d_table32_ = nullptr;
   // the position-independent factor of the projectors of one (radial table, lm) pair:

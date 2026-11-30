@@ -102,6 +102,24 @@ class Hamiltonian {
   // sx = S x = x + B q B^H x, the overlap of ultrasoft data sets (a copy of x without one).
   template <class R>
   void apply_s(const Cplx<R>* x, Cplx<R>* sx, int nband);
+  // y = S^-1 x by Woodbury (x == y allowed; a copy without an overlap). Per atom q_a = U_a L_a U_a^T,
+  // keeping the eigenvalues above 1e-12 of the atom's largest (q may be indefinite or singular); with
+  // C = B U, S = 1 + C L C^H and
+  //   S^-1 = 1 - B K B^H,  K = U (L^-1 + U^T P U)^-1 U^T,  P = B^H B per k-point.
+  // L^-1 + U^T P U is Hermitian and invertible (S is positive definite) but may be indefinite, so it is
+  // inverted through its eigen-decomposition. K [nk][nproj][nproj] is kept and rebuilt when the projectors'
+  // version changes. enable_s_inv allocates it (persistent arena memory: call outside any ArenaScope, at
+  // setup); apply_s_inv without it fails. Double precision.
+  void enable_s_inv();
+  void apply_s_inv(const c64* x, c64* y, int nband);
+  // The largest number of negative eigenvalues of S over the k-points (from the inertia of the Woodbury
+  // matrix; builds K if stale). PAW data sets can have an indefinite S on the plane-wave basis (JTH 1.1
+  // silicon: one direction per atom at -0.004, at any cutoff): H x = eps S x then has complex eigenvalue
+  // pairs, and S^-1 H is no operator to filter with. Solvers that only ever work in the span of the
+  // bands (LOBPCG) do not notice.
+  int s_negative_directions();
+  // (internal, public for device lambdas) rebuild K
+  void build_s_inv();
   // hx += B D B^H x for one projector set
   template <class R>
   void add_projectors(const NonlocalProjectors& nl, const Cplx<R>* x, Cplx<R>* hx, int nband);
@@ -155,6 +173,9 @@ class Hamiltonian {
   const NonlocalProjectors* hub_ = nullptr;
   const OrthoAtomic* hub_ortho_ = nullptr;
   i64 napply_ = 0;
+  c64* sinv_k_ = nullptr;  // [nk][nproj][nproj]
+  unsigned long long sinv_version_ = 0;
+  int sinv_negative_ = 0;
 };
 
 }  // namespace ldft

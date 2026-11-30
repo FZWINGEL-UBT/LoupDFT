@@ -266,7 +266,10 @@ std::size_t System::estimate_arena_bytes() const {
     if (std::find(atom_species.begin(), atom_species.end(), static_cast<int>(s)) != atom_species.end())
       nshape += species[s].nproj();
   bytes += nshape * nk * (npw + (gamma_real ? npw_full : 0.0)) * 16.0;
-  bytes += (params.eigensolver == "chefsi" ? 4.0 : params.eigensolver == "davidson" ? 6.0 : 10.0) * psi;  // blocks
+  bytes += (params.eigensolver == "chefsi" ? (ultrasoft ? 5.0 : 4.0) : params.eigensolver == "davidson" ? 6.0 : 10.0) *
+           psi;  // blocks (CheFSI: one more, S x, with an overlap)
+  // CheFSI's S^-1 (Woodbury): K [nk][nproj][nproj] and its setup's scratch (B^H B and three nproj^2 blocks)
+  if (params.eigensolver == "chefsi" && ultrasoft) bytes += 5.0 * nk * nproj * nproj * 16.0;
   bytes += nks * (3.0 * nb) * (3.0 * nb) * 16.0 * 6.0;        // subspace matrices
   bytes += static_cast<double>(heev_workspace_bound(3 * nbands, static_cast<int>(nks)));  // dense solver's work
   bytes += 3.0 * nspin * n * 8.0 + nks * nb * 8.0;            // SCF densities, potential, weights
@@ -348,7 +351,8 @@ void System::commit() {
   for (int a = 0; a < natoms(); ++a)
     if (atom_species[a] >= 0 && atom_species[a] < static_cast<int>(species.size()))
       ultrasoft = ultrasoft || species[atom_species[a]].ultrasoft;
-  LDFT_REQUIRE(!ultrasoft || params.eigensolver == "lobpcg", "ultrasoft data sets need the lobpcg eigensolver");
+  LDFT_REQUIRE(!ultrasoft || params.eigensolver == "lobpcg" || params.eigensolver == "chefsi",
+               "ultrasoft and PAW data sets need the lobpcg or chefsi eigensolver");
   if (use_symmetry && !symmetry_all_translations) {
     std::array<int, 3> dims = params.fft;
     if (dims[0] == 0 && dims[1] == 0 && dims[2] == 0)

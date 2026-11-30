@@ -49,6 +49,8 @@ void NonlocalProjectors::set_qmat(const std::vector<double>& qmat) {
   if (!any) return;
   if (!d_qmat_) d_qmat_ = dev_.arena().alloc<double>(qsize);
   dev_.upload(d_qmat_, qmat.data(), qsize * sizeof(double));
+  qmat_host_ = qmat;
+  ++version_;
 }
 
 NonlocalProjectors::NonlocalProjectors(Device& dev, const PwBasis& basis, const BetaView* views,
@@ -177,6 +179,7 @@ void NonlocalProjectors::set_dmat(const std::vector<double>& dmat) {
 
 void NonlocalProjectors::update(const AtomList& atoms) {
   if (nproj_ == 0) return;
+  ++version_;
   // table[ik][p][g] = shape of p times exp(-i (k + G).r_a): one phase per atom and plane wave for all of
   // the atom's projectors, and the single-precision copy in the same pass (the radial tables, harmonics
   // and a phase per projector took 2.8 ms of a Si64 MD frame on an RTX 4000 Ada)
@@ -220,6 +223,7 @@ void NonlocalProjectors::assign_table(const c64* table) {
   const i64 nt = static_cast<i64>(basis_.nk()) * nproj_ * npw_pad_;
   if (nt == 0) return;
   LDFT_REQUIRE(!dress_, "a dressed projector set keeps its own table");
+  ++version_;
   dev_.copy(d_table_, table, static_cast<std::size_t>(nt) * sizeof(c64));
   if (d_table32_) convert_complex(dev_, d_table_, d_table32_, nt);
 }

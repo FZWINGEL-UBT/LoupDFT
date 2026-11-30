@@ -1,10 +1,13 @@
 #include "operators/hamiltonian.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <vector>
 #include <type_traits>
 
 #include "core/parallel_for.cuh"
 #include "numerics/blas.hpp"
+#include "numerics/dense_batched.hpp"
 #include "operators/fused_x.hpp"
 
 namespace ldft {
@@ -592,6 +595,194 @@ void Hamiltonian::apply_s(const Cplx<R>* x, Cplx<R>* sx, int nband) {
     wave_gemm(dev_, real, 'N', 'N', npw, nband, nproj, Cplx<R>{1, 0}, table, npw, nl_.table_stride(),
               qp + s * nk * sp, nproj, sp, Cplx<R>{1, 0}, sx + s * nk * sx_, npw, sx_, nk);
   dev_.sync();  // p and qp are scratch
+}
+
+namespace {
+// Cyclic Jacobi for a small real symmetric matrix a[n][n] (row-major): eigenvalues w, eigenvectors as the
+// columns of v (row-major v[i][col]).
+void jacobi_eigen(std::vector<double> a, int n, std::vector<double>& w, std::vector<double>& v) {
+  v.assign(static_cast<std::size_t>(n) * n, 0.0);
+  for (int i = 0; i < n; ++i) v[static_cast<std::size_t>(i) * n + i] = 1.0;
+  auto A = [&](int i, int j) -> double& { return a[static_cast<std::size_t>(i) * n + j]; };
+  for (int sweep = 0; sweep < 100; ++sweep) {
+    double off = 0.0, tot = 0.0;
+    for (int i = 0; i < n; ++i)
+      for (int j = 0; j < n; ++j) {
+        tot += A(i, j) * A(i, j);
+        if (i != j) off += A(i, j) * A(i, j);
+      }
+    if (off <= 1e-30 * tot || off == 0.0) break;
+    for (int p = 0; p < n; ++p)
+      for (int q = p + 1; q < n; ++q) {
+        if (A(p, q) == 0.0) continue;
+        const double theta = (A(q, q) - A(p, p)) / (2.0 * A(p, q));
+        const double t = (theta >= 0 ? 1.0 : -1.0) / (std::fabs(theta) + std::sqrt(theta * theta + 1.0));
+        const double c = 1.0 / std::sqrt(t * t + 1.0), s = t * c;
+        for (int k = 0; k < n; ++k) {  // columns p, q
+          const double akp = A(k, p), akq = A(k, q);
+          A(k, p) = c * akp - s * akq;
+          A(k, q) = s * akp + c * akq;
+        }
+        for (int k = 0; k < n; ++k) {  // rows p, q
+          const double apk = A(p, k), aqk = A(q, k);
+          A(p, k) = c * apk - s * aqk;
+          A(q, k) = s * apk + c * aqk;
+        }
+        for (int k = 0; k < n; ++k) {
+          double& vkp = v[static_cast<std::size_t>(k) * n + p];
+          double& vkq = v[static_cast<std::size_t>(k) * n + q];
+          const double a0 = vkp, a1 = vkq;
+          vkp = c * a0 - s * a1;
+          vkq = s * a0 + c * a1;
+        }
+      }
+  }
+  w.resize(n);
+  for (int i = 0; i < n; ++i) w[i] = A(i, i);
+}
+}  // namespace
+
+void Hamiltonian::enable_s_inv() {
+  const int nproj = nl_.nproj();
+  if (!nl_.has_overlap() || nproj == 0 || sinv_k_) return;
+  sinv_k_ = dev_.arena().alloc<c64>(static_cast<i64>(basis_.nk()) * nproj * nproj);
+  sinv_version_ = 0;
+}
+
+void Hamiltonian::build_s_inv() {
+  ScopedTimer timer(dev_, "S^-1 (Woodbury setup)");
+  const int nk = basis_.nk(), npw = basis_.npw_pad(), nproj = nl_.nproj(), nmax = nl_.nmax();
+  const std::vector<double>& q = nl_.qmat();
+  const std::vector<int>& off = nl_.atom_offset();
+  const std::vector<int>& cnt = nl_.atom_count();
+  // U [nproj x r] (column-major) and L^-1 [r], block-diagonal over atoms
+  std::vector<std::vector<double>> cols;  // each a column of length nproj
+  std::vector<double> linv;
+  for (int a = 0; a < nl_.natoms(); ++a) {
+    const int n = cnt[a];
+    if (n == 0) continue;
+    std::vector<double> blk(static_cast<std::size_t>(n) * n);
+    for (int i = 0; i < n; ++i)
+      for (int j = 0; j < n; ++j)
+        blk[static_cast<std::size_t>(i) * n + j] =
+            0.5 * (q[(static_cast<std::size_t>(a) * nmax + i) * nmax + j] + q[(static_cast<std::size_t>(a) * nmax + j) * nmax + i]);
+    std::vector<double> w, v;
+    jacobi_eigen(blk, n, w, v);
+    double wmax = 0.0;
+    for (double x : w) wmax = std::max(wmax, std::fabs(x));
+    for (int c = 0; c < n; ++c) {
+      if (!(std::fabs(w[c]) > 1e-12 * wmax)) continue;
+      std::vector<double> col(nproj, 0.0);
+      for (int i = 0; i < n; ++i) col[off[a] + i] = v[static_cast<std::size_t>(i) * n + c];
+      cols.push_back(std::move(col));
+      linv.push_back(1.0 / w[c]);
+    }
+  }
+  const int r = static_cast<int>(cols.size());
+  const i64 kk = static_cast<i64>(nproj) * nproj;
+  if (r == 0) {
+    dev_.zero(sinv_k_, static_cast<std::size_t>(nk) * kk * sizeof(c64));
+    sinv_negative_ = 0;
+    sinv_version_ = nl_.version();
+    return;
+  }
+  ArenaScope scope(dev_.arena());
+  Arena& ar = dev_.arena();
+  const i64 nu = static_cast<i64>(nproj) * r, nm = static_cast<i64>(r) * r;
+  c64* u = ar.alloc<c64>(nu);
+  c64* p = ar.alloc<c64>(nk * kk);
+  c64* t = ar.alloc<c64>(nk * nu);
+  c64* wd = ar.alloc<c64>(nk * nu);
+  c64* m = ar.alloc<c64>(nk * nm);
+  double* mu = ar.alloc<double>(static_cast<i64>(nk) * r);
+  double* d_linv = ar.alloc<double>(r);
+  {
+    std::vector<c64> hu(static_cast<std::size_t>(nu));
+    for (int c = 0; c < r; ++c)
+      for (int i = 0; i < nproj; ++i) hu[static_cast<std::size_t>(c) * nproj + i] = c64{cols[c][i], 0.0};
+    dev_.upload(u, hu.data(), hu.size() * sizeof(c64));
+    dev_.upload(d_linv, linv.data(), linv.size() * sizeof(double));
+  }
+  const c64* table = nl_.table<double>();
+  const bool real = basis_.gamma_half();
+  const c64 one{1.0, 0.0}, zero{0.0, 0.0};
+  // P = B^H B, T = P U, M = U^H T + L^-1
+  wave_gemm(dev_, real, 'C', 'N', nproj, nproj, npw, one, table, npw, nl_.table_stride(), table, npw,
+            nl_.table_stride(), zero, p, nproj, kk, nk);
+  gemm_batched(dev_, 'N', 'N', nproj, r, nproj, one, p, nproj, kk, u, nproj, 0, zero, t, nproj, nu, nk);
+  gemm_batched(dev_, 'C', 'N', r, r, nproj, one, u, nproj, 0, t, nproj, nu, zero, m, r, nm, nk);
+  parallel_for(dev_, static_cast<i64>(nk) * r, [=] __device__(i64 i) {
+    const i64 k = i / r, c = i % r;
+    c64& d = m[k * nm + c * r + c];
+    d = c64{d.re + d_linv[c], 0.0};
+  });
+  heev_batched(dev_, m, r, mu, nk, real);
+  {
+    std::vector<double> hmu(static_cast<std::size_t>(nk) * r);
+    dev_.download(hmu.data(), mu, hmu.size() * sizeof(double));
+    double big = 0.0, small = 1e300;
+    for (double x : hmu) {
+      big = std::max(big, std::fabs(x));
+      small = std::min(small, std::fabs(x));
+    }
+    LDFT_REQUIRE(small > 1e-14 * big, "S^-1 (Woodbury): L^-1 + U^T B^H B U is singular (S is singular)");
+    // Inertia: with C = B U, the matrix [[1, C], [C^H, -L^-1]] has the Schur complements -M and S, so the
+    // number of negative eigenvalues of S is pos(M) - pos(L).
+    int pos_l = 0;
+    for (double x : linv) pos_l += x > 0.0 ? 1 : 0;
+    sinv_negative_ = 0;
+    for (int k = 0; k < nk; ++k) {
+      int pos_m = 0;
+      for (int c = 0; c < r; ++c) pos_m += hmu[static_cast<std::size_t>(k) * r + c] > 0.0 ? 1 : 0;
+      sinv_negative_ = std::max(sinv_negative_, pos_m - pos_l);
+    }
+  }
+  // W = U V (into t), Wd = W diag(1/mu), K = Wd W^H
+  gemm_batched(dev_, 'N', 'N', nproj, r, r, one, u, nproj, 0, m, r, nm, zero, t, nproj, nu, nk);
+  parallel_for(dev_, static_cast<i64>(nk) * nu, [=] __device__(i64 i) {
+    const i64 k = i / nu, c = (i % nu) / nproj;
+    wd[i] = t[i] * (1.0 / mu[k * r + c]);
+  });
+  gemm_batched(dev_, 'N', 'C', nproj, nproj, r, one, wd, nproj, nu, t, nproj, nu, zero, sinv_k_, nproj, kk, nk);
+  dev_.sync();
+  sinv_version_ = nl_.version();
+}
+
+int Hamiltonian::s_negative_directions() {
+  if (!nl_.has_overlap() || nl_.nproj() == 0) return 0;
+  LDFT_REQUIRE(sinv_k_ != nullptr, "s_negative_directions: enable_s_inv was not called");
+  if (sinv_version_ != nl_.version()) build_s_inv();
+  return sinv_negative_;
+}
+
+void Hamiltonian::apply_s_inv(const c64* x, c64* y, int nband) {
+  const int nk = basis_.nk(), npw = basis_.npw_pad();
+  const i64 nvec = static_cast<i64>(nks()) * nband;
+  const int nproj = nl_.nproj();
+  if (!nl_.has_overlap() || nproj == 0) {
+    if (y != x) dev_.copy(y, x, static_cast<std::size_t>(nvec) * npw * sizeof(c64));
+    return;
+  }
+  LDFT_REQUIRE(sinv_k_ != nullptr, "apply_s_inv: enable_s_inv was not called");
+  if (sinv_version_ != nl_.version()) build_s_inv();
+  ScopedTimer timer(dev_, "S^-1 (GEMM)");
+  ArenaScope scope(dev_.arena());
+  c64* p = dev_.arena().alloc<c64>(nvec * nproj);
+  c64* kp = dev_.arena().alloc<c64>(nvec * nproj);
+  const c64* table = nl_.table<double>();
+  const i64 sx = static_cast<i64>(nband) * npw, sp = static_cast<i64>(nband) * nproj, kk = static_cast<i64>(nproj) * nproj;
+  const bool real = basis_.gamma_half();
+  for (int s = 0; s < nspin_; ++s)
+    wave_gemm(dev_, real, 'C', 'N', nproj, nband, npw, c64{1, 0}, table, npw, nl_.table_stride(), x + s * nk * sx, npw,
+              sx, c64{0, 0}, p + s * nk * sp, nproj, sp, nk);
+  if (y != x) dev_.copy(y, x, static_cast<std::size_t>(nvec) * npw * sizeof(c64));
+  for (int s = 0; s < nspin_; ++s)
+    gemm_batched(dev_, 'N', 'N', nproj, nband, nproj, c64{1, 0}, sinv_k_, nproj, kk, p + s * nk * sp, nproj, sp,
+                 c64{0, 0}, kp + s * nk * sp, nproj, sp, nk);
+  for (int s = 0; s < nspin_; ++s)
+    wave_gemm(dev_, real, 'N', 'N', npw, nband, nproj, c64{-1, 0}, table, npw, nl_.table_stride(), kp + s * nk * sp,
+              nproj, sp, c64{1, 0}, y + s * nk * sx, npw, sx, nk);
+  dev_.sync();  // p and kp are scratch
 }
 
 template <class R>

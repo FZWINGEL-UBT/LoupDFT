@@ -23,6 +23,11 @@ Chefsi::Chefsi(Device& dev, Hamiltonian& ham, int nband, int degree)
   y_ = ar.alloc_zero<c64>(n);
   z_ = ar.alloc_zero<c64>(n);
   hx_ = ar.alloc_zero<c64>(n);
+  ov_ = ham.has_overlap();
+  if (ov_) {
+    sx_ = ar.alloc_zero<c64>(n);
+    ham.enable_s_inv();
+  }
   d_eps_ = ar.alloc_zero<double>(static_cast<i64>(nks_) * nb_);
   eps_.assign(static_cast<std::size_t>(nks_) * nb_, 0.0);
 }
@@ -60,24 +65,43 @@ std::vector<double> Chefsi::upper_bounds(int steps, unsigned seed) {
     }
     dev_.upload(v, h.data(), h.size() * sizeof(c64));
   }
+  // With an overlap: Lanczos of S^-1 H in the S inner product (sw holds S w for the norms)
+  c64* sw = ov_ ? ar.alloc<c64>(n) : nullptr;
+  auto s_norm2 = [&](c64* a, double* out) {  // out[ks] = a^H S a (or |a|^2)
+    if (ov_) {
+      ham_.apply_s(a, sw, 1);
+      c64* s = sw;
+      reduce_rows(dev_, nks, npw, [=] __device__(i64 ks, i64 g) {
+        const c64 p = a[ks * npw + g], q = s[ks * npw + g];
+        return p.re * q.re + p.im * q.im;
+      }, out);
+    } else {
+      reduce_rows(dev_, nks, npw, [=] __device__(i64 ks, i64 g) { return norm2(a[ks * npw + g]); }, out);
+    }
+  };
   std::vector<double> alpha(static_cast<std::size_t>(nks) * steps), beta(static_cast<std::size_t>(nks) * (steps + 1), 0.0);
   std::vector<double> hs(nks);
   double* d_b = ar.alloc_zero<double>(nks);
+  if (ov_) {  // S-normalise the start
+    s_norm2(v, d_s);
+    parallel_for(dev_, n, [=] __device__(i64 i) { v[i] = v[i] * (1.0 / sqrt(d_s[i / npw])); });
+  }
   for (int j = 0; j < steps; ++j) {
     ham_.apply(v, w, 1);
-    // alpha = Re <v|w>
+    // alpha = Re <v|w>  (= Re v^H S (S^-1 H v))
     reduce_rows(dev_, nks, npw, [=] __device__(i64 ks, i64 g) {
       const c64 a = v[ks * npw + g], b = w[ks * npw + g];
       return a.re * b.re + a.im * b.im;
     }, d_s);
     dev_.download(hs.data(), d_s, nks * sizeof(double));
     for (int ks = 0; ks < nks; ++ks) alpha[static_cast<std::size_t>(ks) * steps + j] = hs[ks];
-    // w <- w - alpha v - beta v_prev ; beta_next = |w|
+    if (ov_) ham_.apply_s_inv(w, w, 1);
+    // w <- w - alpha v - beta v_prev ; beta_next = |w| (S norm)
     parallel_for(dev_, n, [=] __device__(i64 i) {
       const i64 ks = i / npw;
       w[i] = w[i] - v[i] * d_s[ks] - vp[i] * d_b[ks];
     });
-    reduce_rows(dev_, nks, npw, [=] __device__(i64 ks, i64 g) { return norm2(w[ks * npw + g]); }, d_b);
+    s_norm2(w, d_b);
     dev_.download(hs.data(), d_b, nks * sizeof(double));
     for (int ks = 0; ks < nks; ++ks) {
       hs[ks] = std::sqrt(hs[ks]);
@@ -111,6 +135,12 @@ EigenResult Chefsi::solve(const EigenOptions& opt) {
   const i64 nvec = static_cast<i64>(nks) * nb;
   const i64 ntot = nvec * npw;
   EigenResult res;
+  if (ov_) {
+    const int neg = ham_.s_negative_directions();
+    LDFT_REQUIRE(neg == 0, "CheFSI: the overlap operator S of these data sets is indefinite on this basis ("
+                               << neg << " negative directions at a k-point), so S^-1 H has complex eigenvalues "
+                                  "and cannot be filtered: use the lobpcg eigensolver");
+  }
   ArenaScope scope(dev_.arena());
   Arena& ar = dev_.arena();
   c64* hs = ar.alloc<c64>(nks * sg);
@@ -122,6 +152,10 @@ EigenResult Chefsi::solve(const EigenOptions& opt) {
   // Rayleigh-Ritz of the current block: orthonormalise, H x, rotate; returns the residual maximum
   auto rayleigh_ritz = [&]() {
     orthonormalize(dev_, x_, nks, nb, npw);
+    if (ov_) {
+      ham_.apply_s(x_, sx_, nb);
+      orthonormalize_s(dev_, x_, sx_, nks, nb, npw);
+    }
     ham_.apply(x_, hx_, nb);
     gemm_batched(dev_, 'C', 'N', nb, nb, npw, c64{1.0, 0.0}, x_, npw, sx, hx_, npw, sx, c64{0.0, 0.0}, hs, nb, sg, nks);
     heev_batched(dev_, hs, nb, d_eps_, nks);
@@ -130,14 +164,20 @@ EigenResult Chefsi::solve(const EigenOptions& opt) {
     dev_.sync();
     std::swap(x_, y_);
     std::swap(hx_, z_);
+    if (ov_) {  // y_ (the old x) is free: rotate S x into it
+      gemm_batched(dev_, 'N', 'N', npw, nb, nb, c64{1.0, 0.0}, sx_, npw, sx, hs, nb, sg, c64{0.0, 0.0}, y_, npw, sx, nks);
+      dev_.sync();
+      std::swap(sx_, y_);
+    }
     dev_.download(eps_.data(), d_eps_, eps_.size() * sizeof(double));
-    c64 *x = x_, *hx = hx_;
+    c64 *x = ov_ ? sx_ : x_, *hx = hx_;
     double* eps = d_eps_;
     reduce_rows(dev_, nvec, npw, [=] __device__(i64 v, i64 g) {
       const c64 r = hx[v * npw + g] - x[v * npw + g] * eps[v];
       return norm2(r);
     }, d_norm);
     dev_.download(norms.data(), d_norm, nvec * sizeof(double));
+    if (ov_) ham_.apply_s_inv(hx_, hx_, nb);  // the filter's first step needs S^-1 H x
     double rmax = 0.0;
     if (opt.weights) {
       for (i64 v = 0; v < nvec; ++v) rmax = std::max(rmax, (*opt.weights)[v] * std::sqrt(norms[v]));
@@ -195,7 +235,7 @@ EigenResult Chefsi::solve(const EigenOptions& opt) {
     }
     last_degree_ = degree;
 
-    // y = (H x - c x) sigma1 / e      (hx_ holds H x from the Rayleigh-Ritz step)
+    // y = (H x - c x) sigma1 / e      (hx_ holds H x from the Rayleigh-Ritz step; S^-1 H x with S)
     {
       c64 *x = x_, *y = y_, *hx = hx_;
       parallel_for(dev_, ntot, [=] __device__(i64 i) {
@@ -217,6 +257,7 @@ EigenResult Chefsi::solve(const EigenOptions& opt) {
       }
       dev_.upload(d_coef, coef.data(), coef.size() * sizeof(double));
       ham_.apply(y_, z_, nb);
+      if (ov_) ham_.apply_s_inv(z_, z_, nb);
       c64 *x = x_, *y = y_, *z = z_;
       // z <- coef0 (H y - c y) - coef1 x ; then x <- y, y <- z by pointer rotation
       parallel_for(dev_, ntot, [=] __device__(i64 i) {

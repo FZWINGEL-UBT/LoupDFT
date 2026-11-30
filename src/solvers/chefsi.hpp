@@ -9,6 +9,10 @@
 // the tolerance down to it: a band at t = (eps - c) / e (|t| > 1 below the damped interval) gains
 // |t| + sqrt(t^2 - 1) a degree against the interval, so it needs log(residual / tol) / log of that
 // (Zhou and Saad; ChASE takes the same estimate per vector). Between kMinDegree and kMaxDegree.
+// With an overlap operator (ultrasoft and PAW data sets) the filter is a polynomial of S^-1 H, which is
+// self-adjoint in the S inner product (S^-1 by Woodbury, Hamiltonian::apply_s_inv); the Rayleigh-Ritz step
+// orthonormalises plainly first (the filtered block is ill-conditioned), then in the S metric, and the
+// Lanczos bounds run in the S inner product. One more block (S x).
 #pragma once
 #include <vector>
 
@@ -40,6 +44,8 @@ class Chefsi : public Eigensolver {
   int nb_, nks_, npw_, degree_;
   int last_degree_ = 0;
   c64 *x_, *y_, *z_, *hx_;
+  c64* sx_ = nullptr;  // S x, with an overlap operator
+  bool ov_ = false;
   double* d_eps_;
   std::vector<double> eps_;
   bool have_ritz_ = false;
