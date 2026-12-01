@@ -2176,6 +2176,173 @@ Full suite: 608 passed (leeloo).
   pass with `mgga_core_tau = 0`. The alpha regularisation does not rescue them with the cores' tau (the
   unresolved core tau, not alpha < 0, slows those SCFs).
 
+### The plan's open items (1 Dec 2026, afternoon and evening)
+
+The precision programme of the second review, the stress suite's gaps, the four PAW regimes and the
+throughput items, in that order. Commits `dd150c8` to `1b7cb0b`; workstation figures from leeloo, leto and
+murphy (RTX 4000 Ada, `sm_89`).
+
+**Precision programme (all four items done)**
+- **Final residual at the output density** (`dd150c8`, `src/solvers/scf_check.cu`): after a converged run
+  the Hamiltonian is rebuilt from the output density, tau, becsum and Hubbard occupations and the
+  occupied bands' residual measured there (`final_residual`, on by default; `final_orthonormality` the
+  bands' departure from S-orthonormality); the input potential is restored for forces and stress. It
+  found ultrasoft Au2's bands 1e-9 to 1.2e-7 off S-orthonormal after the mixed tail's single-precision S T
+  updates (double precision: 5e-15); every solve with an overlap now ends with an exact
+  S-orthonormalisation.
+- **Scorecard** (`tools/scorecard.py`; leeloo, `a508492`): five random starts of each label-like cell.
+
+  | case | failed starts | steps | raw net force | final residual | orthonormality | translation dE / dF |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | Si16 PBE | 0/5 | 13-16 | 8.2e-07 | 7.5e-08 | 4e-15 | |
+  | LiF r2SCAN | 0/5 | 10 | 1.1e-03 | 2.2e-07 | 4e-15 | |
+  | triclinic SiO PBE | 0/5 | 13 | 2.7e-04 | 4.6e-08 | 3e-15 | |
+  | Fe2 spin PBE | 0/5 | 13-15 | 6.3e-07 | 2.7e-07 | 7e-15 | |
+  | Si2 PAW | 0/5 | 14-18 | 9.4e-05 | 9.0e-08 | 1e-15 | |
+  | Au2 ultrasoft | 0/5 | 12-14 | 2.8e-05 | 1.2e-07 | 5e-15 | |
+  | H2O PBE | 0/5 | 13-14 | 2.5e-05 | 5.9e-08 | 4e-15 | 7.7e-07 Ha/atom, 9.9e-05 Ha/Bohr |
+  | CH4 r2SCAN | 0/5 | 12-13 | 3.1e-06 | 7.6e-07 | 3e-15 | 2.5e-07 Ha/atom, 1.0e-05 Ha/Bohr |
+
+  The net forces are the raw sums (no correction is applied); LiF's 1.1e-3 is its under-resolved model
+  core tau at 18 Ha (section 5), SiO's and Si2 PAW's the egg-box of their cores.
+- **The core-tau convention for r2SCAN, qualified** (`tools/core_tau_reference.py`): nine diatomics with
+  core-corrected species against all-electron r2SCAN (PySCF, large Gaussian basis); the deviation beyond
+  the PBE baseline of the same pseudopotentials. The default (`mgga_core_tau = 1`, the core's tau in the
+  functional) gives mean |d r_e| 2.53 mBohr and mean |dk/k| 1.13%; without it 5.06 mBohr and 1.38%. The
+  default stays.
+- **r2SCAN in vacuum below a density error of 1e-8**: a meta-GGA cell with no material across it (a
+  molecule) leaves single precision after the first step; H2 went from 112 steps to 25 at rtol 1e-9, CH4
+  21; tests/test_mgga.py converges the r2SCAN molecules below 1e-9.
+
+**Stress-test suite**
+- Tier 2, LiFePO4 with U: **passes, 7 of 7** (murphy, `22d7410`, 3730 s): forces against
+  the 5-point difference within 1.1e-10 Ha/Bohr, stress within 2.7e-11 Ha/Bohr^3. The displaced cells start
+  from the reference state (set_positions on one System, `a508492`), and the strained cells from it by
+  `System.adopt`, which now carries DFT+U systems (`0d00404`: the Hubbard occupations of the carried
+  wavefunctions start the potential). Cold, a strained cell had not converged in 300 steps.
+- Tier 3 (leto, default tolerances; steps at `eig_iter` 4 / 5 / 6): Al(100) 23 / 18 / 14, Al/SiO2
+  23 / 20 / 20, Pt(111)+CO 39 / 39 / 39. `eig_iter_slab` (`71d4c9a`) applies the larger count to smeared
+  cells with vacuum whose material spans the cell (tests/test_eig_iter_slab.py: engaged on a slab, bulk
+  Al unchanged). Pt(111)+CO under mixing variants (leeloo): `mix_ldos` 39,
+  `mix_alpha` 0.3 47, `mix_history` 12 34, smearing 0.02 Ha 34 (another free energy), `eig_iter` 6 39.
+  **The gate of 20 steps is still missed by all three cases** (best: Al(100) 14 with `eig_iter_slab` 6,
+  Al/SiO2 20, Pt+CO 34). `eig_iter_slab` stays off by default: it leaves Pt+CO's steps where they are and
+  adds H applications to every one of them; the Al slabs gain from it.
+
+**The blueprint's four PAW regimes** (`tools/regimes.py`): **not run at full size: no card at hand holds them.** The
+  arena estimates are 60 GB (R1), 94 GB (R2), 95 GB (R3A) and 117 GB (R3B; CheFSI: 54 to 112 GB), against
+  the workstations' 20 GB and Colab's 40 GB A100. Reduced versions on leeloo (`regimes.py --small`,
+  `22d7410`), with the estimate against the arena's high water:
+
+  | regime, reduced | size | SCF | estimate / high water |
+  | --- | --- | --- | --- |
+  | R1: NiO AFM-I, r2SCAN PAW, 4x4x4 k (18 irreducible) | 16 atoms, 135 bands | converged, 16 steps, 65 s; forces and stress 1.3 s | 17.6 / 9.5 GB |
+  | R2: Pt(111) 2x2x5 + 15 A vacuum, PBE PAW + D3 | 20 atoms, 4 k | converged, 31 steps, 38 s; D3 0.16 s (CPU) | 6.6 / 4.4 GB |
+  | R3A: LiCoO2 2x2x2 less one Li, PBE PAW, Gamma | 95 atoms, 537 bands | not converged in 80 steps (drho 2.9e-4) | 6.8 / 2.6 GB |
+  | R3B: the same, r2SCAN PAW | 95 atoms | not converged in 80 steps (drho 1.3e-4) | 8.4 / 3.6 GB |
+
+  The high water is 40 to 67% of the estimate. By it the full R1 needs about 32 GB (Colab's A100 would
+  hold it with an explicit `arena_mb`), R2 about 60 GB, R3A and R3B 40 to 60 GB: an 80 GB card. The
+  reduced R3A and R3B do not converge in 80 steps (Gaussian smearing 0.005 Ha on a cathode with a Li
+  vacancy, Co 3d): the full regimes would first need that SCF solved. Open.
+
+**Throughput**
+- **CUDA Graphs** (`a508492`, `cuda_graphs`, off by default): the H product is captured as a graph the
+  second time it meets the same arguments and replayed from then on. Same steps, energies and forces on
+  k-points, real Gamma, r2SCAN, PAW, ultrasoft and DFT+U (tests/test_cuda_graphs.py). Timing (leeloo,
+  four alternating runs each):
+
+  | cell | off | on | change |
+  | --- | --- | --- | --- |
+  | Si2, 4x4x4 | 0.153 s | 0.151 s | -1.3% |
+  | Si16, 2x2x2 | 1.158 s | 1.129 s | -2.6% |
+  | LiF r2SCAN, 2x2x2 | 0.045 s | 0.045 s | -0.3% |
+  | H2O, Gamma | 0.191 s | 0.191 s | -0.1% |
+  | CH4 r2SCAN, Gamma | 0.250 s | 0.249 s | -0.2% |
+  | Si2 PAW | 0.255 s | 0.257 s | +0.9% |
+  | Au2 ultrasoft | 0.103 s | 0.103 s | -0.1% |
+
+  The launches of one H product are not where these cells lose time; the host's reads between the
+  solver's steps (eigenvalues, small factorisations) are, and they stay. Off by default.
+- **Several structures in one launch** (`9643a17`, `System::label_packed`): frames of one cell (same
+  atoms, cutoff, k-points, bands) as channels of one Hamiltonian. The projector table holds a block of
+  k-points per frame (`NonlocalProjectors::set_channels`), so one strided batched product applies every
+  frame's projectors; one batch of transforms applies the local potentials, one LOBPCG solve covers all
+  frames' bands and one pass builds all densities. Per frame: ionic fields, potential, occupations with
+  its own Fermi level, Anderson mixer, energy, forces. Convergence per frame as ScfDriver's (density,
+  energy, tau, and the frame's own weighted eigenvector residual, `Lobpcg::residual_norms`; repeated
+  solves at a fixed potential when the residual lags). Norm-conserving, one spin, complex wavefunctions,
+  without symmetry, Hubbard term or k-point windows. tests/test_label_packed.py: energies within 1e-8 Ha
+  and forces within 1e-6 Ha/Bohr of single-frame systems (LiF PBE on k-points, smeared Si, Si r2SCAN at
+  Gamma). Timing: (leto, `22d7410`, ms per frame with forces, median of three; H
+  applications in brackets; "restarts" moves one system from frame to frame, "fresh" builds one per frame):
+
+  | cell | frames | packed | restarts | fresh |
+  | --- | --- | --- | --- | --- |
+  | Si2, 2x2x2 k | 4 / 16 | 104 (9216) / 86 (31744) | 48 / 42 | 57 / 55 (33728) |
+  | LiF r2SCAN, 2x2x2 k | 4 / 16 | 71 / 66 (35584) | 40 / 38 | 57 / 56 (33872) |
+  | H2O, Gamma | 4 / 16 | 2801 / 1062 (5376) | 186 / 181 | 266 / 267 (5776) |
+  | CH4 r2SCAN, Gamma | 4 / 16 | 3875 / 1501 (6784) | 267 / 251 | 357 / 362 (6312) |
+
+  The packed SCF does the same H applications as separate ones and is slower in time: per step each
+  frame's potential, energy, occupations and mixing run one after another with host reads between them
+  (the molecules' large boxes make these the bulk of a step: 2.8 s per frame at 4 frames, 1.1 s at 16).
+  A packed path that wins needs those per-frame steps batched as well (one potential and one mixer over
+  all frames); not built. The item stands as built and
+  measured, not as a speed-up.
+  - Found on the way: one random r2SCAN LiF frame at 20 Ha (seed 3, displacements of 0.01 of the cell)
+    stalls at an eigenvector residual of 4e-8 for 150 steps in the ordinary SCF as well; and LiF at 20 Ha
+    gives forces 4e-5 Ha/Bohr apart from two converged states 7e-10 Ha apart (the unresolved core tau:
+    its forces meet the energy's differences only to about 5e-5 there, finite differences included).
+- **Real-space projectors** (`5921c92`, build-time `rs_projectors`, `rs_mask`): Gamma, real
+  wavefunctions, norm-conserving. King-Smith's construction with a Gaussian mask: water at 35 Ha within
+  4e-6 Ha/atom and 7e-5 Ha/Bohr of the reciprocal projectors at 2.5 times the cutoff radius (sharp band
+  limit: a plateau of 4e-4 Ha/atom; a cos^2 taper of the q cut-off biased the energy by 1e-2 to 2e-1).
+  Timing (`tools/bench.py --no-profile`, leeloo, ONCV Si at 15 Ha, mixed precision, second of two runs):
+  Si64 0.93 s -> 11.0 s, Si216 11.0 s -> 122 s, at the same steps; energies 3e-5 and 4e-5 Ha/atom off the
+  reciprocal projectors (Si's projectors need more than 2.5 cutoff radii at this mask). The gather and
+  the atomic-add scatter, one pass per pair of bands over every sphere point, cost ten times the
+  reciprocal GEMMs, which the tensor cores run near their peak at these sizes. Off by default; a
+  competitive version would need the band pairs batched into the sphere loops (a GEMM over the sphere
+  points per atom) and is not built.
+- **The search directions on metals** (`5cbc563`): `precond = 1` with a smearing and d- or f-block species
+  uses the Hamiltonian's diagonal from the first solve. H applications: bcc Fe 10368 -> 8064, fcc Ni
+  20592 -> 14664 (16 -> 15 steps), the bench's Fe 8288 -> 6944; sp metals (Li54, 3106 with the guard)
+  keep the kinetic form until the residual is small.
+- **r2SCAN once per symmetry orbit** (`b69b1e0`, `xc_orbits`, default 1): the operations that map the
+  density grid onto itself give orbits of points (built once on the host); the functional runs on one
+  point per orbit, energies weighted by orbit size, scalar derivatives scattered back, the divergence
+  vectors from each point's own gradient. Used below 0.8 orbits per grid point. PBE, r2SCAN, spin Fe and
+  PAW agree with the plain evaluation to 1e-10 (tests/test_xc_orbits.py).
+- **Projector work only for the atoms that moved** (`d7a95ef`): `NonlocalProjectors::update` rewrites
+  the columns of the atoms whose positions changed since its last update (tests/test_moved_projectors.py:
+  NC, PAW and DFT+U give the energies and forces of systems built at the new positions).
+- **A localised representation for large gapped cells, measured** (`84ebf6e`, `tools/localise.py`): the
+  occupied bands of converged Gamma cells rotated into SCDM orbitals (Damle, Lin and Ying), each cut to a
+  sphere of radius R, the density and tau of the cut orbitals against the exact ones (leto; PBE, Gamma;
+  drho = int |rho_R - rho| / N, dtau relative; "cell" is the fraction of the cell one orbital holds):
+
+  | R (Bohr) | LiF64 (9.1 eV gap, 25 Ha): cell / drho / dtau | Si64 (0.7 eV, 12 Ha) | Si216 |
+  | --- | --- | --- | --- |
+  | 4 | 0.077 / 4.0e-3 / 8.4e-3 | 0.031 / 9.1e-2 / 1.0e-1 | 0.009 / 9.7e-2 / 1.0e-1 |
+  | 6 | 0.257 / 6.2e-4 / 4.6e-4 | 0.104 / 2.8e-2 / 6.6e-2 | 0.031 / 3.4e-2 / 7.2e-2 |
+  | 8 | 0.603 / 7.8e-5 / 1.2e-4 | 0.251 / 1.3e-2 / 1.3e-2 | 0.074 / 1.8e-2 / 1.4e-2 |
+  | 10 | 0.907 / 7.0e-6 / 2.3e-5 | 0.485 / 4.3e-3 / 5.7e-3 | 0.144 / 7.3e-3 / 8.2e-3 |
+  | 12 | | 0.764 / 1.5e-3 / 4.3e-3 | 0.250 / 4.2e-3 / 4.5e-3 |
+  | 14 | | 0.939 / 3.0e-4 / 2.1e-3 | 0.393 / 2.1e-3 / 1.8e-3 |
+
+  The 512-atom Si cell and LiF216 do not fit the 20 GB card with complex wavefunctions (arenas of 81 and
+  23 GB). For labels (density errors of 1e-5 to 1e-4) an orbital needs R of 8 to 10 Bohr in wide-gap LiF,
+  60 to 90% of a 64-atom cell, and well beyond 14 Bohr in Si: cut orbitals use fewer points than the cell
+  only from a few hundred atoms of a wide-gap material on, and never for the 64- and 216-atom cells of the
+  ninth review's budget. Not built; the measurement stands for the item.
+- **Tried and removed**: an eigensolver window about the Fermi level (`eig_fermi_window` 2, 4, 8: Al(100)
+  23 steps at each, against 22) and extra eigensolver iterations for the bands about it (`eig_extend`).
+  A tighter eigensolver tolerance (`eig_tol_factor` 0.03 and 0.01) left Al(100) at 22 and 23 steps.
+  More iterations per step help the slab (`eig_iter` 5: 18 steps and 34560 H applications; 6: 14 steps,
+  24480) and not the bulk spin metals (bcc Fe 14 -> 13 steps with more applications, fcc Ni and AFM NiO
+  unchanged).
+
 ## 10. Next stage (written 28 Nov 2026, evening)
 
 ### Ultrasoft, then PAW
@@ -2626,7 +2793,7 @@ Sections 4, 9 and 10 hold the evidence.
 | CUDA Graphs | built as an option (`cuda_graphs`, off by default): the H product is captured and replayed. It gains 0 to 2.6% on label-sized cells (section 9, 1 Dec 2026): the host's reads between the solver's steps (eigenvalues, small factorisations) are where these cells wait, and they stay |
 | Pruned FFTs with the V_loc psi product fused | built with cuFFT and generated register kernels for the x transforms (cuFFTDx not approved) |
 | Fused PBE and r2SCAN XC kernels in FP64 | built (generated), gated against Libxc 7 |
-| Reciprocal / real-space projector dispatch | built as an option for real wavefunctions at Gamma with norm-conserving sets (`rs_projectors`, King-Smith masked; 1 Dec 2026, section 9); reciprocal projectors elsewhere and for forces and stress |
+| Reciprocal / real-space projector dispatch | partly: real-space projectors built as an option for real wavefunctions at Gamma with norm-conserving sets (`rs_projectors`, King-Smith masked; 1 Dec 2026, section 9), but ten times slower than the reciprocal GEMMs on Si64 and Si216, so no dispatch chooses them; reciprocal projectors elsewhere and for forces and stress |
 
 ### Track 3: precision
 
@@ -2661,10 +2828,9 @@ Track 5 is not a build item. Section 9 records measurements in place of the mode
 - the RTX 4000 Ada and the A100 on Colab;
 - the comparisons against QE 7.6 on the same cards.
 
-The blueprint's four PAW regimes have not been run:
-- R1 and R3B need r2SCAN with PAW (built 30 Nov; not yet run as regimes);
-- R2 needs an 80-atom slab with D3;
-- R3A needs 384 atoms.
+The blueprint's four PAW regimes have not been run at full size (1 Dec 2026, section 9): their arenas
+(by the high water of reduced runs, 32 to 60 GB) need an 80 GB card. Reduced versions ran on a 20 GB card:
+R1 and R2 converge (16 and 31 steps); the 95-atom R3A and R3B do not converge in 80 steps.
 
 ### Track 6: build or reuse
 
@@ -2686,7 +2852,7 @@ The blueprint's four PAW regimes have not been run:
 | Dudarev DFT+U energy, potential, forces and stress, with S under PAW | built, against QE 7.6 (atomic and ortho-atomic projectors) |
 | Six-layer graph, one class per file | built |
 | Gates G0 to G6 | passed, except G0 for the pruned FFT (section 4) |
-| Stress-test suite (five tiers) | partly. Tiers 1 and 4: 78 of 78. Tier 2: 47 of 48; LiFePO4 with U fails its finite-difference check (one cell's SCF does not converge; direct minimisation converges it, too slowly for the check). Tier 3: no case under the gate of 20 SCF steps: the Al/SiO2 superlattice 20, Al(100) 22, Pt(111)+CO 39. Tier 5: the driver is built (`tools/acwf.py`, with k-point windows for what does not fit the card) and not run in full, by the owner's decision of 30 Nov (not needed for labelling machine-learned potentials): 22 equations of state at ACWF's mesh (median nu 0.142 with PseudoDojo 0.4) and 82 at a looser one; the data sets at hand cover 72 of the 96 elements (section 9) |
+| Stress-test suite (five tiers) | partly. Tiers 1 and 4: 78 of 78. Tier 2: 48 of 48 since 1 Dec 2026 (LiFePO4 with U: warm starts, `adopt` with DFT+U). Tier 3: no case under the gate of 20 SCF steps (1 Dec 2026: Al(100) 23, 14 with `eig_iter_slab` 6; Al/SiO2 23, 20; Pt(111)+CO 39, 34 at best under mixing variants; section 9). Tier 5: the driver is built (`tools/acwf.py`, with k-point windows for what does not fit the card) and not run in full, by the owner's decision of 30 Nov (not needed for labelling machine-learned potentials): 22 equations of state at ACWF's mesh (median nu 0.142 with PseudoDojo 0.4) and 82 at a looser one; the data sets at hand cover 72 of the 96 elements (section 9) |
 
 The ten silent failure modes:
 
