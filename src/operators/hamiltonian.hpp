@@ -26,6 +26,8 @@
 // Padded plane-wave slots of the result are zero. The potential and the kinetic energies are held in
 // double precision and rounded where a single-precision wavefunction meets them.
 #pragma once
+#include <memory>
+
 #include "core/device.hpp"
 #include "crystal/pw_basis.hpp"
 #include "operators/nonlocal.hpp"
@@ -129,6 +131,16 @@ class Hamiltonian {
 
   i64 napply() const { return napply_; }  // wavefunctions H was applied to so far
 
+  // CUDA Graphs (ScfOptions::cuda_graphs): apply() records its kernels, transforms and products as a graph
+  // the second time it meets the same arguments (pointers, band count, precision, scratch offset, fields,
+  // projector sets, GEMM emulation) and replays the graph from then on: one launch instead of tens to
+  // hundreds, the host no longer in between. The contents of the fields and coupling matrices are read at
+  // replay; a new pointer is a new key. Off with the profiler (its timers synchronise) and in the arena's
+  // checked mode; a capture that fails turns the option off for this operator and runs the product as usual.
+  void set_graphs(bool on);
+  int graphs_captured() const;
+  i64 graph_replays() const { return graph_replays_; }
+
   // The local operator for real wavefunctions on the half sphere (gamma_half basis): a multiplicative
   // field a and optionally a vtau in the paired form, with or without the kinetic term.
   template <class R>
@@ -176,6 +188,14 @@ class Hamiltonian {
   const NonlocalProjectors* hub_ = nullptr;
   const OrthoAtomic* hub_ortho_ = nullptr;
   i64 napply_ = 0;
+  struct GraphCache;
+  struct GraphCacheFree {
+    void operator()(GraphCache* c) const;
+  };
+  std::unique_ptr<GraphCache, GraphCacheFree> graphs_;
+  i64 graph_replays_ = 0;
+  template <class R>
+  bool apply_graph(const Cplx<R>* x, Cplx<R>* hx, int nband);
   c64* sinv_k_ = nullptr;  // [nk][nproj][nproj]
   c32* sinv_k32_ = nullptr;
   unsigned long long sinv_version_ = 0;

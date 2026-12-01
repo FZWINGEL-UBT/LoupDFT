@@ -650,6 +650,8 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
   double e_prev = 0.0, rho_err = restart ? (xl_budget > 0 ? 1e-4 : 1e-2) : 1.0, rho_err_prev = 1.0, rho_err_prev2 = 1.0;
   std::vector<double> weights(static_cast<std::size_t>(nks) * nb);
   const i64 napply0 = ham_.napply();
+  ham_.set_graphs(opt.cuda_graphs != 0);
+  const i64 replays0 = ham_.graph_replays();
 
   bool repeat = false;  // this step repeats the last one at the same potential (eig_noise_ratio)
   double stall_best = 1e300;  // ScfOptions::mix_stall_reset
@@ -1082,6 +1084,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
   if (opt.final_residual && res.converged && xl_budget == 0 && !res.xl_accepted && !kw_)
     std::tie(res.final_residual, res.final_orthonormality) = output_residual(res.occupations, pb_out, ns_out);
   res.h_applications = ham_.napply() - napply0;
+  res.graph_replays = ham_.graph_replays() - replays0;
   ham_.set_potential(veff_, vtau_);
   have_state_ = true;
   xl_mixed_ = res.xl_accepted;  // rho_in_ holds the last mixed density

@@ -90,6 +90,8 @@ class Device {
   double calibrate_gemm_emulation();
   double gemm_emulation_work() const { return emu_min_work_; }
   void set_gemm_emulation_work(double work) { emu_min_work_ = work; }
+  int gemm_emulation_mode() const { return emu_mode_; }
+  int gemm_emulation_bits() const { return emu_bits_; }
   // Around a double-precision product of `work` real multiplications (mode 3; nothing otherwise).
   bool begin_gemm(double work) const;
   void end_gemm() const;
@@ -100,8 +102,11 @@ class Device {
   int fp64_ratio() const { return fp64_ratio_; }
   // Make this the calling thread's current device (for work queued from another host thread).
   void make_current() const;
-  // Wait for everything queued on the stream.
+  // Wait for everything queued on the stream (nothing while the stream is being captured into a graph:
+  // the work recorded so far has not run, and the stream keeps it in order).
   void sync() const;
+  void set_capturing(bool on) const { capturing_ = on; }
+  bool capturing() const { return capturing_; }
 
   // Host <-> device copies on the stream (synchronous). Up to kBounceBytes they pass through a page-locked
   // buffer of the device: a copy from pageable memory goes through the driver's staging buffer, which
@@ -135,6 +140,7 @@ class Device {
   int emu_bits_ = 0;
   double emu_min_work_ = 1e300;
   mutable Profiler prof_;
+  mutable bool capturing_ = false;
 };
 
 // Adds the wall time of its scope to the device's profiler under `name` (only when profiling is on).

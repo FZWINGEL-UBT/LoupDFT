@@ -1,9 +1,15 @@
 #include "operators/hamiltonian.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <map>
 #include <vector>
 #include <type_traits>
+
+#include <cuda_runtime.h>
 
 #include "core/parallel_for.cuh"
 #include "numerics/blas.hpp"
@@ -796,10 +802,99 @@ void Hamiltonian::apply_s_inv(const Cplx<R>* x, Cplx<R>* y, int nband) {
   dev_.sync();  // p and kp are scratch
 }
 
+// The graphs of apply(), by their arguments (set_graphs).
+struct Hamiltonian::GraphCache {
+  using Key = std::array<std::uintptr_t, 21>;
+  struct Entry {
+    cudaGraphExec_t exec = nullptr;
+  };
+  static constexpr std::size_t kMaxKeys = 512;  // keys seen once, kept to recognise a repeat
+  static constexpr int kMaxGraphs = 64;         // graphs held (LOBPCG's blocks: a handful of shapes)
+  std::map<Key, Entry> map;
+  int captured = 0;
+  bool off = false;
+};
+
+void Hamiltonian::GraphCacheFree::operator()(GraphCache* c) const {
+  if (!c) return;
+  for (auto& kv : c->map)
+    if (kv.second.exec) cudaGraphExecDestroy(kv.second.exec);
+  delete c;
+}
+
+void Hamiltonian::set_graphs(bool on) {
+  if (on && !graphs_) graphs_.reset(new GraphCache);
+  if (!on) graphs_.reset();
+}
+
+int Hamiltonian::graphs_captured() const { return graphs_ ? graphs_->captured : 0; }
+
+template <class R>
+bool Hamiltonian::apply_graph(const Cplx<R>* x, Cplx<R>* hx, int nband) {
+  GraphCache& c = *graphs_;
+  if (c.off || dev_.capturing() || dev_.profiler().enabled || dev_.arena().checked()) return false;
+  const auto u = [](const void* p) { return reinterpret_cast<std::uintptr_t>(p); };
+  const double work = dev_.gemm_emulation_work();
+  std::uintptr_t work_bits = 0;
+  std::memcpy(&work_bits, &work, sizeof(work));
+  const GraphCache::Key key{u(x), u(hx), static_cast<std::uintptr_t>(nband), sizeof(R), dev_.arena().used(),
+                            u(veff_), u(vtau_), u(local_field()), static_cast<std::uintptr_t>(tau_paired_), u(hub_),
+                            u(nl_.d_dmat()), u(hub_ ? hub_->d_dmat() : nullptr), u(nl_.template table<R>()),
+                            u(hub_ ? hub_->template table<R>() : nullptr), u(sub_ ? sub_->veff_ : nullptr),
+                            u(sub_ ? sub_->vtau_ : nullptr), static_cast<std::uintptr_t>(dev_.gemm_emulation_mode()),
+                            static_cast<std::uintptr_t>(dev_.gemm_emulation_bits()), work_bits,
+                            static_cast<std::uintptr_t>(basis_.npw_pad()), static_cast<std::uintptr_t>(nks())};
+  auto it = c.map.find(key);
+  if (it == c.map.end()) {  // first sight: run as usual (plans and handles get made on first use)
+    if (c.map.size() >= GraphCache::kMaxKeys) {
+      for (auto j = c.map.begin(); j != c.map.end();) j = j->second.exec ? std::next(j) : c.map.erase(j);
+    }
+    if (c.map.size() < GraphCache::kMaxKeys) c.map.emplace(key, GraphCache::Entry{});
+    return false;
+  }
+  GraphCache::Entry& e = it->second;
+  if (!e.exec) {
+    if (c.captured >= GraphCache::kMaxGraphs) return false;
+    cudaStream_t st = dev_.stream();
+    if (cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+      (void)cudaGetLastError();
+      c.off = true;
+      return false;
+    }
+    dev_.set_capturing(true);
+    bool ok = true;
+    try {
+      apply_local(x, hx, nband);
+      add_nonlocal(x, hx, nband);
+    } catch (...) {
+      ok = false;
+    }
+    dev_.set_capturing(false);
+    cudaGraph_t g = nullptr;
+    const cudaError_t end = cudaStreamEndCapture(st, &g);
+    cudaGraphExec_t ex = nullptr;
+    ok = ok && end == cudaSuccess && g != nullptr && cudaGraphInstantiate(&ex, g, 0) == cudaSuccess;
+    if (g) cudaGraphDestroy(g);
+    if (!ok) {  // (something in the product cannot be recorded: run it as usual from now on)
+      if (ex) cudaGraphExecDestroy(ex);
+      (void)cudaGetLastError();
+      c.off = true;
+      return false;
+    }
+    e.exec = ex;
+    ++c.captured;
+  }
+  LDFT_CUDA(cudaGraphLaunch(e.exec, dev_.stream()));
+  ++graph_replays_;
+  return true;
+}
+
 template <class R>
 void Hamiltonian::apply(const Cplx<R>* x, Cplx<R>* hx, int nband) {
-  apply_local(x, hx, nband);
-  add_nonlocal(x, hx, nband);
+  if (!(graphs_ && apply_graph(x, hx, nband))) {
+    apply_local(x, hx, nband);
+    add_nonlocal(x, hx, nband);
+  }
   napply_ += static_cast<i64>(nks()) * nband;
 }
 

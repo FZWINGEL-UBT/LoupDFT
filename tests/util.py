@@ -42,6 +42,14 @@ def dojo(element: str) -> str:
     return str(p)
 
 
+def jth(element: str) -> str:
+    """The JTH 1.1 PAW PBE standard file of an element (tools/collect_pseudos.sh copies them)."""
+    p = PSEUDO_DIR / f"{element}.jth11-paw-pbe-standard.upf"
+    if not p.exists():
+        raise FileNotFoundError(f"{p} missing: run tools/collect_pseudos.sh")
+    return str(p)
+
+
 # The JTH 1.1 Fe table names none of its atomic wavefunctions, and Quantum ESPRESSO's Hubbard shells are
 # chosen by those names: in order 3s, 4s, 3p, 4p (unbound), 3d, 4d (unbound).
 FE_PAW_LABELS = ["3S", "4S", "3P", "4P", "3D", "4D"]

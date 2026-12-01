@@ -337,12 +337,25 @@ def check_fd(case, xc, seed):
     d = rng.standard_normal(f.shape)
     d /= np.abs(d).max()
 
-    def qf(h):
-        plus, minus = dict(st), dict(st)
-        plus["frac"] = st["frac"] + h * d @ inv
-        minus["frac"] = st["frac"] - h * d @ inv
-        return (energy(case, plus, xc) - energy(case, minus, xc)) / (2 * h)
-    de = richardson(qf)
+    # The displaced cells start from the reference's converged state (set_positions), as a label generator's
+    # neighbouring geometries do: from atomic densities one displaced LiFePO4+U cell (a gap of 0.03 eV
+    # between occupied sets) did not converge, and the check failed on that alone (1 Dec 2026).
+    with system(case, st, xc) as s:
+        r0 = s.scf(**TIGHT, **case.run)
+        if not r0["converged"]:
+            report(case, xc, "fd: SCF", float("inf"), 1, f"not converged in {r0['iterations']} steps")
+            return
+
+        def energy_at(frac):
+            s.set_positions(frac)
+            rr = s.scf(**TIGHT, **case.run)
+            if not rr["converged"]:
+                raise RuntimeError(f"SCF not converged ({rr['iterations']} steps)")
+            return rr["energy"]
+
+        def qf(h):
+            return (energy_at(st["frac"] + h * d @ inv) - energy_at(st["frac"] - h * d @ inv)) / (2 * h)
+        de = richardson(qf)
     report(case, xc, "forces vs 5-point FD", abs(de + (f * d).sum()) / np.sqrt(d.size), F_BOUND,
            f"|F|max {np.abs(f).max():.1e} Ha/Bohr, {r['iterations']} steps")
     check_stress_dirs(case, xc, st, sig, vol, rng, isotropic=False)

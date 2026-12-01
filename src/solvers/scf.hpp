@@ -202,6 +202,8 @@ struct ScfOptions {
   // this many steps in double precision (0: never): a history of stale pairs can hold Anderson near a floor
   // (MixerOptions::history).
   int mix_stall_reset = 0;
+  // Replay H products as CUDA Graphs (Hamiltonian::set_graphs): fewer launches for small cells.
+  int cuda_graphs = 0;
   double fp32_eig_floor = 2e-5;   // residual norm the single-precision solver is never asked to go below
   // ... nor below this times the plane-wave cutoff (Ha): the rounding of H x grows with the kinetic
   // energies. At 30 Ha a solve asked for 6e-5 improved to 8.5e-5 and then diverged (spin-polarised Fe,
@@ -239,6 +241,7 @@ struct ScfResult {
   int fp32_iterations = 0;     // SCF iterations done with single-precision wavefunctions
   int repeated_steps = 0;      // of the iterations: repeated at the same potential (eig_noise_ratio)
   int mix_resets = 0;          // ScfOptions::mix_stall_reset: the mixer's history emptied
+  i64 graph_replays = 0;       // ScfOptions::cuda_graphs: H products replayed from a graph
   int direct_iterations = 0;   // of the iterations: direct minimisation (ScfOptions::direct_min)
   int start_guess = 0;         // the starting guess that was built (it may be a simpler one than asked for)
   bool xl_propagated = false;  // started from the propagated density (ScfOptions::restart_xl)

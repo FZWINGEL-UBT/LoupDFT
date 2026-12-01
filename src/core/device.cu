@@ -292,7 +292,10 @@ double Device::calibrate_gemm_emulation() {
   return emu_min_work_ = work;
 }
 
-void Device::sync() const { LDFT_CUDA(cudaStreamSynchronize(stream_)); }
+void Device::sync() const {
+  if (capturing_) return;
+  LDFT_CUDA(cudaStreamSynchronize(stream_));
+}
 
 void Device::upload(void* dst, const void* src, std::size_t bytes) const {
   if (!bytes) return;

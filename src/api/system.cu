@@ -102,6 +102,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "scf_max_iter") params.scf.max_iter = v;
   else if (key == "final_residual") params.scf.final_residual = v;
   else if (key == "mix_stall_reset") params.scf.mix_stall_reset = v;
+  else if (key == "cuda_graphs") params.scf.cuda_graphs = v;
   else if (key == "mix_history") params.scf.mixer.history = v;
   else if (key == "mix_screen_iter") params.scf.mixer.screen_iter = v;
   else if (key == "mix_tau") params.scf.mix_tau = v != 0;
@@ -1034,6 +1035,7 @@ i64 System::get_i(const std::string& key) const {
   if (key == "mix_diel_local_used") return last_scf.mix_diel_local;
   if (key == "repeated_steps") return last_scf.repeated_steps;
   if (key == "mix_resets") return last_scf.mix_resets;
+  if (key == "graph_replays") return last_scf.graph_replays;
   if (key == "direct_iterations") return last_scf.direct_iterations;
   if (key == "start_guess") return last_scf.start_guess;
   if (key == "sym_orbits") return symmetrizer->norbits();
