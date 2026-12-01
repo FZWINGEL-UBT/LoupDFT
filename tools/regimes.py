@@ -107,6 +107,7 @@ def main():
     # holds (R1 on 4x4x4 k-points, R2 a 2x2 five-layer slab, R3A/R3B 2x2x2 cells less one Li) and reports
     # the arena's estimate against its high water, the measure of what the full size needs.
     ap.add_argument("--small", action="store_true")
+    ap.add_argument("--reps", type=int, nargs=3, help="R3A/R3B: the LiCoO2 supercell (full 4 4 2, --small 2 2 2)")
     ap.add_argument("--set", nargs="*", default=[], help="SCF parameters key=value")
     ap.add_argument("--build", nargs="*", default=[], help="System parameters key=value")
     a = ap.parse_args()
@@ -133,6 +134,8 @@ def main():
             make = lambda: pt111(n=2)  # noqa: E731
         else:
             make = lambda: licoo2(reps=(2, 2, 2))  # noqa: E731
+    if a.reps and a.regime in ("R3A", "R3B"):
+        make = lambda: licoo2(reps=tuple(a.reps))  # noqa: E731
     st = make()
     nat = len(st["atom_species"])
     t0 = time.time()
