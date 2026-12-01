@@ -101,6 +101,8 @@ class NonlocalProjectors {
   const double* d_dmat() const { return d_dmat_; }
   int nspin_d() const { return nspin_d_; }
   const i32* d_atom_offset() const { return d_atom_off_; }
+  const i32* d_proj_atom_list() const { return d_proj_atom_; }    // [nproj]: atom of each projector
+  const i32* d_proj_local_list() const { return d_proj_local_; }  // [nproj]: index within its atom
   const i32* d_atom_count() const { return d_atom_n_; }
   int natoms() const { return natoms_; }
   // first projector and number of projectors of every atom

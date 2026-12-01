@@ -26,6 +26,7 @@
 #include "operators/ionic_fields.hpp"
 #include "operators/rho_grid.hpp"
 #include "operators/nonlocal.hpp"
+#include "operators/nonlocal_rs.hpp"
 #include "operators/paw.hpp"
 #include "operators/species_tables.hpp"
 #include "operators/symmetrizer.hpp"
@@ -72,6 +73,10 @@ struct SystemParams {
   // Lower bound on v_tau = d e_xc / d tau of meta-GGAs (see XcGrid): keeps the Hamiltonian bounded below
   // where r2SCAN's v_tau diverges at low density. Below -1e10: no bound.
   double mgga_vtau_floor = -0.9;
+  // Real-space projectors (RealSpaceProjectors) with spheres of this factor times the projectors' cutoff
+  // radius: real wavefunctions at Gamma, norm-conserving data sets. 0: reciprocal space.
+  double rs_projectors = 0.0;
+  double rs_mask = 2.0;  // ... King-Smith's construction with the mask exp(-rs_mask (r / R0)^2)
   // Meta-GGAs with a core charge: the core's kinetic energy density (the von Weizsaecker form of each atom's
   // model core) added to tau wherever the core adds to rho (1, PLAN.md section 5), or the core in rho and
   // its gradient only (0: the engine's convention before 1 Dec 2026)
@@ -200,6 +205,7 @@ class System {
   std::unique_ptr<PwBasis> basis_g;
   std::unique_ptr<WaveFft> wfft_g;
   std::unique_ptr<NonlocalProjectors> nonlocal_g;
+  std::unique_ptr<RealSpaceProjectors> rs_proj;
   std::unique_ptr<Hamiltonian> ham_g;
   std::unique_ptr<DensityBuilder> density_g;
   // The wavefunctions' own grid (Hamiltonian::set_dual), built where the density cutoff exceeds four times

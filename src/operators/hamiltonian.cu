@@ -15,6 +15,7 @@
 #include "numerics/blas.hpp"
 #include "numerics/dense_batched.hpp"
 #include "operators/fused_x.hpp"
+#include "operators/nonlocal_rs.hpp"
 
 namespace ldft {
 
@@ -512,7 +513,10 @@ void Hamiltonian::tau_strain_gradient(const c64* x, const double* weight, int nb
 
 template <class R>
 void Hamiltonian::add_nonlocal(const Cplx<R>* x, Cplx<R>* hx, int nband) {
-  add_projectors(nl_, x, hx, nband);
+  if (rs_)
+    add_projectors_rs(x, hx, nband);
+  else
+    add_projectors(nl_, x, hx, nband);
   if (hub_) add_projectors(*hub_, x, hx, nband);
 }
 
@@ -539,6 +543,50 @@ void Hamiltonian::add_projectors(const NonlocalProjectors& nl_, const Cplx<R>* x
               nproj, sp, Cplx<R>{1, 0}, hx + s * nk * sx, npw, sx, nk);
   dev_.sync();  // p and dp are scratch
 }
+
+template <class R>
+void Hamiltonian::add_projectors_rs(const Cplx<R>* x, Cplx<R>* hx, int nband) {
+  const int nproj = nl_.nproj();
+  if (nproj == 0) return;
+  LDFT_REQUIRE(basis_.gamma_half(), "real-space projectors: real wavefunctions at Gamma");
+  ScopedTimer timer(dev_, std::is_same_v<R, double> ? "H non-local (real space)" : "H non-local (real space, single)");
+  const int npw = basis_.npw_pad();
+  const i64 nvec = static_cast<i64>(nks()) * nband;
+  const i32* fidx = basis_.d_fft_index();
+  const i32* cidx = basis_.d_fft_index_conj();
+  Cplx<R>* box = wfft_.box<R>();
+  const int per_chunk = 2 * wfft_.batch();
+  ArenaScope scope(dev_.arena());
+  Cplx<R>* p = dev_.arena().alloc<Cplx<R>>(nvec * nproj);
+  Cplx<R>* dp = dev_.arena().alloc<Cplx<R>>(nvec * nproj);
+  for (int sp = 0; sp < nspin_; ++sp)  // P = B^H X, two bands to a box
+    for (i64 w0 = static_cast<i64>(sp) * nband; w0 < static_cast<i64>(sp + 1) * nband; w0 += per_chunk) {
+      const int nb = static_cast<int>(std::min<i64>(per_chunk, static_cast<i64>(sp + 1) * nband - w0));
+      const int nbox = (nb + 1) / 2;
+      wfft_.to_real_gamma(x, w0, nb, nband, false, false);
+      rs_->gather(box, wfft_.layout(nbox), nbox, nb, p + w0 * nproj);
+    }
+  nl_.apply_d(p, dp, nvec, nband);
+  for (int sp = 0; sp < nspin_; ++sp)  // HX += B (D P)
+    for (i64 w0 = static_cast<i64>(sp) * nband; w0 < static_cast<i64>(sp + 1) * nband; w0 += per_chunk) {
+      const int nb = static_cast<int>(std::min<i64>(per_chunk, static_cast<i64>(sp + 1) * nband - w0));
+      const int nbox = (nb + 1) / 2;
+      const BoxLayout lay = wfft_.layout(nbox);
+      rs_->scatter(dp + w0 * nproj, nb, box, lay, nbox);
+      wfft_.template to_recip_gamma<R>(nbox, false);
+      parallel_for(dev_, static_cast<i64>(nb) * npw, [=] __device__(i64 i) {
+        const int g = static_cast<int>(i % npw);
+        const i64 j = i / npw, w = w0 + j;
+        const i32 idx = fidx[g];
+        if (idx < 0) return;
+        const i64 e = lay.at(j / 2, idx), ec = lay.at(j / 2, cidx[g]);
+        hx[w * npw + g] = hx[w * npw + g] + gamma_gather(box, e, ec, (j & 1) != 0, g == 0);
+      });
+    }
+}
+
+template void Hamiltonian::add_projectors_rs<double>(const c64*, c64*, int);
+template void Hamiltonian::add_projectors_rs<float>(const c32*, c32*, int);
 
 double Hamiltonian::kinetic_nonlocal_energy(const c64* x, const double* weight, int nband) {
   ScopedTimer timer(dev_, "energy: kinetic and non-local terms of the wavefunctions");
@@ -804,7 +852,7 @@ void Hamiltonian::apply_s_inv(const Cplx<R>* x, Cplx<R>* y, int nband) {
 
 // The graphs of apply(), by their arguments (set_graphs).
 struct Hamiltonian::GraphCache {
-  using Key = std::array<std::uintptr_t, 21>;
+  using Key = std::array<std::uintptr_t, 23>;
   struct Entry {
     cudaGraphExec_t exec = nullptr;
   };
@@ -843,7 +891,8 @@ bool Hamiltonian::apply_graph(const Cplx<R>* x, Cplx<R>* hx, int nband) {
                             u(hub_ ? hub_->template table<R>() : nullptr), u(sub_ ? sub_->veff_ : nullptr),
                             u(sub_ ? sub_->vtau_ : nullptr), static_cast<std::uintptr_t>(dev_.gemm_emulation_mode()),
                             static_cast<std::uintptr_t>(dev_.gemm_emulation_bits()), work_bits,
-                            static_cast<std::uintptr_t>(basis_.npw_pad()), static_cast<std::uintptr_t>(nks())};
+                            static_cast<std::uintptr_t>(basis_.npw_pad()), static_cast<std::uintptr_t>(nks()), u(rs_),
+                            static_cast<std::uintptr_t>(rs_ ? rs_->shape_key() : 0)};
   auto it = c.map.find(key);
   if (it == c.map.end()) {  // first sight: run as usual (plans and handles get made on first use)
     if (c.map.size() >= GraphCache::kMaxKeys) {

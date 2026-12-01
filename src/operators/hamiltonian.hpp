@@ -37,6 +37,8 @@
 
 namespace ldft {
 
+class RealSpaceProjectors;
+
 class Hamiltonian {
  public:
   Hamiltonian(Device& dev, WaveFft& wfft, const NonlocalProjectors& nl, int nspin);
@@ -138,6 +140,13 @@ class Hamiltonian {
   // replay; a new pointer is a new key. Off with the profiler (its timers synchronise) and in the arena's
   // checked mode; a capture that fails turns the option off for this operator and runs the product as usual.
   void set_graphs(bool on);
+  // The pseudopotential's projectors applied in real space (RealSpaceProjectors; null: reciprocal space).
+  // Real wavefunctions at Gamma, norm-conserving; the Hubbard projectors stay reciprocal.
+  void set_real_space(const RealSpaceProjectors* rs) { rs_ = rs; }
+  const RealSpaceProjectors* real_space() const { return rs_; }
+  // hx += B D B^H x through the real-space projectors
+  template <class R>
+  void add_projectors_rs(const Cplx<R>* x, Cplx<R>* hx, int nband);
   int graphs_captured() const;
   i64 graph_replays() const { return graph_replays_; }
 
@@ -194,6 +203,7 @@ class Hamiltonian {
   };
   std::unique_ptr<GraphCache, GraphCacheFree> graphs_;
   i64 graph_replays_ = 0;
+  const RealSpaceProjectors* rs_ = nullptr;
   template <class R>
   bool apply_graph(const Cplx<R>* x, Cplx<R>* hx, int nband);
   c64* sinv_k_ = nullptr;  // [nk][nproj][nproj]

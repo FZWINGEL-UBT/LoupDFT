@@ -36,7 +36,7 @@ bool build_time_key(const std::string& key) {
                                       "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid",
                                       "fft_prune", "fft_fused", "sym_orbits", "xc_orbits", "rho_real_fft", "table_cache", "search_metric",
                                       "conj_reuse", "tail_metric", "tail_gram", "fft_coop", "tail_rot",
-                                      "tail_ortho", "paw_device", "paw_device_share", "hubbard_projectors"};
+                                      "tail_ortho", "paw_device", "paw_device_share", "rs_projectors", "rs_mask", "hubbard_projectors"};
   for (const char* n : names)
     if (key == n) return true;
   return key.rfind("hubbard_u:", 0) == 0 || key.rfind("hubbard_shell:", 0) == 0;
@@ -55,6 +55,8 @@ void System::set_d(const std::string& key, double v) {
   else if (key == "arena_mb") params.arena_mb = v;
   else if (key == "gemm_emulation_work") params.gemm_emulation_work = v;
   else if (key == "paw_device_share") params.paw_device_share = v;
+  else if (key == "rs_projectors") params.rs_projectors = v;
+  else if (key == "rs_mask") params.rs_mask = v;
   else if (key == "mgga_vtau_floor") {
     params.mgga_vtau_floor = v;
     if (potential) potential->xc().set_vtau_floor(v < -1e10 ? -1e300 : v);
@@ -535,6 +537,13 @@ void System::commit() {
     ham = std::make_unique<Hamiltonian>(*dev, *wfft, *nonlocal, params.nspin);
     ham->set_tau_form(params.tau_gradient_form == 0);
   }
+  if (params.rs_projectors > 0.0) {
+    LDFT_REQUIRE(gamma_real && !ultrasoft, "rs_projectors: real wavefunctions at Gamma (real_gamma = 1) and "
+                                           "norm-conserving data sets");
+    rs_proj = std::make_unique<RealSpaceProjectors>(*dev, *basis_g, species, *atoms, *nonlocal_g, params.rs_projectors,
+                                                    params.rs_mask);
+    ham_g->set_real_space(rs_proj.get());
+  }
   if (ultrasoft) {
     // the projectors of the wavefunctions' basis (the half sphere for real wavefunctions) carry the overlap
     // and the screened D; the augmentation charges and the one-centre terms live on the density grid
@@ -1003,6 +1012,7 @@ void System::set_positions(const std::vector<Vec3>& frac) {
     ScopedTimer t(*dev, "move: projectors");
     if (nonlocal) nonlocal->update(*atoms);
     if (nonlocal_g) nonlocal_g->update(*atoms);
+    if (rs_proj) rs_proj->update(*atoms);
   }
   if (paw) paw->set_symmetry(symmetry, lat);  // the operations' atom maps after the move
   if (hubbard) {
@@ -1051,6 +1061,7 @@ i64 System::get_i(const std::string& key) const {
   if (key == "repeated_steps") return last_scf.repeated_steps;
   if (key == "mix_resets") return last_scf.mix_resets;
   if (key == "graph_replays") return last_scf.graph_replays;
+  if (key == "rs_points") return rs_proj ? rs_proj->npoints() : 0;
   if (key == "projector_columns") return nonlocal ? nonlocal->moved_columns() : 0;  // atoms' columns written
   if (key == "direct_iterations") return last_scf.direct_iterations;
   if (key == "start_guess") return last_scf.start_guess;
