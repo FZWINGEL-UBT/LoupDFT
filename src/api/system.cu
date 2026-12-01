@@ -20,7 +20,7 @@ namespace {
 // ASE calculator did exactly that with the Hubbard parameters: review of 28 Nov 2026), so it is refused.
 bool build_time_key(const std::string& key) {
   static const char* const names[] = {"ecut", "ecut_rho", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin",
-                                      "chefsi_degree", "symmetry_all_translations", "gemm_emulation", "k_window", "mgga_core_tau",
+                                      "chefsi_degree", "symmetry_all_translations", "gemm_emulation", "k_window", "mgga_core_tau", "mgga_alpha_reg",
                                       "gemm_mantissa_bits", "gemm_emulation_work", "xc", "eigensolver", "precision",
                                       "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid",
                                       "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache", "search_metric",
@@ -94,6 +94,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "nbands") params.nbands = v;
   else if (key == "fft_batch") params.fft_batch = v;
   else if (key == "mgga_core_tau") params.mgga_core_tau = v != 0;
+  else if (key == "mgga_alpha_reg") params.mgga_alpha_reg = v;
   else if (key == "k_window") {
     LDFT_REQUIRE(v >= 0, "k_window is 0 (all k-points on the device) or a number of k-points");
     params.k_window = v;
@@ -493,6 +494,7 @@ void System::commit() {
   ions->update(*atoms);
   potential = std::make_unique<EffectivePotential>(*dev, *grid, *ions, xc_id, params.nspin);
   potential->xc().set_vtau_floor(params.mgga_vtau_floor < -1e10 ? -1e300 : params.mgga_vtau_floor);
+  potential->xc().set_alpha_reg(params.mgga_alpha_reg > 0);  // (ultrasoft and PAW: on below, whatever it says)
   wfft = std::make_unique<WaveFft>(*dev, wave_basis, *fft, batch);
   wfft->set_pruning(params.fft_prune != 0);
   wfft->set_fused(params.fft_fused);

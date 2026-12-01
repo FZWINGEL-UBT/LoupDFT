@@ -389,7 +389,8 @@ void ScfDriver::direct_minimize_ensemble(const ScfOptions& opt, ScfResult& res, 
   double gkg_old = 0.0, lambda = 0.5, lambda_eta = 1.0, de = 0.0;
   bool have_d = false;
   int it = 0, done = 0, plain_steps = 0;  // (plain_steps: iterations on the unpreconditioned gradient)
-  std::vector<cd> deta, eta_t(eta.size());
+  std::vector<cd> deta, eta_t(eta.size()), deta_raw_old, deta_dir_old;
+  double gge_old = 0.0;
   for (it = 1; it <= opt.direct_min_iter; ++it) {
     const double g_kgold = have_d ? wdot(g, kg) : 0.0;
     precondition();
@@ -410,11 +411,27 @@ void ScfDriver::direct_minimize_ensemble(const ScfOptions& opt, ScfResult& res, 
       steepest();
     }
     eta_direction(cur, deta);
+    // eta's part conjugated as well (Polak-Ribiere in the metric eta_slope defines: deta = -M grad, so
+    // <grad, M grad> = -eta_slope(deta) and <grad, M grad_old> = -eta_slope(deta_old)), with its own beta as
+    // it has its own step. On steepest descent alone eta's and the bands' steps alternated (0.06, 0.22, ...)
+    // and the Polak-Ribiere beta of the bands with them (10 to 50): spin-polarised PAW Fe2, whose moment
+    // moves through eta, was left at a density error of 3.5e-5 after 400 iterations; conjugated, it
+    // converges in 171 (1 Dec 2026).
+    const double gge = -eta_slope(cur, deta);
+    double beta_e = 0.0;
+    if (have_d && gge_old > 0.0 && it % 20 != 1 && deta_raw_old.size() == deta.size())
+      beta_e = std::max(0.0, (gge + eta_slope(cur, deta_raw_old)) / gge_old);
+    deta_raw_old = deta;
+    gge_old = gge;
+    if (beta_e > 0.0)
+      for (std::size_t i = 0; i < deta.size(); ++i) deta[i] += beta_e * deta_dir_old[i];
     double slope = 2.0 * wdot(d, g) + eta_slope(cur, deta);
-    if (!(slope < 0.0) && beta > 0.0) {
+    if (!(slope < 0.0) && (beta > 0.0 || beta_e > 0.0)) {
       steepest();
+      deta = deta_raw_old;
       slope = 2.0 * wdot(d, g) + eta_slope(cur, deta);
       beta = 0.0;
+      beta_e = 0.0;
     }
     if (!(slope < 0.0)) {
       // The preconditioner acts on gd = R U^H and the slope is g's (R diag(fill) U^H): in X's basis <K gd, g>
@@ -435,6 +452,7 @@ void ScfDriver::direct_minimize_ensemble(const ScfOptions& opt, ScfResult& res, 
     }
     if (!(slope < 0.0)) break;
     gkg_old = gkg;
+    deta_dir_old = deta;
     have_d = true;
     const double e_prev = e;
     const std::vector<cd> eta0 = eta;
@@ -498,7 +516,7 @@ void ScfDriver::direct_minimize_ensemble(const ScfOptions& opt, ScfResult& res, 
     de = e - e_prev;
     if (opt.verbose)
       std::printf("edmin %3d  F = %.12f  dF = %9.2e  |G| = %8.2e  |Hs - eta| = %8.2e  steps %.3f %.3f (trial %.3f %.3f)"
-                  "  beta %.2f\n", it, e, de, rmax, smax, ls, le, lt, lte, beta);
+                  "  beta %.2f %.2f\n", it, e, de, rmax, smax, ls, le, lt, lte, beta, beta_e);
     if (std::fabs(de) < opt.etol * natoms && rmax < g_tol && smax < g_tol) break;
   }
   res.direct_iterations = done;

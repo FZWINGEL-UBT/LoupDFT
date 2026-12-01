@@ -53,9 +53,38 @@ std::vector<double> FormFactors::von_weizsaecker(const std::vector<double>& rho,
   return t;
 }
 
+std::vector<double> FormFactors::gaussian_smooth_radial(const std::vector<double>& f, const std::vector<double>& r,
+                                                        const std::vector<double>& rab, int n, double sigma) {
+  // (f * G)(r) = 2 / (sqrt(2 pi) sigma) int r' f(r') exp(-(r^2 + r'^2) / (2 sigma^2)) sinh(r r' / sigma^2) / r dr'
+  const double s2 = sigma * sigma;
+  const double pre = 2.0 / (std::sqrt(2.0 * 3.14159265358979323846) * sigma);
+  std::vector<double> out(n, 0.0), aux(n);
+  for (int i = 0; i < n; ++i) {
+    const double ri = r[i];
+    for (int j = 0; j < n; ++j) {
+      const double rj = r[j], x = ri * rj / s2;
+      double w;  // exp(-(ri^2 + rj^2) / (2 s2)) sinh(x) / ri
+      if (x < 20.0) w = std::exp(-(ri * ri + rj * rj) / (2.0 * s2)) * (x > 1e-8 ? std::sinh(x) / x : 1.0) * rj / s2;
+      else w = 0.5 * (std::exp(-(ri - rj) * (ri - rj) / (2.0 * s2)) - std::exp(-(ri + rj) * (ri + rj) / (2.0 * s2))) / ri;
+      aux[j] = rj * f[j] * w;
+    }
+    out[i] = pre * simpson(n, aux.data(), rab.data());
+  }
+  return out;
+}
+
+std::vector<double> FormFactors::model_core_tau(const Species& sp) {
+  if (!sp.nlcc) return std::vector<double>(sp.msh(), 0.0);
+  const int n = sp.msh();
+  std::vector<double> t = von_weizsaecker(sp.rho_core, sp.rab, n);
+  if (sp.ultrasoft) return t;  // (ultrasoft and PAW: the bare form; see the header)
+  return gaussian_smooth_radial(t, sp.r, sp.rab, n, kCoreTauSmoothing);
+}
+
 std::vector<double> FormFactors::core_tau_radial(const Species& sp) {
   if (!sp.nlcc) return std::vector<double>(sp.msh(), 0.0);
-  return von_weizsaecker(sp.rho_core, sp.rab, sp.msh());
+  if (static_cast<int>(sp.core_tau.size()) == sp.msh()) return sp.core_tau;
+  return model_core_tau(sp);
 }
 
 double FormFactors::tau_core_at(const Species& sp, double q) {

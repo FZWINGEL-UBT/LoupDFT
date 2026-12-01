@@ -17,9 +17,7 @@ def cases():
         # primitive diamond on a 2x2x2 mesh: all twelve displacements are one class up to the sign
         "si2_mesh": (util.silicon(), dict(ecut=8.0, xc="pbe", kmesh=(2, 2, 2), nbands=8), [28.0855, 28.0855]),
         # rock salt at Gamma with a meta-GGA: real wavefunctions, two species
-        # (mgga_core_tau=0: F's core tau needs some 30 Ha; below that the unresolved core tau sits under the tau
-        # floor in places and the SCF slows; the case tests other things; 1 Dec 2026)
-        "lif_gamma_r2scan": (util.lif(), dict(ecut=14.0, xc="r2scan", nbands=8, mgga_core_tau=0), [6.94, 18.998]),
+        "lif_gamma_r2scan": (util.lif(), dict(ecut=14.0, xc="r2scan", nbands=8), [6.94, 18.998]),
     }
 
 
@@ -39,7 +37,7 @@ def test_force_constants_from_inequivalent_displacements_equal_all_displacements
     assert full["calculations"] == full["displacements"] == 12
     assert red["calculations"] <= 2 and red["operations"] >= 12  # (one class with the inversion on the grid)
     scale = np.abs(full["force_constants"]).max()
-    assert scale > 0.05
+    assert scale > 0.02  # (LiF with r2SCAN at 14 Ha: 0.028 with the smoothed core tau, 1 Dec 2026)
     assert np.abs(red["raw"] - full["raw"]).max() < 2e-7, np.abs(red["raw"] - full["raw"]).max()
     assert np.abs(red["forces0"]).max() < 1e-6
     nu = phonons.frequencies(red["force_constants"], masses)

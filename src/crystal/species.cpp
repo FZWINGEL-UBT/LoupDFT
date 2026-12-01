@@ -10,6 +10,7 @@
 
 #include "core/constants.hpp"
 #include "core/error.hpp"
+#include "crystal/form_factors.hpp"
 #include "numerics/simpson.hpp"
 
 namespace ldft {
@@ -303,6 +304,7 @@ Species Species::from_upf(const std::string& path) {
     if (std::fabs(norm - 1.0) > 1e-6)
       for (double& v : w.rchi) v /= norm;
   }
+  if (sp.nlcc) sp.core_tau = FormFactors::model_core_tau(sp);
   return sp;
 }
 

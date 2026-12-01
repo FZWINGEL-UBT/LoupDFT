@@ -149,6 +149,15 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   as h shrank, forces 1.5e-4 Ha/Bohr off) and stalled tight SCFs; clamping the core tau alone did the same.
   With the floor, PAW Si2 meets its finite differences, and LiF at 20 Ha is within 6e-6 Ha/Bohr (exact at
   30). The core tau shifts energies substantially (LiF at 20 Ha: -31.948 -> -31.798 Ha).
+  **Since 1 Dec 2026 norm-conserving species smooth the model core's tau** (`FormFactors::model_core_tau`,
+  `Species::core_tau`): tau_W[rho_c] convolved with a normalised 3D Gaussian of width 0.3 Bohr
+  (`kCoreTauSmoothing`), computed once per species and used by the tables, the forces, the stress and the
+  warning. It stays positive and its Fourier tail falls as exp(-q^2 sigma^2 / 2), so ordinary cutoffs
+  resolve it; the width does not depend on the cutoff. The three LiF r2SCAN tests that had been built with
+  `mgga_core_tau = 0` (section 9) converge with the default again: LiF with U at 18 Ha 21 steps (300+
+  before), and the warning no longer fires for F. Ultrasoft and PAW species keep the bare form: smoothed,
+  the PAW spheres' pseudo part fell below tau_W near the nucleus, and the one-centre D1 came out 1e-3 off
+  the energy's derivative (Si JTH, step-independent); bare, PAW Si2 converges at 60 Ha as before.
   No all-electron r2SCAN reference is at hand to qualify either against (the ACWF set is PBE).
 - **Real wavefunctions at Gamma.** Not in the blueprint: with the single k-point Gamma the solvers work on
   half the sphere in real arithmetic (section 9).
@@ -2122,11 +2131,12 @@ Full suite: 608 passed (leeloo).
     R diag(f) U^H's, and in X's basis their product need not be positive), the step falls back to the plain
     gradient and drops eta's part if that rises. r2SCAN PAW Si2 with the cores' tau ended there after 35 to
     50 iterations before.
-  - Not converged: spin-polarised PAW Fe2 with a Gaussian of 0.05 Ha (PBE): 3.5e-5 left after 400
-    iterations. The bands' steps stay at 0.001 to 0.08: moving them moves the moment and with it the
-    exchange splitting of the d states, which the kinetic preconditioner does not see (density mixing with
-    Anderson does; the SCF converges the cell). A preconditioner that knows the spin response would be the
-    next step; not built.
+  - Spin-polarised PAW Fe2 with a Gaussian of 0.05 Ha (PBE) was left at a density error of 3.5e-5 after
+    400 iterations: eta took steepest-descent steps while the bands were conjugated, and the two steps
+    alternated (eta 0.06, 0.22, ...; the bands' Polak-Ribiere beta 10 to 50 every other step). The moment
+    moves through eta. **Since 1 Dec 2026 eta's part is conjugated too** (Polak-Ribiere with its own beta,
+    in the metric eta's slope defines), and Fe2 converges in 171 iterations to 1e-10; it is in the overlap
+    tests (`fe2_paw_spin`), and the other direct-minimisation tests pass unchanged.
 - **r2SCAN's alpha below 0** (`xc_tau_alpha_reg` in `xc_functional.hpp`). Under ultrasoft and PAW data sets
   the grid's rho carries the augmentation (compensation) charge and its tau does not, so tau < tau_W and
   alpha < 0 there, where r2SCAN's interpolation (a polynomial in alpha) runs off: PAW Si2 with r2SCAN and
@@ -2145,7 +2155,8 @@ Full suite: 608 passed (leeloo).
   much of it lies where alpha < 0. With the cores' tau (the default) Si2 moved by 1e-6 Ha. For labels with
   r2SCAN on PAW, keep the cores' tau.
   The regularisation is on only for ultrasoft and PAW data sets (`XcGrid::set_alpha_reg`, set where the
-  augmentation is built) and in the PAW spheres. Norm-conserving cells keep the bare kernel: their tails and
+  augmentation is built) and in the PAW spheres; `mgga_alpha_reg = 1` turns it on for norm-conserving
+  cells too (default -1). Norm-conserving cells keep the bare kernel: their tails and
   unresolved core taus dip below tau_W as well, and the regularisation (also from a knee at alpha = -0.5)
   changed them: LiF with r2SCAN at 14 Ha gave a k-window SCF that no longer converged and a phonon symmetry
   check that failed, and H2's v_tau no longer diverged. The point-kernel test hooks take the switch
@@ -2158,8 +2169,9 @@ Full suite: 608 passed (leeloo).
 - `ldft_system` warns, for meta-GGAs with the core's tau, when a species' core tau is not resolved at
   ecut_rho (Si JTH PAW needs 171 Ha). Below that cutoff the SCF slows (the unresolved core tau dips under
   the floor in places): LiF with r2SCAN at 10 to 18 Ha took 300+ steps with U, 24 against 19 in the
-  search-direction test, and a phonon displacement did not converge. Those three tests now build with
-  `mgga_core_tau = 0`; for labels, use the cutoff the warning names or switch the core's tau off.
+  search-direction test, and a phonon displacement did not converge. Those three tests built with
+  `mgga_core_tau = 0` until the smoothed model core tau (section 5, 1 Dec 2026) made them converge with the
+  default; for ultrasoft and PAW labels, use the cutoff the warning names.
 - Full suite on the tree (murphy, `e424953`): 618 passed, the three LiF r2SCAN cases above failed, and they
   pass with `mgga_core_tau = 0`. The alpha regularisation does not rescue them with the cores' tau (the
   unresolved core tau, not alpha < 0, slows those SCFs).

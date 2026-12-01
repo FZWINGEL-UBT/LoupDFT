@@ -41,6 +41,7 @@ class Species {
   double dx = 0.0;                 // the logarithmic mesh's step (PP_MESH dx; 0 when the file has none)
   std::vector<double> vloc;        // local potential, Ha
   std::vector<double> rho_core;    // core charge density (true density, not times 4 pi r^2); empty without NLCC
+  std::vector<double> core_tau;    // the model core's tau (FormFactors::model_core_tau; msh() points), meta-GGAs
   std::vector<double> rho_atom;    // 4 pi r^2 rho(r) of the pseudo-atom
   std::vector<BetaProjector> betas;
   std::vector<double> dij;         // [nbeta][nbeta], Ha

@@ -9,6 +9,7 @@ import pytest
 from loupdft.system import System
 
 import test_paw
+import test_paw_mgga
 import test_ultrasoft
 import util
 
@@ -149,6 +150,11 @@ OVERLAP = {
     "au2_us_mv": (lambda: test_ultrasoft.gold_pair(),
                   dict(ecut=12.5, ecut_rho=100.0, nbands=18, smearing="marzari-vanderbilt", kmesh=(1, 2, 2)),
                   dict(smearing_width=0.02, mix_alpha=0.5)),
+    # spin-polarised PAW: the moment moves through eta (400 iterations left 3.5e-5 before eta's part was
+    # conjugated, 171 to converge after; 1 Dec 2026)
+    "fe2_paw_spin": (test_paw_mgga.fe2,
+                     dict(ecut=15.0, ecut_rho=60.0, nbands=24, nspin=2, smearing="gaussian", kmesh=(2, 2, 2)),
+                     dict(smearing_width=0.05, mix_alpha=0.5, direct_min_iter=400, **{"start_mag:0": 0.5})),
 }
 
 

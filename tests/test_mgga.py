@@ -382,14 +382,15 @@ def test_r2scan_keeps_the_hamiltonian_bounded_where_its_v_tau_diverges(precision
         assert vtau.min() == -0.9 and rho[vtau == -0.9].max() < 1e-5  # the bound acts, at low density only
         f = s.forces()["forces"]
         energy = r["energy"]
-    # the functional's own v_tau, without the bound, once the density has its tails
-    with System(mgga_vtau_floor=-1e30, **build, **st) as s:
-        s.scf(scf_max_iter=12, mix_alpha=0.35)
-        # (-1.06 in mixed precision since the kernels floor tau smoothly at 1e-4 of the uniform gas's: with one
-        # orbital and a vanishing gradient tau is near zero there; 30 Nov 2026)
-        assert s.array("vtau", np.float64, (s.nfft,)).min() < -1.0
     if precision == "mixed":
         return
+    # the functional's own v_tau, without the bound, once the density has its tails. (Double precision only:
+    # with one orbital and a vanishing gradient tau is near zero there, the kernels floor it smoothly at 1e-4 of
+    # the uniform gas's, and in single precision the minimum after 12 steps was -1.06 on sm_89 and -0.17 on
+    # sm_120; 1 Dec 2026)
+    with System(mgga_vtau_floor=-1e30, **build, **st) as s:
+        s.scf(scf_max_iter=12, mix_alpha=0.35)
+        assert s.array("vtau", np.float64, (s.nfft,)).min() < -1.0
     # the bond force is still the derivative of the energy
     h = 0.01
     e = []

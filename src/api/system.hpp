@@ -75,6 +75,9 @@ struct SystemParams {
   // model core) added to tau wherever the core adds to rho (1, PLAN.md section 5), or the core in rho and
   // its gradient only (0: the engine's convention before 1 Dec 2026)
   int mgga_core_tau = 1;
+  // r2SCAN's alpha regularised below 0 (xc_tau_alpha_reg): -1 for ultrasoft and PAW data sets only (their
+  // grid tau carries no augmentation), 1 for norm-conserving cells too; ultrasoft and PAW take it always
+  int mgga_alpha_reg = -1;
   // Real wavefunctions when the only k-point is Gamma (half the coefficients, two wavefunctions per
   // transform, real block algebra): -1 where possible (lobpcg, no Hubbard U, tau_gradient_form = 0), 0 never,
   // 1 required

@@ -46,10 +46,26 @@ class FormFactors {
   static double vloc_sr_at(const Species& sp, double q);
   static double rho_core_at(const Species& sp, double q);
   static double tau_core_at(const Species& sp, double q);
-  // tau_c(r) on the species' radial mesh (zero without a core charge)
+  // tau_c(r) on the species' radial mesh (zero without a core charge): Species::core_tau, else model_core_tau
   static std::vector<double> core_tau_radial(const Species& sp);
+  // The model core's kinetic energy density: the von Weizsaecker form of the model core charge, convolved with
+  // a normalised Gaussian of width kCoreTauSmoothing (Bohr). The bare von Weizsaecker form rings below zero on
+  // the density grid at ordinary cutoffs (F needs ecut_rho 116 Ha), and where the ringing meets the tau floor
+  // the SCF stalled: LiF with r2SCAN at 18 Ha (with U, real wavefunctions) sat at a density error of 3e-6
+  // after 300 steps, and 25 steps with the Gaussian (1 Dec 2026). A Gaussian keeps the function positive and
+  // makes its Fourier tail fall as exp(-q^2 sigma^2 / 2); its width does not depend on the cutoff, so the
+  // convention is the same at every cutoff. Norm-conserving species only: ultrasoft and PAW species keep the
+  // bare form, which their cells converge with (PAW Si2 at 60 Ha), and which keeps tau_c >= tau_W(rho_c) near
+  // the nucleus. Smoothed, the PAW spheres' pseudo part fell below tau_W there, r2SCAN's regularised alpha < 0
+  // gave the potential more angular structure than its harmonics carry, and D1 came out 1e-3 off the energy's
+  // derivative (Si JTH; finite differences converged in the step).
+  static std::vector<double> model_core_tau(const Species& sp);
+  // a radial function f(r) convolved in three dimensions with a normalised Gaussian of width sigma
+  static std::vector<double> gaussian_smooth_radial(const std::vector<double>& f, const std::vector<double>& r,
+                                                    const std::vector<double>& rab, int n, double sigma);
   // rho'^2 / (8 rho) of a radial density (true density units) on the first n points of a mesh with dr/di =
   // rab, by central differences in the index; zero where rho is below 1e-12 of its largest value
+  static constexpr double kCoreTauSmoothing = 0.3;
   static std::vector<double> von_weizsaecker(const std::vector<double>& rho, const std::vector<double>& rab, int n);
   static double rho_atom_at(const Species& sp, double q);
   static double beta_at(const Species& sp, int ibeta, double q);
