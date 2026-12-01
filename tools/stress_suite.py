@@ -25,6 +25,7 @@ One line per check; exit status 1 if any check fails.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import re
 import sys
 import time
@@ -417,8 +418,20 @@ def main():
     ap.add_argument("--tier", type=int, nargs="*")
     ap.add_argument("--case", nargs="*")
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--set", nargs="*", default=[], help="SCF parameters key=value for every selected case")
     a = ap.parse_args()
+    extra = {}
+    for kv in a.set:
+        k, v = kv.split("=", 1)
+        for conv in (int, float, str):
+            try:
+                extra[k] = conv(v)
+                break
+            except ValueError:
+                pass
     every = cases()
+    if extra:
+        every = [dataclasses.replace(c, run={**c.run, **extra}) for c in every]
     todo = [c for c in every if (not a.tier or c.tier in a.tier) and (not a.case or c.name in a.case)]
     # the random draws (strain, displacements, directions) of a case: its place within its tier, whatever
     # else is selected (so --case reproduces the --tier run)
