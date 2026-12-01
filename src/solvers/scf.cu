@@ -491,6 +491,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
   // precision), where v_tau is large at low density. Slabs keep the schedule (H-Si(111) and LiF(001) with
   // r2SCAN: within two steps either way; 1 Dec 2026).
   bool molecule = false;
+  bool slab_metal = false;  // (opt.eig_iter_slab)
   const bool mgga_cell = tau_out_ != nullptr;
   {
     const std::vector<double>& q2 = grid_.basis().rho_sphere().q2;
@@ -536,6 +537,8 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     // (the density is read on the host: only where the answer is used)
     const bool spans = vac && (diel_test || (mgga_cell && single)) ? spans_cell() : true;
     molecule = vac && !spans;
+    slab_metal = opt.eig_iter_slab > 0 && vac && opt.smearing != Smearing::None &&
+                 ((diel_test || (mgga_cell && single)) ? spans : spans_cell());
     // the automatic dielectric model wants material that spans the cell along some axis: an isolated
     // molecule has no long waves inside it to screen, and the solve costs it some 20% (water)
     if (diel_test && !spans) mix_opt.diel_eps = 0.0;
@@ -699,7 +702,9 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     const bool rmm_budget =
         xl_budget > 0 && xl_fp32 == 1 && opt.restart_xl_rmm > 0 && waves_extrapolated_ && !ham_.has_overlap();
     dopt.shrink = !eig_weight.empty() && !fractional && (opt.shrink == 2 || (opt.shrink == 1 && !single && !rmm_budget));
-    const int eig_iter = xl_budget > 0 && opt.restart_xl_eig > 0 ? opt.restart_xl_eig : opt.eig_iter;
+    const int eig_iter = xl_budget > 0 && opt.restart_xl_eig > 0 ? opt.restart_xl_eig
+                         : slab_metal                             ? std::max(opt.eig_iter, opt.eig_iter_slab)
+                                                                  : opt.eig_iter;
     dopt.max_iter = it == 1 ? 2 * eig_iter : eig_iter;
     if (xl_budget > 1 && it == xl_budget && opt.restart_xl_eig_last > 0) dopt.max_iter = opt.restart_xl_eig_last;
     dopt.tol = it == 1 && !restart ? 1e-2 : std::min(1e-2, std::max(opt.eig_tol_floor, opt.eig_tol_factor * rho_err));

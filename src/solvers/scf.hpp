@@ -65,6 +65,10 @@ struct ScfOptions {
   int direct_min_start = 4;
   int direct_min_iter = 200;
   int eig_iter = 4;             // eigensolver iterations per SCF step
+  // Smeared cells with vacuum whose material spans the cell along some axis (slabs): at least this many
+  // eigensolver iterations per step (0: eig_iter). Al(100), 12 layers: 22 steps at 4, 18 at 5, 14 at 6
+  // (1 Dec 2026); the bulk spin metals gain nothing from more (section 9).
+  int eig_iter_slab = 0;
   // Wavefunctions of a cold start in the single-precision phase (solvers/start_guess.hpp): 0 damped random
   // numbers, 1 low plane waves, 2 atomic orbitals, 3 both with a Ritz step. Which helps depends on the
   // material, so the default stays 0 until that is measured more widely.

@@ -126,6 +126,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "mix_ldos_model") params.scf.mixer.ldos_model = v;
   else if (key == "mix_diel_local") params.scf.mixer.diel_local = v;
   else if (key == "eig_iter") params.scf.eig_iter = v;
+  else if (key == "eig_iter_slab") params.scf.eig_iter_slab = v;
   else if (key == "shrink") {
     LDFT_REQUIRE(v >= 0 && v <= 2, "shrink must be 0 (never), 1 (the tail solver) or 2 (the single-precision phase as well)");
     params.scf.shrink = v;
