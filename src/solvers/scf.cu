@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <tuple>
 
 #include <cuda_runtime.h>
 
@@ -484,11 +485,19 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
   Arena& ar = dev_.arena();
   // the automatic mixing parameters: the Kerker filter for bulk cells with fixed occupations (MixerOptions)
   MixerOptions mix_opt = opt.mixer;
+  // A meta-GGA in a cell with no material across it (a molecule) leaves single precision after its first
+  // step: H2 with r2SCAN wandered at density errors of 1e-7 for 50 to 100 steps after eight single-precision
+  // steps (63 steps at rtol 1e-7, 112 at 1e-9; 17 and 25 from the first step on, 15 and 22 in double
+  // precision), where v_tau is large at low density. Slabs keep the schedule (H-Si(111) and LiF(001) with
+  // r2SCAN: within two steps either way; 1 Dec 2026).
+  bool molecule = false;
+  const bool mgga_cell = tau_out_ != nullptr;
   {
     const std::vector<double>& q2 = grid_.basis().rho_sphere().q2;
     const double gmin = q2.size() > 1 ? std::sqrt(q2[1]) : 1e300;
     double vacuum = 0.0;
-    if (mix_opt.kerker_q0 < 0 || mix_opt.diel_eps < 0 || (mix_opt.diel_eps > 1.0 && mix_opt.diel_local < 0)) {
+    if (mix_opt.kerker_q0 < 0 || mix_opt.diel_eps < 0 || (mix_opt.diel_eps > 1.0 && mix_opt.diel_local < 0) ||
+        (mgga_cell && single)) {
       const double* r = rho_in_;
       const double thr = mix_opt.vacuum_rho;
       const bool two = nspin == 2;
@@ -497,12 +506,10 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
       });
       vacuum = s[0] / static_cast<double>(n);
     }
-    if (mix_opt.diel_eps < 0 && vacuum >= mix_opt.vacuum_fraction && opt.smearing == Smearing::None &&
-        gmin < mix_opt.kerker_gmin) {
-      // the automatic dielectric model wants material that spans the cell along some axis (a slab, a wire):
-      // an isolated molecule has no long waves inside it to screen, and the solve costs it some 20% (water).
-      // Along such an axis every lattice plane of the grid holds a fair share of the electrons (at least a
-      // quarter of the mean plane's); the planes far from a molecule hold next to none.
+    // whether material spans the cell along some axis (a slab, a wire): along such an axis every lattice
+    // plane of the grid holds a fair share of the electrons (at least a quarter of the mean plane's); the
+    // planes far from a molecule hold next to none
+    auto spans_cell = [&]() {
       std::vector<double> h(static_cast<std::size_t>(nspin) * n);
       dev_.download(h.data(), rho_in_, h.size() * sizeof(double));
       const std::array<int, 3> d = grid_.basis().fft_dims();
@@ -522,8 +529,16 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
       bool spans = false;
       for (int a = 0; a < 3; ++a)
         spans = spans || *std::min_element(psum[a].begin(), psum[a].end()) >= 0.25 * total / d[a];
-      if (!spans) mix_opt.diel_eps = 0.0;
-    }
+      return spans;
+    };
+    const bool vac = vacuum >= mix_opt.vacuum_fraction;
+    const bool diel_test = mix_opt.diel_eps < 0 && vac && opt.smearing == Smearing::None && gmin < mix_opt.kerker_gmin;
+    // (the density is read on the host: only where the answer is used)
+    const bool spans = vac && (diel_test || (mgga_cell && single)) ? spans_cell() : true;
+    molecule = vac && !spans;
+    // the automatic dielectric model wants material that spans the cell along some axis: an isolated
+    // molecule has no long waves inside it to screen, and the solve costs it some 20% (water)
+    if (diel_test && !spans) mix_opt.diel_eps = 0.0;
     mix_opt = resolve_mixer(mix_opt, gmin, opt.smearing == Smearing::None, vacuum);
   }
   // the automatic dielectric model takes its permittivity from each step's band gap
@@ -637,6 +652,8 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
   const i64 napply0 = ham_.napply();
 
   bool repeat = false;  // this step repeats the last one at the same potential (eig_noise_ratio)
+  double stall_best = 1e300;  // ScfOptions::mix_stall_reset
+  int stall_since = 0;
   int repeats = 0;      // ... and how many such steps came in a row
   for (int it = 1; it <= opt.max_iter; ++it) {
     if (!repeat) {
@@ -946,6 +963,17 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
       continue;
     }
     repeats = 0;
+    if (!single && opt.mix_stall_reset > 0) {
+      if (rho_err < 0.7 * stall_best) {
+        stall_best = rho_err;
+        stall_since = it;
+      } else if (it - stall_since >= opt.mix_stall_reset) {
+        mixer.reset(false);
+        stall_best = rho_err;
+        stall_since = it;
+        ++res.mix_resets;
+      }
+    }
 
     to_components(rho_in, x_in);
     if (!symmetrize) to_components(rho_out, x_out);
@@ -1014,7 +1042,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
       // the first step), which would otherwise leave single precision after one step.
       const bool xl_fixed = xl_budget > 0 && xl_fp32 > 0;
       const bool leave = xl_fixed ? xl_fp32 == 1 && it + 1 >= xl_budget
-                                  : rho_err < opt.fp32_until || stalled;
+                                  : rho_err < opt.fp32_until || stalled || (molecule && mgga_cell);
       if (leave || it == opt.max_iter) {
         promote_();
         single = false;
@@ -1051,6 +1079,8 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     res.e_paw = pe_out.total;
     res.paw = pe_out;
   }
+  if (opt.final_residual && res.converged && xl_budget == 0 && !res.xl_accepted && !kw_)
+    std::tie(res.final_residual, res.final_orthonormality) = output_residual(res.occupations, pb_out, ns_out);
   res.h_applications = ham_.napply() - napply0;
   ham_.set_potential(veff_, vtau_);
   have_state_ = true;

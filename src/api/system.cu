@@ -100,6 +100,8 @@ void System::set_i(const std::string& key, int v) {
     params.k_window = v;
   }
   else if (key == "scf_max_iter") params.scf.max_iter = v;
+  else if (key == "final_residual") params.scf.final_residual = v;
+  else if (key == "mix_stall_reset") params.scf.mix_stall_reset = v;
   else if (key == "mix_history") params.scf.mixer.history = v;
   else if (key == "mix_screen_iter") params.scf.mixer.screen_iter = v;
   else if (key == "mix_tau") params.scf.mix_tau = v != 0;
@@ -1031,6 +1033,7 @@ i64 System::get_i(const std::string& key) const {
   if (key == "fp32_iterations") return last_scf.fp32_iterations;
   if (key == "mix_diel_local_used") return last_scf.mix_diel_local;
   if (key == "repeated_steps") return last_scf.repeated_steps;
+  if (key == "mix_resets") return last_scf.mix_resets;
   if (key == "direct_iterations") return last_scf.direct_iterations;
   if (key == "start_guess") return last_scf.start_guess;
   if (key == "sym_orbits") return symmetrizer->norbits();
@@ -1116,6 +1119,8 @@ double System::get_d(const std::string& key) const {
   if (key == "tau_err") return last_scf.tau_err;
   if (key == "scf_de") return last_scf.de;
   if (key == "eig_residual") return last_scf.eig_residual;
+  if (key == "final_residual") return last_scf.final_residual;
+  if (key == "final_orthonormality") return last_scf.final_orthonormality;
   if (key == "magnetization") return last_scf.magnetization;
   if (key == "abs_magnetization") return last_scf.abs_magnetization;
   if (key == "nelec") return nelec;

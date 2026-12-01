@@ -480,6 +480,30 @@ void LobpcgMixed::restore_orthonormality(bool real) {
   add_single(dev_, n, x_, hx_, w_, hw_);
 }
 
+// With an overlap, at the end of a solve: X' = X R^-1, H X' = H X R^-1 and S X' = S X R^-1 with R^H R = X^H S X
+// and S X made here, all in double precision. The updates carry S T in single precision, and X^H S X drifts
+// from the unit matrix by as much: ultrasoft Au2 ended its SCF at 1e-9 to 1.2e-7, its density built from those
+// bands as if they were orthonormal (1 Dec 2026; double precision 5e-15).
+void LobpcgMixed::restore_s_orthonormality(bool real) {
+  ScopedTimer timer(dev_, "tail: restore S-orthonormality (double)");
+  const int nb = nb_, npw = npw_, nks = nks_;
+  const i64 sx = static_cast<i64>(nb) * npw, sg = static_cast<i64>(nb) * nb;
+  const c64 one{1, 0}, zero{0, 0};
+  ArenaScope scope(dev_.arena());
+  c64* gram = dev_.arena().alloc<c64>(nks * sg);
+  c64* inverse = dev_.arena().alloc<c64>(nks * sg);
+  ham_.apply_s(x_, sx_, nb);
+  wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, x_, npw, sx, sx_, npw, sx, zero, gram, nb, sg, nks);
+  const int bad = cholesky_inverse(dev_, gram, nb, nks, real, inverse);
+  LDFT_REQUIRE(bad == 0, "LOBPCG: the block lost its rank in " << bad << " channels");
+  wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, inverse, nb, sg, zero, t1_, npw, sx, nks);
+  wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, inverse, nb, sg, zero, t2_, npw, sx, nks);
+  wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sx_, npw, sx, inverse, nb, sg, zero, t3_, npw, sx, nks);
+  std::swap(x_, t1_);
+  std::swap(hx_, t2_);
+  std::swap(sx_, t3_);
+}
+
 void LobpcgMixed::adopt(const c32* src) {
   // convert into a block that does not hold the source, then hand out the remaining blocks
   const i64 n = static_cast<i64>(nks_) * nb_ * npw_;
@@ -923,6 +947,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     ++it;
   }
   if (assembled) restore_orthonormality(real);
+  if (ov) restore_s_orthonormality(real);
   r_full_ = r_ref;
   dev_.download(eps_.data(), d_eps_, eps_.size() * sizeof(double));
   return res;

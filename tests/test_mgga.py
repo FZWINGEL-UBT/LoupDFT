@@ -412,3 +412,18 @@ def test_r2scan_differs_from_pbe_by_a_plausible_amount():
         with System(ecut=12.0, kmesh=(2, 2, 2), xc=xc, nbands=8, **st) as s:
             e[xc] = s.scf()["energy"]
     assert 1e-4 < abs(e["r2scan"] - e["pbe"]) < 0.05
+
+
+def test_r2scan_molecules_converge_below_1e_9_in_mixed_precision():
+    # A molecule with a meta-GGA leaves single precision after its first step (scf.cu): after eight steps
+    # in single precision H2 wandered at density errors of 1e-7 and took 112 steps to 1e-9 (25 now; CH4 21;
+    # 1 Dec 2026). The residual in the Hamiltonian of the output density follows.
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+    from scorecard import methane
+    for st, build, limit in ((h2_box(16.0)[0], dict(ecut=36.0, nbands=3), 40), (methane(), dict(ecut=40.0), 35)):
+        with System(xc="r2scan", precision="mixed", **build, **st) as s:
+            r = s.scf(scf_etol=1e-12, scf_rtol=1e-9, scf_max_iter=limit, mix_alpha=0.35)
+            assert r["converged"] and r["fp32_iterations"] == 1, (r["iterations"], r["fp32_iterations"])
+            assert r["final_residual"] < 1e-6

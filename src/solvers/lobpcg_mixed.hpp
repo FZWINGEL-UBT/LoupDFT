@@ -94,6 +94,7 @@ class LobpcgMixed : public EigensolverT<double> {
   void assign(int xblock);
   bool orthonormalize_near(bool real);
   void restore_orthonormality(bool real);
+  void restore_s_orthonormality(bool real);
   // returns whether the Gram matrix was assembled from single-precision terms (else Y^H Y exactly)
   bool direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* inverse, c32* correction, bool exact,
                      int nconv);

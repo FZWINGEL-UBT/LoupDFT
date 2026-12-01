@@ -13,7 +13,9 @@
 // scalars per iteration, and the small mixing matrices.
 #pragma once
 #include <array>
+#include <cmath>
 #include <functional>
+#include <utility>
 #include <limits>
 #include <vector>
 
@@ -56,6 +58,10 @@ struct ScfOptions {
   // iterations; the convergence test is the SCF's energy change and eigenvector residual. The arena
   // reserves its five blocks of wavefunctions when this is set before the system is built.
   int direct_min = 0;
+  // After a converged run: the occupied bands' residual in the Hamiltonian rebuilt at the output density
+  // (ScfResult::final_residual; scf_check.cu). 1 on (not after a step budget's run, nor with k-point
+  // windows), 0 off.
+  int final_residual = 1;
   int direct_min_start = 4;
   int direct_min_iter = 200;
   int eig_iter = 4;             // eigensolver iterations per SCF step
@@ -192,6 +198,10 @@ struct ScfOptions {
   // fp32_until. Si64 PAW over 10 seeds: 15-23 steps -> 15-17, mean 3.75 -> 3.37 s; norm-conserving
   // insulators unchanged; with a smearing it cost Fe16 PAW a step on every seed, so metals keep it.
   int fp32_mix_reset = 3;
+  // The mixer's history is emptied when the density error has not fallen below 0.7 of its lowest value for
+  // this many steps in double precision (0: never): a history of stale pairs can hold Anderson near a floor
+  // (MixerOptions::history).
+  int mix_stall_reset = 0;
   double fp32_eig_floor = 2e-5;   // residual norm the single-precision solver is never asked to go below
   // ... nor below this times the plane-wave cutoff (Ha): the rounding of H x grows with the kinetic
   // energies. At 30 Ha a solve asked for 6e-5 improved to 8.5e-5 and then diverged (spin-polarised Fe,
@@ -218,12 +228,17 @@ struct ScfResult {
   double fermi = 0.0;
   std::vector<double> fermi_spin;  // fixed_moment: the two spins' Fermi levels
   double rho_err = 0.0, de = 0.0, eig_residual = 0.0;
+  // max_b f_b |H_out X - S X (X^H H_out X)|_b with H_out built from the output density, tau, becsum and
+  // Hubbard occupations (ScfOptions::final_residual); NaN when not evaluated
+  double final_residual = std::nan("");
+  double final_orthonormality = std::nan("");  // ... and the bands' max |X^H S X - 1| then
   double tau_err = 0.0;  // meta-GGA with mix_tau: int |tau_out - tau_in| / int tau_out of the last step
   double rho_err_first = 0.0;  // the density error of the first iteration: how good the start was
   double magnetization = 0.0, abs_magnetization = 0.0;
   i64 h_applications = 0;
   int fp32_iterations = 0;     // SCF iterations done with single-precision wavefunctions
   int repeated_steps = 0;      // of the iterations: repeated at the same potential (eig_noise_ratio)
+  int mix_resets = 0;          // ScfOptions::mix_stall_reset: the mixer's history emptied
   int direct_iterations = 0;   // of the iterations: direct minimisation (ScfOptions::direct_min)
   int start_guess = 0;         // the starting guess that was built (it may be a simpler one than asked for)
   bool xl_propagated = false;  // started from the propagated density (ScfOptions::restart_xl)
@@ -365,6 +380,10 @@ class ScfDriver {
   // with a smearing: the free energy over the bands and an auxiliary subspace Hamiltonian (scf_direct_ensemble.cu)
   // (ultrasoft and PAW data sets as well, with fixed occupations too; pb_out: the PAW becsum of the result)
   void direct_minimize_ensemble(const ScfOptions& opt, ScfResult& res, std::vector<double>& pb_out);
+  // the residual of ScfOptions::final_residual (scf_check.cu); occ [nks][nband] as ScfResult::occupations
+  // (and the bands' max |X^H S X - 1|)
+  std::pair<double, double> output_residual(const std::vector<double>& occ, const std::vector<double>& pb_out,
+                                            const std::vector<double>& ns_out);
  public:
   // k-points in windows (solvers/kwindows.hpp): the eigensolver given at construction is this object, the
   // Hamiltonian and the density builder are its window's. run() then takes the k-points and their weights
