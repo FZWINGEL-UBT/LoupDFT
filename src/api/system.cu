@@ -1036,6 +1036,7 @@ i64 System::get_i(const std::string& key) const {
   if (key == "repeated_steps") return last_scf.repeated_steps;
   if (key == "mix_resets") return last_scf.mix_resets;
   if (key == "graph_replays") return last_scf.graph_replays;
+  if (key == "projector_columns") return nonlocal ? nonlocal->moved_columns() : 0;  // atoms' columns written
   if (key == "direct_iterations") return last_scf.direct_iterations;
   if (key == "start_guess") return last_scf.start_guess;
   if (key == "sym_orbits") return symmetrizer->norbits();

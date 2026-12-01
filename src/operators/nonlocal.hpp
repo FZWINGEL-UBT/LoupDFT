@@ -40,8 +40,12 @@ class NonlocalProjectors {
                      const std::vector<std::vector<ProjectorChannel>>& channels, const AtomList& atoms, int nspin_d,
                      bool with_single = false);
 
-  // Rebuild the table for the atoms' current positions.
+  // Rebuild the table for the atoms' current positions: the columns of the atoms that moved since the last
+  // update (all of them after rebuild or assign_table, or for a dressed set); nothing if none moved.
   void update(const AtomList& atoms);
+  // updates that wrote columns, and the atoms' columns they wrote (tests)
+  i64 updates() const { return updates_; }
+  i64 moved_columns() const { return moved_columns_; }
   // The basis now holds other k-points (a moved window, PwBasis::move_window): the position-independent
   // factors again, then the table.
   void rebuild(const AtomList& atoms);
@@ -138,6 +142,9 @@ class NonlocalProjectors {
   i32* d_proj_shape_ = nullptr;
   i32* d_shape_first_ = nullptr;  // [nshape]: a projector of each
   const NonlocalProjectors* dress_ = nullptr;  // the set whose overlap dresses this one
+  std::vector<Vec3> last_cart_;  // the positions of the last update (empty: the next one writes all columns)
+  i32* d_moved_ = nullptr;       // [natoms]: the atoms whose columns an update rewrites
+  i64 updates_ = 0, moved_columns_ = 0;
   c64* d_plain_ = nullptr;                     // [nk][nproj][npw_pad]: phi, when dressed
   c64* d_bphi_ = nullptr;                      // [nk][nproj][nproj of dress_]
 };
