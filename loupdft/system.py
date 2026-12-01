@@ -227,6 +227,27 @@ class System:
         nm = self.get_i("hubbard_nmax")
         return self.array("hubbard_ns", np.float64, (self.get_i("nspin"), len(self.atom_species), nm, nm))
 
+    def label_packed(self, frames, forces: bool = True) -> list:
+        """Label several frames (fractional positions [nframes, natoms, 3]) in one packed SCF.
+
+        Returns one dict per frame: energy, converged, iterations and (with forces) forces [natoms, 3].
+        """
+        fr = np.ascontiguousarray(frames, dtype=np.float64)
+        nf, nat = fr.shape[0], len(self.atom_species)
+        assert fr.shape == (nf, nat, 3)
+        e = np.zeros(nf)
+        f = np.zeros((nf, nat, 3))
+        conv = np.zeros(nf, dtype=np.int32)
+        its = np.zeros(nf, dtype=np.int32)
+        check(lib().ldft_system_label_packed(self._h, nf, ptr(fr), 1 if forces else 0, ptr(e), ptr(f), ptr(conv), ptr(its)))
+        out = []
+        for k in range(nf):
+            d = dict(energy=e[k], converged=bool(conv[k]), iterations=int(its[k]))
+            if forces:
+                d["forces"] = f[k]
+            out.append(d)
+        return out
+
     def set_positions(self, frac) -> None:
         """New fractional positions (natoms, 3) of the same atoms in the same cell.
 

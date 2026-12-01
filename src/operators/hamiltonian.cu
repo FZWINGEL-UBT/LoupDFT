@@ -534,6 +534,17 @@ void Hamiltonian::add_projectors(const NonlocalProjectors& nl_, const Cplx<R>* x
   LDFT_REQUIRE(table != nullptr, "projectors were not built in this precision");
   const i64 sx = static_cast<i64>(nband) * npw, sp = static_cast<i64>(nband) * nproj;
   const bool real = basis_.gamma_half();
+  if (nl_.channels() > 1) {  // packed frames: channel c's table for channel c, one product over all (k, c)
+    LDFT_REQUIRE(nl_.channels() == nspin_, "projector channels: one per channel of the Hamiltonian");
+    const int nks_all = nks();
+    wave_gemm(dev_, real, 'C', 'N', nproj, nband, npw, Cplx<R>{1, 0}, table, npw, nl_.table_stride(), x, npw, sx,
+              Cplx<R>{0, 0}, p, nproj, sp, nks_all);
+    nl_.apply_d(p, dp, nvec, nband);
+    wave_gemm(dev_, real, 'N', 'N', npw, nband, nproj, Cplx<R>{1, 0}, table, npw, nl_.table_stride(), dp, nproj, sp,
+              Cplx<R>{1, 0}, hx, npw, sx, nks_all);
+    dev_.sync();  // p and dp are scratch
+    return;
+  }
   for (int s = 0; s < nspin_; ++s)  // P = B^H X
     wave_gemm(dev_, real, 'C', 'N', nproj, nband, npw, Cplx<R>{1, 0}, table, npw, nl_.table_stride(), x + s * nk * sx,
               npw, sx, Cplx<R>{0, 0}, p + s * nk * sp, nproj, sp, nk);

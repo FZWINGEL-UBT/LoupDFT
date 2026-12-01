@@ -43,6 +43,13 @@ class NonlocalProjectors {
   // Rebuild the table for the atoms' current positions: the columns of the atoms that moved since the last
   // update (all of them after rebuild or assign_table, or for a dressed set); nothing if none moved.
   void update(const AtomList& atoms);
+  // Channels (packed frames, System::label_packed): the table holds [nchan][nk][nproj][npw_pad], one block of
+  // k-points per frame of the same atoms, written by update_channels from the frames' positions. A
+  // Hamiltonian with nchan spin channels then applies channel c's projectors to its channel c (one strided
+  // batched product over all of them). Norm-conserving sets; set at set-up (persistent arena memory).
+  void set_channels(int nchan);
+  int channels() const { return channels_; }
+  void update_channels(const std::vector<const AtomList*>& frames);
   // updates that wrote columns, and the atoms' columns they wrote (tests)
   i64 updates() const { return updates_; }
   i64 moved_columns() const { return moved_columns_; }
@@ -110,6 +117,9 @@ class NonlocalProjectors {
   const std::vector<int>& atom_count() const { return atom_n_; }
   // Replace the coupling matrices: dmat[nspin_d][natoms][nmax][nmax].
   void set_dmat(const std::vector<double>& dmat);
+  // (internal, public for the device lambda) table[ik][p][g] of the atoms at cart (device, [natoms][3]);
+  // sel: only these nat atoms (null: all)
+  void write_columns(const double* cart, c64* table, c32* t32, const i32* sel, int nat);
   // (internal, public for the device lambda) the shapes from the first projector of each
   void compute_shapes(const i32* first);
 
@@ -147,6 +157,7 @@ class NonlocalProjectors {
   std::vector<Vec3> last_cart_;  // the positions of the last update (empty: the next one writes all columns)
   i32* d_moved_ = nullptr;       // [natoms]: the atoms whose columns an update rewrites
   i64 updates_ = 0, moved_columns_ = 0;
+  int channels_ = 1;
   c64* d_plain_ = nullptr;                     // [nk][nproj][npw_pad]: phi, when dressed
   c64* d_bphi_ = nullptr;                      // [nk][nproj][nproj of dress_]
 };

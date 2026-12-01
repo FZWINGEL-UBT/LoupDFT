@@ -93,6 +93,9 @@ class Lobpcg : public EigensolverT<R> {
   void randomize(unsigned seed) override;
   EigenResult solve(const EigenOptions& opt) override;
   bool vectors_changed() override { return true; }  // (each solve starts by orthonormalising its block)
+  // |H x - eps x| of every vector [nks][nband] at the last residual test of the last solve (LOBPCG
+  // solves only): System::label_packed judges each frame by its own channels
+  const std::vector<double>& residual_norms() const { return res_norms_; }
   // RMM-DIIS (Wood and Zunger 1985; Kresse and Furthmueller 1996), what solve() does for opt.rmm > 0
   // without an overlap operator (rmm_diis.cu): a Rayleigh-Ritz step in span X, then for every band apart
   // the residual minimised, min |(H - e) x| / |x| with e its Rayleigh quotient, over x0 and the successive
@@ -132,6 +135,7 @@ class Lobpcg : public EigensolverT<R> {
   C *sx_ = nullptr, *sw_ = nullptr, *sp_ = nullptr, *t5_ = nullptr, *t6_ = nullptr;
   double* d_eps_;
   std::vector<double> eps_;
+  std::vector<double> res_norms_;
   bool fp32_ritz_ = true;
   int search_metric_ = 2;
   bool conj_reuse_ = true;

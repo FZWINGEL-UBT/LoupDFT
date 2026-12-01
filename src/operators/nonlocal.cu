@@ -187,41 +187,17 @@ void NonlocalProjectors::set_dmat(const std::vector<double>& dmat) {
   dev_.upload(d_dmat_, dmat.data(), dsize * sizeof(double));
 }
 
-void NonlocalProjectors::update(const AtomList& atoms) {
-  if (nproj_ == 0) return;
-  // Only the columns of atoms that moved since the last update (a phonon or finite-difference displacement,
-  // one atom of a relaxation): the eighth review measured 12.8 -> 3.7 ms on Si64 for one atom. The lattice
-  // and the k-points are those of the last update (rebuild() and assign_table() start over); a dressed set
-  // mixes every atom's columns through its overlap and is redone whole.
-  const std::vector<Vec3>& now = atoms.cart();
-  std::vector<i32> moved;
-  const bool partial = !dress_ && last_cart_.size() == now.size();
-  if (partial)
-    for (int a = 0; a < natoms_; ++a)
-      if (now[a][0] != last_cart_[a][0] || now[a][1] != last_cart_[a][1] || now[a][2] != last_cart_[a][2])
-        moved.push_back(a);
-  last_cart_ = now;
-  if (partial && moved.empty()) return;
-  ++version_;
-  const bool some = partial && static_cast<int>(moved.size()) < natoms_;
-  if (some) dev_.upload(d_moved_, moved.data(), moved.size() * sizeof(i32));
-  const i32* sel = some ? d_moved_ : nullptr;
-  ++updates_;
-  moved_columns_ += some ? static_cast<i64>(moved.size()) : natoms_;
+void NonlocalProjectors::write_columns(const double* cart, c64* table, c32* t32, const i32* sel, int nat) {
   // table[ik][p][g] = shape of p times exp(-i (k + G).r_a): one phase per atom and plane wave for all of
   // the atom's projectors, and the single-precision copy in the same pass (the radial tables, harmonics
   // and a phase per projector took 2.8 ms of a Si64 MD frame on an RTX 4000 Ada)
   const int nk = basis_.nk(), nproj = nproj_, npw = npw_pad_, nshape = nshape_;
-  const int nat = some ? static_cast<int>(moved.size()) : natoms_;
   const double* kpg = basis_.d_kpg();
   const i32* fidx = basis_.d_fft_index();
-  const double* cart = atoms.d_cart();
   const i32* a_off = d_atom_off_;
   const i32* a_n = d_atom_n_;
   const i32* p_shape = d_proj_shape_;
   const c64* shape = d_shape_;
-  c64* table = d_table_;
-  c32* t32 = dress_ ? nullptr : d_table32_;  // (a dressed set converts after dress_table)
   parallel_for(dev_, static_cast<i64>(nk) * nat * npw, [=] __device__(i64 i) {
     const int g = static_cast<int>(i % npw);
     const int j = static_cast<int>((i / npw) % nat);
@@ -243,10 +219,56 @@ void NonlocalProjectors::update(const AtomList& atoms) {
       if (t32) t32[t] = c32{static_cast<float>(v.re), static_cast<float>(v.im)};
     }
   });
+}
+
+void NonlocalProjectors::update(const AtomList& atoms) {
+  if (nproj_ == 0) return;
+  // Only the columns of atoms that moved since the last update (a phonon or finite-difference displacement,
+  // one atom of a relaxation): the eighth review measured 12.8 -> 3.7 ms on Si64 for one atom. The lattice
+  // and the k-points are those of the last update (rebuild() and assign_table() start over); a dressed set
+  // mixes every atom's columns through its overlap and is redone whole.
+  const std::vector<Vec3>& now = atoms.cart();
+  std::vector<i32> moved;
+  const bool partial = !dress_ && last_cart_.size() == now.size();
+  if (partial)
+    for (int a = 0; a < natoms_; ++a)
+      if (now[a][0] != last_cart_[a][0] || now[a][1] != last_cart_[a][1] || now[a][2] != last_cart_[a][2])
+        moved.push_back(a);
+  last_cart_ = now;
+  if (partial && moved.empty()) return;
+  ++version_;
+  const bool some = partial && static_cast<int>(moved.size()) < natoms_;
+  if (some) dev_.upload(d_moved_, moved.data(), moved.size() * sizeof(i32));
+  const i32* sel = some ? d_moved_ : nullptr;
+  ++updates_;
+  moved_columns_ += some ? static_cast<i64>(moved.size()) : natoms_;
+  write_columns(atoms.d_cart(), d_table_, dress_ ? nullptr : d_table32_, sel, some ? static_cast<int>(moved.size()) : natoms_);
   if (dress_) {
     dress_table();
-    if (d_table32_) convert_complex(dev_, d_table_, d_table32_, static_cast<i64>(nk) * nproj * npw);
+    if (d_table32_) convert_complex(dev_, d_table_, d_table32_, static_cast<i64>(basis_.nk()) * nproj_ * npw_pad_);
   }
+}
+
+void NonlocalProjectors::set_channels(int nchan) {
+  LDFT_REQUIRE(nchan >= 1 && !dress_ && !d_qmat_, "projector channels: norm-conserving sets only");
+  if (nproj_ == 0 || nchan == channels_) return;
+  const i64 nt = static_cast<i64>(nchan) * basis_.nk() * nproj_ * npw_pad_;
+  d_table_ = dev_.arena().alloc<c64>(nt);
+  if (d_table32_) d_table32_ = dev_.arena().alloc<c32>(nt);
+  channels_ = nchan;
+  last_cart_.clear();
+}
+
+void NonlocalProjectors::update_channels(const std::vector<const AtomList*>& frames) {
+  if (nproj_ == 0) return;
+  LDFT_REQUIRE(static_cast<int>(frames.size()) == channels_, "update_channels: one frame per channel");
+  const i64 per = static_cast<i64>(basis_.nk()) * nproj_ * npw_pad_;
+  for (int c = 0; c < channels_; ++c) {
+    LDFT_REQUIRE(frames[c]->natoms() == natoms_, "update_channels: the frames have other atoms");
+    write_columns(frames[c]->d_cart(), d_table_ + c * per, d_table32_ ? d_table32_ + c * per : nullptr, nullptr, natoms_);
+  }
+  ++version_;
+  last_cart_.clear();
 }
 
 void NonlocalProjectors::assign_table(const c64* table) {

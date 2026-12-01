@@ -125,6 +125,14 @@ struct SystemParams {
   ScfOptions scf;
 };
 
+// One frame's result of System::label_packed.
+struct PackedLabel {
+  double energy = 0.0, rho_err = 0.0;
+  bool converged = false;
+  int iterations = 0;
+  std::vector<Vec3> forces;  // Ha/Bohr (empty without forces or when not converged)
+};
+
 class System {
  public:
   // ---- inputs ----
@@ -255,6 +263,12 @@ class System {
   // carried along with the atoms). The symmetry operations in use must also map the new positions onto
   // themselves (they shaped the k-points); otherwise the call fails and a new system is needed.
   void set_positions(const std::vector<Vec3>& frac);
+  // Several frames of this system (fractional positions of the same atoms in the same cell) solved together
+  // as one packed SCF (system_packed.cu): every frame a channel of one Hamiltonian, one eigensolver and one
+  // density pass for all. Leaves this system's own state untouched. Norm-conserving, one spin, complex
+  // wavefunctions, without symmetry, Hubbard term or k-point windows.
+  std::vector<PackedLabel> label_packed(const std::vector<std::vector<Vec3>>& frames, bool want_forces);
+  i64 last_packed_h_ = 0;  // H applications of the last label_packed (all frames)
   // the wavefunctions extrapolated after a move (ScfOptions::restart_waves, its automatic choice resolved)
   bool extrapolate_waves() const;
   // the precision of an XL-BOMD step budget's steps (ScfOptions::restart_xl_fp32 resolved; 0 without a budget)

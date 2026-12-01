@@ -121,6 +121,15 @@ int ldft_system_derivatives(ldft_system* s, int forces, int stress);
  * before the last evaluate no energy (NaN in the array energy_history). */
 int ldft_system_set_positions(ldft_system* s, const double* frac);
 
+/* After commit: nframes frames of this system (fractional positions [nframes][natoms][3] of the same atoms in
+ * the same cell) solved together as one packed SCF, every frame a channel of one Hamiltonian. Writes
+ * energy[nframes], converged[nframes], iterations[nframes] and, with want_forces, forces[nframes][natoms][3]
+ * (zero for a frame that did not converge). The system's own state is untouched. Norm-conserving data
+ * sets, nspin 1, real_gamma 0, symmetry off, no Hubbard term or k-point windows. Integer
+ * packed_h_applications: the H applications of the call. */
+int ldft_system_label_packed(ldft_system* s, int nframes, const double* frac, int want_forces, double* energy,
+                             double* forces, int* converged, int* iterations);
+
 /* After commit and before the first SCF of s: start s from the converged state of source, a system of the
  * same atoms, pseudopotentials, spin channels and bands in a slightly different cell (a step of a cell
  * relaxation or of a strain series). The wavefunctions are carried over by their Miller indices and the

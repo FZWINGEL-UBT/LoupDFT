@@ -118,6 +118,29 @@ extern "C" int ldft_system_adopt(ldft_system* s, ldft_system* source) {
   return guarded([&] { s->sys.adopt(source->sys); });
 }
 
+extern "C" int ldft_system_label_packed(ldft_system* s, int nframes, const double* frac, int want_forces,
+                                         double* energy, double* forces, int* converged, int* iterations) {
+  return guarded([&] {
+    const int nat = s->sys.natoms();
+    std::vector<std::vector<ldft::Vec3>> fr(nframes, std::vector<ldft::Vec3>(nat));
+    for (int f = 0; f < nframes; ++f)
+      for (int a = 0; a < nat; ++a) {
+        const double* x = frac + (static_cast<std::size_t>(f) * nat + a) * 3;
+        fr[f][a] = {{x[0], x[1], x[2]}};
+      }
+    const auto out = s->sys.label_packed(fr, want_forces != 0);
+    for (int f = 0; f < nframes; ++f) {
+      energy[f] = out[f].energy;
+      converged[f] = out[f].converged ? 1 : 0;
+      iterations[f] = out[f].iterations;
+      if (forces && want_forces)
+        for (int a = 0; a < nat; ++a)
+          for (int d = 0; d < 3; ++d)
+            forces[(static_cast<std::size_t>(f) * nat + a) * 3 + d] = out[f].forces.empty() ? 0.0 : out[f].forces[a][d];
+    }
+  });
+}
+
 extern "C" int ldft_system_scf(ldft_system* s) {
   return guarded([&] { s->sys.scf(); });
 }

@@ -454,6 +454,8 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
       return re * re + im * im;
     }, d_norm);
     dev_.download(norms.data(), d_norm, nvec * sizeof(double));
+    res_norms_.resize(static_cast<std::size_t>(nvec));
+    for (i64 v = 0; v < nvec; ++v) res_norms_[v] = std::sqrt(norms[v]);
     double rmax = 0.0;
     if (opt.weights) {
       for (i64 v = 0; v < nvec; ++v) rmax = std::max(rmax, (*opt.weights)[v] * std::sqrt(norms[v]));
