@@ -104,8 +104,25 @@ def main():
     # holds (R1 on 4x4x4 k-points, R2 a 2x2 five-layer slab, R3A/R3B 2x2x2 cells less one Li) and reports
     # the arena's estimate against its high water, the measure of what the full size needs.
     ap.add_argument("--small", action="store_true")
+    ap.add_argument("--set", nargs="*", default=[], help="SCF parameters key=value")
+    ap.add_argument("--build", nargs="*", default=[], help="System parameters key=value")
     a = ap.parse_args()
     make, build, run = REGIMES[a.regime]
+
+    def parse(kvs):
+        out = {}
+        for kv in kvs:
+            k, v = kv.split("=", 1)
+            for conv in (int, float, str):
+                try:
+                    out[k] = conv(v)
+                    break
+                except ValueError:
+                    pass
+        return out
+
+    build = {**build, **parse(a.build)}
+    run = {**run, **parse(a.set)}
     if a.small:
         if a.regime == "R1":
             build = {**build, "kmesh": (4, 4, 4)}
