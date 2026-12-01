@@ -1240,6 +1240,10 @@ void System::get_array(const std::string& name, int index, void* buf, i64 bytes)
   if (name == "eigenvalues") return copy_host(last_scf.eigenvalues, buf, bytes, name);
   if (name == "occupations") return copy_host(last_scf.occupations, buf, bytes, name);
   if (name == "energy_history") return copy_host(last_scf.energy_history, buf, bytes, name);
+  if (name == "psi") {  // the SCF's wavefunctions [nks][nband][npw_pad] (complex; the measurements' copy)
+    LDFT_REQUIRE(!gamma_real && !kwindows && davidson, "array 'psi': complex wavefunctions (real_gamma = 0), no windows");
+    return dev_copy(davidson->psi(), static_cast<i64>(params.nspin) * nk * nbands * np * static_cast<i64>(sizeof(c64)));
+  }
   if (name == "rho") return dev_copy(scf_driver->rho(), params.nspin * basis->nfft() * sizeof(double));
   if (name == "veff") return dev_copy(scf_driver->veff(), params.nspin * basis->nfft() * sizeof(double));
   if (name == "tau" || name == "vtau") {
