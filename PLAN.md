@@ -135,8 +135,20 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   was built for (today it goes negative near cores, and section 9 traces ReO3's large higher-order
   strain terms to exactly that region); (2) it is the same rule for norm-conserving and PAW data sets,
   which a PAW meta-GGA needs anyway; (3) QE's convention (core in the gradient only) has no such
-  property and warns about itself. Not built yet: the core's tau field, its term in the forces and the
-  stress (int v_tau d tau_c), and the gates redone; until then the engine keeps the convention above.
+  property and warns about itself. **Built 30 Nov 2026** (`mgga_core_tau`, on by default; 0 is QE's
+  convention): the core's tau as a radial table beside the core charge (`FormFactors::tau_core`), its field
+  on the grid, and its terms in the forces and the stress (the core charge's formulas with the spin-averaged
+  v_tau); PAW takes the all-electron core's tau from the GIPAW core orbitals in the one-centre terms (checked
+  to reproduce the all-electron core density to 1e-9) and the pseudo core's vW tau on the grid and in the
+  pseudo one-centre part. A model core's tau has more high Fourier components than its charge:
+  `.scratch/ctau_scan.py` finds the PseudoDojo set within about 10% of the core charge's cutoff (worst O,
+  33.6 Ha), below the table's hints, but F.upf needs 29.6 Ha, Fe.pz-n-nc 50 Ha and the JTH PAW cores 43 (Si)
+  to 63 Ha (Fe). Below that the series ripples below zero. **The XC kernels floor tau smoothly** at 1e-4 of
+  the uniform gas's (`xc_tau_floor`: tau above t0, t0 exp(tau/t0 - 1) below, with exact derivatives): a hard
+  clamp at zero made the energy rough in the positions (LiF at 20 Ha: central differences that did not settle
+  as h shrank, forces 1.5e-4 Ha/Bohr off) and stalled tight SCFs; clamping the core tau alone did the same.
+  With the floor, PAW Si2 meets its finite differences, and LiF at 20 Ha is within 6e-6 Ha/Bohr (exact at
+  30). The core tau shifts energies substantially (LiF at 20 Ha: -31.948 -> -31.798 Ha).
   No all-electron r2SCAN reference is at hand to qualify either against (the ACWF set is PBE).
 - **Real wavefunctions at Gamma.** Not in the blueprint: with the single k-point Gamma the solvers work on
   half the sphere in real arithmetic (section 9).
@@ -176,7 +188,7 @@ finder and the irreducible meshes checked against spglib (tests/test_symmetry.py
   the pseudopotential tables as well ("yes you can download them"): PseudoDojo NC SR 0.4 PBE standard, SG15
   ONCV 2020-02-06, JTH 1.1 PAW PBE (XML and UPF), in `~/loupdft_tables`. Still open: Julia + DFTK.jl, MathDx.
 - (Decided 30 Nov.) The core convention for meta-GGAs: the core's tau goes with its density (section 5);
-  to be built.
+  built the same day (section 5).
 - (Decided 30 Nov.) Licence: MIT, as LoupMD's own code (`LICENSE`, the same text and holder). Nothing
   third-party is bundled: simple-dftd3, PySCF's Libxc and spglib are imported packages.
 - (Decided 30 Nov, late.) Tier 5 is not run in full: ACWF is not needed for labelling machine-learned
@@ -2088,6 +2100,39 @@ Full suite: 608 passed (leeloo).
   against 13 resident (local card, counts only): each window stops its solve at its own residual, so
   the k-points are less evenly converged than when they iterate together. Not looked into further.
 
+### Ensemble direct minimisation and the tau floor (1 Dec 2026)
+
+- **Ensemble direct minimisation** (`src/solvers/scf_direct_ensemble.cu`, `direct_min` with a smearing or
+  with ultrasoft or PAW data sets; Freysoldt, Boeck and Neugebauer, PRB 79, 241103). The variables are the
+  bands X (S-orthonormal under an overlap) and a Hermitian matrix eta per k-point and spin; the
+  occupations are those of eta's eigenvalues, Y = X U. The free energy F (with -TS, E_U and E_PAW(B)) is
+  minimised by Polak-Ribiere CG on the exact gradient R diag(f) U^H, the direction made of R U^H (the
+  bands about the Fermi level barely moved with the fillings in it), and eta's direction Hs - eta. One
+  trial point gives the bands' and eta's slopes apart, and each takes its own secant step (one shared
+  step zigzagged between 0.65 and 1.7 on fcc Al4). eta starts from X^H H X at the SCF's last potential.
+  With an overlap, <T> + D0 . B is taken with D0 alone and H with D = D0 + int V Q (+ D1). Fixed
+  occupations under an overlap take this path with no smearing.
+  - Tests (`tests/test_direct_min.py`, to a density error of 1e-7: the band gradient levels off near
+    2e-7): fcc Al4 with Gaussian, Marzari-Vanderbilt and Fermi-Dirac smearing (energy 2e-9 Ha per atom,
+    Fermi level 1e-6, forces 1e-5, stress 1e-6), spin-polarised at a fixed moment, PAW Si2 with PBE
+    (500 iterations: |G| falls tenfold per 100), the ultrasoft gold pair with cold smearing.
+  - Not converged: spin-polarised PAW Fe2 with a Gaussian of 0.05 Ha (eta's step acts like
+    unpreconditioned mixing on the d states; 3e-4 left after 200 iterations), and r2SCAN on PAW Si2 (with
+    the cores' tau off it stalls at |G| = 2e-4 with F rising 1e-12 a step: the grid's tau carries no
+    augmentation and the tau floor makes F stiff; with the cores' tau on, 60 Ha leaves it unresolved).
+- **The tau floor** (`xc_tau_floor` in `xc_functional.hpp`): tau below t0 = 1e-4 c rho^(5/3) becomes
+  t0 exp(tau / t0 - 1), smooth to first order at t0, with the chain rule into v_rho and v_tau. The hard
+  clamp it replaces made tight SCFs stall and the energy rough in the positions (forces 1.5e-4 off).
+- **PAW one-centre core tau follows `mgga_core_tau`**: with the grid's core tau off and the spheres' on,
+  r2SCAN on PAW Si2 diverged in four SCF steps; now both drop it together.
+- `ldft_system` warns, for meta-GGAs with the core's tau, when a species' core tau is not resolved at
+  ecut_rho (Si JTH PAW needs 171 Ha). Below that cutoff the SCF slows (the unresolved core tau dips under
+  the floor in places): LiF with r2SCAN at 10 to 18 Ha took 300+ steps with U, 24 against 19 in the
+  search-direction test, and a phonon displacement did not converge. Those three tests now build with
+  `mgga_core_tau = 0`; for labels, use the cutoff the warning names or switch the core's tau off.
+- Full suite on the tree (murphy): 618 passed, the three LiF r2SCAN cases above failed, and they pass with
+  `mgga_core_tau = 0`.
+
 ## 10. Next stage (written 28 Nov 2026, evening)
 
 ### Ultrasoft, then PAW
@@ -2099,8 +2144,8 @@ becsum of the irreducible wavefunctions is not symmetrised by itself, but its au
 added before the density is completed by the crystal's operations, and the augmentation charge, forces
 and stress are linear in it and invariant or symmetrised afterwards (fcc Au on a 4x4x4 mesh and a
 displaced pair equal the full mesh to 5e-9 Ha, 2e-7 Ha/Bohr, 5e-8 Ha/Bohr^3).
-Not built for ultrasoft data sets: meta-GGAs and pseudised inner
-augmentation functions (`nqf > 0`). The augmentation density is a plain loop over atoms and pairs per G
+Not built for ultrasoft data sets: pseudised inner
+augmentation functions (`nqf > 0`). (Meta-GGAs: built 30 Nov 2026.) The augmentation density is a plain loop over atoms and pairs per G
 (7 ms a step for Si64). The mixed-precision tail with S, the screened D and augmentation stress as
 matrix products, and real wavefunctions at Gamma came on 29 Nov 2026 (night; PAW section below).
 
@@ -2414,7 +2459,21 @@ ultrasoft force: the same bound). Real wavefunctions at Gamma in mixed precision
 double, and the symmetry-reduced mesh against the full one, are gated as well.
 
 Not built or not gated:
-- Meta-GGAs with PAW and ultrasoft data sets.
+- (Built 30 Nov 2026: meta-GGAs with ultrasoft and PAW data sets; section 10, "r2SCAN with ultrasoft and
+  PAW data sets".)
+
+### r2SCAN with ultrasoft and PAW data sets (30 Nov 2026)
+
+- **Ultrasoft:** tau comes from the smooth wavefunctions alone (QE's convention); the augmentation charges
+  enter rho and its gradient. The derivative path passes tau to the forces and stress. Gated by finite
+  differences on the Au pair (tests/test_mgga_core_overlap.py): forces within 1e-6 Ha/Bohr, stress 2e-6.
+- **PAW:** the one-centre terms carry tau: tau_LM = 1/2 sum_ij B_ij c(LM; ij) (r^2 R_i' R_j' + kappa R_i R_j),
+  kappa = (l_i(l_i+1) + l_j(l_j+1) - L(L+1)) / 2, and D1 gains 1/2 c int (...) v_tau,LM. The all-electron
+  core's tau from PP_GIPAW_CORE_ORBITALS, the pseudo core's vW form. On the host only (no device path for
+  meta-GGAs). Gated (tests/test_paw_mgga.py): D1 against the one-centre energy's differences (1e-4
+  relative), forces and stress against the free energy's differences on Si2 and spin-polarised Fe2, and the
+  Si lattice constant against PseudoDojo's norm-conserving r2SCAN within 1%. No code at hand runs r2SCAN
+  with these data sets, so there is no external oracle.
 
 ### Orthogonalised atomic Hubbard projectors (29 Nov 2026)
 
@@ -2515,6 +2574,7 @@ Sections 4, 9 and 10 hold the evidence.
 | PAW-XML (GPAW format) reader | not built: the JTH table is read as UPF (the same data sets); the XML files are in `~/loupdft_tables`. An XML reader would have to map GPAW's conventions (the zero potential vbar, the compensation charges' shape functions) onto the UPF quantities the engine uses, and no GPAW is installed to check it against |
 | GPAW as the PAW oracle, DFTK.jl as the CI oracle | built another way: QE 7.6 for PAW, NumPy references for the operators (DFTK.jl and Julia not approved; GPAW not installed) |
 | Ultrasoft data sets | built (not in the blueprint), gated against QE |
+| r2SCAN with ultrasoft and PAW data sets, and the core's tau | built 30 Nov 2026 (section 5, and section 10: "r2SCAN with ultrasoft and PAW data sets"): gated by finite differences and against norm-conserving r2SCAN (no external code runs these combinations); the PAW one-centre meta-GGA terms run on the host only |
 
 ### Track 2: the VRAM-resident engine
 
@@ -2545,7 +2605,7 @@ Sections 4, 9 and 10 hold the evidence.
 | --- | --- |
 | Block Davidson | built (an option); LOBPCG is the default (section 5) |
 | CheFSI with Lanczos bounds and adaptive degree for N_b > 1000; S^-1 by Woodbury under PAW | built (section 9, 30 Nov): Lanczos upper bounds, an adaptive degree, S^-1 by Woodbury for ultrasoft and PAW data sets, real vectors at Gamma, the filter in single precision. At 1000 bands it is 2.7 times faster than double-precision LOBPCG and fits where LOBPCG does not; the mixed LOBPCG is still 1.2 times faster there. Limit: a data set whose S is indefinite on the basis (JTH Si) is refused, with a message; its Rayleigh-Ritz step is double precision throughout |
-| Grassmann (direct minimisation) fallback | built (`direct_min`, section 9): preconditioned CG on the occupied subspace with a secant line search on the gradient, as a fallback or after a few SCF steps; norm-conserving, fixed occupations (two spins with `fixed_moment`), with or without U (it converges the LiFePO4 cell the SCF does not, in 1059 iterations); no smearing. It is no faster than the SCF on the cells tried (Si 52 iterations against 15 steps) |
+| Grassmann (direct minimisation) fallback | built (`direct_min`, section 9): preconditioned CG on the occupied subspace with a secant line search on the gradient, as a fallback or after a few SCF steps; norm-conserving with fixed occupations (two spins with `fixed_moment`), with or without U (it converges the LiFePO4 cell the SCF does not, in 1059 iterations). Since 1 Dec 2026 also the ensemble form (Freysoldt, Boeck, Neugebauer) for smearing and for ultrasoft and PAW data sets (section 9, "Ensemble direct minimisation"); not converged on spin-polarised PAW Fe2 or r2SCAN on PAW. It is no faster than the SCF on the cells tried |
 | MRCQR and the four-tier orthogonalisation ladder | built in three tiers (section 5): Cholesky QR twice, MRCQR with a trigonometric sketch in FP64 and its QR on the host, a shifted Cholesky QR; no Householder tier. Gated in tests/test_g0_ladder.py |
 | ML-initialised density (ELECTRAFI, AugNet) | not built: needs trained models (blueprint: optional, Phase 4) |
 | Subspace extrapolation for MD and relaxations | built (`restart_waves`, Loewdin-aligned; off by default, as measured) |
@@ -2563,7 +2623,7 @@ Track 5 is not a build item. Section 9 records measurements in place of the mode
 - the comparisons against QE 7.6 on the same cards.
 
 The blueprint's four PAW regimes have not been run:
-- R1 and R3B need r2SCAN with PAW, which is open;
+- R1 and R3B need r2SCAN with PAW (built 30 Nov; not yet run as regimes);
 - R2 needs an 80-atom slab with D3;
 - R3A needs 384 atoms.
 

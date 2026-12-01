@@ -25,6 +25,7 @@ SpeciesTables::SpeciesTables(Device& dev, const std::vector<Species>& species, c
   for (int s = 0; s < nspecies_; ++s) {
     sv[s].vloc_sr = upload_table(dev, ff[s].vloc_sr);
     sv[s].rho_core = upload_table(dev, ff[s].rho_core);
+    sv[s].tau_core = upload_table(dev, ff[s].tau_core);
     sv[s].rho_atom = upload_table(dev, ff[s].rho_atom);
     sv[s].zval = species[s].zval;
     sv[s].vloc_g0 = ff[s].vloc_g0;

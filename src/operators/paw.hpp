@@ -24,8 +24,17 @@
 // becsum and D arrays use Augmentation's layout [nspin][natoms][nmax][nmax], real and symmetric (both
 // triangles hold B_ij; QE's packed becsum counts off-diagonal pairs twice, which is the same sum).
 //
-// Not built: meta-GGAs, non-collinear spins. Spin-polarised cells use the polarised functional on
-// (n_up + n_c / 2, n_dn + n_c / 2).
+// Meta-GGAs (r2SCAN; on the host only): both parts also carry a kinetic energy density,
+//   tau1(r) = 1/2 sum_ij B_ij grad(phi_i Y_i) . grad(phi_j Y_j) + tau_c,
+// whose harmonics follow from the Gaunt coefficients with grad_O Y_i . grad_O Y_j projected onto Y_LM as
+// kappa = (l_i (l_i + 1) + l_j (l_j + 1) - L (L + 1)) / 2 times the coefficient (r^2 included):
+//   tau_LM = 1/2 sum_ij B_ij c(LM; i, j) (r^2 R_i' R_j' + kappa R_i R_j),  R = phi / r,
+// and D1 gains 1/2 c(LM; i, j) int (r^2 R_i' R_j' + kappa R_i R_j) v_tau,LM. The cores' tau: the
+// all-electron core's from the data set's core orbitals where it has them (else its von Weizsaecker form),
+// the pseudo core's von Weizsaecker form, the same function the plane-wave grid adds (FormFactors).
+// The compensation charges carry no tau.
+// Not built: non-collinear spins. Spin-polarised cells use the polarised functional on
+// (n_up + n_c / 2, n_dn + n_c / 2) (and tau_s + tau_c / 2).
 //
 // Exchange and correlation are nearly all of the work: the functional at some 10^5 points per atom and part.
 // Beyond the pair and augmentation functions' range both parts are their cores alone, so those points' energy
@@ -54,8 +63,11 @@ struct PawEnergy {
 
 class PawOneCentre {
  public:
-  // xc: the functional's XcId (LDA or GGA). nmax: the becsum block size (Augmentation::nmax()).
-  PawOneCentre(const std::vector<Species>& species, const AtomList& atoms, int nmax, int nspin, int xc);
+  // xc: the functional's XcId. nmax: the becsum block size (Augmentation::nmax()). core_tau (meta-GGAs):
+  // the cores' tau in the one-centre terms, as mgga_core_tau puts the pseudo core's on the grid (the two
+  // must agree: with the grid's off and the spheres' on, r2SCAN on PAW Si2 diverged; 1 Dec 2026).
+  PawOneCentre(const std::vector<Species>& species, const AtomList& atoms, int nmax, int nspin, int xc,
+               bool core_tau = true);
   ~PawOneCentre();
 
   // Exchange and correlation on this device from now on (nullptr: on the host). Its tables are persistent
@@ -103,6 +115,7 @@ class PawOneCentre {
   struct Term {
     int i, j, nmb, LM;  // projector pair i <= j, its beta pair, the density's harmonic
     double ap;          // Gaunt coefficient int Y_LM Y_lm(i) Y_lm(j)
+    double kap;         // (l_i (l_i + 1) + l_j (l_j + 1) - L (L + 1)) / 2 (meta-GGA tau)
   };
   struct SpeciesData {
     bool paw = false;
@@ -120,6 +133,9 @@ class PawOneCentre {
     std::vector<double> pfunc, ptfunc;                     // [nbp][mesh]: phi_n phi_m, phi~_n phi~_m (r^2 included)
     std::vector<double> qfunc;                             // [nbp][lmax_rho + 1][mesh]: r^2 Q^L_nm
     std::vector<double> core_ae, core_ps;                  // [mesh]
+    // meta-GGAs: r^2 R_n' R_m' and R_n R_m of both parts [nbp][mesh] (zero beyond the augmentation's
+    // cutoff), the cores' tau [mesh]
+    std::vector<double> kfunc, ktfunc, rfunc, rtfunc, core_tau_ae, core_tau_ps;
     std::vector<double> ww, cos_th, sin_th;                // [nx]
     std::vector<double> ylm, dylmt, dylmp;                 // [nx][l2]
     std::vector<Term> terms;
@@ -138,24 +154,32 @@ class PawOneCentre {
   double part_hartree(const SpeciesData& P, const double* rho, std::vector<double>& vh) const;
   // the XC energy of one part (the tail's constant included); with want_v also its potential's harmonics
   // (vxc) on the D1 window [0, kkbeta), zero beyond
+  // (meta-GGAs: tau_lm [nspin][l1][mesh] (r^2 included, without the core) and its potential's harmonics vtau)
   double xc_part(const SpeciesData& P, bool ae, const std::vector<double>& rho_lm, std::vector<double>& vxc,
-                 bool want_v) const;
+                 bool want_v, const double* tau_lm = nullptr, std::vector<double>* vtau = nullptr) const;
+  // one part's kinetic energy density harmonics, added to tau [nspin][l1][mesh] (r^2 included, without the core)
+  void part_tau(const SpeciesData& P, const double* bpack, bool ae, double* tau) const;
+  // D1's meta-GGA term of one part: sgn 1/2 c int (r^2 R_i' R_j' + kappa R_i R_j) v_tau,LM
+  void add_d1_tau(int a, const SpeciesData& P, bool ae, const double* vtau, std::vector<double>& d) const;
   // the XC energy of the points [kbeg, kend) of one part; with want_v the potential, valid below kend - 1
   double xc_points(const SpeciesData& P, const double* rho_lm, const std::vector<double>& core,
-                   std::vector<double>& vxc, bool want_v, int kbeg, int kend) const;
+                   std::vector<double>& vxc, bool want_v, int kbeg, int kend, const double* tau_lm = nullptr,
+                   const std::vector<double>* core_tau = nullptr, std::vector<double>* vtau = nullptr) const;
   // its work on [kbeg, kend) in blocks of 64 points from kbeg: eix[ix] += the points' weighted energies per
   // direction; with want_v added to vxc the potential's harmonics there without the divergence's radial
   // part, and (GGA) to h0 and divs h's radial harmonics and the angular divergence ([nspin][l1][mesh] each).
   // Ranges that start on block boundaries give the whole range's vxc, h0 and divs bit for bit.
+  // (meta-GGAs: tau_lm and core_tau in, the harmonics of v_tau added to vtau)
   void xc_range(const SpeciesData& P, const double* rho_lm, const std::vector<double>& core, bool want_v,
-                int kbeg, int kend, double* eix, double* vxc, double* h0, double* divs) const;
+                int kbeg, int kend, double* eix, double* vxc, double* h0, double* divs,
+                const double* tau_lm = nullptr, const double* core_tau = nullptr, double* vtau = nullptr) const;
   // vxc -= divs / r^3 + (d h0 / dr) / r^2: the divergence's radial part, on the whole mesh
   void xc_divergence(const SpeciesData& P, double* vxc, const double* h0, const double* divs) const;
   // D1 of one part added to the atom's block of d: sgn int (p_ij [+ Q_ij]) (vxc + vh)
   void add_d1(int a, const SpeciesData& P, bool ae, const double* vxc, const double* vh, std::vector<double>& d) const;
 
   int nspin_, natoms_, nmax_, xc_, xc_lda_;
-  bool gga_ = false, active_ = false;
+  bool gga_ = false, mgga_ = false, active_ = false;
   std::vector<int> atom_species_;
   std::vector<SpeciesData> data_;
   // per operation: the atom map and, per atom, the block-diagonal rotation [nmax][nmax]

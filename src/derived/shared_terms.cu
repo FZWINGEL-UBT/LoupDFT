@@ -12,6 +12,7 @@ DerivativeShare DerivativeShare::allocate(Device& dev, const RhoGrid& grid, cons
   Arena& ar = dev.arena();
   s.rho_g = ar.alloc<c64>(grid.ng());
   s.vxc_g = ar.alloc<c64>(grid.ng());
+  s.vtau_g = ar.alloc<c64>(grid.ng());
   const NonlocalProjectors* sets[2] = {&ham.nonlocal(), ham.hubbard()};
   // (orthogonalised Hubbard projectors: the adjoints belong to all atomic wavefunctions and to B)
   const OrthoAtomic* ortho = ham.hubbard_ortho();
@@ -25,7 +26,7 @@ DerivativeShare DerivativeShare::allocate(Device& dev, const RhoGrid& grid, cons
 }
 
 void density_sphere_fields(Device& dev, RhoGrid& grid, const IonicFields& ions, EffectivePotential& potential,
-                           const double* rho, const double* tau, c64* rho_g, c64* vxc_g) {
+                           const double* rho, const double* tau, c64* rho_g, c64* vxc_g, c64* vtau_g) {
   const i64 n = grid.nfft();
   const int nspin = potential.nspin();
   ArenaScope scope(dev.arena());
@@ -35,11 +36,20 @@ void density_sphere_fields(Device& dev, RhoGrid& grid, const IonicFields& ions, 
   grid.r_to_g(rtot, rho_g);
   if (ions.has_core()) {
     double* vxc = ar.alloc<double>(nspin * n);
-    potential.xc().evaluate(rho, ions.rho_core_r(), vxc, tau);
+    const bool ctau = tau && ions.tau_core_r() && potential.xc().needs_tau();
+    double* vtau = ctau ? ar.alloc<double>(nspin * n) : nullptr;
+    potential.xc().evaluate(rho, ions.rho_core_r(), vxc, tau, vtau, ions.tau_core_r());
     parallel_for(dev, n, [=] __device__(i64 r) { rtot[r] = nspin == 1 ? vxc[r] : 0.5 * (vxc[r] + vxc[n + r]); });
     grid.r_to_g(rtot, vxc_g);
+    if (ctau) {
+      parallel_for(dev, n, [=] __device__(i64 r) { rtot[r] = nspin == 1 ? vtau[r] : 0.5 * (vtau[r] + vtau[n + r]); });
+      grid.r_to_g(rtot, vtau_g);
+    } else {
+      dev.zero(vtau_g, static_cast<std::size_t>(grid.ng()) * sizeof(c64));
+    }
   } else {
     dev.zero(vxc_g, static_cast<std::size_t>(grid.ng()) * sizeof(c64));
+    dev.zero(vtau_g, static_cast<std::size_t>(grid.ng()) * sizeof(c64));
   }
 }
 

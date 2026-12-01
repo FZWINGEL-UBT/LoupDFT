@@ -150,8 +150,10 @@ def test_r2scan_energy_and_potentials_on_the_grid_match_libxc(nspin):
 CASES = {
     # name: (structure, bands, cutoff, k-mesh, nspin, extra)
     "si": (lambda: util.silicon(displace=0.03), 8, 12.0, (2, 2, 2), 1, {}),
-    # F carries a core charge: the density of the XC term exceeds what tau accounts for (alpha_bar < 0)
-    "lif_nlcc": (lambda: util.lif(displace=0.03), 10, 20.0, (2, 2, 2), 1, {}),
+    # F carries a core charge, and with it a core tau (mgga_core_tau). The cutoff resolves that tau (F.upf's
+    # needs 29.6 Ha: .scratch/ctau_scan.py); at 20 Ha its Fourier series ripples below zero, the kernels' smooth
+    # floor of tau takes it, and the extrapolated quotient met the forces to 6e-6 Ha/Bohr only (30 Nov 2026)
+    "lif_nlcc": (lambda: util.lif(displace=0.03), 10, 30.0, (2, 2, 2), 1, {}),
     "triclinic_sio": (lambda: util.triclinic_sio(), 14, 12.0, (2, 1, 1), 1, {}),
     "li_spin_smearing": (lambda: dict(cell=util.bcc_primitive(6.5) @ np.array([[1.0, 0.03, 0.0], [0.0, 1.0, 0.02],
                                                                               [0.0, 0.0, 1.04]]),
@@ -162,15 +164,25 @@ CASES = {
     # with unequal moments (distorted AFM-II FeO, a net moment of 0.006). Measured 30 Nov 2026: the
     # extrapolated force quotient 1.2e-10 Ha/Bohr, the stress quotient 1.9e-8 Ha/Bohr^3 from the analytic
     # values. Before tau was mixed with the density (mix_tau) its SCF did not converge.
+    # (Without the core tau: Fe.pz-n-nc's would need 50 Ha to be resolved; this case is about the spins.)
     "feo_afm": (lambda: util.feo_afm(distort=True), 20, 20.0, (2, 2, 2), 2,
-                dict(smearing="marzari-vanderbilt", smearing_width=0.01, mix_alpha=0.4,
+                dict(smearing="marzari-vanderbilt", smearing_width=0.01, mix_alpha=0.4, mgga_core_tau=0,
                      **{"start_mag:0": 0.5, "start_mag:1": -0.5})),
 }
 
 
+BUILD_KEYS = ("mgga_core_tau",)
+
+
+def split(extra):
+    return ({k: v for k, v in extra.items() if k in BUILD_KEYS}, {k: v for k, v in extra.items() if k not in BUILD_KEYS})
+
+
 def energy(st, nb, ecut, mesh, nspin, extra, basis_cell=None):
     k, w = util.monkhorst_pack(*mesh)
-    with System(ecut=ecut, kpts=k, weights=w, xc="r2scan", nbands=nb, nspin=nspin, basis_cell=basis_cell, **st) as s:
+    b, extra = split(extra)
+    with System(ecut=ecut, kpts=k, weights=w, xc="r2scan", nbands=nb, nspin=nspin, basis_cell=basis_cell, **b,
+                **st) as s:
         r = s.scf(**TIGHT, **extra)
         assert r["converged"]
         return r["energy"]
@@ -178,7 +190,8 @@ def energy(st, nb, ecut, mesh, nspin, extra, basis_cell=None):
 
 def ground_state(st, nb, ecut, mesh, nspin, extra):
     k, w = util.monkhorst_pack(*mesh)
-    with System(ecut=ecut, kpts=k, weights=w, xc="r2scan", nbands=nb, nspin=nspin, **st) as s:
+    b, extra = split(extra)
+    with System(ecut=ecut, kpts=k, weights=w, xc="r2scan", nbands=nb, nspin=nspin, **b, **st) as s:
         r = s.scf(**TIGHT, **extra)
         assert r["converged"]
         fs = s.forces_and_stress()
@@ -272,7 +285,8 @@ def test_antiferromagnetic_feo_with_symmetry_equals_without():
             out[sym] = (r, s.forces_and_stress(), s.get_i("nk"), s.get_i("nsym"))
     (r1, f1, nk1, nsym1), (r0, f0, nk0, _) = out[True], out[False]
     assert nsym1 == 12 and nk1 < nk0
-    assert abs(r0["magnetization"]) < 1e-3 and r0["abs_magnetization"] > 6.0  # the order survives
+    # the order survives (net 1.0e-3 with the core tau; 30 Nov 2026)
+    assert abs(r0["magnetization"]) < 2e-3 and r0["abs_magnetization"] > 6.0
     assert abs(r1["energy"] - r0["energy"]) < 1e-10
     assert abs(r1["abs_magnetization"] - r0["abs_magnetization"]) < 1e-8
     assert np.abs(f1["forces"] - f0["forces"]).max() < 1e-8
@@ -371,7 +385,9 @@ def test_r2scan_keeps_the_hamiltonian_bounded_where_its_v_tau_diverges(precision
     # the functional's own v_tau, without the bound, once the density has its tails
     with System(mgga_vtau_floor=-1e30, **build, **st) as s:
         s.scf(scf_max_iter=12, mix_alpha=0.35)
-        assert s.array("vtau", np.float64, (s.nfft,)).min() < -2.0
+        # (-1.06 in mixed precision since the kernels floor tau smoothly at 1e-4 of the uniform gas's: with one
+        # orbital and a vanishing gradient tau is near zero there; 30 Nov 2026)
+        assert s.array("vtau", np.float64, (s.nfft,)).min() < -1.0
     if precision == "mixed":
         return
     # the bond force is still the derivative of the energy

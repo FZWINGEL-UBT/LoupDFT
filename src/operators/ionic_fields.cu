@@ -14,6 +14,8 @@ IonicFields::IonicFields(Device& dev, RhoGrid& grid, const SpeciesTables& tables
   rho_core_g_ = ar.alloc_zero<c64>(grid.ng());
   rho_atom_g_ = ar.alloc_zero<c64>(grid.ng());
   rho_core_r_ = ar.alloc_zero<double>(grid.nfft());
+  tau_core_g_ = ar.alloc_zero<c64>(grid.ng());
+  tau_core_r_ = ar.alloc_zero<double>(grid.nfft());
 }
 
 const EwaldResult& IonicFields::ewald(const AtomList& atoms) const {
@@ -41,6 +43,7 @@ void IonicFields::update(const AtomList& atoms) {
   c64* vloc = vloc_g_;
   c64* core = rho_core_g_;
   c64* atom = rho_atom_g_;
+  c64* ctau = tau_core_g_;
   parallel_for(dev_, grid_.ng(), [=] __device__(i64 g) {
     double sre[kMaxSpecies], sim[kMaxSpecies];
     for (int s = 0; s < nsp; ++s) sre[s] = sim[s] = 0.0;
@@ -54,7 +57,7 @@ void IonicFields::update(const AtomList& atoms) {
     }
     const double g2 = g2v[g];
     const double q = sqrt(g2);
-    c64 v{0.0, 0.0}, c{0.0, 0.0}, r{0.0, 0.0};
+    c64 v{0.0, 0.0}, c{0.0, 0.0}, r{0.0, 0.0}, t{0.0, 0.0};
     for (int s = 0; s < nsp; ++s) {
       const SpeciesView& sp = sv[s];
       double fv;
@@ -62,6 +65,8 @@ void IonicFields::update(const AtomList& atoms) {
       else fv = table_eval(sp.vloc_sr, q) - sp.zval * exp(-0.25 * g2) / g2;
       const double fc = sp.nlcc ? table_eval(sp.rho_core, q) : 0.0;
       const double fa = table_eval(sp.rho_atom, q);
+      const double ft = sp.nlcc ? table_eval(sp.tau_core, q) : 0.0;
+      t.re += ft * sre[s]; t.im += ft * sim[s];
       v.re += fv * sre[s]; v.im += fv * sim[s];
       c.re += fc * sre[s]; c.im += fc * sim[s];
       r.re += fa * sre[s]; r.im += fa * sim[s];
@@ -69,9 +74,11 @@ void IonicFields::update(const AtomList& atoms) {
     const double four_pi_v = 4.0 * 3.14159265358979323846 / vol;
     vloc[g] = v * four_pi_v;
     core[g] = c * four_pi_v;
+    ctau[g] = t * four_pi_v;
     atom[g] = r * (1.0 / vol);
   });
   grid_.g_to_r(rho_core_g_, rho_core_r_);
+  grid_.g_to_r(tau_core_g_, tau_core_r_);
   has_core_ = false;
   for (int a = 0; a < nat; ++a) has_core_ = has_core_ || tables_.nlcc(atoms.species()[a]);
 }

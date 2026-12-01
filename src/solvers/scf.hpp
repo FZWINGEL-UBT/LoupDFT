@@ -362,6 +362,9 @@ class ScfDriver {
   // ScfOptions::direct_min after the SCF steps of run() (scf_direct.cu): from the current vectors with the
   // occupations of d_weight_, until converged or opt.direct_min_iter iterations; fills res.
   void direct_minimize(const ScfOptions& opt, ScfResult& res);
+  // with a smearing: the free energy over the bands and an auxiliary subspace Hamiltonian (scf_direct_ensemble.cu)
+  // (ultrasoft and PAW data sets as well, with fixed occupations too; pb_out: the PAW becsum of the result)
+  void direct_minimize_ensemble(const ScfOptions& opt, ScfResult& res, std::vector<double>& pb_out);
  public:
   // k-points in windows (solvers/kwindows.hpp): the eigensolver given at construction is this object, the
   // Hamiltonian and the density builder are its window's. run() then takes the k-points and their weights

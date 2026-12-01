@@ -58,6 +58,11 @@ class Species {
   bool paw = false;
   std::vector<std::vector<double>> ae_wfc, ps_wfc;
   std::vector<double> ae_core, ae_vloc, paw_occ, multipoles;
+  // The all-electron core's kinetic energy density (true density units, for meta-GGAs) from the core
+  // orbitals of PP_GIPAW_CORE_ORBITALS, filled shells: tau_c = sum occ / (8 pi) (R'^2 + l (l + 1) R^2 / r^2),
+  // R = u / r. Empty when the file has no core orbitals or they do not give PP_AE_NLCC (to 1e-6 of the core
+  // charge): the one-centre terms then take the core's von Weizsaecker form.
+  std::vector<double> ae_core_tau;
   std::string aug_shape;
   int iraug = 0, lmax_aug = 0;
   double core_energy = 0.0;

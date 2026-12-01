@@ -12,7 +12,7 @@ namespace ldft {
 inline constexpr int kMaxSpecies = 16;
 
 struct SpeciesView {
-  RadialTableView vloc_sr, rho_core, rho_atom;
+  RadialTableView vloc_sr, rho_core, rho_atom, tau_core;
   double zval, vloc_g0;
   int nlcc;
 };

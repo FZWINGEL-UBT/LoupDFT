@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <map>
 
@@ -19,7 +20,7 @@ namespace {
 // ASE calculator did exactly that with the Hubbard parameters: review of 28 Nov 2026), so it is refused.
 bool build_time_key(const std::string& key) {
   static const char* const names[] = {"ecut", "ecut_rho", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin",
-                                      "chefsi_degree", "symmetry_all_translations", "gemm_emulation", "k_window",
+                                      "chefsi_degree", "symmetry_all_translations", "gemm_emulation", "k_window", "mgga_core_tau",
                                       "gemm_mantissa_bits", "gemm_emulation_work", "xc", "eigensolver", "precision",
                                       "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid",
                                       "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache", "search_metric",
@@ -92,6 +93,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "fft3") params.fft[2] = v;
   else if (key == "nbands") params.nbands = v;
   else if (key == "fft_batch") params.fft_batch = v;
+  else if (key == "mgga_core_tau") params.mgga_core_tau = v != 0;
   else if (key == "k_window") {
     LDFT_REQUIRE(v >= 0, "k_window is 0 (all k-points on the device) or a number of k-points");
     params.k_window = v;
@@ -468,6 +470,26 @@ void System::commit() {
                                 std::max(batch, 3));
   grid = std::make_unique<RhoGrid>(*dev, *basis, *fft, params.rho_real_fft != 0);
   ions = std::make_unique<IonicFields>(*dev, *grid, *tables);
+  ions->set_core_tau(params.mgga_core_tau != 0);
+  if (xc_is_mgga(xc_id) && params.mgga_core_tau != 0) {
+    // A model core's tau needs more Fourier components than its charge (PLAN.md 5): say so where the density
+    // cutoff leaves |tau_c(q)| above 1e-3 of tau_c(0). The kernels' smooth floor of tau keeps the energy smooth
+    // there, but the forces meet the energy's differences only to about 1e-5 Ha/Bohr (LiF at 20 Ha).
+    const double qrho = std::sqrt(2.0 * basis->ecut_rho());
+    for (const Species& sp : species) {
+      if (!sp.nlcc) continue;
+      const double t0 = FormFactors::tau_core_at(sp, 0.0);
+      if (!(t0 > 0.0)) continue;
+      double qneed = 0.0;
+      for (double q = 0.25; q <= 40.0; q += 0.25)
+        if (std::fabs(FormFactors::tau_core_at(sp, q)) > 1e-3 * t0) qneed = q;
+      if (qneed > qrho)
+        std::fprintf(stderr,
+                     "loupdft: warning: the core tau of %s needs ecut_rho %.0f Ha (ecut %.0f Ha at 4x) to be resolved; "
+                     "ecut_rho is %.0f Ha (mgga_core_tau = 0 drops it)\n",
+                     sp.element.c_str(), 0.5 * qneed * qneed, 0.125 * qneed * qneed, basis->ecut_rho());
+    }
+  }
   ions->update(*atoms);
   potential = std::make_unique<EffectivePotential>(*dev, *grid, *ions, xc_id, params.nspin);
   potential->xc().set_vtau_floor(params.mgga_vtau_floor < -1e10 ? -1e300 : params.mgga_vtau_floor);
@@ -501,7 +523,8 @@ void System::commit() {
     NonlocalProjectors& nl = scf_nonlocal();
     augmentation = std::make_unique<Augmentation>(*dev, *grid, *tables, species, *atoms, nl, params.nspin);
     nl.set_qmat(augmentation->qmat());  // before the solvers are built: they carry S X then
-    paw = std::make_unique<PawOneCentre>(species, *atoms, augmentation->nmax(), params.nspin, xc_id);
+    paw = std::make_unique<PawOneCentre>(species, *atoms, augmentation->nmax(), params.nspin, xc_id,
+                                         params.mgga_core_tau != 0);
     if (paw->active()) {
       paw->set_symmetry(symmetry, lat);
       if (params.paw_device) paw->set_device(dev.get(), params.paw_device_share);
@@ -828,7 +851,8 @@ void System::derivatives(bool want_forces, bool want_stress) {
     ArenaScope scope(dev->arena());
     const i64 nv = static_cast<i64>(params.nspin) * basis->nfft();
     double* veff = dev->arena().alloc<double>(nv);
-    potential->compute(scf_driver->rho(), veff);
+    // (meta-GGAs: with the output tau, as the SCF's energy)
+    potential->compute(scf_driver->rho(), veff, scf_driver->tau(), nullptr);
     std::vector<double> dmat, bec;
     augmentation->screened_d(veff, dmat);
     if (paw) {
@@ -845,12 +869,12 @@ void System::derivatives(bool want_forces, bool want_stress) {
     UltrasoftState us{augmentation.get(), veff, &bec, d_eps};
     if (want_forces) {
       if (!forces) forces = std::make_unique<Forces>(*dev, *grid, *ions, *potential, scf_ham(), *atoms, *tables);
-      last_forces = forces->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), nullptr, &us);
+      last_forces = forces->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau(), &us);
     }
     if (want_stress) {
       if (!stress) stress = std::make_unique<Stress>(*dev, *grid, *ions, *potential, scf_ham(), *atoms, *tables);
       last_stress =
-          stress->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), nullptr, nullptr, &us);
+          stress->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau(), nullptr, &us);
     }
     dev->sync();
     // sums over the irreducible k-points (and the becsum made from them) are completed by the operations

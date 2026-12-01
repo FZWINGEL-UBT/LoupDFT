@@ -40,7 +40,8 @@ ScfDriver::ScfDriver(Device& dev, RhoGrid& grid, IonicFields& ions, EffectivePot
       nonlocal_(nonlocal),
       nspin_(potential.nspin()) {
   LDFT_REQUIRE(!aug_ || nonlocal_, "the augmentation charges need the projectors they screen");
-  LDFT_REQUIRE(!aug_ || !potential.xc().needs_tau(), "meta-GGA functionals with ultrasoft data sets are not built");
+  // (Meta-GGAs with ultrasoft data sets: tau is that of the smooth wavefunctions, as in Quantum ESPRESSO; the
+  // augmentation charges add to rho only. PAW data sets need meta-GGA one-centre terms: refused by PawAtoms.)
   paw_ = paw;
   LDFT_REQUIRE(!paw_ || aug_, "the PAW one-centre terms need the augmentation charges");
   // (Symmetry-reduced k-points: becsum of the irreducible wavefunctions is not symmetrised by itself. Its
@@ -422,9 +423,9 @@ void ScfDriver::seed_from_waves(const std::vector<double>& weight) {
 ScfResult ScfDriver::run(const ScfOptions& opt_in) {
   ScopedTimer total_timer(dev_, "SCF total");
   // direct minimisation (ScfOptions::direct_min) after the SCF's steps; with 2 they are only its start
-  const bool direct_ok = opt_in.direct_min != 0 && !aug_ && opt_in.smearing == Smearing::None && !kw_;
+  const bool direct_ok = opt_in.direct_min != 0 && !kw_ && !(aug_ && hubbard_);
   LDFT_REQUIRE(opt_in.direct_min != 2 || direct_ok,
-               "direct_min = 2: norm-conserving data sets with fixed occupations only");
+               "direct_min = 2: not built with k-point windows, nor for DFT+U with ultrasoft or PAW data sets");
   ScfOptions opt = opt_in;
   if (direct_ok && opt_in.direct_min == 2) opt.max_iter = std::max(1, std::min(opt.max_iter, opt.direct_min_start));
   const i64 n = grid_.nfft();
@@ -1029,11 +1030,17 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     promote_();
     waves_single_ = false;
   }
+  bool direct_ran = false;  // (its PAW energy is exact already)
   if (direct_ok && !res.converged && xl_budget == 0 && !res.xl_accepted) {
-    direct_minimize(opt_in, res);
+    if (opt_in.smearing == Smearing::None && !aug_) {
+      direct_minimize(opt_in, res);
+    } else {
+      direct_minimize_ensemble(opt_in, res, pb_out);
+      direct_ran = paw_ != nullptr;
+    }
     if (hubbard_) ns_out = res.hubbard_ns;
   }
-  if (paw_ && !opt.paw_step_energy && !pb_out.empty()) {
+  if (paw_ && !opt.paw_step_energy && !pb_out.empty() && !direct_ran) {
     // the last output becsum's E_PAW exactly in place of its first-order value (QE: PAW_potential of the
     // output becsum once converged)
     ScopedTimer paw_timer(dev_, "PAW one-centre energy");

@@ -35,6 +35,7 @@ struct UltrasoftState {
 struct DerivativeShare {
   c64* rho_g = nullptr;  // [ng]
   c64* vxc_g = nullptr;  // [ng]
+  c64* vtau_g = nullptr; // [ng]
   bool have_fields = false;
   c64* y[2] = {nullptr, nullptr};  // pseudopotential and Hubbard projectors: [nks][nproj][npw_pad]
   bool have_y[2] = {false, false};
@@ -47,9 +48,10 @@ struct DerivativeShare {
 };
 
 // rho_g: the total density on the density sphere; vxc_g: the spin-averaged v_xc there (zero without a core
-// charge, which is the only term that needs it).
+// charge, which is the only term that needs it); vtau_g: the spin-averaged v_tau there, for the core's
+// kinetic energy density of meta-GGAs (zero without it).
 void density_sphere_fields(Device& dev, RhoGrid& grid, const IonicFields& ions, EffectivePotential& potential,
-                           const double* rho, const double* tau, c64* rho_g, c64* vxc_g);
+                           const double* rho, const double* tau, c64* rho_g, c64* vxc_g, c64* vtau_g);
 
 // The bands' adjoint of one projector set into y[nks][nproj][npw_pad], on the wavefunctions' own basis
 // (the half sphere for real wavefunctions). d_eps[nks][nband]: with an overlap operator, (D - eps_n q) P

@@ -32,6 +32,41 @@ double FormFactors::rho_core_at(const Species& sp, double q) {
   return simpson(n, aux.data(), sp.rab.data());
 }
 
+std::vector<double> FormFactors::von_weizsaecker(const std::vector<double>& rho, const std::vector<double>& rab, int n) {
+  std::vector<double> t(n, 0.0);
+  if (n < 3) return t;
+  double rmax = 0.0;
+  for (int i = 0; i < n; ++i) rmax = std::max(rmax, rho[i]);
+  // d rho / dr = (d rho / di) / (dr / di), central differences in the mesh index (one-sided at the ends);
+  // zero where the density is below 1e-12 of its largest value (the tail, and a mesh's cut-off end)
+  const double floor = 1e-12 * rmax;
+  for (int i = 0; i < n; ++i) {
+    const double c = rho[i];
+    if (!(c > floor) || rab[i] <= 0.0) continue;
+    double d;
+    if (i == 0) d = rho[1] - rho[0];
+    else if (i == n - 1) d = rho[n - 1] - rho[n - 2];
+    else d = 0.5 * (rho[i + 1] - rho[i - 1]);
+    d /= rab[i];
+    t[i] = d * d / (8.0 * c);
+  }
+  return t;
+}
+
+std::vector<double> FormFactors::core_tau_radial(const Species& sp) {
+  if (!sp.nlcc) return std::vector<double>(sp.msh(), 0.0);
+  return von_weizsaecker(sp.rho_core, sp.rab, sp.msh());
+}
+
+double FormFactors::tau_core_at(const Species& sp, double q) {
+  if (!sp.nlcc) return 0.0;
+  const int n = sp.msh();
+  const std::vector<double> tc = core_tau_radial(sp);
+  std::vector<double> aux(n);
+  for (int i = 0; i < n; ++i) aux[i] = sp.r[i] * sp.r[i] * tc[i] * sph_bessel(0, q * sp.r[i]);
+  return simpson(n, aux.data(), sp.rab.data());
+}
+
 double FormFactors::rho_atom_at(const Species& sp, double q) {
   const int n = sp.msh();
   std::vector<double> aux(n);
@@ -96,6 +131,7 @@ FormFactors leading(const FormFactors& t, int n_rho, int n_wfc) {
   f.vloc_g0 = t.vloc_g0;
   f.vloc_sr = leading(t.vloc_sr, n_rho);
   f.rho_core = leading(t.rho_core, n_rho);
+  f.tau_core = leading(t.tau_core, n_rho);
   f.rho_atom = leading(t.rho_atom, n_rho);
   for (const RadialTable& x : t.beta) f.beta.push_back(leading(x, n_wfc));
   for (const RadialTable& x : t.wfc) f.wfc.push_back(leading(x, n_wfc));
@@ -109,7 +145,7 @@ std::size_t kept_bytes(const Species& s, const FormFactors& t) {
   for (const auto& b : s.betas) n += b.rbeta.size();
   for (const auto& w : s.wfcs) n += w.rchi.size();
   for (const auto& q : s.qfunc) n += q.q.size();
-  n += t.rho_atom.size() + t.vloc_sr.size() + t.rho_core.size();
+  n += t.rho_atom.size() + t.vloc_sr.size() + t.rho_core.size() + t.tau_core.size();
   for (const RadialTable& x : t.beta) n += x.size();
   for (const RadialTable& x : t.wfc) n += x.size();
   for (const RadialTable& x : t.qaug) n += x.size();
@@ -183,10 +219,16 @@ FormFactors::FormFactors(const Species& sp, double qmax_rho, double qmax_wfc, do
   };
   const int nr = sp.msh(), np = sp.kkbeta();
   // reserve: the channels are referred to by pointer below
-  channels.reserve(3 + sp.betas.size() + sp.wfcs.size() + sp.qfunc.size());
+  channels.reserve(4 + sp.betas.size() + sp.wfcs.size() + sp.qfunc.size());
   add(vloc_sr, 0, n_rho, nr, [&](int j) { return (sp.r[j] * sp.vloc[j] + sp.zval * std::erf(sp.r[j])) * sp.r[j]; });
   if (sp.nlcc) add(rho_core, 0, n_rho, nr, [&](int j) { return sp.r[j] * sp.r[j] * sp.rho_core[j]; });
   else rho_core = RadialTable(dq, std::vector<double>(n_rho, 0.0), +1);
+  if (sp.nlcc) {
+    const std::vector<double> tc = core_tau_radial(sp);
+    add(tau_core, 0, n_rho, nr, [&](int j) { return sp.r[j] * sp.r[j] * tc[j]; });
+  } else {
+    tau_core = RadialTable(dq, std::vector<double>(n_rho, 0.0), +1);
+  }
   add(rho_atom, 0, n_rho, nr, [&](int j) { return sp.rho_atom[j]; });
   beta.resize(sp.nbeta());
   for (int ib = 0; ib < sp.nbeta(); ++ib)

@@ -71,6 +71,10 @@ struct SystemParams {
   // Lower bound on v_tau = d e_xc / d tau of meta-GGAs (see XcGrid): keeps the Hamiltonian bounded below
   // where r2SCAN's v_tau diverges at low density. Below -1e10: no bound.
   double mgga_vtau_floor = -0.9;
+  // Meta-GGAs with a core charge: the core's kinetic energy density (the von Weizsaecker form of each atom's
+  // model core) added to tau wherever the core adds to rho (1, PLAN.md section 5), or the core in rho and
+  // its gradient only (0: the engine's convention before 1 Dec 2026)
+  int mgga_core_tau = 1;
   // Real wavefunctions when the only k-point is Gamma (half the coefficients, two wavefunctions per
   // transform, real block algebra): -1 where possible (lobpcg, no Hubbard U, tau_gradient_form = 0), 0 never,
   // 1 required

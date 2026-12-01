@@ -72,8 +72,9 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
     ScopedTimer t(dev_, "forces: local and core");
     c64* rho_g = share ? share->rho_g : ar.alloc<c64>(ng);
     c64* vxc_g = share ? share->vxc_g : ar.alloc<c64>(ng);  // (only needed with a core charge)
+    c64* vtau_g = share ? share->vtau_g : ar.alloc<c64>(ng);  // (and with the core's tau of a meta-GGA)
     if (!share || !share->have_fields) {
-      density_sphere_fields(dev_, grid_, ions_, potential_, rho, tau, rho_g, vxc_g);
+      density_sphere_fields(dev_, grid_, ions_, potential_, rho, tau, rho_g, vxc_g, vtau_g);
       if (share) share->have_fields = true;
     }
     const bool core = ions_.has_core();
@@ -103,7 +104,9 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
       fv[i] = c64{vl * rho_g[g].re, vl * rho_g[g].im};
       if (fc) {
         const double vc = sp.nlcc ? 4.0 * 3.14159265358979323846 * table_eval(sp.rho_core, q) : 0.0;
-        fc[i] = c64{vc * vxc_g[g].re, vc * vxc_g[g].im};
+        // the core's tau moves with the atom as its charge does: int v_tau d tau_c / dR
+        const double vt = sp.nlcc ? 4.0 * 3.14159265358979323846 * table_eval(sp.tau_core, q) : 0.0;
+        fc[i] = c64{vc * vxc_g[g].re + vt * vtau_g[g].re, vc * vxc_g[g].im + vt * vtau_g[g].im};
       }
     });
     reduce_rows_tiled_k<6>(dev_, natoms, ng, [=] __device__(i64 a, i64 g, double* acc) {

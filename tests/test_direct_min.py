@@ -8,6 +8,8 @@ import pytest
 
 from loupdft.system import System
 
+import test_paw
+import test_ultrasoft
 import util
 
 TIGHT = dict(scf_etol=1e-11, scf_rtol=1e-9, scf_max_iter=150)
@@ -82,12 +84,82 @@ def test_direct_minimisation_runs_again_on_the_same_system():
             assert r["eig_residual"] < 1e-6
 
 
-def test_direct_minimisation_is_refused_with_smearing():
-    st = util.silicon()
-    with System(ecut=8.0, kmesh=(2, 2, 2), smearing="gaussian", direct_min=2, **st) as s:
-        with pytest.raises(RuntimeError, match="direct_min = 2"):
-            s.scf(direct_min=2, smearing_width=0.01)
-    # direct_min = 1 leaves such a run to the SCF
-    with System(ecut=8.0, kmesh=(2, 2, 2), smearing="gaussian", direct_min=1, **st) as s:
-        r = s.scf(direct_min=1, smearing_width=0.01, **TIGHT)
-        assert r["converged"] and r["direct_iterations"] == 0
+def aluminium4(displace=0.04):
+    """Conventional fcc aluminium (4 atoms), one atom displaced: a metal with forces and a full stress."""
+    a = 7.63
+    frac = np.array([[0, 0, 0], [0.5, 0.5, 0], [0.5, 0, 0.5], [0, 0.5, 0.5]], float)
+    frac[1] += [displace, -0.5 * displace, 0.3 * displace]
+    cell = np.diag([a, a * 1.02, a * 0.99])
+    return dict(cell=cell, species=[util.dojo("Al")], atom_species=[0, 0, 0, 0], frac=frac)
+
+
+SMEARED = {"gaussian": 0.02, "marzari-vanderbilt": 0.02, "fermi-dirac": 0.01}
+ENSEMBLE = dict(scf_rtol=1e-7)
+
+
+@pytest.mark.parametrize("smearing", list(SMEARED))
+def test_ensemble_direct_minimisation_reaches_the_scf_free_energy(smearing):
+    """With a smearing the minimisation runs over the bands and an auxiliary subspace Hamiltonian (Freysoldt,
+    Boeck and Neugebauer): the SCF's free energy, forces, stress and Fermi level."""
+    st = aluminium4()
+    build = dict(ecut=10.0, kmesh=(2, 2, 2), smearing=smearing, nbands=12)
+    run = dict(smearing_width=SMEARED[smearing])
+    r0, f0 = ground_state(build, st, **run)
+    assert r0["converged"] and r0["direct_iterations"] == 0
+    # (to a density error of 1e-7: the band gradient levels off at about 2e-7, which leaves 1e-8; 1 Dec 2026)
+    r1, f1 = ground_state({**build, "direct_min": 2}, st, direct_min=2, **run, **ENSEMBLE)
+    assert r1["converged"], smearing
+    assert r1["direct_iterations"] > 0
+    assert abs(r1["energy"] - r0["energy"]) < 2e-9 * len(st["frac"])
+    assert abs(r1["fermi"] - r0["fermi"]) < 1e-6
+    assert np.abs(f1["forces"] - f0["forces"]).max() < 1e-5
+    assert np.abs(f1["stress"] - f0["stress"]).max() < 1e-6
+    hist = r1["energy_history"][-r1["direct_iterations"]:]
+    assert np.all(np.diff(hist[:-1]) < 1e-10)
+
+
+def test_ensemble_direct_minimisation_spin_polarised_fixed_moment():
+    st = aluminium4()
+    build = dict(ecut=10.0, kmesh=(2, 2, 2), smearing="gaussian", nbands=12, nspin=2, fixed_moment=1.0)
+    run = dict(smearing_width=0.02, fixed_moment=1.0)
+    r0, f0 = ground_state(build, st, **run)
+    assert r0["converged"]
+    r1, f1 = ground_state({**build, "direct_min": 2}, st, direct_min=2, **run, **ENSEMBLE)
+    assert r1["converged"] and r1["direct_iterations"] > 0
+    assert abs(r1["energy"] - r0["energy"]) < 1e-8
+    assert abs(r1["magnetization"] - 1.0) < 1e-6
+    assert np.abs(f1["forces"] - f0["forces"]).max() < 1e-5
+
+
+# Ultrasoft and PAW data sets (the ensemble path, S-orthonormal bands): fixed occupations on PAW Si2 with
+# PBE (slow: |G| falls tenfold per 100 iterations), a smearing on the ultrasoft gold pair. (r2SCAN on PAW Si2
+# is not here: without the cores' tau the minimisation stalls at |G| = 2e-4 with F rising by 1e-12 a step,
+# with it the cutoff leaves the core's tau unresolved; the grid's tau carries no augmentation, and the tau
+# floor makes F stiff there; 1 Dec 2026.) (Spin-polarised PAW Fe2 with a Gaussian of 0.05 Ha is not
+# here: eta's step behaves like an unpreconditioned mixing step on the Fe d states, its steps stay at 0.05 to
+# 0.2, and 200 iterations leave a density error of 3e-4; 1 Dec 2026.)
+OVERLAP = {
+    "si2_paw_pbe": (lambda: test_paw.si2(),
+                    dict(ecut=15.0, ecut_rho=60.0, nbands=8, kmesh=(2, 2, 2), xc="pbe"), dict(direct_min_iter=500)),
+    "au2_us_mv": (lambda: test_ultrasoft.gold_pair(),
+                  dict(ecut=12.5, ecut_rho=100.0, nbands=18, smearing="marzari-vanderbilt", kmesh=(1, 2, 2)),
+                  dict(smearing_width=0.02, mix_alpha=0.5)),
+}
+
+
+@pytest.mark.parametrize("name", list(OVERLAP))
+def test_direct_minimisation_with_an_overlap_reaches_the_scf_ground_state(name):
+    make, build, run = OVERLAP[name]
+    st = make()
+    r0, f0 = ground_state(build, st, **run)
+    assert r0["converged"] and r0["direct_iterations"] == 0
+    r1, f1 = ground_state({**build, "direct_min": 2}, st, direct_min=2, **run, **ENSEMBLE)
+    assert r1["converged"], name
+    assert r1["direct_iterations"] > 0
+    assert abs(r1["energy"] - r0["energy"]) < 1e-8 * len(st["frac"])
+    assert np.abs(f1["forces"] - f0["forces"]).max() < 1e-5
+    assert np.abs(f1["stress"] - f0["stress"]).max() < 1e-6
+    if "nspin" in build:
+        assert abs(r1["magnetization"] - r0["magnetization"]) < 1e-5
+    hist = r1["energy_history"][-r1["direct_iterations"]:]
+    assert np.all(np.diff(hist[:-1]) < 1e-9)

@@ -47,7 +47,8 @@ PotentialEnergies EffectivePotential::energies(const double* rho, const double* 
   });
   en.hartree = 0.5 * vol * s[0];
   en.local = vol * s[1];
-  en.xc = xc_.evaluate(rho, ions_.has_core() ? ions_.rho_core_r() : nullptr, nullptr, tau, nullptr);
+  en.xc = xc_.evaluate(rho, ions_.has_core() ? ions_.rho_core_r() : nullptr, nullptr, tau, nullptr,
+                       ions_.tau_core_r());
   return en;
 }
 
@@ -81,7 +82,7 @@ PotentialEnergies EffectivePotential::compute(const double* rho, double* veff, c
   grid_.g_to_r(vhl_g, vhl_r);
 
   double* v = veff ? veff : ar.alloc<double>(nspin * n);
-  en.xc = xc_.evaluate(rho, ions_.has_core() ? ions_.rho_core_r() : nullptr, v, tau, vtau);
+  en.xc = xc_.evaluate(rho, ions_.has_core() ? ions_.rho_core_r() : nullptr, v, tau, vtau, ions_.tau_core_r());
   const double dvol = vol / static_cast<double>(n);
   const auto vr = reduce_sum<1>(dev_, nspin * n, [=] __device__(i64 i, double* acc) {
     v[i] += vhl_r[i % n];

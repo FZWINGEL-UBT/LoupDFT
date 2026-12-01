@@ -226,6 +226,43 @@ Species Species::from_upf(const std::string& path) {
       sp.ae_wfc.push_back(field("PP_AEWFC." + std::to_string(ib), mesh));
       sp.ps_wfc.push_back(field("PP_PSWFC." + std::to_string(ib), mesh));
     }
+    // the core orbitals (GIPAW section of JTH and pslibrary files): the all-electron core's tau
+    const Elem co = find_elem(text, "PP_GIPAW_CORE_ORBITALS");
+    if (co.found) {
+      const int nco = std::atoi(attr(co.attrs, "number_of_core_orbitals").c_str());
+      std::vector<double> rho(mesh, 0.0), tau(mesh, 0.0), u, du(mesh);
+      bool ok = nco > 0;
+      for (int ic = 1; ic <= nco && ok; ++ic) {
+        const Elem e = find_elem(text, "PP_GIPAW_CORE_ORBITAL." + std::to_string(ic));
+        if (!e.found) { ok = false; break; }
+        const int l = std::atoi(attr(e.attrs, "l").c_str());
+        u = reals(e.body);
+        if (static_cast<int>(u.size()) != mesh) { ok = false; break; }
+        const double occ = 2.0 * (2 * l + 1);
+        // du/dr by central differences in the mesh index
+        for (int i = 0; i < mesh; ++i) {
+          const double d = i == 0 ? u[1] - u[0] : i == mesh - 1 ? u[mesh - 1] - u[mesh - 2] : 0.5 * (u[i + 1] - u[i - 1]);
+          du[i] = d / sp.rab[i];
+        }
+        for (int i = 0; i < mesh; ++i) {
+          const double r = sp.r[i];
+          if (r <= 0.0) continue;
+          const double R = u[i] / r, dR = (du[i] - R) / r;
+          rho[i] += occ * R * R / kFourPi;
+          tau[i] += occ / (2.0 * kFourPi) * (dR * dR + l * (l + 1) * R * R / (r * r));
+        }
+      }
+      if (ok) {
+        // the orbitals must give the file's core density
+        std::vector<double> a(mesh), b(mesh);
+        for (int i = 0; i < mesh; ++i) {
+          a[i] = sp.r[i] * sp.r[i] * std::fabs(rho[i] - sp.ae_core[i]);
+          b[i] = sp.r[i] * sp.r[i] * sp.ae_core[i];
+        }
+        const double diff = simpson(mesh, a.data(), sp.rab.data()), tot = simpson(mesh, b.data(), sp.rab.data());
+        if (tot > 0.0 && diff <= 1e-6 * tot) sp.ae_core_tau = std::move(tau);
+      }
+    }
   }
   for (int iw = 1; iw <= nwfc; ++iw) {
     const std::string tag = "PP_CHI." + std::to_string(iw);

@@ -33,8 +33,10 @@ class XcGrid {
   // Writes vxc[nspin][nfft] and vtau[nspin][nfft] (each if not null) and returns E_xc (Ha). rho_core may
   // be null. A meta-GGA functional called without tau uses the estimate tau_unif + tau_W of each spin
   // density (a starting potential before any wavefunctions exist; its vxc is not a functional derivative).
+  // tau_core (meta-GGAs, may be null): the core's kinetic energy density, added to tau as rho_core is to
+  // rho (shared equally by the spins); used only together with tau.
   double evaluate(const double* rho, const double* rho_core, double* vxc, const double* tau = nullptr,
-                  double* vtau = nullptr);
+                  double* vtau = nullptr, const double* tau_core = nullptr);
 
   // dE_xc / d eps_ab for strain at fixed plane-wave coefficients of the total density (valence + core),
   // as six components (xx, yy, zz, yz, xz, xy) in Ha:
@@ -42,7 +44,10 @@ class XcGrid {
   //     - 2 int sum v_ss' d_a rho_s d_b rho_s'
   // The explicit strain dependence of the core charge is a separate term (Stress), and so is the
   // anisotropic part of the kinetic energy density's (Hamiltonian::tau_strain).
-  void strain_derivative(const double* rho, const double* rho_core, double* out6, const double* tau = nullptr);
+  // (with tau_core: the core's tau taken, like the total density, at fixed coefficients; its explicit strain
+  // dependence is the core term of Stress)
+  void strain_derivative(const double* rho, const double* rho_core, double* out6, const double* tau = nullptr,
+                         const double* tau_core = nullptr);
 
  private:
   Device& dev_;

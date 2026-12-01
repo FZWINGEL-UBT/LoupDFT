@@ -17,7 +17,9 @@ def cases():
         # primitive diamond on a 2x2x2 mesh: all twelve displacements are one class up to the sign
         "si2_mesh": (util.silicon(), dict(ecut=8.0, xc="pbe", kmesh=(2, 2, 2), nbands=8), [28.0855, 28.0855]),
         # rock salt at Gamma with a meta-GGA: real wavefunctions, two species
-        "lif_gamma_r2scan": (util.lif(), dict(ecut=14.0, xc="r2scan", nbands=8), [6.94, 18.998]),
+        # (mgga_core_tau=0: F's core tau needs some 30 Ha; below that the unresolved core tau sits under the tau
+        # floor in places and the SCF slows; the case tests other things; 1 Dec 2026)
+        "lif_gamma_r2scan": (util.lif(), dict(ecut=14.0, xc="r2scan", nbands=8, mgga_core_tau=0), [6.94, 18.998]),
     }
 
 

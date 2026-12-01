@@ -10,6 +10,7 @@
 #include <thread>
 
 #include "core/error.hpp"
+#include "crystal/form_factors.hpp"
 #include "numerics/gaunt.hpp"
 #include "numerics/special.hpp"
 #include "operators/paw_xc_device.hpp"
@@ -230,16 +231,17 @@ void parallel_tasks(int n, F f, int threads = 0) {
 
 }  // namespace
 
-PawOneCentre::PawOneCentre(const std::vector<Species>& species, const AtomList& atoms, int nmax, int nspin, int xc)
+PawOneCentre::PawOneCentre(const std::vector<Species>& species, const AtomList& atoms, int nmax, int nspin, int xc,
+                           bool core_tau)
     : nspin_(nspin), natoms_(atoms.natoms()), nmax_(nmax), xc_(xc), xc_lda_(lda_part(xc)), atom_species_(atoms.species()) {
   gga_ = xc_is_gga(xc);
+  mgga_ = xc_is_mgga(xc);
   const Gaunt gaunt(kLMax);
   data_.resize(species.size());
   for (std::size_t s = 0; s < species.size(); ++s) {
     const Species& sp = species[s];
     SpeciesData& P = data_[s];
     if (!sp.paw || atoms.count(static_cast<int>(s)) == 0) continue;
-    LDFT_REQUIRE(!xc_is_mgga(xc), "PAW data sets with meta-GGA functionals are not built");
     LDFT_REQUIRE(sp.ae_core.size() == sp.r.size() && static_cast<int>(sp.ae_wfc.size()) == sp.nbeta(),
                  "PAW: incomplete data set " << sp.path);
     P.paw = true;
@@ -293,12 +295,60 @@ PawOneCentre::PawOneCentre(const std::vector<Species>& species, const AtomList& 
     }
     P.core_ae = sp.ae_core;
     P.core_ps = sp.nlcc ? sp.rho_core : std::vector<double>(M, 0.0);
+    if (mgga_) {
+      // R = u / r and r R' = u' - u / r of every partial wave, zero beyond the augmentation's cutoff
+      auto radial = [&](const std::vector<double>& u, std::vector<double>& R, std::vector<double>& rdR) {
+        R.assign(M, 0.0);
+        rdR.assign(M, 0.0);
+        std::vector<double> du(M);
+        radial_gradient(M, u.data(), P.r.data(), du.data());
+        for (int k = 0; k < std::min(sp.iraug, M); ++k) {
+          R[k] = u[k] / P.r[k];
+          rdR[k] = du[k] - R[k];
+        }
+      };
+      std::vector<std::vector<double>> Ra(P.nbeta), Da(P.nbeta), Rp(P.nbeta), Dp(P.nbeta);
+      for (int n = 0; n < P.nbeta; ++n) {
+        radial(sp.ae_wfc[n], Ra[n], Da[n]);
+        radial(sp.ps_wfc[n], Rp[n], Dp[n]);
+      }
+      P.kfunc.assign(static_cast<std::size_t>(nbp) * M, 0.0);
+      P.ktfunc.assign(P.kfunc.size(), 0.0);
+      P.rfunc.assign(P.kfunc.size(), 0.0);
+      P.rtfunc.assign(P.kfunc.size(), 0.0);
+      for (int n = 0; n < P.nbeta; ++n)
+        for (int m = n; m < P.nbeta; ++m) {
+          const std::size_t o = static_cast<std::size_t>(beta_pair(n, m, P.nbeta)) * M;
+          for (int k = 0; k < M; ++k) {
+            P.kfunc[o + k] = Da[n][k] * Da[m][k];
+            P.ktfunc[o + k] = Dp[n][k] * Dp[m][k];
+            P.rfunc[o + k] = Ra[n][k] * Ra[m][k];
+            P.rtfunc[o + k] = Rp[n][k] * Rp[m][k];
+          }
+        }
+      // the cores' tau: the all-electron core's from its orbitals, the pseudo core's as the grid's
+      P.core_tau_ps.assign(M, 0.0);
+      const std::vector<double> tps = FormFactors::core_tau_radial(sp);
+      std::copy(tps.begin(), tps.begin() + std::min<std::size_t>(tps.size(), M), P.core_tau_ps.begin());
+      if (static_cast<int>(sp.ae_core_tau.size()) == M) {
+        P.core_tau_ae = sp.ae_core_tau;
+      } else {
+        P.core_tau_ae = FormFactors::von_weizsaecker(P.core_ae, P.rab, M);
+      }
+      if (!core_tau) {
+        P.core_tau_ps.assign(M, 0.0);
+        P.core_tau_ae.assign(M, 0.0);
+      }
+    }
     // the pair densities' harmonics
     for (int i = 0; i < P.nh; ++i)
       for (int j = i; j < P.nh; ++j)
         for (int LM = 0; LM < P.l1; ++LM) {
           const double ap = gaunt(LM, P.proj_lm[i], P.proj_lm[j]);
-          if (std::fabs(ap) > 1e-12) P.terms.push_back({i, j, beta_pair(P.proj_beta[i], P.proj_beta[j], P.nbeta), LM, ap});
+          const int L = isqrt(LM), li = P.proj_l[i], lj = P.proj_l[j];
+          const double kap = 0.5 * (li * (li + 1) + lj * (lj + 1) - L * (L + 1));
+          if (std::fabs(ap) > 1e-12)
+            P.terms.push_back({i, j, beta_pair(P.proj_beta[i], P.proj_beta[j], P.nbeta), LM, ap, kap});
         }
     // the directions (QE's PAW_rad_init with lmax = 3 lmax_rho (+ 2 for gradients))
     const int ladd = P.lmax_rho == 0 || !gga_ ? 0 : 2;
@@ -358,22 +408,27 @@ PawOneCentre::PawOneCentre(const std::vector<Species>& species, const AtomList& 
     P.xc_end = std::min(M, std::max(P.kkbeta + 1, last + 2));
     const std::vector<double> none(static_cast<std::size_t>(nspin_) * P.l1 * M, 0.0);
     std::vector<double> unused;
-    P.tail_ae = xc_points(P, none.data(), P.core_ae, unused, false, P.xc_end, M);
-    P.tail_ps = xc_points(P, none.data(), P.core_ps, unused, false, P.xc_end, M);
+    const double* tnone = mgga_ ? none.data() : nullptr;
+    P.tail_ae = xc_points(P, none.data(), P.core_ae, unused, false, P.xc_end, M, tnone, &P.core_tau_ae);
+    P.tail_ps = xc_points(P, none.data(), P.core_ps, unused, false, P.xc_end, M, tnone, &P.core_tau_ps);
   }
 }
 
 double PawOneCentre::xc_part(const SpeciesData& P, bool ae, const std::vector<double>& rho, std::vector<double>& vxc,
-                             bool want_v) const {
-  const double e = xc_points(P, rho.data(), ae ? P.core_ae : P.core_ps, vxc, want_v, 0, P.xc_end);
+                             bool want_v, const double* tau, std::vector<double>* vtau) const {
+  const double e = xc_points(P, rho.data(), ae ? P.core_ae : P.core_ps, vxc, want_v, 0, P.xc_end, tau,
+                             ae ? &P.core_tau_ae : &P.core_tau_ps, vtau);
   if (want_v)
-    for (std::size_t o = 0; o < vxc.size(); o += P.mesh)
+    for (std::size_t o = 0; o < vxc.size(); o += P.mesh) {
       std::fill(vxc.begin() + o + P.kkbeta, vxc.begin() + o + P.mesh, 0.0);
+      if (vtau && !vtau->empty()) std::fill(vtau->begin() + o + P.kkbeta, vtau->begin() + o + P.mesh, 0.0);
+    }
   return e + (ae ? P.tail_ae : P.tail_ps);
 }
 
 double PawOneCentre::xc_points(const SpeciesData& P, const double* rho, const std::vector<double>& core,
-                               std::vector<double>& vxc, bool want_v, int kbeg, int kend) const {
+                               std::vector<double>& vxc, bool want_v, int kbeg, int kend, const double* tau,
+                               const std::vector<double>* core_tau, std::vector<double>* vtau) const {
   const std::size_t n = static_cast<std::size_t>(nspin_) * P.l1 * P.mesh;
   std::vector<double> eix(P.nx, 0.0), h0, divs;
   if (want_v) {
@@ -385,7 +440,14 @@ double PawOneCentre::xc_points(const SpeciesData& P, const double* rho, const st
   } else {
     vxc.clear();
   }
-  xc_range(P, rho, core, want_v, kbeg, kend, eix.data(), want_v ? vxc.data() : nullptr, h0.data(), divs.data());
+  const bool mg = mgga_ && tau;
+  if (vtau) {
+    if (want_v && mg) vtau->assign(n, 0.0);
+    else vtau->clear();
+  }
+  xc_range(P, rho, core, want_v, kbeg, kend, eix.data(), want_v ? vxc.data() : nullptr, h0.data(), divs.data(),
+           mg ? tau : nullptr, mg && core_tau ? core_tau->data() : nullptr,
+           want_v && mg && vtau ? vtau->data() : nullptr);
   double energy = 0.0;
   for (int ix = 0; ix < P.nx; ++ix) energy += P.ww[ix] * eix[ix];
   if (gga_ && want_v) xc_divergence(P, vxc.data(), h0.data(), divs.data());
@@ -406,7 +468,8 @@ void PawOneCentre::xc_divergence(const SpeciesData& P, double* vxc, const double
 }
 
 void PawOneCentre::xc_range(const SpeciesData& P, const double* rho, const std::vector<double>& core, bool want_v,
-                            int kbeg, int kend, double* eix, double* vxc, double* h0, double* divs) const {
+                            int kbeg, int kend, double* eix, double* vxc, double* h0, double* divs,
+                            const double* tau, const double* core_tau, double* vtau) const {
   // The radial mesh in blocks of kBlock points: every array of the directions (densities, gradients, the
   // functional's derivatives, the projected h) is a block's, so that they stay in the core's cache (whole-mesh
   // arrays streamed some 190 MB per atom and part through memory for JTH Si with PBE; 29 Nov 2026). Only the
@@ -421,6 +484,12 @@ void PawOneCentre::xc_range(const SpeciesData& P, const double* rho, const std::
   std::vector<double> rad(static_cast<std::size_t>(ns) * nx * kHalo), a(kHalo);
   std::vector<double> grad, hv, h12, ang;
   std::vector<double> v1(static_cast<std::size_t>(ns) * nx * kBlock);
+  const bool mg = mgga_ && tau != nullptr;
+  std::vector<double> trad, vt;  // meta-GGA: tau in the directions, d e / d tau
+  if (mg) {
+    trad.resize(static_cast<std::size_t>(ns) * nx * kBlock);
+    vt.resize(trad.size());
+  }
   if (gga_) {
     grad.resize(static_cast<std::size_t>(ns) * 3 * nx * kBlock);
     hv.resize(static_cast<std::size_t>(ns) * 3 * nx * kBlock);
@@ -489,20 +558,43 @@ void PawOneCentre::xc_range(const SpeciesData& P, const double* rho, const std::
           }
         }
     }
+    // meta-GGA: tau in the directions with the core's share
+    if (mg)
+      for (int s = 0; s < ns; ++s)
+        for (int ix = 0; ix < nx; ++ix) {
+          double* o = trad.data() + (static_cast<std::size_t>(s) * nx + ix) * kBlock;
+          const double* y = P.ylm.data() + static_cast<std::size_t>(ix) * l2;
+          for (int kk = 0; kk < nk; ++kk) o[kk] = 0.0;
+          for (int LM = 0; LM < l1; ++LM) {
+            const double c = y[LM];
+            const double* tl = tau + s * sl1 + LM * sM;
+            for (int k = k0; k < k1; ++k) o[k - k0] += c * tl[k];
+          }
+          for (int k = k0; k < k1; ++k)
+            o[k - k0] = o[k - k0] / P.r2[k] + (core_tau ? (ns == 1 ? core_tau[k] : 0.5 * core_tau[k]) : 0.0);
+        }
     // the functional at every point: energy, v1 = d e / d n and h = (d e / d grad n) r^2 (theta part / sin theta)
     for (int ix = 0; ix < nx; ++ix) {
       double& e_ix = eix[ix];  // summed point by point, as over the whole mesh
       const double ist = 1.0 / P.sin_th[ix];
       for (int k = k0; k < k1; ++k) {
         const int kk = k - k0;
-        double n[2], g[6], v[2], h[6];
+        double n[2] = {0.0, 0.0}, g[6], v[2], h[6];
         for (int s = 0; s < ns; ++s) {
           n[s] = rad[(static_cast<std::size_t>(s) * nx + ix) * kHalo + (k - lo)] / P.r2[k] +
                  (ns == 1 ? core[k] : 0.5 * core[k]);
           if (gga_)
             for (int c = 0; c < 3; ++c) g[3 * s + c] = grad[((static_cast<std::size_t>(s) * 3 + c) * nx + ix) * kBlock + kk];
         }
-        const double e = paw_xc_point(ns, gga_, xc_, xc_lda_, n, g, P.r2[k], ist, v, h);
+        double e;
+        if (mg) {
+          double t[2], w[2];
+          for (int s = 0; s < ns; ++s) t[s] = trad[(static_cast<std::size_t>(s) * nx + ix) * kBlock + kk];
+          e = paw_mgga_point(ns, xc_, n, g, t, P.r2[k], ist, v, h, w);
+          for (int s = 0; s < ns; ++s) vt[(static_cast<std::size_t>(s) * nx + ix) * kBlock + kk] = w[s];
+        } else {
+          e = paw_xc_point(ns, gga_, xc_, xc_lda_, n, g, P.r2[k], ist, v, h);
+        }
         for (int s = 0; s < ns; ++s) {
           v1[(static_cast<std::size_t>(s) * nx + ix) * kBlock + kk] = v[s];
           if (gga_)
@@ -512,6 +604,17 @@ void PawOneCentre::xc_range(const SpeciesData& P, const double* rho, const std::
       }
     }
     if (!want_v) continue;
+    if (mg && vtau)
+      for (int s = 0; s < ns; ++s)
+        for (int ix = 0; ix < nx; ++ix) {
+          const double* vi = vt.data() + (static_cast<std::size_t>(s) * nx + ix) * kBlock;
+          const double* y = P.ylm.data() + static_cast<std::size_t>(ix) * l2;
+          for (int LM = 0; LM < l1; ++LM) {
+            const double c = P.ww[ix] * y[LM];
+            double* o = vtau + s * sl1 + LM * sM + k0;
+            for (int kk = 0; kk < nk; ++kk) o[kk] += c * vi[kk];
+          }
+        }
     // potentials projected onto the harmonics: v_LM = sum_ix w Y_LM v1 - div h
     for (int s = 0; s < ns; ++s)
       for (int ix = 0; ix < nx; ++ix) {
@@ -597,6 +700,44 @@ void PawOneCentre::part_density(const SpeciesData& P, const double* bpack, bool 
     }
 }
 
+void PawOneCentre::part_tau(const SpeciesData& P, const double* bpack, bool ae, double* tau) const {
+  const int M = P.mesh, l1 = P.l1, ns = nspin_, nh = P.nh;
+  const std::size_t sM = M, sl1 = static_cast<std::size_t>(l1) * M;
+  const std::vector<double>& kf = ae ? P.kfunc : P.ktfunc;
+  const std::vector<double>& rf = ae ? P.rfunc : P.rtfunc;
+  for (int s = 0; s < ns; ++s)
+    for (const Term& t : P.terms) {
+      const double b = bpack[(static_cast<std::size_t>(s) * nh + t.i) * nh + t.j];
+      if (std::fabs(b) < 1e-12) continue;
+      const double c = 0.5 * b * t.ap;
+      double* o = tau + s * sl1 + t.LM * sM;
+      const double* k_ = kf.data() + static_cast<std::size_t>(t.nmb) * M;
+      const double* r_ = rf.data() + static_cast<std::size_t>(t.nmb) * M;
+      for (int k = 0; k < M; ++k) o[k] += c * (k_[k] + t.kap * r_[k]);
+    }
+}
+
+void PawOneCentre::add_d1_tau(int a, const SpeciesData& P, bool ae, const double* vtau, std::vector<double>& d) const {
+  const int nm = nmax_, M = P.mesh, K = P.kkbeta;
+  const std::vector<double>& wk = P.sw_kk;
+  const std::size_t sM = M, sl1 = static_cast<std::size_t>(P.l1) * M;
+  const double sgn = ae ? 1.0 : -1.0;
+  const std::vector<double>& kf = ae ? P.kfunc : P.ktfunc;
+  const std::vector<double>& rf = ae ? P.rfunc : P.rtfunc;
+  for (int s = 0; s < nspin_; ++s)
+    for (const Term& t : P.terms) {
+      const double* vl = vtau + s * sl1 + t.LM * sM;
+      const double* k_ = kf.data() + static_cast<std::size_t>(t.nmb) * M;
+      const double* r_ = rf.data() + static_cast<std::size_t>(t.nmb) * M;
+      double integral = 0.0;
+      for (int k = 0; k < K; ++k) integral += wk[k] * (k_[k] + t.kap * r_[k]) * vl[k];
+      const double add = sgn * 0.5 * t.ap * integral;
+      double* dd = d.data() + (static_cast<std::size_t>(s) * natoms_ + a) * nm * nm;
+      dd[t.i * nm + t.j] += add;
+      if (t.j != t.i) dd[t.j * nm + t.i] += add;
+    }
+}
+
 double PawOneCentre::part_hartree(const SpeciesData& P, const double* rho, std::vector<double>& vh) const {
   // v_LM of the total charge, E_H = 1/2 sum_LM S_M[v_LM rho_LM]
   const int M = P.mesh, l1 = P.l1, ns = nspin_;
@@ -669,17 +810,23 @@ PawEnergy PawOneCentre::atom_terms(int a, const std::vector<double>& bec, std::v
   PawEnergy E;
   const SpeciesData& P = data_[atom_species_[a]];
   if (!P.paw) return E;
-  std::vector<double> bp, rho(static_cast<std::size_t>(nspin_) * P.l1 * P.mesh), vh, vxc;
+  std::vector<double> bp, rho(static_cast<std::size_t>(nspin_) * P.l1 * P.mesh), vh, vxc, tau, vtau;
   pack_becsum(a, bec, bp);
+  if (mgga_) tau.resize(rho.size());
   for (int part = 0; part < 2; ++part) {
     const bool ae = part == 0;
     std::fill(rho.begin(), rho.end(), 0.0);
     part_density(P, bp.data(), ae, rho.data());
+    if (mgga_) {
+      std::fill(tau.begin(), tau.end(), 0.0);
+      part_tau(P, bp.data(), ae, tau.data());
+    }
     const double eh = part_hartree(P, rho.data(), vh);
-    const double exc = xc_part(P, ae, rho, vxc, d != nullptr);
+    const double exc = xc_part(P, ae, rho, vxc, d != nullptr, mgga_ ? tau.data() : nullptr, &vtau);
     (ae ? E.hartree_ae : E.hartree_ps) += eh;
     (ae ? E.xc_ae : E.xc_ps) += exc;
     if (d) add_d1(a, P, ae, vxc.data(), vh.data(), *d);
+    if (d && mgga_) add_d1_tau(a, P, ae, vtau.data(), *d);
   }
   return E;
 }
@@ -900,7 +1047,8 @@ PawEnergy PawOneCentre::evaluate_device(const std::vector<double>& bec, std::vec
 void PawOneCentre::set_device(Device* dev, double share) {
   gpu_.reset();
   share_ = 1.0;
-  if (!dev || !active_) return;
+  // (meta-GGAs: the one-centre terms stay on the host's threads; the device kernels have no tau)
+  if (!dev || !active_ || mgga_) return;
   gpu_ = std::make_unique<PawXcDevice>(*dev, data_, nspin_, xc_, xc_lda_);
   const bool fast = dev->fp64_ratio() > 0 && dev->fp64_ratio() <= 4;
   slow_fp64_ = !fast;

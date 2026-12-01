@@ -13,7 +13,7 @@ cp -n "$QE"/pseudo/{B-PBE.upf,N-PBE.upf,S-PBE.upf,Mo-PBE.upf,Si_r.upf,Fe.pz-n-nc
 # from the PseudoDojo table downloaded on 28 Nov 2026 (~/loupdft_tables), if it is there
 DOJO=$HOME/loupdft_tables/pseudodojo_nc_sr04_pbe_standard_upf/files
 # (H and Al for the tests; the rest for the stress-test suite, tools/stress_suite.py)
-for el in H Al C Mg O Ga As Ba Ti Fe Ni Pt Li P Re; do [ -f "$DOJO/$el.upf" ] && cp -n "$DOJO/$el.upf" "$DST"/$el.dojo-sr04-pbe-standard.upf; done
+for el in H Al Si C Mg O Ga As Ba Ti Fe Ni Pt Li P Re; do [ -f "$DOJO/$el.upf" ] && cp -n "$DOJO/$el.upf" "$DST"/$el.dojo-sr04-pbe-standard.upf; done
 # ... and from the JTH 1.1 PAW table downloaded the same day
 JTH=$HOME/loupdft_tables/jth11_paw_pbe_standard_upf/files
 for el in Si Fe; do [ -f "$JTH/$el.upf" ] && cp -n "$JTH/$el.upf" "$DST"/$el.jth11-paw-pbe-standard.upf; done

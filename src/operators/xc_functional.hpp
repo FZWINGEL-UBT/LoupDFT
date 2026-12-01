@@ -75,6 +75,36 @@ LDFT_HD inline void xc_r2scan_c(double ra, double rb, double sigma, double tau, 
   db = dn - (1.0 + z) * (dz / rt);
 }
 
+// The kernels' tau is floored smoothly at a small fraction of the uniform gas's, t0 = kXcTauFloor tau_unif(rho):
+// tau_eff = tau above t0, t0 exp(tau / t0 - 1) below (continuous with its first derivative, positive). A
+// physical tau is far above t0 (tau / tau_unif = alpha + 5 s^2 / 3); the floor acts where a Fourier series
+// ripples below zero: a meta-GGA's core tau at a density cutoff that does not resolve it (the JTH PAW cores
+// need 43 to 63 Ha for theirs), or a mixed tau. A hard clamp at zero there made the energy rough in the atoms'
+// positions (LiF at 20 Ha: finite differences that never settled, forces 1.5e-4 Ha/Bohr off; 30 Nov 2026).
+// c_unif: tau_unif = c_unif rho^(5/3) of the density the tau belongs to (a spin's or the total). Returns
+// tau_eff and its derivatives with respect to tau and rho.
+constexpr double kXcTauFloor = 1e-4;
+
+template <class R>
+LDFT_HD inline R xc_tau_floor(R rho, R tau, R c_unif, R& dtau, R& drho) {
+  const R t0 = R(kXcTauFloor) * c_unif * (rho > R(0) ? pow(rho, R(5) / R(3)) : R(0));
+  if (tau >= t0) {
+    dtau = R(1);
+    drho = R(0);
+    return tau;
+  }
+  if (!(t0 > R(1e-300))) {
+    dtau = R(0);
+    drho = R(0);
+    return R(0);
+  }
+  const R u = tau / t0;
+  const R ex = exp(u - R(1));
+  dtau = ex;
+  drho = (R(5) / R(3)) * (t0 / rho) * ex * (R(1) - u);
+  return t0 * ex;
+}
+
 template <class R>
 LDFT_HD inline XcPointT<R> xc_point(int id, R ra, R rb, R saa, R sab, R sbb, R ta = R(0), R tb = R(0)) {
   constexpr bool dbl = std::is_same_v<R, double>;
@@ -87,8 +117,13 @@ LDFT_HD inline XcPointT<R> xc_point(int id, R ra, R rb, R saa, R sab, R sbb, R t
   if (rt <= vacuum || (!dbl && mgga)) return p;
   if (saa < R(0)) saa = R(0);
   if (sbb < R(0)) sbb = R(0);
-  if (ta < R(0)) ta = R(0);
-  if (tb < R(0)) tb = R(0);
+  // (each spin's tau floored at its own uniform gas's: (3/10) (6 pi^2)^(2/3) rho_s^(5/3))
+  R dta = R(1), dtb = R(1), dra = R(0), drb = R(0);
+  if (mgga) {
+    const R c6 = R(0.3) * pow(R(6) * R(3.14159265358979323846) * R(3.14159265358979323846), R(2) / R(3));
+    ta = xc_tau_floor(ra, ta, c6, dta, dra);
+    tb = xc_tau_floor(rb, tb, c6, dtb, drb);
+  }
 
   // ---- exchange ----
   if (ra > R(0.5) * vacuum) {
@@ -155,6 +190,12 @@ LDFT_HD inline XcPointT<R> xc_point(int id, R ra, R rb, R saa, R sab, R sbb, R t
   p.vsbb += ds;
   p.vta += dt;
   p.vtb += dt;
+  if (mgga) {
+    p.vra += p.vta * dra;
+    p.vrb += p.vtb * drb;
+    p.vta *= dta;
+    p.vtb *= dtb;
+  }
   return p;
 }
 
@@ -168,7 +209,11 @@ LDFT_HD inline XcPointT<R> xc_point_unpolarised(int id, R rho, R sigma, R tau = 
   const bool gga = xc_is_gga(id), mgga = xc_is_mgga(id);
   if (rho <= (mgga ? R(kXcMggaDensityThreshold) : R(kXcDensityThreshold)) || (!dbl && mgga)) return p;
   if (sigma < R(0)) sigma = R(0);
-  if (tau < R(0)) tau = R(0);
+  R dtt = R(1), dtr = R(0);
+  if (mgga) {
+    const R c3 = R(0.3) * pow(R(3) * R(3.14159265358979323846) * R(3.14159265358979323846), R(2) / R(3));
+    tau = xc_tau_floor(rho, tau, c3, dtt, dtr);
+  }
   R ex, dx, sx = R(0), tx = R(0);
   if constexpr (dbl) {
     if (mgga) xc_r2scan_x(rho, sigma, tau, ex, dx, sx, tx);
@@ -201,6 +246,10 @@ LDFT_HD inline XcPointT<R> xc_point_unpolarised(int id, R rho, R sigma, R tau = 
   p.vsaa = p.vsbb = R(2) * sx + sc;
   p.vsab = R(2) * sc;
   p.vta = p.vtb = tx + tc;
+  if (mgga) {
+    p.vra = p.vrb = p.vra + p.vta * dtr;
+    p.vta = p.vtb = p.vta * dtt;
+  }
   return p;
 }
 

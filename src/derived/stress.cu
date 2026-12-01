@@ -68,8 +68,9 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
   // ---- Hartree, local and core terms on the density sphere ----
   c64* rho_g = share ? share->rho_g : ar.alloc<c64>(ng);
   c64* vxc_g = share ? share->vxc_g : ar.alloc<c64>(ng);
+  c64* vtau_g = share ? share->vtau_g : ar.alloc<c64>(ng);
   if (!share || !share->have_fields) {
-    density_sphere_fields(dev_, grid_, ions_, potential_, rho, tau, rho_g, vxc_g);
+    density_sphere_fields(dev_, grid_, ions_, potential_, rho, tau, rho_g, vxc_g, vtau_g);
     if (share) share->have_fields = true;
   }
   const bool core = ions_.has_core();
@@ -147,6 +148,9 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
           double dc;
           table_eval(sv[t].rho_core, q, &dc);
           val += 4.0 * 3.14159265358979323846 * dc * (vxc_g[g].re * sre[t] + vxc_g[g].im * sim[t]);
+          // (the core's tau of a meta-GGA; vtau_g is zero without it)
+          table_eval(sv[t].tau_core, q, &dc);
+          val += 4.0 * 3.14159265358979323846 * dc * (vtau_g[g].re * sre[t] + vtau_g[g].im * sim[t]);
         }
         val /= q;
         for (int c = 0; c < 6; ++c) acc[c] += val * gg[c];
@@ -158,7 +162,7 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
   // ---- exchange-correlation ----
   {
     double d6[6];
-    potential_.xc().strain_derivative(rho, core ? ions_.rho_core_r() : nullptr, d6, tau);
+    potential_.xc().strain_derivative(rho, core ? ions_.rho_core_r() : nullptr, d6, tau, ions_.tau_core_r());
     if (ham_.has_tau()) {
       // the kinetic energy density under strain: d tau / d eps_ab = -delta_ab tau - T_ab
       double t6[6];

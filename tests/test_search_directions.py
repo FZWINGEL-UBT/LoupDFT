@@ -32,7 +32,10 @@ def cases():
     return {
         "sio_r2scan": (util.triclinic_sio(), dict(ecut=12.0, xc="r2scan", nbands=12)),
         "sio_pbe_double": (util.triclinic_sio(), dict(ecut=12.0, xc="pbe", nbands=12, precision="double")),
-        "lif_r2scan_kpoints": (util.lif(displace=0.03), dict(ecut=18.0, xc="r2scan", nbands=9, kpts=kpts, weights=weights)),
+        # (mgga_core_tau=0: F's core tau needs some 30 Ha; below that the unresolved core tau sits under the tau
+        # floor in places and the SCF slows; the case tests other things; 1 Dec 2026)
+        "lif_r2scan_kpoints": (util.lif(displace=0.03), dict(ecut=18.0, xc="r2scan", nbands=9, kpts=kpts, weights=weights,
+                                                            mgga_core_tau=0)),
         "li2_metal": (li2, dict(ecut=14.0, xc="pbe", smearing="marzari-vanderbilt", smearing_width=0.02)),
         "o2_triplet_r2scan": (o2, dict(ecut=22.0, xc="r2scan", nspin=2, smearing="gaussian", nbands=10,
                                        **{"smearing_width": 0.005, "start_mag:0": 0.5})),

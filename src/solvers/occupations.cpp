@@ -46,6 +46,11 @@ double entropy_term(Smearing s, double x) {
 
 }  // namespace
 
+double smearing_theta_derivative(Smearing s, double x) {
+  const double h = 1e-5;
+  return (theta(s, x + h) - theta(s, x - h)) / (2.0 * h);
+}
+
 Smearing smearing_from_name(const std::string& n) {
   if (n == "none" || n == "fixed" || n.empty()) return Smearing::None;
   if (n == "gaussian" || n == "gauss") return Smearing::Gaussian;

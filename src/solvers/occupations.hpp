@@ -18,6 +18,8 @@ namespace ldft {
 enum class Smearing { None, Gaussian, FermiDirac, MethfesselPaxton, MarzariVanderbilt };
 
 Smearing smearing_from_name(const std::string& name);
+// d theta / dx of the smearing's occupation function (central difference; ensemble direct minimisation)
+double smearing_theta_derivative(Smearing s, double x);
 
 struct Occupations {
   double fermi = 0.0;

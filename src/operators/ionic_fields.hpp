@@ -5,6 +5,7 @@
 //   V_loc(G)    = 4 pi / Omega sum_s S_s(G) [ vloc_sr_s(|G|) - Z_s exp(-G^2/4) / G^2 ]     (G != 0)
 //   V_loc(0)    = 4 pi / Omega sum_s N_s vloc_g0_s
 //   rho_core(G) = 4 pi / Omega sum_s S_s(G) rho_core_s(|G|)
+//   tau_core(G) = 4 pi / Omega sum_s S_s(G) tau_core_s(|G|)   (meta-GGAs: the core's kinetic energy density)
 //   rho_atom(G) = 1 / Omega sum_s S_s(G) rho_atom_s(|G|)
 // with the structure factor S_s(G) = sum_{a in s} exp(-i G.r_a).
 #pragma once
@@ -34,6 +35,11 @@ class IonicFields {
   const c64* rho_core_g() const { return rho_core_g_; }  // [ng]
   const c64* rho_atom_g() const { return rho_atom_g_; }  // [ng]
   const double* rho_core_r() const { return rho_core_r_; }  // [nfft]
+  // The core's kinetic energy density for meta-GGAs (FormFactors::tau_core): null without a core charge or
+  // when the convention is switched off (set_core_tau(false): the core enters rho and its gradient only).
+  const double* tau_core_r() const { return has_core_ && core_tau_ ? tau_core_r_ : nullptr; }
+  void set_core_tau(bool on) { core_tau_ = on; }
+  bool core_tau() const { return has_core_ && core_tau_; }
   bool has_core() const { return has_core_; }
 
   // The Ewald sum of the positions of the last update() (host, O(N^2)): computed on first use and kept
@@ -48,6 +54,9 @@ class IonicFields {
   c64* rho_core_g_;
   c64* rho_atom_g_;
   double* rho_core_r_;
+  c64* tau_core_g_;
+  double* tau_core_r_;
+  bool core_tau_ = true;
   bool has_core_ = false;
   mutable EwaldResult ewald_;
   mutable bool have_ewald_ = false;

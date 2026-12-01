@@ -49,9 +49,19 @@ LDFT_HD inline XcArgs xc_args(i64 r, i64 n, int nspin, bool gga, bool mgga, cons
   return x;
 }
 
+// tau + tau_core / nspin per spin (tau of one spin channel holds the total for nspin = 1), in the arena
+const double* with_core_tau(Device& dev, int nspin, i64 n, const double* tau, const double* tau_core) {
+  if (!tau || !tau_core) return tau;
+  double* t = dev.arena().alloc<double>(nspin * n);
+  const double f = nspin == 1 ? 1.0 : 0.5;
+  parallel_for(dev, nspin * n, [=] __device__(i64 i) { t[i] = tau[i] + f * tau_core[i % n]; });
+  return t;
+}
+
 }  // namespace
 
-double XcGrid::evaluate(const double* rho, const double* rho_core, double* vxc, const double* tau, double* vtau) {
+double XcGrid::evaluate(const double* rho, const double* rho_core, double* vxc, const double* tau, double* vtau,
+                        const double* tau_core) {
   const i64 n = grid_.nfft();
   const int nspin = nspin_;
   const int id = xc_id_;
@@ -64,6 +74,7 @@ double XcGrid::evaluate(const double* rho, const double* rho_core, double* vxc, 
   const double dvol = grid_.basis().lattice().volume() / static_cast<double>(n);
   ArenaScope scope(dev_.arena());
   Arena& ar = dev_.arena();
+  if (mgga) tau = with_core_tau(dev_, nspin, n, tau, tau_core);
 
   // total spin densities (valence + core / nspin)
   double* rt = ar.alloc<double>(nspin * n);
@@ -134,7 +145,8 @@ double XcGrid::evaluate(const double* rho, const double* rho_core, double* vxc, 
   return exc;
 }
 
-void XcGrid::strain_derivative(const double* rho, const double* rho_core, double* out6, const double* tau) {
+void XcGrid::strain_derivative(const double* rho, const double* rho_core, double* out6, const double* tau,
+                               const double* tau_core) {
   const i64 n = grid_.nfft();
   const int nspin = nspin_;
   const int id = xc_id_;
@@ -146,6 +158,7 @@ void XcGrid::strain_derivative(const double* rho, const double* rho_core, double
   const double dvol = grid_.basis().lattice().volume() / static_cast<double>(n);
   ArenaScope scope(dev_.arena());
   Arena& ar = dev_.arena();
+  if (mgga) tau = with_core_tau(dev_, nspin, n, tau, tau_core);
   double* rt = ar.alloc<double>(nspin * n);
   parallel_for(dev_, nspin * n, [=] __device__(i64 i) {
     rt[i] = rho[i] + (have_core ? rho_core[i % n] / nspin : 0.0);

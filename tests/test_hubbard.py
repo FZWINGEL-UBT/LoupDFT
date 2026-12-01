@@ -385,7 +385,10 @@ def test_a_missing_shell_is_refused():
 
 GAMMA_CASES = {
     # name: structure, bands, cutoff, functional, nspin, U parameters, smearing width
-    "lif_r2scan": (lambda: util.lif(displace=0.03), 10, 18.0, "r2scan", 1, {"hubbard_u:1": 0.2, "hubbard_shell:1": "2P"}, 0.0),
+    # (mgga_core_tau=0: F's core tau needs some 30 Ha; below that the unresolved core tau sits under the tau
+    # floor in places and the SCF slows; the case tests other things; 1 Dec 2026)
+    "lif_r2scan": (lambda: util.lif(displace=0.03), 10, 18.0, "r2scan", 1,
+                   {"hubbard_u:1": 0.2, "hubbard_shell:1": "2P", "mgga_core_tau": 0}, 0.0),
     "lif_pbe_double": (lambda: util.lif(displace=0.03), 10, 18.0, "pbe", 1, {"hubbard_u:1": 0.2, "hubbard_shell:1": "2P"}, 0.0),
     "fe2_spin": (fe2, 24, 20.0, "lda_pz", 2, HUB, 0.05),
     "lif_ortho": (lambda: util.lif(displace=0.03), 10, 18.0, "pbe", 1,

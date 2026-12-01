@@ -112,4 +112,44 @@ LDFT_HD inline R paw_xc_point(int ns, bool gga, int xc, int xc_lda, const R* n, 
   return e;
 }
 
+// The meta-GGA (r2SCAN) at one point of a one-centre grid, on the host: n, g and h as paw_xc_point, t[s] the
+// spin kinetic energy densities with their share of the core's (t[0]: the total for ns = 1); vt[s] = d e / d t_s.
+// Nothing where the total density is at or below 1e-10 (the pseudo part's negative densities included).
+inline double paw_mgga_point(int ns, int xc, const double* n, const double* g, const double* t, double r2, double ist,
+                             double* v, double* h, double* vt) {
+  for (int s = 0; s < ns; ++s) {
+    v[s] = vt[s] = 0.0;
+    h[3 * s] = h[3 * s + 1] = h[3 * s + 2] = 0.0;
+  }
+  if (ns == 1) {
+    if (n[0] <= 1e-10) return 0.0;
+    const double sigma = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
+    const XcPoint p = xc_point_unpolarised(xc, n[0], sigma, t[0]);
+    v[0] = p.vra;
+    vt[0] = p.vta;
+    const double v2 = (p.vsaa + 0.5 * p.vsab) * r2;
+    h[0] = v2 * g[0];
+    h[1] = v2 * g[1];
+    h[2] = v2 * g[2] * ist;
+    return p.e;
+  }
+  if (n[0] + n[1] <= 1e-10) return 0.0;
+  const double* ga = g;
+  const double* gb = g + 3;
+  const double saa = ga[0] * ga[0] + ga[1] * ga[1] + ga[2] * ga[2];
+  const double sab = ga[0] * gb[0] + ga[1] * gb[1] + ga[2] * gb[2];
+  const double sbb = gb[0] * gb[0] + gb[1] * gb[1] + gb[2] * gb[2];
+  const XcPoint p = xc_point(xc, n[0], n[1], saa, sab, sbb, t[0], t[1]);
+  v[0] = p.vra;
+  v[1] = p.vrb;
+  vt[0] = p.vta;
+  vt[1] = p.vtb;
+  for (int c = 0; c < 3; ++c) {
+    const double f = (c == 2 ? ist : 1.0) * r2;
+    h[c] = (2.0 * p.vsaa * ga[c] + p.vsab * gb[c]) * f;
+    h[3 + c] = (2.0 * p.vsbb * gb[c] + p.vsab * ga[c]) * f;
+  }
+  return p.e;
+}
+
 }  // namespace ldft
