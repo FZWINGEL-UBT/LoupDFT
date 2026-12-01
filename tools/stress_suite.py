@@ -297,8 +297,13 @@ def system(case, st, xc, *, sym=False, basis_cell=None):
     return System(ecut=case.ecut, xc=xc, nspin=case.nspin, basis_cell=basis_cell, **mesh, **case.build, **st)
 
 
-def energy(case, st, xc, basis_cell=None):
+def energy(case, st, xc, basis_cell=None, source=None):
     with system(case, st, xc, basis_cell=basis_cell) as s:
+        if source is not None:
+            try:
+                s.adopt(source)
+            except Exception:  # (adopt applies to fresh mixed-precision systems without ultrasoft sets)
+                pass
         r = s.scf(**TIGHT, **case.run)
         if not r["converged"]:
             raise RuntimeError(f"SCF not converged ({r['iterations']} steps)")
@@ -368,13 +373,19 @@ def check_stress_dirs(case, xc, st, sig, vol, rng, isotropic=True):
         dirs.append(("dE/dV vs -tr(sigma)/3", np.eye(3)))
     e = rng.standard_normal((3, 3))
     dirs.append(("stress vs 5-point FD", 0.5 * (e + e.T) / np.abs(e).max()))
-    for label, e in dirs:
-        def qs(h):
-            return (energy(case, cell_of(st, strained(st["cell"], h * e)), xc, basis_cell=st["cell"]) -
-                    energy(case, cell_of(st, strained(st["cell"], -h * e)), xc, basis_cell=st["cell"])) / (2 * h)
-        de = richardson(qs)
-        report(case, xc, label, abs(de / vol + (sig * e).sum()), S_BOUND,
-               f"sigma:e {(sig * e).sum():+.2e} Ha/Bohr^3")
+    # the strained cells start from the unstrained cell's converged state (System.adopt; cold where it
+    # does not apply): LiFePO4 with U, cold, left a strained cell unconverged after 300 steps
+    with system(case, st, xc, basis_cell=st["cell"]) as ref:
+        r0 = ref.scf(**TIGHT, **case.run)
+        for label, e in dirs:
+            def qs(h):
+                return (energy(case, cell_of(st, strained(st["cell"], h * e)), xc, basis_cell=st["cell"],
+                               source=ref if r0["converged"] else None) -
+                        energy(case, cell_of(st, strained(st["cell"], -h * e)), xc, basis_cell=st["cell"],
+                               source=ref if r0["converged"] else None)) / (2 * h)
+            de = richardson(qs)
+            report(case, xc, label, abs(de / vol + (sig * e).sum()), S_BOUND,
+                   f"sigma:e {(sig * e).sum():+.2e} Ha/Bohr^3")
 
 
 def check_stress(case, xc, seed):

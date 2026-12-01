@@ -112,11 +112,24 @@ std::vector<PackedLabel> System::label_packed(const std::vector<std::vector<Vec3
   std::vector<Occupations> occ(F);
   int it = 0, repeats = 0;
   bool all = false;
+  // A frame that has converged is done: its potential stays, its bands weigh nothing in the eigensolver's
+  // tests and leave its search block (shrink), and its energy is not evaluated again.
+  std::vector<char> done(F, 0);
+  bool any_done = false;
+  bool fractional = false;  // a partly filled band in a frame still running (ScfDriver: no shrink then)
+  auto worst_active = [&]() {
+    double v = 0.0;
+    for (int f = 0; f < F; ++f)
+      if (!done[f]) v = std::max(v, err[f]);
+    return v;
+  };
   for (it = 1; it <= opt.max_iter && !all; ++it) {
     hp.set_potential(veff, vtau);
     EigenOptions eo;
     eo.max_iter = it == 1 ? 2 * opt.eig_iter : opt.eig_iter;
-    const double worst = *std::max_element(err.begin(), err.end());
+    const double worst = worst_active();
+    // (ScfDriver's rule: the narrower search block with integer occupations; and for the frames done)
+    eo.shrink = !eig_weight.empty() && (any_done || (!fractional && opt.shrink == 1) || opt.shrink == 2);
     eo.tol = it == 1 ? 1e-2 : std::min(1e-2, std::max(opt.eig_tol_floor, opt.eig_tol_factor * worst));
     if (!eig_weight.empty()) eo.weights = &eig_weight;
     if (opt.precond != 0 && (smear == Smearing::None || opt.precond == 2)) eo.precond_eta = opt.precond_eta;
@@ -129,6 +142,7 @@ std::vector<PackedLabel> System::label_packed(const std::vector<std::vector<Vec3
     const double eig_needed = std::max(opt.eig_tol_floor, std::min(0.1 * std::sqrt(opt.etol), opt.rtol));
     const std::vector<double>& eps = solver.eigenvalues();
     eig_weight.assign(static_cast<std::size_t>(F) * nk * nb, 0.0);
+    fractional = false;
     for (int f = 0; f < F; ++f) {
       const std::vector<double> ef(eps.begin() + static_cast<i64>(f) * nk * nb, eps.begin() + static_cast<i64>(f + 1) * nk * nb);
       occ[f] = compute_occupations(ef, kweight, 1, nb, nelec, smear, opt.width);
@@ -136,13 +150,16 @@ std::vector<PackedLabel> System::label_packed(const std::vector<std::vector<Vec3
         for (int b = 0; b < nb; ++b) {
           const std::size_t i = static_cast<std::size_t>(f) * nk * nb + static_cast<std::size_t>(k) * nb + b;
           w[i] = kweight[k] * occ[f].occ[static_cast<std::size_t>(k) * nb + b];
-          eig_weight[i] = std::min(1.0, std::fabs(occ[f].occ[static_cast<std::size_t>(k) * nb + b]) / 2.0);
+          const double o = occ[f].occ[static_cast<std::size_t>(k) * nb + b];
+          eig_weight[i] = done[f] ? 0.0 : std::min(1.0, std::fabs(o) / 2.0);
+          if (!done[f] && o > 1e-12 && o < 2.0 - 1e-12) fractional = true;
         }
     }
     dev->upload(d_w, w.data(), w.size() * sizeof(double));
     dp.build(solver.psi(), d_w, nb, rho_out, tau_out);
     all = true;
     for (int f = 0; f < F; ++f) {
+      if (done[f]) continue;
       const double* ri = rho_in + f * n;
       const double* ro = rho_out + f * n;
       const double* vf = veff + f * n;
@@ -175,7 +192,10 @@ std::vector<PackedLabel> System::label_packed(const std::vector<std::vector<Vec3
       out[f].energy = e;
       out[f].rho_err = err[f];
       out[f].converged = conv;
+      out[f].iterations = it;
       e_prev[f] = e;
+      done[f] = conv ? 1 : 0;
+      any_done = any_done || conv;
       all = all && conv;
     }
     if (all) break;
@@ -185,11 +205,12 @@ std::vector<PackedLabel> System::label_packed(const std::vector<std::vector<Vec3
     }
     // the density error is the eigenvectors': solve further at this potential before anything is mixed
     // (ScfDriver's repeated steps, at most three in a row)
-    const double worst_now = *std::max_element(err.begin(), err.end());
+    const double worst_now = worst_active();
     const bool repeat = opt.eig_noise_ratio > 0.0 && repeats < 3 && er.max_residual > opt.eig_tol_floor &&
                         er.max_residual > opt.eig_noise_ratio * worst_now;
     repeats = repeat ? repeats + 1 : 0;
     for (int f = 0; f < F; ++f) {  // the next input densities and potentials
+      if (done[f]) continue;
       double* ri = rho_in + f * n;
       if (!repeat) {
         grid->r_to_g(ri, xin);
@@ -202,17 +223,17 @@ std::vector<PackedLabel> System::label_packed(const std::vector<std::vector<Vec3
       po[f]->compute(ri, veff + f * n, mgga ? tau_in + f * n : nullptr, mgga ? vtau + f * n : nullptr);
     }
   }
-  for (int f = 0; f < F; ++f) out[f].iterations = std::min(it, opt.max_iter);
   last_packed_h_ = hp.napply();
   if (!want_forces) return out;
-  // forces per frame, one at a time: its own projector table and Hamiltonian on the frame's channel
+  // forces per frame, one at a time: one projector set moved from frame to frame, one Hamiltonian
   const c64* psi = solver.psi();
+  NonlocalProjectors nl_f(*dev, wb, *tables, species, *at[0], false, 1);
+  Hamiltonian h_f(*dev, *wfft, nl_f, 1);
+  h_f.set_tau_form(params.tau_gradient_form == 0);
   for (int f = 0; f < F; ++f) {
     if (!out[f].converged) continue;
     ArenaScope fs(dev->arena());
-    NonlocalProjectors nl_f(*dev, wb, *tables, species, *at[f], false, 1);
-    Hamiltonian h_f(*dev, *wfft, nl_f, 1);
-    h_f.set_tau_form(params.tau_gradient_form == 0);
+    nl_f.update(*at[f]);
     h_f.set_potential(veff + f * n, mgga ? vtau + f * n : nullptr);
     Forces fo(*dev, *grid, *io[f], *po[f], h_f, *at[f], *tables);
     const ForceTerms t = fo.compute(psi + static_cast<i64>(f) * nk * nb * npw, d_w + static_cast<i64>(f) * nk * nb, nb,

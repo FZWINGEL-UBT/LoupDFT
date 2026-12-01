@@ -297,6 +297,9 @@ def adopt_cases():
         "o2_triplet": (o2, dict(ecut=22.0, xc="pbe", nspin=2, smearing="gaussian", nbands=10),
                        {"smearing_width": 0.005, "start_mag:0": 0.5}),
         "sio_gamma_r2scan": (util.triclinic_sio(), dict(ecut=12.0, xc="r2scan", nbands=12), {}),
+        # DFT+U: the Hubbard occupations of the carried wavefunctions start the potential
+        "lif_hubbard": (util.lif(displace=0.02), {"ecut": 18.0, "kmesh": (2, 2, 2), "symmetry": False, "xc": "pbe",
+                                                  "nbands": 10, "hubbard_u:1": 0.2, "hubbard_shell:1": "2P"}, {}),
     }
 
 

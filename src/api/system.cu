@@ -674,8 +674,11 @@ void System::adopt(System& src) {
   LDFT_REQUIRE(params.nspin == src.params.nspin && nbands == src.nbands && atom_species == src.atom_species &&
                    species.size() == src.species.size() && std::fabs(nelec - src.nelec) < 1e-10,
                "adopt: the systems differ in atoms, spin channels, electrons or bands");
-  LDFT_REQUIRE(!hubbard && !src.hubbard && !ultrasoft && !src.ultrasoft,
-               "adopt is not built for Hubbard shells or ultrasoft data sets");
+  LDFT_REQUIRE(!ultrasoft && !src.ultrasoft, "adopt is not built for ultrasoft data sets");
+  LDFT_REQUIRE(static_cast<bool>(hubbard) == static_cast<bool>(src.hubbard) &&
+                   (!hubbard || (hubbard_shell_index == src.hubbard_shell_index &&
+                                 hubbard_u_species == src.hubbard_u_species)),
+               "adopt: the systems differ in their Hubbard shells");
   for (std::size_t i = 0; i < species.size(); ++i)
     LDFT_REQUIRE(species[i].path == src.species[i].path, "adopt: different pseudopotentials");
   LDFT_REQUIRE(!gamma_real || src.gamma_real, "adopt: real wavefunctions cannot start from complex ones");

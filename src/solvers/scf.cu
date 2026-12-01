@@ -415,6 +415,12 @@ void ScfDriver::seed_from_waves(const std::vector<double>& weight) {
   dev_.upload(d_weight_, weight.data(), weight.size() * sizeof(double));
   orthonormalize(dev_, solver32_->psi(), ham_.nks(), nb, ham_.basis().npw_pad(), ham_.basis().gamma_half());
   density_.build(solver32_->psi(), d_weight_, nb, rho_out_, tau_out_);
+  if (hubbard_) {  // DFT+U: the Hubbard occupations of the seeded wavefunctions start the potential
+    std::vector<double> ns;
+    hubbard_->occupations(solver32_->psi(), d_weight_, nb, ns);
+    hubbard_->symmetrize(ns);
+    ns_last_ = ns;
+  }
   moved_ = true;
   have_waves_ = true;
   waves_single_ = true;

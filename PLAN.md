@@ -2558,15 +2558,13 @@ projectors (tests/test_hubbard.py, test_ultrasoft.py, test_paw.py; full suite on
 Done since the list of the night before: the narrower search block, the Ewald pair sums, zero-weight
 bands, Hubbard shells with real wavefunctions, molecules in the timing set. Open, with the measurements
 that exist:
-- The search directions on metals (section 9): the diagonal costs steps on perfect-crystal Li54 and helps
-  iron; a rule that tells them apart is missing (two were tried).
-- r2SCAN evaluated once per symmetry orbit of grid points (eighth review: 3.7% of a whole calculation at
-  twelve times the cutoff, 1.5% at four times).
+- (Done 1 Dec 2026: the search directions on metals, a rule by d- and f-block species; section 9.)
+- (Done 1 Dec 2026: the functional evaluated once per symmetry orbit of grid points, `xc_orbits`.)
 - Field transforms on the grid of the primitive translations (eighth review: a 64^3 field of an fcc
   crystal in its cubic cell on 64 x 32 x 32 points, 2.5 to 3.1 times on the transform chain; not yet in an
   SCF).
-- Projector columns updated only for the atoms that moved (eighth review: 12.8 -> 3.7 ms on Si64, for
-  workflows that move one atom at a time). (The Ewald phases factored by Miller axis are in.)
+- (Done 1 Dec 2026: projector columns updated only for the atoms that moved.) (The Ewald phases factored
+  by Miller axis are in.)
 - Occupation searches that skip saturated smearing tails (seventh review: 27 -> 9 ms for 51200 states on a
   CPU), a spin sector seeded for molecules (seventh review, needs a known moment).
 - Folding (`loupdft/folding.py`; `fold=True` in the ASE calculator, off by default because the electronic
@@ -2587,16 +2585,14 @@ that exist:
 - For ten times more on disordered cells the ninth review's budget is the measure: 0.17 s (Si64) and
   0.07 s (LiF64) would be left for the whole electronic solution, and a restart at identical positions
   already takes 0.44 and 0.83 s. Its proposals: a localised representation of the occupied space for
-  large gapped systems (first measure how small a local representation reproduces density and tau of
-  converged 64-, 216- and 512-atom cells), and for trajectories one occupied-state check that shares its
-  work with forces and stress.
+  large gapped systems (measured 1 Dec 2026, section 9: cut SCDM orbitals need 60 to 90% of a 64-atom LiF
+  cell per orbital for density errors of 1e-4 to 1e-5, and more in Si; not built), and for trajectories
+  one occupied-state check that shares its work with forces and stress.
 
-### Precision programme (second review), not done
+### Precision programme (second review): done 1 Dec 2026
 
-- Raw net forces and failed starts in a scorecard; translations of molecules by fractions of a grid step.
-- A final residual from a Hamiltonian rebuilt at the output density and tau.
-- Core-corrected pseudopotentials with r2SCAN: a convention to qualify (section 5).
-- r2SCAN with vacuum below a density error of 1e-8 (section 8).
+The scorecard, the final residual at the output density, the qualified core-tau convention and r2SCAN
+molecules below a density error of 1e-9: section 9, "The plan's open items (1 Dec 2026)".
 
 ## 11. The build against the blueprint (state of 30 Nov 2026)
 
@@ -2625,12 +2621,12 @@ Sections 4, 9 and 10 hold the evidence.
 | --- | --- |
 | Static VRAM arena, no allocation per step | built (`src/core/arena.*`; a checked mode for compute-sanitizer since 29 Nov) |
 | Unified padded [N_kspin, N_band_pad, N_pw_pad] layout | built (the L2 plane-wave layout) |
-| Multi-structure batching | partly: several systems at once from host threads (`loupdft.concurrent`), not packed into one launch |
+| Multi-structure batching | built: frames of one cell packed as channels of one Hamiltonian (`System.label_packed`, 1 Dec 2026: one projector product, one batch of transforms, one LOBPCG solve and one density pass for all frames; norm-conserving, one spin, no symmetry; section 9, "The plan's open items"), and several different systems at once from host threads (`loupdft.concurrent`) |
 | (not in the blueprint) k-points beyond the card's memory | built as windows of k-points with the wavefunctions in host memory (`k_window`, section 9): energies only, norm-conserving. A deviation from "100% VRAM-resident", approved by the owner on 30 Nov for the ACWF meshes |
-| CUDA Graphs | not built: between launches the host still reads eigenvalues and solves small factorisations |
+| CUDA Graphs | built as an option (`cuda_graphs`, off by default): the H product is captured and replayed. It gains 0 to 2.6% on label-sized cells (section 9, 1 Dec 2026): the host's reads between the solver's steps (eigenvalues, small factorisations) are where these cells wait, and they stay |
 | Pruned FFTs with the V_loc psi product fused | built with cuFFT and generated register kernels for the x transforms (cuFFTDx not approved) |
 | Fused PBE and r2SCAN XC kernels in FP64 | built (generated), gated against Libxc 7 |
-| Reciprocal / real-space projector dispatch | partly: reciprocal-space projectors only |
+| Reciprocal / real-space projector dispatch | built as an option for real wavefunctions at Gamma with norm-conserving sets (`rs_projectors`, King-Smith masked; 1 Dec 2026, section 9); reciprocal projectors elsewhere and for forces and stress |
 
 ### Track 3: precision
 

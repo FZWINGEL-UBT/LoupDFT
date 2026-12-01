@@ -29,8 +29,7 @@ RUN = dict(scf_etol=1e-8, scf_rtol=1e-7, scf_max_iter=100)
 
 def cases():
     return {
-        "si8_k222_pbe": (scorecard.supercell(util.silicon(), (2, 2, 2)) if False else util.silicon(),
-                         dict(ecut=15.0, xc="pbe", kmesh=(2, 2, 2))),
+        "si2_k222_pbe": (util.silicon(), dict(ecut=15.0, xc="pbe", kmesh=(2, 2, 2))),
         "lif2_k222_r2scan": (util.lif(), dict(ecut=18.0, xc="r2scan", kmesh=(2, 2, 2))),
         "h2o_gamma_pbe": (scorecard.water(), dict(ecut=40.0, xc="pbe", kmesh=(1, 1, 1), real_gamma=0)),
         "ch4_gamma_r2scan": (scorecard.methane(), dict(ecut=40.0, xc="r2scan", kmesh=(1, 1, 1), real_gamma=0)),
@@ -49,7 +48,10 @@ def frames(st, nf, amp=0.01, seed=7):
 
 
 def packed(st, build, fr):
+    # the frames' buffers live in the system's arena: room for all of them
     with System(**build, symmetry=False, **st) as s:
+        one = s.get_d("arena_mb")
+    with System(**build, symmetry=False, arena_mb=int((len(fr) + 2) * one), **st) as s:
         s.set(**RUN)
         t0 = time.perf_counter()
         out = s.label_packed(fr, forces=True)
