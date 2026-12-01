@@ -100,8 +100,19 @@ def main():
     ap.add_argument("regime", choices=sorted(REGIMES))
     ap.add_argument("--steps", type=int, default=100)
     ap.add_argument("--no-derivatives", action="store_true")
+    # The full regimes ask for arenas of 60 (R1) to 117 GB (R3B); --small runs each at a size a 20 GB card
+    # holds (R1 on 4x4x4 k-points, R2 a 2x2 five-layer slab, R3A/R3B 2x2x2 cells less one Li) and reports
+    # the arena's estimate against its high water, the measure of what the full size needs.
+    ap.add_argument("--small", action="store_true")
     a = ap.parse_args()
     make, build, run = REGIMES[a.regime]
+    if a.small:
+        if a.regime == "R1":
+            build = {**build, "kmesh": (4, 4, 4)}
+        elif a.regime == "R2":
+            make = lambda: pt111(n=2)  # noqa: E731
+        else:
+            make = lambda: licoo2(reps=(2, 2, 2))  # noqa: E731
     st = make()
     nat = len(st["atom_species"])
     t0 = time.time()
@@ -130,6 +141,8 @@ def main():
             disp = d3(st["cell"], numbers, st["frac"], "pbe")
             print(f"{a.regime}: D3(BJ) {disp['energy']:.6f} Ha with forces and stress, {time.time() - t0:.2f} s (CPU)",
                   flush=True)
+        print(f"{a.regime}: arena reserved {s.get_d('arena_mb'):.0f} MiB (the estimate), high water "
+              f"{s.get_d('arena_high_mb'):.0f} MiB", flush=True)
         print(s.profile())
 
 
