@@ -2225,6 +2225,10 @@ murphy (RTX 4000 Ada, `sm_89`).
   cells with vacuum whose material spans the cell (tests/test_eig_iter_slab.py: engaged on a slab, bulk
   Al unchanged). Pt(111)+CO under mixing variants (leeloo): `mix_ldos` 39,
   `mix_alpha` 0.3 47, `mix_history` 12 34, smearing 0.02 Ha 34 (another free energy), `eig_iter` 6 39.
+  Evening (leeloo): alpha 0.15 with history 12 59 (the cathode's setting does not carry over), alpha 0.2
+  history 12 eig_iter 6 56, history 12 eig_iter 6 34; tighter eigensolves (`eig_tol_factor` 0.03 / 0.01,
+  `eig_iter` 8 / 10, history 12) 35 to 36, and with smearing 0.02 30. The eigensolver's accuracy is not
+  what holds Pt+CO above the gate.
   **The gate of 20 steps is still missed by all three cases** (best: Al(100) 14 with `eig_iter_slab` 6,
   Al/SiO2 20, Pt+CO 34). `eig_iter_slab` stays off by default: it leaves Pt+CO's steps where they are and
   adds H applications to every one of them; the Al slabs gain from it.
@@ -2238,13 +2242,35 @@ murphy (RTX 4000 Ada, `sm_89`).
   | --- | --- | --- | --- |
   | R1: NiO AFM-I, r2SCAN PAW, 4x4x4 k (18 irreducible) | 16 atoms, 135 bands | converged, 16 steps, 65 s; forces and stress 1.3 s | 17.6 / 9.5 GB |
   | R2: Pt(111) 2x2x5 + 15 A vacuum, PBE PAW + D3 | 20 atoms, 4 k | converged, 31 steps, 38 s; D3 0.16 s (CPU) | 6.6 / 4.4 GB |
-  | R3A: LiCoO2 2x2x2 less one Li, PBE PAW, Gamma | 95 atoms, 537 bands | not converged in 80 steps (drho 2.9e-4) | 6.8 / 2.6 GB |
-  | R3B: the same, r2SCAN PAW | 95 atoms | not converged in 80 steps (drho 1.3e-4) | 8.4 / 3.6 GB |
+  | R3A: LiCoO2 2x2x2 less one Li, PBE PAW, Gamma | 95 atoms, 537 bands | converged, 49 steps, 44 s; forces and stress 0.4 s (`a038d72`) | 6.8 / 3.0 GB |
+  | R3B: the same, r2SCAN PAW | 95 atoms | converged, 53 steps, 80 s; forces and stress 0.8 s | 8.4 / 4.0 GB |
+  | R3A at 4x2x2 less one Li (murphy, `arena_mb` 18500) | 191 atoms, 1074 bands | converged, 54 steps, 228 s; forces and stress 1.0 s | 24.7 / 9.6 GB |
 
   The high water is 40 to 67% of the estimate. By it the full R1 needs about 32 GB (Colab's A100 would
   hold it with an explicit `arena_mb`), R2 about 60 GB, R3A and R3B 40 to 60 GB: an 80 GB card. The
-  reduced R3A and R3B do not converge in 80 steps (Gaussian smearing 0.005 Ha on a cathode with a Li
-  vacancy, Co 3d): the full regimes would first need that SCF solved. Open.
+  reduced R3A and R3B first did not converge in 80 steps (Gaussian smearing 0.005 Ha on a cathode with a
+  Li vacancy, Co 3d). They are slow, not stuck (leeloo and murphy, 1 Dec evening, 150 steps allowed):
+
+  | setting | R3A steps | R3B steps |
+  | --- | --- | --- |
+  | defaults (automatic alpha, history 8) | 128 | 127 |
+  | `mix_ldos` 1 | 128 (already on) | 127 |
+  | history 12 | 74 | 72 |
+  | alpha 0.2 | 64 | 67 |
+  | alpha 0.2, history 12 / 20 | 65 / 80 | |
+  | **alpha 0.15, history 12** (now the regimes' setting) | **49** | **53** |
+  | alpha 0.1, history 12 | 55 | |
+  | smearing 0.01 Ha (another free energy) | 51 | 47 |
+  | spin-polarised, start moment 0.2 / 0.05 on Co | diverges from step 3 (F jumps by 2e4 Ha), not converged in 150 | not converged in 150 (\|m\| 78) |
+
+  The non-spin state is the regimes' (the blueprint asks no moment of LiCoO2); the spin-polarised start
+  is unstable at the default magnetisation mixing (`mix_alpha_mag` 1.0) and was not pursued. The full R3A (383 atoms, 2149
+  bands, 89056 plane waves; estimate 95 GB) was tried in a 19.5 GB arena on murphy with CheFSI, since by
+  the 191-atom high water (39% of its estimate) it might fit: the System built, but no SCF step had
+  finished after 115 minutes, the GPU at 100% load and 52 W (a single-block kernel, not the 130 W of real
+  work; ptrace is closed on murphy, so where is not known). Stopped at the owner's request to free the
+  workstations. Open: why CheFSI at 2149 bands stalls (the 95- and 191-atom runs use LOBPCG), and the full
+  sizes on an 80 GB card.
 
 **Throughput**
 - **CUDA Graphs** (`a508492`, `cuda_graphs`, off by default): the H product is captured as a graph the
@@ -2830,7 +2856,9 @@ Track 5 is not a build item. Section 9 records measurements in place of the mode
 
 The blueprint's four PAW regimes have not been run at full size (1 Dec 2026, section 9): their arenas
 (by the high water of reduced runs, 32 to 60 GB) need an 80 GB card. Reduced versions ran on a 20 GB card:
-R1 and R2 converge (16 and 31 steps); the 95-atom R3A and R3B do not converge in 80 steps.
+R1 and R2 converge (16 and 31 steps); the 95-atom R3A and R3B converge in 49 and 53 steps with
+`mix_alpha` 0.15 and history 12, and R3A at 191 atoms in 54; the full 383-atom R3A stalled in its first
+step under CheFSI in a 19.5 GB arena (section 9).
 
 ### Track 6: build or reuse
 
