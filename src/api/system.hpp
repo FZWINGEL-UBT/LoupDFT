@@ -56,6 +56,7 @@ struct SystemParams {
   int rho_real_fft = 1;               // real-to-complex transforms of the density grid's fields (0: complex)
   int table_cache = 1;                // radial tables of known species from the process's cache (0: built anew)
   int search_metric = 2;              // Lobpcg::set_search_metric (the single-precision solver)
+  int xc_orbits = 1;                  // the functional once per orbit of grid points (XcGrid::set_orbits)
   int sym_orbits = 1;                 // density symmetrisation by orbits of the sphere (0: the group sum)
   double gemm_emulation_work = 0.0;   // mode 3: emulate products of at least this many real
                                       // multiplications; 0: measured on the device

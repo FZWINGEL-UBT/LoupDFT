@@ -18,6 +18,7 @@
 // than they are converged to (tests/test_mgga.py).
 #pragma once
 #include "core/device.hpp"
+#include "crystal/symmetry.hpp"
 #include "operators/rho_grid.hpp"
 
 namespace ldft {
@@ -33,6 +34,15 @@ class XcGrid {
   void set_alpha_reg(bool on) { alpha_reg_ = on; }
   bool alpha_reg() const { return alpha_reg_; }
   double vtau_floor() const { return vtau_floor_; }
+  // Evaluate the functional once per orbit of grid points under the operations of sym that map the grid
+  // onto itself (the speed list's "r2SCAN once per symmetry orbit": the eighth review measured the point
+  // kernel at 3.7% of a whole calculation at twelve times the cutoff, 1.5% at four times). The inputs are
+  // symmetric (a symmetrised density and tau, a symmetric core), so the energy density and the scalar
+  // derivatives d e / d rho, d e / d sigma, d e / d tau are equal on an orbit; the vectors whose
+  // divergence enters the potential take each point's own gradient. Persistent arena memory (call at
+  // set-up, once); used where the orbits number less than 0.8 of the points. Not for the stress.
+  void set_orbits(const Symmetry& sym);
+  int norbits() const { return norb_; }  // 0: every point evaluated
   bool needs_tau() const;
   // Writes vxc[nspin][nfft] and vtau[nspin][nfft] (each if not null) and returns E_xc (Ha). rho_core may
   // be null. A meta-GGA functional called without tau uses the estimate tau_unif + tau_W of each spin
@@ -59,6 +69,10 @@ class XcGrid {
   int xc_id_, nspin_;
   double vtau_floor_ = -0.9;
   bool alpha_reg_ = false;
+  int norb_ = 0;
+  i32* d_orbit_of_ = nullptr;  // [nfft]
+  i32* d_rep_ = nullptr;       // [norb]: a point of each orbit
+  double* d_count_ = nullptr;  // [norb]: its points
 };
 
 }  // namespace ldft

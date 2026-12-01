@@ -23,7 +23,7 @@ bool build_time_key(const std::string& key) {
                                       "chefsi_degree", "symmetry_all_translations", "gemm_emulation", "k_window", "mgga_core_tau", "mgga_alpha_reg",
                                       "gemm_mantissa_bits", "gemm_emulation_work", "xc", "eigensolver", "precision",
                                       "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid",
-                                      "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache", "search_metric",
+                                      "fft_prune", "fft_fused", "sym_orbits", "xc_orbits", "rho_real_fft", "table_cache", "search_metric",
                                       "conj_reuse", "tail_metric", "tail_gram", "fft_coop", "tail_rot",
                                       "tail_ortho", "paw_device", "paw_device_share", "hubbard_projectors"};
   for (const char* n : names)
@@ -174,6 +174,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "symmetry_all_translations") symmetry_all_translations = v != 0;
   else if (key == "gemm_emulation") params.gemm_emulation = v;
   else if (key == "sym_orbits") params.sym_orbits = v;
+  else if (key == "xc_orbits") params.xc_orbits = v;
   else if (key == "search_metric") params.search_metric = v;
   else if (key == "conj_reuse") params.conj_reuse = v;
   else if (key == "tail_metric") params.tail_metric = v;
@@ -496,6 +497,7 @@ void System::commit() {
   }
   ions->update(*atoms);
   potential = std::make_unique<EffectivePotential>(*dev, *grid, *ions, xc_id, params.nspin);
+  if (params.xc_orbits) potential->xc().set_orbits(symmetry);
   potential->xc().set_vtau_floor(params.mgga_vtau_floor < -1e10 ? -1e300 : params.mgga_vtau_floor);
   potential->xc().set_alpha_reg(params.mgga_alpha_reg > 0);  // (ultrasoft and PAW: on below, whatever it says)
   wfft = std::make_unique<WaveFft>(*dev, wave_basis, *fft, batch);
@@ -1040,6 +1042,7 @@ i64 System::get_i(const std::string& key) const {
   if (key == "direct_iterations") return last_scf.direct_iterations;
   if (key == "start_guess") return last_scf.start_guess;
   if (key == "sym_orbits") return symmetrizer->norbits();
+  if (key == "xc_orbits") return potential->xc().norbits();
   if (key == "rho_real_fft") return grid->real_fft() ? 1 : 0;
   if (key == "npw_pad") return basis->npw_pad();
   if (key == "solver_npw_pad") return gamma_real ? basis_g->npw_pad() : basis->npw_pad();  // the half sphere if real

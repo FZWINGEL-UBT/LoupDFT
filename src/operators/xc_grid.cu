@@ -1,5 +1,8 @@
 #include "operators/xc_grid.hpp"
 
+#include <cmath>
+#include <vector>
+
 #include "core/parallel_for.cuh"
 #include "operators/xc_functional.hpp"
 
@@ -49,6 +52,11 @@ LDFT_HD inline XcArgs xc_args(i64 r, i64 n, int nspin, bool gga, bool mgga, cons
   return x;
 }
 
+LDFT_HD inline XcPoint xc_at(int id, int nspin, const XcArgs& x, bool areg) {
+  return nspin == 1 ? xc_point_unpolarised(id, x.ra + x.rb, 4.0 * x.saa, x.ta + x.tb, areg)
+                    : xc_point(id, x.ra, x.rb, x.saa, x.sab, x.sbb, x.ta, x.tb, areg);
+}
+
 // tau + tau_core / nspin per spin (tau of one spin channel holds the total for nspin = 1), in the arena
 const double* with_core_tau(Device& dev, int nspin, i64 n, const double* tau, const double* tau_core) {
   if (!tau || !tau_core) return tau;
@@ -59,6 +67,74 @@ const double* with_core_tau(Device& dev, int nspin, i64 n, const double* tau, co
 }
 
 }  // namespace
+
+void XcGrid::set_orbits(const Symmetry& sym) {
+  LDFT_REQUIRE(norb_ == 0 && !d_orbit_of_, "set_orbits: once, at set-up");
+  const auto& dims = grid_.basis().fft_dims();
+  const Symmetry g = sym.grid_compatible(dims);
+  if (g.nops() <= 1) return;
+  const int n1 = dims[0], n2 = dims[1], n3 = dims[2];
+  const i64 n = grid_.nfft();
+  LDFT_REQUIRE(n == static_cast<i64>(n1) * n2 * n3, "set_orbits: grid size");
+  // integer maps of the operations on grid indices: i'_a = sum_b W_ab i_b N_a / N_b + t_a N_a (mod N_a)
+  struct GridOp {
+    long long m[3][3], t[3];
+  };
+  std::vector<GridOp> ops;
+  const int nd[3] = {n1, n2, n3};
+  for (int s = 0; s < g.nops(); ++s) {
+    const SymOp& o = g.op(s);
+    GridOp q{};
+    bool ok = true;
+    for (int a = 0; a < 3; ++a) {
+      for (int b = 0; b < 3; ++b) {
+        const long long num = static_cast<long long>(o.w[a][b]) * nd[a];
+        ok = ok && num % nd[b] == 0;
+        q.m[a][b] = num / nd[b];
+      }
+      const double tt = o.t[a] * nd[a];
+      q.t[a] = static_cast<long long>(std::llround(tt));
+      ok = ok && std::fabs(tt - static_cast<double>(q.t[a])) < 1e-6;
+    }
+    if (ok) ops.push_back(q);
+  }
+  if (ops.size() <= 1) return;
+  // (index r = (i1 * n2 + i2) * n3 + i3, the row-major box of the grid's transforms)
+  std::vector<i32> orbit_of(static_cast<std::size_t>(n), -1), rep;
+  std::vector<double> count;
+  for (i64 r = 0; r < n; ++r) {
+    if (orbit_of[r] >= 0) continue;
+    const i32 o = static_cast<i32>(rep.size());
+    rep.push_back(static_cast<i32>(r));
+    const long long i[3] = {r / (static_cast<long long>(n2) * n3), (r / n3) % n2, r % n3};
+    double c = 0.0;
+    for (const GridOp& q : ops) {
+      long long j[3];
+      for (int a = 0; a < 3; ++a) {
+        long long v = q.t[a];
+        for (int b = 0; b < 3; ++b) v += q.m[a][b] * i[b];
+        v %= nd[a];
+        j[a] = v < 0 ? v + nd[a] : v;
+      }
+      const i64 rr = (j[0] * n2 + j[1]) * n3 + j[2];
+      if (orbit_of[rr] < 0) {
+        orbit_of[rr] = o;
+        c += 1.0;
+      }
+    }
+    LDFT_REQUIRE(orbit_of[r] == o, "set_orbits: the operations are not a group on the grid");
+    count.push_back(c);
+  }
+  if (static_cast<double>(rep.size()) > 0.8 * static_cast<double>(n)) return;
+  norb_ = static_cast<int>(rep.size());
+  Arena& ar = dev_.arena();
+  d_orbit_of_ = ar.alloc<i32>(n);
+  d_rep_ = ar.alloc<i32>(norb_);
+  d_count_ = ar.alloc<double>(norb_);
+  dev_.upload(d_orbit_of_, orbit_of.data(), orbit_of.size() * sizeof(i32));
+  dev_.upload(d_rep_, rep.data(), rep.size() * sizeof(i32));
+  dev_.upload(d_count_, count.data(), count.size() * sizeof(double));
+}
 
 double XcGrid::evaluate(const double* rho, const double* rho_core, double* vxc, const double* tau, double* vtau,
                         const double* tau_core) {
@@ -92,6 +168,65 @@ double XcGrid::evaluate(const double* rho, const double* rho_core, double* vxc, 
       grid_.r_to_g(rt + s * n, rg);
       grid_.grad_g_to_r(rg, grad + s * 3 * n);
     }
+  }
+
+  if (norb_ > 0) {  // once per orbit (set_orbits)
+    const i64 norb = norb_;
+    const i32* rep = d_rep_;
+    const i32* orbit_of = d_orbit_of_;
+    const double* cnt = d_count_;
+    const double* tz = have_tau ? tau : nullptr;
+    if (!want_v && !want_vtau) {
+      const auto esum = reduce_sum<1>(dev_, norb, [=] __device__(i64 o, double* acc) {
+        acc[0] += cnt[o] * xc_at(id, nspin, xc_args(rep[o], n, nspin, gga, mgga, rt, grad, tz), areg).e;
+      });
+      return esum[0] * dvol;
+    }
+    double* q = ar.alloc<double>(7 * norb);  // vra, vrb, vta, vtb, vsaa, vsab, vsbb per orbit
+    const auto sum = reduce_sum<1>(dev_, norb, [=] __device__(i64 o, double* acc) {
+      const XcPoint p = xc_at(id, nspin, xc_args(rep[o], n, nspin, gga, mgga, rt, grad, tz), areg);
+      acc[0] += cnt[o] * p.e;
+      q[o] = p.vra;
+      q[norb + o] = p.vrb;
+      q[2 * norb + o] = p.vta;
+      q[3 * norb + o] = p.vtb;
+      q[4 * norb + o] = p.vsaa;
+      q[5 * norb + o] = p.vsab;
+      q[6 * norb + o] = p.vsbb;
+    });
+    double* v = want_v ? vxc : nullptr;
+    double* h = gga && want_v ? ar.alloc<double>(nspin * 3 * n) : nullptr;
+    parallel_for(dev_, n, [=] __device__(i64 r) {
+      const i64 o = orbit_of[r];
+      if (want_v) {
+        v[r] = q[o];
+        if (nspin == 2) v[n + r] = q[norb + o];
+      }
+      if (want_vtau) {
+        const double ta = q[2 * norb + o], tb = q[3 * norb + o];
+        vtau[r] = ta > vtau_floor ? ta : vtau_floor;
+        if (nspin == 2) vtau[n + r] = tb > vtau_floor ? tb : vtau_floor;
+      }
+      if (h) {
+        const XcArgs x = xc_args(r, n, nspin, gga, false, rt, grad, nullptr);
+        const double vsaa = q[4 * norb + o], vsab = q[5 * norb + o], vsbb = q[6 * norb + o];
+        for (int a = 0; a < 3; ++a) {
+          h[a * n + r] = 2.0 * vsaa * x.ga[a] + vsab * x.gb[a];
+          if (nspin == 2) h[(3 + a) * n + r] = 2.0 * vsbb * x.gb[a] + vsab * x.ga[a];
+        }
+      }
+    });
+    if (h) {
+      c64* dg = ar.alloc<c64>(grid_.ng());
+      double* dr = ar.alloc<double>(n);
+      for (int s = 0; s < nspin; ++s) {
+        grid_.div_r_to_g(h + s * 3 * n, dg);
+        grid_.g_to_r(dg, dr);
+        double* vs = v + s * n;
+        parallel_for(dev_, n, [=] __device__(i64 r) { vs[r] -= dr[r]; });
+      }
+    }
+    return sum[0] * dvol;
   }
 
   if (!want_v && !want_vtau) {
