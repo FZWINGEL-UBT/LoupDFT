@@ -201,6 +201,7 @@ class System:
         res["repeated_steps"] = self.get_i("repeated_steps")
         res["mix_resets"] = self.get_i("mix_resets")
         res["graph_replays"] = self.get_i("graph_replays")
+        res["eig_iter_used"] = self.get_i("eig_iter_used")  # eigensolver iterations per step (eig_iter_slab)
         res["direct_iterations"] = self.get_i("direct_iterations")  # of the iterations: direct_min
         res["start_guess"] = self.get_i("start_guess")
         res["mix_kerker_q0"] = self.get_d("mix_kerker_q0_used")  # the mixing parameters used (automatic resolved)

@@ -252,6 +252,7 @@ struct ScfResult {
   int repeated_steps = 0;      // of the iterations: repeated at the same potential (eig_noise_ratio)
   int mix_resets = 0;          // ScfOptions::mix_stall_reset: the mixer's history emptied
   i64 graph_replays = 0;       // ScfOptions::cuda_graphs: H products replayed from a graph
+  int eig_iter_used = 0;       // the eigensolver iterations allowed per step (eig_iter_slab resolved)
   int direct_iterations = 0;   // of the iterations: direct minimisation (ScfOptions::direct_min)
   int start_guess = 0;         // the starting guess that was built (it may be a simpler one than asked for)
   bool xl_propagated = false;  // started from the propagated density (ScfOptions::restart_xl)

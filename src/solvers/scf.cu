@@ -711,6 +711,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     const int eig_iter = xl_budget > 0 && opt.restart_xl_eig > 0 ? opt.restart_xl_eig
                          : slab_metal                             ? std::max(opt.eig_iter, opt.eig_iter_slab)
                                                                   : opt.eig_iter;
+    res.eig_iter_used = eig_iter;
     dopt.max_iter = it == 1 ? 2 * eig_iter : eig_iter;
     if (xl_budget > 1 && it == xl_budget && opt.restart_xl_eig_last > 0) dopt.max_iter = opt.restart_xl_eig_last;
     dopt.tol = it == 1 && !restart ? 1e-2 : std::min(1e-2, std::max(opt.eig_tol_floor, opt.eig_tol_factor * rho_err));

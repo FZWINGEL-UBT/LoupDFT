@@ -32,7 +32,7 @@ def test_slab_takes_more_iterations():
     r0 = run(st, (4, 4, 1), 12)
     r1 = run(st, (4, 4, 1), 12, eig_iter_slab=6)
     assert r0["converged"] and r1["converged"]
-    assert r1["h_applications"] != r0["h_applications"]  # engaged
+    assert r0["eig_iter_used"] == 4 and r1["eig_iter_used"] == 6  # engaged on the slab
     assert abs(r1["energy"] - r0["energy"]) < 1e-6
 
 
@@ -40,5 +40,6 @@ def test_bulk_unchanged():
     st = al_bulk()
     r0 = run(st, (2, 2, 2), 12)
     r1 = run(st, (2, 2, 2), 12, eig_iter_slab=6)
+    assert r0["eig_iter_used"] == 4 and r1["eig_iter_used"] == 4  # not on bulk
     assert r0["iterations"] == r1["iterations"] and r0["h_applications"] == r1["h_applications"]
     assert r0["energy"] == r1["energy"]

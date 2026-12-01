@@ -1066,6 +1066,7 @@ i64 System::get_i(const std::string& key) const {
   if (key == "mix_resets") return last_scf.mix_resets;
   if (key == "graph_replays") return last_scf.graph_replays;
   if (key == "packed_h_applications") return last_packed_h_;
+  if (key == "eig_iter_used") return last_scf.eig_iter_used;
   if (key == "rs_points") return rs_proj ? rs_proj->npoints() : 0;
   if (key == "projector_columns") return nonlocal ? nonlocal->moved_columns() : 0;  // atoms' columns written
   if (key == "direct_iterations") return last_scf.direct_iterations;
