@@ -90,8 +90,11 @@ REGIMES = {
            {"smearing_width": 0.005, "mix_alpha": 0.4, "start_mag:0": 0.25, "start_mag:1": -0.25}),
     "R2": (pt111, dict(ecut=20.0, xc="pbe", kmesh=(4, 4, 1), symmetry=True, smearing="marzari-vanderbilt"),
            {"smearing_width": 0.01}),
-    "R3A": (licoo2, dict(ecut=20.0, xc="pbe", symmetry=False, smearing="gaussian"), {"smearing_width": 0.005}),
-    "R3B": (licoo2, dict(ecut=25.0, xc="r2scan", symmetry=False, smearing="gaussian"), {"smearing_width": 0.005}),
+    # (mix_alpha 0.15, history 12: the reduced cells converge in 49 steps against 128 at the defaults)
+    "R3A": (licoo2, dict(ecut=20.0, xc="pbe", symmetry=False, smearing="gaussian"),
+            {"smearing_width": 0.005, "mix_alpha": 0.15, "mix_history": 12}),
+    "R3B": (licoo2, dict(ecut=25.0, xc="r2scan", symmetry=False, smearing="gaussian"),
+            {"smearing_width": 0.005, "mix_alpha": 0.15, "mix_history": 12}),
 }
 
 
