@@ -98,3 +98,43 @@ def test_the_unpolarised_kernel_at_vacuum_and_at_the_switching_points(name):
     # negative inputs are clamped like the general kernel's
     out = hooks.xc_points_unpolarised(fid, np.array([-1.0, 0.2]), np.array([0.1, -0.3]), np.array([0.1, -0.2]))
     assert np.all(out[0] == 0.0) and np.all(np.isfinite(out[1]))
+
+
+@pytest.mark.parametrize("areg", [False, True])
+def test_r2scan_derivatives_below_the_von_weizsaecker_bound_by_finite_differences(areg):
+    # Below tau_W the kernels take tau as it is (norm-conserving cells) or regularise alpha (areg: ultrasoft and
+    # PAW, xc_tau_alpha_reg) with the chain rule into rho, sigma and tau; the points straddle the bound and reach
+    # tau = tau_W / 20. Both kernels agree with each other there too.
+    rng = np.random.default_rng(3)
+    n = 400
+    ra, rb = 10.0 ** rng.uniform(-3, 0.5, n), 10.0 ** rng.uniform(-3, 0.5, n)
+    saa, sbb = (ra * 10.0 ** rng.uniform(-1, 0.7, n)) ** 2, (rb * 10.0 ** rng.uniform(-1, 0.7, n)) ** 2
+    sab = np.sqrt(saa * sbb) * rng.uniform(-0.9, 0.9, n)
+    ta = saa / (8 * ra) * rng.uniform(0.05, 1.3, n)
+    tb = sbb / (8 * rb) * rng.uniform(0.05, 1.3, n)
+    x = np.stack([ra, rb, saa, sab, sbb, ta, tb])
+    pts = lambda *a: hooks.xc_points_tau(R2SCAN, *a, alpha_reg=areg)
+    got = pts(*x)
+    for i in range(7):
+        h = 1e-6 * np.abs(x[i]) + 1e-14
+        xp, xm = x.copy(), x.copy()
+        xp[i] += h
+        xm[i] -= h
+        fd = (pts(*xp)[:, 0] - pts(*xm)[:, 0]) / (2 * h)
+        err = np.abs(fd - got[:, 1 + i]) * np.abs(x[i]) / (np.abs(got[:, 0]) + 1e-300)
+        assert err.max() < 1e-6, (i, err.max())
+    rho, sigma = ra + rb, (np.sqrt(saa) + np.sqrt(sbb)) ** 2
+    tau = sigma / (8 * rho) * rng.uniform(0.05, 1.3, n)
+    unp = lambda r, s, t: hooks.xc_points_unpolarised(R2SCAN, r, s, t, alpha_reg=areg)
+    u = unp(rho, sigma, tau)
+    ref = hooks.xc_points_tau(R2SCAN, rho / 2, rho / 2, sigma / 4, sigma / 4, sigma / 4, tau / 2, tau / 2,
+                              alpha_reg=areg)
+    assert (np.abs(u[:, 0] - ref[:, 0]) / np.abs(ref[:, 0])).max() < 1e-11
+    for k, (dr, ds, dt) in enumerate([(1, 0, 0), (0, 1, 0), (0, 0, 1)]):
+        v = [rho, sigma, tau][k]
+        h = 1e-6 * v
+        e = [unp(rho + s * dr * h, sigma + s * ds * h, tau + s * dt * h)[:, 0] for s in (1, -1)]
+        fd = (e[0] - e[1]) / (2 * h)
+        an = [u[:, 1], (u[:, 3] + u[:, 4] + u[:, 5]) / 4, u[:, 6]][k]
+        err = np.abs(fd - an) * v / (np.abs(u[:, 0]) + 1e-300)
+        assert err.max() < 1e-6, (k, err.max())

@@ -388,7 +388,7 @@ void ScfDriver::direct_minimize_ensemble(const ScfOptions& opt, ScfResult& res, 
   auto [rmax, smax] = residuals(cur);
   double gkg_old = 0.0, lambda = 0.5, lambda_eta = 1.0, de = 0.0;
   bool have_d = false;
-  int it = 0, done = 0;
+  int it = 0, done = 0, plain_steps = 0;  // (plain_steps: iterations on the unpreconditioned gradient)
   std::vector<cd> deta, eta_t(eta.size());
   for (it = 1; it <= opt.direct_min_iter; ++it) {
     const double g_kgold = have_d ? wdot(g, kg) : 0.0;
@@ -415,6 +415,23 @@ void ScfDriver::direct_minimize_ensemble(const ScfOptions& opt, ScfResult& res, 
       steepest();
       slope = 2.0 * wdot(d, g) + eta_slope(cur, deta);
       beta = 0.0;
+    }
+    if (!(slope < 0.0)) {
+      // The preconditioner acts on gd = R U^H and the slope is g's (R diag(fill) U^H): in X's basis <K gd, g>
+      // need not be positive, and eta's part can rise too. Then the plain gradient, which descends, and eta's
+      // step only where it descends. (r2SCAN on PAW Si2 with an unresolved core tau ended here after 35 to 50
+      // iterations, with steps of 1.9 and F still falling by 1e-6; 1 Dec 2026.)
+      const c64* gg = g;
+      c64* dd = d;
+      parallel_for(dev_, len, [=] __device__(i64 i) { dd[i] = gg[i] * -1.0; });
+      double se = eta_slope(cur, deta);
+      if (!(se < 0.0)) {
+        std::fill(deta.begin(), deta.end(), cd(0.0, 0.0));
+        se = 0.0;
+      }
+      slope = 2.0 * wdot(d, g) + se;
+      beta = 0.0;
+      ++plain_steps;
     }
     if (!(slope < 0.0)) break;
     gkg_old = gkg;
@@ -606,9 +623,10 @@ void ScfDriver::direct_minimize_ensemble(const ScfOptions& opt, ScfResult& res, 
     res.abs_magnetization = ms[1] * dvol;
   }
   if (opt.verbose)
-    std::printf("edmin done: %s after %d iterations, F = %.12f, drho = %.2e, final eigensolve residual %.2e\n",
-                res.converged ? "converged" : "not converged", res.direct_iterations, res.energy, res.rho_err,
-                dres.max_residual);
+    std::printf("edmin done: %s after %d iterations (%d on the plain gradient), F = %.12f, drho = %.2e, final "
+                "eigensolve residual %.2e\n",
+                res.converged ? "converged" : "not converged", res.direct_iterations, plain_steps, res.energy,
+                res.rho_err, dres.max_residual);
 }
 
 }  // namespace ldft

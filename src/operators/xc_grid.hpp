@@ -28,6 +28,10 @@ class XcGrid {
 
   int xc_id() const { return xc_id_; }
   void set_vtau_floor(double floor) { vtau_floor_ = floor; }
+  // r2SCAN's alpha regularised below 0 (xc_tau_alpha_reg): on for ultrasoft and PAW data sets, whose grid tau
+  // carries no augmentation
+  void set_alpha_reg(bool on) { alpha_reg_ = on; }
+  bool alpha_reg() const { return alpha_reg_; }
   double vtau_floor() const { return vtau_floor_; }
   bool needs_tau() const;
   // Writes vxc[nspin][nfft] and vtau[nspin][nfft] (each if not null) and returns E_xc (Ha). rho_core may
@@ -54,6 +58,7 @@ class XcGrid {
   RhoGrid& grid_;
   int xc_id_, nspin_;
   double vtau_floor_ = -0.9;
+  bool alpha_reg_ = false;
 };
 
 }  // namespace ldft

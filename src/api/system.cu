@@ -523,6 +523,7 @@ void System::commit() {
     NonlocalProjectors& nl = scf_nonlocal();
     augmentation = std::make_unique<Augmentation>(*dev, *grid, *tables, species, *atoms, nl, params.nspin);
     nl.set_qmat(augmentation->qmat());  // before the solvers are built: they carry S X then
+    potential->xc().set_alpha_reg(true);  // (the grid's tau carries no augmentation: xc_tau_alpha_reg)
     paw = std::make_unique<PawOneCentre>(species, *atoms, augmentation->nmax(), params.nspin, xc_id,
                                          params.mgga_core_tau != 0);
     if (paw->active()) {

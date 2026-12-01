@@ -131,16 +131,21 @@ def test_ensemble_direct_minimisation_spin_polarised_fixed_moment():
     assert np.abs(f1["forces"] - f0["forces"]).max() < 1e-5
 
 
-# Ultrasoft and PAW data sets (the ensemble path, S-orthonormal bands): fixed occupations on PAW Si2 with
-# PBE (slow: |G| falls tenfold per 100 iterations), a smearing on the ultrasoft gold pair. (r2SCAN on PAW Si2
-# is not here: without the cores' tau the minimisation stalls at |G| = 2e-4 with F rising by 1e-12 a step,
-# with it the cutoff leaves the core's tau unresolved; the grid's tau carries no augmentation, and the tau
-# floor makes F stiff there; 1 Dec 2026.) (Spin-polarised PAW Fe2 with a Gaussian of 0.05 Ha is not
-# here: eta's step behaves like an unpreconditioned mixing step on the Fe d states, its steps stay at 0.05 to
-# 0.2, and 200 iterations leave a density error of 3e-4; 1 Dec 2026.)
+# Ultrasoft and PAW data sets (the ensemble path, S-orthonormal bands): fixed occupations on PAW Si2 with PBE
+# (slow: |G| falls tenfold per 100 iterations) and with r2SCAN, a smearing on the ultrasoft gold pair. r2SCAN on
+# PAW needs alpha regularised below 0 (xc_tau_alpha_reg: the grid's rho carries the compensation charge, its tau
+# does not); without it the minimisation stalled at |G| = 2e-4 and the SCF diverged (1 Dec 2026). The r2SCAN case
+# keeps the cores' tau (the default; 280 iterations, Si's core tau unresolved at 60 Ha). Without it the
+# minimisation takes 156 iterations, but the reference SCF is fragile: 68 steps on the PC, LOBPCG lost the
+# rank of its block on murphy. (Spin-polarised PAW Fe2 with a Gaussian of 0.05 Ha is not here: the bands' steps
+# stay at 0.001 to 0.08, the spin response of the d states unpreconditioned, and 400 iterations leave a density
+# error of 3.5e-5; 1 Dec 2026.)
 OVERLAP = {
     "si2_paw_pbe": (lambda: test_paw.si2(),
                     dict(ecut=15.0, ecut_rho=60.0, nbands=8, kmesh=(2, 2, 2), xc="pbe"), dict(direct_min_iter=500)),
+    "si2_paw_r2scan": (lambda: test_paw.si2(),
+                       dict(ecut=15.0, ecut_rho=60.0, nbands=8, kmesh=(2, 2, 2), xc="r2scan"),
+                       dict(direct_min_iter=800)),
     "au2_us_mv": (lambda: test_ultrasoft.gold_pair(),
                   dict(ecut=12.5, ecut_rho=100.0, nbands=18, smearing="marzari-vanderbilt", kmesh=(1, 2, 2)),
                   dict(smearing_width=0.02, mix_alpha=0.5)),

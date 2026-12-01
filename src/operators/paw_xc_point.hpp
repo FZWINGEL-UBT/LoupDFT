@@ -124,7 +124,7 @@ inline double paw_mgga_point(int ns, int xc, const double* n, const double* g, c
   if (ns == 1) {
     if (n[0] <= 1e-10) return 0.0;
     const double sigma = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
-    const XcPoint p = xc_point_unpolarised(xc, n[0], sigma, t[0]);
+    const XcPoint p = xc_point_unpolarised(xc, n[0], sigma, t[0], true);  // (alpha regularised, as on the grid)
     v[0] = p.vra;
     vt[0] = p.vta;
     const double v2 = (p.vsaa + 0.5 * p.vsab) * r2;
@@ -139,7 +139,7 @@ inline double paw_mgga_point(int ns, int xc, const double* n, const double* g, c
   const double saa = ga[0] * ga[0] + ga[1] * ga[1] + ga[2] * ga[2];
   const double sab = ga[0] * gb[0] + ga[1] * gb[1] + ga[2] * gb[2];
   const double sbb = gb[0] * gb[0] + gb[1] * gb[1] + gb[2] * gb[2];
-  const XcPoint p = xc_point(xc, n[0], n[1], saa, sab, sbb, t[0], t[1]);
+  const XcPoint p = xc_point(xc, n[0], n[1], saa, sab, sbb, t[0], t[1], true);
   v[0] = p.vra;
   v[1] = p.vrb;
   vt[0] = p.vta;

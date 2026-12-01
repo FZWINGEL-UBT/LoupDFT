@@ -2100,7 +2100,7 @@ Full suite: 608 passed (leeloo).
   against 13 resident (local card, counts only): each window stops its solve at its own residual, so
   the k-points are less evenly converged than when they iterate together. Not looked into further.
 
-### Ensemble direct minimisation and the tau floor (1 Dec 2026)
+### Ensemble direct minimisation, the tau floor, r2SCAN's alpha below 0 (1 Dec 2026)
 
 - **Ensemble direct minimisation** (`src/solvers/scf_direct_ensemble.cu`, `direct_min` with a smearing or
   with ultrasoft or PAW data sets; Freysoldt, Boeck and Neugebauer, PRB 79, 241103). The variables are the
@@ -2115,11 +2115,41 @@ Full suite: 608 passed (leeloo).
   - Tests (`tests/test_direct_min.py`, to a density error of 1e-7: the band gradient levels off near
     2e-7): fcc Al4 with Gaussian, Marzari-Vanderbilt and Fermi-Dirac smearing (energy 2e-9 Ha per atom,
     Fermi level 1e-6, forces 1e-5, stress 1e-6), spin-polarised at a fixed moment, PAW Si2 with PBE
-    (500 iterations: |G| falls tenfold per 100), the ultrasoft gold pair with cold smearing.
-  - Not converged: spin-polarised PAW Fe2 with a Gaussian of 0.05 Ha (eta's step acts like
-    unpreconditioned mixing on the d states; 3e-4 left after 200 iterations), and r2SCAN on PAW Si2 (with
-    the cores' tau off it stalls at |G| = 2e-4 with F rising 1e-12 a step: the grid's tau carries no
-    augmentation and the tau floor makes F stiff; with the cores' tau on, 60 Ha leaves it unresolved).
+    (500 iterations: |G| falls tenfold per 100) and with r2SCAN (the cores' tau kept: 280 iterations; 156
+    without it, but that cell's reference SCF lost LOBPCG's rank on murphy), the ultrasoft gold pair with
+    cold smearing.
+  - When even the steepest preconditioned direction rises (the preconditioner acts on R U^H, the slope is
+    R diag(f) U^H's, and in X's basis their product need not be positive), the step falls back to the plain
+    gradient and drops eta's part if that rises. r2SCAN PAW Si2 with the cores' tau ended there after 35 to
+    50 iterations before.
+  - Not converged: spin-polarised PAW Fe2 with a Gaussian of 0.05 Ha (PBE): 3.5e-5 left after 400
+    iterations. The bands' steps stay at 0.001 to 0.08: moving them moves the moment and with it the
+    exchange splitting of the d states, which the kinetic preconditioner does not see (density mixing with
+    Anderson does; the SCF converges the cell). A preconditioner that knows the spin response would be the
+    next step; not built.
+- **r2SCAN's alpha below 0** (`xc_tau_alpha_reg` in `xc_functional.hpp`). Under ultrasoft and PAW data sets
+  the grid's rho carries the augmentation (compensation) charge and its tau does not, so tau < tau_W and
+  alpha < 0 there, where r2SCAN's interpolation (a polynomial in alpha) runs off: PAW Si2 with r2SCAN and
+  no core tau diverged its SCF and stalled the direct minimisation at |G| = 2e-4. Quantum ESPRESSO refuses
+  meta-GGAs with ultrasoft or PAW data sets outright (`setup.f90`: "Meta-GGA not implemented with
+  USPP/PAW") and has no direct minimisation for plane waves, so it offers no recipe. VASP keeps the
+  compensation charge and regularises z = tau_W / tau smoothly towards 2 (Sun, Marsman et al., PRB 84,
+  035117 (2011), Eq. 19). That form moves tau at z = 1 already (3.8e-4 of the energy density against
+  Libxc at points that keep the bound), and a bound on z does not bound alpha where tau_W >> tau_unif (a
+  cap at z = 3 still blew the SCF up). Built instead: alpha_reg = alpha for alpha >= 0, c tanh(alpha / c)
+  below (c = 1; C2 at 0), with the chain rule into rho, sigma and tau, the same kernel in the PAW spheres
+  so that the change cancels for complete partial waves. Nothing changes where the bound holds (the Libxc
+  comparisons are unchanged; a finite-difference test covers the derivatives below the bound). With c = 0.1
+  the minimisation converged too but the SCF wandered for 300 steps; with c = 1 the SCF converges in 68.
+  Without the cores' tau the energy of such a cell depends on c (Si2: -50.654 Ha at 1, -49.790 at 0.1):
+  much of it lies where alpha < 0. With the cores' tau (the default) Si2 moved by 1e-6 Ha. For labels with
+  r2SCAN on PAW, keep the cores' tau.
+  The regularisation is on only for ultrasoft and PAW data sets (`XcGrid::set_alpha_reg`, set where the
+  augmentation is built) and in the PAW spheres. Norm-conserving cells keep the bare kernel: their tails and
+  unresolved core taus dip below tau_W as well, and the regularisation (also from a knee at alpha = -0.5)
+  changed them: LiF with r2SCAN at 14 Ha gave a k-window SCF that no longer converged and a phonon symmetry
+  check that failed, and H2's v_tau no longer diverged. The point-kernel test hooks take the switch
+  (`alpha_reg`).
 - **The tau floor** (`xc_tau_floor` in `xc_functional.hpp`): tau below t0 = 1e-4 c rho^(5/3) becomes
   t0 exp(tau / t0 - 1), smooth to first order at t0, with the chain rule into v_rho and v_tau. The hard
   clamp it replaces made tight SCFs stall and the energy rough in the positions (forces 1.5e-4 off).
@@ -2130,8 +2160,9 @@ Full suite: 608 passed (leeloo).
   the floor in places): LiF with r2SCAN at 10 to 18 Ha took 300+ steps with U, 24 against 19 in the
   search-direction test, and a phonon displacement did not converge. Those three tests now build with
   `mgga_core_tau = 0`; for labels, use the cutoff the warning names or switch the core's tau off.
-- Full suite on the tree (murphy): 618 passed, the three LiF r2SCAN cases above failed, and they pass with
-  `mgga_core_tau = 0`.
+- Full suite on the tree (murphy, `e424953`): 618 passed, the three LiF r2SCAN cases above failed, and they
+  pass with `mgga_core_tau = 0`. The alpha regularisation does not rescue them with the cores' tau (the
+  unresolved core tau, not alpha < 0, slows those SCFs).
 
 ## 10. Next stage (written 28 Nov 2026, evening)
 
@@ -2605,7 +2636,7 @@ Sections 4, 9 and 10 hold the evidence.
 | --- | --- |
 | Block Davidson | built (an option); LOBPCG is the default (section 5) |
 | CheFSI with Lanczos bounds and adaptive degree for N_b > 1000; S^-1 by Woodbury under PAW | built (section 9, 30 Nov): Lanczos upper bounds, an adaptive degree, S^-1 by Woodbury for ultrasoft and PAW data sets, real vectors at Gamma, the filter in single precision. At 1000 bands it is 2.7 times faster than double-precision LOBPCG and fits where LOBPCG does not; the mixed LOBPCG is still 1.2 times faster there. Limit: a data set whose S is indefinite on the basis (JTH Si) is refused, with a message; its Rayleigh-Ritz step is double precision throughout |
-| Grassmann (direct minimisation) fallback | built (`direct_min`, section 9): preconditioned CG on the occupied subspace with a secant line search on the gradient, as a fallback or after a few SCF steps; norm-conserving with fixed occupations (two spins with `fixed_moment`), with or without U (it converges the LiFePO4 cell the SCF does not, in 1059 iterations). Since 1 Dec 2026 also the ensemble form (Freysoldt, Boeck, Neugebauer) for smearing and for ultrasoft and PAW data sets (section 9, "Ensemble direct minimisation"); not converged on spin-polarised PAW Fe2 or r2SCAN on PAW. It is no faster than the SCF on the cells tried |
+| Grassmann (direct minimisation) fallback | built (`direct_min`, section 9): preconditioned CG on the occupied subspace with a secant line search on the gradient, as a fallback or after a few SCF steps; norm-conserving with fixed occupations (two spins with `fixed_moment`), with or without U (it converges the LiFePO4 cell the SCF does not, in 1059 iterations). Since 1 Dec 2026 also the ensemble form (Freysoldt, Boeck, Neugebauer) for smearing and for ultrasoft and PAW data sets (section 9, "Ensemble direct minimisation"); r2SCAN on PAW converges since alpha is regularised below 0; spin-polarised PAW Fe2 does not converge (3.5e-5 left after 400 iterations: no preconditioner for the spin response). It is no faster than the SCF on the cells tried |
 | MRCQR and the four-tier orthogonalisation ladder | built in three tiers (section 5): Cholesky QR twice, MRCQR with a trigonometric sketch in FP64 and its QR on the host, a shifted Cholesky QR; no Householder tier. Gated in tests/test_g0_ladder.py |
 | ML-initialised density (ELECTRAFI, AugNet) | not built: needs trained models (blueprint: optional, Phase 4) |
 | Subspace extrapolation for MD and relaxations | built (`restart_waves`, Loewdin-aligned; off by default, as measured) |

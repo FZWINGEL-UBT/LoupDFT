@@ -105,8 +105,51 @@ LDFT_HD inline R xc_tau_floor(R rho, R tau, R c_unif, R& dtau, R& drho) {
   return t0 * ex;
 }
 
+// The von Weizsaecker bound: tau >= tau_W = |grad rho|^2 / (8 rho) holds for any set of orbitals, but not for a
+// tau that misses part of the density: under ultrasoft and PAW data sets the grid's rho carries the augmentation
+// (or compensation) charge and its tau does not, and a model core's tau need not bound its rho. There z =
+// tau_W / tau exceeds 1 (alpha < 0), where r2SCAN's interpolation, a polynomial in alpha, runs off: r2SCAN on
+// PAW Si2 stalled the direct minimisation at |G| = 2e-4 and its SCF lost the rank of its block (1 Dec 2026).
+// VASP regularises z smoothly towards 2 (Sun, Marsman et al., PRB 84, 035117 (2011), Eq. 19: z_reg = z / (1 +
+// (z / 2)^12)^(1/12)); that moves tau by 2e-5 of itself at z = 1 already (3.8e-4 of the r2SCAN energy density
+// against Libxc at points that keep the bound), and a bound on z does not bound alpha = (tau - tau_W) /
+// tau_unif where tau_W >> tau_unif (z <= 3 still blew up PAW Si2's SCF). Here alpha itself is regularised
+// below -a0: alpha_reg = alpha for alpha >= -a0, -a0 + c tanh((alpha + a0) / c) below (a0 = kXcAlphaKnee, c =
+// kXcAlphaFloor; equal with its first and second derivatives at the knee, never below -a0 - c), i.e. tau_reg =
+// tau_W + tau_unif alpha_reg. It is on (xc_point's areg) for the grids of ultrasoft and PAW data sets and in
+// the PAW spheres, where the same kernel makes the change cancel for a complete set of partial waves; off for
+// norm-conserving cells, whose tails and unresolved core taus dip below tau_W too: there it changed LiF with
+// r2SCAN at 14 Ha (a k-window SCF that no longer converged, a phonon symmetry check that failed) and stopped
+// H2's v_tau from diverging, even from a knee at -0.5. tu: tau_unif of the density the tau belongs to. Returns
+// tau_reg and its derivatives with respect to tau, tau_W and tau_unif.
+// a0 = 0, c = 1 (1 Dec 2026): PAW Si2 with r2SCAN and no core tau converges its SCF in 68 steps (with c = 0.1 it
+// wandered for 300; the direct minimisation converged either way). Without the cores' tau such a cell's energy
+// depends on c (Si2: -50.654 Ha at 1, -49.790 at 0.1): much of it then lies where alpha < 0. With the cores'
+// tau (the default) Si2 moved by 1e-6 Ha against no regularisation.
+constexpr double kXcAlphaKnee = 0.0;
+constexpr double kXcAlphaFloor = 1.0;
+
 template <class R>
-LDFT_HD inline XcPointT<R> xc_point(int id, R ra, R rb, R saa, R sab, R sbb, R ta = R(0), R tb = R(0)) {
+LDFT_HD inline R xc_tau_alpha_reg(R tau, R tw, R tu, R& dtau, R& dtw, R& dtu) {
+  dtau = R(1);
+  dtw = R(0);
+  dtu = R(0);
+  if (!(tw > R(0)) || !(tu > R(0))) return tau;
+  const R a = (tau - tw) / tu, a0 = R(kXcAlphaKnee);
+  if (a >= -a0) return tau;
+  const R c = R(kXcAlphaFloor);
+  const R th = tanh((a + a0) / c);
+  const R s2 = R(1) - th * th;
+  const R ar = -a0 + c * th;
+  dtau = s2;
+  dtw = R(1) - s2;
+  dtu = ar - a * s2;
+  return tw + tu * ar;
+}
+
+template <class R>
+LDFT_HD inline XcPointT<R> xc_point(int id, R ra, R rb, R saa, R sab, R sbb, R ta = R(0), R tb = R(0),
+                                    bool areg = false) {
   constexpr bool dbl = std::is_same_v<R, double>;
   XcPointT<R> p{R(0), R(0), R(0), R(0), R(0), R(0), R(0), R(0)};
   if (ra < R(0)) ra = R(0);
@@ -118,11 +161,23 @@ LDFT_HD inline XcPointT<R> xc_point(int id, R ra, R rb, R saa, R sab, R sbb, R t
   if (saa < R(0)) saa = R(0);
   if (sbb < R(0)) sbb = R(0);
   // (each spin's tau floored at its own uniform gas's: (3/10) (6 pi^2)^(2/3) rho_s^(5/3))
-  R dta = R(1), dtb = R(1), dra = R(0), drb = R(0);
+  R dta = R(1), dtb = R(1), dra = R(0), drb = R(0), dsa = R(0), dsb = R(0);
   if (mgga) {
     const R c6 = R(0.3) * pow(R(6) * R(3.14159265358979323846) * R(3.14159265358979323846), R(2) / R(3));
     ta = xc_tau_floor(ra, ta, c6, dta, dra);
     tb = xc_tau_floor(rb, tb, c6, dtb, drb);
+    // each spin's alpha regularised (xc_tau_alpha_reg; areg): d tau / d (tau, rho, sigma_ss)
+    auto vw = [&](R rs, R ss, R& t, R& dt, R& dr, R& ds) {
+      if (!areg || !(rs > R(0))) return;
+      const R tw = ss / (R(8) * rs), tu = c6 * pow(rs, R(5) / R(3));
+      R kt, kw, ku;
+      t = xc_tau_alpha_reg(t, tw, tu, kt, kw, ku);
+      dt *= kt;
+      dr = dr * kt - kw * tw / rs + ku * (R(5) / R(3)) * tu / rs;
+      ds = kw / (R(8) * rs);
+    };
+    vw(ra, saa, ta, dta, dra, dsa);
+    vw(rb, sbb, tb, dtb, drb, dsb);
   }
 
   // ---- exchange ----
@@ -193,6 +248,8 @@ LDFT_HD inline XcPointT<R> xc_point(int id, R ra, R rb, R saa, R sab, R sbb, R t
   if (mgga) {
     p.vra += p.vta * dra;
     p.vrb += p.vtb * drb;
+    p.vsaa += p.vta * dsa;
+    p.vsbb += p.vtb * dsb;
     p.vta *= dta;
     p.vtb *= dtb;
   }
@@ -203,16 +260,24 @@ LDFT_HD inline XcPointT<R> xc_point(int id, R ra, R rb, R saa, R sab, R sbb, R t
 // sigma = |grad rho|^2 and its tau. The derivatives come back in xc_point's layout (with respect to the spin
 // quantities, the two spins' equal).
 template <class R>
-LDFT_HD inline XcPointT<R> xc_point_unpolarised(int id, R rho, R sigma, R tau = R(0)) {
+LDFT_HD inline XcPointT<R> xc_point_unpolarised(int id, R rho, R sigma, R tau = R(0), bool areg = false) {
   constexpr bool dbl = std::is_same_v<R, double>;
   XcPointT<R> p{R(0), R(0), R(0), R(0), R(0), R(0), R(0), R(0)};
   const bool gga = xc_is_gga(id), mgga = xc_is_mgga(id);
   if (rho <= (mgga ? R(kXcMggaDensityThreshold) : R(kXcDensityThreshold)) || (!dbl && mgga)) return p;
   if (sigma < R(0)) sigma = R(0);
-  R dtt = R(1), dtr = R(0);
+  R dtt = R(1), dtr = R(0), dts = R(0);
   if (mgga) {
     const R c3 = R(0.3) * pow(R(3) * R(3.14159265358979323846) * R(3.14159265358979323846), R(2) / R(3));
     tau = xc_tau_floor(rho, tau, c3, dtt, dtr);
+    if (areg) {  // (xc_point's per-spin regularisation: homogeneous of degree one, so the total's takes it)
+      const R tw = sigma / (R(8) * rho), tu = c3 * pow(rho, R(5) / R(3));
+      R kt, kw, ku;
+      tau = xc_tau_alpha_reg(tau, tw, tu, kt, kw, ku);
+      dtt *= kt;
+      dtr = dtr * kt - kw * tw / rho + ku * (R(5) / R(3)) * tu / rho;
+      dts = kw / (R(4) * rho);  // d tau / d sigma_aa with sigma_aa = sigma / 4, as xc_point has it per spin
+    }
   }
   R ex, dx, sx = R(0), tx = R(0);
   if constexpr (dbl) {
@@ -248,6 +313,7 @@ LDFT_HD inline XcPointT<R> xc_point_unpolarised(int id, R rho, R sigma, R tau = 
   p.vta = p.vtb = tx + tc;
   if (mgga) {
     p.vra = p.vrb = p.vra + p.vta * dtr;
+    p.vsaa = p.vsbb = p.vsaa + p.vta * dts;
     p.vta = p.vtb = p.vta * dtt;
   }
   return p;

@@ -71,6 +71,7 @@ double XcGrid::evaluate(const double* rho, const double* rho_core, double* vxc, 
   const bool have_core = rho_core != nullptr;
   const bool want_v = vxc != nullptr;
   const double vtau_floor = vtau_floor_;
+  const bool areg = alpha_reg_;
   const double dvol = grid_.basis().lattice().volume() / static_cast<double>(n);
   ArenaScope scope(dev_.arena());
   Arena& ar = dev_.arena();
@@ -98,8 +99,8 @@ double XcGrid::evaluate(const double* rho, const double* rho_core, double* vxc, 
     // kernels' derivatives have no user and their arithmetic is dropped by the compiler.
     const auto esum = reduce_sum<1>(dev_, n, [=] __device__(i64 r, double* acc) {
       const XcArgs x = xc_args(r, n, nspin, gga, mgga, rt, grad, have_tau ? tau : nullptr);
-      acc[0] += nspin == 1 ? xc_point_unpolarised(id, x.ra + x.rb, 4.0 * x.saa, x.ta + x.tb).e
-                           : xc_point(id, x.ra, x.rb, x.saa, x.sab, x.sbb, x.ta, x.tb).e;
+      acc[0] += nspin == 1 ? xc_point_unpolarised(id, x.ra + x.rb, 4.0 * x.saa, x.ta + x.tb, areg).e
+                           : xc_point(id, x.ra, x.rb, x.saa, x.sab, x.sbb, x.ta, x.tb, areg).e;
     });
     return esum[0] * dvol;
   }
@@ -111,8 +112,8 @@ double XcGrid::evaluate(const double* rho, const double* rho_core, double* vxc, 
     const XcArgs x = xc_args(r, n, nspin, gga, mgga, rt, grad, have_tau ? tau : nullptr);
     const double* ga = x.ga;
     const double* gb = x.gb;
-    const XcPoint p = nspin == 1 ? xc_point_unpolarised(id, x.ra + x.rb, 4.0 * x.saa, x.ta + x.tb)
-                                 : xc_point(id, x.ra, x.rb, x.saa, x.sab, x.sbb, x.ta, x.tb);
+    const XcPoint p = nspin == 1 ? xc_point_unpolarised(id, x.ra + x.rb, 4.0 * x.saa, x.ta + x.tb, areg)
+                                 : xc_point(id, x.ra, x.rb, x.saa, x.sab, x.sbb, x.ta, x.tb, areg);
     acc[0] += p.e;
     if (want_v) {
       v[r] = p.vra;
@@ -155,6 +156,7 @@ void XcGrid::strain_derivative(const double* rho, const double* rho_core, double
   LDFT_REQUIRE(!mgga || tau != nullptr, "the stress of a meta-GGA functional needs the kinetic energy density");
   const bool have_core = rho_core != nullptr;
   const double vtau_floor = vtau_floor_;
+  const bool areg = alpha_reg_;
   const double dvol = grid_.basis().lattice().volume() / static_cast<double>(n);
   ArenaScope scope(dev_.arena());
   Arena& ar = dev_.arena();
@@ -195,8 +197,8 @@ void XcGrid::strain_derivative(const double* rho, const double* rho_core, double
       ta = nspin == 1 ? 0.5 * tau[r] : tau[r];
       tb = nspin == 1 ? ta : tau[n + r];
     }
-    const XcPoint p = nspin == 1 ? xc_point_unpolarised(id, ra + rb, 4.0 * saa, ta + tb)
-                                 : xc_point(id, ra, rb, saa, sab, sbb, ta, tb);
+    const XcPoint p = nspin == 1 ? xc_point_unpolarised(id, ra + rb, 4.0 * saa, ta + tb, areg)
+                                 : xc_point(id, ra, rb, saa, sab, sbb, ta, tb, areg);
     // (the v_tau the Hamiltonian applied: bounded below)
     const double vta = p.vta > vtau_floor ? p.vta : vtau_floor, vtb = p.vtb > vtau_floor ? p.vtb : vtau_floor;
     const double iso = p.e - p.vra * ra - p.vrb * rb - 2.0 * (p.vsaa * saa + p.vsab * sab + p.vsbb * sbb) -

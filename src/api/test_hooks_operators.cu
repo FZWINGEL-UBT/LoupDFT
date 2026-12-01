@@ -52,7 +52,7 @@ int ldft_test_xc_points(int functional, int64_t n, const double* in, double* out
   });
 }
 
-int ldft_test_xc_points_tau(int functional, int64_t n, const double* in, double* out) {
+int ldft_test_xc_points_tau(int functional, int64_t n, const double* in, double* out, int alpha_reg) {
   return guarded([&] {
     Device& dev = test_device();
     ArenaScope scope(dev.arena());
@@ -61,7 +61,7 @@ int ldft_test_xc_points_tau(int functional, int64_t n, const double* in, double*
     dev.upload(d_in, in, 7 * n * sizeof(double));
     parallel_for(dev, n, [=] __device__(i64 i) {
       const double* a = d_in + 7 * i;
-      const XcPoint p = xc_point(functional, a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+      const XcPoint p = xc_point(functional, a[0], a[1], a[2], a[3], a[4], a[5], a[6], alpha_reg != 0);
       double* o = d_out + 8 * i;
       o[0] = p.e; o[1] = p.vra; o[2] = p.vrb; o[3] = p.vsaa; o[4] = p.vsab; o[5] = p.vsbb; o[6] = p.vta; o[7] = p.vtb;
     });
@@ -69,7 +69,7 @@ int ldft_test_xc_points_tau(int functional, int64_t n, const double* in, double*
   });
 }
 
-int ldft_test_xc_points_unpolarised(int functional, int64_t n, const double* in, double* out) {
+int ldft_test_xc_points_unpolarised(int functional, int64_t n, const double* in, double* out, int alpha_reg) {
   return guarded([&] {
     Device& dev = test_device();
     ArenaScope scope(dev.arena());
@@ -78,7 +78,7 @@ int ldft_test_xc_points_unpolarised(int functional, int64_t n, const double* in,
     dev.upload(d_in, in, 3 * n * sizeof(double));
     parallel_for(dev, n, [=] __device__(i64 i) {
       const double* a = d_in + 3 * i;
-      const XcPoint p = xc_point_unpolarised(functional, a[0], a[1], a[2]);
+      const XcPoint p = xc_point_unpolarised(functional, a[0], a[1], a[2], alpha_reg != 0);
       double* o = d_out + 8 * i;
       o[0] = p.e; o[1] = p.vra; o[2] = p.vrb; o[3] = p.vsaa; o[4] = p.vsab; o[5] = p.vsbb; o[6] = p.vta; o[7] = p.vtb;
     });
