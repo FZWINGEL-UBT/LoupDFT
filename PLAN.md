@@ -2268,8 +2268,8 @@ murphy (RTX 4000 Ada, `sm_89`).
   bands, 89056 plane waves; estimate 95 GB) was tried in a 19.5 GB arena on murphy with CheFSI, since by
   the 191-atom high water (39% of its estimate) it might fit: the System built, but no SCF step had
   finished after 115 minutes, the GPU at 100% load and 52 W (a single-block kernel, not the 130 W of real
-  work; ptrace is closed on murphy, so where is not known). Stopped at the owner's request to free the
-  workstations. Open: why CheFSI at 2149 bands stalls (the 95- and 191-atom runs use LOBPCG), and the full
+  work; ptrace is closed on murphy, so where is not known). Stopped as stalled (the owner had asked for
+  the workstations back). Open: why CheFSI at 2149 bands stalls (the 95- and 191-atom runs use LOBPCG), and the full
   sizes on an 80 GB card.
 
 **Throughput**
