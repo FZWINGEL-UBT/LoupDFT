@@ -686,7 +686,9 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     EigenOptions dopt;
     dopt.nconv = nconv;
     if (!eig_weight.empty()) dopt.weights = &eig_weight;
-    if (opt.precond == 2 || (opt.precond == 1 && !eig_weight.empty() && !fractional)) dopt.precond_eta = opt.precond_eta;
+    const bool dblock = opt.precond == 1 && opt.precond_dblock && opt.smearing != Smearing::None;
+    if (opt.precond == 2 || dblock || (opt.precond == 1 && !eig_weight.empty() && !fractional))
+      dopt.precond_eta = opt.precond_eta;
     // RMM-DIIS for a budget's single-precision steps (restart_xl_rmm): only before a last step in double
     // precision (restart_xl_fp32 = 1) and from extrapolated wavefunctions. It needs a start near the
     // eigenvectors, and it lets the empty bands drift, which that step's LOBPCG then searches along as well

@@ -158,6 +158,12 @@ struct ScfOptions {
   // the first solve of a cold start and metals keep their established directions (H2 in a box took 32
   // instead of 24 steps with the diagonal from the start, metallic Li54 8% more H applications).
   int precond = 1;
+  // ... and with precond = 1 for a smeared cell holding d- or f-block atoms (set by the system from its
+  // species): the diagonal in every solve, as precond = 2. Their localised shells are what the kinetic
+  // directions miss: H applications on the stress suite's metals (1 Dec 2026) Fe2 bcc 10368 -> 8064, Ni fcc
+  // 20592 -> 14664 (16 -> 15 steps), bench Fe 8288 -> 6944, at equal steps; the sp metal Li54 keeps the guard
+  // (12 steps instead of 11 with the diagonal from the start).
+  int precond_dblock = 0;
   double precond_eta = 0.3;     // Ha
   // The eigensolver searches only along the bands that still have something to gain (EigenOptions::shrink),
   // once the occupations are known and none is fractional (as precond): 0 never, 1 in the double-precision

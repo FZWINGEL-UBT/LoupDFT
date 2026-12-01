@@ -18,6 +18,17 @@ namespace ldft {
 namespace {
 // Parameters that shape what commit() builds. Setting one afterwards would silently have no effect (the
 // ASE calculator did exactly that with the Hubbard parameters: review of 28 Nov 2026), so it is refused.
+// Transition metals, lanthanides and actinides (ScfOptions::precond_dblock).
+bool d_or_f_block(const std::string& element) {
+  static const char* const names[] = {
+      "Sc", "Ti", "V",  "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn", "Y",  "Zr", "Nb", "Mo", "Tc", "Ru", "Rh", "Pd",
+      "Ag", "Cd", "La", "Ce", "Pr", "Nd", "Pm", "Sm", "Eu", "Gd", "Tb", "Dy", "Ho", "Er", "Tm", "Yb", "Lu", "Hf",
+      "Ta", "W",  "Re", "Os", "Ir", "Pt", "Au", "Hg", "Ac", "Th", "Pa", "U",  "Np", "Pu", "Am", "Cm"};
+  for (const char* n : names)
+    if (element == n) return true;
+  return false;
+}
+
 bool build_time_key(const std::string& key) {
   static const char* const names[] = {"ecut", "ecut_rho", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin",
                                       "chefsi_degree", "symmetry_all_translations", "gemm_emulation", "k_window", "mgga_core_tau", "mgga_alpha_reg",
@@ -1014,6 +1025,8 @@ void System::set_positions(const std::vector<Vec3>& frac) {
 void System::scf() {
   LDFT_REQUIRE(committed(), "system not committed");
   params.scf.smearing = smearing_from_name(params.smearing);
+  params.scf.precond_dblock = 0;
+  for (const Species& sp : species) params.scf.precond_dblock |= d_or_f_block(sp.element) ? 1 : 0;
   last_scf = scf_driver->run(params.scf);
   if (hubbard_full && !last_scf.hubbard_ns.empty()) hubbard_full->set_potential(last_scf.hubbard_ns);
 }
