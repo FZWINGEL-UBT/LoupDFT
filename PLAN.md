@@ -2369,6 +2369,103 @@ murphy (RTX 4000 Ada, `sm_89`).
   24480) and not the bulk spin metals (bcc Fe 14 -> 13 steps with more applications, fcc Ni and AFM NiO
   unchanged).
 
+### Downstream use: the NaMOCl4 r2SCAN audit (5 Dec 2026)
+
+ResearchModule's NaMOCl4 study (NaNbOCl4/NaTaOCl4 glasses; `Experiments/NaMOCl4_Structure/FINISH_PLAN.md`
+there) labels about 200 frames with r2SCAN to audit MACE MH-1. This section records what that use measured
+and what it asks of LoupDFT. Build `8b46e43`. Settings: SG15 ONCV 1.2 (no core correction), 45 Ha, LOBPCG,
+real wavefunctions at Gamma. d4, d8 and d12 mean `ecut_rho` of 180, 360 and 540 Ha. Times are cold-start SCF
+plus forces and stress. Cards: RTX 4000 Ada 20 GB (leeloo, murphy), RTX A4000 16 GB (trillian, coraline),
+and an A100-SXM4-80GB on Modal.
+
+**Memory and time per label.** "Estimate" is the arena estimate; "high" is the measured high water.
+
+| cell | grid | estimate / high (GB) | time |
+| --- | --- | --- | --- |
+| 28-atom I4/m NaNbOCl4, Gamma | d12 | 6.5 / 5.1 | 10 s (Ada) |
+| 56 atoms (near-cubic I4/m supercell), Gamma | d12 | 17.1 / 12.3 | 44 s (Ada); 70 s (A4000, `arena_mb` 14000) |
+| 56 atoms, Gamma | d8 / d4 | 13.6 / 8.9; 10.0 / 5.7 | 55 s; 48 s (A4000) |
+| 56 atoms, one shifted k-point (complex) | d12 | 20.6–23.1 / about 16 | 111 s (Ada, `arena_mb` 19000) |
+| 56 atoms, 2×2×2 shifted, time reversal (4 k) | d4 | 60 / — | 80 GB card only |
+| 84 atoms, Gamma | d12 / d8 / d4 | 31.3 / —; 26.6 / 16.5; 21.2 / 11.6 | d8 124 s (Ada, `arena_mb` 19000); d4 144 s (A4000, 14000) |
+| 112 atoms (Zhang SD19 NaTaOCl4), Gamma | d4 / d8 / d12 | 58.4 / 31.1; 67.0 / 38.8; 77.3 / 48.8 | 139 / 148 / 155 s (A100-80GB) |
+| 112 atoms (SD20 NaNbOCl4), Gamma | d4 | 48.6 / 26.4 | 109 s (A100-80GB) |
+
+- **The arena estimate is 1.4–2× the high water** at these sizes. 112 atoms at d12 peaks at 49 GB but
+  reserves 77 GB. An explicit `arena_mb` runs the case where the estimate alone refuses it. A tighter
+  estimate would by itself move 84 atoms at d8 onto 20 GB cards and 112 atoms at d4/d8 onto 40 GB cards.
+- **Eigensolvers at 56 atoms (d12).**
+  - Davidson's estimate is larger (18.1 GB), and one run hung at 100 % for more than 9 min; it was killed.
+  - CheFSI matches LOBPCG to 0.03 meV/Å with a high water of 11.0 GB instead of 12.3, but takes 4× as long.
+- **Same results across cards.** The A100 (`sm_80`, CUDA 13.2.1) against the Ada on the same 28-atom input:
+  dE 1.1e-9 eV, max dF 2.1e-6 eV/Å, max d(stress) 2.3e-7 GPa, both in 22 SCF steps.
+
+**Grid and k-points for these chlorides.**
+- **Grid at 56 atoms, against d12:**
+  - d8: forces 4.9 meV/Å RMS (max 24), energy 0.01 meV/atom, stress 0.002 GPa;
+  - d4: forces 8.9 meV/Å RMS (max 43).
+- **k-points in near-cubic 56-atom cells (heights about 10–11.7 Å), Gamma against one shifted point:**
+  3.6–5.0 meV/atom, forces 11–16 meV/Å RMS, stress 0.16 GPa.
+- **k-points in a 2×1×1 cell (16.8 × 10.0 × 8.1 Å):** 64 meV/atom, 288 meV/Å.
+- **28-atom cell, against QE k333:**
+  - Gamma: 49.5 meV/atom, 188 meV/Å;
+  - one shifted point: −45 meV/atom;
+  - 2×2×2: 0.6 meV/atom, 5 meV/Å.
+- **NbOCl3 and TaOCl3 (3.8–4.0 Å axes) at Gamma:** about 1 eV/atom off.
+- **The study's rule:** n_i = ceil(20 Å / h_i) points along each axis.
+- **Consequence:** that rule puts every 56-atom label and every crystal label beyond one resident k-point, at
+  23–102 GB.
+
+**QE's r2SCAN stress is wrong; LoupDFT's is right.**
+- **Setup:** the same pseudopotential files, FFT grids and k-points as QE 7.5 with libxc.
+- **What agrees:**
+  - r2SCAN energies agree to 0.0001 meV/atom and forces to 0.01–0.04 meV/Å RMS (I4/m Nb and Ta, NaCl,
+    NbOCl3);
+  - PBE agrees everywhere, stress included (≤ 1e-4 GPa), with a constant 0.03 meV/atom offset.
+- **What does not:** the r2SCAN stress differs by 0.8–26 GPa.
+- **Arbiter:** central finite differences of the energy (ε = ±0.002, d12).
+
+  | cell, component | finite difference | LoupDFT | QE |
+  | --- | --- | --- | --- |
+  | NaCl xx | 0.811 | 0.773 | 10.34 |
+  | NaCl xy | 0.167 | 0.169 | 0.171 |
+  | I4/m NaTaOCl4 xx | −1.369 | −1.386 | 24.50 |
+  | I4/m NaTaOCl4 xy | −0.290 | −0.289 | −0.087 |
+
+  GPa, pressure sign throughout. QE's meta-GGA stress through libxc misses a large diagonal term, and part of
+  the shear term for Ta. So QE is no stress reference for r2SCAN; vc-relax with it is invalid.
+
+**What this asks of LoupDFT.** Neither item has been started.
+1. **Forces and stress in `k_window`.** Today `k_window` keeps all k-points' wavefunctions in host memory but
+   refuses forces and stress. The extension:
+   - after convergence, one more pass over the windows: upload each window and add its kinetic, nonlocal and
+     tau contributions;
+   - the local, Hartree and XC parts already come from the density.
+
+   Device memory would then scale with the window, not with nk. 56-atom cells at 2×2×2 (one complex k at d12
+   is about 16 GB) and the crystal frames would fit the 20 GB cards, at roughly nk × the time of one k-point
+   plus the transfers.
+
+   Tests: windows of 1, 3 and nk − 1 against the resident run (Si, fcc Al with smearing, spin-polarised LiF
+   with r2SCAN, rattled), forces to 1e-5 eV/Å and stress to 1e-4 GPa.
+
+   Estimate: one to two days with tests.
+2. **Bands tiled from host memory within one k-point**, like LoupMD's tiled mode. 112 atoms at one k-point
+   needs about 49 GB. To fit a 20 GB card, the band blocks would have to stream through:
+   - the Hamiltonian application;
+   - the Rayleigh-Ritz and overlap products;
+   - orthonormalisation;
+   - the nonlocal projections.
+
+   This is a refactor of the solver, not an add-on. Each SCF step would move tens of GB over PCIe; a guess, not
+   measured, is 3–5× slower than an A100 holding everything. That is acceptable for single labels but not for
+   relaxations.
+
+   Cheaper first steps:
+   - a tighter arena estimate (above);
+   - LOBPCG with a band-blocked workspace (X, W, P per block instead of 3 × nbands);
+   - CheFSI's smaller high water, if its 4× time can be recovered.
+
 ## 10. Next stage (written 28 Nov 2026, evening)
 
 ### Ultrasoft, then PAW
