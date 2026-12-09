@@ -112,6 +112,30 @@ def test_the_fused_x_transform_equals_the_library_one(n1):
             assert np.all(got[:, :, -1] == 0)  # the padding stays empty
 
 
+def test_the_cooperative_fft_on_the_108_cubed_grid(monkeypatch):
+    # Only the cubic grid exercises the fused FP32 y-z plane kernel as well as fused x.
+    monkeypatch.setenv("LDFT_FFT108_COOP", "3")
+    st = util.triclinic_sio()
+    dims = dict(fft1=108, fft2=108, fft3=108)
+    out = {}
+    for fused in (2, 0):
+        with System(ecut=7.0, nspin=2, fft_batch=3, nbands=12, fft_fused=fused, **dims, **st) as s:
+            assert s.get_i("dual_grid") == 0
+            assert s.fft_dims == (108, 108, 108)
+            assert s.get_i("fft_prune") == 1 and s.get_i("fft_fused") == fused
+            rng = np.random.default_rng(83)
+            x = real_waves(s, 7, rng, 2)
+            veff = rng.standard_normal((2, s.nfft))
+            vtau = rng.standard_normal((2, s.nfft))
+            zero = np.zeros((2, s.nfft))
+            out[fused] = [s.op(op, cat(veff, v, x), np.complex128, x.shape)
+                          for op in ("apply_h_gamma", "apply_h_gamma32") for v in (zero, vtau)]
+    for k, (got, ref) in enumerate(zip(out[2], out[0])):
+        scale = np.abs(ref).max()
+        assert np.abs(got - ref).max() < (1e-12 if k < 2 else 2e-5) * scale, (dims, k)
+        assert np.all(got[:, :, -1] == 0)
+
+
 @pytest.mark.parametrize("n1", [16, 18, 20, 24, 25, 27, 30, 32, 36, 40, 45, 48, 50, 54, 60, 64, 72, 75, 80, 81, 90,
                                 96, 100, 108])
 def test_the_fused_density_of_real_wavefunctions_equals_the_library_one(n1):

@@ -18,6 +18,9 @@ bool fused_x_supported(int nx);
 // the samples in its registers, the first stage across the lanes by warp shuffles; even lengths >= 40).
 bool fused_x_coop_supported(int nx);
 
+// Optional shared-memory 108 x 108 y-z transform of the occupied x slabs of a Gamma grid.
+bool try_plane_fft108(const Device& dev, c32* box, int nbox, int mx, bool inverse);
+
 // nbox grids laid out [x][box][ny nz] whose y-z transforms are done, so that along x they hold the
 // coefficients on the slabs |m_x| <= mx (the other slabs are neither read nor written). In place: inverse
 // transform along x, product with the prepared field at every grid point, forward transform (unnormalised:

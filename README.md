@@ -191,6 +191,11 @@ On Trillian's RTX A4000, median times including setup, forces and stress fell fr
 schedule took 14 iterations on both cells. On a third displaced Si216 geometry, both versions
 of that schedule took 14 iterations. On smaller LiF cells the FCC fit increased the count.
 
+On displaced Si64, `mix_kerker_q0=0.65` and `mix_alpha=0.9` reduced 27 iterations to 14; on Si8
+they increased 21 to 36, so choose screening settings for the cell size being run. For 108³
+grids, `LDFT_FFT108_COOP=2` enables cooperative local 108-point x transforms and `3` also uses
+the shared-memory FP32 y–z plane transform when supported (`tests/test_gamma_real.py::test_the_cooperative_fft_on_the_108_cubed_grid`).
+
 ## Layout
 
 | Layer | Folder | Holds |
