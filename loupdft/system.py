@@ -96,6 +96,8 @@ class System:
             if isinstance(val, str):
                 check(L.ldft_system_set_s(self._h, k, val.encode()))
             elif isinstance(val, (bool, int, np.integer)):
+                if key == "mix_fcc_repeats" and not 0 <= int(val) <= np.iinfo(np.intc).max:
+                    raise ValueError("mix_fcc_repeats must fit a nonnegative C integer")
                 check(L.ldft_system_set_i(self._h, k, int(val)))
             else:
                 check(L.ldft_system_set_d(self._h, k, ctypes.c_double(float(val))))

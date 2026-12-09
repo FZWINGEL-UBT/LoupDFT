@@ -118,6 +118,10 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "cuda_graphs") params.scf.cuda_graphs = v;
   else if (key == "mix_history") params.scf.mixer.history = v;
   else if (key == "mix_screen_iter") params.scf.mixer.screen_iter = v;
+  else if (key == "mix_fcc_repeats") {
+    LDFT_REQUIRE(v >= 0, "mix_fcc_repeats must be nonnegative");
+    params.scf.mixer.fcc_repeats = v;
+  }
   else if (key == "mix_tau") params.scf.mix_tau = v != 0;
   else if (key == "direct_min") params.scf.direct_min = v;
   else if (key == "direct_min_start") params.scf.direct_min_start = v;
@@ -306,6 +310,7 @@ std::size_t System::estimate_arena_bytes() const {
   bytes += 3.0 * nspin * n * 8.0;                             // paired local field, the solver's previous fields
   bytes += 3.0 * nspin * n * 8.0;                             // densities of earlier geometries (restarts)
   if (params.xc == "r2scan") bytes += 3.0 * nspin * n * 8.0 + nspin * ng * 16.0;  // tau in and out, v_tau
+  bytes += ng;  // an FCC mixing mask can be requested after commit
   bytes += (2.0 * params.scf.mixer.history + 5.0) * nspin * ng * 16.0 + 2.0 * n * 8.0;  // mixer, components
   bytes += (7.0 * nspin + 4.0) * n * 8.0 + 4.0 * ng * 16.0;   // potential scratch (gradients, h, divergence)
   bytes += psi + 4.0 * nks * nb * nproj * 16.0;               // forces / stress scratch

@@ -72,7 +72,8 @@ int ldft_system_commit(ldft_system* s);
  * eigenvalues and occupations [nks][nbands], rho and veff [nspin][nfft].
  * Parameters: smearing (none, gaussian, fermi-dirac, methfessel-paxton, marzari-vanderbilt),
  * smearing_width (Ha), scf_max_iter, scf_etol (Ha/atom), scf_rtol, mix_alpha, mix_alpha_mag, mix_kerker_q0,
- * mix_history, mix_tau (meta-GGA: 1 tau mixed with the density, 0 taken from the last output), mix_ldos,
+ * mix_history, mix_fcc_repeats (0 disables; N for an N by N by N conventional FCC supercell),
+ * mix_tau (meta-GGA: 1 tau mixed with the density, 0 taken from the last output), mix_ldos,
  * mix_diel_eps (0: off, < 0: automatic), mix_diel_ktf (Bohr^-1), mix_diel_local,
  * eig_iter, seed, verbose, start_mag:<species>, fixed_moment (nspin = 2: N_up - N_down held, each spin
  * filled to its own Fermi level, fermi_up / fermi_down; needed for fixed occupations), direct_min (norm-conserving, fixed occupations, with or without U: 1 direct

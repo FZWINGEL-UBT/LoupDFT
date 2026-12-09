@@ -36,6 +36,10 @@ This is research code under construction. Read "What is not built" before relyin
 - Anderson mixing with LDOS preconditioning for metals in long cells (slabs), a dielectric model for
   insulators next to vacuum (its permittivity estimated from the band gap: H-terminated Si(111) slabs of 8
   to 16 bilayers in 13 to 15 SCF steps instead of 26 to 43 or none), or a Kerker filter in bulk insulators.
+  For a distorted N × N × N repetition of a conventional FCC cell aligned with the supercell axes,
+  `scf(mix_fcc_repeats=N)` fits separate Anderson coefficients for parent-lattice and other
+  density Fourier components. All atoms and plane waves enter the SCF. The default is zero. Spin
+  polarization, Hubbard occupations, and active LDOS preconditioning use the global fit.
 - A precision schedule: single-precision wavefunctions first, then double-precision Ritz vectors with
   single-precision search directions; convergence is declared in double precision only. Search directions
   from the diagonal of the current Hamiltonian, and in the tail only along the bands that have not
@@ -167,6 +171,25 @@ atoms = bulk("Si", "diamond", a=5.43)
 atoms.calc = LoupDFT(pseudopotentials={"Si": "Si_ONCV_PBE-1.1.upf"}, ecut=400.0, kpts=(4, 4, 4), xc="r2scan")
 print(atoms.get_potential_energy(), atoms.get_stress())
 ```
+
+### Cold r²SCAN starts on displaced Si216
+
+For a 3 × 3 × 3 repeat of the conventional eight-atom diamond cell, the following settings
+reduced the cold SCF from 15 to 13 iterations on two independently displaced geometries.
+The comparison used 15 Ha, Γ sampling, 518 bands, mixed precision and disabled symmetry.
+
+```python
+result = silicon216_system.scf(
+    mix_kerker_q0=0.65, mix_alpha=0.9,
+    fp32_until=0.003, eig_tol_factor=0.18, mix_fcc_repeats=3,
+    scf_rtol=1e-9, scf_etol=1e-11,
+)
+```
+
+On Trillian's RTX A4000, median times including setup, forces and stress fell from 29.59 to
+25.24 s and from 28.52 to 25.39 s. With global mixing, the same precision and eigensolver
+schedule took 14 iterations on both cells. On a third displaced Si216 geometry, both versions
+of that schedule took 14 iterations. On smaller LiF cells the FCC fit increased the count.
 
 ## Layout
 
