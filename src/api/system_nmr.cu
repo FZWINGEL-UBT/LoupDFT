@@ -2,6 +2,7 @@
 #include <cmath>
 
 #include "api/system.hpp"
+#include "core/arena.hpp"
 #include "core/error.hpp"
 
 namespace ldft {
@@ -24,8 +25,19 @@ void System::nmr(const NmrOptions& opt) {
   NmrOptions o = opt;
   const bool sym = symmetry.nops() > 1;
   if (sym) o.time_reversal = false;
-  last_nmr = nmr_shielding(*dev, *ham, *wfft, *fft, scf_driver->veff(), *tables, species, *atoms, davidson->psi(),
-                           nbands, last_scf.eigenvalues, nocc, o);
+  if (ham_w && params.nmr_dual != 0) {
+    // the wavefunctions' own grid (four times their cutoff; ultrasoft and PAW sets with a larger density
+    // cutoff): the same plane-wave spheres, every product of the current on it exactly, the potential carried
+    // over spectrally as in the SCF
+    ArenaScope sc(dev->arena());
+    double* vs = dev->arena().alloc<double>(grid_w->nfft());
+    grid_w->spectral_transfer(*grid, scf_driver->veff(), vs, 1);
+    last_nmr = nmr_shielding(*dev, *ham_w, *wfft_w, *fft_w, vs, *tables, species, *atoms, davidson->psi(), nbands,
+                             last_scf.eigenvalues, nocc, o);
+  } else {
+    last_nmr = nmr_shielding(*dev, *ham, *wfft, *fft, scf_driver->veff(), *tables, species, *atoms, davidson->psi(),
+                             nbands, last_scf.eigenvalues, nocc, o);
+  }
   if (!sym) return;
   NmrResult& r = last_nmr;
   auto global = [&](double* t) {

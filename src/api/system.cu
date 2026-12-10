@@ -33,7 +33,7 @@ bool build_time_key(const std::string& key) {
   static const char* const names[] = {"ecut", "ecut_rho", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin",
                                       "chefsi_degree", "symmetry_all_translations", "gemm_emulation", "k_window", "mgga_core_tau", "mgga_alpha_reg",
                                       "gemm_mantissa_bits", "gemm_emulation_work", "xc", "eigensolver", "precision",
-                                      "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid",
+                                      "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid", "nmr_dual",
                                       "fft_prune", "fft_fused", "sym_orbits", "xc_orbits", "rho_real_fft", "table_cache", "search_metric",
                                       "conj_reuse", "tail_metric", "tail_gram", "fft_coop", "tail_rot",
                                       "tail_ortho", "paw_device", "paw_device_share", "rs_projectors", "rs_mask", "hubbard_projectors", "nmr"};
@@ -180,6 +180,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "real_gamma") params.real_gamma = v;
   else if (key == "fp32_ritz") params.fp32_ritz = v;
   else if (key == "dual_grid") params.dual_grid = static_cast<int>(v);
+  else if (key == "nmr_dual") params.nmr_dual = static_cast<int>(v);
   else if (key == "tail_eig") {
     LDFT_REQUIRE(v >= 0 && v <= 2, "tail_eig is 0, 1 or 2");
     params.tail_eig = static_cast<int>(v);

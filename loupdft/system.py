@@ -16,7 +16,7 @@ from ._lib import check, lib, ptr
 # it is known at construction.
 BUILD_KEYS = ("ecut", "ecut_rho", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin", "chefsi_degree",
               "symmetry_all_translations", "gemm_emulation", "gemm_mantissa_bits", "gemm_emulation_work", "xc", "eigensolver", "precision",
-              "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid", "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache", "search_metric",
+              "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid", "nmr_dual", "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache", "search_metric",
               "conj_reuse", "tail_metric", "tail_gram", "fft_coop", "tail_rot", "tail_ortho",
               "paw_device", "paw_device_share", "hubbard_projectors", "profile", "smearing", "xc_orbits", "rs_projectors",
               "rs_mask", "nmr")

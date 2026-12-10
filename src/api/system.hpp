@@ -96,6 +96,8 @@ struct SystemParams {
   int fp32_ritz = 1;
   // a grid of their own for the wavefunctions where the density cutoff exceeds four times theirs (0: never)
   int dual_grid = 1;
+  // NMR on the wavefunctions' own grid when there is one (0: on the density grid)
+  int nmr_dual = 1;
   // the mixed tail's projected eigenproblem (LobpcgMixed::set_tail_eig): only its lowest pairs, 1 to 1.6% of
   // an SCF with real wavefunctions (0: the batched routine for all pairs)
   int tail_eig = 2;
