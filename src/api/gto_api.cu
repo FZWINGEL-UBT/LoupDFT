@@ -95,6 +95,10 @@ int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j) {
   });
 }
 
+int ldft_gto_set_exchange_single(ldft_gto* g, int on) {
+  return guarded([&] { g->df->set_exchange_single(on != 0); });
+}
+
 int ldft_gto_set_exchange_right(ldft_gto* g, const double* y, int ncol) {
   return guarded([&] {
     const int n = g->df->nao();

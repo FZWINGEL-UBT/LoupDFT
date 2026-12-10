@@ -203,3 +203,23 @@ def test_shielding_device_native_matches_cpu_df():
     s_nat, iso_nat = shielding(syms, pos, device="native", **kw)
     s_cpu, iso_cpu = shielding(syms, pos, device="cpu", **kw)
     np.testing.assert_allclose(s_nat, s_cpu, atol=2e-3)
+
+
+def test_native_scf_single_precision_k_start():
+    """Early cycles with single-precision K (single_switch) reach the double-precision SCF energy."""
+    from pyscf import gto
+
+    from loupdft.gto_scf import NativeRKS
+
+    mol = gto.M(atom="O 0 0 0.12; H 0 0.76 -0.47; H 0.1 -0.76 -0.47", basis="cc-pvtz", verbose=0)
+    ref = NativeRKS(mol, xc="pbe0", auxbasis="cc-pvtz-jkfit", grid_level=3)
+    e_ref = ref.kernel()
+    mf = NativeRKS(mol, xc="pbe0", auxbasis="cc-pvtz-jkfit", grid_level=3, single_switch=1e-4)
+    e = mf.kernel()
+    assert mf.converged and mf.single_cycles > 0
+    assert abs(e - e_ref) < 1e-9
+    k64 = ref.fit.get_k_factors(ref.mo_coeff[:, :5])
+    ref.fit.set_k_single(True)
+    k32 = ref.fit.get_k_factors(ref.mo_coeff[:, :5])
+    ref.fit.set_k_single(False)
+    assert np.abs(k32 - k64).max() < 1e-5 * np.abs(k64).max()

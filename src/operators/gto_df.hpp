@@ -57,6 +57,10 @@ class GtoDf {
   // vj, vk: device 3 x nao x nao (column-major blocks), overwritten.
   void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj, double* vk);
   int npair() const { return npair_; }
+  // exchange() in single precision (unpacked blocks, products and per-block sums in FP32, summed in FP64):
+  // about 1e-7 relative, for early SCF cycles
+  void set_exchange_single(bool on) { k_single_ = on; }
+  void exchange_single(const double* x, const double* y, int ncol, double* k);
   // c_P = sum_mn B_P,mn d_mn (device naux)
   void fit_coeffs(const double* d, double* c);
 
@@ -77,6 +81,7 @@ class GtoDf {
   void pack_block(const double* full, int p0, int pb);  // full[m + n nao + p nao^2] -> b_
   // u[m + p nao + n nao pb] = B_(P0 + p),mn for p < pb
   void unpack(int p0, int pb, double* u) const;
+  void unpack(int p0, int pb, float* u) const;
   // T^T X T for cb column-major nco x nco orbital blocks (tmp: nco x nao x cb)
   void orb_to_sph(const double* cart, double* tmp, double* out, int cb);
 
@@ -90,6 +95,7 @@ class GtoDf {
   double* rys_ = nullptr;
   double* b_ = nullptr;    // packed: npair x naux
   int npair_ = 0, pblk_ = 0;  // auxiliary functions per unpacked block
+  bool k_single_ = false;
   double* by_ = nullptr;  // B_P Y of set_exchange_right, per block of pblk: [m + p nao + i nao pb] at P0 nao ncol
   int by_cols_ = 0, by_cap_ = 0;
 };

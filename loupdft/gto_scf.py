@@ -23,7 +23,8 @@ class NativeRKS:
     grid level. After kernel(): e_tot, mo_coeff, mo_energy, mo_occ, converged (NumPy arrays)."""
 
     def __init__(self, mol, xc="pbe0", auxbasis="def2-universal-jkfit", grid_level=3, conv_tol=1e-10,
-                 max_cycle=100, verbose=False, conv_tol_grad=None, coarse_grid_level=None, coarse_switch=1e-4):
+                 max_cycle=100, verbose=False, conv_tol_grad=None, coarse_grid_level=None, coarse_switch=1e-4,
+                 single_switch=None):
         key = xc.lower().replace(" ", "")
         if key not in FUNCTIONALS:
             raise NotImplementedError(f"functional {xc} (native: {', '.join(FUNCTIONALS)})")
@@ -37,6 +38,8 @@ class NativeRKS:
         self.conv_tol_grad = conv_tol_grad if conv_tol_grad is not None else np.sqrt(conv_tol)
         # early cycles on a coarser grid until max |[F, D]| < coarse_switch, then the target grid (DIIS restarted)
         self.coarse_grid_level, self.coarse_switch = coarse_grid_level, coarse_switch
+        # early cycles with K in single precision until max |[F, D]| < single_switch (None: never)
+        self.single_switch = single_switch
         self.converged = False
         self.timings = {}
 
@@ -125,6 +128,9 @@ class NativeRKS:
         e_old = None
         self.converged = False
         self.coarse_cycles = 0
+        self.single_cycles = 0
+        single = self.single_switch is not None and self.hyb != 0
+        self.fit.set_k_single(single)
         for it in range(1, self.max_cycle + 1):
             veff, e2 = self.get_veff(c, occ)
             f = self.h + veff
@@ -135,10 +141,18 @@ class NativeRKS:
             errn = np.abs(err).max()
             if self.verbose:
                 print(f"SCF {it:3d} E {e_tot:.12f} |[F,D]| {errn:.2e}", flush=True)
-            if self._on_grid is not None and self._on_grid is not self.grids and errn < self.coarse_switch:
-                # to the target grid: rebuild this Fock matrix there, restart DIIS
-                self._use_grid(self.grids)
-                self.coarse_cycles = it
+            to_grid = self._on_grid is not None and self._on_grid is not self.grids and errn < self.coarse_switch
+            to_double = single and errn < self.single_switch and not (
+                self._on_grid is not None and self._on_grid is not self.grids)
+            if to_grid or to_double:
+                # to the target grid / double-precision K: rebuild this Fock matrix, restart DIIS
+                if to_grid:
+                    self._use_grid(self.grids)
+                    self.coarse_cycles = it
+                if to_double or (single and errn < self.single_switch):
+                    single = False
+                    self.fit.set_k_single(False)
+                    self.single_cycles = it
                 diis_f, diis_e = [], []
                 veff, e2 = self.get_veff(c, occ)
                 f = self.h + veff
@@ -169,6 +183,7 @@ class NativeRKS:
             except np.linalg.LinAlgError:
                 pass
             e, c = self._diag(f)
+        self.fit.set_k_single(False)
         # the energy of the last density; orbitals: eigenvectors of its (unextrapolated) Fock matrix
         e, c = self._diag(self.h + veff)
         self.e_tot = e_tot

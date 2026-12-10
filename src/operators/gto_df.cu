@@ -44,6 +44,50 @@ void GtoDf::unpack(int p0, int pb, double* u) const {
   });
 }
 
+void GtoDf::unpack(int p0, int pb, float* u) const {
+  const i64 ns = orb_.nsph, np = npair_;
+  const double* b = b_ + static_cast<i64>(p0) * np;
+  parallel_for(dev_, ns * ns * pb, [=] __device__(i64 i) {
+    const i64 m = i % ns, p = (i / ns) % pb, n = i / (ns * pb);
+    u[i] = static_cast<float>(b[pair_index(m, n, ns) + p * np]);
+  });
+}
+
+void GtoDf::exchange_single(const double* x, const double* y, int ncol, double* k) {
+  ArenaScope sc(dev_.arena());
+  auto& ar = dev_.arena();
+  const int ns = orb_.nsph, nau = aux_.nsph;
+  const i64 ub = static_cast<i64>(ns) * pblk_, nn = static_cast<i64>(ns) * ns;
+  float* u = ar.alloc<float>(ub * ns);
+  float* xf = ar.alloc<float>(static_cast<i64>(ns) * ncol);
+  float* yf = (x == y) ? xf : ar.alloc<float>(static_cast<i64>(ns) * ncol);
+  float* kf = ar.alloc<float>(nn);
+  parallel_for(dev_, static_cast<i64>(ns) * ncol, [=] __device__(i64 i) {
+    xf[i] = static_cast<float>(x[i]);
+    if (yf != xf) yf[i] = static_cast<float>(y[i]);
+  });
+  const i64 room = static_cast<i64>(ar.capacity() - ar.used()) / 4 - 1024;
+  const int cc = static_cast<int>(std::min<i64>(ncol, std::max<i64>(1, room / (2 * ub))));
+  float* bx = ar.alloc<float>(ub * cc);
+  float* by = (x == y) ? bx : ar.alloc<float>(ub * cc);
+  for (int p0 = 0; p0 < nau; p0 += pblk_) {
+    const int pb = std::min(pblk_, nau - p0);
+    const int rows = ns * pb;
+    unpack(p0, pb, u);
+    for (int i0 = 0; i0 < ncol; i0 += cc) {
+      const int nc = std::min(cc, ncol - i0);
+      gemm_batched(dev_, 'N', 'N', rows, nc, ns, 1.0f, u, rows, 0, xf + static_cast<i64>(i0) * ns, ns, 0, 0.0f, bx,
+                   rows, 0, 1);
+      if (y != x)
+        gemm_batched(dev_, 'N', 'N', rows, nc, ns, 1.0f, u, rows, 0, yf + static_cast<i64>(i0) * ns, ns, 0, 0.0f, by,
+                     rows, 0, 1);
+      gemm_batched(dev_, 'N', 'T', ns, ns, pb * nc, 1.0f, bx, ns, 0, by, ns, 0, 0.0f, kf, ns, 0, 1);
+      const float* kk = kf;
+      parallel_for(dev_, nn, [=] __device__(i64 i) { k[i] += static_cast<double>(kk[i]); });
+    }
+  }
+}
+
 void GtoDf::pack_block(const double* full, int p0, int pb) {
   const i64 ns = orb_.nsph, np = npair_, nn = ns * ns;
   double* b = b_ + static_cast<i64>(p0) * np;
@@ -281,6 +325,7 @@ void GtoDf::coulomb(const double* d, double* j) {
 }
 
 void GtoDf::exchange(const double* x, const double* y, int ncol, double* k) {
+  if (k_single_) return exchange_single(x, y, ncol, k);
   ArenaScope sc(dev_.arena());
   auto& ar = dev_.arena();
   const int ns = orb_.nsph, nau = aux_.nsph;

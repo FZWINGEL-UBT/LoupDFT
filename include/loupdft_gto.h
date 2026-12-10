@@ -26,6 +26,8 @@ int ldft_gto_build_df(ldft_gto* g, const double* w);
 int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j);
 /* K of the density X Y^T: sum_P (B_P X)(B_P Y)^T. */
 int ldft_gto_exchange(ldft_gto* g, const double* x, const double* y, int ncol, double* k);
+/* ldft_gto_exchange in single precision (on != 0; about 1e-7 relative) or double (0, the default). */
+int ldft_gto_set_exchange_single(ldft_gto* g, int on);
 /* Caches B_P Y (y: nao x ncol) for ldft_gto_exchange_right; the first call fixes the capacity. */
 int ldft_gto_set_exchange_right(ldft_gto* g, const double* y, int ncol);
 /* k_s = sum_P (B_P X_s)(B_P Y)^T for nset factors X_s (x: nao x (ncol nset), column-major, sets in order),
