@@ -10,7 +10,10 @@ from loupdft.native_molecular import MolecularDFT
     ("OH2", [[0,0,0],[0,1.49,1.08],[.05,-1.49,1.08]]),
     ("HNCO", [[-2.95,1.75,.08],[-2.30,.04,0],[0,0,0],[2.20,-.02,.06]]),
 ])
-def test_fit_label(symbols, positions):
+@pytest.mark.parametrize("long_exchange", ["ri", "fourier"])
+def test_fit_label(symbols, positions, long_exchange, monkeypatch):
+    monkeypatch.setenv("LOUPDFT_MOLECULAR_LONG_EXCHANGE", long_exchange)
+    monkeypatch.setenv("LOUPDFT_MOLECULAR_GRID_SETUP", "cuda" if long_exchange == "fourier" else "host")
     gto = pytest.importorskip("pyscf.gto")
     dft = pytest.importorskip("pyscf.dft")
     d3 = pytest.importorskip("dftd3.interface")
@@ -45,12 +48,16 @@ def test_fit_label(symbols, positions):
         assert abs(f[1,2]+(displaced[1]-displaced[0])/2e-4)<2e-7
 
 
-def test_fitted_mixer_stationarity(monkeypatch):
+@pytest.mark.parametrize("xc_precision", ["fp64", "mixed"])
+def test_fitted_mixer_stationarity(monkeypatch, xc_precision):
     atoms = Atoms("OH2", positions=np.array([[0, 0, 0], [0, 1.49, 1.08],
                                               [.05, -1.49, 1.08]]) * Bohr)
     results = []
     for mixer in ("damped", "anderson"):
         monkeypatch.setenv("LOUPDFT_MOLECULAR_MIXER", mixer)
+        monkeypatch.setenv("LOUPDFT_MOLECULAR_XC_MATRIX", "fp64" if mixer == "damped" else xc_precision)
+        monkeypatch.setenv("LOUPDFT_MOLECULAR_SEED",
+                           "huckel" if mixer == "anderson" and xc_precision == "mixed" else "core")
         atoms.calc = MolecularDFT(exchange="df", grid_tol=1e-14, integral_tol=1e-12)
         forces = atoms.get_forces()
         results.append((atoms.get_potential_energy(), forces, atoms.calc.iterations))

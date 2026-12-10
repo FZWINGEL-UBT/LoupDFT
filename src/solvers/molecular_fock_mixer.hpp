@@ -16,21 +16,26 @@ class MolecularFockMixer {
   std::array<std::array<double,limit>,limit> gram{};
   std::vector<double> input;
 public:
-  void mix(Device& dev,double* f,const double* previous,size_t nn){
+  void mix(Device& dev,double* f,const double* previous,size_t nn,
+           const double* residual=nullptr,size_t residual_size=0){
     if(history.size()==limit){
       history.pop_front();
       for(int i=0;i<limit-1;++i)for(int j=0;j<limit-1;++j)gram[i][j]=gram[i+1][j+1];
     }
     history.emplace_back();
     auto& last=history.back();
-    last.f.resize(nn);last.r.resize(nn);input.resize(nn);
+    if(!residual)residual_size=nn;
+    last.f.resize(nn);last.r.resize(residual_size);input.resize(nn);
     dev.download(last.f.data(),f,nn*sizeof(double));
-    dev.download(input.data(),previous,nn*sizeof(double));
-    for(size_t i=0;i<nn;++i)last.r[i]=last.f[i]-input[i];
+    if(residual)dev.download(last.r.data(),residual,residual_size*sizeof(double));
+    else{
+      dev.download(input.data(),previous,nn*sizeof(double));
+      for(size_t i=0;i<nn;++i)last.r[i]=last.f[i]-input[i];
+    }
     int m=int(history.size());
     for(int j=0;j<m;++j){
       double dot=0.;
-      for(size_t i=0;i<nn;++i)dot+=last.r[i]*history[j].r[i];
+      for(size_t i=0;i<residual_size;++i)dot+=last.r[i]*history[j].r[i];
       gram[m-1][j]=gram[j][m-1]=dot;
     }
     // Minimize ||sum c_i r_i||^2 subject to sum c_i=1.
@@ -61,7 +66,10 @@ public:
         double c=a[i][m+1];for(size_t k=0;k<nn;++k)input[k]+=c*history[i].f[k];
       }
     }else if(m==1)input=last.f;
-    else for(size_t k=0;k<nn;++k)input[k]=.5*(input[k]+last.f[k]);
+    else{
+      if(residual)dev.download(input.data(),previous,nn*sizeof(double));
+      for(size_t k=0;k<nn;++k)input[k]=.5*(input[k]+last.f[k]);
+    }
     dev.upload(f,input.data(),nn*sizeof(double));
   }
   void restore_raw(Device& dev,double* f){

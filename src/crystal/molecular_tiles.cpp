@@ -39,6 +39,20 @@ GridTiles prepare_grid_tiles(GaussianMolecule& m,double tolerance){
     double r=support_radius(ao,m.primitives,tolerance);
     radius2.push_back(r*r);
   }
+  // Cartesian functions on one center have the same distance to each tile.
+  struct Center {size_t first,end;double largest;};
+  std::vector<Center> centers;
+  for(size_t first=0;first<m.orbitals.size();){
+    const auto& center=m.orbitals[first].center;
+    size_t end=first+1;
+    double largest=radius2[first];
+    while(end<m.orbitals.size() && std::equal(center,center+3,m.orbitals[end].center)){
+      largest=std::max(largest,radius2[end]);
+      ++end;
+    }
+    centers.push_back({first,end,largest});
+    first=end;
+  }
   const int points=m.points_xyzw.size()/4;
   std::vector<int> order(points);std::iota(order.begin(),order.end(),0);
   GridTiles result;
@@ -59,12 +73,15 @@ GridTiles prepare_grid_tiles(GaussianMolecule& m,double tolerance){
       self(self,first,mid);self(self,mid,last);return;
     }
     const auto start=result.basis.size();
-    for(size_t j=0;j<m.orbitals.size();++j){
+    for(const auto& group:centers){
+      const auto& center=m.orbitals[group.first].center;
       double dist2=0;
       for(int k=0;k<3;++k){
-        double x=m.orbitals[j].center[k],dx=std::max({0.,low[k]-x,x-high[k]});dist2+=dx*dx;
+        double x=center[k],dx=std::max({0.,low[k]-x,x-high[k]});dist2+=dx*dx;
       }
-      if(dist2<=radius2[j])result.basis.push_back(j);
+      if(dist2>group.largest)continue;
+      for(size_t j=group.first;j<group.end;++j)
+        if(dist2<=radius2[j])result.basis.push_back(j);
     }
     int active=result.basis.size()-start;
     result.tiles.push_back({first,last-first,active,start});

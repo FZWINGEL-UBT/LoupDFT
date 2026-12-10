@@ -42,7 +42,7 @@ void fitted_local_gradient(Device& dev,const GaussianMolecule& h,const MoleculeV
   ArenaScope scope(dev.arena());int no=m.nocc,n=m.ncart,na=m.natoms;
   auto* owners=send(dev,h.ao_to_atom);auto* grid_owner=send(dev,h.grid_owner);
   LDFT_CUDA(one_electron_gradient(dev.stream(),m.basis,n,m.primitives,m.atoms,na,owners,d,w,grad));
-  auto* scratch=dev.arena().alloc<double>(128LL*(12*n+6));
+  auto* scratch=m.tiles?nullptr:dev.arena().alloc<double>(128LL*(12*n+6));
   auto* energy=dev.arena().alloc_zero<double>(1);
   if(m.tiles)screened_xc_grid(dev,*m.tiles,m.tile_indices,m.basis,n,m.primitives,m.points_xyzw,
                               c,no,energy,nullptr,m.atoms,na,owners,grid_owner,grad);
@@ -72,24 +72,52 @@ void ee_gradient(Device& dev,const MoleculeView& m,const std::vector<int>& owner
 }
 // Positions in Bohr; energy and forces are returned in atomic units. No Python dependencies.
 static int label(int nat,const int* z,const double* xyz,int charge,int radial_order,
-                                    double integral_tol,double* energy,double* forces,int* iterations,char* errmsg,size_t errlen,bool fitted,double grid_tol=0){
+                                    double integral_tol,double* energy,double* forces,int* iterations,char* errmsg,size_t errlen,bool fitted,double grid_tol=0,
+                                    const double* seed=nullptr,int seed_occ=0,int seed_sph=0){
   using namespace ldft;using namespace ldft::molecular;
   try {
     LDFT_REQUIRE(nat>0 && z && xyz && energy && iterations,"invalid molecular label arguments");
     std::vector<Nucleus> atoms(nat);
     for(int i=0;i<nat;++i){std::copy_n(xyz+3*i,3,atoms[i].center);atoms[i].charge=z[i];}
     if(fitted && std::getenv("LOUPDFT_FIT_TIMING"))std::fprintf(stderr,"Preparing %d-atom basis and grid\n",nat);
-    auto host=prepare_def2(atoms,charge,radial_order);
+    const char* grid_impl=std::getenv("LOUPDFT_MOLECULAR_GRID_SETUP");
+    LDFT_REQUIRE(!grid_impl || std::strcmp(grid_impl,"cuda")==0 || std::strcmp(grid_impl,"host")==0,
+                 "grid setup must be host or cuda");
+    const bool device_grid=grid_impl ? std::strcmp(grid_impl,"cuda")==0 : nat>=32;
+    auto host=prepare_def2(atoms,charge,radial_order,device_grid);
     if(fitted && std::getenv("LOUPDFT_FIT_TIMING"))std::fprintf(stderr,"Grid %zu points; basis %zu Cartesian\n",host.points_xyzw.size()/4,host.orbitals.size());
     size_t n=host.orbitals.size(),h=host.nsph;
+    if(seed || seed_occ || seed_sph)
+      LDFT_REQUIRE(seed && seed_occ==host.nocc && seed_sph==host.nsph,"occupied seed dimensions differ from molecular basis");
+    std::vector<double> coarse_guess;
+    const char* guess=std::getenv("LOUPDFT_MOLECULAR_INITIAL_BASIS");
+    const bool extra_radial=guess && std::strcmp(guess,"nested-radial-pbe")==0;
+    if(fitted && !seed && guess && (extra_radial || std::strcmp(guess,"nested-pbe")==0)){
+      coarse_guess=nested_pbe_guess(host,extra_radial);
+      if(!coarse_guess.empty())seed=coarse_guess.data();
+    }
     // Dense matrices, eigensolver workspace, quadrature, plus the simultaneously live displaced grid.
     size_t bytes=(48ULL<<20)+8*(16*n*n+9*h*h+6*n*h+12*n*128+3*host.points_xyzw.size());
     if(fitted)bytes+=8*(2*n*n+2*n*host.nocc+4*n+128*host.nocc*host.nocc)+(64ULL<<20);
+    const char* xc_matrix=std::getenv("LOUPDFT_MOLECULAR_XC_MATRIX");
+    const char* k_schedule=std::getenv("LOUPDFT_MOLECULAR_K_SCHEDULE");
+    if(fitted && k_schedule && std::strcmp(k_schedule,"alternate")==0)
+      bytes+=sizeof(double)*n*n+256;
+    if(fitted && k_schedule && std::strcmp(k_schedule,"compressed")==0)
+      bytes+=sizeof(double)*(n*host.nocc+4ULL*host.nocc*host.nocc)+1024;
+    if(grid_tol>0 && xc_matrix && (std::strcmp(xc_matrix,"anchored")==0 || std::strcmp(xc_matrix,"projected")==0))
+      bytes+=sizeof(double)*(n*n+5*(host.points_xyzw.size()/4))+512;
     GridTiles tiles;
     LDFT_REQUIRE(std::isfinite(grid_tol) && grid_tol>=0,"invalid grid tolerance");
     if(grid_tol>0){
       tiles=prepare_grid_tiles(host,grid_tol);
       size_t cap=tiles.largest;
+      const char* force_precision=std::getenv("LOUPDFT_MOLECULAR_XC_FORCE_ORBITALS");
+      if(fitted && forces && force_precision && std::strcmp(force_precision,"fp32")==0)
+        bytes+=sizeof(float)*(cap*host.nocc+512*(2*cap+host.nocc))+256;
+      const char* pair_cache=std::getenv("LOUPDFT_MOLECULAR_PARTITION_CACHE");
+      if(fitted && forces && pair_cache && (std::strcmp(pair_cache,"1")==0 || (nat<=1024 && (std::strcmp(pair_cache,"compact")==0 || std::strcmp(pair_cache,"bounded")==0))))
+        bytes+=sizeof(double2)*size_t(nat)*nat+256;
       bytes+=tiles.basis.size()*sizeof(int)+8*(cap*cap+cap*host.nocc+128*(12*cap+4*host.nocc+6))+cap*(sizeof(Gaussian)+sizeof(int));
       if(std::getenv("LOUPDFT_FIT_TIMING"))std::fprintf(stderr,"Grid screening %.1e tiles %zu mean active %.1f/%zu max %zu\n",grid_tol,tiles.tiles.size(),double(tiles.basis.size())/tiles.tiles.size(),n,cap);
     }
@@ -104,8 +132,8 @@ static int label(int nat,const int* z,const double* xyz,int charge,int radial_or
     MolecularScfResult result;
     if(fitted){
       occupied=ar.alloc<double>(n*host.nocc);
-      fit=std::make_unique<MolecularFit>(dev,host,integral_tol);
-      result=molecular_df_scf(dev,m,d,w,*fit,occupied);
+      fit=std::make_unique<MolecularFit>(dev,host,integral_tol,forces!=nullptr);
+      result=molecular_df_scf(dev,m,d,w,*fit,occupied,seed);
     }else{
       quartets=std::make_unique<QuartetList>(dev,m.basis,m.primitives,m.ncart,integral_tol);
       result=molecular_scf(dev,m,d,w,*quartets);
@@ -140,4 +168,11 @@ extern "C" int ldft_molecular_df_label(int nat,const int* z,const double* xyz,in
 extern "C" int ldft_molecular_screened_df_label(int nat,const int* z,const double* xyz,int charge,int radial_order,
                                     double integral_tol,double grid_tol,double* energy,double* forces,int* iterations,char* errmsg,size_t errlen){
   return label(nat,z,xyz,charge,radial_order,integral_tol,energy,forces,iterations,errmsg,errlen,true,grid_tol);
+}
+
+extern "C" int ldft_molecular_seeded_df_label(int nat,const int* z,const double* xyz,int charge,int radial_order,
+                                  double integral_tol,double grid_tol,const double* seed,int nocc,int nsph,
+                                  double* energy,double* forces,int* iterations,char* errmsg,size_t errlen){
+  return label(nat,z,xyz,charge,radial_order,integral_tol,energy,forces,iterations,errmsg,errlen,true,
+               grid_tol,seed,nocc,nsph);
 }
