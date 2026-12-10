@@ -27,7 +27,7 @@ void gemm(const Device& dev, char ta, char tb, int m, int n, int k, double alpha
 // C = A X for a tall A (rows x na, column-major, lda) and few columns (X: na x ncol, ldx): one thread per row,
 // a 4 x 8 register tile per thread, X tiled through shared memory (cuBLAS reaches about 40% of the FP64
 // peak on this shape: 4 x 4096 rows, 24 columns).
-constexpr int kSkinnyCols = 8, kSkinnyRows = 4, kSkinnyTile = 32, kSkinnyThreads = 128;
+constexpr int kSkinnyCols = 8, kSkinnyRows = 1, kSkinnyTile = 32, kSkinnyThreads = 128;
 
 // each thread: kSkinnyRows rows (strided by the block's width, for coalescing) x kSkinnyCols columns
 __global__ __launch_bounds__(kSkinnyThreads) void skinny_kernel(const double* a, i64 lda, int rows, int na,
