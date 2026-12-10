@@ -3022,3 +3022,33 @@ The ten silent failure modes:
 | 8 | orthogonality loss in Cholesky QR | built: the G0 ladder gate with synthetic sets from kappa 1e2 to 1e18, padded rows included (tests/test_g0_ladder.py). On these sets, Cholesky QR twice by itself failed loudly (the factorisation broke down at kappa 3e8), not silently (section 9) |
 | 9 | premature convergence under heavy damping | built (tests/test_silent_failures.py): convergence needs the residual int abs(rho_out - rho_in) / N, not only the energy change. Under plain mixing at alpha = 0.05 on displaced Al, the energy criterion alone stopped after 19 steps with the forces 2.7e-5 Ha/Bohr off; with the residual, 43 steps and 2.4e-7 |
 | 10 | stream races, uninitialised buffers, run-to-run bits | built: `tools/sanitize.sh` runs memcheck, initcheck, racecheck and synccheck over 8 cases, with the arena in checked mode. None of the four reports anything in the engine's kernels; racecheck finds 0 hazards (section 9). Ewald's sums are now deterministic, and five runs are bitwise identical |
+
+## 12. NMR shielding (started 10 Dec 2026)
+
+Owner, 10 Dec 2026: NMR shielding on the GPU, for crystals and molecules (ideally with solvent); proteins are
+the main target, but first GIPAW for insulating crystals in the plane-wave engine. Allowed: GIPAW-enabled
+pseudopotentials, QE-GIPAW as the oracle.
+
+**Oracle.** QE-GIPAW 7.5 (tag `7.5`, github.com/dceresoli/qe-gipaw) in WSL `~/qe-gipaw-7.5`, built against
+`~/wei-qe-7.5/source` (`make -j1`: the parallel build races). Its test suite carries NMR cases with reference
+outputs (NC quartz; US and PAW cases) and norm-conserving GIPAW data sets for H, B, C, N, O, Li, Cl, Si
+(`tests/NMR/pseudo`, the Troullier-Martins `*-tm-gipaw.UPF`); the JTH PAW sets in `~/loupdft_tables` carry
+`PP_GIPAW_CORE_ORBITALS`. QE-GIPAW is GPL: it is run, not read for code; LoupDFT's implementation follows the
+papers (Pickard and Mauri, PRB 63, 245101 (2001), norm-conserving; Yates, Pickard and Mauri, PRB 76, 024401
+(2007), the sum-rule/"crystal" current and ultrasoft; d'Avezac, Marzari and Mauri, PRB 76, 165122 (2007)).
+
+**Stages**, each gated against QE-GIPAW's printed contributions (f-sum rule, chi_bare, sigma bare / para /
+dia / core / macroscopic shape, per atom):
+1. GIPAW data: `PP_GIPAW_ORBITALS` (all-electron and pseudo reconstruction orbitals), core orbitals; the
+   GIPAW projectors built from them.
+2. A NumPy reference (`loupdft/pyref/nmr.py`): dense H at k and k +- q, direct Sternheimer solves, current,
+   Biot-Savart, the on-site terms. Small cells only; it is the second oracle and fixes conventions.
+3. The velocity operator on the GPU: -i grad + k plus the nonlocal commutator (d/dk of the projectors, as
+   the stress code's dbeta/dG).
+4. A batched Sternheimer solver on the GPU: (H_{k+q} - eps_i) u1 = -Q_{k+q} v u_i, preconditioned CG over
+   all bands, k-points and the six q-shifts at once, mixed precision as the LOBPCG tail.
+5. Induced current on the grid, symmetrised; induced field by Biot-Savart in G space; the G = 0 term from
+   chi with the macroscopic shape; sigma at the nuclei.
+6. The GIPAW para- and diamagnetic on-site terms and the core contribution.
+7. Ultrasoft and PAW (the overlap's terms, Yates 2007), then molecules (isolated cells, Gamma), then a
+   solvent model, then protein-sized systems.
