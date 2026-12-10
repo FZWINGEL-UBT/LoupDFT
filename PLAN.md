@@ -3407,6 +3407,14 @@ Progress, 10 Dec (all on main):
 - HIP (11c0afe): the library with the gto files links for gfx90a, gfx942, gfx1100 with no undefined
   symbols; 32-lane syncs through `sync32()` (gpu_api.hpp). The 3c kernels: 255-256 VGPRs on gfx942, no
   scratch; the grid's AO kernel spills 912 B per lane (cv[4][28], dynamically indexed). Not run on AMD.
-- Open: XC GEMMs are FP64-bound on this card (screening gains little on a compact molecule); fewer SCF
-  cycles (better guess); CPHF host work; the AO kernel's spill; B3LYP; native grids; pair screening for
-  large molecules.
+- Second round (67d05fc, fe9074b, e3cdb8b, 17edae7, 87eaf85): full Fock of the guess and no rebuilds after
+  convergence; the GIAO XC from three symmetric T^a (0.86 -> 0.29 s); the CPHF exchange with B Co cached and
+  three directions per product (1.26 -> 0.45 s); SCF gradient criterion max |FDS - SDF| < 1e-7 for
+  shieldings (at 1e-6 they sit 2e-3 ppm off; 14 cycles); the first cycles on grid level 0 until 1e-3
+  (SCF 2.67 -> 2.27 s). cuBLAS dsyr2k was tried for the symmetric XC matrices and reverted (64cff6f):
+  twice slower than the full GEMM on this card.
+  Now (87eaf85): shielding() 4.51 s against GPU4PySCF 8.79 s = DF build 0.55 + grids 0.13 + SCF 2.26
+  (6 coarse + 10 fine cycles) + NMR 1.43 (GIAO J/K 0.59, CPHF 0.45, GIAO XC 0.29); isotropic shieldings
+  within 7e-4 ppm of GPU4PySCF. Full suite on 5560080: 718 passed, 2 skipped (murphy).
+- Open: per fine cycle vxc 0.18 s (the V GEMM and the density product at FP64 peak); the 3c integrals of
+  the GIAO terms (0.43 s); the AO kernel's spill; B3LYP; native grids; pair screening for large molecules.
