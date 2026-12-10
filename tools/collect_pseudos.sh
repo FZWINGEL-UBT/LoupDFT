@@ -22,4 +22,6 @@ GIPAW=$HOME/loupdft_tables/gipaw_nc_tm
 for el in Si O C H; do [ -f "$GIPAW/$el.pbe-tm-gipaw.UPF2" ] && cp -n "$GIPAW/$el.pbe-tm-gipaw.UPF2" "$DST"/; done
 # (and its ultrasoft oxygen, for the ultrasoft NMR tests)
 [ -f "$GIPAW/O.pbe-rrkjus-gipaw-dc.UPF2" ] && cp -n "$GIPAW/O.pbe-rrkjus-gipaw-dc.UPF2" "$DST"/
+# (and the PAW pair of its tests/NMR/PAW, for the PAW NMR tests)
+for el in Si O; do [ -f "$HOME/qe-gipaw-7.5/pseudo/$el.GGA-PBESOL-paw.UPF" ] && cp -n "$HOME/qe-gipaw-7.5/pseudo/$el.GGA-PBESOL-paw.UPF" "$DST"/; done
 ls -la "$DST"

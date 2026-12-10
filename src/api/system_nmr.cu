@@ -10,7 +10,6 @@ void System::nmr(const NmrOptions& opt) {
   LDFT_REQUIRE(committed() && last_scf.iterations > 0, "run the SCF before asking for NMR shieldings");
   LDFT_REQUIRE(!kwindows && !gamma_real && davidson, "NMR: complex wavefunctions of all k-points on the device");
   LDFT_REQUIRE(params.nspin == 1, "NMR: one spin");
-  LDFT_REQUIRE(!paw, "NMR: PAW data sets are not implemented yet (norm-conserving and ultrasoft are)");
   for (std::size_t is = 0; is < species.size(); ++is)
     LDFT_REQUIRE(species[is].has_gipaw, "NMR: species " << is << " has no GIPAW reconstruction in its data set");
   const int nocc = static_cast<int>(std::lround(nelec / 2.0));

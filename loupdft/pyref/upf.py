@@ -71,6 +71,9 @@ def read_upf(path) -> Upf:
     head = _attrs(re.search(r"<PP_HEADER(.*?)/>", text, re.S).group(1))
     truth = lambda s: s.strip(".").lower() in ("t", "true")
     mesh = int(head["mesh_size"])
+    pm = re.search(r"<PP_MESH(\s[^>]*)>", text, re.S)
+    if pm and "mesh" in _attrs(pm.group(1)):  # the arrays' length (some PAW files state a larger mesh_size)
+        mesh = int(_attrs(pm.group(1))["mesh"])
     nbeta = int(head["number_of_proj"])
     nlcc = truth(head.get("core_correction", "F"))
     _, r = _block(text, "PP_R")
@@ -107,6 +110,7 @@ def _read_gipaw(u, text, head, truth, mesh):
     u.paw_as_gipaw = truth(head.get("paw_as_gipaw", "F"))
     m = re.search(r"<PP_GIPAW(\s[^>]*)?>(.*?)</PP_GIPAW>", text, re.S)
     if not m:
+        _paw_as_gipaw(u, text, head, truth, mesh)
         return
     g = m.group(2)
     ival = lambda a, k: int(round(float(a[k])))
@@ -126,8 +130,23 @@ def _read_gipaw(u, text, head, truth, mesh):
     vps = _block(g, "PP_GIPAW_VLOCAL_PS")[1]
     u.gipaw_vloc_ae = None if vae is None else vae * RY
     u.gipaw_vloc_ps = None if vps is None else vps * RY
-    is_paw = truth(head.get("is_paw", "F"))
-    u.has_gipaw = bool(u.gipaw_orbitals) or (is_paw and u.paw_as_gipaw)
+    _paw_as_gipaw(u, text, head, truth, mesh)
+
+
+def _paw_as_gipaw(u, text, head, truth, mesh):
+    """PAW sets with paw_as_gipaw: the partial waves are the reconstruction's orbitals, out to the augmentation
+    sphere (as the engine reads them)."""
+    if truth(head.get("is_paw", "F")) and u.paw_as_gipaw and not u.gipaw_orbitals:
+        aug = re.search(r"<PP_AUGMENTATION(.*?)>", text, re.S)
+        a = _attrs(aug.group(1)) if aug else {}
+        ir = int(a.get("cutoff_r_index", a.get("iraug", 0)))
+        for i, l in enumerate(u.beta_l):
+            ae = _block(text, f"PP_AEWFC.{i + 1}")[1]
+            ps = _block(text, f"PP_PSWFC.{i + 1}")[1]
+            assert len(ae) == mesh and len(ps) == mesh
+            rc = float(a["cutoff_r"]) if "cutoff_r" in a else float(u.r[ir - 1])
+            u.gipaw_orbitals.append(dict(label=f"paw{i + 1}", l=l, rc=rc, rc_us=rc, ae=ae, ps=ps))
+    u.has_gipaw = bool(u.gipaw_orbitals)
 
 
 def _normalise_wfcs(u, text, head, truth):

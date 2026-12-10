@@ -88,6 +88,7 @@ class Species {
   std::vector<double> gipaw_vloc_ae, gipaw_vloc_ps;
   std::string aug_shape;
   int iraug = 0, lmax_aug = 0;
+  double aug_cutoff_r = 0.0;      // PP_AUGMENTATION cutoff_r (Bohr; 0 if absent): PAW-as-GIPAW radius
   double core_energy = 0.0;
 
   int mesh() const { return static_cast<int>(r.size()); }

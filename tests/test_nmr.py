@@ -148,33 +148,43 @@ def test_nmr_molecule_in_box_matches_qe_gipaw():
     np.testing.assert_allclose(iso(n["shape"]), 0.30, atol=0.01)
 
 
-def _us_quartz_system(ecut, kpts):
-    """Quartz with QE-GIPAW's ultrasoft oxygen (rrkjus, tests/NMR/US) and the norm-conserving silicon."""
+def _quartz_files(kind):
+    """Si and O data sets: "us" = the norm-conserving Si with QE-GIPAW's ultrasoft O (rrkjus, tests/NMR/US);
+    "paw" = QE-GIPAW's PAW pair of tests/NMR/PAW (PBEsol-made; run here with PBE in both codes)."""
+    names = {"us": ["Si.pbe-tm-gipaw.UPF2", "O.pbe-rrkjus-gipaw-dc.UPF2"],
+             "paw": ["Si.GGA-PBESOL-paw.UPF", "O.GGA-PBESOL-paw.UPF"]}[kind]
+    files = [util.PSEUDO_DIR / n for n in names]
+    for f in files:
+        if not f.exists():
+            raise FileNotFoundError(f"{f} missing: run tools/collect_pseudos.sh")
+    return [str(f) for f in files]
+
+
+def _us_quartz_system(ecut, kpts, kind="us", rho_factor=10.0):
     from loupdft.system import System
 
-    o = util.PSEUDO_DIR / "O.pbe-rrkjus-gipaw-dc.UPF2"
-    if not o.exists():
-        raise FileNotFoundError(f"{o} missing: run tools/collect_pseudos.sh")
-    return System(CELL, [gipaw_upf("Si"), str(o)], ATOM_SPECIES, FRAC, ecut, kpts=kpts, xc="pbe_qe", nbands=28,
-                  ecut_rho=10.0 * ecut, nmr=1)
+    return System(CELL, _quartz_files(kind), ATOM_SPECIES, FRAC, ecut, kpts=kpts, xc="pbe_qe", nbands=28,
+                  ecut_rho=rho_factor * ecut, nmr=1)
 
 
 @pytest.mark.slow
-def test_nmr_ultrasoft_gpu_matches_reference():
-    """Ultrasoft quartz at one k-point: the GPU module against the dense reference (generalized eigenproblems,
-    the screened D of the SCF), term by term. The GPU's bare holds the reference's three currents."""
+@pytest.mark.parametrize("kind", ["us", "paw"])
+def test_nmr_ultrasoft_gpu_matches_reference(kind):
+    """Ultrasoft and PAW quartz at one k-point: the GPU module against the dense reference (generalized
+    eigenproblems, the screened D of the SCF; PAW: the partial waves as GIPAW orbitals out to cutoff_r), term by
+    term. The GPU's bare holds the reference's three currents."""
     from loupdft.pyref.nmr import NmrReference
     from loupdft.pyref.upf import read_upf
 
     ecut, k = 10.0, np.array([[1 / 6, 1 / 6, 1 / 6]])
-    with _us_quartz_system(ecut, k) as s:
+    upfs = [read_upf(f) for f in _quartz_files(kind)]
+    nm = max(sum(2 * l + 1 for l in u.beta_l) for u in upfs)
+    with _us_quartz_system(ecut, k, kind) as s:
         s.scf(scf_etol=1e-12, scf_rtol=1e-10, scf_max_iter=150)
         g = s.nmr(q=0.01)
         veff = s.array("veff", np.float64, (s.nfft,))
         dims = s.fft_dims
-        nm = 8
         dmat = s.array("nl_dmat", np.float64, (len(ATOM_SPECIES), nm, nm))
-    upfs = [read_upf(gipaw_upf("Si")), read_upf(str(util.PSEUDO_DIR / "O.pbe-rrkjus-gipaw-dc.UPF2"))]
     ref = NmrReference(CELL, upfs, ATOM_SPECIES, FRAC, ecut, k, np.ones(1), veff, dims, 24, dmat=dmat).run(q=0.01)
     np.testing.assert_allclose(g["chi_pgv"], ref["chi"]["pGv"], rtol=1e-4, atol=1e-10)
     np.testing.assert_allclose(g["chi_vgv"], ref["chi"]["vGv"], rtol=1e-4, atol=1e-10)
@@ -211,3 +221,30 @@ def test_nmr_ultrasoft_quartz_matches_qe_gipaw():
     mol = abs(np.linalg.det(CELL)) * 0.529177210903e-8 ** 3 * 6.02214076e23 * 1e6
     np.testing.assert_allclose(np.diag(n["chi_vgv"]) * mol, [-62.8210, -62.8671, -62.7333], atol=0.02)
     np.testing.assert_allclose(np.diag(n["shape"]), [8.0156, 8.0326, 7.9835], atol=0.02)
+
+
+@pytest.mark.slow
+def test_nmr_paw_quartz_matches_qe_gipaw():
+    """Quartz with QE-GIPAW's PAW pair (tests/NMR/PAW) run in PBE at 40 / 240 Ry, shifted 3x3x3, q = 0.01, against
+    gipaw.x 7.5 built on QE 7.6 (input_dft = 'PBE'; the same build reproduces the test's PBEsol reference to
+    0.01 ppm; the bundled gipaw.x built on a modified QE 7.5 stops on 'S matrix not positive definite', as
+    does QE at ecutrho 400 here). SCF -390.41127798 Ry in both; every term within 0.05 ppm, totals 0.04."""
+    with _us_quartz_system(20.0, _kmesh(3), "paw", rho_factor=6.0) as s:
+        e = s.scf(scf_etol=1e-12, scf_rtol=1e-10, scf_max_iter=150)["energy"]
+        n = s.nmr(q=0.01)
+    assert abs(2 * e - -390.41127798) < 2e-6
+    iso = lambda t: np.trace(t, axis1=-2, axis2=-1) / 3
+    six = lambda a, b, c: [a, b, c] * 2
+    qe = {"bare": [-21.22] * 3 + six(57.15, 57.15, 57.14),
+          "para": [-364.55, -364.55, -364.41] + six(-6.67, -6.69, -6.69),
+          "para_oo": [-6.67] * 3 + six(-3.78, -3.77, -3.78),
+          "para_lq": [-15.00, -15.00, -15.01] + [-123.20] * 6,
+          "dia": [4.53] * 3 + [21.50] * 6,
+          "total": [438.91, 438.91, 439.05] + six(223.24, 223.22, 223.20)}
+    for name, ref in qe.items():
+        np.testing.assert_allclose(iso(n[name]), ref, atol=0.06, err_msg=name)
+    np.testing.assert_allclose(n["bare"][0], [[-20.6478, 1.2112, 0.2715], [1.2062, -22.0435, 0.1602],
+                                              [-0.8249, -0.4703, -20.9773]], atol=5e-3)
+    mol = abs(np.linalg.det(CELL)) * 0.529177210903e-8 ** 3 * 6.02214076e23 * 1e6
+    np.testing.assert_allclose(np.diag(n["chi_vgv"]) * mol, [-64.4759, -64.5216, -64.3958], atol=0.02)
+    np.testing.assert_allclose(np.diag(n["shape"]), [8.1654, 8.1811, 8.1375], atol=0.02)

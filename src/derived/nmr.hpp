@@ -21,7 +21,8 @@
 // one-centre L_R Q_R term, a q = 0 Sternheimer solve per field direction (in the bare current and para_lq).
 // The GIPAW projectors and one-centre integrals reach to the ultrasoft radius rc_us. Quartz with QE-GIPAW's
 // rrkjus oxygen at 40 Ry: every term within 0.01 ppm of gipaw.x 7.5 but O para / para_lq (-0.28 / +0.21, sum
-// 0.07); totals within 0.07.
+// 0.07); totals within 0.07. PAW data sets (paw_as_gipaw) run the same way with the partial waves as GIPAW
+// orbitals out to the augmentation radius cutoff_r: QE-GIPAW's PAW quartz in PBE within 0.05 ppm per term.
 //
 // All projectors here carry the engine's phases exp(-i (k + G).r_a); the q-shifted operators of the paper
 // weight each atom by exp(i q.R), which turns into a factor exp(+-i q.r_a) on the projections (nmr.cu).

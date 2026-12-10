@@ -157,7 +157,7 @@ void read_gipaw(std::string_view text, const std::string& path, int mesh, Specie
     for (double& v : sp.gipaw_vloc_ae) v *= kRydbergToHartree;
     for (double& v : sp.gipaw_vloc_ps) v *= kRydbergToHartree;
   }
-  sp.has_gipaw = !sp.gipaw_orbitals.empty() || (sp.paw && sp.paw_as_gipaw);
+  sp.has_gipaw = !sp.gipaw_orbitals.empty();
 }
 
 }  // namespace
@@ -258,6 +258,7 @@ Species Species::from_upf(const std::string& path) {
     // QE reads the cutoff from cutoff_r_index (files also carry iraug, the same number in the JTH tables)
     sp.iraug = std::atoi(attr(aug.attrs, "cutoff_r_index").c_str());
     if (sp.iraug <= 0) sp.iraug = std::atoi(attr(aug.attrs, "iraug").c_str());
+    sp.aug_cutoff_r = std::atof(attr(aug.attrs, "cutoff_r").c_str());
     sp.lmax_aug = std::atoi(attr(aug.attrs, "lmax_aug").c_str());
     if (sp.paw) {
       LDFT_REQUIRE(sp.iraug > 0 && sp.iraug <= mesh, "UPF: PAW data set without the augmentation's cutoff: " << path);
@@ -369,6 +370,20 @@ Species Species::from_upf(const std::string& path) {
       for (double& v : w.rchi) v /= norm;
   }
   read_gipaw(text, path, mesh, sp);
+  // PAW data sets with paw_as_gipaw: the partial waves are the reconstruction's orbitals, out to the
+  // augmentation radius cutoff_r (QE-GIPAW's rc for them; the mesh point at cutoff_r_index lies beyond it)
+  if (sp.paw && sp.paw_as_gipaw && sp.gipaw_orbitals.empty() && sp.iraug > 0) {
+    for (int ib = 0; ib < sp.nbeta(); ++ib) {
+      GipawOrbital o;
+      o.l = sp.betas[ib].l;
+      o.label = "paw" + std::to_string(ib + 1);
+      o.rc = o.rc_us = sp.aug_cutoff_r > 0.0 ? sp.aug_cutoff_r : sp.r[sp.iraug - 1];
+      o.ae = sp.ae_wfc[ib];
+      o.ps = sp.ps_wfc[ib];
+      sp.gipaw_orbitals.push_back(std::move(o));
+    }
+  }
+  sp.has_gipaw = !sp.gipaw_orbitals.empty();
   if (sp.nlcc) sp.core_tau = FormFactors::model_core_tau(sp);
   return sp;
 }

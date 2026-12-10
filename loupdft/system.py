@@ -308,10 +308,10 @@ class System:
             eig_tol: float = 0.0) -> dict:
         """NMR shielding tensors (GIPAW, Pickard and Mauri 2001) of the last SCF state, in ppm.
 
-        Norm-conserving or ultrasoft data sets with GIPAW reconstruction (PAW not yet), one spin, complex
+        Norm-conserving, ultrasoft or PAW data sets with GIPAW reconstruction (PAW: paw_as_gipaw), one spin, complex
         wavefunctions; a full k-mesh (time reversal halves the passes) or a symmetric wedge (kmesh with
         symmetry=True: all passes on the irreducible k-points, tensors symmetrised). Returns total, bare, para, dia,
-        and for ultrasoft sets para_oo (occupied-space part) and para_lq (L_R Q_R term) (natoms, 3, 3; zero for
+        and for ultrasoft / PAW sets para_oo (occupied-space part) and para_lq (L_R Q_R term) (natoms, 3, 3; zero for
         norm-conserving ones; bare holds all three currents, as QE-GIPAW prints it), core (natoms,), shape (3, 3)
         (-(8 pi / 3) chi), fsum and the susceptibilities chi_pgv, chi_vgv (3, 3; per volume, Gaussian), and
         iso = trace / 3 of total. sigma[atom][a][b] = -dB_a / dB_b.

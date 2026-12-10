@@ -3128,8 +3128,18 @@ Status 10 Dec 2026 (stages 1-5 in code; `src/derived/nmr.cu`, `System.nmr()`, `t
     within 0.01-0.04 ppm; O para -0.28 and O para_lq +0.21 (sum 0.07); totals within 0.07. At 20 Ry the
     norm-conserving quartz has the same 0.15-0.2 ppm para offset to QE (a cutoff effect of the on-site term).
   - GPU against the reference, term by term at one k-point (`test_nmr_ultrasoft_gpu_matches_reference`).
-  - Not yet: PAW (JTH sets carry paw_as_gipaw = T), the H_k y0 shortcut and the -q extrapolated start with
-    an overlap (disabled for US), timing against QE on murphy.
+- PAW, 10 Dec night: the same code; the partial waves (PP_AEWFC / PP_PSWFC) are the GIPAW orbitals out to the
+  augmentation radius cutoff_r (QE-GIPAW's rc; the mesh point at cutoff_r_index lies beyond it), projectors as
+  for norm-conserving sets. Quartz with QE-GIPAW's PAW pair (tests/NMR/PAW, PBEsol-made) run in PBE at
+  40 / 240 Ry: SCF equal to 1e-8 Ry, every term within 0.05 ppm, totals 0.04
+  (`test_nmr_paw_quartz_matches_qe_gipaw`); GPU against the dense reference at one k-point (parametrised
+  reference test). The oracle: the bundled gipaw.x (built on the modified ~/wei-qe-7.5) stops in cdiaghg
+  ("S matrix not positive definite") on every PAW run, even QE-GIPAW's own test; a copy built on vanilla
+  ~/qe-7.6 (`~/qe-gipaw-on76`, one XML attribute line commented out) reproduces that test's reference to
+  0.01 ppm. QE also stops at ecutrho 400 with these sets; the JTH sets overlap in quartz (O 1.41 + Si 1.91 >
+  3.04 Bohr) and QE's pw.x needed cg there. pyref reads PP_MESH's mesh (PAW files state a larger mesh_size).
+  - Not yet: the H_k y0 shortcut and the -q extrapolated start with an overlap (disabled for US / PAW), timing
+    against QE on murphy.
 
 Stage 8 status, 10 Dec 2026 (`loupdft/molecular_nmr.py`, `tests/test_molecular_nmr.py`; 93a4fca, 9126200):
 - Built on PySCF / GPU4PySCF mean fields (as `loupdft/molecular.py`), not on `codex/native-molecular`: that
