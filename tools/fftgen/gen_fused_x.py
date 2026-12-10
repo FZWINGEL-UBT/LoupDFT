@@ -276,7 +276,7 @@ template <class R> __device__ __forceinline__ const R* fx_pick(const float* f, c
   else return d;
 }
 template <class R> __device__ __forceinline__ Cplx<R> fx_shfl(Cplx<R> v, int mask) {
-  return {__shfl_xor_sync(0xffffffffu, v.re, mask), __shfl_xor_sync(0xffffffffu, v.im, mask)};
+  return {shfl_xor32(v.re, mask), shfl_xor32(v.im, mask)};
 }
 // q = 2, groups g = lane / 16 holding c[k + g h]: g gets y_g of y_l = sum_j c_j (-1)^(j l)
 template <class R> __device__ __forceinline__ Cplx<R> fx_lanes2_inv(Cplx<R> in, int g) {
@@ -328,7 +328,7 @@ struct PairOp {
   i64 yz;
   bool psi;
   __device__ __forceinline__ Cplx<R> operator()(Cplx<R> f, int x) const {
-    const Cplx<R> o{__shfl_xor_sync(0xffffffffu, f.re, 16), __shfl_xor_sync(0xffffffffu, f.im, 16)};
+    const Cplx<R> o{shfl_xor32(f.re, 16), shfl_xor32(f.im, 16)};
     const Cplx<R> v = field[x * yz];
     return psi ? Cplx<R>{f.re * v.re + o.re * v.im, f.im * v.re + o.im * v.im} : Cplx<R>{o.re * v.im, o.im * v.im};
   }
@@ -358,7 +358,7 @@ struct PairDensityOp {
   double w;
   bool psi;
   __device__ __forceinline__ void operator()(Cplx<R> f, int x) const {
-    const R ore = __shfl_xor_sync(0xffffffffu, f.re, 16), oim = __shfl_xor_sync(0xffffffffu, f.im, 16);
+    const R ore = shfl_xor32(f.re, 16), oim = shfl_xor32(f.im, 16);
     if (w != 0.0) {
       const double re = f.re, im = f.im;
       acc[x * yz] += w * (psi ? re * re + im * im : re * static_cast<double>(ore) + im * static_cast<double>(oim));

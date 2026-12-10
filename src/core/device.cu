@@ -1,9 +1,11 @@
 #include "core/device.hpp"
 
-#include <cublas_v2.h>
-#include <cuda_runtime.h>
-#include <cufft.h>
+#include "core/gpu_api.hpp"
+#if defined(LDFT_HIP)
+#include <rocblas/rocblas.h>  // rocSOLVER works on rocBLAS handles
+#else
 #include <cusolverDn.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -19,20 +21,25 @@
 namespace ldft {
 
 Device::Device(std::size_t arena_bytes) : arena_(arena_bytes) {
-  LDFT_CUDA(cudaStreamCreate(&stream_));
+  LDFT_CUDA(gpuStreamCreate(&stream_));
   arena_.set_stream(stream_);
-  LDFT_LIB("cuBLAS", cublasCreate(&blas_));
-  LDFT_LIB("cuBLAS", cublasSetStream(blas_, stream_));
+  LDFT_LIB("cuBLAS", gpublasCreate(&blas_));
+  LDFT_LIB("cuBLAS", gpublasSetStream(blas_, stream_));
+#if defined(LDFT_HIP)
+  LDFT_LIB("rocBLAS", rocblas_create_handle(&solver_));
+  LDFT_LIB("rocBLAS", rocblas_set_stream(solver_, stream_));
+#else
   LDFT_LIB("cuSOLVER", cusolverDnCreate(&solver_));
   LDFT_LIB("cuSOLVER", cusolverDnSetStream(solver_, stream_));
+#endif
   reduce_buf_ = arena_.alloc<double>(static_cast<i64>(kReduceBlocks) * kReduceMaxK);
-  LDFT_CUDA(cudaMallocHost(reinterpret_cast<void**>(&bounce_), kBounceBytes));
+  LDFT_CUDA(gpuMallocHost(reinterpret_cast<void**>(&bounce_), kBounceBytes));
   int dev = 0;
-  cudaDeviceProp prop;
-  LDFT_CUDA(cudaGetDevice(&dev));
-  LDFT_CUDA(cudaGetDeviceProperties(&prop, dev));
+  gpuDeviceProp prop;
+  LDFT_CUDA(gpuGetDevice(&dev));
+  LDFT_CUDA(gpuGetDeviceProperties(&prop, dev));
   cc_ = prop.major * 10 + prop.minor;
-  LDFT_CUDA(cudaDeviceGetAttribute(&fp64_ratio_, cudaDevAttrSingleToDoublePrecisionPerfRatio, dev));
+  LDFT_CUDA(gpu_fp64_ratio(dev, &fp64_ratio_));
   id_ = dev;
   base_mark_ = arena_.mark();
 }
@@ -65,8 +72,8 @@ std::size_t gpu_memory(int id) {
   const std::lock_guard<std::mutex> lock(m);
   auto it = known.find(id);
   if (it != known.end()) return it->second;
-  cudaDeviceProp prop;
-  const std::size_t total = cudaGetDeviceProperties(&prop, id) == cudaSuccess ? prop.totalGlobalMem : 0;
+  gpuDeviceProp prop;
+  const std::size_t total = gpuGetDeviceProperties(&prop, id) == gpuSuccess ? prop.totalGlobalMem : 0;
   known[id] = total;
   return total;
 }
@@ -76,7 +83,7 @@ std::size_t gpu_memory(int id) {
 Device* Device::acquire(std::size_t arena_bytes) {
   if (pool_enabled()) {
     int id = 0;
-    LDFT_CUDA(cudaGetDevice(&id));
+    LDFT_CUDA(gpuGetDevice(&id));
     const std::size_t upper = std::max(2 * arena_bytes, arena_bytes + (std::size_t(64) << 20));
     DevicePool& p = device_pool();
     Device* d = nullptr;
@@ -112,7 +119,7 @@ void Device::release(Device* d) {
     }
     const std::size_t total = gpu_memory(d->id_), cap = d->arena_.capacity() + own;
     // only a device whose stream finished cleanly is handed on
-    const bool clean = cudaStreamSynchronize(d->stream_) == cudaSuccess;
+    const bool clean = gpuStreamSynchronize(d->stream_) == gpuSuccess;
     if (clean && total > 0 && cap <= total / 16) {
       DevicePool& p = device_pool();
       const std::lock_guard<std::mutex> lock(p.mutex);
@@ -155,8 +162,8 @@ void Device::recycle() {
 }
 
 void Device::destroy_fft_plan(FftPlan& p) noexcept {
-  cufftDestroy(p.handle);
-  if (p.own_area) cudaFree(p.own_area);
+  gpufftDestroy(p.handle);
+  if (p.own_area) gpuFree(p.own_area);
   p.own_area = nullptr;
 }
 
@@ -176,7 +183,7 @@ void Device::keep_fft_plan(const FftPlanKey& key, FftPlan plan) noexcept {
   try {
     const std::lock_guard<std::mutex> lock(fft_lock_);
     if (plan.own_area && fft_own_bytes_ + plan.work > kFftOwnBytes) {
-      cudaFree(plan.own_area);
+      gpuFree(plan.own_area);
       plan.own_area = nullptr;
     }
     if (plan.own_area) fft_own_bytes_ += plan.work;
@@ -197,22 +204,29 @@ int Device::cached_fft_plans() const {
   return static_cast<int>(fft_plans_.size());
 }
 
-void Device::make_current() const { LDFT_CUDA(cudaSetDevice(id_)); }
+void Device::make_current() const { LDFT_CUDA(gpuSetDevice(id_)); }
 
 Device::~Device() {
-  if (stream_) cudaStreamSynchronize(stream_);
+  if (stream_) gpuStreamSynchronize(stream_);
   for (auto& kv : fft_plans_) destroy_fft_plan(kv.second);
   fft_plans_.clear();
-  if (bounce_) cudaFreeHost(bounce_);
+  if (bounce_) gpuFreeHost(bounce_);
+#if defined(LDFT_HIP)
+  if (solver_) rocblas_destroy_handle(solver_);
+#else
   if (solver_) cusolverDnDestroy(solver_);
-  if (blas_) cublasDestroy(blas_);
-  if (stream_) cudaStreamDestroy(stream_);
+#endif
+  if (blas_) gpublasDestroy(blas_);
+  if (stream_) gpuStreamDestroy(stream_);
 }
 
 void Device::set_gemm_emulation(int mode, int mantissa_bits) {
   LDFT_REQUIRE(mode >= 0 && mode <= 3, "GEMM emulation mode must be 0, 1, 2 or 3");
   emu_mode_ = mode;
   emu_bits_ = mantissa_bits;
+#if !LDFT_GEMM_EMULATION
+  return;  // native FP64 only (core/gpu_api.hpp)
+#else
   if (mode == 0) {
     LDFT_LIB("cuBLAS", cublasSetMathMode(blas_, CUBLAS_DEFAULT_MATH));
     return;
@@ -227,22 +241,35 @@ void Device::set_gemm_emulation(int mode, int mantissa_bits) {
   } else {
     LDFT_LIB("cuBLAS", cublasSetFixedPointEmulationMantissaControl(blas_, CUDA_EMULATION_MANTISSA_CONTROL_DYNAMIC));
   }
+#endif
 }
 
 bool Device::begin_gemm(double work) const {
+#if !LDFT_GEMM_EMULATION
+  (void)work;
+  return false;
+#else
   if (emu_mode_ != 3 || work < emu_min_work_) return false;
   LDFT_LIB("cuBLAS", cublasSetMathMode(blas_, CUBLAS_FP64_EMULATED_FIXEDPOINT_MATH));
   return true;
+#endif
 }
 
-void Device::end_gemm() const { LDFT_LIB("cuBLAS", cublasSetMathMode(blas_, CUBLAS_DEFAULT_MATH)); }
+void Device::end_gemm() const {
+#if LDFT_GEMM_EMULATION
+  LDFT_LIB("cuBLAS", cublasSetMathMode(blas_, CUBLAS_DEFAULT_MATH));
+#endif
+}
 
 double Device::calibrate_gemm_emulation() {
   LDFT_REQUIRE(emu_mode_ == 3, "the calibration belongs to GEMM emulation mode 3");
+#if !LDFT_GEMM_EMULATION
+  return emu_min_work_ = 1e300;  // no emulated GEMMs on this platform
+#else
   static std::mutex mutex;
   static std::map<std::pair<int, int>, double> known;  // (device, mantissa bits) -> crossover
   int id = 0;
-  LDFT_CUDA(cudaGetDevice(&id));
+  LDFT_CUDA(gpuGetDevice(&id));
   const std::lock_guard<std::mutex> lock(mutex);
   const auto hit = known.find({id, emu_bits_});
   if (hit != known.end()) return emu_min_work_ = hit->second;
@@ -251,8 +278,8 @@ double Device::calibrate_gemm_emulation() {
   // multiplications) and 256 of 32768 (2.1e9). Memory of their own: the arena belongs to the system.
   const int n1 = 128, k1 = 16384, n2 = 256, k2 = 32768;
   double *a = nullptr, *c = nullptr;
-  LDFT_CUDA(cudaMalloc(&a, sizeof(double) * n2 * k2));
-  LDFT_CUDA(cudaMalloc(&c, sizeof(double) * n2 * n2));
+  LDFT_CUDA(gpuMalloc(&a, sizeof(double) * n2 * k2));
+  LDFT_CUDA(gpuMalloc(&c, sizeof(double) * n2 * n2));
   parallel_for(*this, static_cast<i64>(n2) * k2, [=] __device__(i64 i) {
     unsigned x = static_cast<unsigned>(i) * 2654435761u;
     x ^= x >> 15;
@@ -265,7 +292,7 @@ double Device::calibrate_gemm_emulation() {
     for (int rep = 0; rep < 4; ++rep) {  // the first run warms the library up
       sync();
       const auto t0 = std::chrono::steady_clock::now();
-      LDFT_LIB("cuBLAS", cublasDgemm(blas_, CUBLAS_OP_T, CUBLAS_OP_N, n, n, k, &one, a, k, a, k, &zero, c, n));
+      LDFT_LIB("cuBLAS", gpublasDgemm(blas_, GPUBLAS_OP_T, GPUBLAS_OP_N, n, n, k, &one, a, k, a, k, &zero, c, n));
       sync();
       const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       if (rep > 0) best = std::min(best, t);
@@ -277,8 +304,8 @@ double Device::calibrate_gemm_emulation() {
   const double te1 = seconds(true, n1, k1), te2 = seconds(true, n2, k2);
   LDFT_LIB("cuBLAS", cublasSetMathMode(blas_, CUBLAS_DEFAULT_MATH));
   sync();
-  LDFT_CUDA(cudaFree(a));
-  LDFT_CUDA(cudaFree(c));
+  LDFT_CUDA(gpuFree(a));
+  LDFT_CUDA(gpuFree(c));
   // native: t = W / rn; emulated: t = t0 + W / re. Emulated from a third above the crossover on.
   const double rn = w2 / tn2;
   double work = 1e300;
@@ -290,11 +317,12 @@ double Device::calibrate_gemm_emulation() {
   }
   known[{id, emu_bits_}] = work;
   return emu_min_work_ = work;
+#endif
 }
 
 void Device::sync() const {
   if (capturing_) return;
-  LDFT_CUDA(cudaStreamSynchronize(stream_));
+  LDFT_CUDA(gpuStreamSynchronize(stream_));
 }
 
 void Device::upload(void* dst, const void* src, std::size_t bytes) const {
@@ -302,32 +330,32 @@ void Device::upload(void* dst, const void* src, std::size_t bytes) const {
   if (bytes <= kBounceBytes) {
     const std::lock_guard<std::mutex> lock(bounce_lock_);
     std::memcpy(bounce_, src, bytes);
-    LDFT_CUDA(cudaMemcpyAsync(dst, bounce_, bytes, cudaMemcpyHostToDevice, stream_));
+    LDFT_CUDA(gpuMemcpyAsync(dst, bounce_, bytes, gpuMemcpyHostToDevice, stream_));
     sync();
     return;
   }
-  LDFT_CUDA(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream_));
+  LDFT_CUDA(gpuMemcpyAsync(dst, src, bytes, gpuMemcpyHostToDevice, stream_));
   sync();
 }
 void Device::download(void* dst, const void* src, std::size_t bytes) const {
   if (!bytes) return;
   if (bytes <= kBounceBytes) {
     const std::lock_guard<std::mutex> lock(bounce_lock_);
-    LDFT_CUDA(cudaMemcpyAsync(bounce_, src, bytes, cudaMemcpyDeviceToHost, stream_));
+    LDFT_CUDA(gpuMemcpyAsync(bounce_, src, bytes, gpuMemcpyDeviceToHost, stream_));
     sync();
     std::memcpy(dst, bounce_, bytes);
     return;
   }
-  LDFT_CUDA(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, stream_));
+  LDFT_CUDA(gpuMemcpyAsync(dst, src, bytes, gpuMemcpyDeviceToHost, stream_));
   sync();
 }
 void Device::copy(void* dst, const void* src, std::size_t bytes) const {
   if (!bytes) return;
-  LDFT_CUDA(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream_));
+  LDFT_CUDA(gpuMemcpyAsync(dst, src, bytes, gpuMemcpyDeviceToDevice, stream_));
 }
 void Device::zero(void* dst, std::size_t bytes) const {
   if (!bytes) return;
-  LDFT_CUDA(cudaMemsetAsync(dst, 0, bytes, stream_));
+  LDFT_CUDA(gpuMemsetAsync(dst, 0, bytes, stream_));
 }
 
 }  // namespace ldft

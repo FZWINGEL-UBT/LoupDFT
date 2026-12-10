@@ -1,8 +1,8 @@
 #include "molecular_scf.hpp"
 #include "operators/molecular_grid.hpp"
 #include "core/parallel_for.cuh"
-#include <cublas_v2.h>
-#include <cusolverDn.h>
+#include "core/gpu_api.hpp"
+#include "numerics/dense_solver.hpp"
 #include <cmath>
 #include <vector>
 namespace ldft::molecular {
@@ -10,7 +10,7 @@ namespace {
 void gemm(Device& dev,bool ta,bool tb,int m,int n,int k,double scale,const double* a,int lda,
           const double* b,int ldb,double* c,int ldc) {
   const double zero=0;
-  LDFT_LIB("cublasDgemm",cublasDgemm(dev.blas(),ta?CUBLAS_OP_T:CUBLAS_OP_N,tb?CUBLAS_OP_T:CUBLAS_OP_N,
+  LDFT_LIB("gpublasDgemm",gpublasDgemm(dev.blas(),ta?GPUBLAS_OP_T:GPUBLAS_OP_N,tb?GPUBLAS_OP_T:GPUBLAS_OP_N,
                                       m,n,k,&scale,a,lda,b,ldb,&zero,c,ldc));
 }
 void jk_build(Device& dev,const MoleculeView& m,const double* d,Quartet* queue,
@@ -55,15 +55,12 @@ MolecularScfResult molecular_scf(Device& dev,const MoleculeView& m,double* d,dou
     gemm(dev,true,false,h,h,n,1,m.cart_to_sph,n,cs,n,out,h);
   };
   project(s,ss);
-  int lwork=0;
-  LDFT_LIB("sygvd query", cusolverDnDsygvd_bufferSize(dev.solver(),CUSOLVER_EIG_TYPE_1,CUSOLVER_EIG_MODE_VECTOR,
-                CUBLAS_FILL_MODE_LOWER,h,fs,h,ss_work,h,eps,&lwork));
+  const int lwork=dense_solver::sygvd_lower_lwork(dev,h,fs,ss_work,eps);
   double* work=ar.alloc<double>(lwork);
   auto diagonalize=[&](const double* matrix,double* next){
     project(matrix,fs);
     dev.copy(ss_work,ss,hh*sizeof(double));
-    LDFT_LIB("sygvd",cusolverDnDsygvd(dev.solver(),CUSOLVER_EIG_TYPE_1,CUSOLVER_EIG_MODE_VECTOR,
-                CUBLAS_FILL_MODE_LOWER,h,fs,h,ss_work,h,eps,work,lwork,info));
+    dense_solver::sygvd_lower(dev,h,fs,ss_work,eps,work,lwork,info);
     int status;dev.download(&status,info,sizeof(int));
     LDFT_REQUIRE(status==0,"generalized molecular eigensolve failed: "<<status);
     gemm(dev,false,false,n,occ,h,1,m.cart_to_sph,n,fs,h,cs,n);

@@ -12,10 +12,7 @@
 #include "core/profiler.hpp"
 #include "core/types.hpp"
 
-// Opaque CUDA library types, so that host-only translation units can hold a Device.
-struct CUstream_st;
-struct cublasContext;
-struct cusolverDnContext;
+#include "core/gpu_handles.hpp"  // opaque handle types, so that host-only translation units can hold a Device
 
 namespace ldft {
 
@@ -55,7 +52,7 @@ class Device {
   // shape, removed from the cache; false if there is none. keep: into the cache; the oldest plans are
   // destroyed beyond kFftPlans, and own work areas freed beyond kFftOwnBytes.
   struct FftPlan {
-    int handle = 0;
+    GpuFftHandle handle{};
     std::size_t work = 0;
     void* own_area = nullptr;
   };
@@ -67,14 +64,16 @@ class Device {
   int cached_fft_plans() const;
 
   Arena& arena() { return arena_; }
-  CUstream_st* stream() const { return stream_; }
-  cublasContext* blas() const { return blas_; }
-  cusolverDnContext* solver() const { return solver_; }
+  GpuStream stream() const { return stream_; }
+  GpuBlasHandle blas() const { return blas_; }
+  // cuSOLVER handle (CUDA) or rocBLAS handle for rocSOLVER (HIP); used by numerics/dense_solver_*.cu only
+  GpuSolverHandle solver() const { return solver_; }
   double* reduce_buf() const { return reduce_buf_; }
 
   Profiler& profiler() const { return prof_; }
 
   // Fixed-point emulation of double-precision GEMMs on the tensor cores (cuBLAS, CUDA 13).
+  // ROCm has none: there every mode runs native FP64 (begin_gemm never switches, the calibration returns 1e300).
   // mode: 0 native FP64, 1 where cuBLAS expects a gain ("performant"), 2 wherever possible ("eager"),
   // 3 per product: emulated from a number of multiplications on at which it wins on this device
   // (calibrate_gemm_emulation; the wrappers of numerics/blas bracket each product by begin_gemm and
@@ -96,7 +95,7 @@ class Device {
   bool begin_gemm(double work) const;
   void end_gemm() const;
 
-  // Compute capability, e.g. 120 for sm_120.
+  // Compute capability, e.g. 120 for sm_120 (HIP: major * 10 + minor of the gfx target, e.g. 94 for gfx942).
   int compute_capability() const { return cc_; }
   // Single- over double-precision throughput (2 on an A100 or H100, 64 on Ada and Blackwell desktop parts).
   int fp64_ratio() const { return fp64_ratio_; }
@@ -127,9 +126,9 @@ class Device {
   std::size_t fft_own_bytes_ = 0;                          // their own work areas
   std::size_t pooled_bytes_ = 0;                           // what the pool counted for this device
   Arena::Mark base_mark_ = 0;  // the arena after the device's own buffers
-  CUstream_st* stream_ = nullptr;
-  cublasContext* blas_ = nullptr;
-  cusolverDnContext* solver_ = nullptr;
+  GpuStream stream_ = nullptr;
+  GpuBlasHandle blas_ = nullptr;
+  GpuSolverHandle solver_ = nullptr;
   double* reduce_buf_ = nullptr;
   char* bounce_ = nullptr;          // page-locked, kBounceBytes
   mutable std::mutex bounce_lock_;  // host threads of one system (the PAW host share) may copy at once

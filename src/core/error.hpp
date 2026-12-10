@@ -31,11 +31,11 @@ class Error : public std::runtime_error {
     if (!(cond)) LDFT_FAIL(msg);                          \
   } while (0)
 
-// Status checks of the CUDA libraries. Each library reports success as 0.
+// Status checks of the GPU runtime and libraries (core/gpu_api.hpp names them). Each library reports success as 0.
 #define LDFT_CUDA(expr)                                                                  \
   do {                                                                                   \
-    cudaError_t ldft_e_ = (expr);                                                        \
-    if (ldft_e_ != cudaSuccess) LDFT_FAIL("CUDA: " << cudaGetErrorString(ldft_e_) << " in " #expr); \
+    gpuError_t ldft_e_ = (expr);                                                        \
+    if (ldft_e_ != gpuSuccess) LDFT_FAIL(LDFT_GPU_VENDOR ": " << gpuGetErrorString(ldft_e_) << " in " #expr); \
   } while (0)
 
 #define LDFT_LIB(name, expr)                                                             \

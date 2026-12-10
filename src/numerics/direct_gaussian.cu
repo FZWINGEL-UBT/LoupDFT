@@ -186,26 +186,26 @@ __global__ void contract(const Gaussian* g,const Primitive* ps,const Quartet* ta
   }
 }
 }
-cudaError_t one_electron(cudaStream_t stream,const Gaussian* g,int n,const Primitive* p,
+gpuError_t one_electron(gpuStream_t stream,const Gaussian* g,int n,const Primitive* p,
                          const Nucleus* a,int nat,double* s,double* t,double* v) {
-  if(n<=0 || nat<=0) return cudaErrorInvalidValue;
+  if(n<=0 || nat<=0) return gpuErrorInvalidValue;
   dim3 threads(8,8),blocks((n+7)/8,(n+7)/8);
   one_body<<<blocks,threads,0,stream>>>(g,n,p,a,nat,s,t,v);
-  return cudaGetLastError();
+  return gpuGetLastError();
 }
-cudaError_t direct_jk_gradient(cudaStream_t stream,const Gaussian* g,const Primitive* ps,const Quartet* q,
+gpuError_t direct_jk_gradient(gpuStream_t stream,const Gaussian* g,const Primitive* ps,const Quartet* q,
                                int n,const int* owner,const double* density,int nao,double omega,
                                double sr,double lr,double* grad) {
-  if(n<0 || nao<=0 || omega<0) return cudaErrorInvalidValue;
-  if(!n) return cudaSuccess;
+  if(n<0 || nao<=0 || omega<0) return gpuErrorInvalidValue;
+  if(!n) return gpuSuccess;
   gradient<<<1+(n-1)/64,64,0,stream>>>(g,ps,q,n,owner,density,nao,omega,sr,lr,grad);
-  return cudaGetLastError();
+  return gpuGetLastError();
 }
-cudaError_t direct_jk(cudaStream_t stream,const Gaussian* g,const Primitive* ps,const Quartet* tasks,
+gpuError_t direct_jk(gpuStream_t stream,const Gaussian* g,const Primitive* ps,const Quartet* tasks,
                       int n,const double* den,int nao,double omega,double sr,double lr,double* j,double* k) {
-  if(n<0 || nao<=0 || omega<0) return cudaErrorInvalidValue;
-  if(!n) return cudaSuccess;
+  if(n<0 || nao<=0 || omega<0) return gpuErrorInvalidValue;
+  if(!n) return gpuSuccess;
   contract<<<1+(n-1)/64,64,0,stream>>>(g,ps,tasks,n,den,nao,omega,sr,lr,j,k);
-  return cudaGetLastError();
+  return gpuGetLastError();
 }
 }

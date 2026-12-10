@@ -1,6 +1,7 @@
 #include "operators/fused_x.hpp"
 
 #include "core/error.hpp"
+#include "core/gpu_api.hpp"
 #include <cstdlib>
 #include <optional>
 #include "operators/fused_x_generated.cuh"
@@ -19,19 +20,20 @@ bool try_plane_fft108(const Device& dev, c32* box, int nbox, int mx, bool invers
   constexpr int bytes = 108 * 109 * sizeof(c32);
   // Function attributes belong to a CUDA context. The stream ID stays unique even
   // after a host destroys a context and creates another on the same device.
+  // AMD: 64 KiB of LDS per block on MI200 / MI300, so the library fallback there (160 KiB on gfx950).
   unsigned long long stream_id;
-  LDFT_CUDA(cudaStreamGetId(dev.stream(), &stream_id));
+  LDFT_CUDA(gpuStreamGetId(dev.stream(), &stream_id));
   static thread_local std::optional<unsigned long long> configured;
   static thread_local bool available = false;
   if (configured != stream_id) {
     int device, shmax;
-    LDFT_CUDA(cudaGetDevice(&device));
-    LDFT_CUDA(cudaDeviceGetAttribute(&shmax, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+    LDFT_CUDA(gpuGetDevice(&device));
+    LDFT_CUDA(gpuDeviceGetAttribute(&shmax, gpuDevAttrMaxSharedMemoryPerBlockOptin, device));
     available = shmax >= bytes;
     if (available) {
       LDFT_CUDA(
-          cudaFuncSetAttribute(fusedx::plane108<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-      LDFT_CUDA(cudaFuncSetAttribute(fusedx::plane108<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+          gpuFuncSetAttribute(reinterpret_cast<const void*>(&fusedx::plane108<true>), gpuFuncAttributeMaxDynamicSharedMemorySize, bytes));
+      LDFT_CUDA(gpuFuncSetAttribute(reinterpret_cast<const void*>(&fusedx::plane108<false>), gpuFuncAttributeMaxDynamicSharedMemorySize,
                                      bytes));
     }
     configured = stream_id;
@@ -43,7 +45,7 @@ bool try_plane_fft108(const Device& dev, c32* box, int nbox, int mx, bool invers
     fusedx::plane108<true><<<count, 448, bytes, dev.stream()>>>(box, positives, gap);
   else
     fusedx::plane108<false><<<count, 448, bytes, dev.stream()>>>(box, positives, gap);
-  LDFT_CUDA(cudaGetLastError());
+  LDFT_CUDA(gpuGetLastError());
   return true;
 }
 
@@ -68,7 +70,7 @@ void fused_x_local(const Device& dev, int nx, Cplx<R>* box, int nbox, i64 yz, in
     if (sizeof(R) == 8 && std::atoi(mode) >= 2) {
       fusedx::block108<16><<<(static_cast<i64>(nbox) * yz + 15) / 16, 288, 0, dev.stream()>>>(
           box, nbox, yz, mx, field, n, first, per_field, paired);
-      LDFT_CUDA(cudaGetLastError());
+      LDFT_CUDA(gpuGetLastError());
     } else {
       fusedx::launch108(dev, box, nbox, yz, mx, field, n, first, per_field, paired);
     }

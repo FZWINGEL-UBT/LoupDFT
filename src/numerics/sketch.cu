@@ -1,6 +1,6 @@
 #include "numerics/sketch.hpp"
 
-#include <cufft.h>
+#include "core/gpu_api.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -38,17 +38,17 @@ void srtt_sketch(Device& dev, const Cplx<R>* x, int m, int n, int batch, int c, 
   const i64 ncol = static_cast<i64>(batch) * n;
   const int chunk = static_cast<int>(std::min<i64>(64, ncol));
   c64* t = dev.arena().alloc<c64>(static_cast<i64>(chunk) * m);
-  cufftHandle plan;
-  LDFT_LIB("cuFFT", cufftCreate(&plan));
-  LDFT_LIB("cuFFT", cufftSetAutoAllocation(plan, 0));
+  gpufftHandle plan;
+  LDFT_LIB("cuFFT", gpufftCreate(&plan));
+  LDFT_LIB("cuFFT", gpufftSetAutoAllocation(plan, 0));
   std::size_t work = 0;
   int len[1] = {m};
-  int status = cufftMakePlanMany(plan, 1, len, nullptr, 1, m, nullptr, 1, m, CUFFT_Z2Z, chunk, &work);
-  void* area = status == CUFFT_SUCCESS ? dev.arena().alloc_bytes(std::max<std::size_t>(work, 256)) : nullptr;
-  if (status == CUFFT_SUCCESS) status = cufftSetWorkArea(plan, area);
-  if (status == CUFFT_SUCCESS) status = cufftSetStream(plan, dev.stream());
+  int status = gpufftMakePlanMany(plan, 1, len, nullptr, 1, m, nullptr, 1, m, GPUFFT_Z2Z, chunk, &work);
+  void* area = status == GPUFFT_SUCCESS ? dev.arena().alloc_bytes(std::max<std::size_t>(work, 256)) : nullptr;
+  if (status == GPUFFT_SUCCESS) status = gpufftSetWorkArea(plan, area);
+  if (status == GPUFFT_SUCCESS) status = gpufftSetStream(plan, dev.stream());
   const double scale = 1.0 / std::sqrt(static_cast<double>(c));
-  for (i64 c0 = 0; c0 < ncol && status == CUFFT_SUCCESS; c0 += chunk) {
+  for (i64 c0 = 0; c0 < ncol && status == GPUFFT_SUCCESS; c0 += chunk) {
     const i64 nc = std::min<i64>(chunk, ncol - c0);
     const Cplx<R>* src = x + c0 * m;
     const i64 cm = static_cast<i64>(chunk) * m;
@@ -63,9 +63,9 @@ void srtt_sketch(Device& dev, const Cplx<R>* x, int m, int n, int batch, int c, 
         t[i] = c64{0.0, 0.0};
       }
     });
-    status = cufftExecZ2Z(plan, reinterpret_cast<cufftDoubleComplex*>(t), reinterpret_cast<cufftDoubleComplex*>(t),
-                          CUFFT_FORWARD);
-    if (status != CUFFT_SUCCESS) break;
+    status = gpufftExecZ2Z(plan, reinterpret_cast<gpufftDoubleComplex*>(t), reinterpret_cast<gpufftDoubleComplex*>(t),
+                          GPUFFT_FORWARD);
+    if (status != GPUFFT_SUCCESS) break;
     // P: the chosen rows, scaled
     if (real_rows) {
       double* out = static_cast<double*>(y) + c0 * 2 * c;
@@ -85,8 +85,8 @@ void srtt_sketch(Device& dev, const Cplx<R>* x, int m, int n, int batch, int c, 
     }
   }
   dev.sync();  // the plan and its work area go away with this scope
-  cufftDestroy(plan);
-  LDFT_REQUIRE(status == CUFFT_SUCCESS, "sketch: cuFFT status " << status);
+  gpufftDestroy(plan);
+  LDFT_REQUIRE(status == GPUFFT_SUCCESS, "sketch: cuFFT status " << status);
 }
 
 template void srtt_sketch<double>(Device&, const c64*, int, int, int, int, bool, void*);

@@ -1,6 +1,6 @@
 #pragma once
 #include <cstdint>
-#include <cuda_runtime_api.h>
+#include "core/gpu_api.hpp"
 
 namespace ldft::molecular {
 // Cartesian basis functions are contracted, unnormalised monomials times exp(-alpha*r^2).
@@ -11,7 +11,7 @@ struct Quartet { int a,b,c,d; };
 struct Nucleus { double center[3], charge; };
 
 // Row-major Cartesian overlap, kinetic and nuclear-attraction matrices, in atomic units.
-cudaError_t one_electron(cudaStream_t stream, const Gaussian* basis, int nao,
+gpuError_t one_electron(gpuStream_t stream, const Gaussian* basis, int nao,
                          const Primitive* primitives, const Nucleus* atoms, int natoms,
                          double* overlap, double* kinetic, double* attraction);
 
@@ -19,12 +19,12 @@ cudaError_t one_electron(cudaStream_t stream, const Gaussian* basis, int nao,
 // once. J and K are accumulated in row-major arrays and must be zeroed by the caller.
 // K uses short_exchange/r + (long_exchange-short_exchange)*erf(omega*r)/r.
 // Supported orbital angular momentum is s through f (all CHNO def2-TZVPPD shells).
-cudaError_t direct_jk(cudaStream_t stream, const Gaussian* basis, const Primitive* primitives,
+gpuError_t direct_jk(gpuStream_t stream, const Gaussian* basis, const Primitive* primitives,
                       const Quartet* quartets, int count, const double* density, int nao,
                       double omega, double short_exchange, double long_exchange,
                       double* coulomb, double* exchange);
 // Atomic gradient of E_ee = Tr[D(J - K/2)]/2 for symmetric spin-summed D.
-cudaError_t direct_jk_gradient(cudaStream_t stream,const Gaussian* basis,const Primitive* primitives,
+gpuError_t direct_jk_gradient(gpuStream_t stream,const Gaussian* basis,const Primitive* primitives,
                                const Quartet* quartets,int count,const int* ao_to_atom,
                                const double* density,int nao,double omega,double short_exchange,
                                double long_exchange,double* atomic_gradient);

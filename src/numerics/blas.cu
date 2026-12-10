@@ -1,6 +1,6 @@
 #include "numerics/blas.hpp"
 
-#include <cublas_v2.h>
+#include "core/gpu_api.hpp"
 
 #include "core/error.hpp"
 #include "core/parallel_for.cuh"
@@ -8,10 +8,10 @@
 namespace ldft {
 namespace {
 
-cublasOperation_t op_of(char c) {
-  if (c == 'N') return CUBLAS_OP_N;
-  if (c == 'C') return CUBLAS_OP_C;
-  if (c == 'T') return CUBLAS_OP_T;
+gpublasOperation_t op_of(char c) {
+  if (c == 'N') return GPUBLAS_OP_N;
+  if (c == 'C') return GPUBLAS_OP_C;
+  if (c == 'T') return GPUBLAS_OP_T;
   LDFT_FAIL("bad matrix operation '" << c << "'");
 }
 
@@ -24,12 +24,12 @@ void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, 
   // The fixed-point emulation is chosen per product, not per batch (its fixed cost is paid by every
   // member), and only this call runs in that mode.
   const bool emulated = dev.begin_gemm(4.0 * m * n * k);
-  LDFT_LIB("cuBLAS", cublasZgemmStridedBatched(dev.blas(), op_of(op_a), op_of(op_b), m, n, k,
-                                               reinterpret_cast<const cuDoubleComplex*>(&alpha),
-                                               reinterpret_cast<const cuDoubleComplex*>(a), lda, stride_a,
-                                               reinterpret_cast<const cuDoubleComplex*>(b), ldb, stride_b,
-                                               reinterpret_cast<const cuDoubleComplex*>(&beta),
-                                               reinterpret_cast<cuDoubleComplex*>(c), ldc, stride_c, batch));
+  LDFT_LIB("cuBLAS", gpublasZgemmStridedBatched(dev.blas(), op_of(op_a), op_of(op_b), m, n, k,
+                                               reinterpret_cast<const gpuDoubleComplex*>(&alpha),
+                                               reinterpret_cast<const gpuDoubleComplex*>(a), lda, stride_a,
+                                               reinterpret_cast<const gpuDoubleComplex*>(b), ldb, stride_b,
+                                               reinterpret_cast<const gpuDoubleComplex*>(&beta),
+                                               reinterpret_cast<gpuDoubleComplex*>(c), ldc, stride_c, batch));
   if (emulated) dev.end_gemm();
 }
 
@@ -37,12 +37,12 @@ void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, 
                   i64 stride_a, const c32* b, int ldb, i64 stride_b, c32 beta, c32* c, int ldc, i64 stride_c,
                   int batch) {
   if (m == 0 || n == 0 || batch == 0) return;
-  LDFT_LIB("cuBLAS", cublasCgemmStridedBatched(dev.blas(), op_of(op_a), op_of(op_b), m, n, k,
-                                               reinterpret_cast<const cuComplex*>(&alpha),
-                                               reinterpret_cast<const cuComplex*>(a), lda, stride_a,
-                                               reinterpret_cast<const cuComplex*>(b), ldb, stride_b,
-                                               reinterpret_cast<const cuComplex*>(&beta),
-                                               reinterpret_cast<cuComplex*>(c), ldc, stride_c, batch));
+  LDFT_LIB("cuBLAS", gpublasCgemmStridedBatched(dev.blas(), op_of(op_a), op_of(op_b), m, n, k,
+                                               reinterpret_cast<const gpuFloatComplex*>(&alpha),
+                                               reinterpret_cast<const gpuFloatComplex*>(a), lda, stride_a,
+                                               reinterpret_cast<const gpuFloatComplex*>(b), ldb, stride_b,
+                                               reinterpret_cast<const gpuFloatComplex*>(&beta),
+                                               reinterpret_cast<gpuFloatComplex*>(c), ldc, stride_c, batch));
 }
 
 void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, double alpha, const double* a,
@@ -50,7 +50,7 @@ void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, 
                   i64 stride_c, int batch) {
   if (m == 0 || n == 0 || batch == 0) return;
   const bool emulated = dev.begin_gemm(static_cast<double>(m) * n * k);
-  LDFT_LIB("cuBLAS", cublasDgemmStridedBatched(dev.blas(), op_of(op_a), op_of(op_b), m, n, k, &alpha, a, lda,
+  LDFT_LIB("cuBLAS", gpublasDgemmStridedBatched(dev.blas(), op_of(op_a), op_of(op_b), m, n, k, &alpha, a, lda,
                                                stride_a, b, ldb, stride_b, &beta, c, ldc, stride_c, batch));
   if (emulated) dev.end_gemm();
 }
@@ -59,7 +59,7 @@ void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, 
                   i64 stride_a, const float* b, int ldb, i64 stride_b, float beta, float* c, int ldc, i64 stride_c,
                   int batch) {
   if (m == 0 || n == 0 || batch == 0) return;
-  LDFT_LIB("cuBLAS", cublasSgemmStridedBatched(dev.blas(), op_of(op_a), op_of(op_b), m, n, k, &alpha, a, lda,
+  LDFT_LIB("cuBLAS", gpublasSgemmStridedBatched(dev.blas(), op_of(op_a), op_of(op_b), m, n, k, &alpha, a, lda,
                                                stride_a, b, ldb, stride_b, &beta, c, ldc, stride_c, batch));
 }
 

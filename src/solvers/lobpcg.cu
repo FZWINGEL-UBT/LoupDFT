@@ -18,6 +18,9 @@ WaveBlocks::WaveBlocks(Device& dev, i64 elements) : n_(elements) {
 }
 
 template <class R>
+Lobpcg<R>::~Lobpcg() = default;
+
+template <class R>
 Lobpcg<R>::Lobpcg(Device& dev, Hamiltonian& ham, int nband, WaveBlocks& blocks)
     : dev_(dev), ham_(ham), blocks_(blocks), nb_(nband), nks_(ham.nks()), npw_(ham.basis().npw_pad()) {
   LDFT_REQUIRE(nband > 0, "LOBPCG: nband must be positive");

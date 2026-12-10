@@ -1,28 +1,20 @@
 #include "numerics/dense_batched.hpp"
 
-#include <cublas_v2.h>
-#include <cusolverDn.h>
-
 #include <algorithm>
 #include <complex>
 #include <limits>
 #include <vector>
 
 #include "core/error.hpp"
+#include "core/gpu_api.hpp"
 #include "core/parallel_for.cuh"
+#include "numerics/dense_solver.hpp"
 #include "numerics/host_lapack.hpp"
 
 namespace ldft {
 namespace {
 
-// Device array of pointers base + b * stride.
-template <class T>
-T** pointer_array(Device& dev, T* base, i64 stride, int batch) {
-  T** p = dev.arena().alloc<T*>(batch);
-  parallel_for(dev, batch, [=] __device__(i64 b) { p[b] = base + b * stride; });
-  return p;
-}
-
+using dense_solver::pointer_array;
 // Small eigenproblems on the host (host_lapack.hpp): the matrices come down, LAPACK solves them one after
 // another, eigenvectors and eigenvalues go back. Columns from keep on are zeroed (heev_lowest's contract).
 // false: no library, or the batch is too large; the caller takes its GPU path.
@@ -101,15 +93,7 @@ int host_cholesky(Device& dev, c64* a, int n, int batch, bool real_valued, c64* 
 int potrf_batched(Device& dev, c64* a, int n, int batch) {
   if (batch == 0 || n == 0) return 0;
   if (const int bad = host_cholesky(dev, a, n, batch, false, nullptr); bad >= 0) return bad;
-  ArenaScope scope(dev.arena());
-  auto** ptrs = pointer_array(dev, reinterpret_cast<cuDoubleComplex*>(a), static_cast<i64>(n) * n, batch);
-  int* info = dev.arena().alloc<int>(batch);
-  LDFT_LIB("cuSOLVER", cusolverDnZpotrfBatched(dev.solver(), CUBLAS_FILL_MODE_UPPER, n, ptrs, n, info, batch));
-  std::vector<int> h(batch);
-  dev.download(h.data(), info, batch * sizeof(int));
-  int bad = 0;
-  for (int v : h) bad += (v != 0);
-  return bad;
+  return dense_solver::potrf_batched(dev, a, n, batch);
 }
 
 namespace {
@@ -131,66 +115,7 @@ int cholesky_inverse(Device& dev, c64* a, int n, int batch, bool real_valued, c6
     if (bad == 0) trsm_right_upper_batched(dev, a, n, n, nn, inv, n, n, nn, batch);
     return bad;
   }
-  ArenaScope scope(dev.arena());
-  const cudaDataType type = real_valued ? CUDA_R_64F : CUDA_C_64F;
-  double* r = real_valued ? dev.arena().alloc<double>(nn) : nullptr;
-  cusolverDnParams_t params = nullptr;
-  LDFT_LIB("cuSOLVER", cusolverDnCreateParams(&params));
-  std::size_t pdev = 0, phost = 0, tdev = 0, thost = 0;
-  void* probe = real_valued ? static_cast<void*>(r) : static_cast<void*>(a);
-  int status = cusolverDnXpotrf_bufferSize(dev.solver(), params, CUBLAS_FILL_MODE_UPPER, n, type, probe, n, type, &pdev,
-                                           &phost);
-  if (status == 0)
-    status = cusolverDnXtrtri_bufferSize(dev.solver(), CUBLAS_FILL_MODE_UPPER, CUBLAS_DIAG_NON_UNIT, n, type, probe, n,
-                                         &tdev, &thost);
-  if (status != 0) {
-    cusolverDnDestroyParams(params);
-    LDFT_FAIL("cuSOLVER status " << status << " sizing the Cholesky factorisation");
-  }
-  const std::size_t wdev = std::max<std::size_t>({pdev, tdev, 256});
-  void* bdev = dev.arena().alloc_bytes(wdev);
-  std::vector<char> bhost(std::max<std::size_t>({phost, thost, 8}));
-  int* info = dev.arena().alloc<int>(1);
-  int bad = 0;
-  for (int b = 0; b < batch && status == 0; ++b) {
-    c64* ab = a + b * nn;
-    c64* ib = inv + b * nn;
-    void* mat = ab;
-    if (real_valued) {
-      parallel_for(dev, nn, [=] __device__(i64 i) { r[i] = ab[i].re; });
-      mat = r;
-    }
-    status = cusolverDnXpotrf(dev.solver(), params, CUBLAS_FILL_MODE_UPPER, n, type, mat, n, type, bdev, wdev,
-                              bhost.data(), bhost.size(), info);
-    if (status != 0) break;
-    int h = 0;
-    dev.download(&h, info, sizeof(int));
-    if (h != 0) {
-      ++bad;
-      continue;
-    }
-    // the factor into its place, its upper triangle into the inverse's, inverted there
-    void* target = ib;
-    if (real_valued) {
-      parallel_for(dev, nn, [=] __device__(i64 i) { ab[i] = c64{r[i], 0.0}; });
-      target = r;
-    } else {
-      parallel_for(dev, nn, [=] __device__(i64 i) { ib[i] = i % n <= i / n ? ab[i] : c64{0.0, 0.0}; });
-    }
-    status = cusolverDnXtrtri(dev.solver(), CUBLAS_FILL_MODE_UPPER, CUBLAS_DIAG_NON_UNIT, n, type, target, n, bdev, wdev,
-                              bhost.data(), bhost.size(), info);
-    if (status != 0) break;
-    dev.download(&h, info, sizeof(int));
-    if (h != 0) {
-      ++bad;
-      continue;
-    }
-    if (real_valued) parallel_for(dev, nn, [=] __device__(i64 i) { ib[i] = c64{i % n <= i / n ? r[i] : 0.0, 0.0}; });
-  }
-  cusolverDnDestroyParams(params);
-  LDFT_REQUIRE(status == 0, "cuSOLVER status " << status << " in the Cholesky factorisation");
-  dev.sync();  // r is scratch
-  return bad;
+  return dense_solver::cholesky_inverse_each(dev, a, n, batch, real_valued, inv);
 }
 
 int geqrf_r_batched(Device& dev, void* a, int m, int n, int lda, i64 stride, int batch, bool real_valued, c64* r) {
@@ -259,12 +184,12 @@ void trsm_right_upper_batched(Device& dev, const c64* r, int n, int ldr, i64 str
                               i64 stride_x, int batch) {
   if (batch == 0 || n == 0 || m == 0) return;
   ArenaScope scope(dev.arena());
-  auto** rp = pointer_array(dev, const_cast<cuDoubleComplex*>(reinterpret_cast<const cuDoubleComplex*>(r)), stride_r,
+  auto** rp = pointer_array(dev, const_cast<gpuDoubleComplex*>(reinterpret_cast<const gpuDoubleComplex*>(r)), stride_r,
                             batch);
-  auto** xp = pointer_array(dev, reinterpret_cast<cuDoubleComplex*>(x), stride_x, batch);
-  const cuDoubleComplex one = {1.0, 0.0};
-  LDFT_LIB("cuBLAS", cublasZtrsmBatched(dev.blas(), CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N,
-                                        CUBLAS_DIAG_NON_UNIT, m, n, &one, rp, ldr, xp, ldx, batch));
+  auto** xp = pointer_array(dev, reinterpret_cast<gpuDoubleComplex*>(x), stride_x, batch);
+  const gpuDoubleComplex one = {1.0, 0.0};
+  LDFT_LIB("cuBLAS", gpublasZtrsmBatched(dev.blas(), GPUBLAS_SIDE_RIGHT, GPUBLAS_FILL_MODE_UPPER, GPUBLAS_OP_N,
+                                        GPUBLAS_DIAG_NON_UNIT, m, n, &one, rp, ldr, xp, ldx, batch));
 }
 
 void trsm_right_upper_batched(Device& dev, const c64* r, int n, int ldr, i64 stride_r, c32* x, int m, int ldx,
@@ -280,84 +205,17 @@ void trsm_right_upper_batched(Device& dev, const c64* r, int n, int ldr, i64 str
     const c64 v = r[b * stride_r + col * ldr + row];
     rs[i] = c32{static_cast<float>(v.re), static_cast<float>(v.im)};
   });
-  auto** rp = pointer_array(dev, reinterpret_cast<cuComplex*>(rs), nn, batch);
-  auto** xp = pointer_array(dev, reinterpret_cast<cuComplex*>(x), stride_x, batch);
-  const cuComplex one = {1.0f, 0.0f};
-  LDFT_LIB("cuBLAS", cublasCtrsmBatched(dev.blas(), CUBLAS_SIDE_RIGHT, CUBLAS_FILL_MODE_UPPER, CUBLAS_OP_N,
-                                        CUBLAS_DIAG_NON_UNIT, m, n, &one, rp, n, xp, ldx, batch));
+  auto** rp = pointer_array(dev, reinterpret_cast<gpuFloatComplex*>(rs), nn, batch);
+  auto** xp = pointer_array(dev, reinterpret_cast<gpuFloatComplex*>(x), stride_x, batch);
+  const gpuFloatComplex one = {1.0f, 0.0f};
+  LDFT_LIB("cuBLAS", gpublasCtrsmBatched(dev.blas(), GPUBLAS_SIDE_RIGHT, GPUBLAS_FILL_MODE_UPPER, GPUBLAS_OP_N,
+                                        GPUBLAS_DIAG_NON_UNIT, m, n, &one, rp, n, xp, ldx, batch));
 }
 
-namespace {
-
-void syev_real_chunk(Device& dev, c64* a, int n, double* w, int batch) {
-  ArenaScope scope(dev.arena());
-  const i64 nn = static_cast<i64>(n) * n;
-  double* r = dev.arena().alloc<double>(static_cast<i64>(batch) * nn);
-  parallel_for(dev, static_cast<i64>(batch) * nn, [=] __device__(i64 i) { r[i] = a[i].re; });
-  cusolverDnParams_t params = nullptr;
-  LDFT_LIB("cuSOLVER", cusolverDnCreateParams(&params));
-  std::size_t wdev = 0, whost = 0;
-  int status = cusolverDnXsyevBatched_bufferSize(dev.solver(), params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
-                                                 n, CUDA_R_64F, r, n, CUDA_R_64F, w, CUDA_R_64F, &wdev, &whost, batch);
-  if (status != 0) {
-    cusolverDnDestroyParams(params);
-    LDFT_FAIL("cuSOLVER status " << status << " in cusolverDnXsyevBatched_bufferSize (real)");
-  }
-  void* bdev = dev.arena().alloc_bytes(wdev > 0 ? wdev : 256);
-  std::vector<char> bhost(whost);
-  int* info = dev.arena().alloc<int>(batch);
-  status = cusolverDnXsyevBatched(dev.solver(), params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER, n, CUDA_R_64F,
-                                  r, n, CUDA_R_64F, w, CUDA_R_64F, bdev, wdev, whost ? bhost.data() : nullptr, whost,
-                                  info, batch);
-  cusolverDnDestroyParams(params);
-  LDFT_REQUIRE(status == 0, "cuSOLVER status " << status << " in cusolverDnXsyevBatched (real)");
-  std::vector<int> h(batch);
-  dev.download(h.data(), info, batch * sizeof(int));
-  for (int b = 0; b < batch; ++b)
-    LDFT_REQUIRE(h[b] == 0, "dense eigensolver failed for matrix " << b << " of the batch (info " << h[b] << ")");
-  parallel_for(dev, static_cast<i64>(batch) * nn, [=] __device__(i64 i) { a[i] = c64{r[i], 0.0}; });
-  dev.sync();  // r is scratch
-}
-
-}  // namespace
-
-void heev_complex_chunk(Device& dev, c64* a, int n, double* w, int batch);
-
-namespace {
-
-void syev_single_chunk(Device& dev, c32* a, int n, double* w, int batch) {
-  ArenaScope scope(dev.arena());
-  const i64 nn = static_cast<i64>(n) * n;
-  float* r = dev.arena().alloc<float>(static_cast<i64>(batch) * nn);
-  float* wf = dev.arena().alloc<float>(static_cast<i64>(batch) * n);
-  parallel_for(dev, static_cast<i64>(batch) * nn, [=] __device__(i64 i) { r[i] = a[i].re; });
-  cusolverDnParams_t params = nullptr;
-  LDFT_LIB("cuSOLVER", cusolverDnCreateParams(&params));
-  std::size_t wdev = 0, whost = 0;
-  int status = cusolverDnXsyevBatched_bufferSize(dev.solver(), params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
-                                                 n, CUDA_R_32F, r, n, CUDA_R_32F, wf, CUDA_R_32F, &wdev, &whost, batch);
-  if (status != 0) {
-    cusolverDnDestroyParams(params);
-    LDFT_FAIL("cuSOLVER status " << status << " in cusolverDnXsyevBatched_bufferSize (single)");
-  }
-  void* bdev = dev.arena().alloc_bytes(wdev > 0 ? wdev : 256);
-  std::vector<char> bhost(whost);
-  int* info = dev.arena().alloc<int>(batch);
-  status = cusolverDnXsyevBatched(dev.solver(), params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER, n, CUDA_R_32F,
-                                  r, n, CUDA_R_32F, wf, CUDA_R_32F, bdev, wdev, whost ? bhost.data() : nullptr, whost,
-                                  info, batch);
-  cusolverDnDestroyParams(params);
-  LDFT_REQUIRE(status == 0, "cuSOLVER status " << status << " in cusolverDnXsyevBatched (single)");
-  std::vector<int> h(batch);
-  dev.download(h.data(), info, batch * sizeof(int));
-  for (int b = 0; b < batch; ++b)
-    LDFT_REQUIRE(h[b] == 0, "dense eigensolver failed for matrix " << b << " of the batch (info " << h[b] << ")");
-  parallel_for(dev, static_cast<i64>(batch) * nn, [=] __device__(i64 i) { a[i] = c32{r[i], 0.0f}; });
-  parallel_for(dev, static_cast<i64>(batch) * n, [=] __device__(i64 i) { w[i] = static_cast<double>(wf[i]); });
-  dev.sync();  // r and wf are scratch
-}
-
-}  // namespace
+using dense_solver::heev_complex_chunk;
+using dense_solver::syev_real_chunk;
+using dense_solver::syev_real_one;
+using dense_solver::syev_single_chunk;
 
 void syev_single_batched(Device& dev, c32* a, int n, double* w, int batch) {
   if (batch == 0 || n == 0) return;
@@ -385,55 +243,6 @@ void heev_batched(Device& dev, c64* a, int n, double* w, int batch, bool real_va
   }
 }
 
-namespace {
-
-// one real symmetric matrix (stored complex): method 1 all pairs, 2 the nlowest lowest
-void syev_real_one(Device& dev, c64* a, int n, double* w, int nlowest, int method) {
-  ArenaScope scope(dev.arena());
-  const i64 nn = static_cast<i64>(n) * n;
-  double* r = dev.arena().alloc<double>(nn);
-  parallel_for(dev, nn, [=] __device__(i64 i) { r[i] = a[i].re; });
-  cusolverDnParams_t params = nullptr;
-  LDFT_LIB("cuSOLVER", cusolverDnCreateParams(&params));
-  std::size_t wdev = 0, whost = 0;
-  int* info = dev.arena().alloc<int>(1);
-  const bool range = method == 2 && nlowest > 0 && nlowest < n;
-  double vl = 0.0, vu = 0.0;
-  int64_t found = 0;
-  int status;
-  if (range)
-    status = cusolverDnXsyevdx_bufferSize(dev.solver(), params, CUSOLVER_EIG_MODE_VECTOR, CUSOLVER_EIG_RANGE_I,
-                                          CUBLAS_FILL_MODE_UPPER, n, CUDA_R_64F, r, n, &vl, &vu, 1, nlowest, &found,
-                                          CUDA_R_64F, w, CUDA_R_64F, &wdev, &whost);
-  else
-    status = cusolverDnXsyevd_bufferSize(dev.solver(), params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER, n,
-                                         CUDA_R_64F, r, n, CUDA_R_64F, w, CUDA_R_64F, &wdev, &whost);
-  if (status != 0) {
-    cusolverDnDestroyParams(params);
-    LDFT_FAIL("cuSOLVER status " << status << " sizing the single-matrix eigensolver");
-  }
-  void* bdev = dev.arena().alloc_bytes(wdev > 0 ? wdev : 256);
-  std::vector<char> bhost(whost);
-  if (range)
-    status = cusolverDnXsyevdx(dev.solver(), params, CUSOLVER_EIG_MODE_VECTOR, CUSOLVER_EIG_RANGE_I,
-                               CUBLAS_FILL_MODE_UPPER, n, CUDA_R_64F, r, n, &vl, &vu, 1, nlowest, &found, CUDA_R_64F, w,
-                               CUDA_R_64F, bdev, wdev, whost ? bhost.data() : nullptr, whost, info);
-  else
-    status = cusolverDnXsyevd(dev.solver(), params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER, n, CUDA_R_64F, r,
-                              n, CUDA_R_64F, w, CUDA_R_64F, bdev, wdev, whost ? bhost.data() : nullptr, whost, info);
-  cusolverDnDestroyParams(params);
-  LDFT_REQUIRE(status == 0, "cuSOLVER status " << status << " in the single-matrix eigensolver");
-  int h = 0;
-  dev.download(&h, info, sizeof(int));
-  LDFT_REQUIRE(h == 0, "the single-matrix eigensolver failed (info " << h << ")");
-  LDFT_REQUIRE(!range || found == nlowest, "the eigensolver found " << found << " of " << nlowest << " pairs");
-  const i64 kept = range ? static_cast<i64>(nlowest) * n : nn;
-  parallel_for(dev, nn, [=] __device__(i64 i) { a[i] = c64{i < kept ? r[i] : 0.0, 0.0}; });
-  dev.sync();  // r is scratch
-}
-
-}  // namespace
-
 void heev_lowest(Device& dev, c64* a, int n, double* w, int batch, bool real_valued, int nlowest, int method) {
   if (method == 0 || !real_valued) {
     heev_batched(dev, a, n, w, batch, real_valued);
@@ -444,31 +253,6 @@ void heev_lowest(Device& dev, c64* a, int n, double* w, int batch, bool real_val
   if (host_eig(dev, a, n, w, batch, true, method == 2 && nlowest > 0 && nlowest < n ? nlowest : n)) return;
   const i64 nn = static_cast<i64>(n) * n;
   for (int b = 0; b < batch; ++b) syev_real_one(dev, a + b * nn, n, w + static_cast<i64>(b) * n, nlowest, method);
-}
-
-void heev_complex_chunk(Device& dev, c64* a, int n, double* w, int batch) {
-  ArenaScope scope(dev.arena());
-  cusolverDnParams_t params = nullptr;
-  LDFT_LIB("cuSOLVER", cusolverDnCreateParams(&params));
-  std::size_t wdev = 0, whost = 0;
-  int status = cusolverDnXsyevBatched_bufferSize(dev.solver(), params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
-                                                 n, CUDA_C_64F, a, n, CUDA_R_64F, w, CUDA_C_64F, &wdev, &whost, batch);
-  if (status != 0) {
-    cusolverDnDestroyParams(params);
-    LDFT_FAIL("cuSOLVER status " << status << " in cusolverDnXsyevBatched_bufferSize");
-  }
-  void* bdev = dev.arena().alloc_bytes(wdev > 0 ? wdev : 256);
-  std::vector<char> bhost(whost);
-  int* info = dev.arena().alloc<int>(batch);
-  status = cusolverDnXsyevBatched(dev.solver(), params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER, n, CUDA_C_64F,
-                                  a, n, CUDA_R_64F, w, CUDA_C_64F, bdev, wdev, whost ? bhost.data() : nullptr, whost,
-                                  info, batch);
-  cusolverDnDestroyParams(params);
-  LDFT_REQUIRE(status == 0, "cuSOLVER status " << status << " in cusolverDnXsyevBatched");
-  std::vector<int> h(batch);
-  dev.download(h.data(), info, batch * sizeof(int));
-  for (int b = 0; b < batch; ++b)
-    LDFT_REQUIRE(h[b] == 0, "dense eigensolver failed for matrix " << b << " of the batch (info " << h[b] << ")");
 }
 
 }  // namespace ldft

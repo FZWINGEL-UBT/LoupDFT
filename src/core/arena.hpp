@@ -16,7 +16,7 @@
 #include "core/error.hpp"
 #include "core/types.hpp"
 
-struct CUstream_st;
+#include "core/gpu_handles.hpp"
 
 namespace ldft {
 
@@ -32,7 +32,7 @@ class Arena {
   // The stream that alloc_zero's zeroing is queued on (the owning Device's). Before this call, and with
   // null, the legacy default stream, which waits for every other blocking stream of the process: systems
   // running side by side in one process would wait for each other at every alloc_zero.
-  void set_stream(CUstream_st* s) { stream_ = s; }
+  void set_stream(GpuStream s) { stream_ = s; }
 
   // Raw allocation, aligned to `align` bytes (a power of two, at least 256).
   void* alloc_bytes(std::size_t bytes, std::size_t align = 256);
@@ -65,7 +65,7 @@ class Arena {
 
  private:
   void zero(void* p, std::size_t bytes);
-  CUstream_st* stream_ = nullptr;
+  GpuStream stream_ = nullptr;
   char* base_ = nullptr;
   std::size_t cap_ = 0, top_ = 0, high_ = 0;
   bool checked_ = false;

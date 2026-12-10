@@ -63,21 +63,21 @@ class Fft3d {
   void forward(c32* data, int batch);
 
  private:
-  int plan(int batch, bool single);
-  int slab_plan(int batch, bool single, bool x_axis);
-  int real_plan(int batch, bool forward);
+  GpuFftHandle plan(int batch, bool single);
+  GpuFftHandle slab_plan(int batch, bool single, bool x_axis);
+  GpuFftHandle real_plan(int batch, bool forward);
   // points plan i of held_ at its work area (its own, else the shared one if large enough, else a new own
   // one where may_own) and the stream; returns its handle
-  int bind(std::size_t i, bool may_own);
-  std::map<std::pair<int, bool>, int> real_plans_;
-  std::map<std::tuple<int, bool, bool>, int> slab_plans_;
+  GpuFftHandle bind(std::size_t i, bool may_own);
+  std::map<std::pair<int, bool>, GpuFftHandle> real_plans_;
+  std::map<std::tuple<int, bool, bool>, GpuFftHandle> slab_plans_;
   std::vector<std::pair<Device::FftPlanKey, Device::FftPlan>> held_;  // every plan of this object
   Device& dev_;
   int n_[3];
   int max_batch_;
   void* work_ = nullptr;
   std::size_t work_bytes_ = 0;
-  std::map<std::pair<int, bool>, int> plans_;  // (batch, single) -> cufftHandle
+  std::map<std::pair<int, bool>, GpuFftHandle> plans_;  // (batch, single) -> gpufftHandle
 };
 
 }  // namespace ldft

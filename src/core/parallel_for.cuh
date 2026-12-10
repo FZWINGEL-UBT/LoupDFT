@@ -6,7 +6,7 @@
 // Reductions are summed in double precision over a fixed block decomposition, so a result
 // is reproducible bit for bit for a given n.
 #pragma once
-#include <cuda_runtime.h>
+#include "core/gpu_api.hpp"
 
 #include <algorithm>
 #include <array>
@@ -89,7 +89,7 @@ void reduce_rows_k(const Device& dev, i64 nrows, i64 ncols, F f, double* out) {
   const int bs = 128;
   detail::row_reduce_k_kernel<K, F><<<static_cast<unsigned>(nrows), bs, K * bs * sizeof(double), dev.stream()>>>(
       ncols, f, out);
-  LDFT_CUDA(cudaGetLastError());
+  LDFT_CUDA(gpuGetLastError());
 }
 
 // As reduce_rows_k, for few long rows (a sum over the density sphere per atom): one block per row leaves
@@ -122,7 +122,7 @@ void reduce_rows(const Device& dev, i64 nrows, i64 ncols, F f, double* out) {
   LDFT_REQUIRE(nrows < (i64(1) << 31), "reduce_rows: too many rows");
   const int bs = 128;
   detail::row_reduce_kernel<F><<<static_cast<unsigned>(nrows), bs, bs * sizeof(double), dev.stream()>>>(ncols, f, out);
-  LDFT_CUDA(cudaGetLastError());
+  LDFT_CUDA(gpuGetLastError());
 }
 
 // Threads per block of parallel_for: index i runs in block i / kParallelForBlock, so that 32 consecutive
@@ -136,7 +136,7 @@ void parallel_for(const Device& dev, i64 n, F f) {
   const i64 nb = (n + bs - 1) / bs;
   LDFT_REQUIRE(nb < (i64(1) << 31), "parallel_for range too large");
   detail::pf_kernel<F><<<static_cast<unsigned>(nb), bs, 0, dev.stream()>>>(n, f);
-  LDFT_CUDA(cudaGetLastError());
+  LDFT_CUDA(gpuGetLastError());
 }
 
 // dst[i] = src[i] converted between single and double precision (src and dst must not overlap).
@@ -158,7 +158,7 @@ std::array<double, K> reduce_sum(const Device& dev, i64 n, F f) {
   if (nb > Device::kReduceBlocks) nb = Device::kReduceBlocks;
   double* out = dev.reduce_buf();
   detail::reduce_kernel<K, F><<<static_cast<unsigned>(nb), bs, K * bs * sizeof(double), dev.stream()>>>(n, f, out);
-  LDFT_CUDA(cudaGetLastError());
+  LDFT_CUDA(gpuGetLastError());
   double host[Device::kReduceBlocks * Device::kReduceMaxK];
   dev.download(host, out, static_cast<std::size_t>(nb) * K * sizeof(double));
   for (int k = 0; k < K; ++k) {

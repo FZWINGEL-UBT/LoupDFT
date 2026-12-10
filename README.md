@@ -142,6 +142,14 @@ pytest, ASE, spglib, SymPy and, for the Libxc and dispersion checks, PySCF and d
     tools/collect_pseudos.sh             # copies the test pseudopotentials into ~/loupdft_pseudo
     tools/t.sh tests/                    # builds, then runs the suite
 
+AMD GPUs (ROCm 7.2 or newer, compiled but not yet run on AMD hardware; `PLAN.md` section 13):
+
+    tools/build_hip.sh                   # gfx90a + gfx942 + gfx1100 into ~/build/loupdft/gfx90a-gfx942-gfx1100
+    HIP_ARCH=gfx942 tools/build_hip.sh   # one target (MI300)
+
+The engine names vendor libraries only in `src/core/gpu_api.hpp` (runtime, BLAS, FFT, lane exchanges)
+and `src/numerics/dense_solver_{cuda,rocm}.cu` (cuSOLVER / rocSOLVER).
+
 `tools/t.sh` runs pytest through this machine's GPU reservation queue (`tools/gpu.sh`); elsewhere run
 pytest directly with `LOUPDFT_LIB` pointing at the library. Tests against Quantum ESPRESSO need `pw.x`
 (`LOUPDFT_PW`); they are skipped without it.

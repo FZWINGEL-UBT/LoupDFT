@@ -81,7 +81,7 @@ __device__ __constant__ double coop108_sin[4][27] = {
 };
 template <class R>
 __device__ __forceinline__ Cplx<R> exchange108(Cplx<R> x, int mask) {
-  return {__shfl_xor_sync(0xffffffff, x.re, mask), __shfl_xor_sync(0xffffffff, x.im, mask)};
+  return {shfl_xor32(x.re, mask), shfl_xor32(x.im, mask)};
 }
 template <class R, bool inverse>
 __device__ __forceinline__ void inner108(Cplx<R> (&f)[27]) {
@@ -252,6 +252,6 @@ void launch108(const Device& dev, Cplx<R>* box, int nbox, i64 yz, int mx, const 
   const i64 nwarp = (static_cast<i64>(nbox) * yz + 7) / 8;
   cooperative108<<<(nwarp + 3) / 4, 128, 0, dev.stream()>>>(box, nbox, yz, mx, field, n, first, per_field,
                                                             paired);
-  LDFT_CUDA(cudaGetLastError());
+  LDFT_CUDA(gpuGetLastError());
 }
 }  // namespace ldft::fusedx

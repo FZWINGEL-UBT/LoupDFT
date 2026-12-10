@@ -6,7 +6,7 @@
 #include <cstdlib>
 #include <tuple>
 
-#include <cuda_runtime.h>
+#include "core/gpu_api.hpp"
 
 #include "core/parallel_for.cuh"
 #include "numerics/blas.hpp"
@@ -74,8 +74,8 @@ void ScfDriver::atomic_superposition(double* r) {
 }
 
 ScfDriver::~ScfDriver() {
-  if (wave_mem_) cudaFree(wave_mem_);
-  if (xl_mem_) cudaFree(xl_mem_);
+  if (wave_mem_) gpuFree(wave_mem_);
+  if (xl_mem_) gpuFree(xl_mem_);
 }
 
 namespace {
@@ -105,7 +105,7 @@ void ScfDriver::xl_update(int order, const double* sup) {
   LDFT_REQUIRE(order >= 3 && order <= kXlMaxOrder, "restart_xl must be 0 or an order from 3 to " << kXlMaxOrder);
   const i64 len = static_cast<i64>(nspin_) * grid_.nfft();
   if (!xl_mem_) {
-    LDFT_CUDA(cudaMalloc(&xl_mem_, static_cast<std::size_t>(kXlMaxOrder + 2) * len * sizeof(double)));
+    LDFT_CUDA(gpuMalloc(&xl_mem_, static_cast<std::size_t>(kXlMaxOrder + 2) * len * sizeof(double)));
     for (int h = 0; h < kXlMaxOrder + 2; ++h) xl_[h] = xl_mem_ + h * len;
   }
   if (order != xl_order_) {
@@ -162,8 +162,8 @@ void ScfDriver::push_waves() {
   // after run()), into the slot of the oldest
   const i64 n = static_cast<i64>(ham_.nks()) * davidson_.nband() * ham_.basis().npw_pad();
   if (!wave_mem_ && !wave_mem_failed_) {
-    if (cudaMalloc(&wave_mem_, static_cast<std::size_t>(kHistory) * n * sizeof(c32)) != cudaSuccess) {
-      cudaGetLastError();  // no room on the device: the wavefunctions are carried along as they are
+    if (gpuMalloc(&wave_mem_, static_cast<std::size_t>(kHistory) * n * sizeof(c32)) != gpuSuccess) {
+      gpuGetLastError();  // no room on the device: the wavefunctions are carried along as they are
       wave_mem_ = nullptr;
       wave_mem_failed_ = true;
     } else {

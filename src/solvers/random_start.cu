@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "core/error.hpp"
+#include "core/gpu_api.hpp"
 #include "solvers/lobpcg.hpp"
 
 namespace ldft {
@@ -118,7 +119,7 @@ __global__ void draw(const Word* snap, int* count, const i64* ends, int nks, int
       r2 = __dadd_rn(__dmul_rn(a, a), __dmul_rn(b, b));
     }
     const bool ok = r2 <= 1.0 && r2 != 0.0;
-    const unsigned mask = __ballot_sync(0xffffffffu, ok);
+    const unsigned mask = ballot32(ok);
     if (lane == 0) warp_count[warp] = __popc(mask);
     __syncthreads();
     if constexpr (emit) {
@@ -171,14 +172,14 @@ bool gpu_start(Device& dev, const PwBasis& basis, int nks, int nband, unsigned s
   draw<false, R><<<nb, kThreads, 0, dev.stream()>>>(snap, count, d_ends, nks, basis.nk(), nband, basis.npw_pad(),
                                                     basis.gamma_half(), basis.d_kin(), x);
   scan_counts<<<1, 1024, 0, dev.stream()>>>(nb, count);
-  LDFT_CUDA(cudaGetLastError());
+  LDFT_CUDA(gpuGetLastError());
   int accepted = 0;
   dev.download(&accepted, count + nb, sizeof(int));
   if (accepted < n) return false;
   dev.zero(x, static_cast<std::size_t>(nks) * nband * basis.npw_pad() * sizeof(Cplx<R>));
   draw<true, R><<<nb, kThreads, 0, dev.stream()>>>(snap, count, d_ends, nks, basis.nk(), nband, basis.npw_pad(),
                                                    basis.gamma_half(), basis.d_kin(), x);
-  LDFT_CUDA(cudaGetLastError());
+  LDFT_CUDA(gpuGetLastError());
   dev.sync();  // the snapshots are scratch
   return true;
 }

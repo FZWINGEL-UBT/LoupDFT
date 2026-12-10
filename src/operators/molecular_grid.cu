@@ -81,24 +81,24 @@ __global__ void evaluate(int n,int ng,const double* points,const double* a,const
   }
 }
 }
-cudaError_t xc_tile(cublasHandle_t blas,const Gaussian* basis,int n,const Primitive* p,
+gpuError_t xc_tile(gpublasHandle_t blas,const Gaussian* basis,int n,const Primitive* p,
                     const double* points,int ng,const double* den,double* scratch,double* energy,double* v){
-  if(n<=0 || ng<=0 || ng>2147483647/4) return cudaErrorInvalidValue;
-  cudaStream_t stream;
-  if(cublasGetStream(blas,&stream)!=CUBLAS_STATUS_SUCCESS) return cudaErrorInvalidResourceHandle;
+  if(n<=0 || ng<=0 || ng>2147483647/4) return gpuErrorInvalidValue;
+  gpuStream_t stream;
+  if(gpublasGetStream(blas,&stream)!=GPUBLAS_STATUS_SUCCESS) return gpuErrorInvalidResourceHandle;
   long long block=static_cast<long long>(n)*ng*4;
   double* a=scratch; double* da=a+block; double* b=da+block;
   values<<<dim3((n+31)/32,(ng+3)/4),dim3(32,4),0,stream>>>(basis,p,n,points,ng,a);
-  auto err=cudaGetLastError();
-  if(err!=cudaSuccess) return err;
+  auto err=gpuGetLastError();
+  if(err!=gpuSuccess) return err;
   const double one=1,zero=0;
-  if(cublasDgemm(blas,CUBLAS_OP_N,CUBLAS_OP_N,n,4*ng,n,&one,den,n,a,n,&zero,da,n)!=CUBLAS_STATUS_SUCCESS)
-    return cudaErrorUnknown;
+  if(gpublasDgemm(blas,GPUBLAS_OP_N,GPUBLAS_OP_N,n,4*ng,n,&one,den,n,a,n,&zero,da,n)!=GPUBLAS_STATUS_SUCCESS)
+    return gpuErrorUnknown;
   evaluate<<<ng,128,0,stream>>>(n,ng,points,a,da,b,energy);
-  err=cudaGetLastError();
-  if(err!=cudaSuccess) return err;
-  if(cublasDgemm(blas,CUBLAS_OP_N,CUBLAS_OP_T,n,n,4*ng,&one,a,n,b,n,&one,v,n)!=CUBLAS_STATUS_SUCCESS)
-    return cudaErrorUnknown;
-  return cudaSuccess;
+  err=gpuGetLastError();
+  if(err!=gpuSuccess) return err;
+  if(gpublasDgemm(blas,GPUBLAS_OP_N,GPUBLAS_OP_T,n,n,4*ng,&one,a,n,b,n,&one,v,n)!=GPUBLAS_STATUS_SUCCESS)
+    return gpuErrorUnknown;
+  return gpuSuccess;
 }
 }

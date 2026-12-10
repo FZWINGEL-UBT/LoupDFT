@@ -9,7 +9,7 @@
 #include <vector>
 #include <type_traits>
 
-#include <cuda_runtime.h>
+#include "core/gpu_api.hpp"
 
 #include "core/parallel_for.cuh"
 #include "numerics/blas.hpp"
@@ -865,7 +865,7 @@ void Hamiltonian::apply_s_inv(const Cplx<R>* x, Cplx<R>* y, int nband) {
 struct Hamiltonian::GraphCache {
   using Key = std::array<std::uintptr_t, 23>;
   struct Entry {
-    cudaGraphExec_t exec = nullptr;
+    gpuGraphExec_t exec = nullptr;
   };
   static constexpr std::size_t kMaxKeys = 512;  // keys seen once, kept to recognise a repeat
   static constexpr int kMaxGraphs = 64;         // graphs held (LOBPCG's blocks: a handful of shapes)
@@ -877,7 +877,7 @@ struct Hamiltonian::GraphCache {
 void Hamiltonian::GraphCacheFree::operator()(GraphCache* c) const {
   if (!c) return;
   for (auto& kv : c->map)
-    if (kv.second.exec) cudaGraphExecDestroy(kv.second.exec);
+    if (kv.second.exec) gpuGraphExecDestroy(kv.second.exec);
   delete c;
 }
 
@@ -915,9 +915,9 @@ bool Hamiltonian::apply_graph(const Cplx<R>* x, Cplx<R>* hx, int nband) {
   GraphCache::Entry& e = it->second;
   if (!e.exec) {
     if (c.captured >= GraphCache::kMaxGraphs) return false;
-    cudaStream_t st = dev_.stream();
-    if (cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-      (void)cudaGetLastError();
+    gpuStream_t st = dev_.stream();
+    if (gpuStreamBeginCapture(st, gpuStreamCaptureModeThreadLocal) != gpuSuccess) {
+      (void)gpuGetLastError();
       c.off = true;
       return false;
     }
@@ -930,21 +930,21 @@ bool Hamiltonian::apply_graph(const Cplx<R>* x, Cplx<R>* hx, int nband) {
       ok = false;
     }
     dev_.set_capturing(false);
-    cudaGraph_t g = nullptr;
-    const cudaError_t end = cudaStreamEndCapture(st, &g);
-    cudaGraphExec_t ex = nullptr;
-    ok = ok && end == cudaSuccess && g != nullptr && cudaGraphInstantiate(&ex, g, 0) == cudaSuccess;
-    if (g) cudaGraphDestroy(g);
+    gpuGraph_t g = nullptr;
+    const gpuError_t end = gpuStreamEndCapture(st, &g);
+    gpuGraphExec_t ex = nullptr;
+    ok = ok && end == gpuSuccess && g != nullptr && gpuGraphInstantiate(&ex, g, 0) == gpuSuccess;
+    if (g) gpuGraphDestroy(g);
     if (!ok) {  // (something in the product cannot be recorded: run it as usual from now on)
-      if (ex) cudaGraphExecDestroy(ex);
-      (void)cudaGetLastError();
+      if (ex) gpuGraphExecDestroy(ex);
+      (void)gpuGetLastError();
       c.off = true;
       return false;
     }
     e.exec = ex;
     ++c.captured;
   }
-  LDFT_CUDA(cudaGraphLaunch(e.exec, dev_.stream()));
+  LDFT_CUDA(gpuGraphLaunch(e.exec, dev_.stream()));
   ++graph_replays_;
   return true;
 }

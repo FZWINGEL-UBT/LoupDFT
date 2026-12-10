@@ -86,6 +86,9 @@ class Lobpcg : public EigensolverT<R> {
  public:
   using C = Cplx<R>;
   Lobpcg(Device& dev, Hamiltonian& ham, int nband, WaveBlocks& blocks);
+  // out of line: HIP-Clang otherwise infers the implicit virtual destructor of the explicit instantiations
+  // as host+device and rejects std::vector's host-only destructor in it (ROCm 7.2)
+  ~Lobpcg() override;
 
   int nband() const override { return nb_; }
   C* psi() override { return x_; }
