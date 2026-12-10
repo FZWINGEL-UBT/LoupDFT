@@ -8,6 +8,7 @@
 #include "core/arena.hpp"
 #include "core/phase_timer.hpp"
 #include "core/error.hpp"
+#include "core/gpu_api.hpp"
 #include "core/parallel_for.cuh"
 #include "numerics/blas.hpp"
 #include "operators/xc_generated.hpp"
@@ -21,6 +22,47 @@ constexpr int kDefaultChunk = 4096;
 void gemm(const Device& dev, char ta, char tb, int m, int n, int k, double alpha, const double* a, int lda,
           const double* b, int ldb, double beta, double* c, int ldc) {
   gemm_batched(dev, ta, tb, m, n, k, alpha, a, lda, 0, b, ldb, 0, beta, c, ldc, 0, 1);
+}
+
+// C = A X for a tall A (rows x na, column-major, lda) and few columns (X: na x ncol, ldx): one thread per row,
+// kSkinnyCols columns per pass in registers, X tiled through shared memory (cuBLAS reaches about 40% of the FP64
+// peak on this shape: 4 x 4096 rows, 24 columns).
+constexpr int kSkinnyCols = 16, kSkinnyTile = 32, kSkinnyThreads = 256;
+
+__global__ __launch_bounds__(kSkinnyThreads) void skinny_kernel(const double* a, i64 lda, int rows, int na,
+                                                                 const double* x, int ldx, int ncol, double* c,
+                                                                 i64 ldc) {
+  __shared__ double xs[kSkinnyTile][kSkinnyCols];
+  const i64 r = static_cast<i64>(blockIdx.x) * kSkinnyThreads + threadIdx.x;
+  const int c0 = blockIdx.y * kSkinnyCols;
+  double acc[kSkinnyCols];
+  for (int j = 0; j < kSkinnyCols; ++j) acc[j] = 0.0;
+  for (int m0 = 0; m0 < na; m0 += kSkinnyTile) {
+    for (int t = threadIdx.x; t < kSkinnyTile * kSkinnyCols; t += kSkinnyThreads) {
+      const int mm = t / kSkinnyCols, cc = t % kSkinnyCols;
+      xs[mm][cc] = (m0 + mm < na && c0 + cc < ncol) ? x[(m0 + mm) + static_cast<i64>(ldx) * (c0 + cc)] : 0.0;
+    }
+    __syncthreads();
+    if (r < rows) {
+      const int me = min(kSkinnyTile, na - m0);
+      for (int mm = 0; mm < me; ++mm) {
+        const double v = a[r + lda * (m0 + mm)];
+#pragma unroll
+        for (int j = 0; j < kSkinnyCols; ++j) acc[j] += v * xs[mm][j];
+      }
+    }
+    __syncthreads();
+  }
+  if (r < rows)
+    for (int j = 0; j < kSkinnyCols && c0 + j < ncol; ++j) c[r + ldc * (c0 + j)] = acc[j];
+}
+
+void skinny_gemm(const Device& dev, int rows, int na, int ncol, const double* a, i64 lda, const double* x, int ldx,
+                 double* c, i64 ldc) {
+  if (rows == 0 || ncol == 0) return;
+  const dim3 grid((rows + kSkinnyThreads - 1) / kSkinnyThreads, (ncol + kSkinnyCols - 1) / kSkinnyCols);
+  skinny_kernel<<<grid, kSkinnyThreads, 0, dev.stream()>>>(a, lda, rows, na, x, ldx, ncol, c, ldc);
+  LDFT_CUDA(gpuGetLastError());
 }
 
 // energy density per volume and its derivatives by rho and by sigma = |grad rho|^2 (closed shell)
@@ -286,10 +328,10 @@ void GtoGrid::density(int c, const GtoXc& xc, const double* phi, const double* x
   const int ld = 4 * n;
   gather_rows(c, x, ncol, xs);
   if (pt) pt->mark("dens_gather");
-  gemm(dev_, 'N', 'N', ld, ncol, na, 1.0, phi, ld, xs, na, 0.0, px, ld);
+  skinny_gemm(dev_, ld, na, ncol, phi, ld, xs, na, px, ld);
   if (y != x) {
     gather_rows(c, y, ncol, xs);
-    gemm(dev_, 'N', 'N', ld, ncol, na, 1.0, phi, ld, xs, na, 0.0, py, ld);
+    skinny_gemm(dev_, ld, na, ncol, phi, ld, xs, na, py, ld);
   }
   if (pt) pt->mark("dens_gemm");
   density_and_potential(dev_, xc, n, ncol, px, y != x ? py : px, points_ + 4LL * chunks_[c].p0, pv, ew, nw);
