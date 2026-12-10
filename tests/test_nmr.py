@@ -47,7 +47,7 @@ def _quartz_system(ecut, kpts):
     from loupdft.system import System
 
     return System(CELL, [gipaw_upf("Si"), gipaw_upf("O")], ATOM_SPECIES, FRAC, ecut, kpts=kpts, xc="pbe_qe",
-                  nbands=28)
+                  nbands=28, nmr=1)
 
 
 @pytest.mark.slow
@@ -71,3 +71,29 @@ def test_nmr_gpu_matches_reference():
     for name in ("bare", "para", "dia"):
         np.testing.assert_allclose(g[name], np.swapaxes(ref["sigma_" + name], 1, 2), atol=2e-3, err_msg=name)
     np.testing.assert_allclose(g["core"], ref["sigma_core"], atol=1e-6)
+
+
+def _kmesh(n):
+    k = np.array([[(i + 0.5) / n, (j + 0.5) / n, (l + 0.5) / n] for i in range(n) for j in range(n) for l in range(n)])
+    return k - np.round(k)
+
+
+@pytest.mark.slow
+def test_nmr_quartz_matches_qe_gipaw():
+    """Alpha-quartz of QE-GIPAW's tests/NMR/NC (50 Ry, shifted 3x3x3, q = 0.01): the numbers gipaw.x 7.5 prints
+    (verbosity 'high', 10 irreducible k-points; here the full mesh without symmetry). Gate: 0.1 ppm per atom."""
+    with _quartz_system(25.0, _kmesh(3)) as s:
+        s.scf(scf_etol=1e-12, scf_rtol=1e-10, scf_max_iter=150)
+        n = s.nmr(q=0.01)
+    np.testing.assert_allclose(np.diag(n["fsum"]), [-47.7256, -47.7197, -47.7279], atol=2e-4)
+    iso = lambda t: np.trace(t, axis1=-2, axis2=-1) / 3
+    qe_total = [440.18, 440.18, 440.34, 223.54, 223.50, 223.49, 223.54, 223.50, 223.49]
+    np.testing.assert_allclose(iso(n["total"]), qe_total, atol=0.1)
+    np.testing.assert_allclose(iso(n["bare"]), [-27.90] * 3 + [23.75, 23.74, 23.72] * 2, atol=0.02)
+    np.testing.assert_allclose(iso(n["dia"]), [5.42] * 3 + [7.73] * 6, atol=0.01)
+    np.testing.assert_allclose(n["bare"][0], [[-27.3066, 1.2677, 0.3520], [1.2615, -28.7622, 0.2064],
+                                              [-0.9377, -0.5355, -27.6357]], atol=2e-3)
+    # chi_bare vGv, 1e-6 cm^3/mol per cell mole
+    mol = abs(np.linalg.det(CELL)) * 0.529177210903e-8 ** 3 * 6.02214076e23 * 1e6
+    np.testing.assert_allclose(np.diag(n["chi_vgv"]) * mol, [-64.7426, -64.7723, -64.7083], atol=0.01)
+    np.testing.assert_allclose(np.diag(n["shape"]), [8.4332, 8.4441, 8.4125], atol=0.02)

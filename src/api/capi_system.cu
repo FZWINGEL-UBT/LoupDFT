@@ -106,12 +106,13 @@ extern "C" int ldft_system_derivatives(ldft_system* s, int forces, int stress) {
   return guarded([&] { s->sys.derivatives(forces != 0, stress != 0); });
 }
 
-extern "C" int ldft_system_nmr(ldft_system* s, double q, const char* projector, double cg_tol) {
+extern "C" int ldft_system_nmr(ldft_system* s, double q, const char* projector, double cg_tol, int time_reversal) {
   return guarded([&] {
     ldft::NmrOptions o;
     o.q = q;
     o.projector = projector;
     o.cg_tol = cg_tol;
+    o.time_reversal = time_reversal != 0;
     s->sys.nmr(o);
   });
 }

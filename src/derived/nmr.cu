@@ -1,6 +1,7 @@
 #include "derived/nmr.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <map>
 #include <memory>
@@ -15,6 +16,7 @@
 #include "numerics/special.hpp"
 #include "operators/nonlocal.hpp"
 #include "solvers/lobpcg.hpp"
+#include "solvers/lobpcg_mixed.hpp"
 
 namespace ldft {
 namespace {
@@ -85,6 +87,92 @@ void dots(const Device& dev, i64 nvec, int npw, const c64* a, i64 sa, const c64*
     }, im);
 }
 
+// Preconditioned CG, per vector, on Q (H - eps_v) Q x = rhs with Q = 1 - P P^H (P: the occupied states at k + q,
+// [nkc][stride pqs] of npw), for the nkc * nv vectors [nkc][nv][npw]. On entry r = Q (rhs - (H - eps) x); x and
+// r are updated. Stops when every residual norm is at most tol, or after max_it steps; returns the steps and
+// the largest residual norm in rmax. In precision R: single precision for the corrections of an iterative
+// refinement, whose residuals are recomputed in double.
+template <class R>
+int projected_pcg(Device& dev, Hamiltonian& hq, int nkc, int nv, int nocc, int npw, const Cplx<R>* pq, i64 pqs,
+                  const double* d_shift, const double* d_prec, const double* kin, const i32* fidx, Cplx<R>* x,
+                  Cplx<R>* r, Cplx<R>* z, Cplx<R>* p, Cplx<R>* ap, Cplx<R>* cbuf, double* d_a, double* d_b,
+                  double tol, int max_it, double& rmax) {
+  using C = Cplx<R>;
+  const i64 vs = static_cast<i64>(nv) * npw, nvec = static_cast<i64>(nkc) * nv, n = nkc * vs;
+  const C one{1, 0}, zero{0, 0}, mone{-1, 0};
+  auto project = [&](C* v) {
+    wave_gemm(dev, false, 'C', 'N', nocc, nv, npw, one, pq, npw, pqs, v, npw, vs, zero, cbuf, nocc,
+              static_cast<i64>(nocc) * nv, nkc);
+    wave_gemm(dev, false, 'N', 'N', npw, nv, nocc, mone, pq, npw, pqs, cbuf, nocc, static_cast<i64>(nocc) * nv, one,
+              v, npw, vs, nkc);
+  };
+  auto precondition = [&](const C* in, C* out) {
+    parallel_for(dev, n, [=] __device__(i64 i) {
+      const i64 v = i / npw;
+      const int g = static_cast<int>(i % npw);
+      const int j = static_cast<int>(v / nv);
+      if (fidx[static_cast<i64>(j) * npw + g] < 0) {
+        out[i] = C{0, 0};
+        return;
+      }
+      const double t = kin[static_cast<i64>(j) * npw + g] * d_prec[v];
+      out[i] = in[i] * static_cast<R>(1.0 / (t > 1.0 ? t : 1.0));
+    });
+  };
+  auto apply_a = [&](const C* in, C* out) {
+    hq.apply(in, out, nv);
+    parallel_for(dev, n, [=] __device__(i64 i) { out[i] = out[i] - in[i] * static_cast<R>(d_shift[i / npw]); });
+    project(out);
+  };
+  auto dot = [&](const C* a, const C* b, std::vector<double>& out) {
+    reduce_rows(dev, nvec, npw, [=] __device__(i64 v, i64 g) {
+      const C xa = a[v * npw + g], xb = b[v * npw + g];
+      return static_cast<double>(xa.re) * xb.re + static_cast<double>(xa.im) * xb.im;
+    }, d_a);
+    out.resize(nvec);
+    dev.download(out.data(), d_a, nvec * sizeof(double));
+  };
+  precondition(r, z);
+  project(z);
+  dev.copy(p, z, n * sizeof(C));
+  std::vector<double> rz, rr, pap, rzn, alpha(nvec), beta(nvec);
+  dot(r, z, rz);
+  dot(r, r, rr);
+  rmax = 0.0;
+  for (double v : rr) rmax = std::max(rmax, std::sqrt(v));
+  int it = 0;
+  for (; it < max_it && rmax > tol; ++it) {
+    apply_a(p, ap);
+    dot(p, ap, pap);
+    for (i64 v = 0; v < nvec; ++v) alpha[v] = (pap[v] > 0.0 && rr[v] > 0.0) ? rz[v] / pap[v] : 0.0;
+    dev.upload(d_b, alpha.data(), nvec * sizeof(double));
+    {
+      const double* al = d_b;
+      parallel_for(dev, n, [=] __device__(i64 i) {
+        const R a = static_cast<R>(al[i / npw]);
+        x[i] = x[i] + p[i] * a;
+        r[i] = r[i] - ap[i] * a;
+      });
+    }
+    precondition(r, z);
+    project(z);
+    dot(r, z, rzn);
+    dot(r, r, rr);
+    rmax = 0.0;
+    for (i64 v = 0; v < nvec; ++v) {
+      beta[v] = rz[v] != 0.0 ? rzn[v] / rz[v] : 0.0;
+      rz[v] = rzn[v];
+      rmax = std::max(rmax, std::sqrt(rr[v]));
+    }
+    dev.upload(d_b, beta.data(), nvec * sizeof(double));
+    {
+      const double* be = d_b;
+      parallel_for(dev, n, [=] __device__(i64 i) { p[i] = z[i] + p[i] * static_cast<R>(be[i / npw]); });
+    }
+  }
+  return it;
+}
+
 }  // namespace
 
 NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft, const double* veff,
@@ -98,6 +186,13 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
   LDFT_REQUIRE(nocc > 0 && nocc <= nbands, "NMR: " << nocc << " occupied bands of " << nbands);
   const Lattice& lat = basis.lattice();
   const int nk = basis.nk(), nat = atoms.natoms(), npw_k = basis.npw_pad();
+  auto t_last = std::chrono::steady_clock::now();
+  auto mark = [&](double& slot) {
+    dev.sync();
+    const auto now = std::chrono::steady_clock::now();
+    slot += std::chrono::duration<double>(now - t_last).count();
+    t_last = now;
+  };
   const double vol = lat.volume(), q = opt.q;
   const i64 nfft = basis.nfft();
   Arena& ar = dev.arena();
@@ -167,21 +262,50 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
 
   const int nbq = std::min(nbands, nocc + opt.extra_bands) > nocc ? std::min(nbands, nocc + opt.extra_bands) : nocc + 1;
   const int nv = 3 * nocc;
+  // per k-point of a pass: the eigensolver's blocks (~8 nbq vectors), nine first-order blocks of 3 nocc vectors and
+  // five in single precision, the k+q projector tables and gradients; fixed: the current's boxes and a margin
+  const double npw_est = 1.1 * npw_k + 64;
+  const double per_k = 1.2 * 16.0 * npw_est * (8.5 * nbq + 35.0 * nocc + 4.0 * nproj + ngp + 8.0);
+  const double fixed = 8.0 * 4 * nfft * 16.0 + 64.0 * (1 << 20);
+  // the first-order states of the q = 0 pass, kept as start vectors for the shifted passes when the arena
+  // still holds a pass of min(nk, 4) k-points beside them: u_k+q ~ u_k + q du/dk with du/dk_i = y_i, and y
+  // at k + q ~ y at k (same plane waves, same layout)
+  c64* y0 = nullptr;
+  {
+    const double bytes = 16.0 * nk * nv * static_cast<double>(npw_k);
+    const double room = static_cast<double>(ar.capacity() - ar.used()) - fixed;
+    if (room - bytes > per_k * std::min(nk, 4)) y0 = ar.alloc<c64>(static_cast<i64>(nk) * nv * npw_k);
+  }
   int kchunk = opt.k_chunk > 0 ? std::min(opt.k_chunk, nk) : nk;
   if (opt.k_chunk <= 0) {
-    // as many k-points per pass as the arena holds: per k the eigensolver's blocks (~8 nbq vectors), nine
-    // first-order blocks of 3 nocc vectors, the k+q projector tables and gradients; less the current's boxes
-    const double npw = 1.1 * npw_k + 64;
-    const double per_k = 1.2 * 16.0 * npw * (8.0 * nbq + 27.0 * nocc + 4.0 * nproj + ngp + 8.0);
-    const double fixed = 8.0 * 4 * nfft * 16.0 + 64.0 * (1 << 20);
     const double avail = static_cast<double>(ar.capacity() - ar.used()) - fixed;
     kchunk = std::max(1, std::min(nk, static_cast<int>(avail / per_k)));
   }
+  res.warm_start = y0 != nullptr;
+  res.k_chunk = kchunk;
   std::vector<double> kin_host;
+
+  // time reversal: every k has its -k (modulo the reciprocal lattice) with the same weight
+  bool tr = opt.time_reversal;
+  for (int a = 0; a < nk && tr; ++a) {
+    bool found = false;
+    for (int b = 0; b < nk && !found; ++b) {
+      bool same = std::abs(wk[a] - wk[b]) <= 1e-12 * std::max(1.0, std::abs(wk[a]));
+      for (int c = 0; c < 3 && same; ++c) {
+        const double d = basis.kfrac()[a][c] + basis.kfrac()[b][c];
+        same = std::abs(d - std::round(d)) < 1e-8;
+      }
+      found = same;
+    }
+    tr = found;
+  }
+  res.time_reversal = tr;
+  const double trw = tr ? 2.0 : 1.0;  // the +q passes stand for both signs
 
   struct Shift { int i, s; };
   const Shift shifts[7] = {{0, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {2, 1}, {2, -1}};
   for (const Shift sh : shifts) {
+    if (tr && sh.s < 0) continue;
     Vec3 qc{{0.0, 0.0, 0.0}};
     qc[sh.i] = sh.s * q;
     // q in fractional coordinates of the reciprocal lattice: q_frac = q_cart A^T / 2 pi
@@ -191,6 +315,7 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
     for (int k0 = 0; k0 < nk; k0 += kchunk) {
       const int nkc = std::min(kchunk, nk - k0);
       ArenaScope pass(ar);
+      mark(res.t_current);
       std::vector<Vec3> kq(nkc);
       std::vector<double> wq(nkc);
       for (int j = 0; j < nkc; ++j) {
@@ -202,6 +327,7 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
       PwBasis bq(basis, PwBasis::Shifted{k0, kq});
       bq.upload(dev);
       const int npw_q = bq.npw_pad();
+      LDFT_REQUIRE(npw_q == npw_k, "NMR: the shifted basis keeps the padded length of k");
       // positions of the k-spheres' plane waves in the k+q spheres (-1: missing)
       std::vector<i32> map(static_cast<std::size_t>(nkc) * npw_k, -1);
       for (int j = 0; j < nkc; ++j) {
@@ -217,7 +343,7 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
       i32* d_map = ar.alloc<i32>(map.size());
       dev.upload(d_map, map.data(), map.size() * sizeof(i32));
       WaveFft wq_fft(dev, bq, fft, wfft.batch(), wfft.buffer());
-      NonlocalProjectors nlq(dev, bq, tables, species, atoms);
+      NonlocalProjectors nlq(dev, bq, tables, species, atoms, true);
       NonlocalProjectors gq(dev, bq, gt.d_views, gt.channels, atoms, 1);
       Hamiltonian hq(dev, wq_fft, nlq, 1);
       hq.set_potential(veff);
@@ -229,9 +355,14 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
       const double* kpg_q = bq.d_kpg();
       const i32* fidx_q = bq.d_fft_index();
 
+      mark(res.t_other);
       // ---- occupied states at k + q: an eigensolve from those at k ----
       WaveBlocks blocks(dev, static_cast<i64>(nkc) * nbq * npw_q);
-      Lobpcg<double> solver(dev, hq, nbq, blocks);
+      // double-precision vectors, single-precision search directions (opt.mixed)
+      std::unique_ptr<EigensolverT<double>> solver_p;
+      if (opt.mixed) solver_p = std::make_unique<LobpcgMixed>(dev, hq, nbq, blocks);
+      else solver_p = std::make_unique<Lobpcg<double>>(dev, hq, nbq, blocks);
+      EigensolverT<double>& solver = *solver_p;
       {
         c64* x = solver.psi();
         const int nbk = nbands;
@@ -243,16 +374,39 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
           const i32 to = d_map[static_cast<i64>(j) * npw_k + g];
           if (to >= 0 && b < nbk) x[(static_cast<i64>(j) * nbq + b) * npw_q + to] = psi_c[(static_cast<i64>(j) * nbk + b) * npw_k + g];
         });
-        EigenOptions eo;
-        eo.tol = opt.eig_tol;
-        eo.max_iter = opt.eig_max_iter;
-        eo.nconv = nocc;
-        const EigenResult er = solver.solve(eo);
-        res.eig_residual = std::max(res.eig_residual, er.max_residual);
+        if (y0 && sh.s != 0) {
+          // first order in q: the occupied ones moved along du/dk_i (npw_q == npw_k, identical layout)
+          const c64* yk = y0 + static_cast<i64>(k0) * nv * npw_k;
+          const double dq = sh.s * q;
+          const int ii = sh.i;
+          parallel_for(dev, static_cast<i64>(nkc) * nocc * npw_k, [=] __device__(i64 t) {
+            const int g = static_cast<int>(t % npw_k);
+            const int b = static_cast<int>((t / npw_k) % nocc);
+            const int j = static_cast<int>(t / (static_cast<i64>(npw_k) * nocc));
+            const i64 at = (static_cast<i64>(j) * nbq + b) * npw_q + g;
+            x[at] = x[at] + yk[(static_cast<i64>(j) * nv + static_cast<i64>(ii) * nocc + b) * npw_k + g] * dq;
+          });
+        }
+        // q = 0: the states of k are those of the converged ground state already
+        if (sh.s != 0) {
+          // only the occupied bands must converge; with the weights the empty ones cost no H applications
+          std::vector<double> wts(static_cast<std::size_t>(nkc) * nbq, 0.0);
+          for (int j = 0; j < nkc; ++j)
+            for (int b = 0; b < nocc; ++b) wts[static_cast<std::size_t>(j) * nbq + b] = 1.0;
+          EigenOptions eo;
+          eo.tol = opt.eig_tol;
+          eo.max_iter = opt.eig_max_iter;
+          eo.weights = &wts;
+          eo.shrink = true;
+          const EigenResult er = solver.solve(eo);
+          res.eig_residual = std::max(res.eig_residual, er.max_residual);
+          res.eig_iterations = std::max(res.eig_iterations, er.iterations);
+        }
       }
       const c64* pq = solver.psi();  // [nkc][nbq][npw_q], the first nocc occupied
       const i64 pqs = static_cast<i64>(nbq) * npw_q;
 
+      mark(res.t_eig);
       // ---- right-hand sides v_d u_o: b[j][d nocc + o][g], local part kept apart ----
       const i64 vs = static_cast<i64>(nv) * npw_q;  // stride per k of the first-order blocks
       c64* bloc = ar.alloc_zero<c64>(nkc * vs);
@@ -302,6 +456,7 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
         }
       }
 
+      mark(res.t_other);
       // ---- Sternheimer: (H - eps_o) y = -Q (bloc + bnl), y in Q-space ----
       c64* y = ar.alloc_zero<c64>(nkc * vs);
       c64* r = ar.alloc<c64>(nkc * vs);
@@ -358,52 +513,68 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
         parallel_for(dev, nkc * vs, [=] __device__(i64 i) { out[i] = out[i] - x[i] * d_shift[i / npw_q]; });
         project(out);
       };
-      // r = -Q b
-      parallel_for(dev, nkc * vs, [=] __device__(i64 i) { r[i] = (bloc[i] + bnl[i]) * -1.0; });
-      project(r);
-      precondition(r, z);
-      project(z);
-      dev.copy(p, z, nkc * vs * sizeof(c64));
-      std::vector<double> rz(nvec), rr(nvec), pap(nvec), rz_new(nvec);
-      dots(dev, nvec, npw_q, r, npw_q, z, npw_q, d_a, nullptr);
-      dev.download(rz.data(), d_a, nvec * sizeof(double));
-      dots(dev, nvec, npw_q, r, npw_q, r, npw_q, d_a, nullptr);
-      dev.download(rr.data(), d_a, nvec * sizeof(double));
-      double rmax0 = 0.0;
-      for (double v : rr) rmax0 = std::max(rmax0, std::sqrt(v));
-      int it = 0;
-      double rmax = rmax0;
-      for (; it < opt.cg_max_iter && rmax > opt.cg_tol; ++it) {
-        apply_a(p, ap);
-        dots(dev, nvec, npw_q, p, npw_q, ap, npw_q, d_a, nullptr);
-        dev.download(pap.data(), d_a, nvec * sizeof(double));
-        std::vector<double> alpha(nvec);
-        for (i64 v = 0; v < nvec; ++v) alpha[v] = (pap[v] > 0.0 && rr[v] > 0.0) ? rz[v] / pap[v] : 0.0;
-        dev.upload(d_a, alpha.data(), nvec * sizeof(double));
-        parallel_for(dev, nkc * vs, [=] __device__(i64 i) {
-          const double al = d_a[i / npw_q];
-          y[i] = y[i] + p[i] * al;
-          r[i] = r[i] - ap[i] * al;
+      // y = Q y_k of the q = 0 pass when it is kept (else 0); then rounds of: the residual
+      // r = -Q b - Q (H - eps) y in double precision, a correction from PCG in single precision to a
+      // 1e-4 reduction (iterative refinement; opt.mixed), else PCG in double to cg_tol.
+      const bool warm = y0 && sh.s != 0;
+      if (warm) {
+        dev.copy(y, y0 + static_cast<i64>(k0) * nv * npw_k, nkc * vs * sizeof(c64));
+        project(y);
+      }
+      c32 *pqf = nullptr, *rf = nullptr, *zf = nullptr, *pf = nullptr, *apf = nullptr, *ef = nullptr, *cbf = nullptr;
+      if (opt.mixed) {
+        pqf = ar.alloc<c32>(static_cast<i64>(nkc) * pqs);
+        rf = ar.alloc<c32>(nkc * vs);
+        zf = ar.alloc<c32>(nkc * vs);
+        pf = ar.alloc<c32>(nkc * vs);
+        apf = ar.alloc<c32>(nkc * vs);
+        ef = ar.alloc<c32>(nkc * vs);
+        cbf = ar.alloc<c32>(static_cast<i64>(nkc) * nocc * nv);
+        parallel_for(dev, static_cast<i64>(nkc) * pqs, [=] __device__(i64 i) {
+          pqf[i] = c32{static_cast<float>(pq[i].re), static_cast<float>(pq[i].im)};
         });
-        precondition(r, z);
-        project(z);
-        dots(dev, nvec, npw_q, r, npw_q, z, npw_q, d_a, nullptr);
-        dev.download(rz_new.data(), d_a, nvec * sizeof(double));
-        dots(dev, nvec, npw_q, r, npw_q, r, npw_q, d_a, nullptr);
-        dev.download(rr.data(), d_a, nvec * sizeof(double));
-        std::vector<double> beta(nvec);
-        rmax = 0.0;
-        for (i64 v = 0; v < nvec; ++v) {
-          beta[v] = rz[v] != 0.0 ? rz_new[v] / rz[v] : 0.0;
-          rz[v] = rz_new[v];
-          rmax = std::max(rmax, std::sqrt(rr[v]));
+      }
+      int it = 0;
+      double rmax = 0.0;
+      for (int round = 0;; ++round) {
+        const bool have_y = warm || round > 0;
+        if (have_y) apply_a(y, ap);
+        parallel_for(dev, nkc * vs, [=] __device__(i64 i) {
+          r[i] = (bloc[i] + bnl[i]) * -1.0 - (have_y ? ap[i] : c64{0.0, 0.0});
+        });
+        project(r);
+        if (!opt.mixed) {
+          it += projected_pcg<double>(dev, hq, nkc, nv, nocc, npw_q, pq, pqs, d_shift, d_prec, kin_q, fidx_q, y, r, z,
+                                      p, ap, cbuf, d_a, d_b, opt.cg_tol, opt.cg_max_iter, rmax);
+          break;
         }
-        dev.upload(d_b, beta.data(), nvec * sizeof(double));
-        parallel_for(dev, nkc * vs, [=] __device__(i64 i) { p[i] = z[i] + p[i] * d_b[i / npw_q]; });
+        dots(dev, nvec, npw_q, r, npw_q, r, npw_q, d_a, nullptr);
+        {
+          std::vector<double> rr(nvec);
+          dev.download(rr.data(), d_a, nvec * sizeof(double));
+          rmax = 0.0;
+          for (double v : rr) rmax = std::max(rmax, std::sqrt(v));
+        }
+        if (rmax <= opt.cg_tol || it >= opt.cg_max_iter) break;
+        parallel_for(dev, nkc * vs, [=] __device__(i64 i) {
+          rf[i] = c32{static_cast<float>(r[i].re), static_cast<float>(r[i].im)};
+          ef[i] = c32{0.0f, 0.0f};
+        });
+        double rin = 0.0;
+        it += projected_pcg<float>(dev, hq, nkc, nv, nocc, npw_q, pqf, pqs, d_shift, d_prec, kin_q, fidx_q, ef, rf, zf,
+                                   pf, apf, cbf, d_a, d_b, std::max(0.5 * opt.cg_tol, 1e-4 * rmax),
+                                   std::min(80, opt.cg_max_iter - it), rin);
+        parallel_for(dev, nkc * vs, [=] __device__(i64 i) {
+          y[i] = y[i] + c64{static_cast<double>(ef[i].re), static_cast<double>(ef[i].im)};
+        });
+        project(y);
+        ++res.cg_rounds;
       }
       res.cg_iterations = std::max(res.cg_iterations, it);
+      if (y0 && sh.s == 0) dev.copy(y0 + static_cast<i64>(k0) * nv * npw_k, y, nkc * vs * sizeof(c64));
       res.cg_residual = std::max(res.cg_residual, rmax);
 
+      mark(res.t_cg);
       // ---- f-sum rule and susceptibility: per k, M[c][d] = sum_o Re <left_c u_o | y_d,o> ----
       // left = the local velocity (k + G) u (pGv), or v_{k,k+q}^dagger u = (k + q + G) u + the nonlocal part (vGv)
       c64* vleft = ar.alloc<c64>(nkc * vs);
@@ -490,7 +661,7 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
             const double ph = -(qc[0] * cart[at][0] + qc[1] * cart[at][1] + qc[2] * cart[at][2]);
             const c64 e{std::cos(ph), std::sin(ph)};
             for (int j = 0; j < nkc; ++j) {
-              const double pref = sh.s / (2.0 * q) * (2.0 / kC) * wq[j] / kC * sgn;
+              const double pref = trw * sh.s / (2.0 * q) * (2.0 / kC) * wq[j] / kC * sgn;
               for (int o = 0; o < nocc; ++o) {
                 const c64* pa = &pk_host[(static_cast<std::size_t>(k0 + j) * nocc + o) * ngp + g_off[at]];
                 const c64* pb = &p1[(static_cast<std::size_t>(j) * nv + d * nocc + o) * ngp + g_off[at]];
@@ -514,6 +685,7 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
         }
       }
 
+      mark(res.t_other);
       // ---- bare current: j_a^(b)(r) += s/(2q) (2/c) w Re[-i <u|J^p_a(r)|X_b>] / Omega, X_b = levi(b,i,d) y_d ----
       {
         const int batch = std::max(1, std::min({wfft.batch(), nocc, 4}));
@@ -529,7 +701,7 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
             }
           if (d < 0) continue;
           for (int j = 0; j < nkc; ++j) {
-            const double pref = sh.s / (2.0 * q) * (2.0 / kC) * wq[j] * sgn / vol;
+            const double pref = trw * sh.s / (2.0 * q) * (2.0 / kC) * wq[j] * sgn / vol;
             for (int o0 = 0; o0 < nocc; o0 += batch) {
               const int nb = std::min(batch, nocc - o0);
               const i64 wk0 = static_cast<i64>(k0 + j) * nbands + o0;
@@ -568,8 +740,14 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
     }
   }
 
+  mark(res.t_current);
   // ---- susceptibility, Biot-Savart, totals ----
   double chi[9], chiv[9];
+  if (tr)
+    for (int x = 0; x < 9; ++x) {
+      Q[0][x] = Q[2][x];
+      Qv[0][x] = Qv[2][x];
+    }
   for (int x = 0; x < 9; ++x) {
     const double f = (x % 4 == 0) ? 1.0 : 2.0;  // (2 - delta_ab)
     chi[x] = f * (Q[2][x] - 2.0 * Q[1][x] + Q[0][x]) / (q * q);
@@ -629,7 +807,7 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
     for (int x = 0; x < 9; ++x)
       res.total[9 * at + x] = res.bare[9 * at + x] + res.para[9 * at + x] + res.dia[9 * at + x] + res.shape[x] +
                               (x % 4 == 0 ? res.core[at] : 0.0);
-  dev.sync();
+  mark(res.t_other);
   return res;
 }
 

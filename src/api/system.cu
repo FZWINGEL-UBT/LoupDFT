@@ -36,7 +36,7 @@ bool build_time_key(const std::string& key) {
                                       "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid",
                                       "fft_prune", "fft_fused", "sym_orbits", "xc_orbits", "rho_real_fft", "table_cache", "search_metric",
                                       "conj_reuse", "tail_metric", "tail_gram", "fft_coop", "tail_rot",
-                                      "tail_ortho", "paw_device", "paw_device_share", "rs_projectors", "rs_mask", "hubbard_projectors"};
+                                      "tail_ortho", "paw_device", "paw_device_share", "rs_projectors", "rs_mask", "hubbard_projectors", "nmr"};
   for (const char* n : names)
     if (key == n) return true;
   return key.rfind("hubbard_u:", 0) == 0 || key.rfind("hubbard_shell:", 0) == 0;
@@ -105,6 +105,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "fft2") params.fft[1] = v;
   else if (key == "fft3") params.fft[2] = v;
   else if (key == "nbands") params.nbands = v;
+  else if (key == "nmr") params.nmr = v;
   else if (key == "fft_batch") params.fft_batch = v;
   else if (key == "mgga_core_tau") params.mgga_core_tau = v != 0;
   else if (key == "mgga_alpha_reg") params.mgga_alpha_reg = v;
@@ -351,6 +352,23 @@ std::size_t System::estimate_arena_bytes() const {
     // Nov 2026 four bytes per operation and vector were reserved here, for a dense table that no longer
     // exists: 1.2 GiB of a symmetric Si64's reservation; seventh external review.)
     bytes += std::max(4.0 * n + 12.0 * ng + 60.0 * symmetry.nops() + 16.0 * nspin * ng, 24.0 * ng + 4.0) + 2048.0;
+  }
+  if (params.nmr != 0) {
+    // NMR (derived/nmr.cu): per k-point the eigensolver's blocks at k + q, nine first-order blocks of the
+    // occupied states, the k + q projector tables (KB and GIPAW); the q = 0 response kept as start vectors;
+    // the current's boxes. As much of it as three quarters of the free memory hold (the rest in passes).
+    double ngp = 0.0;
+    for (int s : atom_species)
+      for (const auto& o : species[s].gipaw_orbitals) ngp += 2.0 * o.l + 1.0;
+    const double npw_e = 1.1 * npw_full + 64.0;
+    const double per_k = 1.2 * 16.0 * npw_e * (43.5 * nb + 4.0 * nproj + ngp + 8.0);
+    double extra = nk_all * per_k + 16.0 * nk_all * 3.0 * nb * npw_full + 32.0 * n * 16.0 + 64.0 * 1048576.0;
+    std::size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+      const double room = (0.75 * static_cast<double>(free_b) - (96u << 20)) / 1.2 - bytes;
+      extra = std::min(extra, std::max(0.0, room));
+    }
+    bytes += extra;
   }
   return static_cast<std::size_t>(bytes * 1.2) + (96u << 20);
 }
@@ -1252,7 +1270,9 @@ void System::get_array(const std::string& name, int index, void* buf, i64 bytes)
     if (name == "nmr_chi_vgv") return arr9(n.chi_vgv);
     if (name == "nmr_shape") return arr9(n.shape);
     if (name == "nmr_stats")
-      return copy_host(std::vector<double>{double(n.cg_iterations), n.cg_residual, n.eig_residual}, buf, bytes, name);
+      return copy_host(std::vector<double>{double(n.cg_iterations), n.cg_residual, n.eig_residual, n.t_eig, n.t_cg,
+                                           n.t_current, n.t_other, double(n.eig_iterations), double(n.warm_start), double(n.k_chunk), double(n.time_reversal), double(n.cg_rounds)},
+                       buf, bytes, name);
   }
   if (name == "stress_kinetic") return mat3(last_stress.kinetic);
   if (name == "stress_hartree") return mat3(last_stress.hartree);

@@ -158,7 +158,8 @@ int GipawSpecies::nproj() const {
 GipawSpecies::GipawSpecies(const Species& sp, const std::string& projector, double rs_ratio) {
   LDFT_REQUIRE(!sp.gipaw_orbitals.empty(), "species " << sp.element << " (" << sp.path
                                                        << ") carries no GIPAW orbitals (PP_GIPAW_ORBITALS)");
-  LDFT_REQUIRE(projector == "smooth" || projector == "step", "GIPAW projector shape 'smooth' or 'step'");
+  LDFT_REQUIRE(projector == "smooth" || projector == "step" || projector == "single",
+               "GIPAW projector shape 'smooth', 'step' or 'single'");
   const auto& orbs = sp.gipaw_orbitals;
   const int no = static_cast<int>(orbs.size()), mesh = sp.mesh();
   for (const auto& o : orbs) {
@@ -182,6 +183,8 @@ GipawSpecies::GipawSpecies(const Species& sp, const std::string& projector, doub
     for (int i : idx) rc = std::max(rc, orbs[i].rc);
     for (int j = 0; j < npt; ++j)
       f[j] = projector == "step" ? (sp.r[j] <= rc ? 1.0 : 0.0) : smooth_cut(sp.r[j], rc, rc / rs_ratio);
+    // "single": one projector per channel, from the first (bound) partial wave; the others get none
+    if (projector == "single") idx.resize(1);
     const int m = static_cast<int>(idx.size());
     std::vector<double> O(m * m);
     for (int a = 0; a < m; ++a)
@@ -198,6 +201,9 @@ GipawSpecies::GipawSpecies(const Species& sp, const std::string& projector, doub
         rp[idx[a]][j] = s;
       }
   }
+  // one-centre radial integrals up to rc (the projectors' range): the AE and PS partial waves of unbound
+  // states differ slightly beyond it, and their near-dependent pairs amplify any tail (quartz O dia +0.9 ppm
+  // over the whole mesh; QE-GIPAW 7.5 agrees with the integrals up to rc)
   r3.assign(no * no, 0.0);
   r1.assign(no * no, 0.0);
   std::vector<double> h(mesh);
@@ -208,13 +214,13 @@ GipawSpecies::GipawSpecies(const Species& sp, const std::string& projector, doub
         const double d = orbs[a].ae[j] * orbs[b].ae[j] - orbs[a].ps[j] * orbs[b].ps[j];
         h[j] = r > 0.0 ? d / r : 0.0;
       }
-      r1[a * no + b] = simpson(mesh, h.data(), sp.rab.data());
+      r1[a * no + b] = simpson(npt, h.data(), sp.rab.data());
       if (l[a] == l[b] && l[a] > 0) {
         for (int j = 0; j < mesh; ++j) {
           const double r = sp.r[j];
           h[j] = r > 0.0 ? h[j] / (r * r) : 0.0;
         }
-        r3[a * no + b] = simpson(mesh, h.data(), sp.rab.data());
+        r3[a * no + b] = simpson(npt, h.data(), sp.rab.data());
       }
     }
   double s = 0.0;

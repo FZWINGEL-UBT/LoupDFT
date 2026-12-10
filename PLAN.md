@@ -3074,8 +3074,23 @@ Status 10 Dec 2026 (stages 1-5 in code; `src/derived/nmr.cu`, `System.nmr()`, `t
   (QE -68.46/-68.55/-68.29); shape 8.438 (8.43); bare Si1 tensor equal to QE's printout to 4 decimals, O bare
   23.752/23.739/23.718 (23.75/23.74/23.72); para Si -383.66 (-383.68), O -87.10/-87.12 (-87.04/-87.06);
   dia Si 4.77 (5.42), O 8.63 (7.73); totals Si 439.57 (440.18), O 224.39 (223.54).
-- Open: the dia term (not a projector effect: step vs smooth projectors move it by 0.004 ppm; cross-l terms are
-  traceless) - a term of the later formulation with the nonlocal pseudopotential is suspected; the para term
-  depends on the projector construction (step projectors: O para -90.0), QE's is not published in the 2001 paper.
+- The dia term (resolved): the one-centre radial integrals run up to r_c only, not over the whole mesh. The AE
+  and PS partial waves of the unbound (second) projector channels differ slightly beyond r_c, and the
+  near-dependent pairs of a channel amplify that tail (quartz O dia 8.66 over the whole mesh, 7.80 up to r_c at
+  80 Ry, single k; QE-GIPAW 7.80; Si 4.77 -> 5.42, QE 5.42). QE's dia moves with the cutoff (O 5.27 at 30 Ry,
+  7.73 at 50, 7.80 at 80) through the projections alone. Para: smooth dual projectors agree with QE to 0.03 ppm
+  at 80 Ry (one projector per channel, "single", misses by several ppm).
+- After the fix, 27 k, 50 Ry, q = 0.01: dia Si 5.421, O 7.732 (QE 5.42 / 7.73); totals Si 440.22/440.22/440.38
+  (QE 440.18/440.18/440.34), O 223.48/223.44/223.42 (QE 223.54/223.50/223.49): every atom within 0.07 ppm,
+  test_nmr_quartz_matches_qe_gipaw (gate 0.1 ppm).
 - GPU vs NumPy reference (1 k, 10 Ha): every term equal (test_nmr_gpu_matches_reference).
-- Time on the local RTX 5060 Ti (development only, not a benchmark): 175 s for the 27 k; QE-GIPAW 33 s on 8 PC cores.
+- Speed, quartz 27 k on the local RTX 5060 Ti (development only, not a benchmark; QE-GIPAW 33 s on 8 PC cores
+  with 10 irreducible k): 171 s at first (k+q eigensolves 104, CG 62), then
+  - the arena sized for all k in one pass (build option nmr=1) and the q = 0 response as start vectors of the
+    shifted passes (u_k+q ~ u_k + q du/dk for the eigensolve, y_k for the CG): 59 s;
+  - tolerances CG 1e-7, eigensolver 1e-8 (shieldings unchanged to 1e-3 ppm, chi to 1e-4): 44 s;
+  - time reversal (the -q passes are the conjugates of +q on the mirrored k; results equal to 1e-6): 25 s;
+  - Sternheimer by iterative refinement, PCG in single precision (an H application on the 27 k block: 133 ms in
+    double, of which 118 ms the double FFTs, 12 ms in single) with residuals in double: CG 15.6 -> 3.9 s;
+  - LobpcgMixed for the k + q states: eigensolves 6.6 -> 1.5 s. Now 7.9 s (eig 1.5, CG 3.9, current 2.0).
+

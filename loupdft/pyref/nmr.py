@@ -71,7 +71,7 @@ class GipawSet:
     step at rc (projector="step").
     """
 
-    def __init__(self, u, projector="smooth", rs_ratio=1.5):
+    def __init__(self, u, projector="smooth", rs_ratio=1.5, radial="rc"):
         self.u = u
         orbs = u.gipaw_orbitals
         self.l = np.array([o["l"] for o in orbs], dtype=int)
@@ -93,9 +93,13 @@ class GipawSet:
                 while len(self.rp) <= i:
                     self.rp.append(None)
                 self.rp[i] = P[j]
-        # one-centre radial integrals over the whole mesh (AE and PS agree beyond rc)
+        # one-centre radial integrals over the whole mesh, or up to rc (radial = "rc"): the AE and PS
+        # partial waves of unbound states differ slightly beyond rc
         rr = np.where(r > 0, r, np.inf)
         wall = simpson_weights(len(r)) * rab
+        if radial == "rc":
+            wall = np.zeros(len(r))
+            wall[:n] = simpson_weights(n) * rab[:n]
         no = len(orbs)
         self.r3 = np.zeros((no, no))
         self.r1 = np.zeros((no, no))

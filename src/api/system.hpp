@@ -52,6 +52,9 @@ struct SystemParams {
   // norm-conserving data sets, the lobpcg solver in double precision.
   int k_window = 0;
   double arena_mb = 0.0;              // 0: sized from the system (see System::estimate_arena_bytes)
+  int nmr = 0;                        // 1: the sized arena also holds System::nmr's working set (all
+                                      // k-points in one pass and the start vectors of the shifted passes,
+                                      // up to three quarters of the free device memory)
   int gemm_emulation = 3;             // cuBLAS FP64 fixed-point emulation: 0 off, 1 performant, 2 eager,
                                       // 3 per product from the device's measured crossover on
   int gemm_mantissa_bits = 0;         // 0: dynamic (mode 3: 46 bits)

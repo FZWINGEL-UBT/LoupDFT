@@ -31,14 +31,23 @@ namespace ldft {
 
 struct NmrOptions {
   double q = 0.01;            // finite-difference step of the q -> 0 limits, Bohr^-1
-  double cg_tol = 1e-9;       // Sternheimer: residual norm per first-order state
+  double cg_tol = 1e-7;       // Sternheimer: residual norm per first-order state (quartz: 1e-7 and 1e-9
+                              // agree to 1e-3 ppm and 2e-5 in chi; 1e-5 moves chi by 2e-4 relative)
   int cg_max_iter = 400;
-  double eig_tol = 1e-10;     // occupied states at k + q: residual norm
+  double eig_tol = 1e-8;      // occupied states at k + q: residual norm (quartz: 1e-8 and 1e-10 agree to
+                              // 1e-3 ppm, 1e-6 moves chi by 1.5e-4 relative)
   int eig_max_iter = 200;
   int extra_bands = 4;        // bands beyond the occupied ones in the k + q eigensolves
   std::string projector = "smooth";  // GIPAW projector shape (crystal/gipaw.hpp)
   double rs_ratio = 1.5;
   int k_chunk = 0;            // k-points per pass (0: all)
+  // Time reversal: on a k-set that holds -k (with the same weight) for every k, the passes at -q are the
+  // complex conjugates of those at +q on the mirrored k-points: Q(-q) = Q(q), and their para and current
+  // terms equal those of +q. Only the +q passes then run (4 of 7).
+  bool time_reversal = true;
+  // Sternheimer equations by iterative refinement: residuals in double precision, corrections from PCG in
+  // single precision (a tenth of the cost of a double-precision H application on GPUs with slow FP64)
+  bool mixed = true;
 };
 
 struct NmrResult {
@@ -47,8 +56,16 @@ struct NmrResult {
   std::vector<double> bare, para, dia, total;     // [atom][a][b], ppm
   std::vector<double> core;                       // [atom], ppm (isotropic)
   int cg_iterations = 0;                          // largest number of CG steps of a pass
+  int eig_iterations = 0;                         // largest number of eigensolver steps of a pass
+  bool time_reversal = false;                     // only the +q passes ran (NmrOptions::time_reversal)
+  int cg_rounds = 0;                              // refinement rounds (mixed precision), all passes
+  bool warm_start = false;                        // the shifted passes started from the q = 0 response
+  int k_chunk = 0;                                // k-points per pass
   double cg_residual = 0.0;                       // largest final residual
   double eig_residual = 0.0;                      // largest eigensolver residual at k + q
+  // wall seconds (device synchronised at each mark): k+q eigensolves, Sternheimer CG, current density and
+  // its transforms, everything else (bases, projections, right-hand sides, dots, host terms)
+  double t_eig = 0.0, t_cg = 0.0, t_current = 0.0, t_other = 0.0;
 };
 
 // ham: the Hamiltonian of the converged state (its basis: all k-points, complex full spheres, one spin,
