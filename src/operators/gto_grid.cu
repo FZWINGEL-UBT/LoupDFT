@@ -25,42 +25,59 @@ void gemm(const Device& dev, char ta, char tb, int m, int n, int k, double alpha
 }
 
 // C = A X for a tall A (rows x na, column-major, lda) and few columns (X: na x ncol, ldx): one thread per row,
-// kSkinnyCols columns per pass in registers, X tiled through shared memory (cuBLAS reaches about 40% of the FP64
+// a 4 x 8 register tile per thread, X tiled through shared memory (cuBLAS reaches about 40% of the FP64
 // peak on this shape: 4 x 4096 rows, 24 columns).
-constexpr int kSkinnyCols = 16, kSkinnyTile = 32, kSkinnyThreads = 256;
+constexpr int kSkinnyCols = 8, kSkinnyRows = 4, kSkinnyTile = 32, kSkinnyThreads = 128;
 
+// each thread: kSkinnyRows rows (strided by the block's width, for coalescing) x kSkinnyCols columns
 __global__ __launch_bounds__(kSkinnyThreads) void skinny_kernel(const double* a, i64 lda, int rows, int na,
                                                                  const double* x, int ldx, int ncol, double* c,
                                                                  i64 ldc) {
   __shared__ double xs[kSkinnyTile][kSkinnyCols];
-  const i64 r = static_cast<i64>(blockIdx.x) * kSkinnyThreads + threadIdx.x;
+  const i64 r0 = static_cast<i64>(blockIdx.x) * kSkinnyThreads * kSkinnyRows + threadIdx.x;
   const int c0 = blockIdx.y * kSkinnyCols;
-  double acc[kSkinnyCols];
-  for (int j = 0; j < kSkinnyCols; ++j) acc[j] = 0.0;
+  double acc[kSkinnyRows][kSkinnyCols];
+#pragma unroll
+  for (int q = 0; q < kSkinnyRows; ++q)
+#pragma unroll
+    for (int j = 0; j < kSkinnyCols; ++j) acc[q][j] = 0.0;
   for (int m0 = 0; m0 < na; m0 += kSkinnyTile) {
     for (int t = threadIdx.x; t < kSkinnyTile * kSkinnyCols; t += kSkinnyThreads) {
       const int mm = t / kSkinnyCols, cc = t % kSkinnyCols;
       xs[mm][cc] = (m0 + mm < na && c0 + cc < ncol) ? x[(m0 + mm) + static_cast<i64>(ldx) * (c0 + cc)] : 0.0;
     }
     __syncthreads();
-    if (r < rows) {
-      const int me = min(kSkinnyTile, na - m0);
-      for (int mm = 0; mm < me; ++mm) {
-        const double v = a[r + lda * (m0 + mm)];
+    const int me = min(kSkinnyTile, na - m0);
+    for (int mm = 0; mm < me; ++mm) {
+      const double* col = a + lda * (m0 + mm);
+      double v[kSkinnyRows];
 #pragma unroll
-        for (int j = 0; j < kSkinnyCols; ++j) acc[j] += v * xs[mm][j];
+      for (int q = 0; q < kSkinnyRows; ++q) {
+        const i64 r = r0 + q * kSkinnyThreads;
+        v[q] = r < rows ? col[r] : 0.0;
+      }
+#pragma unroll
+      for (int j = 0; j < kSkinnyCols; ++j) {
+        const double xv = xs[mm][j];
+#pragma unroll
+        for (int q = 0; q < kSkinnyRows; ++q) acc[q][j] += v[q] * xv;
       }
     }
     __syncthreads();
   }
-  if (r < rows)
-    for (int j = 0; j < kSkinnyCols && c0 + j < ncol; ++j) c[r + ldc * (c0 + j)] = acc[j];
+#pragma unroll
+  for (int q = 0; q < kSkinnyRows; ++q) {
+    const i64 r = r0 + q * kSkinnyThreads;
+    if (r >= rows) continue;
+    for (int j = 0; j < kSkinnyCols && c0 + j < ncol; ++j) c[r + ldc * (c0 + j)] = acc[q][j];
+  }
 }
 
 void skinny_gemm(const Device& dev, int rows, int na, int ncol, const double* a, i64 lda, const double* x, int ldx,
                  double* c, i64 ldc) {
   if (rows == 0 || ncol == 0) return;
-  const dim3 grid((rows + kSkinnyThreads - 1) / kSkinnyThreads, (ncol + kSkinnyCols - 1) / kSkinnyCols);
+  const int per = kSkinnyThreads * kSkinnyRows;
+  const dim3 grid((rows + per - 1) / per, (ncol + kSkinnyCols - 1) / kSkinnyCols);
   skinny_kernel<<<grid, kSkinnyThreads, 0, dev.stream()>>>(a, lda, rows, na, x, ldx, ncol, c, ldc);
   LDFT_CUDA(gpuGetLastError());
 }
