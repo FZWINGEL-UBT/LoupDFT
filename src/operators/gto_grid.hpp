@@ -49,8 +49,6 @@ class GtoGrid {
   // x[act, :] of chunk c into xsub (nact x ncol); acc[act, act] += sub.
   void gather_rows(int c, const double* x, int ncol, double* xsub);
   void scatter_add(int c, const double* sub, double* acc);
-  // the same from the upper triangle of a symmetric sub (both triangles of acc)
-  void scatter_add_sym(int c, const double* sub, double* acc);
   // rho, grad rho, the potential factors pv and ew, nw of chunk c (Phi in phi; xs: nact x ncol scratch,
   // px / py: 4 n x ncol)
   void density(int c, const GtoXc& xc, const double* phi, const double* x, const double* y, int ncol, double* xs,

@@ -18,10 +18,6 @@ void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, 
                   i64 stride_a, const c32* b, int ldb, i64 stride_b, c32 beta, c32* c, int ldc, i64 stride_c,
                   int batch);
 // Real matrices: op 'N' or 'T'.
-// The upper triangle of C = alpha (A^T B + B^T A) + beta C (A, B: k x n column-major; C: n x n).
-void syr2k_upper_t(const Device& dev, int n, int k, double alpha, const double* a, int lda, const double* b, int ldb,
-                   double beta, double* c, int ldc);
-
 void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, double alpha, const double* a,
                   int lda, i64 stride_a, const double* b, int ldb, i64 stride_b, double beta, double* c, int ldc,
                   i64 stride_c, int batch);
