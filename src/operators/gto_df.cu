@@ -2,6 +2,7 @@
 #include "operators/gto_df.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 
 #include "core/arena.hpp"
 #include "core/phase_timer.hpp"
@@ -20,7 +21,38 @@ void gemm(const Device& dev, char ta, char tb, int m, int n, int k, double alpha
   gemm_batched(dev, ta, tb, m, n, k, alpha, a, lda, 0, b, ldb, 0, beta, c, ldc, 0, 1);
 }
 
+// bytes of one unpacked block of B (nao^2 pblk doubles)
+constexpr double kUnpackBytes = 1024.0 * 1024 * 1024;
+
+__host__ __device__ inline i64 pair_index(i64 m, i64 n, i64 ns) {
+  if (m < n) {
+    const i64 t = m;
+    m = n;
+    n = t;
+  }
+  return n * ns - n * (n - 1) / 2 + (m - n);
+}
+
 }  // namespace
+
+void GtoDf::unpack(int p0, int pb, double* u) const {
+  const i64 ns = orb_.nsph, np = npair_;
+  const double* b = b_ + static_cast<i64>(p0) * np;
+  parallel_for(dev_, ns * ns * pb, [=] __device__(i64 i) {
+    const i64 m = i % ns, p = (i / ns) % pb, n = i / (ns * pb);
+    u[i] = b[pair_index(m, n, ns) + p * np];
+  });
+}
+
+void GtoDf::pack_block(const double* full, int p0, int pb) {
+  const i64 ns = orb_.nsph, np = npair_, nn = ns * ns;
+  double* b = b_ + static_cast<i64>(p0) * np;
+  parallel_for(dev_, nn * pb, [=] __device__(i64 i) {
+    const i64 m = i % ns, n = (i / ns) % ns, p = i / nn;
+    if (m < n) return;
+    b[pair_index(m, n, ns) + p * np] = full[i];
+  });
+}
 
 GtoDf::DevBasis GtoDf::upload(HostBasis& h) {
   DevBasis d;
@@ -149,7 +181,13 @@ void GtoDf::build(const std::vector<double>& w) {
   const i64 nn = static_cast<i64>(ns) * ns;
   LDFT_REQUIRE(static_cast<i64>(w.size()) == static_cast<i64>(nau) * nau, "gto: fitting matrix size");
   auto& ar = dev_.arena();
-  if (!b_) b_ = ar.alloc<double>(nn * nau);
+  npair_ = ns * (ns + 1) / 2;
+  // LOUPDFT_GTO_UNPACK_MB: the block budget (tests: several blocks on small molecules)
+  const char* ub_env = std::getenv("LOUPDFT_GTO_UNPACK_MB");
+  const double ubytes = ub_env ? std::atof(ub_env) * 1024 * 1024 : kUnpackBytes;
+  pblk_ = static_cast<int>(std::max<double>(1.0, std::min<double>(nau, ubytes / (8.0 * nn))));
+  const i64 np = npair_;
+  if (!b_) b_ = ar.alloc<double>(np * nau);
   if (!w_) w_ = ar.alloc<double>(static_cast<i64>(nau) * nau);
   dev_.upload(w_, w.data(), w.size() * sizeof(double));  // row-major W = column-major W^T
   ArenaScope sc(ar);
@@ -194,64 +232,75 @@ void GtoDf::build(const std::vector<double>& w) {
       p0 = c0;
       p1 = c0 + cb;
     }
-    // into B's layout m + P nao + n nao naux, per auxiliary shell
-    sph_axis(aux_, p0, p1 - p0, c0, ns, ns, z, nn, ns, b_ + static_cast<i64>(p0) * ns, ns,
-             static_cast<i64>(ns) * nau);
+    // spherical auxiliary functions into x as full [m + n nao + p nao^2], then the m >= n pairs into B
+    sph_axis(aux_, p0, p1 - p0, c0, nn, 1, z, nn, 0, x, nn, 0);
+    pack_block(x, p0, p1 - p0);
     pt.mark("to_sph");
     s0 = s1;
   }
-  // B <- B_raw W^T for each n (an nao x naux block), in chunks of n
-  const i64 blk = static_cast<i64>(ns) * nau;
+  // B <- B_raw W^T, in chunks of pair rows
   const i64 room2 = static_cast<i64>(ar.capacity() - ar.used()) / 8 - 1024;
-  const int nb = static_cast<int>(std::min<i64>(ns, std::max<i64>(1, room2 / blk)));
-  double* t = ar.alloc<double>(nb * blk);
-  for (int n0 = 0; n0 < ns; n0 += nb) {
-    const int m = std::min(nb, ns - n0);
-    gemm_batched(dev_, 'N', 'N', ns, nau, nau, 1.0, b_ + n0 * blk, ns, blk, w_, nau, 0, 0.0, t, ns, blk, m);
-    dev_.copy(b_ + n0 * blk, t, m * blk * sizeof(double));
+  const i64 nr = std::min<i64>(np, std::max<i64>(1, room2 / nau));
+  double* t = ar.alloc<double>(nr * nau);
+  for (i64 r0 = 0; r0 < np; r0 += nr) {
+    const i64 m = std::min(nr, np - r0);
+    gemm(dev_, 'N', 'N', static_cast<int>(m), nau, nau, 1.0, b_ + r0, static_cast<int>(np), w_, nau, 0.0, t,
+         static_cast<int>(m));
+    double* bb = b_ + r0;
+    const double* tt = t;
+    parallel_for(dev_, m * nau, [=] __device__(i64 i) { bb[(i % m) + (i / m) * np] = tt[i]; });
   }
   pt.mark("fit_W");
 }
 
 void GtoDf::fit_coeffs(const double* d, double* c) {
   ArenaScope sc(dev_.arena());
-  const int ns = orb_.nsph, nau = aux_.nsph;
-  const i64 blk = static_cast<i64>(ns) * nau;
-  double* t = dev_.arena().alloc<double>(blk);
-  double* one = dev_.arena().alloc<double>(ns);
-  parallel_for(dev_, ns, [=] __device__(i64 i) { one[i] = 1.0; });
-  // t[P][n] = sum_m B[m, P, n] d[m, n], then c = t 1
-  gemm_batched(dev_, 'T', 'N', nau, 1, ns, 1.0, b_, ns, blk, d, ns, ns, 0.0, t, nau, nau, ns);
-  gemm(dev_, 'N', 'N', nau, 1, ns, 1.0, t, nau, one, ns, 0.0, c, nau);
+  const i64 ns = orb_.nsph, np = npair_;
+  const int nau = aux_.nsph;
+  double* dp = dev_.arena().alloc<double>(np);
+  // dp[pair(m, n)] = d_mn + d_nm (m > n), d_mm; then c = B^T dp
+  parallel_for(dev_, ns * ns, [=] __device__(i64 i) {
+    const i64 m = i % ns, n = i / ns;
+    if (m < n) return;
+    dp[pair_index(m, n, ns)] = m == n ? d[i] : d[i] + d[n + m * ns];
+  });
+  gemm(dev_, 'T', 'N', nau, 1, static_cast<int>(np), 1.0, b_, static_cast<int>(np), dp, static_cast<int>(np), 0.0, c,
+       nau);
 }
 
 void GtoDf::coulomb(const double* d, double* j) {
   ArenaScope sc(dev_.arena());
-  const int ns = orb_.nsph, nau = aux_.nsph;
+  const i64 ns = orb_.nsph, np = npair_;
+  const int nau = aux_.nsph;
   double* c = dev_.arena().alloc<double>(nau);
+  double* jp = dev_.arena().alloc<double>(np);
   fit_coeffs(d, c);
-  // j[:, n] = B[:, :, n] c
-  gemm_batched(dev_, 'N', 'N', ns, 1, nau, 1.0, b_, ns, static_cast<i64>(ns) * nau, c, nau, 0, 0.0, j, ns, ns, ns);
+  gemm(dev_, 'N', 'N', static_cast<int>(np), 1, nau, 1.0, b_, static_cast<int>(np), c, nau, 0.0, jp,
+       static_cast<int>(np));
+  parallel_for(dev_, ns * ns, [=] __device__(i64 i) { j[i] = jp[pair_index(i % ns, i / ns, ns)]; });
 }
 
 void GtoDf::exchange(const double* x, const double* y, int ncol, double* k) {
   ArenaScope sc(dev_.arena());
   auto& ar = dev_.arena();
   const int ns = orb_.nsph, nau = aux_.nsph;
-  const i64 blk = static_cast<i64>(ns) * nau;  // one column of B X
+  const i64 ub = static_cast<i64>(ns) * pblk_;  // rows of one unpacked block: (m, p)
+  double* u = ar.alloc<double>(ub * ns);
   const i64 room = static_cast<i64>(ar.capacity() - ar.used()) / 8 - 1024;
-  const int cc = static_cast<int>(std::min<i64>(ncol, std::max<i64>(1, room / (2 * blk))));
-  double* bx = ar.alloc<double>(blk * cc);
-  double* by = (x == y) ? bx : ar.alloc<double>(blk * cc);
-  for (int i0 = 0; i0 < ncol; i0 += cc) {
-    const int nc = std::min(cc, ncol - i0);
-    // (B X)[m + P nao, i] for all P at once; as an nao x (naux nc) matrix its columns are (P, i)
-    gemm(dev_, 'N', 'N', static_cast<int>(blk), nc, ns, 1.0, b_, static_cast<int>(blk), x + static_cast<i64>(i0) * ns,
-         ns, 0.0, bx, static_cast<int>(blk));
-    if (y != x)
-      gemm(dev_, 'N', 'N', static_cast<int>(blk), nc, ns, 1.0, b_, static_cast<int>(blk),
-           y + static_cast<i64>(i0) * ns, ns, 0.0, by, static_cast<int>(blk));
-    gemm(dev_, 'N', 'T', ns, ns, nau * nc, 1.0, bx, ns, by, ns, 1.0, k, ns);
+  const int cc = static_cast<int>(std::min<i64>(ncol, std::max<i64>(1, room / (2 * ub))));
+  double* bx = ar.alloc<double>(ub * cc);
+  double* by = (x == y) ? bx : ar.alloc<double>(ub * cc);
+  for (int p0 = 0; p0 < nau; p0 += pblk_) {
+    const int pb = std::min(pblk_, nau - p0);
+    const int rows = ns * pb;
+    unpack(p0, pb, u);
+    for (int i0 = 0; i0 < ncol; i0 += cc) {
+      const int nc = std::min(cc, ncol - i0);
+      // (B X)[m + p nao, i]; as an nao x (pb nc) matrix its columns are (p, i)
+      gemm(dev_, 'N', 'N', rows, nc, ns, 1.0, u, rows, x + static_cast<i64>(i0) * ns, ns, 0.0, bx, rows);
+      if (y != x) gemm(dev_, 'N', 'N', rows, nc, ns, 1.0, u, rows, y + static_cast<i64>(i0) * ns, ns, 0.0, by, rows);
+      gemm(dev_, 'N', 'T', ns, ns, pb * nc, 1.0, bx, ns, by, ns, 1.0, k, ns);
+    }
   }
 }
 
@@ -267,8 +316,14 @@ void GtoDf::set_exchange_right(const double* y, int ncol) {
   reserve_exchange_right(ncol);
   LDFT_REQUIRE(ncol <= by_cap_, "gto: exchange_right factor of " << ncol << " columns, room for " << by_cap_);
   by_cols_ = ncol;
-  gemm(dev_, 'N', 'N', static_cast<int>(blk), ncol, ns, 1.0, b_, static_cast<int>(blk), y, ns, 0.0, by_,
-       static_cast<int>(blk));
+  (void)blk;
+  ArenaScope sc(dev_.arena());
+  double* u = dev_.arena().alloc<double>(static_cast<i64>(ns) * pblk_ * ns);
+  for (int p0 = 0; p0 < nau; p0 += pblk_) {
+    const int pb = std::min(pblk_, nau - p0), rows = ns * pb;
+    unpack(p0, pb, u);
+    gemm(dev_, 'N', 'N', rows, ncol, ns, 1.0, u, rows, y, ns, 0.0, by_ + static_cast<i64>(p0) * ns * ncol, rows);
+  }
 }
 
 void GtoDf::exchange_right(const double* x, int nset, double* k, bool anti) {
@@ -276,16 +331,23 @@ void GtoDf::exchange_right(const double* x, int nset, double* k, bool anti) {
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
   const int ns = orb_.nsph, nau = aux_.nsph, nc = by_cols_;
-  const i64 blk = static_cast<i64>(ns) * nau, nn = static_cast<i64>(ns) * ns;
+  const i64 ub = static_cast<i64>(ns) * pblk_, nn = static_cast<i64>(ns) * ns;
+  double* u = ar.alloc<double>(ub * ns);
   const i64 room = static_cast<i64>(ar.capacity() - ar.used()) / 8 - 1024;
-  const int sb = static_cast<int>(std::min<i64>(nset, std::max<i64>(1, room / (blk * nc))));
-  double* bx = ar.alloc<double>(blk * nc * sb);
-  for (int s0 = 0; s0 < nset; s0 += sb) {
-    const int m = std::min(sb, nset - s0);
-    gemm(dev_, 'N', 'N', static_cast<int>(blk), nc * m, ns, 1.0, b_, static_cast<int>(blk),
-         x + static_cast<i64>(s0) * nc * ns, ns, 0.0, bx, static_cast<int>(blk));
-    for (int s = 0; s < m; ++s)
-      gemm(dev_, 'N', 'T', ns, ns, nau * nc, 1.0, bx + s * blk * nc, ns, by_, ns, 0.0, k + (s0 + s) * nn, ns);
+  const int sb = static_cast<int>(std::min<i64>(nset, std::max<i64>(1, room / (ub * nc))));
+  double* bx = ar.alloc<double>(ub * nc * sb);
+  dev_.zero(k, nset * nn * sizeof(double));
+  for (int p0 = 0; p0 < nau; p0 += pblk_) {
+    const int pb = std::min(pblk_, nau - p0), rows = ns * pb;
+    unpack(p0, pb, u);
+    const double* byb = by_ + static_cast<i64>(p0) * ns * nc;
+    for (int s0 = 0; s0 < nset; s0 += sb) {
+      const int m = std::min(sb, nset - s0);
+      gemm(dev_, 'N', 'N', rows, nc * m, ns, 1.0, u, rows, x + static_cast<i64>(s0) * nc * ns, ns, 0.0, bx, rows);
+      for (int s = 0; s < m; ++s)
+        gemm(dev_, 'N', 'T', ns, ns, pb * nc, 1.0, bx + s * static_cast<i64>(rows) * nc, ns, byb, ns, 1.0,
+             k + (s0 + s) * nn, ns);
+    }
   }
   if (!anti) return;
   double* kk = k;
@@ -321,8 +383,13 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
     const i64 blk = static_cast<i64>(ns) * nau;
     double* bc = ar.alloc<double>(blk * nocc);   // (B_R Co)[m, R, o]
     double* bw = ar.alloc<double>(blk * nocc);   // sum_R W_PR (B_R Co)[m, P, o]
-    gemm(dev_, 'N', 'N', static_cast<int>(blk), nocc, ns, 1.0, b_, static_cast<int>(blk), co, ns, 0.0, bc,
-         static_cast<int>(blk));
+    double* u = ar.alloc<double>(static_cast<i64>(ns) * pblk_ * ns);
+    for (int p0 = 0; p0 < nau; p0 += pblk_) {
+      const int pb = std::min(pblk_, nau - p0), rows = ns * pb;
+      unpack(p0, pb, u);
+      gemm(dev_, 'N', 'N', rows, nocc, ns, 1.0, u, rows, co, ns, 0.0, bc + static_cast<i64>(p0) * ns,
+           static_cast<int>(blk));
+    }
     gemm_batched(dev_, 'N', 'N', ns, nau, nau, 1.0, bc, ns, blk, w_, nau, 0, 0.0, bw, ns, blk, nocc);
     const double* bwc = bw;
     double* out = bcp;

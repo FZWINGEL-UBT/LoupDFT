@@ -49,7 +49,10 @@ class DensityFit:
         a2s = np.ascontiguousarray(auxmol.cart2sph_coeff())
         self.nao, self.naux = c2s.shape[1], a2s.shape[1]
         if arena_gib is None:
-            need = 8.0 * self.naux * self.nao ** 2 * 1.6 + 8.0 * self.naux ** 2 * 3 + 2e8
+            # packed B, one unpacked block (<= 1 GiB), B Y caches and K / GIAO work (~ 4 nao naux nocc)
+            npair, nocc = self.nao * (self.nao + 1) // 2, max(1, mol.nelectron // 2)
+            need = (8.0 * self.naux * npair + min(2.0 ** 30, 8.0 * self.naux * self.nao ** 2)
+                    + 4 * 8.0 * self.nao * self.naux * nocc + 8.0 * self.naux ** 2 * 3 + 5e8)
             arena_gib = need / 2 ** 30 + grid_gib
         h = ctypes.c_void_p()
         self._keep = (si, sd, e, c, ai, ad, ae, ac, c2s, a2s)

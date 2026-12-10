@@ -4,8 +4,10 @@
 // M_PQ = (P|Q), all in real spherical functions (cart2sph matrices from the caller). Then
 //   J[D]_mn = sum_P B_P,mn sum_kl B_P,kl D_kl,
 //   K[X, Y]_mn = sum_P (B_P X)_mi (B_P Y)_ni   (K of the density D = X Y^T; any X, Y with the same columns).
-// B is stored whole on the device, B_P,mn at m + P nao + n nao naux (naux nao^2 doubles): then B_P X for all P
-// is one product (nao naux x ncol) and K one more with the contraction over (P, column).
+// B is stored on the device for m >= n only, B_P,mn at pair(m, n) + P npair (npair = nao (nao + 1) / 2,
+// pair(m, n) = n nao - n (n - 1) / 2 + m - n): J is two products with it. K unpacks blocks of pblk auxiliary
+// functions to u[m + p nao + n nao pblk] (p local); then B_P X for the block is one product (nao pblk x ncol)
+// and K one more with the contraction over (p, column).
 // London orbitals (GIAO): the imaginary parts of the field derivatives of J and K,
 //   (g_x mn | P) = -1/2 [(R_m - R_n) x (m r n | P)]_x,  (m r_d n|P) = (m (r - R_n)_d n|P) + R_n,d (m n|P),
 // both from one Rys pass per m >= n shell pair (coulomb_3c_r: the b tables to l_b + 1; r_d is symmetric in
@@ -54,7 +56,7 @@ class GtoDf {
   // co: device nao x nocc; d: device nao x nao (= 2 Co Co^T); centres: host nao x 3 (each AO's atom);
   // vj, vk: device 3 x nao x nao (column-major blocks), overwritten.
   void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj, double* vk);
-  const double* b() const { return b_; }
+  int npair() const { return npair_; }
   // c_P = sum_mn B_P,mn d_mn (device naux)
   void fit_coeffs(const double* d, double* c);
 
@@ -71,6 +73,10 @@ class GtoDf {
   // out[a + (j - j0) os_j + o os_o] = sum over the shell of j of c2s[c, j] in[a + (c - cbase) is_j + o is_o]
   void sph_axis(const DevBasis& b, int j0, int nj, int cbase, i64 na, i64 nouter, const double* in, i64 is_j,
                 i64 is_o, double* out, i64 os_j, i64 os_o);
+  // pack / unpack (public for the device lambdas)
+  void pack_block(const double* full, int p0, int pb);  // full[m + n nao + p nao^2] -> b_
+  // u[m + p nao + n nao pb] = B_(P0 + p),mn for p < pb
+  void unpack(int p0, int pb, double* u) const;
   // T^T X T for cb column-major nco x nco orbital blocks (tmp: nco x nao x cb)
   void orb_to_sph(const double* cart, double* tmp, double* out, int cb);
 
@@ -82,8 +88,9 @@ class GtoDf {
   Shell* unit_ = nullptr;  // the constant-1 shell (metric)
   double* w_ = nullptr;  // fitting matrix (column-major W^T = W)
   double* rys_ = nullptr;
-  double* b_ = nullptr;
-  double* by_ = nullptr;  // B_P Y of set_exchange_right: (m + P nao) x ncol
+  double* b_ = nullptr;    // packed: npair x naux
+  int npair_ = 0, pblk_ = 0;  // auxiliary functions per unpacked block
+  double* by_ = nullptr;  // B_P Y of set_exchange_right, per block of pblk: [m + p nao + i nao pb] at P0 nao ncol
   int by_cols_ = 0, by_cap_ = 0;
 };
 
