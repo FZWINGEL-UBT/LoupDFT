@@ -125,3 +125,24 @@ def test_nmr_symmetric_wedge_matches_full_mesh():
         np.testing.assert_allclose(sym[t][1], mean, atol=2e-3, err_msg=t)
     np.testing.assert_allclose(np.diag(sym["total"][0]), 176.71, atol=0.05)  # isotropic (Td site)
     np.testing.assert_allclose(sym["chi_pgv"], full["chi_pgv"], atol=1e-9)  # chi 2.5e-5, off-diagonal noise 2e-11
+
+
+def test_nmr_molecule_in_box_matches_qe_gipaw():
+    """CH4 in an 18 Bohr cube at Gamma (complex wavefunctions), 50 Ry, q = 0.01: the per-atom terms QE-GIPAW 7.5
+    prints (verbosity 'high'): bare C 16.27 / H 30.42, para C -34.12, dia C 3.72 / H 0.42, core C 200.33, shape
+    0.30, total C 186.51 / H 31.14."""
+    from loupdft.system import System
+
+    d = 1.189341
+    frac = np.array([[0, 0, 0], [d, d, d], [-d, -d, d], [-d, d, -d], [d, -d, -d]]) / 18.0
+    with System(18.0 * np.eye(3), [gipaw_upf("C"), gipaw_upf("H")], [0, 1, 1, 1, 1], frac, 25.0, kpts=[[0, 0, 0]],
+                xc="pbe_qe", nbands=8, nmr=1, real_gamma=0) as s:
+        s.scf(scf_etol=1e-12, scf_rtol=1e-10, scf_max_iter=150)
+        n = s.nmr()
+    iso = lambda t: np.trace(t, axis1=-2, axis2=-1) / 3
+    np.testing.assert_allclose(iso(n["bare"])[:2], [16.27, 30.42], atol=0.01)
+    np.testing.assert_allclose(iso(n["para"])[:2], [-34.12, 0.0], atol=0.01)
+    np.testing.assert_allclose(iso(n["dia"])[:2], [3.72, 0.42], atol=0.01)
+    np.testing.assert_allclose(n["core"][:2], [200.33, 0.0], atol=0.01)
+    np.testing.assert_allclose(iso(n["total"]), [186.51] + [31.14] * 4, atol=0.02)
+    np.testing.assert_allclose(iso(n["shape"]), 0.30, atol=0.01)
