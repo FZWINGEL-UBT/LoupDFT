@@ -2,6 +2,11 @@
 #include "operators/gto_df.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <string>
 
 #include "core/arena.hpp"
 #include "core/error.hpp"
@@ -20,6 +25,39 @@ int cart_index(int l, int i, int j) {
   for (int ii = l; ii > i; --ii) m += l - ii + 1;
   return m + (l - i - j);
 }
+
+// LOUPDFT_GTO_PROFILE=1: synchronised wall time per phase, printed to stderr when the scope ends.
+class PhaseTimer {
+ public:
+  PhaseTimer(const Device& dev, const char* what) : dev_(dev), what_(what) {
+    const char* e = std::getenv("LOUPDFT_GTO_PROFILE");
+    on_ = e && *e && *e != '0';
+    if (on_) {
+      dev_.sync();
+      last_ = std::chrono::steady_clock::now();
+    }
+  }
+  void mark(const char* phase) {
+    if (!on_) return;
+    dev_.sync();
+    const auto now = std::chrono::steady_clock::now();
+    t_[phase] += std::chrono::duration<double>(now - last_).count();
+    last_ = now;
+  }
+  ~PhaseTimer() {
+    if (!on_) return;
+    std::fprintf(stderr, "[gto %s]", what_);
+    for (const auto& kv : t_) std::fprintf(stderr, " %s %.3f", kv.first.c_str(), kv.second);
+    std::fprintf(stderr, "\n");
+  }
+
+ private:
+  const Device& dev_;
+  const char* what_;
+  bool on_ = false;
+  std::chrono::steady_clock::time_point last_;
+  std::map<std::string, double> t_;
+};
 
 void gemm(const Device& dev, char ta, char tb, int m, int n, int k, double alpha, const double* a, int lda,
           const double* b, int ldb, double beta, double* c, int ldc) {
@@ -180,6 +218,7 @@ void GtoDf::build(const std::vector<double>& w) {
   if (!w_) w_ = ar.alloc<double>(static_cast<i64>(nau) * nau);
   dev_.upload(w_, w.data(), w.size() * sizeof(double));  // row-major W = column-major W^T
   ArenaScope sc(ar);
+  PhaseTimer pt(dev_, "build");
   // auxiliary shells in blocks of at most cmax Cartesian functions
   const std::size_t room = ar.capacity() - ar.used();
   const double per_c = 8.0 * (static_cast<double>(nco) * nco + static_cast<double>(nco) * ns + nn);
@@ -202,8 +241,10 @@ void GtoDf::build(const std::vector<double>& w) {
     dev_.upload(d_tr, tr.data(), tr.size() * sizeof(Triple));
     // x[c][b][a]: column-major nco x nco per auxiliary function c (local index)
     const i64 sxc = static_cast<i64>(nco) * nco;
+    pt.mark("setup");
     coulomb_3c(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, static_cast<int>(tr.size()), x - c0 * sxc, 1,
                nco, sxc);
+    pt.mark("int3c");
     orb_to_sph(x, y, z, cb);
     // spherical auxiliary functions of these shells: columns p0 .. p1 of the auxiliary c2s
     int p0 = 0, p1 = 0;
@@ -221,6 +262,7 @@ void GtoDf::build(const std::vector<double>& w) {
     // into B's layout m + P nao + n nao naux, per auxiliary shell
     sph_axis(aux_, p0, p1 - p0, c0, ns, ns, z, nn, ns, b_ + static_cast<i64>(p0) * ns, ns,
              static_cast<i64>(ns) * nau);
+    pt.mark("to_sph");
     s0 = s1;
   }
   // B <- B_raw W^T for each n (an nao x naux block), in chunks of n
@@ -233,6 +275,7 @@ void GtoDf::build(const std::vector<double>& w) {
     gemm_batched(dev_, 'N', 'N', ns, nau, nau, 1.0, b_ + n0 * blk, ns, blk, w_, nau, 0, 0.0, t, ns, blk, m);
     dev_.copy(b_ + n0 * blk, t, m * blk * sizeof(double));
   }
+  pt.mark("fit_W");
 }
 
 void GtoDf::fit_coeffs(const double* d, double* c) {
@@ -281,6 +324,7 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
                     double* vk) {
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
+  PhaseTimer pt(dev_, "giao_jk");
   const int nco = orb_.ncart, ncu = ncart_raised_, ns = orb_.nsph, nau = aux_.nsph;
   const i64 nn = static_cast<i64>(ns) * ns, sbc = static_cast<i64>(ns) * nocc;
   // c_fit = M^-1 (P|D) = W (B^T vec D);  BC'_P = sum_R W_PR B_R Co
@@ -304,6 +348,7 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
       out[i] = bwc[m + P * ns + o * blk];
     });
   }
+  pt.mark("bcp");
   double* rn = ar.alloc<double>(3LL * ns);
   dev_.upload(rn, centres.data(), 3LL * ns * sizeof(double));
   dev_.zero(vj, 3 * nn * sizeof(double));
@@ -342,9 +387,12 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
       for (int a = 0; a < nraw; ++a)
         for (int b = 0; b < nraw; ++b) tr.push_back({a, iraised + b, orb_.nshell + c});
     dev_.upload(d_tr, tr.data(), tr.size() * sizeof(Triple));
+    pt.mark("setup");
     coulomb_3c(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt_raw, x - c0 * sxc, 1, nco, sxc);
+    pt.mark("int3c_raw");
     coulomb_3c(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr + nt_raw, static_cast<int>(tr.size()) - nt_raw,
                u - c0 * suc, 1, nco, suc);
+    pt.mark("int3c_raised");
     to_sph(x, z, cb);
     for (int dd = 0; dd < 3; ++dd) {
       const int* mr = mrow_ + static_cast<i64>(dd) * nco;
@@ -374,6 +422,7 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
       p1 = c0 + cb;
     }
     const int pb = p1 - p0;
+    pt.mark("r_to_sph");
     for (int xx = 0; xx < 3; ++xx) {
       const int y = (xx + 1) % 3, zc = (xx + 2) % 3;
       const double* ry = r + static_cast<i64>(y) * nn * cmax;
@@ -392,6 +441,7 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
       gemm(dev_, 'N', 'T', ns, ns, nocc * pb, 2.0, gc, ns, bcp + static_cast<i64>(p0) * sbc, ns, 1.0,
            vk + static_cast<i64>(xx) * nn, ns);
     }
+    pt.mark("contract");
     s0 = s1;
   }
   // vk - vk^T
