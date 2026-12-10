@@ -89,6 +89,23 @@ class DensityFit:
         check(lib().ldft_gto_exchange(self._h, _ptr(xf), _ptr(yf), xf.shape[1], _ptr(k)))
         return np.ascontiguousarray(k)
 
+    def set_k_right(self, y):
+        """Caches B_P Y on the device for get_k_right (the first call fixes the column capacity)."""
+        from ._lib import check, lib
+        yf = np.asfortranarray(y, float)
+        self._kright = yf.shape[1]
+        check(lib().ldft_gto_set_exchange_right(self._h, _ptr(yf), yf.shape[1]))
+
+    def get_k_right(self, xs, anti=False):
+        """K of X_s Y^T (anti: of X_s Y^T - Y X_s^T) for each X_s in xs (nao x ncol of set_k_right), stacked."""
+        from ._lib import check, lib
+        xs = list(xs)
+        assert all(x.shape == (self.nao, self._kright) for x in xs)
+        xf = np.asfortranarray(np.hstack(xs), float)
+        k = np.zeros((len(xs), self.nao, self.nao))
+        check(lib().ldft_gto_exchange_right(self._h, _ptr(xf), len(xs), int(anti), _ptr(k)))
+        return np.ascontiguousarray(k.transpose(0, 2, 1))  # each block column-major
+
     def get_k(self, dm):
         """K of any density matrix (D = D I^T; nao columns)."""
         return self.get_k_factors(dm, np.eye(self.nao))

@@ -95,6 +95,31 @@ int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j) {
   });
 }
 
+int ldft_gto_set_exchange_right(ldft_gto* g, const double* y, int ncol) {
+  return guarded([&] {
+    const int n = g->df->nao();
+    g->df->reserve_exchange_right(ncol);  // persistent: before the scratch scope
+    ArenaScope sc(g->dev->arena());
+    double* dy = g->dev->arena().alloc<double>(static_cast<i64>(n) * ncol);
+    g->dev->upload(dy, y, static_cast<i64>(n) * ncol * sizeof(double));
+    g->df->set_exchange_right(dy, ncol);
+  });
+}
+
+int ldft_gto_exchange_right(ldft_gto* g, const double* x, int nset, int anti, double* k) {
+  return guarded([&] {
+    const int n = g->df->nao();
+    const i64 nn = static_cast<i64>(n) * n;
+    ArenaScope sc(g->dev->arena());
+    const i64 nx = static_cast<i64>(n) * g->df->exchange_right_cols() * nset;
+    double* dx = g->dev->arena().alloc<double>(nx);
+    double* dk = g->dev->arena().alloc<double>(nn * nset);
+    g->dev->upload(dx, x, nx * sizeof(double));
+    g->df->exchange_right(dx, nset, dk, anti != 0);
+    g->dev->download(k, dk, nn * nset * sizeof(double));
+  });
+}
+
 int ldft_gto_exchange(ldft_gto* g, const double* x, const double* y, int ncol, double* k) {
   return guarded([&] {
     const int n = g->df->nao();

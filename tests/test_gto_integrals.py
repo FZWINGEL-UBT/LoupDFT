@@ -171,3 +171,23 @@ def test_native_giao_shielding_matches_pyscf_df(xc):
     s_nat, parts = giao_shielding(nat, return_parts=True)
     np.testing.assert_allclose(s_nat, s_ref, atol=1e-3)
     assert (parts["timings"]["cphf_iterations"] > 0) == (xc == "pbe0")
+
+
+def test_exchange_right_matches_factored():
+    """K with a cached right factor (several left factors, antisymmetric option) against get_k_factors."""
+    from pyscf import df, gto
+
+    from loupdft.gto import DensityFit
+
+    mol = gto.M(atom="O 0 0 0.12; H 0 0.76 -0.47; H 0.1 -0.76 -0.47", basis="cc-pvdz", verbose=0)
+    fit = DensityFit(mol, df.make_auxmol(mol, "cc-pvdz-jkfit"))
+    rng = np.random.default_rng(3)
+    y = rng.standard_normal((mol.nao, 5))
+    xs = [rng.standard_normal((mol.nao, 5)) for _ in range(3)]
+    fit.set_k_right(y)
+    k = fit.get_k_right(xs)
+    ka = fit.get_k_right(xs, anti=True)
+    for s, x in enumerate(xs):
+        ref = fit.get_k_factors(x, y)
+        np.testing.assert_allclose(k[s], ref, atol=1e-12 * np.abs(ref).max())
+        np.testing.assert_allclose(ka[s], ref - ref.T, atol=1e-12 * np.abs(ref).max())

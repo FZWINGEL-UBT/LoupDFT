@@ -42,6 +42,15 @@ class GtoDf {
   void coulomb(const double* d, double* j);
   // x, y: device nao x ncol column-major; k += K[X, Y] (device nao x nao, column-major).
   void exchange(const double* x, const double* y, int ncol, double* k);
+  // Caches B_P Y (y: device nao x ncol) for exchange_right; the first call (or reserve_exchange_right,
+  // outside any arena scope) fixes the capacity.
+  void reserve_exchange_right(int ncol);
+  void set_exchange_right(const double* y, int ncol);
+  // For nset left factors X_s (x: device nao x (ncol nset), the sets one after another):
+  // k_s = sum_P (B_P X_s)(B_P Y)^T, minus its transpose when anti (K of X_s Y^T - Y X_s^T); k: nset blocks
+  // nao x nao, overwritten.
+  void exchange_right(const double* x, int nset, double* k, bool anti);
+  int exchange_right_cols() const { return by_cols_; }
   // co: device nao x nocc; d: device nao x nao (= 2 Co Co^T); centres: host nao x 3 (each AO's atom);
   // vj, vk: device 3 x nao x nao (column-major blocks), overwritten.
   void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj, double* vk);
@@ -74,6 +83,8 @@ class GtoDf {
   double* w_ = nullptr;  // fitting matrix (column-major W^T = W)
   double* rys_ = nullptr;
   double* b_ = nullptr;
+  double* by_ = nullptr;  // B_P Y of set_exchange_right: (m + P nao) x ncol
+  int by_cols_ = 0, by_cap_ = 0;
 };
 
 }  // namespace ldft::gto

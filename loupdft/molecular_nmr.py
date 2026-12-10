@@ -369,7 +369,8 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     rhs = Cv.T @ h1 @ Co - (Cv.T @ s1 @ Co) * eo[None, None, :]
     if hyb != 0:
         if native:  # d1oo = (-2 Co S1oo) Co^T
-            k1 = np.stack([mf.fit.get_k_factors(-2.0 * Co @ s1oo[x], Co) for x in range(3)])
+            mf.fit.set_k_right(Co)
+            k1 = mf.fit.get_k_right([-2.0 * Co @ s1oo[x] for x in range(3)])
         else:
             k1 = _get_k(mf, d1oo, xp)
         rhs = rhs + (Cv.T @ (-0.5 * hyb * k1) @ Co)
@@ -383,12 +384,8 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     def k_of_u(u):
         if not native:
             return _get_k(mf, d1_of(u), xp)
-        # d1 = A Co^T - Co A^T, A = 2 Cv u_x: K[d1] from the factors [A, -Co], [Co, A]
-        out = []
-        for x in range(3):
-            a = 2.0 * Cv @ u[x]
-            out.append(mf.fit.get_k_factors(np.hstack([a, -Co]), np.hstack([Co, a])))
-        return np.stack(out)
+        # d1 = A Co^T - Co A^T, A = 2 Cv u_x: K[d1] = M - M^T, M = sum_P (B_P A)(B_P Co)^T (B Co cached)
+        return mf.fit.get_k_right([2.0 * Cv @ u[x] for x in range(3)], anti=True)
 
     def apply_a(u):
         out = de[None] * u

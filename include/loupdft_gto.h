@@ -26,6 +26,11 @@ int ldft_gto_build_df(ldft_gto* g, const double* w);
 int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j);
 /* K of the density X Y^T: sum_P (B_P X)(B_P Y)^T. */
 int ldft_gto_exchange(ldft_gto* g, const double* x, const double* y, int ncol, double* k);
+/* Caches B_P Y (y: nao x ncol) for ldft_gto_exchange_right; the first call fixes the capacity. */
+int ldft_gto_set_exchange_right(ldft_gto* g, const double* y, int ncol);
+/* k_s = sum_P (B_P X_s)(B_P Y)^T for nset factors X_s (x: nao x (ncol nset), column-major, sets in order),
+ * antisymmetrised (k_s - k_s^T) when anti; k: nset column-major nao x nao blocks. */
+int ldft_gto_exchange_right(ldft_gto* g, const double* x, int nset, int anti, double* k);
 /* The XC grid: points npoints x 4 (x, y, z, weight; Bohr), centres nao x 3 (each AO's atom). block: points per
  * batch (0: from the free memory). Replaces the previous grid (its memory is kept: set it once). */
 int ldft_gto_set_grid(ldft_gto* g, int npoints, const double* points, const double* centres, int block);

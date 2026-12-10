@@ -292,6 +292,54 @@ void GtoDf::exchange(const double* x, const double* y, int ncol, double* k) {
   }
 }
 
+void GtoDf::reserve_exchange_right(int ncol) {
+  if (by_) return;
+  by_ = dev_.arena().alloc<double>(static_cast<i64>(orb_.nsph) * aux_.nsph * ncol);
+  by_cap_ = ncol;
+}
+
+void GtoDf::set_exchange_right(const double* y, int ncol) {
+  const int ns = orb_.nsph, nau = aux_.nsph;
+  const i64 blk = static_cast<i64>(ns) * nau;
+  reserve_exchange_right(ncol);
+  LDFT_REQUIRE(ncol <= by_cap_, "gto: exchange_right factor of " << ncol << " columns, room for " << by_cap_);
+  by_cols_ = ncol;
+  gemm(dev_, 'N', 'N', static_cast<int>(blk), ncol, ns, 1.0, b_, static_cast<int>(blk), y, ns, 0.0, by_,
+       static_cast<int>(blk));
+}
+
+void GtoDf::exchange_right(const double* x, int nset, double* k, bool anti) {
+  LDFT_REQUIRE(by_ && by_cols_ > 0, "gto: exchange_right without set_exchange_right");
+  auto& ar = dev_.arena();
+  ArenaScope sc(ar);
+  const int ns = orb_.nsph, nau = aux_.nsph, nc = by_cols_;
+  const i64 blk = static_cast<i64>(ns) * nau, nn = static_cast<i64>(ns) * ns;
+  const i64 room = static_cast<i64>(ar.capacity() - ar.used()) / 8 - 1024;
+  const int sb = static_cast<int>(std::min<i64>(nset, std::max<i64>(1, room / (blk * nc))));
+  double* bx = ar.alloc<double>(blk * nc * sb);
+  for (int s0 = 0; s0 < nset; s0 += sb) {
+    const int m = std::min(sb, nset - s0);
+    gemm(dev_, 'N', 'N', static_cast<int>(blk), nc * m, ns, 1.0, b_, static_cast<int>(blk),
+         x + static_cast<i64>(s0) * nc * ns, ns, 0.0, bx, static_cast<int>(blk));
+    for (int s = 0; s < m; ++s)
+      gemm(dev_, 'N', 'T', ns, ns, nau * nc, 1.0, bx + s * blk * nc, ns, by_, ns, 0.0, k + (s0 + s) * nn, ns);
+  }
+  if (!anti) return;
+  double* kk = k;
+  parallel_for(dev_, nset * nn, [=] __device__(i64 i) {
+    const i64 b = i / nn, j = i % nn, r = j % ns, q = j / ns;
+    if (r >= q) return;
+    const i64 t = b * nn + q + r * ns;
+    const double a = kk[i], c = kk[t];
+    kk[i] = a - c;
+    kk[t] = c - a;
+  });
+  parallel_for(dev_, nset * static_cast<i64>(ns), [=] __device__(i64 i) {
+    const i64 b = i / ns, r = i % ns;
+    kk[b * nn + r + r * ns] = 0.0;
+  });
+}
+
 void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj,
                     double* vk) {
   auto& ar = dev_.arena();
