@@ -237,13 +237,13 @@ void GtoDf::build(const std::vector<double>& w) {
     tr.clear();
     for (int c = s0; c < s1; ++c)
       for (int a = 0; a < orb_.nshell; ++a)
-        for (int b = 0; b < orb_.nshell; ++b) tr.push_back({a, b, orb_.nshell + c});
+        for (int b = 0; b <= a; ++b) tr.push_back({a, b, orb_.nshell + c});
     dev_.upload(d_tr, tr.data(), tr.size() * sizeof(Triple));
     // x[c][b][a]: column-major nco x nco per auxiliary function c (local index)
     const i64 sxc = static_cast<i64>(nco) * nco;
     pt.mark("setup");
     coulomb_3c(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, static_cast<int>(tr.size()), x - c0 * sxc, 1,
-               nco, sxc);
+               nco, sxc, true);
     pt.mark("int3c");
     orb_to_sph(x, y, z, cb);
     // spherical auxiliary functions of these shells: columns p0 .. p1 of the auxiliary c2s
@@ -381,14 +381,14 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
     tr.clear();
     for (int c = s0; c < s1; ++c)
       for (int a = 0; a < nraw; ++a)
-        for (int b = 0; b < nraw; ++b) tr.push_back({a, b, orb_.nshell + c});
+        for (int b = 0; b <= a; ++b) tr.push_back({a, b, orb_.nshell + c});
     const int nt_raw = static_cast<int>(tr.size());
     for (int c = s0; c < s1; ++c)
       for (int a = 0; a < nraw; ++a)
         for (int b = 0; b < nraw; ++b) tr.push_back({a, iraised + b, orb_.nshell + c});
     dev_.upload(d_tr, tr.data(), tr.size() * sizeof(Triple));
     pt.mark("setup");
-    coulomb_3c(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt_raw, x - c0 * sxc, 1, nco, sxc);
+    coulomb_3c(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt_raw, x - c0 * sxc, 1, nco, sxc, true);
     pt.mark("int3c_raw");
     coulomb_3c(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr + nt_raw, static_cast<int>(tr.size()) - nt_raw,
                u - c0 * suc, 1, nco, suc);

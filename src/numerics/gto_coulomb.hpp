@@ -28,7 +28,8 @@ struct Triple {
 
 // out[ia * sa + ib * sb + ic * sc] = (ia ib | ic) for the Cartesian functions of each listed shell triple,
 // ia / ib / ic the functions' indices (shell.cart + component); rys: the device copy of build_rys_table().
+// mirror_ab: also writes out[ib * sa + ia * sb + ic * sc] (list each unordered pair of one basis once).
 void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
-                const Triple* triples, int ntriples, double* out, i64 sa, i64 sb, i64 sc);
+                const Triple* triples, int ntriples, double* out, i64 sa, i64 sb, i64 sc, bool mirror_ab = false);
 
 }  // namespace ldft::gto
