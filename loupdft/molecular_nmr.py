@@ -200,8 +200,13 @@ def jk_giao_df(mol, auxmol, dm, mocc, aux_block=None, timings=None):
     ints = _int3c(mol, auxmol, xp)                               # (nao, nao, naux)
     j2c = xp.asarray(auxmol.intor("int2c2e"))
     rho = xp.einsum("ijP,ji->P", ints, dm)
-    cfit = xp.linalg.solve(j2c, rho)
-    bprime = xp.linalg.solve(j2c, ints.reshape(nao * nao, naux).T).reshape(naux, nao, nao)  # (P|Q)^-1 (Q|kl)
+    # (P|Q)^-1 as a pseudo-inverse over eigenvalues above 1e-9 (PySCF's linear-dependence threshold): auxiliary
+    # sets of compressed or crowded geometries have a singular metric, and a plain solve amplifies its null space
+    wj, vj2 = xp.linalg.eigh(j2c)
+    keep = wj > 1e-9
+    xh = vj2[:, keep] / xp.sqrt(wj[keep])[None, :]               # (naux, nkeep)
+    cfit = xh @ (xh.T @ rho)
+    bprime = (xh @ (xh.T @ ints.reshape(nao * nao, naux).T)).reshape(naux, nao, nao)  # (P|Q)^-1 (Q|kl)
     bc = xp.einsum("Pkl,ko->Pol", bprime, mocc)                  # (naux, nocc, nao)
     del bprime
     vj = xp.zeros((3, nao, nao))
@@ -386,7 +391,8 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
               charge=0, device="gpu", conv_tol=1e-10, return_mf=False):
     """Isotropic and full GIAO shielding tensors (ppm) of a closed-shell molecule, as ORCA's
     "! PBE0 pcSseg-2 NMR": positions in Angstrom; basis by name (PySCF's library, else the Basis Set Exchange);
-    auxbasis None for exact four-centre exchange; device "gpu" (GPU4PySCF) or "cpu" (PySCF).
+    auxbasis None for exact four-centre exchange, "etb" for an even-tempered set from the orbital basis (chosen
+    automatically when the overlap is near-singular); device "gpu" (GPU4PySCF) or "cpu" (PySCF).
     Returns (sigma (natm, 3, 3), iso (natm,)), and the mean field with return_mf."""
     from pyscf import gto
 
@@ -407,6 +413,15 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
     else:
         raise ValueError("device must be gpu or cpu")
     mf = dft.RKS(mol, xc=xc)
+    if auxbasis and auxbasis != "etb" and np.linalg.eigvalsh(mol.intor("int1e_ovlp")).min() < 1e-7:
+        # a crowded or compressed geometry: fixed fitting sets (def2-universal-jkfit) miss its pair densities
+        # (alanine_32: 7 ppm), an even-tempered set from the orbital basis does not (0.9 ppm, all from the grid)
+        import warnings
+        warnings.warn("near-linearly-dependent basis: even-tempered auxiliary basis instead of " + str(auxbasis))
+        auxbasis = "etb"
+    if auxbasis == "etb":
+        from pyscf import df
+        auxbasis = df.aug_etb(mol)
     if auxbasis:
         mf = mf.density_fit(auxbasis=auxbasis)
     mf.grids.level = grid_level

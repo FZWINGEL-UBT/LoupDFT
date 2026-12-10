@@ -3135,6 +3135,9 @@ Stage 8 status, 10 Dec 2026 (`loupdft/molecular_nmr.py`, `tests/test_molecular_n
 - ORCA's alanine_32 (compressed geometry): 16 min on 32 cores is the SCF (32 cycles, up to 187 s each; the NMR
   part 21 s). Exact PySCF (CPU and GPU4PySCF agree to 0.005 ppm) is 0.3-5.6 ppm from ORCA there, with a
   different SCF energy (69.7228 vs 69.5847 Eh; 28 of 314 functions linearly dependent).
+  There the fixed fitting set fails (def2-universal-jkfit: 7 ppm, SCF energy off by 0.018 Eh) and the fitting
+  metric is singular (a plain solve: 976 ppm). Since 10 Dec: pseudo-inverse of the metric, and `shielding()`
+  switches to an even-tempered auxiliary set for near-singular overlaps: 19 s, 0.89 ppm from exact (grid 3).
 
 ## 13. AMD ROCm / HIP port (started 10 Dec 2026, branch `rocm-hip`)
 
