@@ -500,7 +500,8 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
             import warnings
             warnings.warn("near-linearly-dependent basis: even-tempered auxiliary basis instead of " + str(auxbasis))
             auxbasis = "etb"
-        mf = NativeRKS(mol, xc=xc, auxbasis=auxbasis, grid_level=grid_level, conv_tol=conv_tol)
+        # shieldings move by ~2e-3 ppm between SCF gradients of 1e-6 and 1e-7 (alanine pcSseg-2)
+        mf = NativeRKS(mol, xc=xc, auxbasis=auxbasis, grid_level=grid_level, conv_tol=conv_tol, conv_tol_grad=1e-7)
         mf.kernel()
         if not mf.converged:
             raise RuntimeError("SCF did not converge")

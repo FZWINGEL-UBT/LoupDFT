@@ -23,7 +23,7 @@ class NativeRKS:
     grid level. After kernel(): e_tot, mo_coeff, mo_energy, mo_occ, converged (NumPy arrays)."""
 
     def __init__(self, mol, xc="pbe0", auxbasis="def2-universal-jkfit", grid_level=3, conv_tol=1e-10,
-                 max_cycle=100, verbose=False):
+                 max_cycle=100, verbose=False, conv_tol_grad=None):
         key = xc.lower().replace(" ", "")
         if key not in FUNCTIONALS:
             raise NotImplementedError(f"functional {xc} (native: {', '.join(FUNCTIONALS)})")
@@ -33,6 +33,8 @@ class NativeRKS:
         self.kind, self.x_scale, self.c_scale, self.hyb = FUNCTIONALS[key]
         self.auxbasis, self.grid_level = auxbasis, grid_level
         self.conv_tol, self.max_cycle, self.verbose = conv_tol, max_cycle, verbose
+        # max |F D S - S D F| at convergence (PySCF: sqrt(conv_tol) for its orbital gradient)
+        self.conv_tol_grad = conv_tol_grad if conv_tol_grad is not None else np.sqrt(conv_tol)
         self.converged = False
         self.timings = {}
 
@@ -119,7 +121,7 @@ class NativeRKS:
             errn = np.abs(err).max()
             if self.verbose:
                 print(f"SCF {it:3d} E {e_tot:.12f} |[F,D]| {errn:.2e}", flush=True)
-            if e_old is not None and abs(e_tot - e_old) < self.conv_tol and errn < 1e3 * np.sqrt(self.conv_tol):
+            if e_old is not None and abs(e_tot - e_old) < self.conv_tol and errn < self.conv_tol_grad:
                 self.converged = True
                 break
             e_old = e_tot

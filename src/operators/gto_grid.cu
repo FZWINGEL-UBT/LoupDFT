@@ -6,6 +6,7 @@
 #include <numeric>
 
 #include "core/arena.hpp"
+#include "core/phase_timer.hpp"
 #include "core/error.hpp"
 #include "core/parallel_for.cuh"
 #include "numerics/blas.hpp"
@@ -305,6 +306,7 @@ void GtoGrid::scatter_add(int c, const double* sub, double* acc) {
 std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const double* yf, int ncol, double* v) {
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
+  PhaseTimer pt(dev_, "vxc");
   const int nb = block_, nao = nao_, nm = nact_max_;
   double* phi = ar.alloc<double>(4LL * nb * nm);
   double* w = ar.alloc<double>(static_cast<i64>(nb) * nm);
@@ -321,8 +323,11 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
     const int n = chunks_[c].n, na = chunks_[c].na;
     if (na == 0) continue;
     const i64 ld = 4LL * n;
+    pt.mark("other");
     eval_ao(c, phi);
+    pt.mark("eval_ao");
     density(c, xc, phi, xf, yf, ncol, xs, px, py, pv, ew, nw);
+    pt.mark("density");
     const double* ph = phi;
     const double* vv = pv;
     double* ww = w;
@@ -331,8 +336,11 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
       const double* pm = ph + m * ld;
       ww[i] = 0.5 * vv[g] * pm[g] + vv[n + g] * pm[n + g] + vv[2 * n + g] * pm[2 * n + g] + vv[3 * n + g] * pm[3 * n + g];
     });
+    pt.mark("w");
     gemm(dev_, 'T', 'N', na, na, n, 1.0, phi, static_cast<int>(ld), w, n, 0.0, sub, na);
+    pt.mark("gemm_v");
     scatter_add(c, sub, acc);
+    pt.mark("scatter");
     const double* e1 = ew;
     const double* n1 = nw;
     const auto s = reduce_sum<2>(dev_, n, [=] __device__(i64 g, double* a) {
@@ -357,6 +365,7 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int 
   // (the integrand of vxc), int v[g_x,m phi_n] = (R_m,y T^z_mn - R_m,z T^y_mn) / 2; then minus its transpose.
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
+  PhaseTimer pt(dev_, "vxc_giao");
   const int nb = block_, nao = nao_, nm = nact_max_;
   double* phi = ar.alloc<double>(4LL * nb * nm);
   double* w = ar.alloc<double>(static_cast<i64>(nb) * nm);
@@ -374,8 +383,11 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int 
     const int n = chunks_[c].n, na = chunks_[c].na;
     if (na == 0) continue;
     const i64 ld = 4LL * n;
+    pt.mark("other");
     eval_ao(c, phi);
+    pt.mark("eval_ao");
     density(c, xc, phi, xf, yf, ncol, xs, px, py, pv, ew, nw);
+    pt.mark("density");
     const double* ph = phi;
     const double* vv = pv;
     const double* pts = points_ + 4LL * chunks_[c].p0;
@@ -391,8 +403,11 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int 
         const i64 g = i % n, m = i / n;
         L[i] = pts[4 * g + a] * ww[i] + 0.5 * vv[(a + 1) * n + g] * ph[m * ld + g];
       });
+      pt.mark("lhs");
       gemm(dev_, 'T', 'N', na, na, n, 1.0, phi, static_cast<int>(ld), lhs, n, 0.0, sub, na);
+      pt.mark("gemm");
       scatter_add(c, sub, acc + static_cast<i64>(a) * nn);
+      pt.mark("scatter");
     }
   }
   // T^a = C_a + C_a^T in place of acc (upper and lower together: each pair once)
