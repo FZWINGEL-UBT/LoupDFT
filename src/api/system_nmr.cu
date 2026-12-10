@@ -10,15 +10,57 @@ void System::nmr(const NmrOptions& opt) {
   LDFT_REQUIRE(committed() && last_scf.iterations > 0, "run the SCF before asking for NMR shieldings");
   LDFT_REQUIRE(!kwindows && !gamma_real && davidson, "NMR: complex wavefunctions of all k-points on the device");
   LDFT_REQUIRE(params.nspin == 1 && !augmentation, "NMR: one spin and norm-conserving data sets");
-  LDFT_REQUIRE(symmetry.nops() == 1, "NMR: a full k-mesh without symmetry (use_symmetry = 0)");
   for (std::size_t is = 0; is < species.size(); ++is)
     LDFT_REQUIRE(species[is].has_gipaw, "NMR: species " << is << " has no GIPAW reconstruction in its data set");
   const int nocc = static_cast<int>(std::lround(nelec / 2.0));
   LDFT_REQUIRE(std::fabs(nelec - 2.0 * nocc) < 1e-8 && nocc < nbands,
                "NMR: a closed-shell insulator with empty bands above (" << nelec << " electrons, " << nbands
                                                                         << " bands)");
+  // With symmetry the k-points are an irreducible wedge (stars with time reversal): the passes run on it and
+  // every tensor is symmetrised, the shieldings with the atoms' images (quartz: equal to the full mesh's to
+  // 1e-3 ppm; Si: 1e-4). All seven passes run there: time reversal pairs the -q pass at k with the +q pass
+  // at -k, which the wedge does not hold (with or without the inversion: quartz chi +9 instead of -68.5, Si
+  // sigma 2037 instead of 177).
+  NmrOptions o = opt;
+  const bool sym = symmetry.nops() > 1;
+  if (sym) o.time_reversal = false;
   last_nmr = nmr_shielding(*dev, *ham, *wfft, *fft, scf_driver->veff(), *tables, species, *atoms, davidson->psi(),
-                           nbands, last_scf.eigenvalues, nocc, opt);
+                           nbands, last_scf.eigenvalues, nocc, o);
+  if (!sym) return;
+  NmrResult& r = last_nmr;
+  auto global = [&](double* t) {
+    Mat3 m;
+    for (int i = 0; i < 9; ++i) m.m[i / 3][i % 3] = t[i];
+    symmetry.symmetrize_tensor(lat, m);
+    for (int i = 0; i < 9; ++i) t[i] = m.m[i / 3][i % 3];
+  };
+  global(r.fsum);
+  global(r.chi_pgv);
+  global(r.chi_vgv);
+  global(r.shape);
+  // per atom: sigma_a = (1/n) sum_s R_s^T sigma_{image(s, a)} R_s (as the forces)
+  auto per_atom = [&](std::vector<double>& t) {
+    const int n = natoms();
+    std::vector<double> out(t.size(), 0.0);
+    for (int s = 0; s < symmetry.nops(); ++s) {
+      const Mat3 rot = symmetry.rotation(lat, s);
+      for (int a = 0; a < n; ++a) {
+        const double* x = &t[9 * symmetry.image(s, a)];
+        for (int i = 0; i < 3; ++i)
+          for (int j = 0; j < 3; ++j) {
+            double v = 0.0;
+            for (int k = 0; k < 3; ++k)
+              for (int l = 0; l < 3; ++l) v += rot.m[k][i] * x[3 * k + l] * rot.m[l][j];
+            out[9 * a + 3 * i + j] += v / symmetry.nops();
+          }
+      }
+    }
+    t.swap(out);
+  };
+  per_atom(r.bare);
+  per_atom(r.para);
+  per_atom(r.dia);
+  per_atom(r.total);
 }
 
 }  // namespace ldft

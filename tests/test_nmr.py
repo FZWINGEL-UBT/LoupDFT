@@ -97,3 +97,31 @@ def test_nmr_quartz_matches_qe_gipaw():
     mol = abs(np.linalg.det(CELL)) * 0.529177210903e-8 ** 3 * 6.02214076e23 * 1e6
     np.testing.assert_allclose(np.diag(n["chi_vgv"]) * mol, [-64.7426, -64.7723, -64.7083], atol=0.01)
     np.testing.assert_allclose(np.diag(n["shape"]), [8.4332, 8.4441, 8.4125], atol=0.02)
+
+
+def test_nmr_symmetric_wedge_matches_full_mesh():
+    """Diamond Si (inversion with a translation), Gamma-centred 4x4x4: the NMR passes on the irreducible wedge
+    (8 k, all seven passes, symmetrised tensors) against the full mesh (64 k, time reversal). The full mesh's two
+    atoms differ at O(q^2) (fixed q directions); the wedge gives their mean."""
+    from loupdft.system import System
+
+    a = 10.26
+    cell = 0.5 * a * np.array([[0, 1, 1], [1, 0, 1], [1, 1, 0]])
+    frac = np.array([[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]])
+    n = 4
+    k = np.array([[i / n, j / n, l / n] for i in range(n) for j in range(n) for l in range(n)])
+    out = {}
+    for name, kw in (("full", dict(kpts=k - np.round(k))),
+                     ("sym", dict(kmesh=(n, n, n), kshift=(0, 0, 0), symmetry=True, symmetry_all_translations=1))):
+        with System(cell, [gipaw_upf("Si")], [0, 0], frac, 15.0, **kw, xc="pbe_qe", nbands=8, nmr=1) as s:
+            s.scf(scf_etol=1e-12, scf_rtol=1e-10, scf_max_iter=150)
+            out[name] = s.nmr()
+    full, sym = out["full"], out["sym"]
+    assert full["time_reversal"] and not sym["time_reversal"]
+    assert sym["k_chunk"] == 8
+    for t in ("total", "bare", "para", "dia"):
+        mean = 0.5 * (full[t][0] + full[t][1])
+        np.testing.assert_allclose(sym[t][0], mean, atol=2e-3, err_msg=t)
+        np.testing.assert_allclose(sym[t][1], mean, atol=2e-3, err_msg=t)
+    np.testing.assert_allclose(np.diag(sym["total"][0]), 176.71, atol=0.05)  # isotropic (Td site)
+    np.testing.assert_allclose(sym["chi_pgv"], full["chi_pgv"], atol=1e-11)
