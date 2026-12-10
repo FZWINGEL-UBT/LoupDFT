@@ -70,7 +70,7 @@ __device__ double axis_integral(int a, int b, int c, double ab, double c00, doub
 __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* shells, const double* exps,
                                                                  const double* coefs, const double* rys,
                                                                  const Triple* triples, int ntriples, double* out,
-                                                                 i64 ldb, i64 ldc) {
+                                                                 i64 sa, i64 sb, i64 sc) {
   __shared__ double roots[kWarps][2 * kRysMaxRoots];
   const int wib = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int t = blockIdx.x * kWarps + wib;
@@ -139,7 +139,7 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
       const int e = e0 + lane + 32 * s;
       if (e >= nel) break;
       const int ic = e % nc, ib = (e / nc) % nb, ia = e / (nc * nb);
-      out[(static_cast<i64>(A.cart + ia) * ldb + (B.cart + ib)) * ldc + (C.cart + ic)] = acc[s];
+      out[(A.cart + ia) * sa + (B.cart + ib) * sb + (C.cart + ic) * sc] = acc[s];
     }
   }
 }
@@ -147,11 +147,11 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
 }  // namespace
 
 void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
-                const Triple* triples, int ntriples, double* out, i64 ldb, i64 ldc) {
+                const Triple* triples, int ntriples, double* out, i64 sa, i64 sb, i64 sc) {
   if (ntriples <= 0) return;
   const int blocks = (ntriples + kWarps - 1) / kWarps;
-  coulomb_3c_kernel<<<blocks, 32 * kWarps, 0, dev.stream()>>>(shells, exps, coefs, rys, triples, ntriples, out, ldb,
-                                                              ldc);
+  coulomb_3c_kernel<<<blocks, 32 * kWarps, 0, dev.stream()>>>(shells, exps, coefs, rys, triples, ntriples, out, sa, sb,
+                                                              sc);
   LDFT_CUDA(gpuGetLastError());
 }
 

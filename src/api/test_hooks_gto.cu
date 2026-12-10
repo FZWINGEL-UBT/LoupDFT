@@ -75,7 +75,7 @@ int ldft_test_gto_3c(int nbas, int nauxbas, const int* shell_int, const double* 
     dev.upload(d_e, exps, nprim_total * sizeof(double));
     dev.upload(d_c, coefs, nprim_total * sizeof(double));
     dev.upload(d_tab, tab.data(), tab.size() * sizeof(double));
-    gto::coulomb_3c(dev, d_sh, d_e, d_c, d_tab, d_tr, static_cast<int>(tr.size()), d_out, nao, naux);
+    gto::coulomb_3c(dev, d_sh, d_e, d_c, d_tab, d_tr, static_cast<int>(tr.size()), d_out, static_cast<i64>(nao) * naux, naux, 1);
     dev.download(out, d_out, n * sizeof(double));
   });
 }

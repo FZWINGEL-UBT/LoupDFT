@@ -55,3 +55,31 @@ def test_coulomb_3c_matches_libcint(basis, aux):
     ref = pmol.intor("int3c2e_cart", shls_slice=(0, mol.nbas, 0, mol.nbas, mol.nbas, mol.nbas + auxmol.nbas))
     err = np.abs(out - ref).max()
     assert err < 1e-11 * np.abs(ref).max(), err
+
+
+@pytest.mark.parametrize("basis,aux", [("cc-pvdz", "cc-pvdz-jkfit"), ("cc-pvtz", "def2-universal-jkfit")])
+def test_density_fitted_jk_matches_pyscf(basis, aux):
+    from pyscf import df, gto
+
+    from loupdft.gto import DensityFit
+
+    mol = gto.M(atom="O 0 0 0.12; H 0 0.76 -0.47; H 0.1 -0.76 -0.47", basis=basis, verbose=0)
+    auxmol = df.addons.make_auxmol(mol, aux)
+    fit = DensityFit(mol, auxmol)
+    rng = np.random.default_rng(3)
+    n = mol.nao
+    a = rng.standard_normal((n, n)) * 0.1
+    dsym = a @ a.T
+    danti = a - a.T
+    dfobj = df.DF(mol, auxbasis=aux)
+    for d, hermi in ((dsym, 1), (danti, 2)):
+        vj, vk = df.df_jk.get_jk(dfobj, d, hermi=0)
+        j = fit.get_j(d)
+        k = fit.get_k(d)
+        np.testing.assert_allclose(j, vj, atol=1e-10 * np.abs(vj).max() + 1e-13)
+        np.testing.assert_allclose(k, vk, atol=1e-10 * np.abs(vk).max())
+    # factored: D = X Y^T
+    x = rng.standard_normal((n, 5))
+    y = rng.standard_normal((n, 5))
+    vk = df.df_jk.get_jk(dfobj, x @ y.T, hermi=0)[1]
+    np.testing.assert_allclose(fit.get_k_factors(x, y), vk, atol=1e-10 * np.abs(vk).max())

@@ -26,9 +26,9 @@ struct Triple {
   int a, b, c;
 };
 
-// out[(ia * ldb + ib) * ldc + ic] = (ia ib | ic) for the Cartesian functions of each listed shell triple,
+// out[ia * sa + ib * sb + ic * sc] = (ia ib | ic) for the Cartesian functions of each listed shell triple,
 // ia / ib / ic the functions' indices (shell.cart + component); rys: the device copy of build_rys_table().
 void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
-                const Triple* triples, int ntriples, double* out, i64 ldb, i64 ldc);
+                const Triple* triples, int ntriples, double* out, i64 sa, i64 sb, i64 sc);
 
 }  // namespace ldft::gto

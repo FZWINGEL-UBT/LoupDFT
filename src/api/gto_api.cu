@@ -1,0 +1,104 @@
+// Layer 5 (api): the native Gaussian-basis engine's C interface (PLAN.md section 14; include/loupdft_gto.h).
+#include <memory>
+#include <vector>
+
+#include "api/guard.hpp"
+#include "core/device.hpp"
+#include "loupdft_gto.h"
+#include "operators/gto_df.hpp"
+
+using namespace ldft;
+
+struct ldft_gto {
+  std::unique_ptr<Device> dev;
+  std::unique_ptr<gto::GtoDf> df;
+  double* d_mat = nullptr;  // nao x nao scratch (persistent)
+  double* d_out = nullptr;
+};
+
+namespace {
+
+gto::HostBasis host_basis(int nshell, const int* si, const double* sd, const double* exps, const double* coefs,
+                          const double* c2s, int nsph) {
+  gto::HostBasis h;
+  int np = 0;
+  for (int s = 0; s < nshell; ++s) {
+    gto::Shell x{};
+    x.l = si[3 * s];
+    x.nprim = si[3 * s + 1];
+    x.prim = si[3 * s + 2];
+    for (int k = 0; k < 3; ++k) x.center[k] = sd[4 * s + k];
+    x.fac = sd[4 * s + 3];
+    np = std::max(np, x.prim + x.nprim);
+    h.shells.push_back(x);
+  }
+  h.exps.assign(exps, exps + np);
+  h.coefs.assign(coefs, coefs + np);
+  int nc = 0;
+  for (const auto& x : h.shells) nc += (x.l + 1) * (x.l + 2) / 2;
+  h.c2s.assign(c2s, c2s + static_cast<std::size_t>(nc) * nsph);
+  h.nsph = nsph;
+  return h;
+}
+
+}  // namespace
+
+extern "C" {
+
+int ldft_gto_create(int nshell, const int* shell_int, const double* shell_dbl, const double* exps,
+                    const double* coefs, const double* c2s, int nao, int nauxshell, const int* aux_int,
+                    const double* aux_dbl, const double* aux_exps, const double* aux_coefs, const double* aux_c2s,
+                    int naux, double arena_gib, ldft_gto** out) {
+  return guarded([&] {
+    auto g = std::make_unique<ldft_gto>();
+    g->dev = std::make_unique<Device>(static_cast<std::size_t>(arena_gib * (1ULL << 30)));
+    g->df = std::make_unique<gto::GtoDf>(*g->dev, host_basis(nshell, shell_int, shell_dbl, exps, coefs, c2s, nao),
+                                         host_basis(nauxshell, aux_int, aux_dbl, aux_exps, aux_coefs, aux_c2s, naux));
+    const i64 nn = static_cast<i64>(nao) * nao;
+    g->d_mat = g->dev->arena().alloc<double>(nn);
+    g->d_out = g->dev->arena().alloc<double>(nn);
+    *out = g.release();
+  });
+}
+
+void ldft_gto_free(ldft_gto* g) { delete g; }
+
+int ldft_gto_metric(ldft_gto* g, double* out) {
+  return guarded([&] {
+    const std::vector<double> m = g->df->metric();
+    std::copy(m.begin(), m.end(), out);
+  });
+}
+
+int ldft_gto_build_df(ldft_gto* g, const double* w) {
+  return guarded([&] {
+    const int n = g->df->naux();
+    g->df->build(std::vector<double>(w, w + static_cast<std::size_t>(n) * n));
+  });
+}
+
+int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j) {
+  return guarded([&] {
+    const i64 nn = static_cast<i64>(g->df->nao()) * g->df->nao();
+    g->dev->upload(g->d_mat, d, nn * sizeof(double));
+    g->df->coulomb(g->d_mat, g->d_out);
+    g->dev->download(j, g->d_out, nn * sizeof(double));
+  });
+}
+
+int ldft_gto_exchange(ldft_gto* g, const double* x, const double* y, int ncol, double* k) {
+  return guarded([&] {
+    const int n = g->df->nao();
+    const i64 nn = static_cast<i64>(n) * n;
+    ArenaScope sc(g->dev->arena());
+    double* dx = g->dev->arena().alloc<double>(static_cast<i64>(n) * ncol);
+    double* dy = (x == y) ? dx : g->dev->arena().alloc<double>(static_cast<i64>(n) * ncol);
+    g->dev->upload(dx, x, static_cast<i64>(n) * ncol * sizeof(double));
+    if (dy != dx) g->dev->upload(dy, y, static_cast<i64>(n) * ncol * sizeof(double));
+    g->dev->zero(g->d_out, nn * sizeof(double));
+    g->df->exchange(dx, dy, ncol, g->d_out);
+    g->dev->download(k, g->d_out, nn * sizeof(double));
+  });
+}
+
+}  // extern "C"
