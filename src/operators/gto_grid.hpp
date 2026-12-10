@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "core/device.hpp"
+#include "core/phase_timer.hpp"
 #include "numerics/gto_coulomb.hpp"
 
 namespace ldft::gto {
@@ -52,7 +53,7 @@ class GtoGrid {
   // rho, grad rho, the potential factors pv and ew, nw of chunk c (Phi in phi; xs: nact x ncol scratch,
   // px / py: 4 n x ncol)
   void density(int c, const GtoXc& xc, const double* phi, const double* x, const double* y, int ncol, double* xs,
-               double* px, double* py, double* pv, double* ew, double* nw);
+               double* px, double* py, double* pv, double* ew, double* nw, PhaseTimer* pt = nullptr);
 
  private:
   Device& dev_;

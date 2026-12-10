@@ -281,16 +281,19 @@ void GtoGrid::gather_rows(int c, const double* x, int ncol, double* xsub) {
 }
 
 void GtoGrid::density(int c, const GtoXc& xc, const double* phi, const double* x, const double* y, int ncol,
-                      double* xs, double* px, double* py, double* pv, double* ew, double* nw) {
+                      double* xs, double* px, double* py, double* pv, double* ew, double* nw, PhaseTimer* pt) {
   const int n = chunks_[c].n, na = chunks_[c].na;
   const int ld = 4 * n;
   gather_rows(c, x, ncol, xs);
+  if (pt) pt->mark("dens_gather");
   gemm(dev_, 'N', 'N', ld, ncol, na, 1.0, phi, ld, xs, na, 0.0, px, ld);
   if (y != x) {
     gather_rows(c, y, ncol, xs);
     gemm(dev_, 'N', 'N', ld, ncol, na, 1.0, phi, ld, xs, na, 0.0, py, ld);
   }
+  if (pt) pt->mark("dens_gemm");
   density_and_potential(dev_, xc, n, ncol, px, y != x ? py : px, points_ + 4LL * chunks_[c].p0, pv, ew, nw);
+  if (pt) pt->mark("dens_xc");
 }
 
 void GtoGrid::scatter_add(int c, const double* sub, double* acc) {
@@ -326,7 +329,7 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
     pt.mark("other");
     eval_ao(c, phi);
     pt.mark("eval_ao");
-    density(c, xc, phi, xf, yf, ncol, xs, px, py, pv, ew, nw);
+    density(c, xc, phi, xf, yf, ncol, xs, px, py, pv, ew, nw, &pt);
     pt.mark("density");
     const double* ph = phi;
     const double* vv = pv;
@@ -386,7 +389,7 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int 
     pt.mark("other");
     eval_ao(c, phi);
     pt.mark("eval_ao");
-    density(c, xc, phi, xf, yf, ncol, xs, px, py, pv, ew, nw);
+    density(c, xc, phi, xf, yf, ncol, xs, px, py, pv, ew, nw, &pt);
     pt.mark("density");
     const double* ph = phi;
     const double* vv = pv;
