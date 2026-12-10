@@ -8,8 +8,8 @@
 // is one product (nao naux x ncol) and K one more with the contraction over (P, column).
 // London orbitals (GIAO): the imaginary parts of the field derivatives of J and K,
 //   (g_x mn | P) = -1/2 [(R_m - R_n) x (m r n | P)]_x,  (m r_d n|P) = (m (r - R_n)_d n|P) + R_n,d (m n|P),
-// the first from the same shells raised to l + 1 (x^i -> x^(i+1) with the same primitives), streamed over
-// auxiliary blocks against c_fit = M^-1 (P|D) and BC'_P = sum_Q (M^-1)_PQ (Q|m n) Co_n,o:
+// both from one Rys pass per m >= n shell pair (coulomb_3c_r: the b tables to l_b + 1; r_d is symmetric in
+// m, n), streamed over auxiliary blocks against c_fit = M^-1 (P|D) and BC'_P = sum_Q (M^-1)_PQ (Q|m n) Co_n,o:
 //   vj_x = sum_P (g_x|P) c_fit,P,  vk_x = 2 sum_P (g_x,P Co)(BC'_P)^T - transpose (as molecular_nmr's jk_giao_df
 //   before its final sign).
 #pragma once
@@ -71,9 +71,6 @@ class GtoDf {
   HostBasis orb_h_, aux_h_;
   DevBasis orb_, aux_;
   Shell* unit_ = nullptr;  // the constant-1 shell (metric)
-  Shell* raised_ = nullptr;  // orbital shells with l + 1 (GIAO)
-  int ncart_raised_ = 0;
-  int* mrow_ = nullptr;  // 3 x ncart: raised Cartesian function of (r - R_n)_d chi_n
   double* w_ = nullptr;  // fitting matrix (column-major W^T = W)
   double* rys_ = nullptr;
   double* b_ = nullptr;
