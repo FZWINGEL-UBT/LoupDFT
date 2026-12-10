@@ -63,7 +63,16 @@ class NativeRKS:
 
     def get_veff(self, mo_coeff, mo_occ):
         """(V_eff, E_two-electron + E_xc) of the occupied orbitals."""
-        co = mo_coeff[:, mo_occ > 0] * np.sqrt(mo_occ[mo_occ > 0])
+        return self._veff_factor(mo_coeff[:, mo_occ > 0] * np.sqrt(mo_occ[mo_occ > 0]))
+
+    def get_veff_dm(self, dm):
+        """(V_eff, E_two-electron + E_xc) of a positive semidefinite density matrix (a guess)."""
+        w, u = np.linalg.eigh(dm)
+        keep = w > 1e-12 * w.max()
+        return self._veff_factor(u[:, keep] * np.sqrt(w[keep]))
+
+    def _veff_factor(self, co):
+        """(V_eff, E_two-electron + E_xc) of D = co co^T."""
         dm = co @ co.T
         j = self.fit.get_j(dm)
         veff = j.copy()
@@ -94,9 +103,8 @@ class NativeRKS:
         occ[:nocc] = 2.0
         if dm0 is None:
             dm0 = scf.hf.init_guess_by_minao(mol)
-        # orbitals of the guess density: natural orbitals in the S metric
-        f0 = self.h + self.fit.get_j(dm0)
-        e, c = self._diag(f0)
+        # orbitals of the guess density's full Fock matrix
+        e, c = self._diag(self.h + self.get_veff_dm(dm0)[0])
         enuc = mol.energy_nuc()
         diis_f, diis_e = [], []
         e_old = None
@@ -134,14 +142,9 @@ class NativeRKS:
             except np.linalg.LinAlgError:
                 pass
             e, c = self._diag(f)
-        # final orbitals are eigenvectors of the last Fock matrix
-        veff, e2 = self.get_veff(c, occ)
-        f = self.h + veff
-        e, c = self._diag(f)
-        co = c[:, :nocc]
-        dm = 2.0 * co @ co.T
-        veff, e2 = self.get_veff(c, occ)
-        self.e_tot = np.einsum("ij,ji->", dm, self.h) + e2 + enuc
+        # the energy of the last density; orbitals: eigenvectors of its (unextrapolated) Fock matrix
+        e, c = self._diag(self.h + veff)
+        self.e_tot = e_tot
         self.mo_energy, self.mo_coeff, self.mo_occ = e, c, occ
         self.timings["scf"] = time.perf_counter() - t0
         self.cycles = it

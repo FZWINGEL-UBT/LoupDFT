@@ -351,12 +351,16 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
 }
 
 void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int ncol, double* v) {
+  // (R_m x r)_x is linear in R_m: with the symmetric
+  //   T^a_mn = int r_a [vrho phi_m phi_n + u . (grad phi_m phi_n + phi_m grad phi_n)] + int u_a phi_m phi_n,
+  // u = 2 vsigma grad rho, = C_a + C_a^T, C_a = Phi0^T (r_a w + u_a phi0 / 2), w = vrho phi0 / 2 + u . grad phi
+  // (the integrand of vxc), int v[g_x,m phi_n] = (R_m,y T^z_mn - R_m,z T^y_mn) / 2; then minus its transpose.
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
   const int nb = block_, nao = nao_, nm = nact_max_;
-  const bool gga = xc.kind != kGtoLda;
   double* phi = ar.alloc<double>(4LL * nb * nm);
-  double* lhs = ar.alloc<double>(4LL * nb * nm);
+  double* w = ar.alloc<double>(static_cast<i64>(nb) * nm);
+  double* lhs = ar.alloc<double>(static_cast<i64>(nb) * nm);
   double* xs = ar.alloc<double>(static_cast<i64>(nm) * ncol);
   double* px = ar.alloc<double>(4LL * nb * ncol);
   double* py = yf != xf ? ar.alloc<double>(4LL * nb * ncol) : px;
@@ -365,8 +369,7 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int 
   double* ew = ar.alloc<double>(nb);
   double* nw = ar.alloc<double>(nb);
   const i64 nn = static_cast<i64>(nao) * nao;
-  double* acc = ar.alloc_zero<double>(3 * nn);
-  const double* R = centres_;
+  double* acc = ar.alloc_zero<double>(3 * nn);  // C_a accumulated, a = x, y, z
   for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
     const int n = chunks_[c].n, na = chunks_[c].na;
     if (na == 0) continue;
@@ -376,36 +379,41 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int 
     const double* ph = phi;
     const double* vv = pv;
     const double* pts = points_ + 4LL * chunks_[c].p0;
-    const int* ao = act_ao_ + chunks_[c].a0;
+    double* ww = w;
+    parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
+      const i64 g = i % n, m = i / n;
+      const double* pm = ph + m * ld;
+      ww[i] = 0.5 * vv[g] * pm[g] + vv[n + g] * pm[n + g] + vv[2 * n + g] * pm[2 * n + g] + vv[3 * n + g] * pm[3 * n + g];
+    });
     double* L = lhs;
-    for (int xx = 0; xx < 3; ++xx) {
-      const int y = (xx + 1) % 3, z = (xx + 2) % 3;
+    for (int a = 0; a < 3; ++a) {
       parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
         const i64 g = i % n, m = i / n;
-        const double* pm = ph + m * ld;
-        const double* Rm = R + 3 * ao[m];
-        const double rxr = 0.5 * (Rm[y] * pts[4 * g + z] - Rm[z] * pts[4 * g + y]);
-        double* lm = L + m * ld;
-        double l0 = rxr * pm[g] * vv[g];
-        if (gga) {
-          for (int a = 0; a < 3; ++a) {
-            l0 += rxr * pm[(a + 1) * n + g] * vv[(a + 1) * n + g];
-            lm[(a + 1) * n + g] = rxr * pm[g] * vv[(a + 1) * n + g];
-          }
-          // d_a (R_m x r)_x / 2 = eps_xya R_m,y / 2
-          l0 += 0.5 * (Rm[y] * vv[(z + 1) * n + g] - Rm[z] * vv[(y + 1) * n + g]) * pm[g];
-        }
-        lm[g] = l0;
+        L[i] = pts[4 * g + a] * ww[i] + 0.5 * vv[(a + 1) * n + g] * ph[m * ld + g];
       });
-      gemm(dev_, 'T', 'N', na, na, gga ? static_cast<int>(ld) : n, 1.0, lhs, static_cast<int>(ld), phi,
-           static_cast<int>(ld), 0.0, sub, na);
-      scatter_add(c, sub, acc + static_cast<i64>(xx) * nn);
+      gemm(dev_, 'T', 'N', na, na, n, 1.0, phi, static_cast<int>(ld), lhs, n, 0.0, sub, na);
+      scatter_add(c, sub, acc + static_cast<i64>(a) * nn);
     }
   }
-  const double* a = acc;
+  // T^a = C_a + C_a^T in place of acc (upper and lower together: each pair once)
+  double* t = acc;
   parallel_for(dev_, 3 * nn, [=] __device__(i64 i) {
-    const i64 k = i / nn, j = i % nn, r = j % nao, c = j / nao;
-    v[i] = a[i] - a[k * nn + r * nao + c];
+    const i64 k = i / nn, j = i % nn, r = j % nao, q = j / nao;
+    if (r > q) return;
+    const double s = t[i] + t[k * nn + q + r * static_cast<i64>(nao)];
+    t[i] = s;
+    t[k * nn + q + r * static_cast<i64>(nao)] = s;
+  });
+  const double* R = centres_;
+  parallel_for(dev_, 3 * nn, [=] __device__(i64 i) {  // column-major: element (r, q) of block k at r + q nao
+    const i64 k = i / nn, j = i % nn, r = j % nao, q = j / nao;
+    const int y = static_cast<int>((k + 1) % 3), z = static_cast<int>((k + 2) % 3);
+    const double* Ty = t + y * nn;
+    const double* Tz = t + z * nn;
+    const i64 jt = q + r * static_cast<i64>(nao);  // (q, r)
+    const double vrq = 0.5 * (R[3 * r + y] * Tz[j] - R[3 * r + z] * Ty[j]);
+    const double vqr = 0.5 * (R[3 * q + y] * Tz[jt] - R[3 * q + z] * Ty[jt]);
+    v[i] = vrq - vqr;
   });
 }
 
