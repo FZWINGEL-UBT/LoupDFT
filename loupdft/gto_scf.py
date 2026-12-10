@@ -1,0 +1,152 @@
+"""Closed-shell Kohn-Sham SCF on the native Gaussian engine (PLAN.md section 14, stage 4).
+
+J, K and V_xc on the GPU (loupdft.gto.DensityFit); the one-electron integrals, ECPs, the grid and the
+starting guess from PySCF on the host; DIIS and the generalised eigenproblem in NumPy (nao^2 host work)."""
+
+import time
+
+import numpy as np
+
+# name: (grid kind, exchange scale, correlation scale, exact-exchange fraction)
+FUNCTIONALS = {
+    "hf": (None, 0.0, 0.0, 1.0),
+    "lda": ("lda", 1.0, 1.0, 0.0),
+    "lda,pw_mod": ("lda", 1.0, 1.0, 0.0),
+    "pbe": ("pbe", 1.0, 1.0, 0.0),
+    "pbe,pbe": ("pbe", 1.0, 1.0, 0.0),
+    "pbe0": ("pbe", 0.75, 1.0, 0.25),
+}
+
+
+class NativeRKS:
+    """mol: a PySCF Mole (basis, ECPs); auxbasis: the fitting set (name or dict); grid_level: PySCF's Becke
+    grid level. After kernel(): e_tot, mo_coeff, mo_energy, mo_occ, converged (NumPy arrays)."""
+
+    def __init__(self, mol, xc="pbe0", auxbasis="def2-universal-jkfit", grid_level=3, conv_tol=1e-10,
+                 max_cycle=100, verbose=False):
+        key = xc.lower().replace(" ", "")
+        if key not in FUNCTIONALS:
+            raise NotImplementedError(f"functional {xc} (native: {', '.join(FUNCTIONALS)})")
+        if mol.spin != 0:
+            raise NotImplementedError("closed-shell molecules only")
+        self.mol, self.xc = mol, key
+        self.kind, self.x_scale, self.c_scale, self.hyb = FUNCTIONALS[key]
+        self.auxbasis, self.grid_level = auxbasis, grid_level
+        self.conv_tol, self.max_cycle, self.verbose = conv_tol, max_cycle, verbose
+        self.converged = False
+        self.timings = {}
+
+    def build(self):
+        from pyscf import df, dft
+
+        from .gto import DensityFit
+        t0 = time.perf_counter()
+        mol = self.mol
+        aux = self.auxbasis
+        if aux == "etb":
+            aux = df.aug_etb(mol)
+        self.auxmol = df.addons.make_auxmol(mol, aux)
+        self.grids = dft.gen_grid.Grids(mol)
+        self.grids.level = self.grid_level
+        self.grids.build()
+        t1 = time.perf_counter()
+        self.fit = DensityFit(mol, self.auxmol)
+        if self.kind is not None:
+            self.fit.set_grid(self.grids.coords, self.grids.weights)
+        t2 = time.perf_counter()
+        self.s = mol.intor_symmetric("int1e_ovlp")
+        self.h = mol.intor_symmetric("int1e_kin") + mol.intor_symmetric("int1e_nuc")
+        if mol.has_ecp():
+            self.h = self.h + mol.intor_symmetric("ECPscalar")
+        self.timings.update(grid=t1 - t0, df_build=t2 - t1, int1e=time.perf_counter() - t2)
+        return self
+
+    def get_veff(self, mo_coeff, mo_occ):
+        """(V_eff, E_two-electron + E_xc) of the occupied orbitals."""
+        co = mo_coeff[:, mo_occ > 0] * np.sqrt(mo_occ[mo_occ > 0])
+        dm = co @ co.T
+        j = self.fit.get_j(dm)
+        veff = j.copy()
+        e = 0.5 * np.einsum("ij,ji->", dm, j)
+        if self.hyb != 0:
+            k = self.fit.get_k_factors(co)
+            veff -= 0.5 * self.hyb * k
+            e -= 0.25 * self.hyb * np.einsum("ij,ji->", dm, k)
+        if self.kind is not None:
+            exc, nel, vxc = self.fit.vxc(dm, self.kind, self.x_scale, self.c_scale)
+            veff += vxc
+            e += exc
+            self.nelec_grid = nel
+        return veff, e
+
+    def _diag(self, f):
+        from scipy.linalg import eigh
+        return eigh(f, self.s)
+
+    def kernel(self, dm0=None):
+        from pyscf import scf
+        if not hasattr(self, "fit"):
+            self.build()
+        t0 = time.perf_counter()
+        mol = self.mol
+        nocc = mol.nelectron // 2
+        occ = np.zeros(mol.nao)
+        occ[:nocc] = 2.0
+        if dm0 is None:
+            dm0 = scf.hf.init_guess_by_minao(mol)
+        # orbitals of the guess density: natural orbitals in the S metric
+        f0 = self.h + self.fit.get_j(dm0)
+        e, c = self._diag(f0)
+        enuc = mol.energy_nuc()
+        diis_f, diis_e = [], []
+        e_old = None
+        self.converged = False
+        for it in range(1, self.max_cycle + 1):
+            veff, e2 = self.get_veff(c, occ)
+            f = self.h + veff
+            co = c[:, :nocc]
+            dm = 2.0 * co @ co.T
+            e_tot = np.einsum("ij,ji->", dm, self.h) + e2 + enuc
+            err = f @ dm @ self.s - self.s @ dm @ f
+            errn = np.abs(err).max()
+            if self.verbose:
+                print(f"SCF {it:3d} E {e_tot:.12f} |[F,D]| {errn:.2e}", flush=True)
+            if e_old is not None and abs(e_tot - e_old) < self.conv_tol and errn < 1e3 * np.sqrt(self.conv_tol):
+                self.converged = True
+                break
+            e_old = e_tot
+            diis_f.append(f)
+            diis_e.append(err)
+            if len(diis_f) > 8:
+                diis_f.pop(0)
+                diis_e.pop(0)
+            nd = len(diis_f)
+            b = -np.ones((nd + 1, nd + 1))
+            b[nd, nd] = 0.0
+            for i in range(nd):
+                for j in range(nd):
+                    b[i, j] = np.einsum("ij,ij->", diis_e[i], diis_e[j])
+            rhs = np.zeros(nd + 1)
+            rhs[nd] = -1.0
+            try:
+                x = np.linalg.solve(b, rhs)[:nd]
+                f = sum(xi * fi for xi, fi in zip(x, diis_f))
+            except np.linalg.LinAlgError:
+                pass
+            e, c = self._diag(f)
+        # final orbitals are eigenvectors of the last Fock matrix
+        veff, e2 = self.get_veff(c, occ)
+        f = self.h + veff
+        e, c = self._diag(f)
+        co = c[:, :nocc]
+        dm = 2.0 * co @ co.T
+        veff, e2 = self.get_veff(c, occ)
+        self.e_tot = np.einsum("ij,ji->", dm, self.h) + e2 + enuc
+        self.mo_energy, self.mo_coeff, self.mo_occ = e, c, occ
+        self.timings["scf"] = time.perf_counter() - t0
+        self.cycles = it
+        return self.e_tot
+
+    def make_rdm1(self):
+        co = self.mo_coeff[:, self.mo_occ > 0]
+        return 2.0 * co @ co.T

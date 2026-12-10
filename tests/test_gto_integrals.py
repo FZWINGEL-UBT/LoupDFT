@@ -108,3 +108,26 @@ def test_grid_xc_matches_pyscf(kind, xc, xs):
     g = fit.vxc_giao(dm, kind, x_scale=xs)
     g_ref = vxc_giao(mf, dm)
     np.testing.assert_allclose(g, g_ref, atol=1e-10 * max(1.0, np.abs(g_ref).max()))
+
+
+@pytest.mark.parametrize("atom,basis,aux,xc", [
+    ("O 0 0 0.12; H 0 0.76 -0.47; H 0.1 -0.76 -0.47", "cc-pvtz", "cc-pvtz-jkfit", "pbe0"),
+    ("O 0 0 0.12; H 0 0.76 -0.47; H 0.1 -0.76 -0.47", "cc-pvdz", "cc-pvdz-jkfit", "pbe"),
+    ("H 0 0 0; I 0 0 1.61", "def2-svp", "def2-universal-jkfit", "pbe0"),
+])
+def test_native_rks_matches_pyscf(atom, basis, aux, xc):
+    from pyscf import dft, gto
+
+    from loupdft.gto_scf import NativeRKS
+
+    ecp = {"I": basis} if "I" in atom else None
+    mol = gto.M(atom=atom, basis=basis, ecp=ecp, unit="Angstrom", verbose=0)
+    ref = dft.RKS(mol, xc=xc).density_fit(auxbasis=aux)
+    ref.grids.level = 2
+    ref.conv_tol = 1e-11
+    ref.kernel()
+    nat = NativeRKS(mol, xc=xc, auxbasis=aux, grid_level=2, conv_tol=1e-11)
+    nat.kernel()
+    assert nat.converged
+    assert abs(nat.e_tot - ref.e_tot) < 1e-8, (nat.e_tot, ref.e_tot)
+    np.testing.assert_allclose(nat.mo_energy, ref.mo_energy, atol=1e-6)
