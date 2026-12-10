@@ -4,7 +4,8 @@
 // M_PQ = (P|Q), all in real spherical functions (cart2sph matrices from the caller). Then
 //   J[D]_mn = sum_P B_P,mn sum_kl B_P,kl D_kl,
 //   K[X, Y]_mn = sum_P (B_P X)_mi (B_P Y)_ni   (K of the density D = X Y^T; any X, Y with the same columns).
-// B is stored whole on the device: naux matrices nao x nao, column-major (naux nao^2 doubles).
+// B is stored whole on the device, B_P,mn at m + P nao + n nao naux (naux nao^2 doubles): then B_P X for all P
+// is one product (nao naux x ncol) and K one more with the contraction over (P, column).
 // London orbitals (GIAO): the imaginary parts of the field derivatives of J and K,
 //   (g_x mn | P) = -1/2 [(R_m - R_n) x (m r n | P)]_x,  (m r_d n|P) = (m (r - R_n)_d n|P) + R_n,d (m n|P),
 // the first from the same shells raised to l + 1 (x^i -> x^(i+1) with the same primitives), streamed over
@@ -45,6 +46,8 @@ class GtoDf {
   // vj, vk: device 3 x nao x nao (column-major blocks), overwritten.
   void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj, double* vk);
   const double* b() const { return b_; }
+  // c_P = sum_mn B_P,mn d_mn (device naux)
+  void fit_coeffs(const double* d, double* c);
 
  private:
   struct DevBasis {

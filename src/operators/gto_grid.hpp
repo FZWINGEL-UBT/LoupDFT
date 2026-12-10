@@ -17,6 +17,8 @@
 
 namespace ldft::gto {
 
+constexpr int kMaxGridCart = 28;  // Cartesian functions of an orbital shell (l <= 6)
+
 enum GtoXcKind : int { kGtoLda = 0, kGtoPbe = 1 };
 
 struct GtoXc {
@@ -38,13 +40,16 @@ class GtoGrid {
   // v: device 3 x nao x nao (antisymmetric), overwritten.
   void vxc_giao(const GtoXc& xc, const double* d, double* v);
 
-  // Phi of points [p0, p0 + n) into phi (4 n x nao): public for the device lambdas.
-  void eval_ao(int p0, int n, double* phi_cart, double* phi);
+  // Phi of points [p0, p0 + n) into phi (4 n x nao), each shell's spherical transform applied in the kernel:
+  // public for the device lambdas.
+  void eval_ao(int p0, int n, double* phi);
 
  private:
   Device& dev_;
   int nshell_ = 0, ncart_ = 0, nao_ = 0, npoints_ = 0, block_ = 0;
+  bool cartesian_ = false;
   Shell* shells_ = nullptr;
+  int* sph_ = nullptr;  // each shell's first spherical function
   double *exps_ = nullptr, *coefs_ = nullptr, *c2s_ = nullptr, *centres_ = nullptr, *points_ = nullptr;
 };
 

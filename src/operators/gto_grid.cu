@@ -68,7 +68,10 @@ GtoGrid::GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vecto
                  const std::vector<double>& coefs, const std::vector<double>& c2s, int nao,
                  const std::vector<double>& centres, const std::vector<double>& points, int block)
     : dev_(dev), nshell_(static_cast<int>(shells.size())), nao_(nao), npoints_(static_cast<int>(points.size() / 4)) {
-  for (const Shell& s : shells) ncart_ = std::max(ncart_, s.cart + (s.l + 1) * (s.l + 2) / 2);
+  for (const Shell& s : shells) {
+    LDFT_REQUIRE((s.l + 1) * (s.l + 2) / 2 <= kMaxGridCart, "GtoGrid: orbital l " << s.l << " above 6");
+    ncart_ = std::max(ncart_, s.cart + (s.l + 1) * (s.l + 2) / 2);
+  }
   LDFT_REQUIRE(static_cast<i64>(c2s.size()) == static_cast<i64>(ncart_) * nao, "GtoGrid: cart2sph size");
   auto& ar = dev_.arena();
   auto send = [&](const std::vector<double>& h) {
@@ -84,19 +87,35 @@ GtoGrid::GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vecto
   for (int i = 0; i < ncart_; ++i)
     for (int j = 0; j < nao; ++j) cm[static_cast<i64>(j) * ncart_ + i] = c2s[static_cast<i64>(i) * nao + j];
   c2s_ = send(cm);
+  {  // spherical offsets: the c2s columns that a shell's Cartesian rows map to
+    // shells in AO order: running sums of 2l + 1 (Cartesian bases: of the Cartesian counts)
+    cartesian_ = (ncart_ == nao);
+    std::vector<int> so(nshell_);
+    int off = 0;
+    for (int s = 0; s < nshell_; ++s) {
+      so[s] = off;
+      off += cartesian_ ? (shells[s].l + 1) * (shells[s].l + 2) / 2 : 2 * shells[s].l + 1;
+    }
+    LDFT_REQUIRE(off == nao, "GtoGrid: " << off << " functions in the shells, " << nao << " in c2s");
+    sph_ = ar.alloc<int>(nshell_);
+    dev_.upload(sph_, so.data(), nshell_ * sizeof(int));
+  }
   centres_ = send(centres);
   points_ = send(points);
   if (block <= 0) {
     const double room = static_cast<double>(ar.capacity() - ar.used());
-    const double per = 8.0 * (4.0 * ncart_ + 13.0 * nao_ + 16.0);
+    const double per = 8.0 * (13.0 * nao_ + 16.0);
     block = static_cast<int>(std::min(16384.0, std::max(128.0, 0.4 * room / per)));
   }
   block_ = std::min(block, std::max(npoints_, 1));
 }
 
-void GtoGrid::eval_ao(int p0, int n, double* phi_cart, double* phi) {
+void GtoGrid::eval_ao(int p0, int n, double* phi) {
   const Shell* sh = shells_;
-  const double *ex = exps_, *cf = coefs_, *pts = points_ + 4LL * p0;
+  const int* sph = sph_;
+  const double *ex = exps_, *cf = coefs_, *pts = points_ + 4LL * p0, *c2s = c2s_;
+  const int nc_all = ncart_;
+  const bool cart = cartesian_;
   const i64 ld = 4LL * n;
   parallel_for(dev_, static_cast<i64>(n) * nshell_, [=] __device__(i64 i) {
     const int g = static_cast<int>(i % n), s = static_cast<int>(i / n);
@@ -114,6 +133,7 @@ void GtoGrid::eval_ao(int p0, int n, double* phi_cart, double* phi) {
     R *= S.fac;
     D *= S.fac;
     const int l = S.l;
+    double cv[4][kMaxGridCart];
     int m = 0;
     for (int ii = l; ii >= 0; --ii)
       for (int jj = l - ii; jj >= 0; --jj, ++m) {
@@ -133,22 +153,35 @@ void GtoGrid::eval_ao(int p0, int n, double* phi_cart, double* phi) {
           pz *= dz;
         }
         const double mono = px * py * pz;
-        double* o = phi_cart + static_cast<i64>(S.cart + m) * ld + g;
-        o[0] = mono * R;
-        o[n] = (qx * py * pz) * R + mono * D * dx;
-        o[2 * n] = (px * qy * pz) * R + mono * D * dy;
-        o[3 * n] = (px * py * qz) * R + mono * D * dz;
+        cv[0][m] = mono * R;
+        cv[1][m] = (qx * py * pz) * R + mono * D * dx;
+        cv[2][m] = (px * qy * pz) * R + mono * D * dy;
+        cv[3][m] = (px * py * qz) * R + mono * D * dz;
       }
+    const int nc = (l + 1) * (l + 2) / 2, nsp = cart ? nc : 2 * l + 1;
+    for (int j = 0; j < nsp; ++j) {
+      const double* col = c2s + static_cast<i64>(sph[s] + j) * nc_all + S.cart;  // this shell's block of c2s
+      double v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0;
+      for (int i = 0; i < nc; ++i) {
+        const double t = col[i];
+        v0 += t * cv[0][i];
+        v1 += t * cv[1][i];
+        v2 += t * cv[2][i];
+        v3 += t * cv[3][i];
+      }
+      double* o = phi + static_cast<i64>(sph[s] + j) * ld + g;
+      o[0] = v0;
+      o[n] = v1;
+      o[2 * n] = v2;
+      o[3 * n] = v3;
+    }
   });
-  gemm(dev_, 'N', 'N', static_cast<int>(ld), nao_, ncart_, 1.0, phi_cart, static_cast<int>(ld), c2s_, ncart_, 0.0, phi,
-       static_cast<int>(ld));
 }
 
 std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* d, double* v) {
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
   const int nb = block_, nao = nao_;
-  double* phic = ar.alloc<double>(4LL * nb * ncart_);
   double* phi = ar.alloc<double>(4LL * nb * nao);
   double* x = ar.alloc<double>(static_cast<i64>(nb) * nao);
   double* w = ar.alloc<double>(static_cast<i64>(nb) * nao);
@@ -160,7 +193,7 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* d, double*
   for (int p0 = 0; p0 < npoints_; p0 += nb) {
     const int n = std::min(nb, npoints_ - p0);
     const i64 ld = 4LL * n;
-    eval_ao(p0, n, phic, phi);
+    eval_ao(p0, n, phi);
     gemm(dev_, 'N', 'N', n, nao, nao, 1.0, phi, static_cast<int>(ld), d, nao, 0.0, x, n);
     density_and_potential(dev_, xc, n, nao, phi, x, points_ + 4LL * p0, pv, ew, nw);
     const double* ph = phi;
@@ -194,7 +227,6 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* d, double* v) {
   ArenaScope sc(ar);
   const int nb = block_, nao = nao_;
   const bool gga = xc.kind != kGtoLda;
-  double* phic = ar.alloc<double>(4LL * nb * ncart_);
   double* phi = ar.alloc<double>(4LL * nb * nao);
   double* x = ar.alloc<double>(static_cast<i64>(nb) * nao);
   double* lhs = ar.alloc<double>(4LL * nb * nao);
@@ -206,7 +238,7 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* d, double* v) {
   for (int p0 = 0; p0 < npoints_; p0 += nb) {
     const int n = std::min(nb, npoints_ - p0);
     const i64 ld = 4LL * n;
-    eval_ao(p0, n, phic, phi);
+    eval_ao(p0, n, phi);
     gemm(dev_, 'N', 'N', n, nao, nao, 1.0, phi, static_cast<int>(ld), d, nao, 0.0, x, n);
     density_and_potential(dev_, xc, n, nao, phi, x, points_ + 4LL * p0, pv, ew, nw);
     const double* ph = phi;
