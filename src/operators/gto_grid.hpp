@@ -1,9 +1,12 @@
 // Layer 3 (operators): exchange-correlation over a Gaussian basis on a molecular grid (PLAN.md section 14).
 //
-// Points (x, y, z, weight) from the caller (PySCF's Becke grids for now). Per block of ng points the
-// spherical AO values and gradients Phi (4 ng x nao, column-major: rows c ng + g for component c = value,
-// d/dx, d/dy, d/dz) come from the Cartesian shells and one product with cart2sph. Then for a closed-shell
-// density D: rho = sum Phi0 (Phi0 D), grad rho = 2 sum Phi_a (Phi0 D), the functional per point, and
+// Points (x, y, z, weight) from the caller (PySCF's Becke grids for now), split by recursive bisection into
+// compact chunks; per chunk only the shells whose extent (|value| or |gradient| of a Cartesian component above
+// 1e-15) reaches its bounding box are kept. Per chunk of ng points the active spherical AO values and
+// gradients Phi (4 ng x nact, column-major: rows c ng + g for component c = value, d/dx, d/dy, d/dz) come from
+// the Cartesian shells, each shell's block of cart2sph applied in the kernel. Then for a closed-shell density
+// D (gathered to the active functions): rho = sum Phi0 (Phi0 D), grad rho = 2 sum Phi_a (Phi0 D), the
+// functional per point, and
 //   V_mn = sum_g w [vrho phi_m phi_n + 2 vsigma grad rho . (grad phi_m phi_n + phi_m grad phi_n)].
 // The GIAO term (London orbitals: the imaginary part of the field derivative of V,
 //   g_x,m = (R_m x r)_x / 2 phi_m, V^(x)_mn = int v[g_x,m phi_n] - (m <-> n)) has the same layout.
@@ -29,7 +32,7 @@ struct GtoXc {
 class GtoGrid {
  public:
   // shells: Cartesian shells (cart offsets set), c2s ncart x nao row-major; centres: nao x 3 (the AOs' atoms);
-  // points: npoints x 4 (x, y, z, w).
+  // points: npoints x 4 (x, y, z, w); block: the chunk size (0: 1024).
   GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vector<double>& exps,
           const std::vector<double>& coefs, const std::vector<double>& c2s, int nao, const std::vector<double>& centres,
           const std::vector<double>& points, int block = 0);
@@ -40,9 +43,11 @@ class GtoGrid {
   // v: device 3 x nao x nao (antisymmetric), overwritten.
   void vxc_giao(const GtoXc& xc, const double* d, double* v);
 
-  // Phi of points [p0, p0 + n) into phi (4 n x nao), each shell's spherical transform applied in the kernel:
-  // public for the device lambdas.
-  void eval_ao(int p0, int n, double* phi);
+  // Phi of chunk c into phi (4 n x nact): public for the device lambdas.
+  void eval_ao(int c, double* phi);
+  // D[act, act] of chunk c into dsub (nact x nact); acc[act, act] += sub (the k-th nao x nao block of acc).
+  void gather(int c, const double* d, double* dsub);
+  void scatter_add(int c, const double* sub, double* acc);
 
  private:
   Device& dev_;
@@ -50,6 +55,14 @@ class GtoGrid {
   bool cartesian_ = false;
   Shell* shells_ = nullptr;
   int* sph_ = nullptr;  // each shell's first spherical function
+  struct Chunk {
+    int p0, n;          // points
+    int s0, ns;         // active shells: act_shell_[s0 .. s0 + ns), their first compact column act_col_[...]
+    int a0, na;         // active functions: act_ao_[a0 .. a0 + na)
+  };
+  std::vector<Chunk> chunks_;
+  int nact_max_ = 0;
+  int *act_shell_ = nullptr, *act_col_ = nullptr, *act_ao_ = nullptr;
   double *exps_ = nullptr, *coefs_ = nullptr, *c2s_ = nullptr, *centres_ = nullptr, *points_ = nullptr;
 };
 
