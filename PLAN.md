@@ -3142,6 +3142,15 @@ Status 10 Dec 2026 (stages 1-5 in code; `src/derived/nmr.cu`, `System.nmr()`, `t
     k+q projections (k-side projectors with the SCF's D); the -q start keeps S U of the +q pass beside U
     (overlap matrix (S U)^H x_+). Shieldings unchanged to 1e-5 ppm (1e-4 without time reversal vs with);
     local US quartz 40 Ry: CG 4.0 -> 3.3 s, without time reversal eig 4.18 -> 3.71 s (A/B with the start off).
+  - NMR on the wavefunctions' own grid where the SCF has one (b73f286, option nmr_dual): shieldings within
+    3e-4 ppm of the density-grid run.
+  - Same-host comparison, 10 Dec night, murphy (RTX 4000 Ada; 18 cores; every job alone; b73f286), quartz 3x3x3
+    shifted. QE-GIPAW with MKL, 18 ranks, best of 1 / 2 pools and cg / david (2 pools, david):
+    US 40/400 Ry pw.x 1.15 + gipaw.x 10.20 s (bundle); PAW 40/240 Ry PBE 1.98 + 10.93 s (QE 7.6 build).
+    LoupDFT symmetric wedge: US SCF 1.46 + NMR 4.60 s, 6.7-7.1 s for the process; PAW 1.72 + 5.37 s, 7.7 s.
+    NMR step 2.2x (US) and 2.0x (PAW) faster than QE-GIPAW's best, end to end 1.6x / 1.7x. Full mesh (time
+    reversal): NMR 7.9 / 9.2 s. Before the dual grid the US wedge's NMR step took 7.5 s (current 3.4 s).
+    Scripts: murphy /mnt/homes/zwingel/nmr_bench_uspaw (bench.sh, run_qe.sh, gpu_bench.py).
 
 Stage 8 status, 10 Dec 2026 (`loupdft/molecular_nmr.py`, `tests/test_molecular_nmr.py`; 93a4fca, 9126200):
 - Built on PySCF / GPU4PySCF mean fields (as `loupdft/molecular.py`), not on `codex/native-molecular`: that
