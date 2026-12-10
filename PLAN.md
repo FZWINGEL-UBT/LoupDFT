@@ -3359,3 +3359,28 @@ go-ahead).
   NumPy response) works anywhere; the GPU path needs CuPy-ROCm plus that GPU4PySCF build, untested here.
   Replacing GPU4PySCF by the native molecular engine (owner, 10 Dec: taken over from the Codex branch
   `codex/native-molecular`) removes that dependency.
+
+## 14. Native Gaussian engine for molecular NMR (started 10 Dec 2026)
+
+Owner, 10 Dec: replace GPU4PySCF in `loupdft/molecular_nmr.py` by our own code; the Codex branch
+`codex/native-molecular` is handed over (its uncommitted work checkpointed there as 1eed8ae). A survey of
+that engine (10 Dec) found it built around one case: def2-TZVPPD for CHNO compiled in as tables, the
+spherical transform to l = 3, wB97M only, exchange from occupied orbitals only (no antisymmetric trial
+densities), one thread per Cartesian quartet. So a new general module, with that branch's pieces reused
+where they carry over (Boys / Hermite device routines, Treutler-Becke partition and tile screening, CDIIS,
+out-of-core factor I/O) and main's `operators/xc_functional.hpp` (LDA, PBE as host/device templates).
+
+What molecular_nmr needs and the stages, each gated against PySCF on the CPU:
+1. Basis at runtime: shells (l, exponents, contraction, centre) from a PySCF `Mole` (PySCF stays the basis
+   and ECP parser on the host); spherical transform for any l. Gate: AO overlap, kinetic, nuclear to 1e-12.
+2. Shell-batched two- and three-centre Coulomb integrals (Rys quadrature) to l = 5 on the orbital side
+   (the raised basis of the GIAO terms) and the auxiliary sets' l; DF-J and DF-K for any density (also
+   antisymmetric, hermi=2). Gate: int3c2e / int2c2e to 1e-12, J/K matrices to 1e-10.
+3. Grid (PySCF level 0-9: Treutler radial, NWChem pruning, Becke partition with Treutler radii, all
+   elements) and AO values plus gradients on it; XC for LDA, PBE, PBE0, B3LYP (B88, LYP, VWN5 generated
+   like the other functionals). Gate: E_xc and V_xc to 1e-10 against PySCF's numint on its own grid.
+4. RKS SCF: SAD or core guess, CDIIS, density fitting, ECPs (integrals from PySCF on the host at first),
+   returning a mean-field object with what `giao_shielding` reads (mo_coeff, mo_occ, mo_energy, mol, xc,
+   get_k, grids, numint). Gate: energy to 1e-8 Eh against PySCF DF-RKS.
+5. `molecular_nmr` on the native mean field and integrals (no GPU4PySCF import); shieldings to 1e-3 ppm of
+   the GPU4PySCF path; timing on a workstation against GPU4PySCF; HIP compile.
