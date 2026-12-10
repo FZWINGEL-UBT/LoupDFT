@@ -92,6 +92,11 @@ class NonlocalProjectors {
   // the phase. Every projector-plane-wave pair evaluates its radial table, harmonics and phase once for
   // the six (fourth external review, 28 Nov 2026: a third of the stress of 64 atoms).
   void contract_strain(const AtomList& atoms, const c64* y, int nspin, double* out6) const;
+  // The gradient of the projectors' shapes with the wave vector p = k + G, times the same phases exp(-i p.r_a):
+  // out[a][ik][proj][g] = 4 pi / sqrt(Omega) (-i)^l d/dp_a [beta_l(p) Y_lm(p)] exp(-i p.r_a)
+  // (a = x, y, z), complex full sphere only. The velocity operator of NMR takes d/dp + d/dp' of B(p) D B(p')^H,
+  // where the phases' derivatives cancel.
+  void gradient_table(const AtomList& atoms, c64* out) const;
 
   // DFT+U with an overlap operator (ultrasoft and PAW data sets): the projectors become
   //   S phi = phi + B q B^H phi

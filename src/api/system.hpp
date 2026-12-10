@@ -18,6 +18,7 @@
 #include "crystal/symmetry.hpp"
 #include "derived/forces.hpp"
 #include "derived/stress.hpp"
+#include "derived/nmr.hpp"
 #include "numerics/fft3d.hpp"
 #include "operators/density.hpp"
 #include "operators/effective_potential.hpp"
@@ -51,6 +52,9 @@ struct SystemParams {
   // norm-conserving data sets, the lobpcg solver in double precision.
   int k_window = 0;
   double arena_mb = 0.0;              // 0: sized from the system (see System::estimate_arena_bytes)
+  int nmr = 0;                        // 1: the sized arena also holds System::nmr's working set (all
+                                      // k-points in one pass and the start vectors of the shifted passes,
+                                      // up to three quarters of the free device memory)
   int gemm_emulation = 3;             // cuBLAS FP64 fixed-point emulation: 0 off, 1 performant, 2 eager,
                                       // 3 per product from the device's measured crossover on
   int gemm_mantissa_bits = 0;         // 0: dynamic (mode 3: 46 bits)
@@ -277,6 +281,9 @@ class System {
   std::unique_ptr<Stress> stress;
   ForceTerms last_forces;
   StressTerms last_stress;
+  // NMR shielding tensors of the last SCF state (system_nmr.cu); results in last_nmr.
+  void nmr(const NmrOptions& opt);
+  NmrResult last_nmr;
   int nbands = 0;
 
   // Operator-level test entry: runs the named operator on host buffers (sizes are checked).

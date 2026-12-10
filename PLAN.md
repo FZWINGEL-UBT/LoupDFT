@@ -3023,7 +3023,82 @@ The ten silent failure modes:
 | 9 | premature convergence under heavy damping | built (tests/test_silent_failures.py): convergence needs the residual int abs(rho_out - rho_in) / N, not only the energy change. Under plain mixing at alpha = 0.05 on displaced Al, the energy criterion alone stopped after 19 steps with the forces 2.7e-5 Ha/Bohr off; with the residual, 43 steps and 2.4e-7 |
 | 10 | stream races, uninitialised buffers, run-to-run bits | built: `tools/sanitize.sh` runs memcheck, initcheck, racecheck and synccheck over 8 cases, with the arena in checked mode. None of the four reports anything in the engine's kernels; racecheck finds 0 hazards (section 9). Ewald's sums are now deterministic, and five runs are bitwise identical |
 
+## 12. NMR shielding (started 10 Dec 2026)
+
+Owner, 10 Dec 2026: NMR shielding on the GPU, for crystals and molecules (ideally with solvent); proteins are
+the main target, but first GIPAW for insulating crystals in the plane-wave engine. Allowed: GIPAW-enabled
+pseudopotentials, QE-GIPAW as the oracle.
+
+**Oracle.** QE-GIPAW 7.5 (tag `7.5`, github.com/dceresoli/qe-gipaw) in WSL `~/qe-gipaw-7.5`, built against
+`~/wei-qe-7.5/source` (`make -j1`: the parallel build races). Its test suite carries NMR cases with reference
+outputs (NC quartz; US and PAW cases) and norm-conserving GIPAW data sets for H, B, C, N, O, Li, Cl, Si
+(`tests/NMR/pseudo`, the Troullier-Martins `*-tm-gipaw.UPF`); the JTH PAW sets in `~/loupdft_tables` carry
+`PP_GIPAW_CORE_ORBITALS`. QE-GIPAW is GPL: it is run, not read for code; LoupDFT's implementation follows the
+papers (Pickard and Mauri, PRB 63, 245101 (2001), norm-conserving; Yates, Pickard and Mauri, PRB 76, 024401
+(2007), the sum-rule/"crystal" current and ultrasoft; d'Avezac, Marzari and Mauri, PRB 76, 165122 (2007)).
+
+**Stages**, each gated against QE-GIPAW's printed contributions (f-sum rule, chi_bare, sigma bare / para /
+dia / core / macroscopic shape, per atom):
+1. GIPAW data: `PP_GIPAW_ORBITALS` (all-electron and pseudo reconstruction orbitals), core orbitals; the
+   GIPAW projectors built from them.
+2. A NumPy reference (`loupdft/pyref/nmr.py`): dense H at k and k +- q, direct Sternheimer solves, current,
+   Biot-Savart, the on-site terms. Small cells only; it is the second oracle and fixes conventions.
+3. The velocity operator on the GPU: -i grad + k plus the nonlocal commutator (d/dk of the projectors, as
+   the stress code's dbeta/dG).
+4. A batched Sternheimer solver on the GPU: (H_{k+q} - eps_i) u1 = -Q_{k+q} v u_i, preconditioned CG over
+   all bands, k-points and the six q-shifts at once, mixed precision as the LOBPCG tail.
+5. Induced current on the grid, symmetrised; induced field by Biot-Savart in G space; the G = 0 term from
+   chi with the macroscopic shape; sigma at the nuclei.
+6. The GIPAW para- and diamagnetic on-site terms and the core contribution.
+7. Ultrasoft and PAW (the overlap's terms, Yates 2007), then molecules (isolated cells, Gamma), then a
+   solvent model, then protein-sized systems.
+8. (Owner's colleague, 10 Dec 2026, after stages 1-7.) Molecular GIAO shielding with PBE0 / pcSseg-2 on the
+   GPU, on the Gaussian-basis side (`loupdft/molecular.py`, `native_molecular.py`): London-orbital integral
+   derivatives, coupled-perturbed KS with exact exchange, the pcSseg-2 basis; oracle ORCA (the colleague's
+   CPU runs) or PySCF's GIAO NMR. Base: branch `codex/native-molecular` (worktree `D:\Margraf\LoupDFT-native-molecular`, native CUDA hybrids with screened direct exchange, RI-JK, analytic forces; not merged into main on 10 Dec).
+   Oracle files (owner, 10 Dec): ORCA `! PBE0 pcSseg-2 TightSCF NMR` of "alanine_32" (13 atoms, 314 basis
+   functions, 32 MPI ranks, 16 min 12 s total) in `.scratch/orca_alanine32/` (inp, out, property.txt, gbw).
+   Its geometry is compressed tenfold (coordinates apparently in nm read as Angstrom: nuclear repulsion
+   1626 Eh, total energy +69.58 Eh, shieldings -977 to +72 ppm): a valid numerical oracle of the method,
+   but not chemistry; a run with the coordinates times ten is the meaningful comparison.
+
+Status 10 Dec 2026 (stages 1-5 in code; `src/derived/nmr.cu`, `System.nmr()`, `tests/test_nmr.py`):
+- GIPAW data read in `species.cpp` and `pyref/upf.py`; core term Si 837.91, O 270.67 ppm as QE-GIPAW.
+- GPU module: k + q occupied states by LOBPCG from those of k, first-order states by a batched preconditioned
+  CG Sternheimer solve (34 steps to 1e-9), current by FFTs, Biot-Savart on the host; double precision.
+  The k + q states use the plane waves of k (`PwBasis::Shifted`): a sphere about k + q trades plane waves at
+  its edge, steps that the second difference of chi divides by q^2 (quartz chi_pGv -87/-80/-81 instead of
+  -68.5 at q = 0.01, O bare off by 3.4 ppm).
+- Alpha-quartz, 27 k (full shifted 3x3x3, no symmetry), 50 Ry, q = 0.01, against QE-GIPAW 7.5 (10 irreducible k):
+  f-sum -47.7256/-47.7197/-47.7279 (equal to 4 digits); chi vGv -64.741 (QE -64.743), pGv -68.52/-68.62/-68.36
+  (QE -68.46/-68.55/-68.29); shape 8.438 (8.43); bare Si1 tensor equal to QE's printout to 4 decimals, O bare
+  23.752/23.739/23.718 (23.75/23.74/23.72); para Si -383.66 (-383.68), O -87.10/-87.12 (-87.04/-87.06);
+  dia Si 4.77 (5.42), O 8.63 (7.73); totals Si 439.57 (440.18), O 224.39 (223.54).
+- The dia term (resolved): the one-centre radial integrals run up to r_c only, not over the whole mesh. The AE
+  and PS partial waves of the unbound (second) projector channels differ slightly beyond r_c, and the
+  near-dependent pairs of a channel amplify that tail (quartz O dia 8.66 over the whole mesh, 7.80 up to r_c at
+  80 Ry, single k; QE-GIPAW 7.80; Si 4.77 -> 5.42, QE 5.42). QE's dia moves with the cutoff (O 5.27 at 30 Ry,
+  7.73 at 50, 7.80 at 80) through the projections alone. Para: smooth dual projectors agree with QE to 0.03 ppm
+  at 80 Ry (one projector per channel, "single", misses by several ppm).
+- After the fix, 27 k, 50 Ry, q = 0.01: dia Si 5.421, O 7.732 (QE 5.42 / 7.73); totals Si 440.22/440.22/440.38
+  (QE 440.18/440.18/440.34), O 223.48/223.44/223.42 (QE 223.54/223.50/223.49): every atom within 0.07 ppm,
+  test_nmr_quartz_matches_qe_gipaw (gate 0.1 ppm).
+- GPU vs NumPy reference (1 k, 10 Ha): every term equal (test_nmr_gpu_matches_reference).
+- Speed, quartz 27 k on the local RTX 5060 Ti (development only, not a benchmark; QE-GIPAW 33 s on 8 PC cores
+  with 10 irreducible k): 171 s at first (k+q eigensolves 104, CG 62), then
+  - the arena sized for all k in one pass (build option nmr=1) and the q = 0 response as start vectors of the
+    shifted passes (u_k+q ~ u_k + q du/dk for the eigensolve, y_k for the CG): 59 s;
+  - tolerances CG 1e-7, eigensolver 1e-8 (shieldings unchanged to 1e-3 ppm, chi to 1e-4): 44 s;
+  - time reversal (the -q passes are the conjugates of +q on the mirrored k; results equal to 1e-6): 25 s;
+  - Sternheimer by iterative refinement, PCG in single precision (an H application on the 27 k block: 133 ms in
+    double, of which 118 ms the double FFTs, 12 ms in single) with residuals in double: CG 15.6 -> 3.9 s;
+  - LobpcgMixed for the k + q states: eigensolves 6.6 -> 1.5 s. Now 7.9 s (eig 1.5, CG 3.9, current 2.0).
+
 ## 13. AMD ROCm / HIP port (started 10 Dec 2026, branch `rocm-hip`)
+
+> **Not tested on AMD hardware.** Merged into `main` on 10 Dec 2026 at the owner's request. The HIP build
+> compiles and links, but it has never run on an AMD GPU; treat its results as unverified until the checks
+> in 13.5 pass on an MI-series GPU.
 
 The owner asked for ROCm support on 10 Dec 2026. The same sources now build for AMD GPUs alongside the
 CUDA build. No AMD GPU is at hand, so the HIP build has been **compiled, not run**: everything below that

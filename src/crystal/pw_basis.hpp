@@ -48,6 +48,15 @@ class PwBasis {
     int n;
   };
   PwBasis(const PwBasis& all, Window w);
+  // n consecutive k-points of `base` from k0 on, moved to the wave vectors kfrac: the same plane waves
+  // (Miller sets, order, padded length and box), only k + G and the kinetic energies new. Response at
+  // k + q (derived/nmr.cu): quantities then vary smoothly with q, no plane wave enters or leaves the
+  // sphere. Equal weights 1 / n.
+  struct Shifted {
+    int k0;
+    std::vector<Vec3> kfrac;
+  };
+  PwBasis(const PwBasis& base, const Shifted& s);
   void move_window(const PwBasis& all, int k0);
   // The largest |m_x| over the spheres (of all the k-points behind a window): what the pruned transforms keep.
   int miller_x_max() const;

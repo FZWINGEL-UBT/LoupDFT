@@ -308,6 +308,59 @@ void NonlocalProjectors::dress_table() {
             sbp, c64{1.0, 0.0}, d_table_, npw, table_stride(), nk);
 }
 
+void NonlocalProjectors::gradient_table(const AtomList& atoms, c64* out) const {
+  if (nproj_ == 0) return;
+  LDFT_REQUIRE(!basis_.gamma_half(), "gradient_table: complex wavefunctions on the full sphere");
+  const int nk = basis_.nk(), nproj = nproj_, npw = npw_pad_;
+  const double* kpg = basis_.d_kpg();
+  const i32* fidx = basis_.d_fft_index();
+  const double* cart = atoms.d_cart();
+  const BetaView* betas = views_;
+  const i32* p_atom = d_proj_atom_;
+  const i32* p_beta = d_proj_beta_;
+  const i32* p_l = d_proj_l_;
+  const i32* p_lm = d_proj_lm_;
+  const double pref = 4.0 * 3.14159265358979323846 / std::sqrt(basis_.lattice().volume());
+  const i64 stride = static_cast<i64>(nk) * nproj * npw;
+  parallel_for(dev_, stride, [=] __device__(i64 i) {
+    const int g = static_cast<int>(i % npw);
+    const int p = static_cast<int>((i / npw) % nproj);
+    const int ik = static_cast<int>(i / (static_cast<i64>(npw) * nproj));
+    const i64 kg = static_cast<i64>(ik) * npw + g;
+    if (fidx[kg] < 0) {
+      for (int a = 0; a < 3; ++a) out[a * stride + i] = c64{0.0, 0.0};
+      return;
+    }
+    const double qv[3] = {kpg[3 * kg], kpg[3 * kg + 1], kpg[3 * kg + 2]};
+    const double q = sqrt(qv[0] * qv[0] + qv[1] * qv[1] + qv[2] * qv[2]);
+    const int l = p_l[p];
+    double drad;
+    const double rad = table_eval(betas[p_beta[p]].table, q, &drad);
+    double df[3] = {0.0, 0.0, 0.0};
+    if (q > 1e-10) {
+      double y[16], dy[48];
+      solid_harmonics(l, qv[0], qv[1], qv[2], y);
+      solid_harmonics_grad(l, qv[0], qv[1], qv[2], dy);
+      double ql = 1.0;
+      for (int j = 0; j < l; ++j) ql *= q;
+      const double c = rad / ql, dc = (drad - l * rad / q) / ql;
+      const int lm = p_lm[p];
+      for (int a = 0; a < 3; ++a) df[a] = dc * qv[a] / q * y[lm] + c * dy[3 * lm + a];
+    }
+    const int at = p_atom[p];
+    double sn, cs;
+    sincos(-(qv[0] * cart[3 * at] + qv[1] * cart[3 * at + 1] + qv[2] * cart[3 * at + 2]), &sn, &cs);
+    c64 v;
+    switch (l & 3) {  // (-i)^l exp(-i (k + G).r_a)
+      case 0: v = c64{cs, sn}; break;
+      case 1: v = c64{sn, -cs}; break;
+      case 2: v = c64{-cs, -sn}; break;
+      default: v = c64{-sn, cs}; break;
+    }
+    for (int a = 0; a < 3; ++a) out[a * stride + i] = v * (pref * df[a]);
+  });
+}
+
 void NonlocalProjectors::contract_strain(const AtomList& atoms, const c64* y, int nspin, double* out6) const {
   for (int c = 0; c < 6; ++c) out6[c] = 0.0;
   if (nproj_ == 0) return;

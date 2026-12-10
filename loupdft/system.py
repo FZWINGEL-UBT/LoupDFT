@@ -19,7 +19,7 @@ BUILD_KEYS = ("ecut", "ecut_rho", "arena_mb", "fft1", "fft2", "fft3", "nbands", 
               "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid", "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache", "search_metric",
               "conj_reuse", "tail_metric", "tail_gram", "fft_coop", "tail_rot", "tail_ortho",
               "paw_device", "paw_device_share", "hubbard_projectors", "profile", "smearing", "xc_orbits", "rs_projectors",
-              "rs_mask")
+              "rs_mask", "nmr")
 BUILD_PREFIXES = ("hubbard_u:", "hubbard_shell:")
 
 
@@ -303,6 +303,30 @@ class System:
         One request: the two share their common terms (a quarter to a third less than forces() and stress())."""
         check(lib().ldft_system_derivatives(self._h, 1, 1))
         return {**self._force_terms(), **self._stress_terms()}
+
+    def nmr(self, q: float = 0.01, projector: str = "smooth", cg_tol: float = 1e-7, time_reversal: bool = True) -> dict:
+        """NMR shielding tensors (GIPAW, Pickard and Mauri 2001) of the last SCF state, in ppm.
+
+        Norm-conserving data sets with GIPAW reconstruction, one spin, complex wavefunctions and no symmetry
+        (a full k-mesh). Returns total, bare, para, dia (natoms, 3, 3), core (natoms,), shape (3, 3)
+        (-(8 pi / 3) chi), fsum and the susceptibilities chi_pgv, chi_vgv (3, 3; per volume, Gaussian), and
+        iso = trace / 3 of total. sigma[atom][a][b] = -dB_a / dB_b.
+
+        Build the system with nmr=1 to size its device memory for this (all k-points in one pass)."""
+        check(lib().ldft_system_nmr(self._h, ctypes.c_double(q), projector.encode(), ctypes.c_double(cg_tol),
+                                    ctypes.c_int(int(time_reversal))))
+        nat = len(self.atom_species)
+        out = {t: self.array("nmr_" + t, np.float64, (nat, 3, 3)) for t in ("total", "bare", "para", "dia")}
+        out["core"] = self.array("nmr_core", np.float64, (nat,))
+        for t in ("fsum", "chi_pgv", "chi_vgv", "shape"):
+            out[t] = self.array("nmr_" + t, np.float64, (3, 3))
+        st = self.array("nmr_stats", np.float64, (12,))
+        out["cg_iterations"], out["cg_residual"], out["eig_residual"] = int(st[0]), st[1], st[2]
+        out["seconds"] = dict(eig=st[3], cg=st[4], current=st[5], other=st[6])
+        out["eig_iterations"], out["warm_start"], out["k_chunk"] = int(st[7]), bool(st[8]), int(st[9])
+        out["time_reversal"], out["cg_rounds"] = bool(st[10]), int(st[11])
+        out["iso"] = np.trace(out["total"], axis1=1, axis2=2) / 3.0
+        return out
 
     @property
     def kpoints(self):

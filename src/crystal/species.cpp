@@ -96,6 +96,70 @@ std::vector<double> reals(std::string_view body) {
   return v;
 }
 
+// Integer-valued attribute written as an integer or a real ("1", "1.0000000000000000").
+int int_attr(std::string_view attrs, const std::string& key) {
+  return static_cast<int>(std::lround(std::atof(attr(attrs, key).c_str())));
+}
+
+// The PP_GIPAW section: valence reconstruction orbitals, core orbitals, the local potentials.
+void read_gipaw(std::string_view text, const std::string& path, int mesh, Species& sp) {
+  const Elem g = find_elem(text, "PP_GIPAW");
+  const Elem head = find_elem(text, "PP_HEADER");
+  sp.paw_as_gipaw = truthy(attr(head.attrs, "paw_as_gipaw"));
+  if (!g.found) return;
+  auto curve = [&](const Elem& e, const std::string& what) {
+    std::vector<double> v = reals(e.body);
+    LDFT_REQUIRE(static_cast<int>(v.size()) == mesh, "UPF: " << what << " has " << v.size() << " values, expected "
+                                                               << mesh << " in " << path);
+    return v;
+  };
+  const Elem co = find_elem(g.body, "PP_GIPAW_CORE_ORBITALS");
+  if (co.found) {
+    const int nco = int_attr(co.attrs, "number_of_core_orbitals");
+    for (int ic = 1; ic <= nco; ++ic) {
+      const std::string tag = "PP_GIPAW_CORE_ORBITAL." + std::to_string(ic);
+      const Elem e = find_elem(co.body, tag);
+      LDFT_REQUIRE(e.found, "UPF: no " << tag << " in " << path);
+      GipawCoreOrbital c;
+      c.n = int_attr(e.attrs, "n");
+      c.l = int_attr(e.attrs, "l");
+      c.label = attr(e.attrs, "label");
+      c.u = curve(e, tag);
+      sp.gipaw_core.push_back(std::move(c));
+    }
+  }
+  const Elem vo = find_elem(g.body, "PP_GIPAW_ORBITALS");
+  if (vo.found) {
+    const int nvo = int_attr(vo.attrs, "number_of_valence_orbitals");
+    std::size_t from = 0;
+    for (int iv = 1; iv <= nvo; ++iv) {
+      const std::string tag = "PP_GIPAW_ORBITAL." + std::to_string(iv);
+      const Elem e = find_elem(vo.body, tag, from);
+      LDFT_REQUIRE(e.found, "UPF: no " << tag << " in " << path);
+      GipawOrbital o;
+      o.l = int_attr(e.attrs, "l");
+      o.label = attr(e.attrs, "label");
+      o.rc = std::atof(attr(e.attrs, "cutoff_radius").c_str());
+      o.rc_us = std::atof(attr(e.attrs, "ultrasoft_cutoff_radius").c_str());
+      const Elem ae = find_elem(e.body, "PP_GIPAW_WFS_AE"), ps = find_elem(e.body, "PP_GIPAW_WFS_PS");
+      LDFT_REQUIRE(ae.found && ps.found, "UPF: " << tag << " without PP_GIPAW_WFS_AE / _PS in " << path);
+      o.ae = curve(ae, tag + " AE");
+      o.ps = curve(ps, tag + " PS");
+      sp.gipaw_orbitals.push_back(std::move(o));
+      from = static_cast<std::size_t>(e.body.data() - vo.body.data()) + e.body.size();
+    }
+  }
+  const Elem vl = find_elem(g.body, "PP_GIPAW_VLOCAL");
+  if (vl.found) {
+    const Elem ae = find_elem(vl.body, "PP_GIPAW_VLOCAL_AE"), ps = find_elem(vl.body, "PP_GIPAW_VLOCAL_PS");
+    if (ae.found) sp.gipaw_vloc_ae = curve(ae, "PP_GIPAW_VLOCAL_AE");
+    if (ps.found) sp.gipaw_vloc_ps = curve(ps, "PP_GIPAW_VLOCAL_PS");
+    for (double& v : sp.gipaw_vloc_ae) v *= kRydbergToHartree;
+    for (double& v : sp.gipaw_vloc_ps) v *= kRydbergToHartree;
+  }
+  sp.has_gipaw = !sp.gipaw_orbitals.empty() || (sp.paw && sp.paw_as_gipaw);
+}
+
 }  // namespace
 
 Species Species::from_upf(const std::string& path) {
@@ -304,6 +368,7 @@ Species Species::from_upf(const std::string& path) {
     if (std::fabs(norm - 1.0) > 1e-6)
       for (double& v : w.rchi) v /= norm;
   }
+  read_gipaw(text, path, mesh, sp);
   if (sp.nlcc) sp.core_tau = FormFactors::model_core_tau(sp);
   return sp;
 }
