@@ -276,6 +276,11 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
     const double room = static_cast<double>(ar.capacity() - ar.used()) - fixed;
     if (room - bytes > per_k * std::min(nk, 4)) y0 = ar.alloc<c64>(static_cast<i64>(nk) * nv * npw_k);
   }
+  // the ground-state wavefunctions in single precision, for the current's transforms
+  c32* psif = ar.alloc<c32>(static_cast<i64>(nk) * nbands * npw_k);
+  parallel_for(dev, static_cast<i64>(nk) * nbands * npw_k, [=] __device__(i64 i) {
+    psif[i] = c32{static_cast<float>(psi[i].re), static_cast<float>(psi[i].im)};
+  });
   int kchunk = opt.k_chunk > 0 ? std::min(opt.k_chunk, nk) : nk;
   if (opt.k_chunk <= 0) {
     const double avail = static_cast<double>(ar.capacity() - ar.used()) - fixed;
@@ -687,47 +692,55 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
 
       mark(res.t_other);
       // ---- bare current: j_a^(b)(r) += s/(2q) (2/c) w Re[-i <u|J^p_a(r)|X_b>] / Omega, X_b = levi(b,i,d) y_d ----
+      // Transforms in single precision (their rounding, ~1e-7 relative, is far below the 1e-3 ppm the current
+      // is needed to; products and sums in double); u and its gradients once for both fields b.
       {
-        const int batch = std::max(1, std::min({wfft.batch(), nocc, 4}));
-        c64* ubox = ar.alloc<c64>(4 * batch * nfft);   // u, (k+G)_a u
-        c64* xbox = ar.alloc<c64>(4 * batch * nfft);   // X, (k+q+G)_a X
-        const c64* box = wfft.box<double>();
-        for (int b = 0; b < 3; ++b) {
-          int d = -1, sgn = 0;
+        const int batch = std::max(1, std::min({wfft.batch(), nocc, 8}));
+        c32* ubox = ar.alloc<c32>(4 * batch * nfft);   // u, (k+G)_a u
+        c32* xbox = ar.alloc<c32>(4 * batch * nfft);   // X, (k+q+G)_a X
+        c32* yf = ar.alloc<c32>(nkc * vs);
+        parallel_for(dev, nkc * vs, [=] __device__(i64 i) {
+          yf[i] = c32{static_cast<float>(y[i].re), static_cast<float>(y[i].im)};
+        });
+        const c32* box = wfft.box<float>();
+        int bd[3], bsg[3], nbf = 0;  // the fields b with X_b != 0: X_b = sgn y_d
+        for (int b = 0; b < 3; ++b)
           for (int dd = 0; dd < 3; ++dd)
             if (levi(b, sh.i, dd)) {
-              d = dd;
-              sgn = levi(b, sh.i, dd);
+              bd[nbf] = b * 3 + dd;
+              bsg[nbf++] = levi(b, sh.i, dd);
             }
-          if (d < 0) continue;
-          for (int j = 0; j < nkc; ++j) {
-            const double pref = trw * sh.s / (2.0 * q) * (2.0 / kC) * wq[j] * sgn / vol;
-            for (int o0 = 0; o0 < nocc; o0 += batch) {
-              const int nb = std::min(batch, nocc - o0);
-              const i64 wk0 = static_cast<i64>(k0 + j) * nbands + o0;
-              wfft.to_real(psi, wk0, nb, nbands);
-              dev.copy(ubox, box, nb * nfft * sizeof(c64));
-              for (int a = 0; a < 3; ++a) {
-                wfft.to_real_grad(psi, wk0, nb, nbands, a);
-                dev.copy(ubox + (a + 1) * batch * nfft, box, nb * nfft * sizeof(c64));
-              }
+        for (int j = 0; j < nkc; ++j) {
+          for (int o0 = 0; o0 < nocc; o0 += batch) {
+            const int nb = std::min(batch, nocc - o0);
+            const i64 wk0 = static_cast<i64>(k0 + j) * nbands + o0;
+            wfft.to_real(psif, wk0, nb, nbands);
+            dev.copy(ubox, box, nb * nfft * sizeof(c32));
+            for (int a = 0; a < 3; ++a) {
+              wfft.to_real_grad(psif, wk0, nb, nbands, a);
+              dev.copy(ubox + (a + 1) * batch * nfft, box, nb * nfft * sizeof(c32));
+            }
+            for (int f = 0; f < nbf; ++f) {
+              const int b = bd[f] / 3, d = bd[f] % 3;
+              const double pref = trw * sh.s / (2.0 * q) * (2.0 / kC) * wq[j] * bsg[f] / vol;
               const i64 wq0 = static_cast<i64>(j) * nv + static_cast<i64>(d) * nocc + o0;
-              wq_fft.to_real(y, wq0, nb, nv);
-              dev.copy(xbox, box, nb * nfft * sizeof(c64));
+              wq_fft.to_real(yf, wq0, nb, nv);
+              dev.copy(xbox, box, nb * nfft * sizeof(c32));
               for (int a = 0; a < 3; ++a) {
-                wq_fft.to_real_grad(y, wq0, nb, nv, a);
-                dev.copy(xbox + (a + 1) * batch * nfft, box, nb * nfft * sizeof(c64));
+                wq_fft.to_real_grad(yf, wq0, nb, nv, a);
+                dev.copy(xbox + (a + 1) * batch * nfft, box, nb * nfft * sizeof(c32));
               }
               double* jb = jf + static_cast<i64>(b) * 3 * nfft;
               const i64 bs = static_cast<i64>(batch) * nfft;
               parallel_for(dev, nfft, [=] __device__(i64 rr) {
                 double acc[3] = {0.0, 0.0, 0.0};
                 for (int t = 0; t < nb; ++t) {
-                  const c64 u = ubox[t * nfft + rr], x = xbox[t * nfft + rr];
+                  const c32 u = ubox[t * nfft + rr], x = xbox[t * nfft + rr];
                   for (int a = 0; a < 3; ++a) {
-                    const c64 pu = ubox[(a + 1) * bs + t * nfft + rr], px = xbox[(a + 1) * bs + t * nfft + rr];
+                    const c32 pu = ubox[(a + 1) * bs + t * nfft + rr], px = xbox[(a + 1) * bs + t * nfft + rr];
                     // <u|J^p_a|X> = -(1/2) [conj(pu) x + conj(u) px];  Re[-i z] = Im z
-                    const double im = (pu.re * x.im - pu.im * x.re) + (u.re * px.im - u.im * px.re);
+                    const double im = (double(pu.re) * x.im - double(pu.im) * x.re) +
+                                      (double(u.re) * px.im - double(u.im) * px.re);
                     acc[a] += -0.5 * im;
                   }
                 }
