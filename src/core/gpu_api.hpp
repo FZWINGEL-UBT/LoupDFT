@@ -240,6 +240,18 @@ inline gpuError_t gpu_fp64_ratio(int device, int* ratio) {
 #endif
 }
 
+// ------------------------------------------------------------------------------------ launch bounds
+// LDFT_HIP_BOUNDS(n): the block size a kernel is always launched with, for HIP only. HIP-Clang compiles a
+// kernel without bounds for 1024-thread blocks, which caps CDNA at 128 VGPRs per lane: 302 of the 318
+// kernels of operators/fused_x.cu spilled on gfx942 (up to 5 KB of scratch per lane, 10 Dec 2026). The
+// CUDA build keeps its unbounded kernels (nvcc allows 255 registers at any block size), so its register
+// allocation does not change.
+#if defined(LDFT_HIP)
+#define LDFT_HIP_BOUNDS(n) __launch_bounds__(n)
+#else
+#define LDFT_HIP_BOUNDS(n)
+#endif
+
 // ----------------------------------------------------------------------------------- 32-lane exchanges
 #if defined(__CUDACC__) || defined(__HIPCC__)
 // v of the lane (lane ^ mask) of the same 32-lane group; mask < 32. Every lane of the group must call it.

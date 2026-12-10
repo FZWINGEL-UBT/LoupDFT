@@ -200,7 +200,7 @@ __device__ __forceinline__ void inner108(Cplx<R> (&f)[27]) {
   }
 }
 template <class R>
-__global__ void cooperative108(Cplx<R>* box, int nbox, i64 yz, int mx, const Cplx<R>* field, i64 n,
+__global__ LDFT_HIP_BOUNDS(128) void cooperative108(Cplx<R>* box, int nbox, i64 yz, int mx, const Cplx<R>* field, i64 n,
                                i64 first, i64 per_field, bool paired) {
   const int lane = threadIdx.x % 32;
   const i64 line = (static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x) / 32 * 8 + lane % 8;

@@ -87,7 +87,7 @@ __device__ __forceinline__ void ternary108(Cplx<R> (&data)[108][lines], int colu
   __syncthreads();
 }
 template <int lines, class R>
-__global__ void block108(Cplx<R>* box, int nbox, i64 yz, int mx, const Cplx<R>* field, i64 n, i64 first,
+__global__ LDFT_HIP_BOUNDS(288) void block108(Cplx<R>* box, int nbox, i64 yz, int mx, const Cplx<R>* field, i64 n, i64 first,
                          i64 per_field, bool paired) {
   // Adjacent columns own adjacent (box, y, z) positions. The memory between x samples
   // spans every box; the final tile can contain unused columns.

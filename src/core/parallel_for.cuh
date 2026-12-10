@@ -20,13 +20,13 @@ namespace ldft {
 namespace detail {
 
 template <class F>
-__global__ void pf_kernel(i64 n, F f) {
+__global__ LDFT_HIP_BOUNDS(256) void pf_kernel(i64 n, F f) {
   i64 i = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < n) f(i);
 }
 
 template <int K, class F>
-__global__ void reduce_kernel(i64 n, F f, double* out) {
+__global__ LDFT_HIP_BOUNDS(128) void reduce_kernel(i64 n, F f, double* out) {
   extern __shared__ double sh[];
   double acc[K];
   for (int k = 0; k < K; ++k) acc[k] = 0.0;
@@ -45,7 +45,7 @@ __global__ void reduce_kernel(i64 n, F f, double* out) {
 }
 
 template <class F>
-__global__ void row_reduce_kernel(i64 ncols, F f, double* out) {
+__global__ LDFT_HIP_BOUNDS(128) void row_reduce_kernel(i64 ncols, F f, double* out) {
   extern __shared__ double sh[];
   const i64 row = blockIdx.x;
   const int bd = blockDim.x, t = threadIdx.x;
@@ -61,7 +61,7 @@ __global__ void row_reduce_kernel(i64 ncols, F f, double* out) {
 }
 
 template <int K, class F>
-__global__ void row_reduce_k_kernel(i64 ncols, F f, double* out) {
+__global__ LDFT_HIP_BOUNDS(128) void row_reduce_k_kernel(i64 ncols, F f, double* out) {
   extern __shared__ double sh[];
   const i64 row = blockIdx.x;
   const int bd = blockDim.x, t = threadIdx.x;
@@ -125,8 +125,9 @@ void reduce_rows(const Device& dev, i64 nrows, i64 ncols, F f, double* out) {
   LDFT_CUDA(gpuGetLastError());
 }
 
-// Threads per block of parallel_for: index i runs in block i / kParallelForBlock, so that 32 consecutive
-// indices from a multiple of 32 share a warp (the pair kernels of the fused transforms rely on it).
+// Threads per block of parallel_for (pf_kernel's LDFT_HIP_BOUNDS must match): index i runs in block
+// i / kParallelForBlock, so that 32 consecutive indices from a multiple of 32 share a warp (the pair
+// kernels of the fused transforms rely on it; on AMD wave64 they share half a wavefront, core/gpu_api.hpp).
 inline constexpr int kParallelForBlock = 256;
 
 template <class F>

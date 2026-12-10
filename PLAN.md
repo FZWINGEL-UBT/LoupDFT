@@ -3022,3 +3022,151 @@ The ten silent failure modes:
 | 8 | orthogonality loss in Cholesky QR | built: the G0 ladder gate with synthetic sets from kappa 1e2 to 1e18, padded rows included (tests/test_g0_ladder.py). On these sets, Cholesky QR twice by itself failed loudly (the factorisation broke down at kappa 3e8), not silently (section 9) |
 | 9 | premature convergence under heavy damping | built (tests/test_silent_failures.py): convergence needs the residual int abs(rho_out - rho_in) / N, not only the energy change. Under plain mixing at alpha = 0.05 on displaced Al, the energy criterion alone stopped after 19 steps with the forces 2.7e-5 Ha/Bohr off; with the residual, 43 steps and 2.4e-7 |
 | 10 | stream races, uninitialised buffers, run-to-run bits | built: `tools/sanitize.sh` runs memcheck, initcheck, racecheck and synccheck over 8 cases, with the arena in checked mode. None of the four reports anything in the engine's kernels; racecheck finds 0 hazards (section 9). Ewald's sums are now deterministic, and five runs are bitwise identical |
+
+## 13. AMD ROCm / HIP port (started 10 Dec 2026, branch `rocm-hip`)
+
+The owner asked for ROCm support on 10 Dec 2026. The same sources now build for AMD GPUs alongside the
+CUDA build. No AMD GPU is at hand, so the HIP build has been **compiled, not run**: everything below that
+concerns numerical behaviour on AMD hardware is unverified until a run on an MI200/MI300 (13.5).
+
+### 13.1 Inventory (what the engine takes from CUDA)
+
+| Area | What is used | Where |
+| --- | --- | --- |
+| Runtime | malloc/free (device, page-locked host), async copies and memsets, one stream per Device, device properties and attributes, `cudaStreamGetId`, `cudaFuncSetAttribute` (dynamic shared memory above 48 KiB) | `core/arena.cu`, `core/device.cu`, `operators/fused_x.cu`, `solvers/scf.cu` |
+| CUDA graphs | stream capture (thread-local mode), instantiate, launch, destroy | `operators/hamiltonian.cu` (apply_graph) |
+| cuBLAS | `Dgemm`, `{S,D,C,Z}gemmStridedBatched`, `{C,Z}trsmBatched`, get/set stream | `numerics/blas.cu`, `numerics/dense_batched.cu`, `core/device.cu`, molecular code |
+| cuBLAS FP64 emulation (CUDA 13) | math mode, emulation strategy, fixed-point mantissa control | `core/device.cu` (GEMM emulation modes 1 to 3, default 3) |
+| cuFFT | `MakePlanMany` (3-D, 2-D slabs, strided 1-D x lines), user work areas, Z2Z/C2C/D2Z/Z2D, plan cache in Device | `numerics/fft3d.cu`, `numerics/sketch.cu`, `core/device.cu` |
+| cuSOLVER | 64-bit generic API: `XsyevBatched` (real/complex, single/double), `Xsyevd`, `Xsyevdx` (index range), `Xpotrf`, `Xtrtri`; legacy `ZpotrfBatched`, `Dsygvd` | `numerics/dense_batched.cu`, `solvers/molecular_scf.cu` |
+| Warp intrinsics | `__shfl_xor_sync` (xor masks 1 to 16), `__ballot_sync` + `__popc` | `operators/fused_x_generated.cuh` (generated), `operators/fused_x_108.cuh`, `solvers/random_start.cu` |
+| Device lambdas | `[=] __device__` through `parallel_for` / `reduce_*` (nvcc `--extended-lambda`) | everywhere |
+| Device math | `__dmul_rn`, `__dadd_rn`, `__dsub_rn`, `__ull2double_rn`, `__float_as_int`, `atomicAdd`, `atomicMax` (int) | `solvers/random_start.cu`, `solvers/lobpcg_mixed.cu`, others |
+| Hand-written FFT kernels | 108-point x transforms (`fused_x_108.cuh`, `block_fft108.cuh`) and the FP32 108x108 plane in 93 KiB of shared memory (`plane_fft108.cuh`) | `operators/` |
+| PTX / tensor cores | **none**: no inline `asm`, no `mma`/`wmma`, no cuFFTDx/cuBLASDx | |
+
+Warp-size audit: every lane exchange works inside a group of 32 consecutive threads (lane = thread mod 32,
+xor masks below 32, ballots counted per 32-thread group, 32-thread "warp" counters in shared memory). The
+block reductions use shared memory trees only. `parallel_for`'s 256-thread blocks keep 32-aligned index
+groups together. So the kernels do not depend on the hardware wave size as long as the exchange primitives
+stay inside a 32-lane group, which is what the port enforces (13.2). Block sizes are 128, 256, 288 and
+448 threads; 288 and 448 are not multiples of 64, so on wave64 the last wavefront of a block runs half
+empty (a cost, not an error).
+
+### 13.2 The portability layer
+
+- `src/core/gpu_api.hpp` (L0) is the one header that names the vendor libraries. The engine calls
+  `gpu*` (runtime, graphs), `gpublas*` / `GPUBLAS_*` (BLAS) and `gpufft*` / `GPUFFT_*` (FFT); the header maps
+  them by macro to cudart/cuBLAS/cuFFT, or with `LDFT_HIP` to the HIP runtime, hipBLAS and hipFFT. The CUDA
+  build therefore compiles exactly the calls it compiled before.
+  Helpers where the APIs differ: `gpu_fp64_ratio` (HIP's attribute is CUDA-only: from the gfx name, 1 for gfx90a, 2 for gfx908/
+  gfx94x/gfx95x, 16 for RDNA2, 32 for RDNA3/4), and the two lane primitives `shfl_xor32` and `ballot32`,
+  which confine an exchange to the caller's 32-lane group on wave64 (CDNA: `__shfl_xor(v, m, 32)`; the
+  64-bit ballot shifted by `__lane_id() & 32`) and wave32 (RDNA) alike. No `__shfl*_sync` or
+  `0xffffffff` mask is left outside this header; the FFT generator (`tools/fftgen/gen_fused_x.py`) emits
+  `shfl_xor32` and reproduces `fused_x_generated.cuh` byte for byte.
+- `src/core/gpu_handles.hpp`: opaque handle types (`GpuStream`, `GpuBlasHandle`, `GpuSolverHandle`,
+  `GpuFftHandle`) for headers that host-only units include (`Device`, `Fft3d`). The cuFFT handle is an int,
+  the hipFFT handle a pointer: `Device::FftPlan` and `Fft3d` hold `GpuFftHandle`.
+- Dense solvers: cuSOLVER's 64-bit generic interface and `XsyevBatched` have no hipSOLVER twin, so the
+  GPU LAPACK work is behind `numerics/dense_solver.hpp` with one backend per vendor:
+  `dense_solver_cuda.cu` (the former cuSOLVER code of `dense_batched.cu`, moved unchanged) and
+  `dense_solver_rocm.cu` (rocSOLVER: `{s,d}syevd_strided_batched`, `zheevd_strided_batched`, `dsyevd`,
+  `dsyevdx` for the index range, `{d,z}potrf`, `{d,z}trtri`, `zpotrf_batched`, `dsygvd`). Each file is
+  empty on the other platform. `dense_batched.cu` keeps the host-LAPACK paths and the dispatch.
+  In the HIP build `Device::solver()` is a rocBLAS handle on the Device's stream.
+- CUDA-only, with the portable fallback: cuBLAS FP64 fixed-point emulation (`LDFT_GEMM_EMULATION`). Under
+  HIP every emulation mode runs native FP64: `begin_gemm` never switches, `calibrate_gemm_emulation`
+  returns 1e300. (CDNA runs FP64 GEMMs on its matrix cores natively, so nothing is lost there.)
+  The 108x108 shared-memory plane (`LDFT_FFT108_COOP=3`) needs 93 KiB of LDS per block; MI200/MI300 have
+  64 KiB, so the existing availability check sends it to the library path there.
+- `types.hpp`: `LDFT_HD` also under `__HIPCC__`. Device lambdas need no flag under HIP-Clang.
+- `LDFT_HIP_BOUNDS(n)` (gpu_api.hpp): `__launch_bounds__(n)` in the HIP build only, on the kernels whose
+  block size is fixed (`parallel_for` 256, reductions 128, `cooperative108` 128, `block108` 288); without
+  it HIP-Clang assumes 1024-thread blocks and starves CDNA of registers (13.4). A new fixed-size kernel
+  should carry it; `pf_kernel`'s must match `kParallelForBlock`.
+
+### 13.3 The HIP build
+
+`tools/build_hip.sh` (Makefile `GPU=hip`): hipcc (`-x hip`, `-DLDFT_HIP`) for the `.cu` files, g++ for the
+`.cpp` files, one fat library for `HIP_ARCH` (default `gfx90a,gfx942,gfx1100`: MI200, MI300, RDNA3) in
+`$LOUPDFT_BUILD/gfx90a-gfx942-gfx1100/libloupdft.so`, linked against hipFFT, hipBLAS, rocSOLVER, rocBLAS
+and the HIP runtime. The Python package loads it with `LOUPDFT_ARCH=gfx90a-gfx942-gfx1100` (or
+`LOUPDFT_LIB`). The CUDA build (`tools/build.sh`) is unchanged.
+
+Toolchain used: ROCm 7.2.4 from repo.radeon.com in WSL (Ubuntu 24.04; compile-only packages hipcc, hip-dev,
+rocm-llvm, hipblas-dev, hipfft-dev, rocsolver-dev, rocblas-dev; installed 10 Dec 2026 with the owner's
+go-ahead).
+
+### 13.4 Verification (10 Dec 2026)
+
+- CUDA, behaviour unchanged by construction: the `gpu*` names are macros for the same calls, the cuSOLVER
+  code moved verbatim, the FFT handle is still an int, `LDFT_HIP_BOUNDS` is empty. Speed was not timed
+  (nothing in the generated code changes). Build for `sm_120` clean (no new warnings).
+  Targeted files on the local 5060 Ti (FFT and its 108-point kernels via `test_fused_k`, the Cholesky
+  ladder, eigensolvers and their edge cases, CUDA graphs, GEMM emulation, the device pool, the random
+  start with its ballot, host LAPACK, Gamma-point real wavefunctions, both molecular suites): 217 passed,
+  2 skipped. Full suite on a workstation (`ARCH=sm_86 tools/ws_test.sh`, trillian's RTX A4000, commit 037a4a6):
+  683 passed, 2 skipped, 1 failed: `test_device_pool.py::test_the_next_system_of_the_same_shape_takes_every_plan`
+  counted 2 pooled devices instead of 1. The file alone passes (4 of 4, murphy): a device released by an
+  earlier test's System when the garbage collector runs lands in the pool during the test, an ordering
+  effect of the suite, not of the port (the pool code is unchanged but for the `gpu*` names). (The first
+  attempt built `sm_89` and landed on trillian, whose A4000 is `sm_86`: no kernel image; the script's
+  default ARCH does not follow the host it picks.)
+- FFT generator: `tools/fftgen/gen_fused_x.py` reproduces `fused_x_generated.cuh` byte for byte.
+- HIP: ROCm 7.2.4 (hipcc on clang 22) compiles every source and links `libloupdft.so` for gfx942 alone
+  and for gfx90a + gfx942 + gfx1100 in one library (50 MB), with no undefined symbols (`ldd -r`). The
+  HIP compile found one real issue, now fixed for both builds: HIP-Clang inferred the implicit virtual
+  destructor of the explicit `Lobpcg<R>` instantiations as host+device (std::vector's destructor is
+  host-only), so `~Lobpcg` is now defined out of line. The rocSOLVER, hipBLAS, hipFFT and HIP runtime
+  names were checked against the installed headers (e.g. `hipStreamGetId` exists in HIP 7.2, the FP32/FP64
+  ratio attribute is CUDA-only).
+- HIP with the NVIDIA backend (`HIP_PLATFORM=nvidia`) was not tried: rocSOLVER has no NVIDIA backend, and
+  AMD's apt repository ships hipBLAS/hipFFT built for ROCm only, so the dense solver backend could not run
+  that way anyway.
+- Offline register census (hipcc `-Rpass-analysis=kernel-resource-usage`, no GPU needed): without launch
+  bounds HIP-Clang compiles a kernel for 1024-thread blocks, which caps CDNA at 128 VGPRs per lane; 302 of
+  the 318 kernels of `operators/fused_x.cu` spilled on gfx942 (up to 5 KB of scratch per lane) and 5 of
+  11 in `xc_grid.cu`. `LDFT_HIP_BOUNDS(n)` (empty in the CUDA build) now states the real block size of
+  `parallel_for` (256), the reductions (128), `cooperative108` (128) and `block108` (288). After it:
+
+  | Target | fused_x kernels spilling | max scratch (B/lane) | xc_grid spilling |
+  | --- | --- | --- | --- |
+  | gfx90a | 98 of 318 | 3840 | 0 of 11 |
+  | gfx942 | 103 of 318 | 3740 | 0 of 11 |
+  | gfx1100 (wave32) | 205 of 318 | 4724 | 5 of 11 |
+
+  The rest are `parallel_for` kernels of the long generated x transforms (complex double, up to 108
+  points in registers), which want more than 256 VGPRs per lane on AMD; LOBPCG and the wavefunction FFT
+  kernels do not spill. The lane-split (coop) variants or a split of the longest lengths are the AMD
+  tuning work (13.5, item 7).
+
+### 13.5 Not verified (needs an AMD GPU) and what remains
+
+1. **Nothing has run on AMD hardware.** No result of the HIP build has been compared with the CUDA build
+   or with QE. First step on an MI210/MI250/MI300 node: `tools/build_hip.sh` with its target, then the
+   targeted files of 13.4 and the full suite with `LOUPDFT_LIB` set.
+2. The wave64 argument of 13.1 (exchanges stay in 32-lane groups; half-empty last wavefronts in 288- and
+   448-thread blocks) is reasoned, not tested; `test_fused_k.py` and `test_random_start.py` on gfx90a/
+   gfx942 (wave64) and gfx1100 (wave32) test it.
+3. rocSOLVER backend: argument order, eigenvector layout of `syevdx` (`Z`, `ldz = n`), the 32-bit
+   `rocblas_int` info arrays, and the work memory, which rocSOLVER takes from the rocBLAS handle's own
+   pool (growing it by `hipMalloc`, a device-wide synchronisation, outside the arena's accounting).
+   `heev_workspace_bound` is cuSOLVER's figure. Accuracy of rocSOLVER's batched `syevd` against cuSOLVER's
+   `XsyevBatched` on the LOBPCG Rayleigh-Ritz matrices is unknown.
+4. hipFFT on rocFFT: user work areas with auto-allocation off, the strided x-line plans of the pruned
+   transform (stride = batch), and plan-creation cost (rocFFT may compile kernels at run time on first use;
+   the Device plan cache keeps them).
+5. HIP graphs: whether hipBLAS/hipFFT/rocBLAS calls inside `Hamiltonian::apply_graph` can be captured.
+   If capture fails the code falls back to plain launches (by design), so it costs speed, not results.
+6. Precision schedule: `fp64_ratio` comes from a table of gfx names (1 for MI200, 2 for MI100/MI300,
+   16/32 for RDNA), which decides the `slow_fp64` paths in `scf.cu`, `system.cu` and `paw.cpp`. GEMM
+   emulation modes are accepted and run native FP64; `test_gemm_emulation.py` expects cuBLAS emulation
+   and should be skipped under HIP.
+7. Speed: nothing measured. Known costs: the 108x108 LDS plane path is off (64 KiB LDS), `atomicAdd` on
+   doubles is a CAS loop unless built with `-munsafe-fp-atomics` (gfx90a), half-empty wavefronts in 288/
+   448-thread blocks, and the generated FFT kernels' register use on AMD (13.4: about a third of the fused x kernels still spill on CDNA, two thirds on RDNA3).
+8. Python: the package finds the HIP library with `LOUPDFT_ARCH=gfx90a-gfx942-gfx1100` or `LOUPDFT_LIB`;
+   the tests have no HIP-specific skips yet (item 6).
+9. Hardware access: the workstations, Colab and Modal offer NVIDIA GPUs only. An AMD run needs an MI-series
+   node (a cluster with MI250X/MI300A, or AMD's developer cloud); the owner's decision.
