@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <map>
 #include <memory>
@@ -281,10 +283,19 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
   // still holds a pass of min(nk, 4) k-points beside them: u_k+q ~ u_k + q du/dk with du/dk_i = y_i, and y
   // at k + q ~ y at k (same plane waves, same layout)
   c64* y0 = nullptr;
+  // and H_k y0, from the q = 0 pass's last double-precision residual: on the same plane waves H_k+q - H_k is the
+  // kinetic difference (diagonal) and that of the nonlocal projectors, so the shifted passes' first residual
+  // H_k+q y0 needs no double-precision transforms
+  c64* hy0 = nullptr;
   {
     const double bytes = 16.0 * nk * nv * static_cast<double>(npw_k);
     const double room = static_cast<double>(ar.capacity() - ar.used()) - fixed;
-    if (room - bytes > per_k * std::min(nk, 4)) y0 = ar.alloc<c64>(static_cast<i64>(nk) * nv * npw_k);
+    if (opt.mixed && room - 2.0 * bytes > per_k * std::min(nk, 4)) {  // (captured in the refinement rounds)
+      y0 = ar.alloc<c64>(static_cast<i64>(nk) * nv * npw_k);
+      hy0 = ar.alloc<c64>(static_cast<i64>(nk) * nv * npw_k);
+    } else if (room - bytes > per_k * std::min(nk, 4)) {
+      y0 = ar.alloc<c64>(static_cast<i64>(nk) * nv * npw_k);
+    }
   }
   // the ground-state wavefunctions in single precision, for the current's transforms
   c32* psif = ar.alloc<c32>(static_cast<i64>(nk) * nbands * npw_k);
@@ -318,6 +329,14 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
   const double trw = tr ? 2.0 : 1.0;  // the +q passes stand for both signs
 
   struct Shift { int i, s; };
+  // the occupied states at k + q e_i of the +q pass, for the start of the -q pass that follows it (without the
+  // time-reversal shortcut): u(k - q) = u(k + q) - 2 q du/dk + O(q^3) in the gauge of the start vectors
+  c64* ukq = nullptr;
+  if (y0 && !tr) {
+    const double bytes = 16.0 * nk * nocc * static_cast<double>(npw_k);
+    if (static_cast<double>(ar.capacity() - ar.used()) - fixed - bytes > per_k * kchunk)
+      ukq = ar.alloc<c64>(static_cast<i64>(nk) * nocc * npw_k);
+  }
   const Shift shifts[7] = {{0, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {2, 1}, {2, -1}};
   for (const Shift sh : shifts) {
     if (tr && sh.s < 0) continue;
@@ -360,6 +379,15 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
       WaveFft wq_fft(dev, bq, fft, wfft.batch(), wfft.buffer());
       NonlocalProjectors nlq(dev, bq, tables, species, atoms, true);
       NonlocalProjectors gq(dev, bq, gt.d_views, gt.channels, atoms, 1);
+      // the chunk's projectors at k on its own plane waves (the H_k y0 residual)
+      std::unique_ptr<PwBasis> bk;
+      std::unique_ptr<NonlocalProjectors> nlk;
+      if (hy0 && sh.s != 0) {
+        std::vector<Vec3> kk(basis.kfrac().begin() + k0, basis.kfrac().begin() + k0 + nkc);
+        bk = std::make_unique<PwBasis>(basis, PwBasis::Shifted{k0, kk});
+        bk->upload(dev);
+        nlk = std::make_unique<NonlocalProjectors>(dev, *bk, tables, species, atoms);
+      }
       Hamiltonian hq(dev, wq_fft, nlq, 1);
       hq.set_potential(veff);
       c64* dbq = nproj ? ar.alloc<c64>(3 * static_cast<i64>(nkc) * nproj * npw_q) : nullptr;
@@ -401,6 +429,40 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
             const i64 at = (static_cast<i64>(j) * nbq + b) * npw_q + g;
             x[at] = x[at] + yk[(static_cast<i64>(j) * nv + static_cast<i64>(ii) * nocc + b) * npw_k + g] * dq;
           });
+          if (ukq && sh.s < 0) {
+            // x_+ = u_k + q y_i (the +q pass's start); W = the unitary nearest to M = U^H x_+ (one Newton-Schulz
+            // step, M is unitary up to O(q^2)); x = U W - 2 q y_i
+            ArenaScope sc(ar);
+            const i64 no2 = static_cast<i64>(nocc) * nocc;
+            const i64 us = static_cast<i64>(nocc) * npw_k;
+            c64* xp = ar.alloc<c64>(static_cast<i64>(nkc) * us);
+            c64* M = ar.alloc<c64>(nkc * no2);
+            c64* A = ar.alloc<c64>(nkc * no2);
+            c64* W = ar.alloc<c64>(nkc * no2);
+            const c64* U = ukq + static_cast<i64>(k0) * us;
+            const double tq = 2.0 * q;
+            parallel_for(dev, static_cast<i64>(nkc) * us, [=] __device__(i64 t) {
+              const int g = static_cast<int>(t % npw_k);
+              const int b = static_cast<int>((t / npw_k) % nocc);
+              const int j = static_cast<int>(t / us);
+              xp[t] = x[(static_cast<i64>(j) * nbq + b) * npw_q + g] +
+                      yk[(static_cast<i64>(j) * nv + static_cast<i64>(ii) * nocc + b) * npw_k + g] * tq;
+            });
+            wave_gemm(dev, false, 'C', 'N', nocc, nocc, npw_k, kOne, U, npw_k, us, xp, npw_k, us, kZero, M, nocc, no2, nkc);
+            wave_gemm(dev, false, 'C', 'N', nocc, nocc, nocc, kOne, M, nocc, no2, M, nocc, no2, kZero, A, nocc, no2, nkc);
+            dev.copy(W, M, nkc * no2 * sizeof(c64));
+            const c64 m15{1.5, 0.0}, m05{-0.5, 0.0};
+            wave_gemm(dev, false, 'N', 'N', nocc, nocc, nocc, m05, M, nocc, no2, A, nocc, no2, m15, W, nocc, no2, nkc);
+            // x_occ = U W - 2 q y_i
+            wave_gemm(dev, false, 'N', 'N', npw_k, nocc, nocc, kOne, U, npw_k, us, W, nocc, no2, kZero, xp, npw_k, us, nkc);
+            parallel_for(dev, static_cast<i64>(nkc) * us, [=] __device__(i64 t) {
+              const int g = static_cast<int>(t % npw_k);
+              const int b = static_cast<int>((t / npw_k) % nocc);
+              const int j = static_cast<int>(t / us);
+              x[(static_cast<i64>(j) * nbq + b) * npw_q + g] =
+                  xp[t] - yk[(static_cast<i64>(j) * nv + static_cast<i64>(ii) * nocc + b) * npw_k + g] * tq;
+            });
+          }
         }
         // q = 0: the states of k are those of the converged ground state already
         if (sh.s != 0) {
@@ -419,6 +481,16 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
         }
       }
       const c64* pq = solver.psi();  // [nkc][nbq][npw_q], the first nocc occupied
+      if (ukq && sh.s > 0) {
+        c64* dst = ukq + static_cast<i64>(k0) * nocc * npw_k;
+        const int nbq_ = nbq;
+        parallel_for(dev, static_cast<i64>(nkc) * nocc * npw_k, [=] __device__(i64 t) {
+          const int g = static_cast<int>(t % npw_k);
+          const int b = static_cast<int>((t / npw_k) % nocc);
+          const int j = static_cast<int>(t / (static_cast<i64>(npw_k) * nocc));
+          dst[t] = pq[(static_cast<i64>(j) * nbq_ + b) * npw_k + g];
+        });
+      }
       const i64 pqs = static_cast<i64>(nbq) * npw_q;
 
       mark(res.t_eig);
@@ -530,7 +602,7 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
       };
       // y = Q y_k of the q = 0 pass when it is kept (else 0); then rounds of: the residual
       // r = -Q b - Q (H - eps) y in double precision, a correction from PCG in single precision to a
-      // 1e-5 reduction (iterative refinement; opt.mixed: 5 rounds on quartz, 8 with 1e-4), else PCG in
+      // 1e-6 reduction (iterative refinement; opt.mixed: one round for a shifted pass from H_k y0), else PCG in
       // double to cg_tol.
       const bool warm = y0 && sh.s != 0;
       if (warm) {
@@ -554,9 +626,36 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
       double rmax = 0.0;
       for (int round = 0;; ++round) {
         const bool have_y = warm || round > 0;
-        if (have_y) {
+        if (have_y && warm && round == 0 && hy0) {
+          // Q (H_k+q - eps) Q y0 = Q (H_k+q - eps) y0 up to the k+q states' residual times their overlap with
+          // y0 (O(q)); H_k+q y0 = H_k y0 + (T_k+q - T_k) y0 + (V_nl,k+q - V_nl,k) y0
+          ScopedTimer tm(dev, "NMR CG: residual from H_k y0");
+          const c64* y0c = y0 + static_cast<i64>(k0) * nv * npw_k;
+          const c64* hy0c = hy0 + static_cast<i64>(k0) * nv * npw_k;
+          const double* kin_k = basis.d_kin() + static_cast<i64>(k0) * npw_k;
+          const double* kq_ = kin_q;
+          const double* shf = d_shift;
+          const int npq = npw_q, nvv = nv;
+          parallel_for(dev, nkc * vs, [=] __device__(i64 i) {
+            const i64 v = i / npq;
+            const int g = static_cast<int>(i % npq);
+            const int j = static_cast<int>(v / nvv);
+            const double dt = kq_[static_cast<i64>(j) * npq + g] - kin_k[static_cast<i64>(j) * npq + g];
+            ap[i] = hy0c[i] + y0c[i] * (dt - shf[v]);
+            z[i] = y0c[i] * -1.0;
+          });
+          hq.add_projectors(nlq, y0c, ap, nv);
+          hq.add_projectors(*nlk, z, ap, nv);
+          project(ap);
+        } else if (have_y) {
           ScopedTimer tm(dev, "NMR CG: double residual");
-          apply_a(y, ap);
+          hq.apply(y, ap, nv);
+          if (hy0 && sh.s == 0) dev.copy(hy0 + static_cast<i64>(k0) * nv * npw_k, ap, nkc * vs * sizeof(c64));
+          const double* shf = d_shift;
+          const c64* yy = y;
+          const int npq = npw_q;
+          parallel_for(dev, nkc * vs, [=] __device__(i64 i) { ap[i] = ap[i] - yy[i] * shf[i / npq]; });
+          project(ap);
         }
         parallel_for(dev, nkc * vs, [=] __device__(i64 i) {
           r[i] = (bloc[i] + bnl[i]) * -1.0 - (have_y ? ap[i] : c64{0.0, 0.0});
@@ -581,7 +680,7 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
         });
         double rin = 0.0;
         it += projected_pcg<float>(dev, hq, nkc, nv, nocc, npw_q, pqf, pqs, d_shift, d_prec, kin_q, fidx_q, ef, rf, zf,
-                                   pf, apf, cbf, d_a, d_b, std::max(0.5 * opt.cg_tol, 1e-5 * rmax),
+                                   pf, apf, cbf, d_a, d_b, std::max(0.5 * opt.cg_tol, 1e-6 * rmax),
                                    std::min(80, opt.cg_max_iter - it), rin);
         parallel_for(dev, nkc * vs, [=] __device__(i64 i) {
           y[i] = y[i] + c64{static_cast<double>(ef[i].re), static_cast<double>(ef[i].im)};
@@ -591,7 +690,7 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
         // the single-precision recurrence residual rin stands for the true one when the correction was small:
         // its rounding, ~1e-6 |A e| ~ 1e-6 rmax, is then below the tolerance (the shifted passes from the
         // q = 0 response); else one more double-precision residual decides
-        if (rin <= 0.5 * opt.cg_tol && 1e-6 * rmax <= 0.25 * opt.cg_tol) {
+        if (rin <= 0.5 * opt.cg_tol && 1e-6 * rmax <= 0.25 * opt.cg_tol && !(hy0 && sh.s == 0)) {
           rmax = rin + 1e-6 * rmax;
           break;
         }

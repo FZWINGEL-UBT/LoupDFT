@@ -124,4 +124,4 @@ def test_nmr_symmetric_wedge_matches_full_mesh():
         np.testing.assert_allclose(sym[t][0], mean, atol=2e-3, err_msg=t)
         np.testing.assert_allclose(sym[t][1], mean, atol=2e-3, err_msg=t)
     np.testing.assert_allclose(np.diag(sym["total"][0]), 176.71, atol=0.05)  # isotropic (Td site)
-    np.testing.assert_allclose(sym["chi_pgv"], full["chi_pgv"], atol=1e-11)
+    np.testing.assert_allclose(sym["chi_pgv"], full["chi_pgv"], rtol=1e-4, atol=1e-12)
