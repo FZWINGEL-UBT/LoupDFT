@@ -45,7 +45,48 @@ GtoDf::DevBasis GtoDf::upload(HostBasis& h) {
   auto& ar = dev_.arena();
   d.c2s = ar.alloc<double>(cm.size());
   dev_.upload(d.c2s, cm.data(), cm.size() * sizeof(double));
+  // shells in function order: 2l + 1 spherical functions each (all Cartesian ones in a Cartesian basis)
+  const bool cart = d.nsph == d.ncart;
+  std::vector<int> st, cn;
+  for (const Shell& s : h.shells) {
+    const int np = cart ? ncart(s.l) : 2 * s.l + 1;
+    for (int j = 0; j < np; ++j) {
+      st.push_back(s.cart);
+      cn.push_back(ncart(s.l));
+    }
+  }
+  LDFT_REQUIRE(static_cast<int>(st.size()) == d.nsph,
+               "gto: " << st.size() << " spherical functions in the shells, " << d.nsph << " in cart2sph");
+  d.sph_start = ar.alloc<int>(d.nsph);
+  d.sph_cnt = ar.alloc<int>(d.nsph);
+  dev_.upload(d.sph_start, st.data(), st.size() * sizeof(int));
+  dev_.upload(d.sph_cnt, cn.data(), cn.size() * sizeof(int));
   return d;
+}
+
+void GtoDf::sph_axis(const DevBasis& b, int j0, int nj, int cbase, i64 na, i64 nouter, const double* in, i64 is_j,
+                     i64 is_o, double* out, i64 os_j, i64 os_o) {
+  const int* st = b.sph_start;
+  const int* cn = b.sph_cnt;
+  const double* t = b.c2s;
+  const i64 ldc = b.ncart;
+  parallel_for(dev_, na * nj * nouter, [=] __device__(i64 i) {
+    const i64 a = i % na, j = (i / na) % nj, o = i / (na * nj);
+    const i64 jj = j0 + j;
+    const int s = st[jj], n = cn[jj];
+    const double* col = t + jj * ldc + s;
+    const double* src = in + a + (s - cbase) * is_j + o * is_o;
+    double acc = 0.0;
+    for (int k = 0; k < n; ++k) acc += col[k] * src[k * is_j];
+    out[a + j * os_j + o * os_o] = acc;
+  });
+}
+
+void GtoDf::orb_to_sph(const double* cart, double* tmp, double* out, int cb) {
+  const i64 nco = orb_.ncart, ns = orb_.nsph;
+  // columns (second index) first: tmp[mu + nco (n + ns c)], then rows: out[m + ns (n + ns c)]
+  sph_axis(orb_, 0, static_cast<int>(ns), 0, nco, cb, cart, nco, nco * nco, tmp, nco, nco * ns);
+  sph_axis(orb_, 0, static_cast<int>(ns), 0, 1, ns * cb, tmp, 1, nco, out, 1, ns);
 }
 
 GtoDf::GtoDf(Device& dev, HostBasis orb, HostBasis aux) : dev_(dev), orb_h_(std::move(orb)), aux_h_(std::move(aux)) {
@@ -163,10 +204,7 @@ void GtoDf::build(const std::vector<double>& w) {
     const i64 sxc = static_cast<i64>(nco) * nco;
     coulomb_3c(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, static_cast<int>(tr.size()), x - c0 * sxc, 1,
                nco, sxc);
-    gemm_batched(dev_, 'N', 'N', nco, ns, nco, 1.0, x, nco, sxc, orb_.c2s, nco, 0, 0.0, y, nco,
-                 static_cast<i64>(nco) * ns, cb);
-    gemm_batched(dev_, 'T', 'N', ns, ns, nco, 1.0, orb_.c2s, nco, 0, y, nco, static_cast<i64>(nco) * ns, 0.0, z, ns,
-                 nn, cb);
+    orb_to_sph(x, y, z, cb);
     // spherical auxiliary functions of these shells: columns p0 .. p1 of the auxiliary c2s
     int p0 = 0, p1 = 0;
     for (int s = 0; s < s1; ++s) {
@@ -180,10 +218,9 @@ void GtoDf::build(const std::vector<double>& w) {
       p0 = c0;
       p1 = c0 + cb;
     }
-    // into B's layout: for each n, the rows m of z (stride nao^2 per auxiliary function) times the block of c2s
-    gemm_batched(dev_, 'N', 'N', ns, p1 - p0, cb, 1.0, z, static_cast<int>(nn), ns,
-                 aux_.c2s + static_cast<i64>(p0) * aux_.ncart + c0, aux_.ncart, 0, 0.0, b_ + static_cast<i64>(p0) * ns,
-                 ns, static_cast<i64>(ns) * nau, ns);
+    // into B's layout m + P nao + n nao naux, per auxiliary shell
+    sph_axis(aux_, p0, p1 - p0, c0, ns, ns, z, nn, ns, b_ + static_cast<i64>(p0) * ns, ns,
+             static_cast<i64>(ns) * nau);
     s0 = s1;
   }
   // B <- B_raw W^T for each n (an nao x naux block), in chunks of n
@@ -288,12 +325,7 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
   Triple* d_tr = ar.alloc<Triple>(2LL * nraw * nraw * std::max(1, aux_.nshell));
   std::vector<Triple> tr;
   const int iraised = orb_.nshell + aux_.nshell + 1;
-  auto to_sph = [&](const double* cart, double* out, int cb) {  // T^T X T per auxiliary function
-    gemm_batched(dev_, 'N', 'N', nco, ns, nco, 1.0, cart, nco, static_cast<i64>(nco) * nco, orb_.c2s, nco, 0, 0.0, t,
-                 nco, static_cast<i64>(nco) * ns, cb);
-    gemm_batched(dev_, 'T', 'N', ns, ns, nco, 1.0, orb_.c2s, nco, 0, t, nco, static_cast<i64>(nco) * ns, 0.0, out, ns,
-                 nn, cb);
-  };
+  auto to_sph = [&](const double* cart, double* out, int cb) { orb_to_sph(cart, t, out, cb); };
   int s0 = 0;
   while (s0 < aux_.nshell) {
     const int c0 = aux_h_.shells[s0].cart;
@@ -353,8 +385,7 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
         const double dy = R[3 * mu + y] - R[3 * nu + y], dz = R[3 * mu + zc] - R[3 * nu + zc];
         gg[i] = -0.5 * (dy * rz[i] - dz * ry[i]);
       });
-      gemm(dev_, 'N', 'N', static_cast<int>(nn), pb, cb, 1.0, g, static_cast<int>(nn),
-           aux_.c2s + static_cast<i64>(p0) * aux_.ncart + c0, aux_.ncart, 0.0, gs, static_cast<int>(nn));
+      sph_axis(aux_, p0, pb, c0, nn, 1, g, nn, 0, gs, nn, 0);
       gemm(dev_, 'N', 'N', static_cast<int>(nn), 1, pb, 1.0, gs, static_cast<int>(nn), cfit + p0, pb, 1.0,
            vj + static_cast<i64>(xx) * nn, static_cast<int>(nn));
       gemm_batched(dev_, 'N', 'N', ns, nocc, ns, 1.0, gs, ns, nn, co, ns, 0, 0.0, gc, ns, sbc, pb);

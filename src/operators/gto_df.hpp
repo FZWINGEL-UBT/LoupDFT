@@ -49,13 +49,23 @@ class GtoDf {
   // c_P = sum_mn B_P,mn d_mn (device naux)
   void fit_coeffs(const double* d, double* c);
 
- private:
   struct DevBasis {
     Shell* shells = nullptr;
     double *exps = nullptr, *coefs = nullptr, *c2s = nullptr;  // c2s: ncart x nsph column-major
+    int* sph_start = nullptr;  // per spherical function: its shell's first Cartesian function
+    int* sph_cnt = nullptr;    // per spherical function: its shell's Cartesian count
     int nshell = 0, ncart = 0, nsph = 0;
   };
+
   DevBasis upload(HostBasis& h);
+  // (public for the device lambdas)
+  // out[a + (j - j0) os_j + o os_o] = sum over the shell of j of c2s[c, j] in[a + (c - cbase) is_j + o is_o]
+  void sph_axis(const DevBasis& b, int j0, int nj, int cbase, i64 na, i64 nouter, const double* in, i64 is_j,
+                i64 is_o, double* out, i64 os_j, i64 os_o);
+  // T^T X T for cb column-major nco x nco orbital blocks (tmp: nco x nao x cb)
+  void orb_to_sph(const double* cart, double* tmp, double* out, int cb);
+
+ private:
 
   Device& dev_;
   HostBasis orb_h_, aux_h_;
