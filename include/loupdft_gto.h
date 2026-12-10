@@ -26,6 +26,15 @@ int ldft_gto_build_df(ldft_gto* g, const double* w);
 int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j);
 /* K of the density X Y^T: sum_P (B_P X)(B_P Y)^T. */
 int ldft_gto_exchange(ldft_gto* g, const double* x, const double* y, int ncol, double* k);
+/* The XC grid: points npoints x 4 (x, y, z, weight; Bohr), centres nao x 3 (each AO's atom). block: points per
+ * batch (0: from the free memory). Replaces the previous grid (its memory is kept: set it once). */
+int ldft_gto_set_grid(ldft_gto* g, int npoints, const double* points, const double* centres, int block);
+/* V_xc[D] of a closed-shell density (kind 0 Slater + PW92, 1 PBE; exchange and correlation scaled), E_xc and
+ * the grid's electron count. */
+int ldft_gto_vxc(ldft_gto* g, int kind, double x_scale, double c_scale, const double* d, double* v, double* exc,
+                 double* nelec);
+/* The GIAO XC term (3 x nao x nao, antisymmetric; each column-major). */
+int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, const double* d, double* v);
 
 #ifdef __cplusplus
 }

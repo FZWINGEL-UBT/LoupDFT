@@ -38,7 +38,7 @@ class DensityFit:
     (spherical functions; PySCF's AO order). B = W (Q|mn) with W the pseudo-inverse square root of the metric
     over eigenvalues above `lindep` (PySCF's linear-dependence threshold)."""
 
-    def __init__(self, mol, auxmol, arena_gib=None, lindep=1e-9):
+    def __init__(self, mol, auxmol, arena_gib=None, lindep=1e-9, grid_gib=1.0):
         import ctypes
 
         from ._lib import check, lib
@@ -50,7 +50,7 @@ class DensityFit:
         self.nao, self.naux = c2s.shape[1], a2s.shape[1]
         if arena_gib is None:
             need = 8.0 * self.naux * self.nao ** 2 * 1.6 + 8.0 * self.naux ** 2 * 3 + 2e8
-            arena_gib = need / 2 ** 30
+            arena_gib = need / 2 ** 30 + grid_gib
         h = ctypes.c_void_p()
         self._keep = (si, sd, e, c, ai, ad, ae, ac, c2s, a2s)
         check(lib().ldft_gto_create(len(si), _ptr(si, "i"), _ptr(sd), _ptr(e), _ptr(c), _ptr(c2s), self.nao,
@@ -92,3 +92,37 @@ class DensityFit:
     def get_k(self, dm):
         """K of any density matrix (D = D I^T; nao columns)."""
         return self.get_k_factors(dm, np.eye(self.nao))
+
+    _KINDS = {"lda": 0, "pbe": 1}
+
+    def set_grid(self, coords, weights, block=0):
+        """XC grid (Bohr), e.g. PySCF's grids.coords / grids.weights."""
+        import ctypes
+
+        from ._lib import check, lib
+        pts = np.ascontiguousarray(np.column_stack([coords, weights]), float)
+        cen = np.ascontiguousarray(self.mol.atom_coords()[[int(s.split()[0]) for s in self.mol.ao_labels()]])
+        check(lib().ldft_gto_set_grid(self._h, len(pts), _ptr(pts), _ptr(cen), ctypes.c_int(block)))
+
+    def vxc(self, dm, kind="pbe", x_scale=1.0, c_scale=1.0):
+        """(E_xc, electrons, V_xc) of a closed-shell density."""
+        import ctypes
+
+        from ._lib import check, lib
+        d = np.asfortranarray(dm, float)
+        v = np.zeros((self.nao, self.nao), order="F")
+        exc, nel = ctypes.c_double(), ctypes.c_double()
+        check(lib().ldft_gto_vxc(self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale),
+                                 _ptr(d), _ptr(v), ctypes.byref(exc), ctypes.byref(nel)))
+        return exc.value, nel.value, np.ascontiguousarray(v)
+
+    def vxc_giao(self, dm, kind="pbe", x_scale=1.0, c_scale=1.0):
+        """The GIAO XC term (3, nao, nao), antisymmetric."""
+        import ctypes
+
+        from ._lib import check, lib
+        d = np.asfortranarray(dm, float)
+        v = np.zeros((3, self.nao, self.nao))
+        check(lib().ldft_gto_vxc_giao(self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale),
+                                      _ptr(d), _ptr(v)))
+        return np.ascontiguousarray(v.transpose(0, 2, 1))  # each block column-major

@@ -6,12 +6,15 @@
 #include "core/device.hpp"
 #include "loupdft_gto.h"
 #include "operators/gto_df.hpp"
+#include "operators/gto_grid.hpp"
 
 using namespace ldft;
 
 struct ldft_gto {
   std::unique_ptr<Device> dev;
   std::unique_ptr<gto::GtoDf> df;
+  std::unique_ptr<gto::GtoGrid> grid;
+  gto::HostBasis orb;  // Cartesian offsets set
   double* d_mat = nullptr;  // nao x nao scratch (persistent)
   double* d_out = nullptr;
 };
@@ -52,7 +55,13 @@ int ldft_gto_create(int nshell, const int* shell_int, const double* shell_dbl, c
   return guarded([&] {
     auto g = std::make_unique<ldft_gto>();
     g->dev = std::make_unique<Device>(static_cast<std::size_t>(arena_gib * (1ULL << 30)));
-    g->df = std::make_unique<gto::GtoDf>(*g->dev, host_basis(nshell, shell_int, shell_dbl, exps, coefs, c2s, nao),
+    g->orb = host_basis(nshell, shell_int, shell_dbl, exps, coefs, c2s, nao);
+    int nc = 0;
+    for (auto& x : g->orb.shells) {
+      x.cart = nc;
+      nc += (x.l + 1) * (x.l + 2) / 2;
+    }
+    g->df = std::make_unique<gto::GtoDf>(*g->dev, g->orb,
                                          host_basis(nauxshell, aux_int, aux_dbl, aux_exps, aux_coefs, aux_c2s, naux));
     const i64 nn = static_cast<i64>(nao) * nao;
     g->d_mat = g->dev->arena().alloc<double>(nn);
@@ -98,6 +107,41 @@ int ldft_gto_exchange(ldft_gto* g, const double* x, const double* y, int ncol, d
     g->dev->zero(g->d_out, nn * sizeof(double));
     g->df->exchange(dx, dy, ncol, g->d_out);
     g->dev->download(k, g->d_out, nn * sizeof(double));
+  });
+}
+
+int ldft_gto_set_grid(ldft_gto* g, int npoints, const double* points, const double* centres, int block) {
+  return guarded([&] {
+    const int nao = g->orb.nsph;
+    g->grid.reset();
+    g->grid = std::make_unique<gto::GtoGrid>(*g->dev, g->orb.shells, g->orb.exps, g->orb.coefs, g->orb.c2s, nao,
+                                             std::vector<double>(centres, centres + 3LL * nao),
+                                             std::vector<double>(points, points + 4LL * npoints), block);
+  });
+}
+
+int ldft_gto_vxc(ldft_gto* g, int kind, double x_scale, double c_scale, const double* d, double* v, double* exc,
+                 double* nelec) {
+  return guarded([&] {
+    LDFT_REQUIRE(g->grid, "gto: no grid");
+    const i64 nn = static_cast<i64>(g->df->nao()) * g->df->nao();
+    g->dev->upload(g->d_mat, d, nn * sizeof(double));
+    const auto r = g->grid->vxc({kind, x_scale, c_scale}, g->d_mat, g->d_out);
+    g->dev->download(v, g->d_out, nn * sizeof(double));
+    *exc = r.first;
+    *nelec = r.second;
+  });
+}
+
+int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, const double* d, double* v) {
+  return guarded([&] {
+    LDFT_REQUIRE(g->grid, "gto: no grid");
+    const i64 nn = static_cast<i64>(g->df->nao()) * g->df->nao();
+    ArenaScope sc(g->dev->arena());
+    double* dv = g->dev->arena().alloc<double>(3 * nn);
+    g->dev->upload(g->d_mat, d, nn * sizeof(double));
+    g->grid->vxc_giao({kind, x_scale, c_scale}, g->d_mat, dv);
+    g->dev->download(v, dv, 3 * nn * sizeof(double));
   });
 }
 

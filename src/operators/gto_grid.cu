@@ -1,0 +1,247 @@
+// Layer 3 (operators): XC on a molecular grid over a Gaussian basis (gto_grid.hpp).
+#include "operators/gto_grid.hpp"
+
+#include <algorithm>
+
+#include "core/arena.hpp"
+#include "core/error.hpp"
+#include "core/parallel_for.cuh"
+#include "numerics/blas.hpp"
+#include "operators/xc_generated.hpp"
+
+namespace ldft::gto {
+namespace {
+
+void gemm(const Device& dev, char ta, char tb, int m, int n, int k, double alpha, const double* a, int lda,
+          const double* b, int ldb, double beta, double* c, int ldc) {
+  gemm_batched(dev, ta, tb, m, n, k, alpha, a, lda, 0, b, ldb, 0, beta, c, ldc, 0, 1);
+}
+
+// energy density per volume and its derivatives by rho and by sigma = |grad rho|^2 (closed shell)
+__device__ inline void xc_eval(GtoXc xc, double rho, double sigma, double& e, double& vr, double& vs) {
+  e = vr = vs = 0.0;
+  if (rho <= 1e-25) return;
+  if (sigma < 0.0) sigma = 0.0;
+  double ex, dx, sx = 0.0, ec, dc, sc = 0.0;
+  if (xc.kind == kGtoLda) {
+    xcg_lda_x(rho, ex, dx);
+    xcg_lda_c_pw_u(rho, ec, dc);
+  } else {
+    xcg_gga_x_pbe(rho, sigma, ex, dx, sx);
+    xcg_gga_c_pbe_u(rho, sigma, ec, dc, sc);
+  }
+  e = xc.x_scale * ex + xc.c_scale * ec;
+  vr = xc.x_scale * dx + xc.c_scale * dc;
+  vs = xc.x_scale * sx + xc.c_scale * sc;
+}
+
+// Per point of a block: rho, grad rho and the weighted potential factors v[0] = w vrho,
+// v[1 + a] = w 2 vsigma d_a rho (zero for LDA); ew = w e, nw = w rho.
+void density_and_potential(Device& dev, const GtoXc& xc, int n, int nao, const double* phi, const double* x,
+                           const double* pts, double* v, double* ew, double* nw) {
+  const i64 ld = 4LL * n;
+  parallel_for(dev, n, [=] __device__(i64 g) {
+    double r = 0.0, gr[3] = {0.0, 0.0, 0.0};
+    for (int m = 0; m < nao; ++m) {
+      const double xm = x[static_cast<i64>(m) * n + g];
+      const double* pm = phi + m * ld;
+      r += pm[g] * xm;
+      gr[0] += pm[n + g] * xm;
+      gr[1] += pm[2 * n + g] * xm;
+      gr[2] += pm[3 * n + g] * xm;
+    }
+    for (int a = 0; a < 3; ++a) gr[a] *= 2.0;
+    const double sigma = gr[0] * gr[0] + gr[1] * gr[1] + gr[2] * gr[2];
+    double e, vr, vs;
+    xc_eval(xc, r, sigma, e, vr, vs);
+    const double w = pts[4 * g + 3];
+    v[g] = w * vr;
+    for (int a = 0; a < 3; ++a) v[(a + 1) * static_cast<i64>(n) + g] = 2.0 * w * vs * gr[a];
+    ew[g] = w * e;
+    nw[g] = w * r;
+  });
+}
+
+}  // namespace
+
+GtoGrid::GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vector<double>& exps,
+                 const std::vector<double>& coefs, const std::vector<double>& c2s, int nao,
+                 const std::vector<double>& centres, const std::vector<double>& points, int block)
+    : dev_(dev), nshell_(static_cast<int>(shells.size())), nao_(nao), npoints_(static_cast<int>(points.size() / 4)) {
+  for (const Shell& s : shells) ncart_ = std::max(ncart_, s.cart + (s.l + 1) * (s.l + 2) / 2);
+  LDFT_REQUIRE(static_cast<i64>(c2s.size()) == static_cast<i64>(ncart_) * nao, "GtoGrid: cart2sph size");
+  auto& ar = dev_.arena();
+  auto send = [&](const std::vector<double>& h) {
+    double* p = ar.alloc<double>(std::max<std::size_t>(h.size(), 1));
+    dev_.upload(p, h.data(), h.size() * sizeof(double));
+    return p;
+  };
+  shells_ = ar.alloc<Shell>(nshell_);
+  dev_.upload(shells_, shells.data(), nshell_ * sizeof(Shell));
+  exps_ = send(exps);
+  coefs_ = send(coefs);
+  std::vector<double> cm(c2s.size());  // column-major ncart x nao
+  for (int i = 0; i < ncart_; ++i)
+    for (int j = 0; j < nao; ++j) cm[static_cast<i64>(j) * ncart_ + i] = c2s[static_cast<i64>(i) * nao + j];
+  c2s_ = send(cm);
+  centres_ = send(centres);
+  points_ = send(points);
+  if (block <= 0) {
+    const double room = static_cast<double>(ar.capacity() - ar.used());
+    const double per = 8.0 * (4.0 * ncart_ + 13.0 * nao_ + 16.0);
+    block = static_cast<int>(std::min(16384.0, std::max(128.0, 0.4 * room / per)));
+  }
+  block_ = std::min(block, std::max(npoints_, 1));
+}
+
+void GtoGrid::eval_ao(int p0, int n, double* phi_cart, double* phi) {
+  const Shell* sh = shells_;
+  const double *ex = exps_, *cf = coefs_, *pts = points_ + 4LL * p0;
+  const i64 ld = 4LL * n;
+  parallel_for(dev_, static_cast<i64>(n) * nshell_, [=] __device__(i64 i) {
+    const int g = static_cast<int>(i % n), s = static_cast<int>(i / n);
+    const Shell S = sh[s];
+    const double dx = pts[4 * g] - S.center[0], dy = pts[4 * g + 1] - S.center[1], dz = pts[4 * g + 2] - S.center[2];
+    const double r2 = dx * dx + dy * dy + dz * dz;
+    double R = 0.0, D = 0.0;  // radial part and its derivative factor: d R / d x = D x
+    for (int p = 0; p < S.nprim; ++p) {
+      const double a = ex[S.prim + p], ar2 = a * r2;
+      if (ar2 > 60.0) continue;
+      const double t = cf[S.prim + p] * exp(-ar2);
+      R += t;
+      D -= 2.0 * a * t;
+    }
+    R *= S.fac;
+    D *= S.fac;
+    const int l = S.l;
+    int m = 0;
+    for (int ii = l; ii >= 0; --ii)
+      for (int jj = l - ii; jj >= 0; --jj, ++m) {
+        const int kk = l - ii - jj;
+        // monomial and its lower powers
+        double px = 1.0, py = 1.0, pz = 1.0, qx = 0.0, qy = 0.0, qz = 0.0;  // x^i, i x^(i-1)
+        for (int k = 0; k < ii; ++k) {
+          qx = qx * dx + px;
+          px *= dx;
+        }
+        for (int k = 0; k < jj; ++k) {
+          qy = qy * dy + py;
+          py *= dy;
+        }
+        for (int k = 0; k < kk; ++k) {
+          qz = qz * dz + pz;
+          pz *= dz;
+        }
+        const double mono = px * py * pz;
+        double* o = phi_cart + static_cast<i64>(S.cart + m) * ld + g;
+        o[0] = mono * R;
+        o[n] = (qx * py * pz) * R + mono * D * dx;
+        o[2 * n] = (px * qy * pz) * R + mono * D * dy;
+        o[3 * n] = (px * py * qz) * R + mono * D * dz;
+      }
+  });
+  gemm(dev_, 'N', 'N', static_cast<int>(ld), nao_, ncart_, 1.0, phi_cart, static_cast<int>(ld), c2s_, ncart_, 0.0, phi,
+       static_cast<int>(ld));
+}
+
+std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* d, double* v) {
+  auto& ar = dev_.arena();
+  ArenaScope sc(ar);
+  const int nb = block_, nao = nao_;
+  double* phic = ar.alloc<double>(4LL * nb * ncart_);
+  double* phi = ar.alloc<double>(4LL * nb * nao);
+  double* x = ar.alloc<double>(static_cast<i64>(nb) * nao);
+  double* w = ar.alloc<double>(static_cast<i64>(nb) * nao);
+  double* pv = ar.alloc<double>(4LL * nb);
+  double* ew = ar.alloc<double>(nb);
+  double* nw = ar.alloc<double>(nb);
+  double* acc = ar.alloc_zero<double>(static_cast<i64>(nao) * nao);
+  double exc = 0.0, nel = 0.0;
+  for (int p0 = 0; p0 < npoints_; p0 += nb) {
+    const int n = std::min(nb, npoints_ - p0);
+    const i64 ld = 4LL * n;
+    eval_ao(p0, n, phic, phi);
+    gemm(dev_, 'N', 'N', n, nao, nao, 1.0, phi, static_cast<int>(ld), d, nao, 0.0, x, n);
+    density_and_potential(dev_, xc, n, nao, phi, x, points_ + 4LL * p0, pv, ew, nw);
+    const double* ph = phi;
+    const double* vv = pv;
+    double* ww = w;
+    parallel_for(dev_, static_cast<i64>(n) * nao, [=] __device__(i64 i) {
+      const i64 g = i % n, m = i / n;
+      const double* pm = ph + m * ld;
+      ww[i] = 0.5 * vv[g] * pm[g] + vv[n + g] * pm[n + g] + vv[2 * n + g] * pm[2 * n + g] + vv[3 * n + g] * pm[3 * n + g];
+    });
+    gemm(dev_, 'T', 'N', nao, nao, n, 1.0, phi, static_cast<int>(ld), w, n, 1.0, acc, nao);
+    const double* e1 = ew;
+    const double* n1 = nw;
+    const auto s = reduce_sum<2>(dev_, n, [=] __device__(i64 g, double* a) {
+      a[0] += e1[g];
+      a[1] += n1[g];
+    });
+    exc += s[0];
+    nel += s[1];
+  }
+  const double* a = acc;
+  parallel_for(dev_, static_cast<i64>(nao) * nao, [=] __device__(i64 i) {
+    const i64 r = i % nao, c = i / nao;
+    v[i] = a[i] + a[r * nao + c];
+  });
+  return {exc, nel};
+}
+
+void GtoGrid::vxc_giao(const GtoXc& xc, const double* d, double* v) {
+  auto& ar = dev_.arena();
+  ArenaScope sc(ar);
+  const int nb = block_, nao = nao_;
+  const bool gga = xc.kind != kGtoLda;
+  double* phic = ar.alloc<double>(4LL * nb * ncart_);
+  double* phi = ar.alloc<double>(4LL * nb * nao);
+  double* x = ar.alloc<double>(static_cast<i64>(nb) * nao);
+  double* lhs = ar.alloc<double>(4LL * nb * nao);
+  double* pv = ar.alloc<double>(4LL * nb);
+  double* ew = ar.alloc<double>(nb);
+  double* nw = ar.alloc<double>(nb);
+  double* acc = ar.alloc_zero<double>(3LL * nao * nao);
+  const double* R = centres_;
+  for (int p0 = 0; p0 < npoints_; p0 += nb) {
+    const int n = std::min(nb, npoints_ - p0);
+    const i64 ld = 4LL * n;
+    eval_ao(p0, n, phic, phi);
+    gemm(dev_, 'N', 'N', n, nao, nao, 1.0, phi, static_cast<int>(ld), d, nao, 0.0, x, n);
+    density_and_potential(dev_, xc, n, nao, phi, x, points_ + 4LL * p0, pv, ew, nw);
+    const double* ph = phi;
+    const double* vv = pv;
+    const double* pts = points_ + 4LL * p0;
+    double* L = lhs;
+    for (int xx = 0; xx < 3; ++xx) {
+      const int y = (xx + 1) % 3, z = (xx + 2) % 3;
+      parallel_for(dev_, static_cast<i64>(n) * nao, [=] __device__(i64 i) {
+        const i64 g = i % n, m = i / n;
+        const double* pm = ph + m * ld;
+        const double* Rm = R + 3 * m;
+        const double rxr = 0.5 * (Rm[y] * pts[4 * g + z] - Rm[z] * pts[4 * g + y]);
+        double* lm = L + m * ld;
+        double l0 = rxr * pm[g] * vv[g];
+        if (gga) {
+          for (int a = 0; a < 3; ++a) {
+            l0 += rxr * pm[(a + 1) * n + g] * vv[(a + 1) * n + g];
+            lm[(a + 1) * n + g] = rxr * pm[g] * vv[(a + 1) * n + g];
+          }
+          // d_a (R_m x r)_x / 2 = eps_xya R_m,y / 2
+          l0 += 0.5 * (Rm[y] * vv[(z + 1) * n + g] - Rm[z] * vv[(y + 1) * n + g]) * pm[g];
+        }
+        lm[g] = l0;
+      });
+      gemm(dev_, 'T', 'N', nao, nao, gga ? static_cast<int>(ld) : n, 1.0, lhs, static_cast<int>(ld), phi,
+           static_cast<int>(ld), 1.0, acc + static_cast<i64>(xx) * nao * nao, nao);
+    }
+  }
+  const double* a = acc;
+  const i64 nn = static_cast<i64>(nao) * nao;
+  parallel_for(dev_, 3 * nn, [=] __device__(i64 i) {
+    const i64 k = i / nn, j = i % nn, r = j % nao, c = j / nao;
+    v[i] = a[i] - a[k * nn + r * nao + c];
+  });
+}
+
+}  // namespace ldft::gto

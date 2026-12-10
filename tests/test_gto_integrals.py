@@ -83,3 +83,28 @@ def test_density_fitted_jk_matches_pyscf(basis, aux):
     y = rng.standard_normal((n, 5))
     vk = df.df_jk.get_jk(dfobj, x @ y.T, hermi=0)[1]
     np.testing.assert_allclose(fit.get_k_factors(x, y), vk, atol=1e-10 * np.abs(vk).max())
+
+
+@pytest.mark.parametrize("kind,xc,xs", [("lda", "lda,pw_mod", 1.0), ("pbe", "pbe,pbe", 1.0), ("pbe", "0.75*pbe,pbe", 0.75)])
+def test_grid_xc_matches_pyscf(kind, xc, xs):
+    from pyscf import df, dft, gto
+
+    from loupdft.gto import DensityFit
+    from loupdft.molecular_nmr import vxc_giao
+
+    mol = gto.M(atom="O 0 0 0.12; H 0 0.76 -0.47; H 0.1 -0.76 -0.47", basis="cc-pvtz", verbose=0)
+    mf = dft.RKS(mol, xc=xc)
+    mf.grids.level = 2
+    mf.conv_tol = 1e-9
+    mf.kernel()
+    dm = mf.make_rdm1()
+    fit = DensityFit(mol, df.addons.make_auxmol(mol, "cc-pvtz-jkfit"))
+    fit.set_grid(mf.grids.coords, mf.grids.weights, block=3000)  # several blocks
+    exc, nel, v = fit.vxc(dm, kind, x_scale=xs)
+    nel_ref, exc_ref, v_ref = mf._numint.nr_rks(mol, mf.grids, xc, dm)
+    assert abs(nel - nel_ref) < 1e-10
+    assert abs(exc - exc_ref) < 1e-10
+    np.testing.assert_allclose(v, v_ref, atol=1e-10)
+    g = fit.vxc_giao(dm, kind, x_scale=xs)
+    g_ref = vxc_giao(mf, dm)
+    np.testing.assert_allclose(g, g_ref, atol=1e-10 * max(1.0, np.abs(g_ref).max()))
