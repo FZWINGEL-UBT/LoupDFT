@@ -191,3 +191,15 @@ def test_exchange_right_matches_factored():
         ref = fit.get_k_factors(x, y)
         np.testing.assert_allclose(k[s], ref, atol=1e-12 * np.abs(ref).max())
         np.testing.assert_allclose(ka[s], ref - ref.T, atol=1e-12 * np.abs(ref).max())
+
+
+def test_shielding_device_native_matches_cpu_df():
+    """shielding(device='native') (coarse-grid start, SCF gradient 1e-7) against device='cpu' with the same basis."""
+    from loupdft.molecular_nmr import shielding
+
+    syms = ["O", "H", "H"]
+    pos = [[0, 0, 0.12], [0, 0.76, -0.47], [0.1, -0.76, -0.47]]
+    kw = dict(xc="pbe0", basis="cc-pvtz", auxbasis="cc-pvtz-jkfit", grid_level=3)
+    s_nat, iso_nat = shielding(syms, pos, device="native", **kw)
+    s_cpu, iso_cpu = shielding(syms, pos, device="cpu", **kw)
+    np.testing.assert_allclose(s_nat, s_cpu, atol=2e-3)
