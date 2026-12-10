@@ -304,7 +304,8 @@ class System:
         check(lib().ldft_system_derivatives(self._h, 1, 1))
         return {**self._force_terms(), **self._stress_terms()}
 
-    def nmr(self, q: float = 0.01, projector: str = "smooth", cg_tol: float = 1e-7, time_reversal: bool = True) -> dict:
+    def nmr(self, q: float = 0.01, projector: str = "smooth", cg_tol: float = 1e-7, time_reversal: bool = True,
+            eig_tol: float = 0.0) -> dict:
         """NMR shielding tensors (GIPAW, Pickard and Mauri 2001) of the last SCF state, in ppm.
 
         Norm-conserving data sets with GIPAW reconstruction, one spin, complex wavefunctions and no symmetry
@@ -314,7 +315,7 @@ class System:
 
         Build the system with nmr=1 to size its device memory for this (all k-points in one pass)."""
         check(lib().ldft_system_nmr(self._h, ctypes.c_double(q), projector.encode(), ctypes.c_double(cg_tol),
-                                    ctypes.c_int(int(time_reversal))))
+                                    ctypes.c_int(int(time_reversal)), ctypes.c_double(eig_tol)))
         nat = len(self.atom_species)
         out = {t: self.array("nmr_" + t, np.float64, (nat, 3, 3)) for t in ("total", "bare", "para", "dia")}
         out["core"] = self.array("nmr_core", np.float64, (nat,))

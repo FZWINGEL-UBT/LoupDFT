@@ -99,8 +99,10 @@ int ldft_system_derivatives(ldft_system* s, int forces, int stress);
  * eigensolver steps, 1 if the shifted passes started from the q = 0 response, k-points per pass, 1 if time reversal
  * halved the passes, mixed-precision refinement rounds). q in
  * 1/Bohr, projector "smooth" (default), "step" or
- * "single" (one projector per channel; the last two for tests of the reconstruction). */
-int ldft_system_nmr(ldft_system* s, double q, const char* projector, double cg_tol, int time_reversal);
+ * "single" (one projector per channel; the last two for tests of the reconstruction); time_reversal: only the
+ * +q passes when the k-set allows (results unchanged); eig_tol: residual of the k+q states (0: 1e-8). */
+int ldft_system_nmr(ldft_system* s, double q, const char* projector, double cg_tol, int time_reversal,
+                    double eig_tol);
 
 /* After commit: new fractional positions [natoms][3] of the same atoms in the same cell. Basis, transforms
  * and the electronic state stay; the next ldft_system_scf starts from the wavefunctions and the density it

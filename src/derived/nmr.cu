@@ -101,12 +101,14 @@ int projected_pcg(Device& dev, Hamiltonian& hq, int nkc, int nv, int nocc, int n
   const i64 vs = static_cast<i64>(nv) * npw, nvec = static_cast<i64>(nkc) * nv, n = nkc * vs;
   const C one{1, 0}, zero{0, 0}, mone{-1, 0};
   auto project = [&](C* v) {
+    ScopedTimer tm(dev, "NMR CG: project (GEMM)");
     wave_gemm(dev, false, 'C', 'N', nocc, nv, npw, one, pq, npw, pqs, v, npw, vs, zero, cbuf, nocc,
               static_cast<i64>(nocc) * nv, nkc);
     wave_gemm(dev, false, 'N', 'N', npw, nv, nocc, mone, pq, npw, pqs, cbuf, nocc, static_cast<i64>(nocc) * nv, one,
               v, npw, vs, nkc);
   };
   auto precondition = [&](const C* in, C* out) {
+    ScopedTimer tm(dev, "NMR CG: precondition");
     parallel_for(dev, n, [=] __device__(i64 i) {
       const i64 v = i / npw;
       const int g = static_cast<int>(i % npw);
@@ -121,54 +123,62 @@ int projected_pcg(Device& dev, Hamiltonian& hq, int nkc, int nv, int nocc, int n
   };
   auto apply_a = [&](const C* in, C* out) {
     hq.apply(in, out, nv);
+    ScopedTimer tm(dev, "NMR CG: shift");
     parallel_for(dev, n, [=] __device__(i64 i) { out[i] = out[i] - in[i] * static_cast<R>(d_shift[i / npw]); });
     project(out);
   };
-  auto dot = [&](const C* a, const C* b, std::vector<double>& out) {
+  // per-vector dot products Re <a|b> into a device array
+  auto dot = [&](const C* a, const C* b, double* out) {
+    ScopedTimer tm(dev, "NMR CG: dots");
     reduce_rows(dev, nvec, npw, [=] __device__(i64 v, i64 g) {
       const C xa = a[v * npw + g], xb = b[v * npw + g];
       return static_cast<double>(xa.re) * xb.re + static_cast<double>(xa.im) * xb.im;
-    }, d_a);
-    out.resize(nvec);
-    dev.download(out.data(), d_a, nvec * sizeof(double));
+    }, out);
   };
+  // the step lengths and the conjugation coefficients stay on the device; the host reads only the residual
+  // norms, once per step, for the stopping test
+  ArenaScope scope(dev.arena());
+  double* rz = dev.arena().alloc<double>(nvec);
+  double* rzn = dev.arena().alloc<double>(nvec);
+  double* rr = dev.arena().alloc<double>(nvec);
+  double* pap = dev.arena().alloc<double>(nvec);
+  std::vector<double> rr_host(nvec);
+  auto residual_max = [&] {
+    dev.download(rr_host.data(), rr, nvec * sizeof(double));
+    double m = 0.0;
+    for (double v : rr_host) m = std::max(m, v);
+    return std::sqrt(m);
+  };
+  (void)d_a;
+  (void)d_b;
   precondition(r, z);
   project(z);
   dev.copy(p, z, n * sizeof(C));
-  std::vector<double> rz, rr, pap, rzn, alpha(nvec), beta(nvec);
   dot(r, z, rz);
   dot(r, r, rr);
-  rmax = 0.0;
-  for (double v : rr) rmax = std::max(rmax, std::sqrt(v));
+  rmax = residual_max();
   int it = 0;
   for (; it < max_it && rmax > tol; ++it) {
     apply_a(p, ap);
     dot(p, ap, pap);
-    for (i64 v = 0; v < nvec; ++v) alpha[v] = (pap[v] > 0.0 && rr[v] > 0.0) ? rz[v] / pap[v] : 0.0;
-    dev.upload(d_b, alpha.data(), nvec * sizeof(double));
-    {
-      const double* al = d_b;
-      parallel_for(dev, n, [=] __device__(i64 i) {
-        const R a = static_cast<R>(al[i / npw]);
-        x[i] = x[i] + p[i] * a;
-        r[i] = r[i] - ap[i] * a;
-      });
-    }
+    parallel_for(dev, n, [=] __device__(i64 i) {
+      const i64 v = i / npw;
+      const double al = (pap[v] > 0.0 && rr[v] > 0.0) ? rz[v] / pap[v] : 0.0;
+      const R a = static_cast<R>(al);
+      x[i] = x[i] + p[i] * a;
+      r[i] = r[i] - ap[i] * a;
+    });
     precondition(r, z);
     project(z);
     dot(r, z, rzn);
     dot(r, r, rr);
-    rmax = 0.0;
-    for (i64 v = 0; v < nvec; ++v) {
-      beta[v] = rz[v] != 0.0 ? rzn[v] / rz[v] : 0.0;
-      rz[v] = rzn[v];
-      rmax = std::max(rmax, std::sqrt(rr[v]));
-    }
-    dev.upload(d_b, beta.data(), nvec * sizeof(double));
-    {
-      const double* be = d_b;
-      parallel_for(dev, n, [=] __device__(i64 i) { p[i] = z[i] + p[i] * static_cast<R>(be[i / npw]); });
-    }
+    parallel_for(dev, n, [=] __device__(i64 i) {
+      const i64 v = i / npw;
+      const double be = rz[v] != 0.0 ? rzn[v] / rz[v] : 0.0;
+      p[i] = z[i] + p[i] * static_cast<R>(be);
+    });
+    std::swap(rz, rzn);
+    rmax = residual_max();
   }
   return it;
 }
@@ -520,7 +530,8 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
       };
       // y = Q y_k of the q = 0 pass when it is kept (else 0); then rounds of: the residual
       // r = -Q b - Q (H - eps) y in double precision, a correction from PCG in single precision to a
-      // 1e-4 reduction (iterative refinement; opt.mixed), else PCG in double to cg_tol.
+      // 1e-5 reduction (iterative refinement; opt.mixed: 5 rounds on quartz, 8 with 1e-4), else PCG in
+      // double to cg_tol.
       const bool warm = y0 && sh.s != 0;
       if (warm) {
         dev.copy(y, y0 + static_cast<i64>(k0) * nv * npw_k, nkc * vs * sizeof(c64));
@@ -543,7 +554,10 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
       double rmax = 0.0;
       for (int round = 0;; ++round) {
         const bool have_y = warm || round > 0;
-        if (have_y) apply_a(y, ap);
+        if (have_y) {
+          ScopedTimer tm(dev, "NMR CG: double residual");
+          apply_a(y, ap);
+        }
         parallel_for(dev, nkc * vs, [=] __device__(i64 i) {
           r[i] = (bloc[i] + bnl[i]) * -1.0 - (have_y ? ap[i] : c64{0.0, 0.0});
         });
@@ -567,13 +581,20 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
         });
         double rin = 0.0;
         it += projected_pcg<float>(dev, hq, nkc, nv, nocc, npw_q, pqf, pqs, d_shift, d_prec, kin_q, fidx_q, ef, rf, zf,
-                                   pf, apf, cbf, d_a, d_b, std::max(0.5 * opt.cg_tol, 1e-4 * rmax),
+                                   pf, apf, cbf, d_a, d_b, std::max(0.5 * opt.cg_tol, 1e-5 * rmax),
                                    std::min(80, opt.cg_max_iter - it), rin);
         parallel_for(dev, nkc * vs, [=] __device__(i64 i) {
           y[i] = y[i] + c64{static_cast<double>(ef[i].re), static_cast<double>(ef[i].im)};
         });
         project(y);
         ++res.cg_rounds;
+        // the single-precision recurrence residual rin stands for the true one when the correction was small:
+        // its rounding, ~1e-6 |A e| ~ 1e-6 rmax, is then below the tolerance (the shifted passes from the
+        // q = 0 response); else one more double-precision residual decides
+        if (rin <= 0.5 * opt.cg_tol && 1e-6 * rmax <= 0.25 * opt.cg_tol) {
+          rmax = rin + 1e-6 * rmax;
+          break;
+        }
       }
       res.cg_iterations = std::max(res.cg_iterations, it);
       if (y0 && sh.s == 0) dev.copy(y0 + static_cast<i64>(k0) * nv * npw_k, y, nkc * vs * sizeof(c64));
