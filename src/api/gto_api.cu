@@ -145,4 +145,22 @@ int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, con
   });
 }
 
+int ldft_gto_giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres, double* vj,
+                     double* vk) {
+  return guarded([&] {
+    const int n = g->df->nao();
+    const i64 nn = static_cast<i64>(n) * n;
+    ArenaScope sc(g->dev->arena());
+    auto& ar = g->dev->arena();
+    double* dco = ar.alloc<double>(static_cast<i64>(n) * nocc);
+    double* dvj = ar.alloc<double>(3 * nn);
+    double* dvk = ar.alloc<double>(3 * nn);
+    g->dev->upload(dco, co, static_cast<i64>(n) * nocc * sizeof(double));
+    g->dev->upload(g->d_mat, d, nn * sizeof(double));
+    g->df->giao_jk(dco, nocc, g->d_mat, std::vector<double>(centres, centres + 3LL * n), dvj, dvk);
+    g->dev->download(vj, dvj, 3 * nn * sizeof(double));
+    g->dev->download(vk, dvk, 3 * nn * sizeof(double));
+  });
+}
+
 }  // extern "C"

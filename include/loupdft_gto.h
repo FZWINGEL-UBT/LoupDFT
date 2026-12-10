@@ -35,6 +35,10 @@ int ldft_gto_vxc(ldft_gto* g, int kind, double x_scale, double c_scale, const do
                  double* nelec);
 /* The GIAO XC term (3 x nao x nao, antisymmetric; each column-major). */
 int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, const double* d, double* v);
+/* GIAO J and K (each 3 x nao x nao, column-major blocks; vk antisymmetrised) of D = 2 Co Co^T (Co nao x nocc
+ * column-major), centres nao x 3; the imaginary parts of the field derivatives up to the sign -1. */
+int ldft_gto_giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres, double* vj,
+                     double* vk);
 
 #ifdef __cplusplus
 }

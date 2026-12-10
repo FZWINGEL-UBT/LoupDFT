@@ -301,15 +301,19 @@ def _auxmol(mf):
 
 def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False, giao_2e=None):
     """giao_2e: "exact" (libcint four-centre derivative integrals on the CPU) or "df" (density fitting with the
-    mean field's auxiliary basis, on its device); default "df" for density-fitted mean fields."""
+    mean field's auxiliary basis, on its device); default "df" for density-fitted mean fields.
+
+    mf: a PySCF / GPU4PySCF RKS or RHF, or the native engine's NativeRKS (loupdft.gto_scf; then the GIAO XC
+    term, the GIAO two-electron terms and every K of the response run in LoupDFT's own GPU code)."""
     t_all = time.perf_counter()
     timings = {}
     tol = float(os.environ.get("LOUPDFT_NMR_TOL", 1e-7)) if tol is None else tol
     mol = mf.mol
     if mol.spin != 0 or getattr(mf.mo_coeff, "ndim", 2) != 2:
         raise NotImplementedError("GIAO shielding of closed-shell (restricted) mean fields only")
+    native = getattr(mf, "fit", None) is not None and hasattr(mf, "x_scale")
     if giao_2e is None:
-        giao_2e = "df" if getattr(mf, "with_df", None) is not None else "exact"
+        giao_2e = "df" if (native or getattr(mf, "with_df", None) is not None) else "exact"
     xp = _xp(mf.mo_coeff)
     C = xp.asarray(mf.mo_coeff)
     occ = xp.asarray(mf.mo_occ)
@@ -318,7 +322,10 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     eo, ev = e[occ > 0], e[occ == 0]
     dm = xp.asarray(mf.make_rdm1())
     ni = getattr(mf, "_numint", None)
-    if ni is None:
+    if native:
+        omega, hyb, hf_like = 0.0, mf.hyb, mf.hyb != 0
+        xctype = "HF" if mf.kind is None else ("LDA" if mf.kind == "lda" else "GGA")
+    elif ni is None:
         omega, hyb, xctype, hf_like = 0.0, 1.0, "HF", True
     else:
         omega, _, hyb = ni.rsh_and_hybrid_coeff(mf.xc, spin=mol.spin)
@@ -335,10 +342,19 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     s1 = xp.asarray(-mol.intor("int1e_igovlp", 3))
     timings["int1e"] = time.perf_counter() - t0
     if xctype != "HF":
-        h1 = h1 + vxc_giao(mf, dm, timings=timings)
+        if native:
+            t1 = time.perf_counter()
+            h1 = h1 + mf.fit.vxc_giao(dm, mf.kind, mf.x_scale, mf.c_scale)
+            timings["vxc_giao"] = time.perf_counter() - t1
+        else:
+            h1 = h1 + vxc_giao(mf, dm, timings=timings)
     else:
         timings["vxc_giao"] = 0.0
-    if giao_2e == "df":
+    if native and giao_2e == "df":
+        t1 = time.perf_counter()
+        vj, vk = mf.fit.giao_jk(Co)
+        timings["jk_giao"] = time.perf_counter() - t1
+    elif giao_2e == "df":
         vj, vk = jk_giao_df(mol, _auxmol(mf), dm, Co, timings=timings)
     else:
         vj, vk = jk_giao(mol, dm, timings)
@@ -352,7 +368,11 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     t0 = time.perf_counter()
     rhs = xp.einsum("ua,xuv,vi->xai", Cv, h1, Co) - xp.einsum("ua,xuv,vi->xai", Cv, s1, Co) * eo[None, None, :]
     if hyb != 0:
-        rhs = rhs + xp.einsum("ua,xuv,vi->xai", Cv, -0.5 * hyb * _get_k(mf, d1oo, xp), Co)
+        if native:  # d1oo = (-2 Co S1oo) Co^T
+            k1 = np.stack([mf.fit.get_k_factors(-2.0 * Co @ s1oo[x], Co) for x in range(3)])
+        else:
+            k1 = _get_k(mf, d1oo, xp)
+        rhs = rhs + xp.einsum("ua,xuv,vi->xai", Cv, -0.5 * hyb * k1, Co)
     rhs = -rhs
     de = ev[:, None] - eo[None, :]
 
@@ -360,10 +380,20 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
         t = xp.einsum("ua,xai,vi->xuv", Cv, u, Co) * 2.0
         return t - t.transpose(0, 2, 1)
 
+    def k_of_u(u):
+        if not native:
+            return _get_k(mf, d1_of(u), xp)
+        # d1 = A Co^T - Co A^T, A = 2 Cv u_x: K[d1] from the factors [A, -Co], [Co, A]
+        out = []
+        for x in range(3):
+            a = 2.0 * Cv @ u[x]
+            out.append(mf.fit.get_k_factors(np.hstack([a, -Co]), np.hstack([Co, a])))
+        return np.stack(out)
+
     def apply_a(u):
         out = de[None] * u
         if hyb != 0:
-            out = out - 0.5 * hyb * xp.einsum("ua,xuv,vi->xai", Cv, _get_k(mf, d1_of(u), xp), Co) * 1.0
+            out = out - 0.5 * hyb * xp.einsum("ua,xuv,vi->xai", Cv, k_of_u(u), Co) * 1.0
         return out
 
     # preconditioned CG, the three field directions together (A is Hermitian positive definite)
@@ -438,7 +468,9 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
     """Isotropic and full GIAO shielding tensors (ppm) of a closed-shell molecule, as ORCA's
     "! PBE0 pcSseg-2 NMR": positions in Angstrom; basis by name (PySCF's library, else the Basis Set Exchange);
     auxbasis None for exact four-centre exchange, "etb" for an even-tempered set from the orbital basis (chosen
-    automatically when the overlap is near-singular); device "gpu" (GPU4PySCF) or "cpu" (PySCF).
+    automatically when the overlap is near-singular); device "native" (LoupDFT's own Gaussian engine on the GPU:
+    the SCF's J, K, XC and every NMR term; HF, LDA, PBE, PBE0 with a fitting set), "gpu" (GPU4PySCF) or "cpu"
+    (PySCF).
     Returns (sigma (natm, 3, 3), iso (natm,)), and the mean field with return_mf."""
     from pyscf import gto
 
@@ -463,12 +495,27 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
     ecp = {el: e for el in els if (e := load_ecp(el))}
     mol = gto.M(atom=[(s, tuple(p)) for s, p in zip(symbols, np.asarray(positions, float))],
                 basis={el: load(el) for el in els}, ecp=ecp, charge=charge, unit="Angstrom", verbose=0)
+    if device == "native":
+        from .gto_scf import NativeRKS
+        if not auxbasis:
+            raise ValueError("device='native' needs an auxiliary basis")
+        if np.linalg.eigvalsh(mol.intor("int1e_ovlp")).min() < 1e-7 and auxbasis != "etb":
+            import warnings
+            warnings.warn("near-linearly-dependent basis: even-tempered auxiliary basis instead of " + str(auxbasis))
+            auxbasis = "etb"
+        mf = NativeRKS(mol, xc=xc, auxbasis=auxbasis, grid_level=grid_level, conv_tol=conv_tol)
+        mf.kernel()
+        if not mf.converged:
+            raise RuntimeError("SCF did not converge")
+        sigma = giao_shielding(mf)
+        iso = np.trace(sigma, axis1=1, axis2=2) / 3
+        return (sigma, iso, mf) if return_mf else (sigma, iso)
     if device == "gpu":
         from gpu4pyscf import dft
     elif device == "cpu":
         from pyscf import dft
     else:
-        raise ValueError("device must be gpu or cpu")
+        raise ValueError("device must be native, gpu or cpu")
     mf = dft.RKS(mol, xc=xc)
     if auxbasis and auxbasis != "etb" and np.linalg.eigvalsh(mol.intor("int1e_ovlp")).min() < 1e-7:
         # a crowded or compressed geometry: fixed fitting sets (def2-universal-jkfit) miss its pair densities

@@ -5,6 +5,12 @@
 //   J[D]_mn = sum_P B_P,mn sum_kl B_P,kl D_kl,
 //   K[X, Y]_mn = sum_P (B_P X)_mi (B_P Y)_ni   (K of the density D = X Y^T; any X, Y with the same columns).
 // B is stored whole on the device: naux matrices nao x nao, column-major (naux nao^2 doubles).
+// London orbitals (GIAO): the imaginary parts of the field derivatives of J and K,
+//   (g_x mn | P) = -1/2 [(R_m - R_n) x (m r n | P)]_x,  (m r_d n|P) = (m (r - R_n)_d n|P) + R_n,d (m n|P),
+// the first from the same shells raised to l + 1 (x^i -> x^(i+1) with the same primitives), streamed over
+// auxiliary blocks against c_fit = M^-1 (P|D) and BC'_P = sum_Q (M^-1)_PQ (Q|m n) Co_n,o:
+//   vj_x = sum_P (g_x|P) c_fit,P,  vk_x = 2 sum_P (g_x,P Co)(BC'_P)^T - transpose (as molecular_nmr's jk_giao_df
+//   before its final sign).
 #pragma once
 
 #include <vector>
@@ -35,6 +41,9 @@ class GtoDf {
   void coulomb(const double* d, double* j);
   // x, y: device nao x ncol column-major; k += K[X, Y] (device nao x nao, column-major).
   void exchange(const double* x, const double* y, int ncol, double* k);
+  // co: device nao x nocc; d: device nao x nao (= 2 Co Co^T); centres: host nao x 3 (each AO's atom);
+  // vj, vk: device 3 x nao x nao (column-major blocks), overwritten.
+  void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj, double* vk);
   const double* b() const { return b_; }
 
  private:
@@ -49,6 +58,10 @@ class GtoDf {
   HostBasis orb_h_, aux_h_;
   DevBasis orb_, aux_;
   Shell* unit_ = nullptr;  // the constant-1 shell (metric)
+  Shell* raised_ = nullptr;  // orbital shells with l + 1 (GIAO)
+  int ncart_raised_ = 0;
+  int* mrow_ = nullptr;  // 3 x ncart: raised Cartesian function of (r - R_n)_d chi_n
+  double* w_ = nullptr;  // fitting matrix (column-major W^T = W)
   double* rys_ = nullptr;
   double* b_ = nullptr;
 };

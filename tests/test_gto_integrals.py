@@ -131,3 +131,43 @@ def test_native_rks_matches_pyscf(atom, basis, aux, xc):
     assert nat.converged
     assert abs(nat.e_tot - ref.e_tot) < 1e-8, (nat.e_tot, ref.e_tot)
     np.testing.assert_allclose(nat.mo_energy, ref.mo_energy, atol=1e-6)
+
+
+@pytest.mark.parametrize("basis,aux", [("cc-pvdz", "cc-pvdz-jkfit"), ("cc-pvtz", "def2-universal-jkfit")])
+def test_giao_jk_matches_reference(basis, aux):
+    from pyscf import df, dft, gto
+
+    from loupdft.gto import DensityFit
+    from loupdft.molecular_nmr import jk_giao_df
+
+    mol = gto.M(atom="O 0 0 0.12; H 0 0.76 -0.47; C 0.1 -0.9 -0.6", basis=basis, charge=1, verbose=0)
+    auxmol = df.addons.make_auxmol(mol, aux)
+    rng = np.random.default_rng(5)
+    mocc = rng.standard_normal((mol.nao, 7)) * 0.2
+    dm = 2.0 * mocc @ mocc.T
+    vj_ref, vk_ref = jk_giao_df(mol, auxmol, dm, mocc)
+    vj, vk = DensityFit(mol, auxmol).giao_jk(mocc)
+    # the reference transforms in single precision (rounding 1e-7 of the largest element); this one is double
+    np.testing.assert_allclose(vj, vj_ref, atol=1e-6 * np.abs(vj_ref).max())
+    np.testing.assert_allclose(vk, vk_ref, atol=1e-6 * np.abs(vk_ref).max())
+
+
+@pytest.mark.parametrize("xc", ["pbe0", "pbe"])
+def test_native_giao_shielding_matches_pyscf_df(xc):
+    """The whole molecular NMR on the native engine against the same calculation on a PySCF DF mean field."""
+    from pyscf import dft, gto
+
+    from loupdft.gto_scf import NativeRKS
+    from loupdft.molecular_nmr import giao_shielding
+
+    mol = gto.M(atom="O 0 0 0.12; H 0 0.76 -0.47; H 0.1 -0.76 -0.47", basis="cc-pvtz", verbose=0)
+    ref = dft.RKS(mol, xc=xc).density_fit(auxbasis="cc-pvtz-jkfit")
+    ref.grids.level = 3
+    ref.conv_tol = 1e-11
+    ref.kernel()
+    s_ref = giao_shielding(ref, giao_2e="df")
+    nat = NativeRKS(mol, xc=xc, auxbasis="cc-pvtz-jkfit", grid_level=3, conv_tol=1e-11)
+    nat.kernel()
+    s_nat, parts = giao_shielding(nat, return_parts=True)
+    np.testing.assert_allclose(s_nat, s_ref, atol=1e-3)
+    assert (parts["timings"]["cphf_iterations"] > 0) == (xc == "pbe0")

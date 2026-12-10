@@ -14,6 +14,13 @@ namespace {
 
 int ncart(int l) { return (l + 1) * (l + 2) / 2; }
 
+// index of the Cartesian component x^i y^j z^k of shell l (i descending, then j)
+int cart_index(int l, int i, int j) {
+  int m = 0;
+  for (int ii = l; ii > i; --ii) m += l - ii + 1;
+  return m + (l - i - j);
+}
+
 void gemm(const Device& dev, char ta, char tb, int m, int n, int k, double alpha, const double* a, int lda,
           const double* b, int ldb, double beta, double* c, int ldc) {
   gemm_batched(dev, ta, tb, m, n, k, alpha, a, lda, 0, b, ldb, 0, beta, c, ldc, 0, 1);
@@ -42,7 +49,7 @@ GtoDf::DevBasis GtoDf::upload(HostBasis& h) {
 }
 
 GtoDf::GtoDf(Device& dev, HostBasis orb, HostBasis aux) : dev_(dev), orb_h_(std::move(orb)), aux_h_(std::move(aux)) {
-  for (const Shell& s : orb_h_.shells) LDFT_REQUIRE(2 * s.l <= kMaxLPair, "gto: orbital l " << s.l);
+  for (const Shell& s : orb_h_.shells) LDFT_REQUIRE(2 * s.l + 1 <= kMaxLPair, "gto: orbital l " << s.l);
   for (const Shell& s : aux_h_.shells) LDFT_REQUIRE(s.l <= kMaxLAux, "gto: auxiliary l " << s.l);
   orb_ = upload(orb_h_);
   aux_ = upload(aux_h_);
@@ -65,6 +72,24 @@ GtoDf::GtoDf(Device& dev, HostBasis orb, HostBasis aux) : dev_(dev), orb_h_(std:
   all.push_back(unit);
   e.push_back(0.0);
   c.push_back(1.0);
+  // the raised shells (GIAO): l + 1, the same primitives and factor
+  std::vector<int> mrow(3 * static_cast<std::size_t>(orb_.ncart));
+  for (const Shell& o : orb_h_.shells) {
+    Shell r = o;
+    r.l = o.l + 1;
+    r.cart = ncart_raised_;
+    all.push_back(r);
+    int m = 0;
+    for (int i = o.l; i >= 0; --i)
+      for (int j = o.l - i; j >= 0; --j, ++m) {
+        const int k = o.l - i - j;
+        (void)k;
+        mrow[0 * orb_.ncart + o.cart + m] = r.cart + cart_index(r.l, i + 1, j);
+        mrow[1 * orb_.ncart + o.cart + m] = r.cart + cart_index(r.l, i, j + 1);
+        mrow[2 * orb_.ncart + o.cart + m] = r.cart + cart_index(r.l, i, j);
+      }
+    ncart_raised_ += ncart(r.l);
+  }
   auto& ar = dev_.arena();
   Shell* d_all = ar.alloc<Shell>(all.size());
   dev_.upload(d_all, all.data(), all.size() * sizeof(Shell));
@@ -75,6 +100,9 @@ GtoDf::GtoDf(Device& dev, HostBasis orb, HostBasis aux) : dev_(dev), orb_h_(std:
   orb_.shells = d_all;
   aux_.shells = d_all + orb_.nshell;
   unit_ = d_all + orb_.nshell + aux_.nshell;
+  raised_ = unit_ + 1;
+  mrow_ = ar.alloc<int>(mrow.size());
+  dev_.upload(mrow_, mrow.data(), mrow.size() * sizeof(int));
   orb_.exps = aux_.exps = d_e;
   orb_.coefs = aux_.coefs = d_c;
   const std::vector<double> tab = build_rys_table();
@@ -108,6 +136,8 @@ void GtoDf::build(const std::vector<double>& w) {
   LDFT_REQUIRE(static_cast<i64>(w.size()) == static_cast<i64>(nau) * nau, "gto: fitting matrix size");
   auto& ar = dev_.arena();
   if (!b_) b_ = ar.alloc<double>(nn * nau);
+  if (!w_) w_ = ar.alloc<double>(static_cast<i64>(nau) * nau);
+  dev_.upload(w_, w.data(), w.size() * sizeof(double));  // row-major W = column-major W^T
   ArenaScope sc(ar);
   // auxiliary shells in blocks of at most cmax Cartesian functions
   const std::size_t room = ar.capacity() - ar.used();
@@ -155,8 +185,7 @@ void GtoDf::build(const std::vector<double>& w) {
     s0 = s1;
   }
   // B <- B_raw W^T, in row blocks (rows: the nao^2 index)
-  double* d_w = ar.alloc<double>(static_cast<i64>(nau) * nau);
-  dev_.upload(d_w, w.data(), w.size() * sizeof(double));  // row-major W = column-major W^T
+  const double* d_w = w_;
   const i64 room2 = static_cast<i64>(ar.capacity() - ar.used()) / 8 - 1024;
   const int rb = static_cast<int>(std::min<i64>(nn, std::max<i64>(1, room2 / nau)));
   double* t = ar.alloc<double>(static_cast<i64>(rb) * nau);
@@ -195,6 +224,132 @@ void GtoDf::exchange(const double* x, const double* y, int ncol, double* k) {
     if (y != x) gemm_batched(dev_, 'N', 'N', ns, ncol, ns, 1.0, b_ + p0 * nn, ns, nn, y, ns, 0, 0.0, by, ns, per, np);
     gemm(dev_, 'N', 'T', ns, ns, ncol * np, 1.0, bx, ns, by, ns, 1.0, k, ns);
   }
+}
+
+void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj,
+                    double* vk) {
+  auto& ar = dev_.arena();
+  ArenaScope sc(ar);
+  const int nco = orb_.ncart, ncu = ncart_raised_, ns = orb_.nsph, nau = aux_.nsph;
+  const i64 nn = static_cast<i64>(ns) * ns, sbc = static_cast<i64>(ns) * nocc;
+  // c_fit = M^-1 (P|D) = W (B^T vec D);  BC'_P = sum_R W_PR B_R Co
+  double* cw = ar.alloc<double>(nau);
+  double* cfit = ar.alloc<double>(nau);
+  gemm(dev_, 'T', 'N', nau, 1, static_cast<int>(nn), 1.0, b_, static_cast<int>(nn), d, static_cast<int>(nn), 0.0, cw,
+       nau);
+  gemm(dev_, 'N', 'N', nau, 1, nau, 1.0, w_, nau, cw, nau, 0.0, cfit, nau);
+  double* bcp = ar.alloc<double>(sbc * nau);
+  {
+    ArenaScope s2(ar);
+    double* bc = ar.alloc<double>(sbc * nau);
+    gemm_batched(dev_, 'N', 'N', ns, nocc, ns, 1.0, b_, ns, nn, co, ns, 0, 0.0, bc, ns, sbc, nau);
+    gemm(dev_, 'N', 'N', static_cast<int>(sbc), nau, nau, 1.0, bc, static_cast<int>(sbc), w_, nau, 0.0, bcp,
+         static_cast<int>(sbc));
+  }
+  double* rn = ar.alloc<double>(3LL * ns);
+  dev_.upload(rn, centres.data(), 3LL * ns * sizeof(double));
+  dev_.zero(vj, 3 * nn * sizeof(double));
+  dev_.zero(vk, 3 * nn * sizeof(double));
+  // auxiliary blocks
+  const std::size_t room = ar.capacity() - ar.used();
+  const double per_c = 8.0 * (2.0 * nco * nco + static_cast<double>(nco) * ncu + static_cast<double>(nco) * ns +
+                              6.0 * nn + sbc);
+  const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * room / per_c)));
+  double* x = ar.alloc<double>(static_cast<i64>(nco) * nco * cmax);   // raw Cartesian, then gathers
+  double* u = ar.alloc<double>(static_cast<i64>(nco) * ncu * cmax);   // raised
+  double* t = ar.alloc<double>(static_cast<i64>(nco) * ns * cmax);    // transform temporary
+  double* z = ar.alloc<double>(nn * cmax);                            // (m n|P) spherical orbitals
+  double* r = ar.alloc<double>(3 * nn * cmax);                        // (m r_d n|P)
+  double* g = ar.alloc<double>(nn * cmax);                            // (g_x m n|P), then spherical aux
+  double* gs = ar.alloc<double>(nn * cmax);
+  double* gc = ar.alloc<double>(sbc * cmax);
+  const int nraw = orb_.nshell;
+  Triple* d_tr = ar.alloc<Triple>(2LL * nraw * nraw * std::max(1, aux_.nshell));
+  std::vector<Triple> tr;
+  const int iraised = orb_.nshell + aux_.nshell + 1;
+  auto to_sph = [&](const double* cart, double* out, int cb) {  // T^T X T per auxiliary function
+    gemm_batched(dev_, 'N', 'N', nco, ns, nco, 1.0, cart, nco, static_cast<i64>(nco) * nco, orb_.c2s, nco, 0, 0.0, t,
+                 nco, static_cast<i64>(nco) * ns, cb);
+    gemm_batched(dev_, 'T', 'N', ns, ns, nco, 1.0, orb_.c2s, nco, 0, t, nco, static_cast<i64>(nco) * ns, 0.0, out, ns,
+                 nn, cb);
+  };
+  int s0 = 0;
+  while (s0 < aux_.nshell) {
+    const int c0 = aux_h_.shells[s0].cart;
+    int s1 = s0, cb = 0;
+    while (s1 < aux_.nshell && cb + ncart(aux_h_.shells[s1].l) <= cmax) cb += ncart(aux_h_.shells[s1++].l);
+    LDFT_REQUIRE(s1 > s0, "gto: arena too small for one auxiliary shell (GIAO)");
+    const i64 sxc = static_cast<i64>(nco) * nco, suc = static_cast<i64>(nco) * ncu;
+    tr.clear();
+    for (int c = s0; c < s1; ++c)
+      for (int a = 0; a < nraw; ++a)
+        for (int b = 0; b < nraw; ++b) tr.push_back({a, b, orb_.nshell + c});
+    const int nt_raw = static_cast<int>(tr.size());
+    for (int c = s0; c < s1; ++c)
+      for (int a = 0; a < nraw; ++a)
+        for (int b = 0; b < nraw; ++b) tr.push_back({a, iraised + b, orb_.nshell + c});
+    dev_.upload(d_tr, tr.data(), tr.size() * sizeof(Triple));
+    coulomb_3c(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt_raw, x - c0 * sxc, 1, nco, sxc);
+    coulomb_3c(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr + nt_raw, static_cast<int>(tr.size()) - nt_raw,
+               u - c0 * suc, 1, nco, suc);
+    to_sph(x, z, cb);
+    for (int dd = 0; dd < 3; ++dd) {
+      const int* mr = mrow_ + static_cast<i64>(dd) * nco;
+      const double* uu = u;
+      double* xx = x;
+      parallel_for(dev_, sxc * cb, [=] __device__(i64 i) {
+        const i64 c = i / sxc, j = i % sxc, mu = j % nco, nu = j / nco;
+        xx[i] = uu[c * suc + static_cast<i64>(mr[nu]) * nco + mu];
+      });
+      double* rd = r + static_cast<i64>(dd) * nn * cmax;
+      to_sph(x, rd, cb);
+      const double* zz = z;
+      const double* R = rn;
+      parallel_for(dev_, nn * cb, [=] __device__(i64 i) {
+        const i64 nu = (i % nn) / ns;
+        rd[i] += R[3 * nu + dd] * zz[i];
+      });
+    }
+    int p0 = 0, p1 = 0;
+    for (int s = 0; s < s1; ++s) {
+      const int np = 2 * aux_h_.shells[s].l + 1;
+      if (s < s0) p0 += np;
+      p1 += np;
+    }
+    if (aux_.nsph == aux_.ncart) {
+      p0 = c0;
+      p1 = c0 + cb;
+    }
+    const int pb = p1 - p0;
+    for (int xx = 0; xx < 3; ++xx) {
+      const int y = (xx + 1) % 3, zc = (xx + 2) % 3;
+      const double* ry = r + static_cast<i64>(y) * nn * cmax;
+      const double* rz = r + static_cast<i64>(zc) * nn * cmax;
+      const double* R = rn;
+      double* gg = g;
+      parallel_for(dev_, nn * cb, [=] __device__(i64 i) {
+        const i64 j = i % nn, mu = j % ns, nu = j / ns;
+        const double dy = R[3 * mu + y] - R[3 * nu + y], dz = R[3 * mu + zc] - R[3 * nu + zc];
+        gg[i] = -0.5 * (dy * rz[i] - dz * ry[i]);
+      });
+      gemm(dev_, 'N', 'N', static_cast<int>(nn), pb, cb, 1.0, g, static_cast<int>(nn),
+           aux_.c2s + static_cast<i64>(p0) * aux_.ncart + c0, aux_.ncart, 0.0, gs, static_cast<int>(nn));
+      gemm(dev_, 'N', 'N', static_cast<int>(nn), 1, pb, 1.0, gs, static_cast<int>(nn), cfit + p0, pb, 1.0,
+           vj + static_cast<i64>(xx) * nn, static_cast<int>(nn));
+      gemm_batched(dev_, 'N', 'N', ns, nocc, ns, 1.0, gs, ns, nn, co, ns, 0, 0.0, gc, ns, sbc, pb);
+      gemm(dev_, 'N', 'T', ns, ns, nocc * pb, 2.0, gc, ns, bcp + static_cast<i64>(p0) * sbc, ns, 1.0,
+           vk + static_cast<i64>(xx) * nn, ns);
+    }
+    s0 = s1;
+  }
+  // vk - vk^T
+  double* tmp = ar.alloc<double>(3 * nn);
+  dev_.copy(tmp, vk, 3 * nn * sizeof(double));
+  const double* tp = tmp;
+  parallel_for(dev_, 3 * nn, [=] __device__(i64 i) {
+    const i64 k = i / nn, j = i % nn, a = j % ns, b = j / ns;
+    vk[i] = tp[i] - tp[k * nn + a * ns + b];
+  });
 }
 
 }  // namespace ldft::gto

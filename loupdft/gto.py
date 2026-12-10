@@ -116,6 +116,20 @@ class DensityFit:
                                  _ptr(d), _ptr(v), ctypes.byref(exc), ctypes.byref(nel)))
         return exc.value, nel.value, np.ascontiguousarray(v)
 
+    def centres(self):
+        return np.ascontiguousarray(self.mol.atom_coords()[[int(s.split()[0]) for s in self.mol.ao_labels()]])
+
+    def giao_jk(self, mocc):
+        """London-orbital J^(1), K^(1) of D = 2 mocc mocc^T, each (3, nao, nao), as molecular_nmr.jk_giao_df."""
+        from ._lib import check, lib
+        co = np.asfortranarray(mocc, float)
+        d = np.asfortranarray(2.0 * co @ co.T)
+        vj = np.zeros((3, self.nao, self.nao))
+        vk = np.zeros((3, self.nao, self.nao))
+        check(lib().ldft_gto_giao_jk(self._h, _ptr(co), co.shape[1], _ptr(d), _ptr(self.centres()), _ptr(vj),
+                                     _ptr(vk)))
+        return -np.ascontiguousarray(vj.transpose(0, 2, 1)), -np.ascontiguousarray(vk.transpose(0, 2, 1))
+
     def vxc_giao(self, dm, kind="pbe", x_scale=1.0, c_scale=1.0):
         """The GIAO XC term (3, nao, nao), antisymmetric."""
         import ctypes
