@@ -304,6 +304,24 @@ class System:
         check(lib().ldft_system_derivatives(self._h, 1, 1))
         return {**self._force_terms(), **self._stress_terms()}
 
+    def nmr(self, q: float = 0.01, projector: str = "smooth", cg_tol: float = 1e-9) -> dict:
+        """NMR shielding tensors (GIPAW, Pickard and Mauri 2001) of the last SCF state, in ppm.
+
+        Norm-conserving data sets with GIPAW reconstruction, one spin, complex wavefunctions and no symmetry
+        (a full k-mesh). Returns total, bare, para, dia (natoms, 3, 3), core (natoms,), shape (3, 3)
+        (-(8 pi / 3) chi), fsum and the susceptibilities chi_pgv, chi_vgv (3, 3; per volume, Gaussian), and
+        iso = trace / 3 of total. sigma[atom][a][b] = -dB_a / dB_b."""
+        check(lib().ldft_system_nmr(self._h, ctypes.c_double(q), projector.encode(), ctypes.c_double(cg_tol)))
+        nat = len(self.atom_species)
+        out = {t: self.array("nmr_" + t, np.float64, (nat, 3, 3)) for t in ("total", "bare", "para", "dia")}
+        out["core"] = self.array("nmr_core", np.float64, (nat,))
+        for t in ("fsum", "chi_pgv", "chi_vgv", "shape"):
+            out[t] = self.array("nmr_" + t, np.float64, (3, 3))
+        st = self.array("nmr_stats", np.float64, (3,))
+        out["cg_iterations"], out["cg_residual"], out["eig_residual"] = int(st[0]), st[1], st[2]
+        out["iso"] = np.trace(out["total"], axis1=1, axis2=2) / 3.0
+        return out
+
     @property
     def kpoints(self):
         """(k-points (nk, 3) fractional, weights (nk,)) of the committed system."""

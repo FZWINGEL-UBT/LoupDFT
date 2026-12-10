@@ -1,0 +1,636 @@
+#include "derived/nmr.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <map>
+#include <memory>
+
+#include "core/error.hpp"
+#include "core/parallel_for.cuh"
+#include "crystal/gipaw.hpp"
+#include "crystal/pw_basis.hpp"
+#include "numerics/blas.hpp"
+#include "numerics/radial_table.hpp"
+#include "numerics/simpson.hpp"
+#include "numerics/special.hpp"
+#include "operators/nonlocal.hpp"
+#include "solvers/lobpcg.hpp"
+
+namespace ldft {
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kC = kSpeedOfLight;
+const c64 kOne{1.0, 0.0}, kZero{0.0, 0.0}, kMinusOne{-1.0, 0.0};
+
+int levi(int a, int b, int c) {
+  if (a == b || b == c || a == c) return 0;
+  return ((b - a + 3) % 3 == 1) ? 1 : -1;
+}
+
+// The GIPAW projectors of all species as radial tables on the device (the views a NonlocalProjectors reads).
+struct GipawTables {
+  std::vector<GipawSpecies> sets;
+  std::vector<RadialTable> host;
+  BetaView* d_views = nullptr;
+  std::vector<std::vector<ProjectorChannel>> channels;
+
+  GipawTables(Device& dev, const std::vector<Species>& species, const NmrOptions& opt, double qmax) {
+    const double dq = 0.01;
+    const int nq = static_cast<int>(std::ceil(qmax / dq)) + 8;
+    channels.resize(species.size());
+    for (std::size_t s = 0; s < species.size(); ++s) {
+      sets.emplace_back(species[s], opt.projector, opt.rs_ratio);
+      const GipawSpecies& g = sets.back();
+      const Species& sp = species[s];
+      for (int i = 0; i < g.norb(); ++i) {
+        std::vector<double> v(nq), aux(g.npt);
+#pragma omp parallel for firstprivate(aux)
+        for (int iq = 0; iq < nq; ++iq) {
+          const double q = iq * dq;
+          for (int j = 0; j < g.npt; ++j) aux[j] = sp.r[j] * g.rp[i][j] * sph_bessel(g.l[i], q * sp.r[j]);
+          v[iq] = simpson(g.npt, aux.data(), sp.rab.data());
+        }
+        channels[s].push_back({static_cast<int>(host.size()), g.l[i]});
+        host.emplace_back(dq, std::move(v), g.l[i] % 2 == 0 ? 1 : -1);
+      }
+    }
+    Arena& ar = dev.arena();
+    std::vector<BetaView> views;
+    for (const RadialTable& t : host) {
+      double* d = ar.alloc<double>(t.size());
+      dev.upload(d, t.values().data(), t.size() * sizeof(double));
+      RadialTableView v = t.view();
+      v.v = d;
+      views.push_back({v, 0});
+    }
+    int c = 0;
+    for (auto& ch : channels)
+      for (auto& p : ch) views[c++].l = p.l;
+    d_views = ar.alloc<BetaView>(std::max<std::size_t>(views.size(), 1));
+    if (!views.empty()) dev.upload(d_views, views.data(), views.size() * sizeof(BetaView));
+  }
+};
+
+// Batched complex dot products: out[v] = sum_g conj(a[v][g]) b[v][g] (vectors of length npw, strides sa, sb).
+void dots(const Device& dev, i64 nvec, int npw, const c64* a, i64 sa, const c64* b, i64 sb, double* re, double* im) {
+  reduce_rows(dev, nvec, npw, [=] __device__(i64 v, i64 g) {
+    const c64 x = a[v * sa + g], y = b[v * sb + g];
+    return x.re * y.re + x.im * y.im;
+  }, re);
+  if (im)
+    reduce_rows(dev, nvec, npw, [=] __device__(i64 v, i64 g) {
+      const c64 x = a[v * sa + g], y = b[v * sb + g];
+      return x.re * y.im - x.im * y.re;
+    }, im);
+}
+
+}  // namespace
+
+NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft, const double* veff,
+                        const SpeciesTables& tables, const std::vector<Species>& species, const AtomList& atoms,
+                        const c64* psi, int nbands, const std::vector<double>& eps, int nocc,
+                        const NmrOptions& opt) {
+  const PwBasis& basis = ham.basis();
+  const NonlocalProjectors& nl = ham.nonlocal();
+  LDFT_REQUIRE(!basis.gamma_half() && ham.nspin() == 1 && !ham.has_overlap() && !ham.has_tau(),
+               "NMR: complex wavefunctions, one spin, norm-conserving data sets, no meta-GGA");
+  LDFT_REQUIRE(nocc > 0 && nocc <= nbands, "NMR: " << nocc << " occupied bands of " << nbands);
+  const Lattice& lat = basis.lattice();
+  const int nk = basis.nk(), nat = atoms.natoms(), npw_k = basis.npw_pad();
+  const double vol = lat.volume(), q = opt.q;
+  const i64 nfft = basis.nfft();
+  Arena& ar = dev.arena();
+  ArenaScope top(ar);
+
+  NmrResult res;
+  res.bare.assign(9 * nat, 0.0);
+  res.para.assign(9 * nat, 0.0);
+  res.dia.assign(9 * nat, 0.0);
+  res.total.assign(9 * nat, 0.0);
+  res.core.assign(nat, 0.0);
+
+  const double qmax = std::sqrt(2.0 * basis.ecut()) * 1.1 + 2.0 * q;
+  GipawTables gt(dev, species, opt, qmax);
+  for (int a = 0; a < nat; ++a) res.core[a] = gt.sets[atoms.species()[a]].core_sigma;
+  // per atom: offset and count of its GIPAW projector functions
+  std::vector<int> g_off(nat), g_n(nat);
+  int ngp = 0;
+  for (int a = 0; a < nat; ++a) {
+    g_off[a] = ngp;
+    g_n[a] = gt.sets[atoms.species()[a]].nproj();
+    ngp += g_n[a];
+  }
+  const NonlocalProjectors gk(dev, basis, gt.d_views, gt.channels, atoms, 1);
+  const int nproj = nl.nproj();
+  // the KB projectors' gradients at k (all k-points)
+  c64* dbk = nproj ? ar.alloc<c64>(3 * static_cast<i64>(nk) * nproj * npw_k) : nullptr;
+  if (nproj) nl.gradient_table(atoms, dbk);
+  const i64 tsk = static_cast<i64>(nproj) * npw_k;  // table stride per k
+  const i64 psk = static_cast<i64>(nbands) * npw_k;  // psi stride per k
+
+  // GIPAW projections of the occupied states at k: pk[ik][o][ngp]; the diamagnetic term from them
+  std::vector<c64> pk_host(static_cast<std::size_t>(nk) * nocc * ngp);
+  if (ngp) {
+    ArenaScope s(ar);
+    c64* p = ar.alloc<c64>(static_cast<i64>(nk) * nocc * ngp);
+    wave_gemm(dev, false, 'C', 'N', ngp, nocc, npw_k, kOne, gk.d_table(), npw_k, gk.table_stride(), psi, npw_k, psk,
+              kZero, p, ngp, static_cast<i64>(nocc) * ngp, nk);
+    dev.download(pk_host.data(), p, pk_host.size() * sizeof(c64));
+  }
+  const std::vector<double>& wk = basis.kweight();
+  for (int a = 0; a < nat; ++a) {
+    const GipawSpecies& g = gt.sets[atoms.species()[a]];
+    const int n = g_n[a];
+    for (int ik = 0; ik < nk; ++ik)
+      for (int o = 0; o < nocc; ++o) {
+        const c64* p = &pk_host[(static_cast<std::size_t>(ik) * nocc + o) * ngp + g_off[a]];
+        for (int x = 0; x < 3; ++x)
+          for (int y = 0; y < 3; ++y) {
+            double s = 0.0;
+            for (int i = 0; i < n; ++i)
+              for (int j = 0; j < n; ++j) {
+                const double e = g.dia[x][y][i * n + j];
+                if (e != 0.0) s += e * (p[i].re * p[j].re + p[i].im * p[j].im);
+              }
+            res.dia[9 * a + 3 * x + y] += 1e6 * wk[ik] * 2.0 * s / (2.0 * kC * kC);
+          }
+      }
+  }
+
+  // accumulators
+  double Q[3][9] = {}, Qv[3][9] = {};   // chi's Q(s q), s = -1, 0, 1 at index s + 1
+  std::vector<double> jfield_host;     // filled at the end
+  double* jf = ar.alloc_zero<double>(9 * nfft);  // [b][a][r]
+  std::vector<double> para(9 * nat, 0.0);
+  const std::vector<Vec3>& cart = atoms.cart();
+
+  const int nbq = std::min(nbands, nocc + opt.extra_bands) > nocc ? std::min(nbands, nocc + opt.extra_bands) : nocc + 1;
+  const int nv = 3 * nocc;
+  int kchunk = opt.k_chunk > 0 ? std::min(opt.k_chunk, nk) : nk;
+  if (opt.k_chunk <= 0) {
+    // as many k-points per pass as the arena holds: per k the eigensolver's blocks (~8 nbq vectors), nine
+    // first-order blocks of 3 nocc vectors, the k+q projector tables and gradients; less the current's boxes
+    const double npw = 1.1 * npw_k + 64;
+    const double per_k = 1.2 * 16.0 * npw * (8.0 * nbq + 27.0 * nocc + 4.0 * nproj + ngp + 8.0);
+    const double fixed = 8.0 * 4 * nfft * 16.0 + 64.0 * (1 << 20);
+    const double avail = static_cast<double>(ar.capacity() - ar.used()) - fixed;
+    kchunk = std::max(1, std::min(nk, static_cast<int>(avail / per_k)));
+  }
+  std::vector<double> kin_host;
+
+  struct Shift { int i, s; };
+  const Shift shifts[7] = {{0, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {2, 1}, {2, -1}};
+  for (const Shift sh : shifts) {
+    Vec3 qc{{0.0, 0.0, 0.0}};
+    qc[sh.i] = sh.s * q;
+    // q in fractional coordinates of the reciprocal lattice: q_frac = q_cart A^T / 2 pi
+    Vec3 qf;
+    for (int j = 0; j < 3; ++j)
+      qf[j] = (qc[0] * lat.a().m[j][0] + qc[1] * lat.a().m[j][1] + qc[2] * lat.a().m[j][2]) / (2.0 * kPi);
+    for (int k0 = 0; k0 < nk; k0 += kchunk) {
+      const int nkc = std::min(kchunk, nk - k0);
+      ArenaScope pass(ar);
+      std::vector<Vec3> kq(nkc);
+      std::vector<double> wq(nkc);
+      for (int j = 0; j < nkc; ++j) {
+        for (int c = 0; c < 3; ++c) kq[j][c] = basis.kfrac()[k0 + j][c] + qf[c];
+        wq[j] = wk[k0 + j];
+      }
+      // the plane waves of k at k + q: smooth in q (a sphere about k + q would trade plane waves at its edge,
+      // steps that the second difference of chi divides by q^2). wq holds the true weights.
+      PwBasis bq(basis, PwBasis::Shifted{k0, kq});
+      bq.upload(dev);
+      const int npw_q = bq.npw_pad();
+      // positions of the k-spheres' plane waves in the k+q spheres (-1: missing)
+      std::vector<i32> map(static_cast<std::size_t>(nkc) * npw_k, -1);
+      for (int j = 0; j < nkc; ++j) {
+        std::map<std::array<i32, 3>, i32> pos;
+        const GSphere& sq = bq.sphere(j);
+        for (int g = 0; g < sq.n(); ++g) pos[{sq.miller[3 * g], sq.miller[3 * g + 1], sq.miller[3 * g + 2]}] = g;
+        const GSphere& sk = basis.sphere(k0 + j);
+        for (int g = 0; g < sk.n(); ++g) {
+          const auto it = pos.find({sk.miller[3 * g], sk.miller[3 * g + 1], sk.miller[3 * g + 2]});
+          if (it != pos.end()) map[static_cast<std::size_t>(j) * npw_k + g] = it->second;
+        }
+      }
+      i32* d_map = ar.alloc<i32>(map.size());
+      dev.upload(d_map, map.data(), map.size() * sizeof(i32));
+      WaveFft wq_fft(dev, bq, fft, wfft.batch(), wfft.buffer());
+      NonlocalProjectors nlq(dev, bq, tables, species, atoms);
+      NonlocalProjectors gq(dev, bq, gt.d_views, gt.channels, atoms, 1);
+      Hamiltonian hq(dev, wq_fft, nlq, 1);
+      hq.set_potential(veff);
+      c64* dbq = nproj ? ar.alloc<c64>(3 * static_cast<i64>(nkc) * nproj * npw_q) : nullptr;
+      if (nproj) nlq.gradient_table(atoms, dbq);
+      const i64 tsq = static_cast<i64>(nproj) * npw_q;
+      const c64* psi_c = psi + static_cast<i64>(k0) * psk;                  // the chunk's states at k
+      const double* kpg_k = basis.d_kpg() + static_cast<i64>(k0) * npw_k * 3;
+      const double* kpg_q = bq.d_kpg();
+      const i32* fidx_q = bq.d_fft_index();
+
+      // ---- occupied states at k + q: an eigensolve from those at k ----
+      WaveBlocks blocks(dev, static_cast<i64>(nkc) * nbq * npw_q);
+      Lobpcg<double> solver(dev, hq, nbq, blocks);
+      {
+        c64* x = solver.psi();
+        const int nbk = nbands;
+        parallel_for(dev, static_cast<i64>(nkc) * nbq * npw_q, [=] __device__(i64 i) { x[i] = c64{0.0, 0.0}; });
+        parallel_for(dev, static_cast<i64>(nkc) * nbq * npw_k, [=] __device__(i64 i) {
+          const int g = static_cast<int>(i % npw_k);
+          const int b = static_cast<int>((i / npw_k) % nbq);
+          const int j = static_cast<int>(i / (static_cast<i64>(npw_k) * nbq));
+          const i32 to = d_map[static_cast<i64>(j) * npw_k + g];
+          if (to >= 0 && b < nbk) x[(static_cast<i64>(j) * nbq + b) * npw_q + to] = psi_c[(static_cast<i64>(j) * nbk + b) * npw_k + g];
+        });
+        EigenOptions eo;
+        eo.tol = opt.eig_tol;
+        eo.max_iter = opt.eig_max_iter;
+        eo.nconv = nocc;
+        const EigenResult er = solver.solve(eo);
+        res.eig_residual = std::max(res.eig_residual, er.max_residual);
+      }
+      const c64* pq = solver.psi();  // [nkc][nbq][npw_q], the first nocc occupied
+      const i64 pqs = static_cast<i64>(nbq) * npw_q;
+
+      // ---- right-hand sides v_d u_o: b[j][d nocc + o][g], local part kept apart ----
+      const i64 vs = static_cast<i64>(nv) * npw_q;  // stride per k of the first-order blocks
+      c64* bloc = ar.alloc_zero<c64>(nkc * vs);
+      c64* bnl = ar.alloc_zero<c64>(nkc * vs);
+      c64* utl = ar.alloc_zero<c64>(static_cast<i64>(nkc) * nocc * npw_q);  // u_k on the k+q sphere
+      {
+        const int nbk = nbands;
+        parallel_for(dev, static_cast<i64>(nkc) * nocc * npw_k, [=] __device__(i64 i) {
+          const int g = static_cast<int>(i % npw_k);
+          const int o = static_cast<int>((i / npw_k) % nocc);
+          const int j = static_cast<int>(i / (static_cast<i64>(npw_k) * nocc));
+          const i32 to = d_map[static_cast<i64>(j) * npw_k + g];
+          if (to < 0) return;
+          const c64 u = psi_c[(static_cast<i64>(j) * nbk + o) * npw_k + g];
+          const double* kp = kpg_k + (static_cast<i64>(j) * npw_k + g) * 3;
+          utl[(static_cast<i64>(j) * nocc + o) * npw_q + to] = u;
+          for (int d = 0; d < 3; ++d) bloc[static_cast<i64>(j) * nv * npw_q + (static_cast<i64>(d) * nocc + o) * npw_q + to] = u * kp[d];
+        });
+      }
+      if (nproj) {
+        // P = B_k^H u, dP_d = dB_k,d^H u, times exp(i q.r_a); then b_nl,d = dB_q,d D P + B_q D dP_d
+        const i64 ps = static_cast<i64>(nocc) * nproj;
+        c64* P = ar.alloc<c64>(4 * nkc * ps);  // [4][nkc][nocc][nproj]: P, dP_x, dP_y, dP_z
+        c64* DP = ar.alloc<c64>(4 * nkc * ps);
+        wave_gemm(dev, false, 'C', 'N', nproj, nocc, npw_k, kOne, nl.d_table() + static_cast<i64>(k0) * tsk, npw_k, tsk,
+                  psi_c, npw_k, psk, kZero, P, nproj, ps, nkc);
+        for (int d = 0; d < 3; ++d)
+          wave_gemm(dev, false, 'C', 'N', nproj, nocc, npw_k, kOne,
+                    dbk + (static_cast<i64>(d) * nk + k0) * tsk, npw_k, tsk, psi_c, npw_k, psk, kZero,
+                    P + (d + 1) * nkc * ps, nproj, ps, nkc);
+        const i32* patom = nl.d_proj_atom_list();
+        const double* dc = atoms.d_cart();
+        const double qx = qc[0], qy = qc[1], qz = qc[2];
+        parallel_for(dev, 4 * nkc * ps, [=] __device__(i64 i) {
+          const int a = patom[i % nproj];
+          double sn, cs;
+          sincos(qx * dc[3 * a] + qy * dc[3 * a + 1] + qz * dc[3 * a + 2], &sn, &cs);
+          P[i] = P[i] * c64{cs, sn};
+        });
+        nlq.apply_d(P, DP, 4 * static_cast<i64>(nkc) * nocc, nocc);
+        for (int d = 0; d < 3; ++d) {
+          c64* out = bnl + static_cast<i64>(d) * nocc * npw_q;
+          wave_gemm(dev, false, 'N', 'N', npw_q, nocc, nproj, kOne, dbq + static_cast<i64>(d) * nkc * tsq, npw_q, tsq,
+                    DP, nproj, ps, kZero, out, npw_q, vs, nkc);
+          wave_gemm(dev, false, 'N', 'N', npw_q, nocc, nproj, kOne, nlq.d_table(), npw_q, tsq,
+                    DP + (d + 1) * nkc * ps, nproj, ps, kOne, out, npw_q, vs, nkc);
+        }
+      }
+
+      // ---- Sternheimer: (H - eps_o) y = -Q (bloc + bnl), y in Q-space ----
+      c64* y = ar.alloc_zero<c64>(nkc * vs);
+      c64* r = ar.alloc<c64>(nkc * vs);
+      c64* z = ar.alloc<c64>(nkc * vs);
+      c64* p = ar.alloc<c64>(nkc * vs);
+      c64* ap = ar.alloc<c64>(nkc * vs);
+      c64* cbuf = ar.alloc<c64>(static_cast<i64>(nkc) * nocc * nv);
+      const i64 nvec = static_cast<i64>(nkc) * nv;
+      double* d_shift = ar.alloc<double>(nvec);
+      double* d_prec = ar.alloc<double>(nvec);  // 1 / eprec
+      double* d_a = ar.alloc<double>(nvec);
+      double* d_b = ar.alloc<double>(nvec);
+      {
+        std::vector<double> sh_host(nvec);
+        for (int j = 0; j < nkc; ++j)
+          for (int d = 0; d < 3; ++d)
+            for (int o = 0; o < nocc; ++o) sh_host[static_cast<i64>(j) * nv + d * nocc + o] = eps[(static_cast<i64>(k0) + j) * nbands + o];
+        dev.upload(d_shift, sh_host.data(), nvec * sizeof(double));
+        // eprec = 1.35 <u_o|T|u_o> (Teter-like preconditioner 1 / max(1, T_g / eprec))
+        const double* kin = bq.d_kin();
+        double* ek = ar.alloc<double>(static_cast<i64>(nkc) * nocc);
+        reduce_rows(dev, static_cast<i64>(nkc) * nocc, npw_q, [=] __device__(i64 v, i64 g) {
+          const int j = static_cast<int>(v / nocc);
+          const c64 x = pq[(static_cast<i64>(j) * nbq + v % nocc) * npw_q + g];
+          return kin[static_cast<i64>(j) * npw_q + g] * (x.re * x.re + x.im * x.im);
+        }, ek);
+        parallel_for(dev, nvec, [=] __device__(i64 v) {
+          const int j = static_cast<int>(v / nv);
+          d_prec[v] = 1.0 / (1.35 * ek[static_cast<i64>(j) * nocc + (v % nv) % nocc]);
+        });
+      }
+      auto project = [&](c64* x) {  // x -= Psi (Psi^H x) over the occupied states at k+q
+        wave_gemm(dev, false, 'C', 'N', nocc, nv, npw_q, kOne, pq, npw_q, pqs, x, npw_q, vs, kZero, cbuf, nocc,
+                  static_cast<i64>(nocc) * nv, nkc);
+        wave_gemm(dev, false, 'N', 'N', npw_q, nv, nocc, kMinusOne, pq, npw_q, pqs, cbuf, nocc,
+                  static_cast<i64>(nocc) * nv, kOne, x, npw_q, vs, nkc);
+      };
+      const double* kin_q = bq.d_kin();
+      auto precondition = [&](const c64* in, c64* out) {
+        parallel_for(dev, nkc * vs, [=] __device__(i64 i) {
+          const i64 v = i / npw_q;
+          const int g = static_cast<int>(i % npw_q);
+          const int j = static_cast<int>(v / nv);
+          if (fidx_q[static_cast<i64>(j) * npw_q + g] < 0) {
+            out[i] = c64{0.0, 0.0};
+            return;
+          }
+          const double t = kin_q[static_cast<i64>(j) * npw_q + g] * d_prec[v];
+          out[i] = in[i] * (1.0 / (t > 1.0 ? t : 1.0));
+        });
+      };
+      auto apply_a = [&](const c64* x, c64* out) {  // Q (H - eps) x
+        hq.apply(x, out, nv);
+        parallel_for(dev, nkc * vs, [=] __device__(i64 i) { out[i] = out[i] - x[i] * d_shift[i / npw_q]; });
+        project(out);
+      };
+      // r = -Q b
+      parallel_for(dev, nkc * vs, [=] __device__(i64 i) { r[i] = (bloc[i] + bnl[i]) * -1.0; });
+      project(r);
+      precondition(r, z);
+      project(z);
+      dev.copy(p, z, nkc * vs * sizeof(c64));
+      std::vector<double> rz(nvec), rr(nvec), pap(nvec), rz_new(nvec);
+      dots(dev, nvec, npw_q, r, npw_q, z, npw_q, d_a, nullptr);
+      dev.download(rz.data(), d_a, nvec * sizeof(double));
+      dots(dev, nvec, npw_q, r, npw_q, r, npw_q, d_a, nullptr);
+      dev.download(rr.data(), d_a, nvec * sizeof(double));
+      double rmax0 = 0.0;
+      for (double v : rr) rmax0 = std::max(rmax0, std::sqrt(v));
+      int it = 0;
+      double rmax = rmax0;
+      for (; it < opt.cg_max_iter && rmax > opt.cg_tol; ++it) {
+        apply_a(p, ap);
+        dots(dev, nvec, npw_q, p, npw_q, ap, npw_q, d_a, nullptr);
+        dev.download(pap.data(), d_a, nvec * sizeof(double));
+        std::vector<double> alpha(nvec);
+        for (i64 v = 0; v < nvec; ++v) alpha[v] = (pap[v] > 0.0 && rr[v] > 0.0) ? rz[v] / pap[v] : 0.0;
+        dev.upload(d_a, alpha.data(), nvec * sizeof(double));
+        parallel_for(dev, nkc * vs, [=] __device__(i64 i) {
+          const double al = d_a[i / npw_q];
+          y[i] = y[i] + p[i] * al;
+          r[i] = r[i] - ap[i] * al;
+        });
+        precondition(r, z);
+        project(z);
+        dots(dev, nvec, npw_q, r, npw_q, z, npw_q, d_a, nullptr);
+        dev.download(rz_new.data(), d_a, nvec * sizeof(double));
+        dots(dev, nvec, npw_q, r, npw_q, r, npw_q, d_a, nullptr);
+        dev.download(rr.data(), d_a, nvec * sizeof(double));
+        std::vector<double> beta(nvec);
+        rmax = 0.0;
+        for (i64 v = 0; v < nvec; ++v) {
+          beta[v] = rz[v] != 0.0 ? rz_new[v] / rz[v] : 0.0;
+          rz[v] = rz_new[v];
+          rmax = std::max(rmax, std::sqrt(rr[v]));
+        }
+        dev.upload(d_b, beta.data(), nvec * sizeof(double));
+        parallel_for(dev, nkc * vs, [=] __device__(i64 i) { p[i] = z[i] + p[i] * d_b[i / npw_q]; });
+      }
+      res.cg_iterations = std::max(res.cg_iterations, it);
+      res.cg_residual = std::max(res.cg_residual, rmax);
+
+      // ---- f-sum rule and susceptibility: per k, M[c][d] = sum_o Re <left_c u_o | y_d,o> ----
+      // left = the local velocity (k + G) u (pGv), or v_{k,k+q}^dagger u = (k + q + G) u + the nonlocal part (vGv)
+      c64* vleft = ar.alloc<c64>(nkc * vs);
+      {
+        const i64 us = static_cast<i64>(nocc) * npw_q;
+        parallel_for(dev, nkc * vs, [=] __device__(i64 i) {
+          const int g = static_cast<int>(i % npw_q);
+          const i64 v = i / npw_q;
+          const int j = static_cast<int>(v / nv);
+          const int d = static_cast<int>((v % nv) / nocc), o = static_cast<int>((v % nv) % nocc);
+          const double kq = fidx_q[static_cast<i64>(j) * npw_q + g] >= 0 ? kpg_q[(static_cast<i64>(j) * npw_q + g) * 3 + d] : 0.0;
+          vleft[i] = bnl[i] + utl[j * us + static_cast<i64>(o) * npw_q + g] * kq;
+        });
+      }
+      std::vector<double> mloc(static_cast<std::size_t>(nkc) * 9), mv(static_cast<std::size_t>(nkc) * 9);
+      {
+        double* dd = ar.alloc<double>(static_cast<i64>(nkc) * nocc);
+        std::vector<double> h(static_cast<std::size_t>(nkc) * nocc);
+        for (int c = 0; c < 3; ++c)
+          for (int d = 0; d < 3; ++d)
+            for (int which = 0; which < 2; ++which) {
+              const c64* left = (which == 0 ? bloc : vleft) + static_cast<i64>(c) * nocc * npw_q;
+              const c64* right = y + static_cast<i64>(d) * nocc * npw_q;
+              // vectors (j, o): left[j][c nocc + o], right[j][d nocc + o]
+              reduce_rows(dev, static_cast<i64>(nkc) * nocc, npw_q, [=] __device__(i64 v, i64 g) {
+                const i64 off = (v / nocc) * vs + (v % nocc) * npw_q + g;
+                const c64 a = left[off], b = right[off];
+                return a.re * b.re + a.im * b.im;
+              }, dd);
+              dev.download(h.data(), dd, h.size() * sizeof(double));
+              for (int j = 0; j < nkc; ++j) {
+                double s = 0.0;
+                for (int o = 0; o < nocc; ++o) s += h[static_cast<std::size_t>(j) * nocc + o];
+                (which == 0 ? mloc : mv)[static_cast<std::size_t>(j) * 9 + 3 * c + d] = s;
+              }
+            }
+      }
+      for (int j = 0; j < nkc; ++j) {
+        const double w = wq[j];
+        const double* ml = &mloc[static_cast<std::size_t>(j) * 9];
+        const double* mvv = &mv[static_cast<std::size_t>(j) * 9];
+        if (sh.s == 0)
+          for (int x = 0; x < 9; ++x) res.fsum[x] += w * 4.0 * ml[x];
+        for (int ii = 0; ii < 3; ++ii) {
+          if (sh.s != 0 && ii != sh.i) continue;
+          for (int a = 0; a < 3; ++a)
+            for (int b = 0; b < 3; ++b) {
+              double acc = 0.0, accv = 0.0;
+              for (int c = 0; c < 3; ++c)
+                for (int d = 0; d < 3; ++d) {
+                  const int f = levi(a, ii, c) * levi(b, ii, d);
+                  if (!f) continue;
+                  acc += f * ml[3 * c + d];
+                  accv += f * mvv[3 * c + d];
+                }
+              Q[sh.s + 1][3 * a + b] -= w * acc / (kC * kC * vol);
+              Qv[sh.s + 1][3 * a + b] -= w * accv / (kC * kC * vol);
+            }
+        }
+      }
+      if (sh.s == 0) continue;
+
+      // ---- on-site paramagnetic field: P1 = Bg_q^H y_d times exp(-i q.r_a), contracted with f ----
+      if (ngp) {
+        std::vector<c64> p1(static_cast<std::size_t>(nkc) * nv * ngp);
+        {
+          ArenaScope s(ar);
+          c64* d1 = ar.alloc<c64>(static_cast<i64>(nkc) * nv * ngp);
+          wave_gemm(dev, false, 'C', 'N', ngp, nv, npw_q, kOne, gq.d_table(), npw_q, gq.table_stride(), y, npw_q, vs, kZero,
+                    d1, ngp, static_cast<i64>(nv) * ngp, nkc);
+          dev.download(p1.data(), d1, p1.size() * sizeof(c64));
+        }
+        for (int b = 0; b < 3; ++b) {
+          int d = -1, sgn = 0;
+          for (int dd = 0; dd < 3; ++dd)
+            if (levi(b, sh.i, dd)) {
+              d = dd;
+              sgn = levi(b, sh.i, dd);
+            }
+          if (d < 0) continue;
+          for (int at = 0; at < nat; ++at) {
+            const GipawSpecies& g = gt.sets[atoms.species()[at]];
+            const int n = g_n[at];
+            const double ph = -(qc[0] * cart[at][0] + qc[1] * cart[at][1] + qc[2] * cart[at][2]);
+            const c64 e{std::cos(ph), std::sin(ph)};
+            for (int j = 0; j < nkc; ++j) {
+              const double pref = sh.s / (2.0 * q) * (2.0 / kC) * wq[j] / kC * sgn;
+              for (int o = 0; o < nocc; ++o) {
+                const c64* pa = &pk_host[(static_cast<std::size_t>(k0 + j) * nocc + o) * ngp + g_off[at]];
+                const c64* pb = &p1[(static_cast<std::size_t>(j) * nv + d * nocc + o) * ngp + g_off[at]];
+                for (int a = 0; a < 3; ++a) {
+                  // val = sum_nm conj(pa_n) (-f_a)_nm (e pb_m), f_a = i para_im
+                  c64 val{0.0, 0.0};
+                  for (int ni = 0; ni < n; ++ni)
+                    for (int mi = 0; mi < n; ++mi) {
+                      const double fi = g.para_im[a][ni * n + mi];
+                      if (fi == 0.0) continue;
+                      const c64 pbm = e * pb[mi];
+                      const c64 cp{pa[ni].re, -pa[ni].im};
+                      val = val + cp * pbm * c64{0.0, -fi};
+                    }
+                  // Re[-i val]
+                  para[9 * at + 3 * a + b] += pref * val.im;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // ---- bare current: j_a^(b)(r) += s/(2q) (2/c) w Re[-i <u|J^p_a(r)|X_b>] / Omega, X_b = levi(b,i,d) y_d ----
+      {
+        const int batch = std::max(1, std::min({wfft.batch(), nocc, 4}));
+        c64* ubox = ar.alloc<c64>(4 * batch * nfft);   // u, (k+G)_a u
+        c64* xbox = ar.alloc<c64>(4 * batch * nfft);   // X, (k+q+G)_a X
+        const c64* box = wfft.box<double>();
+        for (int b = 0; b < 3; ++b) {
+          int d = -1, sgn = 0;
+          for (int dd = 0; dd < 3; ++dd)
+            if (levi(b, sh.i, dd)) {
+              d = dd;
+              sgn = levi(b, sh.i, dd);
+            }
+          if (d < 0) continue;
+          for (int j = 0; j < nkc; ++j) {
+            const double pref = sh.s / (2.0 * q) * (2.0 / kC) * wq[j] * sgn / vol;
+            for (int o0 = 0; o0 < nocc; o0 += batch) {
+              const int nb = std::min(batch, nocc - o0);
+              const i64 wk0 = static_cast<i64>(k0 + j) * nbands + o0;
+              wfft.to_real(psi, wk0, nb, nbands);
+              dev.copy(ubox, box, nb * nfft * sizeof(c64));
+              for (int a = 0; a < 3; ++a) {
+                wfft.to_real_grad(psi, wk0, nb, nbands, a);
+                dev.copy(ubox + (a + 1) * batch * nfft, box, nb * nfft * sizeof(c64));
+              }
+              const i64 wq0 = static_cast<i64>(j) * nv + static_cast<i64>(d) * nocc + o0;
+              wq_fft.to_real(y, wq0, nb, nv);
+              dev.copy(xbox, box, nb * nfft * sizeof(c64));
+              for (int a = 0; a < 3; ++a) {
+                wq_fft.to_real_grad(y, wq0, nb, nv, a);
+                dev.copy(xbox + (a + 1) * batch * nfft, box, nb * nfft * sizeof(c64));
+              }
+              double* jb = jf + static_cast<i64>(b) * 3 * nfft;
+              const i64 bs = static_cast<i64>(batch) * nfft;
+              parallel_for(dev, nfft, [=] __device__(i64 rr) {
+                double acc[3] = {0.0, 0.0, 0.0};
+                for (int t = 0; t < nb; ++t) {
+                  const c64 u = ubox[t * nfft + rr], x = xbox[t * nfft + rr];
+                  for (int a = 0; a < 3; ++a) {
+                    const c64 pu = ubox[(a + 1) * bs + t * nfft + rr], px = xbox[(a + 1) * bs + t * nfft + rr];
+                    // <u|J^p_a|X> = -(1/2) [conj(pu) x + conj(u) px];  Re[-i z] = Im z
+                    const double im = (pu.re * x.im - pu.im * x.re) + (u.re * px.im - u.im * px.re);
+                    acc[a] += -0.5 * im;
+                  }
+                }
+                for (int a = 0; a < 3; ++a) jb[a * nfft + rr] += pref * acc[a];
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // ---- susceptibility, Biot-Savart, totals ----
+  double chi[9], chiv[9];
+  for (int x = 0; x < 9; ++x) {
+    const double f = (x % 4 == 0) ? 1.0 : 2.0;  // (2 - delta_ab)
+    chi[x] = f * (Q[2][x] - 2.0 * Q[1][x] + Q[0][x]) / (q * q);
+    chiv[x] = f * (Qv[2][x] - 2.0 * Qv[1][x] + Qv[0][x]) / (q * q);
+    res.chi_pgv[x] = chi[x];
+    res.chi_vgv[x] = chiv[x];
+    res.shape[x] = -1e6 * 8.0 * kPi / 3.0 * chi[x];
+  }
+  {
+    const auto& dims = basis.fft_dims();
+    std::vector<c64> jg(3 * nfft);
+    c64* work = ar.alloc<c64>(nfft);
+    const Mat3& B = lat.b();
+    for (int b = 0; b < 3; ++b) {
+      for (int a = 0; a < 3; ++a) {
+        const double* src = jf + (static_cast<i64>(b) * 3 + a) * nfft;
+        parallel_for(dev, nfft, [=] __device__(i64 i) { work[i] = c64{src[i], 0.0}; });
+        fft.forward(work, 1);
+        dev.download(&jg[a * nfft], work, nfft * sizeof(c64));
+      }
+      // B(G) = (4 pi / c) i G x j(G) / G^2 (j(G) = forward transform / nfft), sigma_ab = -B_a(R)
+      for (int i1 = 0; i1 < dims[0]; ++i1)
+        for (int i2 = 0; i2 < dims[1]; ++i2)
+          for (int i3 = 0; i3 < dims[2]; ++i3) {
+            const i64 idx = (static_cast<i64>(i1) * dims[1] + i2) * dims[2] + i3;
+            if (idx == 0) continue;
+            const int m[3] = {i1 <= dims[0] / 2 ? i1 : i1 - dims[0], i2 <= dims[1] / 2 ? i2 : i2 - dims[1],
+                              i3 <= dims[2] / 2 ? i3 : i3 - dims[2]};
+            double G[3];
+            for (int c = 0; c < 3; ++c) G[c] = m[0] * B.m[0][c] + m[1] * B.m[1][c] + m[2] * B.m[2][c];
+            const double g2 = G[0] * G[0] + G[1] * G[1] + G[2] * G[2];
+            c64 jv[3];
+            for (int c = 0; c < 3; ++c) jv[c] = jg[c * nfft + idx] * (1.0 / static_cast<double>(nfft));
+            // i G x j
+            c64 bg[3];
+            for (int c = 0; c < 3; ++c) {
+              const int c1 = (c + 1) % 3, c2 = (c + 2) % 3;
+              const c64 cr = jv[c2] * G[c1] - jv[c1] * G[c2];
+              bg[c] = c64{-cr.im, cr.re} * (4.0 * kPi / kC / g2);
+            }
+            for (int at = 0; at < nat; ++at) {
+              const Vec3& fr = atoms.frac()[at];
+              const double ph = 2.0 * kPi * (m[0] * fr[0] + m[1] * fr[1] + m[2] * fr[2]);
+              const double cs = std::cos(ph), sn = std::sin(ph);
+              for (int c = 0; c < 3; ++c) res.bare[9 * at + 3 * c + b] -= 1e6 * (bg[c].re * cs - bg[c].im * sn);
+            }
+          }
+    }
+  }
+  for (int x = 0; x < 9 * nat; ++x) res.para[x] = -1e6 * para[x];
+  // reported as QE-GIPAW prints them: [atom][b][a] = -B_in,a for B = e_b (the transpose of the field-first form)
+  for (std::vector<double>* t : {&res.bare, &res.para, &res.dia})
+    for (int at = 0; at < nat; ++at)
+      for (int a = 0; a < 3; ++a)
+        for (int b = a + 1; b < 3; ++b) std::swap((*t)[9 * at + 3 * a + b], (*t)[9 * at + 3 * b + a]);
+  for (int at = 0; at < nat; ++at)
+    for (int x = 0; x < 9; ++x)
+      res.total[9 * at + x] = res.bare[9 * at + x] + res.para[9 * at + x] + res.dia[9 * at + x] + res.shape[x] +
+                              (x % 4 == 0 ? res.core[at] : 0.0);
+  dev.sync();
+  return res;
+}
+
+}  // namespace ldft

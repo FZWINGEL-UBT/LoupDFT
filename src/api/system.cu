@@ -1239,6 +1239,21 @@ void System::get_array(const std::string& name, int index, void* buf, i64 bytes)
   if (name == "stress_augmentation") return mat3(last_stress.augmentation);
   if (name == "hubbard_ns") return copy_host(last_scf.hubbard_ns, buf, bytes, name);
   if (name == "stress") return mat3(last_stress.total);
+  if (name.rfind("nmr_", 0) == 0) {
+    const NmrResult& n = last_nmr;
+    auto arr9 = [&](const double* v) { return copy_host(std::vector<double>(v, v + 9), buf, bytes, name); };
+    if (name == "nmr_total") return copy_host(n.total, buf, bytes, name);
+    if (name == "nmr_bare") return copy_host(n.bare, buf, bytes, name);
+    if (name == "nmr_para") return copy_host(n.para, buf, bytes, name);
+    if (name == "nmr_dia") return copy_host(n.dia, buf, bytes, name);
+    if (name == "nmr_core") return copy_host(n.core, buf, bytes, name);
+    if (name == "nmr_fsum") return arr9(n.fsum);
+    if (name == "nmr_chi_pgv") return arr9(n.chi_pgv);
+    if (name == "nmr_chi_vgv") return arr9(n.chi_vgv);
+    if (name == "nmr_shape") return arr9(n.shape);
+    if (name == "nmr_stats")
+      return copy_host(std::vector<double>{double(n.cg_iterations), n.cg_residual, n.eig_residual}, buf, bytes, name);
+  }
   if (name == "stress_kinetic") return mat3(last_stress.kinetic);
   if (name == "stress_hartree") return mat3(last_stress.hartree);
   if (name == "stress_local") return mat3(last_stress.local);

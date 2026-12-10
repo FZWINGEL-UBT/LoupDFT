@@ -1,0 +1,62 @@
+// Layer 5 (derived): NMR shielding tensors of a closed-shell insulator, norm-conserving GIPAW (Pickard and
+// Mauri, PRB 63, 245101 (2001)), from a converged ground state.
+//
+// For every k-point and each of the shifts q = 0, +-q e_x, +-q e_y, +-q e_z: the occupied states of
+// H_{k+q} (an eigensolve started from those of k), the first-order states y_d = G_{k+q}(eps_o) v_d u_o of the
+// velocity v_{k+q,k} = -i grad + k + d/dk V_nl (Eq. 50) by a batched preconditioned conjugate-gradient
+// Sternheimer solve, and from them
+//   - the f-sum rule 4 sum_k w sum_o Re <p_a u|G_k v_b|u> (q = 0; -2 N_occ in a complete basis),
+//   - the bare macroscopic susceptibility chi (Eqs. 64, 65), with p (pGv) and v (vGv) on the left,
+//   - the bare current j(r) = lim (S(q) - S(-q)) / 2q (Eqs. 45, 52) and its field at the nuclei by
+//     Biot-Savart in reciprocal space (Eq. 61), the G = 0 term from chi_pGv for a spherical sample (Eq. 63),
+//   - the on-site paramagnetic field of the GIPAW reconstruction (Eqs. 46, 54; the operator -(1/c) L/r^3),
+//   - the on-site diamagnetic term (Eqs. 58, 59) and the all-electron core's (crystal/gipaw.hpp).
+// sigma = -dB_in/dB in ppm, sigma[atom][b][a] = -B_in,a for B = e_b (the index order QE-GIPAW prints).
+//
+// All projectors here carry the engine's phases exp(-i (k + G).r_a); the q-shifted operators of the paper
+// weight each atom by exp(i q.R), which turns into a factor exp(+-i q.r_a) on the projections (nmr.cu).
+#pragma once
+#include <string>
+#include <vector>
+
+#include "core/device.hpp"
+#include "crystal/atom_list.hpp"
+#include "crystal/species.hpp"
+#include "numerics/fft3d.hpp"
+#include "operators/hamiltonian.hpp"
+#include "operators/species_tables.hpp"
+#include "operators/wave_fft.hpp"
+
+namespace ldft {
+
+struct NmrOptions {
+  double q = 0.01;            // finite-difference step of the q -> 0 limits, Bohr^-1
+  double cg_tol = 1e-9;       // Sternheimer: residual norm per first-order state
+  int cg_max_iter = 400;
+  double eig_tol = 1e-10;     // occupied states at k + q: residual norm
+  int eig_max_iter = 200;
+  int extra_bands = 4;        // bands beyond the occupied ones in the k + q eigensolves
+  std::string projector = "smooth";  // GIPAW projector shape (crystal/gipaw.hpp)
+  double rs_ratio = 1.5;
+  int k_chunk = 0;            // k-points per pass (0: all)
+};
+
+struct NmrResult {
+  double fsum[9]{}, chi_pgv[9]{}, chi_vgv[9]{};   // [a][b]; chi dimensionless (volume, Gaussian units)
+  double shape[9]{};                              // ppm, -(8 pi / 3) chi_pgv
+  std::vector<double> bare, para, dia, total;     // [atom][a][b], ppm
+  std::vector<double> core;                       // [atom], ppm (isotropic)
+  int cg_iterations = 0;                          // largest number of CG steps of a pass
+  double cg_residual = 0.0;                       // largest final residual
+  double eig_residual = 0.0;                      // largest eigensolver residual at k + q
+};
+
+// ham: the Hamiltonian of the converged state (its basis: all k-points, complex full spheres, one spin,
+// norm-conserving), veff its potential; wfft its transforms; psi [nk][nbands][npw_pad] with eigenvalues
+// eps [nk][nbands]; nocc doubly occupied bands. Builds and frees its own objects in the device's arena.
+NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft, const double* veff,
+                        const SpeciesTables& tables, const std::vector<Species>& species, const AtomList& atoms,
+                        const c64* psi, int nbands, const std::vector<double>& eps, int nocc,
+                        const NmrOptions& opt);
+
+}  // namespace ldft

@@ -17,4 +17,7 @@ for el in H Al Si C N F Cl Mg O Ga As Ba Ti Fe Ni Pt Li P Re Co Mn; do [ -f "$DO
 # ... and from the JTH 1.1 PAW table downloaded the same day
 JTH=$HOME/loupdft_tables/jth11_paw_pbe_standard_upf/files
 for el in Si Fe Ni O Pt Li Co Mn P; do [ -f "$JTH/$el.upf" ] && cp -n "$JTH/$el.upf" "$DST"/$el.jth11-paw-pbe-standard.upf; done
+# ... and the GIPAW norm-conserving set of QE-GIPAW's NMR tests (converted to UPF v2 in ~/loupdft_tables, 10 Dec 2026)
+GIPAW=$HOME/loupdft_tables/gipaw_nc_tm
+for el in Si O C H; do [ -f "$GIPAW/$el.pbe-tm-gipaw.UPF2" ] && cp -n "$GIPAW/$el.pbe-tm-gipaw.UPF2" "$DST"/; done
 ls -la "$DST"

@@ -25,6 +25,22 @@ struct AtomicWfc {
   std::vector<double> rchi;    // r * chi(r)
 };
 
+// GIPAW reconstruction data (PP_GIPAW): one valence channel's all-electron and pseudo partial waves,
+// r phi(r) and r phi~(r) (PP_GIPAW_WFS_AE / _PS), with its cutoff radii (Bohr).
+struct GipawOrbital {
+  int l = 0;
+  std::string label;
+  double rc = 0.0, rc_us = 0.0;
+  std::vector<double> ae, ps;
+};
+
+// One all-electron core orbital r R(r) of PP_GIPAW_CORE_ORBITALS (a filled shell: 2 (2 l + 1) electrons).
+struct GipawCoreOrbital {
+  int n = 0, l = 0;
+  std::string label;
+  std::vector<double> u;
+};
+
 class Species {
  public:
   // Reads a UPF version 2 file: norm-conserving, or ultrasoft with its augmentation functions given on the
@@ -64,6 +80,12 @@ class Species {
   // R = u / r. Empty when the file has no core orbitals or they do not give PP_AE_NLCC (to 1e-6 of the core
   // charge): the one-centre terms then take the core's von Weizsaecker form.
   std::vector<double> ae_core_tau;
+  // GIPAW (NMR): the file's PP_GIPAW section; has_gipaw when it carries valence orbitals (or, for PAW, the
+  // partial waves serve: paw_as_gipaw). gipaw_vloc_ae / _ps: PP_GIPAW_VLOCAL_AE / _PS in Ha (empty if absent).
+  bool has_gipaw = false, paw_as_gipaw = false;
+  std::vector<GipawOrbital> gipaw_orbitals;
+  std::vector<GipawCoreOrbital> gipaw_core;
+  std::vector<double> gipaw_vloc_ae, gipaw_vloc_ps;
   std::string aug_shape;
   int iraug = 0, lmax_aug = 0;
   double core_energy = 0.0;

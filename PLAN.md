@@ -3052,3 +3052,30 @@ dia / core / macroscopic shape, per atom):
 6. The GIPAW para- and diamagnetic on-site terms and the core contribution.
 7. Ultrasoft and PAW (the overlap's terms, Yates 2007), then molecules (isolated cells, Gamma), then a
    solvent model, then protein-sized systems.
+8. (Owner's colleague, 10 Dec 2026, after stages 1-7.) Molecular GIAO shielding with PBE0 / pcSseg-2 on the
+   GPU, on the Gaussian-basis side (`loupdft/molecular.py`, `native_molecular.py`): London-orbital integral
+   derivatives, coupled-perturbed KS with exact exchange, the pcSseg-2 basis; oracle ORCA (the colleague's
+   CPU runs) or PySCF's GIAO NMR. Base: branch `codex/native-molecular` (worktree `D:\Margraf\LoupDFT-native-molecular`, native CUDA hybrids with screened direct exchange, RI-JK, analytic forces; not merged into main on 10 Dec).
+   Oracle files (owner, 10 Dec): ORCA `! PBE0 pcSseg-2 TightSCF NMR` of "alanine_32" (13 atoms, 314 basis
+   functions, 32 MPI ranks, 16 min 12 s total) in `.scratch/orca_alanine32/` (inp, out, property.txt, gbw).
+   Its geometry is compressed tenfold (coordinates apparently in nm read as Angstrom: nuclear repulsion
+   1626 Eh, total energy +69.58 Eh, shieldings -977 to +72 ppm): a valid numerical oracle of the method,
+   but not chemistry; a run with the coordinates times ten is the meaningful comparison.
+
+Status 10 Dec 2026 (stages 1-5 in code; `src/derived/nmr.cu`, `System.nmr()`, `tests/test_nmr.py`):
+- GIPAW data read in `species.cpp` and `pyref/upf.py`; core term Si 837.91, O 270.67 ppm as QE-GIPAW.
+- GPU module: k + q occupied states by LOBPCG from those of k, first-order states by a batched preconditioned
+  CG Sternheimer solve (34 steps to 1e-9), current by FFTs, Biot-Savart on the host; double precision.
+  The k + q states use the plane waves of k (`PwBasis::Shifted`): a sphere about k + q trades plane waves at
+  its edge, steps that the second difference of chi divides by q^2 (quartz chi_pGv -87/-80/-81 instead of
+  -68.5 at q = 0.01, O bare off by 3.4 ppm).
+- Alpha-quartz, 27 k (full shifted 3x3x3, no symmetry), 50 Ry, q = 0.01, against QE-GIPAW 7.5 (10 irreducible k):
+  f-sum -47.7256/-47.7197/-47.7279 (equal to 4 digits); chi vGv -64.741 (QE -64.743), pGv -68.52/-68.62/-68.36
+  (QE -68.46/-68.55/-68.29); shape 8.438 (8.43); bare Si1 tensor equal to QE's printout to 4 decimals, O bare
+  23.752/23.739/23.718 (23.75/23.74/23.72); para Si -383.66 (-383.68), O -87.10/-87.12 (-87.04/-87.06);
+  dia Si 4.77 (5.42), O 8.63 (7.73); totals Si 439.57 (440.18), O 224.39 (223.54).
+- Open: the dia term (not a projector effect: step vs smooth projectors move it by 0.004 ppm; cross-l terms are
+  traceless) - a term of the later formulation with the nonlocal pseudopotential is suspected; the para term
+  depends on the projector construction (step projectors: O para -90.0), QE's is not published in the 2001 paper.
+- GPU vs NumPy reference (1 k, 10 Ha): every term equal (test_nmr_gpu_matches_reference).
+- Time on the local RTX 5060 Ti (development only, not a benchmark): 175 s for the 27 k; QE-GIPAW 33 s on 8 PC cores.

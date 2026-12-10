@@ -18,6 +18,7 @@
 #include "crystal/symmetry.hpp"
 #include "derived/forces.hpp"
 #include "derived/stress.hpp"
+#include "derived/nmr.hpp"
 #include "numerics/fft3d.hpp"
 #include "operators/density.hpp"
 #include "operators/effective_potential.hpp"
@@ -277,6 +278,9 @@ class System {
   std::unique_ptr<Stress> stress;
   ForceTerms last_forces;
   StressTerms last_stress;
+  // NMR shielding tensors of the last SCF state (system_nmr.cu); results in last_nmr.
+  void nmr(const NmrOptions& opt);
+  NmrResult last_nmr;
   int nbands = 0;
 
   // Operator-level test entry: runs the named operator on host buffers (sizes are checked).

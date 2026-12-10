@@ -29,6 +29,14 @@ class Upf:
     wfc_l: list = field(default_factory=list)
     wfc_occ: list = field(default_factory=list)
     rchi: list = field(default_factory=list)
+    # GIPAW (PP_GIPAW): valence reconstruction orbitals (label, l, rc, rc_us, r phi_AE, r phi_PS), core
+    # orbitals (label, n, l, r R) and the local potentials (Ha; None if absent)
+    has_gipaw: bool = False
+    paw_as_gipaw: bool = False
+    gipaw_orbitals: list = field(default_factory=list)
+    gipaw_core: list = field(default_factory=list)
+    gipaw_vloc_ae: np.ndarray | None = None
+    gipaw_vloc_ps: np.ndarray | None = None
 
     @property
     def msh(self) -> int:
@@ -90,7 +98,35 @@ def read_upf(path) -> Upf:
         u.wfc_occ.append(float(a.get("occupation", "0").replace("D", "E")))
         u.rchi.append(c)
     _normalise_wfcs(u, text, head, truth)
+    _read_gipaw(u, text, head, truth, mesh)
     return u
+
+
+def _read_gipaw(u, text, head, truth, mesh):
+    u.paw_as_gipaw = truth(head.get("paw_as_gipaw", "F"))
+    m = re.search(r"<PP_GIPAW(\s[^>]*)?>(.*?)</PP_GIPAW>", text, re.S)
+    if not m:
+        return
+    g = m.group(2)
+    ival = lambda a, k: int(round(float(a[k])))
+    for a, body in re.findall(r"<PP_GIPAW_CORE_ORBITAL\.\d+(\s[^>]*)>(.*?)</PP_GIPAW_CORE_ORBITAL\.\d+>", g, re.S):
+        a = _attrs(a)
+        v = np.array(body.replace("D", "E").split(), dtype=float)
+        assert len(v) == mesh
+        u.gipaw_core.append(dict(label=a.get("label", ""), n=ival(a, "n"), l=ival(a, "l"), u=v))
+    for a, body in re.findall(r"<PP_GIPAW_ORBITAL\.\d+(\s[^>]*)>(.*?)</PP_GIPAW_ORBITAL\.\d+>", g, re.S):
+        a = _attrs(a)
+        ae = _block(body, "PP_GIPAW_WFS_AE")[1]
+        ps = _block(body, "PP_GIPAW_WFS_PS")[1]
+        assert len(ae) == mesh and len(ps) == mesh
+        u.gipaw_orbitals.append(dict(label=a.get("label", ""), l=ival(a, "l"), rc=float(a["cutoff_radius"]),
+                                     rc_us=float(a.get("ultrasoft_cutoff_radius", a["cutoff_radius"])), ae=ae, ps=ps))
+    vae = _block(g, "PP_GIPAW_VLOCAL_AE")[1]
+    vps = _block(g, "PP_GIPAW_VLOCAL_PS")[1]
+    u.gipaw_vloc_ae = None if vae is None else vae * RY
+    u.gipaw_vloc_ps = None if vps is None else vps * RY
+    is_paw = truth(head.get("is_paw", "F"))
+    u.has_gipaw = bool(u.gipaw_orbitals) or (is_paw and u.paw_as_gipaw)
 
 
 def _normalise_wfcs(u, text, head, truth):

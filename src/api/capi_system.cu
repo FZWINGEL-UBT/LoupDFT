@@ -106,6 +106,16 @@ extern "C" int ldft_system_derivatives(ldft_system* s, int forces, int stress) {
   return guarded([&] { s->sys.derivatives(forces != 0, stress != 0); });
 }
 
+extern "C" int ldft_system_nmr(ldft_system* s, double q, const char* projector, double cg_tol) {
+  return guarded([&] {
+    ldft::NmrOptions o;
+    o.q = q;
+    o.projector = projector;
+    o.cg_tol = cg_tol;
+    s->sys.nmr(o);
+  });
+}
+
 extern "C" int ldft_system_set_positions(ldft_system* s, const double* frac) {
   return guarded([&] {
     std::vector<ldft::Vec3> f(s->sys.natoms());

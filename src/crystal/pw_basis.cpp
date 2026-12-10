@@ -119,6 +119,21 @@ PwBasis::PwBasis(const PwBasis& all, Window w)
   move_window(all, w.k0);
 }
 
+PwBasis::PwBasis(const PwBasis& base, const Shifted& s)
+    : lat_(base.lat_), ecut_(base.ecut_), ecut_rho_(base.ecut_rho_), kfrac_(s.kfrac),
+      kweight_(s.kfrac.size(), 1.0 / static_cast<double>(std::max<std::size_t>(s.kfrac.size(), 1))), rho_(base.rho_),
+      dims_(base.dims_), npw_pad_(base.npw_pad_) {
+  const int n = static_cast<int>(s.kfrac.size());
+  LDFT_REQUIRE(!base.gamma_half_ && window_n_ == 0 && n > 0 && s.k0 >= 0 && s.k0 + n <= base.nk(),
+               "Shifted: k-points " << s.k0 << " + " << n << " of a full basis of " << base.nk());
+  for (int j = 0; j < n; ++j) {
+    GSphere sp = base.spheres_[s.k0 + j];
+    recompute_cartesian(sp, lat_, s.kfrac[j]);
+    npw_max_ = std::max(npw_max_, sp.n());
+    spheres_.push_back(std::move(sp));
+  }
+}
+
 void PwBasis::move_window(const PwBasis& all, int k0) {
   LDFT_REQUIRE(window_n_ > 0 && k0 >= 0 && k0 + window_n_ <= all.nk(), "k-point window out of range");
   kfrac_.assign(all.kfrac_.begin() + k0, all.kfrac_.begin() + k0 + window_n_);

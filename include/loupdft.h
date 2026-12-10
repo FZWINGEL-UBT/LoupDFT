@@ -93,6 +93,10 @@ int ldft_system_set_basis_cell(ldft_system* s, const double* cell);
 int ldft_system_forces(ldft_system* s);
 /* Either of them alone (non-zero: compute). */
 int ldft_system_derivatives(ldft_system* s, int forces, int stress);
+/* NMR shielding tensors (GIPAW, norm-conserving, one spin, no symmetry) of the last SCF state. Arrays:
+ * nmr_total/bare/para/dia [natoms][3][3] ppm, nmr_core [natoms], nmr_fsum/chi_pgv/chi_vgv/shape [3][3],
+ * nmr_stats [3] (CG steps, CG residual, eigensolver residual). q in 1/Bohr, projector "smooth" or "step". */
+int ldft_system_nmr(ldft_system* s, double q, const char* projector, double cg_tol);
 
 /* After commit: new fractional positions [natoms][3] of the same atoms in the same cell. Basis, transforms
  * and the electronic state stay; the next ldft_system_scf starts from the wavefunctions and the density it
