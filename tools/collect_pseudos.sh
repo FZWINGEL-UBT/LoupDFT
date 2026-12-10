@@ -20,4 +20,6 @@ for el in Si Fe Ni O Pt Li Co Mn P; do [ -f "$JTH/$el.upf" ] && cp -n "$JTH/$el.
 # ... and the GIPAW norm-conserving set of QE-GIPAW's NMR tests (converted to UPF v2 in ~/loupdft_tables, 10 Dec 2026)
 GIPAW=$HOME/loupdft_tables/gipaw_nc_tm
 for el in Si O C H; do [ -f "$GIPAW/$el.pbe-tm-gipaw.UPF2" ] && cp -n "$GIPAW/$el.pbe-tm-gipaw.UPF2" "$DST"/; done
+# (and its ultrasoft oxygen, for the ultrasoft NMR tests)
+[ -f "$GIPAW/O.pbe-rrkjus-gipaw-dc.UPF2" ] && cp -n "$GIPAW/O.pbe-rrkjus-gipaw-dc.UPF2" "$DST"/
 ls -la "$DST"

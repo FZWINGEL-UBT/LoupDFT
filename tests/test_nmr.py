@@ -146,3 +146,68 @@ def test_nmr_molecule_in_box_matches_qe_gipaw():
     np.testing.assert_allclose(n["core"][:2], [200.33, 0.0], atol=0.01)
     np.testing.assert_allclose(iso(n["total"]), [186.51] + [31.14] * 4, atol=0.02)
     np.testing.assert_allclose(iso(n["shape"]), 0.30, atol=0.01)
+
+
+def _us_quartz_system(ecut, kpts):
+    """Quartz with QE-GIPAW's ultrasoft oxygen (rrkjus, tests/NMR/US) and the norm-conserving silicon."""
+    from loupdft.system import System
+
+    o = util.PSEUDO_DIR / "O.pbe-rrkjus-gipaw-dc.UPF2"
+    if not o.exists():
+        raise FileNotFoundError(f"{o} missing: run tools/collect_pseudos.sh")
+    return System(CELL, [gipaw_upf("Si"), str(o)], ATOM_SPECIES, FRAC, ecut, kpts=kpts, xc="pbe_qe", nbands=28,
+                  ecut_rho=10.0 * ecut, nmr=1)
+
+
+@pytest.mark.slow
+def test_nmr_ultrasoft_gpu_matches_reference():
+    """Ultrasoft quartz at one k-point: the GPU module against the dense reference (generalized eigenproblems,
+    the screened D of the SCF), term by term. The GPU's bare holds the reference's three currents."""
+    from loupdft.pyref.nmr import NmrReference
+    from loupdft.pyref.upf import read_upf
+
+    ecut, k = 10.0, np.array([[1 / 6, 1 / 6, 1 / 6]])
+    with _us_quartz_system(ecut, k) as s:
+        s.scf(scf_etol=1e-12, scf_rtol=1e-10, scf_max_iter=150)
+        g = s.nmr(q=0.01)
+        veff = s.array("veff", np.float64, (s.nfft,))
+        dims = s.fft_dims
+        nm = 8
+        dmat = s.array("nl_dmat", np.float64, (len(ATOM_SPECIES), nm, nm))
+    upfs = [read_upf(gipaw_upf("Si")), read_upf(str(util.PSEUDO_DIR / "O.pbe-rrkjus-gipaw-dc.UPF2"))]
+    ref = NmrReference(CELL, upfs, ATOM_SPECIES, FRAC, ecut, k, np.ones(1), veff, dims, 24, dmat=dmat).run(q=0.01)
+    np.testing.assert_allclose(g["chi_pgv"], ref["chi"]["pGv"], rtol=1e-4, atol=1e-10)
+    np.testing.assert_allclose(g["chi_vgv"], ref["chi"]["vGv"], rtol=1e-4, atol=1e-10)
+    tr = lambda t: np.swapaxes(t, 1, 2)
+    bare = ref["sigma_bare"] + ref["sigma_bare_oo"] + ref["sigma_bare_lq"]
+    np.testing.assert_allclose(g["bare"], tr(bare), atol=2e-3, err_msg="bare")
+    for name in ("para", "para_oo", "para_lq", "dia"):
+        np.testing.assert_allclose(g[name], tr(ref["sigma_" + name]), atol=2e-3, err_msg=name)
+    assert np.abs(ref["sigma_para_lq"][3:]).max() > 10.0  # the ultrasoft terms are there
+
+
+@pytest.mark.slow
+def test_nmr_ultrasoft_quartz_matches_qe_gipaw():
+    """Quartz with the ultrasoft oxygen at 40 / 400 Ry, shifted 3x3x3, q = 0.01, against gipaw.x 7.5 (verbosity
+    'high'; its bare holds the occupied-space and L_R Q_R currents, para_oo and para_lq are printed apart).
+    Every term within 0.01 ppm except O para (-0.28) and O para_lq (+0.21), whose sum agrees to 0.07; totals
+    within 0.1. (At 20 Ry the norm-conserving quartz shows the same 0.15-0.2 ppm para offset against QE-GIPAW:
+    a cutoff effect of the on-site term, not of the ultrasoft one.)"""
+    with _us_quartz_system(20.0, _kmesh(3)) as s:
+        s.scf(scf_etol=1e-12, scf_rtol=1e-10, scf_max_iter=150)
+        n = s.nmr(q=0.01)
+    iso = lambda t: np.trace(t, axis1=-2, axis2=-1) / 3
+    six = lambda a, b, c: [a, b, c] * 2
+    np.testing.assert_allclose(iso(n["total"]), [431.26, 431.26, 431.40] + six(223.58, 223.56, 223.54), atol=0.1)
+    np.testing.assert_allclose(iso(n["bare"]), [-28.78] * 3 + six(64.16, 64.16, 64.15), atol=0.01)
+    np.testing.assert_allclose(iso(n["dia"]), [5.44] * 3 + [17.70] * 6, atol=0.01)
+    np.testing.assert_allclose(iso(n["para_oo"]), [-11.08, -11.08, -11.09] + [-1.71] * 6, atol=0.01)
+    np.testing.assert_allclose(iso(n["para"])[:3], [-366.73, -366.73, -366.58], atol=0.05)
+    np.testing.assert_allclose(iso(n["para_lq"])[:3], [-13.51] * 3, atol=0.01)
+    np.testing.assert_allclose(iso(n["para"] + n["para_lq"])[3:], np.array(six(-6.92, -6.94, -6.94)) - 128.74,
+                               atol=0.1)
+    np.testing.assert_allclose(n["bare"][0], [[-28.1772, 1.3003, 0.2864], [1.2945, -29.6730, 0.1696],
+                                              [-0.8900, -0.5078, -28.5027]], atol=2e-3)
+    mol = abs(np.linalg.det(CELL)) * 0.529177210903e-8 ** 3 * 6.02214076e23 * 1e6
+    np.testing.assert_allclose(np.diag(n["chi_vgv"]) * mol, [-62.8210, -62.8671, -62.7333], atol=0.02)
+    np.testing.assert_allclose(np.diag(n["shape"]), [8.0156, 8.0326, 7.9835], atol=0.02)

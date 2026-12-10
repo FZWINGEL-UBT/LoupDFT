@@ -166,8 +166,12 @@ GipawSpecies::GipawSpecies(const Species& sp, const std::string& projector, doub
     LDFT_REQUIRE(o.l >= 0 && o.l <= kLMax, "GIPAW orbital with l = " << o.l);
     l.push_back(o.l);
   }
+  // the reconstruction radius: the ultrasoft one where the data set has it (the PS orbitals of ultrasoft sets
+  // differ from the AE ones up to rc_us; quartz O with rrkjus: projectors and integrals up to rc put the on-site
+  // terms 0.1-6 ppm from QE-GIPAW, up to rc_us within 0.15); rc_us = rc for norm-conserving sets
+  auto rcut = [](const auto& o) { return std::max(o.rc, o.rc_us); };
   double rcmax = 0.0;
-  for (const auto& o : orbs) rcmax = std::max(rcmax, o.rc);
+  for (const auto& o : orbs) rcmax = std::max(rcmax, rcut(o));
   npt = static_cast<int>(std::upper_bound(sp.r.begin(), sp.r.end(), rcmax) - sp.r.begin());
   npt = std::max(npt, 3);
   if (npt % 2 == 0) ++npt;
@@ -180,7 +184,7 @@ GipawSpecies::GipawSpecies(const Species& sp, const std::string& projector, doub
       if (l[i] == lv) idx.push_back(i);
     if (idx.empty()) continue;
     double rc = 0.0;
-    for (int i : idx) rc = std::max(rc, orbs[i].rc);
+    for (int i : idx) rc = std::max(rc, rcut(orbs[i]));
     for (int j = 0; j < npt; ++j)
       f[j] = projector == "step" ? (sp.r[j] <= rc ? 1.0 : 0.0) : smooth_cut(sp.r[j], rc, rc / rs_ratio);
     // "single": one projector per channel, from the first (bound) partial wave; the others get none
@@ -201,7 +205,7 @@ GipawSpecies::GipawSpecies(const Species& sp, const std::string& projector, doub
         rp[idx[a]][j] = s;
       }
   }
-  // one-centre radial integrals up to rc (the projectors' range): the AE and PS partial waves of unbound
+  // one-centre radial integrals up to rc (the projectors' range, rc_us for ultrasoft sets): the AE and PS partial waves of unbound
   // states differ slightly beyond it, and their near-dependent pairs amplify any tail (quartz O dia +0.9 ppm
   // over the whole mesh; QE-GIPAW 7.5 agrees with the integrals up to rc)
   r3.assign(no * no, 0.0);

@@ -37,6 +37,7 @@ class Upf:
     gipaw_core: list = field(default_factory=list)
     gipaw_vloc_ae: np.ndarray | None = None
     gipaw_vloc_ps: np.ndarray | None = None
+    qqq: np.ndarray | None = None  # ultrasoft / PAW: q_ij = int Q_ij (PP_Q), (nbeta, nbeta)
 
     @property
     def msh(self) -> int:
@@ -139,6 +140,7 @@ def _normalise_wfcs(u, text, head, truth):
     nbeta = len(u.rbeta)
     q = _block(text, "PP_Q")[1] if us and nbeta else None
     qqq = q.reshape(nbeta, nbeta) if q is not None else None
+    u.qqq = qqq
     kk = max(u.beta_cut) if nbeta else 0
     if us and truth(head.get("is_paw", "F")):
         aug = re.search(r"<PP_AUGMENTATION(.*?)>", text, re.S)

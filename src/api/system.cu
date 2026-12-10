@@ -1264,6 +1264,8 @@ void System::get_array(const std::string& name, int index, void* buf, i64 bytes)
     if (name == "nmr_bare") return copy_host(n.bare, buf, bytes, name);
     if (name == "nmr_para") return copy_host(n.para, buf, bytes, name);
     if (name == "nmr_dia") return copy_host(n.dia, buf, bytes, name);
+    if (name == "nmr_para_oo") return copy_host(n.para_oo, buf, bytes, name);
+    if (name == "nmr_para_lq") return copy_host(n.para_lq, buf, bytes, name);
     if (name == "nmr_core") return copy_host(n.core, buf, bytes, name);
     if (name == "nmr_fsum") return arr9(n.fsum);
     if (name == "nmr_chi_pgv") return arr9(n.chi_pgv);

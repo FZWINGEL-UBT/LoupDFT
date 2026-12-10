@@ -13,6 +13,16 @@
 //   - the on-site diamagnetic term (Eqs. 58, 59) and the all-electron core's (crystal/gipaw.hpp).
 // sigma = -dB_in/dB in ppm, sigma[atom][b][a] = -B_in,a for B = e_b (the index order QE-GIPAW prints).
 //
+// Ultrasoft data sets (Yates, Pickard and Mauri, PRB 76, 024401 (2007), from its open restatements; see
+// .scratch/nmr/us_gipaw_equations.md): the eigenproblems at k + q and the Sternheimer equations with S
+// (solutions S-orthogonal to the occupied states, residuals in the dual space), the screened couplings D of
+// the SCF, the velocity d/dk (V_nl - eps_o Q), the occupied-space part -P_occ(k+q) d/dk Q u of the first-order
+// states (in the bare current and para_oo; weight 1 in this q-difference form) and the response to the
+// one-centre L_R Q_R term, a q = 0 Sternheimer solve per field direction (in the bare current and para_lq).
+// The GIPAW projectors and one-centre integrals reach to the ultrasoft radius rc_us. Quartz with QE-GIPAW's
+// rrkjus oxygen at 40 Ry: every term within 0.01 ppm of gipaw.x 7.5 but O para / para_lq (-0.28 / +0.21, sum
+// 0.07); totals within 0.07.
+//
 // All projectors here carry the engine's phases exp(-i (k + G).r_a); the q-shifted operators of the paper
 // weight each atom by exp(i q.R), which turns into a factor exp(+-i q.r_a) on the projections (nmr.cu).
 #pragma once
@@ -54,6 +64,7 @@ struct NmrResult {
   double fsum[9]{}, chi_pgv[9]{}, chi_vgv[9]{};   // [a][b]; chi dimensionless (volume, Gaussian units)
   double shape[9]{};                              // ppm, -(8 pi / 3) chi_pgv
   std::vector<double> bare, para, dia, total;     // [atom][a][b], ppm
+  std::vector<double> para_oo, para_lq;           // ultrasoft: occupied-space and L_R Q_R parts of para
   std::vector<double> core;                       // [atom], ppm (isotropic)
   int cg_iterations = 0;                          // largest number of CG steps of a pass
   int eig_iterations = 0;                         // largest number of eigensolver steps of a pass

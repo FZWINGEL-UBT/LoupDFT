@@ -71,19 +71,22 @@ class GipawSet:
     step at rc (projector="step").
     """
 
-    def __init__(self, u, projector="smooth", rs_ratio=1.5, radial="rc"):
+    def __init__(self, u, projector="smooth", rs_ratio=1.5, radial="rc_us", proj_radius="rc_us"):
         self.u = u
         orbs = u.gipaw_orbitals
         self.l = np.array([o["l"] for o in orbs], dtype=int)
         self.label = [o["label"] for o in orbs]
         r, rab = u.r, u.rab
         self.rp = []  # r p~(r) per orbital, on the first self.n points
-        rc = max(o["rc"] for o in orbs)
-        self.n = cutoff_index(r, rc)
+        rkey = "rc_us" if radial == "rc_us" else "rc"
+        pkey = "rc_us" if proj_radius == "rc_us" else "rc"
+        rc = max(o[rkey] for o in orbs)
+        self.n = cutoff_index(r, max(rc, max(o[pkey] for o in orbs)))
+        self.nrad = cutoff_index(r, rc)
         n = self.n
         for l in sorted(set(self.l)):
             idx = np.nonzero(self.l == l)[0]
-            rcl = max(orbs[i]["rc"] for i in idx)
+            rcl = max(orbs[i][pkey] for i in idx)
             f = (r[:n] <= rcl).astype(float) if projector == "step" else smooth_cut(r[:n], rcl, rcl / rs_ratio)
             ps = np.array([orbs[i]["ps"][:n] for i in idx])
             w = simpson_weights(n) * rab[:n]
@@ -97,9 +100,9 @@ class GipawSet:
         # partial waves of unbound states differ slightly beyond rc
         rr = np.where(r > 0, r, np.inf)
         wall = simpson_weights(len(r)) * rab
-        if radial == "rc":
+        if radial in ("rc", "rc_us"):
             wall = np.zeros(len(r))
-            wall[:n] = simpson_weights(n) * rab[:n]
+            wall[:self.nrad] = simpson_weights(self.nrad) * rab[:self.nrad]
         no = len(orbs)
         self.r3 = np.zeros((no, no))
         self.r1 = np.zeros((no, no))
@@ -250,6 +253,57 @@ def kb_channels(u):
     return [(l, u.rbeta[b], u.kkbeta) for b, l in enumerate(u.beta_l)]
 
 
+# the occupied part of the first-order states in the q-difference form: -sum_o' |u_o',k+q><u_o',k+q| s |u_o,k>
+# (QE-GIPAW's para_oo and bare are reproduced with 1, not the 1/2 of the symmetric-gauge q = 0 formula)
+OO_FACTOR = 1.0
+
+
+def _block_diag(blocks):
+    n = sum(len(b) for b in blocks)
+    out = np.zeros((n, n), dtype=np.result_type(*blocks) if blocks else float)
+    o = 0
+    for b in blocks:
+        out[o:o + len(b), o:o + len(b)] = b
+        o += len(b)
+    return out
+
+
+def kb_qmatrix(upfs, atom_species):
+    """q_(b m),(b' m') = qqq[b][b'] for (l, m) = (l', m'), block-diagonal over atoms (zero for NC)."""
+    blocks = []
+    for s in atom_species:
+        u = upfs[s]
+        idx = [(b, l, m) for b, l in enumerate(u.beta_l) for m in range(2 * l + 1)]
+        q = np.zeros((len(idx), len(idx)))
+        if u.qqq is not None:
+            for i, (b, l, m) in enumerate(idx):
+                for j, (b2, l2, m2) in enumerate(idx):
+                    if l == l2 and m == m2:
+                        q[i, j] = u.qqq[b, b2]
+        blocks.append(q)
+    return _block_diag(blocks)
+
+
+def kb_lqmatrix(upfs, atom_species):
+    """(3, nproj, nproj): qqq[b][b'] <l m | L_a | l m'> (same l), block-diagonal over atoms."""
+    out = []
+    for a in range(3):
+        blocks = []
+        for s in atom_species:
+            u = upfs[s]
+            idx = [(b, l, m) for b, l in enumerate(u.beta_l) for m in range(2 * l + 1)]
+            q = np.zeros((len(idx), len(idx)), complex)
+            if u.qqq is not None:
+                lm = {l: angular_l(l) for l in set(u.beta_l)}
+                for i, (b, l, m) in enumerate(idx):
+                    for j, (b2, l2, m2) in enumerate(idx):
+                        if l == l2 and l > 0:
+                            q[i, j] = u.qqq[b, b2] * lm[l][a, m, m2]
+            blocks.append(q)
+        out.append(_block_diag(blocks))
+    return out
+
+
 def kb_dmatrix(upfs, atom_species):
     blocks = []
     for s in atom_species:
@@ -282,7 +336,7 @@ class NmrReference:
     """
 
     def __init__(self, cell, upfs, atom_species, frac, ecut, kpts, weights, veff, dims, nocc,
-                 projector="smooth", rs_ratio=1.5, fft_workers=8):
+                 projector="smooth", rs_ratio=1.5, fft_workers=8, dmat=None, radial="rc_us", proj_radius="rc_us"):
         self.cell = np.asarray(cell, float)
         self.Bm = rb.reciprocal(self.cell)
         self.vol = abs(np.linalg.det(self.cell))
@@ -298,7 +352,16 @@ class NmrReference:
         self.workers = fft_workers
         self.kb = Projectors(self.cell, upfs, self.atom_species, self.frac, [kb_channels(u) for u in upfs])
         self.D = kb_dmatrix(upfs, self.atom_species)
-        self.gipaw = [GipawSet(u, projector, rs_ratio) for u in upfs]
+        # ultrasoft: the screened couplings D (the engine's nl_dmat, [atom][nmax][nmax]), the overlap
+        # S = 1 + sum |beta> q <beta| (q from PP_Q) and the one-centre L q of the L_R Q_R term
+        self.Qm = kb_qmatrix(upfs, self.atom_species)
+        self.LQ = kb_lqmatrix(upfs, self.atom_species)
+        self.us = bool(np.any(self.Qm))
+        self.self_exclude = False
+        if dmat is not None:
+            blocks = [np.asarray(dmat)[a, :upfs[sp].nproj, :upfs[sp].nproj] for a, sp in enumerate(self.atom_species)]
+            self.D = _block_diag(blocks)
+        self.gipaw = [GipawSet(u, projector, rs_ratio, radial, proj_radius) for u in upfs]
         self.gp = Projectors(self.cell, upfs, self.atom_species, self.frac,
                              [[(g.l[i], g.rp[i], g.n) for i in range(len(g.l))] for g in self.gipaw])
         # one-centre operators per species, in the order of the projector functions (orbital, m)
@@ -335,6 +398,13 @@ class NmrReference:
         h += B @ self.D @ B.conj().T
         return h, B
 
+    def _eigh(self, h, B):
+        """Eigenpairs of H c = e S c (S-orthonormal vectors)."""
+        if not self.us:
+            return np.linalg.eigh(h)
+        from scipy import linalg as sl
+        return sl.eigh(h, np.eye(len(h)) + B @ self.Qm @ B.conj().T)
+
     def _to_real(self, m, c):
         """Columns of c (npw, n) on the box: (n, nfft) of sum_G c_G e^{iG.r} / sqrt(Omega)."""
         n1, n2, n3 = self.dims
@@ -352,13 +422,16 @@ class NmrReference:
         Qv = {s: np.zeros((3, 3)) for s in (-1, 0, 1)}     # vGv
         jfield = np.zeros((3, 3, nfft))                     # [b][a](r)
         para = np.zeros((nat, 3, 3))                        # B_Dp,a for B = e_b: [atom][a][b]
+        jfield_oo, jfield_lq = np.zeros((3, 3, nfft)), np.zeros((3, 3, nfft))
+        para_x, para_oo_x = np.zeros((nat, 3, 3)), np.zeros((nat, 3, 3))
+        para_oo, para_lq = np.zeros((nat, 3, 3)), np.zeros((nat, 3, 3))
         dia = np.zeros((nat, 3, 3))
         shifts = [(i, s) for i in range(3) for s in (1, -1)]
         for ik, (kf, wk) in enumerate(zip(self.kpts, self.weights)):
             kc = kf @ self.Bm
             m = self._sphere(kc)
             h, Bk = self._hamiltonian(kc, m)
-            eps, vec = np.linalg.eigh(h)
+            eps, vec = self._eigh(h, Bk)
             u = vec[:, :self.nocc]
             e_o = eps[:self.nocc]
             pk = kc + m @ self.Bm
@@ -381,7 +454,7 @@ class NmrReference:
                 mq = m  # the plane waves of k at k + q: smooth in q (no plane wave crosses the sphere)
                 if s:
                     hq, Bq = self._hamiltonian(kq, mq)
-                    epsq, vecq = np.linalg.eigh(hq)
+                    epsq, vecq = self._eigh(hq, Bq)
                     dBq = self.kb.gradient(kq, mq)
                     Gq = self.gp.matrix(kq, mq)
                 else:
@@ -396,12 +469,31 @@ class NmrReference:
                     out[rows[keep]] = cvec[keep]
                     return out
 
-                # v_{k+q,k} u (d = x, y, z): local (k + G) and the nonlocal d/dk
-                vu = []
+                # v_{k+q,k}(eps_o) u (d = x, y, z): local (k + G) and d/dk of the nonlocal V - eps_o Q;
+                # s_{k+q,k} u = d/dk of Q (ultrasoft), its occupied part P_occ(k+q) s u
+                pb = Bk.conj().T @ u
+                vu, oo = [], []
+                vself = [[] for _ in range(nat)]
+                ooself = [[] for _ in range(nat)]
+                uq = vecq[:, :self.nocc]
                 for d in range(3):
                     loc = to_q(pk[:, d:d + 1] * u)
-                    nl = dBq[d] @ (self.D @ (Bk.conj().T @ u)) + Bq @ (self.D @ (dBk[d].conj().T @ u))
-                    vu.append(loc + nl)
+                    dpb = dBk[d].conj().T @ u
+                    a0 = self.D @ pb - (self.Qm @ pb) * e_o[None, :]
+                    a1 = self.D @ dpb - (self.Qm @ dpb) * e_o[None, :]
+                    vu.append(loc + dBq[d] @ a0 + Bq @ a1)
+                    su = dBq[d] @ (self.Qm @ pb) + Bq @ (self.Qm @ dpb)
+                    oo.append(uq @ (uq.conj().T @ su))
+                    # per atom: its own nonlocal velocity and overlap velocity (for the self-excluded on-site terms)
+                    if self.self_exclude and s:
+                        for at in range(nat):
+                            o_, n_ = self.kb.offset[at], self.upfs[self.atom_species[at]].nproj
+                            c_ = slice(o_, o_ + n_)
+                            va = dBq[d][:, c_] @ a0[c_] + Bq[:, c_] @ a1[c_]
+                            qa0, qa1 = self.Qm @ pb, self.Qm @ dpb
+                            sa = dBq[d][:, c_] @ qa0[c_] + Bq[:, c_] @ qa1[c_]
+                            vself[at].append(va)
+                            ooself[at].append(uq @ (uq.conj().T @ sa))
                 Ee, ee = vecq[:, self.nocc:], epsq[self.nocc:]
                 x = []
                 for d in range(3):
@@ -416,9 +508,10 @@ class NmrReference:
                 pqv = kq + mq @ self.Bm
                 vleft = []
                 for cc in range(3):
-                    nl = dBq[cc] @ (self.D @ (Bk.conj().T @ u)) + Bq @ (self.D @ (dBk[cc].conj().T @ u))
-                    vleft.append(to_q(pk[:, cc:cc + 1] * u) * 0 + to_q(u) * 0 + nl
-                                 + (pqv[:, cc:cc + 1] * to_q(u)))
+                    dpb = dBk[cc].conj().T @ u
+                    nl = (dBq[cc] @ (self.D @ pb - (self.Qm @ pb) * e_o[None, :])
+                          + Bq @ (self.D @ dpb - (self.Qm @ dpb) * e_o[None, :]))
+                    vleft.append(nl + (pqv[:, cc:cc + 1] * to_q(u)))
                 ilist = range(3) if s == 0 else [i]
                 for ii in ilist:
                     for a in range(3):
@@ -433,25 +526,64 @@ class NmrReference:
                             Q[s][a, b] += -wk * acc / (c * c * self.vol)
                             Qv[s][a, b] += -wk * accv / (c * c * self.vol)
                 if s == 0:
+                    if self.us:
+                        # H_Q,b = 1/(2c) sum_R |beta> q L_b <beta|: x_b = G_k(eps_o) (sum_R ...) u, currents
+                        # 2 (spin) 2 Re <u| J |1/(2c) x_b> and the on-site field with -f / c
+                        Ee, ee = vec[:, self.nocc:], eps[self.nocc:]
+                        Pq0 = Gk.conj().T
+                        for b in range(3):
+                            rhs = Bk @ (self.LQ[b] @ pb)
+                            xl = Ee @ ((Ee.conj().T @ rhs) / (e_o[None, :] - ee[:, None]))
+                            pref = (2.0 / c) * wk
+                            xr = self._to_real(m, xl)
+                            for a in range(3):
+                                pxr = self._to_real(m, pk[:, a:a + 1] * xl)
+                                jp = -0.5 * (pur[a].conj() * xr + ur.conj() * pxr)
+                                jfield_lq[b, a] += pref * np.real(jp.sum(0))
+                            P1 = Pq0 @ xl
+                            for at, sp in enumerate(self.atom_species):
+                                o, n = self.gp.offset[at], self.gipaw[sp].nproj
+                                for a in range(3):
+                                    val = np.einsum("no,nm,mo->", Pk[o:o + n].conj(), -self.f_para[sp][a], P1[o:o + n])
+                                    para_lq[at, a, b] += pref * np.real(val) / c
                     continue
                 # bare current and on-site para field, B = e_b: X_b = sum_d e_bid x_d
                 pq = kq + mq @ self.Bm
-                for b in range(3):
-                    Xb = sum(LEVI[b, i, d] * x[d] for d in range(3) if LEVI[b, i, d])
-                    if not isinstance(Xb, np.ndarray):
-                        continue
-                    pref = s / (2 * q) * (2.0 / c) * wk
-                    xr = self._to_real(mq, Xb)
-                    for a in range(3):
-                        pxr = self._to_real(mq, pq[:, a:a + 1] * Xb)
-                        jp = -0.5 * (pur[a].conj() * xr + ur.conj() * pxr)   # <u|J^p_a(r)|X>
-                        jfield[b, a] += pref * np.real(-1j * jp.sum(0))
-                    P1 = Gq.conj().T @ Xb
+                if self.self_exclude:
                     for at, sp in enumerate(self.atom_species):
                         o, n = self.gp.offset[at], self.gipaw[sp].nproj
+                        xs = [x[d] - Ee @ ((Ee.conj().T @ vself[at][d]) / (e_o[None, :] - ee[:, None])) for d in range(3)]
+                        xo = [-OO_FACTOR * (oo[d] - ooself[at][d]) for d in range(3)] if self.us else None
+                        for which, xx, acc_ in ((0, xs, para_x), (1, xo, para_oo_x)):
+                            if xx is None:
+                                continue
+                            for b in range(3):
+                                Xb = sum(LEVI[b, i, d] * xx[d] for d in range(3) if LEVI[b, i, d])
+                                if not isinstance(Xb, np.ndarray):
+                                    continue
+                                pref = s / (2 * q) * (2.0 / c) * wk
+                                P1 = (Gq.conj().T @ Xb)[o:o + n]
+                                for a in range(3):
+                                    val = np.einsum("no,nm,mo->", Pk[o:o + n].conj(), -self.f_para[sp][a], P1)
+                                    acc_[at, a, b] += pref * np.real(-1j * val) / c
+                parts = [(x, jfield, para)] + ([([-OO_FACTOR * v for v in oo], jfield_oo, para_oo)] if self.us else [])
+                for xs, jf, pa_ in parts:
+                    for b in range(3):
+                        Xb = sum(LEVI[b, i, d] * xs[d] for d in range(3) if LEVI[b, i, d])
+                        if not isinstance(Xb, np.ndarray):
+                            continue
+                        pref = s / (2 * q) * (2.0 / c) * wk
+                        xr = self._to_real(mq, Xb)
                         for a in range(3):
-                            val = np.einsum("no,nm,mo->", Pk[o:o + n].conj(), -self.f_para[sp][a], P1[o:o + n])
-                            para[at, a, b] += pref * np.real(-1j * val) / c
+                            pxr = self._to_real(mq, pq[:, a:a + 1] * Xb)
+                            jp = -0.5 * (pur[a].conj() * xr + ur.conj() * pxr)   # <u|J^p_a(r)|X>
+                            jf[b, a] += pref * np.real(-1j * jp.sum(0))
+                        P1 = Gq.conj().T @ Xb
+                        for at, sp in enumerate(self.atom_species):
+                            o, n = self.gp.offset[at], self.gipaw[sp].nproj
+                            for a in range(3):
+                                val = np.einsum("no,nm,mo->", Pk[o:o + n].conj(), -self.f_para[sp][a], P1[o:o + n])
+                                pa_[at, a, b] += pref * np.real(-1j * val) / c
             if verbose:
                 print(f"k {ik + 1}/{len(self.kpts)} done", flush=True)
         # Biot-Savart for the bare current (G != 0)
@@ -461,13 +593,18 @@ class NmrReference:
         g_c = g_m @ self.Bm
         g2 = (g_c * g_c).sum(1)
         g2[0] = 1.0
-        bare = np.zeros((nat, 3, 3))
         phase = np.exp(2j * np.pi * (self.frac @ g_m.T))    # (nat, nG)
-        for b in range(3):
-            jg = sfft.fftn(jfield[b].reshape(3, n1, n2, n3), axes=(1, 2, 3), workers=self.workers).reshape(3, -1) / nfft
-            bg = (4 * np.pi / c) * 1j * np.cross(g_c, jg.T) / g2[:, None]
-            bg[0] = 0.0
-            bare[:, :, b] = np.real(phase @ bg)
+
+        def biot_savart(jf):
+            out = np.zeros((nat, 3, 3))
+            for b in range(3):
+                jg = sfft.fftn(jf[b].reshape(3, n1, n2, n3), axes=(1, 2, 3), workers=self.workers).reshape(3, -1) / nfft
+                bg = (4 * np.pi / c) * 1j * np.cross(g_c, jg.T) / g2[:, None]
+                bg[0] = 0.0
+                out[:, :, b] = np.real(phase @ bg)
+            return out
+
+        bare = biot_savart(jfield)
         chi = {}
         for name, QQ in (("pGv", Q), ("vGv", Qv)):
             F = {s: (2.0 - np.eye(3)) * QQ[s] for s in QQ}
@@ -475,6 +612,14 @@ class NmrReference:
         out = dict(fsum=fsum, chi=chi, chi_q=Q, chi_qv=Qv)
         out["sigma_bare"] = -1e6 * bare
         out["sigma_para"] = -1e6 * para
+        if self.us:
+            out["sigma_bare_oo"] = -1e6 * biot_savart(jfield_oo)
+            out["sigma_bare_lq"] = -1e6 * biot_savart(jfield_lq)
+            out["sigma_para_oo"] = -1e6 * para_oo
+            out["sigma_para_lq"] = -1e6 * para_lq
+        if self.self_exclude:
+            out["sigma_para_x"] = -1e6 * para_x
+            out["sigma_para_oo_x"] = -1e6 * para_oo_x
         out["sigma_dia"] = 1e6 * dia / (2 * c * c)
         out["sigma_core"] = np.array([core_sigma(self.upfs[s]) for s in self.atom_species])
         mol = self.vol * BOHR_CM ** 3 * AVOGADRO

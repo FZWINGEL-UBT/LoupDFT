@@ -3110,8 +3110,26 @@ Status 10 Dec 2026 (stages 1-5 in code; `src/derived/nmr.cu`, `System.nmr()`, `t
   of QE-GIPAW 7.5 (C bare 16.27, para -34.12, dia 3.72, core 200.33, total 186.50 vs 186.51; H 31.14).
 - US / PAW (stage 7): equations from open restatements of Yates/Pickard/Mauri 2007 (the paper itself has no open
   copy): Speelman et al. arXiv:2504.17380, de Wijs et al. arXiv:1609.03770, Truflandier et al.
-  cond-mat/0703553 (`.scratch/nmr/us_gipaw_equations.md`); QE-GIPAW US quartz reference in
-  `~/gipaw-runs/quartz_us`. Not implemented yet (owner, 10 Dec: stage 8 first).
+  cond-mat/0703553 (`.scratch/nmr/us_gipaw_equations.md`); QE-GIPAW US quartz references in
+  `~/gipaw-runs/quartz_us` (20 / 200 Ry) and `quartz_us40` (40 / 400 Ry).
+- Ultrasoft, 10 Dec evening (quartz: TM Si, rrkjus O of QE-GIPAW's tests/NMR/US):
+  - engine SCF -213.14913827 Ry vs QE -213.14913831; the dense reference (`pyref/nmr.py`, generalized
+    eigenproblems with the engine's screened D, q from PP_Q) reproduces the engine's eigenvalues to 6e-9 Ha.
+  - terms: S in the k + q eigensolves and the Sternheimer solves (solutions S-orthogonal to the occupied
+    states, residuals in the dual space), the velocity d/dk (V_nl - eps_o Q) (chi pGv / vGv within 0.02 /
+    0.003 of QE), the occupied-space part -P_occ(k+q) d/dk Q u (weight 1 in the q-difference form: QE's
+    para_oo; weight 1/2 gives half), the one-centre L_R Q_R response at q = 0 (QE's para_lq). QE's bare
+    holds all three currents (reference: 64.076 vs 64.08).
+  - GIPAW projectors and radial integrals out to rc_us (the PS orbitals of the US set differ from the AE ones up
+    to 1.3 Bohr, rc = 1.0): with rc, O dia / para_lq / para_oo were 1.6 / 6.7 / 0.5 ppm off; with rc_us within
+    0.04 / 0.14 / 0.01 at 20 Ry. Rejected by experiment: on-site para without the atom's own velocity (O para
+    -50.8 vs -19.0), smoothing between rc and rc_us (worse for Si too).
+  - At 40 / 400 Ry, 27 k (`test_nmr_ultrasoft_quartz_matches_qe_gipaw`): bare, dia, para_oo, Si para / para_lq
+    within 0.01-0.04 ppm; O para -0.28 and O para_lq +0.21 (sum 0.07); totals within 0.07. At 20 Ry the
+    norm-conserving quartz has the same 0.15-0.2 ppm para offset to QE (a cutoff effect of the on-site term).
+  - GPU against the reference, term by term at one k-point (`test_nmr_ultrasoft_gpu_matches_reference`).
+  - Not yet: PAW (JTH sets carry paw_as_gipaw = T), the H_k y0 shortcut and the -q extrapolated start with
+    an overlap (disabled for US), timing against QE on murphy.
 
 Stage 8 status, 10 Dec 2026 (`loupdft/molecular_nmr.py`, `tests/test_molecular_nmr.py`; 93a4fca, 9126200):
 - Built on PySCF / GPU4PySCF mean fields (as `loupdft/molecular.py`), not on `codex/native-molecular`: that
