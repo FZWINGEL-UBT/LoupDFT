@@ -65,3 +65,93 @@ def test_giao_density_fitted_two_electron_terms():
     exact = giao_shielding(mf, giao_2e="exact", tol=1e-9)
     fitted = giao_shielding(mf, tol=1e-9)  # default for a density-fitted mean field: "df"
     np.testing.assert_allclose(iso(fitted), iso(exact), atol=0.05)
+
+
+def test_giao_df_far_from_centroid():
+    """Two water molecules 30 Angstrom apart: shells far from the molecular centroid must stay finite in the
+    raised Cartesian basis (_raised_basis previously fitted on points around the centroid and underflowed to NaN),
+    and DF/DF shielding must remain gauge-invariant (matching the isolated water and exact/exact dimer)."""
+    from pyscf import dft, gto
+
+    from loupdft.molecular_nmr import giao_shielding, vxc_giao
+
+    atom = ("O 0 0 -15.0; H 0 0.76 -15.59; H 0 -0.76 -15.59; "
+            "O 0 0 15.0; H 0 0.76 14.41; H 0 -0.76 14.41")
+    mol = gto.M(atom=atom, basis="cc-pvdz", verbose=0)
+    mf_df = dft.RKS(mol).density_fit(auxbasis="cc-pvdz-jkfit")
+    mf_df.xc = "pbe0"
+    mf_df.grids.level = 3
+    mf_df.conv_tol = 1e-11
+    mf_df.kernel()
+    fitted = giao_shielding(mf_df, giao_2e="df", tol=1e-9)
+    assert np.all(np.isfinite(fitted))
+    # single-precision vxc_giao products stay accurate far from the origin
+    dm = mf_df.make_rdm1()
+    v64 = vxc_giao(mf_df, dm, single=False)
+    v32 = vxc_giao(mf_df, dm, single=True)
+    assert np.abs(v32 - v64).max() < 2e-6
+    mf_ex = dft.RKS(mol)
+    mf_ex.xc = "pbe0"
+    mf_ex.grids.level = 3
+    mf_ex.conv_tol = 1e-11
+    mf_ex.kernel()
+    exact = giao_shielding(mf_ex, giao_2e="exact", tol=1e-9)
+    iso = lambda t: np.trace(t, axis1=1, axis2=2) / 3
+    np.testing.assert_allclose(iso(fitted), iso(exact), atol=0.05)
+    np.testing.assert_allclose(iso(fitted)[:3], iso(fitted)[3:], atol=0.01)
+
+
+@pytest.mark.parametrize("kind,atom,basis", [
+    ("pbe0", "H 0 0 0; H 0 0 0.74", "sto-3g"),
+    ("pbe0", "He 0 0 0", "sto-3g"),
+    ("rhf", "H 0 0 0; H 0 0 0.74", "cc-pvdz"),
+    ("hf_rks", "C 0 0 0; O 0 0 1.128", "cc-pvdz"),
+])
+def test_giao_zero_rhs_axis_and_hf(kind, atom, basis):
+    """Linear molecules along z and single atoms have zero CPHF RHS on one or all field axes; RHF and RKS(xc='hf')
+    have no XC matrix. None should divide by zero or fail."""
+    from pyscf import dft, gto, scf
+
+    from loupdft.molecular_nmr import giao_shielding
+
+    mol = gto.M(atom=atom, basis=basis, verbose=0)
+    if kind == "rhf":
+        mf = scf.RHF(mol)
+    else:
+        mf = dft.RKS(mol)
+        mf.xc = "hf" if kind == "hf_rks" else kind
+        mf.grids.level = 3
+    mf.conv_tol = 1e-12
+    mf.kernel()
+    sigma = giao_shielding(mf, tol=1e-10)
+    assert np.all(np.isfinite(sigma))
+    try:
+        from pyscf.prop import nmr
+    except ImportError:
+        return
+    ref = nmr.RHF(mf) if kind == "rhf" else nmr.RKS(mf)
+    ref.cphf = True
+    ref.conv_tol = 1e-11
+    np.testing.assert_allclose(sigma, ref.kernel(), atol=1e-4)
+
+
+def test_giao_ecp_and_open_shell():
+    """An effective core potential adds its GIAO derivative to h1 (HI, def2-SVP with its ECP on iodine: PySCF
+    pyscf.prop.nmr 31.4471 / 460.0935 ppm; without the term 32.21 / 454.42); shielding() loads the basis's ECP;
+    open-shell mean fields are refused."""
+    from pyscf import dft, gto
+
+    from loupdft.molecular_nmr import giao_shielding, shielding
+
+    mol = gto.M(atom="H 0 0 0; I 0 0 1.61", basis="def2-svp", ecp={"I": "def2-svp"}, unit="Angstrom", verbose=0)
+    mf = dft.RKS(mol, xc="pbe0")
+    mf.grids.level = 3
+    mf.conv_tol = 1e-11
+    mf.kernel()
+    iso = np.trace(giao_shielding(mf, giao_2e="exact"), axis1=1, axis2=2) / 3
+    np.testing.assert_allclose(iso, [31.4471, 460.0935], atol=2e-3)
+    _, iso2 = shielding(["H", "I"], [[0, 0, 0], [0, 0, 1.61]], basis="def2-svp", auxbasis=None, device="cpu")
+    np.testing.assert_allclose(iso2, iso, atol=2e-3)
+    m2 = gto.M(atom="O 0 0 0; H 0 0 0.97", basis="sto-3g", spin=1, verbose=0)
+    with pytest.raises(NotImplementedError):
+        giao_shielding(dft.RKS(m2, xc="pbe").run())

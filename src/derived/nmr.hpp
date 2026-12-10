@@ -1,5 +1,5 @@
-// Layer 5 (derived): NMR shielding tensors of a closed-shell insulator, norm-conserving GIPAW (Pickard and
-// Mauri, PRB 63, 245101 (2001)), from a converged ground state.
+// Layer 5 (derived): NMR shielding tensors of a closed-shell insulator by GIPAW (Pickard and Mauri, PRB 63,
+// 245101 (2001); ultrasoft and PAW data sets below), from a converged ground state.
 //
 // For every k-point and each of the shifts q = 0, +-q e_x, +-q e_y, +-q e_z: the occupied states of
 // H_{k+q} (an eigensolve started from those of k), the first-order states y_d = G_{k+q}(eps_o) v_d u_o of the
@@ -80,8 +80,8 @@ struct NmrResult {
   double t_eig = 0.0, t_cg = 0.0, t_current = 0.0, t_other = 0.0;
 };
 
-// ham: the Hamiltonian of the converged state (its basis: all k-points, complex full spheres, one spin,
-// norm-conserving), veff its potential; wfft its transforms; psi [nk][nbands][npw_pad] with eigenvalues
+// ham: the Hamiltonian of the converged state (its basis: all k-points, complex full spheres, one spin, no
+// Hubbard U; with an overlap for ultrasoft / PAW sets), veff its potential on wfft's grid; wfft its transforms; psi [nk][nbands][npw_pad] with eigenvalues
 // eps [nk][nbands]; nocc doubly occupied bands. Builds and frees its own objects in the device's arena.
 NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft, const double* veff,
                         const SpeciesTables& tables, const std::vector<Species>& species, const AtomList& atoms,

@@ -314,7 +314,7 @@ class System:
         and for ultrasoft / PAW sets para_oo (occupied-space part) and para_lq (L_R Q_R term) (natoms, 3, 3; zero for
         norm-conserving ones; bare holds all three currents, as QE-GIPAW prints it), core (natoms,), shape (3, 3)
         (-(8 pi / 3) chi), fsum and the susceptibilities chi_pgv, chi_vgv (3, 3; per volume, Gaussian), and
-        iso = trace / 3 of total. sigma[atom][a][b] = -dB_a / dB_b.
+        iso = trace / 3 of total. sigma[atom][b][a] = -dB_in,a / dB_b (field B along b; QE-GIPAW's order).
 
         Build the system with nmr=1 to size its device memory for this (all k-points in one pass)."""
         check(lib().ldft_system_nmr(self._h, ctypes.c_double(q), projector.encode(), ctypes.c_double(cg_tol),

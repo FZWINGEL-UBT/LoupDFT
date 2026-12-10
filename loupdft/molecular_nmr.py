@@ -61,15 +61,20 @@ def _ao_evaluator(mol, xp):
 
 
 def vxc_giao(mf, dm, block=16384, timings=None, single=None):
-    """single (default: on a GPU): the elementwise work and the per-block products in single precision,
+    """Imaginary part of the London-orbital derivative of the XC matrix, (3, nao, nao), antisymmetric.
+
+    single (default: on a GPU): the elementwise work and the per-block products in single precision,
     accumulated in double (7e-7 of 0.95 on alanine/pcSseg-2)."""
-    """Imaginary part of the London-orbital derivative of the XC matrix, (3, nao, nao), antisymmetric."""
     t0 = time.perf_counter()
     mol, ni, grids = mf.mol, mf._numint, mf.grids
     xp = _xp(dm)
     if single is None:
         single = xp is not np
     xctype = ni._xc_type(mf.xc)
+    if xctype == "HF":
+        if timings is not None:
+            timings["vxc_giao"] = time.perf_counter() - t0
+        return xp.zeros((3, mol.nao, mol.nao))
     if xctype not in ("LDA", "GGA"):
         raise NotImplementedError(f"GIAO XC term for {xctype} functionals")
     aoc = xp.asarray(mol.atom_coords()[[int(s.split()[0]) for s in mol.ao_labels()]])  # R_mu (nao, 3)
@@ -92,11 +97,11 @@ def vxc_giao(mf, dm, block=16384, timings=None, single=None):
         vxc = xp.asarray(vxc).reshape(-1, len(w)) * w        # (1 or 4, ng)
         # g_x,mu(r) = 1/2 (R_mu x r)_x phi_mu(r); d_a g_x,mu = 1/2 [(R_mu x r)_x d_a phi_mu + (R_mu x e_a)_x phi_mu]
         dt = xp.float32 if single else xp.float64
-        cf, af = coords.astype(dt), aoc.astype(dt)
+        af = aoc.astype(dt)
         phi_, dphi_, vxc_ = phi.astype(dt), dphi.astype(dt), vxc.astype(dt)
-        # (R_mu x r)_x / 2, x = 0, 1, 2: (3, ng, nao)
-        rxr = xp.stack([0.5 * (af[None, :, (x + 1) % 3] * cf[:, (x + 2) % 3, None]
-                               - af[None, :, (x + 2) % 3] * cf[:, (x + 1) % 3, None]) for x in range(3)])
+        # (R_mu x r)_x / 2 in float64 before narrowing so large |R_mu| does not cancel R_mu x R_mu in float32
+        rxr = xp.stack([0.5 * (aoc[None, :, (x + 1) % 3] * coords[:, (x + 2) % 3, None]
+                               - aoc[None, :, (x + 2) % 3] * coords[:, (x + 1) % 3, None]) for x in range(3)]).astype(dt)
         g = rxr * phi_[None]
         # bra side: sum_p w [v0 g_mu + v_a d_a g_mu] phi_nu + w v_a g_mu d_a phi_nu, with
         # d_a (R_mu x r)_x / 2 = (R_mu x e_a)_x / 2 = eps_x y a R_mu,y / 2
@@ -134,9 +139,18 @@ def jk_giao(mol, dm, timings=None):
     return -vj, -vk
 
 
+def _cart_common_fac(l):
+    """libcint's CINTcommon_fac_sp(l) for Cartesian GTOs: 1/sqrt(4pi) for s, sqrt(3/(4pi)) for p, 1 for l >= 2."""
+    if l == 0:
+        return 1.0 / np.sqrt(4.0 * np.pi)
+    if l == 1:
+        return np.sqrt(3.0 / (4.0 * np.pi))
+    return 1.0
+
+
 def _raised_basis(mol):
     """The Cartesian copy of mol's basis, the same shells with l + 1 ("up", same radial coefficients), and
-    M (3, nao_up, nao_cart) with (r - R_nu)_d chi_nu = sum_k up_k M[d, k, nu] for every Cartesian chi_nu."""
+    gather indices/scales mrow (3, nao_cart), mval (3, nao_cart) with (r - R_nu)_d chi_nu = mval[d, nu] up_{mrow[d, nu]}."""
     from pyscf import gto
     molc = mol.copy()
     molc.cart = True
@@ -144,29 +158,27 @@ def _raised_basis(mol):
     up = molc.copy()
     up._bas = molc._bas.copy()
     up._bas[:, gto.ANG_OF] += 1
-    pts = np.random.default_rng(0).normal(size=(64, 3)) * 0.7 + mol.atom_coords().mean(0)
-    ac = molc.eval_gto("GTOval_cart", pts)
-    au = up.eval_gto("GTOval_cart", pts)
 
     def powers(l):
         return [(lx, ly, l - lx - ly) for lx in range(l, -1, -1) for ly in range(l - lx, -1, -1)]
 
-    M = np.zeros((3, up.nao, molc.nao))
+    nc = molc.nao
+    mrow = np.empty((3, nc), dtype=np.int64)
+    mval = np.empty((3, nc), dtype=np.float64)
     lc, lu = molc.ao_loc_nr(), up.ao_loc_nr()
     for sh in range(molc.nbas):
         l = molc.bas_angular(sh)
-        R = molc.bas_coord(sh)
         pw, pu = powers(l), powers(l + 1)
+        ratio = _cart_common_fac(l) / _cart_common_fac(l + 1)
         for c in range(molc.bas_nctr(sh)):
             for i, pp in enumerate(pw):
                 col = lc[sh] + c * len(pw) + i
                 for d in range(3):
                     q = list(pp)
                     q[d] += 1
-                    row = lu[sh] + c * len(pu) + pu.index(tuple(q))
-                    # the ratio is one number per (l, normalisation convention): fitted on random points
-                    M[d, row, col] = ((pts[:, d] - R[d]) * ac[:, col]) @ au[:, row] / (au[:, row] @ au[:, row])
-    return molc, up, M
+                    mrow[d, col] = lu[sh] + c * len(pu) + pu.index(tuple(q))
+                    mval[d, col] = ratio
+    return molc, up, mrow, mval
 
 
 def _int3c(molA, aux, xp):
@@ -178,6 +190,17 @@ def _int3c(molA, aux, xp):
     return int3c2e.get_int3c2e(molA, aux, aosym=False)
 
 
+def _int3c_cross(molc, up, allm, aux, xp):
+    """(mu_c up | P_c) cross-block, (molc.nao, up.nao, aux.nao) on the device of xp."""
+    if xp is np:
+        from pyscf import gto
+        atm, bas, env = gto.mole.conc_env(allm._atm, allm._bas, allm._env, aux._atm, aux._bas, aux._env)
+        shls_slice = (0, molc.nbas, molc.nbas, allm.nbas, allm.nbas, allm.nbas + aux.nbas)
+        return gto.getints("int3c2e_cart", atm, bas, env, shls_slice=shls_slice)
+    from gpu4pyscf.df import int3c2e
+    return int3c2e.get_int3c2e(allm, aux, aosym=False)[:molc.nao, molc.nao:, :]
+
+
 def jk_giao_df(mol, auxmol, dm, mocc, aux_block=None, timings=None):
     """Density-fitted J^(1), K^(1) (as jk_giao): (g_x mu nu | kl) ~ sum_PQ (g_x mu nu | P) (P|Q)^-1 (Q | kl) with
     (g_x mu nu | P) = -1/2 [(R_mu - R_nu) x (mu r nu | P)]_x, (mu r nu|P) from ordinary three-centre integrals over
@@ -185,18 +208,16 @@ def jk_giao_df(mol, auxmol, dm, mocc, aux_block=None, timings=None):
     t0 = time.perf_counter()
     xp = _xp(dm)
     nao, naux = mol.nao, auxmol.nao
-    molc, up, M = _raised_basis(mol)
+    molc, up, mrow_h, mval_h = _raised_basis(mol)
     allm = molc + up
     nc = molc.nao
     T = xp.asarray(mol.cart2sph_coeff())                         # (nc, nao)
-    M = xp.asarray(M)
     auxc = auxmol.copy()
     auxc.cart = True
     auxc.build()
     Ta = auxmol.cart2sph_coeff()                                 # (nauxc, naux), block diagonal per shell
     Rn = xp.asarray(mol.atom_coords()[[int(s.split()[0]) for s in mol.ao_labels()]])
     dR = Rn[:, None, :] - Rn[None, :, :]                         # R_mu - R_nu
-    lev = xp.asarray(LEVI)
     ints = _int3c(mol, auxmol, xp)                               # (nao, nao, naux)
     j2c = xp.asarray(auxmol.intor("int2c2e"))
     rho = xp.einsum("ijP,ji->P", ints, dm)
@@ -214,9 +235,8 @@ def jk_giao_df(mol, auxmol, dm, mocc, aux_block=None, timings=None):
     nocc = mocc.shape[1]
     aloc_c, aloc = auxc.ao_loc_nr(), auxmol.ao_loc_nr()
     step = aux_block or max(1, auxc.nbas // 8)
-    # M[d] has one entry per column (nu_c -> its raised function): row index and value
-    mrow = [xp.asarray(np.argmax(np.abs(_host(M[d])), axis=0)) for d in range(3)]
-    mval = [xp.asarray(_host(M[d])[_host(mrow[d]), np.arange(nc)]).astype(xp.float32) for d in range(3)]
+    mrow = [xp.asarray(mrow_h[d]) for d in range(3)]
+    mval = [xp.asarray(mval_h[d], dtype=xp.float32) for d in range(3)]
     Tf = T.astype(xp.float32)
     tt = {"int3c": 0.0, "transform": 0.0, "contract": 0.0, "setup": time.perf_counter() - t0}
 
@@ -234,7 +254,7 @@ def jk_giao_df(mol, auxmol, dm, mocc, aux_block=None, timings=None):
         pc0, pc1, p0, p1 = aloc_c[s0], aloc_c[s1_], aloc[s0], aloc[s1_]
         nP = p1 - p0
         t = time.perf_counter()
-        w = _int3c(allm, sub, xp)[:nc, nc:, :]                      # (nc, nup, nPc): (mu_c | up | P_c)
+        w = _int3c_cross(molc, up, allm, sub, xp)                    # (nc, nup, nPc): (mu_c | up | P_c)
         t = tick("int3c", t)
         # single precision from here (rounding 1e-7, far below the fitting error); M is a scaled gather
         w = (w.reshape(nc * up.nao, pc1 - pc0) @ xp.asarray(Ta[pc0:pc1, p0:p1])).astype(xp.float32)
@@ -286,6 +306,8 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     timings = {}
     tol = float(os.environ.get("LOUPDFT_NMR_TOL", 1e-7)) if tol is None else tol
     mol = mf.mol
+    if mol.spin != 0 or getattr(mf.mo_coeff, "ndim", 2) != 2:
+        raise NotImplementedError("GIAO shielding of closed-shell (restricted) mean fields only")
     if giao_2e is None:
         giao_2e = "df" if getattr(mf, "with_df", None) is not None else "exact"
     xp = _xp(mf.mo_coeff)
@@ -295,18 +317,27 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     Co, Cv = C[:, occ > 0], C[:, occ == 0]
     eo, ev = e[occ > 0], e[occ == 0]
     dm = xp.asarray(mf.make_rdm1())
-    ni = mf._numint
-    omega, _, hyb = ni.rsh_and_hybrid_coeff(mf.xc, spin=mol.spin)
-    if omega != 0:
-        raise NotImplementedError("range-separated hybrids")
-    hf_like = ni.libxc.is_hybrid_xc(mf.xc) if hasattr(ni, "libxc") else hyb != 0
+    ni = getattr(mf, "_numint", None)
+    if ni is None:
+        omega, hyb, xctype, hf_like = 0.0, 1.0, "HF", True
+    else:
+        omega, _, hyb = ni.rsh_and_hybrid_coeff(mf.xc, spin=mol.spin)
+        if omega != 0:
+            raise NotImplementedError("range-separated hybrids")
+        xctype = ni._xc_type(mf.xc)
+        hf_like = ni.libxc.is_hybrid_xc(mf.xc) if hasattr(ni, "libxc") else hyb != 0
 
     t0 = time.perf_counter()
     h1 = xp.asarray(-0.5 * mol.intor("int1e_giao_irjxp", 3) - mol.intor("int1e_igkin", 3)
                     - mol.intor("int1e_ignuc", 3))
+    if mol.has_ecp():  # the ECP's GIAO derivative, as the nuclear attraction's (PySCF prop.nmr)
+        h1 = h1 - xp.asarray(mol.intor_asymmetric("ECPscalar_ignuc", 3))
     s1 = xp.asarray(-mol.intor("int1e_igovlp", 3))
     timings["int1e"] = time.perf_counter() - t0
-    h1 = h1 + vxc_giao(mf, dm, timings=timings)
+    if xctype != "HF":
+        h1 = h1 + vxc_giao(mf, dm, timings=timings)
+    else:
+        timings["vxc_giao"] = 0.0
     if giao_2e == "df":
         vj, vk = jk_giao_df(mol, _auxmol(mf), dm, Co, timings=timings)
     else:
@@ -338,26 +369,41 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     # preconditioned CG, the three field directions together (A is Hermitian positive definite)
     u = rhs / de[None]
     it = 0
-    if hyb != 0:
+    if hyb != 0 and u.size > 0:
         r = rhs - apply_a(u)
-        z = r / de[None]
-        p = z.copy()
-        rz = xp.einsum("xai,xai->x", r, z)
         bn = xp.sqrt(xp.einsum("xai,xai->x", rhs, rhs))
-        for it in range(1, max_cycle + 1):
-            ap = apply_a(p)
-            alpha = rz / xp.einsum("xai,xai->x", p, ap)
-            u = u + alpha[:, None, None] * p
-            r = r - alpha[:, None, None] * ap
-            res = float(_host(xp.max(xp.sqrt(xp.einsum("xai,xai->x", r, r)) / bn)))
-            if verbose:
-                print(f"CPHF {it} residual {res:.2e}", flush=True)
-            if res < tol:
-                break
+
+        def rel_res(rv):
+            rn = xp.sqrt(xp.einsum("xai,xai->x", rv, rv))
+            nz = bn > 0
+            return xp.where(nz, rn / xp.where(nz, bn, 1.0), 0.0)
+
+        if float(_host(xp.max(rel_res(r)))) >= tol:
             z = r / de[None]
-            rzn = xp.einsum("xai,xai->x", r, z)
-            p = z + (rzn / rz)[:, None, None] * p
-            rz = rzn
+            p = z.copy()
+            rz = xp.einsum("xai,xai->x", r, z)
+            for it in range(1, max_cycle + 1):
+                ap = apply_a(p)
+                pap = xp.einsum("xai,xai->x", p, ap)
+                active = (rz > 0) & (pap > 0)
+                if not bool(_host(xp.any(active))):
+                    break
+                alpha = xp.where(active, rz / xp.where(active, pap, 1.0), 0.0)
+                u = u + alpha[:, None, None] * p
+                r = r - alpha[:, None, None] * ap
+                res = float(_host(xp.max(rel_res(r))))
+                if verbose:
+                    print(f"CPHF {it} residual {res:.2e}", flush=True)
+                if res < tol:
+                    break
+                z = r / de[None]
+                rzn = xp.einsum("xai,xai->x", r, z)
+                beta = xp.where(active, rzn / xp.where(active, rz, 1.0), 0.0)
+                p = xp.where(active[:, None, None], z + beta[:, None, None] * p, 0.0)
+                rz = xp.where(active, rzn, 0.0)
+            else:
+                import warnings
+                warnings.warn(f"CPHF not converged in {max_cycle} iterations (residual {res:.1e}, tol {tol:.0e})")
     timings["cphf"] = time.perf_counter() - t0
     timings["cphf_iterations"] = it
     d1 = d1_of(u) + d1oo
@@ -369,10 +415,10 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     dmh = _host(dm)
     d1h = _host(d1)
     for a in range(natm):
-        mol.set_rinv_origin(mol.atom_coord(a))
-        h01 = mol.intor("int1e_prinvxp", 3)
-        h01g = mol.intor("int1e_a01gp", 9).reshape(3, 3, mol.nao, mol.nao)
-        h11 = mol.intor("int1e_giao_a11part", 9).reshape(3, 3, mol.nao, mol.nao)
+        with mol.with_rinv_origin(mol.atom_coord(a)):  # (the caller's mol keeps its origin)
+            h01 = mol.intor("int1e_prinvxp", 3)
+            h01g = mol.intor("int1e_a01gp", 9).reshape(3, 3, mol.nao, mol.nao)
+            h11 = mol.intor("int1e_giao_a11part", 9).reshape(3, 3, mol.nao, mol.nao)
         tr = h11[0, 0] + h11[1, 1] + h11[2, 2]
         for x in range(3):
             h11[x, x] -= tr
@@ -403,9 +449,20 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
             import basis_set_exchange as bse
             return gto.load(bse.get_basis(basis, elements=[el], fmt="nwchem"), el)
 
+    def load_ecp(el):  # the basis's effective core potential where it has one (def2 past Kr)
+        try:
+            return gto.basis.load_ecp(basis, el)
+        except Exception:
+            try:
+                import basis_set_exchange as bse
+                return gto.basis.parse_ecp(bse.get_basis(basis, elements=[el], fmt="nwchem"), el)
+            except Exception:
+                return []
+
     els = sorted(set(symbols))
+    ecp = {el: e for el in els if (e := load_ecp(el))}
     mol = gto.M(atom=[(s, tuple(p)) for s, p in zip(symbols, np.asarray(positions, float))],
-                basis={el: load(el) for el in els}, charge=charge, unit="Angstrom", verbose=0)
+                basis={el: load(el) for el in els}, ecp=ecp, charge=charge, unit="Angstrom", verbose=0)
     if device == "gpu":
         from gpu4pyscf import dft
     elif device == "cpu":

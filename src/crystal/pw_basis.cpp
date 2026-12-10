@@ -124,7 +124,7 @@ PwBasis::PwBasis(const PwBasis& base, const Shifted& s)
       kweight_(s.kfrac.size(), 1.0 / static_cast<double>(std::max<std::size_t>(s.kfrac.size(), 1))), rho_(base.rho_),
       dims_(base.dims_), npw_pad_(base.npw_pad_) {
   const int n = static_cast<int>(s.kfrac.size());
-  LDFT_REQUIRE(!base.gamma_half_ && window_n_ == 0 && n > 0 && s.k0 >= 0 && s.k0 + n <= base.nk(),
+  LDFT_REQUIRE(!base.gamma_half_ && base.window_n_ == 0 && n > 0 && s.k0 >= 0 && s.k0 + n <= base.nk(),
                "Shifted: k-points " << s.k0 << " + " << n << " of a full basis of " << base.nk());
   for (int j = 0; j < n; ++j) {
     GSphere sp = base.spheres_[s.k0 + j];

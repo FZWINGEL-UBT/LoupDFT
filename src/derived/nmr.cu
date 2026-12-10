@@ -319,7 +319,6 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
 
   // accumulators
   double Q[3][9] = {}, Qv[3][9] = {};   // chi's Q(s q), s = -1, 0, 1 at index s + 1
-  std::vector<double> jfield_host;     // filled at the end
   double* jf = ar.alloc_zero<double>(9 * nfft);  // [b][a][r]
   std::vector<double> para(9 * nat, 0.0), para_oo(9 * nat, 0.0), para_lq(9 * nat, 0.0);
   const std::vector<Vec3>& cart = atoms.cart();
@@ -341,7 +340,8 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
   c64* hy0 = nullptr;
   {
     const double bytes = 16.0 * nk * nv * static_cast<double>(npw_k);
-    const double room = static_cast<double>(ar.capacity() - ar.used()) - fixed;
+    const double psif_bytes = 8.0 * nk * nbands * static_cast<double>(npw_k);  // allocated below
+    const double room = static_cast<double>(ar.capacity() - ar.used()) - fixed - psif_bytes;
     if (opt.mixed && room - 2.0 * bytes > per_k * std::min(nk, 4)) {  // (captured in the refinement rounds)
       y0 = ar.alloc<c64>(static_cast<i64>(nk) * nv * npw_k);
       hy0 = ar.alloc<c64>(static_cast<i64>(nk) * nv * npw_k);
@@ -361,7 +361,6 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
   }
   res.warm_start = y0 != nullptr;
   res.k_chunk = kchunk;
-  std::vector<double> kin_host;
 
   // time reversal: every k has its -k (modulo the reciprocal lattice) with the same weight
   bool tr = opt.time_reversal;
@@ -675,24 +674,6 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
       auto project = [&](c64* x) { project2(pq, spq, x); };      // solutions: S-orthogonal to the occupied
       auto project_res = [&](c64* x) { project2(spq, pq, x); };  // residuals
       const double* kin_q = bq.d_kin();
-      auto precondition = [&](const c64* in, c64* out) {
-        parallel_for(dev, nkc * vs, [=] __device__(i64 i) {
-          const i64 v = i / npw_q;
-          const int g = static_cast<int>(i % npw_q);
-          const int j = static_cast<int>(v / nv);
-          if (fidx_q[static_cast<i64>(j) * npw_q + g] < 0) {
-            out[i] = c64{0.0, 0.0};
-            return;
-          }
-          const double t = kin_q[static_cast<i64>(j) * npw_q + g] * d_prec[v];
-          out[i] = in[i] * (1.0 / (t > 1.0 ? t : 1.0));
-        });
-      };
-      auto apply_a = [&](const c64* x, c64* out) {  // Q (H - eps) x
-        hq.apply(x, out, nv);
-        parallel_for(dev, nkc * vs, [=] __device__(i64 i) { out[i] = out[i] - x[i] * d_shift[i / npw_q]; });
-        project(out);
-      };
       // y = Q y_k of the q = 0 pass when it is kept (else 0); then rounds of: the residual
       // r = -Q b - Q (H - eps) y in double precision, a correction from PCG in single precision to a
       // 1e-6 reduction (iterative refinement; opt.mixed: one round for a shifted pass from H_k y0), else PCG in

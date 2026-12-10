@@ -1,4 +1,5 @@
 // System::nmr: NMR shielding tensors of the last SCF state (derived/nmr.hpp).
+#include <algorithm>
 #include <cmath>
 
 #include "api/system.hpp"
@@ -11,12 +12,26 @@ void System::nmr(const NmrOptions& opt) {
   LDFT_REQUIRE(committed() && last_scf.iterations > 0, "run the SCF before asking for NMR shieldings");
   LDFT_REQUIRE(!kwindows && !gamma_real && davidson, "NMR: complex wavefunctions of all k-points on the device");
   LDFT_REQUIRE(params.nspin == 1, "NMR: one spin");
+  // the k+q Hamiltonians carry no Hubbard term: with U the ground state would be of another operator
+  LDFT_REQUIRE(ham->hubbard() == nullptr, "NMR: DFT+U is not implemented");
   for (std::size_t is = 0; is < species.size(); ++is)
     LDFT_REQUIRE(species[is].has_gipaw, "NMR: species " << is << " has no GIPAW reconstruction in its data set");
   const int nocc = static_cast<int>(std::lround(nelec / 2.0));
   LDFT_REQUIRE(std::fabs(nelec - 2.0 * nocc) < 1e-8 && nocc < nbands,
                "NMR: a closed-shell insulator with empty bands above (" << nelec << " electrons, " << nbands
                                                                         << " bands)");
+  // an insulator: the highest occupied band below the lowest empty one at every k-point (the projector on the
+  // occupied states and the Sternheimer equations need the gap)
+  {
+    const int nkp = static_cast<int>(last_scf.eigenvalues.size()) / nbands;
+    double homo = -1e300, lumo = 1e300;
+    for (int k = 0; k < nkp; ++k) {
+      homo = std::max(homo, last_scf.eigenvalues[static_cast<std::size_t>(k) * nbands + nocc - 1]);
+      lumo = std::min(lumo, last_scf.eigenvalues[static_cast<std::size_t>(k) * nbands + nocc]);
+    }
+    LDFT_REQUIRE(lumo - homo > 1e-3, "NMR: no band gap (highest occupied " << homo << " Ha, lowest empty " << lumo
+                                                                           << " Ha): insulators only");
+  }
   // With symmetry the k-points are an irreducible wedge (stars with time reversal): the passes run on it and
   // every tensor is symmetrised, the shieldings with the atoms' images (quartz: equal to the full mesh's to
   // 1e-3 ppm; Si: 1e-4). All seven passes run there: time reversal pairs the -q pass at k with the +q pass

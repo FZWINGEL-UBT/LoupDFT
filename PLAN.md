@@ -3178,6 +3178,22 @@ Stage 8 status, 10 Dec 2026 (`loupdft/molecular_nmr.py`, `tests/test_molecular_n
   metric is singular (a plain solve: 976 ppm). Since 10 Dec: pseudo-inverse of the metric, and `shielding()`
   switches to an even-tempered auxiliary set for near-singular overlaps: 19 s, 0.89 ppm from exact (grid 3).
 
+Review of all NMR code, 10 Dec 2026 (evening; two independent read-throughs, findings checked before fixing):
+- Molecular (`molecular_nmr.py`): effective core potentials were left out of h1 (PySCF adds
+  -ECPscalar_ignuc): HI def2-SVP, iodine 454.42 instead of 460.09 ppm; now included (4e-7 ppm from
+  pyscf.prop.nmr) and `shielding()` loads the basis's ECPs. The DF path gave NaN for shells far from the
+  centroid (fitted M underflowed; analytic ratios now), the XC cross products lost digits far from the origin
+  (r x R now in double), CG had no guard for a zero right-hand side and no warning when it stopped
+  unconverged, and HF / RHF mean fields, open-shell refusal and a restored rinv origin were added (part of
+  this from an OMP session's edits, kept). Test: `test_giao_ecp_and_open_shell` and the far-centroid,
+  zero-rhs ones.
+- Crystal (`nmr.cu`, `system_nmr.cu`): DFT+U ran without a guard (the k+q Hamiltonians carry no U): refused
+  now; a band-gap check (HOMO below LUMO by 1 mHa at every k); the Python docstring had the tensor's index
+  order transposed (it is QE-GIPAW's sigma[atom][b][a]); dead lambdas and buffers removed; the warm-start
+  memory budget counts psif; the Shifted basis guard tested its own window instead of the base's.
+- Not changed: the C API exposes no `mixed` / `k_chunk` / `rs_ratio`, so chunked passes and the US -q start
+  without time reversal have no test (read as correct).
+
 ## 13. AMD ROCm / HIP port (started 10 Dec 2026, branch `rocm-hip`)
 
 > **Not tested on AMD hardware.** Merged into `main` on 10 Dec 2026 at the owner's request. The HIP build
@@ -3329,3 +3345,17 @@ go-ahead).
    the tests have no HIP-specific skips yet (item 6).
 9. Hardware access: the workstations, Colab and Modal offer NVIDIA GPUs only. An AMD run needs an MI-series
    node (a cluster with MI250X/MI300A, or AMD's developer cloud); the owner's decision.
+
+### 13.6 NMR in the HIP build (10 Dec 2026)
+
+- Crystal GIPAW (`derived/nmr.cu`, `api/system_nmr.cu`): builds unchanged for gfx90a, gfx942 and gfx1100;
+  `ldft_system_nmr` and `nmr_shielding` link with no undefined symbols. All 44 kernels go through
+  `parallel_for` / `reduce_*` (launch bounds, no warp intrinsics); census with
+  `-Rpass-analysis=kernel-resource-usage`: no scratch (spills) on any of the three, at most 46 VGPRs. The
+  dense solves use the rocSOLVER backend; the FFTs hipFFT. Compiled, not run (13.5).
+- Molecular GIAO (`loupdft/molecular_nmr.py`): our code on CuPy arrays; the mean field, AO values on the grid
+  and three-centre integrals come from GPU4PySCF, whose AMD support is preliminary (pyscf/gpu4pyscf PR 1042,
+  tested by its authors on MI300X and W7800). On AMD today: `shielding(..., device="cpu")` (PySCF mean field,
+  NumPy response) works anywhere; the GPU path needs CuPy-ROCm plus that GPU4PySCF build, untested here.
+  Replacing GPU4PySCF by the native molecular engine (owner, 10 Dec: taken over from the Codex branch
+  `codex/native-molecular`) removes that dependency.
