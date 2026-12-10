@@ -42,6 +42,8 @@ class GtoGrid {
   // The density D = X Y^T (x, y: device nao x ncol column-major, y may be x; D symmetric);
   // v: device nao x nao, overwritten; returns (E_xc, electrons).
   std::pair<double, double> vxc(const GtoXc& xc, const double* x, const double* y, int ncol, double* v);
+  // vxc's V product Phi^T W in FP32 (about 1e-7 relative; early SCF cycles)
+  void set_single(bool on) { single_ = on; }
   // v: device 3 x nao x nao (antisymmetric), overwritten.
   void vxc_giao(const GtoXc& xc, const double* x, const double* y, int ncol, double* v);
 
@@ -58,7 +60,7 @@ class GtoGrid {
  private:
   Device& dev_;
   int nshell_ = 0, ncart_ = 0, nao_ = 0, npoints_ = 0, block_ = 0;
-  bool cartesian_ = false;
+  bool cartesian_ = false, single_ = false;
   Shell* shells_ = nullptr;
   int* sph_ = nullptr;  // each shell's first spherical function
   struct Chunk {

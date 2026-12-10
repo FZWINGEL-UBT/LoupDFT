@@ -380,6 +380,10 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
   double* ew = ar.alloc<double>(nb);
   double* nw = ar.alloc<double>(nb);
   double* acc = ar.alloc_zero<double>(static_cast<i64>(nao) * nao);
+  const bool single = single_;
+  float* phif = single ? ar.alloc<float>(static_cast<i64>(nb) * nm) : nullptr;
+  float* wf = single ? ar.alloc<float>(static_cast<i64>(nb) * nm) : nullptr;
+  float* subf = single ? ar.alloc<float>(static_cast<i64>(nm) * nm) : nullptr;
   double exc = 0.0, nel = 0.0;
   for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
     const int n = chunks_[c].n, na = chunks_[c].na;
@@ -399,7 +403,22 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
       ww[i] = 0.5 * vv[g] * pm[g] + vv[n + g] * pm[n + g] + vv[2 * n + g] * pm[2 * n + g] + vv[3 * n + g] * pm[3 * n + g];
     });
     pt.mark("w");
-    gemm(dev_, 'T', 'N', na, na, n, 1.0, phi, static_cast<int>(ld), w, n, 0.0, sub, na);
+    if (single) {
+      float* pf = phif;
+      float* wff = wf;
+      const double* wd = w;
+      parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
+        const i64 g = i % n, m = i / n;
+        pf[i] = static_cast<float>(ph[m * ld + g]);
+        wff[i] = static_cast<float>(wd[i]);
+      });
+      gemm_batched(dev_, 'T', 'N', na, na, n, 1.0f, phif, n, 0, wf, n, 0, 0.0f, subf, na, 0, 1);
+      const float* sf = subf;
+      double* sd = sub;
+      parallel_for(dev_, static_cast<i64>(na) * na, [=] __device__(i64 i) { sd[i] = static_cast<double>(sf[i]); });
+    } else {
+      gemm(dev_, 'T', 'N', na, na, n, 1.0, phi, static_cast<int>(ld), w, n, 0.0, sub, na);
+    }
     pt.mark("gemm_v");
     scatter_add(c, sub, acc);
     pt.mark("scatter");

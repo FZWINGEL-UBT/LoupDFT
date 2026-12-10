@@ -129,7 +129,7 @@ class NativeRKS:
         self.converged = False
         self.coarse_cycles = 0
         self.single_cycles = 0
-        single = self.single_switch is not None and self.hyb != 0
+        single = self.single_switch is not None
         self.fit.set_k_single(single)
         for it in range(1, self.max_cycle + 1):
             veff, e2 = self.get_veff(c, occ)

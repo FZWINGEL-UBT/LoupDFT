@@ -223,3 +223,17 @@ def test_native_scf_single_precision_k_start():
     k32 = ref.fit.get_k_factors(ref.mo_coeff[:, :5])
     ref.fit.set_k_single(False)
     assert np.abs(k32 - k64).max() < 1e-5 * np.abs(k64).max()
+
+
+def test_native_scf_single_precision_start_pbe():
+    """The single phase with a pure functional (FP32 XC product only) reaches the double-precision energy."""
+    from pyscf import gto
+
+    from loupdft.gto_scf import NativeRKS
+
+    mol = gto.M(atom="O 0 0 0.12; H 0 0.76 -0.47; H 0.1 -0.76 -0.47", basis="cc-pvtz", verbose=0)
+    e_ref = NativeRKS(mol, xc="pbe", auxbasis="cc-pvtz-jkfit", grid_level=3).kernel()
+    mf = NativeRKS(mol, xc="pbe", auxbasis="cc-pvtz-jkfit", grid_level=3, single_switch=1e-4)
+    e = mf.kernel()
+    assert mf.converged and mf.single_cycles > 0
+    assert abs(e - e_ref) < 1e-9

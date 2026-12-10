@@ -503,8 +503,9 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
         # shieldings move by ~2e-3 ppm between SCF gradients of 1e-6 and 1e-7 (alanine pcSseg-2)
         # first cycles on a coarse grid (alanine pcSseg-2: SCF 2.67 -> 2.27 s, the same energy to 1e-12 Eh)
         coarse = max(grid_level - 3, 0) if grid_level > 0 else None
+        # K and the XC product in FP32 until max |[F, D]| < 1e-5 (caffeine: SCF 16.7 -> 13.3 s with K alone; same energy)
         mf = NativeRKS(mol, xc=xc, auxbasis=auxbasis, grid_level=grid_level, conv_tol=conv_tol, conv_tol_grad=1e-7,
-                       coarse_grid_level=coarse, coarse_switch=1e-3)
+                       coarse_grid_level=coarse, coarse_switch=1e-3, single_switch=1e-5)
         mf.kernel()
         if not mf.converged:
             raise RuntimeError("SCF did not converge")

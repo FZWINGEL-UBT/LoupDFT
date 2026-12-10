@@ -93,7 +93,7 @@ class DensityFit:
         return np.ascontiguousarray(k)
 
     def set_k_single(self, on):
-        """get_k_factors / get_k in single precision (about 1e-7 relative) while on."""
+        """get_k_factors / get_k and vxc's V product in single precision (about 1e-7 relative) while on."""
         from ._lib import check, lib
         check(lib().ldft_gto_set_exchange_single(self._h, int(bool(on))))
 
