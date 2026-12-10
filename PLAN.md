@@ -3093,6 +3093,15 @@ Status 10 Dec 2026 (stages 1-5 in code; `src/derived/nmr.cu`, `System.nmr()`, `t
   - Sternheimer by iterative refinement, PCG in single precision (an H application on the 27 k block: 133 ms in
     double, of which 118 ms the double FFTs, 12 ms in single) with residuals in double: CG 15.6 -> 3.9 s;
   - LobpcgMixed for the k + q states: eigensolves 6.6 -> 1.5 s. Now 7.9 s (eig 1.5, CG 3.9, current 2.0).
+  - current from single-precision transforms (2.0 -> 0.4 s); refinement rounds to 1e-5 and no final
+    double-precision check after small corrections (8 -> 5 rounds): 5.3 s.
+  - symmetric wedge (kmesh + symmetry): all seven passes on the 10 irreducible k-points, tensors symmetrised
+    (time reversal needs -k in the set: full meshes only): 4.4 s, equal to the full mesh to 1e-3 ppm.
+- Same-host comparison, 10 Dec 2026, murphy (RTX 4000 Ada; Xeon w5-2565X, 18 cores; every job alone; a5ae3f8):
+  QE 7.5 + QE-GIPAW 7.5 (MKL, 18 MPI ranks): pw.x 1.44 s + gipaw.x 17.42 s; with 2 pools 0.89 + 11.25 s (best;
+  4 pools hung on trillian). LoupDFT: symmetric wedge SCF 1.06 s + NMR 4.05 s, 5.63 s for the whole process
+  (Python and CUDA start included); full mesh 2.2 + 5.07 s. NMR step 2.8x faster than QE-GIPAW's best,
+  end to end 2.2x. (trillian, A4000, 16 cores: QE-GIPAW 18.5 / 15.6 s with 1 / 2 pools.)
 
 ## 13. AMD ROCm / HIP port (started 10 Dec 2026, branch `rocm-hip`)
 
