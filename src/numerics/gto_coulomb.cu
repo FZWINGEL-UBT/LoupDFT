@@ -106,9 +106,9 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
           }
           const double rho = p * q / (p + q), T = rho * pc2;
           const double pref = 2.0 * 17.493418327624862 / (p * q * sqrt(p + q)) * kab * coefs[C.prim + ic_] * fac;
-          __syncwarp();
+          sync32();
           if (lane < 2 * nr) rw[lane] = rys_value(rys, nr, T, lane);
-          __syncwarp();
+          sync32();
           for (int r = 0; r < nr; ++r) {
             const double u = rw[r];
             if (lane < 3) {  // vertical recurrence of axis `lane`
@@ -132,7 +132,7 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
                 }
               }
             }
-            __syncwarp();
+            sync32();
             for (int k = lane; k < 3 * ni; k += 32) {  // transfer to b
               const int x = k / ni, j = k % ni;
               const int a = j % sa1, b = (j / sa1) % (lbt + 1), f = j / sab;
@@ -146,7 +146,7 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
               }
               I[x][j] = s;
             }
-            __syncwarp();
+            sync32();
             for (int s = 0; s < kPL; ++s) {
               if (e0 + lane + 32 * s >= nel) break;
               const int o = off[s];
@@ -158,7 +158,7 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
                 acc[kNo > 3 ? 3 : 0][s] += ix * iy * I[2][(o >> 20) + sa1];
               }
             }
-            __syncwarp();
+            sync32();
           }
         }
       }

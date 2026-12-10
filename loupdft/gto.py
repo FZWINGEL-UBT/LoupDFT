@@ -104,16 +104,28 @@ class DensityFit:
         cen = np.ascontiguousarray(self.mol.atom_coords()[[int(s.split()[0]) for s in self.mol.ao_labels()]])
         check(lib().ldft_gto_set_grid(self._h, len(pts), _ptr(pts), _ptr(cen), ctypes.c_int(block)))
 
-    def vxc(self, dm, kind="pbe", x_scale=1.0, c_scale=1.0):
-        """(E_xc, electrons, V_xc) of a closed-shell density."""
+    @staticmethod
+    def _factors(dm, factors):
+        """(X, Y) with D = X Y^T: the given factors, else from the eigenpairs of the symmetric dm."""
+        if factors is not None:
+            x, y = factors if isinstance(factors, tuple) else (factors, None)
+            x = np.asfortranarray(x, float)
+            return x, (x if y is None else np.asfortranarray(y, float))
+        w, u = np.linalg.eigh(np.asarray(dm, float))
+        keep = np.abs(w) > 1e-14 * max(np.abs(w).max(), 1e-300)
+        u = u[:, keep]
+        return np.asfortranarray(u * w[keep]), np.asfortranarray(u)
+
+    def vxc(self, dm=None, kind="pbe", x_scale=1.0, c_scale=1.0, factors=None):
+        """(E_xc, electrons, V_xc) of a closed-shell density: dm, or factors X (D = X X^T) or (X, Y) (D = X Y^T)."""
         import ctypes
 
         from ._lib import check, lib
-        d = np.asfortranarray(dm, float)
+        x, y = self._factors(dm, factors)
         v = np.zeros((self.nao, self.nao), order="F")
         exc, nel = ctypes.c_double(), ctypes.c_double()
         check(lib().ldft_gto_vxc(self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale),
-                                 _ptr(d), _ptr(v), ctypes.byref(exc), ctypes.byref(nel)))
+                                 _ptr(x), _ptr(y), x.shape[1], _ptr(v), ctypes.byref(exc), ctypes.byref(nel)))
         return exc.value, nel.value, np.ascontiguousarray(v)
 
     def centres(self):
@@ -130,13 +142,13 @@ class DensityFit:
                                      _ptr(vk)))
         return -np.ascontiguousarray(vj.transpose(0, 2, 1)), -np.ascontiguousarray(vk.transpose(0, 2, 1))
 
-    def vxc_giao(self, dm, kind="pbe", x_scale=1.0, c_scale=1.0):
-        """The GIAO XC term (3, nao, nao), antisymmetric."""
+    def vxc_giao(self, dm=None, kind="pbe", x_scale=1.0, c_scale=1.0, factors=None):
+        """The GIAO XC term (3, nao, nao), antisymmetric; the density as in vxc."""
         import ctypes
 
         from ._lib import check, lib
-        d = np.asfortranarray(dm, float)
+        x, y = self._factors(dm, factors)
         v = np.zeros((3, self.nao, self.nao))
         check(lib().ldft_gto_vxc_giao(self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale),
-                                      _ptr(d), _ptr(v)))
+                                      _ptr(x), _ptr(y), x.shape[1], _ptr(v)))
         return np.ascontiguousarray(v.transpose(0, 2, 1))  # each block column-major

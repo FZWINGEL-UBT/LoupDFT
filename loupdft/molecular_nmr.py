@@ -344,7 +344,7 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     if xctype != "HF":
         if native:
             t1 = time.perf_counter()
-            h1 = h1 + mf.fit.vxc_giao(dm, mf.kind, mf.x_scale, mf.c_scale)
+            h1 = h1 + mf.fit.vxc_giao(None, mf.kind, mf.x_scale, mf.c_scale, factors=np.sqrt(2.0) * Co)
             timings["vxc_giao"] = time.perf_counter() - t1
         else:
             h1 = h1 + vxc_giao(mf, dm, timings=timings)

@@ -11,7 +11,7 @@
 // On NVIDIA that is the warp. On AMD CDNA (wave64) a 32-lane group is half a wavefront and on RDNA
 // (wave32) a wavefront; shfl_xor32 and ballot32 below confine every exchange to the 32-lane group, so the
 // same kernels are correct for both wave sizes. Code must not assume more than that (no 0xffffffff masks
-// or __shfl*_sync outside this header, no lane counts from warpSize).
+// or __shfl*_sync / __syncwarp outside this header, no lane counts from warpSize).
 #pragma once
 
 #include "core/gpu_handles.hpp"
@@ -261,6 +261,19 @@ __device__ __forceinline__ T shfl_xor32(T v, int mask) {
   return __shfl_xor(v, mask, 32);
 #else
   return __shfl_xor_sync(0xffffffffu, v, mask);
+#endif
+}
+
+// Orders the shared-memory accesses of the caller's 32-lane group (__syncwarp): writes before it are visible
+// to the group's lanes after it. On AMD the group runs inside one wavefront, so a wavefront barrier with
+// workgroup-scope fences does it (as HIP's own __syncwarp). Lanes that have returned do not take part.
+__device__ __forceinline__ void sync32() {
+#if defined(LDFT_HIP)
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+  __builtin_amdgcn_wave_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
+#else
+  __syncwarp();
 #endif
 }
 

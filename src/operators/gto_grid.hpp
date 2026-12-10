@@ -32,22 +32,27 @@ struct GtoXc {
 class GtoGrid {
  public:
   // shells: Cartesian shells (cart offsets set), c2s ncart x nao row-major; centres: nao x 3 (the AOs' atoms);
-  // points: npoints x 4 (x, y, z, w); block: the chunk size (0: 1024).
+  // points: npoints x 4 (x, y, z, w); block: the chunk size (0: 4096).
   GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vector<double>& exps,
           const std::vector<double>& coefs, const std::vector<double>& c2s, int nao, const std::vector<double>& centres,
           const std::vector<double>& points, int block = 0);
 
   int nao() const { return nao_; }
-  // d, v: device nao x nao; returns (E_xc, electrons). v is overwritten.
-  std::pair<double, double> vxc(const GtoXc& xc, const double* d, double* v);
+  // The density D = X Y^T (x, y: device nao x ncol column-major, y may be x; D symmetric);
+  // v: device nao x nao, overwritten; returns (E_xc, electrons).
+  std::pair<double, double> vxc(const GtoXc& xc, const double* x, const double* y, int ncol, double* v);
   // v: device 3 x nao x nao (antisymmetric), overwritten.
-  void vxc_giao(const GtoXc& xc, const double* d, double* v);
+  void vxc_giao(const GtoXc& xc, const double* x, const double* y, int ncol, double* v);
 
   // Phi of chunk c into phi (4 n x nact): public for the device lambdas.
   void eval_ao(int c, double* phi);
-  // D[act, act] of chunk c into dsub (nact x nact); acc[act, act] += sub (the k-th nao x nao block of acc).
-  void gather(int c, const double* d, double* dsub);
+  // x[act, :] of chunk c into xsub (nact x ncol); acc[act, act] += sub.
+  void gather_rows(int c, const double* x, int ncol, double* xsub);
   void scatter_add(int c, const double* sub, double* acc);
+  // rho, grad rho, the potential factors pv and ew, nw of chunk c (Phi in phi; xs: nact x ncol scratch,
+  // px / py: 4 n x ncol)
+  void density(int c, const GtoXc& xc, const double* phi, const double* x, const double* y, int ncol, double* xs,
+               double* px, double* py, double* pv, double* ew, double* nw);
 
  private:
   Device& dev_;

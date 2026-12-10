@@ -15,7 +15,7 @@ namespace ldft::gto {
 namespace {
 
 constexpr double kAoCut = 1e-15;  // shell extent: |value| and |gradient| of a Cartesian component below this
-constexpr int kDefaultChunk = 1024;
+constexpr int kDefaultChunk = 4096;
 
 void gemm(const Device& dev, char ta, char tb, int m, int n, int k, double alpha, const double* a, int lda,
           const double* b, int ldb, double beta, double* c, int ldc) {
@@ -40,22 +40,23 @@ __device__ inline void xc_eval(GtoXc xc, double rho, double sigma, double& e, do
   vs = xc.x_scale * sx + xc.c_scale * sc;
 }
 
-// Per point of a chunk: rho, grad rho and the weighted potential factors v[0] = w vrho,
-// v[1 + a] = w 2 vsigma d_a rho (zero for LDA); ew = w e, nw = w rho.
-void density_and_potential(Device& dev, const GtoXc& xc, int n, int nao, const double* phi, const double* x,
+// Per point of a chunk, from PX = Phi X and PY = Phi Y (4 n x ncol each; D = X Y^T symmetric):
+// rho = sum_k PX0 PY0, d_a rho = sum_k (PXa PY0 + PX0 PYa), and the weighted potential factors
+// v[0] = w vrho, v[1 + a] = w 2 vsigma d_a rho (zero for LDA); ew = w e, nw = w rho.
+void density_and_potential(Device& dev, const GtoXc& xc, int n, int ncol, const double* px, const double* py,
                            const double* pts, double* v, double* ew, double* nw) {
   const i64 ld = 4LL * n;
   parallel_for(dev, n, [=] __device__(i64 g) {
     double r = 0.0, gr[3] = {0.0, 0.0, 0.0};
-    for (int m = 0; m < nao; ++m) {
-      const double xm = x[static_cast<i64>(m) * n + g];
-      const double* pm = phi + m * ld;
-      r += pm[g] * xm;
-      gr[0] += pm[n + g] * xm;
-      gr[1] += pm[2 * n + g] * xm;
-      gr[2] += pm[3 * n + g] * xm;
+    for (int k = 0; k < ncol; ++k) {
+      const double* xk = px + k * ld;
+      const double* yk = py + k * ld;
+      const double x0 = xk[g], y0 = yk[g];
+      r += x0 * y0;
+      gr[0] += xk[n + g] * y0 + x0 * yk[n + g];
+      gr[1] += xk[2 * n + g] * y0 + x0 * yk[2 * n + g];
+      gr[2] += xk[3 * n + g] * y0 + x0 * yk[3 * n + g];
     }
-    for (int a = 0; a < 3; ++a) gr[a] *= 2.0;
     const double sigma = gr[0] * gr[0] + gr[1] * gr[1] + gr[2] * gr[2];
     double e, vr, vs;
     xc_eval(xc, r, sigma, e, vr, vs);
@@ -268,14 +269,27 @@ void GtoGrid::eval_ao(int c, double* phi) {
   });
 }
 
-void GtoGrid::gather(int c, const double* d, double* dsub) {
+void GtoGrid::gather_rows(int c, const double* x, int ncol, double* xsub) {
   const int na = chunks_[c].na;
   const int* ao = act_ao_ + chunks_[c].a0;
   const i64 nao = nao_;
-  parallel_for(dev_, static_cast<i64>(na) * na, [=] __device__(i64 i) {
+  parallel_for(dev_, static_cast<i64>(na) * ncol, [=] __device__(i64 i) {
     const i64 r = i % na, q = i / na;
-    dsub[i] = d[ao[r] + nao * ao[q]];
+    xsub[i] = x[ao[r] + nao * q];
   });
+}
+
+void GtoGrid::density(int c, const GtoXc& xc, const double* phi, const double* x, const double* y, int ncol,
+                      double* xs, double* px, double* py, double* pv, double* ew, double* nw) {
+  const int n = chunks_[c].n, na = chunks_[c].na;
+  const int ld = 4 * n;
+  gather_rows(c, x, ncol, xs);
+  gemm(dev_, 'N', 'N', ld, ncol, na, 1.0, phi, ld, xs, na, 0.0, px, ld);
+  if (y != x) {
+    gather_rows(c, y, ncol, xs);
+    gemm(dev_, 'N', 'N', ld, ncol, na, 1.0, phi, ld, xs, na, 0.0, py, ld);
+  }
+  density_and_potential(dev_, xc, n, ncol, px, y != x ? py : px, points_ + 4LL * chunks_[c].p0, pv, ew, nw);
 }
 
 void GtoGrid::scatter_add(int c, const double* sub, double* acc) {
@@ -288,14 +302,15 @@ void GtoGrid::scatter_add(int c, const double* sub, double* acc) {
   });
 }
 
-std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* d, double* v) {
+std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const double* yf, int ncol, double* v) {
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
   const int nb = block_, nao = nao_, nm = nact_max_;
   double* phi = ar.alloc<double>(4LL * nb * nm);
-  double* x = ar.alloc<double>(static_cast<i64>(nb) * nm);
   double* w = ar.alloc<double>(static_cast<i64>(nb) * nm);
-  double* dsub = ar.alloc<double>(static_cast<i64>(nm) * nm);
+  double* xs = ar.alloc<double>(static_cast<i64>(nm) * ncol);
+  double* px = ar.alloc<double>(4LL * nb * ncol);
+  double* py = yf != xf ? ar.alloc<double>(4LL * nb * ncol) : px;
   double* sub = ar.alloc<double>(static_cast<i64>(nm) * nm);
   double* pv = ar.alloc<double>(4LL * nb);
   double* ew = ar.alloc<double>(nb);
@@ -307,9 +322,7 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* d, double*
     if (na == 0) continue;
     const i64 ld = 4LL * n;
     eval_ao(c, phi);
-    gather(c, d, dsub);
-    gemm(dev_, 'N', 'N', n, na, na, 1.0, phi, static_cast<int>(ld), dsub, na, 0.0, x, n);
-    density_and_potential(dev_, xc, n, na, phi, x, points_ + 4LL * chunks_[c].p0, pv, ew, nw);
+    density(c, xc, phi, xf, yf, ncol, xs, px, py, pv, ew, nw);
     const double* ph = phi;
     const double* vv = pv;
     double* ww = w;
@@ -337,15 +350,16 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* d, double*
   return {exc, nel};
 }
 
-void GtoGrid::vxc_giao(const GtoXc& xc, const double* d, double* v) {
+void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int ncol, double* v) {
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
   const int nb = block_, nao = nao_, nm = nact_max_;
   const bool gga = xc.kind != kGtoLda;
   double* phi = ar.alloc<double>(4LL * nb * nm);
-  double* x = ar.alloc<double>(static_cast<i64>(nb) * nm);
   double* lhs = ar.alloc<double>(4LL * nb * nm);
-  double* dsub = ar.alloc<double>(static_cast<i64>(nm) * nm);
+  double* xs = ar.alloc<double>(static_cast<i64>(nm) * ncol);
+  double* px = ar.alloc<double>(4LL * nb * ncol);
+  double* py = yf != xf ? ar.alloc<double>(4LL * nb * ncol) : px;
   double* sub = ar.alloc<double>(static_cast<i64>(nm) * nm);
   double* pv = ar.alloc<double>(4LL * nb);
   double* ew = ar.alloc<double>(nb);
@@ -358,9 +372,7 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* d, double* v) {
     if (na == 0) continue;
     const i64 ld = 4LL * n;
     eval_ao(c, phi);
-    gather(c, d, dsub);
-    gemm(dev_, 'N', 'N', n, na, na, 1.0, phi, static_cast<int>(ld), dsub, na, 0.0, x, n);
-    density_and_potential(dev_, xc, n, na, phi, x, points_ + 4LL * chunks_[c].p0, pv, ew, nw);
+    density(c, xc, phi, xf, yf, ncol, xs, px, py, pv, ew, nw);
     const double* ph = phi;
     const double* vv = pv;
     const double* pts = points_ + 4LL * chunks_[c].p0;

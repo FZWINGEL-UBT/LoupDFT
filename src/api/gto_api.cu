@@ -120,27 +120,37 @@ int ldft_gto_set_grid(ldft_gto* g, int npoints, const double* points, const doub
   });
 }
 
-int ldft_gto_vxc(ldft_gto* g, int kind, double x_scale, double c_scale, const double* d, double* v, double* exc,
-                 double* nelec) {
+int ldft_gto_vxc(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, const double* y, int ncol,
+                 double* v, double* exc, double* nelec) {
   return guarded([&] {
     LDFT_REQUIRE(g->grid, "gto: no grid");
-    const i64 nn = static_cast<i64>(g->df->nao()) * g->df->nao();
-    g->dev->upload(g->d_mat, d, nn * sizeof(double));
-    const auto r = g->grid->vxc({kind, x_scale, c_scale}, g->d_mat, g->d_out);
+    const int n = g->df->nao();
+    const i64 nn = static_cast<i64>(n) * n;
+    ArenaScope sc(g->dev->arena());
+    double* dx = g->dev->arena().alloc<double>(static_cast<i64>(n) * ncol);
+    double* dy = (y == x) ? dx : g->dev->arena().alloc<double>(static_cast<i64>(n) * ncol);
+    g->dev->upload(dx, x, static_cast<i64>(n) * ncol * sizeof(double));
+    if (dy != dx) g->dev->upload(dy, y, static_cast<i64>(n) * ncol * sizeof(double));
+    const auto r = g->grid->vxc({kind, x_scale, c_scale}, dx, dy, ncol, g->d_out);
     g->dev->download(v, g->d_out, nn * sizeof(double));
     *exc = r.first;
     *nelec = r.second;
   });
 }
 
-int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, const double* d, double* v) {
+int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, const double* y,
+                      int ncol, double* v) {
   return guarded([&] {
     LDFT_REQUIRE(g->grid, "gto: no grid");
-    const i64 nn = static_cast<i64>(g->df->nao()) * g->df->nao();
+    const int n = g->df->nao();
+    const i64 nn = static_cast<i64>(n) * n;
     ArenaScope sc(g->dev->arena());
     double* dv = g->dev->arena().alloc<double>(3 * nn);
-    g->dev->upload(g->d_mat, d, nn * sizeof(double));
-    g->grid->vxc_giao({kind, x_scale, c_scale}, g->d_mat, dv);
+    double* dx = g->dev->arena().alloc<double>(static_cast<i64>(n) * ncol);
+    double* dy = (y == x) ? dx : g->dev->arena().alloc<double>(static_cast<i64>(n) * ncol);
+    g->dev->upload(dx, x, static_cast<i64>(n) * ncol * sizeof(double));
+    if (dy != dx) g->dev->upload(dy, y, static_cast<i64>(n) * ncol * sizeof(double));
+    g->grid->vxc_giao({kind, x_scale, c_scale}, dx, dy, ncol, dv);
     g->dev->download(v, dv, 3 * nn * sizeof(double));
   });
 }

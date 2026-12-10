@@ -73,7 +73,7 @@ class NativeRKS:
             veff -= 0.5 * self.hyb * k
             e -= 0.25 * self.hyb * np.einsum("ij,ji->", dm, k)
         if self.kind is not None:
-            exc, nel, vxc = self.fit.vxc(dm, self.kind, self.x_scale, self.c_scale)
+            exc, nel, vxc = self.fit.vxc(None, self.kind, self.x_scale, self.c_scale, factors=co)
             veff += vxc
             e += exc
             self.nelec_grid = nel
