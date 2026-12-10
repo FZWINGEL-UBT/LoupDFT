@@ -3097,11 +3097,44 @@ Status 10 Dec 2026 (stages 1-5 in code; `src/derived/nmr.cu`, `System.nmr()`, `t
     double-precision check after small corrections (8 -> 5 rounds): 5.3 s.
   - symmetric wedge (kmesh + symmetry): all seven passes on the 10 irreducible k-points, tensors symmetrised
     (time reversal needs -k in the set: full meshes only): 4.4 s, equal to the full mesh to 1e-3 ppm.
+  - shifted passes' first residual from H_k y0 (the q = 0 pass keeps it: on the same plane waves H_k+q - H_k is
+    the kinetic and nonlocal difference, no double-precision transforms), single-precision corrections to 1e-6;
+    the -q eigensolves start from u(k+q) - 2q du/dk (Newton-Schulz polar step): 8 LOBPCG steps instead of 13.
+    Wedge 3.7 s, full mesh 4.7 s (aba6ea1).
 - Same-host comparison, 10 Dec 2026, murphy (RTX 4000 Ada; Xeon w5-2565X, 18 cores; every job alone; a5ae3f8):
   QE 7.5 + QE-GIPAW 7.5 (MKL, 18 MPI ranks): pw.x 1.44 s + gipaw.x 17.42 s; with 2 pools 0.89 + 11.25 s (best;
   4 pools hung on trillian). LoupDFT: symmetric wedge SCF 1.06 s + NMR 4.05 s, 5.63 s for the whole process
   (Python and CUDA start included); full mesh 2.2 + 5.07 s. NMR step 2.8x faster than QE-GIPAW's best,
   end to end 2.2x. (trillian, A4000, 16 cores: QE-GIPAW 18.5 / 15.6 s with 1 / 2 pools.)
+- Molecules (stage 7, first part): CH4 in an 18 Bohr box at Gamma (complex), 50 Ry: every term within 0.01 ppm
+  of QE-GIPAW 7.5 (C bare 16.27, para -34.12, dia 3.72, core 200.33, total 186.50 vs 186.51; H 31.14).
+- US / PAW (stage 7): equations from open restatements of Yates/Pickard/Mauri 2007 (the paper itself has no open
+  copy): Speelman et al. arXiv:2504.17380, de Wijs et al. arXiv:1609.03770, Truflandier et al.
+  cond-mat/0703553 (`.scratch/nmr/us_gipaw_equations.md`); QE-GIPAW US quartz reference in
+  `~/gipaw-runs/quartz_us`. Not implemented yet (owner, 10 Dec: stage 8 first).
+
+Stage 8 status, 10 Dec 2026 (`loupdft/molecular_nmr.py`, `tests/test_molecular_nmr.py`; 93a4fca, 9126200):
+- Built on PySCF / GPU4PySCF mean fields (as `loupdft/molecular.py`), not on `codex/native-molecular`: that
+  engine is hard-wired to wB97M/def2-TZVPPD, has no response code and no GIAO integrals; GPU4PySCF (Apache-2.0)
+  has the SCF, DF-JK and grid on the GPU. Owner, 10 Dec: "as accurate as ORCA, the same thing, just faster".
+- `giao_shielding(mf)`: London orbitals, RKS with LDA/GGA and global hybrids; GIAO XC term on the device from AO
+  values and gradients (single-precision products per block, accumulated in double); CPHF by preconditioned CG
+  (only exact exchange couples: J and the XC kernel vanish for the imaginary response); GIAO two-electron terms
+  exact (libcint, CPU) or density fitted on the GPU: (g mu nu|P) = -1/2 (R_mu - R_nu) x (mu r nu|P), with
+  (mu r nu|P) from ordinary three-centre integrals over the Cartesian basis and its l + 1 copy. Handles
+  linearly dependent bases (GPU4PySCF 1.9.3's own shielding fails there: AO count taken from the MO count).
+  `shielding(symbols, positions)`: ORCA's "! PBE0 pcSseg-2 NMR" in one call.
+- Water against pyscf-properties' GIAO module: 3e-6 ppm (PBE0 and PBE). DF two-electron terms vs exact:
+  0.013 ppm (methanol, cc-pVTZ).
+- Alanine (RDKit/MMFF geometry), PBE0/pcSseg-2 (314 functions), murphy:
+  CPU PySCF exact, 18 threads: SCF 25 s + NMR 37 s. GPU4PySCF 1.9.3 on the RTX 4000 Ada, exact: 47 + 48 s
+  (the Ada's FP64 is slow; its own GIAO XC and two-electron terms run on the CPU).
+  LoupDFT, def2-universal-jkfit + grid level 3: SCF 2.6 s + NMR 6.4 s (XC term 0.8, GIAO J/K 3.5, CPHF 2.0),
+  0.018 ppm from the exact CPU result. ORCA on this geometry: not run (input in `.scratch/orca_alanine32/
+  alanine_mmff.inp`).
+- ORCA's alanine_32 (compressed geometry): 16 min on 32 cores is the SCF (32 cycles, up to 187 s each; the NMR
+  part 21 s). Exact PySCF (CPU and GPU4PySCF agree to 0.005 ppm) is 0.3-5.6 ppm from ORCA there, with a
+  different SCF energy (69.7228 vs 69.5847 Eh; 28 of 314 functions linearly dependent).
 
 ## 13. AMD ROCm / HIP port (started 10 Dec 2026, branch `rocm-hip`)
 

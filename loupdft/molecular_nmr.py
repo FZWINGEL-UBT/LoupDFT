@@ -380,3 +380,40 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     if return_parts:
         return out, dict(dia=dia * ppm, para=para * ppm, timings=timings, hybrid=bool(hf_like))
     return out
+
+
+def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-universal-jkfit", grid_level=3,
+              charge=0, device="gpu", conv_tol=1e-10, return_mf=False):
+    """Isotropic and full GIAO shielding tensors (ppm) of a closed-shell molecule, as ORCA's
+    "! PBE0 pcSseg-2 NMR": positions in Angstrom; basis by name (PySCF's library, else the Basis Set Exchange);
+    auxbasis None for exact four-centre exchange; device "gpu" (GPU4PySCF) or "cpu" (PySCF).
+    Returns (sigma (natm, 3, 3), iso (natm,)), and the mean field with return_mf."""
+    from pyscf import gto
+
+    def load(el):
+        try:
+            return gto.basis.load(basis, el)
+        except Exception:
+            import basis_set_exchange as bse
+            return gto.load(bse.get_basis(basis, elements=[el], fmt="nwchem"), el)
+
+    els = sorted(set(symbols))
+    mol = gto.M(atom=[(s, tuple(p)) for s, p in zip(symbols, np.asarray(positions, float))],
+                basis={el: load(el) for el in els}, charge=charge, unit="Angstrom", verbose=0)
+    if device == "gpu":
+        from gpu4pyscf import dft
+    elif device == "cpu":
+        from pyscf import dft
+    else:
+        raise ValueError("device must be gpu or cpu")
+    mf = dft.RKS(mol, xc=xc)
+    if auxbasis:
+        mf = mf.density_fit(auxbasis=auxbasis)
+    mf.grids.level = grid_level
+    mf.conv_tol = conv_tol
+    mf.kernel()
+    if not mf.converged:
+        raise RuntimeError("SCF did not converge")
+    sigma = giao_shielding(mf)
+    iso = np.trace(sigma, axis1=1, axis2=2) / 3
+    return (sigma, iso, mf) if return_mf else (sigma, iso)
