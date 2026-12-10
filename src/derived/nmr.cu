@@ -342,7 +342,7 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
   {
     const double bytes = 16.0 * nk * nv * static_cast<double>(npw_k);
     const double room = static_cast<double>(ar.capacity() - ar.used()) - fixed;
-    if (opt.mixed && !us && room - 2.0 * bytes > per_k * std::min(nk, 4)) {  // (captured in the refinement rounds)
+    if (opt.mixed && room - 2.0 * bytes > per_k * std::min(nk, 4)) {  // (captured in the refinement rounds)
       y0 = ar.alloc<c64>(static_cast<i64>(nk) * nv * npw_k);
       hy0 = ar.alloc<c64>(static_cast<i64>(nk) * nv * npw_k);
     } else if (room - bytes > per_k * std::min(nk, 4)) {
@@ -383,12 +383,14 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
   struct Shift { int i, s; };
   // the occupied states at k + q e_i of the +q pass, for the start of the -q pass that follows it (without the
   // time-reversal shortcut): u(k - q) = u(k + q) - 2 q du/dk + O(q^3) in the gauge of the start vectors
+  // (with an overlap also S U, at ukq + nk nocc npw: the overlap matrix is (S U)^H x_+)
   c64* ukq = nullptr;
-  if (y0 && !tr && !us) {
-    const double bytes = 16.0 * nk * nocc * static_cast<double>(npw_k);
+  if (y0 && !tr) {
+    const double bytes = (us ? 32.0 : 16.0) * nk * nocc * static_cast<double>(npw_k);
     if (static_cast<double>(ar.capacity() - ar.used()) - fixed - bytes > per_k * kchunk)
-      ukq = ar.alloc<c64>(static_cast<i64>(nk) * nocc * npw_k);
+      ukq = ar.alloc<c64>((us ? 2 : 1) * static_cast<i64>(nk) * nocc * npw_k);
   }
+  const i64 ukq_s = static_cast<i64>(nk) * nocc * npw_k;  // offset of S U
   const Shift shifts[7] = {{0, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {2, 1}, {2, -1}};
   for (const Shift sh : shifts) {
     if (tr && sh.s < 0) continue;
@@ -443,6 +445,7 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
         bk = std::make_unique<PwBasis>(basis, PwBasis::Shifted{k0, kk});
         bk->upload(dev);
         nlk = std::make_unique<NonlocalProjectors>(dev, *bk, tables, species, atoms);
+        if (us) nlk->set_dmat(dmat_host);  // the SCF's screened D, as at k + q
       }
       Hamiltonian hq(dev, wq_fft, nlq, 1);
       hq.set_potential(veff);
@@ -489,6 +492,7 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
             // x_+ = u_k + q y_i (the +q pass's start); W = the unitary nearest to M = U^H x_+ (one Newton-Schulz
             // step, M is unitary up to O(q^2)); x = U W - 2 q y_i
             ArenaScope sc(ar);
+            const bool ovl = us;
             const i64 no2 = static_cast<i64>(nocc) * nocc;
             const i64 us = static_cast<i64>(nocc) * npw_k;
             c64* xp = ar.alloc<c64>(static_cast<i64>(nkc) * us);
@@ -504,7 +508,8 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
               xp[t] = x[(static_cast<i64>(j) * nbq + b) * npw_q + g] +
                       yk[(static_cast<i64>(j) * nv + static_cast<i64>(ii) * nocc + b) * npw_k + g] * tq;
             });
-            wave_gemm(dev, false, 'C', 'N', nocc, nocc, npw_k, kOne, U, npw_k, us, xp, npw_k, us, kZero, M, nocc, no2, nkc);
+            const c64* SU = ovl ? U + ukq_s : U;
+            wave_gemm(dev, false, 'C', 'N', nocc, nocc, npw_k, kOne, SU, npw_k, us, xp, npw_k, us, kZero, M, nocc, no2, nkc);
             wave_gemm(dev, false, 'C', 'N', nocc, nocc, nocc, kOne, M, nocc, no2, M, nocc, no2, kZero, A, nocc, no2, nkc);
             dev.copy(W, M, nkc * no2 * sizeof(c64));
             const c64 m15{1.5, 0.0}, m05{-0.5, 0.0};
@@ -545,12 +550,16 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
       }
       if (ukq && sh.s > 0) {
         c64* dst = ukq + static_cast<i64>(k0) * nocc * npw_k;
+        c64* dsts = us ? dst + ukq_s : nullptr;
+        const c64* sp = spq;
         const int nbq_ = nbq;
         parallel_for(dev, static_cast<i64>(nkc) * nocc * npw_k, [=] __device__(i64 t) {
           const int g = static_cast<int>(t % npw_k);
           const int b = static_cast<int>((t / npw_k) % nocc);
           const int j = static_cast<int>(t / (static_cast<i64>(npw_k) * nocc));
-          dst[t] = pq[(static_cast<i64>(j) * nbq_ + b) * npw_k + g];
+          const i64 from = (static_cast<i64>(j) * nbq_ + b) * npw_k + g;
+          dst[t] = pq[from];
+          if (dsts) dsts[t] = sp[from];
         });
       }
       const i64 pqs = static_cast<i64>(nbq) * npw_q;
@@ -722,7 +731,8 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
         const bool have_y = warm || round > 0;
         if (have_y && warm && round == 0 && hy0) {
           // Q (H_k+q - eps) Q y0 = Q (H_k+q - eps) y0 up to the k+q states' residual times their overlap with
-          // y0 (O(q)); H_k+q y0 = H_k y0 + (T_k+q - T_k) y0 + (V_nl,k+q - V_nl,k) y0
+          // y0 (O(q)); H_k+q y0 = H_k y0 + (T_k+q - T_k) y0 + (V_nl,k+q - V_nl,k) y0; with an overlap the
+          // eps S_k+q y0 part from the k+q projections (no transforms either)
           ScopedTimer tm(dev, "NMR CG: residual from H_k y0");
           const c64* y0c = y0 + static_cast<i64>(k0) * nv * npw_k;
           const c64* hy0c = hy0 + static_cast<i64>(k0) * nv * npw_k;
@@ -735,12 +745,19 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
             const int g = static_cast<int>(i % npq);
             const int j = static_cast<int>(v / nvv);
             const double dt = kq_[static_cast<i64>(j) * npq + g] - kin_k[static_cast<i64>(j) * npq + g];
-            ap[i] = hy0c[i] + y0c[i] * (dt - shf[v]);
+            ap[i] = hy0c[i] + y0c[i] * (us ? dt : dt - shf[v]);
             z[i] = y0c[i] * -1.0;
           });
           hq.add_projectors(nlq, y0c, ap, nv);
           hq.add_projectors(*nlk, z, ap, nv);
-          project(ap);
+          if (us) {
+            hq.apply_s(y0c, z, nv);
+            const c64* sy = z;
+            parallel_for(dev, nkc * vs, [=] __device__(i64 i) { ap[i] = ap[i] - sy[i] * shf[i / npq]; });
+            project_res(ap);
+          } else {
+            project(ap);
+          }
         } else if (have_y) {
           ScopedTimer tm(dev, "NMR CG: double residual");
           hq.apply(y, ap, nv);

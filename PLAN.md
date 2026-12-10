@@ -3138,8 +3138,10 @@ Status 10 Dec 2026 (stages 1-5 in code; `src/derived/nmr.cu`, `System.nmr()`, `t
   ~/qe-7.6 (`~/qe-gipaw-on76`, one XML attribute line commented out) reproduces that test's reference to
   0.01 ppm. QE also stops at ecutrho 400 with these sets; the JTH sets overlap in quartz (O 1.41 + Si 1.91 >
   3.04 Bohr) and QE's pw.x needed cg there. pyref reads PP_MESH's mesh (PAW files state a larger mesh_size).
-  - Not yet: the H_k y0 shortcut and the -q extrapolated start with an overlap (disabled for US / PAW), timing
-    against QE on murphy.
+  - Both start-up shortcuts with an overlap (10 Dec night): the H_k y0 residual adds -eps S_k+q y0 from the
+    k+q projections (k-side projectors with the SCF's D); the -q start keeps S U of the +q pass beside U
+    (overlap matrix (S U)^H x_+). Shieldings unchanged to 1e-5 ppm (1e-4 without time reversal vs with);
+    local US quartz 40 Ry: CG 4.0 -> 3.3 s, without time reversal eig 4.18 -> 3.71 s (A/B with the start off).
 
 Stage 8 status, 10 Dec 2026 (`loupdft/molecular_nmr.py`, `tests/test_molecular_nmr.py`; 93a4fca, 9126200):
 - Built on PySCF / GPU4PySCF mean fields (as `loupdft/molecular.py`), not on `codex/native-molecular`: that
