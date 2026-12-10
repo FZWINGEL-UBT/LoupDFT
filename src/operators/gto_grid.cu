@@ -292,6 +292,19 @@ void GtoGrid::density(int c, const GtoXc& xc, const double* phi, const double* x
   density_and_potential(dev_, xc, n, ncol, px, y != x ? py : px, points_ + 4LL * chunks_[c].p0, pv, ew, nw);
 }
 
+void GtoGrid::scatter_add_sym(int c, const double* sub, double* acc) {
+  const int na = chunks_[c].na;
+  const int* ao = act_ao_ + chunks_[c].a0;
+  const i64 nao = nao_;
+  parallel_for(dev_, static_cast<i64>(na) * na, [=] __device__(i64 i) {
+    const i64 r = i % na, q = i / na;
+    if (r > q) return;
+    const double s = sub[i];
+    acc[ao[r] + nao * ao[q]] += s;
+    if (r < q) acc[ao[q] + nao * ao[r]] += s;
+  });
+}
+
 void GtoGrid::scatter_add(int c, const double* sub, double* acc) {
   const int na = chunks_[c].na;
   const int* ao = act_ao_ + chunks_[c].a0;
@@ -331,8 +344,8 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
       const double* pm = ph + m * ld;
       ww[i] = 0.5 * vv[g] * pm[g] + vv[n + g] * pm[n + g] + vv[2 * n + g] * pm[2 * n + g] + vv[3 * n + g] * pm[3 * n + g];
     });
-    gemm(dev_, 'T', 'N', na, na, n, 1.0, phi, static_cast<int>(ld), w, n, 0.0, sub, na);
-    scatter_add(c, sub, acc);
+    syr2k_upper_t(dev_, na, n, 1.0, phi, static_cast<int>(ld), w, n, 0.0, sub, na);
+    scatter_add_sym(c, sub, acc);
     const double* e1 = ew;
     const double* n1 = nw;
     const auto s = reduce_sum<2>(dev_, n, [=] __device__(i64 g, double* a) {
@@ -342,11 +355,7 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
     exc += s[0];
     nel += s[1];
   }
-  const double* a = acc;
-  parallel_for(dev_, static_cast<i64>(nao) * nao, [=] __device__(i64 i) {
-    const i64 r = i % nao, c = i / nao;
-    v[i] = a[i] + a[r * nao + c];
-  });
+  dev_.copy(v, acc, static_cast<std::size_t>(nao) * nao * sizeof(double));
   return {exc, nel};
 }
 
@@ -391,19 +400,11 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int 
         const i64 g = i % n, m = i / n;
         L[i] = pts[4 * g + a] * ww[i] + 0.5 * vv[(a + 1) * n + g] * ph[m * ld + g];
       });
-      gemm(dev_, 'T', 'N', na, na, n, 1.0, phi, static_cast<int>(ld), lhs, n, 0.0, sub, na);
-      scatter_add(c, sub, acc + static_cast<i64>(a) * nn);
+      syr2k_upper_t(dev_, na, n, 1.0, phi, static_cast<int>(ld), lhs, n, 0.0, sub, na);
+      scatter_add_sym(c, sub, acc + static_cast<i64>(a) * nn);
     }
   }
-  // T^a = C_a + C_a^T in place of acc (upper and lower together: each pair once)
-  double* t = acc;
-  parallel_for(dev_, 3 * nn, [=] __device__(i64 i) {
-    const i64 k = i / nn, j = i % nn, r = j % nao, q = j / nao;
-    if (r > q) return;
-    const double s = t[i] + t[k * nn + q + r * static_cast<i64>(nao)];
-    t[i] = s;
-    t[k * nn + q + r * static_cast<i64>(nao)] = s;
-  });
+  const double* t = acc;  // T^a, symmetric (syr2k)
   const double* R = centres_;
   parallel_for(dev_, 3 * nn, [=] __device__(i64 i) {  // column-major: element (r, q) of block k at r + q nao
     const i64 k = i / nn, j = i % nn, r = j % nao, q = j / nao;

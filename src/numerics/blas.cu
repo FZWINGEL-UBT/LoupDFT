@@ -45,6 +45,13 @@ void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, 
                                                reinterpret_cast<gpuFloatComplex*>(c), ldc, stride_c, batch));
 }
 
+void syr2k_upper_t(const Device& dev, int n, int k, double alpha, const double* a, int lda, const double* b, int ldb,
+                   double beta, double* c, int ldc) {
+  if (n == 0) return;
+  LDFT_LIB("cuBLAS", gpublasDsyr2k(dev.blas(), GPUBLAS_FILL_MODE_UPPER, GPUBLAS_OP_T, n, k, &alpha, a, lda, b, ldb,
+                                   &beta, c, ldc));
+}
+
 void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, double alpha, const double* a,
                   int lda, i64 stride_a, const double* b, int ldb, i64 stride_b, double beta, double* c, int ldc,
                   i64 stride_c, int batch) {

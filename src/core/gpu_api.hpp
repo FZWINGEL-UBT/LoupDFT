@@ -87,6 +87,7 @@ using gpuFloatComplex = hipFloatComplex;
 #define gpublasSetStream hipblasSetStream
 #define gpublasGetStream hipblasGetStream
 #define gpublasDgemm hipblasDgemm
+#define gpublasDsyr2k hipblasDsyr2k
 #define gpublasDgemmStridedBatched hipblasDgemmStridedBatched
 #define gpublasSgemmStridedBatched hipblasSgemmStridedBatched
 #define gpublasZgemmStridedBatched hipblasZgemmStridedBatched
@@ -184,6 +185,7 @@ using gpuFloatComplex = cuComplex;
 #define gpublasSetStream cublasSetStream
 #define gpublasGetStream cublasGetStream
 #define gpublasDgemm cublasDgemm
+#define gpublasDsyr2k cublasDsyr2k
 #define gpublasDgemmStridedBatched cublasDgemmStridedBatched
 #define gpublasSgemmStridedBatched cublasSgemmStridedBatched
 #define gpublasZgemmStridedBatched cublasZgemmStridedBatched
