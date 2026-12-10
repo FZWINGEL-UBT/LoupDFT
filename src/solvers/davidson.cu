@@ -116,7 +116,15 @@ DavidsonResult Davidson::solve(const DavidsonOptions& opt) {
     // left behind), then one CholeskyQR2, which mixes the columns of W only
     project_out(dev_, x_, nb, w_, nb, nks, npw);
     project_out(dev_, x_, nb, w_, nb, nks, npw);
-    orthonormalize(dev_, w_, nks, nb, npw);
+    // Nearly dependent W (a block of 2 nb close to the basis size, or converged bands whose residuals are
+    // rounding noise): the MRCQR / shifted tiers amplify what the projections left of X, and the
+    // Rayleigh-Ritz below assumes [X, W] orthonormal; the vectors then drift (Si, 27 plane waves, 12-13
+    // bands: orthonormality error 2e-4 to 1, 10 Dec 2026). Project and orthonormalise again until the
+    // plain tier suffices.
+    for (int pass = 0; orthonormalize(dev_, w_, nks, nb, npw) > 0 && pass < 3; ++pass) {
+      project_out(dev_, x_, nb, w_, nb, nks, npw);
+      project_out(dev_, x_, nb, w_, nb, nks, npw);
+    }
     ham_.apply(w_, hw_, nb);
 
     // Rayleigh-Ritz in span[X, W]: upper triangle of the 2nb x 2nb matrix from three block products

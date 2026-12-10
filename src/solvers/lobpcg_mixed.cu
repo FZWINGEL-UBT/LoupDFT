@@ -16,6 +16,10 @@ namespace {
 // H X is recomputed in double precision once the residual is below this fraction of its value at the last
 // recomputation (see the header).
 constexpr double kRefresh = 1e-2;
+// Below this residual (Ha) a solve is at what double precision resolves: the best block is kept, and the
+// solve stops after kFloorStall iterations without halving its best residual there.
+constexpr double kFloorResidual = 1e-13;
+constexpr int kFloorStall = 8;
 // tail_rot: coefficients of the new block above this modulus are applied in double precision, in diagonal
 // blocks of at most kRotationMaxBlock bands; the rest (at most this large) in single precision, an error of
 // 6e-8 kRotationTol per coefficient, below that of the step T itself, which is held in single precision.
@@ -684,6 +688,12 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
   bool assembled = false;  // tail_gram = 2: an update took its Gram matrix from single-precision terms
   double r_ref = by_difference ? r_full_ : 0.0;
   double r_last = 0.0, r_best = 1e300;  // the residual of the iteration before, the smallest so far
+  // the best block at the rounding floor (see the loop): taken lazily, restored when the solve ends worse
+  c64 *snap_x = nullptr, *snap_hx = nullptr, *snap_sx = nullptr;
+  double* snap_eps = nullptr;
+  const std::size_t snap_bytes = static_cast<std::size_t>(n) * sizeof(c64) * (ov ? 3 : 2) + nvec * sizeof(double) + 4096;
+  double r_snap = 1e300, r_floor_best = 1e300;
+  int floor_stall = 0;
 
   for (int it = 0;;) {
     c64 *x = x_, *hx = hx_;
@@ -725,6 +735,33 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     if (rmax <= opt.tol) {
       res.converged = true;
       break;
+    }
+    // At the rounding floor (a tolerance below what double precision resolves): keep the best block seen,
+    // and stop once the residual has stopped falling. Triclinic SiO, 12 bands, 1e-15 asked: the residual
+    // sat at 2e-15 for a hundred iterations, then one step lost the lowest band (residual 1.2, eigenvalue
+    // +1.9 Ha for -0.76) and the solve returned that block (10 Dec 2026). The snapshot is taken only here,
+    // and only when the arena has room: ordinary tolerances never reach it.
+    if (rmax < kFloorResidual) {
+      if (!snap_x && ar.capacity() - ar.used() > snap_bytes + (64u << 20)) {
+        snap_x = ar.alloc<c64>(n);
+        snap_hx = ar.alloc<c64>(n);
+        if (ov) snap_sx = ar.alloc<c64>(n);
+        snap_eps = ar.alloc<double>(nvec);
+      }
+      if (rmax < 0.5 * r_floor_best) {
+        r_floor_best = rmax;
+        floor_stall = 0;
+      } else {
+        ++floor_stall;
+      }
+      if (snap_x && rmax < r_snap) {
+        r_snap = rmax;
+        dev_.copy(snap_x, x_, static_cast<std::size_t>(n) * sizeof(c64));
+        dev_.copy(snap_hx, hx_, static_cast<std::size_t>(n) * sizeof(c64));
+        if (ov) dev_.copy(snap_sx, sx_, static_cast<std::size_t>(n) * sizeof(c64));
+        dev_.copy(snap_eps, d_eps_, static_cast<std::size_t>(nvec) * sizeof(double));
+      }
+      if (floor_stall >= kFloorStall) break;
     }
     if (it >= opt.max_iter) break;
     // A residual that turns up by half after the second iteration has reached what this precision resolves
@@ -945,6 +982,14 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     std::swap(hp_, thp_);
     have_p = true;
     ++it;
+  }
+  if (snap_x && !res.converged && res.max_residual > r_snap) {
+    dev_.copy(x_, snap_x, static_cast<std::size_t>(n) * sizeof(c64));
+    dev_.copy(hx_, snap_hx, static_cast<std::size_t>(n) * sizeof(c64));
+    if (ov) dev_.copy(sx_, snap_sx, static_cast<std::size_t>(n) * sizeof(c64));
+    dev_.copy(d_eps_, snap_eps, static_cast<std::size_t>(nvec) * sizeof(double));
+    res.max_residual = r_snap;
+    r_ref = r_snap;
   }
   if (assembled) restore_orthonormality(real);
   if (ov) restore_s_orthonormality(real);

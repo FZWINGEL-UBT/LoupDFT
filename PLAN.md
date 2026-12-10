@@ -2466,6 +2466,35 @@ and an A100-SXM4-80GB on Modal.
    - LOBPCG with a band-blocked workspace (X, W, P per block instead of 3 × nbands);
    - CheFSI's smaller high water, if its 4× time can be recovered.
 
+### Eigensolver edge cases: Davidson near the basis size, the mixed LOBPCG at the rounding floor (10 Dec 2026)
+
+`tests/test_eigensolver_edges.py` runs every solver (LOBPCG mixed and double, Davidson, CheFSI mixed and
+double) through exact degeneracies (diamond Si at Gamma), a basis barely larger than the search block, a
+single band, one iteration (Ritz values above the exact ones), an unreachable tolerance (1e-17), and SCF
+agreement on a smeared Al4 metal (all within 1e-8 Ha) and spin-polarised O2 (1e-7 Ha). Two failures, both
+fixed (local 5060 Ti, correctness only):
+
+- **Davidson with 2 nb close to the basis size** (Si, ecut 2 Ha, Gamma, 27 plane waves; the constructor
+  allows 2 nb <= npw): 11 bands correct, 12 bands stalled at residual 2e-4 with orthonormality error 2e-4,
+  13 bands orthonormality error 1.0 and eigenvalues 0.25 Ha off, without an error. A nearly dependent W
+  sends orthonormalize() to its MRCQR / shifted tiers, which amplify what the two projections left of X;
+  the Rayleigh-Ritz step assumes [X, W] orthonormal and the block drifts. Fix: while orthonormalize()
+  returns a tier above 0 (at most three passes), project X out twice more and orthonormalise again. Now
+  12 bands: 7 iterations, residual 7e-11, orthonormality 8e-15; 13 bands: 5 iterations, 9.5e-10, 4e-15;
+  eigenvalues within 3e-15 of the dense ones. The ordinary path (tier 0) is unchanged.
+- **The mixed LOBPCG asked for less than double precision resolves** (triclinic SiO, 12 bands, nconv 10,
+  Gamma): every tolerance from 1e-10 to 1e-14 is fine; at 1e-15 and 1e-17 one of two random starts sat
+  at residual 2e-15 for a hundred iterations, then one step lost the lowest band (residual 1.2, eigenvalue
+  +1.95 Ha in place of -0.76) and the rise rule returned that block. Fix (`kFloorResidual = 1e-13`,
+  `kFloorStall = 8`): below the floor the solve takes a snapshot of X, H X (S X) and the eigenvalues,
+  allocated lazily and only when the arena has room, keeps the best block, stops after eight iterations
+  without halving its best residual there, and restores the snapshot when it ends worse. Now seed 7:
+  41 iterations, residual 1.1e-15; seed 8: 34-36, 7.4e-16; eigenvalues within 4e-15 at every tolerance.
+  The SCF never asks for less than `eig_tol_floor` (1e-11), so SCF runs did not reach this.
+
+Unchanged: tests/test_g5_eigensolver.py, test_search_directions.py, test_mixed_precision.py (61 passed with
+the new file, 2 skipped: LOBPCG refuses 13 bands in 27 plane waves at construction, as designed).
+
 ## 10. Next stage (written 28 Nov 2026, evening)
 
 ### Ultrasoft, then PAW
