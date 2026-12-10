@@ -1,0 +1,34 @@
+// Layer 1 (numerics): two- and three-centre Coulomb integrals over contracted Cartesian Gaussians, by Rys
+// quadrature (gto_rys.hpp), on the device.
+//
+// A shell: Cartesian monomials x^i y^j z^k (i + j + k = l, PySCF / libcint order: i descending, then j)
+// times sum_p c_p exp(-a_p r^2) about its centre; the coefficients c_p carry the radial normalisation and
+// `fac` any further per-shell factor (libcint's 1/(2 sqrt pi) for s and sqrt(3/(4 pi)) for p reproduce its
+// Cartesian integrals). (ab|c) = int a(r1) b(r1) c(r2) / |r1 - r2|. A shell with one primitive of exponent 0
+// and coefficient 1 stands for the constant 1, which turns (ab|c) into (a|c).
+#pragma once
+
+#include "core/device.hpp"
+#include "core/types.hpp"
+
+namespace ldft::gto {
+
+constexpr int kMaxLPair = 12;  // la + lb of a pair
+constexpr int kMaxLAux = 8;    // l of the third shell
+
+struct Shell {
+  double center[3];
+  double fac;
+  int l, nprim, prim, cart;  // primitives at prim (exps[], coefs[]); first Cartesian function's index
+};
+
+struct Triple {
+  int a, b, c;
+};
+
+// out[(ia * ldb + ib) * ldc + ic] = (ia ib | ic) for the Cartesian functions of each listed shell triple,
+// ia / ib / ic the functions' indices (shell.cart + component); rys: the device copy of build_rys_table().
+void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
+                const Triple* triples, int ntriples, double* out, i64 ldb, i64 ldc);
+
+}  // namespace ldft::gto

@@ -1,0 +1,57 @@
+"""Native Gaussian integrals (PLAN.md section 14, stages 1-2) against PySCF / libcint."""
+
+import ctypes
+
+import numpy as np
+import pytest
+
+from loupdft._lib import lib
+
+pyscf = pytest.importorskip("pyscf")
+
+
+def _dp(a):
+    return a.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+
+def test_rys_table_matches_reference():
+    T = np.concatenate([[0.0, 1e-9, 0.3, 3.9, 4.0, 4.1], np.linspace(5, 99.9, 37), [100.0, 150.0, 1e4]])
+    for n in (1, 2, 5, 9, 12):
+        x, w, xr, wr = (np.zeros(len(T) * n) for _ in range(4))
+        assert lib().ldft_test_rys(n, len(T), _dp(T), _dp(x), _dp(w), _dp(xr), _dp(wr)) == 0
+        np.testing.assert_allclose(x, xr, rtol=1e-12, atol=0)
+        np.testing.assert_allclose(w, wr, rtol=1e-12, atol=0)
+        # moments: sum_r w x^k = F_k(T)
+        from scipy.special import gamma, gammainc
+        for i, t in enumerate(T[:8]):
+            for k in range(2 * n):
+                ref = 1.0 / (2 * k + 1) if t < 1e-12 else gamma(k + 0.5) * gammainc(k + 0.5, t) / (2 * t ** (k + 0.5))
+                got = np.sum(w[i * n:(i + 1) * n] * x[i * n:(i + 1) * n] ** k)
+                assert abs(got - ref) <= 1e-12 * ref
+
+
+@pytest.mark.parametrize("basis,aux", [("cc-pvdz", "cc-pvdz-jkfit"), ("cc-pvtz", "def2-universal-jkfit"), ("cc-pvtz", "etb")])
+def test_coulomb_3c_matches_libcint(basis, aux):
+    from pyscf import gto
+
+    from loupdft.gto import shells_from_mol
+
+    mol = gto.M(atom="O 0 0 0.12; H 0 0.76 -0.47; H 0.1 -0.76 -0.47", basis=basis, verbose=0)
+    if aux == "etb":
+        from pyscf import df
+        aux = df.aug_etb(mol)
+    auxmol = gto.M(atom=mol.atom, basis=aux, verbose=0)
+    si, sd, e, c = shells_from_mol(mol)
+    ai, ad, ae, ac = shells_from_mol(auxmol, prim_offset=len(e))
+    shell_int = np.ascontiguousarray(np.vstack([si, ai]), np.int32)
+    shell_dbl = np.ascontiguousarray(np.vstack([sd, ad]))
+    exps = np.concatenate([e, ae])
+    coefs = np.concatenate([c, ac])
+    nao, naux = mol.nao_cart(), auxmol.nao_cart()
+    out = np.zeros((nao, nao, naux))
+    assert lib().ldft_test_gto_3c(len(si), len(ai), shell_int.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+                                  _dp(shell_dbl), len(exps), _dp(exps), _dp(coefs), _dp(out)) == 0
+    pmol = mol + auxmol
+    ref = pmol.intor("int3c2e_cart", shls_slice=(0, mol.nbas, 0, mol.nbas, mol.nbas, mol.nbas + auxmol.nbas))
+    err = np.abs(out - ref).max()
+    assert err < 1e-11 * np.abs(ref).max(), err
