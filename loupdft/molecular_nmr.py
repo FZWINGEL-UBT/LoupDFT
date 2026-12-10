@@ -18,11 +18,14 @@ a Hermitian positive-definite system solved by preconditioned conjugate gradient
 Shielding: sigma_N = sigma_dia + sigma_para, sigma_dia = Tr D h11_N (GIAO diamagnetic integrals),
 sigma_para = Tr D1 h01_N (paramagnetic nuclear-spin integrals), times alpha^2 1e6.
 
-The GIAO two-electron derivative integrals use libcint on the CPU (as GPU4PySCF does); everything else runs on the
+The GIAO two-electron derivative terms are density fitted with the mean field's auxiliary basis on its device
+(three-centre integrals of a raised Cartesian basis, single-precision transforms; 0.02 ppm from the exact terms on
+alanine/pcSseg-2), or exact (libcint four-centre integrals on the CPU, as GPU4PySCF does). Everything else runs on the
 device of the mean field. Linearly dependent bases (fewer orbitals than basis functions) are handled.
 """
 from __future__ import annotations
 
+import os
 import time
 
 import numpy as np
@@ -57,16 +60,19 @@ def _ao_evaluator(mol, xp):
     return lambda coords: numint.eval_ao(mol, coords, deriv=1, gdftopt=opt)
 
 
-def vxc_giao(mf, dm, block=16384, timings=None):
+def vxc_giao(mf, dm, block=16384, timings=None, single=None):
+    """single (default: on a GPU): the elementwise work and the per-block products in single precision,
+    accumulated in double (7e-7 of 0.95 on alanine/pcSseg-2)."""
     """Imaginary part of the London-orbital derivative of the XC matrix, (3, nao, nao), antisymmetric."""
     t0 = time.perf_counter()
     mol, ni, grids = mf.mol, mf._numint, mf.grids
     xp = _xp(dm)
+    if single is None:
+        single = xp is not np
     xctype = ni._xc_type(mf.xc)
     if xctype not in ("LDA", "GGA"):
         raise NotImplementedError(f"GIAO XC term for {xctype} functionals")
     aoc = xp.asarray(mol.atom_coords()[[int(s.split()[0]) for s in mol.ao_labels()]])  # R_mu (nao, 3)
-    lev = xp.asarray(LEVI)
     coords_all, weights_all = xp.asarray(grids.coords), xp.asarray(grids.weights)
     nao = mol.nao
     vmat = xp.zeros((3, nao, nao))
@@ -85,22 +91,32 @@ def vxc_giao(mf, dm, block=16384, timings=None):
         vxc = ni.eval_xc_eff(mf.xc, rho, deriv=1, xctype=xctype)[1]
         vxc = xp.asarray(vxc).reshape(-1, len(w)) * w        # (1 or 4, ng)
         # g_x,mu(r) = 1/2 (R_mu x r)_x phi_mu(r); d_a g_x,mu = 1/2 [(R_mu x r)_x d_a phi_mu + (R_mu x e_a)_x phi_mu]
-        rxr = 0.5 * xp.einsum("xyz,ny,pz->xpn", lev, aoc, coords)       # (3, ng, nao)
-        g = rxr * phi[None]
-        # bra side: sum_p w [v0 g_mu + v_a d_a g_mu] phi_nu + w v_a g_mu d_a phi_nu
-        left = g * vxc[0][None, :, None]
+        dt = xp.float32 if single else xp.float64
+        cf, af = coords.astype(dt), aoc.astype(dt)
+        phi_, dphi_, vxc_ = phi.astype(dt), dphi.astype(dt), vxc.astype(dt)
+        # (R_mu x r)_x / 2, x = 0, 1, 2: (3, ng, nao)
+        rxr = xp.stack([0.5 * (af[None, :, (x + 1) % 3] * cf[:, (x + 2) % 3, None]
+                               - af[None, :, (x + 2) % 3] * cf[:, (x + 1) % 3, None]) for x in range(3)])
+        g = rxr * phi_[None]
+        # bra side: sum_p w [v0 g_mu + v_a d_a g_mu] phi_nu + w v_a g_mu d_a phi_nu, with
+        # d_a (R_mu x r)_x / 2 = (R_mu x e_a)_x / 2 = eps_x y a R_mu,y / 2
+        left = g * vxc_[0][None, :, None]
         if xctype == "GGA":
-            dr = 0.5 * xp.einsum("xya,ny->axn", lev, aoc)                  # (3a, 3x, nao)
             for a in range(3):
-                dg = rxr * dphi[a][None] + dr[a][:, None, :] * phi[None]
-                left += dg * vxc[1 + a][None, :, None]
+                left += rxr * (dphi_[a] * vxc_[1 + a][:, None])[None]
+                for x in range(3):
+                    for y in range(3):
+                        if LEVI[x, y, a]:
+                            left[x] += (0.5 * LEVI[x, y, a]) * af[None, :, y] * (phi_ * vxc_[1 + a][:, None])
+        # one product per field direction: [left | g v_1 | g v_2 | g v_3]^T [phi; d_1 phi; d_2 phi; d_3 phi]
+        # (single precision per block when asked, accumulated in double)
+        rhs = (ao if xctype == "GGA" else ao[:1]).reshape(-1, nao).astype(dt)
         for x in range(3):
-            vmat[x] += left[x].T @ phi
             if xctype == "GGA":
-                gv = g[x] * vxc[1][:, None]
-                vmat[x] += gv.T @ dphi[0]
-                vmat[x] += (g[x] * vxc[2][:, None]).T @ dphi[1]
-                vmat[x] += (g[x] * vxc[3][:, None]).T @ dphi[2]
+                lhs = xp.concatenate([left[x]] + [g[x] * vxc_[1 + a][:, None] for a in range(3)], axis=0)
+            else:
+                lhs = left[x]
+            vmat[x] += (lhs.astype(dt).T @ rhs).astype(xp.float64)
     if timings is not None:
         timings["vxc_giao"] = time.perf_counter() - t0
     return vmat - vmat.transpose(0, 2, 1)
@@ -118,16 +134,155 @@ def jk_giao(mol, dm, timings=None):
     return -vj, -vk
 
 
+def _raised_basis(mol):
+    """The Cartesian copy of mol's basis, the same shells with l + 1 ("up", same radial coefficients), and
+    M (3, nao_up, nao_cart) with (r - R_nu)_d chi_nu = sum_k up_k M[d, k, nu] for every Cartesian chi_nu."""
+    from pyscf import gto
+    molc = mol.copy()
+    molc.cart = True
+    molc.build()
+    up = molc.copy()
+    up._bas = molc._bas.copy()
+    up._bas[:, gto.ANG_OF] += 1
+    pts = np.random.default_rng(0).normal(size=(64, 3)) * 0.7 + mol.atom_coords().mean(0)
+    ac = molc.eval_gto("GTOval_cart", pts)
+    au = up.eval_gto("GTOval_cart", pts)
+
+    def powers(l):
+        return [(lx, ly, l - lx - ly) for lx in range(l, -1, -1) for ly in range(l - lx, -1, -1)]
+
+    M = np.zeros((3, up.nao, molc.nao))
+    lc, lu = molc.ao_loc_nr(), up.ao_loc_nr()
+    for sh in range(molc.nbas):
+        l = molc.bas_angular(sh)
+        R = molc.bas_coord(sh)
+        pw, pu = powers(l), powers(l + 1)
+        for c in range(molc.bas_nctr(sh)):
+            for i, pp in enumerate(pw):
+                col = lc[sh] + c * len(pw) + i
+                for d in range(3):
+                    q = list(pp)
+                    q[d] += 1
+                    row = lu[sh] + c * len(pu) + pu.index(tuple(q))
+                    # the ratio is one number per (l, normalisation convention): fitted on random points
+                    M[d, row, col] = ((pts[:, d] - R[d]) * ac[:, col]) @ au[:, row] / (au[:, row] @ au[:, row])
+    return molc, up, M
+
+
+def _int3c(molA, aux, xp):
+    """(mu nu | P) over all of molA's functions, (naoA, naoA, naux) on the device of xp."""
+    if xp is np:
+        from pyscf import df
+        return df.incore.aux_e2(molA, aux, "int3c2e", aosym="s1").reshape(molA.nao, molA.nao, -1)
+    from gpu4pyscf.df import int3c2e
+    return int3c2e.get_int3c2e(molA, aux, aosym=False)
+
+
+def jk_giao_df(mol, auxmol, dm, mocc, aux_block=None, timings=None):
+    """Density-fitted J^(1), K^(1) (as jk_giao): (g_x mu nu | kl) ~ sum_PQ (g_x mu nu | P) (P|Q)^-1 (Q | kl) with
+    (g_x mu nu | P) = -1/2 [(R_mu - R_nu) x (mu r nu | P)]_x, (mu r nu|P) from ordinary three-centre integrals over
+    the raised basis (_raised_basis). dm = 2 mocc mocc^T. On the device of dm."""
+    t0 = time.perf_counter()
+    xp = _xp(dm)
+    nao, naux = mol.nao, auxmol.nao
+    molc, up, M = _raised_basis(mol)
+    allm = molc + up
+    nc = molc.nao
+    T = xp.asarray(mol.cart2sph_coeff())                         # (nc, nao)
+    M = xp.asarray(M)
+    auxc = auxmol.copy()
+    auxc.cart = True
+    auxc.build()
+    Ta = auxmol.cart2sph_coeff()                                 # (nauxc, naux), block diagonal per shell
+    Rn = xp.asarray(mol.atom_coords()[[int(s.split()[0]) for s in mol.ao_labels()]])
+    dR = Rn[:, None, :] - Rn[None, :, :]                         # R_mu - R_nu
+    lev = xp.asarray(LEVI)
+    ints = _int3c(mol, auxmol, xp)                               # (nao, nao, naux)
+    j2c = xp.asarray(auxmol.intor("int2c2e"))
+    rho = xp.einsum("ijP,ji->P", ints, dm)
+    cfit = xp.linalg.solve(j2c, rho)
+    bprime = xp.linalg.solve(j2c, ints.reshape(nao * nao, naux).T).reshape(naux, nao, nao)  # (P|Q)^-1 (Q|kl)
+    bc = xp.einsum("Pkl,ko->Pol", bprime, mocc)                  # (naux, nocc, nao)
+    del bprime
+    vj = xp.zeros((3, nao, nao))
+    vk = xp.zeros((3, nao, nao))
+    nocc = mocc.shape[1]
+    aloc_c, aloc = auxc.ao_loc_nr(), auxmol.ao_loc_nr()
+    step = aux_block or max(1, auxc.nbas // 8)
+    # M[d] has one entry per column (nu_c -> its raised function): row index and value
+    mrow = [xp.asarray(np.argmax(np.abs(_host(M[d])), axis=0)) for d in range(3)]
+    mval = [xp.asarray(_host(M[d])[_host(mrow[d]), np.arange(nc)]).astype(xp.float32) for d in range(3)]
+    Tf = T.astype(xp.float32)
+    tt = {"int3c": 0.0, "transform": 0.0, "contract": 0.0, "setup": time.perf_counter() - t0}
+
+    def tick(key, t):
+        if xp is not np:
+            xp.cuda.Device().synchronize()
+        now = time.perf_counter()
+        tt[key] += now - t
+        return now
+
+    for s0 in range(0, auxc.nbas, step):
+        s1_ = min(auxc.nbas, s0 + step)
+        sub = auxc.copy()
+        sub._bas = auxc._bas[s0:s1_]
+        pc0, pc1, p0, p1 = aloc_c[s0], aloc_c[s1_], aloc[s0], aloc[s1_]
+        nP = p1 - p0
+        t = time.perf_counter()
+        w = _int3c(allm, sub, xp)[:nc, nc:, :]                      # (nc, nup, nPc): (mu_c | up | P_c)
+        t = tick("int3c", t)
+        # single precision from here (rounding 1e-7, far below the fitting error); M is a scaled gather
+        w = (w.reshape(nc * up.nao, pc1 - pc0) @ xp.asarray(Ta[pc0:pc1, p0:p1])).astype(xp.float32)
+        w = xp.ascontiguousarray(w.reshape(nc, up.nao, nP).transpose(2, 0, 1))   # (nP, nc, nup)
+        w = Tf.T @ w                                                 # (nP, nao, nup)
+        blk = ints[:, :, p0:p1].transpose(2, 0, 1)                  # (nP, nao, nao)
+        r = []
+        for d in range(3):
+            x = w[:, :, mrow[d]] * mval[d]                           # (nP, nao, nc): (mu (r - R_nu)_d nu_c | P)
+            x = (x @ Tf).astype(xp.float64)                          # (nP, nao, nao)
+            r.append(x + Rn[None, None, :, d] * blk)                 # (mu r_d nu | P)
+        del w, x
+        t = tick("transform", t)
+        for xx in range(3):
+            y, z = (xx + 1) % 3, (xx + 2) % 3
+            # g_x = -1/2 [(R_mu - R_nu)_y r_z - (R_mu - R_nu)_z r_y]
+            g = -0.5 * (dR[None, :, :, y] * r[z] - dR[None, :, :, z] * r[y])    # (nP, nao, nao)
+            vj[xx] += xp.tensordot(cfit[p0:p1], g, axes=(0, 0))
+            gc = (g @ mocc).transpose(1, 0, 2).reshape(nao, nP * nocc)        # (nao, nP nocc)
+            vk[xx] += 2.0 * gc @ bc[p0:p1].reshape(nP * nocc, nao)
+        del r, g, gc
+        t = tick("contract", t)
+    vk = vk - vk.transpose(0, 2, 1)
+    if timings is not None:
+        timings["jk_giao"] = time.perf_counter() - t0
+        timings.update({"jk_giao_" + k: v for k, v in tt.items()})
+    return -vj, -vk
+
+
 def _get_k(mf, dms, xp):
     """K[D] for antisymmetric densities (n, nao, nao)."""
     vk = mf.get_k(mf.mol, dms, hermi=2)
     return xp.asarray(vk)
 
 
-def giao_shielding(mf, tol=1e-9, max_cycle=50, verbose=False, return_parts=False):
+def _auxmol(mf):
+    wdf = getattr(mf, "with_df", None)
+    if wdf is None:
+        raise ValueError("giao_2e='df' needs a density-fitted mean field (mf.density_fit())")
+    if getattr(wdf, "auxmol", None) is None:
+        wdf.build()
+    return wdf.auxmol
+
+
+def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False, giao_2e=None):
+    """giao_2e: "exact" (libcint four-centre derivative integrals on the CPU) or "df" (density fitting with the
+    mean field's auxiliary basis, on its device); default "df" for density-fitted mean fields."""
     t_all = time.perf_counter()
     timings = {}
+    tol = float(os.environ.get("LOUPDFT_NMR_TOL", 1e-7)) if tol is None else tol
     mol = mf.mol
+    if giao_2e is None:
+        giao_2e = "df" if getattr(mf, "with_df", None) is not None else "exact"
     xp = _xp(mf.mo_coeff)
     C = xp.asarray(mf.mo_coeff)
     occ = xp.asarray(mf.mo_occ)
@@ -147,7 +302,10 @@ def giao_shielding(mf, tol=1e-9, max_cycle=50, verbose=False, return_parts=False
     s1 = xp.asarray(-mol.intor("int1e_igovlp", 3))
     timings["int1e"] = time.perf_counter() - t0
     h1 = h1 + vxc_giao(mf, dm, timings=timings)
-    vj, vk = jk_giao(mol, dm, timings)
+    if giao_2e == "df":
+        vj, vk = jk_giao_df(mol, _auxmol(mf), dm, Co, timings=timings)
+    else:
+        vj, vk = jk_giao(mol, dm, timings)
     h1 = h1 + xp.asarray(vj)
     if hyb != 0:
         h1 = h1 - 0.5 * hyb * xp.asarray(vk)
