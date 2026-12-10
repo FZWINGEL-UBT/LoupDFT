@@ -23,7 +23,7 @@ class NativeRKS:
     grid level. After kernel(): e_tot, mo_coeff, mo_energy, mo_occ, converged (NumPy arrays)."""
 
     def __init__(self, mol, xc="pbe0", auxbasis="def2-universal-jkfit", grid_level=3, conv_tol=1e-10,
-                 max_cycle=100, verbose=False, conv_tol_grad=None):
+                 max_cycle=100, verbose=False, conv_tol_grad=None, coarse_grid_level=None, coarse_switch=1e-4):
         key = xc.lower().replace(" ", "")
         if key not in FUNCTIONALS:
             raise NotImplementedError(f"functional {xc} (native: {', '.join(FUNCTIONALS)})")
@@ -35,6 +35,8 @@ class NativeRKS:
         self.conv_tol, self.max_cycle, self.verbose = conv_tol, max_cycle, verbose
         # max |F D S - S D F| at convergence (PySCF: sqrt(conv_tol) for its orbital gradient)
         self.conv_tol_grad = conv_tol_grad if conv_tol_grad is not None else np.sqrt(conv_tol)
+        # early cycles on a coarser grid until max |[F, D]| < coarse_switch, then the target grid (DIIS restarted)
+        self.coarse_grid_level, self.coarse_switch = coarse_grid_level, coarse_switch
         self.converged = False
         self.timings = {}
 
@@ -51,10 +53,16 @@ class NativeRKS:
         self.grids = dft.gen_grid.Grids(mol)
         self.grids.level = self.grid_level
         self.grids.build()
+        self.coarse_grids = None
+        if self.kind is not None and self.coarse_grid_level is not None and self.coarse_grid_level < self.grid_level:
+            self.coarse_grids = dft.gen_grid.Grids(mol)
+            self.coarse_grids.level = self.coarse_grid_level
+            self.coarse_grids.build()
         t1 = time.perf_counter()
         self.fit = DensityFit(mol, self.auxmol)
+        self._on_grid = None
         if self.kind is not None:
-            self.fit.set_grid(self.grids.coords, self.grids.weights)
+            self._use_grid(self.coarse_grids or self.grids)
         t2 = time.perf_counter()
         self.s = mol.intor_symmetric("int1e_ovlp")
         self.h = mol.intor_symmetric("int1e_kin") + mol.intor_symmetric("int1e_nuc")
@@ -62,6 +70,11 @@ class NativeRKS:
             self.h = self.h + mol.intor_symmetric("ECPscalar")
         self.timings.update(grid=t1 - t0, df_build=t2 - t1, int1e=time.perf_counter() - t2)
         return self
+
+    def _use_grid(self, g):
+        if self._on_grid is not g:
+            self.fit.set_grid(g.coords, g.weights)
+            self._on_grid = g
 
     def get_veff(self, mo_coeff, mo_occ):
         """(V_eff, E_two-electron + E_xc) of the occupied orbitals."""
@@ -111,6 +124,7 @@ class NativeRKS:
         diis_f, diis_e = [], []
         e_old = None
         self.converged = False
+        self.coarse_cycles = 0
         for it in range(1, self.max_cycle + 1):
             veff, e2 = self.get_veff(c, occ)
             f = self.h + veff
@@ -121,7 +135,18 @@ class NativeRKS:
             errn = np.abs(err).max()
             if self.verbose:
                 print(f"SCF {it:3d} E {e_tot:.12f} |[F,D]| {errn:.2e}", flush=True)
-            if e_old is not None and abs(e_tot - e_old) < self.conv_tol and errn < self.conv_tol_grad:
+            if self._on_grid is not None and self._on_grid is not self.grids and errn < self.coarse_switch:
+                # to the target grid: rebuild this Fock matrix there, restart DIIS
+                self._use_grid(self.grids)
+                self.coarse_cycles = it
+                diis_f, diis_e = [], []
+                veff, e2 = self.get_veff(c, occ)
+                f = self.h + veff
+                e_tot = np.einsum("ij,ji->", dm, self.h) + e2 + enuc
+                err = f @ dm @ self.s - self.s @ dm @ f
+                errn = np.abs(err).max()
+                e_old = None
+            elif e_old is not None and abs(e_tot - e_old) < self.conv_tol and errn < self.conv_tol_grad:
                 self.converged = True
                 break
             e_old = e_tot
