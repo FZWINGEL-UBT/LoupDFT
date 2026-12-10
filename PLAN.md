@@ -3384,3 +3384,29 @@ What molecular_nmr needs and the stages, each gated against PySCF on the CPU:
    get_k, grids, numint). Gate: energy to 1e-8 Eh against PySCF DF-RKS.
 5. `molecular_nmr` on the native mean field and integrals (no GPU4PySCF import); shieldings to 1e-3 ppm of
    the GPU4PySCF path; timing on a workstation against GPU4PySCF; HIP compile.
+
+Progress, 10 Dec (all on main):
+- 8d9789e Rys roots and weights (Stieltjes on a 160-point Gauss-Legendre rule, Chebyshev tables to T = 100,
+  Laguerre asymptotics beyond; moments to 1e-13, up to 12 roots) and the three-centre kernel; 3c against
+  libcint int3c2e_cart to 1e-11 relative.
+- 107d8b0 DF J/K (`GtoDf`, B = W (Q|mn) with W the pseudo-inverse square root of the metric, eigenvalues
+  above 1e-9); 5ac4792 grid XC on PySCF's grids (LDA, PBE, scaled parts); 32ebf94 `NativeRKS`
+  (`loupdft/gto_scf.py`: minao guess, DIIS, ECPscalar from PySCF): energies to 1e-8 Eh, mo_energy to 1e-6.
+- 2b2d9fc stage 5: `GtoDf::giao_jk`, `giao_shielding(NativeRKS)` with every response K from factored
+  densities, `shielding(..., device="native")`. Water cc-pVTZ against the PySCF DF path: PBE0 4e-5,
+  PBE 6e-5, HF 1.1e-4 ppm. GPU4PySCF is no longer needed for molecular NMR.
+- Speed (alanine, pcSseg-2 / def2-universal-jkfit, grid 3, murphy RTX 4000 Ada; GPU4PySCF: shielding()
+  8.8 s, NMR part 6.3 s): first native run 43 s (CPHF 21 s from unoptimised np.einsum: 494f11d, now 1.3 s);
+  B in [n][P][m] layout (045339d), per-shell spherical transforms (fc150e1), the 3c kernel with shared
+  1-D tables per root and m >= n pairs (fd3a387), raw and dipole integrals in one pass (274ee46), grid
+  chunks with shell screening (5b7dd6f), XC density from C sqrt(occ) and chunks of 4096 (11c0afe).
+  Now (11c0afe, second of two runs in one process): shielding() 6.67 s = DF build 0.56 + SCF 3.12 (16
+  cycles; per cycle vxc 0.17, K 0.03, J 0.004 s) + NMR 2.81 (GIAO XC 0.86, GIAO J/K 0.59 of which 3c
+  0.43, CPHF 1.26 for 6 iterations). The 3c integrals went from 1.61 / 5.24 s (build / GIAO) to 0.28 /
+  0.43 s. Isotropic shieldings equal GPU4PySCF's to 1e-3 ppm. Phase times: `LOUPDFT_GTO_PROFILE=1`.
+- HIP (11c0afe): the library with the gto files links for gfx90a, gfx942, gfx1100 with no undefined
+  symbols; 32-lane syncs through `sync32()` (gpu_api.hpp). The 3c kernels: 255-256 VGPRs on gfx942, no
+  scratch; the grid's AO kernel spills 912 B per lane (cv[4][28], dynamically indexed). Not run on AMD.
+- Open: XC GEMMs are FP64-bound on this card (screening gains little on a compact molecule); fewer SCF
+  cycles (better guess); CPHF host work; the AO kernel's spill; B3LYP; native grids; pair screening for
+  large molecules.
