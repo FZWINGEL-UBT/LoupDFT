@@ -363,21 +363,21 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
         h1 = h1 - 0.5 * hyb * xp.asarray(vk)
 
     # occupied block: U_ij = -1/2 S1_ij, its density D1_oo = 2 (Co U_oo Co^T - h.c.) = -2 Co S1_oo Co^T
-    s1oo = xp.einsum("ui,xuv,vj->xij", Co, s1, Co)
-    d1oo = -2.0 * xp.einsum("ui,xij,vj->xuv", Co, s1oo, Co)  # 2 (C_o U_oo C_o^T - h.c.), U_oo = -S1_oo / 2
+    s1oo = Co.T @ s1 @ Co
+    d1oo = -2.0 * (Co @ s1oo @ Co.T)  # 2 (C_o U_oo C_o^T - h.c.), U_oo = -S1_oo / 2
     t0 = time.perf_counter()
-    rhs = xp.einsum("ua,xuv,vi->xai", Cv, h1, Co) - xp.einsum("ua,xuv,vi->xai", Cv, s1, Co) * eo[None, None, :]
+    rhs = Cv.T @ h1 @ Co - (Cv.T @ s1 @ Co) * eo[None, None, :]
     if hyb != 0:
         if native:  # d1oo = (-2 Co S1oo) Co^T
             k1 = np.stack([mf.fit.get_k_factors(-2.0 * Co @ s1oo[x], Co) for x in range(3)])
         else:
             k1 = _get_k(mf, d1oo, xp)
-        rhs = rhs + xp.einsum("ua,xuv,vi->xai", Cv, -0.5 * hyb * k1, Co)
+        rhs = rhs + (Cv.T @ (-0.5 * hyb * k1) @ Co)
     rhs = -rhs
     de = ev[:, None] - eo[None, :]
 
     def d1_of(u):  # first-order density of the virtual-occupied block, antisymmetric
-        t = xp.einsum("ua,xai,vi->xuv", Cv, u, Co) * 2.0
+        t = (Cv @ u @ Co.T) * 2.0
         return t - t.transpose(0, 2, 1)
 
     def k_of_u(u):
@@ -393,7 +393,7 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     def apply_a(u):
         out = de[None] * u
         if hyb != 0:
-            out = out - 0.5 * hyb * xp.einsum("ua,xuv,vi->xai", Cv, k_of_u(u), Co) * 1.0
+            out = out - 0.5 * hyb * (Cv.T @ k_of_u(u) @ Co)
         return out
 
     # preconditioned CG, the three field directions together (A is Hermitian positive definite)
