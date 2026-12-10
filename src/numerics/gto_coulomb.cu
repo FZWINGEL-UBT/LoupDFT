@@ -23,6 +23,7 @@ namespace ldft::gto {
 namespace {
 
 constexpr int kPerLane = 16;  // the dipole kernel: 8
+constexpr double kPairCut = 1e-15;  // primitive pairs with |K_ab c_a c_b fac| below this are skipped
 constexpr int kWarps = 2;  // per block
 constexpr int kG = (kMaxLPair + 1) * (kMaxLAux + 1);  // G(e, f) of one axis
 constexpr int kI = 49 * (kMaxLAux + 1);               // I(a, b, f) of one axis: (la + 1)(lb + 1) <= 49
@@ -92,6 +93,7 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
       for (int ib_ = 0; ib_ < B.nprim; ++ib_) {
         const double al = exps[A.prim + ia_], be = exps[B.prim + ib_], p = al + be;
         const double kab = exp(-al * be / p * ab2) * coefs[A.prim + ia_] * coefs[B.prim + ib_];
+        if (fabs(kab * fac) < kPairCut) continue;  // the same on every lane: no divergence
         double P[3], PA[3];
         for (int x = 0; x < 3; ++x) {
           P[x] = (al * A.center[x] + be * B.center[x]) / p;
