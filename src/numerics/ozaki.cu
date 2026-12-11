@@ -1,6 +1,8 @@
 // Layer 1 (numerics): double-precision GEMM from exact INT8 tensor-core products (ozaki.hpp).
 #include "numerics/ozaki.hpp"
 
+#include <cstdio>
+
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -166,10 +168,19 @@ bool dgemm_ozaki(Device& dev, char op_a, char op_b, int m, int n, int k, double 
     for (int d = 2; d <= s + 1; ++d) {
       const int kk = (d - 1) * kp;
       {
-        LDFT_LIB("cuBLAS", cublasGemmEx(dev.blas(), CUBLAS_OP_T, CUBLAS_OP_N, mi4, n, kk, &one, as, CUDA_R_8I,
-                                        static_cast<int>(skp), bs + static_cast<i64>(s - d + 1) * kp, CUDA_R_8I,
-                                        static_cast<int>(skp), &zero, sum, CUDA_R_32I, static_cast<int>(mcp),
-                                        CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
+        const cublasStatus_t st =
+            cublasGemmEx(dev.blas(), CUBLAS_OP_T, CUBLAS_OP_N, mi4, n, kk, &one, as, CUDA_R_8I, static_cast<int>(skp),
+                         bs + static_cast<i64>(s - d + 1) * kp, CUDA_R_8I, static_cast<int>(skp), &zero, sum,
+                         CUDA_R_32I, static_cast<int>(mcp), CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
+        // a shape the INT8 kernels refuse before anything reached C: the caller takes DGEMM
+        if (st == CUBLAS_STATUS_NOT_SUPPORTED && i0 == 0 && d == 2) {
+          if (std::getenv("LOUPDFT_OZAKI_DEBUG"))
+            std::fprintf(stderr, "ozaki: INT8 product refused (m %d n %d k %d mi4 %d kk %d ldab %lld ldc %lld)\n", m, n,
+                         k, mi4, kk, static_cast<long long>(skp), static_cast<long long>(mcp));
+          return false;
+        }
+        LDFT_REQUIRE(st == CUBLAS_STATUS_SUCCESS, "ozaki: cuBLAS INT8 product status " << st << " (m " << m << " n " << n
+                                                    << " k " << k << " mi4 " << mi4 << " kk " << kk << ")");
       }
       const double scale = std::ldexp(1.0, -7 * d);
       const bool first = d == 2;
