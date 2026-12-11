@@ -52,7 +52,7 @@ class GtoDf {
   // Split mode: coulomb in two parts around an exchange call, which then also does J on the host blocks it
   // stages (one pass over the host part): coulomb_defer(d) before, coulomb_take(j) after (any order is right,
   // blocks the exchange did not visit are done in take).
-  void coulomb_defer(const double* d);
+  bool coulomb_defer(const double* d);  // false: not split (or no staging), use coulomb
   void coulomb_take(double* j);
   // x, y: device nao x ncol column-major; k += K[X, Y] (device nao x nao, column-major).
   void exchange(const double* x, const double* y, int ncol, double* k);

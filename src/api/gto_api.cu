@@ -105,10 +105,10 @@ int ldft_gto_build_df(ldft_gto* g, const double* w) {
 int ldft_gto_coulomb_defer(ldft_gto* g, const double* d, int* deferred) {
   return guarded([&] {
     const i64 nn = static_cast<i64>(g->df->nao()) * g->df->nao();
-    *deferred = g->df->b_device_cols() < g->df->naux() ? 1 : 0;
-    if (!*deferred) return;
+    *deferred = 0;
+    if (g->df->b_device_cols() >= g->df->naux()) return;
     g->dev->upload(g->d_mat, d, nn * sizeof(double));
-    g->df->coulomb_defer(g->d_mat);
+    *deferred = g->df->coulomb_defer(g->d_mat) ? 1 : 0;
   });
 }
 

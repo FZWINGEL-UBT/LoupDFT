@@ -100,8 +100,8 @@ void GtoDf::j_on_block(int p0, int pb, const double* blk) const {
   gemm(dev_, 'N', 'N', np, 1, pb, 1.0, blk, np, pj_c_ + p0, pb, 1.0, pj_jp_, np);
 }
 
-void GtoDf::coulomb_defer(const double* d) {
-  if (!stage_[0]) return;  // not split: coulomb_take computes J
+bool GtoDf::coulomb_defer(const double* d) {
+  if (!stage_[0]) return false;  // not split / no staging: the caller uses coulomb
   const i64 ns = orb_.nsph;
   double* dp = pj_dp_;
   parallel_for(dev_, ns * ns, [=] __device__(i64 i) {
@@ -112,6 +112,7 @@ void GtoDf::coulomb_defer(const double* d) {
   dev_.zero(pj_jp_, npair_ * sizeof(double));
   pj_done_.assign((aux_.nsph - nd_ + pblk_ - 1) / pblk_, 0);
   pj_active_ = true;
+  return true;
 }
 
 void GtoDf::coulomb_take(double* j) {
