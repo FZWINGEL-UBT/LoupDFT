@@ -89,6 +89,17 @@ ISO34 and S66 extend the earlier six-family screen, but partial frozen runs
 already existed. Not blind or independent test sets. The closed-shell filter
 left only Be₂ in W4-11 (−3.7698 error); no W4-11 coverage claim.
 
+**S66 counterpoise spot checks** (Boys–Bernardi, *Mol. Phys.* **19**, 553–566, 1970).
+With both dimer grids fixed and counts, charges, auxiliary fits and coordinates checked,
+we added Σ(E_fragment in dimer basis − E_isolated fragment) at the AB geometry to the
+supplied binding, retaining monomer deformation. Signed errors (kcal/mol), raw → corrected:
+TZVP 01 water +0.1283 → −0.5771, 30 benzene–ethene −0.9519 → −1.4407 (binding −0.0107),
+51 ethyne −0.3832 → −0.5626; SVP 01 water +1.9824 → −0.7979. Water’s basis separation
+fell from 1.854 to 0.221. This includes auxiliary-basis effects, not a CBS estimate or
+default correction. Substituting ghost fragments directly for relaxed monomers would also
+change geometry. Panel unchanged; see `counterpoise42/`, `.tmp_o/p2_cp*.py` and
+`.tmp_o/cp42*.log` under the §8 directory on coraline.
+
 Direct records used the corrected native kernel before final wrapper
 cleanup and extra guards. S66 01A repeated on the final code at
 −76.360790977378 Eh (zero difference at stored precision); this spot
