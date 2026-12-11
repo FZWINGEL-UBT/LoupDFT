@@ -8,6 +8,9 @@
 #include "operators/gto_df.hpp"
 #include "operators/gto_grid.hpp"
 
+#include <cstdio>
+#include <cstdlib>
+
 using namespace ldft;
 
 struct ldft_gto {
@@ -57,6 +60,14 @@ int ldft_gto_create(int nshell, const int* shell_int, const double* shell_dbl, c
   return guarded([&] {
     auto g = std::make_unique<ldft_gto>();
     g->dev = std::make_unique<Device>(static_cast<std::size_t>(arena_gib * (1ULL << 30)));
+    // LOUPDFT_GTO_GEMM_EMU=mode[,bits]: cuBLAS fixed-point FP64 emulation (Device::set_gemm_emulation; mode 3
+    // calibrates the crossover)
+    if (const char* emu = std::getenv("LOUPDFT_GTO_GEMM_EMU")) {
+      int mode = 0, bits = 0;
+      std::sscanf(emu, "%d,%d", &mode, &bits);
+      g->dev->set_gemm_emulation(mode, bits);
+      if (mode == 3) g->dev->calibrate_gemm_emulation();
+    }
     g->orb = host_basis(nshell, shell_int, shell_dbl, exps, coefs, c2s, nao);
     int nc = 0;
     for (auto& x : g->orb.shells) {
