@@ -331,9 +331,10 @@ def _pcg(apply_a, b, de, tol, max_cycle, verbose=False):
     return u, it, r
 
 
-def _cphf_refined(apply_a, rhs, de, tol, max_cycle, fit, verbose=False):
+def _cphf_refined(apply_a, rhs, de, tol, max_cycle, fit, verbose=False, all_single=False):
     """A u = rhs with single-precision K in the CG steps: the first solution's A u in double precision, the
-    corrections' A du from their CG residuals (single precision, errors ~1e-7 |du|)."""
+    corrections' A du from their CG residuals (single precision, errors ~1e-7 |du|). all_single: the first
+    A u in single precision too (K errors ~1e-7 |K u|)."""
     bn = np.sqrt(np.einsum("xai,xai->x", rhs, rhs))
     nz = bn > 0
     u = np.zeros_like(rhs)
@@ -347,7 +348,14 @@ def _cphf_refined(apply_a, rhs, de, tol, max_cycle, fit, verbose=False):
         finally:
             fit.set_k_single(False)
         u, its = u + du, its + n
-        r = rhs - apply_a(u) if outer == 0 else r_in
+        if outer == 0:
+            fit.set_k_single(all_single)
+            try:
+                r = rhs - apply_a(u)
+            finally:
+                fit.set_k_single(False)
+        else:
+            r = r_in
         res = float(np.where(nz, np.sqrt(np.einsum("xai,xai->x", r, r)) / np.where(nz, bn, 1.0), 0.0).max())
         if verbose:
             print(f"CPHF refinement {outer} residual {res:.2e}", flush=True)
@@ -422,6 +430,9 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     if hyb != 0:
         h1 = h1 - 0.5 * hyb * xp.asarray(vk)
 
+    # native: every CPHF exchange in FP32 (LOUPDFT_CPHF_F32=0: the right-hand side's K and the first residual in
+    # FP64); shieldings move by ~1e-5 ppm
+    cphf_single = os.environ.get("LOUPDFT_CPHF_F32", "1") != "0"
     # occupied block: U_ij = -1/2 S1_ij, its density D1_oo = 2 (Co U_oo Co^T - h.c.) = -2 Co S1_oo Co^T
     s1oo = Co.T @ s1 @ Co
     d1oo = -2.0 * (Co @ s1oo @ Co.T)  # 2 (C_o U_oo C_o^T - h.c.), U_oo = -S1_oo / 2
@@ -430,7 +441,11 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     if hyb != 0:
         if native:  # d1oo = (-2 Co S1oo) Co^T
             mf.fit.set_k_right(Co)
-            k1 = mf.fit.get_k_right([-2.0 * Co @ s1oo[x] for x in range(3)])
+            mf.fit.set_k_single(cphf_single)
+            try:
+                k1 = mf.fit.get_k_right([-2.0 * Co @ s1oo[x] for x in range(3)])
+            finally:
+                mf.fit.set_k_single(False)
         else:
             k1 = _get_k(mf, d1oo, xp)
         rhs = rhs + (Cv.T @ (-0.5 * hyb * k1) @ Co)
@@ -460,7 +475,7 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
         # CG with single-precision K to a relative residual of 1e-5, then iterative refinement: the residual with
         # double-precision K, its correction again in single precision (two or three double applications instead of
         # one per CG step)
-        u, it = _cphf_refined(apply_a, rhs, de, tol, max_cycle, mf.fit, verbose)
+        u, it = _cphf_refined(apply_a, rhs, de, tol, max_cycle, mf.fit, verbose, all_single=cphf_single)
     elif hyb != 0 and u.size > 0:
         r = rhs - apply_a(u)
         bn = xp.sqrt(xp.einsum("xai,xai->x", rhs, rhs))
