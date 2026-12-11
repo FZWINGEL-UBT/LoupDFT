@@ -194,16 +194,16 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
 
 // One thread per triple for l_a + l_b + l_c <= kSmallL (kSmallL 3: at most 27 functions, three roots with b raised):
 // the same quadrature, with every table in registers / local memory.
-template <bool kR>
+template <bool kR, int kL>
 __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shells, const double* exps,
                                                                const double* coefs, const double* rys,
                                                                const Triple* triples, int ntriples, Outs outs,
                                                                i64 sa, i64 sb, i64 sc, bool mirror) {
   constexpr int kNo = kR ? 4 : 1;
-  constexpr int kE = kSmallL + 2;          // e up to la + lbt <= kSmallL + 1
-  constexpr int kF = kSmallL + 1;          // f up to lc <= kSmallL
-  constexpr int kMaxEl = small_max_elements(kSmallL);  // largest ncart(la) ncart(lb) ncart(lc), sum <= kSmallL
-  constexpr int kRoots = (kSmallL + 1) / 2 + 1;
+  constexpr int kE = kL + 2;          // e up to la + lbt <= kL + 1
+  constexpr int kF = kL + 1;          // f up to lc <= kL
+  constexpr int kMaxEl = small_max_elements(kL);  // largest ncart(la) ncart(lb) ncart(lc), sum <= kL
+  constexpr int kRoots = (kL + 1) / 2 + 1;
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= ntriples) return;
   const Triple tr = triples[t];
@@ -309,8 +309,8 @@ __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shel
 
 }  // namespace
 
-int order_small_first(std::vector<Triple>& triples, const std::vector<Shell>& shells) {
-  auto small = [&](const Triple& t) { return shells[t.a].l + shells[t.b].l + shells[t.c].l <= kSmallL; };
+int order_small_first(std::vector<Triple>& triples, const std::vector<Shell>& shells, int lmax) {
+  auto small = [&](const Triple& t) { return shells[t.a].l + shells[t.b].l + shells[t.c].l <= lmax; };
   const auto it = std::stable_partition(triples.begin(), triples.end(), small);
   return static_cast<int>(it - triples.begin());
 }
@@ -321,7 +321,7 @@ void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const doub
   if (ntriples <= 0) return;
   Outs o{{out, nullptr, nullptr, nullptr}};
   if (nsmall > 0) {
-    coulomb_3c_small_kernel<false><<<(nsmall + 127) / 128, 128, 0, dev.stream()>>>(shells, exps, coefs, rys, triples,
+    coulomb_3c_small_kernel<false, kSmallL><<<(nsmall + 127) / 128, 128, 0, dev.stream()>>>(shells, exps, coefs, rys, triples,
                                                                                    nsmall, o, sa, sb, sc, mirror_ab);
     LDFT_CUDA(gpuGetLastError());
   }
@@ -339,7 +339,7 @@ void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const do
   if (ntriples <= 0) return;
   Outs o{{out[0], out[1], out[2], out[3]}};
   if (nsmall > 0) {
-    coulomb_3c_small_kernel<true><<<(nsmall + 127) / 128, 128, 0, dev.stream()>>>(shells, exps, coefs, rys, triples,
+    coulomb_3c_small_kernel<true, kSmallLR><<<(nsmall + 127) / 128, 128, 0, dev.stream()>>>(shells, exps, coefs, rys, triples,
                                                                                   nsmall, o, sa, sb, sc, mirror_ab);
     LDFT_CUDA(gpuGetLastError());
   }

@@ -248,7 +248,7 @@ GtoDf::GtoDf(Device& dev, HostBasis orb, HostBasis aux) : dev_(dev), orb_h_(std:
     }
   auto lsum = [&](const std::pair<int, int>& ab) { return orb_h_.shells[ab.first].l + orb_h_.shells[ab.second].l; };
   std::stable_sort(pairs_.begin(), pairs_.end(), [&](const auto& x, const auto& y) { return lsum(x) < lsum(y); });
-  for (int L = 0; L <= kSmallL; ++L)
+  for (int L = 0; L <= std::max(kSmallL, kSmallLR); ++L)
     pair_upto_[L] = static_cast<int>(std::count_if(pairs_.begin(), pairs_.end(), [&](const auto& ab) {
       return lsum(ab) <= L;
     }));
@@ -308,7 +308,7 @@ void GtoDf::build(const std::vector<double>& w) {
     int s1 = s0, cb = 0;
     while (s1 < aux_.nshell && cb + ncart(aux_h_.shells[s1].l) <= cmax) cb += ncart(aux_h_.shells[s1++].l);
     LDFT_REQUIRE(s1 > s0, "gto: arena too small for one auxiliary shell");
-    const int nsmall = block_triples(s0, s1, tr);
+    const int nsmall = block_triples(s0, s1, tr, kSmallL);
     dev_.upload(d_tr, tr.data(), tr.size() * sizeof(Triple));
     // x[c][b][a]: column-major nco x nco per auxiliary function c (local index); screened pairs stay zero
     const i64 sxc = static_cast<i64>(nco) * nco;
@@ -509,11 +509,11 @@ void GtoDf::exchange_right(const double* x, int nset, double* k, bool anti) {
   });
 }
 
-int GtoDf::block_triples(int s0, int s1, std::vector<Triple>& tr) const {
+int GtoDf::block_triples(int s0, int s1, std::vector<Triple>& tr, int lmax) const {
   const int np = static_cast<int>(pairs_.size());
   auto nsm = [&](int c) {
     const int lc = aux_h_.shells[c].l;
-    return lc <= kSmallL ? pair_upto_[kSmallL - lc] : 0;
+    return lc <= lmax ? pair_upto_[lmax - lc] : 0;
   };
   tr.resize(static_cast<std::size_t>(np) * (s1 - s0));
   std::size_t q = 0;
@@ -600,7 +600,7 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
     while (s1 < aux_.nshell && cb + ncart(aux_h_.shells[s1].l) <= cmax) cb += ncart(aux_h_.shells[s1++].l);
     LDFT_REQUIRE(s1 > s0, "gto: arena too small for one auxiliary shell (GIAO)");
     const i64 sxc = static_cast<i64>(nco) * nco;
-    const int nsmall = block_triples(s0, s1, tr);
+    const int nsmall = block_triples(s0, s1, tr, kSmallLR);
     dev_.upload(d_tr, tr.data(), tr.size() * sizeof(Triple));
     const i64 sblk = sxc * cmax;
     if (pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2)

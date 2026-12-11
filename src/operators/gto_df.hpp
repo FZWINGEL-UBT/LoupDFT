@@ -99,10 +99,10 @@ class GtoDf {
   bool k_single_ = false;
   // orbital shell pairs (a >= b) with a primitive pair above the 3c kernel's cut for some auxiliary shell
   std::vector<std::pair<int, int>> pairs_;  // sorted by l_a + l_b
-  int pair_upto_[kSmallL + 1] = {};          // pairs with l_a + l_b <= L
-  // Triples of the listed pairs with auxiliary shells s0 .. s1 - 1, those with l_a + l_b + l_c <= kSmallL
+  int pair_upto_[(kSmallL > kSmallLR ? kSmallL : kSmallLR) + 1] = {};  // pairs with l_a + l_b <= L
+  // Triples of the listed pairs with auxiliary shells s0 .. s1 - 1, those with l_a + l_b + l_c <= lmax
   // first; returns their number.
-  int block_triples(int s0, int s1, std::vector<Triple>& tr) const;
+  int block_triples(int s0, int s1, std::vector<Triple>& tr, int lmax) const;
   std::vector<Shell> all_h_;  // orbital then auxiliary shells (host copy of the device list, l for the 3c split)
   double* by_ = nullptr;  // B_P Y of set_exchange_right, per block of pblk: [m + p nao + i nao pb] at P0 nao ncol
   float* byf_ = nullptr;  // by_ in FP32 (exchange_right in the single mode)
