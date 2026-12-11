@@ -250,15 +250,24 @@ class DensityFit:
         orbitals ordered by their leading atom and grouped `group` at a time (domain = union).
         Returns (l in group order, noff, nidx, ooff)."""
         from scipy.linalg import lapack
+        co = np.asarray(co, float)
         n, nocc = co.shape
+        if nocc == 0:
+            return (np.zeros((n, 0), order="F"), np.array([0], np.int32), np.array([], np.int32),
+                    np.array([0], np.int32))
         c, piv, rank, info = lapack.dpstrf(co @ co.T, lower=1, tol=-1.0)
-        lo = np.zeros((n, nocc))
-        lo[piv - 1, :] = np.tril(c)[:, :nocc]
+        rank = min(int(rank), nocc)
+        if rank == 0:
+            return (np.zeros((n, 0), order="F"), np.array([0], np.int32), np.array([], np.int32),
+                    np.array([0], np.int32))
+        lo = np.zeros((n, rank))
+        lo[piv - 1, :] = np.tril(c)[:, :rank]
         sl = self.mol.aoslice_by_atom()[:, 2:4]
-        w = np.array([[np.sum(lo[a0:a1, o] ** 2) for a0, a1 in sl] for o in range(nocc)])
+        lo2 = lo ** 2
+        w = np.array([lo2[a0:a1].sum(axis=0) for a0, a1 in sl]).T
         w /= np.maximum(w.sum(axis=1, keepdims=True), 1e-300)
         doms = []
-        for o in range(nocc):
+        for o in range(rank):
             order = np.argsort(-w[o])
             rest = 1.0 - np.cumsum(w[o][order])
             k = int(np.searchsorted(-rest, -thr)) + 1  # first count with rest <= thr
@@ -266,13 +275,13 @@ class DensityFit:
         lead = np.argmax(w, axis=1)
         perm = np.argsort(lead, kind="stable")
         noff, nidx, ooff = [0], [], [0]
-        for g0 in range(0, nocc, group):
+        for g0 in range(0, rank, group):
             mem = perm[g0:g0 + group]
             atoms = sorted(set().union(*[doms[o] for o in mem]))
             for a in atoms:
                 nidx.extend(range(sl[a][0], sl[a][1]))
             noff.append(len(nidx))
-            ooff.append(min(nocc, g0 + group))
+            ooff.append(min(rank, g0 + group))
         return (np.asfortranarray(lo[:, perm]), np.array(noff, np.int32), np.array(nidx, np.int32),
                 np.array(ooff, np.int32))
 
@@ -282,6 +291,8 @@ class DensityFit:
         from ._lib import check, lib
         lo, noff, nidx, ooff = self.localize_occ(co, thr, group)
         k = np.zeros((self.nao, self.nao), order="F")
+        if lo.shape[1] == 0:
+            return np.ascontiguousarray(k)
         check(lib().ldft_gto_exchange_local(self._h, _ptr(lo), lo.shape[1], len(ooff) - 1, _ptr(noff, "i"),
                                             _ptr(nidx, "i"), _ptr(ooff, "i"), _ptr(k)))
         return np.ascontiguousarray(k)

@@ -3442,5 +3442,21 @@ Progress, 10 Dec (all on main):
     ala4 (43 atoms, nao 1064)    181 -> ~60 s     (SCF 22.6, GIAO J/K 15.8 of which 3c 8.0, DF build 8.8)
   Full suite on 99fbb32: 722 passed, 2 skipped. The GPU4PySCF-backed `device="gpu"` path runs out of
   memory in jk_giao_df for caffeine (not the native path).
+- Memory modes & GIAO 1-centre skip (`885ecd9`, `coraline` RTX A4000 `sm_86`, PBE0/pcSseg-2, `def2-universal-jkfit`,
+  grid 3): pinned-host work arrays (`set_work_host`), split `B` with deferred `J` (`coulomb_defer`/`coulomb_take`),
+  and direct recomputation (`set_direct`); `giao_jk` skips one-centre shell pairs (`LOUPDFT_GIAO_SKIP_ONE_CENTER=0`
+  keeps them). `shielding()` wall times: caffeine `03536c7` `11.12 s` -> `885ecd9` auto `10.88 s` (`-2.1%`),
+  `hw` (`work_host`) `11.28 s` (`+3.7%`), `direct` `108.87 s` (`10.0x`, `<=1e-4 ppm`); ala4 `03536c7` `44.61 s` ->
+  `885ecd9` auto (`B` on device, `work_host`) `43.10 s` (`-3.4%`), `hwsplit` (7.55 GiB arena) `52.06 s` (`+20.8%`),
+  `direct` `450.36 s` (`10.3x`, `<=3e-4 ppm`).
+- Opt-in localized-orbital exchange `k_local` (`0e6440b` + `dpstrf` rank/empty-guard fixes, `murphy` RTX 4000 Ada
+  `sm_89`, PBE0/`pcSseg-2`/`def2-universal-jkfit`, grid 3): Cholesky-localized occupied orbitals (`localize_occ`)
+  grouped by leading atom with AO domains (`NativeRKS(k_local=thr)` / `LOUPDFT_GTO_LOCAL_K`). Accurate vs dense DF
+  (caffeine `max|d_iso| <= 0.0001 ppm` at `1e-5..1e-8`; ala4 `<= 0.0002 ppm` at `1e-8`, `<= 0.0003 ppm`,
+  `dE = -1.60e-8 Eh` at `1e-6`, `<= 0.0066 ppm` at `1e-5`), but 3-8x slower at 24-43 atoms (caffeine SCF
+  `3.84 -> 12.06 s`, isolated K FP64 `271 -> 804 ms`, FP32 `12.7 -> 149.6 ms`; ala4 SCF `15.30 -> 68.72 s`, isolated
+  K FP64 `1165 -> 5455 ms`, FP32 `127 -> 1068 ms`): diffuse `pcSseg-2` fills `mean_nb/nao = 0.98-1.00`,
+  `mean_nm/nao = 1.00`, per-group re-gathers and `ng` separate `nm x nm` GEMMs multiply `T @ T^T` work, and
+  `k_local` bypasses incremental FP32; kept opt-in.
 - Open: the 3c Rys kernels (GIAO 3c is now the largest NMR item); the remaining FP64 skinny products;
   B3LYP; native grids; pair screening for large molecules; the AO kernel's spill.

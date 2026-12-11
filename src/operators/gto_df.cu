@@ -1318,6 +1318,10 @@ void GtoDf::exchange_local(const double* l, int nocc, const std::vector<int>& no
   PhaseTimer pt(dev_, "klocal");
   const int ns = orb_.nsph, nau = aux_.nsph, ng = static_cast<int>(ooff.size()) - 1;
   const i64 nn = static_cast<i64>(ns) * ns;
+  if (ng <= 0 || nocc <= 0) {
+    dev_.zero(k, nn * sizeof(double));
+    return;
+  }
   // AO -> shell, shell -> AO range, shell pair partners (the screened pair list)
   const bool cart = orb_.nsph == orb_.ncart;
   std::vector<int> sh_first(orb_h_.shells.size() + 1, 0), ao_shell(ns);
@@ -1349,8 +1353,8 @@ void GtoDf::exchange_local(const double* l, int nocc, const std::vector<int>& no
   }
   int* d_m = ar.alloc<int>(midx.size() + 1);
   int* d_n = ar.alloc<int>(nidx.size() + 1);
-  dev_.upload(d_m, midx.data(), midx.size() * sizeof(int));
-  dev_.upload(d_n, nidx.data(), nidx.size() * sizeof(int));
+  if (!midx.empty()) dev_.upload(d_m, midx.data(), midx.size() * sizeof(int));
+  if (!nidx.empty()) dev_.upload(d_n, nidx.data(), nidx.size() * sizeof(int));
   std::vector<i64> kgoff(ng + 1, 0), lgoff(ng + 1, 0);
   for (int g = 0; g < ng; ++g) {
     const i64 nm = moff[g + 1] - moff[g];
@@ -1366,6 +1370,7 @@ void GtoDf::exchange_local(const double* l, int nocc, const std::vector<int>& no
   for (int g = 0; g < ng; ++g) {
     const int nb = noff[g + 1] - noff[g], og = ooff[g + 1] - ooff[g];
     const i64 n = static_cast<i64>(nb) * og;
+    if (n == 0) continue;
     if (f32)
       local_lgather_k<float><<<grid_for(n), 256, 0, dev_.stream()>>>(l, ns, ooff[g], og, d_n + noff[g], nb, lgf + lgoff[g]);
     else

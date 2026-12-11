@@ -165,7 +165,7 @@ int ldft_gto_exchange_local(ldft_gto* g, const double* l, int nocc, int ngroup, 
     const i64 nn = static_cast<i64>(n) * n;
     ArenaScope sc(g->dev->arena());
     double* dl = g->dev->arena().alloc<double>(static_cast<i64>(n) * nocc);
-    g->dev->upload(dl, l, static_cast<i64>(n) * nocc * sizeof(double));
+    if (nocc > 0) g->dev->upload(dl, l, static_cast<i64>(n) * nocc * sizeof(double));
     std::vector<int> no(noff, noff + ngroup + 1), oo(ooff, ooff + ngroup + 1), ni(nidx, nidx + noff[ngroup]);
     g->df->exchange_local(dl, nocc, no, ni, oo, g->d_out);
     g->dev->download(k, g->d_out, nn * sizeof(double));
