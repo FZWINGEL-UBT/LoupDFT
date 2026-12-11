@@ -18,7 +18,7 @@ namespace ldft {
 bool ozaki_enabled(const Device& dev);
 
 // C = alpha op(A) op(B) + beta C (column-major, op 'N' or 'T'), by the scheme when enabled, large enough
-// (m n k >= 2^24, all of m, n, k >= 16, k <= 16000) and the arena has room for its work; DGEMM otherwise.
+// (m n k >= 2^24, all of m, n, k >= 16; k in chunks) and the arena has room for its work; DGEMM otherwise.
 void gemm_f64(Device& dev, char op_a, char op_b, int m, int n, int k, double alpha, const double* a, int lda,
               const double* b, int ldb, double beta, double* c, int ldc);
 

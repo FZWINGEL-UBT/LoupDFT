@@ -202,9 +202,20 @@ void gemm_f64(Device& dev, char op_a, char op_b, int m, int n, int k, double alp
               const double* b, int ldb, double beta, double* c, int ldc) {
   static const int slices = env_int("LOUPDFT_OZAKI_SLICES", 8);
   const double work = static_cast<double>(m) * n * k;
-  if (work >= 16777216.0 && m >= 16 && n >= 16 && k >= 16 && k <= 16000 && ozaki_enabled(dev) &&
-      dgemm_ozaki(dev, op_a, op_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, slices))
-    return;
+  if (work >= 16777216.0 && m >= 16 && n >= 16 && k >= 16 && ozaki_enabled(dev)) {
+    // the int32 sums bound the contracted length: chunks of at most kmax, accumulated in C
+    constexpr int kmax = 12288;
+    const int nchunk = (k + kmax - 1) / kmax, kc = (k + nchunk - 1) / nchunk;
+    bool done = true;
+    for (int l0 = 0; l0 < k && done; l0 += kc) {
+      const int kl = std::min(kc, k - l0);
+      const double* al = a + (op_a == 'N' ? static_cast<i64>(l0) * lda : l0);
+      const double* bl = b + (op_b == 'N' ? l0 : static_cast<i64>(l0) * ldb);
+      done = dgemm_ozaki(dev, op_a, op_b, m, n, kl, alpha, al, lda, bl, ldb, l0 == 0 ? beta : 1.0, c, ldc, slices);
+      LDFT_REQUIRE(done || l0 == 0, "ozaki: no room for a later chunk of the contracted dimension");
+    }
+    if (done) return;
+  }
   gemm_batched(dev, op_a, op_b, m, n, k, alpha, a, lda, 0, b, ldb, 0, beta, c, ldc, 0, 1);
 }
 

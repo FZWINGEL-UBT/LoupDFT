@@ -133,6 +133,8 @@ int ldft_gto_test_gemm(ldft_gto* g, int ta, int tb, int m, int n, int k, const d
     const char oa = ta ? 'T' : 'N', ob = tb ? 'T' : 'N';
     if (mode == 0) {
       gemm_batched(*g->dev, oa, ob, m, n, k, 1.0, da, lda, 0, db, ldb, 0, 0.5, dc, ldc, 0, 1);
+    } else if (mode == 2) {
+      gemm_f64(*g->dev, oa, ob, m, n, k, 1.0, da, lda, db, ldb, 0.5, dc, ldc);
     } else {
       LDFT_REQUIRE(dgemm_ozaki(*g->dev, oa, ob, m, n, k, 1.0, da, lda, db, ldb, 0.5, dc, ldc, slices),
                    "ozaki product not done");

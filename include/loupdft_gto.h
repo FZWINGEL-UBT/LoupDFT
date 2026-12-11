@@ -33,7 +33,7 @@ int ldft_gto_set_exchange_single(ldft_gto* g, int on);
  * (its product in FP32; E_xc and N of the full density). The reference belongs to the current grid. */
 int ldft_gto_set_xc_mode(ldft_gto* g, int mode);
 /* Tests: C = op(A) op(B) + 0.5 C (host, column-major; ta, tb: transpose) by DGEMM (mode 0) or the INT8 Ozaki
- * scheme with `slices` slices (mode 1). */
+ * scheme with `slices` slices (mode 1), or gemm_f64 (mode 2: the scheme where enabled, long contractions in chunks). */
 int ldft_gto_test_gemm(ldft_gto* g, int ta, int tb, int m, int n, int k, const double* a, int lda, const double* b,
                        int ldb, double* c, int ldc, int mode, int slices);
 /* Caches B_P Y (y: nao x ncol) for ldft_gto_exchange_right; the first call fixes the capacity. */

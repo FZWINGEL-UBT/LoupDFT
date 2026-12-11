@@ -269,3 +269,16 @@ def test_ozaki_gemm_matches_dgemm(ta, tb):
         assert np.all(np.abs(out[1] - out[0]) <= 1e-15 * bound + 1e-15 * np.abs(c0))
         err4 = np.abs(out[2] - out[0]) / bound
         assert err4.max() < 2.0 ** -26 and err4.max() > 1e-14  # four slices: ~28 bits, really truncated
+    # gemm_f64 with a contraction longer than one INT8 product holds (chunks accumulated in C)
+    m, n, k = 40, 32, 30000
+    a = rng.standard_normal((k, m) if ta else (m, k))
+    b = rng.standard_normal((n, k) if tb else (k, n))
+    c0 = rng.standard_normal((m, n))
+    af, bf = np.asfortranarray(a), np.asfortranarray(b)
+    res = []
+    for mode in (0, 2):
+        c = np.asfortranarray(c0.copy())
+        check(lib().ldft_gto_test_gemm(fit._h, ta, tb, m, n, k, _ptr(af), af.shape[0], _ptr(bf), bf.shape[0],
+                                      _ptr(c), m, mode, 8))
+        res.append(c)
+    assert np.abs(res[1] - res[0]).max() < 1e-12 * np.sqrt(k)
