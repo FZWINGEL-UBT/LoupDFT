@@ -117,6 +117,12 @@ class GtoDf {
   const double* stage_block(int p0, int pb) const;
   void release_block(const double* staged) const;
   void stage_copy(int slot, int p0) const;
+  // Unpacked block p0 in FP32: from the cache (filled on first use) when it fits in free GPU memory, else
+  // unpacked into scratch.
+  const float* ublock32(int p0, int pb, float* scratch) const;
+  mutable float* b32_ = nullptr;
+  mutable bool b32_tried_ = false;
+  mutable std::vector<char> b32_ok_;
   mutable double* stage_[2] = {nullptr, nullptr};
   void j_on_block(int p0, int pb, const double* blk) const;  // pending J: the block's c and J part
   mutable bool pj_active_ = false;

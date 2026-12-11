@@ -135,6 +135,37 @@ void GtoDf::coulomb_take(double* j) {
   parallel_for(dev_, ns * ns, [=] __device__(i64 i) { j[i] = jp[pair_index(i % ns, i / ns, ns)]; });
 }
 
+const float* GtoDf::ublock32(int p0, int pb, float* scratch) const {
+  const i64 ns = orb_.nsph, nau = aux_.nsph;
+  if (!b32_tried_) {
+    b32_tried_ = true;
+    const char* off = std::getenv("LOUPDFT_GTO_B32CACHE");
+    std::size_t free_b = 0, total_b = 0;
+    const double bytes = 4.0 * ns * ns * nau;
+    if (!(off && std::string(off) == "0") && gpuMemGetInfo(&free_b, &total_b) == gpuSuccess) {
+      // leave room for the AO cache's competitors and the libraries: max(1 GiB, 10 %) as the AO cache does
+      const double room = static_cast<double>(free_b) - std::max(static_cast<double>(1ULL << 30), 0.1 * total_b);
+      if (bytes <= room && gpuMalloc(reinterpret_cast<void**>(&b32_), static_cast<std::size_t>(bytes)) == gpuSuccess) {
+        b32_ok_.assign((nau + pblk_ - 1) / pblk_, 0);
+      } else {
+        b32_ = nullptr;
+        (void)gpuGetLastError();
+      }
+    }
+  }
+  if (!b32_) {
+    unpack(p0, pb, scratch);
+    return scratch;
+  }
+  float* dst = b32_ + static_cast<i64>(p0) * ns * ns;  // blocks start at multiples of pblk_, ns pb ns floats each
+  char& ok = b32_ok_[p0 / pblk_];
+  if (!ok) {
+    unpack(p0, pb, dst);
+    ok = 1;
+  }
+  return dst;
+}
+
 void GtoDf::stage_copy(int slot, int p0) const {
   auto cs = static_cast<gpuStream_t>(copy_stream_);
   const int pb = std::min(pblk_, aux_.nsph - p0);
@@ -189,14 +220,14 @@ void GtoDf::exchange_single(const double* x, const double* y, int ncol, double* 
     const int pb = std::min(pblk_, nau - p0);
     const int rows = ns * pb;
     pt.mark("other");
-    unpack(p0, pb, u);
+    const float* uu = ublock32(p0, pb, u);
     pt.mark("unpack");
     for (int i0 = 0; i0 < ncol; i0 += cc) {
       const int nc = std::min(cc, ncol - i0);
-      gemm_batched(dev_, 'N', 'N', rows, nc, ns, 1.0f, u, rows, 0, xf + static_cast<i64>(i0) * ns, ns, 0, 0.0f, bx,
+      gemm_batched(dev_, 'N', 'N', rows, nc, ns, 1.0f, uu, rows, 0, xf + static_cast<i64>(i0) * ns, ns, 0, 0.0f, bx,
                    rows, 0, 1);
       if (y != x)
-        gemm_batched(dev_, 'N', 'N', rows, nc, ns, 1.0f, u, rows, 0, yf + static_cast<i64>(i0) * ns, ns, 0, 0.0f, by,
+        gemm_batched(dev_, 'N', 'N', rows, nc, ns, 1.0f, uu, rows, 0, yf + static_cast<i64>(i0) * ns, ns, 0, 0.0f, by,
                      rows, 0, 1);
       pt.mark("bx");
       gemm_batched(dev_, 'N', 'T', ns, ns, pb * nc, 1.0f, bx, ns, 0, by, ns, 0, 0.0f, kf, ns, 0, 1);
@@ -368,6 +399,7 @@ std::vector<double> GtoDf::metric() {
 }
 
 GtoDf::~GtoDf() {
+  if (b32_) (void)gpuFree(b32_);
   if (copy_stream_) {
     gpuStreamSynchronize(static_cast<gpuStream_t>(copy_stream_));
     gpuStreamDestroy(static_cast<gpuStream_t>(copy_stream_));
@@ -620,7 +652,7 @@ void GtoDf::exchange_right_single(const double* x, int nset, double* k) {
   dev_.zero(k, nset * nn * sizeof(double));
   for (int p0 = 0; p0 < nau; p0 += pblk_) {
     const int pb = std::min(pblk_, nau - p0), rows = ns * pb;
-    unpack(p0, pb, u);
+    const float* uu = ublock32(p0, pb, u);
     {
       const double* src = by_ + static_cast<i64>(p0) * ns * nc;
       float* dst = byb;
@@ -628,7 +660,7 @@ void GtoDf::exchange_right_single(const double* x, int nset, double* k) {
     }
     for (int s0 = 0; s0 < nset; s0 += sb) {
       const int m = std::min(sb, nset - s0);
-      gemm_batched(dev_, 'N', 'N', rows, nc * m, ns, 1.0f, u, rows, 0, xf + static_cast<i64>(s0) * nc * ns, ns, 0,
+      gemm_batched(dev_, 'N', 'N', rows, nc * m, ns, 1.0f, uu, rows, 0, xf + static_cast<i64>(s0) * nc * ns, ns, 0,
                    0.0f, bx, rows, 0, 1);
       for (int s = 0; s < m; ++s) {
         gemm_batched(dev_, 'N', 'T', ns, ns, pb * nc, 1.0f, bx + s * static_cast<i64>(rows) * nc, ns, 0, byb, ns, 0,
