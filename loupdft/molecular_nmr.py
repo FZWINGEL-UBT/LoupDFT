@@ -367,6 +367,26 @@ def _cphf_refined(apply_a, rhs, de, tol, max_cycle, fit, verbose=False, all_sing
     return u, its
 
 
+def _atom_terms(mol, dmh, keep_h01=True):
+    """Diamagnetic shielding (natm, 3, 3) of the density dmh and the paramagnetic operators <prinvxp> (natm, 3,
+    nao, nao) at each nucleus, or None without keep_h01 (mol is a private copy: with_rinv_origin changes its
+    environment)."""
+    natm, nao = mol.natm, mol.nao
+    dia = np.zeros((natm, 3, 3))
+    h01 = np.empty((natm, 3, nao, nao)) if keep_h01 else None
+    for a in range(natm):
+        with mol.with_rinv_origin(mol.atom_coord(a)):
+            if keep_h01:
+                h01[a] = mol.intor("int1e_prinvxp", 3)
+            h01g = mol.intor("int1e_a01gp", 9).reshape(3, 3, nao, nao)
+            h11 = mol.intor("int1e_giao_a11part", 9).reshape(3, 3, nao, nao)
+        tr = h11[0, 0] + h11[1, 1] + h11[2, 2]
+        for x in range(3):
+            h11[x, x] -= tr
+        dia[a] = np.einsum("xyuv,vu->xy", h11 + h01g, dmh)
+    return dia, h01
+
+
 def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False, giao_2e=None):
     """giao_2e: "exact" (libcint four-centre derivative integrals on the CPU) or "df" (density fitting with the
     mean field's auxiliary basis, on its device); default "df" for density-fitted mean fields.
@@ -401,6 +421,14 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
             raise NotImplementedError("range-separated hybrids")
         xctype = ni._xc_type(mf.xc)
         hf_like = ni.libxc.is_hybrid_xc(mf.xc) if hasattr(ni, "libxc") else hyb != 0
+
+    # per-atom integrals of the assembly (libcint on the CPU; ctypes drops the GIL) while the GPU works: the
+    # diamagnetic term needs only dm, the paramagnetic one keeps <prinvxp> for the first-order density
+    from concurrent.futures import ThreadPoolExecutor
+    pool = ThreadPoolExecutor(1)
+    keep_h01 = mol.natm * 3 * mol.nao ** 2 * 8 <= 2 ** 31  # else <prinvxp> again after the CPHF
+    atom_terms = pool.submit(_atom_terms, mol.copy(), _host(dm), keep_h01)
+    pool.shutdown(wait=False)
 
     t0 = time.perf_counter()
     h1 = xp.asarray(-0.5 * mol.intor("int1e_giao_irjxp", 3) - mol.intor("int1e_igkin", 3)
@@ -516,21 +544,15 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     d1 = d1_of(u) + d1oo
 
     t0 = time.perf_counter()
-    natm = mol.natm
-    dia = np.zeros((natm, 3, 3))
-    para = np.zeros((natm, 3, 3))
-    dmh = _host(dm)
     d1h = _host(d1)
-    for a in range(natm):
-        with mol.with_rinv_origin(mol.atom_coord(a)):  # (the caller's mol keeps its origin)
-            h01 = mol.intor("int1e_prinvxp", 3)
-            h01g = mol.intor("int1e_a01gp", 9).reshape(3, 3, mol.nao, mol.nao)
-            h11 = mol.intor("int1e_giao_a11part", 9).reshape(3, 3, mol.nao, mol.nao)
-        tr = h11[0, 0] + h11[1, 1] + h11[2, 2]
-        for x in range(3):
-            h11[x, x] -= tr
-        dia[a] = np.einsum("xyuv,vu->xy", h11 + h01g, dmh)
-        para[a] = np.einsum("yuv,xvu->xy", h01, d1h)
+    dia, h01 = atom_terms.result()
+    if h01 is not None:
+        para = np.einsum("ayuv,xvu->axy", h01, d1h, optimize=True)
+    else:
+        para = np.zeros((mol.natm, 3, 3))
+        for a in range(mol.natm):
+            with mol.with_rinv_origin(mol.atom_coord(a)):  # (the caller's mol keeps its origin)
+                para[a] = np.einsum("yuv,xvu->xy", mol.intor("int1e_prinvxp", 3), d1h)
     timings["assemble"] = time.perf_counter() - t0
     timings["total"] = time.perf_counter() - t_all
     ppm = ALPHA ** 2 * 1e6
