@@ -305,6 +305,12 @@ int ldft_gto_set_xc_mode(ldft_gto* g, int mode) {
   return guarded([&] { g->xc_mode = mode; });
 }
 
+int ldft_gto_set_j_mode(ldft_gto* g, int mode) {
+  return guarded([&] {
+    if (g->ldf) g->ldf->set_j_mode(mode);
+  });
+}
+
 int ldft_gto_set_exchange_right(ldft_gto* g, const double* y, int ncol) {
   return guarded([&] {
     const int n = g->orb.nsph;

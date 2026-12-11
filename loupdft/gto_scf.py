@@ -62,10 +62,10 @@ class NativeRKS:
         if cosx_grid_level is not None:
             self.cosx_grid_level = cosx_grid_level
         elif env_cg:
-            self.cosx_grid_level = int(env_cg)
+            cg = env_cg.strip().lower()
+            self.cosx_grid_level = "tuned" if cg == "tuned" else int(cg)
         else:
-            self.cosx_grid_level = 1
-        # opt-in: local density fitting (sparse 3c tensor, O(N^2) memory; env LOUPDFT_GTO_FIT=local)
+            self.cosx_grid_level = "tuned"
         self.fit_method = fit_method if fit_method is not None else os.environ.get("LOUPDFT_GTO_FIT", "dense")
         self.ldf_rdom, self.ldf_pcut = ldf_rdom, ldf_pcut
         # after the single phase: K = K(C_r) (double, once) + single-precision K of the change (see _k_of)
@@ -73,6 +73,7 @@ class NativeRKS:
         self._kref_pending = False
         self._vref = None  # likewise V_xc: (V_ref, X_ref); the grid keeps the reference potential and density
         self._vref_pending = False
+        self._j_mode = 0
         self.converged = False
         self.timings = {}
 
@@ -110,13 +111,18 @@ class NativeRKS:
         self.coarse_cosx_grids = None
         if self.k_method == "cosx" and self.hyb != 0:
             self.cosx_grids = dft.gen_grid.Grids(mol)
-            if isinstance(self.cosx_grid_level, tuple):
+            if self.cosx_grid_level == "tuned":
+                # Pruned intermediate per-element COSX grid (H/He (20,50), heavy (25,194), nwchem_prune):
+                # ~1.7x fewer points than PySCF level=1, <= 0.016 ppm max NMR error and < 1e-5 Eh/atom.
+                els = sorted(set(mol.atom_symbol(i) for i in range(mol.natm)))
+                self.cosx_grids.atom_grid = {el: ((20, 50) if el in ("H", "He") else (25, 194)) for el in els}
+            elif isinstance(self.cosx_grid_level, (tuple, dict)):
                 self.cosx_grids.atom_grid = self.cosx_grid_level
             else:
                 self.cosx_grids.level = int(self.cosx_grid_level)
             self.cosx_grids.build()
             if (self.kind is not None and self.coarse_grids is not None
-                    and isinstance(self.cosx_grid_level, int) and self.cosx_grid_level > 0):
+                    and self.cosx_grid_level != 0):
                 if self.coarse_grid_level == 0:
                     self.coarse_cosx_grids = self.coarse_grids
                 else:
@@ -153,7 +159,13 @@ class NativeRKS:
         dm = co @ co.T
         if self.hyb != 0:
             if self.k_method == "cosx":
-                j = self.fit.get_j(dm)
+                if self._j_mode:
+                    self.fit.set_j_mode(self._j_mode)
+                try:
+                    j = self.fit.get_j(dm)
+                finally:
+                    if self._j_mode:
+                        self.fit.set_j_mode(0)
                 tk = time.perf_counter()
                 k = self._k_of(co)
                 self.timings["k_time"] = self.timings.get("k_time", 0.0) + (time.perf_counter() - tk)
@@ -163,9 +175,23 @@ class NativeRKS:
                 tk = time.perf_counter()
                 k = self._k_of(co)
                 self.timings["k_time"] = self.timings.get("k_time", 0.0) + (time.perf_counter() - tk)
-                j = self.fit.take_j()
+                if self._j_mode:
+                    self.fit.set_j_mode(self._j_mode)
+                try:
+                    j = self.fit.take_j()
+                finally:
+                    if self._j_mode:
+                        self.fit.set_j_mode(0)
         else:
-            j = self.fit.get_j(dm)
+            if self._j_mode:
+                self.fit.set_j_mode(self._j_mode)
+            try:
+                j = self.fit.get_j(dm)
+            finally:
+                if self._j_mode:
+                    self.fit.set_j_mode(0)
+        if self._j_mode == 1:
+            self._j_mode = 2
         veff = j.copy()
         e = 0.5 * np.einsum("ij,ji->", dm, j)
         if self.hyb != 0:
@@ -261,7 +287,7 @@ class NativeRKS:
         if dm0 is None:
             dm0 = scf.hf.init_guess_by_minao(mol)
         single = self.single_switch is not None
-        if self.k_method == "cosx" and single:
+        if (self.k_method == "cosx" or self.fit.fit_method == "local") and single:
             self.fit.set_k_single(True)
         # orbitals of the guess density's full Fock matrix
         e, c = self._diag(self.h + self.get_veff_dm(dm0)[0])
@@ -274,6 +300,8 @@ class NativeRKS:
         self.fit.set_k_single(single)
         self._kref, self._kref_pending = None, False
         self._vref, self._vref_pending = None, False
+        self._j_mode = 0
+        self.fit.set_j_mode(0)
         f_old = None
         for it in range(1, self.max_cycle + 1):
             veff, e2 = self.get_veff(c, occ)
@@ -301,6 +329,7 @@ class NativeRKS:
                     self.single_cycles = it
                     self._kref_pending = self.hyb != 0
                     self._vref_pending = self.kind is not None
+                    self._j_mode = 1
                 diis_f, diis_e = [], []
                 veff, e2 = self.get_veff(c, occ)
                 f = self.h + veff
@@ -341,6 +370,8 @@ class NativeRKS:
         self.fit.set_k_single(False)
         self._kref, self._kref_pending = None, False
         self._vref, self._vref_pending = None, False
+        self._j_mode = 0
+        self.fit.set_j_mode(0)
         # the energy of the last density; orbitals: eigenvectors of its (unextrapolated) Fock matrix
         e, c = self._diag(self.h + veff)
         self.e_tot = e_tot

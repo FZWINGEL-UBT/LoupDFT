@@ -89,6 +89,7 @@ class GtoSnK {
   // Public for device lambdas (nvcc forbids extended __device__ lambdas in private methods).
   void eval_ao(int c, double* phi);
   const double* ao(int c, double* scratch);
+  const float* ao_f32(int c, double* phi_scr_d, float* scratch_f);
   void gather_rows(int c, const double* x, int ncol, double* xsub);
   void scatter_add_half(int c, const double* sub, int nset, double* khalf);
   void scatter_add_half_f32(int c, const float* sub, int nset, double* khalf);
@@ -102,7 +103,8 @@ class GtoSnK {
   Device& dev_;
   int nshell_ = 0, ncart_ = 0, nao_ = 0, npoints_ = 0, block_ = 0;
   bool cartesian_ = false, single_ = false, has_q_ = false;
-  double thr_ = 1e-11;  // chunk/pair screening threshold (LOUPDFT_COSX_THR)
+  double thr_ = 1e-11;         // chunk/pair screening threshold (LOUPDFT_COSX_THR)
+  double hybrid_thr_ = 1e-4;   // FP64 vs FP32 pair-bound split in FP64 mode (LOUPDFT_COSX_HYBRID_THR, 0 disables)
 
   Shell* shells_ = nullptr;
   int* sph_ = nullptr;
@@ -133,9 +135,12 @@ class GtoSnK {
 
   // Value-only AO cache (n x na per chunk; own gpuMalloc outside arena)
   double* phi_cache_ = nullptr;
+  float* phi_cache_f32_ = nullptr;
   std::vector<i64> phi_off_;
   std::vector<char> phi_ok_;
+  std::vector<char> phi_f32_ok_;
   bool phi_tried_ = false;
+  bool phi_f32_tried_ = false;
 
   // Screened primitive & shell pairs, grouped by (la, lb) class
   SnkPrimPairT<double>* prims64_ = nullptr;

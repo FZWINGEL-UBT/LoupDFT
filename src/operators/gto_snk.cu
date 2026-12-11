@@ -339,23 +339,34 @@ __device__ __forceinline__ Real box_sphere_dist(const Real c[3], Real rad, const
   return dist > rad ? (dist - rad) : Real(0);
 }
 
-struct ChunkBoxD {
-  double lo[3], hi[3];
-};
-struct ChunkBoxF {
+struct SnkBoxF {
   float lo[3], hi[3];
 };
+
+__device__ __forceinline__ float box_sphere_dist_f(const float c[3], float rad, SnkBoxF b) {
+  float d2 = 0.0f;
+#pragma unroll
+  for (int x = 0; x < 3; ++x) {
+    const float d = c[x] < b.lo[x] ? (b.lo[x] - c[x]) : (c[x] > b.hi[x] ? (c[x] - b.hi[x]) : 0.0f);
+    d2 += d * d;
+  }
+  if (d2 <= rad * rad) return 0.0f;
+  const float dist = d2 * rsqrtf(d2);
+  return dist > rad ? (dist - rad) : 0.0f;
+}
 
 // Specialised GPU sn-K nuclear-attraction + contraction kernel for (LA, LB) with 3 >= LA >= LB >= 0 and NSET sets.
 // One thread per grid point g (100% coalesced reads/writes on pts, F, G); one block per (SnkPairGroup, g-tile).
 // F_A and G_A stay in registers across all partner shells B in the group.
+// Split mode (hyb_thr_f > 0): Real=double evaluates strong pairs (b_f >= hyb_thr_f); Real=float evaluates weak
+// pairs (lo_thr_f <= b_f < hyb_thr_f), using identical float screening math so strong/weak never overlap or gap.
 template <class Real, int LA, int LB, int NSET>
 __global__ __launch_bounds__(128) void snk_pair_kernel(
     const SnkPairGroup* __restrict__ groups, const SnkShellPairT<Real>* __restrict__ pairs,
     const SnkPrimPairT<Real>* __restrict__ prims, const Real* __restrict__ rys, const Real* __restrict__ px,
     const Real* __restrict__ py, const Real* __restrict__ pz, int ng, int ncart, const Real* __restrict__ f,
     Real* __restrict__ g_out, const Real* __restrict__ fmax, Real lo0, Real lo1, Real lo2, Real hi0, Real hi1,
-    Real hi2, Real chunk_thr) {
+    Real hi2, Real chunk_thr, const float* __restrict__ fmax_f, SnkBoxF box_f, float lo_thr_f, float hyb_thr_f) {
   constexpr int NA = (LA + 1) * (LA + 2) / 2;
   constexpr int NB = (LB + 1) * (LB + 2) / 2;
   constexpr int E = LA + LB;
@@ -393,9 +404,25 @@ __global__ __launch_bounds__(128) void snk_pair_kernel(
     const Real fb_max = fmax[pr.b];
     const Real fm = fa_max > fb_max ? fa_max : fb_max;
     if (fm <= Real(0)) continue;
-    const Real rmin = box_sphere_dist(pr.center, pr.radius, lo, hi);
-    const Real abound = pr.bound * rsqrt_t(Real(1) + Real(0.5) * pr.p_min * rmin * rmin);
-    if (abound * fm < chunk_thr) continue;
+    if (hyb_thr_f > 0.0f) {
+      const float c_f[3] = {static_cast<float>(pr.center[0]), static_cast<float>(pr.center[1]),
+                            static_cast<float>(pr.center[2])};
+      const float rmin_f = box_sphere_dist_f(c_f, static_cast<float>(pr.radius), box_f);
+      const float abound_f = static_cast<float>(pr.bound) *
+                             rsqrtf(1.0f + 0.5f * static_cast<float>(pr.p_min) * rmin_f * rmin_f);
+      const float fa_f = fmax_f[grp.a], fb_f = fmax_f[pr.b];
+      const float fm_f = fa_f > fb_f ? fa_f : fb_f;
+      const float prod_f = abound_f * fm_f;
+      if constexpr (sizeof(Real) == 8) {
+        if (prod_f < hyb_thr_f) continue;
+      } else {
+        if (prod_f < lo_thr_f || prod_f >= hyb_thr_f) continue;
+      }
+    } else {
+      const Real rmin = box_sphere_dist(pr.center, pr.radius, lo, hi);
+      const Real abound = pr.bound * rsqrt_t(Real(1) + Real(0.5) * pr.p_min * rmin * rmin);
+      if (abound * fm < chunk_thr) continue;
+    }
 
     any_a = true;
     Real fb[NSET][NB];
@@ -646,7 +673,8 @@ template <class Real, int NSET>
 void launch_fast_classes(const Device& dev, const SnkPairGroup* groups, const int* g0, const int* ng_cls,
                          const SnkShellPairT<Real>* pairs, const SnkPrimPairT<Real>* prims, const Real* rys,
                          const Real* px, const Real* py, const Real* pz, int ng, int ncart, const Real* f, Real* g_out,
-                         const Real* fmax, Real lo0, Real lo1, Real lo2, Real hi0, Real hi1, Real hi2, Real thr) {
+                         const Real* fmax, Real lo0, Real lo1, Real lo2, Real hi0, Real hi1, Real hi2, Real thr,
+                         const float* fmax_f, SnkBoxF box_f, float lo_thr_f, float hyb_thr_f) {
   const int gy = (ng + 127) / 128;
   auto go = [&](auto la_c, auto lb_c, int cid) {
     constexpr int LA = decltype(la_c)::value;
@@ -662,12 +690,12 @@ void launch_fast_classes(const Device& dev, const SnkPairGroup* groups, const in
         for (int s = 0; s < NSET; ++s) {
           snk_pair_kernel<Real, LA, LB, 1><<<dim3(gy, cnt), 128, 0, dev.stream()>>>(
               groups + g0[cid] + off, pairs, prims, rys, px, py, pz, ng, ncart, f + s * ss, g_out + s * ss, fmax, lo0,
-              lo1, lo2, hi0, hi1, hi2, thr);
+              lo1, lo2, hi0, hi1, hi2, thr, fmax_f, box_f, lo_thr_f, hyb_thr_f);
         }
       } else {
         snk_pair_kernel<Real, LA, LB, NSET><<<dim3(gy, cnt), 128, 0, dev.stream()>>>(
             groups + g0[cid] + off, pairs, prims, rys, px, py, pz, ng, ncart, f, g_out, fmax, lo0, lo1, lo2, hi0, hi1,
-            hi2, thr);
+            hi2, thr, fmax_f, box_f, lo_thr_f, hyb_thr_f);
       }
     }
     LDFT_CUDA(gpuGetLastError());
@@ -694,6 +722,10 @@ void scale_by_weight_f(Device& dev, int n, int cols, const float* w, float* g) {
 
 void cast_d2f(Device& dev, i64 n, const double* in, float* out) {
   parallel_for(dev, n, [=] __device__(i64 i) { out[i] = static_cast<float>(in[i]); });
+}
+
+void add_f32_to_f64(Device& dev, i64 n, const float* in, double* out) {
+  parallel_for(dev, n, [=] __device__(i64 i) { out[i] += static_cast<double>(in[i]); });
 }
 
 void sym_finish(Device& dev, int n, const double* m, double* out, bool sym, bool anti) {
@@ -729,6 +761,7 @@ GtoSnK::GtoSnK(Device& dev, const std::vector<Shell>& shells, const std::vector<
                const std::vector<double>& points, int block)
     : dev_(dev), nshell_(static_cast<int>(shells.size())), nao_(nao), npoints_(static_cast<int>(points.size() / 4)) {
   if (const char* env_thr = std::getenv("LOUPDFT_COSX_THR")) thr_ = std::atof(env_thr);
+  if (const char* env_hyb = std::getenv("LOUPDFT_COSX_HYBRID_THR")) hybrid_thr_ = std::atof(env_hyb);
   if (block <= 0) {
     if (const char* env_blk = std::getenv("LOUPDFT_COSX_BLOCK")) block = std::atoi(env_blk);
   }
@@ -1033,6 +1066,7 @@ GtoSnK::GtoSnK(Device& dev, const std::vector<Shell>& shells, const std::vector<
 }
 
 GtoSnK::~GtoSnK() {
+  if (phi_cache_f32_) (void)gpuFree(phi_cache_f32_);
   if (phi_cache_) (void)gpuFree(phi_cache_);
   if (ycart_cache_) (void)gpuFree(ycart_cache_);
 }
@@ -1114,6 +1148,47 @@ const double* GtoSnK::ao(int c, double* scratch) {
   if (!phi_ok_[c]) {
     eval_ao(c, p);
     phi_ok_[c] = 1;
+  }
+  return p;
+}
+
+const float* GtoSnK::ao_f32(int c, double* phi_scr_d, float* scratch_f) {
+  if (!phi_f32_tried_) {
+    phi_f32_tried_ = true;
+    const char* off = std::getenv("LOUPDFT_COSX_AOCACHE");
+    if (!(off && std::string(off) == "0")) {
+      i64 total = 0;
+      if (phi_off_.empty()) {
+        phi_off_.resize(chunks_.size());
+        for (std::size_t k = 0; k < chunks_.size(); ++k) {
+          phi_off_[k] = total;
+          total += static_cast<i64>(chunks_[k].n) * chunks_[k].na;
+        }
+      } else if (!chunks_.empty()) {
+        total = phi_off_.back() + static_cast<i64>(chunks_.back().n) * chunks_.back().na;
+      }
+      std::size_t free_b = 0, total_b = 0;
+      if (total > 0 && gpuMemGetInfo(&free_b, &total_b) == gpuSuccess) {
+        const double room = static_cast<double>(free_b) - std::max(static_cast<double>(1ULL << 30), 0.1 * total_b);
+        if (4.0 * total <= room &&
+            gpuMalloc(reinterpret_cast<void**>(&phi_cache_f32_), static_cast<std::size_t>(4 * total)) == gpuSuccess) {
+          phi_f32_ok_.assign(chunks_.size(), 0);
+        } else {
+          phi_cache_f32_ = nullptr;
+          (void)gpuGetLastError();
+        }
+      }
+    }
+  }
+  const i64 cnt = static_cast<i64>(chunks_[c].n) * chunks_[c].na;
+  if (!phi_cache_f32_) {
+    cast_d2f(dev_, cnt, ao(c, phi_scr_d), scratch_f);
+    return scratch_f;
+  }
+  float* p = phi_cache_f32_ + phi_off_[c];
+  if (!phi_f32_ok_[c]) {
+    cast_d2f(dev_, cnt, ao(c, phi_scr_d), p);
+    phi_f32_ok_[c] = 1;
   }
   return p;
 }
@@ -1224,23 +1299,34 @@ void GtoSnK::run_chunks(const double* x, int nset, const double* ycart, int ncol
   const i64 n_fg_max = std::max<i64>(1, static_cast<i64>(block_) * ncart_ * nset);
   const i64 n_ksub_max = std::max<i64>(1, static_cast<i64>(nact_max_) * ncart_ * nset);
 
+  // Base FP32 screening threshold can be slightly looser (1e-9 vs 1e-11) unless overridden
+  const double base_thr = (sizeof(Real) == 4 && thr_ < 1e-9) ? 1e-9 : thr_;
+  const bool hyb_on = (sizeof(Real) == 8) && (hybrid_thr_ > base_thr);
+
   double* phi_scr = phi_cache_ ? nullptr : ar.alloc<double>(n_phi_max);
   double* xsub_d = ar.alloc<double>(n_xsub_max);
   Real* f_buf = ar.alloc<Real>(n_fg_max);
   Real* g_buf = ar.alloc<Real>(n_fg_max);
   Real* fmax_buf = ar.alloc<Real>(std::max(1, nshell_));
 
-  // Precision-specific scratch
+  // Precision-specific / hybrid scratch
   Real* ycart_r = nullptr;
   Real* phi_r = nullptr;
   Real* xsub_r = nullptr;
   Real* psi_r = ar.alloc<Real>(n_psi_max);
   Real* ksub_r = ar.alloc<Real>(n_ksub_max);
+  float* f_f32 = nullptr;
+  float* g_f32 = nullptr;
+  float* fmax_f32 = nullptr;
   if constexpr (sizeof(Real) == 4) {
     ycart_r = ar.alloc<Real>(std::max<i64>(1, static_cast<i64>(ncart_) * ncol));
     cast_d2f(dev_, static_cast<i64>(ncart_) * ncol, ycart, ycart_r);
-    phi_r = ar.alloc<Real>(n_phi_max);
+    phi_r = phi_cache_f32_ ? nullptr : ar.alloc<Real>(n_phi_max);
     xsub_r = ar.alloc<Real>(n_xsub_max);
+  } else if (hyb_on) {
+    f_f32 = ar.alloc<float>(n_fg_max);
+    g_f32 = ar.alloc<float>(n_fg_max);
+    fmax_f32 = ar.alloc<float>(std::max(1, nshell_));
   }
 
   const SnkShellPairT<Real>* d_pairs = nullptr;
@@ -1265,28 +1351,27 @@ void GtoSnK::run_chunks(const double* x, int nset, const double* ycart, int ncol
     d_pw = pwf_;
   }
 
-  // FP32 screening threshold can be slightly looser (1e-9 vs 1e-11) unless overridden
-  const double base_thr = (sizeof(Real) == 4 && thr_ < 1e-9) ? 1e-9 : thr_;
-
   for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
     const Chunk& ch = chunks_[c];
     const int n = ch.n, na = ch.na;
     if (na == 0 || ch.sum_wphi_max <= 0.0) continue;
 
-    const double* phi_d = ao(c, phi_scr);
+    const double* phi_d = nullptr;
+    const float* phi_f = nullptr;
     gather_rows(c, x, ncol * nset, xsub_d);
 
     // 1. Psi = Phi_c * X_sub (n x (ncol * nset)), then F_cart[s] = Psi[s] * Y_cart^T (n x ncart)
     if constexpr (sizeof(Real) == 8) {
+      phi_d = ao(c, phi_scr);
       gemm_f64(dev_, 'N', 'N', n, ncol * nset, na, 1.0, phi_d, n, xsub_d, na, 0.0, psi_r, n);
       for (int s = 0; s < nset; ++s) {
         gemm_f64(dev_, 'N', 'T', n, ncart_, ncol, 1.0, psi_r + static_cast<i64>(s) * n * ncol, n, ycart, ncart_, 0.0,
                  f_buf + static_cast<i64>(s) * n * ncart_, n);
       }
     } else {
-      cast_d2f(dev_, static_cast<i64>(n) * na, phi_d, phi_r);
+      phi_f = ao_f32(c, phi_scr, phi_r);
       cast_d2f(dev_, static_cast<i64>(na) * ncol * nset, xsub_d, xsub_r);
-      gemm_batched(dev_, 'N', 'N', n, ncol * nset, na, 1.0f, phi_r, n, 0, xsub_r, na, 0, 0.0f, psi_r, n, 0, 1);
+      gemm_batched(dev_, 'N', 'N', n, ncol * nset, na, 1.0f, phi_f, n, 0, xsub_r, na, 0, 0.0f, psi_r, n, 0, 1);
       gemm_batched(dev_, 'N', 'T', n, ncart_, ncol, 1.0f, psi_r, n, static_cast<i64>(n) * ncol, ycart_r, ncart_, 0,
                    0.0f, f_buf, n, static_cast<i64>(n) * ncart_, nset);
     }
@@ -1295,26 +1380,58 @@ void GtoSnK::run_chunks(const double* x, int nset, const double* ycart, int ncol
     f_shell_max_kernel<Real><<<nshell_, 128, 0, dev_.stream()>>>(shell_cart_, shell_ncart_, n, ncart_, nset, f_buf,
                                                                  fmax_buf);
     LDFT_CUDA(gpuGetLastError());
+    if constexpr (sizeof(Real) == 8) {
+      if (hyb_on) {
+        cast_d2f(dev_, static_cast<i64>(n) * ncart_ * nset, f_buf, f_f32);
+        cast_d2f(dev_, nshell_, fmax_buf, fmax_f32);
+      }
+    }
 
     // 3. Nuclear-attraction integrals + on-the-fly contraction: G_cart = A_cart F_cart
     dev_.zero(g_buf, static_cast<i64>(n) * ncart_ * nset * sizeof(Real));
-    const Real chunk_thr = static_cast<Real>(base_thr / std::max(ch.sum_wphi_max, 1e-30));
+    const double inv_swp = 1.0 / std::max(ch.sum_wphi_max, 1e-30);
+    const Real chunk_thr = static_cast<Real>(base_thr * inv_swp);
     const Real lo0 = static_cast<Real>(ch.lo[0]), lo1 = static_cast<Real>(ch.lo[1]), lo2 = static_cast<Real>(ch.lo[2]);
     const Real hi0 = static_cast<Real>(ch.hi[0]), hi1 = static_cast<Real>(ch.hi[1]), hi2 = static_cast<Real>(ch.hi[2]);
     const Real *cpx = d_px + ch.p0, *cpy = d_py + ch.p0, *cpz = d_pz + ch.p0;
+    const SnkBoxF box_f{{static_cast<float>(ch.lo[0]), static_cast<float>(ch.lo[1]), static_cast<float>(ch.lo[2])},
+                        {static_cast<float>(ch.hi[0]), static_cast<float>(ch.hi[1]), static_cast<float>(ch.hi[2])}};
+    const float lo_thr_f = static_cast<float>(base_thr * inv_swp);
+    const float hyb_thr_f = hyb_on ? static_cast<float>(hybrid_thr_ * inv_swp) : 0.0f;
 
-    if (nset == 1) {
-      launch_fast_classes<Real, 1>(dev_, groups_, class_g0_, class_ng_, d_pairs, d_prims, d_rys, cpx, cpy, cpz, n,
-                                   ncart_, f_buf, g_buf, fmax_buf, lo0, lo1, lo2, hi0, hi1, hi2, chunk_thr);
-    } else if (nset == 3) {
-      launch_fast_classes<Real, 3>(dev_, groups_, class_g0_, class_ng_, d_pairs, d_prims, d_rys, cpx, cpy, cpz, n,
-                                   ncart_, f_buf, g_buf, fmax_buf, lo0, lo1, lo2, hi0, hi1, hi2, chunk_thr);
-    } else {
-      const i64 ss = static_cast<i64>(n) * ncart_;
-      for (int s = 0; s < nset; ++s) {
-        launch_fast_classes<Real, 1>(dev_, groups_, class_g0_, class_ng_, d_pairs, d_prims, d_rys, cpx, cpy, cpz, n,
-                                     ncart_, f_buf + s * ss, g_buf + s * ss, fmax_buf, lo0, lo1, lo2, hi0, hi1, hi2,
-                                     chunk_thr);
+    auto dispatch = [&](auto* ptr_marker, const auto* p_pairs, const auto* p_prims, const auto* p_rys,
+                        const auto* gx, const auto* gy, const auto* gz, const auto* p_f, auto* p_g,
+                        const auto* p_fmax, auto xlo0, auto xlo1, auto xlo2, auto xhi0, auto xhi1, auto xhi2,
+                        auto xthr) {
+      using T = std::remove_pointer_t<decltype(ptr_marker)>;
+      if (nset == 1) {
+        launch_fast_classes<T, 1>(dev_, groups_, class_g0_, class_ng_, p_pairs, p_prims, p_rys, gx, gy, gz, n, ncart_,
+                                  p_f, p_g, p_fmax, xlo0, xlo1, xlo2, xhi0, xhi1, xhi2, xthr, fmax_f32, box_f,
+                                  lo_thr_f, hyb_thr_f);
+      } else if (nset == 3) {
+        launch_fast_classes<T, 3>(dev_, groups_, class_g0_, class_ng_, p_pairs, p_prims, p_rys, gx, gy, gz, n, ncart_,
+                                  p_f, p_g, p_fmax, xlo0, xlo1, xlo2, xhi0, xhi1, xhi2, xthr, fmax_f32, box_f,
+                                  lo_thr_f, hyb_thr_f);
+      } else {
+        const i64 ss = static_cast<i64>(n) * ncart_;
+        for (int s = 0; s < nset; ++s) {
+          launch_fast_classes<T, 1>(dev_, groups_, class_g0_, class_ng_, p_pairs, p_prims, p_rys, gx, gy, gz, n,
+                                    ncart_, p_f + s * ss, p_g + s * ss, p_fmax, xlo0, xlo1, xlo2, xhi0, xhi1, xhi2,
+                                    xthr, fmax_f32, box_f, lo_thr_f, hyb_thr_f);
+        }
+      }
+    };
+
+    dispatch(static_cast<Real*>(nullptr), d_pairs, d_prims, d_rys, cpx, cpy, cpz, f_buf, g_buf, fmax_buf, lo0, lo1,
+             lo2, hi0, hi1, hi2, chunk_thr);
+
+    if constexpr (sizeof(Real) == 8) {
+      if (hyb_on) {
+        dev_.zero(g_f32, static_cast<i64>(n) * ncart_ * nset * sizeof(float));
+        dispatch(static_cast<float*>(nullptr), pairs32_, prims32_, rys32_, pxf_ + ch.p0, pyf_ + ch.p0, pzf_ + ch.p0,
+                 f_f32, g_f32, fmax_f32, box_f.lo[0], box_f.lo[1], box_f.lo[2], box_f.hi[0], box_f.hi[1], box_f.hi[2],
+                 lo_thr_f);
+        add_f32_to_f64(dev_, static_cast<i64>(n) * ncart_ * nset, g_f32, g_buf);
       }
     }
 
@@ -1338,7 +1455,7 @@ void GtoSnK::run_chunks(const double* x, int nset, const double* ycart, int ncol
       scatter_add_half(c, ksub_r, nset, khalf);
     } else {
       scale_by_weight_f(dev_, n, ncart_ * nset, d_pw + ch.p0, g_buf);
-      gemm_batched(dev_, 'T', 'N', na, ncart_ * nset, n, 1.0f, phi_r, n, 0, g_buf, n, 0, 0.0f, ksub_r, na, 0, 1);
+      gemm_batched(dev_, 'T', 'N', na, ncart_ * nset, n, 1.0f, phi_f, n, 0, g_buf, n, 0, 0.0f, ksub_r, na, 0, 1);
       scatter_add_half_f32(c, ksub_r, nset, khalf);
     }
   }

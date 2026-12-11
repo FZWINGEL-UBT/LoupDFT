@@ -286,6 +286,11 @@ class DensityFit:
         from ._lib import check, lib
         check(lib().ldft_gto_set_xc_mode(self._h, int(mode)))
 
+    def set_j_mode(self, mode):
+        """LDF direct J: 0 FP64, 1 store FP64 J_ref, 2 FP32 incremental over J_ref."""
+        from ._lib import check, lib
+        check(lib().ldft_gto_set_j_mode(self._h, int(mode)))
+
     def set_k_right(self, y):
         """Caches B_P Y on the device for get_k_right (the first call fixes the column capacity)."""
         from ._lib import check, lib

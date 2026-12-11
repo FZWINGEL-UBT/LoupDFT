@@ -973,7 +973,7 @@ const float* GtoLdf::ensure_c_f32() const {
 
 // ---- Exact global DF-J via fused screened 3c kernels (zero 3c storage) ----
 
-void GtoLdf::coulomb_fit_vec(const double* d, double* c_fit, bool force_f64) {
+void GtoLdf::coulomb_fit_vec(const double* d, double* c_fit, bool force_f64, double skip_cut) {
   ArenaScope sc(dev_.arena());
   auto& ar = dev_.arena();
   const int ns = orb_.nsph, nco = orb_.ncart, nau = aux_.nsph, nca = aux_.ncart;
@@ -993,17 +993,30 @@ void GtoLdf::coulomb_fit_vec(const double* d, double* c_fit, bool force_f64) {
                                                             d_dmax);
     LDFT_CUDA(gpuGetLastError());
   }
-  (void)force_f64;
-  constexpr double kSkipCut = 1e-13;
   constexpr double kF32Cut = 1e-4;
   constexpr double kInf = 1e300;
+  double qp_max = 0.0;
+  for (double qv : q_pair_) qp_max = std::max(qp_max, qv);
+  const double dmax_max = njp > 0 ? max_abs_dev(dev_, d_dmax, njp) : 0.0;
+  const double u_max = 2.0 * qp_max * dmax_max * q_aux_max_;
   double* v_cart = ar.alloc<double>(nca);
   dev_.zero(v_cart, static_cast<std::size_t>(nca) * sizeof(double));
-  coulomb_3c_j_fit_pairs(dev_, orb_.shells, orb_.nshell, aux_.nshell, orb_.exps, orb_.coefs, rys_, rys_f32_,
-                         d_jp_a_, d_jp_b_, d_q_pair_, d_dmax, njp, d_q_aux_, d_cart, nco, v_cart, kF32Cut, kInf,
-                         false);
-  coulomb_3c_j_fit_pairs(dev_, orb_.shells, orb_.nshell, aux_.nshell, orb_.exps, orb_.coefs, rys_, rys_f32_, d_jp_a_,
-                         d_jp_b_, d_q_pair_, d_dmax, njp, d_q_aux_, d_cart, nco, v_cart, kSkipCut, kF32Cut, true);
+  if (force_f64) {
+    if (u_max >= kF32Cut) {
+      coulomb_3c_j_fit_pairs(dev_, orb_.shells, orb_.nshell, aux_.nshell, orb_.exps, orb_.coefs, rys_, rys_f32_,
+                             d_jp_a_, d_jp_b_, d_q_pair_, d_dmax, njp, d_q_aux_, d_cart, nco, v_cart, kF32Cut, kInf,
+                             false);
+    }
+    if (u_max >= skip_cut) {
+      coulomb_3c_j_fit_pairs(dev_, orb_.shells, orb_.nshell, aux_.nshell, orb_.exps, orb_.coefs, rys_, rys_f32_,
+                             d_jp_a_, d_jp_b_, d_q_pair_, d_dmax, njp, d_q_aux_, d_cart, nco, v_cart, skip_cut, kF32Cut,
+                             true);
+    }
+  } else if (u_max >= skip_cut) {
+    coulomb_3c_j_fit_pairs(dev_, orb_.shells, orb_.nshell, aux_.nshell, orb_.exps, orb_.coefs, rys_, rys_f32_,
+                           d_jp_a_, d_jp_b_, d_q_pair_, d_dmax, njp, d_q_aux_, d_cart, nco, v_cart, skip_cut, kInf,
+                           true);
+  }
   double* v_sph = ar.alloc<double>(nau);
   double* v1 = ar.alloc<double>(nau);
   gemm(dev_, 'T', 'N', nau, 1, nca, 1.0, aux_.c2s, nca, v_cart, nca, 0.0, v_sph, nau);
@@ -1012,7 +1025,7 @@ void GtoLdf::coulomb_fit_vec(const double* d, double* c_fit, bool force_f64) {
   gemm(dev_, 'N', 'N', nau, 1, nau, 1.0, w_dev_, nau, v1, nau, 0.0, c_fit, nau);
 }
 
-void GtoLdf::coulomb_build_vec(const double* c_fit, double* j, bool force_f64) {
+void GtoLdf::coulomb_build_vec(const double* c_fit, double* j, bool force_f64, double f32_cut, double skip_cut) {
   ArenaScope sc(dev_.arena());
   auto& ar = dev_.arena();
   const int ns = orb_.nsph, nco = orb_.ncart, nau = aux_.nsph, nca = aux_.ncart;
@@ -1031,19 +1044,30 @@ void GtoLdf::coulomb_build_vec(const double* c_fit, double* j, bool force_f64) {
     cmax_q = std::max(cmax_q, cmax[s]);
   }
 
-  (void)force_f64;
-  constexpr double kSkipCut = 1e-13;
-  constexpr double kF32Cut = 1e-4;
   constexpr double kInf = 1e300;
+  double qp_max = 0.0;
+  for (double qv : q_pair_) qp_max = std::max(qp_max, qv);
+  const double u_max = qp_max * cmax_q;
   double* d_cmax = ar.alloc<double>(std::max(1, aux_.nshell));
   if (aux_.nshell > 0) dev_.upload(d_cmax, cmax.data(), aux_.nshell * sizeof(double));
   double* j_cart = ar.alloc<double>(static_cast<i64>(nco) * nco);
   dev_.zero(j_cart, static_cast<std::size_t>(nco) * nco * sizeof(double));
-  coulomb_3c_j_build_pairs(dev_, orb_.shells, orb_.nshell, aux_.nshell, orb_.exps, orb_.coefs, rys_, rys_f32_,
-                           d_jp_a_, d_jp_b_, d_q_pair_, njp, d_cmax, cmax_q, c_cart, nco, j_cart, kF32Cut, kInf,
-                           false);
-  coulomb_3c_j_build_pairs(dev_, orb_.shells, orb_.nshell, aux_.nshell, orb_.exps, orb_.coefs, rys_, rys_f32_, d_jp_a_,
-                           d_jp_b_, d_q_pair_, njp, d_cmax, cmax_q, c_cart, nco, j_cart, kSkipCut, kF32Cut, true);
+  if (force_f64) {
+    if (u_max >= f32_cut) {
+      coulomb_3c_j_build_pairs(dev_, orb_.shells, orb_.nshell, aux_.nshell, orb_.exps, orb_.coefs, rys_, rys_f32_,
+                               d_jp_a_, d_jp_b_, d_q_pair_, njp, d_cmax, cmax_q, c_cart, nco, j_cart, f32_cut, kInf,
+                               false);
+    }
+    if (u_max >= skip_cut) {
+      coulomb_3c_j_build_pairs(dev_, orb_.shells, orb_.nshell, aux_.nshell, orb_.exps, orb_.coefs, rys_, rys_f32_,
+                               d_jp_a_, d_jp_b_, d_q_pair_, njp, d_cmax, cmax_q, c_cart, nco, j_cart, skip_cut, f32_cut,
+                               true);
+    }
+  } else if (u_max >= skip_cut) {
+    coulomb_3c_j_build_pairs(dev_, orb_.shells, orb_.nshell, aux_.nshell, orb_.exps, orb_.coefs, rys_, rys_f32_,
+                             d_jp_a_, d_jp_b_, d_q_pair_, njp, d_cmax, cmax_q, c_cart, nco, j_cart, skip_cut, kInf,
+                             true);
+  }
   symmetrize_lower_k<<<grid_for(static_cast<i64>(nco) * nco), 256, 0, dev_.stream()>>>(j_cart, nco);
   LDFT_CUDA(gpuGetLastError());
 
@@ -1052,30 +1076,75 @@ void GtoLdf::coulomb_build_vec(const double* c_fit, double* j, bool force_f64) {
   gemm(dev_, 'T', 'N', ns, ns, nco, 1.0, orb_.c2s, nco, tmp, nco, 0.0, j, ns);
 }
 
-void GtoLdf::coulomb_direct(const double* d, double* j, bool force_f64) {
+void GtoLdf::coulomb_direct(const double* d, double* j, bool force_f64, bool inc_f32) {
   ArenaScope sc(dev_.arena());
   double* c_fit = dev_.arena().alloc<double>(aux_.nsph);
-  coulomb_fit_vec(d, c_fit, force_f64);
-  coulomb_build_vec(c_fit, j, force_f64);
+  if (force_f64) {
+    coulomb_fit_vec(d, c_fit, true, 1e-13);
+    coulomb_build_vec(c_fit, j, true, 1e-4, 1e-13);
+  } else if (inc_f32) {
+    // Incremental J(D) = J_last + dJ(D - D_last): strong triples (>= 1e-4) stay FP64 to protect M^-1
+    // and guarantee < 1e-8 Eh parity, while weak triples of small dD run in FP32.
+    coulomb_fit_vec(d, c_fit, true, 1e-13);
+    coulomb_build_vec(c_fit, j, true, 1e-4, 1e-13);
+  } else {
+    // Early FP32 SCF: pure FP32 direct J with looser 1e-9 screening.
+    coulomb_fit_vec(d, c_fit, false, 1e-9);
+    coulomb_build_vec(c_fit, j, false, 1e-4, 1e-9);
+  }
 }
 
 void GtoLdf::coulomb(const double* d, double* j) {
-  PhaseTimer pt(dev_, "ldf_j");
+  PhaseTimer pt(dev_, k_single_ ? "ldf_j32" : "ldf_j");
   const i64 nn = static_cast<i64>(orb_.nsph) * orb_.nsph;
-  if (have_j_last_ && j_inc_count_ < 20) {
+  if (k_single_) {
+    if (have_j_last_ && j_inc_count_ < 20) {
+      ArenaScope sc(dev_.arena());
+      double* dd = dev_.arena().alloc<double>(nn);
+      diff_k<<<grid_for(nn), 256, 0, dev_.stream()>>>(d, d_last_, nn, dd);
+      LDFT_CUDA(gpuGetLastError());
+      const double max_dd = max_abs_dev(dev_, dd, nn);
+      const double max_d = max_abs_dev(dev_, d, nn);
+      if (max_dd == 0.0) {
+        dev_.copy(j, j_last_, nn * sizeof(double));
+        return;
+      }
+      if (max_dd < 0.25 * max_d) {
+        double* dj = dev_.arena().alloc<double>(nn);
+        coulomb_direct(dd, dj, false);
+        add_k<<<grid_for(nn), 256, 0, dev_.stream()>>>(j_last_, dj, nn, j);
+        LDFT_CUDA(gpuGetLastError());
+        dev_.copy(d_last_, d, nn * sizeof(double));
+        dev_.copy(j_last_, j, nn * sizeof(double));
+        j_last_f64_ = false;
+        ++j_inc_count_;
+        return;
+      }
+    }
+    coulomb_direct(d, j, false);
+    dev_.copy(d_last_, d, nn * sizeof(double));
+    dev_.copy(j_last_, j, nn * sizeof(double));
+    have_j_last_ = true;
+    j_last_f64_ = false;
+    j_inc_count_ = 0;
+    return;
+  }
+  const bool inc_f32 = (j_mode_ == 2);
+  const bool force_ref = (j_mode_ == 1) || !j_last_f64_;
+  if (!force_ref && have_j_last_ && j_inc_count_ < 20) {
     ArenaScope sc(dev_.arena());
     double* dd = dev_.arena().alloc<double>(nn);
     diff_k<<<grid_for(nn), 256, 0, dev_.stream()>>>(d, d_last_, nn, dd);
     LDFT_CUDA(gpuGetLastError());
     const double max_dd = max_abs_dev(dev_, dd, nn);
     const double max_d = max_abs_dev(dev_, d, nn);
+    if (max_dd == 0.0) {
+      dev_.copy(j, j_last_, nn * sizeof(double));
+      return;
+    }
     if (max_dd < 0.25 * max_d) {
-      if (max_dd == 0.0) {
-        dev_.copy(j, j_last_, nn * sizeof(double));
-        return;
-      }
       double* dj = dev_.arena().alloc<double>(nn);
-      coulomb_direct(dd, dj, true);
+      coulomb_direct(dd, dj, !inc_f32, inc_f32);
       add_k<<<grid_for(nn), 256, 0, dev_.stream()>>>(j_last_, dj, nn, j);
       LDFT_CUDA(gpuGetLastError());
       dev_.copy(d_last_, d, nn * sizeof(double));
