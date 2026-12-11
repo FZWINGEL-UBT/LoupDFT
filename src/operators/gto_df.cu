@@ -75,11 +75,11 @@ void unpack_launch(Device& dev, const double* b, i64 np, int ns, int pb, T* u) {
 }
 
 void GtoDf::unpack(int p0, int pb, double* u) const {
-  unpack_launch(dev_, b_ + static_cast<i64>(p0) * npair_, npair_, orb_.nsph, pb, u);
+  unpack_launch(dev_, bcol(p0), npair_, orb_.nsph, pb, u);  // blocks never straddle nd_ (a multiple of pblk_)
 }
 
 void GtoDf::unpack(int p0, int pb, float* u) const {
-  unpack_launch(dev_, b_ + static_cast<i64>(p0) * npair_, npair_, orb_.nsph, pb, u);
+  unpack_launch(dev_, bcol(p0), npair_, orb_.nsph, pb, u);
 }
 
 void GtoDf::exchange_single(const double* x, const double* y, int ncol, double* k) {
@@ -124,11 +124,14 @@ void GtoDf::exchange_single(const double* x, const double* y, int ncol, double* 
 
 void GtoDf::pack_block(const double* full, int p0, int pb) {
   const i64 ns = orb_.nsph, np = npair_, nn = ns * ns;
-  double* b = b_ + static_cast<i64>(p0) * np;
+  double* bd = b_;
+  double* bh = bh_;
+  const int nd = nd_;
   parallel_for(dev_, nn * pb, [=] __device__(i64 i) {
-    const i64 m = i % ns, n = (i / ns) % ns, p = i / nn;
+    const i64 m = i % ns, n = (i / ns) % ns, p = p0 + i / nn;
     if (m < n) return;
-    b[pair_index(m, n, ns) + p * np] = full[i];
+    double* col = p < nd ? bd + p * np : bh + (p - nd) * np;
+    col[pair_index(m, n, ns)] = full[i];
   });
 }
 
@@ -280,7 +283,7 @@ std::vector<double> GtoDf::metric() {
 }
 
 GtoDf::~GtoDf() {
-  if (host_b_ && b_) gpuFreeHost(b_);
+  if (bh_) gpuFreeHost(bh_);
 }
 
 void GtoDf::build(const std::vector<double>& w) {
@@ -294,15 +297,17 @@ void GtoDf::build(const std::vector<double>& w) {
   const double ubytes = ub_env ? std::atof(ub_env) * 1024 * 1024 : kUnpackBytes;
   pblk_ = static_cast<int>(std::max<double>(1.0, std::min<double>(nau, ubytes / (8.0 * nn))));
   const i64 np = npair_;
-  if (!b_) {
-    if (host_b_) {
+  if (!b_ && !bh_) {
+    // device columns: all, or the requested number rounded down to whole unpack blocks
+    nd_ = ndev_req_ < 0 || ndev_req_ >= nau ? nau : std::max(0, ndev_req_ / pblk_ * pblk_);
+    if (nd_ > 0) b_ = ar.alloc<double>(np * nd_);
+    if (nd_ < nau) {
       void* hp = nullptr;
-      if (gpuMallocHost(&hp, static_cast<std::size_t>(np) * nau * sizeof(double)) != gpuSuccess || !hp)
-        throw std::runtime_error("gto: cannot pin " + std::to_string(8.0 * np * nau / 1073741824.0) +
-                                 " GiB of host memory for B (host mode)");
-      b_ = static_cast<double*>(hp);
-    } else {
-      b_ = ar.alloc<double>(np * nau);
+      const std::size_t hb = static_cast<std::size_t>(np) * (nau - nd_) * sizeof(double);
+      if (gpuMallocHost(&hp, hb) != gpuSuccess || !hp)
+        throw std::runtime_error("gto: cannot pin " + std::to_string(hb / 1073741824.0) +
+                                 " GiB of host memory for B (split / host mode)");
+      bh_ = static_cast<double*>(hp);
     }
   }
   if (!w_) w_ = ar.alloc<double>(static_cast<i64>(nau) * nau);
@@ -358,13 +363,23 @@ void GtoDf::build(const std::vector<double>& w) {
   const i64 room2 = static_cast<i64>(ar.capacity() - ar.used()) / 8 - 1024;
   const i64 nr = std::min<i64>(np, std::max<i64>(1, room2 / (4 * static_cast<i64>(nau))));  // room for gemm_f64
   double* t = ar.alloc<double>(nr * nau);
+  const int nd = nd_;
   for (i64 r0 = 0; r0 < np; r0 += nr) {
     const i64 m = std::min(nr, np - r0);
-    gemm(dev_, 'N', 'N', static_cast<int>(m), nau, nau, 1.0, b_ + r0, static_cast<int>(np), w_, nau, 0.0, t,
-         static_cast<int>(m));
-    double* bb = b_ + r0;
+    // t = B[rows, :] W: the device columns with W's first nd rows, the host columns with the rest
+    if (nd > 0)
+      gemm(dev_, 'N', 'N', static_cast<int>(m), nau, nd, 1.0, b_ + r0, static_cast<int>(np), w_, nau, 0.0, t,
+           static_cast<int>(m));
+    if (nd < nau)
+      gemm(dev_, 'N', 'N', static_cast<int>(m), nau, nau - nd, 1.0, bh_ + r0, static_cast<int>(np), w_ + nd, nau,
+           nd > 0 ? 1.0 : 0.0, t, static_cast<int>(m));
+    double* bd = b_ ? b_ + r0 : nullptr;
+    double* bh = bh_ ? bh_ + r0 : nullptr;
     const double* tt = t;
-    parallel_for(dev_, m * nau, [=] __device__(i64 i) { bb[(i % m) + (i / m) * np] = tt[i]; });
+    parallel_for(dev_, m * nau, [=] __device__(i64 i) {
+      const i64 r = i % m, q = i / m;
+      (q < nd ? bd + q * np : bh + (q - nd) * np)[r] = tt[i];
+    });
   }
   pt.mark("fit_W");
 }
@@ -380,8 +395,12 @@ void GtoDf::fit_coeffs(const double* d, double* c) {
     if (m < n) return;
     dp[pair_index(m, n, ns)] = m == n ? d[i] : d[i] + d[n + m * ns];
   });
-  gemm(dev_, 'T', 'N', nau, 1, static_cast<int>(np), 1.0, b_, static_cast<int>(np), dp, static_cast<int>(np), 0.0, c,
-       nau);
+  if (nd_ > 0)
+    gemm(dev_, 'T', 'N', nd_, 1, static_cast<int>(np), 1.0, b_, static_cast<int>(np), dp, static_cast<int>(np), 0.0, c,
+         nd_);
+  if (nd_ < nau)
+    gemm(dev_, 'T', 'N', nau - nd_, 1, static_cast<int>(np), 1.0, bh_, static_cast<int>(np), dp, static_cast<int>(np),
+         0.0, c + nd_, nau - nd_);
 }
 
 void GtoDf::coulomb(const double* d, double* j) {
@@ -391,8 +410,12 @@ void GtoDf::coulomb(const double* d, double* j) {
   double* c = dev_.arena().alloc<double>(nau);
   double* jp = dev_.arena().alloc<double>(np);
   fit_coeffs(d, c);
-  gemm(dev_, 'N', 'N', static_cast<int>(np), 1, nau, 1.0, b_, static_cast<int>(np), c, nau, 0.0, jp,
-       static_cast<int>(np));
+  if (nd_ > 0)
+    gemm(dev_, 'N', 'N', static_cast<int>(np), 1, nd_, 1.0, b_, static_cast<int>(np), c, nd_, 0.0, jp,
+         static_cast<int>(np));
+  if (nd_ < nau)
+    gemm(dev_, 'N', 'N', static_cast<int>(np), 1, nau - nd_, 1.0, bh_, static_cast<int>(np), c + nd_, nau - nd_,
+         nd_ > 0 ? 1.0 : 0.0, jp, static_cast<int>(np));
   parallel_for(dev_, ns * ns, [=] __device__(i64 i) { j[i] = jp[pair_index(i % ns, i / ns, ns)]; });
 }
 

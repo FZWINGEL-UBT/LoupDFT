@@ -28,8 +28,11 @@ int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j);
 int ldft_gto_exchange(ldft_gto* g, const double* x, const double* y, int ncol, double* k);
 /* ldft_gto_exchange and ldft_gto_vxc's V product in single precision (on != 0; about 1e-7 relative) or double
  * (0, the default). */
-/* B (the packed three-centre tensor) in pinned host memory, read over the bus; call before ldft_gto_build_df. */
-int ldft_gto_set_host_b(ldft_gto* g, int on);
+/* At most ndev auxiliary columns of B (the packed three-centre tensor) on the device, the rest in pinned host
+ * memory read over the bus (-1: all on the device, 0: all on the host); call before ldft_gto_build_df.
+ * ldft_gto_b_device_cols: the columns on the device after the build. */
+int ldft_gto_set_b_device_cols(ldft_gto* g, int ndev);
+int ldft_gto_b_device_cols(ldft_gto* g, int* ndev);
 /* Free and total memory of the current GPU (GiB). */
 int ldft_gpu_mem_info(double* free_gib, double* total_gib);
 int ldft_gto_set_exchange_single(ldft_gto* g, int on);

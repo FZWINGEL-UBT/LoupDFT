@@ -111,8 +111,12 @@ int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j) {
   });
 }
 
-int ldft_gto_set_host_b(ldft_gto* g, int on) {
-  return guarded([&] { g->df->set_host_b(on != 0); });
+int ldft_gto_set_b_device_cols(ldft_gto* g, int ndev) {
+  return guarded([&] { g->df->set_b_device_cols(ndev); });
+}
+
+int ldft_gto_b_device_cols(ldft_gto* g, int* ndev) {
+  return guarded([&] { *ndev = g->df->b_device_cols(); });
 }
 
 int ldft_gpu_mem_info(double* free_gib, double* total_gib) {

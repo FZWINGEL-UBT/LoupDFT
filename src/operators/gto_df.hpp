@@ -36,9 +36,10 @@ class GtoDf {
   ~GtoDf();
   GtoDf(const GtoDf&) = delete;
   GtoDf& operator=(const GtoDf&) = delete;
-  // B in pinned host memory (read by the GPU over the bus) instead of the device arena; before build().
-  void set_host_b(bool on) { host_b_ = on; }
-  bool host_b() const { return host_b_; }
+  // At most ndev auxiliary columns of B in the device arena, the rest in pinned host memory (read by the GPU
+  // over the bus); -1: all on the device, 0: all on the host. Before build().
+  void set_b_device_cols(int ndev) { ndev_req_ = ndev; }
+  int b_device_cols() const { return nd_; }
 
   int nao() const { return orb_.nsph; }
   int naux() const { return aux_.nsph; }
@@ -100,8 +101,11 @@ class GtoDf {
   Shell* unit_ = nullptr;  // the constant-1 shell (metric)
   double* w_ = nullptr;  // fitting matrix (column-major W^T = W)
   double* rys_ = nullptr;
-  bool host_b_ = false;    // b_ in pinned host memory (set_host_b)
-  double* b_ = nullptr;    // packed: npair x naux
+  int ndev_req_ = -1;      // set_b_device_cols
+  int nd_ = 0;             // auxiliary columns of B on the device (b_), the rest in bh_
+  double* bh_ = nullptr;   // pinned host part: npair x (naux - nd_)
+  double* b_ = nullptr;    // packed: npair x naux (device part: npair x nd_)
+  double* bcol(int p) const { return p < nd_ ? b_ + static_cast<i64>(p) * npair_ : bh_ + static_cast<i64>(p - nd_) * npair_; }
   int npair_ = 0, pblk_ = 0;  // auxiliary functions per unpacked block
   bool k_single_ = false;
   // orbital shell pairs (a >= b) with a primitive pair above the 3c kernel's cut for some auxiliary shell

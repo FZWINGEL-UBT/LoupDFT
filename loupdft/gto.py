@@ -56,27 +56,32 @@ class DensityFit:
         b_bytes = 8.0 * self.naux * npair
         work = (3 * min(2.0 ** 30, 8.0 * self.naux * self.nao ** 2) + 2.5 * 8.0 * self.nao * self.naux * nocc
                 + 8.0 * self.naux ** 2 * 3 + 5e8)
-        # B in pinned host memory when it does not fit on the GPU next to the work arrays (LOUPDFT_GTO_HOST_B:
-        # 1 always, 0 never, default automatic)
+        # B on the device as far as it fits next to the work arrays, the remaining auxiliary columns in pinned host
+        # memory (split mode; LOUPDFT_GTO_HOST_B: 1 all on the host, 0 all on the device, default automatic;
+        # LOUPDFT_GTO_B_DEVICE_GIB caps the device part)
         mode = os.environ.get("LOUPDFT_GTO_HOST_B", "auto")
+        col = 8.0 * npair
         if mode == "auto":
             free = ctypes.c_double()
             total = ctypes.c_double()
             check(lib().ldft_gpu_mem_info(ctypes.byref(free), ctypes.byref(total)))
-            room = free.value * 2 ** 30 - max(2 ** 30, 0.1 * total.value * 2 ** 30)
-            self.host_b = b_bytes + work + grid_gib * 2 ** 30 > room
+            room = free.value * 2 ** 30 - max(2 ** 30, 0.1 * total.value * 2 ** 30) - work - grid_gib * 2 ** 30
+            cap = os.environ.get("LOUPDFT_GTO_B_DEVICE_GIB")
+            if cap:
+                room = min(room, float(cap) * 2 ** 30)
+            self.b_device_cols = self.naux if b_bytes <= room else max(0, int(room // col))
         else:
-            self.host_b = mode not in ("0", "")
+            self.b_device_cols = 0 if mode not in ("0", "") else self.naux
         if arena_gib is None:
-            arena_gib = (work + (0.0 if self.host_b else b_bytes)) / 2 ** 30 + grid_gib
+            arena_gib = (work + col * self.b_device_cols) / 2 ** 30 + grid_gib
         h = ctypes.c_void_p()
         self._keep = (si, sd, e, c, ai, ad, ae, ac, c2s, a2s)
         check(lib().ldft_gto_create(len(si), _ptr(si, "i"), _ptr(sd), _ptr(e), _ptr(c), _ptr(c2s), self.nao,
                                     len(ai), _ptr(ai, "i"), _ptr(ad), _ptr(ae), _ptr(ac), _ptr(a2s), self.naux,
                                     ctypes.c_double(arena_gib), ctypes.byref(h)))
         self._h = h
-        if self.host_b:
-            check(lib().ldft_gto_set_host_b(self._h, 1))
+        if self.b_device_cols < self.naux:
+            check(lib().ldft_gto_set_b_device_cols(self._h, self.b_device_cols))
         m = np.zeros((self.naux, self.naux))
         check(lib().ldft_gto_metric(self._h, _ptr(m)))
         self.metric = m
@@ -85,6 +90,12 @@ class DensityFit:
         x = v[:, keep] / np.sqrt(w[keep])
         wfit = np.ascontiguousarray(x @ v[:, keep].T)
         check(lib().ldft_gto_build_df(self._h, _ptr(wfit)))
+        nd = ctypes.c_int()
+        check(lib().ldft_gto_b_device_cols(self._h, ctypes.byref(nd)))
+        self.b_device_cols = nd.value  # rounded to whole unpack blocks
+        if nd.value < self.naux and os.environ.get("LOUPDFT_GTO_PROFILE"):
+            print(f"[gto] B split: {nd.value} of {self.naux} auxiliary columns on the device, "
+                  f"{(self.naux - nd.value) * col / 2 ** 30:.2f} GiB in pinned host memory", flush=True)
 
     def __del__(self):
         h = getattr(self, "_h", None)
