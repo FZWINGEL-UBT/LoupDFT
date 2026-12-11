@@ -75,6 +75,8 @@ int ldft_gto_set_exchange_single(ldft_gto* g, int on);
  * (X aligned to the reference's X_r): rho = rho_ref + FP32 sum (Phi x)(Phi y). The reference belongs to the
  * current grid. ldft_gto_set_exchange_single also takes vxc's density product to FP32. */
 int ldft_gto_set_xc_mode(ldft_gto* g, int mode);
+/* Global direct LDF J: 0 FP64, 1 store FP64 reference, 2 mixed delta, 3 early mixed J. */
+int ldft_gto_set_j_mode(ldft_gto* g, int mode);
 /* Tests: C = op(A) op(B) + 0.5 C (host, column-major; ta, tb: transpose) by DGEMM (mode 0) or the INT8 Ozaki
  * scheme with `slices` slices (mode 1), or gemm_f64 (mode 2: the scheme where enabled, long contractions in chunks). */
 int ldft_gto_test_gemm(ldft_gto* g, int ta, int tb, int m, int n, int k, const double* a, int lda, const double* b,
@@ -127,6 +129,8 @@ int ldft_gto_snk_set_grid(ldft_gto* g, int npoints, const double* points, int bl
 int ldft_gto_snk_set_q(ldft_gto* g, const double* q);
 /* COSX K of D = X Y^T (x, y: nao x ncol column-major; y == x symmetrises 0.5 (M + M^T)). */
 int ldft_gto_snk_exchange(ldft_gto* g, const double* x, const double* y, int ncol, double* k);
+/* Symmetric density update D = X Y^T + Y X^T, both terms in one quadrature. */
+int ldft_gto_snk_update(ldft_gto* g, const double* x, const double* y, int ncol, double* k);
 /* Caches right factor Y (nao x ncol, column-major) for ldft_gto_snk_exchange_right. */
 int ldft_gto_snk_set_right(ldft_gto* g, const double* y, int ncol);
 /* COSX K of X_s Y^T (or X_s Y^T - Y X_s^T when anti != 0) for nset left factors X_s. */

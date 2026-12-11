@@ -203,6 +203,33 @@ def test_gpu_ri_drpa_and_xring_match_canonical_reference(omega):
     assert abs(ec_axk - ref_axk) < 1e-9, f"AXK diff {ec_axk - ref_axk:.3e}"
 
 
+def test_rpa_storage_and_compressed_host_placement(monkeypatch):
+    from pyscf import df, gto
+    from loupdft._lib import LoupDFTError
+
+    mol = gto.M(atom="Li 0 0 0; H 0 0 1.6", basis="sto-3g", verbose=0)
+    aux = df.addons.make_auxmol(mol, "def2-universal-jkfit")
+    co, cv = np.split(np.eye(mol.nao), [2], axis=1)
+    args = co, cv, np.array([-1., -.2]), np.ones(cv.shape[1]), [.1, .3], [1., 1.]
+    monkeypatch.setenv("LOUPDFT_GTO_DIRECT", "1")
+    direct = DensityFit(mol, aux)
+    with pytest.raises(LoupDFTError, match="stored B"):
+        direct.ri_drpa(*args)
+    with pytest.raises(ValueError, match="stored B"):
+        DensityFit(mol, aux, compress=1e-6)
+    del direct
+
+    monkeypatch.setenv("LOUPDFT_GTO_DIRECT", "0")
+    monkeypatch.setenv("LOUPDFT_GTO_HOST_B", "1")
+    monkeypatch.setenv("LOUPDFT_GTO_UNPACK_MB", "0.01")
+    fit = DensityFit(mol, aux, omega=.42, compress=1.e-6)
+    assert fit.b_device_cols == 0 and 0 < fit.naux < aux.nao
+    assert fit.dense_bytes == 4 * mol.nao * (mol.nao + 1) * fit.naux
+    ref = fit.ri_drpa(*args)[0]
+    assert ref < 0
+    np.testing.assert_allclose(fit.ri_drpa(*args, ozaki_slices=-1)[0], ref, rtol=2e-5, atol=1e-9)
+
+
 def test_one_electron_h2plus_exact_ac_sosex_cancellation():
     """On stretched 1-electron H2+, lr-dRPA alone has non-zero self-correlation error,
     while lr-dRPA + lr-AC-SOSEX cancels 1-electron self-correlation to machine precision (<1e-11 Eh)."""

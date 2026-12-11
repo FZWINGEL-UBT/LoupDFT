@@ -494,6 +494,291 @@ LDFT_HD inline float sqrt_t(float x) { return sqrtf(x); }
 LDFT_HD inline double fabs_t(double x) { return fabs(x); }
 LDFT_HD inline float fabs_t(float x) { return fabsf(x); }
 
+constexpr int kSmallLJ = 4;        // one thread per triple for l_a + l_b + l_c <= kSmallLJ
+constexpr int kSmallLBuildAB = 3;  // and l_a + l_b <= 3 (nab <= 18) in j_build_small
+
+// One thread per orbital pair (within a block per aux shell) for l_a + l_b + l_c <= kSmallLJ.
+// Zero sync32() barriers; accumulates into register sv_t[nc] (nc <= 15) and block-reduces once.
+template <class Real>
+__global__ __launch_bounds__(128) void coulomb_3c_j_fit_pairs_small_kernel(
+    const Shell* __restrict__ shells, int norb_sh, const double* __restrict__ exps, const double* __restrict__ coefs,
+    const Real* __restrict__ rys, const int* __restrict__ jp_a, const int* __restrict__ jp_b,
+    const double* __restrict__ q_pair, const double* __restrict__ dmax, int njp, int chunk_sz,
+    const double* __restrict__ q_aux, const double* __restrict__ d_cart, int nco, double* __restrict__ v_cart,
+    double u_lo, double u_hi) {
+  const int c_idx = blockIdx.y;
+  const Shell C = shells[norb_sh + c_idx];
+  const int lc = C.l;
+  if (lc > kSmallLJ) return;
+  const int k0 = blockIdx.x * chunk_sz;
+  if (k0 >= njp) return;
+  const int k1 = k0 + chunk_sz < njp ? k0 + chunk_sz : njp;
+  const int nc = ncart(lc);
+  const double qc = q_aux[c_idx];
+  const int tid = threadIdx.x;
+
+  double sv_t[15];
+#pragma unroll
+  for (int ic = 0; ic < 15; ++ic) sv_t[ic] = 0.0;
+
+  Real g[9];
+  Real I[3][12];
+  bool any_work = false;
+
+  for (int k = k0 + tid; k < k1; k += 128) {
+    const int sa_idx = jp_a[k], sb_idx = jp_b[k];
+    const double mult = (sa_idx == sb_idx) ? 1.0 : 2.0;
+    const double u = q_pair[k] * dmax[k] * qc * mult;
+    if (u < u_lo || u >= u_hi) continue;
+    const Shell A = shells[sa_idx], B = shells[sb_idx];
+    const int la = A.l, lb = B.l;
+    if (la + lb + lc > kSmallLJ) continue;
+    any_work = true;
+    const int E = la + lb, ldg = E + 1;
+    const int nr = (E + lc) / 2 + 1;
+    const int sa1 = la + 1, sab = sa1 * (lb + 1);
+    const Real AB[3] = {static_cast<Real>(A.center[0] - B.center[0]),
+                        static_cast<Real>(A.center[1] - B.center[1]),
+                        static_cast<Real>(A.center[2] - B.center[2])};
+    const Real ab2 = AB[0] * AB[0] + AB[1] * AB[1] + AB[2] * AB[2];
+    const Real fac = static_cast<Real>(A.fac * B.fac * C.fac);
+
+    Real acc_c[15];
+    for (int ic = 0; ic < nc; ++ic) acc_c[ic] = static_cast<Real>(0);
+
+    for (int ia_ = 0; ia_ < A.nprim; ++ia_)
+      for (int ib_ = 0; ib_ < B.nprim; ++ib_) {
+        const Real al = static_cast<Real>(exps[A.prim + ia_]), be = static_cast<Real>(exps[B.prim + ib_]);
+        const Real p = al + be, inv_p = static_cast<Real>(1) / p;
+        const Real ex = al * be * inv_p * ab2;
+        if (ex > static_cast<Real>(80)) continue;
+        const Real kab = exp_t(-ex) * static_cast<Real>(coefs[A.prim + ia_]) * static_cast<Real>(coefs[B.prim + ib_]);
+        if (fabs_t(kab * fac) < static_cast<Real>(kPairCut)) continue;
+        Real P[3], PA[3];
+        for (int x = 0; x < 3; ++x) {
+          P[x] = (al * static_cast<Real>(A.center[x]) + be * static_cast<Real>(B.center[x])) * inv_p;
+          PA[x] = P[x] - static_cast<Real>(A.center[x]);
+        }
+        for (int ic_ = 0; ic_ < C.nprim; ++ic_) {
+          const Real q = static_cast<Real>(exps[C.prim + ic_]), inv_q = static_cast<Real>(1) / q;
+          const Real pq = p + q, inv_pq = static_cast<Real>(1) / pq;
+          Real PC[3], pc2 = static_cast<Real>(0);
+          for (int x = 0; x < 3; ++x) {
+            PC[x] = P[x] - static_cast<Real>(C.center[x]);
+            pc2 += PC[x] * PC[x];
+          }
+          const Real rho = p * q * inv_pq, T = rho * pc2;
+          const Real pref = static_cast<Real>(2.0 * 17.493418327624862) * inv_p * inv_q / sqrt_t(pq) * kab *
+                            static_cast<Real>(coefs[C.prim + ic_]) * fac;
+          for (int r = 0; r < nr; ++r) {
+            const Real u_r = rys_eval(rys, nr, T, r), w_r = rys_eval(rys, nr, T, nr + r);
+            const Real b00 = static_cast<Real>(0.5) * u_r * inv_pq;
+            const Real b10 = static_cast<Real>(0.5) * (static_cast<Real>(1) - rho * u_r * inv_p) * inv_p;
+            const Real b01 = static_cast<Real>(0.5) * (static_cast<Real>(1) - rho * u_r * inv_q) * inv_q;
+            for (int x = 0; x < 3; ++x) {
+              const Real c00 = PA[x] - rho * inv_p * u_r * PC[x], c00p = rho * inv_q * u_r * PC[x];
+              g[0] = x == 0 ? w_r * pref : static_cast<Real>(1);
+              if (E >= 1) g[1] = c00 * g[0];
+              for (int e = 1; e < E; ++e) g[e + 1] = c00 * g[e] + static_cast<Real>(e) * b10 * g[e - 1];
+              for (int f = 0; f < lc; ++f) {
+                const Real* cur = g + ldg * f;
+                const Real* prv = g + ldg * (f - 1);
+                Real* nxt = g + ldg * (f + 1);
+                for (int e = 0; e <= E; ++e) {
+                  Real v = c00p * cur[e];
+                  if (f) v += static_cast<Real>(f) * b01 * prv[e];
+                  if (e) v += static_cast<Real>(e) * b00 * cur[e - 1];
+                  nxt[e] = v;
+                }
+              }
+              const Real d = AB[x];
+              for (int f = 0; f <= lc; ++f) {
+                Real* tf = g + ldg * f;
+                for (int a = 0; a <= la; ++a) I[x][a + sab * f] = tf[a];
+                for (int b = 1; b <= lb; ++b) {
+                  for (int a = 0; a <= E - b; ++a) tf[a] = tf[a + 1] + d * tf[a];
+                  for (int a = 0; a <= la; ++a) I[x][a + sa1 * b + sab * f] = tf[a];
+                }
+              }
+            }
+            if (E == 0) {
+              int ic = 0;
+              for (int ic_i = lc; ic_i >= 0; --ic_i)
+                for (int ic_j = lc - ic_i; ic_j >= 0; --ic_j, ++ic)
+                  acc_c[ic] += I[0][ic_i] * I[1][ic_j] * I[2][lc - ic_i - ic_j];
+            } else {
+              int ia = 0;
+              for (int ia_i = la; ia_i >= 0; --ia_i)
+                for (int ia_j = la - ia_i; ia_j >= 0; --ia_j, ++ia) {
+                  const int pa2 = la - ia_i - ia_j;
+                  int ib = 0;
+                  for (int ib_i = lb; ib_i >= 0; --ib_i)
+                    for (int ib_j = lb - ib_i; ib_j >= 0; --ib_j, ++ib) {
+                      const Real dv =
+                          static_cast<Real>(d_cart[(A.cart + ia) + static_cast<i64>(B.cart + ib) * nco] * mult);
+                      const int b0 = ia_i + sa1 * ib_i, b1 = ia_j + sa1 * ib_j,
+                                b2 = pa2 + sa1 * (lb - ib_i - ib_j);
+                      int ic = 0;
+                      for (int ic_i = lc; ic_i >= 0; --ic_i)
+                        for (int ic_j = lc - ic_i; ic_j >= 0; --ic_j, ++ic)
+                          acc_c[ic] +=
+                              dv * I[0][b0 + sab * ic_i] * I[1][b1 + sab * ic_j] * I[2][b2 + sab * (lc - ic_i - ic_j)];
+                    }
+                }
+            }
+          }
+        }
+      }
+    if (E == 0) {
+      const double d0 = d_cart[A.cart + static_cast<i64>(B.cart) * nco] * mult;
+      for (int ic = 0; ic < nc; ++ic) sv_t[ic] += static_cast<double>(acc_c[ic]) * d0;
+    } else {
+      for (int ic = 0; ic < nc; ++ic) sv_t[ic] += static_cast<double>(acc_c[ic]);
+    }
+  }
+
+  __shared__ double sh_red[4][15];
+  const int wib = tid / 32, lane = tid % 32;
+  for (int ic = 0; ic < nc; ++ic) {
+    double v = any_work ? sv_t[ic] : 0.0;
+    for (int m = 16; m > 0; m >>= 1) v += shfl_xor32(v, m);
+    if (lane == 0) sh_red[wib][ic] = v;
+  }
+  __syncthreads();
+  if (tid < nc) {
+    const double sum = sh_red[0][tid] + sh_red[1][tid] + sh_red[2][tid] + sh_red[3][tid];
+    if (sum != 0.0) atomicAdd(&v_cart[C.cart + tid], sum);
+  }
+}
+
+// One thread per orbital pair k for l_a + l_b <= kSmallLBuildAB and l_a + l_b + l_c <= kSmallLJ.
+// Accumulates j_cart[fa, fb] in registers (nab <= 18) with zero sync32() and zero atomics.
+template <class Real>
+__global__ __launch_bounds__(128) void coulomb_3c_j_build_pairs_small_kernel(
+    const Shell* __restrict__ shells, int norb_sh, int naux_sh, const double* __restrict__ exps,
+    const double* __restrict__ coefs, const Real* __restrict__ rys, const int* __restrict__ jp_a,
+    const int* __restrict__ jp_b, const double* __restrict__ q_pair, int njp, const double* __restrict__ cmax,
+    double cmax_max, const double* __restrict__ c_cart, int nco, double* __restrict__ j_cart, double u_lo,
+    double u_hi) {
+  const int k = blockIdx.x * 128 + threadIdx.x;
+  if (k >= njp) return;
+  const double qp = q_pair[k];
+  if (qp * cmax_max < u_lo) return;
+  const Shell A = shells[jp_a[k]], B = shells[jp_b[k]];
+  const int la = A.l, lb = B.l;
+  if (la + lb > kSmallLBuildAB) return;
+  const int na = ncart(la), nb = ncart(lb), nab = na * nb;
+  const int E = la + lb, ldg = E + 1;
+  const int sa1 = la + 1, sab = sa1 * (lb + 1);
+  const Real AB[3] = {static_cast<Real>(A.center[0] - B.center[0]),
+                      static_cast<Real>(A.center[1] - B.center[1]),
+                      static_cast<Real>(A.center[2] - B.center[2])};
+  const Real ab2 = AB[0] * AB[0] + AB[1] * AB[1] + AB[2] * AB[2];
+  const Real fac_ab = static_cast<Real>(A.fac * B.fac);
+
+  double acc[18];
+  for (int ab = 0; ab < nab; ++ab) acc[ab] = 0.0;
+  Real g[9];
+  Real I[3][12];
+  Real cloc[15];
+  bool any_c = false;
+
+  for (int c_idx = 0; c_idx < naux_sh; ++c_idx) {
+    const double u = qp * cmax[c_idx];
+    if (u < u_lo || u >= u_hi) continue;
+    const Shell C = shells[norb_sh + c_idx];
+    const int lc = C.l;
+    if (E + lc > kSmallLJ) continue;
+    any_c = true;
+    const int nc = ncart(lc);
+    const int nr = (E + lc) / 2 + 1;
+    const Real fac = fac_ab * static_cast<Real>(C.fac);
+    for (int ic = 0; ic < nc; ++ic) cloc[ic] = static_cast<Real>(c_cart[C.cart + ic]);
+
+    for (int ia_ = 0; ia_ < A.nprim; ++ia_)
+      for (int ib_ = 0; ib_ < B.nprim; ++ib_) {
+        const Real al = static_cast<Real>(exps[A.prim + ia_]), be = static_cast<Real>(exps[B.prim + ib_]);
+        const Real p = al + be, inv_p = static_cast<Real>(1) / p;
+        const Real ex = al * be * inv_p * ab2;
+        if (ex > static_cast<Real>(80)) continue;
+        const Real kab = exp_t(-ex) * static_cast<Real>(coefs[A.prim + ia_]) * static_cast<Real>(coefs[B.prim + ib_]);
+        if (fabs_t(kab * fac) < static_cast<Real>(kPairCut)) continue;
+        Real P[3], PA[3];
+        for (int x = 0; x < 3; ++x) {
+          P[x] = (al * static_cast<Real>(A.center[x]) + be * static_cast<Real>(B.center[x])) * inv_p;
+          PA[x] = P[x] - static_cast<Real>(A.center[x]);
+        }
+        for (int ic_ = 0; ic_ < C.nprim; ++ic_) {
+          const Real q = static_cast<Real>(exps[C.prim + ic_]), inv_q = static_cast<Real>(1) / q;
+          const Real pq = p + q, inv_pq = static_cast<Real>(1) / pq;
+          Real PC[3], pc2 = static_cast<Real>(0);
+          for (int x = 0; x < 3; ++x) {
+            PC[x] = P[x] - static_cast<Real>(C.center[x]);
+            pc2 += PC[x] * PC[x];
+          }
+          const Real rho = p * q * inv_pq, T = rho * pc2;
+          const Real pref = static_cast<Real>(2.0 * 17.493418327624862) * inv_p * inv_q / sqrt_t(pq) * kab *
+                            static_cast<Real>(coefs[C.prim + ic_]) * fac;
+          for (int r = 0; r < nr; ++r) {
+            const Real u_r = rys_eval(rys, nr, T, r), w_r = rys_eval(rys, nr, T, nr + r);
+            const Real b00 = static_cast<Real>(0.5) * u_r * inv_pq;
+            const Real b10 = static_cast<Real>(0.5) * (static_cast<Real>(1) - rho * u_r * inv_p) * inv_p;
+            const Real b01 = static_cast<Real>(0.5) * (static_cast<Real>(1) - rho * u_r * inv_q) * inv_q;
+            for (int x = 0; x < 3; ++x) {
+              const Real c00 = PA[x] - rho * inv_p * u_r * PC[x], c00p = rho * inv_q * u_r * PC[x];
+              g[0] = x == 0 ? w_r * pref : static_cast<Real>(1);
+              if (E >= 1) g[1] = c00 * g[0];
+              for (int e = 1; e < E; ++e) g[e + 1] = c00 * g[e] + static_cast<Real>(e) * b10 * g[e - 1];
+              for (int f = 0; f < lc; ++f) {
+                const Real* cur = g + ldg * f;
+                const Real* prv = g + ldg * (f - 1);
+                Real* nxt = g + ldg * (f + 1);
+                for (int e = 0; e <= E; ++e) {
+                  Real v = c00p * cur[e];
+                  if (f) v += static_cast<Real>(f) * b01 * prv[e];
+                  if (e) v += static_cast<Real>(e) * b00 * cur[e - 1];
+                  nxt[e] = v;
+                }
+              }
+              const Real d = AB[x];
+              for (int f = 0; f <= lc; ++f) {
+                Real* tf = g + ldg * f;
+                for (int a = 0; a <= la; ++a) I[x][a + sab * f] = tf[a];
+                for (int b = 1; b <= lb; ++b) {
+                  for (int a = 0; a <= E - b; ++a) tf[a] = tf[a + 1] + d * tf[a];
+                  for (int a = 0; a <= la; ++a) I[x][a + sa1 * b + sab * f] = tf[a];
+                }
+              }
+            }
+            int ab = 0;
+            for (int ia_i = la; ia_i >= 0; --ia_i)
+              for (int ia_j = la - ia_i; ia_j >= 0; --ia_j) {
+                const int pa2 = la - ia_i - ia_j;
+                for (int ib_i = lb; ib_i >= 0; --ib_i)
+                  for (int ib_j = lb - ib_i; ib_j >= 0; --ib_j, ++ab) {
+                    const int b0 = ia_i + sa1 * ib_i, b1 = ia_j + sa1 * ib_j,
+                              b2 = pa2 + sa1 * (lb - ib_i - ib_j);
+                    Real sum = static_cast<Real>(0);
+                    int ic = 0;
+                    for (int ic_i = lc; ic_i >= 0; --ic_i)
+                      for (int ic_j = lc - ic_i; ic_j >= 0; --ic_j, ++ic)
+                        sum += cloc[ic] * I[0][b0 + sab * ic_i] * I[1][b1 + sab * ic_j] *
+                               I[2][b2 + sab * (lc - ic_i - ic_j)];
+                    acc[ab] += static_cast<double>(sum);
+                  }
+              }
+          }
+        }
+      }
+  }
+  if (any_c) {
+    for (int ab = 0; ab < nab; ++ab) {
+      const int ia = ab / nb, ib = ab % nb;
+      j_cart[(A.cart + ia) + static_cast<i64>(B.cart + ib) * nco] += acc[ab];
+    }
+  }
+}
+
 // GPU-screened j_fit: one warp per (chunk of orbital pairs, aux shell c), warp-reduces into shared sh_v[nc]
 // across the whole chunk and executes a single atomicAdd per ic at the end of the chunk. Pure Real arithmetic.
 template <class Real>
@@ -531,9 +816,10 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_j_fit_pairs_kernel(
     const double mult = (sa_idx == sb_idx) ? 1.0 : 2.0;
     const double u = q_pair[k] * dmax[k] * qc * mult;
     if (u < u_lo || u >= u_hi) continue;
-    any_work = true;
     const Shell A = shells[sa_idx], B = shells[sb_idx];
     const int la = A.l, lb = B.l;
+    if (la + lb + lc <= kSmallLJ) continue;
+    any_work = true;
     const int na = ncart(la), nb = ncart(lb), nel = na * nb * nc;
     const int nr = (la + lb + lc) / 2 + 1;
     const int E = la + lb, ldg = E + 1;
@@ -718,9 +1004,10 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_j_build_pairs_kernel(
     for (int c_idx = 0; c_idx < naux_sh; ++c_idx) {
       const double u = qp * cmax[c_idx];
       if (u < u_lo || u >= u_hi) continue;
-      any_c = true;
       const Shell C = shells[norb_sh + c_idx];
       const int lc = C.l, nc = ncart(lc);
+      if (la + lb <= kSmallLBuildAB && la + lb + lc <= kSmallLJ) continue;
+      any_c = true;
       const int nr = (la + lb + lc) / 2 + 1;
       const int ni = sab * (lc + 1);
       const Real fac = fac_ab * static_cast<Real>(C.fac);
@@ -1050,18 +1337,27 @@ void coulomb_3c_j_fit_pairs(Device& dev, const Shell* shells, int norb_sh, int n
                             const int* jp_b, const double* q_pair, const double* dmax, int njp, const double* q_aux,
                             const double* d_cart, int nco, double* v_cart, double u_lo, double u_hi, bool f32) {
   if (njp <= 0 || naux_sh <= 0) return;
+  const int sm_target = std::max(1, (4096 + naux_sh - 1) / naux_sh);
+  const int sm_chunk = std::max(128, (njp + sm_target - 1) / sm_target);
+  const int sm_bx = (njp + sm_chunk - 1) / sm_chunk;
   const int target_chunks = std::max(1, (8192 + naux_sh - 1) / naux_sh);
   const int chunk_sz = std::max(1, (njp + target_chunks - 1) / target_chunks);
   const int nchunks = (njp + chunk_sz - 1) / chunk_sz;
   const int bx = (nchunks + kWarps - 1) / kWarps;
   if (f32) {
+    coulomb_3c_j_fit_pairs_small_kernel<float><<<dim3(sm_bx, naux_sh), 128, 0, dev.stream()>>>(
+        shells, norb_sh, exps, coefs, rys_f32, jp_a, jp_b, q_pair, dmax, njp, sm_chunk, q_aux, d_cart, nco, v_cart,
+        u_lo, u_hi);
     coulomb_3c_j_fit_pairs_kernel<float><<<dim3(bx, naux_sh), 32 * kWarps, 0, dev.stream()>>>(
         shells, norb_sh, exps, coefs, rys_f32, jp_a, jp_b, q_pair, dmax, njp, chunk_sz, q_aux, d_cart, nco, v_cart,
         u_lo, u_hi);
   } else {
+    coulomb_3c_j_fit_pairs_small_kernel<double><<<dim3(sm_bx, naux_sh), 128, 0, dev.stream()>>>(
+        shells, norb_sh, exps, coefs, rys, jp_a, jp_b, q_pair, dmax, njp, sm_chunk, q_aux, d_cart, nco, v_cart, u_lo,
+        u_hi);
     coulomb_3c_j_fit_pairs_kernel<double><<<dim3(bx, naux_sh), 32 * kWarps, 0, dev.stream()>>>(
-        shells, norb_sh, exps, coefs, rys, jp_a, jp_b, q_pair, dmax, njp, chunk_sz, q_aux, d_cart, nco, v_cart,
-        u_lo, u_hi);
+        shells, norb_sh, exps, coefs, rys, jp_a, jp_b, q_pair, dmax, njp, chunk_sz, q_aux, d_cart, nco, v_cart, u_lo,
+        u_hi);
   }
   LDFT_CUDA(gpuGetLastError());
 }
@@ -1071,15 +1367,22 @@ void coulomb_3c_j_build_pairs(Device& dev, const Shell* shells, int norb_sh, int
                               const int* jp_b, const double* q_pair, int njp, const double* cmax, double cmax_max,
                               const double* c_cart, int nco, double* j_cart, double u_lo, double u_hi, bool f32) {
   if (njp <= 0 || naux_sh <= 0) return;
+  const int sm_blocks = (njp + 127) / 128;
   const int blocks = (njp + kWarps - 1) / kWarps;
   if (f32) {
+    coulomb_3c_j_build_pairs_small_kernel<float><<<sm_blocks, 128, 0, dev.stream()>>>(
+        shells, norb_sh, naux_sh, exps, coefs, rys_f32, jp_a, jp_b, q_pair, njp, cmax, cmax_max, c_cart, nco, j_cart,
+        u_lo, u_hi);
     coulomb_3c_j_build_pairs_kernel<float><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
         shells, norb_sh, naux_sh, exps, coefs, rys_f32, jp_a, jp_b, q_pair, njp, cmax, cmax_max, c_cart, nco, j_cart,
         u_lo, u_hi);
   } else {
+    coulomb_3c_j_build_pairs_small_kernel<double><<<sm_blocks, 128, 0, dev.stream()>>>(
+        shells, norb_sh, naux_sh, exps, coefs, rys, jp_a, jp_b, q_pair, njp, cmax, cmax_max, c_cart, nco, j_cart, u_lo,
+        u_hi);
     coulomb_3c_j_build_pairs_kernel<double><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
-        shells, norb_sh, naux_sh, exps, coefs, rys, jp_a, jp_b, q_pair, njp, cmax, cmax_max, c_cart, nco, j_cart,
-        u_lo, u_hi);
+        shells, norb_sh, naux_sh, exps, coefs, rys, jp_a, jp_b, q_pair, njp, cmax, cmax_max, c_cart, nco, j_cart, u_lo,
+        u_hi);
   }
   LDFT_CUDA(gpuGetLastError());
 }

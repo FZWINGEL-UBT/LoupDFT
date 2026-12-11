@@ -77,9 +77,9 @@ def test_snk_matches_exact_k_tight_and_prod(atom, basis, aux):
     for s, xi in enumerate(xs):
         ref_xy = fit.get_k_snk_factors(xi, y)
         np.testing.assert_allclose(k_plain[s], ref_xy, atol=1e-12 * np.abs(ref_xy).max())
-        np.testing.assert_allclose(k_anti[s], ref_xy - ref_xy.T, atol=1e-12 * np.abs(ref_xy).max())
-        np.testing.assert_allclose(k_anti[s], -k_anti[s].T, atol=1e-13)
         dm_a = xi @ y.T - y @ xi.T
+        np.testing.assert_allclose(k_anti[s], fit.get_k_snk(dm_a), rtol=0, atol=1e-10 * np.abs(ref_xy).max())
+        np.testing.assert_allclose(k_anti[s], -k_anti[s].T, atol=1e-13)
         _, vk_a_ref = scf.hf.get_jk(mol, dm_a, with_j=False, hermi=2)
         assert np.abs(k_anti[s] - vk_a_ref).max() < 5e-4 * np.abs(vk_a_ref).max()
 
@@ -131,6 +131,33 @@ def test_native_rks_cosx_matches_df(xc, atom, basis):
     e_mixed = mf_cosx_mixed.kernel()
     assert mf_cosx_mixed.converged
     assert abs(e_mixed - e_df) < 5e-4
+
+
+def test_tuned_cosx_update_matches_full_density_and_scf():
+    """Finite-grid one-sided quadrature must see both factors before projection."""
+    from pyscf import gto
+    from loupdft.gto_scf import NativeRKS
+
+    mol = gto.M(atom=NH3, basis="cc-pvtz", verbose=0)
+    opts = dict(k_method="cosx", cosx_grid_level="tuned", coarse_grid_level=0, coarse_switch=1e-2,
+                conv_tol_grad=1e-7)
+    direct = NativeRKS(mol, **opts)
+    mixed = NativeRKS(mol, single_switch=1e-4, **opts)
+    e0 = direct.kernel()
+    e1 = mixed.kernel()
+    assert direct.converged and mixed.converged and 0 < mixed.single_cycles < mixed.cycles
+    assert abs(e1 - e0) < 1e-8
+    np.testing.assert_allclose(mixed.make_rdm1(), direct.make_rdm1(), rtol=0, atol=2e-6)
+
+    fit = mixed.fit
+    c = mixed.mo_coeff[:, mixed.mo_occ > 0] * np.sqrt(2.0)
+    d = np.random.default_rng(222).normal(scale=1e-4, size=c.shape)
+    update = fit.get_k_snk_factors(d, c + 0.5 * d, update=True)
+    delta = fit.get_k_snk_factors(c + d) - fit.get_k_snk_factors(c)
+    np.testing.assert_allclose(update, delta, atol=1e-9, rtol=0)
+    fit.set_k_snk_right(c)
+    anti = fit.get_k_snk_right([d], anti=True)[0]
+    np.testing.assert_allclose(anti, fit.get_k_snk(d @ c.T - c @ d.T), atol=1e-10, rtol=0)
 
 
 def test_native_rks_cosx_env_and_default_unchanged(monkeypatch):

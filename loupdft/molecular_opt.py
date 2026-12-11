@@ -65,6 +65,15 @@ class NativeCalculator(_ase_calculator_base()):
         scf.setdefault("coarse_grid_level", max(grid_level - 3, 0) if grid_level > 0 else None)
         scf.setdefault("coarse_switch", 1e-3)
         scf.setdefault("single_switch", 1e-5)
+        # The analytic force differentiates only the dense DF functional. Do not let
+        # process-wide options or the SCF/NMR auto policy change the energy surface.
+        for name, exact in (("fit_method", "dense"), ("k_method", "df")):
+            if str(scf.get(name) or "auto").strip().lower() not in ("auto", exact):
+                raise NotImplementedError("NativeCalculator requires dense DF without COSX")
+            scf[name] = exact
+        if scf.get("k_local"):
+            raise NotImplementedError("NativeCalculator does not support localized exchange")
+        scf["k_local"] = 0.0
         self.xc, self.basis, self.auxbasis, self.grid_level, self.charge = xc, basis, auxbasis, grid_level, charge
         self.conv_tol, self.conv_tol_grad, self.scf_opts = conv_tol, conv_tol_grad, scf
         self.mf = None

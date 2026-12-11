@@ -61,31 +61,17 @@ def test_unsupported_xc_has_no_gradient_or_giao_response(kind):
         fit.vxc_giao(kind=kind, factors=x)
 
 
-@pytest.mark.parametrize("options,reason", [
-    ({"k_method": "cosx"}, "COSX"),
-    ({"k_local": 1e-6}, "local K"),
-    ({"fit_method": "local"}, "dense DF"),
-    ({"neural_xc_hook": lambda dm, grid: (grid.mol.energy_nuc(), np.zeros_like(dm))}, "neural_xc_hook"),
-])
-def test_nuc_grad_rejects_missing_energy_terms(options, reason, monkeypatch):
+def test_nuc_grad_rejects_missing_hook_derivative():
     from pyscf import gto
 
-    monkeypatch.setenv("LOUPDFT_GTO_DIRECT", "0")
-    monkeypatch.setenv("LOUPDFT_GTO_HOST_B", "0")
     mol = gto.M(atom="H 0 0 0; H 0 0 .76", basis="sto-3g", verbose=0)
-    mf = _native(mol, "pbe0", grid_level=0, **options)
-    with pytest.raises(NotImplementedError, match=reason):
+    # Position-dependent energy with no density derivative.
+    def hook(dm, grid):
+        return grid.mol.energy_nuc(), np.zeros_like(dm)
+
+    mf = _native(mol, "pbe0", grid_level=0, neural_xc_hook=hook)
+    with pytest.raises(NotImplementedError, match="neural_xc_hook"):
         mf.nuc_grad()
-
-
-def test_direct_full_exchange_gradient_when_local_k_is_inactive(monkeypatch):
-    from pyscf import gto
-
-    monkeypatch.setenv("LOUPDFT_GTO_DIRECT", "1")
-    mol = gto.M(atom="H 0 0 0; H 0 0 .76", basis="sto-3g", verbose=0)
-    ref = _native(mol, "pbe0", grid_level=0, k_local=0.).nuc_grad()
-    grad = _native(mol, "pbe0", grid_level=0, k_local=1e-6).nuc_grad()
-    np.testing.assert_allclose(grad, ref, atol=1e-10)
 
 
 @pytest.mark.parametrize("xc", ["hf", "lda", "pbe", "pbe0"])
@@ -128,6 +114,37 @@ def test_gradient_after_coarse_grid_and_single_phase():
     g0 = _native(mol, "pbe0").nuc_grad()
     g1 = _native(mol, "pbe0", coarse_grid_level=1, coarse_switch=1e-3, single_switch=1e-5).nuc_grad()
     np.testing.assert_allclose(g1, g0, atol=2e-6)
+
+
+@pytest.mark.parametrize("opts", [{"fit_method": "local"}, {"k_method": "cosx"}, {"k_local": 1e-6}])
+def test_approximate_energy_cannot_get_dense_gradient(opts):
+    from pyscf import gto
+    from loupdft.gto_grad import nuc_grad
+    from loupdft.molecular_opt import NativeCalculator
+
+    with pytest.raises(NotImplementedError):
+        NativeCalculator(**opts)
+    mf = _native(gto.M(atom=WATER, basis="cc-pvdz", verbose=0), "pbe0", **opts)
+    with pytest.raises(NotImplementedError, match="dense DF"):
+        mf.nuc_grad()
+    with pytest.raises(NotImplementedError, match="dense DF"):
+        nuc_grad(mf)
+
+
+def test_calculator_pins_dense_energy_and_forces(monkeypatch):
+    from ase import Atoms
+    from loupdft.molecular_opt import NativeCalculator
+
+    atoms = Atoms("OH2", positions=[[0, 0, 0.12], [0, 0.80, -0.45], [0, -0.74, -0.49]])
+    atoms.calc = NativeCalculator(basis="cc-pvdz")
+    forces = atoms.get_forces()
+    energy = atoms.get_potential_energy()
+    monkeypatch.setenv("LOUPDFT_GTO_FIT", "local")
+    monkeypatch.setenv("LOUPDFT_GTO_K", "cosx")
+    monkeypatch.setenv("LOUPDFT_GTO_LOCAL_K", "1e-5")
+    atoms.calc = NativeCalculator(basis="cc-pvdz", fit_method="auto", k_method="auto")
+    np.testing.assert_allclose(atoms.get_forces(), forces, atol=1e-6)
+    assert abs(atoms.get_potential_energy() - energy) < 1e-8
 
 
 def test_optimize_water_converges_and_reuses_orbitals():
