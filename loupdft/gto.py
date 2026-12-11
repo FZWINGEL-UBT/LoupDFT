@@ -130,6 +130,17 @@ class DensityFit:
         check(lib().ldft_gto_coulomb_take(self._h, _ptr(j)))
         return np.ascontiguousarray(j)
 
+    def eigh(self, f, s):
+        """(e, C) of F C = S C e on the GPU (sygvd); C's columns S-orthonormal, e ascending."""
+        from ._lib import check, lib
+        n = f.shape[0]
+        fa = np.ascontiguousarray(f, float)
+        sa = np.ascontiguousarray(s, float)
+        w = np.zeros(n)
+        c = np.zeros((n, n), order="F")
+        check(lib().ldft_gto_eigh(self._h, n, _ptr(fa), _ptr(sa), _ptr(w), _ptr(c)))
+        return w, c
+
     def get_j(self, dm):
         from ._lib import check, lib
         d = np.asfortranarray(dm, float)

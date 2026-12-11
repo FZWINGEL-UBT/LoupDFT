@@ -10,6 +10,8 @@
 #include "operators/gto_grid.hpp"
 #include "numerics/blas.hpp"
 #include "numerics/ozaki.hpp"
+#include "numerics/dense_solver.hpp"
+#include "core/arena.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -99,6 +101,29 @@ int ldft_gto_build_df(ldft_gto* g, const double* w) {
   return guarded([&] {
     const int n = g->df->naux();
     g->df->build(std::vector<double>(w, w + static_cast<std::size_t>(n) * n));
+  });
+}
+
+int ldft_gto_eigh(ldft_gto* g, int n, const double* f, const double* s, double* w, double* c) {
+  return guarded([&] {
+    Device& dev = *g->dev;
+    ArenaScope sc(dev.arena());
+    auto& ar = dev.arena();
+    const i64 nn = static_cast<i64>(n) * n;
+    double* a = ar.alloc<double>(nn);
+    double* b = ar.alloc<double>(nn);
+    double* dw = ar.alloc<double>(n);
+    int* info = ar.alloc<int>(1);
+    dev.upload(a, f, nn * sizeof(double));  // symmetric: row- and column-major alike
+    dev.upload(b, s, nn * sizeof(double));
+    const int lwork = dense_solver::sygvd_lower_lwork(dev, n, a, b, dw);
+    double* work = ar.alloc<double>(lwork);
+    dense_solver::sygvd_lower(dev, n, a, b, dw, work, lwork, info);
+    int status = 0;
+    dev.download(&status, info, sizeof(int));
+    LDFT_REQUIRE(status == 0, "gto: generalized eigensolve failed: " << status);
+    dev.download(w, dw, n * sizeof(double));
+    dev.download(c, a, nn * sizeof(double));  // column-major eigenvectors
   });
 }
 

@@ -24,6 +24,9 @@ int ldft_gto_metric(ldft_gto* g, double* out);
 int ldft_gto_build_df(ldft_gto* g, const double* w);
 /* J[D]. */
 int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j);
+/* F C = S C diag(w) for symmetric f and positive definite s (n x n) on the GPU (cuSOLVER / rocSOLVER sygvd):
+ * w ascending, c the eigenvectors column-major (S-orthonormal). */
+int ldft_gto_eigh(ldft_gto* g, int n, const double* f, const double* s, double* w, double* c);
 /* J around an exchange call (split mode: J on the host blocks the exchange stages, one bus pass): defer sets
  * *deferred (0: not split, call ldft_gto_coulomb instead), take returns J. */
 int ldft_gto_coulomb_defer(ldft_gto* g, const double* d, int* deferred);

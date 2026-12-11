@@ -3,6 +3,7 @@
 J, K and V_xc on the GPU (loupdft.gto.DensityFit); the one-electron integrals, ECPs, the grid and the
 starting guess from PySCF on the host; DIIS and the generalised eigenproblem in NumPy (nao^2 host work)."""
 
+import os
 import time
 
 import numpy as np
@@ -163,6 +164,10 @@ class NativeRKS:
         return k
 
     def _diag(self, f):
+        # on the GPU from nao 200 (ala4, nao 1064: SciPy 0.33 s per call on a shared 16-core host);
+        # LOUPDFT_GTO_GPU_EIGH=0: SciPy
+        if self.mol.nao >= 200 and os.environ.get("LOUPDFT_GTO_GPU_EIGH", "1") != "0":
+            return self.fit.eigh(0.5 * (f + f.T), self.s)
         from scipy.linalg import eigh
         return eigh(f, self.s)
 
