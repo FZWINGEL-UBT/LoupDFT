@@ -16,6 +16,8 @@
 namespace ldft::gto {
 namespace {
 
+constexpr bool kGiaoF32Default = true;  // LOUPDFT_GIAO_F32=0 for FP64 (caffeine: 3e-5 ppm apart)
+
 int ncart(int l) { return (l + 1) * (l + 2) / 2; }
 
 // double-precision products: INT8 Ozaki scheme on cards with a weak FP64 unit (numerics/ozaki.hpp)
@@ -541,7 +543,7 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
   dev_.zero(vk, 3 * nn * sizeof(double));
   // auxiliary blocks
   const std::size_t room = ar.capacity() - ar.used();
-  const double per_c = 8.0 * (4.0 * nco * nco + static_cast<double>(nco) * ns + 5.0 * nn + 2.0 * sbc);
+  const double per_c = 8.0 * (4.0 * nco * nco + static_cast<double>(nco) * ns + 5.0 * nn + 2.5 * sbc);
   const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * room / per_c)));
   double* x = ar.alloc<double>(4LL * nco * nco * cmax);  // Cartesian (mn|P), (m r_d n|P)
   double* t = ar.alloc<double>(static_cast<i64>(nco) * ns * cmax);    // transform temporary
@@ -550,6 +552,16 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
   double* gs = ar.alloc<double>(nn * cmax);
   double* gc = ar.alloc<double>(sbc * cmax);
   double* gt = ar.alloc<double>(sbc * cmax);  // -g_P Co: [n + p nao + o nao pb]
+  // FP32 contraction (g_P Co and the K product): ~1e-7 relative per product, one-shot (no refinement)
+  const char* f32e = std::getenv("LOUPDFT_GIAO_F32");
+  const bool f32 = f32e ? std::atoi(f32e) != 0 : kGiaoF32Default;
+  float* cof = f32 ? ar.alloc<float>(sbc) : nullptr;
+  float* bpf = f32 ? ar.alloc<float>(sbc * cmax) : nullptr;  // the block of BC' in FP32
+  float* vkf = f32 ? ar.alloc<float>(nn) : nullptr;
+  if (f32) {
+    const double* cd = co;
+    parallel_for(dev_, sbc, [=] __device__(i64 i) { cof[i] = static_cast<float>(cd[i]); });
+  }
   const int nraw = orb_.nshell;
   Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(nraw) * (nraw + 1) / 2 * std::max(1, aux_.nshell));
   std::vector<Triple> tr;
@@ -583,6 +595,10 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
       p1 = c0 + cb;
     }
     const int pb = p1 - p0;
+    if (f32) {
+      const double* bsrc = bcp + static_cast<i64>(p0) * sbc;
+      parallel_for(dev_, sbc * pb, [=] __device__(i64 i) { bpf[i] = static_cast<float>(bsrc[i]); });
+    }
     pt.mark("r_to_sph");
     for (int xx = 0; xx < 3; ++xx) {
       const int y = (xx + 1) % 3, zc = (xx + 2) % 3;
@@ -604,19 +620,39 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
       // g_P is antisymmetric in (m, n): g_P^T Co = -g_P Co, all P of the block in one tall product
       // (rows (n, p)): gt[n + p nao + o nao pb]
       const i64 rows = static_cast<i64>(ns) * pb;
-      gemm(dev_, 'T', 'N', static_cast<int>(rows), nocc, ns, 1.0, gs, ns, co, ns, 0.0, gt, static_cast<int>(rows));
-      {
-        const double* tt = gt;
-        double* cc = gc;
-        parallel_for(dev_, sbc * pb, [=] __device__(i64 i) {  // i = m + o ns + p ns nocc
+      if (f32) {
+        // g (free after sph_axis) holds g_P in FP32, gt the product, gc the permuted operand (all as float)
+        float* gsf = reinterpret_cast<float*>(g);
+        float* gtf = reinterpret_cast<float*>(gt);
+        float* gcf = reinterpret_cast<float*>(gc);
+        const double* gsd = gs;
+        parallel_for(dev_, nn * pb, [=] __device__(i64 i) { gsf[i] = static_cast<float>(gsd[i]); });
+        gemm_batched(dev_, 'T', 'N', static_cast<int>(rows), nocc, ns, 1.0f, gsf, ns, 0, cof, ns, 0, 0.0f, gtf,
+                     static_cast<int>(rows), 0, 1);
+        parallel_for(dev_, sbc * pb, [=] __device__(i64 i) {
           const i64 m = i % ns, o = (i / ns) % nocc, q = i / sbc;
-          cc[i] = -tt[m + q * ns + o * rows];
+          gcf[i] = -gtf[m + q * ns + o * rows];
         });
+        pt.mark("c_gc");
+        gemm_batched(dev_, 'N', 'T', ns, ns, nocc * pb, 2.0f, gcf, ns, 0, bpf, ns, 0, 0.0f, vkf, ns, 0, 1);
+        double* vkx = vk + static_cast<i64>(xx) * nn;
+        parallel_for(dev_, nn, [=] __device__(i64 i) { vkx[i] += static_cast<double>(vkf[i]); });
+        pt.mark("c_vk");
+      } else {
+        gemm(dev_, 'T', 'N', static_cast<int>(rows), nocc, ns, 1.0, gs, ns, co, ns, 0.0, gt, static_cast<int>(rows));
+        {
+          const double* tt = gt;
+          double* cc = gc;
+          parallel_for(dev_, sbc * pb, [=] __device__(i64 i) {  // i = m + o ns + p ns nocc
+            const i64 m = i % ns, o = (i / ns) % nocc, q = i / sbc;
+            cc[i] = -tt[m + q * ns + o * rows];
+          });
+        }
+        pt.mark("c_gc");
+        gemm(dev_, 'N', 'T', ns, ns, nocc * pb, 2.0, gc, ns, bcp + static_cast<i64>(p0) * sbc, ns, 1.0,
+             vk + static_cast<i64>(xx) * nn, ns);
+        pt.mark("c_vk");
       }
-      pt.mark("c_gc");
-      gemm(dev_, 'N', 'T', ns, ns, nocc * pb, 2.0, gc, ns, bcp + static_cast<i64>(p0) * sbc, ns, 1.0,
-           vk + static_cast<i64>(xx) * nn, ns);
-      pt.mark("c_vk");
     }
     pt.mark("contract");
     s0 = s1;

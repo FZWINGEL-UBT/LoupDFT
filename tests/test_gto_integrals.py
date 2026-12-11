@@ -134,7 +134,7 @@ def test_native_rks_matches_pyscf(atom, basis, aux, xc):
 
 
 @pytest.mark.parametrize("basis,aux", [("cc-pvdz", "cc-pvdz-jkfit"), ("cc-pvtz", "def2-universal-jkfit")])
-def test_giao_jk_matches_reference(basis, aux):
+def test_giao_jk_matches_reference(basis, aux, monkeypatch):
     from pyscf import df, dft, gto
 
     from loupdft.gto import DensityFit
@@ -146,10 +146,17 @@ def test_giao_jk_matches_reference(basis, aux):
     mocc = rng.standard_normal((mol.nao, 7)) * 0.2
     dm = 2.0 * mocc @ mocc.T
     vj_ref, vk_ref = jk_giao_df(mol, auxmol, dm, mocc)
-    vj, vk = DensityFit(mol, auxmol).giao_jk(mocc)
+    fit = DensityFit(mol, auxmol)
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
+    vj, vk = fit.giao_jk(mocc)
     # the reference transforms in single precision (rounding 1e-7 of the largest element); this one is double
     np.testing.assert_allclose(vj, vj_ref, atol=1e-6 * np.abs(vj_ref).max())
     np.testing.assert_allclose(vk, vk_ref, atol=1e-6 * np.abs(vk_ref).max())
+    # the default: K's contraction in FP32 (J unchanged); shieldings move by ~3e-5 ppm (caffeine)
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "1")
+    vj32, vk32 = fit.giao_jk(mocc)
+    np.testing.assert_allclose(vj32, vj, atol=1e-12 * np.abs(vj).max())
+    np.testing.assert_allclose(vk32, vk, atol=2e-5 * np.abs(vk).max())
 
 
 @pytest.mark.parametrize("xc", ["pbe0", "pbe"])
