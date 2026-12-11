@@ -45,7 +45,8 @@ def test_unsupported_grad_jk_leaves_outputs_untouched(omega, compress, reason, m
         fit.grad_jk(x, .25)
 
 
-def test_short_range_xc_has_no_gradient_or_giao_response():
+@pytest.mark.parametrize("kind", ["sr_hjs", "r2scan", "sr_r2scan_drpa", "sr_r2scan"])
+def test_unsupported_xc_has_no_gradient_or_giao_response(kind):
     from pyscf import df, gto
     from loupdft._lib import LoupDFTError
     from loupdft.gto import DensityFit
@@ -55,9 +56,9 @@ def test_short_range_xc_has_no_gradient_or_giao_response():
     fit.set_grid([[.5, 0., 0.]], [1.])
     x = np.ones((1, 1))
     with pytest.raises(LoupDFTError, match="LDA and PBE"):
-        fit.xc_grad(x, "sr_hjs", 1., 1., mol.atom_coords(), [0], [0], [1.], [[0.]])
+        fit.xc_grad(x, kind, 1., 1., mol.atom_coords(), [0], [0], [1.], [[0.]])
     with pytest.raises(LoupDFTError, match="LDA and PBE"):
-        fit.vxc_giao(kind="sr_hjs", factors=x)
+        fit.vxc_giao(kind=kind, factors=x)
 
 
 @pytest.mark.parametrize("options,reason", [

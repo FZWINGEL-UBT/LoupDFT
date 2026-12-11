@@ -407,6 +407,7 @@ int ldft_gto_rpa_ex(ldft_gto* g, const double* co, int nocc, const double* cv, i
                     double* timings) {
   return guarded([&] {
     LDFT_REQUIRE(g->df, "gto: ldft_gto_rpa requires dense DF");
+    LDFT_REQUIRE(!g->df->direct(), "gto: RPA requires stored B (not direct mode)");
     const auto r = gto::ri_drpa(*g->df, co, nocc, cv, nvirt, eps_o, eps_v, omegas, weights, nomega, spin_factor,
                                 xring_mode, ozaki_slices);
     if (ec_drpa) *ec_drpa = r.ec_drpa;

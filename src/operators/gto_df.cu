@@ -800,6 +800,38 @@ void GtoDf::mo_ov_tensor(const double* co, int nocc, const double* cv, int nvirt
   }
 }
 
+void GtoDf::mo_ov_tensor_f32(const double* co, int nocc, const double* cv, int nvirt, float* bia) const {
+  LDFT_REQUIRE(!direct_, "gto: mo_ov_tensor_f32 requires stored B (not direct mode)");
+  if (nocc <= 0 || nvirt <= 0) return;
+  ArenaScope sc(dev_.arena());
+  auto& ar = dev_.arena();
+  const int ns = orb_.nsph, nau = naux_eff_;
+  const i64 ub = static_cast<i64>(ns) * pblk_;
+  float* u = ar.alloc<float>(ub * ns);
+  float* cof = ar.alloc<float>(static_cast<i64>(ns) * nocc);
+  float* cvf = ar.alloc<float>(static_cast<i64>(ns) * nvirt);
+  parallel_for(dev_, static_cast<i64>(ns) * nocc, [=] __device__(i64 i) { cof[i] = static_cast<float>(co[i]); });
+  parallel_for(dev_, static_cast<i64>(ns) * nvirt, [=] __device__(i64 i) { cvf[i] = static_cast<float>(cv[i]); });
+  const i64 room = static_cast<i64>((ar.capacity() - ar.used()) / sizeof(float)) - 1024;
+  const int cc = static_cast<int>(std::min<i64>(nocc, std::max<i64>(1, room / ub)));
+  float* bx = ar.alloc<float>(ub * cc);
+  const i64 stride = static_cast<i64>(nau) * nvirt;
+  for (int p0 = 0; p0 < nau; p0 += pblk_) {
+    const int pb = std::min(pblk_, nau - p0);
+    const int rows = ns * pb;
+    const float* uu = ublock32(p0, pb, u);
+    for (int i0 = 0; i0 < nocc; i0 += cc) {
+      const int nc = std::min(cc, nocc - i0);
+      gemm_batched(dev_, 'N', 'N', rows, nc, ns, 1.0f, uu, rows, 0, cof + static_cast<i64>(i0) * ns, ns, 0, 0.0f, bx,
+                   rows, 0, 1);
+      // Each occupied column of bx is an ns x pb matrix. Form bx_i^T Cv directly in
+      // its strided P x a output slice, avoiding both temporary z and a scattered transpose.
+      gemm_batched(dev_, 'T', 'N', pb, nvirt, ns, 1.0f, bx, ns, rows, cvf, ns, 0, 0.0f,
+                   bia + p0 + stride * i0, nau, stride, nc);
+    }
+  }
+}
+
 void GtoDf::reserve_exchange_right(int ncol) {
   if (by_) return;
   if (direct_) {

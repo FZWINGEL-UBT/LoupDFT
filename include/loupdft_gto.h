@@ -93,7 +93,9 @@ int ldft_gto_set_grid(ldft_gto* g, int npoints, const double* points, const doub
 int ldft_gto_vxc(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, const double* y, int ncol,
                  double* v, double* exc,
                  double* nelec);
-/* Same as ldft_gto_vxc, with range-separation omega (bohr^-1) for short-range XC kinds (2 sr-PBE-dRPA, 3 sr-PBE, 4 sr-LDA). */
+/* Same as ldft_gto_vxc, with range-separation omega (bohr^-1) for short-range XC kinds:
+ * 2/3 sr-PBE, 4 sr-LDA, 5/6 sr-HJS, 7 full r2SCAN, 8/9 TenXC sr-r2SCAN.
+ * For each pair the first adds a fitted beyond-dRPA correction. */
 int ldft_gto_vxc_rs(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* x,
                     const double* y, int ncol, double* v, double* exc, double* nelec);
 /* GPU Sylvester RI-dRPA (and optional AC-SOSEX / AXK exchange-ring) using this handle's packed DF tensor B.
@@ -102,7 +104,8 @@ int ldft_gto_vxc_rs(ldft_gto* g, int kind, double x_scale, double c_scale, doubl
 int ldft_gto_rpa(ldft_gto* g, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
                  const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
                  int xring_mode, double* ec_drpa, double* ec_xring, double* timings);
-/* Extended GPU RPA / Laplace & kappa-OS-MP2: also returns free ec_os_mp2 (in mode 0) and accepts ozaki_slices (0=default, 2..9). */
+/* Extended GPU RPA / Laplace & kappa-OS-MP2: returns ec_os_mp2 in mode 0.
+ * ozaki_slices: 0=default, 2..9 request Ozaki, -1 requests in-core FP32 (modes 0/3/4 only). */
 int ldft_gto_rpa_ex(ldft_gto* g, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
                     const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
                     int xring_mode, int ozaki_slices, double* ec_drpa, double* ec_xring, double* ec_os_mp2,

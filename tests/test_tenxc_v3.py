@@ -370,6 +370,220 @@ def test_tenxc_v3_fast_upgrades():
     assert tx_fast.e_c_rse < 0.0  # non-zero orbital relaxation from a_sr_scf=0 -> a_sr=0.50
     assert np.isfinite(e_fast)
 
+
+def test_sr_r2scan_mgga_and_f32_rpa_and_lr_prune():
+    """Verify native GPU r2SCAN vs PySCF (<1e-10 Eh), sr-r2SCAN limits, lr_prune, FP32 RPA/MP2, and incremental V_xc."""
+    from pyscf import df, dft, gto
+    from loupdft.gto import DensityFit
+    from loupdft.tenxc import TenXC, imaginary_freq_quadrature, laplace_quadrature, prune_auxmol_lr
+
+    mol = gto.M(atom="O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587", basis="cc-pvtz", verbose=0)
+    auxmol = df.addons.make_auxmol(mol, "def2-universal-jkfit")
+    mf = dft.RKS(mol, xc="r2scan").density_fit(auxbasis="def2-universal-jkfit")
+    mf.grids.level = 3
+    mf.conv_tol = 1e-11
+    mf.run()
+    dm = mf.make_rdm1()
+    nocc = mol.nelectron // 2
+    co = mf.mo_coeff[:, :nocc]
+    cv = mf.mo_coeff[:, nocc:]
+    eo = mf.mo_energy[:nocc]
+    ev = mf.mo_energy[nocc:]
+
+    # 1) Native GPU full-range meta-GGA r2SCAN matches PySCF r2SCAN energy & V_xc to <1e-9 Eh
+    fit = DensityFit(mol, auxmol, omega=0.0)
+    fit.set_grid(mf.grids.coords, mf.grids.weights)
+    exc_gpu, nel_gpu, vxc_gpu = fit.vxc(None, "r2scan", 1.0, 1.0, factors=co * np.sqrt(2.0))
+    ni = dft.numint.NumInt()
+    _, exc_ref, vxc_ref = ni.nr_rks(mol, mf.grids, "r2scan", dm)
+    assert abs(exc_gpu - exc_ref) < 1e-9, f"r2SCAN Exc diff {exc_gpu - exc_ref:.3e}"
+    np.testing.assert_allclose(vxc_gpu, vxc_ref, atol=1e-9, rtol=1e-9)
+
+    # 2) sr-r2SCAN mu=0 limit == r2SCAN.
+    e_sr0, _, v_sr0 = fit.vxc(None, "sr_r2scan", 1.0, 1.0, factors=co * np.sqrt(2.0), omega=0.0)
+    assert abs(e_sr0 - exc_gpu) < 1e-12
+    np.testing.assert_allclose(v_sr0, vxc_gpu, atol=1e-12)
+    h2 = gto.M(atom="H 0 0 0; H 0 0 0.7414", basis="cc-pvtz", verbose=0)
+    mf_h2 = dft.RKS(h2, xc="r2scan").run()
+    co_h2 = mf_h2.mo_coeff[:, :1]
+    fit_h2 = DensityFit(h2, df.addons.make_auxmol(h2, "def2-universal-jkfit"), omega=0.0)
+    fit_h2.set_grid(mf_h2.grids.coords, mf_h2.grids.weights)
+    # An unpolarized two-electron single orbital does not have zero correlation.
+    ec_h2, _, _ = fit_h2.vxc(None, "sr_r2scan_drpa", 0.0, 1.0, factors=co_h2 * np.sqrt(2.0), omega=0.42)
+    assert ec_h2 < 0.0 and np.isfinite(ec_h2)
+
+    # 3) Pivoted-Cholesky shell pruning of auxmol_lr matches full K^lr and lr-dRPA to <1e-5 Eh
+    aux_pruned = prune_auxmol_lr(auxmol, 0.42, thr=1e-6)
+    assert aux_pruned.nbas < auxmol.nbas, f"Expected shell pruning: {aux_pruned.nbas} vs {auxmol.nbas}"
+    fit_lr_full = DensityFit(mol, auxmol, omega=0.42, lindep=1e-9)
+    fit_lr_pruned = DensityFit(mol, aux_pruned, omega=0.42, lindep=1e-9)
+    np.testing.assert_allclose(fit_lr_pruned.get_k(dm), fit_lr_full.get_k(dm), atol=5e-6, rtol=5e-6)
+    om, wt = imaginary_freq_quadrature(20, delta_min=float(ev[0] - eo[-1]), delta_max=float(ev[-1] - eo[0]))
+    ec_full, _, _ = fit_lr_full.ri_drpa(co, cv, eo, ev, om, wt, spin_factor=2.0, xring_mode=0)
+    ec_prun, _, _ = fit_lr_pruned.ri_drpa(co, cv, eo, ev, om, wt, spin_factor=2.0, xring_mode=0)
+    assert abs(ec_prun - ec_full) < 1e-5, f"Pruned lr-dRPA diff {ec_prun - ec_full:.3e}"
+
+    # 4) Mixed-precision FP32 SGEMM RPA & Laplace OS-MP2 (ozaki_slices=-1) matches FP64 to <1e-6 Eh
+    ec_f32, _, t_f32 = fit_lr_full.ri_drpa(co, cv, eo, ev, om, wt, spin_factor=2.0, xring_mode=0, ozaki_slices=-1)
+    assert abs(ec_f32 - ec_full) < 1e-6, f"FP32 lr-dRPA diff {ec_f32 - ec_full:.3e}"
+    u_lap, w_lap = laplace_quadrature(10, delta_min=float(ev[0] - eo[-1]))
+    ec_mp2_64, _, _ = fit.ri_drpa(co, cv, eo, ev, u_lap, w_lap, spin_factor=2.0, xring_mode=4)
+    ec_mp2_32, _, _ = fit.ri_drpa(co, cv, eo, ev, u_lap, w_lap, spin_factor=2.0, xring_mode=4, ozaki_slices=-1)
+    assert abs(ec_mp2_32 - ec_mp2_64) < 1e-6, f"FP32 OS-MP2 diff {ec_mp2_32 - ec_mp2_64:.3e}"
+
+    # 5) End-to-end TenXC sr-r2SCAN + lr_prune + rpa_f32 + incremental V_xc matches full FP64 SCF to <2e-5 Eh
+    tx_ref = TenXC(mol, omega=0.42, a_lr_scf=1.0, sr_corr="drpa", sr_x="r2scan", a_sr=0.50, a_sr_scf=0.0,
+                   c_sr_scale=0.50, c_sr_os=0.50, sr_mp2_mode="sr_cross", n_laplace=10, frozen_core=True,
+                   auxbasis="def2-universal-jkfit", grid_level=3, nomega=20, xring="none")
+    e_ref = tx_ref.kernel()
+    tx_fast = TenXC(mol, omega=0.42, a_lr_scf=1.0, sr_corr="drpa", sr_x="r2scan", a_sr=0.50, a_sr_scf=0.0,
+                    c_sr_scale=0.50, c_sr_os=0.50, sr_mp2_mode="sr_cross", n_laplace=10, frozen_core=True,
+                    lr_prune=1e-6, rpa_f32=True, auxbasis="def2-universal-jkfit", grid_level=3,
+                    coarse_grid_level=0, single_switch=1e-2, nomega=20, xring="none")
+    e_fast = tx_fast.kernel()
+    assert tx_ref.converged and tx_fast.converged
+    assert abs(e_fast - e_ref) < 2e-5, f"Fast sr-r2SCAN diff {e_fast - e_ref:.3e}"
+
+
+@pytest.mark.parametrize("kind,x,c", [("sr_r2scan", 1., 0.), ("sr_r2scan", 0., 1.), ("sr_r2scan_drpa", 0., 1.)])
+def test_sr_r2scan_density_and_orbital_derivatives(kind, x, c):
+    """Fixed mu: vary the density scale and rotate an occupied orbital into a virtual."""
+    from pyscf import df, dft, gto, scf
+
+    mol = gto.M(atom="Li 0 0 0; H 0 0 1.6", basis="cc-pvdz", verbose=0)
+    mf = scf.RHF(mol).run()
+    fit = DensityFit(mol, df.addons.make_auxmol(mol, "def2-universal-jkfit"))
+    grid = dft.gen_grid.Grids(mol)
+    grid.level = 1
+    grid.build()
+    fit.set_grid(grid.coords, grid.weights)
+    co = mf.mo_coeff[:, :2] * np.sqrt(2.)
+    cv = mf.mo_coeff[:, 2] * np.sqrt(2.)
+
+    def evaluate(a):
+        return fit.vxc(None, kind, x, c, factors=a, omega=0.42)
+
+    e, _, v = evaluate(co)
+    assert np.isfinite(e) and np.isfinite(v).all()
+    h = 2.e-5
+    fd = (evaluate(co * np.sqrt(1 + h))[0] - evaluate(co * np.sqrt(1 - h))[0]) / (2 * h)
+    np.testing.assert_allclose(fd, np.sum(co * (v @ co)), atol=2.e-8, rtol=1.e-7)
+
+    def rotate(t):
+        a = co.copy()
+        a[:, 1] = co[:, 1] * np.cos(t) + cv * np.sin(t)
+        return a
+
+    fd = (evaluate(rotate(h))[0] - evaluate(rotate(-h))[0]) / (2 * h)
+    np.testing.assert_allclose(fd, 2 * cv @ v @ co[:, 1], atol=2.e-8, rtol=2.e-7)
+
+    # Incremental XC must include the tau term of both the density and the potential.
+    fit.set_xc_mode(1)
+    _, _, v0 = evaluate(co)
+    a = rotate(1.e-3)
+    fit.set_xc_mode(3)
+    ei, _, dv = evaluate((a - co, a + co))
+    fit.set_xc_mode(0)
+    ef, _, vf = evaluate(a)
+    np.testing.assert_allclose(ei, ef, atol=2.e-9, rtol=0)
+    # Mode 3 uses single products on both factors, so the AO difference can be
+    # concentrated in the virtual block. Gate what drives SCF and orbital response
+    # independently, to <1e-9 Eh each, rather than assuming a uniform AO error.
+    z = v0 + dv - vf
+    dm = a @ a.T
+    zds = z @ dm @ mf.get_ovlp()
+    assert abs(zds - zds.T).max() < 1.e-9
+    assert abs(mf.mo_coeff[:, 2:].T @ z @ a).max() < 1.e-9
+    assert abs(z).max() < np.finfo(np.float32).eps
+    fit.set_xc_mode(2)
+    _, _, dv = evaluate(a)
+    np.testing.assert_allclose(v0 + dv, vf, atol=2.e-9, rtol=0)
+    with pytest.raises(RuntimeError, match="GIAO XC"):
+        fit.vxc_giao(kind=kind, factors=co)
+
+
+def test_tau_w_clipping_chain_rule():
+    """An indefinite density gives rho>0 but tau<tau_W at a single grid point."""
+    from pyscf import df, dft, gto
+
+    mol = gto.M(atom="H 0 0 0; H 0 0 0.9", basis="sto-3g", verbose=0)
+    fit = DensityFit(mol, df.addons.make_auxmol(mol, "def2-universal-jkfit"))
+    xyz = np.array([[0.35, 0.15, 0.2]])
+    fit.set_grid(xyz, np.ones(1))
+    dm = np.diag([1., -0.25])
+    phi = dft.numint.eval_ao(mol, xyz, deriv=1)[:, 0, :]
+    rho = phi[0] @ dm @ phi[0]
+    grad = 2 * phi[1:] @ dm @ phi[0]
+    assert rho > 0 and 0.5 * np.sum((phi[1:] @ dm) * phi[1:]) < grad @ grad / (8 * rho)
+    direction = np.array([[0.2, 0.7], [0.7, -0.1]])
+    for x, c in [(1., 0.), (0., 1.)]:
+        def evaluate(t):
+            return fit.vxc(dm + t * direction, "sr_r2scan_drpa", x, c, omega=0.42)
+        v = evaluate(0.)[2]
+        h = 1.e-5
+        fd = (evaluate(h)[0] - evaluate(-h)[0]) / (2 * h)
+        np.testing.assert_allclose(fd, np.sum(direction * v), atol=2.e-10, rtol=2.e-7)
+
+
+def test_tenxc_cam_target_and_scf_consistency():
+    from pyscf import gto
+
+    mol = gto.M(atom="Li 0 0 0; H 0 0 1.6", basis="cc-pvdz", verbose=0)
+    # Equal SR/LR fractions reduce to full-range hybrid exchange independently of omega.
+    tx = TenXC(mol, a_lr_scf=.35, a_sr=.35, sr_x="r2scan", grid_level=1, nomega=8)
+    tx.kernel()
+    co = tx.mo_coeff[:, :2] * np.sqrt(2.)
+    ex, _, vx = tx.fit_j.vxc(None, "r2scan", .65, 0., factors=co)
+    ec, _, vc = tx.fit_j.vxc(None, tx.sr_kind, 0., 1., factors=co, omega=tx.omega)
+    parts = tx._final_parts
+    v, e = tx._veff_closed(co)
+    np.testing.assert_allclose(e, parts["e_j"] + .35 * parts["e_k_full"] + ex + ec, atol=1e-10, rtol=0)
+    np.testing.assert_allclose(v, parts["j"] - .175 * parts["k_full"] + vx + vc, atol=1e-10, rtol=0)
+
+    field = .01 * mol.intor_symmetric("int1e_r")[2]
+    def hook(d, grid):
+        return np.sum(d * field), field
+
+    tx = TenXC(mol, neural_xc_hook=hook, grid_level=1, nomega=8)
+    tx.kernel()
+    assert abs(tx.e_scf - tx.e_base) < 1e-10
+    assert abs(tx.e_c_rse) < 1e-8
+    tx.max_cycle = 1
+    with pytest.raises(RuntimeError, match="did not converge"):
+        tx.kernel()
+    assert not tx.converged and np.isnan(tx.e_tot)
+
+
+def test_one_electron_orbitals_and_repeat_pure_sr(monkeypatch):
+    from pyscf import gto
+
+    ion = gto.M(atom="H 0 0 0; H 0 0 1.2", charge=1, spin=1, basis="cc-pvdz", verbose=0)
+    cheap = TenXC(ion, a_sr_scf=0., a_sr=.5, grid_level=1, nomega=8)
+    base = TenXC(ion, a_sr_scf=0., a_sr=0., grid_level=1, nomega=8)
+    cheap.kernel()
+    base.kernel()
+    assert abs(cheap.e_scf - base.e_scf) < 1.e-10
+    assert abs(cheap.e_base - base.e_base) > 1.e-5
+
+    mol = gto.M(atom="O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587", basis="cc-pvdz", verbose=0)
+    # A standalone local-DF preference must not switch TenXC's J, LR or unpruned SR fits.
+    monkeypatch.setenv("LOUPDFT_GTO_FIT", "local")
+    tx = TenXC(mol, c_sr_os=.5, lr_prune=1e-6, grid_level=1, nomega=8, rpa_f32=True)
+    e = tx.kernel()
+    assert tx.auxmol_lr.nao < tx.auxmol_sr.nao
+    # Independently build the unpruned short-range fit on the same orbitals.
+    from loupdft.tenxc import laplace_quadrature
+    no = mol.nelectron // 2
+    eo, ev = tx.mo_energy[:no], tx.mo_energy[no:]
+    u, w = laplace_quadrature(tx.n_laplace, ev[0] - eo[-1])
+    fit = DensityFit(mol, tx.auxmol_j, fit_method="dense", omega=-tx.omega)
+    ec, _, _ = fit.ri_drpa(tx.mo_coeff[:, :no], tx.mo_coeff[:, no:], eo, ev, u, w,
+                           xring_mode=4, ozaki_slices=-1)
+    assert abs(tx.e_c_sr_os - .5 * ec) < 1.e-9
+    del fit
+    assert abs(tx.kernel() - e) < 1.e-9
+
+
 class _null_ctx:
     def __enter__(self):
         return self
