@@ -724,20 +724,27 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
     ArenaScope s2(ar);
     double* u = ar.alloc<double>(static_cast<i64>(ns) * pblk_ * ns);
     double* bcb = ar.alloc<double>(sbc * pblk_);
-    double* bwb = ar.alloc<double>(sbc * pblk_);
+    // bwb gathers whole unpack blocks (up to 1 GiB) for each product with W: few products of large K
+    const int kcap = std::min(nau, std::max(pblk_, static_cast<int>(kUnpackBytes / (8.0 * sbc)) / pblk_ * pblk_));
+    double* bwb = ar.alloc<double>(sbc * kcap);
+    int g0 = 0;  // first auxiliary function gathered in bwb
     for (int p0 = 0; p0 < nau; p0 += pblk_) {
       const int pb = std::min(pblk_, nau - p0), rows = ns * pb;
       unpack(p0, pb, u);
       gemm(dev_, 'N', 'N', rows, nocc, ns, 1.0, u, rows, co, ns, 0.0, bcb, rows);
       const double* bcc = bcb;
-      double* bw = bwb;
+      double* bw = bwb + static_cast<i64>(p0 - g0) * sbc;
       const i64 rws = rows;
       parallel_for(dev_, sbc * pb, [=] __device__(i64 i) {
         const i64 m = i % ns, o = (i / ns) % nocc, r = i / sbc;
         bw[i] = bcc[m + r * ns + o * rws];
       });
-      gemm(dev_, 'N', 'N', static_cast<int>(sbc), nau, pb, 1.0, bwb, static_cast<int>(sbc), w_ + p0, nau,
-           p0 == 0 ? 0.0 : 1.0, bcp, static_cast<int>(sbc));
+      const int filled = p0 + pb - g0;
+      if (p0 + pb == nau || filled + pblk_ > kcap) {
+        gemm(dev_, 'N', 'N', static_cast<int>(sbc), nau, filled, 1.0, bwb, static_cast<int>(sbc), w_ + g0, nau,
+             g0 == 0 ? 0.0 : 1.0, bcp, static_cast<int>(sbc));
+        g0 = p0 + pb;
+      }
     }
   }
   pt.mark("bcp");
