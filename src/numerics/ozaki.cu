@@ -145,7 +145,7 @@ bool dgemm_ozaki(Device& dev, char op_a, char op_b, int m, int n, int k, double 
   mc = std::min<i64>(mc, m);
   if (mc < std::min(m, 32)) return false;
   if (mc < m) mc = std::max<i64>(32, mc / 32 * 32);
-  const i64 mcp = (mc + 3) / 4 * 4;
+  const i64 mcp = (mc + 15) / 16 * 16;
 
   // op(A)(i, l) = a[i sr + l sl]; op(B)(l, j) = b[j sr + l sl] (as rows j of op(B)^T)
   const i64 a_sr = op_a == 'N' ? 1 : lda, a_sl = op_a == 'N' ? lda : 1;
@@ -156,7 +156,7 @@ bool dgemm_ozaki(Device& dev, char op_a, char op_b, int m, int n, int k, double 
   row_exponents(dev, b, b_sr, b_sl, n, k, f);
   slices_of(dev, b, b_sr, b_sl, n, k, kp, f, s, true, bs);
 
-  int8_t* as = ar.alloc<int8_t>(skp * mcp);  // rows mi .. mcp: padding (INT8 products need m % 4 == 0)
+  int8_t* as = ar.alloc<int8_t>(skp * mcp);  // rows mi .. mcp: padding (INT8 products: m % 16 == 0)
   int* e = ar.alloc<int>(mc);
   int32_t* sum = ar.alloc<int32_t>(mcp * n4);
   double* acc = ar.alloc<double>(mc * n);
@@ -166,7 +166,7 @@ bool dgemm_ozaki(Device& dev, char op_a, char op_b, int m, int n, int k, double 
     const double* ai = a + i0 * a_sr;
     row_exponents(dev, ai, a_sr, a_sl, mi, k, e);
     slices_of(dev, ai, a_sr, a_sl, mi, k, kp, e, s, false, as);
-    const int mi4 = (mi + 3) / 4 * 4;  // the padded rows' sums are never read
+    const int mi4 = (mi + 15) / 16 * 16;  // padded rows (sums never read): cuBLAS 13.4 on sm_89 refuses some m % 16 != 0
     for (int d = 2; d <= s + 1; ++d) {
       const int kk = (d - 1) * kp;
       {
