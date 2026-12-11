@@ -303,6 +303,79 @@ def test_gpu_sr_sos_mp2_matches_canonical_pyscf():
     assert abs(tx_1e.e_c_drpa + tx_1e.e_c_xring) < 1e-11
 
 
+@pytest.mark.parametrize("lo,hi,n,tol", [
+    (.7, .7, 1, 1e-14), (.02, .16, 1, .26), (.2, .200001, 4, 1e-13), (.048, 1.8, 10, 4e-7),
+    (.3, 30., 10, 5e-6), (.001, 10., 24, 2e-8), (1e-6, 1e-6, 96, 1e-13),
+    (1e-5, 10., 96, 1e-9),
+])
+def test_os_denominators_across_active_spectrum(lo, hi, n, tol):
+    from loupdft.tenxc import laplace_quadrature
+
+    u, w = laplace_quadrature(n, lo, hi)
+    assert len(u) == len(w) == n and np.all(u > 0) and np.all(w > 0)
+    d = 2 * np.geomspace(lo, hi, 513)
+    np.testing.assert_allclose(np.exp(-np.outer(d, u)) @ w, 1 / d, rtol=tol, atol=0)
+
+
+@pytest.mark.parametrize("n,ratio,tol", [(1, 1, 1e-14), (1, 8, .34), (96, 1, 1e-13), (96, 1e6, 1e-9)])
+def test_os_frequency_endpoints(n, ratio, tol):
+    d = np.geomspace(1e-5, 1e-5 * ratio, 257)
+    om, w = imaginary_freq_quadrature(n, d[0], d[-1])
+    assert len(om) == len(w) == n and np.all(om > 0) and np.all(w > 0)
+    f = d[:, None] / (d[:, None]**2 + om**2)
+    np.testing.assert_allclose((2 / np.pi) * (f**2 @ w), .5 / d, rtol=tol, atol=0)
+
+
+@pytest.mark.parametrize("bounds", [(0., .1), (1., .9), (1e-10, 2.)])
+def test_unresolved_quadrature_ranges(bounds):
+    from loupdft.tenxc import laplace_quadrature
+
+    for rule in (laplace_quadrature, imaginary_freq_quadrature):
+        with pytest.raises(ValueError, match="delta_min|rounds to 1"):
+            rule(10, *bounds)
+
+
+def test_os_frequency_pair_and_screened_poles():
+    # The same grid supplies mode 3, free LR OS and the RPA logdet. Include unequal gaps.
+    d = np.geomspace(.01, 10., 41)
+    om, w = imaginary_freq_quadrature(20, d[0], d[-1])
+    assert len(om) == len(w) == 20 and np.all(om > 0) and np.all(w > 0)
+    response = d[:, None] / (d[:, None]**2 + om**2)
+    np.testing.assert_allclose((2 / np.pi) * (response * w) @ response.T,
+                               1 / (d[:, None] + d), rtol=3e-7, atol=0)
+    # Integral of log(1+c/(d²+ω²)) - c/(d²+ω²), c=4d in this scalar example.
+    pi = 4 * response
+    integral = (np.log1p(pi) - pi) @ w
+    np.testing.assert_allclose(integral, np.pi * (np.sqrt(d**2 + 4*d) - d - 2), rtol=3e-7, atol=0)
+
+
+@pytest.mark.parametrize("n_laplace", [0, 10])
+def test_stretched_h2_sr_cross_vs_canonical(n_laplace):
+    """A small-gap full-minus-LR cancellation, independently summed over RI transitions."""
+    from pyscf import df, gto
+
+    mol = gto.M(atom="H 0 0 0; H 0 0 11", basis="def2-SVP", verbose=0)
+    tx = TenXC(mol, sr_x="r2scan", a_sr=.5, a_sr_scf=0., c_sr_scale=.5, c_sr_os=.5,
+               sr_mp2_mode="sr_cross", nomega=20, n_laplace=n_laplace, lr_prune=1e-6)
+    tx.kernel()
+    gaps = tx.mo_energy[1:] - tx.mo_energy[0]
+
+    def canonical(aux, omega, cutoff):
+        with mol.with_range_coulomb(omega), aux.with_range_coulomb(omega):
+            metric = aux.intor("int2c2e")
+            three = df.incore.aux_e2(mol, aux, intor="int3c2e")
+        eig, v = np.linalg.eigh(metric)
+        keep = eig > cutoff
+        ia = np.einsum("i,ja,ijP->aP", tx.mo_coeff[:, 0], tx.mo_coeff[:, 1:], three)
+        b = (ia @ v[:, keep]) / np.sqrt(eig[keep])
+        return -np.sum((b @ b.T)**2 / (gaps[:, None] + gaps))
+
+    lr = canonical(tx.auxmol_lr, tx.omega, tx.lindep_lr)
+    full = canonical(tx.auxmol_j, 0., 1e-10)
+    assert abs(tx.e_c_os_lr - lr) < 1e-9
+    assert abs(tx.e_c_sr_os - .5 * (full - lr)) < 1e-8
+
+
 def test_tenxc_v3_fast_upgrades():
     """Verify smooth-kernel compression, free ec_os_mp2, Laplace/kappa-OS-MP2, sr_cross, frozen_core, and a_sr_scf=0."""
     from pyscf import df, gto, scf
@@ -337,11 +410,11 @@ def test_tenxc_v3_fast_upgrades():
     # 2) Free ec_os_mp2 from mode 0 matches frequency mode 3 AND Laplace mode 4 to <1e-8 Eh
     ec_os_m3, _, _ = fit_full.ri_drpa(co, cv, eo, ev, om, wt, spin_factor=2.0, xring_mode=3)
     assert abs(t_full["ec_os_mp2"] - ec_os_m3) < 1e-12
-    u_lap, w_lap = laplace_quadrature(12, delta_min=float(ev[0] - eo[-1]))
+    u_lap, w_lap = laplace_quadrature(12, ev[0] - eo[-1], ev[-1] - eo[0])
     ec_os_lap, _, _ = fit_full.ri_drpa(co, cv, eo, ev, u_lap, w_lap, spin_factor=2.0, xring_mode=4)
     assert abs(ec_os_lap - ec_os_m3) < 1e-8, f"Laplace vs freq OS-MP2 diff {ec_os_lap - ec_os_m3:.3e}"
 
-    # 3) Exact finite-interval Lee-Head-Gordon kappa-OS-MP2 (5+5=10 nodes) vs canonical MO reference to <1e-10 Eh
+    # 3) Finite-interval Lee-Head-Gordon kappa-OS-MP2 vs canonical MO reference.
     kappa = 1.45
     u_kap, w_kap = kappa_laplace_quadrature(5, kappa=kappa)
     fit_j = DensityFit(mol, auxmol, omega=0.0)
@@ -426,7 +499,7 @@ def test_sr_r2scan_mgga_and_f32_rpa_and_lr_prune():
     # 4) Mixed-precision FP32 SGEMM RPA & Laplace OS-MP2 (ozaki_slices=-1) matches FP64 to <1e-6 Eh
     ec_f32, _, t_f32 = fit_lr_full.ri_drpa(co, cv, eo, ev, om, wt, spin_factor=2.0, xring_mode=0, ozaki_slices=-1)
     assert abs(ec_f32 - ec_full) < 1e-6, f"FP32 lr-dRPA diff {ec_f32 - ec_full:.3e}"
-    u_lap, w_lap = laplace_quadrature(10, delta_min=float(ev[0] - eo[-1]))
+    u_lap, w_lap = laplace_quadrature(10, ev[0] - eo[-1], ev[-1] - eo[0])
     ec_mp2_64, _, _ = fit.ri_drpa(co, cv, eo, ev, u_lap, w_lap, spin_factor=2.0, xring_mode=4)
     ec_mp2_32, _, _ = fit.ri_drpa(co, cv, eo, ev, u_lap, w_lap, spin_factor=2.0, xring_mode=4, ozaki_slices=-1)
     assert abs(ec_mp2_32 - ec_mp2_64) < 1e-6, f"FP32 OS-MP2 diff {ec_mp2_32 - ec_mp2_64:.3e}"
@@ -573,7 +646,7 @@ def test_one_electron_orbitals_and_repeat_pure_sr():
     from loupdft.tenxc import laplace_quadrature
     no = mol.nelectron // 2
     eo, ev = tx.mo_energy[:no], tx.mo_energy[no:]
-    u, w = laplace_quadrature(tx.n_laplace, ev[0] - eo[-1])
+    u, w = laplace_quadrature(tx.n_laplace, ev[0] - eo[-1], ev[-1] - eo[0])
     fit = DensityFit(mol, tx.auxmol_j, omega=-tx.omega)
     ec, _, _ = fit.ri_drpa(tx.mo_coeff[:, :no], tx.mo_coeff[:, no:], eo, ev, u, w,
                            xring_mode=4, ozaki_slices=-1)

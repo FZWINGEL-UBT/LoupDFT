@@ -24,16 +24,46 @@ import time
 import numpy as np
 
 
+def _gap_ratio(n, lo, hi):
+    if not isinstance(n, (int, np.integer)) or n < 1 or not 0 < lo <= hi < np.inf:
+        raise ValueError("quadrature requires a positive integer point count and finite 0 < delta_min <= delta_max")
+    return float(hi) / float(lo)
+
+
+def _elliptic_grid(n, ratio, *, midpoint):
+    """Jacobi grid with k'=1/ratio.
+    K=K(1−k'²) in parameter notation, asymptotically log(4/k'); see DLMF §19.12.
+    Reflect about K/2 via DLMF §22.4 to avoid loss of precision close to K.
+    """
+    from scipy.special import ellipj, ellipkm1
+
+    m1 = (1. / ratio) ** 2
+    m = 1. - m1
+    if m == 1.:
+        raise ValueError("excitation gap ratio too wide for the elliptic grid: parameter rounds to 1")
+    length = ellipkm1(m1)
+    p = (np.arange(n) + 0.5) / n if midpoint else np.linspace(0., 1., n)
+    sn, cn, dn, _ = ellipj(length * np.minimum(p, 1. - p), m)
+    return length, p <= .5, sn, cn, dn
+
+
 def imaginary_freq_quadrature(nomega: int = 24, delta_min: float = 0.1, delta_max: float = 20.0):
-    """Modified Gauss-Legendre quadrature on [0, inf) for imaginary-frequency RPA integration
-    (Eshuis, Yarkony & Furche, J. Chem. Phys. 132, 234114 (2010), Eq. 20):
-        omega(x) = a * (1 + x) / (1 - x),   d omega / dx = 2 a / (1 - x)^2,
-    with scale a = sqrt(delta_min * delta_max); convergence depends on the excitation spectrum."""
-    x, w = np.polynomial.legendre.leggauss(nomega)
-    a = float(np.sqrt(max(delta_min, 1e-3) * max(delta_max, 0.5)))
-    one_m_x = 1.0 - x
-    omegas = a * (1.0 + x) / one_m_x
-    weights = w * (2.0 * a) / (one_m_x * one_m_x)
+    """Positive midpoint rule on [0, K] with omega = lo sn(u)/cn(u), omega' = lo dn(u)/cn²(u).
+    Maps the low and high poles of the imaginary-frequency response to comparable scales.
+    Allow a factor two above the largest bare gap for collective modes (not a spectral bound).
+    See DLMF §§22.4, 22.13 and Eshuis et al., JCP 132, 234114 (2010) for the RPA integral.
+    """
+    ratio = _gap_ratio(nomega, delta_min, delta_max)
+    if nomega == 1:
+        # One pole: equalize endpoint values of g(x)=x³/(x²+s)², x=d/dmin.
+        # Its maximum is at sqrt(3s); balance the two relative errors for OS.
+        s = ratio**1.5 / (ratio + np.sqrt(ratio) + 1.)
+        w = (np.pi / 2) / ((1. + s)**-2 + 9. / (16. * np.sqrt(3. * s)))
+        return np.array([delta_min * np.sqrt(s)]), np.array([delta_min * w])
+    length, lower, sn, cn, dn = _elliptic_grid(nomega, 2. * ratio, midpoint=True)
+    lo, hi = delta_min, 2. * delta_max
+    omegas = np.where(lower, lo * sn / cn, hi * cn / sn)
+    weights = (length / nomega) * dn * np.where(lower, lo / cn**2, hi / sn**2)
     return omegas, weights
 
 
@@ -73,16 +103,41 @@ def compute_rse_spin(f_target: np.ndarray, c: np.ndarray, nocc: int) -> tuple[fl
     e2, einf = compute_rse_closed_shell(f_target, c, nocc)
     return 0.5 * e2, 0.5 * einf
 
-def laplace_quadrature(npoints: int = 10, delta_min: float = 0.2):
-    """Mapped Gauss-Legendre Laplace quadrature on [0, inf) for OS-MP2: int_0^inf exp(-u * d) du.
-    Map u(t) = s * (1 + t) / (1 - t) on t in [-1, 1] with s = 1 / (2 * delta_min).
-    Returns (nodes, weights) such that sum_q w_q exp(-u_q * (d_ia + d_jb)) = 1 / (d_ia + d_jb).
+def laplace_quadrature(npoints: int = 10, delta_min: float = 0.2, delta_max: float | None = None):
+    """Positive exponential sum for 1/D on [2 delta_min, 2 delta_max], D = d_ia + d_jb.
+    Without an upper gap estimate assume at least 20 Ha. The kernel supplies both active bounds.
+
+    Project multiplication by time onto orthonormal decaying exponentials, the spectral
+    quadrature idea of Golub & Welsch (Math. Comp. 23, 221, 1969) in a non-polynomial basis.
+    The inverse-dn rates span both active bounds on the Jacobi grid (DLMF §§22.4, 22.5).
+    This is an approximation, not a minimax fit. Equal rates give Gauss-Laguerre.
     """
-    t, w = np.polynomial.legendre.leggauss(npoints)
-    s = 0.5 / max(delta_min, 0.05)
-    u = s * (1.0 + t) / (1.0 - t)
-    du_dt = 2.0 * s / ((1.0 - t) ** 2)
-    return np.ascontiguousarray(u, float), np.ascontiguousarray(w * du_dt, float)
+    from scipy.linalg import solve_continuous_lyapunov
+
+    if delta_max is None:
+        delta_max = max(20., delta_min)
+    ratio = _gap_ratio(npoints, delta_min, delta_max)
+    if npoints == 1:
+        # For x=D/(2 dmin), equalize x exp(-t x) at 1 and ratio, then balance
+        # the endpoint and peak (x=1/t) errors. One node cannot resolve a broad range.
+        t = np.log(ratio) / (ratio - 1.) if ratio > 1. else 1.
+        w = 2. / (np.exp(-t) + 1. / (np.e * t))
+        return np.array([t / (2. * delta_min)]), np.array([w / (2. * delta_min)])
+    _, lower, _, _, dn = _elliptic_grid(npoints, ratio, midpoint=False)
+    rates = np.where(lower, 1. / dn, dn * ratio)
+    # Anchor at the smallest gap. At high order the longest time grows on the
+    # Laguerre scale (~4n at equal rates); keep rates[0]*t near or below 64
+    # to avoid magnifying roundoff in squared eigenvector components by >exp(64).
+    rates[0] = min(1., 16. / np.sum(1. / rates))
+    b = np.sqrt(rates)
+    a = np.tril(np.outer(b, b), -1) + np.diag(.5 * rates)
+    # f(t) = exp(-A t)b, A+Aᵀ=bbᵀ ⇒ ∫ffᵀ dt=I. Integration by parts gives
+    # AM+MAᵀ=I for M=∫t ffᵀ dt, without forming an ill-conditioned Cauchy Gramian.
+    moment = solve_continuous_lyapunov(a, np.eye(npoints))
+    t, v = np.linalg.eigh(moment)
+    # f₀² = rates[0] exp(-rates[0] t); rescale t = 2 delta_min u.
+    w = v[0]**2 * np.exp(rates[0] * t) / rates[0]
+    return t / (2. * delta_min), w / (2. * delta_min)
 
 
 def kappa_laplace_quadrature(n_half: int = 6, kappa: float = 1.45):
@@ -199,7 +254,10 @@ class TenXC:
     single_switch : float or None
         Optional FP32 early SCF threshold (Lesson 1: 1e-4, then FP64 ref + polar-aligned FP32 delta).
     nomega : int
-        Number of imaginary-frequency Gauss-Legendre nodes (default 24).
+        Number of imaginary-frequency nodes (default 24).
+    n_laplace : int
+        Number of unregularized OS exponential nodes (default 10); zero uses frequency nodes.
+        With kappa > 0 the separate finite-interval rule uses two panels.
     xring : str
         Exchange-ring correction: "none" (pure lr-dRPA), "sosex" (AC-SOSEX, all-order 1-el exact),
         or "axk" (Bates-Furche AXK).
@@ -707,7 +765,7 @@ class TenXC:
             raise ValueError("TenXC correlation requires virtual orbitals and a positive excitation gap")
         dmin = float(ev[0] - eo_corr[-1])
         dmax = float(ev[-1] - eo_corr[0])
-        omegas, weights = imaginary_freq_quadrature(self.nomega, delta_min=max(dmin, 0.05), delta_max=max(dmax, 1.0))
+        omegas, weights = imaginary_freq_quadrature(self.nomega, dmin, dmax)
         xmode = self._XRING_MODES[self.xring]
         rpa_slices = -1 if (self.rpa_f32 and xmode == 0) else self.rpa_ozaki_slices
         mp2_slices = -1 if self.rpa_f32 else self.rpa_ozaki_slices
@@ -729,7 +787,7 @@ class TenXC:
                 u_nodes, u_weights = kappa_laplace_quadrature(max(4, self.n_laplace // 2), kappa=self.kappa)
                 mp2_mode = 4
             elif self.n_laplace > 0:
-                u_nodes, u_weights = laplace_quadrature(self.n_laplace, delta_min=max(dmin, 0.05))
+                u_nodes, u_weights = laplace_quadrature(self.n_laplace, dmin, dmax)
                 mp2_mode = 4
             else:
                 u_nodes, u_weights = omegas, weights
