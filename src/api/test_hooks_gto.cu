@@ -61,6 +61,7 @@ int ldft_test_gto_3c(int nbas, int nauxbas, const int* shell_int, const double* 
     for (int a = 0; a < nbas; ++a)
       for (int b = 0; b < nbas; ++b)
         for (int c = nbas; c < ns; ++c) tr.push_back({a, b, c});
+    const int nsmall = gto::order_small_first(tr, sh);
     const std::vector<double> tab = gto::build_rys_table();
     auto& ar = dev.arena();
     auto* d_sh = ar.alloc<gto::Shell>(ns);
@@ -75,7 +76,8 @@ int ldft_test_gto_3c(int nbas, int nauxbas, const int* shell_int, const double* 
     dev.upload(d_e, exps, nprim_total * sizeof(double));
     dev.upload(d_c, coefs, nprim_total * sizeof(double));
     dev.upload(d_tab, tab.data(), tab.size() * sizeof(double));
-    gto::coulomb_3c(dev, d_sh, d_e, d_c, d_tab, d_tr, static_cast<int>(tr.size()), d_out, static_cast<i64>(nao) * naux, naux, 1);
+    gto::coulomb_3c(dev, d_sh, d_e, d_c, d_tab, d_tr, static_cast<int>(tr.size()), d_out, static_cast<i64>(nao) * naux, naux, 1,
+                    false, nsmall);
     dev.download(out, d_out, n * sizeof(double));
   });
 }
