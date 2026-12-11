@@ -135,11 +135,12 @@ bool dgemm_ozaki(Device& dev, char op_a, char op_b, int m, int n, int k, double 
   auto& ar = dev.arena();
   ArenaScope sc(ar);
   const i64 skp = static_cast<i64>(s) * kp;
-  const std::size_t fixed = static_cast<std::size_t>(skp * n + 4LL * n + 4096);
+  const int n4 = (n + 3) / 4 * 4;  // INT8 products want n % 4 == 0 too (cuBLAS 13.4 on sm_89): zero columns
+  const std::size_t fixed = static_cast<std::size_t>(skp * n4 + 4LL * n + 4096);
   const std::size_t room = ar.capacity() - ar.used();
   if (room < fixed) return false;
   // per row of a chunk of C: its slices, int32 sums, the FP64 accumulator, the exponent
-  const double per_row = static_cast<double>(skp) + 4.0 * n + 8.0 * n + 4.0 + 64.0;
+  const double per_row = static_cast<double>(skp) + 4.0 * n4 + 8.0 * n + 4.0 + 64.0;
   i64 mc = static_cast<i64>(0.9 * static_cast<double>(room - fixed) / per_row);
   mc = std::min<i64>(mc, m);
   if (mc < std::min(m, 32)) return false;
@@ -149,14 +150,15 @@ bool dgemm_ozaki(Device& dev, char op_a, char op_b, int m, int n, int k, double 
   // op(A)(i, l) = a[i sr + l sl]; op(B)(l, j) = b[j sr + l sl] (as rows j of op(B)^T)
   const i64 a_sr = op_a == 'N' ? 1 : lda, a_sl = op_a == 'N' ? lda : 1;
   const i64 b_sr = op_b == 'N' ? ldb : 1, b_sl = op_b == 'N' ? 1 : ldb;
-  int8_t* bs = ar.alloc<int8_t>(skp * n);
+  int8_t* bs = ar.alloc<int8_t>(skp * n4);
+  if (n4 > n) dev.zero(bs + skp * n, static_cast<std::size_t>(skp * (n4 - n)));
   int* f = ar.alloc<int>(n);
   row_exponents(dev, b, b_sr, b_sl, n, k, f);
   slices_of(dev, b, b_sr, b_sl, n, k, kp, f, s, true, bs);
 
   int8_t* as = ar.alloc<int8_t>(skp * mcp);  // rows mi .. mcp: padding (INT8 products need m % 4 == 0)
   int* e = ar.alloc<int>(mc);
-  int32_t* sum = ar.alloc<int32_t>(mcp * n);
+  int32_t* sum = ar.alloc<int32_t>(mcp * n4);
   double* acc = ar.alloc<double>(mc * n);
   const int32_t one = 1, zero = 0;
   for (i64 i0 = 0; i0 < m; i0 += mc) {
@@ -169,7 +171,7 @@ bool dgemm_ozaki(Device& dev, char op_a, char op_b, int m, int n, int k, double 
       const int kk = (d - 1) * kp;
       {
         const cublasStatus_t st =
-            cublasGemmEx(dev.blas(), CUBLAS_OP_T, CUBLAS_OP_N, mi4, n, kk, &one, as, CUDA_R_8I, static_cast<int>(skp),
+            cublasGemmEx(dev.blas(), CUBLAS_OP_T, CUBLAS_OP_N, mi4, n4, kk, &one, as, CUDA_R_8I, static_cast<int>(skp),
                          bs + static_cast<i64>(s - d + 1) * kp, CUDA_R_8I, static_cast<int>(skp), &zero, sum,
                          CUDA_R_32I, static_cast<int>(mcp), CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
         // a shape the INT8 kernels refuse before anything reached C: the caller takes DGEMM
