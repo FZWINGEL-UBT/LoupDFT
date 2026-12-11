@@ -189,3 +189,49 @@ def test_nmr_group_ultrasoft_and_paw(kind):
             s.scf(**TIGHT)
             out.append(s.nmr(q=0.01))
     _nmr_close(*out)
+
+
+# ---- one k-point, the bands split (stage B): every GPU holds all of it, the transforms are divided ----
+
+def _gamma(case):
+    k, w = util.monkhorst_pack(1, 1, 1)
+    if case == "au2_us":
+        st = dict(cell=5.7525 * np.eye(3), species=[util.upf("Au_us")], atom_species=[0, 0],
+                  frac=np.array([[0, 0, 0], [0.52, 0.47, 0.5]]))
+        return st, dict(kpts=k, weights=w, symmetry=False, ecut=12.5, ecut_rho=100.0, xc="lda_pz", nbands=18,
+                        smearing="marzari-vanderbilt"), {"smearing_width": 0.02}
+    return (util.triclinic_sio(), dict(kpts=k, weights=w, symmetry=False, ecut=12.0, xc="pbe", nbands=14), {})
+
+
+BAND_CASES = {
+    # real wavefunctions on the half sphere (two bands to a transform), mixed-precision LOBPCG
+    "sio_real": ("sio", {}),
+    # complex wavefunctions at Gamma
+    "sio_complex": ("sio", dict(real_gamma=0)),
+    # spin: two channels per band range
+    "sio_spin": ("sio", dict(nspin=2, smearing="gaussian")),
+    "sio_davidson": ("sio", dict(real_gamma=0, eigensolver="davidson", precision="double")),
+    "sio_chefsi": ("sio", dict(eigensolver="chefsi")),
+    # ultrasoft on a dual grid, smearing
+    "au2_us": ("au2_us", {}),
+}
+
+
+@pytest.mark.parametrize("name", list(BAND_CASES))
+def test_band_split_gives_the_one_gpu_results(name):
+    case, extra = BAND_CASES[name]
+    geometry, build, scf = _gamma(case)
+    build = dict(build, **extra)
+    scf = dict(scf, **({"smearing_width": 0.01, "start_mag:0": 0.3} if build.get("nspin") == 2 else {}))
+    one = run(geometry, build, scf)
+    many = run(geometry, build, scf, gpus=G2 if name != "sio_real" else G3)
+    compare(one, many)
+
+
+def test_band_split_is_chosen_for_one_k_point():
+    geometry, build, _ = _gamma("sio")
+    with System(**geometry, **build, gpus=G2) as s:
+        assert s.get_i("ngpu") == 2 and s.nk == 1
+        s.scf(**TIGHT)
+    with pytest.raises(LoupDFTError, match="one k-point only"):
+        System(**util.silicon(), ecut=8.0, kpts=[[0, 0, 0], [0.5, 0, 0]], gpus=G2, gpu_split="bands")

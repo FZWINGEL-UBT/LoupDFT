@@ -37,7 +37,7 @@ bool build_time_key(const std::string& key) {
                                       "fft_prune", "fft_fused", "sym_orbits", "xc_orbits", "rho_real_fft", "table_cache", "search_metric",
                                       "conj_reuse", "tail_metric", "tail_gram", "fft_coop", "tail_rot",
                                       "tail_ortho", "paw_device", "paw_device_share", "rs_projectors", "rs_mask", "hubbard_projectors", "nmr",
-                                      "gpus", "ngpu"};
+                                      "gpus", "ngpu", "gpu_split"};
   for (const char* n : names)
     if (key == n) return true;
   return key.rfind("hubbard_u:", 0) == 0 || key.rfind("hubbard_shell:", 0) == 0;
@@ -252,6 +252,10 @@ void System::set_s(const std::string& key, const std::string& v) {
     (void)parse_gpu_list(v);  // (checked now)
     params.gpus = v;
   }
+  else if (key == "gpu_split") {
+    LDFT_REQUIRE(v == "auto" || v == "k" || v == "bands", "gpu_split: auto, k or bands (got " << v << ")");
+    params.gpu_split = v;
+  }
   else if (key.rfind("hubbard_shell:", 0) == 0) {
     const std::size_t i = std::stoul(key.substr(14));
     if (hubbard_shell.size() <= i) hubbard_shell.resize(i + 1);
@@ -455,7 +459,7 @@ void System::on_ranks(const std::function<void(System&)>& f) {
 }
 
 std::vector<double> System::own_channels(const std::vector<double>& v, int per) const {
-  if (!comm) return v;
+  if (!kpar()) return v;
   const int nall = kslice.nk_all, nk = basis->nk(), ns = params.nspin;
   LDFT_REQUIRE(v.size() == static_cast<std::size_t>(ns) * nall * per, "own_channels: wrong size");
   std::vector<double> out(static_cast<std::size_t>(ns) * nk * per);
@@ -467,13 +471,13 @@ std::vector<double> System::own_channels(const std::vector<double>& v, int per) 
 }
 
 void System::reduce_terms(ForceTerms& f) {
-  if (!comm) return;
+  if (!kpar()) return;
   for (auto* v : {&f.ewald, &f.local, &f.core, &f.nonlocal, &f.hubbard, &f.augmentation, &f.total})
     if (!v->empty()) comm->allreduce(&(*v)[0][0], 3 * v->size());
 }
 
 void System::reduce_terms(StressTerms& t) {
-  if (!comm) return;
+  if (!kpar()) return;
   for (auto* m : {&t.kinetic, &t.hartree, &t.local, &t.xc, &t.core, &t.nonlocal, &t.hubbard, &t.augmentation,
                   &t.ewald, &t.total})
     comm->allreduce(&m->m[0][0], 9);
@@ -544,12 +548,20 @@ void System::commit_rank() {
   kfrac_all = kfrac;
   kweight_all = kweight;
   double kweight_sum = 1.0;
-  if (comm) {
+  band_split = comm && (params.gpu_split == "bands" ||
+                        (params.gpu_split == "auto" && static_cast<int>(kfrac.size()) < comm->size()));
+  if (band_split) {
+    // several GPUs on one k-point: every rank holds all of it, the bands' transforms are split (stage B)
+    LDFT_REQUIRE(kfrac.size() == 1, "several GPUs: " << kfrac.size() << " k-points for " << comm->size()
+                                                     << " GPUs (the bands are split for one k-point only; with "
+                                                        "several, give each GPU a k-point of its own)");
+    kslice.nk_all = 1;
+    kslice.k_first = 0;
+  } else if (comm) {
     // several GPUs: this rank's slice of the k-points (rank q: [nk q / G, nk (q + 1) / G)), with their weights
     const int nall = static_cast<int>(kfrac.size()), g = comm->size(), r = comm->rank();
     LDFT_REQUIRE(nall >= g, "several GPUs: " << nall << " k-points for " << g
-                                             << " GPUs (each GPU needs a k-point of its own; band and plane-wave "
-                                                "distribution is not built yet)");
+                                             << " GPUs (each GPU needs a k-point of its own)");
     const int k0 = static_cast<int>(static_cast<long long>(nall) * r / g);
     const int k1 = static_cast<int>(static_cast<long long>(nall) * (r + 1) / g);
     kfrac.assign(kfrac_all.begin() + k0, kfrac_all.begin() + k1);
@@ -827,7 +839,10 @@ void System::commit_rank() {
                                            augmentation.get(), ultrasoft ? &scf_nonlocal() : nullptr, demote,
                                            paw.get());
   if (windows) scf_driver->set_kwindows(kwindows.get());
-  if (comm) {
+  if (band_split) {
+    scf_ham().set_band_split(comm);
+    scf_driver->set_band_comm(comm);
+  } else if (comm) {
     // several GPUs: the plane waves of every k-point (the random start's stream), the solvers' slice
     std::vector<double> mine;
     for (int k = 0; k < basis->nk(); ++k) mine.push_back(static_cast<double>(basis->sphere(k).n()));
@@ -1073,20 +1088,20 @@ void System::derivatives_rank(bool want_forces, bool want_stress) {
     }
     scf_nonlocal().set_dmat(dmat);
     augmentation->becsum(davidson->psi(), scf_driver->d_weights(), nbands, bec);
-    if (comm) comm->allreduce(bec);
+    if (kpar()) comm->allreduce(bec);
     const std::vector<double> eps = own_channels(last_scf.eigenvalues, nbands);
     double* d_eps = dev->arena().alloc<double>(eps.size());
     dev->upload(d_eps, eps.data(), eps.size() * sizeof(double));
     UltrasoftState us{augmentation.get(), veff, &bec, d_eps};
     if (want_forces) {
       if (!forces) forces = std::make_unique<Forces>(*dev, *grid, *ions, *potential, scf_ham(), *atoms, *tables);
-      forces->set_waves_only(comm && comm->rank() > 0);
+      forces->set_waves_only(kpar() && comm->rank() > 0);
       last_forces = forces->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau(), &us);
       reduce_terms(last_forces);
     }
     if (want_stress) {
       if (!stress) stress = std::make_unique<Stress>(*dev, *grid, *ions, *potential, scf_ham(), *atoms, *tables);
-      stress->set_waves_only(comm && comm->rank() > 0);
+      stress->set_waves_only(kpar() && comm->rank() > 0);
       last_stress =
           stress->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau(), nullptr, &us);
       reduce_terms(last_stress);
@@ -1142,7 +1157,7 @@ void System::derivatives_rank(bool want_forces, bool want_stress) {
   if (want_forces) {
     if (!forces) forces = std::make_unique<Forces>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
     forces->set_single_adjoints(single_adjoints);
-    forces->set_waves_only(comm && comm->rank() > 0);
+    forces->set_waves_only(kpar() && comm->rank() > 0);
     last_forces = forces->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(),
                                   scf_driver->tau(), nullptr, share);
     reduce_terms(last_forces);
@@ -1153,7 +1168,7 @@ void System::derivatives_rank(bool want_forces, bool want_stress) {
   }
   if (want_stress) {
     if (!stress) stress = std::make_unique<Stress>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
-    stress->set_waves_only(comm && comm->rank() > 0);
+    stress->set_waves_only(kpar() && comm->rank() > 0);
     last_stress = stress->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(),
                                   scf_driver->tau(), share);
     reduce_terms(last_stress);

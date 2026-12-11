@@ -25,7 +25,8 @@ using nccl_all_reduce_t = int (*)(const void*, void*, std::size_t, int, int, ncc
 using nccl_broadcast_t = int (*)(const void*, void*, std::size_t, int, int, ncclComm_t, void*);
 using nccl_destroy_t = int (*)(ncclComm_t);
 using nccl_error_t = const char* (*)(int);
-constexpr int kNcclFloat64 = 8, kNcclSum = 0;
+using nccl_group_t = int (*)();
+constexpr int kNcclInt8 = 0, kNcclFloat64 = 8, kNcclSum = 0;
 
 struct NcclLib {
   void* handle = nullptr;
@@ -34,6 +35,7 @@ struct NcclLib {
   nccl_broadcast_t broadcast = nullptr;
   nccl_destroy_t destroy = nullptr;
   nccl_error_t error = nullptr;
+  nccl_group_t group_start = nullptr, group_end = nullptr;
   std::string name;
 };
 
@@ -57,8 +59,10 @@ const NcclLib* nccl_lib() {
       l->broadcast = reinterpret_cast<nccl_broadcast_t>(dlsym(h, "ncclBroadcast"));
       l->destroy = reinterpret_cast<nccl_destroy_t>(dlsym(h, "ncclCommDestroy"));
       l->error = reinterpret_cast<nccl_error_t>(dlsym(h, "ncclGetErrorString"));
+      l->group_start = reinterpret_cast<nccl_group_t>(dlsym(h, "ncclGroupStart"));
+      l->group_end = reinterpret_cast<nccl_group_t>(dlsym(h, "ncclGroupEnd"));
       l->name = label;
-      if (l->init_all && l->all_reduce && l->broadcast && l->destroy) return l;
+      if (l->init_all && l->all_reduce && l->broadcast && l->destroy && l->group_start && l->group_end) return l;
       delete l;
       dlclose(h);
     }
@@ -357,6 +361,38 @@ void Comm::broadcast_device(double* d, i64 n, int root) {
     LDFT_CUDA(gpuMemcpyPeerAsync(d, dev_->id(), g.slot[root], g.gpu[root], n * sizeof(double), dev_->stream()));
     dev_->sync();
   }
+  barrier();
+}
+
+void Comm::allgather_device(void* d, const std::vector<Segment>& segments) {
+  CommGroup& g = *g_;
+  if (g.n == 1 || segments.empty()) return;
+  if (!g.device_ready) setup_device();
+  char* base = static_cast<char*>(d);
+  if (g.lib) {
+    int st = g.lib->group_start();
+    for (const Segment& s : segments)
+      if (st == 0 && s.bytes > 0)
+        st = g.lib->broadcast(base + s.offset, base + s.offset, s.bytes, kNcclInt8, s.owner, g.nccl[rank_],
+                              dev_->stream());
+    const int st2 = g.lib->group_end();
+    LDFT_REQUIRE(st == 0 && st2 == 0,
+                 g.backend << " all-gather failed: " << (g.lib->error ? g.lib->error(st ? st : st2) : "?"));
+    return;
+  }
+  std::size_t total = 0;
+  for (const Segment& s : segments) total = std::max(total, s.offset + s.bytes);
+  dev_->sync();
+  g.slot[rank_] = d;
+  g.slot_n[rank_] = total;
+  barrier();
+  for (const Segment& s : segments) {
+    if (s.owner == rank_ || s.bytes == 0) continue;
+    LDFT_REQUIRE(g.slot_n[s.owner] == total, "device all-gather layouts differ between ranks");
+    LDFT_CUDA(gpuMemcpyPeerAsync(base + s.offset, dev_->id(), static_cast<const char*>(g.slot[s.owner]) + s.offset,
+                                 g.gpu[s.owner], s.bytes, dev_->stream()));
+  }
+  dev_->sync();
   barrier();
 }
 

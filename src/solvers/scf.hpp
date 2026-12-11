@@ -408,6 +408,10 @@ class ScfDriver {
   // eigenvalues are gathered, the output density, becsum and Hubbard occupations summed over the group;
   // the rest of each step runs on every rank on the same data. Null: one GPU.
   void set_comm(Comm* comm, const KSlice* slice, std::vector<double> kweight_all);
+  // Several GPUs splitting the bands of one k-point (stage B): every rank holds all wavefunctions and runs
+  // the whole step; the Hamiltonian's products and the density builder are split over the bands (their
+  // set_band_split), and the partial densities summed here.
+  void set_band_comm(Comm* comm);
  private:
   KWindows* kw_ = nullptr;
   Comm* comm_ = nullptr;

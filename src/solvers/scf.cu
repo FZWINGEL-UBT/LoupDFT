@@ -446,8 +446,8 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
   const int ng = grid_.ng(), nspin = nspin_;
   // (k-point windows: all k-points, not the window's the Hamiltonian stands at)
   // (several GPUs: all k-points; the solvers and the density builder hold this rank's)
-  const int nk = kw_ ? kw_->nk() : comm_ ? slice_->nk_all : ham_.basis().nk(), nks = nspin * nk, nb = davidson_.nband();
-  const std::vector<double>& kweight = kw_ ? kw_->kweight() : comm_ ? kweight_all_ : ham_.basis().kweight();
+  const int nk = kw_ ? kw_->nk() : slice_ ? slice_->nk_all : ham_.basis().nk(), nks = nspin * nk, nb = davidson_.nband();
+  const std::vector<double>& kweight = kw_ ? kw_->kweight() : slice_ ? kweight_all_ : ham_.basis().kweight();
   LDFT_REQUIRE(!kw_ || (!aug_ && !hubbard_ && !solver32_ && opt_in.restart_xl_steps >= 0),
                "k-point windows: norm-conserving data sets in double precision, without DFT+U");
   const double vol = grid_.basis().lattice().volume();
@@ -704,7 +704,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     EigenOptions dopt;
     dopt.nconv = nconv;
     if (!eig_weight.empty()) dopt.weights = &eig_weight;
-    if (comm_ && !eig_weight.empty()) {
+    if (slice_ && !eig_weight.empty()) {
       eig_weight_own = own_channels(eig_weight, nb);
       dopt.weights = &eig_weight_own;
     }
@@ -754,8 +754,8 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     for (int more = 0; it == 1 && cold && more < 6 && dres.max_residual > 0.1; ++more)
       dres = eig_solve();
     const std::vector<double>& eps_own = single ? solver32_->eigenvalues() : davidson_.eigenvalues();
-    if (comm_) eps_all = gather_channels(eps_own, nb);
-    const std::vector<double>& eps = comm_ ? eps_all : eps_own;
+    if (slice_) eps_all = gather_channels(eps_own, nb);
+    const std::vector<double>& eps = slice_ ? eps_all : eps_own;
 
     const Occupations occ =
         compute_occupations(eps, kweight, nspin, nb, nelec_, opt.smearing, opt.width, opt.fixed_moment);
@@ -797,7 +797,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     res.top_occupation = 0.0;
     for (int ks = 0; ks < nks; ++ks)  // Methfessel-Paxton tails are negative: the size counts
       res.top_occupation = std::max(res.top_occupation, std::fabs(occ.occ[ks * nb + nb - 1]) / g);
-    if (comm_) {
+    if (slice_) {
       const std::vector<double> own = own_channels(weights, nb);
       dev_.upload(d_weight_, own.data(), own.size() * sizeof(double));
     } else if (!kw_) {
@@ -819,7 +819,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     if (aug_) {
       if (single) aug_->becsum(solver32_->psi(), d_weight_, nb, bec_);
       else aug_->becsum(davidson_.psi(), d_weight_, nb, bec_);
-      if (comm_) comm_->allreduce(bec_);
+      if (slice_) comm_->allreduce(bec_);  // (band split: every rank's becsum is whole)
       aug_->add_density(bec_, rho_out);
       res.aug_charge = aug_->charge(bec_);
       if (paw_) {
@@ -835,7 +835,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
       for (int ks = 0; ks < nks; ++ks)
         for (int b = 0; b < nb; ++b)
           wdos[static_cast<std::size_t>(ks) * nb + b] = kweight[ks % nk] * occ.dos_weight[ks * nb + b];
-      if (comm_) {
+      if (slice_) {
         const std::vector<double> own = own_channels(wdos, nb);
         dev_.upload(d_wdos, own.data(), own.size() * sizeof(double));
       } else {
@@ -857,7 +857,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     if (hubbard_) {
       if (single) hubbard_->occupations(solver32_->psi(), d_weight_, nb, ns_out);
       else hubbard_->occupations(davidson_.psi(), d_weight_, nb, ns_out);
-      if (comm_) comm_->allreduce(ns_out);
+      if (slice_) comm_->allreduce(ns_out);
       hubbard_->symmetrize(ns_out);
       e_u = hubbard_->energy(ns_out);
       vu_n = hubbard_->potential_dot(ns_in, ns_out);
@@ -915,7 +915,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     const bool exact_band = hx_single && !single && !no_energy;
     auto band_from_waves = [&] {
       const double kn = ham_.kinetic_nonlocal_energy(davidson_.psi(), d_weight_, nb);
-      return (comm_ ? comm_->allreduce(kn) : kn) + en.local;
+      return (slice_ ? comm_->allreduce(kn) : kn) + en.local;
     };
     if (exact_band && (xl_budget == 0 || it >= xl_budget)) res.e_one = band_from_waves();
     res.smearing_term = occ.smearing_term;
@@ -1145,7 +1145,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
   }
   if (opt.final_residual && res.converged && xl_budget == 0 && !res.xl_accepted && !kw_) {
     std::tie(res.final_residual, res.final_orthonormality) =
-        output_residual(comm_ ? own_channels(res.occupations, nb) : res.occupations, pb_out, ns_out);
+        output_residual(slice_ ? own_channels(res.occupations, nb) : res.occupations, pb_out, ns_out);
     if (comm_) {
       res.final_residual = comm_->allreduce(res.final_residual, Comm::Op::Max);
       res.final_orthonormality = comm_->allreduce(res.final_orthonormality, Comm::Op::Max);
@@ -1173,6 +1173,13 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
   // forces and stress take the Hubbard potential of the output occupations (the derivative of E_U)
   if (hubbard_) hubbard_->set_potential(ns_out);
   return res;
+}
+
+void ScfDriver::set_band_comm(Comm* comm) {
+  LDFT_REQUIRE(!kw_ && ham_.basis().nk() == 1, "several GPUs splitting the bands: one k-point, no k-point windows");
+  comm_ = comm;
+  slice_ = nullptr;
+  density_.set_band_split(comm);
 }
 
 void ScfDriver::set_comm(Comm* comm, const KSlice* slice, std::vector<double> kweight_all) {

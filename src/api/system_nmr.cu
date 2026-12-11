@@ -37,6 +37,7 @@ void System::nmr_rank(const NmrOptions& opt) {
   // 1e-3 ppm; Si: 1e-4). All seven passes run there: time reversal pairs the -q pass at k with the +q pass
   // at -k, which the wedge does not hold (with or without the inversion: quartz chi +9 instead of -68.5, Si
   // sigma 2037 instead of 177).
+  LDFT_REQUIRE(!band_split, "NMR: not built for several GPUs on one k-point (gpu_split = bands)");
   NmrOptions o = opt;
   if (comm) {  // several GPUs: this rank's k-points (PLAN.md section 15)
     o.comm = comm;

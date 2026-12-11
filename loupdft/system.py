@@ -19,7 +19,7 @@ BUILD_KEYS = ("ecut", "ecut_rho", "arena_mb", "fft1", "fft2", "fft3", "nbands", 
               "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid", "nmr_dual", "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache", "search_metric",
               "conj_reuse", "tail_metric", "tail_gram", "fft_coop", "tail_rot", "tail_ortho",
               "paw_device", "paw_device_share", "hubbard_projectors", "profile", "smearing", "xc_orbits", "rs_projectors",
-              "rs_mask", "nmr", "gpus", "ngpu")
+              "rs_mask", "nmr", "gpus", "ngpu", "gpu_split")
 BUILD_PREFIXES = ("hubbard_u:", "hubbard_shell:")
 
 

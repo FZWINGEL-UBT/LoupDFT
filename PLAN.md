@@ -3536,3 +3536,17 @@ rounding change: they are not converged; the test holds them to 1e-3. Not yet: N
 GPUs (no multi-GPU node used yet; Modal/Colab are off at 0 CU), strong-scaling numbers, the HIP compile of
 the new files beyond comm.cu (gfx90a single-file check passed), stages D (GTO; held until the NMR-speed
 session's GTO files are quiet) and B.
+
+**11 Dec 2026: stage B, first step (the bands' transforms split).** With fewer k-points than GPUs (one
+k-point; `gpu_split = "auto" | "k" | "bands"`) every rank holds the whole calculation and the work that
+scales with the transforms is divided: `Hamiltonian::apply` and `apply_potential` run on the rank's range of
+bands [nb q / G, nb (q + 1) / G) of each channel and the products are gathered in one round
+(`Comm::allgather_device`: NCCL/RCCL broadcasts in a group, or peer copies between two barriers); the
+density builder adds the rank's bands only and the partial densities are summed. Everything else (the
+subspace algebra, orthonormalisation, the projector sums, forces and stress) runs redundantly on the same
+data, so every rank takes the same path. Calls with fewer bands than ranks run whole. tests: real and
+complex wavefunctions at Gamma, spin, Davidson, ChefSI, ultrasoft on the dual grid, 2 and 3 ranks: all match
+one GPU (leto, 11 Dec; with the k-point and NMR tests 25 passed; single-GPU regression subset 132 passed).
+The HIP build of the branch compiles for gfx90a, gfx942 and gfx1100. Next in B: the subspace products
+X^H Y over plane-wave slices (local GEMM + allreduce of nb x nb) and the rotations X C over row slices,
+which take over from the transforms as the cost beyond a few hundred atoms.

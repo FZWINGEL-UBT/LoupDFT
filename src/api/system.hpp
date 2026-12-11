@@ -71,6 +71,9 @@ struct SystemParams {
   // among them (one host thread and one full replica of the density, potential and mixer per GPU). A GPU
   // may be listed twice (several ranks on one card: for tests). One entry: that GPU. Empty: the current one.
   std::string gpus;
+  // how a group divides the work: "k" (k-point pools), "bands" (one k-point: every GPU holds all of it and
+  // transforms its share of the bands, stage B), "auto" (k with at least as many k-points as GPUs, else bands)
+  std::string gpu_split = "auto";
   std::string xc = "pbe";
   std::string smearing = "none";
   std::string precision = "mixed";    // "mixed": single-precision start, double-precision finish; "double"
@@ -313,6 +316,8 @@ class System {
   std::unique_ptr<RankThreads> rank_threads;
   Comm* comm = nullptr;                          // this rank's; null with one GPU
   KSlice kslice;                                 // this rank's k-points among all (nk_all = 0: one GPU)
+  bool band_split = false;                       // the group splits the bands of one k-point (gpu_split)
+  bool kpar() const { return comm && !band_split; }  // the group divides the k-points
   std::vector<Vec3> kfrac_all;                   // every k-point of the calculation, and its weight
   std::vector<double> kweight_all;
   int ranks() const { return comm ? comm->size() : 1; }

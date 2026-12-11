@@ -28,6 +28,7 @@
 #pragma once
 #include <memory>
 
+#include "core/comm.hpp"
 #include "core/device.hpp"
 #include "crystal/pw_basis.hpp"
 #include "operators/nonlocal.hpp"
@@ -133,6 +134,13 @@ class Hamiltonian {
 
   i64 napply() const { return napply_; }  // wavefunctions H was applied to so far
 
+  // Several GPUs splitting the bands (PLAN.md section 15, stage B): every rank holds all wavefunctions and
+  // calls apply / apply_potential with the same arguments; each transforms its own range of bands
+  // [nband q / G, nband (q + 1) / G) of every channel and the results are gathered over the group, so that
+  // every rank gets the whole product. Calls with fewer bands than ranks run whole on every rank. Null: off.
+  void set_band_split(Comm* c) { split_ = c; }
+  Comm* band_split() const { return split_; }
+
   // CUDA Graphs (ScfOptions::cuda_graphs): apply() records its kernels, transforms and products as a graph
   // the second time it meets the same arguments (pointers, band count, precision, scratch offset, fields,
   // projector sets, GEMM emulation) and replays the graph from then on: one launch instead of tens to
@@ -197,6 +205,12 @@ class Hamiltonian {
   const NonlocalProjectors* hub_ = nullptr;
   const OrthoAtomic* hub_ortho_ = nullptr;
   i64 napply_ = 0;
+  Comm* split_ = nullptr;
+  bool in_split_ = false;
+  // f(xs, os, m) on this rank's bands (copied to a compact block when there are several channels), the
+  // results gathered into out; false when the call is not split
+  template <class R, class F>
+  bool split_bands(const Cplx<R>* x, Cplx<R>* out, int nband, F&& f);
   struct GraphCache;
   struct GraphCacheFree {
     void operator()(GraphCache* c) const;

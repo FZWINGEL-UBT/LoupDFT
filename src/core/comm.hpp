@@ -70,6 +70,15 @@ class Comm {
   // the result is there for later work on the device's stream (and for its downloads).
   void allreduce_device(double* d, i64 n);
   void broadcast_device(double* d, i64 n, int root = 0);
+  // Device all-gather in place: every rank passes its own buffer `d` of the same layout and the same list of
+  // byte segments, segment i written by rank owner[i]; afterwards every rank's buffer holds every segment
+  // (band-split products, PLAN.md section 15 stage B). One round: NCCL/RCCL broadcasts in a group, or peer
+  // copies between two barriers.
+  struct Segment {
+    std::size_t offset, bytes;
+    int owner;
+  };
+  void allgather_device(void* d, const std::vector<Segment>& segments);
 
   // Wakes every rank: their collectives throw from now on. The first reason is kept.
   void abort(const std::string& why) noexcept;
