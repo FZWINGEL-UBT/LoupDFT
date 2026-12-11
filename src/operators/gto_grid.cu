@@ -14,6 +14,7 @@
 #include "core/parallel_for.cuh"
 #include "numerics/blas.hpp"
 #include "numerics/ozaki.hpp"
+#include "operators/gto_rpa.hpp"
 #include "operators/xc_generated.hpp"
 #include "operators/xc_sr.hpp"
 
@@ -527,7 +528,22 @@ void GtoGrid::scatter_add(int c, const double* sub, double* acc) {
   });
 }
 
-std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const double* yf, int ncol, double* v) {
+// LR UEG coordinate scaling: Pi -> t Pi and E -> E/t² corresponds to (t rs, mu/t).
+// Use the existing fitted LR attenuation times PW92 Table I (PRB 45, 13244, RPA).
+// This is an energy correction only; neither SCF nor the target singles use its derivative.
+static __device__ inline double fitted_lr_ueg(double rs, double mu) {
+  double g, ec, unused;
+  ueg_lr_drpa_frac(rs, mu, g, unused);
+  pw92_g(rs, 0.031091, 0.082477, 5.1486, 1.6483, 0.23647, 0.20614, 0.75, ec, unused);
+  return g * ec;
+}
+
+std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const double* yf, int ncol, double* v,
+                                       double* screened_ueg) {
+  if (screened_ueg) {
+    LDFT_REQUIRE(!single_ && mode_ == 0 && xc.kind == kGtoSrR2ScanDrpa, "screened target requires full XC");
+    *screened_ueg = 0.0;
+  }
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
   PhaseTimer pt(dev_, "vxc");
@@ -639,12 +655,31 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
     scatter_add(c, sub, acc);
     const double* e1 = ew;
     const double* n1 = nw;
-    const auto s = reduce_sum<2>(dev_, n, [=] __device__(i64 g, double* a) {
-      a[0] += e1[g];
-      a[1] += n1[g];
-    });
-    exc += s[0];
-    nel += s[1];
+    if (screened_ueg) {
+      const double* pts = points_ + 4LL * chunks_[c].p0;
+      const double mu = xc.omega;
+      const auto s = reduce_sum<3>(dev_, n, [=] __device__(i64 g, double* a) {
+        a[0] += e1[g];
+        a[1] += n1[g];
+        const double weight = pts[4 * g + 3];
+        // Becke weights may be negative; the cutoff applies to density, not weight*density.
+        const double rho = weight != 0.0 ? n1[g] / weight : 0.0;
+        if (rho > 1e-15) {
+          const double rs = cbrt(0.238732414637843 / rho);
+          a[2] += n1[g] * (fitted_lr_ueg(rs, mu) - fitted_lr_ueg(kTenXcScreening * rs, mu / kTenXcScreening));
+        }
+      });
+      exc += s[0];
+      nel += s[1];
+      *screened_ueg += s[2];
+    } else {
+      const auto s = reduce_sum<2>(dev_, n, [=] __device__(i64 g, double* a) {
+        a[0] += e1[g];
+        a[1] += n1[g];
+      });
+      exc += s[0];
+      nel += s[1];
+    }
   }
   const double* a = acc;
   parallel_for(dev_, static_cast<i64>(nao) * nao, [=] __device__(i64 i) {

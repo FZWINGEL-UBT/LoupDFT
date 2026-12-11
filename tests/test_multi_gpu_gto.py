@@ -81,6 +81,9 @@ def test_mgpu_selection_and_guards(monkeypatch):
             DensityFit(mol, aux, **option)
     with pytest.raises(MemoryError, match="GiB/rank"):
         DensityFit(mol, aux, arena_gib=1e5)
+    from loupdft._lib import LoupDFTError
+    with pytest.raises(LoupDFTError, match="single-GPU stored dense DF"):
+        DensityFit(mol, aux)._screened_target(np.eye(mol.nao, mol.nelectron // 2))
     with pytest.raises(NotImplementedError, match="dense"):
         DensityFit(mol, aux, fit_method="local")
     monkeypatch.setenv("LOUPDFT_GTO_DIRECT", "1")

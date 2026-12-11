@@ -120,14 +120,19 @@ int ldft_gto_vxc(ldft_gto* g, int kind, double x_scale, double c_scale, const do
  * For each pair the first adds a fitted beyond-dRPA correction. */
 int ldft_gto_vxc_rs(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* x,
                     const double* y, int ncol, double* v, double* exc, double* nelec);
+/* TenXC.screened closed-shell target, X = sqrt(2) C_occ. Unmodified target E_xc and V_xc,
+ * plus the post-SCF LR uniform-gas shift in ueg. No contribution of that shift to V_xc. */
+int ldft_gto_screened_target(ldft_gto* g, const double* x, int ncol, double* v, double* exc, double* nelec,
+                             double* ueg);
 /* GPU Sylvester RI-dRPA (and optional AC-SOSEX / AXK exchange-ring) using this handle's packed DF tensor B.
  * co: nao x nocc (col-major), cv: nao x nvirt (col-major); spin_factor: 2.0 closed-shell, 1.0 single-spin;
  * xring_mode: 0 dRPA only, 1 dRPA + AC-SOSEX, 2 dRPA + AXK; timings[5] = {bia, scale, gemm, chol, xring} (optional). */
 int ldft_gto_rpa(ldft_gto* g, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
                  const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
                  int xring_mode, double* ec_drpa, double* ec_xring, double* timings);
-/* Extended GPU RPA / Laplace & kappa-OS-MP2: returns ec_os_mp2 in mode 0.
- * ozaki_slices: 0=default, 2..9 request Ozaki, -1 requests in-core FP32 (modes 0/3/4 only). */
+/* Extended GPU RPA / Laplace & kappa-OS-MP2: modes 0 and 5 return the original frequency ec_os_mp2.
+ * Closed-shell TenXC.screened only: 5 screened LR dRPA, 6 signed pure-SR Laplace OS correction.
+ * ozaki_slices: 0=default, 2..9 request Ozaki, -1 requests in-core FP32 (except modes 1/2). */
 int ldft_gto_rpa_ex(ldft_gto* g, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
                     const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
                     int xring_mode, int ozaki_slices, double* ec_drpa, double* ec_xring, double* ec_os_mp2,

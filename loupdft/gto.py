@@ -176,7 +176,8 @@ class DensityFit:
     over eigenvalues above `lindep` (PySCF's linear-dependence threshold)."""
 
     def __init__(self, mol, auxmol, arena_gib=None, lindep=1e-9, grid_gib=1.0,
-                 fit_method=None, ldf_rdom=None, ldf_pcut=None, omega=0.0, compress=0.0, *, gpus=None, _profile=None):
+                 fit_method=None, ldf_rdom=None, ldf_pcut=None, omega=0.0, compress=0.0, *, gpus=None, _profile=None,
+                 _require_stored=False):
         import ctypes
 
         from ._lib import check, lib
@@ -306,6 +307,8 @@ class DensityFit:
                       f"{'host' if self.work_host else 'device'}, arena {arena_gib:.2f} GiB", flush=True)
         elif not distributed:
             self.direct, self.b_device_cols, self.work_host = plan.direct, plan.cols, plan.host_work
+            if self.direct and _require_stored:
+                raise ValueError("TenXC requires stored B (not direct mode)")
             if self.direct and compress > 0.0:
                 raise ValueError("spectral compression requires stored B (not direct mode)")
             if arena_gib is None:
@@ -681,12 +684,27 @@ class DensityFit:
                                      _ptr(ra), _ptr(g), ctypes.byref(exc)))
         return exc.value, g
 
+    def _screened_target(self, factors):
+        """TenXC.screened final target (energy, potential, separate UEG energy)."""
+        import ctypes
+
+        from ._lib import check, lib
+        x = np.asfortranarray(factors, float)
+        if self.mol.spin or x.shape != (self.nao, self.mol.nelectron // 2):
+            raise ValueError("TenXC.screened requires all closed-shell occupied orbitals")
+        v = np.empty((self.nao, self.nao), order="F")
+        exc, nel, ueg = ctypes.c_double(), ctypes.c_double(), ctypes.c_double()
+        check(lib().ldft_gto_screened_target(self._h, _ptr(x), x.shape[1], _ptr(v),
+                                             ctypes.byref(exc), ctypes.byref(nel), ctypes.byref(ueg)))
+        return exc.value, v, ueg.value
+
     def ri_drpa(self, co, cv, eps_o, eps_v, omegas, weights, spin_factor=2.0, xring_mode=0, ozaki_slices=0):
         """GPU Sylvester RI-dRPA / AC-SOSEX / AXK / Laplace & kappa-OS-MP2 using this handle's packed DF tensor B.
         co: (nao, nocc), cv: (nao, nvirt), eps_o: (nocc,), eps_v: (nvirt,), omegas/weights: (nomega,).
         xring_mode: 0=dRPA (+ free ec_os_mp2 in timings['ec_os_mp2']), 1=AC-SOSEX, 2=AXK, 3=freq OS-MP2, 4=Laplace/kappa OS-MP2.
+        Modes 5/6 are for TenXC.screened only: normalized LR response / signed erfc Laplace correction.
         ozaki_slices: 0=default gemm_f64, 2..9=custom Ozaki-I when enabled; -1 requests single precision
-        for modes 0/3/4 when the full tensor fits. Exchange rings and streaming use the double path.
+        when the full tensor fits. Exchange rings and streaming use the double path.
         Returns (ec_drpa, ec_xring, timings_dict).
         """
         import ctypes
@@ -703,7 +721,12 @@ class DensityFit:
             raise ValueError("incompatible RPA orbital or quadrature dimensions")
         if eo.size and ev.size and not ev.min() - eo.max() > 1e-14:
             raise ValueError("RPA requires a positive excitation gap")
-        if xring_mode not in (0, 1, 2, 3, 4):
+        if xring_mode in (5, 6):
+            if self.mol.spin or spin_factor != 2.0:
+                raise ValueError("TenXC.screened requires closed-shell orbitals")
+            if self.omega != (0.42 if xring_mode == 5 else -0.42):
+                raise ValueError("wrong range-separated fit for TenXC.screened")
+        elif xring_mode not in (0, 1, 2, 3, 4):
             raise ValueError("invalid xring_mode")
         ec_drpa = ctypes.c_double()
         ec_xring = ctypes.c_double()

@@ -266,6 +266,38 @@ class TenXC:
     """
 
     _XRING_MODES = {"none": 0, "sosex": 1, "axk": 2}
+    _SCREENED = dict(omega=.42, a_lr_scf=1., a_sr_scf=0., a_sr=.5, sr_x="r2scan", sr_corr="drpa",
+                     c_sr_scale=.5, c_sr_os=.5, sr_mp2_mode="sr_cross", kappa=0., frozen_core=True,
+                     lr_prune=1.e-6, lr_compress=0., lindep_lr=1.e-9, rpa_ozaki_slices=0,
+                     auxbasis="def2-universal-jkfit", auxbasis_lr="def2-universal-jkfit",
+                     grid_level=3, nomega=20, n_laplace=10, xring="none", neural_xc_hook=None)
+
+    @classmethod
+    def screened(cls, mol, *, rpa_f32=True, coarse_grid_level=0, single_switch=.01,
+                 conv_tol=1.e-9, conv_tol_grad=None, max_cycle=80, verbose=False):
+        """Experimental closed-shell energy preset, evaluated on def2-TZVP (basis supplied by mol).
+
+        Uses sr-r²SCAN, μ=.42, full LR and zero SR exact exchange in SCF, then 50% SR
+        exchange and correlation in the target. On the same orbitals use t=.75 LR dRPA
+        (response scaled by t, energy divided by t²), fixed fitted LR uniform-gas shift
+        ``e_c_ueg`` and ``e_c_pure_sr`` = −.125 OS(erfc), in addition to ``e_c_sr_os``
+        = .5 [OS(full)−OS(LR)]. These post-SCF terms do not enter the singles Fock.
+        Frozen core for dRPA/OS; 20 frequency nodes, 10 Laplace nodes, level 3 grid,
+        universal JK fit, LR pruning at 1e−6. No rings, κ, hook, or open shells.
+
+        Set coarse_grid_level and single_switch to None for fine-grid double SCF;
+        rpa_f32=False requests double correlation products. Convergence tolerances
+        and iteration limit are as in TenXC. Finite fits and quadratures, no total
+        uniform-gas identity, no post-SCF gradients. The extra erfc fit replaces
+        the LR fit after correlation, including on repeated calls to kernel().
+        """
+        if mol.spin != 0 or mol.nelectron < 2:
+            raise ValueError("TenXC.screened requires a closed-shell molecule")
+        tx = cls(mol, **cls._SCREENED, rpa_f32=rpa_f32, coarse_grid_level=coarse_grid_level,
+                 single_switch=single_switch, conv_tol=conv_tol, conv_tol_grad=conv_tol_grad,
+                 max_cycle=max_cycle, verbose=verbose)
+        tx._screened = True
+        return tx
 
     def __init__(self, mol, omega: float = 0.42, a_lr_scf: float = 1.0, sr_corr: str = "drpa",
                  sr_x: str = "chg", a_sr: float = 0.0, a_sr_scf: float | None = None,
@@ -332,6 +364,8 @@ class TenXC:
         self.verbose = verbose
 
         self.timings: dict[str, float] = {}
+        self._screened = False
+        self.e_c_ueg = self.e_c_pure_sr = 0.0
         self.converged = False
         self.e_scf = 0.0
         self.e_tot = 0.0
@@ -361,6 +395,8 @@ class TenXC:
 
         # Auto-switch auxbasis to etb when overlap conditioning is poor (Lesson 4)
         s_eig_min = float(np.linalg.eigvalsh(self.s).min())
+        if self._screened and s_eig_min < 1e-7:
+            raise ValueError("TenXC.screened does not support switching to an even-tempered fit")
         aux_j = "etb" if (s_eig_min < 1e-7 and self.auxbasis != "etb") else self.auxbasis
         aux_lr = "etb" if (s_eig_min < 1e-7 and self.auxbasis_lr != "etb") else self.auxbasis_lr
         self.auxmol_j = self._make_auxmol(aux_j)
@@ -378,7 +414,7 @@ class TenXC:
 
         # Build full-Coulomb J engine first, then range-separated LR engine (auto VRAM budgeting)
         # Keep all TenXC fits on the caller's current device, independent of SCF placement defaults.
-        self.fit_j = DensityFit(self.mol, self.auxmol_j, fit_method="dense", gpus=[], omega=0.0)
+        self.fit_j = DensityFit(self.mol, self.auxmol_j, fit_method="dense", gpus=[], _require_stored=True)
         t2 = time.perf_counter()
         self._build_lr()
         t3 = time.perf_counter()
@@ -398,7 +434,7 @@ class TenXC:
     def _build_lr(self):
         from .gto import DensityFit
         self.fit_lr = DensityFit(self.mol, self.auxmol_lr, fit_method="dense", gpus=[], omega=self.omega,
-                                 lindep=self.lindep_lr, grid_gib=0.0, compress=self.lr_compress)
+                                 lindep=self.lindep_lr, grid_gib=0.0, compress=self.lr_compress, _require_stored=True)
 
     def _lr_sl_exchange(self, factors):
         # CAM: (1-a_sr) X_sr + (1-a_lr) (X_full-X_sr), independent of the SR fraction.
@@ -671,6 +707,33 @@ class TenXC:
 
     def kernel(self, dm0=None) -> float:
         """Run full TenXC v3 calculation (Tier-1 SCF + Tier-2 post-SCF lr-HF, lr-rSE, lr-dRPA [+ lr-SOSEX/AXK])."""
+        if not self._screened:
+            return self._kernel(dm0)
+        complete = False
+        try:
+            if (self.mol.spin != 0 or self.mol.nelectron < 2 or self.sr_kind != "sr_r2scan_drpa"
+                    or any(getattr(self, k) != v for k, v in self._SCREENED.items())):
+                raise ValueError("incompatible settings for the fixed TenXC.screened closed-shell preset")
+            if hasattr(self, "fit_j"):
+                self.timings.clear()
+                self._use_grid(self.coarse_grids or self.grids)
+            result = self._kernel(dm0)
+            complete = True
+            return result
+        finally:
+            if not complete:
+                # A failed run may have left an incremental grid, single products or a
+                # partially built fit. Do not retry on that state or publish stale results.
+                for name in ("fit_lr", "fit_j", "_final_parts", "mo_coeff", "mo_energy", "mo_occ"):
+                    self.__dict__.pop(name, None)
+                self._kref = self._vref = None
+                self.converged = False
+                self.timings.clear()
+                self.e_tot = self.e_scf = self.e_base = self.e_x_lr_hf = self.e_x_sr_hf = np.nan
+                self.e_c_rse = self.e_c_rse_resum = self.e_c_drpa = self.e_c_xring = np.nan
+                self.e_c_os_lr = self.e_c_sr_os = self.e_c_ueg = self.e_c_pure_sr = np.nan
+
+    def _kernel(self, dm0):
         t_all = time.perf_counter()
         self.e_tot = np.nan
         self.converged = False
@@ -734,9 +797,12 @@ class TenXC:
                 if self.a_sr != 0.0 and k_full is None:
                     k_full = self.fit_j.get_k_factors(co_s2)
                     e_k_full = -0.25 * float(np.einsum("ij,ji->", dm, k_full))
-                e_sr_tgt, _, v_sr_tgt = self.fit_j.vxc(
-                    None, self.sr_kind, 1.0 - self.a_sr, self.c_sr_scale, factors=co_s2, omega=self.omega
-                )
+                if self._screened:
+                    e_sr_tgt, v_sr_tgt, self.e_c_ueg = self.fit_j._screened_target(co_s2)
+                else:
+                    e_sr_tgt, _, v_sr_tgt = self.fit_j.vxc(
+                        None, self.sr_kind, 1.0 - self.a_sr, self.c_sr_scale, factors=co_s2, omega=self.omega
+                    )
             else:
                 e_sr_tgt = parts["e_sr"]
                 v_sr_tgt = parts["v_sr"]
@@ -772,7 +838,7 @@ class TenXC:
         mp2_slices = -1 if self.rpa_f32 else self.rpa_ozaki_slices
         t_rpa0 = time.perf_counter()
         self.e_c_drpa, self.e_c_xring, rpa_t = self.fit_lr.ri_drpa(
-            co_corr, cv, eo_corr, ev, omegas, weights, spin_factor=spin_factor, xring_mode=xmode,
+            co_corr, cv, eo_corr, ev, omegas, weights, spin_factor=spin_factor, xring_mode=5 if self._screened else xmode,
             ozaki_slices=rpa_slices,
         )
         self.e_c_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
@@ -818,34 +884,42 @@ class TenXC:
                 for k, v in sr_t.items():
                     if k != "ec_os_mp2":
                         self.timings[f"sr_mp2_{k}"] = v
-            else:
-                # Legacy pure-sr OS-MP2 on omega = -mu (erfc(mu r)/r)
+            if self.sr_mp2_mode == "sr" or self._screened:
+                # Unpruned pure erfc OS. For the screened model this is the signed
+                # correction to the pure term only, not a rescaling of the cross term.
                 from ._lib import release_cached_devices
                 from .gto import DensityFit
                 del self.fit_lr
                 release_cached_devices()
                 t_sr0 = time.perf_counter()
                 fit_sr = DensityFit(self.mol, self.auxmol_sr, fit_method="dense", gpus=[], omega=-self.omega,
-                                    lindep=self.lindep_lr)
+                                    lindep=self.lindep_lr, grid_gib=0.0 if self._screened else 1.0,
+                                    _require_stored=True)
                 t_sr1 = time.perf_counter()
                 try:
                     ec_os_raw, _, sr_t = fit_sr.ri_drpa(
                         co_corr, cv, eo_corr, ev, u_nodes, u_weights, spin_factor=spin_factor,
-                        xring_mode=mp2_mode, ozaki_slices=mp2_slices,
+                        xring_mode=6 if self._screened else mp2_mode, ozaki_slices=mp2_slices,
                     )
                 finally:
                     del fit_sr
                     release_cached_devices()
                 t_sr2 = time.perf_counter()
-                self.e_c_sr_os = self.c_sr_os * ec_os_raw
+                if self._screened:
+                    self.e_c_pure_sr = ec_os_raw
+                else:
+                    self.e_c_sr_os = self.c_sr_os * ec_os_raw
+                prefix = "pure_sr" if self._screened else "sr_mp2"
                 self.timings["df_sr_build"] = t_sr1 - t_sr0
-                self.timings["sr_mp2_total"] = t_sr2 - t_sr1
+                self.timings[f"{prefix}_total"] = t_sr2 - t_sr1
                 for k, v in sr_t.items():
                     if k != "ec_os_mp2":
-                        self.timings[f"sr_mp2_{k}"] = v
+                        self.timings[f"{prefix}_{k}"] = v
 
         self.e_base = e_base
         self.e_tot = e_base + self.e_c_rse + self.e_c_drpa + self.e_c_xring + self.e_c_sr_os
+        if self._screened:
+            self.e_tot += self.e_c_ueg + self.e_c_pure_sr
         if not np.isfinite(self.e_tot):
             raise FloatingPointError("TenXC produced a nonfinite total energy")
         self.timings["total"] = time.perf_counter() - t_all

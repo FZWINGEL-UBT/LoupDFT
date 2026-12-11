@@ -711,6 +711,136 @@ def test_one_electron_orbitals_and_repeat_pure_sr(monkeypatch):
     assert abs(tx.kernel() - e) < 1.e-9
 
 
+def _screened_ueg_reference(rho, weights):
+    """Existing LR fit times PW92 Table I (RPA); evaluate separately on the raw PySCF grid."""
+    c = np.array([[6.5668003, -32.53637759, 94.08687558, -93.33952213],
+                  [-15.8538077, 127.26202136, -446.85243218, 472.26532141],
+                  [20.51695864, -203.46655753, 753.14464137, -805.78327716],
+                  [-12.16967857, 115.19047874, -424.19881184, 450.15035328]])
+
+    def eps(r, mu):
+        y = (4 / (9 * np.pi)) ** (1 / 3) * r * mu
+        u = np.sqrt(r) / (1 + np.sqrt(r))
+        g = 1 / (1 + np.exp(-np.polynomial.polynomial.polyval2d(u, y / (1 + y), c)) / y**2)
+        q = .062182 * (5.1486 * np.sqrt(r) + 1.6483 * r + .23647 * r**1.5 + .20614 * r**1.75)
+        return -.062182 * (1 + .082477 * r) * np.log1p(1 / q) * g
+
+    keep = rho > 1.e-15
+    rs = (3 / (4 * np.pi * rho[keep])) ** (1 / 3)
+    return (weights[keep] * rho[keep]) @ (eps(rs, .42) - eps(.75 * rs, .42 / .75))
+
+
+@pytest.mark.parametrize("single", [False, True])
+def test_screened_energy_against_independent_ri_and_grid(single):
+    """Charged, frozen O core. Use the same nodes, not an infinite-quadrature cancellation."""
+    from pyscf import df, dft, gto
+    from loupdft.tenxc import laplace_quadrature
+
+    mol = gto.M(atom="O 0 0 0; H 0 0 .97", charge=-1, basis="def2-svp", verbose=0)
+    tx = TenXC.screened(mol, rpa_f32=single)
+    energy = tx.kernel()
+    no = mol.nelectron // 2
+    co = tx.mo_coeff[:, 1:no]
+    cv = tx.mo_coeff[:, no:]
+    eo = tx.mo_energy[1:no]
+    ev = tx.mo_energy[no:]
+    gap = (ev[None, :] - eo[:, None]).ravel()
+    om, wt = imaginary_freq_quadrature(20, gap.min(), gap.max())
+    u, w = laplace_quadrature(10, gap.min(), gap.max())
+
+    def tensor(aux, mu):
+        with mol.with_range_coulomb(mu), aux.with_range_coulomb(mu):
+            metric = aux.intor("int2c2e")
+            three = df.incore.aux_e2(mol, aux)
+        eig, vec = np.linalg.eigh(metric)
+        keep = eig > 1.e-9
+        pairs = np.einsum("mi,na,mnp->iap", co, cv, three, optimize=True).reshape(len(gap), -1)
+        return pairs @ (vec[:, keep] / np.sqrt(eig[keep]))
+
+    def laplace(aux, mu):
+        b = tensor(aux, mu)
+        kernel = np.exp(-np.outer(u, gap))
+        return -np.sum((b @ b.T)**2 * ((kernel.T * w) @ kernel))
+
+    b = tensor(tx.auxmol_lr, .42)
+    drpa = os_lr = 0.
+    for freq, weight in zip(om, wt):
+        pi = b.T @ ((4 * gap / (gap**2 + freq**2))[:, None] * b)
+        q = .75 * np.linalg.eigvalsh(pi)
+        drpa += weight * np.sum(np.log1p(q) - q) / (2 * np.pi * .75**2)
+        os_lr -= weight * np.sum(pi**2) / (8 * np.pi)
+    aux = df.addons.make_auxmol(mol, "def2-universal-jkfit")
+    os_cross = .5 * (laplace(aux, 0.) - os_lr)
+    pure = -.125 * laplace(aux, -.42)
+    phi = dft.numint.eval_ao(mol, tx.grids.coords)
+    rho = 2 * np.sum((phi @ tx.mo_coeff[:, :no])**2, axis=1)
+    ueg = _screened_ueg_reference(rho, tx.grids.weights)
+    assert abs(tx.e_c_ueg - ueg) < 1.e-10
+    tol = 1.e-7 if single else 2.e-9
+    np.testing.assert_allclose([tx.e_c_drpa, tx.e_c_os_lr, tx.e_c_sr_os, tx.e_c_pure_sr],
+                               [drpa, os_lr, os_cross, pure], rtol=0, atol=tol)
+    assert abs(energy - (tx.e_base + tx.e_c_rse + ueg + drpa + os_cross + pure)) < tol
+    assert abs(tx.kernel() - energy) < 1.e-8
+
+    # Constrain the arena below the 128 MiB FP32 threshold: the same inputs must also
+    # produce normalized LR and OS energies through the occupied-streamed double path.
+    from loupdft._lib import release_cached_devices
+    release_cached_devices()
+    fit = DensityFit(mol, tx.auxmol_lr, omega=.42, arena_gib=.10)
+    es, _, ts = fit.ri_drpa(co, cv, eo, ev, om, wt, xring_mode=5, ozaki_slices=-1 if single else 0)
+    np.testing.assert_allclose([es, ts["ec_os_mp2"]], [drpa, os_lr], rtol=0, atol=2.e-9)
+    with pytest.raises(ValueError, match="closed-shell"):
+        fit.ri_drpa(co, cv, eo, ev, om, wt, spin_factor=1., xring_mode=5)
+    with pytest.raises(ValueError, match="range-separated"):
+        fit.ri_drpa(co, cv, eo, ev, u, w, xring_mode=6)
+
+
+def test_screened_signed_grid_energy_does_not_change_target_potential():
+    from pyscf import df, dft, gto, scf
+
+    mol = gto.M(atom="H 0 0 0; H 0 0 .74", basis="def2-svp", verbose=0)
+    x = np.sqrt(2.) * scf.RHF(mol).run().mo_coeff[:, :1]
+    fit = DensityFit(mol, df.addons.make_auxmol(mol, "def2-universal-jkfit"))
+    coords = np.array([[.2, .5, .2], [0., 0., .7], [.4, .3, -.1], [200., 0., 0.]])
+    weights = np.array([-.65, .25, 0., 1.])
+    fit.set_grid(coords, weights)
+    rho = (dft.numint.eval_ao(mol, coords) @ x).ravel()**2
+    e, v, shift = fit._screened_target(x)
+    e0, _, v0 = fit.vxc(None, "sr_r2scan_drpa", .5, .5, factors=x, omega=.42)
+    assert abs(shift - _screened_ueg_reference(rho, weights)) < 1.e-12
+    assert abs(e - e0) < 1.e-12
+    np.testing.assert_allclose(v, v0, atol=1.e-12, rtol=0)
+
+
+def test_screened_rejects_incompatible_models_and_recovers(monkeypatch):
+    from pyscf import gto
+
+    ion = gto.M(atom="H 0 0 0", basis="cc-pvdz", spin=1, verbose=0)
+    with pytest.raises(ValueError, match="closed-shell"):
+        TenXC.screened(ion)
+    mol = gto.M(atom="H 0 0 0; H 0 0 .74", basis="cc-pvdz", verbose=0)
+    tx = TenXC.screened(mol)
+    ref = tx.kernel()
+    tx.xring = "sosex"
+    with pytest.raises(ValueError, match="incompatible"):
+        tx.kernel()
+    assert not tx.converged and np.isnan(tx.e_tot) and np.isnan(tx.e_c_pure_sr)
+    tx.xring = "none"
+    monkeypatch.setenv("LOUPDFT_GTO_FIT", "local")
+    monkeypatch.setenv("LOUPDFT_GTO_GPUS", "0,0")
+    monkeypatch.setenv("LOUPDFT_GTO_DIRECT", "1")
+    with pytest.raises(ValueError, match="stored B"):
+        tx.kernel()
+    assert not tx.converged and np.isnan(tx.e_tot)
+    monkeypatch.setenv("LOUPDFT_GTO_DIRECT", "0")
+    tx.max_cycle = 1
+    with pytest.raises(RuntimeError, match="did not converge"):
+        tx.kernel()
+    assert not tx.converged and np.isnan(tx.e_c_ueg)
+    tx.max_cycle = 80
+    assert abs(tx.kernel() - ref) < 1.e-8
+
+
 class _null_ctx:
     def __enter__(self):
         return self

@@ -13,6 +13,9 @@
 
 namespace ldft::gto {
 
+// Fixed TenXC.screened model, shared by response, pure SR repricing and UEG subtraction.
+inline constexpr double kTenXcScreening = 0.75;
+
 struct RpaResult {
   double ec_drpa = 0.0;    // Sylvester RI-dRPA correlation energy (Eh) (or OS-MP2 for mode 3/4)
   double ec_xring = 0.0;   // Exchange-ring correlation energy (AC-SOSEX or AXK; 0 when xring_mode == 0/3/4)
@@ -35,6 +38,8 @@ struct RpaResult {
 //   4 = Laplace-transform opposite-spin RI-MP2 (and exact finite-interval [0, 2*kappa] Lee-Head-Gordon
 //       kappa-OS-MP2 with signed weights): -sum_m w_m ||X(tau_m)||_F^2, X_PQ(tau) = sum_{ia} B_{P,ia} e^{-2 tau d_ia} B_{Q,ia}
 //       (Lee & Head-Gordon, JCTC 14, 5203 (2018); Jung et al., JCP 121, 9793 (2004)).
+//   5 = TenXC.screened closed-shell LR dRPA with the original (unscaled) OS energy
+//   6 = TenXC.screened closed-shell pure erfc OS correction (signed, already weighted)
 // ozaki_slices: 0 = default gemm_f64 (8 slices on weak-FP64 CUDA); 2..9 = custom Ozaki-I slice count
 //       (e.g. 5 slices = 35-bit ~3e-11 accuracy at 2.4x fewer INT8 GEMMs).
 RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,

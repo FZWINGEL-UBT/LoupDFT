@@ -536,10 +536,18 @@ int ldft_gto_set_grid(ldft_gto* g, int npoints, const double* points, const doub
   });
 }
 
-int ldft_gto_vxc_rs(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* x,
-                    const double* y, int ncol, double* v, double* exc, double* nelec) {
+static void require_screened_fit(const ldft_gto* g, double omega) {
+  LDFT_REQUIRE(!g->mgpu && g->df && !g->df->direct() && !g->snk,
+               "TenXC.screened requires single-GPU stored dense DF without COSX");
+  LDFT_REQUIRE(g->df->omega() == omega && g->df->naux() == g->df->naux_raw(),
+               "TenXC.screened requires the matching uncompressed range-separated fit");
+}
+
+static int vxc_rs(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* x,
+                  const double* y, int ncol, double* v, double* exc, double* nelec, double* screened_ueg) {
   return guarded_on(g, [&] {
     LDFT_REQUIRE(kind >= gto::kGtoLda && kind <= gto::kGtoSrR2Scan, "gto: unknown XC kind " << kind);
+    if (screened_ueg) require_screened_fit(g, 0.0);
     if (g->mgpu) {
       const auto r = g->mgpu->vxc({kind, x_scale, c_scale, omega}, x, y, ncol, v);
       *exc = r.first;
@@ -556,11 +564,22 @@ int ldft_gto_vxc_rs(ldft_gto* g, int kind, double x_scale, double c_scale, doubl
     if (dy != dx) g->dev->upload(dy, y, static_cast<i64>(n) * ncol * sizeof(double));
     g->grid->set_single(g->single);
     g->grid->set_mode(g->xc_mode);
-    const auto r = g->grid->vxc({kind, x_scale, c_scale, omega}, dx, dy, ncol, g->d_out);
+    const auto r = g->grid->vxc({kind, x_scale, c_scale, omega}, dx, dy, ncol, g->d_out, screened_ueg);
     g->dev->download(v, g->d_out, nn * sizeof(double));
     *exc = r.first;
     *nelec = r.second;
   });
+}
+
+int ldft_gto_vxc_rs(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* x,
+                    const double* y, int ncol, double* v, double* exc, double* nelec) {
+  return vxc_rs(g, kind, x_scale, c_scale, omega, x, y, ncol, v, exc, nelec, nullptr);
+}
+
+int ldft_gto_screened_target(ldft_gto* g, const double* x, int ncol, double* v, double* exc, double* nelec,
+                             double* ueg) {
+  if (!ueg) return guarded_on(g, [&] { LDFT_REQUIRE(ueg, "TenXC.screened requires a UEG output"); });
+  return vxc_rs(g, gto::kGtoSrR2ScanDrpa, 0.5, 0.5, 0.42, x, x, ncol, v, exc, nelec, ueg);
 }
 
 int ldft_gto_vxc(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, const double* y, int ncol,
@@ -575,6 +594,7 @@ int ldft_gto_rpa_ex(ldft_gto* g, const double* co, int nocc, const double* cv, i
   return guarded_on(g, [&] {
     LDFT_REQUIRE(g->df, "gto: RPA requires single-GPU dense DF");
     LDFT_REQUIRE(!g->df->direct(), "gto: RPA requires stored B (not direct mode)");
+    if (xring_mode == 5 || xring_mode == 6) require_screened_fit(g, xring_mode == 5 ? 0.42 : -0.42);
     const auto r = gto::ri_drpa(*g->df, co, nocc, cv, nvirt, eps_o, eps_v, omegas, weights, nomega, spin_factor,
                                 xring_mode, ozaki_slices);
     if (ec_drpa) *ec_drpa = r.ec_drpa;
