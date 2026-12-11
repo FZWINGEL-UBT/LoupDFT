@@ -32,7 +32,8 @@ struct HostBasis {
 
 class GtoDf {
  public:
-  GtoDf(Device& dev, HostBasis orb, HostBasis aux);
+  // omega == 0: standard 1/r Coulomb; omega > 0: long-range erf(omega * r) / r.
+  GtoDf(Device& dev, HostBasis orb, HostBasis aux, double omega = 0.0);
   ~GtoDf();
   GtoDf(const GtoDf&) = delete;
   GtoDf& operator=(const GtoDf&) = delete;
@@ -53,6 +54,11 @@ class GtoDf {
 
   int nao() const { return orb_.nsph; }
   int naux() const { return aux_.nsph; }
+  double omega() const { return omega_; }
+  Device& device() { return dev_; }
+  // Half-transformed MO-pair tensor B_{P,ia} (column-major naux x (nocc * nvirt), index P + naux * (a + nvirt * i))
+  // on the device for occupied block co (nao x nocc) and virtual block cv (nao x nvirt).
+  void mo_ov_tensor(const double* co, int nocc, const double* cv, int nvirt, double* bia) const;
   // The auxiliary metric in spherical functions (naux x naux, row-major), on the host.
   std::vector<double> metric();
   // Builds B with the fitting matrix W (naux x naux, row-major, host).
@@ -122,6 +128,7 @@ class GtoDf {
 
   Device& dev_;
   HostBasis orb_h_, aux_h_;
+  double omega_ = 0.0;
   DevBasis orb_, aux_;
   Shell* unit_ = nullptr;  // the constant-1 shell (metric)
   double* w_ = nullptr;  // fitting matrix W (W^T W = M^-1), column-major W^T

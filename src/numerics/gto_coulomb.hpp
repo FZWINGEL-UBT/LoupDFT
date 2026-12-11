@@ -32,16 +32,19 @@ struct Triple {
 // ia / ib / ic the functions' indices (shell.cart + component); rys: the device copy of build_rys_table().
 // mirror_ab: also writes out[ib * sa + ia * sb + ic * sc] (list each unordered pair of one basis once).
 // nsmall: the first nsmall triples have l_a + l_b + l_c <= kSmallL and run one per thread (order_small_first).
+// omega > 0: long-range Coulomb operator erf(omega * r_12) / r_12 via exact Rys modification
+// (Gill & Adamson, Chem. Phys. Lett. 261, 105 (1996); Ahlrichs, Phys. Chem. Chem. Phys. 8, 3072 (2006)):
+// theta = omega^2 / (rho + omega^2), T_eff = rho * theta * |P - C|^2, prefactor *= sqrt(theta), u_eff = theta * u.
 void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                 const Triple* triples, int ntriples, double* out, i64 sa, i64 sb, i64 sc, bool mirror_ab = false,
-                int nsmall = 0);
+                int nsmall = 0, double omega = 0.0);
 // The same with the dipole integrals of the second function's centre: out[0] (ia ib | ic) and out[1 + d]
 // (ia r_d ib | ic) = (ia (r - B)_d ib | ic) + B_d (ia ib | ic), d = x, y, z (needs l_a + l_b + 1 <= kMaxLPair).
 // (ia r_d ib | ic) is symmetric in ia, ib: mirror_ab writes both orders.
 // out[0] == nullptr: the plain integrals are not stored.
 void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                   const Triple* triples, int ntriples, double* const out[4], i64 sa, i64 sb, i64 sc,
-                  bool mirror_ab = false, int nsmall = 0);
+                  bool mirror_ab = false, int nsmall = 0, double omega = 0.0);
 
 constexpr int kSmallL = 3;   // l_a + l_b + l_c of the one-thread-per-triple kernel (plain integrals; 4: spills, no gain)
 constexpr int kSmallLR = 3;  // the same for coulomb_3c_r (b raised: four outputs per element)

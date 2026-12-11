@@ -165,5 +165,22 @@ void sygvd_lower(Device& dev, int n, double* a, double* b, double* w, double* wo
                                          n, a, n, b, n, w, work, reinterpret_cast<rocblas_int*>(info)));
 }
 
+int potrf_real(Device& dev, double* a, int n) {
+  ArenaScope scope(dev.arena());
+  rocblas_int* info = dev.arena().alloc<rocblas_int>(1);
+  LDFT_LIB("rocSOLVER", rocsolver_dpotrf(dev.solver(), rocblas_fill_upper, n, a, n, info));
+  rocblas_int h = 0;
+  dev.download(&h, info, sizeof(rocblas_int));
+  return static_cast<int>(h);
+}
+
+void syevd_real(Device& dev, double* a, int n, double* w) {
+  ArenaScope scope(dev.arena());
+  double* e = dev.arena().alloc<double>(n > 0 ? n : 1);
+  rocblas_int* info = dev.arena().alloc<rocblas_int>(1);
+  LDFT_LIB("rocSOLVER", rocsolver_dsyevd(dev.solver(), rocblas_evect_original, rocblas_fill_upper, n, a, n, w, e, info));
+  require_all(dev, info, 1);
+}
+
 }  // namespace ldft::dense_solver
 #endif

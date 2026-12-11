@@ -367,7 +367,8 @@ void GtoDf::orb_to_sph(const double* cart, double* tmp, double* out, int cb) {
   sph_axis(orb_, 0, static_cast<int>(ns), 0, 1, ns * cb, tmp, 1, nco, out, 1, ns);
 }
 
-GtoDf::GtoDf(Device& dev, HostBasis orb, HostBasis aux) : dev_(dev), orb_h_(std::move(orb)), aux_h_(std::move(aux)) {
+GtoDf::GtoDf(Device& dev, HostBasis orb, HostBasis aux, double omega)
+    : dev_(dev), orb_h_(std::move(orb)), aux_h_(std::move(aux)), omega_(omega) {
   for (const Shell& s : orb_h_.shells) LDFT_REQUIRE(2 * s.l + 1 <= kMaxLPair, "gto: orbital l " << s.l);
   for (const Shell& s : aux_h_.shells) LDFT_REQUIRE(s.l <= kMaxLAux, "gto: auxiliary l " << s.l);
   orb_ = upload(orb_h_);
@@ -442,7 +443,8 @@ std::vector<double> GtoDf::metric() {
   Triple* d_tr = dev_.arena().alloc<Triple>(tr.size());
   dev_.upload(d_tr, tr.data(), tr.size() * sizeof(Triple));
   double* m = dev_.arena().alloc<double>(static_cast<i64>(nc) * nc);
-  coulomb_3c(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, static_cast<int>(tr.size()), m, nc, 0, 1);
+  coulomb_3c(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, static_cast<int>(tr.size()), m, nc, 0, 1, false, 0,
+             omega_);
   // spherical: T^T M T (column-major T, M symmetric)
   double* y = dev_.arena().alloc<double>(static_cast<i64>(nc) * ns);
   double* z = dev_.arena().alloc<double>(static_cast<i64>(ns) * ns);
@@ -502,7 +504,7 @@ void GtoDf::raw_pass(const char* what, double scratch_per_c, F&& fn) {
       dev_.zero(x, sxc * cb * sizeof(double));
     pt.mark("setup");
     coulomb_3c(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, static_cast<int>(tr.size()), x - c0 * sxc, 1,
-               nco, sxc, true, nsmall);
+               nco, sxc, true, nsmall, omega_);
     pt.mark("int3c");
     orb_to_sph(x, y, z, cb);
     // spherical auxiliary functions of these shells: columns p0 .. p1 of the auxiliary c2s
@@ -717,6 +719,41 @@ void GtoDf::exchange(const double* x, const double* y, int ncol, double* k) {
       gemm(dev_, 'N', 'N', rows, nc, ns, 1.0, u, rows, x + static_cast<i64>(i0) * ns, ns, 0.0, bx, rows);
       if (y != x) gemm(dev_, 'N', 'N', rows, nc, ns, 1.0, u, rows, y + static_cast<i64>(i0) * ns, ns, 0.0, by, rows);
       gemm(dev_, 'N', 'T', ns, ns, pb * nc, 1.0, bx, ns, by, ns, 1.0, k, ns);
+    }
+  }
+}
+
+void GtoDf::mo_ov_tensor(const double* co, int nocc, const double* cv, int nvirt, double* bia) const {
+  LDFT_REQUIRE(!direct_, "gto: mo_ov_tensor requires stored B (not direct mode)");
+  if (nocc <= 0 || nvirt <= 0) return;
+  ArenaScope sc(dev_.arena());
+  auto& ar = dev_.arena();
+  const int ns = orb_.nsph, nau = aux_.nsph;
+  const i64 ub = static_cast<i64>(ns) * pblk_;
+  double* u = ar.alloc<double>(ub * ns);
+  const i64 room = static_cast<i64>(ar.capacity() - ar.used()) / 8 - 1024;
+  const i64 per_o = static_cast<i64>(ns + nvirt) * pblk_;
+  const int cc = static_cast<int>(std::min<i64>(nocc, std::max<i64>(1, room / (2 * per_o))));
+  double* bx = ar.alloc<double>(ub * cc);
+  double* z = ar.alloc<double>(static_cast<i64>(nvirt) * pblk_ * cc);
+  for (int p0 = 0; p0 < nau; p0 += pblk_) {
+    const int pb = std::min(pblk_, nau - p0);
+    const int rows = ns * pb;
+    unpack(p0, pb, u);
+    for (int i0 = 0; i0 < nocc; i0 += cc) {
+      const int nc = std::min(cc, nocc - i0);
+      gemm(dev_, 'N', 'N', rows, nc, ns, 1.0, u, rows, co + static_cast<i64>(i0) * ns, ns, 0.0, bx, rows);
+      gemm(dev_, 'T', 'N', nvirt, pb * nc, ns, 1.0, cv, ns, bx, ns, 0.0, z, nvirt);
+      const i64 tot = static_cast<i64>(nvirt) * pb * nc;
+      const double* zp = z;
+      double* out = bia;
+      parallel_for(dev_, tot, [=] __device__(i64 idx) {
+        const i64 a = idx % nvirt;
+        const i64 q = idx / nvirt;
+        const i64 p = q % pb;
+        const i64 i = q / pb;
+        out[(p0 + p) + static_cast<i64>(nau) * (a + static_cast<i64>(nvirt) * (i0 + i))] = zp[idx];
+      });
     }
   }
 }
@@ -1059,7 +1096,7 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
     pt.mark("setup");
     double* const outs[4] = {nullptr, x - c0 * sxc, x + sblk - c0 * sxc, x + 2 * sblk - c0 * sxc};
     coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, static_cast<int>(tr.size()), outs, 1, nco, sxc,
-                 true, nsmall);
+                 true, nsmall, omega_);
     pt.mark("int3c");
     for (int dd = 0; dd < 3; ++dd) to_sph(x + dd * sblk, r + static_cast<i64>(dd) * nn * cmax, cb);
     int p0 = 0, p1 = 0;

@@ -8,6 +8,7 @@
 #include "loupdft_gto.h"
 #include "operators/gto_df.hpp"
 #include "operators/gto_grid.hpp"
+#include "operators/gto_rpa.hpp"
 #include "numerics/blas.hpp"
 #include "numerics/ozaki.hpp"
 #include "numerics/dense_solver.hpp"
@@ -58,15 +59,13 @@ gto::HostBasis host_basis(int nshell, const int* si, const double* sd, const dou
 
 extern "C" {
 
-int ldft_gto_create(int nshell, const int* shell_int, const double* shell_dbl, const double* exps,
-                    const double* coefs, const double* c2s, int nao, int nauxshell, const int* aux_int,
-                    const double* aux_dbl, const double* aux_exps, const double* aux_coefs, const double* aux_c2s,
-                    int naux, double arena_gib, ldft_gto** out) {
+int ldft_gto_create_rs(int nshell, const int* shell_int, const double* shell_dbl, const double* exps,
+                       const double* coefs, const double* c2s, int nao, int nauxshell, const int* aux_int,
+                       const double* aux_dbl, const double* aux_exps, const double* aux_coefs, const double* aux_c2s,
+                       int naux, double omega, double arena_gib, ldft_gto** out) {
   return guarded([&] {
     auto g = std::make_unique<ldft_gto>();
     g->dev = std::make_unique<Device>(static_cast<std::size_t>(arena_gib * (1ULL << 30)));
-    // LOUPDFT_GTO_GEMM_EMU=mode[,bits]: cuBLAS fixed-point FP64 emulation (Device::set_gemm_emulation; mode 3
-    // calibrates the crossover)
     if (const char* emu = std::getenv("LOUPDFT_GTO_GEMM_EMU")) {
       int mode = 0, bits = 0;
       std::sscanf(emu, "%d,%d", &mode, &bits);
@@ -80,12 +79,21 @@ int ldft_gto_create(int nshell, const int* shell_int, const double* shell_dbl, c
       nc += (x.l + 1) * (x.l + 2) / 2;
     }
     g->df = std::make_unique<gto::GtoDf>(*g->dev, g->orb,
-                                         host_basis(nauxshell, aux_int, aux_dbl, aux_exps, aux_coefs, aux_c2s, naux));
+                                         host_basis(nauxshell, aux_int, aux_dbl, aux_exps, aux_coefs, aux_c2s, naux),
+                                         omega);
     const i64 nn = static_cast<i64>(nao) * nao;
     g->d_mat = g->dev->arena().alloc<double>(nn);
     g->d_out = g->dev->arena().alloc<double>(nn);
     *out = g.release();
   });
+}
+
+int ldft_gto_create(int nshell, const int* shell_int, const double* shell_dbl, const double* exps,
+                    const double* coefs, const double* c2s, int nao, int nauxshell, const int* aux_int,
+                    const double* aux_dbl, const double* aux_exps, const double* aux_coefs, const double* aux_c2s,
+                    int naux, double arena_gib, ldft_gto** out) {
+  return ldft_gto_create_rs(nshell, shell_int, shell_dbl, exps, coefs, c2s, nao, nauxshell, aux_int, aux_dbl, aux_exps,
+                            aux_coefs, aux_c2s, naux, 0.0, arena_gib, out);
 }
 
 void ldft_gto_free(ldft_gto* g) { delete g; }
@@ -280,8 +288,8 @@ int ldft_gto_set_grid(ldft_gto* g, int npoints, const double* points, const doub
   });
 }
 
-int ldft_gto_vxc(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, const double* y, int ncol,
-                 double* v, double* exc, double* nelec) {
+int ldft_gto_vxc_rs(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* x,
+                    const double* y, int ncol, double* v, double* exc, double* nelec) {
   return guarded([&] {
     LDFT_REQUIRE(g->grid, "gto: no grid");
     const int n = g->df->nao();
@@ -293,10 +301,33 @@ int ldft_gto_vxc(ldft_gto* g, int kind, double x_scale, double c_scale, const do
     if (dy != dx) g->dev->upload(dy, y, static_cast<i64>(n) * ncol * sizeof(double));
     g->grid->set_single(g->single);
     g->grid->set_mode(g->xc_mode);
-    const auto r = g->grid->vxc({kind, x_scale, c_scale}, dx, dy, ncol, g->d_out);
+    const auto r = g->grid->vxc({kind, x_scale, c_scale, omega}, dx, dy, ncol, g->d_out);
     g->dev->download(v, g->d_out, nn * sizeof(double));
     *exc = r.first;
     *nelec = r.second;
+  });
+}
+
+int ldft_gto_vxc(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, const double* y, int ncol,
+                 double* v, double* exc, double* nelec) {
+  return ldft_gto_vxc_rs(g, kind, x_scale, c_scale, 0.0, x, y, ncol, v, exc, nelec);
+}
+
+int ldft_gto_rpa(ldft_gto* g, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
+                 const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
+                 int xring_mode, double* ec_drpa, double* ec_xring, double* timings) {
+  return guarded([&] {
+    const auto r =
+        gto::ri_drpa(*g->df, co, nocc, cv, nvirt, eps_o, eps_v, omegas, weights, nomega, spin_factor, xring_mode);
+    if (ec_drpa) *ec_drpa = r.ec_drpa;
+    if (ec_xring) *ec_xring = r.ec_xring;
+    if (timings) {
+      timings[0] = r.t_bia;
+      timings[1] = r.t_scale;
+      timings[2] = r.t_gemm;
+      timings[3] = r.t_chol;
+      timings[4] = r.t_xring;
+    }
   });
 }
 

@@ -23,11 +23,18 @@ namespace ldft::gto {
 
 constexpr int kMaxGridCart = 28;  // Cartesian functions of an orbital shell (l <= 6)
 
-enum GtoXcKind : int { kGtoLda = 0, kGtoPbe = 1 };
+enum GtoXcKind : int {
+  kGtoLda = 0,
+  kGtoPbe = 1,
+  kGtoSrPbeDrpa = 2,  // TenXC-v3: ITYH-PBE short-range exchange + UEG-exact sr-dRPA-PBE correlation
+  kGtoSrPbe = 3,      // ITYH-PBE short-range exchange + pure sr-PBE correlation (for lr-dRPA + lr-SOSEX/AXK)
+  kGtoSrLda = 4,      // Savin/GAP short-range LDA exchange + UEG-exact sr-LDA-dRPA correlation
+};
 
 struct GtoXc {
   int kind = kGtoPbe;
   double x_scale = 1.0, c_scale = 1.0;
+  double omega = 0.0;  // range-separation parameter mu (bohr^-1) for kGtoSr*
 };
 
 class GtoGrid {

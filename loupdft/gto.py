@@ -52,11 +52,11 @@ class DensityFit:
     (spherical functions; PySCF's AO order). B = W (Q|mn) with W the pseudo-inverse square root of the metric
     over eigenvalues above `lindep` (PySCF's linear-dependence threshold)."""
 
-    def __init__(self, mol, auxmol, arena_gib=None, lindep=1e-9, grid_gib=1.0):
+    def __init__(self, mol, auxmol, arena_gib=None, lindep=1e-9, grid_gib=1.0, omega=0.0):
         import ctypes
 
         from ._lib import check, lib
-        self.mol, self.auxmol = mol, auxmol
+        self.mol, self.auxmol, self.omega = mol, auxmol, float(omega)
         si, sd, e, c = shells_from_mol(mol)
         ai, ad, ae, ac = shells_from_mol(auxmol)
         c2s = np.ascontiguousarray(mol.cart2sph_coeff())
@@ -120,9 +120,14 @@ class DensityFit:
             arena_gib = (work + col * (0 if self.direct else self.b_device_cols)) / 2 ** 30 + grid_gib
         h = ctypes.c_void_p()
         self._keep = (si, sd, e, c, ai, ad, ae, ac, c2s, a2s)
-        check(lib().ldft_gto_create(len(si), _ptr(si, "i"), _ptr(sd), _ptr(e), _ptr(c), _ptr(c2s), self.nao,
-                                    len(ai), _ptr(ai, "i"), _ptr(ad), _ptr(ae), _ptr(ac), _ptr(a2s), self.naux,
-                                    ctypes.c_double(arena_gib), ctypes.byref(h)))
+        if self.omega > 0.0:
+            check(lib().ldft_gto_create_rs(len(si), _ptr(si, "i"), _ptr(sd), _ptr(e), _ptr(c), _ptr(c2s), self.nao,
+                                           len(ai), _ptr(ai, "i"), _ptr(ad), _ptr(ae), _ptr(ac), _ptr(a2s), self.naux,
+                                           ctypes.c_double(self.omega), ctypes.c_double(arena_gib), ctypes.byref(h)))
+        else:
+            check(lib().ldft_gto_create(len(si), _ptr(si, "i"), _ptr(sd), _ptr(e), _ptr(c), _ptr(c2s), self.nao,
+                                        len(ai), _ptr(ai, "i"), _ptr(ad), _ptr(ae), _ptr(ac), _ptr(a2s), self.naux,
+                                        ctypes.c_double(arena_gib), ctypes.byref(h)))
         self._h = h
         if self.direct:
             check(lib().ldft_gto_set_direct(self._h, 1))
@@ -290,7 +295,7 @@ class DensityFit:
         """K of any density matrix (D = D I^T; nao columns)."""
         return self.get_k_factors(dm, np.eye(self.nao))
 
-    _KINDS = {"lda": 0, "pbe": 1}
+    _KINDS = {"lda": 0, "pbe": 1, "sr_pbe_drpa": 2, "sr_pbe": 3, "sr_lda": 4}
 
     def set_grid(self, coords, weights, block=0):
         """XC grid (Bohr), e.g. PySCF's grids.coords / grids.weights; block: points per chunk (0: the
@@ -317,7 +322,7 @@ class DensityFit:
         u = u[:, keep]
         return np.asfortranarray(u * w[keep]), np.asfortranarray(u)
 
-    def vxc(self, dm=None, kind="pbe", x_scale=1.0, c_scale=1.0, factors=None):
+    def vxc(self, dm=None, kind="pbe", x_scale=1.0, c_scale=1.0, factors=None, omega=0.0):
         """(E_xc, electrons, V_xc) of a closed-shell density: dm, or factors X (D = X X^T) or (X, Y) (D = X Y^T)."""
         import ctypes
 
@@ -325,9 +330,35 @@ class DensityFit:
         x, y = self._factors(dm, factors)
         v = np.zeros((self.nao, self.nao), order="F")
         exc, nel = ctypes.c_double(), ctypes.c_double()
-        check(lib().ldft_gto_vxc(self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale),
-                                 _ptr(x), _ptr(y), x.shape[1], _ptr(v), ctypes.byref(exc), ctypes.byref(nel)))
+        if omega > 0.0 or self._KINDS[kind] >= 2:
+            check(lib().ldft_gto_vxc_rs(self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale),
+                                        ctypes.c_double(omega), _ptr(x), _ptr(y), x.shape[1], _ptr(v),
+                                        ctypes.byref(exc), ctypes.byref(nel)))
+        else:
+            check(lib().ldft_gto_vxc(self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale),
+                                     _ptr(x), _ptr(y), x.shape[1], _ptr(v), ctypes.byref(exc), ctypes.byref(nel)))
         return exc.value, nel.value, np.ascontiguousarray(v)
+
+    def ri_drpa(self, co, cv, eps_o, eps_v, omegas, weights, spin_factor=2.0, xring_mode=0):
+        """GPU Sylvester RI-dRPA (and optional AC-SOSEX=1 / AXK=2) using this handle's packed DF tensor B.
+        Returns (ec_drpa, ec_xring, timings_dict)."""
+        import ctypes
+
+        from ._lib import check, lib
+        cof = np.asfortranarray(co, float)
+        cvf = np.asfortranarray(cv, float)
+        eo = np.ascontiguousarray(eps_o, float)
+        ev = np.ascontiguousarray(eps_v, float)
+        om = np.ascontiguousarray(omegas, float)
+        wt = np.ascontiguousarray(weights, float)
+        ec_drpa, ec_xring = ctypes.c_double(), ctypes.c_double()
+        tim = np.zeros(5, float)
+        check(lib().ldft_gto_rpa(self._h, _ptr(cof), cof.shape[1], _ptr(cvf), cvf.shape[1], _ptr(eo), _ptr(ev),
+                                 _ptr(om), _ptr(wt), len(om), ctypes.c_double(spin_factor), ctypes.c_int(xring_mode),
+                                 ctypes.byref(ec_drpa), ctypes.byref(ec_xring), _ptr(tim)))
+        tdict = {"bia": float(tim[0]), "scale": float(tim[1]), "gemm": float(tim[2]),
+                 "chol": float(tim[3]), "xring": float(tim[4])}
+        return float(ec_drpa.value), float(ec_xring.value), tdict
 
     def centres(self):
         return np.ascontiguousarray(self.mol.atom_coords()[[int(s.split()[0]) for s in self.mol.ao_labels()]])

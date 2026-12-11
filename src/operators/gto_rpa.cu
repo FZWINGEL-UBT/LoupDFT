@@ -1,0 +1,299 @@
+// Layer 3 (operators): GPU Sylvester RI-dRPA, AC-SOSEX, and AXK correlation (gto_rpa.hpp).
+#include "operators/gto_rpa.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <vector>
+
+#include "core/arena.hpp"
+#include "core/error.hpp"
+#include "core/gpu_api.hpp"
+#include "core/parallel_for.cuh"
+#include "numerics/dense_solver.hpp"
+#include "numerics/ozaki.hpp"
+
+namespace ldft::gto {
+namespace {
+
+constexpr double kTwoPi = 6.283185307179586476925;
+
+double now_sec() {
+  using clk = std::chrono::steady_clock;
+  return std::chrono::duration<double>(clk::now().time_since_epoch()).count();
+}
+
+// Scale columns of B_{P,ia} (naux x (nocc * nvirt), column-major) by sqrt(spin_factor * 2 * d_ia / (d_ia^2 + w^2)).
+void scale_bia(Device& dev, const double* bia, const double* eo, const double* ev, int naux, int nocc, int nvirt,
+               double omega, double spin_factor, double* wout) {
+  const double w2 = omega * omega;
+  const i64 nov = static_cast<i64>(nocc) * nvirt;
+  const i64 tot = static_cast<i64>(naux) * nov;
+  parallel_for(dev, tot, [=] __device__(i64 idx) {
+    const i64 col = idx / naux;
+    const int i = static_cast<int>(col / nvirt);
+    const int a = static_cast<int>(col % nvirt);
+    const double d = ev[a] - eo[i];
+    const double fac = (d > 1e-14) ? sqrt(spin_factor * 2.0 * d / (d * d + w2)) : 0.0;
+    wout[idx] = bia[idx] * fac;
+  });
+}
+
+// Compute trace of Pi (naux x naux) and add 1.0 to its diagonal in place (Pi <- I + Pi).
+double trace_and_add_identity(Device& dev, double* pi, int naux) {
+  const i64 ld = naux;
+  const auto s = reduce_sum<1>(dev, naux, [=] __device__(i64 p, double* acc) {
+    const i64 d = p + ld * p;
+    const double v = pi[d];
+    acc[0] += v;
+    pi[d] = 1.0 + v;
+  });
+  return s[0];
+}
+
+// Sum 2 * log(U_{PP}) of upper Cholesky factor U (naux x naux).
+double logdet_from_cholesky(Device& dev, const double* u, int naux) {
+  const i64 ld = naux;
+  const auto s = reduce_sum<1>(dev, naux, [=] __device__(i64 p, double* acc) {
+    acc[0] += 2.0 * log(u[p + ld * p]);
+  });
+  return s[0];
+}
+
+// From eigenvalues q[0..naux-1] of Pi, compute sum (log1p(q) - q) and scale columns of U by sqrt(m(q))
+// where mode 1 = AC-SOSEX: m(q) = (q - log1p(q)) / q^2, mode 2 = AXK: m(q) = (log1p(q) - q / (1 + q)) / q^2.
+double eig_drpa_and_scale(Device& dev, const double* u, const double* q, int naux, int xring_mode, double* uscaled) {
+  const auto s = reduce_sum<1>(dev, naux, [=] __device__(i64 p, double* acc) {
+    const double qp = q[p] > 0.0 ? q[p] : 0.0;
+    acc[0] += (qp < 1e-6) ? (-0.5 * qp * qp + (qp * qp * qp) / 3.0) : (log1p(qp) - qp);
+  });
+  const i64 tot = static_cast<i64>(naux) * naux;
+  parallel_for(dev, tot, [=] __device__(i64 idx) {
+    const int col = static_cast<int>(idx / naux);
+    const double qp = q[col] > 0.0 ? q[col] : 0.0;
+    double mq = 0.0;
+    if (xring_mode == 1) {
+      // AC-SOSEX: int_0^1 lambda / (1 + lambda q) dlambda = (q - ln(1 + q)) / q^2
+      if (qp < 1e-4)
+        mq = 0.5 - qp / 3.0 + qp * qp * 0.25 - qp * qp * qp * 0.2;
+      else
+        mq = (qp - log1p(qp)) / (qp * qp);
+    } else {
+      // AXK (Bates & Furche, JCP 139, 171103 (2013)): int_0^1 lambda / (1 + lambda q)^2 dlambda
+      // = (ln(1 + q) - q / (1 + q)) / q^2
+      if (qp < 1e-4)
+        mq = 0.5 - (2.0 / 3.0) * qp + 0.75 * qp * qp - 0.8 * qp * qp * qp;
+      else
+        mq = (log1p(qp) - qp / (1.0 + qp)) / (qp * qp);
+    }
+    uscaled[idx] = u[idx] * sqrt(mq > 0.0 ? mq : 0.0);
+  });
+  return s[0];
+}
+
+// Exchange-ring contraction for pair (i, j):
+// sum_{a,b} d_{ia}(w) * d_{jb}(w) * A_ij(b, a) * W_ij(a, b)
+// where A_ij = B_i^T B_j (row b, col a), W_ij = Bbar_i^T Bbar_j (row a, col b).
+double contract_xring_pair(Device& dev, const double* aij, const double* wij, const double* eo, const double* ev,
+                           int i, int j, int nvirt, double omega) {
+  const double w2 = omega * omega;
+  const i64 nv = nvirt;
+  const auto s = reduce_sum<1>(dev, nv * nv, [=] __device__(i64 idx, double* acc) {
+    const int a = static_cast<int>(idx % nv);
+    const int b = static_cast<int>(idx / nv);
+    const double dia = ev[a] - eo[i];
+    const double djb = ev[b] - eo[j];
+    if (dia <= 1e-14 || djb <= 1e-14) return;
+    const double fa = (2.0 * dia) / (dia * dia + w2);
+    const double fb = (2.0 * djb) / (djb * djb + w2);
+    // wij[a + nv * b] = [B^T M B]_{ia, jb}; aij[b + nv * a] = (ib | ja)
+    acc[0] += fa * fb * aij[b + nv * a] * wij[a + nv * b];
+  });
+  return s[0];
+}
+
+}  // namespace
+
+RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
+                  const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
+                  int xring_mode) {
+  RpaResult res;
+  if (nocc <= 0 || nvirt <= 0 || nomega <= 0) return res;
+  Device& dev = const_cast<GtoDf&>(df).device();
+  auto& ar = dev.arena();
+  ArenaScope sc(ar);
+
+  const int nao = df.nao();
+  const int naux = df.naux();
+  const i64 nov = static_cast<i64>(nocc) * nvirt;
+  const i64 nnaux = static_cast<i64>(naux) * naux;
+
+  double* d_co = ar.alloc<double>(static_cast<i64>(nao) * nocc);
+  double* d_cv = ar.alloc<double>(static_cast<i64>(nao) * nvirt);
+  double* d_eo = ar.alloc<double>(nocc);
+  double* d_ev = ar.alloc<double>(nvirt);
+  dev.upload(d_co, co, static_cast<i64>(nao) * nocc * sizeof(double));
+  dev.upload(d_cv, cv, static_cast<i64>(nao) * nvirt * sizeof(double));
+  dev.upload(d_eo, eps_o, nocc * sizeof(double));
+  dev.upload(d_ev, eps_v, nvirt * sizeof(double));
+
+  // Decide whether full B_ov + W + Pi fits in the arena (fast path) or occupied-chunked path is needed.
+  const std::size_t avail = ar.capacity() - ar.used();
+  const std::size_t need_full =
+      static_cast<std::size_t>(2LL * naux * nov + (xring_mode ? 3LL : 1LL) * nnaux) * sizeof(double) +
+      (128ULL << 20);  // headroom for Ozaki / cuSOLVER scratch
+
+  if (xring_mode != 0 || need_full <= avail) {
+    // Fast path: build full B_{P,ia} once on GPU, reuse across all frequencies.
+    double* d_bia = ar.alloc<double>(static_cast<i64>(naux) * nov);
+    double* d_w = ar.alloc<double>(static_cast<i64>(naux) * nov);
+    double* d_pi = ar.alloc<double>(nnaux);
+
+    dev.sync();
+    double t0 = now_sec();
+    df.mo_ov_tensor(d_co, nocc, d_cv, nvirt, d_bia);
+    dev.sync();
+    res.t_bia = now_sec() - t0;
+
+    if (xring_mode == 0) {
+      // Pure Sylvester RI-dRPA via GPU Cholesky (dpotrf)
+      for (int m = 0; m < nomega; ++m) {
+        double ts = now_sec();
+        scale_bia(dev, d_bia, d_eo, d_ev, naux, nocc, nvirt, omegas[m], spin_factor, d_w);
+        dev.sync();
+        res.t_scale += now_sec() - ts;
+
+        double tg = now_sec();
+        gemm_f64(dev, 'N', 'T', naux, naux, static_cast<int>(nov), 1.0, d_w, naux, d_w, naux, 0.0, d_pi, naux);
+        dev.sync();
+        res.t_gemm += now_sec() - tg;
+
+        double tc = now_sec();
+        const double tr_pi = trace_and_add_identity(dev, d_pi, naux);
+        const int info = dense_solver::potrf_real(dev, d_pi, naux);
+        double logdet = 0.0;
+        if (info == 0) {
+          logdet = logdet_from_cholesky(dev, d_pi, naux);
+        } else {
+          // Safe fallback: rebuild Pi and use eigendecomposition
+          gemm_f64(dev, 'N', 'T', naux, naux, static_cast<int>(nov), 1.0, d_w, naux, d_w, naux, 0.0, d_pi, naux);
+          double* d_q = ar.alloc<double>(naux);
+          dense_solver::syevd_real(dev, d_pi, naux, d_q);
+          std::vector<double> hq(naux);
+          dev.download(hq.data(), d_q, naux * sizeof(double));
+          for (int p = 0; p < naux; ++p)
+            logdet += std::log1p(std::max(hq[p], -1.0 + 1e-15));
+        }
+        dev.sync();
+        res.t_chol += now_sec() - tc;
+        res.ec_drpa += (weights[m] / kTwoPi) * (logdet - tr_pi);
+      }
+    } else {
+      // dRPA + AC-SOSEX (mode 1) or AXK (mode 2)
+      double* d_q = ar.alloc<double>(naux);
+      double* d_us = ar.alloc<double>(nnaux);
+      double* d_mhalf = ar.alloc<double>(nnaux);
+      double* d_aij = ar.alloc<double>(static_cast<i64>(nvirt) * nvirt);
+      double* d_wij = ar.alloc<double>(static_cast<i64>(nvirt) * nvirt);
+      const i64 sv = static_cast<i64>(naux) * nvirt;
+      for (int m = 0; m < nomega; ++m) {
+        double ts = now_sec();
+        scale_bia(dev, d_bia, d_eo, d_ev, naux, nocc, nvirt, omegas[m], spin_factor, d_w);
+        dev.sync();
+        res.t_scale += now_sec() - ts;
+
+        double tg = now_sec();
+        gemm_f64(dev, 'N', 'T', naux, naux, static_cast<int>(nov), 1.0, d_w, naux, d_w, naux, 0.0, d_pi, naux);
+        dev.sync();
+        res.t_gemm += now_sec() - tg;
+
+        double tc = now_sec();
+        dense_solver::syevd_real(dev, d_pi, naux, d_q);
+        const double tr_drpa = eig_drpa_and_scale(dev, d_pi, d_q, naux, xring_mode, d_us);
+        res.ec_drpa += (weights[m] / kTwoPi) * tr_drpa;
+        dev.sync();
+        res.t_chol += now_sec() - tc;
+
+        double tx = now_sec();
+        // M^{1/2} = U diag(sqrt(m(q))) U^T
+        gemm_f64(dev, 'N', 'T', naux, naux, naux, 1.0, d_us, naux, d_pi, naux, 0.0, d_mhalf, naux);
+        // Reuse d_w to store B_bar = M^{1/2} B_ov (naux x nov)
+        gemm_f64(dev, 'N', 'N', naux, static_cast<int>(nov), naux, 1.0, d_mhalf, naux, d_bia, naux, 0.0, d_w, naux);
+        double xsum = 0.0;
+        for (int i = 0; i < nocc; ++i) {
+          const double* bi = d_bia + i * sv;
+          const double* bbi = d_w + i * sv;
+          for (int j = i; j < nocc; ++j) {
+            const double* bj = d_bia + j * sv;
+            const double* bbj = d_w + j * sv;
+            // A_ij = B_i^T B_j (nvirt x nvirt), W_ij = Bbar_i^T Bbar_j (nvirt x nvirt)
+            gemm_f64(dev, 'T', 'N', nvirt, nvirt, naux, 1.0, bi, naux, bj, naux, 0.0, d_aij, nvirt);
+            gemm_f64(dev, 'T', 'N', nvirt, nvirt, naux, 1.0, bbi, naux, bbj, naux, 0.0, d_wij, nvirt);
+            const double val = contract_xring_pair(dev, d_aij, d_wij, d_eo, d_ev, i, j, nvirt, omegas[m]);
+            xsum += (i == j ? 1.0 : 2.0) * val;
+          }
+        }
+        dev.sync();
+        res.t_xring += now_sec() - tx;
+        // spin_factor == 2.0 (RKS): 2 same-spin channels; spin_factor == 1.0 (1-el / single-spin): 1 channel
+        res.ec_xring += spin_factor * (weights[m] / kTwoPi) * xsum;
+      }
+    }
+    return res;
+  }
+
+  // Occupied-chunked path for very large systems (e.g., ala8) where full B_ov exceeds GPU arena:
+  // reserve room for mo_ov_tensor (one 1 GiB unpacked block + bx + z) and Ozaki GEMM scratch (~2.5 GiB).
+  const std::size_t headroom = std::min<std::size_t>(avail * 2 / 3, 2560ULL << 20);
+  const std::size_t usable = avail > headroom ? avail - headroom : avail / 3;
+  const std::size_t pi_bytes = static_cast<std::size_t>(nnaux) * sizeof(double);
+  const std::size_t per_occ = static_cast<std::size_t>(2LL * naux * nvirt) * sizeof(double);
+  int mb = std::min(nomega, std::max(1, static_cast<int>((usable / 2) / std::max<std::size_t>(pi_bytes, 1))));
+  const std::size_t rem = usable > static_cast<std::size_t>(mb) * pi_bytes ? usable - static_cast<std::size_t>(mb) * pi_bytes : per_occ;
+  int ib = std::min(nocc, std::max(1, static_cast<int>(rem / std::max<std::size_t>(per_occ, 1))));
+
+  double* d_pi_batch = ar.alloc<double>(static_cast<i64>(mb) * nnaux);
+  double* d_bia = ar.alloc<double>(static_cast<i64>(naux) * ib * nvirt);
+  double* d_w = ar.alloc<double>(static_cast<i64>(naux) * ib * nvirt);
+
+  for (int m0 = 0; m0 < nomega; m0 += mb) {
+    const int mc = std::min(mb, nomega - m0);
+    dev.zero(d_pi_batch, static_cast<std::size_t>(mc) * nnaux * sizeof(double));
+    for (int i0 = 0; i0 < nocc; i0 += ib) {
+      const int ic = std::min(ib, nocc - i0);
+      const int nov_c = ic * nvirt;
+      dev.sync();
+      double t0 = now_sec();
+      df.mo_ov_tensor(d_co + static_cast<i64>(i0) * nao, ic, d_cv, nvirt, d_bia);
+      dev.sync();
+      res.t_bia += now_sec() - t0;
+
+      for (int k = 0; k < mc; ++k) {
+        double ts = now_sec();
+        scale_bia(dev, d_bia, d_eo + i0, d_ev, naux, ic, nvirt, omegas[m0 + k], spin_factor, d_w);
+        dev.sync();
+        res.t_scale += now_sec() - ts;
+
+        double tg = now_sec();
+        double* pi_k = d_pi_batch + static_cast<i64>(k) * nnaux;
+        gemm_f64(dev, 'N', 'T', naux, naux, nov_c, 1.0, d_w, naux, d_w, naux, 1.0, pi_k, naux);
+        dev.sync();
+        res.t_gemm += now_sec() - tg;
+      }
+    }
+    for (int k = 0; k < mc; ++k) {
+      double tc = now_sec();
+      double* pi_k = d_pi_batch + static_cast<i64>(k) * nnaux;
+      const double tr_pi = trace_and_add_identity(dev, pi_k, naux);
+      const int info = dense_solver::potrf_real(dev, pi_k, naux);
+      LDFT_REQUIRE(info == 0, "gto_rpa: Cholesky failed on I + Pi (info " << info << ")");
+      const double logdet = logdet_from_cholesky(dev, pi_k, naux);
+      dev.sync();
+      res.t_chol += now_sec() - tc;
+      res.ec_drpa += (weights[m0 + k] / kTwoPi) * (logdet - tr_pi);
+    }
+  }
+  return res;
+}
+
+}  // namespace ldft::gto

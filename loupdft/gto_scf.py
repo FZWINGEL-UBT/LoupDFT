@@ -26,7 +26,7 @@ class NativeRKS:
     def __init__(self, mol, xc="pbe0", auxbasis="def2-universal-jkfit", grid_level=3, conv_tol=1e-10,
                  max_cycle=100, verbose=False, conv_tol_grad=None, coarse_grid_level=None, coarse_switch=1e-4,
                  single_switch=None, level_shift=0.0, damping=0.0, damp_cycles=0, diis_space=8, diis_start=1,
-                 k_local=None):
+                 k_local=None, neural_xc_hook=None):
         key = xc.lower().replace(" ", "")
         if key not in FUNCTIONALS:
             raise NotImplementedError(f"functional {xc} (native: {', '.join(FUNCTIONALS)})")
@@ -51,6 +51,8 @@ class NativeRKS:
         # cycle (FP32 in the single phase), instead of K_ref + the single-precision change (env LOUPDFT_GTO_LOCAL_K)
         env_kl = os.environ.get("LOUPDFT_GTO_LOCAL_K")
         self.k_local = k_local if k_local is not None else (float(env_kl) if env_kl else None)
+        # optional short-range neural XC residual hook: fn(dm, grids) -> (e_nl, v_nl)
+        self.neural_xc_hook = neural_xc_hook
         # after the single phase: K = K(C_r) (double, once) + single-precision K of the change (see _k_of)
         self._kref = None
         self._kref_pending = False
@@ -141,6 +143,10 @@ class NativeRKS:
             veff += vxc
             e += exc
             self.nelec_grid = nel
+        if self.neural_xc_hook is not None:
+            e_nl, v_nl = self.neural_xc_hook(dm, self._on_grid)
+            veff += v_nl
+            e += e_nl
         return veff, e
 
     def _k_of(self, co):
