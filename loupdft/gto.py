@@ -2,6 +2,8 @@
 
 PySCF parses basis sets and ECPs on the host; the engine takes the shells as flat arrays."""
 
+import os
+
 import numpy as np
 
 # libcint's extra factor of Cartesian s and p functions (CINTcommon_fac_sp)
@@ -33,6 +35,18 @@ def _ptr(a, t="d"):
     return a.ctypes.data_as(ctypes.POINTER(ctypes.c_double if t == "d" else ctypes.c_int))
 
 
+def _host_available_bytes():
+    """MemAvailable of /proc/meminfo (bytes), None where unknown."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return float(line.split()[1]) * 1024.0
+    except OSError:
+        pass
+    return None
+
+
 class DensityFit:
     """Density-fitted J and K on the GPU over a PySCF orbital basis `mol` and auxiliary basis `auxmol`
     (spherical functions; PySCF's AO order). B = W (Q|mn) with W the pseudo-inverse square root of the metric
@@ -48,26 +62,106 @@ class DensityFit:
         c2s = np.ascontiguousarray(mol.cart2sph_coeff())
         a2s = np.ascontiguousarray(auxmol.cart2sph_coeff())
         self.nao, self.naux = c2s.shape[1], a2s.shape[1]
+        # packed B, one unpacked block (<= 1 GiB) and two GIAO blocks like it, the B Y cache (nao naux nocc)
+        # and the GIAO BC' (1 nao naux nocc)
+        npair, nocc = self.nao * (self.nao + 1) // 2, max(1, mol.nelectron // 2)
+        b_bytes = 8.0 * self.naux * npair
+        work_bytes = 2.0 * 8.0 * self.nao * self.naux * nocc  # B Y cache + GIAO BC'
+        base = 3 * min(2.0 ** 30, 8.0 * self.naux * self.nao ** 2) + 8.0 * self.naux ** 2 * 3 + 5e8
+        col = 8.0 * npair
+        # Placement, cheapest first (LOUPDFT_GTO_HOST_B: 1 all of B on the host, 0 all on the device;
+        # LOUPDFT_GTO_B_DEVICE_GIB caps the device part; LOUPDFT_GTO_HOST_WORK 0/1 the work arrays;
+        # LOUPDFT_GTO_DIRECT 0/1 recomputing B; default automatic):
+        #   1. B and the work arrays on the GPU;
+        #   2. the work arrays in pinned host memory (streamed per block; ~nocc / (nao / 2) of B's traffic);
+        #   3. B split: device columns as far as they fit, the rest in pinned host memory;
+        #   4. direct: B not stored, the three-centre integrals recomputed in every product (when B does not
+        #      fit in host memory either).
+        mode = os.environ.get("LOUPDFT_GTO_HOST_B", "auto")
+        hw_env = os.environ.get("LOUPDFT_GTO_HOST_WORK", "auto")
+        dir_env = os.environ.get("LOUPDFT_GTO_DIRECT", "auto")
+        free = ctypes.c_double()
+        total = ctypes.c_double()
+        check(lib().ldft_gpu_mem_info(ctypes.byref(free), ctypes.byref(total)))
+        room = free.value * 2 ** 30 - max(2 ** 30, 0.1 * total.value * 2 ** 30) - grid_gib * 2 ** 30
+        cap = os.environ.get("LOUPDFT_GTO_B_DEVICE_GIB")
+        host_avail = _host_available_bytes()
+        self.work_host = hw_env == "1"
+        self.direct = dir_env == "1"
+        if hw_env == "auto" and not self.direct and b_bytes + base + work_bytes > room:
+            self.work_host = True
+        work = base + (2.0 ** 30 if self.work_host else work_bytes)
+        broom = room - work
+        if cap:
+            broom = min(broom, float(cap) * 2 ** 30)
+        if self.direct:
+            self.b_device_cols = 0
+        elif mode == "auto":
+            self.b_device_cols = self.naux if b_bytes <= broom else max(0, int(broom // col))
+        else:
+            self.b_device_cols = 0 if mode not in ("0", "") else self.naux
+        if not self.direct and self.b_device_cols < self.naux:
+            # two staging blocks for the host part (np x one unpack block each)
+            pblk = max(1.0, min(self.naux, 2.0 ** 30 / (8.0 * self.nao ** 2)))
+            stage = 2 * col * pblk
+            self.b_device_cols = max(0, self.b_device_cols - int(stage // col) - 1)
+            work += stage
+            host_need = col * (self.naux - self.b_device_cols) + (work_bytes if self.work_host else 0.0)
+            if dir_env == "auto" and host_avail is not None and host_need > 0.8 * host_avail:
+                self.direct = True
+        if self.direct:
+            # the half-transformed arrays take what the GPU has (chunks of occupied columns); BC' on the host
+            # when it does not fit beside them
+            self.b_device_cols = 0
+            if hw_env == "auto":
+                self.work_host = work_bytes / 2 > 0.3 * room
+            work = max(base + 2.0 ** 30, 0.9 * room)
         if arena_gib is None:
-            # packed B, one unpacked block (<= 1 GiB), B Y caches and K / GIAO work (~ 4 nao naux nocc)
-            npair, nocc = self.nao * (self.nao + 1) // 2, max(1, mol.nelectron // 2)
-            need = (8.0 * self.naux * npair + min(2.0 ** 30, 8.0 * self.naux * self.nao ** 2)
-                    + 4 * 8.0 * self.nao * self.naux * nocc + 8.0 * self.naux ** 2 * 3 + 5e8)
-            arena_gib = need / 2 ** 30 + grid_gib
+            arena_gib = (work + col * (0 if self.direct else self.b_device_cols)) / 2 ** 30 + grid_gib
         h = ctypes.c_void_p()
         self._keep = (si, sd, e, c, ai, ad, ae, ac, c2s, a2s)
         check(lib().ldft_gto_create(len(si), _ptr(si, "i"), _ptr(sd), _ptr(e), _ptr(c), _ptr(c2s), self.nao,
                                     len(ai), _ptr(ai, "i"), _ptr(ad), _ptr(ae), _ptr(ac), _ptr(a2s), self.naux,
                                     ctypes.c_double(arena_gib), ctypes.byref(h)))
         self._h = h
+        if self.direct:
+            check(lib().ldft_gto_set_direct(self._h, 1))
+        if self.work_host:
+            check(lib().ldft_gto_set_work_host(self._h, 1))
+        if os.environ.get("LOUPDFT_GTO_PROFILE"):
+            print(f"[gto] placement: {'direct (B recomputed)' if self.direct else 'B stored'}, work arrays "
+                  f"{'host' if self.work_host else 'device'}, arena {arena_gib:.2f} GiB", flush=True)
+        if not self.direct and self.b_device_cols < self.naux:
+            check(lib().ldft_gto_set_b_device_cols(self._h, self.b_device_cols))
         m = np.zeros((self.naux, self.naux))
         check(lib().ldft_gto_metric(self._h, _ptr(m)))
         self.metric = m
-        w, v = np.linalg.eigh(m)
-        keep = w > lindep
-        x = v[:, keep] / np.sqrt(w[keep])
-        wfit = np.ascontiguousarray(x @ v[:, keep].T)
+        wfit = None
+        if os.environ.get("LOUPDFT_GTO_CHOLESKY_W", "1") != "0":
+            # W = L^-1 (M = L L^T): W^T W = M^-1 as for M^-1/2, half the flops in B <- B_raw W^T. Only when
+            # the metric is far from linear dependence (smallest pivot^2 / largest diagonal > 1e3 lindep).
+            import scipy.linalg
+            try:
+                lo = scipy.linalg.cholesky(m, lower=True)
+                piv = np.diag(lo) ** 2
+                if piv.min() > 1e3 * lindep * max(1.0, np.diag(m).max()):
+                    wfit = np.ascontiguousarray(scipy.linalg.solve_triangular(
+                        lo, np.eye(self.naux), lower=True))
+                    wfit[np.triu_indices(self.naux, 1)] = 0.0
+            except np.linalg.LinAlgError:
+                wfit = None
+        if wfit is None:
+            w, v = np.linalg.eigh(m)
+            keep = w > lindep
+            x = v[:, keep] / np.sqrt(w[keep])
+            wfit = np.ascontiguousarray(x @ v[:, keep].T)
         check(lib().ldft_gto_build_df(self._h, _ptr(wfit)))
+        nd = ctypes.c_int()
+        check(lib().ldft_gto_b_device_cols(self._h, ctypes.byref(nd)))
+        self.b_device_cols = nd.value  # rounded to whole unpack blocks
+        if not self.direct and nd.value < self.naux and os.environ.get("LOUPDFT_GTO_PROFILE"):
+            print(f"[gto] B split: {nd.value} of {self.naux} auxiliary columns on the device, "
+                  f"{(self.naux - nd.value) * col / 2 ** 30:.2f} GiB in pinned host memory", flush=True)
 
     def __del__(self):
         h = getattr(self, "_h", None)
@@ -78,6 +172,37 @@ class DensityFit:
                 return
             lib().ldft_gto_free(h)
             self._h = None
+
+    def defer_j(self, dm):
+        """Starts J of dm for take_j after the next K call (split mode: J rides on that K's pass over the host
+        part of B); otherwise take_j computes it."""
+        import ctypes
+
+        from ._lib import check, lib
+        d = np.asfortranarray(dm, float)
+        flag = ctypes.c_int()
+        check(lib().ldft_gto_coulomb_defer(self._h, _ptr(d), ctypes.byref(flag)))
+        self._pending_j = None if flag.value else d
+
+    def take_j(self):
+        from ._lib import check, lib
+        if self._pending_j is not None:
+            d, self._pending_j = self._pending_j, None
+            return self.get_j(d)
+        j = np.zeros((self.nao, self.nao), order="F")
+        check(lib().ldft_gto_coulomb_take(self._h, _ptr(j)))
+        return np.ascontiguousarray(j)
+
+    def eigh(self, f, s):
+        """(e, C) of F C = S C e on the GPU (sygvd); C's columns S-orthonormal, e ascending."""
+        from ._lib import check, lib
+        n = f.shape[0]
+        fa = np.ascontiguousarray(f, float)
+        sa = np.ascontiguousarray(s, float)
+        w = np.zeros(n)
+        c = np.zeros((n, n), order="F")
+        check(lib().ldft_gto_eigh(self._h, n, _ptr(fa), _ptr(sa), _ptr(w), _ptr(c)))
+        return w, c
 
     def get_j(self, dm):
         from ._lib import check, lib
@@ -121,6 +246,48 @@ class DensityFit:
         k = np.zeros((len(xs), self.nao, self.nao))
         check(lib().ldft_gto_exchange_right(self._h, _ptr(xf), len(xs), int(anti), _ptr(k)))
         return np.ascontiguousarray(k.transpose(0, 2, 1))  # each block column-major
+
+    def localize_occ(self, co, thr=1e-6, group=8):
+        """Cholesky-localized occupied orbitals of D = co co^T (Aquilante et al., J. Chem. Phys. 125, 174101
+        (2006)) with AO domains: per orbital the atoms covering all but `thr` of its sum of squared coefficients;
+        orbitals ordered by their leading atom and grouped `group` at a time (domain = union).
+        Returns (l in group order, noff, nidx, ooff)."""
+        from scipy.linalg import lapack
+        n, nocc = co.shape
+        c, piv, rank, info = lapack.dpstrf(co @ co.T, lower=1, tol=-1.0)
+        lo = np.zeros((n, nocc))
+        lo[piv - 1, :] = np.tril(c)[:, :nocc]
+        sl = self.mol.aoslice_by_atom()[:, 2:4]
+        w = np.array([[np.sum(lo[a0:a1, o] ** 2) for a0, a1 in sl] for o in range(nocc)])
+        w /= np.maximum(w.sum(axis=1, keepdims=True), 1e-300)
+        doms = []
+        for o in range(nocc):
+            order = np.argsort(-w[o])
+            rest = 1.0 - np.cumsum(w[o][order])
+            k = int(np.searchsorted(-rest, -thr)) + 1  # first count with rest <= thr
+            doms.append(set(order[:max(1, k)].tolist()))
+        lead = np.argmax(w, axis=1)
+        perm = np.argsort(lead, kind="stable")
+        noff, nidx, ooff = [0], [], [0]
+        for g0 in range(0, nocc, group):
+            mem = perm[g0:g0 + group]
+            atoms = sorted(set().union(*[doms[o] for o in mem]))
+            for a in atoms:
+                nidx.extend(range(sl[a][0], sl[a][1]))
+            noff.append(len(nidx))
+            ooff.append(min(nocc, g0 + group))
+        return (np.asfortranarray(lo[:, perm]), np.array(noff, np.int32), np.array(nidx, np.int32),
+                np.array(ooff, np.int32))
+
+    def get_k_local(self, co, thr=1e-6, group=8):
+        """K of co co^T with localized occupied orbitals and AO domains (localize_occ); FP32 under
+        set_k_single(True). Opt-in (NativeRKS(k_local=thr)); B stored on the device only."""
+        from ._lib import check, lib
+        lo, noff, nidx, ooff = self.localize_occ(co, thr, group)
+        k = np.zeros((self.nao, self.nao), order="F")
+        check(lib().ldft_gto_exchange_local(self._h, _ptr(lo), lo.shape[1], len(ooff) - 1, _ptr(noff, "i"),
+                                            _ptr(nidx, "i"), _ptr(ooff, "i"), _ptr(k)))
+        return np.ascontiguousarray(k)
 
     def get_k(self, dm):
         """K of any density matrix (D = D I^T; nao columns)."""

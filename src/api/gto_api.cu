@@ -2,6 +2,7 @@
 #include <memory>
 #include <vector>
 
+#include "core/gpu_api.hpp"
 #include "api/guard.hpp"
 #include "core/device.hpp"
 #include "loupdft_gto.h"
@@ -9,6 +10,8 @@
 #include "operators/gto_grid.hpp"
 #include "numerics/blas.hpp"
 #include "numerics/ozaki.hpp"
+#include "numerics/dense_solver.hpp"
+#include "core/arena.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -101,12 +104,92 @@ int ldft_gto_build_df(ldft_gto* g, const double* w) {
   });
 }
 
+int ldft_gto_eigh(ldft_gto* g, int n, const double* f, const double* s, double* w, double* c) {
+  return guarded([&] {
+    Device& dev = *g->dev;
+    ArenaScope sc(dev.arena());
+    auto& ar = dev.arena();
+    const i64 nn = static_cast<i64>(n) * n;
+    double* a = ar.alloc<double>(nn);
+    double* b = ar.alloc<double>(nn);
+    double* dw = ar.alloc<double>(n);
+    int* info = ar.alloc<int>(1);
+    dev.upload(a, f, nn * sizeof(double));  // symmetric: row- and column-major alike
+    dev.upload(b, s, nn * sizeof(double));
+    const int lwork = dense_solver::sygvd_lower_lwork(dev, n, a, b, dw);
+    double* work = ar.alloc<double>(lwork);
+    dense_solver::sygvd_lower(dev, n, a, b, dw, work, lwork, info);
+    int status = 0;
+    dev.download(&status, info, sizeof(int));
+    LDFT_REQUIRE(status == 0, "gto: generalized eigensolve failed: " << status);
+    dev.download(w, dw, n * sizeof(double));
+    dev.download(c, a, nn * sizeof(double));  // column-major eigenvectors
+  });
+}
+
+int ldft_gto_coulomb_defer(ldft_gto* g, const double* d, int* deferred) {
+  return guarded([&] {
+    const i64 nn = static_cast<i64>(g->df->nao()) * g->df->nao();
+    *deferred = 0;
+    if (g->df->b_device_cols() >= g->df->naux()) return;
+    g->dev->upload(g->d_mat, d, nn * sizeof(double));
+    *deferred = g->df->coulomb_defer(g->d_mat) ? 1 : 0;
+  });
+}
+
+int ldft_gto_coulomb_take(ldft_gto* g, double* j) {
+  return guarded([&] {
+    const i64 nn = static_cast<i64>(g->df->nao()) * g->df->nao();
+    g->df->coulomb_take(g->d_out);
+    g->dev->download(j, g->d_out, nn * sizeof(double));
+  });
+}
+
 int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j) {
   return guarded([&] {
     const i64 nn = static_cast<i64>(g->df->nao()) * g->df->nao();
     g->dev->upload(g->d_mat, d, nn * sizeof(double));
     g->df->coulomb(g->d_mat, g->d_out);
     g->dev->download(j, g->d_out, nn * sizeof(double));
+  });
+}
+
+int ldft_gto_set_b_device_cols(ldft_gto* g, int ndev) {
+  return guarded([&] { g->df->set_b_device_cols(ndev); });
+}
+
+int ldft_gto_exchange_local(ldft_gto* g, const double* l, int nocc, int ngroup, const int* noff, const int* nidx,
+                            const int* ooff, double* k) {
+  return guarded([&] {
+    const int n = g->df->nao();
+    const i64 nn = static_cast<i64>(n) * n;
+    ArenaScope sc(g->dev->arena());
+    double* dl = g->dev->arena().alloc<double>(static_cast<i64>(n) * nocc);
+    g->dev->upload(dl, l, static_cast<i64>(n) * nocc * sizeof(double));
+    std::vector<int> no(noff, noff + ngroup + 1), oo(ooff, ooff + ngroup + 1), ni(nidx, nidx + noff[ngroup]);
+    g->df->exchange_local(dl, nocc, no, ni, oo, g->d_out);
+    g->dev->download(k, g->d_out, nn * sizeof(double));
+  });
+}
+
+int ldft_gto_set_work_host(ldft_gto* g, int on) {
+  return guarded([&] { g->df->set_work_host(on != 0); });
+}
+
+int ldft_gto_set_direct(ldft_gto* g, int on) {
+  return guarded([&] { g->df->set_direct(on != 0); });
+}
+
+int ldft_gto_b_device_cols(ldft_gto* g, int* ndev) {
+  return guarded([&] { *ndev = g->df->b_device_cols(); });
+}
+
+int ldft_gpu_mem_info(double* free_gib, double* total_gib) {
+  return guarded([&] {
+    std::size_t f = 0, t = 0;
+    LDFT_CUDA(gpuMemGetInfo(&f, &t));
+    *free_gib = f / 1073741824.0;
+    *total_gib = t / 1073741824.0;
   });
 }
 

@@ -33,6 +33,23 @@ struct HostBasis {
 class GtoDf {
  public:
   GtoDf(Device& dev, HostBasis orb, HostBasis aux);
+  ~GtoDf();
+  GtoDf(const GtoDf&) = delete;
+  GtoDf& operator=(const GtoDf&) = delete;
+  // At most ndev auxiliary columns of B in the device arena, the rest in pinned host memory (read by the GPU
+  // over the bus); -1: all on the device, 0: all on the host. Before build().
+  void set_b_device_cols(int ndev) { ndev_req_ = ndev; }
+  int b_device_cols() const { return nd_; }
+  // Work arrays in pinned host memory, streamed over the bus: the B Y cache of exchange_right (per block, one
+  // block ahead on the copy stream) and the GIAO BC' (built in occupied chunks, fetched per auxiliary block).
+  // Before reserve_exchange_right / the first set_exchange_right.
+  void set_work_host(bool on) { work_host_ = on; }
+  bool work_host() const { return work_host_; }
+  // Direct mode (before build): B is not stored; every product with it recomputes the three-centre integrals
+  // (raw_pass) and applies M^-1 = W^T W to the half-transformed integrals (B X = W (Q|mn) X), the occupied
+  // columns in chunks that fit. For molecules whose B fits neither the GPU nor pinned host memory.
+  void set_direct(bool on) { direct_ = on; }
+  bool direct() const { return direct_; }
 
   int nao() const { return orb_.nsph; }
   int naux() const { return aux_.nsph; }
@@ -42,6 +59,11 @@ class GtoDf {
   void build(const std::vector<double>& w);
   // d: device nao x nao (symmetric or not: J uses it as given); j: device nao x nao.
   void coulomb(const double* d, double* j);
+  // Split mode: coulomb in two parts around an exchange call, which then also does J on the host blocks it
+  // stages (one pass over the host part): coulomb_defer(d) before, coulomb_take(j) after (any order is right,
+  // blocks the exchange did not visit are done in take).
+  bool coulomb_defer(const double* d);  // false: not split (or no staging), use coulomb
+  void coulomb_take(double* j);
   // x, y: device nao x ncol column-major; k += K[X, Y] (device nao x nao, column-major).
   void exchange(const double* x, const double* y, int ncol, double* k);
   // Caches B_P Y (y: device nao x ncol) for exchange_right; the first call (or reserve_exchange_right,
@@ -62,6 +84,12 @@ class GtoDf {
   void set_exchange_single(bool on) { k_single_ = on; }
   void exchange_single(const double* x, const double* y, int ncol, double* k);
   void exchange_right_single(const double* x, int nset, double* k);
+  // K of D = L L^T (l: device nao x nocc, localized occupied orbitals, columns grouped): group g holds the
+  // orbitals ooff[g] .. ooff[g + 1] - 1 and their AO domain nidx[noff[g] .. noff[g + 1] - 1] (host lists); the AOs
+  // paired with the domain (screened shell pairs) are found here. k (nao x nao) overwritten. FP32 when
+  // set_exchange_single is on. Stored B only (not split / direct).
+  void exchange_local(const double* l, int nocc, const std::vector<int>& noff, const std::vector<int>& nidx,
+                      const std::vector<int>& ooff, double* k);
   // c_P = sum_mn B_P,mn d_mn (device naux)
   void fit_coeffs(const double* d, double* c);
   // Nuclear gradient of E_J - hyb / 4 tr(D K[D]) for D = X X^T (x: device nao x ncol), the energy of these
@@ -90,6 +118,10 @@ class GtoDf {
   void unpack(int p0, int pb, float* u) const;
   // T^T X T for cb column-major nco x nco orbital blocks (tmp: nco x nao x cb)
   void orb_to_sph(const double* cart, double* tmp, double* out, int cb);
+  // a[r + c lda] = tmp[r + c m] (r < m, c < ncols)
+  void copy_rows(const double* tmp, i64 m, double* a, i64 lda, int ncols);
+  // t[m + p nao + o nao pb] -> a[m + o nao + (p0 + p) nao oc]
+  void perm_block(const double* t, double* a, int p0, int pb, int oc);
 
  private:
 
@@ -97,9 +129,38 @@ class GtoDf {
   HostBasis orb_h_, aux_h_;
   DevBasis orb_, aux_;
   Shell* unit_ = nullptr;  // the constant-1 shell (metric)
-  double* w_ = nullptr;  // fitting matrix (column-major W^T = W)
+  double* w_ = nullptr;  // fitting matrix W (W^T W = M^-1), column-major W^T
+  bool w_lower_ = false;  // W lower triangular (Cholesky L^-1)
   double* rys_ = nullptr;
-  double* b_ = nullptr;    // packed: npair x naux
+  int ndev_req_ = -1;      // set_b_device_cols
+  int nd_ = 0;             // auxiliary columns of B on the device (b_), the rest in bh_
+  double* bh_ = nullptr;   // pinned host part: npair x (naux - nd_)
+  double* b_ = nullptr;    // packed: npair x naux (device part: npair x nd_)
+  double* bcol(int p) const { return p < nd_ ? b_ + static_cast<i64>(p) * npair_ : bh_ + static_cast<i64>(p - nd_) * npair_; }
+  // Host columns p0 .. p0 + pb - 1 (one unpack block, p0 >= nd_) staged on the device: returns the staged copy
+  // (the main stream waits for its copy) and prefetches the next host block; release_block after the last use
+  // launched on the main stream.
+  const double* stage_block(int p0, int pb) const;
+  void release_block(const double* staged) const;
+  void stage_copy(int slot, int p0) const;
+  // Unpacked block p0 in FP32: from the cache (filled on first use) when it fits in free GPU memory, else
+  // unpacked into scratch.
+  const float* ublock32(int p0, int pb, float* scratch) const;
+  mutable float* b32_ = nullptr;
+  mutable bool b32_tried_ = false;
+  mutable std::vector<char> b32_ok_;
+  mutable double* stage_[2] = {nullptr, nullptr};
+  void j_on_block(int p0, int pb, const double* blk) const;  // pending J: the block's c and J part
+  mutable bool pj_active_ = false;
+  mutable std::vector<char> pj_done_;  // per host block
+  double* pj_dp_ = nullptr;            // packed density (npair)
+  double* pj_c_ = nullptr;             // fit coefficients (naux)
+  double* pj_jp_ = nullptr;            // packed J (npair)
+  mutable int stage_p_[2] = {-1, -1};
+  mutable int stage_next_ = 0;
+  void* copy_stream_ = nullptr;           // gpuStream_t
+  void* ev_copy_[2] = {nullptr, nullptr};  // gpuEvent_t: copy into slot done
+  void* ev_used_[2] = {nullptr, nullptr};  // gpuEvent_t: main stream done with slot
   int npair_ = 0, pblk_ = 0;  // auxiliary functions per unpacked block
   bool k_single_ = false;
   // orbital shell pairs (a >= b) with a primitive pair above the 3c kernel's cut for some auxiliary shell
@@ -107,10 +168,37 @@ class GtoDf {
   int pair_upto_[(kSmallL > kSmallLR ? kSmallL : kSmallLR) + 1] = {};  // pairs with l_a + l_b <= L
   // Triples of the listed pairs with auxiliary shells s0 .. s1 - 1, those with l_a + l_b + l_c <= lmax
   // first; returns their number.
-  int block_triples(int s0, int s1, std::vector<Triple>& tr, int lmax) const;
+  int max_block_shells(int cmax) const;  // most auxiliary shells in one block of <= cmax Cartesian functions
+  // two_center_only: pairs with both shells on one centre left out (GIAO)
+  int block_triples(int s0, int s1, std::vector<Triple>& tr, int lmax, bool two_center_only = false) const;
   std::vector<Shell> all_h_;  // orbital then auxiliary shells (host copy of the device list, l for the 3c split)
-  double* by_ = nullptr;  // B_P Y of set_exchange_right, per block of pblk: [m + p nao + i nao pb] at P0 nao ncol
-  float* byf_ = nullptr;  // by_ in FP32 (exchange_right in the single mode)
+  double* by_ = nullptr;  // B_P Y of set_exchange_right, per block of pblk: [m + p nao + i nao pb] at P0 nao ncol (direct mode: Y itself, nao x ncol)
+  bool by_host_ = false;  // by_ in pinned host memory (work_host_)
+  bool work_host_ = false, direct_ = false;
+  // copy-stream pipeline events: [0, 1] slot filled / emptied by the copy stream, [2, 3] slot used by the main stream
+  void* pev_[4] = {nullptr, nullptr, nullptr, nullptr};
+  void ensure_pipe();
+  void by_fetch_issue(int p0, double* slot, int s);  // copy stream: block p0 of host by_ into slot s
+  const double* by_fetch_wait(double* slot, int s);   // main stream waits for slot s
+  void by_used(int s);                                // main stream done with slot s
+  // Three-centre integrals over all auxiliary blocks: fn(p0, pb, full, scratch) with
+  // full[m + n nao + p nao^2] = (m n | P0 + p) in spherical functions and scratch_per_c bytes per (Cartesian)
+  // auxiliary function of the block for the caller.
+  template <class F>
+  void raw_pass(const char* what, double scratch_per_c, F&& fn);
+  // a (rows x naux, column-major, ld rows) <- a W^T (wt) or a W, in place (row chunks)
+  void mul_w(double* a, i64 rows, bool wt);
+  // a[m + o nao + P nao oc] = (B_P co)_mo for co nao x oc
+  void co_aux(const double* co, int oc, double* a);
+  // direct mode: c_raw_P = sum_mn (P|mn) d_mn; c = M^-1 c_raw; j = sum_P (mn|P) c_P (overwritten)
+  void direct_craw(const double* d, double* craw);
+  void minv_vec(const double* craw, double* c);
+  void direct_j(const double* c, double* j);
+  // direct mode: k_s (+)= sum_o (Q|mn) X_s,no (M^-1)_QR (R|kl) Y_lo, s < nset (x: nset sets of ncol columns)
+  void direct_exchange(const double* x, int nset, const double* y, int ncol, double* k, bool add);
+  bool dj_active_ = false, dj_have_c_ = false;  // direct coulomb_defer: d, its c_raw from the next pass
+  double* dj_d_ = nullptr;
+  double* dj_c_ = nullptr;
   int by_cols_ = 0, by_cap_ = 0;
 };
 

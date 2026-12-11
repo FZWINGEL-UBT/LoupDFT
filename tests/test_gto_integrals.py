@@ -289,3 +289,48 @@ def test_ozaki_gemm_matches_dgemm(ta, tb):
                                       _ptr(c), m, mode, 8))
         res.append(c)
     assert np.abs(res[1] - res[0]).max() < 1e-12 * np.sqrt(k)
+
+
+@pytest.mark.parametrize("env", [
+    {"LOUPDFT_GTO_HOST_WORK": "1"},
+    {"LOUPDFT_GTO_HOST_WORK": "1", "LOUPDFT_GTO_HOST_B": "1"},
+    {"LOUPDFT_GTO_DIRECT": "1", "LOUPDFT_GTO_RAW_CMAX": "20", "LOUPDFT_GTO_OCHUNK": "2"},
+    {"LOUPDFT_GTO_DIRECT": "1", "LOUPDFT_GTO_HOST_WORK": "1", "LOUPDFT_GTO_OCHUNK": "3"},
+], ids=["work_host", "work_host_b_host", "direct", "direct_work_host"])
+def test_memory_modes_match_device(env, monkeypatch):
+    """Work arrays in host memory, B on the host and the direct mode (B recomputed) against everything on the GPU:
+    J, K, factored K, J deferred around K, the cached right factor and the GIAO J/K."""
+    from pyscf import df, gto
+
+    from loupdft.gto import DensityFit
+
+    mol = gto.M(atom="O 0 0 0.12; H 0 0.76 -0.47; C 0.1 -0.9 -0.6", basis="cc-pvdz", charge=1, verbose=0)
+    auxmol = df.addons.make_auxmol(mol, "cc-pvdz-jkfit")
+    monkeypatch.setenv("LOUPDFT_GTO_UNPACK_MB", "0.1")  # several unpack blocks
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
+    rng = np.random.default_rng(7)
+    n = mol.nao
+    a = rng.standard_normal((n, n)) * 0.1
+    d = a @ a.T
+    x = rng.standard_normal((n, 7)) * 0.3
+    y = rng.standard_normal((n, 7)) * 0.3
+    xs = [rng.standard_normal((n, 7)) for _ in range(3)]
+
+    def run(fit):
+        out = [fit.get_j(d), fit.get_k(d), fit.get_k_factors(x, y), fit.get_k_factors(x)]
+        fit.defer_j(x @ x.T)
+        out.append(fit.get_k_factors(x))
+        out.append(fit.take_j())
+        fit.set_k_right(y)
+        out += list(fit.get_k_right(xs)) + list(fit.get_k_right(xs, anti=True))
+        out += list(fit.giao_jk(x))
+        return out
+
+    ref = run(DensityFit(mol, auxmol))
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    fit = DensityFit(mol, auxmol)
+    assert fit.direct == (env.get("LOUPDFT_GTO_DIRECT") == "1")
+    assert fit.work_host == (env.get("LOUPDFT_GTO_HOST_WORK") == "1")
+    for r, t in zip(ref, run(fit)):
+        np.testing.assert_allclose(t, r, atol=1e-11 * np.abs(r).max() + 1e-14)

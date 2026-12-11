@@ -3,6 +3,7 @@
 J, K and V_xc on the GPU (loupdft.gto.DensityFit); the one-electron integrals, ECPs, the grid and the
 starting guess from PySCF on the host; DIIS and the generalised eigenproblem in NumPy (nao^2 host work)."""
 
+import os
 import time
 
 import numpy as np
@@ -24,7 +25,8 @@ class NativeRKS:
 
     def __init__(self, mol, xc="pbe0", auxbasis="def2-universal-jkfit", grid_level=3, conv_tol=1e-10,
                  max_cycle=100, verbose=False, conv_tol_grad=None, coarse_grid_level=None, coarse_switch=1e-4,
-                 single_switch=None):
+                 single_switch=None, level_shift=0.0, damping=0.0, damp_cycles=0, diis_space=8, diis_start=1,
+                 k_local=None):
         key = xc.lower().replace(" ", "")
         if key not in FUNCTIONALS:
             raise NotImplementedError(f"functional {xc} (native: {', '.join(FUNCTIONALS)})")
@@ -40,6 +42,15 @@ class NativeRKS:
         self.coarse_grid_level, self.coarse_switch = coarse_grid_level, coarse_switch
         # early cycles with K in single precision until max |[F, D]| < single_switch (None: never)
         self.single_switch = single_switch
+        # convergence aids (difficult molecules): virtual orbitals raised by level_shift (Eh; the converged
+        # energy and orbitals do not change), F = (1 - damping) F + damping F_old in the first damp_cycles
+        # cycles, DIIS over the last diis_space Fock matrices from cycle diis_start
+        self.level_shift, self.damping, self.damp_cycles = level_shift, damping, damp_cycles
+        self.diis_space, self.diis_start = max(1, int(diis_space)), max(1, int(diis_start))
+        # opt-in: K with localized occupied orbitals and AO domains of completeness 1 - k_local (e.g. 1e-6) every
+        # cycle (FP32 in the single phase), instead of K_ref + the single-precision change (env LOUPDFT_GTO_LOCAL_K)
+        env_kl = os.environ.get("LOUPDFT_GTO_LOCAL_K")
+        self.k_local = k_local if k_local is not None else (float(env_kl) if env_kl else None)
         # after the single phase: K = K(C_r) (double, once) + single-precision K of the change (see _k_of)
         self._kref = None
         self._kref_pending = False
@@ -97,11 +108,16 @@ class NativeRKS:
     def _veff_factor(self, co):
         """(V_eff, E_two-electron + E_xc) of D = co co^T."""
         dm = co @ co.T
-        j = self.fit.get_j(dm)
+        if self.hyb != 0:
+            # J after K: with B partly in host memory J rides on K's pass over it (defer_j / take_j)
+            self.fit.defer_j(dm)
+            k = self._k_of(co)
+            j = self.fit.take_j()
+        else:
+            j = self.fit.get_j(dm)
         veff = j.copy()
         e = 0.5 * np.einsum("ij,ji->", dm, j)
         if self.hyb != 0:
-            k = self._k_of(co)
             veff -= 0.5 * self.hyb * k
             e -= 0.25 * self.hyb * np.einsum("ij,ji->", dm, k)
         if self.kind is not None:
@@ -132,6 +148,8 @@ class NativeRKS:
         (B C_r cached); later ones align co to C_r (co U, U the polar factor of co^T S C_r: the same density),
         Delta = co U - C_r, and add K(Delta, C_r) + its transpose + K(Delta, Delta) in single precision: errors
         ~1e-7 |Delta| instead of ~1e-7 |K|."""
+        if self.k_local and self.fit.b_device_cols >= self.fit.naux and not self.fit.direct:
+            return self.fit.get_k_local(co, self.k_local)
         if self._kref_pending and co.shape[1] == self.mol.nelectron // 2:
             self._kref_pending = False
             self.fit.set_k_single(False)
@@ -153,6 +171,10 @@ class NativeRKS:
         return k
 
     def _diag(self, f):
+        # on the GPU from nao 200 (ala4, nao 1064: SciPy 0.33 s per call on a shared 16-core host);
+        # LOUPDFT_GTO_GPU_EIGH=0: SciPy
+        if self.mol.nao >= 200 and os.environ.get("LOUPDFT_GTO_GPU_EIGH", "1") != "0":
+            return self.fit.eigh(0.5 * (f + f.T), self.s)
         from scipy.linalg import eigh
         return eigh(f, self.s)
 
@@ -179,6 +201,7 @@ class NativeRKS:
         self.fit.set_k_single(single)
         self._kref, self._kref_pending = None, False
         self._vref, self._vref_pending = None, False
+        f_old = None
         for it in range(1, self.max_cycle + 1):
             veff, e2 = self.get_veff(c, occ)
             f = self.h + veff
@@ -214,24 +237,31 @@ class NativeRKS:
                 self.converged = True
                 break
             e_old = e_tot
+            if self.damping > 0.0 and it <= self.damp_cycles and f_old is not None:
+                f = (1.0 - self.damping) * f + self.damping * f_old
+            f_old = f
             diis_f.append(f)
             diis_e.append(err)
-            if len(diis_f) > 8:
+            if len(diis_f) > self.diis_space:
                 diis_f.pop(0)
                 diis_e.pop(0)
-            nd = len(diis_f)
+            nd = len(diis_f) if it >= self.diis_start else 1
             b = -np.ones((nd + 1, nd + 1))
             b[nd, nd] = 0.0
             for i in range(nd):
                 for j in range(nd):
-                    b[i, j] = np.einsum("ij,ij->", diis_e[i], diis_e[j])
+                    b[i, j] = np.einsum("ij,ij->", diis_e[-nd + i], diis_e[-nd + j])
             rhs = np.zeros(nd + 1)
             rhs[nd] = -1.0
             try:
                 x = np.linalg.solve(b, rhs)[:nd]
-                f = sum(xi * fi for xi, fi in zip(x, diis_f))
+                f = sum(xi * fi for xi, fi in zip(x, diis_f[-nd:]))
             except np.linalg.LinAlgError:
                 pass
+            if self.level_shift > 0.0:
+                # F + shift (S - S D S / 2): the virtual space of the current density moves up by the shift
+                sd = self.s @ dm
+                f = f + self.level_shift * (self.s - 0.5 * sd @ self.s)
             e, c = self._diag(f)
         self.fit.set_k_single(False)
         self._kref, self._kref_pending = None, False

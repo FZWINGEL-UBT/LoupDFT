@@ -24,10 +24,33 @@ int ldft_gto_metric(ldft_gto* g, double* out);
 int ldft_gto_build_df(ldft_gto* g, const double* w);
 /* J[D]. */
 int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j);
+/* F C = S C diag(w) for symmetric f and positive definite s (n x n) on the GPU (cuSOLVER / rocSOLVER sygvd):
+ * w ascending, c the eigenvectors column-major (S-orthonormal). */
+int ldft_gto_eigh(ldft_gto* g, int n, const double* f, const double* s, double* w, double* c);
+/* J around an exchange call (split mode: J on the host blocks the exchange stages, one bus pass): defer sets
+ * *deferred (0: not split, call ldft_gto_coulomb instead), take returns J. */
+int ldft_gto_coulomb_defer(ldft_gto* g, const double* d, int* deferred);
+int ldft_gto_coulomb_take(ldft_gto* g, double* j);
 /* K of the density X Y^T: sum_P (B_P X)(B_P Y)^T. */
 int ldft_gto_exchange(ldft_gto* g, const double* x, const double* y, int ncol, double* k);
 /* ldft_gto_exchange and ldft_gto_vxc's V product in single precision (on != 0; about 1e-7 relative) or double
  * (0, the default). */
+/* At most ndev auxiliary columns of B (the packed three-centre tensor) on the device, the rest in pinned host
+ * memory read over the bus (-1: all on the device, 0: all on the host); call before ldft_gto_build_df.
+ * ldft_gto_b_device_cols: the columns on the device after the build. */
+int ldft_gto_set_b_device_cols(ldft_gto* g, int ndev);
+int ldft_gto_b_device_cols(ldft_gto* g, int* ndev);
+/* Work arrays (the B Y cache of exchange_right, the GIAO BC') in pinned host memory, streamed per block; before
+ * the first exchange_right. */
+int ldft_gto_set_work_host(ldft_gto* g, int on);
+/* K (nao x nao, column-major) of D = L L^T for localized occupied orbitals l (nao x nocc, column-major, columns in
+ * group order): group g has orbitals ooff[g] .. ooff[g+1]-1 and AO domain nidx[noff[g] .. noff[g+1]-1]. */
+int ldft_gto_exchange_local(ldft_gto* g, const double* l, int nocc, int ngroup, const int* noff, const int* nidx,
+                            const int* ooff, double* k);
+/* Direct mode (before ldft_gto_build_df): B is not stored, every product recomputes the 3c integrals. */
+int ldft_gto_set_direct(ldft_gto* g, int on);
+/* Free and total memory of the current GPU (GiB). */
+int ldft_gpu_mem_info(double* free_gib, double* total_gib);
 int ldft_gto_set_exchange_single(ldft_gto* g, int on);
 /* ldft_gto_vxc: 0 plain; 1 also store the grid potential and density as the reference; 2 V of (potential -
  * reference) only (its product in FP32; E_xc and N of the full density); 3 as 2 with x = X - X_r, y = X + X_r
