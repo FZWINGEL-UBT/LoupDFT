@@ -217,6 +217,12 @@ GtoDf::GtoDf(Device& dev, HostBasis orb, HostBasis aux) : dev_(dev), orb_h_(std:
         }
       if (mx * cfac >= 1e-15 * 0.5) pairs_.push_back({a, b});  // half the cut: rounding margin
     }
+  auto lsum = [&](const std::pair<int, int>& ab) { return orb_h_.shells[ab.first].l + orb_h_.shells[ab.second].l; };
+  std::stable_sort(pairs_.begin(), pairs_.end(), [&](const auto& x, const auto& y) { return lsum(x) < lsum(y); });
+  for (int L = 0; L <= kSmallL; ++L)
+    pair_upto_[L] = static_cast<int>(std::count_if(pairs_.begin(), pairs_.end(), [&](const auto& ab) {
+      return lsum(ab) <= L;
+    }));
   const std::vector<double> tab = build_rys_table();
   rys_ = ar.alloc<double>(tab.size());
   dev_.upload(rys_, tab.data(), tab.size() * sizeof(double));
@@ -273,10 +279,7 @@ void GtoDf::build(const std::vector<double>& w) {
     int s1 = s0, cb = 0;
     while (s1 < aux_.nshell && cb + ncart(aux_h_.shells[s1].l) <= cmax) cb += ncart(aux_h_.shells[s1++].l);
     LDFT_REQUIRE(s1 > s0, "gto: arena too small for one auxiliary shell");
-    tr.clear();
-    for (int c = s0; c < s1; ++c)
-      for (const auto& ab : pairs_) tr.push_back({ab.first, ab.second, orb_.nshell + c});
-    const int nsmall = order_small_first(tr, all_h_);
+    const int nsmall = block_triples(s0, s1, tr);
     dev_.upload(d_tr, tr.data(), tr.size() * sizeof(Triple));
     // x[c][b][a]: column-major nco x nco per auxiliary function c (local index); screened pairs stay zero
     const i64 sxc = static_cast<i64>(nco) * nco;
@@ -477,6 +480,26 @@ void GtoDf::exchange_right(const double* x, int nset, double* k, bool anti) {
   });
 }
 
+int GtoDf::block_triples(int s0, int s1, std::vector<Triple>& tr) const {
+  const int np = static_cast<int>(pairs_.size());
+  auto nsm = [&](int c) {
+    const int lc = aux_h_.shells[c].l;
+    return lc <= kSmallL ? pair_upto_[kSmallL - lc] : 0;
+  };
+  tr.resize(static_cast<std::size_t>(np) * (s1 - s0));
+  std::size_t q = 0;
+  for (int c = s0; c < s1; ++c) {
+    const int cc = orb_.nshell + c, n = nsm(c);
+    for (int i = 0; i < n; ++i) tr[q++] = {pairs_[i].first, pairs_[i].second, cc};
+  }
+  const int nsmall = static_cast<int>(q);
+  for (int c = s0; c < s1; ++c) {
+    const int cc = orb_.nshell + c;
+    for (int i = nsm(c); i < np; ++i) tr[q++] = {pairs_[i].first, pairs_[i].second, cc};
+  }
+  return nsmall;
+}
+
 void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj,
                     double* vk) {
   auto& ar = dev_.arena();
@@ -538,10 +561,7 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
     while (s1 < aux_.nshell && cb + ncart(aux_h_.shells[s1].l) <= cmax) cb += ncart(aux_h_.shells[s1++].l);
     LDFT_REQUIRE(s1 > s0, "gto: arena too small for one auxiliary shell (GIAO)");
     const i64 sxc = static_cast<i64>(nco) * nco;
-    tr.clear();
-    for (int c = s0; c < s1; ++c)
-      for (const auto& ab : pairs_) tr.push_back({ab.first, ab.second, orb_.nshell + c});
-    const int nsmall = order_small_first(tr, all_h_);
+    const int nsmall = block_triples(s0, s1, tr);
     dev_.upload(d_tr, tr.data(), tr.size() * sizeof(Triple));
     const i64 sblk = sxc * cmax;
     if (pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2)
