@@ -1,4 +1,4 @@
-"""Analytic nuclear gradients of the native Gaussian engine (PLAN.md section 15).
+"""Analytic nuclear gradients of the native Gaussian engine (PLAN.md section 16).
 
 The exact derivative of the energy NativeRKS minimises: the one-electron terms (kinetic, nuclear attraction,
 ECP, the energy-weighted density against the overlap derivative) and the nuclear repulsion from PySCF / libcint

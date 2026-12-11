@@ -3445,7 +3445,7 @@ Progress, 10 Dec (all on main):
 - Open: the 3c Rys kernels (GIAO 3c is now the largest NMR item); the remaining FP64 skinny products;
   B3LYP; native grids; pair screening for large molecules; the AO kernel's spill.
 
-## 15. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
+## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,
 PBE) on the native engine, then compute the shieldings: ORCA's `! PBE0 pcSseg-2 Opt` + NMR as one call.

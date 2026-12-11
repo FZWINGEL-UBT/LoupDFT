@@ -1,4 +1,4 @@
-"""Analytic nuclear gradients of the native Gaussian engine (PLAN.md section 15): central differences of the
+"""Analytic nuclear gradients of the native Gaussian engine (PLAN.md section 16): central differences of the
 native energy, PySCF's DF-RKS gradient with grid response, and the optimiser."""
 import numpy as np
 import pytest
@@ -70,3 +70,24 @@ def test_optimize_water_converges_and_reuses_orbitals():
     cycles = [h[2] for h in calc.history]
     assert max(cycles[2:]) < cycles[0]  # later SCFs start from the previous geometry's orbitals
     assert calc.history[-1][1] < 0.01 / (HARTREE_EV / BOHR_ANG)
+
+
+@pytest.mark.parametrize("env", [
+    {"LOUPDFT_GTO_CHOLESKY_W": "0"},
+    {"LOUPDFT_GTO_HOST_WORK": "1"},
+    {"LOUPDFT_GTO_HOST_WORK": "1", "LOUPDFT_GTO_HOST_B": "1"},
+    {"LOUPDFT_GTO_DIRECT": "1", "LOUPDFT_GTO_RAW_CMAX": "20", "LOUPDFT_GTO_OCHUNK": "2"},
+], ids=["eigh_w", "work_host", "work_host_b_host", "direct"])
+def test_grad_jk_memory_modes_and_fitting_matrix(env, monkeypatch):
+    """grad_jk under Cholesky W (default), symmetric M^-1/2 (CHOLESKY_W=0), host work arrays, host B, and direct
+    mode against the default GPU run (and PySCF)."""
+    from pyscf import gto
+    mol = gto.M(atom=WATER, basis="cc-pvdz", verbose=0)
+    monkeypatch.setenv("LOUPDFT_GTO_UNPACK_MB", "0.1")
+    mf0 = _native(mol, "pbe0")
+    g0 = mf0.nuc_grad()
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    mf = _native(mol, "pbe0")
+    g = mf.nuc_grad()
+    np.testing.assert_allclose(g, g0, atol=1e-11)

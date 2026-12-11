@@ -1,4 +1,4 @@
-"""Geometry optimisation on the native Gaussian engine (PLAN.md section 15): an ASE calculator (energy and
+"""Geometry optimisation on the native Gaussian engine (PLAN.md section 16): an ASE calculator (energy and
 analytic forces of loupdft.gto_scf.NativeRKS), optimize() as ORCA's "! PBE0 pcSseg-2 Opt", optimize_many() for
 sets of molecules (protein fragments, conformers) one after another on the GPU, and optimize_shielding():
 opt, then the GIAO shieldings of loupdft.molecular_nmr at the optimised geometry."""
