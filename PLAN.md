@@ -3591,3 +3591,20 @@ leaving no valid multi-GPU scaling numbers:
 3. An unkilled background `nvidia-smi` loop in `tools/modal_mgpu_job.sh` held the runner pipe open for 45 min
    after the errors; fixed with `</dev/null >/dev/null 2>&1` and an `EXIT` `trap` killing `$MON_PID`.
 Awaiting owner approval before any Modal rerun.
+
+**11 Dec 2026 (18:30 CET): Modal 4×A100-SXM4-80GB run 2 (`ap-p6CNRuTe5ZGHiC7o6zZ3AY`, `exit: 0`, 53.2 s GPU wall, $3.79 total).**
+The `glibc<=2.35`/static-`libstdc++` `.so` (`sm_80`) loaded cleanly and the monitor-loop fix exited
+immediately. `tools/mgpu_bench.py` completed all 9 runs across 1/2/4 GPUs (NCCL):
+- `si64_k` (64-atom Si, 10 k-points, 10 SCF iters, `E = -252.23785529596` Ha):
+  `1 GPU`: `t_scf 6.830 s` (`t_total 7.893 s`); `2 GPUs`: `6.283 s` (`7.335 s`); `4 GPUs`: `4.997 s` (`6.273 s`, 1.37x SCF).
+- `quartz_nmr` (9-atom quartz, 64 k-points, 13 SCF iters + GIPAW NMR, `sigma_iso` within ~2e-4 ppm):
+  `1 GPU`: `t_scf 1.008 s`, `t_nmr 4.462 s` (`t_total 5.663 s`);
+  `2 GPUs`: `t_scf 1.132 s`, `t_nmr 2.536 s` (`1.76x` NMR, `t_total 3.868 s`);
+  `4 GPUs`: `t_scf 1.073 s`, `t_nmr 1.639 s` (`2.72x` NMR, `t_total 3.028 s`).
+- `si216_gamma` (216-atom Si, Gamma, 11 SCF iters, stage B band+row+col split, `E = -851.1823836822` Ha):
+  `1 GPU`: `t_scf 5.141 s` (`t_total 5.419 s`); `2 GPUs`: `3.662 s` (`1.40x`, `t_total 4.402 s`);
+  `4 GPUs`: `3.017 s` (`1.70x`, `t_total 3.624 s`).
+- `tests/test_multi_gpu.py` (NCCL & peer) hit a collection error (`ModuleNotFoundError: No module named 'test_paw'`)
+  because creating `tests/__init__.py` turned `tests/` into a package so bare `import test_paw` also needs
+  `$PWD/tests` on `sys.path`; fixed in `tools/modal_mgpu_job.sh` (`sys.path[:0] = ['$PWD', '$PWD/tests']`,
+  verified locally against a dummy `site-packages/tests/__init__.py`).
