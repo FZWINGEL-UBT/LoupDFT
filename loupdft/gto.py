@@ -72,7 +72,10 @@ class DensityFit:
     def __del__(self):
         h = getattr(self, "_h", None)
         if h:
-            from ._lib import lib
+            try:
+                from ._lib import lib
+            except ImportError:  # interpreter shutting down: the process releases the device
+                return
             lib().ldft_gto_free(h)
             self._h = None
 

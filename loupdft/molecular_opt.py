@@ -14,13 +14,18 @@ OptResult = namedtuple("OptResult", "symbols positions energy converged steps fo
 
 
 def build_mol(symbols, positions, basis="pcSseg-2", charge=0):
-    """PySCF Mole in Angstrom; basis from PySCF's library, else the Basis Set Exchange (as molecular_nmr)."""
+    """PySCF Mole in Angstrom; basis from PySCF's library, a file (NWChem format), else the Basis Set Exchange
+    (as molecular_nmr)."""
+    import os
+
     from pyscf import gto
 
     def load(el):
         try:
             return gto.basis.load(basis, el)
         except Exception:
+            if os.path.isfile(basis):
+                return gto.basis.parse(open(basis).read(), el)
             import basis_set_exchange as bse
             return gto.load(bse.get_basis(basis, elements=[el], fmt="nwchem"), el)
 
@@ -55,6 +60,11 @@ class NativeCalculator(_ase_calculator_base()):
     def __init__(self, xc="pbe0", basis="pcSseg-2", auxbasis="def2-universal-jkfit", grid_level=3, charge=0,
                  conv_tol=1e-10, conv_tol_grad=1e-6, **scf):
         super().__init__()
+        # molecular_nmr.shielding's switches: a coarse first grid, FP32 K / XC until max |[F, D]| < 1e-5 (the last
+        # cycles and the gradient in FP64)
+        scf.setdefault("coarse_grid_level", max(grid_level - 3, 0) if grid_level > 0 else None)
+        scf.setdefault("coarse_switch", 1e-3)
+        scf.setdefault("single_switch", 1e-5)
         self.xc, self.basis, self.auxbasis, self.grid_level, self.charge = xc, basis, auxbasis, grid_level, charge
         self.conv_tol, self.conv_tol_grad, self.scf_opts = conv_tol, conv_tol_grad, scf
         self.mf = None
