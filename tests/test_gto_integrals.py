@@ -294,9 +294,10 @@ def test_ozaki_gemm_matches_dgemm(ta, tb):
 @pytest.mark.parametrize("env", [
     {"LOUPDFT_GTO_HOST_WORK": "1"},
     {"LOUPDFT_GTO_HOST_WORK": "1", "LOUPDFT_GTO_HOST_B": "1"},
+    {"LOUPDFT_GTO_B_DEVICE_GIB": "0", "LOUPDFT_GTO_DIRECT": "0", "LOUPDFT_GTO_HOST_WORK": "0"},
     {"LOUPDFT_GTO_DIRECT": "1", "LOUPDFT_GTO_RAW_CMAX": "20", "LOUPDFT_GTO_OCHUNK": "2"},
     {"LOUPDFT_GTO_DIRECT": "1", "LOUPDFT_GTO_HOST_WORK": "1", "LOUPDFT_GTO_OCHUNK": "3"},
-], ids=["work_host", "work_host_b_host", "direct", "direct_work_host"])
+], ids=["work_host", "work_host_b_host", "zero_cap", "direct", "direct_work_host"])
 def test_memory_modes_match_device(env, monkeypatch):
     """Work arrays in host memory, B on the host and the direct mode (B recomputed) against everything on the GPU:
     J, K, factored K, J deferred around K, the cached right factor and the GIAO J/K."""
@@ -332,5 +333,7 @@ def test_memory_modes_match_device(env, monkeypatch):
     fit = DensityFit(mol, auxmol)
     assert fit.direct == (env.get("LOUPDFT_GTO_DIRECT") == "1")
     assert fit.work_host == (env.get("LOUPDFT_GTO_HOST_WORK") == "1")
+    if env.get("LOUPDFT_GTO_B_DEVICE_GIB") == "0" or env.get("LOUPDFT_GTO_HOST_B") == "1":
+        assert fit.b_device_cols == 0
     for r, t in zip(ref, run(fit)):
         np.testing.assert_allclose(t, r, atol=1e-11 * np.abs(r).max() + 1e-14)

@@ -59,6 +59,37 @@ def test_gradient_after_coarse_grid_and_single_phase():
     np.testing.assert_allclose(g1, g0, atol=2e-6)
 
 
+@pytest.mark.parametrize("opts", [{"fit_method": "local"}, {"k_method": "cosx"}, {"k_local": 1e-6}])
+def test_approximate_energy_cannot_get_dense_gradient(opts):
+    from pyscf import gto
+    from loupdft.gto_grad import nuc_grad
+    from loupdft.molecular_opt import NativeCalculator
+
+    with pytest.raises(NotImplementedError):
+        NativeCalculator(**opts)
+    mf = _native(gto.M(atom=WATER, basis="cc-pvdz", verbose=0), "pbe0", **opts)
+    with pytest.raises(NotImplementedError, match="dense DF"):
+        mf.nuc_grad()
+    with pytest.raises(NotImplementedError, match="dense DF"):
+        nuc_grad(mf)
+
+
+def test_calculator_pins_dense_energy_and_forces(monkeypatch):
+    from ase import Atoms
+    from loupdft.molecular_opt import NativeCalculator
+
+    atoms = Atoms("OH2", positions=[[0, 0, 0.12], [0, 0.80, -0.45], [0, -0.74, -0.49]])
+    atoms.calc = NativeCalculator(basis="cc-pvdz")
+    forces = atoms.get_forces()
+    energy = atoms.get_potential_energy()
+    monkeypatch.setenv("LOUPDFT_GTO_FIT", "local")
+    monkeypatch.setenv("LOUPDFT_GTO_K", "cosx")
+    monkeypatch.setenv("LOUPDFT_GTO_LOCAL_K", "1e-5")
+    atoms.calc = NativeCalculator(basis="cc-pvdz", fit_method="auto", k_method="auto")
+    np.testing.assert_allclose(atoms.get_forces(), forces, atol=1e-6)
+    assert abs(atoms.get_potential_energy() - energy) < 1e-8
+
+
 def test_optimize_water_converges_and_reuses_orbitals():
     from loupdft.molecular_opt import HARTREE_EV, BOHR_ANG, NativeCalculator, optimize
     calc = NativeCalculator(xc="pbe", basis="cc-pvdz", grid_level=2)

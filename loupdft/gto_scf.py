@@ -51,12 +51,21 @@ class NativeRKS:
         # cycle (FP32 in the single phase), instead of K_ref + the single-precision change (env LOUPDFT_GTO_LOCAL_K)
         env_kl = os.environ.get("LOUPDFT_GTO_LOCAL_K")
         self.k_local = k_local if k_local is not None else (float(env_kl) if env_kl else None)
-        # opt-in exchange method: None / "df" (default, bit-identical) or "cosx" (seminumerical sn-K;
-        # env LOUPDFT_GTO_K=cosx, grid level env LOUPDFT_GTO_COSX_GRID, default level 1)
-        env_km = os.environ.get("LOUPDFT_GTO_K")
-        km = k_method if k_method is not None else (env_km.strip().lower() if env_km else None)
-        if km not in (None, "", "df", "cosx"):
-            raise ValueError(f"k_method must be None, 'df', or 'cosx' (got {km!r})")
+
+        def method(value, env, choices):
+            option = str(os.environ.get(env, "auto") if value is None else value).strip().lower() or "auto"
+            if option not in choices:
+                raise ValueError(f"{env}: expected one of {choices}, got {option!r}")
+            return option
+
+        km = method(k_method, "LOUPDFT_GTO_K", ("auto", "df", "cosx"))
+        fm = method(fit_method, "LOUPDFT_GTO_FIT", ("auto", "dense", "local"))
+        if self.k_local and (km == "cosx" or fm == "local"):
+            raise ValueError("k_local requires dense DF exchange")
+        if not self.hyb and (km == "cosx" or self.k_local):
+            raise ValueError("COSX and k_local require exact exchange")
+        self._methods = fm, km
+        self._purpose = "scf"
         self.k_method = "cosx" if km == "cosx" else None
         env_cg = os.environ.get("LOUPDFT_GTO_COSX_GRID")
         if cosx_grid_level is not None:
@@ -65,8 +74,8 @@ class NativeRKS:
             cg = env_cg.strip().lower()
             self.cosx_grid_level = "tuned" if cg == "tuned" else int(cg)
         else:
-            self.cosx_grid_level = "tuned"
-        self.fit_method = fit_method if fit_method is not None else os.environ.get("LOUPDFT_GTO_FIT", "dense")
+            self.cosx_grid_level = 1 if km == "cosx" else "tuned"
+        self.fit_method = "local" if fm == "local" else "dense"
         self.ldf_rdom, self.ldf_pcut = ldf_rdom, ldf_pcut
         # after the single phase: K = K(C_r) (double, once) + single-precision K of the change (see _k_of)
         self._kref = None
@@ -76,6 +85,23 @@ class NativeRKS:
         self._j_mode = 0
         self.converged = False
         self.timings = {}
+
+    def _auto_profile(self):
+        # No extrapolation to other engines, functionals, bases, grid/screening settings
+        # or non-default fit parameters. Also recognise PySCF/BSE per-element basis dicts.
+        if (type(self) is not NativeRKS or self._methods != ("auto", "auto") or self.k_local
+                or self.xc != "pbe0" or self.grid_level != 3 or self.cosx_grid_level != "tuned"
+                or self.auxbasis != "def2-universal-jkfit" or self.mol.has_ecp() or self.mol.cart
+                or self.ldf_rdom is not None or self.ldf_pcut is not None
+                or self.coarse_grid_level != 0 or self.coarse_switch != 1e-2 or self.single_switch != 1e-4
+                or self.mol.charge != 0 or not 314 <= self.mol.nao <= 2064):
+            return None
+        if any(os.environ.get(key) for key in (
+                "LOUPDFT_GTO_LDF_RDOM", "LOUPDFT_GTO_LDF_PCUT", "LOUPDFT_COSX_THR",
+                "LOUPDFT_COSX_HYBRID_THR", "LOUPDFT_COSX_BLOCK", "LOUPDFT_GTO_UNPACK_MB",
+                "LOUPDFT_GTO_RAW_CMAX", "LOUPDFT_GTO_OCHUNK", "LOUPDFT_GTO_STAGE", "LOUPDFT_GTO_BLOCK")):
+            return None
+        return self._purpose
 
     def build(self):
         from pyscf import df, dft
@@ -96,8 +122,17 @@ class NativeRKS:
             self.coarse_grids.level = self.coarse_grid_level
             self.coarse_grids.build()
         t1 = time.perf_counter()
-        self.fit = DensityFit(mol, self.auxmol, fit_method=self.fit_method,
-                              ldf_rdom=self.ldf_rdom, ldf_pcut=self.ldf_pcut)
+        fm, km = self._methods
+        self.fit = DensityFit(mol, self.auxmol, fit_method=fm, ldf_rdom=self.ldf_rdom,
+                              ldf_pcut=self.ldf_pcut, _profile=self._auto_profile())
+        self.fit_method = self.fit.fit_method
+        if self.k_local and (self.fit.direct or self.fit.b_device_cols < self.fit.naux):
+            raise ValueError("k_local requires B stored entirely on the device")
+        self.k_method = "cosx" if km == "cosx" or self.fit.auto_reason else None
+        if self.fit.auto_reason:
+            import warnings
+            warnings.warn(f"NativeRKS selected {self.fit_method} + COSX ({self.fit.auto_reason}); "
+                          "use fit_method='dense', k_method='df' for dense DF", stacklevel=2)
         self._on_grid = None
         if self.kind is not None:
             self._use_grid(self.coarse_grids or self.grids)
@@ -113,7 +148,7 @@ class NativeRKS:
             self.cosx_grids = dft.gen_grid.Grids(mol)
             if self.cosx_grid_level == "tuned":
                 # Pruned intermediate per-element COSX grid (H/He (20,50), heavy (25,194), nwchem_prune):
-                # ~1.7x fewer points than PySCF level=1, <= 0.016 ppm max NMR error and < 1e-5 Eh/atom.
+                # ~1.7x fewer points than PySCF level=1. Measured errors: PLAN.md §14.
                 els = sorted(set(mol.atom_symbol(i) for i in range(mol.natm)))
                 self.cosx_grids.atom_grid = {el: ((20, 50) if el in ("H", "He") else (25, 194)) for el in els}
             elif isinstance(self.cosx_grid_level, (tuple, dict)):
@@ -157,31 +192,10 @@ class NativeRKS:
     def _veff_factor(self, co):
         """(V_eff, E_two-electron + E_xc) of D = co co^T."""
         dm = co @ co.T
-        if self.hyb != 0:
-            if self.k_method == "cosx":
-                if self._j_mode:
-                    self.fit.set_j_mode(self._j_mode)
-                try:
-                    j = self.fit.get_j(dm)
-                finally:
-                    if self._j_mode:
-                        self.fit.set_j_mode(0)
-                tk = time.perf_counter()
-                k = self._k_of(co)
-                self.timings["k_time"] = self.timings.get("k_time", 0.0) + (time.perf_counter() - tk)
-            else:
-                # J after K: with B partly in host memory J rides on K's pass over it (defer_j / take_j)
-                self.fit.defer_j(dm)
-                tk = time.perf_counter()
-                k = self._k_of(co)
-                self.timings["k_time"] = self.timings.get("k_time", 0.0) + (time.perf_counter() - tk)
-                if self._j_mode:
-                    self.fit.set_j_mode(self._j_mode)
-                try:
-                    j = self.fit.take_j()
-                finally:
-                    if self._j_mode:
-                        self.fit.set_j_mode(0)
+        # Only dense exchange can carry J on its pass over the host part of B.
+        deferred = self.hyb != 0 and self.k_method != "cosx" and self.fit.fit_method == "dense"
+        if deferred:
+            self.fit.defer_j(dm)
         else:
             if self._j_mode:
                 self.fit.set_j_mode(self._j_mode)
@@ -190,8 +204,14 @@ class NativeRKS:
             finally:
                 if self._j_mode:
                     self.fit.set_j_mode(0)
-        if self._j_mode == 1:
-            self._j_mode = 2
+            if self._j_mode == 1:
+                self._j_mode = 2
+        if self.hyb != 0:
+            tk = time.perf_counter()
+            k = self._k_of(co)
+            self.timings["k_time"] = self.timings.get("k_time", 0.0) + (time.perf_counter() - tk)
+            if deferred:
+                j = self.fit.take_j()
         veff = j.copy()
         e = 0.5 * np.einsum("ij,ji->", dm, j)
         if self.hyb != 0:
@@ -237,15 +257,16 @@ class NativeRKS:
             cr, kref = self._kref
             w, _, vt = np.linalg.svd(co.T @ self.s @ cr)
             d = co @ (w @ vt) - cr
-            # (cr + d)(cr + d)^T - cr cr^T = d (cr + d/2)^T + (cr + d/2) d^T: one COSX pass
+            # Form both halves of the density update before applying the one-sided
+            # quadrature. M[d,mid] + M[d,mid]^T is not sym(M[d,mid] + M[mid,d]).
+            mid = cr + 0.5 * d
             self.fit.set_k_single(True)
             try:
-                m = self.fit.get_k_snk_factors(d, cr + 0.5 * d)
-                k = kref + m + m.T
+                k = kref + self.fit.get_k_snk_factors(d, mid, update=True)
             finally:
                 self.fit.set_k_single(False)
             return k
-        if self.k_local and self.fit.fit_method == "dense" and self.fit.b_device_cols >= self.fit.naux and not self.fit.direct:
+        if self.k_local:
             return self.fit.get_k_local(co, self.k_local)
         if self._kref_pending and co.shape[1] == self.mol.nelectron // 2:
             self._kref_pending = False
@@ -287,8 +308,10 @@ class NativeRKS:
         if dm0 is None:
             dm0 = scf.hf.init_guess_by_minao(mol)
         single = self.single_switch is not None
-        if (self.k_method == "cosx" or self.fit.fit_method == "local") and single:
-            self.fit.set_k_single(True)
+        self._kref, self._kref_pending = None, False
+        self._vref, self._vref_pending = None, False
+        self._j_mode = 3 if single and self.fit.fit_method == "local" else 0
+        self.fit.set_k_single(single and (self.k_method == "cosx" or self.fit.fit_method == "local"))
         # orbitals of the guess density's full Fock matrix
         e, c = self._diag(self.h + self.get_veff_dm(dm0)[0])
         enuc = mol.energy_nuc()
@@ -298,10 +321,6 @@ class NativeRKS:
         self.coarse_cycles = 0
         self.single_cycles = 0
         self.fit.set_k_single(single)
-        self._kref, self._kref_pending = None, False
-        self._vref, self._vref_pending = None, False
-        self._j_mode = 0
-        self.fit.set_j_mode(0)
         f_old = None
         for it in range(1, self.max_cycle + 1):
             veff, e2 = self.get_veff(c, occ)
@@ -329,7 +348,8 @@ class NativeRKS:
                     self.single_cycles = it
                     self._kref_pending = self.hyb != 0
                     self._vref_pending = self.kind is not None
-                    self._j_mode = 1
+                    if self.fit.fit_method == "local":
+                        self._j_mode = 1
                 diis_f, diis_e = [], []
                 veff, e2 = self.get_veff(c, occ)
                 f = self.h + veff
@@ -337,7 +357,8 @@ class NativeRKS:
                 err = f @ dm @ self.s - self.s @ dm @ f
                 errn = np.abs(err).max()
                 e_old = None
-            elif e_old is not None and abs(e_tot - e_old) < self.conv_tol and errn < self.conv_tol_grad:
+            elif (not single and (self._on_grid is self.grids or self._on_grid is None)
+                  and e_old is not None and abs(e_tot - e_old) < self.conv_tol and errn < self.conv_tol_grad):
                 self.converged = True
                 break
             e_old = e_tot

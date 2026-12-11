@@ -733,7 +733,7 @@ void sym_finish(Device& dev, int n, const double* m, double* out, bool sym, bool
   if (anti) {
     parallel_for(dev, nn, [=] __device__(i64 i) {
       const i64 r = i % n, c = i / n;
-      out[i] = m[r + c * n] - m[c + r * n];
+      out[i] = 0.5 * (m[r + c * n] - m[c + r * n]);
     });
   } else if (sym) {
     parallel_for(dev, nn, [=] __device__(i64 i) {
@@ -1281,15 +1281,17 @@ void GtoSnK::set_right(const double* y, int ncol) {
     if (ycart_cache_) (void)gpuFree(ycart_cache_);
     ycart_cache_ = nullptr;
     LDFT_CUDA(gpuMalloc(reinterpret_cast<void**>(&ycart_cache_),
-                        static_cast<std::size_t>(ncart_) * ncol * sizeof(double)));
+                        static_cast<std::size_t>(ncart_ + nao_) * ncol * sizeof(double)));
     right_cap_ = ncol;
   }
   right_cols_ = ncol;
+  dev_.copy(ycart_cache_ + static_cast<i64>(ncart_) * ncol, y, static_cast<i64>(nao_) * ncol * sizeof(double));
   gemm_f64(dev_, 'N', 'N', ncart_, ncol, nao_, 1.0, c2s_, ncart_, y, nao_, 0.0, ycart_cache_, ncart_);
 }
 
 template <class Real>
-void GtoSnK::run_chunks(const double* x, int nset, const double* ycart, int ncol, double* khalf) {
+void GtoSnK::run_chunks(const double* x, int nset, const double* ycart, int ncol, double* khalf,
+                         const double* reverse_y, double sign) {
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
 
@@ -1327,6 +1329,20 @@ void GtoSnK::run_chunks(const double* x, int nset, const double* ycart, int ncol
     f_f32 = ar.alloc<float>(n_fg_max);
     g_f32 = ar.alloc<float>(n_fg_max);
     fmax_f32 = ar.alloc<float>(std::max(1, nshell_));
+  }
+
+  // The reverse product needs X_cart for each perturbation and one common Phi Y.
+  // Reuse the forward gather/Psi scratch; the expensive A_cart contraction runs only once.
+  Real* xcart = nullptr;
+  const i64 stride = static_cast<i64>(ncart_) * ncol;
+  if (reverse_y) {
+    xcart = ar.alloc<Real>(stride * nset);
+    ArenaScope scx(ar);
+    double* xc;
+    if constexpr (sizeof(Real) == 8) xc = xcart;
+    else xc = ar.alloc<double>(stride * nset);
+    gemm_f64(dev_, 'N', 'N', ncart_, ncol * nset, nao_, 1.0, c2s_, ncart_, x, nao_, 0.0, xc, ncart_);
+    if constexpr (sizeof(Real) == 4) cast_d2f(dev_, stride * nset, xc, xcart);
   }
 
   const SnkShellPairT<Real>* d_pairs = nullptr;
@@ -1374,6 +1390,21 @@ void GtoSnK::run_chunks(const double* x, int nset, const double* ycart, int ncol
       gemm_batched(dev_, 'N', 'N', n, ncol * nset, na, 1.0f, phi_f, n, 0, xsub_r, na, 0, 0.0f, psi_r, n, 0, 1);
       gemm_batched(dev_, 'N', 'T', n, ncart_, ncol, 1.0f, psi_r, n, static_cast<i64>(n) * ncol, ycart_r, ncart_, 0,
                    0.0f, f_buf, n, static_cast<i64>(n) * ncart_, nset);
+    }
+
+    if (reverse_y) {
+      gather_rows(c, reverse_y, ncol, xsub_d);
+      if constexpr (sizeof(Real) == 8) {
+        gemm_f64(dev_, 'N', 'N', n, ncol, na, 1.0, phi_d, n, xsub_d, na, 0.0, psi_r, n);
+        for (int s = 0; s < nset; ++s)
+          gemm_f64(dev_, 'N', 'T', n, ncart_, ncol, sign, psi_r, n, xcart + s * stride, ncart_, 1.0,
+                   f_buf + static_cast<i64>(s) * n * ncart_, n);
+      } else {
+        cast_d2f(dev_, static_cast<i64>(na) * ncol, xsub_d, xsub_r);
+        gemm_batched(dev_, 'N', 'N', n, ncol, na, 1.0f, phi_f, n, 0, xsub_r, na, 0, 0.0f, psi_r, n, 0, 1);
+        gemm_batched(dev_, 'N', 'T', n, ncart_, ncol, static_cast<float>(sign), psi_r, n, 0, xcart, ncart_, stride, 1.0f,
+                     f_buf, n, static_cast<i64>(n) * ncart_, nset);
+      }
     }
 
     // 2. Per-shell max |F_cart| for chunk-level pair screening
@@ -1461,7 +1492,8 @@ void GtoSnK::run_chunks(const double* x, int nset, const double* ycart, int ncol
   }
 }
 
-void GtoSnK::compute(const double* x, int nset, const double* ycart, int ncol, double* k_out, bool sym, bool anti) {
+void GtoSnK::compute(const double* x, int nset, const double* ycart, int ncol, double* k_out, bool sym, bool anti,
+                     const double* reverse_y) {
   PhaseTimer pt(dev_, single_ ? "snk_f32" : "snk_f64");
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
@@ -1471,9 +1503,9 @@ void GtoSnK::compute(const double* x, int nset, const double* ycart, int ncol, d
   dev_.zero(khalf, n_khalf * sizeof(double));
 
   if (single_) {
-    run_chunks<float>(x, nset, ycart, ncol, khalf);
+    run_chunks<float>(x, nset, ycart, ncol, khalf, reverse_y, anti ? -1.0 : 1.0);
   } else {
-    run_chunks<double>(x, nset, ycart, ncol, khalf);
+    run_chunks<double>(x, nset, ycart, ncol, khalf, reverse_y, anti ? -1.0 : 1.0);
   }
   pt.mark("chunks");
 
@@ -1493,17 +1525,18 @@ void GtoSnK::compute(const double* x, int nset, const double* ycart, int ncol, d
   pt.mark("finish");
 }
 
-void GtoSnK::exchange(const double* x, const double* y, int ncol, double* k) {
+void GtoSnK::exchange(const double* x, const double* y, int ncol, double* k, bool update) {
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
   double* ycart = ar.alloc<double>(std::max<i64>(1, static_cast<i64>(ncart_) * ncol));
   gemm_f64(dev_, 'N', 'N', ncart_, ncol, nao_, 1.0, c2s_, ncart_, y, nao_, 0.0, ycart, ncart_);
-  compute(x, 1, ycart, ncol, k, /*sym=*/(x == y), /*anti=*/false);
+  compute(x, 1, ycart, ncol, k, update || x == y, false, update ? y : nullptr);
 }
 
 void GtoSnK::exchange_right(const double* x, int nset, double* k, bool anti) {
   LDFT_REQUIRE(ycart_cache_ && right_cols_ > 0, "GtoSnK::exchange_right: set_right not called");
-  compute(x, nset, ycart_cache_, right_cols_, k, /*sym=*/false, anti);
+  compute(x, nset, ycart_cache_, right_cols_, k, false, anti,
+          anti ? ycart_cache_ + static_cast<i64>(ncart_) * right_cols_ : nullptr);
 }
 
 }  // namespace ldft::gto

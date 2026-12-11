@@ -37,6 +37,8 @@ def nuc_grad(mf, timings=None):
     from pyscf import scf
     from pyscf.grad import rhf as rhf_grad
 
+    if mf.fit.fit_method != "dense" or mf.k_method == "cosx" or mf.k_local:
+        raise NotImplementedError("Nuclear gradients require dense DF without COSX or localized exchange")
     mol = mf.mol
     t0 = time.perf_counter()
     occ, c, e = mf.mo_occ, mf.mo_coeff, mf.mo_energy

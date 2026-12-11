@@ -54,7 +54,7 @@ class GtoLdf {
 
   void set_exchange_single(bool on) { k_single_ = on; }
   void set_j_mode(int mode) { j_mode_ = mode; }
-  void set_work_host(bool on) { work_host_ = on; }
+  void set_work_host(bool on) { work_host_ = on; work_fixed_ = true; }
   bool work_host() const { return work_host_; }
 
   std::vector<double> metric();
@@ -79,10 +79,9 @@ class GtoLdf {
   void sph_axis(const GtoDf::DevBasis& b, int j0, int nj, int cbase, i64 na, i64 nouter, const double* in, i64 is_j,
                 i64 is_o, double* out, i64 os_j, i64 os_o);
   void orb_to_sph(const double* cart, double* tmp, double* out, int cb);
-  void coulomb_fit_vec(const double* d, double* c_fit, bool force_f64, double skip_cut = 1e-13);
-  void coulomb_build_vec(const double* c_fit, double* j, bool force_f64, double f32_cut = 1e-4,
-                         double skip_cut = 1e-13);
-  void coulomb_direct(const double* d, double* j, bool force_f64, bool inc_f32 = false);
+  void coulomb_fit_vec(const double* d, double* c_fit, double f32_cut = 0, double skip_cut = 1e-13);
+  void coulomb_build_vec(const double* c_fit, double* j, double f32_cut, double skip_cut);
+  void coulomb_direct(const double* d, double* j, double f32_cut, double skip_cut);
   void contract_c_x_f64(const double* x, int nc, double* g) const;
   void contract_c_x_f32(const float* xf, int nc, float* gf) const;
 
@@ -147,16 +146,15 @@ class GtoLdf {
   double* d_q_aux_ = nullptr;
   double* d_last_ = nullptr;
   double* j_last_ = nullptr;
-  bool have_j_last_ = false;
-  bool j_last_f64_ = false;
-  int j_inc_count_ = 0;
+  bool have_j_ref_ = false;
 
   // Cached right factor tilde_H(Y) = M H(Y): [P + naux * (i + ncol * m)], device or pinned host.
   double* hy_ = nullptr;
   bool hy_host_ = false;
   bool work_host_ = false;
+  bool work_fixed_ = false;
   bool k_single_ = false;
-  int j_mode_ = 0;  // 0: FP64 (with FP64 inc), 1: store FP64 J_ref, 2: FP32 inc over J_ref
+  int j_mode_ = 0;  // 0: FP64, 1: store FP64 J_ref, 2: mixed delta from J_ref, 3: early mixed J
   int hy_cols_ = 0, hy_cap_ = 0;
 };
 

@@ -133,6 +133,128 @@ def test_ldf_sparse_bytes_and_accuracy_ethanol():
     assert np.abs(iso_loc - iso_ref).max() < 0.05
 
 
+def test_memory_rescue_requires_actual_device_and_host_peak():
+    from loupdft.gto import _GIB, _dense_plan, _rescue_plan
+
+    n, aux, occ = 1200, 2450, 94
+    cubic = 8 * n * aux * occ
+    # Stage and unpack packing, not just stored B, determine the first direct case.
+    dense = _dense_plan(n, aux, occ, 10 * _GIB, None, "auto", "auto", "auto", None, _GIB)
+    assert 0 < dense.cols < aux and dense.host_work
+    assert dense.host == 4 * n * (n + 1) * (aux - dense.cols) + 2 * cubic
+    assert not _dense_plan(n, aux, occ, 10 * _GIB, dense.host, "auto", "auto", "auto", None, _GIB).direct
+    assert _dense_plan(n, aux, occ, 10 * _GIB, dense.host - 1, "auto", "auto", "auto", None, _GIB).direct
+    assert not _dense_plan(n, aux, occ, 10 * _GIB, dense.host - 1, "auto", "auto", "0", None, _GIB).direct
+
+    def rescue(room, host, purpose="nmr"):
+        return _rescue_plan(purpose, n, aux, occ, 1350, 4, _GIB, 5 * _GIB, room, host,
+                            lambda: (2 * _GIB, _GIB))
+
+    plan = rescue(16 * _GIB, cubic)
+    assert plan.host_work and plan.host == cubic
+    peak = plan.arena + 2 * _GIB + 8 * (n + 1350) * occ
+    assert rescue(peak, cubic) == plan
+    assert rescue(peak - 1, cubic) is None
+    assert rescue(peak, cubic - 1) is None
+    assert rescue(peak, None) is None
+    assert rescue(peak, cubic, None) is None
+    assert rescue(7 * _GIB, _GIB, "scf") is not None
+    assert rescue(7 * _GIB, _GIB - 1, "scf") is None
+
+    # Stored B exceeds host space, but direct still fits; no reason to change models.
+    direct = _dense_plan(n, aux, occ, 10 * _GIB, 0, "auto", "auto", "auto", None, _GIB)
+    assert direct.direct and not direct.host_work and direct.fits(10 * _GIB, 0)
+    # A tight device budget prevents both stored and direct fits for a smaller basis,
+    # whereas a screened local fit with grid exchange fits even at the upper bound.
+    direct = _dense_plan(650, 1280, 51, 5 * _GIB, 10 * _GIB, "auto", "auto", "auto", None, _GIB)
+    assert direct.direct and not direct.fits(5 * _GIB, 10 * _GIB)
+    assert _rescue_plan("nmr", 650, 1280, 51, 720, 4, _GIB, 4 * _GIB, 5 * _GIB, 10 * _GIB,
+                        lambda: (_GIB // 2, _GIB)) is not None
+
+
+def test_stored_before_direct_before_memory_rescue():
+    """Finite pcSseg-2 case: only the tightest budget should reach the rescue planner."""
+    from loupdft.gto import _GIB, _dense_plan
+
+    def plan(room):
+        return _dense_plan(314, 582, 24, room, 8 * _GIB, "auto", "auto", "auto", None, _GIB)
+
+    tight, ample = 3 * _GIB, 4 * _GIB
+    assert plan(tight).direct and not plan(tight).fits(tight, 8 * _GIB)
+    assert not plan(ample).direct and plan(ample).fits(ample, 8 * _GIB)
+
+
+def test_ldf_scf_mixed_matches_fp64():
+    from pyscf import gto
+    from loupdft.gto_scf import NativeRKS
+
+    mol = gto.M(atom=ETHANOL, basis="cc-pvdz", verbose=0)
+    opts = dict(fit_method="local", k_method="df", coarse_grid_level=0, coarse_switch=1e-2, conv_tol_grad=1e-7)
+    pure = NativeRKS(mol, **opts)
+    mixed = NativeRKS(mol, single_switch=1e-4, **opts)
+    assert abs(pure.kernel() - mixed.kernel()) < 1e-8
+    assert pure.converged and mixed.converged and 0 < mixed.single_cycles < mixed.cycles
+
+
+def test_incremental_j_does_not_contaminate_exact_calls():
+    from pyscf import df, gto
+    from loupdft.gto import DensityFit
+
+    mol = gto.M(atom=ETHANOL, basis="cc-pvdz", verbose=0)
+    aux = df.addons.make_auxmol(mol, "def2-universal-jkfit")
+    fit = DensityFit(mol, aux, fit_method="local")
+    rng = np.random.default_rng(431)
+    x = rng.normal(scale=0.15, size=(mol.nao, mol.nelectron // 2))
+    d = x @ x.T
+    target = d + 1e-5 * rng.normal(size=d.shape)
+    ref = fit.get_j(target)
+    fit.set_j_mode(3)
+    fit.get_j(d)
+    fit.set_j_mode(1)
+    fit.get_j(d)
+    fit.set_j_mode(2)
+    for scale in (1e-3, 1e-4, 1e-5):
+        fit.get_j(d + scale * rng.normal(size=d.shape))
+    inc = fit.get_j(target)
+    fit.set_j_mode(0)
+    np.testing.assert_allclose(inc, ref, rtol=0, atol=1e-9)
+    np.testing.assert_allclose(fit.get_j(target), ref, rtol=0, atol=1e-10)
+
+
+def test_unrelated_orbital_basis_is_not_a_rescue_candidate():
+    from pyscf import gto
+    from loupdft.gto import _matches_pcsseg2
+
+    mol = gto.M(atom=WATER, basis="cc-pvdz", verbose=0)
+    assert not _matches_pcsseg2(mol)
+
+
+def test_exact_low_level_and_keyword_precedence(monkeypatch):
+    from pyscf import df, gto
+    from loupdft.gto import DensityFit
+    from loupdft.gto_scf import NativeRKS
+
+    mol = gto.M(atom=WATER, basis="cc-pvdz", verbose=0)
+    aux = df.addons.make_auxmol(mol, "def2-universal-jkfit")
+    monkeypatch.setenv("LOUPDFT_GTO_FIT", "local")
+    monkeypatch.setenv("LOUPDFT_GTO_K", "cosx")
+    assert DensityFit(mol, aux).fit_method == "local"
+    assert DensityFit(mol, aux, fit_method="auto").fit_method == "dense"
+    assert NativeRKS(mol).cosx_grid_level == 1
+    for fm, km in (("dense", "df"), ("AUTO", "auto")):
+        mf = NativeRKS(mol, fit_method=fm, k_method=km).build()
+        assert mf.fit.fit_method == "dense" and mf.k_method is None
+    with pytest.raises(ValueError, match="k_local"):
+        NativeRKS(mol, k_local=1e-6)
+    with pytest.raises(ValueError, match="exact exchange"):
+        NativeRKS(mol, xc="pbe")
+    monkeypatch.setenv("LOUPDFT_GTO_DIRECT", "1")
+    with pytest.raises(ValueError, match="DIRECT"):
+        NativeRKS(mol).build()
+    with pytest.raises(ValueError, match="k_local"):
+        NativeRKS(mol, k_local=1e-6, fit_method="dense", k_method="df").build()
+
+
 def test_ldf_env_switch_and_shielding_entry(monkeypatch):
     """LOUPDFT_GTO_FIT=local and molecular_nmr.shielding(scf_options={'fit_method': 'local'}) match dense DF."""
     from loupdft.molecular_nmr import shielding

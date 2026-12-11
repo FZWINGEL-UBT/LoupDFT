@@ -14,7 +14,8 @@
 //   Y_cart = C Y,  F_cart = (Phi X) Y_cart^T,  G_cart = A_cart F_cart,
 //   K_half = sum_c Phi_c^T (W_c G_cart,c),  K_raw = K_half C,  M = Q K_raw
 // with overlap-fitting matrix Q = S S_num^-1 (S_num = Phi^T W Phi).
-// Symmetry: symmetric D (X == Y) -> 0.5 (M + M^T); antisymmetric D = X Y^T - Y X^T (anti) -> M - M^T.
+// Form both terms of D before quadrature, then project M[D] onto its symmetric/antisymmetric part.
+// Finite-grid M[X Y^T] is not generally M[Y X^T]^T.
 #pragma once
 
 #include <vector>
@@ -76,13 +77,13 @@ class GtoSnK {
 
   // K of D = X Y^T (x, y: device nao x ncol column-major; y == x symmetrises 0.5*(M + M^T)).
   // k: device nao x nao, overwritten.
-  void exchange(const double* x, const double* y, int ncol, double* k);
+  void exchange(const double* x, const double* y, int ncol, double* k, bool update);
 
-  // Caches Y_cart = C Y (y: device nao x ncol column-major) for exchange_right.
+  // Caches Y_cart = C Y and Y (y: device nao x ncol column-major) for exchange_right.
   void set_right(const double* y, int ncol);
   int right_cols() const { return right_cols_; }
   // For nset left factors X_s (x: device nao x (ncol * nset), column-major):
-  // k_s = Q K_raw[X_s, Y] (or M - M^T when anti = true, i.e. K[X_s Y^T - Y X_s^T]).
+  // k_s = Q K_raw[X_s, Y] (or skew(M[X_s Y^T - Y X_s^T]) when anti = true).
   // k: device nao x nao x nset, overwritten.
   void exchange_right(const double* x, int nset, double* k, bool anti);
 
@@ -96,9 +97,11 @@ class GtoSnK {
   void scatter_add_sym(int c, const double* sub, double* acc);
 
  private:
-  void compute(const double* x, int nset, const double* ycart, int ncol, double* k_out, bool sym, bool anti);
+  void compute(const double* x, int nset, const double* ycart, int ncol, double* k_out, bool sym, bool anti,
+               const double* reverse_y);
   template <class Real>
-  void run_chunks(const double* x, int nset, const double* ycart, int ncol, double* khalf);
+  void run_chunks(const double* x, int nset, const double* ycart, int ncol, double* khalf,
+                  const double* reverse_y, double sign);
 
   Device& dev_;
   int nshell_ = 0, ncart_ = 0, nao_ = 0, npoints_ = 0, block_ = 0;
@@ -116,7 +119,7 @@ class GtoSnK {
   double* rys64_fast_ = nullptr; // compact degree-11 Chebyshev table on [0, 52) for nr = 1..4
   float* rys32_ = nullptr;       // compact degree-7 Chebyshev table on [0, 36) for nr = 1..4
 
-  // Right-factor cache (Cartesian: ncart x right_cols_, own gpuMalloc so set_right can resize cleanly)
+  // Right-factor cache: Cartesian followed by spherical Y, separately resizable from the arena.
   double* ycart_cache_ = nullptr;
   int right_cols_ = 0, right_cap_ = 0;
 

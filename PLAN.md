@@ -3465,7 +3465,7 @@ Progress, 10 Dec (all on main):
   while keeping `giao_jk` on dense DF (`NativeRKS(k_method="cosx")` / `LOUPDFT_GTO_K=cosx`). Timed on `trillian`
   (RTX A4000 `sm_86`, PBE0/pcSseg-2, `def2-universal-jkfit`, grid 3): caffeine L0 `12.59 s` (`<=0.052 ppm`), L1
   `20.75 s` (`<=0.007 ppm`); ala4 L0 `39.95 s` vs DF `42.78 s` (`<=0.052 ppm`), L1 `61.13 s` (`<=0.010 ppm`);
-  measured K scaling `O(N^1.67)` vs DF `O(N^3.28)`. Default `k_method=None`/`"df"` unchanged.
+  measured K scaling `O(N^1.67)` vs DF `O(N^3.28)`. These are historical opt-in measurements.
   On 83-atom `ala8` (`nao=2064, naux=3865, nocc=157`, `murphy` `sm_89`, `B=61.37 GiB` split `651/3865` GPU +
   `51.03 GiB` pinned host, `work_host=True`, 18 cycles, `9052ecf`): Dense DF `k_time 94.84 s`, `scf 125.87 s`,
   wall `206.82 s` (`df_build 76.86 s`); COSX L0 `k_time 19.60 s` (`4.84x` faster K), `scf 94.74 s` (`-24.7%`),
@@ -3481,7 +3481,51 @@ Progress, 10 Dec (all on main):
   build `13.41 s` vs `76.86 s` dense). Accuracy vs dense DF (PBE0/pcSseg-2): `caffeine` `+5.9e-7 Eh/atom`
   / `<= 0.031 ppm`, `ala4` `+1.5e-6 Eh/atom` / `<= 0.042 ppm`. `leeloo` timings: `caffeine` `34.1 s` vs
   `14.6 s` dense, `ala4` `98.6 s` vs `47.3 s` dense (direct 3c-J dominates SCF while local K is
-  `~29 ms/cycle`; composes with `k_method="cosx"`). Default `fit_method="dense"` unchanged.
+  `~29 ms/cycle`; composes with `k_method="cosx"`).
+- **Native molecular selection (11 Dec):** `NativeRKS` and `shielding(..., device="native", scf_options=...)`
+  resolve `fit_method` (`auto`, `dense`, `local`) and `k_method` (`auto`, `df`, `cosx`) before the fit.
+  A keyword wins over `LOUPDFT_GTO_FIT` or `LOUPDFT_GTO_K`; omitted/`None` reads the environment, default
+  `auto`. With either method pinned, the other `auto` means dense or DF. Stand-alone `DensityFit` always
+  defaults to dense (`LOUPDFT_GTO_FIT=local` is explicit). Explicit COSX retains grid 1 unless
+  `cosx_grid_level` or `LOUPDFT_GTO_COSX_GRID` is set. `NativeCalculator` pins dense DF; explicit approximations and
+  gradients of local DF, COSX or localized K are rejected. No automatic change to TenXC or distributed runs.
+  `LOUPDFT_GTO_DIRECT`, `LOUPDFT_GTO_HOST_B`, `LOUPDFT_GTO_HOST_WORK` (`0`/`1`) or a device-column budget
+  `LOUPDFT_GTO_B_DEVICE_GIB` disable method selection. Contradictory placement requests are errors.
+- **No speed threshold.** Only if both stored DF and the exact direct recomputation plan exceed the
+  memory budget, try local + tuned COSX, with a warning and `mf.fit.auto_reason`. Otherwise retain dense
+  (including direct recomputation). Eligibility: neutral closed-shell H/C/N/O, spherical pcSseg-2,
+  def2-universal-jkfit, PBE0, 314–2064 AOs, grid 3 after level 0 at `1e-2`, single switch `1e-4`, default
+  screening and domains, no localized K. The tuned COSX grid uses pruned (20,50) H and (25,194) heavy atoms.
+  This envelope is a memory policy, **not** a universal error guarantee. Use `dense` + `df` for strict DF.
+  SCF-only rescue does not authorize later GIAO: use `shielding` to budget the NMR peak.
+- **Peak budget:** free GPU minus max(1 GiB, 10% total); 80% of host `MemAvailable` (bounded by remaining
+  cgroup v2 RAM) less metric, DIIS and host response allowance. Unknown availability disables rescue.
+  Dense B is rounded to full unpack blocks
+  with two staging slots; BY and GIAO BC' each cost `8 nao naux nocc` bytes. Local K also needs cubic
+  `M H(Y)` and can cache a float copy of C, so local K is never chosen automatically. Local + COSX instead
+  budgets unscreened domain C and indices, host domain inverses, the arena, Cartesian and spherical right
+  factors, and pinned BC' for GIAO. One complete auxiliary shell must fit in 45% of the remaining GIAO
+  arena. XC AO and COSX double/float AO caches allocate only out of spare device space, respecting the
+  same reserve. These are conservative estimates, not measured per-system peak guarantees.
+  Example: alanine (314 AOs, 582 auxiliary, 24 occupied), **3 GiB device / 8 GiB host after reserves**:
+  all-device dense arena `3,259,497,840 B`, streamed `4,493,326,912 B`, direct `4,032,801,952 B`,
+  local + COSX `2,564,827,538 B` mandatory device including C and right factors, `104,422,680 B`
+  host (five workers). At 4 GiB device the stored fit wins. This is sizing arithmetic, not a GPU cap
+  experiment. With pinned work and AO caches disabled, actual local + tuned COSX gave `4.02e-6 Eh/atom`
+  absolute error and `0.007573 ppm` max difference from dense, 16 cycles.
+- **Correctness gates:** early local J uses FP64 for bounds ≥`1e-4` and FP32 down to `1e-9`; the switch
+  stores an entirely FP64 reference. Later updates use its fixed density, not the preceding approximate
+  matrix (FP32 only below `1e-8`, skip below `1e-13`). Ala4 mixed vs FP64: `1.26e-10 Eh`, both 18 cycles.
+  COSX evaluates **both** density products before its one-sided quadrature and final projection. On alanine
+  (314 AOs), max update error vs two full K calls fell from `2.04e-8` to `1.26e-12` (`2.06e-10` single);
+  antisymmetric error vs explicit `XYᵀ−YXᵀ` from `3.15e-3` to `3.55e-14` (single relative `1.12e-7`).
+  Incremental vs direct tuned-grid SCF: `1.14e-12 Eh`, `0.000021 ppm` max isotropic difference, 16 cycles.
+  Versus dense DF, corrected tuned COSX / local + COSX: `0.00761` / `0.00757 ppm`, both `−4.02e-6 Eh/atom`.
+- **Historical timings only** (`d6b68e8` operator): dense vs tuned COSX SCF + NMR was `13.91 / 18.47 s`
+  on caffeine and `47.25 / 49.24 s` on ala4 (`0.0136 / 0.0162 ppm` max differences). Ala8 split B was
+  `234.22 / 212.80 s` for SCF alone, **not NMR**. The old update and response inferred the reverse term
+  by transposition; finite-grid overlap fitting does not have that symmetry. These are not timing or
+  accuracy gates for the corrected operator; no speed crossover is inferred.
 - Open: the 3c Rys kernels (GIAO 3c is now the largest NMR item); the remaining FP64 skinny products;
   B3LYP; native grids; pair screening for large molecules; the AO kernel's spill.
 

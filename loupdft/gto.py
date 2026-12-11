@@ -3,6 +3,7 @@
 PySCF parses basis sets and ECPs on the host; the engine takes the shells as flat arrays."""
 
 import os
+from typing import NamedTuple
 
 import numpy as np
 
@@ -36,15 +37,138 @@ def _ptr(a, t="d"):
 
 
 def _host_available_bytes():
-    """MemAvailable of /proc/meminfo (bytes), None where unknown."""
+    """Available host RAM (bytes), respecting Linux cgroup v2 memory limits when present."""
+    avail = None
     try:
         with open("/proc/meminfo") as f:
             for line in f:
                 if line.startswith("MemAvailable:"):
-                    return float(line.split()[1]) * 1024.0
+                    avail = float(line.split()[1]) * 1024.0
+                    break
     except OSError:
         pass
-    return None
+    try:
+        with open("/sys/fs/cgroup/memory.max") as f:
+            mx = f.read().strip()
+        if mx.isdigit():
+            with open("/sys/fs/cgroup/memory.current") as f:
+                cur = float(f.read().strip())
+            cg_avail = max(0.0, float(mx) - cur)
+            avail = cg_avail if avail is None else min(avail, cg_avail)
+    except OSError:
+        pass
+    return avail
+
+
+_GIB = 1 << 30
+
+
+class _Placement(NamedTuple):
+    cols: int
+    host_work: bool
+    direct: bool
+    arena: int
+    host: int
+
+    def fits(self, room, host_room):
+        return self.arena <= room and (host_room is None or self.host <= max(0, host_room))
+
+
+def _dense_plan(n, aux, occ, room, host_room, host_b, host_work, direct, cap, grid, *, scf_only=False):
+    """Mirror the native unpack-block rounding, two staging slots and simultaneous BY / BC'."""
+    col = 4 * n * (n + 1)
+    unpack = int(float(os.environ.get("LOUPDFT_GTO_UNPACK_MB", "1024")) * 2**20)
+    block = max(1, min(aux, unpack // (8 * n * n)))
+    base = 3 * min(_GIB, 8 * aux * n * n) + 24 * aux**2 + 500_000_000 + grid
+    cubic = 8 * n * aux * occ
+    wh = host_work == "1" or (host_work == "auto" and col * aux + base + 2 * cubic > room)
+    work = base + (_GIB if wh else 2 * cubic)
+    budget = room - work
+    can_store = budget >= aux * col and (cap is None or cap >= aux * col)
+    cols = aux if host_b == "0" or (host_b == "auto" and can_store) else 0
+    if cols < aux:
+        stage = 0 if os.environ.get("LOUPDFT_GTO_STAGE") == "0" else 2 * col * block
+        if host_b == "auto":
+            budget -= stage
+            if cap is not None:
+                budget = min(budget, cap)
+            cols = max(0, budget // (col * block)) * block
+        work += stage
+    host = col * (aux - cols) + ((1 if scf_only else 2) * cubic if wh else 0)
+    stored = _Placement(cols, wh, False, work + col * cols, host)
+    if direct != "1" and (direct == "0" or host_b != "auto" or stored.fits(room, host_room)):
+        return stored
+    # Direct recomputes B and retains Y rather than BY. Try both placements of
+    # the GIAO BC' before considering any change of integral model.
+    arena = max(base + _GIB, int(0.9 * (room - grid)) + grid)
+    wh = host_work == "1" or (host_work == "auto" and cubic > 0.3 * (room - grid))
+    if not scf_only and host_work == "auto" and host_room is not None and cubic > host_room:
+        wh = False
+    if not scf_only and not wh:
+        arena = max(arena, base + cubic)
+    return _Placement(0, wh, True, arena, cubic if wh and not scf_only else 0)
+
+
+def _matches_pcsseg2(mol):
+    # Reaching here requires that neither stored nor direct DF fits. A normal
+    # calculation must not depend on PySCF bundling pcSseg-2 or on BSE.
+    if not mol._basis.keys() <= {"H", "C", "N", "O"}:
+        return False
+    if isinstance(mol.basis, str):
+        return mol.basis.lower() == "pcsseg-2"
+    from pyscf import gto
+    from pyscf.lib.exceptions import BasisNotFoundError
+    try:
+        return all(gto.basis.load("pcSseg-2", el) == basis for el, basis in mol._basis.items())
+    except (BasisNotFoundError, ImportError):
+        return False
+
+
+def _local_bound(mol, auxmol, radius):
+    """Pre-screen device C + indices, and host domain inverses including parallel scratch."""
+    coords = mol.atom_coords(unit="Angstrom")
+    nbr = np.linalg.norm(coords[:, None, :] - coords[None, :, :], axis=-1) <= radius + 1e-10
+    ao = np.diff(mol.aoslice_by_atom()[:, 2:4], axis=1).ravel()
+    aux = np.diff(auxmol.aoslice_by_atom()[:, 2:4], axis=1).ravel()
+    size = inverses = biggest = 0
+    for a, na in enumerate(ao):
+        for b in range(a + 1):
+            nd = int(aux[nbr[a] | nbr[b]].sum())
+            size += 8 * na * ao[b] * nd + 4 * (na + ao[b] + nd)
+            inverses += 8 * nd**2
+            biggest = max(biggest, 8 * nd**2)
+    # The host deduplicates domains. Inversion scratch is simultaneous only across workers.
+    workers = int(os.environ.get("OMP_NUM_THREADS", "0").split(",")[0]) or os.cpu_count() or 1
+    return int(size), inverses + 5 * min(inverses, workers * biggest)
+
+
+def _giao_arena(n, aux, occ, nc, lmax, grid):
+    # A Cartesian auxiliary shell must fit in 45% of the remaining arena
+    # after grid replacement, metric, resident scratch and six outputs.
+    per_cart = 8 * (3 * nc**2 + nc * n + 5 * n**2 + 3.5 * n * occ)
+    scratch = per_cart * ((lmax + 1) * (lmax + 2) // 2) / 0.45
+    return 24 * aux**2 + 128 * n**2 + 2 * grid + int(np.ceil(scratch))
+
+
+def _rescue_plan(profile, n, aux, occ, nc, lmax, grid, arena, room, host_room, bounds):
+    """Only local + tuned COSX is eligible: no cubic M H(Y) or FP32 C copy in SCF/CPHF.
+    GIAO needs BC' regardless of exchange. Host work is forced for this route."""
+    if profile not in ("scf", "nmr") or host_room is None or host_room < 0:
+        return None
+    bcp = right = 0
+    if profile == "nmr":
+        bcp = 8 * n * aux * occ
+        right = 8 * (nc + n) * occ
+        arena = max(arena, _giao_arena(n, aux, occ, nc, lmax, grid))
+    if bcp > host_room or arena + right > room:
+        return None
+    sparse, inverses = bounds()
+    # The two host peaks do not coincide. XC AO and both COSX AO caches are
+    # opportunistic: native allocation checks remaining free bytes after the
+    # arena and sparse tensor, leaving max(1 GiB, 10%) untouched.
+    if inverses > host_room or arena + sparse + right > room:
+        return None
+    return _Placement(0, True, False, int(np.ceil(arena)), max(inverses, bcp))
 
 
 class DensityFit:
@@ -53,75 +177,97 @@ class DensityFit:
     over eigenvalues above `lindep` (PySCF's linear-dependence threshold)."""
 
     def __init__(self, mol, auxmol, arena_gib=None, lindep=1e-9, grid_gib=1.0,
-                 fit_method=None, ldf_rdom=None, ldf_pcut=None):
+                 fit_method=None, ldf_rdom=None, ldf_pcut=None, _profile=None):
         import ctypes
 
         from ._lib import check, lib
         self.mol, self.auxmol = mol, auxmol
+        # Stand-alone auto is exact. Only NativeRKS can supply an eligible profile.
         if fit_method is None:
             fit_method = os.environ.get("LOUPDFT_GTO_FIT", "dense")
         fit_method = str(fit_method).lower().strip()
-        if fit_method not in ("dense", "local"):
-            raise ValueError(f"fit_method must be 'dense' or 'local', got {fit_method!r}")
-        self.fit_method = fit_method
+        if fit_method not in ("auto", "dense", "local"):
+            raise ValueError(f"fit_method must be 'auto', 'dense' or 'local', got {fit_method!r}")
+        self.fit_method = "local" if fit_method == "local" else "dense"
+        self.auto_reason = None
         si, sd, e, c = shells_from_mol(mol)
         ai, ad, ae, ac = shells_from_mol(auxmol)
         c2s = np.ascontiguousarray(mol.cart2sph_coeff())
         a2s = np.ascontiguousarray(auxmol.cart2sph_coeff())
         self.nao, self.naux = c2s.shape[1], a2s.shape[1]
-        # packed B, one unpacked block (<= 1 GiB) and two GIAO blocks like it, the B Y cache (nao naux nocc)
-        # and the GIAO BC' (1 nao naux nocc)
-        npair, nocc = self.nao * (self.nao + 1) // 2, max(1, mol.nelectron // 2)
-        b_bytes = 8.0 * self.naux * npair
-        work_bytes = 2.0 * 8.0 * self.nao * self.naux * nocc  # B Y cache + GIAO BC'
-        base = 3 * min(2.0 ** 30, 8.0 * self.naux * self.nao ** 2) + 8.0 * self.naux ** 2 * 3 + 5e8
-        col = 8.0 * npair
-        # Placement, cheapest first (LOUPDFT_GTO_HOST_B: 1 all of B on the host, 0 all on the device;
-        # LOUPDFT_GTO_B_DEVICE_GIB caps the device part; LOUPDFT_GTO_HOST_WORK 0/1 the work arrays;
-        # LOUPDFT_GTO_DIRECT 0/1 recomputing B; default automatic):
-        #   1. B and the work arrays on the GPU;
-        #   2. the work arrays in pinned host memory (streamed per block; ~nocc / (nao / 2) of B's traffic);
-        #   3. B split: device columns as far as they fit, the rest in pinned host memory;
-        #   4. direct: B not stored, the three-centre integrals recomputed in every product (when B does not
-        #      fit in host memory either).
-        mode = os.environ.get("LOUPDFT_GTO_HOST_B", "auto")
-        hw_env = os.environ.get("LOUPDFT_GTO_HOST_WORK", "auto")
-        dir_env = os.environ.get("LOUPDFT_GTO_DIRECT", "auto")
+        n, aux, occ = self.nao, self.naux, max(1, mol.nelectron // 2)
+        col = 4 * n * (n + 1)
+        grid = int(grid_gib * _GIB)
+        cubic = 8 * n * aux * occ
+
+        def placement(key):
+            value = os.environ.get(key, "auto").strip().lower() or "auto"
+            if value not in ("auto", "0", "1"):
+                raise ValueError(f"{key} must be auto, 0 or 1")
+            return value
+
+        mode = placement("LOUPDFT_GTO_HOST_B")
+        hw_env = placement("LOUPDFT_GTO_HOST_WORK")
+        dir_env = placement("LOUPDFT_GTO_DIRECT")
+        cap = os.environ.get("LOUPDFT_GTO_B_DEVICE_GIB")
+        cap = int(float(cap) * _GIB) if cap else None
+        if cap is not None and (cap < 0 or (mode == "0" and cap < col * aux)):
+            raise ValueError("invalid LOUPDFT_GTO_B_DEVICE_GIB or conflict with HOST_B=0")
+        if dir_env == "1" and (mode != "auto" or cap is not None):
+            raise ValueError("DIRECT=1 cannot be combined with HOST_B or B_DEVICE_GIB")
+        if self.fit_method == "local" and (mode != "auto" or cap is not None or dir_env == "1"):
+            raise ValueError("local fitting has no dense B: incompatible DIRECT, HOST_B or B_DEVICE_GIB")
+        if (mode != "auto" or hw_env != "auto" or dir_env != "auto" or cap is not None
+                or arena_gib is not None or fit_method != "auto"):
+            _profile = None
         free = ctypes.c_double()
         total = ctypes.c_double()
         check(lib().ldft_gpu_mem_info(ctypes.byref(free), ctypes.byref(total)))
-        room = free.value * 2 ** 30 - max(2 ** 30, 0.1 * total.value * 2 ** 30) - grid_gib * 2 ** 30
+        room = int((free.value - max(1, 0.1 * total.value)) * _GIB)
+        host_avail = _host_available_bytes()
+        # Leave space for the metric factorization, DIIS history, GIAO matrices and the
+        # optional cached per-atom integrals in addition to the 20% host safety margin.
+        host_base = 80 * aux**2 + 320 * n**2
+        if _profile != "scf":
+            host_base += min(2 * _GIB, 24 * n**2 * mol.natm)
+        host_room = None if host_avail is None else int(0.8 * host_avail) - host_base
         self._keep = (si, sd, e, c, ai, ad, ae, ac, c2s, a2s)
+        local_arena = 24 * aux**2 + max(min(3.5 * _GIB, 2.5 * cubic),
+                                      min(2 * _GIB, 24 * n**2 * min(aux, 256))) + 400_000_000 + grid
+        if self.fit_method == "dense":
+            plan = _dense_plan(n, aux, occ, room, host_room, mode, hw_env, dir_env, cap, grid,
+                               scf_only=_profile == "scf")
+            if (_profile and plan.direct and host_room is not None and host_room >= 0
+                    and not plan.fits(room, host_room) and _matches_pcsseg2(mol)):
+                rescue = _rescue_plan(_profile, n, aux, occ, c2s.shape[0], int(ai[:, 0].max()), grid,
+                                      local_arena, room, host_room, lambda: _local_bound(mol, auxmol, 1.8))
+                if rescue:
+                    local_arena = rescue.arena
+                    self.fit_method = "local"
+                    self.auto_reason = "stored and direct DF exceed memory budget"
         if self.fit_method == "local":
             rdom_ang = float(os.environ.get("LOUPDFT_GTO_LDF_RDOM", "1.8")) if ldf_rdom is None else float(ldf_rdom)
             pcut = float(os.environ.get("LOUPDFT_GTO_LDF_PCUT", "1e-10")) if ldf_pcut is None else float(ldf_pcut)
+            if rdom_ang <= 0:
+                rdom_ang = 1.8
+            if pcut <= 0:
+                pcut = 1e-10
             rdom_bohr = rdom_ang / 0.529177210903
             self.ldf_rdom, self.ldf_pcut = rdom_ang, pcut
             self.direct = False
             self.b_device_cols = 0
-            # Estimate sparse C size (allocated outside the arena via gpuMalloc) to leave room for it + work arrays.
-            coords = mol.atom_coords(unit="Angstrom")
-            dist = np.linalg.norm(coords[:, None, :] - coords[None, :, :], axis=-1)
-            ao_cnt = np.diff(mol.aoslice_by_atom()[:, 2:4], axis=1).ravel()
-            aux_cnt = np.diff(auxmol.aoslice_by_atom()[:, 2:4], axis=1).ravel()
-            nbr = dist <= rdom_ang
-            c_est = 0.0
-            for a in range(mol.natm):
-                for b in range(a, mol.natm):
-                    dom = nbr[a] | nbr[b]
-                    dom[a] = dom[b] = True
-                    c_est += 8.0 * ao_cnt[a] * ao_cnt[b] * float(aux_cnt[dom].sum())
-            hy_bytes = 8.0 * self.nao * self.naux * nocc
-            # Arena holds M, M_f32, W, scratch for build/J/K (G + tilde_H chunked) + GIAO + grid.
-            k_work = min(3.5 * 2 ** 30, 2.5 * hy_bytes)
-            giao_work = min(2.0 * 2 ** 30, 3.0 * 8.0 * self.nao ** 2 * min(self.naux, 256))
-            arena_need = 3.0 * 8.0 * self.naux ** 2 + max(k_work, giao_work) + 4e8 + grid_gib * 2 ** 30
-            self.work_host = hw_env == "1"
-            if hw_env == "auto" and c_est + hy_bytes + arena_need > room:
-                self.work_host = True
+            # hy_ lives outside the arena and survives into GIAO alongside BC'. C in
+            # FP32 and AO caches are opportunistic; do not let them displace mandatory hy_.
+            self.work_host = hw_env == "1" or bool(self.auto_reason)
+            if hw_env == "auto" and not self.work_host:
+                c_est, _ = _local_bound(mol, auxmol, rdom_ang)
+                self.work_host = bool(c_est * 1.5 + cubic + local_arena > room)
             if arena_gib is None:
-                max_arena = max(1.0 * 2 ** 30, room - c_est - (0.0 if self.work_host else hy_bytes))
-                arena_gib = min(arena_need, max_arena) / 2 ** 30
+                if hw_env == "0":
+                    # BC' and its unpermuted input coexist; hy_ is outside the arena.
+                    scratch = _giao_arena(n, aux, occ, c2s.shape[0], int(ai[:, 0].max()), grid)
+                    local_arena = max(local_arena, scratch + cubic, 2 * cubic + grid + 24 * aux**2)
+                arena_gib = local_arena / _GIB
             h = ctypes.c_void_p()
             check(lib().ldft_gto_create_local(
                 len(si), _ptr(si, "i"), _ptr(sd), _ptr(e), _ptr(c), _ptr(c2s), self.nao,
@@ -129,46 +275,15 @@ class DensityFit:
                 ctypes.c_double(arena_gib), ctypes.c_double(rdom_bohr), ctypes.c_double(pcut),
                 ctypes.c_double(lindep), ctypes.byref(h)))
             self._h = h
-            if self.work_host:
-                check(lib().ldft_gto_set_work_host(self._h, 1))
+            if self.work_host or hw_env == "0":
+                check(lib().ldft_gto_set_work_host(self._h, int(self.work_host)))
             if os.environ.get("LOUPDFT_GTO_PROFILE"):
                 print(f"[gto] placement: local DF (rdom={rdom_ang:.2f} A, pcut={pcut:.1e}), work arrays "
                       f"{'host' if self.work_host else 'device'}, arena {arena_gib:.2f} GiB", flush=True)
         else:
-            cap = os.environ.get("LOUPDFT_GTO_B_DEVICE_GIB")
-            host_avail = _host_available_bytes()
-            self.work_host = hw_env == "1"
-            self.direct = dir_env == "1"
-            if hw_env == "auto" and not self.direct and b_bytes + base + work_bytes > room:
-                self.work_host = True
-            work = base + (2.0 ** 30 if self.work_host else work_bytes)
-            broom = room - work
-            if cap:
-                broom = min(broom, float(cap) * 2 ** 30)
-            if self.direct:
-                self.b_device_cols = 0
-            elif mode == "auto":
-                self.b_device_cols = self.naux if b_bytes <= broom else max(0, int(broom // col))
-            else:
-                self.b_device_cols = 0 if mode not in ("0", "") else self.naux
-            if not self.direct and self.b_device_cols < self.naux:
-                # two staging blocks for the host part (np x one unpack block each)
-                pblk = max(1.0, min(self.naux, 2.0 ** 30 / (8.0 * self.nao ** 2)))
-                stage = 2 * col * pblk
-                self.b_device_cols = max(0, self.b_device_cols - int(stage // col) - 1)
-                work += stage
-                host_need = col * (self.naux - self.b_device_cols) + (work_bytes if self.work_host else 0.0)
-                if dir_env == "auto" and host_avail is not None and host_need > 0.8 * host_avail:
-                    self.direct = True
-            if self.direct:
-                # the half-transformed arrays take what the GPU has (chunks of occupied columns); BC' on the host
-                # when it does not fit beside them
-                self.b_device_cols = 0
-                if hw_env == "auto":
-                    self.work_host = work_bytes / 2 > 0.3 * room
-                work = max(base + 2.0 ** 30, 0.9 * room)
+            self.direct, self.b_device_cols, self.work_host = plan.direct, plan.cols, plan.host_work
             if arena_gib is None:
-                arena_gib = (work + col * (0 if self.direct else self.b_device_cols)) / 2 ** 30 + grid_gib
+                arena_gib = plan.arena / _GIB
             h = ctypes.c_void_p()
             check(lib().ldft_gto_create(len(si), _ptr(si, "i"), _ptr(sd), _ptr(e), _ptr(c), _ptr(c2s), self.nao,
                                         len(ai), _ptr(ai, "i"), _ptr(ad), _ptr(ae), _ptr(ac), _ptr(a2s), self.naux,
@@ -287,7 +402,7 @@ class DensityFit:
         check(lib().ldft_gto_set_xc_mode(self._h, int(mode)))
 
     def set_j_mode(self, mode):
-        """LDF direct J: 0 FP64, 1 store FP64 J_ref, 2 FP32 incremental over J_ref."""
+        """LDF direct J: 0 FP64, 1 store FP64 reference, 2 mixed delta, 3 early mixed J."""
         from ._lib import check, lib
         check(lib().ldft_gto_set_j_mode(self._h, int(mode)))
 
@@ -388,13 +503,14 @@ class DensityFit:
         check(lib().ldft_gto_snk_set_q(self._h, _ptr(q)))
         return s_num
 
-    def get_k_snk_factors(self, x, y=None):
-        """COSX K of D = X Y^T (Y = X when None, symmetrised)."""
+    def get_k_snk_factors(self, x, y=None, *, update=False):
+        """COSX K of X Y^T (Y = X when None), or X Y^T + Y X^T for a symmetric update."""
         from ._lib import check, lib
         xf = np.asfortranarray(x, float)
         yf = xf if y is None else np.asfortranarray(y, float)
         k = np.zeros((self.nao, self.nao), order="F")
-        check(lib().ldft_gto_snk_exchange(self._h, _ptr(xf), _ptr(yf), xf.shape[1], _ptr(k)))
+        exchange = lib().ldft_gto_snk_update if update else lib().ldft_gto_snk_exchange
+        check(exchange(self._h, _ptr(xf), _ptr(yf), xf.shape[1], _ptr(k)))
         return np.ascontiguousarray(k)
 
     def get_k_snk(self, dm):

@@ -401,6 +401,8 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
         raise NotImplementedError("GIAO shielding of closed-shell (restricted) mean fields only")
     native = getattr(mf, "fit", None) is not None and hasattr(mf, "x_scale")
     use_cosx = native and getattr(mf, "k_method", None) == "cosx"
+    if use_cosx and mf.fit.auto_reason and mf._purpose != "nmr":
+        raise ValueError("Automatic SCF memory rescue was not budgeted for GIAO; use shielding(device='native')")
     if giao_2e is None:
         giao_2e = "df" if (native or getattr(mf, "with_df", None) is not None) else "exact"
     xp = _xp(mf.mo_coeff)
@@ -448,8 +450,7 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     else:
         timings["vxc_giao"] = 0.0
     if native and giao_2e == "df":
-        # Field-derivative GIAO J^(1), K^(1) (called once per NMR) stays on dense DF even when k_method == "cosx";
-        # SCF and CPHF exchange use COSX when enabled.
+        # The field derivative uses the chosen dense/local fit, not COSX quadrature.
         t1 = time.perf_counter()
         vj, vk = mf.fit.giao_jk(Co)
         timings["jk_giao"] = time.perf_counter() - t1
@@ -628,6 +629,7 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
                     single_switch=1e-4)
         opts.update(scf_options or {})
         mf = NativeRKS(mol, xc=xc, auxbasis=auxbasis, grid_level=grid_level, **opts)
+        mf._purpose = "nmr"
         mf.kernel()
         if not mf.converged:
             raise RuntimeError(f"SCF did not converge in {mf.cycles} cycles (try scf_options: max_cycle, "

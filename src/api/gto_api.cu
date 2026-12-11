@@ -475,7 +475,7 @@ int ldft_gto_snk_set_q(ldft_gto* g, const double* q) {
   });
 }
 
-int ldft_gto_snk_exchange(ldft_gto* g, const double* x, const double* y, int ncol, double* k) {
+static int snk_exchange(ldft_gto* g, const double* x, const double* y, int ncol, double* k, bool update) {
   return guarded([&] {
     LDFT_REQUIRE(g->snk, "gto: no COSX grid");
     const int n = g->orb.nsph;
@@ -486,9 +486,17 @@ int ldft_gto_snk_exchange(ldft_gto* g, const double* x, const double* y, int nco
     g->dev->upload(dx, x, static_cast<i64>(n) * ncol * sizeof(double));
     if (dy != dx) g->dev->upload(dy, y, static_cast<i64>(n) * ncol * sizeof(double));
     g->snk->set_single(g->single);
-    g->snk->exchange(dx, dy, ncol, g->d_out);
+    g->snk->exchange(dx, dy, ncol, g->d_out, update);
     g->dev->download(k, g->d_out, nn * sizeof(double));
   });
+}
+
+int ldft_gto_snk_exchange(ldft_gto* g, const double* x, const double* y, int ncol, double* k) {
+  return snk_exchange(g, x, y, ncol, k, false);
+}
+
+int ldft_gto_snk_update(ldft_gto* g, const double* x, const double* y, int ncol, double* k) {
+  return snk_exchange(g, x, y, ncol, k, true);
 }
 
 int ldft_gto_snk_set_right(ldft_gto* g, const double* y, int ncol) {
