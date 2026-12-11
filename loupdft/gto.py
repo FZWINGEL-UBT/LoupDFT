@@ -126,8 +126,12 @@ class DensityFit:
     _KINDS = {"lda": 0, "pbe": 1}
 
     def set_grid(self, coords, weights, block=0):
-        """XC grid (Bohr), e.g. PySCF's grids.coords / grids.weights."""
+        """XC grid (Bohr), e.g. PySCF's grids.coords / grids.weights; block: points per chunk (0: the
+        library's default, or LOUPDFT_GTO_BLOCK)."""
         import ctypes
+        import os
+
+        block = block or int(os.environ.get("LOUPDFT_GTO_BLOCK", "0"))
 
         from ._lib import check, lib
         pts = np.ascontiguousarray(np.column_stack([coords, weights]), float)
