@@ -233,6 +233,7 @@ GtoGrid::GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vecto
   for (int i = 0; i < npoints_; ++i)
     for (int c = 0; c < 4; ++c) sorted[4LL * i + c] = points[4LL * idx[i] + c];
   points_ = send(sorted);
+  perm_ = idx;  // sorted position -> the caller's point index (xc_grad)
   pv_ref_ = ar.alloc<double>(4LL * std::max(npoints_, 1));  // incremental XC (modes 2, 3)
   rg_ref_ = ar.alloc<double>(4LL * std::max(npoints_, 1));
 

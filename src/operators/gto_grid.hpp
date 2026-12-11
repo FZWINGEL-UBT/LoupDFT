@@ -42,6 +42,7 @@ class GtoGrid {
   GtoGrid& operator=(const GtoGrid&) = delete;
 
   int nao() const { return nao_; }
+  int npoints() const { return npoints_; }
   // The density D = X Y^T (x, y: device nao x ncol column-major, y may be x; D symmetric);
   // v: device nao x nao, overwritten; returns (E_xc, electrons).
   std::pair<double, double> vxc(const GtoXc& xc, const double* x, const double* y, int ncol, double* v);
@@ -54,6 +55,17 @@ class GtoGrid {
   void set_mode(int m) { mode_ = m; }
   // v: device 3 x nao x nao (antisymmetric), overwritten.
   void vxc_giao(const GtoXc& xc, const double* x, const double* y, int ncol, double* v);
+
+  // Nuclear gradient of E_xc = sum_g w_g f(rho_g, sigma_g) for D = X X^T (gto_grid_grad.cu): the orbitals'
+  // centres, the points moving with their atoms and the Becke weights' response. atoms: natm x 3 (Bohr);
+  // ao_atom: each AO's atom; owner / vol: per point of the caller's list, its atom (< 0: none, weight 0) and
+  // its atomic quadrature weight (w = vol P_owner / sum_B P_B); radii_a: natm x natm Becke size adjustments
+  // (nu = mu + a_AB (1 - mu^2)); grad: host natm x 3, overwritten. Returns E_xc.
+  double xc_grad(const GtoXc& xc, const double* x, int ncol, int natm, const std::vector<double>& atoms,
+                 const std::vector<int>& ao_atom, const std::vector<int>& owner, const std::vector<double>& vol,
+                 const std::vector<double>& radii_a, double* grad);
+  // Phi of chunk c (4 n x nact) and its second derivatives (6 n x nact: xx, xy, xz, yy, yz, zz).
+  void eval_ao2(int c, double* phi, double* hes);
 
   // Phi of chunk c into phi (4 n x nact): public for the device lambdas.
   void eval_ao(int c, double* phi);
@@ -89,6 +101,7 @@ class GtoGrid {
   std::vector<long long> phi_off_;
   std::vector<char> phi_ok_;
   bool phi_tried_ = false;
+  std::vector<int> perm_;  // sorted point -> caller's index
   int nact_max_ = 0;
   int *act_shell_ = nullptr, *act_col_ = nullptr, *act_ao_ = nullptr;
   double *exps_ = nullptr, *coefs_ = nullptr, *c2s_ = nullptr, *centres_ = nullptr, *points_ = nullptr;
