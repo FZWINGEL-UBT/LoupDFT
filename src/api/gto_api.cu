@@ -252,4 +252,36 @@ int ldft_gto_giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, c
   });
 }
 
+int ldft_gto_grad_jk(ldft_gto* g, const double* x, int ncol, double hyb, double* h_ao, double* h_aux) {
+  return guarded([&] {
+    const int n = g->df->nao(), na = g->df->naux();
+    auto& ar = g->dev->arena();
+    ArenaScope sc(ar);
+    double* dx = ar.alloc<double>(static_cast<i64>(n) * ncol);
+    double* ho = ar.alloc<double>(3LL * n);
+    double* ha = ar.alloc<double>(3LL * na);
+    g->dev->upload(dx, x, static_cast<i64>(n) * ncol * sizeof(double));
+    g->df->grad_jk(dx, ncol, hyb, ho, ha);
+    g->dev->download(h_ao, ho, 3LL * n * sizeof(double));
+    g->dev->download(h_aux, ha, 3LL * na * sizeof(double));
+  });
+}
+
+int ldft_gto_xc_grad(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, int ncol, int natm,
+                     const double* atoms, const int* ao_atom, const int* owner, const double* vol,
+                     const double* radii_a, double* grad, double* exc) {
+  return guarded([&] {
+    LDFT_REQUIRE(g->grid, "gto: no grid");
+    const int n = g->df->nao(), np = g->grid->npoints();
+    auto& ar = g->dev->arena();
+    ArenaScope sc(ar);
+    double* dx = ar.alloc<double>(static_cast<i64>(n) * ncol);
+    g->dev->upload(dx, x, static_cast<i64>(n) * ncol * sizeof(double));
+    *exc = g->grid->xc_grad({kind, x_scale, c_scale}, dx, ncol, natm, std::vector<double>(atoms, atoms + 3LL * natm),
+                            std::vector<int>(ao_atom, ao_atom + n), std::vector<int>(owner, owner + np),
+                            std::vector<double>(vol, vol + np),
+                            std::vector<double>(radii_a, radii_a + static_cast<i64>(natm) * natm), grad);
+  });
+}
+
 }  // extern "C"

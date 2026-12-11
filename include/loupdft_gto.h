@@ -60,6 +60,17 @@ int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, con
 int ldft_gto_giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres, double* vj,
                      double* vk);
 
+/* Nuclear gradient of the fitted E_J - hyb/4 tr(D K[D]), D = X X^T (x: nao x ncol): per orbital function the
+ * derivative by its centre, h_ao (3 x nao), and per auxiliary function, h_aux (3 x naux); an atom's gradient is
+ * the sum over its functions of both. */
+int ldft_gto_grad_jk(ldft_gto* g, const double* x, int ncol, double hyb, double* h_ao, double* h_aux);
+/* Nuclear gradient of E_xc on the current grid (D = X X^T): orbital, moving-point and Becke-weight terms.
+ * atoms natm x 3 (Bohr), ao_atom per AO, owner / vol per grid point (the order given to ldft_gto_set_grid; owner
+ * < 0 for padding), radii_a natm x natm (Treutler-Ahlrichs a_AB); grad natm x 3; exc: E_xc on the grid. */
+int ldft_gto_xc_grad(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, int ncol, int natm,
+                     const double* atoms, const int* ao_atom, const int* owner, const double* vol,
+                     const double* radii_a, double* grad, double* exc);
+
 #ifdef __cplusplus
 }
 #endif
