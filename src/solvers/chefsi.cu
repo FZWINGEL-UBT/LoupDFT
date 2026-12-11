@@ -42,7 +42,7 @@ Chefsi::Chefsi(Device& dev, Hamiltonian& ham, int nband, int degree, bool single
 }
 
 void Chefsi::randomize(unsigned seed) {
-  random_start(dev_, ham_.basis(), nks_, nb_, seed, x_);
+  random_start(dev_, ham_.basis(), nks_, nb_, seed, x_, -1, kslice_);
   have_ritz_ = false;
 }
 
@@ -57,7 +57,7 @@ std::vector<double> Chefsi::upper_bounds(int steps, unsigned seed) {
   c64* vp = ar.alloc_zero<c64>(n);
   c64* w = ar.alloc<c64>(n);
   double* d_s = ar.alloc<double>(nks);
-  random_start(dev_, basis, nks, 1, seed + 7919u, v);
+  random_start(dev_, basis, nks, 1, seed + 7919u, v, -1, kslice_);
   reduce_rows(dev_, nks, npw, [=] __device__(i64 ks, i64 g) { return norm2(v[ks * npw + g]); }, d_s);
   parallel_for(dev_, n, [=] __device__(i64 i) { v[i] = v[i] * (1.0 / sqrt(d_s[i / npw])); });
   // With an overlap: Lanczos of S^-1 H in the S inner product (sw holds S w for the norms)
@@ -250,6 +250,7 @@ EigenResult Chefsi::solve(const EigenOptions& opt) {
       for (int ks = 0; ks < nks; ++ks)
         for (int b = 0; b < nconv; ++b) rmax = std::max(rmax, std::sqrt(norms[static_cast<std::size_t>(ks) * nb + b]));
     }
+    if (opt.comm) rmax = opt.comm->allreduce(rmax, Comm::Op::Max);  // (several GPUs: the group's)
     return rmax;
   };
 
@@ -297,6 +298,7 @@ EigenResult Chefsi::solve(const EigenOptions& opt) {
           need = std::max(need, static_cast<int>(std::ceil(std::log(r / opt.tol) / gain)));
         }
       degree = std::min(need, kMaxDegree);
+      if (opt.comm) degree = static_cast<int>(opt.comm->allreduce(static_cast<i64>(degree), Comm::Op::Max));
     }
     last_degree_ = degree;
     if (single_) {

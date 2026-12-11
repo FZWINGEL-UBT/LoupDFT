@@ -101,7 +101,7 @@ __global__ void scan_counts(int n, int* count) {
 // block's first accepted attempt; each accepted pair becomes coefficient `rank` of the stream.
 template <bool emit, class R>
 __global__ void draw(const Word* snap, int* count, const i64* ends, int nks, int nk, int nband, int npw_pad,
-                     bool gamma_half, const double* kin, Cplx<R>* x) {
+                     bool gamma_half, const double* kin, Cplx<R>* x, const int* map) {
   __shared__ Word st[2][kState];
   __shared__ int warp_count[kThreads / 32];
   const int j = threadIdx.x, lane = j % 32, warp = j / 32;
@@ -132,15 +132,18 @@ __global__ void draw(const Word* snap, int* count, const i64* ends, int nks, int
           if (ends[mid] > rank) hi = mid;
           else lo = mid + 1;
         }
-        const int ks = lo;
-        const i64 begin = ks == 0 ? 0 : ends[ks - 1];
-        const i64 n = (ends[ks] - begin) / nband;
+        // (several GPUs: the stream runs over all channels, map takes this rank's to its own, -1 the others)
+        const int ks = map ? map[lo] : lo;
+        const i64 begin = lo == 0 ? 0 : ends[lo - 1];
+        const i64 n = (ends[lo] - begin) / nband;
         const i64 band = (rank - begin) / n, g = (rank - begin) % n;
-        const double damp = 1.0 / (1.0 + kin[static_cast<i64>(ks % nk) * npw_pad + g]);
-        const double m = sqrt(-2.0 * log(r2) / r2);
-        const double re = __dmul_rn(__dmul_rn(b, m), damp), im = __dmul_rn(__dmul_rn(a, m), damp);
-        x[(static_cast<i64>(ks) * nband + band) * npw_pad + g] =
-            Cplx<R>{static_cast<R>(re), gamma_half && g == 0 ? R(0) : static_cast<R>(im)};
+        if (ks >= 0) {
+          const double damp = 1.0 / (1.0 + kin[static_cast<i64>(ks % nk) * npw_pad + g]);
+          const double m = sqrt(-2.0 * log(r2) / r2);
+          const double re = __dmul_rn(__dmul_rn(b, m), damp), im = __dmul_rn(__dmul_rn(a, m), damp);
+          x[(static_cast<i64>(ks) * nband + band) * npw_pad + g] =
+              Cplx<R>{static_cast<R>(re), gamma_half && g == 0 ? R(0) : static_cast<R>(im)};
+        }
       }
     }
     for (int w = 0; w < kThreads / 32; ++w) first += warp_count[w];
@@ -150,48 +153,78 @@ __global__ void draw(const Word* snap, int* count, const i64* ends, int nks, int
 }
 
 template <class R>
-bool gpu_start(Device& dev, const PwBasis& basis, int nks, int nband, unsigned seed, Cplx<R>* x) {
-  std::vector<i64> ends(nks);
+bool gpu_start(Device& dev, const PwBasis& basis, int nks, int nband, unsigned seed, Cplx<R>* x,
+               const KSlice* slice) {
+  // the stream's channels: this device's, or (several GPUs) all of them, with the map to this one's
+  const int nk = basis.nk(), nspin = nks / nk;
+  const int nchan = slice ? nspin * slice->nk_all : nks;
+  std::vector<i64> ends(nchan);
+  std::vector<int> map;
   i64 n = 0;
-  for (int ks = 0; ks < nks; ++ks) ends[ks] = n += static_cast<i64>(nband) * basis.sphere(ks % basis.nk()).n();
+  if (slice) {
+    for (int c = 0; c < nchan; ++c) {
+      const int kg = c % slice->nk_all, k = kg - slice->k_first;
+      ends[c] = n += static_cast<i64>(nband) * slice->npw_all[kg];
+      map.push_back(k >= 0 && k < nk ? (c / slice->nk_all) * nk + k : -1);
+    }
+  } else {
+    for (int ks = 0; ks < nks; ++ks) ends[ks] = n += static_cast<i64>(nband) * basis.sphere(ks % nk).n();
+  }
   if (n == 0 || n > 1500000000) return false;  // ranks and counts of blocks are int
   // acceptance pi / 4: 4/3 n attempts and a block leave a margin of many standard deviations; if not, the host
   const i64 blocks = (n * 4 / 3 + 2 * kAttemptsPerBlock + kAttemptsPerBlock - 1) / kAttemptsPerBlock;
   if (blocks > (1 << 30)) return false;
   Arena& ar = dev.arena();
   const std::size_t need = static_cast<std::size_t>(blocks) * kState * sizeof(Word) + (blocks + 1) * sizeof(int) +
-                           nks * sizeof(i64) + 4096;
+                           nchan * (sizeof(i64) + sizeof(int)) + 4096;
   if (ar.capacity() - ar.used() < need) return false;
   ArenaScope scope(ar);
   Word* snap = ar.alloc<Word>(blocks * kState);
   int* count = ar.alloc<int>(blocks + 1);
-  i64* d_ends = ar.alloc<i64>(nks);
+  i64* d_ends = ar.alloc<i64>(nchan);
   dev.upload(d_ends, ends.data(), ends.size() * sizeof(i64));
+  int* d_map = nullptr;
+  if (slice) {
+    d_map = ar.alloc<int>(nchan);
+    dev.upload(d_map, map.data(), map.size() * sizeof(int));
+  }
   const int nb = static_cast<int>(blocks);
   snapshots<<<1, kThreads, 0, dev.stream()>>>(seed, nb, snap);
-  draw<false, R><<<nb, kThreads, 0, dev.stream()>>>(snap, count, d_ends, nks, basis.nk(), nband, basis.npw_pad(),
-                                                    basis.gamma_half(), basis.d_kin(), x);
+  draw<false, R><<<nb, kThreads, 0, dev.stream()>>>(snap, count, d_ends, nchan, basis.nk(), nband, basis.npw_pad(),
+                                                    basis.gamma_half(), basis.d_kin(), x, d_map);
   scan_counts<<<1, 1024, 0, dev.stream()>>>(nb, count);
   LDFT_CUDA(gpuGetLastError());
   int accepted = 0;
   dev.download(&accepted, count + nb, sizeof(int));
   if (accepted < n) return false;
   dev.zero(x, static_cast<std::size_t>(nks) * nband * basis.npw_pad() * sizeof(Cplx<R>));
-  draw<true, R><<<nb, kThreads, 0, dev.stream()>>>(snap, count, d_ends, nks, basis.nk(), nband, basis.npw_pad(),
-                                                   basis.gamma_half(), basis.d_kin(), x);
+  draw<true, R><<<nb, kThreads, 0, dev.stream()>>>(snap, count, d_ends, nchan, basis.nk(), nband, basis.npw_pad(),
+                                                   basis.gamma_half(), basis.d_kin(), x, d_map);
   LDFT_CUDA(gpuGetLastError());
   dev.sync();  // the snapshots are scratch
   return true;
 }
 
 template <class R>
-void host_start(Device& dev, const PwBasis& basis, int nks, int nband, unsigned seed, Cplx<R>* x) {
+void host_start(Device& dev, const PwBasis& basis, int nks, int nband, unsigned seed, Cplx<R>* x,
+                const KSlice* slice) {
   using C = Cplx<R>;
   const int nk = basis.nk(), npw = basis.npw_pad();
   std::vector<C> h(static_cast<std::size_t>(nks) * nband * npw, C{0, 0});
   std::mt19937_64 gen(seed);
   std::normal_distribution<double> dist(0.0, 1.0);
-  for (int ks = 0; ks < nks; ++ks) {
+  const int nchan = slice ? (nks / nk) * slice->nk_all : nks;
+  for (int c = 0; c < nchan; ++c) {
+    // (several GPUs: the other ranks' channels are drawn and dropped, as the one-GPU run draws them)
+    int ks = c;
+    if (slice) {
+      const int kg = c % slice->nk_all, k = kg - slice->k_first;
+      if (k < 0 || k >= nk) {
+        for (long long i = 0; i < 2LL * nband * slice->npw_all[kg]; ++i) (void)dist(gen);
+        continue;
+      }
+      ks = (c / slice->nk_all) * nk + k;
+    }
     const GSphere& s = basis.sphere(ks % nk);
     for (int b = 0; b < nband; ++b)
       for (int g = 0; g < s.n(); ++g) {
@@ -211,13 +244,14 @@ void host_start(Device& dev, const PwBasis& basis, int nks, int nband, unsigned 
 void set_random_start_gpu(bool on) { g_gpu_start = on; }
 
 template <class R>
-void random_start(Device& dev, const PwBasis& basis, int nks, int nband, unsigned seed, Cplx<R>* x, int where) {
+void random_start(Device& dev, const PwBasis& basis, int nks, int nband, unsigned seed, Cplx<R>* x, int where,
+                  const KSlice* slice) {
   const bool gpu = where < 0 ? g_gpu_start : where != 0;
-  if (gpu && gpu_start(dev, basis, nks, nband, seed, x)) return;
-  host_start(dev, basis, nks, nband, seed, x);
+  if (gpu && gpu_start(dev, basis, nks, nband, seed, x, slice)) return;
+  host_start(dev, basis, nks, nband, seed, x, slice);
 }
 
-template void random_start<double>(Device&, const PwBasis&, int, int, unsigned, c64*, int);
-template void random_start<float>(Device&, const PwBasis&, int, int, unsigned, c32*, int);
+template void random_start<double>(Device&, const PwBasis&, int, int, unsigned, c64*, int, const KSlice*);
+template void random_start<float>(Device&, const PwBasis&, int, int, unsigned, c32*, int, const KSlice*);
 
 }  // namespace ldft

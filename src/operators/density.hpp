@@ -22,6 +22,9 @@
 #include "core/device.hpp"
 #include "crystal/pw_basis.hpp"
 #include "operators/rho_grid.hpp"
+#include <utility>
+
+#include "core/comm.hpp"
 #include "operators/wave_fft.hpp"
 
 namespace ldft {
@@ -53,6 +56,12 @@ class DensityBuilder {
   // A grid of their own for the wavefunctions (see Hamiltonian::set_dual): build() then lets `on_small`
   // accumulate on the small grid, where the density and tau of the wavefunctions are exact, and carries
   // them to this builder's fine grid by their Fourier coefficients.
+  // Several GPUs splitting the bands (Hamiltonian::set_band_split; one k-point): build() adds only this
+  // rank's range of bands [nband q / G, nband (q + 1) / G) of each spin, a partial density the caller sums
+  // over the group. Null: all bands.
+  void set_band_split(Comm* c) { split_ = c; }
+  // this rank's bands [first, second) of nband
+  std::pair<int, int> band_range(int nband) const;
   void set_dual(RhoGrid& fine, RhoGrid& small, DensityBuilder& on_small) {
     fine_ = &fine;
     small_ = &small;
@@ -68,6 +77,7 @@ class DensityBuilder {
   WaveFft& wfft_;
   int nspin_;
   bool tau_paired_ = true;
+  Comm* split_ = nullptr;
 };
 
 }  // namespace ldft

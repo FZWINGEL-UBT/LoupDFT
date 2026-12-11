@@ -47,6 +47,10 @@ class Forces {
   // error of the order of 1e-6, the norm-conserving pseudopotential set only): for states that are not
   // converged to that accuracy anyway, the accepted states of a mixed-precision XL-BOMD budget.
   void set_single_adjoints(bool on) { single_adjoints_ = on; }
+  // Several GPUs (PLAN.md section 15), on every rank but the first: only the terms that sum over this rank's
+  // k-points (non-local, Hubbard); the others, the same on every rank, are left zero, so that the group's
+  // sum of every term is the whole force.
+  void set_waves_only(bool on) { waves_only_ = on; }
 
  private:
   Device& dev_;
@@ -57,6 +61,7 @@ class Forces {
   const AtomList& atoms_;
   const SpeciesTables& tables_;
   bool single_adjoints_ = false;
+  bool waves_only_ = false;
 };
 
 }  // namespace ldft

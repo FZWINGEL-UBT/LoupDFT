@@ -3466,8 +3466,178 @@ Progress, 10 Dec (all on main):
   (RTX A4000 `sm_86`, PBE0/pcSseg-2, `def2-universal-jkfit`, grid 3): caffeine L0 `12.59 s` (`<=0.052 ppm`), L1
   `20.75 s` (`<=0.007 ppm`); ala4 L0 `39.95 s` vs DF `42.78 s` (`<=0.052 ppm`), L1 `61.13 s` (`<=0.010 ppm`);
   measured K scaling `O(N^1.67)` vs DF `O(N^3.28)`. Default `k_method=None`/`"df"` unchanged.
+  On 83-atom `ala8` (`nao=2064, naux=3865, nocc=157`, `murphy` `sm_89`, `B=61.37 GiB` split `651/3865` GPU +
+  `51.03 GiB` pinned host, `work_host=True`, 18 cycles, `9052ecf`): Dense DF `k_time 94.84 s`, `scf 125.87 s`,
+  wall `206.82 s` (`df_build 76.86 s`); COSX L0 `k_time 19.60 s` (`4.84x` faster K), `scf 94.74 s` (`-24.7%`),
+  wall `175.34 s`, `dE/atom +2.3e-5 Eh`; COSX L1 `k_time 65.89 s` (`1.44x` faster K), `scf 141.83 s`, wall
+  `223.05 s`, `dE/atom -5.7e-6 Eh` (separate host-B `get_j` passes add `~45 s` under COSX vs Dense DF's
+  `defer_j`/`take_j` piggyback).
 - Open: the 3c Rys kernels (GIAO 3c is now the largest NMR item); the remaining FP64 skinny products;
   B3LYP; native grids; pair screening for large molecules; the AO kernel's spill.
+
+## 15. Several GPUs (started 11 Dec 2026, branch `claude/multi-gpu-b7ed98`)
+
+The owner asked for multi-GPU support on 11 Dec 2026, for CUDA and ROCm, in the plane-wave SCF, the crystal
+GIPAW NMR and the native molecular (GTO) NMR engine. Requirements: one GPU bit for bit unchanged and no
+extra cost; several GPUs equal to one to 1e-10 Ha and 1e-3 ppm; tests in the suite; strong scaling on
+2/4/8 GPUs; the HIP build still compiles for gfx90a / gfx942 / gfx1100.
+
+### 15.1 Design (fixed 11 Dec 2026)
+
+**Process model: one process, one host thread per GPU ("rank").** The engine is driven through ctypes from
+one Python process, every Device already owns its stream, handles and arena, and systems already run side
+by side from host threads (loupdft/concurrent.py). So a calculation over G GPUs is G ranks in one process,
+each a host thread bound to its GPU (gpuSetDevice), each with a Device of its own. No MPI. Several nodes
+would need a launcher and NCCL's unique-id exchange on top (15.5: not in this stage).
+
+**`core/comm.{hpp,cu}` (L0): the group's collectives.** Called by every rank with matching arguments:
+- host data (eigenvalues, becsums, Hubbard occupations, force and stress terms, NMR tensors, scalars):
+  sum / max / min / broadcast / gather through memory the threads share, summed in rank order, so that
+  every rank gets the same bits;
+- device data (densities, the NMR current, the GTO J/K/V matrices): `allreduce_sum`, `broadcast` on the
+  rank's stream. Backends: NCCL (CUDA) or RCCL (ROCm), opened with dlopen at run time (`libnccl.so.2`,
+  `librccl.so.1`; the build needs neither header nor library, and a missing one costs nothing), used when
+  every rank has a GPU of its own; otherwise peer copies (gpuMemcpyPeerAsync, with peer access enabled
+  where the devices allow it): a reduce-scatter in rank order and an all-gather. The peer path also serves
+  several ranks on one GPU, which is how correctness is tested on a single card. `LOUPDFT_NCCL=0` forces
+  the peer path.
+- an abort flag: a rank that throws wakes the others, whose collectives then throw too (no hang), and the
+  first error is reported.
+With one GPU there is no Comm: every hook below is `if (comm_)`, and the one-GPU path is the code as it was.
+
+**Plane waves, stage A: k-point parallelism (pools).** Each rank holds a full replica of the System (cell,
+density grid, potential, mixer) and a contiguous slice of the irreducible k-points (all spins of each), with
+the global k-weights. commit() makes the same k-list on every rank (symmetry, mesh reduction), then keeps
+its slice before the basis is built. Per SCF step the ranks combine:
+- the eigenvalues (gathered: occupations and Fermi level from all k-points, the same on every rank);
+- the output density, tau and the LDOS (device allreduce, before symmetrisation);
+- the ultrasoft / PAW becsum and the Hubbard occupations (host sums);
+- the eigensolver result (max residual), H applications (sums), the wavefunction band energy;
+- the step's scalars that steer the loop (broadcast from rank 0, so that every rank takes the same branch
+  even where devices of different models round differently).
+Everything after that (potential, mixing, PAW one-centre terms) runs redundantly on the replicated data:
+cheaper than distributing a grid of a few MB, and it keeps the SCF loop's code as it is. The random start
+draws the one-GPU run's random stream for each rank's own k-points (random_start skips the others), and the
+eigensolvers' exit tests and search-block widths take the maximum over the group, so that a k-parallel
+run follows the one-GPU run's trajectory to rounding. Forces and stress: the wavefunction terms (non-local,
+Hubbard, kinetic, the becsum of the augmentation terms) are summed over the ranks; density terms are the
+same on every rank. Restrictions in stage A: no k-point windows, no direct minimisation, more k-points than
+ranks.
+
+**Plane waves, stage B: bands and plane waves for large single-k cells (Gamma supercells).** Not started;
+its design: wavefunction coefficients distributed by G-columns (the z-sticks of the wavefunction sphere,
+as QE), distributed 3D FFTs as a slab decomposition (z-planes after the 1D z transforms, an all-to-all),
+the subspace products X^H Y as local GEMMs plus an allreduce of the nb x nb blocks, the small dense
+problems redundant on every rank. This touches every operator and all three eigensolvers; it is the large
+item of this section and comes after stages A, C and D.
+
+**Crystal NMR, stage C.** Each rank runs `nmr_shielding` over its own k-points (no k-point uses another's
+wavefunctions: the k+q states come from a shifted solve of the same k). The accumulators (the current jf
+[9][nfft] on the device; fsum, Q, Qv, para, para_oo, para_lq, dia on the host; the iteration maxima) are
+summed before the finalisation (chi from the second difference, B_ind from jf, the totals), which runs once
+on each rank; the time-reversal test is made on the global k-list. Symmetry is applied after, as now.
+
+**Molecular NMR, stage D: the auxiliary index P is distributed.** B = W (Q|mn) is held as column slices
+B[:, P_g] per GPU, which divides its memory (the dominant array, 8 naux npair bytes) by G, as large
+molecules need. Per call: J (c = B^T d: allreduce of naux; J = B c local partial, allreduce nao^2), K and
+`exchange_right` (partial sums over the rank's P, allreduce of nao^2 or 3 nao^2), `giao_jk` (the
+recomputed 3c integrals of the rank's aux blocks). The two steps where W mixes P (fit_W at build, and
+(B Co) W in giao_jk) take a ring over the ranks: each passes its raw slice on, and every rank adds its own
+columns' share. XC grid: the chunks are split by cost (n points x active AOs^2) with a fixed assignment
+(the incremental modes keep per-point references), the nao^2 matrices summed. The CPHF loop stays on the
+host and calls the distributed K.
+
+### 15.2 Progress
+
+**11 Dec 2026: stages A (k-point pools) and C (crystal NMR) in.** `System(..., gpus="0,1,...")` (or
+`ngpu=n`) runs the SCF, forces, stress, `set_positions` and `nmr` over a group; one GPU keeps the old path
+(no Comm object: every hook is `if (comm)`). Files: core/comm (L0 collectives, NCCL/RCCL by dlopen, peer
+copies otherwise), solvers/scf (the per-step reductions), the eigensolvers' exit tests and random_start
+(KSlice: the one-GPU stream), derived/forces and stress (`set_waves_only` for ranks > 0), derived/nmr
+(the k sums before the finalisation; time reversal on the global k-list), api/system (rank replicas, a
+thread per rank, the C API runs on the home GPU). tests/test_multi_gpu.py, 18 tests, on one card as "0,0"
+and "0,0,0" (the peer path), leto, 11 Dec: all pass. Every case matches one GPU to 1e-10 Ha (energy),
+1e-8 (occupied eigenvalues, occupations, forces), 1e-9 (stress) and 1e-3 ppm (shieldings, chi to 1e-9):
+NC with a symmetric mesh on 3 ranks, spin + smearing, DFT+U, PAW, ultrasoft on a dual grid, Davidson,
+ChefSI, r2SCAN, moves of the atoms; NMR on diamond Si (irreducible wedge, 2 and 3 ranks; full mesh with
+time reversal) and quartz with ultrasoft O and with PAW. Found on the way: the empty buffer bands (zero
+weight in the eigensolver) differ by up to 5e-4 Ha between one GPU and a group, as they differ under any
+rounding change: they are not converged; the test holds them to 1e-3. Not yet: NCCL/RCCL on real separate
+GPUs (no multi-GPU node used yet; Modal/Colab are off at 0 CU), strong-scaling numbers, the HIP compile of
+the new files beyond comm.cu (gfx90a single-file check passed), stages D (GTO; held until the NMR-speed
+session's GTO files are quiet) and B.
+
+**11 Dec 2026: stage B, first step (the bands' transforms split).** With fewer k-points than GPUs (one
+k-point; `gpu_split = "auto" | "k" | "bands"`) every rank holds the whole calculation and the work that
+scales with the transforms is divided: `Hamiltonian::apply` and `apply_potential` run on the rank's range of
+bands [nb q / G, nb (q + 1) / G) of each channel and the products are gathered in one round
+(`Comm::allgather_device`: NCCL/RCCL broadcasts in a group, or peer copies between two barriers); the
+density builder adds the rank's bands only and the partial densities are summed. Everything else (the
+subspace algebra, orthonormalisation, the projector sums, forces and stress) runs redundantly on the same
+data, so every rank takes the same path. Calls with fewer bands than ranks run whole. tests: real and
+complex wavefunctions at Gamma, spin, Davidson, ChefSI, ultrasoft on the dual grid, 2 and 3 ranks: all match
+one GPU (leto, 11 Dec; with the k-point and NMR tests 25 passed; single-GPU regression subset 132 passed).
+The HIP build of the branch compiles for gfx90a, gfx942 and gfx1100. Next in B: the subspace products
+X^H Y over plane-wave slices (local GEMM + allreduce of nb x nb) and the rotations X C over row slices,
+which take over from the transforms as the cost beyond a few hundred atoms.
+
+**11 Dec 2026: stage B, second step (Gram products `A^H B` row-split across plane waves).** In `wave_gemm`,
+when `op_a == 'C'` and the contracted dimension `k` equals `npw_pad` (and `m n k batch >= 2^24`, or all calls
+under `gpu_split_rows=2` for tests; `0` disables), each rank computes its plane-wave slice
+`[k r / G, k (r + 1) / G)` into scratch and sums the `m x n` blocks via `Comm::allreduce_device` (extended to
+`float` as well as `double`). The row split is armed on `Device` for band-split groups, paused outside
+`System::on_ranks` and inside `Hamiltonian::split_bands` (where ranks hold different bands), and cleared on
+`Device::release` so pooled devices never retain a dangling `Comm*`. `tests/test_multi_gpu.py` (26 passed in
+21.1 s on leto, exercising `gpu_split_rows=2` across real/complex Gamma, spin, Davidson, ChefSI, ultrasoft,
+plus `gpu_split_rows=0`) and the single-GPU regression subset (132 passed in 342.7 s on leto) all pass. Next
+in B: the rotations `X C` (`op_a == 'N'`, `m == npw_pad`) over plane-wave row slices.
+
+**11 Dec 2026: stage B, third step (subspace rotations `A op(B)` split across output columns).** In
+`wave_gemm`, when `op_a == 'N'` and `m == npw_pad` (with `ldc == m`, `n >= G`, `m n k batch >= 2^24`, and
+`k >= 256` by default — or `0` under `gpu_split_rows=2` for tests), each rank computes its contiguous
+output-column slice `[n r / G, n (r + 1) / G)` directly in place into `C` (zero extra arena buffer and
+zero pack/unpack kernel, unlike a packed row slice over column-major wavefunctions) and gathers the
+`batch * G` contiguous segments via `Comm::allgather_device`. The `k >= 256` guard reflects the compute vs
+communication ratio (`O(m n k)` vs `O(m n)` allgather). `Davidson`'s Rayleigh-Ritz GEMMs now dispatch
+through `wave_gemm(dev_, false, ...)` so Davidson also gets both split Gram products and split rotations.
+`ScopedTimer` phases `"wave_gemm: split gram"` and `"wave_gemm: split rotate"` (zero overhead when
+`profile=0`) verify engagement in `tests/test_multi_gpu.py`. Verified on leto (27/27 `test_multi_gpu.py`
+in 17.9 s; 277 passed, 2 skipped in 531.9 s across the single-GPU solver/operator/forces/NMR regression
+subset) and full HIP fat-library build (`gfx90a,gfx942,gfx1100`, zero errors).
+
+**11 Dec 2026 (17:46 CET): Modal 4×A100-SXM4-80GB run postmortem and bundle fixes (`ap-UZdOWqupTJ3sfD1mI0yAyf`, $9.12).**
+The first multi-GPU Modal run (`exit: 124`, 2700 s timeout) failed in <4 s across all 25 NCCL tests, 5 peer
+tests, and 9 `mgpu_bench.py` runs (`si64_k`, `quartz_nmr`, `si216_gamma` on 1/2/4 GPUs) from three causes,
+leaving no valid multi-GPU scaling numbers:
+1. `lib/sm_80/libloupdft.so` built on WSL (Ubuntu 24.04, GCC 13 / glibc 2.39) required `GLIBCXX_3.4.31` and
+   `GLIBC_2.38` (`__isoc23_{sscanf,strtol,strtoll,strtoul}`, plus `arc4random@GLIBC_2.36`), missing in the
+   Modal Debian container; fixed in `tools/modal_mgpu_pack.sh` by linking static hidden `libstdc++`/`libgcc`
+   (`-static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL`) plus `libglibc_compat.a` `--wrap` shims to
+   `GLIBC_2.2.5`/`getrandom@GLIBC_2.25` and an upfront `readelf -V` check (`<= GLIBC_2.35`, zero `GLIBCXX_`).
+2. `tests/test_nmr.py` (`from tests import util`) and `quartz_nmr` (`from tests import test_nmr`) were
+   shadowed by `/usr/local/lib/python3.10/site-packages/tests/__init__.py` (PEP 420 regular package beats
+   namespace directory); fixed in `tools/modal_mgpu_job.sh` by creating `$PWD/tests/__init__.py` in the
+   unpacked bundle, prepending `$PWD` to `sys.path`, and adding an upfront `.so` + `tests.util` smoke check.
+3. An unkilled background `nvidia-smi` loop in `tools/modal_mgpu_job.sh` held the runner pipe open for 45 min
+   after the errors; fixed with `</dev/null >/dev/null 2>&1` and an `EXIT` `trap` killing `$MON_PID`.
+Awaiting owner approval before any Modal rerun.
+
+**11 Dec 2026 (18:30 CET): Modal 4×A100-SXM4-80GB run 2 (`ap-p6CNRuTe5ZGHiC7o6zZ3AY`, `exit: 0`, 53.2 s GPU wall, $3.79 total).**
+The `glibc<=2.35`/static-`libstdc++` `.so` (`sm_80`) loaded cleanly and the monitor-loop fix exited
+immediately. `tools/mgpu_bench.py` completed all 9 runs across 1/2/4 GPUs (NCCL):
+- `si64_k` (64-atom Si, 10 k-points, 10 SCF iters, `E = -252.23785529596` Ha):
+  `1 GPU`: `t_scf 6.830 s` (`t_total 7.893 s`); `2 GPUs`: `6.283 s` (`7.335 s`); `4 GPUs`: `4.997 s` (`6.273 s`, 1.37x SCF).
+- `quartz_nmr` (9-atom quartz, 64 k-points, 13 SCF iters + GIPAW NMR, `sigma_iso` within ~2e-4 ppm):
+  `1 GPU`: `t_scf 1.008 s`, `t_nmr 4.462 s` (`t_total 5.663 s`);
+  `2 GPUs`: `t_scf 1.132 s`, `t_nmr 2.536 s` (`1.76x` NMR, `t_total 3.868 s`);
+  `4 GPUs`: `t_scf 1.073 s`, `t_nmr 1.639 s` (`2.72x` NMR, `t_total 3.028 s`).
+- `si216_gamma` (216-atom Si, Gamma, 11 SCF iters, stage B band+row+col split, `E = -851.1823836822` Ha):
+  `1 GPU`: `t_scf 5.141 s` (`t_total 5.419 s`); `2 GPUs`: `3.662 s` (`1.40x`, `t_total 4.402 s`);
+  `4 GPUs`: `3.017 s` (`1.70x`, `t_total 3.624 s`).
+- `tests/test_multi_gpu.py` (NCCL & peer) hit a collection error (`ModuleNotFoundError: No module named 'test_paw'`)
+  because creating `tests/__init__.py` turned `tests/` into a package so bare `import test_paw` also needs
+  `$PWD/tests` on `sys.path`; fixed in `tools/modal_mgpu_job.sh` (`sys.path[:0] = ['$PWD', '$PWD/tests']`,
+  verified locally against a dummy `site-packages/tests/__init__.py`).
 
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 

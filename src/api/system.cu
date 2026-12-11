@@ -36,7 +36,8 @@ bool build_time_key(const std::string& key) {
                                       "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid", "nmr_dual",
                                       "fft_prune", "fft_fused", "sym_orbits", "xc_orbits", "rho_real_fft", "table_cache", "search_metric",
                                       "conj_reuse", "tail_metric", "tail_gram", "fft_coop", "tail_rot",
-                                      "tail_ortho", "paw_device", "paw_device_share", "rs_projectors", "rs_mask", "hubbard_projectors", "nmr"};
+                                      "tail_ortho", "paw_device", "paw_device_share", "rs_projectors", "rs_mask", "hubbard_projectors", "nmr",
+                                      "gpus", "ngpu", "gpu_split", "gpu_split_rows"};
   for (const char* n : names)
     if (key == n) return true;
   return key.rfind("hubbard_u:", 0) == 0 || key.rfind("hubbard_shell:", 0) == 0;
@@ -106,6 +107,11 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "fft3") params.fft[2] = v;
   else if (key == "nbands") params.nbands = v;
   else if (key == "nmr") params.nmr = v;
+  else if (key == "ngpu") {  // GPUs 0 .. v-1 (params.gpus)
+    LDFT_REQUIRE(v >= 0, "ngpu must be nonnegative");
+    params.gpus.clear();
+    for (int g = 0; g < v; ++g) params.gpus += (g ? "," : "") + std::to_string(g);
+  }
   else if (key == "fft_batch") params.fft_batch = v;
   else if (key == "mgga_core_tau") params.mgga_core_tau = v != 0;
   else if (key == "mgga_alpha_reg") params.mgga_alpha_reg = v;
@@ -178,6 +184,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "chefsi_degree") params.chefsi_degree = v;
   else if (key == "tau_gradient_form") params.tau_gradient_form = v;
   else if (key == "real_gamma") params.real_gamma = v;
+  else if (key == "gpu_split_rows") params.gpu_split_rows = v;
   else if (key == "fp32_ritz") params.fp32_ritz = v;
   else if (key == "dual_grid") params.dual_grid = static_cast<int>(v);
   else if (key == "nmr_dual") params.nmr_dual = static_cast<int>(v);
@@ -242,6 +249,14 @@ void System::set_s(const std::string& key, const std::string& v) {
   else if (key == "smearing") params.smearing = v;
   else if (key == "eigensolver") params.eigensolver = v;
   else if (key == "precision") params.precision = v;
+  else if (key == "gpus") {
+    (void)parse_gpu_list(v);  // (checked now)
+    params.gpus = v;
+  }
+  else if (key == "gpu_split") {
+    LDFT_REQUIRE(v == "auto" || v == "k" || v == "bands", "gpu_split: auto, k or bands (got " << v << ")");
+    params.gpu_split = v;
+  }
   else if (key.rfind("hubbard_shell:", 0) == 0) {
     const std::size_t i = std::stoul(key.substr(14));
     if (hubbard_shell.size() <= i) hubbard_shell.resize(i + 1);
@@ -391,8 +406,123 @@ const std::string& System::profile_report() {
   return profile_text;
 }
 
+System::~System() { drop_group(); }
+
+void System::drop_group() noexcept {
+  // the peers are destroyed in their own threads (their devices' streams and handles belong to their GPUs)
+  if (rank_threads && !peers.empty()) {
+    try {
+      rank_threads->run([this](int r) {
+        if (r > 0) peers[r - 1].reset();
+      });
+    } catch (...) {
+    }
+  }
+  peers.clear();
+  rank_threads.reset();
+  comm = nullptr;
+  comms.clear();
+}
+
+void System::copy_inputs(const System& src) {
+  cell = src.cell;
+  have_cell = src.have_cell;
+  basis_cell = src.basis_cell;
+  have_basis_cell = src.have_basis_cell;
+  species = src.species;
+  atom_species = src.atom_species;
+  atom_frac = src.atom_frac;
+  kfrac = src.kfrac;
+  kweight = src.kweight;
+  have_kmesh = src.have_kmesh;
+  kmesh = src.kmesh;
+  kshift = src.kshift;
+  use_symmetry = src.use_symmetry;
+  symmetry_all_translations = src.symmetry_all_translations;
+  hubbard_u = src.hubbard_u;
+  hubbard_shell = src.hubbard_shell;
+  hubbard_projectors = src.hubbard_projectors;
+  params = src.params;
+}
+
+int System::home_gpu() const {
+  const std::vector<int> g = parse_gpu_list(params.gpus);
+  return g.empty() ? -1 : g[0];
+}
+
+void System::on_ranks(const std::function<void(System&)>& f) {
+  if (!rank_threads) {
+    f(*this);
+    return;
+  }
+  for (auto& p : peers) p->params = params;  // (the parameters that may change after commit)
+  rank_threads->run([&](int r) {
+    // (band split: wave_gemm's row split is live while every rank runs the same call)
+    System& s = rank_system(r);
+    const bool was = s.dev->pause_row_split(false);
+    try {
+      f(s);
+    } catch (...) {
+      s.dev->pause_row_split(was);
+      throw;
+    }
+    s.dev->pause_row_split(was);
+  });
+}
+
+std::vector<double> System::own_channels(const std::vector<double>& v, int per) const {
+  if (!kpar()) return v;
+  const int nall = kslice.nk_all, nk = basis->nk(), ns = params.nspin;
+  LDFT_REQUIRE(v.size() == static_cast<std::size_t>(ns) * nall * per, "own_channels: wrong size");
+  std::vector<double> out(static_cast<std::size_t>(ns) * nk * per);
+  for (int s = 0; s < ns; ++s)
+    std::copy(v.begin() + (static_cast<std::size_t>(s) * nall + kslice.k_first) * per,
+              v.begin() + (static_cast<std::size_t>(s) * nall + kslice.k_first + nk) * per,
+              out.begin() + static_cast<std::size_t>(s) * nk * per);
+  return out;
+}
+
+void System::reduce_terms(ForceTerms& f) {
+  if (!kpar()) return;
+  for (auto* v : {&f.ewald, &f.local, &f.core, &f.nonlocal, &f.hubbard, &f.augmentation, &f.total})
+    if (!v->empty()) comm->allreduce(&(*v)[0][0], 3 * v->size());
+}
+
+void System::reduce_terms(StressTerms& t) {
+  if (!kpar()) return;
+  for (auto* m : {&t.kinetic, &t.hartree, &t.local, &t.xc, &t.core, &t.nonlocal, &t.hubbard, &t.augmentation,
+                  &t.ewald, &t.total})
+    comm->allreduce(&m->m[0][0], 9);
+}
+
 void System::commit() {
   LDFT_REQUIRE(!committed(), "system already committed");
+  const std::vector<int> gpus = parse_gpu_list(params.gpus);
+  if (gpus.size() > 1 && !comm) {
+    // several GPUs: rank 0 is this system, the others are built alike in their threads
+    LDFT_REQUIRE(params.k_window == 0, "several GPUs: not with k_window");
+    const int g = static_cast<int>(gpus.size());
+    comms = Comm::group(g);
+    std::vector<Comm*> cp;
+    for (auto& c : comms) cp.push_back(c.get());
+    for (int r = 1; r < g; ++r) {
+      peers.push_back(std::make_unique<System>());
+      peers.back()->copy_inputs(*this);
+    }
+    for (int r = 0; r < g; ++r) rank_system(r).comm = comms[r].get();
+    rank_threads = std::make_unique<RankThreads>(gpus, cp);
+    try {
+      rank_threads->run([this](int r) { rank_system(r).commit_rank(); });
+    } catch (...) {
+      drop_group();
+      throw;
+    }
+    return;
+  }
+  commit_rank();
+}
+
+void System::commit_rank() {
   LDFT_REQUIRE(have_cell, "no cell set");
   LDFT_REQUIRE(!atom_species.empty(), "no atoms set");
   LDFT_REQUIRE(params.ecut > 0.0, "no plane-wave cutoff set (ecut)");
@@ -427,6 +557,32 @@ void System::commit() {
     kfrac.push_back({{0.0, 0.0, 0.0}});
     kweight.push_back(1.0);
   }
+  kfrac_all = kfrac;
+  kweight_all = kweight;
+  double kweight_sum = 1.0;
+  band_split = comm && (params.gpu_split == "bands" ||
+                        (params.gpu_split == "auto" && static_cast<int>(kfrac.size()) < comm->size()));
+  if (band_split) {
+    // several GPUs on one k-point: every rank holds all of it, the bands' transforms are split (stage B)
+    LDFT_REQUIRE(kfrac.size() == 1, "several GPUs: " << kfrac.size() << " k-points for " << comm->size()
+                                                     << " GPUs (the bands are split for one k-point only; with "
+                                                        "several, give each GPU a k-point of its own)");
+    kslice.nk_all = 1;
+    kslice.k_first = 0;
+  } else if (comm) {
+    // several GPUs: this rank's slice of the k-points (rank q: [nk q / G, nk (q + 1) / G)), with their weights
+    const int nall = static_cast<int>(kfrac.size()), g = comm->size(), r = comm->rank();
+    LDFT_REQUIRE(nall >= g, "several GPUs: " << nall << " k-points for " << g
+                                             << " GPUs (each GPU needs a k-point of its own)");
+    const int k0 = static_cast<int>(static_cast<long long>(nall) * r / g);
+    const int k1 = static_cast<int>(static_cast<long long>(nall) * (r + 1) / g);
+    kfrac.assign(kfrac_all.begin() + k0, kfrac_all.begin() + k1);
+    kweight.assign(kweight_all.begin() + k0, kweight_all.begin() + k1);
+    kweight_sum = 0.0;
+    for (double w : kweight) kweight_sum += w;
+    kslice.nk_all = nall;
+    kslice.k_first = k0;
+  }
   atom_cart.clear();
   nelec = 0.0;
   for (int a = 0; a < natoms(); ++a) {
@@ -438,7 +594,7 @@ void System::commit() {
   Lattice blat;
   if (have_basis_cell) blat = Lattice(basis_cell);
   basis = std::make_unique<PwBasis>(lat, params.ecut, kfrac, kweight, params.fft, have_basis_cell ? &blat : nullptr,
-                                    false, params.ecut_rho);
+                                    false, params.ecut_rho, kweight_sum);
   {
     const bool at_gamma = kfrac.size() == 1 && kfrac[0][0] == 0.0 && kfrac[0][1] == 0.0 && kfrac[0][2] == 0.0;
     const bool can = at_gamma && (params.eigensolver == "lobpcg" || params.eigensolver == "chefsi") &&
@@ -461,6 +617,8 @@ void System::commit() {
   const std::size_t arena_bytes =
       params.arena_mb > 0.0 ? static_cast<std::size_t>(params.arena_mb * 1048576.0) : estimate_arena_bytes();
   dev.reset(Device::acquire(arena_bytes));
+  dev->set_row_split(nullptr, 0, 0.0);  // (set below for a band-split group)
+  dev->pause_row_split(false);
   dev->profiler().enabled = params.profile != 0;
   if (params.gemm_emulation) {
     const bool per_product = params.gemm_emulation == 3;
@@ -472,8 +630,14 @@ void System::commit() {
       const double largest = static_cast<double>(nbands) * nbands * 4.0 * basis->npw_pad() * (gamma_real ? 0.25 : 1.0);
       if (params.gemm_emulation_work > 0.0) dev->set_gemm_emulation_work(params.gemm_emulation_work);
       else if (largest > 2e8) dev->calibrate_gemm_emulation();
+      if (comm) {  // (several GPUs: rank 0's measured crossover on every rank, so that they all round alike)
+        double w = dev->gemm_emulation_work();
+        comm->broadcast(&w, sizeof(w));
+        dev->set_gemm_emulation_work(w);
+      }
     }
   }
+  if (comm) comm->attach(*dev);
   basis->upload(*dev);
   const bool windows = params.k_window > 0 && params.k_window < basis->nk();
   if (windows) {
@@ -624,7 +788,7 @@ void System::commit() {
   if (params.dual_grid != 0 && basis->ecut_rho() > 4.0 * params.ecut * (1.0 + 1e-12)) {
     // the same plane-wave spheres on the grid of four times the wavefunction cutoff
     auto bw = std::make_unique<PwBasis>(lat, params.ecut, kfrac, kweight, std::array<int, 3>{0, 0, 0},
-                                        have_basis_cell ? &blat : nullptr, gamma_real);
+                                        have_basis_cell ? &blat : nullptr, gamma_real, 0.0, kweight_sum);
     const auto& small = bw->rho_sphere().miller;
     const auto& fine = basis->rho_sphere().miller;
     bool fits = bw->nfft() < basis->nfft() && small.size() <= fine.size() &&
@@ -689,10 +853,28 @@ void System::commit() {
                                            augmentation.get(), ultrasoft ? &scf_nonlocal() : nullptr, demote,
                                            paw.get());
   if (windows) scf_driver->set_kwindows(kwindows.get());
+  if (band_split) {
+    scf_ham().set_band_split(comm);
+    if (params.gpu_split_rows) {  // Gram products (row slices) and rotations (column slices), live inside on_ranks only
+      dev->set_row_split(comm, scf_ham().basis().npw_pad(), params.gpu_split_rows >= 2 ? 0.0 : double(1 << 24));
+      dev->pause_row_split(true);
+    }
+    scf_driver->set_band_comm(comm);
+  } else if (comm) {
+    // several GPUs: the plane waves of every k-point (the random start's stream), the solvers' slice
+    std::vector<double> mine;
+    for (int k = 0; k < basis->nk(); ++k) mine.push_back(static_cast<double>(basis->sphere(k).n()));
+    const std::vector<double> all = comm->allgather(mine);
+    kslice.npw_all.assign(all.begin(), all.end());
+    davidson->set_k_slice(&kslice);
+    if (solver32) solver32->set_k_slice(&kslice);
+    scf_driver->set_comm(comm, &kslice, kweight_all);
+  }
 }
 
 void System::adopt(System& src) {
   LDFT_REQUIRE(committed() && src.committed() && this != &src, "adopt needs two committed systems");
+  LDFT_REQUIRE(!comm && !src.comm, "adopt is not built for several GPUs");
   LDFT_REQUIRE(solver32 && last_scf.iterations == 0, "adopt needs a fresh system in mixed precision");
   LDFT_REQUIRE(src.last_scf.iterations > 0 && src.last_scf.converged, "the source has no converged state");
   LDFT_REQUIRE(params.nspin == src.params.nspin && nbands == src.nbands && atom_species == src.atom_species &&
@@ -899,6 +1081,10 @@ c64* System::contract_gamma(const c64* full, int nband) {
 }
 
 void System::derivatives(bool want_forces, bool want_stress) {
+  on_ranks([&](System& s) { s.derivatives_rank(want_forces, want_stress); });
+}
+
+void System::derivatives_rank(bool want_forces, bool want_stress) {
   LDFT_REQUIRE(!kwindows, "forces and stress are not available with k_window: the wavefunctions of all "
                           "k-points are not on the device");
   LDFT_REQUIRE(committed() && last_scf.iterations > 0, "run the SCF before asking for forces or stress");
@@ -920,17 +1106,23 @@ void System::derivatives(bool want_forces, bool want_stress) {
     }
     scf_nonlocal().set_dmat(dmat);
     augmentation->becsum(davidson->psi(), scf_driver->d_weights(), nbands, bec);
-    double* d_eps = dev->arena().alloc<double>(last_scf.eigenvalues.size());
-    dev->upload(d_eps, last_scf.eigenvalues.data(), last_scf.eigenvalues.size() * sizeof(double));
+    if (kpar()) comm->allreduce(bec);
+    const std::vector<double> eps = own_channels(last_scf.eigenvalues, nbands);
+    double* d_eps = dev->arena().alloc<double>(eps.size());
+    dev->upload(d_eps, eps.data(), eps.size() * sizeof(double));
     UltrasoftState us{augmentation.get(), veff, &bec, d_eps};
     if (want_forces) {
       if (!forces) forces = std::make_unique<Forces>(*dev, *grid, *ions, *potential, scf_ham(), *atoms, *tables);
+      forces->set_waves_only(kpar() && comm->rank() > 0);
       last_forces = forces->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau(), &us);
+      reduce_terms(last_forces);
     }
     if (want_stress) {
       if (!stress) stress = std::make_unique<Stress>(*dev, *grid, *ions, *potential, scf_ham(), *atoms, *tables);
+      stress->set_waves_only(kpar() && comm->rank() > 0);
       last_stress =
           stress->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau(), nullptr, &us);
+      reduce_terms(last_stress);
     }
     dev->sync();
     // sums over the irreducible k-points (and the becsum made from them) are completed by the operations
@@ -983,8 +1175,10 @@ void System::derivatives(bool want_forces, bool want_stress) {
   if (want_forces) {
     if (!forces) forces = std::make_unique<Forces>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
     forces->set_single_adjoints(single_adjoints);
+    forces->set_waves_only(kpar() && comm->rank() > 0);
     last_forces = forces->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(),
                                   scf_driver->tau(), nullptr, share);
+    reduce_terms(last_forces);
     if (symmetry.nops() > 1)
       for (auto* f : {&last_forces.ewald, &last_forces.local, &last_forces.core, &last_forces.nonlocal,
                       &last_forces.hubbard, &last_forces.total})
@@ -992,8 +1186,10 @@ void System::derivatives(bool want_forces, bool want_stress) {
   }
   if (want_stress) {
     if (!stress) stress = std::make_unique<Stress>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
+    stress->set_waves_only(kpar() && comm->rank() > 0);
     last_stress = stress->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(),
                                   scf_driver->tau(), share);
+    reduce_terms(last_stress);
     if (symmetry.nops() > 1)
       for (auto* m : {&last_stress.kinetic, &last_stress.hartree, &last_stress.local, &last_stress.xc,
                       &last_stress.core, &last_stress.nonlocal, &last_stress.hubbard, &last_stress.ewald,
@@ -1016,7 +1212,15 @@ bool System::extrapolate_waves() const {
   return xl_fp32_mode() != 2;
 }
 
+void System::nmr(const NmrOptions& opt) {
+  on_ranks([&](System& s) { s.nmr_rank(opt); });
+}
+
 void System::set_positions(const std::vector<Vec3>& frac) {
+  on_ranks([&](System& s) { s.set_positions_rank(frac); });
+}
+
+void System::set_positions_rank(const std::vector<Vec3>& frac) {
   LDFT_REQUIRE(committed(), "system not committed");
   LDFT_REQUIRE(static_cast<int>(frac.size()) == natoms(), "set_positions: " << frac.size() << " positions for "
                                                                              << natoms() << " atoms");
@@ -1062,6 +1266,10 @@ void System::set_positions(const std::vector<Vec3>& frac) {
 
 void System::scf() {
   LDFT_REQUIRE(committed(), "system not committed");
+  on_ranks([](System& s) { s.scf_rank(); });
+}
+
+void System::scf_rank() {
   params.scf.smearing = smearing_from_name(params.smearing);
   params.scf.precond_dblock = 0;
   for (const Species& sp : species) params.scf.precond_dblock |= d_or_f_block(sp.element) ? 1 : 0;
@@ -1071,7 +1279,8 @@ void System::scf() {
 
 i64 System::get_i(const std::string& key) const {
   LDFT_REQUIRE(committed(), "system not committed");
-  if (key == "nk") return basis->nk();
+  if (key == "nk") return comm ? kslice.nk_all : basis->nk();  // (several GPUs: all k-points)
+  if (key == "ngpu") return ranks();
   if (key == "nsym") return symmetry.nops();
   if (key == "invariant_nsym") return invariant_operations().nops();
   if (key == "hubbard_nmax") return hubbard ? hubbard->nmax() : 0;
@@ -1218,8 +1427,8 @@ void System::get_array(const std::string& name, int index, void* buf, i64 bytes)
     LDFT_REQUIRE(bytes == 72, "array '" << name << "' has 72 bytes, buffer has " << bytes);
     std::memcpy(buf, m.m, 72);
   };
-  if (name == "kpoints") return vec3s(kfrac);
-  if (name == "kweights") return copy_host(kweight, buf, bytes, name);
+  if (name == "kpoints") return vec3s(comm ? kfrac_all : kfrac);  // (several GPUs: all k-points)
+  if (name == "kweights") return copy_host(comm ? kweight_all : kweight, buf, bytes, name);
   if (name == "sym_rot" || name == "sym_trans") {
     std::vector<i32> rot;
     std::vector<double> tr;

@@ -55,7 +55,8 @@ class WaveBlocks {
 // numbers; random_start.cu). where: 1 the GPU, 0 the host, -1 the process default (set_random_start_gpu,
 // initially the GPU). The GPU falls back to the host when its scratch does not fit in the arena.
 template <class R>
-void random_start(Device& dev, const PwBasis& basis, int nks, int nband, unsigned seed, Cplx<R>* x, int where = -1);
+void random_start(Device& dev, const PwBasis& basis, int nks, int nband, unsigned seed, Cplx<R>* x, int where = -1,
+                  const KSlice* slice = nullptr);
 void set_random_start_gpu(bool on);
 
 // Orthonormalise the search blocks W and (with_p) P of every channel, applying the same transformations to

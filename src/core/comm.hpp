@@ -1,0 +1,133 @@
+// Layer 0 (core): one calculation spread over several GPUs of one node (PLAN.md section 15).
+//
+// A group of G ranks in one process, each a host thread bound to its GPU with a Device of its own. Every
+// collective below is called by all ranks of the group, in the same order and with matching sizes; it
+// returns on every rank with the same bits (sums are taken in rank order, or by NCCL/RCCL, whose results
+// are the same on every rank).
+//
+// Device data go through NCCL (CUDA) or RCCL (ROCm), opened with dlopen at the first device collective
+// when every rank has a GPU of its own (LOUPDFT_NCCL=0: never), or else through peer copies
+// (gpuMemcpyPeerAsync; peer access is enabled where the devices allow it): a reduce-scatter in rank order
+// and an all-gather. Several ranks on one GPU take the peer path: that is how a multi-GPU run is tested on
+// one card.
+//
+// Errors: a rank that fails calls abort() (RankThreads does it for its tasks); the collectives of the other
+// ranks then throw instead of waiting for it.
+#pragma once
+#include <condition_variable>
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "core/types.hpp"
+
+namespace ldft {
+
+class Device;
+struct CommGroup;
+
+class Comm {
+ public:
+  enum class Op { Sum, Max, Min };
+
+  // A group of n ranks: one Comm per rank, each to be used by its rank's thread only.
+  static std::vector<std::unique_ptr<Comm>> group(int n);
+  ~Comm();
+  Comm(const Comm&) = delete;
+  Comm& operator=(const Comm&) = delete;
+
+  int rank() const { return rank_; }
+  int size() const;
+  // This rank's device, before its first device collective (from the rank's thread).
+  void attach(Device& dev);
+  Device* device() const { return dev_; }
+
+  void barrier();
+  // Host data, in place.
+  void allreduce(double* v, std::size_t n, Op op = Op::Sum);
+  void allreduce(i64* v, std::size_t n, Op op = Op::Sum);
+  double allreduce(double v, Op op = Op::Sum) {
+    allreduce(&v, 1, op);
+    return v;
+  }
+  i64 allreduce(i64 v, Op op = Op::Sum) {
+    allreduce(&v, 1, op);
+    return v;
+  }
+  void allreduce(std::vector<double>& v, Op op = Op::Sum) { allreduce(v.data(), v.size(), op); }
+  bool any(bool v) { return allreduce(static_cast<i64>(v), Op::Max) != 0; }
+  void broadcast(void* v, std::size_t bytes, int root = 0);
+  // root's vector, resized on the others
+  void broadcast(std::vector<double>& v, int root = 0);
+  // every rank's v, concatenated in rank order
+  std::vector<double> allgather(const std::vector<double>& v);
+
+  // Device data on this rank's stream: summed over the ranks (n doubles), or root's copy. Stream-ordered:
+  // the result is there for later work on the device's stream (and for its downloads).
+  void allreduce_device(double* d, i64 n);
+  void allreduce_device(float* d, i64 n);
+  // (the two above; public only because device lambdas may not sit in private members)
+  template <class T>
+  void allreduce_device_impl(T* d, i64 n, int nccl_type);
+  void broadcast_device(double* d, i64 n, int root = 0);
+  // Device all-gather in place: every rank passes its own buffer `d` of the same layout and the same list of
+  // byte segments, segment i written by rank owner[i]; afterwards every rank's buffer holds every segment
+  // (band-split products, PLAN.md section 15 stage B). One round: NCCL/RCCL broadcasts in a group, or peer
+  // copies between two barriers.
+  struct Segment {
+    std::size_t offset, bytes;
+    int owner;
+  };
+  void allgather_device(void* d, const std::vector<Segment>& segments);
+
+  // Wakes every rank: their collectives throw from now on. The first reason is kept.
+  void abort(const std::string& why) noexcept;
+  bool aborted() const;
+  // "nccl", "rccl" or "peer" (the device path the group took; "none" before the first device collective)
+  std::string backend() const;
+
+ private:
+  Comm(std::shared_ptr<CommGroup> g, int rank) : g_(std::move(g)), rank_(rank) {}
+  void setup_device();
+  double* scratch(std::size_t n);
+  std::shared_ptr<CommGroup> g_;
+  int rank_;
+  Device* dev_ = nullptr;
+  double* scratch_ = nullptr;  // peer path: two chunks
+  std::size_t scratch_n_ = 0;
+};
+
+// Persistent host threads for ranks 1 .. n-1, each bound to its GPU; rank 0 runs on the calling thread
+// (bound to its GPU for the call). run(f) calls f(rank) on every rank and returns when all are done; if
+// any throws, the group is aborted (the others' collectives throw) and the first real error is rethrown.
+class RankThreads {
+ public:
+  RankThreads(std::vector<int> gpus, std::vector<Comm*> comms);
+  ~RankThreads();
+  RankThreads(const RankThreads&) = delete;
+  RankThreads& operator=(const RankThreads&) = delete;
+  int size() const { return static_cast<int>(gpus_.size()); }
+  void run(const std::function<void(int)>& f);
+
+ private:
+  void loop(int r);
+  std::vector<int> gpus_;
+  std::vector<Comm*> comms_;
+  std::vector<std::thread> threads_;
+  std::mutex m_;
+  std::condition_variable cv_, done_cv_;
+  const std::function<void(int)>* task_ = nullptr;
+  long gen_ = 0;
+  int pending_ = 0;
+  bool stop_ = false;
+  std::vector<std::string> errors_;
+};
+
+// "0,1,2,3" (or "0,0": two ranks on GPU 0) -> GPU ordinals; "" -> {}.
+std::vector<int> parse_gpu_list(const std::string& s);
+
+}  // namespace ldft

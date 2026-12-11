@@ -290,6 +290,9 @@ void Hamiltonian::apply_local(const Cplx<R>* x, Cplx<R>* hx, int nband) {
 
 template <class R>
 void Hamiltonian::apply_potential(const Cplx<R>* x, Cplx<R>* out, int nband, const double* v, const double* dvtau) {
+  if (split_bands(x, out, nband,
+                  [&](const Cplx<R>* xs, Cplx<R>* os, int m) { apply_potential(xs, os, m, v, dvtau); }))
+    return;
   if (sub_) {
     ArenaScope scope(dev_.arena());
     const i64 n = static_cast<i64>(nspin_) * small_->nfft();
@@ -949,8 +952,48 @@ bool Hamiltonian::apply_graph(const Cplx<R>* x, Cplx<R>* hx, int nband) {
   return true;
 }
 
+template <class R, class F>
+bool Hamiltonian::split_bands(const Cplx<R>* x, Cplx<R>* out, int nband, F&& f) {
+  if (!split_ || in_split_ || nband < split_->size()) return false;
+  const int g = split_->size(), r = split_->rank(), ks_n = nks();
+  const i64 npw = basis_.npw_pad();
+  auto lo = [&](int q) { return static_cast<int>(static_cast<long long>(nband) * q / g); };
+  const int b0 = lo(r), m = lo(r + 1) - b0;
+  in_split_ = true;
+  const bool rows_paused = dev_.pause_row_split(true);  // (the ranks' products differ from here on)
+  try {
+    if (ks_n == 1) {
+      f(x + b0 * npw, out + b0 * npw, m);
+    } else {
+      ArenaScope scope(dev_.arena());
+      const std::size_t blk = static_cast<std::size_t>(m) * npw * sizeof(Cplx<R>);
+      Cplx<R>* xs = dev_.arena().alloc<Cplx<R>>(static_cast<i64>(ks_n) * m * npw);
+      Cplx<R>* os = dev_.arena().alloc<Cplx<R>>(static_cast<i64>(ks_n) * m * npw);
+      for (int ks = 0; ks < ks_n; ++ks)
+        dev_.copy(xs + static_cast<i64>(ks) * m * npw, x + (static_cast<i64>(ks) * nband + b0) * npw, blk);
+      f(xs, os, m);
+      for (int ks = 0; ks < ks_n; ++ks)
+        dev_.copy(out + (static_cast<i64>(ks) * nband + b0) * npw, os + static_cast<i64>(ks) * m * npw, blk);
+    }
+  } catch (...) {
+    in_split_ = false;
+    dev_.pause_row_split(rows_paused);
+    throw;
+  }
+  in_split_ = false;
+  dev_.pause_row_split(rows_paused);
+  std::vector<Comm::Segment> seg;
+  for (int ks = 0; ks < ks_n; ++ks)
+    for (int q = 0; q < g; ++q)
+      seg.push_back({(static_cast<std::size_t>(ks) * nband + lo(q)) * npw * sizeof(Cplx<R>),
+                     static_cast<std::size_t>(lo(q + 1) - lo(q)) * npw * sizeof(Cplx<R>), q});
+  split_->allgather_device(out, seg);
+  return true;
+}
+
 template <class R>
 void Hamiltonian::apply(const Cplx<R>* x, Cplx<R>* hx, int nband) {
+  if (split_bands(x, hx, nband, [&](const Cplx<R>* xs, Cplx<R>* os, int m) { apply(xs, os, m); })) return;
   if (!(graphs_ && apply_graph(x, hx, nband))) {
     apply_local(x, hx, nband);
     add_nonlocal(x, hx, nband);

@@ -2,9 +2,18 @@
 #pragma once
 #include <vector>
 
+#include "core/comm.hpp"
 #include "core/types.hpp"
 
 namespace ldft {
+
+// Several GPUs (PLAN.md section 15): this rank's k-points [k_first, k_first + nk) among all nk_all, and the
+// plane waves of every k-point. A random start then draws the numbers the one-GPU run draws for these
+// k-points (the stream over all channels, the others' numbers skipped).
+struct KSlice {
+  int nk_all = 0, k_first = 0;
+  std::vector<long long> npw_all;  // [nk_all]
+};
 
 struct EigenOptions {
   int max_iter = 40;
@@ -41,6 +50,10 @@ struct EigenOptions {
   // in single precision instead of double. Its rounding, about 1e-7 |H x|, bounds the residuals the solve
   // can reach: for an XL-BOMD budget's steps, whose state is accepted at residuals near 1e-5.
   bool single_refresh = false;
+  // Several GPUs, each solving its own k-points (PLAN.md section 15): the exit tests take the largest
+  // residual over the group and the search block the widest over it, so that every rank runs the
+  // iterations the one-GPU solve runs. Null: this solve's channels alone.
+  Comm* comm = nullptr;
 };
 
 struct EigenResult {
@@ -68,6 +81,12 @@ class EigensolverT {
   // psi() was written from outside (an extrapolation of the wavefunctions): true when the solver makes the
   // vectors orthonormal itself before its next solve, false when the caller has to.
   virtual bool vectors_changed() { return false; }
+  // Several GPUs: the k-points of this solver among all (randomize draws their part of the one-GPU stream).
+  void set_k_slice(const KSlice* s) { kslice_ = s; }
+  const KSlice* k_slice() const { return kslice_; }
+
+ protected:
+  const KSlice* kslice_ = nullptr;
 };
 
 using Eigensolver = EigensolverT<double>;

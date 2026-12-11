@@ -328,7 +328,7 @@ bool LobpcgMixed::orthonormalize_near(bool real) {
 }
 
 void LobpcgMixed::randomize(unsigned seed) {
-  random_start(dev_, ham_.basis(), nks_, nb_, seed, x_);
+  random_start(dev_, ham_.basis(), nks_, nb_, seed, x_, -1, kslice_);
   need_ortho_ = true;
   hx_valid_ = false;
 }
@@ -720,6 +720,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       for (int ks = 0; ks < nks; ++ks)
         for (int b = 0; b < nconv; ++b) rmax = std::max(rmax, std::sqrt(norms[static_cast<std::size_t>(ks) * nb + b]));
     }
+    if (opt.comm) rmax = opt.comm->allreduce(rmax, Comm::Op::Max);  // (several GPUs: the group's)
     if (!fresh && rmax < kRefresh * r_ref) {
       // the residual is now small against the steps taken since H X was last computed: recompute it
       refresh(true);

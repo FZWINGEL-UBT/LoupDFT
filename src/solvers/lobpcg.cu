@@ -42,7 +42,7 @@ Lobpcg<R>::Lobpcg(Device& dev, Hamiltonian& ham, int nband, WaveBlocks& blocks)
 
 template <class R>
 void Lobpcg<R>::randomize(unsigned seed) {
-  random_start(dev_, ham_.basis(), nks_, nb_, seed, x_);
+  random_start(dev_, ham_.basis(), nks_, nb_, seed, x_, -1, this->kslice_);
 }
 
 template <class R>
@@ -76,6 +76,7 @@ int select_search_bands(const EigenOptions& opt, const std::vector<double>& norm
     }
     widest = std::max(widest, count);
   }
+  if (opt.comm) widest = static_cast<int>(opt.comm->allreduce(static_cast<i64>(widest), Comm::Op::Max));
   const int width = std::min(nb, (widest + 3) / 4 * 4);
   if (widest == 0 || width >= nb) return nb;
   selected.resize(static_cast<std::size_t>(nks) * width);
@@ -466,6 +467,7 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
       for (int ks = 0; ks < nks; ++ks)
         for (int b = 0; b < nconv; ++b) rmax = std::max(rmax, std::sqrt(norms[static_cast<std::size_t>(ks) * nb + b]));
     }
+    if (opt.comm) rmax = opt.comm->allreduce(rmax, Comm::Op::Max);  // (several GPUs: the group's)
     res.max_residual = rmax;
     res.iterations = it;
     if (rmax <= opt.tol) {

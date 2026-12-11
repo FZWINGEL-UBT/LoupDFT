@@ -161,8 +161,9 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
 
   // ---- exchange-correlation ----
   {
-    double d6[6];
-    potential_.xc().strain_derivative(rho, core ? ions_.rho_core_r() : nullptr, d6, tau, ions_.tau_core_r());
+    double d6[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    if (!waves_only_)
+      potential_.xc().strain_derivative(rho, core ? ions_.rho_core_r() : nullptr, d6, tau, ions_.tau_core_r());
     if (ham_.has_tau()) {
       // the kinetic energy density under strain: d tau / d eps_ab = -delta_ab tau - T_ab
       double t6[6];
@@ -218,7 +219,8 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
     *targets[iset] = from6(v6, -1.0 / vol);
   }
 
-  if (us) us->aug->add_stress(us->veff, *us->bec, out.augmentation);
+  if (us && !waves_only_) us->aug->add_stress(us->veff, *us->bec, out.augmentation);
+  if (waves_only_) out.hartree = out.local = out.core = out.ewald = Mat3{};
   for (int i = 0; i < 3; ++i)
     for (int j = 0; j < 3; ++j)
       out.total.m[i][j] = out.kinetic.m[i][j] + out.hartree.m[i][j] + out.local.m[i][j] + out.xc.m[i][j] +

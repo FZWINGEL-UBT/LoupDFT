@@ -181,7 +181,9 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
     if (dress) add_set_forces(dev_, wb, nks, *dress, dress->d_table(), yb, *targets[iset]);
   }
 
-  if (us) us->aug->add_forces(us->veff, *us->bec, out.augmentation);
+  if (us && !waves_only_) us->aug->add_forces(us->veff, *us->bec, out.augmentation);
+  if (waves_only_)
+    for (auto* f : {&out.ewald, &out.local, &out.core}) f->assign(natoms, zero);
   for (int a = 0; a < natoms; ++a)
     for (int c = 0; c < 3; ++c)
       out.total[a][c] = out.ewald[a][c] + out.local[a][c] + out.core[a][c] + out.nonlocal[a][c] + out.hubbard[a][c] +

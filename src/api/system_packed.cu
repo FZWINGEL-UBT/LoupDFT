@@ -27,6 +27,7 @@ namespace ldft {
 
 std::vector<PackedLabel> System::label_packed(const std::vector<std::vector<Vec3>>& frames, bool want_forces) {
   LDFT_REQUIRE(committed(), "label_packed: commit the system first");
+  LDFT_REQUIRE(!comm, "label_packed: one GPU");
   LDFT_REQUIRE(!gamma_real && ham && nonlocal && density, "label_packed: complex wavefunctions (real_gamma = 0)");
   LDFT_REQUIRE(!ultrasoft && !hubbard && params.nspin == 1, "label_packed: norm-conserving, one spin, no Hubbard term");
   LDFT_REQUIRE(symmetry.nops() <= 1, "label_packed: without symmetry (symmetry = False)");

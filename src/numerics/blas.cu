@@ -1,5 +1,7 @@
 #include "numerics/blas.hpp"
+#include <vector>
 
+#include "core/comm.hpp"
 #include "core/gpu_api.hpp"
 
 #include "core/error.hpp"
@@ -67,6 +69,67 @@ template <class R>
 void wave_gemm(Device& dev, bool real, char op_a, char op_b, int m, int n, int k, Cplx<R> alpha, const Cplx<R>* a,
                int lda, i64 stride_a, const Cplx<R>* b, int ldb, i64 stride_b, Cplx<R> beta, Cplx<R>* c, int ldc,
                i64 stride_c, int batch) {
+  // several GPUs on the same wavefunctions (Device::set_row_split):
+  //  - Gram products A^H B ('C', 'N', k == npw_pad): this rank's plane-wave rows, summed over the group;
+  //  - rotations A op(B) ('N', m == npw_pad): this rank's output columns [j0, j1) computed in place
+  //    (contiguous in column-major layout, zero extra scratch or unpack) and allgathered.
+  // Small products stay whole, where the collective would cost more than it saves (rotations also require
+  // k >= 256 by default because the allgather scales with m * n while compute scales with m * n * k).
+  if (Comm* rs = dev.row_split(); rs && m > 0 && n > 0 && k > 0 && batch > 0 &&
+                                  static_cast<double>(m) * n * k * batch >= dev.row_split_min()) {
+    const int g = rs->size(), r = rs->rank();
+    if (op_a == 'C' && op_b == 'N' && k == dev.row_split_rows()) {
+      ScopedTimer timer(dev, "wave_gemm: split gram");
+      const int k0 = static_cast<int>(static_cast<long long>(k) * r / g);
+      const int k1 = static_cast<int>(static_cast<long long>(k) * (r + 1) / g);
+      const i64 st = static_cast<i64>(m) * n;
+      ArenaScope scope(dev.arena());
+      Cplx<R>* t = dev.arena().alloc<Cplx<R>>(static_cast<i64>(batch) * st);
+      const bool was = dev.pause_row_split(true);
+      try {
+        wave_gemm(dev, real, op_a, op_b, m, n, k1 - k0, alpha, a + k0, lda, stride_a, b + k0, ldb, stride_b,
+                  Cplx<R>{R(0), R(0)}, t, m, st, batch);
+      } catch (...) {
+        dev.pause_row_split(was);
+        throw;
+      }
+      dev.pause_row_split(was);
+      rs->allreduce_device(reinterpret_cast<R*>(t), 2 * static_cast<i64>(batch) * st);
+      const bool keep = beta.re != 0 || beta.im != 0;
+      parallel_for(dev, static_cast<i64>(batch) * st, [=] __device__(i64 i) {
+        const i64 bt = i / st, e = i % st;
+        Cplx<R>& out = c[bt * stride_c + (e / m) * ldc + e % m];
+        out = keep ? t[i] + beta * out : t[i];
+      });
+      return;
+    }
+    if (op_a == 'N' && m == dev.row_split_rows() && ldc == m && n >= g &&
+        k >= (dev.row_split_min() > 0.0 ? 256 : 0) && (batch == 1 || stride_c >= static_cast<i64>(n) * ldc)) {
+      ScopedTimer timer(dev, "wave_gemm: split rotate");
+      auto lo = [&](int q) { return static_cast<int>(static_cast<long long>(n) * q / g); };
+      const int j0 = lo(r), j1 = lo(r + 1);
+      const Cplx<R>* bs = op_b == 'N' ? b + static_cast<i64>(j0) * ldb : b + j0;
+      const bool was = dev.pause_row_split(true);
+      try {
+        wave_gemm(dev, real, op_a, op_b, m, j1 - j0, k, alpha, a, lda, stride_a, bs, ldb, stride_b, beta,
+                  c + static_cast<i64>(j0) * ldc, ldc, stride_c, batch);
+      } catch (...) {
+        dev.pause_row_split(was);
+        throw;
+      }
+      dev.pause_row_split(was);
+      std::vector<Comm::Segment> seg;
+      seg.reserve(static_cast<std::size_t>(batch) * g);
+      for (int bt = 0; bt < batch; ++bt)
+        for (int q = 0; q < g; ++q) {
+          const int q0 = lo(q), qn = lo(q + 1) - q0;
+          seg.push_back({static_cast<std::size_t>(bt * stride_c + static_cast<i64>(q0) * ldc) * sizeof(Cplx<R>),
+                         static_cast<std::size_t>(qn) * ldc * sizeof(Cplx<R>), q});
+        }
+      rs->allgather_device(c, seg);
+      return;
+    }
+  }
   if (!real) {
     gemm_batched(dev, op_a, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, batch);
     return;
