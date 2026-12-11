@@ -559,25 +559,25 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
   gemm(dev_, 'N', 'N', nau, 1, nau, 1.0, w_, nau, cw, nau, 0.0, cfit, nau);
   double* bcp = ar.alloc<double>(sbc * nau);  // [m][o][P]
   {
+    // per block of R: bcb = (B_R Co)[m, r, o], bwb[m + o ns + r ns nocc] its permutation, BC' += bwb W[R, :]
     ArenaScope s2(ar);
-    const i64 blk = static_cast<i64>(ns) * nau;
-    double* bc = ar.alloc<double>(blk * nocc);   // (B_R Co)[m, R, o]
-    double* bw = ar.alloc<double>(blk * nocc);   // sum_R W_PR (B_R Co)[m, P, o]
     double* u = ar.alloc<double>(static_cast<i64>(ns) * pblk_ * ns);
+    double* bcb = ar.alloc<double>(sbc * pblk_);
+    double* bwb = ar.alloc<double>(sbc * pblk_);
     for (int p0 = 0; p0 < nau; p0 += pblk_) {
       const int pb = std::min(pblk_, nau - p0), rows = ns * pb;
       unpack(p0, pb, u);
-      gemm(dev_, 'N', 'N', rows, nocc, ns, 1.0, u, rows, co, ns, 0.0, bc + static_cast<i64>(p0) * ns,
-           static_cast<int>(blk));
+      gemm(dev_, 'N', 'N', rows, nocc, ns, 1.0, u, rows, co, ns, 0.0, bcb, rows);
+      const double* bcc = bcb;
+      double* bw = bwb;
+      const i64 rws = rows;
+      parallel_for(dev_, sbc * pb, [=] __device__(i64 i) {
+        const i64 m = i % ns, o = (i / ns) % nocc, r = i / sbc;
+        bw[i] = bcc[m + r * ns + o * rws];
+      });
+      gemm(dev_, 'N', 'N', static_cast<int>(sbc), nau, pb, 1.0, bwb, static_cast<int>(sbc), w_ + p0, nau,
+           p0 == 0 ? 0.0 : 1.0, bcp, static_cast<int>(sbc));
     }
-    // bw[m + o ns + R ns nocc] = bc[m + R ns + o blk]; then BC' = bw W (one product, rows (m, o))
-    const double* bcc = bc;
-    parallel_for(dev_, blk * nocc, [=] __device__(i64 i) {
-      const i64 m = i % ns, o = (i / ns) % nocc, R = i / (static_cast<i64>(ns) * nocc);
-      bw[i] = bcc[m + R * ns + o * blk];
-    });
-    gemm(dev_, 'N', 'N', static_cast<int>(sbc), nau, nau, 1.0, bw, static_cast<int>(sbc), w_, nau, 0.0, bcp,
-         static_cast<int>(sbc));
   }
   pt.mark("bcp");
   double* rn = ar.alloc<double>(3LL * ns);

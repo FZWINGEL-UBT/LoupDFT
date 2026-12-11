@@ -50,10 +50,11 @@ class DensityFit:
         c2s = np.ascontiguousarray(mol.cart2sph_coeff())
         a2s = np.ascontiguousarray(auxmol.cart2sph_coeff())
         self.nao, self.naux = c2s.shape[1], a2s.shape[1]
-        # packed B, one unpacked block (<= 1 GiB), B Y caches and K / GIAO work (~ 4 nao naux nocc)
+        # packed B, one unpacked block (<= 1 GiB) and two GIAO blocks like it, the B Y caches (1.5 nao naux nocc)
+        # and the GIAO BC' (1 nao naux nocc)
         npair, nocc = self.nao * (self.nao + 1) // 2, max(1, mol.nelectron // 2)
         b_bytes = 8.0 * self.naux * npair
-        work = (min(2.0 ** 30, 8.0 * self.naux * self.nao ** 2) + 4 * 8.0 * self.nao * self.naux * nocc
+        work = (3 * min(2.0 ** 30, 8.0 * self.naux * self.nao ** 2) + 2.5 * 8.0 * self.nao * self.naux * nocc
                 + 8.0 * self.naux ** 2 * 3 + 5e8)
         # B in pinned host memory when it does not fit on the GPU next to the work arrays (LOUPDFT_GTO_HOST_B:
         # 1 always, 0 never, default automatic)
