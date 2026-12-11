@@ -43,7 +43,7 @@ class NativeRKS:
         # after the single phase: K = K(C_r) (double, once) + single-precision K of the change (see _k_of)
         self._kref = None
         self._kref_pending = False
-        self._vref = None  # likewise V_xc: the reference potential on the grid, its V in double precision
+        self._vref = None  # likewise V_xc: (V_ref, X_ref); the grid keeps the reference potential and density
         self._vref_pending = False
         self.converged = False
         self.timings = {}
@@ -106,15 +106,22 @@ class NativeRKS:
             e -= 0.25 * self.hyb * np.einsum("ij,ji->", dm, k)
         if self.kind is not None:
             mode = 1 if self._vref_pending else (2 if self._vref is not None else 0)
+            factors = co
+            if mode == 2 and co.shape == self._vref[1].shape:
+                # the density too from the reference's: x = co U - X_r, y = co U + X_r (U as in _k_of)
+                cr = self._vref[1]
+                w, _, vt = np.linalg.svd(co.T @ self.s @ cr)
+                ca = co @ (w @ vt)
+                mode, factors = 3, (ca - cr, ca + cr)
             self.fit.set_xc_mode(mode)
             try:
-                exc, nel, vxc = self.fit.vxc(None, self.kind, self.x_scale, self.c_scale, factors=co)
+                exc, nel, vxc = self.fit.vxc(None, self.kind, self.x_scale, self.c_scale, factors=factors)
             finally:
                 self.fit.set_xc_mode(0)
             if mode == 1:
-                self._vref, self._vref_pending = vxc, False
-            elif mode == 2:
-                vxc = self._vref + vxc
+                self._vref, self._vref_pending = (vxc, co.copy()), False
+            elif mode >= 2:
+                vxc = self._vref[0] + vxc
             veff += vxc
             e += exc
             self.nelec_grid = nel

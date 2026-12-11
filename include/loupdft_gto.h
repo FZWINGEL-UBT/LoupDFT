@@ -29,8 +29,10 @@ int ldft_gto_exchange(ldft_gto* g, const double* x, const double* y, int ncol, d
 /* ldft_gto_exchange and ldft_gto_vxc's V product in single precision (on != 0; about 1e-7 relative) or double
  * (0, the default). */
 int ldft_gto_set_exchange_single(ldft_gto* g, int on);
-/* ldft_gto_vxc: 0 plain; 1 also store the grid potential as the reference; 2 V of (potential - reference) only
- * (its product in FP32; E_xc and N of the full density). The reference belongs to the current grid. */
+/* ldft_gto_vxc: 0 plain; 1 also store the grid potential and density as the reference; 2 V of (potential -
+ * reference) only (its product in FP32; E_xc and N of the full density); 3 as 2 with x = X - X_r, y = X + X_r
+ * (X aligned to the reference's X_r): rho = rho_ref + FP32 sum (Phi x)(Phi y). The reference belongs to the
+ * current grid. ldft_gto_set_exchange_single also takes vxc's density product to FP32. */
 int ldft_gto_set_xc_mode(ldft_gto* g, int mode);
 /* Tests: C = op(A) op(B) + 0.5 C (host, column-major; ta, tb: transpose) by DGEMM (mode 0) or the INT8 Ozaki
  * scheme with `slices` slices (mode 1), or gemm_f64 (mode 2: the scheme where enabled, long contractions in chunks). */

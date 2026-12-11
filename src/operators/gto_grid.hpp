@@ -44,8 +44,10 @@ class GtoGrid {
   std::pair<double, double> vxc(const GtoXc& xc, const double* x, const double* y, int ncol, double* v);
   // vxc's V product Phi^T W in FP32 (about 1e-7 relative; early SCF cycles)
   void set_single(bool on) { single_ = on; }
-  // 0: plain; 1: also store each point's potential (the reference); 2: V of (potential - reference) only, its
-  // product in FP32 (E_xc and N stay those of the full density)
+  // 0: plain; 1: also store each point's potential and density (the reference); 2: V of (potential - reference)
+  // only, its product in FP32 (E_xc and N stay those of the full density); 3: as 2, but x = X - X_r and
+  // y = X + X_r (X_r the reference's factor, X aligned to it): rho = rho_ref + sum (Phi x)(Phi y), that product
+  // in FP32 (errors ~1e-7 of the change). set_single also takes the density product to FP32.
   void set_mode(int m) { mode_ = m; }
   // v: device 3 x nao x nao (antisymmetric), overwritten.
   void vxc_giao(const GtoXc& xc, const double* x, const double* y, int ncol, double* v);
@@ -57,8 +59,10 @@ class GtoGrid {
   void scatter_add(int c, const double* sub, double* acc);
   // rho, grad rho, the potential factors pv and ew, nw of chunk c (Phi in phi; xs: nact x ncol scratch,
   // px / py: 4 n x ncol)
+  // f32: the products Phi x, Phi y in FP32; base: 4 n (rho, grad rho) added to the bilinear sum; rg: 4 n out
   void density(int c, const GtoXc& xc, const double* phi, const double* x, const double* y, int ncol, double* xs,
-               double* px, double* py, double* pv, double* ew, double* nw, PhaseTimer* pt = nullptr);
+               double* px, double* py, double* pv, double* ew, double* nw, PhaseTimer* pt = nullptr,
+               bool f32 = false, const double* base = nullptr, double* rg = nullptr);
 
  private:
   Device& dev_;
@@ -66,6 +70,7 @@ class GtoGrid {
   bool cartesian_ = false, single_ = false;
   int mode_ = 0;
   double* pv_ref_ = nullptr;  // 4 npoints, chunk-major (4 n per chunk at 4 p0)
+  double* rg_ref_ = nullptr;  // the reference rho, grad rho: likewise
   bool ref_set_ = false;
   Shell* shells_ = nullptr;
   int* sph_ = nullptr;  // each shell's first spherical function

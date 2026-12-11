@@ -106,10 +106,14 @@ __device__ inline void xc_eval(GtoXc xc, double rho, double sigma, double& e, do
 // rho = sum_k PX0 PY0, d_a rho = sum_k (PXa PY0 + PX0 PYa), and the weighted potential factors
 // v[0] = w vrho, v[1 + a] = w 2 vsigma d_a rho (zero for LDA); ew = w e, nw = w rho.
 void density_and_potential(Device& dev, const GtoXc& xc, int n, int ncol, const double* px, const double* py,
-                           const double* pts, double* v, double* ew, double* nw) {
+                           const double* pts, double* v, double* ew, double* nw, const double* base, double* rg) {
   const i64 ld = 4LL * n;
   parallel_for(dev, n, [=] __device__(i64 g) {
     double r = 0.0, gr[3] = {0.0, 0.0, 0.0};
+    if (base) {
+      r = base[g];
+      for (int a = 0; a < 3; ++a) gr[a] = base[(a + 1) * static_cast<i64>(n) + g];
+    }
     for (int k = 0; k < ncol; ++k) {
       const double* xk = px + k * ld;
       const double* yk = py + k * ld;
@@ -118,6 +122,10 @@ void density_and_potential(Device& dev, const GtoXc& xc, int n, int ncol, const 
       gr[0] += xk[n + g] * y0 + x0 * yk[n + g];
       gr[1] += xk[2 * n + g] * y0 + x0 * yk[2 * n + g];
       gr[2] += xk[3 * n + g] * y0 + x0 * yk[3 * n + g];
+    }
+    if (rg) {
+      rg[g] = r;
+      for (int a = 0; a < 3; ++a) rg[(a + 1) * static_cast<i64>(n) + g] = gr[a];
     }
     const double sigma = gr[0] * gr[0] + gr[1] * gr[1] + gr[2] * gr[2];
     double e, vr, vs;
@@ -223,7 +231,8 @@ GtoGrid::GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vecto
   for (int i = 0; i < npoints_; ++i)
     for (int c = 0; c < 4; ++c) sorted[4LL * i + c] = points[4LL * idx[i] + c];
   points_ = send(sorted);
-  pv_ref_ = ar.alloc<double>(4LL * std::max(npoints_, 1));  // incremental XC (mode 2)
+  pv_ref_ = ar.alloc<double>(4LL * std::max(npoints_, 1));  // incremental XC (modes 2, 3)
+  rg_ref_ = ar.alloc<double>(4LL * std::max(npoints_, 1));
 
   std::vector<double> ext(nshell_);
   for (int s = 0; s < nshell_; ++s) ext[s] = shell_extent(shells[s], exps, coefs);
@@ -343,18 +352,41 @@ void GtoGrid::gather_rows(int c, const double* x, int ncol, double* xsub) {
 }
 
 void GtoGrid::density(int c, const GtoXc& xc, const double* phi, const double* x, const double* y, int ncol,
-                      double* xs, double* px, double* py, double* pv, double* ew, double* nw, PhaseTimer* pt) {
+                      double* xs, double* px, double* py, double* pv, double* ew, double* nw, PhaseTimer* pt, bool f32,
+                      const double* base, double* rg) {
   const int n = chunks_[c].n, na = chunks_[c].na;
   const int ld = 4 * n;
-  gather_rows(c, x, ncol, xs);
-  if (pt) pt->mark("dens_gather");
-  skinny_gemm(dev_, ld, na, ncol, phi, ld, xs, na, px, ld);
-  if (y != x) {
-    gather_rows(c, y, ncol, xs);
-    skinny_gemm(dev_, ld, na, ncol, phi, ld, xs, na, py, ld);
+  if (!f32) {
+    gather_rows(c, x, ncol, xs);
+    if (pt) pt->mark("dens_gather");
+    skinny_gemm(dev_, ld, na, ncol, phi, ld, xs, na, px, ld);
+    if (y != x) {
+      gather_rows(c, y, ncol, xs);
+      skinny_gemm(dev_, ld, na, ncol, phi, ld, xs, na, py, ld);
+    }
+  } else {
+    auto& ar = dev_.arena();
+    ArenaScope sc(ar);
+    const i64 nph = static_cast<i64>(ld) * na, npx = static_cast<i64>(ld) * ncol, nxs = static_cast<i64>(na) * ncol;
+    float* phf = ar.alloc<float>(nph);
+    float* xsf = ar.alloc<float>(nxs);
+    float* pf = ar.alloc<float>(npx);
+    {
+      const double* ph = phi;
+      parallel_for(dev_, nph, [=] __device__(i64 i) { phf[i] = static_cast<float>(ph[i]); });
+    }
+    for (int side = 0; side < (y != x ? 2 : 1); ++side) {
+      gather_rows(c, side ? y : x, ncol, xs);
+      const double* xd = xs;
+      parallel_for(dev_, nxs, [=] __device__(i64 i) { xsf[i] = static_cast<float>(xd[i]); });
+      gemm_batched(dev_, 'N', 'N', ld, ncol, na, 1.0f, phf, ld, 0, xsf, na, 0, 0.0f, pf, ld, 0, 1);
+      double* out = side ? py : px;
+      const float* pp = pf;
+      parallel_for(dev_, npx, [=] __device__(i64 i) { out[i] = static_cast<double>(pp[i]); });
+    }
   }
   if (pt) pt->mark("dens_gemm");
-  density_and_potential(dev_, xc, n, ncol, px, y != x ? py : px, points_ + 4LL * chunks_[c].p0, pv, ew, nw);
+  density_and_potential(dev_, xc, n, ncol, px, y != x ? py : px, points_ + 4LL * chunks_[c].p0, pv, ew, nw, base, rg);
   if (pt) pt->mark("dens_xc");
 }
 
@@ -384,9 +416,9 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
   double* nw = ar.alloc<double>(nb);
   double* acc = ar.alloc_zero<double>(static_cast<i64>(nao) * nao);
   const int mode = mode_;
-  LDFT_REQUIRE(mode != 2 || ref_set_, "gto: incremental XC without a reference");
+  LDFT_REQUIRE(mode < 2 || ref_set_, "gto: incremental XC without a reference");
   if (mode == 1) ref_set_ = true;
-  const bool single = single_ || mode == 2;
+  const bool single = single_ || mode >= 2;
   float* phif = single ? ar.alloc<float>(static_cast<i64>(nb) * nm) : nullptr;
   float* wf = single ? ar.alloc<float>(static_cast<i64>(nb) * nm) : nullptr;
   float* subf = single ? ar.alloc<float>(static_cast<i64>(nm) * nm) : nullptr;
@@ -398,11 +430,13 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
     pt.mark("other");
     eval_ao(c, phi);
     pt.mark("eval_ao");
-    density(c, xc, phi, xf, yf, ncol, xs, px, py, pv, ew, nw, &pt);
+    const i64 r0 = 4LL * chunks_[c].p0;
+    density(c, xc, phi, xf, yf, ncol, xs, px, py, pv, ew, nw, &pt, single_ || mode == 3,
+            mode == 3 ? rg_ref_ + r0 : nullptr, mode == 1 ? rg_ref_ + r0 : nullptr);
     pt.mark("density");
     if (mode == 1) {
       dev_.copy(pv_ref_ + 4LL * chunks_[c].p0, pv, 4LL * n * sizeof(double));
-    } else if (mode == 2) {
+    } else if (mode >= 2) {
       double* pp = pv;
       const double* rr = pv_ref_ + 4LL * chunks_[c].p0;
       parallel_for(dev_, 4LL * n, [=] __device__(i64 i) { pp[i] -= rr[i]; });
