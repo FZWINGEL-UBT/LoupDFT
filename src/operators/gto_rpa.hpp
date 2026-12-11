@@ -27,6 +27,14 @@ struct RpaResult {
   double t_xring = 0.0;    // Wall time (s) for AC-SOSEX / AXK exchange-ring contraction
 };
 
+// Optional explicit node partition. The first device owns the fit and the only AO transform.
+struct RpaDistribution {
+  int size;
+  const int* gpus;
+  int* layout;       // [size,4]: actual device, first node, node count, bytes per B element
+  double* compute;   // seconds per rank in the node loop
+};
+
 // Evaluates E_c^{RI-dRPA} = (1 / (2 pi)) sum_m w_m [ ln det(I + Pi(i omega_m)) - Tr Pi(i omega_m) ]
 // on the GPU using df's packed three-centre tensor B (standard 1/r, long-range erf(omega r)/r, or erfc).
 //
@@ -35,8 +43,8 @@ struct RpaResult {
 //   1 = dRPA + AC-SOSEX
 //   2 = dRPA + AXK
 //   3 = frequency-domain opposite-spin RI-MP2: -(1/(8 pi)) sum_m w_m ||Pi(iw_m)||_F^2
-//   4 = Laplace-transform opposite-spin RI-MP2 (and exact finite-interval [0, 2*kappa] Lee-Head-Gordon
-//       kappa-OS-MP2 with signed weights): -sum_m w_m ||X(tau_m)||_F^2, X_PQ(tau) = sum_{ia} B_{P,ia} e^{-2 tau d_ia} B_{Q,ia}
+//   4 = Laplace-transform opposite-spin RI-MP2 (and finite-interval [0, 2*kappa] Lee-Head-Gordon
+//       kappa-OS-MP2 with signed weights): -sum_m w_m ||X(tau_m)||_F^2, X_PQ(tau) = sum_{ia} B_{P,ia} e^{-tau d_ia} B_{Q,ia}
 //       (Lee & Head-Gordon, JCTC 14, 5203 (2018); Jung et al., JCP 121, 9793 (2004)).
 //   5 = TenXC.screened closed-shell LR dRPA with the original (unscaled) OS energy
 //   6 = TenXC.screened closed-shell pure erfc OS correction (signed, already weighted)
@@ -44,5 +52,5 @@ struct RpaResult {
 //       (e.g. 5 slices = 35-bit ~3e-11 accuracy at 2.4x fewer INT8 GEMMs).
 RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
                   const double* eps_v, const double* omegas, const double* weights, int nomega,
-                  double spin_factor = 2.0, int xring_mode = 0, int ozaki_slices = 0);
+                  double spin_factor = 2.0, int xring_mode = 0, int ozaki_slices = 0, const RpaDistribution* dist = nullptr);
 }  // namespace ldft::gto

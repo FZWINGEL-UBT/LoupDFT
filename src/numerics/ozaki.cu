@@ -109,14 +109,7 @@ bool ozaki_enabled(const Device& dev) {
 #else
   const int force = env_int("LOUPDFT_OZAKI", -1);
   if (force >= 0) return force > 0;
-  static int ratio = -1;  // one device kind per process in practice
-  if (ratio < 0) {
-    int id = 0;
-    LDFT_CUDA(cudaGetDevice(&id));
-    LDFT_CUDA(cudaDeviceGetAttribute(&ratio, cudaDevAttrSingleToDoublePrecisionPerfRatio, id));
-  }
-  (void)dev;
-  return ratio >= 16;
+  return dev.fp64_ratio() >= 16;
 #endif
 }
 

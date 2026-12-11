@@ -4,8 +4,14 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <exception>
+#include <limits>
+#include <memory>
+#include <type_traits>
+#include <vector>
 
 #include "core/arena.hpp"
+#include "core/comm.hpp"
 #include "core/error.hpp"
 #include "core/gpu_api.hpp"
 #include "core/parallel_for.cuh"
@@ -38,9 +44,7 @@ void scale_bia(Device& dev, const double* bia, const double* eo, const double* e
   });
 }
 
-// Scale columns of B_{P,ia} by exp(-tau * d_ia) for Laplace OS-MP2 / finite-interval kappa-OS-MP2:
-// X_PQ(tau) = (W W^T)_PQ = sum_{ia} B_{P,ia} exp(-2 * tau * d_ia) B_{Q,ia}.
-// Note: passing half-Laplace nodes u/2 gives exp(-u * (d_ia + d_jb)) in Tr[X^2]!
+// Each column gets exp(-tau*d_ia/2); X = W W^T contains exp(-tau*d_ia).
 void scale_bia_laplace(Device& dev, const double* bia, const double* eo, const double* ev, int naux, int nocc,
                        int nvirt, double tau, double* wout) {
   const i64 nov = static_cast<i64>(nocc) * nvirt;
@@ -181,11 +185,138 @@ double contract_xring_pair(Device& dev, const double* aij, const double* wij, co
   return s[0];
 }
 
+struct Response {
+  int naux, nocc, nvirt, nodes, mode, slices;
+  double spin, response;
+  const double *omega, *weight;
+
+  // The same trace/logdet and OS normalization for every precision, partition and occupied chunk size.
+  void accumulate(Device& dev, double* pi, int m, RpaResult& res) const {
+    const double start = now_sec();
+    if (mode == 3 || mode == 4) {
+      const double scale = mode == 4 ? weight[m] : weight[m] / (4.0 * kTwoPi);
+      res.ec_drpa -= scale * frob_norm2(dev, pi, naux);
+    } else {
+      if (spin >= 1.5) res.ec_os_mp2 -= (weight[m] / (4.0 * kTwoPi)) * frob_norm2(dev, pi, naux);
+      const double trace = trace_and_add_identity(dev, pi, naux);
+      const int info = dense_solver::potrf_real(dev, pi, naux);
+      LDFT_REQUIRE(info == 0, "gto_rpa: Cholesky failed on I + Pi (info " << info << "); retry in FP64");
+      res.ec_drpa += (weight[m] / kTwoPi) * (logdet_from_cholesky(dev, pi, naux) - trace);
+    }
+    dev.sync();
+    res.t_chol += now_sec() - start;
+  }
+
+  template <class T>
+  void integrate(Device& dev, const T* bia, const double* eo, const double* ev, int first, int end,
+                 RpaResult& res) const {
+    constexpr bool single = std::is_same_v<T, float>;
+    const int nov = nocc * nvirt;
+    const i64 nn = static_cast<i64>(naux) * naux;
+    T* w = dev.arena().alloc<T>(static_cast<i64>(naux) * nov);
+    T* product = dev.arena().alloc<T>(nn);
+    double* pi;
+    if constexpr (single) pi = dev.arena().alloc<double>(nn);
+    else pi = product;
+    for (int m = first; m < end; ++m) {
+      const double ts = now_sec();
+      if constexpr (single) {
+        if (mode == 4) scale_bia_laplace_f32(dev, bia, eo, ev, naux, nocc, nvirt, omega[m], w);
+        else scale_bia_f32(dev, bia, eo, ev, naux, nocc, nvirt, omega[m], response, w);
+      } else {
+        if (mode == 4) scale_bia_laplace(dev, bia, eo, ev, naux, nocc, nvirt, omega[m], w);
+        else scale_bia(dev, bia, eo, ev, naux, nocc, nvirt, omega[m], response, w);
+      }
+      dev.sync();
+      res.t_scale += now_sec() - ts;
+      const double tg = now_sec();
+      if constexpr (single) {
+        gemm_batched(dev, 'N', 'T', naux, naux, nov, 1.0f, w, naux, 0, w, naux, 0, 0.0f, product, naux, 0, 1);
+        promote_f32_to_f64(dev, product, pi, nn);
+      } else {
+        rpa_gemm(dev, 'N', 'T', naux, naux, nov, 1.0, w, naux, w, naux, 0.0, pi, naux, slices);
+      }
+      dev.sync();
+      res.t_gemm += now_sec() - tg;
+      accumulate(dev, pi, m, res);
+    }
+  }
+
+  template <class T>
+  void run(Device& root, const T* bia, const double* eo, const double* ev, const double* eps_o,
+           const double* eps_v, const RpaDistribution* dist, std::size_t workspace, RpaResult& res) const {
+    if (!dist) return integrate(root, bia, eo, ev, 0, nodes, res);
+    const int size = dist->size;
+    const auto compute = [&](int r, Device& dev, const T* b, const double* o, const double* v, RpaResult& result) {
+      const int first = static_cast<i64>(nodes) * r / size;
+      const int end = static_cast<i64>(nodes) * (r + 1) / size;
+      const double t = now_sec();
+      integrate(dev, b, o, v, first, end, result);
+      LDFT_REQUIRE(std::isfinite(result.ec_drpa) && std::isfinite(result.ec_os_mp2),
+                   "nonfinite response energy on rank " << r);
+      dist->compute[r] = now_sec() - t;
+      int* row = dist->layout + 4 * r;
+      row[0] = dev.id();
+      row[1] = first;
+      row[2] = end - first;
+      row[3] = sizeof(T);
+    };
+    if (size == 1) return compute(0, root, bia, eo, ev, res);
+
+    // Independent node sums: no vendor collectives or worker-to-worker waits. The root
+    // transform has synchronized; its immutable data remain live until all workers return.
+    const std::vector<int> ids(dist->gpus, dist->gpus + size);
+    RankThreads team(ids, std::vector<Comm*>(size));
+    const i64 nb = static_cast<i64>(naux) * nocc * nvirt;
+    const std::size_t worker_bytes = workspace + sizeof(double) * (static_cast<i64>(nocc) + nvirt);
+    const auto bytes = [&](int gpu) { return worker_bytes - (gpu == root.id() ? sizeof(T) * nb : 0); };
+    // Check once per card before any worker reserves memory; duplicate ordinals share its free budget.
+    team.run([&](int r) {
+      if (!r || std::find(ids.begin() + 1, ids.begin() + r, ids[r]) != ids.begin() + r) return;
+      std::size_t free, total;
+      LDFT_CUDA(gpuMemGetInfo(&free, &total));
+      const std::size_t reserve = std::max<std::size_t>(1ULL << 30, total / 10);
+      const auto copies = std::count(ids.begin() + 1, ids.end(), ids[r]);
+      LDFT_REQUIRE(free > reserve && (free - reserve) / copies >= bytes(ids[r]),
+                   "insufficient memory for in-core response workers on GPU " << ids[r]);
+    });
+    std::vector<RpaResult> partial(size);
+    team.run([&](int r) {
+      if (!r) return compute(0, root, bia, eo, ev, res);
+      // A failing rank destroys its device on its own thread, draining any peer DMA and
+      // shared-tensor reads before the caller can release the root arena. Pool only success.
+      std::unique_ptr<Device> worker(Device::acquire(bytes(ids[r])));
+      const T* b = bia;
+      const double *o = eo, *v = ev;
+      if (worker->id() != root.id()) {
+        auto& arena = worker->arena();
+        auto* copy = arena.alloc<T>(nb);
+        auto* occ = arena.alloc<double>(nocc);
+        auto* virt = arena.alloc<double>(nvirt);
+        worker->upload(occ, eps_o, sizeof(double) * nocc);
+        worker->upload(virt, eps_v, sizeof(double) * nvirt);
+        // Runtime peer copies may be driver-staged where direct P2P is unavailable.
+        LDFT_CUDA(gpuMemcpyPeerAsync(copy, worker->id(), bia, root.id(), sizeof(T) * nb, worker->stream()));
+        worker->sync();
+        b = copy;
+        o = occ;
+        v = virt;
+      }
+      compute(r, *worker, b, o, v, partial[r]);
+      Device::release(worker.release());
+    });
+    for (int r = 1; r < size; ++r) {
+      res.ec_drpa += partial[r].ec_drpa;
+      res.ec_os_mp2 += partial[r].ec_os_mp2;
+    }
+  }
+};
+
 }  // namespace
 
 RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
                   const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
-                  int xring_mode, int ozaki_slices) {
+                  int xring_mode, int ozaki_slices, const RpaDistribution* dist) {
   RpaResult res;
   const bool screened_lr = xring_mode == 5, screened_sr = xring_mode == 6;
   if (screened_lr || screened_sr) {
@@ -205,17 +336,43 @@ RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv,
     }
     return res;
   };
+  if (dist) {
+    LDFT_REQUIRE(dist->size > 0 && dist->size <= nomega && dist->size <= 1024 && dist->gpus && dist->layout &&
+                     dist->compute, "response_gpus requires at least one node per rank and valid layout buffers");
+    LDFT_REQUIRE(nocc > 0 && nvirt > 0 && (xring_mode == 0 || ((xring_mode == 3 || xring_mode == 4) &&
+                     spin_factor >= 1.5)), "response_gpus requires active orbitals and non-ring response modes");
+    LDFT_REQUIRE(ozaki_slices == -1 || ozaki_slices == 0 || (ozaki_slices >= 2 && ozaki_slices <= 9),
+                 "invalid response precision");
+  }
   if (nocc <= 0 || nvirt <= 0 || nomega <= 0) return res;
   // Opposite-spin MP2 (xring_mode == 3 or 4) vanishes identically for single-spin / 1-electron systems.
   if ((xring_mode == 3 || xring_mode == 4) && spin_factor < 1.5) return res;
   Device& dev = const_cast<GtoDf&>(df).device();
   auto& ar = dev.arena();
   ArenaScope sc(ar);
+  // All readers are joined inside Response::run. On failure also drain the root stream
+  // before the scope rewinds its arena (including failed uploads or a failed transform).
+  struct DrainOnError {
+    Device& root;
+    ~DrainOnError() {
+      if (std::uncaught_exceptions()) (void)gpuStreamSynchronize(root.stream());
+    }
+  } drain{dev};
 
   const int nao = df.nao();
   const int naux = df.naux();
   const i64 nov = static_cast<i64>(nocc) * nvirt;
   const i64 nnaux = static_cast<i64>(naux) * naux;
+  constexpr i64 max_elements = std::numeric_limits<std::size_t>::max() / 64;
+  LDFT_REQUIRE(naux > 0 && nov <= std::numeric_limits<int>::max() && nov * naux <= max_elements &&
+                   nnaux <= max_elements && static_cast<i64>(nao) * std::max(nocc, nvirt) <= max_elements,
+               "RPA matrix dimensions out of range");
+  if (dist) {
+    LDFT_REQUIRE(dist->gpus[0] == dev.id(), "response_gpus root must own the density fit");
+    LDFT_REQUIRE(dist->size == 1 || (dev.gemm_emulation_mode() == 0 && ozaki_slices <= 0),
+                 "distributed response does not support LOUPDFT_GTO_GEMM_EMU or custom Ozaki slices");
+  }
+  const Response calc{naux, nocc, nvirt, nomega, xring_mode, ozaki_slices, spin_factor, response, omegas, weights};
 
   double* d_co = ar.alloc<double>(static_cast<i64>(nao) * nocc);
   double* d_cv = ar.alloc<double>(static_cast<i64>(nao) * nvirt);
@@ -244,118 +401,31 @@ RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv,
       df.mo_ov_tensor_f32(d_co, nocc, d_cv, nvirt, d_bia_f);
       dev.sync();
       res.t_bia = now_sec() - t0;
-      float* d_w_f = ar.alloc<float>(static_cast<i64>(naux) * nov);
-      float* d_pi_f = ar.alloc<float>(nnaux);
-      double* d_pi = ar.alloc<double>(nnaux);
-
-      for (int m = 0; m < nomega; ++m) {
-        double ts = now_sec();
-        if (xring_mode == 4)
-          scale_bia_laplace_f32(dev, d_bia_f, d_eo, d_ev, naux, nocc, nvirt, omegas[m], d_w_f);
-        else
-          scale_bia_f32(dev, d_bia_f, d_eo, d_ev, naux, nocc, nvirt, omegas[m], response, d_w_f);
-        dev.sync();
-        res.t_scale += now_sec() - ts;
-
-        double tg = now_sec();
-        gemm_batched(dev, 'N', 'T', naux, naux, static_cast<int>(nov), 1.0f, d_w_f, naux, 0, d_w_f, naux, 0, 0.0f,
-                     d_pi_f, naux, 0, 1);
-        promote_f32_to_f64(dev, d_pi_f, d_pi, nnaux);
-        dev.sync();
-        res.t_gemm += now_sec() - tg;
-
-        double tc = now_sec();
-        if (xring_mode == 3) {
-          const double f2 = frob_norm2(dev, d_pi, naux);
-          dev.sync();
-          res.t_chol += now_sec() - tc;
-          res.ec_drpa -= (weights[m] / (4.0 * kTwoPi)) * f2;
-        } else if (xring_mode == 4) {
-          const double f2 = frob_norm2(dev, d_pi, naux);
-          dev.sync();
-          res.t_chol += now_sec() - tc;
-          res.ec_drpa -= weights[m] * f2;
-        } else {
-          if (spin_factor >= 1.5) {
-            const double f2 = frob_norm2(dev, d_pi, naux);
-            res.ec_os_mp2 -= (weights[m] / (4.0 * kTwoPi)) * f2;
-          }
-          const double tr_pi = trace_and_add_identity(dev, d_pi, naux);
-          const int info = dense_solver::potrf_real(dev, d_pi, naux);
-          LDFT_REQUIRE(info == 0, "gto_rpa: FP32 response not positive definite after identity shift; retry in FP64");
-          const double logdet = logdet_from_cholesky(dev, d_pi, naux);
-          dev.sync();
-          res.t_chol += now_sec() - tc;
-          res.ec_drpa += (weights[m] / kTwoPi) * (logdet - tr_pi);
-        }
-      }
+      calc.run(dev, d_bia_f, d_eo, d_ev, eps_o, eps_v, dist, need_f32, res);
       return finish();
     }
+    LDFT_REQUIRE(!dist, "insufficient root arena for in-core FP32 response");
   }
 
   const std::size_t need_full =
       static_cast<std::size_t>(2LL * naux * nov + (need_xring ? 3LL : 1LL) * nnaux) * sizeof(double) +
       (256ULL << 20);  // headroom for Ozaki / cuSOLVER scratch
+  LDFT_REQUIRE(!dist || need_full <= avail, "insufficient root arena for in-core FP64 response");
   if (need_xring || need_full <= avail) {
     // Fast path: build full B_{P,ia} once on GPU, reuse across all frequencies.
     double* d_bia = ar.alloc<double>(static_cast<i64>(naux) * nov);
-    double* d_w = ar.alloc<double>(static_cast<i64>(naux) * nov);
-    double* d_pi = ar.alloc<double>(nnaux);
-
     dev.sync();
     double t0 = now_sec();
     df.mo_ov_tensor(d_co, nocc, d_cv, nvirt, d_bia);
     dev.sync();
     res.t_bia = now_sec() - t0;
 
-    if (xring_mode == 0 || xring_mode == 3 || xring_mode == 4) {
-      // Pure Sylvester RI-dRPA via GPU Cholesky (mode 0, + free ec_os_mp2), freq OS-MP2 (mode 3),
-      // or Laplace / exact finite-interval kappa-OS-MP2 (mode 4).
-      for (int m = 0; m < nomega; ++m) {
-        double ts = now_sec();
-        if (xring_mode == 4)
-          scale_bia_laplace(dev, d_bia, d_eo, d_ev, naux, nocc, nvirt, omegas[m], d_w);
-        else
-          scale_bia(dev, d_bia, d_eo, d_ev, naux, nocc, nvirt, omegas[m], response, d_w);
-        dev.sync();
-        res.t_scale += now_sec() - ts;
-
-        double tg = now_sec();
-        rpa_gemm(dev, 'N', 'T', naux, naux, static_cast<int>(nov), 1.0, d_w, naux, d_w, naux, 0.0, d_pi, naux,
-                 ozaki_slices);
-        dev.sync();
-        res.t_gemm += now_sec() - tg;
-
-        double tc = now_sec();
-        if (xring_mode == 3) {
-          // Closed-shell opposite-spin MP2: -(1 / (8 pi)) int_0^inf dw Tr[Pi(iw)^2]
-          const double f2 = frob_norm2(dev, d_pi, naux);
-          dev.sync();
-          res.t_chol += now_sec() - tc;
-          res.ec_drpa -= (weights[m] / (4.0 * kTwoPi)) * f2;
-        } else if (xring_mode == 4) {
-          // Laplace / finite-interval kappa-OS-MP2: -sum_m w_m Tr[X(tau_m)^2]
-          const double f2 = frob_norm2(dev, d_pi, naux);
-          dev.sync();
-          res.t_chol += now_sec() - tc;
-          res.ec_drpa -= weights[m] * f2;
-        } else {
-          if (spin_factor >= 1.5) {
-            // Free opposite-spin MP2 energy on this kernel from the already-computed Pi(iw_m)!
-            const double f2 = frob_norm2(dev, d_pi, naux);
-            res.ec_os_mp2 -= (weights[m] / (4.0 * kTwoPi)) * f2;
-          }
-          const double tr_pi = trace_and_add_identity(dev, d_pi, naux);
-          const int info = dense_solver::potrf_real(dev, d_pi, naux);
-          LDFT_REQUIRE(info == 0, "gto_rpa: Cholesky failed on I + Pi (info " << info << ")");
-          const double logdet = logdet_from_cholesky(dev, d_pi, naux);
-          dev.sync();
-          res.t_chol += now_sec() - tc;
-          res.ec_drpa += (weights[m] / kTwoPi) * (logdet - tr_pi);
-        }
-      }
+    if (!need_xring) {
+      calc.run(dev, d_bia, d_eo, d_ev, eps_o, eps_v, dist, need_full, res);
     } else {
       // dRPA + AC-SOSEX (mode 1) or AXK (mode 2)
+      double* d_w = ar.alloc<double>(static_cast<i64>(naux) * nov);
+      double* d_pi = ar.alloc<double>(nnaux);
       double* d_q = ar.alloc<double>(naux);
       double* d_us = ar.alloc<double>(nnaux);
       double* d_mhalf = ar.alloc<double>(nnaux);
@@ -450,33 +520,8 @@ RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv,
         res.t_gemm += now_sec() - tg;
       }
     }
-    for (int k = 0; k < mc; ++k) {
-      double tc = now_sec();
-      double* pi_k = d_pi_batch + static_cast<i64>(k) * nnaux;
-      if (xring_mode == 3) {
-        const double f2 = frob_norm2(dev, pi_k, naux);
-        dev.sync();
-        res.t_chol += now_sec() - tc;
-        res.ec_drpa -= (weights[m0 + k] / (4.0 * kTwoPi)) * f2;
-      } else if (xring_mode == 4) {
-        const double f2 = frob_norm2(dev, pi_k, naux);
-        dev.sync();
-        res.t_chol += now_sec() - tc;
-        res.ec_drpa -= weights[m0 + k] * f2;
-      } else {
-        if (spin_factor >= 1.5) {
-          const double f2 = frob_norm2(dev, pi_k, naux);
-          res.ec_os_mp2 -= (weights[m0 + k] / (4.0 * kTwoPi)) * f2;
-        }
-        const double tr_pi = trace_and_add_identity(dev, pi_k, naux);
-        const int info = dense_solver::potrf_real(dev, pi_k, naux);
-        LDFT_REQUIRE(info == 0, "gto_rpa: Cholesky failed on I + Pi (info " << info << ")");
-        const double logdet = logdet_from_cholesky(dev, pi_k, naux);
-        dev.sync();
-        res.t_chol += now_sec() - tc;
-        res.ec_drpa += (weights[m0 + k] / kTwoPi) * (logdet - tr_pi);
-      }
-    }
+    for (int k = 0; k < mc; ++k)
+      calc.accumulate(dev, d_pi_batch + static_cast<i64>(k) * nnaux, m0 + k, res);
   }
   return finish();
 }

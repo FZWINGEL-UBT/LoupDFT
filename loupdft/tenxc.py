@@ -243,6 +243,11 @@ class TenXC:
     rpa_f32 : bool
         Request single-precision B_ov and response products for dRPA and OS-MP2; exchange
         rings use the double path. The Cholesky/logdet and scalar reductions are double.
+    response_gpus : count, ordinal string or sequence, optional
+        Explicitly split correlation nodes. SCF and all dense fits stay on the first ordinal.
+        Requires an in-core transition tensor on each card; exchange rings are unsupported.
+        ``response_layout`` reports native node ownership and wall time per leg. With None
+        the original single-device and automatic streaming paths remain in effect.
     auxbasis : str or dict
         Auxiliary basis for full-Coulomb J (default "def2-universal-jkfit").
     auxbasis_lr : str or dict or None
@@ -274,7 +279,7 @@ class TenXC:
 
     @classmethod
     def screened(cls, mol, *, rpa_f32=True, coarse_grid_level=0, single_switch=.01,
-                 conv_tol=1.e-9, conv_tol_grad=None, max_cycle=80, verbose=False):
+                 conv_tol=1.e-9, conv_tol_grad=None, max_cycle=80, verbose=False, response_gpus=None):
         """Experimental closed-shell energy preset, evaluated on def2-TZVP (basis supplied by mol).
 
         Uses sr-r²SCAN, μ=.42, full LR and zero SR exact exchange in SCF, then 50% SR
@@ -295,7 +300,7 @@ class TenXC:
             raise ValueError("TenXC.screened requires a closed-shell molecule")
         tx = cls(mol, **cls._SCREENED, rpa_f32=rpa_f32, coarse_grid_level=coarse_grid_level,
                  single_switch=single_switch, conv_tol=conv_tol, conv_tol_grad=conv_tol_grad,
-                 max_cycle=max_cycle, verbose=verbose)
+                 max_cycle=max_cycle, verbose=verbose, response_gpus=response_gpus)
         tx._screened = True
         return tx
 
@@ -309,7 +314,7 @@ class TenXC:
                  conv_tol: float = 1e-9, conv_tol_grad: float | None = None, max_cycle: int = 80,
                  coarse_grid_level: int | None = None, coarse_switch: float = 1e-2,
                  single_switch: float | None = None, nomega: int = 24, xring: str = "none",
-                 lindep_lr: float = 1e-9, neural_xc_hook=None, verbose: bool = False):
+                 lindep_lr: float = 1e-9, neural_xc_hook=None, verbose: bool = False, *, response_gpus=None):
         if sr_corr not in ("drpa", "sr_pbe"):
             raise ValueError(f"sr_corr must be 'drpa' or 'sr_pbe', got {sr_corr}")
         if sr_x not in ("chg", "hjs", "r2scan"):
@@ -363,6 +368,18 @@ class TenXC:
         self.neural_xc_hook = neural_xc_hook
         self.verbose = verbose
 
+        self.response_gpus = None
+        self.response_layout = {}
+        if response_gpus is not None:
+            from .gto_mgpu import parse_gpus
+
+            self.response_gpus = tuple(parse_gpus(response_gpus))
+            if not 1 <= len(self.response_gpus) <= min(1024, self.nomega):
+                raise ValueError("response_gpus requires at least one frequency node per rank and 1..1024 ranks")
+            if self.xring != "none":
+                raise ValueError("response_gpus does not support exchange rings")
+            if self.rpa_ozaki_slices and (self.rpa_f32 or len(self.response_gpus) > 1):
+                raise ValueError("custom Ozaki slices require a single FP64 response rank")
         self.timings: dict[str, float] = {}
         self._screened = False
         self.e_c_ueg = self.e_c_pure_sr = 0.0
@@ -413,8 +430,8 @@ class TenXC:
         t1 = time.perf_counter()
 
         # Build full-Coulomb J engine first, then range-separated LR engine (auto VRAM budgeting)
-        # Keep all TenXC fits on the caller's current device, independent of SCF placement defaults.
-        self.fit_j = DensityFit(self.mol, self.auxmol_j, fit_method="dense", gpus=[], _require_stored=True)
+        # An empty selection uses the current device without inheriting GTO placement defaults.
+        self.fit_j = DensityFit(self.mol, self.auxmol_j, fit_method="dense", gpus=self._fit_gpus, _require_stored=True)
         t2 = time.perf_counter()
         self._build_lr()
         t3 = time.perf_counter()
@@ -431,9 +448,13 @@ class TenXC:
         )
         return self
 
+    @property
+    def _fit_gpus(self):
+        return self.response_gpus[:1] if self.response_gpus is not None else ()
+
     def _build_lr(self):
         from .gto import DensityFit
-        self.fit_lr = DensityFit(self.mol, self.auxmol_lr, fit_method="dense", gpus=[], omega=self.omega,
+        self.fit_lr = DensityFit(self.mol, self.auxmol_lr, fit_method="dense", gpus=self._fit_gpus, omega=self.omega,
                                  lindep=self.lindep_lr, grid_gib=0.0, compress=self.lr_compress, _require_stored=True)
 
     def _lr_sl_exchange(self, factors):
@@ -707,13 +728,22 @@ class TenXC:
 
     def kernel(self, dm0=None) -> float:
         """Run full TenXC v3 calculation (Tier-1 SCF + Tier-2 post-SCF lr-HF, lr-rSE, lr-dRPA [+ lr-SOSEX/AXK])."""
-        if not self._screened:
+        self.response_layout.clear()
+        if not self._screened and self.response_gpus is None:
             return self._kernel(dm0)
         complete = False
         try:
-            if (self.mol.spin != 0 or self.mol.nelectron < 2 or self.sr_kind != "sr_r2scan_drpa"
-                    or any(getattr(self, k) != v for k, v in self._SCREENED.items())):
+            if self._screened and (self.mol.spin != 0 or self.mol.nelectron < 2 or self.sr_kind != "sr_r2scan_drpa"
+                                  or any(getattr(self, k) != v for k, v in self._SCREENED.items())):
                 raise ValueError("incompatible settings for the fixed TenXC.screened closed-shell preset")
+            if self.response_gpus is not None:
+                # Reject invisible ordinals before building any fits or running the SCF.
+                import ctypes
+                from ._lib import check, lib
+
+                free, total = ctypes.c_double(), ctypes.c_double()
+                for gpu in dict.fromkeys(self.response_gpus):
+                    check(lib().ldft_gpu_mem_info_on(gpu, ctypes.byref(free), ctypes.byref(total)))
             if hasattr(self, "fit_j"):
                 self.timings.clear()
                 self._use_grid(self.coarse_grids or self.grids)
@@ -729,6 +759,7 @@ class TenXC:
                 self._kref = self._vref = None
                 self.converged = False
                 self.timings.clear()
+                self.response_layout.clear()
                 self.e_tot = self.e_scf = self.e_base = self.e_x_lr_hf = self.e_x_sr_hf = np.nan
                 self.e_c_rse = self.e_c_rse_resum = self.e_c_drpa = self.e_c_xring = np.nan
                 self.e_c_os_lr = self.e_c_sr_os = self.e_c_ueg = self.e_c_pure_sr = np.nan
@@ -836,11 +867,19 @@ class TenXC:
         xmode = self._XRING_MODES[self.xring]
         rpa_slices = -1 if (self.rpa_f32 and xmode == 0) else self.rpa_ozaki_slices
         mp2_slices = -1 if self.rpa_f32 else self.rpa_ozaki_slices
+
+        def response(stage, fit, nodes, wt, mode, slices):
+            energy, exchange, timing = fit.ri_drpa(
+                co_corr, cv, eo_corr, ev, nodes, wt, spin_factor=spin_factor, xring_mode=mode,
+                ozaki_slices=slices, response_gpus=self.response_gpus,
+            )
+            if self.response_gpus is not None:
+                self.response_layout[stage] = timing.pop("response_layout")
+            return energy, exchange, timing
+
         t_rpa0 = time.perf_counter()
-        self.e_c_drpa, self.e_c_xring, rpa_t = self.fit_lr.ri_drpa(
-            co_corr, cv, eo_corr, ev, omegas, weights, spin_factor=spin_factor, xring_mode=5 if self._screened else xmode,
-            ozaki_slices=rpa_slices,
-        )
+        self.e_c_drpa, self.e_c_xring, rpa_t = response(
+            "rpa", self.fit_lr, omegas, weights, 5 if self._screened else xmode, rpa_slices)
         self.e_c_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
         self.timings["rpa_total"] = time.perf_counter() - t_rpa0
         for k, v in rpa_t.items():
@@ -866,16 +905,10 @@ class TenXC:
                 # nodes, even when the full term uses Laplace. Both kappa terms use identical nodes.
                 t_sr0 = time.perf_counter()
                 if self.kappa > 0.0 or xmode != 0:
-                    ec_os_lr, _, _ = self.fit_lr.ri_drpa(
-                        co_corr, cv, eo_corr, ev, u_nodes, u_weights, spin_factor=spin_factor,
-                        xring_mode=mp2_mode, ozaki_slices=mp2_slices,
-                    )
+                    ec_os_lr, _, _ = response("os_lr", self.fit_lr, u_nodes, u_weights, mp2_mode, mp2_slices)
                 else:
                     ec_os_lr = self.e_c_os_lr
-                ec_os_full, _, sr_t = self.fit_j.ri_drpa(
-                    co_corr, cv, eo_corr, ev, u_nodes, u_weights, spin_factor=spin_factor,
-                    xring_mode=mp2_mode, ozaki_slices=mp2_slices,
-                )
+                ec_os_full, _, sr_t = response("os_full", self.fit_j, u_nodes, u_weights, mp2_mode, mp2_slices)
                 t_sr1 = time.perf_counter()
                 self.e_c_os_lr = float(ec_os_lr)
                 self.e_c_sr_os = self.c_sr_os * (ec_os_full - ec_os_lr)
@@ -892,15 +925,13 @@ class TenXC:
                 del self.fit_lr
                 release_cached_devices()
                 t_sr0 = time.perf_counter()
-                fit_sr = DensityFit(self.mol, self.auxmol_sr, fit_method="dense", gpus=[], omega=-self.omega,
+                fit_sr = DensityFit(self.mol, self.auxmol_sr, fit_method="dense", gpus=self._fit_gpus, omega=-self.omega,
                                     lindep=self.lindep_lr, grid_gib=0.0 if self._screened else 1.0,
                                     _require_stored=True)
                 t_sr1 = time.perf_counter()
                 try:
-                    ec_os_raw, _, sr_t = fit_sr.ri_drpa(
-                        co_corr, cv, eo_corr, ev, u_nodes, u_weights, spin_factor=spin_factor,
-                        xring_mode=6 if self._screened else mp2_mode, ozaki_slices=mp2_slices,
-                    )
+                    ec_os_raw, _, sr_t = response("os_sr", fit_sr, u_nodes, u_weights,
+                                                   6 if self._screened else mp2_mode, mp2_slices)
                 finally:
                     del fit_sr
                     release_cached_devices()

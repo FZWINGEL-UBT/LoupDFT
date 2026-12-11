@@ -137,6 +137,13 @@ int ldft_gto_rpa_ex(ldft_gto* g, const double* co, int nocc, const double* cv, i
                     const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
                     int xring_mode, int ozaki_slices, double* ec_drpa, double* ec_xring, double* ec_os_mp2,
                     double* timings);
+/* Explicit in-core response ranks for modes 0,3,4,5,6. gpus[0] must own the single dense fit.
+ * layout[nranks][4] = device, first node, node count, B element bytes; compute[nranks] in seconds.
+ * timings[5] describes the root only. Peer copies can be staged by the driver. */
+int ldft_gto_rpa_on(ldft_gto* g, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
+                    const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
+                    int xring_mode, int ozaki_slices, double* ec_drpa, double* ec_xring, double* ec_os_mp2,
+                    double* timings, int nranks, const int* gpus, int* layout, double* compute);
 /* The GIAO XC term (LDA or PBE only; 3 x nao x nao, antisymmetric; each column-major). */
 int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, const double* y,
                       int ncol, double* v);

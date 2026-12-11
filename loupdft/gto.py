@@ -698,13 +698,20 @@ class DensityFit:
                                              ctypes.byref(exc), ctypes.byref(nel), ctypes.byref(ueg)))
         return exc.value, v, ueg.value
 
-    def ri_drpa(self, co, cv, eps_o, eps_v, omegas, weights, spin_factor=2.0, xring_mode=0, ozaki_slices=0):
+    def ri_drpa(self, co, cv, eps_o, eps_v, omegas, weights, spin_factor=2.0, xring_mode=0, ozaki_slices=0,
+                *, response_gpus=None):
         """GPU Sylvester RI-dRPA / AC-SOSEX / AXK / Laplace & kappa-OS-MP2 using this handle's packed DF tensor B.
         co: (nao, nocc), cv: (nao, nvirt), eps_o: (nocc,), eps_v: (nvirt,), omegas/weights: (nomega,).
         xring_mode: 0=dRPA (+ free ec_os_mp2 in timings['ec_os_mp2']), 1=AC-SOSEX, 2=AXK, 3=freq OS-MP2, 4=Laplace/kappa OS-MP2.
         Modes 5/6 are for TenXC.screened only: normalized LR response / signed erfc Laplace correction.
         ozaki_slices: 0=default gemm_f64, 2..9=custom Ozaki-I when enabled; -1 requests single precision
         when the full tensor fits. Exchange rings and streaming use the double path.
+        response_gpus: optional rank list or count, starting with this single dense fit's device.
+        Explicit ranks require in-core B_ov and no exchange rings. In that case the timing dict
+        includes response_layout with the whole call wall time and per-rank node-loop times.
+        Other phase times describe the root. Peer copies can be staged by the driver. Inspect
+        ``devices`` for the actual number of unique GPUs (mixed repeated ranks are supported).
+        The free-memory check conservatively excludes arenas held in the device cache.
         Returns (ec_drpa, ec_xring, timings_dict).
         """
         import ctypes
@@ -732,12 +739,37 @@ class DensityFit:
         ec_xring = ctypes.c_double()
         ec_os = ctypes.c_double()
         tim = np.zeros(5, float)
-        check(lib().ldft_gto_rpa_ex(self._h, _ptr(cof), cof.shape[1], _ptr(cvf), cvf.shape[1], _ptr(eo), _ptr(ev),
-                                    _ptr(om), _ptr(wt), len(om), ctypes.c_double(spin_factor),
-                                    ctypes.c_int(xring_mode), ctypes.c_int(ozaki_slices),
-                                    ctypes.byref(ec_drpa), ctypes.byref(ec_xring), ctypes.byref(ec_os), _ptr(tim)))
+        args = (self._h, _ptr(cof), cof.shape[1], _ptr(cvf), cvf.shape[1], _ptr(eo), _ptr(ev),
+                _ptr(om), _ptr(wt), len(om), ctypes.c_double(spin_factor), ctypes.c_int(xring_mode),
+                ctypes.c_int(ozaki_slices), ctypes.byref(ec_drpa), ctypes.byref(ec_xring),
+                ctypes.byref(ec_os), _ptr(tim))
+        if response_gpus is None:
+            check(lib().ldft_gto_rpa_ex(*args))
+        else:
+            import time
+            from .gto_mgpu import parse_gpus
+
+            ids = np.asarray(parse_gpus(response_gpus), dtype=np.int32)
+            if not 1 <= ids.size <= min(1024, om.size):
+                raise ValueError("response_gpus requires at least one node per rank and 1..1024 ranks")
+            if xring_mode in (1, 2):
+                raise ValueError("response_gpus does not support exchange rings")
+            native = np.empty((len(ids), 4), dtype=np.int32)
+            compute = np.empty(len(ids))
+            start = time.perf_counter()
+            check(lib().ldft_gto_rpa_on(*args, len(ids), _ptr(ids, "i"), _ptr(native, "i"), _ptr(compute)))
+            wall = time.perf_counter() - start
         tdict = {"bia": float(tim[0]), "scale": float(tim[1]), "gemm": float(tim[2]),
                  "chol": float(tim[3]), "xring": float(tim[4]), "ec_os_mp2": float(ec_os.value)}
+        if response_gpus is not None:
+            ranks = [dict(gpu=int(gpu), first=int(first), count=int(count), compute_s=float(elapsed))
+                     for (gpu, first, count, _), elapsed in zip(native, compute)]
+            devices = len({r["gpu"] for r in ranks})
+            backend = "single" if len(ranks) == 1 else "shared" if devices == 1 else "peer"
+            tdict["response_layout"] = dict(backend=backend, mode=int(xring_mode), wall_s=wall, devices=devices,
+                                            precision={4: "fp32", 8: "fp64"}[native[0, 3]], ranks=ranks,
+                                            root_s=dict(zip(("bia", "scale", "gemm", "chol"), map(float, tim))),
+                                            max_compute_s=float(compute.max()))
         return float(ec_drpa.value), float(ec_xring.value), tdict
     def centres(self):
         return np.ascontiguousarray(self.mol.atom_coords()[[int(s.split()[0]) for s in self.mol.ao_labels()]])
