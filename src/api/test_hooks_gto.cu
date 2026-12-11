@@ -26,7 +26,7 @@ int ldft_test_xc_sr(int kind, double omega, int n, const double* rho, const doub
 
 int ldft_test_rys(int n, int count, const double* T, double* x, double* w, double* xr, double* wr) {
   return guarded([&] {
-    const std::vector<double> tab = gto::build_rys_table();
+    const auto& tab = gto::rys_table();
     for (int i = 0; i < count; ++i) {
       gto::rys_rule(n, T[i], xr + static_cast<i64>(i) * n, wr + static_cast<i64>(i) * n);
       for (int v = 0; v < n; ++v) {
@@ -67,7 +67,7 @@ int ldft_test_gto_3c_rs(int nbas, int nauxbas, const int* shell_int, const doubl
       for (int b = 0; b < nbas; ++b)
         for (int c = nbas; c < ns; ++c) tr.push_back({a, b, c});
     const int nsmall = gto::order_small_first(tr, sh);
-    const std::vector<double> tab = gto::build_rys_table();
+    const auto& tab = gto::rys_table();
     auto& ar = dev.arena();
     auto* d_sh = ar.alloc<gto::Shell>(ns);
     auto* d_tr = ar.alloc<gto::Triple>(tr.size());

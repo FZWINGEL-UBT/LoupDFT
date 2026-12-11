@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <tuple>
 
 #include "core/arena.hpp"
 #include "core/phase_timer.hpp"
@@ -434,12 +435,18 @@ GtoDf::GtoDf(Device& dev, HostBasis orb, HostBasis aux, double omega)
       if (mx * cfac >= 1e-15 * 0.5) pairs_.push_back({a, b});  // half the cut: rounding margin
     }
   auto lsum = [&](const std::pair<int, int>& ab) { return orb_h_.shells[ab.first].l + orb_h_.shells[ab.second].l; };
-  std::stable_sort(pairs_.begin(), pairs_.end(), [&](const auto& x, const auto& y) { return lsum(x) < lsum(y); });
+  // Preserve the small-L prefix for every auxiliary shell. Within a prefix group
+  // triples with equal loop bounds so adjacent lanes contract the same number of primitives.
+  auto key = [&](const auto& ab) {
+    const Shell &a = orb_h_.shells[ab.first], &b = orb_h_.shells[ab.second];
+    return std::tuple(a.l + b.l, a.l, a.nprim, b.nprim);
+  };
+  std::stable_sort(pairs_.begin(), pairs_.end(), [&](const auto& x, const auto& y) { return key(x) < key(y); });
   for (int L = 0; L <= kPairSmallMaxL; ++L)
     pair_upto_[L] = static_cast<int>(std::count_if(pairs_.begin(), pairs_.end(), [&](const auto& ab) {
       return lsum(ab) <= L;
     }));
-  const std::vector<double> tab = build_rys_table();
+  const auto& tab = rys_table();
   rys_ = ar.alloc<double>(tab.size());
   dev_.upload(rys_, tab.data(), tab.size() * sizeof(double));
 }

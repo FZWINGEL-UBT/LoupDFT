@@ -27,8 +27,8 @@ LDFT_HD constexpr long rys_block(int n) { return 2L * n * (kRysIntervals * (kRys
 LDFT_HD constexpr long rys_offset(int n) { return static_cast<long>(n) * (n - 1) * (kRysIntervals * (kRysDegree + 1) + 1); }
 LDFT_HD constexpr long rys_table_size() { return rys_offset(kRysMaxRoots + 1); }
 
-// The table above, orders 1 .. kRysMaxRoots (host; a few milliseconds).
-std::vector<double> build_rys_table();
+// Immutable host coefficients, orders 1 .. kRysMaxRoots, independent of basis and range.
+const std::vector<double>& rys_table();
 
 // Reference rule (the Stieltjes procedure or the asymptotic one, no table): x[n], w[n].
 void rys_rule(int n, double T, double* x, double* w);

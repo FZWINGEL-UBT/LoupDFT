@@ -29,7 +29,7 @@ struct Triple {
 };
 
 // out[ia * sa + ib * sb + ic * sc] = (ia ib | ic) for the Cartesian functions of each listed shell triple,
-// ia / ib / ic the functions' indices (shell.cart + component); rys: the device copy of build_rys_table().
+// ia / ib / ic the functions' indices (shell.cart + component); rys: the device copy of rys_table().
 // mirror_ab: also writes out[ib * sa + ia * sb + ic * sc] (list each unordered pair of one basis once).
 // nsmall: the first nsmall triples have l_a + l_b + l_c <= kSmallL and run one per thread (order_small_first).
 // omega == 0: standard 1/r_12; omega > 0: long-range erf(omega * r_12) / r_12;

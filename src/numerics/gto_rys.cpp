@@ -159,24 +159,25 @@ void rys_rule(int n, double T, double* x, double* w) {
   }
 }
 
-std::vector<double> build_rys_table() {
+static std::vector<double> build_rys_table() {
   std::vector<double> tab(rys_table_size(), 0.0);
   constexpr int nd = kRysDegree + 1;
-  double cheb[nd];
-  for (int j = 0; j < nd; ++j) cheb[j] = std::cos(M_PI * (j + 0.5) / nd);
+  double cosine[nd][nd];
+  for (int k = 0; k < nd; ++k)
+    for (int j = 0; j < nd; ++j) cosine[k][j] = std::cos(M_PI * k * (j + 0.5) / nd);
   std::vector<double> vals(static_cast<std::size_t>(nd) * 2 * kRysMaxRoots);
   for (int n = 1; n <= kRysMaxRoots; ++n) {
     double* blk = tab.data() + rys_offset(n);
     for (int iv = 0; iv < kRysIntervals; ++iv) {
       for (int j = 0; j < nd; ++j) {
-        const double T = kRysWidth * (iv + 0.5 * (cheb[j] + 1.0));
+        const double T = kRysWidth * (iv + 0.5 * (cosine[1][j] + 1.0));
         stieltjes(n, T, &vals[static_cast<std::size_t>(j) * 2 * n], &vals[static_cast<std::size_t>(j) * 2 * n + n]);
       }
       for (int v = 0; v < 2 * n; ++v) {
         double* c = blk + (static_cast<long>(iv) * 2 * n + v) * nd;
         for (int k = 0; k < nd; ++k) {
           double s = 0.0;
-          for (int j = 0; j < nd; ++j) s += vals[static_cast<std::size_t>(j) * 2 * n + v] * std::cos(M_PI * k * (j + 0.5) / nd);
+          for (int j = 0; j < nd; ++j) s += vals[static_cast<std::size_t>(j) * 2 * n + v] * cosine[k][j];
           c[k] = (k ? 2.0 : 1.0) * s / nd;
         }
       }
@@ -185,6 +186,12 @@ std::vector<double> build_rys_table() {
                   blk + static_cast<long>(kRysIntervals) * 2 * n * nd + n);
   }
   return tab;
+}
+
+const std::vector<double>& rys_table() {
+  // Thread-safe first use, shared across fits and ranks. Only coefficients, never device state.
+  static const std::vector<double> table = build_rys_table();
+  return table;
 }
 
 }  // namespace ldft::gto
