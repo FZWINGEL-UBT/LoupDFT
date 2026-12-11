@@ -587,16 +587,16 @@ int ldft_gto_vxc(ldft_gto* g, int kind, double x_scale, double c_scale, const do
   return ldft_gto_vxc_rs(g, kind, x_scale, c_scale, 0.0, x, y, ncol, v, exc, nelec);
 }
 
-int ldft_gto_rpa_ex(ldft_gto* g, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
-                    const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
-                    int xring_mode, int ozaki_slices, double* ec_drpa, double* ec_xring, double* ec_os_mp2,
-                    double* timings) {
+static int rpa(ldft_gto* g, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
+               const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
+               int xring_mode, int ozaki_slices, double* ec_drpa, double* ec_xring, double* ec_os_mp2,
+               double* timings, const gto::RpaDistribution* dist) {
   return guarded_on(g, [&] {
     LDFT_REQUIRE(g->df, "gto: RPA requires single-GPU dense DF");
     LDFT_REQUIRE(!g->df->direct(), "gto: RPA requires stored B (not direct mode)");
     if (xring_mode == 5 || xring_mode == 6) require_screened_fit(g, xring_mode == 5 ? 0.42 : -0.42);
     const auto r = gto::ri_drpa(*g->df, co, nocc, cv, nvirt, eps_o, eps_v, omegas, weights, nomega, spin_factor,
-                                xring_mode, ozaki_slices);
+                                xring_mode, ozaki_slices, dist);
     if (ec_drpa) *ec_drpa = r.ec_drpa;
     if (ec_xring) *ec_xring = r.ec_xring;
     if (ec_os_mp2) *ec_os_mp2 = r.ec_os_mp2;
@@ -608,6 +608,23 @@ int ldft_gto_rpa_ex(ldft_gto* g, const double* co, int nocc, const double* cv, i
       timings[4] = r.t_xring;
     }
   });
+}
+
+int ldft_gto_rpa_ex(ldft_gto* g, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
+                    const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
+                    int xring_mode, int ozaki_slices, double* ec_drpa, double* ec_xring, double* ec_os_mp2,
+                    double* timings) {
+  return rpa(g, co, nocc, cv, nvirt, eps_o, eps_v, omegas, weights, nomega, spin_factor, xring_mode, ozaki_slices,
+             ec_drpa, ec_xring, ec_os_mp2, timings, nullptr);
+}
+
+int ldft_gto_rpa_on(ldft_gto* g, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
+                    const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
+                    int xring_mode, int ozaki_slices, double* ec_drpa, double* ec_xring, double* ec_os_mp2,
+                    double* timings, int nranks, const int* gpus, int* layout, double* compute) {
+  const gto::RpaDistribution dist{nranks, gpus, layout, compute};
+  return rpa(g, co, nocc, cv, nvirt, eps_o, eps_v, omegas, weights, nomega, spin_factor, xring_mode, ozaki_slices,
+             ec_drpa, ec_xring, ec_os_mp2, timings, &dist);
 }
 
 int ldft_gto_rpa(ldft_gto* g, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,

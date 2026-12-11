@@ -7,10 +7,11 @@
 """
 
 import ctypes
+import os
 import numpy as np
 import pytest
 
-from loupdft._lib import check, lib
+from loupdft._lib import LoupDFTError, check, lib
 from loupdft.gto import DensityFit, shells_from_mol
 from loupdft.tenxc import TenXC, imaginary_freq_quadrature
 
@@ -839,6 +840,111 @@ def test_screened_rejects_incompatible_models_and_recovers(monkeypatch):
     assert not tx.converged and np.isnan(tx.e_c_ueg)
     tx.max_cycle = 80
     assert abs(tx.kernel() - ref) < 1.e-8
+
+
+def _response_ranks(n):
+    return [int(i) for i in os.environ.get(f"LOUPDFT_TEST_GPUS{n}", ",".join(["0"] * n)).split(",")]
+
+
+def _check_response(tx, ids, expected):
+    devices = len(set(ids))
+    assert tx.response_layout.keys() == expected.keys()
+    for stage, (mode, nodes) in expected.items():
+        leg = tx.response_layout[stage]
+        assert leg["mode"] == mode and leg["devices"] == devices
+        assert leg["backend"] == ("single" if len(ids) == 1 else "shared" if devices == 1 else "peer")
+        assert leg["precision"] == ("fp32" if tx.rpa_f32 else "fp64")
+        assert [r["gpu"] for r in leg["ranks"]] == ids
+        at = 0
+        for r in leg["ranks"]:
+            assert r["first"] == at and r["count"] > 0
+            assert 0 < r["compute_s"] <= leg["max_compute_s"] <= leg["wall_s"]
+            at += r["count"]
+        assert at == nodes
+
+
+@pytest.mark.parametrize("single", [False, True])
+def test_screened_response_partition_and_recovery(single, monkeypatch):
+    from pyscf import gto
+
+    ids = _response_ranks(3)
+    mol = gto.M(atom="O 0 0 0; H 0 0 .97", charge=-1, basis="def2-svp", verbose=0)
+    monkeypatch.setenv("LOUPDFT_GTO_GPUS", "2147483647")
+    stages = {"rpa": (5, 20), "os_full": (4, 10), "os_sr": (6, 10)}
+    ref = TenXC.screened(mol, rpa_f32=single, response_gpus=ids[:1])
+    energy = ref.kernel()
+    _check_response(ref, ids[:1], stages)
+    tx = TenXC.screened(mol, rpa_f32=single, response_gpus=ids)
+    for _ in range(2):
+        assert abs(tx.kernel() - energy) < (2e-7 if single else 2e-9)
+        _check_response(tx, ids, stages)
+        for name in ("e_c_drpa", "e_c_os_lr", "e_c_sr_os", "e_c_pure_sr", "e_c_ueg"):
+            assert abs(getattr(tx, name) - getattr(ref, name)) < (2e-7 if single else 2e-9)
+    tx.response_gpus = (ids[0], 2147483647)
+    with pytest.raises(LoupDFTError, match="invalid GPU ordinal"):
+        tx.kernel()
+    assert not tx.converged and not tx.response_layout and np.isnan(tx.e_tot)
+    tx.response_gpus = tuple(ids)
+    assert abs(tx.kernel() - energy) < (2e-7 if single else 2e-9)
+
+
+@pytest.mark.parametrize("mp2,laplace,kappa,single", [
+    ("sr", 0, 0., False), ("sr_cross", 0, 0., True),
+    ("sr_cross", 10, 1.45, False), ("sr", 5, 0., True),
+])
+def test_response_node_modes(mp2, laplace, kappa, single):
+    from pyscf import gto
+
+    ids = _response_ranks(2)
+    mol = gto.M(atom="H 0 0 0; H 0 0 .8", basis="cc-pvdz", verbose=0)
+    opts = dict(c_sr_os=.5, sr_mp2_mode=mp2, kappa=kappa, n_laplace=laplace, rpa_f32=single,
+                grid_level=0, nomega=7, lr_compress=1.e-6)
+    ref = TenXC(mol, **opts)
+    tx = TenXC(mol, response_gpus=ids, **opts)
+    assert abs(ref.kernel() - tx.kernel()) < (2e-7 if single else 2e-9)
+    assert not ref.response_layout
+    stages = {"rpa": (0, 7), "os_sr" if mp2 == "sr" else "os_full": (4, laplace) if laplace else (3, 7)}
+    if kappa:
+        from loupdft.tenxc import kappa_laplace_quadrature
+
+        # The finite interval rule has two panels, each with a minimum order.
+        u, _ = kappa_laplace_quadrature(laplace // 2, kappa)
+        stages["os_lr"] = stages["os_full"] = (4, len(u))
+    _check_response(tx, ids, stages)
+    for name in ("e_c_drpa", "e_c_os_lr", "e_c_sr_os"):
+        assert abs(getattr(tx, name) - getattr(ref, name)) < (2e-7 if single else 2e-9)
+
+
+def test_response_rejects_bad_placement_and_fallback():
+    from pyscf import df, gto, scf
+
+    mol = gto.M(atom="H 0 0 0; H 0 0 .8", basis="cc-pvdz", verbose=0)
+    with pytest.raises(ValueError, match="exchange rings"):
+        TenXC(mol, response_gpus=[0, 0], xring="sosex")
+    with pytest.raises(ValueError, match="at least one"):
+        TenXC(mol, response_gpus=[0, 0], nomega=1)
+    mf = scf.RHF(mol).run()
+    co, cv = mf.mo_coeff[:, :1], mf.mo_coeff[:, 1:]
+    eo, ev = mf.mo_energy[:1], mf.mo_energy[1:]
+    om, wt = imaginary_freq_quadrature(5, ev.min() - eo[0], ev.max() - eo[0])
+    args = co, cv, eo, ev, om, wt
+    fit = DensityFit(mol, df.addons.make_auxmol(mol, "def2-universal-jkfit"), arena_gib=.10, gpus=[0])
+    with pytest.raises(LoupDFTError, match="root must own"):
+        fit.ri_drpa(*args, response_gpus=[1, 0])
+    for slices, precision in ((-1, "FP32"), (0, "FP64")):
+        with pytest.raises(LoupDFTError, match=precision):
+            fit.ri_drpa(*args, ozaki_slices=slices, response_gpus=[0, 0])
+    assert fit.ri_drpa(*args)[0] < 0  # default streaming still works
+
+    # A bad last weight fails *inside* the worker, after its stream has read B.
+    # Return an error, not a partial sum, and reuse the root on the following call.
+    fit = DensityFit(mol, fit.auxmol, arena_gib=.4, gpus=[0])
+    ref = fit.ri_drpa(*args)[0]
+    bad = wt.copy()
+    bad[-1] = np.nan
+    with pytest.raises(LoupDFTError, match="nonfinite response energy on rank 1"):
+        fit.ri_drpa(co, cv, eo, ev, om, bad, response_gpus=[0, 0])
+    assert abs(fit.ri_drpa(*args, response_gpus=[0, 0])[0] - ref) < 1.e-11
 
 
 class _null_ctx:
