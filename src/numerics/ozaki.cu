@@ -35,7 +35,7 @@ __global__ void row_exp_warp(const double* src, i64 sr, int nr, int nl, int* e) 
   if (r >= nr) return;
   double m = 0.0;
   for (int l = lane; l < nl; l += 32) m = fmax(m, fabs(src[r * sr + l]));
-  for (int o = 16; o > 0; o /= 2) m = fmax(m, __shfl_xor_sync(0xffffffffu, m, o));
+  for (int o = 16; o > 0; o /= 2) m = fmax(m, shfl_xor32(m, o));
   if (lane == 0) {
     int ex = 0;
     if (m > 0.0) frexp(m, &ex);
