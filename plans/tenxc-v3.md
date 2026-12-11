@@ -1,7 +1,7 @@
 # TenXC v3: range-separated SCF and post-SCF correlation
 
 **Scope.** This is an experimental electronic-energy model. The directly evaluated
-Phase 2 variant below is not a new default. No fitting, neural residual, D3/D4,
+Phase 2 variant and the screened preset are opt-in. No neural residual, D3/D4,
 complete-basis claim, general unrestricted solver or post-SCF force implementation.
 The historical tables in §7 concern different models. None of these panels is a
 full GMTKN55 evaluation, a WTMAD-2 score or evidence for selecting on the test set.
@@ -49,6 +49,95 @@ Sources: [Henderson, Janesko & Scuseria, JCP 128, 194105 (2008)](https://pubmed.
 [Ren et al., rSE](https://doi.org/10.1103/PhysRevB.88.035120);
 [Lee & Head-Gordon, κ regularization](https://doi.org/10.1021/acs.jctc.8b00731).
 The combinations and trials here are not the published functionals.
+
+### 1.1 Screened energies (opt-in)
+
+```python
+from loupdft.tenxc import TenXC
+
+tx = TenXC.screened(mol)  # closed-shell PySCF molecule; supply the orbital basis
+tx.kernel()
+```
+
+The ordinary constructor keeps its chemistry. This preset was evaluated with
+def2-TZVP, def2-universal-jkfit, grid level 3, μ=0.42 bohr⁻¹, sr-r²SCAN,
+full LR exchange, zero SR exact exchange in SCF and 50% in the target,
+with half-scaled SR correlation. Freeze the core for dRPA/OS; prune LR
+shells at 10⁻⁶, not the separate erfc fit. All fits use stored dense tensors
+on the current single device. No direct, COSX, rings, κ, hook, automatic
+even-tempered substitution, open shells or post-SCF forces. For fine-grid
+double SCF set `coarse_grid_level=None, single_switch=None`; use `rpa_f32=False`
+for double correlation products.
+
+With fixed screening strength **t=0.75**, replace LR dRPA by
+$E_\mathrm{dRPA}(t\Pi)/t^2$. Keep the unscaled LR OS contribution in
+$[OS(\mathrm{full})-OS(\mathrm{LR})]/2$ and add `e_c_pure_sr` =
+$-OS(\mathrm{erfc})/8$. Add `e_c_ueg` =
+$\int \rho[\epsilon_\mathrm{LR}(r_s,\mu)-\epsilon_\mathrm{LR}(t r_s,\mu/t)]\,d^3r$
+using the existing LR attenuation times [PW92, Table I, RPA](https://doi.org/10.1103/PhysRevB.45.13244).
+These energy corrections do not change the SCF or singles potential. They
+do **not** enforce a total uniform-gas identity.
+
+**Selection evidence, old quadrature, not a merged rerun.** Ten exploratory
+reactions preceded locking t, without retuning the earlier frozen screen.
+On seven reserved reactions (HAL59 19/21, AL2X6 1/2, BHROT27 1/5, BHDIV10 10),
+five improved. Parent → screened MAE (kcal/mol) was 1.5575 → 1.4354 per
+reaction and 1.5108 → 1.3475 with equal family weights; worst absolute
+error 4.3754 → 3.8366. Most gain came from AL2X6 2 and BHDIV10 10.
+HAL59 worsened 0.8258 → 0.8978 (21 worse by 0.169). Two of three separate
+S66 checks (33/45/59) improved; MAE 0.6773 → 0.6438, not broad parity.
+Warmed mirrored ABBA/BAAB on murphy with Ozaki **on**: alanine wall time
+1.8090 → 2.0906 s (+15.6%); sampled memory 5201 → 5459 MiB.
+
+### 1.2 Integration over the active spectrum
+
+Let $a,b$ be the actual minimum and maximum occupied-to-virtual gaps
+after core removal. No gap floor is used. At the Phase 2 budget (10 Laplace
++ 20 frequency nodes), approximate $1/D$ for $D\in[2a,2b]$ by the positive
+sum $\sum_i w_i e^{-u_i D}$. On an equally spaced Jacobi grid from 0 to K
+with complementary modulus $a/b$, use rates $r=1/\mathrm{dn}$ and
+$A_{ii}=r_i/2$, $A_{ij}=\sqrt{r_i r_j}$ below the diagonal, zero above.
+For eigenpairs $(s_i,v_i)$ of $AM+MA^T=I$ (diagonalize M),
+$u_i=s_i/(2a)$ and $w_i=v_{0i}^2\exp(r_0s_i)/(2a r_0)$.
+At high orders the first rate is capped to control roundoff.
+Frequency nodes use Jacobi midpoints with complementary modulus $a/(2b)$,
+$\omega=a\,\mathrm{sn}/\mathrm{cn}$, weight
+$(K/N)a\,\mathrm{dn}/\mathrm{cn}^2$. The factor two allows for collective
+modes; it is not a bound. The κ rule is unchanged; LR OS still reuses the
+dRPA response. See [Golub & Welsch](https://doi.org/10.1090/S0025-5718-69-99647-1)
+for spectral quadrature, [DLMF §§22.4, 22.13](https://dlmf.nist.gov/22.4)
+for Jacobi functions and Eshuis et al., *JCP* **132**, 234114 (2010) for RPA.
+
+Absolute FP64 OS errors against independent canonical RI (µEh): H₂ at
+10 Å 28.682 → 0.000327, 11 Å 12.703 → 0.000002; frozen-core water/TZVP
+0.470 → 0.01175. Warm mirrored FP64 water median setup plus correlation
+7.483 → 7.257 ms. These are numerical convergence checks, not improved
+dissociation chemistry. For gap ratio 10⁴ the worst sampled relative
+denominator error was 0.00257 with 10 nodes vs 8.82×10⁻⁹ with 24.
+Broad spectra need convergence checks; the fixed screened preset cannot
+vary these counts.
+
+### 1.3 Signed τ product (Ozaki off)
+
+Full mode-0 double meta-GGA potentials can use a split symmetric τ product
+when the device FP64 ratio is ≥16, neither Ozaki nor GEMM emulation is active,
+and a block has ≥96 active AOs and ≥4 points per active AO. Incremental and
+reference products retain their reduction order. Warmed same-process
+ABBA/BAAB means on murphy (four CPU threads, §2 controls, Ozaki **off**):
+
+| System | Wall (s) | SCF (s) | Cycles | Absolute ΔE (Eh) |
+|---|---|---|---|---|
+| Alanine | 2.12510 → 1.89949 (−10.62%) | 1.44065 → 1.29003 | 17 → 17 | 5.70×10⁻¹¹ |
+| Ethanol, 129 AOs | 0.59929 → 0.58102 | 0.34250 → 0.33023 | 11 → 11 | 3.13×10⁻¹³ |
+
+Alanine gap change: 2.11×10⁻¹⁵ Eh. Host DF without AO caching took 10 cycles
+both ways (|ΔE| 1.71×10⁻¹³ Eh); fine-only FP64 SCF took 9 (2.27×10⁻¹³ Eh).
+Small methanol was unchanged (0.37685 → 0.37637 s), as were water, F₂,
+Li₂ at 4 Å and H₂ at 3/10 Å. No default-Ozaki speedup is inferred.
+
+**Historical controls for §§2–4:** these are `3a5ee23`-era numerical settings,
+including the old mapped quadratures and gap clamps. They have not been
+reproduced with the rules in §1.2.
 
 ## 2. Phase 2 direct validation
 
@@ -451,5 +540,9 @@ direct results), `study42/` (paired variants), `.tmp_o/{fast,host}_trial.jsonl`
 (experiment drivers). Earlier `bench_phase2.py` and saved `res_p2_*.json`
 are distinct from the direct evaluation. Independent trials under
 `/mnt/homes/zwingel/loupdft/tenxc_spin_o_d7f39` and `tenxc-grad-5.PnF4ub`.
+Screened selection and molecule records: `tenxc-v3-p2/screen42/{held,linked}/`
+under `/mnt/homes/zwingel/loupdft/`; selection SHA-256
+`8dc19254858c105a5eb2b8ea3219a16d486599ea155a1cbf624faa4f6f18bf27`.
+Signed τ study: `tenxc-scf-3a5ee23/native_*.log` under the same root.
 These are research artifacts, not installation dependencies or public options.
 No timings on H100, B200 or HIP are inferred from the Ada records.
