@@ -60,6 +60,8 @@ class GtoDf {
   // Half-transformed MO-pair tensor B_{P,ia} (column-major naux x (nocc * nvirt), index P + naux * (a + nvirt * i))
   // on the device for occupied block co (nao x nocc) and virtual block cv (nao x nvirt).
   void mo_ov_tensor(const double* co, int nocc, const double* cv, int nvirt, double* bia) const;
+  // Same MO-pair tensor written directly to FP32 (half memory, single host-B pass on huge molecules like ala8).
+  void mo_ov_tensor_f32(const double* co, int nocc, const double* cv, int nvirt, float* bia) const;
   // The auxiliary metric in spherical functions (naux_raw x naux_raw, row-major), on the host.
   std::vector<double> metric();
   // Builds B with the fitting matrix W (naux_raw x naux_raw, row-major, host).

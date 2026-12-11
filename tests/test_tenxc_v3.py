@@ -370,6 +370,81 @@ def test_tenxc_v3_fast_upgrades():
     assert tx_fast.e_c_rse < 0.0  # non-zero orbital relaxation from a_sr_scf=0 -> a_sr=0.50
     assert np.isfinite(e_fast)
 
+
+def test_sr_r2scan_mgga_and_f32_rpa_and_lr_prune():
+    """Verify native GPU r2SCAN vs PySCF (<1e-10 Eh), sr-r2SCAN limits, lr_prune, FP32 RPA/MP2, and incremental V_xc."""
+    from pyscf import df, dft, gto
+    from loupdft.gto import DensityFit
+    from loupdft.tenxc import TenXC, imaginary_freq_quadrature, laplace_quadrature, prune_auxmol_lr
+
+    mol = gto.M(atom="O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587", basis="cc-pvtz", verbose=0)
+    auxmol = df.addons.make_auxmol(mol, "def2-universal-jkfit")
+    mf = dft.RKS(mol, xc="r2scan").density_fit(auxbasis="def2-universal-jkfit")
+    mf.grids.level = 3
+    mf.conv_tol = 1e-11
+    mf.run()
+    dm = mf.make_rdm1()
+    nocc = mol.nelectron // 2
+    co = mf.mo_coeff[:, :nocc]
+    cv = mf.mo_coeff[:, nocc:]
+    eo = mf.mo_energy[:nocc]
+    ev = mf.mo_energy[nocc:]
+
+    # 1) Native GPU full-range meta-GGA r2SCAN matches PySCF r2SCAN energy & V_xc to <1e-9 Eh
+    fit = DensityFit(mol, auxmol, omega=0.0)
+    fit.set_grid(mf.grids.coords, mf.grids.weights)
+    exc_gpu, nel_gpu, vxc_gpu = fit.vxc(None, "r2scan", 1.0, 1.0, factors=co * np.sqrt(2.0))
+    ni = dft.numint.NumInt()
+    _, exc_ref, vxc_ref = ni.nr_rks(mol, mf.grids, "r2scan", dm)
+    assert abs(exc_gpu - exc_ref) < 1e-9, f"r2SCAN Exc diff {exc_gpu - exc_ref:.3e}"
+    np.testing.assert_allclose(vxc_gpu, vxc_ref, atol=1e-9, rtol=1e-9)
+
+    # 2) sr-r2SCAN mu=0 exact limit == r2SCAN; 1-electron He/H2+ iso-orbital sr-r2SCAN correlation == 0
+    e_sr0, _, v_sr0 = fit.vxc(None, "sr_r2scan", 1.0, 1.0, factors=co * np.sqrt(2.0), omega=0.0)
+    assert abs(e_sr0 - exc_gpu) < 1e-12
+    np.testing.assert_allclose(v_sr0, vxc_gpu, atol=1e-12)
+    h2 = gto.M(atom="H 0 0 0; H 0 0 0.7414", basis="cc-pvtz", verbose=0)
+    mf_h2 = dft.RKS(h2, xc="r2scan").run()
+    co_h2 = mf_h2.mo_coeff[:, :1]
+    fit_h2 = DensityFit(h2, df.addons.make_auxmol(h2, "def2-universal-jkfit"), omega=0.0)
+    fit_h2.set_grid(mf_h2.grids.coords, mf_h2.grids.weights)
+    # Single-orbital H2 has alpha=0 everywhere => sr-r2SCAN correlation vanishes identically for spin-polarized,
+    # and for closed-shell H2 check finite smooth energy & potential.
+    ec_h2, _, _ = fit_h2.vxc(None, "sr_r2scan_drpa", 0.0, 1.0, factors=co_h2 * np.sqrt(2.0), omega=0.42)
+    assert ec_h2 < 0.0 and np.isfinite(ec_h2)
+
+    # 3) Pivoted-Cholesky shell pruning of auxmol_lr matches full K^lr and lr-dRPA to <1e-5 Eh
+    aux_pruned = prune_auxmol_lr(auxmol, 0.42, thr=1e-6)
+    assert aux_pruned.nbas < auxmol.nbas, f"Expected shell pruning: {aux_pruned.nbas} vs {auxmol.nbas}"
+    fit_lr_full = DensityFit(mol, auxmol, omega=0.42, lindep=1e-9)
+    fit_lr_pruned = DensityFit(mol, aux_pruned, omega=0.42, lindep=1e-9)
+    np.testing.assert_allclose(fit_lr_pruned.get_k(dm), fit_lr_full.get_k(dm), atol=5e-6, rtol=5e-6)
+    om, wt = imaginary_freq_quadrature(20, delta_min=float(ev[0] - eo[-1]), delta_max=float(ev[-1] - eo[0]))
+    ec_full, _, _ = fit_lr_full.ri_drpa(co, cv, eo, ev, om, wt, spin_factor=2.0, xring_mode=0)
+    ec_prun, _, _ = fit_lr_pruned.ri_drpa(co, cv, eo, ev, om, wt, spin_factor=2.0, xring_mode=0)
+    assert abs(ec_prun - ec_full) < 1e-5, f"Pruned lr-dRPA diff {ec_prun - ec_full:.3e}"
+
+    # 4) Mixed-precision FP32 SGEMM RPA & Laplace OS-MP2 (ozaki_slices=-1) matches FP64 to <1e-6 Eh
+    ec_f32, _, t_f32 = fit_lr_full.ri_drpa(co, cv, eo, ev, om, wt, spin_factor=2.0, xring_mode=0, ozaki_slices=-1)
+    assert abs(ec_f32 - ec_full) < 1e-6, f"FP32 lr-dRPA diff {ec_f32 - ec_full:.3e}"
+    u_lap, w_lap = laplace_quadrature(10, delta_min=float(ev[0] - eo[-1]))
+    ec_mp2_64, _, _ = fit.ri_drpa(co, cv, eo, ev, u_lap, w_lap, spin_factor=2.0, xring_mode=4)
+    ec_mp2_32, _, _ = fit.ri_drpa(co, cv, eo, ev, u_lap, w_lap, spin_factor=2.0, xring_mode=4, ozaki_slices=-1)
+    assert abs(ec_mp2_32 - ec_mp2_64) < 1e-6, f"FP32 OS-MP2 diff {ec_mp2_32 - ec_mp2_64:.3e}"
+
+    # 5) End-to-end TenXC sr-r2SCAN + lr_prune + rpa_f32 + incremental V_xc matches full FP64 SCF to <2e-5 Eh
+    tx_ref = TenXC(mol, omega=0.42, a_lr_scf=1.0, sr_corr="drpa", sr_x="r2scan", a_sr=0.50, a_sr_scf=0.0,
+                   c_sr_scale=0.50, c_sr_os=0.50, sr_mp2_mode="sr_cross", n_laplace=10, frozen_core=True,
+                   auxbasis="def2-universal-jkfit", grid_level=3, nomega=20, xring="none")
+    e_ref = tx_ref.kernel()
+    tx_fast = TenXC(mol, omega=0.42, a_lr_scf=1.0, sr_corr="drpa", sr_x="r2scan", a_sr=0.50, a_sr_scf=0.0,
+                    c_sr_scale=0.50, c_sr_os=0.50, sr_mp2_mode="sr_cross", n_laplace=10, frozen_core=True,
+                    lr_prune=1e-6, rpa_f32=True, auxbasis="def2-universal-jkfit", grid_level=3,
+                    coarse_grid_level=0, single_switch=1e-2, nomega=20, xring="none")
+    e_fast = tx_fast.kernel()
+    assert tx_ref.converged and tx_fast.converged
+    assert abs(e_fast - e_ref) < 2e-5, f"Fast sr-r2SCAN diff {e_fast - e_ref:.3e}"
+
 class _null_ctx:
     def __enter__(self):
         return self

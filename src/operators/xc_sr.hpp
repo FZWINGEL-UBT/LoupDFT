@@ -11,7 +11,8 @@
 #pragma once
 #include <cmath>
 
-#include "core/types.hpp"
+#include "core/gpu_api.hpp"
+#include "operators/xc_r2scan_generated.hpp"
 
 namespace ldft::gto {
 
@@ -454,6 +455,161 @@ LDFT_HD inline void xcg_sr_pbe_c(double rho, double sigma, double mu, double bey
 LDFT_HD inline void xcg_sr_lda_c(double rho, double mu, double beyond_drpa_scale, double& e, double& d_rho) {
   double d_sig = 0.0;
   xcg_sr_pbe_c(rho, 0.0, mu, beyond_drpa_scale, e, d_rho, d_sig);
+}
+
+// Helper: HJS exchange enhancement factor F_x^{HJS}(s, nu) and dual derivatives (ds, dnu)
+// (Henderson, Janesko & Scuseria, J. Chem. Phys. 128, 194105 (2008), Eq. 36-43).
+LDFT_HD inline Dual2 hjs_fx_dual(double s_val, double nu_val) {
+  constexpr double kSqrtPi = 1.7724538509055160273;
+  constexpr double kA = 0.757211, kB = -0.106364, kC = -0.118649, kD = 0.609650;
+  constexpr double a2 = 0.0159941, a3 = 0.0852995, a4 = -0.160368, a5 = 0.152645, a6 = -0.0971263, a7 = 0.0422061;
+  constexpr double b1 = 5.33319, b2 = -12.4780, b3 = 11.0988, b4 = -5.11013, b5 = 1.71468, b6 = -0.610380,
+                   b7 = 0.307555, b8 = -0.0770547, b9 = 0.0334840;
+  const Dual2 s{s_val, 1.0, 0.0};
+  const Dual2 nu{nu_val, 0.0, 1.0};
+  const Dual2 s2 = s * s;
+  Dual2 zeta, sq_zeta;
+  if (s_val <= 50.0) {
+    const Dual2 num = ((((s * a7 + a6) * s + a5) * s + a4) * s + a3) * s + a2;
+    const Dual2 den = ((((((((s * b9 + b8) * s + b7) * s + b6) * s + b5) * s + b4) * s + b3) * s + b2) * s + b1) * s + 1.0;
+    const Dual2 R = num / den;
+    zeta = s2 * s2 * R;
+    sq_zeta = s2 * d2_sqrt(R);
+  } else {
+    const Dual2 one{1.0, 0.0, 0.0};
+    const Dual2 u = one / s;
+    const Dual2 num = ((((u * a2 + a3) * u + a4) * u + a5) * u + a6) * u + a7;
+    const Dual2 den = ((((((((u * 1.0 + b1) * u + b2) * u + b3) * u + b4) * u + b5) * u + b6) * u + b7) * u + b8) * u + b9;
+    zeta = num / den;
+    sq_zeta = d2_sqrt(zeta);
+  }
+  const Dual2 eta = zeta + kA;
+  const Dual2 lam = zeta + kD;
+  const Dual2 sq_eta = d2_sqrt(eta);
+  const Dual2 sq_lam = d2_sqrt(lam);
+  const Dual2 CF = (Dual2{kC, 0.0, 0.0}) - (1.0 / 27.0) * (s2 / (s2 * 0.25 + 1.0)) - 0.5 * zeta;
+  const Dual2 lam2 = lam * lam;
+  const Dual2 lam3 = lam2 * lam;
+  const Dual2 lam35 = lam3 * sq_lam;
+  const Dual2 EG = -0.4 * CF * lam - (4.0 / 15.0) * kB * lam2 - 1.2 * kA * lam3 -
+                   0.8 * kSqrtPi * lam35 - 2.4 * lam35 * (sq_zeta - sq_eta);
+  const Dual2 nu2 = nu * nu;
+  const Dual2 sq_l = d2_sqrt(lam + nu2);
+  const Dual2 sq_z = d2_sqrt(zeta + nu2);
+  const Dual2 sq_e = d2_sqrt(eta + nu2);
+  const Dual2 chi = nu / sq_l;
+  const Dual2 omc = lam / (sq_l * (nu + sq_l));
+  const Dual2 omc2 = omc * omc;
+  const Dual2 omc3 = omc2 * omc;
+  Dual2 term_log_z{0.0, 0.0, 0.0};
+  if (nu_val > 0.0 || zeta.v > 1e-28) term_log_z = 2.0 * zeta * d2_log((nu + sq_z) / (nu + sq_l));
+  const Dual2 term_log_e = 2.0 * eta * d2_log((nu + sq_e) / (nu + sq_l));
+  return Dual2{kA, 0.0, 0.0}
+      - (4.0 / 9.0) * (Dual2{kB, 0.0, 0.0} / lam) * omc
+      - (4.0 / 9.0) * (CF / lam2) * (0.5 * omc2 * (chi + 2.0))
+      - (8.0 / 9.0) * (EG / lam3) * (0.125 * omc3 * (Dual2{8.0, 0.0, 0.0} + 9.0 * chi + 3.0 * chi * chi))
+      - (2.0 * kA * nu) / (sq_z + sq_e)
+      + term_log_z - term_log_e;
+}
+
+// Unpolarized short-range meta-GGA r2SCAN exchange (TenXC v3 meta-GGA anchor):
+//   e_x^{sr-wr2SCAN}(rho, sigma, tau; mu) = e_x^{r2SCAN}(rho, sigma, tau) * [F_x^{HJS}(s, nu) / F_x^{HJS}(s, 0)].
+// Exact limits:
+//   (1) mu -> 0: exact full-range r2SCAN exchange (Furness et al., JPCL 11, 8208 (2020));
+//   (2) UEG (s = 0, alpha = 1): exact sr-LDA exchange (Toulouse-Savin-Flad 2004);
+//   (3) iso-orbital (alpha = 0) & non-covalent overlap (alpha > 1): preserves r2SCAN meta-GGA shell structure.
+LDFT_HD inline void xcg_sr_r2scan_x(double rho, double sigma, double tau, double mu,
+                                    double& e, double& d_rho, double& d_sigma, double& d_tau) {
+  e = d_rho = d_sigma = d_tau = 0.0;
+  if (rho <= 1e-20) return;
+  constexpr double kKfC = 3.0936677262801359310;  // (3 pi^2)^(1/3)
+  const double rho13 = cbrt(rho);
+  const double kF = kKfC * rho13;
+  const double denom_s2 = 4.0 * kF * kF * rho * rho;
+  const double smin = 1e-40 * denom_s2;
+  const double sig_eff = (sigma < smin) ? smin : sigma;
+  const double tau_w = sig_eff / (8.0 * rho);
+  const double tau_eff = (tau < tau_w) ? tau_w : tau;
+
+  double ex = 0.0, dr = 0.0, ds = 0.0, dt = 0.0;
+  xcg_r2scan_x(rho, sig_eff, tau_eff, ex, dr, ds, dt);
+  if (mu <= 0.0) {
+    e = ex;
+    d_rho = dr;
+    d_sigma = (sigma < smin) ? 0.0 : ds;
+    d_tau = (tau < tau_w) ? 0.0 : dt;
+    return;
+  }
+  const double s_raw = sqrt(sig_eff / denom_s2);
+  const double s_val = (s_raw < 1e-7) ? 1e-7 : s_raw;
+  const double nu_val = mu / kF;
+  const Dual2 fx_mu = hjs_fx_dual(s_val, nu_val);
+  const Dual2 fx_0 = hjs_fx_dual(s_val, 0.0);
+  const Dual2 att = fx_mu / fx_0;
+
+  const double ds_drho = -(4.0 / 3.0) * s_raw / rho;
+  const double dnu_drho = -nu_val / (3.0 * rho);
+  const double dA_drho = att.ds * ds_drho + att.dnu * dnu_drho;
+  const double dA_dsig = (att.ds / s_val) * (0.5 / denom_s2);
+
+  e = ex * att.v;
+  d_rho = dr * att.v + ex * dA_drho;
+  d_sigma = ((sigma < smin) ? 0.0 : ds) * att.v + ex * dA_dsig;
+  d_tau = ((tau < tau_w) ? 0.0 : dt) * att.v;
+}
+
+// Unpolarized complementary short-range meta-GGA r2SCAN correlation:
+//   e_c^{sr-r2SCAN}(rho, sigma, tau; mu) = e_c^{r2SCAN}(rho, sigma, tau) * eta(rs, mu),
+//   eta(rs, mu) = (1 - g_lr(rs, mu)) + beyond_drpa_scale * g_lr(rs, mu) * (1 - eps_c^dRPA(rs) / eps_c^PW92(rs)).
+// Exact limits:
+//   (1) mu -> 0: exact full-range r2SCAN correlation;
+//   (2) UEG (s = 0, alpha = 1): exact UEG sr-dRPA complement (beyond_drpa_scale = 1) or sr-LDA (0);
+//   (3) 1-electron iso-orbital (alpha = 0): e_c^{r2SCAN} == 0 => EXACT ZERO 1-electron self-correlation!
+LDFT_HD inline void xcg_sr_r2scan_c(double rho, double sigma, double tau, double mu, double beyond_drpa_scale,
+                                    double& e, double& d_rho, double& d_sigma, double& d_tau) {
+  e = d_rho = d_sigma = d_tau = 0.0;
+  if (rho <= 1e-20) return;
+  constexpr double kRsC = 0.62035049089940001667;  // (3 / (4 pi))^(1/3)
+  constexpr double kKfC = 3.0936677262801359310;   // (3 pi^2)^(1/3)
+  const double rho13 = cbrt(rho);
+  const double kF = kKfC * rho13;
+  const double smin = 4.0e-40 * kF * kF * rho * rho;
+  const double sig_eff = (sigma < smin) ? smin : sigma;
+  const double tau_w = sig_eff / (8.0 * rho);
+  const double tau_eff = (tau < tau_w) ? tau_w : tau;
+
+  double ec = 0.0, dr = 0.0, ds = 0.0, dt = 0.0;
+  xcg_r2scan_c_u(rho, sig_eff, tau_eff, ec, dr, ds, dt);
+  if (mu <= 0.0) {
+    e = ec;
+    d_rho = dr;
+    d_sigma = (sigma < smin) ? 0.0 : ds;
+    d_tau = (tau < tau_w) ? 0.0 : dt;
+    return;
+  }
+  const double rs = kRsC / rho13;
+  const double drs_drho = -rs / (3.0 * rho);
+  double g = 0.0, dg_drs = 0.0;
+  ueg_lr_drpa_frac(rs, mu, g, dg_drs);
+
+  double eta = 1.0 - g;
+  double deta_drs = -dg_drs;
+  if (beyond_drpa_scale != 0.0 && g > 0.0) {
+    double ec_pw, dec_pw, ec_rpa, dec_rpa;
+    pw92_g(rs, 0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294, 1.0, ec_pw, dec_pw);
+    pw92_g(rs, 0.031091, 0.082477, 5.1486, 1.6483, 0.23647, 0.20614, 0.75, ec_rpa, dec_rpa);
+    if (fabs(ec_pw) > 1e-25) {
+      const double ratio = 1.0 - ec_rpa / ec_pw;
+      const double dratio_drs = -(dec_rpa * ec_pw - ec_rpa * dec_pw) / (ec_pw * ec_pw);
+      eta += beyond_drpa_scale * g * ratio;
+      deta_drs += beyond_drpa_scale * (dg_drs * ratio + g * dratio_drs);
+    }
+  }
+  const double deta_drho = deta_drs * drs_drho;
+  e = ec * eta;
+  d_rho = dr * eta + ec * deta_drho;
+  d_sigma = ((sigma < smin) ? 0.0 : ds) * eta;
+  d_tau = ((tau < tau_w) ? 0.0 : dt) * eta;
 }
 
 }  // namespace ldft::gto

@@ -26,13 +26,19 @@ constexpr int kMaxGridCart = 28;  // Cartesian functions of an orbital shell (l 
 enum GtoXcKind : int {
   kGtoLda = 0,
   kGtoPbe = 1,
-  kGtoSrPbeDrpa = 2,  // TenXC-v3: CHG-PBE short-range exchange + UEG-exact sr-dRPA-PBE correlation
-  kGtoSrPbe = 3,      // CHG-PBE short-range exchange + pure sr-PBE correlation (for lr-dRPA + lr-SOSEX/AXK)
-  kGtoSrLda = 4,      // Savin/GAP short-range LDA exchange + UEG-exact sr-LDA-dRPA correlation
-  kGtoSrHjsDrpa = 5,  // Lever 1: HJS wPBE short-range exchange + UEG-exact sr-dRPA-PBE correlation
-  kGtoSrHjs = 6,      // Lever 1/2: HJS wPBE short-range exchange + pure sr-PBE correlation
+  kGtoSrPbeDrpa = 2,    // TenXC-v3: CHG-PBE short-range exchange + UEG-exact sr-dRPA-PBE correlation
+  kGtoSrPbe = 3,        // CHG-PBE short-range exchange + pure sr-PBE correlation (for lr-dRPA + lr-SOSEX/AXK)
+  kGtoSrLda = 4,        // Savin/GAP short-range LDA exchange + UEG-exact sr-LDA-dRPA correlation
+  kGtoSrHjsDrpa = 5,    // Lever 1: HJS wPBE short-range exchange + UEG-exact sr-dRPA-PBE correlation
+  kGtoSrHjs = 6,        // Lever 1/2: HJS wPBE short-range exchange + pure sr-PBE correlation
+  kGtoR2Scan = 7,       // Full-range meta-GGA r2SCAN (Furness et al., JPCL 11, 8208 (2020))
+  kGtoSrR2ScanDrpa = 8, // TenXC-v3 meta-GGA anchor: sr-wr2SCAN exchange + UEG-exact sr-r2SCAN-dRPA correlation
+  kGtoSrR2Scan = 9,     // TenXC-v3 meta-GGA anchor: sr-wr2SCAN exchange + pure sr-r2SCAN correlation
 };
 
+LDFT_HD inline bool is_gto_mgga(int kind) {
+  return kind == kGtoR2Scan || kind == kGtoSrR2ScanDrpa || kind == kGtoSrR2Scan;
+}
 struct GtoXc {
   int kind = kGtoPbe;
   double x_scale = 1.0, c_scale = 1.0;

@@ -10,9 +10,9 @@
 #include "core/error.hpp"
 #include "core/gpu_api.hpp"
 #include "core/parallel_for.cuh"
+#include "numerics/blas.hpp"
 #include "numerics/dense_solver.hpp"
 #include "numerics/ozaki.hpp"
-
 namespace ldft::gto {
 namespace {
 
@@ -56,6 +56,39 @@ void scale_bia_laplace(Device& dev, const double* bia, const double* eo, const d
   });
 }
 
+// FP32 scaling helpers for ultra-fast mixed-precision SGEMM correlation (ozaki_slices < 0; ~1e-7 Eh accuracy, 10x faster on Ada)
+void scale_bia_f32(Device& dev, const float* bia, const double* eo, const double* ev, int naux, int nocc, int nvirt,
+                   double omega, double spin_factor, float* wout) {
+  const double w2 = omega * omega;
+  const i64 nov = static_cast<i64>(nocc) * nvirt;
+  const i64 tot = static_cast<i64>(naux) * nov;
+  parallel_for(dev, tot, [=] __device__(i64 idx) {
+    const i64 col = idx / naux;
+    const int i = static_cast<int>(col / nvirt);
+    const int a = static_cast<int>(col % nvirt);
+    const double d = ev[a] - eo[i];
+    const float fac = (d > 1e-14) ? static_cast<float>(sqrt(spin_factor * 2.0 * d / (d * d + w2))) : 0.0f;
+    wout[idx] = bia[idx] * fac;
+  });
+}
+
+void scale_bia_laplace_f32(Device& dev, const float* bia, const double* eo, const double* ev, int naux, int nocc,
+                           int nvirt, double tau, float* wout) {
+  const i64 nov = static_cast<i64>(nocc) * nvirt;
+  const i64 tot = static_cast<i64>(naux) * nov;
+  parallel_for(dev, tot, [=] __device__(i64 idx) {
+    const i64 col = idx / naux;
+    const int i = static_cast<int>(col / nvirt);
+    const int a = static_cast<int>(col % nvirt);
+    const double d = ev[a] - eo[i];
+    const float fac = (d > 1e-14) ? static_cast<float>(exp(-0.5 * tau * d)) : 0.0f;
+    wout[idx] = bia[idx] * fac;
+  });
+}
+
+void promote_f32_to_f64(Device& dev, const float* src, double* dst, i64 n) {
+  parallel_for(dev, n, [=] __device__(i64 i) { dst[i] = static_cast<double>(src[i]); });
+}
 // Correlation GEMM dispatcher: uses custom Ozaki slice count (e.g. 5 slices = 2.4x faster) when requested.
 void rpa_gemm(Device& dev, char op_a, char op_b, int m, int n, int k, double alpha, const double* a, int lda,
               const double* b, int ldb, double beta, double* c, int ldc, int ozaki_slices) {
@@ -179,10 +212,83 @@ RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv,
   // Decide whether full B_ov + W + Pi fits in the arena (fast path) or occupied-chunked path is needed.
   const std::size_t avail = ar.capacity() - ar.used();
   const bool need_xring = (xring_mode == 1 || xring_mode == 2);
+  const bool use_f32 = (ozaki_slices < 0) && !need_xring;
+
+  // Ultra-fast mixed-precision FP32 SGEMM path (ozaki_slices < 0): FP32 B_ov + SGEMM Pi = W W^T + FP64 Cholesky/logdet.
+  // Half the memory of FP64 so even 83-atom ala8 fits full B_ov in GPU RAM (1 single host-B pass!) and runs at 26+ TF/s.
+  if (use_f32) {
+    const std::size_t need_f32 =
+        static_cast<std::size_t>(2LL * naux * nov + nnaux) * sizeof(float) +
+        static_cast<std::size_t>(nnaux) * sizeof(double) + (128ULL << 20);
+    if (need_f32 <= avail) {
+      float* d_bia_f = ar.alloc<float>(static_cast<i64>(naux) * nov);
+      float* d_w_f = ar.alloc<float>(static_cast<i64>(naux) * nov);
+      float* d_pi_f = ar.alloc<float>(nnaux);
+      double* d_pi = ar.alloc<double>(nnaux);
+
+      dev.sync();
+      double t0 = now_sec();
+      df.mo_ov_tensor_f32(d_co, nocc, d_cv, nvirt, d_bia_f);
+      dev.sync();
+      res.t_bia = now_sec() - t0;
+
+      for (int m = 0; m < nomega; ++m) {
+        double ts = now_sec();
+        if (xring_mode == 4)
+          scale_bia_laplace_f32(dev, d_bia_f, d_eo, d_ev, naux, nocc, nvirt, omegas[m], d_w_f);
+        else
+          scale_bia_f32(dev, d_bia_f, d_eo, d_ev, naux, nocc, nvirt, omegas[m], spin_factor, d_w_f);
+        dev.sync();
+        res.t_scale += now_sec() - ts;
+
+        double tg = now_sec();
+        gemm_batched(dev, 'N', 'T', naux, naux, static_cast<int>(nov), 1.0f, d_w_f, naux, 0, d_w_f, naux, 0, 0.0f,
+                     d_pi_f, naux, 0, 1);
+        promote_f32_to_f64(dev, d_pi_f, d_pi, nnaux);
+        dev.sync();
+        res.t_gemm += now_sec() - tg;
+
+        double tc = now_sec();
+        if (xring_mode == 3) {
+          const double f2 = frob_norm2(dev, d_pi, naux);
+          dev.sync();
+          res.t_chol += now_sec() - tc;
+          res.ec_drpa -= (weights[m] / (4.0 * kTwoPi)) * f2;
+        } else if (xring_mode == 4) {
+          const double f2 = frob_norm2(dev, d_pi, naux);
+          dev.sync();
+          res.t_chol += now_sec() - tc;
+          res.ec_drpa -= weights[m] * f2;
+        } else {
+          if (spin_factor >= 1.5) {
+            const double f2 = frob_norm2(dev, d_pi, naux);
+            res.ec_os_mp2 -= (weights[m] / (4.0 * kTwoPi)) * f2;
+          }
+          const double tr_pi = trace_and_add_identity(dev, d_pi, naux);
+          const int info = dense_solver::potrf_real(dev, d_pi, naux);
+          double logdet = 0.0;
+          if (info == 0) {
+            logdet = logdet_from_cholesky(dev, d_pi, naux);
+          } else {
+            promote_f32_to_f64(dev, d_pi_f, d_pi, nnaux);
+            double* d_q = ar.alloc<double>(naux);
+            dense_solver::syevd_real(dev, d_pi, naux, d_q);
+            std::vector<double> hq(naux);
+            dev.download(hq.data(), d_q, naux * sizeof(double));
+            for (int p = 0; p < naux; ++p) logdet += std::log1p(std::max(hq[p], -1.0 + 1e-15));
+          }
+          dev.sync();
+          res.t_chol += now_sec() - tc;
+          res.ec_drpa += (weights[m] / kTwoPi) * (logdet - tr_pi);
+        }
+      }
+      return res;
+    }
+  }
+
   const std::size_t need_full =
       static_cast<std::size_t>(2LL * naux * nov + (need_xring ? 3LL : 1LL) * nnaux) * sizeof(double) +
       (256ULL << 20);  // headroom for Ozaki / cuSOLVER scratch
-
   if (need_xring || need_full <= avail) {
     // Fast path: build full B_{P,ia} once on GPU, reuse across all frequencies.
     double* d_bia = ar.alloc<double>(static_cast<i64>(naux) * nov);

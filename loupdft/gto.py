@@ -316,7 +316,10 @@ class DensityFit:
         """K of any density matrix (D = D I^T; nao columns)."""
         return self.get_k_factors(dm, np.eye(self.nao))
 
-    _KINDS = {"lda": 0, "pbe": 1, "sr_pbe_drpa": 2, "sr_pbe": 3, "sr_lda": 4, "sr_hjs_drpa": 5, "sr_hjs": 6}
+    _KINDS = {
+        "lda": 0, "pbe": 1, "sr_pbe_drpa": 2, "sr_pbe": 3, "sr_lda": 4,
+        "sr_hjs_drpa": 5, "sr_hjs": 6, "r2scan": 7, "sr_r2scan_drpa": 8, "sr_r2scan": 9,
+    }
 
     def set_grid(self, coords, weights, block=0):
         """XC grid (Bohr), e.g. PySCF's grids.coords / grids.weights; block: points per chunk (0: the
