@@ -3418,3 +3418,29 @@ Progress, 10 Dec (all on main):
   within 7e-4 ppm of GPU4PySCF. Full suite on 5560080: 718 passed, 2 skipped (murphy).
 - Open: per fine cycle vxc 0.18 s (the V GEMM and the density product at FP64 peak); the 3c integrals of
   the GIAO terms (0.43 s); the AO kernel's spill; B3LYP; native grids; pair screening for large molecules.
+- Third round (11 Dec; 3d087a7 .. fdcfa09), all timed on murphy, shieldings unchanged to 2e-4 ppm:
+  - own skinny kernel for the density product Phi X (3d087a7: 0.072 -> 0.039 s per call); primitive pairs
+    with |K_ab c_a c_b| < 1e-15 skipped in the 3c kernel (5416340: build 3c 0.34 -> 0.27, GIAO 3c
+    0.53 -> 0.42 s on trillian);
+  - B in packed m >= n storage, K through per-block unpacking (2d4e02e): half the memory, so ala4
+    (43 atoms, nao 1064) fits a 20 GB card; half the fit_W product;
+  - single precision where errors are later corrected: K and the XC product in FP32 until max |[F, D]| <
+    1e-5 (24555ed, 9658c0b); after that incremental K and XC: K_ref and V_ref of the switch-point density in
+    FP64 once, later cycles add FP32 products of the change only (orbitals aligned by a polar rotation;
+    1563ce6, a8701e9); CPHF by FP32 CG plus FP64 iterative refinement with one FP64 apply (99fbb32,
+    c5910ad). Energies equal the FP64 SCF to 1e-10 Eh;
+  - cuBLAS's FP64 emulation (CUBLAS_FP64_EMULATED_FIXEDPOINT_MATH, modes 1-3) gave nothing on these
+    products (fit_W unchanged, eager mode much slower); our own Ozaki-I scheme instead (cbce19e,
+    numerics/ozaki.cu): eight 7-bit slices, one exact INT8 product per slice diagonal (8 per DGEMM),
+    INT8 211 TOP/s vs FP64 0.4 TF/s on the RTX 4000 Ada; on by default where the single/double ratio is
+    >= 16. Wins on square-ish products (fit_W, vxc_giao 1.29 -> 0.56 s, GIAO vk 0.49 -> 0.17 s on
+    caffeine), about even on products with ~50 columns (the slicing passes cost as much as the DGEMM).
+  Now (fdcfa09), shielding() PBE0/pcSseg-2:
+    alanine (13 atoms, nao 314)  4.21 -> 2.80 s   (GPU4PySCF 8.79 s)
+    caffeine (24 atoms, nao 644) 36.6 -> 17.3 s   (DF build 2.3, SCF 6.9, GIAO J/K 4.1 of which 3c 2.4,
+                                                   CPHF 1.7, GIAO XC 0.56)
+    ala4 (43 atoms, nao 1064)    181 -> ~60 s     (SCF 22.6, GIAO J/K 15.8 of which 3c 8.0, DF build 8.8)
+  Full suite on 99fbb32: 722 passed, 2 skipped. The GPU4PySCF-backed `device="gpu"` path runs out of
+  memory in jk_giao_df for caffeine (not the native path).
+- Open: the 3c Rys kernels (GIAO 3c is now the largest NMR item); the remaining FP64 skinny products;
+  B3LYP; native grids; pair screening for large molecules; the AO kernel's spill.
