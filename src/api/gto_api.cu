@@ -7,6 +7,7 @@
 #include "core/device.hpp"
 #include "loupdft_gto.h"
 #include "operators/gto_df.hpp"
+#include "operators/gto_ldf.hpp"
 #include "operators/gto_grid.hpp"
 #include "numerics/blas.hpp"
 #include "numerics/ozaki.hpp"
@@ -21,6 +22,7 @@ using namespace ldft;
 struct ldft_gto {
   std::unique_ptr<Device> dev;
   std::unique_ptr<gto::GtoDf> df;
+  std::unique_ptr<gto::GtoLdf> ldf;
   std::unique_ptr<gto::GtoGrid> grid;
   bool single = false;  // early SCF cycles: K and the XC product in FP32
   int xc_mode = 0;      // GtoGrid::set_mode
@@ -88,19 +90,76 @@ int ldft_gto_create(int nshell, const int* shell_int, const double* shell_dbl, c
   });
 }
 
+int ldft_gto_create_local(int nshell, const int* shell_int, const double* shell_dbl, const double* exps,
+                          const double* coefs, const double* c2s, int nao, int nauxshell, const int* aux_int,
+                          const double* aux_dbl, const double* aux_exps, const double* aux_coefs,
+                          const double* aux_c2s, int naux, double arena_gib, double rdom_bohr, double pair_cut,
+                          double lindep, ldft_gto** out) {
+  return guarded([&] {
+    auto g = std::make_unique<ldft_gto>();
+    g->dev = std::make_unique<Device>(static_cast<std::size_t>(arena_gib * (1ULL << 30)));
+    if (const char* emu = std::getenv("LOUPDFT_GTO_GEMM_EMU")) {
+      int mode = 0, bits = 0;
+      std::sscanf(emu, "%d,%d", &mode, &bits);
+      g->dev->set_gemm_emulation(mode, bits);
+      if (mode == 3) g->dev->calibrate_gemm_emulation();
+    }
+    g->orb = host_basis(nshell, shell_int, shell_dbl, exps, coefs, c2s, nao);
+    int nc = 0;
+    for (auto& x : g->orb.shells) {
+      x.cart = nc;
+      nc += (x.l + 1) * (x.l + 2) / 2;
+    }
+    const double rd = rdom_bohr > 0.0 ? rdom_bohr : gto::GtoLdf::kDefaultRdomBohr;
+    const double pc = pair_cut > 0.0 ? pair_cut : gto::GtoLdf::kDefaultPairCut;
+    const double ld = lindep > 0.0 ? lindep : gto::GtoLdf::kDefaultLindep;
+    g->ldf = std::make_unique<gto::GtoLdf>(*g->dev, g->orb,
+                                           host_basis(nauxshell, aux_int, aux_dbl, aux_exps, aux_coefs, aux_c2s, naux),
+                                           rd, pc, ld);
+    const i64 nn = static_cast<i64>(nao) * nao;
+    g->d_mat = g->dev->arena().alloc<double>(nn);
+    g->d_out = g->dev->arena().alloc<double>(nn);
+    *out = g.release();
+  });
+}
+
 void ldft_gto_free(ldft_gto* g) { delete g; }
 
 int ldft_gto_metric(ldft_gto* g, double* out) {
   return guarded([&] {
-    const std::vector<double> m = g->df->metric();
+    const std::vector<double> m = g->ldf ? g->ldf->metric() : g->df->metric();
     std::copy(m.begin(), m.end(), out);
   });
 }
 
 int ldft_gto_build_df(ldft_gto* g, const double* w) {
   return guarded([&] {
+    LDFT_REQUIRE(g->df, "gto: ldft_gto_build_df called on local DF handle");
     const int n = g->df->naux();
     g->df->build(std::vector<double>(w, w + static_cast<std::size_t>(n) * n));
+  });
+}
+
+int ldft_gto_build_ldf(ldft_gto* g, const double* w, const double* m) {
+  return guarded([&] {
+    LDFT_REQUIRE(g->ldf, "gto: ldft_gto_build_ldf called on dense DF handle");
+    const int n = g->ldf->naux();
+    const std::size_t nn = static_cast<std::size_t>(n) * n;
+    g->ldf->build(std::vector<double>(w, w + nn), std::vector<double>(m, m + nn));
+  });
+}
+
+int ldft_gto_fit_bytes(ldft_gto* g, unsigned long long* sparse_bytes, unsigned long long* dense_bytes) {
+  return guarded([&] {
+    if (g->ldf) {
+      *sparse_bytes = static_cast<unsigned long long>(g->ldf->sparse_bytes());
+      *dense_bytes = static_cast<unsigned long long>(g->ldf->dense_bytes());
+    } else {
+      const unsigned long long db =
+          static_cast<unsigned long long>(g->df->npair()) * g->df->naux() * sizeof(double);
+      *dense_bytes = db;
+      *sparse_bytes = g->df->direct() ? 0ULL : db;
+    }
   });
 }
 
@@ -129,8 +188,9 @@ int ldft_gto_eigh(ldft_gto* g, int n, const double* f, const double* s, double* 
 
 int ldft_gto_coulomb_defer(ldft_gto* g, const double* d, int* deferred) {
   return guarded([&] {
-    const i64 nn = static_cast<i64>(g->df->nao()) * g->df->nao();
     *deferred = 0;
+    if (g->ldf) return;
+    const i64 nn = static_cast<i64>(g->df->nao()) * g->df->nao();
     if (g->df->b_device_cols() >= g->df->naux()) return;
     g->dev->upload(g->d_mat, d, nn * sizeof(double));
     *deferred = g->df->coulomb_defer(g->d_mat) ? 1 : 0;
@@ -139,6 +199,7 @@ int ldft_gto_coulomb_defer(ldft_gto* g, const double* d, int* deferred) {
 
 int ldft_gto_coulomb_take(ldft_gto* g, double* j) {
   return guarded([&] {
+    LDFT_REQUIRE(g->df, "gto: coulomb_take not supported in local DF");
     const i64 nn = static_cast<i64>(g->df->nao()) * g->df->nao();
     g->df->coulomb_take(g->d_out);
     g->dev->download(j, g->d_out, nn * sizeof(double));
@@ -147,15 +208,19 @@ int ldft_gto_coulomb_take(ldft_gto* g, double* j) {
 
 int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j) {
   return guarded([&] {
-    const i64 nn = static_cast<i64>(g->df->nao()) * g->df->nao();
+    const int n = g->orb.nsph;
+    const i64 nn = static_cast<i64>(n) * n;
     g->dev->upload(g->d_mat, d, nn * sizeof(double));
-    g->df->coulomb(g->d_mat, g->d_out);
+    if (g->ldf) g->ldf->coulomb(g->d_mat, g->d_out);
+    else g->df->coulomb(g->d_mat, g->d_out);
     g->dev->download(j, g->d_out, nn * sizeof(double));
   });
 }
 
 int ldft_gto_set_b_device_cols(ldft_gto* g, int ndev) {
-  return guarded([&] { g->df->set_b_device_cols(ndev); });
+  return guarded([&] {
+    if (g->df) g->df->set_b_device_cols(ndev);
+  });
 }
 
 int ldft_gto_exchange_local(ldft_gto* g, const double* l, int nocc, int ngroup, const int* noff, const int* nidx,
@@ -173,15 +238,20 @@ int ldft_gto_exchange_local(ldft_gto* g, const double* l, int nocc, int ngroup, 
 }
 
 int ldft_gto_set_work_host(ldft_gto* g, int on) {
-  return guarded([&] { g->df->set_work_host(on != 0); });
+  return guarded([&] {
+    if (g->ldf) g->ldf->set_work_host(on != 0);
+    else g->df->set_work_host(on != 0);
+  });
 }
 
 int ldft_gto_set_direct(ldft_gto* g, int on) {
-  return guarded([&] { g->df->set_direct(on != 0); });
+  return guarded([&] {
+    if (g->df) g->df->set_direct(on != 0);
+  });
 }
 
 int ldft_gto_b_device_cols(ldft_gto* g, int* ndev) {
-  return guarded([&] { *ndev = g->df->b_device_cols(); });
+  return guarded([&] { *ndev = g->df ? g->df->b_device_cols() : 0; });
 }
 
 int ldft_gpu_mem_info(double* free_gib, double* total_gib) {
@@ -195,7 +265,8 @@ int ldft_gpu_mem_info(double* free_gib, double* total_gib) {
 
 int ldft_gto_set_exchange_single(ldft_gto* g, int on) {
   return guarded([&] {
-    g->df->set_exchange_single(on != 0);
+    if (g->ldf) g->ldf->set_exchange_single(on != 0);
+    else g->df->set_exchange_single(on != 0);
     g->single = on != 0;
   });
 }
@@ -232,32 +303,36 @@ int ldft_gto_set_xc_mode(ldft_gto* g, int mode) {
 
 int ldft_gto_set_exchange_right(ldft_gto* g, const double* y, int ncol) {
   return guarded([&] {
-    const int n = g->df->nao();
-    g->df->reserve_exchange_right(ncol);  // persistent: before the scratch scope
+    const int n = g->orb.nsph;
+    if (g->ldf) g->ldf->reserve_exchange_right(ncol);
+    else g->df->reserve_exchange_right(ncol);
     ArenaScope sc(g->dev->arena());
     double* dy = g->dev->arena().alloc<double>(static_cast<i64>(n) * ncol);
     g->dev->upload(dy, y, static_cast<i64>(n) * ncol * sizeof(double));
-    g->df->set_exchange_right(dy, ncol);
+    if (g->ldf) g->ldf->set_exchange_right(dy, ncol);
+    else g->df->set_exchange_right(dy, ncol);
   });
 }
 
 int ldft_gto_exchange_right(ldft_gto* g, const double* x, int nset, int anti, double* k) {
   return guarded([&] {
-    const int n = g->df->nao();
+    const int n = g->orb.nsph;
     const i64 nn = static_cast<i64>(n) * n;
+    const int rcols = g->ldf ? g->ldf->exchange_right_cols() : g->df->exchange_right_cols();
     ArenaScope sc(g->dev->arena());
-    const i64 nx = static_cast<i64>(n) * g->df->exchange_right_cols() * nset;
+    const i64 nx = static_cast<i64>(n) * rcols * nset;
     double* dx = g->dev->arena().alloc<double>(nx);
     double* dk = g->dev->arena().alloc<double>(nn * nset);
     g->dev->upload(dx, x, nx * sizeof(double));
-    g->df->exchange_right(dx, nset, dk, anti != 0);
+    if (g->ldf) g->ldf->exchange_right(dx, nset, dk, anti != 0);
+    else g->df->exchange_right(dx, nset, dk, anti != 0);
     g->dev->download(k, dk, nn * nset * sizeof(double));
   });
 }
 
 int ldft_gto_exchange(ldft_gto* g, const double* x, const double* y, int ncol, double* k) {
   return guarded([&] {
-    const int n = g->df->nao();
+    const int n = g->orb.nsph;
     const i64 nn = static_cast<i64>(n) * n;
     ArenaScope sc(g->dev->arena());
     double* dx = g->dev->arena().alloc<double>(static_cast<i64>(n) * ncol);
@@ -265,7 +340,8 @@ int ldft_gto_exchange(ldft_gto* g, const double* x, const double* y, int ncol, d
     g->dev->upload(dx, x, static_cast<i64>(n) * ncol * sizeof(double));
     if (dy != dx) g->dev->upload(dy, y, static_cast<i64>(n) * ncol * sizeof(double));
     g->dev->zero(g->d_out, nn * sizeof(double));
-    g->df->exchange(dx, dy, ncol, g->d_out);
+    if (g->ldf) g->ldf->exchange(dx, dy, ncol, g->d_out);
+    else g->df->exchange(dx, dy, ncol, g->d_out);
     g->dev->download(k, g->d_out, nn * sizeof(double));
   });
 }
@@ -284,7 +360,7 @@ int ldft_gto_vxc(ldft_gto* g, int kind, double x_scale, double c_scale, const do
                  double* v, double* exc, double* nelec) {
   return guarded([&] {
     LDFT_REQUIRE(g->grid, "gto: no grid");
-    const int n = g->df->nao();
+    const int n = g->orb.nsph;
     const i64 nn = static_cast<i64>(n) * n;
     ArenaScope sc(g->dev->arena());
     double* dx = g->dev->arena().alloc<double>(static_cast<i64>(n) * ncol);
@@ -304,7 +380,7 @@ int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, con
                       int ncol, double* v) {
   return guarded([&] {
     LDFT_REQUIRE(g->grid, "gto: no grid");
-    const int n = g->df->nao();
+    const int n = g->orb.nsph;
     const i64 nn = static_cast<i64>(n) * n;
     ArenaScope sc(g->dev->arena());
     double* dv = g->dev->arena().alloc<double>(3 * nn);
@@ -320,7 +396,7 @@ int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, con
 int ldft_gto_giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres, double* vj,
                      double* vk) {
   return guarded([&] {
-    const int n = g->df->nao();
+    const int n = g->orb.nsph;
     const i64 nn = static_cast<i64>(n) * n;
     ArenaScope sc(g->dev->arena());
     auto& ar = g->dev->arena();
@@ -329,7 +405,8 @@ int ldft_gto_giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, c
     double* dvk = ar.alloc<double>(3 * nn);
     g->dev->upload(dco, co, static_cast<i64>(n) * nocc * sizeof(double));
     g->dev->upload(g->d_mat, d, nn * sizeof(double));
-    g->df->giao_jk(dco, nocc, g->d_mat, std::vector<double>(centres, centres + 3LL * n), dvj, dvk);
+    if (g->ldf) g->ldf->giao_jk(dco, nocc, g->d_mat, std::vector<double>(centres, centres + 3LL * n), dvj, dvk);
+    else g->df->giao_jk(dco, nocc, g->d_mat, std::vector<double>(centres, centres + 3LL * n), dvj, dvk);
     g->dev->download(vj, dvj, 3 * nn * sizeof(double));
     g->dev->download(vk, dvk, 3 * nn * sizeof(double));
   });

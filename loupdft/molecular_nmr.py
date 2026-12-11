@@ -572,7 +572,7 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
     (PySCF).
     scf_options (native only): NativeRKS settings over the defaults below, e.g. {"max_cycle": 200,
     "level_shift": 0.3, "damping": 0.5, "damp_cycles": 10, "diis_space": 12, "conv_tol_grad": 1e-6,
-    "verbose": True} for a molecule that does not converge.
+    "fit_method": "local", "verbose": True}.
     Returns (sigma (natm, 3, 3), iso (natm,)), and the mean field with return_mf."""
     from pyscf import gto
 

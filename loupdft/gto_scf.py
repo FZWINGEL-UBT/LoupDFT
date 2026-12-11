@@ -26,7 +26,7 @@ class NativeRKS:
     def __init__(self, mol, xc="pbe0", auxbasis="def2-universal-jkfit", grid_level=3, conv_tol=1e-10,
                  max_cycle=100, verbose=False, conv_tol_grad=None, coarse_grid_level=None, coarse_switch=1e-4,
                  single_switch=None, level_shift=0.0, damping=0.0, damp_cycles=0, diis_space=8, diis_start=1,
-                 k_local=None):
+                 k_local=None, fit_method=None, ldf_rdom=None, ldf_pcut=None):
         key = xc.lower().replace(" ", "")
         if key not in FUNCTIONALS:
             raise NotImplementedError(f"functional {xc} (native: {', '.join(FUNCTIONALS)})")
@@ -51,6 +51,9 @@ class NativeRKS:
         # cycle (FP32 in the single phase), instead of K_ref + the single-precision change (env LOUPDFT_GTO_LOCAL_K)
         env_kl = os.environ.get("LOUPDFT_GTO_LOCAL_K")
         self.k_local = k_local if k_local is not None else (float(env_kl) if env_kl else None)
+        # opt-in: local density fitting (sparse 3c tensor, O(N^2) memory; env LOUPDFT_GTO_FIT=local)
+        self.fit_method = fit_method if fit_method is not None else os.environ.get("LOUPDFT_GTO_FIT", "dense")
+        self.ldf_rdom, self.ldf_pcut = ldf_rdom, ldf_pcut
         # after the single phase: K = K(C_r) (double, once) + single-precision K of the change (see _k_of)
         self._kref = None
         self._kref_pending = False
@@ -78,7 +81,8 @@ class NativeRKS:
             self.coarse_grids.level = self.coarse_grid_level
             self.coarse_grids.build()
         t1 = time.perf_counter()
-        self.fit = DensityFit(mol, self.auxmol)
+        self.fit = DensityFit(mol, self.auxmol, fit_method=self.fit_method,
+                              ldf_rdom=self.ldf_rdom, ldf_pcut=self.ldf_pcut)
         self._on_grid = None
         if self.kind is not None:
             self._use_grid(self.coarse_grids or self.grids)
@@ -148,7 +152,7 @@ class NativeRKS:
         (B C_r cached); later ones align co to C_r (co U, U the polar factor of co^T S C_r: the same density),
         Delta = co U - C_r, and add K(Delta, C_r) + its transpose + K(Delta, Delta) in single precision: errors
         ~1e-7 |Delta| instead of ~1e-7 |K|."""
-        if self.k_local and self.fit.b_device_cols >= self.fit.naux and not self.fit.direct:
+        if self.k_local and self.fit.fit_method == "dense" and self.fit.b_device_cols >= self.fit.naux and not self.fit.direct:
             return self.fit.get_k_local(co, self.k_local)
         if self._kref_pending and co.shape[1] == self.mol.nelectron // 2:
             self._kref_pending = False
