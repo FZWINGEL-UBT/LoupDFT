@@ -3458,6 +3458,14 @@ Progress, 10 Dec (all on main):
   K FP64 `1165 -> 5455 ms`, FP32 `127 -> 1068 ms`): diffuse `pcSseg-2` fills `mean_nb/nao = 0.98-1.00`,
   `mean_nm/nao = 1.00`, per-group re-gathers and `ng` separate `nm x nm` GEMMs multiply `T @ T^T` work, and
   `k_local` bypasses incremental FP32; kept opt-in.
+- Opt-in seminumerical exchange (`COSX / sn-K`, `dead21c`, `src/operators/gto_snk.{hpp,cu}`): grid evaluation in
+  Cartesian AOs with analytic 1/r potential integrals (`GtoSnK`, Neese et al., Chem. Phys. 356, 98 (2009);
+  overlap fitting `Q = S S_num^-1`, Izsak & Neese, J. Chem. Phys. 135, 144105 (2011); screening Helmich-Paris
+  et al., J. Chem. Phys. 155, 104109 (2021) / Laqua et al., JCTC 16, 2046 (2020)) for SCF and CPHF exchange
+  while keeping `giao_jk` on dense DF (`NativeRKS(k_method="cosx")` / `LOUPDFT_GTO_K=cosx`). Timed on `trillian`
+  (RTX A4000 `sm_86`, PBE0/pcSseg-2, `def2-universal-jkfit`, grid 3): caffeine L0 `12.59 s` (`<=0.052 ppm`), L1
+  `20.75 s` (`<=0.007 ppm`); ala4 L0 `39.95 s` vs DF `42.78 s` (`<=0.052 ppm`), L1 `61.13 s` (`<=0.010 ppm`);
+  measured K scaling `O(N^1.67)` vs DF `O(N^3.28)`. Default `k_method=None`/`"df"` unchanged.
 - Open: the 3c Rys kernels (GIAO 3c is now the largest NMR item); the remaining FP64 skinny products;
   B3LYP; native grids; pair screening for large molecules; the AO kernel's spill.
 
