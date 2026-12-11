@@ -3550,3 +3550,14 @@ one GPU (leto, 11 Dec; with the k-point and NMR tests 25 passed; single-GPU regr
 The HIP build of the branch compiles for gfx90a, gfx942 and gfx1100. Next in B: the subspace products
 X^H Y over plane-wave slices (local GEMM + allreduce of nb x nb) and the rotations X C over row slices,
 which take over from the transforms as the cost beyond a few hundred atoms.
+
+**11 Dec 2026: stage B, second step (Gram products `A^H B` row-split across plane waves).** In `wave_gemm`,
+when `op_a == 'C'` and the contracted dimension `k` equals `npw_pad` (and `m n k batch >= 2^24`, or all calls
+under `gpu_split_rows=2` for tests; `0` disables), each rank computes its plane-wave slice
+`[k r / G, k (r + 1) / G)` into scratch and sums the `m x n` blocks via `Comm::allreduce_device` (extended to
+`float` as well as `double`). The row split is armed on `Device` for band-split groups, paused outside
+`System::on_ranks` and inside `Hamiltonian::split_bands` (where ranks hold different bands), and cleared on
+`Device::release` so pooled devices never retain a dangling `Comm*`. `tests/test_multi_gpu.py` (26 passed in
+21.1 s on leto, exercising `gpu_split_rows=2` across real/complex Gamma, spin, Davidson, ChefSI, ultrasoft,
+plus `gpu_split_rows=0`) and the single-GPU regression subset (132 passed in 342.7 s on leto) all pass. Next
+in B: the rotations `X C` (`op_a == 'N'`, `m == npw_pad`) over plane-wave row slices.

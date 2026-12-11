@@ -205,15 +205,17 @@ def _gamma(case):
 
 BAND_CASES = {
     # real wavefunctions on the half sphere (two bands to a transform), mixed-precision LOBPCG
-    "sio_real": ("sio", {}),
+    "sio_real": ("sio", dict(gpu_split_rows=2)),
     # complex wavefunctions at Gamma
-    "sio_complex": ("sio", dict(real_gamma=0)),
+    "sio_complex": ("sio", dict(real_gamma=0, gpu_split_rows=2)),
     # spin: two channels per band range
-    "sio_spin": ("sio", dict(nspin=2, smearing="gaussian")),
-    "sio_davidson": ("sio", dict(real_gamma=0, eigensolver="davidson", precision="double")),
-    "sio_chefsi": ("sio", dict(eigensolver="chefsi")),
+    "sio_spin": ("sio", dict(nspin=2, smearing="gaussian", gpu_split_rows=2)),
+    "sio_davidson": ("sio", dict(real_gamma=0, eigensolver="davidson", precision="double", gpu_split_rows=2)),
+    "sio_chefsi": ("sio", dict(eigensolver="chefsi", gpu_split_rows=2)),
     # ultrasoft on a dual grid, smearing
-    "au2_us": ("au2_us", {}),
+    "au2_us": ("au2_us", dict(gpu_split_rows=2)),
+    # the transforms split, the Gram products whole on every rank
+    "sio_real_no_rows": ("sio", dict(gpu_split_rows=0)),
 }
 
 

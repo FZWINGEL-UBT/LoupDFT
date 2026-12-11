@@ -16,6 +16,8 @@
 
 namespace ldft {
 
+class Comm;
+
 class Device {
  public:
   static constexpr int kReduceBlocks = 1024;  // blocks of a device reduction (fixed: deterministic sums)
@@ -90,6 +92,13 @@ class Device {
   double gemm_emulation_work() const { return emu_min_work_; }
   void set_gemm_emulation_work(double work) { emu_min_work_ = work; }
   int gemm_emulation_mode() const { return emu_mode_; }
+ private:
+  Comm* row_split_ = nullptr;
+  long long row_split_rows_ = 0;
+  double row_split_min_ = 0.0;
+  bool row_split_paused_ = false;
+
+ public:
   int gemm_emulation_bits() const { return emu_bits_; }
   // Around a double-precision product of `work` real multiplications (mode 3; nothing otherwise).
   bool begin_gemm(double work) const;
@@ -99,6 +108,24 @@ class Device {
   int compute_capability() const { return cc_; }
   // The GPU's ordinal (the device that was current when this Device was made).
   int id() const { return id_; }
+  // Several GPUs holding the same wavefunctions (PLAN.md section 15, stage B): wave_gemm's products
+  // A^H B over the `rows` plane-wave coefficients take this rank's share of the rows and sum the result
+  // over the group. Every rank must then make the same such calls; pause_row_split while ranks run
+  // different work (a band-split product). Null: off.
+  // (min_work: products with fewer m n k batch multiply-adds stay whole on every rank)
+  void set_row_split(Comm* c, long long rows, double min_work) {
+    row_split_ = c;
+    row_split_rows_ = rows;
+    row_split_min_ = min_work;
+  }
+  double row_split_min() const { return row_split_min_; }
+  Comm* row_split() const { return row_split_paused_ ? nullptr : row_split_; }
+  long long row_split_rows() const { return row_split_rows_; }
+  bool pause_row_split(bool p) {
+    const bool was = row_split_paused_;
+    row_split_paused_ = p;
+    return was;
+  }
   // Single- over double-precision throughput (2 on an A100 or H100, 64 on Ada and Blackwell desktop parts).
   int fp64_ratio() const { return fp64_ratio_; }
   // Make this the calling thread's current device (for work queued from another host thread).

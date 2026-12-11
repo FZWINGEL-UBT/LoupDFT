@@ -37,7 +37,7 @@ bool build_time_key(const std::string& key) {
                                       "fft_prune", "fft_fused", "sym_orbits", "xc_orbits", "rho_real_fft", "table_cache", "search_metric",
                                       "conj_reuse", "tail_metric", "tail_gram", "fft_coop", "tail_rot",
                                       "tail_ortho", "paw_device", "paw_device_share", "rs_projectors", "rs_mask", "hubbard_projectors", "nmr",
-                                      "gpus", "ngpu", "gpu_split"};
+                                      "gpus", "ngpu", "gpu_split", "gpu_split_rows"};
   for (const char* n : names)
     if (key == n) return true;
   return key.rfind("hubbard_u:", 0) == 0 || key.rfind("hubbard_shell:", 0) == 0;
@@ -184,6 +184,7 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "chefsi_degree") params.chefsi_degree = v;
   else if (key == "tau_gradient_form") params.tau_gradient_form = v;
   else if (key == "real_gamma") params.real_gamma = v;
+  else if (key == "gpu_split_rows") params.gpu_split_rows = v;
   else if (key == "fp32_ritz") params.fp32_ritz = v;
   else if (key == "dual_grid") params.dual_grid = static_cast<int>(v);
   else if (key == "nmr_dual") params.nmr_dual = static_cast<int>(v);
@@ -455,7 +456,18 @@ void System::on_ranks(const std::function<void(System&)>& f) {
     return;
   }
   for (auto& p : peers) p->params = params;  // (the parameters that may change after commit)
-  rank_threads->run([&](int r) { f(rank_system(r)); });
+  rank_threads->run([&](int r) {
+    // (band split: wave_gemm's row split is live while every rank runs the same call)
+    System& s = rank_system(r);
+    const bool was = s.dev->pause_row_split(false);
+    try {
+      f(s);
+    } catch (...) {
+      s.dev->pause_row_split(was);
+      throw;
+    }
+    s.dev->pause_row_split(was);
+  });
 }
 
 std::vector<double> System::own_channels(const std::vector<double>& v, int per) const {
@@ -605,6 +617,8 @@ void System::commit_rank() {
   const std::size_t arena_bytes =
       params.arena_mb > 0.0 ? static_cast<std::size_t>(params.arena_mb * 1048576.0) : estimate_arena_bytes();
   dev.reset(Device::acquire(arena_bytes));
+  dev->set_row_split(nullptr, 0, 0.0);  // (set below for a band-split group)
+  dev->pause_row_split(false);
   dev->profiler().enabled = params.profile != 0;
   if (params.gemm_emulation) {
     const bool per_product = params.gemm_emulation == 3;
@@ -841,6 +855,10 @@ void System::commit_rank() {
   if (windows) scf_driver->set_kwindows(kwindows.get());
   if (band_split) {
     scf_ham().set_band_split(comm);
+    if (params.gpu_split_rows) {  // the Gram products over row slices, live inside on_ranks only
+      dev->set_row_split(comm, scf_ham().basis().npw_pad(), params.gpu_split_rows >= 2 ? 0.0 : double(1 << 24));
+      dev->pause_row_split(true);
+    }
     scf_driver->set_band_comm(comm);
   } else if (comm) {
     // several GPUs: the plane waves of every k-point (the random start's stream), the solvers' slice

@@ -69,6 +69,10 @@ class Comm {
   // Device data on this rank's stream: summed over the ranks (n doubles), or root's copy. Stream-ordered:
   // the result is there for later work on the device's stream (and for its downloads).
   void allreduce_device(double* d, i64 n);
+  void allreduce_device(float* d, i64 n);
+  // (the two above; public only because device lambdas may not sit in private members)
+  template <class T>
+  void allreduce_device_impl(T* d, i64 n, int nccl_type);
   void broadcast_device(double* d, i64 n, int root = 0);
   // Device all-gather in place: every rank passes its own buffer `d` of the same layout and the same list of
   // byte segments, segment i written by rank owner[i]; afterwards every rank's buffer holds every segment

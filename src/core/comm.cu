@@ -26,7 +26,7 @@ using nccl_broadcast_t = int (*)(const void*, void*, std::size_t, int, int, nccl
 using nccl_destroy_t = int (*)(ncclComm_t);
 using nccl_error_t = const char* (*)(int);
 using nccl_group_t = int (*)();
-constexpr int kNcclInt8 = 0, kNcclFloat64 = 8, kNcclSum = 0;
+constexpr int kNcclInt8 = 0, kNcclFloat32 = 7, kNcclFloat64 = 8, kNcclSum = 0;
 
 struct NcclLib {
   void* handle = nullptr;
@@ -297,12 +297,13 @@ double* Comm::scratch(std::size_t n) {
   return scratch_;
 }
 
-void Comm::allreduce_device(double* d, i64 n) {
+template <class T>
+void Comm::allreduce_device_impl(T* d, i64 n, int nccl_type) {
   CommGroup& g = *g_;
   if (g.n == 1 || n <= 0) return;
   if (!g.device_ready) setup_device();
   if (g.lib) {
-    const int st = g.lib->all_reduce(d, d, static_cast<std::size_t>(n), kNcclFloat64, kNcclSum, g.nccl[rank_],
+    const int st = g.lib->all_reduce(d, d, static_cast<std::size_t>(n), nccl_type, kNcclSum, g.nccl[rank_],
                                      dev_->stream());
     LDFT_REQUIRE(st == 0, g.backend << " all-reduce failed: " << (g.lib->error ? g.lib->error(st) : "?"));
     return;
@@ -319,15 +320,15 @@ void Comm::allreduce_device(double* d, i64 n) {
   const gpuStream_t s = dev_->stream();
   const int me = dev_->id();
   if (cn > 0) {
-    double* acc = scratch(2 * static_cast<std::size_t>(cn));
-    double* stage = acc + cn;
+    T* acc = reinterpret_cast<T*>(scratch(2 * static_cast<std::size_t>(cn)));
+    T* stage = acc + cn;
     for (int q = 0; q < g.n; ++q) {
-      const double* src = static_cast<const double*>(g.slot[q]) + c0;
-      double* dst = q == 0 ? acc : stage;
-      LDFT_CUDA(gpuMemcpyPeerAsync(dst, me, src, g.gpu[q], cn * sizeof(double), s));
+      const T* src = static_cast<const T*>(g.slot[q]) + c0;
+      T* dst = q == 0 ? acc : stage;
+      LDFT_CUDA(gpuMemcpyPeerAsync(dst, me, src, g.gpu[q], cn * sizeof(T), s));
       if (q > 0) parallel_for(*dev_, cn, [=] __device__(i64 i) { acc[i] += stage[i]; });
     }
-    LDFT_CUDA(gpuMemcpyAsync(d + c0, acc, cn * sizeof(double), gpuMemcpyDeviceToDevice, s));
+    LDFT_CUDA(gpuMemcpyAsync(d + c0, acc, cn * sizeof(T), gpuMemcpyDeviceToDevice, s));
   }
   dev_->sync();
   barrier();
@@ -335,12 +336,15 @@ void Comm::allreduce_device(double* d, i64 n) {
     if (q == rank_) continue;
     const i64 q0 = lo(q), qn = lo(q + 1) - q0;
     if (qn > 0)
-      LDFT_CUDA(gpuMemcpyPeerAsync(d + q0, me, static_cast<const double*>(g.slot[q]) + q0, g.gpu[q],
-                                   qn * sizeof(double), s));
+      LDFT_CUDA(gpuMemcpyPeerAsync(d + q0, me, static_cast<const T*>(g.slot[q]) + q0, g.gpu[q],
+                                   qn * sizeof(T), s));
   }
   dev_->sync();
   barrier();  // (no rank changes its buffer before the others have read it)
 }
+
+void Comm::allreduce_device(double* d, i64 n) { allreduce_device_impl(d, n, kNcclFloat64); }
+void Comm::allreduce_device(float* d, i64 n) { allreduce_device_impl(d, n, kNcclFloat32); }
 
 void Comm::broadcast_device(double* d, i64 n, int root) {
   CommGroup& g = *g_;

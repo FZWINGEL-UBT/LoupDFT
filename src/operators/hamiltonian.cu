@@ -960,6 +960,7 @@ bool Hamiltonian::split_bands(const Cplx<R>* x, Cplx<R>* out, int nband, F&& f) 
   auto lo = [&](int q) { return static_cast<int>(static_cast<long long>(nband) * q / g); };
   const int b0 = lo(r), m = lo(r + 1) - b0;
   in_split_ = true;
+  const bool rows_paused = dev_.pause_row_split(true);  // (the ranks' products differ from here on)
   try {
     if (ks_n == 1) {
       f(x + b0 * npw, out + b0 * npw, m);
@@ -976,9 +977,11 @@ bool Hamiltonian::split_bands(const Cplx<R>* x, Cplx<R>* out, int nband, F&& f) 
     }
   } catch (...) {
     in_split_ = false;
+    dev_.pause_row_split(rows_paused);
     throw;
   }
   in_split_ = false;
+  dev_.pause_row_split(rows_paused);
   std::vector<Comm::Segment> seg;
   for (int ks = 0; ks < ks_n; ++ks)
     for (int q = 0; q < g; ++q)

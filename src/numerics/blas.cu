@@ -1,5 +1,6 @@
 #include "numerics/blas.hpp"
 
+#include "core/comm.hpp"
 #include "core/gpu_api.hpp"
 
 #include "core/error.hpp"
@@ -67,6 +68,34 @@ template <class R>
 void wave_gemm(Device& dev, bool real, char op_a, char op_b, int m, int n, int k, Cplx<R> alpha, const Cplx<R>* a,
                int lda, i64 stride_a, const Cplx<R>* b, int ldb, i64 stride_b, Cplx<R> beta, Cplx<R>* c, int ldc,
                i64 stride_c, int batch) {
+  // several GPUs on the same wavefunctions: this rank's rows of A^H B, summed over the group (Device::set_row_split;
+  // small products stay whole, where the sum would cost more than it saves)
+  if (Comm* rs = dev.row_split(); rs && op_a == 'C' && k == dev.row_split_rows() && m > 0 && n > 0 && batch > 0 &&
+                                  static_cast<double>(m) * n * k * batch >= dev.row_split_min()) {
+    const int g = rs->size(), r = rs->rank();
+    const int k0 = static_cast<int>(static_cast<long long>(k) * r / g);
+    const int k1 = static_cast<int>(static_cast<long long>(k) * (r + 1) / g);
+    const i64 st = static_cast<i64>(m) * n;
+    ArenaScope scope(dev.arena());
+    Cplx<R>* t = dev.arena().alloc<Cplx<R>>(static_cast<i64>(batch) * st);
+    const bool was = dev.pause_row_split(true);
+    try {
+      wave_gemm(dev, real, op_a, op_b, m, n, k1 - k0, alpha, a + k0, lda, stride_a, b + k0, ldb, stride_b,
+                Cplx<R>{R(0), R(0)}, t, m, st, batch);
+    } catch (...) {
+      dev.pause_row_split(was);
+      throw;
+    }
+    dev.pause_row_split(was);
+    rs->allreduce_device(reinterpret_cast<R*>(t), 2 * static_cast<i64>(batch) * st);
+    const bool keep = beta.re != 0 || beta.im != 0;
+    parallel_for(dev, static_cast<i64>(batch) * st, [=] __device__(i64 i) {
+      const i64 bt = i / st, e = i % st;
+      Cplx<R>& out = c[bt * stride_c + (e / m) * ldc + e % m];
+      out = keep ? t[i] + beta * out : t[i];
+    });
+    return;
+  }
   if (!real) {
     gemm_batched(dev, op_a, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, batch);
     return;

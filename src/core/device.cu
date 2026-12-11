@@ -111,6 +111,9 @@ Device* Device::acquire(std::size_t arena_bytes) {
 
 void Device::release(Device* d) {
   if (!d) return;
+  // (a pooled device goes to another system: no row split of this one's group, PLAN.md section 15)
+  d->set_row_split(nullptr, 0, 0.0);
+  d->pause_row_split(false);
   if (pool_enabled()) {
     std::size_t own = 0;
     {
