@@ -300,7 +300,7 @@ def _auxmol(mf):
 
 
 def _pcg(apply_a, b, de, tol, max_cycle, verbose=False):
-    """Preconditioned CG from zero for the three directions of A u = b (NumPy); (u, iterations)."""
+    """Preconditioned CG from zero for the three directions of A u = b (NumPy); (u, iterations, residual)."""
     u = np.zeros_like(b)
     bn = np.sqrt(np.einsum("xai,xai->x", b, b))
     nz = bn > 0
@@ -328,11 +328,12 @@ def _pcg(apply_a, b, de, tol, max_cycle, verbose=False):
         beta = np.where(active, rzn / np.where(active, rz, 1.0), 0.0)
         p = np.where(active[:, None, None], z + beta[:, None, None] * p, 0.0)
         rz = np.where(active, rzn, 0.0)
-    return u, it
+    return u, it, r
 
 
 def _cphf_refined(apply_a, rhs, de, tol, max_cycle, fit, verbose=False):
-    """A u = rhs with single-precision K in the CG steps and double-precision residuals."""
+    """A u = rhs with single-precision K in the CG steps: the first solution's A u in double precision, the
+    corrections' A du from their CG residuals (single precision, errors ~1e-7 |du|)."""
     bn = np.sqrt(np.einsum("xai,xai->x", rhs, rhs))
     nz = bn > 0
     u = np.zeros_like(rhs)
@@ -342,14 +343,14 @@ def _cphf_refined(apply_a, rhs, de, tol, max_cycle, fit, verbose=False):
         inner = max(1e-5, 0.3 * tol / res) if outer else 1e-5
         fit.set_k_single(True)
         try:
-            du, n = _pcg(apply_a, r, de, min(inner, 0.1), max_cycle, verbose)
+            du, n, r_in = _pcg(apply_a, r, de, min(inner, 0.1), max_cycle, verbose)
         finally:
             fit.set_k_single(False)
         u, its = u + du, its + n
-        r = rhs - apply_a(u)
+        r = rhs - apply_a(u) if outer == 0 else r_in
         res = float(np.where(nz, np.sqrt(np.einsum("xai,xai->x", r, r)) / np.where(nz, bn, 1.0), 0.0).max())
         if verbose:
-            print(f"CPHF refinement {outer} residual {res:.2e} (double)", flush=True)
+            print(f"CPHF refinement {outer} residual {res:.2e}", flush=True)
         if res < tol:
             break
     else:
