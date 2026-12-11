@@ -40,22 +40,44 @@ __host__ __device__ inline i64 pair_index(i64 m, i64 n, i64 ns) {
 
 }  // namespace
 
+// u[m + ns (p + pb n)] = B_p(m, n) from the packed lower triangle (column n: rows n .. ns-1 contiguous). One block
+// per 32 x 32 tile (m0 >= n0) and p: the lower part is read and written column by column, the mirrored part
+// written from the shared tile, so every global access runs along a contiguous index.
+template <class T>
+__global__ void unpack_tiles(const double* __restrict__ b, i64 np, int ns, int pb, int ntile, T* __restrict__ u) {
+  __shared__ double tile[32][33];
+  const int tm = blockIdx.x % ntile, tn = blockIdx.x / ntile;
+  if (tm < tn) return;
+  const int p = blockIdx.y, m0 = 32 * tm, n0 = 32 * tn, tx = threadIdx.x;
+  const double* bp = b + static_cast<i64>(p) * np;
+  for (int j = threadIdx.y; j < 32; j += 8) {
+    const int n = n0 + j, m = m0 + tx;
+    if (m < ns && n < ns && m >= n) {
+      const double v = bp[pair_index(m, n, ns)];
+      tile[j][tx] = v;
+      u[m + static_cast<i64>(ns) * (p + static_cast<i64>(pb) * n)] = static_cast<T>(v);
+    }
+  }
+  __syncthreads();
+  for (int j = threadIdx.y; j < 32; j += 8) {
+    const int m = m0 + j, n = n0 + tx;  // B(m, n), m > n, written at (n, m)
+    if (m < ns && n < ns && m > n) u[n + static_cast<i64>(ns) * (p + static_cast<i64>(pb) * m)] = static_cast<T>(tile[tx][j]);
+  }
+}
+
+template <class T>
+void unpack_launch(Device& dev, const double* b, i64 np, int ns, int pb, T* u) {
+  const int nt = (ns + 31) / 32;
+  unpack_tiles<T><<<dim3(nt * nt, pb), dim3(32, 8), 0, dev.stream()>>>(b, np, ns, pb, nt, u);
+  LDFT_CUDA(gpuGetLastError());
+}
+
 void GtoDf::unpack(int p0, int pb, double* u) const {
-  const i64 ns = orb_.nsph, np = npair_;
-  const double* b = b_ + static_cast<i64>(p0) * np;
-  parallel_for(dev_, ns * ns * pb, [=] __device__(i64 i) {
-    const i64 m = i % ns, p = (i / ns) % pb, n = i / (ns * pb);
-    u[i] = b[pair_index(m, n, ns) + p * np];
-  });
+  unpack_launch(dev_, b_ + static_cast<i64>(p0) * npair_, npair_, orb_.nsph, pb, u);
 }
 
 void GtoDf::unpack(int p0, int pb, float* u) const {
-  const i64 ns = orb_.nsph, np = npair_;
-  const double* b = b_ + static_cast<i64>(p0) * np;
-  parallel_for(dev_, ns * ns * pb, [=] __device__(i64 i) {
-    const i64 m = i % ns, p = (i / ns) % pb, n = i / (ns * pb);
-    u[i] = static_cast<float>(b[pair_index(m, n, ns) + p * np]);
-  });
+  unpack_launch(dev_, b_ + static_cast<i64>(p0) * npair_, npair_, orb_.nsph, pb, u);
 }
 
 void GtoDf::exchange_single(const double* x, const double* y, int ncol, double* k) {
