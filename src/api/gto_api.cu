@@ -295,8 +295,8 @@ int ldft_gto_set_grid(ldft_gto* g, int npoints, const double* points, const doub
   });
 }
 
-int ldft_gto_vxc_rs(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* x,
-                    const double* y, int ncol, double* v, double* exc, double* nelec) {
+static int vxc_rs(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* x,
+                  const double* y, int ncol, double* v, double* exc, double* nelec, double* screened_ueg) {
   return guarded([&] {
     LDFT_REQUIRE(g->grid, "gto: no grid");
     const int n = g->df->nao();
@@ -308,11 +308,21 @@ int ldft_gto_vxc_rs(ldft_gto* g, int kind, double x_scale, double c_scale, doubl
     if (dy != dx) g->dev->upload(dy, y, static_cast<i64>(n) * ncol * sizeof(double));
     g->grid->set_single(g->single);
     g->grid->set_mode(g->xc_mode);
-    const auto r = g->grid->vxc({kind, x_scale, c_scale, omega}, dx, dy, ncol, g->d_out);
+    const auto r = g->grid->vxc({kind, x_scale, c_scale, omega}, dx, dy, ncol, g->d_out, screened_ueg);
     g->dev->download(v, g->d_out, nn * sizeof(double));
     *exc = r.first;
     *nelec = r.second;
   });
+}
+
+int ldft_gto_vxc_rs(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* x,
+                    const double* y, int ncol, double* v, double* exc, double* nelec) {
+  return vxc_rs(g, kind, x_scale, c_scale, omega, x, y, ncol, v, exc, nelec, nullptr);
+}
+
+int ldft_gto_screened_target(ldft_gto* g, const double* x, int ncol, double* v, double* exc, double* nelec,
+                             double* ueg) {
+  return vxc_rs(g, gto::kGtoSrR2ScanDrpa, 0.5, 0.5, 0.42, x, x, ncol, v, exc, nelec, ueg);
 }
 
 int ldft_gto_vxc(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, const double* y, int ncol,

@@ -187,6 +187,24 @@ RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv,
                   const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
                   int xring_mode, int ozaki_slices) {
   RpaResult res;
+  const bool screened_lr = xring_mode == 5, screened_sr = xring_mode == 6;
+  if (screened_lr || screened_sr) {
+    LDFT_REQUIRE(spin_factor == 2.0, "TenXC.screened requires a closed-shell response");
+    xring_mode = screened_lr ? 0 : 4;
+  }
+  // Scale Pi, not the physical spin. Dividing by t² preserves the leading direct
+  // term and exactly removes the scale from Tr[(t Pi)^2] used for OS(full-LR).
+  const double response = screened_lr ? kTenXcScreening * spin_factor : spin_factor;
+  const auto finish = [&]() {
+    if (screened_lr) {
+      constexpr double norm = 1.0 / (kTenXcScreening * kTenXcScreening);
+      res.ec_drpa *= norm;
+      res.ec_os_mp2 *= norm;
+    } else if (screened_sr) {
+      res.ec_drpa *= 0.5 * (kTenXcScreening - 1.0);
+    }
+    return res;
+  };
   if (nocc <= 0 || nvirt <= 0 || nomega <= 0) return res;
   // Opposite-spin MP2 (xring_mode == 3 or 4) vanishes identically for single-spin / 1-electron systems.
   if ((xring_mode == 3 || xring_mode == 4) && spin_factor < 1.5) return res;
@@ -235,7 +253,7 @@ RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv,
         if (xring_mode == 4)
           scale_bia_laplace_f32(dev, d_bia_f, d_eo, d_ev, naux, nocc, nvirt, omegas[m], d_w_f);
         else
-          scale_bia_f32(dev, d_bia_f, d_eo, d_ev, naux, nocc, nvirt, omegas[m], spin_factor, d_w_f);
+          scale_bia_f32(dev, d_bia_f, d_eo, d_ev, naux, nocc, nvirt, omegas[m], response, d_w_f);
         dev.sync();
         res.t_scale += now_sec() - ts;
 
@@ -271,7 +289,7 @@ RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv,
           res.ec_drpa += (weights[m] / kTwoPi) * (logdet - tr_pi);
         }
       }
-      return res;
+      return finish();
     }
   }
 
@@ -298,7 +316,7 @@ RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv,
         if (xring_mode == 4)
           scale_bia_laplace(dev, d_bia, d_eo, d_ev, naux, nocc, nvirt, omegas[m], d_w);
         else
-          scale_bia(dev, d_bia, d_eo, d_ev, naux, nocc, nvirt, omegas[m], spin_factor, d_w);
+          scale_bia(dev, d_bia, d_eo, d_ev, naux, nocc, nvirt, omegas[m], response, d_w);
         dev.sync();
         res.t_scale += now_sec() - ts;
 
@@ -387,7 +405,7 @@ RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv,
         res.ec_xring += spin_factor * (weights[m] / kTwoPi) * xsum;
       }
     }
-    return res;
+    return finish();
   }
 
   // Occupied-chunked path for very large systems (e.g., ala8) where full B_ov exceeds GPU arena:
@@ -421,7 +439,7 @@ RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv,
         if (xring_mode == 4)
           scale_bia_laplace(dev, d_bia, d_eo + i0, d_ev, naux, ic, nvirt, omegas[m0 + k], d_w);
         else
-          scale_bia(dev, d_bia, d_eo + i0, d_ev, naux, ic, nvirt, omegas[m0 + k], spin_factor, d_w);
+          scale_bia(dev, d_bia, d_eo + i0, d_ev, naux, ic, nvirt, omegas[m0 + k], response, d_w);
         dev.sync();
         res.t_scale += now_sec() - ts;
 
@@ -460,7 +478,7 @@ RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv,
       }
     }
   }
-  return res;
+  return finish();
 }
 
 }  // namespace ldft::gto

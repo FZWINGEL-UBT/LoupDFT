@@ -363,12 +363,27 @@ class DensityFit:
                                      _ptr(x), _ptr(y), x.shape[1], _ptr(v), ctypes.byref(exc), ctypes.byref(nel)))
         return exc.value, nel.value, np.ascontiguousarray(v)
 
+    def _screened_target(self, factors):
+        """TenXC.screened final target (energy, potential, separate UEG energy)."""
+        import ctypes
+
+        from ._lib import check, lib
+        x = np.asfortranarray(factors, float)
+        if self.mol.spin or x.shape != (self.nao, self.mol.nelectron // 2):
+            raise ValueError("TenXC.screened requires all closed-shell occupied orbitals")
+        v = np.empty((self.nao, self.nao), order="F")
+        exc, nel, ueg = ctypes.c_double(), ctypes.c_double(), ctypes.c_double()
+        check(lib().ldft_gto_screened_target(self._h, _ptr(x), x.shape[1], _ptr(v),
+                                             ctypes.byref(exc), ctypes.byref(nel), ctypes.byref(ueg)))
+        return exc.value, v, ueg.value
+
     def ri_drpa(self, co, cv, eps_o, eps_v, omegas, weights, spin_factor=2.0, xring_mode=0, ozaki_slices=0):
         """GPU Sylvester RI-dRPA / AC-SOSEX / AXK / Laplace & kappa-OS-MP2 using this handle's packed DF tensor B.
         co: (nao, nocc), cv: (nao, nvirt), eps_o: (nocc,), eps_v: (nvirt,), omegas/weights: (nomega,).
         xring_mode: 0=dRPA (+ free ec_os_mp2 in timings['ec_os_mp2']), 1=AC-SOSEX, 2=AXK, 3=freq OS-MP2, 4=Laplace/kappa OS-MP2.
+        Modes 5/6 are for TenXC.screened only: normalized LR response / signed erfc Laplace correction.
         ozaki_slices: 0=default gemm_f64, 2..9=custom Ozaki-I when enabled; -1 requests single precision
-        for modes 0/3/4 when the full tensor fits. Exchange rings and streaming use the double path.
+        when the full tensor fits. Exchange rings and streaming use the double path.
         Returns (ec_drpa, ec_xring, timings_dict).
         """
         import ctypes
@@ -385,7 +400,12 @@ class DensityFit:
             raise ValueError("incompatible RPA orbital or quadrature dimensions")
         if eo.size and ev.size and not ev.min() - eo.max() > 1e-14:
             raise ValueError("RPA requires a positive excitation gap")
-        if xring_mode not in (0, 1, 2, 3, 4):
+        if xring_mode in (5, 6):
+            if self.mol.spin or spin_factor != 2.0:
+                raise ValueError("TenXC.screened requires closed-shell orbitals")
+            if self.omega != (0.42 if xring_mode == 5 else -0.42):
+                raise ValueError("wrong range-separated fit for TenXC.screened")
+        elif xring_mode not in (0, 1, 2, 3, 4):
             raise ValueError("invalid xring_mode")
         ec_drpa = ctypes.c_double()
         ec_xring = ctypes.c_double()
