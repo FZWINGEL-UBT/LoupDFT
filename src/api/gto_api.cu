@@ -158,6 +158,20 @@ int ldft_gto_set_b_device_cols(ldft_gto* g, int ndev) {
   return guarded([&] { g->df->set_b_device_cols(ndev); });
 }
 
+int ldft_gto_exchange_local(ldft_gto* g, const double* l, int nocc, int ngroup, const int* noff, const int* nidx,
+                            const int* ooff, double* k) {
+  return guarded([&] {
+    const int n = g->df->nao();
+    const i64 nn = static_cast<i64>(n) * n;
+    ArenaScope sc(g->dev->arena());
+    double* dl = g->dev->arena().alloc<double>(static_cast<i64>(n) * nocc);
+    g->dev->upload(dl, l, static_cast<i64>(n) * nocc * sizeof(double));
+    std::vector<int> no(noff, noff + ngroup + 1), oo(ooff, ooff + ngroup + 1), ni(nidx, nidx + noff[ngroup]);
+    g->df->exchange_local(dl, nocc, no, ni, oo, g->d_out);
+    g->dev->download(k, g->d_out, nn * sizeof(double));
+  });
+}
+
 int ldft_gto_set_work_host(ldft_gto* g, int on) {
   return guarded([&] { g->df->set_work_host(on != 0); });
 }

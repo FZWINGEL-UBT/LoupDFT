@@ -40,6 +40,44 @@ __host__ __device__ inline i64 pair_index(i64 m, i64 n, i64 ns) {
   return n * ns - n * (n - 1) / 2 + (m - n);
 }
 
+// localized exchange: ug[a + nm (p + pb b)] = u[mi[a] + ns (p + pb ni[b])]
+template <class T>
+__global__ void local_gather_k(const T* __restrict__ u, int ns, int pb, const int* __restrict__ mi, int nm,
+                               const int* __restrict__ ni, int nb, T* __restrict__ ug) {
+  const i64 tot = static_cast<i64>(nm) * pb * nb;
+  for (i64 i = blockIdx.x * static_cast<i64>(blockDim.x) + threadIdx.x; i < tot;
+       i += static_cast<i64>(gridDim.x) * blockDim.x) {
+    const i64 a = i % nm, p = (i / nm) % pb, b = i / (static_cast<i64>(nm) * pb);
+    ug[i] = u[mi[a] + static_cast<i64>(ns) * (p + static_cast<i64>(pb) * ni[b])];
+  }
+}
+
+// lg[b + nb o] = l[ni[b] + ns (o0 + o)]
+template <class T>
+__global__ void local_lgather_k(const double* __restrict__ l, int ns, int o0, int og, const int* __restrict__ ni,
+                                int nb, T* __restrict__ lg) {
+  const i64 tot = static_cast<i64>(nb) * og;
+  for (i64 i = blockIdx.x * static_cast<i64>(blockDim.x) + threadIdx.x; i < tot;
+       i += static_cast<i64>(gridDim.x) * blockDim.x)
+    lg[i] = static_cast<T>(l[ni[i % nb] + static_cast<i64>(ns) * (o0 + i / nb)]);
+}
+
+// k[mi[a] + ns mi[b]] += kg[a + nm b]; acc += kgf (FP32 block sums into the FP64 group sum) when kgf
+__global__ void local_scatter_k(const double* __restrict__ kg, const int* __restrict__ mi, int nm, int ns,
+                                double* __restrict__ k) {
+  const i64 tot = static_cast<i64>(nm) * nm;
+  for (i64 i = blockIdx.x * static_cast<i64>(blockDim.x) + threadIdx.x; i < tot;
+       i += static_cast<i64>(gridDim.x) * blockDim.x)
+    k[mi[i % nm] + static_cast<i64>(ns) * mi[i / nm]] += kg[i];
+}
+
+__global__ void local_addf_k(const float* __restrict__ kf, i64 n, double* __restrict__ kg) {
+  for (i64 i = blockIdx.x * static_cast<i64>(blockDim.x) + threadIdx.x; i < n; i += static_cast<i64>(gridDim.x) * blockDim.x)
+    kg[i] += static_cast<double>(kf[i]);
+}
+
+inline int grid_for(i64 n) { return static_cast<int>(std::min<i64>(65535, std::max<i64>(1, (n + 255) / 256))); }
+
 }  // namespace
 
 // u[m + ns (p + pb n)] = B_p(m, n) from the packed lower triangle (column n: rows n .. ns-1 contiguous). One block
@@ -1268,6 +1306,118 @@ void GtoDf::direct_exchange(const double* x, int nset, const double* y, int ncol
     }
     pt.mark("k");
   }
+}
+
+// ---- exchange with localized occupied orbitals ----
+
+void GtoDf::exchange_local(const double* l, int nocc, const std::vector<int>& noff, const std::vector<int>& nidx,
+                           const std::vector<int>& ooff, double* k) {
+  LDFT_REQUIRE(!direct_ && nd_ == aux_.nsph, "gto: localized exchange needs B stored on the device");
+  auto& ar = dev_.arena();
+  ArenaScope sc(ar);
+  PhaseTimer pt(dev_, "klocal");
+  const int ns = orb_.nsph, nau = aux_.nsph, ng = static_cast<int>(ooff.size()) - 1;
+  const i64 nn = static_cast<i64>(ns) * ns;
+  // AO -> shell, shell -> AO range, shell pair partners (the screened pair list)
+  const bool cart = orb_.nsph == orb_.ncart;
+  std::vector<int> sh_first(orb_h_.shells.size() + 1, 0), ao_shell(ns);
+  for (std::size_t q = 0; q < orb_h_.shells.size(); ++q) {
+    const int l_ = orb_h_.shells[q].l;
+    sh_first[q + 1] = sh_first[q] + (cart ? ncart(l_) : 2 * l_ + 1);
+    for (int m = sh_first[q]; m < sh_first[q + 1]; ++m) ao_shell[m] = static_cast<int>(q);
+  }
+  std::vector<std::vector<int>> partner(orb_h_.shells.size());
+  for (const auto& ab : pairs_) {
+    partner[ab.first].push_back(ab.second);
+    if (ab.first != ab.second) partner[ab.second].push_back(ab.first);
+  }
+  // per group: M_g = AOs of the shells paired with the domain's shells
+  std::vector<int> moff(1, 0), midx;
+  int mmax = 1, nmax = 1, omax = 1;
+  std::vector<char> mark(orb_h_.shells.size());
+  for (int g = 0; g < ng; ++g) {
+    std::fill(mark.begin(), mark.end(), 0);
+    for (int j = noff[g]; j < noff[g + 1]; ++j)
+      for (int t : partner[ao_shell[nidx[j]]]) mark[t] = 1;
+    for (std::size_t q = 0; q < mark.size(); ++q)
+      if (mark[q])
+        for (int m = sh_first[q]; m < sh_first[q + 1]; ++m) midx.push_back(m);
+    moff.push_back(static_cast<int>(midx.size()));
+    mmax = std::max(mmax, moff[g + 1] - moff[g]);
+    nmax = std::max(nmax, noff[g + 1] - noff[g]);
+    omax = std::max(omax, ooff[g + 1] - ooff[g]);
+  }
+  int* d_m = ar.alloc<int>(midx.size() + 1);
+  int* d_n = ar.alloc<int>(nidx.size() + 1);
+  dev_.upload(d_m, midx.data(), midx.size() * sizeof(int));
+  dev_.upload(d_n, nidx.data(), nidx.size() * sizeof(int));
+  std::vector<i64> kgoff(ng + 1, 0), lgoff(ng + 1, 0);
+  for (int g = 0; g < ng; ++g) {
+    const i64 nm = moff[g + 1] - moff[g];
+    kgoff[g + 1] = kgoff[g] + nm * nm;
+    lgoff[g + 1] = lgoff[g] + static_cast<i64>(noff[g + 1] - noff[g]) * (ooff[g + 1] - ooff[g]);
+  }
+  double* kg = ar.alloc<double>(kgoff[ng]);
+  dev_.zero(kg, kgoff[ng] * sizeof(double));
+  const bool f32 = k_single_;
+  const i64 ub = static_cast<i64>(ns) * pblk_;
+  double* lgd = f32 ? nullptr : ar.alloc<double>(lgoff[ng]);
+  float* lgf = f32 ? ar.alloc<float>(lgoff[ng]) : nullptr;
+  for (int g = 0; g < ng; ++g) {
+    const int nb = noff[g + 1] - noff[g], og = ooff[g + 1] - ooff[g];
+    const i64 n = static_cast<i64>(nb) * og;
+    if (f32)
+      local_lgather_k<float><<<grid_for(n), 256, 0, dev_.stream()>>>(l, ns, ooff[g], og, d_n + noff[g], nb, lgf + lgoff[g]);
+    else
+      local_lgather_k<double><<<grid_for(n), 256, 0, dev_.stream()>>>(l, ns, ooff[g], og, d_n + noff[g], nb, lgd + lgoff[g]);
+    LDFT_CUDA(gpuGetLastError());
+  }
+  const i64 ugn = static_cast<i64>(mmax) * pblk_ * nmax, tn = static_cast<i64>(mmax) * pblk_ * omax;
+  double* u = f32 ? nullptr : ar.alloc<double>(ub * ns);
+  float* uf = f32 ? ar.alloc<float>(ub * ns) : nullptr;
+  double* ugd = f32 ? nullptr : ar.alloc<double>(ugn);
+  float* ugf = f32 ? ar.alloc<float>(ugn) : nullptr;
+  double* td = f32 ? nullptr : ar.alloc<double>(tn);
+  float* tf = f32 ? ar.alloc<float>(tn) : nullptr;
+  float* kf = f32 ? ar.alloc<float>(static_cast<i64>(mmax) * mmax) : nullptr;
+  for (int p0 = 0; p0 < nau; p0 += pblk_) {
+    const int pb = std::min(pblk_, nau - p0);
+    pt.mark("other");
+    const float* uu = nullptr;
+    if (f32) uu = ublock32(p0, pb, uf);
+    else unpack(p0, pb, u);
+    pt.mark("unpack");
+    for (int g = 0; g < ng; ++g) {
+      const int nm = moff[g + 1] - moff[g], nb = noff[g + 1] - noff[g], og = ooff[g + 1] - ooff[g];
+      if (nm == 0 || nb == 0 || og == 0) continue;
+      const i64 rows = static_cast<i64>(nm) * pb, n = rows * nb;
+      if (f32) {
+        local_gather_k<float><<<grid_for(n), 256, 0, dev_.stream()>>>(uu, ns, pb, d_m + moff[g], nm, d_n + noff[g], nb, ugf);
+        LDFT_CUDA(gpuGetLastError());
+        gemm_batched(dev_, 'N', 'N', static_cast<int>(rows), og, nb, 1.0f, ugf, static_cast<int>(rows), 0,
+                     lgf + lgoff[g], nb, 0, 0.0f, tf, static_cast<int>(rows), 0, 1);
+        gemm_batched(dev_, 'N', 'T', nm, nm, pb * og, 1.0f, tf, nm, 0, tf, nm, 0, 0.0f, kf, nm, 0, 1);
+        local_addf_k<<<grid_for(static_cast<i64>(nm) * nm), 256, 0, dev_.stream()>>>(kf, static_cast<i64>(nm) * nm,
+                                                                                    kg + kgoff[g]);
+        LDFT_CUDA(gpuGetLastError());
+      } else {
+        local_gather_k<double><<<grid_for(n), 256, 0, dev_.stream()>>>(u, ns, pb, d_m + moff[g], nm, d_n + noff[g], nb, ugd);
+        LDFT_CUDA(gpuGetLastError());
+        gemm(dev_, 'N', 'N', static_cast<int>(rows), og, nb, 1.0, ugd, static_cast<int>(rows), lgd + lgoff[g], nb, 0.0,
+             td, static_cast<int>(rows));
+        gemm(dev_, 'N', 'T', nm, nm, pb * og, 1.0, td, nm, td, nm, 1.0, kg + kgoff[g], nm);
+      }
+    }
+    pt.mark("groups");
+  }
+  dev_.zero(k, nn * sizeof(double));
+  for (int g = 0; g < ng; ++g) {
+    const int nm = moff[g + 1] - moff[g];
+    if (nm == 0) continue;
+    local_scatter_k<<<grid_for(static_cast<i64>(nm) * nm), 256, 0, dev_.stream()>>>(kg + kgoff[g], d_m + moff[g], nm, ns, k);
+    LDFT_CUDA(gpuGetLastError());
+  }
+  (void)nocc;
 }
 
 }  // namespace ldft::gto

@@ -244,6 +244,48 @@ class DensityFit:
         check(lib().ldft_gto_exchange_right(self._h, _ptr(xf), len(xs), int(anti), _ptr(k)))
         return np.ascontiguousarray(k.transpose(0, 2, 1))  # each block column-major
 
+    def localize_occ(self, co, thr=1e-6, group=8):
+        """Cholesky-localized occupied orbitals of D = co co^T (Aquilante et al., J. Chem. Phys. 125, 174101
+        (2006)) with AO domains: per orbital the atoms covering all but `thr` of its sum of squared coefficients;
+        orbitals ordered by their leading atom and grouped `group` at a time (domain = union).
+        Returns (l in group order, noff, nidx, ooff)."""
+        from scipy.linalg import lapack
+        n, nocc = co.shape
+        c, piv, rank, info = lapack.dpstrf(co @ co.T, lower=1, tol=-1.0)
+        lo = np.zeros((n, nocc))
+        lo[piv - 1, :] = np.tril(c)[:, :nocc]
+        sl = self.mol.aoslice_by_atom()[:, 2:4]
+        w = np.array([[np.sum(lo[a0:a1, o] ** 2) for a0, a1 in sl] for o in range(nocc)])
+        w /= np.maximum(w.sum(axis=1, keepdims=True), 1e-300)
+        doms = []
+        for o in range(nocc):
+            order = np.argsort(-w[o])
+            rest = 1.0 - np.cumsum(w[o][order])
+            k = int(np.searchsorted(-rest, -thr)) + 1  # first count with rest <= thr
+            doms.append(set(order[:max(1, k)].tolist()))
+        lead = np.argmax(w, axis=1)
+        perm = np.argsort(lead, kind="stable")
+        noff, nidx, ooff = [0], [], [0]
+        for g0 in range(0, nocc, group):
+            mem = perm[g0:g0 + group]
+            atoms = sorted(set().union(*[doms[o] for o in mem]))
+            for a in atoms:
+                nidx.extend(range(sl[a][0], sl[a][1]))
+            noff.append(len(nidx))
+            ooff.append(min(nocc, g0 + group))
+        return (np.asfortranarray(lo[:, perm]), np.array(noff, np.int32), np.array(nidx, np.int32),
+                np.array(ooff, np.int32))
+
+    def get_k_local(self, co, thr=1e-6, group=8):
+        """K of co co^T with localized occupied orbitals and AO domains (localize_occ); FP32 under
+        set_k_single(True). Opt-in (NativeRKS(k_local=thr)); B stored on the device only."""
+        from ._lib import check, lib
+        lo, noff, nidx, ooff = self.localize_occ(co, thr, group)
+        k = np.zeros((self.nao, self.nao), order="F")
+        check(lib().ldft_gto_exchange_local(self._h, _ptr(lo), lo.shape[1], len(ooff) - 1, _ptr(noff, "i"),
+                                            _ptr(nidx, "i"), _ptr(ooff, "i"), _ptr(k)))
+        return np.ascontiguousarray(k)
+
     def get_k(self, dm):
         """K of any density matrix (D = D I^T; nao columns)."""
         return self.get_k_factors(dm, np.eye(self.nao))

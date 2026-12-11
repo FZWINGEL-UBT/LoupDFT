@@ -43,6 +43,10 @@ int ldft_gto_b_device_cols(ldft_gto* g, int* ndev);
 /* Work arrays (the B Y cache of exchange_right, the GIAO BC') in pinned host memory, streamed per block; before
  * the first exchange_right. */
 int ldft_gto_set_work_host(ldft_gto* g, int on);
+/* K (nao x nao, column-major) of D = L L^T for localized occupied orbitals l (nao x nocc, column-major, columns in
+ * group order): group g has orbitals ooff[g] .. ooff[g+1]-1 and AO domain nidx[noff[g] .. noff[g+1]-1]. */
+int ldft_gto_exchange_local(ldft_gto* g, const double* l, int nocc, int ngroup, const int* noff, const int* nidx,
+                            const int* ooff, double* k);
 /* Direct mode (before ldft_gto_build_df): B is not stored, every product recomputes the 3c integrals. */
 int ldft_gto_set_direct(ldft_gto* g, int on);
 /* Free and total memory of the current GPU (GiB). */

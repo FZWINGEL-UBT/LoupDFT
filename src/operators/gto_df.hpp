@@ -84,6 +84,12 @@ class GtoDf {
   void set_exchange_single(bool on) { k_single_ = on; }
   void exchange_single(const double* x, const double* y, int ncol, double* k);
   void exchange_right_single(const double* x, int nset, double* k);
+  // K of D = L L^T (l: device nao x nocc, localized occupied orbitals, columns grouped): group g holds the
+  // orbitals ooff[g] .. ooff[g + 1] - 1 and their AO domain nidx[noff[g] .. noff[g + 1] - 1] (host lists); the AOs
+  // paired with the domain (screened shell pairs) are found here. k (nao x nao) overwritten. FP32 when
+  // set_exchange_single is on. Stored B only (not split / direct).
+  void exchange_local(const double* l, int nocc, const std::vector<int>& noff, const std::vector<int>& nidx,
+                      const std::vector<int>& ooff, double* k);
   // c_P = sum_mn B_P,mn d_mn (device naux)
   void fit_coeffs(const double* d, double* c);
 
