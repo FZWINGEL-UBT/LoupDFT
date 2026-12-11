@@ -3586,10 +3586,11 @@ problems redundant on every rank. This touches every operator and all three eige
 item of this section and comes after stages A, C and D.
 
 **Crystal NMR, stage C.** Each rank runs `nmr_shielding` over its own k-points (no k-point uses another's
-wavefunctions: the k+q states come from a shifted solve of the same k). The accumulators (the current jf
-[9][nfft] on the device; fsum, Q, Qv, para, para_oo, para_lq, dia on the host; the iteration maxima) are
-summed before the finalisation (chi from the second difference, B_ind from jf, the totals), which runs once
-on each rank; the time-reversal test is made on the global k-list. Symmetry is applied after, as now.
+wavefunctions: the k+q states come from a shifted solve of the same k). Nonzero shifts require only the
+two transverse directions; q=0 retains all three for the f-sum and initial guesses (Pickard & Mauri,
+*PRB* **63**, 245101, Eqs. 45, 52, 64–65). Time reversal uses the global k-list. Each rank computes its
+finite-G Biot–Savart field locally, then sums atom tensors and susceptibility inputs with the group.
+Rank zero applies the sample shape once using the global susceptibility, assembles totals and symmetrises.
 
 **Molecular NMR, stage D: the auxiliary index P is distributed.** B = W (Q|mn) is held as column slices
 B[:, P_g] per GPU, which divides its memory (the dominant array, 8 naux npair bytes) by G, as large
@@ -3707,10 +3708,10 @@ immediately. `tools/mgpu_bench.py` completed all 9 runs across 1/2/4 GPUs (backe
   right-factor storage and bounded GIAO panel staging. A single explicit ordinal uses the original
   single-rank engine. `None` consults `LOUPDFT_GTO_GPUS`, integer counts name GPUs starting at zero;
   strings and lists name ordinals. An empty list selects the current device without reading the environment.
-  Local DF, range-separated or compressed DF, localized exchange, RPA and host/direct placement are not
-  distributed. Grid XC supports all ten kinds; XC derivatives require LDA or PBE. Analytic nuclear gradients
-  require single-GPU dense DF, not COSX exchange or a residual hook. `NativeCalculator` defaults to the current
-  device and TenXC pins all fits to dense DF on the current device. RPA requires stored B.
+  A distributed GTO fit cannot use local, range-separated or compressed DF, localized exchange, RPA or
+  host/direct placement. Grid XC supports all ten kinds; XC derivatives require LDA or PBE. Analytic nuclear
+  gradients require single-GPU dense DF, not COSX exchange or a residual hook. `NativeCalculator` defaults
+  to the current device. TenXC can split response nodes separately (§15.3); its fits require stored dense B.
 - On trillian RTX A4000 (`sm_86`), **one physical GPU**: 87 passed across both multi-GPU files,
   `test_gto_integrals.py` and targeted gradient, local-fit, COSX, NMR, solver and exchange callers.
   This includes failed strict NCCL setup on duplicate ordinals, followed by a fresh DF J calculation
@@ -3752,6 +3753,23 @@ immediately. `tools/mgpu_bench.py` completed all 9 runs across 1/2/4 GPUs (backe
   synchronization if B fits; B saves tensor storage but replicates Π, communicates O(nω naux²) and
   serializes factorization. The trial also compiled for the three HIP targets; no real-card scaling
   or FP32 accuracy claim.
+
+### 15.3 Current single-card evidence and TenXC response use
+
+- **Crystal NMR** (`db370e3` against `5b3c193`): one susceptibility download per chunk instead of 18.
+  For nine-atom quartz on a 45³ grid the changed field payload per rank falls from 6,561,000 to 648 bytes
+  (nine doubles per atom rather than per FFT point; excludes unchanged terms, not measured link traffic).
+  On leeloo, one RTX 4000 Ada, six k-points, 25 Ha, q=0.01: warmed NMR wall time excluding SCF fell
+  10.0–10.6%, 11.2–11.8% and 7.7–9.6% at fixed counts of one, two and three colocated ranks respectively.
+  Ranges span ABBA/BAAB orders, **not** GPU scaling. Across the measured NC and ultrasoft probes the largest
+  absolute differences were 1.31147×10⁻⁴ ppm for total shielding and 1.64681×10⁻¹² for χ_pGv.
+  Evidence: `/mnt/homes/zwingel/loupdft/nmr-scale-5b3c193/`.
+- **TenXC**: [response placement and limits](plans/tenxc-v3.md#14-response-placement-and-cost).
+  `python tools/mgpu_bench.py run.json --gpus 1 --cases tenxc_smoke` runs screened water/def2-SVP cold
+  and warm. `ala4_tenxc` uses def2-TZVP; neither is in the default list. `--gpus 1,2` requests distinct
+  cards for the second count. An unavailable device fails that count and leaves earlier records intact.
+  No distinct-card or ROCm execution evidence for these changes. The earlier `a9a30f0` offline bundle
+  predates this API; use a matching library and Python tree.
 
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 

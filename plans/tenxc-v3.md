@@ -64,7 +64,8 @@ def2-TZVP, def2-universal-jkfit, grid level 3, μ=0.42 bohr⁻¹, sr-r²SCAN,
 full LR exchange, zero SR exact exchange in SCF and 50% in the target,
 with half-scaled SR correlation. Freeze the core for dRPA/OS; prune LR
 shells at 10⁻⁶, not the separate erfc fit. All fits use stored dense tensors
-on the current single device. No direct, COSX, rings, κ, hook, automatic
+on one device (current by default, first explicit response ordinal otherwise).
+No direct, COSX, rings, κ, hook, automatic
 even-tempered substitution, open shells or post-SCF forces. For fine-grid
 double SCF set `coarse_grid_level=None, single_switch=None`; use `rpa_f32=False`
 for double correlation products.
@@ -88,6 +89,17 @@ HAL59 worsened 0.8258 → 0.8978 (21 worse by 0.169). Two of three separate
 S66 checks (33/45/59) improved; MAE 0.6773 → 0.6438, not broad parity.
 Warmed mirrored ABBA/BAAB on murphy with Ozaki **on**: alanine wall time
 1.8090 → 2.0906 s (+15.6%); sampled memory 5201 → 5459 MiB.
+
+**Fresh chemistry check — gate failed.** At `5b3c193`, the unchanged §2
+parent settings and `TenXC.screened` were evaluated with the same active-gap
+rules, def2-TZVP and Ozaki on. The preregistered panel comprised 27 systems
+and 11 reactions from six GMTKN55 families (FH51 30/33/49, TAUT15 12/14,
+INV24 2/7, ADIM6 1, RG18 2, PNICO23 2/4). Seven errors fell; MAE changed
+from 1.6719811 to 1.6447524 kcal/mol, but the worst absolute error rose
+from 3.69061 to 4.01561 and inversion-barrier MAE from 2.87573 to 3.22497.
+Both models underbound all four interactions. Keep screening opt-in; the
+mean improvement does not establish generalization. A separate pure-OS
+uniform-gas restoration was rejected from earlier diagnostics, not used here.
 
 ### 1.2 Integration over the active spectrum
 
@@ -134,6 +146,48 @@ Alanine gap change: 2.11×10⁻¹⁵ Eh. Host DF without AO caching took 10 cycl
 both ways (|ΔE| 1.71×10⁻¹³ Eh); fine-only FP64 SCF took 9 (2.27×10⁻¹³ Eh).
 Small methanol was unchanged (0.37685 → 0.37637 s), as were water, F₂,
 Li₂ at 4 Å and H₂ at 3/10 Å. No default-Ozaki speedup is inferred.
+
+### 1.4 Response placement and cost
+
+`TenXC`, `TenXC.screened` and `DensityFit.ri_drpa` accept `response_gpus`.
+Omit it to keep current-device TenXC and its automatic streaming policy.
+`tx = TenXC.screened(mol, response_gpus=[0, 1])` followed by `tx.kernel()`
+requests two ordinals **only for correlation**. SCF and stored dense fits
+stay on the first ordinal, which must own the fit. The root transforms
+$B_{P,ia}$ once per leg; ranks on its card share it, others copy it (possibly
+driver-staged). Ranks integrate disjoint contiguous node ranges, then sum
+energies before screened normalization. No NCCL reduction is required.
+Inspect `tx.response_layout` for device counts, precision, partitions and
+whole-leg wall time; root phase timings are not summed worker times.
+
+Even an explicit single rank requires an in-core response at the requested
+precision, not a streaming or lower-precision fallback. Allow space for the
+transition tensor, response matrices and scratch per worker. The conservative
+preflight counts colocated workers together, excludes cached arenas from
+free space and reserves at least 1 GiB or 10% per card, whichever is larger.
+Use 1–1024 ranks, with at least one node per rank **in each leg** (at most
+10 ranks for screened). Explicit placement excludes exchange rings; multiple
+ranks also exclude custom Ozaki slices and `LOUPDFT_GTO_GEMM_EMU`. Automatic
+Ozaki selection uses each device's own FP64 ratio; explicit on/off controls
+and ROCm policy are unchanged.
+
+Screened OH⁻/def2-SVP on one RTX A4000 (`38a13c0`): three colocated ranks
+split the 20 frequencies 6/7/7 and each 10-node OS leg 3/3/4. Maximum
+component differences from one rank were 1.39×10⁻¹⁷ Ha with FP32 products
+and 3.47×10⁻¹⁸ Ha with FP64. This tests partitioning, **not** physical
+peer transport or scaling. See [the benchmark command](../PLAN.md#153-current-single-card-evidence-and-tenxc-response-use).
+
+**Same screened model, faster fits** (`4226dbf` vs `5b3c193`). Rys coefficients
+are immutable and shared on the host; no GPU pointers are retained in the
+table. Dense three-centre shell pairs are grouped within angular-momentum
+prefixes. On murphy (Xeon w5-2565X, four CPU threads, RTX 4000 Ada, sm_86
+binary), warmed mirrored ABBA/BAAB alanine MMFF/def2-TZVP constructor plus
+kernel, excluding molecule creation and release: Ozaki on 2.08846 → 1.94912 s
+(15 cycles, sampled maximum 5577 MiB both), off 2.20758 → 2.06301 s (17
+cycles). Energies matched bitwise. Cold processes with Ozaki on: 2.41950 →
+2.27415 s; warmed ethanol: 0.86559 → 0.78225 s. The branch passed 141
+Gaussian caller tests and a 12-thread host first-use check. These are not
+measurements of distributed response.
 
 **Historical controls for §§2–4:** these are `3a5ee23`-era numerical settings,
 including the old mapped quadratures and gap clamps. They have not been
@@ -544,5 +598,9 @@ Screened selection and molecule records: `tenxc-v3-p2/screen42/{held,linked}/`
 under `/mnt/homes/zwingel/loupdft/`; selection SHA-256
 `8dc19254858c105a5eb2b8ea3219a16d486599ea155a1cbf624faa4f6f18bf27`.
 Signed τ study: `tenxc-scf-3a5ee23/native_*.log` under the same root.
+Fresh panel: `tenxc-v3-p2/screen42/chem11/{register.json,results.log,hashes.sha256}`,
+registration SHA-256 `3db7e590d465bc6b05015beb2c8586ddd0b59e95c91b2ffa5a2178fab64bba85`.
+Older diagnostic: `tenxc-v3-p2/screen42/pure_ueg/`. Fit timings and controls:
+`tenxc-cost-5b3c193/{controls.json,on.log,off.log,cold.log,sync.log,concurrent.log}`.
 These are research artifacts, not installation dependencies or public options.
 No timings on H100, B200 or HIP are inferred from the Ada records.

@@ -236,6 +236,8 @@ A file includes only its own layer and lower ones (`tools/check_layers.py`). The
 - A qualified treatment of core-corrected pseudopotentials with r2SCAN (the core charge enters the density
   and its gradient, the kinetic energy density is the valence one; Quantum ESPRESSO does it differently),
   and r2SCAN calculations with vacuum converged below a density error of 1e-8 (`PLAN.md`, section 8).
-- Multi-GPU and MPI.
+- MPI and multi-node execution. Single-process GPU groups support selected SCF and NMR work;
+  [TenXC](plans/tenxc-v3.md#14-response-placement-and-cost) can split correlation nodes explicitly.
+  See [placement limits and measured scope](PLAN.md#153-current-single-card-evidence-and-tenxc-response-use).
 
 No licence has been chosen yet; until one is, the code is not licensed for redistribution.
