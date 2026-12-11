@@ -608,9 +608,10 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
         # shieldings move by ~2e-3 ppm between SCF gradients of 1e-6 and 1e-7 (alanine pcSseg-2)
         # first cycles on a coarse grid (alanine pcSseg-2: SCF 2.67 -> 2.27 s, the same energy to 1e-12 Eh)
         coarse = max(grid_level - 3, 0) if grid_level > 0 else None
-        # K and the XC product in FP32 until max |[F, D]| < 1e-5 (caffeine: SCF 16.7 -> 13.3 s with K alone; same energy)
-        opts = dict(conv_tol=conv_tol, conv_tol_grad=1e-7, coarse_grid_level=coarse, coarse_switch=1e-3,
-                    single_switch=1e-5)
+        # K and the XC product in FP32 until max |[F, D]| < 1e-4, coarse grid until 1e-2 (caffeine: 20 -> 17 cycles,
+        # 12.38 -> 12.10 s on leeloo, 1e-4 ppm; FP32 K first: SCF 16.7 -> 13.3 s)
+        opts = dict(conv_tol=conv_tol, conv_tol_grad=1e-7, coarse_grid_level=coarse, coarse_switch=1e-2,
+                    single_switch=1e-4)
         opts.update(scf_options or {})
         mf = NativeRKS(mol, xc=xc, auxbasis=auxbasis, grid_level=grid_level, **opts)
         mf.kernel()
