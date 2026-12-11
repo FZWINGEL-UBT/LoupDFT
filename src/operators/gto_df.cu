@@ -504,7 +504,7 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
   double* g = ar.alloc<double>(nn * cmax);                            // (g_x m n|P), then spherical aux
   double* gs = ar.alloc<double>(nn * cmax);
   double* gc = ar.alloc<double>(sbc * cmax);
-  double* gt = ar.alloc<double>(sbc * cmax);  // -(g_P Co)^T: [o + n nocc + p nocc nao]
+  double* gt = ar.alloc<double>(sbc * cmax);  // -g_P Co: [n + p nao + o nao pb]
   const int nraw = orb_.nshell;
   Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(nraw) * (nraw + 1) / 2 * std::max(1, aux_.nshell));
   std::vector<Triple> tr;
@@ -557,14 +557,16 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
       gemm(dev_, 'N', 'N', static_cast<int>(nn), 1, pb, 1.0, gs, static_cast<int>(nn), cfit + p0, pb, 1.0,
            vj + static_cast<i64>(xx) * nn, static_cast<int>(nn));
       pt.mark("c_vj");
-      // g_P is antisymmetric in (m, n): Co^T g_P = -(g_P Co)^T, all P of the block in one product
-      gemm(dev_, 'T', 'N', nocc, static_cast<int>(ns) * pb, ns, 1.0, co, ns, gs, ns, 0.0, gt, nocc);
+      // g_P is antisymmetric in (m, n): g_P^T Co = -g_P Co, all P of the block in one tall product
+      // (rows (n, p)): gt[n + p nao + o nao pb]
+      const i64 rows = static_cast<i64>(ns) * pb;
+      gemm(dev_, 'T', 'N', static_cast<int>(rows), nocc, ns, 1.0, gs, ns, co, ns, 0.0, gt, static_cast<int>(rows));
       {
         const double* tt = gt;
         double* cc = gc;
         parallel_for(dev_, sbc * pb, [=] __device__(i64 i) {  // i = m + o ns + p ns nocc
           const i64 m = i % ns, o = (i / ns) % nocc, q = i / sbc;
-          cc[i] = -tt[o + m * nocc + q * sbc];
+          cc[i] = -tt[m + q * ns + o * rows];
         });
       }
       pt.mark("c_gc");
