@@ -563,13 +563,16 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
 
 
 def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-universal-jkfit", grid_level=3,
-              charge=0, device="gpu", conv_tol=1e-10, return_mf=False):
+              charge=0, device="gpu", conv_tol=1e-10, return_mf=False, scf_options=None):
     """Isotropic and full GIAO shielding tensors (ppm) of a closed-shell molecule, as ORCA's
     "! PBE0 pcSseg-2 NMR": positions in Angstrom; basis by name (PySCF's library, else the Basis Set Exchange);
     auxbasis None for exact four-centre exchange, "etb" for an even-tempered set from the orbital basis (chosen
     automatically when the overlap is near-singular); device "native" (LoupDFT's own Gaussian engine on the GPU:
     the SCF's J, K, XC and every NMR term; HF, LDA, PBE, PBE0 with a fitting set), "gpu" (GPU4PySCF) or "cpu"
     (PySCF).
+    scf_options (native only): NativeRKS settings over the defaults below, e.g. {"max_cycle": 200,
+    "level_shift": 0.3, "damping": 0.5, "damp_cycles": 10, "diis_space": 12, "conv_tol_grad": 1e-6,
+    "verbose": True} for a molecule that does not converge.
     Returns (sigma (natm, 3, 3), iso (natm,)), and the mean field with return_mf."""
     from pyscf import gto
 
@@ -606,11 +609,15 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
         # first cycles on a coarse grid (alanine pcSseg-2: SCF 2.67 -> 2.27 s, the same energy to 1e-12 Eh)
         coarse = max(grid_level - 3, 0) if grid_level > 0 else None
         # K and the XC product in FP32 until max |[F, D]| < 1e-5 (caffeine: SCF 16.7 -> 13.3 s with K alone; same energy)
-        mf = NativeRKS(mol, xc=xc, auxbasis=auxbasis, grid_level=grid_level, conv_tol=conv_tol, conv_tol_grad=1e-7,
-                       coarse_grid_level=coarse, coarse_switch=1e-3, single_switch=1e-5)
+        opts = dict(conv_tol=conv_tol, conv_tol_grad=1e-7, coarse_grid_level=coarse, coarse_switch=1e-3,
+                    single_switch=1e-5)
+        opts.update(scf_options or {})
+        mf = NativeRKS(mol, xc=xc, auxbasis=auxbasis, grid_level=grid_level, **opts)
         mf.kernel()
         if not mf.converged:
-            raise RuntimeError("SCF did not converge")
+            raise RuntimeError(f"SCF did not converge in {mf.cycles} cycles (try scf_options: max_cycle, "
+                               "level_shift 0.2-0.5, damping 0.5 with damp_cycles, diis_space; verbose True "
+                               "prints the cycles)")
         sigma = giao_shielding(mf)
         iso = np.trace(sigma, axis1=1, axis2=2) / 3
         return (sigma, iso, mf) if return_mf else (sigma, iso)

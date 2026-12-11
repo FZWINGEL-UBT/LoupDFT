@@ -24,7 +24,7 @@ class NativeRKS:
 
     def __init__(self, mol, xc="pbe0", auxbasis="def2-universal-jkfit", grid_level=3, conv_tol=1e-10,
                  max_cycle=100, verbose=False, conv_tol_grad=None, coarse_grid_level=None, coarse_switch=1e-4,
-                 single_switch=None):
+                 single_switch=None, level_shift=0.0, damping=0.0, damp_cycles=0, diis_space=8, diis_start=1):
         key = xc.lower().replace(" ", "")
         if key not in FUNCTIONALS:
             raise NotImplementedError(f"functional {xc} (native: {', '.join(FUNCTIONALS)})")
@@ -40,6 +40,11 @@ class NativeRKS:
         self.coarse_grid_level, self.coarse_switch = coarse_grid_level, coarse_switch
         # early cycles with K in single precision until max |[F, D]| < single_switch (None: never)
         self.single_switch = single_switch
+        # convergence aids (difficult molecules): virtual orbitals raised by level_shift (Eh; the converged
+        # energy and orbitals do not change), F = (1 - damping) F + damping F_old in the first damp_cycles
+        # cycles, DIIS over the last diis_space Fock matrices from cycle diis_start
+        self.level_shift, self.damping, self.damp_cycles = level_shift, damping, damp_cycles
+        self.diis_space, self.diis_start = max(1, int(diis_space)), max(1, int(diis_start))
         # after the single phase: K = K(C_r) (double, once) + single-precision K of the change (see _k_of)
         self._kref = None
         self._kref_pending = False
@@ -179,6 +184,7 @@ class NativeRKS:
         self.fit.set_k_single(single)
         self._kref, self._kref_pending = None, False
         self._vref, self._vref_pending = None, False
+        f_old = None
         for it in range(1, self.max_cycle + 1):
             veff, e2 = self.get_veff(c, occ)
             f = self.h + veff
@@ -214,24 +220,31 @@ class NativeRKS:
                 self.converged = True
                 break
             e_old = e_tot
+            if self.damping > 0.0 and it <= self.damp_cycles and f_old is not None:
+                f = (1.0 - self.damping) * f + self.damping * f_old
+            f_old = f
             diis_f.append(f)
             diis_e.append(err)
-            if len(diis_f) > 8:
+            if len(diis_f) > self.diis_space:
                 diis_f.pop(0)
                 diis_e.pop(0)
-            nd = len(diis_f)
+            nd = len(diis_f) if it >= self.diis_start else 1
             b = -np.ones((nd + 1, nd + 1))
             b[nd, nd] = 0.0
             for i in range(nd):
                 for j in range(nd):
-                    b[i, j] = np.einsum("ij,ij->", diis_e[i], diis_e[j])
+                    b[i, j] = np.einsum("ij,ij->", diis_e[-nd + i], diis_e[-nd + j])
             rhs = np.zeros(nd + 1)
             rhs[nd] = -1.0
             try:
                 x = np.linalg.solve(b, rhs)[:nd]
-                f = sum(xi * fi for xi, fi in zip(x, diis_f))
+                f = sum(xi * fi for xi, fi in zip(x, diis_f[-nd:]))
             except np.linalg.LinAlgError:
                 pass
+            if self.level_shift > 0.0:
+                # F + shift (S - S D S / 2): the virtual space of the current density moves up by the shift
+                sd = self.s @ dm
+                f = f + self.level_shift * (self.s - 0.5 * sd @ self.s)
             e, c = self._diag(f)
         self.fit.set_k_single(False)
         self._kref, self._kref_pending = None, False
