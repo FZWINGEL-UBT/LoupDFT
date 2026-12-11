@@ -29,6 +29,9 @@ int ldft_gto_exchange(ldft_gto* g, const double* x, const double* y, int ncol, d
 /* ldft_gto_exchange and ldft_gto_vxc's V product in single precision (on != 0; about 1e-7 relative) or double
  * (0, the default). */
 int ldft_gto_set_exchange_single(ldft_gto* g, int on);
+/* ldft_gto_vxc: 0 plain; 1 also store the grid potential as the reference; 2 V of (potential - reference) only
+ * (its product in FP32; E_xc and N of the full density). The reference belongs to the current grid. */
+int ldft_gto_set_xc_mode(ldft_gto* g, int mode);
 /* Caches B_P Y (y: nao x ncol) for ldft_gto_exchange_right; the first call fixes the capacity. */
 int ldft_gto_set_exchange_right(ldft_gto* g, const double* y, int ncol);
 /* k_s = sum_P (B_P X_s)(B_P Y)^T for nset factors X_s (x: nao x (ncol nset), column-major, sets in order),

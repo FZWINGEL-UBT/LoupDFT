@@ -44,6 +44,9 @@ class GtoGrid {
   std::pair<double, double> vxc(const GtoXc& xc, const double* x, const double* y, int ncol, double* v);
   // vxc's V product Phi^T W in FP32 (about 1e-7 relative; early SCF cycles)
   void set_single(bool on) { single_ = on; }
+  // 0: plain; 1: also store each point's potential (the reference); 2: V of (potential - reference) only, its
+  // product in FP32 (E_xc and N stay those of the full density)
+  void set_mode(int m) { mode_ = m; }
   // v: device 3 x nao x nao (antisymmetric), overwritten.
   void vxc_giao(const GtoXc& xc, const double* x, const double* y, int ncol, double* v);
 
@@ -61,6 +64,9 @@ class GtoGrid {
   Device& dev_;
   int nshell_ = 0, ncart_ = 0, nao_ = 0, npoints_ = 0, block_ = 0;
   bool cartesian_ = false, single_ = false;
+  int mode_ = 0;
+  double* pv_ref_ = nullptr;  // 4 npoints, chunk-major (4 n per chunk at 4 p0)
+  bool ref_set_ = false;
   Shell* shells_ = nullptr;
   int* sph_ = nullptr;  // each shell's first spherical function
   struct Chunk {

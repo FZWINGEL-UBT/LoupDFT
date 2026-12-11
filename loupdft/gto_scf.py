@@ -43,6 +43,8 @@ class NativeRKS:
         # after the single phase: K = K(C_r) (double, once) + single-precision K of the change (see _k_of)
         self._kref = None
         self._kref_pending = False
+        self._vref = None  # likewise V_xc: the reference potential on the grid, its V in double precision
+        self._vref_pending = False
         self.converged = False
         self.timings = {}
 
@@ -103,7 +105,16 @@ class NativeRKS:
             veff -= 0.5 * self.hyb * k
             e -= 0.25 * self.hyb * np.einsum("ij,ji->", dm, k)
         if self.kind is not None:
-            exc, nel, vxc = self.fit.vxc(None, self.kind, self.x_scale, self.c_scale, factors=co)
+            mode = 1 if self._vref_pending else (2 if self._vref is not None else 0)
+            self.fit.set_xc_mode(mode)
+            try:
+                exc, nel, vxc = self.fit.vxc(None, self.kind, self.x_scale, self.c_scale, factors=co)
+            finally:
+                self.fit.set_xc_mode(0)
+            if mode == 1:
+                self._vref, self._vref_pending = vxc, False
+            elif mode == 2:
+                vxc = self._vref + vxc
             veff += vxc
             e += exc
             self.nelec_grid = nel
@@ -160,6 +171,7 @@ class NativeRKS:
         single = self.single_switch is not None
         self.fit.set_k_single(single)
         self._kref, self._kref_pending = None, False
+        self._vref, self._vref_pending = None, False
         for it in range(1, self.max_cycle + 1):
             veff, e2 = self.get_veff(c, occ)
             f = self.h + veff
@@ -183,6 +195,7 @@ class NativeRKS:
                     self.fit.set_k_single(False)
                     self.single_cycles = it
                     self._kref_pending = self.hyb != 0
+                    self._vref_pending = self.kind is not None
                 diis_f, diis_e = [], []
                 veff, e2 = self.get_veff(c, occ)
                 f = self.h + veff
@@ -215,6 +228,7 @@ class NativeRKS:
             e, c = self._diag(f)
         self.fit.set_k_single(False)
         self._kref, self._kref_pending = None, False
+        self._vref, self._vref_pending = None, False
         # the energy of the last density; orbitals: eigenvectors of its (unextrapolated) Fock matrix
         e, c = self._diag(self.h + veff)
         self.e_tot = e_tot

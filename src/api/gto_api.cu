@@ -15,6 +15,7 @@ struct ldft_gto {
   std::unique_ptr<gto::GtoDf> df;
   std::unique_ptr<gto::GtoGrid> grid;
   bool single = false;  // early SCF cycles: K and the XC product in FP32
+  int xc_mode = 0;      // GtoGrid::set_mode
   gto::HostBasis orb;  // Cartesian offsets set
   double* d_mat = nullptr;  // nao x nao scratch (persistent)
   double* d_out = nullptr;
@@ -103,6 +104,10 @@ int ldft_gto_set_exchange_single(ldft_gto* g, int on) {
   });
 }
 
+int ldft_gto_set_xc_mode(ldft_gto* g, int mode) {
+  return guarded([&] { g->xc_mode = mode; });
+}
+
 int ldft_gto_set_exchange_right(ldft_gto* g, const double* y, int ncol) {
   return guarded([&] {
     const int n = g->df->nao();
@@ -165,6 +170,7 @@ int ldft_gto_vxc(ldft_gto* g, int kind, double x_scale, double c_scale, const do
     g->dev->upload(dx, x, static_cast<i64>(n) * ncol * sizeof(double));
     if (dy != dx) g->dev->upload(dy, y, static_cast<i64>(n) * ncol * sizeof(double));
     g->grid->set_single(g->single);
+    g->grid->set_mode(g->xc_mode);
     const auto r = g->grid->vxc({kind, x_scale, c_scale}, dx, dy, ncol, g->d_out);
     g->dev->download(v, g->d_out, nn * sizeof(double));
     *exc = r.first;

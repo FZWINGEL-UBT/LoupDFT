@@ -221,6 +221,7 @@ GtoGrid::GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vecto
   for (int i = 0; i < npoints_; ++i)
     for (int c = 0; c < 4; ++c) sorted[4LL * i + c] = points[4LL * idx[i] + c];
   points_ = send(sorted);
+  pv_ref_ = ar.alloc<double>(4LL * std::max(npoints_, 1));  // incremental XC (mode 2)
 
   std::vector<double> ext(nshell_);
   for (int s = 0; s < nshell_; ++s) ext[s] = shell_extent(shells[s], exps, coefs);
@@ -380,7 +381,10 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
   double* ew = ar.alloc<double>(nb);
   double* nw = ar.alloc<double>(nb);
   double* acc = ar.alloc_zero<double>(static_cast<i64>(nao) * nao);
-  const bool single = single_;
+  const int mode = mode_;
+  LDFT_REQUIRE(mode != 2 || ref_set_, "gto: incremental XC without a reference");
+  if (mode == 1) ref_set_ = true;
+  const bool single = single_ || mode == 2;
   float* phif = single ? ar.alloc<float>(static_cast<i64>(nb) * nm) : nullptr;
   float* wf = single ? ar.alloc<float>(static_cast<i64>(nb) * nm) : nullptr;
   float* subf = single ? ar.alloc<float>(static_cast<i64>(nm) * nm) : nullptr;
@@ -394,6 +398,13 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
     pt.mark("eval_ao");
     density(c, xc, phi, xf, yf, ncol, xs, px, py, pv, ew, nw, &pt);
     pt.mark("density");
+    if (mode == 1) {
+      dev_.copy(pv_ref_ + 4LL * chunks_[c].p0, pv, 4LL * n * sizeof(double));
+    } else if (mode == 2) {
+      double* pp = pv;
+      const double* rr = pv_ref_ + 4LL * chunks_[c].p0;
+      parallel_for(dev_, 4LL * n, [=] __device__(i64 i) { pp[i] -= rr[i]; });
+    }
     const double* ph = phi;
     const double* vv = pv;
     double* ww = w;

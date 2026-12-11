@@ -97,6 +97,11 @@ class DensityFit:
         from ._lib import check, lib
         check(lib().ldft_gto_set_exchange_single(self._h, int(bool(on))))
 
+    def set_xc_mode(self, mode):
+        """vxc: 0 plain, 1 store the reference potential, 2 the change of V from the reference only."""
+        from ._lib import check, lib
+        check(lib().ldft_gto_set_xc_mode(self._h, int(mode)))
+
     def set_k_right(self, y):
         """Caches B_P Y on the device for get_k_right (the first call fixes the column capacity)."""
         from ._lib import check, lib
