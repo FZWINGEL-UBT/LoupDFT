@@ -2,6 +2,7 @@
 #include <memory>
 #include <vector>
 
+#include "core/gpu_api.hpp"
 #include "api/guard.hpp"
 #include "core/device.hpp"
 #include "loupdft_gto.h"
@@ -107,6 +108,19 @@ int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j) {
     g->dev->upload(g->d_mat, d, nn * sizeof(double));
     g->df->coulomb(g->d_mat, g->d_out);
     g->dev->download(j, g->d_out, nn * sizeof(double));
+  });
+}
+
+int ldft_gto_set_host_b(ldft_gto* g, int on) {
+  return guarded([&] { g->df->set_host_b(on != 0); });
+}
+
+int ldft_gpu_mem_info(double* free_gib, double* total_gib) {
+  return guarded([&] {
+    std::size_t f = 0, t = 0;
+    LDFT_CUDA(gpuMemGetInfo(&f, &t));
+    *free_gib = f / 1073741824.0;
+    *total_gib = t / 1073741824.0;
   });
 }
 

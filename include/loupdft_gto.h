@@ -28,6 +28,10 @@ int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j);
 int ldft_gto_exchange(ldft_gto* g, const double* x, const double* y, int ncol, double* k);
 /* ldft_gto_exchange and ldft_gto_vxc's V product in single precision (on != 0; about 1e-7 relative) or double
  * (0, the default). */
+/* B (the packed three-centre tensor) in pinned host memory, read over the bus; call before ldft_gto_build_df. */
+int ldft_gto_set_host_b(ldft_gto* g, int on);
+/* Free and total memory of the current GPU (GiB). */
+int ldft_gpu_mem_info(double* free_gib, double* total_gib);
 int ldft_gto_set_exchange_single(ldft_gto* g, int on);
 /* ldft_gto_vxc: 0 plain; 1 also store the grid potential and density as the reference; 2 V of (potential -
  * reference) only (its product in FP32; E_xc and N of the full density); 3 as 2 with x = X - X_r, y = X + X_r

@@ -1,4 +1,6 @@
 // Layer 3 (operators): density-fitted J and K over a Gaussian basis (gto_df.hpp).
+#include <string>
+#include <stdexcept>
 #include "operators/gto_df.hpp"
 
 #include <algorithm>
@@ -280,6 +282,10 @@ std::vector<double> GtoDf::metric() {
   return out;  // symmetric: row-major = column-major
 }
 
+GtoDf::~GtoDf() {
+  if (host_b_ && b_) gpuFreeHost(b_);
+}
+
 void GtoDf::build(const std::vector<double>& w) {
   const int nco = orb_.ncart, ns = orb_.nsph, nau = aux_.nsph;
   const i64 nn = static_cast<i64>(ns) * ns;
@@ -291,7 +297,17 @@ void GtoDf::build(const std::vector<double>& w) {
   const double ubytes = ub_env ? std::atof(ub_env) * 1024 * 1024 : kUnpackBytes;
   pblk_ = static_cast<int>(std::max<double>(1.0, std::min<double>(nau, ubytes / (8.0 * nn))));
   const i64 np = npair_;
-  if (!b_) b_ = ar.alloc<double>(np * nau);
+  if (!b_) {
+    if (host_b_) {
+      void* hp = nullptr;
+      if (gpuMallocHost(&hp, static_cast<std::size_t>(np) * nau * sizeof(double)) != gpuSuccess || !hp)
+        throw std::runtime_error("gto: cannot pin " + std::to_string(8.0 * np * nau / 1073741824.0) +
+                                 " GiB of host memory for B (host mode)");
+      b_ = static_cast<double*>(hp);
+    } else {
+      b_ = ar.alloc<double>(np * nau);
+    }
+  }
   if (!w_) w_ = ar.alloc<double>(static_cast<i64>(nau) * nau);
   dev_.upload(w_, w.data(), w.size() * sizeof(double));  // row-major W = column-major W^T
   ArenaScope sc(ar);

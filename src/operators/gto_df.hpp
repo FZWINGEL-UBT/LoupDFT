@@ -33,6 +33,12 @@ struct HostBasis {
 class GtoDf {
  public:
   GtoDf(Device& dev, HostBasis orb, HostBasis aux);
+  ~GtoDf();
+  GtoDf(const GtoDf&) = delete;
+  GtoDf& operator=(const GtoDf&) = delete;
+  // B in pinned host memory (read by the GPU over the bus) instead of the device arena; before build().
+  void set_host_b(bool on) { host_b_ = on; }
+  bool host_b() const { return host_b_; }
 
   int nao() const { return orb_.nsph; }
   int naux() const { return aux_.nsph; }
@@ -94,6 +100,7 @@ class GtoDf {
   Shell* unit_ = nullptr;  // the constant-1 shell (metric)
   double* w_ = nullptr;  // fitting matrix (column-major W^T = W)
   double* rys_ = nullptr;
+  bool host_b_ = false;    // b_ in pinned host memory (set_host_b)
   double* b_ = nullptr;    // packed: npair x naux
   int npair_ = 0, pblk_ = 0;  // auxiliary functions per unpacked block
   bool k_single_ = false;
