@@ -97,6 +97,8 @@ class GtoDf {
   double* b_ = nullptr;    // packed: npair x naux
   int npair_ = 0, pblk_ = 0;  // auxiliary functions per unpacked block
   bool k_single_ = false;
+  // orbital shell pairs (a >= b) with a primitive pair above the 3c kernel's cut for some auxiliary shell
+  std::vector<std::pair<int, int>> pairs_;
   double* by_ = nullptr;  // B_P Y of set_exchange_right, per block of pblk: [m + p nao + i nao pb] at P0 nao ncol
   float* byf_ = nullptr;  // by_ in FP32 (exchange_right in the single mode)
   int by_cols_ = 0, by_cap_ = 0;

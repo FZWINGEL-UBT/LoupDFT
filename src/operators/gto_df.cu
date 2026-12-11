@@ -2,6 +2,7 @@
 #include "operators/gto_df.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 
 #include "core/arena.hpp"
@@ -197,6 +198,24 @@ GtoDf::GtoDf(Device& dev, HostBasis orb, HostBasis aux) : dev_(dev), orb_h_(std:
   unit_ = d_all + orb_.nshell + aux_.nshell;
   orb_.exps = aux_.exps = d_e;
   orb_.coefs = aux_.coefs = d_c;
+  // shell pairs: max over primitive pairs of |exp(-al be / p |AB|^2) c_a c_b fac_a fac_b| max_C |fac_C| against
+  // the kernel's cut (gto_coulomb.cu, 1e-15): a pair below it contributes exactly nothing there
+  double cfac = 0.0;
+  for (const Shell& s : aux_h_.shells) cfac = std::max(cfac, std::fabs(s.fac));
+  for (int a = 0; a < static_cast<int>(orb_h_.shells.size()); ++a)
+    for (int b = 0; b <= a; ++b) {
+      const Shell &A = orb_h_.shells[a], &B = orb_h_.shells[b];
+      double ab2 = 0.0;
+      for (int x = 0; x < 3; ++x) ab2 += (A.center[x] - B.center[x]) * (A.center[x] - B.center[x]);
+      double mx = 0.0;
+      for (int i = 0; i < A.nprim; ++i)
+        for (int j = 0; j < B.nprim; ++j) {
+          const double al = orb_h_.exps[A.prim + i], be = orb_h_.exps[B.prim + j];
+          mx = std::max(mx, std::fabs(std::exp(-al * be / (al + be) * ab2) * orb_h_.coefs[A.prim + i] *
+                                      orb_h_.coefs[B.prim + j] * A.fac * B.fac));
+        }
+      if (mx * cfac >= 1e-15 * 0.5) pairs_.push_back({a, b});  // half the cut: rounding margin
+    }
   const std::vector<double> tab = build_rys_table();
   rys_ = ar.alloc<double>(tab.size());
   dev_.upload(rys_, tab.data(), tab.size() * sizeof(double));
@@ -255,11 +274,12 @@ void GtoDf::build(const std::vector<double>& w) {
     LDFT_REQUIRE(s1 > s0, "gto: arena too small for one auxiliary shell");
     tr.clear();
     for (int c = s0; c < s1; ++c)
-      for (int a = 0; a < orb_.nshell; ++a)
-        for (int b = 0; b <= a; ++b) tr.push_back({a, b, orb_.nshell + c});
+      for (const auto& ab : pairs_) tr.push_back({ab.first, ab.second, orb_.nshell + c});
     dev_.upload(d_tr, tr.data(), tr.size() * sizeof(Triple));
-    // x[c][b][a]: column-major nco x nco per auxiliary function c (local index)
+    // x[c][b][a]: column-major nco x nco per auxiliary function c (local index); screened pairs stay zero
     const i64 sxc = static_cast<i64>(nco) * nco;
+    if (pairs_.size() < static_cast<std::size_t>(orb_.nshell) * (orb_.nshell + 1) / 2)
+      dev_.zero(x, sxc * cb * sizeof(double));
     pt.mark("setup");
     coulomb_3c(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, static_cast<int>(tr.size()), x - c0 * sxc, 1,
                nco, sxc, true);
@@ -518,11 +538,12 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
     const i64 sxc = static_cast<i64>(nco) * nco;
     tr.clear();
     for (int c = s0; c < s1; ++c)
-      for (int a = 0; a < nraw; ++a)
-        for (int b = 0; b <= a; ++b) tr.push_back({a, b, orb_.nshell + c});
+      for (const auto& ab : pairs_) tr.push_back({ab.first, ab.second, orb_.nshell + c});
     dev_.upload(d_tr, tr.data(), tr.size() * sizeof(Triple));
-    pt.mark("setup");
     const i64 sblk = sxc * cmax;
+    if (pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2)
+      for (int o = 0; o < 4; ++o) dev_.zero(x + o * sblk, sxc * cb * sizeof(double));
+    pt.mark("setup");
     double* const outs[4] = {x - c0 * sxc, x + sblk - c0 * sxc, x + 2 * sblk - c0 * sxc, x + 3 * sblk - c0 * sxc};
     coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, static_cast<int>(tr.size()), outs, 1, nco, sxc,
                  true);
