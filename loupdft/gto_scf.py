@@ -102,11 +102,16 @@ class NativeRKS:
     def _veff_factor(self, co):
         """(V_eff, E_two-electron + E_xc) of D = co co^T."""
         dm = co @ co.T
-        j = self.fit.get_j(dm)
+        if self.hyb != 0:
+            # J after K: with B partly in host memory J rides on K's pass over it (defer_j / take_j)
+            self.fit.defer_j(dm)
+            k = self._k_of(co)
+            j = self.fit.take_j()
+        else:
+            j = self.fit.get_j(dm)
         veff = j.copy()
         e = 0.5 * np.einsum("ij,ji->", dm, j)
         if self.hyb != 0:
-            k = self._k_of(co)
             veff -= 0.5 * self.hyb * k
             e -= 0.25 * self.hyb * np.einsum("ij,ji->", dm, k)
         if self.kind is not None:

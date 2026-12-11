@@ -49,6 +49,11 @@ class GtoDf {
   void build(const std::vector<double>& w);
   // d: device nao x nao (symmetric or not: J uses it as given); j: device nao x nao.
   void coulomb(const double* d, double* j);
+  // Split mode: coulomb in two parts around an exchange call, which then also does J on the host blocks it
+  // stages (one pass over the host part): coulomb_defer(d) before, coulomb_take(j) after (any order is right,
+  // blocks the exchange did not visit are done in take).
+  void coulomb_defer(const double* d);
+  void coulomb_take(double* j);
   // x, y: device nao x ncol column-major; k += K[X, Y] (device nao x nao, column-major).
   void exchange(const double* x, const double* y, int ncol, double* k);
   // Caches B_P Y (y: device nao x ncol) for exchange_right; the first call (or reserve_exchange_right,
@@ -113,6 +118,12 @@ class GtoDf {
   void release_block(const double* staged) const;
   void stage_copy(int slot, int p0) const;
   mutable double* stage_[2] = {nullptr, nullptr};
+  void j_on_block(int p0, int pb, const double* blk) const;  // pending J: the block's c and J part
+  mutable bool pj_active_ = false;
+  mutable std::vector<char> pj_done_;  // per host block
+  double* pj_dp_ = nullptr;            // packed density (npair)
+  double* pj_c_ = nullptr;             // fit coefficients (naux)
+  double* pj_jp_ = nullptr;            // packed J (npair)
   mutable int stage_p_[2] = {-1, -1};
   mutable int stage_next_ = 0;
   void* copy_stream_ = nullptr;           // gpuStream_t

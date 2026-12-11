@@ -24,6 +24,10 @@ int ldft_gto_metric(ldft_gto* g, double* out);
 int ldft_gto_build_df(ldft_gto* g, const double* w);
 /* J[D]. */
 int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j);
+/* J around an exchange call (split mode: J on the host blocks the exchange stages, one bus pass): defer sets
+ * *deferred (0: not split, call ldft_gto_coulomb instead), take returns J. */
+int ldft_gto_coulomb_defer(ldft_gto* g, const double* d, int* deferred);
+int ldft_gto_coulomb_take(ldft_gto* g, double* j);
 /* K of the density X Y^T: sum_P (B_P X)(B_P Y)^T. */
 int ldft_gto_exchange(ldft_gto* g, const double* x, const double* y, int ncol, double* k);
 /* ldft_gto_exchange and ldft_gto_vxc's V product in single precision (on != 0; about 1e-7 relative) or double

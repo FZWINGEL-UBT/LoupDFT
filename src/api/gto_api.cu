@@ -102,6 +102,24 @@ int ldft_gto_build_df(ldft_gto* g, const double* w) {
   });
 }
 
+int ldft_gto_coulomb_defer(ldft_gto* g, const double* d, int* deferred) {
+  return guarded([&] {
+    const i64 nn = static_cast<i64>(g->df->nao()) * g->df->nao();
+    *deferred = g->df->b_device_cols() < g->df->naux() ? 1 : 0;
+    if (!*deferred) return;
+    g->dev->upload(g->d_mat, d, nn * sizeof(double));
+    g->df->coulomb_defer(g->d_mat);
+  });
+}
+
+int ldft_gto_coulomb_take(ldft_gto* g, double* j) {
+  return guarded([&] {
+    const i64 nn = static_cast<i64>(g->df->nao()) * g->df->nao();
+    g->df->coulomb_take(g->d_out);
+    g->dev->download(j, g->d_out, nn * sizeof(double));
+  });
+}
+
 int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j) {
   return guarded([&] {
     const i64 nn = static_cast<i64>(g->df->nao()) * g->df->nao();

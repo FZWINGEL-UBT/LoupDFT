@@ -110,6 +110,26 @@ class DensityFit:
             lib().ldft_gto_free(h)
             self._h = None
 
+    def defer_j(self, dm):
+        """Starts J of dm for take_j after the next K call (split mode: J rides on that K's pass over the host
+        part of B); otherwise take_j computes it."""
+        import ctypes
+
+        from ._lib import check, lib
+        d = np.asfortranarray(dm, float)
+        flag = ctypes.c_int()
+        check(lib().ldft_gto_coulomb_defer(self._h, _ptr(d), ctypes.byref(flag)))
+        self._pending_j = None if flag.value else d
+
+    def take_j(self):
+        from ._lib import check, lib
+        if self._pending_j is not None:
+            d, self._pending_j = self._pending_j, None
+            return self.get_j(d)
+        j = np.zeros((self.nao, self.nao), order="F")
+        check(lib().ldft_gto_coulomb_take(self._h, _ptr(j)))
+        return np.ascontiguousarray(j)
+
     def get_j(self, dm):
         from ._lib import check, lib
         d = np.asfortranarray(dm, float)

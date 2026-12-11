@@ -75,17 +75,63 @@ void unpack_launch(Device& dev, const double* b, i64 np, int ns, int pb, T* u) {
 }
 
 void GtoDf::unpack(int p0, int pb, double* u) const {
-  if (p0 < nd_) return unpack_launch(dev_, bcol(p0), npair_, orb_.nsph, pb, u);  // blocks never straddle nd_
+  if (p0 < nd_ || !stage_[0]) return unpack_launch(dev_, bcol(p0), npair_, orb_.nsph, pb, u);  // never straddles nd_
   const double* st = stage_block(p0, pb);
   unpack_launch(dev_, st, npair_, orb_.nsph, pb, u);
+  j_on_block(p0, pb, st);
   release_block(st);
 }
 
 void GtoDf::unpack(int p0, int pb, float* u) const {
-  if (p0 < nd_) return unpack_launch(dev_, bcol(p0), npair_, orb_.nsph, pb, u);
+  if (p0 < nd_ || !stage_[0]) return unpack_launch(dev_, bcol(p0), npair_, orb_.nsph, pb, u);
   const double* st = stage_block(p0, pb);
   unpack_launch(dev_, st, npair_, orb_.nsph, pb, u);
+  j_on_block(p0, pb, st);
   release_block(st);
+}
+
+void GtoDf::j_on_block(int p0, int pb, const double* blk) const {
+  if (!pj_active_) return;
+  const int q = (p0 - nd_) / pblk_;
+  if (pj_done_[q]) return;
+  pj_done_[q] = 1;
+  const int np = static_cast<int>(npair_);
+  gemm(dev_, 'T', 'N', pb, 1, np, 1.0, blk, np, pj_dp_, np, 0.0, pj_c_ + p0, pb);
+  gemm(dev_, 'N', 'N', np, 1, pb, 1.0, blk, np, pj_c_ + p0, pb, 1.0, pj_jp_, np);
+}
+
+void GtoDf::coulomb_defer(const double* d) {
+  if (!stage_[0]) return;  // not split: coulomb_take computes J
+  const i64 ns = orb_.nsph;
+  double* dp = pj_dp_;
+  parallel_for(dev_, ns * ns, [=] __device__(i64 i) {
+    const i64 m = i % ns, n = i / ns;
+    if (m < n) return;
+    dp[pair_index(m, n, ns)] = m == n ? d[i] : d[i] + d[n + m * ns];
+  });
+  dev_.zero(pj_jp_, npair_ * sizeof(double));
+  pj_done_.assign((aux_.nsph - nd_ + pblk_ - 1) / pblk_, 0);
+  pj_active_ = true;
+}
+
+void GtoDf::coulomb_take(double* j) {
+  LDFT_REQUIRE(pj_active_, "gto: coulomb_take without coulomb_defer");
+  const int nau = aux_.nsph, np = static_cast<int>(npair_);
+  const i64 ns = orb_.nsph;
+  for (int p0 = nd_; p0 < nau; p0 += pblk_) {  // host blocks the exchange did not stage
+    if (pj_done_[(p0 - nd_) / pblk_]) continue;
+    const int pb = std::min(pblk_, nau - p0);
+    const double* st = stage_block(p0, pb);
+    j_on_block(p0, pb, st);
+    release_block(st);
+  }
+  pj_active_ = false;
+  if (nd_ > 0) {
+    gemm(dev_, 'T', 'N', nd_, 1, np, 1.0, b_, np, pj_dp_, np, 0.0, pj_c_, nd_);
+    gemm(dev_, 'N', 'N', np, 1, nd_, 1.0, b_, np, pj_c_, nd_, 1.0, pj_jp_, np);
+  }
+  const double* jp = pj_jp_;
+  parallel_for(dev_, ns * ns, [=] __device__(i64 i) { j[i] = jp[pair_index(i % ns, i / ns, ns)]; });
 }
 
 void GtoDf::stage_copy(int slot, int p0) const {
@@ -358,6 +404,9 @@ void GtoDf::build(const std::vector<double>& w) {
       const char* se = std::getenv("LOUPDFT_GTO_STAGE");
       if (!se || std::atoi(se) != 0) {
         for (int i = 0; i < 2; ++i) stage_[i] = ar.alloc<double>(np * pblk_);
+        pj_dp_ = ar.alloc<double>(np);
+        pj_jp_ = ar.alloc<double>(np);
+        pj_c_ = ar.alloc<double>(nau);
         gpuStream_t cs;
         LDFT_CUDA(gpuStreamCreateWithFlags(&cs, gpuStreamNonBlocking));
         copy_stream_ = cs;
