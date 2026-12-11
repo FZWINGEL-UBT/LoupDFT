@@ -62,8 +62,8 @@ struct NmrOptions {
   bool mixed = true;
   // Several GPUs (PLAN.md section 15): the basis holds this rank's k-points, k_all / kweight_all every k-point
   // of the calculation (the time-reversal test is made on all of them). Each rank runs the passes of its
-  // k-points; the sums over k (current, f-sum, Q, para terms, dia) are taken over the group before the
-  // susceptibility, the induced field and the totals, which every rank then has. Null: one GPU.
+  // k-points and transforms the local current to induced fields. The group sums those fields, f-sum,
+  // Q, para terms and dia; only rank zero assembles susceptibility, shape and totals. Null: one GPU.
   Comm* comm = nullptr;
   const std::vector<Vec3>* kfrac_all = nullptr;
   const std::vector<double>* kweight_all = nullptr;
