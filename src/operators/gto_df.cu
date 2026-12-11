@@ -812,11 +812,10 @@ void GtoDf::mo_ov_tensor_f32(const double* co, int nocc, const double* cv, int n
   float* cvf = ar.alloc<float>(static_cast<i64>(ns) * nvirt);
   parallel_for(dev_, static_cast<i64>(ns) * nocc, [=] __device__(i64 i) { cof[i] = static_cast<float>(co[i]); });
   parallel_for(dev_, static_cast<i64>(ns) * nvirt, [=] __device__(i64 i) { cvf[i] = static_cast<float>(cv[i]); });
-  const i64 room = static_cast<i64>(ar.capacity() - ar.used()) / 4 - 1024;
-  const i64 per_o = static_cast<i64>(ns + nvirt) * pblk_;
-  const int cc = static_cast<int>(std::min<i64>(nocc, std::max<i64>(1, room / (2 * per_o))));
+  const i64 room = static_cast<i64>((ar.capacity() - ar.used()) / sizeof(float)) - 1024;
+  const int cc = static_cast<int>(std::min<i64>(nocc, std::max<i64>(1, room / ub)));
   float* bx = ar.alloc<float>(ub * cc);
-  float* z = ar.alloc<float>(static_cast<i64>(nvirt) * pblk_ * cc);
+  const i64 stride = static_cast<i64>(nau) * nvirt;
   for (int p0 = 0; p0 < nau; p0 += pblk_) {
     const int pb = std::min(pblk_, nau - p0);
     const int rows = ns * pb;
@@ -825,17 +824,10 @@ void GtoDf::mo_ov_tensor_f32(const double* co, int nocc, const double* cv, int n
       const int nc = std::min(cc, nocc - i0);
       gemm_batched(dev_, 'N', 'N', rows, nc, ns, 1.0f, uu, rows, 0, cof + static_cast<i64>(i0) * ns, ns, 0, 0.0f, bx,
                    rows, 0, 1);
-      gemm_batched(dev_, 'T', 'N', nvirt, pb * nc, ns, 1.0f, cvf, ns, 0, bx, ns, 0, 0.0f, z, nvirt, 0, 1);
-      const i64 tot = static_cast<i64>(nvirt) * pb * nc;
-      const float* zp = z;
-      float* out = bia;
-      parallel_for(dev_, tot, [=] __device__(i64 idx) {
-        const i64 a = idx % nvirt;
-        const i64 q = idx / nvirt;
-        const i64 p = q % pb;
-        const i64 i = q / pb;
-        out[(p0 + p) + static_cast<i64>(nau) * (a + static_cast<i64>(nvirt) * (i0 + i))] = zp[idx];
-      });
+      // Each occupied column of bx is an ns x pb matrix. Form bx_i^T Cv directly in
+      // its strided P x a output slice, avoiding both temporary z and a scattered transpose.
+      gemm_batched(dev_, 'T', 'N', pb, nvirt, ns, 1.0f, bx, ns, rows, cvf, ns, 0, 0.0f,
+                   bia + p0 + stride * i0, nau, stride, nc);
     }
   }
 }
