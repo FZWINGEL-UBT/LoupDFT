@@ -352,6 +352,7 @@ void GtoDf::exchange(const double* x, const double* y, int ncol, double* k) {
 void GtoDf::reserve_exchange_right(int ncol) {
   if (by_) return;
   by_ = dev_.arena().alloc<double>(static_cast<i64>(orb_.nsph) * aux_.nsph * ncol);
+  byf_ = dev_.arena().alloc<float>(static_cast<i64>(orb_.nsph) * aux_.nsph * ncol);
   by_cap_ = ncol;
 }
 
@@ -369,12 +370,51 @@ void GtoDf::set_exchange_right(const double* y, int ncol) {
     unpack(p0, pb, u);
     gemm(dev_, 'N', 'N', rows, ncol, ns, 1.0, u, rows, y, ns, 0.0, by_ + static_cast<i64>(p0) * ns * ncol, rows);
   }
+  const double* bd = by_;
+  float* bf = byf_;
+  parallel_for(dev_, static_cast<i64>(ns) * nau * ncol, [=] __device__(i64 i) { bf[i] = static_cast<float>(bd[i]); });
+}
+
+void GtoDf::exchange_right_single(const double* x, int nset, double* k) {
+  auto& ar = dev_.arena();
+  ArenaScope sc(ar);
+  const int ns = orb_.nsph, nau = aux_.nsph, nc = by_cols_;
+  const i64 ub = static_cast<i64>(ns) * pblk_, nn = static_cast<i64>(ns) * ns;
+  float* u = ar.alloc<float>(ub * ns);
+  const i64 nx = static_cast<i64>(ns) * nc * nset;
+  float* xf = ar.alloc<float>(nx);
+  float* kf = ar.alloc<float>(nn);
+  parallel_for(dev_, nx, [=] __device__(i64 i) { xf[i] = static_cast<float>(x[i]); });
+  const i64 room = static_cast<i64>(ar.capacity() - ar.used()) / 4 - 1024;
+  const int sb = static_cast<int>(std::min<i64>(nset, std::max<i64>(1, room / (ub * nc))));
+  float* bx = ar.alloc<float>(ub * nc * sb);
+  dev_.zero(k, nset * nn * sizeof(double));
+  for (int p0 = 0; p0 < nau; p0 += pblk_) {
+    const int pb = std::min(pblk_, nau - p0), rows = ns * pb;
+    unpack(p0, pb, u);
+    const float* byb = byf_ + static_cast<i64>(p0) * ns * nc;
+    for (int s0 = 0; s0 < nset; s0 += sb) {
+      const int m = std::min(sb, nset - s0);
+      gemm_batched(dev_, 'N', 'N', rows, nc * m, ns, 1.0f, u, rows, 0, xf + static_cast<i64>(s0) * nc * ns, ns, 0,
+                   0.0f, bx, rows, 0, 1);
+      for (int s = 0; s < m; ++s) {
+        gemm_batched(dev_, 'N', 'T', ns, ns, pb * nc, 1.0f, bx + s * static_cast<i64>(rows) * nc, ns, 0, byb, ns, 0,
+                     0.0f, kf, ns, 0, 1);
+        const float* kk = kf;
+        double* ks = k + (s0 + s) * nn;
+        parallel_for(dev_, nn, [=] __device__(i64 i) { ks[i] += static_cast<double>(kk[i]); });
+      }
+    }
+  }
 }
 
 void GtoDf::exchange_right(const double* x, int nset, double* k, bool anti) {
   LDFT_REQUIRE(by_ && by_cols_ > 0, "gto: exchange_right without set_exchange_right");
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
+  if (k_single_) {
+    exchange_right_single(x, nset, k);
+  } else {
   const int ns = orb_.nsph, nau = aux_.nsph, nc = by_cols_;
   const i64 ub = static_cast<i64>(ns) * pblk_, nn = static_cast<i64>(ns) * ns;
   double* u = ar.alloc<double>(ub * ns);
@@ -394,7 +434,10 @@ void GtoDf::exchange_right(const double* x, int nset, double* k, bool anti) {
              k + (s0 + s) * nn, ns);
     }
   }
+  }
   if (!anti) return;
+  const int ns = orb_.nsph;
+  const i64 nn = static_cast<i64>(ns) * ns;
   double* kk = k;
   parallel_for(dev_, nset * nn, [=] __device__(i64 i) {
     const i64 b = i / nn, j = i % nn, r = j % ns, q = j / ns;

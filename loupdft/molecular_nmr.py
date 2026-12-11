@@ -299,6 +299,65 @@ def _auxmol(mf):
     return wdf.auxmol
 
 
+def _pcg(apply_a, b, de, tol, max_cycle, verbose=False):
+    """Preconditioned CG from zero for the three directions of A u = b (NumPy); (u, iterations)."""
+    u = np.zeros_like(b)
+    bn = np.sqrt(np.einsum("xai,xai->x", b, b))
+    nz = bn > 0
+    r = b.copy()
+    z = r / de[None]
+    p = z.copy()
+    rz = np.einsum("xai,xai->x", r, z)
+    it = 0
+    for it in range(1, max_cycle + 1):
+        ap = apply_a(p)
+        pap = np.einsum("xai,xai->x", p, ap)
+        active = (rz > 0) & (pap > 0)
+        if not active.any():
+            break
+        alpha = np.where(active, rz / np.where(active, pap, 1.0), 0.0)
+        u = u + alpha[:, None, None] * p
+        r = r - alpha[:, None, None] * ap
+        rel = np.where(nz, np.sqrt(np.einsum("xai,xai->x", r, r)) / np.where(nz, bn, 1.0), 0.0)
+        if verbose:
+            print(f"  CG {it} residual {rel.max():.2e}", flush=True)
+        if rel.max() < tol:
+            break
+        z = r / de[None]
+        rzn = np.einsum("xai,xai->x", r, z)
+        beta = np.where(active, rzn / np.where(active, rz, 1.0), 0.0)
+        p = np.where(active[:, None, None], z + beta[:, None, None] * p, 0.0)
+        rz = np.where(active, rzn, 0.0)
+    return u, it
+
+
+def _cphf_refined(apply_a, rhs, de, tol, max_cycle, fit, verbose=False):
+    """A u = rhs with single-precision K in the CG steps and double-precision residuals."""
+    bn = np.sqrt(np.einsum("xai,xai->x", rhs, rhs))
+    nz = bn > 0
+    u = np.zeros_like(rhs)
+    r = rhs
+    res, its = 1.0, 0
+    for outer in range(6):
+        inner = max(1e-5, 0.3 * tol / res) if outer else 1e-5
+        fit.set_k_single(True)
+        try:
+            du, n = _pcg(apply_a, r, de, min(inner, 0.1), max_cycle, verbose)
+        finally:
+            fit.set_k_single(False)
+        u, its = u + du, its + n
+        r = rhs - apply_a(u)
+        res = float(np.where(nz, np.sqrt(np.einsum("xai,xai->x", r, r)) / np.where(nz, bn, 1.0), 0.0).max())
+        if verbose:
+            print(f"CPHF refinement {outer} residual {res:.2e} (double)", flush=True)
+        if res < tol:
+            break
+    else:
+        import warnings
+        warnings.warn(f"CPHF refinement not converged (residual {res:.1e}, tol {tol:.0e})")
+    return u, its
+
+
 def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False, giao_2e=None):
     """giao_2e: "exact" (libcint four-centre derivative integrals on the CPU) or "df" (density fitting with the
     mean field's auxiliary basis, on its device); default "df" for density-fitted mean fields.
@@ -396,7 +455,12 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     # preconditioned CG, the three field directions together (A is Hermitian positive definite)
     u = rhs / de[None]
     it = 0
-    if hyb != 0 and u.size > 0:
+    if native and hyb != 0 and u.size > 0:
+        # CG with single-precision K to a relative residual of 1e-5, then iterative refinement: the residual with
+        # double-precision K, its correction again in single precision (two or three double applications instead of
+        # one per CG step)
+        u, it = _cphf_refined(apply_a, rhs, de, tol, max_cycle, mf.fit, verbose)
+    elif hyb != 0 and u.size > 0:
         r = rhs - apply_a(u)
         bn = xp.sqrt(xp.einsum("xai,xai->x", rhs, rhs))
 

@@ -61,6 +61,7 @@ class GtoDf {
   // about 1e-7 relative, for early SCF cycles
   void set_exchange_single(bool on) { k_single_ = on; }
   void exchange_single(const double* x, const double* y, int ncol, double* k);
+  void exchange_right_single(const double* x, int nset, double* k);
   // c_P = sum_mn B_P,mn d_mn (device naux)
   void fit_coeffs(const double* d, double* c);
 
@@ -97,6 +98,7 @@ class GtoDf {
   int npair_ = 0, pblk_ = 0;  // auxiliary functions per unpacked block
   bool k_single_ = false;
   double* by_ = nullptr;  // B_P Y of set_exchange_right, per block of pblk: [m + p nao + i nao pb] at P0 nao ncol
+  float* byf_ = nullptr;  // by_ in FP32 (exchange_right in the single mode)
   int by_cols_ = 0, by_cap_ = 0;
 };
 
