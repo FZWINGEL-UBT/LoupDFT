@@ -15,6 +15,7 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import warnings
 from pathlib import Path
@@ -188,12 +189,16 @@ def run(name, ngpu):
 def _record(path, rows, rec):
     print(json.dumps(rec, allow_nan=False), flush=True)
     rows.append(rec)
-    tmp = path.with_name(path.name + ".tmp")
-    with tmp.open("w") as f:
-        json.dump(rows, f, indent=1, allow_nan=False)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    tmp = tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False)
+    try:
+        with tmp:
+            json.dump(rows, tmp, indent=1, allow_nan=False)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, path)
+    except OSError:
+        Path(tmp.name).unlink(missing_ok=True)
+        raise
 
 
 def _pair(path, name, g):
@@ -234,14 +239,13 @@ def main():
         default="si64_k,si64_k16,quartz_nmr,si216_gamma,ala4_df,ala4_cosx,ala8_df,ala8_cosx",
     )
     a = p.parse_args()
-    path = Path(a.out).resolve()
-    path.unlink(missing_ok=True)
     if not all(math.isfinite(v) and v > 0 for v in (a.timeout, a.total_timeout)):
         p.error("deadlines must be finite and positive")
     gpu_counts = [int(x) for x in a.gpus.split(",")]
     cases = a.cases.split(",")
     if not cases or set(cases) - PW_CASES - GTO_CASES or gpu_counts != sorted(set(gpu_counts)) or gpu_counts[0] != 1:
         p.error("choose known cases and increasing GPU counts beginning with 1")
+    path = Path(a.out).absolute()
     rows = []
     deadline = time.monotonic() + a.total_timeout
     for name in cases:
