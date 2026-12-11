@@ -158,7 +158,7 @@ def test_an_error_on_one_rank_reaches_the_caller_without_a_hang():
 
 # ---- crystal GIPAW NMR (stage C): each GPU runs the passes of its k-points, the sums over k are reduced ----
 
-NMR_TERMS = ("total", "bare", "para", "dia", "para_oo", "para_lq", "chi_pgv", "chi_vgv", "fsum")
+NMR_TERMS = ("total", "bare", "para", "dia", "para_oo", "para_lq", "core", "shape", "chi_pgv", "chi_vgv", "fsum")
 
 
 def _nmr_si(gpus, sym):
@@ -178,6 +178,10 @@ def _nmr_si(gpus, sym):
 
 def _nmr_close(a, b, ppm=1e-3):
     assert a["time_reversal"] == b["time_reversal"]
+    for result in (a, b):
+        assert 0 < result["cg_iterations"] <= 400 and result["cg_residual"] <= 1e-7
+        assert 0 < result["eig_iterations"] <= 200 and result["eig_residual"] <= 1e-8
+        np.testing.assert_allclose(result["shape"], -1e6 * 8 * np.pi / 3 * result["chi_pgv"], atol=1e-9)
     for t in NMR_TERMS:
         # chi to 1e-9 (|chi| ~ 1e-5); the f-sum check (|f| ~ 40, a diagnostic) to 1e-6
         tol = {"chi_pgv": 1e-9, "chi_vgv": 1e-9, "fsum": 1e-6}.get(t, ppm)
@@ -190,6 +194,22 @@ def test_nmr_group_matches_one_gpu(sym, gpus):
     time reversal (the +q passes only; the test is made on the whole k-list, whose -k partners may sit on
     another GPU)."""
     _nmr_close(_nmr_si(None, sym), _nmr_si(gpus, sym))
+
+
+def test_nmr_transverse_fields_uneven_ranks():
+    """Off-axis k pairs split across ranks: all three field axes at nondefault q."""
+    import test_nmr
+    k = np.array([[0.25, 0, 0], [-0.25, 0, 0], [0, 0.25, 0.25], [0, -0.25, -0.25], [0, 0, 0]])
+    out = []
+    for gpus in (None, G3):
+        extra = {} if gpus is None else dict(gpus=gpus)
+        with System(test_nmr.CELL, [test_nmr.gipaw_upf(el) for el in ("Si", "O")], test_nmr.ATOM_SPECIES,
+                    test_nmr.FRAC, 12.0, kpts=k, xc="pbe_qe", nbands=28, nmr=1, **extra) as s:
+            assert s.scf(**TIGHT)["converged"]
+            out.append(s.nmr(q=0.012))
+    assert out[1]["time_reversal"]
+    assert np.abs(out[0]["bare"][:, 0, 2]).max() > 0.01
+    _nmr_close(*out)
 
 
 @pytest.mark.slow
