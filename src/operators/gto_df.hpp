@@ -106,6 +106,18 @@ class GtoDf {
   double* bh_ = nullptr;   // pinned host part: npair x (naux - nd_)
   double* b_ = nullptr;    // packed: npair x naux (device part: npair x nd_)
   double* bcol(int p) const { return p < nd_ ? b_ + static_cast<i64>(p) * npair_ : bh_ + static_cast<i64>(p - nd_) * npair_; }
+  // Host columns p0 .. p0 + pb - 1 (one unpack block, p0 >= nd_) staged on the device: returns the staged copy
+  // (the main stream waits for its copy) and prefetches the next host block; release_block after the last use
+  // launched on the main stream.
+  const double* stage_block(int p0, int pb) const;
+  void release_block(const double* staged) const;
+  void stage_copy(int slot, int p0) const;
+  mutable double* stage_[2] = {nullptr, nullptr};
+  mutable int stage_p_[2] = {-1, -1};
+  mutable int stage_next_ = 0;
+  void* copy_stream_ = nullptr;           // gpuStream_t
+  void* ev_copy_[2] = {nullptr, nullptr};  // gpuEvent_t: copy into slot done
+  void* ev_used_[2] = {nullptr, nullptr};  // gpuEvent_t: main stream done with slot
   int npair_ = 0, pblk_ = 0;  // auxiliary functions per unpacked block
   bool k_single_ = false;
   // orbital shell pairs (a >= b) with a primitive pair above the 3c kernel's cut for some auxiliary shell

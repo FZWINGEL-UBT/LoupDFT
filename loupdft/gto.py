@@ -72,6 +72,12 @@ class DensityFit:
             self.b_device_cols = self.naux if b_bytes <= room else max(0, int(room // col))
         else:
             self.b_device_cols = 0 if mode not in ("0", "") else self.naux
+        if self.b_device_cols < self.naux:
+            # two staging blocks for the host part (np x one unpack block each)
+            pblk = max(1.0, min(self.naux, 2.0 ** 30 / (8.0 * self.nao ** 2)))
+            stage = 2 * col * pblk
+            self.b_device_cols = max(0, self.b_device_cols - int(stage // col) - 1)
+            work += stage
         if arena_gib is None:
             arena_gib = (work + col * self.b_device_cols) / 2 ** 30 + grid_gib
         h = ctypes.c_void_p()

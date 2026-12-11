@@ -75,11 +75,49 @@ void unpack_launch(Device& dev, const double* b, i64 np, int ns, int pb, T* u) {
 }
 
 void GtoDf::unpack(int p0, int pb, double* u) const {
-  unpack_launch(dev_, bcol(p0), npair_, orb_.nsph, pb, u);  // blocks never straddle nd_ (a multiple of pblk_)
+  if (p0 < nd_) return unpack_launch(dev_, bcol(p0), npair_, orb_.nsph, pb, u);  // blocks never straddle nd_
+  const double* st = stage_block(p0, pb);
+  unpack_launch(dev_, st, npair_, orb_.nsph, pb, u);
+  release_block(st);
 }
 
 void GtoDf::unpack(int p0, int pb, float* u) const {
-  unpack_launch(dev_, bcol(p0), npair_, orb_.nsph, pb, u);
+  if (p0 < nd_) return unpack_launch(dev_, bcol(p0), npair_, orb_.nsph, pb, u);
+  const double* st = stage_block(p0, pb);
+  unpack_launch(dev_, st, npair_, orb_.nsph, pb, u);
+  release_block(st);
+}
+
+void GtoDf::stage_copy(int slot, int p0) const {
+  auto cs = static_cast<gpuStream_t>(copy_stream_);
+  const int pb = std::min(pblk_, aux_.nsph - p0);
+  LDFT_CUDA(gpuStreamWaitEvent(cs, static_cast<gpuEvent_t>(ev_used_[slot]), 0));
+  LDFT_CUDA(gpuMemcpyAsync(stage_[slot], bcol(p0), static_cast<std::size_t>(npair_) * pb * sizeof(double),
+                           gpuMemcpyHostToDevice, cs));
+  LDFT_CUDA(gpuEventRecord(static_cast<gpuEvent_t>(ev_copy_[slot]), cs));
+  stage_p_[slot] = p0;
+}
+
+const double* GtoDf::stage_block(int p0, int pb) const {
+  (void)pb;
+  int slot = stage_p_[0] == p0 ? 0 : stage_p_[1] == p0 ? 1 : -1;
+  if (slot < 0) {
+    slot = stage_next_;
+    stage_copy(slot, p0);
+  }
+  LDFT_CUDA(gpuStreamWaitEvent(dev_.stream(), static_cast<gpuEvent_t>(ev_copy_[slot]), 0));
+  // prefetch the next host block into the other slot (after the last one: the first, for the next pass)
+  int nx = p0 + pblk_;
+  if (nx >= aux_.nsph) nx = nd_;
+  const int other = 1 - slot;
+  if (nx != p0 && stage_p_[other] != nx) stage_copy(other, nx);
+  stage_next_ = other;
+  return stage_[slot];
+}
+
+void GtoDf::release_block(const double* staged) const {
+  const int slot = staged == stage_[0] ? 0 : 1;
+  LDFT_CUDA(gpuEventRecord(static_cast<gpuEvent_t>(ev_used_[slot]), dev_.stream()));
 }
 
 void GtoDf::exchange_single(const double* x, const double* y, int ncol, double* k) {
@@ -283,6 +321,14 @@ std::vector<double> GtoDf::metric() {
 }
 
 GtoDf::~GtoDf() {
+  if (copy_stream_) {
+    gpuStreamSynchronize(static_cast<gpuStream_t>(copy_stream_));
+    gpuStreamDestroy(static_cast<gpuStream_t>(copy_stream_));
+  }
+  for (int i = 0; i < 2; ++i) {
+    if (ev_copy_[i]) gpuEventDestroy(static_cast<gpuEvent_t>(ev_copy_[i]));
+    if (ev_used_[i]) gpuEventDestroy(static_cast<gpuEvent_t>(ev_used_[i]));
+  }
   if (bh_) gpuFreeHost(bh_);
 }
 
@@ -308,6 +354,22 @@ void GtoDf::build(const std::vector<double>& w) {
         throw std::runtime_error("gto: cannot pin " + std::to_string(hb / 1073741824.0) +
                                  " GiB of host memory for B (split / host mode)");
       bh_ = static_cast<double*>(hp);
+      // two staging blocks and the copy stream (LOUPDFT_GTO_STAGE=0: the GPU reads the host part directly)
+      const char* se = std::getenv("LOUPDFT_GTO_STAGE");
+      if (!se || std::atoi(se) != 0) {
+        for (int i = 0; i < 2; ++i) stage_[i] = ar.alloc<double>(np * pblk_);
+        gpuStream_t cs;
+        LDFT_CUDA(gpuStreamCreateWithFlags(&cs, gpuStreamNonBlocking));
+        copy_stream_ = cs;
+        for (int i = 0; i < 2; ++i) {
+          gpuEvent_t e1, e2;
+          LDFT_CUDA(gpuEventCreateWithFlags(&e1, gpuEventDisableTiming));
+          LDFT_CUDA(gpuEventCreateWithFlags(&e2, gpuEventDisableTiming));
+          LDFT_CUDA(gpuEventRecord(e2, dev_.stream()));
+          ev_copy_[i] = e1;
+          ev_used_[i] = e2;
+        }
+      }
     }
   }
   if (!w_) w_ = ar.alloc<double>(static_cast<i64>(nau) * nau);
@@ -398,9 +460,13 @@ void GtoDf::fit_coeffs(const double* d, double* c) {
   if (nd_ > 0)
     gemm(dev_, 'T', 'N', nd_, 1, static_cast<int>(np), 1.0, b_, static_cast<int>(np), dp, static_cast<int>(np), 0.0, c,
          nd_);
-  if (nd_ < nau)
-    gemm(dev_, 'T', 'N', nau - nd_, 1, static_cast<int>(np), 1.0, bh_, static_cast<int>(np), dp, static_cast<int>(np),
-         0.0, c + nd_, nau - nd_);
+  for (int p0 = nd_; p0 < nau; p0 += pblk_) {
+    const int pb = std::min(pblk_, nau - p0);
+    const double* blk = stage_[0] ? stage_block(p0, pb) : bcol(p0);
+    gemm(dev_, 'T', 'N', pb, 1, static_cast<int>(np), 1.0, blk, static_cast<int>(np), dp, static_cast<int>(np), 0.0,
+         c + p0, pb);
+    if (stage_[0]) release_block(blk);
+  }
 }
 
 void GtoDf::coulomb(const double* d, double* j) {
@@ -409,13 +475,34 @@ void GtoDf::coulomb(const double* d, double* j) {
   const int nau = aux_.nsph;
   double* c = dev_.arena().alloc<double>(nau);
   double* jp = dev_.arena().alloc<double>(np);
-  fit_coeffs(d, c);
-  if (nd_ > 0)
-    gemm(dev_, 'N', 'N', static_cast<int>(np), 1, nd_, 1.0, b_, static_cast<int>(np), c, nd_, 0.0, jp,
+  if (nd_ == nau) {
+    fit_coeffs(d, c);
+    gemm(dev_, 'N', 'N', static_cast<int>(np), 1, nau, 1.0, b_, static_cast<int>(np), c, nau, 0.0, jp,
          static_cast<int>(np));
-  if (nd_ < nau)
-    gemm(dev_, 'N', 'N', static_cast<int>(np), 1, nau - nd_, 1.0, bh_, static_cast<int>(np), c + nd_, nau - nd_,
-         nd_ > 0 ? 1.0 : 0.0, jp, static_cast<int>(np));
+  } else {
+    // one pass over each host block: c_P = B_P^T dp, J += B_P c_P (the fit is per auxiliary function)
+    double* dp = dev_.arena().alloc<double>(np);
+    parallel_for(dev_, ns * ns, [=] __device__(i64 i) {
+      const i64 m = i % ns, n = i / ns;
+      if (m < n) return;
+      dp[pair_index(m, n, ns)] = m == n ? d[i] : d[i] + d[n + m * ns];
+    });
+    if (nd_ > 0) {
+      gemm(dev_, 'T', 'N', nd_, 1, static_cast<int>(np), 1.0, b_, static_cast<int>(np), dp, static_cast<int>(np),
+           0.0, c, nd_);
+      gemm(dev_, 'N', 'N', static_cast<int>(np), 1, nd_, 1.0, b_, static_cast<int>(np), c, nd_, 0.0, jp,
+           static_cast<int>(np));
+    }
+    for (int p0 = nd_; p0 < nau; p0 += pblk_) {
+      const int pb = std::min(pblk_, nau - p0);
+      const double* blk = stage_[0] ? stage_block(p0, pb) : bcol(p0);
+      gemm(dev_, 'T', 'N', pb, 1, static_cast<int>(np), 1.0, blk, static_cast<int>(np), dp, static_cast<int>(np),
+           0.0, c + p0, pb);
+      gemm(dev_, 'N', 'N', static_cast<int>(np), 1, pb, 1.0, blk, static_cast<int>(np), c + p0, pb,
+           p0 == 0 ? 0.0 : 1.0, jp, static_cast<int>(np));
+      if (stage_[0]) release_block(blk);
+    }
+  }
   parallel_for(dev_, ns * ns, [=] __device__(i64 i) { j[i] = jp[pair_index(i % ns, i / ns, ns)]; });
 }
 
