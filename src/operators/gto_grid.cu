@@ -87,6 +87,49 @@ void skinny_gemm(const Device& dev, int rows, int na, int ncol, const double* a,
   LDFT_CUDA(gpuGetLastError());
 }
 
+// The three tau products form one symmetric G^T diag(w,w,w) G with signed w.
+// Tile the lower triangle, splitting the long xyz-point dimension for occupancy
+// even on small AO blocks. Each partial has a unique writer; reduce in split order.
+__global__ __launch_bounds__(128) void tau_product(int n, int na, const double* phi, const double* weight,
+                                                   double* partial) {
+  const int br = blockIdx.x * 32, bc = blockIdx.y * 32;
+  if (br < bc) return;
+  const int r = threadIdx.x % 8, c = threadIdx.x / 8;
+  const int i = threadIdx.x % 16, j = threadIdx.x / 16;
+  __shared__ double a[16][32], b[16][32];
+  double acc[4][2] = {};
+  for (int off = blockIdx.z * 16; off < 3 * n; off += gridDim.z * 16) {
+    const int g = off + i;
+    const double w = g < 3 * n ? weight[g % n] : 0.;
+    const double* p = phi + n + g;
+#pragma unroll
+    for (int q = 0; q < 32; q += 8) {
+      const int row = br + j + q, col = bc + j + q;
+      a[i][j + q] = g < 3 * n && row < na ? p[row * 4LL * n] : 0.;
+      b[i][j + q] = g < 3 * n && col < na ? p[col * 4LL * n] * w : 0.;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        acc[u][0] += a[k][r + 8 * u] * b[k][c];
+        acc[u][1] += a[k][r + 8 * u] * b[k][c + 16];
+      }
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int u = 0; u < 4; ++u) {
+    const int row = br + r + 8 * u;
+#pragma unroll
+    for (int v = 0; v < 2; ++v) {
+      const int col = bc + c + 16 * v;
+      if (row < na && col <= row) partial[row + static_cast<i64>(na) * (col + na * blockIdx.z)] = acc[u][v];
+    }
+  }
+}
+
 // energy density per volume and its derivatives by rho, sigma = |grad rho|^2, and tau (closed shell)
 __device__ inline void xc_eval(GtoXc xc, double rho, double sigma, double tau, double& e, double& vr, double& vs,
                                double& vt) {
@@ -507,6 +550,10 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
   float* subf = single ? ar.alloc<float>(static_cast<i64>(nm) * nm) : nullptr;
   const bool mgga = is_gto_mgga(xc.kind);
   const i64 ncomp = mgga ? 5 : 4;
+  // Leave reference and incremental builds in their original reduction order.
+  // On fast FP64 devices and in emulated modes retain the selected BLAS path.
+  const bool split_tau = mgga && !single && mode == 0 && dev_.fp64_ratio() >= 16 &&
+                         !dev_.gemm_emulation_mode() && !ozaki_enabled(dev_);
   double exc = 0.0, nel = 0.0;
   for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
     const int n = chunks_[c].n, na = chunks_[c].na;
@@ -562,7 +609,21 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
       parallel_for(dev_, static_cast<i64>(na) * na, [=] __device__(i64 i) { sd[i] = static_cast<double>(sf[i]); });
     } else {
       gemm(dev_, 'T', 'N', na, na, n, 1.0, phi, static_cast<int>(ld), w, n, 0.0, sub, na);
-      if (mgga) {
+      if (split_tau && na >= 96 && n / na >= 4) {
+        // Reuse the now-dead n x na W buffer, so splits * na^2 never increases peak memory.
+        const int splits = std::min(n / na, 16);
+        const dim3 grid((na + 31) / 32, (na + 31) / 32, splits);
+        tau_product<<<grid, 128, 0, dev_.stream()>>>(n, na, phi, vv + 4LL * n, w);
+        LDFT_CUDA(gpuGetLastError());
+        double* sd = sub;
+        parallel_for(dev_, static_cast<i64>(na) * na, [=] __device__(i64 i) {
+          const i64 r = i % na, q = i / na;
+          const i64 rc = r >= q ? i : r * na + q;
+          double s = 0.;
+          for (int k = 0; k < splits; ++k) s += ww[rc + k * static_cast<i64>(na) * na];
+          sd[i] += s;  // the first (rho, sigma) product is not symmetric
+        });
+      } else if (mgga) {
         for (int a = 1; a <= 3; ++a) {
           const i64 off = static_cast<i64>(a) * n;
           parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
