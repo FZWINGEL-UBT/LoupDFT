@@ -184,7 +184,10 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "chefsi_degree") params.chefsi_degree = v;
   else if (key == "tau_gradient_form") params.tau_gradient_form = v;
   else if (key == "real_gamma") params.real_gamma = v;
-  else if (key == "gpu_split_rows") params.gpu_split_rows = v;
+  else if (key == "gpu_split_rows") {
+    LDFT_REQUIRE(0 <= v && v <= 2, "gpu_split_rows must be 0, 1 or 2");
+    params.gpu_split_rows = v;
+  }
   else if (key == "fp32_ritz") params.fp32_ritz = v;
   else if (key == "dual_grid") params.dual_grid = static_cast<int>(v);
   else if (key == "nmr_dual") params.nmr_dual = static_cast<int>(v);
@@ -413,6 +416,10 @@ void System::drop_group() noexcept {
   if (rank_threads && !peers.empty()) {
     try {
       rank_threads->run([this](int r) {
+        // Even a rank error can leave previously matched operations on rank zero's stream.
+        System& s = rank_system(r);
+        if (s.dev && gpuStreamSynchronize(s.dev->stream()) != gpuSuccess)
+          s.comm->abort("rank stream failed during teardown");
         if (r > 0) peers[r - 1].reset();
       });
     } catch (...) {
@@ -510,8 +517,8 @@ void System::commit() {
       peers.back()->copy_inputs(*this);
     }
     for (int r = 0; r < g; ++r) rank_system(r).comm = comms[r].get();
-    rank_threads = std::make_unique<RankThreads>(gpus, cp);
     try {
+      rank_threads = std::make_unique<RankThreads>(gpus, cp);
       rank_threads->run([this](int r) { rank_system(r).commit_rank(); });
     } catch (...) {
       drop_group();
@@ -614,6 +621,7 @@ void System::commit_rank() {
     // with a smearing the states within a few widths above the Fermi level are needed as well
     if (smearing_from_name(params.smearing) != Smearing::None) nbands = nocc + std::max(8, (2 * nocc + 4) / 5);
   }
+  LDFT_REQUIRE(!band_split || nbands >= comm->size(), "band split requires at least one band per rank");
   const std::size_t arena_bytes =
       params.arena_mb > 0.0 ? static_cast<std::size_t>(params.arena_mb * 1048576.0) : estimate_arena_bytes();
   dev.reset(Device::acquire(arena_bytes));
@@ -637,7 +645,10 @@ void System::commit_rank() {
       }
     }
   }
-  if (comm) comm->attach(*dev);
+  if (comm) {
+    comm->attach(*dev);
+    comm->setup_device();
+  }
   basis->upload(*dev);
   const bool windows = params.k_window > 0 && params.k_window < basis->nk();
   if (windows) {
@@ -1266,6 +1277,7 @@ void System::set_positions_rank(const std::vector<Vec3>& frac) {
 
 void System::scf() {
   LDFT_REQUIRE(committed(), "system not committed");
+  LDFT_REQUIRE(!comm || params.scf.direct_min == 0, "several GPUs: direct_min is not supported");
   on_ranks([](System& s) { s.scf_rank(); });
 }
 
@@ -1281,6 +1293,7 @@ i64 System::get_i(const std::string& key) const {
   LDFT_REQUIRE(committed(), "system not committed");
   if (key == "nk") return comm ? kslice.nk_all : basis->nk();  // (several GPUs: all k-points)
   if (key == "ngpu") return ranks();
+  if (key == "band_split") return band_split;
   if (key == "nsym") return symmetry.nops();
   if (key == "invariant_nsym") return invariant_operations().nops();
   if (key == "hubbard_nmax") return hubbard ? hubbard->nmax() : 0;
@@ -1427,6 +1440,23 @@ void System::get_array(const std::string& name, int index, void* buf, i64 bytes)
     LDFT_REQUIRE(bytes == 72, "array '" << name << "' has 72 bytes, buffer has " << bytes);
     std::memcpy(buf, m.m, 72);
   };
+  if (name == "gpu_backend") {
+    const std::string backend = comm ? comm->backend() : "single";
+    LDFT_REQUIRE(bytes > static_cast<i64>(backend.size()), "gpu_backend: buffer too small");
+    std::memcpy(buf, backend.c_str(), backend.size() + 1);
+    return;
+  }
+  if (name == "gpu_ranks") {
+    std::vector<i64> layout;
+    layout.reserve(3 * ranks());
+    for (int r = 0; r < ranks(); ++r) {
+      const System& s = r ? *peers[r - 1] : *this;
+      const i64 first = band_split ? static_cast<i64>(nbands) * r / ranks() : s.kslice.k_first;
+      const i64 count = band_split ? static_cast<i64>(nbands) * (r + 1) / ranks() - first : s.basis->nk();
+      layout.insert(layout.end(), {s.dev->id(), first, count});
+    }
+    return copy_host(layout, buf, bytes, name);
+  }
   if (name == "kpoints") return vec3s(comm ? kfrac_all : kfrac);  // (several GPUs: all k-points)
   if (name == "kweights") return copy_host(comm ? kweight_all : kweight, buf, bytes, name);
   if (name == "sym_rot" || name == "sym_trans") {

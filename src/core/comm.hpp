@@ -44,6 +44,8 @@ class Comm {
   int size() const;
   // This rank's device, before its first device collective (from the rank's thread).
   void attach(Device& dev);
+  // Eagerly initialise the group's exclusive NCCL/RCCL handles or peer access; idempotent.
+  void setup_device();
   Device* device() const { return dev_; }
 
   void barrier();
@@ -92,7 +94,6 @@ class Comm {
 
  private:
   Comm(std::shared_ptr<CommGroup> g, int rank) : g_(std::move(g)), rank_(rank) {}
-  void setup_device();
   double* scratch(std::size_t n);
   std::shared_ptr<CommGroup> g_;
   int rank_;

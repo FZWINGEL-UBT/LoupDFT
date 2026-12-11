@@ -319,7 +319,8 @@ class TenXC:
         t1 = time.perf_counter()
 
         # Build full-Coulomb J engine first, then range-separated LR engine (auto VRAM budgeting)
-        self.fit_j = DensityFit(self.mol, self.auxmol_j, fit_method="dense", omega=0.0)
+        # Keep all TenXC fits on the caller's current device, independent of SCF placement defaults.
+        self.fit_j = DensityFit(self.mol, self.auxmol_j, fit_method="dense", gpus=[], omega=0.0)
         t2 = time.perf_counter()
         self._build_lr()
         t3 = time.perf_counter()
@@ -338,7 +339,7 @@ class TenXC:
 
     def _build_lr(self):
         from .gto import DensityFit
-        self.fit_lr = DensityFit(self.mol, self.auxmol_lr, fit_method="dense", omega=self.omega,
+        self.fit_lr = DensityFit(self.mol, self.auxmol_lr, fit_method="dense", gpus=[], omega=self.omega,
                                  lindep=self.lindep_lr, grid_gib=0.0, compress=self.lr_compress)
 
     def _lr_sl_exchange(self, factors):
@@ -766,7 +767,7 @@ class TenXC:
                 del self.fit_lr
                 release_cached_devices()
                 t_sr0 = time.perf_counter()
-                fit_sr = DensityFit(self.mol, self.auxmol_sr, fit_method="dense", omega=-self.omega,
+                fit_sr = DensityFit(self.mol, self.auxmol_sr, fit_method="dense", gpus=[], omega=-self.omega,
                                     lindep=self.lindep_lr)
                 t_sr1 = time.perf_counter()
                 try:

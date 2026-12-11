@@ -595,6 +595,7 @@ def test_one_electron_orbitals_and_repeat_pure_sr(monkeypatch):
     mol = gto.M(atom="O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587", basis="cc-pvdz", verbose=0)
     # A standalone local-DF preference must not switch TenXC's J, LR or unpruned SR fits.
     monkeypatch.setenv("LOUPDFT_GTO_FIT", "local")
+    monkeypatch.setenv("LOUPDFT_GTO_GPUS", "0,0")
     tx = TenXC(mol, c_sr_os=.5, lr_prune=1e-6, grid_level=1, nomega=8, rpa_f32=True)
     e = tx.kernel()
     assert tx.auxmol_lr.nao < tx.auxmol_sr.nao
@@ -603,7 +604,7 @@ def test_one_electron_orbitals_and_repeat_pure_sr(monkeypatch):
     no = mol.nelectron // 2
     eo, ev = tx.mo_energy[:no], tx.mo_energy[no:]
     u, w = laplace_quadrature(tx.n_laplace, ev[0] - eo[-1])
-    fit = DensityFit(mol, tx.auxmol_j, fit_method="dense", omega=-tx.omega)
+    fit = DensityFit(mol, tx.auxmol_j, fit_method="dense", gpus=[], omega=-tx.omega)
     ec, _, _ = fit.ri_drpa(tx.mo_coeff[:, :no], tx.mo_coeff[:, no:], eo, ev, u, w,
                            xring_mode=4, ozaki_slices=-1)
     assert abs(tx.e_c_sr_os - .5 * ec) < 1.e-9

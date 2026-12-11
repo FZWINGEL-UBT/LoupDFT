@@ -27,7 +27,9 @@ class NativeRKS:
                  max_cycle=100, verbose=False, conv_tol_grad=None, coarse_grid_level=None, coarse_switch=1e-4,
                  single_switch=None, level_shift=0.0, damping=0.0, damp_cycles=0, diis_space=8, diis_start=1,
                  k_local=None, k_method=None, cosx_grid_level=None, fit_method=None, ldf_rdom=None, ldf_pcut=None,
-                 neural_xc_hook=None):
+                 neural_xc_hook=None, *, gpus=None):
+        from .gto_mgpu import parse_gpus
+        self.gpus = parse_gpus(gpus)
         key = xc.lower().replace(" ", "")
         if key not in FUNCTIONALS:
             raise NotImplementedError(f"functional {xc} (native: {', '.join(FUNCTIONALS)})")
@@ -61,8 +63,8 @@ class NativeRKS:
 
         km = method(k_method, "LOUPDFT_GTO_K", ("auto", "df", "cosx"))
         fm = method(fit_method, "LOUPDFT_GTO_FIT", ("auto", "dense", "local"))
-        if self.k_local and (km == "cosx" or fm == "local"):
-            raise ValueError("k_local requires dense DF exchange")
+        if self.k_local and (len(self.gpus) > 1 or km == "cosx" or fm == "local"):
+            raise ValueError("k_local requires single-GPU dense DF exchange")
         if not self.hyb and (km == "cosx" or self.k_local):
             raise ValueError("COSX and k_local require exact exchange")
         self._methods = fm, km
@@ -78,6 +80,8 @@ class NativeRKS:
             self.cosx_grid_level = 1 if km == "cosx" else "tuned"
         self.fit_method = "local" if fm == "local" else "dense"
         self.ldf_rdom, self.ldf_pcut = ldf_rdom, ldf_pcut
+        if len(self.gpus) > 1 and cosx_grid_level is not None and self.k_method != "cosx":
+            raise ValueError("cosx_grid_level requires k_method='cosx'")
         # optional short-range neural XC residual hook: fn(dm, grids) -> (e_nl, v_nl)
         self.neural_xc_hook = neural_xc_hook
         # after the single phase: K = K(C_r) (double, once) + single-precision K of the change (see _k_of)
@@ -93,7 +97,7 @@ class NativeRKS:
         # No extrapolation to other engines, functionals, bases, grid/screening settings
         # or non-default fit parameters. Also recognise PySCF/BSE per-element basis dicts.
         if (type(self) is not NativeRKS or self._methods != ("auto", "auto") or self.k_local
-                or self.neural_xc_hook is not None
+                or len(self.gpus) > 1 or self.neural_xc_hook is not None
                 or self.xc != "pbe0" or self.grid_level != 3 or self.cosx_grid_level != "tuned"
                 or self.auxbasis != "def2-universal-jkfit" or self.mol.has_ecp() or self.mol.cart
                 or self.ldf_rdom is not None or self.ldf_pcut is not None
@@ -128,7 +132,7 @@ class NativeRKS:
         t1 = time.perf_counter()
         fm, km = self._methods
         self.fit = DensityFit(mol, self.auxmol, fit_method=fm, ldf_rdom=self.ldf_rdom,
-                              ldf_pcut=self.ldf_pcut, _profile=self._auto_profile())
+                              ldf_pcut=self.ldf_pcut, gpus=self.gpus, _profile=self._auto_profile())
         self.fit_method = self.fit.fit_method
         if self.k_local and (self.fit.direct or self.fit.b_device_cols < self.fit.naux):
             raise ValueError("k_local requires B stored entirely on the device")

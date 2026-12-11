@@ -142,6 +142,9 @@ def test_calculator_pins_dense_energy_and_forces(monkeypatch):
     monkeypatch.setenv("LOUPDFT_GTO_FIT", "local")
     monkeypatch.setenv("LOUPDFT_GTO_K", "cosx")
     monkeypatch.setenv("LOUPDFT_GTO_LOCAL_K", "1e-5")
+    monkeypatch.setenv("LOUPDFT_GTO_GPUS", "0,0")
+    with pytest.raises(NotImplementedError, match="one GPU"):
+        NativeCalculator(gpus=[0, 0])
     atoms.calc = NativeCalculator(basis="cc-pvdz", fit_method="auto", k_method="auto")
     np.testing.assert_allclose(atoms.get_forces(), forces, atol=1e-6)
     assert abs(atoms.get_potential_energy() - energy) < 1e-8

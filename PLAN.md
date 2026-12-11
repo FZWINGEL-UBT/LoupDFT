@@ -3495,7 +3495,7 @@ Progress, 10 Dec (all on main):
   memory budget, try local + tuned COSX, with a warning and `mf.fit.auto_reason`. Otherwise retain dense
   (including direct recomputation). Eligibility: neutral closed-shell H/C/N/O, spherical pcSseg-2,
   def2-universal-jkfit, PBE0, 314–2064 AOs, grid 3 after level 0 at `1e-2`, single switch `1e-4`, default
-  screening and domains, no localized K. The tuned COSX grid uses pruned (20,50) H and (25,194) heavy atoms.
+  screening and domains, no localized K or neural residual hook. The tuned COSX grid uses pruned (20,50) H and (25,194) heavy atoms.
   This envelope is a memory policy, **not** a universal error guarantee. Use `dense` + `df` for strict DF.
   SCF-only rescue does not authorize later GIAO: use `shielding` to budget the NMR peak.
 - **Peak budget:** free GPU minus max(1 GiB, 10% total); 80% of host `MemAvailable` (bounded by remaining
@@ -3676,9 +3676,9 @@ leaving no valid multi-GPU scaling numbers:
    after the errors; fixed with `</dev/null >/dev/null 2>&1` and an `EXIT` `trap` killing `$MON_PID`.
 Awaiting owner approval before any Modal rerun.
 
-**11 Dec 2026 (18:30 CET): Modal 4×A100-SXM4-80GB run 2 (`ap-p6CNRuTe5ZGHiC7o6zZ3AY`, `exit: 0`, 53.2 s GPU wall, $3.79 total).**
+**11 Dec 2026 (18:30 CET): Modal 4×A100-SXM4-80GB run 2 (`ap-p6CNRuTe5ZGHiC7o6zZ3AY`, `exit: 0`, 53.2 s GPU wall, $3.79 estimate).**
 The `glibc<=2.35`/static-`libstdc++` `.so` (`sm_80`) loaded cleanly and the monitor-loop fix exited
-immediately. `tools/mgpu_bench.py` completed all 9 runs across 1/2/4 GPUs (NCCL):
+immediately. `tools/mgpu_bench.py` completed all 9 runs across 1/2/4 GPUs (backend not logged):
 - `si64_k` (64-atom Si, 10 k-points, 10 SCF iters, `E = -252.23785529596` Ha):
   `1 GPU`: `t_scf 6.830 s` (`t_total 7.893 s`); `2 GPUs`: `6.283 s` (`7.335 s`); `4 GPUs`: `4.997 s` (`6.273 s`, 1.37x SCF).
 - `quartz_nmr` (9-atom quartz, 64 k-points, 13 SCF iters + GIPAW NMR, `sigma_iso` within ~2e-4 ppm):
@@ -3692,6 +3692,66 @@ immediately. `tools/mgpu_bench.py` completed all 9 runs across 1/2/4 GPUs (NCCL)
   because creating `tests/__init__.py` turned `tests/` into a package so bare `import test_paw` also needs
   `$PWD/tests` on `sys.path`; fixed in `tools/modal_mgpu_job.sh` (`sys.path[:0] = ['$PWD', '$PWD/tests']`,
   verified locally against a dummy `site-packages/tests/__init__.py`).
+
+**11 Dec 2026, `mgpu-opt` (through `8e4cfcf7d4`): stages A–D, single-card verification and scaling protocol.**
+- The previous run 2 logs show four A100s active and nine converged plane-wave/crystal records. Those
+  historical times do not isolate cold setup, prove NCCL engagement or cover Stage D. Run 3 stopped
+  before results were downloaded: only the application-creation log, no output directory or ledger row.
+  The local December profile ledger shows run 1 metered-after $9.1201, run 2 $8.3401 before/after with
+  $3.7914 **estimated**, not settled. The empty in-flight file is not a bill. Remaining credit under
+  the $30 cap is unknown; obtain current metering and account for run 3 before authorizing any new run.
+- Multi-rank GTO uses dense fitted columns by cyclic block and raw auxiliary shells by Cartesian count.
+  J sums packed partial J, not a second copy of the global density. K, cached right factors, GIAO,
+  XC (including incremental updates) and COSX share the partitioned work. The metric and eigensolve
+  remain on rank zero. Budgets use selected-device free memory per colocated rank, complete shells,
+  right-factor storage and bounded GIAO panel staging. A single explicit ordinal uses the original
+  single-rank engine. `None` consults `LOUPDFT_GTO_GPUS`, integer counts name GPUs starting at zero;
+  strings and lists name ordinals. An empty list selects the current device without reading the environment.
+  Local DF, range-separated or compressed DF, localized exchange, RPA and host/direct placement are not
+  distributed. Grid XC supports all ten kinds; XC derivatives require LDA or PBE. Analytic nuclear gradients
+  require single-GPU dense DF, not COSX exchange or a residual hook. `NativeCalculator` defaults to the current
+  device and TenXC pins all fits to dense DF on the current device. RPA requires stored B.
+- On trillian RTX A4000 (`sm_86`), **one physical GPU**: 87 passed across both multi-GPU files,
+  `test_gto_integrals.py` and targeted gradient, local-fit, COSX, NMR, solver and exchange callers.
+  This includes failed strict NCCL setup on duplicate ordinals, followed by a fresh DF J calculation
+  matching single rank. A separate two-rank peer check exhausted each rank's arena in turn between
+  two reductions. Both runs propagated the originating error and a fresh group summed to 3 then 6.
+  `make layers`, CUDA `sm_120`, HIP `gfx90a,gfx942,gfx1100` and `ldd -r` passed.
+  No ROCm runtime, distinct-card placement, vendor all-gather or real scaling validation.
+- Each system owns its communicators until teardown, without a shared pool. All ranks rendezvous
+  before a single issuer submits all streams together and checks vendor status; a rank exception
+  before submission wakes peers instead of stranding an unmatched operation. This is **not** fault
+  tolerance: blocking InitAll, grouped launch, teardown or later stream waits can still stall on a
+  driver, network or hardware fault. No live abort from another rank; no such vendor fault reproduced.
+  See NVIDIA [group calls](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/groups.html)
+  and [fault tolerance](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/communicators.html#fault-tolerance).
+- Repack from the integrated revision with `tools/modal_mgpu_pack.sh`; earlier branch bundles lack the
+  integrated Gaussian APIs. Historical branch-only `~/build/mgpu_bundle_8e4cfcf7d4.tar.gz` includes
+  `sm_80` and `sm_90`, passed ELF version, relocation and import checks, and loaded both peptide
+  inputs (1064/2064 AOs). Unpacked on trillian, `tools/modal_mgpu_job.sh --collect-only` collected
+  48 tests and a 12-test peer subset. Missing test file: exit 4 with log. On `sm_86`, asking for a
+  second GPU after one-card `si_smoke` exited 1, retaining cold and warm −7.7819510181468585 Ha plus
+  the failed two-GPU attempt. A 20 ms deadline on the same path exited 1 with only `started` and
+  `failed` (`TimeoutExpired`); invalid CLI exited 2 without altering the previous symlink or target.
+  The launcher requires three distinct devices for its tests, requires NCCL for the primary CUDA run,
+  and retains per-stage logs. Each benchmark case/count starts in a new process and repeats from scratch
+  there (cold/warm, including one GPU); records report actual backend and per-rank ownership.
+  Defaults: `--timeout 600` per pair, `--total-timeout 1800` for all pairs (seconds). Atomic
+  checkpoints survive later case failures **in the output directory**; external cancellation before
+  download can still lose the directory. No new cloud execution.
+- **RI-dRPA decomposition experiment**, `tools/mgpu_rpa_trial.{cu,py}` only, not a production TenXC
+  route. PySCF RHF water/6-31G, Weigend RI (71 auxiliaries, 40 transitions), 50 frequency nodes.
+  Independent adaptive direct integral in transition space: `-0.13793652404475837` Ha. FP64 GPU
+  GEMM + Cholesky on 1/2/3 ranks on that same card agreed within `6.63e-13` Ha for both methods.
+  A: frequencies 25/25 or 16/17/17, full B 22,720 bytes and 23,040 B+gap upload bytes per rank,
+  one 8-byte host energy input per rank. B: transitions 20/20 or 13/13/14, B 11,360 each or
+  7,384/7,384/7,952 bytes; total B+gap upload 23,040 bytes. Each rank submitted 2,016,400 bytes
+  over 50 device all-reduces of partial Π **before** rank-zero Cholesky/logdet. Peak trial arena
+  increment at three ranks: A 168,452 bytes each; B 137,476/55,432/56,968 bytes (excludes external
+  peer scratch). Counts are application payload, not physical link traffic. A avoids per-frequency
+  synchronization if B fits; B saves tensor storage but replicates Π, communicates O(nω naux²) and
+  serializes factorization. The trial also compiled for the three HIP targets; no real-card scaling
+  or FP32 accuracy claim.
 
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 

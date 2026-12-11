@@ -12,7 +12,7 @@ DensityBuilder::DensityBuilder(Device& dev, WaveFft& wfft, int nspin)
     : dev_(dev), basis_(wfft.basis()), wfft_(wfft), nspin_(nspin) {}
 
 std::pair<int, int> DensityBuilder::band_range(int nband) const {
-  if (!split_ || nband < split_->size()) return {0, nband};
+  if (!split_) return {0, nband};
   LDFT_REQUIRE(basis_.nk() == 1, "band split: one k-point");
   const int g = split_->size(), r = split_->rank();
   return {static_cast<int>(static_cast<long long>(nband) * r / g),
@@ -44,7 +44,7 @@ void DensityBuilder::build(const Cplx<R>* x, const double* weight, int nband, do
   const i64 per_spin = static_cast<i64>(nk) * nband;
   // (band split: this rank's bands of the spin; one k-point)
   const auto [blo, bhi] = band_range(nband);
-  const i64 khi = split_ && nband >= split_->size() ? bhi : per_spin;  // (complex paths: the end in a spin)
+  const i64 khi = split_ ? bhi : per_spin;  // (complex paths: the end in a spin)
   if (basis_.gamma_half() && wfft_.template fused<R>()) {
     build_fused_gamma(x, weight, nband, rho, tau, nused);
     return;
@@ -52,12 +52,14 @@ void DensityBuilder::build(const Cplx<R>* x, const double* weight, int nband, do
   if (basis_.gamma_half()) {
     const bool with_tau = tau != nullptr;
     const int per_chunk = with_tau ? batch : 2 * batch;
+    const int active = nused >= 0 && nused < nband ? nused : nband;
+    const auto [glo, ghi] = band_range(active);
     for (int s = 0; s < nspin_; ++s) {
       double* rho_s = rho + s * n;
       double* tau_s = with_tau ? tau + s * n : nullptr;
       // (one k-point: the spin's bands are w0 = s nband ..., and the zero-weight tail is skipped)
-      const i64 end = s * per_spin + std::min(nused >= 0 && nused < nband ? nused : nband, bhi);
-      for (i64 w0 = s * per_spin + blo; w0 < end; w0 += per_chunk) {
+      const i64 end = s * per_spin + ghi;
+      for (i64 w0 = s * per_spin + glo; w0 < end; w0 += per_chunk) {
         const int nb = static_cast<int>(std::min<i64>(per_chunk, end - w0));
         wfft_.to_real_gamma(x, w0, nb, nband, with_tau);
         const BoxLayout lay = wfft_.layout(with_tau ? nb : (nb + 1) / 2);
@@ -158,7 +160,7 @@ void DensityBuilder::build_fused_k(const Cplx<R>* x, const double* weight, int n
   const i64 yz = n / nx;
   const i64 per_spin = static_cast<i64>(nk) * nband, total = nspin_ * per_spin;
   const auto [blo, bhi] = band_range(nband);  // (band split: one k-point, so per_spin = nband)
-  const i64 khi = split_ && nband >= split_->size() ? bhi : per_spin;
+  const i64 khi = split_ ? bhi : per_spin;
   const double inv_vol = 1.0 / basis_.lattice().volume();
   // the wavefunctions with a weight, spin by spin (the empty bands of an insulator, those of a smearing that
   // underflow, and the LDOS weights far from the Fermi level are exactly zero)
@@ -229,8 +231,8 @@ void DensityBuilder::build_fused_gamma(const Cplx<R>* x, const double* weight, i
   const bool with_tau = tau != nullptr;
   // two wavefunctions to a box, or one with its T psi
   const int per_chunk = with_tau ? wfft_.batch() : 2 * wfft_.batch();
-  const auto [blo, bhi] = band_range(nband);  // (band split)
-  const int used = std::min(nused >= 0 && nused < nband ? nused : nband, bhi);
+  const int active = nused >= 0 && nused < nband ? nused : nband;
+  const auto [blo, used] = band_range(active);  // (band split: balanced over active bands)
   if (used <= blo) return;
   const int most = std::min(per_chunk, used);
   const int maxbox = with_tau ? most : (most + 1) / 2;

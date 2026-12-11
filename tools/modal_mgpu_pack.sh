@@ -10,46 +10,37 @@ B=${LOUPDFT_BUILD:-$HOME/build/loupdft-mgpu}
 mkdir -p "$B"
 # Static hidden libstdc++/libgcc + glibc<=2.35 compat shims so a WSL (Ubuntu 24.04, glibc 2.39 / gcc 13)
 # build runs on Ubuntu 22.04 (glibc 2.35) and Debian 12 Bookworm (glibc 2.36) Modal containers.
-cat > "$B/glibc_compat.c" << 'EOF'
-#include <stdarg.h>
-#include <stdint.h>
-#include <sys/random.h>
-int __real_vsscanf(const char*, const char*, va_list);
-__asm__(".symver __real_vsscanf, vsscanf@GLIBC_2.2.5");
-long __real_strtol(const char*, char**, int);
-__asm__(".symver __real_strtol, strtol@GLIBC_2.2.5");
-long long __real_strtoll(const char*, char**, int);
-__asm__(".symver __real_strtoll, strtoll@GLIBC_2.2.5");
-unsigned long __real_strtoul(const char*, char**, int);
-__asm__(".symver __real_strtoul, strtoul@GLIBC_2.2.5");
-int __wrap___isoc23_sscanf(const char* s, const char* fmt, ...) {
-  va_list ap; va_start(ap, fmt); int r = __real_vsscanf(s, fmt, ap); va_end(ap); return r;
-}
-long __wrap___isoc23_strtol(const char* s, char** e, int b) { return __real_strtol(s, e, b); }
-long long __wrap___isoc23_strtoll(const char* s, char** e, int b) { return __real_strtoll(s, e, b); }
-unsigned long __wrap___isoc23_strtoul(const char* s, char** e, int b) { return __real_strtoul(s, e, b); }
-uint32_t __wrap_arc4random(void) { uint32_t v = 0; if (getrandom(&v, sizeof(v), 0) < 0) return 0; return v; }
-EOF
-gcc -O2 -fPIC -c "$B/glibc_compat.c" -o "$B/glibc_compat.o"
+gcc -O2 -fPIC -c tools/mgpu_glibc_compat.c -o "$B/glibc_compat.o"
 ar rcs "$B/libglibc_compat.a" "$B/glibc_compat.o"
 PACK_LDFLAGS="-L$B -lglibc_compat -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL -Wl,--wrap=__isoc23_sscanf -Wl,--wrap=__isoc23_strtol -Wl,--wrap=__isoc23_strtoll -Wl,--wrap=__isoc23_strtoul -Wl,--wrap=arc4random"
 for a in sm_80 sm_90; do
   rm -f "$B/$a/libloupdft.so"
   make -j"${JOBS:-12}" CUDA_ARCH=$a BUILD="$B" EXTRA_LDFLAGS="$PACK_LDFLAGS" > "$B-$a.log" 2>&1 || { tail -20 "$B-$a.log"; exit 1; }
-  if readelf -V "$B/$a/libloupdft.so" | grep -qE "GLIBCXX_|GLIBC_2\.(3[6-9]|[4-9][0-9])"; then
-    echo "ERROR: $B/$a/libloupdft.so has incompatible GLIBC/GLIBCXX version dependencies:"
-    readelf -V "$B/$a/libloupdft.so" | grep -E "GLIBCXX_|GLIBC_2\.(3[6-9]|[4-9][0-9])"
+  readelf -V "$B/$a/libloupdft.so" > "$B-$a.versions"
+  ldd -r "$B/$a/libloupdft.so" > "$B-$a.ldd" 2>&1
+  if grep -E 'GLIBCXX_|GLIBC_2\.(3[6-9]|[4-9][0-9])|undefined symbol|not found' "$B-$a.versions" "$B-$a.ldd"; then
+    echo "ERROR: incompatible ELF dependencies ($a)" >&2
     exit 1
   fi
 done
 S=$(mktemp -d "$HOME/build/mgpu-pack.XXXXXX")
+trap 'rm -rf "$S"' EXIT
 mkdir -p "$S/lib/sm_80" "$S/lib/sm_90" "$S/pseudo"
 cp "$B/sm_80/libloupdft.so" "$S/lib/sm_80/"
 cp "$B/sm_90/libloupdft.so" "$S/lib/sm_90/"
 cp -r loupdft tests tools "$S/"
 rm -rf "$S/tests/_qe_cache"
 cp -r "${LOUPDFT_PSEUDO_DIR:-$HOME/loupdft_pseudo}/." "$S/pseudo/"
-git rev-parse --short HEAD 2>/dev/null > "$S/.source_commit" || echo mgpu > "$S/.source_commit"
-tar -C "$S" -czf "$OUT" .
-rm -rf "$S"
+: > "$S/tests/__init__.py"
+printf '%s\n' "${SOURCE_COMMIT:?provide SOURCE_COMMIT from Git Bash}" > "$S/.source_commit"
+for a in sm_80 sm_90; do
+  (cd "$S" && PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$S:$S/tests" LOUPDFT_LIB="$S/lib/$a/libloupdft.so" \
+    LOUPDFT_PSEUDO_DIR="$S/pseudo" python3 -c 'import loupdft._lib, tests.util, tests.test_nmr, test_paw, test_ultrasoft
+from tools.mgpu_bench import _load_xyz_mol
+lib = loupdft._lib.lib()
+for key in ("ldft_gto_rank_layout", "ldft_gpu_mem_info_on", "ldft_gto_create_on", "ldft_gto_create_rs_on",
+            "ldft_gto_snk_update", "ldft_gto_vxc_rs", "ldft_gto_rpa_ex"): getattr(lib, key)
+print("import OK", [_load_xyz_mol(name).nao for name in ("ala4", "ala8")])')
+done
+tar --exclude=__pycache__ --exclude='*.pyc' -C "$S" -czf "$OUT" .
 ls -la "$OUT"

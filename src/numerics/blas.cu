@@ -84,10 +84,24 @@ void wave_gemm(Device& dev, bool real, char op_a, char op_b, int m, int n, int k
       const int k1 = static_cast<int>(static_cast<long long>(k) * (r + 1) / g);
       const i64 st = static_cast<i64>(m) * n;
       ArenaScope scope(dev.arena());
+      if (real) {
+        LDFT_REQUIRE(alpha.im == 0 && beta.im == 0, "wave_gemm: real blocks take real factors");
+        R* tr = dev.arena().alloc<R>(static_cast<i64>(batch) * st);
+        gemm_batched(dev, 'T', 'N', m, n, 2 * (k1 - k0), R(1), reinterpret_cast<const R*>(a + k0), 2 * lda,
+                     2 * stride_a, reinterpret_cast<const R*>(b + k0), 2 * ldb, 2 * stride_b, R(0), tr, m, st, batch);
+        rs->allreduce_device(tr, static_cast<i64>(batch) * st);
+        const R al = alpha.re, be = beta.re;
+        parallel_for(dev, static_cast<i64>(batch) * st, [=] __device__(i64 i) {
+          const i64 bt = i / st, e = i % st;
+          Cplx<R>& out = c[bt * stride_c + (e / m) * ldc + e % m];
+          out = Cplx<R>{al * tr[i] + (be != 0 ? be * out.re : R(0)), R(0)};
+        });
+        return;
+      }
       Cplx<R>* t = dev.arena().alloc<Cplx<R>>(static_cast<i64>(batch) * st);
       const bool was = dev.pause_row_split(true);
       try {
-        wave_gemm(dev, real, op_a, op_b, m, n, k1 - k0, alpha, a + k0, lda, stride_a, b + k0, ldb, stride_b,
+        wave_gemm(dev, false, op_a, op_b, m, n, k1 - k0, alpha, a + k0, lda, stride_a, b + k0, ldb, stride_b,
                   Cplx<R>{R(0), R(0)}, t, m, st, batch);
       } catch (...) {
         dev.pause_row_split(was);

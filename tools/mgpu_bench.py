@@ -1,37 +1,43 @@
-"""Strong scaling of the multi-GPU paths (PLAN.md section 15) on one node.
+"""Strong scaling of the multi-GPU paths (PLAN.md section 15, stages A/B/C/D) on one node.
 
-    python tools/mgpu_bench.py OUT.json [--gpus 1,2,4] [--cases si64_k,quartz_nmr,si216_gamma]
+    python tools/mgpu_bench.py OUT.json [--gpus 1,2,4] [--cases si64_k,si64_k16,quartz_nmr,si216_gamma,ala4_df,ala4_cosx,ala8_df,ala8_cosx]
 
-Every case runs once per GPU count (gpus="0", "0,1", "0,1,2,3", ...): the SCF from a fresh system (and for
-quartz the NMR shieldings after it), wall times of commit, SCF and NMR, the iterations and the energy, so
-that the counts can be checked against each other as well as timed.
-  si64_k       64 Si atoms (2x2x2 conventional cells), 4x4x4 Gamma-centred mesh reduced by symmetry: k-point
-               pools (stage A).
-  quartz_nmr   alpha-quartz with QE-GIPAW's norm-conserving sets, 25 Ha, full 4x4x4 mesh (time reversal):
-               SCF and GIPAW NMR over k-point pools (stages A and C).
-  si216_gamma  216 Si atoms (3x3x3 cells), Gamma only, real wavefunctions: the bands split (stage B).
+Each (case, count) starts in a fresh process: first use (cold), then the same calculation
+from scratch with warm libraries. Device caches are released and communicators rebuilt between runs.
 """
 
 from __future__ import annotations
 
 import argparse
+import gc
 import json
+import math
 import os
+import subprocess
 import sys
+import tempfile
 import time
+import warnings
 from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
 import util  # noqa: E402
 
+from loupdft import release_cached_devices  # noqa: E402
 from loupdft.system import System  # noqa: E402
+
+DATA_DIR = ROOT / "tools" / "mgpu_data"
 
 A_SI = 10.26  # Bohr
 
 BASE = np.array([[0, 0, 0], [0, 0.5, 0.5], [0.5, 0, 0.5], [0.5, 0.5, 0], [0.25, 0.25, 0.25], [0.25, 0.75, 0.75],
                  [0.75, 0.25, 0.75], [0.75, 0.75, 0.25]])
+
+PW_CASES = {"si_smoke", "si64_k", "si64_k16", "quartz_nmr", "si216_gamma"}
+GTO_CASES = {"ala4_df", "ala4_cosx", "ala8_df", "ala8_cosx"}
 
 
 def si_cubic(n: int):
@@ -41,8 +47,7 @@ def si_cubic(n: int):
 
 
 def quartz():
-    tests = Path(__file__).resolve().parents[1] / "tests"
-    sys.path.insert(0, str(tests.parent))
+    sys.path.insert(0, str(ROOT))
     from tests import test_nmr  # noqa: E402
 
     n = 4
@@ -53,17 +58,21 @@ def quartz():
 
 
 def case(name):
+    if name == "si_smoke":
+        return util.silicon(), dict(ecut=8.0, kmesh=(2, 2, 2), symmetry=False), False
     if name == "si64_k":
         return si_cubic(2), dict(ecut=15.0, kmesh=(4, 4, 4), kshift=(0, 0, 0), symmetry=True), False
+    if name == "si64_k16":
+        return si_cubic(2), dict(ecut=15.0, kmesh=(2, 2, 4), kshift=(0, 0, 0), symmetry=False), False
     if name == "quartz_nmr":
         g, b = quartz()
         return g, b, True
     if name == "si216_gamma":
         return si_cubic(3), dict(ecut=15.0, kpts=[[0.0, 0.0, 0.0]], symmetry=False), False
-    raise SystemExit(f"unknown case {name}")
+    raise SystemExit(f"unknown PW case {name}")
 
 
-def run(name, ngpu):
+def run_pw(name, ngpu):
     geometry, build, nmr = case(name)
     gpus = ",".join(str(i) for i in range(ngpu))
     rec = dict(case=name, ngpu=ngpu)
@@ -71,38 +80,206 @@ def run(name, ngpu):
     with System(**geometry, **build, gpus=gpus) as s:
         rec["t_commit"] = time.perf_counter() - t0
         rec["nk"] = s.nk
+        rec.update(s.gpu_layout)
+        if sum(rank["count"] for rank in rec["ranks"]) != (s.get_i("nbands") if rec["split"] == "bands" else s.nk):
+            raise RuntimeError(f"incomplete split: {rec}")
         t1 = time.perf_counter()
         r = s.scf(scf_etol=1e-9, scf_rtol=1e-7, scf_max_iter=100)
         rec["t_scf"] = time.perf_counter() - t1
         rec.update(energy=r["energy"], iterations=r["iterations"], converged=bool(r["converged"]),
                    h_applications=int(r.get("h_applications", 0)))
+        if not rec["converged"]:
+            raise RuntimeError(f"SCF failed: {rec}")
         if nmr:
             t2 = time.perf_counter()
             n = s.nmr(q=0.01)
             rec["t_nmr"] = time.perf_counter() - t2
+            rec["nmr_seconds"] = {k: float(v) for k, v in n["seconds"].items()}
             rec["sigma_iso"] = [float(np.trace(t) / 3) for t in np.asarray(n["total"])]
     rec["t_total"] = time.perf_counter() - t0
+    gc.collect()
+    release_cached_devices()
     return rec
+
+
+def _load_xyz_mol(xyz_name: str):
+    from pyscf import gto
+
+    xyz_path = DATA_DIR / f"{xyz_name}.xyz"
+    nw_path = DATA_DIR / "pcsseg2_HCNO.nw"
+    lines = xyz_path.read_text().splitlines()[2:]
+    atom = [(p[0], tuple(map(float, p[1:4]))) for ln in lines if len(p := ln.split()) >= 4]
+    els = sorted({a[0] for a in atom})
+    bas = {el: gto.basis.load(str(nw_path), el) for el in els}
+    return gto.M(atom=atom, basis=bas, verbose=0)
+
+
+def run_gto(name: str, ngpu: int):
+    from loupdft.gto_scf import NativeRKS
+    from loupdft.molecular_nmr import giao_shielding
+
+    mol_name, mode = name.split("_", 1)
+    mol = _load_xyz_mol(mol_name)
+    gpus = list(range(ngpu))
+    extra = dict(k_method="cosx", cosx_grid_level=1) if mode == "cosx" else dict(k_method="df")
+    rec = dict(case=name, ngpu=ngpu, natm=mol.natm, nao=mol.nao)
+    gc.collect()
+    release_cached_devices()
+    t0 = time.perf_counter()
+    mf = NativeRKS(
+        mol, xc="pbe0", auxbasis="def2-universal-jkfit",
+        grid_level=3, coarse_grid_level=0, coarse_switch=1e-2, single_switch=1e-4,
+        conv_tol=1e-10, conv_tol_grad=1e-7, gpus=gpus, fit_method="dense", k_local=0, **extra,
+    )
+    e_tot = mf.kernel()
+    t_scf_wall = time.perf_counter() - t0
+    tm = mf.timings
+    rec.update(
+        naux=mf.fit.naux,
+        b_device_cols=int(mf.fit.b_device_cols),
+        work_host=bool(mf.fit.work_host),
+        direct=bool(mf.fit.direct),
+        **mf.fit.gpu_layout,
+        t_df_build=float(tm.get("df_build", 0.0)),
+        t_snk_build=float(tm.get("snk_build", 0.0)),
+        t_grid_build=float(tm.get("grid", 0.0)),
+        t_scf_loop=float(tm.get("scf", 0.0)),
+        t_k=float(tm.get("k_time", 0.0)),
+        t_scf_wall=t_scf_wall,
+        cycles=int(mf.cycles),
+        converged=bool(mf.converged),
+        energy=float(e_tot),
+    )
+    if not rec["converged"]:
+        raise RuntimeError(f"SCF failed: {rec}")
+    sizes = dict(raw=mf.fit.naux, fitted=mf.fit.b_device_cols, grid=len(mf.grids.coords),
+                 cosx=len(mf.cosx_grids.coords) if mode == "cosx" else 0)
+    for key, total in sizes.items():
+        if sum(rank[key] for rank in rec["ranks"]) != total:
+            raise RuntimeError(f"incorrect {key} split: {rec}")
+    t_nmr0 = time.perf_counter()
+    sig, parts = giao_shielding(mf, return_parts=True)
+    t_nmr = time.perf_counter() - t_nmr0
+    nt = parts["timings"]
+    iso = np.trace(sig, axis1=1, axis2=2) / 3.0
+    rec.update(
+        t_nmr=t_nmr,
+        t_cphf=float(nt.get("cphf", 0.0)),
+        t_giao_jk=float(nt.get("jk_giao", 0.0)),
+        t_vxc_giao=float(nt.get("vxc_giao", 0.0)),
+        cphf_iterations=int(nt.get("cphf_iterations", 0)),
+        t_total=time.perf_counter() - t0,
+        sigma_iso_summary=[float(iso.min()), float(iso.mean()), float(iso.max())],
+        sigma_iso=[float(x) for x in iso],
+    )
+    del mf
+    gc.collect()
+    release_cached_devices()
+    return rec
+
+
+def run(name, ngpu):
+    if name in PW_CASES:
+        return run_pw(name, ngpu)
+    if name in GTO_CASES:
+        return run_gto(name, ngpu)
+    raise SystemExit(f"unknown case {name}")
+
+
+def _record(path, rows, rec):
+    print(json.dumps(rec, allow_nan=False), flush=True)
+    rows.append(rec)
+    tmp = tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False)
+    try:
+        with tmp:
+            json.dump(rows, tmp, indent=1, allow_nan=False)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, path)
+    except OSError:
+        Path(tmp.name).unlink(missing_ok=True)
+        raise
+
+
+def _pair(path, name, g):
+    rows = json.loads(path.read_text())
+    warnings.filterwarnings("error", message="CPHF .*not converged.*")
+    for phase in ("cold", "warm"):
+        key = dict(case=name, ngpu=g, phase=phase)
+        if phase == "warm":
+            _record(path, rows, dict(**key, status="started"))
+        try:
+            rec = run(name, g)
+            if [r["gpu"] for r in rec["ranks"]] != list(range(g)):
+                raise RuntimeError(f"wrong devices: {rec['ranks']}")
+            if rec["backend"] not in (("single",) if g == 1 else ("nccl", "rccl", "peer")):
+                raise RuntimeError(f"unexpected backend: {rec['backend']}")
+            ref = next((r for r in rows if r["case"] == name and r["ngpu"] == 1 and r["phase"] == phase
+                        and r["status"] == "ok"), None)
+            if ref:
+                rec["energy_error"] = abs(rec["energy"] - ref["energy"])
+                if "sigma_iso" in ref:
+                    rec["max_iso_error"] = float(np.max(np.abs(np.array(rec["sigma_iso"]) - ref["sigma_iso"])))
+                if rec["energy_error"] > 1e-10 or rec.get("max_iso_error", 0) > 1e-3:
+                    raise RuntimeError(f"parity failed: {rec}")
+            _record(path, rows, dict(rec, phase=phase, status="ok"))
+        except Exception as error:
+            _record(path, rows, dict(**key, status="failed", error=f"{type(error).__name__}: {error}"))
+            raise
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("out")
     p.add_argument("--gpus", default="1,2,4")
-    p.add_argument("--cases", default="si64_k,quartz_nmr,si216_gamma")
+    p.add_argument("--timeout", type=float, default=600, help="seconds per cold/warm pair")
+    p.add_argument("--total-timeout", type=float, default=1800, help="seconds for the complete benchmark")
+    p.add_argument(
+        "--cases",
+        default="si64_k,si64_k16,quartz_nmr,si216_gamma,ala4_df,ala4_cosx,ala8_df,ala8_cosx",
+    )
     a = p.parse_args()
-    out = []
-    for name in a.cases.split(","):
-        for g in (int(x) for x in a.gpus.split(",")):
+    if not all(math.isfinite(v) and v > 0 for v in (a.timeout, a.total_timeout)):
+        p.error("deadlines must be finite and positive")
+    gpu_counts = [int(x) for x in a.gpus.split(",")]
+    cases = a.cases.split(",")
+    if not cases or set(cases) - PW_CASES - GTO_CASES or gpu_counts != sorted(set(gpu_counts)) or gpu_counts[0] != 1:
+        p.error("choose known cases and increasing GPU counts beginning with 1")
+    path = Path(a.out).absolute()
+    rows = []
+    deadline = time.monotonic() + a.total_timeout
+    for name in cases:
+        for g in gpu_counts:
+            key = dict(case=name, ngpu=g)
+            _record(path, rows, dict(**key, phase="cold", status="started"))
+            limit = max(0, min(a.timeout, deadline - time.monotonic()))
             try:
-                rec = run(name, g)
-            except Exception as error:  # noqa: BLE001  (record it and go on with the next count)
-                rec = dict(case=name, ngpu=g, error=f"{type(error).__name__}: {error}")
-            print(json.dumps(rec), flush=True)
-            out.append(rec)
-            Path(a.out).write_text(json.dumps(out, indent=1) + "\n")
-    os.sync() if hasattr(os, "sync") else None
+                # A subprocess, not multiprocessing: a hung child cannot trigger an unbounded
+                # interpreter-shutdown join. The parent owns the initial and crash/timeout records.
+                cmd = [sys.executable, __file__, "--pair", str(path), name, str(g)]
+                worker = subprocess.Popen(cmd)
+                try:
+                    code = worker.wait(timeout=limit)
+                except subprocess.TimeoutExpired:
+                    worker.kill()
+                    worker.wait(timeout=5)
+                    raise
+                if code:
+                    raise subprocess.CalledProcessError(code, cmd)
+                rows = json.loads(path.read_text())
+                if not all(rows[-1].get(k) == v for k, v in dict(**key, phase="warm", status="ok").items()):
+                    raise RuntimeError("worker exited without completing the warm calculation")
+            except (subprocess.SubprocessError, OSError, RuntimeError) as error:
+                rows = json.loads(path.read_text())
+                last = rows[-1]
+                if last["status"] != "failed":
+                    _record(path, rows, dict(**key, phase=last["phase"], status="failed",
+                                             error=f"{type(error).__name__}: {error}"))
+                raise SystemExit(f"{name}: {g} GPU worker failed: {error}") from error
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 5 and sys.argv[1] == "--pair":
+        _pair(Path(sys.argv[2]), sys.argv[3], int(sys.argv[4]))
+    else:
+        main()

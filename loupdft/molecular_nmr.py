@@ -638,6 +638,8 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
         sigma = giao_shielding(mf)
         iso = np.trace(sigma, axis1=1, axis2=2) / 3
         return (sigma, iso, mf) if return_mf else (sigma, iso)
+    if scf_options and "gpus" in scf_options:
+        raise ValueError("scf_options['gpus'] requires device='native'")
     if device == "gpu":
         from gpu4pyscf import dft
     elif device == "cpu":

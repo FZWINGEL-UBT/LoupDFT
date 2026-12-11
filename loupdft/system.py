@@ -91,6 +91,8 @@ class System:
 
     def set(self, **params):
         L = lib()
+        if "ngpu" in params and "gpus" in params:
+            raise ValueError("specify either gpus or ngpu, not both")
         for key, val in params.items():
             k = key.encode()
             if isinstance(val, str):
@@ -134,6 +136,14 @@ class System:
         out = np.empty(shape, dtype=dtype)
         check(lib().ldft_system_get_array(self._h, name.encode(), index, ptr(out), ctypes.c_int64(out.nbytes)))
         return out
+
+    @property
+    def gpu_layout(self):
+        """Actual backend and rank ownership of k-points or full-width band transforms."""
+        backend = self.array("gpu_backend", np.uint8, 16).tobytes().split(b"\0", 1)[0].decode()
+        ranks = self.array("gpu_ranks", np.int64, (self.get_i("ngpu"), 3))
+        return dict(backend=backend, split="bands" if self.get_i("band_split") else "k",
+                    ranks=[dict(gpu=g, first=i, count=n) for g, i, n in ranks.tolist()])
 
     @property
     def fft_dims(self):

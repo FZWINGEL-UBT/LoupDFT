@@ -60,7 +60,7 @@ void System::nmr_rank(const NmrOptions& opt) {
     last_nmr = nmr_shielding(*dev, *ham, *wfft, *fft, scf_driver->veff(), *tables, species, *atoms, davidson->psi(),
                              nbands, eps, nocc, o);
   }
-  if (!sym) return;
+  if (!sym || (comm && comm->rank() != 0)) return;
   NmrResult& r = last_nmr;
   auto global = [&](double* t) {
     Mat3 m;

@@ -1,0 +1,339 @@
+"""Multi-GPU molecular GTO engine tests (PLAN.md section 15.1, stage D).
+
+On a single GPU the group's ranks share card 0 (gpus="0,0" and "0,0,0", exercising the peer-copy collective path).
+Set LOUPDFT_TEST_GPUS2 / LOUPDFT_TEST_GPUS3 (e.g. "0,1" and "0,1,2") on a multi-GPU node to exercise NCCL/RCCL.
+"""
+
+from __future__ import annotations
+
+import gc
+import os
+
+import numpy as np
+import pytest
+
+pyscf = pytest.importorskip("pyscf")
+from pyscf import df, dft, gto  # noqa: E402
+
+from loupdft.gto import DensityFit  # noqa: E402
+from loupdft.gto_mgpu import _arena_limit, _partition, parse_gpus  # noqa: E402
+from loupdft.gto_scf import NativeRKS  # noqa: E402
+from loupdft.molecular_nmr import shielding  # noqa: E402
+
+G2 = os.environ.get("LOUPDFT_TEST_GPUS2", "0,0")
+G3 = os.environ.get("LOUPDFT_TEST_GPUS3", "0,0,0")
+
+H2O_SYM = ["O", "H", "H"]
+H2O_POS = np.array([
+    [0.0, 0.0, 0.0],
+    [0.0, 0.757, 0.586],
+    [0.0, -0.757, 0.586],
+])
+
+# L-alanine geometry (Angstrom)
+ALA_SYM = ["N", "C", "C", "O", "O", "C", "H", "H", "H", "H", "H", "H", "H"]
+ALA_POS = np.array([
+    [-1.414, 0.241, 0.289],
+    [-0.088, 0.017, -0.268],
+    [0.955, 0.674, 0.619],
+    [0.742, 1.563, 1.415],
+    [2.203, 0.165, 0.436],
+    [0.140, -1.487, -0.453],
+    [-1.630, 1.230, 0.340],
+    [-1.491, -0.140, 1.224],
+    [0.024, 0.517, -1.238],
+    [2.826, 0.653, 0.999],
+    [1.132, -1.675, -0.873],
+    [-0.606, -1.917, -1.124],
+    [0.068, -2.008, 0.506],
+])
+
+
+@pytest.fixture(autouse=True)
+def _release_gpu_between_tests():
+    yield
+    gc.collect()
+
+
+def test_uneven_memory_budget_with_duplicates():
+    gib = 1 << 30
+    memory = {2: (12 * gib, 20 * gib), 5: (5 * gib, 10 * gib)}
+    assert _arena_limit([2, 2, 5], memory, gib // 4) == 4 * gib - gib // 4
+    assert _arena_limit([5, 2, 5], memory, gib // 4) == 2 * gib - gib // 4
+    assert _arena_limit([5, 5], {5: (gib, 10 * gib)}, 1) < 0
+
+
+def test_mgpu_selection_and_guards(monkeypatch):
+    mol, aux = _mol_and_aux(H2O_SYM, H2O_POS)
+    monkeypatch.setenv("LOUPDFT_GTO_GPUS", G2)
+    assert parse_gpus(1) == [0]
+    assert parse_gpus(None) == list(map(int, G2.split(",")))
+    for bad in ("0,", "0,,0", [-1], "0bad", [1.5], -1):
+        with pytest.raises(ValueError):
+            parse_gpus(bad)
+    single = DensityFit(mol, aux, gpus=G2.split(",")[-1])
+    assert single.mgpu_backend == "single"
+    assert single.gpu_layout["ranks"][0]["gpu"] == int(G2.split(",")[-1])
+    with pytest.raises(ValueError, match="k_local"):
+        NativeRKS(mol, k_local=1e-5)
+    for option in (dict(omega=.42), dict(omega=-.42), dict(compress=1.e-6)):
+        with pytest.raises(NotImplementedError, match="multi-GPU"):
+            DensityFit(mol, aux, **option)
+    with pytest.raises(MemoryError, match="GiB/rank"):
+        DensityFit(mol, aux, arena_gib=1e5)
+    with pytest.raises(NotImplementedError, match="dense"):
+        DensityFit(mol, aux, fit_method="local")
+    monkeypatch.setenv("LOUPDFT_GTO_DIRECT", "1")
+    with pytest.raises(ValueError, match="placement"):
+        DensityFit(mol, aux)
+
+
+@pytest.mark.parametrize("omega", [.42, -.42])
+def test_explicit_ordinal_preserves_signed_metric(omega):
+    mol, aux = _mol_and_aux(H2O_SYM, H2O_POS, basis="sto-3g")
+    fit = DensityFit(mol, aux, gpus=[int(G2.split(",")[-1])], omega=omega, compress=1e-6)
+    with aux.with_range_coulomb(omega):
+        metric = aux.intor("int2c2e")
+    np.testing.assert_allclose(fit.metric, metric, atol=1e-10, rtol=1e-10)
+    layout = fit.gpu_layout["ranks"][0]
+    assert layout["raw"] == aux.nao
+    assert layout["fitted"] == fit.naux == np.count_nonzero(np.linalg.eigvalsh(metric) > 1e-6)
+
+
+def test_distributed_grid_response_and_unsupported_derivatives():
+    from loupdft._lib import LoupDFTError
+    from loupdft.gto_grad import _atom_of, becke_radii_table
+
+    mol, aux = _mol_and_aux(H2O_SYM, H2O_POS, basis="sto-3g")
+    grid = dft.gen_grid.Grids(mol)
+    grid.level = 0
+    grid.build()
+    ref = DensityFit(mol, aux, gpus=[])
+    mg = DensityFit(mol, aux, gpus=G2)
+    x = np.random.default_rng(108).normal(scale=.2, size=(mol.nao, 3))
+    # Preserve the caller's atom/weight order through both the rank split and local spatial sort.
+    order = np.random.default_rng(111).permutation(len(grid.weights))
+    args = (mol.atom_coords(), _atom_of(mol), grid.atm_idx[order], grid.quadrature_weights[order],
+            becke_radii_table(grid))
+    for fit in (ref, mg):
+        fit.set_grid(grid.coords[order], grid.weights[order], block=256)
+    e, g = ref.xc_grad(x, "pbe", .75, 1., *args)
+    em, gm = mg.xc_grad(x, "pbe", .75, 1., *args)
+    np.testing.assert_allclose(em, e, atol=1.e-11, rtol=0)
+    np.testing.assert_allclose(gm, g, atol=1.e-10, rtol=0)
+    with pytest.raises(LoupDFTError, match="LDA and PBE"):
+        mg.xc_grad(x, "r2scan", .75, 1., *args)
+    with pytest.raises(LoupDFTError, match="single-GPU"):
+        mg.grad_jk(x, .25)
+    with pytest.raises(LoupDFTError, match="single-GPU"):
+        mg.ri_drpa(x, x, -np.ones(3), np.ones(3), [.1], [1.])
+    # A range-separated grid functional is independent of the full-Coulomb DF handle.
+    for fit in (ref, mg):
+        fit.set_xc_mode(1)
+    er, _, vr = ref.vxc(kind="sr_r2scan_drpa", omega=.42, factors=x)
+    em, _, vm = mg.vxc(kind="sr_r2scan_drpa", omega=.42, factors=x)
+    np.testing.assert_allclose(em, er, atol=1.e-11, rtol=0)
+    np.testing.assert_allclose(vm, vr, atol=1.e-10, rtol=0)
+    for fit in (ref, mg):
+        fit.set_xc_mode(3)
+    factors = (.001 * x, 2.001 * x)
+    er, _, dr = ref.vxc(kind="sr_r2scan_drpa", omega=.42, factors=factors)
+    em, _, dm = mg.vxc(kind="sr_r2scan_drpa", omega=.42, factors=factors)
+    np.testing.assert_allclose(em, er, atol=1.e-9, rtol=0)
+    np.testing.assert_allclose(vm + dm, vr + dr, atol=1.e-7, rtol=0)
+
+
+def test_group_setup_failure_releases_devices(monkeypatch):
+    from loupdft._lib import LoupDFTError
+    mol, aux = _mol_and_aux(H2O_SYM, H2O_POS)
+    # Fail on rank 0 after every device is attached and the other ranks are waiting.
+    with monkeypatch.context() as mp:
+        mp.setenv("LOUPDFT_NCCL", "1")
+        with pytest.raises(LoupDFTError, match="distinct GPUs"):
+            DensityFit(mol, aux, gpus="0,0")
+    fit = DensityFit(mol, aux, gpus=G2)
+    ref = DensityFit(mol, aux, gpus=[0])
+    dm = np.eye(mol.nao)
+    np.testing.assert_allclose(fit.get_j(dm), ref.get_j(dm), atol=1e-10, rtol=1e-10)
+
+
+def _mol_and_aux(syms, pos, basis="def2-svp", auxbasis="def2-universal-jkfit"):
+    mol = gto.M(atom=[(s, tuple(p)) for s, p in zip(syms, pos)], basis=basis, unit="Angstrom", verbose=0)
+    aux = df.addons.make_auxmol(mol, auxbasis)
+    return mol, aux
+
+
+@pytest.mark.parametrize("gpus", [G2, G3])
+@pytest.mark.parametrize("cholesky_w", ["1", "0"])
+def test_mgpu_df_operators_h2o(gpus, cholesky_w, monkeypatch):
+    monkeypatch.setenv("LOUPDFT_GTO_CHOLESKY_W", cholesky_w)
+    mol, aux = _mol_and_aux(H2O_SYM, H2O_POS, basis="def2-tzvp")
+    rng = np.random.default_rng(42)
+    nao = mol.nao
+    nocc = mol.nelectron // 2
+    co = rng.standard_normal((nao, nocc))
+    dm = 2.0 * (co @ co.T)
+    xs = [rng.standard_normal((nao, nocc)) for _ in range(3)]
+
+    ref = DensityFit(mol, aux)
+    mg = DensityFit(mol, aux, gpus=gpus)
+
+    ranks = mg.gpu_layout["ranks"]
+    assert mg.mgpu_backend in ("peer", "nccl", "rccl")
+    assert [x["gpu"] for x in ranks] == list(map(int, gpus.split(",")))
+    from loupdft.gto import shells_from_mol
+    fitted, raw, _ = _partition(mg.naux, len(ranks), shells_from_mol(aux)[0][:, 0].tolist())
+    assert [x["fitted"] for x in ranks] == fitted
+    assert [x["raw"] for x in ranks] == raw
+    assert sum(fitted) == sum(raw) == mg.naux
+    np.testing.assert_allclose(mg.get_j(dm), ref.get_j(dm), atol=1e-10, rtol=1e-10)
+    np.testing.assert_allclose(mg.get_k(dm), ref.get_k(dm), atol=1e-10, rtol=1e-10)
+    np.testing.assert_allclose(mg.get_k_factors(co), ref.get_k_factors(co), atol=1e-10, rtol=1e-10)
+    np.testing.assert_allclose(mg.get_k_factors(xs[0], xs[1]), ref.get_k_factors(xs[0], xs[1]), atol=1e-10, rtol=1e-10)
+
+    # exchange_right (FP64, anti=False and anti=True)
+    ref.set_k_right(co)
+    mg.set_k_right(co)
+    np.testing.assert_allclose(mg.get_k_right(xs, anti=False), ref.get_k_right(xs, anti=False), atol=1e-10, rtol=1e-10)
+    np.testing.assert_allclose(mg.get_k_right(xs, anti=True), ref.get_k_right(xs, anti=True), atol=1e-10, rtol=1e-10)
+
+    # FP32 K and exchange_right
+    ref.set_k_single(True)
+    mg.set_k_single(True)
+    np.testing.assert_allclose(mg.get_k_factors(co), ref.get_k_factors(co), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(mg.get_k_right(xs, anti=True), ref.get_k_right(xs, anti=True), atol=1e-5, rtol=1e-5)
+    ref.set_k_single(False)
+    mg.set_k_single(False)
+
+    # GIAO J and K: exact in FP64 (< 1e-10) and consistent in default FP32
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
+    vj_r, vk_r = ref.giao_jk(co)
+    vj_m, vk_m = mg.giao_jk(co)
+    np.testing.assert_allclose(vj_m, vj_r, atol=1e-10, rtol=1e-10)
+    np.testing.assert_allclose(vk_m, vk_r, atol=1e-10, rtol=1e-10)
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "1")
+    vj_r32, vk_r32 = ref.giao_jk(co)
+    vj_m32, vk_m32 = mg.giao_jk(co)
+    np.testing.assert_allclose(vj_m32, vj_r32, atol=1e-10, rtol=1e-10)
+    np.testing.assert_allclose(vk_m32, vk_r32, atol=5e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize("gpus", [G2, G3])
+def test_mgpu_grid_and_cosx_h2o(gpus):
+    mol, aux = _mol_and_aux(H2O_SYM, H2O_POS, basis="def2-tzvp")
+    rng = np.random.default_rng(7)
+    nao = mol.nao
+    nocc = mol.nelectron // 2
+    co = rng.standard_normal((nao, nocc))
+    co2 = co + 0.02 * rng.standard_normal((nao, nocc))
+    xs = [rng.standard_normal((nao, nocc)) for _ in range(3)]
+    s_exact = mol.intor_symmetric("int1e_ovlp")
+
+    grids = dft.gen_grid.Grids(mol)
+    grids.level = 2
+    grids.build()
+
+    ref = DensityFit(mol, aux)
+    mg = DensityFit(mol, aux, gpus=gpus)
+
+    # XC grid: plain, incremental modes 1/2/3, and GIAO
+    ref.set_grid(grids.coords, grids.weights)
+    mg.set_grid(grids.coords, grids.weights)
+    for kind in ("lda", "pbe"):
+        e_r, n_r, v_r = ref.vxc(None, kind, 0.75, 1.0, factors=co)
+        e_m, n_m, v_m = mg.vxc(None, kind, 0.75, 1.0, factors=co)
+        assert abs(e_m - e_r) < 1e-11
+        assert abs(n_m - n_r) < 1e-11
+        np.testing.assert_allclose(v_m, v_r, atol=1e-10, rtol=1e-10)
+
+    # Incremental XC mode 1 -> mode 3
+    ref.set_xc_mode(1)
+    mg.set_xc_mode(1)
+    e1_r, _, v1_r = ref.vxc(None, "pbe", 0.75, 1.0, factors=co)
+    e1_m, _, v1_m = mg.vxc(None, "pbe", 0.75, 1.0, factors=co)
+    assert abs(e1_m - e1_r) < 1e-11
+    np.testing.assert_allclose(v1_m, v1_r, atol=1e-10, rtol=1e-10)
+    ref.set_xc_mode(3)
+    mg.set_xc_mode(3)
+    e3_r, _, dv3_r = ref.vxc(None, "pbe", 0.75, 1.0, factors=(co2 - co, co2 + co))
+    e3_m, _, dv3_m = mg.vxc(None, "pbe", 0.75, 1.0, factors=(co2 - co, co2 + co))
+    ref.set_xc_mode(0)
+    mg.set_xc_mode(0)
+    assert abs(e3_m - e3_r) < 1e-8
+    np.testing.assert_allclose(v1_m + dv3_m, v1_r + dv3_r, atol=1e-6, rtol=1e-6)
+
+    # GIAO V_xc
+    vg_r = ref.vxc_giao(None, "pbe", 0.75, 1.0, factors=co)
+    vg_m = mg.vxc_giao(None, "pbe", 0.75, 1.0, factors=co)
+    np.testing.assert_allclose(vg_m, vg_r, atol=1e-10, rtol=1e-10)
+
+    # COSX (sn-K): S_num, exchange, exchange_right (FP64 & FP32)
+    sn_r = ref.set_snk_grid(grids.coords, grids.weights, s_exact=s_exact)
+    sn_m = mg.set_snk_grid(grids.coords, grids.weights, s_exact=s_exact)
+    np.testing.assert_allclose(sn_m, sn_r, atol=1e-11, rtol=1e-11)
+    for key in ("grid", "cosx"):
+        sizes = [r[key] for r in mg.gpu_layout["ranks"]]
+        assert min(sizes) > 0 and sum(sizes) == len(grids.coords)
+
+    np.testing.assert_allclose(mg.get_k_snk_factors(co), ref.get_k_snk_factors(co), atol=1e-10, rtol=1e-10)
+    np.testing.assert_allclose(mg.get_k_snk_factors(xs[0], xs[1]), ref.get_k_snk_factors(xs[0], xs[1]),
+                               atol=1e-10, rtol=1e-10)
+    update = mg.get_k_snk_factors(xs[0], xs[1], update=True)
+    full = ref.get_k_snk_factors(xs[0] + xs[1]) - ref.get_k_snk_factors(xs[0]) - ref.get_k_snk_factors(xs[1])
+    np.testing.assert_allclose(update, full, atol=1e-9, rtol=1e-10)
+    ref.set_k_snk_right(co)
+    mg.set_k_snk_right(co)
+    np.testing.assert_allclose(mg.get_k_snk_right(xs, anti=False), ref.get_k_snk_right(xs, anti=False),
+                               atol=1e-10, rtol=1e-10)
+    np.testing.assert_allclose(mg.get_k_snk_right(xs, anti=True), ref.get_k_snk_right(xs, anti=True),
+                               atol=1e-10, rtol=1e-10)
+
+    ref.set_k_single(True)
+    mg.set_k_single(True)
+    np.testing.assert_allclose(mg.get_k_snk_factors(co), ref.get_k_snk_factors(co), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(mg.get_k_snk_right(xs, anti=True), ref.get_k_snk_right(xs, anti=True),
+                               atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("k_method", ["df", "cosx"])
+@pytest.mark.parametrize("gpus", [G2, G3])
+def test_mgpu_scf_and_nmr_h2o(k_method, gpus):
+    opts_base = dict(k_method=k_method, grid_level=2)
+    if k_method == "cosx":
+        opts_base["cosx_grid_level"] = 1
+    sig1, iso1, mf1 = shielding(H2O_SYM, H2O_POS, xc="pbe0", basis="def2-svp", grid_level=2,
+                                device="native", return_mf=True,
+                                scf_options={k: v for k, v in opts_base.items() if k != "grid_level"})
+    sigm, isom, mfm = shielding(H2O_SYM, H2O_POS, xc="pbe0", basis="def2-svp", grid_level=2,
+                                device="native", return_mf=True,
+                                scf_options={**{k: v for k, v in opts_base.items() if k != "grid_level"},
+                                             "gpus": gpus})
+    assert mf1.fit.mgpu_backend == "single" and mfm.fit.mgpu_backend != "single"
+    assert abs(mfm.e_tot - mf1.e_tot) < 1e-10
+    with pytest.raises(NotImplementedError, match="single-GPU dense DF"):
+        mfm.nuc_grad()
+    if k_method == "cosx":
+        with pytest.raises(NotImplementedError, match="COSX"):
+            mf1.nuc_grad()
+    np.testing.assert_allclose(isom, iso1, atol=1e-3)
+    np.testing.assert_allclose(sigm, sig1, atol=2e-3)
+
+
+@pytest.mark.parametrize("k_method", ["df", "cosx"])
+def test_mgpu_scf_and_nmr_alanine(k_method):
+    extra = {"k_method": k_method}
+    if k_method == "cosx":
+        extra["cosx_grid_level"] = 1
+    sig1, iso1, mf1 = shielding(ALA_SYM, ALA_POS, xc="pbe0", basis="def2-svp", grid_level=2,
+                                device="native", return_mf=True, scf_options=extra)
+    sigm, isom, mfm = shielding(ALA_SYM, ALA_POS, xc="pbe0", basis="def2-svp", grid_level=2,
+                                device="native", return_mf=True, scf_options={**extra, "gpus": G2})
+    assert mf1.fit.mgpu_backend == "single" and mfm.fit.mgpu_backend != "single"
+    assert abs(mfm.e_tot - mf1.e_tot) < 1e-10
+    with pytest.raises(NotImplementedError, match="single-GPU dense DF"):
+        mfm.nuc_grad()
+    if k_method == "cosx":
+        with pytest.raises(NotImplementedError, match="COSX"):
+            mf1.nuc_grad()
+    np.testing.assert_allclose(isom, iso1, atol=1e-3)
+    np.testing.assert_allclose(sigm, sig1, atol=2e-3)

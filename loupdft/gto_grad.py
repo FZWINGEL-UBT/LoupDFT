@@ -37,10 +37,11 @@ def nuc_grad(mf, timings=None):
     from pyscf import scf
     from pyscf.grad import rhf as rhf_grad
 
-    if mf.fit.fit_method != "dense" or mf.k_method == "cosx" or mf.k_local:
-        raise NotImplementedError("analytic nuclear gradients require dense DF, not COSX or local K")
+    if len(mf.fit.gpus) > 1 or mf.fit.fit_method != "dense" or mf.k_method == "cosx" or mf.k_local:
+        raise NotImplementedError("analytic nuclear gradients require single-GPU dense DF, not COSX or local K")
     if mf.neural_xc_hook is not None:
         raise NotImplementedError("analytic nuclear gradients do not include neural_xc_hook derivatives")
+
     mol = mf.mol
     t0 = time.perf_counter()
     occ, c, e = mf.mo_occ, mf.mo_coeff, mf.mo_energy

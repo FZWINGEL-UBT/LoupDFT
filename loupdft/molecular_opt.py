@@ -74,6 +74,10 @@ class NativeCalculator(_ase_calculator_base()):
         if scf.get("k_local"):
             raise NotImplementedError("NativeCalculator does not support localized exchange")
         scf["k_local"] = 0.0
+        from .gto_mgpu import parse_gpus
+        scf["gpus"] = [] if scf.get("gpus") is None else parse_gpus(scf["gpus"])
+        if len(scf["gpus"]) > 1 or scf.get("neural_xc_hook") is not None:
+            raise NotImplementedError("NativeCalculator requires one GPU and no neural XC hook")
         self.xc, self.basis, self.auxbasis, self.grid_level, self.charge = xc, basis, auxbasis, grid_level, charge
         self.conv_tol, self.conv_tol_grad, self.scf_opts = conv_tol, conv_tol_grad, scf
         self.mf = None

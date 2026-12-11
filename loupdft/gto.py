@@ -170,18 +170,20 @@ def _rescue_plan(profile, n, aux, occ, nc, lmax, grid, arena, room, host_room, b
         return None
     return _Placement(0, True, False, int(np.ceil(arena)), max(inverses, bcp))
 
-
 class DensityFit:
     """Density-fitted J and K on the GPU over a PySCF orbital basis `mol` and auxiliary basis `auxmol`
     (spherical functions; PySCF's AO order). B = W (Q|mn) with W the pseudo-inverse square root of the metric
     over eigenvalues above `lindep` (PySCF's linear-dependence threshold)."""
 
     def __init__(self, mol, auxmol, arena_gib=None, lindep=1e-9, grid_gib=1.0,
-                 fit_method=None, ldf_rdom=None, ldf_pcut=None, omega=0.0, compress=0.0, *, _profile=None):
+                 fit_method=None, ldf_rdom=None, ldf_pcut=None, omega=0.0, compress=0.0, *, gpus=None, _profile=None):
         import ctypes
 
         from ._lib import check, lib
+        from .gto_mgpu import create_mgpu_handle, parse_gpus
         self.mol, self.auxmol, self.omega = mol, auxmol, float(omega)
+        self.gpus = parse_gpus(gpus)
+        distributed = len(self.gpus) > 1
         # Stand-alone auto is exact. Only NativeRKS can supply an eligible profile.
         if fit_method is None:
             fit_method = os.environ.get("LOUPDFT_GTO_FIT", "dense")
@@ -189,6 +191,8 @@ class DensityFit:
         if fit_method not in ("auto", "dense", "local"):
             raise ValueError(f"fit_method must be 'auto', 'dense' or 'local', got {fit_method!r}")
         if self.omega != 0.0 or compress > 0.0:
+            if distributed:
+                raise NotImplementedError("multi-GPU DF does not support range separation or spectral compression")
             if fit_method == "local":
                 raise ValueError("local DF does not support range-separated omega or spectral compression")
             _profile = None
@@ -224,31 +228,47 @@ class DensityFit:
         if (mode != "auto" or hw_env != "auto" or dir_env != "auto" or cap is not None
                 or arena_gib is not None or fit_method != "auto"):
             _profile = None
-        free = ctypes.c_double()
-        total = ctypes.c_double()
-        check(lib().ldft_gpu_mem_info(ctypes.byref(free), ctypes.byref(total)))
-        room = int((free.value - max(1, 0.1 * total.value)) * _GIB)
-        host_avail = _host_available_bytes()
-        # Leave space for the metric factorization, DIIS history, GIAO matrices and the
-        # optional cached per-atom integrals in addition to the 20% host safety margin.
-        host_base = 80 * aux**2 + 320 * n**2
-        if _profile != "scf":
-            host_base += min(2 * _GIB, 24 * n**2 * mol.natm)
-        host_room = None if host_avail is None else int(0.8 * host_avail) - host_base
         self._keep = (si, sd, e, c, ai, ad, ae, ac, c2s, a2s)
-        local_arena = 24 * aux**2 + max(min(3.5 * _GIB, 2.5 * cubic),
-                                      min(2 * _GIB, 24 * n**2 * min(aux, 256))) + 400_000_000 + grid
-        if self.fit_method == "dense":
-            plan = _dense_plan(n, aux, occ, room, host_room, mode, hw_env, dir_env, cap, grid,
-                               scf_only=_profile == "scf")
-            if (_profile and plan.direct and host_room is not None and host_room >= 0
-                    and not plan.fits(room, host_room) and _matches_pcsseg2(mol)):
-                rescue = _rescue_plan(_profile, n, aux, occ, c2s.shape[0], int(ai[:, 0].max()), grid,
-                                      local_arena, room, host_room, lambda: _local_bound(mol, auxmol, 1.8))
-                if rescue:
-                    local_arena = rescue.arena
-                    self.fit_method = "local"
-                    self.auto_reason = "stored and direct DF exceed memory budget"
+        if distributed:
+            if mode == "1" or hw_env == "1" or dir_env == "1" or cap is not None:
+                raise ValueError("multi-GPU GTO requires device-resident B and work arrays; "
+                                 "host, direct and B_DEVICE_GIB placement options are unsupported")
+            if ldf_rdom is not None or ldf_pcut is not None:
+                raise ValueError("multi-GPU GTO does not support local DF options")
+            if self.fit_method != "dense":
+                raise NotImplementedError("multi-GPU GTO requires dense DF")
+            self.direct = self.work_host = False
+            self.b_device_cols = self.naux
+            self._h = create_mgpu_handle(mol, self.gpus, si, sd, e, c, c2s, ai, ad, ae, ac, a2s,
+                                         arena_gib=arena_gib, grid_gib=grid_gib)
+        else:
+            gpu = self.gpus[0] if self.gpus else -1
+            free, total = ctypes.c_double(), ctypes.c_double()
+            check(lib().ldft_gpu_mem_info_on(gpu, ctypes.byref(free), ctypes.byref(total)))
+            room = int((free.value - max(1, 0.1 * total.value)) * _GIB)
+            local_arena = 24 * aux**2 + max(min(3.5 * _GIB, 2.5 * cubic),
+                                           min(2 * _GIB, 24 * n**2 * min(aux, 256))) + 400_000_000 + grid
+            if self.fit_method == "dense":
+                host_avail = _host_available_bytes()
+                # Allow for metric factorization, DIIS, GIAO and cached per-atom integrals.
+                host_base = 80 * aux**2 + 320 * n**2
+                if _profile != "scf":
+                    host_base += min(2 * _GIB, 24 * n**2 * mol.natm)
+                host_room = None if host_avail is None else int(0.8 * host_avail) - host_base
+                plan = _dense_plan(n, aux, occ, room, host_room, mode, hw_env, dir_env, cap, grid,
+                                   scf_only=_profile == "scf")
+                if (_profile and plan.direct and host_room is not None and host_room >= 0
+                        and not plan.fits(room, host_room) and _matches_pcsseg2(mol)):
+                    rescue = _rescue_plan(_profile, n, aux, occ, c2s.shape[0], int(ai[:, 0].max()), grid,
+                                          local_arena, room, host_room, lambda: _local_bound(mol, auxmol, 1.8))
+                    if rescue:
+                        local_arena = rescue.arena
+                        self.fit_method = "local"
+                        self.auto_reason = "stored and direct DF exceed memory budget"
+
+            args = (len(si), _ptr(si, "i"), _ptr(sd), _ptr(e), _ptr(c), _ptr(c2s), n,
+                    len(ai), _ptr(ai, "i"), _ptr(ad), _ptr(ae), _ptr(ac), _ptr(a2s), aux)
+            h = ctypes.c_void_p()
         if self.fit_method == "local":
             rdom_ang = float(os.environ.get("LOUPDFT_GTO_LDF_RDOM", "1.8")) if ldf_rdom is None else float(ldf_rdom)
             pcut = float(os.environ.get("LOUPDFT_GTO_LDF_PCUT", "1e-10")) if ldf_pcut is None else float(ldf_pcut)
@@ -272,33 +292,26 @@ class DensityFit:
                     scratch = _giao_arena(n, aux, occ, c2s.shape[0], int(ai[:, 0].max()), grid)
                     local_arena = max(local_arena, scratch + cubic, 2 * cubic + grid + 24 * aux**2)
                 arena_gib = local_arena / _GIB
-            h = ctypes.c_void_p()
-            check(lib().ldft_gto_create_local(
-                len(si), _ptr(si, "i"), _ptr(sd), _ptr(e), _ptr(c), _ptr(c2s), self.nao,
-                len(ai), _ptr(ai, "i"), _ptr(ad), _ptr(ae), _ptr(ac), _ptr(a2s), self.naux,
-                ctypes.c_double(arena_gib), ctypes.c_double(rdom_bohr), ctypes.c_double(pcut),
-                ctypes.c_double(lindep), ctypes.byref(h)))
+            local_args = (ctypes.c_double(arena_gib), ctypes.c_double(rdom_bohr), ctypes.c_double(pcut),
+                          ctypes.c_double(lindep), ctypes.byref(h))
+            if gpu < 0:
+                check(lib().ldft_gto_create_local(*args, *local_args))
+            else:
+                check(lib().ldft_gto_create_on(gpu, 1, *args, *local_args))
             self._h = h
             if self.work_host or hw_env == "0":
                 check(lib().ldft_gto_set_work_host(self._h, int(self.work_host)))
             if os.environ.get("LOUPDFT_GTO_PROFILE"):
                 print(f"[gto] placement: local DF (rdom={rdom_ang:.2f} A, pcut={pcut:.1e}), work arrays "
                       f"{'host' if self.work_host else 'device'}, arena {arena_gib:.2f} GiB", flush=True)
-        else:
+        elif not distributed:
             self.direct, self.b_device_cols, self.work_host = plan.direct, plan.cols, plan.host_work
             if self.direct and compress > 0.0:
                 raise ValueError("spectral compression requires stored B (not direct mode)")
             if arena_gib is None:
                 arena_gib = plan.arena / _GIB
-            h = ctypes.c_void_p()
-            if self.omega != 0.0:
-                check(lib().ldft_gto_create_rs(len(si), _ptr(si, "i"), _ptr(sd), _ptr(e), _ptr(c), _ptr(c2s), self.nao,
-                                               len(ai), _ptr(ai, "i"), _ptr(ad), _ptr(ae), _ptr(ac), _ptr(a2s), self.naux,
-                                               ctypes.c_double(self.omega), ctypes.c_double(arena_gib), ctypes.byref(h)))
-            else:
-                check(lib().ldft_gto_create(len(si), _ptr(si, "i"), _ptr(sd), _ptr(e), _ptr(c), _ptr(c2s), self.nao,
-                                            len(ai), _ptr(ai, "i"), _ptr(ad), _ptr(ae), _ptr(ac), _ptr(a2s), self.naux,
-                                            ctypes.c_double(arena_gib), ctypes.byref(h)))
+            check(lib().ldft_gto_create_rs_on(gpu, *args, ctypes.c_double(self.omega), ctypes.c_double(arena_gib),
+                                              ctypes.byref(h)))
             self._h = h
             if self.direct:
                 check(lib().ldft_gto_set_direct(self._h, 1))
@@ -370,6 +383,27 @@ class DensityFit:
                 return
             lib().ldft_gto_free(h)
             self._h = None
+
+    @property
+    def mgpu_backend(self) -> str:
+        import ctypes
+        from ._lib import check, lib
+        buf = ctypes.create_string_buffer(32)
+        check(lib().ldft_gto_mgpu_backend(self._h, buf, 32))
+        return buf.value.decode()
+
+    @property
+    def gpu_layout(self):
+        """Actual rank placement and sizes of the current auxiliary and point partitions."""
+        import ctypes
+        from ._lib import check, lib
+        keys = ("gpu", "fitted", "raw", "grid", "cosx")
+        ranks = []
+        for r in range(max(1, len(self.gpus))):
+            values = [ctypes.c_int() for _ in keys]
+            check(lib().ldft_gto_rank_layout(self._h, r, *(ctypes.byref(v) for v in values)))
+            ranks.append(dict(zip(keys, (v.value for v in values))))
+        return dict(backend=self.mgpu_backend, ranks=ranks)
 
     def defer_j(self, dm):
         """Starts J of dm for take_j after the next K call (split mode: J rides on that K's pass over the host

@@ -121,7 +121,25 @@ def test_a_group_reports_all_k_points():
         nk, k = s.nk, s.array("kpoints", np.float64, (s.nk, 3))
     with System(**geometry, **build, gpus=G3) as s:
         assert s.nk == nk and s.get_i("ngpu") == 3
+        layout = s.gpu_layout
+        assert layout["backend"] in ("peer", "nccl", "rccl")
+        assert [v["gpu"] for v in layout["ranks"]] == list(map(int, G3.split(",")))
+        assert sum(v["count"] for v in layout["ranks"]) == nk
         assert np.array_equal(s.array("kpoints", np.float64, (nk, 3)), k)
+
+
+@pytest.mark.parametrize("ids", ["0foo", "0,,0", "0,", "0,-1", "2147483647"])
+def test_invalid_gpu_selection_does_not_fall_back(ids):
+    with pytest.raises(LoupDFTError):
+        System(**util.silicon(), ecut=8.0, gpus=ids)
+
+
+def test_group_rejects_unsupported_solver_options():
+    with System(**util.silicon(), ecut=8.0, gpus=G2) as s:
+        with pytest.raises(LoupDFTError, match="direct_min"):
+            s.scf(direct_min=1)
+    with pytest.raises(ValueError, match="either"):
+        System(**util.silicon(), ecut=8.0, gpus=G2, ngpu=1)
 
 
 def test_fewer_k_points_than_gpus_is_refused():
@@ -234,6 +252,8 @@ def test_band_split_is_chosen_for_one_k_point():
     geometry, build, _ = _gamma("sio")
     with System(**geometry, **build, gpus=G2) as s:
         assert s.get_i("ngpu") == 2 and s.nk == 1
+        assert s.gpu_layout["split"] == "bands"
+        assert [v["count"] for v in s.gpu_layout["ranks"]] == [7, 7]
         s.scf(**TIGHT)
     with pytest.raises(LoupDFTError, match="one k-point only"):
         System(**util.silicon(), ecut=8.0, kpts=[[0, 0, 0], [0.5, 0, 0]], gpus=G2, gpu_split="bands")
