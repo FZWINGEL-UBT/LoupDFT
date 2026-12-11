@@ -17,6 +17,76 @@ def _native(mol, xc, dm0=None, **kw):
     return mf
 
 
+@pytest.mark.parametrize("omega,compress,reason", [
+    (0.42, 0., "range-separated"), (-0.42, 0., "range-separated"), (0., 0.1, "uncompressed"),
+])
+def test_unsupported_grad_jk_leaves_outputs_untouched(omega, compress, reason, monkeypatch):
+    import ctypes
+    from pyscf import df, gto
+    from loupdft._lib import LoupDFTError, check, lib
+    from loupdft.gto import DensityFit, _ptr
+
+    monkeypatch.setenv("LOUPDFT_GTO_DIRECT", "0")
+    mol = gto.M(atom=WATER, basis="sto-3g", verbose=0)
+    aux = df.addons.make_auxmol(mol, AUX)
+    fit = DensityFit(mol, aux, fit_method="dense", omega=omega, compress=compress)
+    x = np.eye(mol.nao, mol.nelectron // 2, order="F")
+    if compress:
+        assert 0 < fit.naux < aux.nao
+        with pytest.raises(LoupDFTError, match="uncompressed"):
+            fit.giao_jk(x)
+    ao = np.full((3, mol.nao), 123.5)
+    auxiliary = np.full((3, aux.nao), -42.5)
+    rc = lib().ldft_gto_grad_jk(fit._h, _ptr(x), x.shape[1], ctypes.c_double(.25), _ptr(ao), _ptr(auxiliary))
+    with pytest.raises(LoupDFTError, match=reason):
+        check(rc)
+    assert np.all(ao == 123.5) and np.all(auxiliary == -42.5)
+    with pytest.raises(LoupDFTError, match=reason):
+        fit.grad_jk(x, .25)
+
+
+def test_short_range_xc_has_no_gradient_or_giao_response():
+    from pyscf import df, gto
+    from loupdft._lib import LoupDFTError
+    from loupdft.gto import DensityFit
+
+    mol = gto.M(atom="He 0 0 0", basis="sto-3g", verbose=0)
+    fit = DensityFit(mol, df.addons.make_auxmol(mol, AUX), fit_method="dense")
+    fit.set_grid([[.5, 0., 0.]], [1.])
+    x = np.ones((1, 1))
+    with pytest.raises(LoupDFTError, match="LDA and PBE"):
+        fit.xc_grad(x, "sr_hjs", 1., 1., mol.atom_coords(), [0], [0], [1.], [[0.]])
+    with pytest.raises(LoupDFTError, match="LDA and PBE"):
+        fit.vxc_giao(kind="sr_hjs", factors=x)
+
+
+@pytest.mark.parametrize("options,reason", [
+    ({"k_method": "cosx"}, "COSX"),
+    ({"k_local": 1e-6}, "local K"),
+    ({"fit_method": "local"}, "dense DF"),
+    ({"neural_xc_hook": lambda dm, grid: (grid.mol.energy_nuc(), np.zeros_like(dm))}, "neural_xc_hook"),
+])
+def test_nuc_grad_rejects_missing_energy_terms(options, reason, monkeypatch):
+    from pyscf import gto
+
+    monkeypatch.setenv("LOUPDFT_GTO_DIRECT", "0")
+    monkeypatch.setenv("LOUPDFT_GTO_HOST_B", "0")
+    mol = gto.M(atom="H 0 0 0; H 0 0 .76", basis="sto-3g", verbose=0)
+    mf = _native(mol, "pbe0", grid_level=0, **options)
+    with pytest.raises(NotImplementedError, match=reason):
+        mf.nuc_grad()
+
+
+def test_direct_full_exchange_gradient_when_local_k_is_inactive(monkeypatch):
+    from pyscf import gto
+
+    monkeypatch.setenv("LOUPDFT_GTO_DIRECT", "1")
+    mol = gto.M(atom="H 0 0 0; H 0 0 .76", basis="sto-3g", verbose=0)
+    ref = _native(mol, "pbe0", grid_level=0, k_local=0.).nuc_grad()
+    grad = _native(mol, "pbe0", grid_level=0, k_local=1e-6).nuc_grad()
+    np.testing.assert_allclose(grad, ref, atol=1e-10)
+
+
 @pytest.mark.parametrize("xc", ["hf", "lda", "pbe", "pbe0"])
 def test_gradient_matches_central_differences(xc):
     from pyscf import gto

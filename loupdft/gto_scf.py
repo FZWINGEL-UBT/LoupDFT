@@ -201,6 +201,10 @@ class NativeRKS:
             e += e_nl
         return veff, e
 
+    def _uses_local_k(self):
+        return (self.k_local and self.fit.fit_method == "dense" and not self.fit.direct
+                and self.fit.b_device_cols >= self.fit.naux)
+
     def _k_of(self, co):
         """K of co co^T. After the single phase: the first call computes K_ref = K(C_r) in double precision
         (B C_r cached); later ones align co to C_r (co U, U the polar factor of co^T S C_r: the same density),
@@ -226,7 +230,7 @@ class NativeRKS:
             finally:
                 self.fit.set_k_single(False)
             return k
-        if self.k_local and self.fit.fit_method == "dense" and self.fit.b_device_cols >= self.fit.naux and not self.fit.direct:
+        if self._uses_local_k():
             return self.fit.get_k_local(co, self.k_local)
         if self._kref_pending and co.shape[1] == self.mol.nelectron // 2:
             self._kref_pending = False

@@ -432,6 +432,7 @@ int ldft_gto_rpa(ldft_gto* g, const double* co, int nocc, const double* cv, int 
 int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, const double* y,
                       int ncol, double* v) {
   return guarded([&] {
+    LDFT_REQUIRE(kind == gto::kGtoLda || kind == gto::kGtoPbe, "gto: GIAO XC supports only LDA and PBE");
     LDFT_REQUIRE(g->grid, "gto: no grid");
     const int n = g->orb.nsph;
     const i64 nn = static_cast<i64>(n) * n;
@@ -449,6 +450,7 @@ int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, con
 int ldft_gto_giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres, double* vj,
                      double* vk) {
   return guarded([&] {
+    LDFT_REQUIRE(!g->df || g->df->naux() == g->df->naux_raw(), "gto: GIAO JK requires uncompressed DF");
     const int n = g->orb.nsph;
     const i64 nn = static_cast<i64>(n) * n;
     ArenaScope sc(g->dev->arena());
@@ -468,6 +470,9 @@ int ldft_gto_giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, c
 int ldft_gto_grad_jk(ldft_gto* g, const double* x, int ncol, double hyb, double* h_ao, double* h_aux) {
   return guarded([&] {
     LDFT_REQUIRE(g->df, "gto: grad_jk requires dense DF");
+    // The derivative integrals are full Coulomb and the auxiliary gradient has one row per raw function.
+    LDFT_REQUIRE(g->df->omega() == 0.0, "gto: grad_jk does not support range-separated DF");
+    LDFT_REQUIRE(g->df->naux() == g->df->naux_raw(), "gto: grad_jk requires uncompressed DF");
     const int n = g->df->nao(), na = g->df->naux();
     auto& ar = g->dev->arena();
     ArenaScope sc(ar);
@@ -485,6 +490,7 @@ int ldft_gto_xc_grad(ldft_gto* g, int kind, double x_scale, double c_scale, cons
                      const double* atoms, const int* ao_atom, const int* owner, const double* vol,
                      const double* radii_a, double* grad, double* exc) {
   return guarded([&] {
+    LDFT_REQUIRE(kind == gto::kGtoLda || kind == gto::kGtoPbe, "gto: XC gradient supports only LDA and PBE");
     LDFT_REQUIRE(g->grid, "gto: no grid");
     const int n = g->orb.nsph, np = g->grid->npoints();
     auto& ar = g->dev->arena();

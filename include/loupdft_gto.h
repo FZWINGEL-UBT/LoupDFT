@@ -107,11 +107,12 @@ int ldft_gto_rpa_ex(ldft_gto* g, const double* co, int nocc, const double* cv, i
                     const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
                     int xring_mode, int ozaki_slices, double* ec_drpa, double* ec_xring, double* ec_os_mp2,
                     double* timings);
-/* The GIAO XC term (3 x nao x nao, antisymmetric; each column-major). */
+/* The GIAO XC term (LDA or PBE only; 3 x nao x nao, antisymmetric; each column-major). */
 int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, const double* y,
                       int ncol, double* v);
 /* GIAO J and K (each 3 x nao x nao, column-major blocks; vk antisymmetrised) of D = 2 Co Co^T (Co nao x nocc
- * column-major), centres nao x 3; the imaginary parts of the field derivatives up to the sign -1. */
+ * column-major), centres nao x 3; the imaginary parts of the field derivatives up to the sign -1.
+ * Spectrally compressed DF is unsupported. */
 int ldft_gto_giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres, double* vj,
                      double* vk);
 /* Seminumerical exact exchange (COSX / sn-K: Neese et al., Chem. Phys. 356, 98 (2009);
@@ -130,9 +131,9 @@ int ldft_gto_snk_exchange_right(ldft_gto* g, const double* x, int nset, int anti
 
 /* Nuclear gradient of the fitted E_J - hyb/4 tr(D K[D]), D = X X^T (x: nao x ncol): per orbital function the
  * derivative by its centre, h_ao (3 x nao), and per auxiliary function, h_aux (3 x naux); an atom's gradient is
- * the sum over its functions of both. */
+ * the sum over its functions of both. Requires full-range, uncompressed dense DF. */
 int ldft_gto_grad_jk(ldft_gto* g, const double* x, int ncol, double hyb, double* h_ao, double* h_aux);
-/* Nuclear gradient of E_xc on the current grid (D = X X^T): orbital, moving-point and Becke-weight terms.
+/* Nuclear gradient of LDA or PBE E_xc on the current grid (D = X X^T): orbital, moving-point and Becke-weight terms.
  * atoms natm x 3 (Bohr), ao_atom per AO, owner / vol per grid point (the order given to ldft_gto_set_grid; owner
  * < 0 for padding), radii_a natm x natm (Treutler-Ahlrichs a_AB); grad natm x 3; exc: E_xc on the grid. */
 int ldft_gto_xc_grad(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, int ncol, int natm,
