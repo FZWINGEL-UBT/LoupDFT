@@ -496,15 +496,15 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
   dev_.zero(vk, 3 * nn * sizeof(double));
   // auxiliary blocks
   const std::size_t room = ar.capacity() - ar.used();
-  const double per_c = 8.0 * (4.0 * nco * nco + static_cast<double>(nco) * ns + 6.0 * nn + sbc);
+  const double per_c = 8.0 * (4.0 * nco * nco + static_cast<double>(nco) * ns + 5.0 * nn + 2.0 * sbc);
   const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * room / per_c)));
   double* x = ar.alloc<double>(4LL * nco * nco * cmax);  // Cartesian (mn|P), (m r_d n|P)
   double* t = ar.alloc<double>(static_cast<i64>(nco) * ns * cmax);    // transform temporary
-  double* z = ar.alloc<double>(nn * cmax);                            // (m n|P) spherical orbitals
   double* r = ar.alloc<double>(3 * nn * cmax);                        // (m r_d n|P)
   double* g = ar.alloc<double>(nn * cmax);                            // (g_x m n|P), then spherical aux
   double* gs = ar.alloc<double>(nn * cmax);
   double* gc = ar.alloc<double>(sbc * cmax);
+  double* gt = ar.alloc<double>(sbc * cmax);  // -(g_P Co)^T: [o + n nocc + p nocc nao]
   const int nraw = orb_.nshell;
   Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(nraw) * (nraw + 1) / 2 * std::max(1, aux_.nshell));
   std::vector<Triple> tr;
@@ -527,7 +527,6 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
     coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, static_cast<int>(tr.size()), outs, 1, nco, sxc,
                  true);
     pt.mark("int3c");
-    to_sph(x, z, cb);
     for (int dd = 0; dd < 3; ++dd) to_sph(x + (dd + 1) * sblk, r + static_cast<i64>(dd) * nn * cmax, cb);
     int p0 = 0, p1 = 0;
     for (int s = 0; s < s1; ++s) {
@@ -555,7 +554,16 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
       sph_axis(aux_, p0, pb, c0, nn, 1, g, nn, 0, gs, nn, 0);
       gemm(dev_, 'N', 'N', static_cast<int>(nn), 1, pb, 1.0, gs, static_cast<int>(nn), cfit + p0, pb, 1.0,
            vj + static_cast<i64>(xx) * nn, static_cast<int>(nn));
-      gemm_batched(dev_, 'N', 'N', ns, nocc, ns, 1.0, gs, ns, nn, co, ns, 0, 0.0, gc, ns, sbc, pb);
+      // g_P is antisymmetric in (m, n): Co^T g_P = -(g_P Co)^T, all P of the block in one product
+      gemm(dev_, 'T', 'N', nocc, static_cast<int>(ns) * pb, ns, 1.0, co, ns, gs, ns, 0.0, gt, nocc);
+      {
+        const double* tt = gt;
+        double* cc = gc;
+        parallel_for(dev_, sbc * pb, [=] __device__(i64 i) {  // i = m + o ns + p ns nocc
+          const i64 m = i % ns, o = (i / ns) % nocc, q = i / sbc;
+          cc[i] = -tt[o + m * nocc + q * sbc];
+        });
+      }
       gemm(dev_, 'N', 'T', ns, ns, nocc * pb, 2.0, gc, ns, bcp + static_cast<i64>(p0) * sbc, ns, 1.0,
            vk + static_cast<i64>(xx) * nn, ns);
     }
