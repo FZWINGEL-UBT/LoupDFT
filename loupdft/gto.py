@@ -91,10 +91,25 @@ class DensityFit:
         m = np.zeros((self.naux, self.naux))
         check(lib().ldft_gto_metric(self._h, _ptr(m)))
         self.metric = m
-        w, v = np.linalg.eigh(m)
-        keep = w > lindep
-        x = v[:, keep] / np.sqrt(w[keep])
-        wfit = np.ascontiguousarray(x @ v[:, keep].T)
+        wfit = None
+        if os.environ.get("LOUPDFT_GTO_CHOLESKY_W", "1") != "0":
+            # W = L^-1 (M = L L^T): W^T W = M^-1 as for M^-1/2, half the flops in B <- B_raw W^T. Only when
+            # the metric is far from linear dependence (smallest pivot^2 / largest diagonal > 1e3 lindep).
+            import scipy.linalg
+            try:
+                lo = scipy.linalg.cholesky(m, lower=True)
+                piv = np.diag(lo) ** 2
+                if piv.min() > 1e3 * lindep * max(1.0, np.diag(m).max()):
+                    wfit = np.ascontiguousarray(scipy.linalg.solve_triangular(
+                        lo, np.eye(self.naux), lower=True))
+                    wfit[np.triu_indices(self.naux, 1)] = 0.0
+            except np.linalg.LinAlgError:
+                wfit = None
+        if wfit is None:
+            w, v = np.linalg.eigh(m)
+            keep = w > lindep
+            x = v[:, keep] / np.sqrt(w[keep])
+            wfit = np.ascontiguousarray(x @ v[:, keep].T)
         check(lib().ldft_gto_build_df(self._h, _ptr(wfit)))
         nd = ctypes.c_int()
         check(lib().ldft_gto_b_device_cols(self._h, ctypes.byref(nd)))

@@ -456,6 +456,14 @@ void GtoDf::build(const std::vector<double>& w) {
   }
   if (!w_) w_ = ar.alloc<double>(static_cast<i64>(nau) * nau);
   dev_.upload(w_, w.data(), w.size() * sizeof(double));  // row-major W = column-major W^T
+  // lower triangular W (Cholesky L^-1): W^T upper triangular, B_raw W^T blocked over output columns
+  w_lower_ = true;
+  for (int i = 0; i < nau && w_lower_; ++i)
+    for (int j = i + 1; j < nau; ++j)
+      if (w[static_cast<i64>(i) * nau + j] != 0.0) {
+        w_lower_ = false;
+        break;
+      }
   ArenaScope sc(ar);
   PhaseTimer pt(dev_, "build");
   // auxiliary shells in blocks of at most cmax Cartesian functions
@@ -510,13 +518,21 @@ void GtoDf::build(const std::vector<double>& w) {
   const int nd = nd_;
   for (i64 r0 = 0; r0 < np; r0 += nr) {
     const i64 m = std::min(nr, np - r0);
-    // t = B[rows, :] W: the device columns with W's first nd rows, the host columns with the rest
-    if (nd > 0)
-      gemm(dev_, 'N', 'N', static_cast<int>(m), nau, nd, 1.0, b_ + r0, static_cast<int>(np), w_, nau, 0.0, t,
-           static_cast<int>(m));
-    if (nd < nau)
-      gemm(dev_, 'N', 'N', static_cast<int>(m), nau, nau - nd, 1.0, bh_ + r0, static_cast<int>(np), w_ + nd, nau,
-           nd > 0 ? 1.0 : 0.0, t, static_cast<int>(m));
+    // t = B[rows, :] W^T: the device columns with W^T's first nd rows, the host columns with the rest.
+    // Lower W: output columns q0..q1 need only rows 0..q1 of W^T (upper triangular).
+    const int qb = w_lower_ ? 512 : nau;
+    for (int q0 = 0; q0 < nau; q0 += qb) {
+      const int q1 = std::min(nau, q0 + qb), kq = w_lower_ ? q1 : nau, nq = q1 - q0;
+      const int kd = std::min(kq, nd);
+      double* tq = t + static_cast<i64>(q0) * m;
+      const double* wq = w_ + static_cast<i64>(q0) * nau;
+      if (kd > 0)
+        gemm(dev_, 'N', 'N', static_cast<int>(m), nq, kd, 1.0, b_ + r0, static_cast<int>(np), wq, nau, 0.0, tq,
+             static_cast<int>(m));
+      if (kq > nd)
+        gemm(dev_, 'N', 'N', static_cast<int>(m), nq, kq - nd, 1.0, bh_ + r0, static_cast<int>(np), wq + nd, nau,
+             kd > 0 ? 1.0 : 0.0, tq, static_cast<int>(m));
+    }
     double* bd = b_ ? b_ + r0 : nullptr;
     double* bh = bh_ ? bh_ + r0 : nullptr;
     const double* tt = t;
@@ -745,11 +761,11 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
   PhaseTimer pt(dev_, "giao_jk");
   const int nco = orb_.ncart, ns = orb_.nsph, nau = aux_.nsph;
   const i64 nn = static_cast<i64>(ns) * ns, sbc = static_cast<i64>(ns) * nocc;
-  // c_fit = M^-1 (P|D) = W (B^T vec D);  BC'_P = sum_R W_PR B_R Co
+  // c_fit = M^-1 (P|D) = W^T (B^T vec D);  BC'_P = sum_R W_RP B_R Co  (W^T W = M^-1, W lower or symmetric)
   double* cw = ar.alloc<double>(nau);
   double* cfit = ar.alloc<double>(nau);
   fit_coeffs(d, cw);
-  gemm(dev_, 'N', 'N', nau, 1, nau, 1.0, w_, nau, cw, nau, 0.0, cfit, nau);
+  gemm(dev_, 'N', 'N', nau, 1, nau, 1.0, w_, nau, cw, nau, 0.0, cfit, nau);  // w_ = W^T: c_fit = W^T (B^T vec D)
   double* bcp = ar.alloc<double>(sbc * nau);  // [m][o][P]
   {
     // per block of R: bcb = (B_R Co)[m, r, o], bwb[m + o ns + r ns nocc] its permutation, BC' += bwb W[R, :]
@@ -773,8 +789,9 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
       });
       const int filled = p0 + pb - g0;
       if (p0 + pb == nau || filled + pblk_ > kcap) {
-        gemm(dev_, 'N', 'N', static_cast<int>(sbc), nau, filled, 1.0, bwb, static_cast<int>(sbc), w_ + g0, nau,
-             g0 == 0 ? 0.0 : 1.0, bcp, static_cast<int>(sbc));
+        // rows g0.. of W (= w_^T): op T on w_'s columns g0..
+        gemm(dev_, 'N', 'T', static_cast<int>(sbc), nau, filled, 1.0, bwb, static_cast<int>(sbc),
+             w_ + static_cast<i64>(g0) * nau, nau, g0 == 0 ? 0.0 : 1.0, bcp, static_cast<int>(sbc));
         g0 = p0 + pb;
       }
     }

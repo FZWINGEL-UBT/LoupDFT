@@ -104,7 +104,8 @@ class GtoDf {
   HostBasis orb_h_, aux_h_;
   DevBasis orb_, aux_;
   Shell* unit_ = nullptr;  // the constant-1 shell (metric)
-  double* w_ = nullptr;  // fitting matrix (column-major W^T = W)
+  double* w_ = nullptr;  // fitting matrix W (W^T W = M^-1), column-major W^T
+  bool w_lower_ = false;  // W lower triangular (Cholesky L^-1)
   double* rys_ = nullptr;
   int ndev_req_ = -1;      // set_b_device_cols
   int nd_ = 0;             // auxiliary columns of B on the device (b_), the rest in bh_
