@@ -583,7 +583,6 @@ void GtoDf::exchange(const double* x, const double* y, int ncol, double* k) {
 void GtoDf::reserve_exchange_right(int ncol) {
   if (by_) return;
   by_ = dev_.arena().alloc<double>(static_cast<i64>(orb_.nsph) * aux_.nsph * ncol);
-  byf_ = dev_.arena().alloc<float>(static_cast<i64>(orb_.nsph) * aux_.nsph * ncol);
   by_cap_ = ncol;
 }
 
@@ -601,9 +600,6 @@ void GtoDf::set_exchange_right(const double* y, int ncol) {
     unpack(p0, pb, u);
     gemm(dev_, 'N', 'N', rows, ncol, ns, 1.0, u, rows, y, ns, 0.0, by_ + static_cast<i64>(p0) * ns * ncol, rows);
   }
-  const double* bd = by_;
-  float* bf = byf_;
-  parallel_for(dev_, static_cast<i64>(ns) * nau * ncol, [=] __device__(i64 i) { bf[i] = static_cast<float>(bd[i]); });
 }
 
 void GtoDf::exchange_right_single(const double* x, int nset, double* k) {
@@ -615,6 +611,7 @@ void GtoDf::exchange_right_single(const double* x, int nset, double* k) {
   const i64 nx = static_cast<i64>(ns) * nc * nset;
   float* xf = ar.alloc<float>(nx);
   float* kf = ar.alloc<float>(nn);
+  float* byb = ar.alloc<float>(ub * nc);  // one block's slice of B Y in FP32
   parallel_for(dev_, nx, [=] __device__(i64 i) { xf[i] = static_cast<float>(x[i]); });
   const i64 room = static_cast<i64>(ar.capacity() - ar.used()) / 4 - 1024;
   const int sb = static_cast<int>(std::min<i64>(nset, std::max<i64>(1, room / (ub * nc))));
@@ -623,7 +620,11 @@ void GtoDf::exchange_right_single(const double* x, int nset, double* k) {
   for (int p0 = 0; p0 < nau; p0 += pblk_) {
     const int pb = std::min(pblk_, nau - p0), rows = ns * pb;
     unpack(p0, pb, u);
-    const float* byb = byf_ + static_cast<i64>(p0) * ns * nc;
+    {
+      const double* src = by_ + static_cast<i64>(p0) * ns * nc;
+      float* dst = byb;
+      parallel_for(dev_, static_cast<i64>(rows) * nc, [=] __device__(i64 i) { dst[i] = static_cast<float>(src[i]); });
+    }
     for (int s0 = 0; s0 < nset; s0 += sb) {
       const int m = std::min(sb, nset - s0);
       gemm_batched(dev_, 'N', 'N', rows, nc * m, ns, 1.0f, u, rows, 0, xf + static_cast<i64>(s0) * nc * ns, ns, 0,
