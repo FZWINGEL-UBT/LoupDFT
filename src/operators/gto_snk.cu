@@ -89,11 +89,6 @@ const std::vector<Real>& cached_rys_table_compact() {
   return tab;
 }
 
-const std::vector<double>& cached_rys_table_full() {
-  static const std::vector<double> tab = build_rys_table();
-  return tab;
-}
-
 LDFT_HD inline int ncart_of(int l) { return (l + 1) * (l + 2) / 2; }
 
 LDFT_HD inline int class_id(int la, int lb) {
@@ -815,7 +810,7 @@ GtoSnK::GtoSnK(Device& dev, const std::vector<Shell>& shells, const std::vector<
   shell_ncart_ = send_i(sncart);
 
   q_ = ar.alloc<double>(static_cast<i64>(nao_) * nao_);
-  rys64_ = send_d(cached_rys_table_full());
+  rys64_ = send_d(rys_table());
   rys64_fast_ = send_d(cached_rys_table_compact<double, kF64Intervals, kF64Degree>());
   rys32_ = send_f(cached_rys_table_compact<float, kF32Intervals, kF32Degree>());
 

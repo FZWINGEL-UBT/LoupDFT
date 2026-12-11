@@ -133,6 +133,45 @@ def test_native_rks_matches_pyscf(atom, basis, aux, xc):
     np.testing.assert_allclose(nat.mo_energy, ref.mo_energy, atol=1e-6)
 
 
+@pytest.mark.parametrize("omega,compress", [(0., 0.), (-.42, 0.), (.42, 1.e-6)])
+def test_fit_invariant_to_shell_order_and_uneven_blocks(omega, compress, monkeypatch):
+    """Move a heavy atom past hydrogen and cut auxiliary blocks across angular classes."""
+    from pyscf import df, gto
+    from loupdft.gto import DensityFit
+
+    atoms = [("O", (0., 0., .12)), ("H", (0., .76, -.47)), ("H", (.1, -.76, -.47))]
+    mol = gto.M(atom=atoms, basis="cc-pvdz", verbose=0)
+    rng = np.random.default_rng(42)
+    x, y = rng.normal(size=(2, mol.nao, 5)) * .2
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
+
+    def evaluate(m, p):
+        aux = df.addons.make_auxmol(m, "def2-universal-jkfit")
+        fit = DensityFit(m, aux, omega=omega, compress=compress)
+        if compress:
+            assert fit.naux < aux.nao
+        result = [fit.get_j(x[p] @ x[p].T), fit.get_k_factors(x[p], y[p])]
+        grad = None
+        if not omega:
+            for field in fit.giao_jk(x[p]):
+                result.extend(field)
+            grad = np.zeros((m.natm, 3))
+            for basis, part in zip((m, aux), fit.grad_jk(x[p], .25)):
+                for atom, (_, _, start, end) in enumerate(basis.aoslice_by_atom()):
+                    grad[atom] += part[start:end].sum(axis=0)
+        return np.asarray(result), grad
+
+    ref, grad_ref = evaluate(mol, np.arange(mol.nao))
+    order = [1, 0, 2]
+    perm = np.concatenate([np.arange(start, end) for start, end in mol.aoslice_by_atom()[order, 2:]])
+    moved = gto.M(atom=[atoms[i] for i in order], basis="cc-pvdz", verbose=0)
+    monkeypatch.setenv("LOUPDFT_GTO_RAW_CMAX", "19")
+    got, grad = evaluate(moved, perm)
+    np.testing.assert_allclose(got, ref[:, perm][:, :, perm], atol=2.e-9, rtol=1.e-9)
+    if not omega:
+        np.testing.assert_allclose(grad, grad_ref[order], atol=2.e-9, rtol=1.e-9)
+
+
 @pytest.mark.parametrize("basis,aux", [("cc-pvdz", "cc-pvdz-jkfit"), ("cc-pvtz", "def2-universal-jkfit")])
 def test_giao_jk_matches_reference(basis, aux, monkeypatch):
     from pyscf import df, dft, gto

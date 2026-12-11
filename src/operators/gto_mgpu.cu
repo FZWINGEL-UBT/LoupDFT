@@ -448,7 +448,7 @@ struct GtoMgpuRank {
       pair_upto[L] = static_cast<int>(
           std::count_if(pairs.begin(), pairs.end(), [&](const auto& ab) { return lsum(ab) <= L; }));
 
-    const std::vector<double> tab = build_rys_table();
+    const auto& tab = rys_table();
     rys = ar.alloc<double>(tab.size());
     dev->upload(rys, tab.data(), tab.size() * sizeof(double));
 

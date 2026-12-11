@@ -506,7 +506,7 @@ GtoLdf::GtoLdf(Device& dev, HostBasis orb, HostBasis aux, double rdom_bohr, doub
   }
 
   // Rys tables (FP64 and FP32).
-  const std::vector<double> tab = build_rys_table();
+  const auto& tab = rys_table();
   rys_ = ar.alloc<double>(tab.size());
   dev_.upload(rys_, tab.data(), tab.size() * sizeof(double));
   std::vector<float> tabf(tab.size());
