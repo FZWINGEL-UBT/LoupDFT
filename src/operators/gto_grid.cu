@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <string>
 #include <numeric>
 
 #include "core/arena.hpp"
@@ -341,6 +343,51 @@ void GtoGrid::eval_ao(int c, double* phi) {
   });
 }
 
+GtoGrid::~GtoGrid() {
+  if (phi_cache_) (void)gpuFree(phi_cache_);
+}
+
+// The grid stays fixed through the SCF and the NMR terms, so each chunk's AO values and gradients are kept after
+// their first evaluation when all of them fit beside the arena (caffeine pcSseg-2: eval_ao was a third of every
+// fine-grid XC call). LOUPDFT_GTO_AOCACHE=0: evaluate every time; LOUPDFT_GTO_AOCACHE_GIB: an upper limit (default:
+// the free device memory less max(1 GiB, a tenth of the GPU)).
+const double* GtoGrid::ao(int c, double* scratch) {
+  if (!phi_tried_) {
+    phi_tried_ = true;
+    const char* off = std::getenv("LOUPDFT_GTO_AOCACHE");
+    if (!(off && std::string(off) == "0")) {
+      long long total = 0;
+      phi_off_.resize(chunks_.size());
+      for (std::size_t k = 0; k < chunks_.size(); ++k) {
+        phi_off_[k] = total;
+        total += 4LL * chunks_[k].n * chunks_[k].na;
+      }
+      std::size_t free_b = 0, total_b = 0;
+      if (total > 0 && gpuMemGetInfo(&free_b, &total_b) == gpuSuccess) {
+        double room = static_cast<double>(free_b) - std::max(static_cast<double>(1ULL << 30), 0.1 * total_b);
+        if (const char* g = std::getenv("LOUPDFT_GTO_AOCACHE_GIB")) room = std::min(room, std::atof(g) * (1ULL << 30));
+        if (8.0 * total <= room &&
+            gpuMalloc(reinterpret_cast<void**>(&phi_cache_), static_cast<std::size_t>(8 * total)) == gpuSuccess) {
+          phi_ok_.assign(chunks_.size(), 0);
+        } else {
+          phi_cache_ = nullptr;
+          (void)gpuGetLastError();
+        }
+      }
+    }
+  }
+  if (!phi_cache_) {
+    eval_ao(c, scratch);
+    return scratch;
+  }
+  double* p = phi_cache_ + phi_off_[c];
+  if (!phi_ok_[c]) {
+    eval_ao(c, p);
+    phi_ok_[c] = 1;
+  }
+  return p;
+}
+
 void GtoGrid::gather_rows(int c, const double* x, int ncol, double* xsub) {
   const int na = chunks_[c].na;
   const int* ao = act_ao_ + chunks_[c].a0;
@@ -405,7 +452,7 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
   ArenaScope sc(ar);
   PhaseTimer pt(dev_, "vxc");
   const int nb = block_, nao = nao_, nm = nact_max_;
-  double* phi = ar.alloc<double>(4LL * nb * nm);
+  double* phi_s = ar.alloc<double>(4LL * nb * nm);  // scratch without the AO cache
   double* w = ar.alloc<double>(static_cast<i64>(nb) * nm);
   double* xs = ar.alloc<double>(static_cast<i64>(nm) * ncol);
   double* px = ar.alloc<double>(4LL * nb * ncol);
@@ -428,7 +475,7 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
     if (na == 0) continue;
     const i64 ld = 4LL * n;
     pt.mark("other");
-    eval_ao(c, phi);
+    const double* phi = ao(c, phi_s);
     pt.mark("eval_ao");
     const i64 r0 = 4LL * chunks_[c].p0;
     density(c, xc, phi, xf, yf, ncol, xs, px, py, pv, ew, nw, &pt, single_ || mode == 3,
@@ -495,7 +542,7 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int 
   ArenaScope sc(ar);
   PhaseTimer pt(dev_, "vxc_giao");
   const int nb = block_, nao = nao_, nm = nact_max_;
-  double* phi = ar.alloc<double>(4LL * nb * nm);
+  double* phi_s = ar.alloc<double>(4LL * nb * nm);  // scratch without the AO cache
   double* w = ar.alloc<double>(static_cast<i64>(nb) * nm);
   double* lhs = ar.alloc<double>(static_cast<i64>(nb) * nm);
   double* xs = ar.alloc<double>(static_cast<i64>(nm) * ncol);
@@ -512,7 +559,7 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int 
     if (na == 0) continue;
     const i64 ld = 4LL * n;
     pt.mark("other");
-    eval_ao(c, phi);
+    const double* phi = ao(c, phi_s);
     pt.mark("eval_ao");
     density(c, xc, phi, xf, yf, ncol, xs, px, py, pv, ew, nw, &pt);
     pt.mark("density");

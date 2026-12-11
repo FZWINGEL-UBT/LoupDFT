@@ -37,6 +37,9 @@ class GtoGrid {
   GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vector<double>& exps,
           const std::vector<double>& coefs, const std::vector<double>& c2s, int nao, const std::vector<double>& centres,
           const std::vector<double>& points, int block = 0);
+  ~GtoGrid();
+  GtoGrid(const GtoGrid&) = delete;
+  GtoGrid& operator=(const GtoGrid&) = delete;
 
   int nao() const { return nao_; }
   // The density D = X Y^T (x, y: device nao x ncol column-major, y may be x; D symmetric);
@@ -54,6 +57,8 @@ class GtoGrid {
 
   // Phi of chunk c into phi (4 n x nact): public for the device lambdas.
   void eval_ao(int c, double* phi);
+  // Phi of chunk c: from the AO cache (filled on first use) when it fits on the device, else eval_ao into scratch.
+  const double* ao(int c, double* scratch);
   // x[act, :] of chunk c into xsub (nact x ncol); acc[act, act] += sub.
   void gather_rows(int c, const double* x, int ncol, double* xsub);
   void scatter_add(int c, const double* sub, double* acc);
@@ -80,6 +85,10 @@ class GtoGrid {
     int a0, na;         // active functions: act_ao_[a0 .. a0 + na)
   };
   std::vector<Chunk> chunks_;
+  double* phi_cache_ = nullptr;  // every chunk's Phi (4 n x na at phi_off_[c]); own allocation, not the arena
+  std::vector<long long> phi_off_;
+  std::vector<char> phi_ok_;
+  bool phi_tried_ = false;
   int nact_max_ = 0;
   int *act_shell_ = nullptr, *act_col_ = nullptr, *act_ao_ = nullptr;
   double *exps_ = nullptr, *coefs_ = nullptr, *c2s_ = nullptr, *centres_ = nullptr, *points_ = nullptr;
