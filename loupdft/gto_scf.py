@@ -40,6 +40,9 @@ class NativeRKS:
         self.coarse_grid_level, self.coarse_switch = coarse_grid_level, coarse_switch
         # early cycles with K in single precision until max |[F, D]| < single_switch (None: never)
         self.single_switch = single_switch
+        # after the single phase: K = K(C_r) (double, once) + single-precision K of the change (see _k_of)
+        self._kref = None
+        self._kref_pending = False
         self.converged = False
         self.timings = {}
 
@@ -96,7 +99,7 @@ class NativeRKS:
         veff = j.copy()
         e = 0.5 * np.einsum("ij,ji->", dm, j)
         if self.hyb != 0:
-            k = self.fit.get_k_factors(co)
+            k = self._k_of(co)
             veff -= 0.5 * self.hyb * k
             e -= 0.25 * self.hyb * np.einsum("ij,ji->", dm, k)
         if self.kind is not None:
@@ -105,6 +108,31 @@ class NativeRKS:
             e += exc
             self.nelec_grid = nel
         return veff, e
+
+    def _k_of(self, co):
+        """K of co co^T. After the single phase: the first call computes K_ref = K(C_r) in double precision
+        (B C_r cached); later ones align co to C_r (co U, U the polar factor of co^T S C_r: the same density),
+        Delta = co U - C_r, and add K(Delta, C_r) + its transpose + K(Delta, Delta) in single precision: errors
+        ~1e-7 |Delta| instead of ~1e-7 |K|."""
+        if self._kref_pending and co.shape[1] == self.mol.nelectron // 2:
+            self._kref_pending = False
+            self.fit.set_k_single(False)
+            self.fit.set_k_right(co)
+            k = self.fit.get_k_right([co])[0]
+            self._kref = (co.copy(), k)
+            return k
+        if self._kref is None or co.shape != self._kref[0].shape:
+            return self.fit.get_k_factors(co)
+        cr, kref = self._kref
+        w, _, vt = np.linalg.svd(co.T @ self.s @ cr)
+        d = co @ (w @ vt) - cr
+        self.fit.set_k_single(True)
+        try:
+            m = self.fit.get_k_right([d])[0]
+            k = kref + m + m.T + self.fit.get_k_factors(d)
+        finally:
+            self.fit.set_k_single(False)
+        return k
 
     def _diag(self, f):
         from scipy.linalg import eigh
@@ -131,6 +159,7 @@ class NativeRKS:
         self.single_cycles = 0
         single = self.single_switch is not None
         self.fit.set_k_single(single)
+        self._kref, self._kref_pending = None, False
         for it in range(1, self.max_cycle + 1):
             veff, e2 = self.get_veff(c, occ)
             f = self.h + veff
@@ -153,6 +182,7 @@ class NativeRKS:
                     single = False
                     self.fit.set_k_single(False)
                     self.single_cycles = it
+                    self._kref_pending = self.hyb != 0
                 diis_f, diis_e = [], []
                 veff, e2 = self.get_veff(c, occ)
                 f = self.h + veff
@@ -184,6 +214,7 @@ class NativeRKS:
                 pass
             e, c = self._diag(f)
         self.fit.set_k_single(False)
+        self._kref, self._kref_pending = None, False
         # the energy of the last density; orbitals: eigenvectors of its (unextrapolated) Fock matrix
         e, c = self._diag(self.h + veff)
         self.e_tot = e_tot
