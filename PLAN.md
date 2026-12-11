@@ -3444,3 +3444,77 @@ Progress, 10 Dec (all on main):
   memory in jk_giao_df for caffeine (not the native path).
 - Open: the 3c Rys kernels (GIAO 3c is now the largest NMR item); the remaining FP64 skinny products;
   B3LYP; native grids; pair screening for large molecules; the AO kernel's spill.
+
+## 15. Several GPUs (started 11 Dec 2026, branch `claude/multi-gpu-b7ed98`)
+
+The owner asked for multi-GPU support on 11 Dec 2026, for CUDA and ROCm, in the plane-wave SCF, the crystal
+GIPAW NMR and the native molecular (GTO) NMR engine. Requirements: one GPU bit for bit unchanged and no
+extra cost; several GPUs equal to one to 1e-10 Ha and 1e-3 ppm; tests in the suite; strong scaling on
+2/4/8 GPUs; the HIP build still compiles for gfx90a / gfx942 / gfx1100.
+
+### 15.1 Design (fixed 11 Dec 2026)
+
+**Process model: one process, one host thread per GPU ("rank").** The engine is driven through ctypes from
+one Python process, every Device already owns its stream, handles and arena, and systems already run side
+by side from host threads (loupdft/concurrent.py). So a calculation over G GPUs is G ranks in one process,
+each a host thread bound to its GPU (gpuSetDevice), each with a Device of its own. No MPI. Several nodes
+would need a launcher and NCCL's unique-id exchange on top (15.5: not in this stage).
+
+**`core/comm.{hpp,cu}` (L0): the group's collectives.** Called by every rank with matching arguments:
+- host data (eigenvalues, becsums, Hubbard occupations, force and stress terms, NMR tensors, scalars):
+  sum / max / min / broadcast / gather through memory the threads share, summed in rank order, so that
+  every rank gets the same bits;
+- device data (densities, the NMR current, the GTO J/K/V matrices): `allreduce_sum`, `broadcast` on the
+  rank's stream. Backends: NCCL (CUDA) or RCCL (ROCm), opened with dlopen at run time (`libnccl.so.2`,
+  `librccl.so.1`; the build needs neither header nor library, and a missing one costs nothing), used when
+  every rank has a GPU of its own; otherwise peer copies (gpuMemcpyPeerAsync, with peer access enabled
+  where the devices allow it): a reduce-scatter in rank order and an all-gather. The peer path also serves
+  several ranks on one GPU, which is how correctness is tested on a single card. `LOUPDFT_NCCL=0` forces
+  the peer path.
+- an abort flag: a rank that throws wakes the others, whose collectives then throw too (no hang), and the
+  first error is reported.
+With one GPU there is no Comm: every hook below is `if (comm_)`, and the one-GPU path is the code as it was.
+
+**Plane waves, stage A: k-point parallelism (pools).** Each rank holds a full replica of the System (cell,
+density grid, potential, mixer) and a contiguous slice of the irreducible k-points (all spins of each), with
+the global k-weights. commit() makes the same k-list on every rank (symmetry, mesh reduction), then keeps
+its slice before the basis is built. Per SCF step the ranks combine:
+- the eigenvalues (gathered: occupations and Fermi level from all k-points, the same on every rank);
+- the output density, tau and the LDOS (device allreduce, before symmetrisation);
+- the ultrasoft / PAW becsum and the Hubbard occupations (host sums);
+- the eigensolver result (max residual), H applications (sums), the wavefunction band energy;
+- the step's scalars that steer the loop (broadcast from rank 0, so that every rank takes the same branch
+  even where devices of different models round differently).
+Everything after that (potential, mixing, PAW one-centre terms) runs redundantly on the replicated data:
+cheaper than distributing a grid of a few MB, and it keeps the SCF loop's code as it is. The random start
+draws the one-GPU run's random stream for each rank's own k-points (random_start skips the others), and the
+eigensolvers' exit tests and search-block widths take the maximum over the group, so that a k-parallel
+run follows the one-GPU run's trajectory to rounding. Forces and stress: the wavefunction terms (non-local,
+Hubbard, kinetic, the becsum of the augmentation terms) are summed over the ranks; density terms are the
+same on every rank. Restrictions in stage A: no k-point windows, no direct minimisation, more k-points than
+ranks.
+
+**Plane waves, stage B: bands and plane waves for large single-k cells (Gamma supercells).** Not started;
+its design: wavefunction coefficients distributed by G-columns (the z-sticks of the wavefunction sphere,
+as QE), distributed 3D FFTs as a slab decomposition (z-planes after the 1D z transforms, an all-to-all),
+the subspace products X^H Y as local GEMMs plus an allreduce of the nb x nb blocks, the small dense
+problems redundant on every rank. This touches every operator and all three eigensolvers; it is the large
+item of this section and comes after stages A, C and D.
+
+**Crystal NMR, stage C.** Each rank runs `nmr_shielding` over its own k-points (no k-point uses another's
+wavefunctions: the k+q states come from a shifted solve of the same k). The accumulators (the current jf
+[9][nfft] on the device; fsum, Q, Qv, para, para_oo, para_lq, dia on the host; the iteration maxima) are
+summed before the finalisation (chi from the second difference, B_ind from jf, the totals), which runs once
+on each rank; the time-reversal test is made on the global k-list. Symmetry is applied after, as now.
+
+**Molecular NMR, stage D: the auxiliary index P is distributed.** B = W (Q|mn) is held as column slices
+B[:, P_g] per GPU, which divides its memory (the dominant array, 8 naux npair bytes) by G, as large
+molecules need. Per call: J (c = B^T d: allreduce of naux; J = B c local partial, allreduce nao^2), K and
+`exchange_right` (partial sums over the rank's P, allreduce of nao^2 or 3 nao^2), `giao_jk` (the
+recomputed 3c integrals of the rank's aux blocks). The two steps where W mixes P (fit_W at build, and
+(B Co) W in giao_jk) take a ring over the ranks: each passes its raw slice on, and every rank adds its own
+columns' share. XC grid: the chunks are split by cost (n points x active AOs^2) with a fixed assignment
+(the incremental modes keep per-point references), the nao^2 matrices summed. The CPHF loop stays on the
+host and calls the distributed K.
+
+### 15.2 Progress
