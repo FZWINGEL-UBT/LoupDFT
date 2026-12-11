@@ -82,6 +82,19 @@ int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, con
  * column-major), centres nao x 3; the imaginary parts of the field derivatives up to the sign -1. */
 int ldft_gto_giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres, double* vj,
                      double* vk);
+/* Seminumerical exact exchange (COSX / sn-K: Neese et al., Chem. Phys. 356, 98 (2009);
+ * Izsak & Neese, J. Chem. Phys. 135, 144105 (2011); Helmich-Paris et al., J. Chem. Phys. 155, 104109 (2021)).
+ * Builds the COSX grid (points: npoints x 4 [x, y, z, w], Bohr; block: points per chunk, 0 for default) and
+ * writes the numerical overlap matrix S_num = Phi^T W Phi (nao x nao, column-major) into s_num. */
+int ldft_gto_snk_set_grid(ldft_gto* g, int npoints, const double* points, int block, double* s_num);
+/* Sets the overlap-fitting matrix Q = S S_num^-1 (nao x nao, column-major). */
+int ldft_gto_snk_set_q(ldft_gto* g, const double* q);
+/* COSX K of D = X Y^T (x, y: nao x ncol column-major; y == x symmetrises 0.5 (M + M^T)). */
+int ldft_gto_snk_exchange(ldft_gto* g, const double* x, const double* y, int ncol, double* k);
+/* Caches right factor Y (nao x ncol, column-major) for ldft_gto_snk_exchange_right. */
+int ldft_gto_snk_set_right(ldft_gto* g, const double* y, int ncol);
+/* COSX K of X_s Y^T (or X_s Y^T - Y X_s^T when anti != 0) for nset left factors X_s. */
+int ldft_gto_snk_exchange_right(ldft_gto* g, const double* x, int nset, int anti, double* k);
 
 #ifdef __cplusplus
 }

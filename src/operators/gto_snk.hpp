@@ -1,0 +1,150 @@
+// Layer 3 (operators): seminumerical exact exchange (COSX / sn-K) over a Gaussian basis on the GPU.
+//
+// References:
+//   - Neese, Wennmohs, Hansen, Becker, Chem. Phys. 356, 98 (2009) (chain-of-spheres exchange, COSX).
+//   - Izsak & Neese, J. Chem. Phys. 135, 144105 (2011) (overlap-fitted COSX, Q = S S_num^-1).
+//   - Helmich-Paris, de Souza, Neese, Izsak, J. Chem. Phys. 155, 104109 (2021) (COSX grids and screening).
+//   - Laqua, Thompson, Kussmann, Ochsenfeld, J. Chem. Theory Comput. 16, 2046 (2020) (GPU sn-K screening).
+//
+// For a density D = X Y^T (with X, Y nao x ncol column-major):
+//   K_raw[X, Y]_mn = sum_g w_g phi_m(g) sum_s A_ns(g) F_gs,
+//   F_gs = sum_l phi_l(g) D_ls = sum_i (Phi X)_gi Y_si,
+//   A_ns(g) = int phi_n(r) phi_s(r) / |r - g| dr.
+// Computing A in the Cartesian basis avoids per-integral cart2sph transforms:
+//   Y_cart = C Y,  F_cart = (Phi X) Y_cart^T,  G_cart = A_cart F_cart,
+//   K_half = sum_c Phi_c^T (W_c G_cart,c),  K_raw = K_half C,  M = Q K_raw
+// with overlap-fitting matrix Q = S S_num^-1 (S_num = Phi^T W Phi).
+// Symmetry: symmetric D (X == Y) -> 0.5 (M + M^T); antisymmetric D = X Y^T - Y X^T (anti) -> M - M^T.
+#pragma once
+
+#include <vector>
+
+#include "core/device.hpp"
+#include "core/types.hpp"
+#include "numerics/gto_coulomb.hpp"
+
+namespace ldft::gto {
+
+constexpr int kSnkMaxCart = 28;     // Cartesian functions per shell (l <= 6)
+constexpr int kSnkFastMaxL = 3;     // compile-time specialised (la, lb) kernels for la, lb <= 3
+constexpr int kSnkFastClasses = 10; // (0,0),(1,0),(1,1),(2,0),(2,1),(2,2),(3,0),(3,1),(3,2),(3,3)
+
+template <class Real>
+struct SnkPrimPairT {
+  Real p, pref;
+  Real P[3], PA[3];
+  Real bound;
+};
+
+template <class Real>
+struct SnkShellPairT {
+  int a, b;
+  int ca, cb;
+  int p0, np;
+  int same;
+  Real AB[3];
+  Real center[3], radius, p_min, bound;
+};
+
+struct SnkPairGroup {
+  int a, ca;
+  int b0, nb;
+};
+
+class GtoSnK {
+ public:
+  // shells: Cartesian shells with .cart set; c2s: ncart x nao row-major; points: npoints x 4 [x, y, z, w] (Bohr);
+  // block: grid points per spatial chunk (0: default 1024).
+  GtoSnK(Device& dev, const std::vector<Shell>& shells, const std::vector<double>& exps,
+         const std::vector<double>& coefs, const std::vector<double>& c2s, int nao,
+         const std::vector<double>& points, int block = 0);
+  ~GtoSnK();
+  GtoSnK(const GtoSnK&) = delete;
+  GtoSnK& operator=(const GtoSnK&) = delete;
+
+  int nao() const { return nao_; }
+  int ncart() const { return ncart_; }
+  int npoints() const { return npoints_; }
+
+  // Numerical overlap matrix S_num = Phi^T W Phi (nao x nao, column-major, host).
+  std::vector<double> numerical_overlap();
+  // Sets the overlap-fitting matrix Q = S S_num^-1 (nao x nao, column-major, host).
+  void set_q(const std::vector<double>& q);
+
+  // FP32 execution for F, A_cart contraction, and chunk K_half GEMMs (accumulated in FP64).
+  void set_single(bool on) { single_ = on; }
+
+  // K of D = X Y^T (x, y: device nao x ncol column-major; y == x symmetrises 0.5*(M + M^T)).
+  // k: device nao x nao, overwritten.
+  void exchange(const double* x, const double* y, int ncol, double* k);
+
+  // Caches Y_cart = C Y (y: device nao x ncol column-major) for exchange_right.
+  void set_right(const double* y, int ncol);
+  int right_cols() const { return right_cols_; }
+  // For nset left factors X_s (x: device nao x (ncol * nset), column-major):
+  // k_s = Q K_raw[X_s, Y] (or M - M^T when anti = true, i.e. K[X_s Y^T - Y X_s^T]).
+  // k: device nao x nao x nset, overwritten.
+  void exchange_right(const double* x, int nset, double* k, bool anti);
+
+  // Public for device lambdas (nvcc forbids extended __device__ lambdas in private methods).
+  void eval_ao(int c, double* phi);
+  const double* ao(int c, double* scratch);
+  void gather_rows(int c, const double* x, int ncol, double* xsub);
+  void scatter_add_half(int c, const double* sub, int nset, double* khalf);
+  void scatter_add_half_f32(int c, const float* sub, int nset, double* khalf);
+  void scatter_add_sym(int c, const double* sub, double* acc);
+
+ private:
+  void compute(const double* x, int nset, const double* ycart, int ncol, double* k_out, bool sym, bool anti);
+  template <class Real>
+  void run_chunks(const double* x, int nset, const double* ycart, int ncol, double* khalf);
+
+  Device& dev_;
+  int nshell_ = 0, ncart_ = 0, nao_ = 0, npoints_ = 0, block_ = 0;
+  bool cartesian_ = false, single_ = false, has_q_ = false;
+  double thr_ = 1e-11;  // chunk/pair screening threshold (LOUPDFT_COSX_THR)
+
+  Shell* shells_ = nullptr;
+  int* sph_ = nullptr;
+  int* shell_cart_ = nullptr;   // per shell: first Cartesian index
+  int* shell_ncart_ = nullptr;  // per shell: Cartesian function count
+  double *exps_ = nullptr, *coefs_ = nullptr, *c2s_ = nullptr;
+  double* q_ = nullptr;  // nao x nao column-major overlap fitting matrix Q = S S_num^-1
+  double* rys64_ = nullptr;      // full table (nr <= 12) for general l > 3 fallback
+  double* rys64_fast_ = nullptr; // compact degree-11 Chebyshev table on [0, 52) for nr = 1..4
+  float* rys32_ = nullptr;       // compact degree-7 Chebyshev table on [0, 36) for nr = 1..4
+
+  // Right-factor cache (Cartesian: ncart x right_cols_, own gpuMalloc so set_right can resize cleanly)
+  double* ycart_cache_ = nullptr;
+  int right_cols_ = 0, right_cap_ = 0;
+
+  struct Chunk {
+    int p0, n;
+    int s0, ns;
+    int a0, na;
+    double lo[3], hi[3];
+    double sum_wphi_max;  // max_{mu in act} sum_{g in chunk} |w_g phi_mu(g)|
+  };
+  std::vector<Chunk> chunks_;
+  int nact_max_ = 0;
+  int *act_shell_ = nullptr, *act_col_ = nullptr, *act_ao_ = nullptr;
+  double *px_ = nullptr, *py_ = nullptr, *pz_ = nullptr, *pw_ = nullptr;
+  float *pxf_ = nullptr, *pyf_ = nullptr, *pzf_ = nullptr, *pwf_ = nullptr;
+
+  // Value-only AO cache (n x na per chunk; own gpuMalloc outside arena)
+  double* phi_cache_ = nullptr;
+  std::vector<i64> phi_off_;
+  std::vector<char> phi_ok_;
+  bool phi_tried_ = false;
+
+  // Screened primitive & shell pairs, grouped by (la, lb) class
+  SnkPrimPairT<double>* prims64_ = nullptr;
+  SnkShellPairT<double>* pairs64_ = nullptr;
+  SnkPrimPairT<float>* prims32_ = nullptr;
+  SnkShellPairT<float>* pairs32_ = nullptr;
+  SnkPairGroup* groups_ = nullptr;
+  int class_g0_[kSnkFastClasses + 1] = {};  // group offset per class (last: general fallback la > 3)
+  int class_ng_[kSnkFastClasses + 1] = {};  // group count per class
+};
+
+}  // namespace ldft::gto

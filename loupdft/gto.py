@@ -290,6 +290,66 @@ class DensityFit:
         """K of any density matrix (D = D I^T; nao columns)."""
         return self.get_k_factors(dm, np.eye(self.nao))
 
+    def set_snk_grid(self, coords, weights, s_exact=None, block=0, lindep=1e-10, overlap_fit=True):
+        """Seminumerical exchange (COSX / sn-K) grid (Bohr) and overlap-fitting matrix Q = S S_num^-1
+        (Izsak & Neese, J. Chem. Phys. 135, 144105 (2011)). Returns S_num."""
+        import ctypes
+
+        from ._lib import check, lib
+        block = block or int(os.environ.get("LOUPDFT_COSX_BLOCK", "0"))
+        pts = np.ascontiguousarray(np.column_stack([coords, weights]), float)
+        s_num = np.zeros((self.nao, self.nao), order="F")
+        check(lib().ldft_gto_snk_set_grid(self._h, len(pts), _ptr(pts), ctypes.c_int(block), _ptr(s_num)))
+        s_num = np.ascontiguousarray(s_num)
+        if overlap_fit:
+            if s_exact is None:
+                s_exact = self.mol.intor_symmetric("int1e_ovlp")
+            w, v = np.linalg.eigh(0.5 * (s_num + s_num.T))
+            keep = w > lindep * max(1.0, float(w.max()))
+            s_inv = (v[:, keep] / w[keep]) @ v[:, keep].T
+            q = np.asfortranarray(s_exact @ s_inv, float)
+        else:
+            q = np.asfortranarray(np.eye(self.nao), float)
+        check(lib().ldft_gto_snk_set_q(self._h, _ptr(q)))
+        return s_num
+
+    def get_k_snk_factors(self, x, y=None):
+        """COSX K of D = X Y^T (Y = X when None, symmetrised)."""
+        from ._lib import check, lib
+        xf = np.asfortranarray(x, float)
+        yf = xf if y is None else np.asfortranarray(y, float)
+        k = np.zeros((self.nao, self.nao), order="F")
+        check(lib().ldft_gto_snk_exchange(self._h, _ptr(xf), _ptr(yf), xf.shape[1], _ptr(k)))
+        return np.ascontiguousarray(k)
+
+    def get_k_snk(self, dm):
+        """COSX K of any density matrix dm (symmetrises if dm is symmetric, antisymmetrises if antisymmetric)."""
+        dm = np.asarray(dm, float)
+        k = self.get_k_snk_factors(dm, np.eye(self.nao))
+        scale = max(1.0, float(np.abs(dm).max()))
+        if np.allclose(dm, dm.T, atol=1e-13 * scale):
+            return 0.5 * (k + k.T)
+        if np.allclose(dm, -dm.T, atol=1e-13 * scale):
+            return 0.5 * (k - k.T)
+        return k
+
+    def set_k_snk_right(self, y):
+        """Caches right factor Y (in Cartesian AOs) for get_k_snk_right."""
+        from ._lib import check, lib
+        yf = np.asfortranarray(y, float)
+        self._snk_kright = yf.shape[1]
+        check(lib().ldft_gto_snk_set_right(self._h, _ptr(yf), yf.shape[1]))
+
+    def get_k_snk_right(self, xs, anti=False):
+        """COSX K of X_s Y^T (anti: of X_s Y^T - Y X_s^T) for each X_s in xs, stacked."""
+        from ._lib import check, lib
+        xs = list(xs)
+        assert all(x.shape == (self.nao, self._snk_kright) for x in xs)
+        xf = np.asfortranarray(np.hstack(xs), float)
+        k = np.zeros((len(xs), self.nao, self.nao))
+        check(lib().ldft_gto_snk_exchange_right(self._h, _ptr(xf), len(xs), int(anti), _ptr(k)))
+        return np.ascontiguousarray(k.transpose(0, 2, 1))  # each block column-major
+
     _KINDS = {"lda": 0, "pbe": 1}
 
     def set_grid(self, coords, weights, block=0):

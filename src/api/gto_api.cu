@@ -8,6 +8,7 @@
 #include "loupdft_gto.h"
 #include "operators/gto_df.hpp"
 #include "operators/gto_grid.hpp"
+#include "operators/gto_snk.hpp"
 #include "numerics/blas.hpp"
 #include "numerics/ozaki.hpp"
 #include "numerics/dense_solver.hpp"
@@ -22,6 +23,7 @@ struct ldft_gto {
   std::unique_ptr<Device> dev;
   std::unique_ptr<gto::GtoDf> df;
   std::unique_ptr<gto::GtoGrid> grid;
+  std::unique_ptr<gto::GtoSnK> snk;
   bool single = false;  // early SCF cycles: K and the XC product in FP32
   int xc_mode = 0;      // GtoGrid::set_mode
   gto::HostBasis orb;  // Cartesian offsets set
@@ -197,6 +199,7 @@ int ldft_gto_set_exchange_single(ldft_gto* g, int on) {
   return guarded([&] {
     g->df->set_exchange_single(on != 0);
     g->single = on != 0;
+    if (g->snk) g->snk->set_single(on != 0);
   });
 }
 
@@ -332,6 +335,69 @@ int ldft_gto_giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, c
     g->df->giao_jk(dco, nocc, g->d_mat, std::vector<double>(centres, centres + 3LL * n), dvj, dvk);
     g->dev->download(vj, dvj, 3 * nn * sizeof(double));
     g->dev->download(vk, dvk, 3 * nn * sizeof(double));
+  });
+}
+
+int ldft_gto_snk_set_grid(ldft_gto* g, int npoints, const double* points, int block, double* s_num) {
+  return guarded([&] {
+    const int nao = g->orb.nsph;
+    g->snk.reset();
+    g->snk = std::make_unique<gto::GtoSnK>(*g->dev, g->orb.shells, g->orb.exps, g->orb.coefs, g->orb.c2s, nao,
+                                           std::vector<double>(points, points + 4LL * npoints), block);
+    g->snk->set_single(g->single);
+    const std::vector<double> sn = g->snk->numerical_overlap();
+    if (s_num) std::copy(sn.begin(), sn.end(), s_num);
+  });
+}
+
+int ldft_gto_snk_set_q(ldft_gto* g, const double* q) {
+  return guarded([&] {
+    LDFT_REQUIRE(g->snk, "gto: no COSX grid");
+    const i64 nn = static_cast<i64>(g->orb.nsph) * g->orb.nsph;
+    g->snk->set_q(std::vector<double>(q, q + nn));
+  });
+}
+
+int ldft_gto_snk_exchange(ldft_gto* g, const double* x, const double* y, int ncol, double* k) {
+  return guarded([&] {
+    LDFT_REQUIRE(g->snk, "gto: no COSX grid");
+    const int n = g->df->nao();
+    const i64 nn = static_cast<i64>(n) * n;
+    ArenaScope sc(g->dev->arena());
+    double* dx = g->dev->arena().alloc<double>(static_cast<i64>(n) * ncol);
+    double* dy = (x == y) ? dx : g->dev->arena().alloc<double>(static_cast<i64>(n) * ncol);
+    g->dev->upload(dx, x, static_cast<i64>(n) * ncol * sizeof(double));
+    if (dy != dx) g->dev->upload(dy, y, static_cast<i64>(n) * ncol * sizeof(double));
+    g->snk->set_single(g->single);
+    g->snk->exchange(dx, dy, ncol, g->d_out);
+    g->dev->download(k, g->d_out, nn * sizeof(double));
+  });
+}
+
+int ldft_gto_snk_set_right(ldft_gto* g, const double* y, int ncol) {
+  return guarded([&] {
+    LDFT_REQUIRE(g->snk, "gto: no COSX grid");
+    const int n = g->df->nao();
+    ArenaScope sc(g->dev->arena());
+    double* dy = g->dev->arena().alloc<double>(static_cast<i64>(n) * ncol);
+    g->dev->upload(dy, y, static_cast<i64>(n) * ncol * sizeof(double));
+    g->snk->set_right(dy, ncol);
+  });
+}
+
+int ldft_gto_snk_exchange_right(ldft_gto* g, const double* x, int nset, int anti, double* k) {
+  return guarded([&] {
+    LDFT_REQUIRE(g->snk, "gto: no COSX grid");
+    const int n = g->df->nao();
+    const i64 nn = static_cast<i64>(n) * n;
+    ArenaScope sc(g->dev->arena());
+    const i64 nx = static_cast<i64>(n) * g->snk->right_cols() * nset;
+    double* dx = g->dev->arena().alloc<double>(nx);
+    double* dk = g->dev->arena().alloc<double>(nn * nset);
+    g->dev->upload(dx, x, nx * sizeof(double));
+    g->snk->set_single(g->single);
+    g->snk->exchange_right(dx, nset, dk, anti != 0);
+    g->dev->download(k, dk, nn * nset * sizeof(double));
   });
 }
 
