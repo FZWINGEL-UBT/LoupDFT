@@ -403,8 +403,19 @@ class ScfDriver {
   // Hamiltonian and the density builder are its window's. run() then takes the k-points and their weights
   // from it and lets it build the densities.
   void set_kwindows(KWindows* kw) { kw_ = kw; }
+  // Several GPUs (PLAN.md section 15): this driver is rank comm->rank() of a group, its Hamiltonian, solvers
+  // and density builder hold the k-points of slice (with the weights of all k-points in kweight_all). The
+  // eigenvalues are gathered, the output density, becsum and Hubbard occupations summed over the group;
+  // the rest of each step runs on every rank on the same data. Null: one GPU.
+  void set_comm(Comm* comm, const KSlice* slice, std::vector<double> kweight_all);
  private:
   KWindows* kw_ = nullptr;
+  Comm* comm_ = nullptr;
+  const KSlice* slice_ = nullptr;
+  std::vector<double> kweight_all_;
+  // [nspin][nk][per] of this rank's k-points <-> [nspin][nk_all][per] of all
+  std::vector<double> gather_channels(const std::vector<double>& mine, int per) const;
+  std::vector<double> own_channels(const std::vector<double>& all, int per) const;
 
  private:
   // The bands' relative occupations of the last run, and whether any was fractional: a restart after a

@@ -33,7 +33,7 @@ Davidson::Davidson(Device& dev, Hamiltonian& ham, int nband)
 }
 
 void Davidson::randomize(unsigned seed) {
-  random_start(dev_, ham_.basis(), nks_, nb_, seed, x_);
+  random_start(dev_, ham_.basis(), nks_, nb_, seed, x_, -1, kslice_);
 }
 
 void Davidson::rayleigh_ritz_x() {
@@ -86,6 +86,7 @@ DavidsonResult Davidson::solve(const DavidsonOptions& opt) {
       for (int ks = 0; ks < nks; ++ks)
         for (int b = 0; b < nconv; ++b) rmax = std::max(rmax, std::sqrt(norms[static_cast<std::size_t>(ks) * nb + b]));
     }
+    if (opt.comm) rmax = opt.comm->allreduce(rmax, Comm::Op::Max);  // (several GPUs: the group's)
     res.max_residual = rmax;
     res.iterations = it;
     if (rmax <= opt.tol) {

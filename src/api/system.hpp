@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "core/comm.hpp"
 #include "core/device.hpp"
 #include "core/mat3.hpp"
 #include "crystal/form_factors.hpp"
@@ -66,6 +67,10 @@ struct SystemParams {
   double gemm_emulation_work = 0.0;   // mode 3: emulate products of at least this many real
                                       // multiplications; 0: measured on the device
   int profile = 0;                    // 1: account wall time per phase (see ldft_system_profile)
+  // GPUs of the calculation, "0,1,2,3" (PLAN.md section 15): with more than one, the k-points are divided
+  // among them (one host thread and one full replica of the density, potential and mixer per GPU). A GPU
+  // may be listed twice (several ranks on one card: for tests). One entry: that GPU. Empty: the current one.
+  std::string gpus;
   std::string xc = "pbe";
   std::string smearing = "none";
   std::string precision = "mixed";    // "mixed": single-precision start, double-precision finish; "double"
@@ -141,6 +146,11 @@ struct PackedLabel {
 
 class System {
  public:
+  System() = default;
+  ~System();
+  System(const System&) = delete;
+  System& operator=(const System&) = delete;
+
   // ---- inputs ----
   Mat3 cell{};
   bool have_cell = false;
@@ -292,6 +302,42 @@ class System {
   void test_op(const std::string& op, const void* in, i64 in_bytes, void* out, i64 out_bytes);
 
   int natoms() const { return static_cast<int>(atom_species.size()); }
+
+  // ---- several GPUs (PLAN.md section 15) ----
+  // With params.gpus listing more than one GPU, this system is rank 0 of a group and `peers` are the other
+  // ranks' systems: the same inputs, each holding its own contiguous slice of the k-points, driven by
+  // rank_threads. scf, derivatives, set_positions and nmr run on every rank; the results here are the
+  // group's (eigenvalues and occupations of all k-points). psi and the basis arrays are this rank's.
+  std::vector<std::unique_ptr<Comm>> comms;     // one per rank (held by rank 0)
+  std::vector<std::unique_ptr<System>> peers;   // ranks 1 .. G-1
+  std::unique_ptr<RankThreads> rank_threads;
+  Comm* comm = nullptr;                          // this rank's; null with one GPU
+  KSlice kslice;                                 // this rank's k-points among all (nk_all = 0: one GPU)
+  std::vector<Vec3> kfrac_all;                   // every k-point of the calculation, and its weight
+  std::vector<double> kweight_all;
+  int ranks() const { return comm ? comm->size() : 1; }
+  System& rank_system(int r) { return r == 0 ? *this : *peers[r - 1]; }
+  // f on every rank's system, each in its rank's thread (the parameters copied to the peers first), or on
+  // this system alone with one GPU
+  void on_ranks(const std::function<void(System&)>& f);
+  // the GPU this system runs on when params.gpus names one (the C interface makes it current); -1: any
+  int home_gpu() const;
+  // this rank's part of v[nspin][nk_all][per] (v itself with one GPU)
+  std::vector<double> own_channels(const std::vector<double>& v, int per) const;
+
+ private:
+  void commit_rank();
+  void scf_rank();
+  void derivatives_rank(bool want_forces, bool want_stress);
+  void set_positions_rank(const std::vector<Vec3>& frac);
+  void nmr_rank(const NmrOptions& opt);
+  void copy_inputs(const System& src);
+  void drop_group() noexcept;
+  // several GPUs: the group's sum of every term (each rank holds its k-points' part, rank 0 the rest)
+  void reduce_terms(ForceTerms& f);
+  void reduce_terms(StressTerms& s);
+
+ public:
 
   // ---- introspection for tests: named integers, reals and arrays ----
   i64 get_i(const std::string& key) const;

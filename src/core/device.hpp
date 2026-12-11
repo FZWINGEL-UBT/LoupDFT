@@ -97,6 +97,8 @@ class Device {
 
   // Compute capability, e.g. 120 for sm_120 (HIP: major * 10 + minor of the gfx target, e.g. 94 for gfx942).
   int compute_capability() const { return cc_; }
+  // The GPU's ordinal (the device that was current when this Device was made).
+  int id() const { return id_; }
   // Single- over double-precision throughput (2 on an A100 or H100, 64 on Ada and Blackwell desktop parts).
   int fp64_ratio() const { return fp64_ratio_; }
   // Make this the calling thread's current device (for work queued from another host thread).

@@ -162,8 +162,14 @@ void ScfDriver::push_waves() {
   // after run()), into the slot of the oldest
   const i64 n = static_cast<i64>(ham_.nks()) * davidson_.nband() * ham_.basis().npw_pad();
   if (!wave_mem_ && !wave_mem_failed_) {
-    if (gpuMalloc(&wave_mem_, static_cast<std::size_t>(kHistory) * n * sizeof(c32)) != gpuSuccess) {
-      gpuGetLastError();  // no room on the device: the wavefunctions are carried along as they are
+    bool failed = gpuMalloc(&wave_mem_, static_cast<std::size_t>(kHistory) * n * sizeof(c32)) != gpuSuccess;
+    if (failed) gpuGetLastError();
+    if (comm_ && comm_->any(failed) && !failed) {  // (several GPUs: all ranks alike)
+      LDFT_CUDA(gpuFree(wave_mem_));
+      failed = true;
+    }
+    if (failed) {
+      // no room on the device: the wavefunctions are carried along as they are
       wave_mem_ = nullptr;
       wave_mem_failed_ = true;
     } else {
@@ -430,16 +436,18 @@ void ScfDriver::seed_from_waves(const std::vector<double>& weight) {
 ScfResult ScfDriver::run(const ScfOptions& opt_in) {
   ScopedTimer total_timer(dev_, "SCF total");
   // direct minimisation (ScfOptions::direct_min) after the SCF's steps; with 2 they are only its start
-  const bool direct_ok = opt_in.direct_min != 0 && !kw_ && !(aug_ && hubbard_);
+  const bool direct_ok = opt_in.direct_min != 0 && !kw_ && !comm_ && !(aug_ && hubbard_);
   LDFT_REQUIRE(opt_in.direct_min != 2 || direct_ok,
-               "direct_min = 2: not built with k-point windows, nor for DFT+U with ultrasoft or PAW data sets");
+               "direct_min = 2: not built with k-point windows or several GPUs, nor for DFT+U with ultrasoft or PAW "
+               "data sets");
   ScfOptions opt = opt_in;
   if (direct_ok && opt_in.direct_min == 2) opt.max_iter = std::max(1, std::min(opt.max_iter, opt.direct_min_start));
   const i64 n = grid_.nfft();
   const int ng = grid_.ng(), nspin = nspin_;
   // (k-point windows: all k-points, not the window's the Hamiltonian stands at)
-  const int nk = kw_ ? kw_->nk() : ham_.basis().nk(), nks = nspin * nk, nb = davidson_.nband();
-  const std::vector<double>& kweight = kw_ ? kw_->kweight() : ham_.basis().kweight();
+  // (several GPUs: all k-points; the solvers and the density builder hold this rank's)
+  const int nk = kw_ ? kw_->nk() : comm_ ? slice_->nk_all : ham_.basis().nk(), nks = nspin * nk, nb = davidson_.nband();
+  const std::vector<double>& kweight = kw_ ? kw_->kweight() : comm_ ? kweight_all_ : ham_.basis().kweight();
   LDFT_REQUIRE(!kw_ || (!aug_ && !hubbard_ && !solver32_ && opt_in.restart_xl_steps >= 0),
                "k-point windows: norm-conserving data sets in double precision, without DFT+U");
   const double vol = grid_.basis().lattice().volume();
@@ -658,6 +666,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
   // density error being of the order of 1e-4)
   double e_prev = 0.0, rho_err = restart ? (xl_budget > 0 ? 1e-4 : 1e-2) : 1.0, rho_err_prev = 1.0, rho_err_prev2 = 1.0;
   std::vector<double> weights(static_cast<std::size_t>(nks) * nb);
+  std::vector<double> eig_weight_own, eps_all;  // (several GPUs: this rank's convergence weights; all eigenvalues)
   const i64 napply0 = ham_.napply();
   ham_.set_graphs(opt.cuda_graphs != 0);
   const i64 replays0 = ham_.graph_replays();
@@ -695,6 +704,11 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     EigenOptions dopt;
     dopt.nconv = nconv;
     if (!eig_weight.empty()) dopt.weights = &eig_weight;
+    if (comm_ && !eig_weight.empty()) {
+      eig_weight_own = own_channels(eig_weight, nb);
+      dopt.weights = &eig_weight_own;
+    }
+    dopt.comm = comm_;
     const bool dblock = opt.precond == 1 && opt.precond_dblock && opt.smearing != Smearing::None;
     if (opt.precond == 2 || dblock || (opt.precond == 1 && !eig_weight.empty() && !fractional))
       dopt.precond_eta = opt.precond_eta;
@@ -723,14 +737,25 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     dopt.single_refresh = xl_budget > 0 && !single && !mgga && !hubbard_ && !ham_.has_overlap() &&
                           (opt.restart_xl_h_fp32 > 0 || (opt.restart_xl_h_fp32 < 0 && slow_fp64));
     if (dopt.single_refresh) hx_single = true;
-    EigenResult dres = single ? solver32_->solve(dopt) : davidson_.solve(dopt);
+    auto eig_solve = [&] {
+      EigenResult r = single ? solver32_->solve(dopt) : davidson_.solve(dopt);
+      if (comm_) {
+        r.max_residual = comm_->allreduce(r.max_residual, Comm::Op::Max);
+        r.iterations = static_cast<int>(comm_->allreduce(static_cast<i64>(r.iterations), Comm::Op::Max));
+        r.converged = !comm_->any(!r.converged);
+      }
+      return r;
+    };
+    EigenResult dres = eig_solve();
     // The first density is not built from wavefunctions with a residual above 0.1 (ten times what the first
     // solve is asked for; a random start ends near 5e-3). A start far from the eigenvectors does that:
     // low plane waves for a molecule in a box ended the first solve at 0.3, and the SCF built on that
     // density stayed 13 mHa above the ground state without converging.
     for (int more = 0; it == 1 && cold && more < 6 && dres.max_residual > 0.1; ++more)
-      dres = single ? solver32_->solve(dopt) : davidson_.solve(dopt);
-    const std::vector<double>& eps = single ? solver32_->eigenvalues() : davidson_.eigenvalues();
+      dres = eig_solve();
+    const std::vector<double>& eps_own = single ? solver32_->eigenvalues() : davidson_.eigenvalues();
+    if (comm_) eps_all = gather_channels(eps_own, nb);
+    const std::vector<double>& eps = comm_ ? eps_all : eps_own;
 
     const Occupations occ =
         compute_occupations(eps, kweight, nspin, nb, nelec_, opt.smearing, opt.width, opt.fixed_moment);
@@ -772,7 +797,12 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     res.top_occupation = 0.0;
     for (int ks = 0; ks < nks; ++ks)  // Methfessel-Paxton tails are negative: the size counts
       res.top_occupation = std::max(res.top_occupation, std::fabs(occ.occ[ks * nb + nb - 1]) / g);
-    if (!kw_) dev_.upload(d_weight_, weights.data(), weights.size() * sizeof(double));
+    if (comm_) {
+      const std::vector<double> own = own_channels(weights, nb);
+      dev_.upload(d_weight_, own.data(), own.size() * sizeof(double));
+    } else if (!kw_) {
+      dev_.upload(d_weight_, weights.data(), weights.size() * sizeof(double));
+    }
     // bands whose weight is exactly zero in every channel add nothing to the density (the empty bands of
     // an insulator; a smearing's small signed weights are not zero and stay)
     int nused = 0;
@@ -782,9 +812,14 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     if (kw_) kw_->build_density(weights, rho_out, tau_out);
     else if (single) density_.build(solver32_->psi(), d_weight_, nb, rho_out, tau_out, nused);
     else density_.build(davidson_.psi(), d_weight_, nb, rho_out, tau_out, nused);
+    if (comm_) {  // (the group's sum over all k-points)
+      comm_->allreduce_device(rho_out, static_cast<i64>(nspin) * n);
+      if (tau_out) comm_->allreduce_device(tau_out, static_cast<i64>(nspin) * n);
+    }
     if (aug_) {
       if (single) aug_->becsum(solver32_->psi(), d_weight_, nb, bec_);
       else aug_->becsum(davidson_.psi(), d_weight_, nb, bec_);
+      if (comm_) comm_->allreduce(bec_);
       aug_->add_density(bec_, rho_out);
       res.aug_charge = aug_->charge(bec_);
       if (paw_) {
@@ -800,10 +835,16 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
       for (int ks = 0; ks < nks; ++ks)
         for (int b = 0; b < nb; ++b)
           wdos[static_cast<std::size_t>(ks) * nb + b] = kweight[ks % nk] * occ.dos_weight[ks * nb + b];
-      dev_.upload(d_wdos, wdos.data(), wdos.size() * sizeof(double));
+      if (comm_) {
+        const std::vector<double> own = own_channels(wdos, nb);
+        dev_.upload(d_wdos, own.data(), own.size() * sizeof(double));
+      } else {
+        dev_.upload(d_wdos, wdos.data(), wdos.size() * sizeof(double));
+      }
       if (kw_) kw_->build_density(wdos, ldos_spin, nullptr);
       else if (single) density_.build(solver32_->psi(), d_wdos, nb, ldos_spin);
       else density_.build(davidson_.psi(), d_wdos, nb, ldos_spin);
+      if (comm_) comm_->allreduce_device(ldos_spin, static_cast<i64>(nspin) * n);
       if (nspin == 2) parallel_for(dev_, n, [=] __device__(i64 r) { ldos_spin[r] += ldos_spin[n + r]; });
       if (opt.mixer.ldos_model == 2) {
         const auto tot = reduce_sum<1>(dev_, n, [=] __device__(i64 r, double* acc) { acc[0] += ldos_spin[r]; });
@@ -816,6 +857,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     if (hubbard_) {
       if (single) hubbard_->occupations(solver32_->psi(), d_weight_, nb, ns_out);
       else hubbard_->occupations(davidson_.psi(), d_weight_, nb, ns_out);
+      if (comm_) comm_->allreduce(ns_out);
       hubbard_->symmetrize(ns_out);
       e_u = hubbard_->energy(ns_out);
       vu_n = hubbard_->potential_dot(ns_in, ns_out);
@@ -836,7 +878,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
 
     // (with tau mixed: its own residual, relative, for the convergence test)
     const bool tau_mixed = mix_tau && have_tau;
-    const auto sums = reduce_sum<5>(dev_, nspin * n, [=] __device__(i64 i, double* acc) {
+    auto sums = reduce_sum<5>(dev_, nspin * n, [=] __device__(i64 i, double* acc) {
       acc[0] += veff[i] * rho_out[i];
       acc[1] += fabs(rho_out[i] - rho_in[i]);
       if (mgga) acc[2] += vtau[i] * tau_out[i];
@@ -845,6 +887,9 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
         acc[4] += tau_out[i];
       }
     });
+    // (several GPUs: rank 0's, so that every rank takes the same branches below even where GPUs of different
+    // models round the replicated fields differently)
+    if (comm_) comm_->broadcast(sums.data(), sizeof(sums));
     const double vin_rho_out = (sums[0] + sums[2]) * dvol;
     rho_err_prev2 = rho_err_prev;
     rho_err_prev = rho_err;
@@ -868,7 +913,10 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     // step that converges, below); the steps before keep the eigenvalues' sum (one projection less a step:
     // Li54, whose steps are all in double precision, 0.299 -> 0.279 s a frame).
     const bool exact_band = hx_single && !single && !no_energy;
-    auto band_from_waves = [&] { return ham_.kinetic_nonlocal_energy(davidson_.psi(), d_weight_, nb) + en.local; };
+    auto band_from_waves = [&] {
+      const double kn = ham_.kinetic_nonlocal_energy(davidson_.psi(), d_weight_, nb);
+      return (comm_ ? comm_->allreduce(kn) : kn) + en.local;
+    };
     if (exact_band && (xl_budget == 0 || it >= xl_budget)) res.e_one = band_from_waves();
     res.smearing_term = occ.smearing_term;
     res.e_hubbard = e_u;
@@ -1095,10 +1143,20 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     res.e_paw = pe_out.total;
     res.paw = pe_out;
   }
-  if (opt.final_residual && res.converged && xl_budget == 0 && !res.xl_accepted && !kw_)
-    std::tie(res.final_residual, res.final_orthonormality) = output_residual(res.occupations, pb_out, ns_out);
+  if (opt.final_residual && res.converged && xl_budget == 0 && !res.xl_accepted && !kw_) {
+    std::tie(res.final_residual, res.final_orthonormality) =
+        output_residual(comm_ ? own_channels(res.occupations, nb) : res.occupations, pb_out, ns_out);
+    if (comm_) {
+      res.final_residual = comm_->allreduce(res.final_residual, Comm::Op::Max);
+      res.final_orthonormality = comm_->allreduce(res.final_orthonormality, Comm::Op::Max);
+    }
+  }
   res.h_applications = ham_.napply() - napply0;
   res.graph_replays = ham_.graph_replays() - replays0;
+  if (comm_) {
+    res.h_applications = comm_->allreduce(res.h_applications);
+    res.graph_replays = comm_->allreduce(res.graph_replays);
+  }
   ham_.set_potential(veff_, vtau_);
   have_state_ = true;
   xl_mixed_ = res.xl_accepted;  // rho_in_ holds the last mixed density
@@ -1115,6 +1173,42 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
   // forces and stress take the Hubbard potential of the output occupations (the derivative of E_U)
   if (hubbard_) hubbard_->set_potential(ns_out);
   return res;
+}
+
+void ScfDriver::set_comm(Comm* comm, const KSlice* slice, std::vector<double> kweight_all) {
+  LDFT_REQUIRE(!comm || (slice && !kw_ && static_cast<int>(kweight_all.size()) == slice->nk_all &&
+                         slice->nk_all >= comm->size()),
+               "several GPUs: a k-point slice, at least one k-point per GPU, no k-point windows");
+  comm_ = comm;
+  slice_ = slice;
+  kweight_all_ = std::move(kweight_all);
+}
+
+std::vector<double> ScfDriver::gather_channels(const std::vector<double>& mine, int per) const {
+  const int nall = slice_->nk_all, g = comm_->size();
+  const std::vector<double> parts = comm_->allgather(mine);  // rank by rank: [nspin][nk_q][per]
+  std::vector<double> out(static_cast<std::size_t>(nspin_) * nall * per);
+  std::size_t at = 0;
+  for (int q = 0; q < g; ++q) {
+    const int k0 = static_cast<int>(static_cast<long long>(nall) * q / g);
+    const int nq = static_cast<int>(static_cast<long long>(nall) * (q + 1) / g) - k0;
+    for (int s = 0; s < nspin_; ++s)
+      for (int k = 0; k < nq; ++k, at += per)
+        std::copy(parts.begin() + at, parts.begin() + at + per,
+                  out.begin() + (static_cast<std::size_t>(s) * nall + k0 + k) * per);
+  }
+  LDFT_REQUIRE(at == parts.size(), "several GPUs: the ranks' k-point slices do not add up");
+  return out;
+}
+
+std::vector<double> ScfDriver::own_channels(const std::vector<double>& all, int per) const {
+  const int nall = slice_->nk_all, nk = ham_.basis().nk();
+  std::vector<double> out(static_cast<std::size_t>(nspin_) * nk * per);
+  for (int s = 0; s < nspin_; ++s)
+    std::copy(all.begin() + (static_cast<std::size_t>(s) * nall + slice_->k_first) * per,
+              all.begin() + (static_cast<std::size_t>(s) * nall + slice_->k_first + nk) * per,
+              out.begin() + static_cast<std::size_t>(s) * nk * per);
+  return out;
 }
 
 }  // namespace ldft

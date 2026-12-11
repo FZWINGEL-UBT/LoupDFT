@@ -41,7 +41,7 @@ std::array<int, 3> PwBasis::default_fft_dims(const Lattice& lat, double ecut, do
 
 PwBasis::PwBasis(const Lattice& lat, double ecut, const std::vector<Vec3>& kfrac,
                  const std::vector<double>& kweight, std::array<int, 3> fft_dims, const Lattice* basis_lat,
-                 bool gamma_half, double ecut_rho)
+                 bool gamma_half, double ecut_rho, double weight_sum)
     : lat_(lat), ecut_(ecut), ecut_rho_(ecut_rho > 0.0 ? ecut_rho : 4.0 * ecut), kfrac_(kfrac), kweight_(kweight),
       gamma_half_(gamma_half) {
   const Lattice& ref = basis_lat ? *basis_lat : lat;
@@ -49,7 +49,7 @@ PwBasis::PwBasis(const Lattice& lat, double ecut, const std::vector<Vec3>& kfrac
   LDFT_REQUIRE(!kfrac.empty() && kfrac.size() == kweight.size(), "k-points and weights do not match");
   double wsum = 0.0;
   for (double w : kweight) wsum += w;
-  LDFT_REQUIRE(std::fabs(wsum - 1.0) < 1e-10, "k-point weights must sum to 1 (sum = " << wsum << ")");
+  LDFT_REQUIRE(std::fabs(wsum - weight_sum) < 1e-10, "k-point weights must sum to " << weight_sum << " (sum = " << wsum << ")");
 
   // density sphere: |G|^2 / 2 <= ecut_rho; it must hold every difference of two wavefunction plane waves
   LDFT_REQUIRE(ecut_rho_ >= 4.0 * ecut * (1.0 - 1e-12),

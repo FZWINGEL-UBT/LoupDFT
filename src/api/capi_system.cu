@@ -1,6 +1,7 @@
 // Layer 5 (api): the C interface of the system object.
 #include "api/guard.hpp"
 #include "api/system.hpp"
+#include "core/gpu_api.hpp"
 #include "loupdft.h"
 
 using namespace ldft;
@@ -8,6 +9,47 @@ using namespace ldft;
 struct ldft_system {
   System sys;
 };
+
+namespace {
+
+// A system bound to a GPU (its params.gpus; several GPUs: rank 0's) runs every call with that GPU current,
+// and leaves the caller's current device as it was. Without a GPU list nothing is touched.
+class OnHomeGpu {
+ public:
+  explicit OnHomeGpu(const System& sys) {
+    if (sys.params.gpus.empty()) return;
+    const int home = sys.home_gpu();
+    if (home < 0 || gpuGetDevice(&prev_) != gpuSuccess || prev_ == home) return;
+    if (gpuSetDevice(home) == gpuSuccess) set_ = true;
+  }
+  ~OnHomeGpu() {
+    if (set_) (void)gpuSetDevice(prev_);
+  }
+  OnHomeGpu(const OnHomeGpu&) = delete;
+  OnHomeGpu& operator=(const OnHomeGpu&) = delete;
+
+ private:
+  int prev_ = 0;
+  bool set_ = false;
+};
+
+template <class F>
+int guarded_on(ldft_system* s, F&& f) noexcept {
+  return guarded([&] {
+    OnHomeGpu on(s->sys);
+    f();
+  });
+}
+
+template <class F>
+int guarded_on(const ldft_system* s, F&& f) noexcept {
+  return guarded([&] {
+    OnHomeGpu on(s->sys);
+    f();
+  });
+}
+
+}  // namespace
 
 extern "C" {
 
@@ -17,10 +59,14 @@ ldft_system* ldft_system_new(void) {
   return s;
 }
 
-void ldft_system_free(ldft_system* s) { delete s; }
+void ldft_system_free(ldft_system* s) {
+  if (!s) return;
+  OnHomeGpu on(s->sys);
+  delete s;
+}
 
 int ldft_system_set_cell(ldft_system* s, const double* cell) {
-  return guarded([&] {
+  return guarded_on(s, [&] {
     for (int i = 0; i < 3; ++i)
       for (int j = 0; j < 3; ++j) s->sys.cell.m[i][j] = cell[3 * i + j];
     s->sys.have_cell = true;
@@ -28,11 +74,11 @@ int ldft_system_set_cell(ldft_system* s, const double* cell) {
 }
 
 int ldft_system_add_species(ldft_system* s, const char* upf_path) {
-  return guarded([&] { s->sys.species.push_back(Species::from_upf(upf_path)); });
+  return guarded_on(s, [&] { s->sys.species.push_back(Species::from_upf(upf_path)); });
 }
 
 int ldft_system_set_atoms(ldft_system* s, int natoms, const int* species, const double* frac) {
-  return guarded([&] {
+  return guarded_on(s, [&] {
     LDFT_REQUIRE(natoms > 0, "natoms must be positive");
     s->sys.atom_species.assign(species, species + natoms);
     s->sys.atom_frac.resize(natoms);
@@ -41,7 +87,7 @@ int ldft_system_set_atoms(ldft_system* s, int natoms, const int* species, const 
 }
 
 int ldft_system_set_kpoints(ldft_system* s, int nk, const double* kfrac, const double* weights) {
-  return guarded([&] {
+  return guarded_on(s, [&] {
     LDFT_REQUIRE(nk > 0, "nk must be positive");
     s->sys.kfrac.resize(nk);
     for (int k = 0; k < nk; ++k) s->sys.kfrac[k] = {{kfrac[3 * k], kfrac[3 * k + 1], kfrac[3 * k + 2]}};
@@ -50,31 +96,31 @@ int ldft_system_set_kpoints(ldft_system* s, int nk, const double* kfrac, const d
 }
 
 int ldft_system_set_d(ldft_system* s, const char* key, double v) {
-  return guarded([&] { s->sys.set_d(key, v); });
+  return guarded_on(s, [&] { s->sys.set_d(key, v); });
 }
 int ldft_system_set_i(ldft_system* s, const char* key, int v) {
-  return guarded([&] { s->sys.set_i(key, v); });
+  return guarded_on(s, [&] { s->sys.set_i(key, v); });
 }
 int ldft_system_set_s(ldft_system* s, const char* key, const char* v) {
-  return guarded([&] { s->sys.set_s(key, v); });
+  return guarded_on(s, [&] { s->sys.set_s(key, v); });
 }
 int ldft_system_commit(ldft_system* s) {
-  return guarded([&] { s->sys.commit(); });
+  return guarded_on(s, [&] { s->sys.commit(); });
 }
 int ldft_system_get_i(const ldft_system* s, const char* key, int64_t* v) {
-  return guarded([&] { *v = s->sys.get_i(key); });
+  return guarded_on(s, [&] { *v = s->sys.get_i(key); });
 }
 int ldft_system_get_d(const ldft_system* s, const char* key, double* v) {
-  return guarded([&] { *v = s->sys.get_d(key); });
+  return guarded_on(s, [&] { *v = s->sys.get_d(key); });
 }
 int ldft_system_get_array(const ldft_system* s, const char* name, int index, void* buf, int64_t bytes) {
-  return guarded([&] { s->sys.get_array(name, index, buf, bytes); });
+  return guarded_on(s, [&] { s->sys.get_array(name, index, buf, bytes); });
 }
 
 }  // extern "C"
 
 extern "C" int ldft_system_set_basis_cell(ldft_system* s, const double* cell) {
-  return guarded([&] {
+  return guarded_on(s, [&] {
     for (int i = 0; i < 3; ++i)
       for (int j = 0; j < 3; ++j) s->sys.basis_cell.m[i][j] = cell[3 * i + j];
     s->sys.have_basis_cell = true;
@@ -82,7 +128,7 @@ extern "C" int ldft_system_set_basis_cell(ldft_system* s, const double* cell) {
 }
 
 extern "C" int ldft_system_set_kmesh(ldft_system* s, const int* n, const int* shift, int use_symmetry) {
-  return guarded([&] {
+  return guarded_on(s, [&] {
     for (int i = 0; i < 3; ++i) {
       s->sys.kmesh[i] = n[i];
       s->sys.kshift[i] = shift ? shift[i] : 0;
@@ -94,21 +140,21 @@ extern "C" int ldft_system_set_kmesh(ldft_system* s, const int* n, const int* sh
 
 extern "C" const char* ldft_system_profile(ldft_system* s) {
   const char* text = "";
-  guarded([&] { text = s->sys.profile_report().c_str(); });
+  guarded_on(s, [&] { text = s->sys.profile_report().c_str(); });
   return text;
 }
 
 extern "C" int ldft_system_forces(ldft_system* s) {
-  return guarded([&] { s->sys.forces_and_stress(); });
+  return guarded_on(s, [&] { s->sys.forces_and_stress(); });
 }
 
 extern "C" int ldft_system_derivatives(ldft_system* s, int forces, int stress) {
-  return guarded([&] { s->sys.derivatives(forces != 0, stress != 0); });
+  return guarded_on(s, [&] { s->sys.derivatives(forces != 0, stress != 0); });
 }
 
 extern "C" int ldft_system_nmr(ldft_system* s, double q, const char* projector, double cg_tol, int time_reversal,
                                double eig_tol) {
-  return guarded([&] {
+  return guarded_on(s, [&] {
     ldft::NmrOptions o;
     o.q = q;
     o.projector = projector;
@@ -120,7 +166,7 @@ extern "C" int ldft_system_nmr(ldft_system* s, double q, const char* projector, 
 }
 
 extern "C" int ldft_system_set_positions(ldft_system* s, const double* frac) {
-  return guarded([&] {
+  return guarded_on(s, [&] {
     std::vector<ldft::Vec3> f(s->sys.natoms());
     for (std::size_t a = 0; a < f.size(); ++a) f[a] = {{frac[3 * a], frac[3 * a + 1], frac[3 * a + 2]}};
     s->sys.set_positions(f);
@@ -128,12 +174,12 @@ extern "C" int ldft_system_set_positions(ldft_system* s, const double* frac) {
 }
 
 extern "C" int ldft_system_adopt(ldft_system* s, ldft_system* source) {
-  return guarded([&] { s->sys.adopt(source->sys); });
+  return guarded_on(s, [&] { s->sys.adopt(source->sys); });
 }
 
 extern "C" int ldft_system_label_packed(ldft_system* s, int nframes, const double* frac, int want_forces,
                                          double* energy, double* forces, int* converged, int* iterations) {
-  return guarded([&] {
+  return guarded_on(s, [&] {
     const int nat = s->sys.natoms();
     std::vector<std::vector<ldft::Vec3>> fr(nframes, std::vector<ldft::Vec3>(nat));
     for (int f = 0; f < nframes; ++f)
@@ -155,10 +201,10 @@ extern "C" int ldft_system_label_packed(ldft_system* s, int nframes, const doubl
 }
 
 extern "C" int ldft_system_scf(ldft_system* s) {
-  return guarded([&] { s->sys.scf(); });
+  return guarded_on(s, [&] { s->sys.scf(); });
 }
 
 extern "C" int ldft_system_test_op(ldft_system* s, const char* op, const void* in, int64_t in_bytes, void* out,
                                    int64_t out_bytes) {
-  return guarded([&] { s->sys.test_op(op, in, in_bytes, out, out_bytes); });
+  return guarded_on(s, [&] { s->sys.test_op(op, in, in_bytes, out, out_bytes); });
 }

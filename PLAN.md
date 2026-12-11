@@ -3518,3 +3518,21 @@ columns' share. XC grid: the chunks are split by cost (n points x active AOs^2) 
 host and calls the distributed K.
 
 ### 15.2 Progress
+
+**11 Dec 2026: stages A (k-point pools) and C (crystal NMR) in.** `System(..., gpus="0,1,...")` (or
+`ngpu=n`) runs the SCF, forces, stress, `set_positions` and `nmr` over a group; one GPU keeps the old path
+(no Comm object: every hook is `if (comm)`). Files: core/comm (L0 collectives, NCCL/RCCL by dlopen, peer
+copies otherwise), solvers/scf (the per-step reductions), the eigensolvers' exit tests and random_start
+(KSlice: the one-GPU stream), derived/forces and stress (`set_waves_only` for ranks > 0), derived/nmr
+(the k sums before the finalisation; time reversal on the global k-list), api/system (rank replicas, a
+thread per rank, the C API runs on the home GPU). tests/test_multi_gpu.py, 18 tests, on one card as "0,0"
+and "0,0,0" (the peer path), leto, 11 Dec: all pass. Every case matches one GPU to 1e-10 Ha (energy),
+1e-8 (occupied eigenvalues, occupations, forces), 1e-9 (stress) and 1e-3 ppm (shieldings, chi to 1e-9):
+NC with a symmetric mesh on 3 ranks, spin + smearing, DFT+U, PAW, ultrasoft on a dual grid, Davidson,
+ChefSI, r2SCAN, moves of the atoms; NMR on diamond Si (irreducible wedge, 2 and 3 ranks; full mesh with
+time reversal) and quartz with ultrasoft O and with PAW. Found on the way: the empty buffer bands (zero
+weight in the eigensolver) differ by up to 5e-4 Ha between one GPU and a group, as they differ under any
+rounding change: they are not converged; the test holds them to 1e-3. Not yet: NCCL/RCCL on real separate
+GPUs (no multi-GPU node used yet; Modal/Colab are off at 0 CU), strong-scaling numbers, the HIP compile of
+the new files beyond comm.cu (gfx90a single-file check passed), stages D (GTO; held until the NMR-speed
+session's GTO files are quiet) and B.

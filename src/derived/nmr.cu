@@ -363,13 +363,17 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
   res.k_chunk = kchunk;
 
   // time reversal: every k has its -k (modulo the reciprocal lattice) with the same weight
+  // (several GPUs: on all k-points of the calculation)
   bool tr = opt.time_reversal;
-  for (int a = 0; a < nk && tr; ++a) {
+  const std::vector<Vec3>& kf_all = opt.comm ? *opt.kfrac_all : basis.kfrac();
+  const std::vector<double>& wk_all = opt.comm ? *opt.kweight_all : wk;
+  const int nk_all = static_cast<int>(kf_all.size());
+  for (int a = 0; a < nk_all && tr; ++a) {
     bool found = false;
-    for (int b = 0; b < nk && !found; ++b) {
-      bool same = std::abs(wk[a] - wk[b]) <= 1e-12 * std::max(1.0, std::abs(wk[a]));
+    for (int b = 0; b < nk_all && !found; ++b) {
+      bool same = std::abs(wk_all[a] - wk_all[b]) <= 1e-12 * std::max(1.0, std::abs(wk_all[a]));
       for (int c = 0; c < 3 && same; ++c) {
-        const double d = basis.kfrac()[a][c] + basis.kfrac()[b][c];
+        const double d = kf_all[a][c] + kf_all[b][c];
         same = std::abs(d - std::round(d)) < 1e-8;
       }
       found = same;
@@ -1140,6 +1144,23 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
   }
 
   mark(res.t_current);
+  if (opt.comm) {
+    // several GPUs: every sum over k-points of the group's ranks (the rest is linear in them)
+    Comm& c = *opt.comm;
+    c.allreduce_device(jf, 9 * nfft);
+    c.allreduce(res.fsum, 9);
+    c.allreduce(&Q[0][0], 27);
+    c.allreduce(&Qv[0][0], 27);
+    c.allreduce(para);
+    c.allreduce(para_oo);
+    c.allreduce(para_lq);
+    c.allreduce(res.dia);
+    res.cg_iterations = static_cast<int>(c.allreduce(static_cast<i64>(res.cg_iterations), Comm::Op::Max));
+    res.eig_iterations = static_cast<int>(c.allreduce(static_cast<i64>(res.eig_iterations), Comm::Op::Max));
+    res.cg_rounds = static_cast<int>(c.allreduce(static_cast<i64>(res.cg_rounds)));
+    res.cg_residual = c.allreduce(res.cg_residual, Comm::Op::Max);
+    res.eig_residual = c.allreduce(res.eig_residual, Comm::Op::Max);
+  }
   // ---- susceptibility, Biot-Savart, totals ----
   double chi[9], chiv[9];
   if (tr)

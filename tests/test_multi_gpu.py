@@ -1,0 +1,191 @@
+"""Several GPUs (PLAN.md section 15): the k-points divided among the GPUs of a group, one host thread and one
+replica of the density per GPU. A group must give the one-GPU results to rounding: the eigenvalues are
+gathered, the densities, becsums and Hubbard occupations summed, the random start is the one-GPU run's
+stream, and the eigensolvers exit on the group's largest residual, so the run follows the same steps.
+
+On a single card the group's ranks share it (gpus="0,0"): the collectives then take the peer-copy path.
+LOUPDFT_TEST_GPUS2 / LOUPDFT_TEST_GPUS3 name other lists (e.g. "0,1" on a two-GPU node, for NCCL/RCCL)."""
+
+import os
+
+import numpy as np
+import pytest
+
+from loupdft._lib import LoupDFTError
+from loupdft.system import System
+
+import test_paw
+import test_ultrasoft
+import util
+
+G2 = os.environ.get("LOUPDFT_TEST_GPUS2", "0,0")
+G3 = os.environ.get("LOUPDFT_TEST_GPUS3", "0,0,0")
+TIGHT = dict(scf_etol=1e-12, scf_rtol=1e-10, scf_max_iter=120)
+
+CASES = {
+    # norm-conserving, mixed-precision LOBPCG (the default), symmetry-reduced mesh, forces and stress
+    "si_sym": (util.silicon(displace=0.02), dict(ecut=10.0, kmesh=(3, 3, 3), symmetry=True), {}),
+    # spin, smearing, the LDOS mixing's second density pass
+    "si_spin_smeared": (util.silicon(), dict(ecut=10.0, kmesh=(2, 2, 2), nspin=2, smearing="gaussian", nbands=10),
+                        {"smearing_width": 0.01, "start_mag:0": 0.3}),
+    # DFT+U (the occupations summed over the group)
+    "lif_u": (util.lif(displace=0.03), dict(ecut=18.0, xc="pbe", kmesh=(2, 2, 2), nbands=10,
+                                            **{"hubbard_u:1": 0.2, "hubbard_shell:1": "2P"}), {}),
+    # PAW (becsum summed, one-centre terms on every rank)
+    "si2_paw": (test_paw.si2(), dict(ecut=15.0, ecut_rho=60.0, nbands=8, kmesh=(2, 2, 2)), {}),
+    # ultrasoft, a smearing and the wavefunctions' own grid
+    "au2_us_dual": (test_ultrasoft.gold_pair(),
+                    dict(ecut=12.5, ecut_rho=100.0, nbands=18, smearing="marzari-vanderbilt", kmesh=(1, 2, 2)),
+                    {"smearing_width": 0.01}),
+    # the other eigensolvers
+    "si_davidson": (util.silicon(displace=0.02), dict(ecut=10.0, kmesh=(2, 2, 2), eigensolver="davidson",
+                                                      precision="double"), {}),
+    "si_chefsi": (util.silicon(displace=0.02), dict(ecut=10.0, kmesh=(2, 2, 2), eigensolver="chefsi"), {}),
+    # meta-GGA (tau summed; its stress term under strain from the wavefunctions)
+    "lif_r2scan": (util.lif(displace=0.02), dict(ecut=18.0, xc="r2scan", kmesh=(2, 2, 2)), {}),
+}
+
+
+def run(geometry, build, scf, gpus=None):
+    extra = {} if gpus is None else dict(gpus=gpus)
+    with System(**geometry, **build, **extra) as s:
+        r = s.scf(**TIGHT, **scf)
+        fs = s.forces_and_stress()
+        nk = s.nk
+    return r, fs, nk
+
+
+def compare(one, many, etol=1e-10):
+    r1, f1, nk1 = one
+    r2, f2, nk2 = many
+    assert r1["converged"] and r2["converged"]
+    assert nk1 == nk2
+    assert abs(r1["energy"] - r2["energy"]) < etol
+    # the bands that carry weight to 1e-8; the empty buffer bands (zero weight in the eigensolver, converged
+    # loosely) only to 1e-3: rounding moves their unconverged part
+    de = np.abs(r1["eigenvalues"] - r2["eigenvalues"])
+    held = np.asarray(r1["occupations"]) > 1e-8
+    assert de[held].max() < 1e-8
+    assert de.max() < 1e-3
+    assert np.abs(r1["occupations"] - r2["occupations"]).max() < 1e-8
+    assert abs(r1["magnetization"] - r2["magnetization"]) < 1e-8
+    assert np.abs(f1["forces"] - f2["forces"]).max() < 1e-8
+    assert np.abs(f1["stress"] - f2["stress"]).max() < 1e-9
+    for key in f1:
+        assert np.abs(f1[key] - f2[key]).max() < 1e-8, key
+    # the same trajectory: the steps of the one-GPU run (the density summed in another order may move the
+    # last step's tests by rounding, hence one step of slack)
+    assert abs(r1["iterations"] - r2["iterations"]) <= 1
+
+
+@pytest.mark.parametrize("name", list(CASES))
+def test_a_group_gives_the_one_gpu_results(name):
+    geometry, build, scf = CASES[name]
+    one = run(geometry, build, scf)
+    many = run(geometry, build, scf, gpus=G2 if name != "si_sym" else G3)
+    compare(one, many)
+
+
+def test_one_listed_gpu_is_the_one_gpu_run_bit_for_bit():
+    geometry, build, scf = CASES["si_sym"]
+    a = run(geometry, build, scf)
+    b = run(geometry, build, scf, gpus="0")
+    assert a[0]["energy"] == b[0]["energy"]
+    assert np.array_equal(a[0]["eigenvalues"], b[0]["eigenvalues"])
+    assert np.array_equal(a[1]["forces"], b[1]["forces"])
+
+
+def test_a_group_follows_moves_of_the_atoms():
+    geometry, build, _ = CASES["si_sym"]
+    build = dict(build, symmetry=False, kmesh=(2, 2, 2))
+    out = []
+    for gpus in (None, G2):
+        extra = {} if gpus is None else dict(gpus=gpus)
+        with System(**geometry, **build, **extra) as s:
+            e = [s.scf(**TIGHT)["energy"]]
+            for step in range(1, 4):
+                frac = geometry["frac"].copy()
+                frac[1] += 0.004 * step * np.array([1.0, -0.5, 0.2])
+                s.set_positions(frac)
+                r = s.scf(**TIGHT)
+                assert r["restarted"]
+                e.append(r["energy"])
+            out.append((np.array(e), s.forces()["forces"]))
+    assert np.abs(out[0][0] - out[1][0]).max() < 1e-10
+    assert np.abs(out[0][1] - out[1][1]).max() < 1e-8
+
+
+def test_a_group_reports_all_k_points():
+    geometry, build, scf = CASES["si_sym"]
+    with System(**geometry, **build) as s:
+        nk, k = s.nk, s.array("kpoints", np.float64, (s.nk, 3))
+    with System(**geometry, **build, gpus=G3) as s:
+        assert s.nk == nk and s.get_i("ngpu") == 3
+        assert np.array_equal(s.array("kpoints", np.float64, (nk, 3)), k)
+
+
+def test_fewer_k_points_than_gpus_is_refused():
+    with pytest.raises(LoupDFTError, match="k-points for 3 GPUs"):
+        System(**util.silicon(), ecut=8.0, kpts=[[0, 0, 0], [0.5, 0, 0]], gpus=G3)
+
+
+def test_an_error_on_one_rank_reaches_the_caller_without_a_hang():
+    # label_packed is refused on a group: the call fails and returns
+    geometry, build, _ = CASES["si_sym"]
+    with System(**geometry, **dict(build, symmetry=False, kmesh=(2, 2, 2)), gpus=G2) as s:
+        s.scf(**TIGHT)
+        with pytest.raises(LoupDFTError):
+            s.label_packed([geometry["frac"]])
+
+
+# ---- crystal GIPAW NMR (stage C): each GPU runs the passes of its k-points, the sums over k are reduced ----
+
+NMR_TERMS = ("total", "bare", "para", "dia", "para_oo", "para_lq", "chi_pgv", "chi_vgv", "fsum")
+
+
+def _nmr_si(gpus, sym):
+    a = 10.26
+    cell = 0.5 * a * np.array([[0, 1, 1], [1, 0, 1], [1, 1, 0]])
+    frac = np.array([[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]])
+    n = 4 if sym else 3
+    kw = (dict(kmesh=(n, n, n), kshift=(0, 0, 0), symmetry=True, symmetry_all_translations=1) if sym
+          else dict(kmesh=(n, n, n), kshift=(0, 0, 0)))
+    extra = {} if gpus is None else dict(gpus=gpus)
+    import test_nmr
+    with System(cell, [test_nmr.gipaw_upf("Si")], [0, 0], frac, 15.0, **kw, xc="pbe_qe", nbands=8, nmr=1,
+                **extra) as s:
+        s.scf(**TIGHT)
+        return s.nmr()
+
+
+def _nmr_close(a, b, ppm=1e-3):
+    assert a["time_reversal"] == b["time_reversal"]
+    for t in NMR_TERMS:
+        # chi to 1e-9 (|chi| ~ 1e-5); the f-sum check (|f| ~ 40, a diagnostic) to 1e-6
+        tol = {"chi_pgv": 1e-9, "chi_vgv": 1e-9, "fsum": 1e-6}.get(t, ppm)
+        np.testing.assert_allclose(np.asarray(b[t]), np.asarray(a[t]), atol=tol, err_msg=t)
+
+
+@pytest.mark.parametrize("sym,gpus", [(True, G2), (True, G3), (False, G2)])
+def test_nmr_group_matches_one_gpu(sym, gpus):
+    """Diamond Si: the symmetry-reduced wedge (all seven passes, symmetrised afterwards) and a full mesh with
+    time reversal (the +q passes only; the test is made on the whole k-list, whose -k partners may sit on
+    another GPU)."""
+    _nmr_close(_nmr_si(None, sym), _nmr_si(gpus, sym))
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("kind", ["us", "paw"])
+def test_nmr_group_ultrasoft_and_paw(kind):
+    """Quartz with ultrasoft O and with PAW, two k-points on two GPUs: the occupied-space and L_R Q_R terms."""
+    import test_nmr
+    k = np.array([[1 / 6, 1 / 6, 1 / 6], [1 / 3, 0.0, 1 / 6]])
+    out = []
+    for gpus in (None, G2):
+        extra = {} if gpus is None else dict(gpus=gpus)
+        with System(test_nmr.CELL, test_nmr._quartz_files(kind), test_nmr.ATOM_SPECIES, test_nmr.FRAC, 10.0,
+                    kpts=k, xc="pbe_qe", nbands=28, ecut_rho=(10.0 if kind == "us" else 6.0) * 10.0, nmr=1,
+                    **extra) as s:
+            s.scf(**TIGHT)
+            out.append(s.nmr(q=0.01))
+    _nmr_close(*out)

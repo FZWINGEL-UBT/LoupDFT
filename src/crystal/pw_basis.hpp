@@ -33,7 +33,8 @@ class PwBasis {
   // The constructor works on the host only; upload() places the device arrays in a device's arena.
   PwBasis(const Lattice& lat, double ecut, const std::vector<Vec3>& kfrac, const std::vector<double>& kweight,
           std::array<int, 3> fft_dims, const Lattice* basis_lat = nullptr, bool gamma_half = false,
-          double ecut_rho = 0.0);
+          double ecut_rho = 0.0, double weight_sum = 1.0);
+  // (weight_sum: what the weights add up to; below 1 for one GPU's slice of the k-points, PLAN.md section 15)
   // The gamma_half basis of a full basis at k = 0 (same cell, cutoffs, box): its density sphere is copied and its
   // plane waves are selected from full's sphere, instead of enumerating and sorting both again (the density
   // sphere is eight times the wavefunction sphere; the same spheres, in the same order, as the constructor

@@ -30,6 +30,7 @@
 #include <string>
 #include <vector>
 
+#include "core/comm.hpp"
 #include "core/device.hpp"
 #include "crystal/atom_list.hpp"
 #include "crystal/species.hpp"
@@ -59,6 +60,13 @@ struct NmrOptions {
   // Sternheimer equations by iterative refinement: residuals in double precision, corrections from PCG in
   // single precision (a tenth of the cost of a double-precision H application on GPUs with slow FP64)
   bool mixed = true;
+  // Several GPUs (PLAN.md section 15): the basis holds this rank's k-points, k_all / kweight_all every k-point
+  // of the calculation (the time-reversal test is made on all of them). Each rank runs the passes of its
+  // k-points; the sums over k (current, f-sum, Q, para terms, dia) are taken over the group before the
+  // susceptibility, the induced field and the totals, which every rank then has. Null: one GPU.
+  Comm* comm = nullptr;
+  const std::vector<Vec3>* kfrac_all = nullptr;
+  const std::vector<double>* kweight_all = nullptr;
 };
 
 struct NmrResult {

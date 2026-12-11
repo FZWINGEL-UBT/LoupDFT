@@ -8,7 +8,7 @@
 
 namespace ldft {
 
-void System::nmr(const NmrOptions& opt) {
+void System::nmr_rank(const NmrOptions& opt) {
   LDFT_REQUIRE(committed() && last_scf.iterations > 0, "run the SCF before asking for NMR shieldings");
   LDFT_REQUIRE(!kwindows && !gamma_real && davidson, "NMR: complex wavefunctions of all k-points on the device");
   LDFT_REQUIRE(params.nspin == 1, "NMR: one spin");
@@ -38,6 +38,12 @@ void System::nmr(const NmrOptions& opt) {
   // at -k, which the wedge does not hold (with or without the inversion: quartz chi +9 instead of -68.5, Si
   // sigma 2037 instead of 177).
   NmrOptions o = opt;
+  if (comm) {  // several GPUs: this rank's k-points (PLAN.md section 15)
+    o.comm = comm;
+    o.kfrac_all = &kfrac_all;
+    o.kweight_all = &kweight_all;
+  }
+  const std::vector<double> eps = own_channels(last_scf.eigenvalues, nbands);
   const bool sym = symmetry.nops() > 1;
   if (sym) o.time_reversal = false;
   if (ham_w && params.nmr_dual != 0) {
@@ -48,10 +54,10 @@ void System::nmr(const NmrOptions& opt) {
     double* vs = dev->arena().alloc<double>(grid_w->nfft());
     grid_w->spectral_transfer(*grid, scf_driver->veff(), vs, 1);
     last_nmr = nmr_shielding(*dev, *ham_w, *wfft_w, *fft_w, vs, *tables, species, *atoms, davidson->psi(), nbands,
-                             last_scf.eigenvalues, nocc, o);
+                             eps, nocc, o);
   } else {
     last_nmr = nmr_shielding(*dev, *ham, *wfft, *fft, scf_driver->veff(), *tables, species, *atoms, davidson->psi(),
-                             nbands, last_scf.eigenvalues, nocc, o);
+                             nbands, eps, nocc, o);
   }
   if (!sym) return;
   NmrResult& r = last_nmr;

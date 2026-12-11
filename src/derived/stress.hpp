@@ -38,7 +38,13 @@ class Stress {
   StressTerms compute(const c64* psi, const double* weight, int nband, const double* rho, const double* tau = nullptr,
                       DerivativeShare* share = nullptr, const UltrasoftState* us = nullptr);
 
+  // Several GPUs (PLAN.md section 15), on every rank but the first: only the terms that sum over this rank's
+  // k-points (kinetic, non-local, Hubbard, a meta-GGA's tau under strain in the xc term); the others are
+  // left zero, so that the group's sum of every term is the whole stress.
+  void set_waves_only(bool on) { waves_only_ = on; }
+
  private:
+  bool waves_only_ = false;
   Device& dev_;
   RhoGrid& grid_;
   const IonicFields& ions_;
