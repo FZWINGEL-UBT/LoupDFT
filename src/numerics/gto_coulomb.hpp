@@ -50,13 +50,16 @@ void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const do
 // raised a by the horizontal recurrence (ia+1_x ib| = (ia ib+1_x| - (A - B)_x (ia ib|: one Rys table with b
 // raised by one serves both. out[d][ia * sa + ib * sb + ic * sc] = d/dA_d; with_b: also
 // out[d][ib * sa + ia * sb + ic * sc] = d/dB_d (the derivative by the centre of the function written first).
-// The derivative by C follows from translational invariance. Every triple in the one-warp kernel.
+// The derivative by C follows from translational invariance.
+// nsmall: the first nsmall triples have l_a + l_b + l_c <= kSmallLIp and run one per thread (order_small_first).
 void coulomb_3c_ip(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
-                   const Triple* triples, int ntriples, double* const out[3], i64 sa, i64 sb, i64 sc, bool with_b);
+                   const Triple* triples, int ntriples, double* const out[3], i64 sa, i64 sb, i64 sc, bool with_b,
+                   int nsmall = 0);
 
-constexpr int kSmallL = 3;   // l_a + l_b + l_c of the one-thread-per-triple kernel (plain integrals; 4: spills, no gain)
-constexpr int kSmallLR = 3;  // the same for coulomb_3c_r (b raised: four outputs per element)
-// Moves the triples with l_a + l_b + l_c <= kSmallL to the front (stable); returns their number. shells: host copy.
+constexpr int kSmallL = 3;    // l_a + l_b + l_c of the one-thread-per-triple kernel (plain integrals; 4: spills, no gain)
+constexpr int kSmallLR = 3;   // the same for coulomb_3c_r (b raised: four outputs per element)
+constexpr int kSmallLIp = 4;  // the same for coulomb_3c_ip (4 beats 3: 6.7 vs 7.3 s int3c_ip on ala4, 85% of triples)
+// Moves the triples with l_a + l_b + l_c <= lmax to the front (stable); returns their number. shells: host copy.
 int order_small_first(std::vector<Triple>& triples, const std::vector<Shell>& shells, int lmax = kSmallL);
 
 }  // namespace ldft::gto

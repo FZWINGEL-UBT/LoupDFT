@@ -424,7 +424,7 @@ GtoDf::GtoDf(Device& dev, HostBasis orb, HostBasis aux) : dev_(dev), orb_h_(std:
     }
   auto lsum = [&](const std::pair<int, int>& ab) { return orb_h_.shells[ab.first].l + orb_h_.shells[ab.second].l; };
   std::stable_sort(pairs_.begin(), pairs_.end(), [&](const auto& x, const auto& y) { return lsum(x) < lsum(y); });
-  for (int L = 0; L <= std::max(kSmallL, kSmallLR); ++L)
+  for (int L = 0; L <= kPairSmallMaxL; ++L)
     pair_upto_[L] = static_cast<int>(std::count_if(pairs_.begin(), pairs_.end(), [&](const auto& ab) {
       return lsum(ab) <= L;
     }));

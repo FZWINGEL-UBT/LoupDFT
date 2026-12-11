@@ -3498,9 +3498,21 @@ PBE) on the native engine, then compute the shieldings: ORCA's `! PBE0 pcSseg-2 
     ala4 (43 atoms, nao 1064):    SCF 26.2 s (DF build 7.0), gradient 23.3 s: 1e 0.84, J/K 18.1, XC 4.4
   (11 Dec 2026 ~16:40 CET.) An optimisation step reuses the orbitals, so its SCF is 4-7 cycles: one step is
   about one gradient plus half a cold SCF.
-- Tests: tests/test_gto_grad.py (FD for HF/LDA/PBE/PBE0, PySCF DF comparisons, coarse/FP32 path, a water
-  optimisation); with test_gto_integrals and test_molecular_nmr 42 passed on 05f31db (leeloo).
+- Merged `main` (`0e6440b`, 11 Dec 2026): updated `GtoDf::grad_jk` for Cholesky `W = L^-1` (`w_` stores `W^T`:
+  `BC'` uses `'N', 'T'` with `w_`, matching `giao_jk`) and for `work_host_`, split `B`, and `direct_` memory
+  modes (`ala4` runs in `work_host` + split `B` `1652/1989` on a 16 GB RTX A4000); PySCF DF-RKS gradients
+  agree to <= 9.3e-9 Eh/Bohr (`pbe0/pcseg-1`, `pbe/cc-pvdz`, `hf/cc-pvdz`).
+- `coulomb_3c_ip` one-thread-per-triple small-L kernel (`kSmallLIp = 4`, 85% of triples, 18 I entries/axis via
+  in-place HRR, `coulomb_3c_ip_small_kernel`) vs warp-only baseline on `coraline` (RTX A4000 16 GB, `sm_86`,
+  PBE0/pcSseg-2, 2 reps; gradient parity <= 9.7e-13 Eh/Bohr):
+    caffeine (nao 644):  int3c_ip 3.47/3.49 -> 2.18/2.19 s (1.59x), grad_jk 4.82/4.83 -> 3.52/3.54 s,
+                         grad 6.70/6.68 -> 5.41/5.37 s
+    ala4 (nao 1064):     int3c_ip 11.19/11.28 -> 6.68/6.70 s (1.68x), grad_jk 17.65/17.76 -> 13.15/13.18 s,
+                         grad 22.73/22.92 -> 18.24/18.23 s
+- Tests: tests/test_gto_grad.py (FD for HF/LDA/PBE/PBE0, PySCF DF comparisons, coarse/FP32 path, water
+  optimisation, Cholesky/eigh W and `work_host`/`host_b`/`direct` modes); with test_gto_integrals and
+  test_molecular_nmr 50 passed on `coraline` (`sm_86`); HIP build (`gfx90a,gfx942,gfx1100`) compiles cleanly.
 - Crystals: periodic, so the plane-wave code (forces, stress, GIPAW via System.nmr) is the route: an ASE
   cell filter over the plane-wave calculator, then System.nmr. Follow-up.
-- Open: grad_jk is 70% of a gradient (the warp kernel for every triple, also the small ones: a
-  one-thread-per-triple ip kernel); the 1e terms on the CPU; geomeTRIC (internal coordinates) when installed.
+- Open: remaining `coulomb_3c_ip` warp kernel for `l_a + l_b + l_c >= 5` (`to_sph` / `gamma` / `bcp` also
+  ~4 s on ala4); the 1e terms on the CPU; geomeTRIC (internal coordinates) when installed.

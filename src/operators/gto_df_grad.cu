@@ -199,14 +199,14 @@ void GtoDf::grad_jk(const double* x, int ncol, double hyb, double* h_ao, double*
     int s1 = s0, cb = 0;
     while (s1 < aux_.nshell && cb + ncart_l(aux_h_.shells[s1].l) <= cmax) cb += ncart_l(aux_h_.shells[s1++].l);
     LDFT_REQUIRE(s1 > s0, "gto: arena too small for one auxiliary shell (gradient)");
-    block_triples(s0, s1, tr, kSmallLR);  // order only: coulomb_3c_ip runs every triple in the warp kernel
+    const int nsmall = block_triples(s0, s1, tr, kSmallLIp);
     dev_.upload(d_tr, tr.data(), tr.size() * sizeof(Triple));
     if (pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2)
       for (int o = 0; o < 3; ++o) dev_.zero(xc3 + o * sblk, sxc * cb * sizeof(double));
     pt.mark("setup");
     double* const outs[3] = {xc3 - c0 * sxc, xc3 + sblk - c0 * sxc, xc3 + 2 * sblk - c0 * sxc};
     coulomb_3c_ip(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, static_cast<int>(tr.size()), outs, 1, nco,
-                  sxc, true);
+                  sxc, true, nsmall);
     pt.mark("int3c_ip");
     int p0 = 0, p1 = 0;
     for (int s = 0; s < s1; ++s) {

@@ -56,6 +56,18 @@ LDFT_HD constexpr int small_max_elements(int L) {
   return m;
 }
 
+// The largest (la + 1)(lb + 2)(lc + 1) with la + lb + lc <= L (1-D I table per axis in small_ip).
+LDFT_HD constexpr int small_max_i(int L) {
+  int m = 1;
+  for (int a = 0; a <= L; ++a)
+    for (int b = 0; a + b <= L; ++b)
+      for (int c = 0; a + b + c <= L; ++c) {
+        const int n = (a + 1) * (b + 2) * (c + 1);
+        if (n > m) m = n;
+      }
+  return m;
+}
+
 struct Outs {
   double* p[4];
 };
@@ -458,14 +470,148 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_ip_kernel(const Shell*
   }
 }
 
+// One thread per triple for l_a + l_b + l_c <= kL (kSmallLIp = 4: at most 54 elements, 18 I entries/axis).
+template <bool kWithB, int kL>
+__global__ __launch_bounds__(128) void coulomb_3c_ip_small_kernel(const Shell* shells, const double* exps,
+                                                                  const double* coefs, const double* rys,
+                                                                  const Triple* triples, int ntriples, Outs outs,
+                                                                  i64 sa, i64 sb, i64 sc) {
+  constexpr int kE = kL + 2;  // e up to la + lb + 1 <= kL + 1
+  constexpr int kF = kL + 1;  // f up to lc <= kL
+  constexpr int kMaxEl = small_max_elements(kL);
+  constexpr int kMaxI = small_max_i(kL);
+  constexpr int kRoots = (kL + 1) / 2 + 1;
+  constexpr int kNo = kWithB ? 6 : 3;
+  const int t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= ntriples) return;
+  const Triple tr = triples[t];
+  const Shell A = shells[tr.a], B = shells[tr.b], C = shells[tr.c];
+  const int la = A.l, lb = B.l, lc = C.l;
+  const int na = ncart(la), nb = ncart(lb), nc = ncart(lc);
+  const int lbt = lb + 1, E = la + lbt, nr = (E + lc) / 2 + 1;
+  const int sa1 = la + 1, sab = sa1 * (lbt + 1);
+  const double AB[3] = {A.center[0] - B.center[0], A.center[1] - B.center[1], A.center[2] - B.center[2]};
+  const double ab2 = AB[0] * AB[0] + AB[1] * AB[1] + AB[2] * AB[2];
+  const double fac = A.fac * B.fac * C.fac;
+  double acc[kNo][kMaxEl];
+#pragma unroll
+  for (int o = 0; o < kNo; ++o)
+#pragma unroll
+    for (int e = 0; e < kMaxEl; ++e) acc[o][e] = 0.0;
+  double I[3][kMaxI];
+  double g[kE * kF];
+  for (int ia_ = 0; ia_ < A.nprim; ++ia_)
+    for (int ib_ = 0; ib_ < B.nprim; ++ib_) {
+      const double al = exps[A.prim + ia_], be = exps[B.prim + ib_], p = al + be;
+      const double kab = exp(-al * be / p * ab2) * coefs[A.prim + ia_] * coefs[B.prim + ib_];
+      if (fabs(kab * fac) < kPairCut) continue;
+      const double al2 = 2.0 * al, be2 = 2.0 * be;
+      double P[3], PA[3];
+      for (int x = 0; x < 3; ++x) {
+        P[x] = (al * A.center[x] + be * B.center[x]) / p;
+        PA[x] = P[x] - A.center[x];
+      }
+      for (int ic_ = 0; ic_ < C.nprim; ++ic_) {
+        const double q = exps[C.prim + ic_];
+        double PC[3], pc2 = 0.0;
+        for (int x = 0; x < 3; ++x) {
+          PC[x] = P[x] - C.center[x];
+          pc2 += PC[x] * PC[x];
+        }
+        const double rho = p * q / (p + q), T = rho * pc2;
+        const double pref = 2.0 * 17.493418327624862 / (p * q * sqrt(p + q)) * kab * coefs[C.prim + ic_] * fac;
+        for (int r = 0; r < kRoots; ++r) {
+          if (r >= nr) break;
+          const double u = rys_value(rys, nr, T, r), w = rys_value(rys, nr, T, nr + r);
+          const double b00 = 0.5 * u / (p + q), b10 = 0.5 * (1.0 - rho * u / p) / p,
+                       b01 = 0.5 * (1.0 - rho * u / q) / q;
+          for (int x = 0; x < 3; ++x) {
+            const double c00 = PA[x] - rho / p * u * PC[x], c00p = rho / q * u * PC[x];
+            g[0] = x == 0 ? w * pref : 1.0;
+            if (E >= 1) g[1] = c00 * g[0];
+            for (int e = 1; e < E; ++e) g[e + 1] = c00 * g[e] + e * b10 * g[e - 1];
+            for (int f = 0; f < lc; ++f)
+              for (int e = 0; e <= E; ++e) {
+                double v = c00p * g[e + kE * f];
+                if (f) v += f * b01 * g[e + kE * (f - 1)];
+                if (e) v += e * b00 * g[e - 1 + kE * f];
+                g[e + kE * (f + 1)] = v;
+              }
+            const double d = AB[x];
+            for (int f = 0; f <= lc; ++f) {
+              double* tf = g + kE * f;
+              for (int a = 0; a <= la; ++a) I[x][a + sab * f] = tf[a];
+              for (int b = 1; b <= lbt; ++b) {
+                for (int a = 0; a <= E - b; ++a) tf[a] = tf[a + 1] + d * tf[a];
+                for (int a = 0; a <= la; ++a) I[x][a + sa1 * b + sab * f] = tf[a];
+              }
+            }
+          }
+          int el = 0;
+          for (int ia_i = la; ia_i >= 0; --ia_i)
+            for (int ia_j = la - ia_i; ia_j >= 0; --ia_j) {
+              const int pa[3] = {ia_i, ia_j, la - ia_i - ia_j};
+              for (int ib_i = lb; ib_i >= 0; --ib_i)
+                for (int ib_j = lb - ib_i; ib_j >= 0; --ib_j) {
+                  const int pb[3] = {ib_i, ib_j, lb - ib_i - ib_j};
+                  for (int ic_i = lc; ic_i >= 0; --ic_i)
+                    for (int ic_j = lc - ic_i; ic_j >= 0; --ic_j, ++el) {
+                      const int pc[3] = {ic_i, ic_j, lc - ic_i - ic_j};
+                      double v[3], da[3], db[3];
+                      for (int x = 0; x < 3; ++x) {
+                        const double* Tx = I[x];
+                        const int i0 = pa[x] + sa1 * pb[x] + sab * pc[x];
+                        const double val = Tx[i0], up = Tx[i0 + sa1];
+                        v[x] = val;
+                        da[x] = al2 * (up - AB[x] * val) - (pa[x] ? pa[x] * Tx[i0 - 1] : 0.0);
+                        if (kWithB) db[x] = be2 * up - (pb[x] ? pb[x] * Tx[i0 - sa1] : 0.0);
+                      }
+                      acc[0][el] += da[0] * v[1] * v[2];
+                      acc[1][el] += v[0] * da[1] * v[2];
+                      acc[2][el] += v[0] * v[1] * da[2];
+                      if (kWithB) {
+                        acc[kNo > 3 ? 3 : 0][el] += db[0] * v[1] * v[2];
+                        acc[kNo > 4 ? 4 : 0][el] += v[0] * db[1] * v[2];
+                        acc[kNo > 5 ? 5 : 0][el] += v[0] * v[1] * db[2];
+                      }
+                    }
+                }
+            }
+        }
+      }
+    }
+  int el = 0;
+  for (int ia = 0; ia < na; ++ia)
+    for (int ib = 0; ib < nb; ++ib)
+      for (int ic = 0; ic < nc; ++ic, ++el) {
+        const i64 fa = A.cart + ia, fb = B.cart + ib, fc = C.cart + ic;
+        for (int o = 0; o < 3; ++o) {
+          outs.p[o][fa * sa + fb * sb + fc * sc] = acc[o][el];
+          if (kWithB) outs.p[o][fb * sa + fa * sb + fc * sc] = acc[kNo > 3 ? 3 + o : 0][el];
+        }
+      }
+}
+
 }  // namespace
 
 void coulomb_3c_ip(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
-                   const Triple* triples, int ntriples, double* const out[3], i64 sa, i64 sb, i64 sc, bool with_b) {
+                   const Triple* triples, int ntriples, double* const out[3], i64 sa, i64 sb, i64 sc, bool with_b,
+                   int nsmall) {
   if (ntriples <= 0) return;
   Outs o{{out[0], out[1], out[2], nullptr}};
-  const int blocks = (ntriples + kWarps - 1) / kWarps;
-  coulomb_3c_ip_kernel<<<blocks, 32 * kWarps, 0, dev.stream()>>>(shells, exps, coefs, rys, triples, ntriples, o, sa,
+  if (nsmall > 0) {
+    if (with_b)
+      coulomb_3c_ip_small_kernel<true, kSmallLIp><<<(nsmall + 127) / 128, 128, 0, dev.stream()>>>(
+          shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc);
+    else
+      coulomb_3c_ip_small_kernel<false, kSmallLIp><<<(nsmall + 127) / 128, 128, 0, dev.stream()>>>(
+          shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc);
+    LDFT_CUDA(gpuGetLastError());
+  }
+  const int rest = ntriples - nsmall;
+  if (rest <= 0) return;
+  const int blocks = (rest + kWarps - 1) / kWarps;
+  coulomb_3c_ip_kernel<<<blocks, 32 * kWarps, 0, dev.stream()>>>(shells, exps, coefs, rys, triples + nsmall, rest, o, sa,
                                                                  sb, sc, with_b);
   LDFT_CUDA(gpuGetLastError());
 }
