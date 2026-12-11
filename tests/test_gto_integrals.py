@@ -334,3 +334,30 @@ def test_memory_modes_match_device(env, monkeypatch):
     assert fit.work_host == (env.get("LOUPDFT_GTO_HOST_WORK") == "1")
     for r, t in zip(ref, run(fit)):
         np.testing.assert_allclose(t, r, atol=1e-11 * np.abs(r).max() + 1e-14)
+
+
+def test_local_exchange_matches_full():
+    """Exchange with Cholesky-localized occupied orbitals and AO domains (opt-in k_local): exact with complete
+    domains, close at 1e-6, FP32 path, and the same SCF energy."""
+    from pyscf import gto
+
+    from loupdft.gto_scf import NativeRKS
+
+    mol = gto.M(atom="O 0 0 0; H 0 0.76 0.59; H 0 -0.76 0.59; O 0 0 4.0; H 0 0.76 4.59; H 0 -0.76 4.59",
+                basis="cc-pvdz", verbose=0)
+    ref = NativeRKS(mol, xc="pbe0", auxbasis="cc-pvdz-jkfit", grid_level=2)
+    e_ref = ref.kernel()
+    co = ref.mo_coeff[:, ref.mo_occ > 0]
+    k = ref.fit.get_k_factors(co)
+    for group in (1, 3, 8):
+        kl = ref.fit.get_k_local(co, 1e-14, group)
+        np.testing.assert_allclose(kl, k, atol=1e-11 * np.abs(k).max())
+    kl = ref.fit.get_k_local(co, 1e-6, 2)
+    assert np.abs(kl - k).max() < 1e-4 * np.abs(k).max()
+    ref.fit.set_k_single(True)
+    k32 = ref.fit.get_k_local(co, 1e-14, 3)
+    ref.fit.set_k_single(False)
+    assert np.abs(k32 - k).max() < 1e-5 * np.abs(k).max()
+    mf = NativeRKS(mol, xc="pbe0", auxbasis="cc-pvdz-jkfit", grid_level=2, k_local=1e-10)
+    e = mf.kernel()
+    assert mf.converged and abs(e - e_ref) < 1e-8
