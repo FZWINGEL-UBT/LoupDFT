@@ -286,7 +286,7 @@ void GtoDf::build(const std::vector<double>& w) {
   }
   // B <- B_raw W^T, in chunks of pair rows
   const i64 room2 = static_cast<i64>(ar.capacity() - ar.used()) / 8 - 1024;
-  const i64 nr = std::min<i64>(np, std::max<i64>(1, room2 / nau));
+  const i64 nr = std::min<i64>(np, std::max<i64>(1, room2 / (4 * static_cast<i64>(nau))));  // room for gemm_f64
   double* t = ar.alloc<double>(nr * nau);
   for (i64 r0 = 0; r0 < np; r0 += nr) {
     const i64 m = std::min(nr, np - r0);
@@ -334,7 +334,7 @@ void GtoDf::exchange(const double* x, const double* y, int ncol, double* k) {
   const i64 ub = static_cast<i64>(ns) * pblk_;  // rows of one unpacked block: (m, p)
   double* u = ar.alloc<double>(ub * ns);
   const i64 room = static_cast<i64>(ar.capacity() - ar.used()) / 8 - 1024;
-  const int cc = static_cast<int>(std::min<i64>(ncol, std::max<i64>(1, room / (2 * ub))));
+  const int cc = static_cast<int>(std::min<i64>(ncol, std::max<i64>(1, room / (4 * ub))));  // half: gemm_f64 work
   double* bx = ar.alloc<double>(ub * cc);
   double* by = (x == y) ? bx : ar.alloc<double>(ub * cc);
   for (int p0 = 0; p0 < nau; p0 += pblk_) {
@@ -421,7 +421,7 @@ void GtoDf::exchange_right(const double* x, int nset, double* k, bool anti) {
   const i64 ub = static_cast<i64>(ns) * pblk_, nn = static_cast<i64>(ns) * ns;
   double* u = ar.alloc<double>(ub * ns);
   const i64 room = static_cast<i64>(ar.capacity() - ar.used()) / 8 - 1024;
-  const int sb = static_cast<int>(std::min<i64>(nset, std::max<i64>(1, room / (ub * nc))));
+  const int sb = static_cast<int>(std::min<i64>(nset, std::max<i64>(1, room / (2 * ub * nc))));  // gemm_f64 work
   double* bx = ar.alloc<double>(ub * nc * sb);
   dev_.zero(k, nset * nn * sizeof(double));
   for (int p0 = 0; p0 < nau; p0 += pblk_) {
@@ -480,13 +480,14 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
       gemm(dev_, 'N', 'N', rows, nocc, ns, 1.0, u, rows, co, ns, 0.0, bc + static_cast<i64>(p0) * ns,
            static_cast<int>(blk));
     }
-    gemm_batched(dev_, 'N', 'N', ns, nau, nau, 1.0, bc, ns, blk, w_, nau, 0, 0.0, bw, ns, blk, nocc);
-    const double* bwc = bw;
-    double* out = bcp;
-    parallel_for(dev_, blk * nocc, [=] __device__(i64 i) {  // i = m + o ns + P ns nocc
-      const i64 m = i % ns, o = (i / ns) % nocc, P = i / (static_cast<i64>(ns) * nocc);
-      out[i] = bwc[m + P * ns + o * blk];
+    // bw[m + o ns + R ns nocc] = bc[m + R ns + o blk]; then BC' = bw W (one product, rows (m, o))
+    const double* bcc = bc;
+    parallel_for(dev_, blk * nocc, [=] __device__(i64 i) {
+      const i64 m = i % ns, o = (i / ns) % nocc, R = i / (static_cast<i64>(ns) * nocc);
+      bw[i] = bcc[m + R * ns + o * blk];
     });
+    gemm(dev_, 'N', 'N', static_cast<int>(sbc), nau, nau, 1.0, bw, static_cast<int>(sbc), w_, nau, 0.0, bcp,
+         static_cast<int>(sbc));
   }
   pt.mark("bcp");
   double* rn = ar.alloc<double>(3LL * ns);
