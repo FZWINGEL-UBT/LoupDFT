@@ -3574,3 +3574,20 @@ through `wave_gemm(dev_, false, ...)` so Davidson also gets both split Gram prod
 `profile=0`) verify engagement in `tests/test_multi_gpu.py`. Verified on leto (27/27 `test_multi_gpu.py`
 in 17.9 s; 277 passed, 2 skipped in 531.9 s across the single-GPU solver/operator/forces/NMR regression
 subset) and full HIP fat-library build (`gfx90a,gfx942,gfx1100`, zero errors).
+
+**11 Dec 2026 (17:46 CET): Modal 4×A100-SXM4-80GB run postmortem and bundle fixes (`ap-UZdOWqupTJ3sfD1mI0yAyf`, $9.12).**
+The first multi-GPU Modal run (`exit: 124`, 2700 s timeout) failed in <4 s across all 25 NCCL tests, 5 peer
+tests, and 9 `mgpu_bench.py` runs (`si64_k`, `quartz_nmr`, `si216_gamma` on 1/2/4 GPUs) from three causes,
+leaving no valid multi-GPU scaling numbers:
+1. `lib/sm_80/libloupdft.so` built on WSL (Ubuntu 24.04, GCC 13 / glibc 2.39) required `GLIBCXX_3.4.31` and
+   `GLIBC_2.38` (`__isoc23_{sscanf,strtol,strtoll,strtoul}`, plus `arc4random@GLIBC_2.36`), missing in the
+   Modal Debian container; fixed in `tools/modal_mgpu_pack.sh` by linking static hidden `libstdc++`/`libgcc`
+   (`-static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL`) plus `libglibc_compat.a` `--wrap` shims to
+   `GLIBC_2.2.5`/`getrandom@GLIBC_2.25` and an upfront `readelf -V` check (`<= GLIBC_2.35`, zero `GLIBCXX_`).
+2. `tests/test_nmr.py` (`from tests import util`) and `quartz_nmr` (`from tests import test_nmr`) were
+   shadowed by `/usr/local/lib/python3.10/site-packages/tests/__init__.py` (PEP 420 regular package beats
+   namespace directory); fixed in `tools/modal_mgpu_job.sh` by creating `$PWD/tests/__init__.py` in the
+   unpacked bundle, prepending `$PWD` to `sys.path`, and adding an upfront `.so` + `tests.util` smoke check.
+3. An unkilled background `nvidia-smi` loop in `tools/modal_mgpu_job.sh` held the runner pipe open for 45 min
+   after the errors; fixed with `</dev/null >/dev/null 2>&1` and an `EXIT` `trap` killing `$MON_PID`.
+Awaiting owner approval before any Modal rerun.

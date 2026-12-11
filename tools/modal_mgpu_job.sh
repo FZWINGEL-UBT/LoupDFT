@@ -5,8 +5,11 @@
 set -u
 cc=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1)
 case $cc in 8.*) arch=sm_80;; 9.*) arch=sm_90;; *) echo "no build for $cc"; exit 3;; esac
-export LOUPDFT_LIB=$PWD/lib/$arch/libloupdft.so LOUPDFT_PSEUDO_DIR=$PWD/pseudo PYTHONPATH=$PWD
+export LOUPDFT_LIB=$PWD/lib/$arch/libloupdft.so LOUPDFT_PSEUDO_DIR=$PWD/pseudo
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1
+# Ensure local tests/ is a regular package so site-packages/tests/__init__.py cannot shadow `from tests import ...`
+[ -f "$PWD/tests/__init__.py" ] || : > "$PWD/tests/__init__.py"
 # the CUDA libraries (cuFFT, cuBLAS, cuSOLVER, NCCL) of the image's nvidia-* wheels
 SP=$(python -c "import site; print(site.getsitepackages()[0])")
 LIBS=$(find "$SP/nvidia" -name "lib*.so*" -printf "%h\n" 2>/dev/null | sort -u | tr '\n' ':')
@@ -16,12 +19,14 @@ nvidia-smi > "$OUT/nvidia-smi.txt"
 nvidia-smi topo -m > "$OUT/topo.txt" 2>&1
 ngpu=$(nvidia-smi --query-gpu=name --format=csv,noheader | wc -l)
 echo "gpus $ngpu arch $arch nccl $(find "$SP/nvidia" -name 'libnccl.so*' | head -1)" | tee "$OUT/env.txt"
-( while true; do nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv,noheader >> "$OUT/gpu.log"; sleep 5; done ) &
-LOUPDFT_TEST_GPUS2=0,1 LOUPDFT_TEST_GPUS3=0,1,2 timeout 900 python -m pytest -q -p no:cacheprovider \
-  tests/test_multi_gpu.py > "$OUT/tests_nccl.log" 2>&1
+# Upfront smoke check: fail fast if libloupdft.so cannot load or site-packages/tests shadows repo tests/
+python -c "import sys; sys.path.insert(0, '$PWD'); import tests.util, tests.test_nmr, loupdft._lib; assert tests.util.__file__.startswith('$PWD/tests/') and tests.test_nmr.__file__.startswith('$PWD/tests/'), (tests.util.__file__, tests.test_nmr.__file__); loupdft._lib.lib()" || exit 1
+( while true; do nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv,noheader >> "$OUT/gpu.log"; sleep 5; done ) </dev/null >/dev/null 2>&1 &
+MON_PID=$!
+trap 'kill "$MON_PID" 2>/dev/null || true; wait "$MON_PID" 2>/dev/null || true' EXIT
+LOUPDFT_TEST_GPUS2=0,1 LOUPDFT_TEST_GPUS3=0,1,2 timeout 900 python -c "import sys; sys.path.insert(0, '$PWD'); import pytest; raise SystemExit(pytest.main(['-q', '-p', 'no:cacheprovider', 'tests/test_multi_gpu.py']))" > "$OUT/tests_nccl.log" 2>&1
 echo "tests (nccl): $(tail -1 "$OUT/tests_nccl.log")"
-LOUPDFT_NCCL=0 LOUPDFT_TEST_GPUS2=0,1 LOUPDFT_TEST_GPUS3=0,1,2 timeout 900 python -m pytest -q -p no:cacheprovider \
-  tests/test_multi_gpu.py -k "si_sym or sio_real or nmr_group_matches" > "$OUT/tests_peer.log" 2>&1
+LOUPDFT_NCCL=0 LOUPDFT_TEST_GPUS2=0,1 LOUPDFT_TEST_GPUS3=0,1,2 timeout 900 python -c "import sys; sys.path.insert(0, '$PWD'); import pytest; raise SystemExit(pytest.main(['-q', '-p', 'no:cacheprovider', 'tests/test_multi_gpu.py', '-k', 'si_sym or sio_real or nmr_group_matches']))" > "$OUT/tests_peer.log" 2>&1
 echo "tests (peer): $(tail -1 "$OUT/tests_peer.log")"
 counts="1,2"
 [ "$ngpu" -ge 4 ] && counts="1,2,4"
