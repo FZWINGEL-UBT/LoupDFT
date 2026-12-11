@@ -19,8 +19,14 @@ class OnHomeGpu {
   explicit OnHomeGpu(const System& sys) {
     if (sys.params.gpus.empty()) return;
     const int home = sys.home_gpu();
-    if (home < 0 || gpuGetDevice(&prev_) != gpuSuccess || prev_ == home) return;
-    if (gpuSetDevice(home) == gpuSuccess) set_ = true;
+    if (home < 0) return;
+    LDFT_CUDA(gpuGetDevice(&prev_));
+    if (prev_ == home) return;
+    int count;
+    LDFT_CUDA(gpuGetDeviceCount(&count));
+    LDFT_REQUIRE(home < count, "gpus: invalid GPU ordinal " << home);
+    LDFT_CUDA(gpuSetDevice(home));
+    set_ = true;
   }
   ~OnHomeGpu() {
     if (set_) (void)gpuSetDevice(prev_);
@@ -61,8 +67,15 @@ ldft_system* ldft_system_new(void) {
 
 void ldft_system_free(ldft_system* s) {
   if (!s) return;
-  OnHomeGpu on(s->sys);
+  if (!s->sys.dev) {
+    delete s;
+    return;
+  }
+  int prev = 0;
+  const bool restore = !s->sys.params.gpus.empty() && gpuGetDevice(&prev) == gpuSuccess &&
+                       prev != s->sys.dev->id() && gpuSetDevice(s->sys.dev->id()) == gpuSuccess;
   delete s;
+  if (restore) (void)gpuSetDevice(prev);
 }
 
 int ldft_system_set_cell(ldft_system* s, const double* cell) {

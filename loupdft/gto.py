@@ -98,21 +98,43 @@ class DensityFit:
         mode = os.environ.get("LOUPDFT_GTO_HOST_B", "auto")
         hw_env = os.environ.get("LOUPDFT_GTO_HOST_WORK", "auto")
         dir_env = os.environ.get("LOUPDFT_GTO_DIRECT", "auto")
-        free = ctypes.c_double()
-        total = ctypes.c_double()
-        check(lib().ldft_gpu_mem_info(ctypes.byref(free), ctypes.byref(total)))
-        room = free.value * 2 ** 30 - max(2 ** 30, 0.1 * total.value * 2 ** 30) - grid_gib * 2 ** 30
         self._keep = (si, sd, e, c, ai, ad, ae, ac, c2s, a2s)
         from .gto_mgpu import create_mgpu_handle, parse_gpus
         gpu_list = parse_gpus(gpus)
-        self.gpus = gpu_list if len(gpu_list) > 1 else None
-        if self.gpus is not None:
+        self.gpus = gpu_list
+        if len(gpu_list) <= 1:
+            free, total = ctypes.c_double(), ctypes.c_double()
+            check(lib().ldft_gpu_mem_info_on(gpu_list[0] if gpu_list else -1, ctypes.byref(free), ctypes.byref(total)))
+            room = free.value * 2 ** 30 - max(2 ** 30, 0.1 * total.value * 2 ** 30) - grid_gib * 2 ** 30
+
+            def create_single(rdom=0.0, pcut=0.0):
+                h = ctypes.c_void_p()
+                args = (len(si), _ptr(si, "i"), _ptr(sd), _ptr(e), _ptr(c), _ptr(c2s), self.nao,
+                        len(ai), _ptr(ai, "i"), _ptr(ad), _ptr(ae), _ptr(ac), _ptr(a2s), self.naux,
+                        ctypes.c_double(arena_gib))
+                local = fit_method == "local"
+                if gpu_list or local:
+                    args += (ctypes.c_double(rdom), ctypes.c_double(pcut), ctypes.c_double(lindep))
+                if gpu_list:
+                    check(lib().ldft_gto_create_on(gpu_list[0], int(local), *args, ctypes.byref(h)))
+                else:
+                    create = lib().ldft_gto_create_local if local else lib().ldft_gto_create
+                    check(create(*args, ctypes.byref(h)))
+                return h
+
+        if len(gpu_list) > 1:
+            if (mode not in ("auto", "", "0") or hw_env not in ("auto", "0") or dir_env not in ("auto", "0")
+                    or os.environ.get("LOUPDFT_GTO_B_DEVICE_GIB")):
+                raise ValueError("multi-GPU GTO requires device-resident B and work arrays; "
+                                 "host, direct and B_DEVICE_GIB placement options are unsupported")
+            if ldf_rdom is not None or ldf_pcut is not None:
+                raise ValueError("multi-GPU GTO does not support local DF options")
             if self.fit_method != "dense":
                 raise NotImplementedError("multi-GPU GTO currently supports fit_method='dense' (and k_method='cosx')")
             self.direct = False
             self.work_host = False
             self.b_device_cols = self.naux
-            self._h = create_mgpu_handle(mol, auxmol, self.gpus, si, sd, e, c, c2s, ai, ad, ae, ac, a2s,
+            self._h = create_mgpu_handle(mol, self.gpus, si, sd, e, c, c2s, ai, ad, ae, ac, a2s,
                                          arena_gib=arena_gib, grid_gib=grid_gib)
         elif self.fit_method == "local":
             # local DF (single GPU)
@@ -145,13 +167,7 @@ class DensityFit:
             if arena_gib is None:
                 max_arena = max(1.0 * 2 ** 30, room - c_est - (0.0 if self.work_host else hy_bytes))
                 arena_gib = min(arena_need, max_arena) / 2 ** 30
-            h = ctypes.c_void_p()
-            check(lib().ldft_gto_create_local(
-                len(si), _ptr(si, "i"), _ptr(sd), _ptr(e), _ptr(c), _ptr(c2s), self.nao,
-                len(ai), _ptr(ai, "i"), _ptr(ad), _ptr(ae), _ptr(ac), _ptr(a2s), self.naux,
-                ctypes.c_double(arena_gib), ctypes.c_double(rdom_bohr), ctypes.c_double(pcut),
-                ctypes.c_double(lindep), ctypes.byref(h)))
-            self._h = h
+            self._h = create_single(rdom_bohr, pcut)
             if self.work_host:
                 check(lib().ldft_gto_set_work_host(self._h, 1))
             if os.environ.get("LOUPDFT_GTO_PROFILE"):
@@ -192,11 +208,7 @@ class DensityFit:
                 work = max(base + 2.0 ** 30, 0.9 * room)
             if arena_gib is None:
                 arena_gib = (work + col * (0 if self.direct else self.b_device_cols)) / 2 ** 30 + grid_gib
-            h = ctypes.c_void_p()
-            check(lib().ldft_gto_create(len(si), _ptr(si, "i"), _ptr(sd), _ptr(e), _ptr(c), _ptr(c2s), self.nao,
-                                        len(ai), _ptr(ai, "i"), _ptr(ad), _ptr(ae), _ptr(ac), _ptr(a2s), self.naux,
-                                        ctypes.c_double(arena_gib), ctypes.byref(h)))
-            self._h = h
+            self._h = create_single()
             if self.direct:
                 check(lib().ldft_gto_set_direct(self._h, 1))
             if self.work_host:
@@ -259,6 +271,19 @@ class DensityFit:
         buf = ctypes.create_string_buffer(32)
         check(lib().ldft_gto_mgpu_backend(self._h, buf, 32))
         return buf.value.decode()
+
+    @property
+    def gpu_layout(self):
+        """Actual rank placement and sizes of the current auxiliary and point partitions."""
+        import ctypes
+        from ._lib import check, lib
+        keys = ("gpu", "fitted", "raw", "grid", "cosx")
+        ranks = []
+        for r in range(max(1, len(self.gpus))):
+            values = [ctypes.c_int() for _ in keys]
+            check(lib().ldft_gto_rank_layout(self._h, r, *(ctypes.byref(v) for v in values)))
+            ranks.append(dict(zip(keys, (v.value for v in values))))
+        return dict(backend=self.mgpu_backend, ranks=ranks)
 
     def defer_j(self, dm):
         """Starts J of dm for take_j after the next K call (split mode: J rides on that K's pass over the host

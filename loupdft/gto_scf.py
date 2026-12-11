@@ -69,7 +69,12 @@ class NativeRKS:
         # opt-in: local density fitting (sparse 3c tensor, O(N^2) memory; env LOUPDFT_GTO_FIT=local)
         self.fit_method = fit_method if fit_method is not None else os.environ.get("LOUPDFT_GTO_FIT", "dense")
         self.ldf_rdom, self.ldf_pcut = ldf_rdom, ldf_pcut
-        self.gpus = gpus
+        from .gto_mgpu import parse_gpus
+        self.gpus = parse_gpus(gpus)
+        if self.k_local and (len(self.gpus) > 1 or self.k_method == "cosx" or self.fit_method != "dense"):
+            raise ValueError("k_local requires single-GPU dense DF exchange")
+        if len(self.gpus) > 1 and cosx_grid_level is not None and self.k_method != "cosx":
+            raise ValueError("cosx_grid_level requires k_method='cosx'")
         # after the single phase: K = K(C_r) (double, once) + single-precision K of the change (see _k_of)
         self._kref = None
         self._kref_pending = False

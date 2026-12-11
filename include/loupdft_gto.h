@@ -31,6 +31,14 @@ int ldft_gto_create_mgpu(int nshell, const int* shell_int, const double* shell_d
                          const double* aux_dbl, const double* aux_exps, const double* aux_coefs,
                          const double* aux_c2s, int naux, double arena_gib, const char* gpus, ldft_gto** out);
 int ldft_gto_mgpu_backend(ldft_gto* g, char* buf, int n);
+/* Single GPU with explicit ordinal (local != 0: sparse fit). Restores the calling thread's device. */
+int ldft_gto_create_on(int gpu, int local, int nshell, const int* shell_int, const double* shell_dbl,
+                       const double* exps, const double* coefs, const double* c2s, int nao, int nauxshell,
+                       const int* aux_int, const double* aux_dbl, const double* aux_exps, const double* aux_coefs,
+                       const double* aux_c2s, int naux, double arena_gib, double rdom_bohr, double pair_cut,
+                       double lindep, ldft_gto** out);
+int ldft_gpu_mem_info_on(int gpu, double* free_gib, double* total_gib);
+int ldft_gto_rank_layout(ldft_gto* g, int rank, int* gpu, int* fitted, int* raw, int* grid, int* cosx);
 void ldft_gto_free(ldft_gto* g);
 /* The auxiliary metric (P|Q), naux x naux. */
 int ldft_gto_metric(ldft_gto* g, double* out);

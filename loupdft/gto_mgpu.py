@@ -1,55 +1,111 @@
-"""Multi-GPU coordination helpers for the native Gaussian engine (PLAN.md section 15.1, stage D)."""
+"""Multi-GPU coordination for the native Gaussian engine (PLAN.md section 15.1, stage D)."""
 
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 from collections import Counter
+from numbers import Integral
+
+_GIB = 1 << 30
 
 
 def parse_gpus(gpus) -> list[int]:
-    """Parse GPU specification (None, int, list/tuple of ints, or '0,1,...') -> list of GPU ordinals."""
+    """None consults LOUPDFT_GTO_GPUS. Integers are counts; lists and strings are ordinals."""
     if gpus is None:
-        env = os.environ.get("LOUPDFT_GTO_GPUS", "").strip()
-        if not env:
-            return []
-        gpus = env
-    if isinstance(gpus, int):
-        if gpus <= 1:
-            return []
+        gpus = os.environ.get("LOUPDFT_GTO_GPUS", "").strip()
+    if isinstance(gpus, Integral) and not isinstance(gpus, bool):
+        if not 0 <= gpus <= 1024:
+            raise ValueError("gpus: invalid rank count")
         return list(range(gpus))
-    if isinstance(gpus, (list, tuple)):
-        return [int(x) for x in gpus]
-    s = str(gpus).strip()
-    if not s:
-        return []
-    return [int(tok.strip()) for tok in s.split(",") if tok.strip()]
+    if isinstance(gpus, str):
+        if not gpus.strip():
+            return []
+        gpus = gpus.split(",")
+    if not isinstance(gpus, (list, tuple)):
+        raise ValueError("gpus must be a count or a list of GPU ordinals")
+    ids = []
+    for item in gpus:
+        if not isinstance(item, (str, Integral)) or isinstance(item, bool) or not str(item).strip().isdecimal():
+            raise ValueError(f"gpus: invalid GPU ordinal {item!r}")
+        gpu = int(item)
+        if gpu > 2**31 - 1:
+            raise ValueError(f"gpus: invalid GPU ordinal {gpu}")
+        ids.append(gpu)
+    return ids
 
 
-def create_mgpu_handle(mol, auxmol, gpu_list: list[int], si, sd, e, c, c2s, ai, ad, ae, ac, a2s,
-                       arena_gib=None, grid_gib=1.0):
-    """Allocate a multi-GPU ldft_gto handle with 1/G per-GPU arena sizing (safe for repeated ordinals)."""
+def _arena_limit(gpu_list, memory, peer_bytes):
+    """Common bytes per rank, with one driver reserve per card and staging per rank."""
+    limits = []
+    for gpu, copies in Counter(gpu_list).items():
+        free, total = memory[gpu]
+        limits.append((free - max(_GIB, total // 10)) // copies - peer_bytes)
+    return min(limits)
+
+
+def _partition(naux, ngpu, shells):
+    # Match the cyclic fitted P blocks and whole-shell raw Q ranges of GtoMgpu.
+    block = max(1, min(64, naux // (2 * ngpu)))
+    whole, tail = divmod(naux, ngpu * block)
+    fitted = [whole * block + min(block, max(0, tail - r * block)) for r in range(ngpu)]
+    nc = [(l + 1) * (l + 2) // 2 for l in shells]
+    total = sum(nc)
+    raw, end, at = [], 0, 0
+    for r in range(ngpu):
+        n = 0
+        while end < total * (r + 1) // ngpu:
+            end += nc[at]
+            n += nc[at] if total == naux else 2 * shells[at] + 1
+            at += 1
+        raw.append(n)
+    return fitted, raw, max(nc)
+
+
+def create_mgpu_handle(mol, gpu_list, si, sd, e, c, c2s, ai, ad, ae, ac, a2s, arena_gib=None, grid_gib=1.0):
     from ._lib import check, lib
     from .gto import _ptr
 
-    nao, naux = c2s.shape[1], a2s.shape[1]
+    nco, nao = c2s.shape
+    nca, naux = a2s.shape
     ngpu = len(gpu_list)
-    npair = nao * (nao + 1) // 2
+    if naux < ngpu:
+        raise ValueError("fewer auxiliary columns than GPU ranks")
+    fitted, raw, shell = _partition(naux, ngpu, ai[:, 0].tolist())
+    npair, nn = nao * (nao + 1) // 2, nao**2
     nocc = max(1, mol.nelectron // 2)
-    nloc_est = (naux + ngpu - 1) // ngpu + 64
-    b_bytes = 8.0 * nloc_est * npair
-    work_bytes = 2.0 * 8.0 * nao * nloc_est * nocc
-    base = 3.0 * min(2.0 ** 30, 8.0 * nloc_est * nao ** 2) + 8.0 * naux ** 2 * 2 + 2.5e8
-
-    free = ctypes.c_double()
-    total = ctypes.c_double()
-    check(lib().ldft_gpu_mem_info(ctypes.byref(free), ctypes.byref(total)))
-    max_dup = max(Counter(gpu_list).values())
-    room_per_rank = (free.value * 2 ** 30 - max(2 ** 30, 0.1 * total.value * 2 ** 30)) / max_dup
+    sbc = nao * nocc
+    unpack = float(os.environ.get("LOUPDFT_GTO_UNPACK_MB", "1024")) * 2**20
+    if not math.isfinite(unpack) or unpack <= 0 or not math.isfinite(grid_gib) or grid_gib < 0:
+        raise ValueError("invalid multi-GPU unpack or grid memory budget")
+    # Reserve each rank's B, W, right-factor cache and basis, then the largest live scratch phase.
+    # Grid chunks and integral blocks are not divisible by G; a rank must fit a whole shell.
+    pairs = len(si) * (len(si) + 1) // 2
+    per_c = 8 * (3 * nco**2 + nco * nao + 5 * nn + 3 * sbc) + 12 * pairs
+    metric = 12 * len(ai)**2 + 8 * (nca**2 + nca * naux + naux**2)
+    basis = 8 * (nco * nao + nca * naux + 2 * nn) + (64 << 20)
+    need = basis + metric
+    for p, q in zip(fitted, raw):
+        pb = min(p, 65535, max(1, int(unpack // (8 * nn))))
+        persistent = 8 * p * (npair + naux + sbc)
+        # BC' and B Co coexist with unpack scratch; integral contractions retain only BC'.
+        transform = 8 * sbc * (q + p) + max(64 << 20, 8 * pb * (nn + sbc))
+        integral = 8 * sbc * q + math.ceil(shell * per_c / 0.45)
+        need = max(need, basis + persistent + int(grid_gib * _GIB) + 8 * (10 * nn + 4 * sbc)
+                   + max(transform, integral, 8 * pb * (nn + 2 * sbc)))
+    memory = {}
+    for gpu in dict.fromkeys(gpu_list):
+        free, total = ctypes.c_double(), ctypes.c_double()
+        check(lib().ldft_gpu_mem_info_on(gpu, ctypes.byref(free), ctypes.byref(total)))
+        memory[gpu] = (int(free.value * _GIB), int(total.value * _GIB))
+    largest = max(3 * nn, min(max(raw) * sbc, max(sbc, (64 << 20) // 8)))
+    limit = _arena_limit(gpu_list, memory, 16 * ((largest + ngpu - 1) // ngpu))
     if arena_gib is None:
-        need = b_bytes + base + work_bytes + (grid_gib / ngpu) * 2 ** 30
-        arena_gib = min(need, max(0.35 * 2 ** 30, 0.85 * room_per_rank)) / 2 ** 30
-
+        arena_gib = need / _GIB
+    if not math.isfinite(arena_gib) or arena_gib <= 0 or arena_gib * _GIB > limit:
+        raise MemoryError(f"multi-GPU GTO: requested {arena_gib:.3f} GiB/rank, at most "
+                          f"{max(0, limit) / _GIB:.3f} GiB/rank usable on {gpu_list} after reserves")
     gpus_str = ",".join(str(x) for x in gpu_list).encode()
     h = ctypes.c_void_p()
     check(lib().ldft_gto_create_mgpu(
@@ -57,6 +113,5 @@ def create_mgpu_handle(mol, auxmol, gpu_list: list[int], si, sd, e, c, c2s, ai, 
         len(ai), _ptr(ai, "i"), _ptr(ad), _ptr(ae), _ptr(ac), _ptr(a2s), naux,
         ctypes.c_double(arena_gib), ctypes.c_char_p(gpus_str), ctypes.byref(h)))
     if os.environ.get("LOUPDFT_GTO_PROFILE"):
-        print(f"[gto] placement: multi-GPU ({gpus_str.decode()}), {nloc_est} aux cols/GPU, "
-              f"arena {arena_gib:.2f} GiB/rank", flush=True)
+        print(f"[gto] placement: {gpu_list}, fitted {fitted}, raw {raw}, arena {arena_gib:.2f} GiB/rank", flush=True)
     return h

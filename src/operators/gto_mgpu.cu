@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <utility>
@@ -352,7 +353,7 @@ struct GtoMgpuRank {
   bool b32_tried = false;
   std::vector<char> b32_ok;
 
-  // CPHF / incremental-K right-factor cache B_r Y (own gpuMalloc: nao x nloc x by_cols)
+  // CPHF / incremental-K right-factor cache B_r Y (persistent arena: nao x nloc x by_cols)
   double* by = nullptr;
   int by_cols = 0, by_cap = 0;
 
@@ -363,6 +364,7 @@ struct GtoMgpuRank {
   // Distributed XC grid & COSX instances on this rank's point slice
   std::unique_ptr<GtoGrid> grid;
   std::unique_ptr<GtoSnK> snk;
+  int cosx_points = 0;
 
   ~GtoMgpuRank() { release_gpu(); }
 
@@ -370,10 +372,6 @@ struct GtoMgpuRank {
     if (b32) {
       (void)gpuFree(b32);
       b32 = nullptr;
-    }
-    if (by) {
-      (void)gpuFree(by);
-      by = nullptr;
     }
     grid.reset();
     snk.reset();
@@ -470,6 +468,8 @@ struct GtoMgpuRank {
       const int lc = aux_h.shells[c].l;
       return lc <= lmax ? pair_upto[lmax - lc] : 0;
     };
+    LDFT_REQUIRE(static_cast<i64>(np) * (s1 - s0) <= std::numeric_limits<int>::max(),
+                 "gto mgpu: too many shell triples for one integral block");
     tr.resize(static_cast<std::size_t>(np) * (s1 - s0));
     std::size_t q = 0;
     for (int c = s0; c < s1; ++c) {
@@ -524,6 +524,11 @@ GtoMgpu::GtoMgpu(std::vector<int> gpus, HostBasis orb, HostBasis aux, double are
     : gpus_(std::move(gpus)), orb_h_(std::move(orb)), aux_h_(std::move(aux)) {
   const int g = static_cast<int>(gpus_.size());
   LDFT_REQUIRE(g >= 2, "GtoMgpu requires at least 2 GPUs");
+  LDFT_REQUIRE(aux_h_.nsph >= g, "gto mgpu: fewer auxiliary columns than ranks");
+  LDFT_REQUIRE(static_cast<i64>(orb_h_.nsph) * orb_h_.nsph <= std::numeric_limits<int>::max(),
+               "gto mgpu: nao^2 exceeds the BLAS integer range");
+  LDFT_REQUIRE(std::isfinite(arena_gib) && arena_gib > 0 && arena_gib < (1ULL << 34),
+               "gto mgpu: invalid arena size");
   {
     std::vector<int> sorted = gpus_;
     std::sort(sorted.begin(), sorted.end());
@@ -549,7 +554,7 @@ GtoMgpu::GtoMgpu(std::vector<int> gpus, HostBasis orb, HostBasis aux, double are
   int cur = 0;
   for (int r = 0; r < g; ++r) {
     s_first_[r] = cur;
-    const int target_c = (r + 1 == g) ? aux_ncart : (aux_ncart * (r + 1)) / g;
+    const int target_c = static_cast<int>(static_cast<i64>(aux_ncart) * (r + 1) / g);
     while (cur < nash && aux_cart_off[cur] < target_c) ++cur;
     s_last_[r] = cur;
     q_first_[r] = aux_sph_off_[s_first_[r]];
@@ -569,7 +574,7 @@ GtoMgpu::GtoMgpu(std::vector<int> gpus, HostBasis orb, HostBasis aux, double are
     ranks_[r]->comm = comms_[r].get();
   }
   threads_ = std::make_unique<RankThreads>(gpus_, cp);
-  const std::size_t arena_bytes = static_cast<std::size_t>(std::max(0.25, arena_gib) * (1ULL << 30));
+  const std::size_t arena_bytes = static_cast<std::size_t>(arena_gib * (1ULL << 30));
   threads_->run([&](int r) {
     GtoMgpuRank& rk = *ranks_[r];
     rk.dev = std::make_unique<Device>(arena_bytes);
@@ -589,7 +594,10 @@ GtoMgpu::~GtoMgpu() {
   if (threads_) {
     try {
       threads_->run([this](int r) {
-        if (ranks_[r]) ranks_[r]->release_gpu();
+        auto& rk = *ranks_[r];
+        if (!rk.comm->aborted() && gpuStreamSynchronize(rk.dev->stream()) != gpuSuccess)
+          rk.comm->abort("GTO rank stream failed during teardown");
+        rk.release_gpu();
       });
     } catch (...) {
     }
@@ -601,6 +609,15 @@ GtoMgpu::~GtoMgpu() {
 
 std::string GtoMgpu::backend() const { return comms_.empty() ? "none" : comms_[0]->backend(); }
 
+void GtoMgpu::rank_layout(int r, int* gpu, int* fitted, int* raw, int* grid, int* cosx) const {
+  LDFT_REQUIRE(r >= 0 && r < ngpu(), "gto mgpu: rank out of range");
+  *gpu = ranks_[r]->dev->id();
+  *fitted = ranks_[r]->nloc;
+  *raw = q_last_[r] - q_first_[r];
+  *grid = grid_pt_idx_.empty() ? 0 : static_cast<int>(grid_pt_idx_[r].size());
+  *cosx = ranks_[r]->cosx_points;
+}
+
 std::vector<double> GtoMgpu::metric() {
   std::vector<double> out;
   threads_->run([&](int r) {
@@ -610,6 +627,7 @@ std::vector<double> GtoMgpu::metric() {
     ArenaScope sc(dev.arena());
     const int nc = rk.aux.ncart, ns = rk.aux.nsph, na = rk.aux.nshell, iu = rk.orb.nshell + na;
     std::vector<Triple> tr;
+    LDFT_REQUIRE(static_cast<i64>(na) * na <= std::numeric_limits<int>::max(), "gto mgpu: too many metric pairs");
     tr.reserve(static_cast<std::size_t>(na) * na);
     for (int p = 0; p < na; ++p)
       for (int q = 0; q < na; ++q) tr.push_back({rk.orb.nshell + p, iu, rk.orb.nshell + q});
@@ -639,6 +657,7 @@ void GtoMgpu::build(const std::vector<double>& w) {
         break;
       }
 
+  by_cols_ = 0;
   // Common cmax across all ranks so broadcast rounds stay in lockstep.
   const int g = ngpu();
   std::vector<std::size_t> rooms(g, 0);
@@ -646,9 +665,12 @@ void GtoMgpu::build(const std::vector<double>& w) {
     GtoMgpuRank& rk = *ranks_[r];
     auto& ar = rk.dev->arena();
     rk.w_lower = w_lower;
+    rk.by_cols = 0;
+    std::fill(rk.b32_ok.begin(), rk.b32_ok.end(), 0);
     const char* ub_env = std::getenv("LOUPDFT_GTO_UNPACK_MB");
     const double ubytes = ub_env ? std::atof(ub_env) * 1024.0 * 1024.0 : kUnpackBytes;
-    rk.pblk = static_cast<int>(std::max<double>(1.0, std::min<double>(std::max(1, rk.nloc), ubytes / (8.0 * nn))));
+    if (!rk.b)
+      rk.pblk = static_cast<int>(std::clamp(ubytes / (8.0 * nn), 1.0, double(std::min(rk.nloc, 65535))));
     if (!rk.b && rk.nloc > 0) rk.b = ar.alloc<double>(np * rk.nloc);
     if (rk.nloc > 0) rk.dev->zero(rk.b, static_cast<std::size_t>(np) * rk.nloc * sizeof(double));
     if (!rk.w_sub && rk.nloc > 0) rk.w_sub = ar.alloc<double>(static_cast<i64>(nau) * rk.nloc);
@@ -881,17 +903,11 @@ void GtoMgpu::set_exchange_right(const double* y, int ncol) {
     Device& dev = *rk.dev;
     rk.by_cols = ncol;
     if (rk.nloc == 0 || ncol == 0) return;
-    if (ncol > rk.by_cap) {
-      if (rk.by) {
-        dev.sync();
-        LDFT_CUDA(gpuFree(rk.by));
-        rk.by = nullptr;
-        rk.by_cap = 0;
-      }
-      const std::size_t bytes = static_cast<std::size_t>(ns) * rk.nloc * ncol * sizeof(double);
-      LDFT_CUDA(gpuMalloc(reinterpret_cast<void**>(&rk.by), bytes));
+    if (!rk.by) {
+      rk.by = dev.arena().alloc<double>(static_cast<i64>(ns) * rk.nloc * ncol);
       rk.by_cap = ncol;
     }
+    LDFT_REQUIRE(ncol <= rk.by_cap, "gto mgpu: first set_k_right fixes the maximum column count");
     ArenaScope sc(dev.arena());
     double* dy = dev.arena().alloc<double>(static_cast<i64>(ns) * ncol);
     dev.upload(dy, y, static_cast<i64>(ns) * ncol * sizeof(double));
@@ -978,6 +994,7 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
                       double* vk) {
   const int ns = orb_h_.nsph, nau = aux_h_.nsph, g = ngpu();
   const i64 nn = static_cast<i64>(ns) * ns, np = npair(), sbc = static_cast<i64>(ns) * nocc;
+  LDFT_REQUIRE(nocc > 0 && nocc <= ns, "gto mgpu: invalid occupied column count");
   const char* gs_env = std::getenv("LOUPDFT_GIAO_SKIP_ONE_CENTER");
   const bool giao_skip = !(gs_env && std::string(gs_env) == "0");
   const char* f32e = std::getenv("LOUPDFT_GIAO_F32");
@@ -1029,18 +1046,18 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
           giao_perm_bco(dev, ns, nocc, pb, bcb, bt_co + static_cast<i64>(p0) * sbc);
         }
       }
-      double* bcp_tmp = ar.alloc<double>(sbc * max_nraw);
+      // Stream the destination slice in unpack-sized panels. Bound both the arena and peer staging.
+      const int panel = std::min(max_nraw, std::max(1, static_cast<int>((64LL << 20) / (8 * sbc))));
+      double* bcp_tmp = ar.alloc<double>(sbc * panel);
       for (int dest = 0; dest < g; ++dest) {
         const int q0 = q_first_[dest], nq = q_last_[dest] - q0;
-        if (nq == 0) continue;
-        if (rk.nloc > 0) {
-          gemm(dev, 'N', 'T', static_cast<int>(sbc), nq, rk.nloc, 1.0, bt_co, static_cast<int>(sbc), rk.w_sub + q0, nau,
-               0.0, bcp_tmp, static_cast<int>(sbc));
-        } else {
-          dev.zero(bcp_tmp, static_cast<std::size_t>(sbc) * nq * sizeof(double));
+        for (int j = 0; j < nq; j += panel) {
+          const int width = std::min(panel, nq - j);
+          gemm(dev, 'N', 'T', static_cast<int>(sbc), width, rk.nloc, 1.0, bt_co, static_cast<int>(sbc),
+               rk.w_sub + q0 + j, nau, 0.0, bcp_tmp, static_cast<int>(sbc));
+          rk.comm->allreduce_device(bcp_tmp, sbc * width);
+          if (r == dest) dev.copy(bcp_mine + sbc * j, bcp_tmp, sbc * width * sizeof(double));
         }
-        rk.comm->allreduce_device(bcp_tmp, sbc * nq);
-        if (r == dest) dev.copy(bcp_mine, bcp_tmp, static_cast<std::size_t>(sbc) * nq * sizeof(double));
       }
     }
 
@@ -1052,7 +1069,8 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
       double* rn = ar.alloc<double>(3LL * ns);
       dev.upload(rn, centres.data(), 3LL * ns * sizeof(double));
       const std::size_t room = ar.capacity() - ar.used();
-      const double per_c = 8.0 * (3.0 * nco * nco + static_cast<double>(nco) * ns + 5.0 * nn + 2.5 * sbc);
+      const double per_c = 8.0 * (3.0 * nco * nco + static_cast<double>(nco) * ns + 5.0 * nn + 2.5 * sbc) +
+                           sizeof(Triple) * static_cast<double>(rk.pairs.size());
       const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * static_cast<double>(room) / per_c)));
       double* x = ar.alloc<double>(3LL * nco * nco * cmax);
       double* t = ar.alloc<double>(static_cast<i64>(nco) * ns * cmax);
@@ -1140,6 +1158,7 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
 // --------------------------------------------------------------------------------------- Distributed XC grid
 
 void GtoMgpu::set_grid(const std::vector<double>& points, const std::vector<double>& centres, int block) {
+  LDFT_REQUIRE(!points.empty(), "gto mgpu: empty XC grid");
   grid_npoints_ = static_cast<int>(points.size() / 4);
   std::vector<std::vector<double>> rpts;
   partition_points(points, orb_h_, ngpu(), block > 0 ? block : 4096, true, rpts, grid_pt_idx_);
@@ -1155,6 +1174,7 @@ void GtoMgpu::set_grid(const std::vector<double>& points, const std::vector<doub
 }
 
 std::pair<double, double> GtoMgpu::vxc(const GtoXc& xc, const double* x, const double* y, int ncol, double* v) {
+  LDFT_REQUIRE(grid_npoints_, "gto mgpu: no XC grid");
   const int ns = orb_h_.nsph;
   const i64 nn = static_cast<i64>(ns) * ns;
   const bool same = (x == y);
@@ -1189,6 +1209,7 @@ std::pair<double, double> GtoMgpu::vxc(const GtoXc& xc, const double* x, const d
 }
 
 void GtoMgpu::vxc_giao(const GtoXc& xc, const double* x, const double* y, int ncol, double* v) {
+  LDFT_REQUIRE(grid_npoints_, "gto mgpu: no XC grid");
   const int ns = orb_h_.nsph;
   const i64 nn = static_cast<i64>(ns) * ns;
   const bool same = (x == y);
@@ -1247,6 +1268,8 @@ double GtoMgpu::xc_grad(const GtoXc& xc, const double* x, int ncol, int natm, co
 // --------------------------------------------------------------------------------------- Distributed COSX
 
 std::vector<double> GtoMgpu::snk_set_grid(const std::vector<double>& points, int block) {
+  LDFT_REQUIRE(!points.empty(), "gto mgpu: empty COSX grid");
+  snk_right_cols_ = 0;
   std::vector<std::vector<double>> rpts;
   std::vector<std::vector<int>> ridx;
   partition_points(points, orb_h_, ngpu(), block > 0 ? block : 1024, false, rpts, ridx);
@@ -1255,6 +1278,7 @@ std::vector<double> GtoMgpu::snk_set_grid(const std::vector<double>& points, int
   threads_->run([&](int r) {
     GtoMgpuRank& rk = *ranks_[r];
     rk.snk.reset();
+    rk.cosx_points = static_cast<int>(rpts[r].size() / 4);
     std::vector<double> sn(static_cast<std::size_t>(ns) * ns, 0.0);
     if (!rpts[r].empty()) {
       rk.snk = std::make_unique<GtoSnK>(*rk.dev, orb_h_.shells, orb_h_.exps, orb_h_.coefs, orb_h_.c2s, ns, rpts[r],
@@ -1269,12 +1293,14 @@ std::vector<double> GtoMgpu::snk_set_grid(const std::vector<double>& points, int
 }
 
 void GtoMgpu::snk_set_q(const std::vector<double>& q) {
+  LDFT_REQUIRE(ranks_[0]->snk, "gto mgpu: no COSX grid");
   threads_->run([&](int r) {
     if (ranks_[r]->snk) ranks_[r]->snk->set_q(q);
   });
 }
 
 void GtoMgpu::snk_exchange(const double* x, const double* y, int ncol, double* k) {
+  LDFT_REQUIRE(ranks_[0]->snk, "gto mgpu: no COSX grid");
   const int ns = orb_h_.nsph;
   const i64 nn = static_cast<i64>(ns) * ns;
   const bool same = (x == y);
@@ -1298,6 +1324,7 @@ void GtoMgpu::snk_exchange(const double* x, const double* y, int ncol, double* k
 }
 
 void GtoMgpu::snk_set_right(const double* y, int ncol) {
+  LDFT_REQUIRE(ranks_[0]->snk, "gto mgpu: no COSX grid");
   const int ns = orb_h_.nsph;
   snk_right_cols_ = ncol;
   threads_->run([&](int r) {

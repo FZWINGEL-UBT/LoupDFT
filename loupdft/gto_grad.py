@@ -37,6 +37,8 @@ def nuc_grad(mf, timings=None):
     from pyscf import scf
     from pyscf.grad import rhf as rhf_grad
 
+    if len(mf.fit.gpus) > 1 or mf.fit.fit_method != "dense" or (mf.hyb and (mf.k_method or mf.k_local)):
+        raise NotImplementedError("analytic nuclear gradients require single-GPU dense DF, not COSX or local K")
     mol = mf.mol
     t0 = time.perf_counter()
     occ, c, e = mf.mo_occ, mf.mo_coeff, mf.mo_energy

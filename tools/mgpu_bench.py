@@ -2,8 +2,8 @@
 
     python tools/mgpu_bench.py OUT.json [--gpus 1,2,4] [--cases si64_k,si64_k16,quartz_nmr,si216_gamma,ala4_df,ala4_cosx,ala8_df,ala8_cosx]
 
-Before timing each GPU count g > 1, a tiny warm-up system primes the process-wide NCCL/RCCL communicator pool
-so one-time ncclCommInitAll latency is reported separately (`t_nccl_warmup`) rather than polluting `t_commit` or `t_scf`.
+Each (case, count) starts in a fresh process: first use (cold), then the same calculation
+from scratch with warm libraries and communicator pool. Device caches are released between runs.
 """
 
 from __future__ import annotations
@@ -11,6 +11,8 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import multiprocessing
+import warnings
 import os
 import sys
 import time
@@ -32,7 +34,7 @@ A_SI = 10.26  # Bohr
 BASE = np.array([[0, 0, 0], [0, 0.5, 0.5], [0.5, 0, 0.5], [0.5, 0.5, 0], [0.25, 0.25, 0.25], [0.25, 0.75, 0.75],
                  [0.75, 0.25, 0.75], [0.75, 0.75, 0.25]])
 
-PW_CASES = {"si64_k", "si64_k16", "quartz_nmr", "si216_gamma"}
+PW_CASES = {"si_smoke", "si64_k", "si64_k16", "quartz_nmr", "si216_gamma"}
 GTO_CASES = {"ala4_df", "ala4_cosx", "ala8_df", "ala8_cosx"}
 
 
@@ -54,6 +56,8 @@ def quartz():
 
 
 def case(name):
+    if name == "si_smoke":
+        return util.silicon(), dict(ecut=8.0, kmesh=(2, 2, 2), symmetry=False), False
     if name == "si64_k":
         return si_cubic(2), dict(ecut=15.0, kmesh=(4, 4, 4), kshift=(0, 0, 0), symmetry=True), False
     if name == "si64_k16":
@@ -66,22 +70,6 @@ def case(name):
     raise SystemExit(f"unknown PW case {name}")
 
 
-def warmup_nccl(ngpu: int) -> float:
-    """Prime the process-wide NCCL/RCCL communicator pool for GPU list 0..ngpu-1."""
-    if ngpu <= 1:
-        return 0.0
-    gpus = ",".join(str(i) for i in range(ngpu))
-    t0 = time.perf_counter()
-    geom = dict(cell=A_SI * np.eye(3), species=[util.upf("Si")], atom_species=[0, 0],
-                frac=np.array([[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]]))
-    with System(**geom, ecut=8.0, kpts=[[0.0, 0.0, 0.0]], symmetry=False, gpus=gpus) as s:
-        s.scf(scf_max_iter=1)
-    dt = time.perf_counter() - t0
-    gc.collect()
-    release_cached_devices()
-    return dt
-
-
 def run_pw(name, ngpu):
     geometry, build, nmr = case(name)
     gpus = ",".join(str(i) for i in range(ngpu))
@@ -90,11 +78,16 @@ def run_pw(name, ngpu):
     with System(**geometry, **build, gpus=gpus) as s:
         rec["t_commit"] = time.perf_counter() - t0
         rec["nk"] = s.nk
+        rec.update(s.gpu_layout)
+        if sum(rank["count"] for rank in rec["ranks"]) != (s.get_i("nbands") if rec["split"] == "bands" else s.nk):
+            raise RuntimeError(f"incomplete split: {rec}")
         t1 = time.perf_counter()
         r = s.scf(scf_etol=1e-9, scf_rtol=1e-7, scf_max_iter=100)
         rec["t_scf"] = time.perf_counter() - t1
         rec.update(energy=r["energy"], iterations=r["iterations"], converged=bool(r["converged"]),
                    h_applications=int(r.get("h_applications", 0)))
+        if not rec["converged"]:
+            raise RuntimeError(f"SCF failed: {rec}")
         if nmr:
             t2 = time.perf_counter()
             n = s.nmr(q=0.01)
@@ -125,8 +118,8 @@ def run_gto(name: str, ngpu: int):
 
     mol_name, mode = name.split("_", 1)
     mol = _load_xyz_mol(mol_name)
-    gpus = None if ngpu == 1 else ",".join(str(i) for i in range(ngpu))
-    extra = dict(k_method="cosx", cosx_grid_level=1) if mode == "cosx" else dict(k_method=None)
+    gpus = list(range(ngpu))
+    extra = dict(k_method="cosx", cosx_grid_level=1) if mode == "cosx" else dict(k_method="df")
     rec = dict(case=name, ngpu=ngpu, natm=mol.natm, nao=mol.nao)
     gc.collect()
     release_cached_devices()
@@ -134,7 +127,7 @@ def run_gto(name: str, ngpu: int):
     mf = NativeRKS(
         mol, xc="pbe0", auxbasis="def2-universal-jkfit",
         grid_level=3, coarse_grid_level=0, coarse_switch=1e-2, single_switch=1e-4,
-        conv_tol=1e-10, conv_tol_grad=1e-7, gpus=gpus, **extra,
+        conv_tol=1e-10, conv_tol_grad=1e-7, gpus=gpus, fit_method="dense", k_local=0, **extra,
     )
     e_tot = mf.kernel()
     t_scf_wall = time.perf_counter() - t0
@@ -144,7 +137,7 @@ def run_gto(name: str, ngpu: int):
         b_device_cols=int(mf.fit.b_device_cols),
         work_host=bool(mf.fit.work_host),
         direct=bool(mf.fit.direct),
-        backend=mf.fit.mgpu_backend if ngpu > 1 else "single",
+        **mf.fit.gpu_layout,
         t_df_build=float(tm.get("df_build", 0.0)),
         t_snk_build=float(tm.get("snk_build", 0.0)),
         t_grid_build=float(tm.get("grid", 0.0)),
@@ -155,6 +148,13 @@ def run_gto(name: str, ngpu: int):
         converged=bool(mf.converged),
         energy=float(e_tot),
     )
+    if not rec["converged"]:
+        raise RuntimeError(f"SCF failed: {rec}")
+    sizes = dict(raw=mf.fit.naux, fitted=mf.fit.b_device_cols, grid=len(mf.grids.coords),
+                 cosx=len(mf.cosx_grids.coords) if mode == "cosx" else 0)
+    for key, total in sizes.items():
+        if sum(rank[key] for rank in rec["ranks"]) != total:
+            raise RuntimeError(f"incorrect {key} split: {rec}")
     t_nmr0 = time.perf_counter()
     sig, parts = giao_shielding(mf, return_parts=True)
     t_nmr = time.perf_counter() - t_nmr0
@@ -184,6 +184,42 @@ def run(name, ngpu):
     raise SystemExit(f"unknown case {name}")
 
 
+def _record(path, rows, rec):
+    print(json.dumps(rec, allow_nan=False), flush=True)
+    rows.append(rec)
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w") as f:
+        json.dump(rows, f, indent=1, allow_nan=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _pair(path, name, g, rows):
+    warnings.filterwarnings("error", message="CPHF .*not converged.*")
+    for phase in ("cold", "warm"):
+        key = dict(case=name, ngpu=g, phase=phase)
+        _record(path, rows, dict(**key, status="started"))
+        try:
+            rec = run(name, g)
+            if [r["gpu"] for r in rec["ranks"]] != list(range(g)):
+                raise RuntimeError(f"wrong devices: {rec['ranks']}")
+            if rec["backend"] not in (("single",) if g == 1 else ("nccl", "rccl", "peer")):
+                raise RuntimeError(f"unexpected backend: {rec['backend']}")
+            ref = next((r for r in rows if r["case"] == name and r["ngpu"] == 1 and r["phase"] == phase
+                        and r["status"] == "ok"), None)
+            if ref:
+                rec["energy_error"] = abs(rec["energy"] - ref["energy"])
+                if "sigma_iso" in ref:
+                    rec["max_iso_error"] = float(np.max(np.abs(np.array(rec["sigma_iso"]) - ref["sigma_iso"])))
+                if rec["energy_error"] > 1e-10 or rec.get("max_iso_error", 0) > 1e-3:
+                    raise RuntimeError(f"parity failed: {rec}")
+            _record(path, rows, dict(rec, phase=phase, status="ok"))
+        except Exception as error:
+            _record(path, rows, dict(**key, status="failed", error=f"{type(error).__name__}: {error}"))
+            raise
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("out")
@@ -194,31 +230,20 @@ def main():
     )
     a = p.parse_args()
     gpu_counts = [int(x) for x in a.gpus.split(",")]
-    out = []
-    # Prime NCCL/RCCL pools for each multi-GPU count before timing.
-    for g in gpu_counts:
-        if g > 1:
-            try:
-                wt = warmup_nccl(g)
-                rec = dict(case="_nccl_warmup", ngpu=g, t_nccl_warmup=wt)
-            except Exception as error:  # noqa: BLE001
-                rec = dict(case="_nccl_warmup", ngpu=g, error=f"{type(error).__name__}: {error}")
-            print(json.dumps(rec), flush=True)
-            out.append(rec)
-            Path(a.out).write_text(json.dumps(out, indent=1) + "\n")
-
-    for name in a.cases.split(","):
+    cases = a.cases.split(",")
+    if not cases or set(cases) - PW_CASES - GTO_CASES or gpu_counts != sorted(set(gpu_counts)) or gpu_counts[0] != 1:
+        p.error("choose known cases and increasing GPU counts beginning with 1")
+    path = Path(a.out)
+    rows = []
+    ctx = multiprocessing.get_context("spawn")
+    for name in cases:
         for g in gpu_counts:
-            try:
-                rec = run(name, g)
-            except Exception as error:  # noqa: BLE001
-                rec = dict(case=name, ngpu=g, error=f"{type(error).__name__}: {error}")
-            # Print concise summary (omit full per-atom sigma_iso list for large molecules in stdout log)
-            printable = {k: v for k, v in rec.items() if k != "sigma_iso" or len(v) <= 16}
-            print(json.dumps(printable), flush=True)
-            out.append(rec)
-            Path(a.out).write_text(json.dumps(out, indent=1) + "\n")
-    os.sync() if hasattr(os, "sync") else None
+            child = ctx.Process(target=_pair, args=(path, name, g, rows))
+            child.start()
+            child.join()
+            if child.exitcode:
+                raise SystemExit(f"{name}: {g} GPU worker failed ({child.exitcode})")
+            rows = json.loads(path.read_text())
 
 
 if __name__ == "__main__":
