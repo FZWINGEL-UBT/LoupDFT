@@ -166,7 +166,10 @@ class DensityFit:
     def __del__(self):
         h = getattr(self, "_h", None)
         if h:
-            from ._lib import lib
+            try:
+                from ._lib import lib
+            except ImportError:  # interpreter shutting down: the process releases the device
+                return
             lib().ldft_gto_free(h)
             self._h = None
 
@@ -339,6 +342,38 @@ class DensityFit:
         check(lib().ldft_gto_vxc(self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale),
                                  _ptr(x), _ptr(y), x.shape[1], _ptr(v), ctypes.byref(exc), ctypes.byref(nel)))
         return exc.value, nel.value, np.ascontiguousarray(v)
+
+    def grad_jk(self, x, hyb):
+        """Nuclear-gradient pieces of E_J - hyb/4 tr(D K[D]) for D = X X^T: (h_ao (nao, 3), h_aux (naux, 3)), the
+        derivative by each function's centre (an atom's gradient: the sum over its functions)."""
+        import ctypes
+
+        from ._lib import check, lib
+        xf = np.asfortranarray(x, float)
+        ho = np.zeros((3, self.nao))
+        ha = np.zeros((3, self.naux))
+        check(lib().ldft_gto_grad_jk(self._h, _ptr(xf), xf.shape[1], ctypes.c_double(hyb), _ptr(ho), _ptr(ha)))
+        return ho.T.copy(), ha.T.copy()
+
+    def xc_grad(self, x, kind, x_scale, c_scale, atoms, ao_atom, owner, vol, radii_a):
+        """(E_xc, gradient (natm, 3)) of the grid XC energy of D = X X^T on the current grid: orbital, moving-point
+        and Becke-weight terms. owner / vol: per point of the grid as given to set_grid (owner -1: padding)."""
+        import ctypes
+
+        from ._lib import check, lib
+        xf = np.asfortranarray(x, float)
+        at = np.ascontiguousarray(atoms, float)
+        natm = len(at)
+        aoa = np.ascontiguousarray(ao_atom, np.int32)
+        ow = np.ascontiguousarray(owner, np.int32)
+        vo = np.ascontiguousarray(vol, float)
+        ra = np.ascontiguousarray(radii_a, float)
+        g = np.zeros((natm, 3))
+        exc = ctypes.c_double()
+        check(lib().ldft_gto_xc_grad(self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale),
+                                     _ptr(xf), xf.shape[1], natm, _ptr(at), _ptr(aoa, "i"), _ptr(ow, "i"), _ptr(vo),
+                                     _ptr(ra), _ptr(g), ctypes.byref(exc)))
+        return exc.value, g
 
     def centres(self):
         return np.ascontiguousarray(self.mol.atom_coords()[[int(s.split()[0]) for s in self.mol.ao_labels()]])

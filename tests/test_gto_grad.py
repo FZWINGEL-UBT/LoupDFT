@@ -1,0 +1,93 @@
+"""Analytic nuclear gradients of the native Gaussian engine (PLAN.md section 16): central differences of the
+native energy, PySCF's DF-RKS gradient with grid response, and the optimiser."""
+import numpy as np
+import pytest
+
+WATER = "O 0 0 0.1173; H 0 0.7572 -0.4692; H 0.05 -0.7572 -0.4692"
+AUX = "def2-universal-jkfit"
+PYXC = {"hf": "hf", "lda": "lda,pw_mod", "pbe": "pbe,pbe", "pbe0": "pbe0"}
+
+
+def _native(mol, xc, dm0=None, **kw):
+    from loupdft.gto_scf import NativeRKS
+    mf = NativeRKS(mol, xc=xc, auxbasis=AUX, grid_level=kw.pop("grid_level", 3), conv_tol=1e-13, conv_tol_grad=1e-9,
+                   max_cycle=200, **kw)
+    mf.kernel(dm0=dm0)
+    assert mf.converged
+    return mf
+
+
+@pytest.mark.parametrize("xc", ["hf", "lda", "pbe", "pbe0"])
+def test_gradient_matches_central_differences(xc):
+    from pyscf import gto
+    mol = gto.M(atom=WATER, basis="cc-pvdz", verbose=0)
+    mf = _native(mol, xc)
+    g = mf.nuc_grad()
+    assert np.abs(g.sum(axis=0)).max() < 1e-6
+    h, dm0, c0 = 1e-3, mf.make_rdm1(), mol.atom_coords()
+    for ia, x in [(0, 2), (1, 1), (1, 2), (2, 0)]:
+        e = []
+        for s in (1, -1):
+            c = c0.copy()
+            c[ia, x] += s * h
+            e.append(_native(mol.set_geom_(c, unit="Bohr", inplace=False), xc, dm0).e_tot)
+        assert abs((e[0] - e[1]) / (2 * h) - g[ia, x]) < 1e-6, (ia, x, (e[0] - e[1]) / (2 * h), g[ia, x])
+
+
+@pytest.mark.parametrize("xc,basis", [("pbe0", "pcseg-1"), ("pbe", "cc-pvdz"), ("hf", "cc-pvdz")])
+def test_gradient_matches_pyscf_df(xc, basis):
+    from pyscf import dft, gto, scf
+    mol = gto.M(atom=WATER, basis=basis, verbose=0)
+    g = _native(mol, xc).nuc_grad()
+    ref = scf.RHF(mol).density_fit(auxbasis=AUX) if xc == "hf" else dft.RKS(mol, xc=PYXC[xc]).density_fit(auxbasis=AUX)
+    if xc != "hf":
+        ref.grids.level = 3
+    ref.conv_tol = 1e-12
+    ref.kernel()
+    gr = ref.nuc_grad_method()
+    if xc != "hf":
+        gr.grid_response = True
+    np.testing.assert_allclose(g, gr.kernel(), atol=1e-5)
+
+
+def test_gradient_after_coarse_grid_and_single_phase():
+    """The NMR runs' SCF options (coarse first grid, FP32 early K / XC) give the same forces."""
+    from pyscf import gto
+    mol = gto.M(atom=WATER, basis="cc-pvdz", verbose=0)
+    g0 = _native(mol, "pbe0").nuc_grad()
+    g1 = _native(mol, "pbe0", coarse_grid_level=1, coarse_switch=1e-3, single_switch=1e-5).nuc_grad()
+    np.testing.assert_allclose(g1, g0, atol=2e-6)
+
+
+def test_optimize_water_converges_and_reuses_orbitals():
+    from loupdft.molecular_opt import HARTREE_EV, BOHR_ANG, NativeCalculator, optimize
+    calc = NativeCalculator(xc="pbe", basis="cc-pvdz", grid_level=2)
+    res = optimize(["O", "H", "H"], [[0, 0, 0.12], [0, 0.80, -0.45], [0, -0.74, -0.49]], calc=calc, fmax=0.01)
+    assert res.converged
+    assert np.abs(res.forces).max() < 0.01
+    r = np.linalg.norm(res.positions[1:] - res.positions[0], axis=1)
+    assert abs(r[0] - r[1]) < 1e-3 and 0.95 < r[0] < 0.99
+    cycles = [h[2] for h in calc.history]
+    assert max(cycles[2:]) < cycles[0]  # later SCFs start from the previous geometry's orbitals
+    assert calc.history[-1][1] < 0.01 / (HARTREE_EV / BOHR_ANG)
+
+
+@pytest.mark.parametrize("env", [
+    {"LOUPDFT_GTO_CHOLESKY_W": "0"},
+    {"LOUPDFT_GTO_HOST_WORK": "1"},
+    {"LOUPDFT_GTO_HOST_WORK": "1", "LOUPDFT_GTO_HOST_B": "1"},
+    {"LOUPDFT_GTO_DIRECT": "1", "LOUPDFT_GTO_RAW_CMAX": "20", "LOUPDFT_GTO_OCHUNK": "2"},
+], ids=["eigh_w", "work_host", "work_host_b_host", "direct"])
+def test_grad_jk_memory_modes_and_fitting_matrix(env, monkeypatch):
+    """grad_jk under Cholesky W (default), symmetric M^-1/2 (CHOLESKY_W=0), host work arrays, host B, and direct
+    mode against the default GPU run (and PySCF)."""
+    from pyscf import gto
+    mol = gto.M(atom=WATER, basis="cc-pvdz", verbose=0)
+    monkeypatch.setenv("LOUPDFT_GTO_UNPACK_MB", "0.1")
+    mf0 = _native(mol, "pbe0")
+    g0 = mf0.nuc_grad()
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    mf = _native(mol, "pbe0")
+    g = mf.nuc_grad()
+    np.testing.assert_allclose(g, g0, atol=1e-11)

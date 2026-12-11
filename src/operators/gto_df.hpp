@@ -92,6 +92,11 @@ class GtoDf {
                       const std::vector<int>& ooff, double* k);
   // c_P = sum_mn B_P,mn d_mn (device naux)
   void fit_coeffs(const double* d, double* c);
+  // Nuclear gradient of E_J - hyb / 4 tr(D K[D]) for D = X X^T (x: device nao x ncol), the energy of these
+  // fits (gto_df_grad.cu): per orbital function m the derivative by its centre, h_ao[d nao + m], and per
+  // auxiliary function P likewise h_aux[d naux + P] (device, overwritten); the gradient on atom A is the sum
+  // over A's functions of both.
+  void grad_jk(const double* x, int ncol, double hyb, double* h_ao, double* h_aux);
 
   struct DevBasis {
     Shell* shells = nullptr;
@@ -160,7 +165,10 @@ class GtoDf {
   bool k_single_ = false;
   // orbital shell pairs (a >= b) with a primitive pair above the 3c kernel's cut for some auxiliary shell
   std::vector<std::pair<int, int>> pairs_;  // sorted by l_a + l_b
-  int pair_upto_[(kSmallL > kSmallLR ? kSmallL : kSmallLR) + 1] = {};  // pairs with l_a + l_b <= L
+  static constexpr int kPairSmallMaxL = (kSmallL > kSmallLR ? kSmallL : kSmallLR) > kSmallLIp
+                                            ? (kSmallL > kSmallLR ? kSmallL : kSmallLR)
+                                            : kSmallLIp;
+  int pair_upto_[kPairSmallMaxL + 1] = {};  // pairs with l_a + l_b <= L
   // Triples of the listed pairs with auxiliary shells s0 .. s1 - 1, those with l_a + l_b + l_c <= lmax
   // first; returns their number.
   int max_block_shells(int cmax) const;  // most auxiliary shells in one block of <= cmax Cartesian functions

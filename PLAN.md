@@ -3460,3 +3460,75 @@ Progress, 10 Dec (all on main):
   `k_local` bypasses incremental FP32; kept opt-in.
 - Open: the 3c Rys kernels (GIAO 3c is now the largest NMR item); the remaining FP64 skinny products;
   B3LYP; native grids; pair screening for large molecules; the AO kernel's spill.
+
+## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
+
+Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,
+PBE) on the native engine, then compute the shieldings: ORCA's `! PBE0 pcSseg-2 Opt` + NMR as one call.
+
+- RI-JK gradient (`GtoDf::grad_jk`, src/operators/gto_df_grad.cu), exactly the gradient of the energy the SCF
+  minimises (same metric pseudo-inverse W, lindep 1e-9, same screening):
+    dE = sum G_{mn,P} d(mn|P) - 1/2 sum L_PQ d(P|Q),
+    G_P = c_P D - hyb/2 D (B C')_P X^T,  L = c c^T - hyb/2 Y^T Y,  c = W W d,  D = X X^T, X = C sqrt(occ)
+  (robust-fit / RI-JK gradient: Weigend, PCCP 4, 4285 (2002); Weigend, Haser, Patzelt, Ahlrichs, CPL 294,
+  143 (1998)). Derivative 3c integrals `coulomb_3c_ip` (src/numerics/gto_coulomb.cu): the Rys warp kernel
+  with the b tables raised by one, dA = 2 alpha I(a+1, b) - a I(a-1, b) through the horizontal recurrence,
+  dB likewise, dC by translational invariance (Helgaker-Jorgensen-Olsen 9.2). Metric derivative by the same
+  kernel with a unit s function. Per aux-shell block: Cartesian derivatives, spherical transform, G block by
+  GEMMs (Ozaki where enabled), per-function sums into h_ao and h_aux, folded to atoms in Python.
+- XC gradient (`GtoGrid::xc_grad`, src/operators/gto_grid_grad.cu): AO values, gradients and Hessians per
+  chunk (`eval_ao2`); orbital term -2 sum over AOs on atom A of t^x_m = d_x phi_m (a Q0 + b.Q) + (b.grad)
+  d_x phi_m Q0 (a = w vrho, b = 2 w vsigma grad rho), the moving-point term on the point's owner atom, and the
+  Becke weight response (Johnson, Gill, Pople, JCP 98, 5612 (1993); Treutler-Ahlrichs adjustment as in
+  PySCF's original_becke) per point on the GPU (natm^2 per point, shared-memory atomics). Points keep the
+  caller's order through `perm_` (the grid sorts them).
+- One-electron terms (hcore derivative, energy-weighted overlap) and nuclear repulsion from PySCF on the CPU
+  (loupdft/gto_grad.py). `NativeRKS.nuc_grad()` -> (natm, 3) Eh/Bohr; timings grad_1e / grad_jk / grad_xc.
+- loupdft/molecular_opt.py: `NativeCalculator` (ASE), restarting every SCF from the previous orbitals
+  (re-orthonormalised in the new overlap) with shielding()'s SCF switches (coarse grid level-3 to 1e-3, FP32
+  to 1e-5, conv_tol 1e-10, conv_tol_grad 1e-6; the last cycles and the gradient are FP64); `optimize()` (ASE
+  BFGS / LBFGS / FIRE; geomeTRIC not installed), `optimize_many()` (a list of molecules, e.g. protein
+  fragments, one GPU context), `optimize_shielding()` (optimisation, then molecular_nmr.shielding on the
+  native engine). Basis: PySCF library, else an NWChem file path, else basis_set_exchange (pcSseg-2 is not in
+  PySCF's library).
+- Checks (murphy / leeloo):
+    H2O cc-pVDZ, HF / LDA / PBE / PBE0: |g - g_PySCF DF-RKS| <= 1.2e-8, central FD (h 1e-3) <= 1.5e-7
+    H2O PBE0/pcSseg-2: 5.2e-9 vs PySCF, FD 1.5e-7
+    alanine pcSseg-2: PBE0 3.9e-8, HF 4.3e-8, PBE 1.2e-7 vs PySCF; FD (h 1e-3) <= 5.8e-7
+    caffeine PBE0/pcSseg-2: 1.1e-8 vs PySCF; FD 5.7e-7 at h 2e-3, but 2.2e-6 at 1e-3 and 9.1e-6 at 5e-4
+  The FD error growing as h shrinks is noise in the native energy, not the gradient: at a fixed density the
+  native J (1251 Eh, caffeine) differs from PySCF's by 3e-9 .. 1.2e-8, not smoothly in the geometry (second
+  differences jitter +-1e-8 where PySCF's are constant); K only 2e-10. Not Ozaki (LOUPDFT_OZAKI=0 same), not
+  the grid (HF same), not lindep (metric min eigenvalue 1.5e-6), not screening (kPairCut and pair screening
+  at 1e-22: identical). So the 3c Rys integrals are accurate to ~1e-11 relative (as the integral test
+  states) and J sums that to ~1e-8 Eh. Harmless for optimisation and NMR; open item for the integral kernels
+  (Rys roots/weights or table precision) if FD-level smoothness is ever needed.
+- Alanine optimisation PBE0/pcSseg-2, BFGS fmax 0.001 eV/A from the MMFF geometry (leeloo, shared GPU):
+  native 78 steps, E -323.5208984936, 412 s (SCF 12 -> 4-7 cycles with the restart; mean SCF 3.05 s,
+  gradient 2.15 s); PySCF (CPU) 77 steps, E -323.5208984907, 800 s. Geometries: aligned RMSD 1.7e-4 A, max
+  3.3e-4 A.
+- One SCF (shielding()'s settings, incl. DF build) vs one gradient, PBE0/pcSseg-2, leeloo RTX 4000 Ada,
+  GPU shared with another user's light job (1.5 GB, 25-30% before the runs), second of two runs:
+    caffeine (24 atoms, nao 644): SCF 7.7 s (DF build 2.1), gradient 6.8 s: 1e 0.19 (CPU), J/K 4.95
+      (int3c_ip 3.38, to_sph 0.49, gamma 0.55, bcp 0.36), XC 1.64
+    ala4 (43 atoms, nao 1064):    SCF 26.2 s (DF build 7.0), gradient 23.3 s: 1e 0.84, J/K 18.1, XC 4.4
+  (11 Dec 2026 ~16:40 CET.) An optimisation step reuses the orbitals, so its SCF is 4-7 cycles: one step is
+  about one gradient plus half a cold SCF.
+- Merged `main` (`0e6440b`, 11 Dec 2026): updated `GtoDf::grad_jk` for Cholesky `W = L^-1` (`w_` stores `W^T`:
+  `BC'` uses `'N', 'T'` with `w_`, matching `giao_jk`) and for `work_host_`, split `B`, and `direct_` memory
+  modes (`ala4` runs in `work_host` + split `B` `1652/1989` on a 16 GB RTX A4000); PySCF DF-RKS gradients
+  agree to <= 9.3e-9 Eh/Bohr (`pbe0/pcseg-1`, `pbe/cc-pvdz`, `hf/cc-pvdz`).
+- `coulomb_3c_ip` one-thread-per-triple small-L kernel (`kSmallLIp = 4`, 85% of triples, 18 I entries/axis via
+  in-place HRR, `coulomb_3c_ip_small_kernel`) vs warp-only baseline on `coraline` (RTX A4000 16 GB, `sm_86`,
+  PBE0/pcSseg-2, 2 reps; gradient parity <= 9.7e-13 Eh/Bohr):
+    caffeine (nao 644):  int3c_ip 3.47/3.49 -> 2.18/2.19 s (1.59x), grad_jk 4.82/4.83 -> 3.52/3.54 s,
+                         grad 6.70/6.68 -> 5.41/5.37 s
+    ala4 (nao 1064):     int3c_ip 11.19/11.28 -> 6.68/6.70 s (1.68x), grad_jk 17.65/17.76 -> 13.15/13.18 s,
+                         grad 22.73/22.92 -> 18.24/18.23 s
+- Tests: tests/test_gto_grad.py (FD for HF/LDA/PBE/PBE0, PySCF DF comparisons, coarse/FP32 path, water
+  optimisation, Cholesky/eigh W and `work_host`/`host_b`/`direct` modes); with test_gto_integrals and
+  test_molecular_nmr 50 passed on `coraline` (`sm_86`); HIP build (`gfx90a,gfx942,gfx1100`) compiles cleanly.
+- Crystals: periodic, so the plane-wave code (forces, stress, GIPAW via System.nmr) is the route: an ASE
+  cell filter over the plane-wave calculator, then System.nmr. Follow-up.
+- Open: remaining `coulomb_3c_ip` warp kernel for `l_a + l_b + l_c >= 5` (`to_sph` / `gamma` / `bcp` also
+  ~4 s on ala4); the 1e terms on the CPU; geomeTRIC (internal coordinates) when installed.

@@ -277,3 +277,8 @@ class NativeRKS:
     def make_rdm1(self):
         co = self.mo_coeff[:, self.mo_occ > 0]
         return 2.0 * co @ co.T
+
+    def nuc_grad(self):
+        """Analytic dE/dR (natm, 3), Hartree / Bohr, of the converged state (loupdft.gto_grad)."""
+        from .gto_grad import nuc_grad
+        return nuc_grad(self, self.timings)
