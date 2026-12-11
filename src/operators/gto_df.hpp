@@ -64,6 +64,11 @@ class GtoDf {
   void exchange_right_single(const double* x, int nset, double* k);
   // c_P = sum_mn B_P,mn d_mn (device naux)
   void fit_coeffs(const double* d, double* c);
+  // Nuclear gradient of E_J - hyb / 4 tr(D K[D]) for D = X X^T (x: device nao x ncol), the energy of these
+  // fits (gto_df_grad.cu): per orbital function m the derivative by its centre, h_ao[d nao + m], and per
+  // auxiliary function P likewise h_aux[d naux + P] (device, overwritten); the gradient on atom A is the sum
+  // over A's functions of both.
+  void grad_jk(const double* x, int ncol, double hyb, double* h_ao, double* h_aux);
 
   struct DevBasis {
     Shell* shells = nullptr;

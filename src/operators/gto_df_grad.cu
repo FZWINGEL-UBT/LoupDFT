@@ -140,7 +140,7 @@ void GtoDf::grad_jk(const double* x, int ncol, double hyb, double* h_ao, double*
     int s1 = s0, cb = 0;
     while (s1 < aux_.nshell && cb + ncart_l(aux_h_.shells[s1].l) <= cmax) cb += ncart_l(aux_h_.shells[s1++].l);
     LDFT_REQUIRE(s1 > s0, "gto: arena too small for one auxiliary shell (gradient)");
-    block_triples(s0, s1, tr);
+    block_triples(s0, s1, tr, kSmallLR);  // order only: coulomb_3c_ip runs every triple in the warp kernel
     dev_.upload(d_tr, tr.data(), tr.size() * sizeof(Triple));
     if (pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2)
       for (int o = 0; o < 3; ++o) dev_.zero(xc3 + o * sblk, sxc * cb * sizeof(double));
