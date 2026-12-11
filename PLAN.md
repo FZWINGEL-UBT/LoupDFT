@@ -3561,3 +3561,16 @@ under `gpu_split_rows=2` for tests; `0` disables), each rank computes its plane-
 21.1 s on leto, exercising `gpu_split_rows=2` across real/complex Gamma, spin, Davidson, ChefSI, ultrasoft,
 plus `gpu_split_rows=0`) and the single-GPU regression subset (132 passed in 342.7 s on leto) all pass. Next
 in B: the rotations `X C` (`op_a == 'N'`, `m == npw_pad`) over plane-wave row slices.
+
+**11 Dec 2026: stage B, third step (subspace rotations `A op(B)` split across output columns).** In
+`wave_gemm`, when `op_a == 'N'` and `m == npw_pad` (with `ldc == m`, `n >= G`, `m n k batch >= 2^24`, and
+`k >= 256` by default — or `0` under `gpu_split_rows=2` for tests), each rank computes its contiguous
+output-column slice `[n r / G, n (r + 1) / G)` directly in place into `C` (zero extra arena buffer and
+zero pack/unpack kernel, unlike a packed row slice over column-major wavefunctions) and gathers the
+`batch * G` contiguous segments via `Comm::allgather_device`. The `k >= 256` guard reflects the compute vs
+communication ratio (`O(m n k)` vs `O(m n)` allgather). `Davidson`'s Rayleigh-Ritz GEMMs now dispatch
+through `wave_gemm(dev_, false, ...)` so Davidson also gets both split Gram products and split rotations.
+`ScopedTimer` phases `"wave_gemm: split gram"` and `"wave_gemm: split rotate"` (zero overhead when
+`profile=0`) verify engagement in `tests/test_multi_gpu.py`. Verified on leto (27/27 `test_multi_gpu.py`
+in 17.9 s; 277 passed, 2 skipped in 531.9 s across the single-GPU solver/operator/forces/NMR regression
+subset) and full HIP fat-library build (`gfx90a,gfx942,gfx1100`, zero errors).

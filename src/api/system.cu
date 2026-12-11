@@ -855,7 +855,7 @@ void System::commit_rank() {
   if (windows) scf_driver->set_kwindows(kwindows.get());
   if (band_split) {
     scf_ham().set_band_split(comm);
-    if (params.gpu_split_rows) {  // the Gram products over row slices, live inside on_ranks only
+    if (params.gpu_split_rows) {  // Gram products (row slices) and rotations (column slices), live inside on_ranks only
       dev->set_row_split(comm, scf_ham().basis().npw_pad(), params.gpu_split_rows >= 2 ? 0.0 : double(1 << 24));
       dev->pause_row_split(true);
     }

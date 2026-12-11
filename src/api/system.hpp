@@ -74,8 +74,8 @@ struct SystemParams {
   // how a group divides the work: "k" (k-point pools), "bands" (one k-point: every GPU holds all of it and
   // transforms its share of the bands, stage B), "auto" (k with at least as many k-points as GPUs, else bands)
   std::string gpu_split = "auto";
-  // bands: also the products A^H B of the solvers over plane-wave row slices (1: those of at least 2^24
-  // multiply-adds; 2: all, for tests; 0: none)
+  // bands: also split solver wave_gemm products — Gram A^H B over plane-wave row slices and rotations A B over
+  // output column slices (1: >= 2^24 multiply-adds, rotations also k >= 256; 2: all, for tests; 0: none)
   int gpu_split_rows = 1;
   std::string xc = "pbe";
   std::string smearing = "none";

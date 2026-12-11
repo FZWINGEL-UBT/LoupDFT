@@ -237,3 +237,17 @@ def test_band_split_is_chosen_for_one_k_point():
         s.scf(**TIGHT)
     with pytest.raises(LoupDFTError, match="one k-point only"):
         System(**util.silicon(), ecut=8.0, kpts=[[0, 0, 0], [0.5, 0, 0]], gpus=G2, gpu_split="bands")
+
+
+def test_band_split_engages_gram_and_rotation_splits():
+    geometry, build, _ = _gamma("sio")
+    with System(**geometry, **build, gpus=G2, gpu_split_rows=2, profile=1) as s:
+        s.scf(**TIGHT)
+        prof_on = s.profile()
+    assert "wave_gemm: split gram" in prof_on
+    assert "wave_gemm: split rotate" in prof_on
+    with System(**geometry, **build, gpus=G2, gpu_split_rows=0, profile=1) as s:
+        s.scf(**TIGHT)
+        prof_off = s.profile()
+    assert "wave_gemm: split gram" not in prof_off
+    assert "wave_gemm: split rotate" not in prof_off

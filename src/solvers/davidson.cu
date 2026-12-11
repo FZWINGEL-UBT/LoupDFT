@@ -41,10 +41,10 @@ void Davidson::rayleigh_ritz_x() {
   const i64 sx = static_cast<i64>(nb) * npw, sg = static_cast<i64>(nb) * nb;
   ArenaScope scope(dev_.arena());
   c64* hs = dev_.arena().alloc<c64>(nks * sg);
-  gemm_batched(dev_, 'C', 'N', nb, nb, npw, c64{1.0, 0.0}, x_, npw, sx, hx_, npw, sx, c64{0.0, 0.0}, hs, nb, sg, nks);
+  wave_gemm(dev_, false, 'C', 'N', nb, nb, npw, c64{1.0, 0.0}, x_, npw, sx, hx_, npw, sx, c64{0.0, 0.0}, hs, nb, sg, nks);
   heev_batched(dev_, hs, nb, d_eps_, nks);
-  gemm_batched(dev_, 'N', 'N', npw, nb, nb, c64{1.0, 0.0}, x_, npw, sx, hs, nb, sg, c64{0.0, 0.0}, t1_, npw, sx, nks);
-  gemm_batched(dev_, 'N', 'N', npw, nb, nb, c64{1.0, 0.0}, hx_, npw, sx, hs, nb, sg, c64{0.0, 0.0}, t2_, npw, sx, nks);
+  wave_gemm(dev_, false, 'N', 'N', npw, nb, nb, c64{1.0, 0.0}, x_, npw, sx, hs, nb, sg, c64{0.0, 0.0}, t1_, npw, sx, nks);
+  wave_gemm(dev_, false, 'N', 'N', npw, nb, nb, c64{1.0, 0.0}, hx_, npw, sx, hs, nb, sg, c64{0.0, 0.0}, t2_, npw, sx, nks);
   dev_.sync();  // hs is scratch
   std::swap(x_, t1_);
   std::swap(hx_, t2_);
@@ -131,19 +131,19 @@ DavidsonResult Davidson::solve(const DavidsonOptions& opt) {
     // Rayleigh-Ritz in span[X, W]: upper triangle of the 2nb x 2nb matrix from three block products
     ScopedTimer rr_timer(dev_, "Rayleigh-Ritz (GEMM + eig)");
     dev_.zero(hs, static_cast<std::size_t>(nks) * sm * sizeof(c64));
-    gemm_batched(dev_, 'C', 'N', nb, nb, npw, c64{1.0, 0.0}, x_, npw, sx, hx_, npw, sx, c64{0.0, 0.0}, hs, m, sm, nks);
-    gemm_batched(dev_, 'C', 'N', nb, nb, npw, c64{1.0, 0.0}, x_, npw, sx, hw_, npw, sx, c64{0.0, 0.0},
-                 hs + static_cast<i64>(nb) * m, m, sm, nks);
-    gemm_batched(dev_, 'C', 'N', nb, nb, npw, c64{1.0, 0.0}, w_, npw, sx, hw_, npw, sx, c64{0.0, 0.0},
-                 hs + static_cast<i64>(nb) * m + nb, m, sm, nks);
+    wave_gemm(dev_, false, 'C', 'N', nb, nb, npw, c64{1.0, 0.0}, x_, npw, sx, hx_, npw, sx, c64{0.0, 0.0}, hs, m, sm, nks);
+    wave_gemm(dev_, false, 'C', 'N', nb, nb, npw, c64{1.0, 0.0}, x_, npw, sx, hw_, npw, sx, c64{0.0, 0.0},
+              hs + static_cast<i64>(nb) * m, m, sm, nks);
+    wave_gemm(dev_, false, 'C', 'N', nb, nb, npw, c64{1.0, 0.0}, w_, npw, sx, hw_, npw, sx, c64{0.0, 0.0},
+              hs + static_cast<i64>(nb) * m + nb, m, sm, nks);
     heev_batched(dev_, hs, m, d_w, nks);
     // x_new = X Y_x + W Y_w, hx_new likewise (Y = lowest nb eigenvectors)
-    gemm_batched(dev_, 'N', 'N', npw, nb, nb, c64{1.0, 0.0}, x_, npw, sx, hs, m, sm, c64{0.0, 0.0}, t1_, npw, sx, nks);
-    gemm_batched(dev_, 'N', 'N', npw, nb, nb, c64{1.0, 0.0}, w_, npw, sx, hs + nb, m, sm, c64{1.0, 0.0}, t1_, npw, sx,
-                 nks);
-    gemm_batched(dev_, 'N', 'N', npw, nb, nb, c64{1.0, 0.0}, hx_, npw, sx, hs, m, sm, c64{0.0, 0.0}, t2_, npw, sx, nks);
-    gemm_batched(dev_, 'N', 'N', npw, nb, nb, c64{1.0, 0.0}, hw_, npw, sx, hs + nb, m, sm, c64{1.0, 0.0}, t2_, npw, sx,
-                 nks);
+    wave_gemm(dev_, false, 'N', 'N', npw, nb, nb, c64{1.0, 0.0}, x_, npw, sx, hs, m, sm, c64{0.0, 0.0}, t1_, npw, sx, nks);
+    wave_gemm(dev_, false, 'N', 'N', npw, nb, nb, c64{1.0, 0.0}, w_, npw, sx, hs + nb, m, sm, c64{1.0, 0.0}, t1_, npw, sx,
+              nks);
+    wave_gemm(dev_, false, 'N', 'N', npw, nb, nb, c64{1.0, 0.0}, hx_, npw, sx, hs, m, sm, c64{0.0, 0.0}, t2_, npw, sx, nks);
+    wave_gemm(dev_, false, 'N', 'N', npw, nb, nb, c64{1.0, 0.0}, hw_, npw, sx, hs + nb, m, sm, c64{1.0, 0.0}, t2_, npw, sx,
+              nks);
     parallel_for(dev_, nvec, [=] __device__(i64 v) { eps[v] = d_w[(v / nb) * m + v % nb]; });
     dev_.sync();
     std::swap(x_, t1_);
