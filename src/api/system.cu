@@ -637,7 +637,10 @@ void System::commit_rank() {
       }
     }
   }
-  if (comm) comm->attach(*dev);
+  if (comm) {
+    comm->attach(*dev);
+    comm->setup_device();
+  }
   basis->upload(*dev);
   const bool windows = params.k_window > 0 && params.k_window < basis->nk();
   if (windows) {

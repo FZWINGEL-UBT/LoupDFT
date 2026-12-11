@@ -422,10 +422,14 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
       // positions of the k-spheres' plane waves in the k+q spheres (-1: missing)
       std::vector<i32> map(static_cast<std::size_t>(nkc) * npw_k, -1);
       for (int j = 0; j < nkc; ++j) {
-        std::map<std::array<i32, 3>, i32> pos;
         const GSphere& sq = bq.sphere(j);
-        for (int g = 0; g < sq.n(); ++g) pos[{sq.miller[3 * g], sq.miller[3 * g + 1], sq.miller[3 * g + 2]}] = g;
         const GSphere& sk = basis.sphere(k0 + j);
+        if (sq.miller == sk.miller) {
+          for (int g = 0; g < sk.n(); ++g) map[static_cast<std::size_t>(j) * npw_k + g] = g;
+          continue;
+        }
+        std::map<std::array<i32, 3>, i32> pos;
+        for (int g = 0; g < sq.n(); ++g) pos[{sq.miller[3 * g], sq.miller[3 * g + 1], sq.miller[3 * g + 2]}] = g;
         for (int g = 0; g < sk.n(); ++g) {
           const auto it = pos.find({sk.miller[3 * g], sk.miller[3 * g + 1], sk.miller[3 * g + 2]});
           if (it != pos.end()) map[static_cast<std::size_t>(j) * npw_k + g] = it->second;
@@ -1145,23 +1149,47 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
 
   mark(res.t_current);
   if (opt.comm) {
-    // several GPUs: every sum over k-points of the group's ranks (the rest is linear in them)
+    // several GPUs: batch host sums and maxima to minimise barrier rounds
     Comm& c = *opt.comm;
     c.allreduce_device(jf, 9 * nfft);
-    c.allreduce(res.fsum, 9);
-    c.allreduce(&Q[0][0], 27);
-    c.allreduce(&Qv[0][0], 27);
-    c.allreduce(para);
-    c.allreduce(para_oo);
-    c.allreduce(para_lq);
-    c.allreduce(res.dia);
-    res.cg_iterations = static_cast<int>(c.allreduce(static_cast<i64>(res.cg_iterations), Comm::Op::Max));
-    res.eig_iterations = static_cast<int>(c.allreduce(static_cast<i64>(res.eig_iterations), Comm::Op::Max));
+    const std::size_t n9 = static_cast<std::size_t>(9) * nat;
+    std::vector<double> dsum;
+    dsum.reserve(9 + 27 + 27 + 4 * n9);
+    dsum.insert(dsum.end(), res.fsum, res.fsum + 9);
+    dsum.insert(dsum.end(), &Q[0][0], &Q[0][0] + 27);
+    dsum.insert(dsum.end(), &Qv[0][0], &Qv[0][0] + 27);
+    dsum.insert(dsum.end(), para.begin(), para.end());
+    dsum.insert(dsum.end(), para_oo.begin(), para_oo.end());
+    dsum.insert(dsum.end(), para_lq.begin(), para_lq.end());
+    dsum.insert(dsum.end(), res.dia.begin(), res.dia.end());
+    c.allreduce(dsum);
+    std::size_t off = 0;
+    auto take = [&](double* dst, std::size_t cnt) {
+      std::copy(dsum.begin() + off, dsum.begin() + off + cnt, dst);
+      off += cnt;
+    };
+    take(res.fsum, 9);
+    take(&Q[0][0], 27);
+    take(&Qv[0][0], 27);
+    take(para.data(), n9);
+    take(para_oo.data(), n9);
+    take(para_lq.data(), n9);
+    take(res.dia.data(), n9);
+    double dmax[2] = {res.cg_residual, res.eig_residual};
+    c.allreduce(dmax, 2, Comm::Op::Max);
+    res.cg_residual = dmax[0];
+    res.eig_residual = dmax[1];
+    i64 imax[2] = {static_cast<i64>(res.cg_iterations), static_cast<i64>(res.eig_iterations)};
+    c.allreduce(imax, 2, Comm::Op::Max);
+    res.cg_iterations = static_cast<int>(imax[0]);
+    res.eig_iterations = static_cast<int>(imax[1]);
     res.cg_rounds = static_cast<int>(c.allreduce(static_cast<i64>(res.cg_rounds)));
-    res.cg_residual = c.allreduce(res.cg_residual, Comm::Op::Max);
-    res.eig_residual = c.allreduce(res.eig_residual, Comm::Op::Max);
+    if (c.rank() != 0) {
+      mark(res.t_other);
+      return res;
+    }
   }
-  // ---- susceptibility, Biot-Savart, totals ----
+  // ---- susceptibility, Biot-Savart, totals (rank 0 only) ----
   double chi[9], chiv[9];
   if (tr)
     for (int x = 0; x < 9; ++x) {
@@ -1177,44 +1205,68 @@ NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft
     res.shape[x] = -1e6 * 8.0 * kPi / 3.0 * chi[x];
   }
   {
+    // Biot-Savart on the GPU: B(G) = (4 pi / c) i G x j(G) / G^2, sigma_ab = -B_a(R)
     const auto& dims = basis.fft_dims();
-    std::vector<c64> jg(3 * nfft);
-    c64* work = ar.alloc<c64>(nfft);
-    const Mat3& B = lat.b();
+    const int d0 = dims[0], d1 = dims[1], d2 = dims[2];
+    const Mat3 B = lat.b();
+    ArenaScope bs_scope(ar);
+    c64* jg = ar.alloc<c64>(3 * nfft);
+    c64* bg = ar.alloc<c64>(3 * nfft);
+    double* d_frac = ar.alloc<double>(3 * static_cast<i64>(nat));
+    std::vector<double> h_frac(3 * static_cast<std::size_t>(nat));
+    for (int at = 0; at < nat; ++at)
+      for (int c = 0; c < 3; ++c) h_frac[3 * at + c] = atoms.frac()[at][c];
+    dev.upload(d_frac, h_frac.data(), h_frac.size() * sizeof(double));
+    double* d_bare = ar.alloc<double>(3 * static_cast<i64>(nat));
+    std::vector<double> h_bare(3 * static_cast<std::size_t>(nat));
+    const double inv_n = 1.0 / static_cast<double>(nfft);
+    const double bs_fac = 4.0 * kPi / kC;
     for (int b = 0; b < 3; ++b) {
-      for (int a = 0; a < 3; ++a) {
-        const double* src = jf + (static_cast<i64>(b) * 3 + a) * nfft;
-        parallel_for(dev, nfft, [=] __device__(i64 i) { work[i] = c64{src[i], 0.0}; });
-        fft.forward(work, 1);
-        dev.download(&jg[a * nfft], work, nfft * sizeof(c64));
-      }
-      // B(G) = (4 pi / c) i G x j(G) / G^2 (j(G) = forward transform / nfft), sigma_ab = -B_a(R)
-      for (int i1 = 0; i1 < dims[0]; ++i1)
-        for (int i2 = 0; i2 < dims[1]; ++i2)
-          for (int i3 = 0; i3 < dims[2]; ++i3) {
-            const i64 idx = (static_cast<i64>(i1) * dims[1] + i2) * dims[2] + i3;
-            if (idx == 0) continue;
-            const int m[3] = {i1 <= dims[0] / 2 ? i1 : i1 - dims[0], i2 <= dims[1] / 2 ? i2 : i2 - dims[1],
-                              i3 <= dims[2] / 2 ? i3 : i3 - dims[2]};
-            double G[3];
-            for (int c = 0; c < 3; ++c) G[c] = m[0] * B.m[0][c] + m[1] * B.m[1][c] + m[2] * B.m[2][c];
-            const double g2 = G[0] * G[0] + G[1] * G[1] + G[2] * G[2];
-            c64 jv[3];
-            for (int c = 0; c < 3; ++c) jv[c] = jg[c * nfft + idx] * (1.0 / static_cast<double>(nfft));
-            // i G x j
-            c64 bg[3];
-            for (int c = 0; c < 3; ++c) {
-              const int c1 = (c + 1) % 3, c2 = (c + 2) % 3;
-              const c64 cr = jv[c2] * G[c1] - jv[c1] * G[c2];
-              bg[c] = c64{-cr.im, cr.re} * (4.0 * kPi / kC / g2);
-            }
-            for (int at = 0; at < nat; ++at) {
-              const Vec3& fr = atoms.frac()[at];
-              const double ph = 2.0 * kPi * (m[0] * fr[0] + m[1] * fr[1] + m[2] * fr[2]);
-              const double cs = std::cos(ph), sn = std::sin(ph);
-              for (int c = 0; c < 3; ++c) res.bare[9 * at + 3 * c + b] -= 1e6 * (bg[c].re * cs - bg[c].im * sn);
-            }
-          }
+      const double* jb = jf + static_cast<i64>(b) * 3 * nfft;
+      parallel_for(dev, 3 * nfft, [=] __device__(i64 i) { jg[i] = c64{jb[i], 0.0}; });
+      for (int a = 0; a < 3; ++a) fft.forward(jg + a * nfft, 1);
+      parallel_for(dev, nfft, [=] __device__(i64 idx) {
+        if (idx == 0) {
+          bg[0] = bg[nfft] = bg[2 * nfft] = c64{0.0, 0.0};
+          return;
+        }
+        const int i3 = static_cast<int>(idx % d2);
+        const int i2 = static_cast<int>((idx / d2) % d1);
+        const int i1 = static_cast<int>(idx / (static_cast<i64>(d1) * d2));
+        const int m0 = i1 <= d0 / 2 ? i1 : i1 - d0;
+        const int m1 = i2 <= d1 / 2 ? i2 : i2 - d1;
+        const int m2 = i3 <= d2 / 2 ? i3 : i3 - d2;
+        const double g0 = m0 * B.m[0][0] + m1 * B.m[1][0] + m2 * B.m[2][0];
+        const double g1 = m0 * B.m[0][1] + m1 * B.m[1][1] + m2 * B.m[2][1];
+        const double g2 = m0 * B.m[0][2] + m1 * B.m[1][2] + m2 * B.m[2][2];
+        const double fac = bs_fac / (g0 * g0 + g1 * g1 + g2 * g2);
+        const c64 j0 = jg[idx] * inv_n, j1 = jg[nfft + idx] * inv_n, j2 = jg[2 * nfft + idx] * inv_n;
+        const c64 cr0 = j2 * g1 - j1 * g2;
+        const c64 cr1 = j0 * g2 - j2 * g0;
+        const c64 cr2 = j1 * g0 - j0 * g1;
+        bg[idx] = c64{-cr0.im, cr0.re} * fac;
+        bg[nfft + idx] = c64{-cr1.im, cr1.re} * fac;
+        bg[2 * nfft + idx] = c64{-cr2.im, cr2.re} * fac;
+      });
+      reduce_rows_tiled_k<3>(dev, nat, nfft, [=] __device__(i64 at, i64 idx, double* acc) {
+        if (idx == 0) return;
+        const int i3 = static_cast<int>(idx % d2);
+        const int i2 = static_cast<int>((idx / d2) % d1);
+        const int i1 = static_cast<int>(idx / (static_cast<i64>(d1) * d2));
+        const int m0 = i1 <= d0 / 2 ? i1 : i1 - d0;
+        const int m1 = i2 <= d1 / 2 ? i2 : i2 - d1;
+        const int m2 = i3 <= d2 / 2 ? i3 : i3 - d2;
+        const double ph = 2.0 * kPi * (m0 * d_frac[3 * at] + m1 * d_frac[3 * at + 1] + m2 * d_frac[3 * at + 2]);
+        double sn, cs;
+        sincos(ph, &sn, &cs);
+        for (int c = 0; c < 3; ++c) {
+          const c64 v = bg[c * nfft + idx];
+          acc[c] += v.re * cs - v.im * sn;
+        }
+      }, d_bare);
+      dev.download(h_bare.data(), d_bare, h_bare.size() * sizeof(double));
+      for (int at = 0; at < nat; ++at)
+        for (int c = 0; c < 3; ++c) res.bare[9 * at + 3 * c + b] -= 1e6 * h_bare[3 * at + c];
     }
   }
   for (int x = 0; x < 9 * nat; ++x) {

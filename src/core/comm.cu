@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <sstream>
 
 #include "core/device.hpp"
@@ -23,6 +24,7 @@ using ncclComm_t = void*;
 using nccl_init_all_t = int (*)(ncclComm_t*, int, const int*);
 using nccl_all_reduce_t = int (*)(const void*, void*, std::size_t, int, int, ncclComm_t, void*);
 using nccl_broadcast_t = int (*)(const void*, void*, std::size_t, int, int, ncclComm_t, void*);
+using nccl_all_gather_t = int (*)(const void*, void*, std::size_t, int, ncclComm_t, void*);
 using nccl_destroy_t = int (*)(ncclComm_t);
 using nccl_error_t = const char* (*)(int);
 using nccl_group_t = int (*)();
@@ -33,6 +35,7 @@ struct NcclLib {
   nccl_init_all_t init_all = nullptr;
   nccl_all_reduce_t all_reduce = nullptr;
   nccl_broadcast_t broadcast = nullptr;
+  nccl_all_gather_t all_gather = nullptr;
   nccl_destroy_t destroy = nullptr;
   nccl_error_t error = nullptr;
   nccl_group_t group_start = nullptr, group_end = nullptr;
@@ -57,6 +60,7 @@ const NcclLib* nccl_lib() {
       l->init_all = reinterpret_cast<nccl_init_all_t>(dlsym(h, "ncclCommInitAll"));
       l->all_reduce = reinterpret_cast<nccl_all_reduce_t>(dlsym(h, "ncclAllReduce"));
       l->broadcast = reinterpret_cast<nccl_broadcast_t>(dlsym(h, "ncclBroadcast"));
+      l->all_gather = reinterpret_cast<nccl_all_gather_t>(dlsym(h, "ncclAllGather"));
       l->destroy = reinterpret_cast<nccl_destroy_t>(dlsym(h, "ncclCommDestroy"));
       l->error = reinterpret_cast<nccl_error_t>(dlsym(h, "ncclGetErrorString"));
       l->group_start = reinterpret_cast<nccl_group_t>(dlsym(h, "ncclGroupStart"));
@@ -76,14 +80,33 @@ bool nccl_wanted() {
   return !(v && std::strcmp(v, "0") == 0);
 }
 
+// Process-wide pool of initialised NCCL/RCCL communicator groups keyed by exact GPU ordinal list.
+// Never destroyed at process exit: communicators still pooled go with the GPU context (as DevicePool).
+struct NcclPool {
+  std::mutex m;
+  std::map<std::vector<int>, std::vector<std::vector<ncclComm_t>>> free;
+};
+
+NcclPool& nccl_pool() {
+  static NcclPool* p = new NcclPool;
+  return *p;
+}
+
 }  // namespace
 
 struct CommGroup {
   explicit CommGroup(int n) : n(n), slot(n, nullptr), slot_n(n, 0), dev(n, nullptr), gpu(n, -1) {}
   ~CommGroup() {
-    if (lib)
-      for (void* c : nccl)
-        if (c) lib->destroy(c);
+    if (lib && !nccl.empty()) {
+      if (!aborted) {
+        NcclPool& pool = nccl_pool();
+        std::lock_guard<std::mutex> lock(pool.m);
+        pool.free[gpu].push_back(std::move(nccl));
+      } else {
+        for (void* c : nccl)
+          if (c) lib->destroy(c);
+      }
+    }
   }
   const int n;
   std::mutex m;
@@ -245,9 +268,10 @@ std::vector<double> Comm::allgather(const std::vector<double>& v) {
 
 void Comm::setup_device() {
   CommGroup& g = *g_;
+  if (g.n == 1 || g.device_ready.load(std::memory_order_acquire)) return;
   LDFT_REQUIRE(dev_, "Comm::attach before a device collective");
   barrier();  // every rank attached
-  if (rank_ == 0 && !g.device_ready) {
+  if (rank_ == 0) {
     std::vector<int> ids = g.gpu;
     std::vector<int> sorted = ids;
     std::sort(sorted.begin(), sorted.end());
@@ -255,21 +279,36 @@ void Comm::setup_device() {
     const NcclLib* lib = distinct && nccl_wanted() ? nccl_lib() : nullptr;
     std::string backend = "peer";
     if (lib) {
-      std::vector<ncclComm_t> comms(g.n, nullptr);
-      const int st = lib->init_all(comms.data(), g.n, ids.data());
-      (void)gpuSetDevice(ids[0]);
-      if (st == 0) {
+      std::vector<ncclComm_t> comms;
+      {
+        NcclPool& pool = nccl_pool();
+        std::lock_guard<std::mutex> lock(pool.m);
+        auto it = pool.free.find(ids);
+        if (it != pool.free.end() && !it->second.empty()) {
+          comms = std::move(it->second.back());
+          it->second.pop_back();
+        }
+      }
+      if (!comms.empty()) {
         g.lib = lib;
-        g.nccl = comms;
+        g.nccl = std::move(comms);
         backend = lib->name;
       } else {
-        for (void* c : comms)
-          if (c) lib->destroy(c);
+        comms.assign(g.n, nullptr);
+        const int st = lib->init_all(comms.data(), g.n, ids.data());
+        (void)gpuSetDevice(ids[0]);
+        if (st == 0) {
+          g.lib = lib;
+          g.nccl = std::move(comms);
+          backend = lib->name;
+        } else {
+          for (void* c : comms)
+            if (c) lib->destroy(c);
+        }
       }
     }
     std::lock_guard<std::mutex> lock(g.m);
     g.backend = backend;
-    g.device_ready = true;
   }
   barrier();
   if (!g.lib) {
@@ -284,6 +323,9 @@ void Comm::setup_device() {
       }
     }
   }
+  barrier();
+  if (rank_ == 0) g.device_ready.store(true, std::memory_order_release);
+  barrier();
 }
 
 double* Comm::scratch(std::size_t n) {
@@ -301,7 +343,7 @@ template <class T>
 void Comm::allreduce_device_impl(T* d, i64 n, int nccl_type) {
   CommGroup& g = *g_;
   if (g.n == 1 || n <= 0) return;
-  if (!g.device_ready) setup_device();
+  if (!g.device_ready.load(std::memory_order_acquire)) setup_device();
   if (g.lib) {
     const int st = g.lib->all_reduce(d, d, static_cast<std::size_t>(n), nccl_type, kNcclSum, g.nccl[rank_],
                                      dev_->stream());
@@ -349,7 +391,7 @@ void Comm::allreduce_device(float* d, i64 n) { allreduce_device_impl(d, n, kNccl
 void Comm::broadcast_device(double* d, i64 n, int root) {
   CommGroup& g = *g_;
   if (g.n == 1 || n <= 0) return;
-  if (!g.device_ready) setup_device();
+  if (!g.device_ready.load(std::memory_order_acquire)) setup_device();
   if (g.lib) {
     const int st = g.lib->broadcast(d, d, static_cast<std::size_t>(n), kNcclFloat64, root, g.nccl[rank_],
                                     dev_->stream());
@@ -371,9 +413,46 @@ void Comm::broadcast_device(double* d, i64 n, int root) {
 void Comm::allgather_device(void* d, const std::vector<Segment>& segments) {
   CommGroup& g = *g_;
   if (g.n == 1 || segments.empty()) return;
-  if (!g.device_ready) setup_device();
+  if (!g.device_ready.load(std::memory_order_acquire)) setup_device();
   char* base = static_cast<char*>(d);
   if (g.lib) {
+    // Fast path: nbatch equal-size contiguous G-rank blocks -> ncclAllGather
+    bool uniform = g.lib->all_gather != nullptr && (segments.size() % static_cast<std::size_t>(g.n) == 0);
+    const std::size_t nbatch = uniform ? segments.size() / static_cast<std::size_t>(g.n) : 0;
+    for (std::size_t b = 0; b < nbatch && uniform; ++b) {
+      const std::size_t off0 = segments[b * g.n].offset;
+      const std::size_t bytes0 = segments[b * g.n].bytes;
+      if (bytes0 == 0) {
+        uniform = false;
+        break;
+      }
+      for (int q = 0; q < g.n; ++q) {
+        const Segment& s = segments[b * g.n + q];
+        if (s.owner != q || s.bytes != bytes0 || s.offset != off0 + static_cast<std::size_t>(q) * bytes0) {
+          uniform = false;
+          break;
+        }
+      }
+    }
+    if (uniform && nbatch > 0) {
+      int st = 0;
+      if (nbatch == 1) {
+        const std::size_t off0 = segments[0].offset, bytes0 = segments[0].bytes;
+        st = g.lib->all_gather(base + off0 + static_cast<std::size_t>(rank_) * bytes0, base + off0, bytes0, kNcclInt8,
+                               g.nccl[rank_], dev_->stream());
+      } else {
+        st = g.lib->group_start();
+        for (std::size_t b = 0; b < nbatch && st == 0; ++b) {
+          const std::size_t off0 = segments[b * g.n].offset, bytes0 = segments[b * g.n].bytes;
+          st = g.lib->all_gather(base + off0 + static_cast<std::size_t>(rank_) * bytes0, base + off0, bytes0, kNcclInt8,
+                                 g.nccl[rank_], dev_->stream());
+        }
+        const int st2 = g.lib->group_end();
+        if (st == 0) st = st2;
+      }
+      LDFT_REQUIRE(st == 0, g.backend << " all-gather failed: " << (g.lib->error ? g.lib->error(st) : "?"));
+      return;
+    }
     int st = g.lib->group_start();
     for (const Segment& s : segments)
       if (st == 0 && s.bytes > 0)

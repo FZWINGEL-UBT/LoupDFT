@@ -10,6 +10,7 @@
 #include "operators/gto_ldf.hpp"
 #include "operators/gto_grid.hpp"
 #include "operators/gto_snk.hpp"
+#include "operators/gto_mgpu.hpp"
 #include "numerics/blas.hpp"
 #include "numerics/ozaki.hpp"
 #include "numerics/dense_solver.hpp"
@@ -26,6 +27,7 @@ struct ldft_gto {
   std::unique_ptr<gto::GtoLdf> ldf;
   std::unique_ptr<gto::GtoGrid> grid;
   std::unique_ptr<gto::GtoSnK> snk;
+  std::unique_ptr<gto::GtoMgpu> mgpu;
   bool single = false;  // early SCF cycles: K and the XC product in FP32
   int xc_mode = 0;      // GtoGrid::set_mode
   gto::HostBasis orb;  // Cartesian offsets set
@@ -125,17 +127,48 @@ int ldft_gto_create_local(int nshell, const int* shell_int, const double* shell_
   });
 }
 
+int ldft_gto_create_mgpu(int nshell, const int* shell_int, const double* shell_dbl, const double* exps,
+                         const double* coefs, const double* c2s, int nao, int nauxshell, const int* aux_int,
+                         const double* aux_dbl, const double* aux_exps, const double* aux_coefs,
+                         const double* aux_c2s, int naux, double arena_gib, const char* gpus, ldft_gto** out) {
+  return guarded([&] {
+    auto g = std::make_unique<ldft_gto>();
+    g->orb = host_basis(nshell, shell_int, shell_dbl, exps, coefs, c2s, nao);
+    int nc = 0;
+    for (auto& x : g->orb.shells) {
+      x.cart = nc;
+      nc += (x.l + 1) * (x.l + 2) / 2;
+    }
+    std::vector<int> ids = parse_gpu_list(gpus ? gpus : "");
+    g->mgpu = std::make_unique<gto::GtoMgpu>(
+        std::move(ids), g->orb, host_basis(nauxshell, aux_int, aux_dbl, aux_exps, aux_coefs, aux_c2s, naux), arena_gib);
+    *out = g.release();
+  });
+}
+
+int ldft_gto_mgpu_backend(ldft_gto* g, char* buf, int n) {
+  return guarded([&] {
+    const std::string s = g->mgpu ? g->mgpu->backend() : "single";
+    if (buf && n > 0) std::snprintf(buf, static_cast<std::size_t>(n), "%s", s.c_str());
+  });
+}
+
 void ldft_gto_free(ldft_gto* g) { delete g; }
 
 int ldft_gto_metric(ldft_gto* g, double* out) {
   return guarded([&] {
-    const std::vector<double> m = g->ldf ? g->ldf->metric() : g->df->metric();
+    const std::vector<double> m = g->mgpu ? g->mgpu->metric() : (g->ldf ? g->ldf->metric() : g->df->metric());
     std::copy(m.begin(), m.end(), out);
   });
 }
 
 int ldft_gto_build_df(ldft_gto* g, const double* w) {
   return guarded([&] {
+    if (g->mgpu) {
+      const int n = g->mgpu->naux();
+      g->mgpu->build(std::vector<double>(w, w + static_cast<std::size_t>(n) * n));
+      return;
+    }
     LDFT_REQUIRE(g->df, "gto: ldft_gto_build_df called on local DF handle");
     const int n = g->df->naux();
     g->df->build(std::vector<double>(w, w + static_cast<std::size_t>(n) * n));
@@ -153,7 +186,12 @@ int ldft_gto_build_ldf(ldft_gto* g, const double* w, const double* m) {
 
 int ldft_gto_fit_bytes(ldft_gto* g, unsigned long long* sparse_bytes, unsigned long long* dense_bytes) {
   return guarded([&] {
-    if (g->ldf) {
+    if (g->mgpu) {
+      const unsigned long long db =
+          static_cast<unsigned long long>(g->mgpu->npair()) * g->mgpu->naux() * sizeof(double);
+      *dense_bytes = db;
+      *sparse_bytes = db;
+    } else if (g->ldf) {
       *sparse_bytes = static_cast<unsigned long long>(g->ldf->sparse_bytes());
       *dense_bytes = static_cast<unsigned long long>(g->ldf->dense_bytes());
     } else {
@@ -167,6 +205,10 @@ int ldft_gto_fit_bytes(ldft_gto* g, unsigned long long* sparse_bytes, unsigned l
 
 int ldft_gto_eigh(ldft_gto* g, int n, const double* f, const double* s, double* w, double* c) {
   return guarded([&] {
+    if (g->mgpu) {
+      g->mgpu->eigh(n, f, s, w, c);
+      return;
+    }
     Device& dev = *g->dev;
     ArenaScope sc(dev.arena());
     auto& ar = dev.arena();
@@ -191,7 +233,7 @@ int ldft_gto_eigh(ldft_gto* g, int n, const double* f, const double* s, double* 
 int ldft_gto_coulomb_defer(ldft_gto* g, const double* d, int* deferred) {
   return guarded([&] {
     *deferred = 0;
-    if (g->ldf) return;
+    if (g->ldf || g->mgpu) return;
     const i64 nn = static_cast<i64>(g->df->nao()) * g->df->nao();
     if (g->df->b_device_cols() >= g->df->naux()) return;
     g->dev->upload(g->d_mat, d, nn * sizeof(double));
@@ -210,6 +252,10 @@ int ldft_gto_coulomb_take(ldft_gto* g, double* j) {
 
 int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j) {
   return guarded([&] {
+    if (g->mgpu) {
+      g->mgpu->coulomb(d, j);
+      return;
+    }
     const int n = g->orb.nsph;
     const i64 nn = static_cast<i64>(n) * n;
     g->dev->upload(g->d_mat, d, nn * sizeof(double));
@@ -242,6 +288,7 @@ int ldft_gto_exchange_local(ldft_gto* g, const double* l, int nocc, int ngroup, 
 
 int ldft_gto_set_work_host(ldft_gto* g, int on) {
   return guarded([&] {
+    if (g->mgpu) return;
     if (g->ldf) g->ldf->set_work_host(on != 0);
     else g->df->set_work_host(on != 0);
   });
@@ -254,7 +301,7 @@ int ldft_gto_set_direct(ldft_gto* g, int on) {
 }
 
 int ldft_gto_b_device_cols(ldft_gto* g, int* ndev) {
-  return guarded([&] { *ndev = g->df ? g->df->b_device_cols() : 0; });
+  return guarded([&] { *ndev = g->mgpu ? g->mgpu->naux() : (g->df ? g->df->b_device_cols() : 0); });
 }
 
 int ldft_gpu_mem_info(double* free_gib, double* total_gib) {
@@ -268,9 +315,13 @@ int ldft_gpu_mem_info(double* free_gib, double* total_gib) {
 
 int ldft_gto_set_exchange_single(ldft_gto* g, int on) {
   return guarded([&] {
+    g->single = on != 0;
+    if (g->mgpu) {
+      g->mgpu->set_exchange_single(on != 0);
+      return;
+    }
     if (g->ldf) g->ldf->set_exchange_single(on != 0);
     else g->df->set_exchange_single(on != 0);
-    g->single = on != 0;
     if (g->snk) g->snk->set_single(on != 0);
   });
 }
@@ -302,11 +353,18 @@ int ldft_gto_test_gemm(ldft_gto* g, int ta, int tb, int m, int n, int k, const d
 }
 
 int ldft_gto_set_xc_mode(ldft_gto* g, int mode) {
-  return guarded([&] { g->xc_mode = mode; });
+  return guarded([&] {
+    g->xc_mode = mode;
+    if (g->mgpu) g->mgpu->set_xc_mode(mode);
+  });
 }
 
 int ldft_gto_set_exchange_right(ldft_gto* g, const double* y, int ncol) {
   return guarded([&] {
+    if (g->mgpu) {
+      g->mgpu->set_exchange_right(y, ncol);
+      return;
+    }
     const int n = g->orb.nsph;
     if (g->ldf) g->ldf->reserve_exchange_right(ncol);
     else g->df->reserve_exchange_right(ncol);
@@ -320,6 +378,10 @@ int ldft_gto_set_exchange_right(ldft_gto* g, const double* y, int ncol) {
 
 int ldft_gto_exchange_right(ldft_gto* g, const double* x, int nset, int anti, double* k) {
   return guarded([&] {
+    if (g->mgpu) {
+      g->mgpu->exchange_right(x, nset, anti != 0, k);
+      return;
+    }
     const int n = g->orb.nsph;
     const i64 nn = static_cast<i64>(n) * n;
     const int rcols = g->ldf ? g->ldf->exchange_right_cols() : g->df->exchange_right_cols();
@@ -336,6 +398,10 @@ int ldft_gto_exchange_right(ldft_gto* g, const double* x, int nset, int anti, do
 
 int ldft_gto_exchange(ldft_gto* g, const double* x, const double* y, int ncol, double* k) {
   return guarded([&] {
+    if (g->mgpu) {
+      g->mgpu->exchange(x, y, ncol, k);
+      return;
+    }
     const int n = g->orb.nsph;
     const i64 nn = static_cast<i64>(n) * n;
     ArenaScope sc(g->dev->arena());
@@ -352,6 +418,12 @@ int ldft_gto_exchange(ldft_gto* g, const double* x, const double* y, int ncol, d
 
 int ldft_gto_set_grid(ldft_gto* g, int npoints, const double* points, const double* centres, int block) {
   return guarded([&] {
+    if (g->mgpu) {
+      const int nao = g->orb.nsph;
+      g->mgpu->set_grid(std::vector<double>(points, points + 4LL * npoints),
+                        std::vector<double>(centres, centres + 3LL * nao), block);
+      return;
+    }
     const int nao = g->orb.nsph;
     g->grid.reset();
     g->grid = std::make_unique<gto::GtoGrid>(*g->dev, g->orb.shells, g->orb.exps, g->orb.coefs, g->orb.c2s, nao,
@@ -363,6 +435,12 @@ int ldft_gto_set_grid(ldft_gto* g, int npoints, const double* points, const doub
 int ldft_gto_vxc(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, const double* y, int ncol,
                  double* v, double* exc, double* nelec) {
   return guarded([&] {
+    if (g->mgpu) {
+      const auto r = g->mgpu->vxc({kind, x_scale, c_scale}, x, y, ncol, v);
+      *exc = r.first;
+      *nelec = r.second;
+      return;
+    }
     LDFT_REQUIRE(g->grid, "gto: no grid");
     const int n = g->orb.nsph;
     const i64 nn = static_cast<i64>(n) * n;
@@ -383,6 +461,10 @@ int ldft_gto_vxc(ldft_gto* g, int kind, double x_scale, double c_scale, const do
 int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, const double* y,
                       int ncol, double* v) {
   return guarded([&] {
+    if (g->mgpu) {
+      g->mgpu->vxc_giao({kind, x_scale, c_scale}, x, y, ncol, v);
+      return;
+    }
     LDFT_REQUIRE(g->grid, "gto: no grid");
     const int n = g->orb.nsph;
     const i64 nn = static_cast<i64>(n) * n;
@@ -400,6 +482,11 @@ int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, con
 int ldft_gto_giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres, double* vj,
                      double* vk) {
   return guarded([&] {
+    if (g->mgpu) {
+      const int n = g->orb.nsph;
+      g->mgpu->giao_jk(co, nocc, d, std::vector<double>(centres, centres + 3LL * n), vj, vk);
+      return;
+    }
     const int n = g->orb.nsph;
     const i64 nn = static_cast<i64>(n) * n;
     ArenaScope sc(g->dev->arena());
@@ -436,6 +523,15 @@ int ldft_gto_xc_grad(ldft_gto* g, int kind, double x_scale, double c_scale, cons
                      const double* atoms, const int* ao_atom, const int* owner, const double* vol,
                      const double* radii_a, double* grad, double* exc) {
   return guarded([&] {
+    if (g->mgpu) {
+      const int n = g->orb.nsph, np = g->mgpu->grid_npoints();
+      LDFT_REQUIRE(np > 0, "gto mgpu: no grid");
+      *exc = g->mgpu->xc_grad({kind, x_scale, c_scale}, x, ncol, natm, std::vector<double>(atoms, atoms + 3LL * natm),
+                              std::vector<int>(ao_atom, ao_atom + n), std::vector<int>(owner, owner + np),
+                              std::vector<double>(vol, vol + np),
+                              std::vector<double>(radii_a, radii_a + static_cast<i64>(natm) * natm), grad);
+      return;
+    }
     LDFT_REQUIRE(g->grid, "gto: no grid");
     const int n = g->orb.nsph, np = g->grid->npoints();
     auto& ar = g->dev->arena();
@@ -451,6 +547,12 @@ int ldft_gto_xc_grad(ldft_gto* g, int kind, double x_scale, double c_scale, cons
 
 int ldft_gto_snk_set_grid(ldft_gto* g, int npoints, const double* points, int block, double* s_num) {
   return guarded([&] {
+    if (g->mgpu) {
+      const std::vector<double> sn =
+          g->mgpu->snk_set_grid(std::vector<double>(points, points + 4LL * npoints), block);
+      if (s_num) std::copy(sn.begin(), sn.end(), s_num);
+      return;
+    }
     const int nao = g->orb.nsph;
     g->snk.reset();
     g->snk = std::make_unique<gto::GtoSnK>(*g->dev, g->orb.shells, g->orb.exps, g->orb.coefs, g->orb.c2s, nao,
@@ -463,6 +565,11 @@ int ldft_gto_snk_set_grid(ldft_gto* g, int npoints, const double* points, int bl
 
 int ldft_gto_snk_set_q(ldft_gto* g, const double* q) {
   return guarded([&] {
+    if (g->mgpu) {
+      const i64 nn = static_cast<i64>(g->orb.nsph) * g->orb.nsph;
+      g->mgpu->snk_set_q(std::vector<double>(q, q + nn));
+      return;
+    }
     LDFT_REQUIRE(g->snk, "gto: no COSX grid");
     const i64 nn = static_cast<i64>(g->orb.nsph) * g->orb.nsph;
     g->snk->set_q(std::vector<double>(q, q + nn));
@@ -471,6 +578,10 @@ int ldft_gto_snk_set_q(ldft_gto* g, const double* q) {
 
 int ldft_gto_snk_exchange(ldft_gto* g, const double* x, const double* y, int ncol, double* k) {
   return guarded([&] {
+    if (g->mgpu) {
+      g->mgpu->snk_exchange(x, y, ncol, k);
+      return;
+    }
     LDFT_REQUIRE(g->snk, "gto: no COSX grid");
     const int n = g->orb.nsph;
     const i64 nn = static_cast<i64>(n) * n;
@@ -487,6 +598,10 @@ int ldft_gto_snk_exchange(ldft_gto* g, const double* x, const double* y, int nco
 
 int ldft_gto_snk_set_right(ldft_gto* g, const double* y, int ncol) {
   return guarded([&] {
+    if (g->mgpu) {
+      g->mgpu->snk_set_right(y, ncol);
+      return;
+    }
     LDFT_REQUIRE(g->snk, "gto: no COSX grid");
     const int n = g->orb.nsph;
     ArenaScope sc(g->dev->arena());
@@ -498,6 +613,10 @@ int ldft_gto_snk_set_right(ldft_gto* g, const double* y, int ncol) {
 
 int ldft_gto_snk_exchange_right(ldft_gto* g, const double* x, int nset, int anti, double* k) {
   return guarded([&] {
+    if (g->mgpu) {
+      g->mgpu->snk_exchange_right(x, nset, anti != 0, k);
+      return;
+    }
     LDFT_REQUIRE(g->snk, "gto: no COSX grid");
     const int n = g->orb.nsph;
     const i64 nn = static_cast<i64>(n) * n;

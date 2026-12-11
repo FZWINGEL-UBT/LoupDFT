@@ -36,16 +36,27 @@ def _ptr(a, t="d"):
 
 
 def _host_available_bytes():
-    """MemAvailable of /proc/meminfo (bytes), None where unknown."""
+    """Available host RAM (bytes), respecting Linux cgroup v2 memory limits when present."""
+    avail = None
     try:
         with open("/proc/meminfo") as f:
             for line in f:
                 if line.startswith("MemAvailable:"):
-                    return float(line.split()[1]) * 1024.0
+                    avail = float(line.split()[1]) * 1024.0
+                    break
     except OSError:
         pass
-    return None
-
+    try:
+        with open("/sys/fs/cgroup/memory.max") as f:
+            mx = f.read().strip()
+        if mx.isdigit():
+            with open("/sys/fs/cgroup/memory.current") as f:
+                cur = float(f.read().strip())
+            cg_avail = max(0.0, float(mx) - cur)
+            avail = cg_avail if avail is None else min(avail, cg_avail)
+    except OSError:
+        pass
+    return avail
 
 class DensityFit:
     """Density-fitted J and K on the GPU over a PySCF orbital basis `mol` and auxiliary basis `auxmol`
@@ -53,7 +64,7 @@ class DensityFit:
     over eigenvalues above `lindep` (PySCF's linear-dependence threshold)."""
 
     def __init__(self, mol, auxmol, arena_gib=None, lindep=1e-9, grid_gib=1.0,
-                 fit_method=None, ldf_rdom=None, ldf_pcut=None):
+                 fit_method=None, ldf_rdom=None, ldf_pcut=None, gpus=None):
         import ctypes
 
         from ._lib import check, lib
@@ -92,7 +103,19 @@ class DensityFit:
         check(lib().ldft_gpu_mem_info(ctypes.byref(free), ctypes.byref(total)))
         room = free.value * 2 ** 30 - max(2 ** 30, 0.1 * total.value * 2 ** 30) - grid_gib * 2 ** 30
         self._keep = (si, sd, e, c, ai, ad, ae, ac, c2s, a2s)
-        if self.fit_method == "local":
+        from .gto_mgpu import create_mgpu_handle, parse_gpus
+        gpu_list = parse_gpus(gpus)
+        self.gpus = gpu_list if len(gpu_list) > 1 else None
+        if self.gpus is not None:
+            if self.fit_method != "dense":
+                raise NotImplementedError("multi-GPU GTO currently supports fit_method='dense' (and k_method='cosx')")
+            self.direct = False
+            self.work_host = False
+            self.b_device_cols = self.naux
+            self._h = create_mgpu_handle(mol, auxmol, self.gpus, si, sd, e, c, c2s, ai, ad, ae, ac, a2s,
+                                         arena_gib=arena_gib, grid_gib=grid_gib)
+        elif self.fit_method == "local":
+            # local DF (single GPU)
             rdom_ang = float(os.environ.get("LOUPDFT_GTO_LDF_RDOM", "1.8")) if ldf_rdom is None else float(ldf_rdom)
             pcut = float(os.environ.get("LOUPDFT_GTO_LDF_PCUT", "1e-10")) if ldf_pcut is None else float(ldf_pcut)
             rdom_bohr = rdom_ang / 0.529177210903
@@ -228,6 +251,14 @@ class DensityFit:
                 return
             lib().ldft_gto_free(h)
             self._h = None
+
+    @property
+    def mgpu_backend(self) -> str:
+        import ctypes
+        from ._lib import check, lib
+        buf = ctypes.create_string_buffer(32)
+        check(lib().ldft_gto_mgpu_backend(self._h, buf, 32))
+        return buf.value.decode()
 
     def defer_j(self, dm):
         """Starts J of dm for take_j after the next K call (split mode: J rides on that K's pass over the host

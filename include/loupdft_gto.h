@@ -24,6 +24,13 @@ int ldft_gto_create_local(int nshell, const int* shell_int, const double* shell_
                           const double* aux_dbl, const double* aux_exps, const double* aux_coefs,
                           const double* aux_c2s, int naux, double arena_gib, double rdom_bohr, double pair_cut,
                           double lindep, ldft_gto** out);
+/* Multi-GPU dense DF + distributed XC grid + distributed COSX (PLAN.md section 15.1, stage D).
+ * gpus: comma-separated GPU ordinals (e.g. "0,1,2,3" or "0,0" for single-card peer testing). */
+int ldft_gto_create_mgpu(int nshell, const int* shell_int, const double* shell_dbl, const double* exps,
+                         const double* coefs, const double* c2s, int nao, int nauxshell, const int* aux_int,
+                         const double* aux_dbl, const double* aux_exps, const double* aux_coefs,
+                         const double* aux_c2s, int naux, double arena_gib, const char* gpus, ldft_gto** out);
+int ldft_gto_mgpu_backend(ldft_gto* g, char* buf, int n);
 void ldft_gto_free(ldft_gto* g);
 /* The auxiliary metric (P|Q), naux x naux. */
 int ldft_gto_metric(ldft_gto* g, double* out);
