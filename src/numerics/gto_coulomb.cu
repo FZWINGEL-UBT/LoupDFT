@@ -72,11 +72,12 @@ struct Outs {
   double* p[4];
 };
 
-template <bool kR>
+// kMode: 0 = full 1/r, 1 = long-range erf(omega r)/r, 2 = short-range erfc(|omega| r)/r = 1/r - erf(|omega| r)/r.
+template <bool kR, int kMode>
 __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* shells, const double* exps,
                                                                  const double* coefs, const double* rys,
                                                                  const Triple* triples, int ntriples, Outs outs,
-                                                                 i64 sa, i64 sb, i64 sc, bool mirror) {
+                                                                 i64 sa, i64 sb, i64 sc, bool mirror, double omega2) {
   constexpr int kPL = kR ? 8 : kPerLane;
   constexpr int kNo = kR ? 4 : 1;
   __shared__ double sh_rw[kWarps][2 * kRysMaxRoots];
@@ -132,15 +133,20 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
             PC[x] = P[x] - C.center[x];
             pc2 += PC[x] * PC[x];
           }
-          const double rho = p * q / (p + q), T = rho * pc2;
-          const double pref = 2.0 * 17.493418327624862 / (p * q * sqrt(p + q)) * kab * coefs[C.prim + ic_] * fac;
-          sync32();
-          if (lane < 2 * nr) rw[lane] = rys_value(rys, nr, T, lane);
-          sync32();
-          for (int r = 0; r < nr; ++r) {
-            const double u = rw[r];
-            if (lane < 3) {  // vertical recurrence of axis `lane`
-              const int x = lane;
+          const double rho = p * q / (p + q);
+          const double pref0 = 2.0 * 17.493418327624862 / (p * q * sqrt(p + q)) * kab * coefs[C.prim + ic_] * fac;
+          for (int pass = 0; pass < (kMode == 2 ? 2 : 1); ++pass) {
+            const bool use_erf = (kMode == 1) || (kMode == 2 && pass == 1);
+            const double theta = use_erf ? (omega2 / (rho + omega2)) : 1.0;
+            const double T = (use_erf ? (rho * theta) : rho) * pc2;
+            const double pref = use_erf ? (pref0 * (kMode == 2 ? -sqrt(theta) : sqrt(theta))) : pref0;
+            sync32();
+            if (lane < 2 * nr) rw[lane] = rys_value(rys, nr, T, lane);
+            sync32();
+            for (int r = 0; r < nr; ++r) {
+              const double u = use_erf ? (rw[r] * theta) : rw[r];
+              if (lane < 3) {  // vertical recurrence of axis `lane`
+                const int x = lane;
               const double b00 = 0.5 * u / (p + q), b10 = 0.5 * (1.0 - rho * u / p) / p,
                            b01 = 0.5 * (1.0 - rho * u / q) / q;
               const double c00 = PA[x] - rho / p * u * PC[x], c00p = rho / q * u * PC[x];
@@ -188,6 +194,7 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
             }
             sync32();
           }
+          }
         }
       }
     for (int s = 0; s < kPL; ++s) {
@@ -207,11 +214,11 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
 
 // One thread per triple for l_a + l_b + l_c <= kSmallL (kSmallL 3: at most 27 functions, three roots with b raised):
 // the same quadrature, with every table in registers / local memory.
-template <bool kR, int kL>
+template <bool kR, int kL, int kMode>
 __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shells, const double* exps,
                                                                const double* coefs, const double* rys,
                                                                const Triple* triples, int ntriples, Outs outs,
-                                                               i64 sa, i64 sb, i64 sc, bool mirror) {
+                                                               i64 sa, i64 sb, i64 sc, bool mirror, double omega2) {
   constexpr int kNo = kR ? 4 : 1;
   constexpr int kE = kL + 2;          // e up to la + lbt <= kL + 1
   constexpr int kF = kL + 1;          // f up to lc <= kL
@@ -252,12 +259,18 @@ __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shel
           PC[x] = P[x] - C.center[x];
           pc2 += PC[x] * PC[x];
         }
-        const double rho = p * q / (p + q), T = rho * pc2;
-        const double pref = 2.0 * 17.493418327624862 / (p * q * sqrt(p + q)) * kab * coefs[C.prim + ic_] * fac;
-        for (int r = 0; r < kRoots; ++r) {
-          if (r >= nr) break;
-          const double u = rys_value(rys, nr, T, r), w = rys_value(rys, nr, T, nr + r);
-          const double b00 = 0.5 * u / (p + q), b10 = 0.5 * (1.0 - rho * u / p) / p,
+        const double rho = p * q / (p + q);
+        const double pref0 = 2.0 * 17.493418327624862 / (p * q * sqrt(p + q)) * kab * coefs[C.prim + ic_] * fac;
+        for (int pass = 0; pass < (kMode == 2 ? 2 : 1); ++pass) {
+          const bool use_erf = (kMode == 1) || (kMode == 2 && pass == 1);
+          const double theta = use_erf ? (omega2 / (rho + omega2)) : 1.0;
+          const double T = (use_erf ? (rho * theta) : rho) * pc2;
+          const double pref = use_erf ? (pref0 * (kMode == 2 ? -sqrt(theta) : sqrt(theta))) : pref0;
+          for (int r = 0; r < kRoots; ++r) {
+            if (r >= nr) break;
+            const double u = use_erf ? (rys_value(rys, nr, T, r) * theta) : rys_value(rys, nr, T, r);
+            const double w = rys_value(rys, nr, T, nr + r);
+            const double b00 = 0.5 * u / (p + q), b10 = 0.5 * (1.0 - rho * u / p) / p,
                        b01 = 0.5 * (1.0 - rho * u / q) / q;
           for (int x = 0; x < 3; ++x) {
             const double c00 = PA[x] - rho / p * u * PC[x], c00p = rho / q * u * PC[x];
@@ -303,6 +316,7 @@ __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shel
               acc[kNo > 3 ? 3 : 0][el] += v[0] * v[1] * vr[2];
             }
           }
+        }
         }
       }
     }
@@ -965,37 +979,69 @@ int order_small_first(std::vector<Triple>& triples, const std::vector<Shell>& sh
 
 void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                 const Triple* triples, int ntriples, double* out, i64 sa, i64 sb, i64 sc, bool mirror_ab,
-                int nsmall) {
+                int nsmall, double omega) {
   if (ntriples <= 0) return;
   Outs o{{out, nullptr, nullptr, nullptr}};
+  const double omega2 = omega * omega;
   if (nsmall > 0) {
-    coulomb_3c_small_kernel<false, kSmallL><<<(nsmall + 127) / 128, 128, 0, dev.stream()>>>(shells, exps, coefs, rys, triples,
-                                                                                   nsmall, o, sa, sb, sc, mirror_ab);
+    const int nb = (nsmall + 127) / 128;
+    if (omega > 0.0)
+      coulomb_3c_small_kernel<false, kSmallL, 1><<<nb, 128, 0, dev.stream()>>>(
+          shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc, mirror_ab, omega2);
+    else if (omega < 0.0)
+      coulomb_3c_small_kernel<false, kSmallL, 2><<<nb, 128, 0, dev.stream()>>>(
+          shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc, mirror_ab, omega2);
+    else
+      coulomb_3c_small_kernel<false, kSmallL, 0><<<nb, 128, 0, dev.stream()>>>(
+          shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc, mirror_ab, 0.0);
     LDFT_CUDA(gpuGetLastError());
   }
   const int rest = ntriples - nsmall;
   if (rest <= 0) return;
   const int blocks = (rest + kWarps - 1) / kWarps;
-  coulomb_3c_kernel<false><<<blocks, 32 * kWarps, 0, dev.stream()>>>(shells, exps, coefs, rys, triples + nsmall, rest,
-                                                                     o, sa, sb, sc, mirror_ab);
+  if (omega > 0.0)
+    coulomb_3c_kernel<false, 1><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, omega2);
+  else if (omega < 0.0)
+    coulomb_3c_kernel<false, 2><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, omega2);
+  else
+    coulomb_3c_kernel<false, 0><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, 0.0);
   LDFT_CUDA(gpuGetLastError());
 }
 
 void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                   const Triple* triples, int ntriples, double* const out[4], i64 sa, i64 sb, i64 sc, bool mirror_ab,
-                  int nsmall) {
+                  int nsmall, double omega) {
   if (ntriples <= 0) return;
   Outs o{{out[0], out[1], out[2], out[3]}};
+  const double omega2 = omega * omega;
   if (nsmall > 0) {
-    coulomb_3c_small_kernel<true, kSmallLR><<<(nsmall + 127) / 128, 128, 0, dev.stream()>>>(shells, exps, coefs, rys, triples,
-                                                                                  nsmall, o, sa, sb, sc, mirror_ab);
+    const int nb = (nsmall + 127) / 128;
+    if (omega > 0.0)
+      coulomb_3c_small_kernel<true, kSmallLR, 1><<<nb, 128, 0, dev.stream()>>>(
+          shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc, mirror_ab, omega2);
+    else if (omega < 0.0)
+      coulomb_3c_small_kernel<true, kSmallLR, 2><<<nb, 128, 0, dev.stream()>>>(
+          shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc, mirror_ab, omega2);
+    else
+      coulomb_3c_small_kernel<true, kSmallLR, 0><<<nb, 128, 0, dev.stream()>>>(
+          shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc, mirror_ab, 0.0);
     LDFT_CUDA(gpuGetLastError());
   }
   const int rest = ntriples - nsmall;
   if (rest <= 0) return;
   const int blocks = (rest + kWarps - 1) / kWarps;
-  coulomb_3c_kernel<true><<<blocks, 32 * kWarps, 0, dev.stream()>>>(shells, exps, coefs, rys, triples + nsmall, rest,
-                                                                    o, sa, sb, sc, mirror_ab);
+  if (omega > 0.0)
+    coulomb_3c_kernel<true, 1><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, omega2);
+  else if (omega < 0.0)
+    coulomb_3c_kernel<true, 2><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, omega2);
+  else
+    coulomb_3c_kernel<true, 0><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, 0.0);
   LDFT_CUDA(gpuGetLastError());
 }
 

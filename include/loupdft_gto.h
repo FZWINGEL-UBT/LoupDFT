@@ -24,6 +24,11 @@ int ldft_gto_create_local(int nshell, const int* shell_int, const double* shell_
                           const double* aux_dbl, const double* aux_exps, const double* aux_coefs,
                           const double* aux_c2s, int naux, double arena_gib, double rdom_bohr, double pair_cut,
                           double lindep, ldft_gto** out);
+/* Same as ldft_gto_create, with range-separation parameter omega > 0 for erf(omega * r) / r (0.0 = 1/r). */
+int ldft_gto_create_rs(int nshell, const int* shell_int, const double* shell_dbl, const double* exps,
+                       const double* coefs, const double* c2s, int nao, int nauxshell, const int* aux_int,
+                       const double* aux_dbl, const double* aux_exps, const double* aux_coefs, const double* aux_c2s,
+                       int naux, double omega, double arena_gib, ldft_gto** out);
 void ldft_gto_free(ldft_gto* g);
 /* The auxiliary metric (P|Q), naux x naux. */
 int ldft_gto_metric(ldft_gto* g, double* out);
@@ -33,6 +38,8 @@ int ldft_gto_build_df(ldft_gto* g, const double* w);
 int ldft_gto_build_ldf(ldft_gto* g, const double* w, const double* m);
 /* Exact stored fit bytes (sparse_bytes) vs dense packed B bytes (dense_bytes). */
 int ldft_gto_fit_bytes(ldft_gto* g, unsigned long long* sparse_bytes, unsigned long long* dense_bytes);
+/* Spectrally compressed build: W_r has shape naux_eff x naux (row-major, naux_eff <= naux). */
+int ldft_gto_build_df_compressed(ldft_gto* g, const double* w, int naux_eff);
 /* J[D]. */
 int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j);
 /* F C = S C diag(w) for symmetric f and positive definite s (n x n) on the GPU (cuSOLVER / rocSOLVER sygvd):
@@ -86,6 +93,20 @@ int ldft_gto_set_grid(ldft_gto* g, int npoints, const double* points, const doub
 int ldft_gto_vxc(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, const double* y, int ncol,
                  double* v, double* exc,
                  double* nelec);
+/* Same as ldft_gto_vxc, with range-separation omega (bohr^-1) for short-range XC kinds (2 sr-PBE-dRPA, 3 sr-PBE, 4 sr-LDA). */
+int ldft_gto_vxc_rs(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* x,
+                    const double* y, int ncol, double* v, double* exc, double* nelec);
+/* GPU Sylvester RI-dRPA (and optional AC-SOSEX / AXK exchange-ring) using this handle's packed DF tensor B.
+ * co: nao x nocc (col-major), cv: nao x nvirt (col-major); spin_factor: 2.0 closed-shell, 1.0 single-spin;
+ * xring_mode: 0 dRPA only, 1 dRPA + AC-SOSEX, 2 dRPA + AXK; timings[5] = {bia, scale, gemm, chol, xring} (optional). */
+int ldft_gto_rpa(ldft_gto* g, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
+                 const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
+                 int xring_mode, double* ec_drpa, double* ec_xring, double* timings);
+/* Extended GPU RPA / Laplace & kappa-OS-MP2: also returns free ec_os_mp2 (in mode 0) and accepts ozaki_slices (0=default, 2..9). */
+int ldft_gto_rpa_ex(ldft_gto* g, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
+                    const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
+                    int xring_mode, int ozaki_slices, double* ec_drpa, double* ec_xring, double* ec_os_mp2,
+                    double* timings);
 /* The GIAO XC term (3 x nao x nao, antisymmetric; each column-major). */
 int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, const double* y,
                       int ncol, double* v);

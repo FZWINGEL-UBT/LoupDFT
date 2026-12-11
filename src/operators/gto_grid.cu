@@ -15,6 +15,7 @@
 #include "numerics/blas.hpp"
 #include "numerics/ozaki.hpp"
 #include "operators/xc_generated.hpp"
+#include "operators/xc_sr.hpp"
 
 namespace ldft::gto {
 namespace {
@@ -91,13 +92,28 @@ __device__ inline void xc_eval(GtoXc xc, double rho, double sigma, double& e, do
   e = vr = vs = 0.0;
   if (rho <= 1e-25) return;
   if (sigma < 0.0) sigma = 0.0;
-  double ex, dx, sx = 0.0, ec, dc, sc = 0.0;
+  double ex = 0.0, dx = 0.0, sx = 0.0, ec = 0.0, dc = 0.0, sc = 0.0;
   if (xc.kind == kGtoLda) {
     xcg_lda_x(rho, ex, dx);
     xcg_lda_c_pw_u(rho, ec, dc);
-  } else {
+  } else if (xc.kind == kGtoPbe) {
     xcg_gga_x_pbe(rho, sigma, ex, dx, sx);
     xcg_gga_c_pbe_u(rho, sigma, ec, dc, sc);
+  } else if (xc.kind == kGtoSrPbeDrpa) {
+    xcg_sr_pbe_x_chg(rho, sigma, xc.omega, ex, dx, sx);
+    xcg_sr_pbe_c(rho, sigma, xc.omega, 1.0, ec, dc, sc);
+  } else if (xc.kind == kGtoSrPbe) {
+    xcg_sr_pbe_x_chg(rho, sigma, xc.omega, ex, dx, sx);
+    xcg_sr_pbe_c(rho, sigma, xc.omega, 0.0, ec, dc, sc);
+  } else if (xc.kind == kGtoSrLda) {
+    xcg_sr_lda_x(rho, xc.omega, ex, dx);
+    xcg_sr_lda_c(rho, xc.omega, 1.0, ec, dc);
+  } else if (xc.kind == kGtoSrHjsDrpa) {
+    xcg_sr_pbe_x_hjs(rho, sigma, xc.omega, ex, dx, sx);
+    xcg_sr_pbe_c(rho, sigma, xc.omega, 1.0, ec, dc, sc);
+  } else if (xc.kind == kGtoSrHjs) {
+    xcg_sr_pbe_x_hjs(rho, sigma, xc.omega, ex, dx, sx);
+    xcg_sr_pbe_c(rho, sigma, xc.omega, 0.0, ec, dc, sc);
   }
   e = xc.x_scale * ex + xc.c_scale * ec;
   vr = xc.x_scale * dx + xc.c_scale * dc;

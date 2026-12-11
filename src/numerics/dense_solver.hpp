@@ -31,6 +31,11 @@ int cholesky_inverse_each(Device& dev, c64* a, int n, int batch, bool real_value
 int sygvd_lower_lwork(Device& dev, int n, double* a, double* b, double* w);
 void sygvd_lower(Device& dev, int n, double* a, double* b, double* w, double* work, int lwork, int* info);
 
+// Real symmetric positive-definite Cholesky (upper triangle U^T U = A, in place); returns cuSOLVER/rocSOLVER info (0 = ok).
+int potrf_real(Device& dev, double* a, int n);
+// Real symmetric eigendecomposition A = V diag(w) V^T (upper triangle, eigenvectors overwrite A, w ascending).
+void syevd_real(Device& dev, double* a, int n, double* w);
+
 }  // namespace ldft::dense_solver
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
