@@ -35,6 +35,18 @@ def _ptr(a, t="d"):
     return a.ctypes.data_as(ctypes.POINTER(ctypes.c_double if t == "d" else ctypes.c_int))
 
 
+def _host_available_bytes():
+    """MemAvailable of /proc/meminfo (bytes), None where unknown."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return float(line.split()[1]) * 1024.0
+    except OSError:
+        pass
+    return None
+
+
 class DensityFit:
     """Density-fitted J and K on the GPU over a PySCF orbital basis `mol` and auxiliary basis `auxmol`
     (spherical functions; PySCF's AO order). B = W (Q|mn) with W the pseudo-inverse square root of the metric
@@ -54,39 +66,72 @@ class DensityFit:
         # and the GIAO BC' (1 nao naux nocc)
         npair, nocc = self.nao * (self.nao + 1) // 2, max(1, mol.nelectron // 2)
         b_bytes = 8.0 * self.naux * npair
-        work = (3 * min(2.0 ** 30, 8.0 * self.naux * self.nao ** 2) + 2.0 * 8.0 * self.nao * self.naux * nocc
-                + 8.0 * self.naux ** 2 * 3 + 5e8)
-        # B on the device as far as it fits next to the work arrays, the remaining auxiliary columns in pinned host
-        # memory (split mode; LOUPDFT_GTO_HOST_B: 1 all on the host, 0 all on the device, default automatic;
-        # LOUPDFT_GTO_B_DEVICE_GIB caps the device part)
-        mode = os.environ.get("LOUPDFT_GTO_HOST_B", "auto")
+        work_bytes = 2.0 * 8.0 * self.nao * self.naux * nocc  # B Y cache + GIAO BC'
+        base = 3 * min(2.0 ** 30, 8.0 * self.naux * self.nao ** 2) + 8.0 * self.naux ** 2 * 3 + 5e8
         col = 8.0 * npair
-        if mode == "auto":
-            free = ctypes.c_double()
-            total = ctypes.c_double()
-            check(lib().ldft_gpu_mem_info(ctypes.byref(free), ctypes.byref(total)))
-            room = free.value * 2 ** 30 - max(2 ** 30, 0.1 * total.value * 2 ** 30) - work - grid_gib * 2 ** 30
-            cap = os.environ.get("LOUPDFT_GTO_B_DEVICE_GIB")
-            if cap:
-                room = min(room, float(cap) * 2 ** 30)
-            self.b_device_cols = self.naux if b_bytes <= room else max(0, int(room // col))
+        # Placement, cheapest first (LOUPDFT_GTO_HOST_B: 1 all of B on the host, 0 all on the device;
+        # LOUPDFT_GTO_B_DEVICE_GIB caps the device part; LOUPDFT_GTO_HOST_WORK 0/1 the work arrays;
+        # LOUPDFT_GTO_DIRECT 0/1 recomputing B; default automatic):
+        #   1. B and the work arrays on the GPU;
+        #   2. the work arrays in pinned host memory (streamed per block; ~nocc / (nao / 2) of B's traffic);
+        #   3. B split: device columns as far as they fit, the rest in pinned host memory;
+        #   4. direct: B not stored, the three-centre integrals recomputed in every product (when B does not
+        #      fit in host memory either).
+        mode = os.environ.get("LOUPDFT_GTO_HOST_B", "auto")
+        hw_env = os.environ.get("LOUPDFT_GTO_HOST_WORK", "auto")
+        dir_env = os.environ.get("LOUPDFT_GTO_DIRECT", "auto")
+        free = ctypes.c_double()
+        total = ctypes.c_double()
+        check(lib().ldft_gpu_mem_info(ctypes.byref(free), ctypes.byref(total)))
+        room = free.value * 2 ** 30 - max(2 ** 30, 0.1 * total.value * 2 ** 30) - grid_gib * 2 ** 30
+        cap = os.environ.get("LOUPDFT_GTO_B_DEVICE_GIB")
+        host_avail = _host_available_bytes()
+        self.work_host = hw_env == "1"
+        self.direct = dir_env == "1"
+        if hw_env == "auto" and not self.direct and b_bytes + base + work_bytes > room:
+            self.work_host = True
+        work = base + (2.0 ** 30 if self.work_host else work_bytes)
+        broom = room - work
+        if cap:
+            broom = min(broom, float(cap) * 2 ** 30)
+        if self.direct:
+            self.b_device_cols = 0
+        elif mode == "auto":
+            self.b_device_cols = self.naux if b_bytes <= broom else max(0, int(broom // col))
         else:
             self.b_device_cols = 0 if mode not in ("0", "") else self.naux
-        if self.b_device_cols < self.naux:
+        if not self.direct and self.b_device_cols < self.naux:
             # two staging blocks for the host part (np x one unpack block each)
             pblk = max(1.0, min(self.naux, 2.0 ** 30 / (8.0 * self.nao ** 2)))
             stage = 2 * col * pblk
             self.b_device_cols = max(0, self.b_device_cols - int(stage // col) - 1)
             work += stage
+            host_need = col * (self.naux - self.b_device_cols) + (work_bytes if self.work_host else 0.0)
+            if dir_env == "auto" and host_avail is not None and host_need > 0.8 * host_avail:
+                self.direct = True
+        if self.direct:
+            # the half-transformed arrays take what the GPU has (chunks of occupied columns); BC' on the host
+            # when it does not fit beside them
+            self.b_device_cols = 0
+            if hw_env == "auto":
+                self.work_host = work_bytes / 2 > 0.3 * room
+            work = max(base + 2.0 ** 30, 0.9 * room)
         if arena_gib is None:
-            arena_gib = (work + col * self.b_device_cols) / 2 ** 30 + grid_gib
+            arena_gib = (work + col * (0 if self.direct else self.b_device_cols)) / 2 ** 30 + grid_gib
         h = ctypes.c_void_p()
         self._keep = (si, sd, e, c, ai, ad, ae, ac, c2s, a2s)
         check(lib().ldft_gto_create(len(si), _ptr(si, "i"), _ptr(sd), _ptr(e), _ptr(c), _ptr(c2s), self.nao,
                                     len(ai), _ptr(ai, "i"), _ptr(ad), _ptr(ae), _ptr(ac), _ptr(a2s), self.naux,
                                     ctypes.c_double(arena_gib), ctypes.byref(h)))
         self._h = h
-        if self.b_device_cols < self.naux:
+        if self.direct:
+            check(lib().ldft_gto_set_direct(self._h, 1))
+        if self.work_host:
+            check(lib().ldft_gto_set_work_host(self._h, 1))
+        if os.environ.get("LOUPDFT_GTO_PROFILE"):
+            print(f"[gto] placement: {'direct (B recomputed)' if self.direct else 'B stored'}, work arrays "
+                  f"{'host' if self.work_host else 'device'}, arena {arena_gib:.2f} GiB", flush=True)
+        if not self.direct and self.b_device_cols < self.naux:
             check(lib().ldft_gto_set_b_device_cols(self._h, self.b_device_cols))
         m = np.zeros((self.naux, self.naux))
         check(lib().ldft_gto_metric(self._h, _ptr(m)))
@@ -114,7 +159,7 @@ class DensityFit:
         nd = ctypes.c_int()
         check(lib().ldft_gto_b_device_cols(self._h, ctypes.byref(nd)))
         self.b_device_cols = nd.value  # rounded to whole unpack blocks
-        if nd.value < self.naux and os.environ.get("LOUPDFT_GTO_PROFILE"):
+        if not self.direct and nd.value < self.naux and os.environ.get("LOUPDFT_GTO_PROFILE"):
             print(f"[gto] B split: {nd.value} of {self.naux} auxiliary columns on the device, "
                   f"{(self.naux - nd.value) * col / 2 ** 30:.2f} GiB in pinned host memory", flush=True)
 

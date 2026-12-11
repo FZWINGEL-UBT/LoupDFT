@@ -40,6 +40,11 @@ int ldft_gto_exchange(ldft_gto* g, const double* x, const double* y, int ncol, d
  * ldft_gto_b_device_cols: the columns on the device after the build. */
 int ldft_gto_set_b_device_cols(ldft_gto* g, int ndev);
 int ldft_gto_b_device_cols(ldft_gto* g, int* ndev);
+/* Work arrays (the B Y cache of exchange_right, the GIAO BC') in pinned host memory, streamed per block; before
+ * the first exchange_right. */
+int ldft_gto_set_work_host(ldft_gto* g, int on);
+/* Direct mode (before ldft_gto_build_df): B is not stored, every product recomputes the 3c integrals. */
+int ldft_gto_set_direct(ldft_gto* g, int on);
 /* Free and total memory of the current GPU (GiB). */
 int ldft_gpu_mem_info(double* free_gib, double* total_gib);
 int ldft_gto_set_exchange_single(ldft_gto* g, int on);

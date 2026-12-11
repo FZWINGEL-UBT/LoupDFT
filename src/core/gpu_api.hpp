@@ -45,6 +45,7 @@ using gpuGraphExec_t = hipGraphExec_t;
 #define gpuMallocHost(ptr, bytes) hipHostMalloc(ptr, bytes, hipHostMallocDefault)
 #define gpuFreeHost hipHostFree
 #define gpuMemcpyAsync hipMemcpyAsync
+#define gpuMemcpy2DAsync hipMemcpy2DAsync
 #define gpuMemsetAsync hipMemsetAsync
 #define gpuMemGetInfo hipMemGetInfo
 #define gpuMemcpyHostToDevice hipMemcpyHostToDevice
@@ -151,6 +152,7 @@ using gpuGraphExec_t = cudaGraphExec_t;
 #define gpuMallocHost cudaMallocHost
 #define gpuFreeHost cudaFreeHost
 #define gpuMemcpyAsync cudaMemcpyAsync
+#define gpuMemcpy2DAsync cudaMemcpy2DAsync
 #define gpuMemsetAsync cudaMemsetAsync
 #define gpuMemGetInfo cudaMemGetInfo
 #define gpuMemcpyHostToDevice cudaMemcpyHostToDevice

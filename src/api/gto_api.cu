@@ -158,6 +158,14 @@ int ldft_gto_set_b_device_cols(ldft_gto* g, int ndev) {
   return guarded([&] { g->df->set_b_device_cols(ndev); });
 }
 
+int ldft_gto_set_work_host(ldft_gto* g, int on) {
+  return guarded([&] { g->df->set_work_host(on != 0); });
+}
+
+int ldft_gto_set_direct(ldft_gto* g, int on) {
+  return guarded([&] { g->df->set_direct(on != 0); });
+}
+
 int ldft_gto_b_device_cols(ldft_gto* g, int* ndev) {
   return guarded([&] { *ndev = g->df->b_device_cols(); });
 }
