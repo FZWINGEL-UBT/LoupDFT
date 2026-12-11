@@ -26,13 +26,13 @@ constexpr int kMaxGridCart = 28;  // Cartesian functions of an orbital shell (l 
 enum GtoXcKind : int {
   kGtoLda = 0,
   kGtoPbe = 1,
-  kGtoSrPbeDrpa = 2,    // TenXC-v3: CHG-PBE short-range exchange + UEG-exact sr-dRPA-PBE correlation
+  kGtoSrPbeDrpa = 2,    // TenXC-v3: CHG-PBE short-range exchange + UEG-fitted sr-dRPA-PBE correlation
   kGtoSrPbe = 3,        // CHG-PBE short-range exchange + pure sr-PBE correlation (for lr-dRPA + lr-SOSEX/AXK)
-  kGtoSrLda = 4,        // Savin/GAP short-range LDA exchange + UEG-exact sr-LDA-dRPA correlation
-  kGtoSrHjsDrpa = 5,    // Lever 1: HJS wPBE short-range exchange + UEG-exact sr-dRPA-PBE correlation
+  kGtoSrLda = 4,        // Savin/GAP short-range LDA exchange + UEG-fitted sr-LDA-dRPA correlation
+  kGtoSrHjsDrpa = 5,    // Lever 1: HJS wPBE short-range exchange + UEG-fitted sr-dRPA-PBE correlation
   kGtoSrHjs = 6,        // Lever 1/2: HJS wPBE short-range exchange + pure sr-PBE correlation
   kGtoR2Scan = 7,       // Full-range meta-GGA r2SCAN (Furness et al., JPCL 11, 8208 (2020))
-  kGtoSrR2ScanDrpa = 8, // TenXC-v3 meta-GGA anchor: sr-wr2SCAN exchange + UEG-exact sr-r2SCAN-dRPA correlation
+  kGtoSrR2ScanDrpa = 8, // TenXC-v3 meta-GGA anchor: sr-wr2SCAN exchange + UEG-fitted sr-r2SCAN-dRPA correlation
   kGtoSrR2Scan = 9,     // TenXC-v3 meta-GGA anchor: sr-wr2SCAN exchange + pure sr-r2SCAN correlation
 };
 
@@ -79,7 +79,7 @@ class GtoGrid {
   void scatter_add(int c, const double* sub, double* acc);
   // rho, grad rho, the potential factors pv and ew, nw of chunk c (Phi in phi; xs: nact x ncol scratch,
   // px / py: 4 n x ncol)
-  // f32: the products Phi x, Phi y in FP32; base: 4 n (rho, grad rho) added to the bilinear sum; rg: 4 n out
+  // f32: the products Phi x, Phi y in FP32; base / rg: rho, grad rho, and (meta-GGA only) tau
   void density(int c, const GtoXc& xc, const double* phi, const double* x, const double* y, int ncol, double* xs,
                double* px, double* py, double* pv, double* ew, double* nw, PhaseTimer* pt = nullptr,
                bool f32 = false, const double* base = nullptr, double* rg = nullptr);
@@ -89,9 +89,9 @@ class GtoGrid {
   int nshell_ = 0, ncart_ = 0, nao_ = 0, npoints_ = 0, block_ = 0;
   bool cartesian_ = false, single_ = false;
   int mode_ = 0;
-  double* pv_ref_ = nullptr;  // 4 npoints, chunk-major (4 n per chunk at 4 p0)
-  double* rg_ref_ = nullptr;  // the reference rho, grad rho: likewise
-  bool ref_set_ = false;
+  double* pv_ref_ = nullptr;  // 5 npoints, chunk-major (4 or 5 n per chunk at 5 p0)
+  double* rg_ref_ = nullptr;  // reference rho, grad rho, optional tau
+  int ref_kind_ = -1;
   Shell* shells_ = nullptr;
   int* sph_ = nullptr;  // each shell's first spherical function
   struct Chunk {

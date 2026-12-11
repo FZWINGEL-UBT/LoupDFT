@@ -194,10 +194,7 @@ LDFT_HD inline Dual2 d2_log(Dual2 a) {
 
 // Unpolarized Henderson-Janesko-Scuseria (HJS) short-range PBE model exchange hole
 // (T. M. Henderson, B. G. Janesko & G. E. Scuseria, J. Chem. Phys. 128, 194105 (2008), Eqs. (32)-(44), Tables I-II).
-// Matches LibXC GGA_X_HJS_PBE to machine precision (~2e-16); cancellation-free for all s >= 0 and nu = mu / k_F >= 0.
-LDFT_HD inline void xcg_sr_pbe_x_hjs(double rho, double sigma, double mu, double& e, double& d_rho, double& d_sigma) {
-  constexpr double kCx = -0.73855876638202240588;   // -(3/4) * (3/pi)^(1/3)
-  constexpr double kKfC = 3.0936677262801359310;    // (3 pi^2)^(1/3)
+LDFT_HD inline Dual2 hjs_fx_dual(double s_val, double nu_val) {
   constexpr double kSqrtPi = 1.7724538509055160273;
   // Table I (HJS 2008)
   constexpr double kA = 0.757211;
@@ -209,15 +206,6 @@ LDFT_HD inline void xcg_sr_pbe_x_hjs(double rho, double sigma, double mu, double
   constexpr double b1 = 5.33319, b2 = -12.4780, b3 = 11.0988, b4 = -5.11013, b5 = 1.71468, b6 = -0.610380,
                    b7 = 0.307555, b8 = -0.0770547, b9 = 0.0334840;
 
-  const double rho13 = cbrt(rho);
-  const double kF = kKfC * rho13;
-  const double ex_lda = kCx * rho * rho13;
-  const double denom_s2 = 4.0 * kF * kF * rho * rho;
-  const double s2_raw = sigma / denom_s2;
-  const double s_raw = sqrt(s2_raw);
-  // Small-s guard for finite (dFx/ds)/s at sigma -> 0
-  const double s_val = (s_raw < 1e-7) ? 1e-7 : s_raw;
-  const double nu_val = (mu > 0.0) ? (mu / kF) : 0.0;
 
   const Dual2 s{s_val, 1.0, 0.0};
   const Dual2 nu{nu_val, 0.0, 1.0};
@@ -279,6 +267,20 @@ LDFT_HD inline void xcg_sr_pbe_x_hjs(double rho, double sigma, double mu, double
       - (2.0 * kA * nu) / (sq_z + sq_e)
       + term_log_z - term_log_e;
 
+  return Fx;
+}
+
+LDFT_HD inline void xcg_sr_pbe_x_hjs(double rho, double sigma, double mu, double& e, double& d_rho, double& d_sigma) {
+  constexpr double kCx = -0.73855876638202240588;
+  constexpr double kKfC = 3.0936677262801359310;
+  const double rho13 = cbrt(rho);
+  const double kF = kKfC * rho13;
+  const double ex_lda = kCx * rho * rho13;
+  const double denom_s2 = 4.0 * kF * kF * rho * rho;
+  const double s_raw = sqrt(sigma / denom_s2);
+  const double s_val = (s_raw < 1e-7) ? 1e-7 : s_raw;
+  const double nu_val = (mu > 0.0) ? (mu / kF) : 0.0;
+  const Dual2 Fx = hjs_fx_dual(s_val, nu_val);
   e = ex_lda * Fx.v;
   // ds/drho = -(4/3) s / rho, dnu/drho = -nu / (3 rho), ds/dsigma = 1 / (2 s denom_s2)
   const double ds_drho = -(4.0 / 3.0) * s_raw / rho;
@@ -363,7 +365,7 @@ LDFT_HD inline void ueg_lr_drpa_frac(double rs, double mu, double& g, double& dg
 }
 
 // Unpolarized complementary short-range PBE correlation for range-separated dRPA / RPA+SOSEX:
-//   beyond_drpa_scale = 1.0: exact UEG complement eps_c^PW92 - eps_c,lr^dRPA (for TenXC-v3 RSH + lr-dRPA + lr-rSE;
+//   beyond_drpa_scale = 1.0: fitted UEG complement eps_c^PW92 - eps_c,lr^dRPA (for TenXC-v3 RSH + lr-dRPA + lr-rSE;
 //                            Zhu-Toulouse-Savin-Angyan, JCP 132, 244108 (2010))
 //   beyond_drpa_scale = 0.0: pure sr-PBE correlation eps_c^PW92 * (1 - g_lr) + H_sr (for RSH + lr-dRPA + lr-SOSEX/AXK;
 //                            Goll-Werner-Stoll, PCCP 7, 3917 (2005))
@@ -403,7 +405,7 @@ LDFT_HD inline void xcg_sr_pbe_c(double rho, double sigma, double mu, double bey
   const double beta_sr = kBeta0 * om_g * om_g;
   const double dbeta_drho = -2.0 * kBeta0 * om_g * dg_drs * drs_drho;
   const double x_exp = -eps0 / kGamma;  // >= 0
-  if (x_exp > 1e-14 && beta_sr > 1e-18 && t2 > 0.0) {
+  if (x_exp > 1e-14 && beta_sr > 1e-18) {
     // Handle large x_exp safely (when -eps0/gamma > 500, A -> 0, H -> 0)
     if (x_exp < 500.0) {
       const double em1 = expm1(x_exp);
@@ -451,73 +453,30 @@ LDFT_HD inline void xcg_sr_pbe_c(double rho, double sigma, double mu, double bey
   d_sigma = rho * (dH_dsig + deb_dsig);
 }
 
-// Short-range LDA correlation (exact UEG complement for sr-LDA + lr-dRPA).
+// Short-range LDA correlation (fitted UEG complement for sr-LDA + lr-dRPA).
 LDFT_HD inline void xcg_sr_lda_c(double rho, double mu, double beyond_drpa_scale, double& e, double& d_rho) {
   double d_sig = 0.0;
   xcg_sr_pbe_c(rho, 0.0, mu, beyond_drpa_scale, e, d_rho, d_sig);
 }
 
-// Helper: HJS exchange enhancement factor F_x^{HJS}(s, nu) and dual derivatives (ds, dnu)
-// (Henderson, Janesko & Scuseria, J. Chem. Phys. 128, 194105 (2008), Eq. 36-43).
-LDFT_HD inline Dual2 hjs_fx_dual(double s_val, double nu_val) {
-  constexpr double kSqrtPi = 1.7724538509055160273;
-  constexpr double kA = 0.757211, kB = -0.106364, kC = -0.118649, kD = 0.609650;
-  constexpr double a2 = 0.0159941, a3 = 0.0852995, a4 = -0.160368, a5 = 0.152645, a6 = -0.0971263, a7 = 0.0422061;
-  constexpr double b1 = 5.33319, b2 = -12.4780, b3 = 11.0988, b4 = -5.11013, b5 = 1.71468, b6 = -0.610380,
-                   b7 = 0.307555, b8 = -0.0770547, b9 = 0.0334840;
-  const Dual2 s{s_val, 1.0, 0.0};
-  const Dual2 nu{nu_val, 0.0, 1.0};
-  const Dual2 s2 = s * s;
-  Dual2 zeta, sq_zeta;
-  if (s_val <= 50.0) {
-    const Dual2 num = ((((s * a7 + a6) * s + a5) * s + a4) * s + a3) * s + a2;
-    const Dual2 den = ((((((((s * b9 + b8) * s + b7) * s + b6) * s + b5) * s + b4) * s + b3) * s + b2) * s + b1) * s + 1.0;
-    const Dual2 R = num / den;
-    zeta = s2 * s2 * R;
-    sq_zeta = s2 * d2_sqrt(R);
-  } else {
-    const Dual2 one{1.0, 0.0, 0.0};
-    const Dual2 u = one / s;
-    const Dual2 num = ((((u * a2 + a3) * u + a4) * u + a5) * u + a6) * u + a7;
-    const Dual2 den = ((((((((u * 1.0 + b1) * u + b2) * u + b3) * u + b4) * u + b5) * u + b6) * u + b7) * u + b8) * u + b9;
-    zeta = num / den;
-    sq_zeta = d2_sqrt(zeta);
+// Differentiate the regularized inputs of the generated r2SCAN kernels (Furness et al., JPCL 11, 8208,
+// 2020). In the clipped region tau_W = sigma_eff/(8 rho) is not constant. Apply this chain rule
+// before the sigma floor since tau_W itself uses sigma_eff.
+LDFT_HD inline void r2scan_clipped_derivatives(double rho, double sigma, double sig_eff, double tau,
+                                               double tau_w, double& dr, double& ds, double& dt) {
+  if (tau < tau_w) {
+    dr -= dt * tau_w / rho;
+    ds += dt / (8.0 * rho);
+    dt = 0.0;
   }
-  const Dual2 eta = zeta + kA;
-  const Dual2 lam = zeta + kD;
-  const Dual2 sq_eta = d2_sqrt(eta);
-  const Dual2 sq_lam = d2_sqrt(lam);
-  const Dual2 CF = (Dual2{kC, 0.0, 0.0}) - (1.0 / 27.0) * (s2 / (s2 * 0.25 + 1.0)) - 0.5 * zeta;
-  const Dual2 lam2 = lam * lam;
-  const Dual2 lam3 = lam2 * lam;
-  const Dual2 lam35 = lam3 * sq_lam;
-  const Dual2 EG = -0.4 * CF * lam - (4.0 / 15.0) * kB * lam2 - 1.2 * kA * lam3 -
-                   0.8 * kSqrtPi * lam35 - 2.4 * lam35 * (sq_zeta - sq_eta);
-  const Dual2 nu2 = nu * nu;
-  const Dual2 sq_l = d2_sqrt(lam + nu2);
-  const Dual2 sq_z = d2_sqrt(zeta + nu2);
-  const Dual2 sq_e = d2_sqrt(eta + nu2);
-  const Dual2 chi = nu / sq_l;
-  const Dual2 omc = lam / (sq_l * (nu + sq_l));
-  const Dual2 omc2 = omc * omc;
-  const Dual2 omc3 = omc2 * omc;
-  Dual2 term_log_z{0.0, 0.0, 0.0};
-  if (nu_val > 0.0 || zeta.v > 1e-28) term_log_z = 2.0 * zeta * d2_log((nu + sq_z) / (nu + sq_l));
-  const Dual2 term_log_e = 2.0 * eta * d2_log((nu + sq_e) / (nu + sq_l));
-  return Dual2{kA, 0.0, 0.0}
-      - (4.0 / 9.0) * (Dual2{kB, 0.0, 0.0} / lam) * omc
-      - (4.0 / 9.0) * (CF / lam2) * (0.5 * omc2 * (chi + 2.0))
-      - (8.0 / 9.0) * (EG / lam3) * (0.125 * omc3 * (Dual2{8.0, 0.0, 0.0} + 9.0 * chi + 3.0 * chi * chi))
-      - (2.0 * kA * nu) / (sq_z + sq_e)
-      + term_log_z - term_log_e;
+  if (sigma < sig_eff) {
+    dr += ds * (8.0 / 3.0) * sig_eff / rho;
+    ds = 0.0;
+  }
 }
 
-// Unpolarized short-range meta-GGA r2SCAN exchange (TenXC v3 meta-GGA anchor):
-//   e_x^{sr-wr2SCAN}(rho, sigma, tau; mu) = e_x^{r2SCAN}(rho, sigma, tau) * [F_x^{HJS}(s, nu) / F_x^{HJS}(s, 0)].
-// Exact limits:
-//   (1) mu -> 0: exact full-range r2SCAN exchange (Furness et al., JPCL 11, 8208 (2020));
-//   (2) UEG (s = 0, alpha = 1): exact sr-LDA exchange (Toulouse-Savin-Flad 2004);
-//   (3) iso-orbital (alpha = 0) & non-covalent overlap (alpha > 1): preserves r2SCAN meta-GGA shell structure.
+// TenXC model: multiply r2SCAN exchange by the HJS PBE hole ratio F(s,mu/kF)/F(s,0).
+// This recovers r2SCAN at zero range parameter; the finite-mu ratio is not an exact r2SCAN hole.
 LDFT_HD inline void xcg_sr_r2scan_x(double rho, double sigma, double tau, double mu,
                                     double& e, double& d_rho, double& d_sigma, double& d_tau) {
   e = d_rho = d_sigma = d_tau = 0.0;
@@ -533,19 +492,22 @@ LDFT_HD inline void xcg_sr_r2scan_x(double rho, double sigma, double tau, double
 
   double ex = 0.0, dr = 0.0, ds = 0.0, dt = 0.0;
   xcg_r2scan_x(rho, sig_eff, tau_eff, ex, dr, ds, dt);
+  r2scan_clipped_derivatives(rho, sigma, sig_eff, tau, tau_w, dr, ds, dt);
   if (mu <= 0.0) {
     e = ex;
     d_rho = dr;
-    d_sigma = (sigma < smin) ? 0.0 : ds;
-    d_tau = (tau < tau_w) ? 0.0 : dt;
+    d_sigma = ds;
+    d_tau = dt;
     return;
   }
   const double s_raw = sqrt(sig_eff / denom_s2);
   const double s_val = (s_raw < 1e-7) ? 1e-7 : s_raw;
   const double nu_val = mu / kF;
   const Dual2 fx_mu = hjs_fx_dual(s_val, nu_val);
-  const Dual2 fx_0 = hjs_fx_dual(s_val, 0.0);
-  const Dual2 att = fx_mu / fx_0;
+  Dual2 fx_0 = hjs_fx_dual(s_val, 0.0);
+  fx_0.dnu = 0.0;  // F(s,0) varies with s, but its second argument is fixed as density changes.
+  Dual2 att = fx_mu / fx_0;
+  if (s_raw < s_val) att.ds = 0.0;
 
   const double ds_drho = -(4.0 / 3.0) * s_raw / rho;
   const double dnu_drho = -nu_val / (3.0 * rho);
@@ -554,17 +516,15 @@ LDFT_HD inline void xcg_sr_r2scan_x(double rho, double sigma, double tau, double
 
   e = ex * att.v;
   d_rho = dr * att.v + ex * dA_drho;
-  d_sigma = ((sigma < smin) ? 0.0 : ds) * att.v + ex * dA_dsig;
-  d_tau = ((tau < tau_w) ? 0.0 : dt) * att.v;
+  d_sigma = ds * att.v + ex * dA_dsig;
+  d_tau = dt * att.v;
 }
 
 // Unpolarized complementary short-range meta-GGA r2SCAN correlation:
 //   e_c^{sr-r2SCAN}(rho, sigma, tau; mu) = e_c^{r2SCAN}(rho, sigma, tau) * eta(rs, mu),
 //   eta(rs, mu) = (1 - g_lr(rs, mu)) + beyond_drpa_scale * g_lr(rs, mu) * (1 - eps_c^dRPA(rs) / eps_c^PW92(rs)).
-// Exact limits:
-//   (1) mu -> 0: exact full-range r2SCAN correlation;
-//   (2) UEG (s = 0, alpha = 1): exact UEG sr-dRPA complement (beyond_drpa_scale = 1) or sr-LDA (0);
-//   (3) 1-electron iso-orbital (alpha = 0): e_c^{r2SCAN} == 0 => EXACT ZERO 1-electron self-correlation!
+// eta uses a fitted UEG fraction, not an exact complement. An unpolarized two-electron
+// single orbital can have nonzero correlation; TenXC omits this term for a single spin electron.
 LDFT_HD inline void xcg_sr_r2scan_c(double rho, double sigma, double tau, double mu, double beyond_drpa_scale,
                                     double& e, double& d_rho, double& d_sigma, double& d_tau) {
   e = d_rho = d_sigma = d_tau = 0.0;
@@ -580,11 +540,12 @@ LDFT_HD inline void xcg_sr_r2scan_c(double rho, double sigma, double tau, double
 
   double ec = 0.0, dr = 0.0, ds = 0.0, dt = 0.0;
   xcg_r2scan_c_u(rho, sig_eff, tau_eff, ec, dr, ds, dt);
+  r2scan_clipped_derivatives(rho, sigma, sig_eff, tau, tau_w, dr, ds, dt);
   if (mu <= 0.0) {
     e = ec;
     d_rho = dr;
-    d_sigma = (sigma < smin) ? 0.0 : ds;
-    d_tau = (tau < tau_w) ? 0.0 : dt;
+    d_sigma = ds;
+    d_tau = dt;
     return;
   }
   const double rs = kRsC / rho13;
@@ -608,8 +569,8 @@ LDFT_HD inline void xcg_sr_r2scan_c(double rho, double sigma, double tau, double
   const double deta_drho = deta_drs * drs_drho;
   e = ec * eta;
   d_rho = dr * eta + ec * deta_drho;
-  d_sigma = ((sigma < smin) ? 0.0 : ds) * eta;
-  d_tau = ((tau < tau_w) ? 0.0 : dt) * eta;
+  d_sigma = ds * eta;
+  d_tau = dt * eta;
 }
 
 }  // namespace ldft::gto

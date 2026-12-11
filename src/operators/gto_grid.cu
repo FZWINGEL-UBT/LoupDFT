@@ -499,8 +499,8 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
   double* nw = ar.alloc<double>(nb);
   double* acc = ar.alloc_zero<double>(static_cast<i64>(nao) * nao);
   const int mode = mode_;
-  LDFT_REQUIRE(mode < 2 || ref_set_, "gto: incremental XC without a reference");
-  if (mode == 1) ref_set_ = true;
+  LDFT_REQUIRE(mode < 2 || ref_kind_ == xc.kind, "gto: incremental XC without a matching reference");
+  if (mode == 1) ref_kind_ = xc.kind;
   const bool single = single_ || mode >= 2;
   float* phif = single ? ar.alloc<float>(static_cast<i64>(nb) * nm) : nullptr;
   float* wf = single ? ar.alloc<float>(static_cast<i64>(nb) * nm) : nullptr;
@@ -593,6 +593,8 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
 }
 
 void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int ncol, double* v) {
+  // This derivative has neither a range parameter nor a kinetic-density response (four buffers).
+  LDFT_REQUIRE(xc.kind == kGtoLda || xc.kind == kGtoPbe, "gto: GIAO XC supports only LDA and PBE");
   // (R_m x r)_x is linear in R_m: with the symmetric
   //   T^a_mn = int r_a [vrho phi_m phi_n + u . (grad phi_m phi_n + phi_m grad phi_n)] + int u_a phi_m phi_n,
   // u = 2 vsigma grad rho, = C_a + C_a^T, C_a = Phi0^T (r_a w + u_a phi0 / 2), w = vrho phi0 / 2 + u . grad phi

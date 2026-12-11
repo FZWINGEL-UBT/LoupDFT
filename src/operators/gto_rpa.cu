@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <vector>
 
 #include "core/arena.hpp"
 #include "core/error.hpp"
@@ -56,7 +55,7 @@ void scale_bia_laplace(Device& dev, const double* bia, const double* eo, const d
   });
 }
 
-// FP32 scaling helpers for ultra-fast mixed-precision SGEMM correlation (ozaki_slices < 0; ~1e-7 Eh accuracy, 10x faster on Ada)
+// FP32 scaling helpers for opt-in SGEMM correlation; scale factors are evaluated in double.
 void scale_bia_f32(Device& dev, const float* bia, const double* eo, const double* ev, int naux, int nocc, int nvirt,
                    double omega, double spin_factor, float* wout) {
   const double w2 = omega * omega;
@@ -214,23 +213,22 @@ RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv,
   const bool need_xring = (xring_mode == 1 || xring_mode == 2);
   const bool use_f32 = (ozaki_slices < 0) && !need_xring;
 
-  // Ultra-fast mixed-precision FP32 SGEMM path (ozaki_slices < 0): FP32 B_ov + SGEMM Pi = W W^T + FP64 Cholesky/logdet.
-  // Half the memory of FP64 so even 83-atom ala8 fits full B_ov in GPU RAM (1 single host-B pass!) and runs at 26+ TF/s.
+  // FP32 B_ov + SGEMM Pi = W W^T + FP64 Cholesky/logdet.
   if (use_f32) {
     const std::size_t need_f32 =
         static_cast<std::size_t>(2LL * naux * nov + nnaux) * sizeof(float) +
         static_cast<std::size_t>(nnaux) * sizeof(double) + (128ULL << 20);
     if (need_f32 <= avail) {
       float* d_bia_f = ar.alloc<float>(static_cast<i64>(naux) * nov);
-      float* d_w_f = ar.alloc<float>(static_cast<i64>(naux) * nov);
-      float* d_pi_f = ar.alloc<float>(nnaux);
-      double* d_pi = ar.alloc<double>(nnaux);
-
+      // Leave the full remaining arena available for the unpacked AO block and half-transform.
       dev.sync();
       double t0 = now_sec();
       df.mo_ov_tensor_f32(d_co, nocc, d_cv, nvirt, d_bia_f);
       dev.sync();
       res.t_bia = now_sec() - t0;
+      float* d_w_f = ar.alloc<float>(static_cast<i64>(naux) * nov);
+      float* d_pi_f = ar.alloc<float>(nnaux);
+      double* d_pi = ar.alloc<double>(nnaux);
 
       for (int m = 0; m < nomega; ++m) {
         double ts = now_sec();
@@ -266,17 +264,8 @@ RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv,
           }
           const double tr_pi = trace_and_add_identity(dev, d_pi, naux);
           const int info = dense_solver::potrf_real(dev, d_pi, naux);
-          double logdet = 0.0;
-          if (info == 0) {
-            logdet = logdet_from_cholesky(dev, d_pi, naux);
-          } else {
-            promote_f32_to_f64(dev, d_pi_f, d_pi, nnaux);
-            double* d_q = ar.alloc<double>(naux);
-            dense_solver::syevd_real(dev, d_pi, naux, d_q);
-            std::vector<double> hq(naux);
-            dev.download(hq.data(), d_q, naux * sizeof(double));
-            for (int p = 0; p < naux; ++p) logdet += std::log1p(std::max(hq[p], -1.0 + 1e-15));
-          }
+          LDFT_REQUIRE(info == 0, "gto_rpa: FP32 response not positive definite after identity shift; retry in FP64");
+          const double logdet = logdet_from_cholesky(dev, d_pi, naux);
           dev.sync();
           res.t_chol += now_sec() - tc;
           res.ec_drpa += (weights[m] / kTwoPi) * (logdet - tr_pi);
@@ -340,20 +329,8 @@ RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv,
           }
           const double tr_pi = trace_and_add_identity(dev, d_pi, naux);
           const int info = dense_solver::potrf_real(dev, d_pi, naux);
-          double logdet = 0.0;
-          if (info == 0) {
-            logdet = logdet_from_cholesky(dev, d_pi, naux);
-          } else {
-            // Safe fallback: rebuild Pi and use eigendecomposition
-            rpa_gemm(dev, 'N', 'T', naux, naux, static_cast<int>(nov), 1.0, d_w, naux, d_w, naux, 0.0, d_pi, naux,
-                     ozaki_slices);
-            double* d_q = ar.alloc<double>(naux);
-            dense_solver::syevd_real(dev, d_pi, naux, d_q);
-            std::vector<double> hq(naux);
-            dev.download(hq.data(), d_q, naux * sizeof(double));
-            for (int p = 0; p < naux; ++p)
-              logdet += std::log1p(std::max(hq[p], -1.0 + 1e-15));
-          }
+          LDFT_REQUIRE(info == 0, "gto_rpa: Cholesky failed on I + Pi (info " << info << ")");
+          const double logdet = logdet_from_cholesky(dev, d_pi, naux);
           dev.sync();
           res.t_chol += now_sec() - tc;
           res.ec_drpa += (weights[m] / kTwoPi) * (logdet - tr_pi);

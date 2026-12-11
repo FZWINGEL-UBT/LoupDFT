@@ -367,7 +367,8 @@ class DensityFit:
         """GPU Sylvester RI-dRPA / AC-SOSEX / AXK / Laplace & kappa-OS-MP2 using this handle's packed DF tensor B.
         co: (nao, nocc), cv: (nao, nvirt), eps_o: (nocc,), eps_v: (nvirt,), omegas/weights: (nomega,).
         xring_mode: 0=dRPA (+ free ec_os_mp2 in timings['ec_os_mp2']), 1=AC-SOSEX, 2=AXK, 3=freq OS-MP2, 4=Laplace/kappa OS-MP2.
-        ozaki_slices: 0=default (8-slice), 2..9=custom Ozaki-I slice count (e.g. 5=35-bit, 2.4x faster GEMMs).
+        ozaki_slices: 0=default gemm_f64, 2..9=custom Ozaki-I when enabled; -1 requests single precision
+        for modes 0/3/4 when the full tensor fits. Exchange rings and streaming use the double path.
         Returns (ec_drpa, ec_xring, timings_dict).
         """
         import ctypes
@@ -379,6 +380,13 @@ class DensityFit:
         ev = np.ascontiguousarray(eps_v, float)
         om = np.ascontiguousarray(omegas, float)
         wt = np.ascontiguousarray(weights, float)
+        if (eo.ndim != 1 or ev.ndim != 1 or cof.shape != (self.nao, eo.size) or cvf.shape != (self.nao, ev.size)
+                or om.ndim != 1 or wt.shape != om.shape or not om.size):
+            raise ValueError("incompatible RPA orbital or quadrature dimensions")
+        if eo.size and ev.size and not ev.min() - eo.max() > 1e-14:
+            raise ValueError("RPA requires a positive excitation gap")
+        if xring_mode not in (0, 1, 2, 3, 4):
+            raise ValueError("invalid xring_mode")
         ec_drpa = ctypes.c_double()
         ec_xring = ctypes.c_double()
         ec_os = ctypes.c_double()
