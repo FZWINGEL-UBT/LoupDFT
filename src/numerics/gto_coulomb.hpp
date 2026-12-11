@@ -42,7 +42,7 @@ void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const do
                   const Triple* triples, int ntriples, double* const out[4], i64 sa, i64 sb, i64 sc,
                   bool mirror_ab = false, int nsmall = 0);
 
-constexpr int kSmallL = 4;   // l_a + l_b + l_c of the one-thread-per-triple kernel (plain integrals)
+constexpr int kSmallL = 3;   // l_a + l_b + l_c of the one-thread-per-triple kernel (plain integrals; 4: spills, no gain)
 constexpr int kSmallLR = 3;  // the same for coulomb_3c_r (b raised: four outputs per element)
 // Moves the triples with l_a + l_b + l_c <= kSmallL to the front (stable); returns their number. shells: host copy.
 int order_small_first(std::vector<Triple>& triples, const std::vector<Shell>& shells, int lmax = kSmallL);
