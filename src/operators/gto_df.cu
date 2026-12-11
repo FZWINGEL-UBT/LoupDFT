@@ -820,9 +820,9 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
     dev_.upload(d_tr, tr.data(), tr.size() * sizeof(Triple));
     const i64 sblk = sxc * cmax;
     if (pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2)
-      for (int o = 0; o < 4; ++o) dev_.zero(x + o * sblk, sxc * cb * sizeof(double));
+      for (int o = 1; o < 4; ++o) dev_.zero(x + o * sblk, sxc * cb * sizeof(double));
     pt.mark("setup");
-    double* const outs[4] = {x - c0 * sxc, x + sblk - c0 * sxc, x + 2 * sblk - c0 * sxc, x + 3 * sblk - c0 * sxc};
+    double* const outs[4] = {nullptr, x + sblk - c0 * sxc, x + 2 * sblk - c0 * sxc, x + 3 * sblk - c0 * sxc};
     coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, static_cast<int>(tr.size()), outs, 1, nco, sxc,
                  true, nsmall);
     pt.mark("int3c");

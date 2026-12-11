@@ -185,6 +185,7 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
       const i64 fa = A.cart + ia, fb = B.cart + ib, fc = C.cart + ic;
       for (int o = 0; o < kNo; ++o) {
         const double v = o == 0 ? acc[0][s] : acc[o][s] + B.center[o - 1] * acc[0][s];
+        if (kR && o == 0 && !outs.p[0]) continue;  // plain integrals not wanted
         outs.p[o][fa * sa + fb * sb + fc * sc] = v;
         if (mirror) outs.p[o][fb * sa + fa * sb + fc * sc] = v;
       }
@@ -301,6 +302,7 @@ __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shel
 #pragma unroll
     for (int o = 0; o < kNo; ++o) {
       const double v = o == 0 ? acc[0][el] : acc[o][el] + B.center[o - 1] * acc[0][el];
+      if (kR && o == 0 && !outs.p[0]) continue;
       outs.p[o][fa * sa + fb * sb + fc * sc] = v;
       if (mirror) outs.p[o][fb * sa + fa * sb + fc * sc] = v;
     }
