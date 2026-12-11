@@ -7,6 +7,8 @@
 #include "loupdft_gto.h"
 #include "operators/gto_df.hpp"
 #include "operators/gto_grid.hpp"
+#include "numerics/blas.hpp"
+#include "numerics/ozaki.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -112,6 +114,30 @@ int ldft_gto_set_exchange_single(ldft_gto* g, int on) {
   return guarded([&] {
     g->df->set_exchange_single(on != 0);
     g->single = on != 0;
+  });
+}
+
+int ldft_gto_test_gemm(ldft_gto* g, int ta, int tb, int m, int n, int k, const double* a, int lda, const double* b,
+                       int ldb, double* c, int ldc, int mode, int slices) {
+  return guarded([&] {
+    auto& ar = g->dev->arena();
+    ArenaScope sc(ar);
+    const i64 na = static_cast<i64>(lda) * (ta ? m : k), nb = static_cast<i64>(ldb) * (tb ? k : n),
+              nc = static_cast<i64>(ldc) * n;
+    double* da = ar.alloc<double>(na);
+    double* db = ar.alloc<double>(nb);
+    double* dc = ar.alloc<double>(nc);
+    g->dev->upload(da, a, na * sizeof(double));
+    g->dev->upload(db, b, nb * sizeof(double));
+    g->dev->upload(dc, c, nc * sizeof(double));
+    const char oa = ta ? 'T' : 'N', ob = tb ? 'T' : 'N';
+    if (mode == 0) {
+      gemm_batched(*g->dev, oa, ob, m, n, k, 1.0, da, lda, 0, db, ldb, 0, 0.5, dc, ldc, 0, 1);
+    } else {
+      LDFT_REQUIRE(dgemm_ozaki(*g->dev, oa, ob, m, n, k, 1.0, da, lda, db, ldb, 0.5, dc, ldc, slices),
+                   "ozaki product not done");
+    }
+    g->dev->download(c, dc, nc * sizeof(double));
   });
 }
 

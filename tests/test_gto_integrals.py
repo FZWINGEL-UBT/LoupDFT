@@ -237,3 +237,35 @@ def test_native_scf_single_precision_start_pbe():
     e = mf.kernel()
     assert mf.converged and mf.single_cycles > 0
     assert abs(e - e_ref) < 1e-9
+
+
+@pytest.mark.parametrize("ta,tb", [(0, 0), (1, 0), (0, 1), (1, 1)])
+def test_ozaki_gemm_matches_dgemm(ta, tb):
+    """The INT8 Ozaki product (8 slices) against DGEMM: errors ~1e-15 relative to max |A_i.| max |B_.j| k."""
+
+    from pyscf import gto
+
+    from loupdft._lib import check, lib
+    from loupdft.gto import DensityFit, _ptr
+
+    mol = gto.M(atom="O 0 0 0; H 0 0 1", basis="cc-pvdz", spin=1, verbose=0)
+    fit = DensityFit(mol, gto.M(atom="O 0 0 0; H 0 0 1", basis="cc-pvdz-jkfit", spin=1, verbose=0), arena_gib=0.5)
+    rng = np.random.default_rng(3)
+    for m, n, k in ((300, 200, 500), (1000, 51, 640), (64, 64, 16), (1711, 139, 133)):
+        a = rng.standard_normal((k, m) if ta else (m, k))
+        b = rng.standard_normal((n, k) if tb else (k, n))
+        a *= 10.0 ** rng.uniform(-6, 3, a.shape[0])[:, None]  # rows over nine decades
+        c0 = rng.standard_normal((m, n))
+        af, bf = np.asfortranarray(a), np.asfortranarray(b)
+        out = []
+        for mode, sl in ((0, 0), (1, 8), (1, 4)):
+            c = np.asfortranarray(c0.copy())
+            check(lib().ldft_gto_test_gemm(fit._h, ta, tb, m, n, k, _ptr(af), af.shape[0], _ptr(bf), bf.shape[0],
+                                          _ptr(c), m, mode, sl))
+            out.append(c)
+        opa = a.T if ta else a
+        opb = b.T if tb else b
+        bound = np.abs(opa).max(1)[:, None] * np.abs(opb).max(0)[None, :] * k
+        assert np.all(np.abs(out[1] - out[0]) <= 1e-15 * bound + 1e-15 * np.abs(c0))
+        err4 = np.abs(out[2] - out[0]) / bound
+        assert err4.max() < 2.0 ** -26 and err4.max() > 1e-14  # four slices: ~28 bits, really truncated

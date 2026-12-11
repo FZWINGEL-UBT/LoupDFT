@@ -11,6 +11,7 @@
 #include "core/gpu_api.hpp"
 #include "core/parallel_for.cuh"
 #include "numerics/blas.hpp"
+#include "numerics/ozaki.hpp"
 #include "operators/xc_generated.hpp"
 
 namespace ldft::gto {
@@ -19,9 +20,10 @@ namespace {
 constexpr double kAoCut = 1e-15;  // shell extent: |value| and |gradient| of a Cartesian component below this
 constexpr int kDefaultChunk = 4096;
 
-void gemm(const Device& dev, char ta, char tb, int m, int n, int k, double alpha, const double* a, int lda,
+// double-precision products: INT8 Ozaki scheme on cards with a weak FP64 unit (numerics/ozaki.hpp)
+void gemm(Device& dev, char ta, char tb, int m, int n, int k, double alpha, const double* a, int lda,
           const double* b, int ldb, double beta, double* c, int ldc) {
-  gemm_batched(dev, ta, tb, m, n, k, alpha, a, lda, 0, b, ldb, 0, beta, c, ldc, 0, 1);
+  gemm_f64(dev, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
 }
 
 // C = A X for a tall A (rows x na, column-major, lda) and few columns (X: na x ncol, ldx): one thread per row,

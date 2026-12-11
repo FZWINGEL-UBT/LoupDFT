@@ -9,6 +9,7 @@
 #include "core/error.hpp"
 #include "core/parallel_for.cuh"
 #include "numerics/blas.hpp"
+#include "numerics/ozaki.hpp"
 #include "numerics/gto_rys.hpp"
 
 namespace ldft::gto {
@@ -16,9 +17,10 @@ namespace {
 
 int ncart(int l) { return (l + 1) * (l + 2) / 2; }
 
-void gemm(const Device& dev, char ta, char tb, int m, int n, int k, double alpha, const double* a, int lda,
+// double-precision products: INT8 Ozaki scheme on cards with a weak FP64 unit (numerics/ozaki.hpp)
+void gemm(Device& dev, char ta, char tb, int m, int n, int k, double alpha, const double* a, int lda,
           const double* b, int ldb, double beta, double* c, int ldc) {
-  gemm_batched(dev, ta, tb, m, n, k, alpha, a, lda, 0, b, ldb, 0, beta, c, ldc, 0, 1);
+  gemm_f64(dev, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
 }
 
 // bytes of one unpacked block of B (nao^2 pblk doubles)
