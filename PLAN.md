@@ -3472,6 +3472,16 @@ Progress, 10 Dec (all on main):
   wall `175.34 s`, `dE/atom +2.3e-5 Eh`; COSX L1 `k_time 65.89 s` (`1.44x` faster K), `scf 141.83 s`, wall
   `223.05 s`, `dE/atom -5.7e-6 Eh` (separate host-B `get_j` passes add `~45 s` under COSX vs Dense DF's
   `defer_j`/`take_j` piggyback).
+- Opt-in Local Density Fitting (`gto-ldf` @ `5c79ee4`, `src/operators/gto_ldf.{hpp,cu}`): sparse
+  pair-domain fit `C` (`fit_method="local"` / `LOUPDFT_GTO_FIT=local`; Merlot et al., J. Comput. Chem. 34,
+  1486 (2013); Manzer, Epifanovsky & Head-Gordon, JCTC 11, 518 (2015); Wirz, Reine & Pedersen, JCTC 13,
+  4897 (2017)) with direct GPU-screened 3c global DF-J (`coulomb_3c_j_{fit,build}_pairs`, Dunlap et al.,
+  JCP 71, 3396 (1979)). Exact stored fit memory (`sparse_bytes` vs `dense_bytes`): `caffeine` `2064 ->
+  715 MB` (`2.89x`), `ala4` `9015 -> 1482 MB` (`6.08x`), `ala8` `65893 -> 4562 MB` (`14.44x` smaller,
+  build `13.41 s` vs `76.86 s` dense). Accuracy vs dense DF (PBE0/pcSseg-2): `caffeine` `+5.9e-7 Eh/atom`
+  / `<= 0.031 ppm`, `ala4` `+1.5e-6 Eh/atom` / `<= 0.042 ppm`. `leeloo` timings: `caffeine` `34.1 s` vs
+  `14.6 s` dense, `ala4` `98.6 s` vs `47.3 s` dense (direct 3c-J dominates SCF while local K is
+  `~29 ms/cycle`; composes with `k_method="cosx"`). Default `fit_method="dense"` unchanged.
 - Open: the 3c Rys kernels (GIAO 3c is now the largest NMR item); the remaining FP64 skinny products;
   B3LYP; native grids; pair screening for large molecules; the AO kernel's spill.
 

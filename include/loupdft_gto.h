@@ -17,11 +17,22 @@ int ldft_gto_create(int nshell, const int* shell_int, const double* shell_dbl, c
                     const double* coefs, const double* c2s, int nao, int nauxshell, const int* aux_int,
                     const double* aux_dbl, const double* aux_exps, const double* aux_coefs, const double* aux_c2s,
                     int naux, double arena_gib, ldft_gto** out);
+/* Opt-in local density fitting (sparse 3c tensor, O(N^2) memory): rdom_bohr <= 0 uses default (1.8 A),
+ * pair_cut <= 0 uses 1e-10, lindep <= 0 uses 1e-9. */
+int ldft_gto_create_local(int nshell, const int* shell_int, const double* shell_dbl, const double* exps,
+                          const double* coefs, const double* c2s, int nao, int nauxshell, const int* aux_int,
+                          const double* aux_dbl, const double* aux_exps, const double* aux_coefs,
+                          const double* aux_c2s, int naux, double arena_gib, double rdom_bohr, double pair_cut,
+                          double lindep, ldft_gto** out);
 void ldft_gto_free(ldft_gto* g);
 /* The auxiliary metric (P|Q), naux x naux. */
 int ldft_gto_metric(ldft_gto* g, double* out);
 /* B = W (Q|mn) with the fitting matrix W (naux x naux, row-major), e.g. the metric's inverse square root. */
 int ldft_gto_build_df(ldft_gto* g, const double* w);
+/* Builds the sparse local DF fit with fitting matrix W (W^T W = M^-1) and global metric M (both naux x naux). */
+int ldft_gto_build_ldf(ldft_gto* g, const double* w, const double* m);
+/* Exact stored fit bytes (sparse_bytes) vs dense packed B bytes (dense_bytes). */
+int ldft_gto_fit_bytes(ldft_gto* g, unsigned long long* sparse_bytes, unsigned long long* dense_bytes);
 /* J[D]. */
 int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j);
 /* F C = S C diag(w) for symmetric f and positive definite s (n x n) on the GPU (cuSOLVER / rocSOLVER sygvd):

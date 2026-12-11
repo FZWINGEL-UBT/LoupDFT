@@ -26,7 +26,7 @@ class NativeRKS:
     def __init__(self, mol, xc="pbe0", auxbasis="def2-universal-jkfit", grid_level=3, conv_tol=1e-10,
                  max_cycle=100, verbose=False, conv_tol_grad=None, coarse_grid_level=None, coarse_switch=1e-4,
                  single_switch=None, level_shift=0.0, damping=0.0, damp_cycles=0, diis_space=8, diis_start=1,
-                 k_local=None, k_method=None, cosx_grid_level=None):
+                 k_local=None, k_method=None, cosx_grid_level=None, fit_method=None, ldf_rdom=None, ldf_pcut=None):
         key = xc.lower().replace(" ", "")
         if key not in FUNCTIONALS:
             raise NotImplementedError(f"functional {xc} (native: {', '.join(FUNCTIONALS)})")
@@ -65,6 +65,9 @@ class NativeRKS:
             self.cosx_grid_level = int(env_cg)
         else:
             self.cosx_grid_level = 1
+        # opt-in: local density fitting (sparse 3c tensor, O(N^2) memory; env LOUPDFT_GTO_FIT=local)
+        self.fit_method = fit_method if fit_method is not None else os.environ.get("LOUPDFT_GTO_FIT", "dense")
+        self.ldf_rdom, self.ldf_pcut = ldf_rdom, ldf_pcut
         # after the single phase: K = K(C_r) (double, once) + single-precision K of the change (see _k_of)
         self._kref = None
         self._kref_pending = False
@@ -92,7 +95,8 @@ class NativeRKS:
             self.coarse_grids.level = self.coarse_grid_level
             self.coarse_grids.build()
         t1 = time.perf_counter()
-        self.fit = DensityFit(mol, self.auxmol)
+        self.fit = DensityFit(mol, self.auxmol, fit_method=self.fit_method,
+                              ldf_rdom=self.ldf_rdom, ldf_pcut=self.ldf_pcut)
         self._on_grid = None
         if self.kind is not None:
             self._use_grid(self.coarse_grids or self.grids)
@@ -215,7 +219,7 @@ class NativeRKS:
             finally:
                 self.fit.set_k_single(False)
             return k
-        if self.k_local and self.fit.b_device_cols >= self.fit.naux and not self.fit.direct:
+        if self.k_local and self.fit.fit_method == "dense" and self.fit.b_device_cols >= self.fit.naux and not self.fit.direct:
             return self.fit.get_k_local(co, self.k_local)
         if self._kref_pending and co.shape[1] == self.mol.nelectron // 2:
             self._kref_pending = False

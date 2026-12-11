@@ -56,6 +56,18 @@ void coulomb_3c_ip(Device& dev, const Shell* shells, const double* exps, const d
                    const Triple* triples, int ntriples, double* const out[3], i64 sa, i64 sb, i64 sc, bool with_b,
                    int nsmall = 0);
 
+// GPU-screened pair-loop 3c Coulomb-J contractions (zero 3c tensor storage, zero CPU triple lists, zero atomics in
+// build, warp-chunked reduction in fit). Processes pairs k in [0, njp) and aux shells c in [0, naux_sh) where
+// u_lo <= bound(k, c) < u_hi.
+void coulomb_3c_j_fit_pairs(Device& dev, const Shell* shells, int norb_sh, int naux_sh, const double* exps,
+                            const double* coefs, const double* rys, const float* rys_f32, const int* jp_a,
+                            const int* jp_b, const double* q_pair, const double* dmax, int njp, const double* q_aux,
+                            const double* d_cart, int nco, double* v_cart, double u_lo, double u_hi, bool f32);
+void coulomb_3c_j_build_pairs(Device& dev, const Shell* shells, int norb_sh, int naux_sh, const double* exps,
+                              const double* coefs, const double* rys, const float* rys_f32, const int* jp_a,
+                              const int* jp_b, const double* q_pair, int njp, const double* cmax, double cmax_max,
+                              const double* c_cart, int nco, double* j_cart, double u_lo, double u_hi, bool f32);
+
 constexpr int kSmallL = 3;    // l_a + l_b + l_c of the one-thread-per-triple kernel (plain integrals; 4: spills, no gain)
 constexpr int kSmallLR = 3;   // the same for coulomb_3c_r (b raised: four outputs per element)
 constexpr int kSmallLIp = 4;  // the same for coulomb_3c_ip (4 beats 3: 6.7 vs 7.3 s int3c_ip on ala4, 85% of triples)

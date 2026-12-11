@@ -470,6 +470,347 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_ip_kernel(const Shell*
   }
 }
 
+LDFT_HD inline double rys_eval(const double* tab, int n, double T, int v) { return rys_value(tab, n, T, v); }
+LDFT_HD inline float rys_eval(const float* tab, int n, float T, int v) { return rys_value_f32(tab, n, T, v); }
+
+LDFT_HD inline double exp_t(double x) { return exp(x); }
+LDFT_HD inline float exp_t(float x) { return expf(x); }
+LDFT_HD inline double sqrt_t(double x) { return sqrt(x); }
+LDFT_HD inline float sqrt_t(float x) { return sqrtf(x); }
+LDFT_HD inline double fabs_t(double x) { return fabs(x); }
+LDFT_HD inline float fabs_t(float x) { return fabsf(x); }
+
+// GPU-screened j_fit: one warp per (chunk of orbital pairs, aux shell c), warp-reduces into shared sh_v[nc]
+// across the whole chunk and executes a single atomicAdd per ic at the end of the chunk. Pure Real arithmetic.
+template <class Real>
+__global__ __launch_bounds__(32 * kWarps) void coulomb_3c_j_fit_pairs_kernel(
+    const Shell* __restrict__ shells, int norb_sh, const double* __restrict__ exps, const double* __restrict__ coefs,
+    const Real* __restrict__ rys, const int* __restrict__ jp_a, const int* __restrict__ jp_b,
+    const double* __restrict__ q_pair, const double* __restrict__ dmax, int njp, int chunk_sz,
+    const double* __restrict__ q_aux, const double* __restrict__ d_cart, int nco, double* __restrict__ v_cart,
+    double u_lo, double u_hi) {
+  constexpr int kPL = kPerLane;
+  __shared__ Real sh_rw[kWarps][2 * kRysMaxRoots];
+  __shared__ Real sh_g[kWarps][3][kG];
+  __shared__ Real sh_i[kWarps][3][kI];
+  __shared__ double sh_v[kWarps][45];
+  const int wib = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int chunk_id = blockIdx.x * kWarps + wib;
+  const int k0 = chunk_id * chunk_sz;
+  if (k0 >= njp) return;
+  const int k1 = k0 + chunk_sz < njp ? k0 + chunk_sz : njp;
+  const int c_idx = blockIdx.y;
+  const Shell C = shells[norb_sh + c_idx];
+  const int lc = C.l, nc = ncart(lc);
+  const double qc = q_aux[c_idx];
+  double* sv = sh_v[wib];
+  for (int ic = lane; ic < nc; ic += 32) sv[ic] = 0.0;
+  sync32();
+
+  Real* rw = sh_rw[wib];
+  Real(*G)[kG] = sh_g[wib];
+  Real(*I)[kI] = sh_i[wib];
+  bool any_work = false;
+
+  for (int k = k0; k < k1; ++k) {
+    const int sa_idx = jp_a[k], sb_idx = jp_b[k];
+    const double mult = (sa_idx == sb_idx) ? 1.0 : 2.0;
+    const double u = q_pair[k] * dmax[k] * qc * mult;
+    if (u < u_lo || u >= u_hi) continue;
+    any_work = true;
+    const Shell A = shells[sa_idx], B = shells[sb_idx];
+    const int la = A.l, lb = B.l;
+    const int na = ncart(la), nb = ncart(lb), nel = na * nb * nc;
+    const int nr = (la + lb + lc) / 2 + 1;
+    const int E = la + lb, ldg = E + 1;
+    const int sa1 = la + 1, sab = sa1 * (lb + 1);
+    const int ni = sab * (lc + 1);
+    const Real AB[3] = {static_cast<Real>(A.center[0] - B.center[0]),
+                        static_cast<Real>(A.center[1] - B.center[1]),
+                        static_cast<Real>(A.center[2] - B.center[2])};
+    const Real ab2 = AB[0] * AB[0] + AB[1] * AB[1] + AB[2] * AB[2];
+    const Real fac = static_cast<Real>(A.fac * B.fac * C.fac);
+
+    for (int e0 = 0; e0 < nel; e0 += 32 * kPL) {
+      Real acc[kPL];
+      int off[kPL];
+      for (int s = 0; s < kPL; ++s) {
+        acc[s] = static_cast<Real>(0);
+        off[s] = 0;
+        const int e = e0 + lane + 32 * s;
+        if (e >= nel) continue;
+        const int ic = e % nc, ib = (e / nc) % nb, ia = e / (nc * nb);
+        int pa[3], pb[3], pc[3];
+        cart_powers(la, ia, pa[0], pa[1], pa[2]);
+        cart_powers(lb, ib, pb[0], pb[1], pb[2]);
+        cart_powers(lc, ic, pc[0], pc[1], pc[2]);
+        for (int x = 0; x < 3; ++x) off[s] |= (pa[x] + sa1 * pb[x] + sab * pc[x]) << (10 * x);
+      }
+      for (int ia_ = 0; ia_ < A.nprim; ++ia_)
+        for (int ib_ = 0; ib_ < B.nprim; ++ib_) {
+          const Real al = static_cast<Real>(exps[A.prim + ia_]), be = static_cast<Real>(exps[B.prim + ib_]);
+          const Real p = al + be, inv_p = static_cast<Real>(1) / p;
+          const Real ex = al * be * inv_p * ab2;
+          if (ex > static_cast<Real>(80)) continue;
+          const Real kab = exp_t(-ex) * static_cast<Real>(coefs[A.prim + ia_]) * static_cast<Real>(coefs[B.prim + ib_]);
+          if (fabs_t(kab * fac) < static_cast<Real>(kPairCut)) continue;
+          Real P[3], PA[3];
+          for (int x = 0; x < 3; ++x) {
+            P[x] = (al * static_cast<Real>(A.center[x]) + be * static_cast<Real>(B.center[x])) * inv_p;
+            PA[x] = P[x] - static_cast<Real>(A.center[x]);
+          }
+          for (int ic_ = 0; ic_ < C.nprim; ++ic_) {
+            const Real q = static_cast<Real>(exps[C.prim + ic_]), inv_q = static_cast<Real>(1) / q;
+            const Real pq = p + q, inv_pq = static_cast<Real>(1) / pq;
+            Real PC[3], pc2 = static_cast<Real>(0);
+            for (int x = 0; x < 3; ++x) {
+              PC[x] = P[x] - static_cast<Real>(C.center[x]);
+              pc2 += PC[x] * PC[x];
+            }
+            const Real rho = p * q * inv_pq, T = rho * pc2;
+            const Real pref = static_cast<Real>(2.0 * 17.493418327624862) * inv_p * inv_q / sqrt_t(pq) * kab *
+                              static_cast<Real>(coefs[C.prim + ic_]) * fac;
+            sync32();
+            if (lane < 2 * nr) rw[lane] = rys_eval(rys, nr, T, lane);
+            sync32();
+            for (int r = 0; r < nr; ++r) {
+              const Real u_r = rw[r];
+              if (lane < 3) {
+                const int x = lane;
+                const Real b00 = static_cast<Real>(0.5) * u_r * inv_pq;
+                const Real b10 = static_cast<Real>(0.5) * (static_cast<Real>(1) - rho * u_r * inv_p) * inv_p;
+                const Real b01 = static_cast<Real>(0.5) * (static_cast<Real>(1) - rho * u_r * inv_q) * inv_q;
+                const Real c00 = PA[x] - rho * inv_p * u_r * PC[x], c00p = rho * inv_q * u_r * PC[x];
+                Real* g = G[x];
+                g[0] = x == 0 ? rw[nr + r] * pref : static_cast<Real>(1);
+                if (E >= 1) g[1] = c00 * g[0];
+                for (int e = 1; e < E; ++e) g[e + 1] = c00 * g[e] + static_cast<Real>(e) * b10 * g[e - 1];
+                for (int f = 0; f < lc; ++f) {
+                  const Real* cur = g + ldg * f;
+                  const Real* prv = g + ldg * (f - 1);
+                  Real* nxt = g + ldg * (f + 1);
+                  for (int e = 0; e <= E; ++e) {
+                    Real v = c00p * cur[e];
+                    if (f) v += static_cast<Real>(f) * b01 * prv[e];
+                    if (e) v += static_cast<Real>(e) * b00 * cur[e - 1];
+                    nxt[e] = v;
+                  }
+                }
+              }
+              sync32();
+              for (int m = lane; m < 3 * ni; m += 32) {
+                const int x = m / ni, j = m % ni;
+                const int a = j % sa1, b = (j / sa1) % (lb + 1), f = j / sab;
+                const Real* g = G[x] + ldg * f + a;
+                const Real d = AB[x];
+                Real s = static_cast<Real>(0), binom = static_cast<Real>(1), pw = static_cast<Real>(1);
+                for (int kk = b; kk >= 0; --kk) {
+                  s += binom * pw * g[kk];
+                  binom = binom * static_cast<Real>(kk) / static_cast<Real>(b - kk + 1);
+                  pw *= d;
+                }
+                I[x][j] = s;
+              }
+              sync32();
+              for (int s = 0; s < kPL; ++s) {
+                if (e0 + lane + 32 * s >= nel) break;
+                const int o = off[s];
+                acc[s] += I[0][o & 1023] * I[1][(o >> 10) & 1023] * I[2][o >> 20];
+              }
+              sync32();
+            }
+          }
+        }
+      for (int s = 0; s < kPL; ++s) {
+        const int e = e0 + lane + 32 * s;
+        if (e < nel) {
+          const int ib = (e / nc) % nb, ia = e / (nc * nb);
+          acc[s] = static_cast<Real>(static_cast<double>(acc[s]) *
+                                     d_cart[(A.cart + ia) + static_cast<i64>(B.cart + ib) * nco] * mult);
+        }
+      }
+      for (int ic_t = 0; ic_t < nc; ++ic_t) {
+        double sum = 0.0;
+        for (int s = 0; s < kPL; ++s) {
+          const int e = e0 + lane + 32 * s;
+          if (e < nel && (e % nc) == ic_t) sum += static_cast<double>(acc[s]);
+        }
+        for (int m = 16; m > 0; m >>= 1) sum += shfl_xor32(sum, m);
+        if (lane == 0) sv[ic_t] += sum;
+      }
+      sync32();
+    }
+  }
+  if (any_work) {
+    sync32();
+    for (int ic = lane; ic < nc; ic += 32)
+      if (sv[ic] != 0.0) atomicAdd(&v_cart[C.cart + ic], sv[ic]);
+  }
+}
+
+// GPU-screened j_build: one warp per orbital shell pair k, hoists (ia_, ib_) pair loop outside c,
+// accumulates j_cart[fa, fb] in registers with ZERO atomics. Pure Real arithmetic.
+template <class Real>
+__global__ __launch_bounds__(32 * kWarps) void coulomb_3c_j_build_pairs_kernel(
+    const Shell* __restrict__ shells, int norb_sh, int naux_sh, const double* __restrict__ exps,
+    const double* __restrict__ coefs, const Real* __restrict__ rys, const int* __restrict__ jp_a,
+    const int* __restrict__ jp_b, const double* __restrict__ q_pair, int njp, const double* __restrict__ cmax,
+    double cmax_max, const double* __restrict__ c_cart, int nco, double* __restrict__ j_cart, double u_lo,
+    double u_hi) {
+  constexpr int kPL = 8;
+  __shared__ Real sh_rw[kWarps][2 * kRysMaxRoots];
+  __shared__ Real sh_g[kWarps][3][kG];
+  __shared__ Real sh_i[kWarps][3][kI];
+  __shared__ Real sh_c[kWarps][45];
+  __shared__ int sh_pc[kWarps][45];
+  const int wib = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int k = blockIdx.x * kWarps + wib;
+  if (k >= njp) return;
+  const double qp = q_pair[k];
+  if (qp * cmax_max < u_lo) return;
+
+  const Shell A = shells[jp_a[k]], B = shells[jp_b[k]];
+  const int la = A.l, lb = B.l;
+  const int na = ncart(la), nb = ncart(lb), nab = na * nb;
+  const int E = la + lb, ldg = E + 1;
+  const int sa1 = la + 1, sab = sa1 * (lb + 1);
+  const Real AB[3] = {static_cast<Real>(A.center[0] - B.center[0]),
+                      static_cast<Real>(A.center[1] - B.center[1]),
+                      static_cast<Real>(A.center[2] - B.center[2])};
+  const Real ab2 = AB[0] * AB[0] + AB[1] * AB[1] + AB[2] * AB[2];
+  const Real fac_ab = static_cast<Real>(A.fac * B.fac);
+
+  Real* rw = sh_rw[wib];
+  Real(*G)[kG] = sh_g[wib];
+  Real(*I)[kI] = sh_i[wib];
+  Real* cloc = sh_c[wib];
+  int* pc_off = sh_pc[wib];
+
+  for (int ab0 = 0; ab0 < nab; ab0 += 32 * kPL) {
+    double acc[kPL];
+    int ab_off[kPL];
+    for (int s = 0; s < kPL; ++s) {
+      acc[s] = 0.0;
+      ab_off[s] = 0;
+      const int ab = ab0 + lane + 32 * s;
+      if (ab >= nab) continue;
+      const int ia = ab / nb, ib = ab % nb;
+      int pa[3], pb[3];
+      cart_powers(la, ia, pa[0], pa[1], pa[2]);
+      cart_powers(lb, ib, pb[0], pb[1], pb[2]);
+      for (int x = 0; x < 3; ++x) ab_off[s] |= (pa[x] + sa1 * pb[x]) << (10 * x);
+    }
+    bool any_c = false;
+    for (int c_idx = 0; c_idx < naux_sh; ++c_idx) {
+      const double u = qp * cmax[c_idx];
+      if (u < u_lo || u >= u_hi) continue;
+      any_c = true;
+      const Shell C = shells[norb_sh + c_idx];
+      const int lc = C.l, nc = ncart(lc);
+      const int nr = (la + lb + lc) / 2 + 1;
+      const int ni = sab * (lc + 1);
+      const Real fac = fac_ab * static_cast<Real>(C.fac);
+      sync32();
+      for (int ic = lane; ic < nc; ic += 32) {
+        cloc[ic] = static_cast<Real>(c_cart[C.cart + ic]);
+        int pc[3];
+        cart_powers(lc, ic, pc[0], pc[1], pc[2]);
+        pc_off[ic] = (sab * pc[0]) | ((sab * pc[1]) << 10) | ((sab * pc[2]) << 20);
+      }
+      sync32();
+      for (int ia_ = 0; ia_ < A.nprim; ++ia_)
+        for (int ib_ = 0; ib_ < B.nprim; ++ib_) {
+          const Real al = static_cast<Real>(exps[A.prim + ia_]), be = static_cast<Real>(exps[B.prim + ib_]);
+          const Real p = al + be, inv_p = static_cast<Real>(1) / p;
+          const Real ex = al * be * inv_p * ab2;
+          if (ex > static_cast<Real>(80)) continue;
+          const Real kab = exp_t(-ex) * static_cast<Real>(coefs[A.prim + ia_]) * static_cast<Real>(coefs[B.prim + ib_]);
+          if (fabs_t(kab * fac) < static_cast<Real>(kPairCut)) continue;
+          Real P[3], PA[3];
+          for (int x = 0; x < 3; ++x) {
+            P[x] = (al * static_cast<Real>(A.center[x]) + be * static_cast<Real>(B.center[x])) * inv_p;
+            PA[x] = P[x] - static_cast<Real>(A.center[x]);
+          }
+          for (int ic_ = 0; ic_ < C.nprim; ++ic_) {
+            const Real q = static_cast<Real>(exps[C.prim + ic_]), inv_q = static_cast<Real>(1) / q;
+            const Real pq = p + q, inv_pq = static_cast<Real>(1) / pq;
+            Real PC[3], pc2 = static_cast<Real>(0);
+            for (int x = 0; x < 3; ++x) {
+              PC[x] = P[x] - static_cast<Real>(C.center[x]);
+              pc2 += PC[x] * PC[x];
+            }
+            const Real rho = p * q * inv_pq, T = rho * pc2;
+            const Real pref = static_cast<Real>(2.0 * 17.493418327624862) * inv_p * inv_q / sqrt_t(pq) * kab *
+                              static_cast<Real>(coefs[C.prim + ic_]) * fac;
+            sync32();
+            if (lane < 2 * nr) rw[lane] = rys_eval(rys, nr, T, lane);
+            sync32();
+            for (int r = 0; r < nr; ++r) {
+              const Real u_r = rw[r];
+              if (lane < 3) {
+                const int x = lane;
+                const Real b00 = static_cast<Real>(0.5) * u_r * inv_pq;
+                const Real b10 = static_cast<Real>(0.5) * (static_cast<Real>(1) - rho * u_r * inv_p) * inv_p;
+                const Real b01 = static_cast<Real>(0.5) * (static_cast<Real>(1) - rho * u_r * inv_q) * inv_q;
+                const Real c00 = PA[x] - rho * inv_p * u_r * PC[x], c00p = rho * inv_q * u_r * PC[x];
+                Real* g = G[x];
+                g[0] = x == 0 ? rw[nr + r] * pref : static_cast<Real>(1);
+                if (E >= 1) g[1] = c00 * g[0];
+                for (int e = 1; e < E; ++e) g[e + 1] = c00 * g[e] + static_cast<Real>(e) * b10 * g[e - 1];
+                for (int f = 0; f < lc; ++f) {
+                  const Real* cur = g + ldg * f;
+                  const Real* prv = g + ldg * (f - 1);
+                  Real* nxt = g + ldg * (f + 1);
+                  for (int e = 0; e <= E; ++e) {
+                    Real v = c00p * cur[e];
+                    if (f) v += static_cast<Real>(f) * b01 * prv[e];
+                    if (e) v += static_cast<Real>(e) * b00 * cur[e - 1];
+                    nxt[e] = v;
+                  }
+                }
+              }
+              sync32();
+              for (int m = lane; m < 3 * ni; m += 32) {
+                const int x = m / ni, j = m % ni;
+                const int a = j % sa1, b = (j / sa1) % (lb + 1), f = j / sab;
+                const Real* g = G[x] + ldg * f + a;
+                const Real d = AB[x];
+                Real s = static_cast<Real>(0), binom = static_cast<Real>(1), pw = static_cast<Real>(1);
+                for (int kk = b; kk >= 0; --kk) {
+                  s += binom * pw * g[kk];
+                  binom = binom * static_cast<Real>(kk) / static_cast<Real>(b - kk + 1);
+                  pw *= d;
+                }
+                I[x][j] = s;
+              }
+              sync32();
+              for (int s = 0; s < kPL; ++s) {
+                if (ab0 + lane + 32 * s >= nab) break;
+                const int o = ab_off[s];
+                const int ox = o & 1023, oy = (o >> 10) & 1023, oz = o >> 20;
+                Real sum = static_cast<Real>(0);
+                for (int ic = 0; ic < nc; ++ic) {
+                  const int co = pc_off[ic];
+                  sum += cloc[ic] * I[0][ox + (co & 1023)] * I[1][oy + ((co >> 10) & 1023)] * I[2][oz + (co >> 20)];
+                }
+                acc[s] += static_cast<double>(sum);
+              }
+              sync32();
+            }
+          }
+        }
+    }
+    if (any_c) {
+      for (int s = 0; s < kPL; ++s) {
+        const int ab = ab0 + lane + 32 * s;
+        if (ab >= nab) break;
+        const int ia = ab / nb, ib = ab % nb;
+        j_cart[(A.cart + ia) + static_cast<i64>(B.cart + ib) * nco] += acc[s];
+      }
+    }
+  }
+}
+
 // One thread per triple for l_a + l_b + l_c <= kL (kSmallLIp = 4: at most 54 elements, 18 I entries/axis).
 template <bool kWithB, int kL>
 __global__ __launch_bounds__(128) void coulomb_3c_ip_small_kernel(const Shell* shells, const double* exps,
@@ -655,6 +996,45 @@ void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const do
   const int blocks = (rest + kWarps - 1) / kWarps;
   coulomb_3c_kernel<true><<<blocks, 32 * kWarps, 0, dev.stream()>>>(shells, exps, coefs, rys, triples + nsmall, rest,
                                                                     o, sa, sb, sc, mirror_ab);
+  LDFT_CUDA(gpuGetLastError());
+}
+
+void coulomb_3c_j_fit_pairs(Device& dev, const Shell* shells, int norb_sh, int naux_sh, const double* exps,
+                            const double* coefs, const double* rys, const float* rys_f32, const int* jp_a,
+                            const int* jp_b, const double* q_pair, const double* dmax, int njp, const double* q_aux,
+                            const double* d_cart, int nco, double* v_cart, double u_lo, double u_hi, bool f32) {
+  if (njp <= 0 || naux_sh <= 0) return;
+  const int target_chunks = std::max(1, (8192 + naux_sh - 1) / naux_sh);
+  const int chunk_sz = std::max(1, (njp + target_chunks - 1) / target_chunks);
+  const int nchunks = (njp + chunk_sz - 1) / chunk_sz;
+  const int bx = (nchunks + kWarps - 1) / kWarps;
+  if (f32) {
+    coulomb_3c_j_fit_pairs_kernel<float><<<dim3(bx, naux_sh), 32 * kWarps, 0, dev.stream()>>>(
+        shells, norb_sh, exps, coefs, rys_f32, jp_a, jp_b, q_pair, dmax, njp, chunk_sz, q_aux, d_cart, nco, v_cart,
+        u_lo, u_hi);
+  } else {
+    coulomb_3c_j_fit_pairs_kernel<double><<<dim3(bx, naux_sh), 32 * kWarps, 0, dev.stream()>>>(
+        shells, norb_sh, exps, coefs, rys, jp_a, jp_b, q_pair, dmax, njp, chunk_sz, q_aux, d_cart, nco, v_cart,
+        u_lo, u_hi);
+  }
+  LDFT_CUDA(gpuGetLastError());
+}
+
+void coulomb_3c_j_build_pairs(Device& dev, const Shell* shells, int norb_sh, int naux_sh, const double* exps,
+                              const double* coefs, const double* rys, const float* rys_f32, const int* jp_a,
+                              const int* jp_b, const double* q_pair, int njp, const double* cmax, double cmax_max,
+                              const double* c_cart, int nco, double* j_cart, double u_lo, double u_hi, bool f32) {
+  if (njp <= 0 || naux_sh <= 0) return;
+  const int blocks = (njp + kWarps - 1) / kWarps;
+  if (f32) {
+    coulomb_3c_j_build_pairs_kernel<float><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, norb_sh, naux_sh, exps, coefs, rys_f32, jp_a, jp_b, q_pair, njp, cmax, cmax_max, c_cart, nco, j_cart,
+        u_lo, u_hi);
+  } else {
+    coulomb_3c_j_build_pairs_kernel<double><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, norb_sh, naux_sh, exps, coefs, rys, jp_a, jp_b, q_pair, njp, cmax, cmax_max, c_cart, nco, j_cart,
+        u_lo, u_hi);
+  }
   LDFT_CUDA(gpuGetLastError());
 }
 
