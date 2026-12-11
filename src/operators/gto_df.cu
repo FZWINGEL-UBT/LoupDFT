@@ -551,9 +551,12 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
         const double dy = R[3 * mu + y] - R[3 * nu + y], dz = R[3 * mu + zc] - R[3 * nu + zc];
         gg[i] = -0.5 * (dy * rz[i] - dz * ry[i]);
       });
+      pt.mark("c_g");
       sph_axis(aux_, p0, pb, c0, nn, 1, g, nn, 0, gs, nn, 0);
+      pt.mark("c_sph");
       gemm(dev_, 'N', 'N', static_cast<int>(nn), 1, pb, 1.0, gs, static_cast<int>(nn), cfit + p0, pb, 1.0,
            vj + static_cast<i64>(xx) * nn, static_cast<int>(nn));
+      pt.mark("c_vj");
       // g_P is antisymmetric in (m, n): Co^T g_P = -(g_P Co)^T, all P of the block in one product
       gemm(dev_, 'T', 'N', nocc, static_cast<int>(ns) * pb, ns, 1.0, co, ns, gs, ns, 0.0, gt, nocc);
       {
@@ -564,8 +567,10 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
           cc[i] = -tt[o + m * nocc + q * sbc];
         });
       }
+      pt.mark("c_gc");
       gemm(dev_, 'N', 'T', ns, ns, nocc * pb, 2.0, gc, ns, bcp + static_cast<i64>(p0) * sbc, ns, 1.0,
            vk + static_cast<i64>(xx) * nn, ns);
+      pt.mark("c_vk");
     }
     pt.mark("contract");
     s0 = s1;
