@@ -31,16 +31,17 @@ struct Triple {
 // out[ia * sa + ib * sb + ic * sc] = (ia ib | ic) for the Cartesian functions of each listed shell triple,
 // ia / ib / ic the functions' indices (shell.cart + component); rys: the device copy of build_rys_table().
 // mirror_ab: also writes out[ib * sa + ia * sb + ic * sc] (list each unordered pair of one basis once).
-// nsmall: the first nsmall triples have l_a + l_b + l_c <= kSmallL and run one per thread (order_small_first).
+// lo_max / lc_max: the largest orbital / auxiliary l among the shells (sizes the shared tables; -1: the
+// compile-time maxima). nsmall: the first nsmall triples have l_a + l_b + l_c <= kSmallL and run one per thread (order_small_first).
 void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                 const Triple* triples, int ntriples, double* out, i64 sa, i64 sb, i64 sc, bool mirror_ab = false,
-                int nsmall = 0);
+                int nsmall = 0, int lo_max = -1, int lc_max = -1);
 // The same with the dipole integrals of the second function's centre: out[0] (ia ib | ic) and out[1 + d]
 // (ia r_d ib | ic) = (ia (r - B)_d ib | ic) + B_d (ia ib | ic), d = x, y, z (needs l_a + l_b + 1 <= kMaxLPair).
 // (ia r_d ib | ic) is symmetric in ia, ib: mirror_ab writes both orders.
 void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                   const Triple* triples, int ntriples, double* const out[4], i64 sa, i64 sb, i64 sc,
-                  bool mirror_ab = false, int nsmall = 0);
+                  bool mirror_ab = false, int nsmall = 0, int lo_max = -1, int lc_max = -1);
 
 constexpr int kSmallL = 3;   // l_a + l_b + l_c of the one-thread-per-triple kernel (plain integrals; 4: spills, no gain)
 constexpr int kSmallLR = 3;  // the same for coulomb_3c_r (b raised: four outputs per element)

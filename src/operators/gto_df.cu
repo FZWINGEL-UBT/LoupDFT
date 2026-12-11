@@ -252,6 +252,9 @@ GtoDf::GtoDf(Device& dev, HostBasis orb, HostBasis aux) : dev_(dev), orb_h_(std:
     pair_upto_[L] = static_cast<int>(std::count_if(pairs_.begin(), pairs_.end(), [&](const auto& ab) {
       return lsum(ab) <= L;
     }));
+  lo_max_ = lc_max_ = 0;
+  for (const Shell& sh : orb_h_.shells) lo_max_ = std::max(lo_max_, sh.l);
+  for (const Shell& sh : aux_h_.shells) lc_max_ = std::max(lc_max_, sh.l);
   const std::vector<double> tab = build_rys_table();
   rys_ = ar.alloc<double>(tab.size());
   dev_.upload(rys_, tab.data(), tab.size() * sizeof(double));
@@ -316,7 +319,7 @@ void GtoDf::build(const std::vector<double>& w) {
       dev_.zero(x, sxc * cb * sizeof(double));
     pt.mark("setup");
     coulomb_3c(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, static_cast<int>(tr.size()), x - c0 * sxc, 1,
-               nco, sxc, true, nsmall);
+               nco, sxc, true, nsmall, lo_max_, lc_max_);
     pt.mark("int3c");
     orb_to_sph(x, y, z, cb);
     // spherical auxiliary functions of these shells: columns p0 .. p1 of the auxiliary c2s
@@ -608,7 +611,7 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
     pt.mark("setup");
     double* const outs[4] = {x - c0 * sxc, x + sblk - c0 * sxc, x + 2 * sblk - c0 * sxc, x + 3 * sblk - c0 * sxc};
     coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, static_cast<int>(tr.size()), outs, 1, nco, sxc,
-                 true, nsmall);
+                 true, nsmall, lo_max_, lc_max_);
     pt.mark("int3c");
     for (int dd = 0; dd < 3; ++dd) to_sph(x + (dd + 1) * sblk, r + static_cast<i64>(dd) * nn * cmax, cb);
     int p0 = 0, p1 = 0;

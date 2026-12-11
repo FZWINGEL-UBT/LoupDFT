@@ -64,12 +64,12 @@ template <bool kR>
 __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* shells, const double* exps,
                                                                  const double* coefs, const double* rys,
                                                                  const Triple* triples, int ntriples, Outs outs,
-                                                                 i64 sa, i64 sb, i64 sc, bool mirror) {
+                                                                 i64 sa, i64 sb, i64 sc, bool mirror, int ldG,
+                                                                 int ldI) {
   constexpr int kPL = kR ? 8 : kPerLane;
   constexpr int kNo = kR ? 4 : 1;
-  __shared__ double sh_rw[kWarps][2 * kRysMaxRoots];
-  __shared__ double sh_g[kWarps][3][kG];
-  __shared__ double sh_i[kWarps][3][kI];
+  // per warp: Rys roots and weights, G(e, f) of the three axes (ldG each), I(a, b, f) of the three axes (ldI each)
+  extern __shared__ double smem[];
   const int wib = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int t = blockIdx.x * kWarps + wib;
   if (t >= ntriples) return;
@@ -82,9 +82,9 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
   const int E = la + lbt, ldg = E + 1;             // G[e + ldg f]
   const int sa1 = la + 1, sab = sa1 * (lbt + 1);   // I[a + sa1 b + sab f]
   const int ni = sab * (lc + 1);
-  double* rw = sh_rw[wib];
-  double(*G)[kG] = sh_g[wib];
-  double(*I)[kI] = sh_i[wib];
+  double* rw = smem + static_cast<i64>(wib) * (2 * kRysMaxRoots + 3 * ldG + 3 * ldI);
+  double* Gb = rw + 2 * kRysMaxRoots;
+  double* Ib = Gb + 3 * ldG;
   const double AB[3] = {A.center[0] - B.center[0], A.center[1] - B.center[1], A.center[2] - B.center[2]};
   const double ab2 = AB[0] * AB[0] + AB[1] * AB[1] + AB[2] * AB[2];
   const double fac = A.fac * B.fac * C.fac;
@@ -132,7 +132,7 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
               const double b00 = 0.5 * u / (p + q), b10 = 0.5 * (1.0 - rho * u / p) / p,
                            b01 = 0.5 * (1.0 - rho * u / q) / q;
               const double c00 = PA[x] - rho / p * u * PC[x], c00p = rho / q * u * PC[x];
-              double* g = G[x];
+              double* g = Gb + x * ldG;
               g[0] = x == 0 ? rw[nr + r] * pref : 1.0;
               if (E >= 1) g[1] = c00 * g[0];
               for (int e = 1; e < E; ++e) g[e + 1] = c00 * g[e] + e * b10 * g[e - 1];
@@ -152,7 +152,7 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
             for (int k = lane; k < 3 * ni; k += 32) {  // transfer to b
               const int x = k / ni, j = k % ni;
               const int a = j % sa1, b = (j / sa1) % (lbt + 1), f = j / sab;
-              const double* g = G[x] + ldg * f + a;
+              const double* g = Gb + x * ldG + ldg * f + a;
               const double d = AB[x];
               double s = 0.0, binom = 1.0, pw = 1.0;
               for (int kk = b; kk >= 0; --kk) {
@@ -160,18 +160,18 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
                 binom = binom * kk / (b - kk + 1);
                 pw *= d;
               }
-              I[x][j] = s;
+              Ib[x * ldI + j] = s;
             }
             sync32();
             for (int s = 0; s < kPL; ++s) {
               if (e0 + lane + 32 * s >= nel) break;
               const int o = off[s];
-              const double ix = I[0][o & 1023], iy = I[1][(o >> 10) & 1023], iz = I[2][o >> 20];
+              const double ix = Ib[o & 1023], iy = Ib[ldI + ((o >> 10) & 1023)], iz = Ib[2 * ldI + (o >> 20)];
               acc[0][s] += ix * iy * iz;
               if (kR) {  // b raised by one along d: index + sa1 in that axis' table
-                acc[kNo > 1 ? 1 : 0][s] += I[0][(o & 1023) + sa1] * iy * iz;
-                acc[kNo > 2 ? 2 : 0][s] += ix * I[1][((o >> 10) & 1023) + sa1] * iz;
-                acc[kNo > 3 ? 3 : 0][s] += ix * iy * I[2][(o >> 20) + sa1];
+                acc[kNo > 1 ? 1 : 0][s] += Ib[(o & 1023) + sa1] * iy * iz;
+                acc[kNo > 2 ? 2 : 0][s] += ix * Ib[ldI + ((o >> 10) & 1023) + sa1] * iz;
+                acc[kNo > 3 ? 3 : 0][s] += ix * iy * Ib[2 * ldI + (o >> 20) + sa1];
               }
             }
             sync32();
@@ -307,6 +307,18 @@ __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shel
   }
 }
 
+// Per-warp shared table sizes of coulomb_3c_kernel for orbital shells up to lo and auxiliary shells up to lc
+// (raise: b raised by one); lo < 0: the compile-time maxima.
+void table_sizes(int lo, int lc, int raise, int& ldG, int& ldI) {
+  if (lo < 0 || lc < 0) {
+    ldG = kG;
+    ldI = kI;
+    return;
+  }
+  ldG = (2 * lo + raise + 1) * (lc + 1);
+  ldI = (lo + 1) * (lo + 1 + raise) * (lc + 1);
+}
+
 }  // namespace
 
 int order_small_first(std::vector<Triple>& triples, const std::vector<Shell>& shells, int lmax) {
@@ -317,7 +329,7 @@ int order_small_first(std::vector<Triple>& triples, const std::vector<Shell>& sh
 
 void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                 const Triple* triples, int ntriples, double* out, i64 sa, i64 sb, i64 sc, bool mirror_ab,
-                int nsmall) {
+                int nsmall, int lo_max, int lc_max) {
   if (ntriples <= 0) return;
   Outs o{{out, nullptr, nullptr, nullptr}};
   if (nsmall > 0) {
@@ -328,14 +340,17 @@ void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const doub
   const int rest = ntriples - nsmall;
   if (rest <= 0) return;
   const int blocks = (rest + kWarps - 1) / kWarps;
-  coulomb_3c_kernel<false><<<blocks, 32 * kWarps, 0, dev.stream()>>>(shells, exps, coefs, rys, triples + nsmall, rest,
-                                                                     o, sa, sb, sc, mirror_ab);
+  int ldG = 0, ldI = 0;
+  table_sizes(lo_max, lc_max, 0, ldG, ldI);
+  const std::size_t smem = sizeof(double) * kWarps * (2 * kRysMaxRoots + 3 * ldG + 3 * ldI);
+  coulomb_3c_kernel<false><<<blocks, 32 * kWarps, smem, dev.stream()>>>(shells, exps, coefs, rys, triples + nsmall,
+                                                                        rest, o, sa, sb, sc, mirror_ab, ldG, ldI);
   LDFT_CUDA(gpuGetLastError());
 }
 
 void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                   const Triple* triples, int ntriples, double* const out[4], i64 sa, i64 sb, i64 sc, bool mirror_ab,
-                  int nsmall) {
+                  int nsmall, int lo_max, int lc_max) {
   if (ntriples <= 0) return;
   Outs o{{out[0], out[1], out[2], out[3]}};
   if (nsmall > 0) {
@@ -346,8 +361,11 @@ void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const do
   const int rest = ntriples - nsmall;
   if (rest <= 0) return;
   const int blocks = (rest + kWarps - 1) / kWarps;
-  coulomb_3c_kernel<true><<<blocks, 32 * kWarps, 0, dev.stream()>>>(shells, exps, coefs, rys, triples + nsmall, rest,
-                                                                    o, sa, sb, sc, mirror_ab);
+  int ldG = 0, ldI = 0;
+  table_sizes(lo_max, lc_max, 1, ldG, ldI);
+  const std::size_t smem = sizeof(double) * kWarps * (2 * kRysMaxRoots + 3 * ldG + 3 * ldI);
+  coulomb_3c_kernel<true><<<blocks, 32 * kWarps, smem, dev.stream()>>>(shells, exps, coefs, rys, triples + nsmall,
+                                                                       rest, o, sa, sb, sc, mirror_ab, ldG, ldI);
   LDFT_CUDA(gpuGetLastError());
 }
 

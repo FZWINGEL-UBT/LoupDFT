@@ -99,6 +99,7 @@ class GtoDf {
   bool k_single_ = false;
   // orbital shell pairs (a >= b) with a primitive pair above the 3c kernel's cut for some auxiliary shell
   std::vector<std::pair<int, int>> pairs_;  // sorted by l_a + l_b
+  int lo_max_ = -1, lc_max_ = -1;  // the largest orbital / auxiliary l (the 3c kernel's shared tables)
   int pair_upto_[(kSmallL > kSmallLR ? kSmallL : kSmallLR) + 1] = {};  // pairs with l_a + l_b <= L
   // Triples of the listed pairs with auxiliary shells s0 .. s1 - 1, those with l_a + l_b + l_c <= lmax
   // first; returns their number.
