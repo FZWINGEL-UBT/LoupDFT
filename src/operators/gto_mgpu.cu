@@ -366,7 +366,15 @@ struct GtoMgpuRank {
   std::unique_ptr<GtoSnK> snk;
   int cosx_points = 0;
 
-  ~GtoMgpuRank() { release_gpu(); }
+  ~GtoMgpuRank() {
+    if (!dev) return;
+    // A throwing GtoMgpu constructor does not run ~GtoMgpu. Completed ranks unwind here on the caller.
+    int prev = 0;
+    (void)gpuGetDevice(&prev);
+    (void)gpuSetDevice(dev->id());
+    release_gpu();
+    (void)gpuSetDevice(prev);
+  }
 
   void release_gpu() noexcept {
     if (b32) {
@@ -595,7 +603,7 @@ GtoMgpu::~GtoMgpu() {
     try {
       threads_->run([this](int r) {
         auto& rk = *ranks_[r];
-        if (!rk.comm->aborted() && gpuStreamSynchronize(rk.dev->stream()) != gpuSuccess)
+        if (gpuStreamSynchronize(rk.dev->stream()) != gpuSuccess)
           rk.comm->abort("GTO rank stream failed during teardown");
         rk.release_gpu();
       });

@@ -416,9 +416,9 @@ void System::drop_group() noexcept {
   if (rank_threads && !peers.empty()) {
     try {
       rank_threads->run([this](int r) {
-        // The lease must outlive every queued collective, including rank zero's stream.
+        // Even a rank error can leave previously matched operations on rank zero's stream.
         System& s = rank_system(r);
-        if (s.dev && !s.comm->aborted() && gpuStreamSynchronize(s.dev->stream()) != gpuSuccess)
+        if (s.dev && gpuStreamSynchronize(s.dev->stream()) != gpuSuccess)
           s.comm->abort("rank stream failed during teardown");
         if (r > 0) peers[r - 1].reset();
       });
@@ -517,8 +517,8 @@ void System::commit() {
       peers.back()->copy_inputs(*this);
     }
     for (int r = 0; r < g; ++r) rank_system(r).comm = comms[r].get();
-    rank_threads = std::make_unique<RankThreads>(gpus, cp);
     try {
+      rank_threads = std::make_unique<RankThreads>(gpus, cp);
       rank_threads->run([this](int r) { rank_system(r).commit_rank(); });
     } catch (...) {
       drop_group();

@@ -20,20 +20,22 @@
 
 namespace ldft {
 
-Device::Device(std::size_t arena_bytes) : arena_(arena_bytes) {
-  LDFT_CUDA(gpuStreamCreate(&stream_));
-  arena_.set_stream(stream_);
-  LDFT_LIB("cuBLAS", gpublasCreate(&blas_));
-  LDFT_LIB("cuBLAS", gpublasSetStream(blas_, stream_));
+namespace {
+
+void release_handles(GpuStream stream, GpuBlasHandle blas, GpuSolverHandle solver, char* bounce) noexcept {
+  if (bounce) gpuFreeHost(bounce);
 #if defined(LDFT_HIP)
-  LDFT_LIB("rocBLAS", rocblas_create_handle(&solver_));
-  LDFT_LIB("rocBLAS", rocblas_set_stream(solver_, stream_));
+  if (solver) rocblas_destroy_handle(solver);
 #else
-  LDFT_LIB("cuSOLVER", cusolverDnCreate(&solver_));
-  LDFT_LIB("cuSOLVER", cusolverDnSetStream(solver_, stream_));
+  if (solver) cusolverDnDestroy(solver);
 #endif
-  reduce_buf_ = arena_.alloc<double>(static_cast<i64>(kReduceBlocks) * kReduceMaxK);
-  LDFT_CUDA(gpuMallocHost(reinterpret_cast<void**>(&bounce_), kBounceBytes));
+  if (blas) gpublasDestroy(blas);
+  if (stream) gpuStreamDestroy(stream);
+}
+
+}  // namespace
+
+Device::Device(std::size_t arena_bytes) : arena_(arena_bytes) {
   int dev = 0;
   gpuDeviceProp prop;
   LDFT_CUDA(gpuGetDevice(&dev));
@@ -41,7 +43,25 @@ Device::Device(std::size_t arena_bytes) : arena_(arena_bytes) {
   cc_ = prop.major * 10 + prop.minor;
   LDFT_CUDA(gpu_fp64_ratio(dev, &fp64_ratio_));
   id_ = dev;
-  base_mark_ = arena_.mark();
+  try {
+    LDFT_CUDA(gpuStreamCreate(&stream_));
+    arena_.set_stream(stream_);
+    LDFT_LIB("cuBLAS", gpublasCreate(&blas_));
+    LDFT_LIB("cuBLAS", gpublasSetStream(blas_, stream_));
+#if defined(LDFT_HIP)
+    LDFT_LIB("rocBLAS", rocblas_create_handle(&solver_));
+    LDFT_LIB("rocBLAS", rocblas_set_stream(solver_, stream_));
+#else
+    LDFT_LIB("cuSOLVER", cusolverDnCreate(&solver_));
+    LDFT_LIB("cuSOLVER", cusolverDnSetStream(solver_, stream_));
+#endif
+    reduce_buf_ = arena_.alloc<double>(static_cast<i64>(kReduceBlocks) * kReduceMaxK);
+    LDFT_CUDA(gpuMallocHost(reinterpret_cast<void**>(&bounce_), kBounceBytes));
+    base_mark_ = arena_.mark();
+  } catch (...) {
+    release_handles(stream_, blas_, solver_, bounce_);
+    throw;
+  }
 }
 
 namespace {
@@ -145,7 +165,15 @@ int Device::drain_pool() {
     all.swap(p.free);
     p.bytes = 0;
   }
-  for (Device* d : all) delete d;
+  if (!all.empty()) {
+    int prev = 0;
+    (void)gpuGetDevice(&prev);
+    for (Device* d : all) {
+      (void)gpuSetDevice(d->id());
+      delete d;
+    }
+    (void)gpuSetDevice(prev);
+  }
   return static_cast<int>(all.size());
 }
 
@@ -213,14 +241,7 @@ Device::~Device() {
   if (stream_) gpuStreamSynchronize(stream_);
   for (auto& kv : fft_plans_) destroy_fft_plan(kv.second);
   fft_plans_.clear();
-  if (bounce_) gpuFreeHost(bounce_);
-#if defined(LDFT_HIP)
-  if (solver_) rocblas_destroy_handle(solver_);
-#else
-  if (solver_) cusolverDnDestroy(solver_);
-#endif
-  if (blas_) gpublasDestroy(blas_);
-  if (stream_) gpuStreamDestroy(stream_);
+  release_handles(stream_, blas_, solver_, bounce_);
 }
 
 void Device::set_gemm_emulation(int mode, int mantissa_bits) {

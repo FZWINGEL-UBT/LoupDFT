@@ -85,6 +85,20 @@ def test_mgpu_selection_and_guards(monkeypatch):
         DensityFit(mol, aux)
 
 
+def test_group_setup_failure_releases_devices(monkeypatch):
+    from loupdft._lib import LoupDFTError
+    mol, aux = _mol_and_aux(H2O_SYM, H2O_POS)
+    # Fail on rank 0 after every device is attached and the other ranks are waiting.
+    with monkeypatch.context() as mp:
+        mp.setenv("LOUPDFT_NCCL", "1")
+        with pytest.raises(LoupDFTError, match="distinct GPUs"):
+            DensityFit(mol, aux, gpus="0,0")
+    fit = DensityFit(mol, aux, gpus=G2)
+    ref = DensityFit(mol, aux, gpus=[0])
+    dm = np.eye(mol.nao)
+    np.testing.assert_allclose(fit.get_j(dm), ref.get_j(dm), atol=1e-10, rtol=1e-10)
+
+
 def _mol_and_aux(syms, pos, basis="def2-svp", auxbasis="def2-universal-jkfit"):
     mol = gto.M(atom=[(s, tuple(p)) for s, p in zip(syms, pos)], basis=basis, unit="Angstrom", verbose=0)
     aux = df.addons.make_auxmol(mol, auxbasis)

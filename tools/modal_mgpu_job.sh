@@ -4,6 +4,7 @@
 set -euo pipefail
 : "${OUT:?set OUT to the result directory}"
 mkdir -p "$OUT"
+if [[ ${1:-} != --collect-only ]]; then rm -f "$OUT/bench.json" "$OUT/bench.log"; fi
 export LOUPDFT_PSEUDO_DIR=$PWD/pseudo PYTHONPATH="$PWD:$PWD/tests${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 export LOUPDFT_TEST_GPUS2=0,1 LOUPDFT_TEST_GPUS3=0,1,2
@@ -39,7 +40,7 @@ peer='si_sym or sio_real or nmr_group_matches or mgpu_df_operators_h2o or mgpu_g
 run_tests() {
   local name=$1 seconds=$2
   shift 2
-  timeout "$seconds" python -m pytest -q -p no:cacheprovider -x "${files[@]}" "$@" 2>&1 | tee "$OUT/$name.log"
+  timeout -k 10 "$seconds" python -m pytest -q -p no:cacheprovider -x "${files[@]}" "$@" 2>&1 | tee "$OUT/$name.log"
 }
 run_tests collect_nccl 90 --collect-only
 run_tests collect_peer 90 --collect-only -k "$peer"
@@ -52,4 +53,4 @@ run_tests tests_nccl 600
 LOUPDFT_NCCL=0 run_tests tests_peer 300 -k "$peer"
 counts=1,2
 if (( ngpu >= 8 )); then counts=1,2,4,8; elif (( ngpu >= 4 )); then counts=1,2,4; fi
-python tools/mgpu_bench.py "$OUT/bench.json" --gpus "$counts" 2>&1 | tee "$OUT/bench.log"
+timeout -k 10 1830 python tools/mgpu_bench.py "$OUT/bench.json" --gpus "$counts" 2>&1 | tee "$OUT/bench.log"

@@ -44,7 +44,7 @@ class Comm {
   int size() const;
   // This rank's device, before its first device collective (from the rank's thread).
   void attach(Device& dev);
-  // Eagerly initialise the device collective backend (NCCL/RCCL pool or peer access); idempotent.
+  // Eagerly initialise the group's exclusive NCCL/RCCL handles or peer access; idempotent.
   void setup_device();
   Device* device() const { return dev_; }
 

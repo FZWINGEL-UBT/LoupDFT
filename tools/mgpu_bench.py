@@ -3,7 +3,7 @@
     python tools/mgpu_bench.py OUT.json [--gpus 1,2,4] [--cases si64_k,si64_k16,quartz_nmr,si216_gamma,ala4_df,ala4_cosx,ala8_df,ala8_cosx]
 
 Each (case, count) starts in a fresh process: first use (cold), then the same calculation
-from scratch with warm libraries and communicator pool. Device caches are released between runs.
+from scratch with warm libraries. Device caches are released and communicators rebuilt between runs.
 """
 
 from __future__ import annotations
@@ -11,11 +11,12 @@ from __future__ import annotations
 import argparse
 import gc
 import json
-import multiprocessing
-import warnings
+import math
 import os
+import subprocess
 import sys
 import time
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -187,7 +188,7 @@ def run(name, ngpu):
 def _record(path, rows, rec):
     print(json.dumps(rec, allow_nan=False), flush=True)
     rows.append(rec)
-    tmp = path.with_suffix(".tmp")
+    tmp = path.with_name(path.name + ".tmp")
     with tmp.open("w") as f:
         json.dump(rows, f, indent=1, allow_nan=False)
         f.flush()
@@ -195,11 +196,13 @@ def _record(path, rows, rec):
     os.replace(tmp, path)
 
 
-def _pair(path, name, g, rows):
+def _pair(path, name, g):
+    rows = json.loads(path.read_text())
     warnings.filterwarnings("error", message="CPHF .*not converged.*")
     for phase in ("cold", "warm"):
         key = dict(case=name, ngpu=g, phase=phase)
-        _record(path, rows, dict(**key, status="started"))
+        if phase == "warm":
+            _record(path, rows, dict(**key, status="started"))
         try:
             rec = run(name, g)
             if [r["gpu"] for r in rec["ranks"]] != list(range(g)):
@@ -224,27 +227,55 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("out")
     p.add_argument("--gpus", default="1,2,4")
+    p.add_argument("--timeout", type=float, default=600, help="seconds per cold/warm pair")
+    p.add_argument("--total-timeout", type=float, default=1800, help="seconds for the complete benchmark")
     p.add_argument(
         "--cases",
         default="si64_k,si64_k16,quartz_nmr,si216_gamma,ala4_df,ala4_cosx,ala8_df,ala8_cosx",
     )
     a = p.parse_args()
+    path = Path(a.out).resolve()
+    path.unlink(missing_ok=True)
+    if not all(math.isfinite(v) and v > 0 for v in (a.timeout, a.total_timeout)):
+        p.error("deadlines must be finite and positive")
     gpu_counts = [int(x) for x in a.gpus.split(",")]
     cases = a.cases.split(",")
     if not cases or set(cases) - PW_CASES - GTO_CASES or gpu_counts != sorted(set(gpu_counts)) or gpu_counts[0] != 1:
         p.error("choose known cases and increasing GPU counts beginning with 1")
-    path = Path(a.out)
     rows = []
-    ctx = multiprocessing.get_context("spawn")
+    deadline = time.monotonic() + a.total_timeout
     for name in cases:
         for g in gpu_counts:
-            child = ctx.Process(target=_pair, args=(path, name, g, rows))
-            child.start()
-            child.join()
-            if child.exitcode:
-                raise SystemExit(f"{name}: {g} GPU worker failed ({child.exitcode})")
-            rows = json.loads(path.read_text())
+            key = dict(case=name, ngpu=g)
+            _record(path, rows, dict(**key, phase="cold", status="started"))
+            limit = max(0, min(a.timeout, deadline - time.monotonic()))
+            try:
+                # A subprocess, not multiprocessing: a hung child cannot trigger an unbounded
+                # interpreter-shutdown join. The parent owns the initial and crash/timeout records.
+                cmd = [sys.executable, __file__, "--pair", str(path), name, str(g)]
+                worker = subprocess.Popen(cmd)
+                try:
+                    code = worker.wait(timeout=limit)
+                except subprocess.TimeoutExpired:
+                    worker.kill()
+                    worker.wait(timeout=5)
+                    raise
+                if code:
+                    raise subprocess.CalledProcessError(code, cmd)
+                rows = json.loads(path.read_text())
+                if not all(rows[-1].get(k) == v for k, v in dict(**key, phase="warm", status="ok").items()):
+                    raise RuntimeError("worker exited without completing the warm calculation")
+            except (subprocess.SubprocessError, OSError, RuntimeError) as error:
+                rows = json.loads(path.read_text())
+                last = rows[-1]
+                if last["status"] != "failed":
+                    _record(path, rows, dict(**key, phase=last["phase"], status="failed",
+                                             error=f"{type(error).__name__}: {error}"))
+                raise SystemExit(f"{name}: {g} GPU worker failed: {error}") from error
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 5 and sys.argv[1] == "--pair":
+        _pair(Path(sys.argv[2]), sys.argv[3], int(sys.argv[4]))
+    else:
+        main()
