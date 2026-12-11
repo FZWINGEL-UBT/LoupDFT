@@ -44,6 +44,18 @@ LDFT_HD inline void cart_powers(int l, int m, int& i, int& j, int& k) {
   k = m;
 }
 
+// The largest ncart(la) ncart(lb) ncart(lc) with la + lb + lc <= L (the small kernel's accumulators).
+LDFT_HD constexpr int small_max_elements(int L) {
+  int m = 1;
+  for (int a = 0; a <= L; ++a)
+    for (int b = 0; a + b <= L; ++b)
+      for (int c = 0; a + b + c <= L; ++c) {
+        const int n = (a + 1) * (a + 2) / 2 * ((b + 1) * (b + 2) / 2) * ((c + 1) * (c + 2) / 2);
+        if (n > m) m = n;
+      }
+  return m;
+}
+
 struct Outs {
   double* p[4];
 };
@@ -180,7 +192,7 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
   }
 }
 
-// One thread per triple for l_a + l_b + l_c <= kSmallL (at most 9 functions, two roots with the raised b):
+// One thread per triple for l_a + l_b + l_c <= kSmallL (kSmallL 3: at most 27 functions, three roots with b raised):
 // the same quadrature, with every table in registers / local memory.
 template <bool kR>
 __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shells, const double* exps,
@@ -190,7 +202,7 @@ __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shel
   constexpr int kNo = kR ? 4 : 1;
   constexpr int kE = kSmallL + 2;          // e up to la + lbt <= kSmallL + 1
   constexpr int kF = kSmallL + 1;          // f up to lc <= kSmallL
-  constexpr int kMaxEl = 9;                // (la, lb, lc) with sum <= 2: at most 3 x 3 x 1
+  constexpr int kMaxEl = small_max_elements(kSmallL);  // largest ncart(la) ncart(lb) ncart(lc), sum <= kSmallL
   constexpr int kRoots = (kSmallL + 1) / 2 + 1;
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= ntriples) return;
