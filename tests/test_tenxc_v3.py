@@ -529,6 +529,32 @@ def test_sr_r2scan_density_and_orbital_derivatives(kind, x, c):
         fit.vxc_giao(kind=kind, factors=co)
 
 
+@pytest.mark.parametrize("natm,points,cache", [(2, 771, "0"), (4, 3893, "1")])
+def test_signed_tau_projection_matches_unsplit(natm, points, cache, monkeypatch):
+    """Partial AO/point tiles, signed quadrature and both cached and regenerated AOs."""
+    from pyscf import df, gto
+
+    monkeypatch.setenv("LOUPDFT_OZAKI", "0")
+    monkeypatch.setenv("LOUPDFT_GTO_AOCACHE", cache)
+    mol = gto.M(atom=[("O", (0., 0., 1.2 * i)) for i in range(natm)], basis="cc-pvqz", verbose=0)
+    fit = DensityFit(mol, df.addons.make_auxmol(mol, "def2-universal-jkfit"))
+    rng = np.random.default_rng(42)
+    coords = rng.standard_normal((points, 3)) + mol.atom_coords().mean(axis=0)
+    fit.set_grid(coords, rng.standard_normal(points) / points, block=4096)
+    co = rng.standard_normal((mol.nao, mol.nelectron // 2)) / np.sqrt(mol.nao)
+
+    def evaluate():
+        return fit.vxc(None, "sr_r2scan_drpa", .5, .5, factors=co, omega=.42)[2]
+
+    fit.set_xc_mode(1)
+    reference = evaluate()
+    fit.set_xc_mode(0)
+    v = evaluate()
+    np.testing.assert_allclose(v, reference, rtol=2.e-12, atol=1.e-13)
+    np.testing.assert_array_equal(v, v.T)
+    np.testing.assert_array_equal(v, evaluate())
+
+
 def test_tau_w_clipping_chain_rule():
     """An indefinite density gives rho>0 but tau<tau_W at a single grid point."""
     from pyscf import df, dft, gto
