@@ -61,6 +61,7 @@ void GtoDf::unpack(int p0, int pb, float* u) const {
 void GtoDf::exchange_single(const double* x, const double* y, int ncol, double* k) {
   ArenaScope sc(dev_.arena());
   auto& ar = dev_.arena();
+  PhaseTimer pt(dev_, "k32");
   const int ns = orb_.nsph, nau = aux_.nsph;
   const i64 ub = static_cast<i64>(ns) * pblk_, nn = static_cast<i64>(ns) * ns;
   float* u = ar.alloc<float>(ub * ns);
@@ -78,7 +79,9 @@ void GtoDf::exchange_single(const double* x, const double* y, int ncol, double* 
   for (int p0 = 0; p0 < nau; p0 += pblk_) {
     const int pb = std::min(pblk_, nau - p0);
     const int rows = ns * pb;
+    pt.mark("other");
     unpack(p0, pb, u);
+    pt.mark("unpack");
     for (int i0 = 0; i0 < ncol; i0 += cc) {
       const int nc = std::min(cc, ncol - i0);
       gemm_batched(dev_, 'N', 'N', rows, nc, ns, 1.0f, u, rows, 0, xf + static_cast<i64>(i0) * ns, ns, 0, 0.0f, bx,
@@ -86,7 +89,9 @@ void GtoDf::exchange_single(const double* x, const double* y, int ncol, double* 
       if (y != x)
         gemm_batched(dev_, 'N', 'N', rows, nc, ns, 1.0f, u, rows, 0, yf + static_cast<i64>(i0) * ns, ns, 0, 0.0f, by,
                      rows, 0, 1);
+      pt.mark("bx");
       gemm_batched(dev_, 'N', 'T', ns, ns, pb * nc, 1.0f, bx, ns, 0, by, ns, 0, 0.0f, kf, ns, 0, 1);
+      pt.mark("bxbx");
       const float* kk = kf;
       parallel_for(dev_, nn, [=] __device__(i64 i) { k[i] += static_cast<double>(kk[i]); });
     }
