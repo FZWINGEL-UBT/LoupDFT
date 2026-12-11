@@ -107,8 +107,15 @@ int ldft_gto_metric(ldft_gto* g, double* out) {
 
 int ldft_gto_build_df(ldft_gto* g, const double* w) {
   return guarded([&] {
-    const int n = g->df->naux();
+    const int n = g->df->naux_raw();
     g->df->build(std::vector<double>(w, w + static_cast<std::size_t>(n) * n));
+  });
+}
+
+int ldft_gto_build_df_compressed(ldft_gto* g, const double* w, int naux_eff) {
+  return guarded([&] {
+    const int nr = g->df->naux_raw();
+    g->df->build(std::vector<double>(w, w + static_cast<std::size_t>(naux_eff) * nr), naux_eff);
   });
 }
 
@@ -313,14 +320,16 @@ int ldft_gto_vxc(ldft_gto* g, int kind, double x_scale, double c_scale, const do
   return ldft_gto_vxc_rs(g, kind, x_scale, c_scale, 0.0, x, y, ncol, v, exc, nelec);
 }
 
-int ldft_gto_rpa(ldft_gto* g, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
-                 const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
-                 int xring_mode, double* ec_drpa, double* ec_xring, double* timings) {
+int ldft_gto_rpa_ex(ldft_gto* g, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
+                    const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
+                    int xring_mode, int ozaki_slices, double* ec_drpa, double* ec_xring, double* ec_os_mp2,
+                    double* timings) {
   return guarded([&] {
-    const auto r =
-        gto::ri_drpa(*g->df, co, nocc, cv, nvirt, eps_o, eps_v, omegas, weights, nomega, spin_factor, xring_mode);
+    const auto r = gto::ri_drpa(*g->df, co, nocc, cv, nvirt, eps_o, eps_v, omegas, weights, nomega, spin_factor,
+                                xring_mode, ozaki_slices);
     if (ec_drpa) *ec_drpa = r.ec_drpa;
     if (ec_xring) *ec_xring = r.ec_xring;
+    if (ec_os_mp2) *ec_os_mp2 = r.ec_os_mp2;
     if (timings) {
       timings[0] = r.t_bia;
       timings[1] = r.t_scale;
@@ -329,6 +338,13 @@ int ldft_gto_rpa(ldft_gto* g, const double* co, int nocc, const double* cv, int 
       timings[4] = r.t_xring;
     }
   });
+}
+
+int ldft_gto_rpa(ldft_gto* g, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
+                 const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
+                 int xring_mode, double* ec_drpa, double* ec_xring, double* timings) {
+  return ldft_gto_rpa_ex(g, co, nocc, cv, nvirt, eps_o, eps_v, omegas, weights, nomega, spin_factor, xring_mode, 0,
+                         ec_drpa, ec_xring, nullptr, timings);
 }
 
 int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, const double* y,

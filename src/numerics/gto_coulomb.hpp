@@ -32,8 +32,9 @@ struct Triple {
 // ia / ib / ic the functions' indices (shell.cart + component); rys: the device copy of build_rys_table().
 // mirror_ab: also writes out[ib * sa + ia * sb + ic * sc] (list each unordered pair of one basis once).
 // nsmall: the first nsmall triples have l_a + l_b + l_c <= kSmallL and run one per thread (order_small_first).
-// omega > 0: long-range Coulomb operator erf(omega * r_12) / r_12 via exact Rys modification
-// (Gill & Adamson, Chem. Phys. Lett. 261, 105 (1996); Ahlrichs, Phys. Chem. Chem. Phys. 8, 3072 (2006)):
+// omega == 0: standard 1/r_12; omega > 0: long-range erf(omega * r_12) / r_12;
+// omega < 0: short-range erfc(|omega| * r_12) / r_12 = 1/r_12 - erf(|omega| * r_12) / r_12
+// via exact Rys modification (Gill & Adamson, CPL 261, 105 (1996); Ahlrichs, PCCP 8, 3072 (2006)):
 // theta = omega^2 / (rho + omega^2), T_eff = rho * theta * |P - C|^2, prefactor *= sqrt(theta), u_eff = theta * u.
 void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                 const Triple* triples, int ntriples, double* out, i64 sa, i64 sb, i64 sc, bool mirror_ab = false,

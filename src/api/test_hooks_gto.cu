@@ -109,6 +109,8 @@ int ldft_test_xc_sr(int kind, double omega, int n, const double* rho, const doub
         gto::xcg_sr_lda_c(rho[i], omega, 1.0, ec, dc);
       } else if (kind == 5) {
         gto::xcg_sr_pbe_x_chg(rho[i], sigma[i], omega, ex, dx, sx);
+      } else if (kind == 6) {
+        gto::xcg_sr_pbe_x_hjs(rho[i], sigma[i], omega, ex, dx, sx);
       }
       e[i] = ex + ec;
       vr[i] = dx + dc;

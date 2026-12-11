@@ -53,17 +53,19 @@ class GtoDf {
   bool direct() const { return direct_; }
 
   int nao() const { return orb_.nsph; }
-  int naux() const { return aux_.nsph; }
+  int naux() const { return naux_eff_; }
+  int naux_raw() const { return aux_.nsph; }
   double omega() const { return omega_; }
   Device& device() { return dev_; }
   // Half-transformed MO-pair tensor B_{P,ia} (column-major naux x (nocc * nvirt), index P + naux * (a + nvirt * i))
   // on the device for occupied block co (nao x nocc) and virtual block cv (nao x nvirt).
   void mo_ov_tensor(const double* co, int nocc, const double* cv, int nvirt, double* bia) const;
-  // The auxiliary metric in spherical functions (naux x naux, row-major), on the host.
+  // The auxiliary metric in spherical functions (naux_raw x naux_raw, row-major), on the host.
   std::vector<double> metric();
-  // Builds B with the fitting matrix W (naux x naux, row-major, host).
+  // Builds B with the fitting matrix W (naux_raw x naux_raw, row-major, host).
   void build(const std::vector<double>& w);
-  // d: device nao x nao (symmetric or not: J uses it as given); j: device nao x nao.
+  // Builds spectrally compressed B with rectangular W_r (naux_eff x naux_raw, row-major, naux_eff <= naux_raw).
+  void build(const std::vector<double>& w, int naux_eff);
   void coulomb(const double* d, double* j);
   // Split mode: coulomb in two parts around an exchange call, which then also does J on the host blocks it
   // stages (one pass over the host part): coulomb_defer(d) before, coulomb_take(j) after (any order is right,
@@ -114,6 +116,7 @@ class GtoDf {
                 i64 is_o, double* out, i64 os_j, i64 os_o);
   // pack / unpack (public for the device lambdas)
   void pack_block(const double* full, int p0, int pb);  // full[m + n nao + p nao^2] -> b_
+  void pack_block_into(const double* full, int pb, double* out);  // full -> out[pair(m, n) + p npair]
   // u[m + p nao + n nao pb] = B_(P0 + p),mn for p < pb
   void unpack(int p0, int pb, double* u) const;
   void unpack(int p0, int pb, float* u) const;
@@ -130,6 +133,7 @@ class GtoDf {
   HostBasis orb_h_, aux_h_;
   double omega_ = 0.0;
   DevBasis orb_, aux_;
+  int naux_eff_ = 0;       // effective auxiliary columns in B (<= aux_.nsph when spectrally compressed)
   Shell* unit_ = nullptr;  // the constant-1 shell (metric)
   double* w_ = nullptr;  // fitting matrix W (W^T W = M^-1), column-major W^T
   bool w_lower_ = false;  // W lower triangular (Cholesky L^-1)

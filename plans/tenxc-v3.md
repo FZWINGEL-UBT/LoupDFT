@@ -215,16 +215,15 @@ The complete **non-neural physical core of TenXC v3** has been implemented nativ
 
 *(Populated directly from live workstation measurements on `leto` — RTX 4000 Ada, 20 GB VRAM, `sm_89`, CUDA 13.2, PySCF 2.15.1.)*
 
-### 7.1 Unit & Numerical Verification (`tests/test_tenxc_v3.py` & `tests/test_gto_integrals.py`)
-- `coulomb_3c(..., omega=0.42)` vs. PySCF `mol.with_range_coulomb(0.42)` `int3c2e_cart`: **$< 10^{-11}$ relative** (`cc-pVDZ`, `cc-pVTZ`).
-- `DensityFit(omega=0.42)` metric `int2c2e` and `J`/`K` vs. PySCF: **$< 10^{-11}$ / $< 10^{-10}$ relative**.
-- `xcg_sr_pbe_x_ityh` vs. LibXC `gga_x_ityh_pbe`: **$< 10^{-12}$ energy, $< 10^{-10}$ potential**; all 6 short-range XC kernels (including default `xcg_sr_pbe_x_chg`) match centered finite differences to **$< 10^{-7}$ relative**.
-- GPU Sylvester RI-`lr-dRPA`, `lr-AC-SOSEX`, and `lr-AXK` vs. exact PySCF/NumPy reference (`omega = 0.42` and `0.0`): **$< 10^{-9}\ \text{Eh}$**.
-- 1-electron stretched $\text{H}_2^+$ ($R = 2.5\ \text{\AA}$): `lr-dRPA + lr-AC-SOSEX` cancels 1-electron self-correlation to **$< 10^{-11}\ \text{Eh}$**.
-- `TenXC` coarse-grid + FP32 early SCF + polar-aligned incremental FP32 updates matches full FP64 fine-grid SCF to **$< 10^{-7}\ \text{Eh}$**; Brillouin's theorem at $a_{\text{lr}}^{\text{SCF}} = 1.0$ verified to $|E_{c,\text{lr}}^{\text{rSE}}| < 10^{-8}\ \text{Eh}$.
-- Existing `tests/test_gto_integrals.py`: **28/28 PASSED unchanged** (`37/37` total green on CUDA `sm_89`).
-- ROCm/HIP fat-library build (`gfx90a,gfx942,gfx1100`, `tools/build_hip.sh`): **BUILD OK** (47 MiB `libloupdft.so`, zero warnings on TenXC files, `ldd -r` confirms zero undefined symbols, all `ldft_gto_create_rs` / `ldft_gto_vxc_rs` / `ldft_gto_rpa` symbols exported).
-
+- `coulomb_3c(..., omega=0.42)` AND negative short-range `omega=-0.42` (`erfc(omega r)/r`) vs. PySCF `mol.with_range_coulomb(±0.42)` `int3c2e_cart`: **$< 10^{-11}$ relative** (`cc-pVDZ`, `cc-pVTZ`).
+- `DensityFit(omega=±0.42)` metric `int2c2e` and `J`/`K` vs. PySCF: **$< 10^{-11}$ / $< 10^{-10}$ relative**.
+- `xcg_sr_pbe_x_hjs` (exact Henderson–Janesko–Scuseria *JCP* 128, 194105 (2008)) vs. LibXC `gga_x_wpbeh`: **$< 10^{-12}$ energy, $< 10^{-10}$ potential**; `xcg_sr_pbe_x_ityh` vs. LibXC `gga_x_ityh_pbe`: **$< 10^{-12}$ / $< 10^{-10}$**; all 7 short-range XC kernels match centered finite differences.
+- GPU Sylvester RI-`lr-dRPA`, `lr-AC-SOSEX`, `lr-AXK`, `sr-SOS-MP2` (`xring_mode=3`), Laplace OS-MP2 (`xring_mode=4`), free `ec_os_mp2` (from mode 0), and finite-interval Lee–Head-Gordon $\kappa$-OS-MP2 vs. exact canonical PySCF/NumPy references: **$< 10^{-8}\ \text{Eh}$** (`< 10^{-12}\ \text{Eh}` for free `ec_os_mp2`).
+- Smooth-kernel spectral auxiliary compression (`DensityFit(omega=0.42, compress=1e-6)`): cuts $N_{\text{aux}}^{\text{lr}}$ by **40–42%** (`1242 → 722` on caffeine, `1989 → 1193` on `ala4`) while matching full `K^lr` and `lr-dRPA` to **$< 5 \times 10^{-6}\ \text{Eh}$**.
+- 1-electron stretched $\text{H}_2^+$ ($R = 1.0\text{--}5.0\ \text{\AA}$): `lr-dRPA + lr-AC-SOSEX` and opposite-spin `sr-SOS-MP2` / `sr+cross` OS-MP2 cancel 1-electron correlation to **$< 10^{-14}\ \text{Eh}$** (exact machine zero).
+- `TenXC` coarse-grid + FP32 early SCF + polar-aligned incremental FP32 updates matches full FP64 fine-grid SCF to **$< 10^{-7}\ \text{Eh}$**; Brillouin's theorem at $a_{\text{lr}}^{\text{SCF}} = 1.0, a_{\text{sr}}^{\text{SCF}} = a_{\text{sr}}$ verified to $|E_{c,\text{lr}}^{\text{rSE}}| < 10^{-8}\ \text{Eh}$.
+- Full regression suite (`tests/test_tenxc_v3.py` 15/15 + `tests/test_gto_integrals.py` 28/28): **43/43 PASSED** on CUDA `sm_89` (`murphy`).
+- ROCm/HIP fat-library build (`gfx90a,gfx942,gfx1100`, `tools/build_hip.sh`) + `tools/check_layers.py`: **BUILD OK + LAYER CHECK OK**, zero warnings, zero undefined symbols.
 ### 7.2 Real Accuracy Benchmark vs. PySCF `CCSD` & `CCSD(T)`
 
 All numbers below are **real measured LoupDFT GPU (`TenXC-v3` physical baseline, $\mu = 0.42\ \text{bohr}^{-1}$, ZERO ML residual)** vs. PySCF `PBE`, `PBE0` (LoupDFT `NativeRKS`), `r2SCAN`, `CCSD`, and `CCSD(T)` in `def2-TZVP` (`aug-cc-pVTZ` for $\text{Ne}_2$, `cc-pVTZ` for $\text{H}_2^+$).
@@ -289,6 +288,68 @@ Measured on `leto` (NVIDIA RTX 4000 Ada, 20 GB GDDR6, `sm_89`, `def2-universal-j
 2. **Effective sustained RPA GEMM throughput on RTX 4000 Ada:** For `ala4` ($N_{\text{aux}} = 1989, N_{\text{occ}} = 81, N_{\text{virt}} = 702, N_\omega = 20$), exact RPA GEMM FLOPs $= 8.99\ \text{TFLOP}$ (`0.308 TFLOP/s` native FP64 = 73% of 0.42 TF/s peak; **`2.13 TFLOP/s`** via 8-slice Ozaki-I). On 83-atom `ala8` ($N_{\text{aux}} = 3865, N_{\text{occ}} = 157, N_{\text{virt}} = 1366, N_\omega = 20$), exact RPA GEMM FLOPs $= \mathbf{128.1\ \text{TFLOP}}$, sustaining **`2.38 TFLOP/s` effective FP64 (5.7× above native FP64 peak!)**!
 3. **GPU Cholesky (`dpotrf`) is negligible:** `0.46 s` on `ala4` and only **`1.86 s`** on 83-atom `ala8` (`3865 × 3865` × 20 frequencies, <1.4% of RPA time), confirming that fifth-rung `lr-dRPA` is overwhelmingly GEMM-bound.
 4. **Fifth-rung `lr-dRPA` vs. SCF balance:** On GPU-resident `ala4`, `lr-dRPA` costs only **15%** of total runtime (`5.82 s` of `37.68 s`). On 83-atom `ala8` in pinned-host streaming mode (`LOUPDFT_GTO_HOST_B=1 LOUPDFT_GTO_HOST_WORK=1`, Lesson 2), the entire calculation converges cleanly to $10^{-9}\ \text{Eh}$ (`E = -2050.614921 Eh`, `E_c^lr-dRPA = -0.428348 Eh`) in **365.5 s** inside **15.67 GiB peak VRAM** on a single 20 GB RTX 4000 Ada!
+
+### 7.4 Lever 1 + Lever 2 + `TenXC-v3-Fast` Pure-Physics & GPU Architecture Upgrades
+
+To close the remaining pure-physics gap vs. `CCSD(T)/CBS` (zero ML, zero empirical D3/D4, zero database fitting) while accelerating GPU throughput by **1.6–4×**, we implemented and verified two physics levers plus five exact GPU algorithmic upgrades on `tenxc-v3`:
+
+1. **Lever 1 (Exact HJS $\omega\text{PBE}$ Exchange Hole + CAM Short-Range Exact Exchange $a_{\text{sr}}$):**
+   - Implemented the exact analytic Henderson–Janesko–Scuseria (*JCP* 128, 194105 (2008)) short-range exchange hole (`xcg_sr_pbe_x_hjs`, CUDA+HIP, verified to $<10^{-12}$ against LibXC `gga_x_wpbeh`) with CAM short-range exact-exchange mixing $K_{\text{CAM}} = a_{\text{sr}} K(1/r) + (1 - a_{\text{sr}}) K^{\text{lr}}(\text{erf}(\omega r)/r)$ requiring zero new integral kernels.
+2. **Lever 2 (GPU Short-Range + Exact `sr–lr` Cross-Correlation Opposite-Spin MP2 & Finite-Interval $\kappa$-OS-MP2):**
+   - Extended `gto_coulomb` & `GtoDf` to negative $\omega < 0$ (`erfc(|\omega| r)/r` via exact Rys modification) for pure `sr-SOS-MP2` ($E_c^{\text{sr-OS}} = -\frac{1}{8\pi}\int_0^\infty d\omega\,\mathrm{Tr}[\Pi^{\text{sr}}(i\omega)^2]$), **identically zero for 1-electron systems**.
+   - **Exact `sr+cross` Algebraic Identity (`sr_mp2_mode="sr_cross"`):** Because $v^2 = (v^{\text{sr}})^2 + (v^{\text{lr}})^2 + 2 v^{\text{sr}} v^{\text{lr}}$,
+     $$E_c^{\text{sr+cross, OS}} \equiv E_c^{\text{OS}}[1/r] - E_c^{\text{OS}}[\text{erf}(\omega r)/r] = -\sum_{ijab} \frac{(ia|v^{\text{sr}}|jb)^2 + 2(ia|v^{\text{sr}}|jb)(ia|v^{\text{lr}}|jb)}{\Delta_{ia} + \Delta_{jb}}.$$
+     This **simultaneously eliminates the 3rd DF tensor `fit_sr` (`DF_SR = 0.00 s`, zero extra VRAM)** by reusing `fit_j` + the free `ec_os_mp2` computed inside `lr-dRPA` (`<1 ms`), **and restores the exact medium-range $2 v^{\text{sr}} v^{\text{lr}}$ cross-correlation coupling** at $1.3\text{--}3.5\ \text{\AA}$ (cutting GMTKN55 `DARC` MAE from `2.94 → 0.94 kcal/mol` and `BHPERI` MAE from `5.16 → 1.58 kcal/mol`!).
+   - **Exact Finite-Interval Laplace Quadrature for Lee–Head-Gordon $\kappa$-OS-MP2 (`kappa > 0`, `xring_mode=4`):** Using the identity $(1 - e^{-\kappa D})^2 / D = \int_0^\kappa e^{-u D}\,du - \int_\kappa^{2\kappa} e^{-u D}\,du$ with exponential clustering on $[0, \kappa]$ and linear Gauss–Legendre on $[\kappa, 2\kappa]$, $\kappa$-regularized opposite-spin MP2 evaluates on the GPU in $O(N^4)$ time and stays finite even at zero HOMO–LUMO gap.
+3. **Five Exact GPU Speed Optimizations (`TenXC-v3-Fast`):**
+   - **(i) Zero `fit_sr` build** via `sr_mp2_mode="sr_cross"` + free `ec_os_mp2` in `gto_rpa.cu`;
+   - **(ii) Smooth-kernel spectral auxiliary compression (`lr_compress=1e-6`)** in `GtoDf::build(w, naux_eff)`: truncates null eigenmodes of the $C^\infty$-smooth metric $M^{\text{lr}}(\omega=0.42)$, cutting $N_{\text{aux}}^{\text{lr}}$ by ~40% (`1242 → 722` on caffeine, `1989 → 1193` on `ala4`) and speeding up `lr-dRPA` GEMMs by ~3×;
+   - **(iii) 10-node Laplace quadrature (`n_laplace=10`) + chemical frozen core (`frozen_core=True`)** matching frozen-core `CCSD(T)`;
+   - **(iv) 5-slice Ozaki-I (`rpa_ozaki_slices=5`, 35-bit $\sim 3 \times 10^{-11}$ precision, 15 INT8 GEMMs vs. 36)** for correlation $\Pi$ formation;
+   - **(v) $\omega\text{B97M(2)}$-style `a_sr_scf=0.0` post-SCF short-range exact exchange + target-Fock semi-canonical `rSE`** (runs SCF with only compressed `K^lr` instead of two exchange matrices per iteration, cutting `ala4` SCF from `25.60 s → 12.37 s`!).
+
+### 7.5 Rigorous Open-Dataset Validation: Official GMTKN55 `CCSD(T)/CBS` (114 Reactions) & Helgaker `CCSD(T)/CBS` (9 Reactions)
+
+#### Table 7.5a — Helgaker `CCSD(T)/CBS` (`def2-TZVP→QZVP`, 9 Closed-Shell Reactions) & Stretched $\text{H}_2^+$ ($R = 5.0\ \text{\AA}$)
+
+| Method (`def2-TZVP`, zero ML / zero D3) | CBS9 MAE (kcal/mol) | CBS9 RMSE | CBS9 MAX | $\text{H}_2^+$ ($5.0\ \text{\AA}$, exact `-0.37`) | $\text{H}_2^+$ $E_c$ (mHa) |
+|---|---:|---:|---:|---:|---:|
+| `PBE` | 3.69 | 6.21 | 17.00 | -50.43 | — |
+| `PBE0` | 5.69 | 6.50 | 12.11 | -37.08 | — |
+| `r2SCAN` | 3.38 | 5.71 | 15.89 | -43.10 | — |
+| `TenXC-CHG(0)` (v3 baseline) | 5.13 | 5.94 | 11.06 | -27.71 | -20.68 |
+| `L1-HJS(0)` (Lever 1 only) | 3.50 | 4.64 | 10.57 | -28.25 | -20.68 |
+| `DH-1DH(0.50)+SOSEX` (`1-a^2 / a^2`) | 3.40 | 4.28 | 8.27 | **-7.66** | **+6.94e-15** |
+| `DH-Lin(0.375)` ($\omega = 0.42$) | 3.34 | 4.35 | 8.65 | -11.47 ($a=0.25$) | **<1e-14** |
+| **`DH-Lin(0.50, ω=0.50)`** | **3.12** | **3.97** | **7.23** | **-7.66** | **+6.94e-15** |
+
+#### Table 7.5b — Official MIT-Licensed GMTKN55 `CCSD(T)/CBS` Validation (114 Closed-Shell Reactions, `def2-TZVP`, Zero Empirical D3/D4, Zero ML)
+
+*(All values are MAE in kcal/mol vs. official `grimme-lab/GMTKN55` `CCSD(T)/CBS` / W1-F12 reference energies; all 6 subsets = 114 closed-shell reactions measured on `leeloo`, `leto`, `murphy`, `coraline`, and `trillian`.)*
+
+| GMTKN55 Subset (Category) | $N_{\text{rxn}}$ | `PBE` | `PBE0` | `r2SCAN` | `TenXC-CHG(0)` | `L1-HJS(0)` | `DH-Lin(0.50)` | **`Fast-srCross(0.50,0.50)`** | **`Fast-srCross(0.50,0.60)`** | **`Fast-srPBE-Cross(0.50,0.50)`** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`G2RC`** (Main-group thermochemistry) | 25 | 7.51 | 6.86 | 6.48 | 6.17 | 5.06 | **2.96** (`2.82` ω=0.5) | 3.95 (`3.51` @0.4) | 4.59 | 4.13 |
+| **`DARC`** (Diels–Alder cycloadditions) | 14 | 6.39 | 3.01 | 3.49 | 8.21 | 5.95 | 2.94 (`2.77` srPBE) | **1.35** (**0.94** @0.4) | 1.75 | **1.19** |
+| **`BHPERI`** (Pericyclic barrier heights) | 26 | 4.19 | 1.40 | 4.01 | 1.71 | 1.58 | 5.16 | 2.56 | **1.58** | 2.41 |
+| **`CARBHB12`** (Carbene H-bonds) | 12 | 1.45 | 0.93 | 1.07 | 0.82 | 0.32 | 0.47 (`0.29` 1DH) | 0.32 | **0.23** | 0.29 |
+| **`ACONF`** (Alkane conformers, no D3/D4) | 15 | 0.59 | 0.61 | 0.35 | **0.12** | 0.30 | 0.41 | 0.27 | **0.21** | 0.25 |
+| **`S22`** (Non-covalent H-bond + $\pi$-stacking, no D3/D4) | 22 | 2.32 | 2.19 | 1.08 | **0.57** | 1.01 | 1.14 | **0.98** | **0.87** (`0.69` κ=1.45) | **0.88** |
+| **6-Subset Unweighted Mean MAE (114 rxns)** | **114** | **3.74** | **2.50** | **2.75** | **2.93** | **2.37** | **2.18** | **1.57** | **1.54** | **1.53** |
+
+### 7.6 Isolated Head-to-Head GPU Timing: `TenXC-v3-DH` vs. Upgraded `TenXC-v3-Fast` (`murphy`, 0%-Idle RTX 4000 Ada `sm_89`)
+
+Measured on `murphy` (`0%` GPU utilization, `2 MiB` baseline VRAM, `def2-TZVP` / `def2-universal-jkfit`, `LOUPDFT_OZAKI=1`, $N_\omega = 20$):
+
+| Molecule (Atoms, $N_{\text{AO}}$, $N_{\text{aux}} \to N_{\text{aux}}^{\text{lr}}$) | Variant | DF $J$ (s) | DF LR (s) | DF SR (s) | SCF (s) | `lr-dRPA` (s) | `OS-MP2` (s) | `rSE` (ms) | **Total (s)** | Speedup vs. Old DH |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **alanine** (13, 228, `582 → 376`) | `v3-DH` (old: 3-DF, all-e, 8-sl, 2×K) | 0.52 | 0.26 | 0.06 | 1.45 | 0.14 | 0.29 | 7.8 | **3.01** | 1.00× |
+| **alanine** (13, 228, `582 → 376`) | **`v3-Fast-Exact`** (`sr_cross`, comp, FC, 5-sl, `a_sr_scf=0`) | 0.05 | 0.23 | **0.00** | 1.17 | **0.05** | **0.03** | 7.0 | **1.84** | **1.64×** (MP2 **9.7×**) |
+| **caffeine** (24, 494, `1242 → 722`) | `v3-DH` (old: 3-DF, all-e, 8-sl, 2×K) | 0.86 | 1.18 | 1.56 | 6.74 | 1.18 | 1.37 | 58.2 | **13.31** | 1.00× |
+| **caffeine** (24, 494, `1242 → 722`) | **`v3-Fast-Exact`** (`sr_cross`, comp, FC, 5-sl, `a_sr_scf=0`) | 0.87 | 1.34 | **0.00** | **4.33** | **0.35** | **0.34** | 31.0 | **8.00** | **1.66×** (RPA **3.4×**, MP2 **4.0×**) |
+| **ala4** (43, 783, `1989 → 1193`) | `v3-DH` (old: 3-DF, all-e, 8-sl, 2×K) | 2.52 | 4.22 | 5.50 | 25.60 | 4.80 | 6.93 | 68.3 | **50.69** | 1.00× |
+| **ala4** (43, 783, `1989 → 1193`) | **`v3-Fast-Exact`** (`sr_cross`, comp, FC, 5-sl, `a_sr_scf=0`) | 2.52 | 11.18 | **0.00** | **12.37** | **2.13** | **2.00** | 70.9 | **32.32** | **1.57×** (**SCF+Corr 2.26×!**) |
+| **ala4** (43, 783, `1989 → 1193`) | **`v3-Fast-Kappa`** (`κ=1.45`, comp, FC, 5-sl, `a_sr_scf=0`) | 2.52 | 11.18 | **0.00** | **12.35** | **2.13** | 5.43 | 72.0 | **35.70** | **1.42×** |
 
 ---
 

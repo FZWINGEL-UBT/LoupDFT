@@ -14,25 +14,30 @@
 namespace ldft::gto {
 
 struct RpaResult {
-  double ec_drpa = 0.0;   // Sylvester RI-dRPA correlation energy (Eh)
-  double ec_xring = 0.0;  // Exchange-ring correlation energy (AC-SOSEX or AXK; 0 when xring_mode == 0)
-  double t_bia = 0.0;     // Wall time (s) forming MO-pair tensor B_{P,ia}
-  double t_scale = 0.0;   // Wall time (s) scaling W_{P,ia}(i omega)
-  double t_gemm = 0.0;    // Wall time (s) forming Pi(i omega) = W W^T via gemm_f64 (Ozaki or DGEMM)
-  double t_chol = 0.0;    // Wall time (s) for GPU Cholesky/eig + log-det
-  double t_xring = 0.0;   // Wall time (s) for AC-SOSEX / AXK exchange-ring contraction
+  double ec_drpa = 0.0;    // Sylvester RI-dRPA correlation energy (Eh) (or OS-MP2 for mode 3/4)
+  double ec_xring = 0.0;   // Exchange-ring correlation energy (AC-SOSEX or AXK; 0 when xring_mode == 0/3/4)
+  double ec_os_mp2 = 0.0;  // Opposite-spin MP2 -(1/(8 pi)) int dw Tr[Pi(iw)^2] computed for free in mode 0
+  double t_bia = 0.0;      // Wall time (s) forming MO-pair tensor B_{P,ia}
+  double t_scale = 0.0;    // Wall time (s) scaling W_{P,ia}(i omega or tau)
+  double t_gemm = 0.0;     // Wall time (s) forming Pi = W W^T via gemm_f64 / dgemm_ozaki
+  double t_chol = 0.0;     // Wall time (s) for GPU Cholesky/eig + log-det / Frobenius norm
+  double t_xring = 0.0;    // Wall time (s) for AC-SOSEX / AXK exchange-ring contraction
 };
 
 // Evaluates E_c^{RI-dRPA} = (1 / (2 pi)) sum_m w_m [ ln det(I + Pi(i omega_m)) - Tr Pi(i omega_m) ]
-// on the GPU using df's packed three-centre tensor B (standard 1/r or long-range erf(omega r)/r).
+// on the GPU using df's packed three-centre tensor B (standard 1/r, long-range erf(omega r)/r, or erfc).
 //
-// co: host nao x nocc (column-major), cv: host nao x nvirt (column-major);
-// eps_o[nocc], eps_v[nvirt]: orbital energies (Eh);
-// omegas[nomega], weights[nomega]: quadrature nodes and weights on [0, inf);
-// spin_factor: 2.0 for closed-shell RKS, 1.0 for single-spin channel (e.g. 1-electron stretched H2+);
-// xring_mode: 0 = dRPA only (fast Cholesky), 1 = dRPA + AC-SOSEX, 2 = dRPA + AXK.
+// xring_mode:
+//   0 = dRPA only (fast Cholesky) + free ec_os_mp2 from Tr[Pi(iw)^2]
+//   1 = dRPA + AC-SOSEX
+//   2 = dRPA + AXK
+//   3 = frequency-domain opposite-spin RI-MP2: -(1/(8 pi)) sum_m w_m ||Pi(iw_m)||_F^2
+//   4 = Laplace-transform opposite-spin RI-MP2 (and exact finite-interval [0, 2*kappa] Lee-Head-Gordon
+//       kappa-OS-MP2 with signed weights): -sum_m w_m ||X(tau_m)||_F^2, X_PQ(tau) = sum_{ia} B_{P,ia} e^{-2 tau d_ia} B_{Q,ia}
+//       (Lee & Head-Gordon, JCTC 14, 5203 (2018); Jung et al., JCP 121, 9793 (2004)).
+// ozaki_slices: 0 = default gemm_f64 (8 slices on weak-FP64 CUDA); 2..9 = custom Ozaki-I slice count
+//       (e.g. 5 slices = 35-bit ~3e-11 accuracy at 2.4x fewer INT8 GEMMs).
 RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
                   const double* eps_v, const double* omegas, const double* weights, int nomega,
-                  double spin_factor = 2.0, int xring_mode = 0);
-
+                  double spin_factor = 2.0, int xring_mode = 0, int ozaki_slices = 0);
 }  // namespace ldft::gto

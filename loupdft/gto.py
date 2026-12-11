@@ -52,7 +52,7 @@ class DensityFit:
     (spherical functions; PySCF's AO order). B = W (Q|mn) with W the pseudo-inverse square root of the metric
     over eigenvalues above `lindep` (PySCF's linear-dependence threshold)."""
 
-    def __init__(self, mol, auxmol, arena_gib=None, lindep=1e-9, grid_gib=1.0, omega=0.0):
+    def __init__(self, mol, auxmol, arena_gib=None, lindep=1e-9, grid_gib=1.0, omega=0.0, compress=0.0):
         import ctypes
 
         from ._lib import check, lib
@@ -97,10 +97,11 @@ class DensityFit:
         if self.direct:
             self.b_device_cols = 0
         elif mode == "auto":
-            self.b_device_cols = self.naux if b_bytes <= broom else max(0, int(broom // col))
+            eff_bytes = b_bytes * (0.62 if compress > 0.0 else 1.0)
+            self.b_device_cols = self.naux if eff_bytes <= broom else max(0, int(broom // col))
         else:
             self.b_device_cols = 0 if mode not in ("0", "") else self.naux
-        if not self.direct and self.b_device_cols < self.naux:
+        if not self.direct and self.b_device_cols < self.naux and compress == 0.0:
             # two staging blocks for the host part (np x one unpack block each)
             pblk = max(1.0, min(self.naux, 2.0 ** 30 / (8.0 * self.nao ** 2)))
             stage = 2 * col * pblk
@@ -118,9 +119,12 @@ class DensityFit:
             work = max(base + 2.0 ** 30, 0.9 * room)
         if arena_gib is None:
             arena_gib = (work + col * (0 if self.direct else self.b_device_cols)) / 2 ** 30 + grid_gib
+            max_safe = max(0.5, free.value - 0.5)
+            if arena_gib > max_safe:
+                arena_gib = max_safe
         h = ctypes.c_void_p()
         self._keep = (si, sd, e, c, ai, ad, ae, ac, c2s, a2s)
-        if self.omega > 0.0:
+        if self.omega != 0.0:
             check(lib().ldft_gto_create_rs(len(si), _ptr(si, "i"), _ptr(sd), _ptr(e), _ptr(c), _ptr(c2s), self.nao,
                                            len(ai), _ptr(ai, "i"), _ptr(ad), _ptr(ae), _ptr(ac), _ptr(a2s), self.naux,
                                            ctypes.c_double(self.omega), ctypes.c_double(arena_gib), ctypes.byref(h)))
@@ -136,31 +140,48 @@ class DensityFit:
         if os.environ.get("LOUPDFT_GTO_PROFILE"):
             print(f"[gto] placement: {'direct (B recomputed)' if self.direct else 'B stored'}, work arrays "
                   f"{'host' if self.work_host else 'device'}, arena {arena_gib:.2f} GiB", flush=True)
-        if not self.direct and self.b_device_cols < self.naux:
+        if not self.direct and self.b_device_cols < self.naux and compress == 0.0:
             check(lib().ldft_gto_set_b_device_cols(self._h, self.b_device_cols))
         m = np.zeros((self.naux, self.naux))
         check(lib().ldft_gto_metric(self._h, _ptr(m)))
         self.metric = m
         wfit = None
-        if os.environ.get("LOUPDFT_GTO_CHOLESKY_W", "1") != "0":
-            # W = L^-1 (M = L L^T): W^T W = M^-1 as for M^-1/2, half the flops in B <- B_raw W^T. Only when
-            # the metric is far from linear dependence (smallest pivot^2 / largest diagonal > 1e3 lindep).
-            import scipy.linalg
-            try:
-                lo = scipy.linalg.cholesky(m, lower=True)
-                piv = np.diag(lo) ** 2
-                if piv.min() > 1e3 * lindep * max(1.0, np.diag(m).max()):
-                    wfit = np.ascontiguousarray(scipy.linalg.solve_triangular(
-                        lo, np.eye(self.naux), lower=True))
-                    wfit[np.triu_indices(self.naux, 1)] = 0.0
-            except np.linalg.LinAlgError:
-                wfit = None
-        if wfit is None:
+        naux_eff = self.naux
+        if compress > 0.0 and not self.direct:
+            # Smooth-kernel spectral auxiliary compression (e.g. erf(omega r)/r):
+            # keep only eigenmodes of M with eigenvalue > max(compress, lindep), yielding rectangular W_r (r x naux).
             w, v = np.linalg.eigh(m)
-            keep = w > lindep
-            x = v[:, keep] / np.sqrt(w[keep])
-            wfit = np.ascontiguousarray(x @ v[:, keep].T)
-        check(lib().ldft_gto_build_df(self._h, _ptr(wfit)))
+            thr = max(float(compress), float(lindep))
+            keep = w > thr
+            if not np.any(keep):
+                keep[-1] = True
+            naux_eff = int(np.sum(keep))
+            if naux_eff < self.naux:
+                if not self.direct and self.b_device_cols < naux_eff:
+                    check(lib().ldft_gto_set_b_device_cols(self._h, self.b_device_cols))
+                wfit = np.ascontiguousarray((v[:, keep] / np.sqrt(w[keep])).T)
+                check(lib().ldft_gto_build_df_compressed(self._h, _ptr(wfit), ctypes.c_int(naux_eff)))
+                self.naux_raw = self.naux
+                self.naux = naux_eff
+        if wfit is None:
+            if os.environ.get("LOUPDFT_GTO_CHOLESKY_W", "1") != "0":
+                # the metric is far from linear dependence (smallest pivot^2 / largest diagonal > 1e3 lindep).
+                import scipy.linalg
+                try:
+                    lo = scipy.linalg.cholesky(m, lower=True)
+                    piv = np.diag(lo) ** 2
+                    if piv.min() > 1e3 * lindep * max(1.0, np.diag(m).max()):
+                        wfit = np.ascontiguousarray(scipy.linalg.solve_triangular(
+                            lo, np.eye(self.naux), lower=True))
+                        wfit[np.triu_indices(self.naux, 1)] = 0.0
+                except np.linalg.LinAlgError:
+                    wfit = None
+            if wfit is None:
+                w, v = np.linalg.eigh(m)
+                keep = w > lindep
+                x = v[:, keep] / np.sqrt(w[keep])
+                wfit = np.ascontiguousarray(x @ v[:, keep].T)
+            check(lib().ldft_gto_build_df(self._h, _ptr(wfit)))
         nd = ctypes.c_int()
         check(lib().ldft_gto_b_device_cols(self._h, ctypes.byref(nd)))
         self.b_device_cols = nd.value  # rounded to whole unpack blocks
@@ -295,7 +316,7 @@ class DensityFit:
         """K of any density matrix (D = D I^T; nao columns)."""
         return self.get_k_factors(dm, np.eye(self.nao))
 
-    _KINDS = {"lda": 0, "pbe": 1, "sr_pbe_drpa": 2, "sr_pbe": 3, "sr_lda": 4}
+    _KINDS = {"lda": 0, "pbe": 1, "sr_pbe_drpa": 2, "sr_pbe": 3, "sr_lda": 4, "sr_hjs_drpa": 5, "sr_hjs": 6}
 
     def set_grid(self, coords, weights, block=0):
         """XC grid (Bohr), e.g. PySCF's grids.coords / grids.weights; block: points per chunk (0: the
@@ -339,9 +360,13 @@ class DensityFit:
                                      _ptr(x), _ptr(y), x.shape[1], _ptr(v), ctypes.byref(exc), ctypes.byref(nel)))
         return exc.value, nel.value, np.ascontiguousarray(v)
 
-    def ri_drpa(self, co, cv, eps_o, eps_v, omegas, weights, spin_factor=2.0, xring_mode=0):
-        """GPU Sylvester RI-dRPA (and optional AC-SOSEX=1 / AXK=2) using this handle's packed DF tensor B.
-        Returns (ec_drpa, ec_xring, timings_dict)."""
+    def ri_drpa(self, co, cv, eps_o, eps_v, omegas, weights, spin_factor=2.0, xring_mode=0, ozaki_slices=0):
+        """GPU Sylvester RI-dRPA / AC-SOSEX / AXK / Laplace & kappa-OS-MP2 using this handle's packed DF tensor B.
+        co: (nao, nocc), cv: (nao, nvirt), eps_o: (nocc,), eps_v: (nvirt,), omegas/weights: (nomega,).
+        xring_mode: 0=dRPA (+ free ec_os_mp2 in timings['ec_os_mp2']), 1=AC-SOSEX, 2=AXK, 3=freq OS-MP2, 4=Laplace/kappa OS-MP2.
+        ozaki_slices: 0=default (8-slice), 2..9=custom Ozaki-I slice count (e.g. 5=35-bit, 2.4x faster GEMMs).
+        Returns (ec_drpa, ec_xring, timings_dict).
+        """
         import ctypes
 
         from ._lib import check, lib
@@ -351,15 +376,17 @@ class DensityFit:
         ev = np.ascontiguousarray(eps_v, float)
         om = np.ascontiguousarray(omegas, float)
         wt = np.ascontiguousarray(weights, float)
-        ec_drpa, ec_xring = ctypes.c_double(), ctypes.c_double()
+        ec_drpa = ctypes.c_double()
+        ec_xring = ctypes.c_double()
+        ec_os = ctypes.c_double()
         tim = np.zeros(5, float)
-        check(lib().ldft_gto_rpa(self._h, _ptr(cof), cof.shape[1], _ptr(cvf), cvf.shape[1], _ptr(eo), _ptr(ev),
-                                 _ptr(om), _ptr(wt), len(om), ctypes.c_double(spin_factor), ctypes.c_int(xring_mode),
-                                 ctypes.byref(ec_drpa), ctypes.byref(ec_xring), _ptr(tim)))
+        check(lib().ldft_gto_rpa_ex(self._h, _ptr(cof), cof.shape[1], _ptr(cvf), cvf.shape[1], _ptr(eo), _ptr(ev),
+                                    _ptr(om), _ptr(wt), len(om), ctypes.c_double(spin_factor),
+                                    ctypes.c_int(xring_mode), ctypes.c_int(ozaki_slices),
+                                    ctypes.byref(ec_drpa), ctypes.byref(ec_xring), ctypes.byref(ec_os), _ptr(tim)))
         tdict = {"bia": float(tim[0]), "scale": float(tim[1]), "gemm": float(tim[2]),
-                 "chol": float(tim[3]), "xring": float(tim[4])}
+                 "chol": float(tim[3]), "xring": float(tim[4]), "ec_os_mp2": float(ec_os.value)}
         return float(ec_drpa.value), float(ec_xring.value), tdict
-
     def centres(self):
         return np.ascontiguousarray(self.mol.atom_coords()[[int(s.split()[0]) for s in self.mol.ao_labels()]])
 

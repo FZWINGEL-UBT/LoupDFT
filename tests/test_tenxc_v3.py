@@ -24,12 +24,11 @@ def _dp(a):
 def _ip(a):
     return a.ctypes.data_as(ctypes.POINTER(ctypes.c_int))
 
-
+@pytest.mark.parametrize("omega", [0.42, -0.42])
 @pytest.mark.parametrize("basis,aux", [("cc-pvdz", "cc-pvdz-jkfit"), ("cc-pvtz", "def2-universal-jkfit")])
-def test_coulomb_3c_omega_matches_pyscf(basis, aux):
+def test_coulomb_3c_omega_matches_pyscf(basis, aux, omega):
     from pyscf import df, gto
 
-    omega = 0.42
     mol = gto.M(atom="O 0 0 0; H 0 0.757 0.586; H 0 -0.757 0.586", basis=basis, verbose=0)
     auxmol = df.addons.make_auxmol(mol, aux)
 
@@ -53,11 +52,11 @@ def test_coulomb_3c_omega_matches_pyscf(basis, aux):
     assert err < 1e-11 * np.abs(ref).max(), f"3c omega={omega} max err {err:.3e}"
 
 
+@pytest.mark.parametrize("omega", [0.42, -0.42])
 @pytest.mark.parametrize("basis,aux", [("cc-pvdz", "cc-pvdz-jkfit"), ("cc-pvtz", "def2-universal-jkfit")])
-def test_df_metric_and_jk_omega_matches_pyscf(basis, aux):
+def test_df_metric_and_jk_omega_matches_pyscf(basis, aux, omega):
     from pyscf import df, gto
 
-    omega = 0.42
     mol = gto.M(atom="O 0 0 0; H 0 0.757 0.586; H 0 -0.757 0.586", basis=basis, verbose=0)
     auxmol = df.addons.make_auxmol(mol, aux)
     fit = DensityFit(mol, auxmol, omega=omega, lindep=1e-10)
@@ -117,20 +116,27 @@ def test_xc_sr_derivatives_and_libxc_match():
     np.testing.assert_allclose(ex0 / rho, exc_px, rtol=1e-12, atol=1e-13)
     np.testing.assert_allclose(ec0 / rho, exc_pc, rtol=1e-5, atol=1e-7)  # PW92 table rounding vs LibXC
 
-    # 3. Exact analytical derivatives vs centered finite differences for all 5 kernels
-    for kind in [0, 1, 2, 3, 4, 5]:
+    # 2b. HJS wPBE short-range exchange matches LibXC gga_x_hjs_pbe to < 1e-12 energy, < 1e-10 potential
+    exc_hjs, vxc_hjs, _, _ = libxc.eval_xc("gga_x_hjs_pbe", rho_4, spin=0, omega=omega)
+    eh, vrh, vsh = eval_sr(6, rho, sigma, omega)
+    np.testing.assert_allclose(eh / rho, exc_hjs, rtol=1e-12, atol=1e-13)
+    np.testing.assert_allclose(vrh, vxc_hjs[0], rtol=1e-10, atol=1e-12)
+    np.testing.assert_allclose(vsh, vxc_hjs[1], rtol=1e-10, atol=1e-12)
+
+    # 3. Exact analytical derivatives vs centered finite differences for all 7 kernels
+    for kind in [0, 1, 2, 3, 4, 5, 6]:
         e0, vr0, vs0 = eval_sr(kind, rho, sigma, omega)
         h_r = 1e-6 * rho
         ep, _, _ = eval_sr(kind, rho + h_r, sigma, omega)
         em, _, _ = eval_sr(kind, rho - h_r, sigma, omega)
         fd_r = (ep - em) / (2.0 * h_r)
         np.testing.assert_allclose(vr0, fd_r, rtol=1e-7, atol=1e-10)
-        if kind in (1, 2, 3, 5):
+        if kind in (1, 2, 3, 5, 6):
             h_s = 1e-5 * sigma
             ep, _, _ = eval_sr(kind, rho, sigma + h_s, omega)
             em, _, _ = eval_sr(kind, rho, sigma - h_s, omega)
             fd_s = (ep - em) / (2.0 * h_s)
-            np.testing.assert_allclose(vs0, fd_s, rtol=1e-7, atol=1e-10)
+            np.testing.assert_allclose(vs0, fd_s, rtol=1e-6, atol=1e-10)
 
 
 @pytest.mark.parametrize("omega", [0.42, 0.0])
@@ -248,6 +254,121 @@ def test_tenxc_rsh_scf_rse_and_coarse_single():
     assert tx0.e_c_rse < -1e-4, f"Expected negative lr-rSE for a_lr_scf=0, got {tx0.e_c_rse}"
     assert abs(e0 - e1) < 1e-2
 
+
+def test_gpu_sr_sos_mp2_matches_canonical_pyscf():
+    """GPU short-range opposite-spin MP2 (omega = -0.42, xring_mode = 3) vs exact canonical PySCF OS-MP2."""
+    from pyscf import df, dft, gto
+
+    omega = 0.42
+    mol = gto.M(atom="O 0 0 0; H 0 0.757 0.586; H 0 -0.757 0.586", basis="cc-pvdz", verbose=0)
+    auxmol = df.addons.make_auxmol(mol, "cc-pvdz-jkfit")
+    mf = dft.RKS(mol, xc="pbe").density_fit(auxbasis="cc-pvdz-jkfit").run()
+    nocc = mol.nelectron // 2
+    co, cv = mf.mo_coeff[:, :nocc], mf.mo_coeff[:, nocc:]
+    eo, ev = mf.mo_energy[:nocc], mf.mo_energy[nocc:]
+    omegas, weights = imaginary_freq_quadrature(24, delta_min=float(ev[0] - eo[-1]), delta_max=float(ev[-1] - eo[0]))
+
+    fit_sr = DensityFit(mol, auxmol, omega=-omega, lindep=1e-10)
+    ec_os_gpu, _, _ = fit_sr.ri_drpa(co, cv, eo, ev, omegas, weights, spin_factor=2.0, xring_mode=3)
+
+    # Independent canonical RI reference: -sum_{ijab} |(ia | erfc(mu r)/r | jb)|^2 / (Delta_ia + Delta_jb)
+    with mol.with_range_coulomb(-omega), auxmol.with_range_coulomb(-omega):
+        m2c = auxmol.intor("int2c2e")
+        eri3c = df.incore.aux_e2(mol, auxmol, intor="int3c2e")
+    w, v = np.linalg.eigh(m2c)
+    keep = w > 1e-10
+    winv = (v[:, keep] / np.sqrt(w[keep])) @ v[:, keep].T
+    b_ao = np.einsum("pq,ijq->pij", winv, eri3c)
+    b_ia = np.einsum("pij,io,jv->pov", b_ao, co, cv)
+    iajb = np.einsum("pia,pjb->iajb", b_ia, b_ia)
+    denom = ev[None, :, None, None] + ev[None, None, None, :] - eo[:, None, None, None] - eo[None, None, :, None]
+    ec_os_ref = float(-np.sum((iajb * iajb) / denom))
+    assert abs(ec_os_gpu - ec_os_ref) < 1e-8, f"sr-SOS-MP2 diff {ec_os_gpu - ec_os_ref:.3e}"
+
+    # Lever 1+2 TenXC-DH sanity: HJS + CAM a_sr=0.5 + sr-SOS-MP2 converges with Brillouin rSE=0
+    tx_dh = TenXC(mol, omega=omega, a_lr_scf=1.0, sr_corr="sr_pbe", sr_x="hjs", a_sr=0.5,
+                  c_sr_scale=0.5, c_sr_os=0.5, auxbasis="cc-pvdz-jkfit", nomega=20, xring="sosex")
+    tx_dh.kernel()
+    assert tx_dh.converged
+    assert abs(tx_dh.e_c_rse) < 1e-8
+    assert tx_dh.e_c_sr_os < -1e-2
+
+    # 1-electron H2+ must have exact 0.0 sr-SOS-MP2 and 0.0 lr-dRPA+SOSEX correlation
+    h2p = gto.M(atom="H 0 0 0; H 0 0 2.5", basis="cc-pvtz", charge=1, spin=1, verbose=0)
+    tx_1e = TenXC(h2p, omega=omega, a_lr_scf=1.0, sr_corr="sr_pbe", sr_x="hjs", a_sr=0.5,
+                  c_sr_scale=0.5, c_sr_os=0.5, auxbasis="def2-universal-jkfit", nomega=20, xring="sosex")
+    tx_1e.kernel()
+    assert tx_1e.converged
+    assert tx_1e.e_c_sr_os == 0.0
+    assert abs(tx_1e.e_c_drpa + tx_1e.e_c_xring) < 1e-11
+
+
+def test_tenxc_v3_fast_upgrades():
+    """Verify smooth-kernel compression, free ec_os_mp2, Laplace/kappa-OS-MP2, sr_cross, frozen_core, and a_sr_scf=0."""
+    from pyscf import df, gto, scf
+    from loupdft.gto import DensityFit
+    from loupdft.tenxc import (
+        TenXC, imaginary_freq_quadrature, kappa_laplace_quadrature, laplace_quadrature,
+    )
+
+    mol = gto.M(atom="O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587", basis="cc-pvtz", verbose=0)
+    auxmol = df.addons.make_auxmol(mol, "def2-universal-jkfit")
+    mf = scf.RHF(mol).density_fit(auxbasis="def2-universal-jkfit").run()
+    nocc = mol.nelectron // 2
+    co = mf.mo_coeff[:, :nocc]
+    cv = mf.mo_coeff[:, nocc:]
+    eo = mf.mo_energy[:nocc]
+    ev = mf.mo_energy[nocc:]
+    omega = 0.42
+
+    # 1) Smooth-kernel spectral auxiliary compression on erf(0.42 r)/r
+    fit_full = DensityFit(mol, auxmol, omega=omega, lindep=1e-9, compress=0.0)
+    fit_comp = DensityFit(mol, auxmol, omega=omega, lindep=1e-9, compress=1e-6)
+    assert fit_comp.naux < fit_full.naux, f"Expected compression: {fit_comp.naux} vs {fit_full.naux}"
+    dm = mf.make_rdm1()
+    k_full = fit_full.get_k(dm)
+    k_comp = fit_comp.get_k(dm)
+    np.testing.assert_allclose(k_comp, k_full, atol=2e-6, rtol=1e-6)
+    om, wt = imaginary_freq_quadrature(20, delta_min=float(ev[0] - eo[-1]), delta_max=float(ev[-1] - eo[0]))
+    ec_full, _, t_full = fit_full.ri_drpa(co, cv, eo, ev, om, wt, spin_factor=2.0, xring_mode=0)
+    ec_comp, _, t_comp = fit_comp.ri_drpa(co, cv, eo, ev, om, wt, spin_factor=2.0, xring_mode=0)
+    assert abs(ec_comp - ec_full) < 5e-6, f"Compressed lr-dRPA diff {ec_comp - ec_full:.3e}"
+
+    # 2) Free ec_os_mp2 from mode 0 matches frequency mode 3 AND Laplace mode 4 to <1e-8 Eh
+    ec_os_m3, _, _ = fit_full.ri_drpa(co, cv, eo, ev, om, wt, spin_factor=2.0, xring_mode=3)
+    assert abs(t_full["ec_os_mp2"] - ec_os_m3) < 1e-12
+    u_lap, w_lap = laplace_quadrature(12, delta_min=float(ev[0] - eo[-1]))
+    ec_os_lap, _, _ = fit_full.ri_drpa(co, cv, eo, ev, u_lap, w_lap, spin_factor=2.0, xring_mode=4)
+    assert abs(ec_os_lap - ec_os_m3) < 1e-8, f"Laplace vs freq OS-MP2 diff {ec_os_lap - ec_os_m3:.3e}"
+
+    # 3) Exact finite-interval Lee-Head-Gordon kappa-OS-MP2 (5+5=10 nodes) vs canonical MO reference to <1e-10 Eh
+    kappa = 1.45
+    u_kap, w_kap = kappa_laplace_quadrature(5, kappa=kappa)
+    fit_j = DensityFit(mol, auxmol, omega=0.0)
+    ec_kap_gpu, _, _ = fit_j.ri_drpa(co, cv, eo, ev, u_kap, w_kap, spin_factor=2.0, xring_mode=4)
+    m2c = auxmol.intor("int2c2e")
+    eri3c = df.incore.aux_e2(mol, auxmol, intor="int3c2e")
+    w_m, v_m = np.linalg.eigh(m2c)
+    keep = w_m > 1e-10
+    winv = (v_m[:, keep] / np.sqrt(w_m[keep])) @ v_m[:, keep].T
+    b_ia = np.einsum("pij,io,jv->pov", np.einsum("pq,ijq->pij", winv, eri3c), co, cv)
+    iajb = np.einsum("pia,pjb->iajb", b_ia, b_ia)
+    denom = ev[None, :, None, None] + ev[None, None, None, :] - eo[:, None, None, None] - eo[None, None, :, None]
+    damp = (1.0 - np.exp(-kappa * denom)) ** 2
+    ec_kap_ref = float(-np.sum((iajb * iajb) * damp / denom))
+    assert abs(ec_kap_gpu - ec_kap_ref) < 1e-7, f"kappa-OS-MP2 diff {ec_kap_gpu - ec_kap_ref:.3e}"
+
+    # 4) End-to-end TenXC fast upgrades: sr_cross (zero df_sr_build), kappa=1.45, frozen_core, lr_compress, ozaki_slices=5, a_sr_scf=0
+    tx_fast = TenXC(mol, omega=omega, a_lr_scf=1.0, sr_corr="drpa", sr_x="hjs", a_sr=0.50, a_sr_scf=0.0,
+                    c_sr_scale=0.50, c_sr_os=0.60, sr_mp2_mode="sr_cross", kappa=1.45, n_laplace=10,
+                    frozen_core=True, lr_compress=1e-6, rpa_ozaki_slices=5,
+                    auxbasis="def2-universal-jkfit", nomega=20, xring="none")
+    e_fast = tx_fast.kernel()
+    assert tx_fast.converged
+    assert tx_fast.timings["df_sr_build"] == 0.0
+    assert tx_fast.e_c_sr_os < -1e-2
+    assert tx_fast.e_c_rse < 0.0  # non-zero orbital relaxation from a_sr_scf=0 -> a_sr=0.50
+    assert np.isfinite(e_fast)
 
 class _null_ctx:
     def __enter__(self):

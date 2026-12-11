@@ -26,9 +26,11 @@ constexpr int kMaxGridCart = 28;  // Cartesian functions of an orbital shell (l 
 enum GtoXcKind : int {
   kGtoLda = 0,
   kGtoPbe = 1,
-  kGtoSrPbeDrpa = 2,  // TenXC-v3: ITYH-PBE short-range exchange + UEG-exact sr-dRPA-PBE correlation
-  kGtoSrPbe = 3,      // ITYH-PBE short-range exchange + pure sr-PBE correlation (for lr-dRPA + lr-SOSEX/AXK)
+  kGtoSrPbeDrpa = 2,  // TenXC-v3: CHG-PBE short-range exchange + UEG-exact sr-dRPA-PBE correlation
+  kGtoSrPbe = 3,      // CHG-PBE short-range exchange + pure sr-PBE correlation (for lr-dRPA + lr-SOSEX/AXK)
   kGtoSrLda = 4,      // Savin/GAP short-range LDA exchange + UEG-exact sr-LDA-dRPA correlation
+  kGtoSrHjsDrpa = 5,  // Lever 1: HJS wPBE short-range exchange + UEG-exact sr-dRPA-PBE correlation
+  kGtoSrHjs = 6,      // Lever 1/2: HJS wPBE short-range exchange + pure sr-PBE correlation
 };
 
 struct GtoXc {

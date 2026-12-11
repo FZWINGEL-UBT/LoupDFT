@@ -27,6 +27,8 @@ void ldft_gto_free(ldft_gto* g);
 int ldft_gto_metric(ldft_gto* g, double* out);
 /* B = W (Q|mn) with the fitting matrix W (naux x naux, row-major), e.g. the metric's inverse square root. */
 int ldft_gto_build_df(ldft_gto* g, const double* w);
+/* Spectrally compressed build: W_r has shape naux_eff x naux (row-major, naux_eff <= naux). */
+int ldft_gto_build_df_compressed(ldft_gto* g, const double* w, int naux_eff);
 /* J[D]. */
 int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j);
 /* F C = S C diag(w) for symmetric f and positive definite s (n x n) on the GPU (cuSOLVER / rocSOLVER sygvd):
@@ -89,6 +91,11 @@ int ldft_gto_vxc_rs(ldft_gto* g, int kind, double x_scale, double c_scale, doubl
 int ldft_gto_rpa(ldft_gto* g, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
                  const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
                  int xring_mode, double* ec_drpa, double* ec_xring, double* timings);
+/* Extended GPU RPA / Laplace & kappa-OS-MP2: also returns free ec_os_mp2 (in mode 0) and accepts ozaki_slices (0=default, 2..9). */
+int ldft_gto_rpa_ex(ldft_gto* g, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
+                    const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
+                    int xring_mode, int ozaki_slices, double* ec_drpa, double* ec_xring, double* ec_os_mp2,
+                    double* timings);
 /* The GIAO XC term (3 x nao x nao, antisymmetric; each column-major). */
 int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, const double* y,
                       int ncol, double* v);

@@ -71,6 +71,63 @@ def compute_rse_spin(f_target: np.ndarray, c: np.ndarray, nocc: int) -> tuple[fl
     e2, einf = compute_rse_closed_shell(f_target, c, nocc)
     return 0.5 * e2, 0.5 * einf
 
+def laplace_quadrature(npoints: int = 10, delta_min: float = 0.2):
+    """Mapped Gauss-Legendre Laplace quadrature on [0, inf) for OS-MP2: int_0^inf exp(-u * d) du.
+    Map u(t) = s * (1 + t) / (1 - t) on t in [-1, 1] with s = 1 / (2 * delta_min).
+    Returns (nodes, weights) such that sum_q w_q exp(-u_q * (d_ia + d_jb)) = 1 / (d_ia + d_jb).
+    """
+    t, w = np.polynomial.legendre.leggauss(npoints)
+    s = 0.5 / max(delta_min, 0.05)
+    u = s * (1.0 + t) / (1.0 - t)
+    du_dt = 2.0 * s / ((1.0 - t) ** 2)
+    return np.ascontiguousarray(u, float), np.ascontiguousarray(w * du_dt, float)
+
+
+def kappa_laplace_quadrature(n_half: int = 6, kappa: float = 1.45):
+    """Exact finite-interval Laplace quadrature for Lee-Head-Gordon kappa-regularized OS-MP2:
+      (1 - exp(-kappa * D))^2 / D = int_0^kappa exp(-u D) du - int_kappa^(2 kappa) exp(-u D) du.
+    Uses exponential clustering u = kappa * (exp(c*s) - 1)/(exp(c) - 1) on [0, kappa] and linear GL on
+    [kappa, 2 kappa], reaching <1e-8 Eh across D in [0, 500] Eh (and <1e-10 Eh for valence excitations).
+    Ref: J. Lee & M. Head-Gordon, J. Chem. Theory Comput. 14, 5203 (2018).
+    """
+    n1 = max(14, int(n_half) + 8)
+    n2 = max(6, int(n_half))
+    c = 6.0
+    ec = np.expm1(c)
+    t1, wt1 = np.polynomial.legendre.leggauss(n1)
+    s1 = 0.5 * (t1 + 1.0)
+    u1 = kappa * np.expm1(c * s1) / ec
+    w1 = 0.5 * wt1 * (kappa * c * np.exp(c * s1) / ec)
+    t2, wt2 = np.polynomial.legendre.leggauss(n2)
+    s2 = 0.5 * (t2 + 1.0)
+    u2 = kappa + kappa * s2
+    w2 = -0.5 * wt2 * kappa
+    return np.ascontiguousarray(np.concatenate([u1, u2]), float), np.ascontiguousarray(np.concatenate([w1, w2]), float)
+
+def num_core_orbitals(mol) -> int:
+    """Standard chemical frozen-core doubly-occupied orbital count (matches PySCF freeze_core)."""
+    ncore = 0
+    for ia in range(mol.natm):
+        z = int(mol.atom_charge(ia))
+        if mol.has_ecp():
+            z += int(mol.atom_nelec_core(ia))
+        if z <= 2:
+            c = 0
+        elif z <= 10:
+            c = 1
+        elif z <= 18:
+            c = 5
+        elif z <= 36:
+            c = 9
+        elif z <= 54:
+            c = 18
+        else:
+            c = 27
+        if mol.has_ecp():
+            c = max(0, c - int(mol.atom_nelec_core(ia)) // 2)
+        ncore += c
+    return ncore
+
 
 class TenXC:
     """TenXC v3 native GPU physical baseline (RSH-SCF + GPU Sylvester RI-lr-dRPA + lr-rSE + optional lr-SOSEX/AXK).
@@ -109,6 +166,10 @@ class TenXC:
     _XRING_MODES = {"none": 0, "sosex": 1, "axk": 2}
 
     def __init__(self, mol, omega: float = 0.42, a_lr_scf: float = 1.0, sr_corr: str = "drpa",
+                 sr_x: str = "chg", a_sr: float = 0.0, a_sr_scf: float | None = None,
+                 c_sr_scale: float = 1.0, c_sr_os: float = 0.0, sr_mp2_mode: str = "sr",
+                 kappa: float = 0.0, n_laplace: int = 10, frozen_core: bool = False,
+                 lr_compress: float = 0.0, rpa_ozaki_slices: int = 0,
                  auxbasis="def2-universal-jkfit", auxbasis_lr=None, grid_level: int = 3,
                  conv_tol: float = 1e-9, conv_tol_grad: float | None = None, max_cycle: int = 80,
                  coarse_grid_level: int | None = None, coarse_switch: float = 1e-2,
@@ -116,13 +177,31 @@ class TenXC:
                  lindep_lr: float = 1e-9, neural_xc_hook=None, verbose: bool = False):
         if sr_corr not in ("drpa", "sr_pbe"):
             raise ValueError(f"sr_corr must be 'drpa' or 'sr_pbe', got {sr_corr}")
+        if sr_x not in ("chg", "hjs"):
+            raise ValueError(f"sr_x must be 'chg' or 'hjs', got {sr_x}")
+        if sr_mp2_mode not in ("sr", "sr_cross"):
+            raise ValueError(f"sr_mp2_mode must be 'sr' or 'sr_cross', got {sr_mp2_mode}")
         if xring not in self._XRING_MODES:
             raise ValueError(f"xring must be one of {list(self._XRING_MODES)}, got {xring}")
         self.mol = mol
         self.omega = float(omega)
         self.a_lr_scf = float(a_lr_scf)
         self.sr_corr = sr_corr
-        self.sr_kind = "sr_pbe_drpa" if sr_corr == "drpa" else "sr_pbe"
+        self.sr_x = sr_x
+        self.a_sr = float(a_sr)
+        self.a_sr_scf = self.a_sr if a_sr_scf is None else float(a_sr_scf)
+        self.c_sr_scale = float(c_sr_scale)
+        self.c_sr_os = float(c_sr_os)
+        self.sr_mp2_mode = sr_mp2_mode
+        self.kappa = float(kappa)
+        self.n_laplace = int(n_laplace)
+        self.frozen_core = bool(frozen_core)
+        self.lr_compress = float(lr_compress)
+        self.rpa_ozaki_slices = int(rpa_ozaki_slices)
+        if sr_x == "hjs":
+            self.sr_kind = "sr_hjs_drpa" if sr_corr == "drpa" else "sr_hjs"
+        else:
+            self.sr_kind = "sr_pbe_drpa" if sr_corr == "drpa" else "sr_pbe"
         self.auxbasis = auxbasis
         self.auxbasis_lr = auxbasis if auxbasis_lr is None else auxbasis_lr
         self.grid_level = grid_level
@@ -143,11 +222,13 @@ class TenXC:
         self.e_scf = 0.0
         self.e_tot = 0.0
         self.e_x_lr_hf = 0.0
+        self.e_x_sr_hf = 0.0
         self.e_c_drpa = 0.0
         self.e_c_xring = 0.0
+        self.e_c_sr_os = 0.0
+        self.e_c_os_lr = 0.0
         self.e_c_rse = 0.0
         self.e_c_rse_resum = 0.0
-
     def _make_auxmol(self, aux):
         from pyscf import df
         if aux == "etb":
@@ -184,7 +265,8 @@ class TenXC:
         # Build full-Coulomb J engine first, then range-separated LR engine (auto VRAM budgeting)
         self.fit_j = DensityFit(self.mol, self.auxmol_j, omega=0.0)
         t2 = time.perf_counter()
-        self.fit_lr = DensityFit(self.mol, self.auxmol_lr, omega=self.omega, lindep=self.lindep_lr)
+        self.fit_lr = DensityFit(self.mol, self.auxmol_lr, omega=self.omega, lindep=self.lindep_lr,
+                                 grid_gib=0.0, compress=self.lr_compress)
         t3 = time.perf_counter()
 
         self._on_grid = None
@@ -217,36 +299,50 @@ class TenXC:
         e_j = 0.5 * float(np.einsum("ij,ji->", dm, j))
         veff = j.copy()
 
-        # Short-range exchange + sr correlation on GPU grid
-        e_sr, nel, v_sr = self.fit_j.vxc(None, self.sr_kind, 1.0, 1.0, factors=co, omega=self.omega)
+        # Short-range exchange (scaled by 1 - a_sr_scf) + sr correlation (scaled by c_sr_scale) on GPU grid
+        a_sr_s = self.a_sr_scf
+        xs_sr = 1.0 - a_sr_s
+        e_sr, nel, v_sr = self.fit_j.vxc(None, self.sr_kind, xs_sr, self.c_sr_scale, factors=co, omega=self.omega)
         veff += v_sr
         e_xc = e_sr
 
-        # If a_lr_scf < 1.0, add (1 - a_lr_scf) * E_{x,lr}^{PBE} = (1 - a_lr_scf) * (E_x^{PBE} - E_{x,sr}^{PBE})
-        if self.a_lr_scf < 1.0:
-            w_sl = 1.0 - self.a_lr_scf
+        # If a_lr_scf < 1.0, add (1 - a_lr_scf) * (1 - a_sr_scf) * E_{x,lr}^{SL}
+        if self.a_lr_scf < 1.0 and xs_sr != 0.0:
+            w_sl = (1.0 - self.a_lr_scf) * xs_sr
             e_pbe_x, _, v_pbe_x = self.fit_j.vxc(None, "pbe", 1.0, 0.0, factors=co)
             e_sr_x, _, v_sr_x = self.fit_j.vxc(None, self.sr_kind, 1.0, 0.0, factors=co, omega=self.omega)
             veff += w_sl * (v_pbe_x - v_sr_x)
             e_xc += w_sl * (e_pbe_x - e_sr_x)
 
+        # CAM exact exchange: a_sr_scf * K_sr + a_lr * K_lr = a_sr_scf * K(0) + (a_lr - a_sr_scf) * K(omega)
+        k_full = None
+        e_k_full = 0.0
+        if a_sr_s != 0.0:
+            k_full = self.fit_j.get_k_factors(co)
+            e_k_full = -0.25 * float(np.einsum("ij,ji->", dm, k_full))
+            veff -= 0.5 * a_sr_s * k_full
+
+        w_klr_scf = (self.a_lr_scf - a_sr_s) if a_sr_s != 0.0 else self.a_lr_scf
         k_lr = None
         e_k_lr = 0.0
-        if self.a_lr_scf != 0.0 or return_parts:
+        if w_klr_scf != 0.0 or return_parts:
             k_lr = self._k_lr_of(co)
             e_k_lr = -0.25 * float(np.einsum("ij,ji->", dm, k_lr))
-            if self.a_lr_scf != 0.0:
-                veff -= 0.5 * self.a_lr_scf * k_lr
+            if w_klr_scf != 0.0:
+                veff -= 0.5 * w_klr_scf * k_lr
 
         if self.neural_xc_hook is not None:
             e_nl, v_nl = self.neural_xc_hook(dm, self._on_grid)
             veff += v_nl
             e_xc += e_nl
 
-        e_tot_2e = e_j + self.a_lr_scf * e_k_lr + e_xc
+        e_tot_2e = e_j + a_sr_s * e_k_full + w_klr_scf * e_k_lr + e_xc
         self.nelec_grid = nel
         if return_parts:
-            return veff, e_tot_2e, {"j": j, "k_lr": k_lr, "v_sr": v_sr, "e_j": e_j, "e_k_lr": e_k_lr, "e_sr": e_sr}
+            return veff, e_tot_2e, {
+                "j": j, "k_lr": k_lr, "k_full": k_full, "v_sr": v_sr,
+                "e_j": e_j, "e_k_lr": e_k_lr, "e_k_full": e_k_full, "e_sr": e_sr,
+            }
         return veff, e_tot_2e
 
     def _k_lr_of(self, co):
@@ -378,25 +474,30 @@ class TenXC:
             da = ca @ ca.T
             j = self.fit_j.get_j(da)
             k_lr = self.fit_lr.get_k_factors(ca)
-            # Spin-polarized ITYH-PBE short-range exchange via exact spin scaling:
-            # E_x[rho_a, 0] = 0.5 * E_x[2 rho_a] (exact! V_x[rho_a, 0] = V_x[2 rho_a])
-            # Evaluate on GPU using factors = sqrt(2) * ca (density 2 * da)!
+            k_full = self.fit_j.get_k_factors(ca) if self.a_sr != 0.0 else None
+            xs_sr = 1.0 - self.a_sr
+            # Spin-polarized short-range exchange via exact spin scaling:
+            # E_x[rho_a, 0] = 0.5 * E_x[2 rho_a], V_x[rho_a, 0] = V_x[2 rho_a]
             self._use_grid(self.grids)
-            e_sr_2, _, v_sr_2 = self.fit_j.vxc(None, self.sr_kind, 1.0, 0.0, factors=ca * np.sqrt(2.0), omega=self.omega)
+            e_sr_2, _, v_sr_2 = self.fit_j.vxc(None, self.sr_kind, xs_sr, 0.0, factors=ca * np.sqrt(2.0), omega=self.omega)
             e_sr_x = 0.5 * e_sr_2
             v_sr_x = v_sr_2
 
-            # Note: for 1-electron spin-polarized system, correlation is identically 0 for self-interaction-free
-            # functionals; we also record sr-correlation if desired, or strictly 0 for 1-el spin-polarized PBE.
-            f = self.h + j + v_sr_x - self.a_lr_scf * k_lr
-            if self.a_lr_scf < 1.0:
+            w_klr = (self.a_lr_scf - self.a_sr) if self.a_sr != 0.0 else self.a_lr_scf
+            f = self.h + j + v_sr_x - w_klr * k_lr
+            if k_full is not None:
+                f = f - self.a_sr * k_full
+            if self.a_lr_scf < 1.0 and xs_sr != 0.0:
+                w_sl = (1.0 - self.a_lr_scf) * xs_sr
                 e_pbe_2, _, v_pbe_2 = self.fit_j.vxc(None, "pbe", 1.0, 0.0, factors=ca * np.sqrt(2.0))
-                f += (1.0 - self.a_lr_scf) * (v_pbe_2 - v_sr_x)
-                e_sr_x += (1.0 - self.a_lr_scf) * (0.5 * e_pbe_2 - e_sr_x)
+                e_sr1_2, _, v_sr1_2 = self.fit_j.vxc(None, self.sr_kind, 1.0, 0.0, factors=ca * np.sqrt(2.0), omega=self.omega)
+                f += w_sl * (v_pbe_2 - v_sr1_2)
+                e_sr_x += w_sl * 0.5 * (e_pbe_2 - e_sr1_2)
 
             e_j = 0.5 * float(np.einsum("ij,ji->", da, j))
             e_k_lr = -0.5 * float(np.einsum("ij,ji->", da, k_lr))
-            e_tot = float(np.einsum("ij,ji->", da, self.h)) + e_j + self.a_lr_scf * e_k_lr + e_sr_x + enuc
+            e_k_full = -0.5 * float(np.einsum("ij,ji->", da, k_full)) if k_full is not None else 0.0
+            e_tot = float(np.einsum("ij,ji->", da, self.h)) + e_j + self.a_sr * e_k_full + w_klr * e_k_lr + e_sr_x + enuc
             err = f @ da @ self.s - self.s @ da @ f
             errn = float(np.abs(err).max())
             if e_old is not None and abs(e_tot - e_old) < self.conv_tol and errn < self.conv_tol_grad:
@@ -410,7 +511,10 @@ class TenXC:
         self.mo_coeff = c
         self.mo_occ = np.zeros(self.mol.nao)
         self.mo_occ[0] = 1.0
-        self._final_parts = {"j": j, "k_lr": k_lr, "v_sr": v_sr_x, "e_j": e_j, "e_k_lr": e_k_lr, "e_sr": e_sr_x}
+        self._final_parts = {
+            "j": j, "k_lr": k_lr, "k_full": k_full, "v_sr": v_sr_x,
+            "e_j": e_j, "e_k_lr": e_k_lr, "e_k_full": e_k_full, "e_sr": e_sr_x,
+        }
         self.cycles = it
         self.timings["scf"] = time.perf_counter() - t0
         return self.e_scf
@@ -429,14 +533,21 @@ class TenXC:
             eo = self.mo_energy[:1]
             ev = self.mo_energy[1:]
             spin_factor = 1.0
-            # Post-SCF exact 100% lr-HF exchange
+            # Post-SCF exact CAM HF exchange (100% lr-HF + a_sr sr-HF)
             da = co @ co.T
-            e_sr_2, _, v_sr_x = self.fit_j.vxc(None, self.sr_kind, 1.0, 0.0, factors=co * np.sqrt(2.0), omega=self.omega)
+            xs_sr = 1.0 - self.a_sr
+            e_sr_2, _, v_sr_x = self.fit_j.vxc(None, self.sr_kind, xs_sr, 0.0, factors=co * np.sqrt(2.0), omega=self.omega)
             e_sr = 0.5 * e_sr_2
             k_lr = self.fit_lr.get_k_factors(co)
+            k_full = self.fit_j.get_k_factors(co) if self.a_sr != 0.0 else None
             self.e_x_lr_hf = -0.5 * float(np.einsum("ij,ji->", da, k_lr))
-            e_base = float(np.einsum("ij,ji->", da, self.h)) + 0.5 * float(np.einsum("ij,ji->", da, self._final_parts["j"])) + e_sr + self.e_x_lr_hf + self.mol.energy_nuc()
-            f_rsh = self.h + self._final_parts["j"] + v_sr_x - k_lr
+            e_k_full = -0.5 * float(np.einsum("ij,ji->", da, k_full)) if k_full is not None else 0.0
+            self.e_x_sr_hf = self.a_sr * (e_k_full - self.e_x_lr_hf)
+            e_x_cam = self.a_sr * e_k_full + (1.0 - self.a_sr) * self.e_x_lr_hf
+            e_base = float(np.einsum("ij,ji->", da, self.h)) + 0.5 * float(np.einsum("ij,ji->", da, self._final_parts["j"])) + e_sr + e_x_cam + self.mol.energy_nuc()
+            f_rsh = self.h + self._final_parts["j"] + v_sr_x - (1.0 - self.a_sr) * k_lr
+            if k_full is not None:
+                f_rsh = f_rsh - self.a_sr * k_full
             t_rse0 = time.perf_counter()
             self.e_c_rse, self.e_c_rse_resum = compute_rse_spin(f_rsh, self.mo_coeff, 1)
             self.timings["rse"] = time.perf_counter() - t_rse0
@@ -451,36 +562,122 @@ class TenXC:
             ev = self.mo_energy[nocc:]
             spin_factor = 2.0
 
-            # Post-SCF 100% long-range exact exchange + short-range energy on converged orbitals
+            # Post-SCF exact CAM HF exchange (100% lr-HF + a_sr sr-HF) + short-range energy on converged orbitals
             co_s2 = co * np.sqrt(2.0)
             dm = co_s2 @ co_s2.T
             parts = self._final_parts
             self.e_x_lr_hf = parts["e_k_lr"]
-            e_base = float(np.einsum("ij,ji->", dm, self.h)) + parts["e_j"] + parts["e_sr"] + self.e_x_lr_hf + self.mol.energy_nuc()
+            if self.a_sr != self.a_sr_scf:
+                # Post-SCF wB97M(2)-style target short-range exact exchange + target sr-XC (1 single pass!)
+                k_full = self.fit_j.get_k_factors(co_s2) if self.a_sr != 0.0 else None
+                e_k_full = -0.25 * float(np.einsum("ij,ji->", dm, k_full)) if k_full is not None else 0.0
+                e_sr_tgt, _, v_sr_tgt = self.fit_j.vxc(
+                    None, self.sr_kind, 1.0 - self.a_sr, self.c_sr_scale, factors=co_s2, omega=self.omega
+                )
+            else:
+                k_full = parts["k_full"]
+                e_k_full = parts["e_k_full"]
+                e_sr_tgt = parts["e_sr"]
+                v_sr_tgt = parts["v_sr"]
+            self.e_x_sr_hf = self.a_sr * (e_k_full - self.e_x_lr_hf)
+            e_x_cam = self.a_sr * e_k_full + (1.0 - self.a_sr) * self.e_x_lr_hf
+            e_base = float(np.einsum("ij,ji->", dm, self.h)) + parts["e_j"] + e_sr_tgt + e_x_cam + self.mol.energy_nuc()
             if self.neural_xc_hook is not None:
                 e_nl, _ = self.neural_xc_hook(dm, self.grids)
                 e_base += e_nl
 
-            # Semi-canonical lr-rSE against full RSH Fock operator (a_lr = 1.0)
+            # Semi-canonical rSE against full target CAM-RSH Fock operator (a_lr = 1.0, target a_sr)
             t_rse0 = time.perf_counter()
-            f_rsh = self.h + parts["j"] + parts["v_sr"] - 0.5 * parts["k_lr"]
+            f_rsh = self.h + parts["j"] + v_sr_tgt - 0.5 * (1.0 - self.a_sr) * parts["k_lr"]
+            if k_full is not None:
+                f_rsh = f_rsh - 0.5 * self.a_sr * k_full
             self.e_c_rse, self.e_c_rse_resum = compute_rse_closed_shell(f_rsh, self.mo_coeff, nocc)
             self.timings["rse"] = time.perf_counter() - t_rse0
 
-        # GPU Sylvester RI-lr-dRPA (+ optional AC-SOSEX / AXK)
-        dmin = float(ev[0] - eo[-1])
-        dmax = float(ev[-1] - eo[0])
+        # Optional frozen-core slicing for post-SCF correlation (lr-dRPA + OS-MP2)
+        ncore = num_core_orbitals(self.mol) if (self.frozen_core and self.mol.nelectron > 2) else 0
+        ncore = min(ncore, max(0, nocc - 1))
+        co_corr = co[:, ncore:]
+        eo_corr = eo[ncore:]
+
+        # GPU Sylvester RI-lr-dRPA (+ optional AC-SOSEX / AXK, plus free ec_os_lr in mode 0)
+        dmin = float(ev[0] - eo_corr[-1])
+        dmax = float(ev[-1] - eo_corr[0])
         omegas, weights = imaginary_freq_quadrature(self.nomega, delta_min=max(dmin, 0.05), delta_max=max(dmax, 1.0))
         xmode = self._XRING_MODES[self.xring]
         t_rpa0 = time.perf_counter()
         self.e_c_drpa, self.e_c_xring, rpa_t = self.fit_lr.ri_drpa(
-            co, cv, eo, ev, omegas, weights, spin_factor=spin_factor, xring_mode=xmode
+            co_corr, cv, eo_corr, ev, omegas, weights, spin_factor=spin_factor, xring_mode=xmode,
+            ozaki_slices=self.rpa_ozaki_slices,
         )
+        self.e_c_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
         self.timings["rpa_total"] = time.perf_counter() - t_rpa0
         for k, v in rpa_t.items():
-            self.timings[f"rpa_{k}"] = v
+            if k != "ec_os_mp2":
+                self.timings[f"rpa_{k}"] = v
+
+        # Lever 2 / Upgraded sr+cross & kappa-OS-MP2 on GPU
+        self.e_c_sr_os = 0.0
+        if self.c_sr_os != 0.0 and self.mol.nelectron > 1:
+            if self.kappa > 0.0:
+                u_nodes, u_weights = kappa_laplace_quadrature(max(4, self.n_laplace // 2), kappa=self.kappa)
+                mp2_mode = 4
+            elif self.n_laplace > 0:
+                u_nodes, u_weights = laplace_quadrature(self.n_laplace, delta_min=max(dmin, 0.05))
+                mp2_mode = 4
+            else:
+                u_nodes, u_weights = omegas, weights
+                mp2_mode = 3
+
+            if self.sr_mp2_mode == "sr_cross":
+                # Exact algebraic identity: E_c^{sr+cross, OS} = E_c^{OS}[1/r] - E_c^{OS}[erf(mu r)/r]
+                # Reuses fit_j (zero fit_sr build, zero extra VRAM!) and captures exact 2 * v_sr * v_lr coupling!
+                t_sr0 = time.perf_counter()
+                if self.kappa > 0.0 or xmode != 0:
+                    ec_os_lr, _, _ = self.fit_lr.ri_drpa(
+                        co_corr, cv, eo_corr, ev, u_nodes, u_weights, spin_factor=spin_factor,
+                        xring_mode=mp2_mode, ozaki_slices=self.rpa_ozaki_slices,
+                    )
+                else:
+                    ec_os_lr = self.e_c_os_lr
+                ec_os_full, _, sr_t = self.fit_j.ri_drpa(
+                    co_corr, cv, eo_corr, ev, u_nodes, u_weights, spin_factor=spin_factor,
+                    xring_mode=mp2_mode, ozaki_slices=self.rpa_ozaki_slices,
+                )
+                t_sr1 = time.perf_counter()
+                self.e_c_os_lr = float(ec_os_lr)
+                self.e_c_sr_os = self.c_sr_os * (ec_os_full - ec_os_lr)
+                self.timings["df_sr_build"] = 0.0
+                self.timings["sr_mp2_total"] = t_sr1 - t_sr0
+                for k, v in sr_t.items():
+                    if k != "ec_os_mp2":
+                        self.timings[f"sr_mp2_{k}"] = v
+            else:
+                # Legacy pure-sr OS-MP2 on omega = -mu (erfc(mu r)/r)
+                from ._lib import release_cached_devices
+                from .gto import DensityFit
+                del self.fit_lr
+                release_cached_devices()
+                t_sr0 = time.perf_counter()
+                fit_sr = DensityFit(self.mol, self.auxmol_lr, omega=-self.omega, lindep=self.lindep_lr)
+                t_sr1 = time.perf_counter()
+                try:
+                    ec_os_raw, _, sr_t = fit_sr.ri_drpa(
+                        co_corr, cv, eo_corr, ev, u_nodes, u_weights, spin_factor=spin_factor,
+                        xring_mode=mp2_mode, ozaki_slices=self.rpa_ozaki_slices,
+                    )
+                finally:
+                    del fit_sr
+                    release_cached_devices()
+                t_sr2 = time.perf_counter()
+                self.e_c_sr_os = self.c_sr_os * ec_os_raw
+                self.timings["df_sr_build"] = t_sr1 - t_sr0
+                self.timings["sr_mp2_total"] = t_sr2 - t_sr1
+                for k, v in sr_t.items():
+                    if k != "ec_os_mp2":
+                        self.timings[f"sr_mp2_{k}"] = v
 
         self.e_base = e_base
-        self.e_tot = e_base + self.e_c_rse + self.e_c_drpa + self.e_c_xring
+        self.e_tot = e_base + self.e_c_rse + self.e_c_drpa + self.e_c_xring + self.e_c_sr_os
         self.timings["total"] = time.perf_counter() - t_all
         return self.e_tot

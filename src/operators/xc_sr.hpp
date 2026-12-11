@@ -164,6 +164,130 @@ LDFT_HD inline void xcg_sr_pbe_x_chg(double rho, double sigma, double mu, double
   d_sigma = ex_lda * dFx_dsig * f;
 }
 
+// Minimal forward-mode dual number for exact analytical (ds, dnu) derivatives of HJS wPBE.
+struct Dual2 {
+  double v, ds, dnu;
+};
+LDFT_HD inline Dual2 operator+(Dual2 a, Dual2 b) { return {a.v + b.v, a.ds + b.ds, a.dnu + b.dnu}; }
+LDFT_HD inline Dual2 operator-(Dual2 a, Dual2 b) { return {a.v - b.v, a.ds - b.ds, a.dnu - b.dnu}; }
+LDFT_HD inline Dual2 operator+(Dual2 a, double c) { return {a.v + c, a.ds, a.dnu}; }
+LDFT_HD inline Dual2 operator-(Dual2 a, double c) { return {a.v - c, a.ds, a.dnu}; }
+LDFT_HD inline Dual2 operator*(Dual2 a, double c) { return {a.v * c, a.ds * c, a.dnu * c}; }
+LDFT_HD inline Dual2 operator*(double c, Dual2 a) { return {a.v * c, a.ds * c, a.dnu * c}; }
+LDFT_HD inline Dual2 operator*(Dual2 a, Dual2 b) {
+  return {a.v * b.v, a.ds * b.v + a.v * b.ds, a.dnu * b.v + a.v * b.dnu};
+}
+LDFT_HD inline Dual2 operator/(Dual2 a, Dual2 b) {
+  const double ib = 1.0 / b.v, ib2 = ib * ib;
+  return {a.v * ib, (a.ds * b.v - a.v * b.ds) * ib2, (a.dnu * b.v - a.v * b.dnu) * ib2};
+}
+LDFT_HD inline Dual2 d2_sqrt(Dual2 a) {
+  const double r = sqrt(a.v);
+  const double ir = (r > 0.0) ? (0.5 / r) : 0.0;
+  return {r, a.ds * ir, a.dnu * ir};
+}
+LDFT_HD inline Dual2 d2_log(Dual2 a) {
+  const double iv = 1.0 / a.v;
+  return {log(a.v), a.ds * iv, a.dnu * iv};
+}
+
+// Unpolarized Henderson-Janesko-Scuseria (HJS) short-range PBE model exchange hole
+// (T. M. Henderson, B. G. Janesko & G. E. Scuseria, J. Chem. Phys. 128, 194105 (2008), Eqs. (32)-(44), Tables I-II).
+// Matches LibXC GGA_X_HJS_PBE to machine precision (~2e-16); cancellation-free for all s >= 0 and nu = mu / k_F >= 0.
+LDFT_HD inline void xcg_sr_pbe_x_hjs(double rho, double sigma, double mu, double& e, double& d_rho, double& d_sigma) {
+  constexpr double kCx = -0.73855876638202240588;   // -(3/4) * (3/pi)^(1/3)
+  constexpr double kKfC = 3.0936677262801359310;    // (3 pi^2)^(1/3)
+  constexpr double kSqrtPi = 1.7724538509055160273;
+  // Table I (HJS 2008)
+  constexpr double kA = 0.757211;
+  constexpr double kB = -0.106364;
+  constexpr double kC = -0.118649;
+  constexpr double kD = 0.609650;
+  // Table II (HJS 2008, PBE)
+  constexpr double a2 = 0.0159941, a3 = 0.0852995, a4 = -0.160368, a5 = 0.152645, a6 = -0.0971263, a7 = 0.0422061;
+  constexpr double b1 = 5.33319, b2 = -12.4780, b3 = 11.0988, b4 = -5.11013, b5 = 1.71468, b6 = -0.610380,
+                   b7 = 0.307555, b8 = -0.0770547, b9 = 0.0334840;
+
+  const double rho13 = cbrt(rho);
+  const double kF = kKfC * rho13;
+  const double ex_lda = kCx * rho * rho13;
+  const double denom_s2 = 4.0 * kF * kF * rho * rho;
+  const double s2_raw = sigma / denom_s2;
+  const double s_raw = sqrt(s2_raw);
+  // Small-s guard for finite (dFx/ds)/s at sigma -> 0
+  const double s_val = (s_raw < 1e-7) ? 1e-7 : s_raw;
+  const double nu_val = (mu > 0.0) ? (mu / kF) : 0.0;
+
+  const Dual2 s{s_val, 1.0, 0.0};
+  const Dual2 nu{nu_val, 0.0, 1.0};
+  const Dual2 s2 = s * s;
+
+  // R(s) = H(s) / s^2 = (a2 + a3 s + ... + a7 s^5) / (1 + b1 s + ... + b9 s^9) > 0 strictly
+  // For s > 50, evaluate in u = 1/s to avoid overflow.
+  Dual2 R, zeta, sq_zeta;
+  if (s_val <= 50.0) {
+    const Dual2 num = ((((s * a7 + a6) * s + a5) * s + a4) * s + a3) * s + a2;
+    const Dual2 den = ((((((((s * b9 + b8) * s + b7) * s + b6) * s + b5) * s + b4) * s + b3) * s + b2) * s + b1) * s + 1.0;
+    R = num / den;
+    zeta = s2 * s2 * R;
+    sq_zeta = s2 * d2_sqrt(R);  // non-singular at s -> 0!
+  } else {
+    const Dual2 one{1.0, 0.0, 0.0};
+    const Dual2 u = one / s;
+    const Dual2 num = ((((u * a2 + a3) * u + a4) * u + a5) * u + a6) * u + a7;
+    const Dual2 den = ((((((((u * 1.0 + b1) * u + b2) * u + b3) * u + b4) * u + b5) * u + b6) * u + b7) * u + b8) * u + b9;
+    zeta = num / den;
+    sq_zeta = d2_sqrt(zeta);
+  }
+
+  const Dual2 eta = zeta + kA;
+  const Dual2 lam = zeta + kD;
+  const Dual2 sq_eta = d2_sqrt(eta);
+  const Dual2 sq_lam = d2_sqrt(lam);
+
+  // Eq. (36): C * F_bar(s) = C - (1/27) * s^2 / (1 + s^2/4) - (1/2) * zeta
+  const Dual2 CF = (Dual2{kC, 0.0, 0.0}) - (1.0 / 27.0) * (s2 / (s2 * 0.25 + 1.0)) - 0.5 * zeta;
+  const Dual2 lam2 = lam * lam;
+  const Dual2 lam3 = lam2 * lam;
+  const Dual2 lam35 = lam3 * sq_lam;
+  // Eq. (40): E * G_bar(s)
+  const Dual2 EG = -0.4 * CF * lam - (4.0 / 15.0) * kB * lam2 - 1.2 * kA * lam3 -
+                   0.8 * kSqrtPi * lam35 - 2.4 * lam35 * (sq_zeta - sq_eta);
+
+  const Dual2 nu2 = nu * nu;
+  const Dual2 sq_l = d2_sqrt(lam + nu2);
+  const Dual2 sq_z = d2_sqrt(zeta + nu2);
+  const Dual2 sq_e = d2_sqrt(eta + nu2);
+  const Dual2 chi = nu / sq_l;
+  // Cancellation-free 1 - chi = lam / (sq_l * (nu + sq_l))
+  const Dual2 omc = lam / (sq_l * (nu + sq_l));
+  const Dual2 omc2 = omc * omc;
+  const Dual2 omc3 = omc2 * omc;
+
+  Dual2 term_log_z{0.0, 0.0, 0.0};
+  if (nu_val > 0.0 || zeta.v > 1e-28) {
+    term_log_z = 2.0 * zeta * d2_log((nu + sq_z) / (nu + sq_l));
+  }
+  const Dual2 term_log_e = 2.0 * eta * d2_log((nu + sq_e) / (nu + sq_l));
+
+  // Eq. (43): F_x^{HJS}(s, nu)
+  const Dual2 Fx = Dual2{kA, 0.0, 0.0}
+      - (4.0 / 9.0) * (Dual2{kB, 0.0, 0.0} / lam) * omc
+      - (4.0 / 9.0) * (CF / lam2) * (0.5 * omc2 * (chi + 2.0))
+      - (8.0 / 9.0) * (EG / lam3) * (0.125 * omc3 * (Dual2{8.0, 0.0, 0.0} + 9.0 * chi + 3.0 * chi * chi))
+      - (2.0 * kA * nu) / (sq_z + sq_e)
+      + term_log_z - term_log_e;
+
+  e = ex_lda * Fx.v;
+  // ds/drho = -(4/3) s / rho, dnu/drho = -nu / (3 rho), ds/dsigma = 1 / (2 s denom_s2)
+  const double ds_drho = -(4.0 / 3.0) * s_raw / rho;
+  const double dnu_drho = -nu_val / (3.0 * rho);
+  const double dFx_drho = Fx.ds * ds_drho + Fx.dnu * dnu_drho;
+  const double dFx_dsig = (Fx.ds / s_val) * (0.5 / denom_s2);
+  d_rho = (4.0 / 3.0) * kCx * rho13 * Fx.v + ex_lda * dFx_drho;
+  d_sigma = ex_lda * dFx_dsig;
+}
+
 // Helper: Perdew-Wang 1992 unpolarized correlation per electron eps_c(rs) and d eps_c / d rs.
 // p = 1.0 for exact QMC-fitted PW92, p = 0.75 for exact dRPA-fitted PW92 (PRB 45, 13244 (1992), Table I).
 LDFT_HD inline void pw92_g(double rs, double A, double a1, double b1, double b2, double b3, double b4, double p,

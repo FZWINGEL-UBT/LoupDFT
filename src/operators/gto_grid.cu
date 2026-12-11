@@ -108,6 +108,12 @@ __device__ inline void xc_eval(GtoXc xc, double rho, double sigma, double& e, do
   } else if (xc.kind == kGtoSrLda) {
     xcg_sr_lda_x(rho, xc.omega, ex, dx);
     xcg_sr_lda_c(rho, xc.omega, 1.0, ec, dc);
+  } else if (xc.kind == kGtoSrHjsDrpa) {
+    xcg_sr_pbe_x_hjs(rho, sigma, xc.omega, ex, dx, sx);
+    xcg_sr_pbe_c(rho, sigma, xc.omega, 1.0, ec, dc, sc);
+  } else if (xc.kind == kGtoSrHjs) {
+    xcg_sr_pbe_x_hjs(rho, sigma, xc.omega, ex, dx, sx);
+    xcg_sr_pbe_c(rho, sigma, xc.omega, 0.0, ec, dc, sc);
   }
   e = xc.x_scale * ex + xc.c_scale * ec;
   vr = xc.x_scale * dx + xc.c_scale * dc;

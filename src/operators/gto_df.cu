@@ -154,7 +154,7 @@ bool GtoDf::coulomb_defer(const double* d) {
     dp[pair_index(m, n, ns)] = m == n ? d[i] : d[i] + d[n + m * ns];
   });
   dev_.zero(pj_jp_, npair_ * sizeof(double));
-  pj_done_.assign((aux_.nsph - nd_ + pblk_ - 1) / pblk_, 0);
+  pj_done_.assign((naux_eff_ - nd_ + pblk_ - 1) / pblk_, 0);
   pj_active_ = true;
   return true;
 }
@@ -171,7 +171,7 @@ void GtoDf::coulomb_take(double* j) {
     return;
   }
   LDFT_REQUIRE(pj_active_, "gto: coulomb_take without coulomb_defer");
-  const int nau = aux_.nsph, np = static_cast<int>(npair_);
+  const int nau = naux_eff_, np = static_cast<int>(npair_);
   const i64 ns = orb_.nsph;
   for (int p0 = nd_; p0 < nau; p0 += pblk_) {  // host blocks the exchange did not stage
     if (pj_done_[(p0 - nd_) / pblk_]) continue;
@@ -190,7 +190,7 @@ void GtoDf::coulomb_take(double* j) {
 }
 
 const float* GtoDf::ublock32(int p0, int pb, float* scratch) const {
-  const i64 ns = orb_.nsph, nau = aux_.nsph;
+  const i64 ns = orb_.nsph, nau = naux_eff_;
   if (!b32_tried_) {
     b32_tried_ = true;
     const char* off = std::getenv("LOUPDFT_GTO_B32CACHE");
@@ -222,7 +222,7 @@ const float* GtoDf::ublock32(int p0, int pb, float* scratch) const {
 
 void GtoDf::stage_copy(int slot, int p0) const {
   auto cs = static_cast<gpuStream_t>(copy_stream_);
-  const int pb = std::min(pblk_, aux_.nsph - p0);
+  const int pb = std::min(pblk_, naux_eff_ - p0);
   LDFT_CUDA(gpuStreamWaitEvent(cs, static_cast<gpuEvent_t>(ev_used_[slot]), 0));
   LDFT_CUDA(gpuMemcpyAsync(stage_[slot], bcol(p0), static_cast<std::size_t>(npair_) * pb * sizeof(double),
                            gpuMemcpyHostToDevice, cs));
@@ -240,7 +240,7 @@ const double* GtoDf::stage_block(int p0, int pb) const {
   LDFT_CUDA(gpuStreamWaitEvent(dev_.stream(), static_cast<gpuEvent_t>(ev_copy_[slot]), 0));
   // prefetch the next host block into the other slot (after the last one: the first, for the next pass)
   int nx = p0 + pblk_;
-  if (nx >= aux_.nsph) nx = nd_;
+  if (nx >= naux_eff_) nx = nd_;
   const int other = 1 - slot;
   if (nx != p0 && stage_p_[other] != nx) stage_copy(other, nx);
   stage_next_ = other;
@@ -257,7 +257,7 @@ void GtoDf::exchange_single(const double* x, const double* y, int ncol, double* 
   ArenaScope sc(dev_.arena());
   auto& ar = dev_.arena();
   PhaseTimer pt(dev_, "k32");
-  const int ns = orb_.nsph, nau = aux_.nsph;
+  const int ns = orb_.nsph, nau = naux_eff_;
   const i64 ub = static_cast<i64>(ns) * pblk_, nn = static_cast<i64>(ns) * ns;
   float* u = ar.alloc<float>(ub * ns);
   float* xf = ar.alloc<float>(static_cast<i64>(ns) * ncol);
@@ -303,6 +303,15 @@ void GtoDf::pack_block(const double* full, int p0, int pb) {
     if (m < n) return;
     double* col = p < nd ? bd + p * np : bh + (p - nd) * np;
     col[pair_index(m, n, ns)] = full[i];
+  });
+}
+
+void GtoDf::pack_block_into(const double* full, int pb, double* out) {
+  const i64 ns = orb_.nsph, np = npair_, nn = ns * ns;
+  parallel_for(dev_, nn * pb, [=] __device__(i64 i) {
+    const i64 m = i % ns, n = (i / ns) % ns, p = i / nn;
+    if (m < n) return;
+    out[pair_index(m, n, ns) + p * np] = full[i];
   });
 }
 
@@ -373,6 +382,7 @@ GtoDf::GtoDf(Device& dev, HostBasis orb, HostBasis aux, double omega)
   for (const Shell& s : aux_h_.shells) LDFT_REQUIRE(s.l <= kMaxLAux, "gto: auxiliary l " << s.l);
   orb_ = upload(orb_h_);
   aux_ = upload(aux_h_);
+  naux_eff_ = aux_.nsph;
   // one device list: orbital shells, auxiliary shells, the unit shell; primitives likewise
   all_h_ = orb_h_.shells;
   std::vector<Shell>& all = all_h_;
@@ -480,14 +490,16 @@ void GtoDf::raw_pass(const char* what, double scratch_per_c, F&& fn) {
   const i64 nn = static_cast<i64>(ns) * ns;
   // auxiliary shells in blocks of at most cmax Cartesian functions
   const std::size_t room = ar.capacity() - ar.used();
-  const double per_c = 8.0 * (static_cast<double>(nco) * nco + static_cast<double>(nco) * ns + nn) + scratch_per_c +
+  const double spc = scratch_per_c > 0.0 ? scratch_per_c : 0.0;
+  const double per_c = 8.0 * (static_cast<double>(nco) * nco + static_cast<double>(nco) * ns + nn) + spc +
                        sizeof(Triple) * static_cast<double>(pairs_.size());
   int cmax = static_cast<int>(std::min<double>(4096.0, std::max(1.0, 0.45 * room / per_c)));
   if (const char* e = std::getenv("LOUPDFT_GTO_RAW_CMAX")) cmax = std::max(1, std::min(cmax, std::atoi(e)));  // tests
   double* x = ar.alloc<double>(static_cast<i64>(nco) * nco * cmax);
   double* y = ar.alloc<double>(static_cast<i64>(nco) * ns * cmax);
   double* z = ar.alloc<double>(nn * cmax);
-  double* scr = scratch_per_c > 0 ? ar.alloc<double>(static_cast<i64>(scratch_per_c / 8.0 * cmax) + 1) : nullptr;
+  double* scr = scratch_per_c > 0.0 ? ar.alloc<double>(static_cast<i64>(scratch_per_c / 8.0 * cmax) + 1)
+                                    : (scratch_per_c < 0.0 ? z : nullptr);
   Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(pairs_.size()) * max_block_shells(cmax) + 1);
   std::vector<Triple> tr;
   int s0 = 0;
@@ -527,10 +539,16 @@ void GtoDf::raw_pass(const char* what, double scratch_per_c, F&& fn) {
   }
 }
 
-void GtoDf::build(const std::vector<double>& w) {
-  const int ns = orb_.nsph, nau = aux_.nsph;
+void GtoDf::build(const std::vector<double>& w) { build(w, aux_.nsph); }
+
+void GtoDf::build(const std::vector<double>& w, int naux_eff) {
+  const int ns = orb_.nsph, nau_raw = aux_.nsph;
+  LDFT_REQUIRE(naux_eff > 0 && naux_eff <= nau_raw, "gto: invalid compressed naux_eff " << naux_eff);
+  const int nau = naux_eff;
   const i64 nn = static_cast<i64>(ns) * ns;
-  LDFT_REQUIRE(static_cast<i64>(w.size()) == static_cast<i64>(nau) * nau, "gto: fitting matrix size");
+  LDFT_REQUIRE(static_cast<i64>(w.size()) == static_cast<i64>(nau) * nau_raw, "gto: fitting matrix size");
+  if (nau < nau_raw) LDFT_REQUIRE(!direct_, "gto: compressed auxiliary basis requires stored B (not direct mode)");
+  naux_eff_ = nau;
   auto& ar = dev_.arena();
   npair_ = ns * (ns + 1) / 2;
   // LOUPDFT_GTO_UNPACK_MB: the block budget (tests: several blocks on small molecules)
@@ -571,19 +589,43 @@ void GtoDf::build(const std::vector<double>& w) {
       }
     }
   }
-  if (!w_) w_ = ar.alloc<double>(static_cast<i64>(nau) * nau);
-  dev_.upload(w_, w.data(), w.size() * sizeof(double));  // row-major W = column-major W^T
-  // lower triangular W (Cholesky L^-1): W^T upper triangular, B_raw W^T blocked over output columns
-  w_lower_ = true;
+  if (!w_) w_ = ar.alloc<double>(static_cast<i64>(nau) * nau_raw);
+  dev_.upload(w_, w.data(), w.size() * sizeof(double));  // row-major W = column-major W^T (nau_raw x nau)
+  w_lower_ = (nau == nau_raw);
   for (int i = 0; i < nau && w_lower_; ++i)
-    for (int j = i + 1; j < nau; ++j)
-      if (w[static_cast<i64>(i) * nau + j] != 0.0) {
+    for (int j = i + 1; j < nau_raw; ++j)
+      if (w[static_cast<i64>(i) * nau_raw + j] != 0.0) {
         w_lower_ = false;
         break;
       }
   if (direct_) {
     dj_d_ = ar.alloc<double>(nn);
-    dj_c_ = ar.alloc<double>(nau);
+    dj_c_ = ar.alloc<double>(nau_raw);
+    return;
+  }
+  if (nau < nau_raw) {
+    // Spectrally compressed build (smooth erf(omega r)/r kernel): accumulate B = B_raw W_r^T directly
+    // into the compact npair x nau_eff tensor without ever allocating npair x nau_raw!
+    if (nd_ > 0) dev_.zero(b_, static_cast<std::size_t>(np) * nd_ * sizeof(double));
+    if (nd_ < nau) std::fill_n(bh_, static_cast<std::size_t>(np) * (nau - nd_), 0.0);
+    raw_pass("build", -1.0, [&](int p0, int pb, const double* full, double* bp) {
+      pack_block_into(full, pb, bp);
+      if (nd_ > 0)
+        gemm(dev_, 'N', 'N', static_cast<int>(np), nd_, pb, 1.0, bp, static_cast<int>(np), w_ + p0, nau_raw, 1.0, b_,
+             static_cast<int>(np));
+      if (nd_ < nau) {
+        ArenaScope sc_h(ar);
+        double* tmp_h = ar.alloc<double>(np * pblk_);
+        for (int q0 = nd_; q0 < nau; q0 += pblk_) {
+          const int nq = std::min(pblk_, nau - q0);
+          gemm(dev_, 'N', 'N', static_cast<int>(np), nq, pb, 1.0, bp, static_cast<int>(np),
+               w_ + p0 + static_cast<i64>(q0) * nau_raw, nau_raw, 0.0, tmp_h, static_cast<int>(np));
+          double* dst = bh_ + static_cast<i64>(q0 - nd_) * np;
+          const double* src = tmp_h;
+          parallel_for(dev_, np * nq, [=] __device__(i64 i) { dst[i] += src[i]; });
+        }
+      }
+    });
     return;
   }
   raw_pass("build", 0.0, [&](int p0, int pb, const double* full, double*) { pack_block(full, p0, pb); });
@@ -632,7 +674,7 @@ void GtoDf::fit_coeffs(const double* d, double* c) {
     return;
   }
   const i64 ns = orb_.nsph, np = npair_;
-  const int nau = aux_.nsph;
+  const int nau = naux_eff_;
   double* dp = dev_.arena().alloc<double>(np);
   // dp[pair(m, n)] = d_mn + d_nm (m > n), d_mm; then c = B^T dp
   parallel_for(dev_, ns * ns, [=] __device__(i64 i) {
@@ -663,7 +705,7 @@ void GtoDf::coulomb(const double* d, double* j) {
     return;
   }
   const i64 ns = orb_.nsph, np = npair_;
-  const int nau = aux_.nsph;
+  const int nau = naux_eff_;
   double* c = dev_.arena().alloc<double>(nau);
   double* jp = dev_.arena().alloc<double>(np);
   if (nd_ == nau) {
@@ -702,7 +744,7 @@ void GtoDf::exchange(const double* x, const double* y, int ncol, double* k) {
   if (k_single_) return exchange_single(x, y, ncol, k);
   ArenaScope sc(dev_.arena());
   auto& ar = dev_.arena();
-  const int ns = orb_.nsph, nau = aux_.nsph;
+  const int ns = orb_.nsph, nau = naux_eff_;
   const i64 ub = static_cast<i64>(ns) * pblk_;  // rows of one unpacked block: (m, p)
   double* u = ar.alloc<double>(ub * ns);
   const i64 room = static_cast<i64>(ar.capacity() - ar.used()) / 8 - 1024;
@@ -728,7 +770,7 @@ void GtoDf::mo_ov_tensor(const double* co, int nocc, const double* cv, int nvirt
   if (nocc <= 0 || nvirt <= 0) return;
   ArenaScope sc(dev_.arena());
   auto& ar = dev_.arena();
-  const int ns = orb_.nsph, nau = aux_.nsph;
+  const int ns = orb_.nsph, nau = naux_eff_;
   const i64 ub = static_cast<i64>(ns) * pblk_;
   double* u = ar.alloc<double>(ub * ns);
   const i64 room = static_cast<i64>(ar.capacity() - ar.used()) / 8 - 1024;
@@ -764,20 +806,20 @@ void GtoDf::reserve_exchange_right(int ncol) {
     by_ = dev_.arena().alloc<double>(static_cast<i64>(orb_.nsph) * ncol);  // Y itself
   } else if (work_host_) {
     void* hp = nullptr;
-    const std::size_t hb = static_cast<std::size_t>(orb_.nsph) * aux_.nsph * ncol * sizeof(double);
+    const std::size_t hb = static_cast<std::size_t>(orb_.nsph) * naux_eff_ * ncol * sizeof(double);
     if (gpuMallocHost(&hp, hb) != gpuSuccess || !hp)
       throw std::runtime_error("gto: cannot pin " + std::to_string(hb / 1073741824.0) +
                                " GiB of host memory for the B Y cache");
     by_ = static_cast<double*>(hp);
     by_host_ = true;
   } else {
-    by_ = dev_.arena().alloc<double>(static_cast<i64>(orb_.nsph) * aux_.nsph * ncol);
+    by_ = dev_.arena().alloc<double>(static_cast<i64>(orb_.nsph) * naux_eff_ * ncol);
   }
   by_cap_ = ncol;
 }
 
 void GtoDf::set_exchange_right(const double* y, int ncol) {
-  const int ns = orb_.nsph, nau = aux_.nsph;
+  const int ns = orb_.nsph, nau = naux_eff_;
   const i64 blk = static_cast<i64>(ns) * nau;
   reserve_exchange_right(ncol);
   LDFT_REQUIRE(ncol <= by_cap_, "gto: exchange_right factor of " << ncol << " columns, room for " << by_cap_);
@@ -822,7 +864,7 @@ void GtoDf::set_exchange_right(const double* y, int ncol) {
 void GtoDf::exchange_right_single(const double* x, int nset, double* k) {
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
-  const int ns = orb_.nsph, nau = aux_.nsph, nc = by_cols_;
+  const int ns = orb_.nsph, nau = naux_eff_, nc = by_cols_;
   const i64 ub = static_cast<i64>(ns) * pblk_, nn = static_cast<i64>(ns) * ns;
   float* u = ar.alloc<float>(ub * ns);
   const i64 nx = static_cast<i64>(ns) * nc * nset;
@@ -878,7 +920,7 @@ void GtoDf::exchange_right(const double* x, int nset, double* k, bool anti) {
   } else if (k_single_) {
     exchange_right_single(x, nset, k);
   } else {
-  const int ns = orb_.nsph, nau = aux_.nsph, nc = by_cols_;
+  const int ns = orb_.nsph, nau = naux_eff_, nc = by_cols_;
   const i64 ub = static_cast<i64>(ns) * pblk_, nn = static_cast<i64>(ns) * ns;
   double* u = ar.alloc<double>(ub * ns);
   double* bys[2] = {nullptr, nullptr};
@@ -1204,7 +1246,7 @@ void GtoDf::ensure_pipe() {
 
 void GtoDf::by_fetch_issue(int p0, double* slot, int s) {
   auto cs = static_cast<gpuStream_t>(copy_stream_);
-  const int pb = std::min(pblk_, aux_.nsph - p0);
+  const int pb = std::min(pblk_, naux_eff_ - p0);
   const std::size_t bytes = static_cast<std::size_t>(orb_.nsph) * pb * by_cols_ * sizeof(double);
   LDFT_CUDA(gpuStreamWaitEvent(cs, static_cast<gpuEvent_t>(pev_[2 + s]), 0));
   LDFT_CUDA(gpuMemcpyAsync(slot, by_ + static_cast<i64>(p0) * orb_.nsph * by_cols_, bytes, gpuMemcpyHostToDevice, cs));
@@ -1250,7 +1292,7 @@ void GtoDf::perm_block(const double* t, double* a, int p0, int pb, int oc) {
 }
 
 void GtoDf::co_aux(const double* co, int oc, double* a) {
-  const int ns = orb_.nsph, nau = aux_.nsph;
+  const int ns = orb_.nsph, nau = direct_ ? aux_.nsph : naux_eff_;
   if (direct_) {
     // (P|mn) co_no via the symmetry of (P|mn) in m, n: full^T co with rows (m, p)
     raw_pass("direct", 8.0 * ns * oc, [&](int p0, int pb, const double* full, double* t) {
@@ -1349,11 +1391,11 @@ void GtoDf::direct_exchange(const double* x, int nset, const double* y, int ncol
 
 void GtoDf::exchange_local(const double* l, int nocc, const std::vector<int>& noff, const std::vector<int>& nidx,
                            const std::vector<int>& ooff, double* k) {
-  LDFT_REQUIRE(!direct_ && nd_ == aux_.nsph, "gto: localized exchange needs B stored on the device");
+  LDFT_REQUIRE(!direct_ && nd_ == naux_eff_, "gto: localized exchange needs B stored on the device");
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
   PhaseTimer pt(dev_, "klocal");
-  const int ns = orb_.nsph, nau = aux_.nsph, ng = static_cast<int>(ooff.size()) - 1;
+  const int ns = orb_.nsph, nau = naux_eff_, ng = static_cast<int>(ooff.size()) - 1;
   const i64 nn = static_cast<i64>(ns) * ns;
   // AO -> shell, shell -> AO range, shell pair partners (the screened pair list)
   const bool cart = orb_.nsph == orb_.ncart;
