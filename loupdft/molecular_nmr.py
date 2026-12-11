@@ -400,6 +400,7 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     if mol.spin != 0 or getattr(mf.mo_coeff, "ndim", 2) != 2:
         raise NotImplementedError("GIAO shielding of closed-shell (restricted) mean fields only")
     native = getattr(mf, "fit", None) is not None and hasattr(mf, "x_scale")
+    use_cosx = native and getattr(mf, "k_method", None) == "cosx"
     if giao_2e is None:
         giao_2e = "df" if (native or getattr(mf, "with_df", None) is not None) else "exact"
     xp = _xp(mf.mo_coeff)
@@ -447,6 +448,8 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     else:
         timings["vxc_giao"] = 0.0
     if native and giao_2e == "df":
+        # Field-derivative GIAO J^(1), K^(1) (called once per NMR) stays on dense DF even when k_method == "cosx";
+        # SCF and CPHF exchange use COSX when enabled.
         t1 = time.perf_counter()
         vj, vk = mf.fit.giao_jk(Co)
         timings["jk_giao"] = time.perf_counter() - t1
@@ -468,12 +471,21 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     rhs = Cv.T @ h1 @ Co - (Cv.T @ s1 @ Co) * eo[None, None, :]
     if hyb != 0:
         if native:  # d1oo = (-2 Co S1oo) Co^T
-            mf.fit.set_k_right(Co)
-            mf.fit.set_k_single(cphf_single)
-            try:
-                k1 = mf.fit.get_k_right([-2.0 * Co @ s1oo[x] for x in range(3)])
-            finally:
-                mf.fit.set_k_single(False)
+            if use_cosx:
+                # d1oo is antisymmetric: (-Co S1oo) Co^T - Co (-Co S1oo)^T = -2 Co S1oo Co^T
+                mf.fit.set_k_snk_right(Co)
+                mf.fit.set_k_single(cphf_single)
+                try:
+                    k1 = mf.fit.get_k_snk_right([-Co @ s1oo[x] for x in range(3)], anti=True)
+                finally:
+                    mf.fit.set_k_single(False)
+            else:
+                mf.fit.set_k_right(Co)
+                mf.fit.set_k_single(cphf_single)
+                try:
+                    k1 = mf.fit.get_k_right([-2.0 * Co @ s1oo[x] for x in range(3)])
+                finally:
+                    mf.fit.set_k_single(False)
         else:
             k1 = _get_k(mf, d1oo, xp)
         rhs = rhs + (Cv.T @ (-0.5 * hyb * k1) @ Co)
@@ -488,6 +500,8 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
         if not native:
             return _get_k(mf, d1_of(u), xp)
         # d1 = A Co^T - Co A^T, A = 2 Cv u_x: K[d1] = M - M^T, M = sum_P (B_P A)(B_P Co)^T (B Co cached)
+        if use_cosx:
+            return mf.fit.get_k_snk_right([2.0 * Cv @ u[x] for x in range(3)], anti=True)
         return mf.fit.get_k_right([2.0 * Cv @ u[x] for x in range(3)], anti=True)
 
     def apply_a(u):

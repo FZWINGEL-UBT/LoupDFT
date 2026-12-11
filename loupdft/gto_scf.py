@@ -26,7 +26,7 @@ class NativeRKS:
     def __init__(self, mol, xc="pbe0", auxbasis="def2-universal-jkfit", grid_level=3, conv_tol=1e-10,
                  max_cycle=100, verbose=False, conv_tol_grad=None, coarse_grid_level=None, coarse_switch=1e-4,
                  single_switch=None, level_shift=0.0, damping=0.0, damp_cycles=0, diis_space=8, diis_start=1,
-                 k_local=None):
+                 k_local=None, k_method=None, cosx_grid_level=None):
         key = xc.lower().replace(" ", "")
         if key not in FUNCTIONALS:
             raise NotImplementedError(f"functional {xc} (native: {', '.join(FUNCTIONALS)})")
@@ -51,6 +51,20 @@ class NativeRKS:
         # cycle (FP32 in the single phase), instead of K_ref + the single-precision change (env LOUPDFT_GTO_LOCAL_K)
         env_kl = os.environ.get("LOUPDFT_GTO_LOCAL_K")
         self.k_local = k_local if k_local is not None else (float(env_kl) if env_kl else None)
+        # opt-in exchange method: None / "df" (default, bit-identical) or "cosx" (seminumerical sn-K;
+        # env LOUPDFT_GTO_K=cosx, grid level env LOUPDFT_GTO_COSX_GRID, default level 1)
+        env_km = os.environ.get("LOUPDFT_GTO_K")
+        km = k_method if k_method is not None else (env_km.strip().lower() if env_km else None)
+        if km not in (None, "", "df", "cosx"):
+            raise ValueError(f"k_method must be None, 'df', or 'cosx' (got {km!r})")
+        self.k_method = "cosx" if km == "cosx" else None
+        env_cg = os.environ.get("LOUPDFT_GTO_COSX_GRID")
+        if cosx_grid_level is not None:
+            self.cosx_grid_level = cosx_grid_level
+        elif env_cg:
+            self.cosx_grid_level = int(env_cg)
+        else:
+            self.cosx_grid_level = 1
         # after the single phase: K = K(C_r) (double, once) + single-precision K of the change (see _k_of)
         self._kref = None
         self._kref_pending = False
@@ -87,13 +101,38 @@ class NativeRKS:
         self.h = mol.intor_symmetric("int1e_kin") + mol.intor_symmetric("int1e_nuc")
         if mol.has_ecp():
             self.h = self.h + mol.intor_symmetric("ECPscalar")
-        self.timings.update(grid=t1 - t0, df_build=t2 - t1, int1e=time.perf_counter() - t2)
+        t3 = time.perf_counter()
+        self._on_cosx_grid = None
+        self.coarse_cosx_grids = None
+        if self.k_method == "cosx" and self.hyb != 0:
+            self.cosx_grids = dft.gen_grid.Grids(mol)
+            if isinstance(self.cosx_grid_level, tuple):
+                self.cosx_grids.atom_grid = self.cosx_grid_level
+            else:
+                self.cosx_grids.level = int(self.cosx_grid_level)
+            self.cosx_grids.build()
+            if (self.kind is not None and self.coarse_grids is not None
+                    and isinstance(self.cosx_grid_level, int) and self.cosx_grid_level > 0):
+                if self.coarse_grid_level == 0:
+                    self.coarse_cosx_grids = self.coarse_grids
+                else:
+                    self.coarse_cosx_grids = dft.gen_grid.Grids(mol)
+                    self.coarse_cosx_grids.level = 0
+                    self.coarse_cosx_grids.build()
+            self._use_cosx_grid(self.coarse_cosx_grids or self.cosx_grids)
+            self.timings["snk_build"] = time.perf_counter() - t3
+        self.timings.update(grid=t1 - t0, df_build=t2 - t1, int1e=t3 - t2)
         return self
 
     def _use_grid(self, g):
         if self._on_grid is not g:
             self.fit.set_grid(g.coords, g.weights)
             self._on_grid = g
+
+    def _use_cosx_grid(self, g):
+        if self._on_cosx_grid is not g:
+            self.fit.set_snk_grid(g.coords, g.weights, s_exact=self.s)
+            self._on_cosx_grid = g
 
     def get_veff(self, mo_coeff, mo_occ):
         """(V_eff, E_two-electron + E_xc) of the occupied orbitals."""
@@ -109,10 +148,18 @@ class NativeRKS:
         """(V_eff, E_two-electron + E_xc) of D = co co^T."""
         dm = co @ co.T
         if self.hyb != 0:
-            # J after K: with B partly in host memory J rides on K's pass over it (defer_j / take_j)
-            self.fit.defer_j(dm)
-            k = self._k_of(co)
-            j = self.fit.take_j()
+            if self.k_method == "cosx":
+                j = self.fit.get_j(dm)
+                tk = time.perf_counter()
+                k = self._k_of(co)
+                self.timings["k_time"] = self.timings.get("k_time", 0.0) + (time.perf_counter() - tk)
+            else:
+                # J after K: with B partly in host memory J rides on K's pass over it (defer_j / take_j)
+                self.fit.defer_j(dm)
+                tk = time.perf_counter()
+                k = self._k_of(co)
+                self.timings["k_time"] = self.timings.get("k_time", 0.0) + (time.perf_counter() - tk)
+                j = self.fit.take_j()
         else:
             j = self.fit.get_j(dm)
         veff = j.copy()
@@ -148,6 +195,26 @@ class NativeRKS:
         (B C_r cached); later ones align co to C_r (co U, U the polar factor of co^T S C_r: the same density),
         Delta = co U - C_r, and add K(Delta, C_r) + its transpose + K(Delta, Delta) in single precision: errors
         ~1e-7 |Delta| instead of ~1e-7 |K|."""
+        if self.k_method == "cosx":
+            if self._kref_pending and co.shape[1] == self.mol.nelectron // 2:
+                self._kref_pending = False
+                self.fit.set_k_single(False)
+                k = self.fit.get_k_snk_factors(co)
+                self._kref = (co.copy(), k)
+                return k
+            if self._kref is None or co.shape != self._kref[0].shape:
+                return self.fit.get_k_snk_factors(co)
+            cr, kref = self._kref
+            w, _, vt = np.linalg.svd(co.T @ self.s @ cr)
+            d = co @ (w @ vt) - cr
+            # (cr + d)(cr + d)^T - cr cr^T = d (cr + d/2)^T + (cr + d/2) d^T: one COSX pass
+            self.fit.set_k_single(True)
+            try:
+                m = self.fit.get_k_snk_factors(d, cr + 0.5 * d)
+                k = kref + m + m.T
+            finally:
+                self.fit.set_k_single(False)
+            return k
         if self.k_local and self.fit.b_device_cols >= self.fit.naux and not self.fit.direct:
             return self.fit.get_k_local(co, self.k_local)
         if self._kref_pending and co.shape[1] == self.mol.nelectron // 2:
@@ -189,6 +256,9 @@ class NativeRKS:
         occ[:nocc] = 2.0
         if dm0 is None:
             dm0 = scf.hf.init_guess_by_minao(mol)
+        single = self.single_switch is not None
+        if self.k_method == "cosx" and single:
+            self.fit.set_k_single(True)
         # orbitals of the guess density's full Fock matrix
         e, c = self._diag(self.h + self.get_veff_dm(dm0)[0])
         enuc = mol.energy_nuc()
@@ -197,7 +267,6 @@ class NativeRKS:
         self.converged = False
         self.coarse_cycles = 0
         self.single_cycles = 0
-        single = self.single_switch is not None
         self.fit.set_k_single(single)
         self._kref, self._kref_pending = None, False
         self._vref, self._vref_pending = None, False
@@ -219,6 +288,8 @@ class NativeRKS:
                 # to the target grid / double-precision K: rebuild this Fock matrix, restart DIIS
                 if to_grid:
                     self._use_grid(self.grids)
+                    if self.k_method == "cosx" and self.hyb != 0:
+                        self._use_cosx_grid(self.cosx_grids)
                     self.coarse_cycles = it
                 if to_double or (single and errn < self.single_switch):
                     single = False
