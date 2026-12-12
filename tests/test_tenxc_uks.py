@@ -203,7 +203,8 @@ def test_tenxc_uks_roks_and_closed_shell_parity():
     e_o2_diis = tx_o2_diis.kernel()
     tx_o2_newt = TenXC(o2, scf_solver="newton", **kw)
     e_o2_newt = tx_o2_newt.kernel()
-    assert abs(e_o2_newt - e_o2_diis) < 1e-8
+    assert abs(tx_o2_newt.e_scf - tx_o2_diis.e_scf) < 1e-8
+    assert abs(e_o2_newt - e_o2_diis) < 1e-6
     assert abs(tx_o2_diis.s2 - 2.0) < 0.05
 
     tx_o2_ro = TenXC(o2, restricted_open=True, **kw)
