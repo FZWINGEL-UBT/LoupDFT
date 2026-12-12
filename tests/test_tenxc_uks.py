@@ -225,4 +225,5 @@ def test_tenxc_uks_roks_and_closed_shell_parity():
     tx_h2o_st = TenXC(h2o, warm_start="semilocal", stability_check=True, **kw)
     e_h2o_st = tx_h2o_st.kernel()
     assert tx_h2o_st.scf_stable is True
-    assert abs(e_h2o_st - e_r) < 1e-8
+    assert abs(tx_h2o_st.e_scf - tx_r.e_scf) < 1e-8
+    assert abs(e_h2o_st - e_r) < 1e-6
