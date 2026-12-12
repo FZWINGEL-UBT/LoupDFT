@@ -1049,6 +1049,8 @@ def test_tenxc_stage0_knobs_semicanonical_rifit_core():
     assert abs(tx_sc.e_base - tx_ref.e_base) < 1e-10
     assert abs(tx_sc.e_c_rse - tx_ref.e_c_rse) < 1e-10
     assert abs(tx_sc.e_c_sr_os - tx_ref.e_c_sr_os) > 1e-4
+    # Re-running kernel() after SCF DF release for auxbasis_corr must rebuild cleanly and match.
+    assert abs(tx_sc.kernel() - e_sc) < 1e-12
 
 
 class _null_ctx:

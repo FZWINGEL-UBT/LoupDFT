@@ -972,7 +972,16 @@ class TenXC:
         fit_corr_full = self.fit_j
         owned_corr_fits = []
         if self.auxmol_corr is not None:
+            # Release SCF DF fits and grid buffers before allocating separate correlation fits
+            # so large dimers stay well within GPU stored-B VRAM budgets.
+            from ._lib import release_cached_devices
             from .gto import DensityFit
+            fit_corr_lr = None
+            fit_corr_full = None
+            self.__dict__.pop("fit_lr", None)
+            self.__dict__.pop("fit_j", None)
+            self._on_grid = None
+            release_cached_devices()
             t_cf0 = time.perf_counter()
             aux_corr_lr = prune_auxmol_lr(self.auxmol_corr, self.omega, self.lr_prune)
             fit_corr_lr = DensityFit(self.mol, aux_corr_lr, fit_method="dense", gpus=self._fit_gpus, omega=self.omega,
@@ -1014,18 +1023,24 @@ class TenXC:
                     mp2_mode = 3
 
                 if self.sr_mp2_mode == "sr_cross":
-                    if self.auxmol_corr is not None:
-                        from .gto import DensityFit
-                        t_cf1 = time.perf_counter()
-                        fit_corr_full = DensityFit(self.mol, self.auxmol_corr, fit_method="dense",
-                                                   gpus=self._fit_gpus, omega=0.0, grid_gib=0.0, _require_stored=True)
-                        owned_corr_fits.append(fit_corr_full)
-                        self.timings["df_corr_full_build"] = time.perf_counter() - t_cf1
                     t_sr0 = time.perf_counter()
                     if self.mp2_exact or self.kappa > 0.0 or xmode != 0:
                         ec_os_lr, ec_ss_lr, _ = response("os_lr", fit_corr_lr, u_nodes, u_weights, mp2_mode, mp2_slices)
                     else:
                         ec_os_lr, ec_ss_lr = self.e_c_os_lr, 0.0
+                    t_sr_lr = time.perf_counter()
+                    if self.auxmol_corr is not None:
+                        from ._lib import release_cached_devices
+                        from .gto import DensityFit
+                        owned_corr_fits.clear()
+                        fit_corr_lr = None
+                        release_cached_devices()
+                        t_cf1 = time.perf_counter()
+                        fit_corr_full = DensityFit(self.mol, self.auxmol_corr, fit_method="dense",
+                                                   gpus=self._fit_gpus, omega=0.0, grid_gib=0.0, _require_stored=True)
+                        owned_corr_fits.append(fit_corr_full)
+                        self.timings["df_corr_full_build"] = time.perf_counter() - t_cf1
+                    t_sr_full0 = time.perf_counter()
                     ec_os_full, ec_ss_full, sr_t = response("os_full", fit_corr_full, u_nodes, u_weights, mp2_mode,
                                                             mp2_slices)
                     t_sr1 = time.perf_counter()
@@ -1036,7 +1051,7 @@ class TenXC:
                     self.e_c_sr_os = self.c_sr_os * (ec_os_full - ec_os_lr)
                     self.e_c_sr_ss = self.c_sr_ss * (ec_ss_full - ec_ss_lr)
                     self.timings["df_sr_build"] = 0.0
-                    self.timings["sr_mp2_total"] = t_sr1 - t_sr0
+                    self.timings["sr_mp2_total"] = (t_sr_lr - t_sr0) + (t_sr1 - t_sr_full0)
                     for k, v in sr_t.items():
                         if k != "ec_os_mp2":
                             self.timings[f"sr_mp2_{k}"] = v
@@ -1047,7 +1062,8 @@ class TenXC:
                     from .gto import DensityFit
                     owned_corr_fits.clear()
                     fit_corr_lr = None
-                    del self.fit_lr
+                    fit_corr_full = None
+                    self.__dict__.pop("fit_lr", None)
                     release_cached_devices()
                     t_sr0 = time.perf_counter()
                     aux_sr = self.auxmol_corr if self.auxmol_corr is not None else self.auxmol_sr
@@ -1077,6 +1093,9 @@ class TenXC:
             fit_corr_lr = None
             fit_corr_full = None
             owned_corr_fits.clear()
+            if self.auxmol_corr is not None:
+                from ._lib import release_cached_devices
+                release_cached_devices()
 
         self.e_base = e_base
         rse_used = self.e_c_rse_resum if self.rse_mode == "resum" else self.e_c_rse
