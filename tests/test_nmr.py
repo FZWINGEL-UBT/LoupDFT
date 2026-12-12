@@ -51,12 +51,14 @@ def _quartz_system(ecut, kpts):
 
 
 @pytest.mark.slow
-def test_nmr_gpu_matches_reference():
-    """One k-point at a low cutoff: every term of the GPU module against the dense NumPy reference."""
+@pytest.mark.parametrize("kpoint", [(1 / 6, 1 / 6, 1 / 6), (0., 0., 0.)])
+def test_nmr_gpu_matches_reference(kpoint):
+    """The dense reference differentiates the projectors by central differences,
+    including the nonzero p-channel velocity at k+G=0."""
     from loupdft.pyref.nmr import NmrReference
     from loupdft.pyref.upf import read_upf
 
-    ecut, k = 10.0, np.array([[1 / 6, 1 / 6, 1 / 6]])
+    ecut, k = 10.0, np.array([kpoint])
     with _quartz_system(ecut, k) as s:
         s.scf(scf_etol=1e-12, scf_rtol=1e-10, scf_max_iter=150)
         g = s.nmr(q=0.01)
@@ -123,7 +125,8 @@ def test_nmr_symmetric_wedge_matches_full_mesh():
         mean = 0.5 * (full[t][0] + full[t][1])
         np.testing.assert_allclose(sym[t][0], mean, atol=2e-3, err_msg=t)
         np.testing.assert_allclose(sym[t][1], mean, atol=2e-3, err_msg=t)
-    np.testing.assert_allclose(np.diag(sym["total"][0]), 176.71, atol=0.05)  # isotropic (Td site)
+    # Mean trace/3 from NmrReference on the eight weighted k-points (central-difference velocity).
+    np.testing.assert_allclose(np.diag(sym["total"][0]), 176.81669, atol=0.05)  # isotropic (Td site)
     np.testing.assert_allclose(sym["chi_pgv"], full["chi_pgv"], atol=1e-9)  # chi 2.5e-5, off-diagonal noise 2e-11
 
 

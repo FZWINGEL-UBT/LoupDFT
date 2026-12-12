@@ -346,6 +346,13 @@ void NonlocalProjectors::gradient_table(const AtomList& atoms, c64* out) const {
       const double c = rad / ql, dc = (drad - l * rad / q) / ql;
       const int lm = p_lm[p];
       for (int a = 0; a < 3; ++a) df[a] = dc * qv[a] / q * y[lm] + c * dy[3 * lm + a];
+    } else if (l == 1) {
+      // The GIPAW velocity needs the derivative, not the value, at Gamma.
+      // j_1(qr) = qr/3 + O(q^3), so beta_1(q) Y_1m = beta'_1(0) R_1m
+      // to first order. Dropping this term makes the CG RHS jump at q=0.
+      double dy[12];
+      solid_harmonics_grad(1, 0.0, 0.0, 0.0, dy);
+      for (int a = 0; a < 3; ++a) df[a] = drad * dy[3 * p_lm[p] + a];
     }
     const int at = p_atom[p];
     double sn, cs;
