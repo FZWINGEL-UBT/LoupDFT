@@ -70,6 +70,36 @@ void dots(const Device& dev, i64 nvec, int npw, const c64* a, i64 sa, const c64*
     }, im);
 }
 
+// Nonlocal part of H - eps S, shared by inner CG and the double residual.
+// GIPAW uses one spin, full complex waves and the SCF's screened D. Both
+// products reuse B^H x (Yates, Pickard & Mauri, PRB 76, 024401, 2007).
+template <class R>
+void add_shifted_projectors(Device& dev, const NonlocalProjectors& nl, int nkc, int nv, int npw,
+                            const double* shift, const Cplx<R>* x, Cplx<R>* out, Cplx<R> scale) {
+  const int np = nl.nproj();
+  if (!np) return;
+  ScopedTimer tm(dev, "NMR CG: non-local (GEMM)");
+  ArenaScope scope(dev.arena());
+  using C = Cplx<R>;
+  const i64 vs = static_cast<i64>(npw) * nv, bs = static_cast<i64>(np) * nv;
+  const i64 nvec = static_cast<i64>(nkc) * nv;
+  const C* beta = nl.table<R>();
+  C* bp = dev.arena().alloc<C>(np * nvec);
+  C* dp = dev.arena().alloc<C>(np * nvec);
+  wave_gemm(dev, false, 'C', 'N', np, nv, npw, C{1, 0}, beta, npw, nl.table_stride(), x, npw, vs,
+            C{0, 0}, bp, np, bs, nkc);
+  nl.apply_d(bp, dp, nvec, nv);
+  if (nl.has_overlap()) {
+    C* qp = dev.arena().alloc<C>(np * nvec);
+    nl.apply_q(bp, qp, nvec, nv);
+    parallel_for(dev, np * nvec, [=] __device__(i64 i) {
+      dp[i] = dp[i] - qp[i] * static_cast<R>(shift[i / np]);
+    });
+  }
+  wave_gemm(dev, false, 'N', 'N', npw, nv, np, scale, beta, npw, nl.table_stride(), dp, np, bs,
+            C{1, 0}, out, npw, vs, nkc);
+}
+
 // Preconditioned CG, per vector, on Q^H (H - eps_v S) Q x = rhs with Q = 1 - P (S P)^H (P: the occupied states at
 // k + q, [nkc][stride pqs] of npw, S-orthonormal; sp = S P, the same pointer without an overlap), for the
 // nkc * nv vectors [nkc][nv][npw]: x stays S-orthogonal to P, the residuals in the dual space (1 - S P P^H).
@@ -82,10 +112,10 @@ int projected_pcg(Device& dev, Hamiltonian& hq, int nkc, int nv, int nocc, int n
                   Cplx<R>* r, Cplx<R>* z, Cplx<R>* p, Cplx<R>* ap, Cplx<R>* cbuf, double* pap,
                   double tol, int max_it, double& rmax) {
   using C = Cplx<R>;
-  const i64 vs = static_cast<i64>(nv) * npw, nvec = static_cast<i64>(nkc) * nv, n = nkc * vs;
+  const i64 vs = static_cast<i64>(nv) * npw;
+  i64 nvec = static_cast<i64>(nkc) * nv, n = nkc * vs;
   const C one{1, 0}, zero{0, 0}, mone{-1, 0};
   ArenaScope scope(dev.arena());
-  const bool ovl = sp != pq;
   // v -= a (b^H v): solutions (a, b) = (P, S P), residuals (S P, P)
   auto project2 = [&](const C* a, const C* b, C* v) {
     ScopedTimer tm(dev, "NMR CG: project (GEMM)");
@@ -108,33 +138,9 @@ int projected_pcg(Device& dev, Hamiltonian& hq, int nkc, int nv, int nocc, int n
     const double d = 0.25 + kin[kg] + fmax(0.0, mean[0] - d_shift[v]);
     return residual * static_cast<R>(1.0 / d);
   };
-  // GIPAW has one spin and full complex plane waves. Form B (D - eps q) B^H
-  // directly (Yates, Pickard & Mauri, PRB 76, 024401, 2007). Both overlap
-  // products share H's projector GEMMs. Keep their small scratch on the
-  // same stream until the solver exits, not a full S p per iteration.
-  const NonlocalProjectors& nl = hq.nonlocal();
-  const int np = nl.nproj();
-  const i64 bs = static_cast<i64>(np) * nv;
-  const C* beta = nl.table<R>();
-  C* bp = np ? dev.arena().alloc<C>(np * nvec) : nullptr;
-  C* dp = np ? dev.arena().alloc<C>(np * nvec) : nullptr;
-  C* qp = ovl ? dev.arena().alloc<C>(np * nvec) : nullptr;
   auto apply_a = [&](const C* in, C* out) {
     hq.apply_local(in, out, nv);
-    if (np) {
-      ScopedTimer tm(dev, "NMR CG: non-local (GEMM)");
-      wave_gemm(dev, false, 'C', 'N', np, nv, npw, one, beta, npw, nl.table_stride(), in, npw, vs,
-                zero, bp, np, bs, nkc);
-      nl.apply_d(bp, dp, nvec, nv);
-      if (ovl) {
-        nl.apply_q(bp, qp, nvec, nv);
-        parallel_for(dev, np * nvec, [=] __device__(i64 i) {
-          dp[i] = dp[i] - qp[i] * static_cast<R>(d_shift[i / np]);
-        });
-      }
-      wave_gemm(dev, false, 'N', 'N', npw, nv, np, one, beta, npw, nl.table_stride(), dp, np, bs,
-                one, out, npw, vs, nkc);
-    }
+    add_shifted_projectors(dev, hq.nonlocal(), nkc, nv, npw, d_shift, in, out, one);
     parallel_for(dev, n, [=] __device__(i64 i) { out[i] = out[i] - in[i] * static_cast<R>(d_shift[i / npw]); });
     project_res(out);
   };
@@ -156,6 +162,17 @@ int projected_pcg(Device& dev, Hamiltonian& hq, int nkc, int nv, int nocc, int n
     dev.download(rr_host.data(), rr, nvec * sizeof(double));
     double m = 0.0;
     for (double v : rr_host) m = std::isfinite(v) ? std::max(m, v) : INFINITY;
+    // Independent CG columns. With one k-point the live prefix is still
+    // contiguous for H and both projections. Keep the retired norms in
+    // rr_host for the stopping test, including the reported maximum.
+    // Reuse the occupied block's FFT plan rather than planning a new
+    // transform for each possible number of unconverged columns.
+    if (nkc == 1 && nv == 2 * nocc && std::all_of(rr_host.begin() + nocc, rr_host.end(),
+                                                  [=](double v) { return v <= tol * tol; })) {
+      nv = nocc;
+      nvec = nv;
+      n = nvec * npw;
+    }
     return std::sqrt(m);
   };
   dot(r, r, rr);
@@ -168,17 +185,17 @@ int projected_pcg(Device& dev, Hamiltonian& hq, int nkc, int nv, int nocc, int n
   while (it < max_it && rmax > tol) {
     apply_a(p, ap);
     dot(p, ap, pap);
-    parallel_for(dev, n, [=] __device__(i64 i) {
-      const i64 v = i / npw;
+    reduce_rows_tiled_k<1>(dev, nvec, npw, [=] __device__(i64 v, i64 g, double* acc) {
+      const i64 i = v * npw + g;
       const double al = (pap[v] > 0.0 && rr[v] > 0.0) ? rz[v] / pap[v] : 0.0;
       const R a = static_cast<R>(al);
       x[i] = x[i] + p[i] * a;
       const C ri = r[i] - ap[i] * a;
       r[i] = ri;
       z[i] = precondition(i, ri);
-    });
+      acc[0] += static_cast<double>(ri.re) * ri.re + static_cast<double>(ri.im) * ri.im;
+    }, rr);
     ++it;
-    dot(r, r, rr);
     rmax = residual_max();
     if (rmax <= tol || it == max_it) break;
     project(z);
@@ -490,14 +507,14 @@ NmrResult nmr_shielding(Device& dev, const NonlocalProjectors& nl, const double*
   // still holds a pass of min(nk, 4) k-points beside them: u_k+q ~ u_k + q du/dk with du/dk_i = y_i, and y
   // at k + q ~ y at k (same plane waves, same layout)
   c64* y0 = nullptr;
-  // and H_k y0, from the q = 0 pass's last double-precision residual: on the same plane waves H_k+q - H_k is the
-  // kinetic difference (diagonal) and that of the nonlocal projectors, so the shifted passes' first residual
-  // H_k+q y0 needs no double-precision transforms
+  // Cache only (T_k + V_local) y0 from the last double residual. The
+  // shifted basis has identical Miller indices. Only the kinetic diagonal
+  // changes, and we never have to undo the k projectors at each k+q.
   c64* hy0 = nullptr;
   {
     const double bytes = 16.0 * nk * nv0 * static_cast<double>(npw_k);
     const double room = static_cast<double>(ar.capacity() - ar.used()) - fixed;
-    // Every rank must be able to receive the completed H_k y0.
+    // Every rank must be able to receive the complete local image.
     const bool fits = opt.mixed && room - 2.0 * bytes > per_k * std::min(nk, 4);
     if (shifts_comm ? !shifts_comm->any(!fits) : fits) {
       y0 = ar.alloc<c64>(static_cast<i64>(nk) * nv0 * npw_k);
@@ -601,16 +618,6 @@ NmrResult nmr_shielding(Device& dev, const NonlocalProjectors& nl, const double*
       if (us) {
         nlq.set_dmat(dmat_host);
         nlq.set_qmat(nl.qmat());  // before the eigensolver is built
-      }
-      // the chunk's projectors at k on its own plane waves (the H_k y0 residual)
-      std::unique_ptr<PwBasis> bk;
-      std::unique_ptr<NonlocalProjectors> nlk;
-      if (!assist && hy0 && sh.s != 0 && (nkc != nk || (us && screened_d != nl.d_dmat()))) {
-        std::vector<Vec3> kk(basis.kfrac().begin() + k0, basis.kfrac().begin() + k0 + nkc);
-        bk = std::make_unique<PwBasis>(basis, PwBasis::Shifted{k0, kk});
-        bk->upload(dev);
-        nlk = std::make_unique<NonlocalProjectors>(dev, *bk, tables, species, atoms);
-        if (us) nlk->set_dmat(dmat_host);  // the SCF's screened D, as at k + q
       }
       Hamiltonian hq(dev, wq_fft, nlq, 1);
       hq.set_potential(veff);
@@ -788,13 +795,21 @@ NmrResult nmr_shielding(Device& dev, const NonlocalProjectors& nl, const double*
       const i64 ps = static_cast<i64>(nocc) * nproj;
       c64 *P = nullptr, *QP = nullptr;
       const i64 nvec = static_cast<i64>(nkc) * nv;
-      double* d_shift = ar.alloc<double>(nvec);
+      // Deep bands usually converge first. For a single shifted k-point
+      // pair its two transverse columns per band, highest energy first,
+      // during the precision conversion. The full response stays in field
+      // order. Only the inner corrections need the permuted eigenvalues.
+      const bool pair_bands = opt.mixed && sh.s != 0 && nkc == 1;
+      const i64 shift_count = pair_bands ? 2 * nvec : nvec;
+      double* d_shift = ar.alloc<double>(shift_count);
       {
-        std::vector<double> sh_host(nvec);
+        std::vector<double> sh_host(shift_count);
         for (int j = 0; j < nkc; ++j)
           for (int d = 0; d < nd; ++d)
             std::copy_n(eps.data() + static_cast<i64>(k0 + j) * nbands, nocc, sh_host.data() + static_cast<i64>(j) * nv + d * nocc);
-        dev.upload(d_shift, sh_host.data(), nvec * sizeof(double));
+        if (pair_bands)
+          for (int v = 0; v < nv; ++v) sh_host[nvec + v] = sh_host[nocc - 1 - v / 2];
+        dev.upload(d_shift, sh_host.data(), shift_count * sizeof(double));
       }
       if (nproj) {
         // P = B_k^H u and its nd projector derivatives, times exp(i q.r_a);
@@ -863,9 +878,10 @@ NmrResult nmr_shielding(Device& dev, const NonlocalProjectors& nl, const double*
       c64* local = y + off;
       c64* hy = hy0 && sh.s == 0 ? hy0 + static_cast<i64>(k0) * vs : nullptr;
       c64* r = ar.alloc<c64>(us && team ? nkc * vs : size);  // also L_R Q_R
-      c64* z = ar.alloc<c64>(size);
-      c64* p = !opt.mixed || us ? ar.alloc<c64>(size) : nullptr;
-      c64* ap = ar.alloc<c64>(size);
+      const bool double_cg = !opt.mixed || (us && sh.s == 0);
+      c64* z = double_cg ? ar.alloc<c64>(size) : nullptr;
+      c64* p = double_cg ? ar.alloc<c64>(size) : nullptr;
+      c64* ap = double_cg ? ar.alloc<c64>(size) : nullptr;
       c64* cbuf = ar.alloc<c64>(cnt * nocc);
       double* d_a = ar.alloc<double>(cnt);
       auto project2 = [&](const c64* a, const c64* b, c64* x) {
@@ -881,23 +897,25 @@ NmrResult nmr_shielding(Device& dev, const NonlocalProjectors& nl, const double*
       const double* kin_q = bq.d_kin();
       // y = Q y_k of the q = 0 pass when it is kept (else 0); then rounds of: the residual
       // r = -Q b - Q (H - eps) y in double precision, a correction from PCG in single precision to a
-      // 1e-6 reduction (iterative refinement; opt.mixed: one round for a shifted pass from H_k y0), else PCG in
+      // 1e-6 reduction (iterative refinement; usually one round for a warm shifted pass), else PCG in
       // double to cg_tol.
       const bool warm = y0 && sh.s != 0;
       if (warm) {
-        // Gather the transverse blocks from the full q=0 cache. Keep the unprojected
-        // state in r until the first residual, and its H_k image in ap.
+        // The cached residual uses unprojected y0: Q^H (H - eps S) P
+        // vanishes up to the occupied eigensolver residual. Apply Q once
+        // to y0 + correction instead of projecting the start as well.
         const i64 width = static_cast<i64>(nocc) * npw_k;
+        const double* kin_k = basis.d_kin() + static_cast<i64>(k0) * npw_k;
         parallel_for(dev, nkc * vs, [=] __device__(i64 i) {
           const i64 block = i / width;
           const i64 src = i + (3LL * k0 + block / 2 + (block % 2 >= skip)) * width;
           y[i] = y0[src];
           if (hy0) {
-            r[i] = y[i];
-            ap[i] = hy0[src];
+            const i64 kg = (block / 2) * npw_q + i % npw_q;
+            r[i] = hy0[src] + y[i] * (kin_q[kg] - kin_k[kg]);
           }
         });
-        project(y);
+        if (!hy0) project(y);
       } else if (cols) {
         dev.zero(local, size * sizeof(c64));
       }
@@ -929,7 +947,7 @@ NmrResult nmr_shielding(Device& dev, const NonlocalProjectors& nl, const double*
                                 double tol, int limit, double& residual) {
         int steps = 0;
         if (cols)
-          steps = projected_pcg<R>(dev, hq, nkc, cols, nocc, npw_q, occ, socc, pqs, shifts,
+          steps = projected_pcg<R>(dev, hq, nkc, cols, nocc, npw_q, occ, socc, pqs, pair_bands ? d_shift + nvec : shifts,
                                    x, rhs, zz, pp, aa, coef, d_a, tol, limit, residual);
         if (team) {
           double maxima[] = {double(steps), residual};
@@ -948,43 +966,22 @@ NmrResult nmr_shielding(Device& dev, const NonlocalProjectors& nl, const double*
       int it = 0;
       double rmax = 0.0;
       std::vector<double> rr(opt.mixed ? cnt : 0);
+      auto response_index = [=] __device__(i64 i) {
+        if (!pair_bands) return i;
+        const i64 v = i / npw_q;
+        return ((v % 2 + 1) * nocc - 1 - v / 2) * npw_q + i % npw_q;
+      };
       for (int round = 0;; ++round) {
         const bool have_y = warm || round > 0;
-        if (have_y && warm && round == 0 && hy0) {
-          // Q (H_k+q - eps) Q y0 = Q (H_k+q - eps) y0 up to the k+q states' residual times their overlap with
-          // y0 (O(q)); H_k+q y0 = H_k y0 + (T_k+q - T_k) y0 + (V_nl,k+q - V_nl,k) y0; with an overlap the
-          // eps S_k+q y0 part from the k+q projections (no transforms either)
-          ScopedTimer tm(dev, "NMR CG: residual from H_k y0");
-          const c64* y0c = r;
-          const double* kin_k = basis.d_kin() + static_cast<i64>(k0) * npw_k;
-          const double* kq_ = kin_q;
-          const double* shf = d_shift;
-          const int npq = npw_q, nvv = nv;
-          parallel_for(dev, nkc * vs, [=] __device__(i64 i) {
-            const i64 v = i / npq;
-            const int g = static_cast<int>(i % npq);
-            const int j = static_cast<int>(v / nvv);
-            const double dt = kq_[static_cast<i64>(j) * npq + g] - kin_k[static_cast<i64>(j) * npq + g];
-            ap[i] = ap[i] + y0c[i] * (us ? dt : dt - shf[v]);
-            z[i] = y0c[i] * -1.0;
-          });
-          hq.add_projectors(nlq, y0c, ap, nv);
-          hq.add_projectors(nlk ? *nlk : nl, z, ap, nv);
-          if (us) {
-            hq.apply_s(y0c, z, nv);
-            const c64* sy = z;
-            parallel_for(dev, nkc * vs, [=] __device__(i64 i) { ap[i] = ap[i] - sy[i] * shf[i / npq]; });
-          }
-          parallel_for(dev, size, [=] __device__(i64 i) { r[i] = (bloc[i] + bnl[i]) * -1.0 - ap[i]; });
-        } else if (have_y && cols) {
-          ScopedTimer tm(dev, "NMR CG: double residual");
-          c64* hloc = hy ? hy + off : ap;
-          hq.apply(local, hloc, cols);
-          if (us) hq.apply_s(local, z, cols);
-          const c64* sy = us ? z : local;
+        const bool cached = warm && round == 0 && hy0;
+        if (have_y && cols) {
+          ScopedTimer tm(dev, cached ? "NMR CG: cached residual" : "NMR CG: double residual");
+          c64* hloc = hy ? hy + off : r;
+          if (!cached) hq.apply_local(local, hloc, cols);
           parallel_for(dev, size, [=] __device__(i64 i) {
-            r[i] = (bloc[off + i] + bnl[off + i]) * -1.0 - (hloc[i] - sy[i] * shifts[i / npw_q]);
+            r[i] = (bloc[off + i] + bnl[off + i]) * -1.0 - (hloc[i] - local[i] * shifts[i / npw_q]);
           });
+          add_shifted_projectors(dev, nlq, nkc, cols, npw_q, shifts, local, r, kMinusOne);
         } else {
           parallel_for(dev, size, [=] __device__(i64 i) { r[i] = (bloc[off + i] + bnl[off + i]) * -1.0; });
         }
@@ -1003,10 +1000,12 @@ NmrResult nmr_shielding(Device& dev, const NonlocalProjectors& nl, const double*
         if (team) rmax = team->allreduce(rmax, Comm::Op::Max);
         if (!std::isfinite(rmax) || rmax <= cg_tol || it >= opt.cg_max_iter) {
           if (hy && !have_y && cols) dev.zero(hy + off, size * sizeof(c64));
+          if (cached) project(local);  // the start already satisfied the tolerance
           break;
         }
         parallel_for(dev, size, [=] __device__(i64 i) {
-          rf[i] = c32{static_cast<float>(r[i].re), static_cast<float>(r[i].im)};
+          const c64 ri = r[response_index(i)];
+          rf[i] = c32{static_cast<float>(ri.re), static_cast<float>(ri.im)};
           ef[i] = c32{0.0f, 0.0f};
         });
         double rin = 0.0;
@@ -1017,7 +1016,8 @@ NmrResult nmr_shielding(Device& dev, const NonlocalProjectors& nl, const double*
         it += solve(pqf, spqf, ef, rf, zf, pf, apf, cbf, std::max(0.5 * cg_tol, inner * rmax),
                     std::min(80, opt.cg_max_iter - it), rin);
         parallel_for(dev, size, [=] __device__(i64 i) {
-          local[i] = local[i] + c64{static_cast<double>(ef[i].re), static_cast<double>(ef[i].im)};
+          const i64 j = response_index(i);
+          local[j] = local[j] + c64{static_cast<double>(ef[i].re), static_cast<double>(ef[i].im)};
         });
         project(local);
         if (!team || rank == 0) ++res.cg_rounds;

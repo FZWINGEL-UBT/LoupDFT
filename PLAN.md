@@ -3928,6 +3928,38 @@ to 1e-10 for ultrasoft and PAW. The full tensors, individual terms and
 residuals were checked. The GPU tests also cover q=0.001 and independent
 LOBPCG comparisons.
 
+### 15.8. Shifted Sternheimer response (12 Dec 2026)
+
+On the §15.7 Γ quartz case, all 144 transverse columns needed the first
+eight steps, but only four or five needed the last. The shifted solve can
+now finish on the occupied-block FFT batch once the other half meets the
+same residual tolerance. Keeping the local part of the unshifted Hamiltonian
+image avoids subtracting the old projectors for each shift. For 9,824 padded
+plane waves this also removes two 144-column complex-double scratch blocks
+(43.2 MiB per shifted solve, not a measured reduction in peak GPU memory).
+
+Matched A100-SXM4-40GB allocation against `3f7898ac27`, same inputs and
+tolerances as §15.7. Median repeat times in ms. Shifted CG is the longest
+sum of nonzero-shift solve times on any rank, measured separately from q=0
+on both builds. Response is `s.nmr()` wall time, excluding SCF.
+
+| GPUs | Shifted CG before | After | Response before | After |
+|---|---:|---:|---:|---:|
+| 3 | 22.34 | 19.69 | 89.40 | 86.67 |
+| 4 | 21.94 | 19.81 | 87.16 | 85.21 |
+
+Four GPUs: ABBA then BAAB, four repeats per fresh system, shifted time down
+11.5% and 9.6% respectively. Three GPUs: BAAB, three repeats per system.
+The unshifted solve alone took 19.6 ms on four GPUs. The fourth GPU does
+not add another independent shift. First-call times varied: 226.7→208.7 ms
+on four and 216.6→221.2 ms on three. No general first-call speedup claimed.
+
+Across 82 calls including nine-atom NC, ultrasoft and PAW quartz, maximum
+|Δtotal| 0.000231 ppm and |Δiso| 0.000121 ppm against the previous solver
+(one GPU for 27 atoms, four for nine). An independent double-precision
+recalculation of the 27-atom shifted residuals after the mixed corrections
+gave a maximum norm of 4.58e-8 for a 1e-7 target.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

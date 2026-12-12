@@ -196,8 +196,8 @@ divides the k-points. These paths require a closed-shell insulator with GIPAW da
 `System` for repeated responses: all ranks share its host projector tables, even when
 `table_cache=0` requests a fresh build for each call.
 
-Start with three GPUs for Γ. On 27-atom quartz, three and four A100s both took about 95 ms
-per repeated response, excluding SCF. The default `System(..., nmr=1, nmr_eig=1)` corrects
+Start with three GPUs for Γ. On 27-atom quartz the repeated response took 86.7 ms on three
+A100s and 85.2 ms on four, excluding SCF. The default `System(..., nmr=1, nmr_eig=1)` corrects
 each shifted occupied subspace on its own GPU, checks the residual in double precision and
 falls back to LOBPCG (`nmr_eig=0`). With one k-point, time reversal and at least three GPUs,
 `nmr_eig=2` can split the first correction across all ranks. This cost more than it saved in
@@ -217,7 +217,7 @@ Measure the actual system: setup and communication can outweigh the savings. For
     PYTHONPATH="$PWD:$PWD/tests" python tools/mgpu_bench.py run.json --gpus 1,2,4 --cases si216_gamma,si64_k,quartz_nmr
     PYTHONPATH="$PWD:$PWD/tests" python tools/mgpu_bench.py nmr.json --gpus 1,2,3 --cases quartz_gamma_nmr,quartz_nmr
 
-See `PLAN.md` §§15.4–15.7 for measurements and accuracy checks.
+See `PLAN.md` §§15.4–15.8 for measurements and accuracy checks.
 
 ### Cold r²SCAN starts on displaced Si216
 
