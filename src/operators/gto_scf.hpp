@@ -30,6 +30,8 @@ class GtoScf {
   void evaluate(Mode mode, bool coarse, double* metrics);
   void advance(bool restart, bool extrapolate, double damping, double shift);
   void finish(double* eps, double* c, double* k_time);
+  // Internal diagonalization helper; nvcc requires public device-lambda owners.
+  const double* recycled_occupied();
 
  private:
   void fock(const double* x, int columns, Mode mode);
@@ -44,6 +46,10 @@ class GtoScf {
   const double hybrid_, enuc_;
   const bool cosx_;
   const Thresholds thresholds_;
+  const int recycle_;
+  double* basis_ = nullptr;  // last complete eigensystem's orthonormal eigenvectors
+  double residual_, recycle_below_ = 1e-2;
+  int attempts_ = 0, accepted_ = 0;
   // Grid changes and the B Y cache allocate in dev_.arena() *during* a solve.
   // A separate stack lets us free all SCF storage before starting the response.
   Arena storage_;

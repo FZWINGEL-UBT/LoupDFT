@@ -31,61 +31,69 @@ void gemm(Device& dev, char ta, char tb, int m, int n, int k, double alpha, cons
   gemm_f64(dev, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
 }
 
-// C = A X for a tall A (rows x na, column-major, lda) and few columns (X: na x ncol, ldx): one thread per row,
-// a 4 x 8 register tile per thread, X tiled through shared memory (cuBLAS reaches about 40% of the FP64
-// peak on this shape: 4 x 4096 rows, 24 columns).
-constexpr int kSkinnyCols = 8, kSkinnyRows = 1, kSkinnyTile = 32, kSkinnyThreads = 128;
+// One contiguous run of grid points (or AO rows) per block. In particular the
+// pointwise projections need no integer division by a variable chunk size.
+template <class F>
+__global__ LDFT_HIP_BOUNDS(128) void matrix_kernel(int rows, int cols, F f) {
+  const i64 r = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (r >= rows) return;
+  for (i64 c = blockIdx.y; c < cols; c += gridDim.y) f(r, c, r + c * rows);
+}
 
-// each thread: kSkinnyRows rows (strided by the block's width, for coalescing) x kSkinnyCols columns
-__global__ __launch_bounds__(kSkinnyThreads) void skinny_kernel(const double* a, i64 lda, int rows, int na,
-                                                                 const double* x, int ldx, int ncol, double* c,
-                                                                 i64 ldc) {
-  __shared__ double xs[kSkinnyTile][kSkinnyCols];
-  const i64 r0 = static_cast<i64>(blockIdx.x) * kSkinnyThreads * kSkinnyRows + threadIdx.x;
-  const int c0 = blockIdx.y * kSkinnyCols;
-  double acc[kSkinnyRows][kSkinnyCols];
-#pragma unroll
-  for (int q = 0; q < kSkinnyRows; ++q)
-#pragma unroll
-    for (int j = 0; j < kSkinnyCols; ++j) acc[q][j] = 0.0;
+template <class F>
+void matrix_for(Device& dev, int rows, int cols, F f) {
+  if (!rows || !cols) return;
+  const dim3 grid((rows + 127LL) / 128, std::min(cols, 65535));
+  matrix_kernel<<<grid, 128, 0, dev.stream()>>>(rows, cols, f);
+  LDFT_CUDA(gpuGetLastError());
+}
+
+// C = A X for a tall A (4 n grid rows) and few columns. Schedule neighbouring
+// column tiles together so they can reuse the same patch of A in cache. Each
+// thread still contracts one row in increasing AO order.
+constexpr int kSkinnyTile = 32, kSkinnyThreads = 128;
+
+template <int Cols>
+__global__ __launch_bounds__(kSkinnyThreads) void skinny_kernel(const double* a, int rows, int na,
+                                                               const double* x, int ncol, double* c) {
+  __shared__ double xs[Cols][kSkinnyTile];
+  const unsigned tiles = (ncol + Cols - 1) / Cols;
+  const i64 r = static_cast<i64>(blockIdx.x / tiles) * kSkinnyThreads + threadIdx.x;
+  const int c0 = (blockIdx.x % tiles) * Cols;
+  double acc[Cols] = {};
   for (int m0 = 0; m0 < na; m0 += kSkinnyTile) {
-    for (int t = threadIdx.x; t < kSkinnyTile * kSkinnyCols; t += kSkinnyThreads) {
-      const int mm = t / kSkinnyCols, cc = t % kSkinnyCols;
-      xs[mm][cc] = (m0 + mm < na && c0 + cc < ncol) ? x[(m0 + mm) + static_cast<i64>(ldx) * (c0 + cc)] : 0.0;
+    // Consecutive lanes load consecutive AO rows of X, not strided orbitals.
+#pragma unroll
+    for (int t = threadIdx.x; t < kSkinnyTile * Cols; t += kSkinnyThreads) {
+      const int mm = t % kSkinnyTile, cc = t / kSkinnyTile;
+      xs[cc][mm] = (m0 + mm < na && c0 + cc < ncol) ? x[(m0 + mm) + static_cast<i64>(na) * (c0 + cc)] : 0.0;
     }
     __syncthreads();
     const int me = min(kSkinnyTile, na - m0);
     for (int mm = 0; mm < me; ++mm) {
-      const double* col = a + lda * (m0 + mm);
-      double v[kSkinnyRows];
+      const double v = r < rows ? a[r + static_cast<i64>(rows) * (m0 + mm)] : 0.0;
 #pragma unroll
-      for (int q = 0; q < kSkinnyRows; ++q) {
-        const i64 r = r0 + q * kSkinnyThreads;
-        v[q] = r < rows ? col[r] : 0.0;
-      }
-#pragma unroll
-      for (int j = 0; j < kSkinnyCols; ++j) {
-        const double xv = xs[mm][j];
-#pragma unroll
-        for (int q = 0; q < kSkinnyRows; ++q) acc[q][j] += v[q] * xv;
-      }
+      for (int j = 0; j < Cols; ++j) acc[j] += v * xs[j][mm];
     }
     __syncthreads();
   }
+  if (r < rows) {
 #pragma unroll
-  for (int q = 0; q < kSkinnyRows; ++q) {
-    const i64 r = r0 + q * kSkinnyThreads;
-    if (r >= rows) continue;
-    for (int j = 0; j < kSkinnyCols && c0 + j < ncol; ++j) c[r + ldc * (c0 + j)] = acc[q][j];
+    for (int j = 0; j < Cols; ++j)
+      if (c0 + j < ncol) c[r + static_cast<i64>(rows) * (c0 + j)] = acc[j];
   }
 }
 
-void skinny_gemm(const Device& dev, int rows, int na, int ncol, const double* a, i64 lda, const double* x, int ldx,
-                 double* c, i64 ldc) {
-  if (rows == 0 || ncol == 0) return;
-  const int per = kSkinnyThreads * kSkinnyRows;
-  const dim3 grid((rows + per - 1) / per, (ncol + kSkinnyCols - 1) / kSkinnyCols);
-  skinny_kernel<<<grid, kSkinnyThreads, 0, dev.stream()>>>(a, lda, rows, na, x, ldx, ncol, c, ldc);
+void skinny_gemm(const Device& dev, int rows, int na, int ncol, const double* a, const double* x, double* c) {
+  if (!rows || !ncol) return;
+  const int tiles = (rows + kSkinnyThreads - 1) / kSkinnyThreads;
+  auto launch = [&]<int Cols>() {
+    const int blocks = ((ncol + Cols - 1) / Cols) * tiles;
+    skinny_kernel<Cols><<<blocks, kSkinnyThreads, 0, dev.stream()>>>(a, rows, na, x, ncol, c);
+  };
+  // On high-throughput FP64 parts trade registers for fewer reads of Phi.
+  if (dev.fp64_ratio() < 16 && ncol >= 32) launch.operator()<16>();
+  else launch.operator()<8>();
   LDFT_CUDA(gpuGetLastError());
 }
 
@@ -185,7 +193,7 @@ void density_and_potential(Device& dev, const GtoXc& xc, int n, int ncol, const 
                            const double* pts, double* v, double* ew, double* nw, const double* base, double* rg) {
   const i64 ld = 4LL * n;
   const bool mgga = is_gto_mgga(xc.kind);
-  parallel_for(dev, n, [=] __device__(i64 g) {
+  auto point = [=] __device__(i64 g) {
     double r = 0.0, gr[3] = {0.0, 0.0, 0.0}, tau = 0.0;
     if (base) {
       r = base[g];
@@ -219,7 +227,12 @@ void density_and_potential(Device& dev, const GtoXc& xc, int n, int ncol, const 
     if (mgga) v[4LL * n + g] = 0.25 * w * vt;
     ew[g] = w * e;
     nw[g] = w * r;
-  });
+  };
+  // Spread the serial occupied-orbital loops over more SMs: a typical
+  // 4k-point chunk otherwise launches only 16 blocks.
+  constexpr int bs = 64;
+  detail::pf_kernel<<<(n + bs - 1) / bs, bs, 0, dev.stream()>>>(n, point);
+  LDFT_CUDA(gpuGetLastError());
 }
 
 // Largest distance at which a Cartesian component of the shell (value or gradient) can reach kAoCut.
@@ -235,8 +248,21 @@ double shell_extent(const Shell& s, const std::vector<double>& exps, const std::
     }
     return v;
   };
-  for (double r = 60.0; r > 0.0; r -= 0.05)
-    if (bound(r) >= kAoCut) return r + 0.05;
+  // Keep the original samples (including the rounding of repeated subtraction).
+  // Beyond the last maximum of r^k exp(-a r^2), k <= l+1, the entire
+  // nonnegative envelope decreases. Only that tail is safe to bisect.
+  static const auto radii = [] {
+    std::vector<double> rs;
+    for (double r = 60.0; r > 0.0; r -= 0.05) rs.push_back(r);
+    return rs;
+  }();
+  if (!s.nprim) return 0.05;
+  const double amin = *std::min_element(exps.begin() + s.prim, exps.begin() + s.prim + s.nprim);
+  auto it = std::partition_point(radii.begin(), radii.end(), [&](double r) {
+    return 2.0 * amin * r * r >= s.l + 1 && bound(r) < kAoCut;
+  });
+  for (; it != radii.end(); ++it)
+    if (bound(*it) >= kAoCut) return *it + 0.05;
   return 0.05;
 }
 
@@ -244,7 +270,8 @@ double shell_extent(const Shell& s, const std::vector<double>& exps, const std::
 
 GtoGrid::GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vector<double>& exps,
                  const std::vector<double>& coefs, const std::vector<double>& c2s, int nao,
-                 const std::vector<double>& centres, const std::vector<double>& points, int block)
+                 const std::vector<double>& centres, const std::vector<double>& points, int block,
+                 const std::vector<std::pair<int, int>>* ranges, const double* device_c2s)
     : dev_(dev), nshell_(static_cast<int>(shells.size())), nao_(nao), npoints_(static_cast<int>(points.size() / 4)) {
   for (const Shell& s : shells) {
     LDFT_REQUIRE((s.l + 1) * (s.l + 2) / 2 <= kMaxGridCart, "GtoGrid: orbital l " << s.l << " above 6");
@@ -266,10 +293,13 @@ GtoGrid::GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vecto
   dev_.upload(shells_, shells.data(), nshell_ * sizeof(Shell));
   exps_ = send(exps);
   coefs_ = send(coefs);
-  std::vector<double> cm(c2s.size());  // column-major ncart x nao
-  for (int i = 0; i < ncart_; ++i)
-    for (int j = 0; j < nao; ++j) cm[static_cast<i64>(j) * ncart_ + i] = c2s[static_cast<i64>(i) * nao + j];
-  c2s_ = send(cm);
+  c2s_ = device_c2s;
+  if (!c2s_) {
+    std::vector<double> cm(c2s.size());  // column-major ncart x nao
+    for (int i = 0; i < ncart_; ++i)
+      for (int j = 0; j < nao; ++j) cm[static_cast<i64>(j) * ncart_ + i] = c2s[static_cast<i64>(i) * nao + j];
+    c2s_ = send(cm);
+  }
   // shells in AO order: running sums of 2l + 1 (Cartesian bases: of the Cartesian counts)
   cartesian_ = (ncart_ == nao);
   std::vector<int> so(nshell_), nsp(nshell_);
@@ -285,44 +315,59 @@ GtoGrid::GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vecto
 
   // chunks: recursive bisection of the points along the longest side of their box
   const int target = block > 0 ? block : kDefaultChunk;
-  std::vector<int> idx(npoints_);
-  std::iota(idx.begin(), idx.end(), 0);
-  std::vector<std::pair<int, int>> ranges;
-  std::vector<std::pair<int, int>> stack{{0, npoints_}};
-  while (!stack.empty()) {
-    auto [b, e] = stack.back();
-    stack.pop_back();
-    if (e - b <= target) {
-      if (e > b) ranges.push_back({b, e});
-      continue;
+  perm_.resize(npoints_);
+  std::iota(perm_.begin(), perm_.end(), 0);
+  std::vector<std::pair<int, int>> local;
+  std::vector<double> reordered;
+  const auto& sorted = ranges ? points : reordered;
+  if (ranges) {
+    // The distributed partitioner already packed each spatial chunk.
+    // Re-bisecting a whole rank mixes those chunks and undoes load balancing.
+    int next = 0;
+    for (auto [b, e] : *ranges) {
+      LDFT_REQUIRE(b == next && e > b && e <= npoints_ && e - b <= target, "GtoGrid: invalid grid chunk");
+      next = e;
     }
-    double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
-    for (int i = b; i < e; ++i)
-      for (int x = 0; x < 3; ++x) {
-        lo[x] = std::min(lo[x], points[4LL * idx[i] + x]);
-        hi[x] = std::max(hi[x], points[4LL * idx[i] + x]);
+    LDFT_REQUIRE(next == npoints_, "GtoGrid: incomplete grid partition");
+  } else {
+    auto& idx = perm_;
+    std::vector<std::pair<int, int>> stack{{0, npoints_}};
+    while (!stack.empty()) {
+      auto [b, e] = stack.back();
+      stack.pop_back();
+      if (e - b <= target) {
+        if (e > b) local.push_back({b, e});
+        continue;
       }
-    int ax = 0;
-    for (int x = 1; x < 3; ++x)
-      if (hi[x] - lo[x] > hi[ax] - lo[ax]) ax = x;
-    const int mid = b + (e - b) / 2;
-    std::nth_element(idx.begin() + b, idx.begin() + mid, idx.begin() + e,
-                     [&](int i, int j) { return points[4LL * i + ax] < points[4LL * j + ax]; });
-    stack.push_back({mid, e});
-    stack.push_back({b, mid});
+      double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
+      for (int i = b; i < e; ++i)
+        for (int x = 0; x < 3; ++x) {
+          lo[x] = std::min(lo[x], points[4LL * idx[i] + x]);
+          hi[x] = std::max(hi[x], points[4LL * idx[i] + x]);
+        }
+      int ax = 0;
+      for (int x = 1; x < 3; ++x)
+        if (hi[x] - lo[x] > hi[ax] - lo[ax]) ax = x;
+      const int mid = b + (e - b) / 2;
+      std::nth_element(idx.begin() + b, idx.begin() + mid, idx.begin() + e,
+                       [&](int i, int j) { return points[4LL * i + ax] < points[4LL * j + ax]; });
+      stack.push_back({mid, e});
+      stack.push_back({b, mid});
+    }
+    ranges = &local;
+    reordered.resize(points.size());
+    for (int i = 0; i < npoints_; ++i)
+      for (int c = 0; c < 4; ++c) reordered[4LL * i + c] = points[4LL * idx[i] + c];
   }
-  std::vector<double> sorted(points.size());
-  for (int i = 0; i < npoints_; ++i)
-    for (int c = 0; c < 4; ++c) sorted[4LL * i + c] = points[4LL * idx[i] + c];
   points_ = send(sorted);
-  perm_ = idx;  // sorted position -> the caller's point index (xc_grad)
   pv_ref_ = ar.alloc<double>(5LL * std::max(npoints_, 1));  // incremental XC (modes 2, 3; 5 cols for mgga)
   rg_ref_ = ar.alloc<double>(5LL * std::max(npoints_, 1));
 
   std::vector<double> ext(nshell_);
   for (int s = 0; s < nshell_; ++s) ext[s] = shell_extent(shells[s], exps, coefs);
   std::vector<int> ash, acol, aao;
-  for (auto [b, e] : ranges) {
+  chunks_.reserve(ranges->size());
+  for (auto [b, e] : *ranges) {
     double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
     for (int i = b; i < e; ++i)
       for (int x = 0; x < 3; ++x) {
@@ -381,47 +426,56 @@ void GtoGrid::eval_ao(int c, double* phi) {
     R *= S.fac;
     D *= S.fac;
     const int l = S.l;
-    double cv[4][kMaxGridCart];
-    int m = 0;
-    for (int ii = l; ii >= 0; --ii)
-      for (int jj = l - ii; jj >= 0; --jj, ++m) {
-        const int kk = l - ii - jj;
-        // monomial and its lower powers
-        double px = 1.0, py = 1.0, pz = 1.0, qx = 0.0, qy = 0.0, qz = 0.0;  // x^i, i x^(i-1)
-        for (int q = 0; q < ii; ++q) {
-          qx = qx * dx + px;
-          px *= dx;
-        }
-        for (int q = 0; q < jj; ++q) {
-          qy = qy * dy + py;
-          py *= dy;
-        }
-        for (int q = 0; q < kk; ++q) {
-          qz = qz * dz + pz;
-          pz *= dz;
-        }
-        const double mono = px * py * pz;
-        cv[0][m] = mono * R;
-        cv[1][m] = (qx * py * pz) * R + mono * D * dx;
-        cv[2][m] = (px * qy * pz) * R + mono * D * dy;
-        cv[3][m] = (px * py * qz) * R + mono * D * dz;
-      }
     const int nc = (l + 1) * (l + 2) / 2, nsp = cart ? nc : 2 * l + 1;
-    for (int j = 0; j < nsp; ++j) {
-      const double* col = c2s + static_cast<i64>(sph[s] + j) * nc_all + S.cart;  // this shell's block of c2s
-      double v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0;
-      for (int q = 0; q < nc; ++q) {
-        const double t = col[q];
-        v0 += t * cv[0][q];
-        v1 += t * cv[1][q];
-        v2 += t * cv[2][q];
-        v3 += t * cv[3][q];
+    // Stream Cartesian monomials through a register tile of spherical outputs
+    // instead of dynamically indexing 4 x 28 doubles of per-thread scratch.
+    // All spherical s..f shells fit in one pass. Each output still sees the
+    // original libcint monomial order, even for higher l and Cartesian bases.
+    constexpr int width = 7;
+    for (int j0 = 0; j0 < nsp; j0 += width) {
+      double v[width][4] = {};
+      int m = 0;
+      for (int ii = l; ii >= 0; --ii)
+        for (int jj = l - ii; jj >= 0; --jj, ++m) {
+          const int kk = l - ii - jj;
+          double px = 1.0, py = 1.0, pz = 1.0, qx = 0.0, qy = 0.0, qz = 0.0;
+          for (int q = 0; q < ii; ++q) {
+            qx = qx * dx + px;
+            px *= dx;
+          }
+          for (int q = 0; q < jj; ++q) {
+            qy = qy * dy + py;
+            py *= dy;
+          }
+          for (int q = 0; q < kk; ++q) {
+            qz = qz * dz + pz;
+            pz *= dz;
+          }
+          const double mono = px * py * pz;
+          const double v0 = mono * R;
+          const double v1 = (qx * py * pz) * R + mono * D * dx;
+          const double v2 = (px * qy * pz) * R + mono * D * dy;
+          const double v3 = (px * py * qz) * R + mono * D * dz;
+          const double* row = c2s + static_cast<i64>(sph[s] + j0) * nc_all + S.cart + m;
+#pragma unroll
+          for (int j = 0; j < width; ++j) {
+            if (j0 + j >= nsp) continue;
+            const double t = row[static_cast<i64>(j) * nc_all];
+            v[j][0] += t * v0;
+            v[j][1] += t * v1;
+            v[j][2] += t * v2;
+            v[j][3] += t * v3;
+          }
+        }
+#pragma unroll
+      for (int j = 0; j < width; ++j) {
+        if (j0 + j >= nsp) continue;
+        double* o = phi + static_cast<i64>(acol[k] + j0 + j) * ld + g;
+        o[0] = v[j][0];
+        o[n] = v[j][1];
+        o[2 * n] = v[j][2];
+        o[3 * n] = v[j][3];
       }
-      double* o = phi + static_cast<i64>(acol[k] + j) * ld + g;
-      o[0] = v0;
-      o[n] = v1;
-      o[2 * n] = v2;
-      o[3 * n] = v3;
     }
   });
 }
@@ -476,8 +530,7 @@ void GtoGrid::gather_rows(int c, const double* x, int ncol, T* xsub) {
   const int na = chunks_[c].na;
   const int* ao = act_ao_ + chunks_[c].a0;
   const i64 nao = nao_;
-  parallel_for(dev_, static_cast<i64>(na) * ncol, [=] __device__(i64 i) {
-    const i64 r = i % na, q = i / na;
+  matrix_for(dev_, na, ncol, [=] __device__(i64 r, i64 q, i64 i) {
     xsub[i] = static_cast<T>(x[ao[r] + nao * q]);
   });
 }
@@ -505,7 +558,7 @@ void GtoGrid::density(int c, const GtoXc& xc, const double* phi, const double* x
     if constexpr (std::is_same_v<T, float>) {
       gemm_batched(dev_, 'N', 'N', ld, ncol, na, 1.0f, mat, ld, 0, xs, na, 0, 0.0f, out, ld, 0, 1);
     } else {
-      skinny_gemm(dev_, ld, na, ncol, mat, ld, xs, na, out, ld);
+      skinny_gemm(dev_, ld, na, ncol, mat, xs, out);
     }
     if (pt) pt->mark("dens_gemm");
   }
@@ -518,8 +571,7 @@ void GtoGrid::scatter_add(int c, const T* sub, double* acc) {
   const int na = chunks_[c].na;
   const int* ao = act_ao_ + chunks_[c].a0;
   const i64 nao = nao_;
-  parallel_for(dev_, static_cast<i64>(na) * na, [=] __device__(i64 i) {
-    const i64 r = i % na, q = i / na;
+  matrix_for(dev_, na, na, [=] __device__(i64 r, i64 q, i64 i) {
     acc[ao[r] + nao * ao[q]] += sub[i];
   });
 }
@@ -550,7 +602,7 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
   double* phi_s = ar.alloc<double>(4LL * nb * nm);  // scratch without the AO cache
   double* w = single ? nullptr : ar.alloc<double>(static_cast<i64>(nb) * nm);
   double* sub = single ? nullptr : ar.alloc<double>(static_cast<i64>(nm) * nm);
-  double* pv = ar.alloc<double>(5LL * nb);
+  double* pv_s = mode == 1 ? nullptr : ar.alloc<double>(5LL * nb);
   double* ew = ar.alloc<double>(nb);
   double* nw = ar.alloc<double>(nb);
   double* acc = ar.alloc_zero<double>(static_cast<i64>(nao) * nao);
@@ -574,6 +626,7 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
     const double* phi = ao(c, phi_s);
     pt.mark("eval_ao");
     const i64 r0 = 5LL * chunks_[c].p0;
+    double* pv = mode == 1 ? pv_ref_ + r0 : pv_s;
     // Keep GEMM results in their native format until read by the FP64
     // density kernel. Mode 2 still requires the full double density.
     auto project = [&]<class T>() {
@@ -587,9 +640,7 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
     if (single_ || mode == 3) project.operator()<float>();
     else project.operator()<double>();
     pt.mark("density");
-    if (mode == 1) {
-      dev_.copy(pv_ref_ + r0, pv, ncomp * n * sizeof(double));
-    } else if (mode >= 2) {
+    if (mode >= 2) {
       double* pp = pv;
       const double* rr = pv_ref_ + r0;
       parallel_for(dev_, ncomp * n, [=] __device__(i64 i) { pp[i] -= rr[i]; });
@@ -597,8 +648,7 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
     const double* ph = phi;
     const double* vv = pv;
     double* ww = w;
-    parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
-      const i64 g = i % n, m = i / n;
+    matrix_for(dev_, n, na, [=] __device__(i64 g, i64 m, i64 i) {
       const double* pm = ph + m * ld;
       const double weight = 0.5 * vv[g] * pm[g] + vv[n + g] * pm[n + g] + vv[2 * n + g] * pm[2 * n + g] +
                             vv[3 * n + g] * pm[3 * n + g];
@@ -617,8 +667,7 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
       if (mgga) {
         for (int a = 1; a <= 3; ++a) {
           const i64 off = static_cast<i64>(a) * n;
-          parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
-            const i64 g = i % n, m = i / n;
+          matrix_for(dev_, n, na, [=] __device__(i64 g, i64 m, i64 i) {
             const double pg = ph[m * ld + off + g];
             pf[i] = static_cast<float>(pg);
             wff[i] = static_cast<float>(vv[4LL * n + g] * pg);
@@ -645,8 +694,7 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
       } else if (mgga) {
         for (int a = 1; a <= 3; ++a) {
           const i64 off = static_cast<i64>(a) * n;
-          parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
-            const i64 g = i % n, m = i / n;
+          matrix_for(dev_, n, na, [=] __device__(i64 g, i64 m, i64 i) {
             ww[i] = vv[4LL * n + g] * ph[m * ld + off + g];
           });
           gemm(dev_, 'T', 'N', na, na, n, 1.0, phi + off, static_cast<int>(ld), w, n, 1.0, sub, na);
@@ -746,17 +794,19 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int 
     const double* ph = phi;
     const double* vv = pv;
     const double* pts = points_ + 4LL * chunks_[c].p0;
-    double* ww = w;
-    parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
-      const i64 g = i % n, m = i / n;
-      const double* pm = ph + m * ld;
-      ww[i] = 0.5 * vv[g] * pm[g] + vv[n + g] * pm[n + g] + vv[2 * n + g] * pm[2 * n + g] + vv[3 * n + g] * pm[3 * n + g];
-    });
-    double* L = lhs;
     for (int a = 0; a < 3; ++a) {
-      parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
-        const i64 g = i % n, m = i / n;
-        L[i] = pts[4 * g + a] * ww[i] + 0.5 * vv[(a + 1) * n + g] * ph[m * ld + g];
+      // Form the common potential and its first moment in one pass over Phi.
+      matrix_for(dev_, n, na, [=] __device__(i64 g, i64 m, i64 i) {
+        const double* pm = ph + m * ld;
+        double weight;
+        if (a == 0) {
+          weight = 0.5 * vv[g] * pm[g] + vv[n + g] * pm[n + g] + vv[2 * n + g] * pm[2 * n + g] +
+                   vv[3 * n + g] * pm[3 * n + g];
+          w[i] = weight;
+        } else {
+          weight = w[i];
+        }
+        lhs[i] = pts[4 * g + a] * weight + 0.5 * vv[(a + 1) * n + g] * pm[g];
       });
       pt.mark("lhs");
       gemm(dev_, 'T', 'N', na, na, n, 1.0, phi, static_cast<int>(ld), lhs, n, 0.0, sub, na);

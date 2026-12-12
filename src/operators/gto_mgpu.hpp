@@ -40,7 +40,7 @@ class GtoMgpu {
   std::string backend() const;
   void rank_layout(int rank, int* gpu, int* fitted, int* raw, int* grid, int* cosx) const;
 
-  void metric(double* out);
+  bool metric(double* out, double* w = nullptr, double lindep = 0);
   void build(const double* w);
 
   void set_exchange_single(bool on);

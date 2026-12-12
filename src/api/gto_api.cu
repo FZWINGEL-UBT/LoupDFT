@@ -242,10 +242,19 @@ void ldft_gto_free(ldft_gto* g) {
 
 int ldft_gto_metric(ldft_gto* g, double* out) {
   return guarded_on(g, [&] {
-    if (g->mgpu) return g->mgpu->metric(out);
-    if (g->df) return g->df->metric(out);
-    const std::vector<double> m = g->ldf->metric();
-    std::copy(m.begin(), m.end(), out);
+    if (g->mgpu) g->mgpu->metric(out);
+    else if (g->df) g->df->metric(out);
+    else {
+      const std::vector<double> m = g->ldf->metric();
+      std::copy(m.begin(), m.end(), out);
+    }
+  });
+}
+
+int ldft_gto_metric_cholesky(ldft_gto* g, double* out, double* w, double lindep, int* accepted) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->mgpu || g->df, "gto: device metric factorization requires dense DF");
+    *accepted = g->mgpu ? g->mgpu->metric(out, w, lindep) : g->df->metric(out, w, lindep);
   });
 }
 
@@ -605,7 +614,8 @@ int ldft_gto_set_grid(ldft_gto* g, int npoints, const double* points, const doub
     g->grid.reset();
     g->grid = std::make_unique<gto::GtoGrid>(*g->dev, g->orb.shells, g->orb.exps, g->orb.coefs, g->orb.c2s, nao,
                                              std::vector<double>(centres, centres + 3LL * nao),
-                                             std::vector<double>(points, points + 4LL * npoints), block);
+                                             std::vector<double>(points, points + 4LL * npoints), block, nullptr,
+                                             g->df ? g->df->orbital_c2s() : nullptr);
   });
 }
 

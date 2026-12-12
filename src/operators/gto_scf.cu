@@ -3,7 +3,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
+#include <utility>
 
 #include "core/parallel_for.cuh"
 #include "numerics/blas.hpp"
@@ -20,10 +23,19 @@ void product(Device& dev, char ta, char tb, int m, int n, int k, const double* a
   gemm_batched(dev, ta, tb, m, n, k, alpha, a, ta == 'N' ? m : k, 0, b, tb == 'N' ? k : n, 0, beta, c, m, 0, 1);
 }
 
-std::size_t workspace(int n, int occ, int history, bool exchange, bool xc) {
+// Two extra square products and a short series of n x n by n x occ
+// products: prefer the library for tiny, heavily occupied or slow-FP64 cases.
+// LOUPDFT_GTO_RECYCLE=0: dense; 1: also try on slow FP64; 2: also report hits.
+int recycle_mode(const Device& dev, int n, int occ) {
+  if (n < 256 || 8LL * occ > n || dev.gemm_emulation_mode()) return 0;
+  if (const char* e = std::getenv("LOUPDFT_GTO_RECYCLE")) return std::atoi(e);
+  return dev.fp64_ratio() > 0 && dev.fp64_ratio() <= 4;
+}
+
+std::size_t workspace(int n, int occ, int history, bool exchange, bool xc, bool recycle) {
   LDFT_REQUIRE(occ > 0 && occ <= n && history > 0, "gto: invalid occupied count or DIIS history");
-  const i64 matrices = 6 + 2 * exchange + 2 * xc;
-  const i64 doubles = matrices * n * n + 5LL * n * occ + n + 7;
+  const i64 matrices = 6 + 2 * exchange + 2 * xc + recycle;
+  const i64 doubles = matrices * n * n + 5LL * n * occ + n + 9;
   return ScfDiis::bytes(n, history) + doubles * sizeof(double) + (matrices + 8) * 256;
 }
 
@@ -40,7 +52,7 @@ void midpoint(Device& dev, i64 no, const double* cr, const double* dx, double* m
 
 // S = U^T U is fixed for the entire solve. Form X = U^-1 once (not S^-1).
 // Use the same triangle of S as the generalized solver.
-void orthogonalizer(Device& dev, int n, const double* overlap, double* x) {
+void orthogonalizer(Device& dev, int n, const double* overlap, double* x, double* cond) {
   parallel_for(dev, i64(n) * n, [=] __device__(i64 i) { x[i] = overlap[i % n * n + i / n]; });
   const int info = dense_solver::potrf_real(dev, x, n);
   LDFT_REQUIRE(info == 0, "gto scf: overlap factorization failed: " << info);
@@ -48,6 +60,13 @@ void orthogonalizer(Device& dev, int n, const double* overlap, double* x) {
   parallel_for(dev, i64(n) * n, [=] __device__(i64 i) {
     if (i % n > i / n) x[i] = 0.0;
   });
+  if (cond) {
+    // Upper bound on cond_2(S): ||S||_F ||U^-1||_F^2. Keep it on device.
+    reduce_rows_tiled_k<2>(dev, 1, i64(n) * n, [=] __device__(i64, i64 i, double* a) {
+      a[0] += overlap[i] * overlap[i];
+      a[1] += x[i] * x[i];
+    }, cond);
+  }
 }
 
 void symmetrize(Device& dev, int n, const double* f, double* a) {
@@ -123,7 +142,8 @@ GtoScf::GtoScf(Operators fit, int nocc, int history, GtoXc xc, double hybrid, bo
     : fit_(fit), dev_(fit.group ? fit.group->root_device() : fit.df->device()),
       n_(fit.group ? fit.group->nao() : fit.df->nao()), occ_(nocc), nn_(i64(n_) * n_), no_(i64(n_) * occ_),
       xc_(xc), hybrid_(hybrid), enuc_(enuc), cosx_(cosx), thresholds_(thresholds),
-      storage_(workspace(n_, occ_, history, hybrid != 0, xc.kind >= 0)), diis_(dev_, storage_, n_, history) {
+      recycle_(recycle_mode(dev_, n_, occ_)),
+      storage_(workspace(n_, occ_, history, hybrid != 0, xc.kind >= 0, recycle_)), diis_(dev_, storage_, n_, history) {
   storage_.set_stream(dev_.stream());
   h_ = storage_.alloc<double>(nn_);
   s_ = storage_.alloc<double>(nn_);
@@ -142,12 +162,13 @@ GtoScf::GtoScf(Operators fit, int nocc, int history, GtoXc xc, double hybrid, bo
   delta_ = storage_.alloc<double>(no_);
   sum_ = storage_.alloc<double>(no_);
   xc_energy_ = storage_.alloc_zero<double>(2);
-  metrics_ = storage_.alloc<double>(5);
-  const double first = std::numeric_limits<double>::infinity();
-  dev_.upload(metrics_, &first, sizeof(first));
+  metrics_ = storage_.alloc<double>(7);
+  residual_ = std::numeric_limits<double>::infinity();  // the guess always needs a full solve
+  dev_.upload(metrics_, &residual_, sizeof(residual_));
   dev_.upload(h_, h, nn_ * sizeof(double));
   dev_.upload(s_, s, nn_ * sizeof(double));
-  orthogonalizer(dev_, n_, s_, orth_);
+  if (recycle_) basis_ = storage_.alloc<double>(nn_);
+  orthogonalizer(dev_, n_, s_, orth_, recycle_ ? metrics_ + 5 : nullptr);
 }
 
 void GtoScf::guess(const double* initial, int columns, bool single) {
@@ -155,7 +176,8 @@ void GtoScf::guess(const double* initial, int columns, bool single) {
   // The initial density can have more columns than the occupied space.
   if (columns) dev_.upload(c_, initial, i64(n_) * columns * sizeof(double));
   else dev_.zero(c_, n_ * sizeof(double));
-  fock(c_, std::max(1, columns), single && cosx_ ? Single : Full);
+  // The initial Fock is only an orbital seed, never a convergence candidate.
+  fock(c_, std::max(1, columns), single ? Single : Full);
   diagonalize(occ_);
   account_exchange();
 }
@@ -245,6 +267,7 @@ void GtoScf::evaluate(Mode mode, bool coarse, double* metrics) {
     values[3] = grid + 2 * to_double + 4 * converged;
   });
   dev_.download(metrics, values, 4 * sizeof(double));
+  residual_ = metrics[1];
   account_exchange();
 }
 
@@ -259,6 +282,111 @@ void GtoScf::advance(bool restart, bool extrapolate, double damping, double shif
   diagonalize(occ_);
 }
 
+// Work in the last dense eigenbasis Q, but test the result against the
+// *current* orthogonalized Fock F. No successive basis changes accumulate.
+// f_ stays available to the dense solver, which reads its upper triangle.
+const double* GtoScf::recycled_occupied() {
+  const int n = n_, m = occ_;
+  const i64 mm = i64(m) * m;
+  double *f = f_, *h = scratch_, *z = x_, *hz = sx_, *work = delta_, *gram = sum_;
+  parallel_for(dev_, nn_, [=] __device__(i64 i) {
+    if (i % n > i / n) f[i] = f[i % n * n + i / n];
+  });
+  product(dev_, 'N', 'N', n, n, n, f, basis_, scratch_);
+  product(dev_, 'T', 'N', n, n, n, basis_, scratch_, c_);
+  symmetrize(dev_, n, c_, h);
+
+  // Invariant graph Z = [I; T] for H = Q^T F Q = [A B^T; B D].
+  // B + D T - T (A + B^T T) = 0 (Makarov, Schmitz & Seelmann,
+  // https://arxiv.org/abs/1307.6439, §2.1). Block Jacobi with diagonal
+  // denominators; the floor only conditions the iteration, not the Fock.
+  double* inv = c_;
+  parallel_for(dev_, no_, [=] __device__(i64 i) {
+    const i64 a = i % n, j = i / n;
+    if (a < m) {
+      z[i] = double(a == j);
+    } else {
+      inv[i] = 1.0 / fmax(1e-3, h[a * (n + 1)] - h[j * (n + 1)]);
+      z[i] = -h[i] * inv[i];
+    }
+  });
+  for (int step = 0; step < 7; ++step) {
+    product(dev_, 'N', 'N', n, m, n, h, z, hz);
+    // The top m rows of H Z are A + B^T T (leading dimension n).
+    gemm_batched(dev_, 'N', 'N', n, m, m, 1.0, z, n, 0, hz, n, 0, 0.0, work, n, 0, 1);
+    parallel_for(dev_, no_, [=] __device__(i64 i) {
+      if (i % n >= m) z[i] -= (hz[i] - work[i]) * inv[i];
+    });
+  }
+
+  // Back to the original orthonormal frame. Newton-Schulz polar steps
+  // avoid a factorization/synchronization; verify orthogonality below.
+  product(dev_, 'N', 'N', n, m, n, basis_, z, hz);
+  std::swap(z, hz);
+  for (int step = 0; step < 3; ++step) {
+    product(dev_, 'T', 'N', m, m, n, z, z, gram);
+    parallel_for(dev_, mm, [=] __device__(i64 i) {
+      gram[i] = (i % (m + 1) == 0 ? 1.5 : 0.0) - 0.5 * gram[i];
+    });
+    product(dev_, 'N', 'N', n, m, m, z, gram, hz);
+    std::swap(z, hz);
+  }
+  double *e = c_, *norms = eps_;  // eigenvalues not needed until finish()
+  product(dev_, 'T', 'N', m, m, n, z, z, gram);
+  product(dev_, 'N', 'N', n, m, n, f, z, hz);
+  product(dev_, 'T', 'N', m, m, n, z, hz, e);
+  product(dev_, 'N', 'N', n, m, m, z, e, hz, -1.0, 1.0);
+
+  // Interlacing: lambda_{m+1}(F) >= lambda_min(D). Bound D from below
+  // and E = Z^T F Z from above by anchoring at their frontier diagonals.
+  // Discard only the favorable diagonal part in each *bound*, then use
+  // the Frobenius norm. This catches level crossings even for zero residual.
+  const i64 v = n - m, d0 = i64(m) * (n + 1);
+  reduce_rows_tiled_k<1>(dev_, 1, v * v, [=] __device__(i64, i64 i, double* a) {
+    double d = h[d0 + i % v + (i / v) * n];
+    if (i % (v + 1) == 0) {
+      d -= h[d0];
+      if (d > 0) d = 0;
+    }
+    a[0] += d * d;
+  }, norms);
+  reduce_rows_tiled_k<2>(dev_, 1, mm, [=] __device__(i64, i64 i, double* a) {
+    const bool diag = i % (m + 1) == 0;
+    double b = e[i];
+    if (diag) {
+      b -= e[mm - 1];
+      if (b < 0) b = 0;
+    }
+    const double g = gram[i] - double(diag);
+    a[0] += b * b;
+    a[1] += g * g;
+  }, norms + 1);
+  reduce_rows_tiled_k<1>(dev_, 1, no_, [=] __device__(i64, i64 i, double* a) {
+    a[0] += hz[i] * hz[i];
+  }, norms + 3);
+
+  // Davis-Kahan residual bound on the occupied subspace (SIAM J.
+  // Numer. Anal. 7, 1-46, 1970). This is an inner-solve gate only.
+  const double tol = std::min(1e-11, 1e-3 * thresholds_.residual);
+  const double* cond = metrics_ + 5;
+  parallel_for(dev_, 1, [=] __device__(i64) {
+    const double gap = h[d0] - sqrt(norms[0]) - e[mm - 1] - sqrt(norms[1]);
+    const bool ok = isfinite(gap) && gap > 1e-3 && sqrt(norms[2]) < 1e-12 && sqrt(norms[3]) < gap * tol;
+    norms[0] = sqrt(cond[0]) * cond[1] < 1e10 ? double(ok) : -1.0;
+  });
+  // One scalar in place of the dense solver's info; no per-sweep readbacks.
+  double status;
+  dev_.download(&status, norms, sizeof(status));
+  ++attempts_;
+  if (status != 1.0) {
+    // Refresh Q now. Avoid repeatedly speculating on a stalled SCF.
+    recycle_below_ = status < 0 ? 0.0 : 0.5 * residual_;
+    return nullptr;
+  }
+  ++accepted_;
+  return z;
+}
+
 void GtoScf::diagonalize(int columns) {
   // X^T F X Z = Z eps. Only the occupied columns of X Z feed the next
   // iteration. The final solve also returns the virtual space for response.
@@ -266,8 +394,15 @@ void GtoScf::diagonalize(int columns) {
   symmetrize(dev_, n, f_, c_);
   product(dev_, 'N', 'N', n, n, n, c_, orth_, scratch_);
   product(dev_, 'T', 'N', n, n, n, orth_, scratch_, f_);
-  dense_solver::syevd_real(dev_, f_, n, eps_);
-  product(dev_, 'N', 'N', n, columns, n, orth_, f_, c_);
+  const bool intermediate = basis_ && columns < n;
+  const double* z = intermediate && residual_ < recycle_below_ ? recycled_occupied() : nullptr;
+  if (!z) {
+    dense_solver::syevd_real(dev_, f_, n, eps_);
+    z = f_;
+    // Reuse the old basis buffer as the next Fock instead of copying Q.
+    if (intermediate && recycle_below_ > 0) std::swap(basis_, f_);
+  }
+  product(dev_, 'N', 'N', n, columns, n, orth_, z, c_);
 }
 
 void GtoScf::finish(double* eps, double* c, double* k_time) {
@@ -276,6 +411,7 @@ void GtoScf::finish(double* eps, double* c, double* k_time) {
   dev_.download(eps, eps_, n_ * sizeof(double));
   dev_.download(c, c_, nn_ * sizeof(double));
   *k_time = k_time_;
+  if (recycle_ == 2) std::fprintf(stderr, "GTO SCF recycled occupied: %d/%d accepted\n", accepted_, attempts_);
 }
 
 }  // namespace ldft::gto

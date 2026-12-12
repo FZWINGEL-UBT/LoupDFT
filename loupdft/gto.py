@@ -324,9 +324,21 @@ class DensityFit:
             if not self.direct and self.b_device_cols < self.naux:
                 check(lib().ldft_gto_set_b_device_cols(self._h, self.b_device_cols))
         m = np.empty((self.naux, self.naux))
-        check(lib().ldft_gto_metric(self._h, _ptr(m)))
-        self.metric = m
+        cholesky = os.environ.get("LOUPDFT_GTO_CHOLESKY_W", "1") != "0"
+        # Amortize the solver setup only for large, uncompressed Coulomb fits.
+        device_factor = (cholesky and self.fit_method == "dense" and self.naux >= 512
+                         and compress <= 0.0 and self.omega == 0.0)
         wfit = None
+        if device_factor:
+            accepted = ctypes.c_int()
+            wfit = np.empty_like(m)
+            check(lib().ldft_gto_metric_cholesky(self._h, _ptr(m), _ptr(wfit), ctypes.c_double(lindep),
+                                                  ctypes.byref(accepted)))
+            if not accepted.value:
+                wfit = None
+        else:
+            check(lib().ldft_gto_metric(self._h, _ptr(m)))
+        self.metric = m
         if compress > 0.0:
             # Smooth-kernel spectral auxiliary compression (e.g. erf(omega r)/r):
             # keep only eigenmodes of M with eigenvalue > max(compress, lindep), yielding rectangular W_r (r x naux).
@@ -341,8 +353,8 @@ class DensityFit:
                 check(lib().ldft_gto_build_df_compressed(self._h, _ptr(wfit), ctypes.c_int(naux_eff)))
                 self.naux_raw = self.naux
                 self.naux = naux_eff
-        if wfit is None:
-            if os.environ.get("LOUPDFT_GTO_CHOLESKY_W", "1") != "0":
+        if compress <= 0.0 or wfit is None:
+            if cholesky and not device_factor:
                 # W = L^-1 (M = L L^T): W^T W = M^-1 as for M^-1/2, half the flops in B <- B_raw W^T. Only when
                 # the metric is far from linear dependence (smallest pivot^2 / largest diagonal > 1e3 lindep).
                 import scipy.linalg
@@ -350,8 +362,7 @@ class DensityFit:
                     lo = scipy.linalg.cholesky(m, lower=True)
                     piv = np.diag(lo) ** 2
                     if piv.min() > 1e3 * lindep * max(1.0, np.diag(m).max()):
-                        # Use the same triangular solve at every rank count: direct
-                        # inversion changes rounding in the fitted three-centre integrals.
+                        # Use the same factorization at every rank count.
                         rhs = np.eye(self.naux, order="F")
                         wfit = np.ascontiguousarray(scipy.linalg.solve_triangular(
                             lo, rhs, lower=True, overwrite_b=True))
@@ -506,15 +517,27 @@ class DensityFit:
         check(lib().ldft_gto_exchange_delta(self._h, _ptr(x), _ptr(k)))
         return k
 
+    def _exchange_right(self, xs, anti, cosx):
+        """Stack of column-major K blocks, ready for direct contraction with occupied coefficients."""
+        from ._lib import check, lib
+        ncol = self._snk_kright if cosx else self._kright
+        if isinstance(xs, np.ndarray):
+            assert xs.shape[1:] == (self.nao, ncol)
+            xf = np.ascontiguousarray(xs.swapaxes(1, 2), float)
+        else:
+            xs = list(xs)
+            xf = np.empty((len(xs), ncol, self.nao))
+            for i, x in enumerate(xs):
+                assert x.shape == (self.nao, ncol)
+                xf[i] = x.T
+        k = np.empty((len(xs), self.nao, self.nao))
+        exchange = lib().ldft_gto_snk_exchange_right if cosx else lib().ldft_gto_exchange_right
+        check(exchange(self._h, _ptr(xf), len(xs), int(anti), _ptr(k)))
+        return k.swapaxes(1, 2)
+
     def get_k_right(self, xs, anti=False):
         """K of X_s Y^T (anti: of X_s Y^T - Y X_s^T) for each X_s in xs (nao x ncol of set_k_right), stacked."""
-        from ._lib import check, lib
-        xs = list(xs)
-        assert all(x.shape == (self.nao, self._kright) for x in xs)
-        xf = np.asfortranarray(np.hstack(xs), float)
-        k = np.zeros((len(xs), self.nao, self.nao))
-        check(lib().ldft_gto_exchange_right(self._h, _ptr(xf), len(xs), int(anti), _ptr(k)))
-        return np.ascontiguousarray(k.transpose(0, 2, 1))  # each block column-major
+        return np.ascontiguousarray(self._exchange_right(xs, anti, False))
 
     def localize_occ(self, co, thr=1e-6, group=8):
         """Cholesky-localized occupied orbitals of D = co co^T (Aquilante et al., J. Chem. Phys. 125, 174101
@@ -626,13 +649,7 @@ class DensityFit:
 
     def get_k_snk_right(self, xs, anti=False):
         """COSX K of X_s Y^T (anti: of X_s Y^T - Y X_s^T) for each X_s in xs, stacked."""
-        from ._lib import check, lib
-        xs = list(xs)
-        assert all(x.shape == (self.nao, self._snk_kright) for x in xs)
-        xf = np.asfortranarray(np.hstack(xs), float)
-        k = np.zeros((len(xs), self.nao, self.nao))
-        check(lib().ldft_gto_snk_exchange_right(self._h, _ptr(xf), len(xs), int(anti), _ptr(k)))
-        return np.ascontiguousarray(k.transpose(0, 2, 1))  # each block column-major
+        return np.ascontiguousarray(self._exchange_right(xs, anti, True))
 
     _KINDS = {
         "lda": 0, "pbe": 1, "sr_pbe_drpa": 2, "sr_pbe": 3, "sr_lda": 4,
@@ -820,18 +837,24 @@ class DensityFit:
                                          _ptr(np.ascontiguousarray(d1, dtype=float)), _ptr(out)))
         return out[:, 0], out[:, 1]
 
-    def giao_jk(self, mocc, *, cache_right=False):
-        """London-orbital J^(1), K^(1) of D = 2 mocc mocc^T. Optionally retain B mocc for CPHF."""
+    def _giao_jk_raw(self, mocc, dm, cache_right):
+        """Native -J^(1), -K^(1) in column-major blocks; dm = 2 mocc mocc^T."""
         from ._lib import check, lib
         co = np.asfortranarray(mocc, float)
-        d = np.asfortranarray(2.0 * co @ co.T)
+        d = np.asfortranarray(dm, float)
         vj = np.empty((3, self.nao, self.nao))
         vk = np.empty_like(vj)
         jk = lib().ldft_gto_giao_jk_cache if cache_right else lib().ldft_gto_giao_jk
         check(jk(self._h, _ptr(co), co.shape[1], _ptr(d), _ptr(self.centres()), _ptr(vj), _ptr(vk)))
         if cache_right:
             self._kright = co.shape[1]
-        return np.negative(vj.swapaxes(1, 2), order="C"), np.negative(vk.swapaxes(1, 2), order="C")
+        return vj.swapaxes(1, 2), vk.swapaxes(1, 2)
+
+    def giao_jk(self, mocc, *, cache_right=False):
+        """London-orbital J^(1), K^(1) of D = 2 mocc mocc^T. Optionally retain B mocc for CPHF."""
+        co = np.asfortranarray(mocc, float)
+        vj, vk = self._giao_jk_raw(co, 2.0 * co @ co.T, cache_right)
+        return np.negative(vj, order="C"), np.negative(vk, order="C")
 
     def _cphf(self, coeff, energy, rhs, hybrid, tol, max_cycle, single, cosx):
         """Device CG with three field directions and the cached occupied right factor."""

@@ -13,6 +13,7 @@
 // Functionals: Slater + PW92 (LDA), PBE, each part scaled (PBE0: exchange 0.75, the rest in the caller's K).
 #pragma once
 
+#include <utility>
 #include <vector>
 
 #include "core/device.hpp"
@@ -49,9 +50,12 @@ class GtoGrid {
  public:
   // shells: Cartesian shells (cart offsets set), c2s ncart x nao row-major; centres: nao x 3 (the AOs' atoms);
   // points: npoints x 4 (x, y, z, w); block: the chunk size (0: 4096).
+  // For spatially partitioned shards, ranges cover points in order with contiguous [begin,end) chunks.
+  // device_c2s, if supplied, is a borrowed column-major ncart x nao matrix that outlives the grid.
   GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vector<double>& exps,
           const std::vector<double>& coefs, const std::vector<double>& c2s, int nao, const std::vector<double>& centres,
-          const std::vector<double>& points, int block = 0);
+          const std::vector<double>& points, int block = 0,
+          const std::vector<std::pair<int, int>>* ranges = nullptr, const double* device_c2s = nullptr);
   ~GtoGrid();
   GtoGrid(const GtoGrid&) = delete;
   GtoGrid& operator=(const GtoGrid&) = delete;
@@ -125,7 +129,8 @@ class GtoGrid {
   std::vector<int> perm_;  // sorted point -> caller's index
   int nact_max_ = 0;
   int *act_shell_ = nullptr, *act_col_ = nullptr, *act_ao_ = nullptr;
-  double *exps_ = nullptr, *coefs_ = nullptr, *c2s_ = nullptr, *centres_ = nullptr, *points_ = nullptr;
+  double *exps_ = nullptr, *coefs_ = nullptr, *centres_ = nullptr, *points_ = nullptr;
+  const double* c2s_ = nullptr;
 };
 
 }  // namespace ldft::gto

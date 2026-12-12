@@ -476,7 +476,21 @@ class NativeRKS:
         mol = self.mol
 
         def initial_factor():
-            return self._guess_factor(scf.hf.init_guess_by_minao(mol) if dm0 is None else dm0)
+            if dm0 is not None:
+                return self._guess_factor(dm0)
+            dm = scf.hf.init_guess_by_minao(mol)
+            # PySCF tags its projected MINAO density with the factors used to
+            # form it. Apply the same rank cut on their much smaller Gram matrix.
+            coeff, occ = getattr(dm, "mo_coeff", None), getattr(dm, "mo_occ", None)
+            if coeff is not None and occ is not None and coeff.ndim == 2 and occ.ndim == 1:
+                mask = occ > 0
+                if np.count_nonzero(mask) < mol.nao:
+                    x = coeff[:, mask] * np.sqrt(occ[mask])
+                    if x.shape[1]:
+                        e, u = np.linalg.eigh(x.T @ x)
+                        keep = e > 1e-12 * e[-1]
+                        return x if keep.all() else x @ u[:, keep]
+            return self._guess_factor(dm)
 
         if not hasattr(self, "fit") and mol.nao >= 200:
             from concurrent.futures import ThreadPoolExecutor
@@ -521,8 +535,8 @@ class NativeRKS:
         self._kref, self._kref_pending = None, False
         self._vref, self._vref_pending = None, False
         self._j_mode = 3 if single and self.fit.fit_method == "local" else 0
-        self.fit.set_k_single(single and (self.k_method == "cosx" or self.fit.fit_method == "local"))
-        # orbitals of the guess density's full Fock matrix
+        self.fit.set_k_single(single)
+        # Match the resident path's initial Fock precision.
         e, c = self._diag(self.h + self._veff_factor(initial)[0])
         del initial
         enuc = mol.energy_nuc()
@@ -533,7 +547,6 @@ class NativeRKS:
         self.converged = False
         self.coarse_cycles = 0
         self.single_cycles = 0
-        self.fit.set_k_single(single)
         f_old = None
         for it in range(1, self.max_cycle + 1):
             veff, e2 = self.get_veff(c, occ)

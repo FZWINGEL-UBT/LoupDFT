@@ -16,6 +16,7 @@
 #include "core/error.hpp"
 #include "core/parallel_for.cuh"
 #include "numerics/blas.hpp"
+#include "numerics/dense_solver.hpp"
 #include "numerics/ozaki.hpp"
 #include "numerics/gto_rys.hpp"
 
@@ -332,16 +333,10 @@ GtoDf::DevBasis upload_basis(Device& dev, const HostBasis& h) {
   LDFT_REQUIRE(static_cast<i64>(h.c2s.size()) == static_cast<i64>(d.ncart) * d.nsph,
                "gto: cart2sph of " << h.c2s.size() << " for " << d.ncart << " x " << d.nsph);
   auto& ar = dev.arena();
-  // Retain the full column-major matrix for metric products and magnetic back-transforms.
-  std::vector<double> cm(h.c2s.size());
-  for (int j0 = 0; j0 < d.nsph; j0 += 32) {
-    const int j1 = std::min(j0 + 32, d.nsph);
-    for (int i = 0; i < d.ncart; ++i)
-      for (int j = j0; j < j1; ++j)
-        cm[static_cast<i64>(j) * d.ncart + i] = h.c2s[static_cast<i64>(i) * d.nsph + j];
-  }
-  d.c2s = ar.alloc<double>(cm.size());
-  dev.upload(d.c2s, cm.data(), cm.size() * sizeof(double));
+  // Each transform is block diagonal by shell. Transfer its nonzeros only,
+  // even when a later dense metric or magnetic product needs the whole matrix.
+  d.c2s = ar.alloc<double>(h.c2s.size());
+  dev.zero(d.c2s, h.c2s.size() * sizeof(double));
 
   // One upload for the shell spans, sparse column offsets and Cartesian row indices.
   const bool cart = d.nsph == d.ncart;
@@ -357,11 +352,11 @@ GtoDf::DevBasis upload_basis(Device& dev, const HostBasis& h) {
     for (int end = j + np; j < end; ++j) {
       meta[j] = s.cart;
       meta[n + j] = nc;
-      const double* col = cm.data() + static_cast<i64>(j) * d.ncart;
       for (int c = s.cart; c < s.cart + nc; ++c) {
-        if (col[c] == 0.0) continue;
+        const double t = h.c2s[c * n + j];
+        if (t == 0.0) continue;
         meta.push_back(c);
-        val.push_back(col[c]);
+        val.push_back(t);
       }
       meta[2 * n + j + 1] = static_cast<int>(val.size());
     }
@@ -374,6 +369,13 @@ GtoDf::DevBasis upload_basis(Device& dev, const HostBasis& h) {
   d.sph_val = ar.alloc<double>(val.size());
   dev.upload(d.sph_start, meta.data(), meta.size() * sizeof(int));
   dev.upload(d.sph_val, val.data(), val.size() * sizeof(double));
+  const int *off = d.sph_off, *row = d.sph_row;
+  const double* v = d.sph_val;
+  double* t = d.c2s;
+  const int nc = d.ncart;
+  parallel_for(dev, n, [=] __device__(i64 col) {
+    for (int k = off[col]; k < off[col + 1]; ++k) t[col * nc + row[k]] = v[k];
+  });
   return d;
 }
 
@@ -545,23 +547,51 @@ std::pair<int, int> TripleBlocks::expand(Device& dev, int norb, int s0, int s1, 
   return {total, small};
 }
 
-void GtoDf::metric(double* out) {
-  ArenaScope sc(dev_.arena());
-  const int nc = aux_.ncart, ns = aux_.nsph, na = aux_.nshell, iu = orb_.nshell + na;
-  std::vector<Triple> tr;
-  for (int p = 0; p < na; ++p)
-    for (int q = 0; q < na; ++q) tr.push_back({orb_.nshell + p, iu, orb_.nshell + q});
-  Triple* d_tr = dev_.arena().alloc<Triple>(tr.size());
-  dev_.upload(d_tr, tr.data(), tr.size() * sizeof(Triple));
-  double* m = dev_.arena().alloc<double>(static_cast<i64>(nc) * nc);
-  coulomb_3c(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, static_cast<int>(tr.size()), m, nc, 0, 1, false, 0,
-             omega_);
-  // spherical: T^T M T (column-major T, M symmetric)
-  double* y = dev_.arena().alloc<double>(static_cast<i64>(nc) * ns);
-  double* z = dev_.arena().alloc<double>(static_cast<i64>(ns) * ns);
-  gemm(dev_, 'N', 'N', nc, ns, nc, 1.0, m, nc, aux_.c2s, nc, 0.0, y, nc);
-  gemm(dev_, 'T', 'N', ns, ns, nc, 1.0, aux_.c2s, nc, y, nc, 0.0, z, ns);
-  dev_.download(out, z, static_cast<std::size_t>(ns) * ns * sizeof(double));  // symmetric
+bool auxiliary_metric(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, const double* rys,
+                      double omega, double* out, double* w, double lindep) {
+  auto& ar = dev.arena();
+  ArenaScope sc(ar);
+  const int nc = aux.ncart, ns = aux.nsph, na = aux.nshell, first = orb.nshell;
+  const i64 nn = i64(ns) * ns, nt = i64(na) * na;
+  LDFT_REQUIRE(nt <= std::numeric_limits<int>::max(), "gto: too many metric pairs");
+  double* z = ar.alloc<double>(nn);
+  {
+    ArenaScope work(ar);
+    Triple* tr = ar.alloc<Triple>(nt);
+    parallel_for(dev, nt, [=] __device__(i64 i) {
+      tr[i] = {first + int(i / na), first + na, first + int(i % na)};
+    });
+    double* m = ar.alloc<double>(i64(nc) * nc);
+    coulomb_3c(dev, orb.shells, orb.exps, orb.coefs, rys, tr, static_cast<int>(nt), m, nc, 0, 1, false, 0, omega);
+    double* y = ar.alloc<double>(i64(nc) * ns);
+    gemm(dev, 'N', 'N', nc, ns, nc, 1.0, m, nc, aux.c2s, nc, 0.0, y, nc);
+    gemm(dev, 'T', 'N', ns, ns, nc, 1.0, aux.c2s, nc, y, nc, 0.0, z, ns);
+  }
+  dev.download(out, z, nn * sizeof(double));
+  if (!w) return false;
+
+  // Column-major upper = row-major lower. Keep the unfactored metric on
+  // the host for public access and for the spectral fallback.
+  const int info = dense_solver::potrf_real(dev, z, ns);
+  LDFT_REQUIRE(info >= 0, "gto: invalid auxiliary potrf argument " << -info);
+  if (info) return false;
+  double* piv = ar.alloc<double>(ns);
+  parallel_for(dev, ns, [=] __device__(i64 i) { piv[i] = z[i * (ns + 1)]; });
+  dev.download(w, piv, ns * sizeof(double));
+  double scale = 1.0;
+  for (int i = 0; i < ns; ++i) scale = std::max(scale, out[i64(i) * (ns + 1)]);
+  for (int i = 0; i < ns; ++i)
+    if (!(w[i] * w[i] > 1e3 * lindep * scale)) return false;
+  dense_solver::trtri_real(dev, z, ns);
+  parallel_for(dev, nn, [=] __device__(i64 i) {
+    if (i % ns > i / ns) z[i] = 0.0;
+  });
+  dev.download(w, z, nn * sizeof(double));
+  return true;
+}
+
+bool GtoDf::metric(double* out, double* w, double lindep) {
+  return auxiliary_metric(dev_, orb_, aux_, rys_, omega_, out, w, lindep);
 }
 
 GtoDf::~GtoDf() {

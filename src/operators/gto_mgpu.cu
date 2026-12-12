@@ -147,10 +147,12 @@ double shell_extent(const Shell& s, const std::vector<double>& exps, const std::
 // Partition points (npoints x 4) into G spatially compact subsets balanced by chunk cost (n * na^p).
 void partition_points(const std::vector<double>& points, const HostBasis& orb, int ngpu, int target_block,
                       bool quadratic_ao, std::vector<std::vector<double>>& out_pts,
-                      std::vector<std::vector<int>>& out_idx) {
+                      std::vector<std::vector<int>>& out_idx,
+                      std::vector<std::vector<std::pair<int, int>>>* chunks = nullptr) {
   const int npoints = static_cast<int>(points.size() / 4);
   out_pts.assign(ngpu, {});
   out_idx.assign(ngpu, {});
+  if (chunks) chunks->assign(ngpu, {});
   if (npoints == 0) return;
 
   const int target = std::max(1, std::min(target_block, std::max(1, npoints / (2 * ngpu))));
@@ -225,6 +227,10 @@ void partition_points(const std::vector<double>& points, const HostBasis& orb, i
   for (const auto& c : wr) {
     const int r = static_cast<int>(std::min_element(load.begin(), load.end()) - load.begin());
     load[r] += c.weight;
+    if (chunks) {
+      const int b = static_cast<int>(out_idx[r].size());
+      (*chunks)[r].emplace_back(b, b + c.e - c.b);
+    }
     for (int i = c.b; i < c.e; ++i) {
       const int orig = idx[i];
       out_idx[r].push_back(orig);
@@ -543,28 +549,14 @@ void GtoMgpu::rank_layout(int r, int* gpu, int* fitted, int* raw, int* grid, int
   *cosx = ranks_[r]->cosx_points;
 }
 
-void GtoMgpu::metric(double* out) {
+bool GtoMgpu::metric(double* out, double* w, double lindep) {
+  bool accepted = false;
   threads_->run([&](int r) {
     if (r != 0) return;
-    GtoMgpuRank& rk = *ranks_[0];
-    Device& dev = *rk.dev;
-    ArenaScope sc(dev.arena());
-    const int nc = rk.aux.ncart, ns = rk.aux.nsph, na = rk.aux.nshell, iu = rk.orb.nshell + na;
-    std::vector<Triple> tr;
-    LDFT_REQUIRE(static_cast<i64>(na) * na <= std::numeric_limits<int>::max(), "gto mgpu: too many metric pairs");
-    tr.reserve(static_cast<std::size_t>(na) * na);
-    for (int p = 0; p < na; ++p)
-      for (int q = 0; q < na; ++q) tr.push_back({rk.orb.nshell + p, iu, rk.orb.nshell + q});
-    Triple* d_tr = dev.arena().alloc<Triple>(tr.size());
-    dev.upload(d_tr, tr.data(), tr.size() * sizeof(Triple));
-    double* m = dev.arena().alloc<double>(static_cast<i64>(nc) * nc);
-    coulomb_3c(dev, rk.orb.shells, rk.orb.exps, rk.orb.coefs, rk.rys, d_tr, static_cast<int>(tr.size()), m, nc, 0, 1);
-    double* y = dev.arena().alloc<double>(static_cast<i64>(nc) * ns);
-    double* z = dev.arena().alloc<double>(static_cast<i64>(ns) * ns);
-    gemm(dev, 'N', 'N', nc, ns, nc, 1.0, m, nc, rk.aux.c2s, nc, 0.0, y, nc);
-    gemm(dev, 'T', 'N', ns, ns, nc, 1.0, rk.aux.c2s, nc, y, nc, 0.0, z, ns);
-    dev.download(out, z, static_cast<std::size_t>(ns) * ns * sizeof(double));
+    auto& rk = *ranks_[0];
+    accepted = auxiliary_metric(*rk.dev, rk.orb, rk.aux, rk.rys, 0.0, out, w, lindep);
   });
+  return accepted;
 }
 
 void GtoMgpu::build(const double* w) {
@@ -607,9 +599,13 @@ void GtoMgpu::build(const double* w) {
 
   const std::size_t min_room = *std::min_element(rooms.begin(), rooms.end());
   const int nco = ranks_[0]->orb.ncart;
-  const double per_c = 8.0 * (static_cast<double>(nco) * nco + static_cast<double>(nco) * ns + nn + 2.0 * np) +
+  // x is reused for the gather (or two streaming slots), not live alongside
+  // it. Larger rounds reduce both collectives and reads of the accumulated B.
+  const i64 cart = static_cast<i64>(nco) * nco;
+  const i64 gathered = std::min(g * np, cart + nn + 2 * np);
+  const double per_c = 8.0 * (std::max(cart, gathered) + static_cast<i64>(nco) * ns) +
                        sizeof(Triple) * static_cast<double>(pairs_.size());
-  int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.40 * static_cast<double>(min_room) / per_c)));
+  int cmax = static_cast<int>(std::clamp(0.80 * min_room / per_c, 1.0, 2048.0));
   if (const char* e = std::getenv("LOUPDFT_GTO_RAW_CMAX")) cmax = std::max(1, std::min(cmax, std::atoi(e)));
 
   struct RawBlock {
@@ -1161,14 +1157,15 @@ void GtoMgpu::set_grid(const std::vector<double>& points, const std::vector<doub
   LDFT_REQUIRE(!points.empty(), "gto mgpu: empty XC grid");
   grid_npoints_ = static_cast<int>(points.size() / 4);
   std::vector<std::vector<double>> rpts;
-  partition_points(points, orb_h_, ngpu(), block > 0 ? block : 4096, true, rpts, grid_pt_idx_);
+  std::vector<std::vector<std::pair<int, int>>> chunks;
+  partition_points(points, orb_h_, ngpu(), block > 0 ? block : 4096, true, rpts, grid_pt_idx_, &chunks);
   const int nao = orb_h_.nsph;
   threads_->run([&](int r) {
     GtoMgpuRank& rk = *ranks_[r];
     rk.grid.reset();
     if (!rpts[r].empty()) {
       rk.grid = std::make_unique<GtoGrid>(*rk.dev, orb_h_.shells, orb_h_.exps, orb_h_.coefs, orb_h_.c2s, nao, centres,
-                                          rpts[r], block);
+                                          rpts[r], block, &chunks[r], rk.orb.c2s);
     }
   });
 }
