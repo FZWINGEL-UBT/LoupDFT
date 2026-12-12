@@ -387,7 +387,9 @@ class DensityFit:
         check(lib().ldft_gto_fit_bytes(self._h, ctypes.byref(sb), ctypes.byref(db)))
         self.sparse_bytes = int(sb.value)
         self.dense_bytes = int(db.value)
-    def __del__(self):
+
+    def close(self):
+        """Release the native GPU arena and operator handles immediately."""
         h = getattr(self, "_h", None)
         if h:
             try:
@@ -396,6 +398,9 @@ class DensityFit:
                 return
             lib().ldft_gto_free(h)
             self._h = None
+
+    def __del__(self):
+        self.close()
 
     @property
     def mgpu_backend(self) -> str:

@@ -1371,8 +1371,9 @@ class ImplicitSolvent:
         return g, None
 
     def close(self) -> None:
-        if self._engine is not None:
-            self._engine.close()
+        eng = getattr(self, "_engine", None)
+        if eng is not None:
+            eng.close()
             self._engine = None
 
     def __del__(self):
@@ -1434,7 +1435,7 @@ class Embedding:
 
         if pauli_wall is not None:
             if isinstance(pauli_wall, dict):
-                amps = pauli_wall["amplitudes"]
+                amps = pauli_wall["amplitudes"] if "amplitudes" in pauli_wall else pauli_wall["heights"]
                 betas = pauli_wall["exponents"]
             else:
                 amps, betas = pauli_wall
@@ -1959,8 +1960,9 @@ class Embedding:
         return g_qm, g_mm
 
     def close(self) -> None:
-        if self._engine is not None:
-            self._engine.close()
+        eng = getattr(self, "_engine", None)
+        if eng is not None:
+            eng.close()
             self._engine = None
 
     def __del__(self):

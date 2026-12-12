@@ -52,6 +52,7 @@ def _pyscf_df_uks(mol, xc, grid_level=3, conv_tol=1e-12):
         mf = dft.UKS(mol, xc=PYXC[xc]).density_fit(auxbasis=AUX)
         mf.grids.level = grid_level
     mf.conv_tol = conv_tol
+    mf.conv_tol_grad = min(1e-8, float(np.sqrt(conv_tol)))
     mf.max_cycle = 200
     mf.kernel()
     if not mf.converged:
@@ -59,6 +60,7 @@ def _pyscf_df_uks(mol, xc, grid_level=3, conv_tol=1e-12):
         # second-order SOSCF (newton) converges cleanly to the stationary point.
         mf = mf.newton()
         mf.conv_tol = conv_tol
+        mf.conv_tol_grad = float(np.sqrt(conv_tol))
         mf.kernel()
     assert mf.converged
     return mf

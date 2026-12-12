@@ -463,6 +463,24 @@ class NativeRKS:
         from .gto_grad import nuc_grad
         return nuc_grad(self, self.timings, return_mm=return_mm)
 
+    def close(self):
+        """Release GPU arenas (DensityFit, solvent, embedding) while keeping host SCF arrays intact."""
+        fit = getattr(self, "fit", None)
+        if fit is not None and hasattr(fit, "close"):
+            fit.close()
+        self.fit = None
+        for attr in ("solvent", "embedding"):
+            obj = getattr(self, attr, None)
+            if obj is not None and hasattr(obj, "close"):
+                obj.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
 
 class NativeUKS(NativeRKS):
     """Unrestricted (open-shell) Kohn-Sham SCF on the native Gaussian engine (HF, LDA, PBE, PBE0).

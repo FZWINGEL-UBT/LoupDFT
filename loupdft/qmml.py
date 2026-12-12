@@ -950,7 +950,8 @@ class SnapshotNMRConfig:
     outer_solvent: Optional[str] = "water"
     outer_method: str = "iefpcm"          # "cpcm" | "iefpcm" | "smd" | "ddcosmo" | "ddpcm"
     outer_eps: Optional[float] = None
-    smearing_sigma_ang: float = POLAR_SIGMA_D_ANG  # Gaussian smearing width (Angstrom) for Level 2/3A
+    smearing_sigma_ang: float = POLAR_SIGMA_D_ANG  # Gaussian smearing width (Angstrom) for Level 2/3A MACE-POLAR-1
+    classical_smearing_sigma_ang: Optional[float] = None  # Classical Level 2 / 3B smearing (None = bare 1/r)
     thole_a: float = 2.1304
     r_cut_ang: Optional[float] = None     # RI far-field split radius (Angstrom); None => auto
     # MACE models for Mode A MD and Level 2/3A electrostatics
@@ -1008,6 +1009,10 @@ class SnapshotNMRPipeline:
         dt_fs: float = 1.0,
         sample_interval_ps: float = 1.0,
         pressure_bar: float = 1.0,
+        tdamp_fs: float = 100.0,
+        pdamp_fs: float = 1000.0,
+        friction_per_fs: float = 0.01,
+        relax_first: bool = True,
         seed: int = 1,
         work_dir: Optional[Union[str, Path]] = None,
         npt_model: Optional[str] = None,
@@ -1027,9 +1032,16 @@ class SnapshotNMRPipeline:
             raise ValueError("generate_snapshots requires a 3D periodic ASE Atoms cell (pbc=True)")
 
         T = float(self.config.temperature_K)
+        pressure_gpa = float(pressure_bar) * 1.0e-4  # 1 bar = 1e-4 GPa
         npt_m = npt_model or self.config.md_npt_model
         nvt_m = nvt_model or self.config.md_nvt_model
         out_root = Path(work_dir) if work_dir is not None else None
+
+        # Draw Maxwell-Boltzmann initial velocities if starting from rest (needed for deterministic MTK)
+        if float(atoms.get_kinetic_energy()) < 1e-12 and T > 0.0:
+            from ase.md.velocitydistribution import MaxwellBoltzmannDistribution, Stationary
+            MaxwellBoltzmannDistribution(atoms, temperature_K=T, rng=np.random.default_rng(seed))
+            Stationary(atoms)
 
         # Stage 1: NPT equilibration
         npt_steps = max(0, int(round((npt_equil_ps * 1000.0) / dt_fs)))
@@ -1037,28 +1049,58 @@ class SnapshotNMRPipeline:
             ff_npt = lm.load(npt_m)
             if hasattr(lm.integrators, "MTK"):
                 npt_int = lm.integrators.MTK(
-                    timestep_fs=dt_fs, temperature_K=T, pressure_bar=pressure_bar
+                    timestep_fs=dt_fs,
+                    temperature_K=T,
+                    pressure_GPa=pressure_gpa,
+                    tdamp_fs=float(tdamp_fs),
+                    pdamp_fs=float(pdamp_fs),
+                )
+            elif hasattr(lm.integrators, "LangevinBAOAB"):
+                npt_int = lm.integrators.LangevinBAOAB(
+                    timestep_fs=dt_fs,
+                    temperature_K=T,
+                    friction_per_fs=float(friction_per_fs),
+                    pressure_GPa=pressure_gpa,
                 )
             else:
-                npt_int = lm.integrators.Langevin(timestep_fs=dt_fs, temperature_K=T)
+                npt_int = lm.integrators.Langevin(
+                    timestep_fs=dt_fs, temperature_K=T, friction_per_fs=float(friction_per_fs)
+                )
             npt_out = lm.Output(str(out_root / "npt")) if out_root is not None else None
             sim_npt = lm.Simulation(atoms, ff_npt, integrator=npt_int, output=npt_out, seed=seed)
-            sim_npt.run(npt_steps)
-            atoms = sim_npt.atoms.copy() if hasattr(sim_npt, "atoms") else atoms
+            try:
+                if relax_first and hasattr(sim_npt, "relax"):
+                    sim_npt.relax(fmax=0.25, steps=100)
+                sim_npt.run(npt_steps)
+                atoms = sim_npt.atoms.copy() if hasattr(sim_npt, "atoms") else atoms
+            finally:
+                if hasattr(sim_npt, "close"):
+                    sim_npt.close()
 
         # Stage 2: NVT production with periodic snapshot extraction
         ff_nvt = lm.load(nvt_m)
-        nvt_int = lm.integrators.Langevin(timestep_fs=dt_fs, temperature_K=T)
+        if hasattr(lm.integrators, "BAOAB"):
+            nvt_int = lm.integrators.BAOAB(
+                timestep_fs=dt_fs, temperature_K=T, friction_per_fs=float(friction_per_fs)
+            )
+        else:
+            nvt_int = lm.integrators.Langevin(
+                timestep_fs=dt_fs, temperature_K=T, friction_per_fs=float(friction_per_fs)
+            )
         n_samples = max(1, int(round(nvt_prod_ps / sample_interval_ps)))
         steps_per_sample = max(1, int(round((sample_interval_ps * 1000.0) / dt_fs)))
         nvt_out = lm.Output(str(out_root / "nvt")) if out_root is not None else None
         sim_nvt = lm.Simulation(atoms, ff_nvt, integrator=nvt_int, output=nvt_out, seed=seed + 1)
 
         snapshots: List[Any] = []
-        for _ in range(n_samples):
-            sim_nvt.run(steps_per_sample)
-            frame = sim_nvt.atoms.copy() if hasattr(sim_nvt, "atoms") else atoms.copy()
-            snapshots.append(frame)
+        try:
+            for _ in range(n_samples):
+                sim_nvt.run(steps_per_sample)
+                frame = sim_nvt.atoms.copy() if hasattr(sim_nvt, "atoms") else atoms.copy()
+                snapshots.append(frame)
+        finally:
+            if hasattr(sim_nvt, "close"):
+                sim_nvt.close()
         return snapshots
 
     def _build_solvent_and_embedding(self, droplet: CarvedDroplet):
@@ -1085,16 +1127,21 @@ class SnapshotNMRPipeline:
                 if cfg.classical_charge_map is not None:
                     q_e, _ = _classical_charges_and_alphas(droplet.emb_species, cfg.classical_charge_map)
                     dip_bohr = None
+                    sig_l2 = (
+                        None if cfg.classical_smearing_sigma_ang is None
+                        else float(cfg.classical_smearing_sigma_ang) * ANG_TO_BOHR
+                    )
                 else:
                     ff = self._get_polar_ff()
                     q_e, dip_bohr = _oneshot_polar_mace_multipoles(
                         ff, droplet.emb_species, droplet.emb_positions
                     )
+                    sig_l2 = sigma_bohr
                 emb_obj = Embedding(
                     coords=coords_bohr,
                     charges=q_e,
                     dipoles=dip_bohr,
-                    smearing_sigma=sigma_bohr,
+                    smearing_sigma=sig_l2,
                     r_cut=r_cut_bohr,
                 )
             elif self.level == "3a":
@@ -1116,12 +1163,17 @@ class SnapshotNMRPipeline:
                 q_e, alpha_bohr3 = _classical_charges_and_alphas(
                     droplet.emb_species, cfg.classical_charge_map, cfg.classical_alpha_map
                 )
+                sig_3b = (
+                    None if cfg.classical_smearing_sigma_ang is None
+                    else float(cfg.classical_smearing_sigma_ang) * ANG_TO_BOHR
+                )
                 emb_obj = Embedding(
                     coords=coords_bohr,
                     charges=q_e,
                     polarizabilities=alpha_bohr3,
                     thole_a=cfg.thole_a,
-                    smearing_sigma=sigma_bohr,
+                    mol_ids=droplet.emb_mol_ids,
+                    smearing_sigma=sig_3b,
                     r_cut=r_cut_bohr,
                 )
         return solvent_obj, emb_obj, polarizer_obj
@@ -1246,8 +1298,7 @@ class SnapshotNMRPipeline:
         finally:
             if polarizer_obj is not None:
                 polarizer_obj.close()
-            if emb_obj is not None and hasattr(emb_obj, "close"):
-                emb_obj.close()
+            mf.close()
             if solvent_obj is not None and hasattr(solvent_obj, "close"):
                 solvent_obj.close()
 
@@ -1289,8 +1340,7 @@ class SnapshotNMRPipeline:
             sigma = giao_shielding(mf)
             iso = np.trace(sigma, axis1=1, axis2=2) / 3.0
         finally:
-            if solv is not None and hasattr(solv, "close"):
-                solv.close()
+            mf.close()
 
         by_el: Dict[str, float] = {}
         for el in sorted(set(ref_symbols)):
@@ -1658,6 +1708,7 @@ class CoupledQMMLMD:
         cell_ang: Optional[np.ndarray] = None,
         velocities_ang_per_fs: Optional[np.ndarray] = None,
         masses_amu: Optional[Sequence[float]] = None,
+        mol_ids: Optional[Sequence[int]] = None,
         classical_charge_map: Optional[Dict[str, float]] = None,
         classical_alpha_map: Optional[Dict[str, float]] = None,
     ):
@@ -1686,6 +1737,10 @@ class CoupledQMMLMD:
         self.ff_qm = ff_qm
         self._charge_map = classical_charge_map
         self._alpha_map = classical_alpha_map
+        self._env_mol_ids = (
+            None if mol_ids is None
+            else np.asarray(mol_ids, dtype=np.int32)[self.env_idx]
+        )
 
         # Velocities stored internally in Angstrom / fs
         if velocities_ang_per_fs is not None:
@@ -1739,11 +1794,14 @@ class CoupledQMMLMD:
         opts.update(cfg.scf_options)
         mf = NativeUKS(mol, **opts) if cfg.spin != 0 else NativeRKS(mol, **opts)
         dm0 = reorthonormalize_dm0(self._prev_mf, mol)
-        e_ha = float(mf.kernel(dm0=dm0))
-        if not mf.converged:
-            raise RuntimeError(f"Mode B SCF did not converge in {getattr(mf, 'cycles', '?')} cycles")
+        try:
+            e_ha = float(mf.kernel(dm0=dm0))
+            if not mf.converged:
+                raise RuntimeError(f"Mode B SCF did not converge in {getattr(mf, 'cycles', '?')} cycles")
+            grad_out = nuc_grad(mf, return_mm=return_mm)
+        finally:
+            mf.close()
         self._prev_mf = mf
-        grad_out = nuc_grad(mf, return_mm=return_mm)
         return e_ha, grad_out, mf
 
     def evaluate_energy_and_forces(self, positions_ang: Optional[np.ndarray] = None) -> Tuple[float, np.ndarray]:
@@ -1844,7 +1902,8 @@ class CoupledQMMLMD:
                 charges=q_e,
                 polarizabilities=alpha_bohr3 if pmode == "thole" else None,
                 thole_a=cfg.thole_a,
-                smearing_sigma=cfg.smearing_sigma_ang * ANG_TO_BOHR,
+                mol_ids=self._env_mol_ids,
+                smearing_sigma=None if pmode == "thole" else cfg.smearing_sigma_ang * ANG_TO_BOHR,
             )
             try:
                 e_qm_ha, (g_qm_au, g_mm_au), _ = self._eval_qm_scf_and_grad(qm_pos, embedding=emb, return_mm=True)
