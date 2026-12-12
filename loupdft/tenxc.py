@@ -914,53 +914,51 @@ class TenXC:
             tx.fit_lr.set_k_single(False)
             dm_s = 0.5 * (dm + dm.T)
             w, u = np.linalg.eigh(dm_s)
-            keep = w > 1e-12 * max(float(w.max()), 1e-300)
+            keep = w > 1e-8 * max(float(w.max()), 1e-300)
             co = u[:, keep] * np.sqrt(w[keep]) if np.any(keep) else np.zeros((nao, 0))
             veff, e2, parts = tx._veff_closed(co, return_parts=True)
             return tag_array(veff, ecoul=parts["e_j"], exc=e2 - parts["e_j"], vj=parts["j"])
+
+        def k_chunked(fit, x, y, max_cols):
+            acc = np.zeros((nao, nao))
+            for i0 in range(0, x.shape[1], max_cols):
+                acc += fit.get_k_factors(x[:, i0 : i0 + max_cols], y[:, i0 : i0 + max_cols])
+            return acc
 
         def gpu_response(mo_coeff, mo_occ, dm1, hermi=1):
             dm1 = np.asarray(dm1)
             single_mat = (dm1.ndim == 2)
             dm1s = [dm1] if single_mat else list(dm1)
             co = mo_coeff[:, mo_occ > 0.5] * np.sqrt(2.0)
+            max_cols = max(1, co.shape[1])
             dm0 = co @ co.T
             a_sr_s = tx.a_sr_scf
             w_klr = (tx.a_lr_scf - a_sr_s) if a_sr_s != 0.0 else tx.a_lr_scf
             out = []
-            # Use coarse grid + FP32 K for the second-derivative Hessian-vector product (10-20x faster);
-            # veff_from_dm always restores exact fine grid + FP64 so stationary point energy is exact.
-            if tx.coarse_grids is not None:
-                tx._use_grid(tx.coarse_grids)
-            tx.fit_j.set_k_single(True)
-            tx.fit_lr.set_k_single(True)
-            try:
-                for d1 in dm1s:
-                    d1s = 0.5 * (d1 + d1.T)
-                    r1 = tx.fit_j.get_j(d1s)
-                    x, y = dm_to_factors(d1s)
-                    if a_sr_s != 0.0 and x.shape[1] > 0:
-                        r1 -= 0.5 * a_sr_s * tx.fit_j.get_k_factors(x, y)
-                    if w_klr != 0.0 and x.shape[1] > 0:
-                        r1 -= 0.5 * w_klr * tx.fit_lr.get_k_factors(x, y)
-                    nrm = float(np.linalg.norm(d1s))
-                    if nrm > 1e-15:
-                        eps = 1e-6 / nrm
-                        _, _, vp = tx.fit_j.vxc(dm0 + eps * d1s, tx.sr_kind, 1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
-                        _, _, vm = tx.fit_j.vxc(dm0 - eps * d1s, tx.sr_kind, 1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
-                        r1 += (vp - vm) / (2.0 * eps)
-                        if tx.a_lr_scf < 1.0:
-                            kind_full = "r2scan" if tx.sr_x == "r2scan" else "pbe"
-                            _, _, vfp = tx.fit_j.vxc(dm0 + eps * d1s, kind_full, 1.0, 0.0, omega=0.0)
-                            _, _, vfm = tx.fit_j.vxc(dm0 - eps * d1s, kind_full, 1.0, 0.0, omega=0.0)
-                            _, _, vsp = tx.fit_j.vxc(dm0 + eps * d1s, tx.sr_kind, 1.0, 0.0, omega=tx.omega)
-                            _, _, vsm = tx.fit_j.vxc(dm0 - eps * d1s, tx.sr_kind, 1.0, 0.0, omega=tx.omega)
-                            r1 += (1.0 - tx.a_lr_scf) * ((vfp - vsp) - (vfm - vsm)) / (2.0 * eps)
-                    out.append(r1)
-            finally:
-                tx.fit_j.set_k_single(False)
-                tx.fit_lr.set_k_single(False)
-                tx._use_grid(tx.grids)
+            # Coarse grid is set ONCE around the stability solve (never toggled inside gpu_response
+            # to avoid phi_cache rebuilds); chunk K factors to <=nocc columns so device arena never overflows.
+            for d1 in dm1s:
+                d1s = 0.5 * (d1 + d1.T)
+                r1 = tx.fit_j.get_j(d1s)
+                x, y = dm_to_factors(d1s)
+                if a_sr_s != 0.0 and x.shape[1] > 0:
+                    r1 -= 0.5 * a_sr_s * k_chunked(tx.fit_j, x, y, max_cols)
+                if w_klr != 0.0 and x.shape[1] > 0:
+                    r1 -= 0.5 * w_klr * k_chunked(tx.fit_lr, x, y, max_cols)
+                nrm = float(np.linalg.norm(d1s))
+                if nrm > 1e-15:
+                    eps = 1e-6 / nrm
+                    _, _, vp = tx.fit_j.vxc(dm0 + eps * d1s, tx.sr_kind, 1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
+                    _, _, vm = tx.fit_j.vxc(dm0 - eps * d1s, tx.sr_kind, 1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
+                    r1 += (vp - vm) / (2.0 * eps)
+                    if tx.a_lr_scf < 1.0:
+                        kind_full = "r2scan" if tx.sr_x == "r2scan" else "pbe"
+                        _, _, vfp = tx.fit_j.vxc(dm0 + eps * d1s, kind_full, 1.0, 0.0, omega=0.0)
+                        _, _, vfm = tx.fit_j.vxc(dm0 - eps * d1s, kind_full, 1.0, 0.0, omega=0.0)
+                        _, _, vsp = tx.fit_j.vxc(dm0 + eps * d1s, tx.sr_kind, 1.0, 0.0, omega=tx.omega)
+                        _, _, vsm = tx.fit_j.vxc(dm0 - eps * d1s, tx.sr_kind, 1.0, 0.0, omega=tx.omega)
+                        r1 += (1.0 - tx.a_lr_scf) * ((vfp - vsp) - (vfm - vsm)) / (2.0 * eps)
+                out.append(r1)
             return out[0] if single_mat else np.array(out)
 
         mf = scf.RHF(self.mol)
@@ -1017,10 +1015,15 @@ class TenXC:
             mf.mo_energy = self.mo_energy
             mf.mo_occ = self.mo_occ
             for _ in range(max(1, max_follow + 1)):
-                mo_new, stable = stability.rhf_internal(
-                    mf, with_symmetry=False, verbose=4 if self.verbose else 0,
-                    return_status=True, tol=1e-3,
-                )
+                if self.coarse_grids is not None:
+                    self._use_grid(self.coarse_grids)
+                try:
+                    mo_new, stable = stability.rhf_internal(
+                        mf, with_symmetry=False, verbose=4 if self.verbose else 0,
+                        return_status=True, nroots=1, tol=1e-2,
+                    )
+                finally:
+                    self._use_grid(self.grids)
                 if stable or not follow or follows >= max_follow:
                     break
                 follows += 1
@@ -1063,10 +1066,15 @@ class TenXC:
                 mf.mo_occ = np.array([self.mo_occ[0], self.mo_occ[1]])
             stab_fn = stability.rohf_internal if self.restricted_open else stability.uhf_internal
             for _ in range(max(1, max_follow + 1)):
-                mo_new, stable = stab_fn(
-                    mf, with_symmetry=False, verbose=4 if self.verbose else 0,
-                    return_status=True, tol=1e-3,
-                )
+                if self.coarse_grids is not None:
+                    self._use_grid(self.coarse_grids)
+                try:
+                    mo_new, stable = stab_fn(
+                        mf, with_symmetry=False, verbose=4 if self.verbose else 0,
+                        return_status=True, nroots=1, tol=1e-2,
+                    )
+                finally:
+                    self._use_grid(self.grids)
                 if stable or not follow or follows >= max_follow:
                     break
                 follows += 1
@@ -1315,13 +1323,19 @@ class TenXC:
             dma, dmb = dm[0], dm[1]
             wa, ua = np.linalg.eigh(0.5 * (dma + dma.T))
             wb, ub = np.linalg.eigh(0.5 * (dmb + dmb.T))
-            ka = wa > 1e-12 * max(float(wa.max()), 1e-300)
-            kb = wb > 1e-12 * max(float(wb.max()), 1e-300)
+            ka = wa > 1e-8 * max(float(wa.max()), 1e-300)
+            kb = wb > 1e-8 * max(float(wb.max()), 1e-300)
             coa = ua[:, ka] * np.sqrt(wa[ka]) if np.any(ka) else np.zeros((nao, 0))
             cob = ub[:, kb] * np.sqrt(wb[kb]) if np.any(kb) else np.zeros((nao, 0))
             va, vb, e2, parts = tx._veff_uks(coa, cob, return_parts=True)
             v = tag_array(np.array([va, vb]), ecoul=parts["e_j"], exc=e2 - parts["e_j"], vj=parts["j"])
             return v
+
+        def k_chunked(fit, x, y, max_cols):
+            acc = np.zeros((nao, nao))
+            for i0 in range(0, x.shape[1], max_cols):
+                acc += fit.get_k_factors(x[:, i0 : i0 + max_cols], y[:, i0 : i0 + max_cols])
+            return acc
 
         def gpu_response(mo_coeff, mo_occ, dm1, hermi=1):
             dm1 = np.asarray(dm1)
@@ -1333,62 +1347,54 @@ class TenXC:
             else:
                 ca_o = mo_coeff[0][:, mo_occ[0] > 0.5]
                 cb_o = mo_coeff[1][:, mo_occ[1] > 0.5]
+            max_cols = max(1, ca_o.shape[1], cb_o.shape[1])
             dm0_a = ca_o @ ca_o.T
             dm0_b = cb_o @ cb_o.T
             a_sr_s = tx.a_sr_scf
             w_klr = (tx.a_lr_scf - a_sr_s) if a_sr_s != 0.0 else tx.a_lr_scf
             out = []
-            # Use coarse grid + FP32 K for the second-derivative Hessian-vector product (10-20x faster);
-            # veff_from_dm always restores exact fine grid + FP64 so stationary point energy is exact.
-            if tx.coarse_grids is not None:
-                tx._use_grid(tx.coarse_grids)
-            tx.fit_j.set_k_single(True)
-            tx.fit_lr.set_k_single(True)
-            try:
-                for d1 in dm1s:
-                    d1a, d1b = 0.5 * (d1[0] + d1[0].T), 0.5 * (d1[1] + d1[1].T)
-                    vj1 = tx.fit_j.get_j(d1a + d1b)
-                    r1a = vj1.copy()
-                    r1b = vj1.copy()
-                    xa, ya = dm_to_factors(d1a)
-                    xb, yb = dm_to_factors(d1b)
-                    if a_sr_s != 0.0:
-                        if xa.shape[1] > 0:
-                            r1a -= a_sr_s * tx.fit_j.get_k_factors(xa, ya)
-                        if xb.shape[1] > 0:
-                            r1b -= a_sr_s * tx.fit_j.get_k_factors(xb, yb)
-                    if w_klr != 0.0:
-                        if xa.shape[1] > 0:
-                            r1a -= w_klr * tx.fit_lr.get_k_factors(xa, ya)
-                        if xb.shape[1] > 0:
-                            r1b -= w_klr * tx.fit_lr.get_k_factors(xb, yb)
-                    # Central finite difference on GPU vxc_uks along tangent (d1a, d1b)
-                    nrm = max(float(np.linalg.norm(d1a)), float(np.linalg.norm(d1b)))
-                    if nrm > 1e-15:
-                        eps = 1e-6 / nrm
-                        _, _, vap, vbp = tx.fit_j.vxc_uks(dm0_a + eps * d1a, dm0_b + eps * d1b, tx.sr_kind,
-                                                          1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
-                        _, _, vam, vbm = tx.fit_j.vxc_uks(dm0_a - eps * d1a, dm0_b - eps * d1b, tx.sr_kind,
-                                                          1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
-                        r1a += (vap - vam) / (2.0 * eps)
-                        r1b += (vbp - vbm) / (2.0 * eps)
-                        if tx.a_lr_scf < 1.0:
-                            kind_full = "r2scan" if tx.sr_x == "r2scan" else "pbe"
-                            _, _, vfap, vfbp = tx.fit_j.vxc_uks(dm0_a + eps * d1a, dm0_b + eps * d1b, kind_full,
-                                                                1.0, 0.0, omega=0.0)
-                            _, _, vfam, vfbm = tx.fit_j.vxc_uks(dm0_a - eps * d1a, dm0_b - eps * d1b, kind_full,
-                                                                1.0, 0.0, omega=0.0)
-                            _, _, vsap, vsbp = tx.fit_j.vxc_uks(dm0_a + eps * d1a, dm0_b + eps * d1b, tx.sr_kind,
-                                                                1.0, 0.0, omega=tx.omega)
-                            _, _, vsam, vsbm = tx.fit_j.vxc_uks(dm0_a - eps * d1a, dm0_b - eps * d1b, tx.sr_kind,
-                                                                1.0, 0.0, omega=tx.omega)
-                            r1a += (1.0 - tx.a_lr_scf) * ((vfap - vsap) - (vfam - vsam)) / (2.0 * eps)
-                            r1b += (1.0 - tx.a_lr_scf) * ((vfbp - vsbp) - (vfbm - vsbm)) / (2.0 * eps)
-                    out.append(np.array([r1a, r1b]))
-            finally:
-                tx.fit_j.set_k_single(False)
-                tx.fit_lr.set_k_single(False)
-                tx._use_grid(tx.grids)
+            # Coarse grid is set ONCE around the stability solve (never toggled inside gpu_response
+            # to avoid phi_cache rebuilds); chunk K factors to <=na columns so device arena never overflows.
+            for d1 in dm1s:
+                d1a, d1b = 0.5 * (d1[0] + d1[0].T), 0.5 * (d1[1] + d1[1].T)
+                vj1 = tx.fit_j.get_j(d1a + d1b)
+                r1a = vj1.copy()
+                r1b = vj1.copy()
+                xa, ya = dm_to_factors(d1a)
+                xb, yb = dm_to_factors(d1b)
+                if a_sr_s != 0.0:
+                    if xa.shape[1] > 0:
+                        r1a -= a_sr_s * k_chunked(tx.fit_j, xa, ya, max_cols)
+                    if xb.shape[1] > 0:
+                        r1b -= a_sr_s * k_chunked(tx.fit_j, xb, yb, max_cols)
+                if w_klr != 0.0:
+                    if xa.shape[1] > 0:
+                        r1a -= w_klr * k_chunked(tx.fit_lr, xa, ya, max_cols)
+                    if xb.shape[1] > 0:
+                        r1b -= w_klr * k_chunked(tx.fit_lr, xb, yb, max_cols)
+                # Central finite difference on GPU vxc_uks along tangent (d1a, d1b)
+                nrm = max(float(np.linalg.norm(d1a)), float(np.linalg.norm(d1b)))
+                if nrm > 1e-15:
+                    eps = 1e-6 / nrm
+                    _, _, vap, vbp = tx.fit_j.vxc_uks(dm0_a + eps * d1a, dm0_b + eps * d1b, tx.sr_kind,
+                                                      1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
+                    _, _, vam, vbm = tx.fit_j.vxc_uks(dm0_a - eps * d1a, dm0_b - eps * d1b, tx.sr_kind,
+                                                      1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
+                    r1a += (vap - vam) / (2.0 * eps)
+                    r1b += (vbp - vbm) / (2.0 * eps)
+                    if tx.a_lr_scf < 1.0:
+                        kind_full = "r2scan" if tx.sr_x == "r2scan" else "pbe"
+                        _, _, vfap, vfbp = tx.fit_j.vxc_uks(dm0_a + eps * d1a, dm0_b + eps * d1b, kind_full,
+                                                            1.0, 0.0, omega=0.0)
+                        _, _, vfam, vfbm = tx.fit_j.vxc_uks(dm0_a - eps * d1a, dm0_b - eps * d1b, kind_full,
+                                                            1.0, 0.0, omega=0.0)
+                        _, _, vsap, vsbp = tx.fit_j.vxc_uks(dm0_a + eps * d1a, dm0_b + eps * d1b, tx.sr_kind,
+                                                            1.0, 0.0, omega=tx.omega)
+                        _, _, vsam, vsbm = tx.fit_j.vxc_uks(dm0_a - eps * d1a, dm0_b - eps * d1b, tx.sr_kind,
+                                                            1.0, 0.0, omega=tx.omega)
+                        r1a += (1.0 - tx.a_lr_scf) * ((vfap - vsap) - (vfam - vsam)) / (2.0 * eps)
+                        r1b += (1.0 - tx.a_lr_scf) * ((vfbp - vsbp) - (vfbm - vsbm)) / (2.0 * eps)
+                out.append(np.array([r1a, r1b]))
             return out[0] if single_mat else np.array(out)
 
         base_cls = scf.rohf.ROHF if self.restricted_open else scf.uhf.UHF
