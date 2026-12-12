@@ -36,6 +36,12 @@ int potrf_real(Device& dev, double* a, int n);
 // Real symmetric eigendecomposition A = V diag(w) V^T (upper triangle, eigenvectors overwrite A, w ascending).
 void syevd_real(Device& dev, double* a, int n, double* w);
 
+// Eigenvalues only, ascending, of one real symmetric (a: double*) or complex Hermitian (a: c64*)
+// matrix. Upper triangle, input destroyed. eigvals_bytes queries the arena scratch, including info
+// and alignment, without reading or modifying a or w. ROCm's solver pool is outside the arena.
+std::size_t eigvals_bytes(Device& dev, void* a, int n, double* w, bool real);
+void eigvals(Device& dev, void* a, int n, double* w, bool real);
+
 }  // namespace ldft::dense_solver
 
 #if defined(__CUDACC__) || defined(__HIPCC__)

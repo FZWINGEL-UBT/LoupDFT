@@ -2,6 +2,8 @@
 #include <cstring>
 
 #include "api/system.hpp"
+#include "api/system_tenxc.hpp"
+#include "api/tenxc_local.hpp"
 #include "core/error.hpp"
 #include "core/parallel_for.cuh"
 #include "solvers/subspace.hpp"
@@ -12,7 +14,8 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
   LDFT_REQUIRE(committed(), "system not committed");
   // the operators below act on full-sphere complex wavefunctions; a system of real wavefunctions builds
   // its full-sphere Hamiltonian for them now (the eigensolver and *_gamma entries use the half sphere)
-  if (gamma_real) ensure_full();
+  const bool tenxc_op = op == "tenxc_local" || op == "tenxc_local_target";
+  if (gamma_real && op != "gamma_psi" && op != "exchange_trials" && !tenxc_op) ensure_full();
   // (and the Hubbard object of the full sphere: the name hubbard below)
   HubbardU* const hubbard = gamma_real ? hubbard_full.get() : this->hubbard.get();
   Device& d = *dev;
@@ -32,7 +35,45 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     return p;
   };
 
-  if (op == "g_to_r") {
+  if (op == "gamma_psi") {
+    LDFT_REQUIRE(gamma_real && davidson && last_scf.converged && !comm && !kwindows,
+                 "gamma_psi requires converged real Gamma orbitals on one GPU");
+    const i64 bytes = static_cast<i64>(nspin) * nbands * basis->npw_pad() * sizeof(c64);
+    need(0, bytes);
+    d.download(out, expand_gamma(davidson->psi(), nbands), bytes);
+  } else if (op == "exchange_trials") {
+    // Full-sphere psi[nk,nbands,npw_pad], then v and initial hv[nk,width,npw_pad].
+    // No SCF: exercise only the signed nonzero LR modes, not the solver's -chi P_occ.
+    const int nocc = static_cast<int>(nelec / 2.);
+    const i64 stride = static_cast<i64>(basis->nk()) * basis->npw_pad() * sizeof(c64);
+    LDFT_REQUIRE(nspin == 1 && !comm && !kwindows && nocc > 0 && nocc <= nbands &&
+                     out_bytes > 0 && out_bytes <= stride * nbands && out_bytes % stride == 0,
+                 "exchange_trials: need a single GPU, paired orbitals and valid trial width");
+    const int width = static_cast<int>(out_bytes / stride);
+    need(stride * nbands + 2 * out_bytes, out_bytes);
+    auto* psi = static_cast<c64*>(up(in_bytes));
+    if (gamma_real) psi = contract_gamma(psi, nbands + 2 * width);
+    auto& wf = exchange_waves(*this);
+    const i64 count = static_cast<i64>(basis->nk()) * wf.basis().npw_pad();
+    auto* v = psi + count * nbands;
+    auto* hv = v + count * width;
+    add_exchange_trials(d, wf, *basis, psi, nbands, nocc, v, width, .42, params.rho_real_fft != 0, hv);
+    d.download(out, gamma_real ? expand_gamma(hv, width) : hv, out_bytes);
+  } else if (tenxc_op) {
+    // Full-sphere input and output as for apply_h_gamma. Append the five local energy components.
+    const auto state = require_tenxc_state(*this);
+    const i64 nv = static_cast<i64>(basis->nk()) * nbands;
+    const i64 bytes = nv * basis->npw_pad() * sizeof(c64);
+    need(bytes, bytes + 5 * sizeof(double));
+    const auto* x = static_cast<const c64*>(up(bytes));
+    if (gamma_real) x = contract_gamma(x, nbands);
+    c64* hx = ar.alloc<c64>(nv * scf_ham().basis().npw_pad());
+    TenXcLocalOperator local(*this);
+    const auto e = local.apply(x, nbands, state.nocc, op == "tenxc_local_target", hx);
+    const double components[] = {e.e_one, e.e_hartree, e.e_ewald, e.e_x_sr_semilocal, e.e_c_sr_semilocal};
+    d.download(out, gamma_real ? expand_gamma(hx, nbands) : hx, bytes);
+    std::memcpy(static_cast<char*>(out) + bytes, components, sizeof(components));
+  } else if (op == "g_to_r") {
     need(ng * 16, n * 8);
     auto* fg = static_cast<c64*>(up(in_bytes));
     double* fr = ar.alloc<double>(n);

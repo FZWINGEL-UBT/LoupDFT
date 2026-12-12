@@ -384,6 +384,20 @@ void orthonormalize_search_blocks(Device& dev, Cplx<R>*& w, Cplx<R>*& hw, Cplx<R
 template <class R>
 EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
   if (opt.rmm > 0 && !ham_.has_overlap()) return solve_rmm(opt);
+  return solve_impl<false>(opt, nullptr);
+}
+
+template <class R>
+EigenResult Lobpcg<R>::solve_with_extra(const EigenOptions& opt, const ExtraAction& add, int locked) {
+  LDFT_REQUIRE(opt.rmm == 0 && add, "LOBPCG: extra action requires a callable and the block solver");
+  LDFT_REQUIRE(!locked || (locked > 0 && locked < nb_ && !ham_.has_overlap() && !opt.weights && opt.nconv == 0),
+               "LOBPCG: locked prefix requires an unweighted norm-conserving solve of the remaining bands");
+  return solve_impl<true>(opt, &add, locked);
+}
+
+template <class R>
+template <bool WithExtra>
+EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* add, int locked) {
   const int nb = nb_, nks = nks_, npw = npw_, nk = ham_.basis().nk();
   const bool real = ham_.basis().gamma_half();  // real functions on the half sphere: real block algebra
   const int nconv = opt.nconv > 0 ? std::min(opt.nconv, nb) : nb;
@@ -409,6 +423,13 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
   std::vector<double> norms(nvec);
   i32* d_sel = ar.alloc<i32>(nvec);  // the bands searched along (EigenOptions::shrink)
   std::vector<i32> selected;
+  // Unlike occupancy-based shrinking, a hard lock never rounds the search width
+  // up to four by reintroducing invariant columns. The suffix map is fixed.
+  const int first = WithExtra ? locked : 0;
+  if (first) {
+    const int width = nb - first;
+    parallel_for(dev_, static_cast<i64>(nks) * width, [=] __device__(i64 i) { d_sel[i] = first + i % width; });
+  }
 
   // Hermitian eigenproblem of small matrices a[nks][m][m] in the working precision, solved in double
   auto small_eig = [&](C* a, int m, double* w) {
@@ -437,6 +458,7 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
     orthonormalize(dev_, x_, nks, nb, npw, real);
   }
   ham_.apply(x_, hx_, nb);
+  if constexpr (WithExtra) (*add)(x_, hx_, nb);
   wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, x_, npw, sx, hx_, npw, sx, zero, cc, nb, sg, nks);
   small_eig(cc, nb, d_eps_);
   wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cc, nb, sg, zero, t1_, npw, sx, nks);
@@ -459,13 +481,17 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
     }, d_norm);
     dev_.download(norms.data(), d_norm, nvec * sizeof(double));
     res_norms_.resize(static_cast<std::size_t>(nvec));
-    for (i64 v = 0; v < nvec; ++v) res_norms_[v] = std::sqrt(norms[v]);
+    for (i64 v = 0; v < nvec; ++v) {
+      res_norms_[v] = std::sqrt(norms[v]);
+      if constexpr (WithExtra)
+        LDFT_REQUIRE(std::isfinite(res_norms_[v]), "LOBPCG: nonfinite residual with additional operator");
+    }
     double rmax = 0.0;
     if (opt.weights) {
       for (i64 v = 0; v < nvec; ++v) rmax = std::max(rmax, (*opt.weights)[v] * std::sqrt(norms[v]));
     } else {
       for (int ks = 0; ks < nks; ++ks)
-        for (int b = 0; b < nconv; ++b) rmax = std::max(rmax, std::sqrt(norms[static_cast<std::size_t>(ks) * nb + b]));
+        for (int b = first; b < nconv; ++b) rmax = std::max(rmax, std::sqrt(norms[static_cast<std::size_t>(ks) * nb + b]));
     }
     if (opt.comm) rmax = opt.comm->allreduce(rmax, Comm::Op::Max);  // (several GPUs: the group's)
     res.max_residual = rmax;
@@ -483,7 +509,11 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
     // solve ends when the residual has risen to ten times its smallest: the overlap of such a data set is
     // indefinite in the plane-wave basis (one eigenvalue near -4e-3 per atom), and from a residual near 1e-10
     // the search space loses its S-orthonormal basis and the vectors collapse (0.5 within 30 iterations).
-    if (it >= 2 && (ov ? rmax > 10.0 * r_best : rmax > 1.5 * r_last)) break;
+    // A fixed extra operator can leave a cluster straddling the last requested band.
+    // The Ritz trace still descends while its largest residual grows transiently;
+    // restarting here repeatedly discards the conjugate directions that resolve the
+    // cluster. Keep the same divergence safeguard as for the overlap problem.
+    if (it >= 2 && ((ov || WithExtra) ? rmax > 10.0 * r_best : rmax > 1.5 * r_last)) break;
     r_last = rmax;
     r_best = std::min(r_best, rmax);
 
@@ -496,9 +526,9 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
       return t < 1e29 ? t * (re * re + im * im) : 0.0;
     }, d_ekin);
     // the search block: all bands, or those with something to gain (never with an overlap: S W, S P)
-    const int na = ov ? nb : select_search_bands(opt, norms, nks, nb, nconv, selected);
+    const int na = first ? nb - first : (ov ? nb : select_search_bands(opt, norms, nks, nb, nconv, selected));
     const i32* sel = na < nb ? d_sel : nullptr;
-    if (sel) dev_.upload(d_sel, selected.data(), selected.size() * sizeof(i32));
+    if (sel && !first) dev_.upload(d_sel, selected.data(), selected.size() * sizeof(i32));
     const i64 nsearch = static_cast<i64>(nks) * na, sa = static_cast<i64>(na) * npw, nw = nsearch * npw;
     const i64 sga = static_cast<i64>(nb) * na;
     {
@@ -552,6 +582,7 @@ EigenResult Lobpcg<R>::solve(const EigenOptions& opt) {
       w[i] = w[i] * static_cast<R>(n2 > 0.0 ? 1.0 / sqrt(n2) : 0.0);
     });
     ham_.apply(w_, hw_, na);
+    if constexpr (WithExtra) (*add)(w_, hw_, na);
     if (ov) ham_.apply_s(w_, sw_, nb);
     if (have_p) {
       // P <- P - X (X^H S P), and H P, S P alike

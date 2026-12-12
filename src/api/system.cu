@@ -1239,6 +1239,7 @@ void System::set_positions_rank(const std::vector<Vec3>& frac) {
   LDFT_REQUIRE(moved.remap(lat, atom_species, frac),
                "set_positions: the " << symmetry.nops() << " symmetry operations in use do not all map the new "
                                         "positions onto themselves; build a new system for them");
+  last_scf = ScfResult();  // invalidate before the first change, even if a later update fails
   {
     ScopedTimer t(*dev, "move: density history");
     scf_driver->before_move(extrapolate_waves(), params.scf.restart_xl);
@@ -1272,7 +1273,6 @@ void System::set_positions_rank(const std::vector<Vec3>& frac) {
   }
   davidson->hamiltonian_changed();
   if (solver32) solver32->hamiltonian_changed();
-  last_scf = ScfResult();  // forces and stress need a new SCF
 }
 
 void System::scf() {
@@ -1282,6 +1282,9 @@ void System::scf() {
 }
 
 void System::scf_rank() {
+  // A failed solve can leave partially updated wavefunctions. Never associate
+  // those with the previous solve's converged energies or occupations.
+  last_scf = ScfResult();
   params.scf.smearing = smearing_from_name(params.smearing);
   params.scf.precond_dblock = 0;
   for (const Species& sp : species) params.scf.precond_dblock |= d_or_f_block(sp.element) ? 1 : 0;

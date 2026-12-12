@@ -1,0 +1,55 @@
+// Layer 3: spin-paired valence exchange per periodic input cell (Hartree).
+#pragma once
+#include <array>
+
+#include "operators/wave_fft.hpp"
+
+namespace ldft {
+
+struct ExxResult {
+  double e_x, e_x_lr, e_x_sr;
+  double chi, chi_lr, chi_sr;  // zero-mode weights in the Born-von Karman cell
+  double gap;
+  int nocc, nk, fft_batch;
+};
+
+// Full, uniform mesh. full is the unreduced plane-wave basis (also at real
+// Gamma); wf uses the solver's sphere/storage and the smallest available grid
+// holding all orbital products. psi[nk][nbands][npw_pad] is orthonormal with
+// the occupied bands first; Gamma-half coefficients include their sqrt(2).
+ExxResult exchange_energy(Device& dev, WaveFft& wf, const PwBasis& full, const c64* psi, int nbands,
+                          int nocc, const std::array<int, 3>& mesh, double omega, double gap, bool real_fft);
+
+// Add signed (K_LR + sr_fraction K_SR) psi to the matching full plane-wave
+// columns of hpsi, including virtual bands. Return both unscaled exchange
+// energies from those same products. hpsi must not alias psi.
+ExxResult add_exchange(Device& dev, WaveFft& wf, const PwBasis& full, const c64* psi, int nbands,
+                       int nocc, const std::array<int, 3>& mesh, double omega, double sr_fraction,
+                       bool real_fft, c64* hpsi);
+
+// Frozen LR exchange, nonzero Fourier modes only. Increment hv by the signed
+// action on arbitrary v (both [nk][width][npw_pad]), using the first nocc
+// columns of psi[nk][nbands][npw_pad]. The solver adds -chi_lr P_occ v once;
+// trials need not be orthogonal to the occupied subspace.
+void add_exchange_trials(Device& dev, WaveFft& wf, const PwBasis& full, const c64* psi, int nbands,
+                         int nocc, const c64* v, int width, double omega, bool real_fft, c64* hv);
+
+// Also used for occupied-virtual transitions. Use the *full* sphere when
+// computing Miller bounds; the wavefunction basis may store only one sign.
+struct ExchangeBounds {
+  int lo[3], hi[3];
+};
+ExchangeBounds exchange_support(const GSphere& sphere);
+
+// Periodic parts, multiplied by sqrt(cell volume). out[count][wf.nfft()]:
+// double for packed real Gamma, c64 otherwise. count may exceed wf.batch().
+template <class T>
+void exchange_orbitals(Device& dev, WaveFft& wf, const c64* psi, int nbands, int k, int first, int count, T* out);
+
+// Unnormalised FFTs of conj(left[0]) * right[0:count], count <= wf.batch().
+// Complex orbitals: one product per box. Real Gamma: two real products per
+// complex box (gamma_gather), or one real half-spectrum for count=1 if half.
+template <class T>
+void exchange_products(Device& dev, WaveFft& wf, const T* left, const T* right, int count, bool half);
+
+}  // namespace ldft

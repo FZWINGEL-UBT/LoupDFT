@@ -174,12 +174,29 @@ int potrf_real(Device& dev, double* a, int n) {
   return static_cast<int>(h);
 }
 
-void syevd_real(Device& dev, double* a, int n, double* w) {
+static void syevd_one(Device& dev, void* a, int n, double* w, bool real, rocblas_evect mode) {
   ArenaScope scope(dev.arena());
   double* e = dev.arena().alloc<double>(n > 0 ? n : 1);
   rocblas_int* info = dev.arena().alloc<rocblas_int>(1);
-  LDFT_LIB("rocSOLVER", rocsolver_dsyevd(dev.solver(), rocblas_evect_original, rocblas_fill_upper, n, a, n, w, e, info));
+  if (real)
+    LDFT_LIB("rocSOLVER", rocsolver_dsyevd(dev.solver(), mode, rocblas_fill_upper, n, static_cast<double*>(a), n,
+                                          w, e, info));
+  else
+    LDFT_LIB("rocSOLVER", rocsolver_zheevd(dev.solver(), mode, rocblas_fill_upper, n,
+                                          static_cast<rocblas_double_complex*>(a), n, w, e, info));
   require_all(dev, info, 1);
+}
+
+void syevd_real(Device& dev, double* a, int n, double* w) {
+  syevd_one(dev, a, n, w, true, rocblas_evect_original);
+}
+
+std::size_t eigvals_bytes(Device&, void*, int n, double*, bool) {
+  return (n > 0 ? n : 1) * sizeof(double) + 2 * 255 + sizeof(rocblas_int);
+}
+
+void eigvals(Device& dev, void* a, int n, double* w, bool real) {
+  syevd_one(dev, a, n, w, real, rocblas_evect_none);
 }
 
 }  // namespace ldft::dense_solver

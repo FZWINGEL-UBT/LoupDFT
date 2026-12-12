@@ -1,6 +1,8 @@
 // Layer 5 (api): the C interface of the system object.
+#include <algorithm>
 #include "api/guard.hpp"
 #include "api/system.hpp"
+#include "api/system_tenxc.hpp"
 #include "core/gpu_api.hpp"
 #include "loupdft.h"
 
@@ -11,6 +13,19 @@ struct ldft_system {
 };
 
 namespace {
+
+void export_exchange(const ExxResult& r, double* values, int* counts) {
+  values[0] = r.e_x;
+  values[1] = r.e_x_lr;
+  values[2] = r.e_x_sr;
+  values[3] = r.chi;
+  values[4] = r.chi_lr;
+  values[5] = r.chi_sr;
+  values[6] = r.gap;
+  counts[0] = r.nocc;
+  counts[1] = r.nk;
+  counts[2] = r.fft_batch;
+}
 
 // A system bound to a GPU (its params.gpus; several GPUs: rank 0's) runs every call with that GPU current,
 // and leaves the caller's current device as it was. Without a GPU list nothing is touched.
@@ -155,6 +170,35 @@ extern "C" const char* ldft_system_profile(ldft_system* s) {
   const char* text = "";
   guarded_on(s, [&] { text = s->sys.profile_report().c_str(); });
   return text;
+}
+
+extern "C" int ldft_system_exx(ldft_system* s, double omega, double* values, int* counts) {
+  return guarded_on(s, [&] {
+    LDFT_REQUIRE(values && counts, "EXX: missing output buffers");
+    export_exchange(periodic_exx(s->sys, omega), values, counts);
+  });
+}
+
+extern "C" int ldft_system_tenxc_base(ldft_system* s, double* values, int* counts) {
+  return guarded_on(s, [&] {
+    LDFT_REQUIRE(values && counts, "TenXC base: missing output buffers");
+    const auto r = periodic_tenxc_base(s->sys);
+    export_exchange(r.exx, values, counts);
+    values[7] = r.e_x_sr_semilocal;
+    values[8] = r.e_c_sr_semilocal;
+    values[9] = r.e_base;
+  });
+}
+
+extern "C" int ldft_system_tenxc(ldft_system* s, int orbital_space, int ncore, int max_iter,
+                                 double etol, double gtol, double* values, int* counts) {
+  return guarded_on(s, [&] {
+    LDFT_REQUIRE(values && counts, "TenXC: missing output buffers");
+    LDFT_REQUIRE(orbital_space == 0 || orbital_space == 1, "TenXC: orbital_space must be 0 (pw) or 1 (bands)");
+    const auto r = periodic_tenxc(s->sys, orbital_space == 1, ncore, max_iter, etol, gtol);
+    std::copy(r.values.begin(), r.values.end(), values);
+    std::copy(r.counts.begin(), r.counts.end(), counts);
+  });
 }
 
 extern "C" int ldft_system_forces(ldft_system* s) {

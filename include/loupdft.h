@@ -83,6 +83,31 @@ int ldft_system_commit(ldft_system* s);
  * choices resolved) and direct_iterations (of scf_iterations). */
 int ldft_system_scf(ldft_system* s);
 
+/* Frozen valence exchange after a converged, spin-unpolarized insulator SCF.
+ * Full uniform k mesh, fixed occupations, norm-conserving, resident on one GPU.
+ * omega >= 0 in Bohr^-1 (0: all short range). values[7] in Ha: exchange per
+ * input cell (full, erf, erfc), corresponding Broqvist zero-mode coefficients,
+ * indirect gap. counts[3]: occupied bands, k-points, pair FFT batch limit. */
+int ldft_system_exx(ldft_system* s, double omega, double* values, int* counts);
+/* As above at omega=.42 on frozen r2SCAN orbitals without NLCC or Hubbard U.
+ * values[10] appends unscaled semilocal SR exchange, SR correlation and the
+ * base energy per input cell. No self-consistency, post-SCF correlation or forces. */
+int ldft_system_tenxc_base(ldft_system* s, double* values, int* counts);
+/* Restricted periodic TenXC starting from the same r2SCAN reference, with reciprocal-space
+ * projectors. orbital_space: 0 full plane-wave GKS, 1 restrict to the retained r2SCAN
+ * span. ncore omits that many lowest occupied bands per k from dRPA and OS only.
+ * etol gates |dE| per cell; gtol gates both occupied and empty residuals in PW mode
+ * or just max_k ||F_ov||_F in bands mode. Does not replace the SCF state or its derivatives.
+ * On success values[21] in Ha: one-body, Hartree, Ewald, LR and SR exact exchange,
+ * semilocal SR exchange and correlation (all unscaled), GKS energy, target base,
+ * rSE, LR dRPA, full OS, LR OS, half their difference, total, GKS indirect gap,
+ * signed dE, projected, outside-subspace, full occupied and full empty residuals
+ * (maximum Frobenius norms over k in Ha). counts[8]: iterations,
+ * k-points, bands, occupied, ncore, transitions per q, q-points, max product modes.
+ * On any failure, including nonconvergence, both output arrays are unchanged. */
+int ldft_system_tenxc(ldft_system* s, int orbital_space, int ncore, int max_iter,
+                      double etol, double gtol, double* values, int* counts);
+
 /* Optional, before commit: the cell whose plane-wave sets and FFT grid are used, while wave vectors follow
  * the actual cell. Keeps the basis constant under strain (finite-difference stress, variable-cell work). */
 int ldft_system_set_basis_cell(ldft_system* s, const double* cell);

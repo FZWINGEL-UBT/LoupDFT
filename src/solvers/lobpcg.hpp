@@ -12,6 +12,7 @@
 // The ten wavefunction-sized work blocks come from a WaveBlocks object. A single-precision and a
 // double-precision solver can share one: the single-precision solver uses the first half of each block.
 #pragma once
+#include <functional>
 #include <vector>
 
 #include "core/device.hpp"
@@ -96,6 +97,15 @@ class Lobpcg : public EigensolverT<R> {
   const std::vector<double>& eigenvalues() const override { return eps_; }
   void randomize(unsigned seed) override;
   EigenResult solve(const EigenOptions& opt) override;
+  // A fixed Hermitian addition for this solve only: hx += A x first on the complete
+  // starting block after QR, then on search directions. Never stored in the Hamiltonian.
+  // For an invariant lowest prefix of the combined operator, keep those columns in
+  // Rayleigh-Ritz but search and test only the remaining bands (norm-conserving).
+  using ExtraAction = std::function<void(const C* x, C* hx, int nband)>;
+  EigenResult solve_with_extra(const EigenOptions& opt, const ExtraAction& add, int locked = 0);
+  // Public for device lambdas. The ordinary solve compiles out both additional applications.
+  template <bool WithExtra>
+  EigenResult solve_impl(const EigenOptions& opt, const ExtraAction* add, int locked = 0);
   bool vectors_changed() override { return true; }  // (each solve starts by orthonormalising its block)
   // |H x - eps x| of every vector [nks][nband] at the last residual test of the last solve (LOBPCG
   // solves only): System::label_packed judges each frame by its own channels

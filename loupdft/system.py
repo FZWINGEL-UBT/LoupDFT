@@ -284,6 +284,72 @@ class System:
         DFT+U the Hubbard occupations of the carried wavefunctions start the potential."""
         check(lib().ldft_system_adopt(self._h, source._h))
 
+    def _exchange(self, function, args=(), extra=()) -> dict:
+        keys = ("e_x", "e_x_lr", "e_x_sr", "chi", "chi_lr", "chi_sr", "gap") + extra
+        values = np.empty(len(keys))
+        counts = np.empty(3, dtype=np.int32)
+        check(function(self._h, *args, ptr(values), ptr(counts)))
+        return {**dict(zip(keys, values.tolist())), **dict(zip(("nocc", "nk", "fft_batch"), counts.tolist()))}
+
+    def exx(self, omega: float = .42) -> dict:
+        """Frozen valence exact exchange in Ha per input cell; does not change the SCF.
+
+        Returns e_x, e_x_lr (erf), e_x_sr (erfc), their zero-mode weights chi,
+        chi_lr, chi_sr (Ha), indirect gap (Ha), nocc, nk and fft_batch. omega is
+        nonnegative in Bohr^-1; zero assigns all exchange to the short range.
+        Requires converged spin-paired insulating orbitals with fixed occupations,
+        empty bands, norm-conserving pseudopotentials, one GPU, no k windows and
+        a full uniform mesh (symmetry=False). No exchange potential or derivatives.
+        """
+        return self._exchange(lib().ldft_system_exx, (ctypes.c_double(omega),))
+
+    def tenxc_base(self) -> dict:
+        """Frozen periodic r2SCAN base energy diagnostic, not a correlated TenXC energy.
+
+        Includes all exx(.42) outputs, unscaled e_x_sr_semilocal and e_c_sr_semilocal,
+        and e_base in Ha per input cell. Requires r2SCAN without NLCC or Hubbard U
+        in addition to the exx restrictions. Neither the SCF nor its forces change.
+        """
+        return self._exchange(lib().ldft_system_tenxc_base,
+                              extra=("e_x_sr_semilocal", "e_c_sr_semilocal", "e_base"))
+
+    def tenxc(self, *, orbital_space: str = "pw", ncore: int = 0, max_iter: int = 60,
+              etol: float = 1.e-10, gtol: float = 1.e-8) -> dict:
+        """Restricted periodic TenXC energy (Ha/cell) starting from a converged r²SCAN state.
+
+        Requires the same converged insulator as tenxc_base(), with reciprocal-space
+        projectors. All bands enter GKS and target singles. ``ncore`` freezes the
+        lowest occupied pseudopotential bands per k in dRPA and OS only.
+        The SR components are unscaled except ``e_c_sr_os`` (half full minus LR OS).
+        ``e_tot`` includes the target base, rSE, LR dRPA and this OS correction.
+
+        ``orbital_space="pw"`` converges both occupied and retained virtual
+        subspaces in the full plane-wave basis (``full_residual`` and
+        ``virtual_residual``). ``"bands"`` holds the parent span fixed and
+        gates only ``residual`` (the occupied–virtual block). ``outside_residual``
+        measures occupied coupling to omitted directions. The residuals are
+        max-k Frobenius norms in Ha; ``gtol`` bounds the applicable norms and
+        ``etol`` bounds |last_de| per cell. Check nbands, cutoff and mesh convergence.
+        Raises on failure. The parent SCF and its forces never change.
+        """
+        if orbital_space not in ("pw", "bands"):
+            raise ValueError("orbital_space must be 'pw' or 'bands'")
+        for key, v in (("ncore", ncore), ("max_iter", max_iter)):
+            if (isinstance(v, bool) or not isinstance(v, (int, np.integer))
+                    or not 0 <= v <= np.iinfo(np.intc).max):
+                raise ValueError(f"{key} must fit a nonnegative C integer")
+        names = ("e_one", "e_hartree", "e_ewald", "e_x_lr", "e_x_sr",
+                 "e_x_sr_semilocal", "e_c_sr_semilocal", "e_scf", "e_base", "e_c_rse",
+                 "e_c_drpa", "e_c_os_full", "e_c_os_lr", "e_c_sr_os", "e_tot",
+                 "gap", "last_de", "residual", "outside_residual", "full_residual", "virtual_residual")
+        sizes = ("iterations", "nk", "nbands", "nocc", "ncore", "ntrans", "nq", "ngmax")
+        values = np.empty(len(names))
+        counts = np.empty(len(sizes), dtype=np.intc)
+        check(lib().ldft_system_tenxc(self._h, int(orbital_space == "bands"), int(ncore), int(max_iter),
+                                      ctypes.c_double(etol), ctypes.c_double(gtol), ptr(values), ptr(counts)))
+        return {**dict(zip(names, values.tolist())), **dict(zip(sizes, counts.tolist())),
+                "orbital_space": orbital_space, "converged": True}
+
     def forces(self) -> dict:
         """Forces (natoms, 3) in Ha/Bohr of the last SCF state, with their terms (no stress is computed)."""
         check(lib().ldft_system_derivatives(self._h, 1, 0))

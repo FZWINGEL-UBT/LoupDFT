@@ -298,27 +298,42 @@ int potrf_real(Device& dev, double* a, int n) {
   return h;
 }
 
-void syevd_real(Device& dev, double* a, int n, double* w) {
+static std::size_t syevd_one(Device& dev, void* a, int n, double* w, cudaDataType type, cusolverEigMode_t mode,
+                             bool query) {
   ArenaScope scope(dev.arena());
   cusolverDnParams_t params = nullptr;
   LDFT_LIB("cuSOLVER", cusolverDnCreateParams(&params));
   std::size_t wdev = 0, whost = 0;
-  int status = cusolverDnXsyevd_bufferSize(dev.solver(), params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER, n,
-                                           CUDA_R_64F, a, n, CUDA_R_64F, w, CUDA_R_64F, &wdev, &whost);
-  if (status != 0) {
+  int status = cusolverDnXsyevd_bufferSize(dev.solver(), params, mode, CUBLAS_FILL_MODE_UPPER, n, type, a, n,
+                                           CUDA_R_64F, w, type, &wdev, &whost);
+  if (status != 0 || query) {
     cusolverDnDestroyParams(params);
-    LDFT_FAIL("cuSOLVER status " << status << " sizing real syevd");
+    LDFT_REQUIRE(status == 0, "cuSOLVER status " << status << " sizing syevd");
+    return (wdev ? wdev : 256) + 2 * 255 + sizeof(int);
   }
   void* bdev = dev.arena().alloc_bytes(wdev > 0 ? wdev : 256);
   std::vector<char> bhost(whost);
   int* info = dev.arena().alloc<int>(1);
-  status = cusolverDnXsyevd(dev.solver(), params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER, n, CUDA_R_64F, a,
-                            n, CUDA_R_64F, w, CUDA_R_64F, bdev, wdev, whost ? bhost.data() : nullptr, whost, info);
+  status = cusolverDnXsyevd(dev.solver(), params, mode, CUBLAS_FILL_MODE_UPPER, n, type, a, n, CUDA_R_64F, w,
+                            type, bdev, wdev, whost ? bhost.data() : nullptr, whost, info);
   cusolverDnDestroyParams(params);
-  LDFT_REQUIRE(status == 0, "cuSOLVER status " << status << " in real syevd");
+  LDFT_REQUIRE(status == 0, "cuSOLVER status " << status << " in syevd");
   int h = 0;
   dev.download(&h, info, sizeof(int));
-  LDFT_REQUIRE(h == 0, "real syevd failed (info " << h << ")");
+  LDFT_REQUIRE(h == 0, "syevd failed (info " << h << ")");
+  return 0;
+}
+
+void syevd_real(Device& dev, double* a, int n, double* w) {
+  syevd_one(dev, a, n, w, CUDA_R_64F, CUSOLVER_EIG_MODE_VECTOR, false);
+}
+
+std::size_t eigvals_bytes(Device& dev, void* a, int n, double* w, bool real) {
+  return syevd_one(dev, a, n, w, real ? CUDA_R_64F : CUDA_C_64F, CUSOLVER_EIG_MODE_NOVECTOR, true);
+}
+
+void eigvals(Device& dev, void* a, int n, double* w, bool real) {
+  syevd_one(dev, a, n, w, real ? CUDA_R_64F : CUDA_C_64F, CUSOLVER_EIG_MODE_NOVECTOR, false);
 }
 
 }  // namespace ldft::dense_solver
