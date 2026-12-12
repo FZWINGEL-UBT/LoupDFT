@@ -74,6 +74,7 @@ class GtoLdf {
 
   // GIAO J^(1) and K^(1) of D = 2 Co Co^T (exact c_fit, local BC' = H(Co)).
   void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj, double* vk);
+  void giao_nuclei(const NuclearShielding& task, double* d_mat);
 
   // Public helpers for device lambdas (nvcc forbids __device__ lambdas inside private members).
   void sph_axis(const GtoDf::DevBasis& b, int j0, int nj, int cbase, i64 na, i64 nouter, const double* in, i64 is_j,

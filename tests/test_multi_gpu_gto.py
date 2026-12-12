@@ -238,6 +238,27 @@ def test_giao_reused_right_factor_survives_orbital_change(monkeypatch):
     np.testing.assert_allclose(mg.get_k_right([co]), ref.get_k_right([co]), atol=1e-10, rtol=1e-10)
 
 
+@pytest.mark.parametrize("gpus,cart,zeta", [([], False, 0.), (G2, True, 0.), (G3, False, 1.7)])
+def test_nuclear_shielding_displaced_molecule(gpus, cart, zeta):
+    # General contractions, high angular momentum, off-axis origins and more ranks than nuclei.
+    from loupdft.molecular_nmr import _atom_terms
+
+    basis = {"H": gto.basis.load("cc-pvtz", "H") + [[3, [.6, 1.]], [5, [.4, 1.]]]}
+    mol = gto.M(atom="H 3.2 -.72 .3; H 3.51 -.33 -.24", basis=basis, cart=cart, verbose=0)
+    aux = df.addons.make_auxmol(mol, "def2-universal-jkfit")
+    fit = DensityFit(mol, aux, gpus=gpus, grid_gib=0)
+    rng = np.random.default_rng(576)
+    a = rng.normal(size=(4, mol.nao, mol.nao))
+    dm = a[0] + a[0].T
+    d1 = a[1:] - a[1:].transpose(0, 2, 1)
+    with mol.with_rinv_zeta(zeta):
+        dia, op = _atom_terms(mol, dm)
+        para = np.einsum("ayuv,xvu->axy", op, d1)
+        got = fit.giao_nuclei(dm.T, np.asfortranarray(d1))
+    np.testing.assert_allclose(got[0], dia, atol=2e-10, rtol=2e-12)
+    np.testing.assert_allclose(got[1], para, atol=2e-10, rtol=2e-12)
+
+
 def test_ragged_raw_rounds_and_empty_giao_owner(monkeypatch):
     # Cartesian shell sizes 1,6,1,1 give raw partitions (s+d), (), (s+s) on three ranks.
     # Split the first rank into two rounds. The last rank's fitted P are below its entire Q slice.

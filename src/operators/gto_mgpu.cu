@@ -1,5 +1,6 @@
 // Layer 3 (operators): multi-GPU coordination for the native molecular Gaussian engine (gto_mgpu.hpp).
 #include "operators/gto_mgpu.hpp"
+#include "operators/gto_magnetic.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1047,6 +1048,14 @@ void GtoMgpu::exchange_right(const double* x, int nset, bool anti, double* k) {
     if (anti) rk.reduce_antisymmetric(dk, nset, SkewInput::Raw);
     else rk.comm->reduce_device(dk, nset * nn);
     if (r == 0) dev.download(k, dk, static_cast<std::size_t>(nset) * nn * sizeof(double));
+  });
+}
+
+void GtoMgpu::giao_nuclei(const NuclearShielding& task) {
+  const int g = ngpu();
+  threads_->run([&](int r) {
+    auto& rk = *ranks_[r];
+    task.contract(*rk.dev, rk.orb, rk.rys, rk.d_mat, i64(task.natm) * r / g, i64(task.natm) * (r + 1) / g);
   });
 }
 

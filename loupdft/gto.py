@@ -172,7 +172,7 @@ def _rescue_plan(profile, n, aux, occ, nc, lmax, grid, arena, room, host_room, b
 
 class DensityFit:
     """Density-fitted J and K on the GPU over a PySCF orbital basis `mol` and auxiliary basis `auxmol`
-    (spherical functions; PySCF's AO order). B = W (Q|mn) with W the pseudo-inverse square root of the metric
+    (PySCF's AO order and representation). B = W (Q|mn) with W the pseudo-inverse square root of the metric
     over eigenvalues above `lindep` (PySCF's linear-dependence threshold)."""
 
     def __init__(self, mol, auxmol, arena_gib=None, lindep=1e-9, grid_gib=1.0,
@@ -201,8 +201,8 @@ class DensityFit:
         self.auto_reason = None
         si, sd, e, c = shells_from_mol(mol)
         ai, ad, ae, ac = shells_from_mol(auxmol)
-        c2s = np.ascontiguousarray(mol.cart2sph_coeff())
-        a2s = np.ascontiguousarray(auxmol.cart2sph_coeff())
+        c2s = np.eye(mol.nao) if mol.cart else np.ascontiguousarray(mol.cart2sph_coeff())
+        a2s = np.eye(auxmol.nao) if auxmol.cart else np.ascontiguousarray(auxmol.cart2sph_coeff())
         self.nao, self.naux = c2s.shape[1], a2s.shape[1]
         n, aux, occ = self.nao, self.naux, max(1, mol.nelectron // 2)
         col = 4 * n * (n + 1)
@@ -251,10 +251,8 @@ class DensityFit:
                                            min(2 * _GIB, 24 * n**2 * min(aux, 256))) + 400_000_000 + grid
             if self.fit_method == "dense":
                 host_avail = _host_available_bytes()
-                # Allow for metric factorization, DIIS, GIAO and cached per-atom integrals.
+                # Metric factorization, DIIS and GIAO. Nuclear operators are contracted on device.
                 host_base = 80 * aux**2 + 320 * n**2
-                if _profile != "scf":
-                    host_base += min(2 * _GIB, 24 * n**2 * mol.natm)
                 host_room = None if host_avail is None else int(0.8 * host_avail) - host_base
                 plan = _dense_plan(n, aux, occ, room, host_room, mode, hw_env, dir_env, cap, grid,
                                    scf_only=_profile == "scf")
@@ -773,6 +771,22 @@ class DensityFit:
         return float(ec_drpa.value), float(ec_xring.value), tdict
     def centres(self):
         return np.ascontiguousarray(self.mol.atom_coords()[[int(s.split()[0]) for s in self.mol.ao_labels()]])
+
+    def giao_nuclei(self, dm, d1):
+        """Diamagnetic and paramagnetic shielding tensors in atomic units, one pair per atom."""
+        import ctypes
+        from pyscf.gto.mole import PTR_RINV_ZETA
+        from ._lib import check, lib
+
+        if np.shape(dm) != (self.nao, self.nao) or np.shape(d1) != (3, self.nao, self.nao):
+            raise ValueError("GIAO needs an AO density and three AO response matrices")
+        xyz = np.ascontiguousarray(self.mol.atom_coords(), dtype=float)
+        zeta = ctypes.c_double(self.mol._env[PTR_RINV_ZETA])
+        out = np.empty((len(xyz), 2, 3, 3))
+        check(lib().ldft_gto_giao_nuclei(self._h, len(xyz), _ptr(xyz), zeta,
+                                         _ptr(np.ascontiguousarray(dm, dtype=float)),
+                                         _ptr(np.ascontiguousarray(d1, dtype=float)), _ptr(out)))
+        return out[:, 0], out[:, 1]
 
     def giao_jk(self, mocc):
         """London-orbital J^(1), K^(1) of D = 2 mocc mocc^T, each (3, nao, nao), as molecular_nmr.jk_giao_df."""

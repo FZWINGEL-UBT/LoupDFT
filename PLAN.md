@@ -3994,6 +3994,41 @@ checks, not errors against experiment.
 Reproduce Ala4 with `python tools/mgpu_bench.py run.json --gpus 1,2,4 --cases ala4_df`
 (the standalone tool reports a cold and a warm run in one process per count).
 
+### 15.10. Molecular GIAO with GPU nuclear integrals (12 Dec 2026)
+
+Native shielding now evaluates and contracts the diamagnetic and paramagnetic
+integrals together in FP64 after CPHF. Each card owns a range of nuclei and
+returns two 3 × 3 tensors per nucleus. No per-nucleus AO matrix is retained.
+For Ala4 this removes a 1.17 GB host cache of paramagnetic operators alone.
+The field-only one-electron integrals, including the ECP correction, still
+use libcint. References: Ditchfield, Mol. Phys. 27, 789 (1974); Dupuis,
+Rys and King, J. Chem. Phys. 65, 111 (1976).
+
+Same protocol as §15.9. Seconds from native setup through isotropic shieldings
+on one A100-SXM4-40GB node. The four-card comparison remeasured `62272140bf`
+on that node, not against the earlier table. Medians of four runs per build,
+ABBA and BAAB. One- and two-card times are single observations.
+
+| Molecule | 1 GPU | 2 GPUs | 4 GPUs | 4 GPUs before |
+|---|---:|---:|---:|---:|
+| Alanine, 314 AOs | 1.297 | 0.995 | 0.979 | 1.103 |
+| Ala4, 1064 AOs | 15.199 | 10.031 | 7.676 | 13.543 |
+
+Ala4 four-card wall time fell 43.7% in each order. The response alone
+fell from 7.988 to 2.126 s, with `assemble` down from 5.838 to 0.0184 s.
+The old timer included waiting for CPU integrals launched earlier, so this
+is a change in exposed time, not an isolated kernel speedup. Setup and SCF
+now take 5.56 s, about 72% of the total. For Ala4, four cards versus one
+gave 2.52× for the response and 1.98× end to end.
+
+With four cards the two builds agreed to 1.14e-11 ppm per tensor component
+across both molecules; energies and iteration counts were unchanged.
+With the new build, the largest changes versus one GPU were 1.78e-11 Ha,
+0.000046 ppm isotropic and 0.000268 ppm per component. The separate
+diamagnetic and paramagnetic checks against libcint include translated
+centres, Cartesian and spherical functions through h, and a finite Gaussian
+probe. These compare implementations, not accuracy against experiment.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

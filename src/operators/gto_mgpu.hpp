@@ -53,6 +53,7 @@ class GtoMgpu {
   int exchange_right_cols() const { return by_cols_; }
   void exchange_right(const double* x, int nset, bool anti, double* k);
   void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj, double* vk);
+  void giao_nuclei(const NuclearShielding& task);
 
   void set_grid(const std::vector<double>& points, const std::vector<double>& centres, int block);
   std::pair<double, double> vxc(const GtoXc& xc, const double* x, const double* y, int ncol, double* v);

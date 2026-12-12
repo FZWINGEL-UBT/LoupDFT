@@ -400,7 +400,8 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     mean field's auxiliary basis, on its device); default "df" for density-fitted mean fields.
 
     mf: a PySCF / GPU4PySCF RKS or RHF, or the native engine's NativeRKS (loupdft.gto_scf; then the GIAO XC
-    term, the GIAO two-electron terms and every K of the response run in LoupDFT's own GPU code)."""
+    term, the fitted two-electron terms, every response K and the per-nucleus magnetic integrals
+    run in LoupDFT's own GPU code)."""
     t_all = time.perf_counter()
     timings = {}
     tol = float(os.environ.get("LOUPDFT_NMR_TOL", 1e-7)) if tol is None else tol
@@ -433,14 +434,15 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
         xctype = ni._xc_type(mf.xc)
         hf_like = ni.libxc.is_hybrid_xc(mf.xc) if hasattr(ni, "libxc") else hyb != 0
 
-    # per-atom integrals of the assembly (libcint on the CPU; ctypes drops the GIL) while the GPU works: the
-    # diamagnetic term needs only dm, the paramagnetic one keeps <prinvxp> for the first-order density
-    from concurrent.futures import ThreadPoolExecutor
-    pool = ThreadPoolExecutor(1)
-    keep_h01 = mol.natm * 3 * mol.nao ** 2 * 8 <= 2 ** 31  # else <prinvxp> again after the CPHF
     distributed = native and len(mf.fit.gpus) > 1
-    atom_terms = pool.submit(_atom_terms, mol.copy(), _host(dm), keep_h01, distributed)
-    pool.shutdown(wait=False)
+    if not native:
+        # Overlap libcint with the response. The native engine contracts both
+        # densities together after CPHF, without a per-atom AO matrix cache.
+        from concurrent.futures import ThreadPoolExecutor
+        pool = ThreadPoolExecutor(1)
+        keep_h01 = mol.natm * 3 * mol.nao ** 2 * 8 <= 2 ** 31
+        atom_terms = pool.submit(_atom_terms, mol.copy(), _host(dm), keep_h01, symmetry=True)
+        pool.shutdown(wait=False)
 
     t0 = time.perf_counter()
     h1 = xp.asarray(-0.5 * mol.intor("int1e_giao_irjxp", 3) - mol.intor("int1e_igkin", 3)
@@ -578,16 +580,19 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     d1 = d1_of(u) + d1oo
 
     t0 = time.perf_counter()
-    d1h = _host(d1)
-    dia, h01 = atom_terms.result()
-    if h01 is not None:
-        para = np.einsum("ayuv,xvu->axy", h01, d1h, optimize=True)
+    if native:
+        dia, para = mf.fit.giao_nuclei(dm, d1)
     else:
-        para = np.zeros((mol.natm, 3, 3))
-        for a in range(mol.natm):
-            with mol.with_rinv_origin(mol.atom_coord(a)):  # (the caller's mol keeps its origin)
-                h01a = mol.intor("int1e_prinvxp", 3, hermi=2 if distributed else 0)
-                para[a] = np.einsum("yuv,xvu->xy", h01a, d1h)
+        d1h = _host(d1)
+        dia, h01 = atom_terms.result()
+        if h01 is not None:
+            para = np.einsum("ayuv,xvu->axy", h01, d1h, optimize=True)
+        else:
+            para = np.zeros((mol.natm, 3, 3))
+            for a in range(mol.natm):
+                with mol.with_rinv_origin(mol.atom_coord(a)):
+                    h01a = mol.intor("int1e_prinvxp", 3, hermi=2)
+                    para[a] = np.einsum("yuv,xvu->xy", h01a, d1h)
     timings["assemble"] = time.perf_counter() - t0
     timings["total"] = time.perf_counter() - t_all
     ppm = ALPHA ** 2 * 1e6

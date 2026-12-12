@@ -23,6 +23,8 @@
 
 namespace ldft::gto {
 
+struct NuclearShielding;
+
 struct HostBasis {
   std::vector<Shell> shells;  // cart: offsets filled by the constructor
   std::vector<double> exps, coefs;
@@ -88,6 +90,7 @@ class GtoDf {
   // co: device nao x nocc; d: device nao x nao (= 2 Co Co^T); centres: host nao x 3 (each AO's atom);
   // vj, vk: device 3 x nao x nao (column-major blocks), overwritten.
   void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj, double* vk);
+  void giao_nuclei(const NuclearShielding& task, double* d_mat);
   int npair() const { return npair_; }
   // exchange() in single precision (unpacked blocks, products and per-block sums in FP32, summed in FP64):
   // about 1e-7 relative, for early SCF cycles

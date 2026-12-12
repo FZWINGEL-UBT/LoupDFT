@@ -147,6 +147,10 @@ int ldft_gto_rpa_on(ldft_gto* g, const double* co, int nocc, const double* cv, i
 /* The GIAO XC term (LDA or PBE only; 3 x nao x nao, antisymmetric; each column-major). */
 int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, const double* y,
                       int ncol, double* v);
+/* Nuclear GIAO terms. centres[natm,3] in Bohr, zeta = 0 for point probes or the Gaussian exponent.
+ * Row-major dm[nao,nao], d1[3,nao,nao]; out[natm,2,3,3] (dia/para, field, moment) in atomic units. */
+int ldft_gto_giao_nuclei(ldft_gto* g, int natm, const double* centres, double zeta, const double* dm,
+                         const double* d1, double* out);
 /* GIAO J and K (each 3 x nao x nao, column-major blocks; vk antisymmetrised) of D = 2 Co Co^T (Co nao x nocc
  * column-major), centres nao x 3; the imaginary parts of the field derivatives up to the sign -1.
  * Spectrally compressed DF is unsupported. */

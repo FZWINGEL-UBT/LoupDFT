@@ -12,6 +12,7 @@
 #include "operators/gto_snk.hpp"
 #include "operators/gto_rpa.hpp"
 #include "operators/gto_mgpu.hpp"
+#include "operators/gto_magnetic.hpp"
 #include "numerics/blas.hpp"
 #include "numerics/ozaki.hpp"
 #include "numerics/dense_solver.hpp"
@@ -653,6 +654,19 @@ int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, con
     if (dy != dx) g->dev->upload(dy, y, static_cast<i64>(n) * ncol * sizeof(double));
     g->grid->vxc_giao({kind, x_scale, c_scale}, dx, dy, ncol, dv);
     g->dev->download(v, dv, 3 * nn * sizeof(double));
+  });
+}
+
+int ldft_gto_giao_nuclei(ldft_gto* g, int natm, const double* centres, double zeta, const double* dm,
+                         const double* d1, double* out) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(natm > 0 && zeta >= 0, "gto: invalid GIAO nuclear probes");
+    int lmax = 0;
+    for (const auto& s : g->orb.shells) lmax = std::max(lmax, s.l);
+    const gto::NuclearShielding task{natm, lmax, zeta, centres, dm, d1, out};
+    if (g->mgpu) g->mgpu->giao_nuclei(task);
+    else if (g->ldf) g->ldf->giao_nuclei(task, g->d_mat);
+    else g->df->giao_nuclei(task, g->d_mat);
   });
 }
 
