@@ -236,19 +236,19 @@ These post-SCF shifts do **not** enforce an exact total uniform-gas identity. Se
 
 ```mermaid
 flowchart TD
-    IN["Input: pyscf.gto.Mole, mu > 0, TenXC options"] --> FIT["Auxiliary Setup: Full 1/r fit_j + LR erf(mu r)/r fit_lr (optional lr_prune or lr_compress)"]
-    FIT --> SCF["Tier-1 Reference SCF on GPU 0 (GtoDf + GtoGrid: coarse->fine grid, optional FP32/incremental K_lr & V_xc, optional neural_xc_hook)"]
-    SCF --> TGT["Tier-2 Target Re-evaluation (l=1, s=a_sr): e_base, F_target (+ e_c_ueg if TenXC.screened)"]
-    TGT --> RSE["Semicanonical rSE: diagonalize F_oo, F_vv -> e_c_rse & e_c_rse_resum"]
-    TGT --> FC["Frozen-Core Slicing (optional) + Active-Gap Bounds [d_min, d_max]"]
-    FC --> QUAD["Active-Gap Quadratures: Elliptic Frequency (N_omega) + Spectral Laplace / kappa-Laplace (N_laplace)"]
-    QUAD --> BOV["Root GPU forms B_{P,ia} once per leg (FP32 strided SGEMM or FP64)"]
-    BOV --> DIST{"response_gpus set?"}
-    DIST -->|"No (default)"| SINGLE["Single-GPU Response (in-core or automatic occupied-chunked FP64 stream; optional AC-SOSEX / AXK)"]
-    DIST -->|"Yes (explicit ranks)"| MGPU["RankThreads Node Split: share on root or peer-copy B_{P,ia}, independent disjoint node ranges (no NCCL)"]
-    SINGLE --> LEGS["Correlation Legs: lr-dRPA (+ free OS_lr) + OS_full / unpruned erfc OS_sr"]
+    IN["Input: Mole, mu > 0\nTenXC configuration"] --> FIT["Auxiliary Setup\nFull 1/r + LR erf(mu r)/r fit"]
+    FIT --> SCF["Tier-1 Reference SCF (GPU 0)\nGtoDf + GtoGrid (sr-XC, K_lr)"]
+    SCF --> TGT["Tier-2 Target Re-evaluation\ne_base, F_target (+ e_c_ueg)"]
+    TGT --> RSE["Semicanonical rSE\nDiagonalize F_oo, F_vv"]
+    TGT --> FC["Frozen-Core Slicing\nActive gaps [d_min, d_max]"]
+    FC --> QUAD["Active-Gap Quadratures\nElliptic freq + Laplace nodes"]
+    QUAD --> BOV["Root GPU forms B_P,ia\nFP32 strided SGEMM or FP64"]
+    BOV --> DIST{"response_gpus\nset?"}
+    DIST -->|"No (default)"| SINGLE["Single-GPU Response\nIn-core or chunked (+ rings)"]
+    DIST -->|"Yes (explicit)"| MGPU["RankThreads Node Split\nDisjoint nodes (no NCCL)"]
+    SINGLE --> LEGS["Correlation Legs\nlr-dRPA + OS_full / erfc OS_sr"]
     MGPU --> LEGS
-    LEGS --> SUM["Host Scalar Energy Reduction + Screened Normalization (if enabled) -> e_tot"]
+    LEGS --> SUM["Host Energy Reduction\nScreened norm -> e_tot"]
     RSE --> SUM
 ```
 
