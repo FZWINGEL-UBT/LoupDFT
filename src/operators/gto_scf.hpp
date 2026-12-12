@@ -33,7 +33,7 @@ class GtoScf {
 
  private:
   void fock(const double* x, int columns, Mode mode);
-  void diagonalize();
+  void diagonalize(int columns);
   void account_exchange();
 
   Operators fit_;
@@ -48,7 +48,8 @@ class GtoScf {
   // A separate stack lets us free all SCF storage before starting the response.
   Arena storage_;
   ScfDiis diis_;
-  double *h_, *s_, *c_, *eps_, *f_, *dm_, *err_, *k_, *v_, *kref_, *vref_;
+  // The density, DIIS residual and Fock-transform scratch have disjoint lifetimes.
+  double *h_, *s_, *orth_, *c_, *eps_, *f_, *scratch_, *k_, *v_, *kref_, *vref_;
   double *x_, *sx_, *xref_, *delta_, *sum_, *xc_energy_, *metrics_;
   struct Event {
     gpuEvent_t handle{};

@@ -243,7 +243,8 @@ Measure the actual system: setup and communication can outweigh the savings. For
 
     PYTHONPATH="$PWD:$PWD/tests" python tools/mgpu_bench.py molecular.json --gpus 1,2,4 --cases ala4_df
 
-See `PLAN.md` §§15.4–15.15 for measurements and accuracy checks, including repeated solves.
+See `PLAN.md` §§15.4–15.16 for measurements and accuracy checks, including repeated solves
+and the resident SCF comparison on one and four GPUs.
 
 ### Cold r²SCAN starts on displaced Si216
 

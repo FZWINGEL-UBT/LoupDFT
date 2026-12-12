@@ -298,6 +298,21 @@ int potrf_real(Device& dev, double* a, int n) {
   return h;
 }
 
+void trtri_real(Device& dev, double* a, int n) {
+  ArenaScope scope(dev.arena());
+  std::size_t wdev = 0, whost = 0;
+  LDFT_LIB("cuSOLVER", cusolverDnXtrtri_bufferSize(dev.solver(), CUBLAS_FILL_MODE_UPPER, CUBLAS_DIAG_NON_UNIT,
+                                                   n, CUDA_R_64F, a, n, &wdev, &whost));
+  void* work = dev.arena().alloc_bytes(std::max<std::size_t>(wdev, 256));
+  std::vector<char> host(whost);
+  int* info = dev.arena().alloc<int>(1);
+  LDFT_LIB("cuSOLVER", cusolverDnXtrtri(dev.solver(), CUBLAS_FILL_MODE_UPPER, CUBLAS_DIAG_NON_UNIT, n,
+                                        CUDA_R_64F, a, n, work, wdev, host.data(), whost, info));
+  int status;
+  dev.download(&status, info, sizeof(status));
+  LDFT_REQUIRE(status == 0, "real trtri failed (info " << status << ")");
+}
+
 void syevd_real(Device& dev, double* a, int n, double* w) {
   ArenaScope scope(dev.arena());
   cusolverDnParams_t params = nullptr;

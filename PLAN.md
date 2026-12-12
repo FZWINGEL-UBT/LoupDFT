@@ -4241,6 +4241,42 @@ SCF/CPHF counts stayed 16/8 (alanine) and 18/8 (Ala4). Across two and four
 cards, alanine differed by at most 2.28e-13 Ha and 0.000053 ppm per tensor
 component. RCCL was compile-checked only.
 
+### 15.16. Molecular SCF on one and four GPUs (12 Dec 2026)
+
+The resident solver now factors the fixed AO overlap once per solve. For
+`S = Uᵀ U`, the ordinary symmetric problem uses `Xᵀ F X` with `X = U⁻¹`.
+Only occupied orbitals are transformed back between steps. The last solve
+still returns all canonical orbitals, including the virtual space needed for
+shielding. No extra permanent matrix is needed. Mixed XC products no longer
+pass through full-size double temporaries; density, potential weights and
+accumulation stay in double. Distributed SCF reduces the grid energy and
+electron count together with the potential.
+
+PBE0/pcSseg-2, §15.9 tolerances and timing boundary. Before = `7df402bb40`.
+Medians in seconds over four independent calculations per build and GPU
+count on one A100-SXM4-40GB node. Same-process ABBA then BAAB, water
+warm-up, separate libraries with idle communicator reuse on four cards.
+Resident SCF and GPU CPHF in both builds. Full includes setup and shielding.
+
+| Molecule | GPUs | SCF before | SCF after | SCF reduction by order | Full before | Full after |
+|---|---:|---:|---:|---:|---:|---:|
+| Alanine | 1 | 0.305 | 0.269 | 13.0%, 10.9% | 0.589 | 0.550 |
+| Alanine | 4 | 0.197 | 0.173 | 17.3%, 10.7% | 0.411 | 0.385 |
+| Ala4 | 1 | 3.205 | 3.013 | 6.1%, 6.0% | 8.065 | 8.079 |
+| Ala4 | 4 | 1.366 | 1.315 | 1.3%, 7.7% | 3.402 | 3.295 |
+
+Ala4 SCF scaled 2.29× from one to four cards. On one GPU the setup
+median rose from 1.484 to 1.675 s, offsetting the SCF saving; the
+full calculation was flat. Exchange alone took 1.183 s on one GPU
+and 0.314 s on four, essentially unchanged.
+
+SCF/CPHF counts stayed 16/8 and 18/8; grid/precision switches stayed
+5/10 and 6/12. At fixed card count the largest changes were 1.41e-11 Ha,
+0.000030 ppm isotropic and 0.000062 ppm per total shielding component.
+Maximum `|Cᵀ S C − I|` was below 4.6e-13 including virtual columns.
+Comparing one to four GPUs after the change, the largest difference
+in any total shielding component was 0.000263 ppm.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

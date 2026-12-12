@@ -174,6 +174,15 @@ int potrf_real(Device& dev, double* a, int n) {
   return static_cast<int>(h);
 }
 
+void trtri_real(Device& dev, double* a, int n) {
+  ArenaScope scope(dev.arena());
+  rocblas_int* info = dev.arena().alloc<rocblas_int>(1);
+  LDFT_LIB("rocSOLVER", rocsolver_dtrtri(dev.solver(), rocblas_fill_upper, rocblas_diagonal_non_unit, n, a, n, info));
+  rocblas_int status;
+  dev.download(&status, info, sizeof(status));
+  LDFT_REQUIRE(status == 0, "real trtri failed (info " << status << ")");
+}
+
 void syevd_real(Device& dev, double* a, int n, double* w) {
   ArenaScope scope(dev.arena());
   double* e = dev.arena().alloc<double>(n > 0 ? n : 1);

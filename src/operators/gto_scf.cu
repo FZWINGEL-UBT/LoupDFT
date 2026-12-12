@@ -38,6 +38,18 @@ void midpoint(Device& dev, i64 no, const double* cr, const double* dx, double* m
   parallel_for(dev, no, [=] __device__(i64 i) { mid[i] = cr[i] + 0.5 * dx[i]; });
 }
 
+// S = U^T U is fixed for the entire solve. Form X = U^-1 once (not S^-1).
+// Use the same triangle of S as the generalized solver.
+void orthogonalizer(Device& dev, int n, const double* overlap, double* x) {
+  parallel_for(dev, i64(n) * n, [=] __device__(i64 i) { x[i] = overlap[i % n * n + i / n]; });
+  const int info = dense_solver::potrf_real(dev, x, n);
+  LDFT_REQUIRE(info == 0, "gto scf: overlap factorization failed: " << info);
+  dense_solver::trtri_real(dev, x, n);
+  parallel_for(dev, i64(n) * n, [=] __device__(i64 i) {
+    if (i % n > i / n) x[i] = 0.0;
+  });
+}
+
 void symmetrize(Device& dev, int n, const double* f, double* a) {
   parallel_for(dev, i64(n) * n, [=] __device__(i64 i) { a[i] = 0.5 * (f[i] + f[i % n * n + i / n]); });
 }
@@ -118,8 +130,8 @@ GtoScf::GtoScf(Operators fit, int nocc, int history, GtoXc xc, double hybrid, bo
   c_ = storage_.alloc<double>(nn_);
   eps_ = storage_.alloc<double>(n_);
   f_ = storage_.alloc<double>(nn_);
-  dm_ = storage_.alloc<double>(nn_);
-  err_ = storage_.alloc<double>(nn_);
+  scratch_ = storage_.alloc<double>(nn_);
+  orth_ = storage_.alloc<double>(nn_);
   k_ = hybrid_ ? storage_.alloc<double>(nn_) : nullptr;
   kref_ = hybrid_ ? storage_.alloc<double>(nn_) : nullptr;
   v_ = xc.kind >= 0 ? storage_.alloc<double>(nn_) : nullptr;
@@ -135,6 +147,7 @@ GtoScf::GtoScf(Operators fit, int nocc, int history, GtoXc xc, double hybrid, bo
   dev_.upload(metrics_, &first, sizeof(first));
   dev_.upload(h_, h, nn_ * sizeof(double));
   dev_.upload(s_, s, nn_ * sizeof(double));
+  orthogonalizer(dev_, n_, s_, orth_);
 }
 
 void GtoScf::guess(const double* initial, int columns, bool single) {
@@ -143,7 +156,7 @@ void GtoScf::guess(const double* initial, int columns, bool single) {
   if (columns) dev_.upload(c_, initial, i64(n_) * columns * sizeof(double));
   else dev_.zero(c_, n_ * sizeof(double));
   fock(c_, std::max(1, columns), single && cosx_ ? Single : Full);
-  diagonalize();
+  diagonalize(occ_);
   account_exchange();
 }
 
@@ -152,9 +165,9 @@ void GtoScf::fock(const double* x, int columns, Mode mode) {
   const bool update = mode == Increment, reference = mode == Reference;
   double *f = f_, *v = v_, *k = k_, *dx = delta_, *plus = sum_;
   const double* cr = xref_;
-  product(dev_, 'N', 'T', n, n, m, x, x, dm_);
-  if (fit_.group) fit_.group->coulomb(dm_, f, Memory::Root);
-  else fit_.df->coulomb(dm_, f);
+  product(dev_, 'N', 'T', n, n, m, x, x, scratch_);
+  if (fit_.group) fit_.group->coulomb(scratch_, f, Memory::Root);
+  else fit_.df->coulomb(scratch_, f);
   if (reference) dev_.copy(xref_, x, no_ * sizeof(double));
   if (update) {
     // One orthogonal alignment for *both* incremental K and XC. No occupied
@@ -192,7 +205,7 @@ void GtoScf::fock(const double* x, int columns, Mode mode) {
     else fit_.grid->vxc(xc_, left, right, m, v, nullptr, xc_energy_);
     if (reference) dev_.copy(vref_, v, nn_ * sizeof(double));
   }
-  assemble(dev_, n, update, hybrid_, h_, dm_, k, kref_, v, vref_, f, metrics_ + 4);
+  assemble(dev_, n, update, hybrid_, h_, scratch_, k, kref_, v, vref_, f, metrics_ + 4);
 }
 
 void GtoScf::account_exchange() {
@@ -211,11 +224,11 @@ void GtoScf::evaluate(Mode mode, bool coarse, double* metrics) {
   // F D S - S D F, D = 2 Co Co^T. Keep F and F^T distinct. Reuse S Co for a level shift.
   product(dev_, 'N', 'N', n, m, n, s_, c, sx_);
   product(dev_, 'N', 'N', n, m, n, f_, c, x);
-  product(dev_, 'N', 'T', n, n, m, x, sx_, err_, 2.0);
+  product(dev_, 'N', 'T', n, n, m, x, sx_, scratch_, 2.0);
   product(dev_, 'T', 'N', n, m, n, f_, c, x);
-  product(dev_, 'N', 'T', n, n, m, sx_, x, err_, -2.0, 1.0);
+  product(dev_, 'N', 'T', n, n, m, sx_, x, scratch_, -2.0, 1.0);
   const int blocks = std::min<i64>(Device::kReduceBlocks, (nn_ + kBlock - 1) / kBlock);
-  residual_max<<<blocks, kBlock, 0, dev_.stream()>>>(err_, nn_, dev_.reduce_buf());
+  residual_max<<<blocks, kBlock, 0, dev_.stream()>>>(scratch_, nn_, dev_.reduce_buf());
   residual_max<<<1, kBlock, 0, dev_.stream()>>>(dev_.reduce_buf(), blocks, metrics_ + 1);
   LDFT_CUDA(gpuGetLastError());
   const double* en = xc_energy_;
@@ -236,35 +249,30 @@ void GtoScf::evaluate(Mode mode, bool coarse, double* metrics) {
 }
 
 void GtoScf::advance(bool restart, bool extrapolate, double damping, double shift) {
-  diis_.mix(f_, err_, restart, extrapolate, damping);
+  diis_.mix(f_, scratch_, restart, extrapolate, damping);
   if (shift > 0.0) {
     double* f = f_;
     const double* s = s_;
     parallel_for(dev_, nn_, [=] __device__(i64 i) { f[i] += shift * s[i]; });
     product(dev_, 'N', 'T', n_, n_, occ_, sx_, sx_, f, -shift, 1.0);
   }
-  diagonalize();
+  diagonalize(occ_);
 }
 
-void GtoScf::diagonalize() {
-  ArenaScope scope(dev_.arena());
+void GtoScf::diagonalize(int columns) {
+  // X^T F X Z = Z eps. Only the occupied columns of X Z feed the next
+  // iteration. The final solve also returns the virtual space for response.
   const int n = n_;
-  double* a = c_;
-  symmetrize(dev_, n, f_, a);
-  double* b = dev_.arena().alloc<double>(nn_);
-  dev_.copy(b, s_, nn_ * sizeof(double));
-  const int lwork = dense_solver::sygvd_lower_lwork(dev_, n, a, b, eps_);
-  double* work = dev_.arena().alloc<double>(lwork);
-  int* info = dev_.arena().alloc<int>(1);
-  dense_solver::sygvd_lower(dev_, n, a, b, eps_, work, lwork, info);
-  int status;
-  dev_.download(&status, info, sizeof(status));
-  LDFT_REQUIRE(status == 0, "gto scf: generalized eigensolve failed: " << status);
+  symmetrize(dev_, n, f_, c_);
+  product(dev_, 'N', 'N', n, n, n, c_, orth_, scratch_);
+  product(dev_, 'T', 'N', n, n, n, orth_, scratch_, f_);
+  dense_solver::syevd_real(dev_, f_, n, eps_);
+  product(dev_, 'N', 'N', n, columns, n, orth_, f_, c_);
 }
 
 void GtoScf::finish(double* eps, double* c, double* k_time) {
   // Return canonical orbitals of the last unextrapolated Fock, even at max_cycle.
-  diagonalize();
+  diagonalize(n_);
   dev_.download(eps, eps_, n_ * sizeof(double));
   dev_.download(c, c_, nn_ * sizeof(double));
   *k_time = k_time_;

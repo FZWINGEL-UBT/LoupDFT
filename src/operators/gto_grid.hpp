@@ -90,14 +90,17 @@ class GtoGrid {
   // Phi of chunk c: from the AO cache (filled on first use) when it fits on the device, else eval_ao into scratch.
   const double* ao(int c, double* scratch);
   // x[act, :] of chunk c into xsub (nact x ncol); acc[act, act] += sub.
-  void gather_rows(int c, const double* x, int ncol, double* xsub);
-  void scatter_add(int c, const double* sub, double* acc);
+  template <class T>
+  void gather_rows(int c, const double* x, int ncol, T* xsub);
+  template <class T>
+  void scatter_add(int c, const T* sub, double* acc);
   // rho, grad rho, the potential factors pv and ew, nw of chunk c (Phi in phi; xs: nact x ncol scratch,
   // px / py: 4 n x ncol)
-  // f32: the products Phi x, Phi y in FP32; base / rg: rho, grad rho, and (meta-GGA only) tau
-  void density(int c, const GtoXc& xc, const double* phi, const double* x, const double* y, int ncol, double* xs,
-               double* px, double* py, double* pv, double* ew, double* nw, PhaseTimer* pt = nullptr,
-               bool f32 = false, const double* base = nullptr, double* rg = nullptr);
+  // T is the precision of Phi x and Phi y only. Accumulate rho, grad rho and tau in double.
+  template <class T>
+  void density(int c, const GtoXc& xc, const double* phi, const double* x, const double* y, int ncol, T* xs,
+               T* px, T* py, double* pv, double* ew, double* nw, PhaseTimer* pt = nullptr,
+               const double* base = nullptr, double* rg = nullptr);
 
  private:
   Device& dev_;

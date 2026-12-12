@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <string>
 #include <numeric>
+#include <type_traits>
 
 #include "core/arena.hpp"
 #include "core/phase_timer.hpp"
@@ -179,7 +180,8 @@ __device__ inline void xc_eval(GtoXc xc, double rho, double sigma, double tau, d
 // Per point of a chunk, from PX = Phi X and PY = Phi Y (4 n x ncol each; D = X Y^T symmetric):
 // rho = sum_k PX0 PY0, d_a rho = sum_k (PXa PY0 + PX0 PYa), tau = 0.5 sum_k (PXa PYa), and weighted potential factors
 // v[0] = w vrho, v[1 + a] = w 2 vsigma d_a rho, v[4] = 0.25 w vtau (mgga; symmetrized acc+acc^T gives 0.5 w vtau).
-void density_and_potential(Device& dev, const GtoXc& xc, int n, int ncol, const double* px, const double* py,
+template <class T>
+void density_and_potential(Device& dev, const GtoXc& xc, int n, int ncol, const T* px, const T* py,
                            const double* pts, double* v, double* ew, double* nw, const double* base, double* rg) {
   const i64 ld = 4LL * n;
   const bool mgga = is_gto_mgga(xc.kind);
@@ -191,8 +193,8 @@ void density_and_potential(Device& dev, const GtoXc& xc, int n, int ncol, const 
       if (mgga) tau = base[4LL * n + g];
     }
     for (int k = 0; k < ncol; ++k) {
-      const double* xk = px + k * ld;
-      const double* yk = py + k * ld;
+      const T* xk = px + k * ld;
+      const T* yk = py + k * ld;
       const double x0 = xk[g], y0 = yk[g];
       const double x1 = xk[n + g], y1 = yk[n + g];
       const double x2 = xk[2 * n + g], y2 = yk[2 * n + g];
@@ -469,56 +471,50 @@ const double* GtoGrid::ao(int c, double* scratch) {
   return p;
 }
 
-void GtoGrid::gather_rows(int c, const double* x, int ncol, double* xsub) {
+template <class T>
+void GtoGrid::gather_rows(int c, const double* x, int ncol, T* xsub) {
   const int na = chunks_[c].na;
   const int* ao = act_ao_ + chunks_[c].a0;
   const i64 nao = nao_;
   parallel_for(dev_, static_cast<i64>(na) * ncol, [=] __device__(i64 i) {
     const i64 r = i % na, q = i / na;
-    xsub[i] = x[ao[r] + nao * q];
+    xsub[i] = static_cast<T>(x[ao[r] + nao * q]);
   });
 }
 
+template <class T>
 void GtoGrid::density(int c, const GtoXc& xc, const double* phi, const double* x, const double* y, int ncol,
-                      double* xs, double* px, double* py, double* pv, double* ew, double* nw, PhaseTimer* pt, bool f32,
+                      T* xs, T* px, T* py, double* pv, double* ew, double* nw, PhaseTimer* pt,
                       const double* base, double* rg) {
   const int n = chunks_[c].n, na = chunks_[c].na;
   const int ld = 4 * n;
-  if (!f32) {
-    gather_rows(c, x, ncol, xs);
-    if (pt) pt->mark("dens_gather");
-    skinny_gemm(dev_, ld, na, ncol, phi, ld, xs, na, px, ld);
-    if (y != x) {
-      gather_rows(c, y, ncol, xs);
-      skinny_gemm(dev_, ld, na, ncol, phi, ld, xs, na, py, ld);
-    }
+  ArenaScope sc(dev_.arena());
+  const T* mat;
+  if constexpr (std::is_same_v<T, float>) {
+    const i64 size = i64(ld) * na;
+    float* a = dev_.arena().alloc<float>(size);
+    parallel_for(dev_, size, [=] __device__(i64 i) { a[i] = static_cast<float>(phi[i]); });
+    mat = a;
   } else {
-    auto& ar = dev_.arena();
-    ArenaScope sc(ar);
-    const i64 nph = static_cast<i64>(ld) * na, npx = static_cast<i64>(ld) * ncol, nxs = static_cast<i64>(na) * ncol;
-    float* phf = ar.alloc<float>(nph);
-    float* xsf = ar.alloc<float>(nxs);
-    float* pf = ar.alloc<float>(npx);
-    {
-      const double* ph = phi;
-      parallel_for(dev_, nph, [=] __device__(i64 i) { phf[i] = static_cast<float>(ph[i]); });
-    }
-    for (int side = 0; side < (y != x ? 2 : 1); ++side) {
-      gather_rows(c, side ? y : x, ncol, xs);
-      const double* xd = xs;
-      parallel_for(dev_, nxs, [=] __device__(i64 i) { xsf[i] = static_cast<float>(xd[i]); });
-      gemm_batched(dev_, 'N', 'N', ld, ncol, na, 1.0f, phf, ld, 0, xsf, na, 0, 0.0f, pf, ld, 0, 1);
-      double* out = side ? py : px;
-      const float* pp = pf;
-      parallel_for(dev_, npx, [=] __device__(i64 i) { out[i] = static_cast<double>(pp[i]); });
-    }
+    mat = phi;
   }
-  if (pt) pt->mark("dens_gemm");
+  for (int side = 0; side < (y != x ? 2 : 1); ++side) {
+    gather_rows(c, side ? y : x, ncol, xs);
+    if (pt) pt->mark("dens_gather");
+    T* out = side ? py : px;
+    if constexpr (std::is_same_v<T, float>) {
+      gemm_batched(dev_, 'N', 'N', ld, ncol, na, 1.0f, mat, ld, 0, xs, na, 0, 0.0f, out, ld, 0, 1);
+    } else {
+      skinny_gemm(dev_, ld, na, ncol, mat, ld, xs, na, out, ld);
+    }
+    if (pt) pt->mark("dens_gemm");
+  }
   density_and_potential(dev_, xc, n, ncol, px, y != x ? py : px, points_ + 4LL * chunks_[c].p0, pv, ew, nw, base, rg);
   if (pt) pt->mark("dens_xc");
 }
 
-void GtoGrid::scatter_add(int c, const double* sub, double* acc) {
+template <class T>
+void GtoGrid::scatter_add(int c, const T* sub, double* acc) {
   const int na = chunks_[c].na;
   const int* ao = act_ao_ + chunks_[c].a0;
   const i64 nao = nao_;
@@ -549,20 +545,17 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
   ArenaScope sc(ar);
   PhaseTimer pt(dev_, "vxc");
   const int nb = block_, nao = nao_, nm = nact_max_;
+  const int mode = mode_;
+  const bool single = single_ || mode >= 2;
   double* phi_s = ar.alloc<double>(4LL * nb * nm);  // scratch without the AO cache
-  double* w = ar.alloc<double>(static_cast<i64>(nb) * nm);
-  double* xs = ar.alloc<double>(static_cast<i64>(nm) * ncol);
-  double* px = ar.alloc<double>(4LL * nb * ncol);
-  double* py = yf != xf ? ar.alloc<double>(4LL * nb * ncol) : px;
-  double* sub = ar.alloc<double>(static_cast<i64>(nm) * nm);
+  double* w = single ? nullptr : ar.alloc<double>(static_cast<i64>(nb) * nm);
+  double* sub = single ? nullptr : ar.alloc<double>(static_cast<i64>(nm) * nm);
   double* pv = ar.alloc<double>(5LL * nb);
   double* ew = ar.alloc<double>(nb);
   double* nw = ar.alloc<double>(nb);
   double* acc = ar.alloc_zero<double>(static_cast<i64>(nao) * nao);
-  const int mode = mode_;
   LDFT_REQUIRE(mode < 2 || ref_kind_ == xc.kind, "gto: incremental XC without a matching reference");
   if (mode == 1) ref_kind_ = xc.kind;
-  const bool single = single_ || mode >= 2;
   float* phif = single ? ar.alloc<float>(static_cast<i64>(nb) * nm) : nullptr;
   float* wf = single ? ar.alloc<float>(static_cast<i64>(nb) * nm) : nullptr;
   float* subf = single ? ar.alloc<float>(static_cast<i64>(nm) * nm) : nullptr;
@@ -581,8 +574,18 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
     const double* phi = ao(c, phi_s);
     pt.mark("eval_ao");
     const i64 r0 = 5LL * chunks_[c].p0;
-    density(c, xc, phi, xf, yf, ncol, xs, px, py, pv, ew, nw, &pt, single_ || mode == 3,
-            mode == 3 ? rg_ref_ + r0 : nullptr, mode == 1 ? rg_ref_ + r0 : nullptr);
+    // Keep GEMM results in their native format until read by the FP64
+    // density kernel. Mode 2 still requires the full double density.
+    auto project = [&]<class T>() {
+      ArenaScope tmp(ar);
+      T* xs = ar.alloc<T>(i64(na) * ncol);
+      T* px = ar.alloc<T>(ld * ncol);
+      T* py = yf != xf ? ar.alloc<T>(ld * ncol) : px;
+      density(c, xc, phi, xf, yf, ncol, xs, px, py, pv, ew, nw, &pt,
+              mode == 3 ? rg_ref_ + r0 : nullptr, mode == 1 ? rg_ref_ + r0 : nullptr);
+    };
+    if (single_ || mode == 3) project.operator()<float>();
+    else project.operator()<double>();
     pt.mark("density");
     if (mode == 1) {
       dev_.copy(pv_ref_ + r0, pv, ncomp * n * sizeof(double));
@@ -597,18 +600,19 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
     parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
       const i64 g = i % n, m = i / n;
       const double* pm = ph + m * ld;
-      ww[i] = 0.5 * vv[g] * pm[g] + vv[n + g] * pm[n + g] + vv[2 * n + g] * pm[2 * n + g] + vv[3 * n + g] * pm[3 * n + g];
+      const double weight = 0.5 * vv[g] * pm[g] + vv[n + g] * pm[n + g] + vv[2 * n + g] * pm[2 * n + g] +
+                            vv[3 * n + g] * pm[3 * n + g];
+      if (single) {
+        phif[i] = static_cast<float>(pm[g]);
+        wf[i] = static_cast<float>(weight);
+      } else {
+        ww[i] = weight;
+      }
     });
     pt.mark("w");
     if (single) {
       float* pf = phif;
       float* wff = wf;
-      const double* wd = w;
-      parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
-        const i64 g = i % n, m = i / n;
-        pf[i] = static_cast<float>(ph[m * ld + g]);
-        wff[i] = static_cast<float>(wd[i]);
-      });
       gemm_batched(dev_, 'T', 'N', na, na, n, 1.0f, phif, n, 0, wf, n, 0, 0.0f, subf, na, 0, 1);
       if (mgga) {
         for (int a = 1; a <= 3; ++a) {
@@ -622,9 +626,6 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
           gemm_batched(dev_, 'T', 'N', na, na, n, 1.0f, phif, n, 0, wf, n, 0, 1.0f, subf, na, 0, 1);
         }
       }
-      const float* sf = subf;
-      double* sd = sub;
-      parallel_for(dev_, static_cast<i64>(na) * na, [=] __device__(i64 i) { sd[i] = static_cast<double>(sf[i]); });
     } else {
       gemm(dev_, 'T', 'N', na, na, n, 1.0, phi, static_cast<int>(ld), w, n, 0.0, sub, na);
       if (split_tau && na >= 96 && n / na >= 4) {
@@ -653,7 +654,8 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
       }
     }
     pt.mark("gemm_v");
-    scatter_add(c, sub, acc);
+    if (single) scatter_add(c, subf, acc);
+    else scatter_add(c, sub, acc);
     const double* e1 = ew;
     const double* n1 = nw;
     if (screened_ueg) {

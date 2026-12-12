@@ -372,10 +372,11 @@ struct GtoMgpuRank {
   }
 
   // Grid XC and projected COSX produce exactly symmetric local matrices. Reuse the idle density buffer.
-  void reduce_symmetric_output() {
+  // The aligned full matrix has room for two trailing XC scalars even for n=1 or 2.
+  void reduce_symmetric_output(double* root, int extra = 0) {
     pack_block_into(*dev, d_out, orb.nsph, npair, 1, d_mat);
-    comm->reduce_device(d_mat, npair);
-    if (rank == 0) unpack_sym_j(*dev, d_mat, orb.nsph, d_out);
+    comm->reduce_device(d_mat, npair + extra);
+    if (rank == 0) unpack_sym_j(*dev, d_mat, orb.nsph, root);
   }
 
   // DF and GIAO K need sum_r (M_r - M_r^T); COSX and GIAO XC already projected each local matrix.
@@ -1195,7 +1196,8 @@ std::pair<double, double> GtoMgpu::vxc(const GtoXc& xc, const double* x, const d
     const i64 nx = static_cast<i64>(ns) * ncol;
     const double* dx = rk.factor(x, nx, mem);
     const double* dy = same ? dx : rk.factor(y, nx, mem);
-    double* de = device_en && r != 0 ? dev.arena().alloc<double>(2) : device_en;
+    // Append E_xc and N to the packed potential for one root reduction.
+    double* de = device_en ? rk.d_mat + rk.npair : nullptr;
     if (rk.grid) {
       rk.grid->set_single(single_);
       rk.grid->set_mode(xc_mode_);
@@ -1206,10 +1208,12 @@ std::pair<double, double> GtoMgpu::vxc(const GtoXc& xc, const double* x, const d
       dev.zero(rk.d_out, nn * sizeof(double));
       if (de) dev.zero(de, 2 * sizeof(double));
     }
-    rk.reduce_symmetric_output();
-    rk.result(v, rk.d_out, nn, mem);
-    if (de) rk.comm->reduce_device(de, 2);
-    else {
+    if (de) {
+      rk.reduce_symmetric_output(v, 2);
+      if (r == 0) dev.copy(device_en, de, 2 * sizeof(double));
+    } else {
+      rk.reduce_symmetric_output(rk.d_out);
+      rk.result(v, rk.d_out, nn, mem);
       rk.comm->allreduce(en, 2);
       if (r == 0) {
         out_exc = en[0];
@@ -1329,7 +1333,7 @@ void GtoMgpu::snk_exchange(const double* x, const double* y, int ncol, double* k
     } else {
       dev.zero(rk.d_out, nn * sizeof(double));
     }
-    if (same || update) rk.reduce_symmetric_output();
+    if (same || update) rk.reduce_symmetric_output(rk.d_out);
     else rk.comm->reduce_device(rk.d_out, nn);
     rk.result(k, rk.d_out, nn, mem);
   });
