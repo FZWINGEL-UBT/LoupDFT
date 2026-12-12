@@ -237,6 +237,42 @@ def test_ragged_raw_rounds_and_empty_giao_owner(monkeypatch):
     np.testing.assert_allclose(mg.giao_jk(co), ref.giao_jk(co), atol=1e-10, rtol=1e-10)
 
 
+def test_antisymmetric_response_tail_and_empty_grid_owner():
+    # Odd AO count, more than four fields and a final partial batch. Two points leave one rank idle.
+    mol, aux = _mol_and_aux(H2O_SYM, H2O_POS, basis="sto-3g")
+    ref = DensityFit(mol, aux, gpus=[])
+    mg = DensityFit(mol, aux, gpus=G3)
+    coords = np.array([[.2, -.3, .7], [-.4, .5, .1]])
+    weights = np.array([.7, 1.2])
+    rng = np.random.default_rng(39)
+    co = rng.normal(size=(mol.nao, mol.nelectron // 2))
+    xs = rng.normal(size=(5, *co.shape))
+    for fit in (ref, mg):
+        fit.set_grid(coords, weights)
+        fit.set_snk_grid(coords, weights, overlap_fit=False)
+        fit.set_k_snk_right(co)
+        fit.set_k_right(co)
+
+    raw = ref.get_k_right(xs)
+    for result, expected in (
+        (mg.get_k_right(xs, anti=True), raw - raw.swapaxes(1, 2)),
+        (mg.get_k_snk_right(xs, anti=True), ref.get_k_snk_right(xs, anti=True)),
+        (mg.vxc_giao(factors=co), ref.vxc_giao(factors=co)),
+    ):
+        np.testing.assert_allclose(result, expected, atol=1e-10, rtol=1e-10)
+        np.testing.assert_array_equal(result, -result.swapaxes(1, 2))
+
+
+def test_single_ao_antisymmetric_response():
+    # Helium in a minimal basis has no off-diagonal pairs, even for a nonzero raw K.
+    mol, aux = _mol_and_aux(["He"], [[0., 0., 0.]], basis="sto-3g", auxbasis={"He": [[0, [2., 1.]], [0, [.5, 1.]]]})
+    mg = DensityFit(mol, aux, gpus=G2, grid_gib=0)
+    co = np.ones((1, 1))
+    mg.set_k_right(co)
+    assert mg.get_k_right([co])[0, 0, 0] > 0
+    np.testing.assert_array_equal(mg.get_k_right([co], anti=True), np.zeros((1, 1, 1)))
+
+
 @pytest.mark.parametrize("gpus", [G2, G3])
 def test_mgpu_grid_and_cosx_h2o(gpus):
     mol, aux = _mol_and_aux(H2O_SYM, H2O_POS, basis="def2-tzvp")

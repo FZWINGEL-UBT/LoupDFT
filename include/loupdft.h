@@ -93,8 +93,9 @@ int ldft_system_set_basis_cell(ldft_system* s, const double* cell);
 int ldft_system_forces(ldft_system* s);
 /* Either of them alone (non-zero: compute). */
 int ldft_system_derivatives(ldft_system* s, int forces, int stress);
-/* NMR shielding tensors (GIPAW, norm-conserving, one spin; a full k-mesh or a symmetric
- * wedge, whose tensors are symmetrised) of the last SCF state. Arrays:
+/* GIPAW shielding tensors (norm-conserving, ultrasoft or PAW, one spin; Gamma, a full mesh or
+ * a symmetric wedge) of the last SCF state. Arrays:
+ * nmr_work [ngpu][2] (int64, q=0 velocity right-hand sides and nonzero (k,q) pairs per rank),
  * nmr_total/bare/para/dia [natoms][3][3] ppm, nmr_core [natoms], nmr_fsum/chi_pgv/chi_vgv/shape [3][3],
  * nmr_stats [12] (CG steps, CG residual, eigensolver residual, seconds in k+q eigensolves, CG, current, rest,
  * eigensolver steps, 1 if the shifted passes started from the q = 0 response, k-points per pass, 1 if time reversal

@@ -231,6 +231,36 @@ def test_nmr_group_ultrasoft_and_paw(kind):
     _nmr_close(*out)
 
 
+@pytest.mark.parametrize("kind,gpus,k,tr", [
+    ("nc", G2, [0, 0, 0], True),
+    ("nc", G3, [0, 0, 0], False),
+    ("nc", G2, [1 / 6, 0, 1 / 6], True),
+    ("us", G3, [0, 0, 0], True),
+    ("paw", G2, [0, 0, 0], True),
+])
+def test_nmr_single_k_response_split(kind, gpus, k, tr):
+    """Compare every term to full complex SCF. Force row splitting during SCF:
+    a stray row collective in an independent perturbation would deadlock or mix axes."""
+    import test_nmr
+    files = ([test_nmr.gipaw_upf(el) for el in ("Si", "O")] if kind == "nc" else test_nmr._quartz_files(kind))
+    out = []
+    for extra in (dict(real_gamma=0), dict(gpus=gpus, gpu_split_rows=2, fft_batch=5)):
+        with System(test_nmr.CELL, files, test_nmr.ATOM_SPECIES, test_nmr.FRAC, 10.0, kpts=[k], xc="pbe_qe",
+                    ecut_rho={"nc": 40., "us": 100., "paw": 60.}[kind], nbands=28, nmr=1, **extra) as s:
+            assert s.scf(**TIGHT)["converged"]
+            assert s.get_i("real_gamma") == ("gpus" in extra and not any(k))
+            out.append(s.nmr(q=0.012, time_reversal=tr))
+    _nmr_close(*out)
+    many = out[1]
+    assert many["time_reversal"] == (tr and not any(k))
+    work = many["work"]
+    assert len(work) == len(gpus.split(","))
+    assert [w["zero_rhs"] for w in work] == [72 // len(work)] * len(work)
+    shifts = [w["shifted_k"] for w in work]
+    assert sum(shifts) == (3 if many["time_reversal"] else 6)
+    assert max(shifts) - min(shifts) <= 1
+
+
 # ---- one k-point, the bands split (stage B): every GPU holds all of it, the transforms are divided ----
 
 def _gamma(case):

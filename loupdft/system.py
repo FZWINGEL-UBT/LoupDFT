@@ -318,15 +318,17 @@ class System:
             eig_tol: float = 0.0) -> dict:
         """NMR shielding tensors (GIPAW, Pickard and Mauri 2001) of the last SCF state, in ppm.
 
-        Norm-conserving, ultrasoft or PAW data sets with GIPAW reconstruction (PAW: paw_as_gipaw), one spin, complex
-        wavefunctions; a full k-mesh (time reversal halves the passes) or a symmetric wedge (kmesh with
+        Norm-conserving, ultrasoft or PAW data sets with GIPAW reconstruction (PAW: paw_as_gipaw), one spin.
+        Accepts real Gamma, a full k-mesh (time reversal halves the passes) or a symmetric wedge (kmesh with
         symmetry=True: all passes on the irreducible k-points, tensors symmetrised). Returns total, bare, para, dia,
         and for ultrasoft / PAW sets para_oo (occupied-space part) and para_lq (L_R Q_R term) (natoms, 3, 3; zero for
         norm-conserving ones; bare holds all three currents, as QE-GIPAW prints it), core (natoms,), shape (3, 3)
         (-(8 pi / 3) chi), fsum and the susceptibilities chi_pgv, chi_vgv (3, 3; per volume, Gaussian), and
         iso = trace / 3 of total. sigma[atom][b][a] = -dB_in,a / dB_b (field B along b; QE-GIPAW's order).
 
-        Build the system with nmr=1 to size its device memory for this (all k-points in one pass)."""
+        Build with nmr=1 to size device memory for the response. At a single k-point a band-split SCF
+        distributes the zero-shift velocity columns and then whole nonzero shifts. ``work`` lists the
+        number of velocity columns and shifted k-points processed by each rank, in gpu_layout order."""
         check(lib().ldft_system_nmr(self._h, ctypes.c_double(q), projector.encode(), ctypes.c_double(cg_tol),
                                     ctypes.c_int(int(time_reversal)), ctypes.c_double(eig_tol)))
         nat = len(self.atom_species)
@@ -340,6 +342,8 @@ class System:
         out["seconds"] = dict(eig=st[3], cg=st[4], current=st[5], other=st[6])
         out["eig_iterations"], out["warm_start"], out["k_chunk"] = int(st[7]), bool(st[8]), int(st[9])
         out["time_reversal"], out["cg_rounds"] = bool(st[10]), int(st[11])
+        work = self.array("nmr_work", np.int64, (self.get_i("ngpu"), 2))
+        out["work"] = [dict(zero_rhs=int(z), shifted_k=int(k)) for z, k in work]
         out["iso"] = np.trace(out["total"], axis1=1, axis2=2) / 3.0
         return out
 

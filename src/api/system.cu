@@ -1226,7 +1226,12 @@ bool System::extrapolate_waves() const {
 }
 
 void System::nmr(const NmrOptions& opt) {
-  on_ranks([&](System& s) { s.nmr_rank(opt); });
+  on_ranks([&](System& s) {
+    // At one k-point, ranks take different perturbations. Their GEMMs are
+    // independent; on_ranks restores the SCF row split, also on failure.
+    if (s.band_split) s.dev->pause_row_split(true);
+    s.nmr_rank(opt);
+  });
 }
 
 void System::set_positions(const std::vector<Vec3>& frac) {
@@ -1513,6 +1518,15 @@ void System::get_array(const std::string& name, int index, void* buf, i64 bytes)
     if (name == "nmr_chi_pgv") return arr9(n.chi_pgv);
     if (name == "nmr_chi_vgv") return arr9(n.chi_vgv);
     if (name == "nmr_shape") return arr9(n.shape);
+    if (name == "nmr_work") {
+      std::vector<i64> work;
+      work.reserve(2 * ranks());
+      for (int r = 0; r < ranks(); ++r) {
+        const NmrResult& part = r ? peers[r - 1]->last_nmr : n;
+        work.insert(work.end(), {part.zero_rhs, part.shifted_k});
+      }
+      return copy_host(work, buf, bytes, name);
+    }
     if (name == "nmr_stats")
       return copy_host(std::vector<double>{double(n.cg_iterations), n.cg_residual, n.eig_residual, n.t_eig, n.t_cg,
                                            n.t_current, n.t_other, double(n.eig_iterations), double(n.warm_start), double(n.k_chunk), double(n.time_reversal), double(n.cg_rounds)},

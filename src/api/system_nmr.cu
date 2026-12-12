@@ -10,10 +10,11 @@ namespace ldft {
 
 void System::nmr_rank(const NmrOptions& opt) {
   LDFT_REQUIRE(committed() && last_scf.iterations > 0, "run the SCF before asking for NMR shieldings");
-  LDFT_REQUIRE(!kwindows && !gamma_real && davidson, "NMR: complex wavefunctions of all k-points on the device");
+  LDFT_REQUIRE(!kwindows && davidson, "NMR: wavefunctions of all k-points on the device");
   LDFT_REQUIRE(params.nspin == 1, "NMR: one spin");
-  // the k+q Hamiltonians carry no Hubbard term: with U the ground state would be of another operator
-  LDFT_REQUIRE(ham->hubbard() == nullptr, "NMR: DFT+U is not implemented");
+  // The shifted Hamiltonians must describe the same operator as the ground state.
+  LDFT_REQUIRE(scf_ham().hubbard() == nullptr, "NMR: DFT+U is not implemented");
+  LDFT_REQUIRE(!scf_ham().has_tau() && !rs_proj, "NMR: no meta-GGA or real-space projectors");
   for (std::size_t is = 0; is < species.size(); ++is)
     LDFT_REQUIRE(species[is].has_gipaw, "NMR: species " << is << " has no GIPAW reconstruction in its data set");
   const int nocc = static_cast<int>(std::lround(nelec / 2.0));
@@ -37,9 +38,8 @@ void System::nmr_rank(const NmrOptions& opt) {
   // 1e-3 ppm; Si: 1e-4). All seven passes run there: time reversal pairs the -q pass at k with the +q pass
   // at -k, which the wedge does not hold (with or without the inversion: quartz chi +9 instead of -68.5, Si
   // sigma 2037 instead of 177).
-  LDFT_REQUIRE(!band_split, "NMR: not built for several GPUs on one k-point (gpu_split = bands)");
   NmrOptions o = opt;
-  if (comm) {  // several GPUs: this rank's k-points (PLAN.md section 15)
+  if (comm) {
     o.comm = comm;
     o.kfrac_all = &kfrac_all;
     o.kweight_all = &kweight_all;
@@ -47,19 +47,33 @@ void System::nmr_rank(const NmrOptions& opt) {
   const std::vector<double> eps = own_channels(last_scf.eigenvalues, nbands);
   const bool sym = symmetry.nops() > 1;
   if (sym) o.time_reversal = false;
+  // Real Gamma stores half a sphere. Expand it once, not once per shift. The
+  // projector table must be full too, but the screened D is the SCF's, not
+  // the bare coupling of the diagnostic Hamiltonian built by ensure_full().
+  if (gamma_real) ensure_full();
+  ArenaScope sc(dev->arena());
+  const c64* psi = davidson->psi();
+  if (gamma_real) psi = expand_gamma(psi, nbands);
+  const double* v = scf_driver->veff();
+  WaveFft* wave = wfft.get();
+  std::unique_ptr<PwBasis> full;
+  std::unique_ptr<WaveFft> dual;
   if (ham_w && params.nmr_dual != 0) {
-    // the wavefunctions' own grid (four times their cutoff; ultrasoft and PAW sets with a larger density
-    // cutoff): the same plane-wave spheres, every product of the current on it exactly, the potential carried
-    // over spectrally as in the SCF
-    ArenaScope sc(dev->arena());
     double* vs = dev->arena().alloc<double>(grid_w->nfft());
-    grid_w->spectral_transfer(*grid, scf_driver->veff(), vs, 1);
-    last_nmr = nmr_shielding(*dev, *ham_w, *wfft_w, *fft_w, vs, *tables, species, *atoms, davidson->psi(), nbands,
-                             eps, nocc, o);
-  } else {
-    last_nmr = nmr_shielding(*dev, *ham, *wfft, *fft, scf_driver->veff(), *tables, species, *atoms, davidson->psi(),
-                             nbands, eps, nocc, o);
+    grid_w->spectral_transfer(*grid, v, vs, 1);
+    v = vs;
+    wave = wfft_w.get();
+    if (gamma_real) {
+      const Lattice ref(have_basis_cell ? basis_cell : lat.a());
+      full = std::make_unique<PwBasis>(lat, params.ecut, kfrac, kweight, basis_w->fft_dims(), &ref);
+      LDFT_REQUIRE(full->sphere(0).miller == basis->sphere(0).miller, "NMR: inconsistent Gamma dual basis");
+      full->upload(*dev);
+      dual = std::make_unique<WaveFft>(*dev, *full, *fft_w, wave->batch(), wave->buffer());
+      wave = dual.get();
+    }
   }
+  last_nmr = nmr_shielding(*dev, *nonlocal, scf_nonlocal().d_dmat(), *wave, v, *tables, species, *atoms, psi,
+                           nbands, eps, nocc, o);
   if (!sym || (comm && comm->rank() != 0)) return;
   NmrResult& r = last_nmr;
   auto global = [&](double* t) {

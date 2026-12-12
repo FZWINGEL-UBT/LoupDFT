@@ -41,7 +41,7 @@ A_SI = 10.26  # Bohr
 BASE = np.array([[0, 0, 0], [0, 0.5, 0.5], [0.5, 0, 0.5], [0.5, 0.5, 0], [0.25, 0.25, 0.25], [0.25, 0.75, 0.75],
                  [0.75, 0.25, 0.75], [0.75, 0.75, 0.25]])
 
-PW_CASES = {"si_smoke", "si64_k", "si64_k16", "quartz_nmr", "si216_gamma"}
+PW_CASES = {"si_smoke", "si64_k", "si64_k16", "quartz_nmr", "quartz_gamma_nmr", "si216_gamma"}
 GTO_CASES = {"ala4_df", "ala4_cosx", "ala8_df", "ala8_cosx"}
 TENXC_CASES = {"tenxc_smoke", "ala4_tenxc"}
 # Screened native response legs: stage -> (ri_drpa mode, quadrature nodes).
@@ -61,11 +61,10 @@ def si_cubic(n: int):
     return dict(cell=A_SI * n * np.eye(3), species=[util.upf("Si")], atom_species=[0] * len(frac), frac=frac)
 
 
-def quartz():
+def quartz(n):
     sys.path.insert(0, str(ROOT))
     from tests import test_nmr  # noqa: E402
 
-    n = 4
     k = np.array([[i / n, j / n, l / n] for i in range(n) for j in range(n) for l in range(n)])
     return (dict(cell=test_nmr.CELL, species=[test_nmr.gipaw_upf("Si"), test_nmr.gipaw_upf("O")],
                  atom_species=test_nmr.ATOM_SPECIES, frac=test_nmr.FRAC),
@@ -79,8 +78,8 @@ def case(name):
         return si_cubic(2), dict(ecut=15.0, kmesh=(4, 4, 4), kshift=(0, 0, 0), symmetry=True), False
     if name == "si64_k16":
         return si_cubic(2), dict(ecut=15.0, kmesh=(2, 2, 4), kshift=(0, 0, 0), symmetry=False), False
-    if name == "quartz_nmr":
-        g, b = quartz()
+    if name in ("quartz_nmr", "quartz_gamma_nmr"):
+        g, b = quartz(4 if name == "quartz_nmr" else 1)
         return g, b, True
     if name == "si216_gamma":
         return si_cubic(3), dict(ecut=15.0, kpts=[[0.0, 0.0, 0.0]], symmetry=False), False
@@ -110,6 +109,11 @@ def run_pw(name, ngpu):
             n = s.nmr(q=0.01)
             rec["t_nmr"] = time.perf_counter() - t2
             rec["nmr_seconds"] = {k: float(v) for k, v in n["seconds"].items()}
+            rec["nmr_work"] = n["work"]
+            nocc = round(s.get_d("nelec") / 2)
+            if (sum(rank["zero_rhs"] for rank in n["work"]) != 3 * nocc * s.nk or
+                    sum(rank["shifted_k"] for rank in n["work"]) != (3 if n["time_reversal"] else 6) * s.nk):
+                raise RuntimeError(f"incomplete quartz NMR split: {rec}")
             rec["sigma_iso"] = [float(np.trace(t) / 3) for t in np.asarray(n["total"])]
     rec["t_total"] = time.perf_counter() - t0
     gc.collect()

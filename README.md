@@ -189,14 +189,21 @@ one. With just one k-point the engine splits the bands instead and keeps the ful
 on each GPU. Adding GPUs in this mode does not pool their memory. A Γ point in a larger mesh
 uses complex wavefunctions even when it is the only point assigned to its GPU.
 
+For crystal NMR, pass `nmr=1` when building the system, converge `s.scf()`, then call `s.nmr()`.
+A real Γ ground state is expanded for the response. With one k-point the GPUs share the zero-shift
+response, then take independent shifts: three with time reversal and six without it. Start with
+three GPUs for Γ; a fourth cannot take a fourth shifted solve. `s.nmr()` returns `work` in rank
+order (`zero_rhs` velocity columns and `shifted_k` nonzero (k,q) pairs). A mesh instead divides
+the k-points. These paths require a closed-shell insulator with GIPAW data.
+
 For molecular SCF, `NativeRKS(..., gpus=[0, 1], fit_method="dense", k_method="df")`
 distributes the density fit; `mf.fit.gpu_layout` reports placement after the build.
 Set `LOUPDFT_NCCL=1` to require NCCL (RCCL on AMD) or `LOUPDFT_NCCL=0` to use peer copies.
 Measure the actual system: setup and communication can outweigh the savings. For example:
 
-    PYTHONPATH="$PWD:$PWD/tests" python tools/mgpu_bench.py run.json --gpus 1,2,4 --cases si216_gamma,si64_k,quartz_nmr
+    PYTHONPATH="$PWD:$PWD/tests" python tools/mgpu_bench.py run.json --gpus 1,2,3 --cases quartz_gamma_nmr,quartz_nmr
 
-See `PLAN.md` §15.4 for measurements and accuracy checks.
+See `PLAN.md` §§15.4–15.5 for measurements and accuracy checks.
 
 ### Cold r²SCAN starts on displaced Si216
 

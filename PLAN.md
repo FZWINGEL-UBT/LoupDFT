@@ -3798,6 +3798,43 @@ tests passed with forced peer copies on distinct GPUs, all 55 passed with coloca
 ranks. These include molecular DF, COSX and NMR parity, not a molecular speed claim.
 HIP compile checks covered gfx90a, gfx942 and gfx1100; no AMD or eight-GPU runtime result.
 
+### 15.5 NMR response scaling (12 Dec 2026)
+
+A single k-point now uses the replicated wavefunctions of the band-split SCF. At Γ the
+real half-sphere coefficients expand once, with the SCF's screened couplings for US/PAW.
+The zero-shift velocity and L_R Q_R solves divide independent columns; the velocity corrections
+are gathered once per refinement, not per CG step. Each shifted eigensolve and its transverse
+response stay on one rank. With time reversal there are only three such tasks. The unperturbed
+terms enter the answer once. For several k-points, the split stays over k. In molecular NMR
+antisymmetric CPHF and GIAO matrices use n(n−1)/2 entries per field in the reduction rather
+than n²; this is a payload count, not a molecular runtime measurement.
+
+Four distinct A100-SXM4-40GB cards, CUDA, NCCL 2.30.7. Response wall seconds, **not SCF**.
+Nine-atom quartz with 64 k-points, 25 Ha, q=0.01, against `e3447ca` on the same allocation:
+ABBA then BAAB, reversed build order, four samples per side per row. SCF tolerances 1e-10
+and 1e-8. Each repeat reuses the same SCF state.
+
+| 4 GPUs | Old median | New median | Change in mean, ABBA / BAAB |
+| --- | ---: | ---: | ---: |
+| First response | 1.544 | 1.439 | −6.8% / −6.7% |
+| Repeat response | 1.485 | 1.409 | −4.9% / −5.0% |
+
+First response, new build, one sample each on 1 / 2 cards: 3.572 / 2.140 s (1→4: 2.48×).
+At Γ the old multi-GPU path rejected the request. New path, medians of two repeats per count:
+
+| Quartz, Γ | 1 GPU | 2 GPUs | 3 GPUs | 4 GPUs |
+| --- | ---: | ---: | ---: | ---: |
+| 9 atoms, 25 Ha | 0.339 | 0.298 | 0.249 | 0.254 |
+| 27 atoms, 1×1×3 cell, 20 Ha, 84 bands | 0.771 | 0.580 | 0.367 | 0.384 |
+
+The 27-atom three-card run split 216 zero-shift columns 72/72/72 and ran one shift per card.
+Across 43 calls, compared with one card at the **same** sampling, max |ΔE| 1.85e-11 Ha,
+|Δσ_iso| 0.000297 ppm, |Δσ_tensor| 0.000452 ppm, CG residual 6.04e-8 and eigenstate residual
+9.49e-9. Γ sampling is not a substitute for k-point convergence. Distinct-card tests: 11 NCCL,
+7 forced peer, including US/PAW and molecular response; local queued GPU: 70 tests passed,
+including the QE-GIPAW references. No timings on the local card. These figures precede further
+host table reuse.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

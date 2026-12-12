@@ -60,9 +60,9 @@ struct NmrOptions {
   // Sternheimer equations by iterative refinement: residuals in double precision, corrections from PCG in
   // single precision (a tenth of the cost of a double-precision H application on GPUs with slow FP64)
   bool mixed = true;
-  // Several GPUs (PLAN.md section 15): the basis holds this rank's k-points, k_all / kweight_all every k-point
-  // of the calculation (the time-reversal test is made on all of them). Each rank runs the passes of its
-  // k-points and transforms the local current to induced fields. The group sums those fields, f-sum,
+  // Several GPUs (PLAN.md section 15): kfrac_all / kweight_all cover the whole mesh for the time-reversal
+  // test. Each rank runs its own k-points, or, at a single replicated k-point, its share of the zero-shift
+  // right-hand sides and independent nonzero shifts. The group sums the induced fields, f-sum,
   // Q, para terms and dia; only rank zero assembles susceptibility, shape and totals. Null: one GPU.
   Comm* comm = nullptr;
   const std::vector<Vec3>* kfrac_all = nullptr;
@@ -79,6 +79,7 @@ struct NmrResult {
   int eig_iterations = 0;                         // largest number of eigensolver steps of a pass
   bool time_reversal = false;                     // only the +q passes ran (NmrOptions::time_reversal)
   int cg_rounds = 0;                              // refinement rounds (mixed precision), all passes
+  i64 zero_rhs = 0, shifted_k = 0;                // rank-local q=0 velocity columns and (k, nonzero q) solves
   bool warm_start = false;                        // the shifted passes started from the q = 0 response
   int k_chunk = 0;                                // k-points per pass
   double cg_residual = 0.0;                       // largest final residual
@@ -88,10 +89,10 @@ struct NmrResult {
   double t_eig = 0.0, t_cg = 0.0, t_current = 0.0, t_other = 0.0;
 };
 
-// ham: the Hamiltonian of the converged state (its basis: all k-points, complex full spheres, one spin, no
-// Hubbard U; with an overlap for ultrasoft / PAW sets), veff its potential on wfft's grid; wfft its transforms; psi [nk][nbands][npw_pad] with eigenvalues
+// nl: full-sphere projectors, screened_d: the SCF's screened couplings (ultrasoft / PAW).
+// veff: the SCF potential on wfft's grid; psi [nk][nbands][npw_pad] with eigenvalues
 // eps [nk][nbands]; nocc doubly occupied bands. Builds and frees its own objects in the device's arena.
-NmrResult nmr_shielding(Device& dev, Hamiltonian& ham, WaveFft& wfft, Fft3d& fft, const double* veff,
+NmrResult nmr_shielding(Device& dev, const NonlocalProjectors& nl, const double* screened_d, WaveFft& wfft, const double* veff,
                         const SpeciesTables& tables, const std::vector<Species>& species, const AtomList& atoms,
                         const c64* psi, int nbands, const std::vector<double>& eps, int nocc,
                         const NmrOptions& opt);

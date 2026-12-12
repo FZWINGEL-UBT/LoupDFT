@@ -127,21 +127,7 @@ void add_f2d(Device& dev, i64 n, const float* src, double* dst) {
   parallel_for(dev, n, [=] __device__(i64 i) { dst[i] += static_cast<double>(src[i]); });
 }
 
-void antisym_blocks(Device& dev, int ns, int nset, double* kk) {
-  const i64 nn = static_cast<i64>(ns) * ns;
-  parallel_for(dev, static_cast<i64>(nset) * nn, [=] __device__(i64 i) {
-    const i64 b = i / nn, j = i % nn, r = j % ns, q = j / ns;
-    if (r >= q) return;
-    const i64 t = b * nn + q + r * ns;
-    const double a = kk[i], c = kk[t];
-    kk[i] = a - c;
-    kk[t] = c - a;
-  });
-  parallel_for(dev, static_cast<i64>(nset) * ns, [=] __device__(i64 i) {
-    const i64 b = i / ns, r = i % ns;
-    kk[b * nn + r + r * ns] = 0.0;
-  });
-}
+enum class SkewInput { Raw, Projected };
 
 void giao_perm_bco(Device& dev, int ns, int nocc, int pb, const double* bcb, double* dst) {
   const i64 sbc = static_cast<i64>(ns) * nocc, rows = static_cast<i64>(ns) * pb;
@@ -445,8 +431,10 @@ struct GtoMgpuRank {
     dev->upload(rys, tab.data(), tab.size() * sizeof(double));
 
     const i64 nn = static_cast<i64>(orb.nsph) * orb.nsph;
-    d_mat = ar.alloc<double>(nn);
-    d_out = ar.alloc<double>(nn);
+    // Keep both matrices 256-byte aligned, but let response reductions reuse them as a single buffer.
+    const i64 stride = (nn + 31) / 32 * 32;
+    d_mat = ar.alloc<double>(stride + nn);
+    d_out = d_mat + stride;
     npair = orb.nsph * (orb.nsph + 1) / 2;
 
     // Cyclic block assignment of auxiliary columns P for triangular W load balance.
@@ -498,6 +486,38 @@ struct GtoMgpuRank {
     pack_block_into(*dev, d_out, orb.nsph, npair, 1, d_mat);
     comm->reduce_device(d_mat, npair);
     if (rank == 0) unpack_sym_j(*dev, d_mat, orb.nsph, d_out);
+  }
+
+  // DF and GIAO K need sum_r (M_r - M_r^T); COSX and GIAO XC already projected each local matrix.
+  // Four strict triangles fit in the two idle AO matrices, so all three fields use one collective.
+  void reduce_antisymmetric(double* full, int nset, SkewInput input) {
+    const i64 n = orb.nsph, nn = n * n, np = n * (n - 1) / 2;
+    double* packed = d_mat;
+    for (int first = 0; first < nset; first += 4) {
+      const int count = std::min(4, nset - first);
+      double* a = full + first * nn;
+      parallel_for(*dev, count * nn, [=] __device__(i64 i) {
+        const i64 b = i / nn, j = i % nn, r = j % n, c = j / n;
+        if (r <= c) return;
+        // The strict lower triangle is the inclusive triangle of order n-1 after dropping row zero.
+        packed[b * np + pair_index(r - 1, c, n - 1)] =
+            input == SkewInput::Raw ? a[i] - a[b * nn + c + r * n] : a[i];
+      });
+      comm->reduce_device(packed, count * np);
+      if (rank == 0) {
+        parallel_for(*dev, count * nn, [=] __device__(i64 i) {
+          const i64 b = i / nn, j = i % nn, r = j % n, c = j / n;
+          if (r < c) return;
+          if (r == c) {
+            a[i] = 0.0;
+            return;
+          }
+          const double v = packed[b * np + pair_index(r - 1, c, n - 1)];
+          a[i] = v;
+          a[b * nn + c + r * n] = -v;
+        });
+      }
+    }
   }
 
   const float* ublock32(int p0, int pb, float* scratch) {
@@ -1009,11 +1029,9 @@ void GtoMgpu::exchange_right(const double* x, int nset, bool anti, double* k) {
         }
       }
     }
-    rk.comm->reduce_device(dk, static_cast<i64>(nset) * nn);
-    if (r == 0) {
-      if (anti) antisym_blocks(dev, ns, nset, dk);
-      dev.download(k, dk, static_cast<std::size_t>(nset) * nn * sizeof(double));
-    }
+    if (anti) rk.reduce_antisymmetric(dk, nset, SkewInput::Raw);
+    else rk.comm->reduce_device(dk, nset * nn);
+    if (r == 0) dev.download(k, dk, static_cast<std::size_t>(nset) * nn * sizeof(double));
   });
 }
 
@@ -1178,9 +1196,8 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
     }
 
     rk.comm->reduce_device(dvj, 3 * nn);
-    rk.comm->reduce_device(dvk, 3 * nn);
+    rk.reduce_antisymmetric(dvk, 3, SkewInput::Raw);
     if (r == 0) {
-      antisym_blocks(dev, ns, 3, dvk);
       dev.download(vj, dvj, 3 * nn * sizeof(double));
       dev.download(vk, dvk, 3 * nn * sizeof(double));
     }
@@ -1259,7 +1276,7 @@ void GtoMgpu::vxc_giao(const GtoXc& xc, const double* x, const double* y, int nc
     } else {
       dev.zero(dv, 3 * nn * sizeof(double));
     }
-    rk.comm->reduce_device(dv, 3 * nn);
+    rk.reduce_antisymmetric(dv, 3, SkewInput::Projected);
     if (r == 0) dev.download(v, dv, 3 * nn * sizeof(double));
   });
 }
@@ -1389,7 +1406,8 @@ void GtoMgpu::snk_exchange_right(const double* x, int nset, bool anti, double* k
     } else {
       dev.zero(dk, static_cast<std::size_t>(nset) * nn * sizeof(double));
     }
-    rk.comm->reduce_device(dk, static_cast<i64>(nset) * nn);
+    if (anti) rk.reduce_antisymmetric(dk, nset, SkewInput::Projected);
+    else rk.comm->reduce_device(dk, nset * nn);
     if (r == 0) dev.download(k, dk, static_cast<std::size_t>(nset) * nn * sizeof(double));
   });
 }
