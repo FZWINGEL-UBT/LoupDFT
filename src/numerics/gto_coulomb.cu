@@ -72,17 +72,38 @@ struct Outs {
   double* p[4];
 };
 
+// Same descending-k transfer as the general loop. With b <= 4 (including the dipole raise),
+// the coefficients of d^3 and d^4 are just {1, 4} and {1}; no binomial divisions are needed.
+LDFT_HD inline double compact_hrr(const double* g, int b, double d) {
+  static_assert(kCompactLOrb + 1 <= 4);
+  double s = g[b];
+  if (b == 0) return s;
+  s += b * d * g[b - 1];
+  if (b == 1) return s;
+  const double d2 = d * d;
+  s += (0.5 * (b * (b - 1))) * d2 * g[b - 2];
+  if (b == 2) return s;
+  const double d3 = d2 * d;
+  s += (b == 3 ? 1.0 : 4.0) * d3 * g[b - 3];
+  if (b == 4) s += d3 * d * g[0];
+  return s;
+}
+
 // kMode: 0 = full 1/r, 1 = long-range erf(omega r)/r, 2 = short-range erfc(|omega| r)/r = 1/r - erf(|omega| r)/r.
-template <bool kR, int kMode>
+template <bool kR, int kMode, bool kCompact = false>
 __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* shells, const double* exps,
                                                                  const double* coefs, const double* rys,
                                                                  const Triple* triples, int ntriples, Outs outs,
                                                                  i64 sa, i64 sb, i64 sc, bool mirror, double omega2) {
-  constexpr int kPL = kR ? 8 : kPerLane;
+  constexpr int kPL = kCompact ? 4 : (kR ? 8 : kPerLane);
   constexpr int kNo = kR ? 4 : 1;
-  __shared__ double sh_rw[kWarps][2 * kRysMaxRoots];
-  __shared__ double sh_g[kWarps][3][kG];
-  __shared__ double sh_i[kWarps][3][kI];
+  constexpr int kPair = 2 * kCompactLOrb + int(kR);
+  constexpr int kRoots = kCompact ? (kPair + kCompactLAux) / 2 + 1 : kRysMaxRoots;
+  constexpr int kGSize = kCompact ? (kPair + 1) * (kCompactLAux + 1) : kG;
+  constexpr int kISize = kCompact ? (kCompactLOrb + 1) * (kCompactLOrb + 1 + int(kR)) * (kCompactLAux + 1) : kI;
+  __shared__ double sh_rw[kWarps][2 * kRoots];
+  __shared__ double sh_g[kWarps][3][kGSize];
+  __shared__ double sh_i[kWarps][3][kISize];
   const int wib = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int t = blockIdx.x * kWarps + wib;
   if (t >= ntriples) return;
@@ -96,8 +117,8 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
   const int sa1 = la + 1, sab = sa1 * (lbt + 1);   // I[a + sa1 b + sab f]
   const int ni = sab * (lc + 1);
   double* rw = sh_rw[wib];
-  double(*G)[kG] = sh_g[wib];
-  double(*I)[kI] = sh_i[wib];
+  auto* G = sh_g[wib];
+  auto* I = sh_i[wib];
   const double AB[3] = {A.center[0] - B.center[0], A.center[1] - B.center[1], A.center[2] - B.center[2]};
   const double ab2 = AB[0] * AB[0] + AB[1] * AB[1] + AB[2] * AB[2];
   const double fac = A.fac * B.fac * C.fac;
@@ -172,6 +193,10 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
               const int a = j % sa1, b = (j / sa1) % (lbt + 1), f = j / sab;
               const double* g = G[x] + ldg * f + a;
               const double d = AB[x];
+              if constexpr (kCompact) {
+                I[x][j] = compact_hrr(g, b, d);
+                continue;
+              }
               double s = 0.0, binom = 1.0, pw = 1.0;
               for (int kk = b; kk >= 0; --kk) {
                 s += binom * pw * g[kk];
@@ -220,10 +245,11 @@ __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shel
                                                                const Triple* triples, int ntriples, Outs outs,
                                                                i64 sa, i64 sb, i64 sc, bool mirror, double omega2) {
   constexpr int kNo = kR ? 4 : 1;
-  constexpr int kE = kL + 2;          // e up to la + lbt <= kL + 1
-  constexpr int kF = kL + 1;          // f up to lc <= kL
+  // (E + 1) + (lc + 1) <= kL + int(kR) + 2; their product is largest when balanced.
+  constexpr int kSum = kL + int(kR) + 2;
+  constexpr int kGSize = kSum * kSum / 4;
   constexpr int kMaxEl = small_max_elements(kL);  // largest ncart(la) ncart(lb) ncart(lc), sum <= kL
-  constexpr int kRoots = (kL + 1) / 2 + 1;
+  constexpr int kRoots = (kL + int(kR)) / 2 + 1;
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= ntriples) return;
   const Triple tr = triples[t];
@@ -241,7 +267,8 @@ __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shel
   for (int o = 0; o < kNo; ++o)
 #pragma unroll
     for (int e = 0; e < kMaxEl; ++e) acc[o][e] = 0.0;
-  double G[3][kE * kF];
+  const int ldg = E + 1;
+  double G[3][kGSize];
   for (int ia_ = 0; ia_ < A.nprim; ++ia_)
     for (int ib_ = 0; ib_ < B.nprim; ++ib_) {
       const double al = exps[A.prim + ia_], be = exps[B.prim + ib_], p = al + be;
@@ -280,10 +307,10 @@ __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shel
             for (int e = 1; e < E; ++e) g[e + 1] = c00 * g[e] + e * b10 * g[e - 1];
             for (int f = 0; f < lc; ++f)
               for (int e = 0; e <= E; ++e) {
-                double v = c00p * g[e + kE * f];
-                if (f) v += f * b01 * g[e + kE * (f - 1)];
-                if (e) v += e * b00 * g[e - 1 + kE * f];
-                g[e + kE * (f + 1)] = v;
+                double v = c00p * g[e + ldg * f];
+                if (f) v += f * b01 * g[e + ldg * (f - 1)];
+                if (e) v += e * b00 * g[e - 1 + ldg * f];
+                g[e + ldg * (f + 1)] = v;
               }
           }
 #pragma unroll
@@ -296,7 +323,7 @@ __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shel
             cart_powers(lc, ic, pc[0], pc[1], pc[2]);
             double v[3], vr[3];  // I(a, b, f) and I(a, b + 1, f) per axis
             for (int x = 0; x < 3; ++x) {
-              const double* g = G[x] + kE * pc[x] + pa[x];
+              const double* g = G[x] + ldg * pc[x] + pa[x];
               const double d = AB[x];
               // I(a, b) = sum_k binom(b, k) d^(b - k) G(a + k); I(a, b + 1) = I(a + 1, b) + d I(a, b)
               double s = 0.0, s1 = 0.0, binom = 1.0, pw = 1.0;
@@ -1266,7 +1293,7 @@ int order_small_first(std::vector<Triple>& triples, const std::vector<Shell>& sh
 
 void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                 const Triple* triples, int ntriples, double* out, i64 sa, i64 sb, i64 sc, bool mirror_ab,
-                int nsmall, double omega) {
+                int nsmall, double omega, bool compact) {
   if (ntriples <= 0) return;
   Outs o{{out, nullptr, nullptr, nullptr}};
   const double omega2 = omega * omega;
@@ -1292,6 +1319,9 @@ void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const doub
   else if (omega < 0.0)
     coulomb_3c_kernel<false, 2><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
         shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, omega2);
+  else if (compact)
+    coulomb_3c_kernel<false, 0, true><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, 0.0);
   else
     coulomb_3c_kernel<false, 0><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
         shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, 0.0);
@@ -1300,7 +1330,7 @@ void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const doub
 
 void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                   const Triple* triples, int ntriples, double* const out[4], i64 sa, i64 sb, i64 sc, bool mirror_ab,
-                  int nsmall, double omega) {
+                  int nsmall, double omega, bool compact) {
   if (ntriples <= 0) return;
   Outs o{{out[0], out[1], out[2], out[3]}};
   const double omega2 = omega * omega;
@@ -1326,6 +1356,9 @@ void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const do
   else if (omega < 0.0)
     coulomb_3c_kernel<true, 2><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
         shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, omega2);
+  else if (compact)
+    coulomb_3c_kernel<true, 0, true><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, 0.0);
   else
     coulomb_3c_kernel<true, 0><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
         shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, 0.0);

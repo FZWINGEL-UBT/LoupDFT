@@ -323,7 +323,7 @@ class DensityFit:
                       f"{'host' if self.work_host else 'device'}, arena {arena_gib:.2f} GiB", flush=True)
             if not self.direct and self.b_device_cols < self.naux:
                 check(lib().ldft_gto_set_b_device_cols(self._h, self.b_device_cols))
-        m = np.zeros((self.naux, self.naux))
+        m = np.empty((self.naux, self.naux))
         check(lib().ldft_gto_metric(self._h, _ptr(m)))
         self.metric = m
         wfit = None

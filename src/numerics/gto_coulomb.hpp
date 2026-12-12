@@ -15,8 +15,10 @@
 
 namespace ldft::gto {
 
-constexpr int kMaxLPair = 12;  // la + lb of a pair
-constexpr int kMaxLAux = 8;    // l of the third shell
+ constexpr int kMaxLPair = 12;  // la + lb of a pair
+ constexpr int kMaxLAux = 8;    // l of the third shell
+ constexpr int kCompactLOrb = 3;
+ constexpr int kCompactLAux = 4;
 
 struct Shell {
   double center[3];
@@ -32,20 +34,22 @@ struct Triple {
 // ia / ib / ic the functions' indices (shell.cart + component); rys: the device copy of rys_table().
 // mirror_ab: also writes out[ib * sa + ia * sb + ic * sc] (list each unordered pair of one basis once).
 // nsmall: the first nsmall triples have l_a + l_b + l_c <= kSmallL and run one per thread (order_small_first).
+// compact: caller guarantees l_a, l_b <= kCompactLOrb and l_c <= kCompactLAux for every triple.
+// Both entry points use the reduced warp tables only for omega == 0.
 // omega == 0: standard 1/r_12; omega > 0: long-range erf(omega * r_12) / r_12;
 // omega < 0: short-range erfc(|omega| * r_12) / r_12 = 1/r_12 - erf(|omega| * r_12) / r_12
 // via exact Rys modification (Gill & Adamson, CPL 261, 105 (1996); Ahlrichs, PCCP 8, 3072 (2006)):
 // theta = omega^2 / (rho + omega^2), T_eff = rho * theta * |P - C|^2, prefactor *= sqrt(theta), u_eff = theta * u.
 void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                 const Triple* triples, int ntriples, double* out, i64 sa, i64 sb, i64 sc, bool mirror_ab = false,
-                int nsmall = 0, double omega = 0.0);
+                int nsmall = 0, double omega = 0.0, bool compact = false);
 // The same with the dipole integrals of the second function's centre: out[0] (ia ib | ic) and out[1 + d]
 // (ia r_d ib | ic) = (ia (r - B)_d ib | ic) + B_d (ia ib | ic), d = x, y, z (needs l_a + l_b + 1 <= kMaxLPair).
 // (ia r_d ib | ic) is symmetric in ia, ib: mirror_ab writes both orders.
 // out[0] == nullptr: the plain integrals are not stored.
 void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                   const Triple* triples, int ntriples, double* const out[4], i64 sa, i64 sb, i64 sc,
-                  bool mirror_ab = false, int nsmall = 0, double omega = 0.0);
+                  bool mirror_ab = false, int nsmall = 0, double omega = 0.0, bool compact = false);
 
 // Nuclear derivatives of the same integrals by differentiating the Gaussians,
 //   d/dA_x (ia ib|ic) = 2 alpha (ia+1_x ib|ic) - a_x (ia-1_x ib|ic),

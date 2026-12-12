@@ -504,8 +504,8 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     # native: every CPHF exchange in FP32 (LOUPDFT_CPHF_F32=0: the right-hand side's K and the first residual in
     # FP64); shieldings move by ~1e-5 ppm
     cphf_single = os.environ.get("LOUPDFT_CPHF_F32", "1") != "0"
-    # Keep the one-card default arithmetic unchanged. A truncated or reordered
-    # MO basis, or verbose per-step diagnostics, needs the general host solver.
+    # A truncated or reordered MO basis, or verbose per-step diagnostics,
+    # needs the general host solver.
     cg_default = "1" if distributed or getattr(mf, "resident_scf", False) else "0"
     device_cg = (native and hf_like and not verbose and mf.fit._in_core_df
                  and os.environ.get("LOUPDFT_GTO_GPU_CPHF", cg_default) != "0"

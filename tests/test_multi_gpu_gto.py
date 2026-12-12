@@ -481,12 +481,12 @@ def test_giao_resident_workflow(monkeypatch, gpus, method, fp32):
     ref = NativeRKS(mol, **opts)
     ref.kernel()
     expected, old = giao_shielding(ref, return_parts=True)
-    monkeypatch.setenv("LOUPDFT_GTO_RESIDENT_SCF", "1")
-    monkeypatch.setenv("LOUPDFT_GTO_GPU_CPHF", "1")
+    monkeypatch.delenv("LOUPDFT_GTO_RESIDENT_SCF")
+    monkeypatch.delenv("LOUPDFT_GTO_GPU_CPHF")
     mf = NativeRKS(mol, **opts)
     mf.kernel()
     actual, parts = giao_shielding(mf, return_parts=True)
-    assert mf.resident_scf and ref.converged and mf.converged
+    assert mf.resident_scf and not ref.resident_scf and ref.converged and mf.converged
     assert parts["timings"]["cphf_gpu"] and not old["timings"]["cphf_gpu"]
     assert abs(mf.e_tot - ref.e_tot) < 1e-10
     for term in ("dia", "para"):

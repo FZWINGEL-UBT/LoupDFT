@@ -172,7 +172,12 @@ def test_fit_invariant_to_shell_order_and_uneven_blocks(omega, compress, monkeyp
         np.testing.assert_allclose(grad, grad_ref[order], atol=2.e-9, rtol=1.e-9)
 
 
-@pytest.mark.parametrize("basis,aux", [("cc-pvdz", "cc-pvdz-jkfit"), ("cc-pvtz", "def2-universal-jkfit")])
+@pytest.mark.parametrize("basis,aux", [
+    ("cc-pvdz", "cc-pvdz-jkfit"),
+    ("cc-pvtz", "def2-universal-jkfit"),
+    # A g orbital on one centre forces the general Rys workspace.
+    ({"default": "cc-pvdz", "O": "cc-pvqz"}, "def2-universal-jkfit"),
+])
 def test_giao_jk_matches_reference(basis, aux, monkeypatch):
     from pyscf import df, dft, gto
 
@@ -196,6 +201,20 @@ def test_giao_jk_matches_reference(basis, aux, monkeypatch):
     vj32, vk32 = fit.giao_jk(mocc)
     np.testing.assert_allclose(vj32, vj, atol=1e-12 * np.abs(vj).max())
     np.testing.assert_allclose(vk32, vk, atol=2e-5 * np.abs(vk).max())
+
+
+def test_giao_empty_pair_list(monkeypatch):
+    """The one-centre London factor is zero, even away from the origin."""
+    from pyscf import df, gto
+    from loupdft.gto import DensityFit
+
+    mol = gto.M(atom="Ne 1.0 -0.5 0.1", basis="cc-pvdz", verbose=0)
+    fit = DensityFit(mol, df.addons.make_auxmol(mol, "def2-universal-jkfit"))
+    co = np.random.default_rng(42).normal(size=(mol.nao, 5))
+    monkeypatch.setenv("LOUPDFT_GIAO_SKIP_ONE_CENTER", "1")
+    j, k = fit.giao_jk(co)
+    np.testing.assert_array_equal(j, 0)
+    np.testing.assert_array_equal(k, 0)
 
 
 @pytest.mark.parametrize("xc", ["pbe0", "pbe"])

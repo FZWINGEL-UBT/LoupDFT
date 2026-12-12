@@ -77,9 +77,6 @@ class GtoLdf {
   void giao_nuclei(const NuclearShielding& task, double* d_mat);
 
   // Public helpers for device lambdas (nvcc forbids __device__ lambdas inside private members).
-  void sph_axis(const GtoDf::DevBasis& b, int j0, int nj, int cbase, i64 na, i64 nouter, const double* in, i64 is_j,
-                i64 is_o, double* out, i64 os_j, i64 os_o);
-  void orb_to_sph(const double* cart, double* tmp, double* out, int cb);
   void coulomb_fit_vec(const double* d, double* c_fit, double f32_cut = 0, double skip_cut = 1e-13);
   void coulomb_build_vec(const double* c_fit, double* j, double f32_cut, double skip_cut);
   void coulomb_direct(const double* d, double* j, double f32_cut, double skip_cut);
@@ -97,10 +94,8 @@ class GtoLdf {
     std::vector<std::pair<int, int>> sh_pairs;  // local indices into sh_a, sh_b
   };
 
-  GtoDf::DevBasis upload(HostBasis& h);
   const float* ensure_c_f32() const;
   int max_block_shells(int cmax) const;
-  int block_triples(int s0, int s1, std::vector<Triple>& tr, int lmax, bool two_center_only = false) const;
 
   Device& dev_;
   HostBasis orb_h_, aux_h_;
@@ -131,7 +126,6 @@ class GtoLdf {
 
   // Shell-pair list and bounds for exact global DF-J and GIAO 3c passes.
   std::vector<std::pair<int, int>> j_pairs_;  // sorted by l_a + l_b (threshold 1e-15 * 0.5)
-  int pair_upto_[(kSmallL > kSmallLR ? kSmallL : kSmallLR) + 1] = {};
   std::vector<double> q_pair_;  // conservative upper bound per j_pairs_ entry
   std::vector<double> q_aux_;   // sqrt(max diagonal of Cartesian M) per aux shell
   double q_aux_max_ = 1.0;

@@ -211,11 +211,11 @@ velocity at zero momentum was missing a finite contribution, which could give a 
 
 For molecular SCF, `NativeRKS(..., gpus=[0, 1], fit_method="dense", k_method="df")`
 distributes the density fit; `mf.fit.gpu_layout` reports placement after the build.
-For an in-core dense fit, set `LOUPDFT_GTO_RESIDENT_SCF=1` on one GPU to
-keep the density, Fock matrix, DIIS history and orbitals on device. This
-is the default on multiple GPUs. Check `mf.resident_scf` after `kernel()`.
-Set the variable to `0` to keep iteration matrices on the host instead.
-A Python density hook or `LOUPDFT_GTO_GPU_EIGH=0` also selects the host loop.
+On **one or more GPUs**, an in-core dense fit now keeps the density,
+Fock matrix, DIIS history and orbitals on device by default. Check
+`mf.resident_scf` after `kernel()`. Set `LOUPDFT_GTO_RESIDENT_SCF=0`
+to keep iteration matrices on the host instead. A Python density hook,
+local exchange or `LOUPDFT_GTO_GPU_EIGH=0` also selects the host loop.
 
 For molecular GIAO shielding, pass `device="native", scf_options={"gpus": [0, 1]}`
 to `loupdft.molecular_nmr.shielding`. With in-core hybrid calculations the
@@ -224,9 +224,9 @@ GPUs and with resident SCF on one GPU. Set `LOUPDFT_GTO_GPU_CPHF=0` to use
 host iterations, or `1` to request device iterations independently of SCF.
 Check `parts["timings"]["cphf_gpu"]` from `giao_shielding(mf, return_parts=True)`.
 
-Including setup and SCF, Ala4 took 8.71 s on one A100 with resident SCF,
-5.85 s on two and 4.68 s on four. One GPU was fastest for alanine.
-See `PLAN.md` §15.13 for the one-card default, comparison protocol and accuracy.
+Including setup and SCF, Ala4 took 7.59 s on one A100, 5.03 s on two
+and 3.52 s on four. One GPU was fastest for alanine (0.58 s).
+See `PLAN.md` §15.14 for the comparison protocol and numerical agreement.
 
 Set `LOUPDFT_NCCL=1` to require NCCL (RCCL on AMD) or `LOUPDFT_NCCL=0` to use peer copies.
 Measure the actual system: setup and communication can outweigh the savings. For example:
@@ -236,7 +236,7 @@ Measure the actual system: setup and communication can outweigh the savings. For
 
     PYTHONPATH="$PWD:$PWD/tests" python tools/mgpu_bench.py molecular.json --gpus 1,2,4 --cases ala4_df
 
-See `PLAN.md` §§15.4–15.13 for measurements and accuracy checks.
+See `PLAN.md` §§15.4–15.14 for measurements and accuracy checks.
 
 ### Cold r²SCAN starts on displaced Si216
 

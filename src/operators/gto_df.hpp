@@ -16,6 +16,7 @@
 //   before its final sign).
 #pragma once
 
+#include <utility>
 #include <vector>
 
 #include "core/device.hpp"
@@ -30,6 +31,28 @@ struct HostBasis {
   std::vector<double> exps, coefs;
   std::vector<double> c2s;  // ncart x nsph, row-major
   int nsph = 0;
+
+  void set_cart_offsets();
+};
+
+// Screen once per basis, not once per rank. Sorted by total orbital l first.
+std::vector<std::pair<int, int>> screened_pairs(const HostBasis& orb, const HostBasis& aux);
+
+// Upload the surviving pairs once per integral pass. Expand on the device in
+// stable small-L-first order instead of transferring a cubic list per pass.
+struct TripleBlocks {
+  TripleBlocks(Device& dev, const HostBasis& orb, const HostBasis& aux,
+               const std::vector<std::pair<int, int>>& sorted, int lmax, bool skip_one_center);
+  std::pair<int, int> expand(Device& dev, int norb, int s0, int s1, Triple* tr) const;
+
+  struct Pair { int a, b; };  // CUDA extended lambdas require a public capture type.
+  int np;
+  bool compact = true;
+
+ private:
+  Pair* pairs;
+  std::vector<i64> prefix;
+  i64* offsets;
 };
 
 class GtoDf {
@@ -65,11 +88,9 @@ class GtoDf {
   // Same MO-pair tensor with FP32 products and storage.
   void mo_ov_tensor_f32(const double* co, int nocc, const double* cv, int nvirt, float* bia) const;
   // The auxiliary metric in spherical functions (naux_raw x naux_raw, row-major), on the host.
-  std::vector<double> metric();
-  // Builds B with the fitting matrix W (naux_raw x naux_raw, row-major, host).
-  void build(const std::vector<double>& w);
-  // Builds spectrally compressed B with rectangular W_r (naux_eff x naux_raw, row-major, naux_eff <= naux_raw).
-  void build(const std::vector<double>& w, int naux_eff);
+  void metric(double* out);
+  // W is naux_eff x naux_raw, row-major on the host. Rectangular for spectral compression.
+  void build(const double* w, int naux_eff);
   void coulomb(const double* d, double* j);
   // Split mode: coulomb in two parts around an exchange call, which then also does J on the host blocks it
   // stages (one pass over the host part): coulomb_defer(d) before, coulomb_take(j) after (any order is right,
@@ -125,22 +146,18 @@ class GtoDf {
     double *exps = nullptr, *coefs = nullptr, *c2s = nullptr;  // c2s: ncart x nsph column-major
     int* sph_start = nullptr;  // per spherical function: its shell's first Cartesian function
     int* sph_cnt = nullptr;    // per spherical function: its shell's Cartesian count
+    // Nonzero shell coefficients by spherical column, in Cartesian order.
+    int *sph_off = nullptr, *sph_row = nullptr;
+    double* sph_val = nullptr;
     int nshell = 0, ncart = 0, nsph = 0;
   };
 
-  DevBasis upload(HostBasis& h);
-  // (public for the device lambdas)
-  // out[a + (j - j0) os_j + o os_o] = sum over the shell of j of c2s[c, j] in[a + (c - cbase) is_j + o is_o]
-  void sph_axis(const DevBasis& b, int j0, int nj, int cbase, i64 na, i64 nouter, const double* in, i64 is_j,
-                i64 is_o, double* out, i64 os_j, i64 os_o);
   // pack / unpack (public for the device lambdas)
   void pack_block(const double* full, int p0, int pb);  // full[m + n nao + p nao^2] -> b_
   void pack_block_into(const double* full, int pb, double* out);  // full -> out[pair(m, n) + p npair]
   // u[m + p nao + n nao pb] = B_(P0 + p),mn for p < pb
   void unpack(int p0, int pb, double* u) const;
   void unpack(int p0, int pb, float* u) const;
-  // T^T X T for cb column-major nco x nco orbital blocks (tmp: nco x nao x cb)
-  void orb_to_sph(const double* cart, double* tmp, double* out, int cb);
   // a[r + c lda] = tmp[r + c m] (r < m, c < ncols)
   void copy_rows(const double* tmp, i64 m, double* a, i64 lda, int ncols);
   // t[m + p nao + o nao pb] -> a[m + o nao + (p0 + p) nao oc]
@@ -190,16 +207,7 @@ class GtoDf {
   bool k_single_ = false;
   // orbital shell pairs (a >= b) with a primitive pair above the 3c kernel's cut for some auxiliary shell
   std::vector<std::pair<int, int>> pairs_;  // sorted by l_a + l_b
-  static constexpr int kPairSmallMaxL = (kSmallL > kSmallLR ? kSmallL : kSmallLR) > kSmallLIp
-                                            ? (kSmallL > kSmallLR ? kSmallL : kSmallLR)
-                                            : kSmallLIp;
-  int pair_upto_[kPairSmallMaxL + 1] = {};  // pairs with l_a + l_b <= L
-  // Triples of the listed pairs with auxiliary shells s0 .. s1 - 1, those with l_a + l_b + l_c <= lmax
-  // first; returns their number.
   int max_block_shells(int cmax) const;  // most auxiliary shells in one block of <= cmax Cartesian functions
-  // two_center_only: pairs with both shells on one centre left out (GIAO)
-  int block_triples(int s0, int s1, std::vector<Triple>& tr, int lmax, bool two_center_only = false) const;
-  std::vector<Shell> all_h_;  // orbital then auxiliary shells (host copy of the device list, l for the 3c split)
   double* by_ = nullptr;  // B_P Y of set_exchange_right, per block of pblk: [m + p nao + i nao pb] at P0 nao ncol (direct mode: Y itself, nao x ncol)
   bool by_host_ = false;  // by_ in pinned host memory (work_host_)
   bool work_host_ = false, direct_ = false;
@@ -230,5 +238,17 @@ class GtoDf {
   double* dj_c_ = nullptr;
   int by_cols_ = 0, by_cap_ = 0;
 };
+
+// Shell Cartesian offsets must be set before upload; the host basis can be shared across ranks.
+GtoDf::DevBasis upload_basis(Device& dev, const HostBasis& h);
+// Transform the middle axis of [outer][cart][stride] to columns j0 .. j0 + nj - 1.
+// For a sliced auxiliary block (outer == 1), input column zero is Cartesian function cbase.
+void sph_axis(Device& dev, const GtoDf::DevBasis& b, int j0, int nj, int cbase, i64 stride, i64 outer,
+              const double* in, double* out);
+// T^T X T for cb column-major nco x nco orbital blocks (tmp: nco x nao x cb).
+void orb_to_sph(Device& dev, const GtoDf::DevBasis& orb, const double* cart, double* tmp, double* out, int cb);
+// Cross product and auxiliary transform for one field component, optionally also emitting the FP32 K operand.
+void giao_to_sph(Device& dev, const GtoDf::DevBasis& aux, int p0, int pb, int c0, int ns, int axis,
+                 const double* r, i64 component_stride, const double* centres, double* gs, float* gsf);
 
 }  // namespace ldft::gto

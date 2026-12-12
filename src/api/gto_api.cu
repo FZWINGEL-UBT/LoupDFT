@@ -243,7 +243,8 @@ void ldft_gto_free(ldft_gto* g) {
 int ldft_gto_metric(ldft_gto* g, double* out) {
   return guarded_on(g, [&] {
     if (g->mgpu) return g->mgpu->metric(out);
-    const std::vector<double> m = g->ldf ? g->ldf->metric() : g->df->metric();
+    if (g->df) return g->df->metric(out);
+    const std::vector<double> m = g->ldf->metric();
     std::copy(m.begin(), m.end(), out);
   });
 }
@@ -252,8 +253,7 @@ int ldft_gto_build_df(ldft_gto* g, const double* w) {
   return guarded_on(g, [&] {
     if (g->mgpu) return g->mgpu->build(w);
     LDFT_REQUIRE(g->df, "gto: ldft_gto_build_df called on local DF handle");
-    const int n = g->df->naux_raw();
-    g->df->build(std::vector<double>(w, w + static_cast<std::size_t>(n) * n));
+    g->df->build(w, g->df->naux_raw());
   });
 }
 
@@ -290,7 +290,7 @@ int ldft_gto_build_df_compressed(ldft_gto* g, const double* w, int naux_eff) {
     LDFT_REQUIRE(g->df, "gto: compressed fitting requires single-GPU dense DF");
     const int nr = g->df->naux_raw();
     LDFT_REQUIRE(naux_eff > 0 && naux_eff <= nr, "gto: invalid compressed naux_eff " << naux_eff);
-    g->df->build(std::vector<double>(w, w + static_cast<std::size_t>(naux_eff) * nr), naux_eff);
+    g->df->build(w, naux_eff);
   });
 }
 

@@ -79,6 +79,7 @@ class GtoMgpu {
  private:
   std::vector<int> gpus_;
   HostBasis orb_h_, aux_h_;
+  std::vector<std::pair<int, int>> pairs_;
   bool single_ = false;
   int xc_mode_ = 0;
   int by_cols_ = 0;

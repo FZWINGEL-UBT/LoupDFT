@@ -36,11 +36,19 @@ def _build_distributed_grid(grid):
     span = atoms.max(axis=0) + gen_grid.GROUP_BOUNDARY_PENALTY - lo
     boxes = np.rint(span * (1.0 / gen_grid.GROUP_BOX_SIZE)).astype(int)
     n = np.count_nonzero(grid.atm_idx >= 0)
-    frac = (grid.coords[:n] - lo) * (1.0 / (span / boxes))
-    np.floor(frac, out=frac)
-    np.clip(frac, -1, boxes, out=frac)
+    # Encode the three box numbers in lexicographic order. A stable integer
+    # sort keeps all ties (and thus the native spatial partition) unchanged.
+    scale = 1.0 / (span / boxes)
+    key = np.zeros(n, dtype=np.int64)
+    for axis in range(3):
+        q = grid.coords[:n, axis] - lo[axis]
+        q *= scale[axis]
+        np.floor(q, out=q)
+        np.clip(q, -1, boxes[axis], out=q)
+        key *= boxes[axis] + 2
+        key += q.astype(np.int64)
     order = np.arange(grid.size)
-    order[:n] = np.lexsort(frac[:, ::-1].T)
+    order[:n] = np.argsort(key, kind="stable")
     grid._select_grids(order)
 
 
@@ -137,6 +145,10 @@ class NativeRKS:
         return self._purpose
 
     def build(self):
+        self._build()
+        return self
+
+    def _build(self, guess_pool=None):
         from pyscf import df, dft
 
         from .gto import DensityFit
@@ -157,8 +169,14 @@ class NativeRKS:
         distributed = len(self.gpus) > 1
         overlap = distributed or mol.nao >= 200
 
+        # The target grid is not read until the first coarse-to-fine switch.
+        # Reuse the guess worker while the caller runs DF setup and early SCF.
+        fine = None
+        if guess_pool is not None and self.coarse_grids is not None:
+            fine = guess_pool.submit(_build_distributed_grid, self.grids)
+
         def build_grids():
-            for grid in (self.grids, self.coarse_grids):
+            for grid in (None if fine is not None else self.grids, self.coarse_grids):
                 if grid is not None:
                     if overlap:
                         _build_distributed_grid(grid)
@@ -236,10 +254,12 @@ class NativeRKS:
             self._use_cosx_grid(self.coarse_cosx_grids or self.cosx_grids)
             self.timings["snk_build"] = time.perf_counter() - t3
         self.timings.update(grid=t1 - t0, df_build=t2 - t1 - int1e, int1e=t3 - t2 + int1e)
-        return self
+        return fine
 
-    def _use_grid(self, g):
+    def _use_grid(self, g, ready=None):
         if self._on_grid is not g:
+            if ready is not None:
+                ready.result()
             self.fit.set_grid(g.coords, g.weights)
             self._on_grid = g
 
@@ -386,7 +406,7 @@ class NativeRKS:
         sc = self.s @ co
         return 2.0 * ((f @ co) @ sc.T - sc @ (co.T @ f))
 
-    def _resident_kernel(self, initial, occ, nocc):
+    def _resident_kernel(self, initial, occ, nocc, fine):
         """One upload of H, S and the guess; only scalars until the final canonical orbitals."""
         from ctypes import byref, c_double
 
@@ -424,7 +444,7 @@ class NativeRKS:
                     self.converged = True
                     break
                 if decision & 1:
-                    self._use_grid(self.grids)
+                    self._use_grid(self.grids, fine)
                     if self.k_method == "cosx":
                         self._use_cosx_grid(self.cosx_grids)
                     self.coarse_cycles, coarse = it, False
@@ -454,39 +474,47 @@ class NativeRKS:
     def kernel(self, dm0=None):
         from pyscf import scf
         mol = self.mol
-        large_distributed = len(self.gpus) > 1 and mol.nao >= 200
 
         def initial_factor():
             return self._guess_factor(scf.hf.init_guess_by_minao(mol) if dm0 is None else dm0)
 
         if not hasattr(self, "fit") and mol.nao >= 200:
-            # The guess needs neither the fitting metric nor a device. Preserve the
-            # same spectral cutoff, including for a caller-supplied density.
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(1) as pool:
                 guess = pool.submit(initial_factor)
-                self.build()
+                if type(self) is NativeRKS and self.neural_xc_hook is None:
+                    fine = self._build(pool)
+                else:
+                    self.build()
+                    fine = None
                 t0 = time.perf_counter()
                 initial = guess.result()
                 del guess
-        else:
-            if not hasattr(self, "fit"):
-                self.build()
-            t0 = time.perf_counter()
-            initial = initial_factor()
+                energy = self._iterate(initial, t0, fine)
+                # A cycle limit can end the solve before the switch. Still
+                # finish the public grids and propagate any construction error.
+                if fine is not None and self._on_grid is not self.grids:
+                    fine.result()
+                return energy
+        if not hasattr(self, "fit"):
+            self.build()
+        t0 = time.perf_counter()
+        return self._iterate(initial_factor(), t0, None)
+
+    def _iterate(self, initial, t0, fine):
+        mol = self.mol
+        large_distributed = len(self.gpus) > 1 and mol.nao >= 200
         nocc = mol.nelectron // 2
         occ = np.zeros(mol.nao)
         occ[:nocc] = 2.0
         # A Python XC hook explicitly requests the full density each cycle. Respect
         # that contract and an explicit request for host diagonalization.
-        # The single-card default retains the original arithmetic. The same
-        # resident path can be requested there for a fully device-backed fit.
-        resident = os.environ.get("LOUPDFT_GTO_RESIDENT_SCF", "1" if len(self.gpus) > 1 else "0")
+        resident = os.environ.get("LOUPDFT_GTO_RESIDENT_SCF", "1")
         self.resident_scf = (resident != "0" and nocc > 0 and self.neural_xc_hook is None
                              and not self.k_local and self.fit._in_core_df
                              and os.environ.get("LOUPDFT_GTO_GPU_EIGH", "1") != "0")
         if self.resident_scf:
-            energy = self._resident_kernel(initial, occ, nocc)
+            energy = self._resident_kernel(initial, occ, nocc, fine)
             self.timings["scf"] = time.perf_counter() - t0
             return energy
         single = self.single_switch is not None
@@ -523,7 +551,7 @@ class NativeRKS:
             if to_grid or to_double:
                 # to the target grid / double-precision K: rebuild this Fock matrix, restart DIIS
                 if to_grid:
-                    self._use_grid(self.grids)
+                    self._use_grid(self.grids, fine)
                     if self.k_method == "cosx" and self.hyb != 0:
                         self._use_cosx_grid(self.cosx_grids)
                     self.coarse_cycles = it

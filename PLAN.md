@@ -4099,7 +4099,8 @@ and solver status return each cycle. Host work still includes the initial
 guess, setup, grid changes (including the COSX projection if selected)
 and collecting the final orbitals. This does not make the GIAO response
 device-resident. The extra SCF workspace is released before response.
-Single-GPU calculations and Python density hooks retain the host loop.
+At this point single-GPU calculations and Python density hooks retained
+the host loop. See §15.14 for the current single-GPU default.
 
 Every alanine run took 16 SCF cycles, every Ala4 run 18, both with eight
 CPHF iterations. Grid/precision switches stayed at cycles 5/10 and 6/12.
@@ -4121,8 +4122,8 @@ are single observations.
 | Alanine, 314 AOs | 1.384 | 1.044 | 0.769 | 0.893 | 1.137 | 1.087 |
 | Ala4, 1064 AOs | 14.763 | 12.757 | 8.711 | 5.850 | 5.898 | 4.681 |
 
-For the resident column use `LOUPDFT_GTO_RESIDENT_SCF=1` on one GPU.
-The default retains host SCF and response iterations on one card. Both
+The resident column used `LOUPDFT_GTO_RESIDENT_SCF=1` on one GPU.
+The default at that revision kept SCF and response iterations on the host on one card. Both
 paths overlap one-electron field integrals with GPU derivatives; `int1e`
 in the response breakdown counts exposed time only. Large single-card
 calculations also overlap grid and initial-guess work with setup.
@@ -4153,6 +4154,55 @@ bit for bit on both molecules. Across all pairs of builds and card counts,
 maximum differences were 1.41e-11 Ha, 0.000040 ppm isotropic and 0.000311
 ppm per total tensor component. These measure numerical agreement, not
 accuracy against experiment.
+
+### 15.14. Molecular GIAO: resident default, setup and magnetic three-centre integrals (12 Dec 2026)
+
+In-core dense fits now default to resident SCF on one GPU as well as on
+multiple GPUs. Eligible hybrid responses use GPU CPHF. To request both
+host loops set `LOUPDFT_GTO_RESIDENT_SCF=0` and `LOUPDFT_GTO_GPU_CPHF=0`.
+A Python density hook, local exchange or host diagonalisation still requires
+the host SCF loop. Neither convergence thresholds nor screening cuts changed.
+
+PBE0/pcSseg-2, §15.9 protocol on one A100-SXM4-80GB node. Before =
+`003fe5f784` **with resident SCF and GPU CPHF already enabled**. After =
+the new defaults. Both paths checked at runtime. Medians in seconds for
+four fresh solves per build on one and four cards, ABBA then BAAB in one
+process. Two cards: one observation. NCCL on distinct cards.
+
+| Molecule | 1 before | 1 after | 2 after | 4 before | 4 after |
+|---|---:|---:|---:|---:|---:|
+| Alanine, 314 AOs | 0.665 | 0.577 | 0.783 | 0.880 | 0.930 |
+| Ala4, 1064 AOs | 8.632 | 7.587 | 5.032 | 4.031 | 3.517 |
+
+Ala4 elapsed time fell 12.1% on one GPU (13.5%, 11.9% by order) and
+12.8% on four (12.8%, 13.2%). Four GPUs gave 2.16× the throughput of
+one for the full calculation and 3.10× for response alone. On alanine
+the four-card median was 5.7% slower than before: setup varied enough
+to outweigh faster response. Prefer one GPU for that size.
+
+| Ala4 GPUs | Setup before → after | SCF before → after | Response before → after | Magnetic J/K within response |
+|---|---:|---:|---:|---:|
+| 1 | 1.582 → 1.270 | 3.098 → 3.079 | 3.943 → 3.238 | 2.258 → 1.570 |
+| 4 | 1.450 → 1.156 | 1.268 → 1.286 | 1.314 → 1.045 | 0.705 → 0.450 |
+
+Stage medians need not sum to elapsed time. Setup includes the initial
+grid and fit. The fine grid can now finish during coarse-grid SCF; any
+wait at the switch counts towards SCF. Combined setup and SCF dropped
+4.684 → 4.353 s on one card and 2.718 → 2.470 s on four.
+
+Magnetic J/K includes the three-centre integrals, spherical transforms
+and contractions. A separate synchronised alanine profile on an RTX A4000
+isolated the magnetic three-centre Rys pass: 222 → 170 ms (ABBA 220 → 168,
+BAAB 224 → 171), with identical J/K on the same input. These isolated times
+are not A100 workflow timings. See Dupuis, Rys and King, J. Chem. Phys.
+65, 111 (1976); Ditchfield, Mol. Phys. 27, 789 (1974).
+
+At fixed GPU count both builds gave bitwise identical energies, isotropic
+shieldings and total, diamagnetic and paramagnetic tensors on both molecules.
+SCF/CPHF counts stayed 16/8 and 18/8, grid/precision switches 5/10 and 6/12.
+Across card counts maximum differences were 1.96e-11 Ha, 0.000039 ppm
+isotropic and 0.000373 ppm per shielding tensor component. These test
+parallel consistency, not accuracy against experiment.
 
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
