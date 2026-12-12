@@ -299,6 +299,37 @@ def test_nmr_shared_eigen_corrections(kind, gpus):
         assert work[0]["shifted_k"] == 0 and work[0]["eig_rhs"] == 18
 
 
+def test_nmr_split_overlap_susceptibility():
+    """The q^-2 shape term is sensitive to the shifted solves as well as q=0.
+    Compare the split default to a tight, unsplit Sternheimer calculation."""
+    import test_nmr
+    out = []
+    for kw, tol in (({}, 1e-10), (dict(gpus=G4), 1e-7)):
+        with System(test_nmr.CELL, test_nmr._quartz_files("us"), test_nmr.ATOM_SPECIES, test_nmr.FRAC,
+                    15.0, ecut_rho=150.0, kpts=[[0, 0, 0]], xc="pbe_qe", nbands=28, nmr=1, **kw) as s:
+            assert s.scf(**TIGHT)["converged"]
+            out.append(s.nmr(cg_tol=tol))
+    assert out[0]["cg_residual"] <= 1e-10
+    _nmr_close(*out)
+
+
+@pytest.mark.slow
+def test_nmr_small_q_current():
+    """A tenfold smaller step amplifies roundoff in the bare current and
+    exposes any discontinuity between the Gamma and shifted velocities."""
+    import test_nmr
+    files = [test_nmr.gipaw_upf(el) for el in ("Si", "O")]
+    out = []
+    for kw in ({}, dict(gpus=G4)):
+        with System(test_nmr.CELL, files, test_nmr.ATOM_SPECIES, test_nmr.FRAC, 25.0,
+                    kpts=[[0, 0, 0]], xc="pbe_qe", nbands=28, nmr=1, **kw) as s:
+            assert s.scf(scf_etol=1e-10, scf_rtol=1e-8, scf_max_iter=110)["converged"]
+            out.append(s.nmr(q=0.001, cg_tol=1e-10))
+            if not kw:
+                np.testing.assert_allclose(out[0]["shape"], s.nmr(q=0.01, cg_tol=1e-10)["shape"], atol=0.02)
+    _nmr_close(*out)
+
+
 def test_nmr_shared_reconstruction_changes():
     """Changing projector or extending the q grid must not reuse stale reconstruction data."""
     import test_nmr

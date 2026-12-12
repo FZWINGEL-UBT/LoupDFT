@@ -3884,6 +3884,50 @@ Across 46 calls vs one-card LOBPCG on the corresponding structure, max
 eigen residual <8.35e-9 and CG residual <6.21e-8. Full tensor and individual
 terms checked, including independent NC, ultrasoft and PAW tests on four GPUs.
 
+### 15.7. Projected conjugate gradients and the Γ velocity (12 Dec 2026)
+
+**Accuracy change.** For the GIPAW velocity (Pickard & Mauri, PRB 63, 245101;
+Yates, Pickard & Mauri, PRB 76, 024401), the p projector vanishes at zero
+momentum but its Cartesian derivative does not. Omitting it introduced a jump
+between the unshifted and shifted response equations. On nine-atom Γ quartz
+(25 Ha, CG tolerance 1e-10), reducing q from 0.01 to 0.001 Bohr⁻¹ moved the
+xx shape contribution from −135.56 to −14952.03 ppm before the fix, versus
+14.118 to 14.125 ppm after. Recompute affected Γ results; matching the old
+solver across GPU counts did not detect this error. The dense reference now
+checks Γ as well as an off-centre k-point with central-difference velocities.
+At q < 0.005 the shifted current uses double precision to avoid amplifying
+FFT roundoff. Check convergence in both SCF and eigensolver tolerances when
+reducing q; rank agreement alone is not an accuracy estimate.
+
+**Comparison.** Both sides use the corrected velocity (`ab9f261be9`). The new
+solver uses a positive shifted kinetic preconditioner, applies the nonlocal
+part of H − εS in one projector pass and distributes the unshifted double
+residuals by column. Final residual tolerances are not relaxed. Same 27-atom
+Γ quartz as §15.6, `nmr_eig=1`, 20 Ha, 84 bands, q=0.01, SCF 1e-10/1e-8,
+eig 1e-8, CG 1e-7. Same process, ABBA then BAAB, fresh system and SCF per
+letter. Median `s.nmr()` time in ms, excluding SCF. Four first calls per side;
+eight repeat calls per side on four A100-SXM4-40GB GPUs, 16 on one RTX 4000 Ada.
+
+| GPUs | Solver | First call | Repeat | Repeat CG | Max CG iterations |
+|---|---|---:|---:|---:|---:|
+| 4 A100 | Previous | 299.1 | 133.4 | 78.6 | 34 |
+| 4 A100 | New | 245.3 | 94.9 | 45.7 | 17 |
+| 1 RTX 4000 Ada | Previous | 977.4 | 924.7 | 507.9 | 34 |
+| 1 RTX 4000 Ada | New | 780.5 | 724.3 | 339.7 | 17 |
+
+Four-GPU repeat CG speedups were 1.75× and 1.72× in the two orders. The new
+response took 232.7 / 153.0 / 95.1 / 94.9 ms on 1 / 2 / 3 / 4 A100s (two
+repeats at 1–3 GPUs). Three GPUs cover all three shifted directions. A fourth
+shared the 216 unshifted columns equally but did not meaningfully reduce wall
+time. These are response timings, not an SCF or general k-mesh scaling result.
+
+Across 53 A100 calls including nine-atom NC, ultrasoft and PAW quartz, maximum
+|Δiso| 0.000116 ppm, |Δtotal| 0.000292 ppm, |ΔE| < 1.3e-11 Ha. References:
+previous solver on one GPU for 27 atoms and four for nine atoms, tightened
+to 1e-10 for ultrasoft and PAW. The full tensors, individual terms and
+residuals were checked. The GPU tests also cover q=0.001 and independent
+LOBPCG comparisons.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,
