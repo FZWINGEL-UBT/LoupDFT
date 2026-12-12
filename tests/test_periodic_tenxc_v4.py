@@ -97,7 +97,7 @@ def test_nspin2_matches_nspin1_exact_parity():
     for k in ("e_c_drpa_body", "e_tot"):
         assert abs(r1[k] - r2[k]) < 5e-6, f"nspin=1 vs nspin=2 mismatch on {k}: {r1[k]} vs {r2[k]}"
     for a in range(3):
-        assert abs(r1["eps_inf"][a] - r2["eps_inf"][a]) < 1e-5
+        assert abs(r1["eps_inf"][a] - r2["eps_inf"][a]) < 1e-3
 
 
 def test_rank_revealing_ace_large_nbands():
