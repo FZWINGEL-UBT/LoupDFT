@@ -3960,6 +3960,40 @@ Across 82 calls including nine-atom NC, ultrasoft and PAW quartz, maximum
 recalculation of the 27-atom shifted residuals after the mixed corrections
 gave a maximum norm of 4.58e-8 for a 1e-7 target.
 
+### 15.9. Molecular GIAO shielding, including setup and SCF (12 Dec 2026)
+
+Native PBE0/pcSseg-2, def2-universal-jkfit, dense DF exchange, grid 0→3,
+SCF 1e-10 Ha and 1e-7 commutator, CPHF 1e-7. Seconds from constructing
+`NativeRKS` with a parsed molecule through `kernel()`, `giao_shielding()`
+and isotropic averages. Includes grid, fit and communicator setup each time;
+excludes imports, basis parsing and teardown. No reuse of an SCF solution.
+
+| Molecule | 1 GPU | 2 GPUs | 4 GPUs | 4 GPUs before (`314c55dccb`) |
+|---|---:|---:|---:|---:|
+| Alanine, 13 atoms, 314 AOs | 1.464 | 1.088 | 1.123 | 1.502 |
+| Ala4, 43 atoms, 1064 AOs | 22.193 | 14.998 | 14.231 | 20.232 |
+
+One A100-SXM4-40GB node, NCCL on distinct cards, 8 CPU cores (5 OpenMP
+threads, 2 OpenBLAS), PySCF 2.15.1. Four-card medians over four fresh
+systems per build in the same process, ABBA then BAAB, after water warmup.
+Ala4 wall time fell 32.2% and 28.7% in the two orders; alanine 25.6% and
+27.2%. One and two cards are single observations. On Ala4 the two-card
+baseline was 20.425 s. For the new build two cards used about half the
+GPU-seconds of four. The 1→4 ratio includes host optimizations in the
+distributed path, not just the benefit of adding cards.
+
+Ala4 on four cards: setup plus SCF fell 8.29→5.78 s, response 11.94→8.45 s.
+All runs took 18 SCF cycles and 8 CPHF steps. The remaining 6.29 s in
+`assemble` includes waiting for the overlapping CPU nuclear integrals.
+Grid time in the distributed breakdown counts only time not overlapped
+with density fitting. Across both molecules the new multi-GPU results
+differed from one GPU by at most 1.78e-11 Ha, 0.000046 ppm isotropic and
+0.000268 ppm per shielding component. These are parallel consistency
+checks, not errors against experiment.
+
+Reproduce Ala4 with `python tools/mgpu_bench.py run.json --gpus 1,2,4 --cases ala4_df`
+(the standalone tool reports a cold and a warm run in one process per count).
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

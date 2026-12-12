@@ -221,6 +221,23 @@ def test_mgpu_df_operators_h2o(gpus, cholesky_w, monkeypatch):
     np.testing.assert_allclose(vk_m32, vk_r32, atol=5e-5, rtol=1e-4)
 
 
+def test_giao_reused_right_factor_survives_orbital_change(monkeypatch):
+    # Reusing a Fortran buffer for the next field must neither hit the old
+    # B Co cache nor overwrite the right factor still needed by CPHF.
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
+    monkeypatch.setenv("LOUPDFT_GTO_UNPACK_MB", "0.15")
+    mol, aux = _mol_and_aux(H2O_SYM, H2O_POS)
+    ref = DensityFit(mol, aux, gpus=[])
+    mg = DensityFit(mol, aux, gpus=G2)
+    co = np.asfortranarray(np.random.default_rng(42).normal(size=(mol.nao, mol.nelectron // 2)))
+    for fit in (ref, mg):
+        fit.set_k_right(co)
+    np.testing.assert_allclose(mg.giao_jk(co), ref.giao_jk(co), atol=1e-10, rtol=1e-10)
+    co[:, 0] += .2
+    np.testing.assert_allclose(mg.giao_jk(co), ref.giao_jk(co), atol=1e-10, rtol=1e-10)
+    np.testing.assert_allclose(mg.get_k_right([co]), ref.get_k_right([co]), atol=1e-10, rtol=1e-10)
+
+
 def test_ragged_raw_rounds_and_empty_giao_owner(monkeypatch):
     # Cartesian shell sizes 1,6,1,1 give raw partitions (s+d), (), (s+s) on three ranks.
     # Split the first rank into two rounds. The last rank's fitted P are below its entire Q slice.

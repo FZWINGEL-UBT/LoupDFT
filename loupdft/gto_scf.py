@@ -123,16 +123,37 @@ class NativeRKS:
         self.auxmol = df.addons.make_auxmol(mol, aux)
         self.grids = dft.gen_grid.Grids(mol)
         self.grids.level = self.grid_level
-        self.grids.build()
         self.coarse_grids = None
         if self.kind is not None and self.coarse_grid_level is not None and self.coarse_grid_level < self.grid_level:
             self.coarse_grids = dft.gen_grid.Grids(mol)
             self.coarse_grids.level = self.coarse_grid_level
-            self.coarse_grids.build()
-        t1 = time.perf_counter()
+
+        def build_grids():
+            self.grids.build()
+            if self.coarse_grids is not None:
+                self.coarse_grids.build()
+
         fm, km = self._methods
-        self.fit = DensityFit(mol, self.auxmol, fit_method=fm, ldf_rdom=self.ldf_rdom,
+
+        def build_fit():
+            return DensityFit(mol, self.auxmol, fit_method=fm, ldf_rdom=self.ldf_rdom,
                               ldf_pcut=self.ldf_pcut, gpus=self.gpus, _profile=self._auto_profile())
+
+        if len(self.gpus) > 1:
+            # Becke partitioning needs no fitted integrals. Keep the device-owning call
+            # on this thread; charge only exposed grid time to the additive wall breakdown.
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(1) as pool:
+                grid = pool.submit(build_grids)
+                t1 = time.perf_counter()
+                self.fit = build_fit()
+                wait = time.perf_counter()
+                grid.result()
+                t1 += time.perf_counter() - wait
+        else:
+            build_grids()
+            t1 = time.perf_counter()
+            self.fit = build_fit()
         self.fit_method = self.fit.fit_method
         if self.k_local and (self.fit.direct or self.fit.b_device_cols < self.fit.naux):
             raise ValueError("k_local requires B stored entirely on the device")
@@ -308,6 +329,14 @@ class NativeRKS:
         from scipy.linalg import eigh
         return eigh(f, self.s)
 
+    def _commutator(self, f, co, dm):
+        if len(self.gpus) < 2:
+            return f @ dm @ self.s - self.s @ dm @ f
+        # D = 2 Co Co^T. Keep both sides of F explicit: incremental exchange
+        # and user-supplied XC contributions need not be exactly symmetric.
+        sc = self.s @ co
+        return 2.0 * ((f @ co) @ sc.T - sc @ (co.T @ f))
+
     def kernel(self, dm0=None):
         from pyscf import scf
         if not hasattr(self, "fit"):
@@ -328,6 +357,8 @@ class NativeRKS:
         e, c = self._diag(self.h + self.get_veff_dm(dm0)[0])
         enuc = mol.energy_nuc()
         diis_f, diis_e = [], []
+        history = min(self.diis_space, self.max_cycle)
+        gram = np.empty((history, history))
         e_old = None
         self.converged = False
         self.coarse_cycles = 0
@@ -340,7 +371,7 @@ class NativeRKS:
             co = c[:, :nocc]
             dm = 2.0 * co @ co.T
             e_tot = np.einsum("ij,ji->", dm, self.h) + e2 + enuc
-            err = f @ dm @ self.s - self.s @ dm @ f
+            err = self._commutator(f, co, dm)
             errn = np.abs(err).max()
             if self.verbose:
                 print(f"SCF {it:3d} E {e_tot:.12f} |[F,D]| {errn:.2e}", flush=True)
@@ -366,7 +397,7 @@ class NativeRKS:
                 veff, e2 = self.get_veff(c, occ)
                 f = self.h + veff
                 e_tot = np.einsum("ij,ji->", dm, self.h) + e2 + enuc
-                err = f @ dm @ self.s - self.s @ dm @ f
+                err = self._commutator(f, co, dm)
                 errn = np.abs(err).max()
                 e_old = None
             elif (not single and (self._on_grid is self.grids or self._on_grid is None)
@@ -382,12 +413,16 @@ class NativeRKS:
             if len(diis_f) > self.diis_space:
                 diis_f.pop(0)
                 diis_e.pop(0)
+                gram[:-1, :-1] = gram[1:, 1:]
+            # Only the newest residual is new. A restart overwrites the active
+            # leading triangle, also when diis_start delays the first extrapolation.
+            last = len(diis_e) - 1
+            for j, prev in enumerate(diis_e):
+                gram[last, j] = gram[j, last] = np.einsum("ij,ij->", err, prev)
             nd = len(diis_f) if it >= self.diis_start else 1
             b = -np.ones((nd + 1, nd + 1))
             b[nd, nd] = 0.0
-            for i in range(nd):
-                for j in range(nd):
-                    b[i, j] = np.einsum("ij,ij->", diis_e[-nd + i], diis_e[-nd + j])
+            b[:nd, :nd] = gram[last + 1 - nd:last + 1, last + 1 - nd:last + 1]
             rhs = np.zeros(nd + 1)
             rhs[nd] = -1.0
             try:

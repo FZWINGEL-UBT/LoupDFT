@@ -211,6 +211,11 @@ velocity at zero momentum was missing a finite contribution, which could give a 
 
 For molecular SCF, `NativeRKS(..., gpus=[0, 1], fit_method="dense", k_method="df")`
 distributes the density fit; `mf.fit.gpu_layout` reports placement after the build.
+For molecular GIAO shielding, pass `device="native", scf_options={"gpus": [0, 1]}`
+to `loupdft.molecular_nmr.shielding`. Start with two GPUs: on Ala4, going from two
+to four A100s saved only 0.77 s of a 15.00 s calculation. The per-nucleus integrals
+and final tensor assembly still run on the CPU. See `PLAN.md` §15.9 for timing limits.
+
 Set `LOUPDFT_NCCL=1` to require NCCL (RCCL on AMD) or `LOUPDFT_NCCL=0` to use peer copies.
 Measure the actual system: setup and communication can outweigh the savings. For example:
 

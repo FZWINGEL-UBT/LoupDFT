@@ -367,7 +367,7 @@ def _cphf_refined(apply_a, rhs, de, tol, max_cycle, fit, verbose=False, all_sing
     return u, its
 
 
-def _atom_terms(mol, dmh, keep_h01=True):
+def _atom_terms(mol, dmh, keep_h01=True, symmetry=False):
     """Diamagnetic shielding (natm, 3, 3) of the density dmh and the paramagnetic operators <prinvxp> (natm, 3,
     nao, nao) at each nucleus, or None without keep_h01 (mol is a private copy: with_rinv_origin changes its
     environment)."""
@@ -377,13 +377,21 @@ def _atom_terms(mol, dmh, keep_h01=True):
     for a in range(natm):
         with mol.with_rinv_origin(mol.atom_coord(a)):
             if keep_h01:
-                h01[a] = mol.intor("int1e_prinvxp", 3)
-            h01g = mol.intor("int1e_a01gp", 9).reshape(3, 3, nao, nao)
-            h11 = mol.intor("int1e_giao_a11part", 9).reshape(3, 3, nao, nao)
-        tr = h11[0, 0] + h11[1, 1] + h11[2, 2]
-        for x in range(3):
-            h11[x, x] -= tr
-        dia[a] = np.einsum("xyuv,vu->xy", h11 + h01g, dmh)
+                h01[a] = mol.intor("int1e_prinvxp", 3, hermi=2 if symmetry else 0)
+            # Only the *sum* is the real, symmetric mixed field/moment
+            # derivative. Take the same triangle of both terms before combining.
+            h01g = mol.intor("int1e_a01gp", 9, hermi=int(symmetry)).reshape(3, 3, nao, nao)
+            h11 = mol.intor("int1e_giao_a11part", 9, hermi=int(symmetry)).reshape(3, 3, nao, nao)
+        if symmetry:
+            # Trace after contraction avoids a third 9 x nao x nao tensor.
+            b = np.einsum("xyuv,vu->xy", h11, dmh)
+            b.flat[::4] -= np.trace(b)
+            dia[a] = b + np.einsum("xyuv,vu->xy", h01g, dmh)
+        else:
+            tr = h11[0, 0] + h11[1, 1] + h11[2, 2]
+            for x in range(3):
+                h11[x, x] -= tr
+            dia[a] = np.einsum("xyuv,vu->xy", h11 + h01g, dmh)
     return dia, h01
 
 
@@ -430,7 +438,8 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     from concurrent.futures import ThreadPoolExecutor
     pool = ThreadPoolExecutor(1)
     keep_h01 = mol.natm * 3 * mol.nao ** 2 * 8 <= 2 ** 31  # else <prinvxp> again after the CPHF
-    atom_terms = pool.submit(_atom_terms, mol.copy(), _host(dm), keep_h01)
+    distributed = native and len(mf.fit.gpus) > 1
+    atom_terms = pool.submit(_atom_terms, mol.copy(), _host(dm), keep_h01, distributed)
     pool.shutdown(wait=False)
 
     t0 = time.perf_counter()
@@ -449,9 +458,12 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
             h1 = h1 + vxc_giao(mf, dm, timings=timings)
     else:
         timings["vxc_giao"] = 0.0
+    share_right = distributed and giao_2e == "df" and hyb != 0 and not use_cosx
     if native and giao_2e == "df":
         # The field derivative uses the chosen dense/local fit, not COSX quadrature.
         t1 = time.perf_counter()
+        if share_right:
+            mf.fit.set_k_right(Co)  # B Co feeds both the GIAO derivative and CPHF
         vj, vk = mf.fit.giao_jk(Co)
         timings["jk_giao"] = time.perf_counter() - t1
     elif giao_2e == "df":
@@ -469,7 +481,12 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     s1oo = Co.T @ s1 @ Co
     d1oo = -2.0 * (Co @ s1oo @ Co.T)  # 2 (C_o U_oo C_o^T - h.c.), U_oo = -S1_oo / 2
     t0 = time.perf_counter()
-    rhs = Cv.T @ h1 @ Co - (Cv.T @ s1 @ Co) * eo[None, None, :]
+
+    def vo(a):
+        # Contract the occupied index first: no 3 x nvirtual x nao intermediate.
+        return Cv.T @ (a @ Co) if distributed else Cv.T @ a @ Co
+
+    rhs = vo(h1) - vo(s1) * eo[None, None, :]
     if hyb != 0:
         if native:  # d1oo = (-2 Co S1oo) Co^T
             if use_cosx:
@@ -481,7 +498,8 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
                 finally:
                     mf.fit.set_k_single(False)
             else:
-                mf.fit.set_k_right(Co)
+                if not share_right:
+                    mf.fit.set_k_right(Co)
                 mf.fit.set_k_single(cphf_single)
                 try:
                     k1 = mf.fit.get_k_right([-2.0 * Co @ s1oo[x] for x in range(3)])
@@ -489,7 +507,7 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
                     mf.fit.set_k_single(False)
         else:
             k1 = _get_k(mf, d1oo, xp)
-        rhs = rhs + (Cv.T @ (-0.5 * hyb * k1) @ Co)
+        rhs = rhs + vo(-0.5 * hyb * k1)
     rhs = -rhs
     de = ev[:, None] - eo[None, :]
 
@@ -501,14 +519,15 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
         if not native:
             return _get_k(mf, d1_of(u), xp)
         # d1 = A Co^T - Co A^T, A = 2 Cv u_x: K[d1] = M - M^T, M = sum_P (B_P A)(B_P Co)^T (B Co cached)
+        factors = Cv @ (2.0 * u)
         if use_cosx:
-            return mf.fit.get_k_snk_right([2.0 * Cv @ u[x] for x in range(3)], anti=True)
-        return mf.fit.get_k_right([2.0 * Cv @ u[x] for x in range(3)], anti=True)
+            return mf.fit.get_k_snk_right(factors, anti=True)
+        return mf.fit.get_k_right(factors, anti=True)
 
     def apply_a(u):
         out = de[None] * u
         if hyb != 0:
-            out = out - 0.5 * hyb * (Cv.T @ k_of_u(u) @ Co)
+            out = out - 0.5 * hyb * vo(k_of_u(u))
         return out
 
     # preconditioned CG, the three field directions together (A is Hermitian positive definite)
@@ -567,7 +586,8 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
         para = np.zeros((mol.natm, 3, 3))
         for a in range(mol.natm):
             with mol.with_rinv_origin(mol.atom_coord(a)):  # (the caller's mol keeps its origin)
-                para[a] = np.einsum("yuv,xvu->xy", mol.intor("int1e_prinvxp", 3), d1h)
+                h01a = mol.intor("int1e_prinvxp", 3, hermi=2 if distributed else 0)
+                para[a] = np.einsum("yuv,xvu->xy", h01a, d1h)
     timings["assemble"] = time.perf_counter() - t0
     timings["total"] = time.perf_counter() - t_all
     ppm = ALPHA ** 2 * 1e6

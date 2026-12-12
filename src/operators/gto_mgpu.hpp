@@ -74,6 +74,7 @@ class GtoMgpu {
   bool single_ = false;
   int xc_mode_ = 0;
   int by_cols_ = 0;
+  std::vector<double> right_y_;  // exact host key for reuse of B Co by GIAO
   int snk_right_cols_ = 0;
   int grid_npoints_ = 0;
   bool distinct_gpus_ = true;

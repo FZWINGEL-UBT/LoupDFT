@@ -42,6 +42,22 @@ def test_giao_water_matches_pyscf(xc):
     np.testing.assert_allclose(sigma, ref.kernel(), atol=1e-4)
 
 
+def test_giao_displaced_molecule_atomic_terms():
+    # The two pieces of the diamagnetic operator are not symmetric separately.
+    from pyscf import gto
+    from loupdft.molecular_nmr import _atom_terms
+
+    mol = gto.M(atom="O 4.2 -.3 .5; H 4.014 .33 .7; H 3.9 -1.02 .1", basis="cc-pvtz", verbose=0)
+    co = np.random.default_rng(15).normal(size=(mol.nao, mol.nelectron // 2))
+    dm = co @ co.T
+    dia, op = _atom_terms(mol, dm)
+    ds, ps = _atom_terms(mol, dm, symmetry=True)
+    np.testing.assert_allclose(ds, dia, atol=1e-10, rtol=0)
+    np.testing.assert_allclose(ps, op, atol=1e-11, rtol=0)
+    streamed, _ = _atom_terms(mol, dm, keep_h01=False, symmetry=True)
+    np.testing.assert_allclose(streamed, dia, atol=1e-10, rtol=0)
+
+
 def test_giao_density_fitted_two_electron_terms():
     """giao_2e="df" (the GIAO derivative J and K from three-centre integrals over the raised basis) against the
     exact four-centre libcint terms: methanol-like CH3OH, cc-pVDZ / cc-pVDZ-jkfit, PBE0."""
