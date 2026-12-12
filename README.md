@@ -149,8 +149,8 @@ pytest, ASE, spglib, SymPy and, for the Libxc and dispersion checks, PySCF and d
     tools/collect_pseudos.sh             # copies the test pseudopotentials into ~/loupdft_pseudo
     tools/t.sh tests/                    # builds, then runs the suite
 
-AMD GPUs (ROCm 7.2 or newer). **Not tested yet:** the HIP build compiles and links, but it has never
-run on an AMD GPU, so its results are unverified (`PLAN.md` section 13 lists what still needs checking):
+AMD GPUs (ROCm 7.2 or newer). **Hardware validation pending:** the HIP build compiles and links,
+but numerical parity is unverified (see [known limitations](docs/limitations.md) and `PLAN.md` section 13):
 
     tools/build_hip.sh                   # gfx90a + gfx942 + gfx1100 into ~/build/loupdft/gfx90a-gfx942-gfx1100
     HIP_ARCH=gfx942 tools/build_hip.sh   # one target (MI300)

@@ -19,6 +19,7 @@ LOBPCG maintains three blocks per channel—Ritz vectors $X$, preconditioned res
 Key numerical safeguards and options:
 
 - **Search-block orthonormalization with deflation:** `W` and `P` pass through a two-tier orthogonalization: CholeskyQR2 first, falling back to an FP64 eigendecomposition of the Gram matrix that drops linearly dependent or converged directions cleanly (assigning them diagonal energy `kDeadColumnEnergy = 1e3` Ha in the projected matrix rather than $10^8$ Ha, preventing precision loss in the dense eigensolver).
+- **Mixed-precision rank loss:** If a trial block fails Cholesky normalization, LOBPCG discards the step and restarts once from the last accepted vectors without conjugate directions. It uses double precision for the rest of that eigensolve, keeping the original iteration limit and residual tolerance. A failed final orthonormalization takes the same path. The restart checks orthonormality in the physical overlap metric before returning.
 - **Hamiltonian-diagonal preconditioner (`precond`):** Instead of a pure kinetic preconditioner, LOBPCG preconditions residuals with
 
     $$K(\mathbf{G}) = \frac{1}{\eta + \frac{1}{2}\left(d + \sqrt{d^2 + \eta^2}\right)}, \qquad d = T\left(1 + \langle v_\tau \rangle\right) + \langle V_{\text{eff}} \rangle - \varepsilon_n,$$

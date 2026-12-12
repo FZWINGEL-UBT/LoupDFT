@@ -112,7 +112,7 @@ See the [Quickstart](quickstart.md) for runnable examples covering plane-wave SC
 
     ---
 
-    Single-process multi-GPU execution for plane-wave SCF, crystal GIPAW NMR, and explicit TenXC response-node partitioning (`response_gpus`), plus a vendor-isolated AMD ROCm/HIP build (`tools/build_hip.sh`, compile-verified; AMD hardware run pending).
+    Single-process multi-GPU execution for plane-wave SCF, crystal GIPAW NMR, and explicit TenXC response-node partitioning (`response_gpus`), plus a vendor-isolated AMD ROCm/HIP build (`tools/build_hip.sh`, AMD hardware validation pending).
 
     [Multi-GPU & ROCm Guide](guide/multi-gpu-and-rocm.md)
 

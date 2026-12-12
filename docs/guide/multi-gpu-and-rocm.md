@@ -178,8 +178,8 @@ For a single k-point, `mgpu-scaling-16b` reuses the replicated wavefunctions of 
 
 ## AMD ROCm / HIP Backend
 
-!!! warning "Compile-verified only — NOT tested on AMD GPU hardware"
-    The AMD ROCm / HIP port (originating on branch `rocm-hip` and merged into `main` on 10 Dec 2026) **compiles and links cleanly** with ROCm 7.2.4 for `gfx90a`, `gfx942`, and `gfx1100` with zero undefined symbols (`ldd -r`). However, **it has never been executed on an AMD GPU**. Treat numerical outputs and performance on AMD hardware as unverified until the runtime checklist in `PLAN.md` §13.5 is completed on an MI-series or RDNA GPU.
+!!! warning "AMD hardware validation pending"
+    The HIP port compiles and links with ROCm 7.2.4 for `gfx90a`, `gfx942`, and `gfx1100` with zero undefined symbols (`ldd -r`). An MI210 run reported [mixed LOBPCG rank loss](../limitations.md). Treat numerical outputs and performance as unverified until the runtime checklist in `PLAN.md` §13.5 is completed.
 
 ### Portability Architecture (`PLAN.md` §13)
 
