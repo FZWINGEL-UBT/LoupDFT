@@ -212,6 +212,10 @@ def test_tenxc_uks_roks_and_closed_shell_parity():
     assert tx_o2_ro.converged and np.isfinite(e_o2_ro)
     assert abs(tx_o2_ro.s2 - 2.0) < 1e-12
     assert tx_o2_ro.e_scf >= tx_o2_diis.e_scf - 1e-8
+    # Guest-Saunders ROKS must automatically use semicanonical spin-orbitals even if corr_orbitals="scf"
+    kw_scf_orb = dict(kw, corr_orbitals="scf")
+    tx_o2_ro_scf = TenXC(o2, restricted_open=True, **kw_scf_orb)
+    assert abs(tx_o2_ro_scf.kernel() - e_o2_ro) < 1e-10
 
     # 3. 3d-TM Fe SCF rebel smoke test: FeO+ (sextet, spin=5) with auto warm-start & stability check
     feo = gto.M(atom="Fe 0 0 0; O 0 0 1.64", basis="def2-svp", charge=1, spin=5, verbose=0)

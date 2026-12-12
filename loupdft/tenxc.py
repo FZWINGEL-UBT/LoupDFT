@@ -1772,7 +1772,9 @@ class TenXC:
                 e_base += parts["e_nl"]
                 f_rsh_a += parts["v_nl_a"]
                 f_rsh_b += parts["v_nl_b"]
-            if self.corr_orbitals == "semicanonical":
+            # For Guest-Saunders ROKS, mo_energy holds effective pseudo-Fock eigenvalues, so post-SCF
+            # correlation must always use semicanonical spin-orbitals (Knowles et al., CPL 186, 130 (1991)).
+            if self.corr_orbitals == "semicanonical" or self.restricted_open:
                 ra, ra_res, co_a, cv_a, eo_a, ev_a = compute_rse_spin(f_rsh_a, ca_all, na, return_orbitals=True)
                 if nb > 0:
                     rb, rb_res, co_b, cv_b, eo_b, ev_b = compute_rse_spin(f_rsh_b, cb_all, nb, return_orbitals=True)
