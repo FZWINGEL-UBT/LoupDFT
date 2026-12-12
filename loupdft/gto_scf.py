@@ -378,7 +378,7 @@ class NativeRKS:
         cr, kref = self._kref
         w, _, vt = np.linalg.svd(co.T @ self.s @ cr)
         d = co @ (w @ vt) - cr
-        if len(self.gpus) > 1:
+        if self.fit.fit_method == "dense" and not self.fit.direct:
             return kref + self.fit._exchange_delta(d)
         self.fit.set_k_single(True)
         try:

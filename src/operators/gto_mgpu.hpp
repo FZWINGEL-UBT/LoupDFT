@@ -1,7 +1,7 @@
 // Layer 3 (operators): multi-GPU coordination for the native molecular Gaussian engine (PLAN.md section 15.1, stage D).
 //
 // Runs G ranks in one process (one host thread and Device per GPU via Core's Comm + RankThreads, zero MPI):
-//  - Distributed dense DF: auxiliary columns P are split across the G GPUs (cyclic blocks for triangular W load
+//  - Distributed dense DF: auxiliary columns P are split across the G GPUs (round-robin for triangular W load
 //    balance), dividing B, B Y (CPHF cache), and BC' (GIAO) VRAM by G, while build, J, K, exchange_right, and
 //    giao_jk divide both 3-centre integrals and GEMM work by G.
 //  - Distributed XC grid (GtoGrid): spatial point chunks assigned across GPUs by cost; vxc (plain and incremental

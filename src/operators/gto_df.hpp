@@ -103,8 +103,8 @@ class GtoDf {
   // outside any arena scope) fixes the capacity.
   void reserve_exchange_right(int ncol);
   void set_exchange_right(const double* y, int ncol);
-  // In-core SCF (device B and work): reserve_exchange_right outside scratch scopes first.
-  // Reference caches B X and overwrites k with K[X, X] in FP64. Delta takes x = change from that
+  // Call reserve_exchange_right outside scratch scopes first. The in-core reference caches B X
+  // and overwrites k with K[X, X] in FP64. Delta takes x = change from that
   // reference Y and overwrites k with K[x, Y] + K[x, Y]^T + K[x, x] (FP32 products, FP64 sums).
   // Both use device column-major factors nao x ncol and output nao x nao; delta leaves B Y intact.
   void exchange_reference(const double* x, int ncol, double* k);
@@ -125,8 +125,8 @@ class GtoDf {
   // about 1e-7 relative, for early SCF cycles
   void set_exchange_single(bool on) { k_single_ = on; }
   void exchange_single(const double* x, const double* y, int ncol, double* k);
-  // Optional self product for one SCF delta, sharing the left transform with the cross product.
-  void exchange_right_single(const double* x, int nset, double* k, double* self = nullptr);
+  // For a single SCF change use B(Y + x/2) as the right factor instead of B Y.
+  void exchange_right_single(const double* x, int nset, double* k, bool delta = false);
   // K of D = L L^T (l: device nao x nocc, localized occupied orbitals, columns grouped): group g holds the
   // orbitals ooff[g] .. ooff[g + 1] - 1 and their AO domain nidx[noff[g] .. noff[g + 1] - 1] (host lists); the AOs
   // paired with the domain (screened shell pairs) are found here. k (nao x nao) overwritten. FP32 when

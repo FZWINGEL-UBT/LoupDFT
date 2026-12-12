@@ -225,6 +225,7 @@ def test_mgpu_df_operators_h2o(gpus, cholesky_w, monkeypatch):
     assert [x["fitted"] for x in ranks] == fitted
     assert [x["raw"] for x in ranks] == raw
     assert sum(fitted) == sum(raw) == mg.naux
+    assert max(fitted) - min(fitted) <= 1
     np.testing.assert_allclose(mg.get_j(dm), ref.get_j(dm), atol=1e-10, rtol=1e-10)
     np.testing.assert_allclose(mg.get_k(dm), ref.get_k(dm), atol=1e-10, rtol=1e-10)
     np.testing.assert_allclose(mg.get_k_factors(co), ref.get_k_factors(co), atol=1e-10, rtol=1e-10)
@@ -279,12 +280,15 @@ def test_mgpu_incremental_exchange_and_scf_residual(monkeypatch):
     co = rng.normal(size=(mol.nao, mol.nelectron // 2))
     fit.set_k_right(co)
     np.testing.assert_allclose(fit.get_k_right([co])[0], fit.get_k_factors(co), atol=1e-10, rtol=1e-10)
-    delta = rng.normal(size=co.shape) * 1e-4
-    fit.set_k_single(True)
-    cross = fit.get_k_right([delta])[0]
-    expected = cross + cross.T + fit.get_k_factors(delta)
-    fit.set_k_single(False)
-    np.testing.assert_allclose(fit._exchange_delta(delta), expected, atol=1e-12, rtol=1e-10)
+    # Compare against a full FP64 rebuild, not a particular ordering of FP32 products.
+    reference = fit.get_k_factors(co)
+    change = rng.normal(size=co.shape)
+    for delta in (1e-4 * change, change, np.zeros_like(co)):
+        expected = fit.get_k_factors(co + delta) - reference
+        actual = fit._exchange_delta(delta)
+        np.testing.assert_array_equal(actual, actual.T)
+        np.testing.assert_allclose(actual, expected, atol=2e-6 * np.abs(expected).max(), rtol=0)
+    np.testing.assert_allclose(fit.get_k_right([co])[0], reference, atol=1e-10, rtol=1e-10)
     f = rng.normal(size=(mol.nao, mol.nao))
     s = mol.intor_symmetric("int1e_ovlp")
     dm = 2 * co @ co.T

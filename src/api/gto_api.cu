@@ -536,8 +536,18 @@ int ldft_gto_set_exchange_right(ldft_gto* g, const double* y, int ncol) {
 
 int ldft_gto_exchange_delta(ldft_gto* g, const double* x, double* k) {
   return guarded_on(g, [&] {
-    LDFT_REQUIRE(g->mgpu, "gto: fused SCF exchange update requires multi-GPU DF");
-    g->mgpu->exchange_right(x, 1, ldft::gto::GtoMgpu::RightOp::ScfDelta, k);
+    if (g->mgpu) {
+      g->mgpu->exchange_right(x, 1, ldft::gto::GtoMgpu::RightOp::ScfDelta, k);
+      return;
+    }
+    LDFT_REQUIRE(g->df && !g->df->direct() && g->df->exchange_right_cols() > 0,
+                 "gto: exchange update requires a stored dense reference");
+    const i64 n = g->orb.nsph, count = n * g->df->exchange_right_cols();
+    ArenaScope sc(g->dev->arena());
+    double* dx = g->dev->arena().alloc<double>(count);
+    g->dev->upload(dx, x, count * sizeof(double));
+    g->df->exchange_delta(dx, g->d_out);
+    g->dev->download(k, g->d_out, n * n * sizeof(double));
   });
 }
 

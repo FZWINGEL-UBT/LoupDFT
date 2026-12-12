@@ -46,10 +46,9 @@ def _arena_limit(gpu_list, memory, peer_bytes):
 
 
 def _partition(naux, ngpu, shells):
-    # Match the cyclic fitted P blocks and whole-shell raw Q ranges of GtoMgpu.
-    block = max(1, min(64, naux // (2 * ngpu)))
-    whole, tail = divmod(naux, ngpu * block)
-    fitted = [whole * block + min(block, max(0, tail - r * block)) for r in range(ngpu)]
+    # Match the round-robin fitted P columns and whole-shell raw Q ranges of GtoMgpu.
+    whole, tail = divmod(naux, ngpu)
+    fitted = [whole + (r < tail) for r in range(ngpu)]
     nc = [(l + 1) * (l + 2) // 2 for l in shells]
     total = sum(nc)
     raw, end, at = [], 0, 0

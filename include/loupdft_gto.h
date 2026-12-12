@@ -124,7 +124,7 @@ int ldft_gto_set_exchange_right(ldft_gto* g, const double* y, int ncol);
 /* k_s = sum_P (B_P X_s)(B_P Y)^T for nset factors X_s (x: nao x (ncol nset), column-major, sets in order),
  * antisymmetrised (k_s - k_s^T) when anti; k: nset column-major nao x nao blocks. */
 int ldft_gto_exchange_right(ldft_gto* g, const double* x, int nset, int anti, double* k);
-/* Multi-GPU SCF: K(X,Y) + K(X,Y)^T + K(X,X) for cached Y, FP32 products accumulated in FP64.
+/* Stored dense DF: K(X,Y) + K(X,Y)^T + K(X,X) for cached Y, FP32 products accumulated in FP64.
  * X (nao x ncol) and k (nao x nao) column-major. */
 int ldft_gto_exchange_delta(ldft_gto* g, const double* x, double* k);
 /* The XC grid: points npoints x 4 (x, y, z, weight; Bohr), centres nao x 3 (each AO's atom). block: points per

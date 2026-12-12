@@ -2,6 +2,7 @@
 #include <string>
 #include <stdexcept>
 #include "operators/gto_df.hpp"
+#include "operators/gto_exchange.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -288,10 +289,7 @@ void GtoDf::exchange_single(const double* x, const double* y, int ncol, double* 
         gemm_batched(dev_, 'N', 'N', rows, nc, ns, 1.0f, uu, rows, 0, yf + static_cast<i64>(i0) * ns, ns, 0, 0.0f, by,
                      rows, 0, 1);
       pt.mark("bx");
-      gemm_batched(dev_, 'N', 'T', ns, ns, pb * nc, 1.0f, bx, ns, 0, by, ns, 0, 0.0f, kf, ns, 0, 1);
-      pt.mark("bxbx");
-      const float* kk = kf;
-      parallel_for(dev_, nn, [=] __device__(i64 i) { k[i] += static_cast<double>(kk[i]); });
+      exchange_product32(dev_, ns, pb * nc, bx, by, kf, k, &pt);
     }
   }
 }
@@ -1002,15 +1000,12 @@ void GtoDf::exchange_reference(const double* x, int ncol, double* k) {
 }
 
 void GtoDf::exchange_delta(const double* x, double* k) {
-  LDFT_REQUIRE(exchange_in_core() && by_ && by_cols_ > 0, "gto: exchange_delta requires an in-core reference");
-  ArenaScope sc(dev_.arena());
-  const i64 ns = orb_.nsph, nn = ns * ns;
-  double* cross = dev_.arena().alloc<double>(nn);
-  exchange_right_single(x, 1, cross, k);
-  parallel_for(dev_, nn, [=] __device__(i64 i) { k[i] += cross[i] + cross[i % ns * ns + i / ns]; });
+  LDFT_REQUIRE(!direct_ && by_ && by_cols_ > 0, "gto: exchange_delta requires a stored reference");
+  exchange_right_single(x, 1, k, true);
+  add_exchange_transpose(dev_, orb_.nsph, k);
 }
 
-void GtoDf::exchange_right_single(const double* x, int nset, double* k, double* self) {
+void GtoDf::exchange_right_single(const double* x, int nset, double* k, bool delta) {
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
   const int ns = orb_.nsph, nau = naux_eff_, nc = by_cols_;
@@ -1034,35 +1029,26 @@ void GtoDf::exchange_right_single(const double* x, int nset, double* k, double* 
   const int sb = static_cast<int>(std::min<i64>(nset, std::max<i64>(1, room / (ub * nc))));
   float* bx = ar.alloc<float>(ub * nc * sb);
   dev_.zero(k, nset * nn * sizeof(double));
-  if (self) dev_.zero(self, nn * sizeof(double));
   for (int p0 = 0; p0 < nau; p0 += pblk_) {
     const int pb = std::min(pblk_, nau - p0), rows = ns * pb;
     const int bi = p0 / pblk_;
     if (by_host_ && p0 + pblk_ < nau) by_fetch_issue(p0 + pblk_, bys[(bi + 1) & 1], (bi + 1) & 1);
     const float* uu = ublock32(p0, pb, u);
-    {
-      const double* src = by_host_ ? by_fetch_wait(bys[bi & 1], bi & 1) : by_ + static_cast<i64>(p0) * ns * nc;
-      float* dst = byb;
-      parallel_for(dev_, static_cast<i64>(rows) * nc, [=] __device__(i64 i) { dst[i] = static_cast<float>(src[i]); });
+    const double* src = by_host_ ? by_fetch_wait(bys[bi & 1], bi & 1) : by_ + static_cast<i64>(p0) * ns * nc;
+    if (!delta) {
+      parallel_for(dev_, static_cast<i64>(rows) * nc, [=] __device__(i64 i) { byb[i] = static_cast<float>(src[i]); });
       if (by_host_) by_used(bi & 1);
     }
     for (int s0 = 0; s0 < nset; s0 += sb) {
       const int m = std::min(sb, nset - s0);
       gemm_batched(dev_, 'N', 'N', rows, nc * m, ns, 1.0f, uu, rows, 0, xf + static_cast<i64>(s0) * nc * ns, ns, 0,
                    0.0f, bx, rows, 0, 1);
-      for (int s = 0; s < m; ++s) {
-        gemm_batched(dev_, 'N', 'T', ns, ns, pb * nc, 1.0f, bx + s * static_cast<i64>(rows) * nc, ns, 0, byb, ns, 0,
-                     0.0f, kf, ns, 0, 1);
-        const float* kk = kf;
-        double* ks = k + (s0 + s) * nn;
-        parallel_for(dev_, nn, [=] __device__(i64 i) { ks[i] += static_cast<double>(kk[i]); });
-        if (self) {
-          // K[Delta, Delta] and K[Delta, Y] have separate FP64 sums of FP32 block products.
-          const float* left = bx + s * static_cast<i64>(rows) * nc;
-          gemm_batched(dev_, 'N', 'T', ns, ns, pb * nc, 1.0f, left, ns, 0, left, ns, 0, 0.0f, kf, ns, 0, 1);
-          parallel_for(dev_, nn, [=] __device__(i64 i) { self[i] += static_cast<double>(kk[i]); });
-        }
+      if (delta) {
+        exchange_midpoint32(dev_, static_cast<i64>(rows) * nc, src, bx, byb);
+        if (by_host_) by_used(bi & 1);
       }
+      for (int s = 0; s < m; ++s)
+        exchange_product32(dev_, ns, pb * nc, bx + s * static_cast<i64>(rows) * nc, byb, kf, k + (s0 + s) * nn);
     }
   }
 }

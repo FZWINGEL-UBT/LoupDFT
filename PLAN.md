@@ -3701,7 +3701,7 @@ immediately. `tools/mgpu_bench.py` completed all 9 runs across 1/2/4 GPUs (backe
   The local December profile ledger shows run 1 metered-after $9.1201, run 2 $8.3401 before/after with
   $3.7914 **estimated**, not settled. The empty in-flight file is not a bill. Remaining credit under
   the $30 cap is unknown; obtain current metering and account for run 3 before authorizing any new run.
-- Multi-rank GTO uses dense fitted columns by cyclic block and raw auxiliary shells by Cartesian count.
+- Multi-rank GTO distributes fitted columns round-robin and raw auxiliary shells by Cartesian count.
   J sums packed partial J, not a second copy of the global density. K, cached right factors, GIAO,
   XC (including incremental updates) and COSX share the partitioned work. The metric and eigensolve
   remain on rank zero. Budgets use selected-device free memory per colocated rank, complete shells,
@@ -4276,6 +4276,36 @@ SCF/CPHF counts stayed 16/8 and 18/8; grid/precision switches stayed
 Maximum `|Cᵀ S C − I|` was below 4.6e-13 including virtual columns.
 Comparing one to four GPUs after the change, the largest difference
 in any total shielding component was 0.000263 ppm.
+
+### 15.17. Dense exact exchange in molecular SCF (13 Dec 2026)
+
+For the early single-precision cycles, a large symmetric exchange product
+now covers the lower triangle in rectangular panels. Cross products, including
+the magnetic response, still use the full matrix. A single cuBLAS SYRK was
+slower than GEMM on both A100 and L4 for the Ala4 block (1064 × 9558).
+For the incremental cycles, write `D = B Δ` and `R = B C_ref`. The change is
+`M + Mᵀ` with `M = D (R + D/2)ᵀ`. This saves one product per block without
+dropping the quadratic term or changing the cached double-precision reference.
+Products are still FP32 with FP64 accumulation. The distributed solver reduces
+one triangle per symmetric exchange matrix. Fitted columns differ by at most
+one per GPU (Ala4: 498/497/497/497 rather than 512/512/512/453).
+
+Same PBE0/pcSseg-2 protocol as §15.16, before = `b0d2fcc306`. Medians in
+seconds, four solves per build and GPU count, ABBA then BAAB, on one
+A100-SXM4-40GB node. K is the exchange time within SCF, including the guess.
+
+| Molecule | GPUs | K before | K after | K reduction by order | SCF before → after | Full GIAO before → after |
+|---|---:|---:|---:|---:|---:|---:|
+| Alanine | 1 | 0.01260 | 0.01134 | 14.7%, 6.9% | 0.267 → 0.267 | 0.549 → 0.543 |
+| Alanine | 4 | 0.01149 | 0.00996 | 15.7%, 9.7% | 0.176 → 0.177 | 0.382 → 0.380 |
+| Ala4 | 1 | 1.18152 | 0.99259 | 16.0%, 16.0% | 3.018 → 2.828 | 8.079 → 7.906 |
+| Ala4 | 4 | 0.31470 | 0.25871 | 16.9%, 17.9% | 1.220 → 1.173 | 3.250 → 3.169 |
+
+Ala4 exchange scaled 3.84× and the complete calculation 2.49×. Alanine
+saved only 1–2 ms in exchange; the SCF measurements overlap. SCF/CPHF counts
+and both switches were unchanged. At fixed GPU count the largest changes
+were 7.28e-12 Ha, 0.000088 ppm isotropic and 0.000140 ppm per shielding
+component. Across GPU counts the new tensors differed by at most 0.000257 ppm.
 
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 

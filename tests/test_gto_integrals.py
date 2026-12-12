@@ -381,6 +381,11 @@ def test_memory_modes_match_device(env, monkeypatch):
         out.append(fit.get_k_factors(x))
         out.append(fit.take_j())
         fit.set_k_right(y)
+        if not fit.direct:
+            # Exercise partial P blocks, including the pinned right-factor pipeline.
+            delta = 1e-4 * x
+            expected = fit.get_k_factors(y + delta) - fit.get_k_factors(y)
+            np.testing.assert_allclose(fit._exchange_delta(delta), expected, atol=2e-6 * np.abs(expected).max(), rtol=0)
         out += list(fit.get_k_right(xs)) + list(fit.get_k_right(xs, anti=True))
         out += list(fit.giao_jk(x))
         return out
