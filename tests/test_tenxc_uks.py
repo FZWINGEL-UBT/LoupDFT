@@ -213,9 +213,16 @@ def test_tenxc_uks_roks_and_closed_shell_parity():
     assert abs(tx_o2_ro.s2 - 2.0) < 1e-12
     assert tx_o2_ro.e_scf >= tx_o2_diis.e_scf - 1e-8
 
-    # 3. 3d-TM Fe SCF rebel smoke test: FeO+ (sextet, spin=5)
+    # 3. 3d-TM Fe SCF rebel smoke test: FeO+ (sextet, spin=5) with auto warm-start & stability check
     feo = gto.M(atom="Fe 0 0 0; O 0 0 1.64", basis="def2-svp", charge=1, spin=5, verbose=0)
-    tx_fe = TenXC(feo, scf_solver="auto", **kw)
+    tx_fe = TenXC(feo, scf_solver="auto", warm_start="auto", stability_check="auto", **kw)
     e_fe = tx_fe.kernel()
     assert tx_fe.converged and np.isfinite(e_fe)
+    assert tx_fe.scf_stable is True
     assert tx_fe.s2 >= 8.75 - 1e-6  # S=5/2 => S(S+1) = 8.75
+
+    # 4. Internal stability verification on closed-shell H2O (explicit stability_check=True)
+    tx_h2o_st = TenXC(h2o, warm_start="semilocal", stability_check=True, **kw)
+    e_h2o_st = tx_h2o_st.kernel()
+    assert tx_h2o_st.scf_stable is True
+    assert abs(e_h2o_st - e_r) < 1e-8

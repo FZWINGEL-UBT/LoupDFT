@@ -202,6 +202,45 @@ def num_core_orbitals(mol, freeze_3d_semicore: bool = False) -> int:
     return ncore
 
 
+def _has_d_or_f_metal(mol) -> bool:
+    """Return True if molecule contains any d- or f-block transition/lanthanide/actinide metal."""
+    from pyscf import gto
+    for ia in range(mol.natm):
+        z = int(gto.charge(mol.atom_pure_symbol(ia)))
+        if (21 <= z <= 30) or (39 <= z <= 48) or (57 <= z <= 80) or (89 <= z <= 112):
+            return True
+    return False
+
+
+def _fermi_occ(eps: np.ndarray, nelec: int, sigma: float, max_occ: float = 1.0) -> np.ndarray:
+    """Fermi-Dirac fractional occupations summing to nelec with smearing width sigma (Eh)."""
+    n = len(eps)
+    if nelec <= 0:
+        return np.zeros(n)
+    if nelec >= n * max_occ:
+        return np.full(n, max_occ)
+    if sigma <= 1e-12:
+        occ = np.zeros(n)
+        nfull = int(nelec // max_occ)
+        occ[:nfull] = max_occ
+        rem = nelec - nfull * max_occ
+        if rem > 0 and nfull < n:
+            occ[nfull] = rem
+        return occ
+    lo = float(eps.min()) - 20.0 * sigma
+    hi = float(eps.max()) + 20.0 * sigma
+    for _ in range(64):
+        mid = 0.5 * (lo + hi)
+        x = np.clip((eps - mid) / sigma, -60.0, 60.0)
+        f = max_occ / (1.0 + np.exp(x))
+        if float(f.sum()) < nelec:
+            lo = mid
+        else:
+            hi = mid
+    x = np.clip((eps - 0.5 * (lo + hi)) / sigma, -60.0, 60.0)
+    return max_occ / (1.0 + np.exp(x))
+
+
 def prune_auxmol_lr(auxmol, omega: float, thr: float = 1e-6):
     """Pivoted-Cholesky shell pruning of auxiliary basis for smooth erf(omega r)/r kernel.
     Stops when max diagonal residual of M^{lr}_{PQ} drops below `thr`, keeping only active shells.
@@ -335,6 +374,8 @@ class TenXC:
                  corr_orbitals: str = "scf", rse_mode: str = "pt2",
                  unrestricted: bool | None = None, restricted_open: bool = False,
                  level_shift: float = 0.0, scf_solver: str = "auto",
+                 warm_start: str = "auto", stability_check: str | bool = "auto",
+                 max_stability_follow: int = 5,
                  lindep_lr: float = 1e-9, neural_xc_hook=None, verbose: bool = False, *, response_gpus=None):
         if sr_corr not in ("drpa", "sr_pbe"):
             raise ValueError(f"sr_corr must be 'drpa' or 'sr_pbe', got {sr_corr}")
@@ -350,6 +391,10 @@ class TenXC:
             raise ValueError(f"rse_mode must be 'pt2' or 'resum', got {rse_mode}")
         if scf_solver not in ("auto", "diis", "newton"):
             raise ValueError(f"scf_solver must be 'auto', 'diis', or 'newton', got {scf_solver}")
+        if warm_start not in ("auto", "semilocal", "none"):
+            raise ValueError(f"warm_start must be 'auto', 'semilocal', or 'none', got {warm_start}")
+        if stability_check not in ("auto", True, False):
+            raise ValueError(f"stability_check must be 'auto', True, or False, got {stability_check}")
         self.mol = mol
         self.omega = float(omega)
         # Omega=0 denotes the full Coulomb tensor in DensityFit, not a vanishing LR interaction.
@@ -402,6 +447,11 @@ class TenXC:
         self.unrestricted = (bool(mol.spin != 0) if unrestricted is None else bool(unrestricted)) or self.restricted_open
         self.level_shift = float(level_shift)
         self.scf_solver = scf_solver
+        self.warm_start = warm_start
+        self.stability_check = stability_check
+        self.max_stability_follow = int(max_stability_follow)
+        self.scf_stable: bool | None = None
+        self.stability_follows: int = 0
         self.lindep_lr = lindep_lr
         self.neural_xc_hook = neural_xc_hook
         self.verbose = verbose
@@ -619,7 +669,10 @@ class TenXC:
         occ = np.zeros(self.mol.nao)
         occ[:nocc] = 2.0
         if dm0 is None:
-            dm0 = scf.hf.init_guess_by_minao(self.mol)
+            if self.warm_start == "semilocal" or (self.warm_start == "auto" and _has_d_or_f_metal(self.mol)):
+                dm0 = self._semilocal_warm_start_closed(nocc)
+            else:
+                dm0 = scf.hf.init_guess_by_minao(self.mol)
 
         w0, u0 = np.linalg.eigh(dm0)
         keep = w0 > 1e-12 * max(w0.max(), 1e-300)
@@ -697,7 +750,13 @@ class TenXC:
         self._use_grid(self.grids)
         self.cycles = it
         if not self.converged:
-            raise RuntimeError(f"TenXC SCF did not converge after {it} cycles (residual {errn:.3e})")
+            if self.scf_solver == "auto":
+                if self.verbose:
+                    print("TenXC-RKS DIIS did not converge; escalating to GPU CIAH second-order Newton SCF", flush=True)
+                e, c = self._run_scf_closed_newton(c[:, :nocc] @ c[:, :nocc].T * 2.0)
+                self.converged = True
+            else:
+                raise RuntimeError(f"TenXC SCF did not converge after {it} cycles (residual {errn:.3e})")
         # Full-FP64 fine-grid verification and polish: guarantees [F[D_final], D_final] <= conv_tol_grad
         # and consistent canonical orbital energies (no stale mo_energy from incremental FP32 updates).
         co_final = c[:, :nocc] * np.sqrt(2.0)
@@ -748,8 +807,311 @@ class TenXC:
         e = np.concatenate([eo_can, ev_can])
         self.e_scf = float(np.einsum("ij,ji->", dm_final, self.h)) + e2 + enuc
         self.mo_energy, self.mo_coeff, self.mo_occ = e, c, occ
+        do_stab = (self.stability_check is True) or (
+            self.stability_check == "auto" and _has_d_or_f_metal(self.mol) and self.mol.nelectron > 2
+        )
+        if do_stab:
+            self.check_stability(internal=True, external=False, follow=True, max_follow=self.max_stability_follow)
         self.timings["scf"] = time.perf_counter() - t0
         return self.e_scf
+
+    def _semilocal_warm_start_closed(self, nocc: int):
+        """Fast coarse-grid Fermi-smeared semilocal PBE warm-start to prevent 3d-TM HF exchange locking."""
+        from pyscf import scf
+        self._use_grid(self.coarse_grids or self.grids)
+        dm = scf.hf.init_guess_by_minao(self.mol)
+        w0, u0 = np.linalg.eigh(0.5 * (dm + dm.T))
+        k0 = w0 > 1e-12 * max(float(w0.max()), 1e-300)
+        co = u0[:, k0] * np.sqrt(w0[k0])
+        j = self.fit_j.get_j(dm)
+        _, _, vxc = self.fit_j.vxc(None, "pbe", 1.0, 1.0, factors=co, omega=0.0)
+        e, c = self._diag(self.h + j + vxc)
+        f_prev = None
+        for it in range(18):
+            sigma = 0.02 if it < 8 else (0.005 if it < 13 else 0.0)
+            occ = _fermi_occ(e, 2 * nocc, sigma, max_occ=2.0)
+            keep = occ > 1e-12
+            co = c[:, keep] * np.sqrt(occ[keep])
+            dm = co @ co.T
+            j = self.fit_j.get_j(dm)
+            _, _, vxc = self.fit_j.vxc(None, "pbe", 1.0, 1.0, factors=co, omega=0.0)
+            f = self.h + j + vxc
+            if f_prev is not None:
+                f = 0.6 * f + 0.4 * f_prev
+            f_prev = f
+            e, c = self._diag(f)
+        return 2.0 * (c[:, :nocc] @ c[:, :nocc].T)
+
+    def _semilocal_warm_start_uks(self, na: int, nb: int):
+        """Fast coarse-grid Fermi-smeared semilocal PBE warm-start for open-shell 3d-TM UKS/ROKS."""
+        from pyscf import scf
+        nao = self.mol.nao
+        self._use_grid(self.coarse_grids or self.grids)
+        dm_init = scf.uhf.init_guess_by_minao(self.mol)
+        dma0, dmb0 = dm_init[0].copy(), dm_init[1].copy()
+        # Start from spin-averaged density to establish crystal-field t2g/eg ordering cleanly
+        dm_avg = 0.5 * (dma0 + dmb0)
+        w0, u0 = np.linalg.eigh(0.5 * (dm_avg + dm_avg.T))
+        k0 = w0 > 1e-12 * max(float(w0.max()), 1e-300)
+        c0 = u0[:, k0] * np.sqrt(w0[k0])
+        j0 = self.fit_j.get_j(2.0 * dm_avg)
+        _, _, va0, vb0 = self.fit_j.vxc_uks(None, None, "pbe", 1.0, 1.0, factors_a=c0, factors_b=c0, omega=0.0)
+        ea, ca = self._diag(self.h + j0 + 0.5 * (va0 + vb0))
+        eb, cb = ea.copy(), ca.copy()
+        fa_prev = fb_prev = None
+        for it in range(18):
+            sigma = 0.02 if it < 8 else (0.005 if it < 13 else 0.0)
+            occa = _fermi_occ(ea, na, sigma, max_occ=1.0)
+            occb = _fermi_occ(eb, nb, sigma, max_occ=1.0)
+            ka = occa > 1e-12
+            kb = occb > 1e-12
+            coa = ca[:, ka] * np.sqrt(occa[ka]) if np.any(ka) else np.zeros((nao, 0))
+            cob = cb[:, kb] * np.sqrt(occb[kb]) if np.any(kb) else np.zeros((nao, 0))
+            dma = coa @ coa.T if coa.shape[1] > 0 else np.zeros((nao, nao))
+            dmb = cob @ cob.T if cob.shape[1] > 0 else np.zeros((nao, nao))
+            j = self.fit_j.get_j(dma + dmb)
+            _, _, va, vb = self.fit_j.vxc_uks(None, None, "pbe", 1.0, 1.0, factors_a=coa, factors_b=cob, omega=0.0)
+            fa, fb = self.h + j + va, self.h + j + vb
+            if fa_prev is not None:
+                fa = 0.6 * fa + 0.4 * fa_prev
+                fb = 0.6 * fb + 0.4 * fb_prev
+            fa_prev, fb_prev = fa, fb
+            if self.restricted_open or it < 6:
+                f_avg = 0.5 * (fa + fb)
+                ea, ca = self._diag(f_avg)
+                eb, cb = ea, ca
+            else:
+                ea, ca = self._diag(fa)
+                eb, cb = self._diag(fb)
+        dma_out = ca[:, :na] @ ca[:, :na].T if na > 0 else np.zeros((nao, nao))
+        dmb_out = cb[:, :nb] @ cb[:, :nb].T if nb > 0 else np.zeros((nao, nao))
+        return dma_out, dmb_out
+
+    def _make_gpu_pyscf_rks(self):
+        """Build a lightweight PySCF RHF shell backed by GPU _veff_closed and GPU orbital-Hessian response."""
+        from pyscf import scf
+        from pyscf.lib import tag_array
+
+        self._use_grid(self.grids)
+        self.fit_lr.set_k_single(False)
+        self.fit_j.set_k_single(False)
+        self._kref, self._kref_pending = None, False
+        self._vref, self._vref_pending = None, False
+        tx = self
+        nao = self.mol.nao
+
+        def dm_to_factors(dm):
+            w, u = np.linalg.eigh(0.5 * (dm + dm.T))
+            keep = np.abs(w) > 1e-13 * max(float(np.abs(w).max()), 1e-300)
+            if not np.any(keep):
+                return np.zeros((nao, 0)), np.zeros((nao, 0))
+            return u[:, keep] * w[keep], u[:, keep]
+
+        def veff_from_dm(dm):
+            dm_s = 0.5 * (dm + dm.T)
+            w, u = np.linalg.eigh(dm_s)
+            keep = w > 1e-12 * max(float(w.max()), 1e-300)
+            co = u[:, keep] * np.sqrt(w[keep]) if np.any(keep) else np.zeros((nao, 0))
+            veff, e2, parts = tx._veff_closed(co, return_parts=True)
+            return tag_array(veff, ecoul=parts["e_j"], exc=e2 - parts["e_j"], vj=parts["j"])
+
+        def gpu_response(mo_coeff, mo_occ, dm1, hermi=1):
+            dm1 = np.asarray(dm1)
+            single_mat = (dm1.ndim == 2)
+            dm1s = [dm1] if single_mat else list(dm1)
+            co = mo_coeff[:, mo_occ > 0.5] * np.sqrt(2.0)
+            dm0 = co @ co.T
+            a_sr_s = tx.a_sr_scf
+            w_klr = (tx.a_lr_scf - a_sr_s) if a_sr_s != 0.0 else tx.a_lr_scf
+            out = []
+            for d1 in dm1s:
+                d1s = 0.5 * (d1 + d1.T)
+                r1 = tx.fit_j.get_j(d1s)
+                x, y = dm_to_factors(d1s)
+                if a_sr_s != 0.0 and x.shape[1] > 0:
+                    r1 -= 0.5 * a_sr_s * tx.fit_j.get_k_factors(x, y)
+                if w_klr != 0.0 and x.shape[1] > 0:
+                    r1 -= 0.5 * w_klr * tx.fit_lr.get_k_factors(x, y)
+                nrm = float(np.linalg.norm(d1s))
+                if nrm > 1e-15:
+                    eps = 1e-6 / nrm
+                    _, _, vp = tx.fit_j.vxc(dm0 + eps * d1s, tx.sr_kind, 1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
+                    _, _, vm = tx.fit_j.vxc(dm0 - eps * d1s, tx.sr_kind, 1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
+                    r1 += (vp - vm) / (2.0 * eps)
+                    if tx.a_lr_scf < 1.0:
+                        kind_full = "r2scan" if tx.sr_x == "r2scan" else "pbe"
+                        _, _, vfp = tx.fit_j.vxc(dm0 + eps * d1s, kind_full, 1.0, 0.0, omega=0.0)
+                        _, _, vfm = tx.fit_j.vxc(dm0 - eps * d1s, kind_full, 1.0, 0.0, omega=0.0)
+                        _, _, vsp = tx.fit_j.vxc(dm0 + eps * d1s, tx.sr_kind, 1.0, 0.0, omega=tx.omega)
+                        _, _, vsm = tx.fit_j.vxc(dm0 - eps * d1s, tx.sr_kind, 1.0, 0.0, omega=tx.omega)
+                        r1 += (1.0 - tx.a_lr_scf) * ((vfp - vsp) - (vfm - vsm)) / (2.0 * eps)
+                out.append(r1)
+            return out[0] if single_mat else np.array(out)
+
+        mf = scf.RHF(self.mol)
+        mf.verbose = 4 if self.verbose else 0
+        mf.conv_tol = self.conv_tol
+        mf.conv_tol_grad = self.conv_tol_grad
+        mf.max_cycle = self.max_cycle
+        mf.get_hcore = lambda mol=None: tx.h
+        mf.get_ovlp = lambda mol=None: tx.s
+        mf.get_veff = lambda mol=None, dm=None, dm_last=0, vhf_last=0, hermi=1: veff_from_dm(dm)
+        mf.energy_elec = lambda dm=None, h1e=None, vhf=None: (
+            float(np.einsum("ij,ji->", dm, tx.h)) + float(vhf.ecoul) + float(vhf.exc),
+            float(vhf.ecoul) + float(vhf.exc),
+        )
+        mf.gen_response = lambda mo_coeff=None, mo_occ=None, **kw: (
+            lambda dm1: gpu_response(mo_coeff if mo_coeff is not None else mf.mo_coeff,
+                                     mo_occ if mo_occ is not None else mf.mo_occ, dm1)
+        )
+        return mf
+
+    def _run_scf_closed_newton(self, dm0):
+        """Second-order CIAH/SOSCF solver for closed-shell TenXC backed by GPU _veff_closed."""
+        mf = self._make_gpu_pyscf_rks().newton()
+        mf.conv_tol = self.conv_tol
+        mf.conv_tol_grad = self.conv_tol_grad
+        mf.max_cycle_macro = max(30, self.max_cycle // 2)
+        mf.kernel(dm0)
+        if not mf.converged:
+            raise RuntimeError("TenXC RKS second-order Newton SCF did not converge")
+        return mf.mo_energy, mf.mo_coeff
+
+    def check_stability(self, internal: bool = True, external: bool = False,
+                        follow: bool = True, max_follow: int = 5):
+        """Check GPU electronic orbital-Hessian stability and optionally follow negative modes via CIAH Newton.
+
+        Returns (stable: bool, n_follows: int). Updates self.mo_coeff, self.mo_energy, self.e_scf,
+        self._final_parts, and self.s2 in-place if instabilities are followed.
+        Ref: Seeger & Pople, J. Chem. Phys. 66, 3045 (1977); Bauernschmitt & Ahlrichs, J. Chem. Phys. 104, 9047 (1996).
+        """
+        from pyscf.scf import stability
+
+        self._use_grid(self.grids)
+        self.fit_lr.set_k_single(False)
+        self.fit_j.set_k_single(False)
+        enuc = self.mol.energy_nuc()
+        nao = self.mol.nao
+        follows = 0
+        stable = True
+
+        if not self.unrestricted:
+            nocc = self.mol.nelectron // 2
+            mf = self._make_gpu_pyscf_rks()
+            mf.mo_coeff = self.mo_coeff
+            mf.mo_energy = self.mo_energy
+            mf.mo_occ = self.mo_occ
+            for _ in range(max(1, max_follow + 1)):
+                mo_new, stable = stability.rhf_internal(
+                    mf, with_symmetry=False, verbose=4 if self.verbose else 0,
+                    return_status=True, tol=1e-4,
+                )
+                if stable or not follow or follows >= max_follow:
+                    break
+                follows += 1
+                if self.verbose:
+                    print(f"TenXC-RKS internal instability #{follows}; following with GPU CIAH Newton", flush=True)
+                dm_new = mf.make_rdm1(mo_new, mf.mo_occ)
+                mf_nt = mf.newton()
+                mf_nt.conv_tol = self.conv_tol
+                mf_nt.conv_tol_grad = self.conv_tol_grad
+                mf_nt.max_cycle_macro = max(30, self.max_cycle // 2)
+                mf_nt.kernel(dm_new)
+                if not mf_nt.converged:
+                    break
+                mf.mo_coeff, mf.mo_energy, mf.mo_occ = mf_nt.mo_coeff, mf_nt.mo_energy, mf_nt.mo_occ
+            if follows > 0:
+                c = mf.mo_coeff
+                co_final = c[:, :nocc] * np.sqrt(2.0)
+                dm_final = co_final @ co_final.T
+                veff, e2, self._final_parts = self._veff_closed(co_final, return_parts=True)
+                f_mo = c.T @ (self.h + veff) @ c
+                eo_c, uo_c = np.linalg.eigh(0.5 * (f_mo[:nocc, :nocc] + f_mo[:nocc, :nocc].T))
+                ev_c, uv_c = np.linalg.eigh(0.5 * (f_mo[nocc:, nocc:] + f_mo[nocc:, nocc:].T))
+                c = np.hstack([c[:, :nocc] @ uo_c, c[:, nocc:] @ uv_c])
+                self.mo_coeff = c
+                self.mo_energy = np.concatenate([eo_c, ev_c])
+                self.e_scf = float(np.einsum("ij,ji->", dm_final, self.h)) + e2 + enuc
+        else:
+            na, nb = self.mol.nelec
+            mf = self._make_gpu_pyscf_uks(na, nb)
+            if self.restricted_open:
+                mf.mo_coeff = self.mo_coeff[0]
+                mf.mo_energy = self.mo_energy[0]
+                occ_ro = np.zeros(nao)
+                occ_ro[:nb] = 2.0
+                occ_ro[nb:na] = 1.0
+                mf.mo_occ = occ_ro
+            else:
+                mf.mo_coeff = np.array([self.mo_coeff[0], self.mo_coeff[1]])
+                mf.mo_energy = np.array([self.mo_energy[0], self.mo_energy[1]])
+                mf.mo_occ = np.array([self.mo_occ[0], self.mo_occ[1]])
+            stab_fn = stability.rohf_internal if self.restricted_open else stability.uhf_internal
+            for _ in range(max(1, max_follow + 1)):
+                mo_new, stable = stab_fn(
+                    mf, with_symmetry=False, verbose=4 if self.verbose else 0,
+                    return_status=True, tol=1e-4,
+                )
+                if stable or not follow or follows >= max_follow:
+                    break
+                follows += 1
+                if self.verbose:
+                    tag = "ROKS" if self.restricted_open else "UKS"
+                    print(f"TenXC-{tag} internal instability #{follows}; following with GPU CIAH Newton", flush=True)
+                dm_new = mf.make_rdm1(mo_new, mf.mo_occ)
+                mf_nt = mf.newton()
+                mf_nt.conv_tol = self.conv_tol
+                mf_nt.conv_tol_grad = self.conv_tol_grad
+                mf_nt.max_cycle_macro = max(30, self.max_cycle // 2)
+                mf_nt.kernel(dm_new)
+                if not mf_nt.converged:
+                    break
+                mf.mo_coeff, mf.mo_energy, mf.mo_occ = mf_nt.mo_coeff, mf_nt.mo_energy, mf_nt.mo_occ
+            if follows > 0:
+                if self.restricted_open:
+                    ca = mf.mo_coeff.copy()
+                    cb = ca
+                    ea = mf.mo_energy.copy()
+                    eb = ea
+                else:
+                    ca, cb = mf.mo_coeff[0].copy(), mf.mo_coeff[1].copy()
+                    ea, eb = mf.mo_energy[0].copy(), mf.mo_energy[1].copy()
+                coa, cob = ca[:, :na], cb[:, :nb]
+                dma = coa @ coa.T if na > 0 else np.zeros((nao, nao))
+                dmb = cob @ cob.T if nb > 0 else np.zeros((nao, nao))
+                va, vb, e2, self._final_parts = self._veff_uks(coa, cob, return_parts=True)
+                fa, fb = self.h + va, self.h + vb
+                if not self.restricted_open:
+                    if na > 0:
+                        eo_a, uo_a = np.linalg.eigh(coa.T @ fa @ coa)
+                        ca[:, :na] = coa @ uo_a
+                        ea[:na] = eo_a
+                    if na < nao:
+                        cva = ca[:, na:]
+                        ev_a, uv_a = np.linalg.eigh(cva.T @ fa @ cva)
+                        ca[:, na:] = cva @ uv_a
+                        ea[na:] = ev_a
+                    if nb > 0:
+                        eo_b, uo_b = np.linalg.eigh(cob.T @ fb @ cob)
+                        cb[:, :nb] = cob @ uo_b
+                        eb[:nb] = eo_b
+                    if nb < nao:
+                        cvb = cb[:, nb:]
+                        ev_b, uv_b = np.linalg.eigh(cvb.T @ fb @ cvb)
+                        cb[:, nb:] = cvb @ uv_b
+                        eb[nb:] = ev_b
+                self.e_scf = float(np.einsum("ij,ji->", dma + dmb, self.h)) + e2 + enuc
+                self.mo_coeff = (ca, cb)
+                self.mo_energy = (ea, eb)
+                if na > 0 and nb > 0:
+                    ov = ca[:, :na].T @ self.s @ cb[:, :nb]
+                    self.s2 = float(self.s2_ideal + nb - float(np.einsum("ij,ij->", ov, ov)))
+                else:
+                    self.s2 = self.s2_ideal
+
+        self.scf_stable = bool(stable)
+        self.stability_follows = int(follows)
+        return self.scf_stable, self.stability_follows
 
     def _run_scf_one_electron(self):
         """Spin-scaled one-electron CAM SCF, omitting semilocal correlation."""
@@ -911,8 +1273,8 @@ class TenXC:
         sc = self.s @ c
         return sc @ mo_f @ sc.T, grad
 
-    def _run_scf_uks_newton(self, dm0_pair, na, nb):
-        """Second-order CIAH/SOSCF solver via PySCF scf.newton backed by GPU _veff_uks (Fe/Ni/Cu SCF rebels)."""
+    def _make_gpu_pyscf_uks(self, na, nb):
+        """Build a lightweight PySCF UHF/ROHF shell backed by GPU _veff_uks and GPU orbital-Hessian response."""
         from pyscf import scf
         from pyscf.lib import tag_array
 
@@ -985,6 +1347,18 @@ class TenXC:
                                                       1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
                     r1a += (vap - vam) / (2.0 * eps)
                     r1b += (vbp - vbm) / (2.0 * eps)
+                    if tx.a_lr_scf < 1.0:
+                        kind_full = "r2scan" if tx.sr_x == "r2scan" else "pbe"
+                        _, _, vfap, vfbp = tx.fit_j.vxc_uks(dm0_a + eps * d1a, dm0_b + eps * d1b, kind_full,
+                                                            1.0, 0.0, omega=0.0)
+                        _, _, vfam, vfbm = tx.fit_j.vxc_uks(dm0_a - eps * d1a, dm0_b - eps * d1b, kind_full,
+                                                            1.0, 0.0, omega=0.0)
+                        _, _, vsap, vsbp = tx.fit_j.vxc_uks(dm0_a + eps * d1a, dm0_b + eps * d1b, tx.sr_kind,
+                                                            1.0, 0.0, omega=tx.omega)
+                        _, _, vsam, vsbm = tx.fit_j.vxc_uks(dm0_a - eps * d1a, dm0_b - eps * d1b, tx.sr_kind,
+                                                            1.0, 0.0, omega=tx.omega)
+                        r1a += (1.0 - tx.a_lr_scf) * ((vfap - vsap) - (vfam - vsam)) / (2.0 * eps)
+                        r1b += (1.0 - tx.a_lr_scf) * ((vfbp - vsbp) - (vfbm - vsbm)) / (2.0 * eps)
                 out.append(np.array([r1a, r1b]))
             return out[0] if single_mat else np.array(out)
 
@@ -1001,8 +1375,15 @@ class TenXC:
             float(np.einsum("ij,ji->", dm[0] + dm[1], tx.h)) + float(vhf.ecoul) + float(vhf.exc),
             float(vhf.ecoul) + float(vhf.exc),
         )
-        mf.gen_response = lambda mo_coeff=None, mo_occ=None, **kw: (lambda dm1: gpu_response(mo_coeff, mo_occ, dm1))
-        mf = mf.newton()
+        mf.gen_response = lambda mo_coeff=None, mo_occ=None, **kw: (
+            lambda dm1: gpu_response(mo_coeff if mo_coeff is not None else mf.mo_coeff,
+                                     mo_occ if mo_occ is not None else mf.mo_occ, dm1)
+        )
+        return mf
+
+    def _run_scf_uks_newton(self, dm0_pair, na, nb):
+        """Second-order CIAH/SOSCF solver via PySCF scf.newton backed by GPU _veff_uks (Fe/Ni/Cu SCF rebels)."""
+        mf = self._make_gpu_pyscf_uks(na, nb).newton()
         mf.conv_tol = self.conv_tol
         mf.conv_tol_grad = self.conv_tol_grad
         mf.max_cycle_macro = max(30, self.max_cycle // 2)
@@ -1026,8 +1407,11 @@ class TenXC:
         self.fit_j.set_k_single(False)
 
         if dm0 is None:
-            dm_init = scf.uhf.init_guess_by_minao(self.mol)
-            dma0, dmb0 = dm_init[0].copy(), dm_init[1].copy()
+            if self.warm_start == "semilocal" or (self.warm_start == "auto" and _has_d_or_f_metal(self.mol)):
+                dma0, dmb0 = self._semilocal_warm_start_uks(na, nb)
+            else:
+                dm_init = scf.uhf.init_guess_by_minao(self.mol)
+                dma0, dmb0 = dm_init[0].copy(), dm_init[1].copy()
             # If user explicitly asked for broken-symmetry UKS on a singlet (spin==0), break spin symmetry cleanly.
             if self.mol.spin == 0 and not self.restricted_open and np.allclose(dma0, dmb0, atol=1e-8):
                 # Mix HOMO/LUMO on alpha vs beta from core+minao Fock
@@ -1216,6 +1600,11 @@ class TenXC:
             self.s2 = float(self.s2_ideal + nb - float(np.einsum("ij,ij->", ov, ov)))
         else:
             self.s2 = self.s2_ideal
+        do_stab = (self.stability_check is True) or (
+            self.stability_check == "auto" and _has_d_or_f_metal(self.mol) and self.mol.nelectron > 2
+        )
+        if do_stab:
+            self.check_stability(internal=True, external=False, follow=True, max_follow=self.max_stability_follow)
         self.timings["scf"] = time.perf_counter() - t0
         return self.e_scf
 
