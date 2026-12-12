@@ -333,6 +333,8 @@ class TenXC:
                  coarse_grid_level: int | None = None, coarse_switch: float = 1e-2,
                  single_switch: float | None = None, nomega: int = 24, xring: str = "none",
                  corr_orbitals: str = "scf", rse_mode: str = "pt2",
+                 unrestricted: bool | None = None, restricted_open: bool = False,
+                 level_shift: float = 0.0, scf_solver: str = "auto",
                  lindep_lr: float = 1e-9, neural_xc_hook=None, verbose: bool = False, *, response_gpus=None):
         if sr_corr not in ("drpa", "sr_pbe"):
             raise ValueError(f"sr_corr must be 'drpa' or 'sr_pbe', got {sr_corr}")
@@ -346,6 +348,8 @@ class TenXC:
             raise ValueError(f"corr_orbitals must be 'scf' or 'semicanonical', got {corr_orbitals}")
         if rse_mode not in ("pt2", "resum"):
             raise ValueError(f"rse_mode must be 'pt2' or 'resum', got {rse_mode}")
+        if scf_solver not in ("auto", "diis", "newton"):
+            raise ValueError(f"scf_solver must be 'auto', 'diis', or 'newton', got {scf_solver}")
         self.mol = mol
         self.omega = float(omega)
         # Omega=0 denotes the full Coulomb tensor in DensityFit, not a vanishing LR interaction.
@@ -394,9 +398,15 @@ class TenXC:
         self.xring = xring
         self.corr_orbitals = corr_orbitals
         self.rse_mode = rse_mode
+        self.restricted_open = bool(restricted_open)
+        self.unrestricted = (bool(mol.spin != 0) if unrestricted is None else bool(unrestricted)) or self.restricted_open
+        self.level_shift = float(level_shift)
+        self.scf_solver = scf_solver
         self.lindep_lr = lindep_lr
         self.neural_xc_hook = neural_xc_hook
         self.verbose = verbose
+        self.s2 = 0.0
+        self.s2_ideal = 0.0
 
         self.response_gpus = None
         self.response_layout = {}
@@ -472,7 +482,7 @@ class TenXC:
         t3 = time.perf_counter()
 
         self._on_grid = None
-        if self.mol.spin == 0:
+        if self.mol.nelectron > 1:
             self._use_grid(self.coarse_grids or self.grids)
         t4 = time.perf_counter()
         self.timings.update(
@@ -804,6 +814,411 @@ class TenXC:
         self.timings["scf"] = time.perf_counter() - t0
         return self.e_scf
 
+    def _lr_sl_exchange_uks(self, co_a, co_b):
+        kind = "r2scan" if self.sr_x == "r2scan" else "pbe"
+        e, _, va, vb = self.fit_j.vxc_uks(None, None, kind, 1.0, 0.0, factors_a=co_a, factors_b=co_b, omega=0.0)
+        es, _, vsa, vsb = self.fit_j.vxc_uks(None, None, self.sr_kind, 1.0, 0.0, factors_a=co_a, factors_b=co_b,
+                                             omega=self.omega)
+        return e - es, va - vsa, vb - vsb
+
+    def _veff_uks(self, co_a, co_b, return_parts: bool = False):
+        """Effective potentials (va, vb) and 2e+XC energy for unrestricted D_a = co_a co_a^T, D_b = co_b co_b^T."""
+        nao = self.mol.nao
+        na = co_a.shape[1]
+        nb = co_b.shape[1]
+        dm_a = co_a @ co_a.T if na > 0 else np.zeros((nao, nao))
+        dm_b = co_b @ co_b.T if nb > 0 else np.zeros((nao, nao))
+        dm_tot = dm_a + dm_b
+        j = self.fit_j.get_j(dm_tot)
+        e_j = 0.5 * float(np.einsum("ij,ji->", dm_tot, j))
+
+        a_sr_s = self.a_sr_scf
+        xs_sr = 1.0 - a_sr_s
+        e_sr, _, v_sr_a, v_sr_b = self.fit_j.vxc_uks(
+            None, None, self.sr_kind, xs_sr, self.c_sr_scale, factors_a=co_a, factors_b=co_b, omega=self.omega
+        )
+        va = j + v_sr_a
+        vb = j + v_sr_b
+        e_xc = e_sr
+        if self.a_lr_scf < 1.0:
+            e_sl, v_sla, v_slb = self._lr_sl_exchange_uks(co_a, co_b)
+            va += (1.0 - self.a_lr_scf) * v_sla
+            vb += (1.0 - self.a_lr_scf) * v_slb
+            e_xc += (1.0 - self.a_lr_scf) * e_sl
+
+        k_full_a = k_full_b = None
+        e_k_full = 0.0
+        if a_sr_s != 0.0:
+            k_full_a = self.fit_j.get_k_factors(co_a) if na > 0 else np.zeros((nao, nao))
+            k_full_b = self.fit_j.get_k_factors(co_b) if nb > 0 else np.zeros((nao, nao))
+            e_k_full = -0.5 * (float(np.einsum("ij,ji->", dm_a, k_full_a)) +
+                               float(np.einsum("ij,ji->", dm_b, k_full_b)))
+            va -= a_sr_s * k_full_a
+            vb -= a_sr_s * k_full_b
+
+        w_klr_scf = (self.a_lr_scf - a_sr_s) if a_sr_s != 0.0 else self.a_lr_scf
+        k_lr_a = k_lr_b = None
+        e_k_lr = 0.0
+        if w_klr_scf != 0.0 or return_parts:
+            k_lr_a = self.fit_lr.get_k_factors(co_a) if na > 0 else np.zeros((nao, nao))
+            k_lr_b = self.fit_lr.get_k_factors(co_b) if nb > 0 else np.zeros((nao, nao))
+            e_k_lr = -0.5 * (float(np.einsum("ij,ji->", dm_a, k_lr_a)) +
+                             float(np.einsum("ij,ji->", dm_b, k_lr_b)))
+            if w_klr_scf != 0.0:
+                va -= w_klr_scf * k_lr_a
+                vb -= w_klr_scf * k_lr_b
+
+        e_nl = 0.0
+        v_nl_a = v_nl_b = None
+        if self.neural_xc_hook is not None:
+            e_nl, v_nl = self.neural_xc_hook((dm_a, dm_b), self._on_grid)
+            if isinstance(v_nl, tuple):
+                v_nl_a, v_nl_b = v_nl
+            else:
+                v_nl_a = v_nl_b = v_nl
+            va += v_nl_a
+            vb += v_nl_b
+
+        e2 = e_j + e_xc + a_sr_s * e_k_full + w_klr_scf * e_k_lr + e_nl
+        if return_parts:
+            return va, vb, e2, {
+                "j": j, "e_j": e_j, "k_lr_a": k_lr_a, "k_lr_b": k_lr_b, "e_k_lr": e_k_lr,
+                "k_full_a": k_full_a, "k_full_b": k_full_b, "e_k_full": e_k_full,
+                "e_sr": e_sr, "v_sr_a": v_sr_a, "v_sr_b": v_sr_b,
+                "e_nl": e_nl, "v_nl_a": v_nl_a, "v_nl_b": v_nl_b,
+            }
+        return va, vb, e2
+
+    def _roks_fock_and_grad(self, fa, fb, c, na, nb):
+        """Guest-Saunders canonical ROKS effective Fock matrix in AO basis and max MO orbital gradient."""
+        mfa = c.T @ fa @ c
+        mfb = c.T @ fb @ c
+        mfc = 0.5 * (mfa + mfb)
+        mo_f = mfc.copy()
+        if nb > 0 and na > nb:
+            mo_f[:nb, nb:na] = mfb[:nb, nb:na]
+            mo_f[nb:na, :nb] = mfb[nb:na, :nb]
+        if na > nb and na < self.mol.nao:
+            mo_f[nb:na, na:] = mfa[nb:na, na:]
+            mo_f[na:, nb:na] = mfa[na:, nb:na]
+        grad = 0.0
+        if nb > 0 and na > nb:
+            grad = max(grad, float(np.abs(mfb[:nb, nb:na]).max()))
+        if na > nb and na < self.mol.nao:
+            grad = max(grad, float(np.abs(mfa[nb:na, na:]).max()))
+        if nb > 0 and na < self.mol.nao:
+            grad = max(grad, float(np.abs(mfc[:nb, na:]).max()))
+        sc = self.s @ c
+        return sc @ mo_f @ sc.T, grad
+
+    def _run_scf_uks_newton(self, dm0_pair, na, nb):
+        """Second-order CIAH/SOSCF solver via PySCF scf.newton backed by GPU _veff_uks (Fe/Ni/Cu SCF rebels)."""
+        from pyscf import scf
+        from pyscf.lib import tag_array
+
+        self._use_grid(self.grids)
+        self.fit_lr.set_k_single(False)
+        self.fit_j.set_k_single(False)
+        tx = self
+        nao = self.mol.nao
+
+        def dm_to_factors(dm):
+            w, u = np.linalg.eigh(0.5 * (dm + dm.T))
+            keep = np.abs(w) > 1e-13 * max(float(np.abs(w).max()), 1e-300)
+            if not np.any(keep):
+                return np.zeros((nao, 0)), np.zeros((nao, 0))
+            u = u[:, keep]
+            w = w[keep]
+            return u * w, u
+
+        def veff_from_dm(dm):
+            dma, dmb = dm[0], dm[1]
+            wa, ua = np.linalg.eigh(0.5 * (dma + dma.T))
+            wb, ub = np.linalg.eigh(0.5 * (dmb + dmb.T))
+            ka = wa > 1e-12 * max(float(wa.max()), 1e-300)
+            kb = wb > 1e-12 * max(float(wb.max()), 1e-300)
+            coa = ua[:, ka] * np.sqrt(wa[ka]) if np.any(ka) else np.zeros((nao, 0))
+            cob = ub[:, kb] * np.sqrt(wb[kb]) if np.any(kb) else np.zeros((nao, 0))
+            va, vb, e2, parts = tx._veff_uks(coa, cob, return_parts=True)
+            v = tag_array(np.array([va, vb]), ecoul=parts["e_j"], exc=e2 - parts["e_j"], vj=parts["j"])
+            return v
+
+        def gpu_response(mo_coeff, mo_occ, dm1, hermi=1):
+            dm1 = np.asarray(dm1)
+            single_mat = (dm1.ndim == 3)
+            dm1s = [dm1] if single_mat else list(dm1)
+            if isinstance(mo_coeff, np.ndarray) and mo_coeff.ndim == 2:
+                ca_o = mo_coeff[:, mo_occ > 0.5]
+                cb_o = mo_coeff[:, mo_occ > 1.5]
+            else:
+                ca_o = mo_coeff[0][:, mo_occ[0] > 0.5]
+                cb_o = mo_coeff[1][:, mo_occ[1] > 0.5]
+            dm0_a = ca_o @ ca_o.T
+            dm0_b = cb_o @ cb_o.T
+            a_sr_s = tx.a_sr_scf
+            w_klr = (tx.a_lr_scf - a_sr_s) if a_sr_s != 0.0 else tx.a_lr_scf
+            out = []
+            for d1 in dm1s:
+                d1a, d1b = 0.5 * (d1[0] + d1[0].T), 0.5 * (d1[1] + d1[1].T)
+                vj1 = tx.fit_j.get_j(d1a + d1b)
+                r1a = vj1.copy()
+                r1b = vj1.copy()
+                xa, ya = dm_to_factors(d1a)
+                xb, yb = dm_to_factors(d1b)
+                if a_sr_s != 0.0:
+                    if xa.shape[1] > 0:
+                        r1a -= a_sr_s * tx.fit_j.get_k_factors(xa, ya)
+                    if xb.shape[1] > 0:
+                        r1b -= a_sr_s * tx.fit_j.get_k_factors(xb, yb)
+                if w_klr != 0.0:
+                    if xa.shape[1] > 0:
+                        r1a -= w_klr * tx.fit_lr.get_k_factors(xa, ya)
+                    if xb.shape[1] > 0:
+                        r1b -= w_klr * tx.fit_lr.get_k_factors(xb, yb)
+                # Central finite difference on GPU vxc_uks along tangent (d1a, d1b)
+                nrm = max(float(np.linalg.norm(d1a)), float(np.linalg.norm(d1b)))
+                if nrm > 1e-15:
+                    eps = 1e-6 / nrm
+                    _, _, vap, vbp = tx.fit_j.vxc_uks(dm0_a + eps * d1a, dm0_b + eps * d1b, tx.sr_kind,
+                                                      1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
+                    _, _, vam, vbm = tx.fit_j.vxc_uks(dm0_a - eps * d1a, dm0_b - eps * d1b, tx.sr_kind,
+                                                      1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
+                    r1a += (vap - vam) / (2.0 * eps)
+                    r1b += (vbp - vbm) / (2.0 * eps)
+                out.append(np.array([r1a, r1b]))
+            return out[0] if single_mat else np.array(out)
+
+        base_cls = scf.rohf.ROHF if self.restricted_open else scf.uhf.UHF
+        mf = base_cls(self.mol)
+        mf.verbose = 4 if self.verbose else 0
+        mf.conv_tol = self.conv_tol
+        mf.conv_tol_grad = self.conv_tol_grad
+        mf.max_cycle = self.max_cycle
+        mf.get_hcore = lambda mol=None: tx.h
+        mf.get_ovlp = lambda mol=None: tx.s
+        mf.get_veff = lambda mol=None, dm=None, dm_last=0, vhf_last=0, hermi=1: veff_from_dm(dm)
+        mf.energy_elec = lambda dm=None, h1e=None, vhf=None: (
+            float(np.einsum("ij,ji->", dm[0] + dm[1], tx.h)) + float(vhf.ecoul) + float(vhf.exc),
+            float(vhf.ecoul) + float(vhf.exc),
+        )
+        mf.gen_response = lambda mo_coeff=None, mo_occ=None, **kw: (lambda dm1: gpu_response(mo_coeff, mo_occ, dm1))
+        mf = mf.newton()
+        mf.conv_tol = self.conv_tol
+        mf.conv_tol_grad = self.conv_tol_grad
+        mf.max_cycle_macro = max(30, self.max_cycle // 2)
+        mf.kernel(dm0_pair)
+        if not mf.converged:
+            raise RuntimeError("TenXC UKS/ROKS second-order Newton SCF did not converge")
+        if self.restricted_open:
+            c = mf.mo_coeff
+            return (c, c), (mf.mo_energy, mf.mo_energy)
+        return (mf.mo_coeff[0], mf.mo_coeff[1]), (mf.mo_energy[0], mf.mo_energy[1])
+
+    def _run_scf_uks(self, dm0=None):
+        """Unrestricted (UKS) or Restricted Open-Shell (ROKS) Tier-1 SCF with adaptive level-shift + SOSCF fallback."""
+        from pyscf import scf
+
+        t0 = time.perf_counter()
+        na, nb = self.mol.nelec
+        nao = self.mol.nao
+        enuc = self.mol.energy_nuc()
+        self.fit_lr.set_k_single(False)
+        self.fit_j.set_k_single(False)
+
+        if dm0 is None:
+            dm_init = scf.uhf.init_guess_by_minao(self.mol)
+            dma0, dmb0 = dm_init[0].copy(), dm_init[1].copy()
+            # If user explicitly asked for broken-symmetry UKS on a singlet (spin==0), break spin symmetry cleanly.
+            if self.mol.spin == 0 and not self.restricted_open and np.allclose(dma0, dmb0, atol=1e-8):
+                # Mix HOMO/LUMO on alpha vs beta from core+minao Fock
+                self._use_grid(self.coarse_grids or self.grids)
+                w0, u0 = np.linalg.eigh(0.5 * (dma0 + dma0.T))
+                k0 = w0 > 1e-12 * max(float(w0.max()), 1e-300)
+                c0 = u0[:, k0] * np.sqrt(w0[k0])
+                va0, _, _ = self._veff_uks(c0, c0)
+                _, cg = self._diag(self.h + va0)
+                if na > 0 and na < nao:
+                    ca_g, cb_g = cg.copy(), cg.copy()
+                    h_orb, l_orb = cg[:, na - 1].copy(), cg[:, na].copy()
+                    ca_g[:, na - 1] = (h_orb + l_orb) / np.sqrt(2.0)
+                    cb_g[:, na - 1] = (h_orb - l_orb) / np.sqrt(2.0)
+                    dma0 = ca_g[:, :na] @ ca_g[:, :na].T
+                    dmb0 = cb_g[:, :nb] @ cb_g[:, :nb].T
+        else:
+            dma0, dmb0 = np.asarray(dm0[0], float), np.asarray(dm0[1], float)
+
+        if self.scf_solver == "newton":
+            (ca, cb), (ea, eb) = self._run_scf_uks_newton(np.array([dma0, dmb0]), na, nb)
+            self.converged = True
+            self.cycles = 1
+        else:
+            self._use_grid(self.coarse_grids or self.grids)
+            wa0, ua0 = np.linalg.eigh(0.5 * (dma0 + dma0.T))
+            wb0, ub0 = np.linalg.eigh(0.5 * (dmb0 + dmb0.T))
+            ka0 = wa0 > 1e-12 * max(float(wa0.max()), 1e-300)
+            kb0 = wb0 > 1e-12 * max(float(wb0.max()), 1e-300)
+            coa0 = ua0[:, ka0] * np.sqrt(wa0[ka0]) if np.any(ka0) else np.zeros((nao, 0))
+            cob0 = ub0[:, kb0] * np.sqrt(wb0[kb0]) if np.any(kb0) else np.zeros((nao, 0))
+            va0, vb0, _ = self._veff_uks(coa0, cob0)
+            if self.restricted_open:
+                ea, ca = self._diag(self.h + 0.5 * (va0 + vb0))
+                eb, cb = ea, ca
+            else:
+                ea, ca = self._diag(self.h + va0)
+                eb, cb = self._diag(self.h + vb0)
+
+            diis_f, diis_e = [], []
+            e_old = None
+            shift = self.level_shift
+            osc_count = 0
+            self.converged = False
+            for it in range(1, self.max_cycle + 1):
+                coa = ca[:, :na]
+                cob = cb[:, :nb]
+                dma = coa @ coa.T if na > 0 else np.zeros((nao, nao))
+                dmb = cob @ cob.T if nb > 0 else np.zeros((nao, nao))
+                va, vb, e2 = self._veff_uks(coa, cob)
+                fa = self.h + va
+                fb = self.h + vb
+                e_tot = float(np.einsum("ij,ji->", dma + dmb, self.h)) + e2 + enuc
+                if self.restricted_open:
+                    f_eff, errn = self._roks_fock_and_grad(fa, fb, ca, na, nb)
+                    err_vec = f_eff @ (dma + dmb) @ self.s - self.s @ (dma + dmb) @ f_eff
+                else:
+                    erra = fa @ dma @ self.s - self.s @ dma @ fa
+                    errb = fb @ dmb @ self.s - self.s @ dmb @ fb
+                    errn = max(float(np.abs(erra).max()), float(np.abs(errb).max()))
+                    err_vec = (erra, errb)
+                if self.verbose:
+                    print(f"TenXC-UKS {it:3d} E={e_tot:.10f} grad={errn:.2e} shift={shift:.2f}", flush=True)
+
+                if self._on_grid is not self.grids and errn < self.coarse_switch:
+                    self._use_grid(self.grids)
+                    diis_f, diis_e = [], []
+                    va, vb, e2 = self._veff_uks(coa, cob)
+                    fa, fb = self.h + va, self.h + vb
+                    e_tot = float(np.einsum("ij,ji->", dma + dmb, self.h)) + e2 + enuc
+                    if self.restricted_open:
+                        f_eff, errn = self._roks_fock_and_grad(fa, fb, ca, na, nb)
+                        err_vec = f_eff @ (dma + dmb) @ self.s - self.s @ (dma + dmb) @ f_eff
+                    else:
+                        erra = fa @ dma @ self.s - self.s @ dma @ fa
+                        errb = fb @ dmb @ self.s - self.s @ dmb @ fb
+                        errn = max(float(np.abs(erra).max()), float(np.abs(errb).max()))
+                        err_vec = (erra, errb)
+                    e_old = None
+                elif (self._on_grid is self.grids and e_old is not None
+                      and abs(e_tot - e_old) < self.conv_tol and errn < self.conv_tol_grad):
+                    self.converged = True
+                    break
+
+                # Adaptive level-shift backoff if energy rises repeatedly on open-shell 3d-TM systems
+                if e_old is not None and e_tot > e_old + 1e-4 and errn > 1e-3:
+                    osc_count += 1
+                    if osc_count >= 3 and shift < 0.5:
+                        shift = max(0.2, shift + 0.15)
+                        diis_f, diis_e = [], []
+                        osc_count = 0
+                elif errn < 1e-3 and shift > self.level_shift:
+                    shift = self.level_shift
+                e_old = e_tot
+
+                diis_f.append(f_eff if self.restricted_open else (fa, fb))
+                diis_e.append(err_vec)
+                if len(diis_f) > 8:
+                    diis_f.pop(0)
+                    diis_e.pop(0)
+                nd = len(diis_f)
+                b = -np.ones((nd + 1, nd + 1))
+                b[nd, nd] = 0.0
+                for i in range(nd):
+                    for j in range(nd):
+                        if self.restricted_open:
+                            b[i, j] = float(np.einsum("ij,ij->", diis_e[i], diis_e[j]))
+                        else:
+                            b[i, j] = (float(np.einsum("ij,ij->", diis_e[i][0], diis_e[j][0])) +
+                                       float(np.einsum("ij,ij->", diis_e[i][1], diis_e[j][1])))
+                rhs = np.zeros(nd + 1)
+                rhs[nd] = -1.0
+                try:
+                    x = np.linalg.solve(b, rhs)[:nd]
+                    if self.restricted_open:
+                        f_eff = sum(xi * fi for xi, fi in zip(x, diis_f))
+                    else:
+                        fa = sum(xi * fi[0] for xi, fi in zip(x, diis_f))
+                        fb = sum(xi * fi[1] for xi, fi in zip(x, diis_f))
+                except np.linalg.LinAlgError:
+                    pass
+
+                if self.restricted_open:
+                    if shift > 0.0:
+                        f_eff = f_eff + shift * (self.s - self.s @ (dma + dmb) * 0.5 @ self.s)
+                    ea, ca = self._diag(f_eff)
+                    eb, cb = ea, ca
+                else:
+                    if shift > 0.0:
+                        fa = fa + shift * (self.s - self.s @ dma @ self.s)
+                        fb = fb + shift * (self.s - self.s @ dmb @ self.s)
+                    ea, ca = self._diag(fa)
+                    eb, cb = self._diag(fb)
+
+            self.cycles = it
+            if not self.converged:
+                if self.scf_solver == "auto":
+                    if self.verbose:
+                        print("TenXC-UKS DIIS did not converge; escalating to GPU CIAH second-order Newton SCF",
+                              flush=True)
+                    (ca, cb), (ea, eb) = self._run_scf_uks_newton(np.array([dma, dmb]), na, nb)
+                    self.converged = True
+                else:
+                    raise RuntimeError(f"TenXC UKS SCF did not converge after {it} cycles (residual {errn:.3e})")
+
+        # Final fine-grid canonicalization and exact <S^2>
+        self._use_grid(self.grids)
+        coa = ca[:, :na]
+        cob = cb[:, :nb]
+        dma = coa @ coa.T if na > 0 else np.zeros((nao, nao))
+        dmb = cob @ cob.T if nb > 0 else np.zeros((nao, nao))
+        va, vb, e2, self._final_parts = self._veff_uks(coa, cob, return_parts=True)
+        fa, fb = self.h + va, self.h + vb
+        if not self.restricted_open:
+            # Canonicalize occupied and virtual blocks separately so mo_energy is exact F[D_final] eigenvalues
+            if na > 0:
+                eo_a, uo_a = np.linalg.eigh(coa.T @ fa @ coa)
+                ca[:, :na] = coa @ uo_a
+                ea[:na] = eo_a
+            if na < nao:
+                cva = ca[:, na:]
+                ev_a, uv_a = np.linalg.eigh(cva.T @ fa @ cva)
+                ca[:, na:] = cva @ uv_a
+                ea[na:] = ev_a
+            if nb > 0:
+                eo_b, uo_b = np.linalg.eigh(cob.T @ fb @ cob)
+                cb[:, :nb] = cob @ uo_b
+                eb[:nb] = eo_b
+            if nb < nao:
+                cvb = cb[:, nb:]
+                ev_b, uv_b = np.linalg.eigh(cvb.T @ fb @ cvb)
+                cb[:, nb:] = cvb @ uv_b
+                eb[nb:] = ev_b
+        self.e_scf = float(np.einsum("ij,ji->", dma + dmb, self.h)) + e2 + enuc
+        occa = np.zeros(nao)
+        occb = np.zeros(nao)
+        occa[:na] = 1.0
+        occb[:nb] = 1.0
+        self.mo_coeff = (ca, cb)
+        self.mo_energy = (ea, eb)
+        self.mo_occ = (occa, occb)
+        sz = 0.5 * (na - nb)
+        self.s2_ideal = float(sz * (sz + 1.0))
+        if na > 0 and nb > 0:
+            ov = ca[:, :na].T @ self.s @ cb[:, :nb]
+            self.s2 = float(self.s2_ideal + nb - float(np.einsum("ij,ij->", ov, ov)))
+        else:
+            self.s2 = self.s2_ideal
+        self.timings["scf"] = time.perf_counter() - t0
+        return self.e_scf
+
     def kernel(self, dm0=None) -> float:
         """Run full TenXC v3 calculation (Tier-1 SCF + Tier-2 post-SCF lr-HF, lr-rSE, lr-dRPA [+ lr-SOSEX/AXK])."""
         self.response_layout.clear()
@@ -889,9 +1304,189 @@ class TenXC:
             else:
                 self.e_c_rse, self.e_c_rse_resum = compute_rse_spin(f_rsh, self.mo_coeff, 1)
             self.timings["rse"] = time.perf_counter() - t_rse0
+        elif self.unrestricted:
+            self._run_scf_uks(dm0=dm0)
+            na, nb = self.mol.nelec
+            ca_all, cb_all = self.mo_coeff
+            ea_all, eb_all = self.mo_energy
+            co_a, cv_a = ca_all[:, :na], ca_all[:, na:]
+            co_b, cv_b = cb_all[:, :nb], cb_all[:, nb:]
+            eo_a, ev_a = ea_all[:na], ea_all[na:]
+            eo_b, ev_b = eb_all[:nb], eb_all[nb:]
+            nao = self.mol.nao
+            dm_a = co_a @ co_a.T if na > 0 else np.zeros((nao, nao))
+            dm_b = co_b @ co_b.T if nb > 0 else np.zeros((nao, nao))
+            parts = self._final_parts
+            self.e_x_lr_hf = parts["e_k_lr"]
+            k_full_a, k_full_b = parts["k_full_a"], parts["k_full_b"]
+            e_k_full = parts["e_k_full"]
+            if self.a_sr != self.a_sr_scf:
+                if self.a_sr != 0.0 and k_full_a is None:
+                    k_full_a = self.fit_j.get_k_factors(co_a) if na > 0 else np.zeros((nao, nao))
+                    k_full_b = self.fit_j.get_k_factors(co_b) if nb > 0 else np.zeros((nao, nao))
+                    e_k_full = -0.5 * (float(np.einsum("ij,ji->", dm_a, k_full_a)) +
+                                       float(np.einsum("ij,ji->", dm_b, k_full_b)))
+                e_sr_tgt, _, v_sr_a, v_sr_b = self.fit_j.vxc_uks(
+                    None, None, self.sr_kind, 1.0 - self.a_sr, self.c_sr_scale,
+                    factors_a=co_a, factors_b=co_b, omega=self.omega,
+                )
+            else:
+                e_sr_tgt = parts["e_sr"]
+                v_sr_a, v_sr_b = parts["v_sr_a"], parts["v_sr_b"]
+            self.e_x_sr_hf = self.a_sr * (e_k_full - self.e_x_lr_hf)
+            e_x_cam = self.a_sr * e_k_full + (1.0 - self.a_sr) * self.e_x_lr_hf
+            e_base = (float(np.einsum("ij,ji->", dm_a + dm_b, self.h)) + parts["e_j"] +
+                      e_sr_tgt + e_x_cam + self.mol.energy_nuc())
+
+            t_rse0 = time.perf_counter()
+            f_rsh_a = self.h + parts["j"] + v_sr_a - (1.0 - self.a_sr) * parts["k_lr_a"]
+            f_rsh_b = self.h + parts["j"] + v_sr_b - (1.0 - self.a_sr) * parts["k_lr_b"]
+            if k_full_a is not None:
+                f_rsh_a = f_rsh_a - self.a_sr * k_full_a
+                f_rsh_b = f_rsh_b - self.a_sr * k_full_b
+            if self.neural_xc_hook is not None:
+                e_base += parts["e_nl"]
+                f_rsh_a += parts["v_nl_a"]
+                f_rsh_b += parts["v_nl_b"]
+            if self.corr_orbitals == "semicanonical":
+                ra, ra_res, co_a, cv_a, eo_a, ev_a = compute_rse_spin(f_rsh_a, ca_all, na, return_orbitals=True)
+                if nb > 0:
+                    rb, rb_res, co_b, cv_b, eo_b, ev_b = compute_rse_spin(f_rsh_b, cb_all, nb, return_orbitals=True)
+                else:
+                    rb = rb_res = 0.0
+            else:
+                ra, ra_res = compute_rse_spin(f_rsh_a, ca_all, na)
+                rb, rb_res = compute_rse_spin(f_rsh_b, cb_all, nb) if nb > 0 else (0.0, 0.0)
+            self.e_c_rse = ra + rb
+            self.e_c_rse_resum = ra_res + rb_res
+            self.timings["rse"] = time.perf_counter() - t_rse0
+
+            # Frozen-core slicing per spin channel
+            if self.ncore is not None:
+                ncore = self.ncore if self.mol.nelectron > 2 else 0
+            else:
+                ncore = num_core_orbitals(self.mol) if (self.frozen_core and self.mol.nelectron > 2) else 0
+            ncore_a = min(max(0, ncore), max(0, na - 1))
+            ncore_b = min(max(0, ncore), nb)
+            co_a_c, eo_a_c = co_a[:, ncore_a:], eo_a[ncore_a:]
+            co_b_c, eo_b_c = co_b[:, ncore_b:], eo_b[ncore_b:]
+
+            gaps_min, gaps_max = [], []
+            if eo_a_c.size and ev_a.size:
+                gaps_min.append(float(ev_a[0] - eo_a_c[-1]))
+                gaps_max.append(float(ev_a[-1] - eo_a_c[0]))
+            if eo_b_c.size and ev_b.size:
+                gaps_min.append(float(ev_b[0] - eo_b_c[-1]))
+                gaps_max.append(float(ev_b[-1] - eo_b_c[0]))
+            if not gaps_min or min(gaps_min) <= 1e-14:
+                raise ValueError("TenXC UKS correlation requires virtual orbitals and a positive excitation gap")
+            dmin, dmax = min(gaps_min), max(gaps_max)
+            omegas, weights = imaginary_freq_quadrature(self.nomega, dmin, dmax)
+            rpa_slices = -1 if self.rpa_f32 else self.rpa_ozaki_slices
+            mp2_slices = -1 if self.rpa_f32 else self.rpa_ozaki_slices
+
+            fit_corr_lr = self.fit_lr
+            fit_corr_full = self.fit_j
+            owned_corr_fits = []
+            if self.auxmol_corr is not None:
+                from ._lib import release_cached_devices
+                from .gto import DensityFit
+                fit_corr_lr = fit_corr_full = None
+                self.__dict__.pop("fit_lr", None)
+                self.__dict__.pop("fit_j", None)
+                self._on_grid = None
+                release_cached_devices()
+                t_cf0 = time.perf_counter()
+                aux_corr_lr = prune_auxmol_lr(self.auxmol_corr, self.omega, self.lr_prune)
+                fit_corr_lr = DensityFit(self.mol, aux_corr_lr, fit_method="dense", gpus=self._fit_gpus,
+                                         omega=self.omega, lindep=self.lindep_lr, grid_gib=0.0,
+                                         compress=self.lr_compress, _require_stored=True)
+                owned_corr_fits.append(fit_corr_lr)
+                self.timings["df_corr_lr_build"] = time.perf_counter() - t_cf0
+
+            try:
+                t_rpa0 = time.perf_counter()
+                self.e_c_drpa, self.e_c_xring, rpa_t = fit_corr_lr.ri_drpa_uks(
+                    co_a_c, cv_a, eo_a_c, ev_a, co_b_c, cv_b, eo_b_c, ev_b,
+                    omegas, weights, xring_mode=0, ozaki_slices=rpa_slices,
+                )
+                self.timings["rpa_total"] = time.perf_counter() - t_rpa0
+                for k, v in rpa_t.items():
+                    if k != "ec_os_mp2":
+                        self.timings[f"rpa_{k}"] = v
+
+                self.e_c_sr_os = self.e_c_sr_ss = 0.0
+                self.e_c_os_lr = self.e_c_ss_lr = self.e_c_os_full = self.e_c_ss_full = 0.0
+                need_mp2 = (self.c_sr_os != 0.0 or self.c_sr_ss != 0.0 or self.mp2_exact)
+                if need_mp2:
+                    u_nodes = np.array([self.kappa], dtype=float)
+                    u_weights = np.array([1.0], dtype=float)
+                    if self.sr_mp2_mode == "sr_cross":
+                        t_sr0 = time.perf_counter()
+                        ec_os_lr, ec_ss_lr, _ = fit_corr_lr.ri_drpa_uks(
+                            co_a_c, cv_a, eo_a_c, ev_a, co_b_c, cv_b, eo_b_c, ev_b,
+                            u_nodes, u_weights, xring_mode=7, ozaki_slices=mp2_slices,
+                        )
+                        t_sr_lr = time.perf_counter()
+                        if self.auxmol_corr is not None:
+                            from ._lib import release_cached_devices
+                            from .gto import DensityFit
+                            owned_corr_fits.clear()
+                            fit_corr_lr = None
+                            release_cached_devices()
+                            t_cf1 = time.perf_counter()
+                            fit_corr_full = DensityFit(self.mol, self.auxmol_corr, fit_method="dense",
+                                                       gpus=self._fit_gpus, omega=0.0, grid_gib=0.0,
+                                                       _require_stored=True)
+                            owned_corr_fits.append(fit_corr_full)
+                            self.timings["df_corr_full_build"] = time.perf_counter() - t_cf1
+                        t_sr_f0 = time.perf_counter()
+                        ec_os_full, ec_ss_full, sr_t = fit_corr_full.ri_drpa_uks(
+                            co_a_c, cv_a, eo_a_c, ev_a, co_b_c, cv_b, eo_b_c, ev_b,
+                            u_nodes, u_weights, xring_mode=7, ozaki_slices=mp2_slices,
+                        )
+                        t_sr1 = time.perf_counter()
+                        self.e_c_os_lr, self.e_c_ss_lr = float(ec_os_lr), float(ec_ss_lr)
+                        self.e_c_os_full, self.e_c_ss_full = float(ec_os_full), float(ec_ss_full)
+                        self.e_c_sr_os = self.c_sr_os * (ec_os_full - ec_os_lr)
+                        self.e_c_sr_ss = self.c_sr_ss * (ec_ss_full - ec_ss_lr)
+                        self.timings["sr_mp2_total"] = (t_sr_lr - t_sr0) + (t_sr1 - t_sr_f0)
+                    else:
+                        from ._lib import release_cached_devices
+                        from .gto import DensityFit
+                        owned_corr_fits.clear()
+                        fit_corr_lr = fit_corr_full = None
+                        self.__dict__.pop("fit_lr", None)
+                        release_cached_devices()
+                        aux_sr = self.auxmol_corr if self.auxmol_corr is not None else self.auxmol_sr
+                        fit_sr = DensityFit(self.mol, aux_sr, fit_method="dense", gpus=self._fit_gpus,
+                                            omega=-self.omega, lindep=self.lindep_lr, grid_gib=1.0,
+                                            _require_stored=True)
+                        try:
+                            ec_os_raw, ec_ss_raw, _ = fit_sr.ri_drpa_uks(
+                                co_a_c, cv_a, eo_a_c, ev_a, co_b_c, cv_b, eo_b_c, ev_b,
+                                u_nodes, u_weights, xring_mode=7, ozaki_slices=mp2_slices,
+                            )
+                        finally:
+                            del fit_sr
+                            release_cached_devices()
+                        self.e_c_sr_os = self.c_sr_os * float(ec_os_raw)
+                        self.e_c_sr_ss = self.c_sr_ss * float(ec_ss_raw)
+            finally:
+                fit_corr_lr = fit_corr_full = None
+                owned_corr_fits.clear()
+                if self.auxmol_corr is not None:
+                    from ._lib import release_cached_devices
+                    release_cached_devices()
+
+            self.e_base = e_base
+            rse_used = self.e_c_rse_resum if self.rse_mode == "resum" else self.e_c_rse
+            self.e_tot = e_base + rse_used + self.e_c_drpa + self.e_c_xring + self.e_c_sr_os + self.e_c_sr_ss
+            if not np.isfinite(self.e_tot):
+                raise FloatingPointError("TenXC UKS produced a nonfinite total energy")
+            self.timings["total"] = time.perf_counter() - t_all
+            return self.e_tot
         else:
-            if self.mol.spin != 0:
-                raise NotImplementedError("TenXC GPU engine currently supports closed-shell and 1-electron open-shell systems")
             self._run_scf_closed(dm0=dm0)
             nocc = self.mol.nelectron // 2
             co = self.mo_coeff[:, :nocc]

@@ -120,6 +120,11 @@ int ldft_gto_vxc(ldft_gto* g, int kind, double x_scale, double c_scale, const do
  * For each pair the first adds a fitted beyond-dRPA correction. */
 int ldft_gto_vxc_rs(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* x,
                     const double* y, int ncol, double* v, double* exc, double* nelec);
+/* Unrestricted spin-polarized XC: D_a = X_a Y_a^T (ncola cols), D_b = X_b Y_b^T (ncolb cols; may be 0).
+ * Writes nao x nao column-major va and vb, total E_xc and electron count. */
+int ldft_gto_vxc_uks_rs(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* xa,
+                        const double* ya, int ncola, const double* xb, const double* yb, int ncolb, double* va,
+                        double* vb, double* exc, double* nelec);
 /* TenXC.screened closed-shell target, X = sqrt(2) C_occ. Unmodified target E_xc and V_xc,
  * plus the post-SCF LR uniform-gas shift in ueg. No contribution of that shift to V_xc. */
 int ldft_gto_screened_target(ldft_gto* g, const double* x, int ncol, double* v, double* exc, double* nelec,
@@ -138,6 +143,12 @@ int ldft_gto_rpa_ex(ldft_gto* g, const double* co, int nocc, const double* cv, i
                     const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
                     int xring_mode, int ozaki_slices, double* ec_drpa, double* ec_xring, double* ec_os_mp2,
                     double* timings);
+/* Unrestricted spin-polarized GPU Sylvester RI-dRPA (mode 0) and exact canonical UKS OS+SS RI-MP2 (mode 7). */
+int ldft_gto_rpa_uks(ldft_gto* g, const double* co_a, int nocca, const double* cv_a, int nvirta, const double* eps_oa,
+                     const double* eps_va, const double* co_b, int noccb, const double* cv_b, int nvirtb,
+                     const double* eps_ob, const double* eps_vb, const double* omegas, const double* weights,
+                     int nomega, int xring_mode, int ozaki_slices, double* ec_drpa, double* ec_xring,
+                     double* ec_os_mp2, double* timings);
 /* Explicit in-core response ranks for modes 0,3,4,5,6. gpus[0] must own the single dense fit.
  * layout[nranks][4] = device, first node, node count, B element bytes; compute[nranks] in seconds.
  * timings[5] describes the root only. Peer copies can be staged by the driver. */

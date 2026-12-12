@@ -63,6 +63,10 @@ class GtoGrid {
   // Optional TenXC.screened energy-only subtraction from the same density; not part of E_xc or V_xc.
   std::pair<double, double> vxc(const GtoXc& xc, const double* x, const double* y, int ncol, double* v,
                                 double* screened_ueg = nullptr);
+  // Unrestricted spin-polarized XC: D_a = X_a Y_a^T (ncola cols), D_b = X_b Y_b^T (ncolb cols; may be 0).
+  // va, vb: device nao x nao, overwritten; returns (E_xc, total_electrons). Always exact FP64.
+  std::pair<double, double> vxc_uks(const GtoXc& xc, const double* xa, const double* ya, int ncola,
+                                    const double* xb, const double* yb, int ncolb, double* va, double* vb);
   // vxc's V product Phi^T W in FP32 (about 1e-7 relative; early SCF cycles)
   void set_single(bool on) { single_ = on; }
   // 0: plain; 1: also store each point's potential and density (the reference); 2: V of (potential - reference)

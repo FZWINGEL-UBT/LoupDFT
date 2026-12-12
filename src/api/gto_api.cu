@@ -576,6 +576,34 @@ int ldft_gto_vxc_rs(ldft_gto* g, int kind, double x_scale, double c_scale, doubl
   return vxc_rs(g, kind, x_scale, c_scale, omega, x, y, ncol, v, exc, nelec, nullptr);
 }
 
+int ldft_gto_vxc_uks_rs(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* xa,
+                        const double* ya, int ncola, const double* xb, const double* yb, int ncolb, double* va,
+                        double* vb, double* exc, double* nelec) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(kind >= gto::kGtoLda && kind <= gto::kGtoSrR2Scan, "gto: unknown XC kind " << kind);
+    LDFT_REQUIRE(!g->mgpu, "gto: UKS XC currently requires single-GPU dense DF");
+    LDFT_REQUIRE(g->grid, "gto: no grid");
+    LDFT_REQUIRE(ncola >= 0 && ncolb >= 0, "gto: invalid UKS factor columns");
+    const int n = g->orb.nsph;
+    const i64 nn = static_cast<i64>(n) * n;
+    ArenaScope sc(g->dev->arena());
+    double* dxa = ncola > 0 ? g->dev->arena().alloc<double>(static_cast<i64>(n) * ncola) : nullptr;
+    double* dya = (ncola > 0 && ya != xa) ? g->dev->arena().alloc<double>(static_cast<i64>(n) * ncola) : dxa;
+    if (dxa) g->dev->upload(dxa, xa, static_cast<i64>(n) * ncola * sizeof(double));
+    if (dya && dya != dxa) g->dev->upload(dya, ya, static_cast<i64>(n) * ncola * sizeof(double));
+    double* dxb = ncolb > 0 ? g->dev->arena().alloc<double>(static_cast<i64>(n) * ncolb) : nullptr;
+    double* dyb = (ncolb > 0 && yb != xb) ? g->dev->arena().alloc<double>(static_cast<i64>(n) * ncolb) : dxb;
+    if (dxb) g->dev->upload(dxb, xb, static_cast<i64>(n) * ncolb * sizeof(double));
+    if (dyb && dyb != dxb) g->dev->upload(dyb, yb, static_cast<i64>(n) * ncolb * sizeof(double));
+    double* dvb = g->dev->arena().alloc<double>(nn);
+    const auto r = g->grid->vxc_uks({kind, x_scale, c_scale, omega}, dxa, dya, ncola, dxb, dyb, ncolb, g->d_out, dvb);
+    g->dev->download(va, g->d_out, nn * sizeof(double));
+    g->dev->download(vb, dvb, nn * sizeof(double));
+    *exc = r.first;
+    *nelec = r.second;
+  });
+}
+
 int ldft_gto_screened_target(ldft_gto* g, const double* x, int ncol, double* v, double* exc, double* nelec,
                              double* ueg) {
   if (!ueg) return guarded_on(g, [&] { LDFT_REQUIRE(ueg, "TenXC.screened requires a UEG output"); });
@@ -616,6 +644,29 @@ int ldft_gto_rpa_ex(ldft_gto* g, const double* co, int nocc, const double* cv, i
                     double* timings) {
   return rpa(g, co, nocc, cv, nvirt, eps_o, eps_v, omegas, weights, nomega, spin_factor, xring_mode, ozaki_slices,
              ec_drpa, ec_xring, ec_os_mp2, timings, nullptr);
+}
+
+int ldft_gto_rpa_uks(ldft_gto* g, const double* co_a, int nocca, const double* cv_a, int nvirta, const double* eps_oa,
+                     const double* eps_va, const double* co_b, int noccb, const double* cv_b, int nvirtb,
+                     const double* eps_ob, const double* eps_vb, const double* omegas, const double* weights,
+                     int nomega, int xring_mode, int ozaki_slices, double* ec_drpa, double* ec_xring,
+                     double* ec_os_mp2, double* timings) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->df, "gto: UKS RPA requires single-GPU dense DF");
+    LDFT_REQUIRE(!g->df->direct(), "gto: UKS RPA requires stored B (not direct mode)");
+    const auto r = gto::ri_drpa_uks(*g->df, co_a, nocca, cv_a, nvirta, eps_oa, eps_va, co_b, noccb, cv_b, nvirtb,
+                                    eps_ob, eps_vb, omegas, weights, nomega, xring_mode, ozaki_slices);
+    if (ec_drpa) *ec_drpa = r.ec_drpa;
+    if (ec_xring) *ec_xring = r.ec_xring;
+    if (ec_os_mp2) *ec_os_mp2 = r.ec_os_mp2;
+    if (timings) {
+      timings[0] = r.t_bia;
+      timings[1] = r.t_scale;
+      timings[2] = r.t_gemm;
+      timings[3] = r.t_chol;
+      timings[4] = r.t_xring;
+    }
+  });
 }
 
 int ldft_gto_rpa_on(ldft_gto* g, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,

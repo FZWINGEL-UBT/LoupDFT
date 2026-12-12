@@ -56,4 +56,14 @@ struct RpaDistribution {
 RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
                   const double* eps_v, const double* omegas, const double* weights, int nomega,
                   double spin_factor = 2.0, int xring_mode = 0, int ozaki_slices = 0, const RpaDistribution* dist = nullptr);
+
+// Unrestricted spin-polarized GPU Sylvester RI-dRPA (mode 0) and exact canonical UKS OS+SS RI-MP2 (mode 7).
+// Mode 0: Pi(iw) = Pi_alpha(iw) + Pi_beta(iw) with spin_factor=1.0 per spin channel.
+// Mode 7: returns OS (alpha-beta) in ec_drpa & ec_os_mp2 and SS (alpha-alpha + beta-beta) in ec_xring
+//         with optional Lee-Head-Gordon kappa regularizer in omegas[0] >= 0.
+// Either spin channel may have nocc == 0 (e.g. 1-electron H / H2+ has noccb == 0).
+RpaResult ri_drpa_uks(const GtoDf& df, const double* co_a, int nocca, const double* cv_a, int nvirta,
+                      const double* eps_oa, const double* eps_va, const double* co_b, int noccb, const double* cv_b,
+                      int nvirtb, const double* eps_ob, const double* eps_vb, const double* omegas,
+                      const double* weights, int nomega, int xring_mode = 0, int ozaki_slices = 0);
 }  // namespace ldft::gto

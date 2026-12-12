@@ -652,6 +652,26 @@ class DensityFit:
                                      _ptr(x), _ptr(y), x.shape[1], _ptr(v), ctypes.byref(exc), ctypes.byref(nel)))
         return exc.value, nel.value, np.ascontiguousarray(v)
 
+    def vxc_uks(self, dma=None, dmb=None, kind="pbe", x_scale=1.0, c_scale=1.0, factors_a=None, factors_b=None,
+                omega=0.0):
+        """(E_xc, electrons, V_xc_alpha, V_xc_beta) for unrestricted spin densities D_a, D_b."""
+        import ctypes
+
+        from ._lib import check, lib
+        xa, ya = self._factors(dma, factors_a) if (dma is not None or factors_a is not None) else (
+            np.zeros((self.nao, 0), order="F"), np.zeros((self.nao, 0), order="F"))
+        xb, yb = self._factors(dmb, factors_b) if (dmb is not None or factors_b is not None) else (
+            np.zeros((self.nao, 0), order="F"), np.zeros((self.nao, 0), order="F"))
+        va = np.zeros((self.nao, self.nao), order="F")
+        vb = np.zeros((self.nao, self.nao), order="F")
+        exc, nel = ctypes.c_double(), ctypes.c_double()
+        check(lib().ldft_gto_vxc_uks_rs(
+            self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale), ctypes.c_double(omega),
+            _ptr(xa) if xa.shape[1] > 0 else None, _ptr(ya) if ya.shape[1] > 0 else None, ctypes.c_int(xa.shape[1]),
+            _ptr(xb) if xb.shape[1] > 0 else None, _ptr(yb) if yb.shape[1] > 0 else None, ctypes.c_int(xb.shape[1]),
+            _ptr(va), _ptr(vb), ctypes.byref(exc), ctypes.byref(nel)))
+        return exc.value, nel.value, np.ascontiguousarray(va), np.ascontiguousarray(vb)
+
     def grad_jk(self, x, hyb):
         """Nuclear-gradient pieces of E_J - hyb/4 tr(D K[D]) for D = X X^T: (h_ao (nao, 3), h_aux (naux, 3)), the
         derivative by each function's centre (an atom's gradient: the sum over its functions)."""
@@ -770,6 +790,50 @@ class DensityFit:
                                             precision={4: "fp32", 8: "fp64"}[native[0, 3]], ranks=ranks,
                                             root_s=dict(zip(("bia", "scale", "gemm", "chol"), map(float, tim))),
                                             max_compute_s=float(compute.max()))
+        return float(ec_drpa.value), float(ec_xring.value), tdict
+
+    def ri_drpa_uks(self, co_a, cv_a, eps_oa, eps_va, co_b, cv_b, eps_ob, eps_vb, omegas, weights,
+                    xring_mode=0, ozaki_slices=0):
+        """Unrestricted GPU Sylvester RI-dRPA (mode 0) and exact canonical UKS OS+SS RI-MP2 (mode 7)."""
+        import ctypes
+
+        from ._lib import check, lib
+        coa = np.asfortranarray(co_a, float)
+        cva = np.asfortranarray(cv_a, float)
+        eoa = np.ascontiguousarray(eps_oa, float)
+        eva = np.ascontiguousarray(eps_va, float)
+        cob = np.asfortranarray(co_b, float)
+        cvb = np.asfortranarray(cv_b, float)
+        eob = np.ascontiguousarray(eps_ob, float)
+        evb = np.ascontiguousarray(eps_vb, float)
+        om = np.ascontiguousarray(omegas, float)
+        wt = np.ascontiguousarray(weights, float)
+        if xring_mode not in (0, 7):
+            raise ValueError("ri_drpa_uks supports xring_mode 0 (dRPA) or 7 (canonical OS+SS MP2)")
+        if (eoa.ndim != 1 or eva.ndim != 1 or coa.shape != (self.nao, eoa.size) or cva.shape != (self.nao, eva.size)
+                or eob.ndim != 1 or evb.ndim != 1 or cob.shape != (self.nao, eob.size) or cvb.shape != (self.nao, evb.size)
+                or om.ndim != 1 or wt.shape != om.shape or not om.size):
+            raise ValueError("incompatible UKS RPA orbital or quadrature dimensions")
+        if eoa.size and eva.size and not eva.min() - eoa.max() > 1e-14:
+            raise ValueError("UKS RPA requires a positive alpha excitation gap")
+        if eob.size and evb.size and not evb.min() - eob.max() > 1e-14:
+            raise ValueError("UKS RPA requires a positive beta excitation gap")
+        ec_drpa = ctypes.c_double()
+        ec_xring = ctypes.c_double()
+        ec_os = ctypes.c_double()
+        tim = np.zeros(5, float)
+        check(lib().ldft_gto_rpa_uks(
+            self._h,
+            _ptr(coa) if eoa.size else None, ctypes.c_int(eoa.size),
+            _ptr(cva) if eva.size else None, ctypes.c_int(eva.size),
+            _ptr(eoa) if eoa.size else None, _ptr(eva) if eva.size else None,
+            _ptr(cob) if eob.size else None, ctypes.c_int(eob.size),
+            _ptr(cvb) if evb.size else None, ctypes.c_int(evb.size),
+            _ptr(eob) if eob.size else None, _ptr(evb) if evb.size else None,
+            _ptr(om), _ptr(wt), ctypes.c_int(len(om)), ctypes.c_int(xring_mode), ctypes.c_int(ozaki_slices),
+            ctypes.byref(ec_drpa), ctypes.byref(ec_xring), ctypes.byref(ec_os), _ptr(tim)))
+        tdict = {"bia": float(tim[0]), "scale": float(tim[1]), "gemm": float(tim[2]),
+                 "chol": float(tim[3]), "xring": float(tim[4]), "ec_os_mp2": float(ec_os.value)}
         return float(ec_drpa.value), float(ec_xring.value), tdict
     def centres(self):
         return np.ascontiguousarray(self.mol.atom_coords()[[int(s.split()[0]) for s in self.mol.ao_labels()]])
