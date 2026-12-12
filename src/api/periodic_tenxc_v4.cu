@@ -326,6 +326,7 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
   }
 
   Device& dev = *s.dev;
+  if (s.gamma_real && opt.include_head_wings) s.ensure_full();
   Arena& ar = dev.arena();
   ArenaScope top_scope(ar);
 

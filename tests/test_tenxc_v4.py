@@ -160,3 +160,23 @@ def test_tenxc_v4_end_to_end_rks_uks_vv10_and_tm():
     assert tx_fe.converged and np.isfinite(e_fe)
     assert tx_fe.scf_stable is True
     assert tx_fe.s2 >= 8.75 - 1e-6
+
+
+def test_tenxc_v4_preset_closed_open_and_regularized():
+    """Verify blessed TenXC.v4 preset on closed-shell H2O, open-shell O2, and kappa-regularized mode."""
+    h2o = gto.M(atom="O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587", basis="def2-svp", verbose=0)
+    tx = TenXC.v4(h2o, rpa_f32=False)
+    assert tx.sr_x == "r2scan_ityh"
+    assert tx.c_sr_os == 0.50 and tx.c_sr_ss == 0.25 and tx.vv10_scale == 0.0
+    assert tx.auxbasis_corr == "def2-svp-rifit"
+    e_h2o = tx.kernel()
+    assert tx.converged and np.isfinite(e_h2o) and tx.e_c_vv10 == 0.0
+
+    o2 = gto.M(atom="O 0 0 0; O 0 0 1.21", basis="def2-svp", spin=2, verbose=0)
+    tx_o2 = TenXC.v4(o2, rpa_f32=False)
+    e_o2 = tx_o2.kernel()
+    assert tx_o2.converged and np.isfinite(e_o2) and abs(tx_o2.s2 - 2.0) < 0.1
+
+    tx_k = TenXC.v4(h2o, kappa=1.45, rpa_f32=False)
+    e_k = tx_k.kernel()
+    assert tx_k.converged and e_k > e_h2o  # kappa damping reduces magnitude of negative MP2 correlation

@@ -333,6 +333,63 @@ class TenXC:
                      auxbasis="def2-universal-jkfit", auxbasis_lr="def2-universal-jkfit",
                      grid_level=3, nomega=20, n_laplace=10, xring="none", neural_xc_hook=None)
 
+    _V4_DEFAULTS = dict(
+        omega=0.42, a_lr_scf=1.0, a_sr_scf=0.5, a_sr=0.5, sr_x="r2scan_ityh", sr_corr="drpa",
+        c_sr_scale=0.5, c_sr_os=0.50, c_sr_ss=0.25, sr_mp2_mode="sr_cross", mp2_exact=True,
+        corr_orbitals="scf", rse_mode="pt2", frozen_core=True,
+        lr_compress=1.0e-6, lr_prune=0.0, lindep_lr=1.0e-9,
+        auxbasis="def2-universal-jkfit", grid_level=3, nomega=20, xring="none",
+        vv10_scale=0.0, vv10_b=15.0, vv10_c=0.0093, vv10_grid_level=1,
+    )
+    _RIFIT_BASES = frozenset(("def2-svp", "def2-tzvp", "def2-tzvpp", "def2-qzvp", "def2-qzvpp"))
+
+    @classmethod
+    def v4(cls, mol, *, kappa: float = 0.0, c_sr_ss: float | None = None,
+           vv10_scale: float | None = None, auxbasis_corr="auto",
+           rpa_f32: bool = True, coarse_grid_level: int | None = 0,
+           single_switch: float | None = 0.01, conv_tol: float = 1.0e-9,
+           conv_tol_grad: float | None = None, max_cycle: int = 80,
+           unrestricted: bool | None = None, restricted_open: bool = False,
+           scf_solver: str = "auto", warm_start: str = "auto",
+           stability_check: str | bool = "auto", verbose: bool = False,
+           response_gpus=None):
+        """Validated TenXC v4 molecular preset (closed-shell, open-shell UKS/ROKS, and 3d-TM).
+
+        Uses exact-constraint ITYH short-range r²SCAN exchange (sr_x="r2scan_ityh", omega=0.42),
+        50% SR exact exchange in SCF and target, 100% LR exact exchange + GPU Sylvester LR-dRPA,
+        exact canonical spin-component-scaled SR-MP2 (c_sr_os=0.50, c_sr_ss=0.25), and zero
+        unscreened VV10 (LR-dRPA already recovers 100% of asymptotic C6 on Ar2).
+
+        On d/f-block transition metals, warm_start="auto" and stability_check="auto" enable
+        Fermi-smeared semilocal warm-start, ROKS->UKS variational guarding, and GPU orbital-Hessian
+        stability descent with coarse-grid Newton micro-iterations at zero overhead on main-group HCNO.
+        Pass kappa=1.45 for small-gap multireference organometallics (e.g. Fe(CO)5).
+
+        References:
+        - Iikura, Tsuneda, Yanai & Hirao, J. Chem. Phys. 115, 3540 (2001) (ITYH SR attenuation).
+        - Furness et al., J. Phys. Chem. Lett. 11, 8208 (2020) (r²SCAN).
+        - Eshuis, Yarkony & Furche, J. Chem. Phys. 132, 234114 (2010) (RI-dRPA Sylvester).
+        - Ren et al., PRB 88, 035120 (2013) (semi-canonical rSE).
+        - Lee & Head-Gordon, JCTC 14, 5203 (2018) (kappa-regularized MP2).
+        """
+        kw = dict(cls._V4_DEFAULTS)
+        if c_sr_ss is not None:
+            kw["c_sr_ss"] = float(c_sr_ss)
+        if vv10_scale is not None:
+            kw["vv10_scale"] = float(vv10_scale)
+        if auxbasis_corr == "auto":
+            bname = mol.basis.lower() if isinstance(mol.basis, str) else ""
+            kw["auxbasis_corr"] = f"{bname}-rifit" if bname in cls._RIFIT_BASES else None
+        else:
+            kw["auxbasis_corr"] = auxbasis_corr
+        return cls(
+            mol, **kw, kappa=kappa, rpa_f32=rpa_f32, coarse_grid_level=coarse_grid_level,
+            single_switch=single_switch, conv_tol=conv_tol, conv_tol_grad=conv_tol_grad,
+            max_cycle=max_cycle, unrestricted=unrestricted, restricted_open=restricted_open,
+            scf_solver=scf_solver, warm_start=warm_start, stability_check=stability_check,
+            verbose=verbose, response_gpus=response_gpus,
+        )
+
     @classmethod
     def screened(cls, mol, *, rpa_f32=True, coarse_grid_level=0, single_switch=.01,
                  conv_tol=1.e-9, conv_tol_grad=None, max_cycle=80, verbose=False, response_gpus=None):

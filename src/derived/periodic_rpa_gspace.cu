@@ -142,7 +142,9 @@ std::vector<c64> compute_velocity_matrices(System& s, const c64* psi_solver, con
   const double g_s = 2.0 / static_cast<double>(nspin);
 
   // Full-sphere complex wavefunctions and nonlocal projectors for velocity operator.
-  if (s.gamma_real) s.ensure_full();
+  // Caller MUST invoke s.ensure_full() before entering any ArenaScope so persistent tables aren't freed on pop!
+  LDFT_REQUIRE(!s.gamma_real || (s.wfft && s.nonlocal),
+               "periodic G-space RPA: s.ensure_full() must be called outside ArenaScope");
   const PwBasis& full = *s.basis;
   WaveFft& wf_full = *s.wfft;
   NonlocalProjectors& nl = *s.nonlocal;
@@ -444,6 +446,7 @@ PeriodicRpaResult periodic_rpa_gspace(System& s, const c64* psi, const double* e
   make_freq_quadrature(opt.nomega, 0.5, omegas, w_omegas);
 
   // Precompute velocity matrices for q -> 0 head & wings and intraband metallic Drude term.
+  if (opt.include_head_wings && s.gamma_real) s.ensure_full();
   const double pcut = opt.pcut_sigma * opt.omega;
   std::vector<c64> vel;
   double omega_p2[3][3] = {{0.0}};
@@ -603,169 +606,16 @@ PeriodicRpaResult periodic_rpa_gspace(System& s, const c64* psi, const double* e
       dev.upload(d_gain, sp.gain.data(), ng_body * sizeof(double));
     }
 
-    // Allocate Q matrices [nfreq_total][nrows][nrows] (or chunk frequencies if huge)
-    const i64 mat_elems = static_cast<i64>(nrows) * nrows;
-    const std::size_t q_bytes = static_cast<std::size_t>(nfreq_total) * mat_elems * sizeof(c64);
-    const std::size_t avail = ar.capacity() - ar.used();
-    LDFT_REQUIRE(q_bytes < avail * 3 / 4,
-                 "periodic G-space RPA: Q matrices (" << (q_bytes >> 20) << " MiB) exceed arena; increase arena_mb");
-    c64* Q_all = ar.alloc_zero<c64>(static_cast<i64>(nfreq_total) * mat_elems);
-
-    // Tile over transitions (grouped by identical (spin, k, target, sign, n) so FFTs batch cleanly!)
+    // Allocate fixed per-q working buffers first so we know exact arena headroom for Q_chunk
     const int tile_max = std::min<int>(512, std::max<int>(32, static_cast<int>(trans.size())));
     c64* M_tile = ar.alloc<c64>(static_cast<i64>(nrows) * tile_max);
     c64* MW_tile = ar.alloc<c64>(static_cast<i64>(nrows) * tile_max);
-    double* d_alpha = ar.alloc<double>(static_cast<i64>(nfreq_total) * tile_max);
     c64* d_head_tile = do_hw ? ar.alloc<c64>(3LL * tile_max) : nullptr;
 
     // Fallback single-k orbital scratch when all orbitals weren't cached
     void* scratch_occ = cache_all_orbs ? nullptr : ar.alloc_bytes(static_cast<std::size_t>(nf) * orb_elem_bytes);
     void* scratch_vir = cache_all_orbs ? nullptr : ar.alloc_bytes(static_cast<std::size_t>(wf.batch()) * nf * orb_elem_bytes);
 
-    std::vector<double> h_alpha(static_cast<std::size_t>(nfreq_total) * tile_max);
-    std::vector<c64> h_head(do_hw ? 3 * tile_max : 0);
-
-    const int ntrans = static_cast<int>(trans.size());
-    int t_cursor = 0;
-    while (t_cursor < ntrans) {
-      const int t_start = t_cursor;
-      const int t_end = std::min(ntrans, t_start + tile_max);
-      const int tile_len = t_end - t_start;
-
-      // Fill head rows and frequency weights for this tile on host
-      for (int i = 0; i < tile_len; ++i) {
-        const TransDesc& td = trans[t_start + i];
-        if (do_hw) {
-          for (int a = 0; a < 3; ++a) h_head[3 * i + a] = td.head[a];
-        }
-        for (int iw = 0; iw < opt.nomega; ++iw) {
-          const double w = omegas[iw];
-          h_alpha[static_cast<std::size_t>(iw) * tile_len + i] =
-              td.df * td.delta / (td.delta * td.delta + w * w);
-        }
-        if (compute_static) {
-          h_alpha[static_cast<std::size_t>(opt.nomega) * tile_len + i] = td.df / td.delta;
-        }
-      }
-      dev.upload(d_alpha, h_alpha.data(), static_cast<std::size_t>(nfreq_total) * tile_len * sizeof(double));
-      if (do_hw) {
-        dev.upload(d_head_tile, h_head.data(), 3LL * tile_len * sizeof(c64));
-        parallel_for(dev, 3LL * tile_len, [=] __device__(i64 p) {
-          const i64 a = p % 3, col = p / 3;
-          M_tile[col * nrows + a] = d_head_tile[p];
-        });
-      }
-
-      // Fill body rows of M_tile in contiguous runs sharing (spin, k, target, sign, n)
-      if (ng_body > 0) {
-        int i = 0;
-        while (i < tile_len) {
-          const TransDesc& td0 = trans[t_start + i];
-          int run = 1;
-          while (i + run < tile_len && run < wf.batch()) {
-            const TransDesc& td1 = trans[t_start + i + run];
-            if (td1.spin != td0.spin || td1.k != td0.k || td1.target != td0.target ||
-                td1.sign != td0.sign || td1.n != td0.n || td1.m != td0.m + run)
-              break;
-            ++run;
-          }
-          const ChanInfo& ci = (td0.sign > 0 ? ch_plus : ch_minus)[td0.k];
-          const int f0 = ci.fold[0], f1 = ci.fold[1], f2 = ci.fold[2];
-          const int lo0 = ci.lo[0], lo1 = ci.lo[1], lo2 = ci.lo[2];
-          const int hi0 = ci.hi[0], hi1 = ci.hi[1], hi2 = ci.hi[2];
-          const int sgn = td0.sign;
-          const c64* psi_s = psi + static_cast<i64>(td0.spin) * nk * sw_solver;
-
-          if (real_gamma) {
-            const double* u_left = nullptr;
-            const double* u_right = nullptr;
-            if (cache_all_orbs) {
-              const auto* base = static_cast<const double*>(orb_cache);
-              u_left = base + ((static_cast<i64>(td0.spin) * nk + td0.k) * active_bands + (td0.n - opt.ncore)) * nf;
-              u_right = base + ((static_cast<i64>(td0.spin) * nk + td0.target) * active_bands + (td0.m - opt.ncore)) * nf;
-            } else {
-              exchange_orbitals<double>(dev, wf, psi_s, nb, td0.k, td0.n, 1, static_cast<double*>(scratch_occ));
-              exchange_orbitals<double>(dev, wf, psi_s, nb, td0.target, td0.m, run, static_cast<double*>(scratch_vir));
-              u_left = static_cast<const double*>(scratch_occ);
-              u_right = static_cast<const double*>(scratch_vir);
-            }
-            exchange_products<double>(dev, wf, u_left, u_right, run, false);
-            const c64* box = wf.buffer();
-            parallel_for(dev, static_cast<i64>(run) * ng_body, [=] __device__(i64 t) {
-              const i64 g = t % ng_body;
-              const int b_idx = static_cast<int>(t / ng_body);
-              const int m0 = d_miller[3 * g], m1 = d_miller[3 * g + 1], m2 = d_miller[3 * g + 2];
-              const bool inside = (m0 >= lo0 && m0 <= hi0 && m1 >= lo1 && m1 <= hi1 && m2 >= lo2 && m2 <= hi2);
-              c64 val{0.0, 0.0};
-              if (inside) {
-                const int r0 = m0 < 0 ? m0 + d0 : m0;
-                const int r1 = m1 < 0 ? m1 + d1 : m1;
-                const int r2 = m2 < 0 ? m2 + d2 : m2;
-                const int o0 = m0 > 0 ? d0 - m0 : -m0;
-                const int o1 = m1 > 0 ? d1 - m1 : -m1;
-                const int o2 = m2 > 0 ? d2 - m2 : -m2;
-                const i64 idx = (static_cast<i64>(r0) * d1 + r1) * d2 + r2;
-                const i64 opp = (static_cast<i64>(o0) * d1 + o1) * d2 + o2;
-                const c64* bx = box + (b_idx / 2) * nf;
-                const c64 a = bx[idx], b = bx[opp];
-                val = (b_idx & 1) ? c64{(a.im + b.im) * 0.5, (b.re - a.re) * 0.5}
-                                  : c64{(a.re + b.re) * 0.5, (a.im - b.im) * 0.5};
-                val = val * d_gain[g];
-              }
-              M_tile[static_cast<i64>(i + b_idx) * nrows + head_rows + g] = val;
-            });
-          } else {
-            const c64* u_left = nullptr;
-            const c64* u_right = nullptr;
-            if (cache_all_orbs) {
-              const auto* base = static_cast<const c64*>(orb_cache);
-              u_left = base + ((static_cast<i64>(td0.spin) * nk + td0.k) * active_bands + (td0.n - opt.ncore)) * nf;
-              u_right = base + ((static_cast<i64>(td0.spin) * nk + td0.target) * active_bands + (td0.m - opt.ncore)) * nf;
-            } else {
-              exchange_orbitals<c64>(dev, wf, psi_s, nb, td0.k, td0.n, 1, static_cast<c64*>(scratch_occ));
-              exchange_orbitals<c64>(dev, wf, psi_s, nb, td0.target, td0.m, run, static_cast<c64*>(scratch_vir));
-              u_left = static_cast<const c64*>(scratch_occ);
-              u_right = static_cast<const c64*>(scratch_vir);
-            }
-            exchange_products<c64>(dev, wf, u_left, u_right, run, false);
-            const c64* box = wf.buffer();
-            parallel_for(dev, static_cast<i64>(run) * ng_body, [=] __device__(i64 t) {
-              const i64 g = t % ng_body;
-              const int b_idx = static_cast<int>(t / ng_body);
-              const int m0 = sgn * d_miller[3 * g] - f0;
-              const int m1 = sgn * d_miller[3 * g + 1] - f1;
-              const int m2 = sgn * d_miller[3 * g + 2] - f2;
-              const bool inside = (m0 >= lo0 && m0 <= hi0 && m1 >= lo1 && m1 <= hi1 && m2 >= lo2 && m2 <= hi2);
-              c64 val{0.0, 0.0};
-              if (inside) {
-                const int r0 = (m0 % d0 + d0) % d0;
-                const int r1 = (m1 % d1 + d1) % d1;
-                const int r2 = (m2 % d2 + d2) % d2;
-                const i64 idx = (static_cast<i64>(r0) * d1 + r1) * d2 + r2;
-                val = box[b_idx * nf + idx] * d_gain[g];
-                if (sgn < 0) val = conj(val);
-              }
-              M_tile[static_cast<i64>(i + b_idx) * nrows + head_rows + g] = val;
-            });
-          }
-          i += run;
-        }
-      }
-
-      // Accumulate Q[iw] += M_tile * diag(alpha_iw) * M_tile^H for all frequencies
-      for (int iw = 0; iw < nfreq_total; ++iw) {
-        const double* al = d_alpha + static_cast<i64>(iw) * tile_len;
-        parallel_for(dev, static_cast<i64>(nrows) * tile_len, [=] __device__(i64 p) {
-          MW_tile[p] = M_tile[p] * al[p / nrows];
-        });
-        gemm_batched(dev, 'N', 'C', nrows, nrows, tile_len, c64{1.0, 0.0},
-                     MW_tile, nrows, 0, M_tile, nrows, 0,
-                     c64{1.0, 0.0}, Q_all + static_cast<i64>(iw) * mat_elems, nrows, 0, 1);
-      }
-      t_cursor = t_end;
-    }
-
-    // Evaluate Tr[log(I + Q) - Q] per frequency
     double* d_evals = ng_body > 0 ? ar.alloc<double>(ng_body) : nullptr;
     std::vector<double> h_evals(ng_body);
     c64* B_work = ng_body > 0 ? ar.alloc<c64>(static_cast<i64>(ng_body) * ng_body) : nullptr;
@@ -773,79 +623,245 @@ PeriodicRpaResult periodic_rpa_gspace(System& s, const c64* psi, const double* e
     c64* W_work = (do_hw && ng_body > 0) ? ar.alloc<c64>(3LL * ng_body) : nullptr;
     c64* L_work = do_hw ? ar.alloc<c64>(9) : nullptr;
 
-    for (int iw = 0; iw < nfreq_total; ++iw) {
-      const c64* Q_iw = Q_all + static_cast<i64>(iw) * mat_elems;
-      const bool is_static = (iw == opt.nomega);
+    // Choose frequency chunk size dynamically: 1 pass for normal crystals, multi-pass for large vacuum boxes/supercells
+    const i64 mat_elems = static_cast<i64>(nrows) * nrows;
+    const std::size_t one_q_bytes =
+        static_cast<std::size_t>(mat_elems) * sizeof(c64) + static_cast<std::size_t>(tile_max) * sizeof(double) + 1024;
+    const std::size_t avail = ar.capacity() - ar.used();
+    const std::size_t q_budget = avail * 3 / 4;
+    const int f_chunk =
+        std::min(nfreq_total, static_cast<int>(q_budget / std::max<std::size_t>(1, one_q_bytes)));
+    LDFT_REQUIRE(f_chunk >= 1,
+                 "periodic G-space RPA: single Q matrix (" << (one_q_bytes >> 20)
+                 << " MiB) exceeds arena headroom (" << (q_budget >> 20) << " MiB); increase arena_mb");
 
-      // Extract body B[ng_body][ng_body]
-      double body_tr = 0.0;
-      if (ng_body > 0) {
+    std::vector<double> h_alpha(static_cast<std::size_t>(f_chunk) * tile_max);
+    std::vector<c64> h_head(do_hw ? 3 * tile_max : 0);
+
+    const int ntrans = static_cast<int>(trans.size());
+    for (int freq0 = 0; freq0 < nfreq_total; freq0 += f_chunk) {
+      const int freq_len = std::min(f_chunk, nfreq_total - freq0);
+      ArenaScope fscope(ar);
+      c64* Q_chunk = ar.alloc_zero<c64>(static_cast<i64>(freq_len) * mat_elems);
+      double* d_alpha = ar.alloc<double>(static_cast<i64>(freq_len) * tile_max);
+
+      int t_cursor = 0;
+      while (t_cursor < ntrans) {
+        const int t_start = t_cursor;
+        const int t_end = std::min(ntrans, t_start + tile_max);
+        const int tile_len = t_end - t_start;
+
+        // Fill head rows and frequency weights for this tile on host
+        for (int i = 0; i < tile_len; ++i) {
+          const TransDesc& td = trans[t_start + i];
+          if (do_hw) {
+            for (int a = 0; a < 3; ++a) h_head[3 * i + a] = td.head[a];
+          }
+          for (int iw_loc = 0; iw_loc < freq_len; ++iw_loc) {
+            const int iw = freq0 + iw_loc;
+            if (iw < opt.nomega) {
+              const double w = omegas[iw];
+              h_alpha[static_cast<std::size_t>(iw_loc) * tile_len + i] =
+                  td.df * td.delta / (td.delta * td.delta + w * w);
+            } else {
+              h_alpha[static_cast<std::size_t>(iw_loc) * tile_len + i] = td.df / td.delta;
+            }
+          }
+        }
+        dev.upload(d_alpha, h_alpha.data(), static_cast<std::size_t>(freq_len) * tile_len * sizeof(double));
         if (do_hw) {
-          parallel_for(dev, static_cast<i64>(ng_body) * ng_body, [=] __device__(i64 p) {
-            const i64 r = p % ng_body, c = p / ng_body;
-            const c64 v = Q_iw[(c + 3) * nrows + (r + 3)];
-            B_work[p] = v;
-            IB_work[p] = (r == c) ? c64{1.0 + v.re, 0.0} : v;
+          dev.upload(d_head_tile, h_head.data(), 3LL * tile_len * sizeof(c64));
+          parallel_for(dev, 3LL * tile_len, [=] __device__(i64 p) {
+            const i64 a = p % 3, col = p / 3;
+            M_tile[col * nrows + a] = d_head_tile[p];
           });
-        } else {
-          dev.copy(B_work, Q_iw, static_cast<std::size_t>(ng_body) * ng_body * sizeof(c64));
         }
-        if (!is_static) {
-          dense_solver::eigvals(dev, B_work, ng_body, d_evals, false);
-          dev.download(h_evals.data(), d_evals, ng_body * sizeof(double));
-          for (double lam : h_evals) body_tr += log1p_minus_x(lam);
-          res.drpa_body += q_weight * w_omegas[iw] * body_tr;
+
+        // Fill body rows of M_tile in contiguous runs sharing (spin, k, target, sign, n)
+        if (ng_body > 0) {
+          int i = 0;
+          while (i < tile_len) {
+            const TransDesc& td0 = trans[t_start + i];
+            int run = 1;
+            while (i + run < tile_len && run < wf.batch()) {
+              const TransDesc& td1 = trans[t_start + i + run];
+              if (td1.spin != td0.spin || td1.k != td0.k || td1.target != td0.target ||
+                  td1.sign != td0.sign || td1.n != td0.n || td1.m != td0.m + run)
+                break;
+              ++run;
+            }
+            const ChanInfo& ci = (td0.sign > 0 ? ch_plus : ch_minus)[td0.k];
+            const int f0 = ci.fold[0], f1 = ci.fold[1], f2 = ci.fold[2];
+            const int lo0 = ci.lo[0], lo1 = ci.lo[1], lo2 = ci.lo[2];
+            const int hi0 = ci.hi[0], hi1 = ci.hi[1], hi2 = ci.hi[2];
+            const int sgn = td0.sign;
+            const c64* psi_s = psi + static_cast<i64>(td0.spin) * nk * sw_solver;
+
+            if (real_gamma) {
+              const double* u_left = nullptr;
+              const double* u_right = nullptr;
+              if (cache_all_orbs) {
+                const auto* base = static_cast<const double*>(orb_cache);
+                u_left = base + ((static_cast<i64>(td0.spin) * nk + td0.k) * active_bands + (td0.n - opt.ncore)) * nf;
+                u_right = base + ((static_cast<i64>(td0.spin) * nk + td0.target) * active_bands + (td0.m - opt.ncore)) * nf;
+              } else {
+                exchange_orbitals<double>(dev, wf, psi_s, nb, td0.k, td0.n, 1, static_cast<double*>(scratch_occ));
+                exchange_orbitals<double>(dev, wf, psi_s, nb, td0.target, td0.m, run, static_cast<double*>(scratch_vir));
+                u_left = static_cast<const double*>(scratch_occ);
+                u_right = static_cast<const double*>(scratch_vir);
+              }
+              exchange_products<double>(dev, wf, u_left, u_right, run, false);
+              const c64* box = wf.buffer();
+              parallel_for(dev, static_cast<i64>(run) * ng_body, [=] __device__(i64 t) {
+                const i64 g = t % ng_body;
+                const int b_idx = static_cast<int>(t / ng_body);
+                const int m0 = d_miller[3 * g], m1 = d_miller[3 * g + 1], m2 = d_miller[3 * g + 2];
+                const bool inside = (m0 >= lo0 && m0 <= hi0 && m1 >= lo1 && m1 <= hi1 && m2 >= lo2 && m2 <= hi2);
+                c64 val{0.0, 0.0};
+                if (inside) {
+                  const int r0 = m0 < 0 ? m0 + d0 : m0;
+                  const int r1 = m1 < 0 ? m1 + d1 : m1;
+                  const int r2 = m2 < 0 ? m2 + d2 : m2;
+                  const int o0 = m0 > 0 ? d0 - m0 : -m0;
+                  const int o1 = m1 > 0 ? d1 - m1 : -m1;
+                  const int o2 = m2 > 0 ? d2 - m2 : -m2;
+                  const i64 idx = (static_cast<i64>(r0) * d1 + r1) * d2 + r2;
+                  const i64 opp = (static_cast<i64>(o0) * d1 + o1) * d2 + o2;
+                  const c64* bx = box + (b_idx / 2) * nf;
+                  const c64 a = bx[idx], b = bx[opp];
+                  val = (b_idx & 1) ? c64{(a.im + b.im) * 0.5, (b.re - a.re) * 0.5}
+                                    : c64{(a.re + b.re) * 0.5, (a.im - b.im) * 0.5};
+                  val = val * d_gain[g];
+                }
+                M_tile[static_cast<i64>(i + b_idx) * nrows + head_rows + g] = val;
+              });
+            } else {
+              const c64* u_left = nullptr;
+              const c64* u_right = nullptr;
+              if (cache_all_orbs) {
+                const auto* base = static_cast<const c64*>(orb_cache);
+                u_left = base + ((static_cast<i64>(td0.spin) * nk + td0.k) * active_bands + (td0.n - opt.ncore)) * nf;
+                u_right = base + ((static_cast<i64>(td0.spin) * nk + td0.target) * active_bands + (td0.m - opt.ncore)) * nf;
+              } else {
+                exchange_orbitals<c64>(dev, wf, psi_s, nb, td0.k, td0.n, 1, static_cast<c64*>(scratch_occ));
+                exchange_orbitals<c64>(dev, wf, psi_s, nb, td0.target, td0.m, run, static_cast<c64*>(scratch_vir));
+                u_left = static_cast<const c64*>(scratch_occ);
+                u_right = static_cast<const c64*>(scratch_vir);
+              }
+              exchange_products<c64>(dev, wf, u_left, u_right, run, false);
+              const c64* box = wf.buffer();
+              parallel_for(dev, static_cast<i64>(run) * ng_body, [=] __device__(i64 t) {
+                const i64 g = t % ng_body;
+                const int b_idx = static_cast<int>(t / ng_body);
+                const int m0 = sgn * d_miller[3 * g] - f0;
+                const int m1 = sgn * d_miller[3 * g + 1] - f1;
+                const int m2 = sgn * d_miller[3 * g + 2] - f2;
+                const bool inside = (m0 >= lo0 && m0 <= hi0 && m1 >= lo1 && m1 <= hi1 && m2 >= lo2 && m2 <= hi2);
+                c64 val{0.0, 0.0};
+                if (inside) {
+                  const int r0 = (m0 % d0 + d0) % d0;
+                  const int r1 = (m1 % d1 + d1) % d1;
+                  const int r2 = (m2 % d2 + d2) % d2;
+                  const i64 idx = (static_cast<i64>(r0) * d1 + r1) * d2 + r2;
+                  val = box[b_idx * nf + idx] * d_gain[g];
+                  if (sgn < 0) val = conj(val);
+                }
+                M_tile[static_cast<i64>(i + b_idx) * nrows + head_rows + g] = val;
+              });
+            }
+            i += run;
+          }
         }
+
+        // Accumulate Q[iw] += M_tile * diag(alpha_iw) * M_tile^H for this frequency chunk
+        for (int iw_loc = 0; iw_loc < freq_len; ++iw_loc) {
+          const double* al = d_alpha + static_cast<i64>(iw_loc) * tile_len;
+          parallel_for(dev, static_cast<i64>(nrows) * tile_len, [=] __device__(i64 p) {
+            MW_tile[p] = M_tile[p] * al[p / nrows];
+          });
+          gemm_batched(dev, 'N', 'C', nrows, nrows, tile_len, c64{1.0, 0.0},
+                       MW_tile, nrows, 0, M_tile, nrows, 0,
+                       c64{1.0, 0.0}, Q_chunk + static_cast<i64>(iw_loc) * mat_elems, nrows, 0, 1);
+        }
+        t_cursor = t_end;
       }
 
-      if (do_hw) {
-        // Download 3x3 head H from top-left of Q_iw
-        c64 h_head3[9]{};
-        for (int c = 0; c < 3; ++c) {
-          dev.download(h_head3 + 3 * c, Q_iw + c * nrows, 3 * sizeof(c64));
-        }
-        double H[3][3], A[3][3];
-        for (int r = 0; r < 3; ++r)
-          for (int c = 0; c < 3; ++c) H[r][c] = A[r][c] = 0.5 * (h_head3[c * 3 + r].re + h_head3[r * 3 + c].re);
+      // Evaluate Tr[log(I + Q) - Q] per frequency in this chunk
+      for (int iw_loc = 0; iw_loc < freq_len; ++iw_loc) {
+        const int iw = freq0 + iw_loc;
+        const c64* Q_iw = Q_chunk + static_cast<i64>(iw_loc) * mat_elems;
+        const bool is_static = (iw == opt.nomega);
 
+        // Extract body B[ng_body][ng_body]
+        double body_tr = 0.0;
         if (ng_body > 0) {
-          // Local-field wing correction: L = W (I + B)^{-1} W^H, W is 3 x ng_body
-          parallel_for(dev, 3LL * ng_body, [=] __device__(i64 p) {
-            const i64 a = p % 3, g = p / 3;
-            W_work[p] = Q_iw[(g + 3) * nrows + a];
-          });
-          LDFT_REQUIRE(dense_solver::potrf_batched(dev, IB_work, ng_body, 1) == 0,
-                       "periodic G-space RPA: Cholesky failed for I + B at q = 0");
-          trsm_right_upper_batched(dev, IB_work, ng_body, ng_body, 0, W_work, 3, 3, 0, 1);
-          gemm_batched(dev, 'N', 'C', 3, 3, ng_body, c64{1.0, 0.0}, W_work, 3, 0,
-                       W_work, 3, 0, c64{0.0, 0.0}, L_work, 3, 0, 1);
-          c64 h_L[9]{};
-          dev.download(h_L, L_work, 9 * sizeof(c64));
-          for (int r = 0; r < 3; ++r)
-            for (int c = 0; c < 3; ++c) A[r][c] -= 0.5 * (h_L[c * 3 + r].re + h_L[r * 3 + c].re);
+          if (do_hw) {
+            parallel_for(dev, static_cast<i64>(ng_body) * ng_body, [=] __device__(i64 p) {
+              const i64 r = p % ng_body, c = p / ng_body;
+              const c64 v = Q_iw[(c + 3) * nrows + (r + 3)];
+              B_work[p] = v;
+              IB_work[p] = (r == c) ? c64{1.0 + v.re, 0.0} : v;
+            });
+          } else {
+            dev.copy(B_work, Q_iw, static_cast<std::size_t>(ng_body) * ng_body * sizeof(c64));
+          }
+          if (!is_static) {
+            dense_solver::eigvals(dev, B_work, ng_body, d_evals, false);
+            dev.download(h_evals.data(), d_evals, ng_body * sizeof(double));
+            for (double lam : h_evals) body_tr += log1p_minus_x(lam);
+            res.drpa_body += q_weight * w_omegas[iw] * body_tr;
+          }
         }
 
-        if (is_static) {
-          for (int a = 0; a < 3; ++a) res.eps_inf[a] = 1.0 + A[a][a];
-        } else {
-          const double inv_w2 = 1.0 / (omegas[iw] * omegas[iw]);
-          double hw_avg = 0.0;
-          for (const auto& dir : kLebedev26) {
-            const double qv[3] = {dir.x, dir.y, dir.z};
-            double qAq = 0.0, qHq = 0.0, qDq = 0.0;
-            for (int r = 0; r < 3; ++r)
-              for (int c = 0; c < 3; ++c) {
-                const double p = qv[r] * qv[c];
-                qAq += p * A[r][c];
-                qHq += p * H[r][c];
-                qDq += p * omega_p2[r][c];
-              }
-            const double xA = std::max(0.0, qAq + qDq * inv_w2);
-            const double xH = std::max(0.0, qHq + qDq * inv_w2);
-            // log1p(xA) - xH = (log1p(xA) - xA) + (xA - xH) avoids cancellation when xA, xH << 1
-            hw_avg += dir.w * (log1p_minus_x(xA) + (xA - xH));
+        if (do_hw) {
+          // Download 3x3 head H from top-left of Q_iw
+          c64 h_head3[9]{};
+          for (int c = 0; c < 3; ++c) {
+            dev.download(h_head3 + 3 * c, Q_iw + c * nrows, 3 * sizeof(c64));
           }
-          res.drpa_head_wings += q_weight * w_omegas[iw] * hw_avg;
+          double H[3][3], A[3][3];
+          for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c) H[r][c] = A[r][c] = 0.5 * (h_head3[c * 3 + r].re + h_head3[r * 3 + c].re);
+
+          if (ng_body > 0) {
+            // Local-field wing correction: L = W (I + B)^{-1} W^H, W is 3 x ng_body
+            parallel_for(dev, 3LL * ng_body, [=] __device__(i64 p) {
+              const i64 a = p % 3, g = p / 3;
+              W_work[p] = Q_iw[(g + 3) * nrows + a];
+            });
+            LDFT_REQUIRE(dense_solver::potrf_batched(dev, IB_work, ng_body, 1) == 0,
+                         "periodic G-space RPA: Cholesky failed for I + B at q = 0");
+            trsm_right_upper_batched(dev, IB_work, ng_body, ng_body, 0, W_work, 3, 3, 0, 1);
+            gemm_batched(dev, 'N', 'C', 3, 3, ng_body, c64{1.0, 0.0}, W_work, 3, 0,
+                         W_work, 3, 0, c64{0.0, 0.0}, L_work, 3, 0, 1);
+            c64 h_L[9]{};
+            dev.download(h_L, L_work, 9 * sizeof(c64));
+            for (int r = 0; r < 3; ++r)
+              for (int c = 0; c < 3; ++c) A[r][c] -= 0.5 * (h_L[c * 3 + r].re + h_L[r * 3 + c].re);
+          }
+
+          if (is_static) {
+            for (int a = 0; a < 3; ++a) res.eps_inf[a] = 1.0 + A[a][a];
+          } else {
+            const double inv_w2 = 1.0 / (omegas[iw] * omegas[iw]);
+            double hw_avg = 0.0;
+            for (const auto& dir : kLebedev26) {
+              const double qv[3] = {dir.x, dir.y, dir.z};
+              double qAq = 0.0, qHq = 0.0, qDq = 0.0;
+              for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c) {
+                  const double p = qv[r] * qv[c];
+                  qAq += p * A[r][c];
+                  qHq += p * H[r][c];
+                  qDq += p * omega_p2[r][c];
+                }
+              const double xA = std::max(0.0, qAq + qDq * inv_w2);
+              const double xH = std::max(0.0, qHq + qDq * inv_w2);
+              // log1p(xA) - xH = (log1p(xA) - xA) + (xA - xH) avoids cancellation when xA, xH << 1
+              hw_avg += dir.w * (log1p_minus_x(xA) + (xA - xH));
+            }
+            res.drpa_head_wings += q_weight * w_omegas[iw] * hw_avg;
+          }
         }
       }
     }

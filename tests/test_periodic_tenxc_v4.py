@@ -177,3 +177,17 @@ def test_periodic_rvv10_and_hankel_kernel():
     assert all(np.isfinite(x) for x in (e6, e12, e16))
     # Larger b damps short-range attraction more strongly => e16 > e12 > e6 (Wait: check sign of beta - double!)
     assert abs(e12 - e6) > 1e-4
+
+
+def test_gamma_repeated_calls_with_head_wings():
+    """Repeated tenxc_v4 calls on a real-Gamma System with include_head_wings=True must keep
+    s.ensure_full() tables live across ArenaScope pops (regression test for Gamma Ar atom)."""
+    s = _si_system(kmesh=(1, 1, 1), ecut=14.0, nbands=10, nspin=1, gamma=True)
+    r_frz = s.tenxc_v4(orbital_space="frozen", max_iter=1, include_head_wings=True, include_exx_velocity=False)
+    r_bnd = s.tenxc_v4(orbital_space="bands", max_iter=20, etol=1e-7, gtol=1e-5,
+                       include_head_wings=True, include_exx_velocity=True)
+    r_pw = s.tenxc_v4(orbital_space="pw", max_iter=20, etol=1e-7, gtol=1e-5,
+                      include_head_wings=True, include_exx_velocity=True)
+    assert all(np.isfinite(r["e_tot"]) for r in (r_frz, r_bnd, r_pw))
+    assert r_pw["e_tot"] <= r_bnd["e_tot"] + 1e-4
+    assert r_frz["eps_inf"][0] > r_pw["eps_inf"][0] > 1.5
