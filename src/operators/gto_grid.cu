@@ -169,6 +169,12 @@ __device__ inline void xc_eval(GtoXc xc, double rho, double sigma, double tau, d
   } else if (xc.kind == kGtoSrR2Scan) {
     xcg_sr_r2scan_x(rho, sigma, tau, xc.omega, ex, dx, sx, tx);
     xcg_sr_r2scan_c(rho, sigma, tau, xc.omega, 0.0, ec, dc, sc, tc);
+  } else if (xc.kind == kGtoSrR2ScanItyhDrpa) {
+    xcg_sr_r2scan_x_ityh(rho, sigma, tau, xc.omega, ex, dx, sx, tx);
+    xcg_sr_r2scan_c(rho, sigma, tau, xc.omega, 1.0, ec, dc, sc, tc);
+  } else if (xc.kind == kGtoSrR2ScanItyh) {
+    xcg_sr_r2scan_x_ityh(rho, sigma, tau, xc.omega, ex, dx, sx, tx);
+    xcg_sr_r2scan_c(rho, sigma, tau, xc.omega, 0.0, ec, dc, sc, tc);
   }
   e = xc.x_scale * ex + xc.c_scale * ec;
   vr = xc.x_scale * dx + xc.c_scale * dc;
@@ -195,6 +201,8 @@ __device__ inline void xc_eval_x_channel(GtoXc xc, double r2, double s4, double 
     xcg_sr_r2scan_x(r2, s4, t2, 0.0, ex, dx, sx, tx);
   } else if (xc.kind == kGtoSrR2ScanDrpa || xc.kind == kGtoSrR2Scan) {
     xcg_sr_r2scan_x(r2, s4, t2, xc.omega, ex, dx, sx, tx);
+  } else if (xc.kind == kGtoSrR2ScanItyhDrpa || xc.kind == kGtoSrR2ScanItyh) {
+    xcg_sr_r2scan_x_ityh(r2, s4, t2, xc.omega, ex, dx, sx, tx);
   }
 }
 
@@ -251,9 +259,9 @@ __device__ inline void xc_eval_uks(GtoXc xc, double ra, double rb, double saa, d
       xcg_sr_lda_c_uks(ra, rb, xc.omega, 1.0, ec, dca, dcb);
     } else if (xc.kind == kGtoR2Scan) {
       xcg_sr_r2scan_c_uks(ra, rb, st, ta + tb, 0.0, 0.0, ec, dca, dcb, dsc, dtc);
-    } else if (xc.kind == kGtoSrR2ScanDrpa) {
+    } else if (xc.kind == kGtoSrR2ScanDrpa || xc.kind == kGtoSrR2ScanItyhDrpa) {
       xcg_sr_r2scan_c_uks(ra, rb, st, ta + tb, xc.omega, 1.0, ec, dca, dcb, dsc, dtc);
-    } else if (xc.kind == kGtoSrR2Scan) {
+    } else if (xc.kind == kGtoSrR2Scan || xc.kind == kGtoSrR2ScanItyh) {
       xcg_sr_r2scan_c_uks(ra, rb, st, ta + tb, xc.omega, 0.0, ec, dca, dcb, dsc, dtc);
     }
   }
@@ -925,6 +933,223 @@ std::pair<double, double> GtoGrid::vxc_uks(const GtoXc& xc, const double* xa, co
     vb[i] = ab[i] + ab[t];
   });
   return {exc, nel};
+}
+
+namespace {
+
+constexpr int kVv10Tile = 128;
+
+// Tiled O(N_act^2) GPU kernel for Vydrov & Van Voorhis (J. Chem. Phys. 133, 244103 (2010)) VV10 nonlocal
+// correlation: accumulates F_i = sum_j w_j rho_j Phi_ij, U_i = sum_j w_j rho_j dPhi_ij/dg_i,
+// and W_i = sum_j w_j rho_j R_ij^2 dPhi_ij/dg_i.
+__global__ void vv10_pair_kernel(int nact, const double* __restrict__ ax, const double* __restrict__ ay,
+                                 const double* __restrict__ az, const double* __restrict__ awrho,
+                                 const double* __restrict__ aw0, const double* __restrict__ akap,
+                                 double* __restrict__ out_F, double* __restrict__ out_U, double* __restrict__ out_W) {
+  __shared__ double sx[kVv10Tile], sy[kVv10Tile], sz[kVv10Tile];
+  __shared__ double swr[kVv10Tile], sw0[kVv10Tile], skap[kVv10Tile];
+  const int i = blockIdx.x * kVv10Tile + threadIdx.x;
+  const bool valid = (i < nact);
+  double xi = 0.0, yi = 0.0, zi = 0.0, w0i = 1.0, kapi = 1.0;
+  if (valid) {
+    xi = ax[i];
+    yi = ay[i];
+    zi = az[i];
+    w0i = aw0[i];
+    kapi = akap[i];
+  }
+  double Fi = 0.0, Ui = 0.0, Wi = 0.0;
+  for (int base = 0; base < nact; base += kVv10Tile) {
+    const int jg = base + threadIdx.x;
+    if (jg < nact) {
+      sx[threadIdx.x] = ax[jg];
+      sy[threadIdx.x] = ay[jg];
+      sz[threadIdx.x] = az[jg];
+      swr[threadIdx.x] = awrho[jg];
+      sw0[threadIdx.x] = aw0[jg];
+      skap[threadIdx.x] = akap[jg];
+    }
+    __syncthreads();
+    if (valid) {
+      const int lim = (nact - base < kVv10Tile) ? (nact - base) : kVv10Tile;
+      for (int j = 0; j < lim; ++j) {
+        const double dx = xi - sx[j];
+        const double dy = yi - sy[j];
+        const double dz = zi - sz[j];
+        const double r2 = dx * dx + dy * dy + dz * dz;
+        const double gi = w0i * r2 + kapi;
+        const double gj = sw0[j] * r2 + skap[j];
+        const double inv_gi = 1.0 / gi;
+        const double inv_sum = 1.0 / (gi + gj);
+        const double wphi = swr[j] * (-1.5 * inv_gi * inv_sum / gj);
+        Fi += wphi;
+        const double dgi = -wphi * (inv_gi + inv_sum);
+        Ui += dgi;
+        Wi += r2 * dgi;
+      }
+    }
+    __syncthreads();
+  }
+  if (valid) {
+    out_F[i] = Fi;
+    out_U[i] = Ui;
+    out_W[i] = Wi;
+  }
+}
+
+}  // namespace
+
+std::pair<double, double> GtoGrid::vv10(double b, double c_param, const double* xf, const double* yf, int ncol,
+                                        double* v) {
+  auto& ar = dev_.arena();
+  ArenaScope sc(ar);
+  const int nb = block_, nao = nao_, nm = nact_max_, N = npoints_;
+  const i64 nn = static_cast<i64>(nao) * nao;
+  if (ncol == 0 || N == 0) {
+    parallel_for(dev_, nn, [=] __device__(i64 i) { v[i] = 0.0; });
+    return {0.0, 0.0};
+  }
+  double* phi_s = ar.alloc<double>(4LL * nb * nm);
+  double* xs = ar.alloc<double>(static_cast<i64>(nm) * ncol);
+  double* px = ar.alloc<double>(4LL * nb * ncol);
+  double* py = yf != xf ? ar.alloc<double>(4LL * nb * ncol) : px;
+  double* rho_all = ar.alloc<double>(N);
+  double* gx_all = ar.alloc<double>(N);
+  double* gy_all = ar.alloc<double>(N);
+  double* gz_all = ar.alloc<double>(N);
+
+  // Pass 1: evaluate total density and gradient across all chunks
+  for (int ch = 0; ch < static_cast<int>(chunks_.size()); ++ch) {
+    const int n = chunks_[ch].n, na = chunks_[ch].na, p0 = chunks_[ch].p0;
+    if (na == 0) {
+      parallel_for(dev_, n, [=] __device__(i64 g) {
+        rho_all[p0 + g] = 0.0;
+        gx_all[p0 + g] = gy_all[p0 + g] = gz_all[p0 + g] = 0.0;
+      });
+      continue;
+    }
+    const i64 ld = 4LL * n;
+    const double* phi = ao(ch, phi_s);
+    gather_rows(ch, xf, ncol, xs);
+    skinny_gemm(dev_, static_cast<int>(ld), na, ncol, phi, ld, xs, na, px, ld);
+    if (yf != xf) {
+      gather_rows(ch, yf, ncol, xs);
+      skinny_gemm(dev_, static_cast<int>(ld), na, ncol, phi, ld, xs, na, py, ld);
+    }
+    parallel_for(dev_, n, [=] __device__(i64 g) {
+      double r = 0.0, gx = 0.0, gy = 0.0, gz = 0.0;
+      for (int k = 0; k < ncol; ++k) {
+        const double* xk = px + k * ld;
+        const double* yk = py + k * ld;
+        const double x0 = xk[g], y0 = yk[g];
+        r += x0 * y0;
+        gx += xk[n + g] * y0 + x0 * yk[n + g];
+        gy += xk[2 * n + g] * y0 + x0 * yk[2 * n + g];
+        gz += xk[3 * n + g] * y0 + x0 * yk[3 * n + g];
+      }
+      rho_all[p0 + g] = r;
+      gx_all[p0 + g] = gx;
+      gy_all[p0 + g] = gy;
+      gz_all[p0 + g] = gz;
+    });
+  }
+
+  // Pass 2: compact active grid points (rho > 1e-10 and |w| > 1e-15) and run tiled VV10 kernel
+  constexpr double kPi = 3.14159265358979323846;
+  constexpr double kFourPiOver3 = 4.0 * kPi / 3.0;
+  const double kap_fac = b * 1.5 * kPi * std::pow(1.0 / (9.0 * kPi), 1.0 / 6.0);
+  const double beta = (1.0 / 32.0) * std::pow(3.0 / (b * b), 0.75);
+
+  int* d_nact = ar.alloc_zero<int>(1);
+  int* act_orig = ar.alloc<int>(N);
+  double* ax = ar.alloc<double>(N);
+  double* ay = ar.alloc<double>(N);
+  double* az = ar.alloc<double>(N);
+  double* awrho = ar.alloc<double>(N);
+  double* aw0 = ar.alloc<double>(N);
+  double* akap = ar.alloc<double>(N);
+  const double* pts = points_;
+  parallel_for(dev_, N, [=] __device__(i64 g) {
+    const double r = rho_all[g];
+    const double w = pts[4 * g + 3];
+    if (r <= 1e-10 || fabs(w) <= 1e-15) return;
+    const double gx = gx_all[g], gy = gy_all[g], gz = gz_all[g];
+    const double sig = gx * gx + gy * gy + gz * gz;
+    const double r2 = r * r;
+    const double wg2 = c_param * (sig / r2) * (sig / r2);
+    const double w0 = sqrt(wg2 + kFourPiOver3 * r);
+    const double kap = kap_fac * pow(r, 1.0 / 6.0);
+    const int idx = atomicAdd(d_nact, 1);
+    act_orig[idx] = static_cast<int>(g);
+    ax[idx] = pts[4 * g];
+    ay[idx] = pts[4 * g + 1];
+    az[idx] = pts[4 * g + 2];
+    awrho[idx] = w * r;
+    aw0[idx] = w0;
+    akap[idx] = kap;
+  });
+  int nact = 0;
+  dev_.download(&nact, d_nact, sizeof(int));
+
+  double* pv_all = ar.alloc_zero<double>(4LL * N);
+  double* ew_all = ar.alloc_zero<double>(N);
+  if (nact > 0) {
+    double* out_F = ar.alloc<double>(nact);
+    double* out_U = ar.alloc<double>(nact);
+    double* out_W = ar.alloc<double>(nact);
+    const int blocks = (nact + kVv10Tile - 1) / kVv10Tile;
+    vv10_pair_kernel<<<blocks, kVv10Tile, 0, dev_.stream()>>>(nact, ax, ay, az, awrho, aw0, akap, out_F, out_U, out_W);
+    LDFT_CUDA(gpuGetLastError());
+    parallel_for(dev_, nact, [=] __device__(i64 idx) {
+      const i64 g = act_orig[idx];
+      const double r = rho_all[g];
+      const double gx = gx_all[g], gy = gy_all[g], gz = gz_all[g];
+      const double sig = gx * gx + gy * gy + gz * gz;
+      const double w = pts[4 * g + 3];
+      const double w0 = aw0[idx], kap = akap[idx];
+      const double Fi = out_F[idx], Ui = out_U[idx], Wi = out_W[idx];
+      const double r2 = r * r, r4 = r2 * r2;
+      const double dkap_dr = kap / (6.0 * r);
+      const double dw0_dr = (kFourPiOver3 - 4.0 * c_param * sig * sig / (r4 * r)) / (2.0 * w0);
+      const double dw0_ds = (c_param * sig) / (w0 * r4);
+      const double vrho = beta + Fi + r * (dkap_dr * Ui + dw0_dr * Wi);
+      const double vsig = r * dw0_ds * Wi;
+      pv_all[g] = w * vrho;
+      pv_all[N + g] = w * 2.0 * vsig * gx;
+      pv_all[2LL * N + g] = w * 2.0 * vsig * gy;
+      pv_all[3LL * N + g] = w * 2.0 * vsig * gz;
+      ew_all[g] = w * r * (beta + 0.5 * Fi);
+    });
+  }
+
+  // Pass 3: assemble AO potential matrix V_mn and reduce energy / electron count
+  double* wbuf = ar.alloc<double>(static_cast<i64>(nb) * nm);
+  double* sub = ar.alloc<double>(static_cast<i64>(nm) * nm);
+  double* acc = ar.alloc_zero<double>(nn);
+  for (int ch = 0; ch < static_cast<int>(chunks_.size()); ++ch) {
+    const int n = chunks_[ch].n, na = chunks_[ch].na, p0 = chunks_[ch].p0;
+    if (na == 0) continue;
+    const i64 ld = 4LL * n;
+    const double* phi = ao(ch, phi_s);
+    parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
+      const i64 g = i % n, m = i / n;
+      const i64 gg = p0 + g;
+      const double* pm = phi + m * ld;
+      wbuf[i] = 0.5 * pv_all[gg] * pm[g] + pv_all[N + gg] * pm[n + g] + pv_all[2LL * N + gg] * pm[2 * n + g] +
+                pv_all[3LL * N + gg] * pm[3 * n + g];
+    });
+    gemm(dev_, 'T', 'N', na, na, n, 1.0, phi, static_cast<int>(ld), wbuf, n, 0.0, sub, na);
+    scatter_add(ch, sub, acc);
+  }
+  parallel_for(dev_, nn, [=] __device__(i64 i) {
+    const i64 r = i % nao, c = i / nao;
+    v[i] = acc[i] + acc[r * nao + c];
+  });
+  const auto totals = reduce_sum<2>(dev_, N, [=] __device__(i64 g, double* a) {
+    a[0] += ew_all[g];
+    a[1] += pts[4 * g + 3] * rho_all[g];
+  });
+  return {totals[0], totals[1]};
 }
 
 void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int ncol, double* v) {

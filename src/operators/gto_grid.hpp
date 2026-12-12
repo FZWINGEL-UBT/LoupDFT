@@ -32,12 +32,15 @@ enum GtoXcKind : int {
   kGtoSrHjsDrpa = 5,    // Lever 1: HJS wPBE short-range exchange + UEG-fitted sr-dRPA-PBE correlation
   kGtoSrHjs = 6,        // Lever 1/2: HJS wPBE short-range exchange + pure sr-PBE correlation
   kGtoR2Scan = 7,       // Full-range meta-GGA r2SCAN (Furness et al., JPCL 11, 8208 (2020))
-  kGtoSrR2ScanDrpa = 8, // TenXC-v3 meta-GGA anchor: sr-wr2SCAN exchange + UEG-fitted sr-r2SCAN-dRPA correlation
-  kGtoSrR2Scan = 9,     // TenXC-v3 meta-GGA anchor: sr-wr2SCAN exchange + pure sr-r2SCAN correlation
+  kGtoSrR2ScanDrpa = 8,     // TenXC-v3 meta-GGA anchor: sr-wr2SCAN exchange + UEG-fitted sr-r2SCAN-dRPA correlation
+  kGtoSrR2Scan = 9,         // TenXC-v3 meta-GGA anchor: sr-wr2SCAN exchange + pure sr-r2SCAN correlation
+  kGtoSrR2ScanItyhDrpa = 10,// TenXC-v4: exact ITYH sr-r2SCAN exchange + UEG-fitted sr-r2SCAN-dRPA correlation
+  kGtoSrR2ScanItyh = 11,    // TenXC-v4: exact ITYH sr-r2SCAN exchange + pure sr-r2SCAN correlation
 };
 
 LDFT_HD inline bool is_gto_mgga(int kind) {
-  return kind == kGtoR2Scan || kind == kGtoSrR2ScanDrpa || kind == kGtoSrR2Scan;
+  return kind == kGtoR2Scan || kind == kGtoSrR2ScanDrpa || kind == kGtoSrR2Scan ||
+         kind == kGtoSrR2ScanItyhDrpa || kind == kGtoSrR2ScanItyh;
 }
 struct GtoXc {
   int kind = kGtoPbe;
@@ -67,6 +70,10 @@ class GtoGrid {
   // va, vb: device nao x nao, overwritten; returns (E_xc, total_electrons). Always exact FP64.
   std::pair<double, double> vxc_uks(const GtoXc& xc, const double* xa, const double* ya, int ncola,
                                     const double* xb, const double* yb, int ncolb, double* va, double* vb);
+  // Nonlocal VV10 van der Waals correlation (Vydrov & Van Voorhis, J. Chem. Phys. 133, 244103 (2010)):
+  // total density D = X Y^T (ncol cols), parameters b > 0, C > 0; writes symmetric AO potential v (nao x nao)
+  // and returns (E_c^nl, total_electrons). Always exact FP64.
+  std::pair<double, double> vv10(double b, double c, const double* x, const double* y, int ncol, double* v);
   // vxc's V product Phi^T W in FP32 (about 1e-7 relative; early SCF cycles)
   void set_single(bool on) { single_ = on; }
   // 0: plain; 1: also store each point's potential and density (the reference); 2: V of (potential - reference)

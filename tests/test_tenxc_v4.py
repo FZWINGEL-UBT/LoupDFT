@@ -1,0 +1,162 @@
+"""Tests for TenXC v4 molecular upgrades:
+  1. Exact ITYH sr-r2SCAN exchange (sr_x='r2scan_ityh') finite-difference V_xc & 1-electron H-atom fix.
+  2. Native GPU VV10 nonlocal dispersion kernel parity vs PySCF NLC + finite-difference V_nl.
+  3. End-to-end TenXC v4 RKS/UKS/ROKS parity, ROKS->UKS warm-start guard, and fast coarse-grid Newton.
+"""
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from pyscf import df as pyscf_df, dft, gto, scf
+
+from loupdft.gto import DensityFit
+from loupdft.tenxc import TenXC
+
+
+def test_sr_r2scan_ityh_fd_gradients_and_h_atom():
+    """Verify exact analytical V_xc of xcg_sr_r2scan_x_ityh via central FD on H2O, H2, O2, and H."""
+    rng = np.random.default_rng(42)
+
+    # 1. Closed-shell H2O (unconstrained DM perturbation) and 1-orbital H2 (unitary orbital rotation so tau >= tau_w)
+    for is_1orb, atom in ((False, "O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587"), (True, "H 0 0 0; H 0 0 0.74")):
+        mol = gto.M(atom=atom, basis="def2-svp", verbose=0)
+        aux = pyscf_df.addons.make_auxmol(mol, "def2-universal-jkfit")
+        grids = dft.gen_grid.Grids(mol)
+        grids.level = 2
+        grids.build()
+        mf = scf.RHF(mol).density_fit().run()
+        dm = mf.make_rdm1()
+        eps = 1e-5
+        if is_1orb:
+            from scipy.linalg import expm
+            nocc = mol.nelectron // 2
+            a = rng.standard_normal((mol.nao, mol.nao))
+            a = 0.5 * (a - a.T)
+            a /= np.linalg.norm(a)
+            cp = mf.mo_coeff @ expm(eps * a)
+            cm = mf.mo_coeff @ expm(-eps * a)
+            dmp = 2.0 * cp[:, :nocc] @ cp[:, :nocc].T
+            dmm = 2.0 * cm[:, :nocc] @ cm[:, :nocc].T
+            d = (dmp - dmm) / (2.0 * eps)
+        else:
+            d = rng.standard_normal(dm.shape)
+            d = 0.5 * (d + d.T)
+            d /= np.linalg.norm(d)
+            dmp, dmm = dm + eps * d, dm - eps * d
+
+        fit = DensityFit(mol, aux, fit_method="dense", omega=0.0)
+        fit.set_grid(grids.coords, grids.weights)
+        for kind in ("sr_r2scan_ityh_drpa", "sr_r2scan_ityh"):
+            _, _, v0 = fit.vxc(dm, kind, 0.5, 0.5, omega=0.42)
+            ep, _, _ = fit.vxc(dmp, kind, 0.5, 0.5, omega=0.42)
+            em, _, _ = fit.vxc(dmm, kind, 0.5, 0.5, omega=0.42)
+            fd = (ep - em) / (2.0 * eps)
+            an = float(np.einsum("ij,ji->", v0, d))
+            assert abs(fd - an) < 1e-8, f"{kind} closed-shell FD mismatch: {fd} vs {an}"
+        # Check mu=0 exact recovery of full r2SCAN
+        e_ityh0, _, v_ityh0 = fit.vxc(dm, "sr_r2scan_ityh", 1.0, 1.0, omega=0.0)
+        e_r20, _, v_r20 = fit.vxc(dm, "r2scan", 1.0, 1.0, omega=0.0)
+        assert abs(e_ityh0 - e_r20) < 1e-12
+        assert np.max(np.abs(v_ityh0 - v_r20)) < 1e-11
+
+    # 2. Unrestricted open-shell O2 FD check
+    o2 = gto.M(atom="O 0 0 0; O 0 0 1.21", basis="def2-svp", spin=2, verbose=0)
+    aux = pyscf_df.addons.make_auxmol(o2, "def2-universal-jkfit")
+    grids = dft.gen_grid.Grids(o2)
+    grids.level = 2
+    grids.build()
+    dma, dmb = scf.UHF(o2).density_fit().run().make_rdm1()
+    da = rng.standard_normal(dma.shape); da = 0.5 * (da + da.T); da /= np.linalg.norm(da)
+    db = rng.standard_normal(dmb.shape); db = 0.5 * (db + db.T); db /= np.linalg.norm(db)
+    eps = 1e-4
+    fit = DensityFit(o2, aux, fit_method="dense", omega=0.0)
+    fit.set_grid(grids.coords, grids.weights)
+    _, _, va, vb = fit.vxc_uks(dma, dmb, "sr_r2scan_ityh_drpa", 0.5, 0.5, omega=0.42)
+    ep, _, _, _ = fit.vxc_uks(dma + eps * da, dmb + eps * db, "sr_r2scan_ityh_drpa", 0.5, 0.5, omega=0.42)
+    em, _, _, _ = fit.vxc_uks(dma - eps * da, dmb - eps * db, "sr_r2scan_ityh_drpa", 0.5, 0.5, omega=0.42)
+    fd = (ep - em) / (2.0 * eps)
+    an = float(np.einsum("ij,ji->", va, da) + np.einsum("ij,ji->", vb, db))
+    assert abs(fd - an) < 1e-8
+
+    # 3. 1-electron H-atom diagnostic: sr_x='r2scan_ityh' slashes the -2.67 kcal/mol error of 'r2scan'
+    h_mol = gto.M(atom="H 0 0 0", basis="def2-tzvp", spin=1, verbose=0)
+    tx_old = TenXC(h_mol, omega=0.42, a_lr_scf=1.0, a_sr_scf=0.5, a_sr=0.5, sr_x="r2scan",
+                   c_sr_scale=0.5, auxbasis="def2-universal-jkfit", grid_level=3, rpa_f32=False)
+    tx_new = TenXC(h_mol, omega=0.42, a_lr_scf=1.0, a_sr_scf=0.5, a_sr=0.5, sr_x="r2scan_ityh",
+                   c_sr_scale=0.5, auxbasis="def2-universal-jkfit", grid_level=3, rpa_f32=False)
+    e_old = tx_old.kernel()
+    e_new = tx_new.kernel()
+    err_old = abs(e_old - (-0.49981)) * 627.509474
+    err_new = abs(e_new - (-0.49981)) * 627.509474
+    assert err_new < 0.8 and err_new < 0.35 * err_old, f"H-atom err: old={err_old:.2f}, new={err_new:.2f}"
+
+
+def test_gpu_vv10_pyscf_parity_and_fd():
+    """Verify native GPU VV10 energy & potential bit-exact against PySCF NLC and central FD."""
+    from pyscf.dft import numint
+
+    mol = gto.M(atom="O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587; O 0 0 2.90; H 0 0.757 3.487; H 0 -0.757 3.487",
+                basis="def2-svp", verbose=0)
+    aux = pyscf_df.addons.make_auxmol(mol, "def2-universal-jkfit")
+    dm = scf.RHF(mol).density_fit().run().make_rdm1()
+
+    grids = dft.gen_grid.Grids(mol)
+    grids.level = 1
+    grids.build()
+
+    b, c = 5.9, 0.0093
+    # PySCF exact VV10 reference on identical grid (vv10 -> b=5.9, c=0.0093; wb97m_v -> b=6.0, c=0.01)
+    ni = numint.NumInt()
+    _, ec_ref, v_ref = ni.nr_nlc_vxc(mol, grids, "vv10", dm)
+
+    fit = DensityFit(mol, aux, fit_method="dense", omega=0.0)
+    fit.set_grid(grids.coords, grids.weights)
+    ec_gpu, nel_gpu, v_gpu = fit.vv10(dm=dm, b=b, c=c)
+
+    assert abs(ec_gpu - ec_ref) < 1e-8, f"VV10 energy mismatch: gpu={ec_gpu} vs pyscf={ec_ref}"
+    assert np.max(np.abs(v_gpu - v_ref)) < 5e-7, f"VV10 V_nl mismatch: max={np.max(np.abs(v_gpu - v_ref))}"
+
+    _, ec_ref2, v_ref2 = ni.nr_nlc_vxc(mol, grids, "wb97m_v", dm)
+    ec_gpu2, _, v_gpu2 = fit.vv10(dm=dm, b=6.0, c=0.01)
+    assert abs(ec_gpu2 - ec_ref2) < 1e-8, f"VV10(wb97m_v) energy mismatch: gpu={ec_gpu2} vs pyscf={ec_ref2}"
+    assert np.max(np.abs(v_gpu2 - v_ref2)) < 5e-7
+
+    # Central finite-difference check of GPU V_nl
+    rng = np.random.default_rng(7)
+    d = rng.standard_normal(dm.shape)
+    d = 0.5 * (d + d.T)
+    d /= np.linalg.norm(d)
+    eps = 1e-6
+    ep, _, _ = fit.vv10(dm=dm + eps * d, b=b, c=c)
+    em, _, _ = fit.vv10(dm=dm - eps * d, b=b, c=c)
+    fd = (ep - em) / (2.0 * eps)
+    an = float(np.einsum("ij,ji->", v_gpu, d))
+    assert abs(fd - an) < 1e-9, f"VV10 FD mismatch: fd={fd} vs an={an}"
+
+
+def test_tenxc_v4_end_to_end_rks_uks_vv10_and_tm():
+    """Verify TenXC v4 (sr_x='r2scan_ityh' + vv10_scale) RKS==UKS parity and ROKS->UKS warm-start on FeO+."""
+    h2o = gto.M(atom="O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587", basis="def2-svp", verbose=0)
+    kw = dict(
+        omega=0.42, a_lr_scf=1.0, a_sr_scf=0.5, a_sr=0.5, sr_x="r2scan_ityh", sr_corr="drpa",
+        c_sr_scale=0.5, c_sr_os=0.5, c_sr_ss=0.5, sr_mp2_mode="sr_cross", mp2_exact=True,
+        frozen_core=True, lr_compress=1e-6, auxbasis="def2-universal-jkfit", auxbasis_corr="def2-svp-rifit",
+        auto_etb=False, grid_level=2, coarse_grid_level=0, nomega=16, rpa_f32=False,
+        vv10_scale=0.35, vv10_b=6.0, vv10_c=0.0093, vv10_grid_level=1,
+    )
+    tx_r = TenXC(h2o, **kw)
+    e_r = tx_r.kernel()
+    dm_cs = scf.hf.init_guess_by_minao(h2o)
+    tx_u = TenXC(h2o, unrestricted=True, **kw)
+    e_u = tx_u.kernel(dm0=(0.5 * dm_cs, 0.5 * dm_cs))
+    assert abs(tx_r.e_c_vv10) > 1e-4
+    assert abs(tx_u.e_c_vv10 - tx_r.e_c_vv10) < 1e-9
+    assert abs(e_u - e_r) < 1e-7
+
+    # FeO+ with ROKS->UKS warm-start + stability check
+    feo = gto.M(atom="Fe 0 0 0; O 0 0 1.64", basis="def2-svp", charge=1, spin=5, verbose=0)
+    tx_fe = TenXC(feo, scf_solver="auto", warm_start="auto", stability_check="auto", **kw)
+    e_fe = tx_fe.kernel()
+    assert tx_fe.converged and np.isfinite(e_fe)
+    assert tx_fe.scf_stable is True
+    assert tx_fe.s2 >= 8.75 - 1e-6

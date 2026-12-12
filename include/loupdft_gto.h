@@ -125,6 +125,10 @@ int ldft_gto_vxc_rs(ldft_gto* g, int kind, double x_scale, double c_scale, doubl
 int ldft_gto_vxc_uks_rs(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* xa,
                         const double* ya, int ncola, const double* xb, const double* yb, int ncolb, double* va,
                         double* vb, double* exc, double* nelec);
+/* Nonlocal VV10 van der Waals correlation (Vydrov & Van Voorhis 2010) on the currently set grid for total
+ * density D = X Y^T (x, y: nao x ncol column-major). Writes nao x nao symmetric v, E_c^nl, and nelec. */
+int ldft_gto_vv10(ldft_gto* g, double b, double c, const double* x, const double* y, int ncol,
+                  double* v, double* ec_nl, double* nelec);
 /* TenXC.screened closed-shell target, X = sqrt(2) C_occ. Unmodified target E_xc and V_xc,
  * plus the post-SCF LR uniform-gas shift in ueg. No contribution of that shift to V_xc. */
 int ldft_gto_screened_target(ldft_gto* g, const double* x, int ncol, double* v, double* exc, double* nelec,

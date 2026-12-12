@@ -546,7 +546,7 @@ static void require_screened_fit(const ldft_gto* g, double omega) {
 static int vxc_rs(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* x,
                   const double* y, int ncol, double* v, double* exc, double* nelec, double* screened_ueg) {
   return guarded_on(g, [&] {
-    LDFT_REQUIRE(kind >= gto::kGtoLda && kind <= gto::kGtoSrR2Scan, "gto: unknown XC kind " << kind);
+    LDFT_REQUIRE(kind >= gto::kGtoLda && kind <= gto::kGtoSrR2ScanItyh, "gto: unknown XC kind " << kind);
     if (screened_ueg) require_screened_fit(g, 0.0);
     if (g->mgpu) {
       const auto r = g->mgpu->vxc({kind, x_scale, c_scale, omega}, x, y, ncol, v);
@@ -580,7 +580,7 @@ int ldft_gto_vxc_uks_rs(ldft_gto* g, int kind, double x_scale, double c_scale, d
                         const double* ya, int ncola, const double* xb, const double* yb, int ncolb, double* va,
                         double* vb, double* exc, double* nelec) {
   return guarded_on(g, [&] {
-    LDFT_REQUIRE(kind >= gto::kGtoLda && kind <= gto::kGtoSrR2Scan, "gto: unknown XC kind " << kind);
+    LDFT_REQUIRE(kind >= gto::kGtoLda && kind <= gto::kGtoSrR2ScanItyh, "gto: unknown XC kind " << kind);
     LDFT_REQUIRE(!g->mgpu, "gto: UKS XC currently requires single-GPU dense DF");
     LDFT_REQUIRE(g->grid, "gto: no grid");
     LDFT_REQUIRE(ncola >= 0 && ncolb >= 0, "gto: invalid UKS factor columns");
@@ -600,6 +600,26 @@ int ldft_gto_vxc_uks_rs(ldft_gto* g, int kind, double x_scale, double c_scale, d
     g->dev->download(va, g->d_out, nn * sizeof(double));
     g->dev->download(vb, dvb, nn * sizeof(double));
     *exc = r.first;
+    *nelec = r.second;
+  });
+}
+
+int ldft_gto_vv10(ldft_gto* g, double b, double c, const double* x, const double* y, int ncol,
+                  double* v, double* ec_nl, double* nelec) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(!g->mgpu, "gto: VV10 requires single-GPU dense DF");
+    LDFT_REQUIRE(g->grid, "gto: no grid");
+    LDFT_REQUIRE(b > 0.0 && c > 0.0 && ncol >= 0, "gto: invalid VV10 arguments");
+    const int n = g->orb.nsph;
+    const i64 nn = static_cast<i64>(n) * n;
+    ArenaScope sc(g->dev->arena());
+    double* dx = ncol > 0 ? g->dev->arena().alloc<double>(static_cast<i64>(n) * ncol) : nullptr;
+    double* dy = (ncol > 0 && y != x) ? g->dev->arena().alloc<double>(static_cast<i64>(n) * ncol) : dx;
+    if (dx) g->dev->upload(dx, x, static_cast<i64>(n) * ncol * sizeof(double));
+    if (dy && dy != dx) g->dev->upload(dy, y, static_cast<i64>(n) * ncol * sizeof(double));
+    const auto r = g->grid->vv10(b, c, dx, dy, ncol, g->d_out);
+    g->dev->download(v, g->d_out, nn * sizeof(double));
+    *ec_nl = r.first;
     *nelec = r.second;
   });
 }

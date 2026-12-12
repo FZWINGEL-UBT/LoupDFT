@@ -377,11 +377,12 @@ class TenXC:
                  level_shift: float = 0.0, scf_solver: str = "auto",
                  warm_start: str = "auto", stability_check: str | bool = "auto",
                  max_stability_follow: int = 5,
+                 vv10_scale: float = 0.0, vv10_b: float = 6.0, vv10_c: float = 0.0093, vv10_grid_level: int = 1,
                  lindep_lr: float = 1e-9, neural_xc_hook=None, verbose: bool = False, *, response_gpus=None):
         if sr_corr not in ("drpa", "sr_pbe"):
             raise ValueError(f"sr_corr must be 'drpa' or 'sr_pbe', got {sr_corr}")
-        if sr_x not in ("chg", "hjs", "r2scan"):
-            raise ValueError(f"sr_x must be 'chg', 'hjs', or 'r2scan', got {sr_x}")
+        if sr_x not in ("chg", "hjs", "r2scan", "r2scan_ityh"):
+            raise ValueError(f"sr_x must be 'chg', 'hjs', 'r2scan', or 'r2scan_ityh', got {sr_x}")
         if sr_mp2_mode not in ("sr", "sr_cross"):
             raise ValueError(f"sr_mp2_mode must be 'sr' or 'sr_cross', got {sr_mp2_mode}")
         if xring not in self._XRING_MODES:
@@ -425,6 +426,8 @@ class TenXC:
         self.rpa_f32 = bool(rpa_f32)
         if sr_x == "r2scan":
             self.sr_kind = "sr_r2scan_drpa" if sr_corr == "drpa" else "sr_r2scan"
+        elif sr_x == "r2scan_ityh":
+            self.sr_kind = "sr_r2scan_ityh_drpa" if sr_corr == "drpa" else "sr_r2scan_ityh"
         elif sr_x == "hjs":
             self.sr_kind = "sr_hjs_drpa" if sr_corr == "drpa" else "sr_hjs"
         else:
@@ -451,6 +454,11 @@ class TenXC:
         self.warm_start = warm_start
         self.stability_check = stability_check
         self.max_stability_follow = int(max_stability_follow)
+        self.vv10_scale = float(vv10_scale)
+        self.vv10_b = float(vv10_b)
+        self.vv10_c = float(vv10_c)
+        self.vv10_grid_level = int(vv10_grid_level)
+        self.e_c_vv10 = 0.0
         self.scf_stable: bool | None = None
         self.stability_follows: int = 0
         self.lindep_lr = lindep_lr
@@ -555,10 +563,31 @@ class TenXC:
 
     def _lr_sl_exchange(self, factors):
         # CAM: (1-a_sr) X_sr + (1-a_lr) (X_full-X_sr), independent of the SR fraction.
-        kind = "r2scan" if self.sr_x == "r2scan" else "pbe"
+        kind = "r2scan" if self.sr_x in ("r2scan", "r2scan_ityh") else "pbe"
         e, _, v = self.fit_j.vxc(None, kind, 1.0, 0.0, factors=factors)
         es, _, vs = self.fit_j.vxc(None, self.sr_kind, 1.0, 0.0, factors=factors, omega=self.omega)
         return e - es, v - vs
+
+    def _eval_vv10(self, factors):
+        """Evaluate scaled GPU VV10 nonlocal dispersion energy on the dedicated NLC grid."""
+        if self.vv10_scale == 0.0:
+            self.e_c_vv10 = 0.0
+            return 0.0
+        from pyscf import dft
+        if not hasattr(self, "vv10_grids") or self.vv10_grids is None:
+            g = dft.gen_grid.Grids(self.mol)
+            g.level = self.vv10_grid_level
+            g.build()
+            self.vv10_grids = g
+        prev = self._on_grid
+        try:
+            self._use_grid(self.vv10_grids)
+            ec_raw, _, _ = self.fit_j.vv10(b=self.vv10_b, c=self.vv10_c, factors=factors)
+        finally:
+            if prev is not None:
+                self._use_grid(prev)
+        self.e_c_vv10 = self.vv10_scale * float(ec_raw)
+        return self.e_c_vv10
 
     def _use_grid(self, g):
         if self._on_grid is not g:
@@ -884,6 +913,40 @@ class TenXC:
             else:
                 ea, ca = self._diag(fa)
                 eb, cb = self._diag(fb)
+        # For open-shell d/f-block UKS, lock the target crystal-field orbital occupation via brief
+        # coarse-grid Guest-Saunders ROKS pre-conditioning before releasing unconstrained alpha/beta spin.
+        if not self.restricted_open and na > nb and self.mol.spin > 0:
+            c_ro = ca.copy()
+            diis_f, diis_e = [], []
+            for _ in range(20):
+                coa_r, cob_r = c_ro[:, :na], c_ro[:, :nb]
+                dma_r = coa_r @ coa_r.T
+                dmb_r = cob_r @ cob_r.T if nb > 0 else np.zeros((nao, nao))
+                va_r, vb_r, _ = self._veff_uks(coa_r, cob_r)
+                f_eff, grad_r = self._roks_fock_and_grad(self.h + va_r, self.h + vb_r, c_ro, na, nb)
+                if grad_r < 5e-3:
+                    break
+                err_r = f_eff @ (dma_r + dmb_r) @ self.s - self.s @ (dma_r + dmb_r) @ f_eff
+                diis_f.append(f_eff)
+                diis_e.append(err_r)
+                if len(diis_f) > 6:
+                    diis_f.pop(0)
+                    diis_e.pop(0)
+                nd = len(diis_f)
+                b_m = -np.ones((nd + 1, nd + 1))
+                b_m[nd, nd] = 0.0
+                for ii in range(nd):
+                    for jj in range(nd):
+                        b_m[ii, jj] = float(np.einsum("ij,ij->", diis_e[ii], diis_e[jj]))
+                rhs = np.zeros(nd + 1)
+                rhs[nd] = -1.0
+                try:
+                    x = np.linalg.solve(b_m, rhs)[:nd]
+                    f_eff = sum(xi * fi for xi, fi in zip(x, diis_f))
+                except np.linalg.LinAlgError:
+                    pass
+                _, c_ro = self._diag(f_eff)
+            ca = cb = c_ro
         dma_out = ca[:, :na] @ ca[:, :na].T if na > 0 else np.zeros((nao, nao))
         dmb_out = cb[:, :nb] @ cb[:, :nb].T if nb > 0 else np.zeros((nao, nao))
         return dma_out, dmb_out
@@ -926,6 +989,8 @@ class TenXC:
             return acc
 
         def gpu_response(mo_coeff, mo_occ, dm1, hermi=1):
+            if tx.coarse_grids is not None and tx._on_grid is not tx.coarse_grids:
+                tx._use_grid(tx.coarse_grids)
             dm1 = np.asarray(dm1)
             single_mat = (dm1.ndim == 2)
             dm1s = [dm1] if single_mat else list(dm1)
@@ -952,7 +1017,7 @@ class TenXC:
                     _, _, vm = tx.fit_j.vxc(dm0 - eps * d1s, tx.sr_kind, 1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
                     r1 += (vp - vm) / (2.0 * eps)
                     if tx.a_lr_scf < 1.0:
-                        kind_full = "r2scan" if tx.sr_x == "r2scan" else "pbe"
+                        kind_full = "r2scan" if tx.sr_x in ("r2scan", "r2scan_ityh") else "pbe"
                         _, _, vfp = tx.fit_j.vxc(dm0 + eps * d1s, kind_full, 1.0, 0.0, omega=0.0)
                         _, _, vfm = tx.fit_j.vxc(dm0 - eps * d1s, kind_full, 1.0, 0.0, omega=0.0)
                         _, _, vsp = tx.fit_j.vxc(dm0 + eps * d1s, tx.sr_kind, 1.0, 0.0, omega=tx.omega)
@@ -1200,7 +1265,7 @@ class TenXC:
         return self.e_scf
 
     def _lr_sl_exchange_uks(self, co_a, co_b):
-        kind = "r2scan" if self.sr_x == "r2scan" else "pbe"
+        kind = "r2scan" if self.sr_x in ("r2scan", "r2scan_ityh") else "pbe"
         e, _, va, vb = self.fit_j.vxc_uks(None, None, kind, 1.0, 0.0, factors_a=co_a, factors_b=co_b, omega=0.0)
         es, _, vsa, vsb = self.fit_j.vxc_uks(None, None, self.sr_kind, 1.0, 0.0, factors_a=co_a, factors_b=co_b,
                                              omega=self.omega)
@@ -1338,6 +1403,8 @@ class TenXC:
             return acc
 
         def gpu_response(mo_coeff, mo_occ, dm1, hermi=1):
+            if tx.coarse_grids is not None and tx._on_grid is not tx.coarse_grids:
+                tx._use_grid(tx.coarse_grids)
             dm1 = np.asarray(dm1)
             single_mat = (dm1.ndim == 3)
             dm1s = [dm1] if single_mat else list(dm1)
@@ -1383,7 +1450,7 @@ class TenXC:
                     r1a += (vap - vam) / (2.0 * eps)
                     r1b += (vbp - vbm) / (2.0 * eps)
                     if tx.a_lr_scf < 1.0:
-                        kind_full = "r2scan" if tx.sr_x == "r2scan" else "pbe"
+                        kind_full = "r2scan" if tx.sr_x in ("r2scan", "r2scan_ityh") else "pbe"
                         _, _, vfap, vfbp = tx.fit_j.vxc_uks(dm0_a + eps * d1a, dm0_b + eps * d1b, kind_full,
                                                             1.0, 0.0, omega=0.0)
                         _, _, vfam, vfbm = tx.fit_j.vxc_uks(dm0_a - eps * d1a, dm0_b - eps * d1b, kind_full,
@@ -1728,6 +1795,7 @@ class TenXC:
             else:
                 self.e_c_rse, self.e_c_rse_resum = compute_rse_spin(f_rsh, self.mo_coeff, 1)
             self.timings["rse"] = time.perf_counter() - t_rse0
+            self._eval_vv10(co)
         elif self.unrestricted:
             self._run_scf_uks(dm0=dm0)
             na, nb = self.mol.nelec
@@ -1786,6 +1854,8 @@ class TenXC:
             self.e_c_rse = ra + rb
             self.e_c_rse_resum = ra_res + rb_res
             self.timings["rse"] = time.perf_counter() - t_rse0
+            tot_fac = np.hstack([co_a, co_b]) if nb > 0 else co_a
+            self._eval_vv10(tot_fac)
 
             # Frozen-core slicing per spin channel (never unfreeze core orbitals on closed-shell cations)
             if self.ncore is not None:
@@ -1801,7 +1871,7 @@ class TenXC:
                 self.e_c_os_lr = self.e_c_ss_lr = self.e_c_os_full = self.e_c_ss_full = 0.0
                 self.e_base = e_base
                 rse_used = self.e_c_rse_resum if self.rse_mode == "resum" else self.e_c_rse
-                self.e_tot = e_base + rse_used
+                self.e_tot = e_base + rse_used + self.e_c_vv10
                 self.timings["total"] = time.perf_counter() - t_all
                 return self.e_tot
 
@@ -1915,7 +1985,7 @@ class TenXC:
 
             self.e_base = e_base
             rse_used = self.e_c_rse_resum if self.rse_mode == "resum" else self.e_c_rse
-            self.e_tot = e_base + rse_used + self.e_c_drpa + self.e_c_xring + self.e_c_sr_os + self.e_c_sr_ss
+            self.e_tot = e_base + rse_used + self.e_c_drpa + self.e_c_xring + self.e_c_sr_os + self.e_c_sr_ss + self.e_c_vv10
             if not np.isfinite(self.e_tot):
                 raise FloatingPointError("TenXC UKS produced a nonfinite total energy")
             self.timings["total"] = time.perf_counter() - t_all
@@ -1931,6 +2001,7 @@ class TenXC:
 
             # Post-SCF exact CAM HF exchange (100% lr-HF + a_sr sr-HF) + short-range energy on converged orbitals
             co_s2 = co * np.sqrt(2.0)
+            self._eval_vv10(co_s2)
             dm = co_s2 @ co_s2.T
             parts = self._final_parts
             self.e_x_lr_hf = parts["e_k_lr"]
@@ -2136,7 +2207,7 @@ class TenXC:
 
         self.e_base = e_base
         rse_used = self.e_c_rse_resum if self.rse_mode == "resum" else self.e_c_rse
-        self.e_tot = e_base + rse_used + self.e_c_drpa + self.e_c_xring + self.e_c_sr_os + self.e_c_sr_ss
+        self.e_tot = e_base + rse_used + self.e_c_drpa + self.e_c_xring + self.e_c_sr_os + self.e_c_sr_ss + self.e_c_vv10
         if self._screened:
             self.e_tot += self.e_c_ueg + self.e_c_pure_sr
         if not np.isfinite(self.e_tot):

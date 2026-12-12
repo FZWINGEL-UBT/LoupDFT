@@ -608,6 +608,7 @@ class DensityFit:
     _KINDS = {
         "lda": 0, "pbe": 1, "sr_pbe_drpa": 2, "sr_pbe": 3, "sr_lda": 4,
         "sr_hjs_drpa": 5, "sr_hjs": 6, "r2scan": 7, "sr_r2scan_drpa": 8, "sr_r2scan": 9,
+        "sr_r2scan_ityh_drpa": 10, "sr_r2scan_ityh": 11,
     }
 
     def set_grid(self, coords, weights, block=0):
@@ -671,6 +672,23 @@ class DensityFit:
             _ptr(xb) if xb.shape[1] > 0 else None, _ptr(yb) if yb.shape[1] > 0 else None, ctypes.c_int(xb.shape[1]),
             _ptr(va), _ptr(vb), ctypes.byref(exc), ctypes.byref(nel)))
         return exc.value, nel.value, np.ascontiguousarray(va), np.ascontiguousarray(vb)
+
+    def vv10(self, dm=None, b=6.0, c=0.0093, factors=None):
+        """(E_c^nl, electrons, V_nl) for Vydrov-Van Voorhis (2010) VV10 nonlocal correlation on the current grid.
+
+        dm / factors specify the total spin-summed density D = D_a + D_b = X Y^T.
+        """
+        import ctypes
+
+        from ._lib import check, lib
+        x, y = self._factors(dm, factors)
+        v = np.zeros((self.nao, self.nao), order="F")
+        ec_nl, nel = ctypes.c_double(), ctypes.c_double()
+        check(lib().ldft_gto_vv10(
+            self._h, ctypes.c_double(b), ctypes.c_double(c),
+            _ptr(x) if x.shape[1] > 0 else None, _ptr(y) if y.shape[1] > 0 else None, ctypes.c_int(x.shape[1]),
+            _ptr(v), ctypes.byref(ec_nl), ctypes.byref(nel)))
+        return ec_nl.value, nel.value, np.ascontiguousarray(v)
 
     def grad_jk(self, x, hyb):
         """Nuclear-gradient pieces of E_J - hyb/4 tr(D K[D]) for D = X X^T: (h_ao (nao, 3), h_aux (naux, 3)), the
