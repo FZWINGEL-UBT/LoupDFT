@@ -25,6 +25,8 @@ TIGHT = dict(scf_etol=1e-12, scf_rtol=1e-10, scf_max_iter=120)
 CASES = {
     # norm-conserving, mixed-precision LOBPCG (the default), symmetry-reduced mesh, forces and stress
     "si_sym": (util.silicon(displace=0.02), dict(ecut=10.0, kmesh=(3, 3, 3), symmetry=True), {}),
+    # A rank owning just Gamma must not enter the Gamma-only force path and strand the other rank.
+    "si_gamma_shard": (util.silicon(displace=0.02), dict(ecut=10.0, kpts=[[0, 0, 0], [0.5, 0, 0]]), {}),
     # spin, smearing, the LDOS mixing's second density pass
     "si_spin_smeared": (util.silicon(), dict(ecut=10.0, kmesh=(2, 2, 2), nspin=2, smearing="gaussian", nbands=10),
                         {"smearing_width": 0.01, "start_mag:0": 0.3}),
@@ -244,6 +246,7 @@ def _gamma(case):
 BAND_CASES = {
     # real wavefunctions on the half sphere (two bands to a transform), mixed-precision LOBPCG
     "sio_real": ("sio", dict(gpu_split_rows=2)),
+    "sio_real_double": ("sio", dict(precision="double", gpu_split_rows=2)),
     # complex wavefunctions at Gamma
     "sio_complex": ("sio", dict(real_gamma=0, gpu_split_rows=2)),
     # spin: two channels per band range
@@ -286,8 +289,10 @@ def test_band_split_engages_gram_and_rotation_splits():
         prof_on = s.profile()
     assert "wave_gemm: split gram" in prof_on
     assert "wave_gemm: split rotate" in prof_on
+    assert "wave_gemm: split rotate partial" in prof_on
     with System(**geometry, **build, gpus=G2, gpu_split_rows=0, profile=1) as s:
         s.scf(**TIGHT)
         prof_off = s.profile()
     assert "wave_gemm: split gram" not in prof_off
     assert "wave_gemm: split rotate" not in prof_off
+    assert "wave_gemm: split rotate partial" not in prof_off

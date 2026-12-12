@@ -603,7 +603,9 @@ void System::commit_rank() {
   basis = std::make_unique<PwBasis>(lat, params.ecut, kfrac, kweight, params.fft, have_basis_cell ? &blat : nullptr,
                                     false, params.ecut_rho, kweight_sum);
   {
-    const bool at_gamma = kfrac.size() == 1 && kfrac[0][0] == 0.0 && kfrac[0][1] == 0.0 && kfrac[0][2] == 0.0;
+    // A k-point shard containing only Gamma is still part of a complex calculation. All ranks
+    // must use the same representation and participate in the wave-force and stress reductions.
+    const bool at_gamma = kfrac_all.size() == 1 && kfrac[0][0] == 0.0 && kfrac[0][1] == 0.0 && kfrac[0][2] == 0.0;
     const bool can = at_gamma && (params.eigensolver == "lobpcg" || params.eigensolver == "chefsi") &&
                      params.tau_gradient_form == 0;
     LDFT_REQUIRE(params.real_gamma != 1 || can,
@@ -637,7 +639,7 @@ void System::commit_rank() {
       // system whose largest is below any crossover seen so far (1e9 on an RTX 4000 Ada) is not measured for.
       const double largest = static_cast<double>(nbands) * nbands * 4.0 * basis->npw_pad() * (gamma_real ? 0.25 : 1.0);
       if (params.gemm_emulation_work > 0.0) dev->set_gemm_emulation_work(params.gemm_emulation_work);
-      else if (largest > 2e8) dev->calibrate_gemm_emulation();
+      else if (largest > 2e8 && (!comm || comm->rank() == 0)) dev->calibrate_gemm_emulation();
       if (comm) {  // (several GPUs: rank 0's measured crossover on every rank, so that they all round alike)
         double w = dev->gemm_emulation_work();
         comm->broadcast(&w, sizeof(w));

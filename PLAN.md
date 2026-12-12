@@ -3771,6 +3771,33 @@ immediately. `tools/mgpu_bench.py` completed all 9 runs across 1/2/4 GPUs (backe
   No distinct-card or ROCm execution evidence for these changes. The earlier `a9a30f0` offline bundle
   predates this API; use a matching library and Python tree.
 
+### 15.4 Same-node strong scaling (12 Dec 2026)
+
+Four distinct A100-SXM4-40GB cards, CUDA sm_80, NCCL 2.30.7 installed; the rank layout confirmed
+NCCL use. SCF seconds, excluding system setup. `tools/mgpu_bench.py` inputs, 15 Ha, energy and
+density tolerances 1e-9 and 1e-7. The two- and four-card columns are medians of four runs per build
+in one process, ABBA then BAAB with the build order reversed (A = `16b1ba4`, B = this change).
+The one-card B reference is a single run, not an estimate of a change to one-card performance.
+
+| Case | 1 GPU B | 2 GPUs A | 2 GPUs B | 4 GPUs A | 4 GPUs B | B, 1 → 4 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Si216 Γ | 5.132 | 3.635 | 3.647 | 2.788 | 2.735 | 1.88× |
+| Si64, 10 irreducible k-points | 6.470 | 5.242 | 5.233 | 3.843 | 3.849 | 1.68× |
+
+The four-card Γ median fell 1.9%, but the order means fell 8.3% and 0.2% respectively;
+the first A call was slow. The two-card Γ and both k-point comparisons are within 0.4%.
+No general SCF speedup established. Si216 took 11 steps on one GPU and 12 on several in
+both builds; Si64 took 10 throughout. The four-card Γ profile recorded 43 intermediate
+rotations without a gather. Dense eigensolves still took 0.697 s of 2.733 s in that profile.
+
+Quartz, 64 k-points, 25 Ha, q=0.01: one run per count, NMR alone 3.722 / 2.164 / 1.433 s on
+1 / 2 / 4 GPUs (2.60×); whole calculation 4.846 / 3.637 / 2.749 s. Across the three cases
+the largest deviation from one GPU was 3.06e-11 Ha; quartz isotropic shielding differed by
+at most 0.000300 ppm. `tests/test_multi_gpu{,_gto}.py`: 55 passed with NCCL, 19 selected
+tests passed with forced peer copies on distinct GPUs, all 55 passed with colocated peer
+ranks. These include molecular DF, COSX and NMR parity, not a molecular speed claim.
+HIP compile checks covered gfx90a, gfx942 and gfx1100; no AMD or eight-GPU runtime result.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

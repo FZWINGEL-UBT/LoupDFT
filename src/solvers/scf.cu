@@ -740,9 +740,11 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     auto eig_solve = [&] {
       EigenResult r = single ? solver32_->solve(dopt) : davidson_.solve(dopt);
       if (comm_) {
-        r.max_residual = comm_->allreduce(r.max_residual, Comm::Op::Max);
-        r.iterations = static_cast<int>(comm_->allreduce(static_cast<i64>(r.iterations), Comm::Op::Max));
-        r.converged = !comm_->any(!r.converged);
+        double status[] = {r.max_residual, static_cast<double>(r.iterations), r.converged ? 0.0 : 1.0};
+        comm_->allreduce(status, 3, Comm::Op::Max);
+        r.max_residual = status[0];
+        r.iterations = static_cast<int>(status[1]);
+        r.converged = status[2] == 0;
       }
       return r;
     };
@@ -1147,15 +1149,19 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     std::tie(res.final_residual, res.final_orthonormality) =
         output_residual(slice_ ? own_channels(res.occupations, nb) : res.occupations, pb_out, ns_out);
     if (comm_) {
-      res.final_residual = comm_->allreduce(res.final_residual, Comm::Op::Max);
-      res.final_orthonormality = comm_->allreduce(res.final_orthonormality, Comm::Op::Max);
+      double errors[] = {res.final_residual, res.final_orthonormality};
+      comm_->allreduce(errors, 2, Comm::Op::Max);
+      res.final_residual = errors[0];
+      res.final_orthonormality = errors[1];
     }
   }
   res.h_applications = ham_.napply() - napply0;
   res.graph_replays = ham_.graph_replays() - replays0;
   if (comm_) {
-    res.h_applications = comm_->allreduce(res.h_applications);
-    res.graph_replays = comm_->allreduce(res.graph_replays);
+    i64 counts[] = {res.h_applications, res.graph_replays};
+    comm_->allreduce(counts, 2);
+    res.h_applications = counts[0];
+    res.graph_replays = counts[1];
   }
   ham_.set_potential(veff_, vtau_);
   have_state_ = true;
@@ -1193,18 +1199,20 @@ void ScfDriver::set_comm(Comm* comm, const KSlice* slice, std::vector<double> kw
 
 std::vector<double> ScfDriver::gather_channels(const std::vector<double>& mine, int per) const {
   const int nall = slice_->nk_all, g = comm_->size();
-  const std::vector<double> parts = comm_->allgather(mine);  // rank by rank: [nspin][nk_q][per]
-  std::vector<double> out(static_cast<std::size_t>(nspin_) * nall * per);
+  std::vector<double> parts = comm_->allgather(mine);  // rank by rank: [nspin][nk_q][per]
+  LDFT_REQUIRE(parts.size() == static_cast<std::size_t>(nspin_) * nall * per,
+               "several GPUs: the ranks' k-point slices do not add up");
+  if (nspin_ == 1) return parts;
+  std::vector<double> out(parts.size());
   std::size_t at = 0;
   for (int q = 0; q < g; ++q) {
     const int k0 = static_cast<int>(static_cast<long long>(nall) * q / g);
     const int nq = static_cast<int>(static_cast<long long>(nall) * (q + 1) / g) - k0;
     for (int s = 0; s < nspin_; ++s)
-      for (int k = 0; k < nq; ++k, at += per)
-        std::copy(parts.begin() + at, parts.begin() + at + per,
-                  out.begin() + (static_cast<std::size_t>(s) * nall + k0 + k) * per);
+      std::copy_n(parts.begin() + at + s * nq * per, nq * per,
+                  out.begin() + (static_cast<std::size_t>(s) * nall + k0) * per);
+    at += static_cast<std::size_t>(nspin_) * nq * per;
   }
-  LDFT_REQUIRE(at == parts.size(), "several GPUs: the ranks' k-point slices do not add up");
   return out;
 }
 

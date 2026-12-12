@@ -908,16 +908,18 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     // the step V c_v and H V c_v in single precision: the next conjugate directions
     {
       ScopedTimer timer(dev_, "tail: step (single GEMM)");
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, na, one_s, w_, npw, sa, cv, mv, scv, zero_s, tp_, npw, sx, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, na, one_s, hw_, npw, sa, cv, mv, scv, zero_s, thp_, npw, sx, nks);
+      // W c_w can stay on its column owners until P c_p has been added. All images are complete
+      // before direct_update or the double Gram products read them.
+      const int next_k = have_p ? na : 0;
+      wave_rotate_term(dev_, real, npw, nb, na, one_s, w_, cv, mv, scv, zero_s, tp_, nks, next_k);
+      wave_rotate_term(dev_, real, npw, nb, na, one_s, hw_, cv, mv, scv, zero_s, thp_, nks, next_k);
       if (have_p) {
-        wave_gemm(dev_, real, 'N', 'N', npw, nb, na, one_s, p_, npw, sa, cv + na, mv, scv, one_s, tp_, npw, sx, nks);
-        wave_gemm(dev_, real, 'N', 'N', npw, nb, na, one_s, hp_, npw, sa, cv + na, mv, scv, one_s, thp_, npw, sx, nks);
+        wave_rotate_term(dev_, real, npw, nb, na, one_s, p_, cv + na, mv, scv, one_s, tp_, nks, 0);
+        wave_rotate_term(dev_, real, npw, nb, na, one_s, hp_, cv + na, mv, scv, one_s, thp_, nks, 0);
       }
       if (ov) {
-        wave_gemm(dev_, real, 'N', 'N', npw, nb, na, one_s, sw_, npw, sa, cv, mv, scv, zero_s, tsp_, npw, sx, nks);
-        if (have_p)
-          wave_gemm(dev_, real, 'N', 'N', npw, nb, na, one_s, sp_, npw, sa, cv + na, mv, scv, one_s, tsp_, npw, sx, nks);
+        wave_rotate_term(dev_, real, npw, nb, na, one_s, sw_, cv, mv, scv, zero_s, tsp_, nks, next_k);
+        if (have_p) wave_rotate_term(dev_, real, npw, nb, na, one_s, sp_, cv + na, mv, scv, one_s, tsp_, nks, 0);
       }
     }
     if (tail_gram_ >= 1 || ov) {

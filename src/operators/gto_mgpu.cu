@@ -170,14 +170,6 @@ void giao_neg_perm(Device& dev, int ns, int nocc, int pb, const Real* gt, Real* 
   });
 }
 
-void giao_antisym_vk(Device& dev, int ns, const double* tp, double* vk) {
-  const i64 nn = static_cast<i64>(ns) * ns;
-  parallel_for(dev, 3 * nn, [=] __device__(i64 i) {
-    const i64 k = i / nn, j = i % nn, a = j % ns, b = j / ns;
-    vk[i] = tp[i] - tp[k * nn + a * ns + b];
-  });
-}
-
 // Conservative shell extent (same criterion as GtoGrid / GtoSnK) for cost-balanced spatial chunk partitioning.
 double shell_extent(const Shell& s, const std::vector<double>& exps, const std::vector<double>& coefs) {
   double r = 0.0;
@@ -495,6 +487,19 @@ struct GtoMgpuRank {
     return nsmall;
   }
 
+  // W[P,Q] is zero for P < Q only with a triangular fit. p_cols is sorted even for cyclic placement.
+  int first_fitted(int q) const {
+    if (!w_lower) return 0;
+    return static_cast<int>(std::lower_bound(p_cols.begin(), p_cols.end(), q) - p_cols.begin());
+  }
+
+  // Grid XC and projected COSX produce exactly symmetric local matrices. Reuse the idle density buffer.
+  void reduce_symmetric_output() {
+    pack_block_into(*dev, d_out, orb.nsph, npair, 1, d_mat);
+    comm->reduce_device(d_mat, npair);
+    if (rank == 0) unpack_sym_j(*dev, d_mat, orb.nsph, d_out);
+  }
+
   const float* ublock32(int p0, int pb, float* scratch) {
     if (!b32_tried) {
       b32_tried = true;
@@ -666,7 +671,7 @@ void GtoMgpu::build(const std::vector<double>& w) {
       }
 
   by_cols_ = 0;
-  // Common cmax across all ranks so broadcast rounds stay in lockstep.
+  // Common cmax across all ranks so raw integral rounds stay in lockstep.
   const int g = ngpu();
   std::vector<std::size_t> rooms(g, 0);
   threads_->run([&](int r) {
@@ -703,9 +708,10 @@ void GtoMgpu::build(const std::vector<double>& w) {
 
   struct RawBlock {
     int s0, s1, c0, cb, q0, qb;
+    i64 offset = 0;
   };
   std::vector<std::vector<RawBlock>> sched(g);
-  int max_qb = 1, max_shells = 1;
+  int max_cb = 1, max_qb = 1, max_shells = 1;
   std::size_t nrounds = 0;
   for (int r = 0; r < g; ++r) {
     int s0 = s_first_[r];
@@ -716,6 +722,7 @@ void GtoMgpu::build(const std::vector<double>& w) {
       LDFT_REQUIRE(s1 > s0, "gto mgpu: arena too small for one auxiliary shell");
       const int q0 = aux_sph_off_[s0], qb = aux_sph_off_[s1] - q0;
       sched[r].push_back({s0, s1, c0, cb, q0, qb});
+      max_cb = std::max(max_cb, cb);
       max_qb = std::max(max_qb, qb);
       max_shells = std::max(max_shells, s1 - s0);
       s0 = s1;
@@ -723,22 +730,39 @@ void GtoMgpu::build(const std::vector<double>& w) {
     nrounds = std::max(nrounds, sched[r].size());
   }
 
+  // Transform x -> y -> x -> y, then pack into the now idle x. Gather a round in one collective
+  // within the former Cartesian + spherical + two packed buffers. For wider groups that exceed this
+  // bound keep streaming one source at a time; scratch never grows with the number of ranks.
+  const i64 sxc = static_cast<i64>(nco) * nco, slot = np * max_qb;
+  const i64 limit = (sxc + nn) * max_cb + 2 * slot;
+  i64 x_count = sxc * max_cb;
+  std::vector<std::vector<Comm::Segment>> segments(nrounds);
+  for (std::size_t round = 0; round < nrounds; ++round) {
+    i64 count = 0;
+    for (int src = 0; src < g; ++src) {
+      if (round >= sched[src].size()) continue;
+      RawBlock& blk = sched[src][round];
+      blk.offset = count;
+      segments[round].push_back({count * sizeof(double), np * blk.qb * sizeof(double), src});
+      count += np * blk.qb;
+    }
+    if (count > limit) segments[round].clear();
+    x_count = std::max(x_count, count > limit ? 2 * slot : count);
+  }
+
   threads_->run([&](int r) {
     GtoMgpuRank& rk = *ranks_[r];
     Device& dev = *rk.dev;
     auto& ar = dev.arena();
     ArenaScope sc(ar);
-    const i64 sxc = static_cast<i64>(nco) * nco;
-    double* x = ar.alloc<double>(sxc * cmax);
-    double* y = ar.alloc<double>(static_cast<i64>(nco) * ns * cmax);
-    double* z = ar.alloc<double>(nn * cmax);
-    double* my_raw = ar.alloc<double>(np * max_qb);
-    double* recv_raw = ar.alloc<double>(np * max_qb);
+    double* x = ar.alloc<double>(x_count);
+    double* y = ar.alloc<double>(static_cast<i64>(nco) * ns * max_cb);
     Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(rk.pairs.size()) * max_shells + 1);
     std::vector<Triple> tr;
     const bool need_zero = rk.pairs.size() < static_cast<std::size_t>(rk.orb.nshell) * (rk.orb.nshell + 1) / 2;
 
     for (std::size_t round = 0; round < nrounds; ++round) {
+      const bool gather = !segments[round].empty();
       // Phase 1: all ranks evaluate their own 3c Rys block in parallel.
       if (round < sched[r].size()) {
         const RawBlock& blk = sched[r][round];
@@ -747,27 +771,22 @@ void GtoMgpu::build(const std::vector<double>& w) {
         if (need_zero) dev.zero(x, static_cast<std::size_t>(sxc) * blk.cb * sizeof(double));
         coulomb_3c(dev, rk.orb.shells, rk.orb.exps, rk.orb.coefs, rk.rys, d_tr, static_cast<int>(tr.size()),
                    x - blk.c0 * sxc, 1, nco, sxc, true, nsmall);
-        orb_to_sph_run(dev, rk.orb, x, y, z, blk.cb);
-        sph_axis_run(dev, rk.aux, blk.q0, blk.qb, blk.c0, nn, 1, z, nn, 0, x, nn, 0);
-        pack_block_into(dev, x, ns, np, blk.qb, my_raw);
+        orb_to_sph_run(dev, rk.orb, x, y, x, blk.cb);
+        sph_axis_run(dev, rk.aux, blk.q0, blk.qb, blk.c0, nn, 1, x, nn, 0, y, nn, 0);
+        pack_block_into(dev, y, ns, np, blk.qb, x + (gather ? blk.offset : 0));
       }
-      // Phase 2: broadcast each rank's packed raw block and accumulate B_r += B_raw_src * W_sub_r[q0..q0+qb, :].
+      // Phase 2: even ranks with no raw block take part. Accumulate B_r in the original source order.
+      if (gather) rk.comm->allgather_device(x, segments[round]);
       for (int src = 0; src < g; ++src) {
         if (round >= sched[src].size()) continue;
         const RawBlock& blk = sched[src][round];
-        double* ptr = (r == src) ? my_raw : recv_raw;
-        rk.comm->broadcast_device(ptr, np * blk.qb, src);
-        if (rk.nloc > 0) {
-          int j0 = 0;
-          if (rk.w_lower) {
-            auto it = std::lower_bound(rk.p_cols.begin(), rk.p_cols.end(), blk.q0);
-            j0 = static_cast<int>(it - rk.p_cols.begin());
-          }
-          if (j0 < rk.nloc) {
-            gemm(dev, 'N', 'N', static_cast<int>(np), rk.nloc - j0, blk.qb, 1.0, ptr, static_cast<int>(np),
-                 rk.w_sub + blk.q0 + static_cast<i64>(j0) * nau, nau, 1.0, rk.b + static_cast<i64>(j0) * np,
-                 static_cast<int>(np));
-          }
+        double* ptr = x + (gather ? blk.offset : (r == src ? 0 : slot));
+        if (!gather) rk.comm->broadcast_device(ptr, np * blk.qb, src);
+        const int j0 = rk.first_fitted(blk.q0);
+        if (j0 < rk.nloc) {
+          gemm(dev, 'N', 'N', static_cast<int>(np), rk.nloc - j0, blk.qb, 1.0, ptr, static_cast<int>(np),
+               rk.w_sub + blk.q0 + static_cast<i64>(j0) * nau, nau, 1.0, rk.b + static_cast<i64>(j0) * np,
+               static_cast<int>(np));
         }
       }
     }
@@ -828,8 +847,8 @@ void GtoMgpu::coulomb(const double* d, double* j) {
     } else {
       dev.zero(jp, np * sizeof(double));
     }
-    // J = sum_P B_P (B_P^T d) = sum_r B_r (B_r^T d): exact with one packed allreduce!
-    rk.comm->allreduce_device(jp, np);
+    // J = sum_r B_r (B_r^T d); only rank zero unpacks the result.
+    rk.comm->reduce_device(jp, np);
     if (r == 0) {
       unpack_sym_j(dev, jp, ns, rk.d_out);
       dev.download(j, rk.d_out, nn * sizeof(double));
@@ -898,7 +917,7 @@ void GtoMgpu::exchange(const double* x, const double* y, int ncol, double* k) {
         }
       }
     }
-    rk.comm->allreduce_device(rk.d_out, nn);
+    rk.comm->reduce_device(rk.d_out, nn);
     if (r == 0) dev.download(k, rk.d_out, nn * sizeof(double));
   });
 }
@@ -990,7 +1009,7 @@ void GtoMgpu::exchange_right(const double* x, int nset, bool anti, double* k) {
         }
       }
     }
-    rk.comm->allreduce_device(dk, static_cast<i64>(nset) * nn);
+    rk.comm->reduce_device(dk, static_cast<i64>(nset) * nn);
     if (r == 0) {
       if (anti) antisym_blocks(dev, ns, nset, dk);
       dev.download(k, dk, static_cast<std::size_t>(nset) * nn * sizeof(double));
@@ -1061,10 +1080,17 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
         const int q0 = q_first_[dest], nq = q_last_[dest] - q0;
         for (int j = 0; j < nq; j += panel) {
           const int width = std::min(panel, nq - j);
-          gemm(dev, 'N', 'T', static_cast<int>(sbc), width, rk.nloc, 1.0, bt_co, static_cast<int>(sbc),
-               rk.w_sub + q0 + j, nau, 0.0, bcp_tmp, static_cast<int>(sbc));
-          rk.comm->allreduce_device(bcp_tmp, sbc * width);
-          if (r == dest) dev.copy(bcp_mine + sbc * j, bcp_tmp, sbc * width * sizeof(double));
+          // Only the owner contracts this panel. Form its contribution in the final slice directly.
+          double* dst = r == dest ? bcp_mine + sbc * j : bcp_tmp;
+          const int k0 = rk.first_fitted(q0 + j);
+          if (k0 < rk.nloc) {
+            gemm(dev, 'N', 'T', static_cast<int>(sbc), width, rk.nloc - k0, 1.0, bt_co + sbc * k0,
+                 static_cast<int>(sbc), rk.w_sub + q0 + j + static_cast<i64>(k0) * nau, nau, 0.0, dst,
+                 static_cast<int>(sbc));
+          } else {
+            dev.zero(dst, sbc * width * sizeof(double));
+          }
+          rk.comm->reduce_device(dst, sbc * width, dest);
         }
       }
     }
@@ -1151,12 +1177,10 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
       }
     }
 
-    rk.comm->allreduce_device(dvj, 3 * nn);
-    rk.comm->allreduce_device(dvk, 3 * nn);
+    rk.comm->reduce_device(dvj, 3 * nn);
+    rk.comm->reduce_device(dvk, 3 * nn);
     if (r == 0) {
-      double* tmp = ar.alloc<double>(3 * nn);
-      dev.copy(tmp, dvk, 3 * nn * sizeof(double));
-      giao_antisym_vk(dev, ns, tmp, dvk);
+      antisym_blocks(dev, ns, 3, dvk);
       dev.download(vj, dvj, 3 * nn * sizeof(double));
       dev.download(vk, dvk, 3 * nn * sizeof(double));
     }
@@ -1205,7 +1229,7 @@ std::pair<double, double> GtoMgpu::vxc(const GtoXc& xc, const double* x, const d
     } else {
       dev.zero(rk.d_out, nn * sizeof(double));
     }
-    rk.comm->allreduce_device(rk.d_out, nn);
+    rk.reduce_symmetric_output();
     rk.comm->allreduce(en, 2);
     if (r == 0) {
       dev.download(v, rk.d_out, nn * sizeof(double));
@@ -1235,7 +1259,7 @@ void GtoMgpu::vxc_giao(const GtoXc& xc, const double* x, const double* y, int nc
     } else {
       dev.zero(dv, 3 * nn * sizeof(double));
     }
-    rk.comm->allreduce_device(dv, 3 * nn);
+    rk.comm->reduce_device(dv, 3 * nn);
     if (r == 0) dev.download(v, dv, 3 * nn * sizeof(double));
   });
 }
@@ -1282,22 +1306,22 @@ std::vector<double> GtoMgpu::snk_set_grid(const std::vector<double>& points, int
   std::vector<std::vector<int>> ridx;
   partition_points(points, orb_h_, ngpu(), block > 0 ? block : 1024, false, rpts, ridx);
   const int ns = orb_h_.nsph;
-  std::vector<double> s_out;
+  std::vector<std::vector<double>> overlap(ngpu());
   threads_->run([&](int r) {
     GtoMgpuRank& rk = *ranks_[r];
     rk.snk.reset();
     rk.cosx_points = static_cast<int>(rpts[r].size() / 4);
-    std::vector<double> sn(static_cast<std::size_t>(ns) * ns, 0.0);
     if (!rpts[r].empty()) {
       rk.snk = std::make_unique<GtoSnK>(*rk.dev, orb_h_.shells, orb_h_.exps, orb_h_.coefs, orb_h_.c2s, ns, rpts[r],
                                         block);
       rk.snk->set_single(single_);
-      sn = rk.snk->numerical_overlap();
+      overlap[r] = rk.snk->numerical_overlap();
     }
-    rk.comm->allreduce(sn);
-    if (r == 0) s_out = std::move(sn);
   });
-  return s_out;
+  // The host builds Q once. Rank zero always owns the first chunk; skip empty ranks.
+  for (int r = 1; r < ngpu(); ++r)
+    for (std::size_t i = 0; i < overlap[r].size(); ++i) overlap[0][i] += overlap[r][i];
+  return std::move(overlap[0]);
 }
 
 void GtoMgpu::snk_set_q(const std::vector<double>& q) {
@@ -1326,7 +1350,8 @@ void GtoMgpu::snk_exchange(const double* x, const double* y, int ncol, double* k
     } else {
       dev.zero(rk.d_out, nn * sizeof(double));
     }
-    rk.comm->allreduce_device(rk.d_out, nn);
+    if (same || update) rk.reduce_symmetric_output();
+    else rk.comm->reduce_device(rk.d_out, nn);
     if (r == 0) dev.download(k, rk.d_out, nn * sizeof(double));
   });
 }
@@ -1364,7 +1389,7 @@ void GtoMgpu::snk_exchange_right(const double* x, int nset, bool anti, double* k
     } else {
       dev.zero(dk, static_cast<std::size_t>(nset) * nn * sizeof(double));
     }
-    rk.comm->allreduce_device(dk, static_cast<i64>(nset) * nn);
+    rk.comm->reduce_device(dk, static_cast<i64>(nset) * nn);
     if (r == 0) dev.download(k, dk, static_cast<std::size_t>(nset) * nn * sizeof(double));
   });
 }

@@ -1,6 +1,6 @@
 # LoupDFT
 
-A plane-wave Kohn-Sham DFT engine that keeps the whole self-consistent cycle on one GPU. C++20 and CUDA,
+A plane-wave Kohn-Sham DFT engine that runs on one GPU or several GPUs in one node. C++20 and CUDA,
 built layer by layer from the blueprint in `Architecture.md.txt`; every operator was checked against an
 independent oracle before the layer above used it. `PLAN.md` is the build record: gates, measurements,
 deviations from the blueprint and what the oracles taught.
@@ -180,6 +180,23 @@ atoms = bulk("Si", "diamond", a=5.43)
 atoms.calc = LoupDFT(pseudopotentials={"Si": "Si_ONCV_PBE-1.1.upf"}, ecut=400.0, kpts=(4, 4, 4), xc="r2scan")
 print(atoms.get_potential_energy(), atoms.get_stress())
 ```
+
+### One calculation on several GPUs
+
+Pass `gpus="0,1"` to `System` and inspect `s.gpu_layout` for the communication backend and
+each GPU's share of the work. For a mesh, count **irreducible** k-points: each GPU needs at least
+one. With just one k-point the engine splits the bands instead and keeps the full wavefunctions
+on each GPU. Adding GPUs in this mode does not pool their memory. A Γ point in a larger mesh
+uses complex wavefunctions even when it is the only point assigned to its GPU.
+
+For molecular SCF, `NativeRKS(..., gpus=[0, 1], fit_method="dense", k_method="df")`
+distributes the density fit; `mf.fit.gpu_layout` reports placement after the build.
+Set `LOUPDFT_NCCL=1` to require NCCL (RCCL on AMD) or `LOUPDFT_NCCL=0` to use peer copies.
+Measure the actual system: setup and communication can outweigh the savings. For example:
+
+    PYTHONPATH="$PWD:$PWD/tests" python tools/mgpu_bench.py run.json --gpus 1,2,4 --cases si216_gamma,si64_k,quartz_nmr
+
+See `PLAN.md` §15.4 for measurements and accuracy checks.
 
 ### Cold r²SCAN starts on displaced Si216
 

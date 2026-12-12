@@ -66,17 +66,19 @@ void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, 
 }
 
 template <class R>
-void wave_gemm(Device& dev, bool real, char op_a, char op_b, int m, int n, int k, Cplx<R> alpha, const Cplx<R>* a,
-               int lda, i64 stride_a, const Cplx<R>* b, int ldb, i64 stride_b, Cplx<R> beta, Cplx<R>* c, int ldc,
-               i64 stride_c, int batch) {
+void wave_gemm_impl(Device& dev, bool real, char op_a, char op_b, int m, int n, int k, Cplx<R> alpha, const Cplx<R>* a,
+                    int lda, i64 stride_a, const Cplx<R>* b, int ldb, i64 stride_b, Cplx<R> beta, Cplx<R>* c, int ldc,
+                    i64 stride_c, int batch, int next_k) {
   // several GPUs on the same wavefunctions (Device::set_row_split):
   //  - Gram products A^H B ('C', 'N', k == npw_pad): this rank's plane-wave rows, summed over the group;
   //  - rotations A op(B) ('N', m == npw_pad): this rank's output columns [j0, j1) computed in place
   //    (contiguous in column-major layout, zero extra scratch or unpack) and allgathered.
   // Small products stay whole, where the collective would cost more than it saves (rotations also require
   // k >= 256 by default because the allgather scales with m * n while compute scales with m * n * k).
-  if (Comm* rs = dev.row_split(); rs && m > 0 && n > 0 && k > 0 && batch > 0 &&
-                                  static_cast<double>(m) * n * k * batch >= dev.row_split_min()) {
+  auto enough_work = [&](int width) {
+    return width > 0 && static_cast<double>(m) * n * width * batch >= dev.row_split_min();
+  };
+  if (Comm* rs = dev.row_split(); rs && m > 0 && n > 0 && batch > 0 && enough_work(k)) {
     const int g = rs->size(), r = rs->rank();
     if (op_a == 'C' && op_b == 'N' && k == dev.row_split_rows()) {
       ScopedTimer timer(dev, "wave_gemm: split gram");
@@ -117,9 +119,13 @@ void wave_gemm(Device& dev, bool real, char op_a, char op_b, int m, int n, int k
       });
       return;
     }
-    if (op_a == 'N' && m == dev.row_split_rows() && ldc == m && n >= g &&
-        k >= (dev.row_split_min() > 0.0 ? 256 : 0) && (batch == 1 || stride_c >= static_cast<i64>(n) * ldc)) {
-      ScopedTimer timer(dev, "wave_gemm: split rotate");
+    const int min_k = dev.row_split_min() > 0.0 ? 256 : 0;
+    if (op_a == 'N' && m == dev.row_split_rows() && ldc == m && n >= g && k >= min_k &&
+        (batch == 1 || stride_c >= static_cast<i64>(n) * ldc)) {
+      // The next summand reads exactly these columns of C if it too splits. A narrower search
+      // block can fall below either threshold; then every rank needs the whole intermediate.
+      const bool partial = next_k >= min_k && enough_work(next_k);
+      ScopedTimer timer(dev, partial ? "wave_gemm: split rotate partial" : "wave_gemm: split rotate");
       auto lo = [&](int q) { return static_cast<int>(static_cast<long long>(n) * q / g); };
       const int j0 = lo(r), j1 = lo(r + 1);
       const Cplx<R>* bs = op_b == 'N' ? b + static_cast<i64>(j0) * ldb : b + j0;
@@ -132,6 +138,7 @@ void wave_gemm(Device& dev, bool real, char op_a, char op_b, int m, int n, int k
         throw;
       }
       dev.pause_row_split(was);
+      if (partial) return;
       std::vector<Comm::Segment> seg;
       seg.reserve(static_cast<std::size_t>(batch) * g);
       for (int bt = 0; bt < batch; ++bt)
@@ -177,6 +184,25 @@ void wave_gemm(Device& dev, bool real, char op_a, char op_b, int m, int n, int k
   }
 }
 
+template <class R>
+void wave_gemm(Device& dev, bool real, char op_a, char op_b, int m, int n, int k, Cplx<R> alpha, const Cplx<R>* a,
+               int lda, i64 stride_a, const Cplx<R>* b, int ldb, i64 stride_b, Cplx<R> beta, Cplx<R>* c, int ldc,
+               i64 stride_c, int batch) {
+  wave_gemm_impl(dev, real, op_a, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c,
+                 batch, 0);
+}
+
+template <class R>
+void wave_rotate_term(Device& dev, bool real, int npw, int n, int k, Cplx<R> alpha, const Cplx<R>* a,
+                      const Cplx<R>* b, int ldb, i64 stride_b, Cplx<R> beta, Cplx<R>* c, int batch, int next_k) {
+  wave_gemm_impl(dev, real, 'N', 'N', npw, n, k, alpha, a, npw, static_cast<i64>(npw) * k, b, ldb, stride_b,
+                 beta, c, npw, static_cast<i64>(npw) * n, batch, next_k);
+}
+
+template void wave_rotate_term<double>(Device&, bool, int, int, int, c64, const c64*, const c64*, int, i64, c64,
+                                       c64*, int, int);
+template void wave_rotate_term<float>(Device&, bool, int, int, int, c32, const c32*, const c32*, int, i64, c32,
+                                      c32*, int, int);
 template void wave_gemm<double>(Device&, bool, char, char, int, int, int, c64, const c64*, int, i64, const c64*, int,
                                 i64, c64, c64*, int, i64, int);
 template void wave_gemm<float>(Device&, bool, char, char, int, int, int, c32, const c32*, int, i64, const c32*, int,

@@ -2,8 +2,7 @@
 //
 // A group of G ranks in one process, each a host thread bound to its GPU with a Device of its own. Every
 // collective below is called by all ranks of the group, in the same order and with matching sizes; it
-// returns on every rank with the same bits (sums are taken in rank order, or by NCCL/RCCL, whose results
-// are the same on every rank).
+// returns the same bits to every recipient (sums are taken in rank order or by NCCL/RCCL).
 //
 // Device data go through NCCL (CUDA) or RCCL (ROCm), opened with dlopen at the first device collective
 // when every rank has a GPU of its own (LOUPDFT_NCCL=0: never), or else through peer copies
@@ -72,9 +71,11 @@ class Comm {
   // the result is there for later work on the device's stream (and for its downloads).
   void allreduce_device(double* d, i64 n);
   void allreduce_device(float* d, i64 n);
-  // (the two above; public only because device lambdas may not sit in private members)
+  // As above, but only root consumes the sum. The other ranks' buffers are unspecified on return.
+  void reduce_device(double* d, i64 n, int root = 0);
+  // Public because device lambdas may not sit in private members; root = -1 sends to all.
   template <class T>
-  void allreduce_device_impl(T* d, i64 n, int nccl_type);
+  void reduce_device_impl(T* d, i64 n, int nccl_type, int root);
   void broadcast_device(double* d, i64 n, int root = 0);
   // Device all-gather in place: every rank passes its own buffer `d` of the same layout and the same list of
   // byte segments, segment i written by rank owner[i]; afterwards every rank's buffer holds every segment
@@ -94,12 +95,14 @@ class Comm {
 
  private:
   Comm(std::shared_ptr<CommGroup> g, int rank) : g_(std::move(g)), rank_(rank) {}
-  double* scratch(std::size_t n);
+  void* scratch(std::size_t bytes);
+  void peer_fence();
+  int peer_epoch_ = 0;
   std::shared_ptr<CommGroup> g_;
   int rank_;
   Device* dev_ = nullptr;
-  double* scratch_ = nullptr;  // peer path: two chunks
-  std::size_t scratch_n_ = 0;
+  void* scratch_ = nullptr;  // peer path: up to two chunks
+  std::size_t scratch_bytes_ = 0;
 };
 
 // Persistent host threads for ranks 1 .. n-1, each bound to its GPU; rank 0 runs on the calling thread

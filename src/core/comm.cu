@@ -22,6 +22,7 @@ namespace {
 using ncclComm_t = void*;
 using nccl_init_all_t = int (*)(ncclComm_t*, int, const int*);
 using nccl_all_reduce_t = int (*)(const void*, void*, std::size_t, int, int, ncclComm_t, void*);
+using nccl_reduce_t = int (*)(const void*, void*, std::size_t, int, int, int, ncclComm_t, void*);
 using nccl_broadcast_t = int (*)(const void*, void*, std::size_t, int, int, ncclComm_t, void*);
 using nccl_all_gather_t = int (*)(const void*, void*, std::size_t, int, ncclComm_t, void*);
 using nccl_destroy_t = int (*)(ncclComm_t);
@@ -34,6 +35,7 @@ struct NcclLib {
   void* handle = nullptr;
   nccl_init_all_t init_all = nullptr;
   nccl_all_reduce_t all_reduce = nullptr;
+  nccl_reduce_t reduce = nullptr;
   nccl_broadcast_t broadcast = nullptr;
   nccl_all_gather_t all_gather = nullptr;
   nccl_destroy_t destroy = nullptr, abort = nullptr;
@@ -60,6 +62,7 @@ const NcclLib* nccl_lib() {
       l->handle = h;
       l->init_all = reinterpret_cast<nccl_init_all_t>(dlsym(h, "ncclCommInitAll"));
       l->all_reduce = reinterpret_cast<nccl_all_reduce_t>(dlsym(h, "ncclAllReduce"));
+      l->reduce = reinterpret_cast<nccl_reduce_t>(dlsym(h, "ncclReduce"));
       l->broadcast = reinterpret_cast<nccl_broadcast_t>(dlsym(h, "ncclBroadcast"));
       l->all_gather = reinterpret_cast<nccl_all_gather_t>(dlsym(h, "ncclAllGather"));
       l->abort = reinterpret_cast<nccl_destroy_t>(dlsym(h, "ncclCommAbort"));
@@ -69,7 +72,7 @@ const NcclLib* nccl_lib() {
       l->group_start = reinterpret_cast<nccl_group_t>(dlsym(h, "ncclGroupStart"));
       l->group_end = reinterpret_cast<nccl_group_t>(dlsym(h, "ncclGroupEnd"));
       l->name = label;
-      if (l->init_all && l->all_reduce && l->broadcast && l->abort && l->destroy && l->status &&
+      if (l->init_all && l->all_reduce && l->reduce && l->broadcast && l->abort && l->destroy && l->status &&
           l->group_start && l->group_end)
         return l;
       delete l;
@@ -92,7 +95,8 @@ std::mutex vendor_mutex;
 struct Request {
   void* data;
   std::size_t count;
-  int type, root;  // -1: sum, -2: gather
+  int type, root;
+  enum Kind { Sum, Broadcast, Gather } kind;
   const std::vector<Comm::Segment>* segments = nullptr;
 };
 
@@ -121,7 +125,7 @@ struct CommGroup {
   int waiting = 0;
   std::atomic<bool> aborted{false};
   std::string why;
-  std::vector<const void*> slot;
+  std::vector<void*> slot;
   std::vector<std::size_t> slot_n;
   std::vector<Device*> dev;
   std::vector<int> gpu;
@@ -131,6 +135,7 @@ struct CommGroup {
   const NcclLib* lib = nullptr;
   std::vector<ncclComm_t> nccl;
   std::vector<Request> requests;
+  std::vector<gpuEvent_t> peer_events;
   bool vendor_failed = false;
 };
 
@@ -143,11 +148,13 @@ std::vector<std::unique_ptr<Comm>> Comm::group(int n) {
 }
 
 Comm::~Comm() {
-  if (!scratch_) return;
+  if (g_->peer_events.empty()) return;
   int prev = 0;
   (void)gpuGetDevice(&prev);
   (void)gpuSetDevice(g_->gpu[rank_]);
-  (void)gpuFree(scratch_);
+  for (int i = 0; i < 2; ++i)
+    if (auto e = g_->peer_events[2 * rank_ + i]) (void)gpuEventDestroy(e);
+  if (scratch_) (void)gpuFree(scratch_);
   (void)gpuSetDevice(prev);
 }
 
@@ -178,15 +185,21 @@ std::string Comm::backend() const {
   return g_->backend;
 }
 
-void Comm::barrier() {
-  CommGroup& g = *g_;
-  if (g.n == 1) return;
+namespace {
+
+// All submitted pointers stay live until completion. The last arrival does the shared work before
+// releasing the others, avoiding another barrier and a handoff to a designated issuer. If it throws,
+// RankThreads aborts the group and wakes the waiters.
+template <class Finish>
+void rendezvous(CommGroup& g, Finish finish) {
   std::unique_lock<std::mutex> lock(g.m);
   LDFT_REQUIRE(!g.aborted, "multi-GPU group aborted: " << g.why);
   const long gen = g.gen;
   if (++g.waiting == g.n) {
+    finish();
     g.waiting = 0;
     ++g.gen;
+    lock.unlock();
     g.cv.notify_all();
     return;
   }
@@ -194,82 +207,78 @@ void Comm::barrier() {
   LDFT_REQUIRE(!g.aborted, "multi-GPU group aborted: " << g.why);
 }
 
-namespace {
-
 template <class T>
-void reduce_slots(CommGroup& g, T* out, std::size_t n, Comm::Op op) {
-  for (int q = 0; q < g.n; ++q) {
-    LDFT_REQUIRE(g.slot_n[q] == n, "collective sizes differ between ranks: " << g.slot_n[q] << " and " << n);
-    const T* s = static_cast<const T*>(g.slot[q]);
-    for (std::size_t i = 0; i < n; ++i) {
-      if (q == 0) out[i] = s[i];
-      else if (op == Comm::Op::Sum) out[i] += s[i];
-      else if (op == Comm::Op::Max) out[i] = std::max(out[i], s[i]);
-      else out[i] = std::min(out[i], s[i]);
+void host_reduce(CommGroup& g, int rank, T* v, std::size_t n, Comm::Op op) {
+  if (g.n == 1) return;
+  g.slot[rank] = v;
+  g.slot_n[rank] = n;
+  rendezvous(g, [&] {
+    for (auto count : g.slot_n)
+      LDFT_REQUIRE(count == n, "collective sizes differ between ranks: " << count << " and " << n);
+    if (!n) return;
+    auto* out = static_cast<T*>(g.slot[0]);
+    for (int q = 1; q < g.n; ++q) {
+      const auto* s = static_cast<const T*>(g.slot[q]);
+      for (std::size_t i = 0; i < n; ++i) {
+        if (op == Comm::Op::Sum) out[i] += s[i];
+        else if (op == Comm::Op::Max) out[i] = std::max(out[i], s[i]);
+        else out[i] = std::min(out[i], s[i]);
+      }
     }
-  }
+    for (int q = 1; q < g.n; ++q) std::memcpy(g.slot[q], out, n * sizeof(T));
+  });
 }
 
 }  // namespace
 
-void Comm::allreduce(double* v, std::size_t n, Op op) {
-  if (g_->n == 1) return;
-  g_->slot[rank_] = v;
-  g_->slot_n[rank_] = n;
-  barrier();
-  std::vector<double> tmp(n);  // every rank reads every slot before any writes its own
-  reduce_slots(*g_, tmp.data(), n, op);
-  barrier();
-  std::copy(tmp.begin(), tmp.end(), v);
+void Comm::barrier() {
+  if (g_->n > 1) rendezvous(*g_, [] {});
 }
 
-void Comm::allreduce(i64* v, std::size_t n, Op op) {
-  if (g_->n == 1) return;
-  g_->slot[rank_] = v;
-  g_->slot_n[rank_] = n;
-  barrier();
-  std::vector<i64> tmp(n);
-  reduce_slots(*g_, tmp.data(), n, op);
-  barrier();
-  std::copy(tmp.begin(), tmp.end(), v);
-}
+void Comm::allreduce(double* v, std::size_t n, Op op) { host_reduce(*g_, rank_, v, n, op); }
+void Comm::allreduce(i64* v, std::size_t n, Op op) { host_reduce(*g_, rank_, v, n, op); }
 
 void Comm::broadcast(void* v, std::size_t bytes, int root) {
   if (g_->n == 1) return;
   g_->slot[rank_] = v;
   g_->slot_n[rank_] = bytes;
-  barrier();
-  if (rank_ != root) {
-    LDFT_REQUIRE(g_->slot_n[root] == bytes, "broadcast sizes differ between ranks");
-    std::memcpy(v, g_->slot[root], bytes);
-  }
-  barrier();
+  rendezvous(*g_, [&] {
+    for (int q = 0; q < g_->n; ++q) {
+      LDFT_REQUIRE(g_->slot_n[q] == bytes, "broadcast sizes differ between ranks");
+      if (q != root && bytes) std::memcpy(g_->slot[q], g_->slot[root], bytes);
+    }
+  });
 }
 
 void Comm::broadcast(std::vector<double>& v, int root) {
   if (g_->n == 1) return;
-  g_->slot[rank_] = v.data();
-  g_->slot_n[rank_] = v.size();
-  barrier();
-  if (rank_ != root) {
-    const double* s = static_cast<const double*>(g_->slot[root]);
-    v.assign(s, s + g_->slot_n[root]);
-  }
-  barrier();
+  g_->slot[rank_] = &v;
+  rendezvous(*g_, [&] {
+    const auto& src = *static_cast<const std::vector<double>*>(g_->slot[root]);
+    for (int q = 0; q < g_->n; ++q)
+      if (q != root) *static_cast<std::vector<double>*>(g_->slot[q]) = src;
+  });
 }
 
 std::vector<double> Comm::allgather(const std::vector<double>& v) {
   if (g_->n == 1) return v;
-  g_->slot[rank_] = v.data();
-  g_->slot_n[rank_] = v.size();
-  barrier();
-  std::vector<double> out;
-  for (int q = 0; q < g_->n; ++q) {
-    const double* s = static_cast<const double*>(g_->slot[q]);
-    out.insert(out.end(), s, s + g_->slot_n[q]);
-  }
-  barrier();
-  return out;
+  struct Part {
+    const std::vector<double>& src;
+    std::vector<double> out;
+  } part{v, {}};
+  g_->slot[rank_] = &part;
+  rendezvous(*g_, [&] {
+    std::size_t total = 0;
+    for (void* slot : g_->slot) total += static_cast<Part*>(slot)->src.size();
+    part.out.reserve(total);
+    for (void* slot : g_->slot) {
+      const auto& src = static_cast<Part*>(slot)->src;
+      part.out.insert(part.out.end(), src.begin(), src.end());
+    }
+    for (void* slot : g_->slot)
+      if (slot != &part) static_cast<Part*>(slot)->out = part.out;
+  });
+  return std::move(part.out);
 }
 
 // ---------------------------------------------------------------------------------------------- devices
@@ -299,12 +308,16 @@ void Comm::setup_device() {
       LDFT_REQUIRE(st == 0, lib->name << " initialization failed: " << (lib->error ? lib->error(st) : "?"));
       g.vendor_failed = false;
       backend = lib->name;
+    } else {
+      g.peer_events.resize(2 * g.n);
     }
     std::lock_guard<std::mutex> lock(g.m);
     g.backend = backend;
   }
   barrier();
   if (!g.lib) {
+    for (int i = 0; i < 2; ++i)
+      LDFT_CUDA(gpuEventCreateWithFlags(&g.peer_events[2 * rank_ + i], gpuEventDisableTiming));
     // peer access to the other GPUs of the group where the hardware has it (copies work without, staged)
     for (int q = 0; q < g.n; ++q) {
       const int other = g.gpu[q];
@@ -321,13 +334,24 @@ void Comm::setup_device() {
   barrier();
 }
 
-double* Comm::scratch(std::size_t n) {
-  if (n > scratch_n_) {
+// A wait captures the event's current recording. Alternate two generations so the next recording
+// cannot overtake a late wait: every rank has issued its waits before reaching the intervening barrier.
+void Comm::peer_fence() {
+  const int e = peer_epoch_;
+  peer_epoch_ ^= 1;
+  LDFT_CUDA(gpuEventRecord(g_->peer_events[2 * rank_ + e], dev_->stream()));
+  barrier();
+  for (int q = 0; q < g_->n; ++q)
+    if (q != rank_) LDFT_CUDA(gpuStreamWaitEvent(dev_->stream(), g_->peer_events[2 * q + e], 0));
+}
+
+void* Comm::scratch(std::size_t bytes) {
+  if (bytes > scratch_bytes_) {
     if (scratch_) LDFT_CUDA(gpuFree(scratch_));
     scratch_ = nullptr;
-    scratch_n_ = 0;
-    LDFT_CUDA(gpuMalloc(reinterpret_cast<void**>(&scratch_), n * sizeof(double)));
-    scratch_n_ = n;
+    scratch_bytes_ = 0;
+    LDFT_CUDA(gpuMalloc(&scratch_, bytes));
+    scratch_bytes_ = bytes;
   }
   return scratch_;
 }
@@ -340,10 +364,9 @@ namespace {
 // No allocation, CUDA calls or exceptions between GroupStart and GroupEnd.
 void submit(Comm& c, CommGroup& g, Request req) {
   g.requests[c.rank()] = req;
-  c.barrier();
-  if (c.rank() == 0) {
+  rendezvous(g, [&] {
     for (const Request& other : g.requests) {
-      LDFT_REQUIRE(other.type == req.type && other.count == req.count && other.root == req.root,
+      LDFT_REQUIRE(other.kind == req.kind && other.type == req.type && other.count == req.count && other.root == req.root,
                    "multi-GPU collective mismatch");
       if (req.segments) {
         for (std::size_t i = 0; i < req.count; ++i) {
@@ -370,9 +393,11 @@ void submit(Comm& c, CommGroup& g, Request req) {
         auto stream = g.dev[q]->stream();
         auto comm = g.nccl[q];
         int rc = 0;
-        if (!req.segments) {
+        if (req.kind == Request::Sum) {
           rc = req.root == -1 ? lib.all_reduce(p, p, req.count, req.type, kNcclSum, comm, stream)
-                              : lib.broadcast(p, p, req.count, req.type, req.root, comm, stream);
+                              : lib.reduce(p, p, req.count, req.type, kNcclSum, req.root, comm, stream);
+        } else if (req.kind == Request::Broadcast) {
+          rc = lib.broadcast(p, p, req.count, req.type, req.root, comm, stream);
         } else {
           for (std::size_t i = 0; i < req.count; i += uniform ? g.n : 1) {
             const auto& s = (*req.segments)[i];
@@ -396,45 +421,53 @@ void submit(Comm& c, CommGroup& g, Request req) {
     }
     g.vendor_failed = st != 0;
     LDFT_REQUIRE(!st, g.backend << " collective failed: " << (lib.error ? lib.error(st) : "?"));
-  }
-  c.barrier();  // rank 0 finished using all pointers and enqueued every stream
+  });
 }
 
 }  // namespace
 
 template <class T>
-void Comm::allreduce_device_impl(T* d, i64 n, int nccl_type) {
+void Comm::reduce_device_impl(T* d, i64 n, int nccl_type, int root) {
   CommGroup& g = *g_;
   if (g.n == 1 || n <= 0) return;
   if (!g.device_ready.load(std::memory_order_acquire)) setup_device();
   if (g.lib) {
-    submit(*this, g, {d, static_cast<std::size_t>(n), nccl_type, -1});
+    submit(*this, g, {d, static_cast<std::size_t>(n), nccl_type, root, Request::Sum});
     return;
   }
-  // peer path: rank r sums chunk r over the ranks in rank order, then every rank collects the chunks
-  dev_->sync();
+  // Rank r reads and writes only chunk r until the gather. A rooted sum can send that chunk
+  // straight to root: the only reader of root's corresponding input is this same stream.
   g.slot[rank_] = d;
   g.slot_n[rank_] = static_cast<std::size_t>(n);
-  barrier();
+  peer_fence();
   for (int q = 0; q < g.n; ++q)
-    LDFT_REQUIRE(g.slot_n[q] == static_cast<std::size_t>(n), "device all-reduce sizes differ between ranks");
+    LDFT_REQUIRE(g.slot_n[q] == static_cast<std::size_t>(n), "device reduction sizes differ between ranks");
   auto lo = [&](int r) { return n * r / g.n; };
   const i64 c0 = lo(rank_), cn = lo(rank_ + 1) - c0;
   const gpuStream_t s = dev_->stream();
   const int me = dev_->id();
   if (cn > 0) {
-    T* acc = reinterpret_cast<T*>(scratch(2 * static_cast<std::size_t>(cn)));
-    T* stage = acc + cn;
-    for (int q = 0; q < g.n; ++q) {
-      const T* src = static_cast<const T*>(g.slot[q]) + c0;
-      T* dst = q == 0 ? acc : stage;
-      LDFT_CUDA(gpuMemcpyPeerAsync(dst, me, src, g.gpu[q], cn * sizeof(T), s));
-      if (q > 0) parallel_for(*dev_, cn, [=] __device__(i64 i) { acc[i] += stage[i]; });
+    // Preserve rank order without staging our own input or copying the final sum back locally.
+    T* work = static_cast<T*>(scratch((rank_ == 0 ? 1 : 2) * cn * sizeof(T)));
+    T* acc = rank_ == 0 ? d + c0 : work;
+    T* stage = rank_ == 0 ? work : work + cn;
+    if (rank_ != 0)
+      LDFT_CUDA(gpuMemcpyPeerAsync(acc, me, static_cast<const T*>(g.slot[0]) + c0, g.gpu[0], cn * sizeof(T), s));
+    for (int q = 1; q < g.n; ++q) {
+      const T* in = d + c0;
+      if (q != rank_) {
+        const T* src = static_cast<const T*>(g.slot[q]) + c0;
+        LDFT_CUDA(gpuMemcpyPeerAsync(stage, me, src, g.gpu[q], cn * sizeof(T), s));
+        in = stage;
+      }
+      T* out = q == g.n - 1 ? d + c0 : acc;
+      parallel_for(*dev_, cn, [=] __device__(i64 i) { out[i] = acc[i] + in[i]; });
     }
-    LDFT_CUDA(gpuMemcpyAsync(d + c0, acc, cn * sizeof(T), gpuMemcpyDeviceToDevice, s));
+    if (root >= 0 && rank_ != root)
+      LDFT_CUDA(gpuMemcpyPeerAsync(static_cast<T*>(g.slot[root]) + c0, g.gpu[root], d + c0, me, cn * sizeof(T), s));
   }
-  dev_->sync();
-  barrier();
+  peer_fence();
+  if (root >= 0) return;
   for (int q = 0; q < g.n; ++q) {
     if (q == rank_) continue;
     const i64 q0 = lo(q), qn = lo(q + 1) - q0;
@@ -442,31 +475,33 @@ void Comm::allreduce_device_impl(T* d, i64 n, int nccl_type) {
       LDFT_CUDA(gpuMemcpyPeerAsync(d + q0, me, static_cast<const T*>(g.slot[q]) + q0, g.gpu[q],
                                    qn * sizeof(T), s));
   }
-  dev_->sync();
-  barrier();  // (no rank changes its buffer before the others have read it)
+  peer_fence();
 }
 
-void Comm::allreduce_device(double* d, i64 n) { allreduce_device_impl(d, n, kNcclFloat64); }
-void Comm::allreduce_device(float* d, i64 n) { allreduce_device_impl(d, n, kNcclFloat32); }
+void Comm::allreduce_device(double* d, i64 n) { reduce_device_impl(d, n, kNcclFloat64, -1); }
+void Comm::allreduce_device(float* d, i64 n) { reduce_device_impl(d, n, kNcclFloat32, -1); }
+
+void Comm::reduce_device(double* d, i64 n, int root) {
+  LDFT_REQUIRE(root >= 0 && root < size(), "invalid reduction root " << root);
+  reduce_device_impl(d, n, kNcclFloat64, root);
+}
 
 void Comm::broadcast_device(double* d, i64 n, int root) {
   CommGroup& g = *g_;
   if (g.n == 1 || n <= 0) return;
   if (!g.device_ready.load(std::memory_order_acquire)) setup_device();
   if (g.lib) {
-    submit(*this, g, {d, static_cast<std::size_t>(n), kNcclFloat64, root});
+    submit(*this, g, {d, static_cast<std::size_t>(n), kNcclFloat64, root, Request::Broadcast});
     return;
   }
-  dev_->sync();
   g.slot[rank_] = d;
   g.slot_n[rank_] = static_cast<std::size_t>(n);
-  barrier();
+  peer_fence();
   if (rank_ != root) {
     LDFT_REQUIRE(g.slot_n[root] == static_cast<std::size_t>(n), "device broadcast sizes differ between ranks");
     LDFT_CUDA(gpuMemcpyPeerAsync(d, dev_->id(), g.slot[root], g.gpu[root], n * sizeof(double), dev_->stream()));
-    dev_->sync();
   }
-  barrier();
+  peer_fence();
 }
 
 void Comm::allgather_device(void* d, const std::vector<Segment>& segments) {
@@ -475,23 +510,21 @@ void Comm::allgather_device(void* d, const std::vector<Segment>& segments) {
   if (!g.device_ready.load(std::memory_order_acquire)) setup_device();
   char* base = static_cast<char*>(d);
   if (g.lib) {
-    submit(*this, g, {d, segments.size(), kNcclInt8, -2, &segments});
+    submit(*this, g, {d, segments.size(), kNcclInt8, -1, Request::Gather, &segments});
     return;
   }
   std::size_t total = 0;
   for (const Segment& s : segments) total = std::max(total, s.offset + s.bytes);
-  dev_->sync();
   g.slot[rank_] = d;
   g.slot_n[rank_] = total;
-  barrier();
+  peer_fence();
   for (const Segment& s : segments) {
     if (s.owner == rank_ || s.bytes == 0) continue;
     LDFT_REQUIRE(g.slot_n[s.owner] == total, "device all-gather layouts differ between ranks");
     LDFT_CUDA(gpuMemcpyPeerAsync(base + s.offset, dev_->id(), static_cast<const char*>(g.slot[s.owner]) + s.offset,
                                  g.gpu[s.owner], s.bytes, dev_->stream()));
   }
-  dev_->sync();
-  barrier();
+  peer_fence();
 }
 
 // ------------------------------------------------------------------------------------------ rank threads

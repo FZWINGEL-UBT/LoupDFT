@@ -13,7 +13,11 @@ if [[ ${1:-} == --collect-only ]]; then
   : "${LOUPDFT_LIB:?set LOUPDFT_LIB to the unpacked library}"
 else
   nvidia-smi > "$OUT/nvidia-smi.txt"
-  nvidia-smi topo -m > "$OUT/topo.txt" 2>&1
+  nvidia-smi --query-gpu=index,name,uuid --format=csv,noheader > "$OUT/cards.txt"
+  # VM drivers can expose all GPUs without exposing the host's NVLink / NUMA topology.
+  if ! nvidia-smi topo -m > "$OUT/topo.txt" 2>&1; then
+    echo "GPU topology unavailable; see topo.txt. Testing communication on the visible GPUs." >&2
+  fi
   mapfile -t cards < <(nvidia-smi --query-gpu=compute_cap --format=csv,noheader)
   ngpu=${#cards[@]}
   (( ngpu >= 3 )) || { echo 'the three-rank tests require at least three distinct GPUs' >&2; exit 3; }

@@ -221,6 +221,22 @@ def test_mgpu_df_operators_h2o(gpus, cholesky_w, monkeypatch):
     np.testing.assert_allclose(vk_m32, vk_r32, atol=5e-5, rtol=1e-4)
 
 
+def test_ragged_raw_rounds_and_empty_giao_owner(monkeypatch):
+    # Cartesian shell sizes 1,6,1,1 give raw partitions (s+d), (), (s+s) on three ranks.
+    # Split the first rank into two rounds. The last rank's fitted P are below its entire Q slice.
+    auxbasis = {"O": [[0, [3., 1.]], [2, [.8, 1.]]], "H": [[0, [1., 1.]]]}
+    mol, aux = _mol_and_aux(H2O_SYM, H2O_POS, basis="sto-3g", auxbasis=auxbasis)
+    monkeypatch.setenv("LOUPDFT_GTO_CHOLESKY_W", "1")
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
+    ref = DensityFit(mol, aux, gpus=[], grid_gib=0)
+    monkeypatch.setenv("LOUPDFT_GTO_RAW_CMAX", "6")
+    mg = DensityFit(mol, aux, gpus=G3, grid_gib=0)
+    co = np.random.default_rng(59).normal(size=(mol.nao, mol.nelectron // 2))
+    dm = 2 * co @ co.T
+    np.testing.assert_allclose(mg.get_j(dm), ref.get_j(dm), atol=1e-10, rtol=1e-10)
+    np.testing.assert_allclose(mg.giao_jk(co), ref.giao_jk(co), atol=1e-10, rtol=1e-10)
+
+
 @pytest.mark.parametrize("gpus", [G2, G3])
 def test_mgpu_grid_and_cosx_h2o(gpus):
     mol, aux = _mol_and_aux(H2O_SYM, H2O_POS, basis="def2-tzvp")
