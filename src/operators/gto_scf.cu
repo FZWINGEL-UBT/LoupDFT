@@ -74,9 +74,42 @@ __global__ void residual_max(const double* values, i64 n, double* partial) {
 }
 }  // namespace
 
-GtoScf::GtoScf(GtoMgpu& fit, int nocc, int history, GtoXc xc, double hybrid, bool cosx, double enuc,
+void GtoScf::Operators::set_single(bool on) const {
+  if (group) return group->set_exchange_single(on);
+  df->set_exchange_single(on);
+  if (grid) grid->set_single(on);
+  if (snk) snk->set_single(on);
+}
+
+void GtoScf::Operators::set_xc_mode(int mode) const {
+  if (group) group->set_xc_mode(mode);
+  else if (grid) grid->set_mode(mode);
+}
+
+void GtoScf::Operators::exchange(const double* x, int m, Mode mode, double* k) const {
+  if (group) {
+    if (mode == Reference) {
+      group->set_exchange_right(x, m, Memory::Root);
+      group->exchange_right(x, 1, RightOp::Reference, k, Memory::Root);
+    } else if (mode == Increment) {
+      group->exchange_right(x, 1, RightOp::ScfDelta, k, Memory::Root);
+    } else {
+      group->exchange(x, x, m, k, Memory::Root);
+    }
+  } else if (mode == Reference) {
+    df->exchange_reference(x, m, k);
+  } else if (mode == Increment) {
+    df->exchange_delta(x, k);
+  } else {
+    df->device().zero(k, i64(df->nao()) * df->nao() * sizeof(double));
+    df->exchange(x, x, m, k);
+  }
+}
+
+GtoScf::GtoScf(Operators fit, int nocc, int history, GtoXc xc, double hybrid, bool cosx, double enuc,
                Thresholds thresholds, const double* h, const double* s)
-    : fit_(fit), dev_(fit.root_device()), n_(fit.nao()), occ_(nocc), nn_(i64(n_) * n_), no_(i64(n_) * occ_),
+    : fit_(fit), dev_(fit.group ? fit.group->root_device() : fit.df->device()),
+      n_(fit.group ? fit.group->nao() : fit.df->nao()), occ_(nocc), nn_(i64(n_) * n_), no_(i64(n_) * occ_),
       xc_(xc), hybrid_(hybrid), enuc_(enuc), cosx_(cosx), thresholds_(thresholds),
       storage_(workspace(n_, occ_, history, hybrid != 0, xc.kind >= 0)), diis_(dev_, storage_, n_, history) {
   storage_.set_stream(dev_.stream());
@@ -120,7 +153,8 @@ void GtoScf::fock(const double* x, int columns, Mode mode) {
   double *f = f_, *v = v_, *k = k_, *dx = delta_, *plus = sum_;
   const double* cr = xref_;
   product(dev_, 'N', 'T', n, n, m, x, x, dm_);
-  fit_.coulomb(dm_, f, Memory::Root);
+  if (fit_.group) fit_.group->coulomb(dm_, f, Memory::Root);
+  else fit_.df->coulomb(dm_, f);
   if (reference) dev_.copy(xref_, x, no_ * sizeof(double));
   if (update) {
     // One orthogonal alignment for *both* incremental K and XC. No occupied
@@ -134,32 +168,28 @@ void GtoScf::fock(const double* x, int columns, Mode mode) {
     product(dev_, 'N', 'N', n, m, m, x, rotation, dx);
     align(dev_, no_, cr, dx, plus);
   }
-  fit_.set_exchange_single(mode == Single || (cosx_ && update));
+  fit_.set_single(mode == Single || (cosx_ && update));
   if (k) {
     LDFT_CUDA(gpuEventRecord(k_start_.handle, dev_.stream()));
     if (cosx_) {
-      if (update) {
-        double* mid = sx_;
-        midpoint(dev_, no_, cr, dx, mid);
-        fit_.snk_exchange(dx, mid, m, k, true, Memory::Root);
-        fit_.set_exchange_single(false);
-      } else {
-        fit_.snk_exchange(x, x, m, k, false, Memory::Root);
-      }
-    } else if (reference) {
-      fit_.set_exchange_right(x, m, Memory::Root);
-      fit_.exchange_right(x, 1, RightOp::Reference, k, Memory::Root);
-    } else if (update) {
-      fit_.exchange_right(dx, 1, RightOp::ScfDelta, k, Memory::Root);
+      if (update) midpoint(dev_, no_, cr, dx, sx_);
+      const double* left = update ? dx : x;
+      const double* right = update ? sx_ : x;
+      if (fit_.group) fit_.group->snk_exchange(left, right, m, k, update, Memory::Root);
+      else fit_.snk->exchange(left, right, m, k, update);
+      if (update) fit_.set_single(false);
     } else {
-      fit_.exchange(x, x, m, k, Memory::Root);
+      fit_.exchange(update ? dx : x, m, mode, k);
     }
     if (reference) dev_.copy(kref_, k, nn_ * sizeof(double));
     LDFT_CUDA(gpuEventRecord(k_end_.handle, dev_.stream()));
   }
   if (v) {
     fit_.set_xc_mode(reference ? 1 : update ? 3 : 0);
-    fit_.vxc(xc_, update ? dx : x, update ? plus : x, m, v, xc_energy_);
+    const double* left = update ? dx : x;
+    const double* right = update ? plus : x;
+    if (fit_.group) fit_.group->vxc(xc_, left, right, m, v, xc_energy_);
+    else fit_.grid->vxc(xc_, left, right, m, v, nullptr, xc_energy_);
     if (reference) dev_.copy(vref_, v, nn_ * sizeof(double));
   }
   assemble(dev_, n, update, hybrid_, h_, dm_, k, kref_, v, vref_, f, metrics_ + 4);

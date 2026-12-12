@@ -1,7 +1,7 @@
 """Closed-shell Kohn-Sham SCF on the native Gaussian engine (PLAN.md section 14, stage 4).
 
 J, K and V_xc on the GPU (loupdft.gto.DensityFit); the one-electron integrals, ECPs, the grid and the
-starting guess from PySCF on the host. Multi-GPU SCF keeps the iteration matrices, DIIS history
+starting guess from PySCF on the host. Resident SCF keeps the iteration matrices, DIIS history
 and orbital solves on device; the host handles scalar decisions and grid replacement."""
 
 import os
@@ -155,11 +155,12 @@ class NativeRKS:
 
         fm, km = self._methods
         distributed = len(self.gpus) > 1
+        overlap = distributed or mol.nao >= 200
 
         def build_grids():
             for grid in (self.grids, self.coarse_grids):
                 if grid is not None:
-                    if distributed:
+                    if overlap:
                         _build_distributed_grid(grid)
                     else:
                         grid.build()
@@ -176,7 +177,7 @@ class NativeRKS:
                               ldf_pcut=self.ldf_pcut, gpus=self.gpus, _profile=self._auto_profile())
 
         int1e = 0.0
-        if distributed:
+        if overlap:
             # Keep device ownership here. Charge only exposed host work to the
             # additive breakdown, even if the fit finishes before the grids.
             from concurrent.futures import ThreadPoolExecutor
@@ -207,7 +208,7 @@ class NativeRKS:
         if self.kind is not None:
             self._use_grid(self.coarse_grids or self.grids)
         t2 = time.perf_counter()
-        if not distributed:
+        if not overlap:
             self.s, self.h = one_electron()
         t3 = time.perf_counter()
         self._on_cosx_grid = None
@@ -458,7 +459,7 @@ class NativeRKS:
         def initial_factor():
             return self._guess_factor(scf.hf.init_guess_by_minao(mol) if dm0 is None else dm0)
 
-        if not hasattr(self, "fit") and large_distributed:
+        if not hasattr(self, "fit") and mol.nao >= 200:
             # The guess needs neither the fitting metric nor a device. Preserve the
             # same spectral cutoff, including for a caller-supplied density.
             from concurrent.futures import ThreadPoolExecutor
@@ -478,9 +479,12 @@ class NativeRKS:
         occ[:nocc] = 2.0
         # A Python XC hook explicitly requests the full density each cycle. Respect
         # that contract and an explicit request for host diagonalization.
-        self.resident_scf = (len(self.gpus) > 1 and nocc > 0 and self.neural_xc_hook is None
-                             and os.environ.get("LOUPDFT_GTO_GPU_EIGH", "1") != "0"
-                             and os.environ.get("LOUPDFT_GTO_RESIDENT_SCF", "1") != "0")
+        # The single-card default retains the original arithmetic. The same
+        # resident path can be requested there for a fully device-backed fit.
+        resident = os.environ.get("LOUPDFT_GTO_RESIDENT_SCF", "1" if len(self.gpus) > 1 else "0")
+        self.resident_scf = (resident != "0" and nocc > 0 and self.neural_xc_hook is None
+                             and not self.k_local and self.fit._in_core_df
+                             and os.environ.get("LOUPDFT_GTO_GPU_EIGH", "1") != "0")
         if self.resident_scf:
             energy = self._resident_kernel(initial, occ, nocc)
             self.timings["scf"] = time.perf_counter() - t0

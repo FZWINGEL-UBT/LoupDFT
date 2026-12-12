@@ -4107,6 +4107,53 @@ Maximum differences versus one card: 1.46e-11 Ha, 0.000039 ppm isotropic
 and 0.000288 ppm per tensor component. At four cards the maximum change
 versus the previous build was 6.83e-12 Ha and 0.000046 ppm per component.
 
+### 15.13. Molecular GIAO: single-card SCF and three-field response (12 Dec 2026)
+
+PBE0/pcSseg-2, §15.9 protocol, one A100-SXM4-80GB node with NCCL on
+distinct cards. Seconds through isotropic shieldings, including setup.
+Before = `03130841ab`, remeasured on this node. Before/after on one and
+four cards are same-process ABBA then BAAB, medians of four fresh solves
+per build after water warmup. The one-card default and two-card columns
+are single observations.
+
+| Molecule | 1 before | 1 default | 1 resident | 2 GPUs | 4 before | 4 GPUs |
+|---|---:|---:|---:|---:|---:|---:|
+| Alanine, 314 AOs | 1.384 | 1.044 | 0.769 | 0.893 | 1.137 | 1.087 |
+| Ala4, 1064 AOs | 14.763 | 12.757 | 8.711 | 5.850 | 5.898 | 4.681 |
+
+For the resident column use `LOUPDFT_GTO_RESIDENT_SCF=1` on one GPU.
+The default retains host SCF and response iterations on one card. Both
+paths overlap one-electron field integrals with GPU derivatives; `int1e`
+in the response breakdown counts exposed time only. Large single-card
+calculations also overlap grid and initial-guess work with setup.
+The GPU CPHF solver keeps the three search directions and residuals on
+the first GPU, sharing exchange across ranks for both DF and COSX.
+It still checks scalar convergence on the host. A verbose response,
+a truncated or reordered occupied/virtual basis, or a fit that is not
+dense and in core uses the host solver. `LOUPDFT_GTO_GPU_CPHF=0` selects
+that solver explicitly. Neither option changes convergence thresholds.
+
+Ala4 elapsed time fell 41.0% on one GPU with resident SCF (44.7% and
+40.8% by order) and 20.6% on four (16.7% and 20.9%). Stage medians:
+
+| GPUs | Setup before → after | SCF before → after | Response before → after | CPHF within response |
+|---|---:|---:|---:|---:|
+| 1 resident | 2.947 → 1.670 | 6.591 → 3.075 | 5.351 → 3.962 | 2.420 → 1.366 |
+| 4 | 1.901 → 1.811 | 1.353 → 1.344 | 2.636 → 1.523 | 1.101 → 0.468 |
+
+Stage medians need not sum to elapsed time. Four GPUs were 1.86× faster
+than one resident GPU on Ala4, but used more GPU-seconds. Setup alone
+took 1.81 s on four GPUs; the GIAO J/K derivative took 0.76 s of the
+remaining response. For alanine, setup dominated the four-card run.
+
+All runs kept the same SCF/CPHF counts (16/8 and 18/8) and grid/precision
+switches (5/10 and 6/12). The one-card default matched the previous
+energy, isotropic shieldings and total, diamagnetic and paramagnetic tensors
+bit for bit on both molecules. Across all pairs of builds and card counts,
+maximum differences were 1.41e-11 Ha, 0.000040 ppm isotropic and 0.000311
+ppm per total tensor component. These measure numerical agreement, not
+accuracy against experiment.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

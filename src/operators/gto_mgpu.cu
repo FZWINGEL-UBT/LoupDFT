@@ -733,7 +733,6 @@ void GtoMgpu::build(const double* w) {
     if (!rk.b)
       rk.pblk = static_cast<int>(std::clamp(ubytes / (8.0 * nn), 1.0, double(std::min(rk.nloc, 65535))));
     if (!rk.b && rk.nloc > 0) rk.b = ar.alloc<double>(np * rk.nloc);
-    if (rk.nloc > 0) rk.dev->zero(rk.b, static_cast<std::size_t>(np) * rk.nloc * sizeof(double));
     if (!rk.w_sub && rk.nloc > 0) rk.w_sub = ar.alloc<double>(static_cast<i64>(nau) * rk.nloc);
     if (rk.nloc > 0) {
       std::vector<double> ws(static_cast<std::size_t>(nau) * rk.nloc);
@@ -830,9 +829,11 @@ void GtoMgpu::build(const double* w) {
         if (!gather) rk.comm->broadcast_device(ptr, np * blk.qb, src);
         const int j0 = rk.first_fitted(blk.q0);
         if (j0 < rk.nloc) {
+          // The first raw block covers all fitted columns, even for triangular W.
+          // Initialize B with that product rather than zeroing and rereading it.
           gemm(dev, 'N', 'N', static_cast<int>(np), rk.nloc - j0, blk.qb, 1.0, ptr, static_cast<int>(np),
-               rk.w_sub + blk.q0 + static_cast<i64>(j0) * nau, nau, 1.0, rk.b + static_cast<i64>(j0) * np,
-               static_cast<int>(np));
+               rk.w_sub + blk.q0 + static_cast<i64>(j0) * nau, nau, blk.q0 == 0 ? 0.0 : 1.0,
+               rk.b + static_cast<i64>(j0) * np, static_cast<int>(np));
         }
       }
     }
@@ -931,8 +932,8 @@ void GtoMgpu::coulomb(const double* d, double* j, Memory mem) {
     // J = sum_r B_r (B_r^T d); only rank zero unpacks the result.
     rk.comm->reduce_device(jp, np);
     if (r == 0) {
-      unpack_sym_j(dev, jp, ns, rk.d_out);
-      rk.result(j, rk.d_out, nn, mem);
+      unpack_sym_j(dev, jp, ns, mem == Memory::Root ? j : rk.d_out);
+      if (mem == Memory::Host) dev.download(j, rk.d_out, nn * sizeof(double));
     }
   });
 }
@@ -1046,7 +1047,7 @@ void GtoMgpu::exchange_right(const double* x, int nset, RightOp op, double* k, M
     Device& dev = *rk.dev;
     auto& ar = dev.arena();
     ArenaScope sc(ar);
-    double* dk = ar.alloc<double>(nset * nn);
+    double* dk = mem == Memory::Root && r == 0 && !delta ? k : ar.alloc<double>(nset * nn);
     dev.zero(dk, static_cast<std::size_t>(nset) * nn * sizeof(double));
     const i64 nx = static_cast<i64>(ns) * nc * nset;
     const double* dx = reuse ? nullptr : rk.factor(x, nx, mem);
@@ -1117,7 +1118,7 @@ void GtoMgpu::exchange_right(const double* x, int nset, RightOp op, double* k, M
     }
     if (op == RightOp::Antisymmetric) rk.reduce_antisymmetric(dk, nset, SkewInput::Raw);
     else rk.comm->reduce_device(dk, nset * nn);
-    rk.result(k, dk, nset * nn, mem);
+    if (dk != k) rk.result(k, dk, nset * nn, mem);
   });
 }
 
@@ -1490,7 +1491,7 @@ void GtoMgpu::snk_set_right(const double* y, int ncol) {
   });
 }
 
-void GtoMgpu::snk_exchange_right(const double* x, int nset, bool anti, double* k) {
+void GtoMgpu::snk_exchange_right(const double* x, int nset, bool anti, double* k, Memory mem) {
   LDFT_REQUIRE(snk_right_cols_ > 0, "gto mgpu: snk_exchange_right without snk_set_right");
   const int ns = orb_h_.nsph, rc = snk_right_cols_;
   const i64 nn = static_cast<i64>(ns) * ns;
@@ -1498,11 +1499,9 @@ void GtoMgpu::snk_exchange_right(const double* x, int nset, bool anti, double* k
     GtoMgpuRank& rk = *ranks_[r];
     Device& dev = *rk.dev;
     ArenaScope sc(dev.arena());
-    double* dk = dev.arena().alloc<double>(nset * nn);
+    double* dk = mem == Memory::Root && r == 0 ? k : dev.arena().alloc<double>(nset * nn);
+    const double* dx = rk.factor(x, static_cast<i64>(ns) * rc * nset, mem);
     if (rk.snk) {
-      const i64 nx = static_cast<i64>(ns) * rc * nset;
-      double* dx = dev.arena().alloc<double>(nx);
-      dev.upload(dx, x, nx * sizeof(double));
       rk.snk->set_single(single_);
       rk.snk->exchange_right(dx, nset, dk, anti);
     } else {
@@ -1510,7 +1509,7 @@ void GtoMgpu::snk_exchange_right(const double* x, int nset, bool anti, double* k
     }
     if (anti) rk.reduce_antisymmetric(dk, nset, SkewInput::Projected);
     else rk.comm->reduce_device(dk, nset * nn);
-    if (r == 0) dev.download(k, dk, static_cast<std::size_t>(nset) * nn * sizeof(double));
+    if (dk != k) rk.result(k, dk, nset * nn, mem);
   });
 }
 

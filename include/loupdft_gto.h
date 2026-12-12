@@ -68,7 +68,7 @@ int ldft_gto_eigh(ldft_gto* g, int n, const double* f, const double* s, double* 
 /* Multi-GPU SCF: F D S - S D F on rank zero, D = 2 Co Co^T. F, symmetric S row-major;
  * Co (nao x nocc), err (nao x nao) column-major. */
 int ldft_gto_scf_residual(ldft_gto* g, const double* f, const double* s, const double* co, int nocc, double* err);
-/* Resident multi-GPU RKS. One solve per handle. Column-major guess (nao x ninit), symmetric H and S,
+/* Resident in-core RKS. One solve per handle. Column-major guess (nao x ninit), symmetric H and S,
  * xc = -1 (HF), 0 (LDA) or 1 (PBE family). tolerances = [energy, commutator, grid, single].
  * No AO matrices cross the host boundary between begin and end. */
 int ldft_gto_scf_begin(ldft_gto* g, int nocc, int history, int xc, double xs, double cs, double hybrid, int cosx,
@@ -175,6 +175,14 @@ int ldft_gto_giao_nuclei(ldft_gto* g, int natm, const double* centres, double ze
  * Spectrally compressed DF is unsupported. */
 int ldft_gto_giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres, double* vj,
                      double* vk);
+/* Also cache B Co for subsequent CPHF exchange. Requires in-core, uncompressed DF. */
+int ldft_gto_giao_jk_cache(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres,
+                           double* vj, double* vk);
+/* Three-field CPHF with the occupied right factor already cached. C is column-major with occupied
+ * columns first, rhs and u are three column-major (nao-nocc) x nocc blocks. */
+int ldft_gto_cphf(ldft_gto* g, int nocc, const double* c, const double* energy, const double* rhs,
+                  double hybrid, double tol, int max_cycle, int single, int cosx, double* u,
+                  int* iterations, double* relative);
 /* Seminumerical exact exchange (COSX / sn-K: Neese et al., Chem. Phys. 356, 98 (2009);
  * Izsak & Neese, J. Chem. Phys. 135, 144105 (2011); Helmich-Paris et al., J. Chem. Phys. 155, 104109 (2021)).
  * Builds the COSX grid (points: npoints x 4 [x, y, z, w], Bohr; block: points per chunk, 0 for default) and

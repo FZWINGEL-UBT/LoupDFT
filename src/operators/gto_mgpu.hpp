@@ -74,7 +74,7 @@ class GtoMgpu {
   void snk_exchange(const double* x, const double* y, int ncol, double* k, bool update, Memory mem = Memory::Host);
   void snk_set_right(const double* y, int ncol);
   int snk_right_cols() const { return snk_right_cols_; }
-  void snk_exchange_right(const double* x, int nset, bool anti, double* k);
+  void snk_exchange_right(const double* x, int nset, bool anti, double* k, Memory mem = Memory::Host);
 
  private:
   std::vector<int> gpus_;

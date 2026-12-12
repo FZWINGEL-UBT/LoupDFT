@@ -13,6 +13,7 @@
 #include "operators/gto_rpa.hpp"
 #include "operators/gto_mgpu.hpp"
 #include "operators/gto_scf.hpp"
+#include "operators/gto_cphf.hpp"
 #include "operators/gto_magnetic.hpp"
 #include "numerics/blas.hpp"
 #include "numerics/ozaki.hpp"
@@ -34,6 +35,7 @@ struct ldft_gto {
   std::unique_ptr<gto::GtoSnK> snk;
   std::unique_ptr<gto::GtoMgpu> mgpu;
   std::unique_ptr<gto::GtoScf> scf;
+  gto::GtoScf::Operators operators() const { return {mgpu.get(), df.get(), grid, snk}; }
   bool single = false;  // early SCF cycles: K and the XC product in FP32
   int xc_mode = 0;      // GtoGrid::set_mode
   gto::HostBasis orb;  // Cartesian offsets set
@@ -330,12 +332,19 @@ int ldft_gto_scf_begin(ldft_gto* g, int nocc, int history, int xc, double xs, do
                        double enuc, const double* tolerances, const double* h, const double* s,
                        const double* guess, int ninit, int single) {
   return guarded_on(g, [&] {
-    LDFT_REQUIRE(g->mgpu && !g->scf, "gto: resident SCF requires an idle multi-GPU fit");
+    LDFT_REQUIRE(!g->scf && (g->mgpu || (g->df && !g->df->direct() && !g->df->work_host() &&
+                 g->df->b_device_cols() == g->df->naux())), "gto: resident SCF requires an idle in-core DF fit");
+    LDFT_REQUIRE(g->mgpu || ((xc < 0 || g->grid) && (!cosx || g->snk)), "gto: SCF grid not initialized");
     LDFT_REQUIRE(xc >= -1 && xc <= gto::kGtoPbe, "gto: invalid SCF functional");
     const gto::GtoScf::Thresholds tol{tolerances[0], tolerances[1], tolerances[2], tolerances[3]};
-    auto state = std::make_unique<gto::GtoScf>(*g->mgpu, nocc, history, gto::GtoXc{xc, xs, cs}, hybrid,
+    auto state = std::make_unique<gto::GtoScf>(g->operators(), nocc, history, gto::GtoXc{xc, xs, cs}, hybrid,
                                                 cosx != 0, enuc, tol, h, s);
-    state->guess(guess, ninit, single != 0);
+    try {
+      state->guess(guess, ninit, single != 0);
+    } catch (...) {
+      g->operators().set_single(false);
+      throw;
+    }
     g->scf = std::move(state);
   });
 }
@@ -358,8 +367,8 @@ int ldft_gto_scf_end(ldft_gto* g, double* eps, double* c, double* k_time) {
   return guarded_on(g, [&] {
     LDFT_REQUIRE(g->scf, "gto: SCF end without an active solve");
     auto state = std::move(g->scf);
-    g->mgpu->set_xc_mode(0);
-    g->mgpu->set_exchange_single(false);
+    g->operators().set_xc_mode(0);
+    g->operators().set_single(false);
     if (eps) state->finish(eps, c, k_time);
   });
 }
@@ -723,17 +732,23 @@ int ldft_gto_giao_nuclei(ldft_gto* g, int natm, const double* centres, double ze
   });
 }
 
-int ldft_gto_giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres, double* vj,
-                     double* vk) {
+static int giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres, double* vj,
+                   double* vk, bool cache) {
   return guarded_on(g, [&] {
     LDFT_REQUIRE(!g->df || g->df->naux() == g->df->naux_raw(), "gto: GIAO JK requires uncompressed DF");
     if (g->mgpu) {
       const int n = g->orb.nsph;
+      if (cache) g->mgpu->set_exchange_right(co, nocc);
       g->mgpu->giao_jk(co, nocc, d, std::vector<double>(centres, centres + 3LL * n), vj, vk);
       return;
     }
     const int n = g->orb.nsph;
     const i64 nn = static_cast<i64>(n) * n;
+    if (cache) {
+      LDFT_REQUIRE(g->df && !g->df->direct() && !g->df->work_host() && g->df->b_device_cols() == g->df->naux(),
+                   "gto: shared GIAO/CPHF cache requires in-core DF");
+      g->df->reserve_exchange_right(nocc);
+    }
     ArenaScope sc(g->dev->arena());
     auto& ar = g->dev->arena();
     double* dco = ar.alloc<double>(static_cast<i64>(n) * nocc);
@@ -741,10 +756,68 @@ int ldft_gto_giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, c
     double* dvk = ar.alloc<double>(3 * nn);
     g->dev->upload(dco, co, static_cast<i64>(n) * nocc * sizeof(double));
     g->dev->upload(g->d_mat, d, nn * sizeof(double));
+    if (cache) g->df->set_exchange_right(dco, nocc);
     if (g->ldf) g->ldf->giao_jk(dco, nocc, g->d_mat, std::vector<double>(centres, centres + 3LL * n), dvj, dvk);
-    else g->df->giao_jk(dco, nocc, g->d_mat, std::vector<double>(centres, centres + 3LL * n), dvj, dvk);
+    else g->df->giao_jk(dco, nocc, g->d_mat, std::vector<double>(centres, centres + 3LL * n), dvj, dvk, cache);
     g->dev->download(vj, dvj, 3 * nn * sizeof(double));
     g->dev->download(vk, dvk, 3 * nn * sizeof(double));
+  });
+}
+
+int ldft_gto_giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres, double* vj,
+                     double* vk) {
+  return giao_jk(g, co, nocc, d, centres, vj, vk, false);
+}
+
+int ldft_gto_giao_jk_cache(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres,
+                           double* vj, double* vk) {
+  return giao_jk(g, co, nocc, d, centres, vj, vk, true);
+}
+
+int ldft_gto_cphf(ldft_gto* g, int nocc, const double* c, const double* energy, const double* rhs,
+                  double hybrid, double tol, int max_cycle, int single, int cosx, double* u,
+                  int* iterations, double* relative) {
+  return guarded_on(g, [&] {
+    using Group = gto::GtoMgpu;
+    const int n = g->orb.nsph;
+    LDFT_REQUIRE(nocc > 0 && nocc < n && (g->mgpu || g->df), "gto: invalid CPHF dimensions or fit");
+    LDFT_REQUIRE(!cosx || g->mgpu || g->snk, "gto: missing CPHF COSX grid");
+    const int cached = g->mgpu ? (cosx ? g->mgpu->snk_right_cols() : g->mgpu->exchange_right_cols())
+                               : (cosx ? g->snk->right_cols() : g->df->exchange_right_cols());
+    LDFT_REQUIRE(cached == nocc, "gto: CPHF requires a cached occupied right factor");
+    Device& dev = g->mgpu ? g->mgpu->root_device() : *g->dev;
+    auto& ar = dev.arena();
+    ArenaScope scope(ar);
+    const i64 nn = i64(n) * n, count = 3LL * (n - nocc) * nocc;
+    double* dc = g->mgpu ? ar.alloc<double>(nn) : g->d_mat;
+    double* de = ar.alloc<double>(n);
+    double* dr = ar.alloc<double>(count);
+    double* du = ar.alloc<double>(count);
+    dev.upload(dc, c, nn * sizeof(double));
+    dev.upload(de, energy, n * sizeof(double));
+    dev.upload(dr, rhs, count * sizeof(double));
+    auto exchange = [&](const double* x, double* k, bool fp32) {
+      if (g->mgpu) {
+        g->mgpu->set_exchange_single(fp32);
+        if (cosx) g->mgpu->snk_exchange_right(x, 3, true, k, Group::Memory::Root);
+        else g->mgpu->exchange_right(x, 3, Group::RightOp::Antisymmetric, k, Group::Memory::Root);
+      } else if (cosx) {
+        g->snk->set_single(fp32);
+        g->snk->exchange_right(x, 3, k, true);
+      } else {
+        g->df->set_exchange_single(fp32);
+        g->df->exchange_right(x, 3, k, true);
+      }
+    };
+    try {
+      *iterations = gto::cphf_solve(dev, n, nocc, dc, de, dr, hybrid, tol, max_cycle, single != 0,
+                                    exchange, du, relative);
+    } catch (...) {
+      g->operators().set_single(g->single);
+      throw;
+    }
+    g->operators().set_single(g->single);
+    dev.download(u, du, count * sizeof(double));
   });
 }
 

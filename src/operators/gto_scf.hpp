@@ -1,4 +1,4 @@
-// Layer 3: device-resident restricted SCF for one group of Gaussian ranks.
+// Layer 3: device-resident restricted SCF for one or more Gaussian ranks.
 #pragma once
 
 #include "core/gpu_api.hpp"
@@ -13,7 +13,17 @@ class GtoScf {
   struct Thresholds {
     double energy, residual, grid, single;
   };
-  GtoScf(GtoMgpu& fit, int nocc, int history, GtoXc xc, double hybrid, bool cosx, double enuc,
+  // Grid owners are borrowed, not the current grids: either can be replaced during a solve.
+  struct Operators {
+    GtoMgpu* group;
+    GtoDf* df;
+    const std::unique_ptr<GtoGrid>& grid;
+    const std::unique_ptr<GtoSnK>& snk;
+    void set_single(bool on) const;
+    void set_xc_mode(int mode) const;
+    void exchange(const double* x, int m, Mode mode, double* k) const;
+  };
+  GtoScf(Operators fit, int nocc, int history, GtoXc xc, double hybrid, bool cosx, double enuc,
          Thresholds thresholds, const double* h, const double* s);
   void guess(const double* initial, int columns, bool single);
   // Only scalar energy, residual norm, electron count and decision bits leave the GPU.
@@ -26,7 +36,7 @@ class GtoScf {
   void diagonalize();
   void account_exchange();
 
-  GtoMgpu& fit_;
+  Operators fit_;
   Device& dev_;
   const int n_, occ_;
   const i64 nn_, no_;

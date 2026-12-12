@@ -409,6 +409,11 @@ class DensityFit:
             ranks.append(dict(zip(keys, (v.value for v in values))))
         return dict(backend=self.mgpu_backend, ranks=ranks)
 
+    @property
+    def _in_core_df(self):
+        return (self.fit_method == "dense" and not self.direct and not self.work_host
+                and self.b_device_cols == self.naux)
+
     def defer_j(self, dm):
         """Starts J of dm for take_j after the next K call (split mode: J rides on that K's pass over the host
         part of B); otherwise take_j computes it."""
@@ -815,16 +820,39 @@ class DensityFit:
                                          _ptr(np.ascontiguousarray(d1, dtype=float)), _ptr(out)))
         return out[:, 0], out[:, 1]
 
-    def giao_jk(self, mocc):
-        """London-orbital J^(1), K^(1) of D = 2 mocc mocc^T, each (3, nao, nao), as molecular_nmr.jk_giao_df."""
+    def giao_jk(self, mocc, *, cache_right=False):
+        """London-orbital J^(1), K^(1) of D = 2 mocc mocc^T. Optionally retain B mocc for CPHF."""
         from ._lib import check, lib
         co = np.asfortranarray(mocc, float)
         d = np.asfortranarray(2.0 * co @ co.T)
-        vj = np.zeros((3, self.nao, self.nao))
-        vk = np.zeros((3, self.nao, self.nao))
-        check(lib().ldft_gto_giao_jk(self._h, _ptr(co), co.shape[1], _ptr(d), _ptr(self.centres()), _ptr(vj),
-                                     _ptr(vk)))
-        return -np.ascontiguousarray(vj.transpose(0, 2, 1)), -np.ascontiguousarray(vk.transpose(0, 2, 1))
+        vj = np.empty((3, self.nao, self.nao))
+        vk = np.empty_like(vj)
+        jk = lib().ldft_gto_giao_jk_cache if cache_right else lib().ldft_gto_giao_jk
+        check(jk(self._h, _ptr(co), co.shape[1], _ptr(d), _ptr(self.centres()), _ptr(vj), _ptr(vk)))
+        if cache_right:
+            self._kright = co.shape[1]
+        return np.negative(vj.swapaxes(1, 2), order="C"), np.negative(vk.swapaxes(1, 2), order="C")
+
+    def _cphf(self, coeff, energy, rhs, hybrid, tol, max_cycle, single, cosx):
+        """Device CG with three field directions and the cached occupied right factor."""
+        from ctypes import byref, c_double, c_int
+        from ._lib import check, lib
+
+        no = rhs.shape[2]
+        if (coeff.shape != (self.nao, self.nao) or energy.shape != (self.nao,)
+                or rhs.shape != (3, self.nao - no, no)):
+            raise ValueError("CPHF requires a full set of orbitals and three virtual-occupied blocks")
+        c = np.asfortranarray(coeff, float)
+        e = np.ascontiguousarray(energy, float)
+        b = np.ascontiguousarray(rhs.swapaxes(1, 2), float)
+        u = np.empty_like(b)
+        it, rel = c_int(), c_double()
+        check(lib().ldft_gto_cphf(self._h, no, _ptr(c), _ptr(e), _ptr(b), c_double(hybrid), c_double(tol),
+                                  max_cycle, int(single), int(cosx), _ptr(u), byref(it), byref(rel)))
+        if not rel.value < tol:
+            import warnings
+            warnings.warn(f"CPHF refinement not converged (residual {rel.value:.1e}, tol {tol:.0e})")
+        return u.swapaxes(1, 2), it.value
 
     def vxc_giao(self, dm=None, kind="pbe", x_scale=1.0, c_scale=1.0, factors=None):
         """The GIAO XC term (3, nao, nao), antisymmetric; the density as in vxc."""

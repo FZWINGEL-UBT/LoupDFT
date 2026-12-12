@@ -82,6 +82,12 @@ class GtoDf {
   // outside any arena scope) fixes the capacity.
   void reserve_exchange_right(int ncol);
   void set_exchange_right(const double* y, int ncol);
+  // In-core SCF (device B and work): reserve_exchange_right outside scratch scopes first.
+  // Reference caches B X and overwrites k with K[X, X] in FP64. Delta takes x = change from that
+  // reference Y and overwrites k with K[x, Y] + K[x, Y]^T + K[x, x] (FP32 products, FP64 sums).
+  // Both use device column-major factors nao x ncol and output nao x nao; delta leaves B Y intact.
+  void exchange_reference(const double* x, int ncol, double* k);
+  void exchange_delta(const double* x, double* k);
   // For nset left factors X_s (x: device nao x (ncol nset), the sets one after another):
   // k_s = sum_P (B_P X_s)(B_P Y)^T, minus its transpose when anti (K of X_s Y^T - Y X_s^T); k: nset blocks
   // nao x nao, overwritten.
@@ -89,14 +95,17 @@ class GtoDf {
   int exchange_right_cols() const { return by_cols_; }
   // co: device nao x nocc; d: device nao x nao (= 2 Co Co^T); centres: host nao x 3 (each AO's atom);
   // vj, vk: device 3 x nao x nao (column-major blocks), overwritten.
-  void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj, double* vk);
+  // reuse_right: set_exchange_right(co, nocc) just populated the device cache for this same Co.
+  void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj, double* vk,
+               bool reuse_right = false);
   void giao_nuclei(const NuclearShielding& task, double* d_mat);
   int npair() const { return npair_; }
   // exchange() in single precision (unpacked blocks, products and per-block sums in FP32, summed in FP64):
   // about 1e-7 relative, for early SCF cycles
   void set_exchange_single(bool on) { k_single_ = on; }
   void exchange_single(const double* x, const double* y, int ncol, double* k);
-  void exchange_right_single(const double* x, int nset, double* k);
+  // Optional self product for one SCF delta, sharing the left transform with the cross product.
+  void exchange_right_single(const double* x, int nset, double* k, double* self = nullptr);
   // K of D = L L^T (l: device nao x nocc, localized occupied orbitals, columns grouped): group g holds the
   // orbitals ooff[g] .. ooff[g + 1] - 1 and their AO domain nidx[noff[g] .. noff[g + 1] - 1] (host lists); the AOs
   // paired with the domain (screened shell pairs) are found here. k (nao x nao) overwritten. FP32 when
@@ -194,6 +203,7 @@ class GtoDf {
   double* by_ = nullptr;  // B_P Y of set_exchange_right, per block of pblk: [m + p nao + i nao pb] at P0 nao ncol (direct mode: Y itself, nao x ncol)
   bool by_host_ = false;  // by_ in pinned host memory (work_host_)
   bool work_host_ = false, direct_ = false;
+  bool exchange_in_core() const { return !direct_ && b_ && nd_ == naux_eff_ && !work_host_ && !by_host_; }
   // copy-stream pipeline events: [0, 1] slot filled / emptied by the copy stream, [2, 3] slot used by the main stream
   void* pev_[4] = {nullptr, nullptr, nullptr, nullptr};
   void ensure_pipe();

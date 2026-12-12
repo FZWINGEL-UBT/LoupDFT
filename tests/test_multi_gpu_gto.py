@@ -18,7 +18,7 @@ from pyscf import df, dft, gto  # noqa: E402
 from loupdft.gto import DensityFit  # noqa: E402
 from loupdft.gto_mgpu import _arena_limit, _partition, parse_gpus  # noqa: E402
 from loupdft.gto_scf import NativeRKS  # noqa: E402
-from loupdft.molecular_nmr import shielding  # noqa: E402
+from loupdft.molecular_nmr import giao_shielding, shielding  # noqa: E402
 
 G2 = os.environ.get("LOUPDFT_TEST_GPUS2", "0,0")
 G3 = os.environ.get("LOUPDFT_TEST_GPUS3", "0,0,0")
@@ -466,6 +466,56 @@ def test_resident_scf_iteration_limit_and_reuse(monkeypatch):
     mf.kernel(dm0=dm)
     assert mf.converged and mf.e_tot < ref.e_tot
     np.testing.assert_allclose(mf.mo_coeff.T @ mf.s @ mf.mo_coeff, np.eye(mol.nao), atol=1e-10)
+
+
+@pytest.mark.parametrize("gpus", [[0], G2])
+@pytest.mark.parametrize("method,fp32", [("df", "0"), ("df", "1"), ("cosx", "1")])
+def test_giao_resident_workflow(monkeypatch, gpus, method, fp32):
+    mol, _ = _mol_and_aux(H2O_SYM, H2O_POS)
+    opts = dict(gpus=gpus, xc="pbe0", k_method=method, grid_level=2, coarse_grid_level=0,
+                coarse_switch=1e-2, single_switch=1e-4, conv_tol_grad=1e-7)
+    monkeypatch.setenv("LOUPDFT_CPHF_F32", fp32)
+    monkeypatch.setenv("LOUPDFT_GTO_GPU_EIGH", "1")
+    monkeypatch.setenv("LOUPDFT_GTO_RESIDENT_SCF", "0")
+    monkeypatch.setenv("LOUPDFT_GTO_GPU_CPHF", "0")
+    ref = NativeRKS(mol, **opts)
+    ref.kernel()
+    expected, old = giao_shielding(ref, return_parts=True)
+    monkeypatch.setenv("LOUPDFT_GTO_RESIDENT_SCF", "1")
+    monkeypatch.setenv("LOUPDFT_GTO_GPU_CPHF", "1")
+    mf = NativeRKS(mol, **opts)
+    mf.kernel()
+    actual, parts = giao_shielding(mf, return_parts=True)
+    assert mf.resident_scf and ref.converged and mf.converged
+    assert parts["timings"]["cphf_gpu"] and not old["timings"]["cphf_gpu"]
+    assert abs(mf.e_tot - ref.e_tot) < 1e-10
+    for term in ("dia", "para"):
+        np.testing.assert_allclose(parts[term], old[term], atol=2e-3, rtol=0)
+    np.testing.assert_allclose(actual, expected, atol=2e-3, rtol=0)
+    np.testing.assert_allclose(np.trace(actual - expected, axis1=1, axis2=2) / 3, 0, atol=1e-3)
+
+
+def test_device_cphf_zero_axis_and_refinement_limit():
+    mol, _ = _mol_and_aux(H2O_SYM, H2O_POS)
+    mf = NativeRKS(mol, gpus=[0], xc="hf")
+    mf.kernel()
+    nocc = mol.nelectron // 2
+    co, cv = mf.mo_coeff[:, :nocc], mf.mo_coeff[:, nocc:]
+    mf.fit.set_k_right(co)
+    rhs = np.zeros((3, cv.shape[1], nocc))
+    rhs[1:] = np.random.default_rng(42).normal(size=rhs[1:].shape)
+    args = (mf.mo_coeff, mf.mo_energy, rhs, mf.hyb, 1e-9)
+    with pytest.warns(UserWarning, match="not converged"):
+        partial, steps = mf.fit._cphf(*args, 0, False, False)
+    assert steps == 0
+    np.testing.assert_array_equal(partial, np.zeros_like(rhs))
+    u, steps = mf.fit._cphf(*args, 50, False, False)
+    assert steps > 0
+    np.testing.assert_array_equal(u[0], np.zeros_like(u[0]))
+    k = mf.fit.get_k_right(2 * (cv @ u), anti=True)
+    gaps = mf.mo_energy[nocc:, None] - mf.mo_energy[None, :nocc]
+    residual = gaps * u - 0.5 * (cv.T @ k @ co) - rhs
+    assert np.linalg.norm(residual) < 1e-9 * np.linalg.norm(rhs)
 
 
 @pytest.mark.parametrize("k_method", ["df", "cosx"])

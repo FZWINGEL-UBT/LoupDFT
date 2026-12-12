@@ -900,12 +900,32 @@ void GtoDf::set_exchange_right(const double* y, int ncol) {
   }
 }
 
-void GtoDf::exchange_right_single(const double* x, int nset, double* k) {
+void GtoDf::exchange_reference(const double* x, int ncol, double* k) {
+  LDFT_REQUIRE(exchange_in_core() && ncol > 0, "gto: exchange_reference requires in-core DF and a nonempty factor");
+  set_exchange_right(x, ncol);
+  const int ns = orb_.nsph;
+  for (int p0 = 0; p0 < naux_eff_; p0 += pblk_) {
+    const int pb = std::min(pblk_, naux_eff_ - p0);
+    const double* bx = by_ + static_cast<i64>(p0) * ns * ncol;
+    gemm(dev_, 'N', 'T', ns, ns, pb * ncol, 1.0, bx, ns, bx, ns, p0 == 0 ? 0.0 : 1.0, k, ns);
+  }
+}
+
+void GtoDf::exchange_delta(const double* x, double* k) {
+  LDFT_REQUIRE(exchange_in_core() && by_ && by_cols_ > 0, "gto: exchange_delta requires an in-core reference");
+  ArenaScope sc(dev_.arena());
+  const i64 ns = orb_.nsph, nn = ns * ns;
+  double* cross = dev_.arena().alloc<double>(nn);
+  exchange_right_single(x, 1, cross, k);
+  parallel_for(dev_, nn, [=] __device__(i64 i) { k[i] += cross[i] + cross[i % ns * ns + i / ns]; });
+}
+
+void GtoDf::exchange_right_single(const double* x, int nset, double* k, double* self) {
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
   const int ns = orb_.nsph, nau = naux_eff_, nc = by_cols_;
   const i64 ub = static_cast<i64>(ns) * pblk_, nn = static_cast<i64>(ns) * ns;
-  float* u = ar.alloc<float>(ub * ns);
+  float* u = b32_ ? nullptr : ar.alloc<float>(ub * ns);
   const i64 nx = static_cast<i64>(ns) * nc * nset;
   float* xf = ar.alloc<float>(nx);
   float* kf = ar.alloc<float>(nn);
@@ -924,6 +944,7 @@ void GtoDf::exchange_right_single(const double* x, int nset, double* k) {
   const int sb = static_cast<int>(std::min<i64>(nset, std::max<i64>(1, room / (ub * nc))));
   float* bx = ar.alloc<float>(ub * nc * sb);
   dev_.zero(k, nset * nn * sizeof(double));
+  if (self) dev_.zero(self, nn * sizeof(double));
   for (int p0 = 0; p0 < nau; p0 += pblk_) {
     const int pb = std::min(pblk_, nau - p0), rows = ns * pb;
     const int bi = p0 / pblk_;
@@ -945,6 +966,12 @@ void GtoDf::exchange_right_single(const double* x, int nset, double* k) {
         const float* kk = kf;
         double* ks = k + (s0 + s) * nn;
         parallel_for(dev_, nn, [=] __device__(i64 i) { ks[i] += static_cast<double>(kk[i]); });
+        if (self) {
+          // K[Delta, Delta] and K[Delta, Y] have separate FP64 sums of FP32 block products.
+          const float* left = bx + s * static_cast<i64>(rows) * nc;
+          gemm_batched(dev_, 'N', 'T', ns, ns, pb * nc, 1.0f, left, ns, 0, left, ns, 0, 0.0f, kf, ns, 0, 1);
+          parallel_for(dev_, nn, [=] __device__(i64 i) { self[i] += static_cast<double>(kk[i]); });
+        }
       }
     }
   }
@@ -1051,7 +1078,10 @@ int GtoDf::block_triples(int s0, int s1, std::vector<Triple>& tr, int lmax, bool
 }
 
 void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj,
-                    double* vk) {
+                    double* vk, bool reuse_right) {
+  LDFT_REQUIRE(!reuse_right || (exchange_in_core() && naux_eff_ == aux_.nsph && by_ && by_cols_ == nocc &&
+                                nocc > 0 && nocc <= orb_.nsph),
+               "gto: GIAO reuse requires uncompressed in-core DF and cached B Co with nocc columns");
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
   PhaseTimer pt(dev_, "giao_jk");
@@ -1104,17 +1134,20 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
   } else {
     // per block of R: bcb = (B_R Co)[m, r, o], bwb[m + o ns + r ns nocc] its permutation, BC' += bwb W[R, :]
     ArenaScope s2(ar);
-    double* u = ar.alloc<double>(static_cast<i64>(ns) * pblk_ * ns);
-    double* bcb = ar.alloc<double>(sbc * pblk_);
+    // B Co is FP64 even when LOUPDFT_GIAO_F32 selects FP32 for the later g_P Co and K products.
+    double* u = reuse_right ? nullptr : ar.alloc<double>(static_cast<i64>(ns) * pblk_ * ns);
+    double* bcb = reuse_right ? nullptr : ar.alloc<double>(sbc * pblk_);
     // bwb gathers whole unpack blocks (up to 1 GiB) for each product with W: few products of large K
     const int kcap = std::min(nau, std::max(pblk_, static_cast<int>(kUnpackBytes / (8.0 * sbc)) / pblk_ * pblk_));
     double* bwb = ar.alloc<double>(sbc * kcap);
     int g0 = 0;  // first auxiliary function gathered in bwb
     for (int p0 = 0; p0 < nau; p0 += pblk_) {
       const int pb = std::min(pblk_, nau - p0), rows = ns * pb;
-      unpack(p0, pb, u);
-      gemm(dev_, 'N', 'N', rows, nocc, ns, 1.0, u, rows, co, ns, 0.0, bcb, rows);
-      const double* bcc = bcb;
+      if (!reuse_right) {
+        unpack(p0, pb, u);
+        gemm(dev_, 'N', 'N', rows, nocc, ns, 1.0, u, rows, co, ns, 0.0, bcb, rows);
+      }
+      const double* bcc = reuse_right ? by_ + static_cast<i64>(p0) * sbc : bcb;
       double* bw = bwb + static_cast<i64>(p0 - g0) * sbc;
       const i64 rws = rows;
       parallel_for(dev_, sbc * pb, [=] __device__(i64 i) {

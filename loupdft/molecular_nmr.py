@@ -395,6 +395,16 @@ def _atom_terms(mol, dmh, keep_h01=True, symmetry=False):
     return dia, h01
 
 
+def _field_integrals(mol):
+    """First-order one-electron Hamiltonian and overlap, independent of the DF and XC derivatives."""
+    h1 = -0.5 * mol.intor("int1e_giao_irjxp", 3)
+    h1 -= mol.intor("int1e_igkin", 3)
+    h1 -= mol.intor("int1e_ignuc", 3)
+    if mol.has_ecp():
+        h1 -= mol.intor_asymmetric("ECPscalar_ignuc", 3)
+    return h1, -mol.intor("int1e_igovlp", 3)
+
+
 def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False, giao_2e=None):
     """giao_2e: "exact" (libcint four-centre derivative integrals on the CPU) or "df" (density fitting with the
     mean field's auxiliary basis, on its device); default "df" for density-fitted mean fields.
@@ -445,50 +455,74 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
         pool.shutdown(wait=False)
 
     t0 = time.perf_counter()
-    h1 = xp.asarray(-0.5 * mol.intor("int1e_giao_irjxp", 3) - mol.intor("int1e_igkin", 3)
-                    - mol.intor("int1e_ignuc", 3))
-    if mol.has_ecp():  # the ECP's GIAO derivative, as the nuclear attraction's (PySCF prop.nmr)
-        h1 = h1 - xp.asarray(mol.intor_asymmetric("ECPscalar_ignuc", 3))
-    s1 = xp.asarray(-mol.intor("int1e_igovlp", 3))
-    timings["int1e"] = time.perf_counter() - t0
-    if xctype != "HF":
-        if native:
+    if native and giao_2e == "df":
+        # Only libcint runs on the worker. All GPU calls stay on the owning thread.
+        # Charge just the exposed wait to int1e, not time already attributed to JK/XC.
+        from concurrent.futures import ThreadPoolExecutor
+        share_right = hf_like and not use_cosx and mf.fit._in_core_df
+        with ThreadPoolExecutor(1) as pool:
+            fields = pool.submit(_field_integrals, mol.copy())
             t1 = time.perf_counter()
-            h1 = h1 + mf.fit.vxc_giao(None, mf.kind, mf.x_scale, mf.c_scale, factors=np.sqrt(2.0) * Co)
+            timings["int1e"] = t1 - t0
+            if xctype != "HF":
+                vxc = mf.fit.vxc_giao(None, mf.kind, mf.x_scale, mf.c_scale, factors=np.sqrt(2.0) * Co)
+            timings["vxc_giao"] = time.perf_counter() - t1 if xctype != "HF" else 0.0
+            t1 = time.perf_counter()
+            vj, vk = mf.fit.giao_jk(Co, cache_right=share_right)
+            timings["jk_giao"] = time.perf_counter() - t1
+            wait = time.perf_counter()
+            h1, s1 = fields.result()
+            timings["int1e"] += time.perf_counter() - wait
+        if xctype != "HF":
+            h1 += vxc
+            del vxc
+        h1 += vj
+        if hyb:
+            vk *= 0.5 * hyb
+            h1 -= vk
+        del vj, vk
+    else:
+        share_right = False
+        h1, s1 = map(xp.asarray, _field_integrals(mol))
+        timings["int1e"] = time.perf_counter() - t0
+        if xctype == "HF":
+            timings["vxc_giao"] = 0.0
+        elif native:
+            t1 = time.perf_counter()
+            h1 += mf.fit.vxc_giao(None, mf.kind, mf.x_scale, mf.c_scale, factors=np.sqrt(2.0) * Co)
             timings["vxc_giao"] = time.perf_counter() - t1
         else:
             h1 = h1 + vxc_giao(mf, dm, timings=timings)
-    else:
-        timings["vxc_giao"] = 0.0
-    share_right = distributed and giao_2e == "df" and hyb != 0 and not use_cosx
-    if native and giao_2e == "df":
-        # The field derivative uses the chosen dense/local fit, not COSX quadrature.
-        t1 = time.perf_counter()
-        if share_right:
-            mf.fit.set_k_right(Co)  # B Co feeds both the GIAO derivative and CPHF
-        vj, vk = mf.fit.giao_jk(Co)
-        timings["jk_giao"] = time.perf_counter() - t1
-    elif giao_2e == "df":
-        vj, vk = jk_giao_df(mol, _auxmol(mf), dm, Co, timings=timings)
-    else:
-        vj, vk = jk_giao(mol, dm, timings)
-    h1 = h1 + xp.asarray(vj)
-    if hyb != 0:
-        h1 = h1 - 0.5 * hyb * xp.asarray(vk)
+        if giao_2e == "df":
+            vj, vk = jk_giao_df(mol, _auxmol(mf), dm, Co, timings=timings)
+        else:
+            vj, vk = jk_giao(mol, dm, timings)
+        h1 = h1 + xp.asarray(vj)
+        if hyb:
+            h1 = h1 - 0.5 * hyb * xp.asarray(vk)
 
     # native: every CPHF exchange in FP32 (LOUPDFT_CPHF_F32=0: the right-hand side's K and the first residual in
     # FP64); shieldings move by ~1e-5 ppm
     cphf_single = os.environ.get("LOUPDFT_CPHF_F32", "1") != "0"
-    # occupied block: U_ij = -1/2 S1_ij, its density D1_oo = 2 (Co U_oo Co^T - h.c.) = -2 Co S1_oo Co^T
+    # Keep the one-card default arithmetic unchanged. A truncated or reordered
+    # MO basis, or verbose per-step diagnostics, needs the general host solver.
+    cg_default = "1" if distributed or getattr(mf, "resident_scf", False) else "0"
+    device_cg = (native and hf_like and not verbose and mf.fit._in_core_df
+                 and os.environ.get("LOUPDFT_GTO_GPU_CPHF", cg_default) != "0"
+                 and C.shape == (mol.nao, mol.nao) and 0 < Co.shape[1] < mol.nao
+                 and np.all(occ[:Co.shape[1]] > 0) and np.all(occ[Co.shape[1]:] == 0))
+    timings["cphf_gpu"] = bool(device_cg)
+    # Occupied block: U_ij = -1/2 S1_ij, so D1_oo = -2 Co S1_oo Co^T.
     s1oo = Co.T @ s1 @ Co
     d1oo = -2.0 * (Co @ s1oo @ Co.T)  # 2 (C_o U_oo C_o^T - h.c.), U_oo = -S1_oo / 2
     t0 = time.perf_counter()
 
     def vo(a):
         # Contract the occupied index first: no 3 x nvirtual x nao intermediate.
-        return Cv.T @ (a @ Co) if distributed else Cv.T @ a @ Co
+        return Cv.T @ (a @ Co) if distributed or device_cg else Cv.T @ a @ Co
 
     rhs = vo(h1) - vo(s1) * eo[None, None, :]
+    del h1, s1
     if hyb != 0:
         if native:  # d1oo = (-2 Co S1oo) Co^T
             if use_cosx:
@@ -510,8 +544,10 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
         else:
             k1 = _get_k(mf, d1oo, xp)
         rhs = rhs + vo(-0.5 * hyb * k1)
+        del k1
     rhs = -rhs
-    de = ev[:, None] - eo[None, :]
+    if not device_cg:
+        de = ev[:, None] - eo[None, :]
 
     def d1_of(u):  # first-order density of the virtual-occupied block, antisymmetric
         t = (Cv @ u @ Co.T) * 2.0
@@ -533,14 +569,17 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
         return out
 
     # preconditioned CG, the three field directions together (A is Hermitian positive definite)
-    u = rhs / de[None]
     it = 0
-    if native and hyb != 0 and u.size > 0:
+    if device_cg:
+        u, it = mf.fit._cphf(C, e, rhs, hyb, tol, max_cycle, cphf_single, use_cosx)
+    elif native and hyb != 0 and rhs.size > 0:
         # CG with single-precision K to a relative residual of 1e-5, then iterative refinement: the residual with
         # double-precision K, its correction again in single precision (two or three double applications instead of
         # one per CG step)
         u, it = _cphf_refined(apply_a, rhs, de, tol, max_cycle, mf.fit, verbose, all_single=cphf_single)
-    elif hyb != 0 and u.size > 0:
+    else:
+        u = rhs / de[None]
+    if not native and hyb != 0 and u.size > 0:
         r = rhs - apply_a(u)
         bn = xp.sqrt(xp.einsum("xai,xai->x", rhs, rhs))
 
