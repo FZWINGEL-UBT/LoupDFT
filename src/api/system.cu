@@ -33,7 +33,7 @@ bool build_time_key(const std::string& key) {
   static const char* const names[] = {"ecut", "ecut_rho", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin",
                                       "chefsi_degree", "symmetry_all_translations", "gemm_emulation", "k_window", "mgga_core_tau", "mgga_alpha_reg",
                                       "gemm_mantissa_bits", "gemm_emulation_work", "xc", "eigensolver", "precision",
-                                      "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid", "nmr_dual",
+                                      "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid", "nmr_dual", "nmr_eig",
                                       "fft_prune", "fft_fused", "sym_orbits", "xc_orbits", "rho_real_fft", "table_cache", "search_metric",
                                       "conj_reuse", "tail_metric", "tail_gram", "fft_coop", "tail_rot",
                                       "tail_ortho", "paw_device", "paw_device_share", "rs_projectors", "rs_mask", "hubbard_projectors", "nmr",
@@ -191,6 +191,10 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "fp32_ritz") params.fp32_ritz = v;
   else if (key == "dual_grid") params.dual_grid = static_cast<int>(v);
   else if (key == "nmr_dual") params.nmr_dual = static_cast<int>(v);
+  else if (key == "nmr_eig") {
+    LDFT_REQUIRE(0 <= v && v <= 2, "nmr_eig must be 0, 1 or 2");
+    params.nmr_eig = static_cast<int>(v);
+  }
   else if (key == "tail_eig") {
     LDFT_REQUIRE(v >= 0 && v <= 2, "tail_eig is 0, 1 or 2");
     params.tail_eig = static_cast<int>(v);
@@ -1509,12 +1513,13 @@ void System::get_array(const std::string& name, int index, void* buf, i64 bytes)
     if (name == "nmr_chi_pgv") return arr9(n.chi_pgv);
     if (name == "nmr_chi_vgv") return arr9(n.chi_vgv);
     if (name == "nmr_shape") return arr9(n.shape);
-    if (name == "nmr_work") {
+    if (name == "nmr_work" || name == "nmr_eig_work") {
       std::vector<i64> work;
       work.reserve(2 * ranks());
       for (int r = 0; r < ranks(); ++r) {
         const NmrResult& part = r ? peers[r - 1]->last_nmr : n;
-        work.insert(work.end(), {part.zero_rhs, part.shifted_k});
+        if (name == "nmr_work") work.insert(work.end(), {part.zero_rhs, part.shifted_k});
+        else work.insert(work.end(), {part.eig_rhs, part.eig_newton});
       }
       return copy_host(work, buf, bytes, name);
     }

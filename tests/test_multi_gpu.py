@@ -20,6 +20,7 @@ import util
 
 G2 = os.environ.get("LOUPDFT_TEST_GPUS2", "0,0")
 G3 = os.environ.get("LOUPDFT_TEST_GPUS3", "0,0,0")
+G4 = os.environ.get("LOUPDFT_TEST_GPUS4", os.environ.get("LOUPDFT_TEST_GPUS3", "0,0,0,0"))
 TIGHT = dict(scf_etol=1e-12, scf_rtol=1e-10, scf_max_iter=120)
 
 CASES = {
@@ -259,6 +260,43 @@ def test_nmr_single_k_response_split(kind, gpus, k, tr):
     shifts = [w["shifted_k"] for w in work]
     assert sum(shifts) == (3 if many["time_reversal"] else 6)
     assert max(shifts) - min(shifts) <= 1
+
+
+def test_nmr_independent_axes_shape():
+    """When each rank owns one q=0 direction the shape term still has to
+    cancel the shifted susceptibility to 1e-3 ppm after division by q²."""
+    import test_nmr
+    files = [test_nmr.gipaw_upf(el) for el in ("Si", "O")]
+    out = []
+    for kw in (dict(nmr_eig=0), dict(gpus=G3, nmr_eig=2)):
+        with System(test_nmr.CELL, files, test_nmr.ATOM_SPECIES, test_nmr.FRAC, 10.0, kpts=[[0, 0, 0]],
+                    xc="pbe_qe", nbands=28, nmr=1, **kw) as s:
+            assert s.scf(scf_etol=1e-11, scf_rtol=1e-9, scf_max_iter=120)["converged"]
+            out.append(s.nmr())
+    _nmr_close(*out)
+
+
+@pytest.mark.parametrize("kind,gpus", [("nc", G4), ("us", G4), ("paw", G4)])
+def test_nmr_shared_eigen_corrections(kind, gpus):
+    """The otherwise idle rank must solve actual correction columns. Check the occupied
+    subspace indirectly through all shielding terms against independent complex LOBPCG."""
+    import test_nmr
+    files = ([test_nmr.gipaw_upf(el) for el in ("Si", "O")] if kind == "nc" else test_nmr._quartz_files(kind))
+    out = []
+    for kw in (dict(nmr_eig=0, real_gamma=0), dict(nmr_eig=2, gpus=gpus, gpu_split_rows=2, fft_batch=5)):
+        with System(test_nmr.CELL, files, test_nmr.ATOM_SPECIES, test_nmr.FRAC, 10.0, kpts=[[0, 0, 0]],
+                    xc="pbe_qe", ecut_rho={"nc": 40., "us": 100., "paw": 60.}[kind], nbands=28, nmr=1, **kw) as s:
+            assert s.scf(**TIGHT)["converged"]
+            out.append(s.nmr(q=0.012, eig_tol=2e-9))
+    ref, group = out
+    _nmr_close(ref, group)
+    assert group["eig_residual"] <= 2e-9
+    assert ref["work"][0]["eig_rhs"] == 0
+    work = group["work"]
+    assert sum(w["shifted_k"] for w in work) == sum(w["eig_newton"] for w in work) == 3
+    assert all(w["eig_rhs"] >= 72 // len(work) for w in work)
+    if len(work) == 4:
+        assert work[0]["shifted_k"] == 0 and work[0]["eig_rhs"] == 18
 
 
 def test_nmr_shared_reconstruction_changes():

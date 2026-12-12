@@ -110,6 +110,9 @@ def run_pw(name, ngpu):
             rec["t_nmr"] = time.perf_counter() - t2
             rec["nmr_seconds"] = {k: float(v) for k, v in n["seconds"].items()}
             rec["nmr_work"] = n["work"]
+            rec["nmr_eig_residual"] = float(n["eig_residual"])
+            if not (0 <= rec["nmr_eig_residual"] <= 1e-8):
+                raise RuntimeError(f"unconverged shifted eigensolve: {rec}")
             nocc = round(s.get_d("nelec") / 2)
             if (sum(rank["zero_rhs"] for rank in n["work"]) != 3 * nocc * s.nk or
                     sum(rank["shifted_k"] for rank in n["work"]) != (3 if n["time_reversal"] else 6) * s.nk):

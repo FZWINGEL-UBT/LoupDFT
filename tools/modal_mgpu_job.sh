@@ -20,6 +20,7 @@ else
   fi
   mapfile -t cards < <(nvidia-smi --query-gpu=compute_cap --format=csv,noheader)
   ngpu=${#cards[@]}
+  if (( ngpu >= 4 )); then export LOUPDFT_TEST_GPUS4=0,1,2,3; fi
   (( ngpu >= 3 )) || { echo 'the three-rank tests require at least three distinct GPUs' >&2; exit 3; }
   case ${cards[0]} in 8.*) arch=sm_80;; 9.*) arch=sm_90;; *) echo "no build for ${cards[0]}" >&2; exit 3;; esac
   export LOUPDFT_LIB=$PWD/lib/$arch/libloupdft.so

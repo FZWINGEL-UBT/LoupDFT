@@ -109,6 +109,7 @@ struct SystemParams {
   int dual_grid = 1;
   // NMR on the wavefunctions' own grid when there is one (0: on the density grid)
   int nmr_dual = 1;
+  int nmr_eig = 1;  // shifted eigensolver: 0 LOBPCG, 1 owner correction, 2 shared correction
   // the mixed tail's projected eigenproblem (LobpcgMixed::set_tail_eig): only its lowest pairs, 1 to 1.6% of
   // an SCF with real wavefunctions (0: the batched routine for all pairs)
   int tail_eig = 2;

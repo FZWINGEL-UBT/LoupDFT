@@ -70,6 +70,7 @@ void System::nmr_rank(const NmrOptions& opt, const GipawData& gipaw, int nocc) {
   // at -k, which the wedge does not hold (with or without the inversion: quartz chi +9 instead of -68.5, Si
   // sigma 2037 instead of 177).
   NmrOptions o = opt;
+  o.eig_method = params.nmr_eig;
   if (comm) {
     o.comm = comm;
     o.kfrac_all = &kfrac_all;

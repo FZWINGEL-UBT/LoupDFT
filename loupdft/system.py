@@ -16,7 +16,8 @@ from ._lib import check, lib, ptr
 # it is known at construction.
 BUILD_KEYS = ("ecut", "ecut_rho", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin", "chefsi_degree",
               "symmetry_all_translations", "gemm_emulation", "gemm_mantissa_bits", "gemm_emulation_work", "xc", "eigensolver", "precision",
-              "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid", "nmr_dual", "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache", "search_metric",
+              "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid", "nmr_dual", "nmr_eig",
+              "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache", "search_metric",
               "conj_reuse", "tail_metric", "tail_gram", "fft_coop", "tail_rot", "tail_ortho",
               "paw_device", "paw_device_share", "hubbard_projectors", "profile", "smearing", "xc_orbits", "rs_projectors",
               "rs_mask", "nmr", "gpus", "ngpu", "gpu_split", "gpu_split_rows")
@@ -328,7 +329,11 @@ class System:
 
         Build with nmr=1 to size device memory for the response. At a single k-point a band-split SCF
         distributes the zero-shift velocity columns and then whole nonzero shifts. ``work`` lists the
-        number of velocity columns and shifted k-points processed by each rank, in gpu_layout order.
+        velocity columns, shifted k-points, eigen-correction columns (eig_rhs) and accepted Newton
+        solves (eig_newton) on each rank in gpu_layout order. With one k-point and a mixed-precision
+        warm start, nmr_eig=1 (default) corrects each shifted subspace on its owner. nmr_eig=2
+        shares the first correction when time reversal, at least three ranks and workspace allow.
+        Both check the residual in double precision and fall back to LOBPCG (nmr_eig=0).
         ``seconds`` covers the native call: eig, cg and current on the rank with the longest response,
         and other (including setup and the final reduction). The ranks share host reconstruction
         tables; table_cache=0 rebuilds them on each call."""
@@ -346,7 +351,9 @@ class System:
         out["eig_iterations"], out["warm_start"], out["k_chunk"] = int(st[7]), bool(st[8]), int(st[9])
         out["time_reversal"], out["cg_rounds"] = bool(st[10]), int(st[11])
         work = self.array("nmr_work", np.int64, (self.get_i("ngpu"), 2))
-        out["work"] = [dict(zero_rhs=int(z), shifted_k=int(k)) for z, k in work]
+        eig = self.array("nmr_eig_work", np.int64, work.shape)
+        out["work"] = [dict(zero_rhs=int(z), shifted_k=int(k), eig_rhs=int(rhs), eig_newton=int(done))
+                       for (z, k), (rhs, done) in zip(work, eig)]
         out["iso"] = np.trace(out["total"], axis1=1, axis2=2) / 3.0
         return out
 

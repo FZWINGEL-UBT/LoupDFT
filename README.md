@@ -191,12 +191,19 @@ uses complex wavefunctions even when it is the only point assigned to its GPU.
 
 For crystal NMR, pass `nmr=1` when building the system, converge `s.scf()`, then call `s.nmr()`.
 A real Γ ground state is expanded for the response. With one k-point the GPUs share the zero-shift
-response, then take independent shifts: three with time reversal and six without it. Start with
-three GPUs for Γ; a fourth cannot take a fourth shifted solve. `s.nmr()` returns `work` in rank
-order (`zero_rhs` velocity columns and `shifted_k` nonzero (k,q) pairs). A mesh instead divides
-the k-points. These paths require a closed-shell insulator with GIPAW data. Reuse the same
+response, then take independent shifts: three with time reversal and six without it. A mesh instead
+divides the k-points. These paths require a closed-shell insulator with GIPAW data. Reuse the same
 `System` for repeated responses: all ranks share its host projector tables, even when
 `table_cache=0` requests a fresh build for each call.
+
+Start with three GPUs for Γ. On 27-atom quartz a fourth cut repeat response time from 140 to
+132 ms; on nine atoms three were faster. The default `System(..., nmr=1, nmr_eig=1)` corrects
+each shifted occupied subspace on its own GPU, checks the residual in double precision and
+falls back to LOBPCG (`nmr_eig=0`). With one k-point, time reversal and at least three GPUs,
+`nmr_eig=2` can split the first correction across all ranks. This used all four A100s but took
+145 ms on the 27-atom case. Check `s.nmr()["work"]` in rank order: `zero_rhs` counts velocity
+columns, `shifted_k` nonzero (k,q) pairs, `eig_rhs` correction columns and `eig_newton` accepted
+shifted solves.
 
 For molecular SCF, `NativeRKS(..., gpus=[0, 1], fit_method="dense", k_method="df")`
 distributes the density fit; `mf.fit.gpu_layout` reports placement after the build.
@@ -206,7 +213,7 @@ Measure the actual system: setup and communication can outweigh the savings. For
     PYTHONPATH="$PWD:$PWD/tests" python tools/mgpu_bench.py run.json --gpus 1,2,4 --cases si216_gamma,si64_k,quartz_nmr
     PYTHONPATH="$PWD:$PWD/tests" python tools/mgpu_bench.py nmr.json --gpus 1,2,3 --cases quartz_gamma_nmr,quartz_nmr
 
-See `PLAN.md` §§15.4–15.5 for measurements and accuracy checks.
+See `PLAN.md` §§15.4–15.6 for measurements and accuracy checks.
 
 ### Cold r²SCAN starts on displaced Si216
 

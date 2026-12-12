@@ -50,6 +50,7 @@ struct NmrOptions {
   double eig_tol = 1e-8;      // occupied states at k + q: residual norm (quartz: 1e-8 and 1e-10 agree to
                               // 1e-3 ppm, 1e-6 moves chi by 1.5e-4 relative)
   int eig_max_iter = 200;
+  int eig_method = 1;         // 0 LOBPCG, 1 shift-local or 2 band-shared Newton correction
   int extra_bands = 4;        // bands beyond the occupied ones in the k + q eigensolves
   std::string projector = "smooth";  // GIPAW projector shape (crystal/gipaw.hpp)
   double rs_ratio = 1.5;
@@ -81,6 +82,7 @@ struct NmrResult {
   bool time_reversal = false;                     // only the +q passes ran (NmrOptions::time_reversal)
   int cg_rounds = 0;                              // refinement rounds (mixed precision), all passes
   i64 zero_rhs = 0, shifted_k = 0;                // rank-local q=0 velocity columns and (k, nonzero q) solves
+  i64 eig_rhs = 0, eig_newton = 0;               // correction columns solved here, shifted solves accepted here
   bool warm_start = false;                        // the shifted passes started from the q = 0 response
   int k_chunk = 0;                                // k-points per pass
   double cg_residual = 0.0;                       // largest final residual

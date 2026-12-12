@@ -3847,6 +3847,43 @@ thread, 22.95→5.79 ms with four. Bitwise equality at both thread counts for th
 and radial tables (smooth/step/single, two ranges and radius ratios) and all angular blocks
 through l=3. Not an additional measured GPU speedup.
 
+### 15.6. Single-k shifted eigenproblems (12 Dec 2026)
+
+For the GIPAW response (Pickard & Mauri, PRB 63, 245101, 2001; Yates et al.,
+PRB 76, 024401, 2007), the zero-shift solution already gives a first-order
+approximation to the occupied subspace at k+q. In the Ritz basis the projected
+Newton equation separates by occupied column (Edelman, Arias & Smith, SIAM J.
+Matrix Anal. Appl. 20, 303, 1998). Use mixed-precision corrections with the
+appropriate overlap, require the requested residual on a fresh double-precision
+Hamiltonian application, and use LOBPCG if the warm start is unavailable or
+the correction fails. The zero-shift response enters the susceptibility with
+a factor proportional to 1/q². Tightening that solve reduced the 10 Ha quartz
+three-rank vs one-rank maximum tensor difference from 0.00144 to 0.00041 ppm.
+
+Four A100-SXM4-40GB, NCCL, Γ quartz repeated three times along c (27 atoms,
+20 Ha, 84 bands, q=0.01, SCF 1e-10/1e-8, eig 1e-8, CG 1e-7). Same binary,
+ABCCBA then CBAABC, fresh System and cache per letter. Medians in ms over
+four calls per column and method. Wall time is `s.nmr()` only, excluding SCF;
+the eig column is the native stage on the longest response rank, not GPU-summed.
+
+| `nmr_eig` | First | Repeat | Repeat eig | First correction columns by rank |
+|---|---:|---:|---:|---|
+| A: 0 LOBPCG | 321.7 | 219.1 | 112.8 | — |
+| B: 1 shift owner (default) | 220.6 | 131.8 | 24.6 | 0/72/72/72 |
+| C: 2 shared | 252.3 | 145.5 | 30.0 | 54/54/54/54 |
+
+B beat A by 1.74× and 1.64× on repeats in the two orders. C also beat A but
+lost to B in both repeat orders. It shares a single Ritz basis per shift and
+returns the corrected columns; the transfers and smaller local solves did not
+pay here. B repeat wall at 1/2/3/4 GPUs: 345.8/230.9/140.4/131.8 ms (two
+repeats each at 1–3 GPUs). At 9 atoms, 25 Ha, three GPUs took 44.4 ms vs 46.7
+on four. Do not extrapolate these to a k-mesh or to the full SCF workflow.
+
+Across 46 calls vs one-card LOBPCG on the corresponding structure, max
+|Δiso| 0.000081 ppm, |Δtotal| 0.000195 ppm, SCF energy difference <1.3e-11 Ha,
+eigen residual <8.35e-9 and CG residual <6.21e-8. Full tensor and individual
+terms checked, including independent NC, ultrasoft and PAW tests on four GPUs.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,
