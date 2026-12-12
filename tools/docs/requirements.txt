@@ -1,0 +1,6 @@
+# The tools that build the documentation site (`python -m mkdocs build --strict`; .github/workflows/docs.yml).
+# Versions are pinned to the toolchain the site was written and verified with.
+mkdocs==1.6.1
+mkdocs-material==9.8.1
+mkdocstrings==1.0.8
+mkdocstrings-python==2.0.11

@@ -48,7 +48,7 @@ def label(structures: Sequence[dict], workers: int = 4, forces: bool = True, str
     structures: dictionaries of System arguments (cell, species, atom_species, frac, and optionally kmesh,
     kshift, symmetry and build parameters); params: parameters common to all (ecut, xc, SCF parameters).
     A structure's own entries win. Returns per structure the SCF result's energy, converged, iterations and
-    gap, with ``forces`` [natoms][3] (Ha/Bohr) and ``stress`` [3][3] (Ha/Bohr^3) as asked."""
+    gap, with ``forces`` ``[natoms][3]`` (Ha/Bohr) and ``stress`` ``[3][3]`` (Ha/Bohr^3) as asked."""
 
     def one(st: dict) -> dict:
         kw = {**params, **st}

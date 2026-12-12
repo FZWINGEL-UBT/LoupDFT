@@ -1,0 +1,115 @@
+site_name: LoupDFT
+site_description: GPU-native C++20/CUDA plane-wave Kohn-Sham DFT, molecular GTO, NMR shielding, and TenXC engine
+# Build with `python -m mkdocs build --strict` using the pinned tools in tools/docs/requirements.txt.
+# Published on GitHub Pages by .github/workflows/docs.yml.
+site_url: https://fzwingel-ubt.github.io/LoupDFT/
+repo_url: https://github.com/FZWINGEL-UBT/LoupDFT
+repo_name: FZWINGEL-UBT/LoupDFT
+copyright: Copyright &copy; 2026 Fabian Zwingel &mdash; MIT License
+strict: true
+docs_dir: docs
+
+theme:
+  name: material
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.instant
+    - toc.follow
+    - content.code.copy
+    - content.tabs.link
+    - search.suggest
+    - search.highlight
+  palette:
+    - scheme: default
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - scheme: slate
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+validation:
+  omitted_files: warn
+  absolute_links: warn
+  unrecognized_links: warn
+  anchors: warn
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - footnotes
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight
+  - pymdownx.inlinehilite
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+
+extra_javascript:
+  - javascripts/mathjax.js
+  - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js
+
+extra_css:
+  - stylesheets/extra.css
+
+plugins:
+  - search
+  - mkdocstrings:
+      default_handler: python
+      handlers:
+        python:
+          paths: [.]
+          options:
+            docstring_style: null
+            show_source: false
+            show_root_heading: true
+            show_root_full_path: false
+            members_order: source
+            filters: ["!^_"]
+            show_signature_annotations: true
+            separate_signature: true
+            heading_level: 2
+
+nav:
+  - Home: index.md
+  - Getting started:
+      - Install & Build: install.md
+      - Quickstart: quickstart.md
+  - Core Engine & Guides:
+      - Plane-Wave DFT: guide/plane-wave.md
+      - DFT+U: guide/dft-plus-u.md
+      - Eigensolvers & SCF Mixing: guide/solvers-and-mixing.md
+      - Warm Restarts & XL-BOMD: guide/restarts-and-xlbomd.md
+      - Workflows & ASE: guide/workflows-and-ase.md
+      - Molecular GTO & DF-RKS: guide/molecular-gto.md
+      - NMR Shielding (GIPAW & GIAO): guide/nmr.md
+      - Multi-GPU & ROCm/HIP: guide/multi-gpu-and-rocm.md
+  - TenXC Functional: tenxc.md
+  - Architecture: architecture.md
+  - Verification & Benchmarks:
+      - Oracle Verification: verification.md
+      - Performance Benchmarks: benchmarks.md
+      - Limitations & Roadmap: limitations.md
+  - Reference:
+      - Python API: reference/api.md
+      - C ABI Headers: reference/c-api.md
+      - Environment Variables: reference/environment.md
+      - Literature & Citations: reference/papers.md
+  - Development: development.md

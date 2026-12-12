@@ -240,4 +240,13 @@ A file includes only its own layer and lower ones (`tools/check_layers.py`). The
   [TenXC](plans/tenxc-v3.md#14-response-placement-and-cost) can split correlation nodes explicitly.
   See [placement limits and measured scope](PLAN.md#153-current-single-card-evidence-and-tenxc-response-use).
 
-No licence has been chosen yet; until one is, the code is not licensed for redistribution.
+## Documentation
+
+The documentation is at <https://fzwingel-ubt.github.io/LoupDFT/>: install and build guides, plane-wave DFT,
+molecular GTO, GIPAW/GIAO NMR, a dedicated [TenXC functional guide](https://fzwingel-ubt.github.io/LoupDFT/tenxc/),
+verification, benchmarks, and Python/C API references. Its sources live in `docs/` and build with
+`mkdocs build --strict` (`pip install -r tools/docs/requirements.txt`).
+
+## Licence
+
+LoupDFT is distributed under the MIT License (`LICENSE`, Copyright (c) 2026 Fabian Zwingel).

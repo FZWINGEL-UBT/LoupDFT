@@ -1,0 +1,167 @@
+/* LoupDFT scientific palette and layout refinements for MkDocs Material. */
+
+[data-md-color-scheme="default"] {
+  --md-primary-fg-color: #1e3557;
+  --md-primary-fg-color--light: #2b4a78;
+  --md-primary-fg-color--dark: #14243c;
+  --md-accent-fg-color: #0e8a8a;
+  --md-accent-fg-color--transparent: rgba(14, 138, 138, 0.12);
+  --ldft-hero-bg: linear-gradient(135deg, rgba(30, 53, 87, 0.06) 0%, rgba(14, 138, 138, 0.08) 100%);
+  --ldft-hero-border: rgba(30, 53, 87, 0.16);
+  --ldft-badge-bg: rgba(30, 53, 87, 0.08);
+  --ldft-badge-fg: #1e3557;
+  --ldft-card-border: rgba(30, 53, 87, 0.14);
+  --ldft-card-hover-border: rgba(14, 138, 138, 0.55);
+  --ldft-card-shadow: 0 4px 16px rgba(20, 36, 60, 0.06);
+  --ldft-table-stripe: rgba(30, 53, 87, 0.025);
+  --ldft-eco-bg: rgba(30, 53, 87, 0.04);
+}
+
+[data-md-color-scheme="slate"] {
+  --md-primary-fg-color: #182b47;
+  --md-primary-fg-color--light: #25406a;
+  --md-primary-fg-color--dark: #0f1d31;
+  --md-accent-fg-color: #2dd4bf;
+  --md-accent-fg-color--transparent: rgba(45, 212, 191, 0.14);
+  --ldft-hero-bg: linear-gradient(135deg, rgba(37, 64, 106, 0.24) 0%, rgba(45, 212, 191, 0.10) 100%);
+  --ldft-hero-border: rgba(148, 163, 184, 0.22);
+  --ldft-badge-bg: rgba(45, 212, 191, 0.12);
+  --ldft-badge-fg: #99f6e4;
+  --ldft-card-border: rgba(148, 163, 184, 0.20);
+  --ldft-card-hover-border: rgba(45, 212, 191, 0.55);
+  --ldft-card-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
+  --ldft-table-stripe: rgba(148, 163, 184, 0.04);
+  --ldft-eco-bg: rgba(37, 64, 106, 0.16);
+}
+
+/* ---- Hero block on index.md ---- */
+
+.loupdft-hero {
+  background: var(--ldft-hero-bg);
+  border: 1px solid var(--ldft-hero-border);
+  border-radius: 0.6rem;
+  padding: 1.6rem 1.75rem;
+  margin: 0 0 1.4rem;
+}
+
+.loupdft-hero h1 {
+  margin: 0 0 0.55rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.loupdft-hero p {
+  margin: 0 0 1rem;
+  font-size: 0.92rem;
+  line-height: 1.6;
+}
+
+.loupdft-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-bottom: 1.1rem;
+}
+
+.loupdft-badge {
+  display: inline-block;
+  padding: 0.18rem 0.6rem;
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  border-radius: 999px;
+  background: var(--ldft-badge-bg);
+  color: var(--ldft-badge-fg);
+  border: 1px solid var(--ldft-hero-border);
+}
+
+.loupdft-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+
+.loupdft-actions .md-button {
+  margin: 0;
+  border-radius: 0.35rem;
+  font-size: 0.78rem;
+  padding: 0.45rem 0.95rem;
+}
+
+/* ---- Capability card grid (Material .grid.cards) ---- */
+
+.md-typeset .grid.cards > ul {
+  grid-gap: 0.85rem;
+}
+
+.md-typeset .grid.cards > ul > li {
+  border: 1px solid var(--ldft-card-border);
+  border-radius: 0.5rem;
+  transition: border-color 160ms ease, box-shadow 160ms ease, transform 160ms ease;
+}
+
+.md-typeset .grid.cards > ul > li:hover {
+  border-color: var(--ldft-card-hover-border);
+  box-shadow: var(--ldft-card-shadow);
+  transform: translateY(-1px);
+}
+
+.md-typeset .grid.cards > ul > li hr {
+  margin: 0.65rem 0;
+}
+
+/* ---- Ecosystem banner ---- */
+
+.loupdft-ecosystem {
+  background: var(--ldft-eco-bg);
+  border: 1px solid var(--ldft-card-border);
+  border-radius: 0.5rem;
+  padding: 1rem 1.25rem;
+  margin: 1rem 0 1.4rem;
+}
+
+.loupdft-ecosystem p:last-child {
+  margin-bottom: 0;
+}
+
+/* ---- Refined tables (tabular numerals for benchmarks and tolerances) ---- */
+
+.md-typeset table:not([class]) {
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+  border-radius: 0.35rem;
+  overflow: hidden;
+}
+
+.md-typeset table:not([class]) th {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.md-typeset table:not([class]) tbody tr:nth-child(even) {
+  background-color: var(--ldft-table-stripe);
+}
+
+/* ---- Code blocks & inline code ---- */
+
+.md-typeset pre > code {
+  border-radius: 0.4rem;
+}
+
+.md-typeset code {
+  border-radius: 0.25rem;
+}
+
+/* ---- Mermaid diagrams ---- */
+
+.md-typeset .mermaid {
+  text-align: center;
+  margin: 1.2rem 0;
+}
+
+/* ---- MathJax overflow protection on narrow screens ---- */
+
+.md-typeset .arithmatex {
+  overflow-x: auto;
+  overflow-y: hidden;
+}
