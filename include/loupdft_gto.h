@@ -132,6 +132,14 @@ int ldft_gto_exchange_delta(ldft_gto* g, const double* x, double* k);
 /* The XC grid: points npoints x 4 (x, y, z, weight; Bohr), centres nao x 3 (each AO's atom). block: points per
  * batch (0: from the free memory). Replaces the previous grid (its memory is kept: set it once). */
 int ldft_gto_set_grid(ldft_gto* g, int npoints, const double* points, const double* centres, int block);
+/* Split host work from activation. order[npoints] depends on xyz, rank count and block, not weights. */
+int ldft_gto_grid_order(int npoints, const double* points, int ranks, int block, int* order);
+int ldft_gto_set_grid_ordered(ldft_gto* g, int npoints, const double* points, const double* centres, int block,
+                              const int* order);
+/* Original Becke weights from [x,y,z,quadrature volume], atom owners (-1 for padding),
+ * atom coordinates in Bohr and column-major size adjustments (1..128 atoms). */
+int ldft_gto_grid_weights(ldft_gto* g, int natm, const double* atoms, const double* radii, int npoints,
+                          const double* points, const int* owner, double* weights);
 /* V_xc[D] of a closed-shell density (kind 0 Slater + PW92, 1 PBE; exchange and correlation scaled), E_xc and
  * the grid's electron count. */
 // The density D = X Y^T (x, y: nao x ncol column-major; y may equal x; D symmetric).

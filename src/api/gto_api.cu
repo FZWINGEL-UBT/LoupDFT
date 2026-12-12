@@ -601,12 +601,41 @@ int ldft_gto_exchange(ldft_gto* g, const double* x, const double* y, int ncol, d
   });
 }
 
-int ldft_gto_set_grid(ldft_gto* g, int npoints, const double* points, const double* centres, int block) {
+int ldft_gto_grid_order(int npoints, const double* points, int ranks, int block, int* order) {
+  return ldft::guarded([&] {
+    LDFT_REQUIRE(npoints > 0 && ranks > 0 && points && order, "gto: invalid grid order request");
+    gto::grid_chunks(npoints, ranks, block, points, order);
+  });
+}
+
+int ldft_gto_grid_weights(ldft_gto* g, int natm, const double* atoms, const double* radii, int npoints,
+                          const double* points, const int* owner, double* weights) {
   return guarded_on(g, [&] {
+    LDFT_REQUIRE(npoints > 0, "gto: empty Becke grid");
+    if (g->mgpu) g->mgpu->grid_weights(natm, atoms, radii, npoints, points, owner, weights);
+    else gto::becke_weights(*g->dev, natm, atoms, radii, npoints, points, owner, weights);
+  });
+}
+
+int ldft_gto_set_grid(ldft_gto* g, int npoints, const double* points, const double* centres, int block) {
+  return ldft_gto_set_grid_ordered(g, npoints, points, centres, block, nullptr);
+}
+
+int ldft_gto_set_grid_ordered(ldft_gto* g, int npoints, const double* points, const double* centres, int block,
+                              const int* order) {
+  return guarded_on(g, [&] {
+    if (order) {
+      std::vector<char> seen(npoints);
+      for (int i = 0; i < npoints; ++i) {
+        const int j = order[i];
+        LDFT_REQUIRE(j >= 0 && j < npoints && !seen[j], "gto: invalid grid permutation");
+        seen[j] = 1;
+      }
+    }
     if (g->mgpu) {
       const int nao = g->orb.nsph;
       g->mgpu->set_grid(std::vector<double>(points, points + 4LL * npoints),
-                        std::vector<double>(centres, centres + 3LL * nao), block);
+                        std::vector<double>(centres, centres + 3LL * nao), block, order);
       return;
     }
     const int nao = g->orb.nsph;
@@ -615,7 +644,7 @@ int ldft_gto_set_grid(ldft_gto* g, int npoints, const double* points, const doub
     g->grid = std::make_unique<gto::GtoGrid>(*g->dev, g->orb.shells, g->orb.exps, g->orb.coefs, g->orb.c2s, nao,
                                              std::vector<double>(centres, centres + 3LL * nao),
                                              std::vector<double>(points, points + 4LL * npoints), block, nullptr,
-                                             g->df ? g->df->orbital_c2s() : nullptr);
+                                             g->df ? g->df->orbital_c2s() : nullptr, order);
   });
 }
 

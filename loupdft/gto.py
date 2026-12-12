@@ -665,9 +665,23 @@ class DensityFit:
         block = block or int(os.environ.get("LOUPDFT_GTO_BLOCK", "0"))
 
         from ._lib import check, lib
+        from .gto_grad import _atom_of
         pts = np.ascontiguousarray(np.column_stack([coords, weights]), float)
-        cen = np.ascontiguousarray(self.mol.atom_coords()[[int(s.split()[0]) for s in self.mol.ao_labels()]])
+        cen = self.mol.atom_coords()[_atom_of(self.mol)]
         check(lib().ldft_gto_set_grid(self._h, len(pts), _ptr(pts), _ptr(cen), ctypes.c_int(block)))
+
+    def _finish_grid(self, grid, plan, *, install):
+        from ._lib import check, lib
+        from .gto_grad import _atom_of
+        pts, block, order, radii = plan
+        atoms = np.ascontiguousarray(self.mol.atom_coords())
+        if radii is not None:
+            check(lib().ldft_gto_grid_weights(self._h, len(atoms), _ptr(atoms), _ptr(radii), len(pts),
+                                               _ptr(pts), _ptr(grid.atm_idx, "i"), _ptr(grid.weights)))
+            pts[:, 3] = grid.weights
+        if install:
+            cen = atoms[_atom_of(self.mol)]
+            check(lib().ldft_gto_set_grid_ordered(self._h, len(pts), _ptr(pts), _ptr(cen), block, _ptr(order, "i")))
 
     @staticmethod
     def _factors(dm, factors):

@@ -271,6 +271,32 @@ def test_distributed_grid_preserves_point_order_and_owners():
         np.testing.assert_array_equal(getattr(grid, name), getattr(ref, name))
 
 
+@pytest.mark.parametrize("gpus", [[0], G3])
+def test_prepared_grid_becke_weights_and_order(gpus, monkeypatch):
+    from loupdft.gto_scf import _build_distributed_grid
+
+    mol, aux = _mol_and_aux(H2O_SYM, H2O_POS)
+    fit = DensityFit(mol, aux, gpus=gpus)
+    ref, grid = dft.gen_grid.Grids(mol), dft.gen_grid.Grids(mol)
+    ref.level = grid.level = 1
+    ref.alignment = grid.alignment = 256
+    ref.build()
+    monkeypatch.setenv("LOUPDFT_GTO_BLOCK", "731")
+    plan = _build_distributed_grid(grid, len(fit.gpus))
+    if plan is None:
+        pytest.skip("PySCF manages the permutation on this version")
+    fit._finish_grid(grid, plan, install=True)
+    for name in ("coords", "atm_idx", "quadrature_weights"):
+        np.testing.assert_array_equal(getattr(grid, name), getattr(ref, name))
+    np.testing.assert_allclose(grid.weights, ref.weights, atol=1e-12, rtol=2e-12)
+    factor = np.random.default_rng(128).normal(size=(mol.nao, 3)) * .2
+    actual = fit.vxc(factor @ factor.T, "pbe", factors=factor)
+    fit.set_grid(ref.coords, ref.weights)
+    expected = fit.vxc(factor @ factor.T, "pbe", factors=factor)
+    for a, b in zip(actual, expected):
+        np.testing.assert_allclose(a, b, atol=1e-11, rtol=1e-11)
+
+
 def test_mgpu_incremental_exchange_and_scf_residual(monkeypatch):
     # Partial auxiliary blocks, a reused right factor and an asymmetric XC hook's Fock.
     monkeypatch.setenv("LOUPDFT_GTO_UNPACK_MB", "0.15")

@@ -61,7 +61,9 @@ class GtoMgpu {
   void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj, double* vk);
   void giao_nuclei(const NuclearShielding& task);
 
-  void set_grid(const std::vector<double>& points, const std::vector<double>& centres, int block);
+  void set_grid(const std::vector<double>& points, const std::vector<double>& centres, int block, const int* order);
+  void grid_weights(int natm, const double* atoms, const double* radii, int n,
+                    const double* points, const int* owner, double* weights);
   std::pair<double, double> vxc(const GtoXc& xc, const double* x, const double* y, int ncol, double* v,
                                double* device_en = nullptr);
   void vxc_giao(const GtoXc& xc, const double* x, const double* y, int ncol, double* v);

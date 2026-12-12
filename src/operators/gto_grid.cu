@@ -268,10 +268,42 @@ double shell_extent(const Shell& s, const std::vector<double>& exps, const std::
 
 }  // namespace
 
+std::vector<std::pair<int, int>> grid_chunks(int n, int ranks, int block, const double* points, int* order) {
+  int target = block > 0 ? block : kDefaultChunk;
+  if (ranks > 1) target = std::min(target, std::max(1, n / ranks / 2));
+  if (points) std::iota(order, order + n, 0);
+  std::vector<std::pair<int, int>> ranges, stack{{0, n}};
+  while (!stack.empty()) {
+    auto [b, e] = stack.back();
+    stack.pop_back();
+    if (e - b <= target) {
+      if (e > b) ranges.emplace_back(b, e);
+      continue;
+    }
+    const int mid = b + (e - b) / 2;
+    if (points) {
+      double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
+      for (int i = b; i < e; ++i)
+        for (int x = 0; x < 3; ++x) {
+          lo[x] = std::min(lo[x], points[4LL * order[i] + x]);
+          hi[x] = std::max(hi[x], points[4LL * order[i] + x]);
+        }
+      int ax = 0;
+      for (int x = 1; x < 3; ++x)
+        if (hi[x] - lo[x] > hi[ax] - lo[ax]) ax = x;
+      std::nth_element(order + b, order + mid, order + e,
+                       [&](int i, int j) { return points[4LL * i + ax] < points[4LL * j + ax]; });
+    }
+    stack.emplace_back(mid, e);
+    stack.emplace_back(b, mid);
+  }
+  return ranges;
+}
+
 GtoGrid::GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vector<double>& exps,
                  const std::vector<double>& coefs, const std::vector<double>& c2s, int nao,
                  const std::vector<double>& centres, const std::vector<double>& points, int block,
-                 const std::vector<std::pair<int, int>>* ranges, const double* device_c2s)
+                 const std::vector<std::pair<int, int>>* ranges, const double* device_c2s, const int* order)
     : dev_(dev), nshell_(static_cast<int>(shells.size())), nao_(nao), npoints_(static_cast<int>(points.size() / 4)) {
   for (const Shell& s : shells) {
     LDFT_REQUIRE((s.l + 1) * (s.l + 2) / 2 <= kMaxGridCart, "GtoGrid: orbital l " << s.l << " above 6");
@@ -316,13 +348,13 @@ GtoGrid::GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vecto
   // chunks: recursive bisection of the points along the longest side of their box
   const int target = block > 0 ? block : kDefaultChunk;
   perm_.resize(npoints_);
-  std::iota(perm_.begin(), perm_.end(), 0);
   std::vector<std::pair<int, int>> local;
   std::vector<double> reordered;
   const auto& sorted = ranges ? points : reordered;
   if (ranges) {
     // The distributed partitioner already packed each spatial chunk.
     // Re-bisecting a whole rank mixes those chunks and undoes load balancing.
+    std::iota(perm_.begin(), perm_.end(), 0);
     int next = 0;
     for (auto [b, e] : *ranges) {
       LDFT_REQUIRE(b == next && e > b && e <= npoints_ && e - b <= target, "GtoGrid: invalid grid chunk");
@@ -331,29 +363,8 @@ GtoGrid::GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vecto
     LDFT_REQUIRE(next == npoints_, "GtoGrid: incomplete grid partition");
   } else {
     auto& idx = perm_;
-    std::vector<std::pair<int, int>> stack{{0, npoints_}};
-    while (!stack.empty()) {
-      auto [b, e] = stack.back();
-      stack.pop_back();
-      if (e - b <= target) {
-        if (e > b) local.push_back({b, e});
-        continue;
-      }
-      double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
-      for (int i = b; i < e; ++i)
-        for (int x = 0; x < 3; ++x) {
-          lo[x] = std::min(lo[x], points[4LL * idx[i] + x]);
-          hi[x] = std::max(hi[x], points[4LL * idx[i] + x]);
-        }
-      int ax = 0;
-      for (int x = 1; x < 3; ++x)
-        if (hi[x] - lo[x] > hi[ax] - lo[ax]) ax = x;
-      const int mid = b + (e - b) / 2;
-      std::nth_element(idx.begin() + b, idx.begin() + mid, idx.begin() + e,
-                       [&](int i, int j) { return points[4LL * i + ax] < points[4LL * j + ax]; });
-      stack.push_back({mid, e});
-      stack.push_back({b, mid});
-    }
+    if (order) std::copy_n(order, npoints_, idx.data());
+    local = grid_chunks(npoints_, 1, block, order ? nullptr : points.data(), idx.data());
     ranges = &local;
     reordered.resize(points.size());
     for (int i = 0; i < npoints_; ++i)

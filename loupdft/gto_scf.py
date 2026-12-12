@@ -20,14 +20,33 @@ FUNCTIONALS = {
 }
 
 
-def _build_distributed_grid(grid):
-    """Match PySCF's stable box ordering, including ties and the trailing padding."""
+def _build_distributed_grid(grid, ranks=0):
+    """Match PySCF's stable box ordering, including ties and the trailing padding.
+
+    With ranks, prepare the spatial split on the host worker. The owning
+    thread completes the Becke weights on those devices at the grid switch.
+    """
     from pyscf.dft import gen_grid
 
     if not hasattr(grid, "_select_grids"):  # older PySCF owns the permutation inside build()
         grid.build()
         return
-    grid.build(sort_grids=False)
+    mol = grid.mol
+    radii = None
+    if (ranks and mol.natm <= 128 and grid.becke_scheme is gen_grid.original_becke
+            and grid.radii_adjust in (None, gen_grid.radi.treutler_atomic_radii_adjust,
+                                       gen_grid.radi.becke_atomic_radii_adjust)):
+        from .gto_grad import becke_radii_table
+        radii = np.asfortranarray(becke_radii_table(grid))
+        tab = grid.gen_atomic_grids(mol, grid.atom_grid, grid.radi_method, grid.level, grid.prune)
+        meshes = [tab[mol.atom_symbol(i)] for i in range(mol.natm)]
+        grid.coords = np.vstack([xyz + center for (xyz, _), center in zip(meshes, mol.atom_coords())])
+        grid.atm_idx = np.repeat(np.arange(mol.natm, dtype=np.int32), [len(w) for _, w in meshes])
+        grid.quadrature_weights = np.concatenate([w for _, w in meshes])
+        grid.weights = np.zeros_like(grid.quadrature_weights)
+        grid._add_padding()
+    else:
+        grid.build(sort_grids=False)
     # gen_grid.arg_group_grids assigns dense labels via unique(axis=0), then
     # stable-sorts those labels. A direct lexicographic sort gives the same order.
     # The order matters: ties in native spatial splits affect screening and sums.
@@ -50,6 +69,14 @@ def _build_distributed_grid(grid):
     order = np.arange(grid.size)
     order[:n] = np.argsort(key, kind="stable")
     grid._select_grids(order)
+    if ranks:
+        from ._lib import check, lib
+        from .gto import _ptr
+        pts = np.column_stack((grid.coords, grid.quadrature_weights if radii is not None else grid.weights))
+        block = int(os.environ.get("LOUPDFT_GTO_BLOCK", "0"))
+        idx = np.empty(len(pts), dtype=np.int32)
+        check(lib().ldft_gto_grid_order(len(pts), _ptr(pts), ranks, block, _ptr(idx, "i")))
+        return pts, block, idx, radii
 
 
 class NativeRKS:
@@ -173,7 +200,7 @@ class NativeRKS:
         # Reuse the guess worker while the caller runs DF setup and early SCF.
         fine = None
         if guess_pool is not None and self.coarse_grids is not None:
-            fine = guess_pool.submit(_build_distributed_grid, self.grids)
+            fine = guess_pool.submit(_build_distributed_grid, self.grids, max(1, len(self.gpus)))
 
         def build_grids():
             for grid in (None if fine is not None else self.grids, self.coarse_grids):
@@ -258,9 +285,11 @@ class NativeRKS:
 
     def _use_grid(self, g, ready=None):
         if self._on_grid is not g:
-            if ready is not None:
-                ready.result()
-            self.fit.set_grid(g.coords, g.weights)
+            plan = ready.result() if ready is not None else None
+            if plan is not None:
+                self.fit._finish_grid(g, plan, install=True)
+            else:
+                self.fit.set_grid(g.coords, g.weights)
             self._on_grid = g
 
     def _use_cosx_grid(self, g):
@@ -508,7 +537,9 @@ class NativeRKS:
                 # A cycle limit can end the solve before the switch. Still
                 # finish the public grids and propagate any construction error.
                 if fine is not None and self._on_grid is not self.grids:
-                    fine.result()
+                    plan = fine.result()
+                    if plan is not None:
+                        self.fit._finish_grid(self.grids, plan, install=False)
                 return energy
         if not hasattr(self, "fit"):
             self.build()

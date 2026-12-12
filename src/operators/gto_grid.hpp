@@ -46,6 +46,12 @@ struct GtoXc {
   double omega = 0.0;  // range-separation parameter mu (bohr^-1) for kGtoSr*
 };
 
+// Host-only spatial split. Order maps sorted positions to the caller's indices.
+// A prepared order skips the geometric work; bisection lengths depend only on n and block.
+std::vector<std::pair<int, int>> grid_chunks(int n, int ranks, int block, const double* points, int* order);
+void becke_weights(Device& dev, int natm, const double* atoms, const double* radii, int n,
+                   const double* points, const int* owner, double* weights);
+
 class GtoGrid {
  public:
   // shells: Cartesian shells (cart offsets set), c2s ncart x nao row-major; centres: nao x 3 (the AOs' atoms);
@@ -55,7 +61,8 @@ class GtoGrid {
   GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vector<double>& exps,
           const std::vector<double>& coefs, const std::vector<double>& c2s, int nao, const std::vector<double>& centres,
           const std::vector<double>& points, int block = 0,
-          const std::vector<std::pair<int, int>>* ranges = nullptr, const double* device_c2s = nullptr);
+          const std::vector<std::pair<int, int>>* ranges = nullptr, const double* device_c2s = nullptr,
+          const int* order = nullptr);
   ~GtoGrid();
   GtoGrid(const GtoGrid&) = delete;
   GtoGrid& operator=(const GtoGrid&) = delete;

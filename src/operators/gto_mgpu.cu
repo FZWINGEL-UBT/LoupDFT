@@ -148,40 +148,17 @@ double shell_extent(const Shell& s, const std::vector<double>& exps, const std::
 void partition_points(const std::vector<double>& points, const HostBasis& orb, int ngpu, int target_block,
                       bool quadratic_ao, std::vector<std::vector<double>>& out_pts,
                       std::vector<std::vector<int>>& out_idx,
-                      std::vector<std::vector<std::pair<int, int>>>* chunks = nullptr) {
+                      std::vector<std::vector<std::pair<int, int>>>* chunks = nullptr, const int* order = nullptr) {
   const int npoints = static_cast<int>(points.size() / 4);
   out_pts.assign(ngpu, {});
   out_idx.assign(ngpu, {});
   if (chunks) chunks->assign(ngpu, {});
   if (npoints == 0) return;
 
-  const int target = std::max(1, std::min(target_block, std::max(1, npoints / (2 * ngpu))));
-  std::vector<int> idx(npoints);
-  std::iota(idx.begin(), idx.end(), 0);
-  std::vector<std::pair<int, int>> ranges;
-  std::vector<std::pair<int, int>> stack{{0, npoints}};
-  while (!stack.empty()) {
-    auto [b, e] = stack.back();
-    stack.pop_back();
-    if (e - b <= target) {
-      if (e > b) ranges.push_back({b, e});
-      continue;
-    }
-    double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
-    for (int i = b; i < e; ++i)
-      for (int x = 0; x < 3; ++x) {
-        lo[x] = std::min(lo[x], points[4LL * idx[i] + x]);
-        hi[x] = std::max(hi[x], points[4LL * idx[i] + x]);
-      }
-    int ax = 0;
-    for (int x = 1; x < 3; ++x)
-      if (hi[x] - lo[x] > hi[ax] - lo[ax]) ax = x;
-    const int mid = b + (e - b) / 2;
-    std::nth_element(idx.begin() + b, idx.begin() + mid, idx.begin() + e,
-                     [&](int i, int j) { return points[4LL * i + ax] < points[4LL * j + ax]; });
-    stack.push_back({mid, e});
-    stack.push_back({b, mid});
-  }
+  std::vector<int> local;
+  if (!order) local.resize(npoints);
+  const auto ranges = grid_chunks(npoints, ngpu, target_block, order ? nullptr : points.data(), local.data());
+  const int* idx = order ? order : local.data();
 
   const int nsh = static_cast<int>(orb.shells.size());
   std::vector<double> ext(nsh);
@@ -1153,12 +1130,23 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
 
 // --------------------------------------------------------------------------------------- Distributed XC grid
 
-void GtoMgpu::set_grid(const std::vector<double>& points, const std::vector<double>& centres, int block) {
+void GtoMgpu::grid_weights(int natm, const double* atoms, const double* radii, int n,
+                           const double* points, const int* owner, double* weights) {
+  const int g = ngpu();
+  threads_->run([&](int r) {
+    const i64 begin = i64(n) * r / g, end = i64(n) * (r + 1) / g;
+    becke_weights(*ranks_[r]->dev, natm, atoms, radii, static_cast<int>(end - begin),
+                  points + 4 * begin, owner + begin, weights + begin);
+  });
+}
+
+void GtoMgpu::set_grid(const std::vector<double>& points, const std::vector<double>& centres, int block,
+                       const int* order) {
   LDFT_REQUIRE(!points.empty(), "gto mgpu: empty XC grid");
   grid_npoints_ = static_cast<int>(points.size() / 4);
   std::vector<std::vector<double>> rpts;
   std::vector<std::vector<std::pair<int, int>>> chunks;
-  partition_points(points, orb_h_, ngpu(), block > 0 ? block : 4096, true, rpts, grid_pt_idx_, &chunks);
+  partition_points(points, orb_h_, ngpu(), block, true, rpts, grid_pt_idx_, &chunks, order);
   const int nao = orb_h_.nsph;
   threads_->run([&](int r) {
     GtoMgpuRank& rk = *ranks_[r];
