@@ -97,6 +97,26 @@ double fock_commutator_norm(Device& dev, int nks, int nb, const c64* d_f, const 
   return peak;
 }
 
+// Exact smearing derivative -df/d(eps) = g_s * theta'((mu - eps)/w) / w for metallic Drude head.
+std::vector<double> exact_fermi_dos(const Occupations& oc, const std::vector<double>& eps,
+                                    int nspin, int nk, int nb, Smearing smearing, double width) {
+  std::vector<double> dw(eps.size(), 0.0);
+  if (smearing == Smearing::None || width <= 0.0) return dw;
+  const double g_s = 2.0 / static_cast<double>(nspin);
+  for (int sp = 0; sp < nspin; ++sp) {
+    const double mu = (sp < static_cast<int>(oc.fermi_spin.size())) ? oc.fermi_spin[sp] : oc.fermi;
+    for (int k = 0; k < nk; ++k) {
+      const int ks = sp * nk + k;
+      for (int b = 0; b < nb; ++b) {
+        const double x = (mu - eps[ks * nb + b]) / width;
+        const double d = smearing_theta_derivative(smearing, x);
+        dw[ks * nb + b] = d > 0.0 ? g_s * d / width : 0.0;
+      }
+    }
+  }
+  return dw;
+}
+
 // Compute indirect gap (min LUMO - max HOMO) if insulating, else 0.0.
 double compute_gap(int nspin, int nk, int nb, const std::vector<double>& eps,
                    const std::vector<double>& occ, double g_s) {
@@ -282,7 +302,7 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
     const auto oc = compute_occupations(eps, s.basis->kweight(), b.nspin, b.nb, s.nelec,
                                         smearing, smearing_width, fixed_moment);
     occ = oc.occ;
-    dos_weight = oc.dos_weight;
+    dos_weight = exact_fermi_dos(oc, eps, b.nspin, b.nk, b.nb, smearing, smearing_width);
     smearing_term = oc.smearing_term;
   }
 
@@ -406,7 +426,7 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
         const auto oc = compute_occupations(eps, s.basis->kweight(), b.nspin, b.nb, s.nelec,
                                             smearing, smearing_width, fixed_moment);
         occ = oc.occ;
-        dos_weight = oc.dos_weight;
+        dos_weight = exact_fermi_dos(oc, eps, b.nspin, b.nk, b.nb, smearing, smearing_width);
         smearing_term = oc.smearing_term;
         build_device_weights(dev, *s.basis, b.nspin, b.nb, occ, d_weights);
       }
@@ -424,7 +444,7 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
       const auto oc = compute_occupations(eps, s.basis->kweight(), b.nspin, b.nb, s.nelec,
                                           smearing, smearing_width, fixed_moment);
       occ = oc.occ;
-      dos_weight = oc.dos_weight;
+      dos_weight = exact_fermi_dos(oc, eps, b.nspin, b.nk, b.nb, smearing, smearing_width);
       smearing_term = oc.smearing_term;
       build_device_weights(dev, *s.basis, b.nspin, b.nb, occ, d_weights);
     }
@@ -567,7 +587,7 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
         const auto oc = compute_occupations(eps, s.basis->kweight(), b.nspin, b.nb, s.nelec,
                                             smearing, smearing_width, fixed_moment);
         occ = oc.occ;
-        dos_weight = oc.dos_weight;
+        dos_weight = exact_fermi_dos(oc, eps, b.nspin, b.nk, b.nb, smearing, smearing_width);
         smearing_term = oc.smearing_term;
         build_device_weights(dev, *s.basis, b.nspin, b.nb, occ, d_weights);
       }
@@ -591,7 +611,7 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
       const auto oc = compute_occupations(eps, s.basis->kweight(), b.nspin, b.nb, s.nelec,
                                           smearing, smearing_width, fixed_moment);
       occ = oc.occ;
-      dos_weight = oc.dos_weight;
+      dos_weight = exact_fermi_dos(oc, eps, b.nspin, b.nk, b.nb, smearing, smearing_width);
       smearing_term = oc.smearing_term;
       build_device_weights(dev, *s.basis, b.nspin, b.nb, occ, d_weights);
     }
