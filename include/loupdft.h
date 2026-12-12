@@ -202,6 +202,11 @@ int ldft_test_table_eval(const ldft_system* s, int species, const char* kind, in
 int ldft_test_ewald(const double* cell, int natoms, const double* frac, const double* z, double eta_scale,
                     double* energy, double* forces, double* stress);
 
+/* 2D-truncated Ewald sum along z (a_2 = (0, 0, L_z)): Parry (1975) analytic 2D sum plus the Sohier, Calandra
+ * and Mauri (PRB 96, 075448, 2017) G = 0 offset +pi L_z Q^2 / (4 A). Same layout and units as ldft_test_ewald. */
+int ldft_test_ewald_2d(const double* cell, int natoms, const double* frac, const double* z, double eta_scale,
+                       double* energy, double* forces, double* stress);
+
 /* Pointwise exchange-correlation on the device. functional: 0 lda_pz, 1 lda_pw, 2 pbe, 3 lda_pw_qe, 4 pbe_qe.
  * in[n][5] = (rho_up, rho_dn, sigma_upup, sigma_updn, sigma_dndn);
  * out[n][6] = (e per volume, d/d rho_up, d/d rho_dn, d/d sigma_upup, d/d sigma_updn, d/d sigma_dndn). */

@@ -15,11 +15,13 @@ from ._lib import check, lib, ptr
 # them afterwards). "smearing" may change later, but the default number of bands allows for it only when
 # it is known at construction.
 BUILD_KEYS = ("ecut", "ecut_rho", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin", "chefsi_degree",
-              "symmetry_all_translations", "gemm_emulation", "gemm_mantissa_bits", "gemm_emulation_work", "xc", "eigensolver", "precision",
+              "symmetry_all_translations", "gemm_emulation", "k_window", "mgga_core_tau", "mgga_alpha_reg",
+              "gemm_mantissa_bits", "gemm_emulation_work", "xc", "eigensolver", "precision",
               "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid", "nmr_dual", "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache", "search_metric",
               "conj_reuse", "tail_metric", "tail_gram", "fft_coop", "tail_rot", "tail_ortho",
               "paw_device", "paw_device_share", "hubbard_projectors", "profile", "smearing", "xc_orbits", "rs_projectors",
-              "rs_mask", "nmr", "gpus", "ngpu", "gpu_split", "gpu_split_rows")
+              "rs_mask", "nmr", "gpus", "ngpu", "gpu_split", "gpu_split_rows",
+              "dipole_correction", "dipole_emaxpos", "dipole_eopreg", "dipole_eamp", "coulomb_truncation")
 BUILD_PREFIXES = ("hubbard_u:", "hubbard_shell:")
 
 
@@ -50,7 +52,11 @@ class System:
 
     cell: (3, 3) rows are lattice vectors in Bohr. species: UPF paths. atom_species: index per atom.
     frac: (natoms, 3) fractional coordinates. ecut in Hartree. kpts: (nk, 3) fractional, weights sum to 1.
-    Further keyword parameters are passed by name (integers, reals, strings).
+    Further keyword parameters are passed by name (integers, reals, strings), including slab electrostatics
+    build-time options ``dipole_correction`` (bool/int, Neugebauer-Scheffler/Bengtsson z-dipole correction),
+    ``dipole_emaxpos`` (``"auto"``, ``None``, or float in ``[0, 1)``), ``dipole_eopreg`` (float in ``(0, 1)``),
+    ``dipole_eamp`` (external uniform z-field in Ha/Bohr), and ``coulomb_truncation`` (``"none"`` or ``"2d"``,
+    Sohier-Calandra-Mauri 2017).
     """
 
     def __init__(self, cell, species: Sequence[str], atom_species, frac, ecut: float, kpts=None, weights=None,
@@ -95,6 +101,24 @@ class System:
             raise ValueError("specify either gpus or ngpu, not both")
         for key, val in params.items():
             k = key.encode()
+            if key == "dipole_emaxpos":
+                if val is None:
+                    val = "auto"
+                elif isinstance(val, bool):
+                    raise ValueError("dipole_emaxpos must be 'auto', None, or a real number in [0, 1)")
+                elif isinstance(val, str):
+                    val = val.lower()
+                else:
+                    check(L.ldft_system_set_d(self._h, k, ctypes.c_double(float(val))))
+                    continue
+            elif key == "coulomb_truncation":
+                if val is None:
+                    val = "none"
+                elif isinstance(val, str):
+                    val = val.lower()
+            elif key in ("dipole_eopreg", "dipole_eamp") and not isinstance(val, (str, bool)):
+                check(L.ldft_system_set_d(self._h, k, ctypes.c_double(float(val))))
+                continue
             if isinstance(val, str):
                 check(L.ldft_system_set_s(self._h, k, val.encode()))
             elif isinstance(val, (bool, int, np.integer)):
@@ -189,18 +213,122 @@ class System:
         e = raw[-4:]
         return raw[:-4].reshape(ns, self.nfft), dict(hartree=e[0], xc=e[1], local=e[2], veff_rho=e[3])
 
+    def test_dipole(self, rho: np.ndarray) -> dict:
+        """Evaluate the dipole / external-field operator on a frozen density ``rho`` (operator-level test hook).
+
+        Wraps ``ldft_system_test_op(..., "dipole", ...)``.
+
+        Args:
+            rho: Electron density array of shape ``(nspin, nfft)`` (or ``(nfft,)`` when ``nspin == 1``,
+                or ``(nspin, n1, n2, n3)``), ``float64``, in e/Bohr^3.
+
+        Returns:
+            Dictionary with keys:
+            - ``"v_saw"``: ``(nfft,)`` sawtooth potential in Ha.
+            - ``"forces_dipole"``: ``(natoms, 3)`` ionic field forces in Ha/Bohr.
+            - ``"stress_dipole"``: ``(3, 3)`` analytic dipole/field stress in Ha/Bohr^3.
+            - ``"e_dipole"``: variational dipole/field energy in Ha.
+            - ``"dipole"``: total z-dipole moment in e*Bohr.
+            - ``"dipole_el"``: electronic z-dipole moment in e*Bohr.
+            - ``"dipole_ion"``: ionic z-dipole moment in e*Bohr.
+            - ``"dipole_field"``: compensating dipole electric field in Ha/Bohr.
+            - ``"dipole_jump_charge"``: integrated electron charge inside the sawtooth jump region in e.
+        """
+        nspin = self.get_i("nspin")
+        nfft = self.nfft
+        nat = len(self.atom_species)
+        rho = np.ascontiguousarray(rho, dtype=np.float64)
+        if rho.size != nspin * nfft:
+            raise ValueError(f"rho has {rho.size} elements, expected nspin * nfft = {nspin * nfft}")
+        rho = rho.reshape(nspin, nfft)
+        raw = self.op("dipole", rho, np.float64, (nfft + 3 * nat + 15,))
+        i1 = nfft
+        i2 = i1 + 3 * nat
+        i3 = i2 + 9
+        sc = raw[i3:]
+        return {
+            "v_saw": raw[:i1].copy(),
+            "forces_dipole": raw[i1:i2].reshape(nat, 3).copy(),
+            "stress_dipole": raw[i2:i3].reshape(3, 3).copy(),
+            "e_dipole": float(sc[0]),
+            "dipole": float(sc[1]),
+            "dipole_el": float(sc[2]),
+            "dipole_ion": float(sc[3]),
+            "dipole_field": float(sc[4]),
+            "dipole_jump_charge": float(sc[5]),
+        }
+
+    def test_elstat_planar(self, rho: np.ndarray) -> dict:
+        """Evaluate planar-averaged electrostatic potential and density on a frozen density ``rho``.
+
+        Wraps ``ldft_system_test_op(..., "elstat_planar", ...)``. Excludes ``v_xc``.
+
+        Args:
+            rho: Electron density array of shape ``(nspin, nfft)`` (or ``(nfft,)`` when ``nspin == 1``,
+                or ``(nspin, n1, n2, n3)``), ``float64``, in e/Bohr^3.
+
+        Returns:
+            Dictionary matching :meth:`planar_potential`:
+            - ``"z"``: ``(n3,)`` fractional z coordinates ``np.arange(n3) / n3``.
+            - ``"v_elstat"``: ``(n3,)`` planar-averaged ``V_loc + V_H + V_saw`` in Ha.
+            - ``"rho"``: ``(n3,)`` planar-averaged total electron density in e/Bohr^3.
+        """
+        nspin = self.get_i("nspin")
+        nfft = self.nfft
+        n3 = self.fft_dims[2]
+        rho = np.ascontiguousarray(rho, dtype=np.float64)
+        if rho.size != nspin * nfft:
+            raise ValueError(f"rho has {rho.size} elements, expected nspin * nfft = {nspin * nfft}")
+        rho = rho.reshape(nspin, nfft)
+        raw = self.op("elstat_planar", rho, np.float64, (2 * n3,))
+        return {
+            "z": np.arange(n3, dtype=np.float64) / n3,
+            "v_elstat": raw[:n3].copy(),
+            "rho": raw[n3:].copy(),
+        }
+
+    def planar_potential(self) -> dict:
+        """Planar-averaged electrostatic potential and charge density along the z-grid of the last SCF state.
+
+        Excludes the exchange-correlation potential ``v_xc`` (matching Quantum ESPRESSO ``plot_num=11``
+        and ``work_function.f90``): ``v_elstat = V_loc + V_H + V_saw`` averaged over the ``(n1, n2)``
+        in-plane FFT grid.
+
+        Returns:
+            Dictionary with 1D ``float64`` arrays of length ``n3 = fft_dims[2]``:
+            - ``"z"``: fractional z coordinates ``np.arange(n3) / n3`` in ``[0, 1)``.
+            - ``"v_elstat"``: planar-averaged electrostatic potential in Ha.
+            - ``"rho"``: planar-averaged total electron density in e/Bohr^3.
+        """
+        n3 = self.fft_dims[2]
+        return {
+            "z": np.arange(n3, dtype=np.float64) / n3,
+            "v_elstat": self.array("v_elstat_planar", np.float64, (n3,)),
+            "rho": self.array("rho_planar", np.float64, (n3,)),
+        }
+
     def scf(self, **params) -> dict:
-        """Run the SCF loop (parameters by name, see ``ldft_system_scf``) and return its results."""
+        """Run the SCF loop (parameters by name, see ``ldft_system_scf``) and return its results.
+
+        In addition to standard energy components, convergence diagnostics, eigenvalues, and occupations,
+        the returned dictionary includes slab electrostatics outputs in Hartree atomic units:
+        ``e_dipole``, ``dipole``, ``dipole_el``, ``dipole_ion``, ``dipole_field``, ``v_vac_low``,
+        ``v_vac_high``, ``work_function_low``, ``work_function_high``, ``dipole_emaxpos``,
+        ``dipole_jump_charge``, and ``vacuum_slope`` (``NaN`` where undefined or inactive).
+        """
         if params:
             self.set(**params)
         check(lib().ldft_system_scf(self._h))
         nks = self.get_i("nspin") * self.nk
         nb = self.get_i("nbands")
         res = {k: self.get_d(k) for k in ("energy", "e_band", "e_one", "e_hartree", "e_xc", "e_local", "e_ewald",
-                                         "e_hubbard", "hubbard_err", "top_occupation",
+                                         "e_hubbard", "e_dipole", "dipole", "dipole_el", "dipole_ion", "dipole_field",
+                                         "v_vac_low", "v_vac_high", "work_function_low", "work_function_high",
+                                         "dipole_jump_charge", "vacuum_slope", "hubbard_err", "top_occupation",
                                          "smearing_term", "fermi", "fermi_up", "fermi_down", "rho_err", "rho_err_first", "tau_err", "scf_de", "eig_residual", "final_residual", "final_orthonormality",
                                          "magnetization", "abs_magnetization", "e_paw", "e_paw_hartree_ae",
                                          "e_paw_hartree_ps", "e_paw_xc_ae", "e_paw_xc_ps")}
+        res["dipole_emaxpos"] = self.get_d("dipole_emaxpos_used")
         res["converged"] = bool(self.get_i("scf_converged"))
         res["restarted"] = bool(self.get_i("scf_restarted"))  # started from the state before set_positions
         res["waves_extrapolated"] = bool(self.get_i("waves_extrapolated"))  # ... with extrapolated wavefunctions
@@ -292,7 +420,7 @@ class System:
     def _force_terms(self) -> dict:
         nat = len(self.atom_species)
         out = {"forces": self.array("forces", np.float64, (nat, 3))}
-        for t in ("ewald", "local", "core", "nonlocal", "hubbard", "augmentation"):
+        for t in ("ewald", "local", "core", "nonlocal", "hubbard", "augmentation", "dipole"):
             out["forces_" + t] = self.array("forces_" + t, np.float64, (nat, 3))
         return out
 
@@ -303,7 +431,7 @@ class System:
 
     def _stress_terms(self) -> dict:
         out = {"stress": self.array("stress", np.float64, (3, 3))}
-        for t in ("kinetic", "hartree", "local", "xc", "core", "nonlocal", "hubbard", "augmentation", "ewald"):
+        for t in ("kinetic", "hartree", "local", "xc", "core", "nonlocal", "hubbard", "augmentation", "ewald", "dipole"):
             out["stress_" + t] = self.array("stress_" + t, np.float64, (3, 3))
         return out
 

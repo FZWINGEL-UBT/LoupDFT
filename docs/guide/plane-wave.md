@@ -160,6 +160,47 @@ When `symmetry=True` (default `False` on `System`, `True` on ASE [`LoupDFT`](wor
 - Atoms that are chemically identical but meant to break symmetry (such as opposite-spin antiferromagnetic sublattices) must be entered as distinct species entries.
 - If a mesh is not reduced by the symmetry operations (for instance $\Gamma$ alone), the symmetry group is dropped automatically to avoid unnecessary overhead.
 
+## Asymmetric slabs, dipole correction, and 2D Coulomb truncation
+
+Under 3D periodic boundary conditions, an asymmetric slab (such as an adsorbate on one side of a metal surface like $\mathrm{Au}(111)+\mathrm{CO}$) creates a net surface dipole $\mu_z$ that induces a spurious electric field $E_{\mathrm{spurious}} = -4\pi \mu_z / \Omega$ across the vacuum and onto the adsorbate, preventing flat vacuum levels and slowing adsorption-energy convergence as $O(1/L_z)$. LoupDFT provides two complementary slab-electrostatics methods matching Quantum ESPRESSO 7.6, both requiring $\mathbf{a}_1, \mathbf{a}_2$ in the $xy$-plane and $\mathbf{a}_3 = (0, 0, L_z)$ with $L_z > 0$:
+
+### Self-consistent $z$-dipole correction (`dipole_correction`, `dipole_eamp`)
+
+Implements the Neugebauer–Scheffler (1992) / Bengtsson (1999) dipole layer and optional external sawtooth electric field along $z$ (Quantum ESPRESSO `tefield + dipfield`, `edir=3`):
+
+- **Build-time parameters:**
+  - `dipole_correction=True` (default `False`): enables the self-consistent compensating dipole field $E_{\mathrm{dip}} = 4\pi \mu_z / \Omega$.
+  - `dipole_emaxpos="auto"` (default; or a float in $[0, 1)$): fractional $z$ start of the sawtooth turnaround ramp. `"auto"` centers the turnaround ramp in the largest periodic vacuum gap between atoms and **freezes** that position across `System.set_positions()` moves so relaxations and MD trajectories stay on a smooth potential energy surface.
+  - `dipole_eopreg=0.1` (default, strictly in $(0, 1)$): fractional width of the turnaround ramp. The engine refuses atoms (and ultrasoft/PAW augmentation spheres) that enter the jump region $[\text{emaxpos}, \text{emaxpos} + \text{eopreg}]\bmod 1$.
+  - `dipole_eamp=0.0` (default, Ha/Bohr): optional external electric field along $+z$ (active with `dipole_correction=True` or `False`).
+- **Variational energy, forces, and stress:** With $E_{\mathrm{eff}} = E_{\mathrm{amp}} - E_{\mathrm{dip}}$ and sawtooth profile $u(z) = \mathrm{saw}(s_z)\,L_z$, the potential $V_{\mathrm{saw}}(z) = E_{\mathrm{eff}}\,u(z)$ is the exact functional derivative of $E_{\mathrm{dip}} = -E_{\mathrm{amp}}\mu_z + \frac{2\pi}{\Omega}\mu_z^2$ (when `dipole_correction=True`), giving analytic ionic forces $\mathbf{F}_I^{\mathrm{dip}} = Z_I E_{\mathrm{eff}}\,\hat{\mathbf{z}}$ (`forces_dipole`) and exact analytic stress (`stress_dipole`).
+- **Symmetry filtering:** When `dipole_correction=True` or `dipole_eamp != 0`, LoupDFT automatically filters both `symmetry_ops` and `invariant_operations` to the closed subgroup that fixes $z$ ($W_{22} = +1$, $W_{20}=W_{21}=W_{02}=W_{12}=0$) with zero fractional $z$-translation ($t_z \equiv 0 \pmod 1$). In-plane slab symmetries such as $C_{3v}$ on $\mathrm{Au}(111)+\mathrm{CO}$ (6 operations) are preserved automatically.
+- **Vacuum levels, work functions, and planar potential:** Every converged SCF returns `e_dipole`, `dipole`, `dipole_el`, `dipole_ion`, `dipole_field`, `dipole_emaxpos`, `dipole_jump_charge`, `vacuum_slope`, `v_vac_low`, `v_vac_high`, `work_function_low`, and `work_function_high` (all in Ha / atomic units). Vacuum plateaus are extracted from the planar-averaged **electrostatic** potential $\bar{V}_{\mathrm{es}}(z) = \langle V_{\mathrm{H}} + V_{\mathrm{loc}} + V_{\mathrm{saw}}\rangle_{xy}$ (excluding $V_{\mathrm{xc}}$, matching QE `pp.x` / `.ef1`), satisfying the Helmholtz relation $V_{\mathrm{vac,high}} - V_{\mathrm{vac,low}} = -4\pi \mu_z / A$. When `dipole_eamp != 0`, vacuum levels and work functions return `NaN`. Call `s.planar_potential()` for the full 1D arrays `z_bohr`, `z_frac`, `v_elstat`, and `rho`.
+
+```python
+with System(
+    cell=cell, species=species, atom_species=atom_species, frac=frac,
+    ecut=16.0, kmesh=(4, 4, 1), symmetry=True, xc="pbe",
+    smearing="marzari-vanderbilt",
+    dipole_correction=True, dipole_emaxpos="auto", dipole_eopreg=0.1,
+) as s:
+    r = s.scf(smearing_width=0.015)
+    deriv = s.forces_and_stress()
+    pp = s.planar_potential()
+print("Work functions (Ha):", r["work_function_low"], r["work_function_high"])
+print("Dipole (e*Bohr):    ", r["dipole"], "  slope (Ha/Bohr):", r["vacuum_slope"])
+```
+
+### 2D Coulomb truncation (`coulomb_truncation="2d"`)
+
+Implements the Sohier–Calandra–Mauri (2017) 2D Coulomb cutoff (Quantum ESPRESSO `assume_isolated="2D"`), removing periodic electrostatic image interactions along $z$ completely by replacing $4\pi/G^2$ with $(4\pi/G^2)\,f_{2\mathrm{D}}(\mathbf{G})$, where $f_{2\mathrm{D}}(\mathbf{G}) = 1 - (-1)^{m_3} e^{-G_\parallel L_z / 2}$:
+
+- Applied consistently across the Hartree potential and energy, the local pseudopotential (including the short-range $\mathbf{G}=\mathbf{0}$ limit $v_{\mathrm{loc}}^{\mathrm{sr}}(0)$), an overflow-safe Parry (1975/1976) 2D Ewald sum with the exact QE $\mathbf{G}=\mathbf{0}$ energy and stress shift, the LDOS/dielectric screening mixer, analytic forces, and analytic 2D stress (both in-plane $\sigma_{xx}, \sigma_{yy}, \sigma_{xy}$ and out-of-plane $\sigma_{zz}$).
+- **Thickness requirement:** The minimum periodic atomic $z$-span must satisfy $d_{\mathrm{ion}} < L_z / 2$ (checked at build time and on `set_positions()`). Because the flat 2D vacuum plateau around $z_c \pm L_z/4$ has width $L_z/2 - W_e$ (where $W_e \approx d_{\mathrm{ion}} + 2 d_{\mathrm{tail}}$ is the full electronic thickness including vacuum tails), obtaining flat plateaus for work functions requires $L_z \gtrsim 2(d_{\mathrm{ion}} + 10\text{–}14\text{ Bohr})$ — whereas the dipole correction only needs enough vacuum to separate the slab from the jump region, so dipole correction is usually more compact for thick metal slabs.
+- **Symmetry filtering:** Filters to the closed subgroup that does not mix $z$ with $x, y$ ($W_{20}=W_{21}=W_{02}=W_{12}=0$, keeping horizontal mirrors and inversions such as $D_{6h}$ for graphene and $D_{3d}$ for silicene).
+- **2D vacuum plateaus:** When `coulomb_truncation="2d"` and `dipole_eamp == 0`, `v_vac_low`, `v_vac_high`, `work_function_low`, and `work_function_high` are extracted from the flat vacuum plateaus around $z_c \pm L_z/4$ (strictly inside the $|z - z_c| < L_z/2$ cutoff window).
+- **Combining with external fields:** `coulomb_truncation="2d"` **cannot** be combined with `dipole_correction=True` (refused at build time — 2D truncation already decouples periodic images), but **can** be combined with a bare external sawtooth electric field (`coulomb_truncation="2d", dipole_correction=False, dipole_eamp != 0`).
+
 ## GPU acceleration: real $\Gamma$, pruned/fused FFTs, precision schedule, and Ozaki emulation
 
 ### Real $\Gamma$-point wavefunctions (`real_gamma`)

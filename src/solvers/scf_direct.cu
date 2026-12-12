@@ -122,7 +122,7 @@ void ScfDriver::direct_minimize(const ScfOptions& opt, ScfResult& res) {
   // E(y) from its density (rho_out_, tau_out_ built): sum w <y|T + V_nl|y> + the density's terms
   PotentialEnergies en_last;
   auto energy_of = [&](const c64* y, const PotentialEnergies& en) {
-    return ham_.kinetic_nonlocal_energy(y, dw, m) + en.local + en.hartree + en.xc + res.e_ewald +
+    return ham_.kinetic_nonlocal_energy(y, dw, m) + en.local + en.hartree + en.xc + en.dipole + res.e_ewald +
            (hubbard_ ? hubbard_->energy(ns) : 0.0);
   };
   // sum_ks sum_b w Re <a_b|c_b> (with mask: the masked columns' weights are zero)
@@ -357,12 +357,19 @@ void ScfDriver::direct_minimize(const ScfOptions& opt, ScfResult& res) {
   res.e_hartree = en.hartree;
   res.e_xc = en.xc;
   res.e_local = en.local;
-  res.energy = e_one + en.hartree + en.xc + res.e_ewald + e_u;
+  res.e_dipole = en.dipole;
+  res.energy = e_one + en.hartree + en.xc + en.dipole + res.e_ewald + e_u;
   res.de = std::fabs(res.energy - e) > std::fabs(de) ? res.energy - e : de;
   res.e_band = 0.0;
   for (int ks = 0; ks < nks; ++ks)
     for (int b = 0; b < nb; ++b) res.e_band += wt[static_cast<std::size_t>(ks) * nb + b] * eps[static_cast<std::size_t>(ks) * nb + b];
   res.eigenvalues = eps;
+  {
+    const Occupations occ_f =
+        compute_occupations(eps, ham_.basis().kweight(), nspin, nb, nelec_, opt.smearing, opt.width, opt.fixed_moment);
+    res.fermi = occ_f.fermi;
+    res.fermi_spin = occ_f.fermi_spin;
+  }
   res.eig_residual = dres.max_residual;
   if (done > 0) res.energy_history.back() = res.energy;  // (one entry per iteration, the last the final state's)
   // converged by the SCF's own tests: the energy change, the density's residual, tau's
@@ -377,6 +384,7 @@ void ScfDriver::direct_minimize(const ScfOptions& opt, ScfResult& res) {
     res.magnetization = ms[0] * dvol;
     res.abs_magnetization = ms[1] * dvol;
   }
+  finalize_slab_outputs(rho_out_, res);
   if (opt.verbose)
     std::printf("dmin done: %s after %d iterations, E = %.12f, drho = %.2e, final eigensolve residual %.2e\n",
                 res.converged ? "converged" : "not converged", res.direct_iterations, res.energy, res.rho_err,

@@ -73,6 +73,11 @@ This is research code under construction. Read "What is not built" before relyin
   -0.08 meV/atom/ps.
 - Optional starting guesses for a cold start (`start_guess`: low plane waves, atomic orbitals, or both
   with a Ritz step); off by default, because which helps depends on the material.
+- Asymmetric slabs and 2D materials: self-consistent Neugebauer-Scheffler / Bengtsson z-dipole correction
+  and optional external sawtooth electric field (`dipole_correction`, `dipole_eamp`), plus 2D Coulomb
+  truncation (`coulomb_truncation="2d"`, Sohier-Calandra-Mauri 2017 with Parry 2D analytic Ewald) across
+  Hartree, local pseudopotential, Ewald, forces, stress and mixer; automatic slab symmetry filtering,
+  planar-averaged electrostatic potential (`System.planar_potential`), vacuum levels and work functions.
 - A Python wrapper (`loupdft.System`) and an ASE calculator (`loupdft.calculator.LoupDFT`) that keeps its
   system along a relaxation or a trajectory and computes forces and stress only when asked.
 
@@ -94,6 +99,8 @@ This is research code under construction. Read "What is not built" before relyin
 | DFT+U, ortho-atomic projectors (NC, ultrasoft, PAW) | Quantum ESPRESSO 7.6; finite differences | 4e-8 Ha, 8e-8 Ha/Bohr, 5e-8 Ha/Bohr^3 |
 | With symmetry against without | the same engine | 1e-8 Ha/atom, 1e-7 Ha/Bohr |
 | Mixed against double precision | the same engine | 1e-8 eV/atom, 1e-6 eV/A |
+| Slab z-dipole correction & external field | Quantum ESPRESSO 7.6 (`tefield+dipfield`, `.ef1`); FD | 1e-7 Ha/atom (direct LDA & PBE shift), 1e-6 Ha/Bohr, 1e-6 Ha/Bohr^3, `.ef1` < 1e-5 eV |
+| 2D Coulomb truncation (`coulomb_truncation="2d"`) | Quantum ESPRESSO 7.6 (`assume_isolated='2D'`); Parry `pyref`; FD | 1e-7 Ha/atom (direct LDA & NC PBE shift), Ewald 1e-12, stress 1e-6 (shift 4e-8) |
 
 r2SCAN: seven stored references from Quantum ESPRESSO 7.5 built with Libxc (same pseudopotentials, no core
 correction) agree to 7e-9 Ha/atom and 2e-8 Ha/Bohr; the kernel is checked against Libxc, the operators

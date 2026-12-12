@@ -231,6 +231,19 @@ struct ScfResult {
   double e_one = 0.0;          // kinetic + non-local + local: e_band - int V_in rho_out + E_loc
   double e_hartree = 0.0, e_xc = 0.0, e_local = 0.0, e_ewald = 0.0;
   double e_hubbard = 0.0;      // E_U of DFT+U
+  double e_dipole = 0.0;       // self-consistent z-dipole and/or external sawtooth field energy (Ha)
+  // Slab electrostatics diagnostics (NaN when inactive, or when eamp != 0 for vacuum levels / work functions):
+  double dipole = std::numeric_limits<double>::quiet_NaN();
+  double dipole_el = std::numeric_limits<double>::quiet_NaN();
+  double dipole_ion = std::numeric_limits<double>::quiet_NaN();
+  double dipole_field = std::numeric_limits<double>::quiet_NaN();
+  double v_vac_low = std::numeric_limits<double>::quiet_NaN();
+  double v_vac_high = std::numeric_limits<double>::quiet_NaN();
+  double work_function_low = std::numeric_limits<double>::quiet_NaN();
+  double work_function_high = std::numeric_limits<double>::quiet_NaN();
+  double dipole_jump_charge = std::numeric_limits<double>::quiet_NaN();
+  double vacuum_slope = std::numeric_limits<double>::quiet_NaN();
+  std::vector<double> v_elstat_planar, rho_planar;  // [n3] electrostatic planar average (no v_xc) & density
   double aug_charge = 0.0;     // electrons in the augmentation charges of ultrasoft data sets
   double e_paw = 0.0;          // PAW: the one-centre energy of the output becsum (part of energy)
   PawEnergy paw;               // ... and its parts
@@ -398,6 +411,9 @@ class ScfDriver {
   // (and the bands' max |X^H S X - 1|)
   std::pair<double, double> output_residual(const std::vector<double>& occ, const std::vector<double>& pb_out,
                                             const std::vector<double>& ns_out);
+  // Populates slab dipole, planar-averaged electrostatic potential (V_loc + V_H + V_saw, no v_xc), vacuum
+  // levels and work functions once at the end of SCF when dipole or 2D Coulomb truncation is active.
+  void finalize_slab_outputs(const double* rho, ScfResult& res);
  public:
   // k-points in windows (solvers/kwindows.hpp): the eigensolver given at construction is this object, the
   // Hamiltonian and the density builder are its window's. run() then takes the k-points and their weights

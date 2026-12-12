@@ -204,6 +204,7 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     mo.diel_eps = 0.0;
     mo.kerker_q0 = 0.0;
     Mixer mixer(d, *basis, 1, mo);
+    if (coulomb_2d) mixer.set_coulomb_2d(coulomb_2d->f2d());
     mixer.set_ldos(grid.get(), dloc);
     const int its = mixer.screening_solve(b, y, 1e-10, 60);
     d.download(out, y, ng * 16);
@@ -232,6 +233,7 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     LDFT_REQUIRE(mo.diel_eps > 1.0, "screening_solve: set mix_diel_eps > 1");
     {
       Mixer mixer(d, *basis, 1, mo);
+      if (coulomb_2d) mixer.set_coulomb_2d(coulomb_2d->f2d());
       if (any_d) mixer.set_ldos(grid.get(), dloc);
       mixer.set_dielectric(grid.get(), uniform ? nullptr : lloc);
       const int its = mixer.screening_solve(b, y, 1e-10, 60);
@@ -490,6 +492,48 @@ void System::test_op(const std::string& op, const void* in, i64 in_bytes, void* 
     std::memcpy(m.data(), in, nb);
     paw->symmetrize(m);
     std::memcpy(out, m.data(), nb);
+  } else if (op == "dipole") {
+    // in: rho[nspin][nfft]; out: flat float64[nfft + 3*nat + 15]:
+    //   [0 : nfft]                        = v_saw[nfft] (Ha)
+    //   [nfft : nfft + 3*nat]             = forces_dipole[nat][3] (C-order, Ha/Bohr)
+    //   [nfft + 3*nat : nfft + 3*nat + 9] = stress_dipole[3][3] (C-order, Ha/Bohr^3)
+    //   [+9 : +15]                        = [e_dipole, dipole, dipole_el, dipole_ion, dipole_field, jump_charge]
+    LDFT_REQUIRE(dipole != nullptr, "test op 'dipole' requires dipole_correction=1 or dipole_eamp != 0");
+    const i64 nat = natoms();
+    need(nspin * n * 8, (n + 3 * nat + 15) * 8);
+    auto* rho = static_cast<double*>(up(in_bytes));
+    const double* rtot = rho;
+    if (nspin == 2) {
+      double* rtot_buf = ar.alloc<double>(n);
+      parallel_for(d, n, [=] __device__(i64 r) { rtot_buf[r] = rho[r] + rho[n + r]; });
+      rtot = rtot_buf;
+    }
+    double* v_saw = ar.alloc_zero<double>(n);
+    const DipoleState ds = dipole->add_potential(rtot, v_saw);
+    const std::vector<Vec3> fdip = dipole->forces(*atoms, *tables, ds);
+    const Mat3 sdip = dipole->stress(ds);
+    auto* dst = static_cast<char*>(out);
+    d.download(dst, v_saw, static_cast<std::size_t>(n) * 8);
+    dst += n * 8;
+    std::memcpy(dst, fdip.data(), static_cast<std::size_t>(3 * nat) * 8);
+    dst += 3 * nat * 8;
+    std::memcpy(dst, sdip.m, 9 * 8);
+    dst += 9 * 8;
+    const double scalars[6] = {ds.e_dipole, ds.dipole, ds.dipole_el, ds.dipole_ion, ds.dipole_field, ds.jump_charge};
+    std::memcpy(dst, scalars, 6 * 8);
+  } else if (op == "elstat_planar") {
+    // in: rho[nspin][nfft]; out: flat float64[2 * n3]: [0 : n3] = v_elstat_planar (no v_xc), [n3 : 2*n3] = rho_planar
+    const i64 n3 = basis->fft_dims()[2];
+    need(nspin * n * 8, 2 * n3 * 8);
+    auto* rho = static_cast<double*>(up(in_bytes));
+    double* v_elstat = ar.alloc<double>(n);
+    potential->electrostatic_potential(rho, v_elstat);
+    std::vector<double> vp, rp;
+    DipoleCorrection::planar_average_z(d, *grid, v_elstat, 1, false, vp);
+    DipoleCorrection::planar_average_z(d, *grid, rho, nspin, true, rp);
+    auto* dst = static_cast<char*>(out);
+    std::memcpy(dst, vp.data(), static_cast<std::size_t>(n3) * 8);
+    std::memcpy(dst + n3 * 8, rp.data(), static_cast<std::size_t>(n3) * 8);
   } else {
     LDFT_FAIL("unknown test op '" << op << "'");
   }

@@ -250,7 +250,7 @@ void ScfDriver::direct_minimize_ensemble(const ScfOptions& opt, ScfResult& res, 
     } else {
       kn = ham_.kinetic_nonlocal_energy(y, dw, m);
     }
-    const double f = kn + en.local + en.hartree + en.xc + res.e_ewald + (hubbard_ ? hubbard_->energy(ns) : 0.0) +
+    const double f = kn + en.local + en.hartree + en.xc + en.dipole + res.e_ewald + (hubbard_ ? hubbard_->energy(ns) : 0.0) +
                      (paw_ ? pe.total : 0.0) + p.ts;
     // Hs = Y^H H Y, and the band gradient (1 - Y Y^H) H Y diag(fill) U^H
     ham_.apply(y, hy, m);
@@ -616,11 +616,12 @@ void ScfDriver::direct_minimize_ensemble(const ScfOptions& opt, ScfResult& res, 
   res.e_hartree = en.hartree;
   res.e_xc = en.xc;
   res.e_local = en.local;
+  res.e_dipole = en.dipole;
   res.smearing_term = occ.smearing_term;
   res.fermi = occ.fermi;
   res.fermi_spin = occ.fermi_spin;
   res.occupations = occ.occ;
-  res.energy = e_one + en.hartree + en.xc + res.e_ewald + e_u + occ.smearing_term + (paw_ ? pe.total : 0.0);
+  res.energy = e_one + en.hartree + en.xc + en.dipole + res.e_ewald + e_u + occ.smearing_term + (paw_ ? pe.total : 0.0);
   res.top_occupation = 0.0;
   for (int ks = 0; ks < nks; ++ks)
     res.top_occupation = std::max(res.top_occupation, std::fabs(occ.occ[static_cast<std::size_t>(ks) * m + m - 1]) / gdeg);
@@ -640,6 +641,7 @@ void ScfDriver::direct_minimize_ensemble(const ScfOptions& opt, ScfResult& res, 
     res.magnetization = ms[0] * dvol;
     res.abs_magnetization = ms[1] * dvol;
   }
+  finalize_slab_outputs(rho_out_, res);
   if (opt.verbose)
     std::printf("edmin done: %s after %d iterations (%d on the plain gradient), F = %.12f, drho = %.2e, final "
                 "eigensolve residual %.2e\n",

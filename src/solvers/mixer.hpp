@@ -150,6 +150,10 @@ class Mixer {
     opt_.diel_eps = eps;
   }
   double diel_eps() const { return opt_.diel_eps; }
+  // Optional 2D Coulomb truncation factor f_2D(G) [ng] on device (Sohier et al., PRB 96, 075448, 2017):
+  // applied inside screening_solve so GMRES solves (1 - chi0 v_c^{2D}) y = R while keeping the strictly
+  // positive 3D Anderson metric (G^2 + q1^2) / G^2 unchanged. Null uses 3D v_c.
+  void set_coulomb_2d(const double* d_f2d) { f2d_ = d_f2d; }
   // y = (1 - chi0 v_c)^-1 b on the density sphere by GMRES, chi0 the LDOS term and the dielectric one (each
   // where set); returns the iterations used (public: device lambdas, and the tests call it).
   int screening_solve(const c64* b, c64* y, double tol = 1e-3, int max_iter = 30);
@@ -203,6 +207,7 @@ class Mixer {
   RhoGrid* grid_ = nullptr;
   const double* ldos_r_ = nullptr;
   const double* diel_l_ = nullptr;
+  const double* f2d_ = nullptr;
   int last_solve_it_ = 0;
   double last_solve_res_ = 0.0;
   // the passenger: [history][plen] differences of inputs and of residuals, previous values, residual

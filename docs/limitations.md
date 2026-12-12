@@ -26,6 +26,7 @@ Midway between periodic images of an isolated molecule in vacuum, $\nabla\rho \t
 
 - **CheFSI with indefinite PAW overlap $S$:** PAW datasets whose overlap matrix $S$ is indefinite on the plane-wave basis (such as JTH 1.1 Si) are refused by CheFSI (no deflation is built; `PLAN.md` §6). Use LOBPCG (default) or Davidson instead.
 - **`System.adopt` and ultrasoft sets:** Cell-change wavefunction adoption (`System.adopt`) is not built for ultrasoft pseudopotentials (`loupdft/system.py`).
+- **Slab electrostatics constraints (`dipole_correction`, `coulomb_truncation="2d"`):** Both modes require $\mathbf{a}_1, \mathbf{a}_2$ in the $xy$-plane and $\mathbf{a}_3 = (0, 0, L_z)$ with $L_z > 0$ (`edir=3` only). Combining `coulomb_truncation="2d"` with `dipole_correction=True` is refused (combining `2d` with a bare external field `dipole_eamp != 0` is supported). Neither slab mode is supported inside `label_packed` or crystal GIPAW `nmr()`, and `elastic.stiffness()`/`elastic.cubic()` refuse out-of-plane shear strains (`yz`, `xz`) when slab electrostatics is active.
 - **D3(BJ) stress smoothness:** `loupdft.dispersion` wraps `simple-dftd3`; D3 forces agree with finite differences to $10^{-9}\ \mathrm{Ha/Bohr}$, but `simple-dftd3`'s coordination-number cutoff introduces strain roughness of $7 \times 10^{-4}$ to $4 \times 10^{-3}$ relative to the analytic virial (`PLAN.md` §8).
 
 ## Plane-wave electronic-structure features not built
