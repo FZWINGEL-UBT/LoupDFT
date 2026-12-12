@@ -194,14 +194,17 @@ A real Γ ground state is expanded for the response. With one k-point the GPUs s
 response, then take independent shifts: three with time reversal and six without it. Start with
 three GPUs for Γ; a fourth cannot take a fourth shifted solve. `s.nmr()` returns `work` in rank
 order (`zero_rhs` velocity columns and `shifted_k` nonzero (k,q) pairs). A mesh instead divides
-the k-points. These paths require a closed-shell insulator with GIPAW data.
+the k-points. These paths require a closed-shell insulator with GIPAW data. Reuse the same
+`System` for repeated responses: all ranks share its host projector tables, even when
+`table_cache=0` requests a fresh build for each call.
 
 For molecular SCF, `NativeRKS(..., gpus=[0, 1], fit_method="dense", k_method="df")`
 distributes the density fit; `mf.fit.gpu_layout` reports placement after the build.
 Set `LOUPDFT_NCCL=1` to require NCCL (RCCL on AMD) or `LOUPDFT_NCCL=0` to use peer copies.
 Measure the actual system: setup and communication can outweigh the savings. For example:
 
-    PYTHONPATH="$PWD:$PWD/tests" python tools/mgpu_bench.py run.json --gpus 1,2,3 --cases quartz_gamma_nmr,quartz_nmr
+    PYTHONPATH="$PWD:$PWD/tests" python tools/mgpu_bench.py run.json --gpus 1,2,4 --cases si216_gamma,si64_k,quartz_nmr
+    PYTHONPATH="$PWD:$PWD/tests" python tools/mgpu_bench.py nmr.json --gpus 1,2,3 --cases quartz_gamma_nmr,quartz_nmr
 
 See `PLAN.md` §§15.4–15.5 for measurements and accuracy checks.
 

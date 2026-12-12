@@ -33,6 +33,7 @@
 #include "core/comm.hpp"
 #include "core/device.hpp"
 #include "crystal/atom_list.hpp"
+#include "crystal/gipaw.hpp"
 #include "crystal/species.hpp"
 #include "numerics/fft3d.hpp"
 #include "operators/hamiltonian.hpp"
@@ -93,7 +94,7 @@ struct NmrResult {
 // veff: the SCF potential on wfft's grid; psi [nk][nbands][npw_pad] with eigenvalues
 // eps [nk][nbands]; nocc doubly occupied bands. Builds and frees its own objects in the device's arena.
 NmrResult nmr_shielding(Device& dev, const NonlocalProjectors& nl, const double* screened_d, WaveFft& wfft, const double* veff,
-                        const SpeciesTables& tables, const std::vector<Species>& species, const AtomList& atoms,
+                        const SpeciesTables& tables, const GipawData& gipaw, const std::vector<Species>& species, const AtomList& atoms,
                         const c64* psi, int nbands, const std::vector<double>& eps, int nocc,
                         const NmrOptions& opt);
 

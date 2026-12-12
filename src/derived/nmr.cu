@@ -14,8 +14,6 @@
 #include "derived/nmr_current.cuh"
 #include "numerics/blas.hpp"
 #include "numerics/radial_table.hpp"
-#include "numerics/simpson.hpp"
-#include "numerics/special.hpp"
 #include "operators/nonlocal.hpp"
 #include "solvers/lobpcg.hpp"
 #include "solvers/lobpcg_mixed.hpp"
@@ -34,43 +32,24 @@ int levi(int a, int b, int c) {
 
 // The GIPAW projectors of all species as radial tables on the device (the views a NonlocalProjectors reads).
 struct GipawTables {
-  std::vector<GipawSpecies> sets;
-  std::vector<RadialTable> host;
   BetaView* d_views = nullptr;
   std::vector<std::vector<ProjectorChannel>> channels;
 
-  GipawTables(Device& dev, const std::vector<Species>& species, const NmrOptions& opt, double qmax) {
-    const double dq = 0.01;
-    const int nq = static_cast<int>(std::ceil(qmax / dq)) + 8;
-    channels.resize(species.size());
-    for (std::size_t s = 0; s < species.size(); ++s) {
-      sets.emplace_back(species[s], opt.projector, opt.rs_ratio);
-      const GipawSpecies& g = sets.back();
-      const Species& sp = species[s];
-      for (int i = 0; i < g.norb(); ++i) {
-        std::vector<double> v(nq), aux(g.npt);
-#pragma omp parallel for firstprivate(aux)
-        for (int iq = 0; iq < nq; ++iq) {
-          const double q = iq * dq;
-          for (int j = 0; j < g.npt; ++j) aux[j] = sp.r[j] * g.rp[i][j] * sph_bessel(g.l[i], q * sp.r[j]);
-          v[iq] = simpson(g.npt, aux.data(), sp.rab.data());
-        }
-        channels[s].push_back({static_cast<int>(host.size()), g.l[i]});
-        host.emplace_back(dq, std::move(v), g.l[i] % 2 == 0 ? 1 : -1);
-      }
-    }
+  GipawTables(Device& dev, const GipawData& data) : channels(data.sets.size()) {
     Arena& ar = dev.arena();
     std::vector<BetaView> views;
-    for (const RadialTable& t : host) {
-      double* d = ar.alloc<double>(t.size());
-      dev.upload(d, t.values().data(), t.size() * sizeof(double));
-      RadialTableView v = t.view();
-      v.v = d;
-      views.push_back({v, 0});
+    views.reserve(data.radial.size());
+    for (std::size_t s = 0; s < data.sets.size(); ++s) {
+      for (int l : data.sets[s].l) {
+        const RadialTable& t = data.radial[views.size()];
+        double* d = ar.alloc<double>(t.size());
+        dev.upload(d, t.values().data(), t.size() * sizeof(double));
+        RadialTableView v = t.view();
+        v.v = d;
+        channels[s].push_back({static_cast<int>(views.size()), l});
+        views.push_back({v, l});
+      }
     }
-    int c = 0;
-    for (auto& ch : channels)
-      for (auto& p : ch) views[c++].l = p.l;
     d_views = ar.alloc<BetaView>(std::max<std::size_t>(views.size(), 1));
     if (!views.empty()) dev.upload(d_views, views.data(), views.size() * sizeof(BetaView));
   }
@@ -191,7 +170,7 @@ int projected_pcg(Device& dev, Hamiltonian& hq, int nkc, int nv, int nocc, int n
 }  // namespace
 
 NmrResult nmr_shielding(Device& dev, const NonlocalProjectors& nl, const double* screened_d, WaveFft& wfft, const double* veff,
-                        const SpeciesTables& tables, const std::vector<Species>& species, const AtomList& atoms,
+                        const SpeciesTables& tables, const GipawData& gipaw, const std::vector<Species>& species, const AtomList& atoms,
                         const c64* psi, int nbands, const std::vector<double>& eps, int nocc,
                         const NmrOptions& opt) {
   const PwBasis& basis = wfft.basis();
@@ -230,15 +209,14 @@ NmrResult nmr_shielding(Device& dev, const NonlocalProjectors& nl, const double*
   res.total.assign(9 * nat, 0.0);
   res.core.assign(nat, 0.0);
 
-  const double qmax = std::sqrt(2.0 * basis.ecut()) * 1.1 + 2.0 * q;
-  GipawTables gt(dev, species, opt, qmax);
-  for (int a = 0; a < nat; ++a) res.core[a] = gt.sets[atoms.species()[a]].core_sigma;
+  GipawTables gt(dev, gipaw);
+  for (int a = 0; a < nat; ++a) res.core[a] = gipaw.sets[atoms.species()[a]].core_sigma;
   // per atom: offset and count of its GIPAW projector functions
   std::vector<int> g_off(nat), g_n(nat);
   int ngp = 0;
   for (int a = 0; a < nat; ++a) {
     g_off[a] = ngp;
-    g_n[a] = gt.sets[atoms.species()[a]].nproj();
+    g_n[a] = gipaw.sets[atoms.species()[a]].nproj();
     ngp += g_n[a];
   }
   const NonlocalProjectors gk(dev, basis, gt.d_views, gt.channels, atoms, 1);
@@ -267,7 +245,7 @@ NmrResult nmr_shielding(Device& dev, const NonlocalProjectors& nl, const double*
         for (int j = 0; j < np_; ++j) {
           if (pl[i] != pl[j] || pl[i] == 0) continue;
           const int l = pl[i], n = 2 * l + 1;
-          const std::vector<double> L = angular_l_im(l);
+          const auto& L = angular_l_im(l);
           // q_{beta_i beta_j}: the overlap matrix is diagonal in m, read it at (i, (beta_j, m_i))
           const double qij = qm[(static_cast<std::size_t>(a) * nm + i) * nm + pstart[j] + pm[i]];
           for (int c = 0; c < 3; ++c)
@@ -295,7 +273,7 @@ NmrResult nmr_shielding(Device& dev, const NonlocalProjectors& nl, const double*
   const std::vector<double>& wk = basis.kweight();
   // The unperturbed diamagnetic term counts once per k-point.
   for (int a = 0; rank == 0 && a < nat; ++a) {
-    const GipawSpecies& g = gt.sets[atoms.species()[a]];
+    const GipawSpecies& g = gipaw.sets[atoms.species()[a]];
     const int n = g_n[a];
     for (int ik = 0; ik < nk; ++ik)
       for (int o = 0; o < nocc; ++o) {
@@ -422,7 +400,7 @@ NmrResult nmr_shielding(Device& dev, const NonlocalProjectors& nl, const double*
     for (int k0 = 0; k0 < nk; k0 += kchunk) {
       const int nkc = std::min(kchunk, nk - k0);
       ArenaScope pass(ar);
-      mark(res.t_current);
+      mark(sh.s == 0 && k0 == 0 ? res.t_other : res.t_current);
       std::vector<Vec3> kq(nkc);
       std::vector<double> wq(nkc);
       for (int j = 0; j < nkc; ++j) {
@@ -955,7 +933,7 @@ NmrResult nmr_shielding(Device& dev, const NonlocalProjectors& nl, const double*
         for (int f = 0; f < nf; ++f) {
           const int b = fb[2 * f], d = fb[2 * f + 1];
           for (int at = 0; at < nat; ++at) {
-            const GipawSpecies& g = gt.sets[atoms.species()[at]];
+            const GipawSpecies& g = gipaw.sets[atoms.species()[at]];
             const int n = g_n[at];
             const double ph = -(qc[0] * cart[at][0] + qc[1] * cart[at][1] + qc[2] * cart[at][2]);
             const c64 e{std::cos(ph), std::sin(ph)};
@@ -1134,6 +1112,7 @@ NmrResult nmr_shielding(Device& dev, const NonlocalProjectors& nl, const double*
         for (int c = 0; c < 3; ++c) res.bare[9 * at + 3 * c + b] -= 1e6 * h_bare[3 * at + c];
     }
   }
+  mark(res.t_other);
   if (opt.comm) {
     Comm& c = *opt.comm;
     const std::size_t n9 = static_cast<std::size_t>(9) * nat;
@@ -1149,10 +1128,7 @@ NmrResult nmr_shielding(Device& dev, const NonlocalProjectors& nl, const double*
     c.allreduce(dsum);
     double maxima[] = {res.cg_residual, res.eig_residual, double(res.cg_iterations), double(res.eig_iterations)};
     c.allreduce(maxima, 4, Comm::Op::Max);
-    if (c.rank() != 0) {
-      mark(res.t_other);
-      return res;
-    }
+    if (c.rank() != 0) return res;
     auto it = dsum.begin();
     auto take = [&](double* dst, std::size_t cnt) {
       std::copy_n(it, cnt, dst);
@@ -1196,7 +1172,6 @@ NmrResult nmr_shielding(Device& dev, const NonlocalProjectors& nl, const double*
       res.total[9 * at + x] = res.bare[9 * at + x] + res.para[9 * at + x] + res.para_oo[9 * at + x] +
                               res.para_lq[9 * at + x] + res.dia[9 * at + x] + res.shape[x] +
                               (x % 4 == 0 ? res.core[at] : 0.0);
-  mark(res.t_other);
   return res;
 }
 

@@ -261,6 +261,27 @@ def test_nmr_single_k_response_split(kind, gpus, k, tr):
     assert max(shifts) - min(shifts) <= 1
 
 
+def test_nmr_shared_reconstruction_changes():
+    """Changing projector or extending the q grid must not reuse stale reconstruction data."""
+    import test_nmr
+    files = [test_nmr.gipaw_upf(el) for el in ("Si", "O")]
+    options = [("smooth", 0.01), ("smooth", 0.025), ("step", 0.025), ("smooth", 0.01)]
+    for cache in (0, 1):
+        with System(test_nmr.CELL, files, test_nmr.ATOM_SPECIES, test_nmr.FRAC, 10.0, kpts=[[0, 0, 0]],
+                    xc="pbe_qe", nbands=28, nmr=1, gpus=G2, table_cache=cache) as s:
+            assert s.scf(**TIGHT)["converged"]
+            if not cache:
+                reference = [s.nmr(projector=p, q=q) for p, q in options]
+                assert np.max(np.abs(reference[1]["dia"] - reference[2]["dia"])) > 1e-3
+                continue
+            for (p, q), ref in zip(options, reference):
+                _nmr_close(ref, s.nmr(projector=p, q=q))
+            for q in (0.0, -0.01, np.inf, np.nan, 1e30):
+                with pytest.raises(LoupDFTError, match="NMR: q"):
+                    s.nmr(q=q)
+            _nmr_close(reference[0], s.nmr())
+
+
 # ---- one k-point, the bands split (stage B): every GPU holds all of it, the transforms are divided ----
 
 def _gamma(case):

@@ -1,5 +1,6 @@
 // System::nmr: NMR shielding tensors of the last SCF state (derived/nmr.hpp).
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 
 #include "api/system.hpp"
@@ -8,7 +9,8 @@
 
 namespace ldft {
 
-void System::nmr_rank(const NmrOptions& opt) {
+void System::nmr(const NmrOptions& opt) {
+  const auto start = std::chrono::steady_clock::now();
   LDFT_REQUIRE(committed() && last_scf.iterations > 0, "run the SCF before asking for NMR shieldings");
   LDFT_REQUIRE(!kwindows && davidson, "NMR: wavefunctions of all k-points on the device");
   LDFT_REQUIRE(params.nspin == 1, "NMR: one spin");
@@ -18,7 +20,7 @@ void System::nmr_rank(const NmrOptions& opt) {
   for (std::size_t is = 0; is < species.size(); ++is)
     LDFT_REQUIRE(species[is].has_gipaw, "NMR: species " << is << " has no GIPAW reconstruction in its data set");
   const int nocc = static_cast<int>(std::lround(nelec / 2.0));
-  LDFT_REQUIRE(std::fabs(nelec - 2.0 * nocc) < 1e-8 && nocc < nbands,
+  LDFT_REQUIRE(nocc > 0 && std::fabs(nelec - 2.0 * nocc) < 1e-8 && nocc < nbands,
                "NMR: a closed-shell insulator with empty bands above (" << nelec << " electrons, " << nbands
                                                                         << " bands)");
   // an insulator: the highest occupied band below the lowest empty one at every k-point (the projector on the
@@ -33,6 +35,35 @@ void System::nmr_rank(const NmrOptions& opt) {
     LDFT_REQUIRE(lumo - homo > 1e-3, "NMR: no band gap (highest occupied " << homo << " Ha, lowest empty " << lumo
                                                                            << " Ha): insulators only");
   }
+  // Species and cutoff are fixed at commit. Only the reconstruction options
+  // and radial extent can change; rank threads share one immutable host table.
+  LDFT_REQUIRE(opt.q > 0.0 && std::isfinite(opt.q), "NMR: q must be finite and positive");
+  const double qmax = std::sqrt(2.0 * basis->ecut()) * 1.1 + 2.0 * opt.q;
+  std::unique_ptr<GipawData> scratch;
+  auto& data = params.table_cache ? gipaw_cache : scratch;
+  if (!data || data->projector != opt.projector || data->rs_ratio != opt.rs_ratio || data->qmax < qmax)
+    data = std::make_unique<GipawData>(species, opt.projector, opt.rs_ratio, qmax);
+  on_ranks([&](System& s) {
+    // Independent perturbations must not enter SCF row collectives.
+    // on_ranks restores the split, including on failure.
+    if (s.band_split) s.dev->pause_row_split(true);
+    s.nmr_rank(opt, *data, nocc);
+  });
+
+  // Report the stages of the rank with the longest pre-reduction span.
+  // Rank zero may have no shifted solves. Setup and the final sum are "other".
+  auto elapsed = [](const NmrResult& r) { return r.t_eig + r.t_cg + r.t_current + r.t_other; };
+  const NmrResult* slow = &last_nmr;
+  for (const auto& peer : peers)
+    if (elapsed(peer->last_nmr) > elapsed(*slow)) slow = &peer->last_nmr;
+  last_nmr.t_eig = slow->t_eig;
+  last_nmr.t_cg = slow->t_cg;
+  last_nmr.t_current = slow->t_current;
+  const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  last_nmr.t_other = wall - last_nmr.t_eig - last_nmr.t_cg - last_nmr.t_current;
+}
+
+void System::nmr_rank(const NmrOptions& opt, const GipawData& gipaw, int nocc) {
   // With symmetry the k-points are an irreducible wedge (stars with time reversal): the passes run on it and
   // every tensor is symmetrised, the shieldings with the atoms' images (quartz: equal to the full mesh's to
   // 1e-3 ppm; Si: 1e-4). All seven passes run there: time reversal pairs the -q pass at k with the +q pass
@@ -72,7 +103,7 @@ void System::nmr_rank(const NmrOptions& opt) {
       wave = dual.get();
     }
   }
-  last_nmr = nmr_shielding(*dev, *nonlocal, scf_nonlocal().d_dmat(), *wave, v, *tables, species, *atoms, psi,
+  last_nmr = nmr_shielding(*dev, *nonlocal, scf_nonlocal().d_dmat(), *wave, v, *tables, gipaw, species, *atoms, psi,
                            nbands, eps, nocc, o);
   if (!sym || (comm && comm->rank() != 0)) return;
   NmrResult& r = last_nmr;

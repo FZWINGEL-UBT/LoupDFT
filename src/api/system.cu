@@ -1225,15 +1225,6 @@ bool System::extrapolate_waves() const {
   return xl_fp32_mode() != 2;
 }
 
-void System::nmr(const NmrOptions& opt) {
-  on_ranks([&](System& s) {
-    // At one k-point, ranks take different perturbations. Their GEMMs are
-    // independent; on_ranks restores the SCF row split, also on failure.
-    if (s.band_split) s.dev->pause_row_split(true);
-    s.nmr_rank(opt);
-  });
-}
-
 void System::set_positions(const std::vector<Vec3>& frac) {
   on_ranks([&](System& s) { s.set_positions_rank(frac); });
 }

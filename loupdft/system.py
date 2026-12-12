@@ -328,7 +328,10 @@ class System:
 
         Build with nmr=1 to size device memory for the response. At a single k-point a band-split SCF
         distributes the zero-shift velocity columns and then whole nonzero shifts. ``work`` lists the
-        number of velocity columns and shifted k-points processed by each rank, in gpu_layout order."""
+        number of velocity columns and shifted k-points processed by each rank, in gpu_layout order.
+        ``seconds`` covers the native call: eig, cg and current on the rank with the longest response,
+        and other (including setup and the final reduction). The ranks share host reconstruction
+        tables; table_cache=0 rebuilds them on each call."""
         check(lib().ldft_system_nmr(self._h, ctypes.c_double(q), projector.encode(), ctypes.c_double(cg_tol),
                                     ctypes.c_int(int(time_reversal)), ctypes.c_double(eig_tol)))
         nat = len(self.atom_species)

@@ -3832,8 +3832,20 @@ Across 43 calls, compared with one card at the **same** sampling, max |ΔE| 1.85
 |Δσ_iso| 0.000297 ppm, |Δσ_tensor| 0.000452 ppm, CG residual 6.04e-8 and eigenstate residual
 9.49e-9. Γ sampling is not a substitute for k-point convergence. Distinct-card tests: 11 NCCL,
 7 forced peer, including US/PAW and molecular response; local queued GPU: 70 tests passed,
-including the QE-GIPAW references. No timings on the local card. These figures precede further
-host table reuse.
+including the QE-GIPAW references. No timings on the local card. The A100 figures are for
+`d84c112` before the host table change below.
+
+**Host setup, measured separately.** All ranks now share one reconstruction for the system's
+species (Pickard & Mauri, PRB 63, 245101 (2001); Yates, Pickard & Mauri, PRB 76, 024401
+(2007)). One angular block supplies all magnetic quantum numbers and one Bessel evaluation
+supplies all radial channels of a given angular momentum. Only the last reconstruction is
+kept. `table_cache=0` rebuilds it per call. No extra device storage is kept between calls.
+
+CPU only, Si and O NC GIPAW files, 25 Ha, q=0.01, same-process ABBA/BAAB, four samples per
+side. Median time **building** the host tables, not a cache hit: 50.47→20.78 ms with one
+thread, 22.95→5.79 ms with four. Bitwise equality at both thread counts for the reconstruction
+and radial tables (smooth/step/single, two ranges and radius ratios) and all angular blocks
+through l=3. Not an additional measured GPU speedup.
 
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 

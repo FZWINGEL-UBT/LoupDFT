@@ -338,7 +338,8 @@ class System {
   void scf_rank();
   void derivatives_rank(bool want_forces, bool want_stress);
   void set_positions_rank(const std::vector<Vec3>& frac);
-  void nmr_rank(const NmrOptions& opt);
+  std::unique_ptr<GipawData> gipaw_cache;
+  void nmr_rank(const NmrOptions& opt, const GipawData& gipaw, int nocc);
   void copy_inputs(const System& src);
   void drop_group() noexcept;
   // several GPUs: the group's sum of every term (each rank holds its k-points' part, rank 0 the rest)
