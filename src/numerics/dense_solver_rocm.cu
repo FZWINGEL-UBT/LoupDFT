@@ -182,5 +182,15 @@ void syevd_real(Device& dev, double* a, int n, double* w) {
   require_all(dev, info, 1);
 }
 
+void polar_real(Device& dev, double* a, int n, double* rotation) {
+  ArenaScope scope(dev.arena());
+  double* vt = dev.arena().alloc<double>(static_cast<i64>(n) * n);
+  rocblas_int* info = dev.arena().alloc<rocblas_int>(1);
+  // Overwrite a with U. The n singular values and n-1 off-diagonals fit in rotation until the product.
+  LDFT_LIB("rocSOLVER", rocsolver_dgesvd(dev.solver(), rocblas_svect_overwrite, rocblas_svect_all, n, n, a, n,
+                                         rotation, nullptr, n, vt, n, rotation + n, rocblas_inplace, info));
+  finish_polar(dev, a, vt, n, rotation, info);
+}
+
 }  // namespace ldft::dense_solver
 #endif

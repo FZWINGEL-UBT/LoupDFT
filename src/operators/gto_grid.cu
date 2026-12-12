@@ -539,7 +539,8 @@ static __device__ inline double fitted_lr_ueg(double rs, double mu) {
 }
 
 std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const double* yf, int ncol, double* v,
-                                       double* screened_ueg) {
+                                       double* screened_ueg, double* device_en) {
+  if (device_en) dev_.zero(device_en, 2 * sizeof(double));
   if (screened_ueg) {
     LDFT_REQUIRE(!single_ && mode_ == 0 && xc.kind == kGtoSrR2ScanDrpa, "screened target requires full XC");
     *screened_ueg = 0.0;
@@ -672,6 +673,25 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
       exc += s[0];
       nel += s[1];
       *screened_ueg += s[2];
+    } else if (device_en) {
+      // Preserve reduce_sum's block order and compensated finish on the device.
+      // No stream synchronization or partial sums sent to the CPU between chunks.
+      constexpr int bs = 128;
+      const int blocks = std::min(Device::kReduceBlocks, (n + bs - 1) / bs);
+      double* part = dev_.reduce_buf();
+      detail::reduce_kernel<2><<<blocks, bs, 2 * bs * sizeof(double), dev_.stream()>>>(
+          n, [=] __device__(i64 g, double* a) { a[0] += e1[g]; a[1] += n1[g]; }, part);
+      LDFT_CUDA(gpuGetLastError());
+      parallel_for(dev_, 2, [=] __device__(i64 k) {
+        double sum = 0.0, corr = 0.0;
+        for (int b = 0; b < blocks; ++b) {
+          const double y = part[2 * b + k] - corr;
+          const double t = sum + y;
+          corr = (t - sum) - y;
+          sum = t;
+        }
+        device_en[k] += sum;
+      });
     } else {
       const auto s = reduce_sum<2>(dev_, n, [=] __device__(i64 g, double* a) {
         a[0] += e1[g];

@@ -48,17 +48,22 @@ class GtoMgpu {
 
   void eigh(int n, const double* f, const double* s, double* w, double* c);
   void scf_residual(const double* f, const double* s, const double* co, int nocc, double* err);
-  void coulomb(const double* d, double* j);
-  void exchange(const double* x, const double* y, int ncol, double* k);
-  void set_exchange_right(const double* y, int ncol);
+  // Root: arguments are device pointers on rank zero. Distribute inputs and leave
+  // the reduced result there on its stream, never staging an AO matrix on the host.
+  enum class Memory { Host, Root };
+  Device& root_device();
+  void coulomb(const double* d, double* j, Memory mem = Memory::Host);
+  void exchange(const double* x, const double* y, int ncol, double* k, Memory mem = Memory::Host);
+  void set_exchange_right(const double* y, int ncol, Memory mem = Memory::Host);
   int exchange_right_cols() const { return by_cols_; }
-  enum class RightOp { Product, Antisymmetric, ScfDelta };
-  void exchange_right(const double* x, int nset, RightOp op, double* k);
+  enum class RightOp { Product, Antisymmetric, ScfDelta, Reference };
+  void exchange_right(const double* x, int nset, RightOp op, double* k, Memory mem = Memory::Host);
   void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj, double* vk);
   void giao_nuclei(const NuclearShielding& task);
 
   void set_grid(const std::vector<double>& points, const std::vector<double>& centres, int block);
-  std::pair<double, double> vxc(const GtoXc& xc, const double* x, const double* y, int ncol, double* v);
+  std::pair<double, double> vxc(const GtoXc& xc, const double* x, const double* y, int ncol, double* v,
+                               double* device_en = nullptr);
   void vxc_giao(const GtoXc& xc, const double* x, const double* y, int ncol, double* v);
   double xc_grad(const GtoXc& xc, const double* x, int ncol, int natm, const std::vector<double>& atoms,
                  const std::vector<int>& ao_atom, const std::vector<int>& owner, const std::vector<double>& vol,
@@ -66,7 +71,7 @@ class GtoMgpu {
 
   std::vector<double> snk_set_grid(const std::vector<double>& points, int block);
   void snk_set_q(const std::vector<double>& q);
-  void snk_exchange(const double* x, const double* y, int ncol, double* k, bool update);
+  void snk_exchange(const double* x, const double* y, int ncol, double* k, bool update, Memory mem = Memory::Host);
   void snk_set_right(const double* y, int ncol);
   int snk_right_cols() const { return snk_right_cols_; }
   void snk_exchange_right(const double* x, int nset, bool anti, double* k);

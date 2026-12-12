@@ -1,7 +1,8 @@
 """Closed-shell Kohn-Sham SCF on the native Gaussian engine (PLAN.md section 14, stage 4).
 
 J, K and V_xc on the GPU (loupdft.gto.DensityFit); the one-electron integrals, ECPs, the grid and the
-starting guess from PySCF on the host; DIIS on the host, large eigenproblems on the GPU by default."""
+starting guess from PySCF on the host. Multi-GPU SCF keeps the iteration matrices, DIIS history
+and orbital solves on device; the host handles scalar decisions and grid replacement."""
 
 import os
 import time
@@ -384,6 +385,71 @@ class NativeRKS:
         sc = self.s @ co
         return 2.0 * ((f @ co) @ sc.T - sc @ (co.T @ f))
 
+    def _resident_kernel(self, initial, occ, nocc):
+        """One upload of H, S and the guess; only scalars until the final canonical orbitals."""
+        from ctypes import byref, c_double
+
+        from ._lib import check, lib
+        from .gto import _ptr
+
+        api, handle = lib(), self.fit._h
+        n = self.mol.nao
+        if initial.shape[0] != n:
+            raise ValueError("initial density does not match the AO basis")
+        initial = np.asfortranarray(initial, float)
+        eps = np.empty(n)
+        coeff = np.empty((n, n), order="F")
+        k_time = c_double()
+        metrics = np.empty(4)
+        tol = np.array([self.conv_tol, self.conv_tol_grad, self.coarse_switch, self.single_switch or 0.0], float)
+        kind = -1 if self.kind is None else self.fit._KINDS[self.kind]
+        full, single, reference, incremental = range(4)
+        mode = full if self.single_switch is None else single
+        coarse = self._on_grid is not None and self._on_grid is not self.grids
+        self.converged = False
+        self.coarse_cycles = self.single_cycles = 0
+        check(api.ldft_gto_scf_begin(
+            handle, nocc, min(self.diis_space, self.max_cycle), kind, c_double(self.x_scale), c_double(self.c_scale),
+            c_double(self.hyb), int(self.k_method == "cosx"), c_double(self.mol.energy_nuc()), _ptr(tol),
+            _ptr(self.h), _ptr(self.s), _ptr(initial), initial.shape[1], int(mode == single)))
+        outputs = (None, None, None)
+        try:
+            for it in range(1, self.max_cycle + 1):
+                check(api.ldft_gto_scf_evaluate(handle, mode, int(coarse), _ptr(metrics)))
+                if self.verbose:
+                    print(f"SCF {it:3d} E {metrics[0]:.12f} |[F,D]| {metrics[1]:.2e}", flush=True)
+                decision = int(metrics[3])
+                if decision & 4:
+                    self.converged = True
+                    break
+                if decision & 1:
+                    self._use_grid(self.grids)
+                    if self.k_method == "cosx":
+                        self._use_cosx_grid(self.cosx_grids)
+                    self.coarse_cycles, coarse = it, False
+                if decision & 2:
+                    self.single_cycles, mode = it, reference
+                if decision:
+                    # Rebuild at the same density. Do not accept convergence on a switch.
+                    check(api.ldft_gto_scf_evaluate(handle, mode, int(coarse), _ptr(metrics)))
+                    if mode == reference:
+                        mode = incremental
+                if it < self.max_cycle:
+                    damping = self.damping if it <= self.damp_cycles and self.damping > 0 else 0.0
+                    check(api.ldft_gto_scf_advance(handle, int(bool(decision)), int(it >= self.diis_start),
+                                                   c_double(damping), c_double(self.level_shift)))
+            outputs = (_ptr(eps), _ptr(coeff), byref(k_time))
+        finally:
+            # Release the separate DIIS arena even if host grid construction failed.
+            check(api.ldft_gto_scf_end(handle, *outputs))
+        self.e_tot = metrics[0]
+        self.mo_energy, self.mo_coeff, self.mo_occ = eps, coeff, occ
+        if self.kind is not None:
+            self.nelec_grid = metrics[2]
+        self.timings["k_time"] = k_time.value
+        self.cycles = it
+        return self.e_tot
+
     def kernel(self, dm0=None):
         from pyscf import scf
         mol = self.mol
@@ -410,6 +476,15 @@ class NativeRKS:
         nocc = mol.nelectron // 2
         occ = np.zeros(mol.nao)
         occ[:nocc] = 2.0
+        # A Python XC hook explicitly requests the full density each cycle. Respect
+        # that contract and an explicit request for host diagonalization.
+        self.resident_scf = (len(self.gpus) > 1 and nocc > 0 and self.neural_xc_hook is None
+                             and os.environ.get("LOUPDFT_GTO_GPU_EIGH", "1") != "0"
+                             and os.environ.get("LOUPDFT_GTO_RESIDENT_SCF", "1") != "0")
+        if self.resident_scf:
+            energy = self._resident_kernel(initial, occ, nocc)
+            self.timings["scf"] = time.perf_counter() - t0
+            return energy
         single = self.single_switch is not None
         self._kref, self._kref_pending = None, False
         self._vref, self._vref_pending = None, False

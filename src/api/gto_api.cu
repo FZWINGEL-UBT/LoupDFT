@@ -12,6 +12,7 @@
 #include "operators/gto_snk.hpp"
 #include "operators/gto_rpa.hpp"
 #include "operators/gto_mgpu.hpp"
+#include "operators/gto_scf.hpp"
 #include "operators/gto_magnetic.hpp"
 #include "numerics/blas.hpp"
 #include "numerics/ozaki.hpp"
@@ -32,6 +33,7 @@ struct ldft_gto {
   std::unique_ptr<gto::GtoGrid> grid;
   std::unique_ptr<gto::GtoSnK> snk;
   std::unique_ptr<gto::GtoMgpu> mgpu;
+  std::unique_ptr<gto::GtoScf> scf;
   bool single = false;  // early SCF cycles: K and the XC product in FP32
   int xc_mode = 0;      // GtoGrid::set_mode
   gto::HostBasis orb;  // Cartesian offsets set
@@ -191,6 +193,7 @@ int ldft_gto_create_mgpu(int nshell, const int* shell_int, const double* shell_d
     std::vector<int> ids = parse_gpu_list(gpus ? gpus : "");
     g->mgpu = std::make_unique<gto::GtoMgpu>(
         std::move(ids), g->orb, host_basis(nauxshell, aux_int, aux_dbl, aux_exps, aux_coefs, aux_c2s, naux), arena_gib);
+    g->ordinal = g->mgpu->root_device().id();
     *out = g.release();
   });
 }
@@ -320,6 +323,44 @@ int ldft_gto_scf_residual(ldft_gto* g, const double* f, const double* s, const d
   return guarded_on(g, [&] {
     LDFT_REQUIRE(g->mgpu, "gto: rank-zero SCF residual requires multi-GPU DF");
     g->mgpu->scf_residual(f, s, co, nocc, err);
+  });
+}
+
+int ldft_gto_scf_begin(ldft_gto* g, int nocc, int history, int xc, double xs, double cs, double hybrid, int cosx,
+                       double enuc, const double* tolerances, const double* h, const double* s,
+                       const double* guess, int ninit, int single) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->mgpu && !g->scf, "gto: resident SCF requires an idle multi-GPU fit");
+    LDFT_REQUIRE(xc >= -1 && xc <= gto::kGtoPbe, "gto: invalid SCF functional");
+    const gto::GtoScf::Thresholds tol{tolerances[0], tolerances[1], tolerances[2], tolerances[3]};
+    auto state = std::make_unique<gto::GtoScf>(*g->mgpu, nocc, history, gto::GtoXc{xc, xs, cs}, hybrid,
+                                                cosx != 0, enuc, tol, h, s);
+    state->guess(guess, ninit, single != 0);
+    g->scf = std::move(state);
+  });
+}
+
+int ldft_gto_scf_evaluate(ldft_gto* g, int mode, int coarse, double* out) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->scf && mode >= 0 && mode <= 3, "gto: invalid SCF evaluation");
+    g->scf->evaluate(static_cast<gto::GtoScf::Mode>(mode), coarse != 0, out);
+  });
+}
+
+int ldft_gto_scf_advance(ldft_gto* g, int restart, int extrapolate, double damping, double shift) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->scf, "gto: SCF advance without an active solve");
+    g->scf->advance(restart != 0, extrapolate != 0, damping, shift);
+  });
+}
+
+int ldft_gto_scf_end(ldft_gto* g, double* eps, double* c, double* k_time) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->scf, "gto: SCF end without an active solve");
+    auto state = std::move(g->scf);
+    g->mgpu->set_xc_mode(0);
+    g->mgpu->set_exchange_single(false);
+    if (eps) state->finish(eps, c, k_time);
   });
 }
 

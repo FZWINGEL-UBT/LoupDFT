@@ -495,6 +495,24 @@ struct GtoMgpuRank {
     return static_cast<int>(std::lower_bound(p_cols.begin(), p_cols.end(), q) - p_cols.begin());
   }
 
+  const double* factor(const double* src, i64 count, GtoMgpu::Memory mem) {
+    if (mem == GtoMgpu::Memory::Root) {
+      // broadcast_device is in-place; the root's input is not modified.
+      double* ptr = rank == 0 ? const_cast<double*>(src) : dev->arena().alloc<double>(count);
+      comm->broadcast_device(ptr, count);
+      return ptr;
+    }
+    double* ptr = dev->arena().alloc<double>(count);
+    dev->upload(ptr, src, count * sizeof(double));
+    return ptr;
+  }
+
+  void result(double* dest, const double* src, i64 count, GtoMgpu::Memory mem) {
+    if (rank != 0) return;
+    if (mem == GtoMgpu::Memory::Root) dev->copy(dest, src, count * sizeof(double));
+    else dev->download(dest, src, count * sizeof(double));
+  }
+
   // Grid XC and projected COSX produce exactly symmetric local matrices. Reuse the idle density buffer.
   void reduce_symmetric_output() {
     pack_block_into(*dev, d_out, orb.nsph, npair, 1, d_mat);
@@ -823,6 +841,7 @@ void GtoMgpu::build(const double* w) {
 }
 
 void GtoMgpu::set_exchange_single(bool on) {
+  if (single_ == on) return;
   single_ = on;
   threads_->run([&](int r) {
     if (ranks_[r]->snk) ranks_[r]->snk->set_single(on);
@@ -882,17 +901,24 @@ void GtoMgpu::scf_residual(const double* f, const double* s, const double* co, i
   });
 }
 
-void GtoMgpu::coulomb(const double* d, double* j) {
+Device& GtoMgpu::root_device() { return *ranks_[0]->dev; }
+
+void GtoMgpu::coulomb(const double* d, double* j, Memory mem) {
   const int ns = orb_h_.nsph;
   const i64 nn = static_cast<i64>(ns) * ns, np = npair();
   threads_->run([&](int r) {
     GtoMgpuRank& rk = *ranks_[r];
     Device& dev = *rk.dev;
     ArenaScope sc(dev.arena());
-    dev.upload(rk.d_mat, d, nn * sizeof(double));
     double* dp = dev.arena().alloc<double>(np);
     double* jp = dev.arena().alloc<double>(np);
-    pack_sym_d(dev, rk.d_mat, ns, dp);
+    if (mem == Memory::Root) {
+      if (r == 0) pack_sym_d(dev, d, ns, dp);
+      rk.comm->broadcast_device(dp, np);
+    } else {
+      dev.upload(rk.d_mat, d, nn * sizeof(double));
+      pack_sym_d(dev, rk.d_mat, ns, dp);
+    }
     if (rk.nloc > 0) {
       double* c = dev.arena().alloc<double>(rk.nloc);
       gemm(dev, 'T', 'N', rk.nloc, 1, static_cast<int>(np), 1.0, rk.b, static_cast<int>(np), dp,
@@ -906,12 +932,12 @@ void GtoMgpu::coulomb(const double* d, double* j) {
     rk.comm->reduce_device(jp, np);
     if (r == 0) {
       unpack_sym_j(dev, jp, ns, rk.d_out);
-      dev.download(j, rk.d_out, nn * sizeof(double));
+      rk.result(j, rk.d_out, nn, mem);
     }
   });
 }
 
-void GtoMgpu::exchange(const double* x, const double* y, int ncol, double* k) {
+void GtoMgpu::exchange(const double* x, const double* y, int ncol, double* k, Memory mem) {
   const int ns = orb_h_.nsph;
   const i64 nn = static_cast<i64>(ns) * ns;
   const bool same = (x == y);
@@ -922,11 +948,10 @@ void GtoMgpu::exchange(const double* x, const double* y, int ncol, double* k) {
     auto& ar = dev.arena();
     ArenaScope sc(ar);
     dev.zero(rk.d_out, nn * sizeof(double));
+    const i64 nx = static_cast<i64>(ns) * ncol;
+    const double* dx = rk.factor(x, nx, mem);
+    const double* dy = same ? dx : rk.factor(y, nx, mem);
     if (rk.nloc > 0 && ncol > 0) {
-      double* dx = ar.alloc<double>(static_cast<i64>(ns) * ncol);
-      double* dy = same ? dx : ar.alloc<double>(static_cast<i64>(ns) * ncol);
-      dev.upload(dx, x, static_cast<i64>(ns) * ncol * sizeof(double));
-      if (!same) dev.upload(dy, y, static_cast<i64>(ns) * ncol * sizeof(double));
       const i64 ub = static_cast<i64>(ns) * rk.pblk;
       if (f32) {
         float* u = ar.alloc<float>(ub * ns);
@@ -973,26 +998,26 @@ void GtoMgpu::exchange(const double* x, const double* y, int ncol, double* k) {
       }
     }
     rk.comm->reduce_device(rk.d_out, nn);
-    if (r == 0) dev.download(k, rk.d_out, nn * sizeof(double));
+    rk.result(k, rk.d_out, nn, mem);
   });
 }
 
-void GtoMgpu::set_exchange_right(const double* y, int ncol) {
+void GtoMgpu::set_exchange_right(const double* y, int ncol, Memory mem) {
   const int ns = orb_h_.nsph;
   by_cols_ = 0;
   threads_->run([&](int r) {
     GtoMgpuRank& rk = *ranks_[r];
     Device& dev = *rk.dev;
     rk.by_cols = ncol;
-    if (rk.nloc == 0 || ncol == 0) return;
-    if (!rk.by) {
+    if (ncol == 0) return;
+    if (rk.nloc > 0 && !rk.by) {
       rk.by = dev.arena().alloc<double>(static_cast<i64>(ns) * rk.nloc * ncol);
       rk.by_cap = ncol;
     }
-    LDFT_REQUIRE(ncol <= rk.by_cap, "gto mgpu: first set_k_right fixes the maximum column count");
     ArenaScope sc(dev.arena());
-    double* dy = dev.arena().alloc<double>(static_cast<i64>(ns) * ncol);
-    dev.upload(dy, y, static_cast<i64>(ns) * ncol * sizeof(double));
+    const double* dy = rk.factor(y, static_cast<i64>(ns) * ncol, mem);
+    if (!rk.nloc) return;
+    LDFT_REQUIRE(ncol <= rk.by_cap, "gto mgpu: first set_k_right fixes the maximum column count");
     double* u = dev.arena().alloc<double>(static_cast<i64>(ns) * rk.pblk * ns);
     for (int p0 = 0; p0 < rk.nloc; p0 += rk.pblk) {
       const int pb = std::min(rk.pblk, rk.nloc - p0), rows = ns * pb;
@@ -1002,18 +1027,20 @@ void GtoMgpu::set_exchange_right(const double* y, int ncol) {
     dev.sync();
   });
   // Keep the key, not another copy of B Y. A caller can mutate or reuse the input address.
-  if (ncol > 0) right_y_.assign(y, y + static_cast<i64>(ns) * ncol);
+  if (mem == Memory::Host && ncol > 0) right_y_.assign(y, y + static_cast<i64>(ns) * ncol);
+  else right_y_.clear();
   by_cols_ = ncol;
 }
 
-void GtoMgpu::exchange_right(const double* x, int nset, RightOp op, double* k) {
+void GtoMgpu::exchange_right(const double* x, int nset, RightOp op, double* k, Memory mem) {
   LDFT_REQUIRE(by_cols_ > 0, "gto mgpu: exchange_right without set_exchange_right");
   const int ns = orb_h_.nsph, nc = by_cols_;
   const i64 nn = static_cast<i64>(ns) * ns;
   const bool delta = op == RightOp::ScfDelta;
   LDFT_REQUIRE(!delta || nset == 1, "gto mgpu: expected a single SCF update");
   const bool f32 = single_ || delta;
-  const bool reuse = !f32 && nset == 1 && std::equal(right_y_.begin(), right_y_.end(), x);
+  const bool reuse = op == RightOp::Reference || (mem == Memory::Host && !f32 && nset == 1 &&
+                     !right_y_.empty() && std::equal(right_y_.begin(), right_y_.end(), x));
   threads_->run([&](int r) {
     GtoMgpuRank& rk = *ranks_[r];
     Device& dev = *rk.dev;
@@ -1021,6 +1048,8 @@ void GtoMgpu::exchange_right(const double* x, int nset, RightOp op, double* k) {
     ArenaScope sc(ar);
     double* dk = ar.alloc<double>(nset * nn);
     dev.zero(dk, static_cast<std::size_t>(nset) * nn * sizeof(double));
+    const i64 nx = static_cast<i64>(ns) * nc * nset;
+    const double* dx = reuse ? nullptr : rk.factor(x, nx, mem);
     if (reuse) {
       // The reference Fock build asks for K(Y,Y) immediately after caching B Y.
       for (int p0 = 0; p0 < rk.nloc; p0 += rk.pblk) {
@@ -1029,9 +1058,6 @@ void GtoMgpu::exchange_right(const double* x, int nset, RightOp op, double* k) {
         gemm(dev, 'N', 'T', ns, ns, pb * nc, 1.0, by, ns, by, ns, 1.0, dk, ns);
       }
     } else if (rk.nloc > 0 && nset > 0) {
-      const i64 nx = static_cast<i64>(ns) * nc * nset;
-      double* dx = ar.alloc<double>(nx);
-      dev.upload(dx, x, nx * sizeof(double));
       const i64 ub = static_cast<i64>(ns) * rk.pblk;
       if (f32) {
         float* u = ar.alloc<float>(ub * ns);
@@ -1091,7 +1117,7 @@ void GtoMgpu::exchange_right(const double* x, int nset, RightOp op, double* k) {
     }
     if (op == RightOp::Antisymmetric) rk.reduce_antisymmetric(dk, nset, SkewInput::Raw);
     else rk.comm->reduce_device(dk, nset * nn);
-    if (r == 0) dev.download(k, dk, static_cast<std::size_t>(nset) * nn * sizeof(double));
+    rk.result(k, dk, nset * nn, mem);
   });
 }
 
@@ -1112,7 +1138,7 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
   const bool giao_skip = !(gs_env && std::string(gs_env) == "0");
   const char* f32e = std::getenv("LOUPDFT_GIAO_F32");
   const bool f32 = f32e ? std::atoi(f32e) != 0 : kGiaoF32Default;
-  const bool reuse_by = by_cols_ == nocc && std::equal(right_y_.begin(), right_y_.end(), co);
+  const bool reuse_by = by_cols_ == nocc && !right_y_.empty() && std::equal(right_y_.begin(), right_y_.end(), co);
   int max_nraw = 1;
   for (int r = 0; r < g; ++r) max_nraw = std::max(max_nraw, q_last_[r] - q_first_[r]);
 
@@ -1293,7 +1319,8 @@ void GtoMgpu::set_grid(const std::vector<double>& points, const std::vector<doub
   });
 }
 
-std::pair<double, double> GtoMgpu::vxc(const GtoXc& xc, const double* x, const double* y, int ncol, double* v) {
+std::pair<double, double> GtoMgpu::vxc(const GtoXc& xc, const double* x, const double* y, int ncol, double* v,
+                                       double* device_en) {
   LDFT_REQUIRE(grid_npoints_, "gto mgpu: no XC grid");
   const int ns = orb_h_.nsph;
   const i64 nn = static_cast<i64>(ns) * ns;
@@ -1304,25 +1331,30 @@ std::pair<double, double> GtoMgpu::vxc(const GtoXc& xc, const double* x, const d
     Device& dev = *rk.dev;
     ArenaScope sc(dev.arena());
     double en[2] = {0.0, 0.0};
+    const Memory mem = device_en ? Memory::Root : Memory::Host;
+    const i64 nx = static_cast<i64>(ns) * ncol;
+    const double* dx = rk.factor(x, nx, mem);
+    const double* dy = same ? dx : rk.factor(y, nx, mem);
+    double* de = device_en && r != 0 ? dev.arena().alloc<double>(2) : device_en;
     if (rk.grid) {
-      double* dx = dev.arena().alloc<double>(static_cast<i64>(ns) * ncol);
-      double* dy = same ? dx : dev.arena().alloc<double>(static_cast<i64>(ns) * ncol);
-      dev.upload(dx, x, static_cast<i64>(ns) * ncol * sizeof(double));
-      if (!same) dev.upload(dy, y, static_cast<i64>(ns) * ncol * sizeof(double));
       rk.grid->set_single(single_);
       rk.grid->set_mode(xc_mode_);
-      const auto res = rk.grid->vxc(xc, dx, dy, ncol, rk.d_out);
+      const auto res = rk.grid->vxc(xc, dx, dy, ncol, rk.d_out, nullptr, de);
       en[0] = res.first;
       en[1] = res.second;
     } else {
       dev.zero(rk.d_out, nn * sizeof(double));
+      if (de) dev.zero(de, 2 * sizeof(double));
     }
     rk.reduce_symmetric_output();
-    rk.comm->allreduce(en, 2);
-    if (r == 0) {
-      dev.download(v, rk.d_out, nn * sizeof(double));
-      out_exc = en[0];
-      out_nel = en[1];
+    rk.result(v, rk.d_out, nn, mem);
+    if (de) rk.comm->reduce_device(de, 2);
+    else {
+      rk.comm->allreduce(en, 2);
+      if (r == 0) {
+        out_exc = en[0];
+        out_nel = en[1];
+      }
     }
   });
   return {out_exc, out_nel};
@@ -1419,7 +1451,7 @@ void GtoMgpu::snk_set_q(const std::vector<double>& q) {
   });
 }
 
-void GtoMgpu::snk_exchange(const double* x, const double* y, int ncol, double* k, bool update) {
+void GtoMgpu::snk_exchange(const double* x, const double* y, int ncol, double* k, bool update, Memory mem) {
   LDFT_REQUIRE(ranks_[0]->snk, "gto mgpu: no COSX grid");
   const int ns = orb_h_.nsph;
   const i64 nn = static_cast<i64>(ns) * ns;
@@ -1428,11 +1460,10 @@ void GtoMgpu::snk_exchange(const double* x, const double* y, int ncol, double* k
     GtoMgpuRank& rk = *ranks_[r];
     Device& dev = *rk.dev;
     ArenaScope sc(dev.arena());
+    const i64 nx = static_cast<i64>(ns) * ncol;
+    const double* dx = rk.factor(x, nx, mem);
+    const double* dy = same ? dx : rk.factor(y, nx, mem);
     if (rk.snk) {
-      double* dx = dev.arena().alloc<double>(static_cast<i64>(ns) * ncol);
-      double* dy = same ? dx : dev.arena().alloc<double>(static_cast<i64>(ns) * ncol);
-      dev.upload(dx, x, static_cast<i64>(ns) * ncol * sizeof(double));
-      if (!same) dev.upload(dy, y, static_cast<i64>(ns) * ncol * sizeof(double));
       rk.snk->set_single(single_);
       rk.snk->exchange(dx, dy, ncol, rk.d_out, update);
     } else {
@@ -1440,7 +1471,7 @@ void GtoMgpu::snk_exchange(const double* x, const double* y, int ncol, double* k
     }
     if (same || update) rk.reduce_symmetric_output();
     else rk.comm->reduce_device(rk.d_out, nn);
-    if (r == 0) dev.download(k, rk.d_out, nn * sizeof(double));
+    rk.result(k, rk.d_out, nn, mem);
   });
 }
 

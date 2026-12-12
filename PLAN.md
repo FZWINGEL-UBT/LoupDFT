@@ -4070,6 +4070,43 @@ auxiliary fits. In a separate alanine PBE grid-1 check forcing spectral
 fitting (`LOUPDFT_GTO_CHOLESKY_W=0`), one versus two peer ranks differed
 by 9.87e-10 Ha (previous build 9.85e-10 Ha).
 
+### 15.12. Molecular GIAO: resident multi-GPU SCF (12 Dec 2026)
+
+Same PBE0 protocol as §15.9. One A100-SXM4-40GB node, distinct GPUs
+with NCCL. The four-card comparison remeasured `c9ef150d36` in the same
+process (ABBA, BAAB; medians of four fresh calculations per build).
+One- and two-card times are single observations. Seconds through isotropic
+shieldings, including setup:
+
+| Molecule | 1 GPU | 2 GPUs | 4 GPUs | 4 GPUs before |
+|---|---:|---:|---:|---:|
+| Alanine, 314 AOs | 1.432 | 0.856 | 1.461 | 1.958 |
+| Ala4, 1064 AOs | 17.472 | 7.608 | 6.140 | 7.685 |
+
+Ala4 four-card SCF fell from 3.127 to 1.449 s (2.16×); both orders
+saved over 54% of SCF time. End-to-end time fell 20.1% (23.1% and 15.7%
+in the two orders). Setup took 2.287 s and response 2.395 s after the
+change, now both larger than SCF. Stage medians do not add exactly.
+The 2.85× one-to-four ratio includes changing the SCF algorithm, not just
+adding cards. The previous node in §15.11 had substantially faster setup:
+compare builds on the same node. Alanine four-card SCF fell from 0.460 to
+0.245 s, but setup variability dominated (total savings 20.6% and 0.5%
+in the two orders).
+
+The first GPU holds the SCF matrices, Pulay history and orbital solver.
+The ranks share J, K and grid integration. Only scalar convergence data
+and solver status return each cycle. Host work still includes the initial
+guess, setup, grid changes (including the COSX projection if selected)
+and collecting the final orbitals. This does not make the GIAO response
+device-resident. The extra SCF workspace is released before response.
+Single-GPU calculations and Python density hooks retain the host loop.
+
+Every alanine run took 16 SCF cycles, every Ala4 run 18, both with eight
+CPHF iterations. Grid/precision switches stayed at cycles 5/10 and 6/12.
+Maximum differences versus one card: 1.46e-11 Ha, 0.000039 ppm isotropic
+and 0.000288 ppm per tensor component. At four cards the maximum change
+versus the previous build was 6.83e-12 Ha and 0.000046 ppm per component.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

@@ -424,6 +424,50 @@ def test_mgpu_grid_and_cosx_h2o(gpus):
                                atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.parametrize("xc,k_method", [("hf", "df"), ("pbe", "df"), ("pbe0", "df"), ("pbe0", "cosx")])
+def test_resident_scf_restarts_and_damped_history(monkeypatch, xc, k_method):
+    mol, _ = _mol_and_aux(H2O_SYM, H2O_POS)
+    opts = dict(xc=xc, gpus=G2, grid_level=2, coarse_grid_level=0, coarse_switch=1e-2, single_switch=1e-4,
+                diis_start=4, diis_space=3, damping=.2, damp_cycles=5, level_shift=.12, k_method=k_method,
+                conv_tol_grad=1e-7)
+    monkeypatch.setenv("LOUPDFT_GTO_GPU_EIGH", "1")
+    monkeypatch.setenv("LOUPDFT_GTO_RESIDENT_SCF", "0")
+    ref = NativeRKS(mol, **opts)
+    ref.kernel()
+    monkeypatch.setenv("LOUPDFT_GTO_RESIDENT_SCF", "1")
+    mf = NativeRKS(mol, **opts)
+    mf.kernel()
+    assert ref.converged and mf.converged and mf.resident_scf and not ref.resident_scf
+    assert mf.cycles > mf.diis_space and mf.single_cycles > 0
+    assert (mf.coarse_cycles > 0) == (xc != "hf")
+    np.testing.assert_allclose(mf.e_tot, ref.e_tot, atol=1e-10, rtol=0)
+    np.testing.assert_allclose(mf.make_rdm1(), ref.make_rdm1(), atol=1e-7, rtol=0)
+    np.testing.assert_allclose(mf.mo_energy, ref.mo_energy, atol=1e-7, rtol=0)
+    if xc != "hf":
+        assert abs(mf.nelec_grid - ref.nelec_grid) < 1e-7
+
+
+def test_resident_scf_iteration_limit_and_reuse(monkeypatch):
+    # The last orbitals must diagonalize the *unshifted*, unmixed Fock.
+    mol, _ = _mol_and_aux(H2O_SYM, H2O_POS)
+    opts = dict(gpus=G2, xc="pbe0", grid_level=1, max_cycle=1, level_shift=.6, diis_space=1)
+    monkeypatch.setenv("LOUPDFT_GTO_GPU_EIGH", "1")
+    monkeypatch.setenv("LOUPDFT_GTO_RESIDENT_SCF", "0")
+    ref = NativeRKS(mol, **opts)
+    ref.kernel()
+    monkeypatch.setenv("LOUPDFT_GTO_RESIDENT_SCF", "1")
+    mf = NativeRKS(mol, **opts).build()
+    mf.kernel()
+    assert not mf.converged and mf.resident_scf and mf.cycles == 1
+    np.testing.assert_allclose(mf.e_tot, ref.e_tot, atol=1e-10, rtol=0)
+    np.testing.assert_allclose(mf.mo_energy, ref.mo_energy, atol=1e-9, rtol=0)
+    dm = mf.make_rdm1()
+    mf.max_cycle, mf.diis_space = 60, 6
+    mf.kernel(dm0=dm)
+    assert mf.converged and mf.e_tot < ref.e_tot
+    np.testing.assert_allclose(mf.mo_coeff.T @ mf.s @ mf.mo_coeff, np.eye(mol.nao), atol=1e-10)
+
+
 @pytest.mark.parametrize("k_method", ["df", "cosx"])
 @pytest.mark.parametrize("gpus", [G2, G3])
 def test_mgpu_scf_and_nmr_h2o(k_method, gpus):

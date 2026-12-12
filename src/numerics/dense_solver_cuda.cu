@@ -321,5 +321,18 @@ void syevd_real(Device& dev, double* a, int n, double* w) {
   LDFT_REQUIRE(h == 0, "real syevd failed (info " << h << ")");
 }
 
+void polar_real(Device& dev, double* a, int n, double* rotation) {
+  ArenaScope scope(dev.arena());
+  int lwork = 0;
+  LDFT_LIB("cuSOLVER", cusolverDnDgesvd_bufferSize(dev.solver(), n, n, &lwork));
+  double* work = dev.arena().alloc<double>(lwork);
+  double* vt = dev.arena().alloc<double>(static_cast<i64>(n) * n);
+  int* info = dev.arena().alloc<int>(1);
+  // 'O' puts U in a. The first column of rotation can hold the unneeded singular values.
+  LDFT_LIB("cuSOLVER", cusolverDnDgesvd(dev.solver(), 'O', 'A', n, n, a, n, rotation, a, n, vt, n, work, lwork,
+                                       nullptr, info));
+  finish_polar(dev, a, vt, n, rotation, info);
+}
+
 }  // namespace ldft::dense_solver
 #endif
