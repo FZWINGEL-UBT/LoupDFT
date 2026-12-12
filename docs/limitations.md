@@ -57,7 +57,7 @@ TenXC v3 (`loupdft/tenxc.py`, `plans/tenxc-v3.md`) is an **experimental, opt-in 
 ## AMD ROCm / HIP port
 
 !!! warning "Unverified on AMD hardware"
-    `tools/build_hip.sh` compiles and links cleanly under ROCm 7.2+ (`gfx90a`, `gfx942`, `gfx1100`) with zero undefined symbols, and offline compiler audits have been performed (`PLAN.md` §13.4). However, **no LoupDFT binary has ever run on an AMD GPU**. Treat HIP builds as unverified until hardware validation passes (`PLAN.md` §13.5).
+    `tools/build_hip.sh` compiles and links under ROCm 7.2+ (`gfx90a`, `gfx942`, `gfx1100`). A cold-start Pt(111)+H calculation on an MI210 reported rank loss in the mixed LOBPCG tail. The [double-precision restart](guide/solvers-and-mixing.md) still needs verification on that hardware. Numerical parity on AMD remains unverified (`PLAN.md` §13.5).
 
 Items requiring AMD hardware validation before relying on HIP:
 

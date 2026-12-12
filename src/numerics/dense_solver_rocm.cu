@@ -2,7 +2,7 @@
 //
 // rocSOLVER takes a rocBLAS handle (Device::solver() in the HIP build) and takes its device work memory from
 // that handle (rocBLAS's own pool, grown on demand), not from the arena; the tridiagonal off-diagonals E it
-// asks for come from the arena. Not run on an AMD GPU yet: compiled only (see PLAN.md 13.5).
+// asks for come from the arena. Hardware validation is pending (see PLAN.md 13.5).
 #if defined(LDFT_HIP)
 #include "numerics/dense_solver.hpp"
 
@@ -18,12 +18,17 @@
 namespace ldft::dense_solver {
 namespace {
 
-// the factors' info array to the host: the number of matrices whose info is not zero
-int failed(Device& dev, const rocblas_int* info, int batch) {
+// POTRF and TRTRI report a failing leading minor or diagonal in 1..n. A malformed status
+// is a backend error, not a rank deficiency the caller can repair by changing its subspace.
+int failed_factors(Device& dev, const rocblas_int* info, int batch, int n) {
   std::vector<rocblas_int> h(batch);
   dev.download(h.data(), info, batch * sizeof(rocblas_int));
   int bad = 0;
-  for (rocblas_int v : h) bad += (v != 0);
+  for (int b = 0; b < batch; ++b) {
+    LDFT_REQUIRE(h[b] >= 0 && h[b] <= n,
+                 "rocSOLVER: invalid factorisation info " << h[b] << " for matrix " << b << " of order " << n);
+    bad += h[b] != 0;
+  }
   return bad;
 }
 
@@ -41,7 +46,7 @@ int potrf_batched(Device& dev, c64* a, int n, int batch) {
   auto** ptrs = pointer_array(dev, reinterpret_cast<rocblas_double_complex*>(a), static_cast<i64>(n) * n, batch);
   rocblas_int* info = dev.arena().alloc<rocblas_int>(batch);
   LDFT_LIB("rocSOLVER", rocsolver_zpotrf_batched(dev.solver(), rocblas_fill_upper, n, ptrs, n, info, batch));
-  return failed(dev, info, batch);
+  return failed_factors(dev, info, batch, n);
 }
 
 int cholesky_inverse_each(Device& dev, c64* a, int n, int batch, bool real_valued, c64* inv) {
@@ -61,7 +66,7 @@ int cholesky_inverse_each(Device& dev, c64* a, int n, int batch, bool real_value
       LDFT_LIB("rocSOLVER",
                rocsolver_zpotrf(h, rocblas_fill_upper, n, reinterpret_cast<rocblas_double_complex*>(ab), n, info));
     }
-    if (failed(dev, info, 1)) {
+    if (failed_factors(dev, info, 1, n)) {
       ++bad;
       continue;
     }
@@ -74,7 +79,7 @@ int cholesky_inverse_each(Device& dev, c64* a, int n, int batch, bool real_value
       LDFT_LIB("rocSOLVER", rocsolver_ztrtri(h, rocblas_fill_upper, rocblas_diagonal_non_unit, n,
                                              reinterpret_cast<rocblas_double_complex*>(ib), n, info));
     }
-    if (failed(dev, info, 1)) {
+    if (failed_factors(dev, info, 1, n)) {
       ++bad;
       continue;
     }
@@ -141,7 +146,7 @@ void syev_real_one(Device& dev, c64* a, int n, double* w, int nlowest, int metho
                                             rocblas_fill_upper, n, r, n, 0.0, 0.0, 1, nlowest, nev, w, z, n, info));
     rocblas_int found = 0;
     dev.download(&found, nev, sizeof(found));
-    LDFT_REQUIRE(failed(dev, info, 1) == 0, "the single-matrix eigensolver failed");
+    require_all(dev, info, 1);
     LDFT_REQUIRE(found == nlowest, "the eigensolver found " << found << " of " << nlowest << " pairs");
     const i64 kept = static_cast<i64>(nlowest) * n;
     parallel_for(dev, nn, [=] __device__(i64 i) { a[i] = c64{i < kept ? z[i] : 0.0, 0.0}; });
@@ -149,7 +154,7 @@ void syev_real_one(Device& dev, c64* a, int n, double* w, int nlowest, int metho
     double* e = dev.arena().alloc<double>(n);
     LDFT_LIB("rocSOLVER", rocsolver_dsyevd(dev.solver(), rocblas_evect_original, rocblas_fill_upper, n, r, n, w, e,
                                            info));
-    LDFT_REQUIRE(failed(dev, info, 1) == 0, "the single-matrix eigensolver failed");
+    require_all(dev, info, 1);
     parallel_for(dev, nn, [=] __device__(i64 i) { a[i] = c64{r[i], 0.0}; });
   }
   dev.sync();  // r is scratch

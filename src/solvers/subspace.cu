@@ -157,11 +157,13 @@ void project_out(Device& dev, const Cplx<R>* x, int nbx, Cplx<R>* w, int nbw, in
 }
 
 template <class R>
-double orthonormality_error(Device& dev, const Cplx<R>* x, int nks, int nband, int npw, bool real) {
+double orthonormality_error(Device& dev, const Cplx<R>* x, int nks, int nband, int npw, bool real,
+                            const Cplx<R>* sx_block) {
   ArenaScope scope(dev.arena());
   const i64 sx = static_cast<i64>(nband) * npw, sg = static_cast<i64>(nband) * nband;
   Cplx<R>* g = dev.arena().alloc<Cplx<R>>(nks * sg);
-  wave_gemm(dev, real, 'C', 'N', nband, nband, npw, Cplx<R>{1, 0}, x, npw, sx, x, npw, sx, Cplx<R>{0, 0}, g, nband, sg, nks);
+  wave_gemm(dev, real, 'C', 'N', nband, nband, npw, Cplx<R>{1, 0}, x, npw, sx, sx_block ? sx_block : x, npw, sx,
+            Cplx<R>{0, 0}, g, nband, sg, nks);
   const int nb = nband;
   std::vector<Cplx<R>> h(static_cast<std::size_t>(nks) * sg);
   dev.download(h.data(), g, h.size() * sizeof(Cplx<R>));
@@ -170,7 +172,9 @@ double orthonormality_error(Device& dev, const Cplx<R>* x, int nks, int nband, i
     for (int j = 0; j < nb; ++j)
       for (int i = 0; i < nb; ++i) {
         const Cplx<R> v = h[static_cast<std::size_t>(ks) * sg + static_cast<std::size_t>(j) * nb + i];
-        err = std::max(err, std::hypot(static_cast<double>(v.re) - (i == j ? 1.0 : 0.0), static_cast<double>(v.im)));
+        const double e = std::hypot(static_cast<double>(v.re) - (i == j ? 1.0 : 0.0), static_cast<double>(v.im));
+        if (!std::isfinite(e)) return e;
+        err = std::max(err, e);
       }
   return err;
 }
@@ -185,7 +189,7 @@ template void project_out<double>(Device&, const c64*, int, c64*, int, int, int,
 template void project_out<float>(Device&, const c32*, int, c32*, int, int, int, bool, const c32*);
 template void orthonormalize_s<double>(Device&, c64*, c64*, int, int, int, bool);
 template void orthonormalize_s<float>(Device&, c32*, c32*, int, int, int, bool);
-template double orthonormality_error<double>(Device&, const c64*, int, int, int, bool);
-template double orthonormality_error<float>(Device&, const c32*, int, int, int, bool);
+template double orthonormality_error<double>(Device&, const c64*, int, int, int, bool, const c64*);
+template double orthonormality_error<float>(Device&, const c32*, int, int, int, bool, const c32*);
 
 }  // namespace ldft
