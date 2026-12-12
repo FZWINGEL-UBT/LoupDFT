@@ -176,6 +176,99 @@ __device__ inline void xc_eval(GtoXc xc, double rho, double sigma, double tau, d
   vt = xc.x_scale * tx + xc.c_scale * tc;
 }
 
+// Spin-polarized LDA / PBE energy density per volume and first derivatives w.r.t.
+// (rho_a, rho_b, sigma_aa, sigma_ab, sigma_bb). Exchange uses the exact spin-scaling relation
+// e_x(ra, rb, saa, sbb) = 0.5 [e_x(2 ra, 4 saa) + e_x(2 rb, 4 sbb)]; correlation uses xcg_lda_c_pw
+// and xcg_gga_c_pbe with |zeta| kept off 1 (as in xc_functional.hpp).
+__device__ inline void xc_eval_uks(GtoXc xc, double ra, double rb, double saa, double sab, double sbb, double& e,
+                                   double& vra, double& vrb, double& vsaa, double& vsab, double& vsbb) {
+  e = vra = vrb = vsaa = vsab = vsbb = 0.0;
+  if (ra < 0.0) ra = 0.0;
+  if (rb < 0.0) rb = 0.0;
+  const double rt = ra + rb;
+  if (rt <= 1e-25) return;
+  if (saa < 0.0) saa = 0.0;
+  if (sbb < 0.0) sbb = 0.0;
+  if (xc.x_scale != 0.0) {
+    if (ra > 0.5e-25) {
+      double ex = 0.0, dx = 0.0, sx = 0.0;
+      if (xc.kind == kGtoLda) xcg_lda_x(2.0 * ra, ex, dx);
+      else if (xc.kind == kGtoPbe) xcg_gga_x_pbe(2.0 * ra, 4.0 * saa, ex, dx, sx);
+      e += xc.x_scale * (0.5 * ex);
+      vra += xc.x_scale * dx;
+      vsaa += xc.x_scale * (2.0 * sx);
+    }
+    if (rb > 0.5e-25) {
+      double ex = 0.0, dx = 0.0, sx = 0.0;
+      if (xc.kind == kGtoLda) xcg_lda_x(2.0 * rb, ex, dx);
+      else if (xc.kind == kGtoPbe) xcg_gga_x_pbe(2.0 * rb, 4.0 * sbb, ex, dx, sx);
+      e += xc.x_scale * (0.5 * ex);
+      vrb += xc.x_scale * dx;
+      vsbb += xc.x_scale * (2.0 * sx);
+    }
+  }
+  if (xc.c_scale != 0.0) {
+    const double lo = 2.3e-16 * rt;
+    const double ca = ra < lo ? lo : ra;
+    const double cb = rb < lo ? lo : rb;
+    double ec = 0.0, da = 0.0, db = 0.0, ds = 0.0;
+    if (xc.kind == kGtoLda) {
+      xcg_lda_c_pw(ca, cb, ec, da, db);
+    } else if (xc.kind == kGtoPbe) {
+      double st = saa + 2.0 * sab + sbb;
+      if (st < 0.0) st = 0.0;
+      xcg_gga_c_pbe(ca, cb, st, ec, da, db, ds);
+    }
+    e += xc.c_scale * ec;
+    vra += xc.c_scale * da;
+    vrb += xc.c_scale * db;
+    vsaa += xc.c_scale * ds;
+    vsab += xc.c_scale * (2.0 * ds);
+    vsbb += xc.c_scale * ds;
+  }
+}
+
+void density_and_potential_uks(Device& dev, const GtoXc& xc, int n, int na_occ, int nb_occ, const double* pxa,
+                               const double* pxb, const double* pts, double* pva, double* pvb, double* ew,
+                               double* nwa, double* nwb) {
+  const i64 ld = 4LL * n;
+  parallel_for(dev, n, [=] __device__(i64 g) {
+    double ra = 0.0, gra[3] = {0.0, 0.0, 0.0};
+    for (int k = 0; k < na_occ; ++k) {
+      const double* xk = pxa + k * ld;
+      const double x0 = xk[g];
+      ra += x0 * x0;
+      gra[0] += 2.0 * xk[n + g] * x0;
+      gra[1] += 2.0 * xk[2 * n + g] * x0;
+      gra[2] += 2.0 * xk[3 * n + g] * x0;
+    }
+    double rb = 0.0, grb[3] = {0.0, 0.0, 0.0};
+    for (int k = 0; k < nb_occ; ++k) {
+      const double* xk = pxb + k * ld;
+      const double x0 = xk[g];
+      rb += x0 * x0;
+      grb[0] += 2.0 * xk[n + g] * x0;
+      grb[1] += 2.0 * xk[2 * n + g] * x0;
+      grb[2] += 2.0 * xk[3 * n + g] * x0;
+    }
+    const double saa = gra[0] * gra[0] + gra[1] * gra[1] + gra[2] * gra[2];
+    const double sab = gra[0] * grb[0] + gra[1] * grb[1] + gra[2] * grb[2];
+    const double sbb = grb[0] * grb[0] + grb[1] * grb[1] + grb[2] * grb[2];
+    double e, vra, vrb, vsaa, vsab, vsbb;
+    xc_eval_uks(xc, ra, rb, saa, sab, sbb, e, vra, vrb, vsaa, vsab, vsbb);
+    const double w = pts[4 * g + 3];
+    pva[g] = w * vra;
+    pvb[g] = w * vrb;
+    for (int a = 0; a < 3; ++a) {
+      pva[(a + 1) * static_cast<i64>(n) + g] = w * (2.0 * vsaa * gra[a] + vsab * grb[a]);
+      pvb[(a + 1) * static_cast<i64>(n) + g] = w * (2.0 * vsbb * grb[a] + vsab * gra[a]);
+    }
+    ew[g] = w * e;
+    nwa[g] = w * ra;
+    nwb[g] = w * rb;
+  });
+}
+
 // Per point of a chunk, from PX = Phi X and PY = Phi Y (4 n x ncol each; D = X Y^T symmetric):
 // rho = sum_k PX0 PY0, d_a rho = sum_k (PXa PY0 + PX0 PYa), tau = 0.5 sum_k (PXa PYa), and weighted potential factors
 // v[0] = w vrho, v[1 + a] = w 2 vsigma d_a rho, v[4] = 0.25 w vtau (mgga; symmetrized acc+acc^T gives 0.5 w vtau).
@@ -518,6 +611,51 @@ void GtoGrid::density(int c, const GtoXc& xc, const double* phi, const double* x
   if (pt) pt->mark("dens_xc");
 }
 
+void GtoGrid::density_uks(int c, const GtoXc& xc, const double* phi, const double* xa, int na_occ, const double* xb,
+                          int nb_occ, double* xsa, double* xsb, double* pxa, double* pxb, double* pva, double* pvb,
+                          double* ew, double* nwa, double* nwb, PhaseTimer* pt, bool f32) {
+  const int n = chunks_[c].n, na = chunks_[c].na;
+  const int ld = 4 * n;
+  if (!f32) {
+    if (na_occ > 0) {
+      gather_rows(c, xa, na_occ, xsa);
+      skinny_gemm(dev_, ld, na, na_occ, phi, ld, xsa, na, pxa, ld);
+    }
+    if (nb_occ > 0) {
+      gather_rows(c, xb, nb_occ, xsb);
+      skinny_gemm(dev_, ld, na, nb_occ, phi, ld, xsb, na, pxb, ld);
+    }
+  } else if (na_occ > 0 || nb_occ > 0) {
+    auto& ar = dev_.arena();
+    ArenaScope sc(ar);
+    const i64 nph = static_cast<i64>(ld) * na;
+    const int nmax = std::max(na_occ, nb_occ);
+    float* phf = ar.alloc<float>(nph);
+    float* xsf = ar.alloc<float>(static_cast<i64>(na) * nmax);
+    float* pf = ar.alloc<float>(static_cast<i64>(ld) * nmax);
+    {
+      const double* ph = phi;
+      parallel_for(dev_, nph, [=] __device__(i64 i) { phf[i] = static_cast<float>(ph[i]); });
+    }
+    auto eval_spin = [&](const double* x, int noc, double* xs, double* px) {
+      if (noc <= 0) return;
+      gather_rows(c, x, noc, xs);
+      const i64 nxs = static_cast<i64>(na) * noc, npx = static_cast<i64>(ld) * noc;
+      const double* xd = xs;
+      parallel_for(dev_, nxs, [=] __device__(i64 i) { xsf[i] = static_cast<float>(xd[i]); });
+      gemm_batched(dev_, 'N', 'N', ld, noc, na, 1.0f, phf, ld, 0, xsf, na, 0, 0.0f, pf, ld, 0, 1);
+      const float* pp = pf;
+      parallel_for(dev_, npx, [=] __device__(i64 i) { px[i] = static_cast<double>(pp[i]); });
+    };
+    eval_spin(xa, na_occ, xsa, pxa);
+    eval_spin(xb, nb_occ, xsb, pxb);
+  }
+  if (pt) pt->mark("dens_gemm");
+  density_and_potential_uks(dev_, xc, n, na_occ, nb_occ, pxa, pxb, points_ + 4LL * chunks_[c].p0, pva, pvb, ew, nwa,
+                            nwb);
+  if (pt) pt->mark("dens_xc");
+}
+
 void GtoGrid::scatter_add(int c, const double* sub, double* acc) {
   const int na = chunks_[c].na;
   const int* ao = act_ao_ + chunks_[c].a0;
@@ -758,11 +896,169 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int 
     const int y = static_cast<int>((k + 1) % 3), z = static_cast<int>((k + 2) % 3);
     const double* Ty = t + y * nn;
     const double* Tz = t + z * nn;
-    const i64 jt = q + r * static_cast<i64>(nao);  // (q, r)
-    const double vrq = 0.5 * (R[3 * r + y] * Tz[j] - R[3 * r + z] * Ty[j]);
-    const double vqr = 0.5 * (R[3 * q + y] * Tz[jt] - R[3 * q + z] * Ty[jt]);
-    v[i] = vrq - vqr;
+    v[i] = 0.5 * ((R[3 * r + y] - R[3 * q + y]) * Tz[j] - (R[3 * r + z] - R[3 * q + z]) * Ty[j]);
   });
+}
+
+std::array<double, 3> GtoGrid::vxc_uks(const GtoXc& xc, const double* xa, int na_occ, const double* xb, int nb_occ,
+                                       double* va, double* vb) {
+  LDFT_REQUIRE(xc.kind == kGtoLda || xc.kind == kGtoPbe, "gto: UKS XC supports only LDA and PBE");
+  auto& ar = dev_.arena();
+  ArenaScope sc(ar);
+  PhaseTimer pt(dev_, "vxc_uks");
+  const int nb = block_, nao = nao_, nm = nact_max_;
+  const i64 nn = static_cast<i64>(nao) * nao;
+  double* phi_s = ar.alloc<double>(4LL * nb * nm);
+  double* w = ar.alloc<double>(static_cast<i64>(nb) * nm);
+  double* xsa = ar.alloc<double>(static_cast<i64>(nm) * std::max(na_occ, 1));
+  double* xsb = ar.alloc<double>(static_cast<i64>(nm) * std::max(nb_occ, 1));
+  double* pxa = ar.alloc<double>(4LL * nb * std::max(na_occ, 1));
+  double* pxb = ar.alloc<double>(4LL * nb * std::max(nb_occ, 1));
+  double* sub = ar.alloc<double>(static_cast<i64>(nm) * nm);
+  double* pva = ar.alloc<double>(4LL * nb);
+  double* pvb = ar.alloc<double>(4LL * nb);
+  double* ew = ar.alloc<double>(nb);
+  double* nwa = ar.alloc<double>(nb);
+  double* nwb = ar.alloc<double>(nb);
+  double* acc_a = ar.alloc_zero<double>(nn);
+  double* acc_b = ar.alloc_zero<double>(nn);
+  const bool single = single_;
+  float* phif = single ? ar.alloc<float>(static_cast<i64>(nb) * nm) : nullptr;
+  float* wf = single ? ar.alloc<float>(static_cast<i64>(nb) * nm) : nullptr;
+  float* subf = single ? ar.alloc<float>(static_cast<i64>(nm) * nm) : nullptr;
+  double exc = 0.0, nel_a = 0.0, nel_b = 0.0;
+  for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
+    const int n = chunks_[c].n, na = chunks_[c].na;
+    if (na == 0) continue;
+    const i64 ld = 4LL * n;
+    const double* phi = ao(c, phi_s);
+    density_uks(c, xc, phi, xa, na_occ, xb, nb_occ, xsa, xsb, pxa, pxb, pva, pvb, ew, nwa, nwb, &pt, single);
+    const double* ph = phi;
+    double* ww = w;
+    if (single) {
+      float* pf = phif;
+      parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
+        const i64 g = i % n, m = i / n;
+        pf[i] = static_cast<float>(ph[m * ld + g]);
+      });
+    }
+    const double* pvs[2] = {pva, pvb};
+    double* accs[2] = {acc_a, acc_b};
+    for (int spin = 0; spin < 2; ++spin) {
+      const double* vv = pvs[spin];
+      parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
+        const i64 g = i % n, m = i / n;
+        const double* pm = ph + m * ld;
+        ww[i] = 0.5 * vv[g] * pm[g] + vv[n + g] * pm[n + g] + vv[2 * n + g] * pm[2 * n + g] +
+                vv[3 * n + g] * pm[3 * n + g];
+      });
+      if (single) {
+        float* wff = wf;
+        const double* wd = w;
+        parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) { wff[i] = static_cast<float>(wd[i]); });
+        gemm_batched(dev_, 'T', 'N', na, na, n, 1.0f, phif, n, 0, wf, n, 0, 0.0f, subf, na, 0, 1);
+        const float* sf = subf;
+        double* sd = sub;
+        parallel_for(dev_, static_cast<i64>(na) * na, [=] __device__(i64 i) { sd[i] = static_cast<double>(sf[i]); });
+      } else {
+        gemm(dev_, 'T', 'N', na, na, n, 1.0, phi, static_cast<int>(ld), w, n, 0.0, sub, na);
+      }
+      scatter_add(c, sub, accs[spin]);
+    }
+    const double *e1 = ew, *na1 = nwa, *nb1 = nwb;
+    const auto s = reduce_sum<3>(dev_, n, [=] __device__(i64 g, double* a) {
+      a[0] += e1[g];
+      a[1] += na1[g];
+      a[2] += nb1[g];
+    });
+    exc += s[0];
+    nel_a += s[1];
+    nel_b += s[2];
+  }
+  const double *aa = acc_a, *ab = acc_b;
+  parallel_for(dev_, nn, [=] __device__(i64 i) {
+    const i64 r = i % nao, c = i / nao;
+    const i64 it = r * nao + c;
+    va[i] = aa[i] + aa[it];
+    vb[i] = ab[i] + ab[it];
+  });
+  return {exc, nel_a, nel_b};
+}
+
+void GtoGrid::vxc_giao_uks(const GtoXc& xc, const double* xa, int na_occ, const double* xb, int nb_occ, double* va,
+                           double* vb) {
+  LDFT_REQUIRE(xc.kind == kGtoLda || xc.kind == kGtoPbe, "gto: UKS GIAO XC supports only LDA and PBE");
+  auto& ar = dev_.arena();
+  ArenaScope sc(ar);
+  PhaseTimer pt(dev_, "vxc_giao_uks");
+  const int nb = block_, nao = nao_, nm = nact_max_;
+  const i64 nn = static_cast<i64>(nao) * nao;
+  double* phi_s = ar.alloc<double>(4LL * nb * nm);
+  double* w = ar.alloc<double>(static_cast<i64>(nb) * nm);
+  double* lhs = ar.alloc<double>(static_cast<i64>(nb) * nm);
+  double* xsa = ar.alloc<double>(static_cast<i64>(nm) * std::max(na_occ, 1));
+  double* xsb = ar.alloc<double>(static_cast<i64>(nm) * std::max(nb_occ, 1));
+  double* pxa = ar.alloc<double>(4LL * nb * std::max(na_occ, 1));
+  double* pxb = ar.alloc<double>(4LL * nb * std::max(nb_occ, 1));
+  double* sub = ar.alloc<double>(static_cast<i64>(nm) * nm);
+  double* pva = ar.alloc<double>(4LL * nb);
+  double* pvb = ar.alloc<double>(4LL * nb);
+  double* ew = ar.alloc<double>(nb);
+  double* nwa = ar.alloc<double>(nb);
+  double* nwb = ar.alloc<double>(nb);
+  double* acc_a = ar.alloc_zero<double>(3 * nn);
+  double* acc_b = ar.alloc_zero<double>(3 * nn);
+  for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
+    const int n = chunks_[c].n, na = chunks_[c].na;
+    if (na == 0) continue;
+    const i64 ld = 4LL * n;
+    const double* phi = ao(c, phi_s);
+    density_uks(c, xc, phi, xa, na_occ, xb, nb_occ, xsa, xsb, pxa, pxb, pva, pvb, ew, nwa, nwb, &pt, false);
+    const double* ph = phi;
+    const double* pts = points_ + 4LL * chunks_[c].p0;
+    double* ww = w;
+    double* L = lhs;
+    const double* pvs[2] = {pva, pvb};
+    double* accs[2] = {acc_a, acc_b};
+    for (int spin = 0; spin < 2; ++spin) {
+      const double* vv = pvs[spin];
+      parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
+        const i64 g = i % n, m = i / n;
+        const double* pm = ph + m * ld;
+        ww[i] = 0.5 * vv[g] * pm[g] + vv[n + g] * pm[n + g] + vv[2 * n + g] * pm[2 * n + g] +
+                vv[3 * n + g] * pm[3 * n + g];
+      });
+      for (int a = 0; a < 3; ++a) {
+        parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
+          const i64 g = i % n, m = i / n;
+          L[i] = pts[4 * g + a] * ww[i] + 0.5 * vv[(a + 1) * n + g] * ph[m * ld + g];
+        });
+        gemm(dev_, 'T', 'N', na, na, n, 1.0, phi, static_cast<int>(ld), lhs, n, 0.0, sub, na);
+        scatter_add(c, sub, accs[spin] + static_cast<i64>(a) * nn);
+      }
+    }
+  }
+  double* accs[2] = {acc_a, acc_b};
+  double* outs[2] = {va, vb};
+  const double* R = centres_;
+  for (int spin = 0; spin < 2; ++spin) {
+    double* t = accs[spin];
+    parallel_for(dev_, 3 * nn, [=] __device__(i64 i) {
+      const i64 k = i / nn, j = i % nn, r = j % nao, q = j / nao;
+      if (r > q) return;
+      const double s = t[i] + t[k * nn + q + r * static_cast<i64>(nao)];
+      t[i] = s;
+      t[k * nn + q + r * static_cast<i64>(nao)] = s;
+    });
+    double* vout = outs[spin];
+    parallel_for(dev_, 3 * nn, [=] __device__(i64 i) {
+      const i64 k = i / nn, j = i % nn, r = j % nao, q = j / nao;
+      const int y = static_cast<int>((k + 1) % 3), z = static_cast<int>((k + 2) % 3);
+      const double* Ty = t + y * nn;
+      const double* Tz = t + z * nn;
+      vout[i] = 0.5 * ((R[3 * r + y] - R[3 * q + y]) * Tz[j] - (R[3 * r + z] - R[3 * q + z]) * Ty[j]);
+    });
+  }
 }
 
 }  // namespace ldft::gto

@@ -353,6 +353,47 @@ int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j) {
   });
 }
 
+int ldft_gto_fit_coeffs(ldft_gto* g, const double* d, double* c_raw) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(!g->mgpu, "gto: fit_coeffs requires a single GPU");
+    LDFT_REQUIRE(!g->df || g->df->naux() == g->df->naux_raw(), "gto: fit_coeffs requires uncompressed DF");
+    const int n = g->orb.nsph;
+    const int nau = g->ldf ? g->ldf->naux() : g->df->naux_raw();
+    const i64 nn = static_cast<i64>(n) * n;
+    ArenaScope sc(g->dev->arena());
+    double* dc = g->dev->arena().alloc<double>(nau);
+    g->dev->upload(g->d_mat, d, nn * sizeof(double));
+    if (g->ldf) g->ldf->coulomb_fit_vec(g->d_mat, dc);
+    else g->df->fit_coeffs_raw(g->d_mat, dc);
+    g->dev->download(c_raw, dc, static_cast<std::size_t>(nau) * sizeof(double));
+  });
+}
+
+int ldft_gto_aux_j_from_coeffs(ldft_gto* g, const double* c_raw, const double* c_w, double* j) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(!g->mgpu, "gto: aux_j_from_coeffs requires a single GPU");
+    const int n = g->orb.nsph;
+    const i64 nn = static_cast<i64>(n) * n;
+    const int nau_raw = g->ldf ? g->ldf->naux() : g->df->naux_raw();
+    const int nau_eff = g->ldf ? g->ldf->naux() : g->df->naux();
+    ArenaScope sc(g->dev->arena());
+    double* dcr = g->dev->arena().alloc<double>(nau_raw);
+    g->dev->upload(dcr, c_raw, static_cast<std::size_t>(nau_raw) * sizeof(double));
+    if (g->ldf) {
+      g->ldf->coulomb_build_vec(dcr, g->d_out, 0.0, 1e-13);
+    } else {
+      double* dcw = nullptr;
+      if (!g->df->direct()) {
+        LDFT_REQUIRE(c_w != nullptr, "gto: aux_j_from_coeffs requires c_w for stored dense DF");
+        dcw = g->dev->arena().alloc<double>(nau_eff);
+        g->dev->upload(dcw, c_w, static_cast<std::size_t>(nau_eff) * sizeof(double));
+      }
+      g->df->aux_j_from_coeffs(dcr, dcw, g->d_out);
+    }
+    g->dev->download(j, g->d_out, nn * sizeof(double));
+  });
+}
+
 int ldft_gto_set_b_device_cols(ldft_gto* g, int ndev) {
   return guarded_on(g, [&] {
     LDFT_REQUIRE(!g->mgpu, "gto mgpu: B placement is fixed by the auxiliary partition");
@@ -656,29 +697,89 @@ int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, con
   });
 }
 
-int ldft_gto_giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres, double* vj,
-                     double* vk) {
+int ldft_gto_vxc_uks(ldft_gto* g, int kind, double x_scale, double c_scale, const double* xa, int na,
+                     const double* xb, int nb, double* va, double* vb, double* exc, double* nelec_a, double* nelec_b) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(!g->mgpu, "gto: UKS XC requires a single GPU");
+    LDFT_REQUIRE(kind == gto::kGtoLda || kind == gto::kGtoPbe, "gto: UKS XC supports only LDA and PBE");
+    LDFT_REQUIRE(g->grid, "gto: no grid");
+    const int n = g->orb.nsph;
+    const i64 nn = static_cast<i64>(n) * n;
+    ArenaScope sc(g->dev->arena());
+    auto& ar = g->dev->arena();
+    double* dxa = (na > 0 && xa) ? ar.alloc<double>(static_cast<i64>(n) * na) : nullptr;
+    double* dxb = (nb > 0 && xb) ? ar.alloc<double>(static_cast<i64>(n) * nb) : nullptr;
+    if (dxa) g->dev->upload(dxa, xa, static_cast<i64>(n) * na * sizeof(double));
+    if (dxb) g->dev->upload(dxb, xb, static_cast<i64>(n) * nb * sizeof(double));
+    double* dva = ar.alloc<double>(nn);
+    double* dvb = ar.alloc<double>(nn);
+    g->grid->set_single(g->single);
+    const auto r = g->grid->vxc_uks({kind, x_scale, c_scale}, dxa, na, dxb, nb, dva, dvb);
+    g->dev->download(va, dva, nn * sizeof(double));
+    g->dev->download(vb, dvb, nn * sizeof(double));
+    if (exc) *exc = r[0];
+    if (nelec_a) *nelec_a = r[1];
+    if (nelec_b) *nelec_b = r[2];
+  });
+}
+
+int ldft_gto_vxc_giao_uks(ldft_gto* g, int kind, double x_scale, double c_scale, const double* xa, int na,
+                          const double* xb, int nb, double* va, double* vb) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(!g->mgpu, "gto: UKS GIAO XC requires a single GPU");
+    LDFT_REQUIRE(kind == gto::kGtoLda || kind == gto::kGtoPbe, "gto: UKS GIAO XC supports only LDA and PBE");
+    LDFT_REQUIRE(g->grid, "gto: no grid");
+    const int n = g->orb.nsph;
+    const i64 nn = static_cast<i64>(n) * n;
+    ArenaScope sc(g->dev->arena());
+    auto& ar = g->dev->arena();
+    double* dxa = (na > 0 && xa) ? ar.alloc<double>(static_cast<i64>(n) * na) : nullptr;
+    double* dxb = (nb > 0 && xb) ? ar.alloc<double>(static_cast<i64>(n) * nb) : nullptr;
+    if (dxa) g->dev->upload(dxa, xa, static_cast<i64>(n) * na * sizeof(double));
+    if (dxb) g->dev->upload(dxb, xb, static_cast<i64>(n) * nb * sizeof(double));
+    double* dva = ar.alloc<double>(3 * nn);
+    double* dvb = ar.alloc<double>(3 * nn);
+    g->grid->vxc_giao_uks({kind, x_scale, c_scale}, dxa, na, dxb, nb, dva, dvb);
+    g->dev->download(va, dva, 3 * nn * sizeof(double));
+    g->dev->download(vb, dvb, 3 * nn * sizeof(double));
+  });
+}
+
+int ldft_gto_giao_jk_ext(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres,
+                         const double* c_ext_far, double* vj, double* vk) {
   return guarded_on(g, [&] {
     LDFT_REQUIRE(!g->df || g->df->naux() == g->df->naux_raw(), "gto: GIAO JK requires uncompressed DF");
     if (g->mgpu) {
+      LDFT_REQUIRE(c_ext_far == nullptr && vj != nullptr && vk != nullptr && co != nullptr && d != nullptr && nocc > 0,
+                   "gto mgpu: extended GIAO JK options require a single GPU");
       const int n = g->orb.nsph;
       g->mgpu->giao_jk(co, nocc, d, std::vector<double>(centres, centres + 3LL * n), vj, vk);
       return;
     }
     const int n = g->orb.nsph;
+    const int nau = g->ldf ? g->ldf->naux() : g->df->naux_raw();
     const i64 nn = static_cast<i64>(n) * n;
     ArenaScope sc(g->dev->arena());
     auto& ar = g->dev->arena();
-    double* dco = ar.alloc<double>(static_cast<i64>(n) * nocc);
-    double* dvj = ar.alloc<double>(3 * nn);
-    double* dvk = ar.alloc<double>(3 * nn);
-    g->dev->upload(dco, co, static_cast<i64>(n) * nocc * sizeof(double));
-    g->dev->upload(g->d_mat, d, nn * sizeof(double));
-    if (g->ldf) g->ldf->giao_jk(dco, nocc, g->d_mat, std::vector<double>(centres, centres + 3LL * n), dvj, dvk);
-    else g->df->giao_jk(dco, nocc, g->d_mat, std::vector<double>(centres, centres + 3LL * n), dvj, dvk);
-    g->dev->download(vj, dvj, 3 * nn * sizeof(double));
-    g->dev->download(vk, dvk, 3 * nn * sizeof(double));
+    double* dco = (co && nocc > 0 && vk) ? ar.alloc<double>(static_cast<i64>(n) * nocc) : nullptr;
+    double* dd = (d && vj) ? g->d_mat : nullptr;
+    double* dce = (c_ext_far && vj) ? ar.alloc<double>(nau) : nullptr;
+    double* dvj = vj ? ar.alloc<double>(3 * nn) : nullptr;
+    double* dvk = vk ? ar.alloc<double>(3 * nn) : nullptr;
+    if (dco) g->dev->upload(dco, co, static_cast<i64>(n) * nocc * sizeof(double));
+    if (dd) g->dev->upload(dd, d, nn * sizeof(double));
+    if (dce) g->dev->upload(dce, c_ext_far, static_cast<std::size_t>(nau) * sizeof(double));
+    const std::vector<double> cen(centres, centres + 3LL * n);
+    if (g->ldf) g->ldf->giao_jk(dco, dco ? nocc : 0, dd, cen, dvj, dvk, dce);
+    else g->df->giao_jk(dco, dco ? nocc : 0, dd, cen, dvj, dvk, dce);
+    if (vj) g->dev->download(vj, dvj, 3 * nn * sizeof(double));
+    if (vk) g->dev->download(vk, dvk, 3 * nn * sizeof(double));
   });
+}
+
+int ldft_gto_giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres, double* vj,
+                     double* vk) {
+  return ldft_gto_giao_jk_ext(g, co, nocc, d, centres, nullptr, vj, vk);
 }
 
 int ldft_gto_grad_jk(ldft_gto* g, const double* x, int ncol, double hyb, double* h_ao, double* h_aux) {
@@ -697,6 +798,30 @@ int ldft_gto_grad_jk(ldft_gto* g, const double* x, int ncol, double hyb, double*
     g->df->grad_jk(dx, ncol, hyb, ho, ha);
     g->dev->download(h_ao, ho, 3LL * n * sizeof(double));
     g->dev->download(h_aux, ha, 3LL * na * sizeof(double));
+  });
+}
+
+int ldft_gto_grad_jk_uks(ldft_gto* g, const double* dm_tot, const double* ca, int na, const double* cb, int nb,
+                         double hyb, double* h_ao, double* h_aux) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->df, "gto: grad_jk_uks requires single-GPU dense DF");
+    LDFT_REQUIRE(g->df->omega() == 0.0, "gto: grad_jk_uks does not support range-separated DF");
+    LDFT_REQUIRE(g->df->naux() == g->df->naux_raw(), "gto: grad_jk_uks requires uncompressed DF");
+    const int n = g->df->nao(), nau = g->df->naux();
+    const i64 nn = static_cast<i64>(n) * n;
+    auto& ar = g->dev->arena();
+    ArenaScope sc(ar);
+    double* ddm = dm_tot ? g->d_mat : nullptr;
+    double* dca = (na > 0 && ca) ? ar.alloc<double>(static_cast<i64>(n) * na) : nullptr;
+    double* dcb = (nb > 0 && cb) ? ar.alloc<double>(static_cast<i64>(n) * nb) : nullptr;
+    double* ho = ar.alloc<double>(3LL * n);
+    double* ha = ar.alloc<double>(3LL * nau);
+    if (ddm) g->dev->upload(ddm, dm_tot, nn * sizeof(double));
+    if (dca) g->dev->upload(dca, ca, static_cast<i64>(n) * na * sizeof(double));
+    if (dcb) g->dev->upload(dcb, cb, static_cast<i64>(n) * nb * sizeof(double));
+    g->df->grad_jk_uks(ddm, dca, dca ? na : 0, dcb, dcb ? nb : 0, hyb, ho, ha);
+    g->dev->download(h_ao, ho, 3LL * n * sizeof(double));
+    g->dev->download(h_aux, ha, 3LL * nau * sizeof(double));
   });
 }
 
@@ -724,6 +849,29 @@ int ldft_gto_xc_grad(ldft_gto* g, int kind, double x_scale, double c_scale, cons
                             std::vector<int>(ao_atom, ao_atom + n), std::vector<int>(owner, owner + np),
                             std::vector<double>(vol, vol + np),
                             std::vector<double>(radii_a, radii_a + static_cast<i64>(natm) * natm), grad);
+  });
+}
+
+int ldft_gto_xc_grad_uks(ldft_gto* g, int kind, double x_scale, double c_scale, const double* xa, int na,
+                         const double* xb, int nb, int natm, const double* atoms, const int* ao_atom,
+                         const int* owner, const double* vol, const double* radii_a, double* grad, double* exc) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(!g->mgpu, "gto: UKS XC gradient requires a single GPU");
+    LDFT_REQUIRE(kind == gto::kGtoLda || kind == gto::kGtoPbe, "gto: UKS XC gradient supports only LDA and PBE");
+    LDFT_REQUIRE(g->grid, "gto: no grid");
+    const int n = g->orb.nsph, np = g->grid->npoints();
+    auto& ar = g->dev->arena();
+    ArenaScope sc(ar);
+    double* dxa = (na > 0 && xa) ? ar.alloc<double>(static_cast<i64>(n) * na) : nullptr;
+    double* dxb = (nb > 0 && xb) ? ar.alloc<double>(static_cast<i64>(n) * nb) : nullptr;
+    if (dxa) g->dev->upload(dxa, xa, static_cast<i64>(n) * na * sizeof(double));
+    if (dxb) g->dev->upload(dxb, xb, static_cast<i64>(n) * nb * sizeof(double));
+    const double e = g->grid->xc_grad_uks(
+        {kind, x_scale, c_scale}, dxa, dxa ? na : 0, dxb, dxb ? nb : 0, natm,
+        std::vector<double>(atoms, atoms + 3LL * natm), std::vector<int>(ao_atom, ao_atom + n),
+        std::vector<int>(owner, owner + np), std::vector<double>(vol, vol + np),
+        std::vector<double>(radii_a, radii_a + static_cast<i64>(natm) * natm), grad);
+    if (exc) *exc = e;
   });
 }
 

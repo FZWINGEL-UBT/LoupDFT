@@ -62,6 +62,10 @@ int ldft_gto_fit_bytes(ldft_gto* g, unsigned long long* sparse_bytes, unsigned l
 int ldft_gto_build_df_compressed(ldft_gto* g, const double* w, int naux_eff);
 /* J[D]. */
 int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j);
+/* Raw spherical auxiliary fit coefficients c_raw = M^-1 (P|D) (length naux_raw; uncompressed DF only). */
+int ldft_gto_fit_coeffs(ldft_gto* g, const double* d, double* c_raw);
+/* J_mn = sum_P (mn|P) c_raw[P] from raw auxiliary coefficients (c_w = W M c_raw for stored dense B). */
+int ldft_gto_aux_j_from_coeffs(ldft_gto* g, const double* c_raw, const double* c_w, double* j);
 /* F C = S C diag(w) for symmetric f and positive definite s (n x n) on the GPU (cuSOLVER / rocSOLVER sygvd):
  * w ascending, c the eigenvectors column-major (S-orthonormal). */
 int ldft_gto_eigh(ldft_gto* g, int n, const double* f, const double* s, double* w, double* c);
@@ -147,11 +151,21 @@ int ldft_gto_rpa_on(ldft_gto* g, const double* co, int nocc, const double* cv, i
 /* The GIAO XC term (LDA or PBE only; 3 x nao x nao, antisymmetric; each column-major). */
 int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, const double* y,
                       int ncol, double* v);
+/* Spin-polarized V_xc[D_a, D_b] (LDA or PBE; D_a = Xa Xa^T, D_b = Xb Xb^T; nb == 0 allowed). */
+int ldft_gto_vxc_uks(ldft_gto* g, int kind, double x_scale, double c_scale, const double* xa, int na,
+                     const double* xb, int nb, double* va, double* vb, double* exc, double* nelec_a, double* nelec_b);
+/* Spin-polarized GIAO XC term (LDA or PBE; va, vb each 3 x nao x nao antisymmetric, column-major blocks). */
+int ldft_gto_vxc_giao_uks(ldft_gto* g, int kind, double x_scale, double c_scale, const double* xa, int na,
+                          const double* xb, int nb, double* va, double* vb);
 /* GIAO J and K (each 3 x nao x nao, column-major blocks; vk antisymmetrised) of D = 2 Co Co^T (Co nao x nocc
  * column-major), centres nao x 3; the imaginary parts of the field derivatives up to the sign -1.
  * Spectrally compressed DF is unsupported. */
 int ldft_gto_giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres, double* vj,
                      double* vk);
+/* Extended GIAO J and K: optional raw-aux c_ext_far (length naux_raw, subtracted from c_fit = M^-1 (P|D) for
+ * V_ext_far = -sum_P (mn|P) c_ext_far[P]); vj, vk, co (with nocc == 0), d may be NULL. */
+int ldft_gto_giao_jk_ext(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres,
+                         const double* c_ext_far, double* vj, double* vk);
 /* Seminumerical exact exchange (COSX / sn-K: Neese et al., Chem. Phys. 356, 98 (2009);
  * Izsak & Neese, J. Chem. Phys. 135, 144105 (2011); Helmich-Paris et al., J. Chem. Phys. 155, 104109 (2021)).
  * Builds the COSX grid (points: npoints x 4 [x, y, z, w], Bohr; block: points per chunk, 0 for default) and
@@ -172,12 +186,20 @@ int ldft_gto_snk_exchange_right(ldft_gto* g, const double* x, int nset, int anti
  * derivative by its centre, h_ao (3 x nao), and per auxiliary function, h_aux (3 x naux); an atom's gradient is
  * the sum over its functions of both. Requires full-range, uncompressed dense DF. */
 int ldft_gto_grad_jk(ldft_gto* g, const double* x, int ncol, double hyb, double* h_ao, double* h_aux);
+/* Spin-polarized nuclear gradient of E_J[D_tot] - hyb/2 (tr(D_a K[D_a]) + tr(D_b K[D_b])), D_a = Ca Ca^T,
+ * D_b = Cb Cb^T (nb == 0 allowed), D_tot = dm_tot (or D_a + D_b if NULL). */
+int ldft_gto_grad_jk_uks(ldft_gto* g, const double* dm_tot, const double* ca, int na, const double* cb, int nb,
+                         double hyb, double* h_ao, double* h_aux);
 /* Nuclear gradient of LDA or PBE E_xc on the current grid (D = X X^T): orbital, moving-point and Becke-weight terms.
  * atoms natm x 3 (Bohr), ao_atom per AO, owner / vol per grid point (the order given to ldft_gto_set_grid; owner
  * < 0 for padding), radii_a natm x natm (Treutler-Ahlrichs a_AB); grad natm x 3; exc: E_xc on the grid. */
 int ldft_gto_xc_grad(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, int ncol, int natm,
                      const double* atoms, const int* ao_atom, const int* owner, const double* vol,
                      const double* radii_a, double* grad, double* exc);
+/* Spin-polarized nuclear gradient of LDA or PBE E_xc on the current grid (D_a = Xa Xa^T, D_b = Xb Xb^T). */
+int ldft_gto_xc_grad_uks(ldft_gto* g, int kind, double x_scale, double c_scale, const double* xa, int na,
+                         const double* xb, int nb, int natm, const double* atoms, const int* ao_atom,
+                         const int* owner, const double* vol, const double* radii_a, double* grad, double* exc);
 
 #ifdef __cplusplus
 }

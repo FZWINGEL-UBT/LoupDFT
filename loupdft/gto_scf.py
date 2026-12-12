@@ -23,17 +23,19 @@ class NativeRKS:
     """mol: a PySCF Mole (basis, ECPs); auxbasis: the fitting set (name or dict); grid_level: PySCF's Becke
     grid level. After kernel(): e_tot, mo_coeff, mo_energy, mo_occ, converged (NumPy arrays)."""
 
+    _unrestricted = False
+
     def __init__(self, mol, xc="pbe0", auxbasis="def2-universal-jkfit", grid_level=3, conv_tol=1e-10,
                  max_cycle=100, verbose=False, conv_tol_grad=None, coarse_grid_level=None, coarse_switch=1e-4,
                  single_switch=None, level_shift=0.0, damping=0.0, damp_cycles=0, diis_space=8, diis_start=1,
                  k_local=None, k_method=None, cosx_grid_level=None, fit_method=None, ldf_rdom=None, ldf_pcut=None,
-                 neural_xc_hook=None, *, gpus=None):
+                 neural_xc_hook=None, solvent=None, embedding=None, *, gpus=None):
         from .gto_mgpu import parse_gpus
         self.gpus = parse_gpus(gpus)
         key = xc.lower().replace(" ", "")
         if key not in FUNCTIONALS:
             raise NotImplementedError(f"functional {xc} (native: {', '.join(FUNCTIONALS)})")
-        if mol.spin != 0:
+        if mol.spin != 0 and not self._unrestricted:
             raise NotImplementedError("closed-shell molecules only")
         self.mol, self.xc = mol, key
         self.kind, self.x_scale, self.c_scale, self.hyb = FUNCTIONALS[key]
@@ -84,6 +86,10 @@ class NativeRKS:
             raise ValueError("cosx_grid_level requires k_method='cosx'")
         # optional short-range neural XC residual hook: fn(dm, grids) -> (e_nl, v_nl)
         self.neural_xc_hook = neural_xc_hook
+        # optional duck-typed implicit solvent and explicit/polarizable embedding objects
+        self.solvent = solvent
+        self.embedding = embedding
+        self.grad_mm = None
         # after the single phase: K = K(C_r) (double, once) + single-precision K of the change (see _k_of)
         self._kref = None
         self._kref_pending = False
@@ -98,6 +104,7 @@ class NativeRKS:
         # or non-default fit parameters. Also recognise PySCF/BSE per-element basis dicts.
         if (type(self) is not NativeRKS or self._methods != ("auto", "auto") or self.k_local
                 or len(self.gpus) > 1 or self.neural_xc_hook is not None
+                or self.solvent is not None or self.embedding is not None
                 or self.xc != "pbe0" or self.grid_level != 3 or self.cosx_grid_level != "tuned"
                 or self.auxbasis != "def2-universal-jkfit" or self.mol.has_ecp() or self.mol.cart
                 or self.ldf_rdom is not None or self.ldf_pcut is not None
@@ -174,7 +181,28 @@ class NativeRKS:
                     self.coarse_cosx_grids.build()
             self._use_cosx_grid(self.coarse_cosx_grids or self.cosx_grids)
             self.timings["snk_build"] = time.perf_counter() - t3
+        if self.solvent is not None:
+            self.solvent.bind(self)
+        if self.embedding is not None:
+            self.embedding.bind(self)
         self.timings.update(grid=t1 - t0, df_build=t2 - t1, int1e=t3 - t2)
+        return self
+
+    def update_embedding(self, embedding):
+        """Replace the embedding object and rebind without rebuilding DF tensors or XC grids."""
+        self.embedding = embedding
+        self.converged = False
+        self.grad_mm = None
+        if self.embedding is not None and hasattr(self, "fit"):
+            self.embedding.bind(self)
+        return self
+
+    def update_solvent(self, solvent):
+        """Replace the implicit solvent object and rebind without rebuilding DF tensors or XC grids."""
+        self.solvent = solvent
+        self.converged = False
+        if self.solvent is not None and hasattr(self, "fit"):
+            self.solvent.bind(self)
         return self
 
     def _use_grid(self, g):
@@ -187,18 +215,18 @@ class NativeRKS:
             self.fit.set_snk_grid(g.coords, g.weights, s_exact=self.s)
             self._on_cosx_grid = g
 
-    def get_veff(self, mo_coeff, mo_occ):
-        """(V_eff, E_two-electron + E_xc) of the occupied orbitals."""
-        return self._veff_factor(mo_coeff[:, mo_occ > 0] * np.sqrt(mo_occ[mo_occ > 0]))
+    def get_veff(self, mo_coeff, mo_occ, is_final=False):
+        """(V_eff, E_two-electron + E_xc + E_solv/emb) of the occupied orbitals."""
+        return self._veff_factor(mo_coeff[:, mo_occ > 0] * np.sqrt(mo_occ[mo_occ > 0]), is_final=is_final)
 
-    def get_veff_dm(self, dm):
-        """(V_eff, E_two-electron + E_xc) of a positive semidefinite density matrix (a guess)."""
+    def get_veff_dm(self, dm, is_final=False):
+        """(V_eff, E_two-electron + E_xc + E_solv/emb) of a positive semidefinite density matrix (a guess)."""
         w, u = np.linalg.eigh(dm)
         keep = w > 1e-12 * w.max()
-        return self._veff_factor(u[:, keep] * np.sqrt(w[keep]))
+        return self._veff_factor(u[:, keep] * np.sqrt(w[keep]), is_final=is_final)
 
-    def _veff_factor(self, co):
-        """(V_eff, E_two-electron + E_xc) of D = co co^T."""
+    def _veff_factor(self, co, is_final=False):
+        """(V_eff, E_two-electron + E_xc + E_solv/emb) of D = co co^T."""
         dm = co @ co.T
         # Only dense exchange can carry J on its pass over the host part of B.
         deferred = self.hyb != 0 and self.k_method != "cosx" and self.fit.fit_method == "dense"
@@ -250,6 +278,14 @@ class NativeRKS:
             e_nl, v_nl = self.neural_xc_hook(dm, self._on_grid)
             veff += v_nl
             e += e_nl
+        if self.solvent is not None:
+            e_solv, v_solv = self.solvent.energy_vmat(dm, is_final=is_final)
+            veff = veff + np.asarray(v_solv, dtype=np.float64)
+            e += float(e_solv)
+        if self.embedding is not None:
+            e_emb, v_emb = self.embedding.energy_vmat(dm, is_final=is_final)
+            veff = veff + np.asarray(v_emb, dtype=np.float64)
+            e += float(e_emb)
         return veff, e
 
     def _k_of(self, co):
@@ -405,6 +441,11 @@ class NativeRKS:
         self._vref, self._vref_pending = None, False
         self._j_mode = 0
         self.fit.set_j_mode(0)
+        if self.solvent is not None or self.embedding is not None:
+            veff, e2 = self.get_veff(c, occ, is_final=True)
+            co = c[:, :nocc]
+            dm = 2.0 * co @ co.T
+            e_tot = np.einsum("ij,ji->", dm, self.h) + e2 + enuc
         # the energy of the last density; orbitals: eigenvectors of its (unextrapolated) Fock matrix
         e, c = self._diag(self.h + veff)
         self.e_tot = e_tot
@@ -417,7 +458,270 @@ class NativeRKS:
         co = self.mo_coeff[:, self.mo_occ > 0]
         return 2.0 * co @ co.T
 
-    def nuc_grad(self):
+    def nuc_grad(self, return_mm=False):
         """Analytic dE/dR (natm, 3), Hartree / Bohr, of the converged state (loupdft.gto_grad)."""
         from .gto_grad import nuc_grad
-        return nuc_grad(self, self.timings)
+        return nuc_grad(self, self.timings, return_mm=return_mm)
+
+
+class NativeUKS(NativeRKS):
+    """Unrestricted (open-shell) Kohn-Sham SCF on the native Gaussian engine (HF, LDA, PBE, PBE0).
+
+    Supports arbitrary mol.spin >= 0 (including 1-electron radicals with nb == 0), CDIIS on stacked
+    (F_alpha, F_beta), warm-start dm0 = (dm_a0, dm_b0), implicit solvent / embedding hooks, analytic nuclear
+    gradients, GIAO orbital NMR, and paramagnetic hyperfine / Curie pNMR.
+    After kernel(): e_tot, mo_coeff (2, nao, nao), mo_energy (2, nao), mo_occ (2, nao), converged."""
+
+    _unrestricted = True
+
+    def __init__(self, mol, xc="pbe0", auxbasis="def2-universal-jkfit", grid_level=3, conv_tol=1e-10,
+                 max_cycle=100, verbose=False, conv_tol_grad=None, coarse_grid_level=None, coarse_switch=1e-4,
+                 single_switch=None, level_shift=0.0, damping=0.0, damp_cycles=0, diis_space=8, diis_start=1,
+                 k_local=None, k_method=None, cosx_grid_level=None, fit_method=None, ldf_rdom=None, ldf_pcut=None,
+                 neural_xc_hook=None, solvent=None, embedding=None, *, gpus=None):
+        super().__init__(mol, xc=xc, auxbasis=auxbasis, grid_level=grid_level, conv_tol=conv_tol,
+                         max_cycle=max_cycle, verbose=verbose, conv_tol_grad=conv_tol_grad,
+                         coarse_grid_level=coarse_grid_level, coarse_switch=coarse_switch,
+                         single_switch=single_switch, level_shift=level_shift, damping=damping,
+                         damp_cycles=damp_cycles, diis_space=diis_space, diis_start=diis_start,
+                         k_local=k_local, k_method=k_method, cosx_grid_level=cosx_grid_level,
+                         fit_method=fit_method, ldf_rdom=ldf_rdom, ldf_pcut=ldf_pcut,
+                         neural_xc_hook=neural_xc_hook, solvent=solvent, embedding=embedding, gpus=gpus)
+        if len(self.gpus) > 1:
+            raise NotImplementedError("NativeUKS requires a single GPU")
+        if self.neural_xc_hook is not None:
+            raise NotImplementedError("NativeUKS does not support neural_xc_hook")
+        na, nb = mol.nelec
+        if na < 0 or nb < 0 or na + nb != mol.nelectron:
+            raise ValueError(f"invalid electron counts nelec={mol.nelec} for nelectron={mol.nelectron}")
+
+    def _dm_to_factor(self, dm_s):
+        dm_s = np.asarray(dm_s, dtype=float)
+        nao = self.mol.nao
+        if dm_s.size == 0 or np.abs(dm_s).max() == 0.0:
+            return np.zeros((nao, 0), dtype=float)
+        w, u = np.linalg.eigh(0.5 * (dm_s + dm_s.T))
+        wmax = float(w.max())
+        if wmax <= 0.0:
+            return np.zeros((nao, 0), dtype=float)
+        keep = w > 1e-12 * wmax
+        return u[:, keep] * np.sqrt(w[keep])
+
+    def _k_of_spin(self, co):
+        if co.shape[1] == 0:
+            return np.zeros((self.mol.nao, self.mol.nao), dtype=float)
+        if self.k_method == "cosx":
+            return self.fit.get_k_snk_factors(co)
+        if self.k_local:
+            return self.fit.get_k_local(co, self.k_local)
+        return self.fit.get_k_factors(co)
+
+    def get_veff(self, mo_coeff, mo_occ, is_final=False):
+        """((V_eff_a, V_eff_b), E_two-electron + E_xc + E_solv/emb) of spin-polarized orbitals."""
+        ca_all, cb_all = mo_coeff[0], mo_coeff[1]
+        oa, ob = mo_occ[0], mo_occ[1]
+        ca = ca_all[:, oa > 0] * np.sqrt(oa[oa > 0])
+        cb = cb_all[:, ob > 0] * np.sqrt(ob[ob > 0])
+        return self._veff_factors_uks(ca, cb, is_final=is_final)
+
+    def get_veff_dm(self, dm, is_final=False):
+        """((V_eff_a, V_eff_b), E_2e + E_xc + E_solv/emb) of a spin-density pair (dm_a, dm_b)."""
+        dm_a, dm_b = dm[0], dm[1]
+        return self._veff_factors_uks(self._dm_to_factor(dm_a), self._dm_to_factor(dm_b), is_final=is_final)
+
+    def _veff_factors_uks(self, ca, cb, is_final=False):
+        """((V_eff_a, V_eff_b), E_2e + E_xc + E_solv/emb) of D_a = ca ca^T, D_b = cb cb^T."""
+        nao = self.mol.nao
+        dm_a = ca @ ca.T if ca.shape[1] > 0 else np.zeros((nao, nao), dtype=float)
+        dm_b = cb @ cb.T if cb.shape[1] > 0 else np.zeros((nao, nao), dtype=float)
+        dm_tot = dm_a + dm_b
+        deferred = (self.hyb != 0 and self.k_method != "cosx"
+                    and self.fit.fit_method == "dense" and ca.shape[1] > 0)
+        if deferred:
+            self.fit.defer_j(dm_tot)
+        else:
+            if self._j_mode:
+                self.fit.set_j_mode(self._j_mode)
+            try:
+                j = self.fit.get_j(dm_tot)
+            finally:
+                if self._j_mode:
+                    self.fit.set_j_mode(0)
+            if self._j_mode == 1:
+                self._j_mode = 2
+        if self.hyb != 0:
+            tk = time.perf_counter()
+            ka = self._k_of_spin(ca)
+            if deferred:
+                j = self.fit.take_j()
+            kb = self._k_of_spin(cb)
+            self.timings["k_time"] = self.timings.get("k_time", 0.0) + (time.perf_counter() - tk)
+        veff_a = j.copy()
+        veff_b = j.copy()
+        e = 0.5 * np.einsum("ij,ji->", dm_tot, j)
+        if self.hyb != 0:
+            veff_a -= self.hyb * ka
+            veff_b -= self.hyb * kb
+            e -= 0.5 * self.hyb * (np.einsum("ij,ji->", dm_a, ka) + np.einsum("ij,ji->", dm_b, kb))
+        if self.kind is not None:
+            exc, nel_a, nel_b, vxc_a, vxc_b = self.fit.vxc_uks(ca, cb, self.kind, self.x_scale, self.c_scale)
+            veff_a += vxc_a
+            veff_b += vxc_b
+            e += exc
+            self.nelec_grid = (nel_a, nel_b)
+        if self.solvent is not None:
+            e_solv, v_solv = self.solvent.energy_vmat(dm_tot, is_final=is_final)
+            v_solv = np.asarray(v_solv, dtype=np.float64)
+            veff_a = veff_a + v_solv
+            veff_b = veff_b + v_solv
+            e += float(e_solv)
+        if self.embedding is not None:
+            e_emb, v_emb = self.embedding.energy_vmat(dm_tot, is_final=is_final)
+            v_emb = np.asarray(v_emb, dtype=np.float64)
+            veff_a = veff_a + v_emb
+            veff_b = veff_b + v_emb
+            e += float(e_emb)
+        return (veff_a, veff_b), e
+
+    def kernel(self, dm0=None):
+        from pyscf import scf
+        if not hasattr(self, "fit"):
+            self.build()
+        t0 = time.perf_counter()
+        mol = self.mol
+        nao = mol.nao
+        na, nb = mol.nelec
+        occ_a = np.zeros(nao)
+        occ_b = np.zeros(nao)
+        occ_a[:na] = 1.0
+        occ_b[:nb] = 1.0
+        occ = np.stack([occ_a, occ_b])
+        if dm0 is None:
+            dm0 = scf.uhf.init_guess_by_minao(mol)
+        single = self.single_switch is not None
+        self._kref, self._kref_pending = None, False
+        self._vref, self._vref_pending = None, False
+        self._j_mode = 3 if single and self.fit.fit_method == "local" else 0
+        self.fit.set_k_single(single and (self.k_method == "cosx" or self.fit.fit_method == "local"))
+        (va0, vb0), _ = self.get_veff_dm(dm0)
+        ea, ca = self._diag(self.h + va0)
+        eb, cb = self._diag(self.h + vb0)
+        enuc = mol.energy_nuc()
+        diis_fa, diis_fb, diis_ea, diis_eb = [], [], [], []
+        e_old = None
+        self.converged = False
+        self.coarse_cycles = 0
+        self.single_cycles = 0
+        self.fit.set_k_single(single)
+        fa_old = fb_old = None
+        for it in range(1, self.max_cycle + 1):
+            (va, vb), e2 = self.get_veff((ca, cb), occ)
+            fa, fb = self.h + va, self.h + vb
+            coa, cob = ca[:, :na], cb[:, :nb]
+            dm_a = coa @ coa.T if na > 0 else np.zeros((nao, nao), dtype=float)
+            dm_b = cob @ cob.T if nb > 0 else np.zeros((nao, nao), dtype=float)
+            dm_tot = dm_a + dm_b
+            e_tot = np.einsum("ij,ji->", dm_tot, self.h) + e2 + enuc
+            err_a = fa @ dm_a @ self.s - self.s @ dm_a @ fa
+            err_b = fb @ dm_b @ self.s - self.s @ dm_b @ fb
+            errn = max(float(np.abs(err_a).max()), float(np.abs(err_b).max()))
+            if self.verbose:
+                print(f"UKS {it:3d} E {e_tot:.12f} |[F,D]| {errn:.2e}", flush=True)
+            to_grid = self._on_grid is not None and self._on_grid is not self.grids and errn < self.coarse_switch
+            to_double = single and errn < self.single_switch and not (
+                self._on_grid is not None and self._on_grid is not self.grids)
+            if to_grid or to_double:
+                if to_grid:
+                    self._use_grid(self.grids)
+                    if self.k_method == "cosx" and self.hyb != 0:
+                        self._use_cosx_grid(self.cosx_grids)
+                    self.coarse_cycles = it
+                if to_double or (single and errn < self.single_switch):
+                    single = False
+                    self.fit.set_k_single(False)
+                    self.single_cycles = it
+                    if self.fit.fit_method == "local":
+                        self._j_mode = 1
+                diis_fa, diis_fb, diis_ea, diis_eb = [], [], [], []
+                (va, vb), e2 = self.get_veff((ca, cb), occ)
+                fa, fb = self.h + va, self.h + vb
+                e_tot = np.einsum("ij,ji->", dm_tot, self.h) + e2 + enuc
+                err_a = fa @ dm_a @ self.s - self.s @ dm_a @ fa
+                err_b = fb @ dm_b @ self.s - self.s @ dm_b @ fb
+                errn = max(float(np.abs(err_a).max()), float(np.abs(err_b).max()))
+                e_old = None
+            elif (not single and (self._on_grid is self.grids or self._on_grid is None)
+                  and e_old is not None and abs(e_tot - e_old) < self.conv_tol and errn < self.conv_tol_grad):
+                self.converged = True
+                break
+            e_old = e_tot
+            if self.damping > 0.0 and it <= self.damp_cycles and fa_old is not None:
+                fa = (1.0 - self.damping) * fa + self.damping * fa_old
+                fb = (1.0 - self.damping) * fb + self.damping * fb_old
+            fa_old, fb_old = fa, fb
+            diis_fa.append(fa)
+            diis_fb.append(fb)
+            diis_ea.append(err_a)
+            diis_eb.append(err_b)
+            if len(diis_fa) > self.diis_space:
+                diis_fa.pop(0)
+                diis_fb.pop(0)
+                diis_ea.pop(0)
+                diis_eb.pop(0)
+            nd = len(diis_fa) if it >= self.diis_start else 1
+            b = -np.ones((nd + 1, nd + 1))
+            b[nd, nd] = 0.0
+            for i in range(nd):
+                for j in range(nd):
+                    b[i, j] = (np.einsum("ij,ij->", diis_ea[-nd + i], diis_ea[-nd + j])
+                               + np.einsum("ij,ij->", diis_eb[-nd + i], diis_eb[-nd + j]))
+            rhs = np.zeros(nd + 1)
+            rhs[nd] = -1.0
+            try:
+                x = np.linalg.solve(b, rhs)[:nd]
+                fa = sum(xi * fi for xi, fi in zip(x, diis_fa[-nd:]))
+                fb = sum(xi * fi for xi, fi in zip(x, diis_fb[-nd:]))
+            except np.linalg.LinAlgError:
+                pass
+            if self.level_shift > 0.0:
+                fa = fa + self.level_shift * (self.s - self.s @ dm_a @ self.s)
+                fb = fb + self.level_shift * (self.s - self.s @ dm_b @ self.s)
+            ea, ca = self._diag(fa)
+            eb, cb = self._diag(fb)
+        self.fit.set_k_single(False)
+        self._j_mode = 0
+        self.fit.set_j_mode(0)
+        if self.solvent is not None or self.embedding is not None:
+            (va, vb), e2 = self.get_veff((ca, cb), occ, is_final=True)
+            coa, cob = ca[:, :na], cb[:, :nb]
+            dm_a = coa @ coa.T if na > 0 else np.zeros((nao, nao), dtype=float)
+            dm_b = cob @ cob.T if nb > 0 else np.zeros((nao, nao), dtype=float)
+            e_tot = np.einsum("ij,ji->", dm_a + dm_b, self.h) + e2 + enuc
+        ea, ca = self._diag(self.h + va)
+        eb, cb = self._diag(self.h + vb)
+        self.e_tot = e_tot
+        self.mo_energy = np.stack([ea, eb])
+        self.mo_coeff = np.stack([ca, cb])
+        self.mo_occ = occ
+        self.timings["scf"] = time.perf_counter() - t0
+        self.cycles = it
+        return self.e_tot
+
+    def make_rdm1(self):
+        nao = self.mol.nao
+        coa = self.mo_coeff[0][:, self.mo_occ[0] > 0]
+        cob = self.mo_coeff[1][:, self.mo_occ[1] > 0]
+        dm_a = coa @ coa.T if coa.shape[1] > 0 else np.zeros((nao, nao), dtype=float)
+        dm_b = cob @ cob.T if cob.shape[1] > 0 else np.zeros((nao, nao), dtype=float)
+        return np.stack([dm_a, dm_b])
+
+    def spin_square(self):
+        """(<S^2>, multiplicity 2S+1) of the converged unrestricted orbitals (as pyscf.scf.uhf.spin_square)."""
+        coa = self.mo_coeff[0][:, self.mo_occ[0] > 0]
+        cob = self.mo_coeff[1][:, self.mo_occ[1] > 0]
+        na, nb = coa.shape[1], cob.shape[1]
+        sz = 0.5 * (na - nb)
+        ovlp = coa.T @ self.s @ cob
+        ss = float(sz * sz + 0.5 * (na + nb) - np.einsum("ij,ij->", ovlp, ovlp))
+        mult = float(np.sqrt(max(0.0, 1.0 + 4.0 * ss)))
+        return ss, mult

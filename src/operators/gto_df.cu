@@ -701,6 +701,51 @@ void GtoDf::fit_coeffs(const double* d, double* c) {
   }
 }
 
+void GtoDf::fit_coeffs_raw(const double* d, double* c_raw) {
+  LDFT_REQUIRE(naux_eff_ == aux_.nsph, "gto: fit_coeffs_raw requires uncompressed DF");
+  ArenaScope sc(dev_.arena());
+  const int nau = aux_.nsph;
+  if (direct_) {
+    double* craw = dev_.arena().alloc<double>(nau);
+    direct_craw(d, craw);
+    minv_vec(craw, c_raw);
+    return;
+  }
+  double* cw = dev_.arena().alloc<double>(nau);
+  fit_coeffs(d, cw);
+  gemm(dev_, 'N', 'N', nau, 1, nau, 1.0, w_, nau, cw, nau, 0.0, c_raw, nau);
+}
+
+void GtoDf::aux_j_from_coeffs(const double* c_raw, const double* c_w, double* j) {
+  ArenaScope sc(dev_.arena());
+  if (direct_) {
+    direct_j(c_raw, j);
+    return;
+  }
+  const i64 ns = orb_.nsph, np = npair_;
+  const int nau = naux_eff_;
+  double* jp = dev_.arena().alloc<double>(np);
+  if (nd_ == nau) {
+    gemm(dev_, 'N', 'N', static_cast<int>(np), 1, nau, 1.0, b_, static_cast<int>(np), c_w, nau, 0.0, jp,
+         static_cast<int>(np));
+  } else {
+    if (nd_ > 0) {
+      gemm(dev_, 'N', 'N', static_cast<int>(np), 1, nd_, 1.0, b_, static_cast<int>(np), c_w, nd_, 0.0, jp,
+           static_cast<int>(np));
+    } else {
+      dev_.zero(jp, static_cast<std::size_t>(np) * sizeof(double));
+    }
+    for (int p0 = nd_; p0 < nau; p0 += pblk_) {
+      const int pb = std::min(pblk_, nau - p0);
+      const double* blk = stage_[0] ? stage_block(p0, pb) : bcol(p0);
+      gemm(dev_, 'N', 'N', static_cast<int>(np), 1, pb, 1.0, blk, static_cast<int>(np), c_w + p0, pb, 1.0, jp,
+           static_cast<int>(np));
+      if (stage_[0]) release_block(blk);
+    }
+  }
+  parallel_for(dev_, ns * ns, [=] __device__(i64 i) { j[i] = jp[pair_index(i % ns, i / ns, ns)]; });
+}
+
 void GtoDf::coulomb(const double* d, double* j) {
   ArenaScope sc(dev_.arena());
   if (direct_) {
@@ -1051,19 +1096,36 @@ int GtoDf::block_triples(int s0, int s1, std::vector<Triple>& tr, int lmax, bool
 }
 
 void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj,
-                    double* vk) {
+                    double* vk, const double* c_ext_far) {
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
   PhaseTimer pt(dev_, "giao_jk");
   const char* gs_env = std::getenv("LOUPDFT_GIAO_SKIP_ONE_CENTER");
   const bool giao_skip = !(gs_env && std::string(gs_env) == "0");
   const int nco = orb_.ncart, ns = orb_.nsph, nau = aux_.nsph;
-  const i64 nn = static_cast<i64>(ns) * ns, sbc = static_cast<i64>(ns) * nocc;
-  // c_fit = M^-1 (P|D) = W^T (B^T vec D);  BC'_P = sum_R W_RP B_R Co  (W^T W = M^-1, W lower or symmetric)
-  double* cw = ar.alloc<double>(nau);
-  double* cfit = ar.alloc<double>(nau);
-  fit_coeffs(d, cw);
-  gemm(dev_, 'N', 'N', nau, 1, nau, 1.0, w_, nau, cw, nau, 0.0, cfit, nau);  // w_ = W^T: c_fit = W^T (B^T vec D)
+  const i64 nn = static_cast<i64>(ns) * ns;
+  const bool do_j = (vj != nullptr);
+  const bool do_k = (vk != nullptr && co != nullptr && nocc > 0);
+  const i64 sbc = do_k ? static_cast<i64>(ns) * nocc : 0;
+  if (vj) dev_.zero(vj, 3 * nn * sizeof(double));
+  if (vk) dev_.zero(vk, 3 * nn * sizeof(double));
+  if (!do_j && !do_k) return;
+  // c_fit = M^-1 (P|D) - c_ext_far (raw spherical aux basis); BC'_P = sum_R W_RP B_R Co
+  double* cfit = do_j ? ar.alloc<double>(nau) : nullptr;
+  if (do_j) {
+    if (d) {
+      double* cw = ar.alloc<double>(nau);
+      fit_coeffs(d, cw);
+      gemm(dev_, 'N', 'N', nau, 1, nau, 1.0, w_, nau, cw, nau, 0.0, cfit, nau);  // w_ = W^T: c_fit = W^T (B^T vec D)
+    } else {
+      dev_.zero(cfit, nau * sizeof(double));
+    }
+    if (c_ext_far) {
+      double* cf = cfit;
+      const double* ce = c_ext_far;
+      parallel_for(dev_, nau, [=] __device__(i64 i) { cf[i] -= ce[i]; });
+    }
+  }
   // BC' [m][o][P]: on the device, or (work_host_) in pinned host memory fetched per auxiliary block below
   struct Pinned {
     Device& dev;
@@ -1075,82 +1137,82 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
       }
     }
   } bch{dev_};
-  double* bcp = work_host_ ? nullptr : ar.alloc<double>(sbc * nau);
-  if (work_host_) {
-    void* hp = nullptr;
-    const std::size_t hb = static_cast<std::size_t>(sbc) * nau * sizeof(double);
-    if (gpuMallocHost(&hp, hb) != gpuSuccess || !hp)
-      throw std::runtime_error("gto: cannot pin " + std::to_string(hb / 1073741824.0) + " GiB of host memory for BC'");
-    bch.p = static_cast<double*>(hp);
-    // occupied chunks: a = B Co_chunk [m][o][P], a W, to the host as columns o0 .. of [m][o][P]
-    const double room = static_cast<double>(ar.capacity() - ar.used());
-    int oc = static_cast<int>(std::min<double>(nocc, std::max(1.0, 0.3 * room / (8.0 * ns * nau))));
-    if (const char* e = std::getenv("LOUPDFT_GTO_OCHUNK")) oc = std::max(1, std::min(oc, std::atoi(e)));  // tests
-    for (int o0 = 0; o0 < nocc; o0 += oc) {
+  double* bcp = (do_k && !work_host_) ? ar.alloc<double>(sbc * nau) : nullptr;
+  if (do_k) {
+    if (work_host_) {
+      void* hp = nullptr;
+      const std::size_t hb = static_cast<std::size_t>(sbc) * nau * sizeof(double);
+      if (gpuMallocHost(&hp, hb) != gpuSuccess || !hp)
+        throw std::runtime_error("gto: cannot pin " + std::to_string(hb / 1073741824.0) + " GiB of host memory for BC'");
+      bch.p = static_cast<double*>(hp);
+      // occupied chunks: a = B Co_chunk [m][o][P], a W, to the host as columns o0 .. of [m][o][P]
+      const double room = static_cast<double>(ar.capacity() - ar.used());
+      int oc = static_cast<int>(std::min<double>(nocc, std::max(1.0, 0.3 * room / (8.0 * ns * nau))));
+      if (const char* e = std::getenv("LOUPDFT_GTO_OCHUNK")) oc = std::max(1, std::min(oc, std::atoi(e)));  // tests
+      for (int o0 = 0; o0 < nocc; o0 += oc) {
+        ArenaScope s2(ar);
+        const int oq = std::min(oc, nocc - o0);
+        double* a = ar.alloc<double>(static_cast<i64>(ns) * oq * nau);
+        co_aux(co + static_cast<i64>(o0) * ns, oq, a);
+        mul_w(a, static_cast<i64>(ns) * oq, false);
+        LDFT_CUDA(gpuMemcpy2DAsync(bch.p + static_cast<i64>(o0) * ns, sbc * sizeof(double), a,
+                                   static_cast<std::size_t>(ns) * oq * sizeof(double),
+                                   static_cast<std::size_t>(ns) * oq * sizeof(double), nau, gpuMemcpyDeviceToHost,
+                                   dev_.stream()));
+      }
+    } else if (direct_) {
       ArenaScope s2(ar);
-      const int oq = std::min(oc, nocc - o0);
-      double* a = ar.alloc<double>(static_cast<i64>(ns) * oq * nau);
-      co_aux(co + static_cast<i64>(o0) * ns, oq, a);
-      mul_w(a, static_cast<i64>(ns) * oq, false);
-      LDFT_CUDA(gpuMemcpy2DAsync(bch.p + static_cast<i64>(o0) * ns, sbc * sizeof(double), a,
-                                 static_cast<std::size_t>(ns) * oq * sizeof(double),
-                                 static_cast<std::size_t>(ns) * oq * sizeof(double), nau, gpuMemcpyDeviceToHost,
-                                 dev_.stream()));
-    }
-  } else if (direct_) {
-    ArenaScope s2(ar);
-    co_aux(co, nocc, bcp);
-    mul_w(bcp, sbc, false);
-  } else {
-    // per block of R: bcb = (B_R Co)[m, r, o], bwb[m + o ns + r ns nocc] its permutation, BC' += bwb W[R, :]
-    ArenaScope s2(ar);
-    double* u = ar.alloc<double>(static_cast<i64>(ns) * pblk_ * ns);
-    double* bcb = ar.alloc<double>(sbc * pblk_);
-    // bwb gathers whole unpack blocks (up to 1 GiB) for each product with W: few products of large K
-    const int kcap = std::min(nau, std::max(pblk_, static_cast<int>(kUnpackBytes / (8.0 * sbc)) / pblk_ * pblk_));
-    double* bwb = ar.alloc<double>(sbc * kcap);
-    int g0 = 0;  // first auxiliary function gathered in bwb
-    for (int p0 = 0; p0 < nau; p0 += pblk_) {
-      const int pb = std::min(pblk_, nau - p0), rows = ns * pb;
-      unpack(p0, pb, u);
-      gemm(dev_, 'N', 'N', rows, nocc, ns, 1.0, u, rows, co, ns, 0.0, bcb, rows);
-      const double* bcc = bcb;
-      double* bw = bwb + static_cast<i64>(p0 - g0) * sbc;
-      const i64 rws = rows;
-      parallel_for(dev_, sbc * pb, [=] __device__(i64 i) {
-        const i64 m = i % ns, o = (i / ns) % nocc, r = i / sbc;
-        bw[i] = bcc[m + r * ns + o * rws];
-      });
-      const int filled = p0 + pb - g0;
-      if (p0 + pb == nau || filled + pblk_ > kcap) {
-        // rows g0.. of W (= w_^T): op T on w_'s columns g0..
-        gemm(dev_, 'N', 'T', static_cast<int>(sbc), nau, filled, 1.0, bwb, static_cast<int>(sbc),
-             w_ + static_cast<i64>(g0) * nau, nau, g0 == 0 ? 0.0 : 1.0, bcp, static_cast<int>(sbc));
-        g0 = p0 + pb;
+      co_aux(co, nocc, bcp);
+      mul_w(bcp, sbc, false);
+    } else {
+      // per block of R: bcb = (B_R Co)[m, r, o], bwb[m + o ns + r ns nocc] its permutation, BC' += bwb W[R, :]
+      ArenaScope s2(ar);
+      double* u = ar.alloc<double>(static_cast<i64>(ns) * pblk_ * ns);
+      double* bcb = ar.alloc<double>(sbc * pblk_);
+      // bwb gathers whole unpack blocks (up to 1 GiB) for each product with W: few products of large K
+      const int kcap = std::min(nau, std::max(pblk_, static_cast<int>(kUnpackBytes / (8.0 * sbc)) / pblk_ * pblk_));
+      double* bwb = ar.alloc<double>(sbc * kcap);
+      int g0 = 0;  // first auxiliary function gathered in bwb
+      for (int p0 = 0; p0 < nau; p0 += pblk_) {
+        const int pb = std::min(pblk_, nau - p0), rows = ns * pb;
+        unpack(p0, pb, u);
+        gemm(dev_, 'N', 'N', rows, nocc, ns, 1.0, u, rows, co, ns, 0.0, bcb, rows);
+        const double* bcc = bcb;
+        double* bw = bwb + static_cast<i64>(p0 - g0) * sbc;
+        const i64 rws = rows;
+        parallel_for(dev_, sbc * pb, [=] __device__(i64 i) {
+          const i64 m = i % ns, o = (i / ns) % nocc, r = i / sbc;
+          bw[i] = bcc[m + r * ns + o * rws];
+        });
+        const int filled = p0 + pb - g0;
+        if (p0 + pb == nau || filled + pblk_ > kcap) {
+          // rows g0.. of W (= w_^T): op T on w_'s columns g0..
+          gemm(dev_, 'N', 'T', static_cast<int>(sbc), nau, filled, 1.0, bwb, static_cast<int>(sbc),
+               w_ + static_cast<i64>(g0) * nau, nau, g0 == 0 ? 0.0 : 1.0, bcp, static_cast<int>(sbc));
+          g0 = p0 + pb;
+        }
       }
     }
   }
   pt.mark("bcp");
   double* rn = ar.alloc<double>(3LL * ns);
   dev_.upload(rn, centres.data(), 3LL * ns * sizeof(double));
-  dev_.zero(vj, 3 * nn * sizeof(double));
-  dev_.zero(vk, 3 * nn * sizeof(double));
   // auxiliary blocks
   const std::size_t room = ar.capacity() - ar.used();
-  const double per_c = 8.0 * (3.0 * nco * nco + static_cast<double>(nco) * ns + 5.0 * nn + 2.5 * sbc +
-                              (bch.p ? 1.0 * sbc : 0.0));  // + the fetched BC' block
+  const double per_c = 8.0 * (3.0 * nco * nco + static_cast<double>(nco) * ns + 5.0 * nn +
+                              (do_k ? (2.5 * sbc + (bch.p ? 1.0 * sbc : 0.0)) : 0.0));  // + the fetched BC' block
   const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * room / per_c)));
-  double* bslot = bch.p ? ar.alloc<double>(sbc * cmax) : nullptr;
+  double* bslot = (do_k && bch.p) ? ar.alloc<double>(sbc * cmax) : nullptr;
   double* x = ar.alloc<double>(3LL * nco * nco * cmax);  // Cartesian (m r_d n|P)
   double* t = ar.alloc<double>(static_cast<i64>(nco) * ns * cmax);    // transform temporary
   double* r = ar.alloc<double>(3 * nn * cmax);                        // (m r_d n|P)
   double* g = ar.alloc<double>(nn * cmax);                            // (g_x m n|P), then spherical aux
   double* gs = ar.alloc<double>(nn * cmax);
-  double* gc = ar.alloc<double>(sbc * cmax);
-  double* gt = ar.alloc<double>(sbc * cmax);  // -g_P Co: [n + p nao + o nao pb]
+  double* gc = do_k ? ar.alloc<double>(sbc * cmax) : nullptr;
+  double* gt = do_k ? ar.alloc<double>(sbc * cmax) : nullptr;  // -g_P Co: [n + p nao + o nao pb]
   // FP32 contraction (g_P Co and the K product): ~1e-7 relative per product, one-shot (no refinement)
   const char* f32e = std::getenv("LOUPDFT_GIAO_F32");
-  const bool f32 = f32e ? std::atoi(f32e) != 0 : kGiaoF32Default;
+  const bool f32 = do_k && (f32e ? std::atoi(f32e) != 0 : kGiaoF32Default);
   float* cof = f32 ? ar.alloc<float>(sbc) : nullptr;
   float* bpf = f32 ? ar.alloc<float>(sbc * cmax) : nullptr;  // the block of BC' in FP32
   float* vkf = f32 ? ar.alloc<float>(nn) : nullptr;
@@ -1191,13 +1253,17 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
       p1 = c0 + cb;
     }
     const int pb = p1 - p0;
-    if (bch.p)
-      LDFT_CUDA(gpuMemcpyAsync(bslot, bch.p + static_cast<i64>(p0) * sbc, static_cast<std::size_t>(sbc) * pb * sizeof(double),
-                               gpuMemcpyHostToDevice, dev_.stream()));
-    const double* bblk = bch.p ? bslot : bcp + static_cast<i64>(p0) * sbc;
-    if (f32) {
-      const double* bsrc = bblk;
-      parallel_for(dev_, sbc * pb, [=] __device__(i64 i) { bpf[i] = static_cast<float>(bsrc[i]); });
+    const double* bblk = nullptr;
+    if (do_k) {
+      if (bch.p)
+        LDFT_CUDA(gpuMemcpyAsync(bslot, bch.p + static_cast<i64>(p0) * sbc,
+                                 static_cast<std::size_t>(sbc) * pb * sizeof(double), gpuMemcpyHostToDevice,
+                                 dev_.stream()));
+      bblk = bch.p ? bslot : bcp + static_cast<i64>(p0) * sbc;
+      if (f32) {
+        const double* bsrc = bblk;
+        parallel_for(dev_, sbc * pb, [=] __device__(i64 i) { bpf[i] = static_cast<float>(bsrc[i]); });
+      }
     }
     pt.mark("r_to_sph");
     for (int xx = 0; xx < 3; ++xx) {
@@ -1214,9 +1280,12 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
       pt.mark("c_g");
       sph_axis(aux_, p0, pb, c0, nn, 1, g, nn, 0, gs, nn, 0);
       pt.mark("c_sph");
-      gemm(dev_, 'N', 'N', static_cast<int>(nn), 1, pb, 1.0, gs, static_cast<int>(nn), cfit + p0, pb, 1.0,
-           vj + static_cast<i64>(xx) * nn, static_cast<int>(nn));
-      pt.mark("c_vj");
+      if (do_j) {
+        gemm(dev_, 'N', 'N', static_cast<int>(nn), 1, pb, 1.0, gs, static_cast<int>(nn), cfit + p0, pb, 1.0,
+             vj + static_cast<i64>(xx) * nn, static_cast<int>(nn));
+        pt.mark("c_vj");
+      }
+      if (!do_k) continue;
       // g_P is antisymmetric in (m, n): g_P^T Co = -g_P Co, all P of the block in one tall product
       // (rows (n, p)): gt[n + p nao + o nao pb]
       const i64 rows = static_cast<i64>(ns) * pb;
@@ -1257,14 +1326,16 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
     pt.mark("contract");
     s0 = s1;
   }
-  // vk - vk^T
-  double* tmp = ar.alloc<double>(3 * nn);
-  dev_.copy(tmp, vk, 3 * nn * sizeof(double));
-  const double* tp = tmp;
-  parallel_for(dev_, 3 * nn, [=] __device__(i64 i) {
-    const i64 k = i / nn, j = i % nn, a = j % ns, b = j / ns;
-    vk[i] = tp[i] - tp[k * nn + a * ns + b];
-  });
+  if (do_k) {
+    // vk - vk^T
+    double* tmp = ar.alloc<double>(3 * nn);
+    dev_.copy(tmp, vk, 3 * nn * sizeof(double));
+    const double* tp = tmp;
+    parallel_for(dev_, 3 * nn, [=] __device__(i64 i) {
+      const i64 k = i / nn, j = i % nn, a = j % ns, b = j / ns;
+      vk[i] = tp[i] - tp[k * nn + a * ns + b];
+    });
+  }
 }
 
 // ---- copy-stream pipeline for the host B Y cache ----

@@ -32,8 +32,9 @@ def _atom_of(mol):
     return out
 
 
-def nuc_grad(mf, timings=None):
-    """dE/dR (natm, 3), Hartree / Bohr, of a converged NativeRKS (its mo_coeff, mo_occ, mo_energy)."""
+def nuc_grad(mf, timings=None, return_mm=False):
+    """dE/dR (natm, 3), Hartree / Bohr, of a converged NativeRKS or NativeUKS (with optional solvent/embedding).
+    If return_mm is True, returns (g_qm, g_mm) where g_mm is the embedding MM-site gradient (or None)."""
     from pyscf import scf
     from pyscf.grad import rhf as rhf_grad
 
@@ -45,10 +46,26 @@ def nuc_grad(mf, timings=None):
     mol = mf.mol
     t0 = time.perf_counter()
     occ, c, e = mf.mo_occ, mf.mo_coeff, mf.mo_energy
-    sel = occ > 0
-    x = c[:, sel] * np.sqrt(occ[sel])
-    dm = x @ x.T
-    dme = (c[:, sel] * (occ[sel] * e[sel])) @ c[:, sel].T
+    is_uks = np.asarray(c).ndim == 3
+    if is_uks:
+        sela, selb = occ[0] > 0, occ[1] > 0
+        ca = c[0][:, sela] * np.sqrt(occ[0][sela])
+        cb = c[1][:, selb] * np.sqrt(occ[1][selb])
+        nao = mol.nao
+        dm_a = ca @ ca.T if ca.shape[1] > 0 else np.zeros((nao, nao), dtype=float)
+        dm_b = cb @ cb.T if cb.shape[1] > 0 else np.zeros((nao, nao), dtype=float)
+        dm = dm_a + dm_b
+        dme = (
+            ((c[0][:, sela] * (occ[0][sela] * e[0][sela])) @ c[0][:, sela].T if sela.any() else 0.0)
+            + ((c[1][:, selb] * (occ[1][selb] * e[1][selb])) @ c[1][:, selb].T if selb.any() else 0.0)
+        )
+        if np.ndim(dme) == 0:
+            dme = np.zeros((nao, nao), dtype=float)
+    else:
+        sel = occ > 0
+        x = c[:, sel] * np.sqrt(occ[sel])
+        dm = x @ x.T
+        dme = (c[:, sel] * (occ[sel] * e[sel])) @ c[:, sel].T
     gobj = rhf_grad.Gradients(scf.RHF(mol))
     hcore_deriv = gobj.hcore_generator(mol)
     s1 = gobj.get_ovlp(mol)
@@ -58,18 +75,42 @@ def nuc_grad(mf, timings=None):
         de[ia] -= 2.0 * np.einsum("xij,ij->x", s1[:, p0:p1], dme[p0:p1])
     de += rhf_grad.grad_nuc(mol)
     t1 = time.perf_counter()
-    ho, ha = mf.fit.grad_jk(x, mf.hyb)
+    if is_uks:
+        ho, ha = mf.fit.grad_jk_uks(ca, cb, mf.hyb, dm_tot=dm)
+    else:
+        ho, ha = mf.fit.grad_jk(x, mf.hyb)
     np.add.at(de, _atom_of(mol), ho)
     np.add.at(de, _atom_of(mf.auxmol), ha)
     t2 = time.perf_counter()
     if mf.kind is not None:
         g = mf.grids
         mf._use_grid(g)
-        exc, gxc = mf.fit.xc_grad(x, mf.kind, mf.x_scale, mf.c_scale, mol.atom_coords(), _atom_of(mol), g.atm_idx,
-                                  g.quadrature_weights, becke_radii_table(g))
+        if is_uks:
+            exc, gxc = mf.fit.xc_grad_uks(ca, cb, mf.kind, mf.x_scale, mf.c_scale, mol.atom_coords(), _atom_of(mol),
+                                          g.atm_idx, g.quadrature_weights, becke_radii_table(g))
+        else:
+            exc, gxc = mf.fit.xc_grad(x, mf.kind, mf.x_scale, mf.c_scale, mol.atom_coords(), _atom_of(mol), g.atm_idx,
+                                      g.quadrature_weights, becke_radii_table(g))
         de += gxc
         mf.exc_grad_grid = exc
     t3 = time.perf_counter()
+    g_mm = None
+    if getattr(mf, "solvent", None) is not None:
+        ts = time.perf_counter()
+        g_qm_s, _ = mf.solvent.grad(mf)
+        de += np.asarray(g_qm_s, dtype=np.float64)
+        if timings is not None:
+            timings["grad_solvent"] = time.perf_counter() - ts
+    if getattr(mf, "embedding", None) is not None:
+        te = time.perf_counter()
+        g_qm_e, g_mm = mf.embedding.grad(mf)
+        de += np.asarray(g_qm_e, dtype=np.float64)
+        mf.grad_mm = g_mm
+        if timings is not None:
+            timings["grad_embedding"] = time.perf_counter() - te
+    t4 = time.perf_counter()
     if timings is not None:
-        timings.update(grad_1e=t1 - t0, grad_jk=t2 - t1, grad_xc=t3 - t2, grad=t3 - t0)
+        timings.update(grad_1e=t1 - t0, grad_jk=t2 - t1, grad_xc=t3 - t2, grad=t4 - t0)
+    if return_mm:
+        return de, g_mm
     return de

@@ -13,6 +13,7 @@
 // Functionals: Slater + PW92 (LDA), PBE, each part scaled (PBE0: exchange 0.75, the rest in the caller's K).
 #pragma once
 
+#include <array>
 #include <vector>
 
 #include "core/device.hpp"
@@ -63,6 +64,10 @@ class GtoGrid {
   // Optional TenXC.screened energy-only subtraction from the same density; not part of E_xc or V_xc.
   std::pair<double, double> vxc(const GtoXc& xc, const double* x, const double* y, int ncol, double* v,
                                 double* screened_ueg = nullptr);
+  // Spin-polarized XC for D_a = Xa Xa^T (nao x na_occ), D_b = Xb Xb^T (nao x nb_occ; nb_occ == 0 allowed);
+  // va, vb: device nao x nao, overwritten; returns {E_xc, nelec_a, nelec_b}.
+  std::array<double, 3> vxc_uks(const GtoXc& xc, const double* xa, int na_occ, const double* xb, int nb_occ,
+                                double* va, double* vb);
   // vxc's V product Phi^T W in FP32 (about 1e-7 relative; early SCF cycles)
   void set_single(bool on) { single_ = on; }
   // 0: plain; 1: also store each point's potential and density (the reference); 2: V of (potential - reference)
@@ -72,6 +77,9 @@ class GtoGrid {
   void set_mode(int m) { mode_ = m; }
   // v: device 3 x nao x nao (antisymmetric), overwritten.
   void vxc_giao(const GtoXc& xc, const double* x, const double* y, int ncol, double* v);
+  // va, vb: device 3 x nao x nao (antisymmetric), overwritten (LDA and PBE).
+  void vxc_giao_uks(const GtoXc& xc, const double* xa, int na_occ, const double* xb, int nb_occ, double* va,
+                    double* vb);
 
   // Nuclear gradient of E_xc = sum_g w_g f(rho_g, sigma_g) for D = X X^T (gto_grid_grad.cu): the orbitals'
   // centres, the points moving with their atoms and the Becke weights' response. atoms: natm x 3 (Bohr);
@@ -81,6 +89,11 @@ class GtoGrid {
   double xc_grad(const GtoXc& xc, const double* x, int ncol, int natm, const std::vector<double>& atoms,
                  const std::vector<int>& ao_atom, const std::vector<int>& owner, const std::vector<double>& vol,
                  const std::vector<double>& radii_a, double* grad);
+  // Spin-polarized nuclear gradient of LDA/PBE E_xc for D_a = Xa Xa^T, D_b = Xb Xb^T (nb_occ == 0 allowed).
+  double xc_grad_uks(const GtoXc& xc, const double* xa, int na_occ, const double* xb, int nb_occ, int natm,
+                     const std::vector<double>& atoms, const std::vector<int>& ao_atom,
+                     const std::vector<int>& owner, const std::vector<double>& vol,
+                     const std::vector<double>& radii_a, double* grad);
   // Phi of chunk c (4 n x nact) and its second derivatives (6 n x nact: xx, xy, xz, yy, yz, zz).
   void eval_ao2(int c, double* phi, double* hes);
 
@@ -97,6 +110,10 @@ class GtoGrid {
   void density(int c, const GtoXc& xc, const double* phi, const double* x, const double* y, int ncol, double* xs,
                double* px, double* py, double* pv, double* ew, double* nw, PhaseTimer* pt = nullptr,
                bool f32 = false, const double* base = nullptr, double* rg = nullptr);
+  // Spin-polarized rho_a, rho_b, grad rho_a, grad rho_b, potential factors pva, pvb (4 n each), ew, nwa, nwb.
+  void density_uks(int c, const GtoXc& xc, const double* phi, const double* xa, int na_occ, const double* xb,
+                   int nb_occ, double* xsa, double* xsb, double* pxa, double* pxb, double* pva, double* pvb,
+                   double* ew, double* nwa, double* nwb, PhaseTimer* pt = nullptr, bool f32 = false);
 
  private:
   Device& dev_;
