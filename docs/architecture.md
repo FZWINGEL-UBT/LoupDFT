@@ -8,12 +8,12 @@ Source files under `src/` are partitioned into six layers (`L0` through `L5`). A
 
 ```mermaid
 flowchart TD
-    L5["L5: src/derived, src/api\nForces, Stress, GIPAW NMR, C ABI"]
-    L4["L4: src/solvers\nSCF, LOBPCG, Davidson, CheFSI, Mixer"]
-    L3["L3: src/operators\nH psi, Fused FFTs, XC, PAW, DFT+U, GTO"]
-    L2["L2: src/crystal\nLattice, Symmetry, G-Spheres, UPF"]
-    L1["L1: src/numerics\nFFT, BLAS, Solvers, Ozaki, Rys 3c"]
-    L0["L0: src/core\nArena, Pool, gpu_api.hpp, Comm"]
+    L5["L5: derived, api\nForces, Stress, NMR\nC ABI & Hooks"]
+    L4["L4: solvers\nSCF, LOBPCG, Davidson\nCheFSI, Mixer, XL-BOMD"]
+    L3["L3: operators\nH psi, Fused FFTs, XC\nPAW, DFT+U, GTO/RPA"]
+    L2["L2: crystal\nLattice, Symmetry\nG-Spheres, UPF, GIPAW"]
+    L1["L1: numerics\nFFT, BLAS, Solvers\nOzaki, Rys 3c"]
+    L0["L0: core\nArena, Device Pool\ngpu_api.hpp, Comm"]
 
     L5 --> L4
     L4 --> L3
