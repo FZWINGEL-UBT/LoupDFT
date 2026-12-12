@@ -144,6 +144,9 @@ def test_nlcc_and_metallic_smearing():
     assert r_li["omega_p2"][0] > 0.005, f"expected metallic Drude plasma frequency > 0, got {r_li['omega_p2']}"
     assert abs(r_li["omega_p2"][0] - r_li["omega_p2"][1]) < 1e-3
     assert abs(r_li["omega_p2"][0] - r_li["omega_p2"][2]) < 1e-3
+    # Regression guard: metallic q->0 head/wings must NOT diverge via -Omega_p^2/w^2 as w -> 0
+    assert -0.1 < r_li["e_c_drpa"] < -0.001, f"unphysical metallic Li dRPA={r_li['e_c_drpa']}"
+    assert -0.05 < r_li["e_c_drpa_head_wings"] <= 0.0, f"divergent metallic head/wings={r_li['e_c_drpa_head_wings']}"
 
 
 def test_periodic_rvv10_and_hankel_kernel():

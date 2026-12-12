@@ -843,20 +843,24 @@ PeriodicRpaResult periodic_rpa_gspace(System& s, const c64* psi, const double* e
           if (is_static) {
             for (int a = 0; a < 3; ++a) res.eps_inf[a] = 1.0 + A[a][a];
           } else {
-            const double inv_w2 = 1.0 / (omegas[iw] * omegas[iw]);
+            // Harl & Kresse, PRB 81, 115126 (2010), Sec. II.C: at q -> 0 include the exact
+            // interband dielectric head & local-field wings (A, H); do NOT inject the unregularized
+            // q=0 intraband Drude pole Omega_p^2/w^2 into [log(1+x)-x], whose linear -Omega_p^2/w^2
+            // counterterm diverges as -1/w_min at w -> 0 (in 3D metals the true finite-q Lindhard
+            // intraband sub-cell integral vanishes as O(q_BZ^3 ln q_BZ)). Exact Drude omega_p_sq
+            // is still computed and returned in res.omega_p_sq for metallic diagnostics.
             double hw_avg = 0.0;
             for (const auto& dir : kLebedev26) {
               const double qv[3] = {dir.x, dir.y, dir.z};
-              double qAq = 0.0, qHq = 0.0, qDq = 0.0;
+              double qAq = 0.0, qHq = 0.0;
               for (int r = 0; r < 3; ++r)
                 for (int c = 0; c < 3; ++c) {
                   const double p = qv[r] * qv[c];
                   qAq += p * A[r][c];
                   qHq += p * H[r][c];
-                  qDq += p * omega_p2[r][c];
                 }
-              const double xA = std::max(0.0, qAq + qDq * inv_w2);
-              const double xH = std::max(0.0, qHq + qDq * inv_w2);
+              const double xA = std::max(0.0, qAq);
+              const double xH = std::max(0.0, qHq);
               // log1p(xA) - xH = (log1p(xA) - xA) + (xA - xH) avoids cancellation when xA, xH << 1
               hw_avg += dir.w * (log1p_minus_x(xA) + (xA - xH));
             }
