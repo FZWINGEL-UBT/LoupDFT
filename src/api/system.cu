@@ -426,6 +426,7 @@ void System::drop_group() noexcept {
           s.comm->abort("rank stream failed during teardown");
         if (r > 0) peers[r - 1].reset();
       });
+      comms.front()->retire_device_group();
     } catch (...) {
     }
   }

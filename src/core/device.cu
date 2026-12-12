@@ -78,13 +78,17 @@ DevicePool& device_pool() {
   return *p;
 }
 
-bool pool_enabled() {
+}  // namespace
+
+bool Device::pool_enabled() {
   static const bool on = [] {
     const char* v = std::getenv("LOUPDFT_DEVICE_POOL");
     return !(v && std::strcmp(v, "0") == 0);
   }();
   return on;
 }
+
+namespace {
 
 std::size_t gpu_memory(int id) {
   static std::mutex m;

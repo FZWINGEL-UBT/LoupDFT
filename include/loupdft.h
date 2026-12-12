@@ -34,8 +34,9 @@ const char* ldft_host_lapack(void);
  * for the next system of a similar size in the process (up to eight of them, at most an eighth of the GPU's
  * memory; LOUPDFT_DEVICE_POOL=0 in the environment turns this off): building a system of a few atoms takes
  * 3-6 ms instead of 9-15, and freeing it no longer waits for the GPU. The results are those of a new device.
- * ldft_release_cached_devices frees the kept ones and returns their number; ldft_cached_devices: their
- * number. (Integer cached_fft_plans of a system: the plans waiting on its device.) */
+ * One idle NCCL/RCCL group can also be reused in the same GPU order. ldft_release_cached_devices frees
+ * both caches; its return value and ldft_cached_devices count devices only. (Integer cached_fft_plans
+ * of a system: the plans waiting on its device.) */
 int ldft_release_cached_devices(void);
 int ldft_cached_devices(void);
 

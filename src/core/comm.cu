@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <sstream>
 
 #include "core/device.hpp"
@@ -92,6 +93,74 @@ bool nccl_wanted() {
 // Never hold this mutex while waiting for a rank.
 std::mutex vendor_mutex;
 
+// A set of handles belongs to exactly one live group or the idle slot. Never
+// retain rank threads, streams, Device pointers, requests or rendezvous state.
+struct VendorTeam {
+  const NcclLib& lib;
+  std::vector<int> gpu;
+  std::vector<ncclComm_t> handles;
+  bool failed = true;
+
+  VendorTeam(const NcclLib& lib, const std::vector<int>& ids) : lib(lib), gpu(ids), handles(ids.size()) {}
+
+  ~VendorTeam() {
+    // All operations are matched before launch. Never live-abort a blocking
+    // communicator from a rank that observes another rank's exception.
+    std::lock_guard<std::mutex> lock(vendor_mutex);
+    int prev = 0;
+    (void)gpuGetDevice(&prev);
+    for (std::size_t q = 0; q < handles.size(); ++q) {
+      if (!handles[q]) continue;
+      (void)gpuSetDevice(gpu[q]);
+      if (failed) lib.abort(handles[q]);
+      else lib.destroy(handles[q]);
+    }
+    (void)gpuSetDevice(prev);
+  }
+
+  int status() const {
+    for (auto h : handles) {
+      int async = 0;
+      const int st = lib.status(h, &async);
+      if (st || async) return st ? st : async;
+    }
+    return 0;
+  }
+};
+
+using Team = std::unique_ptr<VendorTeam>;
+
+// One idle set at most, keyed by the exact *ordered* GPU list.
+Team idle;
+
+Team take_team(const std::vector<int>& gpu) {
+  Team t;
+  {
+    std::lock_guard<std::mutex> lock(vendor_mutex);
+    t = std::move(idle);
+    if (t) {
+      t->failed = t->status() != 0;
+      if (!t->failed && t->gpu == gpu) return t;
+    }
+  }
+  // Release a stale or mismatched team outside the lock, before allocating another.
+  return {};
+}
+
+Team init_team(const NcclLib* lib, const std::vector<int>& gpu, bool worker) {
+  auto t = std::make_unique<VendorTeam>(*lib, gpu);
+  std::lock_guard<std::mutex> lock(vendor_mutex);
+  // A fresh worker has no device to restore. Do not initialize GPU 0 unless selected.
+  int prev = 0;
+  if (worker) LDFT_CUDA(gpuSetDevice(gpu.front()));
+  else LDFT_CUDA(gpuGetDevice(&prev));
+  const int st = lib->init_all(t->handles.data(), static_cast<int>(gpu.size()), gpu.data());
+  if (!worker) LDFT_CUDA(gpuSetDevice(prev));
+  LDFT_REQUIRE(!st, lib->name << " initialization failed: " << (lib->error ? lib->error(st) : "?"));
+  t->failed = false;
+  return t;
+}
+
 struct Request {
   void* data;
   std::size_t count;
@@ -104,20 +173,6 @@ struct Request {
 
 struct CommGroup {
   explicit CommGroup(int n) : n(n), slot(n, nullptr), slot_n(n, 0), dev(n, nullptr), gpu(n, -1), requests(n) {}
-  ~CommGroup() {
-    if (!lib) return;
-    // Rank threads have stopped. Never live-abort a blocking InitAll communicator from another thread.
-    std::lock_guard<std::mutex> lock(vendor_mutex);
-    int prev = 0;
-    (void)gpuGetDevice(&prev);
-    for (int q = 0; q < n; ++q) {
-      if (!nccl[q]) continue;
-      (void)gpuSetDevice(gpu[q]);
-      if (vendor_failed) lib->abort(nccl[q]);
-      else lib->destroy(nccl[q]);
-    }
-    (void)gpuSetDevice(prev);
-  }
   const int n;
   std::mutex m;
   std::condition_variable cv;
@@ -133,10 +188,19 @@ struct CommGroup {
   std::atomic<bool> device_ready{false};
   std::string backend = "none";
   const NcclLib* lib = nullptr;
-  std::vector<ncclComm_t> nccl;
+  Team team;
+  // The worker owns its input, not a reference to this group. If construction
+  // fails before the first collective, destruction joins it and frees the result.
+  std::future<Team> pending;
   std::vector<Request> requests;
   std::vector<gpuEvent_t> peer_events;
-  bool vendor_failed = false;
+
+  // Under m, never vendor_mutex: the initializer itself takes vendor_mutex.
+  VendorTeam& vendor() {
+    if (pending.valid()) team = pending.get();
+    LDFT_REQUIRE(team && !team->failed, backend << " communicator unavailable");
+    return *team;
+  }
 };
 
 std::vector<std::unique_ptr<Comm>> Comm::group(int n) {
@@ -182,7 +246,28 @@ bool Comm::aborted() const { return g_->aborted.load(std::memory_order_relaxed);
 
 std::string Comm::backend() const {
   std::lock_guard<std::mutex> lock(g_->m);
+  if (g_->lib) g_->vendor();
   return g_->backend;
+}
+
+void Comm::retire_device_group() {
+  auto& t = g_->team;
+  if (!t || aborted() || t->failed || !Device::pool_enabled()) return;
+  std::lock_guard<std::mutex> lock(vendor_mutex);
+  // Register after the first successful initialization, so the idle handles
+  // are released before the dynamically loaded library and GPU runtime exit.
+  static const bool cleanup = std::atexit(Comm::release_cached_group) == 0;
+  if (!cleanup || idle) return;
+  t->failed = t->status() != 0;
+  if (!t->failed) idle = std::move(t);
+}
+
+void Comm::release_cached_group() {
+  Team t;
+  {
+    std::lock_guard<std::mutex> lock(vendor_mutex);
+    t = std::move(idle);
+  }
 }
 
 namespace {
@@ -283,55 +368,46 @@ std::vector<double> Comm::allgather(const std::vector<double>& v) {
 
 // ---------------------------------------------------------------------------------------------- devices
 
-void Comm::setup_device() {
+void Comm::setup_device(bool overlap) {
   CommGroup& g = *g_;
   if (g.n == 1 || g.device_ready.load(std::memory_order_acquire)) return;
   LDFT_REQUIRE(dev_, "Comm::attach before a device collective");
-  barrier();  // every rank attached
-  if (rank_ == 0) {
-    std::vector<int> ids = g.gpu;
-    std::vector<int> sorted = ids;
+  rendezvous(g, [&] {
+    std::vector<int> sorted = g.gpu;
     std::sort(sorted.begin(), sorted.end());
     const bool distinct = std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end();
     const NcclLib* lib = distinct && nccl_wanted() ? nccl_lib() : nullptr;
     const char* required = std::getenv("LOUPDFT_NCCL");
     const bool strict = required && std::strcmp(required, "1") == 0;
     LDFT_REQUIRE(!strict || lib, "LOUPDFT_NCCL=1 requires distinct GPUs and a loadable NCCL/RCCL library");
-    std::string backend = "peer";
     if (lib) {
-      std::lock_guard<std::mutex> lock(vendor_mutex);
-      g.nccl.assign(g.n, nullptr);
       g.lib = lib;
-      g.vendor_failed = true;
-      const int st = lib->init_all(g.nccl.data(), g.n, ids.data());
-      LDFT_CUDA(gpuSetDevice(ids[0]));
-      LDFT_REQUIRE(st == 0, lib->name << " initialization failed: " << (lib->error ? lib->error(st) : "?"));
-      g.vendor_failed = false;
-      backend = lib->name;
+      g.backend = lib->name;
+      if (Device::pool_enabled()) g.team = take_team(g.gpu);
+      if (!g.team) {
+        if (overlap) g.pending = std::async(std::launch::async, init_team, lib, g.gpu, true);
+        else g.team = init_team(lib, g.gpu, false);
+      }
+      g.device_ready.store(true, std::memory_order_release);
     } else {
+      g.backend = "peer";
       g.peer_events.resize(2 * g.n);
     }
-    std::lock_guard<std::mutex> lock(g.m);
-    g.backend = backend;
-  }
-  barrier();
-  if (!g.lib) {
-    for (int i = 0; i < 2; ++i)
-      LDFT_CUDA(gpuEventCreateWithFlags(&g.peer_events[2 * rank_ + i], gpuEventDisableTiming));
-    // peer access to the other GPUs of the group where the hardware has it (copies work without, staged)
-    for (int q = 0; q < g.n; ++q) {
-      const int other = g.gpu[q];
-      if (other == dev_->id()) continue;
-      int can = 0;
-      if (gpuDeviceCanAccessPeer(&can, dev_->id(), other) == gpuSuccess && can) {
-        const gpuError_t e = gpuDeviceEnablePeerAccess(other, 0);
-        if (e != gpuSuccess) (void)gpuGetLastError();  // (already enabled by an earlier group)
-      }
+  });
+  if (g.lib) return;
+  for (int i = 0; i < 2; ++i)
+    LDFT_CUDA(gpuEventCreateWithFlags(&g.peer_events[2 * rank_ + i], gpuEventDisableTiming));
+  // Peer copies still work via staging where direct access isn't available.
+  for (int q = 0; q < g.n; ++q) {
+    const int other = g.gpu[q];
+    if (other == dev_->id()) continue;
+    int can = 0;
+    if (gpuDeviceCanAccessPeer(&can, dev_->id(), other) == gpuSuccess && can) {
+      const gpuError_t e = gpuDeviceEnablePeerAccess(other, 0);
+      if (e != gpuSuccess) (void)gpuGetLastError();  // already enabled by an earlier group
     }
   }
-  barrier();
-  if (rank_ == 0) g.device_ready.store(true, std::memory_order_release);
-  barrier();
+  rendezvous(g, [&] { g.device_ready.store(true, std::memory_order_release); });
 }
 
 // A wait captures the event's current recording. Alternate two generations so the next recording
@@ -377,7 +453,8 @@ void submit(Comm& c, CommGroup& g, Request req) {
         }
       }
     }
-    const auto& lib = *g.lib;
+    auto& team = g.vendor();
+    const auto& lib = team.lib;
     bool uniform = req.segments && lib.all_gather && req.count % g.n == 0;
     for (std::size_t i = 0; uniform && i < req.count; ++i) {
       const auto& s = (*req.segments)[i];
@@ -391,7 +468,7 @@ void submit(Comm& c, CommGroup& g, Request req) {
       for (int q = 0; q < g.n; ++q) {
         auto* p = static_cast<char*>(g.requests[q].data);
         auto stream = g.dev[q]->stream();
-        auto comm = g.nccl[q];
+        auto comm = team.handles[q];
         int rc = 0;
         if (req.kind == Request::Sum) {
           rc = req.root == -1 ? lib.all_reduce(p, p, req.count, req.type, kNcclSum, comm, stream)
@@ -413,13 +490,8 @@ void submit(Comm& c, CommGroup& g, Request req) {
       const int end = lib.group_end();
       if (!st) st = end;
     }
-    for (auto handle : g.nccl) {
-      if (st) break;
-      int async = 0;
-      st = lib.status(handle, &async);
-      if (!st) st = async;
-    }
-    g.vendor_failed = st != 0;
+    if (!st) st = team.status();
+    team.failed = st != 0;
     LDFT_REQUIRE(!st, g.backend << " collective failed: " << (lib.error ? lib.error(st) : "?"));
   });
 }

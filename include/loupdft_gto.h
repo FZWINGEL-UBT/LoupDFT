@@ -35,7 +35,9 @@ int ldft_gto_create_rs_on(int gpu, int nshell, const int* shell_int, const doubl
                           const double* aux_dbl, const double* aux_exps, const double* aux_coefs, const double* aux_c2s,
                           int naux, double omega, double arena_gib, ldft_gto** out);
 /* Multi-GPU full Coulomb dense DF + distributed XC grid + distributed COSX (PLAN.md section 15.1, stage D).
- * gpus: comma-separated GPU ordinals (e.g. "0,1,2,3" or "0,0" for single-card peer testing). */
+ * gpus: comma-separated GPU ordinals (e.g. "0,1,2,3" or "0,0" for single-card peer testing).
+ * NCCL/RCCL setup can overlap the metric. The backend query or first device collective
+ * waits for completion and reports any asynchronous initialization error. */
 int ldft_gto_create_mgpu(int nshell, const int* shell_int, const double* shell_dbl, const double* exps,
                          const double* coefs, const double* c2s, int nao, int nauxshell, const int* aux_int,
                          const double* aux_dbl, const double* aux_exps, const double* aux_coefs,

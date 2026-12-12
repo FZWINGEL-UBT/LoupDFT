@@ -3719,7 +3719,7 @@ immediately. `tools/mgpu_bench.py` completed all 9 runs across 1/2/4 GPUs (backe
   two reductions. Both runs propagated the originating error and a fresh group summed to 3 then 6.
   `make layers`, CUDA `sm_120`, HIP `gfx90a,gfx942,gfx1100` and `ldd -r` passed.
   No ROCm runtime, distinct-card placement, vendor all-gather or real scaling validation.
-- Each system owns its communicators until teardown, without a shared pool. All ranks rendezvous
+- Each system owns its communicators exclusively until teardown (idle reuse: §15.15). All ranks rendezvous
   before a single issuer submits all streams together and checks vendor status; a rank exception
   before submission wakes peers instead of stranding an unmatched operation. This is **not** fault
   tolerance: blocking InitAll, grouped launch, teardown or later stream waits can still stall on a
@@ -4203,6 +4203,43 @@ SCF/CPHF counts stayed 16/8 and 18/8, grid/precision switches 5/10 and 6/12.
 Across card counts maximum differences were 1.96e-11 Ha, 0.000039 ppm
 isotropic and 0.000373 ppm per shielding tensor component. These test
 parallel consistency, not accuracy against experiment.
+
+### 15.15. Multi-GPU initialization and repeated molecular shielding (12 Dec 2026)
+
+Molecular fits start NCCL/RCCL setup alongside basis and integral work. The first
+device collective or backend query waits for it. Plane-wave setup remains synchronous.
+Both paths can reuse one idle group after all rank streams have finished. GPU order
+must match. Live, aborted and unhealthy groups are not lent to another calculation.
+`release_cached_devices()` drains both caches and counts only devices as before.
+`LOUPDFT_DEVICE_POOL=0` disables retention. The peer path uses no vendor handles.
+
+PBE0/pcSseg-2, §15.9 timing boundary, four distinct A100-SXM4-40GB cards, NCCL 2.30.7.
+Seconds, medians of four new calculations per column, one process, water warm-up.
+A = `4baf9009b1`, B = new build with caches cleared, R = same build retaining
+idle resources. Order ABRRBA then RBAABR (ABBA then BAAB for A/B). No reuse of
+orbitals, grids or fitted integrals. NCCL INIT logs showed one initialization per
+rank for every A and B run and **none** for R. Teardown and explicit cache drains
+are outside these times. This compares fresh groups, not cold Python processes.
+
+| Molecule | GPUs | Setup A | Setup B | Setup R | Full A | Full B | Full R |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Alanine | 2 | 0.438 | 0.444 | 0.190 | 0.830 | 0.835 | 0.568 |
+| Alanine | 4 | 1.145 | 1.397 | 0.264 | 1.482 | 1.748 | 0.653 |
+| Ala4 | 4 | 2.294 | 1.548 | 1.032 | 4.857 | 4.161 | 3.828 |
+
+Ala4 elapsed time fell 14.3% with a fresh group (13.0%, 18.0% by order)
+and 21.2% with reuse (19.2%, 25.1%). Setup savings did not all carry through:
+SCF medians were 1.404, 1.431 and 1.624 s. Vendor initialization itself varied
+between runs; these are workflow differences, not isolated overlap speedups.
+Fresh four-card alanine regressed 18.0%, including a 5.13 s solve; prefer one
+card for small one-off calculations. Compare within this node, not to the
+80 GB node in §15.14.
+
+At each card count, energies, isotropic shieldings and all components of the
+total, diamagnetic and paramagnetic tensors matched exactly across A/B/R.
+SCF/CPHF counts stayed 16/8 (alanine) and 18/8 (Ala4). Across two and four
+cards, alanine differed by at most 2.28e-13 Ha and 0.000053 ppm per tensor
+component. RCCL was compile-checked only.
 
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 

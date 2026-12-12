@@ -229,6 +229,13 @@ and 3.52 s on four. One GPU was fastest for alanine (0.58 s).
 See `PLAN.md` §15.14 for the comparison protocol and numerical agreement.
 
 Set `LOUPDFT_NCCL=1` to require NCCL (RCCL on AMD) or `LOUPDFT_NCCL=0` to use peer copies.
+For repeated calculations, release the previous system or fit and keep the same GPU
+order in the same process. LoupDFT keeps at most one idle communicator group by
+default. Live systems never share it. `loupdft.release_cached_devices()` frees it
+along with idle devices. Set `LOUPDFT_DEVICE_POOL=0` before startup to disable both caches.
+
+Molecular fits can overlap new communicator setup with integral work. The benchmarks
+below explicitly clear caches between solves, so they measure fresh groups, not reuse.
 Measure the actual system: setup and communication can outweigh the savings. For example:
 
     PYTHONPATH="$PWD:$PWD/tests" python tools/mgpu_bench.py run.json --gpus 1,2,4 --cases si216_gamma,si64_k,quartz_nmr
@@ -236,7 +243,7 @@ Measure the actual system: setup and communication can outweigh the savings. For
 
     PYTHONPATH="$PWD:$PWD/tests" python tools/mgpu_bench.py molecular.json --gpus 1,2,4 --cases ala4_df
 
-See `PLAN.md` §§15.4–15.14 for measurements and accuracy checks.
+See `PLAN.md` §§15.4–15.15 for measurements and accuracy checks, including repeated solves.
 
 ### Cold r²SCAN starts on displaced Si216
 

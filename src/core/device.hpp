@@ -39,6 +39,7 @@ class Device {
   // environment turns the pool off. Small cells on leto (RTX 4000 Ada): building a system 11.9 -> 3.1 ms
   // (Si2, 4x4x4 k), 14.9 -> 6.3 ms (water, 12 Bohr box), freeing it 1.2 -> 0.02 ms; labels of 24 small cells
   // from four host threads 13.9 -> 16.4 cells/s (29 Nov 2026, with the bucket-sorted spheres of gsphere).
+  static bool pool_enabled();
   static Device* acquire(std::size_t arena_bytes);
   static void release(Device* d);
   // Destroys every pooled device (frees their memory); returns how many there were.

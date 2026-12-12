@@ -1,4 +1,5 @@
 #include "api/guard.hpp"
+#include "core/comm.hpp"
 #include "core/device.hpp"
 
 #include <cstdlib>
@@ -38,7 +39,10 @@ const char* ldft_host_lapack(void) {
   return path.c_str();
 }
 
-int ldft_release_cached_devices(void) { return ldft::Device::drain_pool(); }
+int ldft_release_cached_devices(void) {
+  ldft::Comm::release_cached_group();
+  return ldft::Device::drain_pool();
+}
 int ldft_cached_devices(void) { return ldft::Device::pooled(); }
 
 }  // extern "C"

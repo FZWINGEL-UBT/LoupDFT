@@ -4,7 +4,7 @@
 // collective below is called by all ranks of the group, in the same order and with matching sizes; it
 // returns the same bits to every recipient (sums are taken in rank order or by NCCL/RCCL).
 //
-// Device data go through NCCL (CUDA) or RCCL (ROCm), opened with dlopen at the first device collective
+// Device data go through NCCL (CUDA) or RCCL (ROCm), opened with dlopen at device setup
 // when every rank has a GPU of its own (LOUPDFT_NCCL=0: never), or else through peer copies
 // (gpuMemcpyPeerAsync; peer access is enabled where the devices allow it): a reduce-scatter in rank order
 // and an all-gather. Several ranks on one GPU take the peer path: that is how a multi-GPU run is tested on
@@ -43,8 +43,12 @@ class Comm {
   int size() const;
   // This rank's device, before its first device collective (from the rank's thread).
   void attach(Device& dev);
-  // Eagerly initialise the group's exclusive NCCL/RCCL handles or peer access; idempotent.
-  void setup_device();
+  // Collective. With overlap, start vendor initialization now and join it
+  // at the first device collective or backend query. Peer setup is synchronous.
+  void setup_device(bool overlap = false);
+  // Owner only, after every rank stream has completed successfully and no more calls can follow.
+  void retire_device_group();
+  static void release_cached_group();
   Device* device() const { return dev_; }
 
   void barrier();

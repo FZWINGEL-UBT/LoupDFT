@@ -510,7 +510,9 @@ GtoMgpu::GtoMgpu(std::vector<int> gpus, HostBasis orb, HostBasis aux, double are
       if (mode == 3) rk.dev->calibrate_gemm_emulation();
     }
     rk.comm->attach(*rk.dev);
-    rk.comm->setup_device();
+    // The basis upload, metric, host factorization and first raw integral block
+    // need no collective. Only the first gather needs the vendor handles.
+    rk.comm->setup_device(true);
     rk.init_basis(orb_h_, aux_h_);
   });
 }
@@ -524,6 +526,7 @@ GtoMgpu::~GtoMgpu() {
           rk.comm->abort("GTO rank stream failed during teardown");
         rk.release_gpu();
       });
+      comms_.front()->retire_device_group();
     } catch (...) {
     }
   }

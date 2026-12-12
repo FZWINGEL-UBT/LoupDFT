@@ -160,6 +160,42 @@ def test_group_setup_failure_releases_devices(monkeypatch):
     np.testing.assert_allclose(fit.get_j(dm), ref.get_j(dm), atol=1e-10, rtol=1e-10)
 
 
+def test_group_reuse_respects_order_backend_and_live_fits(monkeypatch):
+    from loupdft import release_cached_devices
+
+    mol, aux = _mol_and_aux(H2O_SYM, H2O_POS)
+    ids = parse_gpus(G2)
+    dm = np.eye(mol.nao)
+    ref = DensityFit(mol, aux, gpus=[ids[0]]).get_j(dm)
+
+    def verify(fit):
+        np.testing.assert_allclose(fit.get_j(dm), ref, atol=1e-10, rtol=1e-10)
+
+    release_cached_devices()
+    try:
+        # A second live fit must not borrow the first one's handles. Retire
+        # the second, then change the rank order without touching the first.
+        active = DensityFit(mol, aux, gpus=ids)
+        verify(DensityFit(mol, aux, gpus=ids))
+        verify(DensityFit(mol, aux, gpus=ids[::-1]))
+        verify(DensityFit(mol, aux, gpus=ids))
+        with monkeypatch.context() as mp:
+            mp.setenv("LOUPDFT_NCCL", "0")
+            peer = DensityFit(mol, aux, gpus=ids)
+            assert peer.mgpu_backend == "peer"
+            verify(peer)
+        again = DensityFit(mol, aux, gpus=ids)
+        assert again.mgpu_backend == active.mgpu_backend
+        verify(again)
+        del again
+        release_cached_devices()
+        verify(active)
+        verify(DensityFit(mol, aux, gpus=ids))
+        del active
+    finally:
+        release_cached_devices()
+
+
 def _mol_and_aux(syms, pos, basis="def2-svp", auxbasis="def2-universal-jkfit"):
     mol = gto.M(atom=[(s, tuple(p)) for s, p in zip(syms, pos)], basis=basis, unit="Angstrom", verbose=0)
     aux = df.addons.make_auxmol(mol, auxbasis)
