@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <map>
 
 #include "core/error.hpp"
@@ -37,7 +38,8 @@ bool build_time_key(const std::string& key) {
                                       "fft_prune", "fft_fused", "sym_orbits", "xc_orbits", "rho_real_fft", "table_cache", "search_metric",
                                       "conj_reuse", "tail_metric", "tail_gram", "fft_coop", "tail_rot",
                                       "tail_ortho", "paw_device", "paw_device_share", "rs_projectors", "rs_mask", "hubbard_projectors", "nmr",
-                                      "gpus", "ngpu", "gpu_split", "gpu_split_rows"};
+                                      "gpus", "ngpu", "gpu_split", "gpu_split_rows",
+                                      "dipole_correction", "dipole_emaxpos", "dipole_eopreg", "dipole_eamp", "coulomb_truncation"};
   for (const char* n : names)
     if (key == n) return true;
   return key.rfind("hubbard_u:", 0) == 0 || key.rfind("hubbard_shell:", 0) == 0;
@@ -58,6 +60,18 @@ void System::set_d(const std::string& key, double v) {
   else if (key == "paw_device_share") params.paw_device_share = v;
   else if (key == "rs_projectors") params.rs_projectors = v;
   else if (key == "rs_mask") params.rs_mask = v;
+  else if (key == "dipole_emaxpos") {
+    LDFT_REQUIRE(std::isfinite(v) && v < 1.0, "dipole_emaxpos must be in [0, 1) or negative for 'auto'");
+    params.dipole_emaxpos = v;
+  }
+  else if (key == "dipole_eopreg") {
+    LDFT_REQUIRE(std::isfinite(v) && v > 0.0 && v < 1.0, "dipole_eopreg must lie strictly in (0, 1)");
+    params.dipole_eopreg = v;
+  }
+  else if (key == "dipole_eamp") {
+    LDFT_REQUIRE(std::isfinite(v), "dipole_eamp must be finite");
+    params.dipole_eamp = v;
+  }
   else if (key == "mgga_vtau_floor") {
     params.mgga_vtau_floor = v;
     if (potential) potential->xc().set_vtau_floor(v < -1e10 ? -1e300 : v);
@@ -243,6 +257,10 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "seed") params.scf.seed = static_cast<unsigned>(v);
   else if (key == "verbose") params.scf.verbose = v != 0;
   else if (key == "nspin") params.nspin = v;
+  else if (key == "dipole_correction") {
+    LDFT_REQUIRE(v == 0 || v == 1, "dipole_correction must be 0 or 1");
+    params.dipole_correction = v;
+  }
   else set_d(key, static_cast<double>(v));  // a whole number for a real parameter (mix_kerker_q0=0)
 }
 
@@ -269,6 +287,18 @@ void System::set_s(const std::string& key, const std::string& v) {
     LDFT_REQUIRE(v == "atomic" || v == "ortho-atomic",
                  "hubbard_projectors must be 'atomic' or 'ortho-atomic', not '" << v << "'");
     hubbard_projectors = v;
+  }
+  else if (key == "dipole_emaxpos") {
+    std::string low = v;
+    for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    LDFT_REQUIRE(low == "auto", "dipole_emaxpos string value must be 'auto', not '" << v << "'");
+    params.dipole_emaxpos = -1.0;
+  }
+  else if (key == "coulomb_truncation") {
+    std::string low = v;
+    for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    LDFT_REQUIRE(low == "none" || low == "2d", "coulomb_truncation must be 'none' or '2d', not '" << v << "'");
+    params.coulomb_truncation = low;
   }
   else LDFT_FAIL("unknown string parameter '" << key << "'");
 }
@@ -372,6 +402,17 @@ std::size_t System::estimate_arena_bytes() const {
     // exists: 1.2 GiB of a symmetric Si64's reservation; seventh external review.)
     bytes += std::max(4.0 * n + 12.0 * ng + 60.0 * symmetry.nops() + 16.0 * nspin * ng, 24.0 * ng + 4.0) + 2048.0;
   }
+  {
+    const bool coulomb_2d_on = params.coulomb_truncation == "2d";
+    const bool dipole_active = params.dipole_correction != 0 || std::fabs(params.dipole_eamp) > 0.0;
+    if (coulomb_2d_on) bytes += static_cast<double>(Coulomb2D::arena_bytes(*basis));
+    if (dipole_active) {
+      const std::size_t n3 = static_cast<std::size_t>(basis->fft_dims()[2]);
+      const std::size_t one = ((n3 * sizeof(double)) + 255) & ~std::size_t(255);
+      bytes += static_cast<double>(2 * one + 512);
+    }
+    if (coulomb_2d_on || dipole_active) bytes += n * 8.0;  // transient v_elstat for planar averages
+  }
   if (params.nmr != 0) {
     // NMR (derived/nmr.cu): per k-point the eigensolver's blocks at k + q, nine first-order blocks of the
     // occupied states, the k + q projector tables (KB and GIPAW); the q = 0 response kept as start vectors;
@@ -397,7 +438,11 @@ Symmetry System::invariant_operations() const {
   const bool at_gamma = kfrac.size() == 1 && kfrac[0][0] == 0.0 && kfrac[0][1] == 0.0 && kfrac[0][2] == 0.0;
   if (!have_kmesh && !at_gamma)  // the identity, with its atom map
     return Symmetry::from_ops(lat, atom_species, atom_frac, {SymOp{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}, {0.0, 0.0, 0.0}}});
-  Symmetry s = Symmetry::find(lat, atom_species, atom_frac).grid_compatible(basis->fft_dims());
+  Symmetry s = Symmetry::find(lat, atom_species, atom_frac);
+  const bool dipole_active = params.dipole_correction != 0 || std::fabs(params.dipole_eamp) > 0.0;
+  if (dipole_active) s = s.dipole_compatible(2);
+  else if (params.coulomb_truncation == "2d") s = s.coulomb_2d_compatible(2);
+  s = s.grid_compatible(basis->fft_dims());
   if (basis_w) s = s.grid_compatible(basis_w->fft_dims());
   if (have_kmesh) s = s.mesh_compatible(kmesh, kshift, true);
   return s;
@@ -491,14 +536,14 @@ std::vector<double> System::own_channels(const std::vector<double>& v, int per) 
 
 void System::reduce_terms(ForceTerms& f) {
   if (!kpar()) return;
-  for (auto* v : {&f.ewald, &f.local, &f.core, &f.nonlocal, &f.hubbard, &f.augmentation, &f.total})
+  for (auto* v : {&f.ewald, &f.local, &f.core, &f.nonlocal, &f.hubbard, &f.augmentation, &f.dipole, &f.total})
     if (!v->empty()) comm->allreduce(&(*v)[0][0], 3 * v->size());
 }
 
 void System::reduce_terms(StressTerms& t) {
   if (!kpar()) return;
   for (auto* m : {&t.kinetic, &t.hartree, &t.local, &t.xc, &t.core, &t.nonlocal, &t.hubbard, &t.augmentation,
-                  &t.ewald, &t.total})
+                  &t.ewald, &t.dipole, &t.total})
     comm->allreduce(&m->m[0][0], 9);
 }
 
@@ -534,10 +579,18 @@ void System::commit_rank() {
   LDFT_REQUIRE(!atom_species.empty(), "no atoms set");
   LDFT_REQUIRE(params.ecut > 0.0, "no plane-wave cutoff set (ecut)");
   LDFT_REQUIRE(params.nspin == 1 || params.nspin == 2, "nspin must be 1 or 2");
+  const bool coulomb_2d_on = params.coulomb_truncation == "2d";
+  const bool dipole_active = params.dipole_correction != 0 || std::fabs(params.dipole_eamp) > 0.0;
+  LDFT_REQUIRE(!(coulomb_2d_on && params.dipole_correction != 0),
+               "dipole_correction and coulomb_truncation='2d' cannot both be enabled (double-counts dipole removal)");
   lat = Lattice(cell);
   bool with_u = false;
   for (double u : hubbard_u) with_u = with_u || u != 0.0;
   symmetry = use_symmetry ? Symmetry::find(lat, atom_species, atom_frac) : Symmetry();
+  if (use_symmetry) {
+    if (dipole_active) symmetry = symmetry.dipole_compatible(2);
+    else if (coulomb_2d_on) symmetry = symmetry.coulomb_2d_compatible(2);
+  }
   ultrasoft = false;
   for (int a = 0; a < natoms(); ++a)
     if (atom_species[a] >= 0 && atom_species[a] < static_cast<int>(species.size()))
@@ -592,11 +645,17 @@ void System::commit_rank() {
   }
   atom_cart.clear();
   nelec = 0.0;
+  double z_ion_total = 0.0;
   for (int a = 0; a < natoms(); ++a) {
     LDFT_REQUIRE(atom_species[a] >= 0 && atom_species[a] < static_cast<int>(species.size()),
                  "atom " << a << " names species " << atom_species[a] << " which was not added");
     atom_cart.push_back(lat.frac_to_cart(atom_frac[a]));
     nelec += species[atom_species[a]].zval;
+    z_ion_total += species[atom_species[a]].zval;
+  }
+  if (coulomb_2d_on || dipole_active) {
+    LDFT_REQUIRE(std::fabs(nelec - z_ion_total) < 1e-9,
+                 "slab electrostatics (dipole correction / 2D Coulomb truncation) requires a neutral cell");
   }
   Lattice blat;
   if (have_basis_cell) blat = Lattice(basis_cell);
@@ -687,7 +746,21 @@ void System::commit_rank() {
   fft = std::make_unique<Fft3d>(*dev, basis->fft_dims()[0], basis->fft_dims()[1], basis->fft_dims()[2],
                                 std::max(batch, 3));
   grid = std::make_unique<RhoGrid>(*dev, *basis, *fft, params.rho_real_fft != 0);
-  ions = std::make_unique<IonicFields>(*dev, *grid, *tables);
+  coulomb_2d.reset();
+  dipole.reset();
+  if (coulomb_2d_on) {
+    coulomb_2d = std::make_unique<Coulomb2D>(*dev, *basis);
+    coulomb_2d->validate_atoms(*atoms, *tables);
+  }
+  if (dipole_active) {
+    DipoleOptions dopt;
+    dopt.dipfield = params.dipole_correction != 0;
+    dopt.emaxpos = params.dipole_emaxpos;
+    dopt.eopreg = params.dipole_eopreg;
+    dopt.eamp = params.dipole_eamp;
+    dipole = std::make_unique<DipoleCorrection>(*dev, *grid, *atoms, *tables, dopt, &species);
+  }
+  ions = std::make_unique<IonicFields>(*dev, *grid, *tables, coulomb_2d.get());
   ions->set_core_tau(params.mgga_core_tau != 0);
   if (xc_is_mgga(xc_id) && params.mgga_core_tau != 0) {
     // A model core's tau needs more Fourier components than its charge (PLAN.md 5): say so where the density
@@ -709,7 +782,8 @@ void System::commit_rank() {
     }
   }
   ions->update(*atoms);
-  potential = std::make_unique<EffectivePotential>(*dev, *grid, *ions, xc_id, params.nspin);
+  potential =
+      std::make_unique<EffectivePotential>(*dev, *grid, *ions, xc_id, params.nspin, coulomb_2d.get(), dipole.get());
   if (params.xc_orbits) potential->xc().set_orbits(symmetry);
   potential->xc().set_vtau_floor(params.mgga_vtau_floor < -1e10 ? -1e300 : params.mgga_vtau_floor);
   potential->xc().set_alpha_reg(params.mgga_alpha_reg > 0);  // (ultrasoft and PAW: on below, whatever it says)
@@ -898,6 +972,19 @@ void System::adopt(System& src) {
                "adopt: the systems differ in their Hubbard shells");
   for (std::size_t i = 0; i < species.size(); ++i)
     LDFT_REQUIRE(species[i].path == src.species[i].path, "adopt: different pseudopotentials");
+  {
+    bool emax_ok = static_cast<bool>(dipole) == static_cast<bool>(src.dipole);
+    if (emax_ok && dipole) {
+      double de = dipole->emaxpos_used() - src.dipole->emaxpos_used();
+      de -= std::round(de);
+      emax_ok = std::fabs(de) < 1e-9;
+    }
+    LDFT_REQUIRE(params.coulomb_truncation == src.params.coulomb_truncation &&
+                     params.dipole_correction == src.params.dipole_correction &&
+                     std::fabs(params.dipole_eopreg - src.params.dipole_eopreg) < 1e-12 &&
+                     std::fabs(params.dipole_eamp - src.params.dipole_eamp) < 1e-12 && emax_ok,
+                 "adopt: the systems differ in slab electrostatics (coulomb_truncation or dipole settings)");
+  }
   LDFT_REQUIRE(!gamma_real || src.gamma_real, "adopt: real wavefunctions cannot start from complex ones");
   const PwBasis& a = src.scf_ham().basis();
   const PwBasis& b = scf_ham().basis();
@@ -1123,13 +1210,15 @@ void System::derivatives_rank(bool want_forces, bool want_stress) {
     dev->upload(d_eps, eps.data(), eps.size() * sizeof(double));
     UltrasoftState us{augmentation.get(), veff, &bec, d_eps};
     if (want_forces) {
-      if (!forces) forces = std::make_unique<Forces>(*dev, *grid, *ions, *potential, scf_ham(), *atoms, *tables);
+      if (!forces)
+        forces = std::make_unique<Forces>(*dev, *grid, *ions, *potential, scf_ham(), *atoms, *tables, dipole.get());
       forces->set_waves_only(kpar() && comm->rank() > 0);
       last_forces = forces->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau(), &us);
       reduce_terms(last_forces);
     }
     if (want_stress) {
-      if (!stress) stress = std::make_unique<Stress>(*dev, *grid, *ions, *potential, scf_ham(), *atoms, *tables);
+      if (!stress)
+        stress = std::make_unique<Stress>(*dev, *grid, *ions, *potential, scf_ham(), *atoms, *tables, dipole.get());
       stress->set_waves_only(kpar() && comm->rank() > 0);
       last_stress =
           stress->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau(), nullptr, &us);
@@ -1140,12 +1229,12 @@ void System::derivatives_rank(bool want_forces, bool want_stress) {
     if (symmetry.nops() > 1) {
       if (want_forces)
         for (auto* f : {&last_forces.ewald, &last_forces.local, &last_forces.core, &last_forces.nonlocal,
-                        &last_forces.hubbard, &last_forces.augmentation, &last_forces.total})
+                        &last_forces.hubbard, &last_forces.augmentation, &last_forces.dipole, &last_forces.total})
           symmetry.symmetrize_forces(lat, *f);
       if (want_stress)
         for (auto* m : {&last_stress.kinetic, &last_stress.hartree, &last_stress.local, &last_stress.xc,
                         &last_stress.core, &last_stress.nonlocal, &last_stress.hubbard, &last_stress.augmentation,
-                        &last_stress.ewald, &last_stress.total})
+                        &last_stress.ewald, &last_stress.dipole, &last_stress.total})
           symmetry.symmetrize_tensor(lat, *m);
     }
     return;
@@ -1169,13 +1258,13 @@ void System::derivatives_rank(bool want_forces, bool want_stress) {
     // real wavefunctions: forces and stress come directly from the half sphere (their sums over it with the
     // scaled coefficients are the full-sphere sums; a single complete k-point needs no symmetry operations)
     if (want_forces) {
-      Forces f(*dev, *grid, *ions, *potential, *ham_g, *atoms, *tables);
+      Forces f(*dev, *grid, *ions, *potential, *ham_g, *atoms, *tables, dipole.get());
       f.set_single_adjoints(single_adjoints);
       last_forces = f.compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau(),
                               nullptr, share);
     }
     if (want_stress) {
-      Stress s(*dev, *grid, *ions, *potential, *ham_g, *atoms, *tables);
+      Stress s(*dev, *grid, *ions, *potential, *ham_g, *atoms, *tables, dipole.get());
       last_stress = s.compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(), scf_driver->tau(),
                               share);
     }
@@ -1184,7 +1273,7 @@ void System::derivatives_rank(bool want_forces, bool want_stress) {
   }
   // sums over the irreducible k-points are completed by the crystal's operations
   if (want_forces) {
-    if (!forces) forces = std::make_unique<Forces>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
+    if (!forces) forces = std::make_unique<Forces>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables, dipole.get());
     forces->set_single_adjoints(single_adjoints);
     forces->set_waves_only(kpar() && comm->rank() > 0);
     last_forces = forces->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(),
@@ -1192,11 +1281,11 @@ void System::derivatives_rank(bool want_forces, bool want_stress) {
     reduce_terms(last_forces);
     if (symmetry.nops() > 1)
       for (auto* f : {&last_forces.ewald, &last_forces.local, &last_forces.core, &last_forces.nonlocal,
-                      &last_forces.hubbard, &last_forces.total})
+                      &last_forces.hubbard, &last_forces.dipole, &last_forces.total})
         symmetry.symmetrize_forces(lat, *f);
   }
   if (want_stress) {
-    if (!stress) stress = std::make_unique<Stress>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables);
+    if (!stress) stress = std::make_unique<Stress>(*dev, *grid, *ions, *potential, *ham, *atoms, *tables, dipole.get());
     stress->set_waves_only(kpar() && comm->rank() > 0);
     last_stress = stress->compute(davidson->psi(), scf_driver->d_weights(), nbands, scf_driver->rho(),
                                   scf_driver->tau(), share);
@@ -1204,7 +1293,7 @@ void System::derivatives_rank(bool want_forces, bool want_stress) {
     if (symmetry.nops() > 1)
       for (auto* m : {&last_stress.kinetic, &last_stress.hartree, &last_stress.local, &last_stress.xc,
                       &last_stress.core, &last_stress.nonlocal, &last_stress.hubbard, &last_stress.ewald,
-                      &last_stress.total})
+                      &last_stress.dipole, &last_stress.total})
         symmetry.symmetrize_tensor(lat, *m);
   }
 }
@@ -1239,6 +1328,14 @@ void System::set_positions_rank(const std::vector<Vec3>& frac) {
   LDFT_REQUIRE(moved.remap(lat, atom_species, frac),
                "set_positions: the " << symmetry.nops() << " symmetry operations in use do not all map the new "
                                         "positions onto themselves; build a new system for them");
+  // Validate slab electrostatics BEFORE mutating state (strong exception safety if an atom enters the frozen
+  // sawtooth jump region or exceeds the 2D truncation half-cell).
+  if (coulomb_2d || dipole) {
+    ArenaScope check_scope(dev->arena());
+    AtomList cand(*dev, lat, atom_species, frac);
+    if (coulomb_2d) coulomb_2d->validate_atoms(cand, *tables);
+    if (dipole) dipole->update_ions(cand, *tables, &species);
+  }
   {
     ScopedTimer t(*dev, "move: density history");
     scf_driver->before_move(extrapolate_waves(), params.scf.restart_xl);
@@ -1348,6 +1445,8 @@ i64 System::get_i(const std::string& key) const {
     return f64 && w.coop<double>() ? 2 : f32 && w.coop<float>() ? 1 : 0;
   }
   if (key == "ultrasoft") return ultrasoft ? 1 : 0;
+  if (key == "dipole_correction") return params.dipole_correction != 0 ? 1 : 0;
+  if (key == "coulomb_2d") return coulomb_2d ? 1 : 0;
   // 1: the single-precision SCF steps take the PAW one-centre terms in single precision (paw_single)
   if (key == "paw_single") return paw && paw->single_ok() ? 1 : 0;
   if (key == "fft_batch") return wfft->batch();
@@ -1385,6 +1484,18 @@ double System::get_d(const std::string& key) const {
   if (key == "e_local") return last_scf.e_local;
   if (key == "e_ewald") return last_scf.e_ewald;
   if (key == "e_hubbard") return last_scf.e_hubbard;
+  if (key == "e_dipole") return last_scf.e_dipole;
+  if (key == "dipole") return last_scf.dipole;
+  if (key == "dipole_el") return last_scf.dipole_el;
+  if (key == "dipole_ion") return last_scf.dipole_ion;
+  if (key == "dipole_field") return last_scf.dipole_field;
+  if (key == "dipole_emaxpos_used") return dipole ? dipole->emaxpos_used() : std::numeric_limits<double>::quiet_NaN();
+  if (key == "v_vac_low") return last_scf.v_vac_low;
+  if (key == "v_vac_high") return last_scf.v_vac_high;
+  if (key == "work_function_low") return last_scf.work_function_low;
+  if (key == "work_function_high") return last_scf.work_function_high;
+  if (key == "dipole_jump_charge") return last_scf.dipole_jump_charge;
+  if (key == "vacuum_slope") return last_scf.vacuum_slope;
   if (key == "aug_charge") return last_scf.aug_charge;
   if (key == "e_paw") return last_scf.e_paw;
   if (key == "e_paw_hartree_ae") return last_scf.paw.hartree_ae;
@@ -1493,8 +1604,27 @@ void System::get_array(const std::string& name, int index, void* buf, i64 bytes)
   if (name == "forces_nonlocal") return vec3s(last_forces.nonlocal);
   if (name == "forces_hubbard") return vec3s(last_forces.hubbard);
   if (name == "forces_augmentation") return vec3s(last_forces.augmentation);
+  if (name == "forces_dipole") return vec3s(last_forces.dipole);
   if (name == "stress_hubbard") return mat3(last_stress.hubbard);
   if (name == "stress_augmentation") return mat3(last_stress.augmentation);
+  if (name == "stress_dipole") return mat3(last_stress.dipole);
+  if (name == "v_elstat_planar") {
+    if (!last_scf.v_elstat_planar.empty()) return copy_host(last_scf.v_elstat_planar, buf, bytes, name);
+    LDFT_REQUIRE(last_scf.iterations > 0, "run the SCF before asking for v_elstat_planar");
+    ArenaScope scope(dev->arena());
+    double* v_elstat = dev->arena().alloc<double>(basis->nfft());
+    potential->electrostatic_potential(scf_driver->rho(), v_elstat);
+    std::vector<double> planar;
+    DipoleCorrection::planar_average_z(*dev, *grid, v_elstat, 1, false, planar);
+    return copy_host(planar, buf, bytes, name);
+  }
+  if (name == "rho_planar") {
+    if (!last_scf.rho_planar.empty()) return copy_host(last_scf.rho_planar, buf, bytes, name);
+    LDFT_REQUIRE(last_scf.iterations > 0, "run the SCF before asking for rho_planar");
+    std::vector<double> planar;
+    DipoleCorrection::planar_average_z(*dev, *grid, scf_driver->rho(), params.nspin, true, planar);
+    return copy_host(planar, buf, bytes, name);
+  }
   if (name == "hubbard_ns") return copy_host(last_scf.hubbard_ns, buf, bytes, name);
   if (name == "stress") return mat3(last_stress.total);
   if (name.rfind("nmr_", 0) == 0) {

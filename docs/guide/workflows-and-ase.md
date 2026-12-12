@@ -53,7 +53,19 @@ atoms.calc.close()           # release GPU arena explicitly when finished
 | `reuse` | `True` | Keep `System` and electronic state across moves (`False` always starts cold) |
 | `adopt_strain` | `0.005` | Max strain element for automatic `System.adopt` (`0` disables) |
 | `fold` | `False` | Detect exact supercell repeats and solve via the primitive motif (`loupdft.folding`) |
+| `dipole_correction` | `False` | Enable self-consistent Neugebauer–Scheffler $z$-dipole correction (requires $\mathbf{a}_1,\mathbf{a}_2$ in $xy$-plane, $\mathbf{a}_3 = (0,0,L_z)$) |
+| `dipole_emaxpos` | `"auto"` | Fractional $z$ start of sawtooth turnaround ramp (`"auto"` or float in $[0, 1)$) |
+| `dipole_eopreg` | `0.1` | Fractional width of sawtooth turnaround ramp in $(0, 1)$ |
+| `dipole_eamp` | `0.0` | External electric field along $+z$ in **V/Å** (converted internally to Ha/Bohr) |
+| `coulomb_truncation` | `"none"` | `"none"` or `"2d"` (Sohier et al. 2017 2D Coulomb cutoff; incompatible with `dipole_correction=True`, compatible with bare `dipole_eamp != 0`) |
 | `scf` | `None` | Dictionary of additional raw engine parameters (in **Hartree atomic units**); automatically split into build-time and run-time keys via `split_params` |
+
+For asymmetric slabs, `LoupDFT` exposes helper methods in ASE units (**eV**, **Å**, **e·Å**, **V/Å**) after a calculation:
+
+- `calc.get_work_functions()` → `(phi_low_eV, phi_high_eV)` (`NaN` when `dipole_eamp != 0` or neither slab mode is active)
+- `calc.get_vacuum_levels()` → `(v_vac_low_eV, v_vac_high_eV)`
+- `calc.get_planar_potential()` → `{"z_angstrom", "z_frac", "v_elstat_eV", "rho"}`
+- `calc.get_dipole_z()` → scalar $z$-dipole moment in $e\cdot\text{Å}$ (and `atoms.get_dipole_moment()` / `calc.results["dipole"]` returns `[0, 0, dipole_z_eA]` when `dipole_correction=True` or `dipole_eamp != 0`)
 
 ## D3(BJ) dispersion (`loupdft.dispersion`)
 
@@ -119,7 +131,7 @@ print(f"C11={c['C11_GPa']:.2f} GPa, C12={c['C12_GPa']:.2f} GPa, "
 print("Cubic symmetry residual (Ha/Bohr^3):", c["residual"])
 ```
 
-Note that `elastic` keeps fractional coordinates fixed (clamped-ion constants, no internal ionic relaxation) and evaluates constants about the given cell (including any nonzero background pressure). Conversion constant: `elastic.GPA = 29421.02648438959` ($\text{GPa}$ per $\text{Ha}/\text{Bohr}^3$).
+Note that `elastic` keeps fractional coordinates fixed (clamped-ion constants, no internal ionic relaxation) and evaluates constants about the given cell (including any nonzero background pressure). Conversion constant: `elastic.GPA = 29421.02648438959` ($\text{GPa}$ per $\text{Ha}/\text{Bohr}^3$). When `dipole_correction=True`, `dipole_eamp != 0`, or `coulomb_truncation="2d"` is set, `elastic.stiffness()` and `elastic.cubic()` refuse out-of-plane shear strains (`yz`, `xz`) that tilt $\mathbf{a}_3$ off $z$.
 
 ## Supercell k-point folding (`loupdft.folding`)
 
@@ -145,6 +157,7 @@ You can also inspect motifs manually with `f = folding.find(st, tol=1e-8)` (retu
     - Do not use `fold=True` for spontaneous symmetry-breaking states in cells of identical species (e.g., antiferromagnetism without distinct species labels, charge-density waves, Jahn–Teller / polaron localization).
     - Without smearing, the motif fills its lowest bands independently at every folded k-point whereas the supercell fills its lowest states globally; these agree for insulators, but if bands overlap across folded k-points, provide a **smearing** so all k-points share one Fermi level.
     - Exact digit-for-digit agreement with the unfolded supercell holds on the repeated motif FFT grid `out["supercell_fft"]` (a supercell's own default FFT grid may be slightly coarser).
+    - With `dipole_correction=True`, `dipole_eamp != 0`, or `coulomb_truncation="2d"`, folding only allows **in-plane** ($x, y$) repeats; repeats along $z$ are rejected (returning `copies == 1` in `LoupDFT(..., fold=True)`).
 
 ## Concurrent multi-cell GPU labeling (`loupdft.concurrent`)
 

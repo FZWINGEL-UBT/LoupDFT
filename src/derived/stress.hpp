@@ -15,6 +15,7 @@
 #include "core/mat3.hpp"
 #include "crystal/atom_list.hpp"
 #include "derived/shared_terms.hpp"
+#include "operators/dipole.hpp"
 #include "operators/effective_potential.hpp"
 #include "operators/hamiltonian.hpp"
 #include "operators/ionic_fields.hpp"
@@ -24,13 +25,13 @@
 namespace ldft {
 
 struct StressTerms {
-  Mat3 kinetic{}, hartree{}, local{}, xc{}, core{}, nonlocal{}, hubbard{}, augmentation{}, ewald{}, total{};
+  Mat3 kinetic{}, hartree{}, local{}, xc{}, core{}, nonlocal{}, hubbard{}, augmentation{}, ewald{}, dipole{}, total{};
 };
 
 class Stress {
  public:
   Stress(Device& dev, RhoGrid& grid, const IonicFields& ions, EffectivePotential& potential, const Hamiltonian& ham,
-         const AtomList& atoms, const SpeciesTables& tables);
+         const AtomList& atoms, const SpeciesTables& tables, const DipoleCorrection* dipole = nullptr);
 
   // share: the terms in common with the forces of the same state, when both are computed.
   // us: ultrasoft data sets (the projector term then carries (D - eps q) with the screened D, and the
@@ -52,6 +53,7 @@ class Stress {
   const Hamiltonian& ham_;
   const AtomList& atoms_;
   const SpeciesTables& tables_;
+  const DipoleCorrection* dipole_ = nullptr;
 };
 
 }  // namespace ldft

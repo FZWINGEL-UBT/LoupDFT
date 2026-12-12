@@ -259,6 +259,48 @@ Symmetry Symmetry::grid_compatible(const std::array<int, 3>& d) const {
   return out;
 }
 
+Symmetry Symmetry::dipole_compatible(int axis) const {
+  LDFT_REQUIRE(axis >= 0 && axis < 3, "dipole_compatible: axis must be 0, 1 or 2");
+  Symmetry out;
+  out.ops_.clear();
+  out.map_.clear();
+  for (std::size_t s = 0; s < ops_.size(); ++s) {
+    const SymOp& o = ops_[s];
+    bool ok = std::fabs(o.t[axis] - std::round(o.t[axis])) < 1e-6;
+    for (int j = 0; j < 3 && ok; ++j) {
+      const int want = (j == axis) ? 1 : 0;
+      if (o.w[axis][j] != want || o.w[j][axis] != want) ok = false;
+    }
+    if (ok) {
+      out.ops_.push_back(o);
+      if (s < map_.size()) out.map_.push_back(map_[s]);
+    }
+  }
+  LDFT_REQUIRE(!out.ops_.empty(), "no symmetry operation is compatible with the dipole axis (the identity is missing)");
+  return out;
+}
+
+Symmetry Symmetry::coulomb_2d_compatible(int axis) const {
+  LDFT_REQUIRE(axis >= 0 && axis < 3, "coulomb_2d_compatible: axis must be 0, 1 or 2");
+  Symmetry out;
+  out.ops_.clear();
+  out.map_.clear();
+  for (std::size_t s = 0; s < ops_.size(); ++s) {
+    const SymOp& o = ops_[s];
+    bool ok = (o.w[axis][axis] == 1 || o.w[axis][axis] == -1);
+    for (int j = 0; j < 3 && ok; ++j) {
+      if (j != axis && (o.w[axis][j] != 0 || o.w[j][axis] != 0)) ok = false;
+    }
+    if (ok) {
+      out.ops_.push_back(o);
+      if (s < map_.size()) out.map_.push_back(map_[s]);
+    }
+  }
+  LDFT_REQUIRE(!out.ops_.empty(),
+               "no symmetry operation is compatible with 2D Coulomb truncation (the identity is missing)");
+  return out;
+}
+
 Mat3 Symmetry::rotation(const Lattice& lat, int s) const {
   // R = A^T W A^-T
   Mat3 w;

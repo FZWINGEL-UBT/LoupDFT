@@ -252,7 +252,9 @@ void Augmentation::add_density(const std::vector<double>& bec, double* rho) {
   const i32 *half = d_half_, *neg = d_half_neg_;
   for (int s = 0; s < nspin_; ++s) {
     for (int a = 0; a < natoms; ++a) {
-      const int nh = nh_[atoms_.species()[a]];
+      const int sp = atoms_.species()[a];
+      if (!d_qg_[sp]) continue;
+      const int nh = nh_[sp];
       for (int i = 0; i < nh; ++i)
         for (int j = i; j < nh; ++j)
           packed[static_cast<std::size_t>(a) * npm + pair_index(i, j, nh)] =
@@ -405,7 +407,9 @@ void Augmentation::add_forces(const double* veff, const std::vector<double>& bec
   const double* gv = grid_.basis().d_rho_g();
   for (int s = 0; s < nspin_; ++s) {
     for (int a = 0; a < natoms; ++a) {
-      const int nh = nh_[atoms_.species()[a]];
+      const int sp = atoms_.species()[a];
+      if (!d_qg_[sp]) continue;
+      const int nh = nh_[sp];
       for (int i = 0; i < nh; ++i)
         for (int j = i; j < nh; ++j)
           packed[static_cast<std::size_t>(a) * npm + pair_index(i, j, nh)] =

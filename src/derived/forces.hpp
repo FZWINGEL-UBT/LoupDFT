@@ -22,6 +22,7 @@
 #include "crystal/atom_list.hpp"
 #include "derived/shared_terms.hpp"
 #include "operators/augmentation.hpp"
+#include "operators/dipole.hpp"
 #include "operators/effective_potential.hpp"
 #include "operators/hamiltonian.hpp"
 #include "operators/ionic_fields.hpp"
@@ -31,13 +32,13 @@
 namespace ldft {
 
 struct ForceTerms {
-  std::vector<Vec3> ewald, local, core, nonlocal, hubbard, augmentation, total;
+  std::vector<Vec3> ewald, local, core, nonlocal, hubbard, augmentation, dipole, total;
 };
 
 class Forces {
  public:
   Forces(Device& dev, RhoGrid& grid, const IonicFields& ions, EffectivePotential& potential, const Hamiltonian& ham,
-         const AtomList& atoms, const SpeciesTables& tables);
+         const AtomList& atoms, const SpeciesTables& tables, const DipoleCorrection* dipole = nullptr);
 
   // psi[nks][nband][npw_pad], weight[nks][nband] = w_k f, rho[nspin][nfft]: the converged state (device).
   // share: the terms in common with the stress of the same state, when both are computed.
@@ -60,6 +61,7 @@ class Forces {
   const Hamiltonian& ham_;
   const AtomList& atoms_;
   const SpeciesTables& tables_;
+  const DipoleCorrection* dipole_ = nullptr;
   bool single_adjoints_ = false;
   bool waves_only_ = false;
 };
