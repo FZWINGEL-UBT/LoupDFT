@@ -4029,6 +4029,47 @@ diamagnetic and paramagnetic checks against libcint include translated
 centres, Cartesian and spherical functions through h, and a finite Gaussian
 probe. These compare implementations, not accuracy against experiment.
 
+### 15.11. Molecular GIAO: distributed setup and SCF (12 Dec 2026)
+
+Same protocol and convergence criteria as §15.9, on one A100-SXM4-80GB
+node. The previous build (`adb74eecf4`) was remeasured on the same cards.
+Four-card figures are medians over four fresh runs per build, ABBA then
+BAAB. One and two cards are single observations. Seconds through isotropic
+shieldings, including grid, density fit and communicator setup:
+
+| Molecule | 1 GPU | 2 GPUs | 4 GPUs | 4 GPUs before |
+|---|---:|---:|---:|---:|
+| Alanine, 314 AOs | 1.172 | 0.829 | 0.896 | 0.977 |
+| Ala4, 1064 AOs | 15.699 | 7.417 | 5.331 | 7.025 |
+
+For Ala4 on four cards, setup plus SCF fell from 5.036 to 3.405 s
+(32.4%). The separate stage medians were 1.599→1.281 s for setup,
+3.437→2.131 s for SCF and 1.989→1.919 s for response. Stage medians
+need not sum to the median total. Host integrals and the initial density
+now overlap fitting on a fresh calculation; these timings count only
+exposed work. The complete calculation took 25.0% and 21.8% less time
+in the two orders. The 2.95× gain over one card includes this overlap
+and SCF optimizations, not just division of the same work across cards.
+Two cards used fewer GPU-seconds. On alanine four-card setup increased
+from 0.456 to 0.492 s, but SCF fell from 0.406 to 0.281 s.
+
+The grid preserves PySCF's point order, ownership and padding. Keep the
+same triangular solve for the auxiliary metric at every GPU count. An
+alternative combining unsorted points with direct triangular inversion
+missed the two-card Ala4 energy tolerance (1.18e-10 Ha). The accepted
+path shares the transformed occupied-orbital update between both exchange
+terms, reduces them together and evaluates the large SCF commutator on
+rank zero. No change to the precision switches or stopping criteria.
+
+All runs took 16 SCF cycles for alanine or 18 for Ala4 and eight CPHF
+iterations. Maximum differences versus one card: 6.83e-12 Ha, 0.000036 ppm
+isotropic and 0.000426 ppm per tensor component. At four cards, maximum
+change from the previous build was 3.64e-12 Ha and 0.000065 ppm per
+component. These bounds apply to the stated PBE0 protocol, not arbitrary
+auxiliary fits. In a separate alanine PBE grid-1 check forcing spectral
+fitting (`LOUPDFT_GTO_CHOLESKY_W=0`), one versus two peer ranks differed
+by 9.87e-10 Ha (previous build 9.85e-10 Ha).
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

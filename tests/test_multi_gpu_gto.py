@@ -221,6 +221,42 @@ def test_mgpu_df_operators_h2o(gpus, cholesky_w, monkeypatch):
     np.testing.assert_allclose(vk_m32, vk_r32, atol=5e-5, rtol=1e-4)
 
 
+def test_distributed_grid_preserves_point_order_and_owners():
+    from loupdft.gto_scf import _build_distributed_grid
+
+    mol, _ = _mol_and_aux(H2O_SYM, H2O_POS)
+    ref, grid = dft.gen_grid.Grids(mol), dft.gen_grid.Grids(mol)
+    ref.alignment = grid.alignment = 256
+    ref.level = grid.level = 1
+    ref.build()
+    _build_distributed_grid(grid)
+    for name in ("coords", "weights", "atm_idx", "quadrature_weights"):
+        np.testing.assert_array_equal(getattr(grid, name), getattr(ref, name))
+
+
+def test_mgpu_incremental_exchange_and_scf_residual(monkeypatch):
+    # Partial auxiliary blocks, a reused right factor and an asymmetric XC hook's Fock.
+    monkeypatch.setenv("LOUPDFT_GTO_UNPACK_MB", "0.15")
+    mol, aux = _mol_and_aux(H2O_SYM, H2O_POS)
+    fit = DensityFit(mol, aux, gpus=G2)
+    rng = np.random.default_rng(42)
+    co = rng.normal(size=(mol.nao, mol.nelectron // 2))
+    fit.set_k_right(co)
+    np.testing.assert_allclose(fit.get_k_right([co])[0], fit.get_k_factors(co), atol=1e-10, rtol=1e-10)
+    delta = rng.normal(size=co.shape) * 1e-4
+    fit.set_k_single(True)
+    cross = fit.get_k_right([delta])[0]
+    expected = cross + cross.T + fit.get_k_factors(delta)
+    fit.set_k_single(False)
+    np.testing.assert_allclose(fit._exchange_delta(delta), expected, atol=1e-12, rtol=1e-10)
+    f = rng.normal(size=(mol.nao, mol.nao))
+    s = mol.intor_symmetric("int1e_ovlp")
+    dm = 2 * co @ co.T
+    np.testing.assert_allclose(fit._scf_residual(f, s, co), f @ dm @ s - s @ dm @ f, atol=1e-10, rtol=1e-10)
+    view = f[::-1, :]
+    np.testing.assert_allclose(fit.get_j(view), fit.get_j(view.T.copy()), atol=1e-10, rtol=1e-10)
+
+
 def test_giao_reused_right_factor_survives_orbital_change(monkeypatch):
     # Reusing a Fortran buffer for the next field must neither hit the old
     # B Co cache nor overwrite the right factor still needed by CPHF.

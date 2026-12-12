@@ -40,18 +40,20 @@ class GtoMgpu {
   std::string backend() const;
   void rank_layout(int rank, int* gpu, int* fitted, int* raw, int* grid, int* cosx) const;
 
-  std::vector<double> metric();
-  void build(const std::vector<double>& w);
+  void metric(double* out);
+  void build(const double* w);
 
   void set_exchange_single(bool on);
   void set_xc_mode(int mode);
 
   void eigh(int n, const double* f, const double* s, double* w, double* c);
+  void scf_residual(const double* f, const double* s, const double* co, int nocc, double* err);
   void coulomb(const double* d, double* j);
   void exchange(const double* x, const double* y, int ncol, double* k);
   void set_exchange_right(const double* y, int ncol);
   int exchange_right_cols() const { return by_cols_; }
-  void exchange_right(const double* x, int nset, bool anti, double* k);
+  enum class RightOp { Product, Antisymmetric, ScfDelta };
+  void exchange_right(const double* x, int nset, RightOp op, double* k);
   void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj, double* vk);
   void giao_nuclei(const NuclearShielding& task);
 

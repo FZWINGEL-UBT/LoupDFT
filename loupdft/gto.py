@@ -350,9 +350,12 @@ class DensityFit:
                     lo = scipy.linalg.cholesky(m, lower=True)
                     piv = np.diag(lo) ** 2
                     if piv.min() > 1e3 * lindep * max(1.0, np.diag(m).max()):
+                        # Use the same triangular solve at every rank count: direct
+                        # inversion changes rounding in the fitted three-centre integrals.
+                        rhs = np.eye(self.naux, order="F")
                         wfit = np.ascontiguousarray(scipy.linalg.solve_triangular(
-                            lo, np.eye(self.naux), lower=True))
-                        wfit[np.triu_indices(self.naux, 1)] = 0.0
+                            lo, rhs, lower=True, overwrite_b=True))
+                        del rhs
                 except np.linalg.LinAlgError:
                     wfit = None
             if wfit is None:
@@ -437,10 +440,24 @@ class DensityFit:
         check(lib().ldft_gto_eigh(self._h, n, _ptr(fa), _ptr(sa), _ptr(w), _ptr(c)))
         return w, c
 
+    def _scf_residual(self, f, s, co):
+        from ._lib import check, lib
+        f = np.ascontiguousarray(f, float)
+        s = np.ascontiguousarray(s, float)
+        co = np.asfortranarray(co, float)
+        err = np.empty((self.nao, self.nao), order="F")
+        check(lib().ldft_gto_scf_residual(self._h, _ptr(f), _ptr(s), _ptr(co), co.shape[1], _ptr(err)))
+        return err
+
     def get_j(self, dm):
         from ._lib import check, lib
-        d = np.asfortranarray(dm, float)
-        j = np.zeros((self.nao, self.nao), order="F")
+        # Distributed DF packs D_ij + D_ji and mirrors J on the root. Either
+        # contiguous layout works for D, and the download is already C-contiguous.
+        distributed = len(self.gpus) > 1
+        d = np.asarray(dm, float)
+        if not (distributed and d.flags.c_contiguous):
+            d = np.asfortranarray(d)
+        j = np.empty((self.nao, self.nao), order="C" if distributed else "F")
         check(lib().ldft_gto_coulomb(self._h, _ptr(d), _ptr(j)))
         return np.ascontiguousarray(j)
 
@@ -474,6 +491,15 @@ class DensityFit:
         yf = np.asfortranarray(y, float)
         self._kright = yf.shape[1]
         check(lib().ldft_gto_set_exchange_right(self._h, _ptr(yf), yf.shape[1]))
+
+    def _exchange_delta(self, delta):
+        from ._lib import check, lib
+        x = np.asfortranarray(delta, float)
+        if x.shape != (self.nao, self._kright):
+            raise ValueError("exchange update does not match the cached right factor")
+        k = np.empty((self.nao, self.nao), order="F")
+        check(lib().ldft_gto_exchange_delta(self._h, _ptr(x), _ptr(k)))
+        return k
 
     def get_k_right(self, xs, anti=False):
         """K of X_s Y^T (anti: of X_s Y^T - Y X_s^T) for each X_s in xs (nao x ncol of set_k_right), stacked."""
@@ -639,7 +665,8 @@ class DensityFit:
 
         from ._lib import check, lib
         x, y = self._factors(dm, factors)
-        v = np.zeros((self.nao, self.nao), order="F")
+        # The distributed reduction unpacks a single triangle into both halves.
+        v = np.empty((self.nao, self.nao), order="C" if len(self.gpus) > 1 else "F")
         exc, nel = ctypes.c_double(), ctypes.c_double()
         if omega > 0.0 or self._KINDS[kind] >= 2:
             check(lib().ldft_gto_vxc_rs(self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale),

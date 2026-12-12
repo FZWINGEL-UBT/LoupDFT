@@ -1,7 +1,7 @@
 """Closed-shell Kohn-Sham SCF on the native Gaussian engine (PLAN.md section 14, stage 4).
 
 J, K and V_xc on the GPU (loupdft.gto.DensityFit); the one-electron integrals, ECPs, the grid and the
-starting guess from PySCF on the host; DIIS and the generalised eigenproblem in NumPy (nao^2 host work)."""
+starting guess from PySCF on the host; DIIS on the host, large eigenproblems on the GPU by default."""
 
 import os
 import time
@@ -17,6 +17,30 @@ FUNCTIONALS = {
     "pbe,pbe": ("pbe", 1.0, 1.0, 0.0),
     "pbe0": ("pbe", 0.75, 1.0, 0.25),
 }
+
+
+def _build_distributed_grid(grid):
+    """Match PySCF's stable box ordering, including ties and the trailing padding."""
+    from pyscf.dft import gen_grid
+
+    if not hasattr(grid, "_select_grids"):  # older PySCF owns the permutation inside build()
+        grid.build()
+        return
+    grid.build(sort_grids=False)
+    # gen_grid.arg_group_grids assigns dense labels via unique(axis=0), then
+    # stable-sorts those labels. A direct lexicographic sort gives the same order.
+    # The order matters: ties in native spatial splits affect screening and sums.
+    atoms = grid.mol.atom_coords()
+    lo = atoms.min(axis=0) - gen_grid.GROUP_BOUNDARY_PENALTY
+    span = atoms.max(axis=0) + gen_grid.GROUP_BOUNDARY_PENALTY - lo
+    boxes = np.rint(span * (1.0 / gen_grid.GROUP_BOX_SIZE)).astype(int)
+    n = np.count_nonzero(grid.atm_idx >= 0)
+    frac = (grid.coords[:n] - lo) * (1.0 / (span / boxes))
+    np.floor(frac, out=frac)
+    np.clip(frac, -1, boxes, out=frac)
+    order = np.arange(grid.size)
+    order[:n] = np.lexsort(frac[:, ::-1].T)
+    grid._select_grids(order)
 
 
 class NativeRKS:
@@ -128,28 +152,44 @@ class NativeRKS:
             self.coarse_grids = dft.gen_grid.Grids(mol)
             self.coarse_grids.level = self.coarse_grid_level
 
-        def build_grids():
-            self.grids.build()
-            if self.coarse_grids is not None:
-                self.coarse_grids.build()
-
         fm, km = self._methods
+        distributed = len(self.gpus) > 1
+
+        def build_grids():
+            for grid in (self.grids, self.coarse_grids):
+                if grid is not None:
+                    if distributed:
+                        _build_distributed_grid(grid)
+                    else:
+                        grid.build()
+
+        def one_electron():
+            s = mol.intor_symmetric("int1e_ovlp")
+            h = mol.intor_symmetric("int1e_kin") + mol.intor_symmetric("int1e_nuc")
+            if mol.has_ecp():
+                h += mol.intor_symmetric("ECPscalar")
+            return (np.ascontiguousarray(s), np.ascontiguousarray(h)) if distributed else (s, h)
 
         def build_fit():
             return DensityFit(mol, self.auxmol, fit_method=fm, ldf_rdom=self.ldf_rdom,
                               ldf_pcut=self.ldf_pcut, gpus=self.gpus, _profile=self._auto_profile())
 
-        if len(self.gpus) > 1:
-            # Becke partitioning needs no fitted integrals. Keep the device-owning call
-            # on this thread; charge only exposed grid time to the additive wall breakdown.
+        int1e = 0.0
+        if distributed:
+            # Keep device ownership here. Charge only exposed host work to the
+            # additive breakdown, even if the fit finishes before the grids.
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(1) as pool:
                 grid = pool.submit(build_grids)
+                core = pool.submit(one_electron)
                 t1 = time.perf_counter()
                 self.fit = build_fit()
                 wait = time.perf_counter()
                 grid.result()
                 t1 += time.perf_counter() - wait
+                wait = time.perf_counter()
+                self.s, self.h = core.result()
+                int1e = time.perf_counter() - wait
         else:
             build_grids()
             t1 = time.perf_counter()
@@ -166,10 +206,8 @@ class NativeRKS:
         if self.kind is not None:
             self._use_grid(self.coarse_grids or self.grids)
         t2 = time.perf_counter()
-        self.s = mol.intor_symmetric("int1e_ovlp")
-        self.h = mol.intor_symmetric("int1e_kin") + mol.intor_symmetric("int1e_nuc")
-        if mol.has_ecp():
-            self.h = self.h + mol.intor_symmetric("ECPscalar")
+        if not distributed:
+            self.s, self.h = one_electron()
         t3 = time.perf_counter()
         self._on_cosx_grid = None
         self.coarse_cosx_grids = None
@@ -195,7 +233,7 @@ class NativeRKS:
                     self.coarse_cosx_grids.build()
             self._use_cosx_grid(self.coarse_cosx_grids or self.cosx_grids)
             self.timings["snk_build"] = time.perf_counter() - t3
-        self.timings.update(grid=t1 - t0, df_build=t2 - t1, int1e=t3 - t2)
+        self.timings.update(grid=t1 - t0, df_build=t2 - t1 - int1e, int1e=t3 - t2 + int1e)
         return self
 
     def _use_grid(self, g):
@@ -212,17 +250,22 @@ class NativeRKS:
         """(V_eff, E_two-electron + E_xc) of the occupied orbitals."""
         return self._veff_factor(mo_coeff[:, mo_occ > 0] * np.sqrt(mo_occ[mo_occ > 0]))
 
-    def get_veff_dm(self, dm):
-        """(V_eff, E_two-electron + E_xc) of a positive semidefinite density matrix (a guess)."""
+    @staticmethod
+    def _guess_factor(dm):
         w, u = np.linalg.eigh(dm)
         keep = w > 1e-12 * w.max()
-        return self._veff_factor(u[:, keep] * np.sqrt(w[keep]))
+        return u[:, keep] * np.sqrt(w[keep])
+
+    def get_veff_dm(self, dm):
+        """(V_eff, E_two-electron + E_xc) of a positive semidefinite density matrix (a guess)."""
+        return self._veff_factor(self._guess_factor(dm))
 
     def _veff_factor(self, co):
         """(V_eff, E_two-electron + E_xc) of D = co co^T."""
         dm = co @ co.T
         # Only dense exchange can carry J on its pass over the host part of B.
-        deferred = self.hyb != 0 and self.k_method != "cosx" and self.fit.fit_method == "dense"
+        deferred = (len(self.gpus) < 2 and self.hyb != 0 and self.k_method != "cosx"
+                    and self.fit.fit_method == "dense")
         if deferred:
             self.fit.defer_j(dm)
         else:
@@ -241,7 +284,7 @@ class NativeRKS:
             self.timings["k_time"] = self.timings.get("k_time", 0.0) + (time.perf_counter() - tk)
             if deferred:
                 j = self.fit.take_j()
-        veff = j.copy()
+        veff = j
         e = 0.5 * np.einsum("ij,ji->", dm, j)
         if self.hyb != 0:
             veff -= 0.5 * self.hyb * k
@@ -263,7 +306,7 @@ class NativeRKS:
             if mode == 1:
                 self._vref, self._vref_pending = (vxc, co.copy()), False
             elif mode >= 2:
-                vxc = self._vref[0] + vxc
+                vxc += self._vref[0]
             veff += vxc
             e += exc
             self.nelec_grid = nel
@@ -313,6 +356,8 @@ class NativeRKS:
         cr, kref = self._kref
         w, _, vt = np.linalg.svd(co.T @ self.s @ cr)
         d = co @ (w @ vt) - cr
+        if len(self.gpus) > 1:
+            return kref + self.fit._exchange_delta(d)
         self.fit.set_k_single(True)
         try:
             m = self.fit.get_k_right([d])[0]
@@ -332,6 +377,8 @@ class NativeRKS:
     def _commutator(self, f, co, dm):
         if len(self.gpus) < 2:
             return f @ dm @ self.s - self.s @ dm @ f
+        if self.mol.nao >= 200 and co.shape[1]:
+            return self.fit._scf_residual(f, self.s, co)
         # D = 2 Co Co^T. Keep both sides of F explicit: incremental exchange
         # and user-supplied XC contributions need not be exactly symmetric.
         sc = self.s @ co
@@ -339,22 +386,38 @@ class NativeRKS:
 
     def kernel(self, dm0=None):
         from pyscf import scf
-        if not hasattr(self, "fit"):
-            self.build()
-        t0 = time.perf_counter()
         mol = self.mol
+        large_distributed = len(self.gpus) > 1 and mol.nao >= 200
+
+        def initial_factor():
+            return self._guess_factor(scf.hf.init_guess_by_minao(mol) if dm0 is None else dm0)
+
+        if not hasattr(self, "fit") and large_distributed:
+            # The guess needs neither the fitting metric nor a device. Preserve the
+            # same spectral cutoff, including for a caller-supplied density.
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(1) as pool:
+                guess = pool.submit(initial_factor)
+                self.build()
+                t0 = time.perf_counter()
+                initial = guess.result()
+                del guess
+        else:
+            if not hasattr(self, "fit"):
+                self.build()
+            t0 = time.perf_counter()
+            initial = initial_factor()
         nocc = mol.nelectron // 2
         occ = np.zeros(mol.nao)
         occ[:nocc] = 2.0
-        if dm0 is None:
-            dm0 = scf.hf.init_guess_by_minao(mol)
         single = self.single_switch is not None
         self._kref, self._kref_pending = None, False
         self._vref, self._vref_pending = None, False
         self._j_mode = 3 if single and self.fit.fit_method == "local" else 0
         self.fit.set_k_single(single and (self.k_method == "cosx" or self.fit.fit_method == "local"))
         # orbitals of the guess density's full Fock matrix
-        e, c = self._diag(self.h + self.get_veff_dm(dm0)[0])
+        e, c = self._diag(self.h + self._veff_factor(initial)[0])
+        del initial
         enuc = mol.energy_nuc()
         diis_f, diis_e = [], []
         history = min(self.diis_space, self.max_cycle)
@@ -427,7 +490,16 @@ class NativeRKS:
             rhs[nd] = -1.0
             try:
                 x = np.linalg.solve(b, rhs)[:nd]
-                f = sum(xi * fi for xi, fi in zip(x, diis_f[-nd:]))
+                if large_distributed:
+                    # Fock matrices are contiguous. Accumulate into a fresh output,
+                    # never into the retained history or the damping reference.
+                    from scipy.linalg.blas import daxpy
+                    f = np.multiply(x[0], diis_f[-nd], order="C")
+                    out = f.ravel()
+                    for j in range(1, nd):
+                        daxpy(diis_f[j - nd].ravel(), out, a=x[j])
+                else:
+                    f = sum(xi * fi for xi, fi in zip(x, diis_f[-nd:]))
             except np.linalg.LinAlgError:
                 pass
             if self.level_shift > 0.0:

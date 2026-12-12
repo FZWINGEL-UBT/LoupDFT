@@ -665,8 +665,7 @@ void GtoMgpu::rank_layout(int r, int* gpu, int* fitted, int* raw, int* grid, int
   *cosx = ranks_[r]->cosx_points;
 }
 
-std::vector<double> GtoMgpu::metric() {
-  std::vector<double> out;
+void GtoMgpu::metric(double* out) {
   threads_->run([&](int r) {
     if (r != 0) return;
     GtoMgpuRank& rk = *ranks_[0];
@@ -686,16 +685,13 @@ std::vector<double> GtoMgpu::metric() {
     double* z = dev.arena().alloc<double>(static_cast<i64>(ns) * ns);
     gemm(dev, 'N', 'N', nc, ns, nc, 1.0, m, nc, rk.aux.c2s, nc, 0.0, y, nc);
     gemm(dev, 'T', 'N', ns, ns, nc, 1.0, rk.aux.c2s, nc, y, nc, 0.0, z, ns);
-    out.resize(static_cast<std::size_t>(ns) * ns);
-    dev.download(out.data(), z, out.size() * sizeof(double));
+    dev.download(out, z, static_cast<std::size_t>(ns) * ns * sizeof(double));
   });
-  return out;
 }
 
-void GtoMgpu::build(const std::vector<double>& w) {
+void GtoMgpu::build(const double* w) {
   const int nau = aux_h_.nsph, ns = orb_h_.nsph;
   const i64 nn = static_cast<i64>(ns) * ns, np = npair();
-  LDFT_REQUIRE(static_cast<i64>(w.size()) == static_cast<i64>(nau) * nau, "gto mgpu: fitting matrix size");
   bool w_lower = true;
   for (int i = 0; i < nau && w_lower; ++i)
     for (int j = i + 1; j < nau; ++j)
@@ -725,8 +721,7 @@ void GtoMgpu::build(const std::vector<double>& w) {
       std::vector<double> ws(static_cast<std::size_t>(nau) * rk.nloc);
       for (int j = 0; j < rk.nloc; ++j) {
         const int p = rk.p_cols[j];
-        std::copy(w.begin() + static_cast<std::size_t>(p) * nau, w.begin() + static_cast<std::size_t>(p + 1) * nau,
-                  ws.begin() + static_cast<std::size_t>(j) * nau);
+        std::copy_n(w + static_cast<std::size_t>(p) * nau, nau, ws.begin() + static_cast<std::size_t>(j) * nau);
       }
       rk.dev->upload(rk.w_sub, ws.data(), ws.size() * sizeof(double));
     }
@@ -860,6 +855,33 @@ void GtoMgpu::eigh(int n, const double* f, const double* s, double* w, double* c
   });
 }
 
+void GtoMgpu::scf_residual(const double* f, const double* s, const double* co, int nocc, double* err) {
+  const int n = nao();
+  LDFT_REQUIRE(nocc > 0 && nocc <= n, "gto mgpu: invalid occupied column count");
+  threads_->run([&](int r) {
+    if (r != 0) return;
+    auto& rk = *ranks_[0];
+    Device& dev = *rk.dev;
+    auto& ar = dev.arena();
+    ArenaScope scope(ar);
+    const i64 no = static_cast<i64>(n) * nocc, nn = static_cast<i64>(n) * n;
+    double* c = ar.alloc<double>(no);
+    double* sc = ar.alloc<double>(no);
+    double* fc = ar.alloc<double>(no);
+    // F and S arrive row-major. Use the two idle rank buffers, keeping F and F^T distinct
+    // even for small asymmetries from incremental exchange or an external XC potential.
+    dev.upload(c, co, no * sizeof(double));
+    dev.upload(rk.d_out, s, nn * sizeof(double));
+    gemm(dev, 'T', 'N', n, nocc, n, 1.0, rk.d_out, n, c, n, 0.0, sc, n);
+    dev.upload(rk.d_mat, f, nn * sizeof(double));
+    gemm(dev, 'T', 'N', n, nocc, n, 1.0, rk.d_mat, n, c, n, 0.0, fc, n);
+    gemm(dev, 'N', 'T', n, n, nocc, 2.0, fc, n, sc, n, 0.0, rk.d_out, n);
+    gemm(dev, 'N', 'N', n, nocc, n, 1.0, rk.d_mat, n, c, n, 0.0, fc, n);
+    gemm(dev, 'N', 'T', n, n, nocc, -2.0, sc, n, fc, n, 1.0, rk.d_out, n);
+    dev.download(err, rk.d_out, nn * sizeof(double));
+  });
+}
+
 void GtoMgpu::coulomb(const double* d, double* j) {
   const int ns = orb_h_.nsph;
   const i64 nn = static_cast<i64>(ns) * ns, np = npair();
@@ -984,11 +1006,14 @@ void GtoMgpu::set_exchange_right(const double* y, int ncol) {
   by_cols_ = ncol;
 }
 
-void GtoMgpu::exchange_right(const double* x, int nset, bool anti, double* k) {
+void GtoMgpu::exchange_right(const double* x, int nset, RightOp op, double* k) {
   LDFT_REQUIRE(by_cols_ > 0, "gto mgpu: exchange_right without set_exchange_right");
   const int ns = orb_h_.nsph, nc = by_cols_;
   const i64 nn = static_cast<i64>(ns) * ns;
-  const bool f32 = single_;
+  const bool delta = op == RightOp::ScfDelta;
+  LDFT_REQUIRE(!delta || nset == 1, "gto mgpu: expected a single SCF update");
+  const bool f32 = single_ || delta;
+  const bool reuse = !f32 && nset == 1 && std::equal(right_y_.begin(), right_y_.end(), x);
   threads_->run([&](int r) {
     GtoMgpuRank& rk = *ranks_[r];
     Device& dev = *rk.dev;
@@ -996,7 +1021,14 @@ void GtoMgpu::exchange_right(const double* x, int nset, bool anti, double* k) {
     ArenaScope sc(ar);
     double* dk = ar.alloc<double>(nset * nn);
     dev.zero(dk, static_cast<std::size_t>(nset) * nn * sizeof(double));
-    if (rk.nloc > 0 && nset > 0) {
+    if (reuse) {
+      // The reference Fock build asks for K(Y,Y) immediately after caching B Y.
+      for (int p0 = 0; p0 < rk.nloc; p0 += rk.pblk) {
+        const int pb = std::min(rk.pblk, rk.nloc - p0);
+        const double* by = rk.by + static_cast<i64>(p0) * ns * nc;
+        gemm(dev, 'N', 'T', ns, ns, pb * nc, 1.0, by, ns, by, ns, 1.0, dk, ns);
+      }
+    } else if (rk.nloc > 0 && nset > 0) {
       const i64 nx = static_cast<i64>(ns) * nc * nset;
       double* dx = ar.alloc<double>(nx);
       dev.upload(dx, x, nx * sizeof(double));
@@ -1006,6 +1038,7 @@ void GtoMgpu::exchange_right(const double* x, int nset, bool anti, double* k) {
         float* xf = ar.alloc<float>(nx);
         float* kf = ar.alloc<float>(nn);
         float* byb = ar.alloc<float>(ub * nc);
+        if (delta) dev.zero(rk.d_mat, nn * sizeof(double));
         cast_d2f(dev, nx, dx, xf);
         const i64 room = static_cast<i64>(ar.capacity() - ar.used()) / 4 - 1024;
         const int sb = static_cast<int>(std::min<i64>(nset, std::max<i64>(1, room / (ub * nc))));
@@ -1022,8 +1055,19 @@ void GtoMgpu::exchange_right(const double* x, int nset, bool anti, double* k) {
               gemm_batched(dev, 'N', 'T', ns, ns, pb * nc, 1.0f, bx + s * static_cast<i64>(rows) * nc, ns, 0, byb, ns,
                            0, 0.0f, kf, ns, 0, 1);
               add_f2d(dev, nn, kf, dk + (s0 + s) * nn);
+              if (delta) {
+                // Both terms need B Delta. Preserve the two FP32 products and separate
+                // FP64 sums, but unpack/transform only once and reduce a single matrix.
+                gemm_batched(dev, 'N', 'T', ns, ns, pb * nc, 1.0f, bx, ns, 0, bx, ns, 0, 0.0f, kf, ns, 0, 1);
+                add_f2d(dev, nn, kf, rk.d_mat);
+              }
             }
           }
+        }
+        if (delta) {
+          double* sum = rk.d_mat;
+          parallel_for(dev, nn, [=] __device__(i64 i) { sum[i] += dk[i] + dk[i % ns * ns + i / ns]; });
+          dk = sum;
         }
       } else {
         double* u = ar.alloc<double>(ub * ns);
@@ -1045,7 +1089,7 @@ void GtoMgpu::exchange_right(const double* x, int nset, bool anti, double* k) {
         }
       }
     }
-    if (anti) rk.reduce_antisymmetric(dk, nset, SkewInput::Raw);
+    if (op == RightOp::Antisymmetric) rk.reduce_antisymmetric(dk, nset, SkewInput::Raw);
     else rk.comm->reduce_device(dk, nset * nn);
     if (r == 0) dev.download(k, dk, static_cast<std::size_t>(nset) * nn * sizeof(double));
   });

@@ -237,18 +237,15 @@ void ldft_gto_free(ldft_gto* g) {
 
 int ldft_gto_metric(ldft_gto* g, double* out) {
   return guarded_on(g, [&] {
-    const std::vector<double> m = g->mgpu ? g->mgpu->metric() : (g->ldf ? g->ldf->metric() : g->df->metric());
+    if (g->mgpu) return g->mgpu->metric(out);
+    const std::vector<double> m = g->ldf ? g->ldf->metric() : g->df->metric();
     std::copy(m.begin(), m.end(), out);
   });
 }
 
 int ldft_gto_build_df(ldft_gto* g, const double* w) {
   return guarded_on(g, [&] {
-    if (g->mgpu) {
-      const int n = g->mgpu->naux();
-      g->mgpu->build(std::vector<double>(w, w + static_cast<std::size_t>(n) * n));
-      return;
-    }
+    if (g->mgpu) return g->mgpu->build(w);
     LDFT_REQUIRE(g->df, "gto: ldft_gto_build_df called on local DF handle");
     const int n = g->df->naux_raw();
     g->df->build(std::vector<double>(w, w + static_cast<std::size_t>(n) * n));
@@ -316,6 +313,13 @@ int ldft_gto_eigh(ldft_gto* g, int n, const double* f, const double* s, double* 
     LDFT_REQUIRE(status == 0, "gto: generalized eigensolve failed: " << status);
     dev.download(w, dw, n * sizeof(double));
     dev.download(c, a, nn * sizeof(double));  // column-major eigenvectors
+  });
+}
+
+int ldft_gto_scf_residual(ldft_gto* g, const double* f, const double* s, const double* co, int nocc, double* err) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->mgpu, "gto: rank-zero SCF residual requires multi-GPU DF");
+    g->mgpu->scf_residual(f, s, co, nocc, err);
   });
 }
 
@@ -480,10 +484,18 @@ int ldft_gto_set_exchange_right(ldft_gto* g, const double* y, int ncol) {
   });
 }
 
+int ldft_gto_exchange_delta(ldft_gto* g, const double* x, double* k) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->mgpu, "gto: fused SCF exchange update requires multi-GPU DF");
+    g->mgpu->exchange_right(x, 1, ldft::gto::GtoMgpu::RightOp::ScfDelta, k);
+  });
+}
+
 int ldft_gto_exchange_right(ldft_gto* g, const double* x, int nset, int anti, double* k) {
   return guarded_on(g, [&] {
     if (g->mgpu) {
-      g->mgpu->exchange_right(x, nset, anti != 0, k);
+      using Op = ldft::gto::GtoMgpu::RightOp;
+      g->mgpu->exchange_right(x, nset, anti ? Op::Antisymmetric : Op::Product, k);
       return;
     }
     const int n = g->orb.nsph;

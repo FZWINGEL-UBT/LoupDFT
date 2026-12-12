@@ -213,9 +213,10 @@ For molecular SCF, `NativeRKS(..., gpus=[0, 1], fit_method="dense", k_method="df
 distributes the density fit; `mf.fit.gpu_layout` reports placement after the build.
 For molecular GIAO shielding, pass `device="native", scf_options={"gpus": [0, 1]}`
 to `loupdft.molecular_nmr.shielding`. The native engine contracts the magnetic
-integrals on the GPU and divides nuclei among the selected cards. On Ala4,
-two A100s took 10.03 s and four took 7.68 s including SCF. For alanine, two
-and four cards were within 0.02 s of each other. See `PLAN.md` §15.10.
+integrals on the GPU and divides nuclei among the selected cards. Including
+setup and SCF, Ala4 took 15.70 s on one A100, 7.42 s on two and 5.33 s on
+four. For the smaller alanine case, two cards took 0.83 s versus 0.90 s on
+four. See `PLAN.md` §15.11 for the timing protocol and accuracy checks.
 
 Set `LOUPDFT_NCCL=1` to require NCCL (RCCL on AMD) or `LOUPDFT_NCCL=0` to use peer copies.
 Measure the actual system: setup and communication can outweigh the savings. For example:
@@ -225,7 +226,7 @@ Measure the actual system: setup and communication can outweigh the savings. For
 
     PYTHONPATH="$PWD:$PWD/tests" python tools/mgpu_bench.py molecular.json --gpus 1,2,4 --cases ala4_df
 
-See `PLAN.md` §§15.4–15.10 for measurements and accuracy checks.
+See `PLAN.md` §§15.4–15.11 for measurements and accuracy checks.
 
 ### Cold r²SCAN starts on displaced Si216
 

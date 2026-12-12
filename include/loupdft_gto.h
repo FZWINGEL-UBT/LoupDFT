@@ -65,6 +65,9 @@ int ldft_gto_coulomb(ldft_gto* g, const double* d, double* j);
 /* F C = S C diag(w) for symmetric f and positive definite s (n x n) on the GPU (cuSOLVER / rocSOLVER sygvd):
  * w ascending, c the eigenvectors column-major (S-orthonormal). */
 int ldft_gto_eigh(ldft_gto* g, int n, const double* f, const double* s, double* w, double* c);
+/* Multi-GPU SCF: F D S - S D F on rank zero, D = 2 Co Co^T. F, symmetric S row-major;
+ * Co (nao x nocc), err (nao x nao) column-major. */
+int ldft_gto_scf_residual(ldft_gto* g, const double* f, const double* s, const double* co, int nocc, double* err);
 /* J around an exchange call (split mode: J on the host blocks the exchange stages, one bus pass): defer sets
  * *deferred (0: not split, call ldft_gto_coulomb instead), take returns J. */
 int ldft_gto_coulomb_defer(ldft_gto* g, const double* d, int* deferred);
@@ -106,6 +109,9 @@ int ldft_gto_set_exchange_right(ldft_gto* g, const double* y, int ncol);
 /* k_s = sum_P (B_P X_s)(B_P Y)^T for nset factors X_s (x: nao x (ncol nset), column-major, sets in order),
  * antisymmetrised (k_s - k_s^T) when anti; k: nset column-major nao x nao blocks. */
 int ldft_gto_exchange_right(ldft_gto* g, const double* x, int nset, int anti, double* k);
+/* Multi-GPU SCF: K(X,Y) + K(X,Y)^T + K(X,X) for cached Y, FP32 products accumulated in FP64.
+ * X (nao x ncol) and k (nao x nao) column-major. */
+int ldft_gto_exchange_delta(ldft_gto* g, const double* x, double* k);
 /* The XC grid: points npoints x 4 (x, y, z, weight; Bohr), centres nao x 3 (each AO's atom). block: points per
  * batch (0: from the free memory). Replaces the previous grid (its memory is kept: set it once). */
 int ldft_gto_set_grid(ldft_gto* g, int npoints, const double* points, const double* centres, int block);
