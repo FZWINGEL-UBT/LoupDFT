@@ -48,6 +48,9 @@ struct RpaDistribution {
 //       (Lee & Head-Gordon, JCTC 14, 5203 (2018); Jung et al., JCP 121, 9793 (2004)).
 //   5 = TenXC.screened closed-shell LR dRPA with the original (unscaled) OS energy
 //   6 = TenXC.screened closed-shell pure erfc OS correction (signed, already weighted)
+//   7 = Exact canonical closed-shell RI-MP2 (Grimme, JCP 118, 9095 (2003); Lee & Head-Gordon,
+//       JCTC 14, 5203 (2018)): returns opposite-spin MP2 in ec_drpa & ec_os_mp2 and same-spin
+//       MP2 in ec_xring with zero quadrature error (omegas[0] = kappa >= 0 regularizer).
 // ozaki_slices: 0 = default gemm_f64 (8 slices on weak-FP64 CUDA); 2..9 = custom Ozaki-I slice count
 //       (e.g. 5 slices = 35-bit ~3e-11 accuracy at 2.4x fewer INT8 GEMMs).
 RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,

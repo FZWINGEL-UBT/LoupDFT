@@ -2,6 +2,7 @@
 #include "operators/gto_rpa.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <exception>
@@ -185,6 +186,77 @@ double contract_xring_pair(Device& dev, const double* aij, const double* wij, co
   return s[0];
 }
 
+// Exact canonical closed-shell RI-MP2 reduction over a chunk of pairs (i, j0..j0+jb-1).
+// achunk stores column-major A_{i, j0+k}(a, b) = (ia | (j0+k) b) at offset k * nv^2 + b * nv + a.
+// Returns {ec_os_chunk, ec_ss_chunk} accumulated in FP64 with optional Lee-Head-Gordon kappa regularizer
+// (Grimme, JCP 118, 9095 (2003); Lee & Head-Gordon, JCTC 14, 5203 (2018)).
+template <class T>
+std::array<double, 2> reduce_mp2_os_ss_chunk(Device& dev, const T* achunk, const double* eo, const double* ev, int i,
+                                             int j0, int jb, int nvirt, double kappa) {
+  const i64 nv = nvirt;
+  const i64 nv2 = nv * nv;
+  const i64 tot = static_cast<i64>(jb) * nv2;
+  return reduce_sum<2>(dev, tot, [=] __device__(i64 idx, double* acc) {
+    const int k = static_cast<int>(idx / nv2);
+    const i64 rem = idx - static_cast<i64>(k) * nv2;
+    const int a = static_cast<int>(rem % nv);
+    const int b = static_cast<int>(rem / nv);
+    const int j = j0 + k;
+    const double d = (ev[a] - eo[i]) + (ev[b] - eo[j]);
+    if (d <= 1e-14) return;
+    double reg = 1.0 / d;
+    if (kappa > 0.0) {
+      const double em = -expm1(-kappa * d);
+      reg = (em * em) / d;
+    }
+    const double a_ab = static_cast<double>(achunk[idx]);
+    const double mult = (j == i) ? 1.0 : 2.0;
+    acc[0] -= mult * reg * a_ab * a_ab;
+    if (j != i) {
+      const double a_ba = static_cast<double>(achunk[static_cast<i64>(k) * nv2 + static_cast<i64>(a) * nv + b]);
+      acc[1] -= mult * reg * a_ab * (a_ab - a_ba);
+    }
+  });
+}
+
+template <class T>
+void canonical_mp2_in_core(Device& dev, const T* d_bia, const double* d_eo, const double* d_ev, int naux, int nocc,
+                           int nvirt, double kappa, int slices, std::size_t chunk_budget_bytes, RpaResult& res) {
+  constexpr bool single = std::is_same_v<T, float>;
+  const i64 nv2 = static_cast<i64>(nvirt) * nvirt;
+  const std::size_t pair_bytes = static_cast<std::size_t>(nv2) * sizeof(T);
+  const std::size_t cap = std::min<std::size_t>(chunk_budget_bytes, 256ULL << 20);
+  const int max_jb_int = std::max(1, std::numeric_limits<int>::max() / std::max(nvirt, 1));
+  const int jb_max =
+      std::min({nocc, max_jb_int, std::max(1, static_cast<int>(cap / std::max<std::size_t>(pair_bytes, 1)))});
+  T* d_chunk = dev.arena().alloc<T>(static_cast<i64>(jb_max) * nv2);
+  const i64 sv = static_cast<i64>(naux) * nvirt;
+  for (int i = 0; i < nocc; ++i) {
+    const T* bi = d_bia + static_cast<i64>(i) * sv;
+    for (int j0 = i; j0 < nocc; j0 += jb_max) {
+      const int jb = std::min(jb_max, nocc - j0);
+      const T* bj = d_bia + static_cast<i64>(j0) * sv;
+      const double tg = now_sec();
+      if constexpr (single) {
+        gemm_batched(dev, 'T', 'N', nvirt, jb * nvirt, naux, 1.0f, bi, naux, 0, bj, naux, 0, 0.0f, d_chunk, nvirt, 0,
+                     1);
+      } else {
+        rpa_gemm(dev, 'T', 'N', nvirt, jb * nvirt, naux, 1.0, bi, naux, bj, naux, 0.0, d_chunk, nvirt, slices);
+      }
+      dev.sync();
+      res.t_gemm += now_sec() - tg;
+
+      const double tr = now_sec();
+      const auto s = reduce_mp2_os_ss_chunk(dev, d_chunk, d_eo, d_ev, i, j0, jb, nvirt, kappa);
+      dev.sync();
+      res.t_xring += now_sec() - tr;
+      res.ec_os_mp2 += s[0];
+      res.ec_drpa += s[0];
+      res.ec_xring += s[1];
+    }
+  }
+}
+
 struct Response {
   int naux, nocc, nvirt, nodes, mode, slices;
   double spin, response;
@@ -345,8 +417,8 @@ RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv,
                  "invalid response precision");
   }
   if (nocc <= 0 || nvirt <= 0 || nomega <= 0) return res;
-  // Opposite-spin MP2 (xring_mode == 3 or 4) vanishes identically for single-spin / 1-electron systems.
-  if ((xring_mode == 3 || xring_mode == 4) && spin_factor < 1.5) return res;
+  // Opposite-spin / canonical closed-shell MP2 (modes 3, 4, 7) vanish for single-spin / 1-electron systems.
+  if ((xring_mode == 3 || xring_mode == 4 || xring_mode == 7) && spin_factor < 1.5) return res;
   Device& dev = const_cast<GtoDf&>(df).device();
   auto& ar = dev.arena();
   ArenaScope sc(ar);
@@ -386,7 +458,93 @@ RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv,
   // Decide whether full B_ov + W + Pi fits in the arena (fast path) or occupied-chunked path is needed.
   const std::size_t avail = ar.capacity() - ar.used();
   const bool need_xring = (xring_mode == 1 || xring_mode == 2);
+  const bool canonical_mp2 = (xring_mode == 7);
   const bool use_f32 = (ozaki_slices < 0) && !need_xring;
+
+  if (canonical_mp2) {
+    LDFT_REQUIRE(!dist, "gto_rpa: canonical OS+SS MP2 (mode 7) does not support response_gpus");
+    const double kappa = (nomega > 0 && omegas[0] > 0.0) ? omegas[0] : 0.0;
+    const i64 nv2 = static_cast<i64>(nvirt) * nvirt;
+    if (use_f32) {
+      const std::size_t need_f32 =
+          static_cast<std::size_t>(naux * nov + nv2) * sizeof(float) + (128ULL << 20);
+      if (need_f32 <= avail) {
+        float* d_bia_f = ar.alloc<float>(static_cast<i64>(naux) * nov);
+        dev.sync();
+        double t0 = now_sec();
+        df.mo_ov_tensor_f32(d_co, nocc, d_cv, nvirt, d_bia_f);
+        dev.sync();
+        res.t_bia = now_sec() - t0;
+        const std::size_t rem_bytes = ar.capacity() - ar.used();
+        const std::size_t budget = rem_bytes > (128ULL << 20) ? rem_bytes - (128ULL << 20) : nv2 * sizeof(float);
+        canonical_mp2_in_core(dev, d_bia_f, d_eo, d_ev, naux, nocc, nvirt, kappa, ozaki_slices, budget, res);
+        return finish();
+      }
+    }
+    const std::size_t need_f64 =
+        static_cast<std::size_t>(naux * nov + nv2) * sizeof(double) + (256ULL << 20);
+    if (need_f64 <= avail) {
+      double* d_bia = ar.alloc<double>(static_cast<i64>(naux) * nov);
+      dev.sync();
+      double t0 = now_sec();
+      df.mo_ov_tensor(d_co, nocc, d_cv, nvirt, d_bia);
+      dev.sync();
+      res.t_bia = now_sec() - t0;
+      const std::size_t rem_bytes = ar.capacity() - ar.used();
+      const std::size_t budget = rem_bytes > (256ULL << 20) ? rem_bytes - (256ULL << 20) : nv2 * sizeof(double);
+      canonical_mp2_in_core(dev, d_bia, d_eo, d_ev, naux, nocc, nvirt, kappa, ozaki_slices, budget, res);
+      return finish();
+    }
+    // Occupied-chunked fallback for huge molecules where full B_ov exceeds arena.
+    const std::size_t headroom = std::min<std::size_t>(avail * 2 / 3, 2560ULL << 20);
+    const std::size_t usable = avail > headroom ? avail - headroom : avail / 3;
+    const std::size_t per_occ = static_cast<std::size_t>(2LL * naux * nvirt) * sizeof(double);
+    const std::size_t chunk_need = static_cast<std::size_t>(nv2) * sizeof(double);
+    LDFT_REQUIRE(usable > chunk_need + per_occ, "gto_rpa: insufficient arena for chunked canonical MP2");
+    const int ib = std::min(nocc, std::max(1, static_cast<int>((usable - chunk_need) / per_occ)));
+    double* d_bi = ar.alloc<double>(static_cast<i64>(naux) * ib * nvirt);
+    double* d_bj = ar.alloc<double>(static_cast<i64>(naux) * ib * nvirt);
+    double* d_pair = ar.alloc<double>(nv2);
+    const i64 sv = static_cast<i64>(naux) * nvirt;
+    for (int i0 = 0; i0 < nocc; i0 += ib) {
+      const int ic = std::min(ib, nocc - i0);
+      double t0 = now_sec();
+      df.mo_ov_tensor(d_co + static_cast<i64>(i0) * nao, ic, d_cv, nvirt, d_bi);
+      dev.sync();
+      res.t_bia += now_sec() - t0;
+      for (int j0 = i0; j0 < nocc; j0 += ib) {
+        const int jc = std::min(ib, nocc - j0);
+        const double* bj_base = d_bi;
+        if (j0 != i0) {
+          double t1 = now_sec();
+          df.mo_ov_tensor(d_co + static_cast<i64>(j0) * nao, jc, d_cv, nvirt, d_bj);
+          dev.sync();
+          res.t_bia += now_sec() - t1;
+          bj_base = d_bj;
+        }
+        for (int ii = 0; ii < ic; ++ii) {
+          const int i = i0 + ii;
+          const int jj_start = (j0 == i0) ? ii : 0;
+          for (int jj = jj_start; jj < jc; ++jj) {
+            const int j = j0 + jj;
+            const double tg = now_sec();
+            rpa_gemm(dev, 'T', 'N', nvirt, nvirt, naux, 1.0, d_bi + static_cast<i64>(ii) * sv, naux,
+                     bj_base + static_cast<i64>(jj) * sv, naux, 0.0, d_pair, nvirt, ozaki_slices);
+            dev.sync();
+            res.t_gemm += now_sec() - tg;
+            const double tr = now_sec();
+            const auto s = reduce_mp2_os_ss_chunk(dev, d_pair, d_eo, d_ev, i, j, 1, nvirt, kappa);
+            dev.sync();
+            res.t_xring += now_sec() - tr;
+            res.ec_os_mp2 += s[0];
+            res.ec_drpa += s[0];
+            res.ec_xring += s[1];
+          }
+        }
+      }
+    }
+    return finish();
+  }
 
   // FP32 B_ov + SGEMM Pi = W W^T + FP64 Cholesky/logdet.
   if (use_f32) {

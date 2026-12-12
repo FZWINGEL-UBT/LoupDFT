@@ -947,6 +947,110 @@ def test_response_rejects_bad_placement_and_fallback():
     assert abs(fit.ri_drpa(*args, response_gpus=[0, 0])[0] - ref) < 1.e-11
 
 
+def test_sr_r2scan_one_orbital_virtual_block_matches_pyscf():
+    """Physical 1-orbital densities (tau == tau_W up to FP64 roundoff) must not fold v_tau into
+    v_rho/v_sigma and corrupt V_vv on H2 or He."""
+    from pyscf import df, dft, gto
+
+    for atom in ("H 0 0 0; H 0 0 0.7414", "He 0 0 0"):
+        mol = gto.M(atom=atom, basis="def2-tzvp", verbose=0)
+        mf = dft.RKS(mol, xc="r2scan")
+        mf.grids.level = 3
+        mf.kernel()
+        dm = mf.make_rdm1()
+        co = mf.mo_coeff[:, :1] * np.sqrt(2.0)
+        _, exc_ref, vxc_ref = dft.numint.NumInt().nr_rks(mol, mf.grids, "r2scan", dm)
+
+        fit = DensityFit(mol, df.addons.make_auxmol(mol, "def2-universal-jkfit"), omega=0.0)
+        fit.set_grid(mf.grids.coords, mf.grids.weights)
+        exc_gpu, _, vxc_gpu = fit.vxc(None, "r2scan", 1.0, 1.0, factors=co)
+        assert abs(exc_gpu - exc_ref) < 1e-9
+        # Explicitly verify the virtual-virtual block (previously corrupted by up to ~167 mHa).
+        cv = mf.mo_coeff[:, 1:]
+        v_vv_gpu = cv.T @ vxc_gpu @ cv
+        v_vv_ref = cv.T @ vxc_ref @ cv
+        np.testing.assert_allclose(v_vv_gpu, v_vv_ref, atol=1e-9, rtol=1e-9)
+        np.testing.assert_allclose(vxc_gpu, vxc_ref, atol=1e-9, rtol=1e-9)
+
+
+@pytest.mark.parametrize("omega,kappa", [(0.0, 0.0), (0.42, 0.0), (0.0, 1.45), (0.42, 1.45)])
+def test_canonical_ri_mp2_os_ss_matches_pyscf(omega, kappa):
+    """Exact GPU canonical RI-MP2 (xring_mode=7) matches independent 4-index OS and SS sums."""
+    from pyscf import df, gto, scf
+
+    mol = gto.M(atom="O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587", basis="def2-svp", verbose=0)
+    mf = scf.RHF(mol).run()
+    nocc = mol.nelectron // 2
+    co, cv = mf.mo_coeff[:, 1:nocc], mf.mo_coeff[:, nocc:]
+    eo, ev = mf.mo_energy[1:nocc], mf.mo_energy[nocc:]
+    aux = df.addons.make_auxmol(mol, "def2-svp-rifit")
+
+    # Independent NumPy canonical RI-MP2 reference.
+    ctx = mol.with_range_coulomb(omega) if omega != 0.0 else _null_ctx()
+    actx = aux.with_range_coulomb(omega) if omega != 0.0 else _null_ctx()
+    with ctx, actx:
+        m = aux.intor("int2c2e")
+        j3c = df.incore.aux_e2(mol, aux)
+    w, v = np.linalg.eigh(m)
+    keep = w > 1e-9
+    b_p = np.einsum("mi,na,mnp->iap", co, cv, j3c, optimize=True)
+    b_ia = b_p @ (v[:, keep] / np.sqrt(w[keep]))
+    eri = np.einsum("iap,jbp->iajb", b_ia, b_ia, optimize=True)
+    d = (ev[None, :, None, None] - eo[:, None, None, None]) + (ev[None, None, None, :] - eo[None, None, :, None])
+    reg = ((1.0 - np.exp(-kappa * d)) ** 2) / d if kappa > 0.0 else 1.0 / d
+    os_ref = float(-np.sum(reg * eri * eri))
+    ss_ref = float(-np.sum(reg * eri * (eri - eri.transpose(0, 3, 2, 1))))
+
+    fit = DensityFit(mol, aux, omega=omega, lindep=1e-9)
+    om = np.array([kappa], dtype=float)
+    wt = np.array([1.0], dtype=float)
+    os64, ss64, t64 = fit.ri_drpa(co, cv, eo, ev, om, wt, spin_factor=2.0, xring_mode=7, ozaki_slices=0)
+    assert abs(os64 - os_ref) < 1e-11 and abs(t64["ec_os_mp2"] - os_ref) < 1e-11
+    assert abs(ss64 - ss_ref) < 1e-11
+
+    os32, ss32, _ = fit.ri_drpa(co, cv, eo, ev, om, wt, spin_factor=2.0, xring_mode=7, ozaki_slices=-1)
+    assert abs(os32 - os_ref) < 1e-6 and abs(ss32 - ss_ref) < 1e-6
+
+    if omega == 0.0 and kappa == 0.0:
+        from loupdft._lib import release_cached_devices
+        release_cached_devices()
+        fit_small = DensityFit(mol, aux, omega=0.0, lindep=1e-9, arena_gib=0.01)
+        osc, ssc, _ = fit_small.ri_drpa(co, cv, eo, ev, om, wt, spin_factor=2.0, xring_mode=7, ozaki_slices=0)
+        assert abs(osc - os_ref) < 1e-11 and abs(ssc - ss_ref) < 1e-11
+
+
+def test_tenxc_stage0_knobs_semicanonical_rifit_core():
+    """Verify 3d-TM Ne core default, semicanonical target correlation orbitals, and rifit OS+SS."""
+    from pyscf import gto
+    from loupdft.tenxc import compute_rse_closed_shell, num_core_orbitals
+
+    fe_co5 = gto.M(atom="Fe 0 0 0; C 0 0 1.8; O 0 0 2.95", basis="def2-svp", verbose=0)
+    assert num_core_orbitals(fe_co5) == 7  # Fe: Ne (5) + C (1) + O (1)
+    assert num_core_orbitals(fe_co5, freeze_3d_semicore=True) == 11  # Fe: Ar (9) + C (1) + O (1)
+
+    mol = gto.M(atom="O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587", basis="def2-svp", verbose=0)
+    tx_sc = TenXC(mol, omega=0.42, a_lr_scf=1.0, a_sr_scf=0.0, a_sr=0.5, sr_x="r2scan", sr_corr="drpa",
+                  c_sr_scale=0.5, c_sr_os=0.5, c_sr_ss=0.5, sr_mp2_mode="sr_cross", mp2_exact=True,
+                  corr_orbitals="semicanonical", rse_mode="resum", frozen_core=True,
+                  lr_compress=1e-6, auxbasis="def2-universal-jkfit", auxbasis_corr="def2-svp-rifit",
+                  auto_etb=False, grid_level=2, nomega=16, rpa_f32=False)
+    e_sc = tx_sc.kernel()
+    assert tx_sc.converged and np.isfinite(e_sc)
+    assert tx_sc.e_c_sr_os < 0.0 and tx_sc.e_c_sr_ss < 0.0
+    assert abs(e_sc - (tx_sc.e_base + tx_sc.e_c_rse_resum + tx_sc.e_c_drpa + tx_sc.e_c_sr_os + tx_sc.e_c_sr_ss)) < 1e-12
+
+    tx_ref = TenXC(mol, omega=0.42, a_lr_scf=1.0, a_sr_scf=0.0, a_sr=0.5, sr_x="r2scan", sr_corr="drpa",
+                   c_sr_scale=0.5, c_sr_os=0.5, c_sr_ss=0.5, sr_mp2_mode="sr_cross", mp2_exact=True,
+                   corr_orbitals="scf", rse_mode="pt2", frozen_core=True,
+                   lr_compress=1e-6, auxbasis="def2-universal-jkfit", auxbasis_corr="def2-svp-rifit",
+                   auto_etb=False, grid_level=2, nomega=16, rpa_f32=False)
+    tx_ref.kernel()
+    # Semicanonical rotation preserves the SCF density, e_base, and rSE, while shifting correlation gaps.
+    assert abs(tx_sc.e_base - tx_ref.e_base) < 1e-10
+    assert abs(tx_sc.e_c_rse - tx_ref.e_c_rse) < 1e-10
+    assert abs(tx_sc.e_c_sr_os - tx_ref.e_c_sr_os) > 1e-4
+
+
 class _null_ctx:
     def __enter__(self):
         return self

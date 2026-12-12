@@ -132,7 +132,8 @@ int ldft_gto_rpa(ldft_gto* g, const double* co, int nocc, const double* cv, int 
                  int xring_mode, double* ec_drpa, double* ec_xring, double* timings);
 /* Extended GPU RPA / Laplace & kappa-OS-MP2: modes 0 and 5 return the original frequency ec_os_mp2.
  * Closed-shell TenXC.screened only: 5 screened LR dRPA, 6 signed pure-SR Laplace OS correction.
- * ozaki_slices: 0=default, 2..9 request Ozaki, -1 requests in-core FP32 (except modes 1/2). */
+ * Mode 7: exact canonical closed-shell RI-MP2 returning OS in ec_drpa/ec_os_mp2 and SS in ec_xring
+ * (omegas[0] = kappa >= 0). ozaki_slices: 0=default, 2..9 request Ozaki, -1 requests in-core FP32 (except modes 1/2). */
 int ldft_gto_rpa_ex(ldft_gto* g, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
                     const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
                     int xring_mode, int ozaki_slices, double* ec_drpa, double* ec_xring, double* ec_os_mp2,

@@ -733,7 +733,7 @@ class DensityFit:
                 raise ValueError("TenXC.screened requires closed-shell orbitals")
             if self.omega != (0.42 if xring_mode == 5 else -0.42):
                 raise ValueError("wrong range-separated fit for TenXC.screened")
-        elif xring_mode not in (0, 1, 2, 3, 4):
+        elif xring_mode not in (0, 1, 2, 3, 4, 7):
             raise ValueError("invalid xring_mode")
         ec_drpa = ctypes.c_double()
         ec_xring = ctypes.c_double()
@@ -752,8 +752,8 @@ class DensityFit:
             ids = np.asarray(parse_gpus(response_gpus), dtype=np.int32)
             if not 1 <= ids.size <= min(1024, om.size):
                 raise ValueError("response_gpus requires at least one node per rank and 1..1024 ranks")
-            if xring_mode in (1, 2):
-                raise ValueError("response_gpus does not support exchange rings")
+            if xring_mode in (1, 2, 7):
+                raise ValueError("response_gpus does not support exchange rings or canonical MP2")
             native = np.empty((len(ids), 4), dtype=np.int32)
             compute = np.empty(len(ids))
             start = time.perf_counter()

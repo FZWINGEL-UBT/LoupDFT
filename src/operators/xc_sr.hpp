@@ -462,9 +462,12 @@ LDFT_HD inline void xcg_sr_lda_c(double rho, double mu, double beyond_drpa_scale
 // Differentiate the regularized inputs of the generated r2SCAN kernels (Furness et al., JPCL 11, 8208,
 // 2020). In the clipped region tau_W = sigma_eff/(8 rho) is not constant. Apply this chain rule
 // before the sigma floor since tau_W itself uses sigma_eff.
+// Guard with a relative tolerance (1e-9) so physical 1-orbital densities (where tau == tau_W
+// identically by Cauchy-Schwarz, but FP64 roundoff can produce tau = tau_W * (1 - 1e-16)) remain on
+// the physical right-derivative branch matching LibXC/PySCF instead of corrupting V_vv by ~160 mHa.
 LDFT_HD inline void r2scan_clipped_derivatives(double rho, double sigma, double sig_eff, double tau,
                                                double tau_w, double& dr, double& ds, double& dt) {
-  if (tau < tau_w) {
+  if (tau < tau_w * (1.0 - 1e-9)) {
     dr -= dt * tau_w / rho;
     ds += dt / (8.0 * rho);
     dt = 0.0;

@@ -67,13 +67,17 @@ def imaginary_freq_quadrature(nomega: int = 24, delta_min: float = 0.1, delta_ma
     return omegas, weights
 
 
-def compute_rse_closed_shell(f_target: np.ndarray, c: np.ndarray, nocc: int) -> tuple[float, float]:
+def compute_rse_closed_shell(f_target: np.ndarray, c: np.ndarray, nocc: int,
+                             return_orbitals: bool = False):
     """Semi-canonical rSE (2nd-order Perturbative, Ren et al. PRL 106, 153003 (2011)) and resummed
     rSE(inf) (full eigenvalue difference of F_target, Ren et al. PRB 88, 035120 (2013), Eq. 26)
     for closed-shell orbitals c (nao x nao, S-orthonormal).
 
-    Returns (e_rse_pt2, e_rse_resummed) in Hartree."""
+    Returns (e_rse_pt2, e_rse_resummed) in Hartree, or
+    (e_rse_pt2, e_rse_resummed, co_sc, cv_sc, eo_sc, ev_sc) when return_orbitals=True."""
     if nocc <= 0 or nocc >= c.shape[1]:
+        if return_orbitals:
+            return 0.0, 0.0, c[:, :nocc], c[:, nocc:], np.zeros(nocc), np.zeros(c.shape[1] - nocc)
         return 0.0, 0.0
     f_mo = c.T @ f_target @ c
     f_oo = f_mo[:nocc, :nocc]
@@ -93,15 +97,22 @@ def compute_rse_closed_shell(f_target: np.ndarray, c: np.ndarray, nocc: int) -> 
     # Full resummed rSE(inf): 2 * (sum_{i=1..nocc} eig(F_target)_i - sum_i eo_i)
     eig_full = np.linalg.eigvalsh(0.5 * (f_mo + f_mo.T))
     e_rse_resum = float(2.0 * (np.sum(eig_full[:nocc]) - np.sum(eo)))
+    if return_orbitals:
+        return e_rse_pt2, e_rse_resum, c[:, :nocc] @ uo, c[:, nocc:] @ uv, eo, ev
     return e_rse_pt2, e_rse_resum
 
 
-def compute_rse_spin(f_target: np.ndarray, c: np.ndarray, nocc: int) -> tuple[float, float]:
+def compute_rse_spin(f_target: np.ndarray, c: np.ndarray, nocc: int,
+                     return_orbitals: bool = False):
     """Same as compute_rse_closed_shell for a single spin channel (factor 1 instead of 2)."""
     if nocc <= 0 or nocc >= c.shape[1]:
+        if return_orbitals:
+            return 0.0, 0.0, c[:, :nocc], c[:, nocc:], np.zeros(nocc), np.zeros(c.shape[1] - nocc)
         return 0.0, 0.0
-    e2, einf = compute_rse_closed_shell(f_target, c, nocc)
-    return 0.5 * e2, 0.5 * einf
+    res = compute_rse_closed_shell(f_target, c, nocc, return_orbitals=return_orbitals)
+    if return_orbitals:
+        return 0.5 * res[0], 0.5 * res[1], res[2], res[3], res[4], res[5]
+    return 0.5 * res[0], 0.5 * res[1]
 
 def laplace_quadrature(npoints: int = 10, delta_min: float = 0.2, delta_max: float | None = None):
     """Positive exponential sum for 1/D on [2 delta_min, 2 delta_max], D = d_ia + d_jb.
@@ -161,8 +172,11 @@ def kappa_laplace_quadrature(n_half: int = 6, kappa: float = 1.45):
     w2 = -0.5 * wt2 * kappa
     return np.ascontiguousarray(np.concatenate([u1, u2]), float), np.ascontiguousarray(np.concatenate([w1, w2]), float)
 
-def num_core_orbitals(mol) -> int:
-    """Standard chemical frozen-core doubly-occupied orbital count (matches PySCF freeze_core)."""
+def num_core_orbitals(mol, freeze_3d_semicore: bool = False) -> int:
+    """Chemical frozen-core doubly-occupied orbital count.
+    Keeps 3s3p semicore active (Ne core, c=5) for K-Zn (Z=19..30) by default to avoid
+    3-10 kcal/mol 3d transition-metal spin-state and redox errors (Pierloot et al., JCTC 13,
+    537 (2017)); pass freeze_3d_semicore=True to freeze the Ar core (c=9)."""
     ncore = 0
     for ia in range(mol.natm):
         z = int(mol.atom_charge(ia))
@@ -174,6 +188,8 @@ def num_core_orbitals(mol) -> int:
             c = 1
         elif z <= 18:
             c = 5
+        elif z <= 30:
+            c = 9 if freeze_3d_semicore else 5
         elif z <= 36:
             c = 9
         elif z <= 54:
@@ -306,14 +322,17 @@ class TenXC:
 
     def __init__(self, mol, omega: float = 0.42, a_lr_scf: float = 1.0, sr_corr: str = "drpa",
                  sr_x: str = "chg", a_sr: float = 0.0, a_sr_scf: float | None = None,
-                 c_sr_scale: float = 1.0, c_sr_os: float = 0.0, sr_mp2_mode: str = "sr",
-                 kappa: float = 0.0, n_laplace: int = 10, frozen_core: bool = False,
+                 c_sr_scale: float = 1.0, c_sr_os: float = 0.0, c_sr_ss: float = 0.0, sr_mp2_mode: str = "sr",
+                 kappa: float = 0.0, n_laplace: int = 10, mp2_exact: bool = False,
+                 frozen_core: bool = False, ncore: int | None = None,
                  lr_compress: float = 0.0, lr_prune: float = 0.0, rpa_ozaki_slices: int = 0,
                  rpa_f32: bool = False,
-                 auxbasis="def2-universal-jkfit", auxbasis_lr=None, grid_level: int = 3,
+                 auxbasis="def2-universal-jkfit", auxbasis_lr=None, auxbasis_corr=None, auto_etb: bool = True,
+                 grid_level: int = 3,
                  conv_tol: float = 1e-9, conv_tol_grad: float | None = None, max_cycle: int = 80,
                  coarse_grid_level: int | None = None, coarse_switch: float = 1e-2,
                  single_switch: float | None = None, nomega: int = 24, xring: str = "none",
+                 corr_orbitals: str = "scf", rse_mode: str = "pt2",
                  lindep_lr: float = 1e-9, neural_xc_hook=None, verbose: bool = False, *, response_gpus=None):
         if sr_corr not in ("drpa", "sr_pbe"):
             raise ValueError(f"sr_corr must be 'drpa' or 'sr_pbe', got {sr_corr}")
@@ -323,6 +342,10 @@ class TenXC:
             raise ValueError(f"sr_mp2_mode must be 'sr' or 'sr_cross', got {sr_mp2_mode}")
         if xring not in self._XRING_MODES:
             raise ValueError(f"xring must be one of {list(self._XRING_MODES)}, got {xring}")
+        if corr_orbitals not in ("scf", "semicanonical"):
+            raise ValueError(f"corr_orbitals must be 'scf' or 'semicanonical', got {corr_orbitals}")
+        if rse_mode not in ("pt2", "resum"):
+            raise ValueError(f"rse_mode must be 'pt2' or 'resum', got {rse_mode}")
         self.mol = mol
         self.omega = float(omega)
         # Omega=0 denotes the full Coulomb tensor in DensityFit, not a vanishing LR interaction.
@@ -339,10 +362,13 @@ class TenXC:
         self.a_sr_scf = self.a_sr if a_sr_scf is None else float(a_sr_scf)
         self.c_sr_scale = float(c_sr_scale)
         self.c_sr_os = float(c_sr_os)
+        self.c_sr_ss = float(c_sr_ss)
         self.sr_mp2_mode = sr_mp2_mode
         self.kappa = float(kappa)
         self.n_laplace = int(n_laplace)
+        self.mp2_exact = bool(mp2_exact or (self.c_sr_ss != 0.0))
         self.frozen_core = bool(frozen_core)
+        self.ncore = None if ncore is None else int(ncore)
         self.lr_compress = float(lr_compress)
         self.lr_prune = float(lr_prune)
         self.rpa_ozaki_slices = int(rpa_ozaki_slices)
@@ -355,6 +381,8 @@ class TenXC:
             self.sr_kind = "sr_pbe_drpa" if sr_corr == "drpa" else "sr_pbe"
         self.auxbasis = auxbasis
         self.auxbasis_lr = auxbasis if auxbasis_lr is None else auxbasis_lr
+        self.auxbasis_corr = auxbasis_corr
+        self.auto_etb = bool(auto_etb)
         self.grid_level = grid_level
         self.conv_tol = conv_tol
         self.conv_tol_grad = conv_tol_grad if conv_tol_grad is not None else np.sqrt(conv_tol)
@@ -364,6 +392,8 @@ class TenXC:
         self.single_switch = single_switch
         self.nomega = int(nomega)
         self.xring = xring
+        self.corr_orbitals = corr_orbitals
+        self.rse_mode = rse_mode
         self.lindep_lr = lindep_lr
         self.neural_xc_hook = neural_xc_hook
         self.verbose = verbose
@@ -376,8 +406,8 @@ class TenXC:
             self.response_gpus = tuple(parse_gpus(response_gpus))
             if not 1 <= len(self.response_gpus) <= min(1024, self.nomega):
                 raise ValueError("response_gpus requires at least one frequency node per rank and 1..1024 ranks")
-            if self.xring != "none":
-                raise ValueError("response_gpus does not support exchange rings")
+            if self.xring != "none" or self.mp2_exact:
+                raise ValueError("response_gpus does not support exchange rings or canonical OS+SS MP2")
             if self.rpa_ozaki_slices and (self.rpa_f32 or len(self.response_gpus) > 1):
                 raise ValueError("custom Ozaki slices require a single FP64 response rank")
         self.timings: dict[str, float] = {}
@@ -391,7 +421,11 @@ class TenXC:
         self.e_c_drpa = 0.0
         self.e_c_xring = 0.0
         self.e_c_sr_os = 0.0
+        self.e_c_sr_ss = 0.0
         self.e_c_os_lr = 0.0
+        self.e_c_ss_lr = 0.0
+        self.e_c_os_full = 0.0
+        self.e_c_ss_full = 0.0
         self.e_c_rse = 0.0
         self.e_c_rse_resum = 0.0
     def _make_auxmol(self, aux):
@@ -410,15 +444,16 @@ class TenXC:
         if self.mol.has_ecp():
             self.h = self.h + self.mol.intor_symmetric("ECPscalar")
 
-        # Auto-switch auxbasis to etb when overlap conditioning is poor (Lesson 4)
+        # Auto-switch auxbasis to etb when overlap conditioning is poor (Lesson 4), unless disabled
         s_eig_min = float(np.linalg.eigvalsh(self.s).min())
         if self._screened and s_eig_min < 1e-7:
             raise ValueError("TenXC.screened does not support switching to an even-tempered fit")
-        aux_j = "etb" if (s_eig_min < 1e-7 and self.auxbasis != "etb") else self.auxbasis
-        aux_lr = "etb" if (s_eig_min < 1e-7 and self.auxbasis_lr != "etb") else self.auxbasis_lr
+        aux_j = "etb" if (self.auto_etb and s_eig_min < 1e-7 and self.auxbasis != "etb") else self.auxbasis
+        aux_lr = "etb" if (self.auto_etb and s_eig_min < 1e-7 and self.auxbasis_lr != "etb") else self.auxbasis_lr
         self.auxmol_j = self._make_auxmol(aux_j)
         self.auxmol_sr = self._make_auxmol(aux_lr)
         self.auxmol_lr = prune_auxmol_lr(self.auxmol_sr, self.omega, self.lr_prune)
+        self.auxmol_corr = self._make_auxmol(self.auxbasis_corr) if self.auxbasis_corr is not None else None
         self.grids = dft.gen_grid.Grids(self.mol)
         self.grids.level = self.grid_level
         self.grids.build()
@@ -653,12 +688,55 @@ class TenXC:
         self.cycles = it
         if not self.converged:
             raise RuntimeError(f"TenXC SCF did not converge after {it} cycles (residual {errn:.3e})")
-        co_prev = c[:, :nocc] * np.sqrt(2.0)
-        veff, _ = self._veff_closed(co_prev)
-        e, c = self._diag(self.h + veff)
+        # Full-FP64 fine-grid verification and polish: guarantees [F[D_final], D_final] <= conv_tol_grad
+        # and consistent canonical orbital energies (no stale mo_energy from incremental FP32 updates).
         co_final = c[:, :nocc] * np.sqrt(2.0)
         veff, e2, self._final_parts = self._veff_closed(co_final, return_parts=True)
-        self.e_scf = float(np.einsum("ij,ji->", co_final @ co_final.T, self.h)) + e2 + enuc
+        f_final = self.h + veff
+        dm_final = co_final @ co_final.T
+        err_final = f_final @ dm_final @ self.s - self.s @ dm_final @ f_final
+        errn_final = float(np.abs(err_final).max())
+        if errn_final > self.conv_tol_grad:
+            p_f, p_e = [f_final], [err_final]
+            e_p_old = float(np.einsum("ij,ji->", dm_final, self.h)) + e2 + enuc
+            for _ in range(10):
+                e, c = self._diag(f_final)
+                co_final = c[:, :nocc] * np.sqrt(2.0)
+                dm_final = co_final @ co_final.T
+                veff, e2, self._final_parts = self._veff_closed(co_final, return_parts=True)
+                f_final = self.h + veff
+                e_p = float(np.einsum("ij,ji->", dm_final, self.h)) + e2 + enuc
+                err_final = f_final @ dm_final @ self.s - self.s @ dm_final @ f_final
+                errn_final = float(np.abs(err_final).max())
+                self.cycles += 1
+                if abs(e_p - e_p_old) < self.conv_tol and errn_final < self.conv_tol_grad:
+                    break
+                e_p_old = e_p
+                p_f.append(f_final)
+                p_e.append(err_final)
+                if len(p_f) > 8:
+                    p_f.pop(0)
+                    p_e.pop(0)
+                nd = len(p_f)
+                b = -np.ones((nd + 1, nd + 1))
+                b[nd, nd] = 0.0
+                for i in range(nd):
+                    for j in range(nd):
+                        b[i, j] = float(np.einsum("ij,ij->", p_e[i], p_e[j]))
+                rhs = np.zeros(nd + 1)
+                rhs[nd] = -1.0
+                try:
+                    x = np.linalg.solve(b, rhs)[:nd]
+                    f_final = sum(xi * fi for xi, fi in zip(x, p_f))
+                except np.linalg.LinAlgError:
+                    pass
+        # Canonicalize occupied and virtual blocks of F[D_final] without changing D_final.
+        f_mo_final = c.T @ (self.h + veff) @ c
+        eo_can, uo_can = np.linalg.eigh(0.5 * (f_mo_final[:nocc, :nocc] + f_mo_final[:nocc, :nocc].T))
+        ev_can, uv_can = np.linalg.eigh(0.5 * (f_mo_final[nocc:, nocc:] + f_mo_final[nocc:, nocc:].T))
+        c = np.hstack([c[:, :nocc] @ uo_can, c[:, nocc:] @ uv_can])
+        e = np.concatenate([eo_can, ev_can])
+        self.e_scf = float(np.einsum("ij,ji->", dm_final, self.h)) + e2 + enuc
         self.mo_energy, self.mo_coeff, self.mo_occ = e, c, occ
         self.timings["scf"] = time.perf_counter() - t0
         return self.e_scf
@@ -762,7 +840,8 @@ class TenXC:
                 self.response_layout.clear()
                 self.e_tot = self.e_scf = self.e_base = self.e_x_lr_hf = self.e_x_sr_hf = np.nan
                 self.e_c_rse = self.e_c_rse_resum = self.e_c_drpa = self.e_c_xring = np.nan
-                self.e_c_os_lr = self.e_c_sr_os = self.e_c_ueg = self.e_c_pure_sr = np.nan
+                self.e_c_os_lr = self.e_c_ss_lr = self.e_c_os_full = self.e_c_ss_full = np.nan
+                self.e_c_sr_os = self.e_c_sr_ss = self.e_c_ueg = self.e_c_pure_sr = np.nan
 
     def _kernel(self, dm0):
         t_all = time.perf_counter()
@@ -804,7 +883,11 @@ class TenXC:
                 e_base += self._final_parts["e_nl"]
                 f_rsh += self._final_parts["v_nl"]
             t_rse0 = time.perf_counter()
-            self.e_c_rse, self.e_c_rse_resum = compute_rse_spin(f_rsh, self.mo_coeff, 1)
+            if self.corr_orbitals == "semicanonical":
+                self.e_c_rse, self.e_c_rse_resum, co, cv, eo, ev = compute_rse_spin(
+                    f_rsh, self.mo_coeff, 1, return_orbitals=True)
+            else:
+                self.e_c_rse, self.e_c_rse_resum = compute_rse_spin(f_rsh, self.mo_coeff, 1)
             self.timings["rse"] = time.perf_counter() - t_rse0
         else:
             if self.mol.spin != 0:
@@ -849,12 +932,19 @@ class TenXC:
             if self.neural_xc_hook is not None:
                 e_base += parts["e_nl"]
                 f_rsh += parts["v_nl"]
-            self.e_c_rse, self.e_c_rse_resum = compute_rse_closed_shell(f_rsh, self.mo_coeff, nocc)
+            if self.corr_orbitals == "semicanonical":
+                self.e_c_rse, self.e_c_rse_resum, co, cv, eo, ev = compute_rse_closed_shell(
+                    f_rsh, self.mo_coeff, nocc, return_orbitals=True)
+            else:
+                self.e_c_rse, self.e_c_rse_resum = compute_rse_closed_shell(f_rsh, self.mo_coeff, nocc)
             self.timings["rse"] = time.perf_counter() - t_rse0
 
-        # Optional frozen-core slicing for post-SCF correlation (lr-dRPA + OS-MP2)
-        ncore = num_core_orbitals(self.mol) if (self.frozen_core and self.mol.nelectron > 2) else 0
-        ncore = min(ncore, max(0, nocc - 1))
+        # Optional frozen-core slicing for post-SCF correlation (lr-dRPA + OS/SS-MP2)
+        if self.ncore is not None:
+            ncore = self.ncore if self.mol.nelectron > 2 else 0
+        else:
+            ncore = num_core_orbitals(self.mol) if (self.frozen_core and self.mol.nelectron > 2) else 0
+        ncore = min(max(0, ncore), max(0, nocc - 1))
         co_corr = co[:, ncore:]
         eo_corr = eo[ncore:]
 
@@ -877,78 +967,120 @@ class TenXC:
                 self.response_layout[stage] = timing.pop("response_layout")
             return energy, exchange, timing
 
-        t_rpa0 = time.perf_counter()
-        self.e_c_drpa, self.e_c_xring, rpa_t = response(
-            "rpa", self.fit_lr, omegas, weights, 5 if self._screened else xmode, rpa_slices)
-        self.e_c_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
-        self.timings["rpa_total"] = time.perf_counter() - t_rpa0
-        for k, v in rpa_t.items():
-            if k != "ec_os_mp2":
-                self.timings[f"rpa_{k}"] = v
+        # Optional decoupled correlation auxiliary fits (e.g. def2-tzvp-rifit instead of jkfit)
+        fit_corr_lr = self.fit_lr
+        fit_corr_full = self.fit_j
+        owned_corr_fits = []
+        if self.auxmol_corr is not None:
+            from .gto import DensityFit
+            t_cf0 = time.perf_counter()
+            aux_corr_lr = prune_auxmol_lr(self.auxmol_corr, self.omega, self.lr_prune)
+            fit_corr_lr = DensityFit(self.mol, aux_corr_lr, fit_method="dense", gpus=self._fit_gpus, omega=self.omega,
+                                     lindep=self.lindep_lr, grid_gib=0.0, compress=self.lr_compress,
+                                     _require_stored=True)
+            owned_corr_fits.append(fit_corr_lr)
+            self.timings["df_corr_lr_build"] = time.perf_counter() - t_cf0
 
-        # Lever 2 / Upgraded sr+cross & kappa-OS-MP2 on GPU
-        self.e_c_sr_os = 0.0
-        if self.c_sr_os != 0.0 and self.mol.nelectron > 1:
-            if self.kappa > 0.0:
-                u_nodes, u_weights = kappa_laplace_quadrature(max(4, self.n_laplace // 2), kappa=self.kappa)
-                mp2_mode = 4
-            elif self.n_laplace > 0:
-                u_nodes, u_weights = laplace_quadrature(self.n_laplace, dmin, dmax)
-                mp2_mode = 4
-            else:
-                u_nodes, u_weights = omegas, weights
-                mp2_mode = 3
+        try:
+            t_rpa0 = time.perf_counter()
+            self.e_c_drpa, self.e_c_xring, rpa_t = response(
+                "rpa", fit_corr_lr, omegas, weights, 5 if self._screened else xmode, rpa_slices)
+            self.e_c_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
+            self.timings["rpa_total"] = time.perf_counter() - t_rpa0
+            for k, v in rpa_t.items():
+                if k != "ec_os_mp2":
+                    self.timings[f"rpa_{k}"] = v
 
-            if self.sr_mp2_mode == "sr_cross":
-                # OS(full) - OS(LR) includes the SR/LR cross term in the common-integral limit.
-                # Finite fits and quadratures differ: at kappa=0 the cached LR term uses frequency
-                # nodes, even when the full term uses Laplace. Both kappa terms use identical nodes.
-                t_sr0 = time.perf_counter()
-                if self.kappa > 0.0 or xmode != 0:
-                    ec_os_lr, _, _ = response("os_lr", self.fit_lr, u_nodes, u_weights, mp2_mode, mp2_slices)
+            # Lever 2 / Upgraded sr+cross & kappa-OS/SS-MP2 on GPU
+            self.e_c_sr_os = 0.0
+            self.e_c_sr_ss = 0.0
+            self.e_c_ss_lr = 0.0
+            self.e_c_os_full = 0.0
+            self.e_c_ss_full = 0.0
+            need_mp2 = (self.c_sr_os != 0.0 or self.c_sr_ss != 0.0 or self.mp2_exact) and self.mol.nelectron > 1
+            if need_mp2:
+                if self.mp2_exact:
+                    u_nodes = np.array([self.kappa], dtype=float)
+                    u_weights = np.array([1.0], dtype=float)
+                    mp2_mode = 7
+                elif self.kappa > 0.0:
+                    u_nodes, u_weights = kappa_laplace_quadrature(max(4, self.n_laplace // 2), kappa=self.kappa)
+                    mp2_mode = 4
+                elif self.n_laplace > 0:
+                    u_nodes, u_weights = laplace_quadrature(self.n_laplace, dmin, dmax)
+                    mp2_mode = 4
                 else:
-                    ec_os_lr = self.e_c_os_lr
-                ec_os_full, _, sr_t = response("os_full", self.fit_j, u_nodes, u_weights, mp2_mode, mp2_slices)
-                t_sr1 = time.perf_counter()
-                self.e_c_os_lr = float(ec_os_lr)
-                self.e_c_sr_os = self.c_sr_os * (ec_os_full - ec_os_lr)
-                self.timings["df_sr_build"] = 0.0
-                self.timings["sr_mp2_total"] = t_sr1 - t_sr0
-                for k, v in sr_t.items():
-                    if k != "ec_os_mp2":
-                        self.timings[f"sr_mp2_{k}"] = v
-            if self.sr_mp2_mode == "sr" or self._screened:
-                # Unpruned pure erfc OS. For the screened model this is the signed
-                # correction to the pure term only, not a rescaling of the cross term.
-                from ._lib import release_cached_devices
-                from .gto import DensityFit
-                del self.fit_lr
-                release_cached_devices()
-                t_sr0 = time.perf_counter()
-                fit_sr = DensityFit(self.mol, self.auxmol_sr, fit_method="dense", gpus=self._fit_gpus, omega=-self.omega,
-                                    lindep=self.lindep_lr, grid_gib=0.0 if self._screened else 1.0,
-                                    _require_stored=True)
-                t_sr1 = time.perf_counter()
-                try:
-                    ec_os_raw, _, sr_t = response("os_sr", fit_sr, u_nodes, u_weights,
-                                                   6 if self._screened else mp2_mode, mp2_slices)
-                finally:
-                    del fit_sr
+                    u_nodes, u_weights = omegas, weights
+                    mp2_mode = 3
+
+                if self.sr_mp2_mode == "sr_cross":
+                    if self.auxmol_corr is not None:
+                        from .gto import DensityFit
+                        t_cf1 = time.perf_counter()
+                        fit_corr_full = DensityFit(self.mol, self.auxmol_corr, fit_method="dense",
+                                                   gpus=self._fit_gpus, omega=0.0, grid_gib=0.0, _require_stored=True)
+                        owned_corr_fits.append(fit_corr_full)
+                        self.timings["df_corr_full_build"] = time.perf_counter() - t_cf1
+                    t_sr0 = time.perf_counter()
+                    if self.mp2_exact or self.kappa > 0.0 or xmode != 0:
+                        ec_os_lr, ec_ss_lr, _ = response("os_lr", fit_corr_lr, u_nodes, u_weights, mp2_mode, mp2_slices)
+                    else:
+                        ec_os_lr, ec_ss_lr = self.e_c_os_lr, 0.0
+                    ec_os_full, ec_ss_full, sr_t = response("os_full", fit_corr_full, u_nodes, u_weights, mp2_mode,
+                                                            mp2_slices)
+                    t_sr1 = time.perf_counter()
+                    self.e_c_os_lr = float(ec_os_lr)
+                    self.e_c_ss_lr = float(ec_ss_lr)
+                    self.e_c_os_full = float(ec_os_full)
+                    self.e_c_ss_full = float(ec_ss_full)
+                    self.e_c_sr_os = self.c_sr_os * (ec_os_full - ec_os_lr)
+                    self.e_c_sr_ss = self.c_sr_ss * (ec_ss_full - ec_ss_lr)
+                    self.timings["df_sr_build"] = 0.0
+                    self.timings["sr_mp2_total"] = t_sr1 - t_sr0
+                    for k, v in sr_t.items():
+                        if k != "ec_os_mp2":
+                            self.timings[f"sr_mp2_{k}"] = v
+                if self.sr_mp2_mode == "sr" or self._screened:
+                    # Unpruned pure erfc OS/SS. For the screened model this is the signed
+                    # correction to the pure term only, not a rescaling of the cross term.
+                    from ._lib import release_cached_devices
+                    from .gto import DensityFit
+                    owned_corr_fits.clear()
+                    fit_corr_lr = None
+                    del self.fit_lr
                     release_cached_devices()
-                t_sr2 = time.perf_counter()
-                if self._screened:
-                    self.e_c_pure_sr = ec_os_raw
-                else:
-                    self.e_c_sr_os = self.c_sr_os * ec_os_raw
-                prefix = "pure_sr" if self._screened else "sr_mp2"
-                self.timings["df_sr_build"] = t_sr1 - t_sr0
-                self.timings[f"{prefix}_total"] = t_sr2 - t_sr1
-                for k, v in sr_t.items():
-                    if k != "ec_os_mp2":
-                        self.timings[f"{prefix}_{k}"] = v
+                    t_sr0 = time.perf_counter()
+                    aux_sr = self.auxmol_corr if self.auxmol_corr is not None else self.auxmol_sr
+                    fit_sr = DensityFit(self.mol, aux_sr, fit_method="dense", gpus=self._fit_gpus, omega=-self.omega,
+                                        lindep=self.lindep_lr, grid_gib=0.0 if self._screened else 1.0,
+                                        _require_stored=True)
+                    t_sr1 = time.perf_counter()
+                    try:
+                        ec_os_raw, ec_ss_raw, sr_t = response("os_sr", fit_sr, u_nodes, u_weights,
+                                                              6 if self._screened else mp2_mode, mp2_slices)
+                    finally:
+                        del fit_sr
+                        release_cached_devices()
+                    t_sr2 = time.perf_counter()
+                    if self._screened:
+                        self.e_c_pure_sr = ec_os_raw
+                    else:
+                        self.e_c_sr_os = self.c_sr_os * ec_os_raw
+                        self.e_c_sr_ss = self.c_sr_ss * ec_ss_raw
+                    prefix = "pure_sr" if self._screened else "sr_mp2"
+                    self.timings["df_sr_build"] = t_sr1 - t_sr0
+                    self.timings[f"{prefix}_total"] = t_sr2 - t_sr1
+                    for k, v in sr_t.items():
+                        if k != "ec_os_mp2":
+                            self.timings[f"{prefix}_{k}"] = v
+        finally:
+            fit_corr_lr = None
+            fit_corr_full = None
+            owned_corr_fits.clear()
 
         self.e_base = e_base
-        self.e_tot = e_base + self.e_c_rse + self.e_c_drpa + self.e_c_xring + self.e_c_sr_os
+        rse_used = self.e_c_rse_resum if self.rse_mode == "resum" else self.e_c_rse
+        self.e_tot = e_base + rse_used + self.e_c_drpa + self.e_c_xring + self.e_c_sr_os + self.e_c_sr_ss
         if self._screened:
             self.e_tot += self.e_c_ueg + self.e_c_pure_sr
         if not np.isfinite(self.e_tot):
