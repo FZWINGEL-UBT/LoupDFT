@@ -34,6 +34,18 @@
   --ldft-eco-bg: rgba(37, 64, 106, 0.16);
 }
 
+/* ---- Wider desktop layout for benchmark and reference tables ---- */
+
+.md-grid {
+  max-width: 90rem;
+}
+
+@media screen and (min-width: 76.25em) {
+  .md-sidebar {
+    width: 11.2rem;
+  }
+}
+
 /* ---- Hero block on index.md ---- */
 
 .loupdft-hero {
@@ -124,18 +136,45 @@
   margin-bottom: 0;
 }
 
-/* ---- Refined tables (tabular numerals for benchmarks and tolerances) ---- */
+/* ---- Refined tables (tabular numerals, compact padding, full content width) ---- */
+
+.md-typeset__scrollwrap {
+  margin: 1em 0;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.md-typeset__table {
+  display: block;
+  width: 100%;
+  padding: 0;
+}
 
 .md-typeset table:not([class]) {
-  font-size: 0.78rem;
+  display: table;
+  width: 100%;
+  font-size: 0.74rem;
+  line-height: 1.4;
   font-variant-numeric: tabular-nums;
   border-radius: 0.35rem;
-  overflow: hidden;
+}
+
+.md-typeset table:not([class]) th,
+.md-typeset table:not([class]) td {
+  min-width: 0;
+  padding: 0.52em 0.68em;
+  vertical-align: top;
 }
 
 .md-typeset table:not([class]) th {
   font-weight: 600;
-  white-space: nowrap;
+  white-space: normal;
+  vertical-align: bottom;
+  line-height: 1.25;
+}
+
+.md-typeset table:not([class]) code {
+  font-size: 0.88em;
 }
 
 .md-typeset table:not([class]) tbody tr:nth-child(even) {

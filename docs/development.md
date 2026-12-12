@@ -1,3 +1,8 @@
+---
+hide:
+  - navigation
+---
+
 # Development
 
 This page covers working on LoupDFT itself: repository layout, layer-dependency enforcement, the oracle-first testing discipline, running tests and sanitizers, regenerating generated CUDA/C++ headers, and building this documentation site. For installing and compiling the library to run calculations, see [Install & Build](install.md).

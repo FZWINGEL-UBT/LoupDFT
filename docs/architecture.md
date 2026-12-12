@@ -1,3 +1,8 @@
+---
+hide:
+  - navigation
+---
+
 # Architecture
 
 LoupDFT is a clean-sheet C++20 and CUDA/HIP electronic-structure engine built from the blueprint in `Architecture.md.txt` and tracked step by step in `PLAN.md`. Its central design invariant is that **wavefunctions, densities, potentials, and projectors remain in device memory throughout the self-consistent cycle** — the host reads only eigenvalues, convergence scalars, and small mixing matrices — while every physical operator is isolated inside a strict six-layer dependency hierarchy and verified against an independent oracle before any higher layer consumes it.

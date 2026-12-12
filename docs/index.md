@@ -1,3 +1,8 @@
+---
+hide:
+  - navigation
+---
+
 <div class="loupdft-hero" markdown>
 
 # LoupDFT

@@ -1,3 +1,8 @@
+---
+hide:
+  - navigation
+---
+
 # TenXC: Range-Separated Fifth-Rung Functional on GPU
 
 **TenXC** (`loupdft.tenxc.TenXC`) is LoupDFT's native GPU range-separated hybrid and fifth-rung post-SCF electronic-energy engine, built directly on the molecular Gaussian-type orbital (GTO) density-fitting and Becke-grid stack ([Molecular GTO & DF-RKS](guide/molecular-gto.md)). Rather than relying on empirical dispersion corrections or external post-HF codes, TenXC couples a short-range semilocal exchange-correlation functional with exact long-range Hartree–Fock exchange and GPU-native long-range random-phase-approximation (`lr-dRPA`), renormalized single-excitation (`rSE`), optional all-order exchange-ring (`AC-SOSEX` / `AXK`), and opposite-spin second-order (`OS-MP2`) correlation terms.
@@ -478,17 +483,17 @@ The `DH-Lin` and `Fast-*` columns below were **frozen-orbital reweightings** (no
 
 Measured on the earlier `cb627cf` physical baseline (`def2-universal-jkfit`, grid level 3 with coarse level 0 + FP32 incremental SCF, $N_\omega = 20$ Gauss–Legendre nodes; another lightweight process held 1.37 GiB VRAM throughout):
 
-| Molecule (Basis) | Atoms | $N_{\mathrm{AO}}$ | $N_{\mathrm{aux}}$ | Mode | DF $J$ (s) | DF LR (s) | SCF (s) | RPA $B_{ia}$ (s) | RPA GEMM (s) | RPA Chol (s) | RPA Total (s) | rSE (ms) | Total (s) | Peak VRAM (MiB) |
-| :--- | ---: | ---: | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **alanine** (`def2-TZVP`) | 13 | 228 | 582 | Ozaki INT8→FP64 | 0.06 | 0.40 | 1.43 | 0.02 | 0.08 | 0.07 | 0.17 | 69.3 | 2.49 | 7,397 |
-| **alanine** (`def2-TZVP`) | 13 | 228 | 582 | Native FP64 | 0.07 | 0.52 | 1.42 | 0.02 | 0.22 | 0.07 | 0.32 | 110.5 | 2.80 | 7,399 |
-| **caffeine** (`def2-TZVP`) | 24 | 494 | 1,242 | Ozaki INT8→FP64 | 1.04 | 2.14 | 6.12 | 0.20 | 0.97 | 0.19 | 1.45 | 305.9 | 11.66 | 15,247 |
-| **caffeine** (`def2-TZVP`) | 24 | 494 | 1,242 | Native FP64 | 1.05 | 2.15 | 8.50 | 0.22 | 4.52 | 0.19 | 5.00 | 176.0 | 17.46 | 15,247 |
-| **caffeine** (`pcSseg-2`) | 24 | 644 | 1,242 | Ozaki INT8→FP64 | 1.40 | 2.18 | 8.14 | 0.33 | 1.40 | 0.19 | 2.02 | 239.4 | 14.58 | 15,997 |
-| **caffeine** (`pcSseg-2`) | 24 | 644 | 1,242 | Native FP64 | 1.42 | 3.70 | 11.66 | 0.40 | 6.04 | 0.17 | 6.72 | 293.4 | 24.43 | 15,997 |
-| **ala4** (`def2-TZVP`) | 43 | 783 | 1,989 | Ozaki INT8→FP64 | 3.00 | 6.74 | 20.53 | 0.83 | 4.22 | 0.46 | 5.82 | 496.6 | 37.68 | 19,567 |
-| **ala4** (`def2-TZVP`) | 43 | 783 | 1,989 | Native FP64 | 3.12 | 8.08 | 34.09 | 1.35 | 29.22 | 0.41 | 31.30 | 382.9 | 78.04 | 19,567 |
-| **ala8** (`def2-TZVP`, host-$B$ stream) | 83 | 1,523 | 3,865 | Ozaki INT8→FP64 | 48.84 | 41.46 | 137.69 | 74.74 | 53.80 | 1.86 | 133.26 | 1113.3 | 365.53 | 15,673 |
+| Molecule (Basis) | Atoms / $N_{\mathrm{AO}}$ / $N_{\mathrm{aux}}$ | Mode | DF $J$ (s) | DF LR (s) | SCF (s) | RPA $B_{ia}$ (s) | RPA GEMM (s) | RPA Chol (s) | RPA Total (s) | rSE (ms) | Total (s) | Peak VRAM (MiB) |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **alanine** (`def2-TZVP`) | 13 / 228 / 582 | Ozaki INT8→FP64 | 0.06 | 0.40 | 1.43 | 0.02 | 0.08 | 0.07 | 0.17 | 69.3 | 2.49 | 7,397 |
+| **alanine** (`def2-TZVP`) | 13 / 228 / 582 | Native FP64 | 0.07 | 0.52 | 1.42 | 0.02 | 0.22 | 0.07 | 0.32 | 110.5 | 2.80 | 7,399 |
+| **caffeine** (`def2-TZVP`) | 24 / 494 / 1,242 | Ozaki INT8→FP64 | 1.04 | 2.14 | 6.12 | 0.20 | 0.97 | 0.19 | 1.45 | 305.9 | 11.66 | 15,247 |
+| **caffeine** (`def2-TZVP`) | 24 / 494 / 1,242 | Native FP64 | 1.05 | 2.15 | 8.50 | 0.22 | 4.52 | 0.19 | 5.00 | 176.0 | 17.46 | 15,247 |
+| **caffeine** (`pcSseg-2`) | 24 / 644 / 1,242 | Ozaki INT8→FP64 | 1.40 | 2.18 | 8.14 | 0.33 | 1.40 | 0.19 | 2.02 | 239.4 | 14.58 | 15,997 |
+| **caffeine** (`pcSseg-2`) | 24 / 644 / 1,242 | Native FP64 | 1.42 | 3.70 | 11.66 | 0.40 | 6.04 | 0.17 | 6.72 | 293.4 | 24.43 | 15,997 |
+| **ala4** (`def2-TZVP`) | 43 / 783 / 1,989 | Ozaki INT8→FP64 | 3.00 | 6.74 | 20.53 | 0.83 | 4.22 | 0.46 | 5.82 | 496.6 | 37.68 | 19,567 |
+| **ala4** (`def2-TZVP`) | 43 / 783 / 1,989 | Native FP64 | 3.12 | 8.08 | 34.09 | 1.35 | 29.22 | 0.41 | 31.30 | 382.9 | 78.04 | 19,567 |
+| **ala8** (`def2-TZVP`, host-$B$ stream) | 83 / 1,523 / 3,865 | Ozaki INT8→FP64 | 48.84 | 41.46 | 137.69 | 74.74 | 53.80 | 1.86 | 133.26 | 1113.3 | 365.53 | 15,673 |
 
 On 43-atom `ala4`, Ozaki INT8→FP64 cut the FP64 RPA GEMM phase by 6.9× ($29.22 \to 4.22\ \mathrm{s}$) and total wall time by 2.07× ($78.04 \to 37.68\ \mathrm{s}$). On 83-atom `ala8`, automatic host-$B$ streaming kept peak VRAM at $15.7\ \mathrm{GiB}$ inside a 20 GB card.
 
