@@ -36,6 +36,14 @@ def _ptr(a, t="d"):
     return a.ctypes.data_as(ctypes.POINTER(ctypes.c_double if t == "d" else ctypes.c_int))
 
 
+def _opt_ptr(a, t="d"):
+    import ctypes
+    ctype = ctypes.c_double if t == "d" else ctypes.c_int
+    if a is None or a.size == 0:
+        return ctypes.POINTER(ctype)()
+    return a.ctypes.data_as(ctypes.POINTER(ctype))
+
+
 def _host_available_bytes():
     """Available host RAM (bytes), respecting Linux cgroup v2 memory limits when present."""
     avail = None
@@ -328,6 +336,7 @@ class DensityFit:
         m = np.zeros((self.naux, self.naux))
         check(lib().ldft_gto_metric(self._h, _ptr(m)))
         self.metric = m
+        self.naux_raw = self.naux
         wfit = None
         if compress > 0.0:
             # Smooth-kernel spectral auxiliary compression (e.g. erf(omega r)/r):
@@ -366,6 +375,7 @@ class DensityFit:
                 check(lib().ldft_gto_build_ldf(self._h, _ptr(wfit), _ptr(m)))
             else:
                 check(lib().ldft_gto_build_df(self._h, _ptr(wfit)))
+        self._wfit = wfit
         if self.fit_method != "local":
             nd = ctypes.c_int()
             check(lib().ldft_gto_b_device_cols(self._h, ctypes.byref(nd)))
@@ -446,10 +456,33 @@ class DensityFit:
         check(lib().ldft_gto_coulomb(self._h, _ptr(d), _ptr(j)))
         return np.ascontiguousarray(j)
 
+    def fit_coeffs(self, dm):
+        """Raw spherical auxiliary density-fit coefficients c_fit = M^-1 (P|D) (length naux_raw)."""
+        from ._lib import check, lib
+        d = np.asfortranarray(dm, float)
+        c = np.zeros(self.naux_raw, dtype=float)
+        check(lib().ldft_gto_fit_coeffs(self._h, _ptr(d), _ptr(c)))
+        return c
+
+    def aux_j_from_coeffs(self, c_vec):
+        """Coulomb-like AO matrix J_mn = sum_P (mn|P) c_vec[P] for raw spherical aux vector c_vec (naux_raw,)."""
+        from ._lib import check, lib
+        c_raw = np.ascontiguousarray(c_vec, dtype=float).ravel()
+        if c_raw.shape != (self.naux_raw,):
+            raise ValueError(f"c_vec length {c_raw.size} != naux_raw {self.naux_raw}")
+        c_w = None
+        if self.fit_method == "dense" and not self.direct:
+            c_w = np.ascontiguousarray(self._wfit @ (self.metric @ c_raw), dtype=float)
+        j = np.zeros((self.nao, self.nao), order="F")
+        check(lib().ldft_gto_aux_j_from_coeffs(self._h, _ptr(c_raw), _opt_ptr(c_w), _ptr(j)))
+        return np.ascontiguousarray(j)
+
     def get_k_factors(self, x, y=None):
         """K of the density X Y^T (Y = X when None)."""
         from ._lib import check, lib
         xf = np.asfortranarray(x, float)
+        if xf.shape[1] == 0:
+            return np.zeros((self.nao, self.nao), dtype=float)
         yf = xf if y is None else np.asfortranarray(y, float)
         k = np.zeros((self.nao, self.nao), order="F")
         check(lib().ldft_gto_exchange(self._h, _ptr(xf), _ptr(yf), xf.shape[1], _ptr(k)))
@@ -571,6 +604,8 @@ class DensityFit:
         """COSX K of X Y^T (Y = X when None), or X Y^T + Y X^T for a symmetric update."""
         from ._lib import check, lib
         xf = np.asfortranarray(x, float)
+        if xf.shape[1] == 0:
+            return np.zeros((self.nao, self.nao), dtype=float)
         yf = xf if y is None else np.asfortranarray(y, float)
         k = np.zeros((self.nao, self.nao), order="F")
         exchange = lib().ldft_gto_snk_update if update else lib().ldft_gto_snk_exchange
@@ -652,6 +687,21 @@ class DensityFit:
                                      _ptr(x), _ptr(y), x.shape[1], _ptr(v), ctypes.byref(exc), ctypes.byref(nel)))
         return exc.value, nel.value, np.ascontiguousarray(v)
 
+    def vxc_uks(self, xa, xb, kind="pbe", x_scale=1.0, c_scale=1.0):
+        """(E_xc, nelec_a, nelec_b, V_xc_a, V_xc_b) of D_a = Xa Xa^T, D_b = Xb Xb^T (nb == 0 allowed)."""
+        import ctypes
+
+        from ._lib import check, lib
+        xaf = np.asfortranarray(xa, float)
+        xbf = np.asfortranarray(xb, float)
+        va = np.zeros((self.nao, self.nao), order="F")
+        vb = np.zeros((self.nao, self.nao), order="F")
+        exc, na, nb = ctypes.c_double(), ctypes.c_double(), ctypes.c_double()
+        check(lib().ldft_gto_vxc_uks(self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale),
+                                     _opt_ptr(xaf), xaf.shape[1], _opt_ptr(xbf), xbf.shape[1], _ptr(va), _ptr(vb),
+                                     ctypes.byref(exc), ctypes.byref(na), ctypes.byref(nb)))
+        return exc.value, na.value, nb.value, np.ascontiguousarray(va), np.ascontiguousarray(vb)
+
     def grad_jk(self, x, hyb):
         """Nuclear-gradient pieces of E_J - hyb/4 tr(D K[D]) for D = X X^T: (h_ao (nao, 3), h_aux (naux, 3)), the
         derivative by each function's centre (an atom's gradient: the sum over its functions)."""
@@ -662,6 +712,20 @@ class DensityFit:
         ho = np.zeros((3, self.nao))
         ha = np.zeros((3, self.naux))
         check(lib().ldft_gto_grad_jk(self._h, _ptr(xf), xf.shape[1], ctypes.c_double(hyb), _ptr(ho), _ptr(ha)))
+        return ho.T.copy(), ha.T.copy()
+
+    def grad_jk_uks(self, ca, cb, hyb, dm_tot=None):
+        """Nuclear-gradient pieces of E_J[D_tot] - hyb/2 (tr(D_a K[D_a]) + tr(D_b K[D_b])): (h_ao, h_aux)."""
+        import ctypes
+
+        from ._lib import check, lib
+        caf = np.asfortranarray(ca, float)
+        cbf = np.asfortranarray(cb, float)
+        dmf = None if dm_tot is None else np.asfortranarray(dm_tot, float)
+        ho = np.zeros((3, self.nao))
+        ha = np.zeros((3, self.naux))
+        check(lib().ldft_gto_grad_jk_uks(self._h, _opt_ptr(dmf), _opt_ptr(caf), caf.shape[1], _opt_ptr(cbf),
+                                         cbf.shape[1], ctypes.c_double(hyb), _ptr(ho), _ptr(ha)))
         return ho.T.copy(), ha.T.copy()
 
     def xc_grad(self, x, kind, x_scale, c_scale, atoms, ao_atom, owner, vol, radii_a):
@@ -682,6 +746,27 @@ class DensityFit:
         check(lib().ldft_gto_xc_grad(self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale),
                                      _ptr(xf), xf.shape[1], natm, _ptr(at), _ptr(aoa, "i"), _ptr(ow, "i"), _ptr(vo),
                                      _ptr(ra), _ptr(g), ctypes.byref(exc)))
+        return exc.value, g
+
+    def xc_grad_uks(self, xa, xb, kind, x_scale, c_scale, atoms, ao_atom, owner, vol, radii_a):
+        """(E_xc, gradient (natm, 3)) of spin-polarized grid XC energy for D_a = Xa Xa^T, D_b = Xb Xb^T."""
+        import ctypes
+
+        from ._lib import check, lib
+        xaf = np.asfortranarray(xa, float)
+        xbf = np.asfortranarray(xb, float)
+        at = np.ascontiguousarray(atoms, float)
+        natm = len(at)
+        aoa = np.ascontiguousarray(ao_atom, np.int32)
+        ow = np.ascontiguousarray(owner, np.int32)
+        vo = np.ascontiguousarray(vol, float)
+        ra = np.ascontiguousarray(radii_a, float)
+        g = np.zeros((natm, 3))
+        exc = ctypes.c_double()
+        check(lib().ldft_gto_xc_grad_uks(self._h, self._KINDS[kind], ctypes.c_double(x_scale),
+                                         ctypes.c_double(c_scale), _opt_ptr(xaf), xaf.shape[1], _opt_ptr(xbf),
+                                         xbf.shape[1], natm, _ptr(at), _ptr(aoa, "i"), _ptr(ow, "i"), _ptr(vo),
+                                         _ptr(ra), _ptr(g), ctypes.byref(exc)))
         return exc.value, g
 
     def _screened_target(self, factors):
@@ -774,16 +859,32 @@ class DensityFit:
     def centres(self):
         return np.ascontiguousarray(self.mol.atom_coords()[[int(s.split()[0]) for s in self.mol.ao_labels()]])
 
-    def giao_jk(self, mocc):
-        """London-orbital J^(1), K^(1) of D = 2 mocc mocc^T, each (3, nao, nao), as molecular_nmr.jk_giao_df."""
+    def giao_jk(self, mocc, dm=None, c_ext_far=None, need_j=True, need_k=True):
+        """London-orbital J^(1), K^(1) of D (default 2 mocc mocc^T) and K of 2 mocc mocc^T, each (3, nao, nao).
+        c_ext_far: optional raw spherical aux vector (length naux_raw) subtracted from c_fit = M^-1 (P|D) for
+        exact zero-cost far-field RI embedding (V_ext_far = -sum_P (mn|P) c_ext_far[P])."""
         from ._lib import check, lib
-        co = np.asfortranarray(mocc, float)
-        d = np.asfortranarray(2.0 * co @ co.T)
-        vj = np.zeros((3, self.nao, self.nao))
-        vk = np.zeros((3, self.nao, self.nao))
-        check(lib().ldft_gto_giao_jk(self._h, _ptr(co), co.shape[1], _ptr(d), _ptr(self.centres()), _ptr(vj),
-                                     _ptr(vk)))
-        return -np.ascontiguousarray(vj.transpose(0, 2, 1)), -np.ascontiguousarray(vk.transpose(0, 2, 1))
+        co = None if mocc is None else np.asfortranarray(mocc, float)
+        nocc = 0 if co is None else co.shape[1]
+        if need_j:
+            if dm is None:
+                d = np.asfortranarray(2.0 * co @ co.T) if nocc > 0 else np.zeros((self.nao, self.nao), order="F")
+            else:
+                d = np.asfortranarray(dm, float)
+        else:
+            d = None
+        cext = None
+        if c_ext_far is not None:
+            cext = np.ascontiguousarray(c_ext_far, dtype=float).ravel()
+            if cext.shape != (self.naux_raw,):
+                raise ValueError(f"c_ext_far length {cext.size} != naux_raw {self.naux_raw}")
+        vj = np.zeros((3, self.nao, self.nao)) if need_j else None
+        vk = np.zeros((3, self.nao, self.nao)) if need_k else None
+        check(lib().ldft_gto_giao_jk_ext(self._h, _opt_ptr(co), nocc, _opt_ptr(d), _ptr(self.centres()),
+                                         _opt_ptr(cext), _opt_ptr(vj), _opt_ptr(vk)))
+        out_j = None if vj is None else -np.ascontiguousarray(vj.transpose(0, 2, 1))
+        out_k = None if vk is None else -np.ascontiguousarray(vk.transpose(0, 2, 1))
+        return out_j, out_k
 
     def vxc_giao(self, dm=None, kind="pbe", x_scale=1.0, c_scale=1.0, factors=None):
         """The GIAO XC term (3, nao, nao), antisymmetric; the density as in vxc."""
@@ -795,3 +896,17 @@ class DensityFit:
         check(lib().ldft_gto_vxc_giao(self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale),
                                       _ptr(x), _ptr(y), x.shape[1], _ptr(v)))
         return np.ascontiguousarray(v.transpose(0, 2, 1))  # each block column-major
+
+    def vxc_giao_uks(self, xa, xb, kind="pbe", x_scale=1.0, c_scale=1.0):
+        """Spin-polarized GIAO XC terms (va, vb), each (3, nao, nao) antisymmetric, for D_a = Xa Xa^T, D_b = Xb Xb^T."""
+        import ctypes
+
+        from ._lib import check, lib
+        xaf = np.asfortranarray(xa, float)
+        xbf = np.asfortranarray(xb, float)
+        va = np.zeros((3, self.nao, self.nao))
+        vb = np.zeros((3, self.nao, self.nao))
+        check(lib().ldft_gto_vxc_giao_uks(self._h, self._KINDS[kind], ctypes.c_double(x_scale),
+                                          ctypes.c_double(c_scale), _opt_ptr(xaf), xaf.shape[1], _opt_ptr(xbf),
+                                          xbf.shape[1], _ptr(va), _ptr(vb)))
+        return np.ascontiguousarray(va.transpose(0, 2, 1)), np.ascontiguousarray(vb.transpose(0, 2, 1))

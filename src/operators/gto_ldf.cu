@@ -1449,18 +1449,32 @@ int GtoLdf::block_triples(int s0, int s1, std::vector<Triple>& tr, int lmax, boo
 }
 
 void GtoLdf::giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj,
-                     double* vk) {
+                     double* vk, const double* c_ext_far) {
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
   PhaseTimer pt(dev_, "ldf_giao_jk");
   const char* gs_env = std::getenv("LOUPDFT_GIAO_SKIP_ONE_CENTER");
   const bool giao_skip = !(gs_env && std::string(gs_env) == "0");
   const int nco = orb_.ncart, ns = orb_.nsph, nau = aux_.nsph;
-  const i64 nn = static_cast<i64>(ns) * ns, sbc = static_cast<i64>(ns) * nocc;
+  const i64 nn = static_cast<i64>(ns) * ns;
+  const bool do_j = (vj != nullptr);
+  const bool do_k = (vk != nullptr && co != nullptr && nocc > 0);
+  const i64 sbc = do_k ? static_cast<i64>(ns) * nocc : 0;
+  if (vj) dev_.zero(vj, 3 * nn * sizeof(double));
+  if (vk) dev_.zero(vk, 3 * nn * sizeof(double));
+  if (!do_j && !do_k) return;
 
-  // Exact global DF fit vector c_fit = M^-1 (P|D) in FP64.
-  double* cfit = ar.alloc<double>(nau);
-  coulomb_fit_vec(d, cfit);
+  // Exact global DF fit vector c_fit = M^-1 (P|D) - c_ext_far in FP64.
+  double* cfit = do_j ? ar.alloc<double>(nau) : nullptr;
+  if (do_j) {
+    if (d) coulomb_fit_vec(d, cfit);
+    else dev_.zero(cfit, nau * sizeof(double));
+    if (c_ext_far) {
+      double* cf = cfit;
+      const double* ce = c_ext_far;
+      parallel_for(dev_, nau, [=] __device__(i64 i) { cf[i] -= ce[i]; });
+    }
+  }
 
   // Local BC'[m + o ns + P ns nocc] = H(Co)_{P, o, m} = sum_n C^local_{P, mn} Co_{no}.
   struct Pinned {
@@ -1474,65 +1488,66 @@ void GtoLdf::giao_jk(const double* co, int nocc, const double* d, const std::vec
     }
   } bch{dev_};
 
-  const bool host_bcp = work_host_ ||
-                        (!work_fixed_ && static_cast<double>(sbc) * nau * 8.0 > 0.35 * (ar.capacity() - ar.used()));
-  double* bcp = host_bcp ? nullptr : ar.alloc<double>(sbc * nau);
-  if (host_bcp) {
-    void* hp = nullptr;
-    const std::size_t hb = static_cast<std::size_t>(sbc) * nau * sizeof(double);
-    if (gpuMallocHost(&hp, hb) != gpuSuccess || !hp)
-      throw std::runtime_error("gto_ldf: cannot pin host memory for GIAO BC'");
-    bch.p = static_cast<double*>(hp);
-    const double room = static_cast<double>(ar.capacity() - ar.used());
-    const int oc = static_cast<int>(std::min<double>(nocc, std::max(1.0, 0.25 * room / (8.0 * ns * nau))));
-    for (int o0 = 0; o0 < nocc; o0 += oc) {
+  const bool host_bcp =
+      do_k && (work_host_ ||
+               (!work_fixed_ && static_cast<double>(sbc) * nau * 8.0 > 0.35 * (ar.capacity() - ar.used())));
+  double* bcp = (do_k && !host_bcp) ? ar.alloc<double>(sbc * nau) : nullptr;
+  if (do_k) {
+    if (host_bcp) {
+      void* hp = nullptr;
+      const std::size_t hb = static_cast<std::size_t>(sbc) * nau * sizeof(double);
+      if (gpuMallocHost(&hp, hb) != gpuSuccess || !hp)
+        throw std::runtime_error("gto_ldf: cannot pin host memory for GIAO BC'");
+      bch.p = static_cast<double*>(hp);
+      const double room = static_cast<double>(ar.capacity() - ar.used());
+      const int oc = static_cast<int>(std::min<double>(nocc, std::max(1.0, 0.25 * room / (8.0 * ns * nau))));
+      for (int o0 = 0; o0 < nocc; o0 += oc) {
+        ArenaScope s2(ar);
+        const int oq = std::min(oc, nocc - o0);
+        double* h_raw = ar.alloc<double>(static_cast<i64>(nau) * oq * ns);
+        double* a = ar.alloc<double>(static_cast<i64>(ns) * oq * nau);
+        contract_c_x_f64(co + static_cast<i64>(o0) * ns, oq, h_raw);
+        const double* hr = h_raw;
+        parallel_for(dev_, static_cast<i64>(ns) * oq * nau, [=] __device__(i64 i) {
+          const i64 m = i % ns, o = (i / ns) % oq, p = i / (static_cast<i64>(ns) * oq);
+          a[i] = hr[p + static_cast<i64>(nau) * (o + static_cast<i64>(oq) * m)];
+        });
+        LDFT_CUDA(gpuMemcpy2DAsync(bch.p + static_cast<i64>(o0) * ns, sbc * sizeof(double), a,
+                                   static_cast<std::size_t>(ns) * oq * sizeof(double),
+                                   static_cast<std::size_t>(ns) * oq * sizeof(double), nau, gpuMemcpyDeviceToHost,
+                                   dev_.stream()));
+      }
+    } else {
       ArenaScope s2(ar);
-      const int oq = std::min(oc, nocc - o0);
-      double* h_raw = ar.alloc<double>(static_cast<i64>(nau) * oq * ns);
-      double* a = ar.alloc<double>(static_cast<i64>(ns) * oq * nau);
-      contract_c_x_f64(co + static_cast<i64>(o0) * ns, oq, h_raw);
+      double* h_raw = ar.alloc<double>(static_cast<i64>(nau) * nocc * ns);
+      contract_c_x_f64(co, nocc, h_raw);
       const double* hr = h_raw;
-      parallel_for(dev_, static_cast<i64>(ns) * oq * nau, [=] __device__(i64 i) {
-        const i64 m = i % ns, o = (i / ns) % oq, p = i / (static_cast<i64>(ns) * oq);
-        a[i] = hr[p + static_cast<i64>(nau) * (o + static_cast<i64>(oq) * m)];
+      double* bp = bcp;
+      parallel_for(dev_, sbc * nau, [=] __device__(i64 i) {
+        const i64 m = i % ns, o = (i / ns) % nocc, p = i / sbc;
+        bp[i] = hr[p + static_cast<i64>(nau) * (o + static_cast<i64>(nocc) * m)];
       });
-      LDFT_CUDA(gpuMemcpy2DAsync(bch.p + static_cast<i64>(o0) * ns, sbc * sizeof(double), a,
-                                 static_cast<std::size_t>(ns) * oq * sizeof(double),
-                                 static_cast<std::size_t>(ns) * oq * sizeof(double), nau, gpuMemcpyDeviceToHost,
-                                 dev_.stream()));
     }
-  } else {
-    ArenaScope s2(ar);
-    double* h_raw = ar.alloc<double>(static_cast<i64>(nau) * nocc * ns);
-    contract_c_x_f64(co, nocc, h_raw);
-    const double* hr = h_raw;
-    double* bp = bcp;
-    parallel_for(dev_, sbc * nau, [=] __device__(i64 i) {
-      const i64 m = i % ns, o = (i / ns) % nocc, p = i / sbc;
-      bp[i] = hr[p + static_cast<i64>(nau) * (o + static_cast<i64>(nocc) * m)];
-    });
   }
   pt.mark("bcp");
 
   double* rn = ar.alloc<double>(3LL * ns);
   dev_.upload(rn, centres.data(), 3LL * ns * sizeof(double));
-  dev_.zero(vj, 3 * nn * sizeof(double));
-  dev_.zero(vk, 3 * nn * sizeof(double));
 
   const std::size_t room = ar.capacity() - ar.used();
-  const double per_c = 8.0 * (3.0 * nco * nco + static_cast<double>(nco) * ns + 5.0 * nn + 2.5 * sbc +
-                              (bch.p ? 1.0 * sbc : 0.0));
+  const double per_c = 8.0 * (3.0 * nco * nco + static_cast<double>(nco) * ns + 5.0 * nn +
+                              (do_k ? (2.5 * sbc + (bch.p ? 1.0 * sbc : 0.0)) : 0.0));
   const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * room / per_c)));
-  double* bslot = bch.p ? ar.alloc<double>(sbc * cmax) : nullptr;
+  double* bslot = (do_k && bch.p) ? ar.alloc<double>(sbc * cmax) : nullptr;
   double* x = ar.alloc<double>(3LL * nco * nco * cmax);
   double* t = ar.alloc<double>(static_cast<i64>(nco) * ns * cmax);
   double* r = ar.alloc<double>(3 * nn * cmax);
   double* g = ar.alloc<double>(nn * cmax);
   double* gs = ar.alloc<double>(nn * cmax);
-  double* gc = ar.alloc<double>(sbc * cmax);
-  double* gt = ar.alloc<double>(sbc * cmax);
+  double* gc = do_k ? ar.alloc<double>(sbc * cmax) : nullptr;
+  double* gt = do_k ? ar.alloc<double>(sbc * cmax) : nullptr;
   const char* f32e = std::getenv("LOUPDFT_GIAO_F32");
-  const bool f32 = f32e ? std::atoi(f32e) != 0 : kGiaoF32Default;
+  const bool f32 = do_k && (f32e ? std::atoi(f32e) != 0 : kGiaoF32Default);
   float* cof = f32 ? ar.alloc<float>(sbc) : nullptr;
   float* bpf = f32 ? ar.alloc<float>(sbc * cmax) : nullptr;
   float* vkf = f32 ? ar.alloc<float>(nn) : nullptr;
@@ -1570,14 +1585,17 @@ void GtoLdf::giao_jk(const double* co, int nocc, const double* d, const std::vec
       p1 = c0 + cb;
     }
     const int pb = p1 - p0;
-    if (bch.p)
-      LDFT_CUDA(gpuMemcpyAsync(bslot, bch.p + static_cast<i64>(p0) * sbc,
-                               static_cast<std::size_t>(sbc) * pb * sizeof(double), gpuMemcpyHostToDevice,
-                               dev_.stream()));
-    const double* bblk = bch.p ? bslot : bcp + static_cast<i64>(p0) * sbc;
-    if (f32) {
-      cast_f64_to_f32_k<<<grid_for(sbc * pb), 256, 0, dev_.stream()>>>(bblk, sbc * pb, bpf);
-      LDFT_CUDA(gpuGetLastError());
+    const double* bblk = nullptr;
+    if (do_k) {
+      if (bch.p)
+        LDFT_CUDA(gpuMemcpyAsync(bslot, bch.p + static_cast<i64>(p0) * sbc,
+                                 static_cast<std::size_t>(sbc) * pb * sizeof(double), gpuMemcpyHostToDevice,
+                                 dev_.stream()));
+      bblk = bch.p ? bslot : bcp + static_cast<i64>(p0) * sbc;
+      if (f32) {
+        cast_f64_to_f32_k<<<grid_for(sbc * pb), 256, 0, dev_.stream()>>>(bblk, sbc * pb, bpf);
+        LDFT_CUDA(gpuGetLastError());
+      }
     }
     for (int xx = 0; xx < 3; ++xx) {
       const int y = (xx + 1) % 3, zc = (xx + 2) % 3;
@@ -1591,8 +1609,10 @@ void GtoLdf::giao_jk(const double* co, int nocc, const double* d, const std::vec
         gg[i] = -0.5 * (dy * rz[i] - dz * ry[i]);
       });
       sph_axis(aux_, p0, pb, c0, nn, 1, g, nn, 0, gs, nn, 0);
-      gemm(dev_, 'N', 'N', static_cast<int>(nn), 1, pb, 1.0, gs, static_cast<int>(nn), cfit + p0, pb, 1.0,
-           vj + static_cast<i64>(xx) * nn, static_cast<int>(nn));
+      if (do_j)
+        gemm(dev_, 'N', 'N', static_cast<int>(nn), 1, pb, 1.0, gs, static_cast<int>(nn), cfit + p0, pb, 1.0,
+             vj + static_cast<i64>(xx) * nn, static_cast<int>(nn));
+      if (!do_k) continue;
       const i64 rows = static_cast<i64>(ns) * pb;
       if (f32) {
         float* gsf = reinterpret_cast<float*>(g);
@@ -1622,13 +1642,15 @@ void GtoLdf::giao_jk(const double* co, int nocc, const double* d, const std::vec
     }
     s0 = s1;
   }
-  double* tmp = ar.alloc<double>(3 * nn);
-  dev_.copy(tmp, vk, 3 * nn * sizeof(double));
-  const double* tp = tmp;
-  parallel_for(dev_, 3 * nn, [=] __device__(i64 i) {
-    const i64 k = i / nn, j = i % nn, a = j % ns, b = j / ns;
-    vk[i] = tp[i] - tp[k * nn + a * ns + b];
-  });
+  if (do_k) {
+    double* tmp = ar.alloc<double>(3 * nn);
+    dev_.copy(tmp, vk, 3 * nn * sizeof(double));
+    const double* tp = tmp;
+    parallel_for(dev_, 3 * nn, [=] __device__(i64 i) {
+      const i64 k = i / nn, j = i % nn, a = j % ns, b = j / ns;
+      vk[i] = tp[i] - tp[k * nn + a * ns + b];
+    });
+  }
 }
 
 }  // namespace ldft::gto
