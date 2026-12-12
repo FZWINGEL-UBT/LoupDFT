@@ -350,6 +350,58 @@ class System:
         return {**dict(zip(names, values.tolist())), **dict(zip(sizes, counts.tolist())),
                 "orbital_space": orbital_space, "converged": True}
 
+    def rvv10(self, b: float = 10.0, c: float = 0.0093) -> float:
+        """Periodic rVV10 nonlocal van der Waals correlation energy (Ha/cell) on the converged SCF density."""
+        out = ctypes.c_double(0.0)
+        check(lib().ldft_system_rvv10(self._h, ctypes.c_double(b), ctypes.c_double(c), ctypes.byref(out)))
+        return float(out.value)
+
+    def tenxc_v4(self, *, orbital_space: str = "pw", ncore: int = 0, max_iter: int = 60,
+                 etol: float = 1.e-8, gtol: float = 1.e-6, omega: float = 0.42,
+                 sr_x: str = "r2scan_ityh", a_sr_scf: float = 0.0, a_sr: float = 0.0,
+                 c_sr_c: float = 1.0, vtau_floor: float = -0.9,
+                 vv10_scale: float = 0.0, vv10_b: float = 10.0, vv10_c: float = 0.0093,
+                 nomega: int = 28, pcut_sigma: float = 9.0,
+                 include_head_wings: bool = True, include_exx_velocity: bool = True) -> dict:
+        """Periodic TenXC v4 (Ha/cell) with G-space LR-dRPA, exact q->0 head/wings, rVV10,
+        collinear spin (nspin=1,2), metallic smearing, NLCC, ITYH SR-r2SCAN, and rank-revealing ACE.
+
+        ``orbital_space``: ``"pw"`` (full PW GKS), ``"bands"`` (band-space GKS), or ``"frozen"`` (parent + rSE).
+        Default (``a_sr=0.0, c_sr_c=1.0``) is the cusp-free periodic TenXC-rRPA model.
+        """
+        space_map = {"pw": 0, "bands": 1, "frozen": 2}
+        if orbital_space not in space_map:
+            raise ValueError("orbital_space must be 'pw', 'bands', or 'frozen'")
+        srx_map = {"r2scan": 0, "r2scan_ratio": 0, "r2scan_ityh": 1, "ityh": 1}
+        if sr_x not in srx_map:
+            raise ValueError("sr_x must be 'r2scan_ityh' or 'r2scan'")
+        flags = (1 if include_head_wings else 0) | (2 if include_exx_velocity else 0)
+        names = (
+            "e_one", "e_hartree", "e_ewald", "e_x_lr", "e_x_sr",
+            "e_x_sr_semilocal", "e_c_sr_semilocal", "e_scf", "e_base", "e_c_rse",
+            "e_c_drpa_body", "e_c_drpa_head_wings", "e_c_drpa",
+            "e_c_rvv10", "e_smearing", "e_tot",
+            "gap", "last_de", "residual",
+            "eps_inf_x", "eps_inf_y", "eps_inf_z",
+            "omega_p2_x", "omega_p2_y", "omega_p2_z",
+        )
+        sizes = ("iterations", "nk", "nbands", "nspin", "ncore", "nq", "ng_lr_max", "nomega")
+        values = np.empty(len(names), dtype=np.float64)
+        counts = np.empty(len(sizes), dtype=np.intc)
+        check(lib().ldft_system_tenxc_v4(
+            self._h, int(space_map[orbital_space]), int(ncore), int(max_iter),
+            ctypes.c_double(etol), ctypes.c_double(gtol), ctypes.c_double(omega), int(srx_map[sr_x]),
+            ctypes.c_double(a_sr_scf), ctypes.c_double(a_sr), ctypes.c_double(c_sr_c),
+            ctypes.c_double(vtau_floor), ctypes.c_double(vv10_scale), ctypes.c_double(vv10_b),
+            ctypes.c_double(vv10_c), int(nomega), ctypes.c_double(pcut_sigma), int(flags),
+            ptr(values), ptr(counts),
+        ))
+        res = {**dict(zip(names, values.tolist())), **dict(zip(sizes, counts.tolist())),
+               "orbital_space": orbital_space, "sr_x": sr_x, "converged": True}
+        res["eps_inf"] = [res["eps_inf_x"], res["eps_inf_y"], res["eps_inf_z"]]
+        res["omega_p2"] = [res["omega_p2_x"], res["omega_p2_y"], res["omega_p2_z"]]
+        return res
+
     def forces(self) -> dict:
         """Forces (natoms, 3) in Ha/Bohr of the last SCF state, with their terms (no stress is computed)."""
         check(lib().ldft_system_derivatives(self._h, 1, 0))

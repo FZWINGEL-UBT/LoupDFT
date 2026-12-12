@@ -34,6 +34,16 @@ ExxResult add_exchange(Device& dev, WaveFft& wf, const PwBasis& full, const c64*
 void add_exchange_trials(Device& dev, WaveFft& wf, const PwBasis& full, const c64* psi, int nbands,
                          int nocc, const c64* v, int width, double omega, bool real_fft, c64* hv);
 
+// Generalized single-spin-channel exchange supporting fractional occupations occ_k[nk * nbands] in [0, 1]
+// and spin degeneracy spin_weight (2.0 for nspin=1, 1.0 per spin channel for nspin=2).
+// psi and optional hpsi (null for energy only) are [nk][nbands][npw_pad] for ONE spin channel.
+ExxResult add_exchange_occ(Device& dev, WaveFft& wf, const PwBasis& full, const c64* psi, int nbands,
+                           const double* occ_k, const std::array<int, 3>& mesh, double omega,
+                           double sr_fraction, double spin_weight, bool real_fft, c64* hpsi);
+
+void add_exchange_trials_occ(Device& dev, WaveFft& wf, const PwBasis& full, const c64* psi, int nbands,
+                             const double* occ_k, const c64* v, int width, double omega, bool real_fft, c64* hv);
+
 // Also used for occupied-virtual transitions. Use the *full* sphere when
 // computing Miller bounds; the wavefunction basis may store only one sign.
 struct ExchangeBounds {

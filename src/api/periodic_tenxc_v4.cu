@@ -1,0 +1,661 @@
+#include "api/periodic_tenxc_v4.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <optional>
+#include <vector>
+
+#include "api/periodic_gks.hpp"
+#include "api/system.hpp"
+#include "api/system_exx.hpp"
+#include "api/tenxc_local.hpp"
+#include "core/arena.hpp"
+#include "core/error.hpp"
+#include "core/parallel_for.cuh"
+#include "derived/periodic_rpa_gspace.hpp"
+#include "numerics/blas.hpp"
+#include "numerics/dense_batched.hpp"
+#include "operators/periodic_exchange.hpp"
+#include "operators/periodic_rvv10.hpp"
+#include "solvers/lobpcg.hpp"
+#include "solvers/occupations.hpp"
+#include "solvers/subspace.hpp"
+
+namespace ldft {
+namespace {
+
+struct V4Space {
+  int nspin, nk, nks, nb, npw;
+  bool real;
+  i64 sw, sf;
+
+  explicit V4Space(System& s)
+      : nspin(s.params.nspin), nk(s.basis->nk()), nks(nspin * nk), nb(s.nbands),
+        npw((s.gamma_real ? s.basis_g : s.basis)->npw_pad()), real(s.gamma_real),
+        sw(static_cast<i64>(nb) * npw), sf(static_cast<i64>(nb) * nb) {}
+
+  void project(Device& dev, const c64* q, const c64* hpsi, c64* y) const {
+    wave_gemm(dev, real, 'C', 'N', nb, nb, npw, c64{1, 0}, q, npw, sw, hpsi, npw, sw, c64{0, 0}, y, nb, sf, nks);
+  }
+
+  void rotate(Device& dev, const c64* q, const c64* u, c64* psi) const {
+    wave_gemm(dev, real, 'N', 'N', npw, nb, nb, c64{1, 0}, q, npw, sw, u, nb, sf, c64{0, 0}, psi, npw, sw, nks);
+  }
+};
+
+void symmetrize_hermitian(Device& dev, int batch, int n, c64* f) {
+  const i64 sf = static_cast<i64>(n) * n;
+  parallel_for(dev, static_cast<i64>(batch) * sf, [=] __device__(i64 i) {
+    const i64 j = (i / sf) * sf + (i % n) * n + (i % sf) / n;
+    if (i <= j) {
+      const c64 a = (f[i] + conj(f[j])) * 0.5;
+      f[i] = a;
+      f[j] = conj(a);
+    }
+  });
+}
+
+void build_device_weights(Device& dev, const PwBasis& basis, int nspin, int nb,
+                          const std::vector<double>& occ, double* d_weights) {
+  const int nk = basis.nk();
+  std::vector<double> w(static_cast<std::size_t>(nspin) * nk * nb);
+  for (int sp = 0; sp < nspin; ++sp) {
+    for (int k = 0; k < nk; ++k) {
+      const double wk = basis.kweight()[k];
+      for (int b = 0; b < nb; ++b) {
+        const std::size_t idx = (static_cast<std::size_t>(sp) * nk + k) * nb + b;
+        w[idx] = wk * occ[idx];
+      }
+    }
+  }
+  dev.upload(d_weights, w.data(), w.size() * sizeof(double));
+}
+
+// Compute max_ks ||[F, diag(f)]||_F on host (tiny matrices, exact for both insulators and metals).
+double fock_commutator_norm(Device& dev, int nks, int nb, const c64* d_f, const std::vector<double>& occ,
+                            double g_s, std::vector<c64>& h_f) {
+  h_f.resize(static_cast<std::size_t>(nks) * nb * nb);
+  dev.download(h_f.data(), d_f, h_f.size() * sizeof(c64));
+  double peak = 0.0;
+  for (int ks = 0; ks < nks; ++ks) {
+    double s2 = 0.0;
+    const c64* fk = h_f.data() + static_cast<std::size_t>(ks) * nb * nb;
+    const double* ok = occ.data() + static_cast<std::size_t>(ks) * nb;
+    for (int j = 0; j < nb; ++j) {
+      const double fj = ok[j] / g_s;
+      for (int i = 0; i < nb; ++i) {
+        const double df = (ok[i] / g_s) - fj;
+        if (df > 1.0e-12) {
+          const c64 v = fk[static_cast<std::size_t>(j) * nb + i];
+          s2 += df * df * (v.re * v.re + v.im * v.im);
+        }
+      }
+    }
+    peak = std::max(peak, std::sqrt(s2));
+  }
+  return peak;
+}
+
+// Compute indirect gap (min LUMO - max HOMO) if insulating, else 0.0.
+double compute_gap(int nspin, int nk, int nb, const std::vector<double>& eps,
+                   const std::vector<double>& occ, double g_s) {
+  double gap = std::numeric_limits<double>::infinity();
+  for (int sp = 0; sp < nspin; ++sp) {
+    double homo = -std::numeric_limits<double>::infinity();
+    double lumo = std::numeric_limits<double>::infinity();
+    for (int k = 0; k < nk; ++k) {
+      const int ks = sp * nk + k;
+      for (int b = 0; b < nb; ++b) {
+        const double f = occ[ks * nb + b] / g_s;
+        const double e = eps[ks * nb + b];
+        if (f > 0.5) homo = std::max(homo, e);
+        else lumo = std::min(lumo, e);
+      }
+    }
+    if (std::isfinite(homo) && std::isfinite(lumo)) gap = std::min(gap, lumo - homo);
+  }
+  return std::isfinite(gap) ? std::max(0.0, gap) : 0.0;
+}
+
+// Generalized semicanonical / perturbation singles energy (Ren et al. PRB 88, 035120 (2013);
+// Klimes et al. JCP 143, 102816 (2015)) for nspin=1,2 and insulators or smeared metals.
+double compute_rse_singles(Device& dev, const V4Space& b, const c64* d_f_target,
+                           const std::vector<double>& ref_eps, const std::vector<double>& occ,
+                           bool is_insulator, const std::array<int, 2>& nocc_spin) {
+  const double g_s = 2.0 / static_cast<double>(b.nspin);
+  const int nk = b.nk, nb = b.nb;
+  if (is_insulator) {
+    // Semicanonical block diagonalization of F_oo and F_vv per (spin, k)
+    Arena& ar = dev.arena();
+    ArenaScope scope(ar);
+    std::vector<c64> h_f(static_cast<std::size_t>(b.nks) * b.sf);
+    dev.download(h_f.data(), d_f_target, h_f.size() * sizeof(c64));
+    double total = 0.0;
+    for (int sp = 0; sp < b.nspin; ++sp) {
+      const int no = nocc_spin[sp], nv = nb - no;
+      if (no <= 0 || nv <= 0) continue;
+      const i64 mm_max = std::max(static_cast<i64>(no) * no, static_cast<i64>(nv) * nv);
+      c64* block = ar.alloc<c64>(static_cast<i64>(nk) * mm_max);
+      c64* rot = ar.alloc_zero<c64>(static_cast<i64>(nk) * b.sf);
+      double* eps = ar.alloc<double>(static_cast<i64>(nk) * nb);
+      const c64* f_sp = d_f_target + static_cast<i64>(sp) * nk * b.sf;
+      for (const int start : {0, no}) {
+        const int m = (start == 0) ? no : nv;
+        const i64 mm = static_cast<i64>(m) * m;
+        parallel_for(dev, static_cast<i64>(nk) * mm, [=] __device__(i64 i) {
+          block[i] = f_sp[(i / mm) * b.sf + (start + (i % mm) / m) * nb + start + (i % m)];
+        });
+        heev_batched(dev, block, m, eps + static_cast<i64>(start) * nk, nk, b.real);
+        parallel_for(dev, static_cast<i64>(nk) * mm, [=] __device__(i64 i) {
+          rot[(i / mm) * b.sf + (start + (i % mm) / m) * nb + start + (i % m)] = block[i];
+        });
+      }
+      const i64 ov = static_cast<i64>(no) * nv;
+      c64* tmp = ar.alloc<c64>(static_cast<i64>(nk) * ov);
+      c64* ia = ar.alloc<c64>(static_cast<i64>(nk) * ov);
+      gemm_batched(dev, 'C', 'N', no, nv, no, c64{1, 0}, rot, nb, b.sf,
+                   f_sp + static_cast<i64>(no) * nb, nb, b.sf, c64{0, 0}, tmp, no, ov, nk);
+      gemm_batched(dev, 'N', 'N', no, nv, nv, c64{1, 0}, tmp, no, ov,
+                   rot + static_cast<i64>(no) * (nb + 1), nb, b.sf, c64{0, 0}, ia, no, ov, nk);
+      const auto ssum = reduce_sum<1>(dev, static_cast<i64>(nk) * ov, [=] __device__(i64 i, double* acc) {
+        const i64 k = i / ov;
+        const double denom = eps[k * no + (i % no)] - eps[static_cast<i64>(nk) * no + k * nv + (i % ov) / no];
+        if (denom < -1.0e-8) acc[0] += norm2(ia[i]) / denom;
+      });
+      total += g_s * ssum[0] / static_cast<double>(nk);
+    }
+    return total;
+  }
+
+  // General smeared / metallic singles using reference canonical eigenvalues
+  std::vector<c64> h_f(static_cast<std::size_t>(b.nks) * b.sf);
+  dev.download(h_f.data(), d_f_target, h_f.size() * sizeof(c64));
+  double total = 0.0;
+  for (int ks = 0; ks < b.nks; ++ks) {
+    const c64* fk = h_f.data() + static_cast<std::size_t>(ks) * b.sf;
+    const double* ek = ref_eps.data() + static_cast<std::size_t>(ks) * nb;
+    const double* ok = occ.data() + static_cast<std::size_t>(ks) * nb;
+    for (int i = 0; i < nb; ++i) {
+      const double fi = std::clamp(ok[i] / g_s, 0.0, 1.0);
+      if (fi <= 1.0e-12) continue;
+      for (int a = 0; a < nb; ++a) {
+        const double fa = std::clamp(ok[a] / g_s, 0.0, 1.0);
+        const double df = fi - fa;
+        const double de = ek[a] - ek[i];
+        if (df > 1.0e-12 && de > 1.0e-4) {
+          const c64 v = fk[static_cast<std::size_t>(a) * nb + i];
+          total -= g_s * df * (v.re * v.re + v.im * v.im) / de;
+        }
+      }
+    }
+  }
+  return total / static_cast<double>(nk);
+}
+
+struct V4Eval {
+  double e_one = 0., e_hartree = 0., e_ewald = 0.;
+  double e_x_lr = 0., e_x_sr = 0.;
+  double e_x_sr_semilocal = 0., e_c_sr_semilocal = 0.;
+  double e_total = 0.;
+  std::array<double, 2> chi_lr{0., 0.}, chi_sr{0., 0.};
+};
+
+V4Eval apply_v4(System& s, TenXcLocalOperator& local, const V4Space& b, const std::array<int, 3>& mesh,
+                const c64* psi, const double* d_weights, const std::vector<double>& occ,
+                double omega, double a_sr_exx, double c_sr_c, bool use_ityh, double vtau_floor,
+                double smearing_term, c64* hpsi, c64* kpsi = nullptr) {
+  TenXcLocalOptions lopt{};
+  lopt.omega = omega;
+  lopt.ax = 1.0 - a_sr_exx;
+  lopt.ac = c_sr_c;
+  lopt.use_ityh = use_ityh;
+  lopt.vtau_floor = vtau_floor;
+
+  const auto loc = local.apply_general(psi, b.nb, d_weights, -1, lopt, hpsi);
+
+  Device& dev = *s.dev;
+  WaveFft& wf = exchange_waves(s);
+  const double g_s = 2.0 / static_cast<double>(b.nspin);
+  const i64 spin_stride = static_cast<i64>(b.nk) * b.sw;
+  if (kpsi) dev.zero(kpsi, static_cast<std::size_t>(b.nks) * b.sw * sizeof(c64));
+
+  V4Eval ev{};
+  ev.e_one = loc.e_one;
+  ev.e_hartree = loc.e_hartree;
+  ev.e_ewald = loc.e_ewald;
+  ev.e_x_sr_semilocal = loc.e_x_sr_semilocal;
+  ev.e_c_sr_semilocal = loc.e_c_sr_semilocal;
+
+  std::vector<double> f_sp(static_cast<std::size_t>(b.nk) * b.nb);
+  for (int sp = 0; sp < b.nspin; ++sp) {
+    for (int i = 0; i < b.nk * b.nb; ++i)
+      f_sp[i] = std::clamp(occ[static_cast<std::size_t>(sp) * b.nk * b.nb + i] / g_s, 0.0, 1.0);
+    const c64* psi_sp = psi + sp * spin_stride;
+    c64* dst_sp = (kpsi ? kpsi : hpsi) + sp * spin_stride;
+    const auto ex = add_exchange_occ(dev, wf, *s.basis, psi_sp, b.nb, f_sp.data(), mesh, omega,
+                                     a_sr_exx, g_s, s.params.rho_real_fft != 0, dst_sp);
+    ev.e_x_lr += ex.e_x_lr;
+    ev.e_x_sr += ex.e_x_sr;
+    ev.chi_lr[sp] = ex.chi_lr;
+    ev.chi_sr[sp] = ex.chi_sr;
+  }
+  if (kpsi) {
+    parallel_for(dev, static_cast<i64>(b.nks) * b.sw, [=] __device__(i64 i) { hpsi[i] += kpsi[i]; });
+  }
+  ev.e_total = ev.e_one + ev.e_hartree + ev.e_ewald + ev.e_x_lr + a_sr_exx * ev.e_x_sr +
+               (1.0 - a_sr_exx) * ev.e_x_sr_semilocal + c_sr_c * ev.e_c_sr_semilocal + smearing_term;
+  LDFT_REQUIRE(std::isfinite(ev.e_total), "TenXC v4: nonfinite energy");
+  return ev;
+}
+
+}  // namespace
+
+TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
+  const ScfResult& r0 = s.last_scf;
+  LDFT_REQUIRE(s.committed() && r0.converged && !r0.xl_accepted && std::isfinite(r0.energy),
+               "TenXC v4: need a converged parent SCF at the current positions");
+  LDFT_REQUIRE(!s.comm && !s.kwindows && s.davidson, "TenXC v4: all wavefunctions must be resident on one GPU");
+  LDFT_REQUIRE(!s.ultrasoft && !s.paw, "TenXC v4: norm-conserving pseudopotentials required");
+  LDFT_REQUIRE(!s.rs_proj, "TenXC v4: reciprocal-space projectors required");
+  LDFT_REQUIRE(s.params.nspin == 1 || s.params.nspin == 2, "TenXC v4: nspin must be 1 or 2");
+  LDFT_REQUIRE(opt.orbital_space >= 0 && opt.orbital_space <= 2, "TenXC v4: orbital_space must be 0, 1, or 2");
+  LDFT_REQUIRE(opt.omega > 0.0 && std::isfinite(opt.omega), "TenXC v4: omega must be positive");
+  LDFT_REQUIRE(opt.ncore >= 0 && opt.ncore < s.nbands, "TenXC v4: invalid ncore");
+
+  const auto mesh = uniform_kmesh_shape(s);
+  const V4Space b(s);
+  const double g_s = 2.0 / static_cast<double>(b.nspin);
+  const Smearing smearing = s.params.scf.smearing;
+  const double smearing_width = s.params.scf.width;
+  const double fixed_moment = s.params.scf.fixed_moment;
+
+  // Determine whether occupations are fixed uniform insulating integers per spin
+  std::vector<double> occ = r0.occupations;
+  std::vector<double> eps = r0.eigenvalues;
+  std::vector<double> dos_weight(occ.size(), 0.0);
+  double smearing_term = r0.smearing_term;
+  LDFT_REQUIRE(occ.size() == static_cast<std::size_t>(b.nks) * b.nb && eps.size() == occ.size(),
+               "TenXC v4: parent SCF eigenvalues/occupations mismatch");
+
+  if (smearing != Smearing::None) {
+    const auto oc = compute_occupations(eps, s.basis->kweight(), b.nspin, b.nb, s.nelec,
+                                        smearing, smearing_width, fixed_moment);
+    occ = oc.occ;
+    dos_weight = oc.dos_weight;
+    smearing_term = oc.smearing_term;
+  }
+
+  std::array<int, 2> nocc_spin{0, 0};
+  bool is_insulator = (smearing == Smearing::None);
+  if (is_insulator) {
+    for (int sp = 0; sp < b.nspin; ++sp) {
+      int fixed_no = -1;
+      for (int k = 0; k < b.nk; ++k) {
+        int cnt = 0;
+        for (int j = 0; j < b.nb; ++j) {
+          const double f = occ[(sp * b.nk + k) * b.nb + j] / g_s;
+          if (std::abs(f - 1.0) <= 1.0e-10 && j == cnt) ++cnt;
+          else if (std::abs(f) > 1.0e-10) is_insulator = false;
+        }
+        if (fixed_no < 0) fixed_no = cnt;
+        else if (cnt != fixed_no) is_insulator = false;
+      }
+      nocc_spin[sp] = std::max(0, fixed_no);
+    }
+  }
+
+  Device& dev = *s.dev;
+  Arena& ar = dev.arena();
+  ArenaScope top_scope(ar);
+
+  const i64 len = static_cast<i64>(b.nks) * b.sw;
+  const std::size_t wbytes = static_cast<std::size_t>(len) * sizeof(c64);
+  c64* psi = ar.alloc<c64>(len);
+  c64* hpsi = ar.alloc<c64>(len);
+  double* d_weights = ar.alloc<double>(static_cast<i64>(b.nks) * b.nb);
+  const c64* parent = s.davidson->psi();
+  dev.copy(psi, parent, wbytes);
+  build_device_weights(dev, *s.basis, b.nspin, b.nb, occ, d_weights);
+
+  TenXcLocalOperator local(s);
+  const bool use_ityh = (opt.sr_x != 0);
+  const double c_sr_c_scf = opt.c_sr_c;
+  const bool same_target = (std::abs(opt.a_sr - opt.a_sr_scf) <= 1.0e-14);
+  double* vtau_scf = ar.alloc<double>(static_cast<i64>(b.nspin) * exchange_waves(s).nfft());
+
+  V4Eval ev_scf{}, ev_tgt{};
+  double e_c_rse = 0.0;
+  double last_de = 0.0;
+  double residual = 0.0;
+  int iterations = 0;
+
+  if (opt.orbital_space == 2) {
+    // --- Mode 2: Frozen parent orbitals + exact target base + rSE singles ---
+    ev_tgt = apply_v4(s, local, b, mesh, psi, d_weights, occ, opt.omega, opt.a_sr, opt.c_sr_c,
+                      use_ityh, opt.vtau_floor, smearing_term, hpsi);
+    ev_scf = ev_tgt;
+    ArenaScope rscope(ar);
+    c64* f = ar.alloc<c64>(static_cast<i64>(b.nks) * b.sf);
+    b.project(dev, psi, hpsi, f);
+    symmetrize_hermitian(dev, b.nks, b.nb, f);
+    std::vector<c64> h_f;
+    residual = fock_commutator_norm(dev, b.nks, b.nb, f, occ, g_s, h_f);
+    e_c_rse = compute_rse_singles(dev, b, f, eps, occ, is_insulator, nocc_spin);
+    iterations = 0;
+  } else if (opt.orbital_space == 1) {
+    // --- Mode 1: Self-consistent GKS in retained band span (supports nspin=1,2 & smearing) ---
+    ArenaScope gscope(ar);
+    const i64 fsize = static_cast<i64>(b.nks) * b.sf;
+    c64* y = ar.alloc<c64>(fsize);
+    c64* u = ar.alloc<c64>(fsize);
+    c64* f = ar.alloc<c64>(fsize);
+    double* d_eps = ar.alloc<double>(static_cast<i64>(b.nks) * b.nb);
+    parallel_for(dev, fsize, [=] __device__(i64 i) { u[i] = c64{double((i % b.sf) % (b.nb + 1) == 0), 0.0}; });
+    GksPulay pulay(ar, fsize);
+    std::vector<c64> h_f;
+
+    double prev_e = 0.0;
+    for (int it = 1; it <= opt.max_iter; ++it) {
+      ArenaScope iter_scope(ar);
+      ev_scf = apply_v4(s, local, b, mesh, psi, d_weights, occ, opt.omega, opt.a_sr_scf, c_sr_c_scf,
+                        use_ityh, opt.vtau_floor, smearing_term, hpsi);
+      b.project(dev, parent, hpsi, y);
+      gemm_batched(dev, 'C', 'N', b.nb, b.nb, b.nb, c64{1, 0}, u, b.nb, b.sf, y, b.nb, b.sf,
+                   c64{0, 0}, f, b.nb, b.sf, b.nks);
+      symmetrize_hermitian(dev, b.nks, b.nb, f);
+      residual = fock_commutator_norm(dev, b.nks, b.nb, f, occ, g_s, h_f);
+      iterations = it;
+      last_de = (it == 1) ? 0.0 : (ev_scf.e_total - prev_e);
+      if (it > 1 && std::abs(last_de) <= opt.etol && residual <= opt.gtol) break;
+      if (it == opt.max_iter) break;
+      prev_e = ev_scf.e_total;
+
+      // Build Fock matrix in parent Q basis: F_Q = Y U^H, and weighted commutator [F_Q, P_Q]
+      c64* fq = pulay.value();
+      c64* err = pulay.error();
+      gemm_batched(dev, 'N', 'C', b.nb, b.nb, b.nb, c64{1, 0}, y, b.nb, b.sf, u, b.nb, b.sf,
+                   c64{0, 0}, fq, b.nb, b.sf, b.nks);
+      symmetrize_hermitian(dev, b.nks, b.nb, fq);
+      double* d_focc = ar.alloc<double>(static_cast<i64>(b.nks) * b.nb);
+      {
+        std::vector<double> fvec(occ.size());
+        for (std::size_t i = 0; i < occ.size(); ++i) fvec[i] = std::clamp(occ[i] / g_s, 0.0, 1.0);
+        dev.upload(d_focc, fvec.data(), fvec.size() * sizeof(double));
+      }
+      c64* yf = ar.alloc<c64>(fsize);
+      parallel_for(dev, fsize, [=] __device__(i64 i) {
+        const i64 ks = i / b.sf, col = (i % b.sf) / b.nb;
+        yf[i] = y[i] * d_focc[ks * b.nb + col];
+      });
+      gemm_batched(dev, 'N', 'C', b.nb, b.nb, b.nb, c64{1, 0}, yf, b.nb, b.sf, u, b.nb, b.sf,
+                   c64{0, 0}, err, b.nb, b.sf, b.nks);
+      parallel_for(dev, fsize, [=] __device__(i64 i) {
+        const i64 j = (i / b.sf) * b.sf + (i % b.nb) * b.nb + (i % b.sf) / b.nb;
+        if (i <= j) {
+          const c64 a = err[i] - conj(err[j]);
+          err[i] = a;
+          err[j] = -conj(a);
+        }
+      });
+      pulay.mix(dev, u);
+      symmetrize_hermitian(dev, b.nks, b.nb, u);
+      heev_batched(dev, u, b.nb, d_eps, b.nks, b.real);
+      dev.download(eps.data(), d_eps, eps.size() * sizeof(double));
+      if (smearing != Smearing::None) {
+        const auto oc = compute_occupations(eps, s.basis->kweight(), b.nspin, b.nb, s.nelec,
+                                            smearing, smearing_width, fixed_moment);
+        occ = oc.occ;
+        dos_weight = oc.dos_weight;
+        smearing_term = oc.smearing_term;
+        build_device_weights(dev, *s.basis, b.nspin, b.nb, occ, d_weights);
+      }
+      b.rotate(dev, parent, u, psi);
+    }
+
+    dev.copy(vtau_scf, local.vtau(), static_cast<std::size_t>(b.nspin) * exchange_waves(s).nfft() * sizeof(double));
+
+    // Canonicalize final psi using exact unmixed F
+    heev_batched(dev, f, b.nb, d_eps, b.nks, b.real);
+    dev.download(eps.data(), d_eps, eps.size() * sizeof(double));
+    b.rotate(dev, psi, f, hpsi);
+    dev.copy(psi, hpsi, wbytes);
+    if (smearing != Smearing::None) {
+      const auto oc = compute_occupations(eps, s.basis->kweight(), b.nspin, b.nb, s.nelec,
+                                          smearing, smearing_width, fixed_moment);
+      occ = oc.occ;
+      dos_weight = oc.dos_weight;
+      smearing_term = oc.smearing_term;
+      build_device_weights(dev, *s.basis, b.nspin, b.nb, occ, d_weights);
+    }
+
+    if (same_target) {
+      ev_tgt = ev_scf;
+      e_c_rse = 0.0;
+    } else {
+      ev_tgt = apply_v4(s, local, b, mesh, psi, d_weights, occ, opt.omega, opt.a_sr, opt.c_sr_c,
+                        use_ityh, opt.vtau_floor, smearing_term, hpsi);
+      b.project(dev, psi, hpsi, f);
+      symmetrize_hermitian(dev, b.nks, b.nb, f);
+      e_c_rse = compute_rse_singles(dev, b, f, eps, occ, is_insulator, nocc_spin);
+    }
+  } else {
+    // --- Mode 0: Full plane-wave GKS with rank-revealing ACE + LOBPCG (nspin=1,2 & smearing) ---
+    ArenaScope pscope(ar);
+    WaveBlocks blocks(dev, len);
+    Lobpcg<double> solver(dev, local.ham(), b.nb, blocks);
+    c64* kpsi = ar.alloc<c64>(len);
+    c64* gram = ar.alloc<c64>(static_cast<i64>(b.nks) * b.sf);
+    double* d_eps = ar.alloc<double>(static_cast<i64>(b.nks) * b.nb);
+    dev.copy(solver.psi(), parent, wbytes);
+
+    constexpr c64 one{1.0, 0.0}, zero{0.0, 0.0}, minus{-1.0, 0.0};
+    auto project_blk = [&](const c64* a_blk, const c64* b_blk, int rank, const c64* x, c64* y,
+                           int width, i64 stride, double alpha, double beta) {
+      wave_gemm(dev, b.real, 'C', 'N', rank, width, b.npw, one, b_blk, b.npw, b.sw,
+                x, b.npw, stride, zero, gram, rank, b.sf, b.nks);
+      wave_gemm(dev, b.real, 'N', 'N', b.npw, width, rank, c64{alpha, 0.0}, a_blk, b.npw, b.sw,
+                gram, rank, b.sf, c64{beta, 0.0}, y, b.npw, stride, b.nks);
+    };
+
+    double prev_e = 0.0;
+    std::vector<c64> h_f;
+
+    for (int it = 1; it <= opt.max_iter; ++it) {
+      ArenaScope iter_scope(ar);
+      c64* x = solver.psi();
+      ev_scf = apply_v4(s, local, b, mesh, x, d_weights, occ, opt.omega, opt.a_sr_scf, c_sr_c_scf,
+                        use_ityh, opt.vtau_floor, smearing_term, hpsi, kpsi);
+      iterations = it;
+      last_de = (it == 1) ? 0.0 : (ev_scf.e_total - prev_e);
+
+      // Compute full plane-wave residual norm of weighted bands: ||(I - P_span) H psi|| + ||[F, f]||
+      b.project(dev, x, hpsi, gram);
+      symmetrize_hermitian(dev, b.nks, b.nb, gram);
+      const double ov_res = fock_commutator_norm(dev, b.nks, b.nb, gram, occ, g_s, h_f);
+      c64* rwork = ar.alloc<c64>(len);
+      dev.copy(rwork, hpsi, wbytes);
+      wave_gemm(dev, b.real, 'N', 'N', b.npw, b.nb, b.nb, minus, x, b.npw, b.sw,
+                gram, b.nb, b.sf, one, rwork, b.npw, b.sw, b.nks);
+      const auto out_r2 = reduce_sum<1>(dev, len, [=] __device__(i64 i, double* acc) {
+        const double w = d_weights[i / b.npw];
+        if (w > 1.0e-12) acc[0] += w * norm2(rwork[i]);
+      });
+      const double out_res = std::sqrt(std::max(0.0, out_r2[0]));
+      residual = std::hypot(ov_res, out_res);
+
+      // Accept state into psi
+      dev.copy(psi, x, wbytes);
+      if (it > 1 && std::abs(last_de) <= opt.etol && residual <= opt.gtol) break;
+      if (it == opt.max_iter) break;
+      prev_e = ev_scf.e_total;
+
+      // Build rank-revealing ACE operator -B B^H = K on all nb bands per (spin, k).
+      std::array<double, 2> chi_shift{0.0, 0.0};
+      for (int sp = 0; sp < b.nspin; ++sp) {
+        chi_shift[sp] = std::min(ev_scf.chi_lr[sp] + opt.a_sr_scf * ev_scf.chi_sr[sp], 0.0);
+      }
+      if (chi_shift[0] != 0.0 || chi_shift[1] != 0.0) {
+        double* d_focc = ar.alloc<double>(static_cast<i64>(b.nks) * b.nb);
+        std::vector<double> fvec(occ.size());
+        for (std::size_t i = 0; i < occ.size(); ++i) fvec[i] = std::clamp(occ[i] / g_s, 0.0, 1.0);
+        dev.upload(d_focc, fvec.data(), fvec.size() * sizeof(double));
+        const double cs0 = chi_shift[0], cs1 = chi_shift[1];
+        const int nk_loc = b.nk;
+        parallel_for(dev, len, [=] __device__(i64 i) {
+          const i64 kb = i / b.npw;
+          const int sp = static_cast<int>((kb / b.nb) / nk_loc);
+          const double cs = (sp == 0) ? cs0 : cs1;
+          const double f = d_focc[kb];
+          if (cs != 0.0 && f != 0.0) kpsi[i] = kpsi[i] + psi[i] * (cs * f);
+        });
+      }
+
+      // M = -psi^H K psi; try fast Cholesky, fall back to rank-revealing eigendecomposed ACE!
+      wave_gemm(dev, b.real, 'C', 'N', b.nb, b.nb, b.npw, minus, psi, b.npw, b.sw,
+                kpsi, b.npw, b.sw, zero, gram, b.nb, b.sf, b.nks);
+      const int bad = potrf_batched(dev, gram, b.nb, b.nks);
+      if (!bad) {
+        trsm_right_upper_batched(dev, gram, b.nb, b.nb, b.sf, kpsi, b.npw, b.npw, b.sw, b.nks);
+      } else {
+        ArenaScope ace_scope(ar);
+        wave_gemm(dev, b.real, 'C', 'N', b.nb, b.nb, b.npw, minus, psi, b.npw, b.sw,
+                  kpsi, b.npw, b.sw, zero, gram, b.nb, b.sf, b.nks);
+        symmetrize_hermitian(dev, b.nks, b.nb, gram);
+        heev_batched(dev, gram, b.nb, d_eps, b.nks, b.real);
+        parallel_for(dev, static_cast<i64>(b.nks) * b.sf, [=] __device__(i64 i) {
+          const i64 ks = i / b.sf, col = (i % b.sf) / b.nb;
+          const double lmax = d_eps[ks * b.nb + b.nb - 1];
+          const double tol = 1.0e-12 * (lmax > 1.0 ? lmax : 1.0);
+          const double lam = d_eps[ks * b.nb + col];
+          gram[i] = lam > tol ? gram[i] * rsqrt(lam) : c64{0.0, 0.0};
+        });
+        c64* ace_b = ar.alloc<c64>(len);
+        wave_gemm(dev, b.real, 'N', 'N', b.npw, b.nb, b.nb, one, kpsi, b.npw, b.sw,
+                  gram, b.nb, b.sf, zero, ace_b, b.npw, b.sw, b.nks);
+        dev.copy(kpsi, ace_b, wbytes);
+      }
+
+      EigenOptions eopt;
+      if (s.params.scf.precond) eopt.precond_eta = s.params.scf.precond_eta;
+      eopt.tol = std::min(1.0e-3, 0.1 * std::max(opt.gtol, residual) / std::sqrt(double(b.nb)));
+      c64* psi_f = nullptr;
+      if (chi_shift[0] != 0.0 || chi_shift[1] != 0.0) {
+        psi_f = ar.alloc<c64>(len);
+        double* d_focc = ar.alloc<double>(static_cast<i64>(b.nks) * b.nb);
+        std::vector<double> fvec(occ.size());
+        for (std::size_t i = 0; i < occ.size(); ++i) fvec[i] = std::clamp(occ[i] / g_s, 0.0, 1.0);
+        dev.upload(d_focc, fvec.data(), fvec.size() * sizeof(double));
+        const double cs0 = chi_shift[0], cs1 = chi_shift[1];
+        const int nk_loc = b.nk;
+        parallel_for(dev, len, [=] __device__(i64 i) {
+          const i64 kb = i / b.npw;
+          const int sp = static_cast<int>((kb / b.nb) / nk_loc);
+          const double cs = (sp == 0) ? cs0 : cs1;
+          psi_f[i] = psi[i] * sqrt(fabs(cs) * d_focc[kb]);
+        });
+      }
+
+      solver.solve_with_extra(eopt, [&](const c64* v, c64* hv, int width) {
+        const i64 stride = static_cast<i64>(width) * b.npw;
+        project_blk(kpsi, kpsi, b.nb, v, hv, width, stride, -1.0, 1.0);
+        if (psi_f) project_blk(psi_f, psi_f, b.nb, v, hv, width, stride, 1.0, 1.0);
+      });
+
+      eps = solver.eigenvalues();
+      if (smearing != Smearing::None) {
+        const auto oc = compute_occupations(eps, s.basis->kweight(), b.nspin, b.nb, s.nelec,
+                                            smearing, smearing_width, fixed_moment);
+        occ = oc.occ;
+        dos_weight = oc.dos_weight;
+        smearing_term = oc.smearing_term;
+        build_device_weights(dev, *s.basis, b.nspin, b.nb, occ, d_weights);
+      }
+      if (it > 1 && last_de > 1.0e-10) {
+        c64* xnew = solver.psi();
+        parallel_for(dev, len, [=] __device__(i64 i) { xnew[i] = (xnew[i] + psi[i]) * 0.5; });
+        orthonormalize(dev, xnew, b.nks, b.nb, b.npw, b.real);
+      }
+    }
+
+    dev.copy(vtau_scf, local.vtau(), static_cast<std::size_t>(b.nspin) * exchange_waves(s).nfft() * sizeof(double));
+
+    // Canonicalize final converged psi using exact Fock matrix
+    b.project(dev, psi, hpsi, gram);
+    symmetrize_hermitian(dev, b.nks, b.nb, gram);
+    heev_batched(dev, gram, b.nb, d_eps, b.nks, b.real);
+    dev.download(eps.data(), d_eps, eps.size() * sizeof(double));
+    b.rotate(dev, psi, gram, hpsi);
+    dev.copy(psi, hpsi, wbytes);
+    if (smearing != Smearing::None) {
+      const auto oc = compute_occupations(eps, s.basis->kweight(), b.nspin, b.nb, s.nelec,
+                                          smearing, smearing_width, fixed_moment);
+      occ = oc.occ;
+      dos_weight = oc.dos_weight;
+      smearing_term = oc.smearing_term;
+      build_device_weights(dev, *s.basis, b.nspin, b.nb, occ, d_weights);
+    }
+
+    if (same_target) {
+      ev_tgt = ev_scf;
+      e_c_rse = 0.0;
+    } else {
+      ev_tgt = apply_v4(s, local, b, mesh, psi, d_weights, occ, opt.omega, opt.a_sr, opt.c_sr_c,
+                        use_ityh, opt.vtau_floor, smearing_term, hpsi);
+      b.project(dev, psi, hpsi, gram);
+      symmetrize_hermitian(dev, b.nks, b.nb, gram);
+      e_c_rse = compute_rse_singles(dev, b, gram, eps, occ, is_insulator, nocc_spin);
+    }
+  }
+
+  // --- Post-SCF G-space LR-dRPA with exact q -> 0 optical head/wings + metallic Drude ---
+  PeriodicRpaOptions ropt{};
+  ropt.omega = opt.omega;
+  ropt.ncore = opt.ncore;
+  ropt.nomega = opt.nomega;
+  ropt.pcut_sigma = opt.pcut_sigma;
+  ropt.include_head_wings = opt.include_head_wings;
+  ropt.include_exx_velocity = (opt.orbital_space == 2) ? false : opt.include_exx_velocity;
+  ropt.vtau_on_wave_grid = (opt.orbital_space != 2);
+  const double* rpa_vtau = (opt.orbital_space == 2) ? s.scf_driver->vtau() : vtau_scf;
+  const auto rpa = periodic_rpa_gspace(s, psi, eps.data(), occ.data(),
+                                       smearing != Smearing::None ? dos_weight.data() : nullptr,
+                                       rpa_vtau, mesh, ropt);
+
+  // --- Post-SCF O(N log N) periodic rVV10 nonlocal dispersion on converged valence density ---
+  double e_c_rvv10 = 0.0;
+  {
+    ArenaScope vscope(ar);
+    WaveFft& wf = exchange_waves(s);
+    double* rho_w = ar.alloc<double>(static_cast<i64>(b.nspin) * wf.nfft());
+    DensityBuilder db(dev, wf, b.nspin);
+    db.set_tau_form(local.ham().tau_paired());
+    db.build(psi, d_weights, b.nb, rho_w, nullptr, -1);
+    double* rho_fine = rho_w;
+    if (s.grid_w) {
+      rho_fine = ar.alloc<double>(static_cast<i64>(b.nspin) * s.grid->nfft());
+      s.grid->spectral_transfer(*s.grid_w, rho_w, rho_fine, b.nspin);
+    }
+    e_c_rvv10 = periodic_rvv10_energy(dev, *s.grid, rho_fine, b.nspin, opt.vv10_b, opt.vv10_c, nullptr);
+  }
+
+  const double e_base = ev_tgt.e_total;
+  const double e_tot = e_base + e_c_rse + rpa.drpa_total + opt.vv10_scale * e_c_rvv10;
+  const double gap = compute_gap(b.nspin, b.nk, b.nb, eps, occ, g_s);
+
+  TenXcV4Result out{
+      {ev_tgt.e_one, ev_tgt.e_hartree, ev_tgt.e_ewald,
+       ev_tgt.e_x_lr, ev_tgt.e_x_sr, ev_tgt.e_x_sr_semilocal, ev_tgt.e_c_sr_semilocal,
+       ev_scf.e_total, e_base, e_c_rse,
+       rpa.drpa_body, rpa.drpa_head_wings, rpa.drpa_total,
+       e_c_rvv10, smearing_term, e_tot,
+       gap, last_de, residual,
+       rpa.eps_inf[0], rpa.eps_inf[1], rpa.eps_inf[2],
+       rpa.omega_p_sq[0], rpa.omega_p_sq[1], rpa.omega_p_sq[2]},
+      {iterations, b.nk, b.nb, b.nspin, opt.ncore, rpa.nq, rpa.ng_lr_max, rpa.nomega},
+  };
+  for (double v : out.values) LDFT_REQUIRE(std::isfinite(v), "TenXC v4: nonfinite output");
+  return out;
+}
+
+}  // namespace ldft

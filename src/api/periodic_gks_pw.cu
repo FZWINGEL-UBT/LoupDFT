@@ -159,19 +159,48 @@ GksResult periodic_gks_pw(System& s, c64* psi, const std::array<int, 3>& mesh, i
     }
 
     // Lin Lin, Adaptively Compressed Exchange Operator, JCTC 12, 2242 (2016), Sec. 2,
-    // doi:10.1021/acs.jctc.6b00092. Include *all* retained columns. For a signed Madelung
-    // correction that could make K indefinite, keep -chi P_occ exact outside the factor.
+    // doi:10.1021/acs.jctc.6b00092. Include *all* retained columns when -psi^H K psi is
+    // strictly positive definite; when high virtual bands fall into the numerical nullspace
+    // of K_LR (e.g. nb >> nocc), fall back to rank-revealing eigendecomposed ACE so large
+    // virtual spaces never crash Cholesky.
     const double chi = std::min(exx.chi_lr, 0.);
     if (chi != 0.) {
       parallel_for(dev, len, [=] __device__(i64 i) {
         if ((i / npw) % nb < nocc) kpsi[i] = kpsi[i] + psi[i] * chi;
       });
     }
-    // D = K psi, R^H R = -psi^H D, B = D R^-1. Then -B B^H psi = D.
+    // D = K psi, M = -psi^H D. Fast path: Cholesky R^H R = M, B = D R^-1 => -B B^H psi = D.
     wave_gemm(dev, real, 'C', 'N', nb, nb, npw, minus, psi, npw, sx, kpsi, npw, sx, zero, gram, nb, sg, nk);
     const int bad = potrf_batched(dev, gram, nb, nk);
-    LDFT_REQUIRE(!bad, "TenXC PW: ACE metric -psi^H K psi is not positive definite at " << bad << " k-point(s)");
-    trsm_right_upper_batched(dev, gram, nb, nb, sg, kpsi, npw, npw, sx, nk);
+    if (!bad) {
+      trsm_right_upper_batched(dev, gram, nb, nb, sg, kpsi, npw, npw, sx, nk);
+    } else {
+      // Rank-revealing ACE fallback: M = V diag(lam) V^H, W = V diag(lam > tol ? 1/sqrt(lam) : 0),
+      // B = (K psi) W => -B B^H = K_ACE on the numerically active span of K_LR.
+      ArenaScope ace_scope(ar);
+      wave_gemm(dev, real, 'C', 'N', nb, nb, npw, minus, psi, npw, sx, kpsi, npw, sx, zero, gram, nb, sg, nk);
+      parallel_for(dev, nk * sg, [=] __device__(i64 i) {
+        const i64 j = i / sg * sg + (i % nb) * nb + (i % sg) / nb;
+        if (i <= j) {
+          const c64 a = (gram[i] + conj(gram[j])) * 0.5;
+          gram[i] = a;
+          gram[j] = conj(a);
+        }
+      });
+      double* evals = ar.alloc<double>(static_cast<i64>(nk) * nb);
+      heev_batched(dev, gram, nb, evals, nk, real);
+      parallel_for(dev, nk * sg, [=] __device__(i64 i) {
+        const i64 k = i / sg;
+        const i64 col = (i % sg) / nb;
+        const double lmax = evals[k * nb + nb - 1];
+        const double tol = 1.0e-12 * (lmax > 1.0 ? lmax : 1.0);
+        const double lam = evals[k * nb + col];
+        gram[i] = lam > tol ? gram[i] * rsqrt(lam) : c64{0.0, 0.0};
+      });
+      c64* ace_b = ar.alloc<c64>(len);
+      wave_gemm(dev, real, 'N', 'N', npw, nb, nb, one, kpsi, npw, sx, gram, nb, sg, zero, ace_b, npw, sx, nk);
+      dev.copy(kpsi, ace_b, bytes);
+    }
 
     // The ACE step only optimizes the determinant. Keep all Ritz columns and the first
     // two empty search directions, but don't chase an unresolved virtual cluster here.

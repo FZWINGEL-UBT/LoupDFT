@@ -1,0 +1,50 @@
+// Layer 5 (api): Periodic TenXC v4 driver — supports collinear spin (nspin=1,2),
+// metallic smearing, NLCC, ITYH SR-r2SCAN exchange, rank-revealing ACE PW GKS,
+// tiny G-space LR-dRPA with exact q -> 0 optical head/wings + metallic Drude term,
+// and O(N log N) periodic rVV10 nonlocal dispersion.
+#pragma once
+
+#include <array>
+
+namespace ldft {
+class System;
+
+struct TenXcV4Options {
+  int orbital_space = 0;       // 0 = "pw", 1 = "bands", 2 = "frozen"
+  int ncore = 0;               // frozen lowest bands per (spin, k) in LR-dRPA
+  int max_iter = 60;           // GKS iterations (ignored if orbital_space == 2)
+  double etol = 1.0e-8;        // energy convergence tolerance (Ha/cell)
+  double gtol = 1.0e-6;        // residual convergence tolerance (Ha)
+  double omega = 0.42;         // range-separation parameter (Bohr^-1)
+  int sr_x = 1;                // 0 = legacy HJS ratio, 1 = exact-constraint ITYH r2SCAN
+  double a_sr_scf = 0.0;       // SR exact exchange fraction in GKS orbital solve
+  double a_sr = 0.0;           // SR exact exchange fraction in target energy
+  double c_sr_c = 1.0;         // SR semilocal correlation fraction in target energy
+  double vtau_floor = -0.9;    // coercive v_tau lower bound
+  double vv10_scale = 0.0;     // rVV10 weight added into e_tot (e_c_rvv10 is always reported unscaled)
+  double vv10_b = 10.0;        // rVV10 b parameter
+  double vv10_c = 0.0093;      // rVV10 C parameter
+  int nomega = 28;             // Gauss-Legendre imaginary-frequency nodes for LR-dRPA
+  double pcut_sigma = 9.0;     // LR G-sphere cutoff in units of omega
+  bool include_head_wings = true;
+  bool include_exx_velocity = true;
+};
+
+struct TenXcV4Result {
+  // Public output order in loupdft.h:
+  //  0: e_one            1: e_hartree        2: e_ewald
+  //  3: e_x_lr           4: e_x_sr           5: e_x_sr_semilocal   6: e_c_sr_semilocal
+  //  7: e_scf            8: e_base           9: e_c_rse
+  // 10: e_c_drpa_body   11: e_c_drpa_hw     12: e_c_drpa
+  // 13: e_c_rvv10       14: e_smearing      15: e_tot
+  // 16: gap             17: last_de         18: residual
+  // 19: eps_inf_x       20: eps_inf_y       21: eps_inf_z
+  // 22: omega_p2_x      23: omega_p2_y      24: omega_p2_z
+  std::array<double, 25> values;
+  //  0: iterations  1: nk  2: nbands  3: nspin  4: ncore  5: nq  6: ng_lr_max  7: nomega
+  std::array<int, 8> counts;
+};
+
+TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt);
+
+}  // namespace ldft

@@ -286,6 +286,7 @@ class ScfDriver {
 
   // After run(): the output density [nspin][nfft] and the potential it was computed in.
   const double* rho() const { return rho_out_; }
+  const double* vtau() const { return vtau_; }
   const double* veff() const { return veff_; }
   // The kinetic energy density [nspin][nfft] of the output state (null unless the functional is a meta-GGA).
   const double* tau() const { return tau_out_; }

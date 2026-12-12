@@ -54,6 +54,10 @@ std::array<int, 3> mesh_shape(const System& s) {
 
 }  // namespace
 
+std::array<int, 3> uniform_kmesh_shape(const System& s) {
+  return mesh_shape(s);
+}
+
 ExchangeState require_exchange_state(const System& s) {
   const ScfResult& r = s.last_scf;
   LDFT_REQUIRE(s.committed() && r.converged && !r.xl_accepted && std::isfinite(r.energy),

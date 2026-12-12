@@ -108,6 +108,24 @@ int ldft_system_tenxc_base(ldft_system* s, double* values, int* counts);
 int ldft_system_tenxc(ldft_system* s, int orbital_space, int ncore, int max_iter,
                       double etol, double gtol, double* values, int* counts);
 
+/* Periodic rVV10 nonlocal van der Waals correlation energy (Ha/cell) on the
+ * current converged valence SCF density (Sabatini, Gorni & de Gironcoli, PRB 87, 041108(R), 2013). */
+int ldft_system_rvv10(ldft_system* s, double b, double c, double* energy);
+
+/* Periodic TenXC v4: supports collinear spin (nspin=1,2), metallic smearing, NLCC,
+ * exact-constraint ITYH SR-r2SCAN exchange, rank-revealing ACE PW GKS, tiny G-space
+ * LR-dRPA with exact q->0 optical head/wings + metallic Drude term, and periodic rVV10.
+ * orbital_space: 0 full PW GKS, 1 band-space GKS, 2 frozen parent orbitals + rSE.
+ * sr_x: 0 legacy HJS ratio, 1 ITYH r2SCAN.
+ * flags bitmask: bit 0 = include_head_wings, bit 1 = include_exx_velocity.
+ * values[25] in Ha (and dimensionless eps_inf, Ha^2 omega_p^2); counts[8]. */
+int ldft_system_tenxc_v4(ldft_system* s, int orbital_space, int ncore, int max_iter,
+                         double etol, double gtol, double omega, int sr_x,
+                         double a_sr_scf, double a_sr, double c_sr_c, double vtau_floor,
+                         double vv10_scale, double vv10_b, double vv10_c,
+                         int nomega, double pcut_sigma, int flags,
+                         double* values, int* counts);
+
 /* Optional, before commit: the cell whose plane-wave sets and FFT grid are used, while wave vectors follow
  * the actual cell. Keeps the basis constant under strain (finite-difference stress, variable-cell work). */
 int ldft_system_set_basis_cell(ldft_system* s, const double* cell);

@@ -3,7 +3,9 @@
 #include "api/guard.hpp"
 #include "api/system.hpp"
 #include "api/system_tenxc.hpp"
+#include "api/periodic_tenxc_v4.hpp"
 #include "core/gpu_api.hpp"
+#include "operators/periodic_rvv10.hpp"
 #include "loupdft.h"
 
 using namespace ldft;
@@ -196,6 +198,50 @@ extern "C" int ldft_system_tenxc(ldft_system* s, int orbital_space, int ncore, i
     LDFT_REQUIRE(values && counts, "TenXC: missing output buffers");
     LDFT_REQUIRE(orbital_space == 0 || orbital_space == 1, "TenXC: orbital_space must be 0 (pw) or 1 (bands)");
     const auto r = periodic_tenxc(s->sys, orbital_space == 1, ncore, max_iter, etol, gtol);
+    std::copy(r.values.begin(), r.values.end(), values);
+    std::copy(r.counts.begin(), r.counts.end(), counts);
+  });
+}
+
+extern "C" int ldft_system_rvv10(ldft_system* s, double b, double c, double* energy) {
+  return guarded_on(s, [&] {
+    LDFT_REQUIRE(energy != nullptr, "rVV10: missing output buffer");
+    const auto& sys = s->sys;
+    LDFT_REQUIRE(sys.committed() && sys.last_scf.converged && std::isfinite(sys.last_scf.energy),
+                 "rVV10: need a converged SCF density");
+    LDFT_REQUIRE(!sys.comm && !sys.kwindows, "rVV10: single GPU required");
+    *energy = periodic_rvv10_energy(*sys.dev, *sys.grid, sys.scf_driver->rho(), sys.params.nspin, b, c, nullptr);
+  });
+}
+
+extern "C" int ldft_system_tenxc_v4(ldft_system* s, int orbital_space, int ncore, int max_iter,
+                                    double etol, double gtol, double omega, int sr_x,
+                                    double a_sr_scf, double a_sr, double c_sr_c, double vtau_floor,
+                                    double vv10_scale, double vv10_b, double vv10_c,
+                                    int nomega, double pcut_sigma, int flags,
+                                    double* values, int* counts) {
+  return guarded_on(s, [&] {
+    LDFT_REQUIRE(values && counts, "TenXC v4: missing output buffers");
+    TenXcV4Options opt{};
+    opt.orbital_space = orbital_space;
+    opt.ncore = ncore;
+    opt.max_iter = max_iter;
+    opt.etol = etol;
+    opt.gtol = gtol;
+    opt.omega = omega;
+    opt.sr_x = sr_x;
+    opt.a_sr_scf = a_sr_scf;
+    opt.a_sr = a_sr;
+    opt.c_sr_c = c_sr_c;
+    opt.vtau_floor = vtau_floor;
+    opt.vv10_scale = vv10_scale;
+    opt.vv10_b = vv10_b;
+    opt.vv10_c = vv10_c;
+    opt.nomega = nomega;
+    opt.pcut_sigma = pcut_sigma;
+    opt.include_head_wings = (flags & 1) != 0;
+    opt.include_exx_velocity = (flags & 2) != 0;
+    const auto r = periodic_tenxc_v4(s->sys, opt);
     std::copy(r.values.begin(), r.values.end(), values);
     std::copy(r.counts.begin(), r.counts.end(), counts);
   });

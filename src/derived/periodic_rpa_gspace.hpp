@@ -1,0 +1,50 @@
+// Layer 5 (derived): G-space long-range direct RPA correlation energy with exact q -> 0
+// optical head & wings (Adler-Wiser / Harl & Kresse, PRB 77, 045136 (2008);
+// Gajdos et al., PRB 73, 045112 (2006)), collinear spin polarization (nspin = 1, 2),
+// and fractional occupations / metallic intraband Drude response.
+//
+// Evaluates chi_0^LR(q, i*omega)_{G,G'} on the tiny LR cutoff sphere |G + q| <= pcut_sigma * omega
+// (typically 150-600 G-vectors independent of nbands and nk), eliminating the O((nk * no * nv)^3)
+// transition-Gram bottleneck while restoring 100% of the macroscopic q -> 0 polarizability.
+#pragma once
+
+#include <array>
+
+#include "core/types.hpp"
+
+namespace ldft {
+class System;
+
+struct PeriodicRpaOptions {
+  double omega = 0.42;           // range-separation parameter (Bohr^-1)
+  int ncore = 0;                 // lowest frozen bands per (spin, k)
+  int nomega = 28;               // Gauss-Legendre imaginary-frequency quadrature points
+  double pcut_sigma = 9.0;       // LR G-sphere cutoff in units of omega (e^{-pcut_sigma^2 / 4})
+  bool include_head_wings = true;  // exact q -> 0 optical head + wings + metallic Drude term
+  bool include_exx_velocity = true;  // include i[K_LR, r] commutator in GKS q -> 0 velocity operator
+  bool vtau_on_wave_grid = true;   // true if vtau lives on wave grid (grid_w when dual); false if on fine grid
+};
+
+struct PeriodicRpaResult {
+  double drpa_body = 0.0;        // body-only LR-dRPA (Ha/cell; matches legacy periodic_response drpa)
+  double drpa_head_wings = 0.0;  // q -> 0 optical head + wings + metallic Drude contribution (Ha/cell)
+  double drpa_total = 0.0;       // drpa_body + drpa_head_wings (Ha/cell)
+  double eps_inf[3] = {1.0, 1.0, 1.0};  // static macroscopic RPA dielectric diagonal (insulators)
+  double omega_p_sq[3] = {0.0, 0.0, 0.0};  // intraband Drude plasma frequency squared (Ha^2, metals)
+  int nq = 0;
+  int ng_lr_max = 0;
+  int nomega = 0;
+};
+
+// psi: device [nspin][nk][nbands][npw_pad] in solver storage (gamma_half if s.gamma_real).
+// energies: host [nspin * nk * nbands] in Ha.
+// occ: host [nspin * nk * nbands], electrons per band (0..2 for nspin=1, 0..1 for nspin=2).
+// dos_weight: optional host [nspin * nk * nbands], -df/de (already including g_s = 2/nspin) for metals.
+// vtau: optional device [nspin][wf.nfft()] meta-GGA v_tau potential on wave grid (for exact mGGA velocity).
+// mesh: full uniform k-mesh dimensions.
+PeriodicRpaResult periodic_rpa_gspace(System& s, const c64* psi, const double* energies,
+                                      const double* occ, const double* dos_weight,
+                                      const double* vtau, const std::array<int, 3>& mesh,
+                                      const PeriodicRpaOptions& opt);
+
+}  // namespace ldft

@@ -499,4 +499,304 @@ ExxResult add_exchange(Device& dev, WaveFft& wf, const PwBasis& full, const c64*
   return result;
 }
 
+namespace {
+
+// Generalized fractional-occupation pair action: source weights fw[j] per pair j in [0, pairs).
+template <class T>
+void pair_action_occ(Device& dev, WaveFft& wf, const T* u, const T* v, T* ku, T* kv,
+                     int pairs, bool half, double wu, const double* d_wv,
+                     const c64* kernel, double sr_fraction) {
+  const i64 n = wf.nfft();
+  const i64 spectrum = half ? wf.fft().half_size() : n;
+  c64* box = wf.buffer();
+  const int boxes = pair_boxes<T>(pairs);
+  parallel_for(dev, boxes * spectrum, [=] __device__(i64 t) {
+    const c64 w = kernel[t % spectrum];
+    box[t] = box[t] * (w.re + sr_fraction * w.im);
+  });
+  double* real = reinterpret_cast<double*>(box + n);
+  if (half) wf.fft().inverse_real(box, real, 1);
+  else wf.fft().inverse(box, boxes);
+  parallel_for(dev, n, [=] __device__(i64 r) {
+    T sum{};
+    for (int j = 0; j < pairs; ++j) {
+      const i64 t = j * n + r;
+      const T w = pair_potential<T>(box, real, half, j, n, r);
+      if (wu != 0. && kv) kv[t] += (wu * u[r]) * w;
+      const double wv = d_wv[j];
+      if (wv != 0.) {
+        const T x = v[t];
+        if constexpr (std::is_same_v<T, double>) sum += wv * (x * w);
+        else sum += conj_mul(w, x) * wv;
+      }
+    }
+    if (ku) ku[r] += sum;
+  });
+}
+
+template <class T>
+void accumulate_occ(Device& dev, WaveFft& wf, const PwBasis& full, const c64* psi, int nbands,
+                    const double* occ_k, int nocc_max, double omega, double sr_fraction,
+                    double spin_weight, bool real_fft, ExxResult& result, c64* hpsi) {
+  ArenaScope scope(dev.arena());
+  const i64 n = wf.nfft();
+  const int nk = full.nk();
+  const int nact = hpsi ? nbands : nocc_max;
+  const double scale = 1. / full.lattice().volume() / n / n;
+  const int batch = std::min(std::max(1, nact), wf.batch());
+  result.fft_batch = batch;
+  const bool half = std::is_same_v<T, double> && real_fft && batch == 1;
+  const i64 spectrum = half ? wf.fft().half_size() : n;
+
+  c64* kernel = dev.arena().alloc<c64>(spectrum);
+  T* left = dev.arena().alloc<T>(static_cast<i64>(nact) * n);
+  T* right = nk > 1 ? dev.arena().alloc<T>(static_cast<i64>(nact) * n) : nullptr;
+  T* kl = hpsi ? dev.arena().alloc<T>(static_cast<i64>(nact) * n) : nullptr;
+  T* kr = (hpsi && nk > 1) ? dev.arena().alloc<T>(static_cast<i64>(nact) * n) : nullptr;
+  double* partial = dev.arena().alloc<double>(2 * batch);
+  double* d_wv = dev.arena().alloc<double>(batch);
+  std::vector<double> h_wv(batch);
+  std::vector<double> h_partial(2 * batch);
+
+  std::vector<ExchangeBounds> bounds;
+  for (int k = 0; k < nk; ++k) bounds.push_back(exchange_support(full.sphere(k)));
+
+  double e_lr_sum = 0.0, e_sr_sum = 0.0;
+  c64* box = wf.buffer();
+  const int ny = wf.fft().n2(), nz = wf.fft().n3();
+
+  for (int ka = 0; ka < nk; ++ka) {
+    exchange_orbitals<T>(dev, wf, psi, nbands, ka, 0, nact, left);
+    if (hpsi) dev.zero(kl, static_cast<i64>(nact) * n * sizeof(T));
+    for (int kb = ka; kb < nk; ++kb) {
+      const bool diag_k = (ka == kb);
+      make_kernel(dev, wf.basis(), bounds[ka], bounds[kb], ka, kb, omega, half, kernel);
+      const double wa = full.kweight()[ka], wb = full.kweight()[kb];
+      if (!diag_k) {
+        exchange_orbitals<T>(dev, wf, psi, nbands, kb, 0, nact, right);
+        if (hpsi) dev.zero(kr, static_cast<i64>(nact) * n * sizeof(T));
+      }
+      const T* tile = diag_k ? left : right;
+      for (int i = 0; i < nact; ++i) {
+        const double fi = occ_k[ka * nbands + i];
+        if (diag_k && i >= nocc_max) break;
+        const T* u = left + static_cast<i64>(i) * n;
+        const int j_start = diag_k ? i : 0;
+        const int j_end = (fi > 1.0e-12) ? nact : nocc_max;
+        for (int first = j_start; first < j_end; first += batch) {
+          const int pairs = std::min(batch, j_end - first);
+          bool any_act = (fi > 1.0e-12);
+          for (int p = 0; p < pairs; ++p) {
+            const int jb = first + p;
+            const double fj = occ_k[kb * nbands + jb];
+            const bool rev = !(diag_k && jb == i);
+            h_wv[p] = rev ? (wb * fj) : 0.0;
+            if (fj > 1.0e-12) any_act = true;
+          }
+          if (!any_act) continue;
+          const T* v = tile + static_cast<i64>(first) * n;
+          exchange_products<T>(dev, wf, u, v, pairs, half);
+
+          if (fi > 1.0e-12) {
+            // Unpack per-pair power cleanly (exact even for arbitrary fractional fj!)
+            const bool packed = std::is_same_v<T, double> && pairs > 1;
+            const i64 plane = static_cast<i64>(ny) * nz;
+            reduce_rows_tiled_k<2>(dev, pairs, spectrum, [=] __device__(i64 p_idx, i64 g, double* acc) {
+              double pw = 0.0;
+              if (packed) {
+                const c64* col = box + (p_idx / 2) * spectrum;
+                const i64 x = g / plane, y = (g / nz) % ny, z = g % nz;
+                const i64 neg = (x ? spectrum - x * plane : 0) + (y ? (ny - y) * nz : 0) + (z ? nz - z : 0);
+                const c64 c = col[g], m = col[neg];
+                const c64 val = (p_idx & 1) ? c64{(c.im + m.im) * 0.5, (m.re - c.re) * 0.5}
+                                            : c64{(c.re + m.re) * 0.5, (c.im - m.im) * 0.5};
+                pw = norm2(val);
+              } else {
+                const int z = half ? static_cast<int>(g % (nz / 2 + 1)) : 0;
+                pw = norm2(box[p_idx * spectrum + g]) * (half && z && 2 * z != nz ? 2.0 : 1.0);
+              }
+              acc[0] += pw * kernel[g].re;
+              acc[1] += pw * kernel[g].im;
+            }, partial);
+            dev.download(h_partial.data(), partial, 2 * pairs * sizeof(double));
+            for (int p = 0; p < pairs; ++p) {
+              const int jb = first + p;
+              const double fj = occ_k[kb * nbands + jb];
+              if (fj <= 1.0e-12) continue;
+              const double mult = (diag_k && jb == i) ? 1.0 : 2.0;
+              const double w = mult * (wa * wb) * (fi * fj);
+              e_lr_sum += w * h_partial[2 * p];
+              e_sr_sum += w * h_partial[2 * p + 1];
+            }
+          }
+          if (hpsi) {
+            dev.upload(d_wv, h_wv.data(), pairs * sizeof(double));
+            pair_action_occ<T>(dev, wf, u, v, kl + static_cast<i64>(i) * n,
+                               (diag_k ? kl : kr) + static_cast<i64>(first) * n,
+                               pairs, half, wa * fi, d_wv, kernel, sr_fraction);
+          }
+        }
+      }
+      if (hpsi && !diag_k) project_action(dev, wf, kb, 0, nact, nbands, kr, scale, hpsi);
+    }
+    if (hpsi) project_action(dev, wf, ka, 0, nact, nbands, kl, scale, hpsi);
+  }
+
+  double zero_sum = 0.0;
+  for (int k = 0; k < nk; ++k) {
+    const double wk = full.kweight()[k];
+    for (int i = 0; i < nbands; ++i) {
+      const double f = occ_k[k * nbands + i];
+      zero_sum += wk * f * f;
+    }
+  }
+  const double half_gs = 0.5 * spin_weight;
+  result.e_x_lr = -half_gs * (scale * e_lr_sum + zero_sum * result.chi_lr);
+  result.e_x_sr = -half_gs * (scale * e_sr_sum + zero_sum * result.chi_sr);
+  result.e_x = result.e_x_lr + result.e_x_sr;
+  LDFT_REQUIRE(std::isfinite(result.e_x), "EXX (occ): nonfinite exchange energy");
+}
+
+template <class T>
+void trial_action_occ(Device& dev, WaveFft& wf, const PwBasis& full, const c64* psi, int nbands,
+                      const double* occ_k, int nocc_max, const c64* v, int width, double omega,
+                      bool real_fft, c64* hv) {
+  ArenaScope scope(dev.arena());
+  const i64 n = wf.nfft();
+  const double scale = 1. / full.lattice().volume() / n / n;
+  const int batch = std::min(std::max(1, nocc_max), wf.batch());
+  const bool half = std::is_same_v<T, double> && real_fft && batch == 1;
+  c64* kernel = dev.arena().alloc<c64>(half ? wf.fft().half_size() : n);
+  double* d_wv = dev.arena().alloc<double>(batch);
+  std::vector<double> h_wv(batch);
+
+  T* sources = dev.arena().alloc<T>(static_cast<i64>(nocc_max) * n);
+  T* trials = dev.arena().alloc<T>(static_cast<i64>(width) * n);
+  T* action = dev.arena().alloc<T>(static_cast<i64>(width) * n);
+  std::vector<ExchangeBounds> bounds;
+  for (int k = 0; k < full.nk(); ++k) bounds.push_back(exchange_support(full.sphere(k)));
+
+  for (int k = 0; k < full.nk(); ++k) {
+    exchange_orbitals<T>(dev, wf, v, width, k, 0, width, trials);
+    dev.zero(action, static_cast<i64>(width) * n * sizeof(T));
+    for (int q = 0; q < full.nk(); ++q) {
+      make_kernel(dev, wf.basis(), bounds[k], bounds[q], k, q, omega, half, kernel);
+      exchange_orbitals<T>(dev, wf, psi, nbands, q, 0, nocc_max, sources);
+      for (int i = 0; i < width; ++i) {
+        const T* u = trials + static_cast<i64>(i) * n;
+        for (int j = 0; j < nocc_max; j += batch) {
+          const int pairs = std::min(batch, nocc_max - j);
+          bool any = false;
+          for (int p = 0; p < pairs; ++p) {
+            const double f = occ_k[q * nbands + j + p];
+            h_wv[p] = full.kweight()[q] * f;
+            if (f > 1.0e-12) any = true;
+          }
+          if (!any) continue;
+          dev.upload(d_wv, h_wv.data(), pairs * sizeof(double));
+          const T* src = sources + static_cast<i64>(j) * n;
+          exchange_products<T>(dev, wf, u, src, pairs, half);
+          pair_action_occ<T>(dev, wf, u, src, action + static_cast<i64>(i) * n, nullptr,
+                             pairs, half, 0.0, d_wv, kernel, 0.0);
+        }
+      }
+    }
+    project_action(dev, wf, k, 0, width, width, action, scale, hv);
+  }
+}
+
+}  // namespace
+
+ExxResult add_exchange_occ(Device& dev, WaveFft& wf, const PwBasis& full, const c64* psi, int nbands,
+                           const double* occ_k, const std::array<int, 3>& mesh, double omega,
+                           double sr_fraction, double spin_weight, bool real_fft, c64* hpsi) {
+  const int nk = full.nk();
+  int nocc_max = 0;
+  int fixed_nocc = -1;
+  bool is_fixed_int = true;
+  for (int k = 0; k < nk; ++k) {
+    int cnt = 0;
+    for (int b = 0; b < nbands; ++b) {
+      const double f = occ_k[k * nbands + b];
+      if (f > 1.0e-12) nocc_max = std::max(nocc_max, b + 1);
+      if (std::abs(f - 1.0) <= 1.0e-12 && b == cnt) {
+        ++cnt;
+      } else if (std::abs(f) > 1.0e-12) {
+        is_fixed_int = false;
+      }
+    }
+    if (fixed_nocc < 0) fixed_nocc = cnt;
+    else if (cnt != fixed_nocc) is_fixed_int = false;
+  }
+
+  if (nocc_max == 0) {
+    ExxResult zero{};
+    zero.nk = nk;
+    zero_modes(full.lattice(), mesh, omega, zero);
+    return zero;
+  }
+
+  // Fast path: uniform integer insulating occupations (including nspin=2 magnetic insulators!).
+  if (is_fixed_int && fixed_nocc > 0) {
+    ExxResult r = hpsi ? add_exchange(dev, wf, full, psi, nbands, fixed_nocc, mesh, omega, sr_fraction, real_fft, hpsi)
+                       : evaluate(dev, wf, full, psi, nbands, fixed_nocc, mesh, omega, sr_fraction, real_fft, nullptr);
+    const double half_gs = 0.5 * spin_weight;
+    r.e_x_lr *= half_gs;
+    r.e_x_sr *= half_gs;
+    r.e_x *= half_gs;
+    return r;
+  }
+
+  ExxResult result{};
+  result.nocc = nocc_max;
+  result.nk = nk;
+  zero_modes(full.lattice(), mesh, omega, result);
+  if (wf.basis().gamma_half())
+    accumulate_occ<double>(dev, wf, full, psi, nbands, occ_k, nocc_max, omega, sr_fraction, spin_weight, real_fft, result, hpsi);
+  else
+    accumulate_occ<c64>(dev, wf, full, psi, nbands, occ_k, nocc_max, omega, sr_fraction, spin_weight, false, result, hpsi);
+
+  if (hpsi) {
+    ArenaScope zscope(dev.arena());
+    const i64 npw = wf.basis().npw_pad();
+    const double chi = result.chi_lr + sr_fraction * result.chi_sr;
+    double* d_occ = dev.arena().alloc<double>(static_cast<i64>(nk) * nbands);
+    dev.upload(d_occ, occ_k, static_cast<std::size_t>(nk) * nbands * sizeof(double));
+    parallel_for(dev, static_cast<i64>(nk) * nbands * npw, [=] __device__(i64 t) {
+      const i64 kb = t / npw;
+      const double f = d_occ[kb];
+      if (f != 0.0) hpsi[t] -= (chi * f) * psi[t];
+    });
+  }
+  return result;
+}
+
+void add_exchange_trials_occ(Device& dev, WaveFft& wf, const PwBasis& full, const c64* psi, int nbands,
+                             const double* occ_k, const c64* v, int width, double omega, bool real_fft, c64* hv) {
+  const int nk = full.nk();
+  int nocc_max = 0;
+  int fixed_nocc = -1;
+  bool is_fixed_int = true;
+  for (int k = 0; k < nk; ++k) {
+    int cnt = 0;
+    for (int b = 0; b < nbands; ++b) {
+      const double f = occ_k[k * nbands + b];
+      if (f > 1.0e-12) nocc_max = std::max(nocc_max, b + 1);
+      if (std::abs(f - 1.0) <= 1.0e-12 && b == cnt) ++cnt;
+      else if (std::abs(f) > 1.0e-12) is_fixed_int = false;
+    }
+    if (fixed_nocc < 0) fixed_nocc = cnt;
+    else if (cnt != fixed_nocc) is_fixed_int = false;
+  }
+  if (nocc_max == 0) return;
+  if (is_fixed_int && fixed_nocc > 0) {
+    add_exchange_trials(dev, wf, full, psi, nbands, fixed_nocc, v, width, omega, real_fft, hv);
+    return;
+  }
+  if (wf.basis().gamma_half())
+    trial_action_occ<double>(dev, wf, full, psi, nbands, occ_k, nocc_max, v, width, omega, real_fft, hv);
+  else
+    trial_action_occ<c64>(dev, wf, full, psi, nbands, occ_k, nocc_max, v, width, omega, false, hv);
+}
+
 }  // namespace ldft
