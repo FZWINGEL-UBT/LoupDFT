@@ -703,6 +703,18 @@ class PolarMacePolarizer:
         self.last_dphi_au: Optional[np.ndarray] = None
         self.last_dgrad_au: Optional[np.ndarray] = None
 
+    @property
+    def recommended_conv_tol_ha(self) -> float:
+        """FP32 MACE-POLAR-1 energy noise floor (Ha) for SCF |dE| convergence checks.
+
+        MACE-POLAR-1 runs its message-passing GEMMs and reductions in FP32 SIMT
+        (~1e-7 relative scatter across N_env solvent atoms), so |dE| plateaus near
+        ~1e-8 Ha for 300+ solvent atoms even after the orbital commutator |[F, D]|
+        has converged below 1e-8.
+        """
+        n = max(1, len(self.solvent_atoms))
+        return max(1.0e-7, 2.0e-9 * float(n))
+
     def set_last_hess(self, hess_phi_2s_au: Optional[np.ndarray]) -> None:
         """Store ``(N, 2, 6)`` QM potential Hessian ``(xx, xy, xz, yy, yz, zz)`` in ``Ha/(e*Bohr^2)``."""
         if hess_phi_2s_au is None:
@@ -1385,6 +1397,7 @@ class SnapshotNMRPipeline:
         solute_symbols: Optional[List[str]] = None
         ref_solute_coords: Optional[np.ndarray] = None
         prev_mf = None
+        prev_qm_mol_ids: Optional[Tuple[int, ...]] = None
 
         for local_i, global_idx in enumerate(selected_indices):
             atoms = frame_list[global_idx]
@@ -1405,13 +1418,16 @@ class SnapshotNMRPipeline:
                 ref_solute_coords = droplet.qm_positions[:n_sol].copy()
                 solute_symbols = droplet.qm_species[:n_sol]
 
+            cur_qm_mids = tuple(int(m) for m in droplet.qm_mol_ids)
+            warm_mf = prev_mf if cur_qm_mids == prev_qm_mol_ids else None
             rec, mf = self.evaluate_snapshot(
                 droplet,
                 ref_solute_coords=ref_solute_coords,
-                prev_mf=prev_mf,
+                prev_mf=warm_mf,
             )
             rec["frame_index"] = int(global_idx)
             prev_mf = mf
+            prev_qm_mol_ids = cur_qm_mids
             records.append(rec)
             iso_samples.append(rec["sigma_iso"])
             tensor_samples.append(rec["sigma_tensor"])

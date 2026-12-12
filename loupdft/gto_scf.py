@@ -369,6 +369,8 @@ class NativeRKS:
         self.coarse_cycles = 0
         self.single_cycles = 0
         self.fit.set_k_single(single)
+        pol = getattr(self.embedding, "polarizer", None) if self.embedding is not None else None
+        eff_conv_tol = max(self.conv_tol, float(getattr(pol, "recommended_conv_tol_ha", 0.0)))
         f_old = None
         for it in range(1, self.max_cycle + 1):
             veff, e2 = self.get_veff(c, occ)
@@ -406,7 +408,7 @@ class NativeRKS:
                 errn = np.abs(err).max()
                 e_old = None
             elif (not single and (self._on_grid is self.grids or self._on_grid is None)
-                  and e_old is not None and abs(e_tot - e_old) < self.conv_tol and errn < self.conv_tol_grad):
+                  and e_old is not None and abs(e_tot - e_old) < eff_conv_tol and errn < self.conv_tol_grad):
                 self.converged = True
                 break
             e_old = e_tot
@@ -631,6 +633,8 @@ class NativeUKS(NativeRKS):
         self.coarse_cycles = 0
         self.single_cycles = 0
         self.fit.set_k_single(single)
+        pol = getattr(self.embedding, "polarizer", None) if self.embedding is not None else None
+        eff_conv_tol = max(self.conv_tol, float(getattr(pol, "recommended_conv_tol_ha", 0.0)))
         fa_old = fb_old = None
         for it in range(1, self.max_cycle + 1):
             (va, vb), e2 = self.get_veff((ca, cb), occ)
@@ -669,7 +673,7 @@ class NativeUKS(NativeRKS):
                 errn = max(float(np.abs(err_a).max()), float(np.abs(err_b).max()))
                 e_old = None
             elif (not single and (self._on_grid is self.grids or self._on_grid is None)
-                  and e_old is not None and abs(e_tot - e_old) < self.conv_tol and errn < self.conv_tol_grad):
+                  and e_old is not None and abs(e_tot - e_old) < eff_conv_tol and errn < self.conv_tol_grad):
                 self.converged = True
                 break
             e_old = e_tot

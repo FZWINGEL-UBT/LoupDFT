@@ -751,7 +751,7 @@ def run_mode_a_suite(args, polar_ff=None, polar_err: Optional[str] = None) -> Di
         r_qm_shell=2.2,
         r_drop=12.0,
         outer_solvent="water",
-        outer_method="iefpcm",
+        outer_method="ddcosmo",
         md_npt_model=args.md_model,
         md_nvt_model=args.md_model,
         polar_model=args.polar_model,
