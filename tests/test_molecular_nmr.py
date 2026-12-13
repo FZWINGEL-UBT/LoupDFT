@@ -178,6 +178,36 @@ def test_projected_occupied_minao_density(atom):
     np.testing.assert_allclose(x @ x.T, scf.hf.init_guess_by_minao(mol), atol=1e-10, rtol=1e-10)
 
 
+def test_auxiliary_shells_are_independent_of_geometry_and_edits():
+    from pyscf import df, gto
+    from loupdft.gto_scf import _make_auxmol
+
+    name = "def2-universal-jkfit"
+    for distance in (0.85, 1.24):
+        mol = gto.M(atom=f"O 0 0 0; H1 0 .76 -.47; H2 0 -{distance} -.47", basis="cc-pvdz", verbose=0)
+        mol.set_common_origin((distance, .1, -.2))
+        ref = df.addons.make_auxmol(mol, name)
+        aux = _make_auxmol(mol, name)
+        assert aux.basis == ref.basis and aux._basis == ref._basis
+        for field in ("_atm", "_bas", "_env"):
+            np.testing.assert_array_equal(getattr(aux, field), getattr(ref, field))
+        aux._basis["O"][0][1][0] = 0
+
+
+def test_local_auxiliary_file_overrides_packaged_name(tmp_path, monkeypatch):
+    from pyscf import gto
+    from loupdft.gto_scf import _make_auxmol
+
+    monkeypatch.chdir(tmp_path)
+    name = "def2-universal-jkfit"
+    mol = gto.M(atom="H 0 0 0; H 0 0 1", basis="sto-3g", verbose=0)
+    assert _make_auxmol(mol, name).nao > 2
+    (tmp_path / name).write_text("#BASIS SET\nH S\n  1.25 1.0\nEND\n")
+    aux = _make_auxmol(mol, name)
+    assert aux.nao == 2
+    np.testing.assert_array_equal(aux.bas_exp(0), [1.25])
+
+
 def test_minao_reuses_atoms_not_geometry():
     from pyscf import gto, scf
     from loupdft.gto_scf import _project_minao

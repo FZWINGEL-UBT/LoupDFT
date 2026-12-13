@@ -4923,6 +4923,15 @@ Setup exceeded ideal scaling by 89 and 124 ms, the whole SCF by 116
 and 107 ms and the response by 38 and 27 ms. The orbital advances alone
 cost 55 and 45 ms at all three rank counts.
 
+**Repeated host setup.** After the comparison above, native SCF reuses
+parsed shell definitions for packaged PySCF auxiliary bases. It still
+builds a fresh auxiliary molecule for each geometry. Local files, custom
+basis dictionaries and automatically generated bases use PySCF directly.
+Isolating `def2-universal-jkfit` construction on the host gave 4.60 →
+1.57 and 5.26 → 1.50 ms by order on Ala4, 4.95 → 1.69 and 5.08 → 1.66 ms
+on Ala8. Atom, basis and environment arrays matched PySCF exactly. These
+savings are not included in or added to the GPU timings above.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

@@ -91,6 +91,29 @@ def _overlap_above(s, cutoff):
 
 
 @lru_cache(maxsize=96)
+def _aux_shells(name, label):
+    """Immutable PySCF library contractions, without any molecular state."""
+    from pyscf import gto
+
+    shells, = gto.mole.format_basis({label: name}).values()
+    return tuple(tuple(tuple(x) if isinstance(x, (list, tuple)) else x for x in shell) for shell in shells)
+
+
+def _make_auxmol(mol, name):
+    from pyscf import df, gto
+
+    # Only skip parsing packaged data. A local file takes precedence over
+    # a library alias; custom and generated bases may depend on the molecule.
+    if (type(mol) is not gto.Mole or not isinstance(name, str)
+            or gto.basis._format_basis_name(name) not in gto.basis.ALIAS or os.path.isfile(name)):
+        return df.addons.make_auxmol(mol, name)
+    labels = {a[0] for a in mol._atom}
+    aux = df.addons.make_auxmol(mol, {label: _aux_shells(name, label) for label in labels})
+    aux.basis = name
+    return aux
+
+
+@lru_cache(maxsize=96)
 def _minao_atom(symbol):
     """Only immutable, element-specific ANO data; never cache a molecule or a projection."""
     from pyscf import gto
@@ -264,7 +287,7 @@ class NativeRKS:
         aux = self.auxbasis
         if aux == "etb":
             aux = df.aug_etb(mol)
-        self.auxmol = df.addons.make_auxmol(mol, aux)
+        self.auxmol = _make_auxmol(mol, aux)
         self.grids = dft.gen_grid.Grids(mol)
         self.grids.level = self.grid_level
         self.coarse_grids = None
