@@ -588,34 +588,49 @@ bool auxiliary_metric(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevB
   auto& ar = dev.arena();
   ArenaScope sc(ar);
   const int nc = aux.ncart, ns = aux.nsph, na = aux.nshell, first = orb.nshell;
-  const i64 nn = i64(ns) * ns, nt = i64(na) * na;
+  // potrf consumes the row-major lower triangle. Both Cartesian-to-
+  // spherical axes are shell local: retain whole diagonal shell blocks
+  // and integrate off-diagonal blocks only in the original lower order.
+  const bool lower = !out && device_w;
+  const i64 nn = i64(ns) * ns, nt = lower ? cart_pairs(na) : i64(na) * na;
   LDFT_REQUIRE(nt <= std::numeric_limits<int>::max(), "gto: too many metric pairs");
   double* z = device_w ? device_w : ar.alloc<double>(nn);
   {
     ArenaScope work(ar);
     Triple* tr = ar.alloc<Triple>(nt);
     parallel_for(dev, nt, [=] __device__(i64 i) {
-      tr[i] = {first + int(i / na), first + na, first + int(i % na)};
+      const int a = lower ? int(sqrt(2.0 * i + 0.25) - 0.5) : int(i / na);
+      const int c = lower ? int(i - i64(a) * (a + 1) / 2) : int(i % na);
+      tr[i] = {first + a, first + na, first + c};
     });
     double* m = ar.alloc<double>(i64(nc) * nc);
+    if (lower) dev.zero(m, i64(nc) * nc * sizeof(double));  // both transforms read full planes
     coulomb_3c(dev, orb.shells, orb.exps, orb.coefs, rys, tr, static_cast<int>(nt), m, nc, 0, 1, false, 0, omega);
     double* y = ar.alloc<double>(i64(nc) * ns);
     orb_to_sph(dev, aux, m, y, z, 1);
   }
-  dev.download(out, z, nn * sizeof(double));
+  if (out) dev.download(out, z, nn * sizeof(double));
   if (!w && !device_w) return false;
 
-  // Column-major upper = row-major lower. Keep the unfactored metric on
-  // the host for public access and for the spectral fallback.
+  // The pivot test only needs the original diagonal. For device-only
+  // builds save it before potrf overwrites the upper triangle.
+  std::vector<double> diag(ns);
+  auto diagonal = [&] {
+    ArenaScope work(ar);
+    double* piv = ar.alloc<double>(ns);
+    parallel_for(dev, ns, [=] __device__(i64 i) { piv[i] = z[i * (ns + 1)]; });
+    dev.download(diag.data(), piv, ns * sizeof(double));
+  };
+  if (!out) diagonal();
+  double scale = 1.0;
+  for (int i = 0; i < ns; ++i)
+    scale = std::max(scale, out ? out[i64(i) * (ns + 1)] : diag[i]);
+
+  // Column-major upper = row-major lower.
   const int info = dense_solver::potrf_real(dev, z, ns);
   LDFT_REQUIRE(info >= 0, "gto: invalid auxiliary potrf argument " << -info);
   if (info) return false;
-  double* piv = ar.alloc<double>(ns);
-  parallel_for(dev, ns, [=] __device__(i64 i) { piv[i] = z[i * (ns + 1)]; });
-  std::vector<double> diag(ns);
-  dev.download(diag.data(), piv, ns * sizeof(double));
-  double scale = 1.0;
-  for (int i = 0; i < ns; ++i) scale = std::max(scale, out[i64(i) * (ns + 1)]);
+  diagonal();
   for (double d : diag)
     if (!(d * d > 1e3 * lindep * scale)) return false;
   dense_solver::trtri_real(dev, z, ns);

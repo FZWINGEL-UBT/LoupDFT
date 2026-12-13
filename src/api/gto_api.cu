@@ -814,7 +814,7 @@ int ldft_gto_build_cholesky_core(ldft_gto* g, double* out, double lindep, int* a
                                 int natm, const double* centres, const double* charges, double* core) {
   return ldft::guarded([&] {
     const auto task = core_task(g, natm, centres, charges, core);
-    LDFT_REQUIRE(g->mgpu && out && accepted, "gto: concurrent core and metric require distributed DF");
+    LDFT_REQUIRE(g->mgpu && accepted, "gto: concurrent core and metric require distributed DF");
     OnGpu bind(g->ordinal);
     if (prepared) *prepared = 0;
     *accepted = g->mgpu->build_cholesky(out, lindep, prepared, &task);

@@ -62,6 +62,11 @@ def _partition(naux, ngpu, shells):
     return fitted, raw, max(nc)
 
 
+def _metric_scratch(nshell, nca, naux):
+    # Triple list, Cartesian integrals, half transform and spherical metric.
+    return 12 * nshell**2 + 8 * (nca**2 + nca * naux + naux**2)
+
+
 def mgpu_arena_gib(mol, auxmol, gpu_list, si, ai, arena_gib, grid_gib):
     from ._lib import check, lib
 
@@ -81,7 +86,7 @@ def mgpu_arena_gib(mol, auxmol, gpu_list, si, ai, arena_gib, grid_gib):
     # Grid chunks and integral blocks are not divisible by G; a rank must fit a whole shell.
     pairs = len(si) * (len(si) + 1) // 2
     per_c = 8 * (3 * nco * (nco + 1) // 2 + 4 * nn + 3 * sbc) + 12 * pairs
-    metric = 12 * len(ai)**2 + 8 * (nca**2 + nca * naux + naux**2)
+    metric = _metric_scratch(len(ai), nca, naux)
     basis = 8 * (nco * nao + 2 * nn) + (64 << 20)
     # Rank zero holds its final interleaved shard while factoring the full metric.
     need = basis + metric + 8 * naux * fitted[0]

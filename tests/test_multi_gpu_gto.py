@@ -227,6 +227,25 @@ def test_device_cholesky_and_spectral_fallback(gpus, lindep, monkeypatch):
     np.testing.assert_allclose(fit.get_j(dm), expected, atol=1e-8, rtol=1e-9)
 
 
+@pytest.mark.parametrize("gpus", [[0], G3])
+@pytest.mark.parametrize("lindep", [1e-9, 1e-3])
+def test_giao_metric_after_response(gpus, lindep, monkeypatch):
+    # Keep B and the occupied cache alive during the first public metric query.
+    monkeypatch.setenv("LOUPDFT_GTO_CHOLESKY_W", "1")
+    monkeypatch.setenv("LOUPDFT_GTO_FUSE_GIAO", "1")
+    mol, aux = _mol_and_aux(ALA_SYM, ALA_POS)
+    fit = DensityFit(mol, aux, gpus=gpus, grid_gib=0, lindep=lindep,
+                     _prepare_giao=True, _prepare_core=gpus == G3)
+    co = np.random.default_rng(59).normal(size=(mol.nao, mol.nelectron // 2)) / np.sqrt(mol.nao)
+    before = fit.giao_jk(co, cache_right=True)
+    np.testing.assert_allclose(fit.metric, aux.intor_symmetric("int2c2e"), atol=1e-10, rtol=1e-10)
+    np.testing.assert_allclose(fit.giao_jk(co, cache_right=True), before, atol=1e-9, rtol=1e-9)
+    # Compare against a full square of shell pairs, including for rejected pivots.
+    ref = DensityFit(mol, aux, gpus=gpus, grid_gib=0, lindep=lindep)
+    dm = co @ co.T
+    np.testing.assert_allclose(fit.get_j(dm), ref.get_j(dm), atol=1e-10, rtol=1e-10)
+
+
 @pytest.mark.parametrize("lindep", [1e-9, 1e-3])
 def test_giao_joint_fit_ragged_and_repeated(lindep, monkeypatch):
     # The fitting and response panels have different shell boundaries.

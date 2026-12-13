@@ -67,7 +67,8 @@ void ldft_gto_free(ldft_gto* g);
 int ldft_gto_metric(ldft_gto* g, double* out);
 /* Dense DF: always return the metric. Only when accepted=1 is w the row-major inverse lower Cholesky factor. */
 int ldft_gto_metric_cholesky(ldft_gto* g, double* out, double* w, double lindep, int* accepted);
-/* Fresh dense fit: return the raw metric and build B with the device inverse Cholesky factor.
+/* Fresh dense fit: build B with the device inverse Cholesky factor. All three build_cholesky
+   calls accept NULL out to skip the raw metric download; ldft_gto_metric can regenerate it.
    If accepted=0 no B was built: supply a spectral factor to ldft_gto_build_df. */
 int ldft_gto_build_cholesky(ldft_gto* g, double* out, double lindep, int* accepted);
 /* Distributed shielding only. Same Cholesky contract, with prepared=1 if all cards

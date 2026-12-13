@@ -3,7 +3,7 @@
 PySCF parses basis sets and ECPs on the host; the engine takes the shells as flat arrays."""
 
 import os
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from typing import NamedTuple
 
 import numpy as np
@@ -197,7 +197,8 @@ class DensityFit:
         import ctypes
 
         from ._lib import check, lib
-        from .gto_mgpu import mgpu_arena_gib, parse_gpus
+        from .gto_mgpu import _metric_scratch, mgpu_arena_gib, parse_gpus
+        auto_arena = arena_gib is None
         self.mol, self.auxmol, self.omega = mol, auxmol, float(omega)
         self.gpus = parse_gpus(gpus)
         distributed = len(self.gpus) > 1
@@ -338,7 +339,6 @@ class DensityFit:
                       f"{'host' if self.work_host else 'device'}, arena {arena_gib:.2f} GiB", flush=True)
             if not self.direct and self.b_device_cols < self.naux:
                 check(lib().ldft_gto_set_b_device_cols(self._h, self.b_device_cols))
-        m = np.empty((self.naux, self.naux))
         cholesky = os.environ.get("LOUPDFT_GTO_CHOLESKY_W", "1") != "0"
         # Amortize the solver setup only for large, uncompressed Coulomb fits.
         device_factor = (cholesky and self.fit_method == "dense" and self.naux >= 512
@@ -347,8 +347,20 @@ class DensityFit:
         self._fused_giao = False
         self._prepared_core = None
         if device_factor:
+            # Shielding consumes the device factor, not the host metric.
+            # Only defer when regenerating it fits inside one planned FP64
+            # unpack panel, even with B and the occupied factors still live.
+            defer = False
+            if _prepare_giao and auto_arena and self._in_core_df:
+                unpack = int(float(os.environ.get("LOUPDFT_GTO_UNPACK_MB", "1024")) * 2**20)
+                pb = min(aux // max(1, len(self.gpus)), 65535, max(1, unpack // (8 * n * n)))
+                defer = _metric_scratch(len(ai), auxmol.nao_cart(), aux) + 4 * 256 <= 8 * n * n * pb
+            out = None
+            if not defer:
+                self.metric = np.empty((aux, aux))
+                out = _ptr(self.metric)
             accepted, prepared = ctypes.c_int(), ctypes.c_int()
-            args = (self._h, _ptr(m), ctypes.c_double(lindep), ctypes.byref(accepted))
+            args = (self._h, out, ctypes.c_double(lindep), ctypes.byref(accepted))
             fuse = distributed and _prepare_giao and os.environ.get("LOUPDFT_GTO_FUSE_GIAO") == "1"
             if distributed and _prepare_core:
                 self._prepared_core = np.empty((8, self.nao, self.nao))
@@ -360,9 +372,8 @@ class DensityFit:
                 check(lib().ldft_gto_build_cholesky(*args))
             self._fused_giao = bool(prepared.value)
             built = bool(accepted.value)
-        else:
-            check(lib().ldft_gto_metric(self._h, _ptr(m)))
-        self.metric = m
+        if not built:
+            m = self.metric  # includes the spectral fallback on rejected pivots
         if compress > 0.0:
             # Smooth-kernel spectral auxiliary compression (e.g. erf(omega r)/r):
             # keep only eigenmodes of M with eigenvalue > max(compress, lindep), yielding rectangular W_r (r x naux).
@@ -415,6 +426,17 @@ class DensityFit:
         check(lib().ldft_gto_fit_bytes(self._h, ctypes.byref(sb), ctypes.byref(db)))
         self.sparse_bytes = int(sb.value)
         self.dense_bytes = int(db.value)
+
+    @cached_property
+    def metric(self):
+        """Raw auxiliary metric. Device-only NMR fits materialize it on first access."""
+        from ._lib import check, lib
+
+        raw = getattr(self, "naux_raw", self.naux)
+        m = np.empty((raw, raw))
+        check(lib().ldft_gto_metric(self._h, _ptr(m)))
+        return m
+
     def __del__(self):
         h = getattr(self, "_h", None)
         if h:

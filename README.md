@@ -224,13 +224,17 @@ GPUs and with resident SCF on one GPU. Set `LOUPDFT_GTO_GPU_CPHF=0` to use
 host iterations, or `1` to request device iterations independently of SCF.
 Check `parts["timings"]["cphf_gpu"]` from `giao_shielding(mf, return_parts=True)`.
 
-On four A100 SXM4 80 GB GPUs, dense PBE0 shielding took 1.33 s for
-Ala4/pcSseg-2 and 2.58 s for Ala8/pcSseg-1 (3.17× and 3.51× the
-single-GPU speed). The exchange cache fit at all GPU counts. Each
-calculation builds a fresh fit and grids and runs SCF through the final
-shielding tensor in a warm process. First-use device and communicator
-costs are extra. See `PLAN.md` §§15.21–26 for accuracy, timings and
-the effect of memory capacity on scaling.
+On four A100 SXM4 80 GB GPUs, dense PBE0 shielding took 1.31 s for
+Ala4/pcSseg-2 and 2.56 s for Ala8/pcSseg-1. Compared with the faster
+of two single-GPU runs, speedups were 1.81× and 1.92× on two cards,
+3.14× and 3.47× on four. Each calculation builds a fresh fit and grids
+and runs SCF through the final shielding tensor in a warm process.
+First-use device and communicator costs are extra. See `PLAN.md`
+§§15.21–27 for medians, accuracy and the effect of memory capacity.
+
+Eligible in-core NMR fits no longer download the full auxiliary metric
+during setup. Reading `mf.fit.metric` still returns the full matrix;
+the first access computes and caches it if needed.
 
 Distributed NMR can retain the magnetic three-centre integrals from
 eligible Cholesky fits with `LOUPDFT_GTO_FUSE_GIAO=1`. This is off by

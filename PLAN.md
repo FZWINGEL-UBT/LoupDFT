@@ -4810,6 +4810,51 @@ cutting another 160 and 70 ms. Exposed setup exceeded ideal scaling by
 and 19 ms of excess; the first guess, orbital updates and final solve
 do not scale like repeated J/K and XC evaluations.
 
+### 15.27. Device-only auxiliary metric for NMR (13 Dec 2026)
+
+For automatic in-core NMR fits that have room to regenerate the metric
+within the unpack workspace, integrate only lower shell pairs, retaining
+whole diagonal blocks. Both spherical transforms are shell local. The
+pivot test still uses the original diagonal and the same threshold.
+A rejected factor regenerates the full metric for the spectral solve.
+On success `fit.metric` does so only on first access, using the original
+native basis. Explicit arena sizes and insufficient scratch keep the
+eager path. There is no new cutoff or change to the inverse factor.
+
+Against `607bba6898`, four A100 SXM4 80 GB, dense PBE0, warm process
+with fresh fits and grids as in §15.26. ABBA + BAAB on four cards;
+two new samples each on one and two. Median seconds through shielding:
+
+| System | 1 GPU | 2 GPUs | 4 GPUs, before → after | 4-GPU gain by order | 2× / 4× speedups vs 1 |
+|---|---:|---:|---:|---:|---:|
+| Ala4/pcSseg-2 | 4.140 | 2.275 | 1.336 → 1.310 | 5.8%, 1.2% | 1.82× / 3.16× |
+| Ala8/pcSseg-1 | 9.240 | 4.628 | 2.685 → 2.560 | 4.1%, 5.5% | 2.00× / 3.61× |
+
+Ala8's one-card runs took 8.891 and 9.589 s. Device allocation during
+SCF initialization took 18 and 731 ms respectively. Using the **faster**
+one-card samples gives 1.81× / 3.14× on Ala4 and 1.92× / 3.47× on
+Ala8. The exchange cache fit on every rank. Whole-workflow four-card
+efficiency is not reliably 90%. The response alone reached 3.64× and
+3.87×; SCF evaluations reached 3.74× and 3.87×. Ala4's setup, entire
+SCF and response exceeded ideal four-card times by 91, 140 and 44 ms.
+
+Metric-sized device-to-host copies dropped from 30.2 and 114.0 MiB to
+zero through shielding. Explicit queries afterwards transferred exactly
+one matrix each and took 11 and 53 ms at the median. Four-card fitting
+fell from 122 to 113 ms and 338 to 171 ms. The latter baseline included
+two 466–467 ms fits as well as two 209–211 ms fits; the new range was
+170–174 ms. Do not extrapolate the median reduction to every fit.
+
+All runs took 18 SCF cycles and ten CG steps. The matched four-card
+energies, shielding tensors and diamagnetic and paramagnetic parts were
+identical. Across GPU counts the largest differences were 3.10e-11 Ha,
+0.000646 ppm isotropic and 0.001758 ppm componentwise. Comparing separate
+allocations of the **unchanged** four-GPU reference in §§15.26–27 gave
+an Ala4 difference of 1.49e-10 Ha, above the 1e-10 Ha same-run gate;
+cross-host energy reproducibility at that level is not established.
+Targeted NCCL (13) and peer (11) checks passed, including first metric
+access after response and rejected Cholesky pivots.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,
