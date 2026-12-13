@@ -5087,6 +5087,45 @@ rejected a private stream-ordered pool: reserving 6/9 GiB per rank took
 322/468 ms versus 8/10 ms with concurrent ordinary allocations. Serial
 allocation did not help. These are not whole-calculation timings.
 
+### 15.34. A smaller second predictor solve (13 Dec 2026)
+
+If the damped first update passed the occupied-space certificate, the
+next coarse hybrid step can still be too large for the original frame.
+For a residual between one and two times the recycle threshold, try one
+[Rayleigh–Ritz rotation](https://www-users.cse.umn.edu/~saad/eig_book_2ndEd.pdf)
+(§4.3) on the lowest `min(4 nocc, floor(nao/2))` columns. Keep all other
+columns. The rotation is a preconditioner, not an orbital truncation.
+The full transformed Fock, residual, orthogonality and gap checks, dense
+fallback and final canonical solve are unchanged. No extra persistent
+storage. A restart, grid or precision switch, explicit damping, level
+shift or delayed extrapolation cancels the startup sequence.
+
+Against `a4864e4`, fresh fits through the full tensor on A100 SXM4 80 GB,
+one card ABBA, two new samples on two, four cards ABBA then BAAB.
+The projected solves used 324 of 1,064 and 453 of 907 columns in all
+eight new four-card runs. No occupied solve was rejected.
+
+| PBE0 GIAO | Second advance on 4 (ms) | All advances on 4 (ms) | 1 GPU (s) | 2 GPUs (s) | 4 GPUs (s) |
+|---|---:|---:|---:|---:|---:|
+| Ala4/pcSseg-2 | 16.41 → 5.54 | 36.95 → 26.78 | 3.988 → 4.005 | 2.133 | 1.208 → 1.200 |
+| Ala8/pcSseg-1 | 12.84 → 7.15 | 32.17 → 27.99 | 8.692 → 8.701 | 4.502 | 2.417 → 2.423 |
+
+Total orbital update time improved on one card too, 36.44 → 26.21 and
+31.15 → 26.52 ms. Full wall did not consistently improve: four-card
+Ala4 gained 34 and 11 ms by order; Ala8 lost 28 and gained 13 ms.
+The faster new single-card times give 1.88× and 1.93× on two cards,
+3.33× and 3.59× on four, still 89 and 6 ms from 90% efficiency.
+
+SCF/CG iterations stayed 16/10 and 17/10. Maximum paired changes on
+one and four cards were 8.19e-12 Ha, 0.000062 ppm isotropic and 0.000182
+ppm per component. Across GPU counts the maxima were 3.01e-11 Ha,
+0.000588 ppm and 0.001756 ppm, including separate dia/para checks.
+Physical NCCL and peer checks each passed 37 cases. Two logical ranks
+gave 4.55e-13 Ha and 3.54e-10 density difference on converged alanine.
+Intermediate densities need not agree. Stretching the molecule triggered
+residual, gap and frontier rejections of the first step; those cases
+reverted to the same dense results. HIP was compile-tested only.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,
