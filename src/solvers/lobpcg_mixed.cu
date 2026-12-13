@@ -598,6 +598,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
   // the bands searched along in an iteration (EigenOptions::shrink): sel[nks][na], ascending per channel
   i32* d_sel = ar.alloc<i32>(nvec);
   std::vector<i32> selected;
+  LobpcgSearch search(opt, nks, nb, nconv);
 
   // with an overlap, S X is exact (and X S-orthonormal with it) right after this
   bool sx_exact = false;
@@ -756,14 +757,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       return re * re + im * im;
     }, d_norm);
     dev_.download(norms.data(), d_norm, nvec * sizeof(double));
-    double rmax = 0.0;
-    if (opt.weights) {
-      for (i64 v = 0; v < nvec; ++v) rmax = std::max(rmax, (*opt.weights)[v] * std::sqrt(norms[v]));
-    } else {
-      for (int ks = 0; ks < nks; ++ks)
-        for (int b = 0; b < nconv; ++b) rmax = std::max(rmax, std::sqrt(norms[static_cast<std::size_t>(ks) * nb + b]));
-    }
-    if (opt.comm) rmax = opt.comm->allreduce(rmax, Comm::Op::Max);  // (several GPUs: the group's)
+    const double rmax = search.measure(norms);
     if (!fresh && rmax < kRefresh * r_ref) {
       // the residual is now small against the steps taken since H X was last computed: recompute it
       refresh(true);
@@ -816,8 +810,8 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     r_last = rmax;
     r_best = std::min(r_best, rmax);
 
-    // the search block: all bands, or those with something to gain (select_search_bands)
-    const int na = select_search_bands(opt, norms, nks, nb, nconv, selected);
+    // A refresh above measures again before the search uses that iteration's mask.
+    const int na = search.select(norms, selected);
     if (na < nb) dev_.upload(d_sel, selected.data(), selected.size() * sizeof(i32));
     const i32* sel = na < nb ? d_sel : nullptr;
     const i64 nsearch = static_cast<i64>(nks) * na, sa = static_cast<i64>(na) * npw, nw = nsearch * npw;

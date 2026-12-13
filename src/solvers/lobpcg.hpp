@@ -21,13 +21,23 @@
 
 namespace ldft {
 
-// The bands an iteration searches along (EigenOptions::shrink): those whose weighted residual is above a
-// fifth of the target and the first two from band nconv on. Returns the search width: nband (all bands;
-// `selected` untouched) or the largest number of wanted bands of a channel, in fours (the transforms are
-// planned per batch size), with selected[nks][width] ascending per channel; a channel with fewer wanted
-// bands takes its largest other residuals along. norms: squared residual norms [nks][nband].
-int select_search_bands(const EigenOptions& opt, const std::vector<double>& norms, int nks, int nband, int nconv,
-                        std::vector<i32>& selected);
+// Both LOBPCG solvers decide convergence and the width of the next search from the same
+// residuals. Only if the iteration continues do they need to fill the search indices.
+class LobpcgSearch {
+ public:
+  LobpcgSearch(const EigenOptions& opt, int nks, int nb, int nconv, bool allow_shrink = true, int first = 0);
+  // Squared norms [nks][nb]; reuse their square roots when the solver already reports them.
+  double measure(const std::vector<double>& norms, const double* lengths = nullptr);
+  // nb (all bands; selected untouched) or the widest channel rounded up to four.
+  // selected[nks][width] is ascending, padded with the largest other residuals.
+  int select(const std::vector<double>& norms, std::vector<i32>& selected);
+
+ private:
+  const EigenOptions& opt_;
+  int nks_, nb_, nconv_, first_, widest_ = 0;
+  std::vector<char> wanted_;
+  std::vector<int> others_;
+};
 
 // The single-precision search metric for the mixed solver's tail (LobpcgMixed::set_tail_metric): U with
 // (V U)^H (V U) = 1 for V = [W, P] (false: none, make the tall blocks orthonormal); the Ritz matrix a[nks][m][m]

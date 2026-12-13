@@ -570,6 +570,9 @@ void System::commit() {
     try {
       rank_threads = std::make_unique<RankThreads>(gpus, cp);
       rank_threads->run([this](int r) { rank_system(r).commit_rank(); });
+      // Join any cold vendor initialization before exposing the system. Keep initialization
+      // errors on the commit path, including for a system that never runs an SCF.
+      (void)comm->backend();
     } catch (...) {
       drop_group();
       throw;
@@ -713,7 +716,9 @@ void System::commit_rank() {
   }
   if (comm) {
     comm->attach(*dev);
-    comm->setup_device();
+    // All ranks have their arenas. Overlap a fresh NCCL/RCCL team with the independent
+    // basis uploads, tables, FFTs and operators. Peer setup still finishes here.
+    comm->setup_device(true);
   }
   basis->upload(*dev);
   const bool windows = params.k_window > 0 && params.k_window < basis->nk();

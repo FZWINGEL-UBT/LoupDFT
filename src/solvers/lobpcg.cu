@@ -61,39 +61,66 @@ void Lobpcg<R>::adopt(const Cplx<S>* src) {
     if (i != dst) *roles[r++] = static_cast<C*>(blocks_.block(i));
 }
 
-int select_search_bands(const EigenOptions& opt, const std::vector<double>& norms, int nks, int nband, int nconv,
-                        std::vector<i32>& selected) {
-  const int nb = nband;
-  if (!opt.shrink || !opt.weights) return nb;
-  std::vector<char> wanted(static_cast<std::size_t>(nks) * nb);
-  int widest = 0;
-  for (int ks = 0; ks < nks; ++ks) {
-    int count = 0;
-    for (int b = 0; b < nb; ++b) {
-      const std::size_t v = static_cast<std::size_t>(ks) * nb + b;
-      wanted[v] = (b >= nconv && b < nconv + 2) || (*opt.weights)[v] * std::sqrt(norms[v]) > 0.2 * opt.tol;
-      count += wanted[v];
+LobpcgSearch::LobpcgSearch(const EigenOptions& opt, int nks, int nb, int nconv, bool allow_shrink, int first)
+    : opt_(opt), nks_(nks), nb_(nb), nconv_(nconv), first_(first) {
+  if (allow_shrink && opt.shrink && opt.weights) wanted_.resize(static_cast<std::size_t>(nks) * nb);
+}
+
+double LobpcgSearch::measure(const std::vector<double>& norms, const double* lengths) {
+  auto length = [&](std::size_t v) { return lengths ? lengths[v] : std::sqrt(norms[v]); };
+  double rmax = 0.0;
+  if (wanted_.empty()) {
+    if (opt_.weights) {
+      for (std::size_t v = 0; v < norms.size(); ++v) rmax = std::max(rmax, (*opt_.weights)[v] * length(v));
+    } else {
+      for (int ks = 0; ks < nks_; ++ks)
+        for (int b = first_; b < nconv_; ++b) rmax = std::max(rmax, length(static_cast<std::size_t>(ks) * nb_ + b));
     }
-    widest = std::max(widest, count);
+    return opt_.comm ? opt_.comm->allreduce(rmax, Comm::Op::Max) : rmax;
   }
-  if (opt.comm) widest = static_cast<int>(opt.comm->allreduce(static_cast<i64>(widest), Comm::Op::Max));
-  const int width = std::min(nb, (widest + 3) / 4 * 4);
-  if (widest == 0 || width >= nb) return nb;
-  selected.resize(static_cast<std::size_t>(nks) * width);
-  std::vector<int> others;
-  for (int ks = 0; ks < nks; ++ks) {
-    const std::size_t v0 = static_cast<std::size_t>(ks) * nb;
-    others.clear();
+
+  widest_ = 0;
+  for (int ks = 0; ks < nks_; ++ks) {
     int count = 0;
-    for (int b = 0; b < nb; ++b) {
-      if (wanted[v0 + b]) ++count;
-      else others.push_back(b);
+    for (int b = 0; b < nb_; ++b) {
+      const std::size_t v = static_cast<std::size_t>(ks) * nb_ + b;
+      const double r = (*opt_.weights)[v] * length(v);
+      rmax = std::max(rmax, r);
+      wanted_[v] = (b >= nconv_ && b < nconv_ + 2) || r > 0.2 * opt_.tol;
+      count += wanted_[v];
     }
-    std::stable_sort(others.begin(), others.end(), [&](int a, int b) { return norms[v0 + a] > norms[v0 + b]; });
-    for (int j = 0; j < width - count; ++j) wanted[v0 + others[j]] = 1;
+    widest_ = std::max(widest_, count);
+  }
+  if (opt_.comm) {
+    // One rendezvous even when the worst residual and the widest channel belong to
+    // different ranks. Band counts are ints and are represented exactly in double.
+    double maxima[] = {rmax, static_cast<double>(widest_)};
+    opt_.comm->allreduce(maxima, 2, Comm::Op::Max);
+    rmax = maxima[0];
+    widest_ = static_cast<int>(maxima[1]);
+  }
+  return rmax;
+}
+
+int LobpcgSearch::select(const std::vector<double>& norms, std::vector<i32>& selected) {
+  const int width = std::min(nb_, (widest_ + 3) / 4 * 4);
+  if (widest_ == 0 || width >= nb_) return nb_;
+  selected.resize(static_cast<std::size_t>(nks_) * width);
+  for (int ks = 0; ks < nks_; ++ks) {
+    const std::size_t v0 = static_cast<std::size_t>(ks) * nb_;
+    others_.clear();
+    int count = 0;
+    for (int b = 0; b < nb_; ++b) {
+      if (wanted_[v0 + b]) ++count;
+      else others_.push_back(b);
+    }
+    if (count < width) {
+      std::stable_sort(others_.begin(), others_.end(), [&](int a, int b) { return norms[v0 + a] > norms[v0 + b]; });
+      for (int j = 0; j < width - count; ++j) wanted_[v0 + others_[j]] = 1;
+    }
     i32* out = &selected[static_cast<std::size_t>(ks) * width];
-    for (int b = 0; b < nb; ++b)
-      if (wanted[v0 + b]) *out++ = b;
+    for (int b = 0; b < nb_; ++b)
+      if (wanted_[v0 + b]) *out++ = b;
   }
   return width;
 }
@@ -453,6 +480,7 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
   // start: orthonormal X (S-orthonormal with an overlap operator), H X, Rayleigh-Ritz within the block
   const bool ov = ham_.has_overlap();
   LDFT_REQUIRE(!ov || sx_ != nullptr, "LOBPCG: the overlap operator was set after the solver was built");
+  LobpcgSearch search(opt, nks, nb, nconv, !ov && !first, first);
   if (ov) {
     ham_.apply_s(x_, sx_, nb);
     orthonormalize_s(dev_, x_, sx_, nks, nb, npw, real);
@@ -488,14 +516,7 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
       if constexpr (WithExtra)
         LDFT_REQUIRE(std::isfinite(res_norms_[v]), "LOBPCG: nonfinite residual with additional operator");
     }
-    double rmax = 0.0;
-    if (opt.weights) {
-      for (i64 v = 0; v < nvec; ++v) rmax = std::max(rmax, (*opt.weights)[v] * std::sqrt(norms[v]));
-    } else {
-      for (int ks = 0; ks < nks; ++ks)
-        for (int b = first; b < nconv; ++b) rmax = std::max(rmax, std::sqrt(norms[static_cast<std::size_t>(ks) * nb + b]));
-    }
-    if (opt.comm) rmax = opt.comm->allreduce(rmax, Comm::Op::Max);  // (several GPUs: the group's)
+    const double rmax = search.measure(norms, res_norms_.data());
     res.max_residual = rmax;
     res.iterations = it;
     if (rmax <= opt.tol) {
@@ -528,7 +549,7 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
       return t < 1e29 ? t * (re * re + im * im) : 0.0;
     }, d_ekin);
     // the search block: all bands, or those with something to gain (never with an overlap: S W, S P)
-    const int na = first ? nb - first : (ov ? nb : select_search_bands(opt, norms, nks, nb, nconv, selected));
+    const int na = first ? nb - first : search.select(norms, selected);
     const i32* sel = na < nb ? d_sel : nullptr;
     if (sel && !first) dev_.upload(d_sel, selected.data(), selected.size() * sizeof(i32));
     const i64 nsearch = static_cast<i64>(nks) * na, sa = static_cast<i64>(na) * npw, nw = nsearch * npw;
