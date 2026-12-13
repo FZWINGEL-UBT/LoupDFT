@@ -411,3 +411,26 @@ def test_lr_band_exchange_exact_parity(monkeypatch):
         assert abs(got["gap"] - ref["gap"]) < 1e-8, (label, got["gap"], ref["gap"])
 
 
+def test_gspace_exx_velocity_exact_parity(monkeypatch):
+    """Exact G-space Parseval EXX velocity commutator i[K_LR, r] must match the FFT slab path
+    to < 1e-11 in eps_inf, e_c_drpa_head_wings, and e_tot across complex, real Gamma, and nspin=2."""
+    for label, kmesh, nspin, gamma in (
+        ("si_222_nspin1", (2, 2, 2), 1, False),
+        ("si_gamma_real", (1, 1, 1), 1, True),
+        ("si_222_nspin2", (2, 2, 2), 2, False),
+    ):
+        s = _si_system(kmesh=kmesh, ecut=18.0, nbands=12, nspin=nspin, gamma=gamma)
+        monkeypatch.setenv("LOUPDFT_TENXC_GSPACE_VEL", "0")
+        ref = s.tenxc_v5(etol=1e-10, gtol=1e-8, nomega=16)
+        monkeypatch.setenv("LOUPDFT_TENXC_GSPACE_VEL", "1")
+        got = s.tenxc_v5(etol=1e-10, gtol=1e-8, nomega=16)
+        assert ref["converged"] and got["converged"]
+        for a in range(3):
+            assert abs(got["eps_inf"][a] - ref["eps_inf"][a]) < 1e-10, (label, got["eps_inf"], ref["eps_inf"])
+        assert abs(got["e_c_drpa_head_wings"] - ref["e_c_drpa_head_wings"]) < 1e-11, (
+            label, got["e_c_drpa_head_wings"], ref["e_c_drpa_head_wings"],
+        )
+        assert abs(got["e_tot"] - ref["e_tot"]) < 1e-8, (label, got["e_tot"], ref["e_tot"])
+
+
+

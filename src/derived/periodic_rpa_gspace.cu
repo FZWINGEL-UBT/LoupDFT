@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <vector>
 
@@ -289,25 +290,232 @@ std::vector<c64> compute_velocity_matrices(System& s, const c64* psi_solver, con
 
   // --- Piece 3: LR exact exchange commutator i[K_LR, r] = dK_LR/dk ---
   // <u_{n,k}| dK_LR/dk_alpha | u_{m,k}> =
-  //   +(1/(vol * nk * nf^2)) sum_{k', j} f_{j,k'} sum_{G: p!=0} F_{jn}^*(G) F_{jm}(G) *
+  //   +(1/(vol * nk)) sum_{k', j} f_{j,k'} sum_{G: p!=0} F_{jn}^*(G) F_{jm}(G) *
   //     p_alpha * (4pi/p^2) * exp(-p^2/(4*omega^2)) * (2/p^2 + 1/(2*omega^2))
+  // where F_{jm}(G) = sum_{G1} c_{j,k'}^*(G1) c_{m,k}(G1 + G) via Parseval's identity (zero 3D FFTs!).
   if (include_exx_velocity && omega > 0.0 && std::abs(exx_velocity_scale) > 1.0e-14) {
-    ArenaScope escope(ar);
-    WaveFft& wf = wf_full;
-    const i64 nf = wf.nfft();
-    const auto dims = full.fft_dims();
-    const int d0 = dims[0], d1 = dims[1], d2 = dims[2];
+    const char* gv_env = std::getenv("LOUPDFT_TENXC_GSPACE_VEL");
+    const bool use_gspace_vel = !(gv_env && gv_env[0] == '0' && gv_env[1] == '\0');
     const double vol = full.lattice().volume();
-    const double pref = exx_velocity_scale / (vol * nk * static_cast<double>(nf) * static_cast<double>(nf));
     const double inv_4w2 = 0.25 / (omega * omega);
     const double inv_2w2 = 0.5 / (omega * omega);
+    const double pcut_vel = std::min(pcut, 6.5 * omega);
 
     std::vector<ExchangeBounds> bounds(nk);
     for (int k = 0; k < nk; ++k) bounds[k] = exchange_support(full.sphere(k));
 
-    c64* orb_k = ar.alloc<c64>(static_cast<i64>(nb) * nf);
-    c64* orb_kp = ar.alloc<c64>(nf);  // fallback single occupied j at k'
-    const double pcut_vel = std::min(pcut, 6.5 * omega);
+    if (use_gspace_vel) {
+      ArenaScope escope(ar);
+      const double pref_g = exx_velocity_scale / (vol * nk);
+
+      // Dense 3D host lookup tables per k-point sphere (O(1) Miller lookup for G1 + G_g -> S(k))
+      struct VelSphereLut {
+        int lo[3], hi[3], s1, s2;
+        std::vector<i32> idx;
+      };
+      std::vector<VelSphereLut> luts(nk);
+      for (int k = 0; k < nk; ++k) {
+        const auto& spk = full.sphere(k);
+        auto& lut = luts[k];
+        for (int d = 0; d < 3; ++d) {
+          lut.lo[d] = bounds[k].lo[d];
+          lut.hi[d] = bounds[k].hi[d];
+        }
+        const int s0 = lut.hi[0] - lut.lo[0] + 1;
+        lut.s1 = lut.hi[1] - lut.lo[1] + 1;
+        lut.s2 = lut.hi[2] - lut.lo[2] + 1;
+        lut.idx.assign(static_cast<std::size_t>(s0) * lut.s1 * lut.s2, -1);
+        for (int p = 0; p < spk.n(); ++p) {
+          const int m0 = spk.miller[3 * p + 0] - lut.lo[0];
+          const int m1 = spk.miller[3 * p + 1] - lut.lo[1];
+          const int m2 = spk.miller[3 * p + 2] - lut.lo[2];
+          lut.idx[(static_cast<std::size_t>(m0) * lut.s1 + m1) * lut.s2 + m2] = p;
+        }
+      }
+
+      std::vector<std::vector<i32>> occ_cols(nks);
+      std::vector<std::vector<double>> occ_sf(nks);
+      std::vector<int> n_row_ks(nks, 0);
+      int max_nocc = 0;
+      for (int spin = 0; spin < nspin; ++spin) {
+        for (int k = 0; k < nk; ++k) {
+          const int ks = spin * nk + k;
+          for (int b = 0; b < nb; ++b) {
+            const double f = occ[ks * nb + b] / g_s;
+            if (f > 1.0e-12) {
+              occ_cols[ks].push_back(b);
+              occ_sf[ks].push_back(std::sqrt(f));
+              n_row_ks[ks] = b + 1;
+            } else if (dos_weight && dos_weight[ks * nb + b] > 1.0e-15) {
+              n_row_ks[ks] = b + 1;
+            }
+          }
+          max_nocc = std::max(max_nocc, static_cast<int>(occ_cols[ks].size()));
+        }
+      }
+
+      if (max_nocc > 0) {
+        const std::size_t one_g_bytes = static_cast<std::size_t>(nb) * npw * sizeof(c64);
+        const int max_cg = std::max(1, std::min(32, static_cast<int>((32ULL << 20) / std::max<std::size_t>(1, one_g_bytes))));
+        c64* d_O_kp = ar.alloc<c64>(static_cast<i64>(nspin) * npw * max_nocc);
+        i32* d_occ_cols = ar.alloc<i32>(max_nocc);
+        double* d_occ_sf = ar.alloc<double>(max_nocc);
+        c64* d_S = ar.alloc<c64>(static_cast<i64>(max_cg) * nb * npw);
+        i32* d_shift_idx = ar.alloc<i32>(static_cast<i64>(max_cg) * npw);
+        c64* d_F = ar.alloc<c64>(static_cast<i64>(max_cg) * max_nocc * nb);
+        c64* d_A = ar.alloc<c64>(static_cast<i64>(max_cg) * max_nocc * nb);
+        c64* d_B = ar.alloc<c64>(3LL * max_cg * max_nocc * nb);
+        std::vector<i32> h_shift_idx(static_cast<std::size_t>(max_cg) * npw);
+
+        for (int kp = 0; kp < nk; ++kp) {
+          bool any_occ_kp = false;
+          for (int spin = 0; spin < nspin; ++spin) {
+            if (!occ_cols[spin * nk + kp].empty()) any_occ_kp = true;
+          }
+          if (!any_occ_kp) continue;
+
+          const auto& sp_kp = full.sphere(kp);
+          const int npw_kp = sp_kp.n();
+
+          // Pack weighted occupied columns O_kp[spin] (npw_kp x nocc_kp) ONCE per kp
+          for (int spin = 0; spin < nspin; ++spin) {
+            const int ksp = spin * nk + kp;
+            const int no = static_cast<int>(occ_cols[ksp].size());
+            if (no == 0) continue;
+            dev.upload(d_occ_cols, occ_cols[ksp].data(), static_cast<std::size_t>(no) * sizeof(i32));
+            dev.upload(d_occ_sf, occ_sf[ksp].data(), static_cast<std::size_t>(no) * sizeof(double));
+            const c64* psi_kp = psi + static_cast<i64>(ksp) * sw;
+            c64* dst_o = d_O_kp + static_cast<i64>(spin) * npw * max_nocc;
+            parallel_for(dev, static_cast<i64>(no) * npw_kp, [=] __device__(i64 t) {
+              const i64 c = t / npw_kp;
+              const i64 p = t - c * npw_kp;
+              const i32 jb = d_occ_cols[c];
+              dst_o[t] = psi_kp[static_cast<i64>(jb) * npw + p] * d_occ_sf[c];
+            });
+          }
+
+          for (int k = 0; k < nk; ++k) {
+            bool any_pair = false;
+            for (int spin = 0; spin < nspin; ++spin) {
+              if (!occ_cols[spin * nk + kp].empty() && n_row_ks[spin * nk + k] > 0) any_pair = true;
+            }
+            if (!any_pair) continue;
+
+            Vec3 qdiff;
+            for (int d = 0; d < 3; ++d) qdiff[d] = full.kfrac()[k][d] - full.kfrac()[kp][d];
+            const LrSphere sp = build_lr_sphere(full.lattice(), qdiff, omega, pcut_vel, nk, 1);
+            const int ng = sp.ng();
+            if (ng == 0) continue;
+
+            std::vector<int> h_mg;
+            std::vector<double> h_w[3];
+            h_mg.reserve(3 * ng);
+            for (int a = 0; a < 3; ++a) h_w[a].reserve(ng);
+            for (int g = 0; g < ng; ++g) {
+              bool inside = true;
+              int m[3];
+              for (int d = 0; d < 3; ++d) {
+                m[d] = sp.miller[3 * g + d];
+                const int lo = bounds[k].lo[d] - bounds[kp].hi[d];
+                const int hi = bounds[k].hi[d] - bounds[kp].lo[d];
+                if (m[d] < lo || m[d] > hi) inside = false;
+              }
+              if (!inside) continue;
+              h_mg.push_back(m[0]);
+              h_mg.push_back(m[1]);
+              h_mg.push_back(m[2]);
+              const double p2 = sp.p2[g];
+              const double base = pref_g * (kFourPi / p2) * std::exp(-inv_4w2 * p2) * (2.0 / p2 + inv_2w2);
+              for (int a = 0; a < 3; ++a) h_w[a].push_back(base * sp.pcart[3 * g + a]);
+            }
+            const int ng_act = static_cast<int>(h_w[0].size());
+            if (ng_act == 0) continue;
+
+            ArenaScope pscope(ar);
+            double* d_w = ar.alloc<double>(3LL * ng_act);
+            for (int a = 0; a < 3; ++a)
+              dev.upload(d_w + static_cast<i64>(a) * ng_act, h_w[a].data(), static_cast<std::size_t>(ng_act) * sizeof(double));
+
+            const auto& lut_k = luts[k];
+            const i64 n_per_g = static_cast<i64>(nb) * npw_kp;
+            for (int g0 = 0; g0 < ng_act; g0 += max_cg) {
+              const int cg = std::min(max_cg, ng_act - g0);
+              for (int gg = 0; gg < cg; ++gg) {
+                const int mg0 = h_mg[3 * (g0 + gg) + 0];
+                const int mg1 = h_mg[3 * (g0 + gg) + 1];
+                const int mg2 = h_mg[3 * (g0 + gg) + 2];
+                i32* row = h_shift_idx.data() + static_cast<std::size_t>(gg) * npw_kp;
+                for (int pa = 0; pa < npw_kp; ++pa) {
+                  const int m0 = sp_kp.miller[3 * pa + 0] + mg0;
+                  const int m1 = sp_kp.miller[3 * pa + 1] + mg1;
+                  const int m2 = sp_kp.miller[3 * pa + 2] + mg2;
+                  if (m0 >= lut_k.lo[0] && m0 <= lut_k.hi[0] &&
+                      m1 >= lut_k.lo[1] && m1 <= lut_k.hi[1] &&
+                      m2 >= lut_k.lo[2] && m2 <= lut_k.hi[2]) {
+                    row[pa] = lut_k.idx[(static_cast<std::size_t>(m0 - lut_k.lo[0]) * lut_k.s1 + (m1 - lut_k.lo[1])) * lut_k.s2 + (m2 - lut_k.lo[2])];
+                  } else {
+                    row[pa] = -1;
+                  }
+                }
+              }
+              dev.upload(d_shift_idx, h_shift_idx.data(), static_cast<std::size_t>(cg) * npw_kp * sizeof(i32));
+
+              for (int spin = 0; spin < nspin; ++spin) {
+                const int ksp = spin * nk + kp;
+                const int ks = spin * nk + k;
+                const int no = static_cast<int>(occ_cols[ksp].size());
+                const int n_row_k = n_row_ks[ks];
+                if (no == 0 || n_row_k == 0) continue;
+
+                const c64* psi_k = psi + static_cast<i64>(ks) * sw;
+                const c64* o_kp = d_O_kp + static_cast<i64>(spin) * npw * max_nocc;
+                parallel_for(dev, static_cast<i64>(cg) * n_per_g, [=] __device__(i64 t) {
+                  const i64 gg = t / n_per_g;
+                  const i64 rem = t - gg * n_per_g;
+                  const i64 col = rem / npw_kp;
+                  const i64 pa = rem - col * npw_kp;
+                  const i32 pk = d_shift_idx[gg * npw_kp + pa];
+                  d_S[t] = (pk >= 0) ? psi_k[col * npw + pk] : c64{0.0, 0.0};
+                });
+
+                gemm_batched(dev, 'C', 'N', no, nb, npw_kp, c64{1.0, 0.0},
+                             o_kp, npw_kp, 0,
+                             d_S, npw_kp, n_per_g,
+                             c64{0.0, 0.0}, d_F, no, static_cast<i64>(no) * nb, cg);
+
+                const i64 K = static_cast<i64>(cg) * no;
+                const i64 Kn = K * nb;
+                parallel_for(dev, Kn, [=] __device__(i64 t) {
+                  const i64 m = t / K;
+                  const i64 r = t - m * K;
+                  const i64 gg = r / no;
+                  const i64 c = r - gg * no;
+                  const c64 val = d_F[gg * (static_cast<i64>(no) * nb) + m * no + c];
+                  d_A[t] = val;
+                  d_B[0 * Kn + t] = val * d_w[0 * ng_act + g0 + gg];
+                  d_B[1 * Kn + t] = val * d_w[1 * ng_act + g0 + gg];
+                  d_B[2 * Kn + t] = val * d_w[2 * ng_act + g0 + gg];
+                });
+
+                gemm_batched(dev, 'C', 'N', n_row_k, nb, static_cast<int>(K), c64{1.0, 0.0},
+                             d_A, static_cast<int>(K), 0,
+                             d_B, static_cast<int>(K), Kn,
+                             c64{1.0, 0.0}, v_dev + static_cast<i64>(ks) * sb, nb, static_cast<i64>(nks) * sb, 3);
+              }
+            }
+          }
+        }
+      }
+    } else {
+      ArenaScope escope(ar);
+      WaveFft& wf = wf_full;
+      const i64 nf = wf.nfft();
+      const auto dims = full.fft_dims();
+      const int d0 = dims[0], d1 = dims[1], d2 = dims[2];
+      const double pref = exx_velocity_scale / (vol * nk * static_cast<double>(nf) * static_cast<double>(nf));
+
+      c64* orb_k = ar.alloc<c64>(static_cast<i64>(nb) * nf);
+      c64* orb_kp = ar.alloc<c64>(nf);  // fallback single occupied j at k'
 
     for (int spin = 0; spin < nspin; ++spin) {
       const c64* psi_s = psi + static_cast<i64>(spin) * nk * sw;
@@ -450,6 +658,7 @@ std::vector<c64> compute_velocity_matrices(System& s, const c64* psi_solver, con
           }
         }
       }
+    }
     }
   }
 
