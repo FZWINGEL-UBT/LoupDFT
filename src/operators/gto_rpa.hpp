@@ -51,16 +51,22 @@ struct RpaDistribution {
 //   7 = Exact canonical closed-shell RI-MP2 (Grimme, JCP 118, 9095 (2003); Lee & Head-Gordon,
 //       JCTC 14, 5203 (2018)): returns opposite-spin MP2 in ec_drpa & ec_os_mp2 and same-spin
 //       MP2 in ec_xring with zero quadrature error (omegas[0] = kappa >= 0 regularizer).
+//   8 = Fused RI-dRPA + exact canonical kappa-OS/SS RI-MP2 reusing ONE B_{P,ia} MO transform:
+//       omegas[0..nomega-2] / weights[0..nomega-2] are the RPA frequency grid and omegas[nomega-1] = kappa >= 0.
+//       Returns LR-dRPA in ec_drpa, canonical OS-MP2 in ec_os_mp2, and canonical SS-MP2 in ec_xring.
 // ozaki_slices: 0 = default gemm_f64 (8 slices on weak-FP64 CUDA); 2..9 = custom Ozaki-I slice count
 //       (e.g. 5 slices = 35-bit ~3e-11 accuracy at 2.4x fewer INT8 GEMMs).
 RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
                   const double* eps_v, const double* omegas, const double* weights, int nomega,
                   double spin_factor = 2.0, int xring_mode = 0, int ozaki_slices = 0, const RpaDistribution* dist = nullptr);
 
-// Unrestricted spin-polarized GPU Sylvester RI-dRPA (mode 0) and exact canonical UKS OS+SS RI-MP2 (mode 7).
+// Unrestricted spin-polarized GPU Sylvester RI-dRPA (mode 0), exact canonical UKS OS+SS RI-MP2 (mode 7),
+// and fused UKS RI-dRPA + canonical kappa-OS/SS RI-MP2 reusing ONE alpha/beta B_{P,ia} transform (mode 8).
 // Mode 0: Pi(iw) = Pi_alpha(iw) + Pi_beta(iw) with spin_factor=1.0 per spin channel.
 // Mode 7: returns OS (alpha-beta) in ec_drpa & ec_os_mp2 and SS (alpha-alpha + beta-beta) in ec_xring
 //         with optional Lee-Head-Gordon kappa regularizer in omegas[0] >= 0.
+// Mode 8: omegas[0..nomega-2] / weights[0..nomega-2] are RPA nodes and omegas[nomega-1] = kappa >= 0;
+//         returns UKS dRPA in ec_drpa, OS-MP2 in ec_os_mp2, and SS-MP2 in ec_xring.
 // Either spin channel may have nocc == 0 (e.g. 1-electron H / H2+ has noccb == 0).
 RpaResult ri_drpa_uks(const GtoDf& df, const double* co_a, int nocca, const double* cv_a, int nvirta,
                       const double* eps_oa, const double* eps_va, const double* co_b, int noccb, const double* cv_b,

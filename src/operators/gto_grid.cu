@@ -866,6 +866,12 @@ std::pair<double, double> GtoGrid::vxc_uks(const GtoXc& xc, const double* xa, co
   double* acc_a = ar.alloc_zero<double>(nn);
   double* acc_b = ar.alloc_zero<double>(nn);
   const bool mgga = is_gto_mgga(xc.kind);
+  const bool single = single_;
+  float* phif = single ? ar.alloc<float>(static_cast<i64>(nb) * nm) : nullptr;
+  float* wf = single ? ar.alloc<float>(static_cast<i64>(nb) * nm) : nullptr;
+  float* subf = single ? ar.alloc<float>(static_cast<i64>(nm) * nm) : nullptr;
+  const bool split_tau = mgga && !single && dev_.fp64_ratio() >= 16 &&
+                         !dev_.gemm_emulation_mode() && !ozaki_enabled(dev_);
 
   double exc = 0.0, nel = 0.0;
   for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
@@ -873,20 +879,46 @@ std::pair<double, double> GtoGrid::vxc_uks(const GtoXc& xc, const double* xa, co
     if (na == 0) continue;
     const i64 ld = 4LL * n;
     const double* phi = ao(c, phi_s);
-    if (ncola > 0) {
-      gather_rows(c, xa, ncola, xs);
-      skinny_gemm(dev_, static_cast<int>(ld), na, ncola, phi, ld, xs, na, pxa, ld);
-      if (ya != xa) {
-        gather_rows(c, ya, ncola, xs);
-        skinny_gemm(dev_, static_cast<int>(ld), na, ncola, phi, ld, xs, na, pya, ld);
+    if (!single) {
+      if (ncola > 0) {
+        gather_rows(c, xa, ncola, xs);
+        skinny_gemm(dev_, static_cast<int>(ld), na, ncola, phi, ld, xs, na, pxa, ld);
+        if (ya != xa) {
+          gather_rows(c, ya, ncola, xs);
+          skinny_gemm(dev_, static_cast<int>(ld), na, ncola, phi, ld, xs, na, pya, ld);
+        }
       }
-    }
-    if (ncolb > 0) {
-      gather_rows(c, xb, ncolb, xs);
-      skinny_gemm(dev_, static_cast<int>(ld), na, ncolb, phi, ld, xs, na, pxb, ld);
-      if (yb != xb) {
-        gather_rows(c, yb, ncolb, xs);
-        skinny_gemm(dev_, static_cast<int>(ld), na, ncolb, phi, ld, xs, na, pyb, ld);
+      if (ncolb > 0) {
+        gather_rows(c, xb, ncolb, xs);
+        skinny_gemm(dev_, static_cast<int>(ld), na, ncolb, phi, ld, xs, na, pxb, ld);
+        if (yb != xb) {
+          gather_rows(c, yb, ncolb, xs);
+          skinny_gemm(dev_, static_cast<int>(ld), na, ncolb, phi, ld, xs, na, pyb, ld);
+        }
+      }
+    } else {
+      ArenaScope dsc(ar);
+      const i64 nph = static_cast<i64>(ld) * na;
+      float* ph4f = ar.alloc<float>(nph);
+      float* xsf = ar.alloc<float>(static_cast<i64>(na) * maxcol);
+      float* pf = ar.alloc<float>(static_cast<i64>(ld) * maxcol);
+      const double* ph0 = phi;
+      parallel_for(dev_, nph, [=] __device__(i64 i) { ph4f[i] = static_cast<float>(ph0[i]); });
+      auto proj_f32 = [&](const double* xmat, int ncol, double* out) {
+        gather_rows(c, xmat, ncol, xs);
+        const i64 nxs = static_cast<i64>(na) * ncol, npx = static_cast<i64>(ld) * ncol;
+        parallel_for(dev_, nxs, [=] __device__(i64 i) { xsf[i] = static_cast<float>(xs[i]); });
+        gemm_batched(dev_, 'N', 'N', static_cast<int>(ld), ncol, na, 1.0f, ph4f, static_cast<int>(ld), 0,
+                     xsf, na, 0, 0.0f, pf, static_cast<int>(ld), 0, 1);
+        parallel_for(dev_, npx, [=] __device__(i64 i) { out[i] = static_cast<double>(pf[i]); });
+      };
+      if (ncola > 0) {
+        proj_f32(xa, ncola, pxa);
+        if (ya != xa) proj_f32(ya, ncola, pya);
+      }
+      if (ncolb > 0) {
+        proj_f32(xb, ncolb, pxb);
+        if (yb != xb) proj_f32(yb, ncolb, pyb);
       }
     }
     density_and_potential_uks(dev_, xc, n, ncola, pxa, pya, ncolb, pxb, pyb, points_ + 4LL * chunks_[c].p0, pva, pvb, ew,
@@ -902,15 +934,55 @@ std::pair<double, double> GtoGrid::vxc_uks(const GtoXc& xc, const double* xa, co
         ww[i] = 0.5 * vv[g] * pm[g] + vv[n + g] * pm[n + g] + vv[2 * n + g] * pm[2 * n + g] +
                 vv[3 * n + g] * pm[3 * n + g];
       });
-      gemm(dev_, 'T', 'N', na, na, n, 1.0, phi, static_cast<int>(ld), w, n, 0.0, sub, na);
-      if (mgga) {
-        for (int a = 1; a <= 3; ++a) {
-          const i64 off = static_cast<i64>(a) * n;
-          parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
-            const i64 g = i % n, m = i / n;
-            ww[i] = vv[4LL * n + g] * ph[m * ld + off + g];
+      if (single) {
+        float* pf = phif;
+        float* wff = wf;
+        const double* wd = w;
+        parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
+          const i64 g = i % n, m = i / n;
+          pf[i] = static_cast<float>(ph[m * ld + g]);
+          wff[i] = static_cast<float>(wd[i]);
+        });
+        gemm_batched(dev_, 'T', 'N', na, na, n, 1.0f, phif, n, 0, wf, n, 0, 0.0f, subf, na, 0, 1);
+        if (mgga) {
+          for (int a = 1; a <= 3; ++a) {
+            const i64 off = static_cast<i64>(a) * n;
+            parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
+              const i64 g = i % n, m = i / n;
+              const double pg = ph[m * ld + off + g];
+              pf[i] = static_cast<float>(pg);
+              wff[i] = static_cast<float>(vv[4LL * n + g] * pg);
+            });
+            gemm_batched(dev_, 'T', 'N', na, na, n, 1.0f, phif, n, 0, wf, n, 0, 1.0f, subf, na, 0, 1);
+          }
+        }
+        const float* sf = subf;
+        double* sd = sub;
+        parallel_for(dev_, static_cast<i64>(na) * na, [=] __device__(i64 i) { sd[i] = static_cast<double>(sf[i]); });
+      } else {
+        gemm(dev_, 'T', 'N', na, na, n, 1.0, phi, static_cast<int>(ld), w, n, 0.0, sub, na);
+        if (split_tau && na >= 96 && n / na >= 4) {
+          const int splits = std::min(n / na, 16);
+          const dim3 grid((na + 31) / 32, (na + 31) / 32, splits);
+          tau_product<<<grid, 128, 0, dev_.stream()>>>(n, na, phi, vv + 4LL * n, w);
+          LDFT_CUDA(gpuGetLastError());
+          double* sd = sub;
+          parallel_for(dev_, static_cast<i64>(na) * na, [=] __device__(i64 i) {
+            const i64 r = i % na, q = i / na;
+            const i64 rc = r >= q ? i : r * na + q;
+            double s = 0.;
+            for (int k = 0; k < splits; ++k) s += ww[rc + k * static_cast<i64>(na) * na];
+            sd[i] += s;
           });
-          gemm(dev_, 'T', 'N', na, na, n, 1.0, phi + off, static_cast<int>(ld), w, n, 1.0, sub, na);
+        } else if (mgga) {
+          for (int a = 1; a <= 3; ++a) {
+            const i64 off = static_cast<i64>(a) * n;
+            parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
+              const i64 g = i % n, m = i / n;
+              ww[i] = vv[4LL * n + g] * ph[m * ld + off + g];
+            });
+            gemm(dev_, 'T', 'N', na, na, n, 1.0, phi + off, static_cast<int>(ld), w, n, 1.0, sub, na);
+          }
         }
       }
       scatter_add(c, sub, acc_sp);

@@ -771,7 +771,7 @@ class DensityFit:
                 raise ValueError("TenXC.screened requires closed-shell orbitals")
             if self.omega != (0.42 if xring_mode == 5 else -0.42):
                 raise ValueError("wrong range-separated fit for TenXC.screened")
-        elif xring_mode not in (0, 1, 2, 3, 4, 7):
+        elif xring_mode not in (0, 1, 2, 3, 4, 7, 8):
             raise ValueError("invalid xring_mode")
         ec_drpa = ctypes.c_double()
         ec_xring = ctypes.c_double()
@@ -790,8 +790,8 @@ class DensityFit:
             ids = np.asarray(parse_gpus(response_gpus), dtype=np.int32)
             if not 1 <= ids.size <= min(1024, om.size):
                 raise ValueError("response_gpus requires at least one node per rank and 1..1024 ranks")
-            if xring_mode in (1, 2, 7):
-                raise ValueError("response_gpus does not support exchange rings or canonical MP2")
+            if xring_mode in (1, 2, 7, 8):
+                raise ValueError("response_gpus does not support exchange rings, canonical MP2, or fused mode 8")
             native = np.empty((len(ids), 4), dtype=np.int32)
             compute = np.empty(len(ids))
             start = time.perf_counter()
@@ -826,8 +826,8 @@ class DensityFit:
         evb = np.ascontiguousarray(eps_vb, float)
         om = np.ascontiguousarray(omegas, float)
         wt = np.ascontiguousarray(weights, float)
-        if xring_mode not in (0, 7):
-            raise ValueError("ri_drpa_uks supports xring_mode 0 (dRPA) or 7 (canonical OS+SS MP2)")
+        if xring_mode not in (0, 7, 8):
+            raise ValueError("ri_drpa_uks supports xring_mode 0 (dRPA), 7 (canonical OS+SS MP2), or 8 (fused)")
         if (eoa.ndim != 1 or eva.ndim != 1 or coa.shape != (self.nao, eoa.size) or cva.shape != (self.nao, eva.size)
                 or eob.ndim != 1 or evb.ndim != 1 or cob.shape != (self.nao, eob.size) or cvb.shape != (self.nao, evb.size)
                 or om.ndim != 1 or wt.shape != om.shape or not om.size):

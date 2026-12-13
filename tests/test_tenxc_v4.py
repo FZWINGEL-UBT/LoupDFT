@@ -180,3 +180,98 @@ def test_tenxc_v4_preset_closed_open_and_regularized():
     tx_k = TenXC.v4(h2o, kappa=1.45, rpa_f32=False)
     e_k = tx_k.kernel()
     assert tx_k.converged and e_k > e_h2o  # kappa damping reduces magnitude of negative MP2 correlation
+
+
+@pytest.mark.parametrize("kappa", [0.0, 1.45])
+@pytest.mark.parametrize("ozaki_slices", [0, -1])
+def test_fused_rpa_mp2_mode8_exact_parity_rks_and_uks(kappa, ozaki_slices):
+    """Fused xring_mode=8 (one B_ov transform for dRPA + canonical kappa-OS/SS MP2) must match
+    separate mode 0 + mode 7 calls to < 1e-11 Ha (FP64) / < 1e-6 Ha (FP32) for both RKS and UKS."""
+    from loupdft.tenxc import imaginary_freq_quadrature
+
+    tol = 1e-11 if ozaki_slices == 0 else 1e-6
+
+    # 1. Closed-shell H2O
+    mol = gto.M(atom="O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587", basis="def2-svp", verbose=0)
+    mf = scf.RHF(mol).density_fit().run()
+    nocc = mol.nelectron // 2
+    co, cv = mf.mo_coeff[:, 1:nocc], mf.mo_coeff[:, nocc:]
+    eo, ev = mf.mo_energy[1:nocc], mf.mo_energy[nocc:]
+    aux = pyscf_df.addons.make_auxmol(mol, "def2-svp-rifit")
+    fit = DensityFit(mol, aux, fit_method="dense", omega=0.42, _require_stored=True)
+    om, wt = imaginary_freq_quadrature(16, float(ev[0] - eo[-1]), float(ev[-1] - eo[0]))
+
+    rpa0, _, _ = fit.ri_drpa(co, cv, eo, ev, om, wt, spin_factor=2.0, xring_mode=0, ozaki_slices=ozaki_slices)
+    os7, ss7, _ = fit.ri_drpa(co, cv, eo, ev, np.array([kappa]), np.array([1.0]),
+                              spin_factor=2.0, xring_mode=7, ozaki_slices=ozaki_slices)
+    rpa8, ss8, t8 = fit.ri_drpa(co, cv, eo, ev, np.append(om, kappa), np.append(wt, 0.0),
+                                spin_factor=2.0, xring_mode=8, ozaki_slices=ozaki_slices)
+    assert abs(rpa8 - rpa0) < tol, (rpa8, rpa0)
+    assert abs(t8["ec_os_mp2"] - os7) < tol, (t8["ec_os_mp2"], os7)
+    assert abs(ss8 - ss7) < tol, (ss8, ss7)
+
+    # 2. Unrestricted open-shell OH doublet
+    oh = gto.M(atom="O 0 0 0; H 0 0 0.97", basis="def2-svp", spin=1, verbose=0)
+    mfu = scf.UHF(oh).density_fit().run()
+    na, nb = oh.nelec
+    coa, cva = mfu.mo_coeff[0][:, 1:na], mfu.mo_coeff[0][:, na:]
+    cob, cvb = mfu.mo_coeff[1][:, 1:nb], mfu.mo_coeff[1][:, nb:]
+    eoa, eva = mfu.mo_energy[0][1:na], mfu.mo_energy[0][na:]
+    eob, evb = mfu.mo_energy[1][1:nb], mfu.mo_energy[1][nb:]
+    aux_u = pyscf_df.addons.make_auxmol(oh, "def2-svp-rifit")
+    fit_u = DensityFit(oh, aux_u, fit_method="dense", omega=0.42, _require_stored=True)
+    dmin = min(float(eva[0] - eoa[-1]), float(evb[0] - eob[-1]))
+    dmax = max(float(eva[-1] - eoa[0]), float(evb[-1] - eob[0]))
+    omu, wtu = imaginary_freq_quadrature(16, dmin, dmax)
+
+    urpa0, _, _ = fit_u.ri_drpa_uks(coa, cva, eoa, eva, cob, cvb, eob, evb, omu, wtu,
+                                    xring_mode=0, ozaki_slices=ozaki_slices)
+    uos7, uss7, _ = fit_u.ri_drpa_uks(coa, cva, eoa, eva, cob, cvb, eob, evb,
+                                      np.array([kappa]), np.array([1.0]),
+                                      xring_mode=7, ozaki_slices=ozaki_slices)
+    urpa8, uss8, ut8 = fit_u.ri_drpa_uks(coa, cva, eoa, eva, cob, cvb, eob, evb,
+                                         np.append(omu, kappa), np.append(wtu, 0.0),
+                                         xring_mode=8, ozaki_slices=ozaki_slices)
+    assert abs(urpa8 - urpa0) < tol, (urpa8, urpa0)
+    assert abs(ut8["ec_os_mp2"] - uos7) < tol, (ut8["ec_os_mp2"], uos7)
+    assert abs(uss8 - uss7) < tol, (uss8, uss7)
+
+
+def test_tenxc_v4_fp32_scf_and_tangent_response_parity():
+    """Verify FP32 early/mid SCF + cached exact FP64 polish + tangent orbital-Hessian response
+    match pure-FP64 SCF and dense response on closed-shell RKS and open-shell UKS."""
+    # 1. Closed-shell H2O: fast v4 default vs pure-FP64 SCF
+    h2o = gto.M(atom="O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587", basis="def2-svp", verbose=0)
+    tx_f = TenXC.v4(h2o, rpa_f32=False)
+    tx_d = TenXC.v4(h2o, rpa_f32=False, single_switch=None, coarse_grid_level=None)
+    ef = tx_f.kernel()
+    ed = tx_d.kernel()
+    assert abs(tx_f.e_scf - tx_d.e_scf) < 1e-8
+    assert abs(ef - ed) < 1e-7
+
+    # Tangent response parity vs dense FP64 on RKS
+    tx_f.build()
+    tx_f.mo_coeff, tx_f.mo_energy, tx_f.mo_occ = tx_d.mo_coeff, tx_d.mo_energy, tx_d.mo_occ
+    nocc = h2o.nelectron // 2
+    co = tx_d.mo_coeff[:, :nocc]
+    cv = tx_d.mo_coeff[:, nocc:]
+    rng = np.random.default_rng(7)
+    x = rng.standard_normal((nocc, cv.shape[1]))
+    d1 = 2.0 * (co @ x @ cv.T + cv @ x.T @ co.T)
+    mf_fast = tx_f._make_gpu_pyscf_rks(k_single_response=True)
+    mf_exact = tx_f._make_gpu_pyscf_rks(k_single_response=False)
+    r_fast = mf_fast.gen_response(tx_d.mo_coeff, tx_d.mo_occ)(d1)
+    r_exact = mf_exact.gen_response(tx_d.mo_coeff, tx_d.mo_occ)(d1)
+    assert np.max(np.abs(r_fast - r_exact)) < 2e-5
+
+    # 2. Open-shell O2 triplet: fast UKS default vs pure-FP64 UKS + tangent UKS response
+    o2 = gto.M(atom="O 0 0 0; O 0 0 1.21", basis="def2-svp", spin=2, verbose=0)
+    tx_uf = TenXC.v4(o2, rpa_f32=False, stability_check=True)
+    tx_ud = TenXC.v4(o2, rpa_f32=False, single_switch=None, coarse_grid_level=None, stability_check=True)
+    euf = tx_uf.kernel()
+    eud = tx_ud.kernel()
+    assert tx_uf.scf_stable is True and tx_ud.scf_stable is True
+    assert abs(tx_uf.e_scf - tx_ud.e_scf) < 1e-8
+    assert abs(euf - eud) < 1e-7
+
+

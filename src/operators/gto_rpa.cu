@@ -186,6 +186,92 @@ double contract_xring_pair(Device& dev, const double* aij, const double* wij, co
   return s[0];
 }
 
+// Asynchronous GPU block-reduction kernels accumulating exact canonical OS/SS RI-MP2 into d_acc
+// without per-(i,j0) host synchronization stalls (eliminates 2 * nocc pipeline flushes per call).
+template <class T>
+__global__ void mp2_os_ss_accum_kernel(const T* __restrict__ achunk, const double* __restrict__ eo,
+                                       const double* __restrict__ ev, int i, int j0, int jb, int nvirt,
+                                       double kappa, double* __restrict__ d_acc) {
+  __shared__ double sh0[128];
+  __shared__ double sh1[128];
+  const i64 nv = nvirt;
+  const i64 nv2 = nv * nv;
+  const i64 tot = static_cast<i64>(jb) * nv2;
+  double a0 = 0.0, a1 = 0.0;
+  const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+  for (i64 idx = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x; idx < tot; idx += stride) {
+    const int k = static_cast<int>(idx / nv2);
+    const i64 rem = idx - static_cast<i64>(k) * nv2;
+    const int a = static_cast<int>(rem % nv);
+    const int b = static_cast<int>(rem / nv);
+    const int j = j0 + k;
+    const double d = (ev[a] - eo[i]) + (ev[b] - eo[j]);
+    if (d <= 1e-14) continue;
+    double reg = 1.0 / d;
+    if (kappa > 0.0) {
+      const double em = -expm1(-kappa * d);
+      reg = (em * em) / d;
+    }
+    const double a_ab = static_cast<double>(achunk[idx]);
+    const double mult = (j == i) ? 1.0 : 2.0;
+    a0 -= mult * reg * a_ab * a_ab;
+    if (j != i) {
+      const double a_ba = static_cast<double>(achunk[static_cast<i64>(k) * nv2 + static_cast<i64>(a) * nv + b]);
+      a1 -= mult * reg * a_ab * (a_ab - a_ba);
+    }
+  }
+  sh0[threadIdx.x] = a0;
+  sh1[threadIdx.x] = a1;
+  __syncthreads();
+  for (int s = 64; s > 0; s >>= 1) {
+    if (threadIdx.x < s) {
+      sh0[threadIdx.x] += sh0[threadIdx.x + s];
+      sh1[threadIdx.x] += sh1[threadIdx.x + s];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    atomicAdd(&d_acc[0], sh0[0]);
+    atomicAdd(&d_acc[1], sh1[0]);
+  }
+}
+
+template <class T>
+__global__ void mp2_os_ab_accum_kernel(const T* __restrict__ achunk, const double* __restrict__ eo_a,
+                                       const double* __restrict__ ev_a, const double* __restrict__ eo_b,
+                                       const double* __restrict__ ev_b, int i, int j0, int jb, int nva, int nvb,
+                                       double kappa, double* __restrict__ d_acc) {
+  __shared__ double sh0[128];
+  const i64 nva64 = nva;
+  const i64 nvab = static_cast<i64>(nva) * nvb;
+  const i64 tot = static_cast<i64>(jb) * nvab;
+  double a0 = 0.0;
+  const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
+  for (i64 idx = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x; idx < tot; idx += stride) {
+    const int k = static_cast<int>(idx / nvab);
+    const i64 rem = idx - static_cast<i64>(k) * nvab;
+    const int a = static_cast<int>(rem % nva64);
+    const int b = static_cast<int>(rem / nva64);
+    const int j = j0 + k;
+    const double d = (ev_a[a] - eo_a[i]) + (ev_b[b] - eo_b[j]);
+    if (d <= 1e-14) continue;
+    double reg = 1.0 / d;
+    if (kappa > 0.0) {
+      const double em = -expm1(-kappa * d);
+      reg = (em * em) / d;
+    }
+    const double v = static_cast<double>(achunk[idx]);
+    a0 -= reg * v * v;
+  }
+  sh0[threadIdx.x] = a0;
+  __syncthreads();
+  for (int s = 64; s > 0; s >>= 1) {
+    if (threadIdx.x < s) sh0[threadIdx.x] += sh0[threadIdx.x + s];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) atomicAdd(&d_acc[0], sh0[0]);
+}
+
 // Exact canonical closed-shell RI-MP2 reduction over a chunk of pairs (i, j0..j0+jb-1).
 // achunk stores column-major A_{i, j0+k}(a, b) = (ia | (j0+k) b) at offset k * nv^2 + b * nv + a.
 // Returns {ec_os_chunk, ec_ss_chunk} accumulated in FP64 with optional Lee-Head-Gordon kappa regularizer
@@ -229,32 +315,34 @@ void canonical_mp2_in_core(Device& dev, const T* d_bia, const double* d_eo, cons
   const int max_jb_int = std::max(1, std::numeric_limits<int>::max() / std::max(nvirt, 1));
   const int jb_max =
       std::min({nocc, max_jb_int, std::max(1, static_cast<int>(cap / std::max<std::size_t>(pair_bytes, 1)))});
+  ArenaScope sc(dev.arena());
   T* d_chunk = dev.arena().alloc<T>(static_cast<i64>(jb_max) * nv2);
+  double* d_acc = dev.arena().alloc_zero<double>(2);
   const i64 sv = static_cast<i64>(naux) * nvirt;
+  const double t0 = now_sec();
   for (int i = 0; i < nocc; ++i) {
     const T* bi = d_bia + static_cast<i64>(i) * sv;
     for (int j0 = i; j0 < nocc; j0 += jb_max) {
       const int jb = std::min(jb_max, nocc - j0);
       const T* bj = d_bia + static_cast<i64>(j0) * sv;
-      const double tg = now_sec();
       if constexpr (single) {
         gemm_batched(dev, 'T', 'N', nvirt, jb * nvirt, naux, 1.0f, bi, naux, 0, bj, naux, 0, 0.0f, d_chunk, nvirt, 0,
                      1);
       } else {
         rpa_gemm(dev, 'T', 'N', nvirt, jb * nvirt, naux, 1.0, bi, naux, bj, naux, 0.0, d_chunk, nvirt, slices);
       }
-      dev.sync();
-      res.t_gemm += now_sec() - tg;
-
-      const double tr = now_sec();
-      const auto s = reduce_mp2_os_ss_chunk(dev, d_chunk, d_eo, d_ev, i, j0, jb, nvirt, kappa);
-      dev.sync();
-      res.t_xring += now_sec() - tr;
-      res.ec_os_mp2 += s[0];
-      res.ec_drpa += s[0];
-      res.ec_xring += s[1];
+      const i64 tot = static_cast<i64>(jb) * nv2;
+      const unsigned nb_blk = static_cast<unsigned>(std::min<i64>(Device::kReduceBlocks, (tot + 127) / 128));
+      mp2_os_ss_accum_kernel<T><<<nb_blk, 128, 0, dev.stream()>>>(d_chunk, d_eo, d_ev, i, j0, jb, nvirt, kappa, d_acc);
+      LDFT_CUDA(gpuGetLastError());
     }
   }
+  double h_acc[2] = {0.0, 0.0};
+  dev.download(h_acc, d_acc, 2 * sizeof(double));
+  res.t_gemm += now_sec() - t0;
+  res.ec_os_mp2 += h_acc[0];
+  res.ec_drpa += h_acc[0];
+  res.ec_xring += h_acc[1];
 }
 
 // Exact canonical UKS opposite-spin (alpha-beta) RI-MP2 reduction over chunk (i_a, j0..j0+jb-1).
@@ -298,34 +386,65 @@ void canonical_mp2_os_ab_in_core(Device& dev, const T* d_bia_a, const T* d_bia_b
       std::min({nb, max_jb_int, std::max(1, static_cast<int>(cap / std::max<std::size_t>(pair_bytes, 1)))});
   ArenaScope sc(dev.arena());
   T* d_chunk = dev.arena().alloc<T>(static_cast<i64>(jb_max) * nvab);
+  double* d_acc = dev.arena().alloc_zero<double>(1);
   const i64 sva = static_cast<i64>(naux) * nva;
   const i64 svb = static_cast<i64>(naux) * nvb;
+  const double t0 = now_sec();
   for (int i = 0; i < na; ++i) {
     const T* bi = d_bia_a + static_cast<i64>(i) * sva;
     for (int j0 = 0; j0 < nb; j0 += jb_max) {
       const int jb = std::min(jb_max, nb - j0);
       const T* bj = d_bia_b + static_cast<i64>(j0) * svb;
-      const double tg = now_sec();
       if constexpr (single) {
         gemm_batched(dev, 'T', 'N', nva, jb * nvb, naux, 1.0f, bi, naux, 0, bj, naux, 0, 0.0f, d_chunk, nva, 0, 1);
       } else {
         rpa_gemm(dev, 'T', 'N', nva, jb * nvb, naux, 1.0, bi, naux, bj, naux, 0.0, d_chunk, nva, slices);
       }
-      dev.sync();
-      res.t_gemm += now_sec() - tg;
-
-      const double tr = now_sec();
-      const double os_val = reduce_mp2_os_ab_chunk(dev, d_chunk, d_eoa, d_eva, d_eob, d_evb, i, j0, jb, nva, nvb, kappa);
-      dev.sync();
-      res.t_xring += now_sec() - tr;
-      res.ec_os_mp2 += os_val;
-      res.ec_drpa += os_val;
+      const i64 tot = static_cast<i64>(jb) * nvab;
+      const unsigned nb_blk = static_cast<unsigned>(std::min<i64>(Device::kReduceBlocks, (tot + 127) / 128));
+      mp2_os_ab_accum_kernel<T><<<nb_blk, 128, 0, dev.stream()>>>(d_chunk, d_eoa, d_eva, d_eob, d_evb, i, j0, jb, nva,
+                                                                  nvb, kappa, d_acc);
+      LDFT_CUDA(gpuGetLastError());
     }
   }
+  double h_os = 0.0;
+  dev.download(&h_os, d_acc, sizeof(double));
+  res.t_gemm += now_sec() - t0;
+  res.ec_os_mp2 += h_os;
+  res.ec_drpa += h_os;
 }
 
 void add_f32_to_f64(Device& dev, const float* src, double* dst, i64 n) {
   parallel_for(dev, n, [=] __device__(i64 i) { dst[i] += static_cast<double>(src[i]); });
+}
+
+// Accumulate Pi_sigma(iw_k) into d_pi_batch directly from an already-built in-core d_bia (zero sync inside k loop!).
+template <class T>
+void accumulate_spin_pi_from_bia(Device& dev, const T* d_bia, int naux, int nocc, int nvirt, const double* d_eo,
+                                 const double* d_ev, const double* omegas, int m0, int mc, double* d_pi_batch,
+                                 int ozaki_slices, RpaResult& res) {
+  if (!d_bia || nocc <= 0 || nvirt <= 0 || mc <= 0) return;
+  constexpr bool single = std::is_same_v<T, float>;
+  const i64 nnaux = static_cast<i64>(naux) * naux;
+  const i64 nov = static_cast<i64>(nocc) * nvirt;
+  ArenaScope sc(dev.arena());
+  T* d_w = dev.arena().alloc<T>(static_cast<i64>(naux) * nov);
+  T* d_prod = single ? dev.arena().alloc<T>(nnaux) : nullptr;
+  const double t0 = now_sec();
+  for (int k = 0; k < mc; ++k) {
+    if constexpr (single) {
+      scale_bia_f32(dev, d_bia, d_eo, d_ev, naux, nocc, nvirt, omegas[m0 + k], 1.0, d_w);
+      gemm_batched(dev, 'N', 'T', naux, naux, static_cast<int>(nov), 1.0f, d_w, naux, 0, d_w, naux, 0, 0.0f, d_prod,
+                   naux, 0, 1);
+      add_f32_to_f64(dev, d_prod, d_pi_batch + static_cast<i64>(k) * nnaux, nnaux);
+    } else {
+      scale_bia(dev, d_bia, d_eo, d_ev, naux, nocc, nvirt, omegas[m0 + k], 1.0, d_w);
+      rpa_gemm(dev, 'N', 'T', naux, naux, static_cast<int>(nov), 1.0, d_w, naux, d_w, naux, 1.0,
+               d_pi_batch + static_cast<i64>(k) * nnaux, naux, ozaki_slices);
+    }
+  }
+  dev.sync();
+  res.t_gemm += now_sec() - t0;
 }
 
 void accumulate_spin_pi_uks(const GtoDf& df, Device& dev, const double* d_co, int nocc, const double* d_cv, int nvirt,
@@ -348,20 +467,8 @@ void accumulate_spin_pi_uks(const GtoDf& df, Device& dev, const double* d_co, in
       df.mo_ov_tensor_f32(d_co, nocc, d_cv, nvirt, d_bia);
       dev.sync();
       res.t_bia += now_sec() - t0;
-      float* d_w = ar.alloc<float>(static_cast<i64>(naux) * nov);
-      float* d_prod = ar.alloc<float>(nnaux);
-      for (int k = 0; k < mc; ++k) {
-        double ts = now_sec();
-        scale_bia_f32(dev, d_bia, d_eo, d_ev, naux, nocc, nvirt, omegas[m0 + k], 1.0, d_w);
-        dev.sync();
-        res.t_scale += now_sec() - ts;
-        double tg = now_sec();
-        gemm_batched(dev, 'N', 'T', naux, naux, static_cast<int>(nov), 1.0f, d_w, naux, 0, d_w, naux, 0, 0.0f, d_prod,
-                     naux, 0, 1);
-        add_f32_to_f64(dev, d_prod, d_pi_batch + static_cast<i64>(k) * nnaux, nnaux);
-        dev.sync();
-        res.t_gemm += now_sec() - tg;
-      }
+      accumulate_spin_pi_from_bia(dev, d_bia, naux, nocc, nvirt, d_eo, d_ev, omegas, m0, mc, d_pi_batch, ozaki_slices,
+                                  res);
       return;
     }
   }
@@ -373,18 +480,8 @@ void accumulate_spin_pi_uks(const GtoDf& df, Device& dev, const double* d_co, in
     df.mo_ov_tensor(d_co, nocc, d_cv, nvirt, d_bia);
     dev.sync();
     res.t_bia += now_sec() - t0;
-    double* d_w = ar.alloc<double>(static_cast<i64>(naux) * nov);
-    for (int k = 0; k < mc; ++k) {
-      double ts = now_sec();
-      scale_bia(dev, d_bia, d_eo, d_ev, naux, nocc, nvirt, omegas[m0 + k], 1.0, d_w);
-      dev.sync();
-      res.t_scale += now_sec() - ts;
-      double tg = now_sec();
-      rpa_gemm(dev, 'N', 'T', naux, naux, static_cast<int>(nov), 1.0, d_w, naux, d_w, naux, 1.0,
-               d_pi_batch + static_cast<i64>(k) * nnaux, naux, ozaki_slices);
-      dev.sync();
-      res.t_gemm += now_sec() - tg;
-    }
+    accumulate_spin_pi_from_bia(dev, d_bia, naux, nocc, nvirt, d_eo, d_ev, omegas, m0, mc, d_pi_batch, ozaki_slices,
+                                res);
     return;
   }
   // Occupied-chunked fallback when full B_ov exceeds remaining arena.
@@ -402,17 +499,14 @@ void accumulate_spin_pi_uks(const GtoDf& df, Device& dev, const double* d_co, in
     df.mo_ov_tensor(d_co + static_cast<i64>(i0) * nao, ic, d_cv, nvirt, d_bia);
     dev.sync();
     res.t_bia += now_sec() - t0;
+    const double tg = now_sec();
     for (int k = 0; k < mc; ++k) {
-      double ts = now_sec();
       scale_bia(dev, d_bia, d_eo + i0, d_ev, naux, ic, nvirt, omegas[m0 + k], 1.0, d_w);
-      dev.sync();
-      res.t_scale += now_sec() - ts;
-      double tg = now_sec();
       rpa_gemm(dev, 'N', 'T', naux, naux, nov_c, 1.0, d_w, naux, d_w, naux, 1.0,
                d_pi_batch + static_cast<i64>(k) * nnaux, naux, ozaki_slices);
-      dev.sync();
-      res.t_gemm += now_sec() - tg;
     }
+    dev.sync();
+    res.t_gemm += now_sec() - tg;
   }
 }
 
@@ -428,13 +522,12 @@ struct Response {
       const double scale = mode == 4 ? weight[m] : weight[m] / (4.0 * kTwoPi);
       res.ec_drpa -= scale * frob_norm2(dev, pi, naux);
     } else {
-      if (spin >= 1.5) res.ec_os_mp2 -= (weight[m] / (4.0 * kTwoPi)) * frob_norm2(dev, pi, naux);
+      if (mode == 0 && spin >= 1.5) res.ec_os_mp2 -= (weight[m] / (4.0 * kTwoPi)) * frob_norm2(dev, pi, naux);
       const double trace = trace_and_add_identity(dev, pi, naux);
       const int info = dense_solver::potrf_real(dev, pi, naux);
       LDFT_REQUIRE(info == 0, "gto_rpa: Cholesky failed on I + Pi (info " << info << "); retry in FP64");
       res.ec_drpa += (weight[m] / kTwoPi) * (logdet_from_cholesky(dev, pi, naux) - trace);
     }
-    dev.sync();
     res.t_chol += now_sec() - start;
   }
 
@@ -444,30 +537,24 @@ struct Response {
     constexpr bool single = std::is_same_v<T, float>;
     const int nov = nocc * nvirt;
     const i64 nn = static_cast<i64>(naux) * naux;
+    ArenaScope sc(dev.arena());
     T* w = dev.arena().alloc<T>(static_cast<i64>(naux) * nov);
     T* product = dev.arena().alloc<T>(nn);
     double* pi;
     if constexpr (single) pi = dev.arena().alloc<double>(nn);
     else pi = product;
     for (int m = first; m < end; ++m) {
-      const double ts = now_sec();
+      const double tg = now_sec();
       if constexpr (single) {
         if (mode == 4) scale_bia_laplace_f32(dev, bia, eo, ev, naux, nocc, nvirt, omega[m], w);
         else scale_bia_f32(dev, bia, eo, ev, naux, nocc, nvirt, omega[m], response, w);
-      } else {
-        if (mode == 4) scale_bia_laplace(dev, bia, eo, ev, naux, nocc, nvirt, omega[m], w);
-        else scale_bia(dev, bia, eo, ev, naux, nocc, nvirt, omega[m], response, w);
-      }
-      dev.sync();
-      res.t_scale += now_sec() - ts;
-      const double tg = now_sec();
-      if constexpr (single) {
         gemm_batched(dev, 'N', 'T', naux, naux, nov, 1.0f, w, naux, 0, w, naux, 0, 0.0f, product, naux, 0, 1);
         promote_f32_to_f64(dev, product, pi, nn);
       } else {
+        if (mode == 4) scale_bia_laplace(dev, bia, eo, ev, naux, nocc, nvirt, omega[m], w);
+        else scale_bia(dev, bia, eo, ev, naux, nocc, nvirt, omega[m], response, w);
         rpa_gemm(dev, 'N', 'T', naux, naux, nov, 1.0, w, naux, w, naux, 0.0, pi, naux, slices);
       }
-      dev.sync();
       res.t_gemm += now_sec() - tg;
       accumulate(dev, pi, m, res);
     }
@@ -603,7 +690,15 @@ RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv,
     LDFT_REQUIRE(dist->size == 1 || (dev.gemm_emulation_mode() == 0 && ozaki_slices <= 0),
                  "distributed response does not support LOUPDFT_GTO_GEMM_EMU or custom Ozaki slices");
   }
-  const Response calc{naux, nocc, nvirt, nomega, xring_mode, ozaki_slices, spin_factor, response, omegas, weights};
+  const bool fused_rpa_mp2 = (xring_mode == 8);
+  if (fused_rpa_mp2) {
+    LDFT_REQUIRE(!dist, "gto_rpa: fused dRPA + canonical MP2 (mode 8) does not support response_gpus");
+    LDFT_REQUIRE(nomega >= 2 && omegas[nomega - 1] >= 0.0,
+                 "gto_rpa: fused mode 8 requires nomega >= 2 (RPA nodes + kappa >= 0)");
+  }
+  const int nomega_rpa = fused_rpa_mp2 ? (nomega - 1) : nomega;
+  const double fused_kappa = fused_rpa_mp2 ? omegas[nomega - 1] : 0.0;
+  const Response calc{naux, nocc, nvirt, nomega_rpa, xring_mode, ozaki_slices, spin_factor, response, omegas, weights};
 
   double* d_co = ar.alloc<double>(static_cast<i64>(nao) * nocc);
   double* d_cv = ar.alloc<double>(static_cast<i64>(nao) * nvirt);
@@ -719,6 +814,17 @@ RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv,
       dev.sync();
       res.t_bia = now_sec() - t0;
       calc.run(dev, d_bia_f, d_eo, d_ev, eps_o, eps_v, dist, need_f32, res);
+      if (fused_rpa_mp2 && spin_factor >= 1.5) {
+        const i64 nv2 = static_cast<i64>(nvirt) * nvirt;
+        const std::size_t rem_bytes = ar.capacity() - ar.used();
+        const std::size_t budget = rem_bytes > (128ULL << 20) ? rem_bytes - (128ULL << 20) : nv2 * sizeof(float);
+        RpaResult mp2{};
+        canonical_mp2_in_core(dev, d_bia_f, d_eo, d_ev, naux, nocc, nvirt, fused_kappa, ozaki_slices, budget, mp2);
+        res.ec_os_mp2 = mp2.ec_os_mp2;
+        res.ec_xring = mp2.ec_xring;
+        res.t_gemm += mp2.t_gemm;
+        res.t_xring += mp2.t_xring;
+      }
       return finish();
     }
     LDFT_REQUIRE(!dist, "insufficient root arena for in-core FP32 response");
@@ -739,6 +845,17 @@ RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv,
 
     if (!need_xring) {
       calc.run(dev, d_bia, d_eo, d_ev, eps_o, eps_v, dist, need_full, res);
+      if (fused_rpa_mp2 && spin_factor >= 1.5) {
+        const i64 nv2 = static_cast<i64>(nvirt) * nvirt;
+        const std::size_t rem_bytes = ar.capacity() - ar.used();
+        const std::size_t budget = rem_bytes > (256ULL << 20) ? rem_bytes - (256ULL << 20) : nv2 * sizeof(double);
+        RpaResult mp2{};
+        canonical_mp2_in_core(dev, d_bia, d_eo, d_ev, naux, nocc, nvirt, fused_kappa, ozaki_slices, budget, mp2);
+        res.ec_os_mp2 = mp2.ec_os_mp2;
+        res.ec_xring = mp2.ec_xring;
+        res.t_gemm += mp2.t_gemm;
+        res.t_xring += mp2.t_xring;
+      }
     } else {
       // dRPA + AC-SOSEX (mode 1) or AXK (mode 2)
       double* d_w = ar.alloc<double>(static_cast<i64>(naux) * nov);
@@ -801,7 +918,7 @@ RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv,
   const std::size_t usable = avail > headroom ? avail - headroom : avail / 3;
   const std::size_t pi_bytes = static_cast<std::size_t>(nnaux) * sizeof(double);
   const std::size_t per_occ = static_cast<std::size_t>(2LL * naux * nvirt) * sizeof(double);
-  int mb = std::min(nomega, std::max(1, static_cast<int>((usable / 2) / std::max<std::size_t>(pi_bytes, 1))));
+  int mb = std::min(nomega_rpa, std::max(1, static_cast<int>((usable / 2) / std::max<std::size_t>(pi_bytes, 1))));
   const std::size_t rem = usable > static_cast<std::size_t>(mb) * pi_bytes ? usable - static_cast<std::size_t>(mb) * pi_bytes : per_occ;
   int ib = std::min(nocc, std::max(1, static_cast<int>(rem / std::max<std::size_t>(per_occ, 1))));
 
@@ -809,8 +926,8 @@ RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv,
   double* d_bia = ar.alloc<double>(static_cast<i64>(naux) * ib * nvirt);
   double* d_w = ar.alloc<double>(static_cast<i64>(naux) * ib * nvirt);
 
-  for (int m0 = 0; m0 < nomega; m0 += mb) {
-    const int mc = std::min(mb, nomega - m0);
+  for (int m0 = 0; m0 < nomega_rpa; m0 += mb) {
+    const int mc = std::min(mb, nomega_rpa - m0);
     dev.zero(d_pi_batch, static_cast<std::size_t>(mc) * nnaux * sizeof(double));
     for (int i0 = 0; i0 < nocc; i0 += ib) {
       const int ic = std::min(ib, nocc - i0);
@@ -821,24 +938,29 @@ RpaResult ri_drpa(const GtoDf& df, const double* co, int nocc, const double* cv,
       dev.sync();
       res.t_bia += now_sec() - t0;
 
+      const double tg = now_sec();
       for (int k = 0; k < mc; ++k) {
-        double ts = now_sec();
         if (xring_mode == 4)
           scale_bia_laplace(dev, d_bia, d_eo + i0, d_ev, naux, ic, nvirt, omegas[m0 + k], d_w);
         else
           scale_bia(dev, d_bia, d_eo + i0, d_ev, naux, ic, nvirt, omegas[m0 + k], response, d_w);
-        dev.sync();
-        res.t_scale += now_sec() - ts;
-
-        double tg = now_sec();
         double* pi_k = d_pi_batch + static_cast<i64>(k) * nnaux;
         rpa_gemm(dev, 'N', 'T', naux, naux, nov_c, 1.0, d_w, naux, d_w, naux, 1.0, pi_k, naux, ozaki_slices);
-        dev.sync();
-        res.t_gemm += now_sec() - tg;
       }
+      dev.sync();
+      res.t_gemm += now_sec() - tg;
     }
     for (int k = 0; k < mc; ++k)
       calc.accumulate(dev, d_pi_batch + static_cast<i64>(k) * nnaux, m0 + k, res);
+  }
+  if (fused_rpa_mp2 && spin_factor >= 1.5) {
+    const double kap = fused_kappa, w1 = 1.0;
+    RpaResult mp2 = ri_drpa(df, co, nocc, cv, nvirt, eps_o, eps_v, &kap, &w1, 1, spin_factor, 7, ozaki_slices);
+    res.ec_os_mp2 = mp2.ec_os_mp2;
+    res.ec_xring = mp2.ec_xring;
+    res.t_bia += mp2.t_bia;
+    res.t_gemm += mp2.t_gemm;
+    res.t_xring += mp2.t_xring;
   }
   return finish();
 }
@@ -847,8 +969,8 @@ RpaResult ri_drpa_uks(const GtoDf& df, const double* co_a, int nocca, const doub
                       const double* eps_oa, const double* eps_va, const double* co_b, int noccb, const double* cv_b,
                       int nvirtb, const double* eps_ob, const double* eps_vb, const double* omegas,
                       const double* weights, int nomega, int xring_mode, int ozaki_slices) {
-  LDFT_REQUIRE(xring_mode == 0 || xring_mode == 7,
-               "gto_rpa_uks: only xring_mode 0 (UKS dRPA) and 7 (canonical UKS OS+SS MP2) are supported");
+  LDFT_REQUIRE(xring_mode == 0 || xring_mode == 7 || xring_mode == 8,
+               "gto_rpa_uks: only xring_mode 0 (UKS dRPA), 7 (canonical MP2), and 8 (fused dRPA+MP2) are supported");
   LDFT_REQUIRE(!df.direct(), "gto_rpa_uks: direct mode is unsupported; requires stored B");
   LDFT_REQUIRE(nomega > 0 && nocca >= 0 && noccb >= 0 && nvirta >= 0 && nvirtb >= 0,
                "gto_rpa_uks: invalid dimensions");
@@ -883,6 +1005,120 @@ RpaResult ri_drpa_uks(const GtoDf& df, const double* co_a, int nocca, const doub
     dev.upload(d_cvb, cv_b, static_cast<i64>(nao) * nvirtb * sizeof(double));
     dev.upload(d_eob, eps_ob, noccb * sizeof(double));
     dev.upload(d_evb, eps_vb, nvirtb * sizeof(double));
+  }
+
+  if (xring_mode == 8) {
+    LDFT_REQUIRE(nomega >= 2 && omegas[nomega - 1] >= 0.0,
+                 "gto_rpa_uks: fused mode 8 requires nomega >= 2 (RPA nodes + kappa >= 0)");
+    const int nomega_rpa = nomega - 1;
+    const double kappa = omegas[nomega - 1];
+    const i64 nova = static_cast<i64>(nocca) * nvirta;
+    const i64 novb = static_cast<i64>(noccb) * nvirtb;
+    const i64 max_nov = std::max(nova, novb);
+    const i64 max_nv2 = std::max({static_cast<i64>(nvirta) * nvirta, static_cast<i64>(nvirtb) * nvirtb,
+                                  static_cast<i64>(nvirta) * nvirtb, static_cast<i64>(1)});
+    const std::size_t avail = ar.capacity() - ar.used();
+    auto run_fused_uks = [&](auto* d_ba, auto* d_bb, std::size_t reserve_bytes) {
+      using T = std::remove_pointer_t<decltype(d_ba)>;
+      // 1. UKS RI-dRPA directly from d_ba & d_bb (zero second MO transform!)
+      {
+        ArenaScope rpa_sc(ar);
+        const std::size_t rem_rpa = ar.capacity() - ar.used();
+        const std::size_t w_bytes = static_cast<std::size_t>(naux * max_nov) * sizeof(T) +
+                                    (std::is_same_v<T, float> ? static_cast<std::size_t>(nnaux) * sizeof(float) : 0);
+        const std::size_t pi_bytes = static_cast<std::size_t>(nnaux) * sizeof(double);
+        const std::size_t pi_budget =
+            rem_rpa > w_bytes + reserve_bytes ? (rem_rpa - w_bytes - reserve_bytes) / 2 : pi_bytes;
+        const int mb = std::min(nomega_rpa, std::max(1, static_cast<int>(pi_budget / std::max<std::size_t>(pi_bytes, 1))));
+        double* d_pi_batch = ar.alloc<double>(static_cast<i64>(mb) * nnaux);
+        for (int m0 = 0; m0 < nomega_rpa; m0 += mb) {
+          const int mc = std::min(mb, nomega_rpa - m0);
+          dev.zero(d_pi_batch, static_cast<std::size_t>(mc) * nnaux * sizeof(double));
+          accumulate_spin_pi_from_bia(dev, d_ba, naux, nocca, nvirta, d_eoa, d_eva, omegas, m0, mc, d_pi_batch,
+                                      ozaki_slices, res);
+          accumulate_spin_pi_from_bia(dev, d_bb, naux, noccb, nvirtb, d_eob, d_evb, omegas, m0, mc, d_pi_batch,
+                                      ozaki_slices, res);
+          for (int k = 0; k < mc; ++k) {
+            const double tc = now_sec();
+            double* pi = d_pi_batch + static_cast<i64>(k) * nnaux;
+            const double trace = trace_and_add_identity(dev, pi, naux);
+            const int info = dense_solver::potrf_real(dev, pi, naux);
+            LDFT_REQUIRE(info == 0, "gto_rpa_uks: Cholesky failed on I + Pi (info " << info << "); retry in FP64");
+            res.ec_drpa += (weights[m0 + k] / kTwoPi) * (logdet_from_cholesky(dev, pi, naux) - trace);
+            res.t_chol += now_sec() - tc;
+          }
+        }
+      }
+      // 2. Canonical UKS OS + SS kappa-MP2 directly from the SAME d_ba & d_bb!
+      const std::size_t rem = ar.capacity() - ar.used();
+      const std::size_t budget = rem > reserve_bytes ? rem - reserve_bytes : static_cast<std::size_t>(max_nv2) * sizeof(T);
+      if (nocca >= 2 && nvirta > 0) {
+        RpaResult ta{};
+        canonical_mp2_in_core(dev, d_ba, d_eoa, d_eva, naux, nocca, nvirta, kappa, ozaki_slices, budget, ta);
+        res.ec_xring += 0.5 * ta.ec_xring;
+        res.t_gemm += ta.t_gemm;
+        res.t_xring += ta.t_xring;
+      }
+      if (noccb >= 2 && nvirtb > 0) {
+        RpaResult tb{};
+        canonical_mp2_in_core(dev, d_bb, d_eob, d_evb, naux, noccb, nvirtb, kappa, ozaki_slices, budget, tb);
+        res.ec_xring += 0.5 * tb.ec_xring;
+        res.t_gemm += tb.t_gemm;
+        res.t_xring += tb.t_xring;
+      }
+      if (nocca > 0 && noccb > 0 && nvirta > 0 && nvirtb > 0) {
+        RpaResult tab{};
+        canonical_mp2_os_ab_in_core(dev, d_ba, d_bb, d_eoa, d_eva, d_eob, d_evb, naux, nocca, nvirta, noccb, nvirtb,
+                                    kappa, ozaki_slices, budget, tab);
+        res.ec_os_mp2 = tab.ec_os_mp2;
+        res.t_gemm += tab.t_gemm;
+        res.t_xring += tab.t_xring;
+      }
+    };
+    if (use_f32) {
+      const std::size_t need =
+          static_cast<std::size_t>(static_cast<i64>(naux) * (nova + novb + max_nov) + nnaux) * sizeof(float) +
+          static_cast<std::size_t>(nnaux) * sizeof(double) + (128ULL << 20);
+      if (need <= avail) {
+        float* d_ba = nova > 0 ? ar.alloc<float>(static_cast<i64>(naux) * nova) : nullptr;
+        float* d_bb = novb > 0 ? ar.alloc<float>(static_cast<i64>(naux) * novb) : nullptr;
+        dev.sync();
+        const double t0 = now_sec();
+        if (d_ba) df.mo_ov_tensor_f32(d_coa, nocca, d_cva, nvirta, d_ba);
+        if (d_bb) df.mo_ov_tensor_f32(d_cob, noccb, d_cvb, nvirtb, d_bb);
+        dev.sync();
+        res.t_bia = now_sec() - t0;
+        run_fused_uks(d_ba, d_bb, 128ULL << 20);
+        return res;
+      }
+    }
+    const std::size_t need64 =
+        static_cast<std::size_t>(static_cast<i64>(naux) * (nova + novb + max_nov) + nnaux) * sizeof(double) +
+        (256ULL << 20);
+    if (need64 <= avail) {
+      double* d_ba = nova > 0 ? ar.alloc<double>(static_cast<i64>(naux) * nova) : nullptr;
+      double* d_bb = novb > 0 ? ar.alloc<double>(static_cast<i64>(naux) * novb) : nullptr;
+      dev.sync();
+      const double t0 = now_sec();
+      if (d_ba) df.mo_ov_tensor(d_coa, nocca, d_cva, nvirta, d_ba);
+      if (d_bb) df.mo_ov_tensor(d_cob, noccb, d_cvb, nvirtb, d_bb);
+      dev.sync();
+      res.t_bia = now_sec() - t0;
+      run_fused_uks(d_ba, d_bb, 256ULL << 20);
+      return res;
+    }
+    // Occupied-chunked fallback for giant UKS systems
+    RpaResult r0 = ri_drpa_uks(df, co_a, nocca, cv_a, nvirta, eps_oa, eps_va, co_b, noccb, cv_b, nvirtb, eps_ob,
+                               eps_vb, omegas, weights, nomega_rpa, 0, ozaki_slices);
+    const double kap = kappa, w1 = 1.0;
+    RpaResult r7 = ri_drpa_uks(df, co_a, nocca, cv_a, nvirta, eps_oa, eps_va, co_b, noccb, cv_b, nvirtb, eps_ob,
+                               eps_vb, &kap, &w1, 1, 7, ozaki_slices);
+    r0.ec_os_mp2 = r7.ec_os_mp2;
+    r0.ec_xring = r7.ec_xring;
+    r0.t_bia += r7.t_bia;
+    r0.t_gemm += r7.t_gemm;
+    r0.t_xring += r7.t_xring;
+    return r0;
   }
 
   if (xring_mode == 7) {

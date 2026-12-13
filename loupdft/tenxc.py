@@ -347,7 +347,7 @@ class TenXC:
     def v4(cls, mol, *, kappa: float = 0.0, c_sr_ss: float | None = None,
            vv10_scale: float | None = None, auxbasis_corr="auto",
            rpa_f32: bool = True, coarse_grid_level: int | None = 0,
-           single_switch: float | None = 0.01, conv_tol: float = 1.0e-9,
+           single_switch: float | None = 3.0e-5, conv_tol: float = 1.0e-9,
            conv_tol_grad: float | None = None, max_cycle: int = 80,
            unrestricted: bool | None = None, restricted_open: bool = False,
            scf_solver: str = "auto", warm_start: str = "auto",
@@ -768,6 +768,11 @@ class TenXC:
         single = self.single_switch is not None
         self.fit_lr.set_k_single(single)
         self.fit_j.set_k_single(single)
+        fp32_fine_iters = 0
+        prev_fp32_errn = np.inf
+        diis_shifted = 0
+        prev_fp64_errn = np.inf
+        cached_final = None
 
         veff0, _ = self._veff_closed(u0[:, keep] * np.sqrt(w0[keep]))
         e, c = self._diag(self.h + veff0)
@@ -778,7 +783,14 @@ class TenXC:
         for it in range(1, self.max_cycle + 1):
             co = c[:, :nocc] * np.sqrt(2.0)
             dm = co @ co.T
-            veff, e2 = self._veff_closed(co)
+            exact_now = (not single and self._on_grid is self.grids and self._vref is None
+                         and not self._vref_pending and self._kref is None and not self._kref_pending)
+            want_parts = exact_now and ((self.a_lr_scf - self.a_sr_scf) != 0.0 or self.a_sr_scf == 0.0)
+            if want_parts:
+                veff, e2, parts_now = self._veff_closed(co, return_parts=True)
+            else:
+                veff, e2 = self._veff_closed(co)
+                parts_now = None
             f = self.h + veff
             e_tot = float(np.einsum("ij,ji->", dm, self.h)) + e2 + enuc
             err = f @ dm @ self.s - self.s @ dm @ f
@@ -786,28 +798,82 @@ class TenXC:
             if self.verbose:
                 print(f"TenXC-SCF {it:3d} E={e_tot:.10f} |[F,D]|={errn:.2e}", flush=True)
 
+            if single and self._on_grid is self.grids:
+                fp32_fine_iters += 1
             to_grid = (self._on_grid is not self.grids) and (errn < self.coarse_switch)
-            to_double = single and (errn < self.single_switch) and (self._on_grid is self.grids)
-            if to_grid or to_double:
+            fp32_stalled = (fp32_fine_iters >= 6 and errn < 2.0e-4 and errn > 0.92 * prev_fp32_errn)
+            to_double = single and (self._on_grid is self.grids) and (
+                errn < self.single_switch or fp32_stalled or (fp32_fine_iters >= 14 and errn < 1.0e-3)
+            )
+            if single and self._on_grid is self.grids:
+                prev_fp32_errn = min(prev_fp32_errn, errn)
+            # Incremental FP32 XC/K updates carry ~3e-8 Ha energy jitter on large molecules and can
+            # prevent satisfying tight conv_tol (1e-9 Ha) even after |[F,D]| < conv_tol_grad; drop
+            # incremental caches once near convergence so the final 1-2 cycles polish in exact FP64.
+            to_exact = (
+                (not single) and (self._on_grid is self.grids)
+                and (self._vref is not None or self._kref is not None)
+                and (errn < max(self.conv_tol_grad, 2.0e-5))
+            )
+            if to_grid or to_double or to_exact:
+                can_shift_diis = (
+                    (not to_grid) and (to_double or to_exact) and len(diis_f) > 0 and errn <= 2.0e-4
+                )
+                f_32, err_32 = (f, err) if can_shift_diis else (None, None)
+                old_diis_f = diis_f[-4:] if can_shift_diis else []
+                old_diis_e = diis_e[-4:] if can_shift_diis else []
                 if to_grid:
                     self._use_grid(self.grids)
                 if to_double or (single and errn < self.single_switch and self._on_grid is self.grids):
                     single = False
                     self.fit_lr.set_k_single(False)
                     self.fit_j.set_k_single(False)
-                    self._kref_pending = (self.a_lr_scf != 0.0)
-                    self._vref_pending = True
+                    # Only arm incremental FP32 caches when switching early (errn > 2e-4); near
+                    # convergence (errn <= 2e-4) polish directly in exact FP64 in 2-3 cycles!
+                    if errn > 2.0e-4:
+                        self._kref_pending = (self.a_lr_scf != 0.0)
+                        self._vref_pending = True
+                    else:
+                        self._kref, self._kref_pending = None, False
+                        self._vref, self._vref_pending = None, False
+                if to_exact:
+                    self._kref, self._kref_pending = None, False
+                    self._vref, self._vref_pending = None, False
+                    self.fit_lr.set_k_single(False)
+                    self.fit_j.set_k_single(False)
                 diis_f, diis_e = [], []
+                diis_shifted = 0
+                prev_fp64_errn = np.inf
                 veff, e2 = self._veff_closed(co)
                 f = self.h + veff
                 e_tot = float(np.einsum("ij,ji->", dm, self.h)) + e2 + enuc
                 err = f @ dm @ self.s - self.s @ dm @ f
                 errn = float(np.abs(err).max())
+                if can_shift_diis and not self._vref_pending and not self._kref_pending:
+                    # Preserve fine-grid Pulay DIIS subspace across the tiny (~1e-6) FP32->FP64
+                    # offset so exact FP64 polish finishes in 2-3 cycles instead of rebuilding DIIS.
+                    df = f - f_32
+                    d_err = err - err_32
+                    diis_f = [fi + df for fi in old_diis_f]
+                    diis_e = [ei + d_err for ei in old_diis_e]
+                    diis_shifted = len(diis_f)
+                    prev_fp64_errn = errn
                 e_old = None
-            elif (not single and self._on_grid is self.grids and e_old is not None
+            elif (exact_now and e_old is not None
                   and abs(e_tot - e_old) < self.conv_tol and errn < self.conv_tol_grad):
                 self.converged = True
+                if parts_now is not None:
+                    cached_final = (veff, e2, parts_now, errn)
                 break
+
+            if diis_shifted > 0 and exact_now:
+                n_pure = len(diis_f) - diis_shifted
+                if n_pure >= 3 or (n_pure >= 1 and errn > 0.95 * prev_fp64_errn):
+                    diis_f = diis_f[diis_shifted:]
+                    diis_e = diis_e[diis_shifted:]
+                    diis_shifted = 0
+                else:
+                    prev_fp64_errn = min(prev_fp64_errn, errn)
 
             e_old = e_tot
             diis_f.append(f)
@@ -815,6 +881,8 @@ class TenXC:
             if len(diis_f) > 8:
                 diis_f.pop(0)
                 diis_e.pop(0)
+                if diis_shifted > 0:
+                    diis_shifted -= 1
             nd = len(diis_f)
             b = -np.ones((nd + 1, nd + 1))
             b[nd, nd] = 0.0
@@ -844,15 +912,20 @@ class TenXC:
                 self.converged = True
             else:
                 raise RuntimeError(f"TenXC SCF did not converge after {it} cycles (residual {errn:.3e})")
-        # Full-FP64 fine-grid verification and polish: guarantees [F[D_final], D_final] <= conv_tol_grad
-        # and consistent canonical orbital energies (no stale mo_energy from incremental FP32 updates).
+        # Full-FP64 fine-grid verification and polish: reuse the exact final cycle when already
+        # converged on the fine grid without incremental caches, avoiding a redundant full-FP64 build.
         co_final = c[:, :nocc] * np.sqrt(2.0)
-        veff, e2, self._final_parts = self._veff_closed(co_final, return_parts=True)
-        f_final = self.h + veff
         dm_final = co_final @ co_final.T
-        err_final = f_final @ dm_final @ self.s - self.s @ dm_final @ f_final
-        errn_final = float(np.abs(err_final).max())
+        if cached_final is not None:
+            veff, e2, self._final_parts, errn_final = cached_final
+            f_final = self.h + veff
+        else:
+            veff, e2, self._final_parts = self._veff_closed(co_final, return_parts=True)
+            f_final = self.h + veff
+            err_final = f_final @ dm_final @ self.s - self.s @ dm_final @ f_final
+            errn_final = float(np.abs(err_final).max())
         if errn_final > self.conv_tol_grad:
+            err_final = f_final @ dm_final @ self.s - self.s @ dm_final @ f_final
             p_f, p_e = [f_final], [err_final]
             e_p_old = float(np.einsum("ij,ji->", dm_final, self.h)) + e2 + enuc
             for _ in range(10):
@@ -1008,7 +1081,7 @@ class TenXC:
         dmb_out = cb[:, :nb] @ cb[:, :nb].T if nb > 0 else np.zeros((nao, nao))
         return dma_out, dmb_out
 
-    def _make_gpu_pyscf_rks(self):
+    def _make_gpu_pyscf_rks(self, k_single_response: bool = False):
         """Build a lightweight PySCF RHF shell backed by GPU _veff_closed and GPU orbital-Hessian response."""
         from pyscf import scf
         from pyscf.lib import tag_array
@@ -1020,6 +1093,7 @@ class TenXC:
         self._vref, self._vref_pending = None, False
         tx = self
         nao = self.mol.nao
+        resp_k_single = [bool(k_single_response)]
 
         def dm_to_factors(dm):
             w, u = np.linalg.eigh(0.5 * (dm + dm.T))
@@ -1054,36 +1128,77 @@ class TenXC:
             co = mo_coeff[:, mo_occ > 0.5] * np.sqrt(2.0)
             max_cols = max(1, co.shape[1])
             dm0 = co @ co.T
+            s_co = tx.s @ co
             a_sr_s = tx.a_sr_scf
             w_klr = (tx.a_lr_scf - a_sr_s) if a_sr_s != 0.0 else tx.a_lr_scf
+            use_k32 = resp_k_single[0]
             out = []
             # Coarse grid is set ONCE around the stability solve (never toggled inside gpu_response
-            # to avoid phi_cache rebuilds); chunk K factors to <=nocc columns so device arena never overflows.
+            # to avoid phi_cache rebuilds). Exploit exact occupied-virtual tangent factorization
+            # d1 = u co^T + co u^T (u = 0.5 d1 S co) for 2x-4x fewer K columns and O(eps^2)-cancelling
+            # rank-nocc central-FD vxc factors (cp = co + eps*u, cm = co - eps*u).
             for d1 in dm1s:
                 d1s = 0.5 * (d1 + d1.T)
                 r1 = tx.fit_j.get_j(d1s)
-                x, y = dm_to_factors(d1s)
-                if a_sr_s != 0.0 and x.shape[1] > 0:
-                    r1 -= 0.5 * a_sr_s * k_chunked(tx.fit_j, x, y, max_cols)
-                if w_klr != 0.0 and x.shape[1] > 0:
-                    r1 -= 0.5 * w_klr * k_chunked(tx.fit_lr, x, y, max_cols)
+                d1_max = float(np.abs(d1s).max())
+                u_tan = 0.5 * (d1s @ s_co) if co.shape[1] > 0 else np.zeros((nao, 0))
+                is_tan = (
+                    co.shape[1] > 0 and d1_max > 0.0
+                    and np.allclose(d1s, co @ u_tan.T + u_tan @ co.T, atol=1e-10 * max(1.0, d1_max), rtol=0.0)
+                )
+                if use_k32:
+                    tx.fit_j.set_k_single(True)
+                    tx.fit_lr.set_k_single(True)
+                try:
+                    if is_tan:
+                        if a_sr_s != 0.0:
+                            mk = tx.fit_j.get_k_factors(u_tan, co)
+                            r1 -= 0.5 * a_sr_s * (mk + mk.T)
+                        if w_klr != 0.0:
+                            mk = tx.fit_lr.get_k_factors(u_tan, co)
+                            r1 -= 0.5 * w_klr * (mk + mk.T)
+                    else:
+                        x, y = dm_to_factors(d1s)
+                        if a_sr_s != 0.0 and x.shape[1] > 0:
+                            r1 -= 0.5 * a_sr_s * k_chunked(tx.fit_j, x, y, max_cols)
+                        if w_klr != 0.0 and x.shape[1] > 0:
+                            r1 -= 0.5 * w_klr * k_chunked(tx.fit_lr, x, y, max_cols)
+                finally:
+                    if use_k32:
+                        tx.fit_j.set_k_single(False)
+                        tx.fit_lr.set_k_single(False)
                 nrm = float(np.linalg.norm(d1s))
                 if nrm > 1e-15:
                     eps = 1e-6 / nrm
-                    _, _, vp = tx.fit_j.vxc(dm0 + eps * d1s, tx.sr_kind, 1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
-                    _, _, vm = tx.fit_j.vxc(dm0 - eps * d1s, tx.sr_kind, 1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
-                    r1 += (vp - vm) / (2.0 * eps)
-                    if tx.a_lr_scf < 1.0:
-                        kind_full = "r2scan" if tx.sr_x in ("r2scan", "r2scan_ityh") else "pbe"
-                        _, _, vfp = tx.fit_j.vxc(dm0 + eps * d1s, kind_full, 1.0, 0.0, omega=0.0)
-                        _, _, vfm = tx.fit_j.vxc(dm0 - eps * d1s, kind_full, 1.0, 0.0, omega=0.0)
-                        _, _, vsp = tx.fit_j.vxc(dm0 + eps * d1s, tx.sr_kind, 1.0, 0.0, omega=tx.omega)
-                        _, _, vsm = tx.fit_j.vxc(dm0 - eps * d1s, tx.sr_kind, 1.0, 0.0, omega=tx.omega)
-                        r1 += (1.0 - tx.a_lr_scf) * ((vfp - vsp) - (vfm - vsm)) / (2.0 * eps)
+                    if is_tan:
+                        cp = co + eps * u_tan
+                        cm = co - eps * u_tan
+                        _, _, vp = tx.fit_j.vxc(None, tx.sr_kind, 1.0 - a_sr_s, tx.c_sr_scale, factors=cp, omega=tx.omega)
+                        _, _, vm = tx.fit_j.vxc(None, tx.sr_kind, 1.0 - a_sr_s, tx.c_sr_scale, factors=cm, omega=tx.omega)
+                        r1 += (vp - vm) / (2.0 * eps)
+                        if tx.a_lr_scf < 1.0:
+                            kind_full = "r2scan" if tx.sr_x in ("r2scan", "r2scan_ityh") else "pbe"
+                            _, _, vfp = tx.fit_j.vxc(None, kind_full, 1.0, 0.0, factors=cp, omega=0.0)
+                            _, _, vfm = tx.fit_j.vxc(None, kind_full, 1.0, 0.0, factors=cm, omega=0.0)
+                            _, _, vsp = tx.fit_j.vxc(None, tx.sr_kind, 1.0, 0.0, factors=cp, omega=tx.omega)
+                            _, _, vsm = tx.fit_j.vxc(None, tx.sr_kind, 1.0, 0.0, factors=cm, omega=tx.omega)
+                            r1 += (1.0 - tx.a_lr_scf) * ((vfp - vsp) - (vfm - vsm)) / (2.0 * eps)
+                    else:
+                        _, _, vp = tx.fit_j.vxc(dm0 + eps * d1s, tx.sr_kind, 1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
+                        _, _, vm = tx.fit_j.vxc(dm0 - eps * d1s, tx.sr_kind, 1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
+                        r1 += (vp - vm) / (2.0 * eps)
+                        if tx.a_lr_scf < 1.0:
+                            kind_full = "r2scan" if tx.sr_x in ("r2scan", "r2scan_ityh") else "pbe"
+                            _, _, vfp = tx.fit_j.vxc(dm0 + eps * d1s, kind_full, 1.0, 0.0, omega=0.0)
+                            _, _, vfm = tx.fit_j.vxc(dm0 - eps * d1s, kind_full, 1.0, 0.0, omega=0.0)
+                            _, _, vsp = tx.fit_j.vxc(dm0 + eps * d1s, tx.sr_kind, 1.0, 0.0, omega=tx.omega)
+                            _, _, vsm = tx.fit_j.vxc(dm0 - eps * d1s, tx.sr_kind, 1.0, 0.0, omega=tx.omega)
+                            r1 += (1.0 - tx.a_lr_scf) * ((vfp - vsp) - (vfm - vsm)) / (2.0 * eps)
                 out.append(r1)
             return out[0] if single_mat else np.array(out)
 
         mf = scf.RHF(self.mol)
+        mf._resp_k_single = resp_k_single
         mf.verbose = 4 if self.verbose else 0
         mf.conv_tol = self.conv_tol
         mf.conv_tol_grad = self.conv_tol_grad
@@ -1132,11 +1247,13 @@ class TenXC:
 
         if not self.unrestricted:
             nocc = self.mol.nelectron // 2
-            mf = self._make_gpu_pyscf_rks()
+            use_stab_k32 = (self.single_switch is not None)
+            mf = self._make_gpu_pyscf_rks(k_single_response=use_stab_k32)
             mf.mo_coeff = self.mo_coeff
             mf.mo_energy = self.mo_energy
             mf.mo_occ = self.mo_occ
             for _ in range(max(1, max_follow + 1)):
+                mf._resp_k_single[0] = use_stab_k32
                 if self.coarse_grids is not None:
                     self._use_grid(self.coarse_grids)
                 try:
@@ -1145,6 +1262,7 @@ class TenXC:
                         return_status=True, nroots=1, tol=1e-2,
                     )
                 finally:
+                    mf._resp_k_single[0] = False
                     self._use_grid(self.grids)
                 if stable or not follow or follows >= max_follow:
                     break
@@ -1174,7 +1292,8 @@ class TenXC:
                 self.e_scf = float(np.einsum("ij,ji->", dm_final, self.h)) + e2 + enuc
         else:
             na, nb = self.mol.nelec
-            mf = self._make_gpu_pyscf_uks(na, nb)
+            use_stab_k32 = (self.single_switch is not None)
+            mf = self._make_gpu_pyscf_uks(na, nb, k_single_response=use_stab_k32)
             if self.restricted_open:
                 mf.mo_coeff = self.mo_coeff[0]
                 mf.mo_energy = self.mo_energy[0]
@@ -1188,6 +1307,7 @@ class TenXC:
                 mf.mo_occ = np.array([self.mo_occ[0], self.mo_occ[1]])
             stab_fn = stability.rohf_internal if self.restricted_open else stability.uhf_internal
             for _ in range(max(1, max_follow + 1)):
+                mf._resp_k_single[0] = use_stab_k32
                 if self.coarse_grids is not None:
                     self._use_grid(self.coarse_grids)
                 try:
@@ -1196,6 +1316,7 @@ class TenXC:
                         return_status=True, nroots=1, tol=1e-2,
                     )
                 finally:
+                    mf._resp_k_single[0] = False
                     self._use_grid(self.grids)
                 if stable or not follow or follows >= max_follow:
                     break
@@ -1418,7 +1539,7 @@ class TenXC:
         sc = self.s @ c
         return sc @ mo_f @ sc.T, grad
 
-    def _make_gpu_pyscf_uks(self, na, nb):
+    def _make_gpu_pyscf_uks(self, na, nb, k_single_response: bool = False):
         """Build a lightweight PySCF UHF/ROHF shell backed by GPU _veff_uks and GPU orbital-Hessian response."""
         from pyscf import scf
         from pyscf.lib import tag_array
@@ -1428,6 +1549,7 @@ class TenXC:
         self.fit_j.set_k_single(False)
         tx = self
         nao = self.mol.nao
+        resp_k_single = [bool(k_single_response)]
 
         def dm_to_factors(dm):
             w, u = np.linalg.eigh(0.5 * (dm + dm.T))
@@ -1474,55 +1596,122 @@ class TenXC:
             max_cols = max(1, ca_o.shape[1], cb_o.shape[1])
             dm0_a = ca_o @ ca_o.T
             dm0_b = cb_o @ cb_o.T
+            s_ca = tx.s @ ca_o
+            s_cb = tx.s @ cb_o
             a_sr_s = tx.a_sr_scf
             w_klr = (tx.a_lr_scf - a_sr_s) if a_sr_s != 0.0 else tx.a_lr_scf
+            use_k32 = resp_k_single[0]
             out = []
-            # Coarse grid is set ONCE around the stability solve (never toggled inside gpu_response
-            # to avoid phi_cache rebuilds); chunk K factors to <=na columns so device arena never overflows.
+            # Coarse grid is set ONCE around the stability solve; exploit exact occupied-virtual
+            # tangent factorization d1_s = u_s c_s^T + c_s u_s^T (u_s = d1_s S c_s) for faster K
+            # and O(eps^2)-cancelling rank-n_s central-FD vxc_uks factors.
             for d1 in dm1s:
                 d1a, d1b = 0.5 * (d1[0] + d1[0].T), 0.5 * (d1[1] + d1[1].T)
                 vj1 = tx.fit_j.get_j(d1a + d1b)
                 r1a = vj1.copy()
                 r1b = vj1.copy()
-                xa, ya = dm_to_factors(d1a)
-                xb, yb = dm_to_factors(d1b)
-                if a_sr_s != 0.0:
-                    if xa.shape[1] > 0:
-                        r1a -= a_sr_s * k_chunked(tx.fit_j, xa, ya, max_cols)
-                    if xb.shape[1] > 0:
-                        r1b -= a_sr_s * k_chunked(tx.fit_j, xb, yb, max_cols)
-                if w_klr != 0.0:
-                    if xa.shape[1] > 0:
-                        r1a -= w_klr * k_chunked(tx.fit_lr, xa, ya, max_cols)
-                    if xb.shape[1] > 0:
-                        r1b -= w_klr * k_chunked(tx.fit_lr, xb, yb, max_cols)
+                da_max = float(np.abs(d1a).max())
+                db_max = float(np.abs(d1b).max())
+                ua_tan = d1a @ s_ca if ca_o.shape[1] > 0 else np.zeros((nao, 0))
+                ub_tan = d1b @ s_cb if cb_o.shape[1] > 0 else np.zeros((nao, 0))
+                ta_ok = (
+                    (ca_o.shape[1] == 0 and da_max <= 1e-12)
+                    or (ca_o.shape[1] > 0 and np.allclose(d1a, ca_o @ ua_tan.T + ua_tan @ ca_o.T,
+                                                          atol=1e-10 * max(1.0, da_max), rtol=0.0))
+                )
+                tb_ok = (
+                    (cb_o.shape[1] == 0 and db_max <= 1e-12)
+                    or (cb_o.shape[1] > 0 and np.allclose(d1b, cb_o @ ub_tan.T + ub_tan @ cb_o.T,
+                                                          atol=1e-10 * max(1.0, db_max), rtol=0.0))
+                )
+                if use_k32:
+                    tx.fit_j.set_k_single(True)
+                    tx.fit_lr.set_k_single(True)
+                try:
+                    if ta_ok:
+                        if ca_o.shape[1] > 0 and da_max > 1e-15:
+                            if a_sr_s != 0.0:
+                                mk = tx.fit_j.get_k_factors(ua_tan, ca_o)
+                                r1a -= a_sr_s * (mk + mk.T)
+                            if w_klr != 0.0:
+                                mk = tx.fit_lr.get_k_factors(ua_tan, ca_o)
+                                r1a -= w_klr * (mk + mk.T)
+                    else:
+                        xa, ya = dm_to_factors(d1a)
+                        if a_sr_s != 0.0 and xa.shape[1] > 0:
+                            r1a -= a_sr_s * k_chunked(tx.fit_j, xa, ya, max_cols)
+                        if w_klr != 0.0 and xa.shape[1] > 0:
+                            r1a -= w_klr * k_chunked(tx.fit_lr, xa, ya, max_cols)
+                    if tb_ok:
+                        if cb_o.shape[1] > 0 and db_max > 1e-15:
+                            if a_sr_s != 0.0:
+                                mk = tx.fit_j.get_k_factors(ub_tan, cb_o)
+                                r1b -= a_sr_s * (mk + mk.T)
+                            if w_klr != 0.0:
+                                mk = tx.fit_lr.get_k_factors(ub_tan, cb_o)
+                                r1b -= w_klr * (mk + mk.T)
+                    else:
+                        xb, yb = dm_to_factors(d1b)
+                        if a_sr_s != 0.0 and xb.shape[1] > 0:
+                            r1b -= a_sr_s * k_chunked(tx.fit_j, xb, yb, max_cols)
+                        if w_klr != 0.0 and xb.shape[1] > 0:
+                            r1b -= w_klr * k_chunked(tx.fit_lr, xb, yb, max_cols)
+                finally:
+                    if use_k32:
+                        tx.fit_j.set_k_single(False)
+                        tx.fit_lr.set_k_single(False)
                 # Central finite difference on GPU vxc_uks along tangent (d1a, d1b)
                 nrm = max(float(np.linalg.norm(d1a)), float(np.linalg.norm(d1b)))
                 if nrm > 1e-15:
                     eps = 1e-6 / nrm
-                    _, _, vap, vbp = tx.fit_j.vxc_uks(dm0_a + eps * d1a, dm0_b + eps * d1b, tx.sr_kind,
-                                                      1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
-                    _, _, vam, vbm = tx.fit_j.vxc_uks(dm0_a - eps * d1a, dm0_b - eps * d1b, tx.sr_kind,
-                                                      1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
-                    r1a += (vap - vam) / (2.0 * eps)
-                    r1b += (vbp - vbm) / (2.0 * eps)
-                    if tx.a_lr_scf < 1.0:
-                        kind_full = "r2scan" if tx.sr_x in ("r2scan", "r2scan_ityh") else "pbe"
-                        _, _, vfap, vfbp = tx.fit_j.vxc_uks(dm0_a + eps * d1a, dm0_b + eps * d1b, kind_full,
-                                                            1.0, 0.0, omega=0.0)
-                        _, _, vfam, vfbm = tx.fit_j.vxc_uks(dm0_a - eps * d1a, dm0_b - eps * d1b, kind_full,
-                                                            1.0, 0.0, omega=0.0)
-                        _, _, vsap, vsbp = tx.fit_j.vxc_uks(dm0_a + eps * d1a, dm0_b + eps * d1b, tx.sr_kind,
-                                                            1.0, 0.0, omega=tx.omega)
-                        _, _, vsam, vsbm = tx.fit_j.vxc_uks(dm0_a - eps * d1a, dm0_b - eps * d1b, tx.sr_kind,
-                                                            1.0, 0.0, omega=tx.omega)
-                        r1a += (1.0 - tx.a_lr_scf) * ((vfap - vsap) - (vfam - vsam)) / (2.0 * eps)
-                        r1b += (1.0 - tx.a_lr_scf) * ((vfbp - vsbp) - (vfbm - vsbm)) / (2.0 * eps)
+                    if ta_ok and tb_ok:
+                        cpa = ca_o + eps * ua_tan
+                        cma = ca_o - eps * ua_tan
+                        cpb = cb_o + eps * ub_tan
+                        cmb = cb_o - eps * ub_tan
+                        _, _, vap, vbp = tx.fit_j.vxc_uks(None, None, tx.sr_kind, 1.0 - a_sr_s, tx.c_sr_scale,
+                                                          factors_a=cpa, factors_b=cpb, omega=tx.omega)
+                        _, _, vam, vbm = tx.fit_j.vxc_uks(None, None, tx.sr_kind, 1.0 - a_sr_s, tx.c_sr_scale,
+                                                          factors_a=cma, factors_b=cmb, omega=tx.omega)
+                        r1a += (vap - vam) / (2.0 * eps)
+                        r1b += (vbp - vbm) / (2.0 * eps)
+                        if tx.a_lr_scf < 1.0:
+                            kind_full = "r2scan" if tx.sr_x in ("r2scan", "r2scan_ityh") else "pbe"
+                            _, _, vfap, vfbp = tx.fit_j.vxc_uks(None, None, kind_full, 1.0, 0.0,
+                                                                factors_a=cpa, factors_b=cpb, omega=0.0)
+                            _, _, vfam, vfbm = tx.fit_j.vxc_uks(None, None, kind_full, 1.0, 0.0,
+                                                                factors_a=cma, factors_b=cmb, omega=0.0)
+                            _, _, vsap, vsbp = tx.fit_j.vxc_uks(None, None, tx.sr_kind, 1.0, 0.0,
+                                                                factors_a=cpa, factors_b=cpb, omega=tx.omega)
+                            _, _, vsam, vsbm = tx.fit_j.vxc_uks(None, None, tx.sr_kind, 1.0, 0.0,
+                                                                factors_a=cma, factors_b=cmb, omega=tx.omega)
+                            r1a += (1.0 - tx.a_lr_scf) * ((vfap - vsap) - (vfam - vsam)) / (2.0 * eps)
+                            r1b += (1.0 - tx.a_lr_scf) * ((vfbp - vsbp) - (vfbm - vsbm)) / (2.0 * eps)
+                    else:
+                        _, _, vap, vbp = tx.fit_j.vxc_uks(dm0_a + eps * d1a, dm0_b + eps * d1b, tx.sr_kind,
+                                                          1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
+                        _, _, vam, vbm = tx.fit_j.vxc_uks(dm0_a - eps * d1a, dm0_b - eps * d1b, tx.sr_kind,
+                                                          1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
+                        r1a += (vap - vam) / (2.0 * eps)
+                        r1b += (vbp - vbm) / (2.0 * eps)
+                        if tx.a_lr_scf < 1.0:
+                            kind_full = "r2scan" if tx.sr_x in ("r2scan", "r2scan_ityh") else "pbe"
+                            _, _, vfap, vfbp = tx.fit_j.vxc_uks(dm0_a + eps * d1a, dm0_b + eps * d1b, kind_full,
+                                                                1.0, 0.0, omega=0.0)
+                            _, _, vfam, vfbm = tx.fit_j.vxc_uks(dm0_a - eps * d1a, dm0_b - eps * d1b, kind_full,
+                                                                1.0, 0.0, omega=0.0)
+                            _, _, vsap, vsbp = tx.fit_j.vxc_uks(dm0_a + eps * d1a, dm0_b + eps * d1b, tx.sr_kind,
+                                                                1.0, 0.0, omega=tx.omega)
+                            _, _, vsam, vsbm = tx.fit_j.vxc_uks(dm0_a - eps * d1a, dm0_b - eps * d1b, tx.sr_kind,
+                                                                1.0, 0.0, omega=tx.omega)
+                            r1a += (1.0 - tx.a_lr_scf) * ((vfap - vsap) - (vfam - vsam)) / (2.0 * eps)
+                            r1b += (1.0 - tx.a_lr_scf) * ((vfbp - vsbp) - (vfbm - vsbm)) / (2.0 * eps)
                 out.append(np.array([r1a, r1b]))
             return out[0] if single_mat else np.array(out)
 
         base_cls = scf.rohf.ROHF if self.restricted_open else scf.uhf.UHF
         mf = base_cls(self.mol)
+        mf._resp_k_single = resp_k_single
         mf.verbose = 4 if self.verbose else 0
         mf.conv_tol = self.conv_tol
         mf.conv_tol_grad = self.conv_tol_grad
@@ -1567,7 +1756,14 @@ class TenXC:
 
         if dm0 is None:
             if self.warm_start == "semilocal" or (self.warm_start == "auto" and _has_d_or_f_metal(self.mol)):
-                dma0, dmb0 = self._semilocal_warm_start_uks(na, nb)
+                use_ws_single = self.single_switch is not None
+                self.fit_lr.set_k_single(use_ws_single)
+                self.fit_j.set_k_single(use_ws_single)
+                try:
+                    dma0, dmb0 = self._semilocal_warm_start_uks(na, nb)
+                finally:
+                    self.fit_lr.set_k_single(False)
+                    self.fit_j.set_k_single(False)
             else:
                 dm_init = scf.uhf.init_guess_by_minao(self.mol)
                 dma0, dmb0 = dm_init[0].copy(), dm_init[1].copy()
@@ -1590,56 +1786,55 @@ class TenXC:
         else:
             dma0, dmb0 = np.asarray(dm0[0], float), np.asarray(dm0[1], float)
 
+        cached_final = None
         if self.scf_solver == "newton":
             (ca, cb), (ea, eb) = self._run_scf_uks_newton(np.array([dma0, dmb0]), na, nb)
             self.converged = True
             self.cycles = 1
         else:
             self._use_grid(self.coarse_grids or self.grids)
-            wa0, ua0 = np.linalg.eigh(0.5 * (dma0 + dma0.T))
-            wb0, ub0 = np.linalg.eigh(0.5 * (dmb0 + dmb0.T))
-            ka0 = wa0 > 1e-12 * max(float(wa0.max()), 1e-300)
-            kb0 = wb0 > 1e-12 * max(float(wb0.max()), 1e-300)
-            coa0 = ua0[:, ka0] * np.sqrt(wa0[ka0]) if np.any(ka0) else np.zeros((nao, 0))
-            cob0 = ub0[:, kb0] * np.sqrt(wb0[kb0]) if np.any(kb0) else np.zeros((nao, 0))
-            va0, vb0, _ = self._veff_uks(coa0, cob0)
-            if self.restricted_open:
-                ea, ca = self._diag(self.h + 0.5 * (va0 + vb0))
-                eb, cb = ea, ca
-            else:
-                ea, ca = self._diag(self.h + va0)
-                eb, cb = self._diag(self.h + vb0)
-
-            diis_f, diis_e = [], []
-            e_old = None
-            shift = self.level_shift
-            osc_count = 0
-            self.converged = False
-            for it in range(1, self.max_cycle + 1):
-                coa = ca[:, :na]
-                cob = cb[:, :nb]
-                dma = coa @ coa.T if na > 0 else np.zeros((nao, nao))
-                dmb = cob @ cob.T if nb > 0 else np.zeros((nao, nao))
-                va, vb, e2 = self._veff_uks(coa, cob)
-                fa = self.h + va
-                fb = self.h + vb
-                e_tot = float(np.einsum("ij,ji->", dma + dmb, self.h)) + e2 + enuc
+            single = self.single_switch is not None
+            uks_single_switch = min(self.single_switch, 1.0e-4) if single else 0.0
+            self.fit_lr.set_k_single(single)
+            self.fit_j.set_k_single(single)
+            fp32_fine_iters = 0
+            prev_fp32_errn = np.inf
+            diis_shifted = 0
+            prev_fp64_errn = np.inf
+            try:
+                wa0, ua0 = np.linalg.eigh(0.5 * (dma0 + dma0.T))
+                wb0, ub0 = np.linalg.eigh(0.5 * (dmb0 + dmb0.T))
+                ka0 = wa0 > 1e-12 * max(float(wa0.max()), 1e-300)
+                kb0 = wb0 > 1e-12 * max(float(wb0.max()), 1e-300)
+                coa0 = ua0[:, ka0] * np.sqrt(wa0[ka0]) if np.any(ka0) else np.zeros((nao, 0))
+                cob0 = ub0[:, kb0] * np.sqrt(wb0[kb0]) if np.any(kb0) else np.zeros((nao, 0))
+                va0, vb0, _ = self._veff_uks(coa0, cob0)
                 if self.restricted_open:
-                    f_eff, errn = self._roks_fock_and_grad(fa, fb, ca, na, nb)
-                    err_vec = f_eff @ (dma + dmb) @ self.s - self.s @ (dma + dmb) @ f_eff
+                    ea, ca = self._diag(self.h + 0.5 * (va0 + vb0))
+                    eb, cb = ea, ca
                 else:
-                    erra = fa @ dma @ self.s - self.s @ dma @ fa
-                    errb = fb @ dmb @ self.s - self.s @ dmb @ fb
-                    errn = max(float(np.abs(erra).max()), float(np.abs(errb).max()))
-                    err_vec = (erra, errb)
-                if self.verbose:
-                    print(f"TenXC-UKS {it:3d} E={e_tot:.10f} grad={errn:.2e} shift={shift:.2f}", flush=True)
+                    ea, ca = self._diag(self.h + va0)
+                    eb, cb = self._diag(self.h + vb0)
 
-                if self._on_grid is not self.grids and errn < self.coarse_switch:
-                    self._use_grid(self.grids)
-                    diis_f, diis_e = [], []
-                    va, vb, e2 = self._veff_uks(coa, cob)
-                    fa, fb = self.h + va, self.h + vb
+                diis_f, diis_e = [], []
+                e_old = None
+                shift = self.level_shift
+                osc_count = 0
+                self.converged = False
+                for it in range(1, self.max_cycle + 1):
+                    coa = ca[:, :na]
+                    cob = cb[:, :nb]
+                    dma = coa @ coa.T if na > 0 else np.zeros((nao, nao))
+                    dmb = cob @ cob.T if nb > 0 else np.zeros((nao, nao))
+                    exact_now = (not single and self._on_grid is self.grids)
+                    want_parts = exact_now and ((self.a_lr_scf - self.a_sr_scf) != 0.0 or self.a_sr_scf == 0.0)
+                    if want_parts:
+                        va, vb, e2, parts_now = self._veff_uks(coa, cob, return_parts=True)
+                    else:
+                        va, vb, e2 = self._veff_uks(coa, cob)
+                        parts_now = None
+                    fa = self.h + va
+                    fb = self.h + vb
                     e_tot = float(np.einsum("ij,ji->", dma + dmb, self.h)) + e2 + enuc
                     if self.restricted_open:
                         f_eff, errn = self._roks_fock_and_grad(fa, fb, ca, na, nb)
@@ -1649,61 +1844,130 @@ class TenXC:
                         errb = fb @ dmb @ self.s - self.s @ dmb @ fb
                         errn = max(float(np.abs(erra).max()), float(np.abs(errb).max()))
                         err_vec = (erra, errb)
-                    e_old = None
-                elif (self._on_grid is self.grids and e_old is not None
-                      and abs(e_tot - e_old) < self.conv_tol and errn < self.conv_tol_grad):
-                    self.converged = True
-                    break
+                    if self.verbose:
+                        print(f"TenXC-UKS {it:3d} E={e_tot:.10f} grad={errn:.2e} shift={shift:.2f}", flush=True)
 
-                # Adaptive level-shift backoff if energy rises repeatedly on open-shell 3d-TM systems
-                if e_old is not None and e_tot > e_old + 1e-4 and errn > 1e-3:
-                    osc_count += 1
-                    if osc_count >= 3 and shift < 0.5:
-                        shift = max(0.2, shift + 0.15)
+                    if single and self._on_grid is self.grids:
+                        fp32_fine_iters += 1
+                    to_grid = (self._on_grid is not self.grids) and (errn < self.coarse_switch)
+                    fp32_stalled = (fp32_fine_iters >= 8 and errn < 2.0e-4 and errn > 0.92 * prev_fp32_errn)
+                    to_double = single and (self._on_grid is self.grids) and (
+                        errn < uks_single_switch or fp32_stalled or (fp32_fine_iters >= 28 and errn < 1.0e-3)
+                    )
+                    if single and self._on_grid is self.grids:
+                        prev_fp32_errn = min(prev_fp32_errn, errn)
+                    if to_grid or to_double:
+                        can_shift_diis = (not to_grid) and to_double and len(diis_f) > 0 and errn <= 2.0e-4
+                        if can_shift_diis:
+                            f_32 = f_eff if self.restricted_open else (fa, fb)
+                            err_32 = err_vec
+                            old_diis_f = diis_f[-4:]
+                            old_diis_e = diis_e[-4:]
+                        if to_grid:
+                            self._use_grid(self.grids)
+                        if to_double or (single and self._on_grid is self.grids and errn < uks_single_switch):
+                            single = False
+                            self.fit_lr.set_k_single(False)
+                            self.fit_j.set_k_single(False)
                         diis_f, diis_e = [], []
-                        osc_count = 0
-                elif errn < 1e-3 and shift > self.level_shift:
-                    shift = self.level_shift
-                e_old = e_tot
-
-                diis_f.append(f_eff if self.restricted_open else (fa, fb))
-                diis_e.append(err_vec)
-                if len(diis_f) > 8:
-                    diis_f.pop(0)
-                    diis_e.pop(0)
-                nd = len(diis_f)
-                b = -np.ones((nd + 1, nd + 1))
-                b[nd, nd] = 0.0
-                for i in range(nd):
-                    for j in range(nd):
+                        diis_shifted = 0
+                        prev_fp64_errn = np.inf
+                        va, vb, e2 = self._veff_uks(coa, cob)
+                        fa, fb = self.h + va, self.h + vb
+                        e_tot = float(np.einsum("ij,ji->", dma + dmb, self.h)) + e2 + enuc
                         if self.restricted_open:
-                            b[i, j] = float(np.einsum("ij,ij->", diis_e[i], diis_e[j]))
+                            f_eff, errn = self._roks_fock_and_grad(fa, fb, ca, na, nb)
+                            err_vec = f_eff @ (dma + dmb) @ self.s - self.s @ (dma + dmb) @ f_eff
                         else:
-                            b[i, j] = (float(np.einsum("ij,ij->", diis_e[i][0], diis_e[j][0])) +
-                                       float(np.einsum("ij,ij->", diis_e[i][1], diis_e[j][1])))
-                rhs = np.zeros(nd + 1)
-                rhs[nd] = -1.0
-                try:
-                    x = np.linalg.solve(b, rhs)[:nd]
-                    if self.restricted_open:
-                        f_eff = sum(xi * fi for xi, fi in zip(x, diis_f))
-                    else:
-                        fa = sum(xi * fi[0] for xi, fi in zip(x, diis_f))
-                        fb = sum(xi * fi[1] for xi, fi in zip(x, diis_f))
-                except np.linalg.LinAlgError:
-                    pass
+                            erra = fa @ dma @ self.s - self.s @ dma @ fa
+                            errb = fb @ dmb @ self.s - self.s @ dmb @ fb
+                            errn = max(float(np.abs(erra).max()), float(np.abs(errb).max()))
+                            err_vec = (erra, errb)
+                        if can_shift_diis:
+                            if self.restricted_open:
+                                df = f_eff - f_32
+                                d_err = err_vec - err_32
+                                diis_f = [fi + df for fi in old_diis_f]
+                                diis_e = [ei + d_err for ei in old_diis_e]
+                            else:
+                                dfa, dfb = fa - f_32[0], fb - f_32[1]
+                                dea, deb = erra - err_32[0], errb - err_32[1]
+                                diis_f = [(fi[0] + dfa, fi[1] + dfb) for fi in old_diis_f]
+                                diis_e = [(ei[0] + dea, ei[1] + deb) for ei in old_diis_e]
+                            diis_shifted = len(diis_f)
+                            prev_fp64_errn = errn
+                        e_old = None
+                    elif (exact_now and e_old is not None
+                          and abs(e_tot - e_old) < self.conv_tol and errn < self.conv_tol_grad):
+                        self.converged = True
+                        if parts_now is not None:
+                            cached_final = (va, vb, e2, parts_now)
+                        break
 
-                if self.restricted_open:
-                    if shift > 0.0:
-                        f_eff = f_eff + shift * (self.s - self.s @ (dma + dmb) * 0.5 @ self.s)
-                    ea, ca = self._diag(f_eff)
-                    eb, cb = ea, ca
-                else:
-                    if shift > 0.0:
-                        fa = fa + shift * (self.s - self.s @ dma @ self.s)
-                        fb = fb + shift * (self.s - self.s @ dmb @ self.s)
-                    ea, ca = self._diag(fa)
-                    eb, cb = self._diag(fb)
+                    if diis_shifted > 0 and exact_now:
+                        n_pure = len(diis_f) - diis_shifted
+                        if n_pure >= 3 or (n_pure >= 1 and errn > 0.95 * prev_fp64_errn):
+                            diis_f = diis_f[diis_shifted:]
+                            diis_e = diis_e[diis_shifted:]
+                            diis_shifted = 0
+                        else:
+                            prev_fp64_errn = min(prev_fp64_errn, errn)
+
+                    # Adaptive level-shift backoff if energy rises repeatedly on open-shell 3d-TM systems
+                    if e_old is not None and e_tot > e_old + 1e-4 and errn > 1e-3:
+                        osc_count += 1
+                        if osc_count >= 3 and shift < 0.5:
+                            shift = max(0.2, shift + 0.15)
+                            diis_f, diis_e = [], []
+                            diis_shifted = 0
+                            osc_count = 0
+                    elif errn < 1e-3 and shift > self.level_shift:
+                        shift = self.level_shift
+                    e_old = e_tot
+
+                    diis_f.append(f_eff if self.restricted_open else (fa, fb))
+                    diis_e.append(err_vec)
+                    if len(diis_f) > 8:
+                        diis_f.pop(0)
+                        diis_e.pop(0)
+                        if diis_shifted > 0:
+                            diis_shifted -= 1
+                    nd = len(diis_f)
+                    b = -np.ones((nd + 1, nd + 1))
+                    b[nd, nd] = 0.0
+                    for i in range(nd):
+                        for j in range(nd):
+                            if self.restricted_open:
+                                b[i, j] = float(np.einsum("ij,ij->", diis_e[i], diis_e[j]))
+                            else:
+                                b[i, j] = (float(np.einsum("ij,ij->", diis_e[i][0], diis_e[j][0])) +
+                                           float(np.einsum("ij,ij->", diis_e[i][1], diis_e[j][1])))
+                    rhs = np.zeros(nd + 1)
+                    rhs[nd] = -1.0
+                    try:
+                        x = np.linalg.solve(b, rhs)[:nd]
+                        if self.restricted_open:
+                            f_eff = sum(xi * fi for xi, fi in zip(x, diis_f))
+                        else:
+                            fa = sum(xi * fi[0] for xi, fi in zip(x, diis_f))
+                            fb = sum(xi * fi[1] for xi, fi in zip(x, diis_f))
+                    except np.linalg.LinAlgError:
+                        pass
+
+                    if self.restricted_open:
+                        if shift > 0.0:
+                            f_eff = f_eff + shift * (self.s - self.s @ (dma + dmb) * 0.5 @ self.s)
+                        ea, ca = self._diag(f_eff)
+                        eb, cb = ea, ca
+                    else:
+                        if shift > 0.0:
+                            fa = fa + shift * (self.s - self.s @ dma @ self.s)
+                            fb = fb + shift * (self.s - self.s @ dmb @ self.s)
+                        ea, ca = self._diag(fa)
+                        eb, cb = self._diag(fb)
+            finally:
+                self.fit_lr.set_k_single(False)
+                self.fit_j.set_k_single(False)
 
             self.cycles = it
             if not self.converged:
@@ -1722,7 +1986,10 @@ class TenXC:
         cob = cb[:, :nb]
         dma = coa @ coa.T if na > 0 else np.zeros((nao, nao))
         dmb = cob @ cob.T if nb > 0 else np.zeros((nao, nao))
-        va, vb, e2, self._final_parts = self._veff_uks(coa, cob, return_parts=True)
+        if cached_final is not None:
+            va, vb, e2, self._final_parts = cached_final
+        else:
+            va, vb, e2, self._final_parts = self._veff_uks(coa, cob, return_parts=True)
         fa, fb = self.h + va, self.h + vb
         if not self.restricted_open:
             # Canonicalize occupied and virtual blocks separately so mo_energy is exact F[D_final] eigenvalues
@@ -1966,28 +2233,40 @@ class TenXC:
                 self.timings["df_corr_lr_build"] = time.perf_counter() - t_cf0
 
             try:
+                self.e_c_sr_os = self.e_c_sr_ss = 0.0
+                self.e_c_os_lr = self.e_c_ss_lr = self.e_c_os_full = self.e_c_ss_full = 0.0
+                need_mp2 = (self.c_sr_os != 0.0 or self.c_sr_ss != 0.0 or self.mp2_exact)
+                fuse_lr_mp2 = need_mp2 and self.sr_mp2_mode == "sr_cross" and (rpa_slices == mp2_slices)
                 t_rpa0 = time.perf_counter()
-                self.e_c_drpa, self.e_c_xring, rpa_t = fit_corr_lr.ri_drpa_uks(
-                    co_a_c, cv_a, eo_a_c, ev_a, co_b_c, cv_b, eo_b_c, ev_b,
-                    omegas, weights, xring_mode=0, ozaki_slices=rpa_slices,
-                )
+                if fuse_lr_mp2:
+                    om_fused = np.append(omegas, self.kappa)
+                    wt_fused = np.append(weights, 0.0)
+                    self.e_c_drpa, ec_ss_lr, rpa_t = fit_corr_lr.ri_drpa_uks(
+                        co_a_c, cv_a, eo_a_c, ev_a, co_b_c, cv_b, eo_b_c, ev_b,
+                        om_fused, wt_fused, xring_mode=8, ozaki_slices=rpa_slices,
+                    )
+                    self.e_c_xring = 0.0
+                    ec_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
+                else:
+                    self.e_c_drpa, self.e_c_xring, rpa_t = fit_corr_lr.ri_drpa_uks(
+                        co_a_c, cv_a, eo_a_c, ev_a, co_b_c, cv_b, eo_b_c, ev_b,
+                        omegas, weights, xring_mode=0, ozaki_slices=rpa_slices,
+                    )
                 self.timings["rpa_total"] = time.perf_counter() - t_rpa0
                 for k, v in rpa_t.items():
                     if k != "ec_os_mp2":
                         self.timings[f"rpa_{k}"] = v
 
-                self.e_c_sr_os = self.e_c_sr_ss = 0.0
-                self.e_c_os_lr = self.e_c_ss_lr = self.e_c_os_full = self.e_c_ss_full = 0.0
-                need_mp2 = (self.c_sr_os != 0.0 or self.c_sr_ss != 0.0 or self.mp2_exact)
                 if need_mp2:
                     u_nodes = np.array([self.kappa], dtype=float)
                     u_weights = np.array([1.0], dtype=float)
                     if self.sr_mp2_mode == "sr_cross":
                         t_sr0 = time.perf_counter()
-                        ec_os_lr, ec_ss_lr, _ = fit_corr_lr.ri_drpa_uks(
-                            co_a_c, cv_a, eo_a_c, ev_a, co_b_c, cv_b, eo_b_c, ev_b,
-                            u_nodes, u_weights, xring_mode=7, ozaki_slices=mp2_slices,
-                        )
+                        if not fuse_lr_mp2:
+                            ec_os_lr, ec_ss_lr, _ = fit_corr_lr.ri_drpa_uks(
+                                co_a_c, cv_a, eo_a_c, ev_a, co_b_c, cv_b, eo_b_c, ev_b,
+                                u_nodes, u_weights, xring_mode=7, ozaki_slices=mp2_slices,
+                            )
                         t_sr_lr = time.perf_counter()
                         if self.auxmol_corr is not None:
                             from ._lib import release_cached_devices
@@ -2156,10 +2435,24 @@ class TenXC:
             self.timings["df_corr_lr_build"] = time.perf_counter() - t_cf0
 
         try:
+            need_mp2 = (self.c_sr_os != 0.0 or self.c_sr_ss != 0.0 or self.mp2_exact) and self.mol.nelectron > 1
+            fuse_lr_mp2 = (
+                need_mp2 and self.mp2_exact and self.sr_mp2_mode == "sr_cross"
+                and (not self._screened) and xmode == 0 and self.response_gpus is None
+                and (rpa_slices == mp2_slices)
+            )
             t_rpa0 = time.perf_counter()
-            self.e_c_drpa, self.e_c_xring, rpa_t = response(
-                "rpa", fit_corr_lr, omegas, weights, 5 if self._screened else xmode, rpa_slices)
-            self.e_c_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
+            if fuse_lr_mp2:
+                om_fused = np.append(omegas, self.kappa)
+                wt_fused = np.append(weights, 0.0)
+                self.e_c_drpa, ec_ss_lr_fused, rpa_t = response(
+                    "rpa", fit_corr_lr, om_fused, wt_fused, 8, rpa_slices)
+                self.e_c_xring = 0.0
+                self.e_c_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
+            else:
+                self.e_c_drpa, self.e_c_xring, rpa_t = response(
+                    "rpa", fit_corr_lr, omegas, weights, 5 if self._screened else xmode, rpa_slices)
+                self.e_c_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
             self.timings["rpa_total"] = time.perf_counter() - t_rpa0
             for k, v in rpa_t.items():
                 if k != "ec_os_mp2":
@@ -2171,7 +2464,6 @@ class TenXC:
             self.e_c_ss_lr = 0.0
             self.e_c_os_full = 0.0
             self.e_c_ss_full = 0.0
-            need_mp2 = (self.c_sr_os != 0.0 or self.c_sr_ss != 0.0 or self.mp2_exact) and self.mol.nelectron > 1
             if need_mp2:
                 if self.mp2_exact:
                     u_nodes = np.array([self.kappa], dtype=float)
@@ -2189,7 +2481,9 @@ class TenXC:
 
                 if self.sr_mp2_mode == "sr_cross":
                     t_sr0 = time.perf_counter()
-                    if self.mp2_exact or self.kappa > 0.0 or xmode != 0:
+                    if fuse_lr_mp2:
+                        ec_os_lr, ec_ss_lr = self.e_c_os_lr, ec_ss_lr_fused
+                    elif self.mp2_exact or self.kappa > 0.0 or xmode != 0:
                         ec_os_lr, ec_ss_lr, _ = response("os_lr", fit_corr_lr, u_nodes, u_weights, mp2_mode, mp2_slices)
                     else:
                         ec_os_lr, ec_ss_lr = self.e_c_os_lr, 0.0
