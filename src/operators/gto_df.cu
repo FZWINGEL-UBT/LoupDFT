@@ -9,8 +9,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <map>
 #include <numeric>
-#include <tuple>
 
 #include "core/arena.hpp"
 #include "core/phase_timer.hpp"
@@ -522,25 +522,38 @@ std::vector<std::pair<int, int>> screened_pairs(const HostBasis& orb, const Host
   auto keep = [&](const Shell& a, const Shell& b) {
     double ab2 = 0.0;
     for (int x = 0; x < 3; ++x) ab2 += (a.center[x] - b.center[x]) * (a.center[x] - b.center[x]);
-    for (int i = a.prim; i < a.prim + a.nprim; ++i)
-      for (int j = b.prim; j < b.prim + b.nprim; ++j) {
+    // PySCF normally puts the diffuse primitives last. Try them first;
+    // a single surviving primitive is enough, regardless of input order.
+    for (int i = a.prim + a.nprim - 1; i >= a.prim; --i)
+      for (int j = b.prim + b.nprim - 1; j >= b.prim; --j) {
         const double al = orb.exps[i], be = orb.exps[j];
         const double v = std::exp(-al * be / (al + be) * ab2) * orb.coefs[i] * orb.coefs[j] * a.fac * b.fac;
         if (std::fabs(v) * cfac >= 0.5e-15) return true;
       }
     return false;
   };
+  // Group only the shells. Emit the small-L prefix and equal loop bounds
+  // in (la + lb, la, nprim_a, nprim_b) order, with (a,b) breaking ties.
+  std::map<std::pair<int, int>, std::vector<int>> groups;
+  for (int i = 0; i < static_cast<int>(orb.shells.size()); ++i) {
+    const auto& s = orb.shells[i];
+    groups[{s.l, s.nprim}].push_back(i);
+  }
   std::vector<std::pair<int, int>> pairs;
-  for (int a = 0; a < static_cast<int>(orb.shells.size()); ++a)
-    for (int b = 0; b <= a; ++b)
-      if (keep(orb.shells[a], orb.shells[b])) pairs.emplace_back(a, b);
-  // Keep the small-L prefix for every auxiliary shell; group equal loop
-  // bounds within it so adjacent lanes contract the same number of primitives.
-  auto key = [&](const auto& ab) {
-    const Shell &a = orb.shells[ab.first], &b = orb.shells[ab.second];
-    return std::tuple(a.l + b.l, a.l, a.nprim, b.nprim);
-  };
-  std::stable_sort(pairs.begin(), pairs.end(), [&](const auto& x, const auto& y) { return key(x) < key(y); });
+  for (int l = 0; l <= kMaxLPair; ++l) {
+    for (const auto& [key, left] : groups) {
+      const int lb = l - key.first;
+      if (lb < 0) break;
+      for (auto it = groups.lower_bound({lb, 0}); it != groups.end() && it->first.first == lb; ++it) {
+        for (int a : left) {
+          for (int b : it->second) {
+            if (b > a) break;
+            if (keep(orb.shells[a], orb.shells[b])) pairs.emplace_back(a, b);
+          }
+        }
+      }
+    }
+  }
   return pairs;
 }
 
@@ -1296,8 +1309,10 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
     // B Co is FP64 even when LOUPDFT_GIAO_F32 selects FP32 for the later g_P Co and K products.
     double* u = reuse_right ? nullptr : ar.alloc<double>(static_cast<i64>(ns) * pblk_ * ns);
     double* bcb = reuse_right ? nullptr : ar.alloc<double>(sbc * pblk_);
-    // bwb gathers whole unpack blocks (up to 1 GiB) for each product with W: few products of large K
-    const int kcap = std::min(nau, std::max(pblk_, static_cast<int>(kUnpackBytes / (8.0 * sbc)) / pblk_ * pblk_));
+    // Gather whole unpack blocks up to 1 GiB. Keep K wide: in particular
+    // each Ozaki product pays for conversion and accumulation of its output.
+    const int cols = static_cast<int>(kUnpackBytes / (8.0 * sbc));
+    const int kcap = std::min(nau, std::max(pblk_, cols / pblk_ * pblk_));
     double* bwb = ar.alloc<double>(sbc * kcap);
     int g0 = 0;  // first auxiliary function gathered in bwb
     for (int p0 = 0; p0 < nau; p0 += pblk_) {
@@ -1315,9 +1330,13 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
       });
       const int filled = p0 + pb - g0;
       if (p0 + pb == nau || filled + pblk_ > kcap) {
-        // rows g0.. of W (= w_^T): op T on w_'s columns g0..
-        gemm(dev_, 'N', 'T', static_cast<int>(sbc), nau, filled, 1.0, bwb, static_cast<int>(sbc),
-             w_ + static_cast<i64>(g0) * nau, nau, g0 == 0 ? 0.0 : 1.0, bcp, static_cast<int>(sbc));
+        // Rows [g0,g0+filled) of a lower W contribute to a prefix only.
+        // Initialize the untouched suffix once before accumulating into it.
+        const int nq = w_lower_ ? g0 + filled : nau;
+        const int ld = static_cast<int>(sbc);
+        gemm(dev_, 'N', 'T', ld, nq, filled, 1.0, bwb, ld, w_ + static_cast<i64>(g0) * nau,
+             nau, g0 == 0 ? 0.0 : 1.0, bcp, ld);
+        if (!g0 && nq < nau) dev_.zero(bcp + sbc * nq, sbc * (nau - nq) * sizeof(double));
         g0 = p0 + pb;
       }
     }

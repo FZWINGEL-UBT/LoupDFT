@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <future>
@@ -628,6 +629,12 @@ void Comm::broadcast_device(double* d, i64 n, int root) {
 
 bool Comm::has_uniform_gather() const {
   return g_->device_ready.load(std::memory_order_acquire) && g_->lib && g_->lib->all_gather;
+}
+
+bool Comm::vendor_ready() const {
+  std::lock_guard<std::mutex> lock(g_->m);
+  return g_->team || (g_->pending.valid() &&
+                      g_->pending.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
 }
 
 void Comm::allgather_device(void* d, const std::vector<Segment>& segments,

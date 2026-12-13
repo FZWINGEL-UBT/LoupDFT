@@ -36,6 +36,13 @@ void gemm(Device& dev, char ta, char tb, int m, int n, int k, double alpha, cons
   gemm_f64(dev, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
 }
 
+// Cyclic rows of the row-major inverse factor, adjacent in each shard.
+void pack_factor(Device& dev, const double* w, int n, int g, int r, i64 count, double* dst) {
+  parallel_for(dev, count, [=] __device__(i64 i) {
+    dst[i] = w[(i / n * g + r) * n + i % n];
+  });
+}
+
 void pack_block_into(Device& dev, const double* full, int ns, i64 np, int pb, double* out) {
   const i64 nn = static_cast<i64>(ns) * ns;
   parallel_for(dev, nn * pb, [=] __device__(i64 i) {
@@ -570,23 +577,33 @@ bool GtoMgpu::build_cholesky(double* out, double lindep, int* prepared, const Co
     });
     if (!accepted) return false;
 
-    // Scatter interleaved rows of W before the first collective. One root
-    // stream orders packing and peer copies, so NCCL can still start in
-    // parallel and the staging panel need only fit the largest remote shard.
-    double* stage = nullptr;
-    for (int r = 0; r < g; ++r) {
-      auto& rk = *ranks_[r];
-      const i64 count = i64(n) * rk.nloc;
-      const bool local = rk.dev->id() == dev.id();
-      if (!local && !stage) stage = dev.arena().alloc<double>(count);
-      double* dst = local ? rk.w_sub : stage;
-      parallel_for(dev, count, [=] __device__(i64 i) {
-        dst[i] = w[(i / n * g + r) * n + i % n];
+    // A vendor communicator can move W without enabling peer mappings
+    // for the process. A raw peer copy can otherwise stage through host
+    // memory even on NVLink. All ranks have the same arena and basis;
+    // rank zero already fits W beside the largest permanent shard.
+    if (root.comm->vendor_ready()) {
+      threads_->run([&](int r) {
+        auto& rk = *ranks_[r];
+        ArenaScope tmp(rk.dev->arena());
+        double* src = r ? rk.dev->arena().alloc<double>(i64(n) * n) : w;
+        rk.comm->broadcast_device(src, i64(n) * n);
+        pack_factor(*rk.dev, src, n, g, r, i64(n) * rk.nloc, rk.w_sub);
       });
-      if (!local)
-        LDFT_CUDA(gpuMemcpyPeerAsync(rk.w_sub, rk.dev->id(), stage, dev.id(), count * sizeof(double), dev.stream()));
+    } else {
+      // Don't wait for cold communicator startup. The root stream
+      // owns the staging panel until every peer copy completes.
+      double* stage = nullptr;
+      for (int r = 0; r < g; ++r) {
+        auto& rk = *ranks_[r];
+        const i64 count = i64(n) * rk.nloc;
+        const bool local = rk.dev->id() == dev.id();
+        if (!local && !stage) stage = dev.arena().alloc<double>(count);
+        pack_factor(dev, w, n, g, r, count, local ? rk.w_sub : stage);
+        if (!local)
+          LDFT_CUDA(gpuMemcpyPeerAsync(rk.w_sub, rk.dev->id(), stage, dev.id(), count * sizeof(double), dev.stream()));
+      }
+      dev.sync();
     }
-    dev.sync();
   }
   if (prepared) *prepared = reserve_dipoles();
   build(nullptr);

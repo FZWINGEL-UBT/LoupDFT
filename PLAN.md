@@ -4994,6 +4994,63 @@ and 0.001683 ppm respectively. NCCL and peer checks each passed 27 cases.
 On two logical ranks, first-cycle termination and explicit convergence
 controls gave unchanged energies and densities.
 
+### 15.32. Ordered shell pairs, triangular response and distributing the fit (13 Dec 2026)
+
+Group shells before screening rather than sorting the surviving pairs.
+The surviving `(a,b)` lists matched the original stable order exactly
+on both peptides (48,020 and 43,203 pairs), empty input and 128 shuffled
+variants. The host pass fell from 2.72 to 1.44 and 3.29 to 2.03 ms.
+
+**One GPU.** Each panel of `B Co` contributes only to a prefix of
+`BC'` for a lower triangular inverse factor. Keep the same wide inner
+dimension, initialize the trailing columns once and skip products with
+the known zeros. With a dense spectral factor the full product remains.
+In a separate A100 SXM4 80 GB ABBA, `1faa35e` → prefix products:
+
+| PBE0 GIAO | Transform work (GFLOP) | Magnetic J/K (ms) | Full wall (s) |
+|---|---:|---:|---:|
+| Ala4/pcSseg-2 | 682 → 562 | 730 → 723 | 4.023 → 4.042 |
+| Ala8/pcSseg-1 | 4,254 → 2,558 | 1,379 → 1,289 | 8.834 → 8.748 |
+
+The two magnetic calls improved in both systems. Ala4's total wall did
+not. Energy was identical and the largest tensor change was 0.000006 ppm.
+On RTX 4000 Ada the transform alone fell from 395 to 352 ms and 2,679 to
+1,748 ms. Narrowing the inner dimension to 512 or fewer made the smaller
+case slower with Ozaki products. Also discarded: overlapping reductions
+with narrower magnetic panels on four A100s. Ala8's magnetic J/K slowed
+by 19 and 22 ms in the two orders even though the same bytes moved.
+
+**Multiple GPUs.** On an initialized NCCL or RCCL group, broadcast the
+inverse factor once and extract cyclic rows on each GPU. The temporary
+matrix fits in the same workspace required by the rank doing the
+factorization. Keep direct shard copies on peer transport or if vendor
+startup is still in progress. This avoids making peer access a global
+requirement. In matched four-A100 runs, the three separate inter-device
+copies disappeared in every new fit.
+
+Fresh fits through shielding as in §15.31, `1faa35e` → retained changes.
+ABBA and BAAB on four cards, two new samples each on one and two:
+
+| System | Fit and core, 4 GPUs (ms) | 1 GPU (s) | 2 GPUs (s) | 4 GPUs (s) | 2 / 4 GPUs vs faster single |
+|---|---:|---:|---:|---:|---:|
+| Ala4 | 117.51 → 109.38 | 4.003 | 2.188 | 1.216 → 1.224 | 1.82× / 3.25× |
+| Ala8 | 177.42 → 164.27 | 8.730 | 4.531 | 2.451 → 2.422 | 1.93× / 3.60× |
+
+Fit times fell in both orders, by 15.1 and 7.7 ms on Ala4, 13.4 and
+12.8 ms on Ala8. Ala4's full time moved in opposite directions (33 ms
+faster and 10 ms slower); group creation alone varied from 28 to 73 ms.
+Ala8's full time fell 39 and 17 ms. The SCF evaluations scaled 3.78×
+and 3.91×, response 3.66× and 3.83×, CG and nuclei 3.86× and 3.99×.
+The smaller system remains below 90% four-card efficiency.
+
+All four-card energies and shielding components matched exactly. Across
+one, two and four cards the maxima were 2.28e-11 Ha, 0.000610 ppm
+isotropic and 0.001671 ppm per component, with 16/17 SCF steps and ten
+CG steps. Physical NCCL and peer checks each passed 37 cases. HIP was
+compile-tested only. A separate A100 `Xsyevd` control gave only 1.37
+and 1.26 ms savings from single precision before any FP64 refinement;
+the dense solver still uses double precision.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

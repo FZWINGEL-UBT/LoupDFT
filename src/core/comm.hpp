@@ -95,6 +95,8 @@ class Comm {
   // After setup_device: equal segments can use one vendor gather. Does not
   // wait for asynchronous communicator initialization.
   bool has_uniform_gather() const;
+  // Query once on the owner between rank jobs, not independently per rank.
+  bool vendor_ready() const;
   // Optional independent work uses the rank's compute stream, must not
   // access d or issue collectives. On a vendor team the transfer overlaps
   // that work; both are ordered before subsequent compute on each rank.
