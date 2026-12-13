@@ -973,18 +973,24 @@ class DensityFit:
         out_k = None if vk is None else -np.ascontiguousarray(vk.transpose(0, 2, 1))
         return out_j, out_k
 
-    def vxc_giao(self, dm=None, kind="pbe", x_scale=1.0, c_scale=1.0, factors=None):
-        """The GIAO XC term (3, nao, nao), antisymmetric; the density as in vxc."""
+    def vxc_giao(self, dm=None, kind="pbe", x_scale=1.0, c_scale=1.0, factors=None, omega=0.0):
+        """The GIAO XC term (3, nao, nao), antisymmetric; supports LDA, GGA, meta-GGA, and range-separated XC."""
         import ctypes
 
         from ._lib import check, lib
         x, y = self._factors(dm, factors)
         v = np.zeros((3, self.nao, self.nao))
-        check(lib().ldft_gto_vxc_giao(self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale),
-                                      _ptr(x), _ptr(y), x.shape[1], _ptr(v)))
+        if omega != 0.0 or kind not in ("lda", "pbe"):
+            check(lib().ldft_gto_vxc_giao_rs(
+                self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale),
+                ctypes.c_double(omega), _opt_ptr(x), _opt_ptr(y), ctypes.c_int(x.shape[1]), _ptr(v)))
+        else:
+            check(lib().ldft_gto_vxc_giao(
+                self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale),
+                _ptr(x), _ptr(y), x.shape[1], _ptr(v)))
         return np.ascontiguousarray(v.transpose(0, 2, 1))  # each block column-major
 
-    def vxc_giao_uks(self, xa, xb, kind="pbe", x_scale=1.0, c_scale=1.0):
+    def vxc_giao_uks(self, xa, xb, kind="pbe", x_scale=1.0, c_scale=1.0, omega=0.0):
         """Spin-polarized GIAO XC terms (va, vb), each (3, nao, nao) antisymmetric, for D_a = Xa Xa^T, D_b = Xb Xb^T."""
         import ctypes
 
@@ -993,7 +999,84 @@ class DensityFit:
         xbf = np.asfortranarray(xb, float)
         va = np.zeros((3, self.nao, self.nao))
         vb = np.zeros((3, self.nao, self.nao))
-        check(lib().ldft_gto_vxc_giao_uks(self._h, self._KINDS[kind], ctypes.c_double(x_scale),
-                                          ctypes.c_double(c_scale), _opt_ptr(xaf), xaf.shape[1], _opt_ptr(xbf),
-                                          xbf.shape[1], _ptr(va), _ptr(vb)))
+        if omega != 0.0 or kind not in ("lda", "pbe"):
+            check(lib().ldft_gto_vxc_giao_uks_rs(
+                self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale),
+                ctypes.c_double(omega), _opt_ptr(xaf), ctypes.c_int(xaf.shape[1]),
+                _opt_ptr(xbf), ctypes.c_int(xbf.shape[1]), _ptr(va), _ptr(vb)))
+        else:
+            check(lib().ldft_gto_vxc_giao_uks(
+                self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale),
+                _opt_ptr(xaf), xaf.shape[1], _opt_ptr(xbf), xbf.shape[1], _ptr(va), _ptr(vb)))
         return np.ascontiguousarray(va.transpose(0, 2, 1)), np.ascontiguousarray(vb.transpose(0, 2, 1))
+
+    def vxc_giao_current_rhs(self, x, kind="r2scan", x_scale=1.0, c_scale=1.0, omega=0.0, l_oo=None):
+        """Dobson c-mGGA GIAO current-density RHS V_curr[j_ext - j_p[D_oo^(1)]] (3, nao, nao, antisymmetric).
+
+        Caches per-point current weights wt_c = w * v_tau / rho on the grid for subsequent vxc_current_kernel(0, ...).
+        x: (nao, ncol) with D^(0) = x @ x.T (sqrt(2) C_o for closed-shell).
+        l_oo: optional sequence of 3 arrays (nao, ncol) with D_oo^(1),x = L_oo^x x^T - x (L_oo^x)^T.
+        """
+        import ctypes
+
+        from ._lib import check, lib
+        xf = np.asfortranarray(x, float)
+        lf = None
+        if l_oo is not None:
+            l_list = list(l_oo)
+            assert len(l_list) == 3 and all(a.shape == xf.shape for a in l_list)
+            lf = np.asfortranarray(np.hstack(l_list), float)
+        v = np.zeros((3, self.nao, self.nao))
+        check(lib().ldft_gto_vxc_giao_current_rhs(
+            self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale),
+            ctypes.c_double(omega), _opt_ptr(xf), ctypes.c_int(xf.shape[1]), _opt_ptr(lf), _ptr(v)))
+        return np.ascontiguousarray(v.transpose(0, 2, 1))
+
+    def vxc_giao_current_rhs_uks(self, xa, xb, kind="r2scan", x_scale=1.0, c_scale=1.0, omega=0.0,
+                                 l_oo_a=None, l_oo_b=None):
+        """Spin-polarized Dobson c-mGGA GIAO current-density RHS (va_curr, vb_curr), each (3, nao, nao) antisymmetric.
+
+        Caches per-point wt_ca (spin=1) and wt_cb (spin=2) on the grid for vxc_current_kernel.
+        """
+        import ctypes
+
+        from ._lib import check, lib
+        xaf = np.asfortranarray(xa, float)
+        xbf = np.asfortranarray(xb, float)
+        laf = None
+        if l_oo_a is not None and xaf.shape[1] > 0:
+            l_list = list(l_oo_a)
+            assert len(l_list) == 3 and all(a.shape == xaf.shape for a in l_list)
+            laf = np.asfortranarray(np.hstack(l_list), float)
+        lbf = None
+        if l_oo_b is not None and xbf.shape[1] > 0:
+            l_list = list(l_oo_b)
+            assert len(l_list) == 3 and all(a.shape == xbf.shape for a in l_list)
+            lbf = np.asfortranarray(np.hstack(l_list), float)
+        va = np.zeros((3, self.nao, self.nao))
+        vb = np.zeros((3, self.nao, self.nao))
+        check(lib().ldft_gto_vxc_giao_current_rhs_uks(
+            self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale),
+            ctypes.c_double(omega), _opt_ptr(xaf), ctypes.c_int(xaf.shape[1]), _opt_ptr(laf),
+            _opt_ptr(xbf), ctypes.c_int(xbf.shape[1]), _opt_ptr(lbf), _ptr(va), _ptr(vb)))
+        return np.ascontiguousarray(va.transpose(0, 2, 1)), np.ascontiguousarray(vb.transpose(0, 2, 1))
+
+    def vxc_current_kernel(self, spin, x, l_pert):
+        """Dobson paramagnetic current-density CPHF kernel V_curr[j_p[D^(1)]] (3, nao, nao, antisymmetric).
+
+        spin: 0 (RKS), 1 (UKS alpha), or 2 (UKS beta); requires a prior matching vxc_giao_current_rhs* call.
+        D^(1),x = L^x x^T - x (L^x)^T where l_pert is a sequence of 3 arrays of shape x.shape.
+        """
+        import ctypes
+
+        from ._lib import check, lib
+        xf = np.asfortranarray(x, float)
+        if xf.shape[1] == 0:
+            return np.zeros((3, self.nao, self.nao), dtype=float)
+        l_list = list(l_pert)
+        assert len(l_list) == 3 and all(a.shape == xf.shape for a in l_list)
+        lf = np.asfortranarray(np.hstack(l_list), float)
+        v = np.zeros((3, self.nao, self.nao))
+        check(lib().ldft_gto_vxc_current_kernel(
+            self._h, ctypes.c_int(spin), _opt_ptr(xf), ctypes.c_int(xf.shape[1]), _opt_ptr(lf), _ptr(v)))
+        return np.ascontiguousarray(v.transpose(0, 2, 1))

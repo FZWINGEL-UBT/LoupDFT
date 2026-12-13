@@ -1102,7 +1102,7 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
   PhaseTimer pt(dev_, "giao_jk");
   const char* gs_env = std::getenv("LOUPDFT_GIAO_SKIP_ONE_CENTER");
   const bool giao_skip = !(gs_env && std::string(gs_env) == "0");
-  const int nco = orb_.ncart, ns = orb_.nsph, nau = aux_.nsph;
+  const int nco = orb_.ncart, ns = orb_.nsph, nau = aux_.nsph, neff = naux_eff_;
   const i64 nn = static_cast<i64>(ns) * ns;
   const bool do_j = (vj != nullptr);
   const bool do_k = (vk != nullptr && co != nullptr && nocc > 0);
@@ -1110,13 +1110,15 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
   if (vj) dev_.zero(vj, 3 * nn * sizeof(double));
   if (vk) dev_.zero(vk, 3 * nn * sizeof(double));
   if (!do_j && !do_k) return;
+  if (neff < nau) LDFT_REQUIRE(!direct_ && !work_host_, "gto: compressed GIAO JK requires stored on-device DF");
+  if (neff == 0 && !c_ext_far) return;
   // c_fit = M^-1 (P|D) - c_ext_far (raw spherical aux basis); BC'_P = sum_R W_RP B_R Co
   double* cfit = do_j ? ar.alloc<double>(nau) : nullptr;
   if (do_j) {
-    if (d) {
-      double* cw = ar.alloc<double>(nau);
+    if (d && neff > 0) {
+      double* cw = ar.alloc<double>(neff);
       fit_coeffs(d, cw);
-      gemm(dev_, 'N', 'N', nau, 1, nau, 1.0, w_, nau, cw, nau, 0.0, cfit, nau);  // w_ = W^T: c_fit = W^T (B^T vec D)
+      gemm(dev_, 'N', 'N', nau, 1, neff, 1.0, w_, nau, cw, neff, 0.0, cfit, nau);  // w_ = W^T: c_fit = W^T (B^T vec D)
     } else {
       dev_.zero(cfit, nau * sizeof(double));
     }
@@ -1166,30 +1168,34 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
       mul_w(bcp, sbc, false);
     } else {
       // per block of R: bcb = (B_R Co)[m, r, o], bwb[m + o ns + r ns nocc] its permutation, BC' += bwb W[R, :]
-      ArenaScope s2(ar);
-      double* u = ar.alloc<double>(static_cast<i64>(ns) * pblk_ * ns);
-      double* bcb = ar.alloc<double>(sbc * pblk_);
-      // bwb gathers whole unpack blocks (up to 1 GiB) for each product with W: few products of large K
-      const int kcap = std::min(nau, std::max(pblk_, static_cast<int>(kUnpackBytes / (8.0 * sbc)) / pblk_ * pblk_));
-      double* bwb = ar.alloc<double>(sbc * kcap);
-      int g0 = 0;  // first auxiliary function gathered in bwb
-      for (int p0 = 0; p0 < nau; p0 += pblk_) {
-        const int pb = std::min(pblk_, nau - p0), rows = ns * pb;
-        unpack(p0, pb, u);
-        gemm(dev_, 'N', 'N', rows, nocc, ns, 1.0, u, rows, co, ns, 0.0, bcb, rows);
-        const double* bcc = bcb;
-        double* bw = bwb + static_cast<i64>(p0 - g0) * sbc;
-        const i64 rws = rows;
-        parallel_for(dev_, sbc * pb, [=] __device__(i64 i) {
-          const i64 m = i % ns, o = (i / ns) % nocc, r = i / sbc;
-          bw[i] = bcc[m + r * ns + o * rws];
-        });
-        const int filled = p0 + pb - g0;
-        if (p0 + pb == nau || filled + pblk_ > kcap) {
-          // rows g0.. of W (= w_^T): op T on w_'s columns g0..
-          gemm(dev_, 'N', 'T', static_cast<int>(sbc), nau, filled, 1.0, bwb, static_cast<int>(sbc),
-               w_ + static_cast<i64>(g0) * nau, nau, g0 == 0 ? 0.0 : 1.0, bcp, static_cast<int>(sbc));
-          g0 = p0 + pb;
+      if (neff == 0) {
+        dev_.zero(bcp, sbc * nau * sizeof(double));
+      } else {
+        ArenaScope s2(ar);
+        double* u = ar.alloc<double>(static_cast<i64>(ns) * pblk_ * ns);
+        double* bcb = ar.alloc<double>(sbc * pblk_);
+        // bwb gathers whole unpack blocks (up to 1 GiB) for each product with W: few products of large K
+        const int kcap = std::min(neff, std::max(pblk_, static_cast<int>(kUnpackBytes / (8.0 * sbc)) / pblk_ * pblk_));
+        double* bwb = ar.alloc<double>(sbc * kcap);
+        int g0 = 0;  // first auxiliary function gathered in bwb
+        for (int p0 = 0; p0 < neff; p0 += pblk_) {
+          const int pb = std::min(pblk_, neff - p0), rows = ns * pb;
+          unpack(p0, pb, u);
+          gemm(dev_, 'N', 'N', rows, nocc, ns, 1.0, u, rows, co, ns, 0.0, bcb, rows);
+          const double* bcc = bcb;
+          double* bw = bwb + static_cast<i64>(p0 - g0) * sbc;
+          const i64 rws = rows;
+          parallel_for(dev_, sbc * pb, [=] __device__(i64 i) {
+            const i64 m = i % ns, o = (i / ns) % nocc, r = i / sbc;
+            bw[i] = bcc[m + r * ns + o * rws];
+          });
+          const int filled = p0 + pb - g0;
+          if (p0 + pb == neff || filled + pblk_ > kcap) {
+            // rows g0.. of W (= w_^T): op T on w_'s columns g0..
+            gemm(dev_, 'N', 'T', static_cast<int>(sbc), nau, filled, 1.0, bwb, static_cast<int>(sbc),
+                 w_ + static_cast<i64>(g0) * nau, nau, g0 == 0 ? 0.0 : 1.0, bcp, static_cast<int>(sbc));
+            g0 = p0 + pb;
+          }
         }
       }
     }

@@ -164,18 +164,37 @@ int ldft_gto_rpa_on(ldft_gto* g, const double* co, int nocc, const double* cv, i
                     const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
                     int xring_mode, int ozaki_slices, double* ec_drpa, double* ec_xring, double* ec_os_mp2,
                     double* timings, int nranks, const int* gpus, int* layout, double* compute);
-/* The GIAO XC term (LDA or PBE only; 3 x nao x nao, antisymmetric; each column-major). */
+/* The GIAO XC term (all XC kinds, omega = 0; 3 x nao x nao, antisymmetric; each column-major). */
 int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, const double* y,
                       int ncol, double* v);
+/* Range-separated / meta-GGA GIAO XC term (all XC kinds, omega >= 0; 3 x nao x nao antisymmetric). */
+int ldft_gto_vxc_giao_rs(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* x,
+                         const double* y, int ncol, double* v);
 /* Spin-polarized V_xc[D_a, D_b] (LDA or PBE; D_a = Xa Xa^T, D_b = Xb Xb^T; nb == 0 allowed). */
 int ldft_gto_vxc_uks(ldft_gto* g, int kind, double x_scale, double c_scale, const double* xa, int na,
                      const double* xb, int nb, double* va, double* vb, double* exc, double* nelec_a, double* nelec_b);
-/* Spin-polarized GIAO XC term (LDA or PBE; va, vb each 3 x nao x nao antisymmetric, column-major blocks). */
+/* Spin-polarized GIAO XC term (all XC kinds, omega = 0; va, vb each 3 x nao x nao antisymmetric). */
 int ldft_gto_vxc_giao_uks(ldft_gto* g, int kind, double x_scale, double c_scale, const double* xa, int na,
                           const double* xb, int nb, double* va, double* vb);
+/* Range-separated / meta-GGA spin-polarized GIAO XC term (all XC kinds, omega >= 0; 3 x nao x nao each). */
+int ldft_gto_vxc_giao_uks_rs(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* xa,
+                             int na, const double* xb, int nb, double* va, double* vb);
+/* Dobson current-density c-mGGA GIAO RHS: caches wt_c = w v_tau / rho on the grid and writes
+ * V_curr[j_ext - j_p[D_oo^(1)]] (3 x nao x nao antisymmetric, column-major blocks).
+ * l_oo: optional 3 consecutive nao x ncol column-major blocks (D_oo^(1),x = L_oo^x X^T - X (L_oo^x)^T). */
+int ldft_gto_vxc_giao_current_rhs(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* x,
+                                  int ncol, const double* l_oo, double* v_curr);
+/* Spin-polarized Dobson current-density c-mGGA GIAO RHS (caches wt_ca, wt_cb on the grid). */
+int ldft_gto_vxc_giao_current_rhs_uks(ldft_gto* g, int kind, double x_scale, double c_scale, double omega,
+                                      const double* xa, int na, const double* l_oo_a, const double* xb, int nb,
+                                      const double* l_oo_b, double* va_curr, double* vb_curr);
+/* Dobson paramagnetic current-density CPHF kernel V_curr[j_p[D^(1)]] (3 x nao x nao antisymmetric)
+ * using cached grid weights from vxc_giao_current_rhs* (spin: 0=RKS, 1=UKS alpha, 2=UKS beta). */
+int ldft_gto_vxc_current_kernel(ldft_gto* g, int spin, const double* x, int ncol, const double* l_pert,
+                                double* v_curr);
 /* GIAO J and K (each 3 x nao x nao, column-major blocks; vk antisymmetrised) of D = 2 Co Co^T (Co nao x nocc
  * column-major), centres nao x 3; the imaginary parts of the field derivatives up to the sign -1.
- * Spectrally compressed DF is unsupported. */
+ * Supports range-separated omega > 0 and spectrally compressed stored on-device DF. */
 int ldft_gto_giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres, double* vj,
                      double* vk);
 /* Extended GIAO J and K: optional raw-aux c_ext_far (length naux_raw, subtracted from c_fit = M^-1 (P|D) for

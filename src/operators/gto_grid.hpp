@@ -87,11 +87,22 @@ class GtoGrid {
   // y = X + X_r (X_r the reference's factor, X aligned to it): rho = rho_ref + sum (Phi x)(Phi y), that product
   // in FP32 (errors ~1e-7 of the change). set_single also takes the density product to FP32.
   void set_mode(int m) { mode_ = m; }
-  // v: device 3 x nao x nao (antisymmetric), overwritten.
+  // v: device 3 x nao x nao (antisymmetric), overwritten. Supports all XC kinds (LDA, GGA, mGGA, SR).
   void vxc_giao(const GtoXc& xc, const double* x, const double* y, int ncol, double* v);
-  // va, vb: device 3 x nao x nao (antisymmetric), overwritten (LDA and PBE).
+  // va, vb: device 3 x nao x nao (antisymmetric), overwritten. Supports all XC kinds (LDA, GGA, mGGA, SR).
   void vxc_giao_uks(const GtoXc& xc, const double* xa, int na_occ, const double* xb, int nb_occ, double* va,
                     double* vb);
+  // Dobson (1993) / Maximoff-Scuseria (2004) / Bates-Furche (2012) / Holzer-Franzke (JCP 157, 204102, 2022)
+  // current-density meta-GGA (c-mGGA) response for tau_tilde = tau_phys - |j|^2 / (2 rho).
+  // Caches per-point current weights wt_c = w * v_tau / rho (spin=0 RKS; spin=1,2 UKS alpha,beta) and writes
+  // V_curr[j_ext - j_p[D_oo^(1)]] (3 x nao x nao, antisymmetric). l_oo: optional device 3 x nao x ncol
+  // satisfying D_oo^(1),x = L_oo^x X^T - X (L_oo^x)^T.
+  void vxc_giao_current_rhs(const GtoXc& xc, const double* x, int ncol, const double* l_oo, double* v_curr);
+  void vxc_giao_current_rhs_uks(const GtoXc& xc, const double* xa, int na_occ, const double* l_oo_a, const double* xb,
+                                int nb_occ, const double* l_oo_b, double* va_curr, double* vb_curr);
+  // Paramagnetic current-density CPHF kernel V_curr[j_p[D^(1)]] (3 x nao x nao, antisymmetric) using cached
+  // wt_c (spin: 0=RKS, 1=UKS alpha, 2=UKS beta). D^(1),x = L^x X^T - X (L^x)^T (x: nao x ncol, l_pert: 3 x nao x ncol).
+  void vxc_current_kernel(int spin, const double* x, int ncol, const double* l_pert, double* v_curr);
 
   // Nuclear gradient of E_xc = sum_g w_g f(rho_g, sigma_g) for D = X X^T (gto_grid_grad.cu): the orbitals'
   // centres, the points moving with their atoms and the Becke weights' response. atoms: natm x 3 (Bohr);
@@ -138,6 +149,9 @@ class GtoGrid {
   double* pv_ref_uks_ = nullptr;  // lazy 10 npoints (5 alpha + 5 beta per chunk at 10 p0), gpuMalloc
   double* rg_ref_uks_ = nullptr;  // lazy 10 npoints reference (ra, gra, ta, rb, grb, tb), gpuMalloc
   int ref_kind_uks_ = -1;
+  double* wt_c_ = nullptr;   // lazy npoints (RKS Dobson current weight w * v_tau / rho), gpuMalloc
+  double* wt_ca_ = nullptr;  // lazy npoints (UKS alpha Dobson current weight), gpuMalloc
+  double* wt_cb_ = nullptr;  // lazy npoints (UKS beta Dobson current weight), gpuMalloc
   Shell* shells_ = nullptr;
   int* sph_ = nullptr;  // each shell's first spherical function
   struct Chunk {
