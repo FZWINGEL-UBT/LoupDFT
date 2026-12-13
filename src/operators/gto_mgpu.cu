@@ -223,7 +223,7 @@ struct GtoMgpuRank {
   int ngpu = 1;
   bool distinct_gpus = true;
   Comm* comm = nullptr;
-  std::unique_ptr<Device> dev;
+  std::unique_ptr<Device, Device::ReleaseTransient> dev;
 
   GtoDf::DevBasis orb, aux;
   Shell* unit = nullptr;
@@ -438,7 +438,6 @@ GtoMgpu::GtoMgpu(std::vector<int> gpus, HostBasis orb, HostBasis aux, double are
     distinct_gpus_ = std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end();
   }
   pairs_ = screened_pairs(orb_h_, aux_h_);
-  orb_h_.set_cart_offsets();
   // Precompute spherical offsets and shell partition per rank (balanced by Cartesian aux count).
   const int nash = static_cast<int>(aux_h_.shells.size());
   int aux_ncart = 0;
@@ -447,7 +446,6 @@ GtoMgpu::GtoMgpu(std::vector<int> gpus, HostBasis orb, HostBasis aux, double are
   aux_sph_off_.assign(nash + 1, 0);
   std::vector<int> aux_cart_off(nash + 1, 0);
   for (int s = 0; s < nash; ++s) {
-    aux_h_.shells[s].cart = aux_cart_off[s];
     const int nc = ncart_of(aux_h_.shells[s].l);
     aux_cart_off[s + 1] = aux_cart_off[s] + nc;
     aux_sph_off_[s + 1] = aux_sph_off_[s] + (aux_cart ? nc : 2 * aux_h_.shells[s].l + 1);
@@ -482,7 +480,7 @@ GtoMgpu::GtoMgpu(std::vector<int> gpus, HostBasis orb, HostBasis aux, double are
   const std::size_t arena_bytes = static_cast<std::size_t>(arena_gib * (1ULL << 30));
   threads_->run([&](int r) {
     GtoMgpuRank& rk = *ranks_[r];
-    rk.dev = std::make_unique<Device>(arena_bytes);
+    rk.dev.reset(Device::acquire(arena_bytes, true));
     if (const char* emu = std::getenv("LOUPDFT_GTO_GEMM_EMU")) {
       int mode = 0, bits = 0;
       std::sscanf(emu, "%d,%d", &mode, &bits);
@@ -955,7 +953,11 @@ void GtoMgpu::giao_nuclei(const NuclearShielding& task) {
   const int g = ngpu();
   threads_->run([&](int r) {
     auto& rk = *ranks_[r];
-    task.contract(*rk.dev, rk.orb, rk.rys, rk.d_mat, i64(task.natm) * r / g, i64(task.natm) * (r + 1) / g);
+    ArenaScope sc(rk.dev->arena());
+    auto local = task;
+    // Even ranks without nuclei must participate in the factor broadcast.
+    if (task.factors) local.factors = rk.factor(task.factors, 4LL * nao() * task.nocc, Memory::Root);
+    local.contract(*rk.dev, rk.orb, rk.rys, rk.d_mat, i64(task.natm) * r / g, i64(task.natm) * (r + 1) / g);
   });
 }
 
@@ -1149,8 +1151,8 @@ void GtoMgpu::set_grid(const std::vector<double>& points, const std::vector<doub
     GtoMgpuRank& rk = *ranks_[r];
     rk.grid.reset();
     if (!rpts[r].empty()) {
-      rk.grid = std::make_unique<GtoGrid>(*rk.dev, orb_h_.shells, orb_h_.exps, orb_h_.coefs, orb_h_.c2s, nao, centres,
-                                          rpts[r], block, &chunks[r], rk.orb.c2s);
+      rk.grid = std::make_unique<GtoGrid>(*rk.dev, orb_h_.shells, orb_h_.exps, orb_h_.coefs, rk.orb.c2s, nao, centres,
+                                          rpts[r], block, &chunks[r]);
     }
   });
 }
@@ -1271,7 +1273,7 @@ std::vector<double> GtoMgpu::snk_set_grid(const std::vector<double>& points, int
     rk.snk.reset();
     rk.cosx_points = static_cast<int>(rpts[r].size() / 4);
     if (!rpts[r].empty()) {
-      rk.snk = std::make_unique<GtoSnK>(*rk.dev, orb_h_.shells, orb_h_.exps, orb_h_.coefs, orb_h_.c2s, ns, rpts[r],
+      rk.snk = std::make_unique<GtoSnK>(*rk.dev, orb_h_.shells, orb_h_.exps, orb_h_.coefs, rk.orb.c2s, ns, rpts[r],
                                         block);
       rk.snk->set_single(single_);
       overlap[r] = rk.snk->numerical_overlap();

@@ -301,15 +301,14 @@ std::vector<std::pair<int, int>> grid_chunks(int n, int ranks, int block, const 
 }
 
 GtoGrid::GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vector<double>& exps,
-                 const std::vector<double>& coefs, const std::vector<double>& c2s, int nao,
+                 const std::vector<double>& coefs, const double* c2s, int nao,
                  const std::vector<double>& centres, const std::vector<double>& points, int block,
-                 const std::vector<std::pair<int, int>>* ranges, const double* device_c2s, const int* order)
+                 const std::vector<std::pair<int, int>>* ranges, const int* order)
     : dev_(dev), nshell_(static_cast<int>(shells.size())), nao_(nao), npoints_(static_cast<int>(points.size() / 4)) {
   for (const Shell& s : shells) {
     LDFT_REQUIRE((s.l + 1) * (s.l + 2) / 2 <= kMaxGridCart, "GtoGrid: orbital l " << s.l << " above 6");
     ncart_ = std::max(ncart_, s.cart + (s.l + 1) * (s.l + 2) / 2);
   }
-  LDFT_REQUIRE(static_cast<i64>(c2s.size()) == static_cast<i64>(ncart_) * nao, "GtoGrid: cart2sph size");
   auto& ar = dev_.arena();
   auto send = [&](const std::vector<double>& h) {
     double* p = ar.alloc<double>(std::max<std::size_t>(h.size(), 1));
@@ -325,13 +324,7 @@ GtoGrid::GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vecto
   dev_.upload(shells_, shells.data(), nshell_ * sizeof(Shell));
   exps_ = send(exps);
   coefs_ = send(coefs);
-  c2s_ = device_c2s;
-  if (!c2s_) {
-    std::vector<double> cm(c2s.size());  // column-major ncart x nao
-    for (int i = 0; i < ncart_; ++i)
-      for (int j = 0; j < nao; ++j) cm[static_cast<i64>(j) * ncart_ + i] = c2s[static_cast<i64>(i) * nao + j];
-    c2s_ = send(cm);
-  }
+  c2s_ = c2s;
   // shells in AO order: running sums of 2l + 1 (Cartesian bases: of the Cartesian counts)
   cartesian_ = (ncart_ == nao);
   std::vector<int> so(nshell_), nsp(nshell_);

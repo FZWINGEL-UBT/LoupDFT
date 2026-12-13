@@ -330,9 +330,8 @@ void extract_sub_c2s(const HostBasis& h, const std::vector<int>& sh_list, const 
     const int ns = is_cart ? nc : 2 * h.shells[s].l + 1;
     const int c0 = h.shells[s].cart, s0 = sh_sph0[s];
     for (int j = 0; j < ns; ++j)
-      for (int i = 0; i < nc; ++i)
-        out[static_cast<std::size_t>(c_off + i) + static_cast<std::size_t>(s_off + j) * nc_sub] =
-            h.c2s[static_cast<std::size_t>(c0 + i) * h.nsph + (s0 + j)];
+      for (int k = h.offsets()[s0 + j]; k < h.offsets()[s0 + j + 1]; ++k)
+        out[c_off + h.rows()[k] - c0 + static_cast<std::size_t>(s_off + j) * nc_sub] = h.val[k];
     c_off += nc;
     s_off += ns;
   }
@@ -345,8 +344,6 @@ GtoLdf::GtoLdf(Device& dev, HostBasis orb, HostBasis aux, double rdom_bohr, doub
       lindep_(lindep) {
   for (const Shell& s : orb_h_.shells) LDFT_REQUIRE(2 * s.l + 1 <= kMaxLPair, "gto_ldf: orbital l " << s.l);
   for (const Shell& s : aux_h_.shells) LDFT_REQUIRE(s.l <= kMaxLAux, "gto_ldf: auxiliary l " << s.l);
-  orb_h_.set_cart_offsets();
-  aux_h_.set_cart_offsets();
   orb_ = upload_basis(dev_, orb_h_);
   aux_ = upload_basis(dev_, aux_h_);
 

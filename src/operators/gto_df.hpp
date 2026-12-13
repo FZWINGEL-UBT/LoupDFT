@@ -29,10 +29,14 @@ struct NuclearShielding;
 struct HostBasis {
   std::vector<Shell> shells;  // cart: offsets filled by the constructor
   std::vector<double> exps, coefs;
-  std::vector<double> c2s;  // ncart x nsph, row-major
+  // Cartesian spans followed by CSC pointers and rows, in the device upload layout.
+  std::vector<int> meta;
+  std::vector<double> val;
   int nsph = 0;
 
-  void set_cart_offsets();
+  void set_transform(const double* c2s, int n);
+  const int* offsets() const { return meta.data() + 2 * nsph; }
+  const int* rows() const { return offsets() + nsph + 1; }
 };
 
 // Screen once per basis, not once per rank. Sorted by total orbital l first.

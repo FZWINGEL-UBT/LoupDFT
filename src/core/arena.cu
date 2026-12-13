@@ -6,7 +6,10 @@
 
 namespace ldft {
 
-Arena::Arena(std::size_t bytes) : cap_(bytes) {
+Arena::Arena(std::size_t bytes) { reserve(bytes); }
+
+void Arena::reserve(std::size_t bytes) {
+  cap_ = bytes;
   LDFT_REQUIRE(bytes > 0, "arena of zero bytes");
   const char* chk = std::getenv("LOUPDFT_ARENA_CHECK");
   checked_ = chk && chk[0] && chk[0] != '0';
@@ -20,6 +23,16 @@ Arena::Arena(std::size_t bytes) : cap_(bytes) {
   void* p = nullptr;
   LDFT_CUDA(gpuMalloc(&p, bytes));
   base_ = static_cast<char*>(p);
+}
+
+// After synchronization. A device retained for its handles must never hold
+// the fit's workspace. Checked allocations keep their normal teardown path.
+bool Arena::discard() noexcept {
+  if (checked_) return false;
+  const auto status = gpuFree(base_);
+  base_ = nullptr;
+  cap_ = top_ = high_ = 0;
+  return status == gpuSuccess;
 }
 
 Arena::~Arena() {

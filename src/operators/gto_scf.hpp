@@ -48,7 +48,7 @@ class GtoScf {
   const Thresholds thresholds_;
   const int recycle_;
   double* basis_ = nullptr;  // last complete eigensystem's orthonormal eigenvectors
-  double residual_, recycle_below_ = 1e-2;
+  double residual_, recycle_below_ = 1e-1;
   int attempts_ = 0, accepted_ = 0;
   // Grid changes and the B Y cache allocate in dev_.arena() *during* a solve.
   // A separate stack lets us free all SCF storage before starting the response.

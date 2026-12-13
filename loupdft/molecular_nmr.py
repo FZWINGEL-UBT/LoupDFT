@@ -610,7 +610,8 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     # preconditioned CG, the three field directions together (A is Hermitian positive definite)
     it = 0
     if device_cg:
-        u, it = mf.fit._cphf(C, e, rhs, hyb, tol, max_cycle, cphf_single, use_cosx)
+        (dia, para), it = mf.fit._cphf(C, e, rhs, hyb, tol, max_cycle, cphf_single, use_cosx,
+                                       left=left, timings=timings)
     elif native and hyb != 0 and rhs.size > 0:
         # CG with single-precision K to a relative residual of 1e-5, then iterative refinement: the residual with
         # double-precision K, its correction again in single precision (two or three double applications instead of
@@ -653,36 +654,41 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
             else:
                 import warnings
                 warnings.warn(f"CPHF not converged in {max_cycle} iterations (residual {res:.1e}, tol {tol:.0e})")
-    timings["cphf"] = timings.get("cphf", 0.0) + (time.perf_counter() - t0)
+    elapsed = time.perf_counter() - t0
+    if device_cg:
+        # The same native call also completed the two timed nuclear stages.
+        elapsed -= timings["response_density"] + timings["assemble"]
+    timings["cphf"] = timings.get("cphf", 0.0) + elapsed
     timings["cphf_iterations"] = it
-    t0 = time.perf_counter()
-    if native:
-        # U_oo = -S1_oo/2. Antisymmetrise both blocks together, with only one AO expansion.
-        a = Cv @ u
-        a *= 2.0
-        a += left
-        t = a @ Co.T
-        d1 = t - t.swapaxes(1, 2)
-        del t
-    else:
-        d1 = d1_of(u) + d1oo
-    timings["response_density"] = time.perf_counter() - t0
-
-    t0 = time.perf_counter()
-    if native:
-        dia, para = mf.fit.giao_nuclei(dm, d1)
-    else:
-        d1h = _host(d1)
-        dia, h01 = atom_terms.result()
-        if h01 is not None:
-            para = np.einsum("ayuv,xvu->axy", h01, d1h, optimize=True)
+    if not device_cg:
+        t0 = time.perf_counter()
+        if native:
+            # U_oo = -S1_oo/2. Antisymmetrise both blocks together, with only one AO expansion.
+            a = Cv @ u
+            a *= 2.0
+            a += left
+            t = a @ Co.T
+            d1 = t - t.swapaxes(1, 2)
+            del t
         else:
-            para = np.zeros((mol.natm, 3, 3))
-            for a in range(mol.natm):
-                with mol.with_rinv_origin(mol.atom_coord(a)):
-                    h01a = mol.intor("int1e_prinvxp", 3, hermi=2)
-                    para[a] = np.einsum("yuv,xvu->xy", h01a, d1h)
-    timings["assemble"] = time.perf_counter() - t0
+            d1 = d1_of(u) + d1oo
+        timings["response_density"] = time.perf_counter() - t0
+
+        t0 = time.perf_counter()
+        if native:
+            dia, para = mf.fit.giao_nuclei(dm, d1)
+        else:
+            d1h = _host(d1)
+            dia, h01 = atom_terms.result()
+            if h01 is not None:
+                para = np.einsum("ayuv,xvu->axy", h01, d1h, optimize=True)
+            else:
+                para = np.zeros((mol.natm, 3, 3))
+                for a in range(mol.natm):
+                    with mol.with_rinv_origin(mol.atom_coord(a)):
+                        h01a = mol.intor("int1e_prinvxp", 3, hermi=2)
+                        para[a] = np.einsum("yuv,xvu->xy", h01a, d1h)
+        timings["assemble"] = time.perf_counter() - t0
     timings["total"] = time.perf_counter() - t_all
     ppm = ALPHA ** 2 * 1e6
     out = (dia + para) * ppm

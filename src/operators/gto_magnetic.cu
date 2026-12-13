@@ -7,6 +7,7 @@
 #include <cmath>
 
 #include "core/parallel_for.cuh"
+#include "numerics/blas.hpp"
 #include "numerics/gto_rys.cuh"
 #include "operators/gto_ldf.hpp"
 
@@ -17,7 +18,7 @@ namespace {
 // spherical columns for a shell are contiguous even for general contractions.
 struct Span { int start, count; };
 
-void to_cart(Device& dev, const GtoDf::DevBasis& orb, double* buf, const double* dm, const double* d1, double* cart) {
+void to_cart(Device& dev, const GtoDf::DevBasis& orb, double* buf, const NuclearShielding& task, double* cart) {
   ArenaScope sc(dev.arena());
   const i64 n = orb.nsph, nc = orb.ncart;
   Span* span = dev.arena().alloc<Span>(nc);
@@ -30,9 +31,33 @@ void to_cart(Device& dev, const GtoDf::DevBasis& orb, double* buf, const double*
     while (k < n && first[k] == first[j]) ++k;
     for (int i = 0; i < count[j]; ++i) span[first[j] + i] = {int(j), int(k - j)};
   });
+  if (task.factors) {
+    // Transform occupied columns, not square densities. Stack Co and all
+    // A = 2 Cv U - Co S1_oo in row-major order for a single product.
+    const int occ = task.nocc;
+    const i64 block = nc * occ;
+    const double* factors = task.factors;
+    double* x = 4 * block <= n * n ? buf : dev.arena().alloc<double>(4 * block);
+    parallel_for(dev, 4 * block, [=] __device__(i64 idx) {
+      const i64 f = idx / block, o = idx % occ;
+      const i64 u = (idx % block) / occ;
+      const Span s = span[u];
+      double a = 0;
+      for (int i = s.start; i < s.start + s.count; ++i) {
+        const i64 j = f ? (f * n + i) * occ + o : o * n + i;
+        a += factors[j] * t[u + nc * i];
+      }
+      x[idx] = a;
+    });
+    // Column-major output is the transpose of the row-major density.
+    // The kernel takes the difference of the two triangles, so 2 A Co^T
+    // gives exactly the contraction of D1 = A Co^T - Co A^T.
+    gemm_batched(dev, 'T', 'N', nc, 4 * nc, occ, 2.0, x, occ, 0, x, occ, 0, 0.0, cart, nc, 0, 1);
+    return;
+  }
   double* tmp = dev.arena().alloc<double>(n * nc);
   for (int f = 0; f < 4; ++f) {
-    dev.upload(buf, f ? d1 + (f - 1) * n * n : dm, n * n * sizeof(double));
+    dev.upload(buf, f ? task.d1 + (f - 1) * n * n : task.dm, n * n * sizeof(double));
     parallel_for(dev, n * nc, [=] __device__(i64 idx) {
       const i64 v = idx / nc, u = idx % nc;
       const Span s = span[u];
@@ -212,7 +237,7 @@ void NuclearShielding::contract(Device& dev, const GtoDf::DevBasis& orb, const d
   auto& ar = dev.arena();
   ArenaScope sc(ar);
   double* cart = ar.alloc<double>(4LL * orb.ncart * orb.ncart);
-  to_cart(dev, orb, d_mat, dm, d1, cart);
+  to_cart(dev, orb, d_mat, *this, cart);
   const int nr = (2 * lmax + 3) / 2 + 1;
   const int pitch = nr * (2 + 3 * (lmax + 1) * (lmax + 3));
   const int batch = std::min(128, end - begin);
@@ -225,6 +250,9 @@ void NuclearShielding::contract(Device& dev, const GtoDf::DevBasis& orb, const d
   for (int a = begin; a < end; a += batch) {
     const int count = std::min(batch, end - a);
     dev.upload(xyz, centres + 3 * a, 3 * count * sizeof(double));
+    // The synchronous upload already waits for the density. Only the owner
+    // of atom zero records the boundary, even when some ranks have no atoms.
+    if (a == 0 && contraction_start) *contraction_start = std::chrono::steady_clock::now();
     magnetic_kernel<<<dim3(blocks, count), 32 * kWarps, kWarps * pitch * sizeof(double), dev.stream()>>>(
         orb, rys, xyz, zeta, cart, pitch, partial);
     LDFT_CUDA(gpuGetLastError());

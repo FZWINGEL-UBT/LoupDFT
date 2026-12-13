@@ -317,43 +317,27 @@ void GtoDf::pack_block_into(const double* full, int pb, double* out) {
   });
 }
 
-void HostBasis::set_cart_offsets() {
-  int offset = 0;
+// Capture only the nonzeros within each shell. The caller owns the dense
+// matrix only until construction returns. All ranks use the same encoding.
+void HostBasis::set_transform(const double* c2s, int n) {
+  nsph = n;
+  int total = 0;
   for (Shell& s : shells) {
-    s.cart = offset;
-    offset += ncart(s.l);
+    s.cart = total;
+    total += ncart(s.l);
   }
-}
-
-GtoDf::DevBasis upload_basis(Device& dev, const HostBasis& h) {
-  GtoDf::DevBasis d;
-  d.nshell = static_cast<int>(h.shells.size());
-  if (d.nshell) d.ncart = h.shells.back().cart + ncart(h.shells.back().l);
-  d.nsph = h.nsph;
-  LDFT_REQUIRE(static_cast<i64>(h.c2s.size()) == static_cast<i64>(d.ncart) * d.nsph,
-               "gto: cart2sph of " << h.c2s.size() << " for " << d.ncart << " x " << d.nsph);
-  auto& ar = dev.arena();
-  // Each transform is block diagonal by shell. Transfer its nonzeros only,
-  // even when a later dense metric or magnetic product needs the whole matrix.
-  d.c2s = ar.alloc<double>(h.c2s.size());
-  dev.zero(d.c2s, h.c2s.size() * sizeof(double));
-
-  // One upload for the shell spans, sparse column offsets and Cartesian row indices.
-  const bool cart = d.nsph == d.ncart;
-  const i64 n = d.nsph;
-  std::vector<int> meta(3 * n + 1);
-  std::vector<double> val;
-  meta.reserve(4 * n + 1);
+  meta.reserve(4LL * n + 1);
+  meta.resize(3LL * n + 1);
   val.reserve(n);
   int j = 0;
-  for (const Shell& s : h.shells) {
-    const int nc = ncart(s.l), np = cart ? nc : 2 * s.l + 1;
+  for (const Shell& s : shells) {
+    const int nc = ncart(s.l), np = n == total ? nc : 2 * s.l + 1;
     LDFT_REQUIRE(j + np <= n, "gto: more spherical functions in the shells than in cart2sph");
     for (int end = j + np; j < end; ++j) {
       meta[j] = s.cart;
       meta[n + j] = nc;
       for (int c = s.cart; c < s.cart + nc; ++c) {
-        const double t = h.c2s[c * n + j];
+        const double t = c2s[i64(c) * n + j];
         if (t == 0.0) continue;
         meta.push_back(c);
         val.push_back(t);
@@ -362,13 +346,23 @@ GtoDf::DevBasis upload_basis(Device& dev, const HostBasis& h) {
     }
   }
   LDFT_REQUIRE(j == n, "gto: " << j << " spherical functions in the shells, " << n << " in cart2sph");
-  d.sph_start = ar.alloc<int>(meta.size());
+}
+
+GtoDf::DevBasis upload_basis(Device& dev, const HostBasis& h) {
+  GtoDf::DevBasis d;
+  d.nshell = static_cast<int>(h.shells.size());
+  if (d.nshell) d.ncart = h.shells.back().cart + ncart(h.shells.back().l);
+  d.nsph = h.nsph;
+  const i64 n = d.nsph;
+  auto& ar = dev.arena();
+  d.c2s = ar.alloc_zero<double>(n * d.ncart);
+  d.sph_start = ar.alloc<int>(h.meta.size());
   d.sph_cnt = d.sph_start + n;
   d.sph_off = d.sph_cnt + n;
   d.sph_row = d.sph_off + n + 1;
-  d.sph_val = ar.alloc<double>(val.size());
-  dev.upload(d.sph_start, meta.data(), meta.size() * sizeof(int));
-  dev.upload(d.sph_val, val.data(), val.size() * sizeof(double));
+  d.sph_val = ar.alloc<double>(h.val.size());
+  dev.upload(d.sph_start, h.meta.data(), h.meta.size() * sizeof(int));
+  dev.upload(d.sph_val, h.val.data(), h.val.size() * sizeof(double));
   const int *off = d.sph_off, *row = d.sph_row;
   const double* v = d.sph_val;
   double* t = d.c2s;
@@ -451,8 +445,6 @@ GtoDf::GtoDf(Device& dev, HostBasis orb, HostBasis aux, double omega)
     : dev_(dev), orb_h_(std::move(orb)), aux_h_(std::move(aux)), omega_(omega) {
   for (const Shell& s : orb_h_.shells) LDFT_REQUIRE(2 * s.l + 1 <= kMaxLPair, "gto: orbital l " << s.l);
   for (const Shell& s : aux_h_.shells) LDFT_REQUIRE(s.l <= kMaxLAux, "gto: auxiliary l " << s.l);
-  orb_h_.set_cart_offsets();
-  aux_h_.set_cart_offsets();
   orb_ = upload_basis(dev_, orb_h_);
   aux_ = upload_basis(dev_, aux_h_);
   naux_eff_ = aux_.nsph;

@@ -25,7 +25,7 @@ void product(Device& dev, char ta, char tb, int m, int n, int k, const double* a
 
 // Two extra square products and a short series of n x n by n x occ
 // products: prefer the library for tiny, heavily occupied or slow-FP64 cases.
-// LOUPDFT_GTO_RECYCLE=0: dense; 1: also try on slow FP64; 2: also report hits.
+// LOUPDFT_GTO_RECYCLE=0: dense; 1: also try on slow FP64; 2: also report decisions.
 int recycle_mode(const Device& dev, int n, int occ) {
   if (n < 256 || 8LL * occ > n || dev.gemm_emulation_mode()) return 0;
   if (const char* e = std::getenv("LOUPDFT_GTO_RECYCLE")) return std::atoi(e);
@@ -300,30 +300,82 @@ const double* GtoScf::recycled_occupied() {
   // B + D T - T (A + B^T T) = 0 (Makarov, Schmitz & Seelmann,
   // https://arxiv.org/abs/1307.6439, §2.1). Block Jacobi with diagonal
   // denominators; the floor only conditions the iteration, not the Fock.
-  double* inv = c_;
+  const i64 v = n - m, d0 = i64(m) * (n + 1);
+  const double tol = std::min(1e-11, 1e-3 * thresholds_.residual);
+  const double* cond = metrics_ + 5;
+  double *inv = c_, *norms = eps_;  // eigenvalues not needed until finish()
   parallel_for(dev_, no_, [=] __device__(i64 i) {
     const i64 a = i % n, j = i / n;
     if (a < m) {
       z[i] = double(a == j);
+      if (!i) {
+        norms[4] = h[d0] - h[d0 - n - 1];
+        norms[5] = sqrt(cond[0]) * cond[1];
+      }
     } else {
       inv[i] = 1.0 / fmax(1e-3, h[a * (n + 1)] - h[j * (n + 1)]);
       z[i] = -h[i] * inv[i];
     }
   });
-  for (int step = 0; step < 7; ++step) {
+
+  // One checkpoint, not a sync per sweep. Estimate contraction over three
+  // updates to budget the remaining skinny products. Neither the estimate
+  // nor the diagonal gap here can qualify a solution for acceptance.
+  ++attempts_;
+  int steps = 4, polar_steps = 3;
+  for (int step = 0; step < steps; ++step) {
     product(dev_, 'N', 'N', n, m, n, h, z, hz);
     // The top m rows of H Z are A + B^T T (leading dimension n).
     gemm_batched(dev_, 'N', 'N', n, m, m, 1.0, z, n, 0, hz, n, 0, 0.0, work, n, 0, 1);
-    parallel_for(dev_, no_, [=] __device__(i64 i) {
-      if (i % n >= m) z[i] -= (hz[i] - work[i]) * inv[i];
-    });
+    if (step != 0 && step != 3) {
+      parallel_for(dev_, no_, [=] __device__(i64 i) {
+        if (i % n >= m) z[i] -= (hz[i] - work[i]) * inv[i];
+      });
+      continue;
+    }
+    reduce_rows_tiled_k<2>(dev_, 1, no_, [=] __device__(i64, i64 i, double* a) {
+      if (i % n >= m) {
+        const double r = hz[i] - work[i];
+        z[i] -= r * inv[i];
+        a[0] += r * r;
+        a[1] += z[i] * z[i];
+      }
+    }, norms + (step == 0 ? 0 : 2));
+    if (step == 0) continue;
+
+    double sample[6];
+    dev_.download(sample, norms, sizeof(sample));
+    const double r1 = std::sqrt(sample[0]), r4 = std::sqrt(sample[2]), gap = sample[4];
+    const double target = 0.1 * gap * tol;
+    const bool overlap = sample[5] < 1e10;
+    const char* reject = !overlap ? "overlap"
+                         : !std::isfinite(r1 + r4 + sample[1] + sample[3] + gap) ? "nonfinite"
+                         : gap <= 1e-3 ? "frontier"
+                         : r4 > target && r4 >= r1 ? "stalled"
+                         : nullptr;
+    if (reject) {
+      // Refresh Q now. Back off on stalled SCF; S is fixed, so never retry bad overlap.
+      recycle_below_ = overlap ? 0.5 * residual_ : 0.0;
+      if (recycle_ == 2)
+        std::fprintf(stderr, "GTO SCF recycle: %s scf=%.3g diag_gap=%.3g graph=%.3g->%.3g cond=%.3g\n",
+                     reject, residual_, gap, r1, r4, sample[5]);
+      return nullptr;
+    }
+    if (r4 > target) {
+      // r4 precedes update four. Leave margin for the slowest mode taking over.
+      const double rate = std::max(0.02, 1.15 * std::cbrt(r4 / r1));
+      for (double r = r4 * rate; r > target && steps < 20; r *= rate) ++steps;
+    }
+    // Before mapping by Q, ||Z^T Z - I||_2 <= ||T||_F^2. The polar
+    // iteration squares small defects; remeasure in the original frame.
+    polar_steps = sample[3] < 5e-4 ? 2 : sample[3] < 0.025 ? 3 : 4;
   }
 
   // Back to the original orthonormal frame. Newton-Schulz polar steps
   // avoid a factorization/synchronization; verify orthogonality below.
   product(dev_, 'N', 'N', n, m, n, basis_, z, hz);
   std::swap(z, hz);
-  for (int step = 0; step < 3; ++step) {
+  for (int step = 0; step < polar_steps; ++step) {
     product(dev_, 'T', 'N', m, m, n, z, z, gram);
     parallel_for(dev_, mm, [=] __device__(i64 i) {
       gram[i] = (i % (m + 1) == 0 ? 1.5 : 0.0) - 0.5 * gram[i];
@@ -331,25 +383,35 @@ const double* GtoScf::recycled_occupied() {
     product(dev_, 'N', 'N', n, m, m, z, gram, hz);
     std::swap(z, hz);
   }
-  double *e = c_, *norms = eps_;  // eigenvalues not needed until finish()
+  double* e = c_;
   product(dev_, 'T', 'N', m, m, n, z, z, gram);
   product(dev_, 'N', 'N', n, m, n, f, z, hz);
   product(dev_, 'T', 'N', m, m, n, z, hz, e);
   product(dev_, 'N', 'N', n, m, m, z, e, hz, -1.0, 1.0);
 
-  // Interlacing: lambda_{m+1}(F) >= lambda_min(D). Bound D from below
-  // and E = Z^T F Z from above by anchoring at their frontier diagonals.
-  // Discard only the favorable diagonal part in each *bound*, then use
-  // the Frobenius norm. This catches level crossings even for zero residual.
-  const i64 v = n - m, d0 = i64(m) * (n + 1);
-  reduce_rows_tiled_k<1>(dev_, 1, v * v, [=] __device__(i64, i64 i, double* a) {
-    double d = h[d0 + i % v + (i / v) * n];
-    if (i % (v + 1) == 0) {
+  // Interlacing: lambda_{m+1}(F) >= lambda_min(D). Bound both M = D
+  // and M = -E from below, with frontier diagonal b and trial gap g.
+  // P_ii = 1 + max(M_ii - b, 0)/g. Write M = b I + g(P-I) + R.
+  // If L = ||P^(-1/2) R P^(-1/2)||_F < g, then M >= (b-L) I
+  // since R >= -L P. A positive certified gap g-L_D-L_E implies both
+  // inequalities. Deep core and high virtual states no longer contribute
+  // at full weight; unfavorable diagonal shifts still count in full.
+  double *weight = work, *rows = c_ + mm;
+  parallel_for(dev_, n, [=] __device__(i64 i) {
+    const double g = h[d0] - e[mm - 1];
+    const double offset = i < m ? e[mm - 1] - e[i * (m + 1)] : h[i * (n + 1)] - h[d0];
+    if (!i) norms[4] = g;
+    weight[i] = g > 0 && offset > 0 ? g / (g + offset) : 1.0;
+  });
+  reduce_rows(dev_, v, v, [=] __device__(i64 j, i64 i) {
+    double d = h[d0 + i + j * n];
+    if (i == j) {
       d -= h[d0];
       if (d > 0) d = 0;
     }
-    a[0] += d * d;
-  }, norms);
+    return d * d * weight[m + i] * weight[m + j];
+  }, rows);
+  reduce_rows(dev_, 1, v, [=] __device__(i64, i64 i) { return rows[i]; }, norms);
   reduce_rows_tiled_k<2>(dev_, 1, mm, [=] __device__(i64, i64 i, double* a) {
     const bool diag = i % (m + 1) == 0;
     double b = e[i];
@@ -358,7 +420,7 @@ const double* GtoScf::recycled_occupied() {
       if (b < 0) b = 0;
     }
     const double g = gram[i] - double(diag);
-    a[0] += b * b;
+    a[0] += b * b * weight[i % m] * weight[i / m];
     a[1] += g * g;
   }, norms + 1);
   reduce_rows_tiled_k<1>(dev_, 1, no_, [=] __device__(i64, i64 i, double* a) {
@@ -367,20 +429,20 @@ const double* GtoScf::recycled_occupied() {
 
   // Davis-Kahan residual bound on the occupied subspace (SIAM J.
   // Numer. Anal. 7, 1-46, 1970). This is an inner-solve gate only.
-  const double tol = std::min(1e-11, 1e-3 * thresholds_.residual);
-  const double* cond = metrics_ + 5;
-  parallel_for(dev_, 1, [=] __device__(i64) {
-    const double gap = h[d0] - sqrt(norms[0]) - e[mm - 1] - sqrt(norms[1]);
-    const bool ok = isfinite(gap) && gap > 1e-3 && sqrt(norms[2]) < 1e-12 && sqrt(norms[3]) < gap * tol;
-    norms[0] = sqrt(cond[0]) * cond[1] < 1e10 ? double(ok) : -1.0;
-  });
-  // One scalar in place of the dense solver's info; no per-sweep readbacks.
-  double status;
-  dev_.download(&status, norms, sizeof(status));
-  ++attempts_;
-  if (status != 1.0) {
-    // Refresh Q now. Avoid repeatedly speculating on a stalled SCF.
-    recycle_below_ = status < 0 ? 0.0 : 0.5 * residual_;
+  double result[5];
+  dev_.download(result, norms, sizeof(result));
+  const double gap = result[4] - std::sqrt(result[0]) - std::sqrt(result[1]);
+  const double orth = std::sqrt(result[2]), residual = std::sqrt(result[3]);
+  const char* reject = !std::isfinite(gap + orth + residual) ? "nonfinite"
+                       : gap <= 1e-3 ? "gap"
+                       : orth >= 1e-12 ? "orthogonality"
+                       : !(residual < gap * tol) ? "residual"
+                       : nullptr;
+  if (recycle_ == 2)
+    std::fprintf(stderr, "GTO SCF recycle: %s scf=%.3g steps=%d polar=%d gap=%.3g orth=%.3g residual=%.3g limit=%.3g\n",
+                 reject ? reject : "accepted", residual_, steps, polar_steps, gap, orth, residual, gap * tol);
+  if (reject) {
+    recycle_below_ = 0.5 * residual_;
     return nullptr;
   }
   ++accepted_;
@@ -395,7 +457,10 @@ void GtoScf::diagonalize(int columns) {
   product(dev_, 'N', 'N', n, n, n, c_, orth_, scratch_);
   product(dev_, 'T', 'N', n, n, n, orth_, scratch_, f_);
   const bool intermediate = basis_ && columns < n;
-  const double* z = intermediate && residual_ < recycle_below_ ? recycled_occupied() : nullptr;
+  const bool attempt = intermediate && residual_ < recycle_below_;
+  if (recycle_ == 2 && intermediate && !attempt && std::isfinite(residual_))
+    std::fprintf(stderr, "GTO SCF recycle: dense scf=%.3g threshold=%.3g\n", residual_, recycle_below_);
+  const double* z = attempt ? recycled_occupied() : nullptr;
   if (!z) {
     dense_solver::syevd_real(dev_, f_, n, eps_);
     z = f_;

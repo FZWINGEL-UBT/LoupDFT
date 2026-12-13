@@ -28,7 +28,7 @@ using namespace ldft;
 struct ldft_gto {
   int ordinal = -1;
   int grid_points = 0, cosx_points = 0;
-  std::unique_ptr<Device> dev;
+  std::unique_ptr<Device, Device::ReleaseTransient> dev;
   std::unique_ptr<gto::GtoDf> df;
   std::unique_ptr<gto::GtoLdf> ldf;
   std::unique_ptr<gto::GtoGrid> grid;
@@ -87,10 +87,7 @@ gto::HostBasis host_basis(int nshell, const int* si, const double* sd, const dou
   }
   h.exps.assign(exps, exps + np);
   h.coefs.assign(coefs, coefs + np);
-  int nc = 0;
-  for (const auto& x : h.shells) nc += (x.l + 1) * (x.l + 2) / 2;
-  h.c2s.assign(c2s, c2s + static_cast<std::size_t>(nc) * nsph);
-  h.nsph = nsph;
+  h.set_transform(c2s, nsph);
   return h;
 }
 
@@ -114,7 +111,7 @@ int ldft_gto_create_rs_on(int gpu, int nshell, const int* shell_int, const doubl
     LDFT_REQUIRE(gpu >= -1, "gto: invalid GPU ordinal");
     OnGpu bind(gpu);
     auto g = std::make_unique<ldft_gto>();
-    g->dev = std::make_unique<Device>(static_cast<std::size_t>(arena_gib * (1ULL << 30)));
+    g->dev.reset(Device::acquire(static_cast<std::size_t>(arena_gib * (1ULL << 30)), true));
     g->ordinal = g->dev->id();
     if (const char* emu = std::getenv("LOUPDFT_GTO_GEMM_EMU")) {
       int mode = 0, bits = 0;
@@ -123,11 +120,6 @@ int ldft_gto_create_rs_on(int gpu, int nshell, const int* shell_int, const doubl
       if (mode == 3) g->dev->calibrate_gemm_emulation();
     }
     g->orb = host_basis(nshell, shell_int, shell_dbl, exps, coefs, c2s, nao);
-    int nc = 0;
-    for (auto& x : g->orb.shells) {
-      x.cart = nc;
-      nc += (x.l + 1) * (x.l + 2) / 2;
-    }
     g->df = std::make_unique<gto::GtoDf>(*g->dev, g->orb,
                                          host_basis(nauxshell, aux_int, aux_dbl, aux_exps, aux_coefs, aux_c2s, naux),
                                          omega);
@@ -145,7 +137,7 @@ int ldft_gto_create_local(int nshell, const int* shell_int, const double* shell_
                           double lindep, ldft_gto** out) {
   return ldft::guarded([&] {
     auto g = std::make_unique<ldft_gto>();
-    g->dev = std::make_unique<Device>(static_cast<std::size_t>(arena_gib * (1ULL << 30)));
+    g->dev.reset(Device::acquire(static_cast<std::size_t>(arena_gib * (1ULL << 30)), true));
     g->ordinal = g->dev->id();
     if (const char* emu = std::getenv("LOUPDFT_GTO_GEMM_EMU")) {
       int mode = 0, bits = 0;
@@ -154,11 +146,6 @@ int ldft_gto_create_local(int nshell, const int* shell_int, const double* shell_
       if (mode == 3) g->dev->calibrate_gemm_emulation();
     }
     g->orb = host_basis(nshell, shell_int, shell_dbl, exps, coefs, c2s, nao);
-    int nc = 0;
-    for (auto& x : g->orb.shells) {
-      x.cart = nc;
-      nc += (x.l + 1) * (x.l + 2) / 2;
-    }
     const double rd = rdom_bohr > 0.0 ? rdom_bohr : gto::GtoLdf::kDefaultRdomBohr;
     const double pc = pair_cut > 0.0 ? pair_cut : gto::GtoLdf::kDefaultPairCut;
     const double ld = lindep > 0.0 ? lindep : gto::GtoLdf::kDefaultLindep;
@@ -187,11 +174,6 @@ int ldft_gto_create_mgpu(int nshell, const int* shell_int, const double* shell_d
   return ldft::guarded([&] {
     auto g = std::make_unique<ldft_gto>();
     g->orb = host_basis(nshell, shell_int, shell_dbl, exps, coefs, c2s, nao);
-    int nc = 0;
-    for (auto& x : g->orb.shells) {
-      x.cart = nc;
-      nc += (x.l + 1) * (x.l + 2) / 2;
-    }
     std::vector<int> ids = parse_gpu_list(gpus ? gpus : "");
     g->mgpu = std::make_unique<gto::GtoMgpu>(
         std::move(ids), g->orb, host_basis(nauxshell, aux_int, aux_dbl, aux_exps, aux_coefs, aux_c2s, naux), arena_gib);
@@ -641,10 +623,10 @@ int ldft_gto_set_grid_ordered(ldft_gto* g, int npoints, const double* points, co
     const int nao = g->orb.nsph;
     g->grid_points = npoints;
     g->grid.reset();
-    g->grid = std::make_unique<gto::GtoGrid>(*g->dev, g->orb.shells, g->orb.exps, g->orb.coefs, g->orb.c2s, nao,
+    const double* c2s = g->df ? g->df->orbital_c2s() : g->ldf->orbital_c2s();
+    g->grid = std::make_unique<gto::GtoGrid>(*g->dev, g->orb.shells, g->orb.exps, g->orb.coefs, c2s, nao,
                                              std::vector<double>(centres, centres + 3LL * nao),
-                                             std::vector<double>(points, points + 4LL * npoints), block, nullptr,
-                                             g->df ? g->df->orbital_c2s() : nullptr, order);
+                                             std::vector<double>(points, points + 4LL * npoints), block, nullptr, order);
   });
 }
 
@@ -768,17 +750,17 @@ int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, con
   });
 }
 
+static void giao_nuclei(ldft_gto* g, gto::NuclearShielding task) {
+  LDFT_REQUIRE(task.natm > 0 && task.zeta >= 0, "gto: invalid GIAO nuclear probes");
+  for (const auto& s : g->orb.shells) task.lmax = std::max(task.lmax, s.l);
+  if (g->mgpu) g->mgpu->giao_nuclei(task);
+  else if (g->ldf) g->ldf->giao_nuclei(task, g->d_mat);
+  else g->df->giao_nuclei(task, g->d_mat);
+}
+
 int ldft_gto_giao_nuclei(ldft_gto* g, int natm, const double* centres, double zeta, const double* dm,
                          const double* d1, double* out) {
-  return guarded_on(g, [&] {
-    LDFT_REQUIRE(natm > 0 && zeta >= 0, "gto: invalid GIAO nuclear probes");
-    int lmax = 0;
-    for (const auto& s : g->orb.shells) lmax = std::max(lmax, s.l);
-    const gto::NuclearShielding task{natm, lmax, zeta, centres, dm, d1, out};
-    if (g->mgpu) g->mgpu->giao_nuclei(task);
-    else if (g->ldf) g->ldf->giao_nuclei(task, g->d_mat);
-    else g->df->giao_nuclei(task, g->d_mat);
-  });
+  return guarded_on(g, [&] { giao_nuclei(g, {natm, 0, zeta, centres, dm, d1, out}); });
 }
 
 static int giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres, double* vj,
@@ -823,9 +805,10 @@ int ldft_gto_giao_jk_cache(ldft_gto* g, const double* co, int nocc, const double
   return giao_jk(g, co, nocc, d, centres, vj, vk, true);
 }
 
-int ldft_gto_cphf(ldft_gto* g, int nocc, const double* c, const double* energy, const double* rhs,
-                  double hybrid, double tol, int max_cycle, int single, int cosx, double* u,
-                  int* iterations, double* relative) {
+static int cphf(ldft_gto* g, int nocc, const double* c, const double* energy, const double* rhs,
+                double hybrid, double tol, int max_cycle, int single, int cosx, double* u,
+                int* iterations, double* relative, const double* left, gto::NuclearShielding* nuclei,
+                double* timings) {
   return guarded_on(g, [&] {
     using Group = gto::GtoMgpu;
     const int n = g->orb.nsph;
@@ -838,9 +821,12 @@ int ldft_gto_cphf(ldft_gto* g, int nocc, const double* c, const double* energy, 
     auto& ar = dev.arena();
     ArenaScope scope(ar);
     const i64 nn = i64(n) * n, count = 3LL * (n - nocc) * nocc;
+    // After CG reuse the RHS allocation for the four occupied factors.
+    const i64 no = i64(n) * nocc;
+    double* dr = ar.alloc<double>(nuclei ? 4 * no : count);
+    const auto scratch = ar.mark();
     double* dc = g->mgpu ? ar.alloc<double>(nn) : g->d_mat;
     double* de = ar.alloc<double>(n);
-    double* dr = ar.alloc<double>(count);
     double* du = ar.alloc<double>(count);
     dev.upload(dc, c, nn * sizeof(double));
     dev.upload(de, energy, n * sizeof(double));
@@ -871,8 +857,44 @@ int ldft_gto_cphf(ldft_gto* g, int nocc, const double* c, const double* energy, 
       throw;
     }
     g->operators().set_single(g->single);
-    dev.download(u, du, count * sizeof(double));
+    if (!nuclei) {
+      dev.download(u, du, count * sizeof(double));
+      return;
+    }
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    Clock::time_point contraction;
+    // Preserve Co and form A^T = 2 U^T Cv^T + left^T in the host's
+    // row-major layout. Neither U nor any AO density has to cross the bus.
+    dev.upload(dr + no, left, 3 * no * sizeof(double));
+    dev.copy(dr, dc, no * sizeof(double));
+    gemm_batched(dev, 'T', 'T', nocc, n, n - nocc, 2.0, du, n - nocc, count / 3, dc + no, n, 0,
+                 1.0, dr + no, nocc, no, 3);
+    ar.release(scratch);
+    nuclei->factors = dr;
+    if (timings) nuclei->contraction_start = &contraction;
+    giao_nuclei(g, *nuclei);
+    if (timings) {
+      timings[0] = std::chrono::duration<double>(contraction - start).count();
+      timings[1] = std::chrono::duration<double>(Clock::now() - contraction).count();
+    }
   });
+}
+
+int ldft_gto_cphf(ldft_gto* g, int nocc, const double* c, const double* energy, const double* rhs,
+                  double hybrid, double tol, int max_cycle, int single, int cosx, double* u,
+                  int* iterations, double* relative) {
+  return cphf(g, nocc, c, energy, rhs, hybrid, tol, max_cycle, single, cosx, u, iterations, relative,
+              nullptr, nullptr, nullptr);
+}
+
+int ldft_gto_cphf_nuclei(ldft_gto* g, int nocc, const double* c, const double* energy, const double* rhs,
+                         double hybrid, double tol, int max_cycle, int single, int cosx, const double* left,
+                         int natm, const double* centres, double zeta, double* out, int* iterations,
+                         double* relative, double* timings) {
+  gto::NuclearShielding nuclei{natm, 0, zeta, centres, nullptr, nullptr, out, nocc};
+  return cphf(g, nocc, c, energy, rhs, hybrid, tol, max_cycle, single, cosx, nullptr, iterations, relative,
+              left, &nuclei, timings);
 }
 
 int ldft_gto_grad_jk(ldft_gto* g, const double* x, int ncol, double hyb, double* h_ao, double* h_aux) {
@@ -932,7 +954,8 @@ int ldft_gto_snk_set_grid(ldft_gto* g, int npoints, const double* points, int bl
     const int nao = g->orb.nsph;
     g->cosx_points = npoints;
     g->snk.reset();
-    g->snk = std::make_unique<gto::GtoSnK>(*g->dev, g->orb.shells, g->orb.exps, g->orb.coefs, g->orb.c2s, nao,
+    const double* c2s = g->df ? g->df->orbital_c2s() : g->ldf->orbital_c2s();
+    g->snk = std::make_unique<gto::GtoSnK>(*g->dev, g->orb.shells, g->orb.exps, g->orb.coefs, c2s, nao,
                                            std::vector<double>(points, points + 4LL * npoints), block);
     g->snk->set_single(g->single);
     const std::vector<double> sn = g->snk->numerical_overlap();

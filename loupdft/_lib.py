@@ -74,7 +74,7 @@ def release_cached_devices() -> int:
 
 
 def cached_devices() -> int:
-    """How many freed systems' devices the process keeps for reuse."""
+    """Number of idle devices, including molecular handles kept without their arenas."""
     return int(lib().ldft_cached_devices())
 
 

@@ -229,7 +229,6 @@ class DensityFit:
         if (mode != "auto" or hw_env != "auto" or dir_env != "auto" or cap is not None
                 or arena_gib is not None or fit_method != "auto"):
             _profile = None
-        self._keep = (si, sd, e, c, ai, ad, ae, ac, c2s, a2s)
         if distributed:
             if mode == "1" or hw_env == "1" or dir_env == "1" or cap is not None:
                 raise ValueError("multi-GPU GTO requires device-resident B and work arrays; "
@@ -835,17 +834,21 @@ class DensityFit:
     def centres(self):
         return np.ascontiguousarray(self.mol.atom_coords()[[int(s.split()[0]) for s in self.mol.ao_labels()]])
 
-    def giao_nuclei(self, dm, d1):
-        """Diamagnetic and paramagnetic shielding tensors in atomic units, one pair per atom."""
+    def _giao_probes(self):
         import ctypes
         from pyscf.gto.mole import PTR_RINV_ZETA
+
+        xyz = np.ascontiguousarray(self.mol.atom_coords(), dtype=float)
+        zeta = ctypes.c_double(self.mol._env[PTR_RINV_ZETA])
+        return xyz, zeta, np.empty((len(xyz), 2, 3, 3))
+
+    def giao_nuclei(self, dm, d1):
+        """Diamagnetic and paramagnetic shielding tensors in atomic units, one pair per atom."""
         from ._lib import check, lib
 
         if np.shape(dm) != (self.nao, self.nao) or np.shape(d1) != (3, self.nao, self.nao):
             raise ValueError("GIAO needs an AO density and three AO response matrices")
-        xyz = np.ascontiguousarray(self.mol.atom_coords(), dtype=float)
-        zeta = ctypes.c_double(self.mol._env[PTR_RINV_ZETA])
-        out = np.empty((len(xyz), 2, 3, 3))
+        xyz, zeta, out = self._giao_probes()
         check(lib().ldft_gto_giao_nuclei(self._h, len(xyz), _ptr(xyz), zeta,
                                          _ptr(np.ascontiguousarray(dm, dtype=float)),
                                          _ptr(np.ascontiguousarray(d1, dtype=float)), _ptr(out)))
@@ -870,8 +873,9 @@ class DensityFit:
         vj, vk = self._giao_jk_raw(co, 2.0 * co @ co.T, cache_right)
         return np.negative(vj, order="C"), np.negative(vk, order="C")
 
-    def _cphf(self, coeff, energy, rhs, hybrid, tol, max_cycle, single, cosx):
-        """Device CG with three field directions and the cached occupied right factor."""
+    def _cphf(self, coeff, energy, rhs, hybrid, tol, max_cycle, single, cosx, *, left=None, timings=None):
+        """Device CG with cached occupied right factor. With left = -Co S1_oo, return
+        (dia, para) instead of U and keep the response on the device."""
         from ctypes import byref, c_double, c_int
         from ._lib import check, lib
 
@@ -882,14 +886,28 @@ class DensityFit:
         c = np.asfortranarray(coeff, float)
         e = np.ascontiguousarray(energy, float)
         b = np.ascontiguousarray(rhs.swapaxes(1, 2), float)
-        u = np.empty_like(b)
         it, rel = c_int(), c_double()
-        check(lib().ldft_gto_cphf(self._h, no, _ptr(c), _ptr(e), _ptr(b), c_double(hybrid), c_double(tol),
-                                  max_cycle, int(single), int(cosx), _ptr(u), byref(it), byref(rel)))
+        args = (self._h, no, _ptr(c), _ptr(e), _ptr(b), c_double(hybrid), c_double(tol),
+                max_cycle, int(single), int(cosx))
+        if left is None:
+            u = np.empty_like(b)
+            check(lib().ldft_gto_cphf(*args, _ptr(u), byref(it), byref(rel)))
+            result = u.swapaxes(1, 2)
+        else:
+            if np.shape(left) != (3, self.nao, no):
+                raise ValueError("GIAO needs three occupied response factors")
+            xyz, zeta, out = self._giao_probes()
+            times = np.empty(2) if timings is not None else None
+            check(lib().ldft_gto_cphf_nuclei(*args, _ptr(np.ascontiguousarray(left, float)),
+                                             len(xyz), _ptr(xyz), zeta, _ptr(out), byref(it), byref(rel),
+                                             _ptr(times) if times is not None else None))
+            if timings is not None:
+                timings["response_density"], timings["assemble"] = map(float, times)
+            result = out[:, 0], out[:, 1]
         if not rel.value < tol:
             import warnings
             warnings.warn(f"CPHF refinement not converged (residual {rel.value:.1e}, tol {tol:.0e})")
-        return u.swapaxes(1, 2), it.value
+        return result, it.value
 
     def vxc_giao(self, dm=None, kind="pbe", x_scale=1.0, c_scale=1.0, factors=None):
         """The GIAO XC term (3, nao, nao), antisymmetric; the density as in vxc."""

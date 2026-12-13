@@ -40,13 +40,18 @@ class Device {
   // (Si2, 4x4x4 k), 14.9 -> 6.3 ms (water, 12 Bohr box), freeing it 1.2 -> 0.02 ms; labels of 24 small cells
   // from four host threads 13.9 -> 16.4 cells/s (29 Nov 2026, with the bucket-sorted spheres of gsphere).
   static bool pool_enabled();
-  static Device* acquire(std::size_t arena_bytes);
-  static void release(Device* d);
+  // Transient fits share the same bounded pool, but always return their
+  // entire arena to the driver. Only reuse their handles on that GPU.
+  static Device* acquire(std::size_t arena_bytes, bool transient = false);
+  static void release(Device* d, bool transient = false);
   // Destroys every pooled device (frees their memory); returns how many there were.
   static int drain_pool();
   static int pooled();
   struct Release {
     void operator()(Device* d) const { release(d); }
+  };
+  struct ReleaseTransient {
+    void operator()(Device* d) const { release(d, true); }
   };
 
   // cuFFT plans that freed transforms left on this device, for the next transform of the same shape (Fft3d;

@@ -195,6 +195,13 @@ int ldft_gto_giao_jk_cache(ldft_gto* g, const double* co, int nocc, const double
 int ldft_gto_cphf(ldft_gto* g, int nocc, const double* c, const double* energy, const double* rhs,
                   double hybrid, double tol, int max_cycle, int single, int cosx, double* u,
                   int* iterations, double* relative);
+/* Same solve followed by ldft_gto_giao_nuclei on device, without returning u.
+ * left = -Co S1_oo, row-major [3,nao,nocc]; D = 2 Co Co^T. timings[2] (optional)
+ * gives elapsed seconds for the response density and the nuclear contraction. */
+int ldft_gto_cphf_nuclei(ldft_gto* g, int nocc, const double* c, const double* energy, const double* rhs,
+                         double hybrid, double tol, int max_cycle, int single, int cosx, const double* left,
+                         int natm, const double* centres, double zeta, double* out, int* iterations,
+                         double* relative, double* timings);
 /* Seminumerical exact exchange (COSX / sn-K: Neese et al., Chem. Phys. 356, 98 (2009);
  * Izsak & Neese, J. Chem. Phys. 135, 144105 (2011); Helmich-Paris et al., J. Chem. Phys. 155, 104109 (2021)).
  * Builds the COSX grid (points: npoints x 4 [x, y, z, w], Bohr; block: points per chunk, 0 for default) and

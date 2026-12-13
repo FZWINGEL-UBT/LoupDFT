@@ -44,6 +44,7 @@ class GtoLdf {
   GtoLdf& operator=(const GtoLdf&) = delete;
 
   int nao() const { return orb_.nsph; }
+  const double* orbital_c2s() const { return orb_.c2s; }
   int naux() const { return aux_.nsph; }
 
   // Exact stored bytes of the sparse local fit (C + M + W + index metadata) vs dense packed B.

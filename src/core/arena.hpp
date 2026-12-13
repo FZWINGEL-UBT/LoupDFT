@@ -64,6 +64,9 @@ class Arena {
   }
 
  private:
+  friend class Device;
+  void reserve(std::size_t bytes);
+  bool discard() noexcept;
   void zero(void* p, std::size_t bytes);
   GpuStream stream_ = nullptr;
   char* base_ = nullptr;
