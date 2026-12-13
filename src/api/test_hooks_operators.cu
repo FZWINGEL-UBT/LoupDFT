@@ -35,6 +35,25 @@ int ldft_test_ewald(const double* cell, int natoms, const double* frac, const do
   });
 }
 
+int ldft_test_ewald_2d(const double* cell, int natoms, const double* frac, const double* z, double eta_scale,
+                       double* energy, double* forces, double* stress) {
+  return guarded([&] {
+    Mat3 a;
+    for (int i = 0; i < 3; ++i)
+      for (int j = 0; j < 3; ++j) a.m[i][j] = cell[3 * i + j];
+    Lattice lat(a);
+    std::vector<Vec3> cart(natoms);
+    std::vector<double> zz(z, z + natoms);
+    for (int i = 0; i < natoms; ++i) cart[i] = lat.frac_to_cart({{frac[3 * i], frac[3 * i + 1], frac[3 * i + 2]}});
+    const EwaldResult r = Ewald::compute_2d(lat, cart, zz, eta_scale);
+    *energy = r.energy;
+    for (int i = 0; i < natoms; ++i)
+      for (int c = 0; c < 3; ++c) forces[3 * i + c] = r.forces[i][c];
+    for (int c = 0; c < 3; ++c)
+      for (int e = 0; e < 3; ++e) stress[3 * c + e] = r.stress.m[c][e];
+  });
+}
+
 int ldft_test_xc_points(int functional, int64_t n, const double* in, double* out) {
   return guarded([&] {
     Device& dev = test_device();

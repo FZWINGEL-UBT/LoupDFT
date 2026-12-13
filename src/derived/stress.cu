@@ -23,8 +23,16 @@ Mat3 from6(const double* v, double scale) {
 }  // namespace
 
 Stress::Stress(Device& dev, RhoGrid& grid, const IonicFields& ions, EffectivePotential& potential,
-               const Hamiltonian& ham, const AtomList& atoms, const SpeciesTables& tables)
-    : dev_(dev), grid_(grid), ions_(ions), potential_(potential), ham_(ham), atoms_(atoms), tables_(tables) {}
+               const Hamiltonian& ham, const AtomList& atoms, const SpeciesTables& tables,
+               const DipoleCorrection* dipole)
+    : dev_(dev),
+      grid_(grid),
+      ions_(ions),
+      potential_(potential),
+      ham_(ham),
+      atoms_(atoms),
+      tables_(tables),
+      dipole_(dipole ? dipole : potential.dipole()) {}
 
 StressTerms Stress::compute(const c64* psi, const double* weight, int nband, const double* rho, const double* tau,
                             DerivativeShare* share, const UltrasoftState* us) {
@@ -77,6 +85,8 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
   {
     const double* gv = basis.d_rho_g();
     const double* g2v = basis.d_rho_g2();
+    const double* f2d = ions_.coulomb_2d() ? ions_.coulomb_2d()->f2d() : nullptr;
+    const double* f2d_beta = ions_.coulomb_2d() ? ions_.coulomb_2d()->f2d_beta() : nullptr;
     const double* cart = atoms_.d_cart();
     const i32* spec = atoms_.d_species();
     const SpeciesView* sv = tables_.d_species();
@@ -84,6 +94,9 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
     const c64* vloc = ions_.vloc_g();
     // acc: 0..5 Hartree anisotropic, 6..11 local anisotropic, 12 E_H / (Omega/2), 13 E_loc / Omega ... core 14, 15 unused
     // (the core term is reduced separately below to stay within 16 accumulators)
+    // Under 2D Coulomb truncation (Sohier, Calandra & Mauri, PRB 96, 075448, 2017, Eq. 61; QE Coul_cut_2D.f90):
+    // in-plane components c in {0 (xx), 1 (yy), 5 (xy)} carry chi_ab = 1 (- f2d_beta[g]), while out-of-plane
+    // components c in {2 (zz), 3 (yz), 4 (xz)} carry chi_ab = 0 (fixed l_z).
     const auto s = reduce_sum<14>(dev_, ng, [=] __device__(i64 g, double* acc) {
       const double g2 = g2v[g];
       acc[13] += rho_g[g].re * vloc[g].re + rho_g[g].im * vloc[g].im;
@@ -93,8 +106,11 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
       const double gg[6] = {gx * gx, gy * gy, gz * gz, gy * gz, gx * gz, gx * gy};
       const double r2 = norm2(rho_g[g]);
       const double fourpi = 4.0 * 3.14159265358979323846;
-      acc[12] += fourpi * r2 / g2;
-      const double h = -fourpi * r2 / (g2 * g2);
+      const double f = f2d ? f2d[g] : 1.0;
+      const double fb = f2d_beta ? f2d_beta[g] : 0.0;
+      acc[12] += fourpi * r2 / g2 * f;
+      const double h_out = -fourpi * r2 / (g2 * g2) * f;
+      const double h_in = -fourpi * r2 / (g2 * g2) * (f - fb);
       // structure factors per species
       double sre[kMaxSpecies], sim[kMaxSpecies];
       for (int t = 0; t < nsp; ++t) sre[t] = sim[t] = 0.0;
@@ -104,17 +120,23 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
         sre[spec[a]] += cs;
         sim[spec[a]] -= sn;
       }
-      double loc = 0.0;
+      double loc_out = 0.0;
+      double loc_in = 0.0;
+      const double exp_g = exp(-0.25 * g2);
+      const double c_out = 2.0 * exp_g / (g2 * g2) * (1.0 + 0.25 * g2) * f;
+      const double c_in = 2.0 * exp_g / (g2 * g2) * ((1.0 + 0.25 * g2) * f - fb);
       for (int t = 0; t < nsp; ++t) {
         double dv;
         table_eval(sv[t].vloc_sr, q, &dv);
-        dv = fourpi * (dv + sv[t].zval * exp(-0.25 * g2) * (0.5 / q + 2.0 / (q * g2)));
-        loc += dv * (rho_g[g].re * sre[t] + rho_g[g].im * sim[t]);
+        const double rs = rho_g[g].re * sre[t] + rho_g[g].im * sim[t];
+        const double sr = fourpi * (dv / q);
+        loc_out += (sr + fourpi * sv[t].zval * c_out) * rs;
+        loc_in += (sr + fourpi * sv[t].zval * c_in) * rs;
       }
-      loc /= q;
       for (int c = 0; c < 6; ++c) {
-        acc[c] += h * gg[c];
-        acc[6 + c] += loc * gg[c];
+        const bool in_plane = (c == 0 || c == 1 || c == 5);
+        acc[c] += (in_plane ? h_in : h_out) * gg[c];
+        acc[6 + c] += (in_plane ? loc_in : loc_out) * gg[c];
       }
     });
     const double e_h = 0.5 * vol * s[12];
@@ -220,12 +242,23 @@ StressTerms Stress::compute(const c64* psi, const double* weight, int nband, con
   }
 
   if (us && !waves_only_) us->aug->add_stress(us->veff, *us->bec, out.augmentation);
-  if (waves_only_) out.hartree = out.local = out.core = out.ewald = Mat3{};
+  if (!waves_only_ && dipole_ != nullptr) {
+    ArenaScope dip_scope(dev_.arena());
+    const double* rtot = rho;
+    if (nspin == 2) {
+      double* rtot_buf = ar.alloc<double>(n);
+      parallel_for(dev_, n, [=] __device__(i64 r) { rtot_buf[r] = rho[r] + rho[n + r]; });
+      rtot = rtot_buf;
+    }
+    const DipoleState ds = dipole_->evaluate(rtot);
+    out.dipole = dipole_->stress(ds);
+  }
+  if (waves_only_) out.hartree = out.local = out.core = out.ewald = out.dipole = Mat3{};
   for (int i = 0; i < 3; ++i)
     for (int j = 0; j < 3; ++j)
       out.total.m[i][j] = out.kinetic.m[i][j] + out.hartree.m[i][j] + out.local.m[i][j] + out.xc.m[i][j] +
                           out.core.m[i][j] + out.nonlocal.m[i][j] + out.hubbard.m[i][j] +
-                          out.augmentation.m[i][j] + out.ewald.m[i][j];
+                          out.augmentation.m[i][j] + out.ewald.m[i][j] + out.dipole.m[i][j];
   return out;
 }
 

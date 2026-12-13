@@ -21,7 +21,9 @@
 #include "derived/stress.hpp"
 #include "derived/nmr.hpp"
 #include "numerics/fft3d.hpp"
+#include "operators/coulomb_2d.hpp"
 #include "operators/density.hpp"
+#include "operators/dipole.hpp"
 #include "operators/effective_potential.hpp"
 #include "operators/hamiltonian.hpp"
 #include "operators/hubbard.hpp"
@@ -139,6 +141,17 @@ struct SystemParams {
   // the fused x transforms with each line split across lanes: 0 never, 1 for lines that spill one thread's
   // registers (single precision >= 80, double >= 48), 2 for every even length >= 40 (WaveFft::set_coop)
   int fft_coop = 1;
+  // Slab electrostatics (Neugebauer & Scheffler 1992; Bengtsson 1999; Sohier, Calandra & Mauri 2017):
+  // dipole_correction: 1 enables self-consistent z-dipole sawtooth (mutually exclusive with coulomb_truncation="2d").
+  // dipole_emaxpos: fractional jump start in [0, 1), or < 0 ("auto") to center in the largest vacuum gap.
+  // dipole_eopreg: fractional jump width in (0, 1).
+  // dipole_eamp: external uniform z-field in Ha/Bohr (nonzero activates sawtooth even with dipole_correction=0).
+  // coulomb_truncation: "none" or "2d" (2D Coulomb cutoff along a_2 / z).
+  int dipole_correction = 0;
+  double dipole_emaxpos = -1.0;
+  double dipole_eopreg = 0.1;
+  double dipole_eamp = 0.0;
+  std::string coulomb_truncation = "none";
   ScfOptions scf;
 };
 
@@ -212,6 +225,8 @@ class System {
   std::unique_ptr<SpeciesTables> tables;
   std::unique_ptr<Fft3d> fft;
   std::unique_ptr<RhoGrid> grid;
+  std::unique_ptr<Coulomb2D> coulomb_2d;
+  std::unique_ptr<DipoleCorrection> dipole;
   std::unique_ptr<IonicFields> ions;
   std::unique_ptr<EffectivePotential> potential;
   std::unique_ptr<WaveFft> wfft;

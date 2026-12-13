@@ -71,9 +71,9 @@ def test_sr_r2scan_ityh_fd_gradients_and_h_atom():
     eps = 1e-4
     fit = DensityFit(o2, aux, fit_method="dense", omega=0.0)
     fit.set_grid(grids.coords, grids.weights)
-    _, _, va, vb = fit.vxc_uks(dma, dmb, "sr_r2scan_ityh_drpa", 0.5, 0.5, omega=0.42)
-    ep, _, _, _ = fit.vxc_uks(dma + eps * da, dmb + eps * db, "sr_r2scan_ityh_drpa", 0.5, 0.5, omega=0.42)
-    em, _, _, _ = fit.vxc_uks(dma - eps * da, dmb - eps * db, "sr_r2scan_ityh_drpa", 0.5, 0.5, omega=0.42)
+    _, _, va, vb = fit.vxc_uks_rs(dma, dmb, "sr_r2scan_ityh_drpa", 0.5, 0.5, omega=0.42)
+    ep, _, _, _ = fit.vxc_uks_rs(dma + eps * da, dmb + eps * db, "sr_r2scan_ityh_drpa", 0.5, 0.5, omega=0.42)
+    em, _, _, _ = fit.vxc_uks_rs(dma - eps * da, dmb - eps * db, "sr_r2scan_ityh_drpa", 0.5, 0.5, omega=0.42)
     fd = (ep - em) / (2.0 * eps)
     an = float(np.einsum("ij,ji->", va, da) + np.einsum("ij,ji->", vb, db))
     assert abs(fd - an) < 1e-8

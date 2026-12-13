@@ -60,6 +60,21 @@ def lib() -> ctypes.CDLL:
         _lib.ldft_last_error.restype = ctypes.c_char_p
         _lib.ldft_host_lapack.restype = ctypes.c_char_p
         _lib.ldft_set_host_lapack.argtypes = [ctypes.c_char_p]
+        _ewald_argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_double,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        _lib.ldft_test_ewald.argtypes = _ewald_argtypes
+        _lib.ldft_test_ewald.restype = ctypes.c_int
+        if hasattr(_lib, "ldft_test_ewald_2d"):
+            _lib.ldft_test_ewald_2d.argtypes = _ewald_argtypes
+            _lib.ldft_test_ewald_2d.restype = ctypes.c_int
         # LOUPDFT_LAPACK (a path, or "none") is the library's own choice; otherwise the wheels' OpenBLAS
         if not os.environ.get("LOUPDFT_LAPACK"):
             found = bundled_lapack()

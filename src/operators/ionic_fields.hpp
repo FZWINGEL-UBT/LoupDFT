@@ -14,6 +14,7 @@
 #include "core/device.hpp"
 #include "crystal/atom_list.hpp"
 #include "crystal/pw_basis.hpp"
+#include "operators/coulomb_2d.hpp"
 #include "operators/ewald.hpp"
 #include "operators/rho_grid.hpp"
 #include "operators/species_tables.hpp"
@@ -22,7 +23,7 @@ namespace ldft {
 
 class IonicFields {
  public:
-  IonicFields(Device& dev, RhoGrid& grid, const SpeciesTables& tables);
+  IonicFields(Device& dev, RhoGrid& grid, const SpeciesTables& tables, const Coulomb2D* coulomb_2d = nullptr);
 
   // Recompute for these positions.
   void update(const AtomList& atoms);
@@ -31,6 +32,7 @@ class IonicFields {
   // one weight per species (host array), e.g. the spin-up and spin-down fractions of a starting density.
   void atomic_density(const AtomList& atoms, const std::vector<double>& weight, c64* out) const;
 
+  const Coulomb2D* coulomb_2d() const { return coulomb_2d_; }
   const c64* vloc_g() const { return vloc_g_; }          // [ng]
   const c64* rho_core_g() const { return rho_core_g_; }  // [ng]
   const c64* rho_atom_g() const { return rho_atom_g_; }  // [ng]
@@ -44,12 +46,13 @@ class IonicFields {
 
   // The Ewald sum of the positions of the last update() (host, O(N^2)): computed on first use and kept
   // until the atoms move, for the energy of the SCF, the forces and the stress.
-  const EwaldResult& ewald(const AtomList& atoms) const;
+  const EwaldResult& ewald(const AtomList& atoms, double eta_scale = 1.0) const;
 
  private:
   Device& dev_;
   RhoGrid& grid_;
   const SpeciesTables& tables_;
+  const Coulomb2D* coulomb_2d_ = nullptr;
   c64* vloc_g_;
   c64* rho_core_g_;
   c64* rho_atom_g_;
@@ -59,6 +62,7 @@ class IonicFields {
   bool core_tau_ = true;
   bool has_core_ = false;
   mutable EwaldResult ewald_;
+  mutable double ewald_eta_scale_ = 1.0;
   mutable bool have_ewald_ = false;
 };
 

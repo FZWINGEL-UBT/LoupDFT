@@ -20,7 +20,17 @@ import numpy as np
 from .system import System
 
 GPA = 29421.02648438959  # 1 Ha/Bohr^3 in GPa
+N_PER_M = 1556.8931049339308  # 1 Ha/Bohr^2 in N/m (CODATA 2018: E_h / a_0^2)
 VOIGT = ((0, 0), (1, 1), (2, 2), (1, 2), (0, 2), (0, 1))
+VOIGT_2D_IDX = (0, 1, 5)  # in-plane Voigt components: xx, yy, xy
+
+
+def _is_slab_electrostatics(params: dict) -> bool:
+    return (
+        str(params.get("coulomb_truncation", "none") or "none").lower() == "2d"
+        or bool(params.get("dipole_correction", False))
+        or abs(float(params.get("dipole_eamp", 0.0))) > 0.0
+    )
 
 
 def strain_matrix(voigt) -> np.ndarray:
@@ -93,8 +103,15 @@ def stiffness(st: dict, params: dict, h: float = 1e-3, **scf) -> dict:
 
     st: cell, species, atom_species, frac as for System; params: its other construction parameters.
     Returns stiffness (as differenced), symmetric (its symmetric part), asymmetry (max |C - C^T|),
-    calculations.
+    calculations. Raises ValueError for 2D-truncated or z-dipole/electric-field slabs (use
+    :func:`stiffness_2d` instead).
     """
+    if _is_slab_electrostatics(params):
+        raise ValueError(
+            "elastic.stiffness() applies 3D out-of-plane shear strains that tilt a3, which is incompatible "
+            "with coulomb_truncation='2d' or z-dipole/electric-field corrections; use elastic.stiffness_2d() "
+            "for in-plane 2D elastic constants."
+        )
     work = _Strainer(st, params, scf)
     try:
         c = np.empty((6, 6))
@@ -113,7 +130,14 @@ def cubic(st: dict, params: dict, h: float = 1e-3, **scf) -> dict:
     strain (eps_xx = h with gamma_yz = h) with both signs. Also the bulk modulus (C11 + 2 C12) / 3, the
     same in GPa (C11_GPa, ...), calculations, and residual: the largest stress response a cubic crystal
     does not have (sigma_yy - sigma_zz, sigma_xz, sigma_xy), which measures how cubic the calculation is.
+    Raises ValueError for 2D-truncated or z-dipole/electric-field slabs (use :func:`stiffness_2d` instead).
     """
+    if _is_slab_electrostatics(params):
+        raise ValueError(
+            "elastic.cubic() applies 3D out-of-plane shear (gamma_yz) that tilts a3, which is incompatible "
+            "with coulomb_truncation='2d' or z-dipole/electric-field corrections; use elastic.stiffness_2d() "
+            "for in-plane 2D elastic constants."
+        )
     work = _Strainer(st, params, scf)
     try:
         e = np.array([h, 0.0, 0.0, h, 0.0, 0.0])
@@ -126,3 +150,71 @@ def cubic(st: dict, params: dict, h: float = 1e-3, **scf) -> dict:
     for key in ("C11", "C12", "C44", "bulk_modulus"):
         out[key + "_GPa"] = out[key] * GPA
     return out
+
+
+def stiffness_2d(st: dict, params: dict, h: float = 1e-3, **scf) -> dict:
+    """In-plane 3x3 2D elastic stiffness matrix of a slab or 2D sheet in Voigt order ``(xx, yy, xy)``.
+
+    Evaluates central finite differences of the tensile-positive 2D stress ``sigma_2D = L_z * sigma_3D``
+    with respect to the three in-plane strains ``(eps_xx, eps_yy, gamma_xy)``, keeping ``a3 = (0, 0, L_z)``
+    strictly invariant (safe for ``coulomb_truncation='2d'``, ``dipole_correction=True``, and
+    ``dipole_eamp != 0``).
+
+    Args:
+        st: Structure dictionary (``cell``, ``species``, ``atom_species``, ``frac``) in Bohr.
+            ``cell[0]``, ``cell[1]`` must lie in the xy-plane and ``cell[2] = (0, 0, L_z)`` with ``L_z > 0``.
+        params: System construction parameters (``ecut``, ``xc``, ``coulomb_truncation``, ...).
+        h: Central finite-difference strain amplitude (default ``1e-3``).
+        **scf: SCF parameters forwarded to :meth:`loupdft.system.System.scf`.
+
+    Returns:
+        Dictionary with keys:
+        - ``"C_ha_bohr2"``: ``(3, 3)`` 2D stiffness matrix ``C_2D = L_z * d sigma / d eps`` in Ha/Bohr^2.
+        - ``"C_n_per_m"``: ``(3, 3)`` 2D stiffness matrix in N/m.
+        - ``"sigma0"``: ``(3,)`` unstrained tensile-positive 2D stress ``(xx, yy, xy)`` in Ha/Bohr^2.
+        - ``"symmetric"``: ``(3, 3)`` symmetrized ``0.5 * (C + C.T)`` in Ha/Bohr^2.
+        - ``"asymmetry"``: ``float`` max ``|C - C.T|`` in Ha/Bohr^2.
+        - ``"calculations"``: ``int`` number of SCF evaluations performed.
+    """
+    cell = np.asarray(st["cell"], dtype=float).reshape(3, 3)
+    n0 = float(np.linalg.norm(cell[0]))
+    n1 = float(np.linalg.norm(cell[1]))
+    n2 = float(np.linalg.norm(cell[2]))
+    if (
+        n0 <= 0.0
+        or n1 <= 0.0
+        or n2 <= 0.0
+        or abs(cell[0, 2]) > 1e-8 * n0
+        or abs(cell[1, 2]) > 1e-8 * n1
+        or abs(cell[2, 0]) > 1e-8 * n2
+        or abs(cell[2, 1]) > 1e-8 * n2
+        or cell[2, 2] <= 0.0
+    ):
+        raise ValueError(
+            "elastic.stiffness_2d() requires cell[0], cell[1] in the xy-plane and cell[2] = (0, 0, L_z) with L_z > 0"
+        )
+    lz = float(cell[2, 2])
+    idx = list(VOIGT_2D_IDX)
+    work = _Strainer(st, params, scf)
+    try:
+        c = np.empty((3, 3), dtype=np.float64)
+        for col, vi in enumerate(idx):
+            e = np.zeros(6, dtype=np.float64)
+            e[vi] = h
+            sp = work.stress(e)[idx]
+            sm = work.stress(-e)[idx]
+            c[:, col] = lz * (sp - sm) / (2.0 * h)
+        if work.parent is not None:
+            sigma0 = -lz * _voigt(work.parent.stress()["stress"])[idx]
+        else:
+            sigma0 = lz * work.stress(np.zeros(6, dtype=np.float64))[idx]
+    finally:
+        work.close()
+    return dict(
+        C_ha_bohr2=c,
+        C_n_per_m=c * N_PER_M,
+        sigma0=sigma0,
+        symmetric=0.5 * (c + c.T),
+        asymmetry=float(np.abs(c - c.T).max()),
+        calculations=work.calculations,
+    )

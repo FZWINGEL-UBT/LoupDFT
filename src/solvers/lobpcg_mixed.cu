@@ -35,6 +35,13 @@ constexpr double kNearUnit = 1e-6;
 // block: its condition number is then below 1.3, the orthonormality after the pass of the order 1e-16)
 constexpr double kOnePass = 1e-2;
 
+// Decide before committing Y: another rank may have lost a direction, and a restart changes the
+// sequence of collectives. Count the worst local batch (band-split ranks share the same channels).
+int factor_update(Device& dev, c64* gram, int nb, int nks, bool real, c64* inverse, Comm* comm) {
+  const int bad = cholesky_inverse(dev, gram, nb, nks, real, inverse);
+  return comm ? static_cast<int>(comm->allreduce(static_cast<i64>(bad), Comm::Op::Max)) : bad;
+}
+
 // a -= b for small matrices (b in single precision)
 void subtract_single(Device& dev, i64 n, c64* a, const c32* b) {
   parallel_for(dev, n, [=] __device__(i64 i) {
@@ -310,8 +317,8 @@ bool LobpcgMixed::orthonormalize_near(bool real) {
     wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, inverse, nb, sg, zero, t1_, npw, sx, nks);
     std::swap(x_, t1_);
     if (ov) {
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sx_, npw, sx, inverse, nb, sg, zero, t2_, npw, sx, nks);
-      std::swap(sx_, t2_);
+      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sx_, npw, sx, inverse, nb, sg, zero, t3_, npw, sx, nks);
+      std::swap(sx_, t3_);
     }
     return true;
   }
@@ -341,9 +348,9 @@ void LobpcgMixed::randomize(unsigned seed) {
 // 1e-10, the usual case near convergence) as Y + Y_s (R^-1 - 1) in single precision (error 1e-12 of the
 // unit length at most, and gone with the next step's normalisation), otherwise by two double products.
 // The conjugate directions stay T and H T (tp_, thp_). With an overlap: c = c_x - (S X)_s^H T, S Y = S X c +
-// S T alongside, the Gram matrix Y^H S Y always from the tall product (exact is required).
-bool LobpcgMixed::direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* inverse, c32* correction,
-                                bool exact, int nconv) {
+// S T alongside, the Gram matrix Y^H S Y always from the tall product.
+int LobpcgMixed::direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* inverse, c32* correction,
+                              int nconv, bool& used_single_gram, Comm* comm) {
   ScopedTimer timer(dev_, "tail: direct Gram and update");
   const int nb = nb_, npw = npw_, nks = nks_;
   const i64 sx = static_cast<i64>(nb) * npw, sg = static_cast<i64>(nb) * nb;
@@ -351,7 +358,6 @@ bool LobpcgMixed::direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* 
   const c64 one{1, 0}, zero{0, 0};
   const c32 one_s{1, 0}, zero_s{0, 0};
   const bool ov = sx_ != nullptr;
-  LDFT_REQUIRE(exact || !ov, "LOBPCG: with an overlap the Gram matrix of the new block is not assembled");
   wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one_s, ov ? sxs_ : xs_, npw, sx, tp_, npw, sx, zero_s, cross, nb, sg,
             nks);
   subtract_single(dev_, small, cx, cross);
@@ -389,7 +395,7 @@ bool LobpcgMixed::direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* 
     if (ov) add_single1(dev_, n, t3_, tsp_);
   }
   bool assembled = false;
-  if (!exact) {
+  if (tail_gram_ == 2 && !ov) {
     // Y = X c + T with c = c_x - X_s^H T: Y^H Y = c^H c + c^H F + F^H c + T^H T, F = X^H T taken as the
     // single-precision X_s^H T (cross) and T^H T in single precision, X^H X = 1 assumed (solve restores it
     // at the end). The errors, about 1e-7 of the steps, enter a column with its own step: this holds for
@@ -422,8 +428,9 @@ bool LobpcgMixed::direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* 
   double dev2 = 0.0;
   {
     ScopedTimer t(dev_, "tail: direct, Cholesky and inverse");
-    const int bad = cholesky_inverse(dev_, gram, nb, nks, real, inverse);
-    LDFT_REQUIRE(bad == 0, "LOBPCG: the updated block lost its rank in " << bad << " channels");
+    const int bad = factor_update(dev_, gram, nb, nks, real, inverse, comm);
+    if (bad) return bad;
+    used_single_gram |= assembled;
     dev2 = minus_unit(dev_, nb, nks, inverse, correction);
   }
   LDFT_REQUIRE(std::isfinite(dev2), "LOBPCG: the updated block's normalisation is not finite");
@@ -433,7 +440,7 @@ bool LobpcgMixed::direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* 
     wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, t1_, npw, sx, inverse, nb, sg, zero, x_, npw, sx, nks);
     wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, t2_, npw, sx, inverse, nb, sg, zero, hx_, npw, sx, nks);
     if (ov) wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, t3_, npw, sx, inverse, nb, sg, zero, sx_, npw, sx, nks);
-    return assembled;
+    return 0;
   }
   // X' = Y + Y_s (R^-1 - 1): the W blocks (and S W) are free and take the single-precision products
   convert_complex(dev_, t1_, xs_, n);
@@ -449,13 +456,13 @@ bool LobpcgMixed::direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* 
     add_single1(dev_, n, t3_, sw_);
     std::swap(sx_, t3_);
   }
-  return assembled;
+  return 0;
 }
 
 // X' = X R^-1 and H X' = H X R^-1 with R^H R = X^H X in double precision, the products as in
 // orthonormalize_near: after updates whose Gram matrices were assembled from single-precision terms
 // (tail_gram = 2), each leaving errors of up to 1e-10 in X^H X
-void LobpcgMixed::restore_orthonormality(bool real) {
+int LobpcgMixed::restore_orthonormality(bool real, Comm* comm) {
   ScopedTimer timer(dev_, "tail: restore orthonormality (double Gram)");
   const int nb = nb_, npw = npw_, nks = nks_;
   const i64 sx = static_cast<i64>(nb) * npw, sg = static_cast<i64>(nb) * nb, n = nks * sx;
@@ -466,8 +473,8 @@ void LobpcgMixed::restore_orthonormality(bool real) {
   c64* inverse = dev_.arena().alloc<c64>(nks * sg);
   c32* correction = dev_.arena().alloc<c32>(nks * sg);
   wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, x_, npw, sx, x_, npw, sx, zero, gram, nb, sg, nks);
-  const int bad = cholesky_inverse(dev_, gram, nb, nks, real, inverse);
-  LDFT_REQUIRE(bad == 0, "LOBPCG: the block lost its rank in " << bad << " channels");
+  const int bad = factor_update(dev_, gram, nb, nks, real, inverse, comm);
+  if (bad) return bad;
   const double dev2 = minus_unit(dev_, nb, nks, inverse, correction);
   LDFT_REQUIRE(std::isfinite(dev2), "LOBPCG: the block's normalisation is not finite");
   if (!(dev2 <= kNearUnit)) {
@@ -475,20 +482,21 @@ void LobpcgMixed::restore_orthonormality(bool real) {
     wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, inverse, nb, sg, zero, t2_, npw, sx, nks);
     std::swap(x_, t1_);
     std::swap(hx_, t2_);
-    return;
+    return 0;
   }
   convert_complex(dev_, x_, xs_, n);
   convert_complex(dev_, hx_, hxs_, n);
   wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, xs_, npw, sx, correction, nb, sg, zero_s, w_, npw, sx, nks);
   wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, hxs_, npw, sx, correction, nb, sg, zero_s, hw_, npw, sx, nks);
   add_single(dev_, n, x_, hx_, w_, hw_);
+  return 0;
 }
 
 // With an overlap, at the end of a solve: X' = X R^-1, H X' = H X R^-1 and S X' = S X R^-1 with R^H R = X^H S X
 // and S X made here, all in double precision. The updates carry S T in single precision, and X^H S X drifts
 // from the unit matrix by as much: ultrasoft Au2 ended its SCF at 1e-9 to 1.2e-7, its density built from those
 // bands as if they were orthonormal (1 Dec 2026; double precision 5e-15).
-void LobpcgMixed::restore_s_orthonormality(bool real) {
+int LobpcgMixed::restore_s_orthonormality(bool real, Comm* comm) {
   ScopedTimer timer(dev_, "tail: restore S-orthonormality (double)");
   const int nb = nb_, npw = npw_, nks = nks_;
   const i64 sx = static_cast<i64>(nb) * npw, sg = static_cast<i64>(nb) * nb;
@@ -498,14 +506,47 @@ void LobpcgMixed::restore_s_orthonormality(bool real) {
   c64* inverse = dev_.arena().alloc<c64>(nks * sg);
   ham_.apply_s(x_, sx_, nb);
   wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, x_, npw, sx, sx_, npw, sx, zero, gram, nb, sg, nks);
-  const int bad = cholesky_inverse(dev_, gram, nb, nks, real, inverse);
-  LDFT_REQUIRE(bad == 0, "LOBPCG: the block lost its rank in " << bad << " channels");
+  const int bad = factor_update(dev_, gram, nb, nks, real, inverse, comm);
+  if (bad) return bad;
   wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, inverse, nb, sg, zero, t1_, npw, sx, nks);
   wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, inverse, nb, sg, zero, t2_, npw, sx, nks);
   wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sx_, npw, sx, inverse, nb, sg, zero, t3_, npw, sx, nks);
   std::swap(x_, t1_);
   std::swap(hx_, t2_);
   std::swap(sx_, t3_);
+  return 0;
+}
+
+// Retry once from the last accepted X, not the singular trial block. The ordinary FP64 solver starts
+// with (S-)orthonormalisation, a fresh H X and no P. Even with no iterations left (final restoration)
+// it computes the Ritz values and residual anew. It borrows all ten blocks, invalidating our H X.
+EigenResult LobpcgMixed::restart_double(const EigenOptions& opt, int completed, int bad) {
+  ScopedTimer timer(dev_, "tail: rank loss, restart in double precision");
+  hx_valid_ = false;
+  need_ortho_ = true;
+  Lobpcg<double> solver(dev_, ham_, nb_, blocks_);
+  const auto bytes = static_cast<std::size_t>(nks_) * nb_ * npw_ * sizeof(c64);
+  if (solver.psi() != x_) dev_.copy(solver.psi(), x_, bytes);
+  EigenOptions remaining = opt;
+  remaining.max_iter -= completed;
+  remaining.rmm = 0;
+  EigenResult res = solver.solve(remaining);
+  ++refreshes_;
+  res.iterations += completed;
+
+  // A second breakdown must not turn into a converged zero vector, even in an unweighted buffer band.
+  if (sx_) ham_.apply_s(solver.psi(), sx_, nb_);
+  const double err = orthonormality_error(dev_, solver.psi(), nks_, nb_, npw_, ham_.basis().gamma_half(), sx_);
+  const auto& norms = solver.residual_norms();
+  LDFT_REQUIRE(err < 1e-9 && std::all_of(norms.begin(), norms.end(), [](double v) { return std::isfinite(v); }),
+               "LOBPCG: rank loss in " << bad << " channels after " << completed
+                                       << " iterations; invalid double restart (orthonormality error " << err << ")");
+  // The result is already in one of our shared blocks. Rebind the mixed workspace around it.
+  int dst = 0;
+  while (blocks_.block(dst) != solver.psi()) ++dst;
+  assign(dst);
+  eps_ = solver.eigenvalues();
+  return res;
 }
 
 void LobpcgMixed::adopt(const c32* src) {
@@ -529,6 +570,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
   EigenResult res;
   ArenaScope scope(dev_.arena());
   Arena& ar = dev_.arena();
+  const auto scratch = ar.mark();
   double* d_norm = ar.alloc<double>(nvec);
   double* d_ekin = ar.alloc_zero<double>(nvec);
   const double eta = opt.precond_eta;
@@ -694,6 +736,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
   const std::size_t snap_bytes = static_cast<std::size_t>(n) * sizeof(c64) * (ov ? 3 : 2) + nvec * sizeof(double) + 4096;
   double r_snap = 1e300, r_floor_best = 1e300;
   int floor_stall = 0;
+  int bad = 0;
 
   for (int it = 0;;) {
     c64 *x = x_, *hx = hx_;
@@ -921,7 +964,8 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       }
     }
     if (tail_gram_ >= 1 || ov) {
-      assembled = direct_update(real, cx, cs, gram, dinv, dinv_s, tail_gram_ == 1 || ov, nconv) || assembled;
+      bad = direct_update(real, cx, cs, gram, dinv, dinv_s, nconv, assembled, opt.comm);
+      if (bad) break;
       std::swap(p_, tp_);
       std::swap(hp_, thp_);
       if (ov) std::swap(sp_, tsp_);
@@ -950,8 +994,8 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     {
       ScopedTimer timer(dev_, "tail: Cholesky and triangular solves");
       // the factor R of the Gram matrix (near the unit matrix) and its inverse
-      const int bad = cholesky_inverse(dev_, gram, nb, nks, real, dinv);
-      LDFT_REQUIRE(bad == 0, "LOBPCG: the updated block lost its rank in " << bad << " channels");
+      bad = factor_update(dev_, gram, nb, nks, real, dinv, opt.comm);
+      if (bad) break;
       // X' = X (c R^-1) + T + T (R^-1 - 1); the last term is tiny and is formed in single precision
       gemm_batched(dev_, 'N', 'N', nb, nb, nb, one, cx, nb, sg, dinv, nb, sg, zero, tmp, nb, sg, nks);
       dev_.copy(cx, tmp, static_cast<std::size_t>(nks) * sg * sizeof(c64));
@@ -992,8 +1036,16 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     res.max_residual = r_snap;
     r_ref = r_snap;
   }
-  if (assembled) restore_orthonormality(real);
-  if (ov) restore_s_orthonormality(real);
+  if (!bad && ov) bad = restore_s_orthonormality(real, opt.comm);
+  if (!bad && !ov && tail_gram_ == 2) {
+    // The step-size test for assembly was local to each k-point slice.
+    if (opt.comm) assembled = opt.comm->any(assembled);
+    if (assembled) bad = restore_orthonormality(real, opt.comm);
+  }
+  if (bad) {
+    ar.release(scratch);  // including any floor snapshot; the FP64 solver uses the same arena
+    return restart_double(opt, res.iterations, bad);
+  }
   r_full_ = r_ref;
   dev_.download(eps_.data(), d_eps_, eps_.size() * sizeof(double));
   return res;

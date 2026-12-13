@@ -13,7 +13,7 @@ BOHR_ANG = 0.529177210903
 OptResult = namedtuple("OptResult", "symbols positions energy converged steps forces")
 
 
-def build_mol(symbols, positions, basis="pcSseg-2", charge=0):
+def build_mol(symbols, positions, basis="pcSseg-2", charge=0, spin=0):
     """PySCF Mole in Angstrom; basis from PySCF's library, a file (NWChem format), else the Basis Set Exchange
     (as molecular_nmr)."""
     import os
@@ -42,7 +42,7 @@ def build_mol(symbols, positions, basis="pcSseg-2", charge=0):
     els = sorted(set(symbols))
     ecp = {el: e for el in els if (e := load_ecp(el))}
     return gto.M(atom=[(s, tuple(p)) for s, p in zip(symbols, np.asarray(positions, float))],
-                 basis={el: load(el) for el in els}, ecp=ecp, charge=charge, unit="Angstrom", verbose=0)
+                 basis={el: load(el) for el in els}, ecp=ecp, charge=charge, spin=spin, unit="Angstrom", verbose=0)
 
 
 def _ase_calculator_base():
@@ -51,14 +51,14 @@ def _ase_calculator_base():
 
 
 class NativeCalculator(_ase_calculator_base()):
-    """ASE calculator: energy (eV) and forces (eV/A) of NativeRKS. Each SCF starts from the previous geometry's
-    converged occupied orbitals, re-orthonormalised in the new overlap (same atoms and basis).
-    scf: further NativeRKS options (coarse_grid_level, single_switch, ...)."""
+    """ASE calculator: energy (eV) and forces (eV/A) of NativeRKS or NativeUKS (with optional solvent/embedding).
+    Each SCF starts from the previous geometry's converged occupied orbitals, re-orthonormalised in the new
+    overlap (same atoms and basis). scf: further NativeRKS/NativeUKS options."""
 
     implemented_properties = ["energy", "forces"]
 
     def __init__(self, xc="pbe0", basis="pcSseg-2", auxbasis="def2-universal-jkfit", grid_level=3, charge=0,
-                 conv_tol=1e-10, conv_tol_grad=1e-6, **scf):
+                 spin=0, conv_tol=1e-10, conv_tol_grad=1e-6, solvent=None, embedding=None, **scf):
         super().__init__()
         # molecular_nmr.shielding's switches: a coarse first grid, FP32 K / XC until max |[F, D]| < 1e-5 (the last
         # cycles and the gradient in FP64)
@@ -79,6 +79,8 @@ class NativeCalculator(_ase_calculator_base()):
         if len(scf["gpus"]) > 1 or scf.get("neural_xc_hook") is not None:
             raise NotImplementedError("NativeCalculator requires one GPU and no neural XC hook")
         self.xc, self.basis, self.auxbasis, self.grid_level, self.charge = xc, basis, auxbasis, grid_level, charge
+        self.spin = int(spin)
+        self.solvent, self.embedding = solvent, embedding
         self.conv_tol, self.conv_tol_grad, self.scf_opts = conv_tol, conv_tol_grad, scf
         self.mf = None
         self.ncalls = 0
@@ -88,8 +90,19 @@ class NativeCalculator(_ase_calculator_base()):
         prev = self.mf
         if prev is None or prev.mol.nao != mol.nao or prev.mol.natm != mol.natm:
             return None
-        co = prev.mo_coeff[:, prev.mo_occ > 0]
         s = mol.intor_symmetric("int1e_ovlp")
+        if np.asarray(prev.mo_coeff).ndim == 3:
+            dms = []
+            for spin in range(2):
+                co = prev.mo_coeff[spin][:, prev.mo_occ[spin] > 0]
+                if co.shape[1] == 0:
+                    dms.append(np.zeros((mol.nao, mol.nao), dtype=float))
+                else:
+                    w, u = np.linalg.eigh(co.T @ s @ co)
+                    co = co @ (u / np.sqrt(w)) @ u.T
+                    dms.append(co @ co.T)
+            return np.stack(dms)
+        co = prev.mo_coeff[:, prev.mo_occ > 0]
         w, u = np.linalg.eigh(co.T @ s @ co)
         co = co @ (u / np.sqrt(w)) @ u.T
         return 2.0 * co @ co.T
@@ -99,11 +112,13 @@ class NativeCalculator(_ase_calculator_base()):
 
         from ase.calculators.calculator import all_changes
 
-        from .gto_scf import NativeRKS
+        from .gto_scf import NativeRKS, NativeUKS
         super().calculate(atoms, properties, system_changes or all_changes)
-        mol = build_mol(self.atoms.get_chemical_symbols(), self.atoms.get_positions(), self.basis, self.charge)
-        mf = NativeRKS(mol, xc=self.xc, auxbasis=self.auxbasis, grid_level=self.grid_level, conv_tol=self.conv_tol,
-                       conv_tol_grad=self.conv_tol_grad, **self.scf_opts)
+        mol = build_mol(self.atoms.get_chemical_symbols(), self.atoms.get_positions(), self.basis, self.charge,
+                        spin=self.spin)
+        cls = NativeUKS if self.spin != 0 else NativeRKS
+        mf = cls(mol, xc=self.xc, auxbasis=self.auxbasis, grid_level=self.grid_level, conv_tol=self.conv_tol,
+                 conv_tol_grad=self.conv_tol_grad, solvent=self.solvent, embedding=self.embedding, **self.scf_opts)
         dm0 = self._guess(mol)
         t0 = time.perf_counter()
         mf.kernel(dm0=dm0)
@@ -119,15 +134,16 @@ class NativeCalculator(_ase_calculator_base()):
 
 
 def optimize(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-universal-jkfit", grid_level=3,
-             charge=0, fmax=0.01, steps=300, optimizer="bfgs", logfile=None, trajectory=None, calc=None, **scf):
-    """Relax a closed-shell molecule (positions in Angstrom) until every atom's force is below fmax (eV/A; ASE's
-    criterion), like ORCA's "! PBE0 pcSseg-2 Opt". optimizer: "bfgs", "lbfgs" or "fire" (ASE).
+             charge=0, spin=0, fmax=0.01, steps=300, optimizer="bfgs", logfile=None, trajectory=None, calc=None,
+             solvent=None, embedding=None, **scf):
+    """Relax a closed- or open-shell molecule (positions in Angstrom) until every atom's force is below fmax
+    (eV/A; ASE's criterion), like ORCA's "! PBE0 pcSseg-2 Opt". optimizer: "bfgs", "lbfgs" or "fire" (ASE).
     Returns OptResult(symbols, positions (A), energy (Eh), converged, steps, forces (eV/A))."""
     from ase import Atoms
     from ase.optimize import BFGS, FIRE, LBFGS
     atoms = Atoms(list(symbols), positions=np.asarray(positions, float))
     atoms.calc = calc or NativeCalculator(xc=xc, basis=basis, auxbasis=auxbasis, grid_level=grid_level,
-                                          charge=charge, **scf)
+                                          charge=charge, spin=spin, solvent=solvent, embedding=embedding, **scf)
     opts = {"bfgs": BFGS, "lbfgs": LBFGS, "fire": FIRE}
     if optimizer not in opts:
         raise ValueError(f"optimizer must be one of {', '.join(opts)}")
@@ -151,12 +167,14 @@ def optimize_many(molecules, **kwargs):
 
 
 def optimize_shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-universal-jkfit",
-                       grid_level=3, charge=0, fmax=0.01, opt_kwargs=None, nmr_kwargs=None):
+                       grid_level=3, charge=0, spin=0, fmax=0.01, solvent=None, embedding=None,
+                       opt_kwargs=None, nmr_kwargs=None):
     """Opt, then NMR at the same level (ORCA: "! PBE0 pcSseg-2 Opt NMR"): returns (OptResult, sigma (natm, 3, 3),
     iso (natm,)) with loupdft.molecular_nmr.shielding(device="native") at the optimised geometry."""
     from .molecular_nmr import shielding
     res = optimize(symbols, positions, xc=xc, basis=basis, auxbasis=auxbasis, grid_level=grid_level,
-                   charge=charge, fmax=fmax, **(opt_kwargs or {}))
+                   charge=charge, spin=spin, fmax=fmax, solvent=solvent, embedding=embedding, **(opt_kwargs or {}))
     sigma, iso = shielding(symbols, res.positions, xc=xc, basis=basis, auxbasis=auxbasis, grid_level=grid_level,
-                           charge=charge, device="native", **(nmr_kwargs or {}))
+                           charge=charge, spin=spin, device="native", solvent=solvent, embedding=embedding,
+                           **(nmr_kwargs or {}))
     return res, sigma, iso

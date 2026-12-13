@@ -1015,7 +1015,7 @@ class TenXC:
         k0 = w0 > 1e-12 * max(float(w0.max()), 1e-300)
         c0 = u0[:, k0] * np.sqrt(w0[k0])
         j0 = self.fit_j.get_j(2.0 * dm_avg)
-        _, _, va0, vb0 = self.fit_j.vxc_uks(None, None, "pbe", 1.0, 1.0, factors_a=c0, factors_b=c0, omega=0.0)
+        _, _, va0, vb0 = self.fit_j.vxc_uks_rs(None, None, "pbe", 1.0, 1.0, factors_a=c0, factors_b=c0, omega=0.0)
         ea, ca = self._diag(self.h + j0 + 0.5 * (va0 + vb0))
         eb, cb = ea.copy(), ca.copy()
         fa_prev = fb_prev = None
@@ -1030,7 +1030,7 @@ class TenXC:
             dma = coa @ coa.T if coa.shape[1] > 0 else np.zeros((nao, nao))
             dmb = cob @ cob.T if cob.shape[1] > 0 else np.zeros((nao, nao))
             j = self.fit_j.get_j(dma + dmb)
-            _, _, va, vb = self.fit_j.vxc_uks(None, None, "pbe", 1.0, 1.0, factors_a=coa, factors_b=cob, omega=0.0)
+            _, _, va, vb = self.fit_j.vxc_uks_rs(None, None, "pbe", 1.0, 1.0, factors_a=coa, factors_b=cob, omega=0.0)
             fa, fb = self.h + j + va, self.h + j + vb
             if fa_prev is not None:
                 fa = 0.6 * fa + 0.4 * fa_prev
@@ -1444,8 +1444,8 @@ class TenXC:
 
     def _lr_sl_exchange_uks(self, co_a, co_b):
         kind = "r2scan" if self.sr_x in ("r2scan", "r2scan_ityh") else "pbe"
-        e, _, va, vb = self.fit_j.vxc_uks(None, None, kind, 1.0, 0.0, factors_a=co_a, factors_b=co_b, omega=0.0)
-        es, _, vsa, vsb = self.fit_j.vxc_uks(None, None, self.sr_kind, 1.0, 0.0, factors_a=co_a, factors_b=co_b,
+        e, _, va, vb = self.fit_j.vxc_uks_rs(None, None, kind, 1.0, 0.0, factors_a=co_a, factors_b=co_b, omega=0.0)
+        es, _, vsa, vsb = self.fit_j.vxc_uks_rs(None, None, self.sr_kind, 1.0, 0.0, factors_a=co_a, factors_b=co_b,
                                              omega=self.omega)
         return e - es, va - vsa, vb - vsb
 
@@ -1462,7 +1462,7 @@ class TenXC:
 
         a_sr_s = self.a_sr_scf
         xs_sr = 1.0 - a_sr_s
-        e_sr, _, v_sr_a, v_sr_b = self.fit_j.vxc_uks(
+        e_sr, _, v_sr_a, v_sr_b = self.fit_j.vxc_uks_rs(
             None, None, self.sr_kind, xs_sr, self.c_sr_scale, factors_a=co_a, factors_b=co_b, omega=self.omega
         )
         va = j + v_sr_a
@@ -1669,40 +1669,40 @@ class TenXC:
                         cma = ca_o - eps * ua_tan
                         cpb = cb_o + eps * ub_tan
                         cmb = cb_o - eps * ub_tan
-                        _, _, vap, vbp = tx.fit_j.vxc_uks(None, None, tx.sr_kind, 1.0 - a_sr_s, tx.c_sr_scale,
+                        _, _, vap, vbp = tx.fit_j.vxc_uks_rs(None, None, tx.sr_kind, 1.0 - a_sr_s, tx.c_sr_scale,
                                                           factors_a=cpa, factors_b=cpb, omega=tx.omega)
-                        _, _, vam, vbm = tx.fit_j.vxc_uks(None, None, tx.sr_kind, 1.0 - a_sr_s, tx.c_sr_scale,
+                        _, _, vam, vbm = tx.fit_j.vxc_uks_rs(None, None, tx.sr_kind, 1.0 - a_sr_s, tx.c_sr_scale,
                                                           factors_a=cma, factors_b=cmb, omega=tx.omega)
                         r1a += (vap - vam) / (2.0 * eps)
                         r1b += (vbp - vbm) / (2.0 * eps)
                         if tx.a_lr_scf < 1.0:
                             kind_full = "r2scan" if tx.sr_x in ("r2scan", "r2scan_ityh") else "pbe"
-                            _, _, vfap, vfbp = tx.fit_j.vxc_uks(None, None, kind_full, 1.0, 0.0,
+                            _, _, vfap, vfbp = tx.fit_j.vxc_uks_rs(None, None, kind_full, 1.0, 0.0,
                                                                 factors_a=cpa, factors_b=cpb, omega=0.0)
-                            _, _, vfam, vfbm = tx.fit_j.vxc_uks(None, None, kind_full, 1.0, 0.0,
+                            _, _, vfam, vfbm = tx.fit_j.vxc_uks_rs(None, None, kind_full, 1.0, 0.0,
                                                                 factors_a=cma, factors_b=cmb, omega=0.0)
-                            _, _, vsap, vsbp = tx.fit_j.vxc_uks(None, None, tx.sr_kind, 1.0, 0.0,
+                            _, _, vsap, vsbp = tx.fit_j.vxc_uks_rs(None, None, tx.sr_kind, 1.0, 0.0,
                                                                 factors_a=cpa, factors_b=cpb, omega=tx.omega)
-                            _, _, vsam, vsbm = tx.fit_j.vxc_uks(None, None, tx.sr_kind, 1.0, 0.0,
+                            _, _, vsam, vsbm = tx.fit_j.vxc_uks_rs(None, None, tx.sr_kind, 1.0, 0.0,
                                                                 factors_a=cma, factors_b=cmb, omega=tx.omega)
                             r1a += (1.0 - tx.a_lr_scf) * ((vfap - vsap) - (vfam - vsam)) / (2.0 * eps)
                             r1b += (1.0 - tx.a_lr_scf) * ((vfbp - vsbp) - (vfbm - vsbm)) / (2.0 * eps)
                     else:
-                        _, _, vap, vbp = tx.fit_j.vxc_uks(dm0_a + eps * d1a, dm0_b + eps * d1b, tx.sr_kind,
+                        _, _, vap, vbp = tx.fit_j.vxc_uks_rs(dm0_a + eps * d1a, dm0_b + eps * d1b, tx.sr_kind,
                                                           1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
-                        _, _, vam, vbm = tx.fit_j.vxc_uks(dm0_a - eps * d1a, dm0_b - eps * d1b, tx.sr_kind,
+                        _, _, vam, vbm = tx.fit_j.vxc_uks_rs(dm0_a - eps * d1a, dm0_b - eps * d1b, tx.sr_kind,
                                                           1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
                         r1a += (vap - vam) / (2.0 * eps)
                         r1b += (vbp - vbm) / (2.0 * eps)
                         if tx.a_lr_scf < 1.0:
                             kind_full = "r2scan" if tx.sr_x in ("r2scan", "r2scan_ityh") else "pbe"
-                            _, _, vfap, vfbp = tx.fit_j.vxc_uks(dm0_a + eps * d1a, dm0_b + eps * d1b, kind_full,
+                            _, _, vfap, vfbp = tx.fit_j.vxc_uks_rs(dm0_a + eps * d1a, dm0_b + eps * d1b, kind_full,
                                                                 1.0, 0.0, omega=0.0)
-                            _, _, vfam, vfbm = tx.fit_j.vxc_uks(dm0_a - eps * d1a, dm0_b - eps * d1b, kind_full,
+                            _, _, vfam, vfbm = tx.fit_j.vxc_uks_rs(dm0_a - eps * d1a, dm0_b - eps * d1b, kind_full,
                                                                 1.0, 0.0, omega=0.0)
-                            _, _, vsap, vsbp = tx.fit_j.vxc_uks(dm0_a + eps * d1a, dm0_b + eps * d1b, tx.sr_kind,
+                            _, _, vsap, vsbp = tx.fit_j.vxc_uks_rs(dm0_a + eps * d1a, dm0_b + eps * d1b, tx.sr_kind,
                                                                 1.0, 0.0, omega=tx.omega)
-                            _, _, vsam, vsbm = tx.fit_j.vxc_uks(dm0_a - eps * d1a, dm0_b - eps * d1b, tx.sr_kind,
+                            _, _, vsam, vsbm = tx.fit_j.vxc_uks_rs(dm0_a - eps * d1a, dm0_b - eps * d1b, tx.sr_kind,
                                                                 1.0, 0.0, omega=tx.omega)
                             r1a += (1.0 - tx.a_lr_scf) * ((vfap - vsap) - (vfam - vsam)) / (2.0 * eps)
                             r1b += (1.0 - tx.a_lr_scf) * ((vfbp - vsbp) - (vfbm - vsbm)) / (2.0 * eps)
@@ -2142,7 +2142,7 @@ class TenXC:
                     k_full_b = self.fit_j.get_k_factors(co_b) if nb > 0 else np.zeros((nao, nao))
                     e_k_full = -0.5 * (float(np.einsum("ij,ji->", dm_a, k_full_a)) +
                                        float(np.einsum("ij,ji->", dm_b, k_full_b)))
-                e_sr_tgt, _, v_sr_a, v_sr_b = self.fit_j.vxc_uks(
+                e_sr_tgt, _, v_sr_a, v_sr_b = self.fit_j.vxc_uks_rs(
                     None, None, self.sr_kind, 1.0 - self.a_sr, self.c_sr_scale,
                     factors_a=co_a, factors_b=co_b, omega=self.omega,
                 )

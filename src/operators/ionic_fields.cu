@@ -7,8 +7,8 @@
 
 namespace ldft {
 
-IonicFields::IonicFields(Device& dev, RhoGrid& grid, const SpeciesTables& tables)
-    : dev_(dev), grid_(grid), tables_(tables) {
+IonicFields::IonicFields(Device& dev, RhoGrid& grid, const SpeciesTables& tables, const Coulomb2D* coulomb_2d)
+    : dev_(dev), grid_(grid), tables_(tables), coulomb_2d_(coulomb_2d) {
   Arena& ar = dev.arena();
   vloc_g_ = ar.alloc_zero<c64>(grid.ng());
   rho_core_g_ = ar.alloc_zero<c64>(grid.ng());
@@ -18,12 +18,14 @@ IonicFields::IonicFields(Device& dev, RhoGrid& grid, const SpeciesTables& tables
   tau_core_r_ = ar.alloc_zero<double>(grid.nfft());
 }
 
-const EwaldResult& IonicFields::ewald(const AtomList& atoms) const {
-  if (!have_ewald_) {
+const EwaldResult& IonicFields::ewald(const AtomList& atoms, double eta_scale) const {
+  if (!have_ewald_ || eta_scale != ewald_eta_scale_) {
     ScopedTimer timer(dev_, "Ewald (host)");
     std::vector<double> z(atoms.natoms());
     for (int a = 0; a < atoms.natoms(); ++a) z[a] = tables_.zval(atoms.species()[a]);
-    ewald_ = Ewald::compute(grid_.basis().lattice(), atoms.cart(), z);
+    ewald_ = coulomb_2d_ ? Ewald::compute_2d(grid_.basis().lattice(), atoms.cart(), z, eta_scale)
+                         : Ewald::compute(grid_.basis().lattice(), atoms.cart(), z, eta_scale);
+    ewald_eta_scale_ = eta_scale;
     have_ewald_ = true;
   }
   return ewald_;
@@ -34,6 +36,7 @@ void IonicFields::update(const AtomList& atoms) {
   const PwBasis& basis = grid_.basis();
   const double* gv = basis.d_rho_g();
   const double* g2v = basis.d_rho_g2();
+  const double* f2d = coulomb_2d_ ? coulomb_2d_->f2d() : nullptr;
   const double* cart = atoms.d_cart();
   const i32* spec = atoms.d_species();
   const SpeciesView* sv = tables_.d_species();
@@ -61,8 +64,11 @@ void IonicFields::update(const AtomList& atoms) {
     for (int s = 0; s < nsp; ++s) {
       const SpeciesView& sp = sv[s];
       double fv;
-      if (g2 < 1e-14) fv = sp.vloc_g0;
-      else fv = table_eval(sp.vloc_sr, q) - sp.zval * exp(-0.25 * g2) / g2;
+      // Under 2D Coulomb truncation (Sohier et al., PRB 96, 075448, 2017; QE upflib/vloc_mod.f90:154):
+      // omit the 3D long-range erf part at G = 0 (keeping vloc_sr(0) = vloc_g0 - Z/4) and multiply
+      // the long-range Gaussian-screened Coulomb term at G != 0 by f_2D(G).
+      if (g2 < 1e-14) fv = f2d ? table_eval(sp.vloc_sr, 0.0) : sp.vloc_g0;
+      else fv = table_eval(sp.vloc_sr, q) - sp.zval * exp(-0.25 * g2) / g2 * (f2d ? f2d[g] : 1.0);
       const double fc = sp.nlcc ? table_eval(sp.rho_core, q) : 0.0;
       const double fa = table_eval(sp.rho_atom, q);
       const double ft = sp.nlcc ? table_eval(sp.tau_core, q) : 0.0;

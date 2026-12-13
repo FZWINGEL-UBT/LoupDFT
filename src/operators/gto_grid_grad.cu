@@ -314,4 +314,137 @@ double GtoGrid::xc_grad(const GtoXc& xc, const double* xf, int ncol, int natm, c
   return exc;
 }
 
+double GtoGrid::xc_grad_uks(const GtoXc& xc, const double* xa, int na_occ, const double* xb, int nb_occ, int natm,
+                            const std::vector<double>& atoms, const std::vector<int>& ao_atom,
+                            const std::vector<int>& owner, const std::vector<double>& vol,
+                            const std::vector<double>& radii_a, double* grad) {
+  LDFT_REQUIRE(xc.kind == kGtoLda || xc.kind == kGtoPbe, "gto xc_grad_uks: supports only LDA and PBE");
+  LDFT_REQUIRE(static_cast<int>(owner.size()) == npoints_ && static_cast<int>(vol.size()) == npoints_,
+               "gto xc_grad_uks: " << owner.size() << " owners for " << npoints_ << " points");
+  LDFT_REQUIRE(static_cast<int>(ao_atom.size()) == nao_, "gto xc_grad_uks: ao_atom size");
+  if (na_occ <= 0 && nb_occ <= 0) {
+    std::fill_n(grad, 3 * natm, 0.0);
+    return 0.0;
+  }
+  auto& ar = dev_.arena();
+  ArenaScope sc(ar);
+  const int nb = block_, nm = nact_max_;
+  std::vector<int> own_s(npoints_);
+  std::vector<double> vol_s(npoints_);
+  for (int i = 0; i < npoints_; ++i) {
+    own_s[i] = owner[perm_[i]];
+    vol_s[i] = vol[perm_[i]];
+  }
+  int* d_own = ar.alloc<int>(std::max(npoints_, 1));
+  double* d_vol = ar.alloc<double>(std::max(npoints_, 1));
+  int* d_aoat = ar.alloc<int>(nao_);
+  dev_.upload(d_own, own_s.data(), npoints_ * sizeof(int));
+  dev_.upload(d_vol, vol_s.data(), npoints_ * sizeof(double));
+  dev_.upload(d_aoat, ao_atom.data(), nao_ * sizeof(int));
+  std::vector<double> rinv(static_cast<std::size_t>(natm) * natm, 0.0);
+  for (int a = 0; a < natm; ++a)
+    for (int b = 0; b < natm; ++b) {
+      if (a == b) continue;
+      double r2 = 0.0;
+      for (int x = 0; x < 3; ++x) r2 += (atoms[3 * a + x] - atoms[3 * b + x]) * (atoms[3 * a + x] - atoms[3 * b + x]);
+      rinv[a * natm + b] = 1.0 / std::sqrt(r2);
+    }
+  double* d_R = ar.alloc<double>(3LL * natm);
+  double* d_rinv = ar.alloc<double>(static_cast<i64>(natm) * natm);
+  double* d_ra = ar.alloc<double>(static_cast<i64>(natm) * natm);
+  dev_.upload(d_R, atoms.data(), 3LL * natm * sizeof(double));
+  dev_.upload(d_rinv, rinv.data(), rinv.size() * sizeof(double));
+  dev_.upload(d_ra, radii_a.data(), rinv.size() * sizeof(double));
+  double* gacc = ar.alloc_zero<double>(3LL * natm);
+  double* fpt = ar.alloc_zero<double>(std::max(npoints_, 1));
+  double* phi = ar.alloc<double>(4LL * nb * nm);
+  double* hes = ar.alloc<double>(6LL * nb * nm);
+  double* xsa = ar.alloc<double>(static_cast<i64>(nm) * std::max(na_occ, 1));
+  double* xsb = ar.alloc<double>(static_cast<i64>(nm) * std::max(nb_occ, 1));
+  double* pxa = ar.alloc<double>(4LL * nb * std::max(na_occ, 1));
+  double* pxb = ar.alloc<double>(4LL * nb * std::max(nb_occ, 1));
+  double* qq = ar.alloc<double>(4LL * nb * nm);
+  double* pva = ar.alloc<double>(4LL * nb);
+  double* pvb = ar.alloc<double>(4LL * nb);
+  double* ew = ar.alloc<double>(nb);
+  double* nwa = ar.alloc<double>(nb);
+  double* nwb = ar.alloc<double>(nb);
+  double exc = 0.0;
+  for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
+    const int n = chunks_[c].n, na = chunks_[c].na, p0 = chunks_[c].p0;
+    if (na == 0) continue;
+    const i64 ld = 4LL * n, ldh = 6LL * n;
+    eval_ao2(c, phi, hes);
+    density_uks(c, xc, phi, xa, na_occ, xb, nb_occ, xsa, xsb, pxa, pxb, pva, pvb, ew, nwa, nwb);
+    const double* pts = points_ + 4LL * p0;
+    const double* e1 = ew;
+    double* fp = fpt + p0;
+    parallel_for(dev_, n, [=] __device__(i64 g) {
+      const double w = pts[4 * g + 3];
+      fp[g] = w != 0.0 ? e1[g] / w : 0.0;
+    });
+    const auto s = reduce_sum<1>(dev_, n, [=] __device__(i64 g, double* a) { a[0] += e1[g]; });
+    exc += s[0];
+    const int* ow = d_own + p0;
+    const int* ao = act_ao_ + chunks_[c].a0;
+    const int* aoat = d_aoat;
+    const double *ph = phi, *hs = hes;
+    double* ga = gacc;
+    const int nocs[2] = {na_occ, nb_occ};
+    const double* pxs[2] = {pxa, pxb};
+    const double* xss[2] = {xsa, xsb};
+    const double* pvs[2] = {pva, pvb};
+    for (int spin = 0; spin < 2; ++spin) {
+      if (nocs[spin] <= 0) continue;
+      gemm_f64(dev_, 'N', 'T', static_cast<int>(ld), na, nocs[spin], 1.0, pxs[spin], static_cast<int>(ld), xss[spin],
+               na, 0.0, qq, static_cast<int>(ld));
+      const double *q = qq, *vv = pvs[spin];
+      auto tval = [=] __device__(i64 g, i64 m, double* t) {
+        const double* pm = ph + m * ld;
+        const double* hm = hs + m * ldh;
+        const double* qm = q + m * ld;
+        const double a = vv[g], b[3] = {vv[n + g], vv[2 * n + g], vv[3 * n + g]};
+        const double q0 = qm[g];
+        const double inner = a * q0 + b[0] * qm[n + g] + b[1] * qm[2 * n + g] + b[2] * qm[3 * n + g];
+        const int hidx[3][3] = {{0, 1, 2}, {1, 3, 4}, {2, 4, 5}};
+        for (int x = 0; x < 3; ++x) {
+          double bh = 0.0;
+          for (int y = 0; y < 3; ++y) bh += b[y] * hm[hidx[x][y] * n + g];
+          t[x] = pm[(1 + x) * n + g] * inner + bh * q0;
+        }
+      };
+      parallel_for(dev_, n, [=] __device__(i64 g) {
+        const int o = ow[g];
+        if (o < 0) return;
+        double u[3] = {0.0, 0.0, 0.0};
+        for (i64 m = 0; m < na; ++m) {
+          double t[3];
+          tval(g, m, t);
+          for (int x = 0; x < 3; ++x) u[x] += t[x];
+        }
+        for (int x = 0; x < 3; ++x) atomicAdd(&ga[3 * o + x], 2.0 * u[x]);
+      });
+      parallel_for(dev_, na, [=] __device__(i64 m) {
+        double u[3] = {0.0, 0.0, 0.0};
+        for (i64 g = 0; g < n; ++g) {
+          if (ow[g] < 0) continue;
+          double t[3];
+          tval(g, m, t);
+          for (int x = 0; x < 3; ++x) u[x] += t[x];
+        }
+        const int at = aoat[ao[m]];
+        for (int x = 0; x < 3; ++x) atomicAdd(&ga[3 * at + x], -2.0 * u[x]);
+      });
+    }
+  }
+  const int blocks = (npoints_ + kBeckeThreads - 1) / kBeckeThreads;
+  if (blocks > 0) {
+    becke_grad_kernel<<<blocks, kBeckeThreads, 3 * natm * sizeof(double), dev_.stream()>>>(
+        npoints_, points_, d_own, d_vol, fpt, natm, d_R, d_rinv, d_ra, gacc);
+    LDFT_CUDA(gpuGetLastError());
+  }
+  dev_.download(grad, gacc, 3LL * natm * sizeof(double));
+  return exc;
+}
+
 }  // namespace ldft::gto

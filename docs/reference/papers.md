@@ -11,6 +11,8 @@ LoupDFT implements published electronic-structure methods across periodic plane-
 | Kohn-Sham density functional theory | P. Hohenberg & W. Kohn, *Phys. Rev.* **136**, B864 (1964); W. Kohn & L. J. Sham, *Phys. Rev.* **140**, A1133 (1965). |
 | Monkhorst-Pack Brillouin-zone sampling | H. J. Monkhorst & J. D. Pack, *Phys. Rev. B* **13**, 5188 (1976). |
 | Ewald lattice summation | P. P. Ewald, *Ann. Phys.* **369**, 253 (1921). |
+| Self-consistent slab dipole correction (`dipole_correction`, `dipole_eamp`) | J. Neugebauer & M. Scheffler, *Phys. Rev. B* **46**, 16067 (1992); L. Bengtsson, *Phys. Rev. B* **59**, 12301 (1999). |
+| 2D Coulomb truncation & Parry 2D Ewald (`coulomb_truncation="2d"`) | T. Sohier, M. Calandra & F. Mauri, *Phys. Rev. B* **96**, 075448 (2017); D. E. Parry, *Surf. Sci.* **49**, 433 (1975); *Surf. Sci.* **54**, 195 (1976). |
 | PZ81 LDA correlation (`lda_pz`) | J. P. Perdew & A. Zunger, *Phys. Rev. B* **23**, 5048 (1981). |
 | PW92 LDA correlation (`lda_pw`, `lda_pw_qe`, RPA Table I) | J. P. Perdew & Y. Wang, *Phys. Rev. B* **45**, 13244 (1992). |
 | PBE GGA (`pbe`, `pbe_qe`) | J. P. Perdew, K. Burke & M. Ernzerhof, *Phys. Rev. Lett.* **77**, 3865 (1996); erratum **78**, 1396 (1997). |

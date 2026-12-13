@@ -85,9 +85,12 @@ class GtoDf {
   // nao x nao, overwritten.
   void exchange_right(const double* x, int nset, double* k, bool anti);
   int exchange_right_cols() const { return by_cols_; }
-  // co: device nao x nocc; d: device nao x nao (= 2 Co Co^T); centres: host nao x 3 (each AO's atom);
-  // vj, vk: device 3 x nao x nao (column-major blocks), overwritten.
-  void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj, double* vk);
+  // co: device nao x nocc (may be nullptr when nocc == 0 or vk == nullptr); d: device nao x nao (may be nullptr
+  // when vj == nullptr); centres: host nao x 3 (each AO's atom); c_ext_far: optional device naux_raw vector
+  // subtracted from c_fit = M^-1 (P|D) for exact zero-cost far-field RI embedding GIAO
+  // (V_ext_far = -sum_P (mn|P) c_ext_far[P]); vj, vk: device 3 x nao x nao (either may be nullptr), overwritten.
+  void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj, double* vk,
+               const double* c_ext_far = nullptr);
   int npair() const { return npair_; }
   // exchange() in single precision (unpacked blocks, products and per-block sums in FP32, summed in FP64):
   // about 1e-7 relative, for early SCF cycles
@@ -100,13 +103,21 @@ class GtoDf {
   // set_exchange_single is on. Stored B only (not split / direct).
   void exchange_local(const double* l, int nocc, const std::vector<int>& noff, const std::vector<int>& nidx,
                       const std::vector<int>& ooff, double* k);
-  // c_P = sum_mn B_P,mn d_mn (device naux)
+  // c_P = sum_mn B_P,mn d_mn (device naux, W-fitted representation)
   void fit_coeffs(const double* d, double* c);
+  // c_raw = M^-1 (P|D) (device naux_raw, raw spherical auxiliary representation; uncompressed DF only).
+  void fit_coeffs_raw(const double* d, double* c_raw);
+  // J_mn = sum_P (mn|P) c_raw[P] (direct mode uses c_raw; stored B uses c_w = W M c_raw).
+  void aux_j_from_coeffs(const double* c_raw, const double* c_w, double* j);
   // Nuclear gradient of E_J - hyb / 4 tr(D K[D]) for D = X X^T (x: device nao x ncol), the energy of these
   // fits (gto_df_grad.cu): per orbital function m the derivative by its centre, h_ao[d nao + m], and per
   // auxiliary function P likewise h_aux[d naux + P] (device, overwritten); the gradient on atom A is the sum
   // over A's functions of both.
   void grad_jk(const double* x, int ncol, double hyb, double* h_ao, double* h_aux);
+  // Spin-polarized nuclear gradient of E_J[D_tot] - hyb/2 (tr(D_a K[D_a]) + tr(D_b K[D_b])) where
+  // D_a = ca ca^T (nao x na), D_b = cb cb^T (nao x nb; nb == 0 allowed), D_tot = dm_tot (or D_a + D_b if nullptr).
+  void grad_jk_uks(const double* dm_tot, const double* ca, int na, const double* cb, int nb, double hyb, double* h_ao,
+                   double* h_aux);
 
   struct DevBasis {
     Shell* shells = nullptr;

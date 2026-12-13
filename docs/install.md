@@ -59,8 +59,8 @@ The CUDA build passes `-Werror cross-execution-space-call` to `nvcc` so any acci
 
 ## AMD ROCm / HIP build
 
-!!! warning "Compile-verified only — not yet tested on AMD hardware"
-    The HIP backend compiles and links cleanly under ROCm 7.2+ with zero undefined symbols, but **it has never been executed on an AMD GPU**. Its numerical results and runtime behavior are unverified until hardware validation completes; see [Multi-GPU & ROCm/HIP](guide/multi-gpu-and-rocm.md) and [Limitations & Roadmap](limitations.md).
+!!! warning "AMD hardware validation pending"
+    The HIP backend compiles and links under ROCm 7.2+, but numerical results and runtime behavior remain unverified. See [Multi-GPU & ROCm/HIP](guide/multi-gpu-and-rocm.md) and [Limitations & Roadmap](limitations.md).
 
 The same `src/` tree builds for AMD GPUs via `tools/build_hip.sh` (which invokes `make GPU=hip`):
 

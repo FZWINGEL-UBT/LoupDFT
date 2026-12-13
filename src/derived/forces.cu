@@ -39,8 +39,16 @@ void add_set_forces(Device& dev, const PwBasis& wb, int nks, const NonlocalProje
 }  // namespace
 
 Forces::Forces(Device& dev, RhoGrid& grid, const IonicFields& ions, EffectivePotential& potential,
-               const Hamiltonian& ham, const AtomList& atoms, const SpeciesTables& tables)
-    : dev_(dev), grid_(grid), ions_(ions), potential_(potential), ham_(ham), atoms_(atoms), tables_(tables) {}
+               const Hamiltonian& ham, const AtomList& atoms, const SpeciesTables& tables,
+               const DipoleCorrection* dipole)
+    : dev_(dev),
+      grid_(grid),
+      ions_(ions),
+      potential_(potential),
+      ham_(ham),
+      atoms_(atoms),
+      tables_(tables),
+      dipole_(dipole ? dipole : potential.dipole()) {}
 
 ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, const double* rho, const double* tau,
                            const UltrasoftState* us, DerivativeShare* share) {
@@ -56,6 +64,7 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
   out.nonlocal.assign(natoms, zero);
   out.hubbard.assign(natoms, zero);
   out.augmentation.assign(natoms, zero);
+  out.dipole.assign(natoms, zero);
   out.total.assign(natoms, zero);
 
   // ---- Ewald ----
@@ -80,6 +89,7 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
     const bool core = ions_.has_core();
     const double* gv = basis.d_rho_g();
     const double* g2v = basis.d_rho_g2();
+    const double* f2d = ions_.coulomb_2d() ? ions_.coulomb_2d()->f2d() : nullptr;
     const double* cart = atoms_.d_cart();
     const i32* spec = atoms_.d_species();
     const SpeciesView* sv = tables_.d_species();
@@ -100,7 +110,10 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
         return;
       }
       const double q = sqrt(g2);
-      const double vl = 4.0 * 3.14159265358979323846 * (table_eval(sp.vloc_sr, q) - sp.zval * exp(-0.25 * g2) / g2);
+      // Under 2D Coulomb truncation (Sohier et al., PRB 96, 075448, 2017; QE cutoff_force_lc):
+      // multiply the long-range Gaussian-screened Coulomb tail by f_2D(G).
+      const double lr = sp.zval * exp(-0.25 * g2) / g2 * (f2d ? f2d[g] : 1.0);
+      const double vl = 4.0 * 3.14159265358979323846 * (table_eval(sp.vloc_sr, q) - lr);
       fv[i] = c64{vl * rho_g[g].re, vl * rho_g[g].im};
       if (fc) {
         const double vc = sp.nlcc ? 4.0 * 3.14159265358979323846 * table_eval(sp.rho_core, q) : 0.0;
@@ -182,12 +195,24 @@ ForceTerms Forces::compute(const c64* psi, const double* weight, int nband, cons
   }
 
   if (us && !waves_only_) us->aug->add_forces(us->veff, *us->bec, out.augmentation);
+  if (!waves_only_ && dipole_ != nullptr) {
+    ScopedTimer t(dev_, "forces: dipole");
+    ArenaScope dip_scope(dev_.arena());
+    const double* rtot = rho;
+    if (nspin == 2) {
+      double* rtot_buf = ar.alloc<double>(n);
+      parallel_for(dev_, n, [=] __device__(i64 r) { rtot_buf[r] = rho[r] + rho[n + r]; });
+      rtot = rtot_buf;
+    }
+    const DipoleState ds = dipole_->evaluate(rtot);
+    out.dipole = dipole_->forces(atoms_, tables_, ds);
+  }
   if (waves_only_)
-    for (auto* f : {&out.ewald, &out.local, &out.core}) f->assign(natoms, zero);
+    for (auto* f : {&out.ewald, &out.local, &out.core, &out.dipole}) f->assign(natoms, zero);
   for (int a = 0; a < natoms; ++a)
     for (int c = 0; c < 3; ++c)
       out.total[a][c] = out.ewald[a][c] + out.local[a][c] + out.core[a][c] + out.nonlocal[a][c] + out.hubbard[a][c] +
-                        out.augmentation[a][c];
+                        out.augmentation[a][c] + out.dipole[a][c];
   (void)vol;
   return out;
 }

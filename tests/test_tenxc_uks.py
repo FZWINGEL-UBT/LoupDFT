@@ -34,7 +34,7 @@ def test_vxc_uks_matches_pyscf(kind, pyscf_xc):
         cb = mf.mo_coeff[1][:, :nb]
         fit = DensityFit(mol, df.addons.make_auxmol(mol, "def2-universal-jkfit"), omega=0.0)
         fit.set_grid(mf.grids.coords, mf.grids.weights)
-        exc_gpu, nel_gpu, va_gpu, vb_gpu = fit.vxc_uks(None, None, kind, 1.0, 1.0, factors_a=ca, factors_b=cb)
+        exc_gpu, nel_gpu, va_gpu, vb_gpu = fit.vxc_uks_rs(None, None, kind, 1.0, 1.0, factors_a=ca, factors_b=cb)
 
         assert abs(nel_gpu - mol.nelectron) < 1e-4
         assert abs(exc_gpu - exc_ref) < 1e-8
@@ -58,7 +58,7 @@ def test_vxc_uks_sr_reduces_to_rks_and_matches_fd(kind):
     fit_cs = DensityFit(mol_cs, df.addons.make_auxmol(mol_cs, "def2-universal-jkfit"), omega=0.0)
     fit_cs.set_grid(g_cs.coords, g_cs.weights)
     e_r, _, v_r = fit_cs.vxc(None, kind, 0.5, 0.5, factors=co * np.sqrt(2.0), omega=0.42)
-    e_u, _, va_u, vb_u = fit_cs.vxc_uks(None, None, kind, 0.5, 0.5, factors_a=co, factors_b=co, omega=0.42)
+    e_u, _, va_u, vb_u = fit_cs.vxc_uks_rs(None, None, kind, 0.5, 0.5, factors_a=co, factors_b=co, omega=0.42)
     assert abs(e_u - e_r) < 1e-11
     np.testing.assert_allclose(va_u, v_r, atol=1e-10, rtol=1e-10)
     np.testing.assert_allclose(vb_u, v_r, atol=1e-10, rtol=1e-10)
@@ -72,7 +72,7 @@ def test_vxc_uks_sr_reduces_to_rks_and_matches_fd(kind):
     grids.build()
     fit = DensityFit(mol, df.addons.make_auxmol(mol, "def2-universal-jkfit"), omega=0.0)
     fit.set_grid(grids.coords, grids.weights)
-    _, _, va, vb = fit.vxc_uks(dma, dmb, kind, 0.5, 0.5, omega=0.42)
+    _, _, va, vb = fit.vxc_uks_rs(dma, dmb, kind, 0.5, 0.5, omega=0.42)
 
     rng = np.random.default_rng(7)
     da = rng.standard_normal(dma.shape)
@@ -80,8 +80,8 @@ def test_vxc_uks_sr_reduces_to_rks_and_matches_fd(kind):
     db = rng.standard_normal(dmb.shape)
     db = 0.5 * (db + db.T)
     h = 1e-6
-    ep, _, _, _ = fit.vxc_uks(dma + h * da, dmb + h * db, kind, 0.5, 0.5, omega=0.42)
-    em, _, _, _ = fit.vxc_uks(dma - h * da, dmb - h * db, kind, 0.5, 0.5, omega=0.42)
+    ep, _, _, _ = fit.vxc_uks_rs(dma + h * da, dmb + h * db, kind, 0.5, 0.5, omega=0.42)
+    em, _, _, _ = fit.vxc_uks_rs(dma - h * da, dmb - h * db, kind, 0.5, 0.5, omega=0.42)
     fd = (ep - em) / (2.0 * h)
     an = float(np.einsum("ij,ij->", va, da) + np.einsum("ij,ij->", vb, db))
     assert abs(an - fd) < 1e-7 * max(1.0, abs(an))
@@ -96,7 +96,7 @@ def test_vxc_uks_sr_reduces_to_rks_and_matches_fd(kind):
         gh.build()
         fh = DensityFit(mol_h, df.addons.make_auxmol(mol_h, "def2-universal-jkfit"), omega=0.0)
         fh.set_grid(gh.coords, gh.weights)
-        ec_h, _, _, _ = fh.vxc_uks(None, None, kind, 0.0, 1.0, factors_a=ca_h, factors_b=np.zeros((mol_h.nao, 0)),
+        ec_h, _, _, _ = fh.vxc_uks_rs(None, None, kind, 0.0, 1.0, factors_a=ca_h, factors_b=np.zeros((mol_h.nao, 0)),
                                    omega=0.42)
         assert abs(ec_h) < 1e-13
 

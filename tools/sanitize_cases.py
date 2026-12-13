@@ -40,6 +40,16 @@ def cases():
                   frac=np.array([[0.0, 0.0, 0.0], [0.27, 0.256, 0.246]]))
     au = dict(cell=util.fcc_primitive(7.71), species=[util.upf("Au_us")], atom_species=[0],
               frac=np.zeros((1, 3)))
+    a_al = 7.63 / np.sqrt(2.0)
+    d_al = 7.63 / np.sqrt(3.0)
+    hex_cell = lambda lz: np.array([[a_al, 0.0, 0.0], [-0.5 * a_al, 0.5 * np.sqrt(3.0) * a_al, 0.0], [0.0, 0.0, lz]])
+    z_al_o = lambda lz: 0.5 + (np.array([0.0, d_al, d_al + 2.15]) - 0.5 * (d_al + 2.15)) / lz
+    al_o_dip = dict(cell=hex_cell(22.0), species=[util.dojo("Al"), util.dojo("O")], atom_species=[0, 0, 1],
+                    frac=np.array([[0.0, 0.0, z_al_o(22.0)[0]], [1.0 / 3.0, 2.0 / 3.0, z_al_o(22.0)[1]],
+                                   [2.0 / 3.0, 1.0 / 3.0, z_al_o(22.0)[2]]]))
+    al_o_2d = dict(cell=hex_cell(24.0), species=[util.dojo("Al"), util.dojo("O")], atom_species=[0, 0, 1],
+                   frac=np.array([[0.0, 0.0, z_al_o(24.0)[0]], [1.0 / 3.0, 2.0 / 3.0, z_al_o(24.0)[1]],
+                                  [2.0 / 3.0, 1.0 / 3.0, z_al_o(24.0)[2]]]))
     # name: (structure, build, scf, frames of a budgeted path)
     return {
         "si_k": (si, dict(ecut=8.0, kmesh=(2, 2, 2), symmetry=False, xc="pbe", nbands=8), {}, 4),
@@ -57,6 +67,13 @@ def cases():
                                 nbands=8), {}, 3),
         "au_us": (au, dict(ecut=10.0, ecut_rho=100.0, kmesh=(2, 1, 1), symmetry=False, xc="lda_pz", nbands=10,
                            smearing="marzari-vanderbilt"), {"smearing_width": 0.02}, 0),
+        "dipole_slab": (al_o_dip, dict(ecut=10.0, kmesh=(2, 1, 1), symmetry=False, xc="pbe", nbands=10,
+                                       smearing="marzari-vanderbilt", dipole_correction=True,
+                                       dipole_emaxpos="auto", dipole_eopreg=0.1),
+                        {"smearing_width": 0.02}, 2),
+        "coulomb_2d_slab": (al_o_2d, dict(ecut=10.0, kmesh=(2, 2, 1), symmetry=True, xc="pbe", nbands=10,
+                                          smearing="marzari-vanderbilt", coulomb_truncation="2d"),
+                            {"smearing_width": 0.02}, 0),
     }
 
 

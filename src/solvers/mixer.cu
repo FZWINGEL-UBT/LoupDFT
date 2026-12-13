@@ -193,6 +193,7 @@ int Mixer::screening_solve(const c64* b, c64* y, double tol, int max_iter) {
   const double* g2v = basis_.d_rho_g2();
   const double* dloc = ldos_r_;
   const double* lloc = diel_l_;
+  const double* f2d = f2d_;
   ArenaScope scope(dev_.arena());
   Arena& ar = dev_.arena();
   double* vr = ar.alloc<double>(n);
@@ -219,7 +220,13 @@ int Mixer::screening_solve(const c64* b, c64* y, double tol, int max_iter) {
   auto precondition = [&](const c64* in, c64* out) {
     parallel_for(dev_, ng, [=] __device__(i64 g) {
       const double g2 = g2v[g];
-      out[g] = g2 > 1e-14 ? in[g] * (1.0 / (1.0 + q2 / g2 + lmean * em1 * kt2 / (kt2 + em1 * g2))) : in[g];
+      if (g2 > 1e-14) {
+        const double denom = f2d ? (1.0 + f2d[g] * (q2 / g2 + lmean * em1 * kt2 / (kt2 + em1 * g2)))
+                                 : (1.0 + q2 / g2 + lmean * em1 * kt2 / (kt2 + em1 * g2));
+        out[g] = in[g] * (1.0 / denom);
+      } else {
+        out[g] = in[g];
+      }
     });
   };
   auto rdot = [&](const c64* a, const c64* c) {
@@ -230,7 +237,7 @@ int Mixer::screening_solve(const c64* b, c64* y, double tol, int max_iter) {
   auto apply = [&](const c64* in, c64* out) {
     parallel_for(dev_, ng, [=] __device__(i64 g) {
       const double g2 = g2v[g];
-      vg[g] = g2 > 1e-14 ? in[g] * (4.0 * kPi / g2) : c64{0.0, 0.0};
+      vg[g] = g2 > 1e-14 ? (f2d ? in[g] * (4.0 * kPi * f2d[g] / g2) : in[g] * (4.0 * kPi / g2)) : c64{0.0, 0.0};
     });
     grid_->g_to_r(vg, vr);
     double mean = 0.0;

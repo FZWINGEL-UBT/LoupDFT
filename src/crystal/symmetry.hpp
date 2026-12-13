@@ -41,6 +41,17 @@ class Symmetry {
   // 2.5e-4 Ha/Bohr^3 on Si2 with a 4x1x1 mesh).
   Symmetry mesh_compatible(const std::array<int, 3>& n, const std::array<int, 3>& shift, bool time_reversal) const;
 
+  // The operations that leave a sawtooth dipole/external potential along `axis` (default z = 2) invariant
+  // (Neugebauer & Scheffler, PRB 46, 16067, 1992; Bengtsson, PRB 59, 12301, 1999):
+  // W[axis][j] == delta_{axis,j}, W[j][axis] == delta_{axis,j}, and t[axis] integer (tol 1e-6).
+  // Preserves in-plane symmetry (e.g. C_3v on hexagonal (111) slabs) and always forms a closed subgroup.
+  Symmetry dipole_compatible(int axis = 2) const;
+
+  // The operations that leave the 2D truncated Coulomb kernel along `axis` (default z = 2) invariant
+  // (Sohier, Calandra & Mauri, PRB 96, 075448, 2017): W[axis][j] == W[j][axis] == 0 for j != axis and
+  // W[axis][axis] in {+1, -1} (any t[axis] allowed). Always forms a closed subgroup.
+  Symmetry coulomb_2d_compatible(int axis = 2) const;
+
   // The same operations for other positions of the same atoms: the atom map is rebuilt. False, and
   // nothing changes, if one of the operations does not map those atoms onto themselves.
   bool remap(const Lattice& lat, const std::vector<int>& species, const std::vector<Vec3>& frac, double tol = 1e-5);

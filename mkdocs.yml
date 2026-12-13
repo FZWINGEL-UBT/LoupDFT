@@ -112,4 +112,5 @@ nav:
       - C ABI Headers: reference/c-api.md
       - Environment Variables: reference/environment.md
       - Literature & Citations: reference/papers.md
+      - Solvation & QM/MACE Sources: PAPER_SOURCES_SOLVATION.md
   - Development: development.md

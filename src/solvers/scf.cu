@@ -577,6 +577,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
   // inner products as well (weights 0.1 to 10 against the density's coefficients) gained nothing.
   const bool mix_tau = tau_out_ != nullptr && opt.mix_tau != 0;
   Mixer mixer(dev_, grid_.basis(), nspin, mix_opt, mix_tau ? static_cast<i64>(nspin) * n : 0);
+  if (potential_.coulomb_2d()) mixer.set_coulomb_2d(potential_.coulomb_2d()->f2d());
   // the dielectric model's localisation, from each step's input density
   double* diel_l = mix_opt.diel_eps > 1.0 && mix_opt.diel_local == 1 ? ar.alloc<double>(n) : nullptr;
   if (diel_l) mixer.set_dielectric(&grid_, diel_l);
@@ -907,6 +908,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     res.e_hartree = en.hartree;
     res.e_xc = en.xc;
     res.e_local = en.local;
+    res.e_dipole = en.dipole;
     res.e_one = occ.band_energy - vin_rho_out - vu_n + en.local;
     // After a single-precision H X: sum w eps = <T + V_nl> + int veff rho_out for the output density of the
     // same vectors and weights, from the wavefunctions. For the state a budget accepts (its last step, or a
@@ -922,7 +924,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     res.e_hubbard = e_u;
     res.hubbard_err = ns_err;
     res.hubbard_ns = ns_out;
-    res.energy = res.e_one + en.hartree + en.xc + res.e_ewald + occ.smearing_term + e_u;
+    res.energy = res.e_one + en.hartree + en.xc + en.dipole + res.e_ewald + occ.smearing_term + e_u;
     if (paw_) {
       // the band energy holds sum D1(B_in) B_out: replaced by E_PAW(B_out) (QE's deband and epaw). Between
       // the steps (paw_step_energy = 0) E_PAW(B_out) is taken to first order from the input's evaluation,
@@ -940,7 +942,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
       }
       res.energy += paw_part;
     }
-    if (no_energy) res.energy = res.e_hartree = res.e_xc = res.e_local = res.e_one = std::nan("");
+    if (no_energy) res.energy = res.e_hartree = res.e_xc = res.e_local = res.e_dipole = res.e_one = std::nan("");
     res.fermi = occ.fermi;
     res.fermi_spin = occ.fermi_spin;
     res.rho_err = rho_err;
@@ -1123,6 +1125,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     waves_single_ = false;
   }
   bool direct_ran = false;  // (its PAW energy is exact already)
+  bool direct_called = false;
   if (direct_ok && !res.converged && xl_budget == 0 && !res.xl_accepted) {
     if (opt_in.smearing == Smearing::None && !aug_) {
       direct_minimize(opt_in, res);
@@ -1130,6 +1133,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
       direct_minimize_ensemble(opt_in, res, pb_out);
       direct_ran = paw_ != nullptr;
     }
+    direct_called = true;
     if (hubbard_) ns_out = res.hubbard_ns;
   }
   if (paw_ && !opt.paw_step_energy && !pb_out.empty() && !direct_ran) {
@@ -1172,7 +1176,68 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
                       "energy is wrong. Set nbands higher (or max_top_occupation, to accept it).");
   // forces and stress take the Hubbard potential of the output occupations (the derivative of E_U)
   if (hubbard_) hubbard_->set_potential(ns_out);
+  if (!direct_called) finalize_slab_outputs(rho_out_, res);
   return res;
+}
+
+void ScfDriver::finalize_slab_outputs(const double* rho, ScfResult& res) {
+  const DipoleCorrection* dip = potential_.dipole();
+  const Coulomb2D* c2d = potential_.coulomb_2d();
+  if (!dip && !c2d) return;
+
+  const i64 n = grid_.nfft();
+  const int nspin = nspin_;
+  const Lattice& lat = grid_.basis().lattice();
+
+  ArenaScope scope(dev_.arena());
+  Arena& ar = dev_.arena();
+  double* v_elstat = ar.alloc<double>(n);
+  potential_.electrostatic_potential(rho, v_elstat);
+  DipoleCorrection::planar_average_z(dev_, grid_, v_elstat, 1, false, res.v_elstat_planar);
+  DipoleCorrection::planar_average_z(dev_, grid_, rho, nspin, true, res.rho_planar);
+
+  if (dip != nullptr) {
+    const double* rtot = rho;
+    if (nspin == 2) {
+      double* rtot_buf = ar.alloc<double>(n);
+      parallel_for(dev_, n, [=] __device__(i64 r) { rtot_buf[r] = rho[r] + rho[n + r]; });
+      rtot = rtot_buf;
+    }
+    const DipoleState ds = dip->evaluate(rtot);
+    res.dipole = ds.dipole;
+    res.dipole_el = ds.dipole_el;
+    res.dipole_ion = ds.dipole_ion;
+    res.dipole_field = ds.dipole_field;
+    res.dipole_jump_charge = ds.jump_charge;
+
+    const VacuumLevels vl =
+        c2d != nullptr
+            ? DipoleCorrection::extract_vacuum_2d(lat, atoms_, dip->options().eamp, res.fermi,
+                                                  res.v_elstat_planar, res.rho_planar)
+            : DipoleCorrection::extract_vacuum_dipole(lat, dip->emaxpos_used(), dip->options().eopreg,
+                                                      dip->options().eamp, res.fermi,
+                                                      res.v_elstat_planar, res.rho_planar);
+    res.v_vac_low = vl.v_vac_low;
+    res.v_vac_high = vl.v_vac_high;
+    res.work_function_low = vl.work_function_low;
+    res.work_function_high = vl.work_function_high;
+    res.vacuum_slope = vl.vacuum_slope;
+  } else {
+    const DipoleState ds = DipoleCorrection::compute_2d_dipole(lat, atoms_, tables_, res.rho_planar);
+    res.dipole = ds.dipole;
+    res.dipole_el = ds.dipole_el;
+    res.dipole_ion = ds.dipole_ion;
+    res.dipole_field = 0.0;
+    res.dipole_jump_charge = 0.0;
+
+    const VacuumLevels vl =
+        DipoleCorrection::extract_vacuum_2d(lat, atoms_, 0.0, res.fermi, res.v_elstat_planar, res.rho_planar);
+    res.v_vac_low = vl.v_vac_low;
+    res.v_vac_high = vl.v_vac_high;
+    res.work_function_low = vl.work_function_low;
+    res.work_function_high = vl.work_function_high;
+    res.vacuum_slope = vl.vacuum_slope;
+  }
 }
 
 void ScfDriver::set_band_comm(Comm* comm) {

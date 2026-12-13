@@ -80,7 +80,7 @@ See the [Quickstart](quickstart.md) for runnable examples covering plane-wave SC
 
     ---
 
-    Norm-conserving, ultrasoft, and PAW datasets (UPF v2), generated LDA/PBE/r²SCAN kernels matching Libxc 7, collinear spin polarization, space-group symmetry reduction, Dudarev [DFT+U](guide/dft-plus-u.md) (`atomic` and `ortho-atomic`), batched [eigensolvers & mixing](guide/solvers-and-mixing.md), [warm restarts & XL-BOMD](guide/restarts-and-xlbomd.md), and [ASE workflows](guide/workflows-and-ase.md).
+    Norm-conserving, ultrasoft, and PAW datasets (UPF v2), generated LDA/PBE/r²SCAN kernels matching Libxc 7, collinear spin polarization, space-group symmetry reduction, asymmetric-slab dipole correction & 2D Coulomb truncation (with work functions and planar potentials), Dudarev [DFT+U](guide/dft-plus-u.md) (`atomic` and `ortho-atomic`), batched [eigensolvers & mixing](guide/solvers-and-mixing.md), [warm restarts & XL-BOMD](guide/restarts-and-xlbomd.md), and [ASE workflows](guide/workflows-and-ase.md).
 
     [Plane-Wave Guide](guide/plane-wave.md)
 
@@ -112,7 +112,7 @@ See the [Quickstart](quickstart.md) for runnable examples covering plane-wave SC
 
     ---
 
-    Single-process multi-GPU execution for plane-wave SCF, crystal GIPAW NMR, and explicit TenXC response-node partitioning (`response_gpus`), plus a vendor-isolated AMD ROCm/HIP build (`tools/build_hip.sh`, compile-verified; AMD hardware run pending).
+    Single-process multi-GPU execution for plane-wave SCF, crystal GIPAW NMR, and explicit TenXC response-node partitioning (`response_gpus`), plus a vendor-isolated AMD ROCm/HIP build (`tools/build_hip.sh`, AMD hardware validation pending).
 
     [Multi-GPU & ROCm Guide](guide/multi-gpu-and-rocm.md)
 

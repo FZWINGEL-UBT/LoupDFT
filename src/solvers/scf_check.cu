@@ -49,16 +49,7 @@ std::pair<double, double> ScfDriver::output_residual(const std::vector<double>& 
   double orth_err = 0.0;
   if (aug_) {
     ham_.apply_s(x, sxv, m);
-    wave_gemm(dev_, real, 'C', 'N', m, m, npw, c64{1, 0}, x, npw, sx, sxv, npw, sx, c64{0, 0}, gram, m, sg, nks);
-    std::vector<c64> gh(static_cast<std::size_t>(nks) * sg);
-    dev_.download(gh.data(), gram, gh.size() * sizeof(c64));
-    for (int k = 0; k < nks; ++k)
-      for (int j = 0; j < m; ++j)
-        for (int i = 0; i < m; ++i) {
-          const c64 v = gh[static_cast<std::size_t>(k) * sg + i + static_cast<std::size_t>(j) * m];
-          const double re = v.re - (i == j ? 1.0 : 0.0);
-          orth_err = std::max(orth_err, std::sqrt(re * re + v.im * v.im));
-        }
+    orth_err = orthonormality_error(dev_, x, nks, m, npw, real, sxv);
     orthonormalize_s(dev_, x, sxv, nks, m, npw, real);
     ham_.apply_s(x, sxv, m);
   } else {

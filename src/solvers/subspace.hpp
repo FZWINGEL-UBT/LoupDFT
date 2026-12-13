@@ -30,9 +30,10 @@ void project_out(Device& dev, const Cplx<R>* x, int nbx, Cplx<R>* w, int nbw, in
 template <class R>
 void orthonormalize_s(Device& dev, Cplx<R>* x, Cplx<R>* sx, int nks, int nband, int npw, bool real = false);
 
-// Largest deviation |(x^H x - 1)_ij| over all channels (a check; synchronises).
+// Largest deviation |(x^H S x - 1)_ij| over all channels (a check; synchronises). Null sx means S = I.
 template <class R>
-double orthonormality_error(Device& dev, const Cplx<R>* x, int nks, int nband, int npw, bool real = false);
+double orthonormality_error(Device& dev, const Cplx<R>* x, int nks, int nband, int npw, bool real = false,
+                            const Cplx<R>* sx = nullptr);
 
 // A double-precision view of a small complex array: the array itself for R = double, a converted copy in
 // the arena's scratch for R = float (valid until the enclosing ArenaScope ends).

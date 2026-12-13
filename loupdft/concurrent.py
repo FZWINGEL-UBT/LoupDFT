@@ -46,9 +46,11 @@ def label(structures: Sequence[dict], workers: int = 4, forces: bool = True, str
     potentials.
 
     structures: dictionaries of System arguments (cell, species, atom_species, frac, and optionally kmesh,
-    kshift, symmetry and build parameters); params: parameters common to all (ecut, xc, SCF parameters).
-    A structure's own entries win. Returns per structure the SCF result's energy, converged, iterations and
-    gap, with ``forces`` ``[natoms][3]`` (Ha/Bohr) and ``stress`` ``[3][3]`` (Ha/Bohr^3) as asked."""
+    kshift, symmetry and build parameters such as ``dipole_correction`` or ``coulomb_truncation``); params:
+    parameters common to all (ecut, xc, SCF parameters). A structure's own entries win. Returns per structure
+    the SCF result's energy, converged, iterations and gap, with ``forces`` ``[natoms][3]`` (Ha/Bohr) and
+    ``stress`` ``[3][3]`` (Ha/Bohr^3) as asked, plus ``dipole`` (e*Bohr), ``work_function_low`` (Ha), and
+    ``work_function_high`` (Ha) when finite."""
 
     def one(st: dict) -> dict:
         kw = {**params, **st}
@@ -57,6 +59,10 @@ def label(structures: Sequence[dict], workers: int = 4, forces: bool = True, str
         with System(**args, **build) as s:
             r = s.scf(**run)
             out = {k: r[k] for k in ("energy", "converged", "iterations", "gap")}
+            for k in ("dipole", "work_function_low", "work_function_high"):
+                val = r.get(k)
+                if val is not None and np.isfinite(val):
+                    out[k] = float(val)
             if forces and stress:
                 fs = s.forces_and_stress()
                 out["forces"], out["stress"] = np.asarray(fs["forces"]), np.asarray(fs["stress"])

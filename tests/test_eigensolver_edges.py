@@ -111,10 +111,14 @@ def test_an_unreachable_tolerance_stops_cleanly(solver, precision):
         assert np.abs(eps[0, :nconv] - ref[:nconv]).max() < 1e-9  # stagnation must not degrade the result
 
 
+def aluminium():
+    return dict(cell=7.65 * np.eye(3), species=[util.upf("Al")], atom_species=[0] * 4,
+                frac=np.array([[0, 0, 0], [0.02, 0.49, 0.515], [0.5, 0, 0.5], [0.49, 0.52, 0.0]]))
+
+
 def test_solvers_agree_on_a_metal():
     k, w = util.monkhorst_pack(2, 2, 2)
-    st = dict(cell=7.65 * np.eye(3), species=[util.upf("Al")], atom_species=[0] * 4,
-              frac=np.array([[0, 0, 0], [0.02, 0.49, 0.515], [0.5, 0, 0.5], [0.49, 0.52, 0.0]]))
+    st = aluminium()
     energies = {}
     for solver, precision in SOLVERS:
         with System(ecut=10.0, kpts=k, weights=w, nbands=14, xc="pbe", smearing="marzari-vanderbilt",
@@ -124,6 +128,25 @@ def test_solvers_agree_on_a_metal():
             energies[(solver, precision)] = r["energy"]
     e = np.array(list(energies.values()))
     assert e.max() - e.min() < 1e-8, energies
+
+
+def test_mixed_tail_matches_double_on_a_metal_with_batched_complex_grams():
+    # 16 channels: above the small-batch LAPACK limit, even for this small metallic cell.
+    st = aluminium()
+    k, w = util.monkhorst_pack(4, 4, 1)
+    reference = None
+    for options in (dict(precision="double"), dict(tail_gram=1), dict(tail_gram=0), dict(tail_gram=2)):
+        with System(ecut=10.0, kpts=k, weights=w, nbands=14, xc="pbe", smearing="marzari-vanderbilt",
+                    **options, **st) as s:
+            r = s.scf(smearing_width=0.2 / 27.211386, scf_etol=1e-11, scf_rtol=1e-9)
+            assert r["converged"] and r["final_orthonormality"] < 1e-9, options
+            assert np.isfinite(r["final_residual"]) and r["final_residual"] < 1e-6, options
+            state = r["energy"], s.forces()["forces"]
+            if reference is None:
+                reference = state
+            else:
+                assert abs(state[0] - reference[0]) < 1e-8, options
+                np.testing.assert_allclose(state[1], reference[1], atol=5e-7, rtol=0)
 
 
 def test_solvers_agree_on_a_spin_polarised_molecule():

@@ -14,6 +14,9 @@ void System::nmr_rank(const NmrOptions& opt) {
   LDFT_REQUIRE(params.nspin == 1, "NMR: one spin");
   // the k+q Hamiltonians carry no Hubbard term: with U the ground state would be of another operator
   LDFT_REQUIRE(ham->hubbard() == nullptr, "NMR: DFT+U is not implemented");
+  LDFT_REQUIRE(params.coulomb_truncation == "none" && params.dipole_correction == 0 && params.dipole_eamp == 0.0,
+               "NMR: not implemented with slab electrostatics (dipole_correction, dipole_eamp, or "
+               "coulomb_truncation='2d')");
   for (std::size_t is = 0; is < species.size(); ++is)
     LDFT_REQUIRE(species[is].has_gipaw, "NMR: species " << is << " has no GIPAW reconstruction in its data set");
   const int nocc = static_cast<int>(std::lround(nelec / 2.0));

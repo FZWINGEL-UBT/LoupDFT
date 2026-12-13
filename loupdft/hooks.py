@@ -106,6 +106,33 @@ def ewald(cell, frac, z, eta_scale: float = 1.0):
     return e.value, f, s
 
 
+def ewald_2d(cell, frac, z, eta_scale: float = 1.0):
+    """Engine 2D-truncated Ewald sum (Parry 1975 + QE G=0 shift, Sohier et al. PRB 96, 075448 (2017)).
+
+    Args:
+        cell: ``(3, 3)`` lattice vectors as rows in Bohr (``a3`` orthogonal to ``a1``, ``a2`` along ``+z``).
+        frac: ``(natoms, 3)`` fractional atomic coordinates.
+        z: ``(natoms,)`` ionic valence charges.
+        eta_scale: Positive multiplier for the default 2D Ewald splitting parameter.
+
+    Returns:
+        Tuple ``(energy, forces, stress)`` in Hartree atomic units: scalar energy (Ha),
+        ``forces`` of shape ``(natoms, 3)`` (Ha/Bohr), and ``stress`` of shape ``(3, 3)``
+        (Ha/Bohr^3, ``sigma = -(1/Omega) dE/deps``).
+    """
+    cell = np.ascontiguousarray(cell, dtype=np.float64).reshape(3, 3)
+    frac = np.ascontiguousarray(frac, dtype=np.float64).reshape(-1, 3)
+    z = np.ascontiguousarray(z, dtype=np.float64).reshape(-1)
+    if len(frac) != len(z):
+        raise ValueError(f"{len(frac)} positions for {len(z)} charges")
+    e = ctypes.c_double()
+    f = np.empty_like(frac)
+    s = np.empty((3, 3), dtype=np.float64)
+    check(lib().ldft_test_ewald_2d(ptr(cell), len(z), ptr(frac), ptr(z), ctypes.c_double(eta_scale), ctypes.byref(e),
+                                   ptr(f), ptr(s)))
+    return e.value, f, s
+
+
 def xc_points(functional: int, ra, rb, saa, sab, sbb) -> np.ndarray:
     """Device XC kernel at points; returns (n, 6): e, vra, vrb, vsaa, vsab, vsbb."""
     inp = np.ascontiguousarray(np.stack([ra, rb, saa, sab, sbb], axis=1), dtype=np.float64)
