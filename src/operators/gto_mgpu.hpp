@@ -55,7 +55,7 @@ class GtoMgpu {
   enum class Memory { Host, Root };
   Device& root_device();
   void coulomb(const double* d, double* j, Memory mem = Memory::Host);
-  void exchange(const double* x, const double* y, int ncol, double* k, Memory mem = Memory::Host);
+  void exchange(const double* x, const double* y, int ncol, double* k, Memory mem = Memory::Host, bool tf32 = false);
   void set_exchange_right(const double* y, int ncol, Memory mem = Memory::Host);
   int exchange_right_cols() const { return by_cols_; }
   enum class RightOp { Product, Antisymmetric, ScfDelta, Reference };

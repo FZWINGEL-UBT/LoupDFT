@@ -4307,6 +4307,96 @@ and both switches were unchanged. At fixed GPU count the largest changes
 were 7.28e-12 Ha, 0.000088 ppm isotropic and 0.000140 ppm per shielding
 component. Across GPU counts the new tensors differed by at most 0.000257 ppm.
 
+### 15.18. Molecular shielding: setup through the final tensor (13 Dec 2026)
+
+Ala4 (43 atoms, 1064 AOs, 1989 auxiliaries), PBE0/pcSseg-2, §15.9 tolerances.
+Seconds from a parsed molecule through isotropic shieldings. Each measurement
+builds a new fit, grids, guess and response. Water warms the libraries and
+communicators; no orbitals, grids or fitted integrals are reused. The first
+call in a new process also pays for device and communicator initialization.
+`tools/mgpu_bench.py` explicitly releases the latter before each solve.
+
+Each row is a separate **matched** A100 comparison with NCCL on distinct
+devices. Medians of ABBA then BAAB for one and four cards, ABBA for two.
+Compare within a row: host contention, allocation stalls and memory capacity
+vary between nodes. Do not multiply the relative gains.
+
+| Change | 1 GPU before → after | 2 GPUs before → after | 4 GPUs before → after |
+|---|---:|---:|---:|
+| Initial guess, metric and occupied orbitals (`e55fc63`) | 7.724 → 7.234 | 4.865 → 4.103 | 3.188 → 2.632 |
+| Overlap grid construction and distribute Becke weights (`d02efb8`) | 7.011 → 7.187 | 3.938 → 3.879 | 2.599 → 2.404 |
+| Magnetic transforms and corrected response predictor (`5aefb75`) | 7.608 → 7.104 | 4.374 → 4.054 | 3.299 → 3.152 |
+| Earlier occupied solves and device nuclear factors (`fde33f6`) | 6.505 → 6.307 | 3.746 → 3.506 | 2.285 → 2.159 |
+| Quadrature, field contraction and core GIAO (`5c79060`) | 6.322 → 5.975 | 3.436 → 3.170 | 2.117 → 2.000 |
+| Direct spherical packing and grouped gathers, first part of `f76e743` | 6.223 → 5.963 | 3.400 → 3.332 | 2.250 → 2.172 |
+| Rank-local grid packing and peer reductions, second part of `f76e743` | 5.400 → 5.491 | 3.091 → 3.037 | 1.934 → 1.900 |
+
+The last comparison used 80 GB SXM4 cards. Installing the ordered fine
+grid took 40 → 16 ms on four cards, 43 → 19 ms on two and 27 → 29 ms on
+one. The single-card wall time rose 1.7% in that comparison. On four cards
+the SCF exchange scaled 3.72×, the response 3.43× and the complete workflow
+2.89×. Setup still cost 0.505 s, versus 0.751 s on one GPU. Separately, the
+high-level `shielding` wrapper now screens for a safe orbital overlap with a
+shifted Cholesky factorization. Marginal cases still use the original
+eigenvalue test at 1e-7 to decide on an even-tempered fit.
+
+The occupied solver uses invariant-subspace refinement between full
+diagonalizations (see [arXiv:1307.6439](https://arxiv.org/abs/1307.6439)).
+It rejects small gaps, poor overlap conditioning or failed residual and
+orthogonality checks. A failed trial repeats that step with the dense
+solver; the initial and final eigensystems are always complete. Set
+`LOUPDFT_GTO_RECYCLE=0` to disable or `2` to request diagnostics. Idle
+molecular handles release their large arenas.
+
+For dense hybrid response on suitable NVIDIA GPUs, a TF32 predictor
+is followed by explicit residual replacement and refinement using the
+original exchange precision. `LOUPDFT_CPHF_TF32=0` disables this predictor.
+On Ala4 the change increased CPHF iterations from 8 to 10 but reduced
+four-card CPHF time from 398 to 330 ms. All rows used 18 SCF cycles.
+On four or more ranks with at least 512 AOs, eligible native shielding
+calculations also evaluate the core and its magnetic derivatives on the
+GPUs. The default retains overlapped host evaluation for smaller cases,
+ECPs, ghost or finite nuclei, nonzero common origins and shells above f.
+`LOUPDFT_GTO_CORE_GIAO=0` selects the host path.
+
+At fixed GPU count the largest changes across those paired comparisons
+were below 6e-11 Ha, 0.00010 ppm isotropic and 0.00032 ppm per tensor
+component. In the last comparison the two builds agreed exactly at fixed
+count. The largest component difference across one, two and four cards
+and both transports was 0.000311 ppm. Direct peer reduction avoids
+resizing staging buffers on fully connected groups of up to eight ranks;
+the previous peer path failed intermittently on Ala4 without NCCL.
+Seven physical four-card runs switching between peer and NCCL passed,
+as did 27 NCCL and 23 peer regression cases. ROCm was compile-checked only.
+
+### 15.19. Coarse hybrid SCF predictor (13 Dec 2026)
+
+For single-precision dense exchange on fast-FP64 NVIDIA GPUs (SM80 or
+newer, at least 512 AOs), use TF32 products in the initial Fock build and
+at most eight coarse iterations. This requires a coarse switch of at least
+1e-2 and a single-precision switch of at most 1e-4. The grid switch rebuilds
+the Fock matrix at the same density with the normal exchange precision
+before convergence can be accepted. Set `LOUPDFT_GTO_SCF_TF32=0` to disable
+or `1` to also try this on smaller systems and slower-FP64 CUDA hardware.
+This does not change the fine grid, SCF thresholds, COSX, or response solver.
+
+Matched A100 SXM4 80 GB timings against `f76e743`, §15.18 protocol. Ala8
+uses pcSseg-1 (907 AOs, 157 occupied, 3865 auxiliaries) to keep the same
+in-core fit on every device count. Its measurements use ABBA only.
+
+| System | 1 GPU before → after | 2 GPUs before → after | 4 GPUs before → after | New 4-GPU speedup |
+|---|---:|---:|---:|---:|
+| Ala4/pcSseg-2 | 5.346 → 5.132 | 3.000 → 2.975 | 1.912 → 1.875 | 2.74× |
+| Ala8/pcSseg-1 | 11.122 → 10.652 | 6.425 → 6.180 | 3.961 → 3.846 | 2.77× |
+
+The four-card SCF time fell 7.4% and 7.8% respectively. Both peptides took
+18 SCF cycles, six on the coarse grid, and ten CPHF iterations. The new
+SCF products ran only on the two peptides, not water or alanine. Maximum
+paired changes: 1.41e-11 Ha, 0.000060 ppm isotropic and 0.000142 ppm per
+tensor component. Across GPU counts the largest Ala8 differences were
+0.000400 ppm isotropic and 0.001241 ppm per component. Its response scaled
+3.75×, but setup took 1.074 s on four GPUs versus 1.210 s on one.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

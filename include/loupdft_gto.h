@@ -74,6 +74,8 @@ int ldft_gto_eigh(ldft_gto* g, int n, const double* f, const double* s, double* 
 int ldft_gto_scf_residual(ldft_gto* g, const double* f, const double* s, const double* co, int nocc, double* err);
 /* Resident in-core RKS. One solve per handle. Column-major guess (nao x ninit), symmetric H and S,
  * xc = -1 (HF), 0 (LDA) or 1 (PBE family). tolerances = [energy, commutator, grid, single].
+ * Set grid to zero without a coarse phase. Loose coarse-grid starts can use TF32
+ * exchange products for the initial guess and at most eight coarse iterations.
  * No AO matrices cross the host boundary between begin and end. */
 int ldft_gto_scf_begin(ldft_gto* g, int nocc, int history, int xc, double xs, double cs, double hybrid, int cosx,
                        double enuc, const double* tolerances, const double* h, const double* s,

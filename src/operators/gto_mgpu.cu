@@ -795,7 +795,7 @@ void GtoMgpu::coulomb(const double* d, double* j, Memory mem) {
   });
 }
 
-void GtoMgpu::exchange(const double* x, const double* y, int ncol, double* k, Memory mem) {
+void GtoMgpu::exchange(const double* x, const double* y, int ncol, double* k, Memory mem, bool tf32) {
   const int ns = orb_h_.nsph;
   const i64 nn = static_cast<i64>(ns) * ns;
   const bool same = (x == y);
@@ -827,12 +827,9 @@ void GtoMgpu::exchange(const double* x, const double* y, int ncol, double* k, Me
           const float* uu = rk.ublock32(p0, pb, u);
           for (int i0 = 0; i0 < ncol; i0 += cc) {
             const int nc = std::min(cc, ncol - i0);
-            gemm_batched(dev, 'N', 'N', rows, nc, ns, 1.0f, uu, rows, 0, xf + static_cast<i64>(i0) * ns, ns, 0, 0.0f,
-                         bx, rows, 0, 1);
-            if (!same)
-              gemm_batched(dev, 'N', 'N', rows, nc, ns, 1.0f, uu, rows, 0, yf + static_cast<i64>(i0) * ns, ns, 0, 0.0f,
-                           by, rows, 0, 1);
-            exchange_product32(dev, ns, pb * nc, bx, by, kf, rk.d_out);
+            gemm_product32(dev, 'N', rows, nc, ns, uu, rows, xf + i64(i0) * ns, ns, bx, rows, tf32);
+            if (!same) gemm_product32(dev, 'N', rows, nc, ns, uu, rows, yf + i64(i0) * ns, ns, by, rows, tf32);
+            exchange_product32(dev, ns, pb * nc, bx, by, kf, rk.d_out, nullptr, tf32);
           }
         }
       } else {

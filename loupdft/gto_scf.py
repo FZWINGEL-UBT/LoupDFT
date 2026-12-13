@@ -475,11 +475,12 @@ class NativeRKS:
         coeff = np.empty((n, n), order="F")
         k_time = c_double()
         metrics = np.empty(4)
-        tol = np.array([self.conv_tol, self.conv_tol_grad, self.coarse_switch, self.single_switch or 0.0], float)
         kind = -1 if self.kind is None else self.fit._KINDS[self.kind]
         full, single, reference, incremental = range(4)
         mode = full if self.single_switch is None else single
         coarse = self._on_grid is not None and self._on_grid is not self.grids
+        tol = np.array([self.conv_tol, self.conv_tol_grad, self.coarse_switch if coarse else 0.0,
+                        self.single_switch or 0.0], float)
         self.converged = False
         self.coarse_cycles = self.single_cycles = 0
         check(api.ldft_gto_scf_begin(

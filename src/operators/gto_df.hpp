@@ -129,7 +129,7 @@ class GtoDf {
   // exchange() in single precision (unpacked blocks, products and per-block sums in FP32, summed in FP64):
   // about 1e-7 relative, for early SCF cycles
   void set_exchange_single(bool on) { k_single_ = on; }
-  void exchange_single(const double* x, const double* y, int ncol, double* k);
+  void exchange_single(const double* x, const double* y, int ncol, double* k, bool tf32);
   // For a single SCF change use B(Y + x/2) as the right factor instead of B Y.
   void exchange_right_single(const double* x, int nset, double* k, bool delta, bool tf32);
   // K of D = L L^T (l: device nao x nocc, localized occupied orbitals, columns grouped): group g holds the

@@ -117,7 +117,7 @@ void GtoScf::Operators::set_xc_mode(int mode) const {
   else if (grid) grid->set_mode(mode);
 }
 
-void GtoScf::Operators::exchange(const double* x, int m, Mode mode, double* k) const {
+void GtoScf::Operators::exchange(const double* x, int m, Mode mode, double* k, bool tf32) const {
   if (group) {
     if (mode == Reference) {
       group->set_exchange_right(x, m, Memory::Root);
@@ -125,7 +125,7 @@ void GtoScf::Operators::exchange(const double* x, int m, Mode mode, double* k) c
     } else if (mode == Increment) {
       group->exchange_right(x, 1, RightOp::ScfDelta, k, Memory::Root);
     } else {
-      group->exchange(x, x, m, k, Memory::Root);
+      group->exchange(x, x, m, k, Memory::Root, tf32);
     }
   } else if (mode == Reference) {
     df->exchange_reference(x, m, k);
@@ -133,7 +133,8 @@ void GtoScf::Operators::exchange(const double* x, int m, Mode mode, double* k) c
     df->exchange_delta(x, k);
   } else {
     df->device().zero(k, i64(df->nao()) * df->nao() * sizeof(double));
-    df->exchange(x, x, m, k);
+    if (mode == Single) df->exchange_single(x, x, m, k, tf32);
+    else df->exchange(x, x, m, k);
   }
 }
 
@@ -176,13 +177,20 @@ void GtoScf::guess(const double* initial, int columns, bool single) {
   // The initial density can have more columns than the occupied space.
   if (columns) dev_.upload(c_, initial, i64(n_) * columns * sizeof(double));
   else dev_.zero(c_, n_ * sizeof(double));
-  // The initial Fock is only an orbital seed, never a convergence candidate.
-  fock(c_, std::max(1, columns), single ? Single : Full);
+  // Only the guess and loose-grid predictors may use tensor products.
+  // Limit their number so a difficult solve cannot stall at TF32 precision.
+  // The grid switch rebuilds F and resets DIIS before any convergence test.
+  if (single && !cosx_ && hybrid_ != 0 && thresholds_.grid >= 1e-2 && thresholds_.single <= 1e-4) {
+    const char* tc = std::getenv("LOUPDFT_GTO_SCF_TF32");
+    const bool fast_fp64 = dev_.fp64_ratio() > 0 && dev_.fp64_ratio() <= 4;
+    if (tc ? std::atoi(tc) != 0 : n_ >= 512 && fast_fp64) predictor_steps_ = 9;
+  }
+  fock(c_, std::max(1, columns), single ? Single : Full, true);
   diagonalize(occ_);
   account_exchange();
 }
 
-void GtoScf::fock(const double* x, int columns, Mode mode) {
+void GtoScf::fock(const double* x, int columns, Mode mode, bool coarse) {
   const int n = n_, m = columns;
   const bool update = mode == Increment, reference = mode == Reference;
   double *f = f_, *v = v_, *k = k_, *dx = delta_, *plus = sum_;
@@ -214,7 +222,9 @@ void GtoScf::fock(const double* x, int columns, Mode mode) {
       else fit_.snk->exchange(left, right, m, k, update);
       if (update) fit_.set_single(false);
     } else {
-      fit_.exchange(update ? dx : x, m, mode, k);
+      const bool tf32 = coarse && mode == Single && predictor_steps_ > 0;
+      if (tf32) --predictor_steps_;
+      fit_.exchange(update ? dx : x, m, mode, k, tf32);
     }
     if (reference) dev_.copy(kref_, k, nn_ * sizeof(double));
     LDFT_CUDA(gpuEventRecord(k_end_.handle, dev_.stream()));
@@ -242,7 +252,7 @@ void GtoScf::evaluate(Mode mode, bool coarse, double* metrics) {
   const double* c = c_;
   double* x = x_;
   parallel_for(dev_, no_, [=] __device__(i64 i) { x[i] = 1.4142135623730951 * c[i]; });
-  fock(x, m, mode);
+  fock(x, m, mode, coarse);
   // F D S - S D F, D = 2 Co Co^T. Keep F and F^T distinct. Reuse S Co for a level shift.
   product(dev_, 'N', 'N', n, m, n, s_, c, sx_);
   product(dev_, 'N', 'N', n, m, n, f_, c, x);

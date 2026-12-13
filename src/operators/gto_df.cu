@@ -257,7 +257,7 @@ void GtoDf::release_block(const double* staged) const {
   LDFT_CUDA(gpuEventRecord(static_cast<gpuEvent_t>(ev_used_[slot]), dev_.stream()));
 }
 
-void GtoDf::exchange_single(const double* x, const double* y, int ncol, double* k) {
+void GtoDf::exchange_single(const double* x, const double* y, int ncol, double* k, bool tf32) {
   if (direct_) return direct_exchange(x, 1, y, ncol, k, true);
   ArenaScope sc(dev_.arena());
   auto& ar = dev_.arena();
@@ -284,13 +284,10 @@ void GtoDf::exchange_single(const double* x, const double* y, int ncol, double* 
     pt.mark("unpack");
     for (int i0 = 0; i0 < ncol; i0 += cc) {
       const int nc = std::min(cc, ncol - i0);
-      gemm_batched(dev_, 'N', 'N', rows, nc, ns, 1.0f, uu, rows, 0, xf + static_cast<i64>(i0) * ns, ns, 0, 0.0f, bx,
-                   rows, 0, 1);
-      if (y != x)
-        gemm_batched(dev_, 'N', 'N', rows, nc, ns, 1.0f, uu, rows, 0, yf + static_cast<i64>(i0) * ns, ns, 0, 0.0f, by,
-                     rows, 0, 1);
+      gemm_product32(dev_, 'N', rows, nc, ns, uu, rows, xf + i64(i0) * ns, ns, bx, rows, tf32);
+      if (y != x) gemm_product32(dev_, 'N', rows, nc, ns, uu, rows, yf + i64(i0) * ns, ns, by, rows, tf32);
       pt.mark("bx");
-      exchange_product32(dev_, ns, pb * nc, bx, by, kf, k, &pt);
+      exchange_product32(dev_, ns, pb * nc, bx, by, kf, k, &pt, tf32);
     }
   }
 }
@@ -901,7 +898,7 @@ void GtoDf::coulomb(const double* d, double* j) {
 
 void GtoDf::exchange(const double* x, const double* y, int ncol, double* k) {
   if (direct_) return direct_exchange(x, 1, y, ncol, k, true);
-  if (k_single_) return exchange_single(x, y, ncol, k);
+  if (k_single_) return exchange_single(x, y, ncol, k, false);
   ArenaScope sc(dev_.arena());
   auto& ar = dev_.arena();
   const int ns = orb_.nsph, nau = naux_eff_;

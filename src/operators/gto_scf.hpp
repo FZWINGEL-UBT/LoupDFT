@@ -21,7 +21,7 @@ class GtoScf {
     const std::unique_ptr<GtoSnK>& snk;
     void set_single(bool on) const;
     void set_xc_mode(int mode) const;
-    void exchange(const double* x, int m, Mode mode, double* k) const;
+    void exchange(const double* x, int m, Mode mode, double* k, bool tf32) const;
   };
   GtoScf(Operators fit, int nocc, int history, GtoXc xc, double hybrid, bool cosx, double enuc,
          Thresholds thresholds, const double* h, const double* s);
@@ -34,7 +34,7 @@ class GtoScf {
   const double* recycled_occupied();
 
  private:
-  void fock(const double* x, int columns, Mode mode);
+  void fock(const double* x, int columns, Mode mode, bool coarse);
   void diagonalize(int columns);
   void account_exchange();
 
@@ -47,6 +47,7 @@ class GtoScf {
   const bool cosx_;
   const Thresholds thresholds_;
   const int recycle_;
+  int predictor_steps_ = 0;
   double* basis_ = nullptr;  // last complete eigensystem's orthonormal eigenvectors
   double residual_, recycle_below_ = 1e-1;
   int attempts_ = 0, accepted_ = 0;
