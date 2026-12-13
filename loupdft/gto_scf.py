@@ -79,6 +79,65 @@ def _build_distributed_grid(grid, ranks=0):
         return pts, block, idx, radii
 
 
+def _overlap_above(s, cutoff):
+    """Certify the common full-rank case, with a margin for the spectral fallback."""
+    from scipy.linalg.lapack import dpotrf
+
+    shifted = s.copy(order="F")
+    shifted.flat[::len(s) + 1] -= 2 * cutoff
+    _, info = dpotrf(shifted, lower=True, clean=False, overwrite_a=True)
+    return info == 0
+
+
+def _project_minao(mol):
+    """Return occupied MINAO factors, or None to use PySCF's general projection."""
+    from pyscf import gto
+    from pyscf.scf import atom_hf, hf
+    from scipy.linalg import cho_factor, cho_solve
+
+    # Leave ECP norm restoration, ghosts and super-heavy atoms to PySCF.
+    charges = mol.atom_charges()
+    if mol.has_ecp() or mol.cart or np.any((charges < 1) | (charges > 96)):
+        return None
+
+    # Match pyscf.scf.hf.init_guess_by_minao: use ANOs, not the MINAO
+    # basis alias. Drop unoccupied contractions before the cross integrals.
+    basis, occ = {}, {}
+    for i in range(mol.natm):
+        label = mol.atom_symbol(i)
+        if label in basis:
+            continue
+        symbol = mol.atom_pure_symbol(i)
+        ano = gto.basis.load("ano", symbol)
+        basis[label], occ[label] = [], []
+        for l in range(4):
+            filled, frac = atom_hf.frac_occ(symbol, l)
+            n = filled + int(frac > 0)
+            if not n:
+                continue
+            if l >= len(ano) or ano[l][0] != l or len(ano[l][1]) <= n:
+                return None
+            basis[label].append([l, *(p[:n + 1] for p in ano[l][1:])])
+            occ[label].extend(np.repeat(([2.] * filled + [frac])[:n], 2 * l + 1))
+    weights = np.concatenate([occ[mol.atom_symbol(i)] for i in range(mol.natm)])
+    if not 0 < weights.size < mol.nao:
+        return None
+
+    # S^-1 S_cross is equivalent to the spectral projection only if PySCF
+    # would keep the entire overlap subspace. Never shift the actual solve.
+    s = mol.intor_symmetric("int1e_ovlp")
+    cutoff = max(1e-6, getattr(hf, "overlap_zero_eigenvalue_threshold", 1e-6))
+    if not _overlap_above(s, cutoff):
+        return None
+    atoms = gto.Mole()
+    atoms._atm, atoms._bas, atoms._env = atoms.make_env(mol._atom, basis, [])
+    atoms._built = True
+    rhs = gto.intor_cross("int1e_ovlp", mol, atoms)
+    x = cho_solve(cho_factor(s, lower=True, overwrite_a=True), rhs, overwrite_b=True)
+    x *= np.sqrt(weights)
+    return x
+
+
 def _point_giao(mol):
     from pyscf.gto import mole
 
@@ -211,7 +270,11 @@ class NativeRKS:
             fine = guess_pool.submit(_build_distributed_grid, self.grids, max(1, len(self.gpus)))
 
         def build_grids():
-            for grid in (None if fine is not None else self.grids, self.coarse_grids):
+            if fine is not None:
+                # The coarse Becke partition is also quadratic in atom count.
+                # Prepare its permutation concurrently, then use the fit's GPUs.
+                return _build_distributed_grid(self.coarse_grids, max(1, len(self.gpus)))
+            for grid in (self.grids, self.coarse_grids):
                 if grid is not None:
                     if overlap:
                         _build_distributed_grid(grid)
@@ -237,6 +300,7 @@ class NativeRKS:
                        and os.environ.get("LOUPDFT_GTO_CORE_GIAO", default_core) != "0"
                        and _point_giao(mol))
         int1e = 0.0
+        first_plan = None
         if overlap:
             # Keep device ownership here. Charge only exposed host work to the
             # additive breakdown, even if the fit finishes before the grids.
@@ -247,7 +311,7 @@ class NativeRKS:
                 t1 = time.perf_counter()
                 self.fit = build_fit()
                 wait = time.perf_counter()
-                grid.result()
+                first_plan = grid.result()
                 t1 += time.perf_counter() - wait
                 wait = time.perf_counter()
                 if core is not None:
@@ -275,7 +339,7 @@ class NativeRKS:
                           "use fit_method='dense', k_method='df' for dense DF", stacklevel=2)
         self._on_grid = None
         if self.kind is not None:
-            self._use_grid(self.coarse_grids or self.grids)
+            self._use_grid(self.coarse_grids or self.grids, first_plan)
         t2 = time.perf_counter()
         if not overlap:
             self.s, self.h = one_electron()
@@ -307,9 +371,8 @@ class NativeRKS:
         self.timings.update(grid=t1 - t0, df_build=t2 - t1 - int1e, int1e=t3 - t2 + int1e)
         return fine
 
-    def _use_grid(self, g, ready=None):
+    def _use_grid(self, g, plan=None):
         if self._on_grid is not g:
-            plan = ready.result() if ready is not None else None
             if plan is not None:
                 self.fit._finish_grid(g, plan, install=True)
             else:
@@ -498,7 +561,7 @@ class NativeRKS:
                     self.converged = True
                     break
                 if decision & 1:
-                    self._use_grid(self.grids, fine)
+                    self._use_grid(self.grids, fine.result() if fine is not None else None)
                     if self.k_method == "cosx":
                         self._use_cosx_grid(self.cosx_grids)
                     self.coarse_cycles, coarse = it, False
@@ -532,19 +595,20 @@ class NativeRKS:
         def initial_factor():
             if dm0 is not None:
                 return self._guess_factor(dm0)
-            dm = scf.hf.init_guess_by_minao(mol)
-            # PySCF tags its projected MINAO density with the factors used to
-            # form it. Apply the same rank cut on their much smaller Gram matrix.
-            coeff, occ = getattr(dm, "mo_coeff", None), getattr(dm, "mo_occ", None)
-            if coeff is not None and occ is not None and coeff.ndim == 2 and occ.ndim == 1:
+            x = _project_minao(mol) if mol.nao >= 200 else None
+            if x is None:
+                dm = scf.hf.init_guess_by_minao(mol)
+                coeff, occ = getattr(dm, "mo_coeff", None), getattr(dm, "mo_occ", None)
+                if coeff is None or occ is None or coeff.ndim != 2 or occ.ndim != 1:
+                    return self._guess_factor(dm)
                 mask = occ > 0
-                if np.count_nonzero(mask) < mol.nao:
-                    x = coeff[:, mask] * np.sqrt(occ[mask])
-                    if x.shape[1]:
-                        e, u = np.linalg.eigh(x.T @ x)
-                        keep = e > 1e-12 * e[-1]
-                        return x if keep.all() else x @ u[:, keep]
-            return self._guess_factor(dm)
+                if not 0 < np.count_nonzero(mask) < mol.nao:
+                    return self._guess_factor(dm)
+                x = coeff[:, mask] * np.sqrt(occ[mask])
+            # Apply the density's rank cut on the smaller Gram matrix.
+            e, u = np.linalg.eigh(x.T @ x)
+            keep = e > 1e-12 * e[-1]
+            return x if keep.all() else x @ u[:, keep]
 
         if not hasattr(self, "fit") and mol.nao >= 200:
             from concurrent.futures import ThreadPoolExecutor
@@ -620,7 +684,7 @@ class NativeRKS:
             if to_grid or to_double:
                 # to the target grid / double-precision K: rebuild this Fock matrix, restart DIIS
                 if to_grid:
-                    self._use_grid(self.grids, fine)
+                    self._use_grid(self.grids, fine.result() if fine is not None else None)
                     if self.k_method == "cosx" and self.hyb != 0:
                         self._use_cosx_grid(self.cosx_grids)
                     self.coarse_cycles = it

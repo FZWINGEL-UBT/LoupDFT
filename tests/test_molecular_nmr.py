@@ -168,6 +168,26 @@ def test_shielding_auxbasis_near_dependence(smallest):
         assert _shielding_auxbasis(mol, fixed) == fixed
 
 
+@pytest.mark.parametrize("atom", ["C1 0 0 0; O 0 0 1.14", "Na 0 0 0; Cl 0 0 2.4", "Fe 0 0 0"])
+def test_projected_occupied_minao_density(atom):
+    from pyscf import gto, scf
+    from loupdft.gto_scf import _project_minao
+
+    mol = gto.M(atom=atom, basis="def2-svp", verbose=0)
+    x = _project_minao(mol)
+    np.testing.assert_allclose(x @ x.T, scf.hf.init_guess_by_minao(mol), atol=1e-10, rtol=1e-10)
+
+
+def test_minao_retains_pyscf_overlap_cutoff():
+    from pyscf import gto
+    from loupdft.gto_scf import _project_minao
+
+    # The antisymmetric mode falls below the projection cutoff even
+    # though the unshifted AO overlap admits a Cholesky factorization.
+    mol = gto.M(atom="H 0 0 0; H 0 0 0.0005", unit="Bohr", basis="cc-pvdz", verbose=0)
+    assert _project_minao(mol) is None
+
+
 def test_giao_ecp_and_open_shell():
     """An effective core potential adds its GIAO derivative to h1 (HI, def2-SVP with its ECP on iodine: PySCF
     pyscf.prop.nmr 31.4471 / 460.0935 ppm; without the term 32.21 / 454.42); shielding() loads the basis's ECP;

@@ -27,7 +27,7 @@ void product(Device& dev, char ta, char tb, int m, int n, int k, const double* a
 // products: prefer the library for tiny, heavily occupied or slow-FP64 cases.
 // LOUPDFT_GTO_RECYCLE=0: dense; 1: also try on slow FP64; 2: also report decisions.
 int recycle_mode(const Device& dev, int n, int occ) {
-  if (n < 256 || 8LL * occ > n || dev.gemm_emulation_mode()) return 0;
+  if (n < 256 || 5LL * occ > n || dev.gemm_emulation_mode()) return 0;
   if (const char* e = std::getenv("LOUPDFT_GTO_RECYCLE")) return std::atoi(e);
   return dev.fp64_ratio() > 0 && dev.fp64_ratio() <= 4;
 }

@@ -708,16 +708,10 @@ def _shielding_auxbasis(mol, auxbasis):
     """Use an even-tempered fit when the orbital overlap is nearly singular."""
     if not auxbasis or auxbasis == "etb":
         return auxbasis
-    from scipy.linalg.lapack import dpotrf
+    from .gto_scf import _overlap_above
 
-    # A positive definite S - 2*tol I certifies the common case without a
-    # full eigensolve. Leave a margin and use the original spectral test on
-    # the unmodified matrix for every marginal or failed factorization.
     tol = 1e-7
-    s = mol.intor_symmetric("int1e_ovlp")
-    s.flat[::len(s) + 1] -= 2 * tol
-    _, info = dpotrf(s, lower=True, clean=False, overwrite_a=True)
-    if info == 0:
+    if _overlap_above(mol.intor_symmetric("int1e_ovlp"), tol):
         return auxbasis
     if np.linalg.eigvalsh(mol.intor("int1e_ovlp")).min() < tol:
         # Fixed fitting sets miss crowded pair densities (alanine_32: 7 ppm,
