@@ -98,13 +98,13 @@ void symmetrize(Device& dev, int n, const double* f, double* a) {
   parallel_for(dev, i64(n) * n, [=] __device__(i64 i) { a[i] = 0.5 * (f[i] + f[i % n * n + i / n]); });
 }
 
-void assemble(Device& dev, int n, bool update, double hybrid, const double* h, const double* dm, const double* k,
-              const double* kr, const double* v, const double* vr, double* f, double* energy) {
-  // J is in f. Fold the two-electron trace into Fock assembly before overwriting it.
+void assemble(Device& dev, int n, bool update, double hybrid, const double* h, const double* dm, const double* j,
+              const double* k, const double* kr, const double* v, const double* vr, double* f, double* energy) {
+  // J may alias f. Fold the two-electron trace into Fock assembly before overwriting it.
   // Each element has one writer; use D^T so asymmetric exchange is handled exactly.
   reduce_rows_tiled_k<1>(dev, 1, i64(n) * n, [=] __device__(i64, i64 i, double* a) {
     const double exchange = k ? k[i] + (update ? kr[i] : 0.0) : 0.0;
-    const double jk = f[i] - 0.5 * hybrid * exchange;
+    const double jk = j[i] - 0.5 * hybrid * exchange;
     const double xc = v ? v[i] + (update ? vr[i] : 0.0) : 0.0;
     a[0] += dm[i % n * n + i / n] * (h[i] + 0.5 * jk);
     f[i] = h[i] + (jk + xc);
@@ -219,6 +219,8 @@ void GtoScf::guess(const double* initial, int columns, bool single) {
   }
   diagonalize(occ_);
   account_exchange();
+  // Prefer Vref: the damped predictor can still need Kref.
+  j_buffer_ = vref_ ? vref_ : (startup_ == Startup::Guess ? nullptr : kref_);
 }
 
 void GtoScf::fock(const double* x, int columns, Mode mode, bool coarse) {
@@ -227,8 +229,19 @@ void GtoScf::fock(const double* x, int columns, Mode mode, bool coarse) {
   double *f = f_, *v = v_, *k = k_, *dx = delta_, *plus = sum_;
   const double* cr = xref_;
   product(dev_, 'N', 'T', n, n, m, x, x, scratch_);
-  if (fit_.group) fit_.group->coulomb(scratch_, f, Memory::Root);
-  else fit_.df->coulomb(scratch_, f);
+  // The DF Coulomb contraction is always FP64 and independent of the XC
+  // grid. A switch re-evaluates this density before advancing the orbitals.
+  // Return the buffer before Kref or Vref is written, never borrowing it
+  // again while incremental updates are possible.
+  if (reference) {
+    if (reuse_j_) dev_.copy(f, j_buffer_, nn_ * sizeof(double));
+    j_buffer_ = nullptr;
+  }
+  double* j = j_buffer_ ? j_buffer_ : f;
+  if (!reuse_j_) {
+    if (fit_.group) fit_.group->coulomb(scratch_, j, Memory::Root);
+    else fit_.df->coulomb(scratch_, j);
+  }
   if (reference) dev_.copy(xref_, x, no_ * sizeof(double));
   if (update) {
     // One orthogonal alignment for *both* incremental K and XC. No occupied
@@ -269,7 +282,7 @@ void GtoScf::fock(const double* x, int columns, Mode mode, bool coarse) {
     else fit_.grid->vxc(xc_, left, right, m, v, nullptr, xc_energy_, fit_.df->scf_exchange_floor(m));
     if (reference) dev_.copy(vref_, v, nn_ * sizeof(double));
   }
-  assemble(dev_, n, update, hybrid_, h_, scratch_, k, kref_, v, vref_, f, metrics_ + 4);
+  assemble(dev_, n, update, hybrid_, h_, scratch_, j, k, kref_, v, vref_, f, metrics_ + 4);
 }
 
 void GtoScf::account_exchange() {
@@ -311,10 +324,12 @@ void GtoScf::evaluate(Mode mode, bool coarse, double* metrics) {
   });
   dev_.download(metrics, values, 4 * sizeof(double));
   residual_ = metrics[1];
+  reuse_j_ = j_buffer_ && (static_cast<int>(metrics[3]) & 3);
   account_exchange();
 }
 
 void GtoScf::advance(bool restart, bool extrapolate, double damping, double shift) {
+  reuse_j_ = false;
   diis_.mix(f_, scratch_, restart, extrapolate, damping);
   if (shift > 0.0) {
     double* f = f_;

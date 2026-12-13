@@ -224,13 +224,13 @@ GPUs and with resident SCF on one GPU. Set `LOUPDFT_GTO_GPU_CPHF=0` to use
 host iterations, or `1` to request device iterations independently of SCF.
 Check `parts["timings"]["cphf_gpu"]` from `giao_shielding(mf, return_parts=True)`.
 
-On four A100 SXM4 80 GB GPUs, dense PBE0 shielding took 1.20 s for
-Ala4/pcSseg-2 and 2.42 s for Ala8/pcSseg-1. Compared with the faster
-of two single-GPU runs, speedups were 1.88× and 1.93× on two cards,
-3.33× and 3.59× on four. Each calculation builds a fresh fit and grids
+On four A100 SXM4 80 GB GPUs, dense PBE0 shielding took 1.17 s for
+Ala4/pcSseg-2 and 2.37 s for Ala8/pcSseg-1. Compared with the faster
+of two single-GPU runs, speedups were 1.88× and 1.92× on two cards,
+3.39× and 3.62× on four. Each calculation builds a fresh fit and grids
 and runs SCF through the final shielding tensor in a warm process.
 First-use device and communicator costs are extra. See `PLAN.md`
-§§15.21–34 for medians, accuracy and the effect of memory capacity.
+§§15.21–35 for medians, accuracy and the effect of memory capacity.
 
 The FP32 exchange and grid orbital caches use otherwise idle workspace
 when possible. This avoided separate allocations totaling 9.08 and

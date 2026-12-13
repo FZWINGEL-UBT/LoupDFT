@@ -50,6 +50,10 @@ class GtoScf {
   int predictor_steps_ = 0;
   enum class Startup { None, Guess, Damped };
   Startup startup_ = Startup::None;
+  // Before the incremental reference, an idle reference matrix can hold
+  // J across a phase switch. Only an unchanged density may reuse it.
+  double* j_buffer_ = nullptr;
+  bool reuse_j_ = false;
   double* basis_ = nullptr;  // orthonormal frame for the full Fock, including every virtual
   double residual_, recycle_below_ = 1e-1;
   int attempts_ = 0, accepted_ = 0;

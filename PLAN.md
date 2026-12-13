@@ -5126,6 +5126,49 @@ Intermediate densities need not agree. Stretching the molecule triggered
 residual, gap and frontier rejections of the first step; those cases
 reverted to the same dense results. HIP was compile-tested only.
 
+### 15.35. Reuse J at the same density (13 Dec 2026)
+
+A change of grid or precision requires another Fock evaluation but
+doesn't change the occupied orbitals. Keep the FP64 density-fitted
+Coulomb matrix in an idle XC or exchange reference buffer until the
+switch. Every orbital update invalidates J. Return the buffer before
+storing the incremental reference. Exchange, XC, the energy trace and
+convergence checks still run with the new settings. No extra allocation.
+
+Matched against `f129d90`, §15.34 protocol. Counting the first packed
+DF contraction on every rank showed exactly two J builds removed per
+rank, 18 → 16 for Ala4 and 19 → 17 for Ala8. Both repeat evaluations
+still ran. Times include a fresh fit, not process startup or teardown.
+
+| PBE0 | Both rebuilds on 1 (ms) | Both rebuilds on 4 (ms) | 1 GPU (s) | 2 GPUs (s) | 4 GPUs (s) |
+|---|---:|---:|---:|---:|---:|
+| Ala4/pcSseg-2 | 282.69 → 269.96 | 73.59 → 70.12 | 3.939 → 3.960 | 2.104 | 1.176 → 1.166 |
+| Ala8/pcSseg-1 | 514.73 → 501.37 | 131.65 → 127.95 | 8.580 → 8.574 | 4.463 | 2.369 → 2.370 |
+
+Rebuilds improved in both orders on four A100 SXM4 80 GB cards.
+Whole wall did not consistently improve. Relative to the faster
+new one-card sample, four cards achieved 3.39× and 3.62× (84.7% and
+90.4%); two cards 1.88× and 1.92×. The Ala4 shortfall to 90% is
+69 ms. Setup alone costs 150 ms vs 358 ms on one card. SCF evaluations
+and response scale 3.81× and 3.67× on Ala4, 3.88× and 3.81× on Ala8.
+
+Paired energies, isotropic values and every total, dia and para component
+matched exactly at fixed rank count. Across rank counts, maxima were
+7.28e-11 Ha, 0.000651 ppm isotropic and 0.001507 ppm per component.
+SCF/CG counts stayed 16/10 and 17/10. Physical NCCL and peer checks each
+passed 37 cases. The simultaneous-switch, grid-only and precision-only
+dense controls matched exactly. Normal COSX alanine runs differed by at
+most 1.28e-11 Ha and 7.68e-10 in density. An intentionally early COSX
+switch at residual 0.8 is not a reproducible reference: even two runs
+of the old build differed by 7.06e-9 Ha after convergence.
+
+Rejected on workstations: retaining low-precision Pulay samples, even
+for just one extrapolation while keeping the clean reference, reduced
+the first residual but didn't save an iteration. A grid handoff cost
+an extra iteration on both peptides. Padding fitting rows to a multiple
+of 16 saved only 1.05 and 0.59 ms in isolated four-card rank shapes;
+packing the triangular weights alone didn't help. Neither change is used.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,
