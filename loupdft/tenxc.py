@@ -704,9 +704,9 @@ class TenXC:
         """GPU GIAO NMR shielding tensors (natm, 3, 3) ppm using the converged TenXC orbitals.
 
         correlated : bool
-            When True (closed-shell TenXC), computes the exact analytic correlated GIAO shielding
-            including post-SCF LR-dRPA + SR-OS/SS-MP2 magnetic response and Z-vector orbital
-            relaxation (Gauss 1993; Burow et al. 2014; Stoychev et al. 2018).
+            When True (closed-shell or unrestricted UKS TenXC), computes the exact analytic correlated
+            GIAO shielding including post-SCF LR-dRPA + SR-OS/SS-MP2 magnetic response and Z-vector
+            orbital relaxation (Gauss 1993; Burow et al. 2014; Stoychev et al. 2018).
             When False (default, supports closed-shell, UKS, and C-PCM/embedding), evaluates the
             GKS GIAO shielding.
         current_response : bool or None
@@ -719,8 +719,11 @@ class TenXC:
         had_fits = getattr(self, "fit_j", None) is not None or getattr(self, "fit_lr", None) is not None
         try:
             if correlated:
-                from .tenxc_nmr import giao_shielding_correlated
                 cur = False if current_response is None else bool(current_response)
+                if self.unrestricted or self.mol.spin != 0:
+                    from .tenxc_nmr_uks import giao_shielding_correlated_uks
+                    return giao_shielding_correlated_uks(self, current_response=cur, **kwargs)
+                from .tenxc_nmr import giao_shielding_correlated
                 return giao_shielding_correlated(self, current_response=cur, **kwargs)
             from .molecular_nmr import giao_shielding
             cur = True if current_response is None else bool(current_response)
@@ -729,21 +732,50 @@ class TenXC:
             if not had_fits:
                 self._release_scf_fits()
 
-    def hyperfine_coupling(self, isotopes=None):
-        """Non-relativistic / scalar-ECP Fermi-contact and spin-dipole hyperfine tensors (open-shell TenXC)."""
-        from .molecular_nmr import hyperfine_coupling
+    def hyperfine_coupling(self, isotopes=None, correlated: bool = False, **kwargs):
+        """Non-relativistic / scalar-ECP Fermi-contact and spin-dipole hyperfine tensors (open-shell TenXC).
+
+        When correlated=True, uses the exact UKS relaxed correlated 1-RDM (GKS + LR-dRPA + SR-OS/SS-MP2
+        with spin-coupled real Z-vector; Neese, JCP 118, 3939 (2003); Kossmann & Neese, JCTC 6, 2325 (2010)).
+        """
         if not hasattr(self, "mo_coeff"):
             raise RuntimeError("Run TenXC.kernel() before hyperfine_coupling()")
+        if correlated:
+            had_fits = getattr(self, "fit_j", None) is not None or getattr(self, "fit_lr", None) is not None
+            try:
+                from .tenxc_nmr_uks import correlated_hyperfine_coupling
+                return correlated_hyperfine_coupling(self, isotopes=isotopes, **kwargs)
+            finally:
+                if not had_fits:
+                    self._release_scf_fits()
+        from .molecular_nmr import hyperfine_coupling
         return hyperfine_coupling(self, isotopes=isotopes)
 
     def pnmr_shielding(self, temperature: float = 298.15, g_tensor=None, isotopes=None,
-                       current_response: bool = True, **giao_kwargs):
-        """Total paramagnetic Curie NMR shielding (sigma_orb + sigma_fc + sigma_sd) for open-shell TenXC."""
-        from .molecular_nmr import pnmr_shielding
+                       current_response: bool | None = None, correlated: bool = False, **giao_kwargs):
+        """Total paramagnetic Curie NMR shielding (sigma_orb + sigma_fc + sigma_sd) for open-shell TenXC.
+
+        When correlated=True, combines exact analytic UKS correlated GIAO orbital shielding with relaxed
+        correlated Fermi-contact and spin-dipole hyperfine shielding (current_response defaults to False).
+        """
         if not hasattr(self, "mo_coeff"):
             raise RuntimeError("Run TenXC.kernel() before pnmr_shielding()")
+        if correlated:
+            had_fits = getattr(self, "fit_j", None) is not None or getattr(self, "fit_lr", None) is not None
+            try:
+                from .tenxc_nmr_uks import pnmr_shielding_correlated
+                cur = False if current_response is None else bool(current_response)
+                return pnmr_shielding_correlated(
+                    self, temperature=temperature, g_tensor=g_tensor, isotopes=isotopes,
+                    current_response=cur, **giao_kwargs,
+                )
+            finally:
+                if not had_fits:
+                    self._release_scf_fits()
+        from .molecular_nmr import pnmr_shielding
+        cur = True if current_response is None else bool(current_response)
         return pnmr_shielding(self, temperature=temperature, g_tensor=g_tensor, isotopes=isotopes,
-                              current_response=current_response, **giao_kwargs)
+                              current_response=cur, **giao_kwargs)
 
     def _lr_sl_exchange(self, factors):
         # CAM: (1-a_sr) X_sr + (1-a_lr) (X_full-X_sr), independent of the SR fraction.
