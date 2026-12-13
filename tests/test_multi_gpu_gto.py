@@ -385,6 +385,11 @@ def test_projected_giao_fields_with_empty_grid_ranks(monkeypatch, gpus):
         np.testing.assert_allclose(actual, (-j + .125 * k) @ co, atol=1e-10, rtol=1e-10)
     expected = fit.get_k_right(left) @ co
     np.testing.assert_allclose(fit._exchange_right(left, False, False, project=co), expected, atol=1e-11, rtol=1e-11)
+    # General rotations expose a transpose or sign mistake that a physical
+    # antisymmetric overlap alone can hide.
+    rotation = rng.normal(size=(3, co.shape[1], co.shape[1]))
+    expected = fit.get_k_right(2 * co @ rotation) @ co
+    np.testing.assert_allclose(fit._giao_occupied(co, rotation), expected, atol=1e-11, rtol=1e-11)
 
 
 def test_giao_reused_right_factor_survives_orbital_change(monkeypatch):
@@ -467,8 +472,11 @@ def test_screened_fit_rows(cart, cholesky, monkeypatch):
     np.testing.assert_allclose(fit.get_k_factors(co), ref.get_k_factors(co), atol=1e-9, rtol=1e-9)
     np.testing.assert_allclose(fit.giao_jk(co), ref.giao_jk(co), atol=1e-8, rtol=1e-9)
     left = np.random.default_rng(60).normal(size=(3, *co.shape))
+    rotation = co.T @ left
     for obj in (fit, ref):
         obj.set_k_right(co)
+    np.testing.assert_allclose(fit._giao_occupied(co, rotation), ref.get_k_right(2 * co @ rotation) @ co,
+                               atol=1e-8, rtol=1e-9)
     for single, tol in ((False, 1e-9), (True, 1e-5)):
         for obj in (fit, ref):
             obj.set_k_single(single)
@@ -676,9 +684,13 @@ def test_giao_resident_workflow(monkeypatch, gpus, method, fp32):
     np.testing.assert_allclose(np.trace(actual - expected, axis1=1, axis2=2) / 3, 0, atol=1e-3)
 
 
-def test_device_cphf_zero_axis_and_refinement_limit():
+@pytest.mark.parametrize("gpus", [[0], G3])
+def test_device_cphf_zero_axis_and_refinement_limit(monkeypatch, gpus):
+    # Force ragged P panels, including in the in-core FP32 exchange path.
+    monkeypatch.setenv("LOUPDFT_GTO_UNPACK_MB", "0.05")
+    monkeypatch.setenv("LOUPDFT_CPHF_TF32", "0")
     mol, _ = _mol_and_aux(H2O_SYM, H2O_POS)
-    mf = NativeRKS(mol, gpus=[0], xc="hf")
+    mf = NativeRKS(mol, gpus=gpus, xc="hf")
     mf.kernel()
     nocc = mol.nelectron // 2
     co, cv = mf.mo_coeff[:, :nocc], mf.mo_coeff[:, nocc:]
@@ -697,6 +709,11 @@ def test_device_cphf_zero_axis_and_refinement_limit():
     gaps = mf.mo_energy[nocc:, None] - mf.mo_energy[None, :nocc]
     residual = gaps * u - 0.5 * (cv.T @ k @ co) - rhs
     assert np.linalg.norm(residual) < 1e-9 * np.linalg.norm(rhs)
+    single, _ = mf.fit._cphf(mf.mo_coeff, mf.mo_energy, rhs, mf.hyb, 1e-7, 50, True, False)
+    np.testing.assert_array_equal(single[0], np.zeros_like(single[0]))
+    k = mf.fit.get_k_right(2 * (cv @ single), anti=True)
+    residual = gaps * single - 0.5 * (cv.T @ k @ co) - rhs
+    assert np.linalg.norm(residual) < 3e-7 * np.linalg.norm(rhs)
 
 
 @pytest.mark.parametrize("k_method", ["df", "cosx"])

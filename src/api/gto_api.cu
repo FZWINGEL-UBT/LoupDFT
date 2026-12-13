@@ -907,6 +907,15 @@ int ldft_gto_exchange_right_project(ldft_gto* g, const double* x, int nset, cons
   });
 }
 
+int ldft_gto_giao_occupied(ldft_gto* g, const double* co, int nocc, const double* rotation, double* out) {
+  return guarded_on(g, [&] {
+    const int cols = g->mgpu ? g->mgpu->exchange_right_cols() : (g->df ? g->df->exchange_right_cols() : 0);
+    LDFT_REQUIRE(nocc > 0 && nocc <= g->orb.nsph && cols == nocc, "gto: occupied field requires cached B Co");
+    if (g->mgpu) g->mgpu->giao_occupied(co, rotation, out);
+    else g->df->giao_occupied(co, rotation, out);
+  });
+}
+
 static int cphf(ldft_gto* g, int nocc, const double* c, const double* energy, const double* rhs,
                 double hybrid, double tol, int max_cycle, int single, int cosx, double* u,
                 int* iterations, double* relative, const double* left, gto::NuclearShielding* nuclei,

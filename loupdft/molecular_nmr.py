@@ -432,10 +432,11 @@ def _native_df_rhs(mf, dm, co, cv, eo, cosx, single, timings):
         else:
             h1, s1 = prepared
         so = s1 @ co
-        left = -(co @ (co.T @ so))
+        rotation = -(co.T @ so)
+        left = co @ rotation
         so *= eo
         so -= h1 @ co
-        return so, left
+        return so, left, rotation
 
     def magnetic_jk(minus_j, minus_k):
         # The C API already supplies the sign for the *negative* field Hamiltonian.
@@ -470,7 +471,7 @@ def _native_df_rhs(mf, dm, co, cv, eo, cosx, single, timings):
 
         # Only exposed worker time counts. Project J/K alongside the occupied exchange.
         t = time.perf_counter()
-        rhs_o, left = field.result()
+        rhs_o, left, rotation = field.result()
         timings["int1e"] += time.perf_counter() - t
         if mf.kind is not None:
             t = time.perf_counter()
@@ -480,7 +481,10 @@ def _native_df_rhs(mf, dm, co, cv, eo, cosx, single, timings):
         if hyb:
             if not project:
                 jk = pool.submit(magnetic_jk, minus_j, minus_k)
-            k1 = _occupied_exchange(fit, co, left, cosx, single, cached, project)
+            if project and 3 * co.shape[1] <= fit.nao:
+                k1 = fit._giao_occupied(co, rotation)
+            else:
+                k1 = _occupied_exchange(fit, co, left, cosx, single, cached, project)
             rhs_o += 0.5 * hyb * (k1 if project else k1 @ co)
             rhs_o += jk_o if project else jk.result()
         else:

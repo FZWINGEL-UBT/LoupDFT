@@ -548,6 +548,18 @@ class DensityFit:
         check(lib().ldft_gto_exchange_delta(self._h, _ptr(x), _ptr(k)))
         return k
 
+    def _giao_occupied(self, co, rotation):
+        """Exchange due to the occupied overlap, with these same orbitals cached."""
+        from ._lib import check, lib
+        occ = co.shape[1]
+        if co.shape != (self.nao, self._kright) or rotation.shape != (3, occ, occ):
+            raise ValueError("occupied field does not match the cached right factor")
+        co = np.asfortranarray(co, float)
+        rot = np.ascontiguousarray(rotation.swapaxes(1, 2), float)
+        out = np.empty((3, occ, self.nao))
+        check(lib().ldft_gto_giao_occupied(self._h, _ptr(co), occ, _ptr(rot), _ptr(out)))
+        return out.swapaxes(1, 2)
+
     def _exchange_right(self, xs, anti, cosx, project=None):
         """Stack of column-major K blocks, ready for direct contraction with occupied coefficients."""
         from ._lib import check, lib

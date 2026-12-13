@@ -77,6 +77,9 @@ class Comm {
   void allreduce_device(float* d, i64 n);
   // As above, but only root consumes the sum. The other ranks' buffers are unspecified on return.
   void reduce_device(double* d, i64 n, int root = 0);
+  // In-place: size() adjacent blocks of count doubles in, rank()'s summed block
+  // at d + rank() * count out. The other blocks are unspecified on return.
+  void reduce_scatter_device(double* d, i64 count);
   // Public because device lambdas may not sit in private members; root = -1 sends to all.
   template <class T>
   void reduce_device_impl(T* d, i64 n, int nccl_type, int root);

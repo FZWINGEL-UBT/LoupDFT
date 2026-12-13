@@ -31,11 +31,13 @@ using nccl_status_t = int (*)(ncclComm_t, int*);
 using nccl_error_t = const char* (*)(int);
 using nccl_group_t = int (*)();
 constexpr int kNcclInt8 = 0, kNcclFloat32 = 7, kNcclFloat64 = 8, kNcclSum = 0;
+constexpr int kScatter = -2;  // stop after each rank sums its own equal-sized block
 
 struct NcclLib {
   void* handle = nullptr;
   nccl_init_all_t init_all = nullptr;
   nccl_all_reduce_t all_reduce = nullptr;
+  nccl_all_reduce_t reduce_scatter = nullptr;
   nccl_reduce_t reduce = nullptr;
   nccl_broadcast_t broadcast = nullptr;
   nccl_all_gather_t all_gather = nullptr;
@@ -63,6 +65,7 @@ const NcclLib* nccl_lib() {
       l->handle = h;
       l->init_all = reinterpret_cast<nccl_init_all_t>(dlsym(h, "ncclCommInitAll"));
       l->all_reduce = reinterpret_cast<nccl_all_reduce_t>(dlsym(h, "ncclAllReduce"));
+      l->reduce_scatter = reinterpret_cast<nccl_all_reduce_t>(dlsym(h, "ncclReduceScatter"));
       l->reduce = reinterpret_cast<nccl_reduce_t>(dlsym(h, "ncclReduce"));
       l->broadcast = reinterpret_cast<nccl_broadcast_t>(dlsym(h, "ncclBroadcast"));
       l->all_gather = reinterpret_cast<nccl_all_gather_t>(dlsym(h, "ncclAllGather"));
@@ -490,7 +493,11 @@ void submit(Comm& c, CommGroup& g, Request req) {
         if (!stream) stream = g.dev[q]->stream();
         auto comm = team.handles[q];
         int rc = 0;
-        if (req.kind == Request::Sum) {
+        if (req.kind == Request::Sum && req.root == kScatter) {
+          // NCCL User Guide, In-place Operations: recvbuff = sendbuff + rank * recvcount.
+          const auto count = req.count / g.n;
+          rc = lib.reduce_scatter(p, p + q * count * sizeof(double), count, req.type, kNcclSum, comm, stream);
+        } else if (req.kind == Request::Sum) {
           rc = req.root == -1 ? lib.all_reduce(p, p, req.count, req.type, kNcclSum, comm, stream)
                               : lib.reduce(p, p, req.count, req.type, kNcclSum, req.root, comm, stream);
         } else if (req.kind == Request::Broadcast) {
@@ -572,7 +579,7 @@ void Comm::reduce_device_impl(T* d, i64 n, int nccl_type, int root) {
       LDFT_CUDA(gpuMemcpyPeerAsync(static_cast<T*>(g.slot[root]) + c0, g.gpu[root], d + c0, me, cn * sizeof(T), s));
   }
   peer_fence();
-  if (root >= 0) return;
+  if (root != -1) return;
   for (int q = 0; q < g.n; ++q) {
     if (q == rank_) continue;
     const i64 q0 = lo(q), qn = lo(q + 1) - q0;
@@ -589,6 +596,16 @@ void Comm::allreduce_device(float* d, i64 n) { reduce_device_impl(d, n, kNcclFlo
 void Comm::reduce_device(double* d, i64 n, int root) {
   LDFT_REQUIRE(root >= 0 && root < size(), "invalid reduction root " << root);
   reduce_device_impl(d, n, kNcclFloat64, root);
+}
+
+void Comm::reduce_scatter_device(double* d, i64 count) {
+  if (size() == 1 || count <= 0) return;
+  if (!g_->device_ready.load(std::memory_order_acquire)) setup_device();
+  if (g_->lib && !g_->lib->reduce_scatter) {
+    for (int r = 0; r < size(); ++r) reduce_device(d + r * count, count, r);
+    return;
+  }
+  reduce_device_impl(d, count * size(), kNcclFloat64, kScatter);
 }
 
 void Comm::broadcast_device(double* d, i64 n, int root) {

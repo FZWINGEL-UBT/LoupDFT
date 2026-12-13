@@ -68,6 +68,7 @@ class GtoMgpu {
   // With a hybrid fraction, return (minus_J - hybrid/2 minus_K) Co in vj instead of both AO matrices.
   void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj,
                double* vk, std::optional<double> hybrid = std::nullopt);
+  void giao_occupied(const double* co, const double* rotation, double* out);
   void core_giao(const CoreGiao& task);
   void giao_nuclei(const NuclearShielding& task);
 

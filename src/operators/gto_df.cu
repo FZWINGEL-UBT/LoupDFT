@@ -1108,6 +1108,15 @@ void GtoDf::set_exchange_right(const double* y, int ncol) {
   }
 }
 
+void GtoDf::giao_occupied(const double* co, const double* rotation, double* out) {
+  LDFT_REQUIRE(exchange_in_core() && by_, "gto: occupied field requires cached in-core B Co");
+  ArenaScope scope(dev_.arena());
+  const i64 count = 3LL * orb_.nsph * by_cols_;
+  double* result = dev_.arena().alloc<double>(count);
+  occupied_field(dev_, orb_.nsph, by_cols_, naux_eff_, pblk_, by_, co, rotation, result);
+  dev_.download(out, result, count * sizeof(double));
+}
+
 void GtoDf::exchange_reference(const double* x, int ncol, double* k) {
   LDFT_REQUIRE(exchange_in_core() && ncol > 0, "gto: exchange_reference requires in-core DF and a nonempty factor");
   set_exchange_right(x, ncol);

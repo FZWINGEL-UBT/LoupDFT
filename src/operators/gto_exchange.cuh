@@ -1,11 +1,45 @@
 // Layer 3 (operators): dense DF exchange on one device or one fitted-column shard.
 #pragma once
 
+#include <algorithm>
+
+#include "core/arena.hpp"
 #include "core/parallel_for.cuh"
 #include "core/phase_timer.hpp"
 #include "numerics/blas.hpp"
 
 namespace ldft::gto {
+
+// Occupied-overlap part of the GIAO density: D1 = 2 Co L Co^T,
+// L = -Co^T S1 Co. With Y_P = B_P Co already cached, K[D1] Co is
+// 2 sum_P Y_P L (Y_P^T Co). Never form B_P (Co L) or an AO square.
+// Co and the three L blocks are host inputs; return a device partial sum.
+inline void occupied_field(Device& dev, int n, int occ, int naux, int block, const double* by,
+                           const double* co, const double* rotation, double* out) {
+  const i64 no = i64(n) * occ, oo = i64(occ) * occ;
+  auto& ar = dev.arena();
+  ArenaScope scope(ar);
+  double* c = ar.alloc<double>(no);
+  double* l = ar.alloc<double>(3 * oo);
+  dev.upload(c, co, no * sizeof(double));
+  dev.upload(l, rotation, 3 * oo * sizeof(double));
+  double* gram = ar.alloc<double>(block * oo);
+  double* rotated = ar.alloc<double>(block * oo);
+  for (int p0 = 0; p0 < naux; p0 += block) {
+    const int pb = std::min(block, naux - p0), cols = pb * occ;
+    const double* y = by + p0 * no;
+    // gram[p, i, j] = Y_P[:, i]^T Co[:, j] in column-major order.
+    gemm_batched(dev, 'T', 'N', cols, occ, n, 1.0, y, n, 0, c, n, 0, 0.0, gram, cols, 0, 1);
+    for (int a = 0; a < 3; ++a) {
+      // For each j, rotate the pb x occ slab by L^T. Folding p into
+      // the contracted dimension of the next GEMM sums all auxiliaries.
+      gemm_batched(dev, 'N', 'T', pb, occ, occ, 1.0, gram, pb, cols, l + a * oo, occ, 0,
+                   0.0, rotated, pb, cols, occ);
+      gemm_batched(dev, 'N', 'N', n, occ, cols, 2.0, y, n, 0, rotated, cols, 0,
+                   p0 ? 1.0 : 0.0, out + a * no, n, 0, 1);
+    }
+  }
+}
 
 // Accumulate one block of (B X)(B Y)^T. For a large Gram matrix, cover the lower
 // triangle with rectangular GEMMs and mirror on accumulation. A single GEMM is

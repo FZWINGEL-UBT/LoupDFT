@@ -221,6 +221,9 @@ int ldft_gto_vxc_giao_project(ldft_gto* g, int kind, double xs, double cs, const
 int ldft_gto_giao_jk_project(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres,
                              double hybrid, double* out);
 int ldft_gto_exchange_right_project(ldft_gto* g, const double* x, int nset, const double* co, int nocc, double* out);
+/* Cached B Co from the same orbitals. For three column-major nocc x nocc rotations L,
+ * return K[2 Co L Co^T] Co in three column-major nao x nocc blocks (FP64). */
+int ldft_gto_giao_occupied(ldft_gto* g, const double* co, int nocc, const double* rotation, double* out);
 /* Three-field CPHF with the occupied right factor already cached. C is column-major with occupied
  * columns first, rhs and u are three column-major (nao-nocc) x nocc blocks. */
 int ldft_gto_cphf(ldft_gto* g, int nocc, const double* c, const double* energy, const double* rhs,

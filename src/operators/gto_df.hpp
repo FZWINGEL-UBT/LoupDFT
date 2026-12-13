@@ -121,6 +121,8 @@ class GtoDf {
   // nao x nao, overwritten.
   void exchange_right(const double* x, int nset, double* k, bool anti, bool tf32 = false);
   int exchange_right_cols() const { return by_cols_; }
+  // Host inputs and output, using the in-core B Co cache from the field derivative.
+  void giao_occupied(const double* co, const double* rotation, double* out);
   // co: device nao x nocc; d: device nao x nao (= 2 Co Co^T); centres: host nao x 3 (each AO's atom);
   // vj, vk: device 3 x nao x nao (column-major blocks), overwritten.
   // reuse_right: set_exchange_right(co, nocc) just populated the device cache for this same Co.

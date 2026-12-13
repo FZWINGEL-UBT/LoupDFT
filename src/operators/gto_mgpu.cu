@@ -1173,6 +1173,19 @@ void GtoMgpu::exchange_right(const double* x, int nset, RightOp op, double* k, M
   });
 }
 
+void GtoMgpu::giao_occupied(const double* co, const double* rotation, double* out) {
+  const i64 count = 3LL * nao() * by_cols_;
+  threads_->run([&](int r) {
+    auto& rk = *ranks_[r];
+    ArenaScope scope(rk.dev->arena());
+    double* local = rk.dev->arena().alloc<double>(count);
+    if (rk.nloc) occupied_field(*rk.dev, nao(), by_cols_, rk.nloc, rk.pblk, rk.by, co, rotation, local);
+    else rk.dev->zero(local, count * sizeof(double));
+    rk.comm->reduce_device(local, count);
+    rk.result(out, local, count, Memory::Host);
+  });
+}
+
 void GtoMgpu::core_giao(const CoreGiao& task) {
   threads_->run([&](int r) {
     const auto& rk = *ranks_[r];
@@ -1204,6 +1217,24 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
   const bool reuse_by = by_cols_ == nocc && !right_y_.empty() && std::equal(right_y_.begin(), right_y_.end(), co);
   int max_nraw = 1;
   for (int r = 0; r < g; ++r) max_nraw = std::max(max_nraw, q_last_[r] - q_first_[r]);
+
+  // Reduce one panel per owner simultaneously. All ranks must agree on
+  // its width, even if a raw shell partition is empty. Limit the whole
+  // staging area to 256 MiB, and use the original one-owner stream if
+  // the existing arena cannot hold one column per destination.
+  const i64 column = sbc * sizeof(double);
+  const int panel = std::min<i64>(max_nraw, std::max<i64>(1, (64LL << 20) / column));
+  i64 staging = 256LL << 20;
+  for (int r = 0; r < g; ++r) {
+    const auto& ar = ranks_[r]->dev->arena();
+    const i64 available = ar.capacity() - ar.used();
+    const i64 live = column * (1LL + q_last_[r] - q_first_[r] + ranks_[r]->nloc) + nau * sizeof(double);
+    staging = std::min(staging, available - live - 4096);
+  }
+  // On non-direct peer links the transport stages two rank-sized
+  // slices outside the arena. Preserve mgpu_arena_gib's one-panel cap.
+  const int cap = comms_[0]->backend() == "peer" ? panel / g : panel;
+  const int stripe = std::min<i64>(cap, std::max<i64>(0, staging) / (g * column));
 
   threads_->run([&](int r) {
     GtoMgpuRank& rk = *ranks_[r];
@@ -1253,24 +1284,31 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
           giao_perm_bco(dev, ns, nocc, pb, reuse_by ? rk.by + off : bcb, bt_co + off);
         }
       }
-      // Stream the destination slice in unpack-sized panels. Bound both the arena and peer staging.
-      const int panel = std::min(max_nraw, std::max(1, static_cast<int>((64LL << 20) / (8 * sbc))));
-      double* bcp_tmp = ar.alloc<double>(sbc * panel);
-      for (int dest = 0; dest < g; ++dest) {
-        const int q0 = q_first_[dest], nq = q_last_[dest] - q0;
-        for (int j = 0; j < nq; j += panel) {
-          const int width = std::min(panel, nq - j);
-          // Only the owner contracts this panel. Form its contribution in the final slice directly.
-          double* dst = r == dest ? bcp_mine + sbc * j : bcp_tmp;
-          const int k0 = rk.first_fitted(q0 + j);
+      const int step = stripe ? stripe : panel;
+      double* tmp = ar.alloc<double>(sbc * step * (stripe ? g : 1));
+      for (int j = 0; j < max_nraw; j += step) {
+        const int width = std::min(step, max_nraw - j);
+        const i64 count = sbc * width;
+        for (int dest = 0; dest < g; ++dest) {
+          const int q = q_first_[dest] + j;
+          const int cols = std::clamp(q_last_[dest] - q, 0, width);
+          if (!stripe && !cols) continue;
+          double* dst = stripe ? tmp + dest * count : (r == dest ? bcp_mine + sbc * j : tmp);
+          const int k0 = cols ? rk.first_fitted(q) : rk.nloc;
           if (k0 < rk.nloc) {
-            gemm(dev, 'N', 'T', static_cast<int>(sbc), width, rk.nloc - k0, 1.0, bt_co + sbc * k0,
-                 static_cast<int>(sbc), rk.w_sub + q0 + j + static_cast<i64>(k0) * nau, nau, 0.0, dst,
+            gemm(dev, 'N', 'T', static_cast<int>(sbc), cols, rk.nloc - k0, 1.0, bt_co + sbc * k0,
+                 static_cast<int>(sbc), rk.w_sub + q + static_cast<i64>(k0) * nau, nau, 0.0, dst,
                  static_cast<int>(sbc));
-          } else {
-            dev.zero(dst, sbc * width * sizeof(double));
           }
-          rk.comm->reduce_device(dst, sbc * width, dest);
+          const int written = k0 < rk.nloc ? cols : 0;
+          const int length = stripe ? width : cols;
+          if (written < length) dev.zero(dst + sbc * written, sbc * (length - written) * sizeof(double));
+          if (!stripe) rk.comm->reduce_device(dst, sbc * cols, dest);
+        }
+        if (stripe) {
+          rk.comm->reduce_scatter_device(tmp, count);
+          if (j < my_nraw)
+            dev.copy(bcp_mine + sbc * j, tmp + r * count, sbc * std::min(width, my_nraw - j) * sizeof(double));
         }
       }
     }
