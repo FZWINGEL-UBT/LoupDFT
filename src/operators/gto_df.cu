@@ -147,35 +147,41 @@ void GtoDf::coulomb_take(double* j) {
   unpack_sym_j(dev_, pj_jp_, ns, j);
 }
 
-const float* GtoDf::ublock32(int p0, int pb, float* scratch) const {
-  const i64 ns = orb_.nsph, nau = naux_eff_;
-  if (!b32_tried_) {
-    b32_tried_ = true;
-    const char* off = std::getenv("LOUPDFT_GTO_B32CACHE");
+void ExchangeCache32::reserve(Device& dev, int n, int naux, int width, bool allow_external) {
+  const char* off = std::getenv("LOUPDFT_GTO_B32CACHE");
+  tail_ = {};
+  disabled_ = true;
+  if (off && std::string(off) == "0") return;
+  const std::size_t bytes = sizeof(float) * n * n * naux;
+  // All users submit the unpack and its products on dev.stream() after
+  // allocating their working panels. Later phases may reclaim the tail.
+  tail_ = dev.arena().borrow_tail(bytes);
+  if (!tail_.data) {
+    if (!allow_external) return;
     std::size_t free_b = 0, total_b = 0;
-    const double bytes = 4.0 * ns * ns * nau;
-    if (!(off && std::string(off) == "0") && gpuMemGetInfo(&free_b, &total_b) == gpuSuccess) {
-      // leave room for the AO cache's competitors and the libraries: max(1 GiB, 10 %) as the AO cache does
-      const double room = static_cast<double>(free_b) - std::max(static_cast<double>(1ULL << 30), 0.1 * total_b);
-      if (bytes <= room && gpuMalloc(reinterpret_cast<void**>(&b32_), static_cast<std::size_t>(bytes)) == gpuSuccess) {
-        b32_ok_.assign((nau + pblk_ - 1) / pblk_, 0);
-      } else {
-        b32_ = nullptr;
-        (void)gpuGetLastError();
-      }
+    if (gpuMemGetInfo(&free_b, &total_b) != gpuSuccess) return;
+    const auto reserve = std::max<std::size_t>(1ULL << 30, (total_b + 9) / 10);
+    if (free_b < reserve || bytes > free_b - reserve) return;
+    if (gpuMalloc(reinterpret_cast<void**>(&owned_), bytes) != gpuSuccess) {
+      owned_ = nullptr;
+      (void)gpuGetLastError();
+      return;
     }
   }
-  if (!b32_) {
-    unpack(p0, pb, scratch);
-    return scratch;
-  }
-  float* dst = b32_ + static_cast<i64>(p0) * ns * ns;  // blocks start at multiples of pblk_, ns pb ns floats each
-  char& ok = b32_ok_[p0 / pblk_];
-  if (!ok) {
-    unpack(p0, pb, dst);
-    ok = 1;
-  }
-  return dst;
+  ready_.assign((naux + width - 1) / width, 0);
+  disabled_ = false;
+}
+
+void ExchangeCache32::release() noexcept {
+  if (owned_) (void)gpuFree(owned_);
+  owned_ = nullptr;
+  tail_ = {};
+  disabled_ = false;
+}
+
+const float* GtoDf::ublock32(int p0, int pb, float* scratch) const {
+  return b32_.block(dev_, orb_.nsph, naux_eff_, pblk_, p0, scratch, true,
+                    [&](float* dst) { unpack(p0, pb, dst); });
 }
 
 void GtoDf::stage_copy(int slot, int p0) const {
@@ -656,7 +662,7 @@ bool GtoDf::metric(double* out, double* w, double lindep) {
 }
 
 GtoDf::~GtoDf() {
-  if (b32_) (void)gpuFree(b32_);
+  b32_.release();
   if (copy_stream_) {
     gpuStreamSynchronize(static_cast<gpuStream_t>(copy_stream_));
     gpuStreamDestroy(static_cast<gpuStream_t>(copy_stream_));
@@ -729,6 +735,7 @@ void GtoDf::build(const double* w, int naux_eff) {
   const i64 nn = static_cast<i64>(ns) * ns;
   if (nau < nau_raw) LDFT_REQUIRE(!direct_, "gto: compressed auxiliary basis requires stored B (not direct mode)");
   naux_eff_ = nau;
+  b32_.release();
   auto& ar = dev_.arena();
   const bool resident = !direct_ && nau == nau_raw && (ndev_req_ < 0 || ndev_req_ >= nau);
   const auto rows = resident ? fit_rows(orb_h_, pairs_, orb_.ncart, nau) : std::vector<int>{};
@@ -1107,7 +1114,7 @@ void GtoDf::exchange_right_single(const double* x, int nset, double* k, bool del
   ArenaScope sc(ar);
   const int ns = orb_.nsph, nau = naux_eff_, nc = by_cols_;
   const i64 ub = static_cast<i64>(ns) * pblk_, nn = static_cast<i64>(ns) * ns;
-  float* u = b32_ ? nullptr : ar.alloc<float>(ub * ns);
+  float* u = b32_.owns_storage() ? nullptr : ar.alloc<float>(ub * ns);
   const i64 nx = static_cast<i64>(ns) * nc * nset;
   float* xf = ar.alloc<float>(nx);
   float* kf = ar.alloc<float>(nn);

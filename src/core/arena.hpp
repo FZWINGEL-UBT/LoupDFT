@@ -50,6 +50,17 @@ class Arena {
     return p;
   }
 
+  // One disposable, stream-ordered cache in otherwise unused space. It
+  // never reduces the space available to alloc_bytes. Recheck before each
+  // use; a competing loan or any overlapping allocation invalidates it,
+  // even when that allocation has since been released.
+  struct Tail {
+    void* data = nullptr;
+    std::size_t generation = 0;
+  };
+  Tail borrow_tail(std::size_t bytes);
+  bool valid(Tail t) const { return t.data && t.generation == generation_; }
+
   Mark mark() const { return top_; }
   void release(Mark m);
 
@@ -61,6 +72,7 @@ class Arena {
   void reset_to(Mark m) {
     release(m);
     high_ = m;
+    invalidate_tail();
   }
 
  private:
@@ -71,6 +83,11 @@ class Arena {
   GpuStream stream_ = nullptr;
   char* base_ = nullptr;
   std::size_t cap_ = 0, top_ = 0, high_ = 0;
+  std::size_t tail_ = ~std::size_t(0), generation_ = 0;
+  void invalidate_tail() {
+    tail_ = ~std::size_t(0);
+    ++generation_;
+  }
   bool checked_ = false;
   std::vector<std::pair<std::size_t, void*>> own_;  // checked mode: (offset, allocation), in offset order
   void* empty_ = nullptr;                             // checked mode: the stand-in for empty buffers

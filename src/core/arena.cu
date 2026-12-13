@@ -32,6 +32,7 @@ bool Arena::discard() noexcept {
   const auto status = gpuFree(base_);
   base_ = nullptr;
   cap_ = top_ = high_ = 0;
+  invalidate_tail();
   return status == gpuSuccess;
 }
 
@@ -41,6 +42,14 @@ Arena::~Arena() {
   if (base_) gpuFree(base_);
 }
 
+Arena::Tail Arena::borrow_tail(std::size_t bytes) {
+  if (checked_ || !bytes || bytes > cap_) return {};
+  const std::size_t start = (cap_ - bytes) & ~std::size_t(255);
+  if (start < top_) return {};
+  tail_ = start;
+  return {base_ + start, ++generation_};
+}
+
 void* Arena::alloc_bytes(std::size_t bytes, std::size_t align) {
   LDFT_REQUIRE(align >= 256 && (align & (align - 1)) == 0, "arena alignment must be a power of two >= 256");
   std::size_t start = (top_ + align - 1) & ~(align - 1);
@@ -48,6 +57,7 @@ void* Arena::alloc_bytes(std::size_t bytes, std::size_t align) {
                                                                       << (cap_ >> 20) << " MiB (a request of "
                                                                       << bytes << " bytes)");
   top_ = start + bytes;
+  if (top_ > tail_) invalidate_tail();
   if (top_ > high_) high_ = top_;
   if (!checked_) return base_ + start;
   // gpuMalloc aligns to 256 bytes; a larger alignment is not asked for in the engine

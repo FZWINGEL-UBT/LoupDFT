@@ -206,10 +206,7 @@ struct GtoMgpuRank {
     dipoles = nullptr;
   }
 
-  // Lazy FP32 unpacked B cache (own gpuMalloc outside arena)
-  float* b32 = nullptr;
-  bool b32_tried = false;
-  std::vector<char> b32_ok;
+  ExchangeCache32 b32;
 
   // CPHF / incremental-K right-factor cache B_r Y (persistent arena: nao x nloc x by_cols)
   double* by = nullptr;
@@ -236,10 +233,7 @@ struct GtoMgpuRank {
 
   void release_gpu() noexcept {
     release_dipoles();
-    if (b32) {
-      (void)gpuFree(b32);
-      b32 = nullptr;
-    }
+    b32.release();
     grid.reset();
     snk.reset();
     dev.reset();
@@ -384,35 +378,8 @@ struct GtoMgpuRank {
   }
 
   const float* ublock32(int p0, int pb, float* scratch) {
-    if (!b32_tried) {
-      b32_tried = true;
-      const char* env = std::getenv("LOUPDFT_GTO_B32CACHE");
-      const bool off = env && std::string(env) == "0";
-      if (!off && distinct_gpus && nloc > 0) {
-        const std::size_t need = static_cast<std::size_t>(orb.nsph) * orb.nsph * nloc * sizeof(float);
-        std::size_t free_b = 0, total_b = 0;
-        if (gpuMemGetInfo(&free_b, &total_b) == gpuSuccess) {
-          const double room = static_cast<double>(free_b) - std::max(static_cast<double>(1ULL << 30), 0.1 * total_b);
-          if (static_cast<double>(need) <= room && gpuMalloc(reinterpret_cast<void**>(&b32), need) == gpuSuccess) {
-            b32_ok.assign((nloc + pblk - 1) / pblk, 0);
-          } else {
-            b32 = nullptr;
-            (void)gpuGetLastError();
-          }
-        }
-      }
-    }
-    if (!b32) {
-      unpack(p0, pb, scratch);
-      return scratch;
-    }
-    const int bi = p0 / pblk;
-    float* dst = b32 + static_cast<i64>(p0) * orb.nsph * orb.nsph;
-    if (!b32_ok[bi]) {
-      unpack(p0, pb, dst);
-      b32_ok[bi] = 1;
-    }
-    return dst;
+    return b32.block(*dev, orb.nsph, nloc, pblk, p0, scratch, distinct_gpus,
+                     [&](float* dst) { unpack(p0, pb, dst); });
   }
 };
 
@@ -641,7 +608,7 @@ void GtoMgpu::build(const double* w) {
     auto& ar = rk.dev->arena();
     rk.w_lower = w_lower;
     rk.by_cols = 0;
-    std::fill(rk.b32_ok.begin(), rk.b32_ok.end(), 0);
+    rk.b32.release();
     const char* ub_env = std::getenv("LOUPDFT_GTO_UNPACK_MB");
     const double ubytes = ub_env ? std::atof(ub_env) * 1024.0 * 1024.0 : kUnpackBytes;
     if (!rk.b)

@@ -60,6 +60,42 @@ struct TripleBlocks {
   i64* offsets;
 };
 
+// A cache of unpacked B shared by the one-device and sharded exchange
+// paths. The working panel is always sufficient if neither cache fits.
+class ExchangeCache32 {
+ public:
+  bool owns_storage() const { return owned_ != nullptr; }
+  void release() noexcept;  // while the rank's device is current
+
+  template <class Unpack>
+  const float* block(Device& dev, int n, int naux, int width, int p0, float* scratch,
+                     bool allow_external, Unpack unpack) {
+    float* base = owned_;
+    if (!base && !disabled_) {
+      if (!dev.arena().valid(tail_)) reserve(dev, n, naux, width, allow_external);
+      base = owned_ ? owned_ : static_cast<float*>(tail_.data);
+    }
+    if (!base) {
+      unpack(scratch);
+      return scratch;
+    }
+    float* dst = base + i64(p0) * n * n;
+    char& ok = ready_[p0 / width];
+    if (!ok) {
+      unpack(dst);
+      ok = 1;
+    }
+    return dst;
+  }
+
+ private:
+  void reserve(Device& dev, int n, int naux, int width, bool allow_external);
+  Arena::Tail tail_;
+  float* owned_ = nullptr;
+  bool disabled_ = false;
+  std::vector<char> ready_;
+};
+
 class GtoDf {
  public:
   // omega == 0: standard 1/r Coulomb; omega > 0: long-range erf(omega * r) / r.
@@ -202,9 +238,7 @@ class GtoDf {
   // Unpacked block p0 in FP32: from the cache (filled on first use) when it fits in free GPU memory, else
   // unpacked into scratch.
   const float* ublock32(int p0, int pb, float* scratch) const;
-  mutable float* b32_ = nullptr;
-  mutable bool b32_tried_ = false;
-  mutable std::vector<char> b32_ok_;
+  mutable ExchangeCache32 b32_;
   mutable double* stage_[2] = {nullptr, nullptr};
   void j_on_block(int p0, int pb, const double* blk) const;  // pending J: the block's c and J part
   mutable bool pj_active_ = false;

@@ -366,6 +366,28 @@ def test_prepared_grid_becke_weights_and_order(gpus, monkeypatch):
         np.testing.assert_allclose(a, b, atol=1e-11, rtol=1e-11)
 
 
+@pytest.mark.parametrize("gpus", [[0], G2])
+def test_exchange_cache_reclaimed_by_right_factor(gpus, monkeypatch):
+    # A full-width right factor overlaps the last cached panels, but its
+    # FP64 unpack workspace and the mandatory FP32 panel both still fit.
+    monkeypatch.setenv("LOUPDFT_GTO_UNPACK_MB", "0.5")
+    monkeypatch.setenv("LOUPDFT_GTO_B32CACHE", "1")
+    mol, aux = _mol_and_aux(ALA_SYM, ALA_POS)
+    n = mol.nao
+    ranks = 1 if gpus == [0] else 2
+    slab = 4 * n * n * ((aux.nao + ranks - 1) // ranks)
+    arena = (3.5 * slab + 8 * aux.nao**2) / 2**30
+    fit = DensityFit(mol, aux, gpus=gpus, grid_gib=0, arena_gib=arena)
+    rng = np.random.default_rng(625)
+    x = rng.normal(size=(n, 6)) / np.sqrt(n)
+    y = rng.normal(size=(n, n)) / np.sqrt(n)
+    fit.set_k_single(True)
+    expected = fit.get_k_factors(x)
+    fit.set_k_right(y)
+    np.testing.assert_allclose(fit.get_k_factors(x), expected, atol=1e-10, rtol=1e-10)
+    np.testing.assert_allclose(fit.get_k_right([y])[0], fit.get_k_factors(y), atol=2e-6, rtol=2e-6)
+
+
 def test_mgpu_incremental_exchange_and_scf_residual(monkeypatch):
     # Partial auxiliary blocks, a reused right factor and an asymmetric XC hook's Fock.
     monkeypatch.setenv("LOUPDFT_GTO_UNPACK_MB", "0.15")

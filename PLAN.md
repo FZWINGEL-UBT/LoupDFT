@@ -4855,6 +4855,34 @@ cross-host energy reproducibility at that level is not established.
 Targeted NCCL (13) and peer (11) checks passed, including first metric
 access after response and rejected Cholesky pivots.
 
+### 15.28. Reclaimable exchange workspace (13 Dec 2026)
+
+Use spare space at the high end of each rank's arena for the unpacked
+FP32 exchange cache. An ordinary allocation can reclaim that space at
+any time; the next exchange then refills the cache on its owning stream.
+No panel is narrowed to preserve this optional copy. Without the space,
+the previous memory guard and uncached fallback still apply.
+
+Compared with `62f9109838` on four A100 SXM4 80 GB GPUs, same inputs and
+timing as §15.27. The first FP32 exchange read from the arena on **every**
+rank instead of making a separate allocation. Cumulative allocation
+requests across four devices fell from 40.00 to 31.61 GiB on Ala4 and
+56.56 to 44.72 GiB on Ala8. These are not peak VRAM measurements.
+
+| System | 1 GPU (s) | 2 GPUs (s) | 4 GPUs, before → after (s) | 2 / 4 GPUs vs 1 | SCF evaluations / response, 4 vs 1 |
+|---|---:|---:|---:|---:|---:|
+| Ala4/pcSseg-2 | 4.171 | 2.276 | 1.375 → 1.318 | 1.83× / 3.16× | 3.80× / 3.66× |
+| Ala8/pcSseg-1 | 8.901 | 4.636 | 2.545 → 2.548 | 1.92× / 3.49× | 3.88× / 3.86× |
+
+Four-card SCF initialization fell from 66 to 53 and 70 to 59 ms.
+Ala4 wall improved 5.2% and 2.8% by order; Ala8 was mixed (1.0% slower
+and 4.1% faster). One-card Ala8 took 8.897 and 8.905 s. Against the
+faster single samples, full speedups were 3.15× and 3.49× on four cards.
+Matched four-card energies and shielding components agreed exactly.
+Across counts the largest differences were 3.10e-11 Ha, 0.000646 ppm
+isotropic and 0.001758 ppm componentwise, with 18 SCF cycles and ten CG
+steps. Targeted NCCL (16) and peer (14) checks passed.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,
