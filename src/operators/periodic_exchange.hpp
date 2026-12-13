@@ -52,6 +52,10 @@ struct ExchangeBounds {
 };
 ExchangeBounds exchange_support(const GSphere& sphere);
 
+// Zero-mode Broqvist-Alkauskas-Pasquarello chi_lr(omega) on the Born-von Karman supercell
+// (PRB 80, 085114 (2009), Eqs. 11-25).
+double exchange_zero_mode_lr(const Lattice& cell, const std::array<int, 3>& mesh, double omega);
+
 // Exact anisotropic O(1/V_super) LR-EXX q -> 0 quadrupole finite-size tensor on the
 // Born-von Karman supercell (Carrier, Rohra & Gorling, PRB 75, 205126 (2007);
 // Spencer & Alavi, PRB 77, 193110 (2008); Sundararaman & Arias, PRB 87, 165122 (2013)):

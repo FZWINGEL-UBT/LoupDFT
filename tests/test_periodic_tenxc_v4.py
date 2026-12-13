@@ -389,3 +389,25 @@ def test_v5_pw_pulay_mgo_and_degenerate_metal_q0_head():
     assert 1e-3 < r_al["e_x_lr_quad"] < 0.05
     assert -0.05 < r_al["e_c_drpa"] < -0.001
 
+
+def test_lr_band_exchange_exact_parity(monkeypatch):
+    """Exact Q-basis G-space LR exchange tensor (LrBandExchange) must match FFT add_exchange_occ
+    to < 1e-10 Ha in SCF energy and < 1e-8 Ha in total energy across complex k-mesh, real Gamma,
+    and collinear spin-polarized nspin=2."""
+    for label, kmesh, nspin, gamma in (
+        ("si_222_nspin1", (2, 2, 2), 1, False),
+        ("si_gamma_real", (1, 1, 1), 1, True),
+        ("si_222_nspin2", (2, 2, 2), 2, False),
+    ):
+        s = _si_system(kmesh=kmesh, ecut=18.0, nbands=12, nspin=nspin, gamma=gamma)
+        monkeypatch.setenv("LOUPDFT_TENXC_LR_TENSOR", "0")
+        ref = s.tenxc_v5(etol=1e-10, gtol=1e-8, nomega=16)
+        monkeypatch.setenv("LOUPDFT_TENXC_LR_TENSOR", "1")
+        got = s.tenxc_v5(etol=1e-10, gtol=1e-8, nomega=16)
+        assert ref["converged"] and got["converged"]
+        assert abs(got["e_scf"] - ref["e_scf"]) < 1e-10, (label, got["e_scf"], ref["e_scf"])
+        assert abs(got["e_x_lr"] - ref["e_x_lr"]) < 1e-10, (label, got["e_x_lr"], ref["e_x_lr"])
+        assert abs(got["e_tot"] - ref["e_tot"]) < 1e-8, (label, got["e_tot"], ref["e_tot"])
+        assert abs(got["gap"] - ref["gap"]) < 1e-8, (label, got["gap"], ref["gap"])
+
+

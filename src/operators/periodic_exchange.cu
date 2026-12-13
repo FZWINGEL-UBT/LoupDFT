@@ -61,6 +61,12 @@ void zero_modes(const Lattice& cell, const std::array<int, 3>& mesh, double omeg
 
 }  // namespace
 
+double exchange_zero_mode_lr(const Lattice& cell, const std::array<int, 3>& mesh, double omega) {
+  ExxResult r{};
+  zero_modes(cell, mesh, omega, r);
+  return r.chi_lr;
+}
+
 std::array<std::array<double, 3>, 3> exchange_quadrupole_zero_mode(
     const Lattice& cell, const std::array<int, 3>& mesh, double omega) {
   std::array<std::array<double, 3>, 3> chi{};
