@@ -346,6 +346,7 @@ class TenXC:
     @classmethod
     def v4(cls, mol, *, kappa: float = 0.0, c_sr_ss: float | None = None,
            vv10_scale: float | None = None, auxbasis_corr="auto",
+           xring: str | None = None,
            rpa_f32: bool = True, coarse_grid_level: int | None = 0,
            single_switch: float | None = 3.0e-5, conv_tol: float = 1.0e-9,
            conv_tol_grad: float | None = None, max_cycle: int = 80,
@@ -382,6 +383,8 @@ class TenXC:
             kw["auxbasis"] = auxbasis
         if grid_level is not None:
             kw["grid_level"] = int(grid_level)
+        if xring is not None:
+            kw["xring"] = str(xring)
         if auxbasis_corr == "auto":
             bname = mol.basis.lower() if isinstance(mol.basis, str) else ""
             kw["auxbasis_corr"] = f"{bname}-rifit" if bname in cls._RIFIT_BASES else None
@@ -2476,7 +2479,8 @@ class TenXC:
                 raise ValueError("TenXC UKS correlation requires virtual orbitals and a positive excitation gap")
             dmin, dmax = min(gaps_min), max(gaps_max)
             omegas, weights = imaginary_freq_quadrature(self.nomega, dmin, dmax)
-            rpa_slices = -1 if self.rpa_f32 else self.rpa_ozaki_slices
+            xmode = self._XRING_MODES[self.xring]
+            rpa_slices = -1 if (self.rpa_f32 and xmode == 0) else self.rpa_ozaki_slices
             mp2_slices = -1 if self.rpa_f32 else self.rpa_ozaki_slices
 
             fit_corr_lr = self.fit_lr
@@ -2502,7 +2506,7 @@ class TenXC:
                 self.e_c_sr_os = self.e_c_sr_ss = 0.0
                 self.e_c_os_lr = self.e_c_ss_lr = self.e_c_os_full = self.e_c_ss_full = 0.0
                 need_mp2 = (self.c_sr_os != 0.0 or self.c_sr_ss != 0.0 or self.mp2_exact)
-                fuse_lr_mp2 = need_mp2 and self.sr_mp2_mode == "sr_cross" and (rpa_slices == mp2_slices)
+                fuse_lr_mp2 = need_mp2 and self.sr_mp2_mode == "sr_cross" and (xmode == 0) and (rpa_slices == mp2_slices)
                 t_rpa0 = time.perf_counter()
                 if fuse_lr_mp2:
                     om_fused = np.append(omegas, self.kappa)
@@ -2516,7 +2520,7 @@ class TenXC:
                 else:
                     self.e_c_drpa, self.e_c_xring, rpa_t = fit_corr_lr.ri_drpa_uks(
                         co_a_c, cv_a, eo_a_c, ev_a, co_b_c, cv_b, eo_b_c, ev_b,
-                        omegas, weights, xring_mode=0, ozaki_slices=rpa_slices,
+                        omegas, weights, xring_mode=xmode, ozaki_slices=rpa_slices,
                     )
                 self.timings["rpa_total"] = time.perf_counter() - t_rpa0
                 for k, v in rpa_t.items():

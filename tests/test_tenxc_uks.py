@@ -231,3 +231,95 @@ def test_tenxc_uks_roks_and_closed_shell_parity():
     assert tx_h2o_st.scf_stable is True
     assert abs(tx_h2o_st.e_scf - tx_r.e_scf) < 1e-8
     assert abs(e_h2o_st - e_r) < 1e-6
+
+
+@pytest.mark.parametrize("xring_mode,xring_name", [(1, "sosex"), (2, "axk")])
+def test_ri_drpa_uks_xring_parity_and_one_electron_exact(xring_mode, xring_name):
+    """GPU UKS AC-SOSEX (mode 1) and AXK (mode 2):
+    1. Closed-shell UKS matches RKS ri_drpa to < 1e-12 Ha on H2O (omega=0.42).
+    2. 1-electron H atom AC-SOSEX cancels dRPA self-correlation to < 1e-12 Ha.
+    3. Open-shell OH* UKS matches independent NumPy reference to < 1e-11 Ha.
+    4. End-to-end TenXC.v4(..., xring='sosex'|'axk') UKS matches RKS on H2O."""
+    from pyscf import df, gto, scf
+
+    # 1. Closed-shell UKS == RKS parity on H2O
+    mol_cs = gto.M(atom="O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587", basis="def2-svp", verbose=0)
+    mf_cs = scf.RHF(mol_cs).run()
+    nocc = mol_cs.nelectron // 2
+    co, cv = mf_cs.mo_coeff[:, 1:nocc], mf_cs.mo_coeff[:, nocc:]
+    eo, ev = mf_cs.mo_energy[1:nocc], mf_cs.mo_energy[nocc:]
+    aux_cs = df.addons.make_auxmol(mol_cs, "def2-svp-rifit")
+    fit_cs = DensityFit(mol_cs, aux_cs, omega=0.42, lindep=1e-9)
+    om, wt = imaginary_freq_quadrature(16, float(ev[0] - eo[-1]), float(ev[-1] - eo[0]))
+    drpa_r, xr_r, _ = fit_cs.ri_drpa(co, cv, eo, ev, om, wt, spin_factor=2.0, xring_mode=xring_mode)
+    drpa_u, xr_u, _ = fit_cs.ri_drpa_uks(co, cv, eo, ev, co, cv, eo, ev, om, wt, xring_mode=xring_mode)
+    assert abs(drpa_u - drpa_r) < 1e-12
+    assert abs(xr_u - xr_r) < 1e-12
+
+    # 2. Exact 1-electron self-correlation cancellation on H atom (nb == 0)
+    mol_h = gto.M(atom="H 0 0 0", basis="def2-svp", spin=1, verbose=0)
+    mf_h = scf.UHF(mol_h).run()
+    coa_h, cva_h = mf_h.mo_coeff[0][:, :1], mf_h.mo_coeff[0][:, 1:]
+    eoa_h, eva_h = mf_h.mo_energy[0][:1], mf_h.mo_energy[0][1:]
+    aux_h = df.addons.make_auxmol(mol_h, "def2-universal-jkfit")
+    fit_h = DensityFit(mol_h, aux_h, omega=0.42, lindep=1e-9)
+    om_h, wt_h = imaginary_freq_quadrature(16, float(eva_h[0] - eoa_h[-1]), float(eva_h[-1] - eoa_h[0]))
+    drpa_h, xr_h, _ = fit_h.ri_drpa_uks(
+        coa_h, cva_h, eoa_h, eva_h,
+        np.zeros((mol_h.nao, 0)), np.zeros((mol_h.nao, 0)), np.zeros(0), np.zeros(0),
+        om_h, wt_h, xring_mode=xring_mode,
+    )
+    if xring_mode == 1:
+        assert abs(drpa_h + xr_h) < 1e-12, (drpa_h, xr_h)
+    else:
+        assert xr_h > 0.0 and abs(drpa_h + xr_h) < abs(drpa_h) * 0.2
+
+    # 3. Open-shell OH* UKS vs independent NumPy reference
+    mol = gto.M(atom="O 0 0 0; H 0 0 0.97", basis="def2-svp", spin=1, verbose=0)
+    mf = scf.UHF(mol).run()
+    na, nb = mol.nelec
+    coa, cva = mf.mo_coeff[0][:, 1:na], mf.mo_coeff[0][:, na:]
+    cob, cvb = mf.mo_coeff[1][:, 1:nb], mf.mo_coeff[1][:, nb:]
+    eoa, eva = mf.mo_energy[0][1:na], mf.mo_energy[0][na:]
+    eob, evb = mf.mo_energy[1][1:nb], mf.mo_energy[1][nb:]
+    aux = df.addons.make_auxmol(mol, "def2-svp-rifit")
+    fit = DensityFit(mol, aux, omega=0.42, lindep=1e-9)
+    ba = fit.mo_tensor(coa, cva)  # (noa, nva, naux)
+    bb = fit.mo_tensor(cob, cvb)  # (nob, nvb, naux)
+    dmin = min(float(eva[0] - eoa[-1]), float(evb[0] - eob[-1]))
+    dmax = max(float(eva[-1] - eoa[0]), float(evb[-1] - eob[0]))
+    om_o, wt_o = imaginary_freq_quadrature(16, dmin, dmax)
+    da = eva[None, :] - eoa[:, None]
+    db = evb[None, :] - eob[:, None]
+    ba2 = ba.reshape(-1, ba.shape[-1])
+    bb2 = bb.reshape(-1, bb.shape[-1])
+    xr_ref = 0.0
+    for w_m, wt_m in zip(om_o, wt_o):
+        fa = 2.0 * da / (da * da + w_m * w_m)
+        fb = 2.0 * db / (db * db + w_m * w_m)
+        pi = (ba2 * np.sqrt(fa).reshape(-1, 1)).T @ (ba2 * np.sqrt(fa).reshape(-1, 1))
+        pi += (bb2 * np.sqrt(fb).reshape(-1, 1)).T @ (bb2 * np.sqrt(fb).reshape(-1, 1))
+        q, u = np.linalg.eigh(pi)
+        q = np.maximum(q, 0.0)
+        if xring_mode == 1:
+            mq = np.where(q < 1e-4, 0.5 - q / 3.0 + 0.25 * q * q - 0.2 * q ** 3, (q - np.log1p(q)) / np.where(q > 0, q * q, 1.0))
+        else:
+            mq = np.where(q < 1e-4, 0.5 - (2.0 / 3.0) * q + 0.75 * q * q - 0.8 * q ** 3, (np.log1p(q) - q / (1.0 + q)) / np.where(q > 0, q * q, 1.0))
+        mmat = (u * mq[None, :]) @ u.T
+        for b_s, f_s in [(ba, fa), (bb, fb)]:
+            # sum_{ijab} f_ia f_jb (ib|ja) [B_ia^T M B_jb]
+            g_bare = np.einsum("ibp,jap->iajb", b_s, b_s, optimize=True)
+            bm = np.einsum("iap,pq->iaq", b_s, mmat, optimize=True)
+            g_scr = np.einsum("iaq,jbq->iajb", bm, b_s, optimize=True)
+            xr_ref += (wt_m / (2.0 * np.pi)) * float(np.einsum("ia,jb,iajb,iajb->", f_s, f_s, g_bare, g_scr, optimize=True))
+    _, xr_gpu, _ = fit.ri_drpa_uks(coa, cva, eoa, eva, cob, cvb, eob, evb, om_o, wt_o, xring_mode=xring_mode)
+    assert abs(xr_gpu - xr_ref) < 1e-11, (xring_name, xr_gpu, xr_ref)
+
+    # 4. End-to-end TenXC.v4 UKS == RKS with xring
+    tx_r = TenXC.v4(mol_cs, xring=xring_name, grid_level=2, conv_tol=1e-11, single_switch=None, rpa_f32=False)
+    e_r = tx_r.kernel()
+    tx_u = TenXC.v4(mol_cs, xring=xring_name, unrestricted=True, grid_level=2, conv_tol=1e-11, single_switch=None, rpa_f32=False)
+    dm_cs = scf.hf.init_guess_by_minao(mol_cs)
+    e_u = tx_u.kernel(dm0=(0.5 * dm_cs, 0.5 * dm_cs))
+    assert abs(tx_u.e_c_xring - tx_r.e_c_xring) < 1e-10
+    assert abs(e_u - e_r) < 1e-9

@@ -929,8 +929,8 @@ class DensityFit:
         evb = np.ascontiguousarray(eps_vb, float)
         om = np.ascontiguousarray(omegas, float)
         wt = np.ascontiguousarray(weights, float)
-        if xring_mode not in (0, 7, 8):
-            raise ValueError("ri_drpa_uks supports xring_mode 0 (dRPA), 7 (canonical OS+SS MP2), or 8 (fused)")
+        if xring_mode not in (0, 1, 2, 7, 8):
+            raise ValueError("ri_drpa_uks supports xring_mode 0 (dRPA), 1 (AC-SOSEX), 2 (AXK), 7 (MP2), or 8 (fused)")
         if (eoa.ndim != 1 or eva.ndim != 1 or coa.shape != (self.nao, eoa.size) or cva.shape != (self.nao, eva.size)
                 or eob.ndim != 1 or evb.ndim != 1 or cob.shape != (self.nao, eob.size) or cvb.shape != (self.nao, evb.size)
                 or om.ndim != 1 or wt.shape != om.shape or not om.size):

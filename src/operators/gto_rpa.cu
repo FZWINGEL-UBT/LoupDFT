@@ -969,8 +969,8 @@ RpaResult ri_drpa_uks(const GtoDf& df, const double* co_a, int nocca, const doub
                       const double* eps_oa, const double* eps_va, const double* co_b, int noccb, const double* cv_b,
                       int nvirtb, const double* eps_ob, const double* eps_vb, const double* omegas,
                       const double* weights, int nomega, int xring_mode, int ozaki_slices) {
-  LDFT_REQUIRE(xring_mode == 0 || xring_mode == 7 || xring_mode == 8,
-               "gto_rpa_uks: only xring_mode 0 (UKS dRPA), 7 (canonical MP2), and 8 (fused dRPA+MP2) are supported");
+  LDFT_REQUIRE(xring_mode == 0 || xring_mode == 1 || xring_mode == 2 || xring_mode == 7 || xring_mode == 8,
+               "gto_rpa_uks: only xring_mode 0 (dRPA), 1 (AC-SOSEX), 2 (AXK), 7 (MP2), and 8 (fused) are supported");
   LDFT_REQUIRE(!df.direct(), "gto_rpa_uks: direct mode is unsupported; requires stored B");
   LDFT_REQUIRE(nomega > 0 && nocca >= 0 && noccb >= 0 && nvirta >= 0 && nvirtb >= 0,
                "gto_rpa_uks: invalid dimensions");
@@ -1260,6 +1260,93 @@ RpaResult ri_drpa_uks(const GtoDf& df, const double* co_a, int nocca, const doub
           }
         }
       }
+    }
+    return res;
+  }
+
+  // Modes 1 (AC-SOSEX) and 2 (AXK): unrestricted GPU exchange-ring correlation
+  // (Jansen et al., JCP 133, 124109 (2010); Bates & Furche, JCP 139, 171103 (2013)).
+  // Total response Pi(iw) = Pi_a(iw) + Pi_b(iw) defines the screened exchange kernel M^{1/2}(iw);
+  // exchange rings couple only same-spin particle-hole pairs (alpha-alpha + beta-beta).
+  if (xring_mode == 1 || xring_mode == 2) {
+    const i64 nova = static_cast<i64>(nocca) * nvirta;
+    const i64 novb = static_cast<i64>(noccb) * nvirtb;
+    const i64 max_nov = std::max(nova, novb);
+    const i64 max_nv2 = std::max({static_cast<i64>(nvirta) * nvirta, static_cast<i64>(nvirtb) * nvirtb,
+                                  static_cast<i64>(1)});
+    double* d_ba = nova > 0 ? ar.alloc<double>(static_cast<i64>(naux) * nova) : nullptr;
+    double* d_bb = novb > 0 ? ar.alloc<double>(static_cast<i64>(naux) * novb) : nullptr;
+    dev.sync();
+    const double tb0 = now_sec();
+    if (d_ba) df.mo_ov_tensor(d_coa, nocca, d_cva, nvirta, d_ba);
+    if (d_bb) df.mo_ov_tensor(d_cob, noccb, d_cvb, nvirtb, d_bb);
+    dev.sync();
+    res.t_bia = now_sec() - tb0;
+
+    double* d_w = ar.alloc<double>(static_cast<i64>(naux) * max_nov);
+    double* d_pi = ar.alloc<double>(nnaux);
+    double* d_q = ar.alloc<double>(naux);
+    double* d_us = ar.alloc<double>(nnaux);
+    double* d_mhalf = ar.alloc<double>(nnaux);
+    double* d_aij = ar.alloc<double>(max_nv2);
+    double* d_wij = ar.alloc<double>(max_nv2);
+
+    auto accum_spin_xring = [&](const double* d_b, const double* d_eo, const double* d_ev,
+                                int nocc_s, int nvirt_s, double omega) -> double {
+      if (!d_b || nocc_s <= 0 || nvirt_s <= 0) return 0.0;
+      const i64 nov_s = static_cast<i64>(nocc_s) * nvirt_s;
+      const i64 sv = static_cast<i64>(naux) * nvirt_s;
+      gemm_f64(dev, 'N', 'N', naux, static_cast<int>(nov_s), naux, 1.0, d_mhalf, naux, d_b, naux, 0.0, d_w, naux);
+      double xsum = 0.0;
+      for (int i = 0; i < nocc_s; ++i) {
+        const double* bi = d_b + i * sv;
+        const double* bbi = d_w + i * sv;
+        for (int j = i; j < nocc_s; ++j) {
+          const double* bj = d_b + j * sv;
+          const double* bbj = d_w + j * sv;
+          gemm_f64(dev, 'T', 'N', nvirt_s, nvirt_s, naux, 1.0, bi, naux, bj, naux, 0.0, d_aij, nvirt_s);
+          gemm_f64(dev, 'T', 'N', nvirt_s, nvirt_s, naux, 1.0, bbi, naux, bbj, naux, 0.0, d_wij, nvirt_s);
+          const double val = contract_xring_pair(dev, d_aij, d_wij, d_eo, d_ev, i, j, nvirt_s, omega);
+          xsum += (i == j ? 1.0 : 2.0) * val;
+        }
+      }
+      return xsum;
+    };
+
+    for (int m = 0; m < nomega; ++m) {
+      dev.zero(d_pi, static_cast<std::size_t>(nnaux) * sizeof(double));
+      double ts = now_sec();
+      if (d_ba) scale_bia(dev, d_ba, d_eoa, d_eva, naux, nocca, nvirta, omegas[m], 1.0, d_w);
+      dev.sync();
+      res.t_scale += now_sec() - ts;
+      double tg = now_sec();
+      if (d_ba) gemm_f64(dev, 'N', 'T', naux, naux, static_cast<int>(nova), 1.0, d_w, naux, d_w, naux, 1.0, d_pi, naux);
+      dev.sync();
+      res.t_gemm += now_sec() - tg;
+
+      ts = now_sec();
+      if (d_bb) scale_bia(dev, d_bb, d_eob, d_evb, naux, noccb, nvirtb, omegas[m], 1.0, d_w);
+      dev.sync();
+      res.t_scale += now_sec() - ts;
+      tg = now_sec();
+      if (d_bb) gemm_f64(dev, 'N', 'T', naux, naux, static_cast<int>(novb), 1.0, d_w, naux, d_w, naux, 1.0, d_pi, naux);
+      dev.sync();
+      res.t_gemm += now_sec() - tg;
+
+      double tc = now_sec();
+      dense_solver::syevd_real(dev, d_pi, naux, d_q);
+      const double tr_drpa = eig_drpa_and_scale(dev, d_pi, d_q, naux, xring_mode, d_us);
+      res.ec_drpa += (weights[m] / kTwoPi) * tr_drpa;
+      dev.sync();
+      res.t_chol += now_sec() - tc;
+
+      double tx = now_sec();
+      gemm_f64(dev, 'N', 'T', naux, naux, naux, 1.0, d_us, naux, d_pi, naux, 0.0, d_mhalf, naux);
+      const double xsum_a = accum_spin_xring(d_ba, d_eoa, d_eva, nocca, nvirta, omegas[m]);
+      const double xsum_b = accum_spin_xring(d_bb, d_eob, d_evb, noccb, nvirtb, omegas[m]);
+      dev.sync();
+      res.t_xring += now_sec() - tx;
+      res.ec_xring += (weights[m] / kTwoPi) * (xsum_a + xsum_b);
     }
     return res;
   }
