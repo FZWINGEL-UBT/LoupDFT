@@ -156,6 +156,7 @@ def run_gto(name: str, ngpu: int):
         grid_level=3, coarse_grid_level=0, coarse_switch=1e-2, single_switch=1e-4,
         conv_tol=1e-10, conv_tol_grad=1e-7, gpus=gpus, fit_method="dense", k_local=0, **extra,
     )
+    mf._purpose = "nmr"
     e_tot = mf.kernel()
     t_scf_wall = time.perf_counter() - t0
     tm = mf.timings

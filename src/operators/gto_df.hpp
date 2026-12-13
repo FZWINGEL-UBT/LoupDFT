@@ -157,6 +157,9 @@ class GtoDf {
     int nshell = 0, ncart = 0, nsph = 0;
   };
 
+  const DevBasis& orbital_basis() const { return orb_; }
+  const double* rys() const { return rys_; }
+
   // pack / unpack (public for the device lambdas)
   void pack_block(const double* full, int p0, int pb);  // full[m + n nao + p nao^2] -> b_
   void pack_block_into(const double* full, int pb, double* out);  // full -> out[pair(m, n) + p npair]
@@ -255,8 +258,10 @@ void sph_axis(Device& dev, const GtoDf::DevBasis& b, int j0, int nj, int cbase, 
               const double* in, double* out);
 // T^T X T for cb column-major nco x nco orbital blocks (tmp: nco x nao x cb).
 void orb_to_sph(Device& dev, const GtoDf::DevBasis& orb, const double* cart, double* tmp, double* out, int cb);
-// Transform all three fields together. Contract J in FP64, storing K operands in the idle Cartesian buffer.
-void giao_fields(Device& dev, const GtoDf::DevBasis& aux, int p0, int pb, int c0, int ns, const double* r,
-                 i64 component_stride, const double* centres, const double* cfit, double* vj, double* x, bool f32);
+// Transform Cartesian dipoles directly into three field panels. Contract J in FP64;
+// fields holds 3 * nao² * pb floats (f32) or doubles, separate from the input.
+void giao_fields(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, int p0, int pb, int c0,
+                 const double* cart, i64 component_stride, const double* centres, const double* cfit,
+                 double* vj, double* fields, bool f32);
 
 }  // namespace ldft::gto

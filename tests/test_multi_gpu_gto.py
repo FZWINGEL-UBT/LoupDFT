@@ -340,6 +340,25 @@ def test_giao_reused_right_factor_survives_orbital_change(monkeypatch):
     np.testing.assert_allclose(mg.get_k_right([co]), ref.get_k_right([co]), atol=1e-10, rtol=1e-10)
 
 
+@pytest.mark.parametrize("gpus,cart", [([0], False), (G2, True), (G3, False)])
+def test_core_giao_displaced_molecule(gpus, cart):
+    from loupdft.molecular_nmr import _field_integrals
+
+    # Compare each operator before projection; changing both field signs
+    # or dropping the raised f-shell component must not cancel in a trace.
+    mol = gto.M(atom="O 3.2 -.72 .3; H 3.51 -.33 -.24; H 4.05 -1.02 .1",
+                basis="cc-pvtz", cart=cart, verbose=0)
+    aux = df.addons.make_auxmol(mol, "def2-universal-jkfit")
+    fit = DensityFit(mol, aux, gpus=gpus, grid_gib=0)
+    got = fit._core_giao()
+    h1, s1 = _field_integrals(mol)
+    np.testing.assert_allclose(got[0], mol.intor_symmetric("int1e_ovlp"), atol=2e-12, rtol=2e-12)
+    np.testing.assert_allclose(got[1], mol.intor_symmetric("int1e_kin") + mol.intor_symmetric("int1e_nuc"),
+                               atol=2e-11, rtol=2e-12)
+    np.testing.assert_allclose(got[2:5], s1, atol=2e-11, rtol=2e-12)
+    np.testing.assert_allclose(got[5:], h1, atol=2e-10, rtol=2e-12)
+
+
 @pytest.mark.parametrize("gpus,cart,zeta", [([], False, 0.), (G2, True, 0.), (G3, False, 1.7)])
 def test_nuclear_shielding_displaced_molecule(gpus, cart, zeta):
     # General contractions, high angular momentum, off-axis origins and more ranks than nuclei.

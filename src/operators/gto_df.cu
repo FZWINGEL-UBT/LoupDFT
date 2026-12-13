@@ -397,23 +397,40 @@ void orb_to_sph(Device& dev, const GtoDf::DevBasis& orb, const double* cart, dou
   sph_axis(dev, orb, 0, ns, 0, 1, static_cast<i64>(ns) * cb, tmp, out);
 }
 
-void giao_fields(Device& dev, const GtoDf::DevBasis& aux, int p0, int pb, int c0, int ns, const double* r,
-                 i64 component_stride, const double* centres, const double* cfit, double* vj, double* x, bool f32) {
+void giao_fields(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, int p0, int pb, int c0,
+                 const double* cart, i64 component_stride, const double* centres, const double* cfit,
+                 double* vj, double* fields, bool f32) {
+  const int ns = orb.nsph, nc = orb.ncart;
+  const int *ao = orb.sph_off, *ar = orb.sph_row;
+  const double* av = orb.sph_val;
   const int *off = aux.sph_off + p0, *row = aux.sph_row;
   const double* val = aux.sph_val;
   const i64 nn = i64(ns) * ns, field = nn * pb;
-  // One thread owns a pair for the entire block. Each dipole component
-  // enters two cross products, and only the exchange operand goes to HBM.
+  // One thread owns a spherical pair. Apply the same column-then-row
+  // transform as orb_to_sph, with all three components live in registers.
   parallel_for(dev, nn, [=] __device__(i64 i) {
-    const int m = 3 * (i % ns), n = 3 * (i / ns);
+    const int a = i % ns, b = i / ns, m = 3 * a, n = 3 * b;
+    const int a0 = ao[a], a1 = ao[a + 1], b0 = ao[b], b1 = ao[b + 1];
     const double dx = centres[m] - centres[n], dy = centres[m + 1] - centres[n + 1],
                  dz = centres[m + 2] - centres[n + 2];
     double jx = 0, jy = 0, jz = 0;
     for (int p = 0; p < pb; ++p) {
       double gx = 0, gy = 0, gz = 0;
       for (int k = off[p]; k < off[p + 1]; ++k) {
-        const double* a = r + i + (row[k] - c0) * nn;
-        const double rx = a[0], ry = a[component_stride], rz = a[2 * component_stride];
+        const double* base = cart + i64(nc) * nc * (row[k] - c0);
+        double rx = 0, ry = 0, rz = 0;
+        for (int j = a0; j < a1; ++j) {
+          double tx = 0, ty = 0, tz = 0;
+          for (int l = b0; l < b1; ++l) {
+            const double* u = base + ar[j] + i64(nc) * ar[l];
+            tx += av[l] * u[0];
+            ty += av[l] * u[component_stride];
+            tz += av[l] * u[2 * component_stride];
+          }
+          rx += av[j] * tx;
+          ry += av[j] * ty;
+          rz += av[j] * tz;
+        }
         const double w = -0.5 * val[k];
         gx += w * (dy * rz - dz * ry);
         gy += w * (dz * rx - dx * rz);
@@ -425,14 +442,14 @@ void giao_fields(Device& dev, const GtoDf::DevBasis& aux, int p0, int pb, int c0
       jz += c * gz;
       const i64 q = i + p * nn;
       if (f32) {
-        float* out = reinterpret_cast<float*>(x);
+        float* out = reinterpret_cast<float*>(fields);
         out[q] = static_cast<float>(gx);
         out[field + q] = static_cast<float>(gy);
         out[2 * field + q] = static_cast<float>(gz);
       } else {
-        x[q] = gx;
-        x[field + q] = gy;
-        x[2 * field + q] = gz;
+        fields[q] = gx;
+        fields[field + q] = gy;
+        fields[2 * field + q] = gz;
       }
     }
     vj[i] += jx;
@@ -577,8 +594,7 @@ bool auxiliary_metric(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevB
     double* m = ar.alloc<double>(i64(nc) * nc);
     coulomb_3c(dev, orb.shells, orb.exps, orb.coefs, rys, tr, static_cast<int>(nt), m, nc, 0, 1, false, 0, omega);
     double* y = ar.alloc<double>(i64(nc) * ns);
-    gemm(dev, 'N', 'N', nc, ns, nc, 1.0, m, nc, aux.c2s, nc, 0.0, y, nc);
-    gemm(dev, 'T', 'N', ns, ns, nc, 1.0, aux.c2s, nc, y, nc, 0.0, z, ns);
+    orb_to_sph(dev, aux, m, y, z, 1);
   }
   dev.download(out, z, nn * sizeof(double));
   if (!w) return false;
@@ -1259,19 +1275,18 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
   dev_.zero(vk, 3 * nn * sizeof(double));
   // auxiliary blocks
   const std::size_t room = ar.capacity() - ar.used();
-  const double per_c = 8.0 * (3.0 * nco * nco + static_cast<double>(nco) * ns + 4.0 * nn + 2.5 * sbc +
+  const double per_c = 8.0 * (3.0 * nco * nco + 4.0 * nn + 2.5 * sbc +
                               (bch.p ? 1.0 * sbc : 0.0));  // + the fetched BC' block
   const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * room / per_c)));
   double* bslot = bch.p ? ar.alloc<double>(sbc * cmax) : nullptr;
   double* x = ar.alloc<double>(3LL * nco * nco * cmax);  // Cartesian (m r_d n|P)
-  double* t = ar.alloc<double>(static_cast<i64>(nco) * ns * cmax);    // transform temporary
-  double* r = ar.alloc<double>(3 * nn * cmax);                        // (m r_d n|P)
   double* gc = ar.alloc<double>(sbc * cmax);
   double* gt = ar.alloc<double>(sbc * cmax);  // -g_P Co: [n + p nao + o nao pb]
   // FP32 contraction (g_P Co and the K product): ~1e-7 relative per product, one-shot (no refinement)
   const char* f32e = std::getenv("LOUPDFT_GIAO_F32");
   const bool f32 = f32e ? std::atoi(f32e) != 0 : kGiaoF32Default;
   float* cof = f32 ? ar.alloc<float>(sbc) : nullptr;
+  double* fields = ar.alloc<double>(f32 ? (3 * nn * cmax + 1) / 2 : 3 * nn * cmax);
   float* bpf = f32 ? ar.alloc<float>(sbc * cmax) : nullptr;  // the block of BC' in FP32
   float* vkf = f32 ? ar.alloc<float>(nn) : nullptr;
   if (f32) {
@@ -1297,8 +1312,6 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
     coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, outs, 1, nco, sxc,
                  true, nsmall, omega_, triples.compact);
     pt.mark("int3c");
-    for (int dd = 0; dd < 3; ++dd)
-      orb_to_sph(dev_, orb_, x + dd * sblk, t, r + static_cast<i64>(dd) * nn * cmax, cb);
     int p0 = 0, p1 = 0;
     for (int s = 0; s < s1; ++s) {
       const int np = 2 * aux_h_.shells[s].l + 1;
@@ -1318,8 +1331,8 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
       const double* bsrc = bblk;
       parallel_for(dev_, sbc * pb, [=] __device__(i64 i) { bpf[i] = static_cast<float>(bsrc[i]); });
     }
-    pt.mark("r_to_sph");
-    giao_fields(dev_, aux_, p0, pb, c0, ns, r, nn * cmax, rn, cfit, vj, x, f32);
+    pt.mark("bcp_panel");
+    giao_fields(dev_, orb_, aux_, p0, pb, c0, x, sblk, rn, cfit, vj, fields, f32);
     pt.mark("fields_j");
     for (int xx = 0; xx < 3; ++xx) {
       const i64 offset = xx * nn * pb;
@@ -1329,7 +1342,7 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
       if (f32) {
         float* gtf = reinterpret_cast<float*>(gt);
         float* gcf = reinterpret_cast<float*>(gc);
-        const float* gsf = reinterpret_cast<const float*>(x) + offset;
+        const float* gsf = reinterpret_cast<const float*>(fields) + offset;
         gemm_batched(dev_, 'T', 'N', static_cast<int>(rows), nocc, ns, 1.0f, gsf, ns, 0, cof, ns, 0, 0.0f, gtf,
                      static_cast<int>(rows), 0, 1);
         parallel_for(dev_, sbc * pb, [=] __device__(i64 i) {
@@ -1342,7 +1355,7 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
         parallel_for(dev_, nn, [=] __device__(i64 i) { vkx[i] += static_cast<double>(vkf[i]); });
         pt.mark("c_vk");
       } else {
-        gemm(dev_, 'T', 'N', static_cast<int>(rows), nocc, ns, 1.0, x + offset, ns, co, ns, 0.0, gt, static_cast<int>(rows));
+        gemm(dev_, 'T', 'N', static_cast<int>(rows), nocc, ns, 1.0, fields + offset, ns, co, ns, 0.0, gt, static_cast<int>(rows));
         {
           const double* tt = gt;
           double* cc = gc;

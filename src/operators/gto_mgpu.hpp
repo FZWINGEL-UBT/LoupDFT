@@ -24,6 +24,7 @@
 namespace ldft::gto {
 
 struct GtoMgpuRank;
+struct CoreGiao;
 
 class GtoMgpu {
  public:
@@ -59,6 +60,7 @@ class GtoMgpu {
   enum class RightOp { Product, Antisymmetric, ScfDelta, Reference };
   void exchange_right(const double* x, int nset, RightOp op, double* k, Memory mem = Memory::Host, bool tf32 = false);
   void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj, double* vk);
+  void core_giao(const CoreGiao& task);
   void giao_nuclei(const NuclearShielding& task);
 
   void set_grid(const std::vector<double>& points, const std::vector<double>& centres, int block, const int* order);

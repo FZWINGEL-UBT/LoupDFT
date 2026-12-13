@@ -79,6 +79,14 @@ def _build_distributed_grid(grid, ranks=0):
         return pts, block, idx, radii
 
 
+def _point_giao(mol):
+    from pyscf.gto import mole
+
+    return (not mol.has_ecp() and np.all(mol._atm[:, mole.NUC_MOD_OF] == mole.NUC_POINT)
+            and np.all(mol.atom_charges() > 0) and mol._bas[:, mole.ANG_OF].max() <= 3
+            and not mol._env[mole.PTR_COMMON_ORIG:mole.PTR_COMMON_ORIG + 3].any())
+
+
 class NativeRKS:
     """mol: a PySCF Mole (basis, ECPs); auxbasis: the fitting set (name or dict); grid_level: PySCF's Becke
     grid level. After kernel(): e_tot, mo_coeff, mo_energy, mo_occ, converged (NumPy arrays)."""
@@ -221,6 +229,13 @@ class NativeRKS:
             return DensityFit(mol, self.auxmol, fit_method=fm, ldf_rdom=self.ldf_rdom,
                               ldf_pcut=self.ldf_pcut, gpus=self.gpus, _profile=self._auto_profile())
 
+        # The CPU normally hides the one-electron terms behind DF and magnetic JK.
+        # With enough ranks the field derivative instead outlasts the GPU work.
+        self._prepared_fields = None
+        default_core = "1" if len(self.gpus) >= 4 and mol.nao >= 512 else "0"
+        device_core = (overlap and self._purpose == "nmr" and fm != "local"
+                       and os.environ.get("LOUPDFT_GTO_CORE_GIAO", default_core) != "0"
+                       and _point_giao(mol))
         int1e = 0.0
         if overlap:
             # Keep device ownership here. Charge only exposed host work to the
@@ -228,14 +243,23 @@ class NativeRKS:
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(1) as pool:
                 grid = pool.submit(build_grids)
-                core = pool.submit(one_electron)
+                core = None if device_core else pool.submit(one_electron)
                 t1 = time.perf_counter()
                 self.fit = build_fit()
                 wait = time.perf_counter()
                 grid.result()
                 t1 += time.perf_counter() - wait
                 wait = time.perf_counter()
-                self.s, self.h = core.result()
+                if core is not None:
+                    self.s, self.h = core.result()
+                elif self.fit.fit_method == "dense":
+                    matrices = self.fit._core_giao()
+                    # Keep S and H without pinning the six response matrices
+                    # for the lifetime of a returned mean field.
+                    self.s, self.h = matrices[:2].copy()
+                    self._prepared_fields = matrices[5:], matrices[2:5]
+                else:
+                    self.s, self.h = one_electron()
                 int1e = time.perf_counter() - wait
         else:
             build_grids()

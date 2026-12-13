@@ -949,6 +949,13 @@ void GtoMgpu::exchange_right(const double* x, int nset, RightOp op, double* k, M
   });
 }
 
+void GtoMgpu::core_giao(const CoreGiao& task) {
+  threads_->run([&](int r) {
+    const auto& rk = *ranks_[r];
+    task.integrate(*rk.dev, rk.orb, rk.rys, r, rk.ngpu);
+  });
+}
+
 void GtoMgpu::giao_nuclei(const NuclearShielding& task) {
   const int g = ngpu();
   threads_->run([&](int r) {
@@ -1051,12 +1058,11 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
       double* rn = ar.alloc<double>(3LL * ns);
       dev.upload(rn, centres.data(), 3LL * ns * sizeof(double));
       const std::size_t room = ar.capacity() - ar.used();
-      const double per_c = 8.0 * (3.0 * nco * nco + static_cast<double>(nco) * ns + 4.0 * nn + 2.5 * sbc) +
+      const double per_c = 8.0 * (3.0 * nco * nco + 4.0 * nn + 2.5 * sbc) +
                            sizeof(Triple) * static_cast<double>(pairs_.size());
       const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * static_cast<double>(room) / per_c)));
       double* x = ar.alloc<double>(3LL * nco * nco * cmax);
-      double* t = ar.alloc<double>(static_cast<i64>(nco) * ns * cmax);
-      double* rr = ar.alloc<double>(3 * nn * cmax);
+      double* fields = ar.alloc<double>(f32 ? (3 * nn * cmax + 1) / 2 : 3 * nn * cmax);
       double* gc = ar.alloc<double>(sbc * cmax);
       double* gt = ar.alloc<double>(sbc * cmax);
       float* cof = f32 ? ar.alloc<float>(sbc) : nullptr;
@@ -1089,26 +1095,24 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
         double* const outs[4] = {nullptr, x - c0 * sxc, x + sblk - c0 * sxc, x + 2 * sblk - c0 * sxc};
         coulomb_3c_r(dev, rk.orb.shells, rk.orb.exps, rk.orb.coefs, rk.rys, d_tr, nt, outs, 1,
                      nco, sxc, true, nsmall, 0.0, triples.compact);
-        for (int dd = 0; dd < 3; ++dd)
-          orb_to_sph(dev, rk.orb, x + dd * sblk, t, rr + static_cast<i64>(dd) * nn * cmax, cb);
         const int p0 = aux_sph_off_[s0], pb = aux_sph_off_[s1] - p0;
         const double* bblk = bcp_mine + static_cast<i64>(p0 - my_q0) * sbc;
         if (f32) cast_d2f(dev, sbc * pb, bblk, bpf);
-        giao_fields(dev, rk.aux, p0, pb, c0, ns, rr, nn * cmax, rn, cfit, dvj, x, f32);
+        giao_fields(dev, rk.orb, rk.aux, p0, pb, c0, x, sblk, rn, cfit, dvj, fields, f32);
         for (int xx = 0; xx < 3; ++xx) {
           const i64 offset = xx * nn * pb;
           const i64 rows = static_cast<i64>(ns) * pb;
           if (f32) {
             float* gtf = reinterpret_cast<float*>(gt);
             float* gcf = reinterpret_cast<float*>(gc);
-            const float* gsf = reinterpret_cast<const float*>(x) + offset;
+            const float* gsf = reinterpret_cast<const float*>(fields) + offset;
             gemm_batched(dev, 'T', 'N', static_cast<int>(rows), nocc, ns, 1.0f, gsf, ns, 0, cof, ns, 0, 0.0f, gtf,
                          static_cast<int>(rows), 0, 1);
             giao_neg_perm(dev, ns, nocc, pb, gtf, gcf);
             gemm_batched(dev, 'N', 'T', ns, ns, nocc * pb, 2.0f, gcf, ns, 0, bpf, ns, 0, 0.0f, vkf, ns, 0, 1);
             add_f2d(dev, nn, vkf, dvk + static_cast<i64>(xx) * nn);
           } else {
-            gemm(dev, 'T', 'N', static_cast<int>(rows), nocc, ns, 1.0, x + offset, ns, dco, ns, 0.0, gt,
+            gemm(dev, 'T', 'N', static_cast<int>(rows), nocc, ns, 1.0, fields + offset, ns, dco, ns, 0.0, gt,
                  static_cast<int>(rows));
             giao_neg_perm(dev, ns, nocc, pb, gt, gc);
             gemm(dev, 'N', 'T', ns, ns, nocc * pb, 2.0, gc, ns, bblk, ns, 1.0, dvk + static_cast<i64>(xx) * nn, ns);

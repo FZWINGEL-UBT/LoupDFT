@@ -1,4 +1,4 @@
-// Layer 3 (operators): nuclear terms of molecular GIAO shielding.
+// Layer 3 (operators): one-electron terms of molecular GIAO shielding.
 #pragma once
 
 #include <chrono>
@@ -6,6 +6,16 @@
 #include "operators/gto_df.hpp"
 
 namespace ldft::gto {
+
+// Point-charge, all-electron Hamiltonian and London-orbital field derivatives.
+struct CoreGiao {
+  int natm, lmax;
+  const double *centres, *charges;  // host [atom,3] in bohr, positive Z[atom]
+  double* out;  // host [8,nao,nao] row-major: S, H, S1_xyz, H1_xyz
+
+  // Each rank writes only the AO rows belonging to its contiguous shell interval.
+  void integrate(Device& dev, const GtoDf::DevBasis& orb, const double* rys, int rank, int size) const;
+};
 
 struct NuclearShielding {
   int natm, lmax;

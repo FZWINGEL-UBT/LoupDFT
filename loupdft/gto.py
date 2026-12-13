@@ -145,7 +145,7 @@ def _local_bound(mol, auxmol, radius):
 def _giao_arena(n, aux, occ, nc, lmax, grid):
     # A Cartesian auxiliary shell must fit in 45% of the remaining arena
     # after grid replacement, metric, resident scratch and six outputs.
-    per_cart = 8 * (3 * nc**2 + nc * n + 4 * n**2 + 3.5 * n * occ)
+    per_cart = 8 * (3 * nc**2 + 4 * n**2 + 3.5 * n * occ)
     scratch = per_cart * ((lmax + 1) * (lmax + 2) // 2) / 0.45
     return 24 * aux**2 + 128 * n**2 + 2 * grid + int(np.ceil(scratch))
 
@@ -423,6 +423,16 @@ class DensityFit:
     def _in_core_df(self):
         return (self.fit_method == "dense" and not self.direct and not self.work_host
                 and self.b_device_cols == self.naux)
+
+    def _core_giao(self):
+        """S, H and their three field derivatives for an all-electron point-charge fit."""
+        from ._lib import check, lib
+
+        centres = np.ascontiguousarray(self.mol.atom_coords(), dtype=float)
+        charges = np.ascontiguousarray(self.mol.atom_charges(), dtype=float)
+        out = np.empty((8, self.nao, self.nao))
+        check(lib().ldft_gto_core_giao(self._h, len(charges), _ptr(centres), _ptr(charges), _ptr(out)))
+        return out
 
     def defer_j(self, dm):
         """Starts J of dm for take_j after the next K call (split mode: J rides on that K's pass over the host

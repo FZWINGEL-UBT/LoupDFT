@@ -1,4 +1,6 @@
 // Layer 5 (api): the native Gaussian-basis engine's C interface (PLAN.md section 14; include/loupdft_gto.h).
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <vector>
 
@@ -747,6 +749,25 @@ int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, con
     if (dy != dx) g->dev->upload(dy, y, static_cast<i64>(n) * ncol * sizeof(double));
     g->grid->vxc_giao({kind, x_scale, c_scale}, dx, dy, ncol, dv);
     g->dev->download(v, dv, 3 * nn * sizeof(double));
+  });
+}
+
+int ldft_gto_core_giao(ldft_gto* g, int natm, const double* centres, const double* charges, double* out) {
+  return ldft::guarded([&] {
+    LDFT_REQUIRE(g && natm > 0 && centres && charges && out, "gto: invalid GIAO core arguments");
+    LDFT_REQUIRE(g->mgpu || g->df, "gto: GIAO core requires dense DF");
+    for (int a = 0; a < natm; ++a) {
+      const double z = charges[a];
+      LDFT_REQUIRE(std::isfinite(z) && z > 0 && z == std::trunc(z), "gto: invalid nuclear charge at atom " << a);
+      for (int k = 0; k < 3; ++k)
+        LDFT_REQUIRE(std::isfinite(centres[3LL * a + k]), "gto: invalid nuclear centre at atom " << a);
+    }
+    gto::CoreGiao task{natm, 0, centres, charges, out};
+    for (const auto& s : g->orb.shells) task.lmax = std::max(task.lmax, s.l);
+    LDFT_REQUIRE(task.lmax <= 3, "gto: GIAO core supports orbital l <= 3");
+    OnGpu bind(g->ordinal);
+    if (g->mgpu) g->mgpu->core_giao(task);
+    else task.integrate(*g->dev, g->df->orbital_basis(), g->df->rys(), 0, 1);
   });
 }
 

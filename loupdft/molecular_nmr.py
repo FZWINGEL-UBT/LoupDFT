@@ -425,8 +425,11 @@ def _native_df_rhs(mf, dm, co, cv, eo, cosx, single, timings):
     fit, hyb = mf.fit, mf.hyb
     cached = bool(hyb) and not cosx and fit._in_core_df
 
-    def fields(mol):
-        h1, s1 = _field_integrals(mol)
+    def fields():
+        if prepared is None:
+            h1, s1 = _field_integrals(mf.mol.copy())
+        else:
+            h1, s1 = prepared
         so = s1 @ co
         left = -(co @ (co.T @ so))
         so *= eo
@@ -442,7 +445,11 @@ def _native_df_rhs(mf, dm, co, cv, eo, cosx, single, timings):
 
     start = time.perf_counter()
     with ThreadPoolExecutor(1) as pool:
-        field = pool.submit(fields, mf.mol.copy())
+        prepared = getattr(mf, "_prepared_fields", None)
+        if prepared is not None:
+            mf._prepared_fields = None
+        field = pool.submit(fields)
+        timings["core_giao_gpu"] = prepared is not None
         t = time.perf_counter()
         timings["int1e"] = t - start
         if mf.kind is not None:
