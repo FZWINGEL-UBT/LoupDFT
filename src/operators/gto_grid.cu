@@ -521,7 +521,22 @@ const double* GtoGrid::ao(int c, double* scratch, bool fixed_workspace, std::siz
           phi_cache_ = nullptr;
           (void)gpuGetLastError();
         }
-        if (phi_cache_) phi_ok_.assign(chunks_.size(), 0);
+        if (phi_cache_) {
+          phi_ok_.assign(chunks_.size(), 0);
+          // When the full grid lives outside the arena, the secondary
+          // loan is free. Keep as many complete FP32 density panels as
+          // fit below exchange; never evict FP64 values or grow the grid.
+          if (!phi_tail_.data && fixed_workspace && (single_ || mode_ == 3) && !cap) {
+            for (int end = static_cast<int>(chunks_.size()); end > 0; --end) {
+              const auto count = end == static_cast<int>(chunks_.size()) ? total : phi_off_[end];
+              projection_tail_ = ar.borrow_tail(sizeof(float) * count, Arena::Priority::Secondary, cache_floor);
+              if (projection_tail_.data) {
+                projection_chunks_ = end;
+                break;
+              }
+            }
+          }
+        }
       }
     }
   }
@@ -554,8 +569,14 @@ void GtoGrid::density(int c, const GtoXc& xc, const double* phi, const double* x
   const int n = chunks_[c].n, na = chunks_[c].na;
   const int ld = 4 * n;
   if constexpr (std::is_same_v<T, float>) {
-    const i64 size = i64(ld) * na;
-    parallel_for(dev_, size, [=] __device__(i64 i) { mat[i] = static_cast<float>(phi[i]); });
+    // Projection scratch is live before ao() checks its loans. If any
+    // later call reclaimed this one, keep using that same scratch.
+    const bool cached = c < projection_chunks_ && dev_.arena().valid(projection_tail_);
+    if (cached) mat = static_cast<float*>(projection_tail_.data) + phi_off_[c];
+    if (!cached || phi_ok_[c] != 2) {
+      parallel_for(dev_, i64(ld) * na, [=] __device__(i64 i) { mat[i] = static_cast<float>(phi[i]); });
+      if (cached) phi_ok_[c] = 2;
+    }
     // For incremental XC both the difference and sum project through
     // the same AO matrix. Gather and multiply the two panels together.
     const int cols = x == y ? ncol : 2 * ncol;

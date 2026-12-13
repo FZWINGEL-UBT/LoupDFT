@@ -389,32 +389,36 @@ def test_exchange_cache_reclaimed_by_right_factor(gpus, monkeypatch):
 
 
 @pytest.mark.parametrize("gpus", [[0], G2])
-def test_grid_cache_survives_exchange_and_wider_projection(gpus, monkeypatch):
-    # Populate the grid before the first exchange. The unpacked B cache
-    # claims the same arena suffix; the wider XC projection also needs more scratch.
+@pytest.mark.parametrize("large", [False, True])
+def test_grid_cache_survives_exchange_and_wider_projection(gpus, large, monkeypatch):
+    # The small grid fits in the arena; the large one can keep only FP32
+    # projection panels there. Exchange and wider factors may reclaim either.
     monkeypatch.setenv("LOUPDFT_GTO_UNPACK_MB", "0.5")
     monkeypatch.setenv("LOUPDFT_GTO_AOCACHE", "1")
     monkeypatch.setenv("LOUPDFT_GTO_B32CACHE", "1")
     mol, aux = _mol_and_aux(ALA_SYM, ALA_POS)
     fit = DensityFit(mol, aux, gpus=gpus, grid_gib=0, arena_gib=.15)
     rng = np.random.default_rng(923)
-    coords, weights = rng.normal(size=(1021, 3)), rng.random(1021) / 1021
-    fit.set_grid(coords, weights, block=193)
+    size, block = (50003 * len(fit.gpus), 1024) if large else (1021, 193)
+    coords, weights = rng.normal(size=(size, 3)), rng.random(size) / size
+    fit.set_grid(coords, weights, block=block)
     x = rng.normal(size=(mol.nao, 4)) / np.sqrt(mol.nao)
     y = rng.normal(size=(mol.nao, mol.nao)) / np.sqrt(mol.nao)
     fit.set_k_single(True)
     ref = fit.vxc(factors=x)
+    for a, b in zip(fit.vxc(factors=x), ref):
+        np.testing.assert_allclose(a, b, atol=1e-10, rtol=1e-10)
     k = fit.get_k_factors(x)
     for a, b in zip(fit.vxc(factors=(x, x)), ref):
         np.testing.assert_allclose(a, b, atol=1e-8, rtol=1e-6)
     # In the opposite order, the grid can only borrow *below* exchange.
-    fit.set_grid(coords, weights, block=193)
+    fit.set_grid(coords, weights, block=block)
     wide = fit.vxc(factors=y)
     np.testing.assert_allclose(fit.get_k_factors(x), k, atol=1e-10, rtol=1e-10)
     fit.set_k_single(False)
     result = fit.vxc(factors=y)
     monkeypatch.setenv("LOUPDFT_GTO_AOCACHE", "0")
-    fit.set_grid(coords, weights, block=193)
+    fit.set_grid(coords, weights, block=block)
     for a, b in zip(result, fit.vxc(factors=y)):
         np.testing.assert_allclose(a, b, atol=1e-10, rtol=1e-10)
     fit.set_k_single(True)

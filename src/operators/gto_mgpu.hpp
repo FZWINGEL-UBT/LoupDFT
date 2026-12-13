@@ -91,6 +91,8 @@ class GtoMgpu {
 
  private:
   bool reserve_dipoles();
+  std::vector<int> prepare_fit_rows();
+  void build_fit(const double* w, const std::vector<int>& rows);
   std::vector<int> gpus_;
   HostBasis orb_h_, aux_h_;
   std::vector<std::pair<int, int>> pairs_;

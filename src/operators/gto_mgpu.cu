@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <future>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -411,7 +412,6 @@ GtoMgpu::GtoMgpu(std::vector<int> gpus, HostBasis orb, HostBasis aux, double are
     std::sort(sorted.begin(), sorted.end());
     distinct_gpus_ = std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end();
   }
-  pairs_ = screened_pairs(orb_h_, aux_h_);
   // Precompute spherical offsets and shell partition per rank (balanced by Cartesian aux count).
   const int nash = static_cast<int>(aux_h_.shells.size());
   int aux_ncart = 0;
@@ -554,12 +554,23 @@ bool GtoMgpu::reserve_dipoles() {
   return false;
 }
 
+std::vector<int> GtoMgpu::prepare_fit_rows() {
+  if (pairs_.empty()) pairs_ = screened_pairs(orb_h_, aux_h_);
+  return fit_rows(orb_h_, pairs_, ranks_[0]->orb.ncart, naux() / ngpu());
+}
+
 bool GtoMgpu::build_cholesky(double* out, double lindep, int* prepared, const CoreGiao* core) {
   const int n = naux(), g = ngpu();
   auto& root = *ranks_[0];
   Device& dev = *root.dev;
   LDFT_REQUIRE(!root.w_sub, "gto mgpu: Cholesky build requires a fresh fit");
   root.w_sub = dev.arena().alloc<double>(i64(n) * root.nloc);
+  // Neither metric nor core integrals read the orbital pair list. Hide
+  // screening and row ordering under those calls, not under a rank barrier.
+  // The local future joins before any fallback or exception leaves the fit.
+  std::future<std::vector<int>> rows;
+  if (orb_h_.shells.size() >= 128)
+    rows = std::async(std::launch::async | std::launch::deferred, [this] { return prepare_fit_rows(); });
   {
     ArenaScope scope(dev.arena());
     double* w = dev.arena().alloc<double>(i64(n) * n);
@@ -606,11 +617,13 @@ bool GtoMgpu::build_cholesky(double* out, double lindep, int* prepared, const Co
     }
   }
   if (prepared) *prepared = reserve_dipoles();
-  build(nullptr);
+  build_fit(nullptr, rows.valid() ? rows.get() : prepare_fit_rows());
   return true;
 }
 
-void GtoMgpu::build(const double* w) {
+void GtoMgpu::build(const double* w) { build_fit(w, prepare_fit_rows()); }
+
+void GtoMgpu::build_fit(const double* w, const std::vector<int>& rows) {
   const int nau = aux_h_.nsph, ns = orb_h_.nsph;
   const i64 nn = static_cast<i64>(ns) * ns, np = npair();
   bool w_lower = true;
@@ -624,7 +637,6 @@ void GtoMgpu::build(const double* w) {
   by_cols_ = 0;
   // Common cmax across all ranks so raw integral rounds stay in lockstep.
   const int g = ngpu(), nco = ranks_[0]->orb.ncart;
-  const auto rows = fit_rows(orb_h_, pairs_, nco, nau / g);
   const i64 nr = rows.empty() ? np : static_cast<i64>(rows.size());
   std::vector<std::size_t> rooms(g, 0);
   threads_->run([&](int r) {

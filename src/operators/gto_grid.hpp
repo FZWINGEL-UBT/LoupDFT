@@ -131,9 +131,10 @@ class GtoGrid {
   };
   std::vector<Chunk> chunks_;
   double* phi_cache_ = nullptr;  // 4 n x na at phi_off_[c]; owned unless borrowed
-  Arena::Tail phi_tail_;
+  Arena::Tail phi_tail_, projection_tail_;
+  int projection_chunks_ = 0;
   std::vector<long long> phi_off_;
-  std::vector<char> phi_ok_;
+  std::vector<char> phi_ok_;  // 1: FP64 ready; 2: also converted in the current projection loan
   bool phi_tried_ = false;
   std::vector<int> perm_;  // sorted point -> caller's index
   int nact_max_ = 0;

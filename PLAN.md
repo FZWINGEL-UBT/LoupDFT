@@ -5315,6 +5315,46 @@ separate component matched exactly. Across counts, maximum changes were
 SCF evaluations 3.80×/3.91×, response 3.69×/3.80×. Ala4 remains 85 ms
 short of 90% four-card efficiency.
 
+### 15.40. Overlap shell screening and reuse grid projections (13 Dec 2026)
+
+For distributed Cholesky fits with at least 128 orbital shells, screen
+pairs and order the surviving rows while the GPUs evaluate the metric and
+core integrals. A rejected pivot still leaves the spectral path available.
+In an isolated three-logical-rank Ala4 fit with a reduced auxiliary basis
+on RTX 4000 Ada, the two matched orders saved 4.7 and 4.8 ms. Both the
+accepted and deliberately rejected cases gave identical test-density J.
+
+With the full double-precision grid outside the arena, spare arena space
+below the exchange cache now keeps the FP32 orbital panels for repeated
+density projections. This does not change the precision of the weighted
+potential or the reference density. Scratch has priority; there is no
+additional device allocation. A disabled or explicitly capped AO cache
+disables this extra copy. On two logical ranks with 128 grid chunks, the
+full and partial cases used 128 and 66 distinct projection inputs versus
+four scratch addresses before. The same wider projection, subsequent
+exchange and grid replacement matched with and without caching.
+
+Matched `4db8b4e` → both changes, A100 SXM4 80 GB as in §15.39. Medians
+include the allocator stalls. Repeated fine SCF excludes the installation
+and first FP64 reference calls, which are included in wall time.
+
+| System | Repeated fine SCF on 4 (ms) | 1 GPU (s) | 2 GPUs after (s) | 4 GPUs (s) | 2 / 4 vs faster new single |
+|---|---:|---:|---:|---:|---:|
+| Ala4 | 334.82 → 313.78 | 3.904 → 3.931 | 2.102 | 1.224 → 1.166 | 1.87× / 3.37× |
+| Ala8 | 707.76 → 678.58 | 8.435 → 8.384 | 4.343 | 2.365 → 2.346 | 1.93× / 3.57× |
+
+All 128/256 fine-grid panels were distinct on four cards, versus eight
+addresses before. Cumulative requested device bytes were identical.
+Repeated fine SCF improved in both orders. Whole-run Ala8 gained 74 ms
+in ABBA but lost 22 ms in BAAB (rank creation 62–65 ms in the two new
+samples). On one card Ala4 had no extra panel coverage; the wall increase
+there was outside the repeated fine-grid calls except for 2 ms.
+
+All fixed-count energies and shielding components matched exactly.
+SCF/CG counts, cross-count maxima and independent response residuals
+were unchanged from §15.39. Physical NCCL and peer checks passed 43 each.
+The latest four-card times are 75 and 18 ms short of 90% efficiency.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,
