@@ -295,25 +295,33 @@ void GtoDf::exchange_single(const double* x, const double* y, int ncol, double* 
   }
 }
 
-void GtoDf::pack_block(const double* full, int p0, int pb) {
-  const i64 ns = orb_.nsph, np = npair_, nn = ns * ns;
-  double* bd = b_;
-  double* bh = bh_;
-  const int nd = nd_;
-  parallel_for(dev_, nn * pb, [=] __device__(i64 i) {
-    const i64 m = i % ns, n = (i / ns) % ns, p = p0 + i / nn;
+void pack_3c(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, int p0, int pb, int c0,
+             const double* cart, double* out) {
+  const int ns = orb.nsph, nc = orb.ncart;
+  const i64 nn = i64(ns) * ns, np = (nn + ns) / 2;
+  const int *ao = orb.sph_off, *ar = orb.sph_row, *off = aux.sph_off + p0, *row = aux.sph_row;
+  const double *av = orb.sph_val, *val = aux.sph_val;
+  // A pair shares its sparse orbital columns across the whole auxiliary panel.
+  // Compute only the stored triangle, in the same order as the three sph_axis calls.
+  parallel_for(dev, nn, [=] __device__(i64 i) {
+    const int m = i % ns, n = i / ns;
     if (m < n) return;
-    double* col = p < nd ? bd + p * np : bh + (p - nd) * np;
-    col[pair_index(m, n, ns)] = full[i];
-  });
-}
-
-void GtoDf::pack_block_into(const double* full, int pb, double* out) {
-  const i64 ns = orb_.nsph, np = npair_, nn = ns * ns;
-  parallel_for(dev_, nn * pb, [=] __device__(i64 i) {
-    const i64 m = i % ns, n = (i / ns) % ns, p = i / nn;
-    if (m < n) return;
-    out[pair_index(m, n, ns) + p * np] = full[i];
+    const int a0 = ao[m], a1 = ao[m + 1], b0 = ao[n], b1 = ao[n + 1];
+    const i64 index = pair_index(m, n, ns);
+    for (int p = 0; p < pb; ++p) {
+      double v = 0;
+      for (int k = off[p]; k < off[p + 1]; ++k) {
+        const double* base = cart + i64(nc) * nc * (row[k] - c0);
+        double z = 0;
+        for (int a = a0; a < a1; ++a) {
+          double col = 0;
+          for (int b = b0; b < b1; ++b) col += av[b] * base[ar[a] + i64(nc) * ar[b]];
+          z += av[a] * col;
+        }
+        v += val[k] * z;
+      }
+      out[p * np + index] = v;
+    }
   });
 }
 
@@ -640,27 +648,20 @@ GtoDf::~GtoDf() {
 }
 
 template <class F>
-void GtoDf::raw_pass(const char* what, double scratch_per_c, F&& fn) {
+void GtoDf::cartesian_blocks(const char* what, i64 workspace, F&& fn) {
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
   PhaseTimer pt(dev_, what);
-  const int nco = orb_.ncart, ns = orb_.nsph;
-  const i64 nn = static_cast<i64>(ns) * ns;
-  // auxiliary shells in blocks of at most cmax Cartesian functions
+  const int nco = orb_.ncart;
   const std::size_t room = ar.capacity() - ar.used();
-  const double spc = scratch_per_c > 0.0 ? scratch_per_c : 0.0;
-  const double per_c = 8.0 * (static_cast<double>(nco) * nco + static_cast<double>(nco) * ns + nn) + spc +
-                       sizeof(Triple) * static_cast<double>(pairs_.size());
+  const double per_c = 8.0 * (i64(nco) * nco + workspace) + sizeof(Triple) * static_cast<double>(pairs_.size());
   int cmax = static_cast<int>(std::min<double>(4096.0, std::max(1.0, 0.45 * room / per_c)));
   if (const char* e = std::getenv("LOUPDFT_GTO_RAW_CMAX")) cmax = std::max(1, std::min(cmax, std::atoi(e)));  // tests
   double* x = ar.alloc<double>(static_cast<i64>(nco) * nco * cmax);
-  double* y = ar.alloc<double>(static_cast<i64>(nco) * ns * cmax);
-  double* z = ar.alloc<double>(nn * cmax);
-  double* scr = scratch_per_c > 0.0 ? ar.alloc<double>(static_cast<i64>(scratch_per_c / 8.0 * cmax) + 1)
-                                    : (scratch_per_c < 0.0 ? z : nullptr);
+  double* scr = workspace ? ar.alloc<double>(workspace * cmax) : nullptr;
   TripleBlocks triples(dev_, orb_h_, aux_h_, pairs_, kSmallL, false);
   Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(triples.np) * max_block_shells(cmax));
-  int s0 = 0;
+  int s0 = 0, p0 = 0;
   while (s0 < aux_.nshell) {
     const int c0 = aux_h_.shells[s0].cart;
     int s1 = s0, cb = 0;
@@ -675,25 +676,25 @@ void GtoDf::raw_pass(const char* what, double scratch_per_c, F&& fn) {
     coulomb_3c(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x - c0 * sxc, 1, nco, sxc,
                true, nsmall, omega_, triples.compact);
     pt.mark("int3c");
-    orb_to_sph(dev_, orb_, x, y, z, cb);
-    // spherical auxiliary functions of these shells: columns p0 .. p1 of the auxiliary c2s
-    int p0 = 0, p1 = 0;
-    for (int s = 0; s < s1; ++s) {
-      const int np = 2 * aux_h_.shells[s].l + 1;
-      if (s < s0) p0 += np;
-      p1 += np;
-    }
-    if (aux_.nsph == aux_.ncart) {  // Cartesian auxiliary basis: columns = Cartesian functions
-      p0 = c0;
-      p1 = c0 + cb;
-    }
-    // spherical auxiliary functions into x as full [m + n nao + p nao^2]
-    sph_axis(dev_, aux_, p0, p1 - p0, c0, nn, 1, z, x);
-    pt.mark("to_sph");
-    fn(p0, p1 - p0, static_cast<const double*>(x), scr);
-    pt.mark("use");
+    int pb = 0;
+    for (int s = s0; s < s1; ++s) pb += 2 * aux_h_.shells[s].l + 1;
+    if (aux_.nsph == aux_.ncart) pb = cb;
+    fn(p0, pb, c0, cb, x, scr);
+    pt.mark("transform_use");
+    p0 += pb;
     s0 = s1;
   }
+}
+
+template <class F>
+void GtoDf::raw_pass(i64 workspace, F&& fn) {
+  const i64 tmp = i64(orb_.ncart) * orb_.nsph, nn = i64(orb_.nsph) * orb_.nsph;
+  cartesian_blocks("direct", tmp + nn + workspace, [&](int p0, int pb, int c0, int cb, double* x, double* t) {
+    double* z = t + tmp * cb;
+    orb_to_sph(dev_, orb_, x, t, z, cb);
+    sph_axis(dev_, aux_, p0, pb, c0, nn, 1, z, x);
+    fn(p0, pb, static_cast<const double*>(x), z + nn * cb);
+  });
 }
 
 void GtoDf::build(const double* w, int naux_eff) {
@@ -762,8 +763,8 @@ void GtoDf::build(const double* w, int naux_eff) {
     // into the compact npair x nau_eff tensor without ever allocating npair x nau_raw!
     if (nd_ > 0) dev_.zero(b_, static_cast<std::size_t>(np) * nd_ * sizeof(double));
     if (nd_ < nau) std::fill_n(bh_, static_cast<std::size_t>(np) * (nau - nd_), 0.0);
-    raw_pass("build", -1.0, [&](int p0, int pb, const double* full, double* bp) {
-      pack_block_into(full, pb, bp);
+    cartesian_blocks("build", np, [&](int p0, int pb, int c0, int, const double* x, double* bp) {
+      pack_3c(dev_, orb_, aux_, p0, pb, c0, x, bp);
       if (nd_ > 0)
         gemm(dev_, 'N', 'N', static_cast<int>(np), nd_, pb, 1.0, bp, static_cast<int>(np), w_ + p0, nau_raw, 1.0, b_,
              static_cast<int>(np));
@@ -782,7 +783,12 @@ void GtoDf::build(const double* w, int naux_eff) {
     });
     return;
   }
-  raw_pass("build", 0.0, [&](int p0, int pb, const double* full, double*) { pack_block(full, p0, pb); });
+  cartesian_blocks("build", 0, [&](int p0, int pb, int c0, int, const double* x, double*) {
+    const int device = std::clamp(nd_ - p0, 0, pb);
+    if (device) pack_3c(dev_, orb_, aux_, p0, device, c0, x, b_ + p0 * np);
+    if (device < pb)
+      pack_3c(dev_, orb_, aux_, p0 + device, pb - device, c0, x, bh_ + (p0 + device - nd_) * np);
+  });
   ArenaScope sc(ar);
   PhaseTimer pt(dev_, "build");
   // B <- B_raw W^T, in chunks of pair rows
@@ -1450,7 +1456,7 @@ void GtoDf::co_aux(const double* co, int oc, double* a) {
   const int ns = orb_.nsph, nau = direct_ ? aux_.nsph : naux_eff_;
   if (direct_) {
     // (P|mn) co_no via the symmetry of (P|mn) in m, n: full^T co with rows (m, p)
-    raw_pass("direct", 8.0 * ns * oc, [&](int p0, int pb, const double* full, double* t) {
+    raw_pass(i64(ns) * oc, [&](int p0, int pb, const double* full, double* t) {
       gemm(dev_, 'T', 'N', ns * pb, oc, ns, 1.0, full, ns, co, ns, 0.0, t, ns * pb);
       perm_block(t, a, p0, pb, oc);
     });
@@ -1471,7 +1477,7 @@ void GtoDf::co_aux(const double* co, int oc, double* a) {
 
 void GtoDf::direct_craw(const double* d, double* craw) {
   const int nn = orb_.nsph * orb_.nsph;
-  raw_pass("direct", 0.0, [&](int p0, int pb, const double* full, double*) {
+  raw_pass(0, [&](int p0, int pb, const double* full, double*) {
     gemm(dev_, 'T', 'N', pb, 1, nn, 1.0, full, nn, d, nn, 0.0, craw + p0, pb);
   });
 }
@@ -1487,7 +1493,7 @@ void GtoDf::minv_vec(const double* craw, double* c) {
 void GtoDf::direct_j(const double* c, double* j) {
   const int nn = orb_.nsph * orb_.nsph;
   dev_.zero(j, static_cast<std::size_t>(nn) * sizeof(double));
-  raw_pass("direct", 0.0, [&](int p0, int pb, const double* full, double*) {
+  raw_pass(0, [&](int p0, int pb, const double* full, double*) {
     gemm(dev_, 'N', 'N', nn, 1, pb, 1.0, full, nn, c + p0, pb, 1.0, j, nn);
   });
 }
@@ -1511,7 +1517,7 @@ void GtoDf::direct_exchange(const double* x, int nset, const double* y, int ncol
     const int oq = std::min(oc, ncol - o0);
     const bool want_c = dj_active_ && !dj_have_c_;
     pt.mark("other");
-    raw_pass("direct", 8.0 * ns * oq, [&](int p0, int pb, const double* full, double* t) {
+    raw_pass(i64(ns) * oq, [&](int p0, int pb, const double* full, double* t) {
       const int rows = ns * pb;
       for (int q = 0; q < narr; ++q) {
         const double* src = (sym || q == nset) ? y + static_cast<i64>(o0) * ns

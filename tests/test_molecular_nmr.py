@@ -151,6 +151,23 @@ def test_giao_zero_rhs_axis_and_hf(kind, atom, basis):
     np.testing.assert_allclose(sigma, ref.kernel(), atol=1e-4)
 
 
+@pytest.mark.parametrize("smallest", [5e-8, 1.5e-7, 1e-4])
+def test_shielding_auxbasis_near_dependence(smallest):
+    from pyscf import gto
+    from loupdft.molecular_nmr import _shielding_auxbasis
+
+    # Two normalized s Gaussians: eigenvalues 1 +/- exp(-R^2/2).
+    distance = np.sqrt(-2 * np.log1p(-smallest))
+    mol = gto.M(atom=[("H", (0, 0, 0)), ("H", (0, 0, distance))], unit="Bohr",
+                basis={"H": [[0, [1., 1.]]]}, verbose=0)
+    fixed = "def2-universal-jkfit"
+    if smallest < 1e-7:
+        with pytest.warns(UserWarning, match="near-linearly-dependent"):
+            assert _shielding_auxbasis(mol, fixed) == "etb"
+    else:
+        assert _shielding_auxbasis(mol, fixed) == fixed
+
+
 def test_giao_ecp_and_open_shell():
     """An effective core potential adds its GIAO derivative to h1 (HI, def2-SVP with its ECP on iodine: PySCF
     pyscf.prop.nmr 31.4471 / 460.0935 ppm; without the term 32.21 / 454.42); shielding() loads the basis's ECP;

@@ -6,8 +6,8 @@
 //
 // Device data go through NCCL (CUDA) or RCCL (ROCm), opened with dlopen at device setup
 // when every rank has a GPU of its own (LOUPDFT_NCCL=0: never), or else through peer copies
-// (gpuMemcpyPeerAsync; peer access is enabled where the devices allow it): a reduce-scatter in rank order
-// and an all-gather. Several ranks on one GPU take the peer path: that is how a multi-GPU run is tested on
+// (direct loads where all sources are accessible, gpuMemcpyPeerAsync otherwise): a reduce-scatter in
+// rank order and an all-gather. Several ranks on one GPU take the peer path: that is how a multi-GPU run is tested on
 // one card.
 //
 // Errors: a rank that fails calls abort() (RankThreads does it for its tasks); the collectives of the other
@@ -89,6 +89,9 @@ class Comm {
     std::size_t offset, bytes;
     int owner;
   };
+  // After setup_device: equal segments can use one vendor gather. Does not
+  // wait for asynchronous communicator initialization.
+  bool has_uniform_gather() const;
   void allgather_device(void* d, const std::vector<Segment>& segments);
 
   // Wakes every rank: their collectives throw from now on. The first reason is kept.
@@ -102,6 +105,7 @@ class Comm {
   void* scratch(std::size_t bytes);
   void peer_fence();
   int peer_epoch_ = 0;
+  bool direct_peers_ = false;
   std::shared_ptr<CommGroup> g_;
   int rank_;
   Device* dev_ = nullptr;

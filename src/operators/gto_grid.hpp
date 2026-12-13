@@ -13,6 +13,7 @@
 // Functionals: Slater + PW92 (LDA), PBE, each part scaled (PBE0: exchange 0.75, the rest in the caller's K).
 #pragma once
 
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -59,7 +60,7 @@ class GtoGrid {
   // For spatially partitioned shards, ranges cover points in order with contiguous [begin,end) chunks.
   GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vector<double>& exps,
           const std::vector<double>& coefs, const double* c2s, int nao, const std::vector<double>& centres,
-          const std::vector<double>& points, int block = 0,
+          std::span<const double> points, int block = 0,
           const std::vector<std::pair<int, int>>* ranges = nullptr, const int* order = nullptr);
   ~GtoGrid();
   GtoGrid(const GtoGrid&) = delete;

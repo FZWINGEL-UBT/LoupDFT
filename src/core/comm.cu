@@ -161,6 +161,12 @@ Team init_team(const NcclLib* lib, const std::vector<int>& gpu, bool worker) {
   return t;
 }
 
+template <class T>
+struct PeerInputs {
+  static constexpr int capacity = 8;
+  const T* ptr[capacity];
+};
+
 struct Request {
   void* data;
   std::size_t count;
@@ -397,14 +403,22 @@ void Comm::setup_device(bool overlap) {
   if (g.lib) return;
   for (int i = 0; i < 2; ++i)
     LDFT_CUDA(gpuEventCreateWithFlags(&g.peer_events[2 * rank_ + i], gpuEventDisableTiming));
-  // Peer copies still work via staging where direct access isn't available.
+  // Each rank needs read access to every source for a direct reduction.
+  // An asymmetric link need not force other ranks to stage their inputs.
+  direct_peers_ = true;
   for (int q = 0; q < g.n; ++q) {
     const int other = g.gpu[q];
     if (other == dev_->id()) continue;
     int can = 0;
-    if (gpuDeviceCanAccessPeer(&can, dev_->id(), other) == gpuSuccess && can) {
-      const gpuError_t e = gpuDeviceEnablePeerAccess(other, 0);
-      if (e != gpuSuccess) (void)gpuGetLastError();  // already enabled by an earlier group
+    LDFT_CUDA(gpuDeviceCanAccessPeer(&can, dev_->id(), other));
+    if (!can) {
+      direct_peers_ = false;
+      continue;
+    }
+    const gpuError_t e = gpuDeviceEnablePeerAccess(other, 0);
+    if (e != gpuSuccess) {
+      (void)gpuGetLastError();
+      if (e != gpuErrorPeerAccessAlreadyEnabled) direct_peers_ = false;
     }
   }
   rendezvous(g, [&] { g.device_ready.store(true, std::memory_order_release); });
@@ -423,7 +437,11 @@ void Comm::peer_fence() {
 
 void* Comm::scratch(std::size_t bytes) {
   if (bytes > scratch_bytes_) {
-    if (scratch_) LDFT_CUDA(gpuFree(scratch_));
+    if (scratch_) {
+      // The preceding peer fence queued waits, not a host-side completion.
+      dev_->sync();
+      LDFT_CUDA(gpuFree(scratch_));
+    }
     scratch_ = nullptr;
     scratch_bytes_ = 0;
     LDFT_CUDA(gpuMalloc(&scratch_, bytes));
@@ -518,7 +536,20 @@ void Comm::reduce_device_impl(T* d, i64 n, int nccl_type, int root) {
   const i64 c0 = lo(rank_), cn = lo(rank_ + 1) - c0;
   const gpuStream_t s = dev_->stream();
   const int me = dev_->id();
-  if (cn > 0) {
+  // Pass the addresses by value: slot[] is reused as soon as the ranks
+  // leave the fence. One writer per element, including on a remote root.
+  // No staging allocation or scratch growth with peer reads in flight.
+  if (cn > 0 && direct_peers_ && g.n <= PeerInputs<T>::capacity) {
+    PeerInputs<T> src{};
+    const int nr = g.n;
+    for (int q = 0; q < nr; ++q) src.ptr[q] = static_cast<const T*>(g.slot[q]) + c0;
+    T* dst = (root < 0 ? d : static_cast<T*>(g.slot[root])) + c0;
+    parallel_for(*dev_, cn, [=] __device__(i64 i) {
+      T sum = src.ptr[0][i];
+      for (int q = 1; q < nr; ++q) sum += src.ptr[q][i];
+      dst[i] = sum;
+    });
+  } else if (cn > 0) {
     // Preserve rank order without staging our own input or copying the final sum back locally.
     T* work = static_cast<T*>(scratch((rank_ == 0 ? 1 : 2) * cn * sizeof(T)));
     T* acc = rank_ == 0 ? d + c0 : work;
@@ -574,6 +605,10 @@ void Comm::broadcast_device(double* d, i64 n, int root) {
     LDFT_CUDA(gpuMemcpyPeerAsync(d, dev_->id(), g.slot[root], g.gpu[root], n * sizeof(double), dev_->stream()));
   }
   peer_fence();
+}
+
+bool Comm::has_uniform_gather() const {
+  return g_->device_ready.load(std::memory_order_acquire) && g_->lib && g_->lib->all_gather;
 }
 
 void Comm::allgather_device(void* d, const std::vector<Segment>& segments) {

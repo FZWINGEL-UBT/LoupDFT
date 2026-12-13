@@ -145,12 +145,10 @@ double shell_extent(const Shell& s, const std::vector<double>& exps, const std::
 }
 
 // Partition points (npoints x 4) into G spatially compact subsets balanced by chunk cost (n * na^p).
-void partition_points(const std::vector<double>& points, const HostBasis& orb, int ngpu, int target_block,
-                      bool quadratic_ao, std::vector<std::vector<double>>& out_pts,
-                      std::vector<std::vector<int>>& out_idx,
+void partition_points(std::span<const double> points, const HostBasis& orb, int ngpu, int target_block,
+                      bool quadratic_ao, std::vector<std::vector<int>>& out_idx,
                       std::vector<std::vector<std::pair<int, int>>>* chunks = nullptr, const int* order = nullptr) {
   const int npoints = static_cast<int>(points.size() / 4);
-  out_pts.assign(ngpu, {});
   out_idx.assign(ngpu, {});
   if (chunks) chunks->assign(ngpu, {});
   if (npoints == 0) return;
@@ -174,6 +172,7 @@ void partition_points(const std::vector<double>& points, const HostBasis& orb, i
   struct WeightedRange {
     int b, e;
     double weight;
+    int rank = 0;
   };
   std::vector<WeightedRange> wr;
   wr.reserve(ranges.size());
@@ -201,19 +200,31 @@ void partition_points(const std::vector<double>& points, const HostBasis& orb, i
   // LPT scheduling: assign heaviest spatial chunks first to least-loaded rank.
   std::stable_sort(wr.begin(), wr.end(), [](const WeightedRange& x, const WeightedRange& y) { return x.weight > y.weight; });
   std::vector<double> load(ngpu, 0.0);
-  for (const auto& c : wr) {
+  std::vector<int> sizes(ngpu, 0);
+  for (auto& c : wr) {
     const int r = static_cast<int>(std::min_element(load.begin(), load.end()) - load.begin());
+    c.rank = r;
     load[r] += c.weight;
-    if (chunks) {
-      const int b = static_cast<int>(out_idx[r].size());
-      (*chunks)[r].emplace_back(b, b + c.e - c.b);
-    }
-    for (int i = c.b; i < c.e; ++i) {
-      const int orig = idx[i];
-      out_idx[r].push_back(orig);
-      for (int k = 0; k < 4; ++k) out_pts[r].push_back(points[4LL * orig + k]);
-    }
+    const int b = sizes[r];
+    sizes[r] += c.e - c.b;
+    if (chunks) (*chunks)[r].emplace_back(b, sizes[r]);
   }
+  for (int r = 0; r < ngpu; ++r) out_idx[r].reserve(sizes[r]);
+  for (const auto& c : wr) {
+    auto& ids = out_idx[c.rank];
+    ids.insert(ids.end(), idx + c.b, idx + c.e);
+  }
+}
+
+// Pack on the owning rank's worker, once and in the same order used for gradients.
+std::vector<double> rank_points(std::span<const double> points, const std::vector<int>& ids) {
+  std::vector<double> result;
+  result.reserve(4 * ids.size());
+  for (int id : ids) {
+    const double* p = points.data() + 4LL * id;
+    result.insert(result.end(), p, p + 4);
+  }
+  return result;
 }
 
 }  // namespace
@@ -574,18 +585,17 @@ void GtoMgpu::build(const double* w) {
 
   const std::size_t min_room = *std::min_element(rooms.begin(), rooms.end());
   const int nco = ranks_[0]->orb.ncart;
-  // x is reused for the gather (or two streaming slots), not live alongside
-  // it. Larger rounds reduce both collectives and reads of the accumulated B.
+  // Cartesian input and packed output coexist; no full spherical panels.
   const i64 cart = static_cast<i64>(nco) * nco;
   const i64 gathered = std::min(g * np, cart + nn + 2 * np);
-  const double per_c = 8.0 * (std::max(cart, gathered) + static_cast<i64>(nco) * ns) +
+  const double per_c = 8.0 * (cart + gathered) +
                        sizeof(Triple) * static_cast<double>(pairs_.size());
   int cmax = static_cast<int>(std::clamp(0.80 * min_room / per_c, 1.0, 2048.0));
   if (const char* e = std::getenv("LOUPDFT_GTO_RAW_CMAX")) cmax = std::max(1, std::min(cmax, std::atoi(e)));
 
   struct RawBlock {
     int s0, s1, c0, cb, q0, qb;
-    i64 offset = 0;
+    i64 offset = 0, padding = 0;
   };
   std::vector<std::vector<RawBlock>> sched(g);
   int max_cb = 1, max_qb = 1, max_shells = 1;
@@ -607,24 +617,41 @@ void GtoMgpu::build(const double* w) {
     nrounds = std::max(nrounds, sched[r].size());
   }
 
-  // Transform x -> y -> x -> y, then pack into the now idle x. Gather a round in one collective
-  // within the former Cartesian + spherical + two packed buffers. For wider groups that exceed this
-  // bound keep streaming one source at a time; scratch never grows with the number of ranks.
-  const i64 sxc = static_cast<i64>(nco) * nco, slot = np * max_qb;
+  // Write into each rank's gather segment. Wide groups stream one
+  // source at a time so scratch stays bounded independently of rank count.
+  const i64 sxc = cart, slot = np * max_qb;
   const i64 limit = (sxc + nn) * max_cb + 2 * slot;
-  i64 x_count = sxc * max_cb;
+  i64 packed_count = 0;
+  const bool vendor_gather = comms_[0]->has_uniform_gather();
   std::vector<std::vector<Comm::Segment>> segments(nrounds);
   for (std::size_t round = 0; round < nrounds; ++round) {
-    i64 count = 0;
+    i64 count = 0, widest = 0;
+    for (const auto& blocks : sched) {
+      if (round >= blocks.size()) continue;
+      const i64 length = np * blocks[round].qb;
+      count += length;
+      widest = std::max(widest, length);
+    }
+    if (count > limit) {
+      packed_count = std::max(packed_count, 2 * slot);
+      continue;
+    }
+    // Whole-shell cuts are rarely equal. Spend at most 10% extra bandwidth
+    // to replace G broadcasts with one in-place all-gather. Keep the actual
+    // matrix widths and accumulation order, including for the tail.
+    const bool uniform = vendor_gather && widest * g <= std::min(limit, count + count / 10) &&
+                         std::all_of(sched.begin(), sched.end(), [round](const auto& v) { return round < v.size(); });
+    i64 offset = 0;
     for (int src = 0; src < g; ++src) {
       if (round >= sched[src].size()) continue;
       RawBlock& blk = sched[src][round];
-      blk.offset = count;
-      segments[round].push_back({count * sizeof(double), np * blk.qb * sizeof(double), src});
-      count += np * blk.qb;
+      const i64 length = uniform ? widest : np * blk.qb;
+      blk.offset = offset;
+      blk.padding = length - np * blk.qb;
+      segments[round].push_back({offset * sizeof(double), length * sizeof(double), src});
+      offset += length;
     }
-    if (count > limit) segments[round].clear();
-    x_count = std::max(x_count, count > limit ? 2 * slot : count);
+    packed_count = std::max(packed_count, offset);
   }
 
   threads_->run([&](int r) {
@@ -632,8 +659,8 @@ void GtoMgpu::build(const double* w) {
     Device& dev = *rk.dev;
     auto& ar = dev.arena();
     ArenaScope sc(ar);
-    double* x = ar.alloc<double>(x_count);
-    double* y = ar.alloc<double>(static_cast<i64>(nco) * ns * max_cb);
+    double* cartesian = ar.alloc<double>(sxc * max_cb);
+    double* packed = ar.alloc<double>(packed_count);
     TripleBlocks triples(dev, orb_h_, aux_h_, pairs_, kSmallL, false);
     Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(triples.np) * max_shells);
     const bool need_zero = pairs_.size() < static_cast<std::size_t>(rk.orb.nshell) * (rk.orb.nshell + 1) / 2;
@@ -644,19 +671,18 @@ void GtoMgpu::build(const double* w) {
       if (round < sched[r].size()) {
         const RawBlock& blk = sched[r][round];
         const auto [nt, nsmall] = triples.expand(dev, rk.orb.nshell, blk.s0, blk.s1, d_tr);
-        if (need_zero) dev.zero(x, static_cast<std::size_t>(sxc) * blk.cb * sizeof(double));
+        if (need_zero) dev.zero(cartesian, static_cast<std::size_t>(sxc) * blk.cb * sizeof(double));
         coulomb_3c(dev, rk.orb.shells, rk.orb.exps, rk.orb.coefs, rk.rys, d_tr, nt,
-                   x - blk.c0 * sxc, 1, nco, sxc, true, nsmall, 0.0, triples.compact);
-        orb_to_sph(dev, rk.orb, x, y, x, blk.cb);
-        sph_axis(dev, rk.aux, blk.q0, blk.qb, blk.c0, nn, 1, x, y);
-        pack_block_into(dev, y, ns, np, blk.qb, x + (gather ? blk.offset : 0));
+                   cartesian - blk.c0 * sxc, 1, nco, sxc, true, nsmall, 0.0, triples.compact);
+        pack_3c(dev, rk.orb, rk.aux, blk.q0, blk.qb, blk.c0, cartesian, packed + blk.offset);
+        if (blk.padding) dev.zero(packed + blk.offset + np * blk.qb, blk.padding * sizeof(double));
       }
       // Phase 2: even ranks with no raw block take part. Accumulate B_r in the original source order.
-      if (gather) rk.comm->allgather_device(x, segments[round]);
+      if (gather) rk.comm->allgather_device(packed, segments[round]);
       for (int src = 0; src < g; ++src) {
         if (round >= sched[src].size()) continue;
         const RawBlock& blk = sched[src][round];
-        double* ptr = x + (gather ? blk.offset : (r == src ? 0 : slot));
+        double* ptr = packed + (gather ? blk.offset : (r == src ? 0 : slot));
         if (!gather) rk.comm->broadcast_device(ptr, np * blk.qb, src);
         const int j0 = rk.first_fitted(blk.q0);
         if (j0 < rk.nloc) {
@@ -1143,20 +1169,19 @@ void GtoMgpu::grid_weights(int natm, const double* atoms, const double* radii, i
   });
 }
 
-void GtoMgpu::set_grid(const std::vector<double>& points, const std::vector<double>& centres, int block,
+void GtoMgpu::set_grid(std::span<const double> points, const std::vector<double>& centres, int block,
                        const int* order) {
-  LDFT_REQUIRE(!points.empty(), "gto mgpu: empty XC grid");
   grid_npoints_ = static_cast<int>(points.size() / 4);
-  std::vector<std::vector<double>> rpts;
   std::vector<std::vector<std::pair<int, int>>> chunks;
-  partition_points(points, orb_h_, ngpu(), block, true, rpts, grid_pt_idx_, &chunks, order);
+  partition_points(points, orb_h_, ngpu(), block, true, grid_pt_idx_, &chunks, order);
   const int nao = orb_h_.nsph;
   threads_->run([&](int r) {
     GtoMgpuRank& rk = *ranks_[r];
     rk.grid.reset();
-    if (!rpts[r].empty()) {
+    if (!grid_pt_idx_[r].empty()) {
+      const auto shard = rank_points(points, grid_pt_idx_[r]);
       rk.grid = std::make_unique<GtoGrid>(*rk.dev, orb_h_.shells, orb_h_.exps, orb_h_.coefs, rk.orb.c2s, nao, centres,
-                                          rpts[r], block, &chunks[r]);
+                                          shard, block, &chunks[r]);
     }
   });
 }
@@ -1264,20 +1289,19 @@ double GtoMgpu::xc_grad(const GtoXc& xc, const double* x, int ncol, int natm, co
 
 // --------------------------------------------------------------------------------------- Distributed COSX
 
-std::vector<double> GtoMgpu::snk_set_grid(const std::vector<double>& points, int block) {
-  LDFT_REQUIRE(!points.empty(), "gto mgpu: empty COSX grid");
+std::vector<double> GtoMgpu::snk_set_grid(std::span<const double> points, int block) {
   snk_right_cols_ = 0;
-  std::vector<std::vector<double>> rpts;
   std::vector<std::vector<int>> ridx;
-  partition_points(points, orb_h_, ngpu(), block > 0 ? block : 1024, false, rpts, ridx);
+  partition_points(points, orb_h_, ngpu(), block > 0 ? block : 1024, false, ridx);
   const int ns = orb_h_.nsph;
   std::vector<std::vector<double>> overlap(ngpu());
   threads_->run([&](int r) {
     GtoMgpuRank& rk = *ranks_[r];
     rk.snk.reset();
-    rk.cosx_points = static_cast<int>(rpts[r].size() / 4);
-    if (!rpts[r].empty()) {
-      rk.snk = std::make_unique<GtoSnK>(*rk.dev, orb_h_.shells, orb_h_.exps, orb_h_.coefs, rk.orb.c2s, ns, rpts[r],
+    rk.cosx_points = static_cast<int>(ridx[r].size());
+    if (rk.cosx_points) {
+      const auto shard = rank_points(points, ridx[r]);
+      rk.snk = std::make_unique<GtoSnK>(*rk.dev, orb_h_.shells, orb_h_.exps, orb_h_.coefs, rk.orb.c2s, ns, shard,
                                         block);
       rk.snk->set_single(single_);
       overlap[r] = rk.snk->numerical_overlap();

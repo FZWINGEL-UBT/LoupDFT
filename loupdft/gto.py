@@ -8,27 +8,51 @@ from typing import NamedTuple
 import numpy as np
 
 # libcint's extra factor of Cartesian s and p functions (CINTcommon_fac_sp)
-_COMMON_FAC = {0: 0.282094791773878143, 1: 0.488602511902919921}
+_COMMON_FAC = (0.282094791773878143, 0.488602511902919921, 1.0)
 
 
 def shells_from_mol(mol, prim_offset=0):
     """Shells of a PySCF Mole, general contractions split into one shell per contraction (the AO order is
     PySCF's): (ints (nshell, 3) [l, nprim, prim offset], doubles (nshell, 4) [x, y, z, fac], exps, coefs)."""
-    ints, dbls, exps, coefs = [], [], [], []
-    off = prim_offset
-    for ib in range(mol.nbas):
-        l = mol.bas_angular(ib)
-        e = mol.bas_exp(ib)
-        c = mol._libcint_ctr_coeff(ib)  # (nprim, nctr), radial normalisation included
-        xyz = mol.bas_coord(ib)
-        for k in range(c.shape[1]):
-            ints.append((l, len(e), off))
-            dbls.append((*xyz, _COMMON_FAC.get(l, 1.0)))
-            exps.extend(e)
-            coefs.extend(c[:, k])
-            off += len(e)
-    return (np.asarray(ints, np.int32).reshape(-1, 3), np.asarray(dbls, float).reshape(-1, 4),
-            np.asarray(exps, float), np.asarray(coefs, float))
+    from pyscf.gto import mole
+
+    # libcint stores contraction-major coefficients but shares primitive
+    # exponents. Gather the flat arrays directly, including radial normalization.
+    nctr = mol._bas[:, mole.NCTR_OF]
+    shell = np.repeat(np.arange(mol.nbas), nctr)
+    bas = mol._bas[shell]
+    count = bas[:, mole.NPRIM_OF]
+    start = np.cumsum(count) - count
+    ctr = np.arange(len(shell)) - (np.cumsum(nctr) - nctr)[shell]
+    ints = np.empty((len(shell), 3), np.int32)
+    ints[:, 0], ints[:, 1], ints[:, 2] = bas[:, mole.ANG_OF], count, start + prim_offset
+    dbls = np.empty((len(shell), 4))
+    dbls[:, :3] = mol.atom_coords()[bas[:, mole.ATOM_OF]]
+    dbls[:, 3] = np.choose(np.minimum(ints[:, 0], 2), _COMMON_FAC)
+    owner = np.repeat(np.arange(len(shell)), count)
+    primitive = np.arange(len(owner)) - start[owner]
+    exps = mol._env[bas[:, mole.PTR_EXP][owner] + primitive]
+    coefs = mol._env[(bas[:, mole.PTR_COEFF] + ctr * count)[owner] + primitive]
+    return ints, dbls, exps, coefs
+
+
+def _cart2sph(mol, shells):
+    if mol.cart:
+        return np.eye(mol.nao)
+    from pyscf.gto import cart2sph
+
+    # As in Mole.cart2sph_coeff, but only form the angular momenta used
+    # here, placing each block once into the final row-major array.
+    blocks = {l: cart2sph(l, normalized="sp") for l in np.unique(shells[:, 0]).tolist()}
+    result = np.zeros((mol.nao_cart(), mol.nao))
+    i = j = 0
+    for l in shells[:, 0]:
+        block = blocks[l]
+        nc, ns = block.shape
+        result[i:i + nc, j:j + ns] = block
+        i += nc
+        j += ns
+    return result
 
 
 def _ptr(a, t="d"):
@@ -201,8 +225,8 @@ class DensityFit:
         self.auto_reason = None
         si, sd, e, c = shells_from_mol(mol)
         ai, ad, ae, ac = shells_from_mol(auxmol)
-        c2s = np.eye(mol.nao) if mol.cart else np.ascontiguousarray(mol.cart2sph_coeff())
-        a2s = np.eye(auxmol.nao) if auxmol.cart else np.ascontiguousarray(auxmol.cart2sph_coeff())
+        c2s = _cart2sph(mol, si)
+        a2s = _cart2sph(auxmol, ai)
         self.nao, self.naux = c2s.shape[1], a2s.shape[1]
         n, aux, occ = self.nao, self.naux, max(1, mol.nelectron // 2)
         col = 4 * n * (n + 1)

@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -63,7 +64,7 @@ class GtoMgpu {
   void core_giao(const CoreGiao& task);
   void giao_nuclei(const NuclearShielding& task);
 
-  void set_grid(const std::vector<double>& points, const std::vector<double>& centres, int block, const int* order);
+  void set_grid(std::span<const double> points, const std::vector<double>& centres, int block, const int* order);
   void grid_weights(int natm, const double* atoms, const double* radii, int n,
                     const double* points, const int* owner, double* weights);
   std::pair<double, double> vxc(const GtoXc& xc, const double* x, const double* y, int ncol, double* v,
@@ -73,7 +74,7 @@ class GtoMgpu {
                  const std::vector<int>& ao_atom, const std::vector<int>& owner, const std::vector<double>& vol,
                  const std::vector<double>& radii_a, double* grad);
 
-  std::vector<double> snk_set_grid(const std::vector<double>& points, int block);
+  std::vector<double> snk_set_grid(std::span<const double> points, int block);
   void snk_set_q(const std::vector<double>& q);
   void snk_exchange(const double* x, const double* y, int ncol, double* k, bool update, Memory mem = Memory::Host);
   void snk_set_right(const double* y, int ncol);

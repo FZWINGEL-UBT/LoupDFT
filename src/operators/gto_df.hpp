@@ -160,9 +160,6 @@ class GtoDf {
   const DevBasis& orbital_basis() const { return orb_; }
   const double* rys() const { return rys_; }
 
-  // pack / unpack (public for the device lambdas)
-  void pack_block(const double* full, int p0, int pb);  // full[m + n nao + p nao^2] -> b_
-  void pack_block_into(const double* full, int pb, double* out);  // full -> out[pair(m, n) + p npair]
   // u[m + p nao + n nao pb] = B_(P0 + p),mn for p < pb
   void unpack(int p0, int pb, double* u) const;
   void unpack(int p0, int pb, float* u) const;
@@ -226,11 +223,12 @@ class GtoDf {
   void by_fetch_issue(int p0, double* slot, int s);  // copy stream: block p0 of host by_ into slot s
   const double* by_fetch_wait(double* slot, int s);   // main stream waits for slot s
   void by_used(int s);                                // main stream done with slot s
-  // Three-centre integrals over all auxiliary blocks: fn(p0, pb, full, scratch) with
-  // full[m + n nao + p nao^2] = (m n | P0 + p) in spherical functions and scratch_per_c bytes per (Cartesian)
-  // auxiliary function of the block for the caller.
+  // fn(p0, pb, c0, cb, cart, scratch); workspace in doubles per Cartesian auxiliary.
   template <class F>
-  void raw_pass(const char* what, double scratch_per_c, F&& fn);
+  void cartesian_blocks(const char* what, i64 workspace, F&& fn);
+  // Direct mode needs full spherical panels rather than packed triangles.
+  template <class F>
+  void raw_pass(i64 workspace, F&& fn);
   // a (rows x naux, column-major, ld rows) <- a W^T (wt) or a W, in place (row chunks)
   void mul_w(double* a, i64 rows, bool wt);
   // a[m + o nao + P nao oc] = (B_P co)_mo for co nao x oc
@@ -258,6 +256,9 @@ void sph_axis(Device& dev, const GtoDf::DevBasis& b, int j0, int nj, int cbase, 
               const double* in, double* out);
 // T^T X T for cb column-major nco x nco orbital blocks (tmp: nco x nao x cb).
 void orb_to_sph(Device& dev, const GtoDf::DevBasis& orb, const double* cart, double* tmp, double* out, int cb);
+// Transform all three axes directly into out[pair(m,n) + p*npair] for p in [0,pb).
+void pack_3c(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, int p0, int pb, int c0,
+             const double* cart, double* out);
 // Transform Cartesian dipoles directly into three field panels. Contract J in FP64;
 // fields holds 3 * nao² * pb floats (f32) or doubles, separate from the input.
 void giao_fields(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, int p0, int pb, int c0,

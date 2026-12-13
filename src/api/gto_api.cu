@@ -608,6 +608,8 @@ int ldft_gto_set_grid(ldft_gto* g, int npoints, const double* points, const doub
 int ldft_gto_set_grid_ordered(ldft_gto* g, int npoints, const double* points, const double* centres, int block,
                               const int* order) {
   return guarded_on(g, [&] {
+    LDFT_REQUIRE(npoints > 0 && points && centres, "gto: invalid XC grid");
+    const std::span<const double> pts(points, 4LL * npoints);
     if (order) {
       std::vector<char> seen(npoints);
       for (int i = 0; i < npoints; ++i) {
@@ -618,8 +620,7 @@ int ldft_gto_set_grid_ordered(ldft_gto* g, int npoints, const double* points, co
     }
     if (g->mgpu) {
       const int nao = g->orb.nsph;
-      g->mgpu->set_grid(std::vector<double>(points, points + 4LL * npoints),
-                        std::vector<double>(centres, centres + 3LL * nao), block, order);
+      g->mgpu->set_grid(pts, std::vector<double>(centres, centres + 3LL * nao), block, order);
       return;
     }
     const int nao = g->orb.nsph;
@@ -628,7 +629,7 @@ int ldft_gto_set_grid_ordered(ldft_gto* g, int npoints, const double* points, co
     const double* c2s = g->df ? g->df->orbital_c2s() : g->ldf->orbital_c2s();
     g->grid = std::make_unique<gto::GtoGrid>(*g->dev, g->orb.shells, g->orb.exps, g->orb.coefs, c2s, nao,
                                              std::vector<double>(centres, centres + 3LL * nao),
-                                             std::vector<double>(points, points + 4LL * npoints), block, nullptr, order);
+                                             pts, block, nullptr, order);
   });
 }
 
@@ -967,8 +968,8 @@ int ldft_gto_xc_grad(ldft_gto* g, int kind, double x_scale, double c_scale, cons
 int ldft_gto_snk_set_grid(ldft_gto* g, int npoints, const double* points, int block, double* s_num) {
   return guarded_on(g, [&] {
     if (g->mgpu) {
-      const std::vector<double> sn =
-          g->mgpu->snk_set_grid(std::vector<double>(points, points + 4LL * npoints), block);
+      LDFT_REQUIRE(npoints > 0 && points, "gto: invalid COSX grid");
+      const auto sn = g->mgpu->snk_set_grid(std::span<const double>(points, 4LL * npoints), block);
       if (s_num) std::copy(sn.begin(), sn.end(), s_num);
       return;
     }

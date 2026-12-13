@@ -302,7 +302,7 @@ std::vector<std::pair<int, int>> grid_chunks(int n, int ranks, int block, const 
 
 GtoGrid::GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vector<double>& exps,
                  const std::vector<double>& coefs, const double* c2s, int nao,
-                 const std::vector<double>& centres, const std::vector<double>& points, int block,
+                 const std::vector<double>& centres, std::span<const double> points, int block,
                  const std::vector<std::pair<int, int>>* ranges, const int* order)
     : dev_(dev), nshell_(static_cast<int>(shells.size())), nao_(nao), npoints_(static_cast<int>(points.size() / 4)) {
   for (const Shell& s : shells) {
@@ -310,7 +310,7 @@ GtoGrid::GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vecto
     ncart_ = std::max(ncart_, s.cart + (s.l + 1) * (s.l + 2) / 2);
   }
   auto& ar = dev_.arena();
-  auto send = [&](const std::vector<double>& h) {
+  auto send = [&](std::span<const double> h) {
     double* p = ar.alloc<double>(std::max<std::size_t>(h.size(), 1));
     dev_.upload(p, h.data(), h.size() * sizeof(double));
     return p;
@@ -343,7 +343,7 @@ GtoGrid::GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vecto
   perm_.resize(npoints_);
   std::vector<std::pair<int, int>> local;
   std::vector<double> reordered;
-  const auto& sorted = ranges ? points : reordered;
+  auto sorted = points;
   if (ranges) {
     // The distributed partitioner already packed each spatial chunk.
     // Re-bisecting a whole rank mixes those chunks and undoes load balancing.
@@ -362,6 +362,7 @@ GtoGrid::GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vecto
     reordered.resize(points.size());
     for (int i = 0; i < npoints_; ++i)
       for (int c = 0; c < 4; ++c) reordered[4LL * i + c] = points[4LL * idx[i] + c];
+    sorted = reordered;
   }
   points_ = send(sorted);
   pv_ref_ = ar.alloc<double>(5LL * std::max(npoints_, 1));  // incremental XC (modes 2, 3; 5 cols for mgga)

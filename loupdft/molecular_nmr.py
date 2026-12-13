@@ -704,6 +704,31 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     return out
 
 
+def _shielding_auxbasis(mol, auxbasis):
+    """Use an even-tempered fit when the orbital overlap is nearly singular."""
+    if not auxbasis or auxbasis == "etb":
+        return auxbasis
+    from scipy.linalg.lapack import dpotrf
+
+    # A positive definite S - 2*tol I certifies the common case without a
+    # full eigensolve. Leave a margin and use the original spectral test on
+    # the unmodified matrix for every marginal or failed factorization.
+    tol = 1e-7
+    s = mol.intor_symmetric("int1e_ovlp")
+    s.flat[::len(s) + 1] -= 2 * tol
+    _, info = dpotrf(s, lower=True, clean=False, overwrite_a=True)
+    if info == 0:
+        return auxbasis
+    if np.linalg.eigvalsh(mol.intor("int1e_ovlp")).min() < tol:
+        # Fixed fitting sets miss crowded pair densities (alanine_32: 7 ppm,
+        # versus 0.9 ppm from the grid with an even-tempered fit).
+        import warnings
+        warnings.warn("near-linearly-dependent basis: even-tempered auxiliary basis instead of " + str(auxbasis),
+                      stacklevel=2)
+        return "etb"
+    return auxbasis
+
+
 def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-universal-jkfit", grid_level=3,
               charge=0, device="gpu", conv_tol=1e-10, return_mf=False, scf_options=None):
     """Isotropic and full GIAO shielding tensors (ppm) of a closed-shell molecule, as ORCA's
@@ -743,10 +768,7 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
         from .gto_scf import NativeRKS
         if not auxbasis:
             raise ValueError("device='native' needs an auxiliary basis")
-        if np.linalg.eigvalsh(mol.intor("int1e_ovlp")).min() < 1e-7 and auxbasis != "etb":
-            import warnings
-            warnings.warn("near-linearly-dependent basis: even-tempered auxiliary basis instead of " + str(auxbasis))
-            auxbasis = "etb"
+        auxbasis = _shielding_auxbasis(mol, auxbasis)
         # shieldings move by ~2e-3 ppm between SCF gradients of 1e-6 and 1e-7 (alanine pcSseg-2)
         # first cycles on a coarse grid (alanine pcSseg-2: SCF 2.67 -> 2.27 s, the same energy to 1e-12 Eh)
         coarse = max(grid_level - 3, 0) if grid_level > 0 else None
@@ -774,12 +796,7 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
     else:
         raise ValueError("device must be native, gpu or cpu")
     mf = dft.RKS(mol, xc=xc)
-    if auxbasis and auxbasis != "etb" and np.linalg.eigvalsh(mol.intor("int1e_ovlp")).min() < 1e-7:
-        # a crowded or compressed geometry: fixed fitting sets (def2-universal-jkfit) miss its pair densities
-        # (alanine_32: 7 ppm), an even-tempered set from the orbital basis does not (0.9 ppm, all from the grid)
-        import warnings
-        warnings.warn("near-linearly-dependent basis: even-tempered auxiliary basis instead of " + str(auxbasis))
-        auxbasis = "etb"
+    auxbasis = _shielding_auxbasis(mol, auxbasis)
     if auxbasis == "etb":
         from pyscf import df
         auxbasis = df.aug_etb(mol)
