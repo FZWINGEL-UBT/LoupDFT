@@ -1274,16 +1274,17 @@ def pnmr_shielding(mf, temperature=298.15, g_tensor=None, isotopes=None, **giao_
     )
 
 
-def _shielding_auxbasis(mol, auxbasis):
+def _shielding_auxbasis(mol, auxbasis, overlap=None):
     """Use an even-tempered fit when the orbital overlap is nearly singular."""
     if not auxbasis or auxbasis == "etb":
         return auxbasis
     from .gto_scf import _overlap_above
 
     tol = 1e-7
-    if _overlap_above(mol.intor_symmetric("int1e_ovlp"), tol):
+    s = mol.intor_symmetric("int1e_ovlp") if overlap is None else overlap
+    if _overlap_above(s, tol):
         return auxbasis
-    if np.linalg.eigvalsh(mol.intor("int1e_ovlp")).min() < tol:
+    if np.linalg.eigvalsh(s).min() < tol:
         # Fixed fitting sets miss crowded pair densities (alanine_32: 7 ppm,
         # versus 0.9 ppm from the grid with an even-tempered fit).
         import warnings
@@ -1336,9 +1337,14 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
         from .gto_scf import NativeRKS, NativeUKS
         if not auxbasis:
             raise ValueError("device='native' needs an auxiliary basis")
-        auxbasis = _shielding_auxbasis(mol, auxbasis)
+        # The projection and the host core can use the preflight overlap.
+        # Limit its lifetime to this solve; a subsequent kernel may use new coordinates.
+        shared = not mol.spin and mol.nao >= 200 and auxbasis != "etb"
+        s = mol.intor_symmetric("int1e_ovlp") if shared else None
+        auxbasis = _shielding_auxbasis(mol, auxbasis, s)
         key_xc = xc.lower().replace(" ", "")
         if key_xc in ("tenxc", "tenxc-full", "tenxc_v4", "tenxc-gks", "c-tenxc", "c-tenxc_v4", "tenxc-nocurrent"):
+            del s
             from .tenxc import TenXC
             want_corr = (
                 key_xc == "tenxc-full"
@@ -1367,7 +1373,11 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
         cls = NativeUKS if mol.spin != 0 else NativeRKS
         mf = cls(mol, xc=xc, auxbasis=auxbasis, grid_level=grid_level, solvent=solvent, embedding=embedding, **opts)
         mf._purpose = "nmr"
-        mf.kernel()
+        if shared:
+            mf._run_rks(None, s)
+            del s
+        else:
+            mf.kernel()
         if not mf.converged:
             raise RuntimeError(f"SCF did not converge in {mf.cycles} cycles (try scf_options: max_cycle, "
                                "level_shift 0.2-0.5, damping 0.5 with damp_cycles, diis_space; verbose True "

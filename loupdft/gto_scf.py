@@ -142,7 +142,7 @@ def _minao_atom(symbol):
     return tuple(shells), tuple(weights)
 
 
-def _project_minao(mol):
+def _project_minao(mol, overlap=None):
     """Return occupied MINAO factors, or None to use PySCF's general projection."""
     from pyscf import gto
     from pyscf.scf import hf
@@ -168,7 +168,7 @@ def _project_minao(mol):
 
     # S^-1 S_cross is equivalent to the spectral projection only if PySCF
     # would keep the entire overlap subspace. Never shift the actual solve.
-    s = mol.intor_symmetric("int1e_ovlp")
+    s = mol.intor_symmetric("int1e_ovlp") if overlap is None else overlap
     cutoff = max(1e-6, getattr(hf, "overlap_zero_eigenvalue_threshold", 1e-6))
     if not _overlap_above(s, cutoff):
         return None
@@ -176,7 +176,8 @@ def _project_minao(mol):
     atoms._atm, atoms._bas, atoms._env = atoms.make_env(mol._atom, basis, [])
     atoms._built = True
     rhs = gto.intor_cross("int1e_ovlp", mol, atoms)
-    x = cho_solve(cho_factor(s, lower=True, overwrite_a=True), rhs, overwrite_b=True)
+    # The SCF may be reading the same matrix on another thread.
+    x = cho_solve(cho_factor(s, lower=True, overwrite_a=overlap is None), rhs, overwrite_b=True)
     x *= np.sqrt(weights)
     return x
 
@@ -296,7 +297,7 @@ class NativeRKS:
         self._build()
         return self
 
-    def _build(self, guess_pool=None, initial_factor=None):
+    def _build(self, guess_pool=None, initial_factor=None, s_initial=None):
         from pyscf import df, dft
 
         from .gto import DensityFit
@@ -331,8 +332,12 @@ class NativeRKS:
                     else:
                         grid.build()
 
+        s_job = None
+
         def one_electron():
-            s = mol.intor_symmetric("int1e_ovlp")
+            s = s_initial if s_job is None else s_job.result()
+            if s is None:
+                s = mol.intor_symmetric("int1e_ovlp")
             h = mol.intor_symmetric("int1e_kin") + mol.intor_symmetric("int1e_nuc")
             if mol.has_ecp():
                 h += mol.intor_symmetric("ECPscalar")
@@ -361,9 +366,15 @@ class NativeRKS:
                 grid = core = None
 
                 def start_workers():
-                    nonlocal guess, fine, grid, core
+                    nonlocal guess, fine, grid, core, s_job
                     if guess_pool is not None:
-                        guess = guess_pool.submit(initial_factor)
+                        # Both host paths need S. Queue it ahead of MINAO so the
+                        # core worker can take it without waiting for projection.
+                        if not device_core and s_initial is None:
+                            s_job = guess_pool.submit(mol.intor_symmetric, "int1e_ovlp")
+                            guess = guess_pool.submit(lambda: initial_factor(s_job.result()))
+                        else:
+                            guess = guess_pool.submit(initial_factor, s_initial)
                         # Reuse this worker for the grid needed only at the first switch.
                         if self.coarse_grids is not None:
                             fine = guess_pool.submit(_build_distributed_grid, self.grids, max(1, len(self.gpus)))
@@ -681,13 +692,16 @@ class NativeRKS:
         return self.e_tot
 
     def kernel(self, dm0=None):
+        return self._run_rks(dm0)
+
+    def _run_rks(self, dm0, s_initial=None):
         from pyscf import scf
         mol = self.mol
 
-        def initial_factor():
+        def initial_factor(s=None):
             if dm0 is not None:
                 return self._guess_factor(dm0)
-            x = _project_minao(mol) if mol.nao >= 200 else None
+            x = _project_minao(mol, s) if mol.nao >= 200 else None
             if x is None:
                 dm = scf.hf.init_guess_by_minao(mol)
                 coeff, occ = getattr(dm, "mo_coeff", None), getattr(dm, "mo_occ", None)
@@ -706,11 +720,12 @@ class NativeRKS:
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(1) as pool:
                 if self._plain_rks():
-                    guess, fine = self._build(pool, initial_factor)
+                    guess, fine = self._build(pool, initial_factor, s_initial)
                 else:
-                    guess = pool.submit(initial_factor)
+                    guess = pool.submit(initial_factor, s_initial)
                     self.build()
                     fine = None
+                del s_initial
                 t0 = time.perf_counter()
                 initial = guess.result()
                 del guess

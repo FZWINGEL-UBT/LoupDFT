@@ -5487,6 +5487,78 @@ On Ada, replaying actual response right-hand sides with FP64 replacement
 explicitly enabled cut solver-only times from 4.27 to 4.10 s and from
 9.65 to 9.21 s. The slower-device default remains as in §15.37.
 
+### 15.45. Physical scaling and capacity after integrating the Gaussian and periodic engines (13 Dec 2026)
+
+PBE0 GIAO, def2-universal-jkfit, grids 0 → 3, 1e-10 Ha / 1e-7 SCF,
+1e-7 CPHF. Four A100 SXM4 80 GB GPUs, distinct ranks with NCCL. Each
+measurement creates a new native fit and includes setup, SCF and all nuclear
+tensors. No geometry, orbitals or factors carried between measurements.
+
+At `c081173`, the two §15.44 systems took 3.670 / 1.997 / 1.102 s
+and 7.822 / 4.104 / 2.167 s on one / two / four cards. On four cards,
+ABBA then BAAB against `293f48f` changed medians by +0.6% and −0.7%:
+no consistent wall improvement from field scratch reuse and extra fit
+pipelining. Fixed-rank energies and all tensor components were identical;
+across counts, maxima were 3.01e-11 Ha, 0.000386 ppm isotropic and
+0.001429 ppm per component. Reapplying the FP64 response operator gave
+relative residuals below 1.59e-8. 35 physical NCCL and 35 peer checks passed.
+
+**Larger bases**, same revision. One sample per placement. Each entry is
+seconds / maximum observed GiB on a single participating card. NVML sampled
+at 40 ms, including driver, context, communicator and allocator reservations;
+not exact allocation maxima or a promise that a smaller card will fit.
+
+| Molecular system | AO / auxiliary | 1 GPU | 2 GPUs | 4 GPUs |
+|---|---:|---:|---:|---:|
+| Ala4 / pcSseg-3 | 2238 / 1989 | 19.525 / 49.42 | 10.083 / 41.13 | 5.316 / 22.92 |
+| Ala8 / pcSseg-2 | 2064 / 3865 | host work planned, not timed | 15.402 / 61.13 | 7.860 / 36.00 |
+
+Every measured fit kept B, SCF and CPHF on device. The number of auxiliary
+functions and occupied columns matters: the smaller AO count here needs
+**more** memory. For Ala8/pcSseg-2 the one-card planner needs 84.83 GiB
+fully resident or 18.66 GiB of host work with a 67.17 GiB arena. For
+Ala8/pcSseg-3 (4338 AO), four cards were refused before allocation:
+110.25 GiB/rank requested vs 70.73 GiB available after reserves. That is
+a planning limit, not a measured OOM. On Ala8/pcSseg-2, two vs four
+agreed to 1.28e-11 Ha, 0.000322 ppm isotropic and 0.001600 ppm per element.
+
+**Tight energy comparisons.** Ala4/pcSseg-3 met the 0.001 ppm isotropic
+and 0.002 ppm tensor checks but missed the 1e-10 Ha energy gate with
+incremental SCF (2.05e-10 Ha vs one card at `single_switch=1e-4`).
+On `faca54a`, simply moving the switch to 1e-5 did not fix that: the
+spread was 3.26e-10 Ha even though fresh FP64 evaluations on those
+converged densities agreed to 1e-11 Ha. For this precision requirement use
+`scf_options={"single_switch": None}` with native shielding. That kept
+18 cycles on each of one / two / four cards (20.798 / 10.114 / 7.351 s),
+with maximum pairwise energy difference 1.19e-11 Ha and tensor difference
+vs one card below 0.000393 ppm. These are separate allocations with
+variable setup time; do not infer a precision surcharge from their ratios.
+
+**Occupied solver and setup** (`faca54a` vs `c081173`). On four
+cards with the §15.44 systems, the primary GPU spent 26.23 → 25.29 ms
+and 26.47 → 27.20 ms on orbital advances. In both orders the first
+system improved and the second got slower. All 15 and 16 orbital updates
+respectively passed the subspace certificate. Full wall medians were
+1.071 → 1.070 s and 2.103 → 2.114 s. Sharing the overlap saves a host
+integral evaluation when the core is on CPU; the four-card core was on
+GPU. None of these changes distribute the final canonical solve.
+
+**Periodic ground state** (`c081173` → `af11c76`), 15 Ha cutoff,
+1e-9 Ha and 1e-7 density tolerance. One sample on one and two; four-card
+medians over ABBA then BAAB with devices released between calls. Seconds
+include creating and closing the system, with SCF only in parentheses.
+
+| System | 1 GPU | 2 GPUs | 4 GPUs before | 4 GPUs after |
+|---|---:|---:|---:|---:|
+| Si216, Γ, 518 bands | 5.737 (5.259) | 3.733 (3.453) | 3.244 (2.678) | 3.166 (2.693) |
+| Si64, 10 irreducible k points | 7.181 (6.781) | 5.466 (5.165) | 4.315 (3.778) | 4.146 (3.780) |
+
+Si64 commit fell from 515 to 347 ms; both orders improved end to end.
+The Γ result was order-dependent. Neither showed a repeatable reduction
+in iteration time. On four cards the builds agreed exactly on energies,
+iteration counts and Hamiltonian applications. Cross-count deviations
+were at most 3.06e-11 Ha. The 10 k points still split 2 / 3 / 2 / 3.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

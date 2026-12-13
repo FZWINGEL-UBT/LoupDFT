@@ -359,7 +359,7 @@ void GtoScf::advance(bool restart, bool extrapolate, double damping, double shif
 const double* GtoScf::recycled_occupied(bool refresh) {
   const int n = n_, m = occ_;
   const i64 mm = i64(m) * m;
-  double *f = f_, *h = scratch_, *z = x_, *hz = sx_, *work = delta_, *gram = sum_;
+  double *f = f_, *h = scratch_, *ab = x_, *hz = sx_, *work = delta_, *gram = sum_;
   parallel_for(dev_, nn_, [=] __device__(i64 i) {
     if (i % n > i / n) f[i] = f[i % n * n + i / n];
   });
@@ -384,21 +384,24 @@ const double* GtoScf::recycled_occupied(bool refresh) {
   // B + D T - T (A + B^T T) = 0 (Makarov, Schmitz & Seelmann,
   // https://arxiv.org/abs/1307.6439, §2.1). Block Jacobi with diagonal
   // denominators; the floor only conditions the iteration, not the Fock.
-  const i64 v = n - m, d0 = i64(m) * (n + 1);
+  const int v = n - m;
+  const i64 d0 = i64(m) * (n + 1);
   const double tol = std::min(1e-11, 1e-3 * thresholds_.residual);
-  const double* cond = metrics_ + 5;
+  const double *cond = metrics_ + 5, *q = basis_;
   double *inv = c_, *norms = eps_;  // eigenvalues not needed until finish()
+  // Save [A; B] and seed Q Z with Q_occ. Reuse B's slot for T; the
+  // occupied diagonal stays intact while the denominators are read.
   parallel_for(dev_, no_, [=] __device__(i64 i) {
     const i64 a = i % n, j = i / n;
-    if (a < m) {
-      z[i] = double(a == j);
-      if (!i) {
-        norms[4] = h[d0] - h[d0 - n - 1];
-        norms[5] = sqrt(cond[0]) * cond[1];
-      }
-    } else {
+    ab[i] = h[i];
+    hz[i] = q[i];
+    if (!i) {
+      norms[4] = h[d0] - h[d0 - n - 1];
+      norms[5] = sqrt(cond[0]) * cond[1];
+    }
+    if (a >= m) {
       inv[i] = 1.0 / fmax(1e-3, h[a * (n + 1)] - h[j * (n + 1)]);
-      z[i] = -h[i] * inv[i];
+      h[i] = -ab[i] * inv[i];
     }
   });
 
@@ -408,21 +411,26 @@ const double* GtoScf::recycled_occupied(bool refresh) {
   ++attempts_;
   int steps = 4, polar_steps = 3;
   for (int step = 0; step < steps; ++step) {
-    product(dev_, 'N', 'N', n, m, n, h, z, hz);
-    // The top m rows of H Z are A + B^T T (leading dimension n).
-    gemm_batched(dev_, 'N', 'N', n, m, m, 1.0, z, n, 0, hz, n, 0, 0.0, work, n, 0, 1);
+    // h = [A B^T; T D]. Replace only A by -(A + B^T T), then
+    // [T D] times the first m columns gives D T - T (A + B^T T).
+    // All blocks have stride n; the first GEMM writes neither input.
+    gemm_batched(dev_, 'N', 'N', m, m, v, -1.0, h + no_, n, 0, h + m, n, 0, -1.0, h, n, 0, 1);
+    gemm_batched(dev_, 'N', 'N', v, m, n, 1.0, h + m, n, 0, h, n, 0, 0.0, work + m, n, 0, 1);
     if (step != 0 && step != 3) {
       parallel_for(dev_, no_, [=] __device__(i64 i) {
-        if (i % n >= m) z[i] -= (hz[i] - work[i]) * inv[i];
+        if (i % n < m) h[i] = ab[i];
+        else h[i] -= (ab[i] + work[i]) * inv[i];
       });
       continue;
     }
     reduce_rows_tiled_k<2>(dev_, 1, no_, [=] __device__(i64, i64 i, double* a) {
-      if (i % n >= m) {
-        const double r = hz[i] - work[i];
-        z[i] -= r * inv[i];
+      if (i % n < m) {
+        h[i] = ab[i];
+      } else {
+        const double r = ab[i] + work[i];
+        h[i] -= r * inv[i];
         a[0] += r * r;
-        a[1] += z[i] * z[i];
+        a[1] += h[i] * h[i];
       }
     }, norms + (step == 0 ? 0 : 2));
     if (step == 0) continue;
@@ -457,8 +465,9 @@ const double* GtoScf::recycled_occupied(bool refresh) {
 
   // Back to the original orthonormal frame. Newton-Schulz polar steps
   // avoid a factorization/synchronization; verify orthogonality below.
-  product(dev_, 'N', 'N', n, m, n, basis_, z, hz);
-  std::swap(z, hz);
+  gemm_batched(dev_, 'N', 'N', n, m, v, 1.0, q + no_, n, 0, h + m, n, 0, 1.0, hz, n, 0, 1);
+  double* z = hz;
+  hz = ab;
   for (int step = 0; step < polar_steps; ++step) {
     product(dev_, 'T', 'N', m, m, n, z, z, gram);
     parallel_for(dev_, mm, [=] __device__(i64 i) {
