@@ -4,8 +4,8 @@
 // M_PQ = (P|Q), all in real spherical functions (cart2sph matrices from the caller). Then
 //   J[D]_mn = sum_P B_P,mn sum_kl B_P,kl D_kl,
 //   K[X, Y]_mn = sum_P (B_P X)_mi (B_P Y)_ni   (K of the density D = X Y^T; any X, Y with the same columns).
-// B is stored on the device for m >= n only, B_P,mn at pair(m, n) + P npair (npair = nao (nao + 1) / 2,
-// pair(m, n) = n nao - n (n - 1) / 2 + m - n): J is two products with it. K unpacks blocks of pblk auxiliary
+// B stores m >= n, in lower-column order. In-core fits may omit rows screened out before integration,
+// keeping a triangular inverse map. J is two products with B. K unpacks blocks of pblk auxiliary
 // functions to u[m + p nao + n nao pblk] (p local); then B_P X for the block is one product (nao pblk x ncol)
 // and K one more with the contraction over (p, column).
 // London orbitals (GIAO): the imaginary parts of the field derivatives of J and K,
@@ -130,7 +130,11 @@ class GtoDf {
   void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj, double* vk,
                bool reuse_right = false, std::optional<double> hybrid = std::nullopt);
   void giao_nuclei(const NuclearShielding& task, double* d_mat);
-  int npair() const { return npair_; }
+  int npair() const { return nao() * (nao() + 1) / 2; }
+  std::size_t stored_fit_bytes() const {
+    if (direct_) return 0;
+    return sizeof(double) * npair_ * naux() + (row_index_ ? sizeof(int) * npair() : 0);
+  }
   // exchange() in single precision (unpacked blocks, products and per-block sums in FP32, summed in FP64):
   // about 1e-7 relative, for early SCF cycles
   void set_exchange_single(bool on) { k_single_ = on; }
@@ -213,7 +217,8 @@ class GtoDf {
   void* copy_stream_ = nullptr;           // gpuStream_t
   void* ev_copy_[2] = {nullptr, nullptr};  // gpuEvent_t: copy into slot done
   void* ev_used_[2] = {nullptr, nullptr};  // gpuEvent_t: main stream done with slot
-  int npair_ = 0, pblk_ = 0;  // auxiliary functions per unpacked block
+  int npair_ = 0, pblk_ = 0;  // stored rows per column, auxiliary functions per unpacked block
+  int* row_index_ = nullptr;  // triangular AO pair -> B row + 1; zero denotes a screened pair
   bool k_single_ = false;
   // orbital shell pairs (a >= b) with a primitive pair above the 3c kernel's cut for some auxiliary shell
   std::vector<std::pair<int, int>> pairs_;  // sorted by l_a + l_b

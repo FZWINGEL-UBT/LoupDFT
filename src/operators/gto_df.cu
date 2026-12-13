@@ -3,6 +3,7 @@
 #include <stdexcept>
 #include "operators/gto_df.hpp"
 #include "operators/gto_exchange.cuh"
+#include "operators/gto_fit.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -35,15 +36,6 @@ void gemm(Device& dev, char ta, char tb, int m, int n, int k, double alpha, cons
 
 // bytes of one unpacked block of B (nao^2 pblk doubles)
 constexpr double kUnpackBytes = 1024.0 * 1024 * 1024;
-
-__host__ __device__ inline i64 pair_index(i64 m, i64 n, i64 ns) {
-  if (m < n) {
-    const i64 t = m;
-    m = n;
-    n = t;
-  }
-  return n * ns - n * (n - 1) / 2 + (m - n);
-}
 
 // localized exchange: ug[a + nm (p + pb b)] = u[mi[a] + ns (p + pb ni[b])]
 template <class T>
@@ -85,40 +77,8 @@ inline int grid_for(i64 n) { return static_cast<int>(std::min<i64>(65535, std::m
 
 }  // namespace
 
-// u[m + ns (p + pb n)] = B_p(m, n) from the packed lower triangle (column n: rows n .. ns-1 contiguous). One block
-// per 32 x 32 tile (m0 >= n0) and p: the lower part is read and written column by column, the mirrored part
-// written from the shared tile, so every global access runs along a contiguous index.
-template <class T>
-__global__ void unpack_tiles(const double* __restrict__ b, i64 np, int ns, int pb, int ntile, T* __restrict__ u) {
-  __shared__ double tile[32][33];
-  const int tm = blockIdx.x % ntile, tn = blockIdx.x / ntile;
-  if (tm < tn) return;
-  const int p = blockIdx.y, m0 = 32 * tm, n0 = 32 * tn, tx = threadIdx.x;
-  const double* bp = b + static_cast<i64>(p) * np;
-  for (int j = threadIdx.y; j < 32; j += 8) {
-    const int n = n0 + j, m = m0 + tx;
-    if (m < ns && n < ns && m >= n) {
-      const double v = bp[pair_index(m, n, ns)];
-      tile[j][tx] = v;
-      u[m + static_cast<i64>(ns) * (p + static_cast<i64>(pb) * n)] = static_cast<T>(v);
-    }
-  }
-  __syncthreads();
-  for (int j = threadIdx.y; j < 32; j += 8) {
-    const int m = m0 + j, n = n0 + tx;  // B(m, n), m > n, written at (n, m)
-    if (m < ns && n < ns && m > n) u[n + static_cast<i64>(ns) * (p + static_cast<i64>(pb) * m)] = static_cast<T>(tile[tx][j]);
-  }
-}
-
-template <class T>
-void unpack_launch(Device& dev, const double* b, i64 np, int ns, int pb, T* u) {
-  const int nt = (ns + 31) / 32;
-  unpack_tiles<T><<<dim3(nt * nt, pb), dim3(32, 8), 0, dev.stream()>>>(b, np, ns, pb, nt, u);
-  LDFT_CUDA(gpuGetLastError());
-}
-
 void GtoDf::unpack(int p0, int pb, double* u) const {
-  if (p0 < nd_ || !stage_[0]) return unpack_launch(dev_, bcol(p0), npair_, orb_.nsph, pb, u);  // never straddles nd_
+  if (p0 < nd_ || !stage_[0]) return unpack_launch(dev_, bcol(p0), npair_, orb_.nsph, pb, u, row_index_);
   const double* st = stage_block(p0, pb);
   unpack_launch(dev_, st, npair_, orb_.nsph, pb, u);
   j_on_block(p0, pb, st);
@@ -126,7 +86,7 @@ void GtoDf::unpack(int p0, int pb, double* u) const {
 }
 
 void GtoDf::unpack(int p0, int pb, float* u) const {
-  if (p0 < nd_ || !stage_[0]) return unpack_launch(dev_, bcol(p0), npair_, orb_.nsph, pb, u);
+  if (p0 < nd_ || !stage_[0]) return unpack_launch(dev_, bcol(p0), npair_, orb_.nsph, pb, u, row_index_);
   const double* st = stage_block(p0, pb);
   unpack_launch(dev_, st, npair_, orb_.nsph, pb, u);
   j_on_block(p0, pb, st);
@@ -151,13 +111,7 @@ bool GtoDf::coulomb_defer(const double* d) {
     return true;
   }
   if (!stage_[0]) return false;  // not split / no staging: the caller uses coulomb
-  const i64 ns = orb_.nsph;
-  double* dp = pj_dp_;
-  parallel_for(dev_, ns * ns, [=] __device__(i64 i) {
-    const i64 m = i % ns, n = i / ns;
-    if (m < n) return;
-    dp[pair_index(m, n, ns)] = m == n ? d[i] : d[i] + d[n + m * ns];
-  });
+  pack_sym_d(dev_, d, orb_.nsph, pj_dp_, nullptr);
   dev_.zero(pj_jp_, npair_ * sizeof(double));
   pj_done_.assign((naux_eff_ - nd_ + pblk_ - 1) / pblk_, 0);
   pj_active_ = true;
@@ -190,8 +144,7 @@ void GtoDf::coulomb_take(double* j) {
     gemm(dev_, 'T', 'N', nd_, 1, np, 1.0, b_, np, pj_dp_, np, 0.0, pj_c_, nd_);
     gemm(dev_, 'N', 'N', np, 1, nd_, 1.0, b_, np, pj_c_, nd_, 1.0, pj_jp_, np);
   }
-  const double* jp = pj_jp_;
-  parallel_for(dev_, ns * ns, [=] __device__(i64 i) { j[i] = jp[pair_index(i % ns, i / ns, ns)]; });
+  unpack_sym_j(dev_, pj_jp_, ns, j);
 }
 
 const float* GtoDf::ublock32(int p0, int pb, float* scratch) const {
@@ -722,9 +675,9 @@ void GtoDf::cartesian_blocks(const char* what, i64 workspace, F&& fn) {
     while (s1 < aux_.nshell && cb + ncart(aux_h_.shells[s1].l) <= cmax) cb += ncart(aux_h_.shells[s1++].l);
     LDFT_REQUIRE(s1 > s0, "gto: arena too small for one auxiliary shell");
     const auto [nt, nsmall] = triples.expand(dev_, orb_.nshell, s0, s1, d_tr);
-    // x[c][b][a]: column-major nco x nco per auxiliary function c (local index); screened pairs stay zero
+    // Only full-triangle and direct transforms read the holes left by screened pairs.
     const i64 sxc = static_cast<i64>(nco) * nco;
-    if (pairs_.size() < static_cast<std::size_t>(orb_.nshell) * (orb_.nshell + 1) / 2)
+    if (!row_index_ && pairs_.size() < static_cast<std::size_t>(orb_.nshell) * (orb_.nshell + 1) / 2)
       dev_.zero(x, sxc * cb * sizeof(double));
     pt.mark("setup");
     // Only the direct path transforms the full square. Stored fits use pack_3c.
@@ -760,7 +713,9 @@ void GtoDf::build(const double* w, int naux_eff) {
   if (nau < nau_raw) LDFT_REQUIRE(!direct_, "gto: compressed auxiliary basis requires stored B (not direct mode)");
   naux_eff_ = nau;
   auto& ar = dev_.arena();
-  npair_ = ns * (ns + 1) / 2;
+  const bool resident = !direct_ && nau == nau_raw && (ndev_req_ < 0 || ndev_req_ >= nau);
+  const auto rows = resident ? fit_rows(orb_h_, pairs_, orb_.ncart, nau) : std::vector<int>{};
+  npair_ = rows.empty() ? npair() : static_cast<int>(rows.size());
   // LOUPDFT_GTO_UNPACK_MB: the block budget (tests: several blocks on small molecules)
   const char* ub_env = std::getenv("LOUPDFT_GTO_UNPACK_MB");
   const double ubytes = ub_env ? std::atof(ub_env) * 1024 * 1024 : kUnpackBytes;
@@ -771,6 +726,7 @@ void GtoDf::build(const double* w, int naux_eff) {
     // device columns: all, or the requested number rounded down to whole unpack blocks
     nd_ = ndev_req_ < 0 || ndev_req_ >= nau ? nau : std::max(0, ndev_req_ / pblk_ * pblk_);
     if (nd_ > 0) b_ = ar.alloc<double>(np * nd_);
+    if (!rows.empty()) row_index_ = ar.alloc_zero<int>(npair());
     if (nd_ < nau) {
       void* hp = nullptr;
       const std::size_t hb = static_cast<std::size_t>(np) * (nau - nd_) * sizeof(double);
@@ -838,12 +794,16 @@ void GtoDf::build(const double* w, int naux_eff) {
     });
     return;
   }
-  cartesian_blocks("build", 0, [&](int p0, int pb, int c0, int, const double* x, double*) {
-    const int device = std::clamp(nd_ - p0, 0, pb);
-    if (device) pack_3c(dev_, orb_, aux_, p0, device, c0, x, b_ + p0 * np);
-    if (device < pb)
-      pack_3c(dev_, orb_, aux_, p0 + device, pb - device, c0, x, bh_ + (p0 + device - nd_) * np);
-  });
+  {
+    ArenaScope packing(ar);
+    const int* active = upload_fit_rows(dev_, ns, rows, row_index_);
+    cartesian_blocks("build", 0, [&](int p0, int pb, int c0, int, const double* x, double*) {
+      const int device = std::clamp(nd_ - p0, 0, pb);
+      if (device) pack_3c(dev_, orb_, aux_, p0, device, c0, x, b_ + p0 * np, active, npair_);
+      if (device < pb)
+        pack_3c(dev_, orb_, aux_, p0 + device, pb - device, c0, x, bh_ + (p0 + device - nd_) * np);
+    });
+  }
   ArenaScope sc(ar);
   PhaseTimer pt(dev_, "build");
   // B <- B_raw W^T, in chunks of pair rows
@@ -891,12 +851,7 @@ void GtoDf::fit_coeffs(const double* d, double* c) {
   const i64 ns = orb_.nsph, np = npair_;
   const int nau = naux_eff_;
   double* dp = dev_.arena().alloc<double>(np);
-  // dp[pair(m, n)] = d_mn + d_nm (m > n), d_mm; then c = B^T dp
-  parallel_for(dev_, ns * ns, [=] __device__(i64 i) {
-    const i64 m = i % ns, n = i / ns;
-    if (m < n) return;
-    dp[pair_index(m, n, ns)] = m == n ? d[i] : d[i] + d[n + m * ns];
-  });
+  pack_sym_d(dev_, d, ns, dp, row_index_);
   if (nd_ > 0)
     gemm(dev_, 'T', 'N', nd_, 1, static_cast<int>(np), 1.0, b_, static_cast<int>(np), dp, static_cast<int>(np), 0.0, c,
          nd_);
@@ -930,11 +885,7 @@ void GtoDf::coulomb(const double* d, double* j) {
   } else {
     // one pass over each host block: c_P = B_P^T dp, J += B_P c_P (the fit is per auxiliary function)
     double* dp = dev_.arena().alloc<double>(np);
-    parallel_for(dev_, ns * ns, [=] __device__(i64 i) {
-      const i64 m = i % ns, n = i / ns;
-      if (m < n) return;
-      dp[pair_index(m, n, ns)] = m == n ? d[i] : d[i] + d[n + m * ns];
-    });
+    pack_sym_d(dev_, d, ns, dp, nullptr);
     if (nd_ > 0) {
       gemm(dev_, 'T', 'N', nd_, 1, static_cast<int>(np), 1.0, b_, static_cast<int>(np), dp, static_cast<int>(np),
            0.0, c, nd_);
@@ -951,7 +902,7 @@ void GtoDf::coulomb(const double* d, double* j) {
       if (stage_[0]) release_block(blk);
     }
   }
-  parallel_for(dev_, ns * ns, [=] __device__(i64 i) { j[i] = jp[pair_index(i % ns, i / ns, ns)]; });
+  unpack_sym_j(dev_, jp, ns, j, row_index_);
 }
 
 void GtoDf::exchange(const double* x, const double* y, int ncol, double* k) {

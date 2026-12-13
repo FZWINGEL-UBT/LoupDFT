@@ -1,6 +1,7 @@
 // Layer 3 (operators): multi-GPU coordination for the native molecular Gaussian engine (gto_mgpu.hpp).
 #include "operators/gto_mgpu.hpp"
 #include "operators/gto_exchange.cuh"
+#include "operators/gto_fit.cuh"
 #include "operators/gto_magnetic.hpp"
 
 #include <algorithm>
@@ -30,48 +31,9 @@ constexpr double kUnpackBytes = 1024.0 * 1024.0 * 1024.0;
 
 inline int ncart_of(int l) { return (l + 1) * (l + 2) / 2; }
 
-__host__ __device__ inline i64 pair_index(i64 m, i64 n, i64 ns) {
-  if (m < n) {
-    const i64 t = m;
-    m = n;
-    n = t;
-  }
-  return n * ns - n * (n - 1) / 2 + (m - n);
-}
-
 void gemm(Device& dev, char ta, char tb, int m, int n, int k, double alpha, const double* a, int lda, const double* b,
           int ldb, double beta, double* c, int ldc) {
   gemm_f64(dev, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
-}
-
-__device__ inline int fit_row(const int* index, int pair) {
-  return index ? index[pair] - 1 : pair;
-}
-
-template <class T>
-__global__ void mgpu_unpack_tiles(const double* __restrict__ b, i64 np, int ns, int pb, int ntile, T* __restrict__ u,
-                                  const int* __restrict__ index) {
-  __shared__ double tile[32][33];
-  const int tm = blockIdx.x % ntile, tn = blockIdx.x / ntile;
-  if (tm < tn) return;
-  const int p = blockIdx.y, m0 = 32 * tm, n0 = 32 * tn, tx = threadIdx.x;
-  const double* bp = b + static_cast<i64>(p) * np;
-  for (int j = threadIdx.y; j < 32; j += 8) {
-    const int n = n0 + j, m = m0 + tx;
-    if (m < ns && n < ns && m >= n) {
-      const int pair = pair_index(m, n, ns);
-      const int row = fit_row(index, pair);
-      const double v = row < 0 ? 0.0 : bp[row];
-      tile[j][tx] = v;
-      u[m + static_cast<i64>(ns) * (p + static_cast<i64>(pb) * n)] = static_cast<T>(v);
-    }
-  }
-  __syncthreads();
-  for (int j = threadIdx.y; j < 32; j += 8) {
-    const int m = m0 + j, n = n0 + tx;
-    if (m < ns && n < ns && m > n)
-      u[n + static_cast<i64>(ns) * (p + static_cast<i64>(pb) * m)] = static_cast<T>(tile[tx][j]);
-  }
 }
 
 void pack_block_into(Device& dev, const double* full, int ns, i64 np, int pb, double* out) {
@@ -80,26 +42,6 @@ void pack_block_into(Device& dev, const double* full, int ns, i64 np, int pb, do
     const i64 m = i % ns, n = (i / ns) % ns, p = i / nn;
     if (m < n) return;
     out[p * np + pair_index(m, n, ns)] = full[i];
-  });
-}
-
-void pack_sym_d(Device& dev, const double* d, int ns, double* dp, const int* index) {
-  const i64 n = ns;
-  parallel_for(dev, n * n, [=] __device__(i64 i) {
-    const i64 m = i % n, k = i / n;
-    if (m < k) return;
-    const int pair = pair_index(m, k, n);
-    const int row = fit_row(index, pair);
-    if (row >= 0) dp[row] = m == k ? d[i] : d[i] + d[k + m * n];
-  });
-}
-
-void unpack_sym_j(Device& dev, const double* jp, int ns, double* j, const int* index = nullptr) {
-  const i64 n = ns;
-  parallel_for(dev, n * n, [=] __device__(i64 i) {
-    const int pair = pair_index(i % n, i / n, n);
-    const int row = fit_row(index, pair);
-    j[i] = row < 0 ? 0.0 : jp[row];
   });
 }
 
@@ -148,41 +90,6 @@ double shell_extent(const Shell& s, const std::vector<double>& exps, const std::
     }
   }
   return r;
-}
-
-// The orbital transform stays within a shell pair and W only acts along
-// the auxiliary axis. Thus rows omitted by screened_pairs remain exactly
-// zero through fitting. Keep the surviving rows in lower-column order.
-std::vector<int> fit_rows(const HostBasis& orb, const std::vector<std::pair<int, int>>& pairs,
-                          int ncart, int min_cols) {
-  const int nsh = static_cast<int>(orb.shells.size()), ns = orb.nsph;
-  if (pairs.empty() || pairs.size() == std::size_t(nsh) * (nsh + 1) / 2) return {};
-  std::vector<int> start(nsh + 1);
-  for (int a = 0; a < nsh; ++a) {
-    const int l = orb.shells[a].l;
-    start[a + 1] = start[a] + (ns == ncart ? ncart_of(l) : 2 * l + 1);
-  }
-  std::size_t count = 0;
-  for (auto [a, b] : pairs) {
-    const int m = start[a + 1] - start[a], n = start[b + 1] - start[b];
-    count += a == b ? m * (m + 1) / 2 : m * n;
-  }
-  // Skip nearly dense molecules. Even the smallest shard must recover
-  // both the persistent inverse map and the temporary list from B.
-  const std::size_t np = std::size_t(ns) * (ns + 1) / 2;
-  if (count * 5 > np * 4 || (np - count) * min_cols * sizeof(double) < (np + count) * sizeof(int) + 512)
-    return {};
-  std::vector<std::vector<int>> partners(nsh);
-  for (auto [a, b] : pairs) partners[b].push_back(a);
-  std::vector<int> rows;
-  rows.reserve(count);
-  for (int b = 0; b < nsh; ++b) {
-    std::sort(partners[b].begin(), partners[b].end());
-    for (int j = start[b]; j < start[b + 1]; ++j)
-      for (int a : partners[b])
-        for (int i = std::max(j, start[a]); i < start[a + 1]; ++i) rows.push_back(i + ns * j);
-  }
-  return rows;
 }
 
 // Partition points (npoints x 4) into G spatially compact subsets balanced by chunk cost (n * na^p).
@@ -473,10 +380,7 @@ struct GtoMgpuRank {
 
   template <class T>
   void unpack(int p0, int pb, T* out) const {
-    const int ns = orb.nsph, nt = (ns + 31) / 32;
-    mgpu_unpack_tiles<T><<<dim3(nt * nt, pb), dim3(32, 8), 0, dev->stream()>>>(
-        b + i64(p0) * nrow, nrow, ns, pb, nt, out, row_index);
-    LDFT_CUDA(gpuGetLastError());
+    unpack_launch(*dev, b + i64(p0) * nrow, nrow, orb.nsph, pb, out, row_index);
   }
 
   const float* ublock32(int p0, int pb, float* scratch) {
@@ -835,16 +739,7 @@ void GtoMgpu::build(const double* w) {
     Device& dev = *rk.dev;
     auto& ar = dev.arena();
     ArenaScope sc(ar);
-    int* active = nullptr;
-    if (!rows.empty()) {
-      active = ar.alloc<int>(nr);
-      dev.upload(active, rows.data(), nr * sizeof(int));
-      int* index = rk.row_index;
-      parallel_for(dev, nr, [=] __device__(i64 i) {
-        const int mn = active[i];
-        index[pair_index(mn % ns, mn / ns, ns)] = i + 1;
-      });
-    }
+    const int* active = upload_fit_rows(dev, ns, rows, rk.row_index);
     double* cartesian = ar.alloc<double>(sxc * max_cb);
     double* packed = ar.alloc<double>(packed_count);
     TripleBlocks triples(dev, orb_h_, aux_h_, pairs_, rk.dipoles ? kSmallLR : kSmallL, false);

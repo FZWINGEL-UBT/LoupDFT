@@ -466,16 +466,22 @@ def test_screened_fit_rows(cart, cholesky, monkeypatch):
     monkeypatch.setenv("LOUPDFT_GTO_RAW_CMAX", "32")
     ref = DensityFit(mol, aux, gpus=[], grid_gib=0)
     fit = DensityFit(mol, aux, gpus=G3, grid_gib=0)
-    # Five independent diagonal blocks plus a triangular inverse map per rank.
+    # Host B retains the complete triangle and is independent of the inverse map.
+    with monkeypatch.context() as mp:
+        mp.setenv("LOUPDFT_GTO_HOST_B", "1")
+        dense = DensityFit(mol, aux, gpus=[], grid_gib=0)
     n = mol.nao // 5
     pairs = mol.nao * (mol.nao + 1) // 2
-    assert fit.dense_bytes == pairs * 8 * aux.nao
-    assert fit.sparse_bytes == 5 * n * (n + 1) // 2 * 8 * aux.nao + 3 * pairs * 4
+    assert dense.sparse_bytes == dense.dense_bytes == pairs * 8 * aux.nao
     co = np.random.default_rng(59).normal(size=(mol.nao, 4))
     dm = co @ co.T
-    np.testing.assert_allclose(fit.get_j(dm), ref.get_j(dm), atol=1e-9, rtol=1e-9)
-    np.testing.assert_allclose(fit.get_k_factors(co), ref.get_k_factors(co), atol=1e-9, rtol=1e-9)
-    np.testing.assert_allclose(fit.giao_jk(co), ref.giao_jk(co), atol=1e-8, rtol=1e-9)
+    j, k, jk = dense.get_j(dm), dense.get_k_factors(co), dense.giao_jk(co)
+    for obj, ranks in ((ref, 1), (fit, 3)):
+        assert obj.dense_bytes == dense.dense_bytes
+        assert obj.sparse_bytes == 5 * n * (n + 1) // 2 * 8 * aux.nao + ranks * pairs * 4
+        np.testing.assert_allclose(obj.get_j(dm), j, atol=1e-9, rtol=1e-9)
+        np.testing.assert_allclose(obj.get_k_factors(co), k, atol=1e-9, rtol=1e-9)
+        np.testing.assert_allclose(obj.giao_jk(co), jk, atol=1e-8, rtol=1e-9)
     left = np.random.default_rng(60).normal(size=(3, *co.shape))
     rotation = co.T @ left
     for obj in (fit, ref):

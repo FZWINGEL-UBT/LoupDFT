@@ -297,10 +297,8 @@ int ldft_gto_fit_bytes(ldft_gto* g, unsigned long long* sparse_bytes, unsigned l
       *sparse_bytes = static_cast<unsigned long long>(g->ldf->sparse_bytes());
       *dense_bytes = static_cast<unsigned long long>(g->ldf->dense_bytes());
     } else {
-      const unsigned long long db =
-          static_cast<unsigned long long>(g->df->npair()) * g->df->naux() * sizeof(double);
-      *dense_bytes = db;
-      *sparse_bytes = g->df->direct() ? 0ULL : db;
+      *dense_bytes = static_cast<unsigned long long>(g->df->npair()) * g->df->naux() * sizeof(double);
+      *sparse_bytes = g->df->stored_fit_bytes();
     }
   });
 }
