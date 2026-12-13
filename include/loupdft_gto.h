@@ -73,6 +73,11 @@ int ldft_gto_build_cholesky(ldft_gto* g, double* out, double lindep, int* accept
 /* Distributed shielding only. Same Cholesky contract, with prepared=1 if all cards
    could retain the Cartesian dipoles for the first magnetic J/K contraction. */
 int ldft_gto_build_cholesky_giao(ldft_gto* g, double* out, double lindep, int* accepted, int* prepared);
+/* Distributed point-charge shielding: evaluate the eight ldft_gto_core_giao
+   matrices while factoring the metric. Core output is valid even if accepted=0.
+   Pass NULL for prepared to omit the optional Cartesian dipole cache. */
+int ldft_gto_build_cholesky_core(ldft_gto* g, double* out, double lindep, int* accepted, int* prepared,
+                                int natm, const double* centres, const double* charges, double* core);
 /* B = W (Q|mn) with the fitting matrix W (naux x naux, row-major), e.g. the metric's inverse square root. */
 int ldft_gto_build_df(ldft_gto* g, const double* w);
 /* Builds the sparse local DF fit with fitting matrix W (W^T W = M^-1) and global metric M (both naux x naux). */

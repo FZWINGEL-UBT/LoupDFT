@@ -4666,6 +4666,74 @@ ratio. Across four-card builds, maximum changes were 3.46e-11 Ha,
 in the new build: 7.01e-11 Ha, 0.000272 and 0.000857 ppm respectively.
 Unchanged 18 SCF cycles and ten CG steps; 42 NCCL and 13 peer checks passed.
 
+### 15.24. Magnetic overlap exchange and concurrent core integrals (13 Dec 2026)
+
+For the occupied overlap correction, write `L = -Co^T S1 Co` and use the
+cached `Y_P = B_P Co`. The contribution `K[2 Co L Co^T] Co` is exactly
+`2 sum_P Y_P L (Y_P^T Co)`. This avoids unpacking B and forming three AO
+squares. The in-core projected DF path uses it in FP64 for `3 nocc <= nao`.
+This is **not** a shortcut for the unrelated left factors of CG. An FP32
+reassociation of those products passed accuracy but increased the combined
+CG/nuclear call from 224 to 231 ms and 694 to 768 ms on four A100 80 GB
+GPUs. Both orders lost on both systems, so the iterative change was dropped.
+
+For the magnetic three-centre integrals, reduce the `BC'` contributions
+to all raw-shell owners at once. Each rank consumes just its own segment
+of the reduced panel. Pad unequal tails with zeros, including owners with
+no shells. Limit all segments together to 256 MiB in existing workspace
+and preserve the one-panel peer staging limit. Narrow arenas retain
+one-destination reductions. The monitored two- and four-rank paths copied
+1,308 and 4,199 MiB of reduced segments respectively for Ala4 and Ala8
+(total over the owners, not bytes transmitted).
+
+Matched `714e2b1` → `b08e070`, A100 SXM4 40 GB, same inputs and timing
+boundary as §15.21. One card ABBA, four cards ABBA then BAAB, two new
+samples on two cards. Times in seconds:
+
+| System | GPUs | Occupied correction | Full response | Full calculation |
+|---|---:|---:|---:|---:|
+| Ala4 | 1 | 0.130 → 0.013 | 1.974 → 1.856 | 4.863 → 5.181 |
+| | 2 | 0.007 | 0.948 | 2.331 |
+| | 4 | 0.036 → 0.004 | 0.536 → 0.502 | 1.407 → 1.369 |
+| Ala8 | 1 | 0.417 → 0.075 | 5.094 → 4.748 | 11.569 → 11.127 |
+| | 2 | 0.038 | 2.235 | 5.242 |
+| | 4 | 0.101 → 0.020 | 1.247 → 1.161 | 2.788 → 2.650 |
+
+The main gain was the occupied contraction. Magnetic J/K itself changed
+only 217.5 → 216.3 and 378.7 → 375.3 ms on four cards; the latter was
+not faster in both orders. Four-card response improved in both orders
+by 6–7%. The one-card Ala4 wall regression includes 399 and 850 ms
+inside `cudaMalloc` in the new runs; do not infer a wall speedup from
+response alone. Across four-card builds, energy was identical and the
+largest isotropic/tensor changes were 0.000076/0.000236 ppm.
+
+**Overlap core and metric.** On eligible distributed NMR Cholesky builds,
+rank zero factors the metric while the other GPUs compute disjoint AO
+rows of S, H and their six field derivatives. These remain usable when
+the pivot test rejects the factorization. The original host eligibility
+rules and `LOUPDFT_GTO_CORE_GIAO=0` control still apply.
+
+Compared with `b08e070` on four A100 SXM4 40 GB cards (ABBA + BAAB),
+combined fit and core calls decreased in both orders, 151 → 134 ms and
+255 → 240 ms. Full times were 1.405 → 1.367 s and 2.646 → 2.626 s.
+Ala8 wall changed by +0.1% and −0.7% by order. All four-card energies
+and shielding tensors were identical across builds. Both the overlap
+and preceding comparison passed 43 NCCL and 13 peer regression cases.
+
+| System | 1 GPU | 2 GPUs | 4 GPUs | 4× speedup vs fastest single sample | Excluding creation on both sides, medians |
+|---|---:|---:|---:|---:|---:|
+| Ala4 | 4.758 s | 2.343 s | 1.367 s | 3.34× | 3.40× |
+| Ala8 | 11.263 s | 5.242 s | 2.626 s | 4.25× | 4.06× |
+
+Two samples each on one and two cards. One-card Ala4 creation took 12
+and 400 ms. Ala8's one-card SCF alone took 4.94 s versus about 4.15 s
+on 80 GB devices; the high ratio does not generalize. On Ala4, the
+18 SCF evaluations scaled 2.020 → 0.505 s, whereas DIIS and orbital
+updates still took 55 ms at either count. The full workflow is not at
+90% four-card efficiency on this smaller case. Same-build rank changes
+were at most 7.01e-11 Ha, 0.000275 ppm isotropic and 0.000865 ppm per
+tensor component. Both peptides took 18 SCF cycles and ten CG steps.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

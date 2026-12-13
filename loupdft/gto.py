@@ -193,7 +193,7 @@ class DensityFit:
 
     def __init__(self, mol, auxmol, arena_gib=None, lindep=1e-9, grid_gib=1.0,
                  fit_method=None, ldf_rdom=None, ldf_pcut=None, omega=0.0, compress=0.0, *, gpus=None, _profile=None,
-                 _require_stored=False, _prepare_giao=False):
+                 _require_stored=False, _prepare_giao=False, _prepare_core=False):
         import ctypes
 
         from ._lib import check, lib
@@ -345,15 +345,20 @@ class DensityFit:
                          and compress <= 0.0 and self.omega == 0.0)
         built = False
         self._fused_giao = False
+        self._prepared_core = None
         if device_factor:
-            accepted = ctypes.c_int()
+            accepted, prepared = ctypes.c_int(), ctypes.c_int()
             args = (self._h, _ptr(m), ctypes.c_double(lindep), ctypes.byref(accepted))
-            if distributed and _prepare_giao and os.environ.get("LOUPDFT_GTO_FUSE_GIAO") == "1":
-                prepared = ctypes.c_int()
+            fuse = distributed and _prepare_giao and os.environ.get("LOUPDFT_GTO_FUSE_GIAO") == "1"
+            if distributed and _prepare_core:
+                self._prepared_core = np.empty((8, self.nao, self.nao))
+                check(lib().ldft_gto_build_cholesky_core(*args, ctypes.byref(prepared) if fuse else None,
+                                                        *self._core_args(self._prepared_core)))
+            elif fuse:
                 check(lib().ldft_gto_build_cholesky_giao(*args, ctypes.byref(prepared)))
-                self._fused_giao = bool(prepared.value)
             else:
                 check(lib().ldft_gto_build_cholesky(*args))
+            self._fused_giao = bool(prepared.value)
             built = bool(accepted.value)
         else:
             check(lib().ldft_gto_metric(self._h, _ptr(m)))
@@ -446,14 +451,20 @@ class DensityFit:
         return (self.fit_method == "dense" and not self.direct and not self.work_host
                 and self.b_device_cols == self.naux)
 
+    def _core_args(self, out):
+        centres = np.ascontiguousarray(self.mol.atom_coords(), dtype=float)
+        charges = np.ascontiguousarray(self.mol.atom_charges(), dtype=float)
+        return len(charges), _ptr(centres), _ptr(charges), _ptr(out)
+
     def _core_giao(self):
         """S, H and their three field derivatives for an all-electron point-charge fit."""
         from ._lib import check, lib
 
-        centres = np.ascontiguousarray(self.mol.atom_coords(), dtype=float)
-        charges = np.ascontiguousarray(self.mol.atom_charges(), dtype=float)
+        if self._prepared_core is not None:
+            out, self._prepared_core = self._prepared_core, None
+            return out
         out = np.empty((8, self.nao, self.nao))
-        check(lib().ldft_gto_core_giao(self._h, len(charges), _ptr(centres), _ptr(charges), _ptr(out)))
+        check(lib().ldft_gto_core_giao(self._h, *self._core_args(out)))
         return out
 
     def defer_j(self, dm):

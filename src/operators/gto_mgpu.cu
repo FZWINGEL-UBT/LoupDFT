@@ -669,19 +669,28 @@ bool GtoMgpu::reserve_dipoles() {
   return false;
 }
 
-bool GtoMgpu::build_cholesky(double* out, double lindep, int* prepared) {
+bool GtoMgpu::build_cholesky(double* out, double lindep, int* prepared, const CoreGiao* core) {
   const int n = naux(), g = ngpu();
   auto& root = *ranks_[0];
   Device& dev = *root.dev;
   LDFT_REQUIRE(!root.w_sub, "gto mgpu: Cholesky build requires a fresh fit");
-  threads_->run([&](int r) {
-    auto& rk = *ranks_[r];
-    rk.w_sub = rk.dev->arena().alloc<double>(i64(n) * rk.nloc);
-  });
+  root.w_sub = dev.arena().alloc<double>(i64(n) * root.nloc);
   {
     ArenaScope scope(dev.arena());
     double* w = dev.arena().alloc<double>(i64(n) * n);
-    if (!auxiliary_metric(dev, root.orb, root.aux, root.rys, 0.0, out, nullptr, lindep, w)) return false;
+    // The metric needs only the root. Give the other devices disjoint
+    // core rows; even a rejected factorization leaves all eight matrices valid.
+    bool accepted = false;
+    threads_->run([&](int r) {
+      auto& rk = *ranks_[r];
+      if (!r) {
+        accepted = auxiliary_metric(dev, root.orb, root.aux, root.rys, 0.0, out, nullptr, lindep, w);
+      } else {
+        rk.w_sub = rk.dev->arena().alloc<double>(i64(n) * rk.nloc);
+        if (core) core->integrate(*rk.dev, rk.orb, rk.rys, r - 1, g - 1);
+      }
+    });
+    if (!accepted) return false;
 
     // Scatter interleaved rows of W before the first collective. One root
     // stream orders packing and peer copies, so NCCL can still start in

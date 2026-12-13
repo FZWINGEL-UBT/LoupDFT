@@ -797,19 +797,35 @@ int ldft_gto_vxc_giao_project(ldft_gto* g, int kind, double xs, double cs, const
   return vxc_giao(g, kind, xs, cs, x, x, nocc, out, true);
 }
 
+static gto::CoreGiao core_task(ldft_gto* g, int natm, const double* centres, const double* charges, double* out) {
+  LDFT_REQUIRE(g && natm > 0 && centres && charges && out, "gto: invalid GIAO core arguments");
+  LDFT_REQUIRE(g->mgpu || g->df, "gto: GIAO core requires dense DF");
+  for (int a = 0; a < natm; ++a) {
+    const double z = charges[a];
+    LDFT_REQUIRE(std::isfinite(z) && z > 0 && z == std::trunc(z), "gto: invalid nuclear charge at atom " << a);
+    for (int k = 0; k < 3; ++k)
+      LDFT_REQUIRE(std::isfinite(centres[3LL * a + k]), "gto: invalid nuclear centre at atom " << a);
+  }
+  gto::CoreGiao task{natm, 0, centres, charges, out};
+  for (const auto& s : g->orb.shells) task.lmax = std::max(task.lmax, s.l);
+  LDFT_REQUIRE(task.lmax <= 3, "gto: GIAO core supports orbital l <= 3");
+  return task;
+}
+
+int ldft_gto_build_cholesky_core(ldft_gto* g, double* out, double lindep, int* accepted, int* prepared,
+                                int natm, const double* centres, const double* charges, double* core) {
+  return ldft::guarded([&] {
+    const auto task = core_task(g, natm, centres, charges, core);
+    LDFT_REQUIRE(g->mgpu && out && accepted, "gto: concurrent core and metric require distributed DF");
+    OnGpu bind(g->ordinal);
+    if (prepared) *prepared = 0;
+    *accepted = g->mgpu->build_cholesky(out, lindep, prepared, &task);
+  });
+}
+
 int ldft_gto_core_giao(ldft_gto* g, int natm, const double* centres, const double* charges, double* out) {
   return ldft::guarded([&] {
-    LDFT_REQUIRE(g && natm > 0 && centres && charges && out, "gto: invalid GIAO core arguments");
-    LDFT_REQUIRE(g->mgpu || g->df, "gto: GIAO core requires dense DF");
-    for (int a = 0; a < natm; ++a) {
-      const double z = charges[a];
-      LDFT_REQUIRE(std::isfinite(z) && z > 0 && z == std::trunc(z), "gto: invalid nuclear charge at atom " << a);
-      for (int k = 0; k < 3; ++k)
-        LDFT_REQUIRE(std::isfinite(centres[3LL * a + k]), "gto: invalid nuclear centre at atom " << a);
-    }
-    gto::CoreGiao task{natm, 0, centres, charges, out};
-    for (const auto& s : g->orb.shells) task.lmax = std::max(task.lmax, s.l);
-    LDFT_REQUIRE(task.lmax <= 3, "gto: GIAO core supports orbital l <= 3");
+    const auto task = core_task(g, natm, centres, charges, out);
     OnGpu bind(g->ordinal);
     if (g->mgpu) g->mgpu->core_giao(task);
     else task.integrate(*g->dev, g->df->orbital_basis(), g->df->rys(), 0, 1);

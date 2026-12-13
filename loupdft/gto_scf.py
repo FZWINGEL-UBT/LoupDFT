@@ -304,7 +304,7 @@ class NativeRKS:
         def build_fit():
             return DensityFit(mol, self.auxmol, fit_method=fm, ldf_rdom=self.ldf_rdom,
                               ldf_pcut=self.ldf_pcut, gpus=self.gpus, _profile=self._auto_profile(),
-                              _prepare_giao=self._purpose == "nmr")
+                              _prepare_giao=self._purpose == "nmr", _prepare_core=device_core and len(self.gpus) >= 3)
 
         # The CPU normally hides the one-electron terms behind DF and magnetic JK.
         # With enough ranks the field derivative instead outlasts the GPU work.

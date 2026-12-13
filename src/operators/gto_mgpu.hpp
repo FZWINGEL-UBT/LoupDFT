@@ -45,7 +45,7 @@ class GtoMgpu {
   void rank_layout(int rank, int* gpu, int* fitted, int* raw, int* grid, int* cosx) const;
 
   bool metric(double* out, double* w = nullptr, double lindep = 0);
-  bool build_cholesky(double* out, double lindep, int* prepared = nullptr);
+  bool build_cholesky(double* out, double lindep, int* prepared = nullptr, const CoreGiao* core = nullptr);
   void build(const double* w);
 
   void set_exchange_single(bool on);

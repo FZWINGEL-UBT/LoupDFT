@@ -236,9 +236,14 @@ def test_giao_joint_fit_ragged_and_repeated(lindep, monkeypatch):
     monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
     monkeypatch.setenv("LOUPDFT_GTO_RAW_CMAX", "48")
     mol, aux = _mol_and_aux(ALA_SYM, ALA_POS, basis="sto-3g")
-    fit = DensityFit(mol, aux, lindep=lindep, gpus=G3, _prepare_giao=True)
+    fit = DensityFit(mol, aux, lindep=lindep, gpus=G3, _prepare_giao=True, _prepare_core=True)
     ref = DensityFit(mol, aux, lindep=lindep, gpus=G3)
     assert fit._fused_giao == (lindep == 1e-9)
+    # The metric can reject the Cholesky factor after the other ranks start.
+    # Both the overlapping result and a fresh evaluation must cover all eight fields.
+    expected = ref._core_giao()
+    for _ in range(2):
+        np.testing.assert_allclose(fit._core_giao(), expected, atol=1e-11, rtol=1e-11)
     rng = np.random.default_rng(38)
     for _ in range(2):
         co = np.asfortranarray(rng.normal(size=(mol.nao, 4)) / np.sqrt(mol.nao))
