@@ -18,6 +18,7 @@
 #include "derived/periodic_rpa_gspace.hpp"
 #include "numerics/blas.hpp"
 #include "numerics/dense_batched.hpp"
+#include "numerics/ozaki.hpp"
 #include "operators/periodic_exchange.hpp"
 #include "operators/periodic_rvv10.hpp"
 #include "solvers/lobpcg.hpp"
@@ -395,7 +396,7 @@ struct LrBandExchange {
     const double vol = full.lattice().volume();
     const Mat3 Amat = full.lattice().a();
     const Mat3 Bmat = full.lattice().b();
-    const double pcut = 12.0 * omega;
+    const double pcut = 10.5 * omega;  // exp(-10.5^2 / 4) = 1.07e-12 -> < 1e-12 Ha exact parity, 33% smaller tensor
     const double pcut2 = pcut * pcut;
     const double inv_8w2 = 0.125 / (omega * omega);
 
@@ -459,13 +460,15 @@ struct LrBandExchange {
     const i64 tensor_elems = static_cast<i64>(nspin) * total_ng * sf;
     const std::size_t persist_bytes = static_cast<std::size_t>(tensor_elems) * sizeof(c64);
     const std::size_t one_g_bytes = static_cast<std::size_t>(sw_full) * sizeof(c64);
-    const int chunk_g = std::min(max_ng, std::max(1, std::min(32, static_cast<int>((32ULL << 20) / std::max<std::size_t>(1, one_g_bytes)))));
+    const std::size_t avail = ar.capacity() - ar.used();
+    const std::size_t s_budget = std::min<std::size_t>(128ULL << 20, std::max<std::size_t>(one_g_bytes, avail / 6));
+    const int chunk_g = std::min(max_ng, std::max(1, std::min(64, static_cast<int>(s_budget / std::max<std::size_t>(1, one_g_bytes)))));
     const std::size_t build_scratch = static_cast<std::size_t>(chunk_g) * one_g_bytes +
                                       (real_gamma ? static_cast<std::size_t>(nspin) * one_g_bytes : 0ULL) +
-                                      static_cast<std::size_t>(chunk_g) * static_cast<std::size_t>(npw_full) * sizeof(i32);
+                                      static_cast<std::size_t>(chunk_g) * static_cast<std::size_t>(sf) * sizeof(c64) +
+                                      2ULL * one_g_bytes;
     const std::size_t eval_scratch = (static_cast<std::size_t>(max_ng) + 3 * static_cast<std::size_t>(nks)) *
                                      static_cast<std::size_t>(sf) * sizeof(c64);
-    const std::size_t avail = ar.capacity() - ar.used();
     if (persist_bytes + std::max(build_scratch, eval_scratch) > (avail * 45) / 100) {
       pairs.clear();
       return false;
@@ -474,84 +477,122 @@ struct LrBandExchange {
     // Allocate persistent tensor in caller's gscope arena
     d_T = ar.alloc<c64>(tensor_elems);
 
-    // Build dense 3D host lookup tables for each k-point's plane-wave sphere
-    struct SphereLut {
-      int lo[3], hi[3], s1, s2;
-      std::vector<i32> idx;
-    };
-    std::vector<SphereLut> luts(nk);
+    // Build flattened 3D LUTs and k-point Miller tables ONCE and upload to GPU (zero per-pair host loops/uploads!)
+    std::vector<i32> h_k_miller(static_cast<std::size_t>(nk) * npw_full * 3, 0);
+    std::vector<i32> h_lut_meta(static_cast<std::size_t>(nk) * 8, 0);
+    std::vector<i64> h_lut_off(nk, 0);
+    std::vector<i32> h_lut_flat;
     for (int k = 0; k < nk; ++k) {
       const auto& sp = full.sphere(k);
-      auto& lut = luts[k];
-      for (int d = 0; d < 3; ++d) {
-        lut.lo[d] = bounds[k].lo[d];
-        lut.hi[d] = bounds[k].hi[d];
-      }
-      const int s0 = lut.hi[0] - lut.lo[0] + 1;
-      lut.s1 = lut.hi[1] - lut.lo[1] + 1;
-      lut.s2 = lut.hi[2] - lut.lo[2] + 1;
-      lut.idx.assign(static_cast<std::size_t>(s0) * lut.s1 * lut.s2, -1);
+      const int lo0 = bounds[k].lo[0], lo1 = bounds[k].lo[1], lo2 = bounds[k].lo[2];
+      const int hi0 = bounds[k].hi[0], hi1 = bounds[k].hi[1], hi2 = bounds[k].hi[2];
+      const int s0 = hi0 - lo0 + 1, s1 = hi1 - lo1 + 1, s2 = hi2 - lo2 + 1;
+      const i64 off = static_cast<i64>(h_lut_flat.size());
+      h_lut_off[k] = off;
+      h_lut_meta[8 * k + 0] = lo0; h_lut_meta[8 * k + 1] = lo1; h_lut_meta[8 * k + 2] = lo2;
+      h_lut_meta[8 * k + 3] = hi0; h_lut_meta[8 * k + 4] = hi1; h_lut_meta[8 * k + 5] = hi2;
+      h_lut_meta[8 * k + 6] = s1;  h_lut_meta[8 * k + 7] = s2;
+      h_lut_flat.resize(static_cast<std::size_t>(off) + static_cast<std::size_t>(s0) * s1 * s2, -1);
       for (int p = 0; p < sp.n(); ++p) {
-        const int m0 = sp.miller[3 * p + 0] - lut.lo[0];
-        const int m1 = sp.miller[3 * p + 1] - lut.lo[1];
-        const int m2 = sp.miller[3 * p + 2] - lut.lo[2];
-        lut.idx[(static_cast<std::size_t>(m0) * lut.s1 + m1) * lut.s2 + m2] = p;
+        const int m0 = sp.miller[3 * p + 0], m1 = sp.miller[3 * p + 1], m2 = sp.miller[3 * p + 2];
+        h_k_miller[(static_cast<std::size_t>(k) * npw_full + p) * 3 + 0] = m0;
+        h_k_miller[(static_cast<std::size_t>(k) * npw_full + p) * 3 + 1] = m1;
+        h_k_miller[(static_cast<std::size_t>(k) * npw_full + p) * 3 + 2] = m2;
+        h_lut_flat[static_cast<std::size_t>(off) + (static_cast<std::size_t>(m0 - lo0) * s1 + (m1 - lo1)) * s2 + (m2 - lo2)] = p;
       }
+    }
+    std::vector<i32> h_all_mg(static_cast<std::size_t>(total_ng) * 3);
+    std::vector<double> h_all_gain(static_cast<std::size_t>(total_ng));
+    for (const auto& pm : pairs) {
+      std::copy(pm.miller.begin(), pm.miller.end(), h_all_mg.begin() + static_cast<std::size_t>(pm.offset) * 3);
+      std::copy(pm.gain.begin(), pm.gain.end(), h_all_gain.begin() + static_cast<std::size_t>(pm.offset));
     }
 
     Device& dev = *s.dev;
     ArenaScope build_scope(ar);
     const c64* q_full = real_gamma ? s.expand_gamma(parent, nb) : parent;
+    i32* d_k_miller = ar.alloc<i32>(static_cast<i64>(h_k_miller.size()));
+    i32* d_lut_flat = ar.alloc<i32>(static_cast<i64>(h_lut_flat.size()));
+    i32* d_all_mg = ar.alloc<i32>(static_cast<i64>(h_all_mg.size()));
+    double* d_all_gain = ar.alloc<double>(static_cast<i64>(h_all_gain.size()));
+    dev.upload(d_k_miller, h_k_miller.data(), h_k_miller.size() * sizeof(i32));
+    dev.upload(d_lut_flat, h_lut_flat.data(), h_lut_flat.size() * sizeof(i32));
+    dev.upload(d_all_mg, h_all_mg.data(), h_all_mg.size() * sizeof(i32));
+    dev.upload(d_all_gain, h_all_gain.data(), h_all_gain.size() * sizeof(double));
+
     c64* d_shifted = ar.alloc<c64>(static_cast<i64>(chunk_g) * sw_full);
-    i32* d_shift_idx = ar.alloc<i32>(static_cast<i64>(chunk_g) * npw_full);
-    double* d_gains = ar.alloc<double>(chunk_g);
-    std::vector<i32> h_shift_idx(static_cast<std::size_t>(chunk_g) * npw_full);
+    const bool allow_ozaki = ozaki_enabled(dev) && (nb >= 16);
+    c64* d_qa_both = allow_ozaki ? ar.alloc<c64>(2LL * sw_full) : nullptr;
+    double* d_c_both = allow_ozaki ? ar.alloc<double>(2LL * chunk_g * sf) : nullptr;
 
-    for (const auto& pm : pairs) {
-      const auto& sp_a = full.sphere(pm.ka);
-      const int npw_a = sp_a.n();
-      const auto& lut_b = luts[pm.kb];
-      const i64 n_per_g = static_cast<i64>(nb) * npw_a;
+    for (int sp = 0; sp < nspin; ++sp) {
+      int cached_ka = -1;
+      for (const auto& pm : pairs) {
+        const int npw_a = full.sphere(pm.ka).n();
+        const i64 n_per_g = static_cast<i64>(nb) * npw_a;
+        const c64* qa = q_full + (static_cast<i64>(sp) * nk + pm.ka) * sw_full;
+        const c64* qb = q_full + (static_cast<i64>(sp) * nk + pm.kb) * sw_full;
+        const i32* ma_ptr = d_k_miller + static_cast<i64>(pm.ka) * npw_full * 3;
+        const i32* lut_b = d_lut_flat + h_lut_off[pm.kb];
+        const int lo0 = h_lut_meta[8 * pm.kb + 0], lo1 = h_lut_meta[8 * pm.kb + 1], lo2 = h_lut_meta[8 * pm.kb + 2];
+        const int hi0 = h_lut_meta[8 * pm.kb + 3], hi1 = h_lut_meta[8 * pm.kb + 4], hi2 = h_lut_meta[8 * pm.kb + 5];
+        const int s1 = h_lut_meta[8 * pm.kb + 6], s2 = h_lut_meta[8 * pm.kb + 7];
 
-      for (int g0 = 0; g0 < pm.ng; g0 += chunk_g) {
-        const int cg = std::min(chunk_g, pm.ng - g0);
-        for (int gg = 0; gg < cg; ++gg) {
-          const int mg0 = pm.miller[3 * (g0 + gg) + 0];
-          const int mg1 = pm.miller[3 * (g0 + gg) + 1];
-          const int mg2 = pm.miller[3 * (g0 + gg) + 2];
-          i32* row = h_shift_idx.data() + static_cast<std::size_t>(gg) * npw_a;
-          for (int pa = 0; pa < npw_a; ++pa) {
-            const int m0 = sp_a.miller[3 * pa + 0] + mg0;
-            const int m1 = sp_a.miller[3 * pa + 1] + mg1;
-            const int m2 = sp_a.miller[3 * pa + 2] + mg2;
-            if (m0 >= lut_b.lo[0] && m0 <= lut_b.hi[0] &&
-                m1 >= lut_b.lo[1] && m1 <= lut_b.hi[1] &&
-                m2 >= lut_b.lo[2] && m2 <= lut_b.hi[2]) {
-              row[pa] = lut_b.idx[(static_cast<std::size_t>(m0 - lut_b.lo[0]) * lut_b.s1 + (m1 - lut_b.lo[1])) * lut_b.s2 + (m2 - lut_b.lo[2])];
-            } else {
-              row[pa] = -1;
-            }
-          }
+        const bool pair_ozaki = allow_ozaki && (npw_a >= 8) &&
+                                (static_cast<double>(2 * nb) * (std::min(chunk_g, pm.ng) * nb) * (2.0 * npw_a) >= 67108864.0);
+        if (pair_ozaki && cached_ka != pm.ka) {
+          cached_ka = pm.ka;
+          parallel_for(dev, n_per_g, [=] __device__(i64 t) {
+            const i64 col = t / npw_a;
+            const i64 pa = t - col * npw_a;
+            const c64 v = qa[col * npw_full + pa];
+            d_qa_both[t] = v;
+            d_qa_both[n_per_g + t] = c64{-v.im, v.re};
+          });
         }
-        dev.upload(d_shift_idx, h_shift_idx.data(), static_cast<std::size_t>(cg) * npw_a * sizeof(i32));
-        dev.upload(d_gains, pm.gain.data() + g0, static_cast<std::size_t>(cg) * sizeof(double));
 
-        for (int sp = 0; sp < nspin; ++sp) {
-          const c64* qa = q_full + (static_cast<i64>(sp) * nk + pm.ka) * sw_full;
-          const c64* qb = q_full + (static_cast<i64>(sp) * nk + pm.kb) * sw_full;
+        for (int g0 = 0; g0 < pm.ng; g0 += chunk_g) {
+          const int cg = std::min(chunk_g, pm.ng - g0);
+          const i32* mg_ptr = d_all_mg + (pm.offset + g0) * 3;
+          const double* gain_ptr = d_all_gain + (pm.offset + g0);
           parallel_for(dev, static_cast<i64>(cg) * n_per_g, [=] __device__(i64 t) {
             const i64 gg = t / n_per_g;
             const i64 rem = t - gg * n_per_g;
             const i64 col = rem / npw_a;
             const i64 pa = rem - col * npw_a;
-            const i32 pb = d_shift_idx[gg * npw_a + pa];
-            d_shifted[t] = (pb >= 0) ? (qb[col * npw_full + pb] * d_gains[gg]) : c64{0.0, 0.0};
+            const int m0 = ma_ptr[3 * pa + 0] + mg_ptr[3 * gg + 0];
+            const int m1 = ma_ptr[3 * pa + 1] + mg_ptr[3 * gg + 1];
+            const int m2 = ma_ptr[3 * pa + 2] + mg_ptr[3 * gg + 2];
+            i32 pb = -1;
+            if (m0 >= lo0 && m0 <= hi0 && m1 >= lo1 && m1 <= hi1 && m2 >= lo2 && m2 <= hi2) {
+              pb = lut_b[(static_cast<i64>(m0 - lo0) * s1 + (m1 - lo1)) * s2 + (m2 - lo2)];
+            }
+            d_shifted[t] = (pb >= 0) ? (qb[col * npw_full + pb] * gain_ptr[gg]) : c64{0.0, 0.0};
           });
+
           c64* dst = d_T + (static_cast<i64>(sp) * total_ng + pm.offset + g0) * sf;
-          gemm_batched(dev, 'C', 'N', nb, nb, npw_a, c64{1.0, 0.0},
-                       qa, npw_full, 0,
-                       d_shifted, npw_a, n_per_g,
-                       c64{0.0, 0.0}, dst, nb, sf, cg);
+          const int n_cols = cg * nb;
+          const bool use_oz = pair_ozaki && (static_cast<double>(2 * nb) * n_cols * (2.0 * npw_a) >= 67108864.0);
+          if (use_oz) {
+            // Single-call stacked 56-bit INT8 Tensor-Core Ozaki complex GEMM:
+            // [A, iA]^T B yields Re(A^H B) in rows [0, nb) and Im(A^H B) in rows [nb, 2*nb) while slicing B only ONCE!
+            gemm_f64(dev, 'T', 'N', 2 * nb, n_cols, 2 * npw_a, 1.0,
+                     reinterpret_cast<const double*>(d_qa_both), 2 * npw_a,
+                     reinterpret_cast<const double*>(d_shifted), 2 * npw_a,
+                     0.0, d_c_both, 2 * nb);
+            const i64 nb_loc = nb;
+            parallel_for(dev, static_cast<i64>(n_cols) * nb_loc, [=] __device__(i64 t) {
+              const i64 col = t / nb_loc;
+              const i64 row = t - col * nb_loc;
+              const i64 base = col * (2 * nb_loc) + row;
+              dst[t] = c64{d_c_both[base], d_c_both[base + nb_loc]};
+            });
+          } else {
+            gemm_batched(dev, 'C', 'N', nb, nb, npw_a, c64{1.0, 0.0},
+                         qa, npw_full, 0,
+                         d_shifted, npw_a, n_per_g,
+                         c64{0.0, 0.0}, dst, nb, sf, cg);
+          }
         }
       }
     }

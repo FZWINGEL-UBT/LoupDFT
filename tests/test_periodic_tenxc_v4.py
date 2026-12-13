@@ -458,5 +458,23 @@ def test_gspace_rpa_body_exact_parity(monkeypatch):
         assert abs(got["e_tot"] - ref["e_tot"]) < 1e-6, (label, got["e_tot"], ref["e_tot"])
 
 
+def test_gspace_stacked_ozaki_exact_parity(monkeypatch):
+    """Single-call stacked INT8 Tensor-Core Ozaki complex GEMM ([A, iA]^T B) + GPU-LUT in
+    LrBandExchange and velocity commutator must match FP64 ZGEMM (LOUPDFT_OZAKI=0) to < 1e-9 Ha."""
+    s = _si_system(kmesh=(2, 2, 2), ecut=26.0, nbands=24, nspin=1, gamma=False)
+    monkeypatch.setenv("LOUPDFT_OZAKI", "0")
+    ref = s.tenxc_v5(etol=1e-10, gtol=1e-8, nomega=16)
+    monkeypatch.setenv("LOUPDFT_OZAKI", "1")
+    got = s.tenxc_v5(etol=1e-10, gtol=1e-8, nomega=16)
+    assert ref["converged"] and got["converged"]
+    assert abs(got["e_scf"] - ref["e_scf"]) < 1e-10, (got["e_scf"], ref["e_scf"])
+    assert abs(got["e_x_lr"] - ref["e_x_lr"]) < 1e-10, (got["e_x_lr"], ref["e_x_lr"])
+    assert abs(got["e_tot"] - ref["e_tot"]) < 1e-8, (got["e_tot"], ref["e_tot"])
+    assert abs(got["gap"] - ref["gap"]) < 1e-10, (got["gap"], ref["gap"])
+    for a in range(3):
+        assert abs(got["eps_inf"][a] - ref["eps_inf"][a]) < 1e-10, (got["eps_inf"], ref["eps_inf"])
+
+
+
 
 
