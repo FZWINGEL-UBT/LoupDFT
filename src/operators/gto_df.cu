@@ -391,9 +391,9 @@ __global__ void mirror_fields(T* fields, int n, int nt) {
   }
 }
 
-void giao_fields(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, int p0, int pb, int c0,
-                 const double* cart, i64 component_stride, const double* centres, const double* cfit,
-                 double* vj, double* fields, bool f32, const int* row_index) {
+static void giao_fields(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, int p0, int pb, int c0,
+                        const double* cart, i64 component_stride, const double* centres, const double* cfit,
+                        double* vj, double* fields, bool f32, const int* row_index) {
   const int ns = orb.nsph, nc = orb.ncart;
   const int *ao = orb.sph_off, *ar = orb.sph_row;
   const double* av = orb.sph_val;
@@ -1376,6 +1376,76 @@ void giao_potential(Device& dev, int n, double hybrid, double* j, const double* 
   });
 }
 
+GiaoPanel::GiaoPanel(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, int cmax,
+                     const double* co, int nocc, const double* centres, const double* cfit, const int* row_index)
+    : dev_(dev), orb_(orb), aux_(aux), co_(co), centres_(centres), cfit_(cfit), row_index_(row_index), nocc_(nocc) {
+  if (!nocc) return;  // A J-only response needs no occupied factors or field storage.
+  auto& ar = dev.arena();
+  const i64 nn = i64(orb.nsph) * orb.nsph, no = i64(orb.nsph) * nocc;
+  const char* mode = std::getenv("LOUPDFT_GIAO_F32");
+  const bool f32 = mode ? std::atoi(mode) != 0 : kGiaoF32Default;
+  const auto words = [f32](i64 elements) { return f32 ? (elements + 1) / 2 : elements; };
+  fields_ = ar.alloc<double>(words(3 * nn * cmax));
+  gt_ = ar.alloc<double>(words(no * cmax));
+  // Once the first G^T Co has launched, its input slice can hold every
+  // permuted product on the same stream. Never touch the two later axes.
+  // Unprojected callers can pass more factors than there are orbitals.
+  gc_ = no <= nn ? fields_ : ar.alloc<double>(words(no * cmax));
+  if (f32) {
+    cof_ = ar.alloc<float>(no);
+    bpf_ = ar.alloc<float>(no * cmax);
+    vkf_ = ar.alloc<float>(nn);
+    cast_d2f(dev, no, co, cof_);
+  }
+}
+
+// G_P is skew: G_P^T Co = -G_P Co. Keep occupied columns contiguous
+// within each P for the K reduction; regrouping by orbital shifts FP32 sums.
+template <class T>
+void giao_factor(Device& dev, int ns, int nocc, int pb, const T* gt, T* gc) {
+  const i64 no = i64(ns) * nocc, rows = i64(ns) * pb;
+  parallel_for(dev, no * pb, [=] __device__(i64 i) {
+    const i64 m = i % ns, o = (i / ns) % nocc, p = i / no;
+    gc[i] = -gt[m + p * ns + o * rows];
+  });
+}
+
+void GiaoPanel::add(int p0, int pb, int c0, const double* cart, i64 component_stride, const double* bco,
+                    double* vj, double* vk, PhaseTimer* timer) const {
+  const int ns = orb_.nsph, nocc = nocc_;
+  const i64 nn = i64(ns) * ns, rows = i64(ns) * pb;
+  if (cof_) cast_d2f(dev_, rows * nocc, bco, bpf_);
+  if (timer) timer->mark("bcp_panel");
+  giao_fields(dev_, orb_, aux_, p0, pb, c0, cart, component_stride, centres_, cfit_, vj, fields_, cof_ != nullptr,
+              row_index_);
+  if (timer) timer->mark("fields_j");
+  if (!nocc) return;
+  for (int axis = 0; axis < 3; ++axis) {
+    const i64 offset = axis * nn * pb;
+    double* out = vk + axis * nn;
+    if (cof_) {
+      const float* gs = reinterpret_cast<const float*>(fields_) + offset;
+      float* gt = reinterpret_cast<float*>(gt_);
+      float* gc = reinterpret_cast<float*>(gc_);
+      gemm_batched(dev_, 'T', 'N', static_cast<int>(rows), nocc, ns, 1.0f, gs, ns, 0, cof_, ns, 0, 0.0f, gt,
+                   static_cast<int>(rows), 0, 1);
+      giao_factor(dev_, ns, nocc, pb, gt, gc);
+      if (timer) timer->mark("c_gc");
+      float* k = vkf_;
+      gemm_batched(dev_, 'N', 'T', ns, ns, nocc * pb, 2.0f, gc, ns, 0, bpf_, ns, 0, 0.0f, k, ns, 0, 1);
+      parallel_for(dev_, nn, [=] __device__(i64 i) { out[i] += static_cast<double>(k[i]); });
+      if (timer) timer->mark("c_vk");
+    } else {
+      gemm(dev_, 'T', 'N', static_cast<int>(rows), nocc, ns, 1.0, fields_ + offset, ns, co_, ns, 0.0, gt_,
+           static_cast<int>(rows));
+      giao_factor(dev_, ns, nocc, pb, gt_, gc_);
+      if (timer) timer->mark("c_gc");
+      gemm(dev_, 'N', 'T', ns, ns, nocc * pb, 2.0, gc_, ns, bco, ns, 1.0, out, ns);
+      if (timer) timer->mark("c_vk");
+    }
+  }
+}
+
 void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj,
                     double* vk, bool reuse_right, std::optional<double> hybrid, const double* c_ext_far) {
   LDFT_REQUIRE(!reuse_right || (exchange_in_core() && naux_eff_ == aux_.nsph && by_ && by_cols_ == nocc &&
@@ -1491,19 +1561,7 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
   const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * room / per_c)));
   double* bslot = bch.p ? ar.alloc<double>(sbc * cmax) : nullptr;
   double* x = ar.alloc<double>(3 * sxc * cmax);
-  double* gc = do_k ? ar.alloc<double>(sbc * cmax) : nullptr;
-  double* gt = do_k ? ar.alloc<double>(sbc * cmax) : nullptr;  // -g_P Co: [n + p nao + o nao pb]
-  // FP32 contraction (g_P Co and the K product): ~1e-7 relative per product, one-shot (no refinement)
-  const char* f32e = std::getenv("LOUPDFT_GIAO_F32");
-  const bool f32 = do_k && (f32e ? std::atoi(f32e) != 0 : kGiaoF32Default);
-  float* cof = f32 ? ar.alloc<float>(sbc) : nullptr;
-  double* fields = do_k ? ar.alloc<double>(f32 ? (3 * nn * cmax + 1) / 2 : 3 * nn * cmax) : nullptr;
-  float* bpf = f32 ? ar.alloc<float>(sbc * cmax) : nullptr;  // the block of BC' in FP32
-  float* vkf = f32 ? ar.alloc<float>(nn) : nullptr;
-  if (f32) {
-    const double* cd = co;
-    parallel_for(dev_, sbc, [=] __device__(i64 i) { cof[i] = static_cast<float>(cd[i]); });
-  }
+  GiaoPanel panel(dev_, orb_, aux_, cmax, co, do_k ? nocc : 0, rn, cfit, row_index_);
   const int nraw = orb_.nshell;
   TripleBlocks triples(dev_, orb_h_, aux_h_, pairs_, kSmallLR, giao_skip);
   Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(triples.np) * max_block_shells(cmax));
@@ -1540,50 +1598,8 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
                                  static_cast<std::size_t>(sbc) * pb * sizeof(double), gpuMemcpyHostToDevice,
                                  dev_.stream()));
       bblk = bch.p ? bslot : bcp + static_cast<i64>(p0) * sbc;
-      if (f32) {
-        const double* bsrc = bblk;
-        parallel_for(dev_, sbc * pb, [=] __device__(i64 i) { bpf[i] = static_cast<float>(bsrc[i]); });
-      }
     }
-    pt.mark("bcp_panel");
-    giao_fields(dev_, orb_, aux_, p0, pb, c0, x, sblk, rn, cfit, vj, fields, f32, row_index_);
-    pt.mark("fields_j");
-    for (int xx = 0; do_k && xx < 3; ++xx) {
-      const i64 offset = xx * nn * pb;
-      // g_P is antisymmetric in (m, n): g_P^T Co = -g_P Co, all P of the block in one tall product
-      // (rows (n, p)): gt[n + p nao + o nao pb]
-      const i64 rows = static_cast<i64>(ns) * pb;
-      if (f32) {
-        float* gtf = reinterpret_cast<float*>(gt);
-        float* gcf = reinterpret_cast<float*>(gc);
-        const float* gsf = reinterpret_cast<const float*>(fields) + offset;
-        gemm_batched(dev_, 'T', 'N', static_cast<int>(rows), nocc, ns, 1.0f, gsf, ns, 0, cof, ns, 0, 0.0f, gtf,
-                     static_cast<int>(rows), 0, 1);
-        parallel_for(dev_, sbc * pb, [=] __device__(i64 i) {
-          const i64 m = i % ns, o = (i / ns) % nocc, q = i / sbc;
-          gcf[i] = -gtf[m + q * ns + o * rows];
-        });
-        pt.mark("c_gc");
-        gemm_batched(dev_, 'N', 'T', ns, ns, nocc * pb, 2.0f, gcf, ns, 0, bpf, ns, 0, 0.0f, vkf, ns, 0, 1);
-        double* vkx = vk + static_cast<i64>(xx) * nn;
-        parallel_for(dev_, nn, [=] __device__(i64 i) { vkx[i] += static_cast<double>(vkf[i]); });
-        pt.mark("c_vk");
-      } else {
-        gemm(dev_, 'T', 'N', static_cast<int>(rows), nocc, ns, 1.0, fields + offset, ns, co, ns, 0.0, gt, static_cast<int>(rows));
-        {
-          const double* tt = gt;
-          double* cc = gc;
-          parallel_for(dev_, sbc * pb, [=] __device__(i64 i) {  // i = m + o ns + p ns nocc
-            const i64 m = i % ns, o = (i / ns) % nocc, q = i / sbc;
-            cc[i] = -tt[m + q * ns + o * rows];
-          });
-        }
-        pt.mark("c_gc");
-        gemm(dev_, 'N', 'T', ns, ns, nocc * pb, 2.0, gc, ns, bblk, ns, 1.0,
-             vk + static_cast<i64>(xx) * nn, ns);
-        pt.mark("c_vk");
-      }
-    }
+    panel.add(p0, pb, c0, x, sblk, bblk, vj, vk, &pt);
     pt.mark("contract");
     s0 = s1;
   }

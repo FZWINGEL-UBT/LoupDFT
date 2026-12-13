@@ -27,7 +27,6 @@
 namespace ldft::gto {
 namespace {
 
-constexpr bool kGiaoF32Default = true;
 constexpr double kUnpackBytes = 1024.0 * 1024.0 * 1024.0;
 
 inline int ncart_of(int l) { return (l + 1) * (l + 2) / 2; }
@@ -53,14 +52,6 @@ void pack_block_into(Device& dev, const double* full, int ns, i64 np, int pb, do
   });
 }
 
-void cast_d2f(Device& dev, i64 n, const double* src, float* dst) {
-  parallel_for(dev, n, [=] __device__(i64 i) { dst[i] = static_cast<float>(src[i]); });
-}
-
-void add_f2d(Device& dev, i64 n, const float* src, double* dst) {
-  parallel_for(dev, n, [=] __device__(i64 i) { dst[i] += static_cast<double>(src[i]); });
-}
-
 enum class SkewInput { Raw, Projected };
 
 void giao_perm_bco(Device& dev, int ns, int nocc, int pb, const double* bcb, double* dst) {
@@ -68,15 +59,6 @@ void giao_perm_bco(Device& dev, int ns, int nocc, int pb, const double* bcb, dou
   parallel_for(dev, sbc * pb, [=] __device__(i64 i) {
     const i64 m = i % ns, o = (i / ns) % nocc, p = i / sbc;
     dst[i] = bcb[m + p * ns + o * rows];
-  });
-}
-
-template <class Real>
-void giao_neg_perm(Device& dev, int ns, int nocc, int pb, const Real* gt, Real* gc) {
-  const i64 sbc = static_cast<i64>(ns) * nocc, rows = static_cast<i64>(ns) * pb;
-  parallel_for(dev, sbc * pb, [=] __device__(i64 i) {
-    const i64 m = i % ns, o = (i / ns) % nocc, q = i / sbc;
-    gc[i] = -gt[m + q * ns + o * rows];
   });
 }
 
@@ -678,7 +660,7 @@ void GtoMgpu::build_fit(const double* w, const std::vector<int>& rows) {
 
   struct RawBlock {
     int s0, s1, c0, cb, q0, qb;
-    i64 offset = 0, padding = 0;
+    i64 offset = 0, padding = 0, shift = 0;
   };
   std::vector<std::vector<RawBlock>> sched(g);
   int max_cb = 1, max_qb = 1, max_shells = 1;
@@ -737,13 +719,31 @@ void GtoMgpu::build_fit(const double* w, const std::vector<int>& rows) {
     packed_count = std::max(packed_count, offset);
   }
 
+  // The final gather has no next integral slab to hide it. If the short
+  // last round fits in the Cartesian buffer, gather there while applying
+  // the preceding packed panel. Decide for the whole team, including any
+  // idle sources. Both rounds must be gathers (no nested broadcasts).
+  const i64 slab = sxc * max_cb;
+  bool overlap_tail = vendor_gather && nrounds >= 2 && !segments.back().empty() && !segments[nrounds - 2].empty();
+  if (overlap_tail) {
+    for (auto& blocks : sched) {
+      if (blocks.size() < nrounds) continue;
+      RawBlock& blk = blocks.back();
+      const i64 used = sxc * blk.cb, length = nr * blk.qb;
+      // Pack past the last live input. The subsequent copy back to the
+      // gather slot must be disjoint; its padding is written last.
+      if (blk.offset < used) blk.shift = std::max(used - blk.offset, length);
+      if (blk.offset + length + std::max(blk.shift, blk.padding) > slab) overlap_tail = false;
+    }
+  }
+
   threads_->run([&](int r) {
     GtoMgpuRank& rk = *ranks_[r];
     Device& dev = *rk.dev;
     auto& ar = dev.arena();
     ArenaScope sc(ar);
     const int* active = upload_fit_rows(dev, ns, rows, rk.row_index);
-    double* cartesian = ar.alloc<double>(sxc * max_cb);
+    double* cartesian = ar.alloc<double>(slab);
     double* packed = ar.alloc<double>(packed_count);
     TripleBlocks triples(dev, orb_h_, aux_h_, pairs_, rk.dipoles ? kSmallLR : kSmallL, false);
     Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(triples.np) * max_shells);
@@ -768,27 +768,21 @@ void GtoMgpu::build_fit(const double* w, const std::vector<int>& rows) {
       coulomb_3c(dev, rk.orb.shells, rk.orb.exps, rk.orb.coefs, rk.rys, d_tr, nt,
                    cartesian - blk.c0 * sxc, 1, nco, sxc, false, nsmall, 0.0, triples.compact, cache);
     };
-    for (std::size_t round = 0; round < nrounds; ++round) {
+    auto pack = [&](std::size_t round, double* buffer) {
+      if (round >= sched[r].size()) return;
+      const RawBlock& blk = sched[r][round];
+      double* dest = buffer + blk.offset;
+      const i64 shift = buffer == cartesian ? blk.shift : 0;
+      pack_3c(dev, rk.orb, rk.aux, blk.q0, blk.qb, blk.c0, cartesian, dest + shift, active, nr);
+      if (shift) dev.copy(dest, dest + shift, nr * blk.qb * sizeof(double));
+      if (blk.padding) dev.zero(dest + nr * blk.qb, blk.padding * sizeof(double));
+    };
+    auto apply = [&](std::size_t round, double* buffer) {
       const bool gather = !segments[round].empty();
-      // Once packed, the Cartesian slab and triple list are free. Produce
-      // the next slab during this transfer, without another packed buffer
-      // or any change to block boundaries and summation order.
-      if (!round || segments[round - 1].empty()) evaluate(round);
-      if (round < sched[r].size()) {
-        const RawBlock& blk = sched[r][round];
-        pack_3c(dev, rk.orb, rk.aux, blk.q0, blk.qb, blk.c0, cartesian, packed + blk.offset, active, nr);
-        if (blk.padding) dev.zero(packed + blk.offset + nr * blk.qb, blk.padding * sizeof(double));
-      }
-      if (gather) {
-        if (round + 1 < nrounds)
-          rk.comm->allgather_device(packed, segments[round], [&] { evaluate(round + 1); });
-        else
-          rk.comm->allgather_device(packed, segments[round]);
-      }
       for (int src = 0; src < g; ++src) {
         if (round >= sched[src].size()) continue;
         const RawBlock& blk = sched[src][round];
-        double* ptr = packed + (gather ? blk.offset : (r == src ? 0 : slot));
+        double* ptr = buffer + (gather ? blk.offset : (r == src ? 0 : slot));
         if (!gather) rk.comm->broadcast_device(ptr, nr * blk.qb, src);
         const int j0 = rk.first_fitted(blk.q0);
         if (j0 < rk.nloc) {
@@ -799,6 +793,24 @@ void GtoMgpu::build_fit(const double* w, const std::vector<int>& rows) {
                rk.b + static_cast<i64>(j0) * nr, static_cast<int>(nr));
         }
       }
+    };
+    for (std::size_t round = 0; round < nrounds; ++round) {
+      if (!round || segments[round - 1].empty()) evaluate(round);
+      pack(round, packed);
+      if (!segments[round].empty()) {
+        // Once packed, reuse the Cartesian slab and triple list immediately.
+        if (round + 1 < nrounds)
+          rk.comm->allgather_device(packed, segments[round], [&] { evaluate(round + 1); });
+        else
+          rk.comm->allgather_device(packed, segments[round]);
+      }
+      if (overlap_tail && round + 2 == nrounds) {
+        pack(round + 1, cartesian);
+        rk.comm->allgather_device(cartesian, segments.back(), [&] { apply(round, packed); });
+        apply(round + 1, cartesian);
+        break;
+      }
+      apply(round, packed);
     }
     dev.sync();
   });
@@ -1120,8 +1132,6 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
   LDFT_REQUIRE(nocc > 0 && nocc <= ns, "gto mgpu: invalid occupied column count");
   const char* gs_env = std::getenv("LOUPDFT_GIAO_SKIP_ONE_CENTER");
   const bool giao_skip = !(gs_env && std::string(gs_env) == "0");
-  const char* f32e = std::getenv("LOUPDFT_GIAO_F32");
-  const bool f32 = f32e ? std::atoi(f32e) != 0 : kGiaoF32Default;
   const bool reuse_by = by_cols_ == nocc && !right_y_.empty() && std::equal(right_y_.begin(), right_y_.end(), co);
   int max_nraw = 1;
   for (int r = 0; r < g; ++r) max_nraw = std::max(max_nraw, q_last_[r] - q_first_[r]);
@@ -1254,13 +1264,7 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
                            sizeof(Triple) * static_cast<double>(pairs_.size());
       const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * static_cast<double>(room) / per_c)));
       double* x = rk.dipoles ? nullptr : ar.alloc<double>(3 * sxc * cmax);
-      double* fields = ar.alloc<double>(f32 ? (3 * nn * cmax + 1) / 2 : 3 * nn * cmax);
-      double* gc = ar.alloc<double>(sbc * cmax);
-      double* gt = ar.alloc<double>(sbc * cmax);
-      float* cof = f32 ? ar.alloc<float>(sbc) : nullptr;
-      float* bpf = f32 ? ar.alloc<float>(sbc * cmax) : nullptr;
-      float* vkf = f32 ? ar.alloc<float>(nn) : nullptr;
-      if (f32) cast_d2f(dev, sbc, dco, cof);
+      GiaoPanel panel(dev, rk.orb, rk.aux, cmax, dco, nocc, rn, cfit, rk.row_index);
 
       std::optional<TripleBlocks> triples;
       Triple* d_tr = nullptr;
@@ -1299,27 +1303,7 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
         }
         const int p0 = aux_sph_off_[s0], pb = aux_sph_off_[s1] - p0;
         const double* bblk = bcp_mine + static_cast<i64>(p0 - my_q0) * sbc;
-        if (f32) cast_d2f(dev, sbc * pb, bblk, bpf);
-        giao_fields(dev, rk.orb, rk.aux, p0, pb, c0, x, sblk, rn, cfit, dvj, fields, f32, rk.row_index);
-        for (int xx = 0; xx < 3; ++xx) {
-          const i64 offset = xx * nn * pb;
-          const i64 rows = static_cast<i64>(ns) * pb;
-          if (f32) {
-            float* gtf = reinterpret_cast<float*>(gt);
-            float* gcf = reinterpret_cast<float*>(gc);
-            const float* gsf = reinterpret_cast<const float*>(fields) + offset;
-            gemm_batched(dev, 'T', 'N', static_cast<int>(rows), nocc, ns, 1.0f, gsf, ns, 0, cof, ns, 0, 0.0f, gtf,
-                         static_cast<int>(rows), 0, 1);
-            giao_neg_perm(dev, ns, nocc, pb, gtf, gcf);
-            gemm_batched(dev, 'N', 'T', ns, ns, nocc * pb, 2.0f, gcf, ns, 0, bpf, ns, 0, 0.0f, vkf, ns, 0, 1);
-            add_f2d(dev, nn, vkf, dvk + static_cast<i64>(xx) * nn);
-          } else {
-            gemm(dev, 'T', 'N', static_cast<int>(rows), nocc, ns, 1.0, fields + offset, ns, dco, ns, 0.0, gt,
-                 static_cast<int>(rows));
-            giao_neg_perm(dev, ns, nocc, pb, gt, gc);
-            gemm(dev, 'N', 'T', ns, ns, nocc * pb, 2.0, gc, ns, bblk, ns, 1.0, dvk + static_cast<i64>(xx) * nn, ns);
-          }
-        }
+        panel.add(p0, pb, c0, x, sblk, bblk, dvj, dvk);
         s0 = s1;
       }
     }

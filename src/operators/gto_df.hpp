@@ -23,6 +23,10 @@
 #include "core/device.hpp"
 #include "numerics/gto_coulomb.hpp"
 
+namespace ldft {
+class PhaseTimer;
+}
+
 namespace ldft::gto {
 
 struct NuclearShielding;
@@ -333,12 +337,24 @@ void pack_3c(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux
 void antisymmetrize_exchange(Device& dev, int n, int nset, double* k);
 // Three column-major blocks: j -= hybrid/2 * (raw_k - raw_k^T).
 void giao_potential(Device& dev, int n, double hybrid, double* j, const double* raw_k);
-// Transform packed lower Cartesian dipoles into three skew field panels. Contract J in FP64;
-// fields holds 3 * nao² * pb floats (f32) or doubles, separate from the input.
-// Omit vj and cfit for K alone, or fields for J alone.
-// With a fit map, screened Cartesian pairs need not be initialized.
-void giao_fields(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, int p0, int pb, int c0,
-                 const double* cart, i64 component_stride, const double* centres, const double* cfit,
-                 double* vj, double* fields, bool f32, const int* row_index = nullptr);
+
+// Reusable magnetic J/K panel in the caller's arena. Accumulate all three
+// field axes in double; the final skew subtraction is after the last block.
+class GiaoPanel {
+ public:
+  GiaoPanel(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, int cmax,
+            const double* co, int nocc, const double* centres, const double* cfit, const int* row_index);
+  void add(int p0, int pb, int c0, const double* cart, i64 component_stride, const double* bco,
+           double* vj, double* vk, PhaseTimer* timer = nullptr) const;
+
+ private:
+  Device& dev_;
+  const GtoDf::DevBasis &orb_, &aux_;
+  const double *co_, *centres_, *cfit_;
+  const int* row_index_;
+  int nocc_;
+  double *fields_ = nullptr, *gt_ = nullptr, *gc_ = nullptr;
+  float *cof_ = nullptr, *bpf_ = nullptr, *vkf_ = nullptr;
+};
 
 }  // namespace ldft::gto

@@ -11,6 +11,10 @@
 
 namespace ldft::gto {
 
+inline void cast_d2f(Device& dev, i64 n, const double* src, float* dst) {
+  parallel_for(dev, n, [=] __device__(i64 i) { dst[i] = static_cast<float>(src[i]); });
+}
+
 __host__ __device__ inline i64 pair_index(i64 m, i64 n, i64 ns) {
   if (m < n) {
     const i64 t = m;
