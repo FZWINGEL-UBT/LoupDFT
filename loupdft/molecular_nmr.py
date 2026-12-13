@@ -1142,7 +1142,7 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
             from .tenxc import TenXC
             want_corr = (
                 key_xc == "tenxc-full"
-                or (key_xc in ("tenxc", "tenxc_v4") and mol.spin == 0 and solvent is None and embedding is None)
+                or (key_xc in ("tenxc", "tenxc_v4") and mol.spin == 0)
             )
             cur_resp = False if want_corr else (key_xc != "tenxc-nocurrent")
             opts = dict(conv_tol=conv_tol, conv_tol_grad=1e-7)
