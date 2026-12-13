@@ -30,10 +30,10 @@ constexpr int kWarps = 2;  // per block
 constexpr int kG = (kMaxLPair + 1) * (kMaxLAux + 1);  // G(e, f) of one axis
 constexpr int kI = 49 * (kMaxLAux + 1);               // I(a, b, f) of one axis: (la + 1)(lb + 1) <= 49
 
-LDFT_HD inline int ncart(int l) { return (l + 1) * (l + 2) / 2; }
+LDFT_HD constexpr int ncart(int l) { return (l + 1) * (l + 2) / 2; }
 
 // Exponents (i, j, k) of Cartesian component m of shell l (i descending, then j).
-LDFT_HD inline void cart_powers(int l, int m, int& i, int& j, int& k) {
+LDFT_HD constexpr void cart_powers(int l, int m, int& i, int& j, int& k) {
   int ii = l;
   while (m > l - ii) {
     m -= l - ii + 1;
@@ -72,6 +72,37 @@ struct Outs {
   double* p[4];
 };
 
+// The low-L kernel traverses identical Cartesian powers for every root
+// and contraction. Six bits per axis: four for the vertical-table offset
+// at b=0, two for the number of transfers. Grouped triples share a lookup.
+struct SmallPowers {
+  static constexpr int limit = 3, width = small_max_elements(limit);
+  int code[4][4][4][width];
+
+  static constexpr SmallPowers make(int raise) {
+    SmallPowers tab{};
+    for (int a = 0; a <= limit; ++a)
+      for (int b = 0; b + a <= limit; ++b)
+        for (int c = 0; c + b + a <= limit; ++c) {
+          int el = 0;
+          for (int ia = 0; ia < ncart(a); ++ia)
+            for (int ib = 0; ib < ncart(b); ++ib)
+              for (int ic = 0; ic < ncart(c); ++ic) {
+                int pa[3], pb[3], pc[3];
+                cart_powers(a, ia, pa[0], pa[1], pa[2]);
+                cart_powers(b, ib, pb[0], pb[1], pb[2]);
+                cart_powers(c, ic, pc[0], pc[1], pc[2]);
+                int packed = 0;
+                for (int x = 0; x < 3; ++x)
+                  packed |= (pa[x] + (a + b + raise + 1) * pc[x] + 16 * pb[x]) << (6 * x);
+                tab.code[a][b][c][el++] = packed;
+              }
+        }
+    return tab;
+  }
+};
+__device__ __constant__ SmallPowers small_powers[2] = {SmallPowers::make(0), SmallPowers::make(1)};
+
 // Same descending-k transfer as the general loop. With b <= 4 (including the dipole raise),
 // the coefficients of d^3 and d^4 are just {1, 4} and {1}; no binomial divisions are needed.
 LDFT_HD inline double compact_hrr(const double* g, int b, double d) {
@@ -102,7 +133,11 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
   constexpr int kGSize = kCompact ? (kPair + 1) * (kCompactLAux + 1) : kG;
   constexpr int kISize = kCompact ? (kCompactLOrb + 1) * (kCompactLOrb + 1 + int(kR)) * (kCompactLAux + 1) : kI;
   __shared__ double sh_rw[kWarps][2 * kRoots];
-  __shared__ double sh_g[kWarps][3][kGSize];
+  // For the compact shell range an entire (root,axis) table fits per
+  // warp. Use an odd pitch to spread simultaneous FP64 writes over banks.
+  constexpr int kBatch = kCompact ? kRoots : 1;
+  static_assert(!kCompact || 3 * kBatch <= 32);
+  __shared__ double sh_g[kWarps][kBatch][3][kCompact ? (kGSize | 1) : kGSize];
   __shared__ double sh_i[kWarps][3][kISize];
   const int wib = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int t = blockIdx.x * kWarps + wib;
@@ -165,33 +200,35 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
             if (lane < 2 * nr) rw[lane] = rys_value(rys, nr, T, lane);
             sync32();
             for (int r = 0; r < nr; ++r) {
-              const double u = use_erf ? (rw[r] * theta) : rw[r];
-              if (lane < 3) {  // vertical recurrence of axis `lane`
-                const int x = lane;
-              const double b00 = 0.5 * u / (p + q), b10 = 0.5 * (1.0 - rho * u / p) / p,
-                           b01 = 0.5 * (1.0 - rho * u / q) / q;
-              const double c00 = PA[x] - rho / p * u * PC[x], c00p = rho / q * u * PC[x];
-              double* g = G[x];
-              g[0] = x == 0 ? rw[nr + r] * pref : 1.0;
-              if (E >= 1) g[1] = c00 * g[0];
-              for (int e = 1; e < E; ++e) g[e + 1] = c00 * g[e] + e * b10 * g[e - 1];
-              for (int f = 0; f < lc; ++f) {
-                const double* cur = g + ldg * f;
-                const double* prv = g + ldg * (f - 1);
-                double* nxt = g + ldg * (f + 1);
-                for (int e = 0; e <= E; ++e) {
-                  double v = c00p * cur[e];
-                  if (f) v += f * b01 * prv[e];
-                  if (e) v += e * b00 * cur[e - 1];
-                  nxt[e] = v;
+              // Each root needs only three independent vertical recurrences.
+              // Build them together; contract in the original root order.
+              if ((!kCompact || r == 0) && lane < (kCompact ? 3 * nr : 3)) {
+                const int root = kCompact ? lane / 3 : r, x = kCompact ? lane % 3 : lane;
+                const double u = use_erf ? (rw[root] * theta) : rw[root];
+                const double b00 = 0.5 * u / (p + q), b10 = 0.5 * (1.0 - rho * u / p) / p,
+                             b01 = 0.5 * (1.0 - rho * u / q) / q;
+                const double c00 = PA[x] - rho / p * u * PC[x], c00p = rho / q * u * PC[x];
+                double* g = G[kCompact ? root : 0][x];
+                g[0] = x == 0 ? rw[nr + root] * pref : 1.0;
+                if (E >= 1) g[1] = c00 * g[0];
+                for (int e = 1; e < E; ++e) g[e + 1] = c00 * g[e] + e * b10 * g[e - 1];
+                for (int f = 0; f < lc; ++f) {
+                  const double* cur = g + ldg * f;
+                  const double* prv = g + ldg * (f - 1);
+                  double* nxt = g + ldg * (f + 1);
+                  for (int e = 0; e <= E; ++e) {
+                    double v = c00p * cur[e];
+                    if (f) v += f * b01 * prv[e];
+                    if (e) v += e * b00 * cur[e - 1];
+                    nxt[e] = v;
+                  }
                 }
               }
-            }
             sync32();
             for (int k = lane; k < 3 * ni; k += 32) {  // transfer to b
               const int x = k / ni, j = k % ni;
               const int a = j % sa1, b = (j / sa1) % (lbt + 1), f = j / sab;
-              const double* g = G[x] + ldg * f + a;
+              const double* g = G[kCompact ? r : 0][x] + ldg * f + a;
               const double d = AB[x];
               if constexpr (kCompact) {
                 I[x][j] = compact_hrr(g, b, d);
@@ -268,6 +305,8 @@ __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shel
 #pragma unroll
     for (int e = 0; e < kMaxEl; ++e) acc[o][e] = 0.0;
   const int ldg = E + 1;
+  static_assert(kL <= SmallPowers::limit && kGSize <= 16);
+  const int* offsets = small_powers[int(kR)].code[la][lb][lc];
   double G[3][kGSize];
   for (int ia_ = 0; ia_ < A.nprim; ++ia_)
     for (int ib_ = 0; ib_ < B.nprim; ++ib_) {
@@ -313,34 +352,21 @@ __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shel
                 g[e + ldg * (f + 1)] = v;
               }
           }
+          for (int el = 0; el < nel; ++el) {
+            const int packed = offsets[el];
+            double v[3], vr[3];
 #pragma unroll
-          for (int el = 0; el < kMaxEl; ++el) {
-            if (el >= nel) break;
-            const int ic = el % nc, ib = (el / nc) % nb, ia = el / (nc * nb);
-            int pa[3], pb[3], pc[3];
-            cart_powers(la, ia, pa[0], pa[1], pa[2]);
-            cart_powers(lb, ib, pb[0], pb[1], pb[2]);
-            cart_powers(lc, ic, pc[0], pc[1], pc[2]);
-            double v[3], vr[3];  // I(a, b, f) and I(a, b + 1, f) per axis
             for (int x = 0; x < 3; ++x) {
-              const double* g = G[x] + ldg * pc[x] + pa[x];
-              const double d = AB[x];
-              // I(a, b) = sum_k binom(b, k) d^(b - k) G(a + k); I(a, b + 1) = I(a + 1, b) + d I(a, b)
-              double s = 0.0, s1 = 0.0, binom = 1.0, pw = 1.0;
-              for (int kk = pb[x]; kk >= 0; --kk) {
-                s += binom * pw * g[kk];
-                if (kR) s1 += binom * pw * g[kk + 1];
-                binom = binom * kk / (pb[x] - kk + 1);
-                pw *= d;
-              }
-              v[x] = s;
-              vr[x] = s1 + d * s;
+              const int code = packed >> (6 * x), b = (code >> 4) & 3;
+              const double* g = G[x] + (code & 15);
+              v[x] = compact_hrr(g, b, AB[x]);
+              if constexpr (kR) vr[x] = compact_hrr(g + 1, b, AB[x]) + AB[x] * v[x];
             }
             acc[0][el] += v[0] * v[1] * v[2];
-            if (kR) {
-              acc[kNo > 1 ? 1 : 0][el] += vr[0] * v[1] * v[2];
-              acc[kNo > 2 ? 2 : 0][el] += v[0] * vr[1] * v[2];
-              acc[kNo > 3 ? 3 : 0][el] += v[0] * v[1] * vr[2];
+            if constexpr (kR) {
+              acc[1][el] += vr[0] * v[1] * v[2];
+              acc[2][el] += v[0] * vr[1] * v[2];
+              acc[3][el] += v[0] * v[1] * vr[2];
             }
           }
         }
