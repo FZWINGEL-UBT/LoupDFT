@@ -5707,6 +5707,54 @@ check gave at most 6.43e-11 Ha/Bohr force and 8.05e-15 Ha/Bohr³ stress
 differences. On three logical ranks, a separate odd-width spin test covers
 the recipient that owns no eigensolve.
 
+### 15.49. A distributed single-spin Ritz matrix and grouped search projections (13 Dec 2026)
+
+The band team can split one matrix in addition to the per-spin owner
+scheme of §15.48. Set `LOUPDFT_MG_RITZ_MIN` to the minimum matrix order.
+This uses NVIDIA's optional [cuSOLVERMg Syevd](https://docs.nvidia.com/cuda/cusolver/index.html#cusolvermgsyevd-deprecated)
+(single process, 1×G block-cyclic grid; deprecated by NVIDIA). Each rank
+extracts its local lower-triangle tiles from the existing upper triangle.
+Only retained columns are exchanged, without tile padding. A grid is reused
+across precision changes. Work arrays are local to the owning GPU. Two
+spins stay concurrent, and k-slices never join a dense team.
+
+The §15.42 transfer-stream pipeline did not pay: on Si216 Γ (2/4 cards)
+SCF time changed by −0.1%/+1.0%, on Si64 spin (two cards) by +0.6%.
+Dropped that version. Instead use the NMR field-packing approach for the
+independent projections of the search metric and Rayleigh–Ritz blocks,
+including the mixed tail. Each GEMM writes into a common buffer, with one
+sum per group instead of up to six. If space is tight on any rank, use
+individual sums. Byte count unchanged; summation order can change.
+
+Matched A100 SXM4 80 GB periodic SCF, same systems and gates as §15.48.
+A = b542a950ac, B = grouped sums, owner dense solves. ABBA then BAAB,
+median SCF (setup through return in parentheses), seconds. Profiles excluded.
+
+| System | GPUs | A | B | SCF saved | Steps A/B | H applications A/B |
+|---|---:|---:|---:|---:|---:|---:|
+| si216_gamma | 4 | 2.557 (2.947) | 2.565 (2.972) | -0.3% | 12 / 12 | 19496 / 19496 |
+| spin | 2 | 0.924 (1.024) | 0.919 (1.017) | 0.6% | 11 / 11 | 12546 / 12546 |
+
+Si216 Γ made 166 Gram reductions (116 individual + 50 grouped), down
+from 275. Si64 spin made 204 (151 + 53), down from 328. Neither case
+shows a consistent wall-time change in both orders. Count savings are
+not byte savings. Single-card B references: 4.211 s and 1.577 s. Two-card
+Si216 Γ B, one reference: 2.525 s. Maximum energy spreads including
+one card: 9.721e-11 Ha on Si216 and 1.60e-11 Ha on Si64 spin.
+
+**Distributed dense screen (not a speedup).** With a 1024 cutoff,
+Si216 Γ took 10.888 s in one four-card profile. The 26 distributed
+solves alone took 8.757 s. The two-card screen reached its time cap;
+rerunning only that case on two A100s with the same binary took 9.564 s
+SCF (24 solves, 6.748 s). Both converged in 11 steps, with final
+orthogonality errors below 8e-15, inside the above energy spread. No
+paired timings on this rejected path. Leave it **off** by default.
+The mixed predictor follows the host LAPACK small-problem promotion to
+double even on the distributed backend. Real and complex 15-band SiO
+passed the same two-card gates, including the step-count check;
+23-band displaced Si8 on four cards vs one stayed within 2.1e-10
+Ha/Bohr on forces and 1e-14 Ha/Bohr³ on stress across the screens.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

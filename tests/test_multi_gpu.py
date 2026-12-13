@@ -401,6 +401,24 @@ def test_two_spin_ritz_problems_on_three_band_ranks(real):
     compare(run(geometry, build, scf), run(geometry, build, scf, gpus=G3))
 
 
+def test_distributed_ritz_refuses_duplicate_devices(monkeypatch):
+    geometry, build, _ = _gamma("sio")
+    monkeypatch.setenv("LOUPDFT_MG_RITZ_MIN", "1")
+    with pytest.raises(LoupDFTError, match="distinct GPUs|requires a CUDA build"):
+        run(geometry, build, {}, gpus="0,0")
+
+
+@pytest.mark.parametrize("real", [0, 1])
+def test_distributed_ritz_odd_width(monkeypatch, real):
+    if not os.environ.get("LOUPDFT_TEST_MG_RITZ"):
+        pytest.skip("needs distinct peer-connected GPUs and cuSOLVERMg")
+    geometry, build, _ = _gamma("sio")
+    build.update(nbands=15, real_gamma=real)
+    reference = run(geometry, build, {})
+    monkeypatch.setenv("LOUPDFT_MG_RITZ_MIN", "1")
+    compare(reference, run(geometry, build, {}, gpus=G2))
+
+
 def test_band_split_is_chosen_for_one_k_point():
     geometry, build, _ = _gamma("sio")
     with System(**geometry, **build, gpus=G2) as s:
@@ -418,6 +436,7 @@ def test_band_split_engages_gram_and_rotation_splits():
         s.scf(**TIGHT)
         prof_on = s.profile()
     assert "wave_gemm: split gram" in prof_on
+    assert "wave_gemm: grouped Gram sum" in prof_on
     assert "wave_gemm: split rotate" in prof_on
     assert "wave_gemm: split rotate partial" in prof_on
     assert "wave_gemm: paired gather" in prof_on
@@ -426,6 +445,7 @@ def test_band_split_engages_gram_and_rotation_splits():
         s.scf(**TIGHT)
         prof_off = s.profile()
     assert "wave_gemm: split gram" not in prof_off
+    assert "wave_gemm: grouped Gram sum" not in prof_off
     assert "wave_gemm: split rotate" not in prof_off
     assert "wave_gemm: split rotate partial" not in prof_off
     assert "wave_gemm: paired gather" not in prof_off

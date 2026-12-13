@@ -45,6 +45,20 @@ void wave_gemm(Device& dev, bool real, char op_a, char op_b, int m, int n, int k
                int lda, i64 stride_a, const Cplx<R>* b, int ldb, i64 stride_b, Cplx<R> beta, Cplx<R>* c, int ldc,
                i64 stride_c, int batch);
 
+// Independent A^H B projections of contiguous batched wave blocks.
+// Each destination can be a different submatrix. No input aliases any output.
+template <class R>
+struct WaveGram {
+  int m, n;
+  const Cplx<R> *a, *b;
+  Cplx<R>* c;
+  int ldc;
+  i64 stride;
+};
+
+template <class R>
+void wave_grams(Device& dev, bool real, int npw, int batch, const WaveGram<R>* jobs, int count);
+
 // One term C = alpha A B + beta C of a sum of rotations, with contiguous wave blocks A[npw x k],
 // C[npw x n] per channel. next_k is the width of the NEXT term accumulating into this same C, or
 // zero for the last term. Until then only the owning rank's columns may be valid: no other reads

@@ -52,6 +52,9 @@ class Comm {
   Device* device() const { return dev_; }
 
   void barrier();
+  // In-process collective. Hold each rank at the call while the primary
+  // thread operates on its pointer and device ordinal, in rank order.
+  void on_primary(void* ptr, const std::function<void(std::vector<void*>&, const std::vector<int>&)>& run);
   // Host data, in place.
   void allreduce(double* v, std::size_t n, Op op = Op::Sum);
   void allreduce(i64* v, std::size_t n, Op op = Op::Sum);

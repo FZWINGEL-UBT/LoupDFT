@@ -259,6 +259,63 @@ void wave_gemm_impl(Device& dev, bool real, char op_a, char op_b, int m, int n, 
 
 }  // namespace
 
+// As for the independent magnetic fields, pack the projected panels
+// together. Write GEMM results directly into one reduction buffer.
+template <class R>
+void wave_grams(Device& dev, bool real, int npw, int batch, const WaveGram<R>* jobs, int count) {
+  using C = Cplx<R>;
+  Comm* team = dev.row_split();
+  auto serial = [&] {
+    for (int j = 0; j < count; ++j) {
+      const auto& p = jobs[j];
+      wave_gemm(dev, real, 'C', 'N', p.m, p.n, npw, C{1, 0}, p.a, npw, i64(npw) * p.m,
+                p.b, npw, i64(npw) * p.n, C{0, 0}, p.c, p.ldc, p.stride, batch);
+    }
+  };
+  if (!team || count < 2 || npw != dev.row_split_rows()) return serial();
+  const int components = real ? 1 : 2;
+  i64 total = 0;
+  for (int j = 0; j < count; ++j) {
+    const i64 elements = i64(jobs[j].m) * jobs[j].n * batch;
+    if (!elements || double(elements) * npw < dev.row_split_min()) return serial();
+    total += elements * components;
+  }
+  auto& ar = dev.arena();
+  if (team->any(ar.capacity() - ar.used() < total * sizeof(R) + 256)) return serial();
+  ScopedTimer timer(dev, "wave_gemm: grouped Gram sum");
+  ArenaScope scope(ar);
+  R* scratch = ar.alloc<R>(total);
+  const int rank = team->rank(), size = team->size();
+  const int first = i64(npw) * rank / size, rows = i64(npw) * (rank + 1) / size - first;
+  R* dst = scratch;
+  for (int j = 0; j < count; ++j) {
+    const auto& p = jobs[j];
+    const i64 sa = i64(npw) * p.m, sb = i64(npw) * p.n, sc = i64(p.m) * p.n;
+    if (real)
+      gemm_batched(dev, 'T', 'N', p.m, p.n, 2 * rows, R(1), reinterpret_cast<const R*>(p.a + first), 2 * npw,
+                   2 * sa, reinterpret_cast<const R*>(p.b + first), 2 * npw, 2 * sb, R(0), dst, p.m, sc, batch);
+    else
+      gemm_batched(dev, 'C', 'N', p.m, p.n, rows, C{1, 0}, p.a + first, npw, sa, p.b + first, npw, sb,
+                   C{0, 0}, reinterpret_cast<C*>(dst), p.m, sc, batch);
+    dst += sc * batch * components;
+  }
+  team->allreduce_device(scratch, total);
+  const R* src = scratch;
+  for (int j = 0; j < count; ++j) {
+    const auto p = jobs[j];
+    const i64 st = i64(p.m) * p.n;
+    parallel_for(dev, batch * st, [=] __device__(i64 i) {
+      const i64 e = i % st;
+      p.c[(i / st) * p.stride + (e / p.m) * p.ldc + e % p.m] =
+          real ? C{src[i], 0} : reinterpret_cast<const C*>(src)[i];
+    });
+    src += st * batch * components;
+  }
+}
+
+template void wave_grams(Device&, bool, int, int, const WaveGram<float>*, int);
+template void wave_grams(Device&, bool, int, int, const WaveGram<double>*, int);
+
 template <class R>
 void wave_project_twice(Device& dev, bool real, int npw, int nbx, int nbw, const Cplx<R>* x, const Cplx<R>* y,
                         Cplx<R>* w, int batch) {

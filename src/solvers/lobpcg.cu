@@ -234,17 +234,18 @@ bool search_metric(Device& dev, bool real, int nks, int na, int npw, bool have_p
   ArenaScope scope(dev.arena());
   Arena& ar = dev.arena();
   const int d = have_p ? 2 * na : na;
-  const i64 s = static_cast<i64>(d) * d, sa = static_cast<i64>(na) * npw, len = s * nks;
+  const i64 s = static_cast<i64>(d) * d, len = s * nks;
   C* sg = ar.alloc<C>(len);
   c64* g = ar.alloc<c64>(len);
   c64* inv = ar.alloc<c64>(len);
   double* scale = ar.alloc<double>(static_cast<i64>(nks) * d);
-  const C one{1, 0}, zero{0, 0};
+  WaveGram<R> jobs[3];
+  int count = 0;
   const C* v[2] = {w, p};
   for (int i = 0; i < d / na; ++i)
     for (int j = i; j < d / na; ++j)
-      wave_gemm(dev, real, 'C', 'N', na, na, npw, one, v[i], npw, sa, v[j], npw, sa, zero,
-                sg + i * na + static_cast<i64>(j) * na * d, d, s, nks);
+      jobs[count++] = {na, na, v[i], v[j], sg + i * na + i64(j) * na * d, d, s};
+  wave_grams(dev, real, npw, nks, jobs, count);
   parallel_for(dev, static_cast<i64>(nks) * d, [=] __device__(i64 i) {
     const double x = sg[(i / d) * s + (i % d) * static_cast<i64>(d + 1)].re;
     scale[i] = x > 1e-50 ? 1.0 / sqrt(x) : 0.0;
@@ -474,7 +475,7 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
   ham_.apply(x_, hx_, nb);
   if constexpr (WithExtra) (*add)(x_, hx_, nb);
   wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, x_, npw, sx, hx_, npw, sx, zero, cc, nb, sg, nks);
-  ritz_pairs(dev_, cc, nb, d_eps_, nks, real, nb, fp32_ritz_);
+  ritz_pairs(dev_, blocks_.distributed_ritz, cc, nb, d_eps_, nks, real, nb, fp32_ritz_);
   wave_rotate_pair(dev_, real, npw, nb, nb, one, x_, hx_, cc, nb, sg, zero, t1_, t2_, nks);
   if (ov) wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sx_, npw, sx, cc, nb, sg, zero, t5_, npw, sx, nks);
   std::swap(x_, t1_);
@@ -621,7 +622,8 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
       const C* hv[3] = {hx_, hw_, hp_};
       const C* sv[3] = {sx_, sw_, sp_};
       const int wd[3] = {nb, na, na}, off[3] = {0, nb, nb + na};
-      const i64 st[3] = {sx, sa, sa};
+      WaveGram<R> projections[6];
+      int count = 0;
       dev_.zero(hs, static_cast<std::size_t>(nks) * sm * sizeof(C));
       // At a fixed Hamiltonian X^H H X is the diagonal of the Ritz values X came with, and X^H H P vanishes
       // for the conjugate directions as projected against X (before any mixing with W): not multiplied out.
@@ -635,9 +637,9 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
             continue;
           }
           if (known && white && a == 0 && b == 2) continue;
-          wave_gemm(dev_, real, 'C', 'N', wd[a], wd[b], npw, one, v[a], npw, st[a], hv[b], npw, st[b], zero,
-                       hs + static_cast<i64>(off[b]) * m + off[a], m, sm, nks);
+          projections[count++] = {wd[a], wd[b], v[a], hv[b], hs + i64(off[b]) * m + off[a], m, sm};
         }
+      wave_grams(dev_, real, npw, nks, projections, count);
       // a column the orthonormalisation removed is zero: keep its (decoupled) Ritz value out of the way
       parallel_for(dev_, static_cast<i64>(nks) * (m - nb), [=] __device__(i64 i) {
         const i64 ks = i / (m - nb);
@@ -648,7 +650,7 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
         }
       });
       if (white) whiten_ritz(dev_, real, nks, nb, ntrial, hs, wu);
-      ritz_pairs(dev_, hs, m, d_w, nks, real, nb, fp32_ritz_);
+      ritz_pairs(dev_, blocks_.distributed_ritz, hs, m, d_w, nks, real, nb, fp32_ritz_);
       if (white) unwhiten_coefficients(dev_, real, nks, nb, ntrial, hs + nb, m, sm, wu);
       // new X and H X from all blocks; new P and H P from W and P only. With conj_reuse_ the new X is
       // X c_x + P_new (P_new = W c_w + P c_p is formed anyway): the products of W and P with the X rows are

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "core/device.hpp"
+#include "numerics/distributed_ritz.hpp"
 #include "operators/hamiltonian.hpp"
 #include "solvers/eigensolver.hpp"
 
@@ -55,6 +56,8 @@ class WaveBlocks {
   WaveBlocks(Device& dev, i64 elements);
   void* block(int i) const { return b_[i]; }
   i64 elements() const { return n_; }
+  // The precision phases share one device grid, not one per step.
+  DistributedRitz distributed_ritz;
 
  private:
   void* b_[kCount];

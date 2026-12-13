@@ -661,7 +661,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
         cx[idx] = c64{low.re, -low.im};
       }
     });
-    ritz_pairs(dev_, cx, nb, d_eps_, nks, real, nb);
+    ritz_pairs(dev_, blocks_.distributed_ritz, cx, nb, d_eps_, nks, real, nb);
     bool split = false;
     if (tail_rot_ >= 2) {
       // near convergence the eigenvectors are the unit matrix up to rotations inside degenerate levels and
@@ -868,15 +868,13 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     const i64 scv = static_cast<i64>(mv) * nb;
     {
       ScopedTimer timer(dev_, "tail: Rayleigh-Ritz blocks (single GEMM)");
-      wave_gemm(dev_, real, 'C', 'N', nb, na, npw, one_s, rs_, npw, sx, w_, npw, sa, zero_s, bs, nb, sb, nks);
-      wave_gemm(dev_, real, 'C', 'N', na, na, npw, one_s, w_, npw, sa, hw_, npw, sa, zero_s, kv, mv, sv, nks);
+      WaveGram<float> jobs[5] = {{nb, na, rs_, w_, bs, nb, sb}, {na, na, w_, hw_, kv, mv, sv}};
       if (have_p) {
-        wave_gemm(dev_, real, 'C', 'N', nb, na, npw, one_s, rs_, npw, sx, p_, npw, sa, zero_s, bs + sga, nb, sb, nks);
-        wave_gemm(dev_, real, 'C', 'N', na, na, npw, one_s, w_, npw, sa, hp_, npw, sa, zero_s,
-                     kv + static_cast<i64>(na) * mv, mv, sv, nks);
-        wave_gemm(dev_, real, 'C', 'N', na, na, npw, one_s, p_, npw, sa, hp_, npw, sa, zero_s,
-                     kv + static_cast<i64>(na) * mv + na, mv, sv, nks);
+        jobs[2] = {nb, na, rs_, p_, bs + sga, nb, sb};
+        jobs[3] = {na, na, w_, hp_, kv + i64(na) * mv, mv, sv};
+        jobs[4] = {na, na, p_, hp_, kv + i64(na) * mv + na, mv, sv};
       }
+      wave_grams(dev_, real, npw, nks, jobs, have_p ? 5 : 2);
     }
     parallel_for(dev_, static_cast<i64>(nks) * sm, [=] __device__(i64 idx) {
       const i64 ks = idx / sm;
@@ -899,7 +897,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       g[idx] = val;
     });
     if (white) mixed_whiten_ritz(dev_, real, nks, nb, mv, g, wu);
-    ritz_pairs(dev_, g, m, nullptr, nks, real, nb, false, tail_eig_);
+    ritz_pairs(dev_, blocks_.distributed_ritz, g, m, nullptr, nks, real, nb, false, tail_eig_);
     parallel_for(dev_, nks * sg, [=] __device__(i64 idx) {
       const i64 ks = idx / sg;
       const int col = static_cast<int>((idx % sg) / nb), row = static_cast<int>((idx % sg) % nb);

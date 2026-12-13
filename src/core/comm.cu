@@ -340,6 +340,15 @@ void Comm::barrier() {
   if (g_->n > 1) rendezvous(*g_, [] {});
 }
 
+void Comm::on_primary(void* ptr, const std::function<void(std::vector<void*>&, const std::vector<int>&)>& run) {
+  g_->slot[rank_] = ptr;
+  barrier();
+  if (rank_ == 0) run(g_->slot, g_->gpu);
+  // A throw on rank zero triggers the rank group's ordinary abort and
+  // wakes every waiter. No slot can be reused before run has returned.
+  barrier();
+}
+
 void Comm::allreduce(double* v, std::size_t n, Op op) { host_reduce(*g_, rank_, v, n, op); }
 void Comm::allreduce(i64* v, std::size_t n, Op op) { host_reduce(*g_, rank_, v, n, op); }
 

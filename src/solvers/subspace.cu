@@ -9,6 +9,7 @@
 #include "core/parallel_for.cuh"
 #include "numerics/blas.hpp"
 #include "numerics/dense_batched.hpp"
+#include "numerics/distributed_ritz.hpp"
 #include "numerics/sketch.hpp"
 
 namespace ldft {
@@ -39,7 +40,8 @@ void demote(Device& dev, const c64* src, Cplx<R>* dst, i64 n) {
 }
 
 template <class R>
-void ritz_pairs(Device& dev, Cplx<R>* a, int n, double* w, int batch, bool real, int keep, bool fp32, int method) {
+void ritz_pairs(Device& dev, DistributedRitz& distributed, Cplx<R>* a, int n, double* w, int batch,
+                bool real, int keep, bool fp32, int method) {
   const i64 nn = i64(n) * n;
   auto solve = [&](Cplx<R>* block, double* values, int count) {
     ArenaScope scope(dev.arena());
@@ -56,7 +58,10 @@ void ritz_pairs(Device& dev, Cplx<R>* a, int n, double* w, int batch, bool real,
   };
 
   Comm* group = dev.row_split();
-  if (!group || batch > group->size() || (n < 256 && dev.row_split_min() != 0)) return solve(a, w, batch);
+  if (!group || batch > group->size()) return solve(a, w, batch);
+  if (batch == 1 && group->size() > 1 && n >= group->size() && distributed.enabled(n))
+    return distributed.solve(dev, a, n, w, real, keep, std::is_same_v<R, float> && real && fp32 && n > 32);
+  if (n < 256 && dev.row_split_min() != 0) return solve(a, w, batch);
 
   // A band team has one k-point, one or two spins. Whole problems,
   // not eigenvalue intervals: degenerate subspaces retain a common
@@ -99,8 +104,8 @@ void ritz_pairs(Device& dev, Cplx<R>* a, int n, double* w, int batch, bool real,
   }
 }
 
-template void ritz_pairs(Device&, c32*, int, double*, int, bool, int, bool, int);
-template void ritz_pairs(Device&, c64*, int, double*, int, bool, int, bool, int);
+template void ritz_pairs(Device&, DistributedRitz&, c32*, int, double*, int, bool, int, bool, int);
+template void ritz_pairs(Device&, DistributedRitz&, c64*, int, double*, int, bool, int, bool, int);
 
 namespace {
 
