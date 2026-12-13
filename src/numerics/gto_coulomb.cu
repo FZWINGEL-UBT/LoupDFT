@@ -141,12 +141,16 @@ LDFT_HD inline double compact_hrr(const double* g, int b, double d) {
 }
 
 // kMode: 0 = full 1/r, 1 = long-range erf(omega r)/r, 2 = short-range erfc(|omega| r)/r = 1/r - erf(|omega| r)/r.
-template <bool kR, int kMode, bool kCompact = false>
+template <bool kR, int kMode, int kCompactSlots = 0>
 __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* shells, const double* exps,
                                                                  const double* coefs, const double* rys,
                                                                  const Triple* triples, int ntriples, Outs outs,
                                                                  i64 sa, i64 sb, i64 sc, bool mirror, double omega2) {
-  constexpr int kPL = kCompact ? 4 : (kR ? 8 : kPerLane);
+  // Each element tile repeats the primitive and root recurrences. Seven
+  // slots cover d-p-f and d-d-d in one pass on slow-FP64 devices. On
+  // fast-FP64 devices four slots leave more warps to hide table latency.
+  constexpr bool kCompact = kCompactSlots != 0;
+  constexpr int kPL = kCompact ? kCompactSlots : (kR ? 8 : kPerLane);
   constexpr int kNo = kR ? 4 : 1;
   constexpr int kPair = 2 * kCompactLOrb + int(kR);
   constexpr int kRoots = kCompact ? (kPair + kCompactLAux) / 2 + 1 : kRysMaxRoots;
@@ -1354,8 +1358,11 @@ void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const doub
   else if (omega < 0.0)
     coulomb_3c_kernel<false, 2><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
         shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, omega2);
+  else if (compact && dev.fp64_ratio() >= 16)
+    coulomb_3c_kernel<false, 0, 7><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, 0.0);
   else if (compact)
-    coulomb_3c_kernel<false, 0, true><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+    coulomb_3c_kernel<false, 0, 4><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
         shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, 0.0);
   else
     coulomb_3c_kernel<false, 0><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
@@ -1393,8 +1400,11 @@ void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const do
   else if (omega < 0.0)
     coulomb_3c_kernel<true, 2><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
         shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, omega2);
+  else if (compact && dev.fp64_ratio() >= 16)
+    coulomb_3c_kernel<true, 0, 7><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, 0.0);
   else if (compact)
-    coulomb_3c_kernel<true, 0, true><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+    coulomb_3c_kernel<true, 0, 4><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
         shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, 0.0);
   else
     coulomb_3c_kernel<true, 0><<<blocks, 32 * kWarps, 0, dev.stream()>>>(

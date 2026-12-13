@@ -5169,6 +5169,30 @@ an extra iteration on both peptides. Padding fitting rows to a multiple
 of 16 saved only 1.05 and 0.59 ms in isolated four-card rank shapes;
 packing the triangular weights alone didn't help. Neither change is used.
 
+### 15.36. Compact three-centre integrals on slow-FP64 GPUs (13 Dec 2026)
+
+For both ordinary and magnetic Coulomb integrals, GPUs with a single/double
+throughput ratio of at least 16 now cover 224 Cartesian products per warp
+instead of 128 in the compact kernel. This fits d-p-f (180) and d-d-d (216)
+in one pass through the primitive and Rys recurrences. The primitive sum
+order, angular limits, small-shell path and general fallback are unchanged.
+
+Against `a0eb252`, single Ada workstation profiles in ABBA / BAAB order
+gave the following synchronized stage medians (ms). These are **not**
+whole shielding times.
+
+| PBE0 | Ordinary integrals, before → after | Magnetic integrals, before → after |
+|---|---:|---:|
+| Ala4/pcSseg-2 | 1147 → 1021 / 1146 → 1026 | 1632 → 1500 / 1636 → 1507 |
+| Ala8/pcSseg-1 | 1317 → 1265 / 1320 → 1265 | 1990 → 1934 / 1991 → 1937 |
+
+Fast-FP64 GPUs retain the four-slot kernel. Forcing seven slots on four
+A100 SXM4 80 GB GPUs changed the Ala4 projected magnetic J/K median from
+202.58 to 201.87 ms but **increased** Ala8 from 353.81 to 360.02 ms,
+losing in both orders on Ala8. One-card Ala8 also regressed. At fixed
+card count the converged energies and every shielding component matched
+exactly on both peptides. No A100 speedup is claimed for this change.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,
