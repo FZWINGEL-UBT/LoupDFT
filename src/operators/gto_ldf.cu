@@ -1429,11 +1429,12 @@ void GtoLdf::giao_jk(const double* co, int nocc, const double* d, const std::vec
   dev_.zero(vk, 3 * nn * sizeof(double));
 
   const std::size_t room = ar.capacity() - ar.used();
-  const double per_c = 8.0 * (3.0 * nco * nco + 4.0 * nn + 2.5 * sbc +
+  const i64 sxc = cart_pairs(nco);
+  const double per_c = 8.0 * (3.0 * sxc + 4.0 * nn + 2.5 * sbc +
                               (bch.p ? 1.0 * sbc : 0.0));
   const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * room / per_c)));
   double* bslot = bch.p ? ar.alloc<double>(sbc * cmax) : nullptr;
-  double* x = ar.alloc<double>(3LL * nco * nco * cmax);
+  double* x = ar.alloc<double>(3 * sxc * cmax);
   double* gc = ar.alloc<double>(sbc * cmax);
   double* gt = ar.alloc<double>(sbc * cmax);
   const char* f32e = std::getenv("LOUPDFT_GIAO_F32");
@@ -1455,14 +1456,12 @@ void GtoLdf::giao_jk(const double* co, int nocc, const double* d, const std::vec
     int s1 = s0, cb = 0;
     while (s1 < aux_.nshell && cb + ncart(aux_h_.shells[s1].l) <= cmax) cb += ncart(aux_h_.shells[s1++].l);
     LDFT_REQUIRE(s1 > s0, "gto_ldf: arena too small for one auxiliary shell (GIAO)");
-    const i64 sxc = static_cast<i64>(nco) * nco;
     const auto [nt, nsmall] = triples.expand(dev_, nraw, s0, s1, d_tr);
     const i64 sblk = sxc * cmax;
     if (giao_skip || j_pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2)
       for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, sxc * cb * sizeof(double));
-    double* const outs[4] = {nullptr, x - c0 * sxc, x + sblk - c0 * sxc, x + 2 * sblk - c0 * sxc};
-    coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, outs, 1, nco, sxc,
-                 true, nsmall, 0.0, triples.compact);
+    coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,
+                 nsmall, 0.0, triples.compact);
     int p0 = 0, p1 = 0;
     for (int s = 0; s < s1; ++s) {
       const int np = 2 * aux_h_.shells[s].l + 1;

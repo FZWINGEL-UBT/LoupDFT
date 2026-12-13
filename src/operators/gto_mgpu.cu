@@ -701,20 +701,32 @@ void GtoMgpu::build(const double* w) {
     Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(triples.np) * max_shells);
     const bool need_zero = pairs_.size() < static_cast<std::size_t>(rk.orb.nshell) * (rk.orb.nshell + 1) / 2;
 
+    auto evaluate = [&](std::size_t round) {
+      if (round >= sched[r].size()) return;
+      const RawBlock& blk = sched[r][round];
+      const auto [nt, nsmall] = triples.expand(dev, rk.orb.nshell, blk.s0, blk.s1, d_tr);
+      if (need_zero) dev.zero(cartesian, static_cast<std::size_t>(sxc) * blk.cb * sizeof(double));
+      // pack_3c reads only lower shell pairs; do not scatter their transposes.
+      coulomb_3c(dev, rk.orb.shells, rk.orb.exps, rk.orb.coefs, rk.rys, d_tr, nt,
+                 cartesian - blk.c0 * sxc, 1, nco, sxc, false, nsmall, 0.0, triples.compact);
+    };
     for (std::size_t round = 0; round < nrounds; ++round) {
       const bool gather = !segments[round].empty();
-      // Phase 1: all ranks evaluate their own 3c Rys block in parallel.
+      // Once packed, the Cartesian slab and triple list are free. Produce
+      // the next slab during this transfer, without another packed buffer
+      // or any change to block boundaries and summation order.
+      if (!round || segments[round - 1].empty()) evaluate(round);
       if (round < sched[r].size()) {
         const RawBlock& blk = sched[r][round];
-        const auto [nt, nsmall] = triples.expand(dev, rk.orb.nshell, blk.s0, blk.s1, d_tr);
-        if (need_zero) dev.zero(cartesian, static_cast<std::size_t>(sxc) * blk.cb * sizeof(double));
-        coulomb_3c(dev, rk.orb.shells, rk.orb.exps, rk.orb.coefs, rk.rys, d_tr, nt,
-                   cartesian - blk.c0 * sxc, 1, nco, sxc, true, nsmall, 0.0, triples.compact);
         pack_3c(dev, rk.orb, rk.aux, blk.q0, blk.qb, blk.c0, cartesian, packed + blk.offset);
         if (blk.padding) dev.zero(packed + blk.offset + np * blk.qb, blk.padding * sizeof(double));
       }
-      // Phase 2: even ranks with no raw block take part. Accumulate B_r in the original source order.
-      if (gather) rk.comm->allgather_device(packed, segments[round]);
+      if (gather) {
+        if (round + 1 < nrounds)
+          rk.comm->allgather_device(packed, segments[round], [&] { evaluate(round + 1); });
+        else
+          rk.comm->allgather_device(packed, segments[round]);
+      }
       for (int src = 0; src < g; ++src) {
         if (round >= sched[src].size()) continue;
         const RawBlock& blk = sched[src][round];
@@ -1117,10 +1129,11 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
       double* rn = ar.alloc<double>(3LL * ns);
       dev.upload(rn, centres.data(), 3LL * ns * sizeof(double));
       const std::size_t room = ar.capacity() - ar.used();
-      const double per_c = 8.0 * (3.0 * nco * nco + 4.0 * nn + 2.5 * sbc) +
+      const i64 sxc = cart_pairs(nco);
+      const double per_c = 8.0 * (3.0 * sxc + 4.0 * nn + 2.5 * sbc) +
                            sizeof(Triple) * static_cast<double>(pairs_.size());
       const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * static_cast<double>(room) / per_c)));
-      double* x = ar.alloc<double>(3LL * nco * nco * cmax);
+      double* x = ar.alloc<double>(3 * sxc * cmax);
       double* fields = ar.alloc<double>(f32 ? (3 * nn * cmax + 1) / 2 : 3 * nn * cmax);
       double* gc = ar.alloc<double>(sbc * cmax);
       double* gt = ar.alloc<double>(sbc * cmax);
@@ -1147,13 +1160,12 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
         int s1 = s0, cb = 0;
         while (s1 < s_last_[r] && cb + ncart_of(aux_h_.shells[s1].l) <= cmax) cb += ncart_of(aux_h_.shells[s1++].l);
         LDFT_REQUIRE(s1 > s0, "gto mgpu: arena too small for one auxiliary shell (GIAO)");
-        const i64 sxc = static_cast<i64>(nco) * nco, sblk = sxc * cmax;
+        const i64 sblk = sxc * cmax;
         const auto [nt, nsmall] = triples.expand(dev, nraw, s0, s1, d_tr);
         if (need_zero)
           for (int o = 0; o < 3; ++o) dev.zero(x + o * sblk, static_cast<std::size_t>(sxc) * cb * sizeof(double));
-        double* const outs[4] = {nullptr, x - c0 * sxc, x + sblk - c0 * sxc, x + 2 * sblk - c0 * sxc};
-        coulomb_3c_r(dev, rk.orb.shells, rk.orb.exps, rk.orb.coefs, rk.rys, d_tr, nt, outs, 1,
-                     nco, sxc, true, nsmall, 0.0, triples.compact);
+        coulomb_3c_r(dev, rk.orb.shells, rk.orb.exps, rk.orb.coefs, rk.rys, d_tr, nt, x, nco, c0,
+                     sblk, nsmall, 0.0, triples.compact);
         const int p0 = aux_sph_off_[s0], pb = aux_sph_off_[s1] - p0;
         const double* bblk = bcp_mine + static_cast<i64>(p0 - my_q0) * sbc;
         if (f32) cast_d2f(dev, sbc * pb, bblk, bpf);
@@ -1181,7 +1193,7 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
       }
     }
 
-    rk.comm->reduce_device(dvj, 3 * nn);
+    rk.reduce_antisymmetric(dvj, 3, SkewInput::Projected);
     rk.reduce_antisymmetric(dvk, 3, SkewInput::Raw);
     if (r == 0) {
       dev.download(vj, dvj, 3 * nn * sizeof(double));

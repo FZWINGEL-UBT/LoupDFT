@@ -81,7 +81,7 @@ def create_mgpu_handle(mol, gpu_list, si, sd, e, c, c2s, ai, ad, ae, ac, a2s, ar
     # Reserve each rank's B, W, right-factor cache and basis, then the largest live scratch phase.
     # Grid chunks and integral blocks are not divisible by G; a rank must fit a whole shell.
     pairs = len(si) * (len(si) + 1) // 2
-    per_c = 8 * (3 * nco**2 + 4 * nn + 3 * sbc) + 12 * pairs
+    per_c = 8 * (3 * nco * (nco + 1) // 2 + 4 * nn + 3 * sbc) + 12 * pairs
     metric = 12 * len(ai)**2 + 8 * (nca**2 + nca * naux + naux**2)
     basis = 8 * (nco * nao + nca * naux + 2 * nn) + (64 << 20)
     # Rank zero holds its final interleaved shard while factoring the full metric.

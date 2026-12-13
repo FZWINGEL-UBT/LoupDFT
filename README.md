@@ -224,11 +224,13 @@ GPUs and with resident SCF on one GPU. Set `LOUPDFT_GTO_GPU_CPHF=0` to use
 host iterations, or `1` to request device iterations independently of SCF.
 Check `parts["timings"]["cphf_gpu"]` from `giao_shielding(mf, return_parts=True)`.
 
-For PBE0/pcSseg-2 with dense fitting, Ala4 took 4.88 s on one A100,
-2.71 s on two and 1.62 s on four. These are warm-process measurements:
-each calculation builds its own fit and grids and runs SCF through the
-final shielding tensor. First-use device and communicator costs are extra.
-See `PLAN.md` §15.21 for the matched baseline, accuracy and size dependence.
+On four A100 SXM4 40 GB GPUs, dense PBE0 shielding took 1.53 s for
+Ala4/pcSseg-2 and 3.02 s for Ala8/pcSseg-1. Median speedups over one GPU
+were 3.48× and 3.86×. Device allocation time varied substantially, especially
+on one card. Each calculation builds a fresh fit and grids and runs SCF
+through the final shielding tensor in a warm process. First-use device and
+communicator costs are extra. See `PLAN.md` §§15.21–22 for one-, two- and
+four-card timings, accuracy and the effect of GPU memory capacity.
 
 Large native hybrid calculations use a short tensor-core predictor on
 eligible NVIDIA GPUs. `LOUPDFT_GTO_SCF_TF32=0` disables it for the coarse

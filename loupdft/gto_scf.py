@@ -6,6 +6,7 @@ and orbital solves on device; the host handles scalar decisions and grid replace
 
 import os
 import time
+from functools import lru_cache
 
 import numpy as np
 
@@ -89,10 +90,32 @@ def _overlap_above(s, cutoff):
     return info == 0
 
 
+@lru_cache(maxsize=96)
+def _minao_atom(symbol):
+    """Only immutable, element-specific ANO data; never cache a molecule or a projection."""
+    from pyscf import gto
+    from pyscf.scf import atom_hf
+
+    # As in pyscf.scf.hf.init_guess_by_minao, use ANOs, not the MINAO alias.
+    # Parsing the full table for each atom type holds the GIL during DF setup.
+    ano = gto.basis.load("ano", symbol)
+    shells, weights = [], []
+    for l in range(4):
+        filled, frac = atom_hf.frac_occ(symbol, l)
+        n = filled + int(frac > 0)
+        if not n:
+            continue
+        if l >= len(ano) or ano[l][0] != l or len(ano[l][1]) <= n:
+            return None
+        shells.append((l, *(tuple(p[:n + 1]) for p in ano[l][1:])))
+        weights.extend(np.repeat(([2.] * filled + [frac])[:n], 2 * l + 1))
+    return tuple(shells), tuple(weights)
+
+
 def _project_minao(mol):
     """Return occupied MINAO factors, or None to use PySCF's general projection."""
     from pyscf import gto
-    from pyscf.scf import atom_hf, hf
+    from pyscf.scf import hf
     from scipy.linalg import cho_factor, cho_solve
 
     # Leave ECP norm restoration, ghosts and super-heavy atoms to PySCF.
@@ -100,25 +123,15 @@ def _project_minao(mol):
     if mol.has_ecp() or mol.cart or np.any((charges < 1) | (charges > 96)):
         return None
 
-    # Match pyscf.scf.hf.init_guess_by_minao: use ANOs, not the MINAO
-    # basis alias. Drop unoccupied contractions before the cross integrals.
     basis, occ = {}, {}
     for i in range(mol.natm):
         label = mol.atom_symbol(i)
         if label in basis:
             continue
-        symbol = mol.atom_pure_symbol(i)
-        ano = gto.basis.load("ano", symbol)
-        basis[label], occ[label] = [], []
-        for l in range(4):
-            filled, frac = atom_hf.frac_occ(symbol, l)
-            n = filled + int(frac > 0)
-            if not n:
-                continue
-            if l >= len(ano) or ano[l][0] != l or len(ano[l][1]) <= n:
-                return None
-            basis[label].append([l, *(p[:n + 1] for p in ano[l][1:])])
-            occ[label].extend(np.repeat(([2.] * filled + [frac])[:n], 2 * l + 1))
+        atom = _minao_atom(mol.atom_pure_symbol(i))
+        if atom is None:
+            return None
+        basis[label], occ[label] = atom
     weights = np.concatenate([occ[mol.atom_symbol(i)] for i in range(mol.natm)])
     if not 0 < weights.size < mol.nao:
         return None

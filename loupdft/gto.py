@@ -169,7 +169,7 @@ def _local_bound(mol, auxmol, radius):
 def _giao_arena(n, aux, occ, nc, lmax, grid):
     # A Cartesian auxiliary shell must fit in 45% of the remaining arena
     # after grid replacement, metric, resident scratch and six outputs.
-    per_cart = 8 * (3 * nc**2 + 4 * n**2 + 3.5 * n * occ)
+    per_cart = 8 * (3 * nc * (nc + 1) // 2 + 4 * n**2 + 3.5 * n * occ)
     scratch = per_cart * ((lmax + 1) * (lmax + 2) // 2) / 0.45
     return 24 * aux**2 + 128 * n**2 + 2 * grid + int(np.ceil(scratch))
 

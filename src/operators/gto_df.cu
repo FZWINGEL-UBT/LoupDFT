@@ -299,7 +299,8 @@ void pack_3c(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux
   const int *ao = orb.sph_off, *ar = orb.sph_row, *off = aux.sph_off + p0, *row = aux.sph_row;
   const double *av = orb.sph_val, *val = aux.sph_val;
   // A pair shares its sparse orbital columns across the whole auxiliary panel.
-  // Compute only the stored triangle, in the same order as the three sph_axis calls.
+  // m >= n needs only lower shell pairs: each transform column stays
+  // inside its shell, and diagonal shell blocks contain both directions.
   parallel_for(dev, nn, [=] __device__(i64 i) {
     const int m = i % ns, n = i / ns;
     if (m < n) return;
@@ -402,6 +403,26 @@ void orb_to_sph(Device& dev, const GtoDf::DevBasis& orb, const double* cart, dou
   sph_axis(dev, orb, 0, ns, 0, 1, static_cast<i64>(ns) * cb, tmp, out);
 }
 
+// Complete g^T = -g in place. A separate tiled transpose keeps both the
+// transform's stores and the mirrored stores contiguous, including edge tiles.
+template <class T>
+__global__ void mirror_fields(T* fields, int n, int nt) {
+  const int a0 = 32 * (blockIdx.x % nt), b0 = 32 * (blockIdx.x / nt);
+  if (a0 < b0) return;
+  __shared__ T tile[32][33];
+  T* g = fields + i64(blockIdx.y) * n * n;
+  const int x = threadIdx.x;
+  for (int y = threadIdx.y; y < 32; y += 8) {
+    const int a = a0 + x, b = b0 + y;
+    if (a < n && a > b) tile[y][x] = g[a + i64(n) * b];
+  }
+  __syncthreads();
+  for (int y = threadIdx.y; y < 32; y += 8) {
+    const int a = a0 + y, b = b0 + x;
+    if (a < n && a > b) g[b + i64(n) * a] = -tile[x][y];
+  }
+}
+
 void giao_fields(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, int p0, int pb, int c0,
                  const double* cart, i64 component_stride, const double* centres, const double* cfit,
                  double* vj, double* fields, bool f32) {
@@ -411,23 +432,28 @@ void giao_fields(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis&
   const int *off = aux.sph_off + p0, *row = aux.sph_row;
   const double* val = aux.sph_val;
   const i64 nn = i64(ns) * ns, field = nn * pb;
-  // One thread owns a spherical pair. Apply the same column-then-row
-  // transform as orb_to_sph, with all three components live in registers.
+  const i64 np = cart_pairs(nc);
+  // Different centres imply different shells, so every Cartesian entry
+  // needed by a lower spherical pair is itself in the stored triangle.
   parallel_for(dev, nn, [=] __device__(i64 i) {
     const int a = i % ns, b = i / ns, m = 3 * a, n = 3 * b;
+    if (a < b) return;
     const int a0 = ao[a], a1 = ao[a + 1], b0 = ao[b], b1 = ao[b + 1];
     const double dx = centres[m] - centres[n], dy = centres[m + 1] - centres[n + 1],
                  dz = centres[m + 2] - centres[n + 2];
+    const bool distinct = dx != 0 || dy != 0 || dz != 0;
     double jx = 0, jy = 0, jz = 0;
     for (int p = 0; p < pb; ++p) {
       double gx = 0, gy = 0, gz = 0;
-      for (int k = off[p]; k < off[p + 1]; ++k) {
-        const double* base = cart + i64(nc) * nc * (row[k] - c0);
+      const int end = distinct ? off[p + 1] : off[p];
+      for (int k = off[p]; k < end; ++k) {
+        const double* base = cart + np * (row[k] - c0);
         double rx = 0, ry = 0, rz = 0;
         for (int j = a0; j < a1; ++j) {
           double tx = 0, ty = 0, tz = 0;
           for (int l = b0; l < b1; ++l) {
-            const double* u = base + ar[j] + i64(nc) * ar[l];
+            const i64 col = ar[l];
+            const double* u = base + (ar[j] + col * nc - col * (col + 1) / 2);
             tx += av[l] * u[0];
             ty += av[l] * u[component_stride];
             tz += av[l] * u[2 * component_stride];
@@ -457,10 +483,21 @@ void giao_fields(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis&
         fields[2 * field + q] = gz;
       }
     }
-    vj[i] += jx;
-    vj[nn + i] += jy;
-    vj[2 * nn + i] += jz;
+    if (a != b) {
+      const i64 t = b + i64(ns) * a;
+      vj[i] += jx;
+      vj[nn + i] += jy;
+      vj[2 * nn + i] += jz;
+      vj[t] -= jx;
+      vj[nn + t] -= jy;
+      vj[2 * nn + t] -= jz;
+    }
   });
+  const int nt = (ns + 31) / 32;
+  const dim3 grid(nt * nt, 3 * pb), block(32, 8);
+  if (f32) mirror_fields<<<grid, block, 0, dev.stream()>>>(reinterpret_cast<float*>(fields), ns, nt);
+  else mirror_fields<<<grid, block, 0, dev.stream()>>>(fields, ns, nt);
+  LDFT_CUDA(gpuGetLastError());
 }
 
 GtoDf::GtoDf(Device& dev, HostBasis orb, HostBasis aux, double omega)
@@ -681,8 +718,9 @@ void GtoDf::cartesian_blocks(const char* what, i64 workspace, F&& fn) {
     if (pairs_.size() < static_cast<std::size_t>(orb_.nshell) * (orb_.nshell + 1) / 2)
       dev_.zero(x, sxc * cb * sizeof(double));
     pt.mark("setup");
+    // Only the direct path transforms the full square. Stored fits use pack_3c.
     coulomb_3c(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x - c0 * sxc, 1, nco, sxc,
-               true, nsmall, omega_, triples.compact);
+               direct_, nsmall, omega_, triples.compact);
     pt.mark("int3c");
     int pb = 0;
     for (int s = s0; s < s1; ++s) pb += 2 * aux_h_.shells[s].l + 1;
@@ -1289,11 +1327,12 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
   dev_.zero(vk, 3 * nn * sizeof(double));
   // auxiliary blocks
   const std::size_t room = ar.capacity() - ar.used();
-  const double per_c = 8.0 * (3.0 * nco * nco + 4.0 * nn + 2.5 * sbc +
+  const i64 sxc = cart_pairs(nco);
+  const double per_c = 8.0 * (3.0 * sxc + 4.0 * nn + 2.5 * sbc +
                               (bch.p ? 1.0 * sbc : 0.0));  // + the fetched BC' block
   const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * room / per_c)));
   double* bslot = bch.p ? ar.alloc<double>(sbc * cmax) : nullptr;
-  double* x = ar.alloc<double>(3LL * nco * nco * cmax);  // Cartesian (m r_d n|P)
+  double* x = ar.alloc<double>(3 * sxc * cmax);
   double* gc = ar.alloc<double>(sbc * cmax);
   double* gt = ar.alloc<double>(sbc * cmax);  // -g_P Co: [n + p nao + o nao pb]
   // FP32 contraction (g_P Co and the K product): ~1e-7 relative per product, one-shot (no refinement)
@@ -1316,15 +1355,13 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
     int s1 = s0, cb = 0;
     while (s1 < aux_.nshell && cb + ncart(aux_h_.shells[s1].l) <= cmax) cb += ncart(aux_h_.shells[s1++].l);
     LDFT_REQUIRE(s1 > s0, "gto: arena too small for one auxiliary shell (GIAO)");
-    const i64 sxc = static_cast<i64>(nco) * nco;
     const auto [nt, nsmall] = triples.expand(dev_, nraw, s0, s1, d_tr);
     const i64 sblk = sxc * cmax;
     if (giao_skip || pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2)
       for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, sxc * cb * sizeof(double));
     pt.mark("setup");
-    double* const outs[4] = {nullptr, x - c0 * sxc, x + sblk - c0 * sxc, x + 2 * sblk - c0 * sxc};
-    coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, outs, 1, nco, sxc,
-                 true, nsmall, omega_, triples.compact);
+    coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,
+                 nsmall, omega_, triples.compact);
     pt.mark("int3c");
     int p0 = 0, p1 = 0;
     for (int s = 0; s < s1; ++s) {

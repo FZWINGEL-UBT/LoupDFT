@@ -178,6 +178,16 @@ def test_projected_occupied_minao_density(atom):
     np.testing.assert_allclose(x @ x.T, scf.hf.init_guess_by_minao(mol), atol=1e-10, rtol=1e-10)
 
 
+def test_minao_reuses_atoms_not_geometry():
+    from pyscf import gto, scf
+    from loupdft.gto_scf import _project_minao
+
+    for distance in (0.85, 1.24):
+        mol = gto.M(atom=f"O 0 0 0; H1 0 .76 -.47; H2 0 -{distance} -.47", basis="cc-pvdz", verbose=0)
+        x = _project_minao(mol)
+        np.testing.assert_allclose(x @ x.T, scf.hf.init_guess_by_minao(mol), atol=1e-10, rtol=1e-10)
+
+
 def test_minao_retains_pyscf_overlap_cutoff():
     from pyscf import gto
     from loupdft.gto_scf import _project_minao

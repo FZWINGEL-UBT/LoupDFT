@@ -39,6 +39,31 @@ std::size_t workspace(int n, int occ, int history, bool exchange, bool xc, bool 
   return ScfDiis::bytes(n, history) + doubles * sizeof(double) + (matrices + 8) * 256;
 }
 
+// The two occupied factors include sqrt(2), so A = overlap / 2 is
+// nearly orthogonal after the precision switch. Form A (A^T A)^(-1/2)
+// by the binomial series about I (Higham, Functions of Matrices, ch. 4).
+// The quadratic multiplier is positive for every real eigenvalue: the
+// trial preserves the polar factor, including reflections. Accept only
+// after checking its actual orthogonality; keep the original for SVD.
+void occupied_rotation(Device& dev, int m, double* overlap, double* rotation, double* gram, double* poly) {
+  const i64 mm = i64(m) * m;
+  product(dev, 'T', 'N', m, m, m, overlap, overlap, gram, 0.25);
+  parallel_for(dev, m, [=] __device__(i64 i) { gram[i * (m + 1)] -= 1.0; });
+  product(dev, 'N', 'N', m, m, m, gram, gram, poly);
+  parallel_for(dev, mm, [=] __device__(i64 i) {
+    poly[i] = double(i % (m + 1) == 0) - 0.5 * gram[i] + 0.375 * poly[i];
+  });
+  product(dev, 'N', 'N', m, m, m, overlap, poly, rotation, 0.5);
+  product(dev, 'T', 'N', m, m, m, rotation, rotation, gram);
+  reduce_rows_tiled_k<1>(dev, 1, mm, [=] __device__(i64, i64 i, double* a) {
+    const double r = gram[i] - double(i % (m + 1) == 0);
+    a[0] += r * r;
+  }, poly);
+  double error;
+  dev.download(&error, poly, sizeof(error));
+  if (!(error < 1e-26)) dense_solver::polar_real(dev, overlap, m, rotation);
+}
+
 void align(Device& dev, i64 no, const double* cr, double* dx, double* plus) {
   parallel_for(dev, no, [=] __device__(i64 i) {
     plus[i] = dx[i] + cr[i];
@@ -207,7 +232,8 @@ void GtoScf::fock(const double* x, int columns, Mode mode, bool coarse) {
     double* rotation = dev_.arena().alloc<double>(i64(m) * m);
     product(dev_, 'N', 'N', n, m, n, s_, cr, sx_);
     product(dev_, 'T', 'N', m, m, n, x, sx_, overlap);
-    dense_solver::polar_real(dev_, overlap, m, rotation);
+    // Delta and sum are not live yet; each has room for an m x m matrix.
+    occupied_rotation(dev_, m, overlap, rotation, dx, plus);
     product(dev_, 'N', 'N', n, m, m, x, rotation, dx);
     align(dev_, no_, cr, dx, plus);
   }

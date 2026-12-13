@@ -43,13 +43,13 @@ struct Triple {
 void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                 const Triple* triples, int ntriples, double* out, i64 sa, i64 sb, i64 sc, bool mirror_ab = false,
                 int nsmall = 0, double omega = 0.0, bool compact = false);
-// The same with the dipole integrals of the second function's centre: out[0] (ia ib | ic) and out[1 + d]
 // (ia r_d ib | ic) = (ia (r - B)_d ib | ic) + B_d (ia ib | ic), d = x, y, z (needs l_a + l_b + 1 <= kMaxLPair).
-// (ia r_d ib | ic) is symmetric in ia, ib: mirror_ab writes both orders.
-// out[0] == nullptr: the plain integrals are not stored.
+// Symmetric in the two orbital indices. Supply lower-triangular shell pairs;
+// each component holds packed lower triangles by columns starting at auxiliary c0.
+constexpr i64 cart_pairs(i64 nc) { return nc * (nc + 1) / 2; }
 void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
-                  const Triple* triples, int ntriples, double* const out[4], i64 sa, i64 sb, i64 sc,
-                  bool mirror_ab = false, int nsmall = 0, double omega = 0.0, bool compact = false);
+                  const Triple* triples, int ntriples, double* out, int nc, int c0, i64 component_stride,
+                  int nsmall, double omega, bool compact);
 
 // Nuclear derivatives of the same integrals by differentiating the Gaussians,
 //   d/dA_x (ia ib|ic) = 2 alpha (ia+1_x ib|ic) - a_x (ia-1_x ib|ic),

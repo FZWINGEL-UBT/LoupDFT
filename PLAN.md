@@ -4487,6 +4487,100 @@ four-card FP64 solve. This is not bitwise equivalence to the old code.
 Physical regression checks: 31 NCCL and 5 peer cases, including rejected
 Cholesky fits. ROCm was compile-checked, not timed.
 
+### 15.22. Molecular shielding: fitting, magnetic integrals and SCF (13 Dec 2026)
+
+Same dense PBE0 inputs, tolerances and warm-process timing boundary as
+§15.21. Each comparison below used distinct libraries in the same process,
+water warm-up and fresh molecular calculations. Compare builds **within**
+each experiment, not absolute times across nodes. All times are medians.
+
+**Fitting.** Each GPU can evaluate its next Cartesian integral block while
+the vendor collective gathers the current spherical panel. The peer path
+keeps the original order. No second panel or change to the order of the
+fitted products is needed. Compared to `b232763` on A100 SXM4 80 GB,
+ABBA then BAAB, all 32 test-density Coulomb matrices matched exactly.
+
+| Metric and fit, excluding handle creation | 2 GPUs (ms) | 4 GPUs (ms) |
+|---|---:|---:|
+| Ala4/pcSseg-2 | 277 → 265 | 197 → 177 |
+| Ala8/pcSseg-1 | 484 → 471 | 339 → 317 |
+
+A separate ABBA including the complete workflow gave identical shielding
+tensors at fixed GPU count. Ala4 went from 1.604 to 1.581 s on four GPUs
+but from 2.667 to 2.708 s on two. The fitting gain alone is not evidence
+of end-to-end speedup.
+
+**Magnetic response.** Store only the lower Cartesian triangle for each
+London dipole: `3 nc (nc+1)/2` instead of `3 nc²` doubles per auxiliary
+component. Transform each distinct-centre pair once and recover the other
+half by antisymmetry. Only one triangle of the magnetic Coulomb result
+crosses the network. The MINAO guess reuses immutable atomic ANO tables,
+never a molecular overlap, projection, density or grid.
+
+Paired comparison after the fitting overlap, A100 SXM4 80 GB. ABBA and
+BAAB on four cards and on one for Ala4; ABBA on one for Ala8. Magnetic
+J/K and full setup-through-shielding time in seconds:
+
+| System | J/K, 1 GPU | J/K, 4 GPUs | Full, 1 GPU | Full, 4 GPUs |
+|---|---:|---:|---:|---:|
+| Ala4 | 0.995 → 0.802 | 0.279 → 0.236 | 4.933 → 4.698 | 1.640 → 1.554 |
+| Ala8 | 1.669 → 1.446 | 0.442 → 0.388 | 10.742 → 10.527 | 3.118 → 2.992 |
+
+**Occupied alignment and ordinary integrals.** Near the precision switch
+the overlap of the two occupied spaces is almost orthogonal. Apply a
+quadratic inverse square root about the identity (Higham, *Functions of
+Matrices*, 2008, ch. 4). Accept only for `||UᵀU − I||F < 1e-13`, otherwise
+use the original SVD including reflections. The two peptides avoided six
+and seven SVDs per solve respectively. A deliberately early precision switch
+on distorted water exercised the SVD fallback on one and three logical ranks.
+Stored fits also skip writing the transpose of off-diagonal shell pairs;
+direct fits still need the full matrix.
+
+Separate paired test on A100 SXM4 80 GB, same orders as above. Two-card
+times are two new-build samples. Full wall time in seconds:
+
+| System | 1 GPU before → after | 2 GPUs after | 4 GPUs before → after | 4 GPU savings by order |
+|---|---:|---:|---:|---:|
+| Ala4 | 4.694 → 4.639 | 2.531 | 1.576 → 1.511 | 4.4%, 4.8% |
+| Ala8 | 10.522 → 10.412 | 5.171 | 3.000 → 2.931 | 1.5%, 2.7% |
+
+SCF evaluations scaled 3.80× and 3.88×, but full calculations scaled
+3.07× and 3.55×. Ala8's one-card samples took 10.992 and 9.832 s,
+including 1.198 and 0.018 s in fit handle creation. Relative to the
+faster sample the speedup was 3.35×. For Ala4, setup, SCF and response
+exceeded ideal four-way scaling by 143, 123 and 83 ms, respectively.
+The 3.6× target would require another 222 ms at unchanged one-card time.
+
+**Incremental XC.** Project both the orbital difference and the sum in
+one FP32 product. The density, gradient and potential weights remain FP64.
+On a separate A100 SXM4 **40 GB** node the new product ran 768 and 1792
+times per calculation, respectively. All fits and work arrays stayed on
+device. ABBA on one card, ABBA then BAAB on four, two new samples on two.
+The four-card SCF evaluations fell from 539 to 531 ms and 1042 to 1031 ms.
+Energies and shielding tensors matched exactly between builds.
+
+| System | Full, 1 GPU (s) | 2 GPUs (s) | Full, 4 GPUs (s) | New 2 / 4 GPU scaling |
+|---|---:|---:|---:|---:|
+| Ala4 | 4.936 → 5.311 | 2.595 | 1.535 → 1.525 | 2.05× / 3.48× |
+| Ala8 | 11.761 → 11.638 | 5.837 | 3.059 → 3.018 | 1.99× / 3.86× |
+
+Ala4 one-card SCF improved 2.232 → 2.198 s, but handle creation took
+14/410/833/409 ms in ABBA order. Setup outweighed the SCF improvement.
+Using the faster new one-card sample gives 3.35× for Ala4 and 3.81× for
+Ala8. Memory headroom also affects whether optional caches fit. These
+ratios do not demonstrate universal near-linear scaling.
+
+**Accuracy.** Both peptides converged in 18 SCF cycles and 10 CPHF
+iterations throughout. Across the paired tests at fixed GPU count, maxima
+were 1.82e-11 Ha, 0.000433 ppm isotropic and 0.001460 ppm per tensor
+element. The last build differed from its own one-card results by at most
+2.46e-11 Ha, 0.000372 ppm isotropic and 0.000778 ppm per component.
+33 NCCL and 5 peer regression cases passed on the 40 GB node. HIP was
+compile-checked only. An additional comparison of the **same binary**
+after the fitting overlap on different allocations gave 1.64e-10 Ha
+difference on four-card Ala4, above 1e-10 Ha; the isotropic difference
+was 0.000048 ppm. The cause of the cross-allocation shift is unresolved.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

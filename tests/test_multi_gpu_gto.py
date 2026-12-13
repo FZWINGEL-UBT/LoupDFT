@@ -208,6 +208,10 @@ def test_device_cholesky_and_spectral_fallback(gpus, lindep, monkeypatch):
     # A small orbital space with a large, ragged auxiliary partition. A large
     # cutoff forces the rejection path to overwrite every partially built shard.
     monkeypatch.setenv("LOUPDFT_GTO_CHOLESKY_W", "1")
+    # Reuse the Cartesian slab several times while the previous spherical
+    # panel is being gathered. Check both triangular and dense transforms.
+    if gpus == G3:
+        monkeypatch.setenv("LOUPDFT_GTO_RAW_CMAX", "48")
     mol, aux = _mol_and_aux(ALA_SYM, ALA_POS, basis="sto-3g")
     fit = DensityFit(mol, aux, lindep=lindep, gpus=gpus)
     m = aux.intor_symmetric("int2c2e")

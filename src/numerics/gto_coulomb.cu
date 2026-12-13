@@ -69,8 +69,24 @@ LDFT_HD constexpr int small_max_i(int L) {
 }
 
 struct Outs {
-  double* p[4];
+  double* p[3];
+  int first = 0;
 };
+
+template <bool kR, int N>
+__device__ inline void store_3c(Outs out, i64 a, i64 b, i64 c, i64 sa, i64 sb, i64 sc, bool mirror,
+                                const Shell& B, const double acc[][N], int i) {
+  if constexpr (kR) {
+    if (a < b) return;  // within a diagonal shell
+    const i64 pair = a + b * sb - b * (b + 1) / 2;
+#pragma unroll
+    for (int d = 0; d < 3; ++d)
+      out.p[d][pair + (c - out.first) * sc] = acc[d + 1][i] + B.center[d] * acc[0][i];
+  } else {
+    out.p[0][a * sa + b * sb + c * sc] = acc[0][i];
+    if (mirror) out.p[0][b * sa + a * sb + c * sc] = acc[0][i];
+  }
+}
 
 // The low-L kernel traverses identical Cartesian powers for every root
 // and contraction. Six bits per axis: four for the vertical-table offset
@@ -264,12 +280,7 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
       if (e >= nel) break;
       const int ic = e % nc, ib = (e / nc) % nb, ia = e / (nc * nb);
       const i64 fa = A.cart + ia, fb = B.cart + ib, fc = C.cart + ic;
-      for (int o = 0; o < kNo; ++o) {
-        const double v = o == 0 ? acc[0][s] : acc[o][s] + B.center[o - 1] * acc[0][s];
-        if (kR && o == 0 && !outs.p[0]) continue;  // plain integrals not wanted
-        outs.p[o][fa * sa + fb * sb + fc * sc] = v;
-        if (mirror) outs.p[o][fb * sa + fa * sb + fc * sc] = v;
-      }
+      store_3c<kR>(outs, fa, fb, fc, sa, sb, sc, mirror, B, acc, s);
     }
   }
 }
@@ -378,13 +389,7 @@ __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shel
     if (el >= nel) break;
     const int ic = el % nc, ib = (el / nc) % nb, ia = el / (nc * nb);
     const i64 fa = A.cart + ia, fb = B.cart + ib, fc = C.cart + ic;
-#pragma unroll
-    for (int o = 0; o < kNo; ++o) {
-      const double v = o == 0 ? acc[0][el] : acc[o][el] + B.center[o - 1] * acc[0][el];
-      if (kR && o == 0 && !outs.p[0]) continue;
-      outs.p[o][fa * sa + fb * sb + fc * sc] = v;
-      if (mirror) outs.p[o][fb * sa + fa * sb + fc * sc] = v;
-    }
+    store_3c<kR>(outs, fa, fb, fc, sa, sb, sc, mirror, B, acc, el);
   }
 }
 
@@ -1293,7 +1298,7 @@ void coulomb_3c_ip(Device& dev, const Shell* shells, const double* exps, const d
                    const Triple* triples, int ntriples, double* const out[3], i64 sa, i64 sb, i64 sc, bool with_b,
                    int nsmall) {
   if (ntriples <= 0) return;
-  Outs o{{out[0], out[1], out[2], nullptr}};
+  Outs o{{out[0], out[1], out[2]}};
   if (nsmall > 0) {
     if (with_b)
       coulomb_3c_ip_small_kernel<true, kSmallLIp><<<(nsmall + 127) / 128, 128, 0, dev.stream()>>>(
@@ -1321,7 +1326,7 @@ void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const doub
                 const Triple* triples, int ntriples, double* out, i64 sa, i64 sb, i64 sc, bool mirror_ab,
                 int nsmall, double omega, bool compact) {
   if (ntriples <= 0) return;
-  Outs o{{out, nullptr, nullptr, nullptr}};
+  Outs o{{out, nullptr, nullptr}};
   const double omega2 = omega * omega;
   if (nsmall > 0) {
     const int nb = (nsmall + 127) / 128;
@@ -1355,10 +1360,12 @@ void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const doub
 }
 
 void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
-                  const Triple* triples, int ntriples, double* const out[4], i64 sa, i64 sb, i64 sc, bool mirror_ab,
+                  const Triple* triples, int ntriples, double* out, int nc, int c0, i64 component_stride,
                   int nsmall, double omega, bool compact) {
   if (ntriples <= 0) return;
-  Outs o{{out[0], out[1], out[2], out[3]}};
+  Outs o{{out, out + component_stride, out + 2 * component_stride}, c0};
+  const i64 sa = 1, sb = nc, sc = cart_pairs(nc);
+  constexpr bool mirror_ab = false;
   const double omega2 = omega * omega;
   if (nsmall > 0) {
     const int nb = (nsmall + 127) / 128;

@@ -547,25 +547,28 @@ void GtoGrid::density(int c, const GtoXc& xc, const double* phi, const double* x
   const int n = chunks_[c].n, na = chunks_[c].na;
   const int ld = 4 * n;
   ArenaScope sc(dev_.arena());
-  const T* mat;
   if constexpr (std::is_same_v<T, float>) {
     const i64 size = i64(ld) * na;
-    float* a = dev_.arena().alloc<float>(size);
-    parallel_for(dev_, size, [=] __device__(i64 i) { a[i] = static_cast<float>(phi[i]); });
-    mat = a;
-  } else {
-    mat = phi;
-  }
-  for (int side = 0; side < (y != x ? 2 : 1); ++side) {
-    gather_rows(c, side ? y : x, ncol, xs);
+    float* mat = dev_.arena().alloc<float>(size);
+    parallel_for(dev_, size, [=] __device__(i64 i) { mat[i] = static_cast<float>(phi[i]); });
+    // For incremental XC both the difference and sum project through
+    // the same AO matrix. Gather and multiply the two panels together.
+    const int cols = x == y ? ncol : 2 * ncol;
+    const int* ao = act_ao_ + chunks_[c].a0;
+    const i64 nao = nao_;
+    matrix_for(dev_, na, cols, [=] __device__(i64 r, i64 q, i64 i) {
+      xs[i] = static_cast<float>(q < ncol ? x[ao[r] + nao * q] : y[ao[r] + nao * (q - ncol)]);
+    });
     if (pt) pt->mark("dens_gather");
-    T* out = side ? py : px;
-    if constexpr (std::is_same_v<T, float>) {
-      gemm_batched(dev_, 'N', 'N', ld, ncol, na, 1.0f, mat, ld, 0, xs, na, 0, 0.0f, out, ld, 0, 1);
-    } else {
-      skinny_gemm(dev_, ld, na, ncol, mat, xs, out);
-    }
+    gemm_batched(dev_, 'N', 'N', ld, cols, na, 1.0f, mat, ld, 0, xs, na, 0, 0.0f, px, ld, 0, 1);
     if (pt) pt->mark("dens_gemm");
+  } else {
+    for (int side = 0; side < (y != x ? 2 : 1); ++side) {
+      gather_rows(c, side ? y : x, ncol, xs);
+      if (pt) pt->mark("dens_gather");
+      skinny_gemm(dev_, ld, na, ncol, phi, xs, side ? py : px);
+      if (pt) pt->mark("dens_gemm");
+    }
   }
   density_and_potential(dev_, xc, n, ncol, px, y != x ? py : px, points_ + 4LL * chunks_[c].p0, pv, ew, nw, base, rg);
   if (pt) pt->mark("dens_xc");
@@ -636,9 +639,16 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
     // density kernel. Mode 2 still requires the full double density.
     auto project = [&]<class T>() {
       ArenaScope tmp(ar);
-      T* xs = ar.alloc<T>(i64(na) * ncol);
-      T* px = ar.alloc<T>(ld * ncol);
-      T* py = yf != xf ? ar.alloc<T>(ld * ncol) : px;
+      const i64 cols = xf == yf ? ncol : 2LL * ncol;
+      T* xs;
+      if constexpr (std::is_same_v<T, float>) {
+        // The FP32 potential product does not need phif until after density.
+        xs = cols * na <= i64(nb) * nm ? phif : ar.alloc<float>(cols * na);
+      } else {
+        xs = ar.alloc<double>(i64(na) * ncol);
+      }
+      T* px = ar.alloc<T>(ld * cols);
+      T* py = yf != xf ? px + ld * ncol : px;
       density(c, xc, phi, xf, yf, ncol, xs, px, py, pv, ew, nw, &pt,
               mode == 3 ? rg_ref_ + r0 : nullptr, mode == 1 ? rg_ref_ + r0 : nullptr);
     };

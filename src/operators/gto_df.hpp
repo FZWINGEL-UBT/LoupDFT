@@ -260,7 +260,7 @@ void orb_to_sph(Device& dev, const GtoDf::DevBasis& orb, const double* cart, dou
 // Transform all three axes directly into out[pair(m,n) + p*npair] for p in [0,pb).
 void pack_3c(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, int p0, int pb, int c0,
              const double* cart, double* out);
-// Transform Cartesian dipoles directly into three field panels. Contract J in FP64;
+// Transform packed lower Cartesian dipoles into three skew field panels. Contract J in FP64;
 // fields holds 3 * nao² * pb floats (f32) or doubles, separate from the input.
 void giao_fields(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, int p0, int pb, int c0,
                  const double* cart, i64 component_stride, const double* centres, const double* cfit,

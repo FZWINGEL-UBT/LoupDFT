@@ -92,7 +92,11 @@ class Comm {
   // After setup_device: equal segments can use one vendor gather. Does not
   // wait for asynchronous communicator initialization.
   bool has_uniform_gather() const;
-  void allgather_device(void* d, const std::vector<Segment>& segments);
+  // Optional independent work uses the rank's compute stream, must not
+  // access d or issue collectives. On a vendor team the transfer overlaps
+  // that work; both are ordered before subsequent compute on each rank.
+  void allgather_device(void* d, const std::vector<Segment>& segments,
+                        const std::function<void()>& independent = {});
 
   // Wakes every rank: their collectives throw from now on. The first reason is kept.
   void abort(const std::string& why) noexcept;

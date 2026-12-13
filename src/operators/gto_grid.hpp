@@ -107,6 +107,7 @@ class GtoGrid {
   // rho, grad rho, the potential factors pv and ew, nw of chunk c (Phi in phi; xs: nact x ncol scratch,
   // px / py: 4 n x ncol)
   // T is the precision of Phi x and Phi y only. Accumulate rho, grad rho and tau in double.
+  // For float and distinct factors, xs holds both panels and py follows px without padding.
   template <class T>
   void density(int c, const GtoXc& xc, const double* phi, const double* x, const double* y, int ncol, T* xs,
                T* px, T* py, double* pv, double* ew, double* nw, PhaseTimer* pt = nullptr,
