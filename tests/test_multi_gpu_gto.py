@@ -227,6 +227,26 @@ def test_device_cholesky_and_spectral_fallback(gpus, lindep, monkeypatch):
     np.testing.assert_allclose(fit.get_j(dm), expected, atol=1e-8, rtol=1e-9)
 
 
+@pytest.mark.parametrize("lindep", [1e-9, 1e-3])
+def test_giao_joint_fit_ragged_and_repeated(lindep, monkeypatch):
+    # The fitting and response panels have different shell boundaries.
+    # After the first contraction the same fit must work with new orbitals.
+    monkeypatch.setenv("LOUPDFT_GTO_CHOLESKY_W", "1")
+    monkeypatch.setenv("LOUPDFT_GTO_FUSE_GIAO", "1")
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
+    monkeypatch.setenv("LOUPDFT_GTO_RAW_CMAX", "48")
+    mol, aux = _mol_and_aux(ALA_SYM, ALA_POS, basis="sto-3g")
+    fit = DensityFit(mol, aux, lindep=lindep, gpus=G3, _prepare_giao=True)
+    ref = DensityFit(mol, aux, lindep=lindep, gpus=G3)
+    assert fit._fused_giao == (lindep == 1e-9)
+    rng = np.random.default_rng(38)
+    for _ in range(2):
+        co = np.asfortranarray(rng.normal(size=(mol.nao, 4)) / np.sqrt(mol.nao))
+        np.testing.assert_allclose(fit.get_j(co @ co.T), ref.get_j(co @ co.T), atol=1e-9, rtol=1e-9)
+        np.testing.assert_allclose(fit.giao_jk(co, cache_right=True), ref.giao_jk(co, cache_right=True),
+                                   atol=1e-9, rtol=1e-9)
+
+
 @pytest.mark.parametrize("gpus", [G2, G3])
 @pytest.mark.parametrize("cholesky_w", ["1", "0"])
 def test_mgpu_df_operators_h2o(gpus, cholesky_w, monkeypatch):
@@ -346,6 +366,25 @@ def test_mgpu_incremental_exchange_and_scf_residual(monkeypatch):
     np.testing.assert_allclose(fit._scf_residual(f, s, co), f @ dm @ s - s @ dm @ f, atol=1e-10, rtol=1e-10)
     view = f[::-1, :]
     np.testing.assert_allclose(fit.get_j(view), fit.get_j(view.T.copy()), atol=1e-10, rtol=1e-10)
+
+
+@pytest.mark.parametrize("gpus", [[0], G3])
+def test_projected_giao_fields_with_empty_grid_ranks(monkeypatch, gpus):
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
+    mol, aux = _mol_and_aux(H2O_SYM, H2O_POS)
+    fit = DensityFit(mol, aux, gpus=gpus)
+    fit.set_grid(np.array([[0.8, 0.4, -0.5]]), np.array([0.6]))
+    rng = np.random.default_rng(59)
+    co = np.asfortranarray(rng.normal(size=(mol.nao, 4)) / np.sqrt(mol.nao))
+    left = rng.normal(size=(3, mol.nao, 4))
+    xc = fit.vxc_giao(kind="pbe", x_scale=.75, factors=np.sqrt(2.) * co)
+    np.testing.assert_allclose(fit._vxc_giao_project(co, "pbe", .75, 1.), xc @ co, atol=1e-12, rtol=1e-11)
+    j, k = fit.giao_jk(co)
+    for dm in (2. * co @ co.T, None):
+        actual = fit._giao_jk_project(co, dm, .25)
+        np.testing.assert_allclose(actual, (-j + .125 * k) @ co, atol=1e-10, rtol=1e-10)
+    expected = fit.get_k_right(left) @ co
+    np.testing.assert_allclose(fit._exchange_right(left, False, False, project=co), expected, atol=1e-11, rtol=1e-11)
 
 
 def test_giao_reused_right_factor_survives_orbital_change(monkeypatch):

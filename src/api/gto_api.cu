@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "core/gpu_api.hpp"
@@ -74,8 +75,9 @@ int guarded_on(ldft_gto* g, F&& f) noexcept {
 }
 
 gto::HostBasis host_basis(int nshell, const int* si, const double* sd, const double* exps, const double* coefs,
-                          const double* c2s, int nsph) {
+                          const double* c2s, int nsph, bool angular_blocks = false) {
   gto::HostBasis h;
+  h.shells.reserve(nshell);
   int np = 0;
   for (int s = 0; s < nshell; ++s) {
     gto::Shell x{};
@@ -89,13 +91,58 @@ gto::HostBasis host_basis(int nshell, const int* si, const double* sd, const dou
   }
   h.exps.assign(exps, exps + np);
   h.coefs.assign(coefs, coefs + np);
-  h.set_transform(c2s, nsph);
+  h.set_transform(c2s, nsph, angular_blocks);
   return h;
+}
+
+ldft_gto* create_fit(gto::HostBasis orb, gto::HostBasis aux, std::vector<int> ids, double arena_gib,
+                     double omega, bool local = false, double rdom = 0, double pair_cut = 0, double lindep = 0) {
+  OnGpu bind(ids.size() == 1 ? ids.front() : -1);
+  auto g = std::make_unique<ldft_gto>();
+  g->orb = std::move(orb);
+  if (ids.size() > 1) {
+    LDFT_REQUIRE(!local && omega == 0.0, "gto: multi-GPU requires dense full Coulomb DF");
+    g->mgpu = std::make_unique<gto::GtoMgpu>(std::move(ids), g->orb, std::move(aux), arena_gib);
+    g->ordinal = g->mgpu->root_device().id();
+    return g.release();
+  }
+  g->dev.reset(Device::acquire(static_cast<std::size_t>(arena_gib * (1ULL << 30)), true));
+  g->ordinal = g->dev->id();
+  if (const char* emu = std::getenv("LOUPDFT_GTO_GEMM_EMU")) {
+    int mode = 0, bits = 0;
+    std::sscanf(emu, "%d,%d", &mode, &bits);
+    g->dev->set_gemm_emulation(mode, bits);
+    if (mode == 3) g->dev->calibrate_gemm_emulation();
+  }
+  if (local) {
+    LDFT_REQUIRE(omega == 0.0, "gto: local DF requires full Coulomb");
+    g->ldf = std::make_unique<gto::GtoLdf>(*g->dev, g->orb, std::move(aux),
+        rdom > 0 ? rdom : gto::GtoLdf::kDefaultRdomBohr, pair_cut > 0 ? pair_cut : gto::GtoLdf::kDefaultPairCut,
+        lindep > 0 ? lindep : gto::GtoLdf::kDefaultLindep);
+  } else {
+    g->df = std::make_unique<gto::GtoDf>(*g->dev, g->orb, std::move(aux), omega);
+  }
+  const i64 nn = i64(g->orb.nsph) * g->orb.nsph;
+  g->d_mat = g->dev->arena().alloc<double>(nn);
+  g->d_out = g->dev->arena().alloc<double>(nn);
+  return g.release();
 }
 
 }  // namespace
 
 extern "C" {
+
+int ldft_gto_create_blocks(int nshell, const int* si, const double* sd, const double* e, const double* c,
+                           const double* blocks, int nao, int nauxshell, const int* ai, const double* ad,
+                           const double* ae, const double* ac, const double* aux_blocks, int naux,
+                           const char* gpus, double arena_gib, double omega, int local, double rdom_bohr,
+                           double pair_cut, double lindep, ldft_gto** out) {
+  return ldft::guarded([&] {
+    *out = create_fit(host_basis(nshell, si, sd, e, c, blocks, nao, true),
+                      host_basis(nauxshell, ai, ad, ae, ac, aux_blocks, naux, true),
+                      parse_gpu_list(gpus ? gpus : ""), arena_gib, omega, local != 0, rdom_bohr, pair_cut, lindep);
+  });
+}
 
 int ldft_gto_create_rs(int nshell, const int* shell_int, const double* shell_dbl, const double* exps,
                        const double* coefs, const double* c2s, int nao, int nauxshell, const int* aux_int,
@@ -111,24 +158,9 @@ int ldft_gto_create_rs_on(int gpu, int nshell, const int* shell_int, const doubl
                           int naux, double omega, double arena_gib, ldft_gto** out) {
   return ldft::guarded([&] {
     LDFT_REQUIRE(gpu >= -1, "gto: invalid GPU ordinal");
-    OnGpu bind(gpu);
-    auto g = std::make_unique<ldft_gto>();
-    g->dev.reset(Device::acquire(static_cast<std::size_t>(arena_gib * (1ULL << 30)), true));
-    g->ordinal = g->dev->id();
-    if (const char* emu = std::getenv("LOUPDFT_GTO_GEMM_EMU")) {
-      int mode = 0, bits = 0;
-      std::sscanf(emu, "%d,%d", &mode, &bits);
-      g->dev->set_gemm_emulation(mode, bits);
-      if (mode == 3) g->dev->calibrate_gemm_emulation();
-    }
-    g->orb = host_basis(nshell, shell_int, shell_dbl, exps, coefs, c2s, nao);
-    g->df = std::make_unique<gto::GtoDf>(*g->dev, g->orb,
-                                         host_basis(nauxshell, aux_int, aux_dbl, aux_exps, aux_coefs, aux_c2s, naux),
-                                         omega);
-    const i64 nn = static_cast<i64>(nao) * nao;
-    g->d_mat = g->dev->arena().alloc<double>(nn);
-    g->d_out = g->dev->arena().alloc<double>(nn);
-    *out = g.release();
+    *out = create_fit(host_basis(nshell, shell_int, shell_dbl, exps, coefs, c2s, nao),
+                      host_basis(nauxshell, aux_int, aux_dbl, aux_exps, aux_coefs, aux_c2s, naux),
+                      {gpu}, arena_gib, omega);
   });
 }
 
@@ -138,26 +170,9 @@ int ldft_gto_create_local(int nshell, const int* shell_int, const double* shell_
                           const double* aux_c2s, int naux, double arena_gib, double rdom_bohr, double pair_cut,
                           double lindep, ldft_gto** out) {
   return ldft::guarded([&] {
-    auto g = std::make_unique<ldft_gto>();
-    g->dev.reset(Device::acquire(static_cast<std::size_t>(arena_gib * (1ULL << 30)), true));
-    g->ordinal = g->dev->id();
-    if (const char* emu = std::getenv("LOUPDFT_GTO_GEMM_EMU")) {
-      int mode = 0, bits = 0;
-      std::sscanf(emu, "%d,%d", &mode, &bits);
-      g->dev->set_gemm_emulation(mode, bits);
-      if (mode == 3) g->dev->calibrate_gemm_emulation();
-    }
-    g->orb = host_basis(nshell, shell_int, shell_dbl, exps, coefs, c2s, nao);
-    const double rd = rdom_bohr > 0.0 ? rdom_bohr : gto::GtoLdf::kDefaultRdomBohr;
-    const double pc = pair_cut > 0.0 ? pair_cut : gto::GtoLdf::kDefaultPairCut;
-    const double ld = lindep > 0.0 ? lindep : gto::GtoLdf::kDefaultLindep;
-    g->ldf = std::make_unique<gto::GtoLdf>(*g->dev, g->orb,
-                                           host_basis(nauxshell, aux_int, aux_dbl, aux_exps, aux_coefs, aux_c2s, naux),
-                                           rd, pc, ld);
-    const i64 nn = static_cast<i64>(nao) * nao;
-    g->d_mat = g->dev->arena().alloc<double>(nn);
-    g->d_out = g->dev->arena().alloc<double>(nn);
-    *out = g.release();
+    *out = create_fit(host_basis(nshell, shell_int, shell_dbl, exps, coefs, c2s, nao),
+                      host_basis(nauxshell, aux_int, aux_dbl, aux_exps, aux_coefs, aux_c2s, naux),
+                      {}, arena_gib, 0.0, true, rdom_bohr, pair_cut, lindep);
   });
 }
 
@@ -174,13 +189,11 @@ int ldft_gto_create_mgpu(int nshell, const int* shell_int, const double* shell_d
                          const double* aux_dbl, const double* aux_exps, const double* aux_coefs,
                          const double* aux_c2s, int naux, double arena_gib, const char* gpus, ldft_gto** out) {
   return ldft::guarded([&] {
-    auto g = std::make_unique<ldft_gto>();
-    g->orb = host_basis(nshell, shell_int, shell_dbl, exps, coefs, c2s, nao);
-    std::vector<int> ids = parse_gpu_list(gpus ? gpus : "");
-    g->mgpu = std::make_unique<gto::GtoMgpu>(
-        std::move(ids), g->orb, host_basis(nauxshell, aux_int, aux_dbl, aux_exps, aux_coefs, aux_c2s, naux), arena_gib);
-    g->ordinal = g->mgpu->root_device().id();
-    *out = g.release();
+    auto ids = parse_gpu_list(gpus ? gpus : "");
+    LDFT_REQUIRE(ids.size() >= 2, "GtoMgpu requires at least 2 GPUs");
+    *out = create_fit(host_basis(nshell, shell_int, shell_dbl, exps, coefs, c2s, nao),
+                      host_basis(nauxshell, aux_int, aux_dbl, aux_exps, aux_coefs, aux_c2s, naux),
+                      std::move(ids), arena_gib, 0.0);
   });
 }
 
@@ -246,6 +259,14 @@ int ldft_gto_build_cholesky(ldft_gto* g, double* out, double lindep, int* accept
   return guarded_on(g, [&] {
     LDFT_REQUIRE(g->mgpu || g->df, "gto: Cholesky build requires dense DF");
     *accepted = g->mgpu ? g->mgpu->build_cholesky(out, lindep) : g->df->build_cholesky(out, lindep);
+  });
+}
+
+int ldft_gto_build_cholesky_giao(ldft_gto* g, double* out, double lindep, int* accepted, int* prepared) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->mgpu, "gto: fused GIAO fit requires distributed DF");
+    *prepared = 0;
+    *accepted = g->mgpu->build_cholesky(out, lindep, prepared);
   });
 }
 
@@ -739,12 +760,13 @@ int ldft_gto_rpa(ldft_gto* g, const double* co, int nocc, const double* cv, int 
                          ec_drpa, ec_xring, nullptr, timings);
 }
 
-int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, const double* y,
-                      int ncol, double* v) {
+static int vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, const double* y,
+                    int ncol, double* v, bool project) {
   return guarded_on(g, [&] {
     LDFT_REQUIRE(kind == gto::kGtoLda || kind == gto::kGtoPbe, "gto: GIAO XC supports only LDA and PBE");
+    LDFT_REQUIRE(!project || (ncol > 0 && ncol <= g->orb.nsph), "gto: invalid XC projection dimensions");
     if (g->mgpu) {
-      g->mgpu->vxc_giao({kind, x_scale, c_scale}, x, y, ncol, v);
+      g->mgpu->vxc_giao({kind, x_scale, c_scale}, x, y, ncol, v, project);
       return;
     }
     LDFT_REQUIRE(g->grid, "gto: no grid");
@@ -757,8 +779,24 @@ int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, con
     g->dev->upload(dx, x, static_cast<i64>(n) * ncol * sizeof(double));
     if (dy != dx) g->dev->upload(dy, y, static_cast<i64>(n) * ncol * sizeof(double));
     g->grid->vxc_giao({kind, x_scale, c_scale}, dx, dy, ncol, dv);
-    g->dev->download(v, dv, 3 * nn * sizeof(double));
+    if (project) {
+      const i64 no = i64(n) * ncol;
+      double* vo = g->dev->arena().alloc<double>(3 * no);
+      gemm_batched(*g->dev, 'N', 'N', n, ncol, n, 1.0 / std::sqrt(2.0), dv, n, nn, dx, n, 0, 0.0, vo, n, no, 3);
+      g->dev->download(v, vo, 3 * no * sizeof(double));
+    } else {
+      g->dev->download(v, dv, 3 * nn * sizeof(double));
+    }
   });
+}
+
+int ldft_gto_vxc_giao(ldft_gto* g, int kind, double xs, double cs, const double* x, const double* y,
+                      int ncol, double* v) {
+  return vxc_giao(g, kind, xs, cs, x, y, ncol, v, false);
+}
+
+int ldft_gto_vxc_giao_project(ldft_gto* g, int kind, double xs, double cs, const double* x, int nocc, double* out) {
+  return vxc_giao(g, kind, xs, cs, x, x, nocc, out, true);
 }
 
 int ldft_gto_core_giao(ldft_gto* g, int natm, const double* centres, const double* charges, double* out) {
@@ -794,16 +832,17 @@ int ldft_gto_giao_nuclei(ldft_gto* g, int natm, const double* centres, double ze
 }
 
 static int giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres, double* vj,
-                   double* vk, bool cache) {
+                   double* vk, bool cache, std::optional<double> hybrid = std::nullopt) {
   return guarded_on(g, [&] {
+    const int n = g->orb.nsph;
     LDFT_REQUIRE(!g->df || g->df->naux() == g->df->naux_raw(), "gto: GIAO JK requires uncompressed DF");
+    LDFT_REQUIRE(!hybrid || (nocc > 0 && nocc <= n), "gto: invalid GIAO projection dimensions");
+    const std::vector<double> xyz(centres, centres + 3LL * n);
     if (g->mgpu) {
-      const int n = g->orb.nsph;
       if (cache) g->mgpu->set_exchange_right(co, nocc);
-      g->mgpu->giao_jk(co, nocc, d, std::vector<double>(centres, centres + 3LL * n), vj, vk);
+      g->mgpu->giao_jk(co, nocc, d, xyz, vj, vk, hybrid);
       return;
     }
-    const int n = g->orb.nsph;
     const i64 nn = static_cast<i64>(n) * n;
     if (cache) {
       LDFT_REQUIRE(g->df && !g->df->direct() && !g->df->work_host() && g->df->b_device_cols() == g->df->naux(),
@@ -816,12 +855,19 @@ static int giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, con
     double* dvj = ar.alloc<double>(3 * nn);
     double* dvk = ar.alloc<double>(3 * nn);
     g->dev->upload(dco, co, static_cast<i64>(n) * nocc * sizeof(double));
-    g->dev->upload(g->d_mat, d, nn * sizeof(double));
+    if (d) g->dev->upload(g->d_mat, d, nn * sizeof(double));
+    else gemm_batched(*g->dev, 'N', 'T', n, n, nocc, 2.0, dco, n, 0, dco, n, 0, 0.0, g->d_mat, n, 0, 1);
     if (cache) g->df->set_exchange_right(dco, nocc);
-    if (g->ldf) g->ldf->giao_jk(dco, nocc, g->d_mat, std::vector<double>(centres, centres + 3LL * n), dvj, dvk);
-    else g->df->giao_jk(dco, nocc, g->d_mat, std::vector<double>(centres, centres + 3LL * n), dvj, dvk, cache);
-    g->dev->download(vj, dvj, 3 * nn * sizeof(double));
-    g->dev->download(vk, dvk, 3 * nn * sizeof(double));
+    if (g->ldf) g->ldf->giao_jk(dco, nocc, g->d_mat, xyz, dvj, dvk);
+    else g->df->giao_jk(dco, nocc, g->d_mat, xyz, dvj, dvk, cache, hybrid);
+    if (hybrid) {
+      const i64 no = i64(n) * nocc;
+      gemm_batched(*g->dev, 'N', 'N', n, nocc, n, 1.0, dvj, n, nn, dco, n, 0, 0.0, dvk, n, no, 3);
+      g->dev->download(vj, dvk, 3 * no * sizeof(double));
+    } else {
+      g->dev->download(vj, dvj, 3 * nn * sizeof(double));
+      g->dev->download(vk, dvk, 3 * nn * sizeof(double));
+    }
   });
 }
 
@@ -833,6 +879,34 @@ int ldft_gto_giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, c
 int ldft_gto_giao_jk_cache(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres,
                            double* vj, double* vk) {
   return giao_jk(g, co, nocc, d, centres, vj, vk, true);
+}
+
+int ldft_gto_giao_jk_project(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres,
+                             double hybrid, double* out) {
+  return giao_jk(g, co, nocc, d, centres, out, nullptr, true, hybrid);
+}
+
+int ldft_gto_exchange_right_project(ldft_gto* g, const double* x, int nset, const double* co, int nocc, double* out) {
+  return guarded_on(g, [&] {
+    const int n = g->orb.nsph;
+    const int cols = g->mgpu ? g->mgpu->exchange_right_cols() : (g->df ? g->df->exchange_right_cols() : 0);
+    LDFT_REQUIRE(nset > 0 && nocc > 0 && nocc <= n && cols == nocc, "gto: invalid exchange projection dimensions");
+    if (g->mgpu) {
+      using Group = gto::GtoMgpu;
+      g->mgpu->exchange_right(x, nset, Group::RightOp::Product, out, Group::Memory::Host, false, co);
+      return;
+    }
+    const i64 nn = i64(n) * n, no = i64(n) * nocc;
+    Device& dev = *g->dev;
+    ArenaScope scope(dev.arena());
+    double* dx = dev.arena().alloc<double>(nset * no);
+    double* dk = dev.arena().alloc<double>(nset * nn);
+    dev.upload(dx, x, nset * no * sizeof(double));
+    g->df->exchange_right(dx, nset, dk, false);
+    dev.upload(g->d_mat, co, no * sizeof(double));
+    gemm_batched(dev, 'N', 'N', n, nocc, n, 1.0, dk, n, nn, g->d_mat, n, 0, 0.0, dx, n, no, nset);
+    dev.download(out, dx, nset * no * sizeof(double));
+  });
 }
 
 static int cphf(ldft_gto* g, int nocc, const double* c, const double* energy, const double* rhs,

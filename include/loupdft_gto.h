@@ -13,6 +13,17 @@ extern "C" {
 
 typedef struct ldft_gto ldft_gto;
 
+/* As for the dense-transform constructors below, but pass a concatenation of
+ * row-major ncart(l) x (2l+1) blocks for l=0 through the highest l, including
+ * unused intermediate l. Pass NULL for a Cartesian identity on either basis.
+ * gpus: empty/current, a single ordinal or a list as for create_mgpu.
+ * Only single-device fits support range separation or local fitting. */
+int ldft_gto_create_blocks(int nshell, const int* si, const double* sd, const double* e, const double* c,
+                           const double* blocks, int nao, int nauxshell, const int* ai, const double* ad,
+                           const double* ae, const double* ac, const double* aux_blocks, int naux,
+                           const char* gpus, double arena_gib, double omega, int local, double rdom_bohr,
+                           double pair_cut, double lindep, ldft_gto** out);
+
 int ldft_gto_create(int nshell, const int* shell_int, const double* shell_dbl, const double* exps,
                     const double* coefs, const double* c2s, int nao, int nauxshell, const int* aux_int,
                     const double* aux_dbl, const double* aux_exps, const double* aux_coefs, const double* aux_c2s,
@@ -59,6 +70,9 @@ int ldft_gto_metric_cholesky(ldft_gto* g, double* out, double* w, double lindep,
 /* Fresh dense fit: return the raw metric and build B with the device inverse Cholesky factor.
    If accepted=0 no B was built: supply a spectral factor to ldft_gto_build_df. */
 int ldft_gto_build_cholesky(ldft_gto* g, double* out, double lindep, int* accepted);
+/* Distributed shielding only. Same Cholesky contract, with prepared=1 if all cards
+   could retain the Cartesian dipoles for the first magnetic J/K contraction. */
+int ldft_gto_build_cholesky_giao(ldft_gto* g, double* out, double lindep, int* accepted, int* prepared);
 /* B = W (Q|mn) with the fitting matrix W (naux x naux, row-major), e.g. the metric's inverse square root. */
 int ldft_gto_build_df(ldft_gto* g, const double* w);
 /* Builds the sparse local DF fit with fitting matrix W (W^T W = M^-1) and global metric M (both naux x naux). */
@@ -198,6 +212,15 @@ int ldft_gto_giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, c
 /* Also cache B Co for subsequent CPHF exchange. Requires in-core, uncompressed DF. */
 int ldft_gto_giao_jk_cache(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres,
                            double* vj, double* vk);
+/* In-core dense DF: contract fields with Co before reduction or download. Outputs are
+ * column-major nao x nocc blocks. XC: x = sqrt(2) Co, out = Vxc^(1) Co (3 blocks).
+ * J/K: D = 2 Co Co^T (formed on device if d is NULL), out = (-J^(1) + hybrid/2 K^(1)) Co,
+ * three blocks; caches B Co.
+ * Right: out = K[X Co^T] Co for each of nset blocks of X, using that same cache. */
+int ldft_gto_vxc_giao_project(ldft_gto* g, int kind, double xs, double cs, const double* x, int nocc, double* out);
+int ldft_gto_giao_jk_project(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres,
+                             double hybrid, double* out);
+int ldft_gto_exchange_right_project(ldft_gto* g, const double* x, int nset, const double* co, int nocc, double* out);
 /* Three-field CPHF with the occupied right factor already cached. C is column-major with occupied
  * columns first, rhs and u are three column-major (nao-nocc) x nocc blocks. */
 int ldft_gto_cphf(ldft_gto* g, int nocc, const double* c, const double* energy, const double* rhs,

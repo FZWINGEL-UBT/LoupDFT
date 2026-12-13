@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -43,7 +44,7 @@ class GtoMgpu {
   void rank_layout(int rank, int* gpu, int* fitted, int* raw, int* grid, int* cosx) const;
 
   bool metric(double* out, double* w = nullptr, double lindep = 0);
-  bool build_cholesky(double* out, double lindep);
+  bool build_cholesky(double* out, double lindep, int* prepared = nullptr);
   void build(const double* w);
 
   void set_exchange_single(bool on);
@@ -60,8 +61,12 @@ class GtoMgpu {
   void set_exchange_right(const double* y, int ncol, Memory mem = Memory::Host);
   int exchange_right_cols() const { return by_cols_; }
   enum class RightOp { Product, Antisymmetric, ScfDelta, Reference };
-  void exchange_right(const double* x, int nset, RightOp op, double* k, Memory mem = Memory::Host, bool tf32 = false);
-  void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj, double* vk);
+  // A host Product with co returns K Co in the same layout as x.
+  void exchange_right(const double* x, int nset, RightOp op, double* k, Memory mem = Memory::Host,
+                      bool tf32 = false, const double* co = nullptr);
+  // With a hybrid fraction, return (minus_J - hybrid/2 minus_K) Co in vj instead of both AO matrices.
+  void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj,
+               double* vk, std::optional<double> hybrid = std::nullopt);
   void core_giao(const CoreGiao& task);
   void giao_nuclei(const NuclearShielding& task);
 
@@ -70,7 +75,7 @@ class GtoMgpu {
                     const double* points, const int* owner, double* weights);
   std::pair<double, double> vxc(const GtoXc& xc, const double* x, const double* y, int ncol, double* v,
                                double* device_en = nullptr);
-  void vxc_giao(const GtoXc& xc, const double* x, const double* y, int ncol, double* v);
+  void vxc_giao(const GtoXc& xc, const double* x, const double* y, int ncol, double* v, bool project = false);
   double xc_grad(const GtoXc& xc, const double* x, int ncol, int natm, const std::vector<double>& atoms,
                  const std::vector<int>& ao_atom, const std::vector<int>& owner, const std::vector<double>& vol,
                  const std::vector<double>& radii_a, double* grad);
@@ -83,6 +88,7 @@ class GtoMgpu {
   void snk_exchange_right(const double* x, int nset, bool anti, double* k, Memory mem = Memory::Host);
 
  private:
+  bool reserve_dipoles();
   std::vector<int> gpus_;
   HostBasis orb_h_, aux_h_;
   std::vector<std::pair<int, int>> pairs_;

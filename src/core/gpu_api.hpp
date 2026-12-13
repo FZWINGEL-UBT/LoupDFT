@@ -36,6 +36,7 @@ using gpuGraph_t = hipGraph_t;
 using gpuGraphExec_t = hipGraphExec_t;
 #define gpuSuccess hipSuccess
 #define gpuErrorInvalidValue hipErrorInvalidValue
+#define gpuErrorMemoryAllocation hipErrorOutOfMemory
 #define gpuErrorUnknown hipErrorUnknown
 #define gpuErrorInvalidResourceHandle hipErrorInvalidResourceHandle
 #define gpuGetLastError hipGetLastError
@@ -149,6 +150,7 @@ using gpuGraph_t = cudaGraph_t;
 using gpuGraphExec_t = cudaGraphExec_t;
 #define gpuSuccess cudaSuccess
 #define gpuErrorInvalidValue cudaErrorInvalidValue
+#define gpuErrorMemoryAllocation cudaErrorMemoryAllocation
 #define gpuErrorUnknown cudaErrorUnknown
 #define gpuErrorInvalidResourceHandle cudaErrorInvalidResourceHandle
 #define gpuGetLastError cudaGetLastError

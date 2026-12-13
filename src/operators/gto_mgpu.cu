@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -246,6 +247,16 @@ struct GtoMgpuRank {
   double* w_sub = nullptr;  // arena: naux x nloc (column-major)
   bool w_lower = false;
 
+  // Uncontracted Cartesian dipoles belong to raw shells, not fitted columns.
+  double* dipoles = nullptr;
+  int cart_first = 0;
+  i64 component_stride = 0;
+
+  void release_dipoles() noexcept {
+    if (dipoles) (void)gpuFree(dipoles);
+    dipoles = nullptr;
+  }
+
   // Lazy FP32 unpacked B cache (own gpuMalloc outside arena)
   float* b32 = nullptr;
   bool b32_tried = false;
@@ -275,6 +286,7 @@ struct GtoMgpuRank {
   }
 
   void release_gpu() noexcept {
+    release_dipoles();
     if (b32) {
       (void)gpuFree(b32);
       b32 = nullptr;
@@ -288,7 +300,8 @@ struct GtoMgpuRank {
     for (const Shell& s : orb_h.shells) LDFT_REQUIRE(2 * s.l + 1 <= kMaxLPair, "gto mgpu: orbital l " << s.l);
     for (const Shell& s : aux_h.shells) LDFT_REQUIRE(s.l <= kMaxLAux, "gto mgpu: auxiliary l " << s.l);
     orb = upload_basis(*dev, orb_h);
-    aux = upload_basis(*dev, aux_h);
+    // Metric and three-centre integrals use only the sparse auxiliary map.
+    aux = upload_basis(*dev, aux_h, false);
 
     std::vector<Shell> all = orb_h.shells;
     const int np_orb = static_cast<int>(orb_h.exps.size());
@@ -359,6 +372,21 @@ struct GtoMgpuRank {
     if (rank != 0) return;
     if (mem == GtoMgpu::Memory::Root) dev->copy(dest, src, count * sizeof(double));
     else dev->download(dest, src, count * sizeof(double));
+  }
+
+  // Contract before summation: the occupied factor is common to all ranks.
+  // Only nset * nao * nocc values cross the interconnect or reach the host.
+  void project_right(const double* fields, int nset, const double* co, int occ, double* out, double scale = 1.0) {
+    const int n = orb.nsph;
+    const i64 no = i64(n) * occ, nn = i64(n) * n;
+    double* local = dev->arena().alloc<double>(nset * no);
+    if (fields) {
+      gemm_batched(*dev, 'N', 'N', n, occ, n, scale, fields, n, nn, co, n, 0, 0.0, local, n, no, nset);
+    } else {
+      dev->zero(local, nset * no * sizeof(double));
+    }
+    comm->reduce_device(local, nset * no);
+    if (rank == 0) dev->download(out, local, nset * no * sizeof(double));
   }
 
   // Grid XC and projected COSX produce exactly symmetric local matrices. Reuse the idle density buffer.
@@ -545,7 +573,44 @@ bool GtoMgpu::metric(double* out, double* w, double lindep) {
   return accepted;
 }
 
-bool GtoMgpu::build_cholesky(double* out, double lindep) {
+// For a shielding solve, integrate (ab|Q) and (a r b|Q) in one Rys pass.
+// Keep the normal arena, an unpacked FP32 exchange cache, and at least as
+// much headroom for grid/solver work as the dipoles themselves. Never use a
+// mixed quadrature policy across shards if a card has insufficient memory.
+bool GtoMgpu::reserve_dipoles() {
+  const int g = ngpu();
+  std::vector<int> ready(g, 1);
+  threads_->run([&](int r) {
+    if (s_first_[r] == s_last_[r]) return;
+    auto& rk = *ranks_[r];
+    rk.cart_first = aux_h_.shells[s_first_[r]].cart;
+    const int last = s_last_[r] == rk.aux.nshell ? rk.aux.ncart : aux_h_.shells[s_last_[r]].cart;
+    rk.component_stride = cart_pairs(rk.orb.ncart) * (last - rk.cart_first);
+    const std::size_t bytes = 3 * sizeof(double) * rk.component_stride;
+    const std::size_t cache = sizeof(float) * rk.orb.nsph * rk.orb.nsph * rk.nloc;
+    std::size_t free = 0, total = 0;
+    LDFT_CUDA(gpuMemGetInfo(&free, &total));
+    const auto reserve = std::max(std::size_t(1) << 30, total / 10) + cache;
+    const auto copies = std::count(gpus_.begin(), gpus_.end(), gpus_[r]);
+    if (free <= reserve || bytes > (free - reserve) / (2 * copies)) {
+      ready[r] = 0;
+      return;
+    }
+    const auto status = gpuMalloc(reinterpret_cast<void**>(&rk.dipoles), bytes);
+    if (status == gpuErrorMemoryAllocation) {
+      (void)gpuGetLastError();
+      rk.dipoles = nullptr;
+      ready[r] = 0;
+    } else {
+      LDFT_CUDA(status);
+    }
+  });
+  if (std::find(ready.begin(), ready.end(), 0) == ready.end()) return true;
+  threads_->run([&](int r) { ranks_[r]->release_dipoles(); });
+  return false;
+}
+
+bool GtoMgpu::build_cholesky(double* out, double lindep, int* prepared) {
   const int n = naux(), g = ngpu();
   auto& root = *ranks_[0];
   Device& dev = *root.dev;
@@ -577,6 +642,7 @@ bool GtoMgpu::build_cholesky(double* out, double lindep) {
     }
     dev.sync();
   }
+  if (prepared) *prepared = reserve_dipoles();
   build(nullptr);
   return true;
 }
@@ -697,7 +763,7 @@ void GtoMgpu::build(const double* w) {
     ArenaScope sc(ar);
     double* cartesian = ar.alloc<double>(sxc * max_cb);
     double* packed = ar.alloc<double>(packed_count);
-    TripleBlocks triples(dev, orb_h_, aux_h_, pairs_, kSmallL, false);
+    TripleBlocks triples(dev, orb_h_, aux_h_, pairs_, rk.dipoles ? kSmallLR : kSmallL, false);
     Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(triples.np) * max_shells);
     const bool need_zero = pairs_.size() < static_cast<std::size_t>(rk.orb.nshell) * (rk.orb.nshell + 1) / 2;
 
@@ -706,6 +772,15 @@ void GtoMgpu::build(const double* w) {
       const RawBlock& blk = sched[r][round];
       const auto [nt, nsmall] = triples.expand(dev, rk.orb.nshell, blk.s0, blk.s1, d_tr);
       if (need_zero) dev.zero(cartesian, static_cast<std::size_t>(sxc) * blk.cb * sizeof(double));
+      if (rk.dipoles) {
+        const i64 stride = rk.component_stride, np_cart = cart_pairs(nco);
+        double* x = rk.dipoles + (blk.c0 - rk.cart_first) * np_cart;
+        if (need_zero)
+          for (int d = 0; d < 3; ++d) dev.zero(x + d * stride, np_cart * blk.cb * sizeof(double));
+        coulomb_3c_r(dev, rk.orb.shells, rk.orb.exps, rk.orb.coefs, rk.rys, d_tr, nt, x, nco, blk.c0,
+                     stride, nsmall, 0.0, triples.compact, cartesian);
+        return;
+      }
       // pack_3c reads only lower shell pairs; do not scatter their transposes.
       coulomb_3c(dev, rk.orb.shells, rk.orb.exps, rk.orb.coefs, rk.rys, d_tr, nt,
                  cartesian - blk.c0 * sxc, 1, nco, sxc, false, nsmall, 0.0, triples.compact);
@@ -938,12 +1013,13 @@ void GtoMgpu::set_exchange_right(const double* y, int ncol, Memory mem) {
   by_cols_ = ncol;
 }
 
-void GtoMgpu::exchange_right(const double* x, int nset, RightOp op, double* k, Memory mem, bool tf32) {
+void GtoMgpu::exchange_right(const double* x, int nset, RightOp op, double* k, Memory mem, bool tf32, const double* co) {
   LDFT_REQUIRE(by_cols_ > 0, "gto mgpu: exchange_right without set_exchange_right");
   const int ns = orb_h_.nsph, nc = by_cols_;
   const i64 nn = static_cast<i64>(ns) * ns;
   const bool delta = op == RightOp::ScfDelta;
   const bool symmetric = delta || op == RightOp::Reference;
+  LDFT_REQUIRE(!co || (op == RightOp::Product && mem == Memory::Host), "gto: expected host product for projection");
   LDFT_REQUIRE(!symmetric || nset == 1, "gto mgpu: expected one symmetric SCF matrix");
   const bool f32 = single_ || delta;
   const bool reuse = op == RightOp::Reference || (mem == Memory::Host && !f32 && nset == 1 &&
@@ -965,6 +1041,7 @@ void GtoMgpu::exchange_right(const double* x, int nset, RightOp op, double* k, M
         gemm(dev, 'N', 'T', ns, ns, pb * nc, 1.0, by, ns, by, ns, 1.0, dk, ns);
       }
     } else if (rk.nloc > 0 && nset > 0) {
+      ArenaScope products(ar);
       const i64 ub = static_cast<i64>(ns) * rk.pblk;
       if (f32) {
         float* u = ar.alloc<float>(ub * ns);
@@ -1014,6 +1091,7 @@ void GtoMgpu::exchange_right(const double* x, int nset, RightOp op, double* k, M
       if (mem == Memory::Host) rk.result(k, dk, nn, mem);
       return;
     }
+    if (co) return rk.project_right(dk, nset, rk.factor(co, i64(ns) * nc, mem), nc, k);
     if (op == RightOp::Antisymmetric) rk.reduce_antisymmetric(dk, nset, SkewInput::Raw);
     else rk.comm->reduce_device(dk, nset * nn);
     if (dk != k) rk.result(k, dk, nset * nn, mem);
@@ -1040,7 +1118,7 @@ void GtoMgpu::giao_nuclei(const NuclearShielding& task) {
 }
 
 void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj,
-                      double* vk) {
+                      double* vk, std::optional<double> hybrid) {
   const int ns = orb_h_.nsph, nau = aux_h_.nsph, g = ngpu();
   const i64 nn = static_cast<i64>(ns) * ns, np = npair(), sbc = static_cast<i64>(ns) * nocc;
   LDFT_REQUIRE(nocc > 0 && nocc <= ns, "gto mgpu: invalid occupied column count");
@@ -1060,7 +1138,8 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
     const int nco = rk.orb.ncart;
     double* dco = ar.alloc<double>(sbc);
     dev.upload(dco, co, sbc * sizeof(double));
-    dev.upload(rk.d_mat, d, nn * sizeof(double));
+    if (d) dev.upload(rk.d_mat, d, nn * sizeof(double));
+    else gemm_batched(dev, 'N', 'T', ns, ns, nocc, 2.0, dco, ns, 0, dco, ns, 0, 0.0, rk.d_mat, ns, 0, 1);
 
     // 1. Global c_fit = W^T (B^T d) = sum_r w_sub_r * (B_r^T d).
     double* cfit = ar.alloc<double>(nau);
@@ -1133,7 +1212,7 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
       const double per_c = 8.0 * (3.0 * sxc + 4.0 * nn + 2.5 * sbc) +
                            sizeof(Triple) * static_cast<double>(pairs_.size());
       const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * static_cast<double>(room) / per_c)));
-      double* x = ar.alloc<double>(3 * sxc * cmax);
+      double* x = rk.dipoles ? nullptr : ar.alloc<double>(3 * sxc * cmax);
       double* fields = ar.alloc<double>(f32 ? (3 * nn * cmax + 1) / 2 : 3 * nn * cmax);
       double* gc = ar.alloc<double>(sbc * cmax);
       double* gt = ar.alloc<double>(sbc * cmax);
@@ -1142,16 +1221,20 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
       float* vkf = f32 ? ar.alloc<float>(nn) : nullptr;
       if (f32) cast_d2f(dev, sbc, dco, cof);
 
-      int max_sh = 1;
-      for (int a0 = s_first_[r]; a0 < s_last_[r];) {
-        int a1 = a0, cb = 0;
-        while (a1 < s_last_[r] && cb + ncart_of(aux_h_.shells[a1].l) <= cmax) cb += ncart_of(aux_h_.shells[a1++].l);
-        a1 = std::max(a1, a0 + 1);
-        max_sh = std::max(max_sh, a1 - a0);
-        a0 = a1;
+      std::optional<TripleBlocks> triples;
+      Triple* d_tr = nullptr;
+      if (!rk.dipoles) {
+        int max_sh = 1;
+        for (int a0 = s_first_[r]; a0 < s_last_[r];) {
+          int a1 = a0, cb = 0;
+          while (a1 < s_last_[r] && cb + ncart_of(aux_h_.shells[a1].l) <= cmax) cb += ncart_of(aux_h_.shells[a1++].l);
+          a1 = std::max(a1, a0 + 1);
+          max_sh = std::max(max_sh, a1 - a0);
+          a0 = a1;
+        }
+        triples.emplace(dev, orb_h_, aux_h_, pairs_, kSmallLR, giao_skip);
+        d_tr = ar.alloc<Triple>(static_cast<i64>(triples->np) * max_sh);
       }
-      TripleBlocks triples(dev, orb_h_, aux_h_, pairs_, kSmallLR, giao_skip);
-      Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(triples.np) * max_sh);
       const int nraw = rk.orb.nshell;
       const bool need_zero = giao_skip || pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2;
       int s0 = s_first_[r];
@@ -1160,12 +1243,16 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
         int s1 = s0, cb = 0;
         while (s1 < s_last_[r] && cb + ncart_of(aux_h_.shells[s1].l) <= cmax) cb += ncart_of(aux_h_.shells[s1++].l);
         LDFT_REQUIRE(s1 > s0, "gto mgpu: arena too small for one auxiliary shell (GIAO)");
-        const i64 sblk = sxc * cmax;
-        const auto [nt, nsmall] = triples.expand(dev, nraw, s0, s1, d_tr);
-        if (need_zero)
-          for (int o = 0; o < 3; ++o) dev.zero(x + o * sblk, static_cast<std::size_t>(sxc) * cb * sizeof(double));
-        coulomb_3c_r(dev, rk.orb.shells, rk.orb.exps, rk.orb.coefs, rk.rys, d_tr, nt, x, nco, c0,
-                     sblk, nsmall, 0.0, triples.compact);
+        const i64 sblk = rk.dipoles ? rk.component_stride : sxc * cmax;
+        if (rk.dipoles) {
+          x = rk.dipoles + (c0 - rk.cart_first) * sxc;
+        } else {
+          const auto [nt, nsmall] = triples->expand(dev, nraw, s0, s1, d_tr);
+          if (need_zero)
+            for (int o = 0; o < 3; ++o) dev.zero(x + o * sblk, static_cast<std::size_t>(sxc) * cb * sizeof(double));
+          coulomb_3c_r(dev, rk.orb.shells, rk.orb.exps, rk.orb.coefs, rk.rys, d_tr, nt, x, nco, c0,
+                       sblk, nsmall, 0.0, triples->compact);
+        }
         const int p0 = aux_sph_off_[s0], pb = aux_sph_off_[s1] - p0;
         const double* bblk = bcp_mine + static_cast<i64>(p0 - my_q0) * sbc;
         if (f32) cast_d2f(dev, sbc * pb, bblk, bpf);
@@ -1193,12 +1280,18 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
       }
     }
 
-    rk.reduce_antisymmetric(dvj, 3, SkewInput::Projected);
-    rk.reduce_antisymmetric(dvk, 3, SkewInput::Raw);
-    if (r == 0) {
-      dev.download(vj, dvj, 3 * nn * sizeof(double));
-      dev.download(vk, dvk, 3 * nn * sizeof(double));
+    if (hybrid) {
+      giao_potential(dev, ns, *hybrid, dvj, dvk);
+      rk.project_right(dvj, 3, dco, nocc, vj);
+    } else {
+      rk.reduce_antisymmetric(dvj, 3, SkewInput::Projected);
+      rk.reduce_antisymmetric(dvk, 3, SkewInput::Raw);
+      if (r == 0) {
+        dev.download(vj, dvj, 3 * nn * sizeof(double));
+        dev.download(vk, dvk, 3 * nn * sizeof(double));
+      }
     }
+    rk.release_dipoles();
   });
 }
 
@@ -1275,7 +1368,7 @@ std::pair<double, double> GtoMgpu::vxc(const GtoXc& xc, const double* x, const d
   return {out_exc, out_nel};
 }
 
-void GtoMgpu::vxc_giao(const GtoXc& xc, const double* x, const double* y, int ncol, double* v) {
+void GtoMgpu::vxc_giao(const GtoXc& xc, const double* x, const double* y, int ncol, double* v, bool project) {
   LDFT_REQUIRE(grid_npoints_, "gto mgpu: no XC grid");
   const int ns = orb_h_.nsph;
   const i64 nn = static_cast<i64>(ns) * ns;
@@ -1285,17 +1378,22 @@ void GtoMgpu::vxc_giao(const GtoXc& xc, const double* x, const double* y, int nc
     Device& dev = *rk.dev;
     ArenaScope sc(dev.arena());
     double* dv = dev.arena().alloc<double>(3 * nn);
+    double* dx = nullptr;
     if (rk.grid) {
-      double* dx = dev.arena().alloc<double>(static_cast<i64>(ns) * ncol);
+      dx = dev.arena().alloc<double>(static_cast<i64>(ns) * ncol);
       double* dy = same ? dx : dev.arena().alloc<double>(static_cast<i64>(ns) * ncol);
       dev.upload(dx, x, static_cast<i64>(ns) * ncol * sizeof(double));
       if (!same) dev.upload(dy, y, static_cast<i64>(ns) * ncol * sizeof(double));
       rk.grid->vxc_giao(xc, dx, dy, ncol, dv);
-    } else {
-      dev.zero(dv, 3 * nn * sizeof(double));
     }
-    rk.reduce_antisymmetric(dv, 3, SkewInput::Projected);
-    if (r == 0) dev.download(v, dv, 3 * nn * sizeof(double));
+    if (project) {
+      // The closed-shell XC density factor is sqrt(2) Co.
+      rk.project_right(rk.grid ? dv : nullptr, 3, dx, ncol, v, 1.0 / std::sqrt(2.0));
+    } else {
+      if (!rk.grid) dev.zero(dv, 3 * nn * sizeof(double));
+      rk.reduce_antisymmetric(dv, 3, SkewInput::Projected);
+      if (r == 0) dev.download(v, dv, 3 * nn * sizeof(double));
+    }
   });
 }
 

@@ -3,6 +3,7 @@
 PySCF parses basis sets and ECPs on the host; the engine takes the shells as flat arrays."""
 
 import os
+from functools import lru_cache
 from typing import NamedTuple
 
 import numpy as np
@@ -36,23 +37,14 @@ def shells_from_mol(mol, prim_offset=0):
     return ints, dbls, exps, coefs
 
 
-def _cart2sph(mol, shells):
-    if mol.cart:
-        return np.eye(mol.nao)
+@lru_cache(maxsize=12)
+def _angular_blocks(lmax):
+    """One immutable transform per angular momentum, not a dense molecular matrix."""
     from pyscf.gto import cart2sph
 
-    # As in Mole.cart2sph_coeff, but only form the angular momenta used
-    # here, placing each block once into the final row-major array.
-    blocks = {l: cart2sph(l, normalized="sp") for l in np.unique(shells[:, 0]).tolist()}
-    result = np.zeros((mol.nao_cart(), mol.nao))
-    i = j = 0
-    for l in shells[:, 0]:
-        block = blocks[l]
-        nc, ns = block.shape
-        result[i:i + nc, j:j + ns] = block
-        i += nc
-        j += ns
-    return result
+    blocks = np.concatenate([cart2sph(l, normalized="sp").ravel() for l in range(lmax + 1)])
+    blocks.flags.writeable = False
+    return blocks
 
 
 def _ptr(a, t="d"):
@@ -201,11 +193,11 @@ class DensityFit:
 
     def __init__(self, mol, auxmol, arena_gib=None, lindep=1e-9, grid_gib=1.0,
                  fit_method=None, ldf_rdom=None, ldf_pcut=None, omega=0.0, compress=0.0, *, gpus=None, _profile=None,
-                 _require_stored=False):
+                 _require_stored=False, _prepare_giao=False):
         import ctypes
 
         from ._lib import check, lib
-        from .gto_mgpu import create_mgpu_handle, parse_gpus
+        from .gto_mgpu import mgpu_arena_gib, parse_gpus
         self.mol, self.auxmol, self.omega = mol, auxmol, float(omega)
         self.gpus = parse_gpus(gpus)
         distributed = len(self.gpus) > 1
@@ -225,13 +217,24 @@ class DensityFit:
         self.auto_reason = None
         si, sd, e, c = shells_from_mol(mol)
         ai, ad, ae, ac = shells_from_mol(auxmol)
-        c2s = _cart2sph(mol, si)
-        a2s = _cart2sph(auxmol, ai)
-        self.nao, self.naux = c2s.shape[1], a2s.shape[1]
+        self.nao, self.naux = mol.nao, auxmol.nao
         n, aux, occ = self.nao, self.naux, max(1, mol.nelectron // 2)
         col = 4 * n * (n + 1)
         grid = int(grid_gib * _GIB)
         cubic = 8 * n * aux * occ
+
+        def create(rdom_bohr=0.0, pcut=0.0):
+            h = ctypes.c_void_p()
+            ids = ",".join(map(str, self.gpus)).encode()
+            orb = None if mol.cart else _ptr(_angular_blocks(int(si[:, 0].max())))
+            aux_map = None if auxmol.cart else _ptr(_angular_blocks(int(ai[:, 0].max())))
+            check(lib().ldft_gto_create_blocks(
+                len(si), _ptr(si, "i"), _ptr(sd), _ptr(e), _ptr(c), orb, n,
+                len(ai), _ptr(ai, "i"), _ptr(ad), _ptr(ae), _ptr(ac), aux_map, aux,
+                ctypes.c_char_p(ids), ctypes.c_double(arena_gib), ctypes.c_double(self.omega),
+                int(self.fit_method == "local"), ctypes.c_double(rdom_bohr), ctypes.c_double(pcut),
+                ctypes.c_double(lindep), ctypes.byref(h)))
+            return h
 
         def placement(key):
             value = os.environ.get(key, "auto").strip().lower() or "auto"
@@ -263,8 +266,8 @@ class DensityFit:
                 raise NotImplementedError("multi-GPU GTO requires dense DF")
             self.direct = self.work_host = False
             self.b_device_cols = self.naux
-            self._h = create_mgpu_handle(mol, self.gpus, si, sd, e, c, c2s, ai, ad, ae, ac, a2s,
-                                         arena_gib=arena_gib, grid_gib=grid_gib)
+            arena_gib = mgpu_arena_gib(mol, auxmol, self.gpus, si, ai, arena_gib, grid_gib)
+            self._h = create()
         else:
             gpu = self.gpus[0] if self.gpus else -1
             free, total = ctypes.c_double(), ctypes.c_double()
@@ -281,16 +284,13 @@ class DensityFit:
                                    scf_only=_profile == "scf")
                 if (_profile and plan.direct and host_room is not None and host_room >= 0
                         and not plan.fits(room, host_room) and _matches_pcsseg2(mol)):
-                    rescue = _rescue_plan(_profile, n, aux, occ, c2s.shape[0], int(ai[:, 0].max()), grid,
+                    rescue = _rescue_plan(_profile, n, aux, occ, mol.nao_cart(), int(ai[:, 0].max()), grid,
                                           local_arena, room, host_room, lambda: _local_bound(mol, auxmol, 1.8))
                     if rescue:
                         local_arena = rescue.arena
                         self.fit_method = "local"
                         self.auto_reason = "stored and direct DF exceed memory budget"
 
-            args = (len(si), _ptr(si, "i"), _ptr(sd), _ptr(e), _ptr(c), _ptr(c2s), n,
-                    len(ai), _ptr(ai, "i"), _ptr(ad), _ptr(ae), _ptr(ac), _ptr(a2s), aux)
-            h = ctypes.c_void_p()
         if self.fit_method == "local":
             rdom_ang = float(os.environ.get("LOUPDFT_GTO_LDF_RDOM", "1.8")) if ldf_rdom is None else float(ldf_rdom)
             pcut = float(os.environ.get("LOUPDFT_GTO_LDF_PCUT", "1e-10")) if ldf_pcut is None else float(ldf_pcut)
@@ -311,16 +311,10 @@ class DensityFit:
             if arena_gib is None:
                 if hw_env == "0":
                     # BC' and its unpermuted input coexist; hy_ is outside the arena.
-                    scratch = _giao_arena(n, aux, occ, c2s.shape[0], int(ai[:, 0].max()), grid)
+                    scratch = _giao_arena(n, aux, occ, mol.nao_cart(), int(ai[:, 0].max()), grid)
                     local_arena = max(local_arena, scratch + cubic, 2 * cubic + grid + 24 * aux**2)
                 arena_gib = local_arena / _GIB
-            local_args = (ctypes.c_double(arena_gib), ctypes.c_double(rdom_bohr), ctypes.c_double(pcut),
-                          ctypes.c_double(lindep), ctypes.byref(h))
-            if gpu < 0:
-                check(lib().ldft_gto_create_local(*args, *local_args))
-            else:
-                check(lib().ldft_gto_create_on(gpu, 1, *args, *local_args))
-            self._h = h
+            self._h = create(rdom_bohr, pcut)
             if self.work_host or hw_env == "0":
                 check(lib().ldft_gto_set_work_host(self._h, int(self.work_host)))
             if os.environ.get("LOUPDFT_GTO_PROFILE"):
@@ -334,9 +328,7 @@ class DensityFit:
                 raise ValueError("spectral compression requires stored B (not direct mode)")
             if arena_gib is None:
                 arena_gib = plan.arena / _GIB
-            check(lib().ldft_gto_create_rs_on(gpu, *args, ctypes.c_double(self.omega), ctypes.c_double(arena_gib),
-                                              ctypes.byref(h)))
-            self._h = h
+            self._h = create()
             if self.direct:
                 check(lib().ldft_gto_set_direct(self._h, 1))
             if self.work_host:
@@ -352,9 +344,16 @@ class DensityFit:
         device_factor = (cholesky and self.fit_method == "dense" and self.naux >= 512
                          and compress <= 0.0 and self.omega == 0.0)
         built = False
+        self._fused_giao = False
         if device_factor:
             accepted = ctypes.c_int()
-            check(lib().ldft_gto_build_cholesky(self._h, _ptr(m), ctypes.c_double(lindep), ctypes.byref(accepted)))
+            args = (self._h, _ptr(m), ctypes.c_double(lindep), ctypes.byref(accepted))
+            if distributed and _prepare_giao and os.environ.get("LOUPDFT_GTO_FUSE_GIAO") == "1":
+                prepared = ctypes.c_int()
+                check(lib().ldft_gto_build_cholesky_giao(*args, ctypes.byref(prepared)))
+                self._fused_giao = bool(prepared.value)
+            else:
+                check(lib().ldft_gto_build_cholesky(*args))
             built = bool(accepted.value)
         else:
             check(lib().ldft_gto_metric(self._h, _ptr(m)))
@@ -549,7 +548,7 @@ class DensityFit:
         check(lib().ldft_gto_exchange_delta(self._h, _ptr(x), _ptr(k)))
         return k
 
-    def _exchange_right(self, xs, anti, cosx):
+    def _exchange_right(self, xs, anti, cosx, project=None):
         """Stack of column-major K blocks, ready for direct contraction with occupied coefficients."""
         from ._lib import check, lib
         ncol = self._snk_kright if cosx else self._kright
@@ -562,9 +561,14 @@ class DensityFit:
             for i, x in enumerate(xs):
                 assert x.shape == (self.nao, ncol)
                 xf[i] = x.T
-        k = np.empty((len(xs), self.nao, self.nao))
-        exchange = lib().ldft_gto_snk_exchange_right if cosx else lib().ldft_gto_exchange_right
-        check(exchange(self._h, _ptr(xf), len(xs), int(anti), _ptr(k)))
+        k = np.empty((len(xs), ncol if project is not None else self.nao, self.nao))
+        if project is not None:
+            assert not anti and not cosx and project.shape == (self.nao, ncol)
+            co = np.asfortranarray(project, float)
+            check(lib().ldft_gto_exchange_right_project(self._h, _ptr(xf), len(xs), _ptr(co), ncol, _ptr(k)))
+        else:
+            exchange = lib().ldft_gto_snk_exchange_right if cosx else lib().ldft_gto_exchange_right
+            check(exchange(self._h, _ptr(xf), len(xs), int(anti), _ptr(k)))
         return k.swapaxes(1, 2)
 
     def get_k_right(self, xs, anti=False):
@@ -865,7 +869,10 @@ class DensityFit:
                                             max_compute_s=float(compute.max()))
         return float(ec_drpa.value), float(ec_xring.value), tdict
     def centres(self):
-        return np.ascontiguousarray(self.mol.atom_coords()[[int(s.split()[0]) for s in self.mol.ao_labels()]])
+        from pyscf.gto.mole import ATOM_OF
+
+        owners = np.repeat(self.mol._bas[:, ATOM_OF], np.diff(self.mol.ao_loc_nr()))
+        return self.mol.atom_coords()[owners]
 
     def _giao_probes(self):
         import ctypes
@@ -886,6 +893,29 @@ class DensityFit:
                                          _ptr(np.ascontiguousarray(dm, dtype=float)),
                                          _ptr(np.ascontiguousarray(d1, dtype=float)), _ptr(out)))
         return out[:, 0], out[:, 1]
+
+    def _giao_jk_project(self, co, dm, hybrid):
+        """Form (-J^(1) + hybrid/2 K^(1)) Co and keep the right factor for response."""
+        from ctypes import c_double
+        from ._lib import check, lib
+
+        co = np.asfortranarray(co, float)
+        out = np.empty((3, co.shape[1], self.nao))
+        d = None if dm is None else _ptr(np.asfortranarray(dm, float))
+        check(lib().ldft_gto_giao_jk_project(self._h, _ptr(co), co.shape[1], d, _ptr(self.centres()),
+                                             c_double(hybrid), _ptr(out)))
+        self._kright = co.shape[1]
+        return out.swapaxes(1, 2)
+
+    def _vxc_giao_project(self, co, kind, xs, cs):
+        from ctypes import c_double
+        from ._lib import check, lib
+
+        x = np.asfortranarray(np.sqrt(2.0) * co, float)
+        out = np.empty((3, co.shape[1], self.nao))
+        check(lib().ldft_gto_vxc_giao_project(self._h, self._KINDS[kind], c_double(xs), c_double(cs),
+                                              _ptr(x), co.shape[1], _ptr(out)))
+        return out.swapaxes(1, 2)
 
     def _giao_jk_raw(self, mocc, dm, cache_right):
         """Native -J^(1), -K^(1) in column-major blocks; dm = 2 mocc mocc^T."""

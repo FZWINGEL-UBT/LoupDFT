@@ -46,10 +46,12 @@ void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const doub
 // (ia r_d ib | ic) = (ia (r - B)_d ib | ic) + B_d (ia ib | ic), d = x, y, z (needs l_a + l_b + 1 <= kMaxLPair).
 // Symmetric in the two orbital indices. Supply lower-triangular shell pairs;
 // each component holds packed lower triangles by columns starting at auxiliary c0.
+// Optional ordinary integral output: full Cartesian stride, lower shell pairs,
+// same c0. The order used for the raised integrals also integrates the scalar.
 constexpr i64 cart_pairs(i64 nc) { return nc * (nc + 1) / 2; }
 void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                   const Triple* triples, int ntriples, double* out, int nc, int c0, i64 component_stride,
-                  int nsmall, double omega, bool compact);
+                  int nsmall, double omega, bool compact, double* scalar = nullptr);
 
 // Nuclear derivatives of the same integrals by differentiating the Gaussians,
 //   d/dA_x (ia ib|ic) = 2 alpha (ia+1_x ib|ic) - a_x (ia-1_x ib|ic),

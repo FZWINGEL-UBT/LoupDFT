@@ -405,7 +405,7 @@ def _field_integrals(mol):
     return h1, -mol.intor("int1e_igovlp", 3)
 
 
-def _occupied_exchange(fit, co, left, cosx, single, cached):
+def _occupied_exchange(fit, co, left, cosx, single, cached, project=False):
     """K[D1_oo] with left = -Co S1_oo. COSX takes the antisymmetric product explicitly."""
     if cosx:
         fit.set_k_snk_right(co)
@@ -413,17 +413,18 @@ def _occupied_exchange(fit, co, left, cosx, single, cached):
         fit.set_k_right(co)
     fit.set_k_single(single)
     try:
-        return fit._exchange_right(left if cosx else 2.0 * left, anti=cosx, cosx=cosx)
+        return fit._exchange_right(left if cosx else 2.0 * left, anti=cosx, cosx=cosx, project=co if project else None)
     finally:
         fit.set_k_single(False)
 
 
 def _native_df_rhs(mf, dm, co, cv, eo, cosx, single, timings):
-    """Project onto occupied columns on the CPU while the owning thread runs GPU derivatives."""
+    """Overlap one-electron terms with the device derivatives; transfer only occupied columns for in-core hybrids."""
     from concurrent.futures import ThreadPoolExecutor
 
     fit, hyb = mf.fit, mf.hyb
     cached = bool(hyb) and not cosx and fit._in_core_df
+    project = cached and 0 < co.shape[1] <= fit.nao
 
     def fields():
         if prepared is None:
@@ -453,12 +454,18 @@ def _native_df_rhs(mf, dm, co, cv, eo, cosx, single, timings):
         t = time.perf_counter()
         timings["int1e"] = t - start
         if mf.kind is not None:
-            vxc = fit.vxc_giao(None, mf.kind, mf.x_scale, mf.c_scale, factors=np.sqrt(2.0) * co)
-            xc = pool.submit(np.matmul, vxc, co)
-            del vxc
+            if project:
+                xc_o = fit._vxc_giao_project(co, mf.kind, mf.x_scale, mf.c_scale)
+            else:
+                vxc = fit.vxc_giao(None, mf.kind, mf.x_scale, mf.c_scale, factors=np.sqrt(2.0) * co)
+                xc = pool.submit(np.matmul, vxc, co)
+                del vxc
         timings["vxc_giao"] = time.perf_counter() - t if mf.kind is not None else 0.0
         t = time.perf_counter()
-        minus_j, minus_k = fit._giao_jk_raw(co, dm, cached)
+        if project:
+            jk_o = fit._giao_jk_project(co, dm, hyb)
+        else:
+            minus_j, minus_k = fit._giao_jk_raw(co, dm, cached)
         timings["jk_giao"] = time.perf_counter() - t
 
         # Only exposed worker time counts. Project J/K alongside the occupied exchange.
@@ -467,14 +474,15 @@ def _native_df_rhs(mf, dm, co, cv, eo, cosx, single, timings):
         timings["int1e"] += time.perf_counter() - t
         if mf.kind is not None:
             t = time.perf_counter()
-            rhs_o -= xc.result()
+            rhs_o -= xc_o if project else xc.result()
             timings["vxc_giao"] += time.perf_counter() - t
         t = time.perf_counter()
         if hyb:
-            jk = pool.submit(magnetic_jk, minus_j, minus_k)
-            k1 = _occupied_exchange(fit, co, left, cosx, single, cached)
-            rhs_o += 0.5 * hyb * (k1 @ co)
-            rhs_o += jk.result()
+            if not project:
+                jk = pool.submit(magnetic_jk, minus_j, minus_k)
+            k1 = _occupied_exchange(fit, co, left, cosx, single, cached, project)
+            rhs_o += 0.5 * hyb * (k1 if project else k1 @ co)
+            rhs_o += jk_o if project else jk.result()
         else:
             rhs_o += minus_j @ co
     rhs = cv.T @ rhs_o
@@ -515,7 +523,6 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     else:
         Co, Cv = C[:, occ > 0], C[:, occ == 0]
         eo, ev = e[occ > 0], e[occ == 0]
-    dm = xp.asarray(mf.make_rdm1())
     ni = getattr(mf, "_numint", None)
     if native:
         omega, hyb, hf_like = 0.0, mf.hyb, mf.hyb != 0
@@ -531,6 +538,7 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
 
     distributed = native and len(mf.fit.gpus) > 1
     if not native:
+        dm = xp.asarray(mf.make_rdm1())
         # Overlap libcint with the response. The native engine contracts both
         # densities together after CPHF, without a per-atom AO matrix cache.
         from concurrent.futures import ThreadPoolExecutor
@@ -549,6 +557,11 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
                  and os.environ.get("LOUPDFT_GTO_GPU_CPHF", cg_default) != "0"
                  and C.shape == (mol.nao, mol.nao) and 0 < Co.shape[1] < mol.nao and ordered)
     timings["cphf_gpu"] = bool(device_cg)
+    if native:
+        # The device nuclear contraction also forms D from Co. No AO density
+        # crosses the host boundary for the closed-shell in-core DF path.
+        form_on_device = device_cg and not use_cosx and giao_2e == "df" and np.all(occ[:no] == 2)
+        dm = None if form_on_device else np.asarray(mf.make_rdm1())
 
     def vo(a):
         # Always contract occupied first in native host CG, including truncated orbital spaces.

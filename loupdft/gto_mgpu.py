@@ -62,12 +62,11 @@ def _partition(naux, ngpu, shells):
     return fitted, raw, max(nc)
 
 
-def create_mgpu_handle(mol, gpu_list, si, sd, e, c, c2s, ai, ad, ae, ac, a2s, arena_gib=None, grid_gib=1.0):
+def mgpu_arena_gib(mol, auxmol, gpu_list, si, ai, arena_gib, grid_gib):
     from ._lib import check, lib
-    from .gto import _ptr
 
-    nco, nao = c2s.shape
-    nca, naux = a2s.shape
+    nco, nao = mol.nao_cart(), mol.nao
+    nca, naux = auxmol.nao_cart(), auxmol.nao
     ngpu = len(gpu_list)
     if naux < ngpu:
         raise ValueError("fewer auxiliary columns than GPU ranks")
@@ -83,7 +82,7 @@ def create_mgpu_handle(mol, gpu_list, si, sd, e, c, c2s, ai, ad, ae, ac, a2s, ar
     pairs = len(si) * (len(si) + 1) // 2
     per_c = 8 * (3 * nco * (nco + 1) // 2 + 4 * nn + 3 * sbc) + 12 * pairs
     metric = 12 * len(ai)**2 + 8 * (nca**2 + nca * naux + naux**2)
-    basis = 8 * (nco * nao + nca * naux + 2 * nn) + (64 << 20)
+    basis = 8 * (nco * nao + 2 * nn) + (64 << 20)
     # Rank zero holds its final interleaved shard while factoring the full metric.
     need = basis + metric + 8 * naux * fitted[0]
     for p, q in zip(fitted, raw):
@@ -106,12 +105,6 @@ def create_mgpu_handle(mol, gpu_list, si, sd, e, c, c2s, ai, ad, ae, ac, a2s, ar
     if not math.isfinite(arena_gib) or arena_gib <= 0 or arena_gib * _GIB > limit:
         raise MemoryError(f"multi-GPU GTO: requested {arena_gib:.3f} GiB/rank, at most "
                           f"{max(0, limit) / _GIB:.3f} GiB/rank usable on {gpu_list} after reserves")
-    gpus_str = ",".join(str(x) for x in gpu_list).encode()
-    h = ctypes.c_void_p()
-    check(lib().ldft_gto_create_mgpu(
-        len(si), _ptr(si, "i"), _ptr(sd), _ptr(e), _ptr(c), _ptr(c2s), nao,
-        len(ai), _ptr(ai, "i"), _ptr(ad), _ptr(ae), _ptr(ac), _ptr(a2s), naux,
-        ctypes.c_double(arena_gib), ctypes.c_char_p(gpus_str), ctypes.byref(h)))
     if os.environ.get("LOUPDFT_GTO_PROFILE"):
         print(f"[gto] placement: {gpu_list}, fitted {fitted}, raw {raw}, arena {arena_gib:.2f} GiB/rank", flush=True)
-    return h
+    return arena_gib

@@ -323,27 +323,34 @@ void pack_3c(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux
   });
 }
 
-// Capture only the nonzeros within each shell. The caller owns the dense
-// matrix only until construction returns. All ranks use the same encoding.
-void HostBasis::set_transform(const double* c2s, int n) {
+// Capture only nonzeros within a shell. The C API accepts either the full
+// matrix or one reusable block per angular momentum, in increasing l.
+void HostBasis::set_transform(const double* c2s, int n, bool angular_blocks) {
   nsph = n;
   int total = 0;
   for (Shell& s : shells) {
     s.cart = total;
     total += ncart(s.l);
   }
+  LDFT_REQUIRE(c2s || (angular_blocks && n == total), "gto: missing spherical transform");
+  const bool cartesian = angular_blocks ? !c2s : n == total;
   meta.reserve(4LL * n + 1);
   meta.resize(3LL * n + 1);
   val.reserve(n);
   int j = 0;
   for (const Shell& s : shells) {
-    const int nc = ncart(s.l), np = n == total ? nc : 2 * s.l + 1;
+    const int nc = ncart(s.l), np = cartesian ? nc : 2 * s.l + 1;
     LDFT_REQUIRE(j + np <= n, "gto: more spherical functions in the shells than in cart2sph");
-    for (int end = j + np; j < end; ++j) {
+    const int first = j;
+    int offset = 0;
+    if (angular_blocks && c2s)
+      for (int l = 0; l < s.l; ++l) offset += ncart(l) * (2 * l + 1);
+    for (; j < first + np; ++j) {
       meta[j] = s.cart;
       meta[n + j] = nc;
       for (int c = s.cart; c < s.cart + nc; ++c) {
-        const double t = c2s[i64(c) * n + j];
+        const i64 index = angular_blocks ? offset + (c - s.cart) * np + j - first : i64(c) * n + j;
+        const double t = c2s ? c2s[index] : double(c - s.cart == j - first);
         if (t == 0.0) continue;
         meta.push_back(c);
         val.push_back(t);
@@ -354,14 +361,14 @@ void HostBasis::set_transform(const double* c2s, int n) {
   LDFT_REQUIRE(j == n, "gto: " << j << " spherical functions in the shells, " << n << " in cart2sph");
 }
 
-GtoDf::DevBasis upload_basis(Device& dev, const HostBasis& h) {
+GtoDf::DevBasis upload_basis(Device& dev, const HostBasis& h, bool dense) {
   GtoDf::DevBasis d;
   d.nshell = static_cast<int>(h.shells.size());
   if (d.nshell) d.ncart = h.shells.back().cart + ncart(h.shells.back().l);
   d.nsph = h.nsph;
   const i64 n = d.nsph;
   auto& ar = dev.arena();
-  d.c2s = ar.alloc_zero<double>(n * d.ncart);
+  if (dense) d.c2s = ar.alloc_zero<double>(n * d.ncart);
   d.sph_start = ar.alloc<int>(h.meta.size());
   d.sph_cnt = d.sph_start + n;
   d.sph_off = d.sph_cnt + n;
@@ -369,6 +376,7 @@ GtoDf::DevBasis upload_basis(Device& dev, const HostBasis& h) {
   d.sph_val = ar.alloc<double>(h.val.size());
   dev.upload(d.sph_start, h.meta.data(), h.meta.size() * sizeof(int));
   dev.upload(d.sph_val, h.val.data(), h.val.size() * sizeof(double));
+  if (!dense) return d;
   const int *off = d.sph_off, *row = d.sph_row;
   const double* v = d.sph_val;
   double* t = d.c2s;
@@ -1234,8 +1242,17 @@ int GtoDf::max_block_shells(int cmax) const {
   return most;
 }
 
+void giao_potential(Device& dev, int n, double hybrid, double* j, const double* raw_k) {
+  const i64 nn = i64(n) * n;
+  const double scale = 0.5 * hybrid;
+  parallel_for(dev, 3 * nn, [=] __device__(i64 i) {
+    const i64 block = i / nn, p = i % nn;
+    j[i] -= scale * (raw_k[i] - raw_k[block * nn + p / n + p % n * n]);
+  });
+}
+
 void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj,
-                    double* vk, bool reuse_right) {
+                    double* vk, bool reuse_right, std::optional<double> hybrid) {
   LDFT_REQUIRE(!reuse_right || (exchange_in_core() && naux_eff_ == aux_.nsph && by_ && by_cols_ == nocc &&
                                 nocc > 0 && nocc <= orb_.nsph),
                "gto: GIAO reuse requires uncompressed in-core DF and cached B Co with nocc columns");
@@ -1424,6 +1441,7 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
     pt.mark("contract");
     s0 = s1;
   }
+  if (hybrid) return giao_potential(dev_, ns, *hybrid, vj, vk);
   // vk - vk^T
   double* tmp = ar.alloc<double>(3 * nn);
   dev_.copy(tmp, vk, 3 * nn * sizeof(double));

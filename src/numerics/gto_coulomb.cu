@@ -71,12 +71,16 @@ LDFT_HD constexpr int small_max_i(int L) {
 struct Outs {
   double* p[3];
   int first = 0;
+  double* scalar = nullptr;
 };
 
 template <bool kR, int N>
 __device__ inline void store_3c(Outs out, i64 a, i64 b, i64 c, i64 sa, i64 sb, i64 sc, bool mirror,
                                 const Shell& B, const double acc[][N], int i) {
   if constexpr (kR) {
+    // The London recurrence already accumulated the zeroth moment. Keep
+    // both halves of a diagonal shell for the scalar spherical transform.
+    if (out.scalar) out.scalar[a + sb * (b + sb * (c - out.first))] = acc[0][i];
     if (a < b) return;  // within a diagonal shell
     const i64 pair = a + b * sb - b * (b + 1) / 2;
 #pragma unroll
@@ -1361,9 +1365,9 @@ void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const doub
 
 void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                   const Triple* triples, int ntriples, double* out, int nc, int c0, i64 component_stride,
-                  int nsmall, double omega, bool compact) {
+                  int nsmall, double omega, bool compact, double* scalar) {
   if (ntriples <= 0) return;
-  Outs o{{out, out + component_stride, out + 2 * component_stride}, c0};
+  Outs o{{out, out + component_stride, out + 2 * component_stride}, c0, scalar};
   const i64 sa = 1, sb = nc, sc = cart_pairs(nc);
   constexpr bool mirror_ab = false;
   const double omega2 = omega * omega;

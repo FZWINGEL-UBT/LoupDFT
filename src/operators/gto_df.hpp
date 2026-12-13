@@ -16,6 +16,7 @@
 //   before its final sign).
 #pragma once
 
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -34,7 +35,7 @@ struct HostBasis {
   std::vector<double> val;
   int nsph = 0;
 
-  void set_transform(const double* c2s, int n);
+  void set_transform(const double* c2s, int n, bool angular_blocks);
   const int* offsets() const { return meta.data() + 2 * nsph; }
   const int* rows() const { return offsets() + nsph + 1; }
 };
@@ -123,8 +124,9 @@ class GtoDf {
   // co: device nao x nocc; d: device nao x nao (= 2 Co Co^T); centres: host nao x 3 (each AO's atom);
   // vj, vk: device 3 x nao x nao (column-major blocks), overwritten.
   // reuse_right: set_exchange_right(co, nocc) just populated the device cache for this same Co.
+  // With hybrid, instead return the combined field in vj and leave vk as scratch.
   void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj, double* vk,
-               bool reuse_right = false);
+               bool reuse_right = false, std::optional<double> hybrid = std::nullopt);
   void giao_nuclei(const NuclearShielding& task, double* d_mat);
   int npair() const { return npair_; }
   // exchange() in single precision (unpacked blocks, products and per-block sums in FP32, summed in FP64):
@@ -247,7 +249,7 @@ class GtoDf {
 };
 
 // Shell Cartesian offsets must be set before upload; the host basis can be shared across ranks.
-GtoDf::DevBasis upload_basis(Device& dev, const HostBasis& h);
+GtoDf::DevBasis upload_basis(Device& dev, const HostBasis& h, bool dense = true);
 // Compute (P|Q); optionally return its inverse Cholesky factor to the host or directly into device storage.
 bool auxiliary_metric(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, const double* rys,
                       double omega, double* out, double* w, double lindep, double* device_w = nullptr);
@@ -260,6 +262,8 @@ void orb_to_sph(Device& dev, const GtoDf::DevBasis& orb, const double* cart, dou
 // Transform all three axes directly into out[pair(m,n) + p*npair] for p in [0,pb).
 void pack_3c(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, int p0, int pb, int c0,
              const double* cart, double* out);
+// Three column-major blocks: j -= hybrid/2 * (raw_k - raw_k^T).
+void giao_potential(Device& dev, int n, double hybrid, double* j, const double* raw_k);
 // Transform packed lower Cartesian dipoles into three skew field panels. Contract J in FP64;
 // fields holds 3 * nao² * pb floats (f32) or doubles, separate from the input.
 void giao_fields(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, int p0, int pb, int c0,
