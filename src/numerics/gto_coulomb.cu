@@ -30,10 +30,10 @@ constexpr int kWarps = 2;  // per block
 constexpr int kG = (kMaxLPair + 1) * (kMaxLAux + 1);  // G(e, f) of one axis
 constexpr int kI = 49 * (kMaxLAux + 1);               // I(a, b, f) of one axis: (la + 1)(lb + 1) <= 49
 
-LDFT_HD inline int ncart(int l) { return (l + 1) * (l + 2) / 2; }
+LDFT_HD constexpr int ncart(int l) { return (l + 1) * (l + 2) / 2; }
 
 // Exponents (i, j, k) of Cartesian component m of shell l (i descending, then j).
-LDFT_HD inline void cart_powers(int l, int m, int& i, int& j, int& k) {
+LDFT_HD constexpr void cart_powers(int l, int m, int& i, int& j, int& k) {
   int ii = l;
   while (m > l - ii) {
     m -= l - ii + 1;
@@ -69,26 +69,141 @@ LDFT_HD constexpr int small_max_i(int L) {
 }
 
 struct Outs {
-  double* p[4];
+  double* p[3];
+  int first = 0;
+  double* scalar = nullptr;
 };
 
+struct CachedOuts : Outs {
+  const int* offsets;
+  const GaussianProduct* values;
+};
+
+__device__ inline const GaussianProduct* product_run(const Outs&, Triple) { return nullptr; }
+__device__ inline const GaussianProduct* product_run(const CachedOuts& out, Triple tr) {
+  return out.values + out.offsets[tr.a * (tr.a + 1) / 2 + tr.b];
+}
+
+// The screen includes C.fac, so even a cached pair must be tested for
+// each triple. Do not fetch or compute the centre for a rejected pair.
+template <bool Small>
+__device__ inline bool primitive_product(const Shell& a, const Shell& b, int ia, int ib, const double* exps,
+                                         const double* coefs, double ab2, double fac, const GaussianProduct* products,
+                                         double& p, double& kab, double* center) {
+  if (products) {
+    const auto& prod = products[ia * b.nprim + ib];
+    p = prod.p;
+    kab = prod.kab;
+    if (fabs(kab * fac) < kPairCut) return false;
+    for (int x = 0; x < 3; ++x) center[x] = prod.center[x];
+  } else {
+    const double al = exps[a.prim + ia], be = exps[b.prim + ib];
+    p = al + be;
+    kab = exp(-al * be / p * ab2) * coefs[a.prim + ia] * coefs[b.prim + ib];
+    if (fabs(kab * fac) < kPairCut) return false;
+    // Keep the original FMA order even when the cache doesn't fit.
+    for (int x = 0; x < 3; ++x)
+      center[x] = (Small ? fma(be, b.center[x], al * a.center[x]) : fma(al, a.center[x], be * b.center[x])) / p;
+  }
+  return true;
+}
+
+template <bool kR, int N>
+__device__ inline void store_3c(Outs out, i64 a, i64 b, i64 c, i64 sa, i64 sb, i64 sc, bool mirror,
+                                const Shell& B, const double acc[][N], int i) {
+  if constexpr (kR) {
+    // The London recurrence already accumulated the zeroth moment. Keep
+    // both halves of a diagonal shell for the scalar spherical transform.
+    if (out.scalar) out.scalar[a + sb * (b + sb * (c - out.first))] = acc[0][i];
+    if (a < b) return;  // within a diagonal shell
+    const i64 pair = a + b * sb - b * (b + 1) / 2;
+#pragma unroll
+    for (int d = 0; d < 3; ++d)
+      out.p[d][pair + (c - out.first) * sc] = acc[d + 1][i] + B.center[d] * acc[0][i];
+  } else {
+    out.p[0][a * sa + b * sb + c * sc] = acc[0][i];
+    if (mirror) out.p[0][b * sa + a * sb + c * sc] = acc[0][i];
+  }
+}
+
+// The low-L kernel traverses identical Cartesian powers for every root
+// and contraction. Six bits per axis: four for the vertical-table offset
+// at b=0, two for the number of transfers. Grouped triples share a lookup.
+struct SmallPowers {
+  static constexpr int limit = 3, width = small_max_elements(limit);
+  int code[4][4][4][width];
+
+  static constexpr SmallPowers make(int raise) {
+    SmallPowers tab{};
+    for (int a = 0; a <= limit; ++a)
+      for (int b = 0; b + a <= limit; ++b)
+        for (int c = 0; c + b + a <= limit; ++c) {
+          int el = 0;
+          for (int ia = 0; ia < ncart(a); ++ia)
+            for (int ib = 0; ib < ncart(b); ++ib)
+              for (int ic = 0; ic < ncart(c); ++ic) {
+                int pa[3], pb[3], pc[3];
+                cart_powers(a, ia, pa[0], pa[1], pa[2]);
+                cart_powers(b, ib, pb[0], pb[1], pb[2]);
+                cart_powers(c, ic, pc[0], pc[1], pc[2]);
+                int packed = 0;
+                for (int x = 0; x < 3; ++x)
+                  packed |= (pa[x] + (a + b + raise + 1) * pc[x] + 16 * pb[x]) << (6 * x);
+                tab.code[a][b][c][el++] = packed;
+              }
+        }
+    return tab;
+  }
+};
+__device__ __constant__ SmallPowers small_powers[2] = {SmallPowers::make(0), SmallPowers::make(1)};
+
+// Same descending-k transfer as the general loop. With b <= 4 (including the dipole raise),
+// the coefficients of d^3 and d^4 are just {1, 4} and {1}; no binomial divisions are needed.
+LDFT_HD inline double compact_hrr(const double* g, int b, double d) {
+  static_assert(kCompactLOrb + 1 <= 4);
+  double s = g[b];
+  if (b == 0) return s;
+  s += b * d * g[b - 1];
+  if (b == 1) return s;
+  const double d2 = d * d;
+  s += (0.5 * (b * (b - 1))) * d2 * g[b - 2];
+  if (b == 2) return s;
+  const double d3 = d2 * d;
+  s += (b == 3 ? 1.0 : 4.0) * d3 * g[b - 3];
+  if (b == 4) s += d3 * d * g[0];
+  return s;
+}
+
 // kMode: 0 = full 1/r, 1 = long-range erf(omega r)/r, 2 = short-range erfc(|omega| r)/r = 1/r - erf(|omega| r)/r.
-template <bool kR, int kMode>
+template <bool kR, int kMode, int kCompactSlots = 0, bool kMetric = false, class Output = Outs>
 __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* shells, const double* exps,
                                                                  const double* coefs, const double* rys,
-                                                                 const Triple* triples, int ntriples, Outs outs,
+                                                                 const Triple* triples, int ntriples, Output outs,
                                                                  i64 sa, i64 sb, i64 sc, bool mirror, double omega2) {
-  constexpr int kPL = kR ? 8 : kPerLane;
+  // Each element tile repeats the primitive and root recurrences. Seven
+  // slots cover d-p-f and d-d-d in one pass on slow-FP64 devices. On
+  // fast-FP64 devices four slots leave more warps to hide table latency.
+  constexpr bool kCompact = kCompactSlots != 0;
+  static_assert(!kMetric || (!kCompact && !kR));
+  constexpr int kPL = kMetric ? 4 : kCompact ? kCompactSlots : (kR ? 8 : kPerLane);
   constexpr int kNo = kR ? 4 : 1;
-  __shared__ double sh_rw[kWarps][2 * kRysMaxRoots];
-  __shared__ double sh_g[kWarps][3][kG];
-  __shared__ double sh_i[kWarps][3][kI];
+  constexpr int kPair = 2 * kCompactLOrb + int(kR);
+  constexpr int kRoots = kCompact ? (kPair + kCompactLAux) / 2 + 1 : kRysMaxRoots;
+  constexpr int kGSize = kCompact ? (kPair + 1) * (kCompactLAux + 1) : kG;
+  constexpr int kISize = kMetric ? kG : kCompact ? (kCompactLOrb + 1) * (kCompactLOrb + 1 + int(kR)) * (kCompactLAux + 1) : kI;
+  __shared__ double sh_rw[kWarps][2 * kRoots];
+  // For the compact shell range an entire (root,axis) table fits per
+  // warp. Use an odd pitch to spread simultaneous FP64 writes over banks.
+  constexpr int kBatch = kCompact ? kRoots : 1;
+  static_assert(!kCompact || 3 * kBatch <= 32);
+  __shared__ double sh_g[kWarps][kBatch][3][kCompact ? (kGSize | 1) : kGSize];
+  __shared__ double sh_i[kWarps][3][kISize];
   const int wib = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int t = blockIdx.x * kWarps + wib;
   if (t >= ntriples) return;
   const Triple tr = triples[t];
   const Shell A = shells[tr.a], B = shells[tr.b], C = shells[tr.c];
-  const int la = A.l, lb = B.l, lc = C.l;
+  const int la = A.l, lb = kMetric ? 0 : B.l, lc = C.l;
   const int na = ncart(la), nb = ncart(lb), nc = ncart(lc), nel = na * nb * nc;
   const int lbt = lb + (kR ? 1 : 0);              // b tables up to lbt
   const int nr = (la + lbt + lc) / 2 + 1;
@@ -96,11 +211,16 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
   const int sa1 = la + 1, sab = sa1 * (lbt + 1);   // I[a + sa1 b + sab f]
   const int ni = sab * (lc + 1);
   double* rw = sh_rw[wib];
-  double(*G)[kG] = sh_g[wib];
-  double(*I)[kI] = sh_i[wib];
+  auto* G = sh_g[wib];
+  auto* I = sh_i[wib];
+  // The auxiliary metric has a constant s shell at B. With b = 0,
+  // I[a,0,f] is G[a,f], including its pitch. Read it before the next
+  // root reuses the table; no horizontal recurrence or copy is needed.
+  if constexpr (kMetric) I = G[0];
   const double AB[3] = {A.center[0] - B.center[0], A.center[1] - B.center[1], A.center[2] - B.center[2]};
   const double ab2 = AB[0] * AB[0] + AB[1] * AB[1] + AB[2] * AB[2];
   const double fac = A.fac * B.fac * C.fac;
+  const auto* products = product_run(outs, tr);
   for (int e0 = 0; e0 < nel; e0 += 32 * kPL) {
     double acc[kNo][kPL];
     int off[kPL];  // three 10-bit table offsets
@@ -118,14 +238,9 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
     }
     for (int ia_ = 0; ia_ < A.nprim; ++ia_)
       for (int ib_ = 0; ib_ < B.nprim; ++ib_) {
-        const double al = exps[A.prim + ia_], be = exps[B.prim + ib_], p = al + be;
-        const double kab = exp(-al * be / p * ab2) * coefs[A.prim + ia_] * coefs[B.prim + ib_];
-        if (fabs(kab * fac) < kPairCut) continue;  // the same on every lane: no divergence
-        double P[3], PA[3];
-        for (int x = 0; x < 3; ++x) {
-          P[x] = (al * A.center[x] + be * B.center[x]) / p;
-          PA[x] = P[x] - A.center[x];
-        }
+        double p, kab, P[3], PA[3];
+        if (!primitive_product<false>(A, B, ia_, ib_, exps, coefs, ab2, fac, products, p, kab, P)) continue;
+        for (int x = 0; x < 3; ++x) PA[x] = P[x] - A.center[x];
         for (int ic_ = 0; ic_ < C.nprim; ++ic_) {
           const double q = exps[C.prim + ic_];
           double PC[3], pc2 = 0.0;
@@ -144,34 +259,42 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
             if (lane < 2 * nr) rw[lane] = rys_value(rys, nr, T, lane);
             sync32();
             for (int r = 0; r < nr; ++r) {
-              const double u = use_erf ? (rw[r] * theta) : rw[r];
-              if (lane < 3) {  // vertical recurrence of axis `lane`
-                const int x = lane;
-              const double b00 = 0.5 * u / (p + q), b10 = 0.5 * (1.0 - rho * u / p) / p,
-                           b01 = 0.5 * (1.0 - rho * u / q) / q;
-              const double c00 = PA[x] - rho / p * u * PC[x], c00p = rho / q * u * PC[x];
-              double* g = G[x];
-              g[0] = x == 0 ? rw[nr + r] * pref : 1.0;
-              if (E >= 1) g[1] = c00 * g[0];
-              for (int e = 1; e < E; ++e) g[e + 1] = c00 * g[e] + e * b10 * g[e - 1];
-              for (int f = 0; f < lc; ++f) {
-                const double* cur = g + ldg * f;
-                const double* prv = g + ldg * (f - 1);
-                double* nxt = g + ldg * (f + 1);
-                for (int e = 0; e <= E; ++e) {
-                  double v = c00p * cur[e];
-                  if (f) v += f * b01 * prv[e];
-                  if (e) v += e * b00 * cur[e - 1];
-                  nxt[e] = v;
+              // Each root needs only three independent vertical recurrences.
+              // Build them together; contract in the original root order.
+              if ((!kCompact || r == 0) && lane < (kCompact ? 3 * nr : 3)) {
+                const int root = kCompact ? lane / 3 : r, x = kCompact ? lane % 3 : lane;
+                const double u = use_erf ? (rw[root] * theta) : rw[root];
+                const double b00 = 0.5 * u / (p + q), b10 = 0.5 * (1.0 - rho * u / p) / p,
+                             b01 = 0.5 * (1.0 - rho * u / q) / q;
+                const double c00 = PA[x] - rho / p * u * PC[x], c00p = rho / q * u * PC[x];
+                double* g = G[kCompact ? root : 0][x];
+                g[0] = x == 0 ? rw[nr + root] * pref : 1.0;
+                if (E >= 1) g[1] = c00 * g[0];
+                for (int e = 1; e < E; ++e) g[e + 1] = c00 * g[e] + e * b10 * g[e - 1];
+                for (int f = 0; f < lc; ++f) {
+                  const double* cur = g + ldg * f;
+                  const double* prv = g + ldg * (f - 1);
+                  double* nxt = g + ldg * (f + 1);
+                  for (int e = 0; e <= E; ++e) {
+                    double v = c00p * cur[e];
+                    if (f) v += f * b01 * prv[e];
+                    if (e) v += e * b00 * cur[e - 1];
+                    nxt[e] = v;
+                  }
                 }
               }
-            }
             sync32();
-            for (int k = lane; k < 3 * ni; k += 32) {  // transfer to b
-              const int x = k / ni, j = k % ni;
+            for (int k = lane; !kMetric && k < 3 * ni; k += 32) {  // transfer to b
+              // Interleave axes in the compact tables. Mapping a lane to
+              // (axis, entry) then needs no division by the shell-dependent ni.
+              const int x = kCompact ? k % 3 : k / ni, j = kCompact ? k / 3 : k % ni;
               const int a = j % sa1, b = (j / sa1) % (lbt + 1), f = j / sab;
-              const double* g = G[x] + ldg * f + a;
+              const double* g = G[kCompact ? r : 0][x] + ldg * f + a;
               const double d = AB[x];
+              if constexpr (kCompact) {
+                I[x][j] = compact_hrr(g, b, d);
+                continue;
+              }
               double s = 0.0, binom = 1.0, pw = 1.0;
               for (int kk = b; kk >= 0; --kk) {
                 s += binom * pw * g[kk];
@@ -180,7 +303,7 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
               }
               I[x][j] = s;
             }
-            sync32();
+            if constexpr (!kMetric) sync32();
             for (int s = 0; s < kPL; ++s) {
               if (e0 + lane + 32 * s >= nel) break;
               const int o = off[s];
@@ -202,28 +325,24 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
       if (e >= nel) break;
       const int ic = e % nc, ib = (e / nc) % nb, ia = e / (nc * nb);
       const i64 fa = A.cart + ia, fb = B.cart + ib, fc = C.cart + ic;
-      for (int o = 0; o < kNo; ++o) {
-        const double v = o == 0 ? acc[0][s] : acc[o][s] + B.center[o - 1] * acc[0][s];
-        if (kR && o == 0 && !outs.p[0]) continue;  // plain integrals not wanted
-        outs.p[o][fa * sa + fb * sb + fc * sc] = v;
-        if (mirror) outs.p[o][fb * sa + fa * sb + fc * sc] = v;
-      }
+      store_3c<kR>(outs, fa, fb, fc, sa, sb, sc, mirror, B, acc, s);
     }
   }
 }
 
 // One thread per triple for l_a + l_b + l_c <= kSmallL (kSmallL 3: at most 27 functions, three roots with b raised):
 // the same quadrature, with every table in registers / local memory.
-template <bool kR, int kL, int kMode>
+template <bool kR, int kL, int kMode, class Output>
 __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shells, const double* exps,
                                                                const double* coefs, const double* rys,
-                                                               const Triple* triples, int ntriples, Outs outs,
+                                                               const Triple* triples, int ntriples, Output outs,
                                                                i64 sa, i64 sb, i64 sc, bool mirror, double omega2) {
   constexpr int kNo = kR ? 4 : 1;
-  constexpr int kE = kL + 2;          // e up to la + lbt <= kL + 1
-  constexpr int kF = kL + 1;          // f up to lc <= kL
+  // (E + 1) + (lc + 1) <= kL + int(kR) + 2; their product is largest when balanced.
+  constexpr int kSum = kL + int(kR) + 2;
+  constexpr int kGSize = kSum * kSum / 4;
   constexpr int kMaxEl = small_max_elements(kL);  // largest ncart(la) ncart(lb) ncart(lc), sum <= kL
-  constexpr int kRoots = (kL + 1) / 2 + 1;
+  constexpr int kRoots = (kL + int(kR)) / 2 + 1;
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= ntriples) return;
   const Triple tr = triples[t];
@@ -237,21 +356,21 @@ __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shel
   const double ab2 = AB[0] * AB[0] + AB[1] * AB[1] + AB[2] * AB[2];
   const double fac = A.fac * B.fac * C.fac;
   double acc[kNo][kMaxEl];
+  // Only p-p-p uses all 27 slots. Clear the same prefix that we accumulate
+  // and store, including when every primitive pair is screened out.
+  for (int el = 0; el < nel; ++el)
 #pragma unroll
-  for (int o = 0; o < kNo; ++o)
-#pragma unroll
-    for (int e = 0; e < kMaxEl; ++e) acc[o][e] = 0.0;
-  double G[3][kE * kF];
+    for (int o = 0; o < kNo; ++o) acc[o][el] = 0.0;
+  const int ldg = E + 1;
+  static_assert(kL <= SmallPowers::limit && kGSize <= 16);
+  const int* offsets = small_powers[int(kR)].code[la][lb][lc];
+  const auto* products = product_run(outs, tr);
+  double G[3][kGSize];
   for (int ia_ = 0; ia_ < A.nprim; ++ia_)
     for (int ib_ = 0; ib_ < B.nprim; ++ib_) {
-      const double al = exps[A.prim + ia_], be = exps[B.prim + ib_], p = al + be;
-      const double kab = exp(-al * be / p * ab2) * coefs[A.prim + ia_] * coefs[B.prim + ib_];
-      if (fabs(kab * fac) < kPairCut) continue;
-      double P[3], PA[3];
-      for (int x = 0; x < 3; ++x) {
-        P[x] = (al * A.center[x] + be * B.center[x]) / p;
-        PA[x] = P[x] - A.center[x];
-      }
+      double p, kab, P[3], PA[3];
+      if (!primitive_product<true>(A, B, ia_, ib_, exps, coefs, ab2, fac, products, p, kab, P)) continue;
+      for (int x = 0; x < 3; ++x) PA[x] = P[x] - A.center[x];
       for (int ic_ = 0; ic_ < C.nprim; ++ic_) {
         const double q = exps[C.prim + ic_];
         double PC[3], pc2 = 0.0;
@@ -280,40 +399,27 @@ __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shel
             for (int e = 1; e < E; ++e) g[e + 1] = c00 * g[e] + e * b10 * g[e - 1];
             for (int f = 0; f < lc; ++f)
               for (int e = 0; e <= E; ++e) {
-                double v = c00p * g[e + kE * f];
-                if (f) v += f * b01 * g[e + kE * (f - 1)];
-                if (e) v += e * b00 * g[e - 1 + kE * f];
-                g[e + kE * (f + 1)] = v;
+                double v = c00p * g[e + ldg * f];
+                if (f) v += f * b01 * g[e + ldg * (f - 1)];
+                if (e) v += e * b00 * g[e - 1 + ldg * f];
+                g[e + ldg * (f + 1)] = v;
               }
           }
+          for (int el = 0; el < nel; ++el) {
+            const int packed = offsets[el];
+            double v[3], vr[3];
 #pragma unroll
-          for (int el = 0; el < kMaxEl; ++el) {
-            if (el >= nel) break;
-            const int ic = el % nc, ib = (el / nc) % nb, ia = el / (nc * nb);
-            int pa[3], pb[3], pc[3];
-            cart_powers(la, ia, pa[0], pa[1], pa[2]);
-            cart_powers(lb, ib, pb[0], pb[1], pb[2]);
-            cart_powers(lc, ic, pc[0], pc[1], pc[2]);
-            double v[3], vr[3];  // I(a, b, f) and I(a, b + 1, f) per axis
             for (int x = 0; x < 3; ++x) {
-              const double* g = G[x] + kE * pc[x] + pa[x];
-              const double d = AB[x];
-              // I(a, b) = sum_k binom(b, k) d^(b - k) G(a + k); I(a, b + 1) = I(a + 1, b) + d I(a, b)
-              double s = 0.0, s1 = 0.0, binom = 1.0, pw = 1.0;
-              for (int kk = pb[x]; kk >= 0; --kk) {
-                s += binom * pw * g[kk];
-                if (kR) s1 += binom * pw * g[kk + 1];
-                binom = binom * kk / (pb[x] - kk + 1);
-                pw *= d;
-              }
-              v[x] = s;
-              vr[x] = s1 + d * s;
+              const int code = packed >> (6 * x), b = (code >> 4) & 3;
+              const double* g = G[x] + (code & 15);
+              v[x] = compact_hrr(g, b, AB[x]);
+              if constexpr (kR) vr[x] = compact_hrr(g + 1, b, AB[x]) + AB[x] * v[x];
             }
             acc[0][el] += v[0] * v[1] * v[2];
-            if (kR) {
-              acc[kNo > 1 ? 1 : 0][el] += vr[0] * v[1] * v[2];
-              acc[kNo > 2 ? 2 : 0][el] += v[0] * vr[1] * v[2];
-              acc[kNo > 3 ? 3 : 0][el] += v[0] * v[1] * vr[2];
+            if constexpr (kR) {
+              acc[1][el] += vr[0] * v[1] * v[2];
+              acc[2][el] += v[0] * vr[1] * v[2];
+              acc[3][el] += v[0] * v[1] * vr[2];
             }
           }
         }
@@ -325,13 +431,7 @@ __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shel
     if (el >= nel) break;
     const int ic = el % nc, ib = (el / nc) % nb, ia = el / (nc * nb);
     const i64 fa = A.cart + ia, fb = B.cart + ib, fc = C.cart + ic;
-#pragma unroll
-    for (int o = 0; o < kNo; ++o) {
-      const double v = o == 0 ? acc[0][el] : acc[o][el] + B.center[o - 1] * acc[0][el];
-      if (kR && o == 0 && !outs.p[0]) continue;
-      outs.p[o][fa * sa + fb * sb + fc * sc] = v;
-      if (mirror) outs.p[o][fb * sa + fa * sb + fc * sc] = v;
-    }
+    store_3c<kR>(outs, fa, fb, fc, sa, sb, sc, mirror, B, acc, el);
   }
 }
 
@@ -1240,7 +1340,7 @@ void coulomb_3c_ip(Device& dev, const Shell* shells, const double* exps, const d
                    const Triple* triples, int ntriples, double* const out[3], i64 sa, i64 sb, i64 sc, bool with_b,
                    int nsmall) {
   if (ntriples <= 0) return;
-  Outs o{{out[0], out[1], out[2], nullptr}};
+  Outs o{{out[0], out[1], out[2]}};
   if (nsmall > 0) {
     if (with_b)
       coulomb_3c_ip_small_kernel<true, kSmallLIp><<<(nsmall + 127) / 128, 128, 0, dev.stream()>>>(
@@ -1266,9 +1366,9 @@ int order_small_first(std::vector<Triple>& triples, const std::vector<Shell>& sh
 
 void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                 const Triple* triples, int ntriples, double* out, i64 sa, i64 sb, i64 sc, bool mirror_ab,
-                int nsmall, double omega) {
+                int nsmall, double omega, bool compact, ProductCache cache) {
   if (ntriples <= 0) return;
-  Outs o{{out, nullptr, nullptr, nullptr}};
+  Outs o{{out, nullptr, nullptr}};
   const double omega2 = omega * omega;
   if (nsmall > 0) {
     const int nb = (nsmall + 127) / 128;
@@ -1278,6 +1378,9 @@ void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const doub
     else if (omega < 0.0)
       coulomb_3c_small_kernel<false, kSmallL, 2><<<nb, 128, 0, dev.stream()>>>(
           shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc, mirror_ab, omega2);
+    else if (cache.offsets)
+      coulomb_3c_small_kernel<false, kSmallL, 0><<<nb, 128, 0, dev.stream()>>>(
+          shells, exps, coefs, rys, triples, nsmall, CachedOuts{o, cache.offsets, cache.small}, sa, sb, sc, mirror_ab, 0.0);
     else
       coulomb_3c_small_kernel<false, kSmallL, 0><<<nb, 128, 0, dev.stream()>>>(
           shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc, mirror_ab, 0.0);
@@ -1292,6 +1395,19 @@ void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const doub
   else if (omega < 0.0)
     coulomb_3c_kernel<false, 2><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
         shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, omega2);
+  else if (!sb && !mirror_ab)  // zero B stride: one component, as in (P 1 | Q)
+    coulomb_3c_kernel<false, 0, 0, true><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, false, 0.0);
+  else if (cache.offsets)
+    coulomb_3c_kernel<false, 0, 7><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, CachedOuts{o, cache.offsets, cache.warp}, sa, sb, sc,
+        mirror_ab, 0.0);
+  else if (compact && dev.fp64_ratio() >= 16)
+    coulomb_3c_kernel<false, 0, 7><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, 0.0);
+  else if (compact)
+    coulomb_3c_kernel<false, 0, 4><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, 0.0);
   else
     coulomb_3c_kernel<false, 0><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
         shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, 0.0);
@@ -1299,10 +1415,12 @@ void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const doub
 }
 
 void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
-                  const Triple* triples, int ntriples, double* const out[4], i64 sa, i64 sb, i64 sc, bool mirror_ab,
-                  int nsmall, double omega) {
+                  const Triple* triples, int ntriples, double* out, int nc, int c0, i64 component_stride,
+                  int nsmall, double omega, bool compact, double* scalar, ProductCache cache) {
   if (ntriples <= 0) return;
-  Outs o{{out[0], out[1], out[2], out[3]}};
+  Outs o{{out, out + component_stride, out + 2 * component_stride}, c0, scalar};
+  const i64 sa = 1, sb = nc, sc = cart_pairs(nc);
+  constexpr bool mirror_ab = false;
   const double omega2 = omega * omega;
   if (nsmall > 0) {
     const int nb = (nsmall + 127) / 128;
@@ -1312,6 +1430,9 @@ void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const do
     else if (omega < 0.0)
       coulomb_3c_small_kernel<true, kSmallLR, 2><<<nb, 128, 0, dev.stream()>>>(
           shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc, mirror_ab, omega2);
+    else if (cache.offsets)
+      coulomb_3c_small_kernel<true, kSmallLR, 0><<<nb, 128, 0, dev.stream()>>>(
+          shells, exps, coefs, rys, triples, nsmall, CachedOuts{o, cache.offsets, cache.small}, sa, sb, sc, mirror_ab, 0.0);
     else
       coulomb_3c_small_kernel<true, kSmallLR, 0><<<nb, 128, 0, dev.stream()>>>(
           shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc, mirror_ab, 0.0);
@@ -1326,6 +1447,16 @@ void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const do
   else if (omega < 0.0)
     coulomb_3c_kernel<true, 2><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
         shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, omega2);
+  else if (cache.offsets)
+    coulomb_3c_kernel<true, 0, 7><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, CachedOuts{o, cache.offsets, cache.warp}, sa, sb, sc,
+        mirror_ab, 0.0);
+  else if (compact && dev.fp64_ratio() >= 16)
+    coulomb_3c_kernel<true, 0, 7><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, 0.0);
+  else if (compact)
+    coulomb_3c_kernel<true, 0, 4><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, 0.0);
   else
     coulomb_3c_kernel<true, 0><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
         shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, 0.0);

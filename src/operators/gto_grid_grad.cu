@@ -34,6 +34,56 @@ __device__ inline void becke_s(double nu, double& s, double& ds) {
   ds = -0.5 * 27.0 / 8.0 * (1.0 - p2 * p2) * (1.0 - p1 * p1) * (1.0 - p0 * p0);
 }
 
+// Adjacent lanes share an atom and process consecutive points. This keeps
+// the serial, atom-ordered normalization in a few warps, not one lane per
+// warp. Each point still multiplies the same factors in the same order.
+constexpr int kWeightThreads = 512;
+__global__ void weight_kernel(int n, int natm, const double* atoms, const double* inv, const double* radii,
+                              const double* pts, const int* owner, double* weights) {
+  __shared__ double dist[kWeightThreads], part[kWeightThreads];
+  const int lane = threadIdx.x, b = threadIdx.y, stride = blockDim.x;
+  const int i = blockIdx.x * stride + lane, t = b * stride + lane;
+  if (i < n) {
+    const double x = pts[4LL * i] - atoms[3 * b], y = pts[4LL * i + 1] - atoms[3 * b + 1],
+                 z = pts[4LL * i + 2] - atoms[3 * b + 2];
+    dist[t] = sqrt(x * x + y * y + z * z);
+  }
+  __syncthreads();
+  if (i < n) {
+    const double db = dist[t];
+    double p = 1.0;
+#pragma unroll 4
+    for (int c = 0; c < natm; ++c) {
+      const double mu = (db - dist[c * stride + lane]) * inv[c * natm + b];
+      double s, ds;
+      becke_s(mu + radii[c * natm + b] * (1.0 - mu * mu), s, ds);
+      p *= b == c ? 1.0 : s;
+    }
+    part[t] = p;
+  }
+  __syncthreads();
+  if (i < n && b == 0) {
+    double z = 0.0;
+    for (int c = 0; c < natm; ++c) z += part[c * stride + lane];
+    const int a = owner[i];
+    weights[i] = a < 0 || a >= natm ? 0.0 : pts[4LL * i + 3] * part[a * stride + lane] / z;
+  }
+}
+
+std::vector<double> inverse_distances(int n, const double* atoms) {
+  std::vector<double> inv(i64(n) * n);
+  for (int b = 0; b < n; ++b)
+    for (int c = 0; c < b; ++c) {
+      double r2 = 0;
+      for (int x = 0; x < 3; ++x) {
+        const double d = atoms[3 * b + x] - atoms[3 * c + x];
+        r2 += d * d;
+      }
+      inv[b * n + c] = inv[c * n + b] = 1.0 / std::sqrt(r2);
+    }
+  return inv;
+}
+
 // One thread per point: its weight's derivative times f into per-atom sums in shared memory.
 __global__ __launch_bounds__(kBeckeThreads) void becke_grad_kernel(int npts, const double* pts, const int* owner,
                                                                    const double* vol, const double* f, int natm,
@@ -194,6 +244,36 @@ void GtoGrid::eval_ao2(int c, double* phi, double* hes) {
   });
 }
 
+void becke_weights(Device& dev, int natm, const double* atoms, const double* radii, int n,
+                   const double* points, const int* owner, double* weights) {
+  LDFT_REQUIRE(natm > 0 && natm <= kBeckeThreads, "gto: unsupported Becke partition size");
+  if (!n) return;
+  auto& ar = dev.arena();
+  ArenaScope sc(ar);
+  const auto inv = inverse_distances(natm, atoms);
+  const int nn = natm * natm;
+  double* r = ar.alloc<double>(3 * natm);
+  double* rinv = ar.alloc<double>(nn);
+  double* ra = ar.alloc<double>(nn);
+  dev.upload(r, atoms, 3 * natm * sizeof(double));
+  dev.upload(rinv, inv.data(), nn * sizeof(double));
+  dev.upload(ra, radii, nn * sizeof(double));  // a[b,c] stored at c * natm + b
+  const int batch = std::min(n, 131072);
+  double* pts = ar.alloc<double>(4 * batch);
+  int* ow = ar.alloc<int>(batch);
+  double* w = ar.alloc<double>(batch);
+  int per = 32;
+  while (per * natm > kWeightThreads) per /= 2;
+  for (int i = 0; i < n; i += batch) {
+    const int count = std::min(n - i, batch);
+    dev.upload(pts, points + 4LL * i, 4 * count * sizeof(double));
+    dev.upload(ow, owner + i, count * sizeof(int));
+    weight_kernel<<<(count + per - 1) / per, dim3(per, natm), 0, dev.stream()>>>(count, natm, r, rinv, ra, pts, ow, w);
+    LDFT_CUDA(gpuGetLastError());
+    dev.download(weights + i, w, count * sizeof(double));
+  }
+}
+
 double GtoGrid::xc_grad(const GtoXc& xc, const double* xf, int ncol, int natm, const std::vector<double>& atoms,
                         const std::vector<int>& ao_atom, const std::vector<int>& owner,
                         const std::vector<double>& vol, const std::vector<double>& radii_a, double* grad) {
@@ -216,14 +296,7 @@ double GtoGrid::xc_grad(const GtoXc& xc, const double* xf, int ncol, int natm, c
   dev_.upload(d_own, own_s.data(), npoints_ * sizeof(int));
   dev_.upload(d_vol, vol_s.data(), npoints_ * sizeof(double));
   dev_.upload(d_aoat, ao_atom.data(), nao_ * sizeof(int));
-  std::vector<double> rinv(static_cast<std::size_t>(natm) * natm, 0.0);
-  for (int a = 0; a < natm; ++a)
-    for (int b = 0; b < natm; ++b) {
-      if (a == b) continue;
-      double r2 = 0.0;
-      for (int x = 0; x < 3; ++x) r2 += (atoms[3 * a + x] - atoms[3 * b + x]) * (atoms[3 * a + x] - atoms[3 * b + x]);
-      rinv[a * natm + b] = 1.0 / std::sqrt(r2);
-    }
+  const auto rinv = inverse_distances(natm, atoms.data());
   double* d_R = ar.alloc<double>(3LL * natm);
   double* d_rinv = ar.alloc<double>(static_cast<i64>(natm) * natm);
   double* d_ra = ar.alloc<double>(static_cast<i64>(natm) * natm);

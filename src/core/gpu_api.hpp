@@ -36,6 +36,7 @@ using gpuGraph_t = hipGraph_t;
 using gpuGraphExec_t = hipGraphExec_t;
 #define gpuSuccess hipSuccess
 #define gpuErrorInvalidValue hipErrorInvalidValue
+#define gpuErrorMemoryAllocation hipErrorOutOfMemory
 #define gpuErrorUnknown hipErrorUnknown
 #define gpuErrorInvalidResourceHandle hipErrorInvalidResourceHandle
 #define gpuGetLastError hipGetLastError
@@ -56,6 +57,7 @@ using gpuEvent_t = hipEvent_t;
 #define gpuEventCreateWithFlags hipEventCreateWithFlags
 #define gpuEventDisableTiming hipEventDisableTiming
 #define gpuEventRecord hipEventRecord
+#define gpuEventElapsedTime hipEventElapsedTime
 #define gpuEventDestroy hipEventDestroy
 #define gpuStreamWaitEvent hipStreamWaitEvent
 #define gpuStreamCreateWithFlags hipStreamCreateWithFlags
@@ -148,6 +150,7 @@ using gpuGraph_t = cudaGraph_t;
 using gpuGraphExec_t = cudaGraphExec_t;
 #define gpuSuccess cudaSuccess
 #define gpuErrorInvalidValue cudaErrorInvalidValue
+#define gpuErrorMemoryAllocation cudaErrorMemoryAllocation
 #define gpuErrorUnknown cudaErrorUnknown
 #define gpuErrorInvalidResourceHandle cudaErrorInvalidResourceHandle
 #define gpuGetLastError cudaGetLastError
@@ -168,6 +171,7 @@ using gpuEvent_t = cudaEvent_t;
 #define gpuEventCreateWithFlags cudaEventCreateWithFlags
 #define gpuEventDisableTiming cudaEventDisableTiming
 #define gpuEventRecord cudaEventRecord
+#define gpuEventElapsedTime cudaEventElapsedTime
 #define gpuEventDestroy cudaEventDestroy
 #define gpuStreamWaitEvent cudaStreamWaitEvent
 #define gpuStreamCreateWithFlags cudaStreamCreateWithFlags

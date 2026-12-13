@@ -179,6 +179,15 @@ int potrf_real(Device& dev, double* a, int n) {
   return static_cast<int>(h);
 }
 
+void trtri_real(Device& dev, double* a, int n) {
+  ArenaScope scope(dev.arena());
+  rocblas_int* info = dev.arena().alloc<rocblas_int>(1);
+  LDFT_LIB("rocSOLVER", rocsolver_dtrtri(dev.solver(), rocblas_fill_upper, rocblas_diagonal_non_unit, n, a, n, info));
+  rocblas_int status;
+  dev.download(&status, info, sizeof(status));
+  LDFT_REQUIRE(status == 0, "real trtri failed (info " << status << ")");
+}
+
 static void syevd_one(Device& dev, void* a, int n, double* w, bool real, rocblas_evect mode) {
   ArenaScope scope(dev.arena());
   double* e = dev.arena().alloc<double>(n > 0 ? n : 1);
@@ -202,6 +211,16 @@ std::size_t eigvals_bytes(Device&, void*, int n, double*, bool) {
 
 void eigvals(Device& dev, void* a, int n, double* w, bool real) {
   syevd_one(dev, a, n, w, real, rocblas_evect_none);
+}
+
+void polar_real(Device& dev, double* a, int n, double* rotation) {
+  ArenaScope scope(dev.arena());
+  double* vt = dev.arena().alloc<double>(static_cast<i64>(n) * n);
+  rocblas_int* info = dev.arena().alloc<rocblas_int>(1);
+  // Overwrite a with U. The n singular values and n-1 off-diagonals fit in rotation until the product.
+  LDFT_LIB("rocSOLVER", rocsolver_dgesvd(dev.solver(), rocblas_svect_overwrite, rocblas_svect_all, n, n, a, n,
+                                         rotation, nullptr, n, vt, n, rotation + n, rocblas_inplace, info));
+  finish_polar(dev, a, vt, n, rotation, info);
 }
 
 }  // namespace ldft::dense_solver

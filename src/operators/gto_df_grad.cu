@@ -190,8 +190,8 @@ void GtoDf::grad_jk(const double* x, int ncol, double hyb, double* h_ao, double*
   double* v = hk ? ar.alloc<double>(sbc * cmax) : nullptr;
   double* vp = hk ? ar.alloc<double>(sbc * cmax) : nullptr;
   double* hb = ar.alloc<double>(3LL * ns * cmax);
-  Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(pairs_.size()) * max_block_shells(cmax) + 1);
-  std::vector<Triple> tr;
+  TripleBlocks triples(dev_, orb_h_, aux_h_, pairs_, kSmallLIp, false);
+  Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(triples.np) * max_block_shells(cmax));
   const int nraw = orb_.nshell;
   int s0 = 0;
   while (s0 < aux_.nshell) {
@@ -199,14 +199,12 @@ void GtoDf::grad_jk(const double* x, int ncol, double hyb, double* h_ao, double*
     int s1 = s0, cb = 0;
     while (s1 < aux_.nshell && cb + ncart_l(aux_h_.shells[s1].l) <= cmax) cb += ncart_l(aux_h_.shells[s1++].l);
     LDFT_REQUIRE(s1 > s0, "gto: arena too small for one auxiliary shell (gradient)");
-    const int nsmall = block_triples(s0, s1, tr, kSmallLIp);
-    dev_.upload(d_tr, tr.data(), tr.size() * sizeof(Triple));
+    const auto [nt, nsmall] = triples.expand(dev_, nraw, s0, s1, d_tr);
     if (pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2)
       for (int o = 0; o < 3; ++o) dev_.zero(xc3 + o * sblk, sxc * cb * sizeof(double));
     pt.mark("setup");
     double* const outs[3] = {xc3 - c0 * sxc, xc3 + sblk - c0 * sxc, xc3 + 2 * sblk - c0 * sxc};
-    coulomb_3c_ip(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, static_cast<int>(tr.size()), outs, 1, nco,
-                  sxc, true, nsmall);
+    coulomb_3c_ip(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, outs, 1, nco, sxc, true, nsmall);
     pt.mark("int3c_ip");
     int p0 = 0, p1 = 0;
     for (int s = 0; s < s1; ++s) {
@@ -220,8 +218,8 @@ void GtoDf::grad_jk(const double* x, int ncol, double hyb, double* h_ao, double*
     }
     const int pb = p1 - p0;
     for (int dd = 0; dd < 3; ++dd) {
-      orb_to_sph(xc3 + dd * sblk, t, z, cb);
-      sph_axis(aux_, p0, pb, c0, nn, 1, z, nn, 0, sd + dd * nn * cmax, nn, 0);
+      orb_to_sph(dev_, orb_, xc3 + dd * sblk, t, z, cb);
+      sph_axis(dev_, aux_, p0, pb, c0, nn, 1, z, sd + dd * nn * cmax);
     }
     pt.mark("to_sph");
     // G block: gam[m + ns n + nn p] = c_P D_mn - hyb/2 (D BC'_P X^T)_mn

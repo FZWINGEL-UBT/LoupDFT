@@ -84,12 +84,12 @@ def lib() -> ctypes.CDLL:
 
 
 def release_cached_devices() -> int:
-    """Free the devices (stream, handles, memory arena) that freed systems left for reuse; returns how many."""
+    """Free idle devices and the cached NCCL/RCCL group. Return the number of devices freed."""
     return int(lib().ldft_release_cached_devices())
 
 
 def cached_devices() -> int:
-    """How many freed systems' devices the process keeps for reuse."""
+    """Number of idle devices, including molecular handles kept without their arenas."""
     return int(lib().ldft_cached_devices())
 
 

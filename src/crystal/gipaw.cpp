@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <mutex>
 
 #include "core/error.hpp"
 #include "numerics/simpson.hpp"
@@ -57,10 +59,12 @@ const SphereRule& sphere_rule() {
   return rule;
 }
 
-std::vector<double> ylm_l(int l, const double* v) {
-  double y[49];
+std::array<double, 2 * kLMax + 1> ylm_l(int l, const double* v) {
+  double y[(kLMax + 1) * (kLMax + 1)];
   real_ylm(l, v[0], v[1], v[2], y);
-  return std::vector<double>(y + lm_index(l, -l), y + lm_index(l, l) + 1);
+  std::array<double, 2 * kLMax + 1> out{};
+  std::copy_n(y + lm_index(l, -l), 2 * l + 1, out.begin());
+  return out;
 }
 
 // 1 below rs, 0 beyond rc, a cubic step between
@@ -101,16 +105,14 @@ std::vector<double> invert_small(std::vector<double> a, int n) {
   return inv;
 }
 
-}  // namespace
-
-std::vector<double> angular_l_im(int l) {
+std::vector<double> make_l_im(int l) {
   const SphereRule& R = sphere_rule();
   const int n = 2 * l + 1;
   const double eps = 1e-5;
   std::vector<double> out(3 * n * n, 0.0);
   for (std::size_t p = 0; p < R.w.size(); ++p) {
     const double* v = &R.v[3 * p];
-    const std::vector<double> y = ylm_l(l, v);
+    const auto y = ylm_l(l, v);
     for (int a = 0; a < 3; ++a) {
       // (r x grad)_a Y = d/de Y(r + e (e_a x r))
       double t[3] = {0.0, 0.0, 0.0};
@@ -122,7 +124,7 @@ std::vector<double> angular_l_im(int l) {
         vp[c] = v[c] + eps * t[c];
         vm[c] = v[c] - eps * t[c];
       }
-      const std::vector<double> yp = ylm_l(l, vp), ym = ylm_l(l, vm);
+      const auto yp = ylm_l(l, vp), ym = ylm_l(l, vm);
       // <Y_m|L_a|Y_m'> = -i int Y_m d Y_m' : imaginary part -int Y_m dY_m'
       for (int m = 0; m < n; ++m)
         for (int m2 = 0; m2 < n; ++m2)
@@ -132,13 +134,13 @@ std::vector<double> angular_l_im(int l) {
   return out;
 }
 
-std::vector<double> angular_dia(int l1, int l2) {
+std::vector<double> make_dia(int l1, int l2) {
   const SphereRule& R = sphere_rule();
   const int n1 = 2 * l1 + 1, n2 = 2 * l2 + 1;
   std::vector<double> out(9 * n1 * n2, 0.0);
   for (std::size_t p = 0; p < R.w.size(); ++p) {
     const double* v = &R.v[3 * p];
-    const std::vector<double> y1 = ylm_l(l1, v), y2 = ylm_l(l2, v);
+    const auto y1 = ylm_l(l1, v), y2 = ylm_l(l2, v);
     for (int a = 0; a < 3; ++a)
       for (int b = 0; b < 3; ++b) {
         const double k = (a == b ? 1.0 : 0.0) - v[a] * v[b];
@@ -147,6 +149,24 @@ std::vector<double> angular_dia(int l1, int l2) {
       }
   }
   return out;
+}
+
+}  // namespace
+
+// Only angular momenta used by the UPFs need quadrature. Each block
+// covers all m pairs and is shared by all atoms, species and ranks.
+const std::vector<double>& angular_l_im(int l) {
+  static std::array<std::once_flag, kLMax + 1> once;
+  static std::array<std::vector<double>, kLMax + 1> m;
+  std::call_once(once.at(l), [l] { m[l] = make_l_im(l); });
+  return m[l];
+}
+
+const std::vector<double>& angular_dia(int l1, int l2) {
+  static std::array<std::array<std::once_flag, kLMax + 1>, kLMax + 1> once;
+  static std::array<std::array<std::vector<double>, kLMax + 1>, kLMax + 1> m;
+  std::call_once(once.at(l1).at(l2), [l1, l2] { m[l1][l2] = make_dia(l1, l2); });
+  return m[l1][l2];
 }
 
 int GipawSpecies::nproj() const {
@@ -243,23 +263,58 @@ GipawSpecies::GipawSpecies(const Species& sp, const std::string& projector, doub
   for (auto& v : para_im) v.assign(np * np, 0.0);
   for (auto& row : dia)
     for (auto& v : row) v.assign(np * np, 0.0);
-  std::vector<std::vector<double>> lmat(kLMax + 1);
-  for (int lv = 1; lv <= kLMax; ++lv) lmat[lv] = angular_l_im(lv);
   for (int p = 0; p < np; ++p)
     for (int q = 0; q < np; ++q) {
       const int a = proj_orb[p], b = proj_orb[q], la = l[a], lb = l[b];
       const int ma = proj_m[p] + la, mb = proj_m[q] + lb;
       if (la == lb && la > 0) {
         const int n = 2 * la + 1;
-        for (int c = 0; c < 3; ++c) para_im[c][p * np + q] = r3[a * no + b] * lmat[la][(c * n + ma) * n + mb];
+        const auto& L = angular_l_im(la);
+        for (int c = 0; c < 3; ++c) para_im[c][p * np + q] = r3[a * no + b] * L[(c * n + ma) * n + mb];
       }
       if ((la - lb) % 2 == 0 && std::abs(la - lb) <= 2) {
-        const std::vector<double> ad = angular_dia(la, lb);
+        const auto& ad = angular_dia(la, lb);
         const int n1 = 2 * la + 1, n2 = 2 * lb + 1;
         for (int x = 0; x < 3; ++x)
           for (int y = 0; y < 3; ++y) dia[x][y][p * np + q] = r1[a * no + b] * ad[((x * 3 + y) * n1 + ma) * n2 + mb];
       }
     }
+}
+
+GipawData::GipawData(const std::vector<Species>& species, const std::string& shape, double ratio, double limit)
+    : projector(shape), rs_ratio(ratio), qmax(limit) {
+  constexpr double dq = 0.01;
+  LDFT_REQUIRE(qmax / dq <= std::numeric_limits<int>::max() - 8, "NMR: q exceeds the radial grid range");
+  const int nq = static_cast<int>(std::ceil(qmax / dq)) + 8;
+  sets.reserve(species.size());
+  for (const Species& sp : species) {
+    const GipawSpecies& g = sets.emplace_back(sp, projector, rs_ratio);
+    // As in FormFactors, channels of one l share j_l(qr). Keep the
+    // quadrature order and the device tables in the UPF's orbital order.
+    std::array<std::vector<int>, kLMax + 1> by_l;
+    std::vector<std::vector<double>> v(g.norb());
+    for (int i = 0; i < g.norb(); ++i) {
+      v[i].resize(nq);
+      by_l[g.l[i]].push_back(i);
+    }
+#pragma omp parallel
+    {
+      std::vector<double> jl(g.npt), aux(g.npt);
+#pragma omp for schedule(static)
+      for (int iq = 0; iq < nq; ++iq) {
+        const double q = iq * dq;
+        for (int l = 0; l <= kLMax; ++l) {
+          if (by_l[l].empty()) continue;
+          for (int j = 0; j < g.npt; ++j) jl[j] = sph_bessel(l, q * sp.r[j]);
+          for (int i : by_l[l]) {
+            for (int j = 0; j < g.npt; ++j) aux[j] = sp.r[j] * g.rp[i][j] * jl[j];
+            v[i][iq] = simpson(g.npt, aux.data(), sp.rab.data());
+          }
+        }
+      }
+    }
+    for (int i = 0; i < g.norb(); ++i) radial.emplace_back(dq, std::move(v[i]), g.l[i] % 2 == 0 ? 1 : -1);
+  }
 }
 
 }  // namespace ldft

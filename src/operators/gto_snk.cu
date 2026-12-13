@@ -752,7 +752,7 @@ void compute_sum_wphi(Device& dev, int n, int na, const double* phi, const doubl
 }  // namespace
 
 GtoSnK::GtoSnK(Device& dev, const std::vector<Shell>& shells, const std::vector<double>& exps,
-               const std::vector<double>& coefs, const std::vector<double>& c2s, int nao,
+               const std::vector<double>& coefs, const double* c2s, int nao,
                const std::vector<double>& points, int block)
     : dev_(dev), nshell_(static_cast<int>(shells.size())), nao_(nao), npoints_(static_cast<int>(points.size() / 4)) {
   if (const char* env_thr = std::getenv("LOUPDFT_COSX_THR")) thr_ = std::atof(env_thr);
@@ -764,7 +764,6 @@ GtoSnK::GtoSnK(Device& dev, const std::vector<Shell>& shells, const std::vector<
     LDFT_REQUIRE(ncart_of(s.l) <= kSnkMaxCart, "GtoSnK: orbital l " << s.l << " above 6");
     ncart_ = std::max(ncart_, s.cart + ncart_of(s.l));
   }
-  LDFT_REQUIRE(static_cast<i64>(c2s.size()) == static_cast<i64>(ncart_) * nao, "GtoSnK: cart2sph size");
 
   auto& ar = dev_.arena();
   auto send_d = [&](const std::vector<double>& h) {
@@ -788,11 +787,7 @@ GtoSnK::GtoSnK(Device& dev, const std::vector<Shell>& shells, const std::vector<
   exps_ = send_d(exps);
   coefs_ = send_d(coefs);
 
-  // c2s column-major ncart x nao
-  std::vector<double> cm(c2s.size());
-  for (int i = 0; i < ncart_; ++i)
-    for (int j = 0; j < nao_; ++j) cm[static_cast<i64>(j) * ncart_ + i] = c2s[static_cast<i64>(i) * nao_ + j];
-  c2s_ = send_d(cm);
+  c2s_ = c2s;
 
   cartesian_ = (ncart_ == nao_);
   std::vector<int> so(nshell_), nsp(nshell_), scart(nshell_), sncart(nshell_);

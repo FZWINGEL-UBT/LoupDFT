@@ -17,7 +17,8 @@ from ._lib import check, lib, ptr
 BUILD_KEYS = ("ecut", "ecut_rho", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin", "chefsi_degree",
               "symmetry_all_translations", "gemm_emulation", "k_window", "mgga_core_tau", "mgga_alpha_reg",
               "gemm_mantissa_bits", "gemm_emulation_work", "xc", "eigensolver", "precision",
-              "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid", "nmr_dual", "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache", "search_metric",
+              "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid", "nmr_dual", "nmr_eig",
+              "fft_prune", "fft_fused", "sym_orbits", "rho_real_fft", "table_cache", "search_metric",
               "conj_reuse", "tail_metric", "tail_gram", "fft_coop", "tail_rot", "tail_ortho",
               "paw_device", "paw_device_share", "hubbard_projectors", "profile", "smearing", "xc_orbits", "rs_projectors",
               "rs_mask", "nmr", "gpus", "ngpu", "gpu_split", "gpu_split_rows",
@@ -620,15 +621,24 @@ class System:
             eig_tol: float = 0.0) -> dict:
         """NMR shielding tensors (GIPAW, Pickard and Mauri 2001) of the last SCF state, in ppm.
 
-        Norm-conserving, ultrasoft or PAW data sets with GIPAW reconstruction (PAW: paw_as_gipaw), one spin, complex
-        wavefunctions; a full k-mesh (time reversal halves the passes) or a symmetric wedge (kmesh with
+        Norm-conserving, ultrasoft or PAW data sets with GIPAW reconstruction (PAW: paw_as_gipaw), one spin.
+        Accepts real Gamma, a full k-mesh (time reversal halves the passes) or a symmetric wedge (kmesh with
         symmetry=True: all passes on the irreducible k-points, tensors symmetrised). Returns total, bare, para, dia,
         and for ultrasoft / PAW sets para_oo (occupied-space part) and para_lq (L_R Q_R term) (natoms, 3, 3; zero for
         norm-conserving ones; bare holds all three currents, as QE-GIPAW prints it), core (natoms,), shape (3, 3)
         (-(8 pi / 3) chi), fsum and the susceptibilities chi_pgv, chi_vgv (3, 3; per volume, Gaussian), and
         iso = trace / 3 of total. `sigma[atom][b][a] = -dB_in,a / dB_b` (field B along b; QE-GIPAW's order).
 
-        Build the system with nmr=1 to size its device memory for this (all k-points in one pass)."""
+        Build with nmr=1 to size device memory for the response. At a single k-point a band-split SCF
+        distributes the zero-shift velocity columns and then whole nonzero shifts. ``work`` lists the
+        velocity columns, shifted k-points, eigen-correction columns (eig_rhs) and accepted Newton
+        solves (eig_newton) on each rank in gpu_layout order. With one k-point and a mixed-precision
+        warm start, nmr_eig=1 (default) corrects each shifted subspace on its owner. nmr_eig=2
+        shares the first correction when time reversal, at least three ranks and workspace allow.
+        Both check the residual in double precision and fall back to LOBPCG (nmr_eig=0).
+        ``seconds`` covers the native call: eig, cg and current on the rank with the longest response,
+        and other (including setup and the final reduction). The ranks share host reconstruction
+        tables; table_cache=0 rebuilds them on each call."""
         check(lib().ldft_system_nmr(self._h, ctypes.c_double(q), projector.encode(), ctypes.c_double(cg_tol),
                                     ctypes.c_int(int(time_reversal)), ctypes.c_double(eig_tol)))
         nat = len(self.atom_species)
@@ -642,6 +652,10 @@ class System:
         out["seconds"] = dict(eig=st[3], cg=st[4], current=st[5], other=st[6])
         out["eig_iterations"], out["warm_start"], out["k_chunk"] = int(st[7]), bool(st[8]), int(st[9])
         out["time_reversal"], out["cg_rounds"] = bool(st[10]), int(st[11])
+        work = self.array("nmr_work", np.int64, (self.get_i("ngpu"), 2))
+        eig = self.array("nmr_eig_work", np.int64, work.shape)
+        out["work"] = [dict(zero_rhs=int(z), shifted_k=int(k), eig_rhs=int(rhs), eig_newton=int(done))
+                       for (z, k), (rhs, done) in zip(work, eig)]
         out["iso"] = np.trace(out["total"], axis1=1, axis2=2) / 3.0
         return out
 

@@ -25,6 +25,10 @@ void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, 
                   i64 stride_a, const float* b, int ldb, i64 stride_b, float beta, float* c, int ldc, i64 stride_c,
                   int batch);
 
+// C = A op(B); only a caller with an explicit residual correction may request TF32 inputs.
+void gemm_product32(const Device& dev, char op_b, int m, int n, int k, const float* a, int lda, const float* b,
+                    int ldb, float* c, int ldc, bool tf32);
+
 // Products with blocks of wavefunctions (columns of length k or m in complex elements).
 //
 // real = false: gemm_batched. real = true: the columns hold real functions as their coefficients on half
@@ -40,5 +44,13 @@ template <class R>
 void wave_gemm(Device& dev, bool real, char op_a, char op_b, int m, int n, int k, Cplx<R> alpha, const Cplx<R>* a,
                int lda, i64 stride_a, const Cplx<R>* b, int ldb, i64 stride_b, Cplx<R> beta, Cplx<R>* c, int ldc,
                i64 stride_c, int batch);
+
+// One term C = alpha A B + beta C of a sum of rotations, with contiguous wave blocks A[npw x k],
+// C[npw x n] per channel. next_k is the width of the NEXT term accumulating into this same C, or
+// zero for the last term. Until then only the owning rank's columns may be valid: no other reads
+// of C (including Gram products), layout changes or changes of split group between terms.
+template <class R>
+void wave_rotate_term(Device& dev, bool real, int npw, int n, int k, Cplx<R> alpha, const Cplx<R>* a,
+                      const Cplx<R>* b, int ldb, i64 stride_b, Cplx<R> beta, Cplx<R>* c, int batch, int next_k);
 
 }  // namespace ldft

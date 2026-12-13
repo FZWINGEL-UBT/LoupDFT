@@ -54,10 +54,10 @@ struct SnkPairGroup {
 
 class GtoSnK {
  public:
-  // shells: Cartesian shells with .cart set; c2s: ncart x nao row-major; points: npoints x 4 [x, y, z, w] (Bohr);
+  // shells: Cartesian offsets set; c2s: fit's device ncart x nao column-major; points: npoints x 4 [x, y, z, w] (Bohr);
   // block: grid points per spatial chunk (0: default 1024).
   GtoSnK(Device& dev, const std::vector<Shell>& shells, const std::vector<double>& exps,
-         const std::vector<double>& coefs, const std::vector<double>& c2s, int nao,
+         const std::vector<double>& coefs, const double* c2s, int nao,
          const std::vector<double>& points, int block = 0);
   ~GtoSnK();
   GtoSnK(const GtoSnK&) = delete;
@@ -113,7 +113,8 @@ class GtoSnK {
   int* sph_ = nullptr;
   int* shell_cart_ = nullptr;   // per shell: first Cartesian index
   int* shell_ncart_ = nullptr;  // per shell: Cartesian function count
-  double *exps_ = nullptr, *coefs_ = nullptr, *c2s_ = nullptr;
+  double *exps_ = nullptr, *coefs_ = nullptr;
+  const double* c2s_ = nullptr;
   double* q_ = nullptr;  // nao x nao column-major overlap fitting matrix Q = S S_num^-1
   double* rys64_ = nullptr;      // full table (nr <= 12) for general l > 3 fallback
   double* rys64_fast_ = nullptr; // compact degree-11 Chebyshev table on [0, 52) for nr = 1..4

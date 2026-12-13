@@ -111,6 +111,7 @@ struct SystemParams {
   int dual_grid = 1;
   // NMR on the wavefunctions' own grid when there is one (0: on the density grid)
   int nmr_dual = 1;
+  int nmr_eig = 1;  // shifted eigensolver: 0 LOBPCG, 1 owner correction, 2 shared correction
   // the mixed tail's projected eigenproblem (LobpcgMixed::set_tail_eig): only its lowest pairs, 1 to 1.6% of
   // an SCF with real wavefunctions (0: the batched routine for all pairs)
   int tail_eig = 2;
@@ -353,7 +354,8 @@ class System {
   void scf_rank();
   void derivatives_rank(bool want_forces, bool want_stress);
   void set_positions_rank(const std::vector<Vec3>& frac);
-  void nmr_rank(const NmrOptions& opt);
+  std::unique_ptr<GipawData> gipaw_cache;
+  void nmr_rank(const NmrOptions& opt, const GipawData& gipaw, int nocc);
   void copy_inputs(const System& src);
   void drop_group() noexcept;
   // several GPUs: the group's sum of every term (each rank holds its k-points' part, rank 0 the rest)
