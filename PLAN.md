@@ -5051,6 +5051,42 @@ compile-tested only. A separate A100 `Xsyevd` control gave only 1.37
 and 1.26 ms savings from single precision before any FP64 refinement;
 the dense solver still uses double precision.
 
+### 15.33. Start independent SCF work at native fit creation (13 Dec 2026)
+
+The guess, grids and host core integrals have enough time to run during
+native device setup and fitting. Launch them after Python converts the
+shells and checks room on every card. This keeps those steps from waiting
+on the other workers for the Python interpreter lock. No change to device
+ownership, the grid switch, overlap cutoff or density guess.
+
+Matched against `e88411b` on four A100 SXM4 80 GB GPUs, ABBA then BAAB
+on four cards, two new samples each on one and two. Same dense PBE0
+fresh-fit timing boundary as §15.32. Medians:
+
+| System | Before native creation, 4 GPUs (ms) | All setup, 4 GPUs (ms) | 1 GPU (s) | 2 GPUs (s) | 4 GPUs (s) |
+|---|---:|---:|---:|---:|---:|
+| Ala4/pcSseg-2 | 25.89 → 7.89 | 171.08 → 157.70 | 3.960 | 2.166 | 1.207 → 1.204 |
+| Ala8/pcSseg-1 | 22.14 → 9.87 | 229.37 → 212.66 | 8.604 | 4.483 | 2.407 → 2.399 |
+
+Setup improved in both orders by 46.0 and 4.2 ms on Ala4, 10.4 and
+17.6 ms on Ala8. Do not equate this with a fixed wall saving: the
+new four-card Ala4 native creation itself ranged from 23 to 59 ms.
+Against the faster single-card samples, two/four-card speedups were
+1.82×/3.27× and 1.92×/3.59×. The smaller system is still 110 ms short
+of 90% efficiency and the larger 10 ms short on this allocation.
+
+All energies, shielding tensors and dia/para terms matched exactly
+at fixed rank count. The cross-count maxima were unchanged from §15.32.
+The 37 targeted cases passed on both NCCL and peer transfers. In a
+separate four-logical-rank test the initial energy, density and both
+grids' weights agreed exactly. Also checked explicit initial density,
+prebuilt fits, subclass dispatch and termination before a grid switch.
+
+An isolated four-device allocation control with no retained workspace
+rejected a private stream-ordered pool: reserving 6/9 GiB per rank took
+322/468 ms versus 8/10 ms with concurrent ordinary allocations. Serial
+allocation did not help. These are not whole-calculation timings.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

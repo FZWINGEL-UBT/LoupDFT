@@ -278,7 +278,7 @@ class NativeRKS:
         self._build()
         return self
 
-    def _build(self, guess_pool=None):
+    def _build(self, guess_pool=None, initial_factor=None):
         from pyscf import df, dft
 
         from .gto import DensityFit
@@ -299,11 +299,7 @@ class NativeRKS:
         distributed = len(self.gpus) > 1
         overlap = distributed or mol.nao >= 200
 
-        # The target grid is not read until the first coarse-to-fine switch.
-        # Reuse the guess worker while the caller runs DF setup and early SCF.
-        fine = None
-        if guess_pool is not None and self.coarse_grids is not None:
-            fine = guess_pool.submit(_build_distributed_grid, self.grids, max(1, len(self.gpus)))
+        guess = fine = None
 
         def build_grids():
             if fine is not None:
@@ -324,10 +320,11 @@ class NativeRKS:
                 h += mol.intor_symmetric("ECPscalar")
             return (np.ascontiguousarray(s), np.ascontiguousarray(h)) if distributed else (s, h)
 
-        def build_fit():
+        def build_fit(start_workers=None):
             return DensityFit(mol, self.auxmol, fit_method=fm, ldf_rdom=self.ldf_rdom,
                               ldf_pcut=self.ldf_pcut, gpus=self.gpus, _profile=self._auto_profile(),
-                              _prepare_giao=self._purpose == "nmr", _prepare_core=device_core and len(self.gpus) >= 3)
+                              _prepare_giao=self._purpose == "nmr", _prepare_core=device_core and len(self.gpus) >= 3,
+                              _start_workers=start_workers)
 
         # The CPU normally hides the one-electron terms behind DF and magnetic JK.
         # With enough ranks the field derivative instead outlasts the GPU work.
@@ -343,10 +340,21 @@ class NativeRKS:
             # additive breakdown, even if the fit finishes before the grids.
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(1) as pool:
-                grid = pool.submit(build_grids)
-                core = None if device_core else pool.submit(one_electron)
+                grid = core = None
+
+                def start_workers():
+                    nonlocal guess, fine, grid, core
+                    if guess_pool is not None:
+                        guess = guess_pool.submit(initial_factor)
+                        # Reuse this worker for the grid needed only at the first switch.
+                        if self.coarse_grids is not None:
+                            fine = guess_pool.submit(_build_distributed_grid, self.grids, max(1, len(self.gpus)))
+                    grid = pool.submit(build_grids)
+                    if not device_core:
+                        core = pool.submit(one_electron)
+
                 t1 = time.perf_counter()
-                self.fit = build_fit()
+                self.fit = build_fit(start_workers)
                 wait = time.perf_counter()
                 first_plan = grid.result()
                 t1 += time.perf_counter() - wait
@@ -406,7 +414,7 @@ class NativeRKS:
             self._use_cosx_grid(self.coarse_cosx_grids or self.cosx_grids)
             self.timings["snk_build"] = time.perf_counter() - t3
         self.timings.update(grid=t1 - t0, df_build=t2 - t1 - int1e, int1e=t3 - t2 + int1e)
-        return fine
+        return guess, fine
 
     def _use_grid(self, g, plan=None):
         if self._on_grid is not g:
@@ -650,10 +658,10 @@ class NativeRKS:
         if not hasattr(self, "fit") and mol.nao >= 200:
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(1) as pool:
-                guess = pool.submit(initial_factor)
                 if type(self) is NativeRKS and self.neural_xc_hook is None:
-                    fine = self._build(pool)
+                    guess, fine = self._build(pool, initial_factor)
                 else:
+                    guess = pool.submit(initial_factor)
                     self.build()
                     fine = None
                 t0 = time.perf_counter()

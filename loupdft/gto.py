@@ -193,7 +193,7 @@ class DensityFit:
 
     def __init__(self, mol, auxmol, arena_gib=None, lindep=1e-9, grid_gib=1.0,
                  fit_method=None, ldf_rdom=None, ldf_pcut=None, omega=0.0, compress=0.0, *, gpus=None, _profile=None,
-                 _require_stored=False, _prepare_giao=False, _prepare_core=False):
+                 _require_stored=False, _prepare_giao=False, _prepare_core=False, _start_workers=None):
         import ctypes
 
         from ._lib import check, lib
@@ -229,6 +229,10 @@ class DensityFit:
             ids = ",".join(map(str, self.gpus)).encode()
             orb = None if mol.cart else _ptr(_angular_blocks(int(si[:, 0].max())))
             aux_map = None if auxmol.cart else _ptr(_angular_blocks(int(ai[:, 0].max())))
+            # Shell conversion and per-device placement need the GIL between
+            # calls. Start independent SCF work at the long native call instead.
+            if _start_workers is not None:
+                _start_workers()
             check(lib().ldft_gto_create_blocks(
                 len(si), _ptr(si, "i"), _ptr(sd), _ptr(e), _ptr(c), orb, n,
                 len(ai), _ptr(ai, "i"), _ptr(ad), _ptr(ae), _ptr(ac), aux_map, aux,
