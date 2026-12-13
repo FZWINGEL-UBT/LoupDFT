@@ -205,6 +205,11 @@ struct CommGroup {
   std::future<Team> pending;
   std::vector<Request> requests;
   std::vector<gpuEvent_t> peer_events;
+  struct Transfer {
+    gpuStream_t stream = nullptr;
+    gpuEvent_t event = nullptr;
+  };
+  std::vector<Transfer> transfers;
 
   // Under m, never vendor_mutex: the initializer itself takes vendor_mutex.
   VendorTeam& vendor() {
@@ -223,12 +228,16 @@ std::vector<std::unique_ptr<Comm>> Comm::group(int n) {
 }
 
 Comm::~Comm() {
-  if (g_->peer_events.empty()) return;
+  const auto t = g_->transfers.empty() ? CommGroup::Transfer{} : g_->transfers[rank_];
+  if (g_->peer_events.empty() && !t.stream) return;
   int prev = 0;
   (void)gpuGetDevice(&prev);
   (void)gpuSetDevice(g_->gpu[rank_]);
-  for (int i = 0; i < 2; ++i)
-    if (auto e = g_->peer_events[2 * rank_ + i]) (void)gpuEventDestroy(e);
+  if (t.event) (void)gpuEventDestroy(t.event);
+  if (t.stream) (void)gpuStreamDestroy(t.stream);
+  if (!g_->peer_events.empty())
+    for (int i = 0; i < 2; ++i)
+      if (auto e = g_->peer_events[2 * rank_ + i]) (void)gpuEventDestroy(e);
   if (scratch_) (void)gpuFree(scratch_);
   (void)gpuSetDevice(prev);
 }
@@ -394,6 +403,7 @@ void Comm::setup_device(bool overlap) {
     if (lib) {
       g.lib = lib;
       g.backend = lib->name;
+      g.transfers.resize(g.n);
       if (Device::pool_enabled()) g.team = take_team(g.gpu);
       if (!g.team) {
         if (overlap) g.pending = std::async(std::launch::async, init_team, lib, g.gpu, true);
@@ -524,6 +534,32 @@ void submit(Comm& c, CommGroup& g, Request req) {
   });
 }
 
+// One transfer stream per participating rank, acquired on its first
+// overlapped collective. Both waits capture the last record issued by
+// this rank, so subsequent panels can reuse the event immediately.
+void submit_with_work(Comm& c, CommGroup& g, Request req, const std::function<void()>& independent) {
+  if (!independent) return submit(c, g, req);
+  auto& t = g.transfers[c.rank()];
+  if (!t.stream) {
+    LDFT_CUDA(gpuStreamCreateWithFlags(&t.stream, gpuStreamNonBlocking));
+    LDFT_CUDA(gpuEventCreateWithFlags(&t.event, gpuEventDisableTiming));
+  }
+  const auto compute = c.device()->stream();
+  LDFT_CUDA(gpuEventRecord(t.event, compute));
+  LDFT_CUDA(gpuStreamWaitEvent(t.stream, t.event, 0));
+  req.transfer = t.stream;
+  submit(c, g, req);
+  LDFT_CUDA(gpuEventRecord(t.event, t.stream));
+  try {
+    independent();
+  } catch (...) {
+    // Unwinding may release the input arena immediately.
+    (void)gpuStreamSynchronize(t.stream);
+    throw;
+  }
+  LDFT_CUDA(gpuStreamWaitEvent(compute, t.event, 0));
+}
+
 }  // namespace
 
 template <class T>
@@ -599,14 +635,19 @@ void Comm::reduce_device(double* d, i64 n, int root) {
   reduce_device_impl(d, n, kNcclFloat64, root);
 }
 
-void Comm::reduce_scatter_device(double* d, i64 count) {
-  if (size() == 1 || count <= 0) return;
-  if (!g_->device_ready.load(std::memory_order_acquire)) setup_device();
-  if (g_->lib && !g_->lib->reduce_scatter) {
-    for (int r = 0; r < size(); ++r) reduce_device(d + r * count, count, r);
-    return;
+void Comm::reduce_scatter_device(double* d, i64 count, const std::function<void()>& independent) {
+  if (size() > 1 && count > 0) {
+    if (!g_->device_ready.load(std::memory_order_acquire)) setup_device();
+    if (g_->lib && g_->lib->reduce_scatter)
+      return submit_with_work(*this, *g_, {d, static_cast<std::size_t>(count * size()), kNcclFloat64, kScatter,
+                                           Request::Sum}, independent);
+    if (g_->lib) {
+      for (int r = 0; r < size(); ++r) reduce_device(d + r * count, count, r);
+    } else {
+      reduce_device_impl(d, count * size(), kNcclFloat64, kScatter);
+    }
   }
-  reduce_device_impl(d, count * size(), kNcclFloat64, kScatter);
+  if (independent) independent();
 }
 
 void Comm::broadcast_device(double* d, i64 n, int root) {
@@ -647,35 +688,7 @@ void Comm::allgather_device(void* d, const std::vector<Segment>& segments,
   if (!g.device_ready.load(std::memory_order_acquire)) setup_device();
   char* base = static_cast<char*>(d);
   if (g.lib) {
-    Request req{d, segments.size(), kNcclInt8, -1, Request::Gather, &segments};
-    if (!independent) return submit(*this, g, req);
-
-    // Event waits capture the last record at the time of the wait. Hand the
-    // input to the transfer stream, then hand the output back after compute.
-    struct Transfer {
-      gpuStream_t stream = nullptr;
-      gpuEvent_t event = nullptr;
-      ~Transfer() {
-        if (event) (void)gpuEventDestroy(event);
-        if (stream) (void)gpuStreamDestroy(stream);
-      }
-    } t;
-    LDFT_CUDA(gpuStreamCreateWithFlags(&t.stream, gpuStreamNonBlocking));
-    LDFT_CUDA(gpuEventCreateWithFlags(&t.event, gpuEventDisableTiming));
-    LDFT_CUDA(gpuEventRecord(t.event, dev_->stream()));
-    LDFT_CUDA(gpuStreamWaitEvent(t.stream, t.event, 0));
-    req.transfer = t.stream;
-    submit(*this, g, req);
-    LDFT_CUDA(gpuEventRecord(t.event, t.stream));
-    try {
-      independent();
-    } catch (...) {
-      // Unwinding may release the input arena immediately.
-      (void)gpuStreamSynchronize(t.stream);
-      throw;
-    }
-    LDFT_CUDA(gpuStreamWaitEvent(dev_->stream(), t.event, 0));
-    return;
+    return submit_with_work(*this, g, {d, segments.size(), kNcclInt8, -1, Request::Gather, &segments}, independent);
   }
   std::size_t total = 0;
   for (const Segment& s : segments) total = std::max(total, s.offset + s.bytes);

@@ -1127,22 +1127,31 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
   for (int r = 0; r < g; ++r) max_nraw = std::max(max_nraw, q_last_[r] - q_first_[r]);
 
   // Reduce one panel per owner simultaneously. All ranks must agree on
-  // its width, even if a raw shell partition is empty. Limit the whole
-  // staging area to 256 MiB, and use the original one-owner stream if
+  // its width, even if a raw shell partition is empty. Limit one set
+  // of panels to 256 MiB, and use the original one-owner stream if
   // the existing arena cannot hold one column per destination.
   const i64 column = sbc * sizeof(double);
   const int panel = std::min<i64>(max_nraw, std::max<i64>(1, (64LL << 20) / column));
-  i64 staging = 256LL << 20;
+  constexpr i64 kStripeBytes = 256LL << 20;
+  i64 headroom = 2 * kStripeBytes, unpack = headroom;
   for (int r = 0; r < g; ++r) {
-    const auto& ar = ranks_[r]->dev->arena();
+    const auto& rk = *ranks_[r];
+    const auto& ar = rk.dev->arena();
     const i64 available = ar.capacity() - ar.used();
-    const i64 live = column * (1LL + q_last_[r] - q_first_[r] + ranks_[r]->nloc) + nau * sizeof(double);
-    staging = std::min(staging, available - live - 4096);
+    const i64 live = column * (1LL + q_last_[r] - q_first_[r] + rk.nloc) + nau * sizeof(double);
+    headroom = std::min(headroom, available - live - 4096);
+    unpack = std::min<i64>(unpack, rk.nloc ? 8 * (nn + sbc) * rk.pblk : 0);
   }
   // On non-direct peer links the transport stages two rank-sized
   // slices outside the arena. Preserve mgpu_arena_gib's one-panel cap.
-  const int cap = comms_[0]->backend() == "peer" ? panel / g : panel;
-  const int stripe = std::min<i64>(cap, std::max<i64>(0, staging) / (g * column));
+  const bool peer = comms_[0]->backend() == "peer";
+  const int cap = peer ? panel / g : panel;
+  const i64 staging = std::clamp<i64>(headroom, 0, kStripeBytes);
+  const int stripe = std::min<i64>(cap, staging / (g * column));
+  // B Co can already be cached by set_exchange_right. In either case
+  // the unpack slot is no longer live. Respect both the transform budget
+  // and actual free space on every rank, including explicit small arenas.
+  const bool pipeline = !peer && stripe && stripe < max_nraw && 2 * column * stripe * g <= std::min(headroom, unpack);
 
   threads_->run([&](int r) {
     GtoMgpuRank& rk = *ranks_[r];
@@ -1193,15 +1202,17 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
         }
       }
       const int step = stripe ? stripe : panel;
-      double* tmp = ar.alloc<double>(sbc * step * (stripe ? g : 1));
-      for (int j = 0; j < max_nraw; j += step) {
+      const i64 elements = sbc * step * (stripe ? g : 1);
+      double* tmp = ar.alloc<double>(elements * (pipeline ? 2 : 1));
+      double* next = pipeline ? tmp + elements : nullptr;
+      auto project = [&](int j, double* buffer) {
         const int width = std::min(step, max_nraw - j);
         const i64 count = sbc * width;
         for (int dest = 0; dest < g; ++dest) {
           const int q = q_first_[dest] + j;
           const int cols = std::clamp(q_last_[dest] - q, 0, width);
           if (!stripe && !cols) continue;
-          double* dst = stripe ? tmp + dest * count : (r == dest ? bcp_mine + sbc * j : tmp);
+          double* dst = stripe ? buffer + dest * count : (r == dest ? bcp_mine + sbc * j : buffer);
           const int k0 = cols ? rk.first_fitted(q) : rk.nloc;
           if (k0 < rk.nloc) {
             gemm(dev, 'N', 'T', static_cast<int>(sbc), cols, rk.nloc - k0, 1.0, bt_co + sbc * k0,
@@ -1213,11 +1224,20 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
           if (written < length) dev.zero(dst + sbc * written, sbc * (length - written) * sizeof(double));
           if (!stripe) rk.comm->reduce_device(dst, sbc * cols, dest);
         }
-        if (stripe) {
+      };
+      if (pipeline) project(0, tmp);
+      for (int j = 0; j < max_nraw; j += step) {
+        if (!pipeline) project(j, tmp);
+        if (!stripe) continue;
+        const int width = std::min(step, max_nraw - j);
+        const i64 count = sbc * width;
+        if (pipeline && j + step < max_nraw)
+          rk.comm->reduce_scatter_device(tmp, count, [&] { project(j + step, next); });
+        else
           rk.comm->reduce_scatter_device(tmp, count);
-          if (j < my_nraw)
-            dev.copy(bcp_mine + sbc * j, tmp + r * count, sbc * std::min(width, my_nraw - j) * sizeof(double));
-        }
+        if (j < my_nraw)
+          dev.copy(bcp_mine + sbc * j, tmp + r * count, sbc * std::min(width, my_nraw - j) * sizeof(double));
+        if (pipeline) std::swap(tmp, next);
       }
     }
 

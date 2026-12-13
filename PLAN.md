@@ -5390,6 +5390,45 @@ all shielding components matched at fixed GPU count. The independent
 CPHF residuals remained below 1.48e-8 and 4.14e-9; physical NCCL and
 peer suites passed 43 each. Ala4 still needs 72 ms for 90% efficiency.
 
+### 15.42. Overlapping the magnetic reduction and simplifying the auxiliary metric (13 Dec 2026)
+
+For distributed shielding the next occupied projection can run while
+the previous one is reduced to its raw auxiliary owners. Use two stripes
+only when both fit in the planned unpack space and in the remaining
+arena on every rank. No larger arena, changed reduction order or new
+option. Peer transport and small arenas still use the serial path.
+
+Matched PBE0 GIAO on A100-80GB against `a53664d`, warm libraries and
+communicators, fresh fit and grids through the returned tensors, excluding
+teardown. Medians in seconds; ABBA and BAAB on four, ABBA on one, two
+candidate runs on two. The optimized one-card path is unchanged.
+
+| System | 1 GPU | 2 GPUs | 4 GPUs | Speedup on 4 | Magnetic J/K on 4, before → after (ms) |
+|---|---:|---:|---:|---:|---:|
+| Ala4 / pcSseg-2 | 3.894 | 2.075 | 1.135 | 3.43× | 189.3 → 185.6 |
+| Ala8 / pcSseg-1 | 8.358 | 4.280 | 2.296 | 3.64× | 334.9 → 326.7 |
+
+Magnetic J/K improved in both orders; startup jitter still dominates
+the smaller whole-job differences. The four-card traces used 32 rather
+than 16 full-width destinations, 40 and 136 stream waits respectively,
+and identical products, collective bytes and requested allocations.
+Uneven two-rank controls took the overlapped route at 1024 MiB unpack
+and the serial route at 16 MiB, including reused and changed orbitals.
+Fixed-count energies and total, diamagnetic and paramagnetic tensors
+matched exactly; across counts the largest changes were 3.01e-11 Ha,
+0.000588 ppm isotropic and 0.001753 ppm per component. Independent
+four-card CPHF residuals were below 1.48e-8. Both NCCL and peer passed
+43 targeted cases. Fresh 6 GiB allocations via driver virtual memory
+saved only 0.33 ms and cost 1.54 ms more to release; retain cudaMalloc.
+
+A separate change **after** these timings skips horizontal transfer
+for the constant second centre of `(P 1 | Q)`. On one Ada, full public
+metric calls for 1989 and 3865 auxiliary functions fell from 38.2–38.3
+to 36.2 ms and 144.5–144.6 to 134.8–136.0 ms across orders. These
+are not shielding speedups. Cartesian and spherical controls through
+l = 8, including multiple output tiles, gave identical metric and J;
+the full-range metric agreed with libcint within 7.4e-13.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

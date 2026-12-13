@@ -175,7 +175,7 @@ LDFT_HD inline double compact_hrr(const double* g, int b, double d) {
 }
 
 // kMode: 0 = full 1/r, 1 = long-range erf(omega r)/r, 2 = short-range erfc(|omega| r)/r = 1/r - erf(|omega| r)/r.
-template <bool kR, int kMode, int kCompactSlots = 0, class Output = Outs>
+template <bool kR, int kMode, int kCompactSlots = 0, bool kMetric = false, class Output = Outs>
 __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* shells, const double* exps,
                                                                  const double* coefs, const double* rys,
                                                                  const Triple* triples, int ntriples, Output outs,
@@ -184,12 +184,13 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
   // slots cover d-p-f and d-d-d in one pass on slow-FP64 devices. On
   // fast-FP64 devices four slots leave more warps to hide table latency.
   constexpr bool kCompact = kCompactSlots != 0;
-  constexpr int kPL = kCompact ? kCompactSlots : (kR ? 8 : kPerLane);
+  static_assert(!kMetric || (!kCompact && !kR));
+  constexpr int kPL = kMetric ? 4 : kCompact ? kCompactSlots : (kR ? 8 : kPerLane);
   constexpr int kNo = kR ? 4 : 1;
   constexpr int kPair = 2 * kCompactLOrb + int(kR);
   constexpr int kRoots = kCompact ? (kPair + kCompactLAux) / 2 + 1 : kRysMaxRoots;
   constexpr int kGSize = kCompact ? (kPair + 1) * (kCompactLAux + 1) : kG;
-  constexpr int kISize = kCompact ? (kCompactLOrb + 1) * (kCompactLOrb + 1 + int(kR)) * (kCompactLAux + 1) : kI;
+  constexpr int kISize = kMetric ? kG : kCompact ? (kCompactLOrb + 1) * (kCompactLOrb + 1 + int(kR)) * (kCompactLAux + 1) : kI;
   __shared__ double sh_rw[kWarps][2 * kRoots];
   // For the compact shell range an entire (root,axis) table fits per
   // warp. Use an odd pitch to spread simultaneous FP64 writes over banks.
@@ -202,7 +203,7 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
   if (t >= ntriples) return;
   const Triple tr = triples[t];
   const Shell A = shells[tr.a], B = shells[tr.b], C = shells[tr.c];
-  const int la = A.l, lb = B.l, lc = C.l;
+  const int la = A.l, lb = kMetric ? 0 : B.l, lc = C.l;
   const int na = ncart(la), nb = ncart(lb), nc = ncart(lc), nel = na * nb * nc;
   const int lbt = lb + (kR ? 1 : 0);              // b tables up to lbt
   const int nr = (la + lbt + lc) / 2 + 1;
@@ -212,6 +213,10 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
   double* rw = sh_rw[wib];
   auto* G = sh_g[wib];
   auto* I = sh_i[wib];
+  // The auxiliary metric has a constant s shell at B. With b = 0,
+  // I[a,0,f] is G[a,f], including its pitch. Read it before the next
+  // root reuses the table; no horizontal recurrence or copy is needed.
+  if constexpr (kMetric) I = G[0];
   const double AB[3] = {A.center[0] - B.center[0], A.center[1] - B.center[1], A.center[2] - B.center[2]};
   const double ab2 = AB[0] * AB[0] + AB[1] * AB[1] + AB[2] * AB[2];
   const double fac = A.fac * B.fac * C.fac;
@@ -279,7 +284,7 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
                 }
               }
             sync32();
-            for (int k = lane; k < 3 * ni; k += 32) {  // transfer to b
+            for (int k = lane; !kMetric && k < 3 * ni; k += 32) {  // transfer to b
               // Interleave axes in the compact tables. Mapping a lane to
               // (axis, entry) then needs no division by the shell-dependent ni.
               const int x = kCompact ? k % 3 : k / ni, j = kCompact ? k / 3 : k % ni;
@@ -298,7 +303,7 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
               }
               I[x][j] = s;
             }
-            sync32();
+            if constexpr (!kMetric) sync32();
             for (int s = 0; s < kPL; ++s) {
               if (e0 + lane + 32 * s >= nel) break;
               const int o = off[s];
@@ -1390,6 +1395,9 @@ void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const doub
   else if (omega < 0.0)
     coulomb_3c_kernel<false, 2><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
         shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, omega2);
+  else if (!sb && !mirror_ab)  // zero B stride: one component, as in (P 1 | Q)
+    coulomb_3c_kernel<false, 0, 0, true><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, false, 0.0);
   else if (cache.offsets)
     coulomb_3c_kernel<false, 0, 7><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
         shells, exps, coefs, rys, triples + nsmall, rest, CachedOuts{o, cache.offsets, cache.warp}, sa, sb, sc,
