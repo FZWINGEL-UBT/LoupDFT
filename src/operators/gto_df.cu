@@ -684,10 +684,24 @@ bool auxiliary_metric(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevB
       tr[i] = {first + a, first + na, first + c};
     });
     double* m = ar.alloc<double>(i64(nc) * nc);
-    if (lower) dev.zero(m, i64(nc) * nc * sizeof(double));  // both transforms read full planes
     coulomb_3c(dev, orb.shells, orb.exps, orb.coefs, rys, tr, static_cast<int>(nt), m, nc, 0, 1, false, 0, omega);
-    double* y = ar.alloc<double>(i64(nc) * ns);
-    orb_to_sph(dev, aux, m, y, z, 1);
+    // Each spherical column touches just one shell. Contract both axes
+    // in orb_to_sph order without storing the nc x ns half transform.
+    // For potrf, q <= p only reads the complete shell blocks integrated above.
+    const int *off = aux.sph_off, *row = aux.sph_row;
+    const double* val = aux.sph_val;
+    parallel_for(dev, nn, [=] __device__(i64 i) {
+      const int p = i / ns, q = i % ns;
+      if (lower && q > p) return;
+      double acc = 0.0;
+      for (int b = off[q]; b < off[q + 1]; ++b) {
+        double col = 0.0;
+        for (int a = off[p]; a < off[p + 1]; ++a)
+          col += val[a] * m[i64(row[a]) * nc + row[b]];
+        acc += val[b] * col;
+      }
+      z[i] = acc;
+    });
   }
   if (out) dev.download(out, z, nn * sizeof(double));
   if (!w && !device_w) return false;

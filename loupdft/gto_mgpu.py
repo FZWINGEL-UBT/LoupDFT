@@ -63,8 +63,8 @@ def _partition(naux, ngpu, shells):
 
 
 def _metric_scratch(nshell, nca, naux):
-    # Triple list, Cartesian integrals, half transform and spherical metric.
-    return 12 * nshell**2 + 8 * (nca**2 + nca * naux + naux**2)
+    # Triple list, Cartesian integrals and directly contracted spherical metric.
+    return 12 * nshell**2 + 8 * (nca**2 + naux**2)
 
 
 def mgpu_arena_gib(mol, auxmol, gpu_list, si, ai, arena_gib, grid_gib):

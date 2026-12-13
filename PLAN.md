@@ -5429,6 +5429,29 @@ are not shielding speedups. Cartesian and spherical controls through
 l = 8, including multiple output tiles, gave identical metric and J;
 the full-range metric agreed with libcint within 7.4e-13.
 
+### 15.43. Lower storage for auxiliary metric construction (13 Dec 2026)
+
+The dense fit contracts the two sparse spherical axes of the metric
+directly, in the same summation order. A device-only Cholesky build
+reads just the lower shell blocks. A public metric still computes both
+triangles, including when requested after shielding. This removes
+`8 ncart_aux naux` bytes of live scratch (35.6 MiB for Ala4, 134.4 MiB
+for Ala8). Other phases can still set the arena size. No consistent
+speedup in paired public-metric timings on Ada.
+
+With 582 auxiliary functions the regeneration threshold fell from
+10,111,968 to 6,917,952 bytes. At 7,098,912 bytes of unpack space
+one- and two-rank fits both avoided the host copy; at 6,310,144 bytes
+both still retained it. The regenerated metric and J matched the old
+build exactly, including the crossover. Separate Cartesian and spherical
+controls through l = 8 also matched.
+
+Kept the §15.34 rotation size. On captured second-step Ala4 and Ala8
+Fock matrices, shrinking the rotation to twice the occupied count
+took 12 and 11 graph sweeps instead of eight, and reduced the certified
+gaps to 0.035 and 0.023 Ha. Rotating only a window around the frontier
+failed the certificate in every tested window on both molecules.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,
