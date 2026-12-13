@@ -30,6 +30,18 @@ struct Triple {
   int a, b, c;
 };
 
+// Primitive products for lower-triangle orbital shell pairs. Each offset
+// starts an A-major, B-minor run shared by all auxiliary shells in the pass.
+struct GaussianProduct {
+  double p, kab, center[3];
+};
+
+struct ProductCache {
+  const int* offsets = nullptr;
+  const GaussianProduct* warp = nullptr;
+  const GaussianProduct* small = nullptr;
+};
+
 // out[ia * sa + ib * sb + ic * sc] = (ia ib | ic) for the Cartesian functions of each listed shell triple,
 // ia / ib / ic the functions' indices (shell.cart + component); rys: the device copy of rys_table().
 // mirror_ab: also writes out[ib * sa + ia * sb + ic * sc] (list each unordered pair of one basis once).
@@ -42,7 +54,7 @@ struct Triple {
 // theta = omega^2 / (rho + omega^2), T_eff = rho * theta * |P - C|^2, prefactor *= sqrt(theta), u_eff = theta * u.
 void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                 const Triple* triples, int ntriples, double* out, i64 sa, i64 sb, i64 sc, bool mirror_ab = false,
-                int nsmall = 0, double omega = 0.0, bool compact = false);
+                int nsmall = 0, double omega = 0.0, bool compact = false, ProductCache cache = {});
 // (ia r_d ib | ic) = (ia (r - B)_d ib | ic) + B_d (ia ib | ic), d = x, y, z (needs l_a + l_b + 1 <= kMaxLPair).
 // Symmetric in the two orbital indices. Supply lower-triangular shell pairs;
 // each component holds packed lower triangles by columns starting at auxiliary c0.
@@ -51,7 +63,7 @@ void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const doub
 constexpr i64 cart_pairs(i64 nc) { return nc * (nc + 1) / 2; }
 void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                   const Triple* triples, int ntriples, double* out, int nc, int c0, i64 component_stride,
-                  int nsmall, double omega, bool compact, double* scalar = nullptr);
+                  int nsmall, double omega, bool compact, double* scalar = nullptr, ProductCache cache = {});
 
 // Nuclear derivatives of the same integrals by differentiating the Gaussians,
 //   d/dA_x (ia ib|ic) = 2 alpha (ia+1_x ib|ic) - a_x (ia-1_x ib|ic),

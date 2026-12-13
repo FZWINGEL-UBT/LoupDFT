@@ -49,6 +49,8 @@ struct TripleBlocks {
   TripleBlocks(Device& dev, const HostBasis& orb, const HostBasis& aux,
                const std::vector<std::pair<int, int>>& sorted, int lmax, bool skip_one_center);
   std::pair<int, int> expand(Device& dev, int norb, int s0, int s1, Triple* tr) const;
+  // After allocating all panels, use spare scratch for this pass only.
+  ProductCache products(Device& dev, const Shell* shells, const double* exps, const double* coefs) const;
 
   struct Pair { int a, b; };  // CUDA extended lambdas require a public capture type.
   int np;
@@ -56,6 +58,8 @@ struct TripleBlocks {
 
  private:
   Pair* pairs;
+  std::vector<int> starts;
+  i64 pair_slots = 0;
   std::vector<i64> prefix;
   i64* offsets;
 };

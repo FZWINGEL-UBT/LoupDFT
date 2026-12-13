@@ -735,6 +735,7 @@ void GtoMgpu::build(const double* w) {
     double* packed = ar.alloc<double>(packed_count);
     TripleBlocks triples(dev, orb_h_, aux_h_, pairs_, rk.dipoles ? kSmallLR : kSmallL, false);
     Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(triples.np) * max_shells);
+    const auto cache = triples.products(dev, rk.orb.shells, rk.orb.exps, rk.orb.coefs);
     const bool need_zero = !active && pairs_.size() < static_cast<std::size_t>(rk.orb.nshell) * (rk.orb.nshell + 1) / 2;
 
     auto evaluate = [&](std::size_t round) {
@@ -748,12 +749,12 @@ void GtoMgpu::build(const double* w) {
         if (need_zero)
           for (int d = 0; d < 3; ++d) dev.zero(x + d * stride, np_cart * blk.cb * sizeof(double));
         coulomb_3c_r(dev, rk.orb.shells, rk.orb.exps, rk.orb.coefs, rk.rys, d_tr, nt, x, nco, blk.c0,
-                     stride, nsmall, 0.0, triples.compact, cartesian);
+                     stride, nsmall, 0.0, triples.compact, cartesian, cache);
         return;
       }
       // pack_3c reads only lower shell pairs; do not scatter their transposes.
       coulomb_3c(dev, rk.orb.shells, rk.orb.exps, rk.orb.coefs, rk.rys, d_tr, nt,
-                 cartesian - blk.c0 * sxc, 1, nco, sxc, false, nsmall, 0.0, triples.compact);
+                   cartesian - blk.c0 * sxc, 1, nco, sxc, false, nsmall, 0.0, triples.compact, cache);
     };
     for (std::size_t round = 0; round < nrounds; ++round) {
       const bool gather = !segments[round].empty();
@@ -1231,6 +1232,7 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
 
       std::optional<TripleBlocks> triples;
       Triple* d_tr = nullptr;
+      ProductCache cache;
       if (!rk.dipoles) {
         int max_sh = 1;
         for (int a0 = s_first_[r]; a0 < s_last_[r];) {
@@ -1242,6 +1244,7 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
         }
         triples.emplace(dev, orb_h_, aux_h_, pairs_, kSmallLR, giao_skip);
         d_tr = ar.alloc<Triple>(static_cast<i64>(triples->np) * max_sh);
+        cache = triples->products(dev, rk.orb.shells, rk.orb.exps, rk.orb.coefs);
       }
       const int nraw = rk.orb.nshell;
       const bool need_zero = !rk.row_index &&
@@ -1260,7 +1263,7 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
           if (need_zero)
             for (int o = 0; o < 3; ++o) dev.zero(x + o * sblk, static_cast<std::size_t>(sxc) * cb * sizeof(double));
           coulomb_3c_r(dev, rk.orb.shells, rk.orb.exps, rk.orb.coefs, rk.rys, d_tr, nt, x, nco, c0,
-                       sblk, nsmall, 0.0, triples->compact);
+                       sblk, nsmall, 0.0, triples->compact, nullptr, cache);
         }
         const int p0 = aux_sph_off_[s0], pb = aux_sph_off_[s1] - p0;
         const double* bblk = bcp_mine + static_cast<i64>(p0 - my_q0) * sbc;

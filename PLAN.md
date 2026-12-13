@@ -5260,6 +5260,61 @@ ranks, and both magnetic precisions. A 30-lane partition helped the
 raised kernel but lost on ordinary Ala8. Padding the interleaved shared
 tables did not justify the increased storage.
 
+On A100 SXM4 80 GB, matched `0ce8093` → `9c62ab6`, the four-card fit
+and magnetic J/K both improved in both orders. Full times in seconds
+include a fresh fit and grids after device and communicator warm-up.
+
+| System | Fit + core on 4 (ms) | Magnetic J/K on 4 (ms) | Full on 1 | Full on 2 after | Full on 4 |
+|---|---:|---:|---:|---:|---:|
+| Ala4 | 110.47 → 104.91 | 201.86 → 187.75 | 3.994 → 3.947 | 2.107 | 1.207 → 1.174 |
+| Ala8 | 164.22 → 157.22 | 354.99 → 336.45 | 8.631 → 8.555 | 4.416 | 2.385 → 2.361 |
+
+### 15.39. Share primitive products across auxiliary shells (13 Dec 2026)
+
+For compact full-Coulomb fits and London moments on slow-FP64 devices,
+compute the orbital primitive products once per pass. The auxiliary
+factor still enters every screening decision. Preserve both rounding
+orders: using just one set of product centres and distances changed
+test-density J by up to 1.5e-12. Neither table survives the integral
+pass. The two tables and indices used about 9.1/10.3 MiB per device
+for the ordinary integral passes below. They use existing scratch,
+limited to 64 MiB and one eighth of the space left after panel allocation.
+Smaller workspaces and wide shells use on-demand products.
+
+Matched `9c62ab6` → retained dispatch on RTX 4000 Ada, same integral
+stages and order as §15.38. Exact test-density and field products:
+
+| System | Ordinary (ms) | Magnetic (ms) |
+|---|---:|---:|
+| Ala4 | 999.5 → 851 | 1463 → 1340 |
+| Ala8 | 1248.5 → 1040.5 | 1894.5 → 1718 |
+
+A checked-allocation control with 128 primitives per orbital shell
+observed one ordinary and two magnetic tables per rank for one fit
+and two field calls. With 0.03 GiB arenas, or 460 primitives exceeding
+the size cap, no product table was allocated. J and both magnetic
+precisions matched the previous build exactly in all three cases on
+one and three logical ranks.
+
+Do **not** enable on fast-FP64 GPUs. With the cache active on every
+A100, four-card magnetic J/K increased 186.96 → 189.86 ms and
+333.20 → 335.50 ms. Both orders lost on both systems. A separate
+matched run verified no product offsets were uploaded on A100 with
+the retained dispatch. No A100 speedup attributed to the cache.
+
+| PBE0 GIAO | 1 GPU (s) | 2 GPUs (s) | 4 GPUs (s) | 2 / 4 vs faster single | Independent residual on 4 |
+|---|---:|---:|---:|---:|---:|
+| Ala4/pcSseg-2 | 3.926 | 2.083 | 1.175 | 1.88× / 3.34× | 1.48e-8 |
+| Ala8/pcSseg-1 | 8.493 | 4.385 | 2.348 | 1.94× / 3.61× | 4.14e-9 |
+
+ABBA on one, two new samples on two, ABBA then BAAB on four.
+Paired energies, isotropic and full shielding tensors including each
+separate component matched exactly. Across counts, maximum changes were
+3.01e-11 Ha, 0.000588 ppm isotropic and 0.001753 ppm componentwise.
+41 NCCL and 41 peer checks passed. Four-card setup scaled 2.19×/2.28×,
+SCF evaluations 3.80×/3.91×, response 3.69×/3.80×. Ala4 remains 85 ms
+short of 90% four-card efficiency.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

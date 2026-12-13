@@ -580,10 +580,71 @@ TripleBlocks::TripleBlocks(Device& dev, const HostBasis& orb, const HostBasis& a
     prefix.push_back(prefix.back() + (c.l <= lmax ? counts[lmax - c.l] : 0));
   }
   np = static_cast<int>(kept.size());
+  // Don't build a quadratic map for a sparse, very large shell list.
+  // The maximum size also bounds the triangular index to signed int.
+  constexpr i64 cap = 64LL << 20;
+  pair_slots = cart_pairs(orb.shells.size());
+  const i64 fixed = (pair_slots + np) * sizeof(int);
+  const i64 limit = (cap - fixed) / (2 * i64(sizeof(GaussianProduct)));
+  // On fast FP64 GPUs rereading the products costs more than recomputing
+  // them. Keep those devices on the original kernels without a lookup.
+  if (compact && dev.fp64_ratio() >= 16 && lmax == kSmallL && aux.shells.size() >= 32 && np > 0 && np <= limit) {
+    starts.reserve(np + 1);
+    starts.push_back(0);
+    for (auto [a, b] : kept) {
+      const i64 end = starts.back() + i64(orb.shells[a].nprim) * orb.shells[b].nprim;
+      if (end > limit) {
+        starts.clear();
+        break;
+      }
+      starts.push_back(static_cast<int>(end));
+    }
+  }
   pairs = dev.arena().alloc<Pair>(np);
   if (np) dev.upload(pairs, kept.data(), np * sizeof(Pair));
   offsets = dev.arena().alloc<i64>(prefix.size());
   dev.upload(offsets, prefix.data(), prefix.size() * sizeof(i64));
+}
+
+ProductCache TripleBlocks::products(Device& dev, const Shell* shells, const double* exps, const double* coefs) const {
+  if (starts.empty()) return {};
+  const int count = starts.back();
+  auto& ar = dev.arena();
+  const auto bytes = (pair_slots + np) * sizeof(int) + 2 * count * sizeof(GaussianProduct);
+  if (bytes + 3 * 256 > (ar.capacity() - ar.used()) / 8) return {};
+
+  int* index = ar.alloc<int>(pair_slots);
+  auto* warp = ar.alloc<GaussianProduct>(2 * count);
+  auto* small = warp + count;
+  ArenaScope temp(ar);
+  int* first = ar.alloc<int>(np);
+  dev.upload(first, starts.data(), np * sizeof(int));
+  const Pair* ab = pairs;
+  parallel_for(dev, np, [=] __device__(i64 i) {
+    const auto [a, b] = ab[i];
+    const Shell A = shells[a], B = shells[b];
+    const int base = first[i];
+    index[a * (a + 1) / 2 + b] = base;
+    const double x = A.center[0] - B.center[0], y = A.center[1] - B.center[1], z = A.center[2] - B.center[2];
+    // Match the two original rounding orders: small shells reuse each
+    // squared displacement in HRR; the warp kernel contracts the norm.
+    const double r2 = fma(z, z, fma(x, x, y * y));
+    const double r2_small = __dmul_rn(x, x) + __dmul_rn(y, y) + __dmul_rn(z, z);
+    for (int ia = 0; ia < A.nprim; ++ia)
+      for (int ib = 0; ib < B.nprim; ++ib) {
+        const double al = exps[A.prim + ia], be = exps[B.prim + ib], p = al + be;
+        const int j = base + ia * B.nprim + ib;
+        warp[j].p = small[j].p = p;
+        // The auxiliary-dependent screen remains inside the integral kernel.
+        warp[j].kab = exp(-al * be / p * r2) * coefs[A.prim + ia] * coefs[B.prim + ib];
+        small[j].kab = exp(-al * be / p * r2_small) * coefs[A.prim + ia] * coefs[B.prim + ib];
+        for (int d = 0; d < 3; ++d) {
+          warp[j].center[d] = fma(al, A.center[d], be * B.center[d]) / p;
+          small[j].center[d] = fma(be, B.center[d], al * A.center[d]) / p;
+        }
+      }
+  });
+  return {index, warp, small};
 }
 
 std::pair<int, int> TripleBlocks::expand(Device& dev, int norb, int s0, int s1, Triple* tr) const {
@@ -704,6 +765,8 @@ void GtoDf::cartesian_blocks(const char* what, i64 workspace, F&& fn) {
   double* scr = workspace ? ar.alloc<double>(workspace * cmax) : nullptr;
   TripleBlocks triples(dev_, orb_h_, aux_h_, pairs_, kSmallL, false);
   Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(triples.np) * max_block_shells(cmax));
+  const auto cache = !direct_ && omega_ == 0.0 ? triples.products(dev_, orb_.shells, orb_.exps, orb_.coefs)
+                                              : ProductCache{};
   int s0 = 0, p0 = 0;
   while (s0 < aux_.nshell) {
     const int c0 = aux_h_.shells[s0].cart;
@@ -718,7 +781,7 @@ void GtoDf::cartesian_blocks(const char* what, i64 workspace, F&& fn) {
     pt.mark("setup");
     // Only the direct path transforms the full square. Stored fits use pack_3c.
     coulomb_3c(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x - c0 * sxc, 1, nco, sxc,
-               direct_, nsmall, omega_, triples.compact);
+               direct_, nsmall, omega_, triples.compact, cache);
     pt.mark("int3c");
     int pb = 0;
     for (int s = s0; s < s1; ++s) pb += 2 * aux_h_.shells[s].l + 1;
@@ -1370,6 +1433,7 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
   const int nraw = orb_.nshell;
   TripleBlocks triples(dev_, orb_h_, aux_h_, pairs_, kSmallLR, giao_skip);
   Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(triples.np) * max_block_shells(cmax));
+  const auto cache = omega_ == 0.0 ? triples.products(dev_, orb_.shells, orb_.exps, orb_.coefs) : ProductCache{};
   int s0 = 0;
   while (s0 < aux_.nshell) {
     const int c0 = aux_h_.shells[s0].cart;
@@ -1382,7 +1446,7 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
       for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, sxc * cb * sizeof(double));
     pt.mark("setup");
     coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,
-                 nsmall, omega_, triples.compact);
+                 nsmall, omega_, triples.compact, nullptr, cache);
     pt.mark("int3c");
     int p0 = 0, p1 = 0;
     for (int s = 0; s < s1; ++s) {

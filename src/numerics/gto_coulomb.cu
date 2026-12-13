@@ -74,6 +74,40 @@ struct Outs {
   double* scalar = nullptr;
 };
 
+struct CachedOuts : Outs {
+  const int* offsets;
+  const GaussianProduct* values;
+};
+
+__device__ inline const GaussianProduct* product_run(const Outs&, Triple) { return nullptr; }
+__device__ inline const GaussianProduct* product_run(const CachedOuts& out, Triple tr) {
+  return out.values + out.offsets[tr.a * (tr.a + 1) / 2 + tr.b];
+}
+
+// The screen includes C.fac, so even a cached pair must be tested for
+// each triple. Do not fetch or compute the centre for a rejected pair.
+template <bool Small>
+__device__ inline bool primitive_product(const Shell& a, const Shell& b, int ia, int ib, const double* exps,
+                                         const double* coefs, double ab2, double fac, const GaussianProduct* products,
+                                         double& p, double& kab, double* center) {
+  if (products) {
+    const auto& prod = products[ia * b.nprim + ib];
+    p = prod.p;
+    kab = prod.kab;
+    if (fabs(kab * fac) < kPairCut) return false;
+    for (int x = 0; x < 3; ++x) center[x] = prod.center[x];
+  } else {
+    const double al = exps[a.prim + ia], be = exps[b.prim + ib];
+    p = al + be;
+    kab = exp(-al * be / p * ab2) * coefs[a.prim + ia] * coefs[b.prim + ib];
+    if (fabs(kab * fac) < kPairCut) return false;
+    // Keep the original FMA order even when the cache doesn't fit.
+    for (int x = 0; x < 3; ++x)
+      center[x] = (Small ? fma(be, b.center[x], al * a.center[x]) : fma(al, a.center[x], be * b.center[x])) / p;
+  }
+  return true;
+}
+
 template <bool kR, int N>
 __device__ inline void store_3c(Outs out, i64 a, i64 b, i64 c, i64 sa, i64 sb, i64 sc, bool mirror,
                                 const Shell& B, const double acc[][N], int i) {
@@ -141,10 +175,10 @@ LDFT_HD inline double compact_hrr(const double* g, int b, double d) {
 }
 
 // kMode: 0 = full 1/r, 1 = long-range erf(omega r)/r, 2 = short-range erfc(|omega| r)/r = 1/r - erf(|omega| r)/r.
-template <bool kR, int kMode, int kCompactSlots = 0>
+template <bool kR, int kMode, int kCompactSlots = 0, class Output = Outs>
 __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* shells, const double* exps,
                                                                  const double* coefs, const double* rys,
-                                                                 const Triple* triples, int ntriples, Outs outs,
+                                                                 const Triple* triples, int ntriples, Output outs,
                                                                  i64 sa, i64 sb, i64 sc, bool mirror, double omega2) {
   // Each element tile repeats the primitive and root recurrences. Seven
   // slots cover d-p-f and d-d-d in one pass on slow-FP64 devices. On
@@ -181,6 +215,7 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
   const double AB[3] = {A.center[0] - B.center[0], A.center[1] - B.center[1], A.center[2] - B.center[2]};
   const double ab2 = AB[0] * AB[0] + AB[1] * AB[1] + AB[2] * AB[2];
   const double fac = A.fac * B.fac * C.fac;
+  const auto* products = product_run(outs, tr);
   for (int e0 = 0; e0 < nel; e0 += 32 * kPL) {
     double acc[kNo][kPL];
     int off[kPL];  // three 10-bit table offsets
@@ -198,14 +233,9 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
     }
     for (int ia_ = 0; ia_ < A.nprim; ++ia_)
       for (int ib_ = 0; ib_ < B.nprim; ++ib_) {
-        const double al = exps[A.prim + ia_], be = exps[B.prim + ib_], p = al + be;
-        const double kab = exp(-al * be / p * ab2) * coefs[A.prim + ia_] * coefs[B.prim + ib_];
-        if (fabs(kab * fac) < kPairCut) continue;  // the same on every lane: no divergence
-        double P[3], PA[3];
-        for (int x = 0; x < 3; ++x) {
-          P[x] = (al * A.center[x] + be * B.center[x]) / p;
-          PA[x] = P[x] - A.center[x];
-        }
+        double p, kab, P[3], PA[3];
+        if (!primitive_product<false>(A, B, ia_, ib_, exps, coefs, ab2, fac, products, p, kab, P)) continue;
+        for (int x = 0; x < 3; ++x) PA[x] = P[x] - A.center[x];
         for (int ic_ = 0; ic_ < C.nprim; ++ic_) {
           const double q = exps[C.prim + ic_];
           double PC[3], pc2 = 0.0;
@@ -297,10 +327,10 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
 
 // One thread per triple for l_a + l_b + l_c <= kSmallL (kSmallL 3: at most 27 functions, three roots with b raised):
 // the same quadrature, with every table in registers / local memory.
-template <bool kR, int kL, int kMode>
+template <bool kR, int kL, int kMode, class Output>
 __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shells, const double* exps,
                                                                const double* coefs, const double* rys,
-                                                               const Triple* triples, int ntriples, Outs outs,
+                                                               const Triple* triples, int ntriples, Output outs,
                                                                i64 sa, i64 sb, i64 sc, bool mirror, double omega2) {
   constexpr int kNo = kR ? 4 : 1;
   // (E + 1) + (lc + 1) <= kL + int(kR) + 2; their product is largest when balanced.
@@ -329,17 +359,13 @@ __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shel
   const int ldg = E + 1;
   static_assert(kL <= SmallPowers::limit && kGSize <= 16);
   const int* offsets = small_powers[int(kR)].code[la][lb][lc];
+  const auto* products = product_run(outs, tr);
   double G[3][kGSize];
   for (int ia_ = 0; ia_ < A.nprim; ++ia_)
     for (int ib_ = 0; ib_ < B.nprim; ++ib_) {
-      const double al = exps[A.prim + ia_], be = exps[B.prim + ib_], p = al + be;
-      const double kab = exp(-al * be / p * ab2) * coefs[A.prim + ia_] * coefs[B.prim + ib_];
-      if (fabs(kab * fac) < kPairCut) continue;
-      double P[3], PA[3];
-      for (int x = 0; x < 3; ++x) {
-        P[x] = (al * A.center[x] + be * B.center[x]) / p;
-        PA[x] = P[x] - A.center[x];
-      }
+      double p, kab, P[3], PA[3];
+      if (!primitive_product<true>(A, B, ia_, ib_, exps, coefs, ab2, fac, products, p, kab, P)) continue;
+      for (int x = 0; x < 3; ++x) PA[x] = P[x] - A.center[x];
       for (int ic_ = 0; ic_ < C.nprim; ++ic_) {
         const double q = exps[C.prim + ic_];
         double PC[3], pc2 = 0.0;
@@ -1335,7 +1361,7 @@ int order_small_first(std::vector<Triple>& triples, const std::vector<Shell>& sh
 
 void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                 const Triple* triples, int ntriples, double* out, i64 sa, i64 sb, i64 sc, bool mirror_ab,
-                int nsmall, double omega, bool compact) {
+                int nsmall, double omega, bool compact, ProductCache cache) {
   if (ntriples <= 0) return;
   Outs o{{out, nullptr, nullptr}};
   const double omega2 = omega * omega;
@@ -1347,6 +1373,9 @@ void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const doub
     else if (omega < 0.0)
       coulomb_3c_small_kernel<false, kSmallL, 2><<<nb, 128, 0, dev.stream()>>>(
           shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc, mirror_ab, omega2);
+    else if (cache.offsets)
+      coulomb_3c_small_kernel<false, kSmallL, 0><<<nb, 128, 0, dev.stream()>>>(
+          shells, exps, coefs, rys, triples, nsmall, CachedOuts{o, cache.offsets, cache.small}, sa, sb, sc, mirror_ab, 0.0);
     else
       coulomb_3c_small_kernel<false, kSmallL, 0><<<nb, 128, 0, dev.stream()>>>(
           shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc, mirror_ab, 0.0);
@@ -1361,6 +1390,10 @@ void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const doub
   else if (omega < 0.0)
     coulomb_3c_kernel<false, 2><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
         shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, omega2);
+  else if (cache.offsets)
+    coulomb_3c_kernel<false, 0, 7><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, CachedOuts{o, cache.offsets, cache.warp}, sa, sb, sc,
+        mirror_ab, 0.0);
   else if (compact && dev.fp64_ratio() >= 16)
     coulomb_3c_kernel<false, 0, 7><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
         shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, 0.0);
@@ -1375,7 +1408,7 @@ void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const doub
 
 void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                   const Triple* triples, int ntriples, double* out, int nc, int c0, i64 component_stride,
-                  int nsmall, double omega, bool compact, double* scalar) {
+                  int nsmall, double omega, bool compact, double* scalar, ProductCache cache) {
   if (ntriples <= 0) return;
   Outs o{{out, out + component_stride, out + 2 * component_stride}, c0, scalar};
   const i64 sa = 1, sb = nc, sc = cart_pairs(nc);
@@ -1389,6 +1422,9 @@ void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const do
     else if (omega < 0.0)
       coulomb_3c_small_kernel<true, kSmallLR, 2><<<nb, 128, 0, dev.stream()>>>(
           shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc, mirror_ab, omega2);
+    else if (cache.offsets)
+      coulomb_3c_small_kernel<true, kSmallLR, 0><<<nb, 128, 0, dev.stream()>>>(
+          shells, exps, coefs, rys, triples, nsmall, CachedOuts{o, cache.offsets, cache.small}, sa, sb, sc, mirror_ab, 0.0);
     else
       coulomb_3c_small_kernel<true, kSmallLR, 0><<<nb, 128, 0, dev.stream()>>>(
           shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc, mirror_ab, 0.0);
@@ -1403,6 +1439,10 @@ void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const do
   else if (omega < 0.0)
     coulomb_3c_kernel<true, 2><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
         shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, omega2);
+  else if (cache.offsets)
+    coulomb_3c_kernel<true, 0, 7><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, CachedOuts{o, cache.offsets, cache.warp}, sa, sb, sc,
+        mirror_ab, 0.0);
   else if (compact && dev.fp64_ratio() >= 16)
     coulomb_3c_kernel<true, 0, 7><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
         shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, 0.0);
