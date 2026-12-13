@@ -176,10 +176,11 @@ void ortho_block(Device& dev, Cplx<R>*& v, Cplx<R>*& hv, int nks, int m, int npw
         t[idx] = C{static_cast<R>(inv[idx].re), static_cast<R>(inv[idx].im)};
       });
       ScopedTimer timer(dev, "search block: products with the inverse");
-      for (C** block : {&v, &hv}) {
-        wave_gemm(dev, real, 'N', 'N', npw, m, m, one, *block, npw, sx, t, m, sm, zero, scratch, npw, sx, nks);
-        std::swap(*block, scratch);
-      }
+      // The first product consumes V before the second can reuse its storage.
+      // Only scratch is in flight during that second product.
+      wave_rotate_pair(dev, real, npw, m, m, one, v, hv, t, m, sm, zero, scratch, v, nks);
+      std::swap(v, scratch);
+      std::swap(hv, scratch);
       if (sv) {  // the S images are this solver's own arrays, not shared blocks: copied back
         wave_gemm(dev, real, 'N', 'N', npw, m, m, one, sv, npw, sx, t, m, sm, zero, scratch, npw, sx, nks);
         dev.copy(sv, scratch, bytes);
@@ -491,8 +492,7 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
   if constexpr (WithExtra) (*add)(x_, hx_, nb);
   wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, x_, npw, sx, hx_, npw, sx, zero, cc, nb, sg, nks);
   small_eig(cc, nb, d_eps_);
-  wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cc, nb, sg, zero, t1_, npw, sx, nks);
-  wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, cc, nb, sg, zero, t2_, npw, sx, nks);
+  wave_rotate_pair(dev_, real, npw, nb, nb, one, x_, hx_, cc, nb, sg, zero, t1_, t2_, nks);
   if (ov) wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sx_, npw, sx, cc, nb, sg, zero, t5_, npw, sx, nks);
   std::swap(x_, t1_);
   std::swap(hx_, t2_);
@@ -593,8 +593,7 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
       }
     }
     w = w_;
-    project_out(dev_, x_, nb, w_, na, nks, npw, real, ov ? sx_ : nullptr);
-    project_out(dev_, x_, nb, w_, na, nks, npw, real, ov ? sx_ : nullptr);
+    wave_project_twice(dev_, real, npw, nb, na, x_, ov ? sx_ : x_, w_, nks);
     // unit columns again after the projection
     reduce_rows(dev_, nsearch, npw, [=] __device__(i64 v, i64 g) {
       const double re = w[v * npw + g].re, im = w[v * npw + g].im;
@@ -611,8 +610,7 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
       // P <- P - X (X^H S P), and H P, S P alike
       ScopedTimer timer(dev_, std::is_same_v<R, double> ? "project out (GEMM)" : "project out (GEMM, single)");
       wave_gemm(dev_, real, 'C', 'N', nb, na, npw, one, ov ? sx_ : x_, npw, sx, p_, npw, sa, zero, cc, nb, sga, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, na, nb, minus, x_, npw, sx, cc, nb, sga, one, p_, npw, sa, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, na, nb, minus, hx_, npw, sx, cc, nb, sga, one, hp_, npw, sa, nks);
+      wave_rotate_pair(dev_, real, npw, na, nb, minus, x_, hx_, cc, nb, sga, one, p_, hp_, nks);
       if (ov) wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, minus, sx_, npw, sx, cc, nb, sg, one, sp_, npw, sx, nks);
     }
     // The search vectors: orthonormal in the small problem (set_search_metric), or as tall blocks
@@ -679,8 +677,7 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
         const int next_k = a + 1 < nblk ? wd[a + 1] : 0;
         auto rotate = [&](C* dst, C* hdst, C* sdst, C beta, int next) {
           const C* coeff = hs + off[a];
-          wave_rotate_term(dev_, real, npw, nb, wd[a], one, v[a], coeff, m, sm, beta, dst, nks, next);
-          wave_rotate_term(dev_, real, npw, nb, wd[a], one, hv[a], coeff, m, sm, beta, hdst, nks, next);
+          wave_rotate_pair(dev_, real, npw, nb, wd[a], one, v[a], hv[a], coeff, m, sm, beta, dst, hdst, nks, next);
           if (ov) wave_rotate_term(dev_, real, npw, nb, wd[a], one, sv[a], coeff, m, sm, beta, sdst, nks, next);
         };
         if (a == 0 || !reuse) rotate(t1_, t2_, t5_, a == 0 ? zero : one, reuse ? 0 : next_k);

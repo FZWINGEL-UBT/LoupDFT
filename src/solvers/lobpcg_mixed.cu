@@ -374,8 +374,7 @@ int LobpcgMixed::direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* i
       split = true;
       block_combine(dev_, real, nks, nb, npw, x_, cx, range, t1_);
       block_combine(dev_, real, nks, nb, npw, hx_, cx, range, t2_);
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, xs_, npw, sx, e, nb, sg, zero_s, w_, npw, sx, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, hxs_, npw, sx, e, nb, sg, zero_s, hw_, npw, sx, nks);
+      wave_rotate_pair(dev_, real, npw, nb, nb, one_s, xs_, hxs_, e, nb, sg, zero_s, w_, hw_, nks);
       add_single2(dev_, n, t1_, t2_, tp_, thp_, w_, hw_);
       if (ov) {
         block_combine(dev_, real, nks, nb, npw, sx_, cx, range, t3_);
@@ -387,8 +386,7 @@ int LobpcgMixed::direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* i
   if (!split) {
     {
       ScopedTimer t(dev_, "tail: direct, X c and H X c (double GEMM)");
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cx, nb, sg, zero, t1_, npw, sx, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, cx, nb, sg, zero, t2_, npw, sx, nks);
+      wave_rotate_pair(dev_, real, npw, nb, nb, one, x_, hx_, cx, nb, sg, zero, t1_, t2_, nks);
       if (ov) wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sx_, npw, sx, cx, nb, sg, zero, t3_, npw, sx, nks);
     }
     add_single(dev_, n, t1_, t2_, tp_, thp_);
@@ -437,16 +435,14 @@ int LobpcgMixed::direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* i
   if (dev2 > 1e-10) {
     // far from the unit matrix: X' = Y R^-1 in double precision (the old X and H X are no longer needed)
     ScopedTimer t(dev_, "tail: direct, far from the unit matrix (double GEMM)");
-    wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, t1_, npw, sx, inverse, nb, sg, zero, x_, npw, sx, nks);
-    wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, t2_, npw, sx, inverse, nb, sg, zero, hx_, npw, sx, nks);
+    wave_rotate_pair(dev_, real, npw, nb, nb, one, t1_, t2_, inverse, nb, sg, zero, x_, hx_, nks);
     if (ov) wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, t3_, npw, sx, inverse, nb, sg, zero, sx_, npw, sx, nks);
     return 0;
   }
   // X' = Y + Y_s (R^-1 - 1): the W blocks (and S W) are free and take the single-precision products
   convert_complex(dev_, t1_, xs_, n);
   convert_complex(dev_, t2_, hxs_, n);
-  wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, xs_, npw, sx, correction, nb, sg, zero_s, w_, npw, sx, nks);
-  wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, hxs_, npw, sx, correction, nb, sg, zero_s, hw_, npw, sx, nks);
+  wave_rotate_pair(dev_, real, npw, nb, nb, one_s, xs_, hxs_, correction, nb, sg, zero_s, w_, hw_, nks);
   add_single(dev_, n, t1_, t2_, w_, hw_);
   std::swap(x_, t1_);
   std::swap(hx_, t2_);
@@ -478,16 +474,14 @@ int LobpcgMixed::restore_orthonormality(bool real, Comm* comm) {
   const double dev2 = minus_unit(dev_, nb, nks, inverse, correction);
   LDFT_REQUIRE(std::isfinite(dev2), "LOBPCG: the block's normalisation is not finite");
   if (!(dev2 <= kNearUnit)) {
-    wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, inverse, nb, sg, zero, t1_, npw, sx, nks);
-    wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, inverse, nb, sg, zero, t2_, npw, sx, nks);
+    wave_rotate_pair(dev_, real, npw, nb, nb, one, x_, hx_, inverse, nb, sg, zero, t1_, t2_, nks);
     std::swap(x_, t1_);
     std::swap(hx_, t2_);
     return 0;
   }
   convert_complex(dev_, x_, xs_, n);
   convert_complex(dev_, hx_, hxs_, n);
-  wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, xs_, npw, sx, correction, nb, sg, zero_s, w_, npw, sx, nks);
-  wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, hxs_, npw, sx, correction, nb, sg, zero_s, hw_, npw, sx, nks);
+  wave_rotate_pair(dev_, real, npw, nb, nb, one_s, xs_, hxs_, correction, nb, sg, zero_s, w_, hw_, nks);
   add_single(dev_, n, x_, hx_, w_, hw_);
   return 0;
 }
@@ -508,8 +502,7 @@ int LobpcgMixed::restore_s_orthonormality(bool real, Comm* comm) {
   wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, x_, npw, sx, sx_, npw, sx, zero, gram, nb, sg, nks);
   const int bad = factor_update(dev_, gram, nb, nks, real, inverse, comm);
   if (bad) return bad;
-  wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, inverse, nb, sg, zero, t1_, npw, sx, nks);
-  wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, inverse, nb, sg, zero, t2_, npw, sx, nks);
+  wave_rotate_pair(dev_, real, npw, nb, nb, one, x_, hx_, inverse, nb, sg, zero, t1_, t2_, nks);
   wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sx_, npw, sx, inverse, nb, sg, zero, t3_, npw, sx, nks);
   std::swap(x_, t1_);
   std::swap(hx_, t2_);
@@ -700,8 +693,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
         convert_complex(dev_, hx_, hxs_, n);
         block_combine(dev_, real, nks, nb, npw, x_, cx, range, t1_);
         block_combine(dev_, real, nks, nb, npw, hx_, cx, range, t2_);
-        wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, xs_, npw, sx, e, nb, sg, zero_s, w_, npw, sx, nks);
-        wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, hxs_, npw, sx, e, nb, sg, zero_s, hw_, npw, sx, nks);
+        wave_rotate_pair(dev_, real, npw, nb, nb, one_s, xs_, hxs_, e, nb, sg, zero_s, w_, hw_, nks);
         add_single(dev_, n, t1_, t2_, w_, hw_);
         if (ov) {
           // S X alike; S W is free here
@@ -714,8 +706,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     }
     if (!split) {
       ScopedTimer timer(dev_, "tail: rotate X, H X (double GEMM)");
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cx, nb, sg, zero, t1_, npw, sx, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, cx, nb, sg, zero, t2_, npw, sx, nks);
+      wave_rotate_pair(dev_, real, npw, nb, nb, one, x_, hx_, cx, nb, sg, zero, t1_, t2_, nks);
       if (ov) wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sx_, npw, sx, cx, nb, sg, zero, t3_, npw, sx, nks);
     }
     std::swap(x_, t1_);
@@ -861,8 +852,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     convert_complex(dev_, x_, xs_, n);
     convert_complex(dev_, hx_, hxs_, n);
     if (ov) convert_complex(dev_, sx_, sxs_, n);
-    project_out(dev_, xs_, nb, w_, na, nks, npw, real, ov ? sxs_ : nullptr);
-    project_out(dev_, xs_, nb, w_, na, nks, npw, real, ov ? sxs_ : nullptr);
+    wave_project_twice(dev_, real, npw, nb, na, xs_, ov ? sxs_ : xs_, w_, nks);
     reduce_rows(dev_, nsearch, npw, [=] __device__(i64 v, i64 gg) {
       const double re = w[v * npw + gg].re, im = w[v * npw + gg].im;
       return re * re + im * im;
@@ -877,8 +867,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       // P <- P - X (X^H P), H P <- H P - H X (X^H P); with an overlap X^H S P, and S P alike
       ScopedTimer timer(dev_, "project out (GEMM, single)");
       wave_gemm(dev_, real, 'C', 'N', nb, na, npw, one_s, ov ? sxs_ : xs_, npw, sx, p_, npw, sa, zero_s, cs, nb, sga, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, na, nb, minus_s, xs_, npw, sx, cs, nb, sga, one_s, p_, npw, sa, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, na, nb, minus_s, hxs_, npw, sx, cs, nb, sga, one_s, hp_, npw, sa, nks);
+      wave_rotate_pair(dev_, real, npw, na, nb, minus_s, xs_, hxs_, cs, nb, sga, one_s, p_, hp_, nks);
       if (ov) wave_gemm(dev_, real, 'N', 'N', npw, na, nb, minus_s, sxs_, npw, sx, cs, nb, sga, one_s, sp_, npw, sa, nks);
     }
     // the search vectors orthonormal in the small problem (set_tail_metric), else as tall blocks (always with
@@ -948,12 +937,9 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       // W c_w can stay on its column owners until P c_p has been added. All images are complete
       // before direct_update or the double Gram products read them.
       const int next_k = have_p ? na : 0;
-      wave_rotate_term(dev_, real, npw, nb, na, one_s, w_, cv, mv, scv, zero_s, tp_, nks, next_k);
-      wave_rotate_term(dev_, real, npw, nb, na, one_s, hw_, cv, mv, scv, zero_s, thp_, nks, next_k);
-      if (have_p) {
-        wave_rotate_term(dev_, real, npw, nb, na, one_s, p_, cv + na, mv, scv, one_s, tp_, nks, 0);
-        wave_rotate_term(dev_, real, npw, nb, na, one_s, hp_, cv + na, mv, scv, one_s, thp_, nks, 0);
-      }
+      wave_rotate_pair(dev_, real, npw, nb, na, one_s, w_, hw_, cv, mv, scv, zero_s, tp_, thp_, nks, next_k);
+      if (have_p)
+        wave_rotate_pair(dev_, real, npw, nb, na, one_s, p_, hp_, cv + na, mv, scv, one_s, tp_, thp_, nks);
       if (ov) {
         wave_rotate_term(dev_, real, npw, nb, na, one_s, sw_, cv, mv, scv, zero_s, tsp_, nks, next_k);
         if (have_p) wave_rotate_term(dev_, real, npw, nb, na, one_s, sp_, cv + na, mv, scv, one_s, tsp_, nks, 0);
@@ -1003,11 +989,9 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     });
     {
       ScopedTimer timer(dev_, "tail: update X, H X (double GEMM)");
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cx, nb, sg, zero, t1_, npw, sx, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, cx, nb, sg, zero, t2_, npw, sx, nks);
+      wave_rotate_pair(dev_, real, npw, nb, nb, one, x_, hx_, cx, nb, sg, zero, t1_, t2_, nks);
       // the W blocks are free now: they take T (R^-1 - 1) and H T (R^-1 - 1)
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, tp_, npw, sx, dinv_s, nb, sg, zero_s, w_, npw, sx, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, thp_, npw, sx, dinv_s, nb, sg, zero_s, hw_, npw, sx, nks);
+      wave_rotate_pair(dev_, real, npw, nb, nb, one_s, tp_, thp_, dinv_s, nb, sg, zero_s, w_, hw_, nks);
       c64 *t1 = t1_, *t2 = t2_;
       const c32 *tp = tp_, *thp = thp_, *tq = w_, *thq = hw_;
       parallel_for(dev_, n, [=] __device__(i64 i) {

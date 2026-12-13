@@ -5559,6 +5559,41 @@ in iteration time. On four cards the builds agreed exactly on energies,
 iteration counts and Hamiltonian applications. Cross-count deviations
 were at most 3.06e-11 Ha. The 10 k points still split 2 / 3 / 2 / 3.
 
+### 15.46. Periodic SCF with split bands: Si216 at Γ (13 Dec 2026)
+
+The default band split now overlaps gathering the rotated orbitals with
+rotating their Hamiltonian images on NCCL/RCCL. For wide search blocks,
+each rank also keeps its columns through both projection passes. This
+saves two reductions and an intermediate gather. The passes and
+convergence tolerances are unchanged; summation order can change.
+`gpu_split_rows=0` disables both optimisations. No change to k-point
+ownership or the replicated dense eigensolves.
+
+`tools/mgpu_bench.py` case `si216_gamma`, 518 bands, 15 Ha, SCF
+1e-9 Ha / 1e-7 density, A100-SXM4-80GB, NCCL. Seconds to convergence;
+parentheses include construction and close. A = `66be54f`, P = paired
+rotations only, B = both changes including pairing the search-block
+inverse products. Same process, devices released between calls, medians
+of four per build (ABBA then BAAB on two, APBBPA then BPAAPB on four).
+One GPU is a single B reference. Profiles excluded from timing.
+
+| GPUs | A | P | B | B SCF speedup vs 1 GPU |
+|---:|---:|---:|---:|---:|
+| 1 | — | — | 5.030 (5.362) | 1.00× |
+| 2 | 3.351 (3.620) | — | 3.326 (3.589) | 1.51× |
+| 4 | 2.603 (2.942) | 2.584 (2.904) | 2.543 (2.868) | 1.98× |
+
+Four GPUs: 2.3% less SCF time, 2.5% less total time, both orders faster.
+All took 12 iterations (19,500 / 19,500 / 19,496 Hamiltonian applications).
+On two GPUs the total-time comparison changed sign with order and the
+trajectory changed from 12 steps to 11; no reliable wall-time gain there.
+Energies differed by at most 6.64e-11 Ha from one GPU and 8.09e-11 Ha
+between builds at the same count. Displaced Si8 with 23 bands, real and
+complex Γ, agreed with single GPU within 1.88e-10 Ha/Bohr in forces and
+7.91e-15 Ha/Bohr³ in stress. The four-GPU B profile recorded 118 paired
+gathers and 31 column-local double projections. Dense eigensolves still
+took 0.694 s of 2.559 s; the overlapping profile scopes are not additive.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

@@ -53,4 +53,17 @@ template <class R>
 void wave_rotate_term(Device& dev, bool real, int npw, int n, int k, Cplx<R> alpha, const Cplx<R>* a,
                       const Cplx<R>* b, int ldb, i64 stride_b, Cplx<R> beta, Cplx<R>* c, int batch, int next_k);
 
+// Two passes of W <- W - X (Y^H W) with Y = X or S X. The same rank
+// can own a column through both passes, including the two Gram products.
+template <class R>
+void wave_project_twice(Device& dev, bool real, int npw, int nbx, int nbw, const Cplx<R>* x, const Cplx<R>* y,
+                        Cplx<R>* w, int batch);
+
+// Apply the same term to A and its Hamiltonian image HA. The two outputs
+// must be disjoint; the HA product may run during the gather of C.
+template <class R>
+void wave_rotate_pair(Device& dev, bool real, int npw, int n, int k, Cplx<R> alpha, const Cplx<R>* a,
+                      const Cplx<R>* ha, const Cplx<R>* b, int ldb, i64 stride_b, Cplx<R> beta, Cplx<R>* c,
+                      Cplx<R>* hc, int batch, int next_k = 0);
+
 }  // namespace ldft

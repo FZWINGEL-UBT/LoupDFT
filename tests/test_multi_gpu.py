@@ -410,9 +410,13 @@ def test_band_split_engages_gram_and_rotation_splits():
     assert "wave_gemm: split gram" in prof_on
     assert "wave_gemm: split rotate" in prof_on
     assert "wave_gemm: split rotate partial" in prof_on
+    assert "wave_gemm: paired gather" in prof_on
+    assert "project out: owned columns" in prof_on
     with System(**geometry, **build, gpus=G2, gpu_split_rows=0, profile=1) as s:
         s.scf(**TIGHT)
         prof_off = s.profile()
     assert "wave_gemm: split gram" not in prof_off
     assert "wave_gemm: split rotate" not in prof_off
     assert "wave_gemm: split rotate partial" not in prof_off
+    assert "wave_gemm: paired gather" not in prof_off
+    assert "project out: owned columns" not in prof_off
