@@ -201,6 +201,17 @@ int ldft_gto_giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, c
  * V_ext_far = -sum_P (mn|P) c_ext_far[P]); vj, vk, co (with nocc == 0), d may be NULL. */
 int ldft_gto_giao_jk_ext(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres,
                          const double* c_ext_far, double* vj, double* vk);
+/* MO-transformed 3-index DF tensor B_{R, l r} = sum_{P, mu, nu} W_{R, P} C_L[mu, l] (mu nu | P) C_R[nu, r]
+ * for cl (nao x nL, col-major) and cr (nao x nR, col-major). Output out has shape (nL, nR, naux_eff) in C-order:
+ * index R + naux_eff * (r + nR * l). Requires single-GPU stored dense DF. */
+int ldft_gto_mo_ov_tensor(ldft_gto* g, const double* cl, int nL, const double* cr, int nR, double* out);
+/* First-order AO-GIAO derivative of the MO-transformed 3-index DF tensor:
+ *   G^x_{R, l r} = sum_{P, mu, nu} W_{R, P} C_L[mu, l] (+1/2 [(R_mu - R_nu) x (mu r nu | P)]_x) C_R[nu, r]
+ * for x in {0, 1, 2}, cl (nao x nL col-major), cr (nao x nR col-major), centres (nao x 3 row-major).
+ * Output out has shape (3, nL, nR, naux_eff) in C-order: index R + naux_eff * (r + nR * (l + nL * x)).
+ * Supports omega >= 0 and spectrally compressed stored dense DF. */
+int ldft_gto_giao_mo_tensor(ldft_gto* g, const double* cl, int nL, const double* cr, int nR, const double* centres,
+                            double* out);
 /* Seminumerical exact exchange (COSX / sn-K: Neese et al., Chem. Phys. 356, 98 (2009);
  * Izsak & Neese, J. Chem. Phys. 135, 144105 (2011); Helmich-Paris et al., J. Chem. Phys. 155, 104109 (2021)).
  * Builds the COSX grid (points: npoints x 4 [x, y, z, w], Bohr; block: points per chunk, 0 for default) and

@@ -651,6 +651,14 @@ class TenXC:
             self._build_lr()
         self._use_grid(self.grids)
 
+    def _release_scf_fits(self):
+        """Release GPU DensityFit handles and drain pooled device arenas (frees VRAM between molecules)."""
+        from ._lib import release_cached_devices
+        self.__dict__.pop("fit_j", None)
+        self.__dict__.pop("fit_lr", None)
+        self._on_grid = None
+        release_cached_devices()
+
     def make_rdm1(self):
         """Converged 1-RDM in AO basis: (nao, nao) for closed-shell or (2, nao, nao) for unrestricted/ROKS."""
         if not hasattr(self, "mo_coeff"):
@@ -665,16 +673,34 @@ class TenXC:
         co = self.mo_coeff[:, self.mo_occ > 0]
         return 2.0 * (co @ co.T) if co.shape[1] > 0 else np.zeros((nao, nao), dtype=float)
 
-    def giao_shielding(self, *, current_response: bool = True, **kwargs):
-        """GPU GIAO NMR shielding tensors (natm, 3, 3) ppm using the converged TenXC GKS orbitals.
+    def giao_shielding(self, *, correlated: bool = False, current_response: bool | None = None, **kwargs):
+        """GPU GIAO NMR shielding tensors (natm, 3, 3) ppm using the converged TenXC orbitals.
 
-        current_response=True (default) includes the Dobson (1993) / Maximoff-Scuseria (2004) /
-        Holzer-Franzke (2022) c-mGGA current-density response (c-TenXC); False uses tau_phys only.
+        correlated : bool
+            When True (closed-shell TenXC), computes the exact analytic correlated GIAO shielding
+            including post-SCF LR-dRPA + SR-OS/SS-MP2 magnetic response and Z-vector orbital
+            relaxation (Gauss 1993; Burow et al. 2014; Stoychev et al. 2018).
+            When False (default, supports closed-shell, UKS, and C-PCM/embedding), evaluates the
+            GKS GIAO shielding.
+        current_response : bool or None
+            Dobson (1993) / Holzer-Franzke (2022) c-mGGA paramagnetic current-density response.
+            Defaults to False when correlated=True (post-SCF correlation provides the many-body
+            current response) and True when correlated=False (c-TenXC-GKS).
         """
-        from .molecular_nmr import giao_shielding
         if not hasattr(self, "mo_coeff"):
             raise RuntimeError("Run TenXC.kernel() before giao_shielding()")
-        return giao_shielding(self, current_response=current_response, **kwargs)
+        had_fits = getattr(self, "fit_j", None) is not None or getattr(self, "fit_lr", None) is not None
+        try:
+            if correlated:
+                from .tenxc_nmr import giao_shielding_correlated
+                cur = False if current_response is None else bool(current_response)
+                return giao_shielding_correlated(self, current_response=cur, **kwargs)
+            from .molecular_nmr import giao_shielding
+            cur = True if current_response is None else bool(current_response)
+            return giao_shielding(self, current_response=cur, **kwargs)
+        finally:
+            if not had_fits:
+                self._release_scf_fits()
 
     def hyperfine_coupling(self, isotopes=None):
         """Non-relativistic / scalar-ECP Fermi-contact and spin-dipole hyperfine tensors (open-shell TenXC)."""

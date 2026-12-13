@@ -1344,6 +1344,102 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
   }
 }
 
+void GtoDf::giao_mo_tensor(const double* cl, int nL, const double* cr, int nR, const std::vector<double>& centres,
+                           double* g_out) {
+  auto& ar = dev_.arena();
+  ArenaScope sc(ar);
+  PhaseTimer pt(dev_, "giao_mo_tensor");
+  const char* gs_env = std::getenv("LOUPDFT_GIAO_SKIP_ONE_CENTER");
+  const bool giao_skip = !(gs_env && std::string(gs_env) == "0");
+  const int nco = orb_.ncart, ns = orb_.nsph, nau = aux_.nsph, neff = naux_eff_;
+  const i64 nn = static_cast<i64>(ns) * ns;
+  const i64 nlr = static_cast<i64>(nL) * nR;
+  const i64 out_x = static_cast<i64>(neff) * nlr;
+  if (out_x > 0) dev_.zero(g_out, 3 * out_x * sizeof(double));
+  if (nL <= 0 || nR <= 0 || neff == 0) return;
+  LDFT_REQUIRE(!direct_, "gto: giao_mo_tensor requires stored DF (not direct mode)");
+  LDFT_REQUIRE(w_ != nullptr, "gto: giao_mo_tensor requires built fitting matrix W");
+  double* rn = ar.alloc<double>(3LL * ns);
+  dev_.upload(rn, centres.data(), 3LL * ns * sizeof(double));
+  const std::size_t room = ar.capacity() - ar.used();
+  const double per_c = 8.0 * (3.0 * nco * nco + static_cast<double>(nco) * ns + 5.0 * nn +
+                              static_cast<double>(nL) * ns + 2.0 * static_cast<double>(nlr));
+  const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * room / per_c)));
+  double* x = ar.alloc<double>(3LL * nco * nco * cmax);
+  double* t = ar.alloc<double>(static_cast<i64>(nco) * ns * cmax);
+  double* r = ar.alloc<double>(3 * nn * cmax);
+  double* g = ar.alloc<double>(nn * cmax);
+  double* gs = ar.alloc<double>(nn * cmax);
+  double* t1 = ar.alloc<double>(static_cast<i64>(nL) * ns * cmax);
+  double* t2 = ar.alloc<double>(nlr * cmax);
+  double* t2p = ar.alloc<double>(nlr * cmax);
+  const int nraw = orb_.nshell;
+  Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(pairs_.size()) * max_block_shells(cmax) + 1);
+  std::vector<Triple> tr;
+  auto to_sph = [&](const double* cart, double* out, int cb) { orb_to_sph(cart, t, out, cb); };
+  int s0 = 0;
+  while (s0 < aux_.nshell) {
+    const int c0 = aux_h_.shells[s0].cart;
+    int s1 = s0, cb = 0;
+    while (s1 < aux_.nshell && cb + ncart(aux_h_.shells[s1].l) <= cmax) cb += ncart(aux_h_.shells[s1++].l);
+    LDFT_REQUIRE(s1 > s0, "gto: arena too small for one auxiliary shell (GIAO MO)");
+    const i64 sxc = static_cast<i64>(nco) * nco;
+    const int nsmall = block_triples(s0, s1, tr, kSmallLR, giao_skip);
+    dev_.upload(d_tr, tr.data(), tr.size() * sizeof(Triple));
+    const i64 sblk = sxc * cmax;
+    if (giao_skip || pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2)
+      for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, sxc * cb * sizeof(double));
+    double* const outs[4] = {nullptr, x - c0 * sxc, x + sblk - c0 * sxc, x + 2 * sblk - c0 * sxc};
+    coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, static_cast<int>(tr.size()), outs, 1, nco, sxc,
+                 true, nsmall, omega_);
+    for (int dd = 0; dd < 3; ++dd) to_sph(x + dd * sblk, r + static_cast<i64>(dd) * nn * cmax, cb);
+    int p0 = 0, p1 = 0;
+    for (int s = 0; s < s1; ++s) {
+      const int np = 2 * aux_h_.shells[s].l + 1;
+      if (s < s0) p0 += np;
+      p1 += np;
+    }
+    if (aux_.nsph == aux_.ncart) {
+      p0 = c0;
+      p1 = c0 + cb;
+    }
+    const int pb = p1 - p0;
+    for (int xx = 0; xx < 3; ++xx) {
+      const int y = (xx + 1) % 3, zc = (xx + 2) % 3;
+      const double* ry = r + static_cast<i64>(y) * nn * cmax;
+      const double* rz = r + static_cast<i64>(zc) * nn * cmax;
+      const double* R = rn;
+      double* gg = g;
+      // +1/2 [(R_mu - R_nu) x (mu r nu | P)]_x matches omega_mu^* omega_nu = chi_mu chi_nu + i B_x g_x
+      parallel_for(dev_, nn * cb, [=] __device__(i64 i) {
+        const i64 j = i % nn, mu = j % ns, nu = j / ns;
+        const double dy = R[3 * mu + y] - R[3 * nu + y], dz = R[3 * mu + zc] - R[3 * nu + zc];
+        gg[i] = 0.5 * (dy * rz[i] - dz * ry[i]);
+      });
+      sph_axis(aux_, p0, pb, c0, nn, 1, g, nn, 0, gs, nn, 0);
+      // t1[l + nu * nL + p * (nL * ns)] = sum_mu cl[mu, l] * gs[mu, nu, p]
+      gemm(dev_, 'T', 'N', nL, ns * pb, ns, 1.0, cl, ns, gs, ns, 0.0, t1, nL);
+      // t2[l + r * nL + p * nlr] = sum_nu t1[l, nu, p] * cr[nu, r]
+      gemm_batched(dev_, 'N', 'N', nL, nR, ns, 1.0, t1, nL, static_cast<i64>(nL) * ns, cr, ns, 0, 0.0, t2, nL, nlr, pb);
+      // t2p[(r + l * nR) + p * nlr] = t2[l + r * nL + p * nlr]
+      const double* s2 = t2;
+      double* d2 = t2p;
+      parallel_for(dev_, nlr * pb, [=] __device__(i64 idx) {
+        const i64 p = idx / nlr;
+        const i64 lr = idx % nlr;
+        const i64 r_i = lr % nR;
+        const i64 l_i = lr / nR;
+        d2[idx] = s2[l_i + r_i * nL + p * nlr];
+      });
+      // g_out_x[R + neff * (r + l * nR)] += sum_p W[R, p0 + p] * t2p[(r + l * nR) + p * nlr]
+      // w_ stores W^T column-major (nau x neff), so (w_ + p0)^T is W[:, p0:p0+pb] (neff x pb, lda = nau).
+      gemm(dev_, 'T', 'T', neff, static_cast<int>(nlr), pb, 1.0, w_ + p0, nau, t2p, static_cast<int>(nlr), 1.0,
+           g_out + static_cast<i64>(xx) * out_x, neff);
+    }
+    s0 = s1;
+  }
+}
+
 // ---- copy-stream pipeline for the host B Y cache ----
 
 void GtoDf::ensure_pipe() {

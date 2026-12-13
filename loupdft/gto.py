@@ -266,6 +266,19 @@ class DensityFit:
                 host_room = None if host_avail is None else int(0.8 * host_avail) - host_base
                 plan = _dense_plan(n, aux, occ, room, host_room, mode, hw_env, dir_env, cap, grid,
                                    scf_only=_profile == "scf")
+                if ((plan.direct and dir_env == "auto")
+                        or (plan.cols < aux and mode == "auto" and cap is None)):
+                    # Reclaim uncollected Python handles and pooled Device arenas before spilling B to
+                    # host or falling back to direct/local mode (avoids false direct-mode errors on 16 GB GPUs).
+                    import gc
+                    from ._lib import release_cached_devices
+
+                    gc.collect()
+                    release_cached_devices()
+                    check(lib().ldft_gpu_mem_info_on(gpu, ctypes.byref(free), ctypes.byref(total)))
+                    room = int((free.value - max(1, 0.1 * total.value)) * _GIB)
+                    plan = _dense_plan(n, aux, occ, room, host_room, mode, hw_env, dir_env, cap, grid,
+                                       scf_only=_profile == "scf")
                 if (_profile and plan.direct and host_room is not None and host_room >= 0
                         and not plan.fits(room, host_room) and _matches_pcsseg2(mol)):
                     rescue = _rescue_plan(_profile, n, aux, occ, c2s.shape[0], int(ai[:, 0].max()), grid,
@@ -972,6 +985,34 @@ class DensityFit:
         out_j = None if vj is None else -np.ascontiguousarray(vj.transpose(0, 2, 1))
         out_k = None if vk is None else -np.ascontiguousarray(vk.transpose(0, 2, 1))
         return out_j, out_k
+
+    def mo_tensor(self, cl, cr):
+        """MO-transformed 3-index DF tensor B_{l, r, P} of shape (nL, nR, naux) on GPU."""
+        import ctypes
+        from ._lib import check, lib
+        clf = np.asfortranarray(cl, float)
+        crf = np.asfortranarray(cr, float)
+        nL, nR = clf.shape[1], crf.shape[1]
+        out = np.zeros((nL, nR, self.naux), dtype=float)
+        if nL > 0 and nR > 0 and self.naux > 0:
+            check(lib().ldft_gto_mo_ov_tensor(
+                self._h, _ptr(clf), ctypes.c_int(nL), _ptr(crf), ctypes.c_int(nR), _ptr(out)))
+        return out
+
+    def giao_mo_tensor(self, cl, cr):
+        """First-order AO-GIAO MO 3-index tensor G^x_{l, r, P} of shape (3, nL, nR, naux) on GPU.
+        Matches omega_mu^* omega_nu = chi_mu chi_nu + i B_x (+1/2 [(R_mu - R_nu) x r]_x chi_mu chi_nu)."""
+        import ctypes
+        from ._lib import check, lib
+        clf = np.asfortranarray(cl, float)
+        crf = np.asfortranarray(cr, float)
+        nL, nR = clf.shape[1], crf.shape[1]
+        out = np.zeros((3, nL, nR, self.naux), dtype=float)
+        if nL > 0 and nR > 0 and self.naux > 0:
+            check(lib().ldft_gto_giao_mo_tensor(
+                self._h, _ptr(clf), ctypes.c_int(nL), _ptr(crf), ctypes.c_int(nR),
+                _ptr(self.centres()), _ptr(out)))
+        return out
 
     def vxc_giao(self, dm=None, kind="pbe", x_scale=1.0, c_scale=1.0, factors=None, omega=0.0):
         """The GIAO XC term (3, nao, nao), antisymmetric; supports LDA, GGA, meta-GGA, and range-separated XC."""

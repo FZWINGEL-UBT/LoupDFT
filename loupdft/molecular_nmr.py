@@ -1144,9 +1144,13 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
             warnings.warn("near-linearly-dependent basis: even-tempered auxiliary basis instead of " + str(auxbasis))
             auxbasis = "etb"
         key_xc = xc.lower().replace(" ", "")
-        if key_xc in ("tenxc", "c-tenxc", "tenxc-nocurrent", "tenxc_v4", "c-tenxc_v4"):
+        if key_xc in ("tenxc", "tenxc-full", "tenxc_v4", "tenxc-gks", "c-tenxc", "c-tenxc_v4", "tenxc-nocurrent"):
             from .tenxc import TenXC
-            cur_resp = (key_xc != "tenxc-nocurrent")
+            want_corr = (
+                key_xc == "tenxc-full"
+                or (key_xc in ("tenxc", "tenxc_v4") and mol.spin == 0 and solvent is None and embedding is None)
+            )
+            cur_resp = False if want_corr else (key_xc != "tenxc-nocurrent")
             opts = dict(conv_tol=conv_tol, conv_tol_grad=1e-7)
             opts.update(scf_options or {})
             mf = TenXC.v4(mol, auxbasis=auxbasis, grid_level=grid_level, solvent=solvent,
@@ -1157,7 +1161,7 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
             if mol.spin != 0 and temperature is not None:
                 sigma = pnmr_shielding(mf, temperature=temperature, current_response=cur_resp)["sigma_total"]
             else:
-                sigma = giao_shielding(mf, current_response=cur_resp)
+                sigma = mf.giao_shielding(correlated=want_corr, current_response=cur_resp)
             iso = np.trace(sigma, axis1=1, axis2=2) / 3
             return (sigma, iso, mf) if return_mf else (sigma, iso)
         coarse = max(grid_level - 3, 0) if grid_level > 0 else None

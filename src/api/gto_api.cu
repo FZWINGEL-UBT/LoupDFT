@@ -931,6 +931,44 @@ int ldft_gto_giao_jk(ldft_gto* g, const double* co, int nocc, const double* d, c
   return ldft_gto_giao_jk_ext(g, co, nocc, d, centres, nullptr, vj, vk);
 }
 
+int ldft_gto_mo_ov_tensor(ldft_gto* g, const double* cl, int nL, const double* cr, int nR, double* out) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->df, "gto: mo_ov_tensor requires single-GPU dense DF");
+    if (nL <= 0 || nR <= 0 || g->df->naux() == 0) return;
+    const int n = g->df->nao();
+    const i64 ntot = static_cast<i64>(g->df->naux()) * nL * nR;
+    auto& ar = g->dev->arena();
+    ArenaScope sc(ar);
+    double* dcl = ar.alloc<double>(static_cast<i64>(n) * nL);
+    double* dcr = ar.alloc<double>(static_cast<i64>(n) * nR);
+    double* dout = ar.alloc<double>(ntot);
+    g->dev->upload(dcl, cl, static_cast<i64>(n) * nL * sizeof(double));
+    g->dev->upload(dcr, cr, static_cast<i64>(n) * nR * sizeof(double));
+    g->df->mo_ov_tensor(dcl, nL, dcr, nR, dout);
+    g->dev->download(out, dout, static_cast<std::size_t>(ntot) * sizeof(double));
+  });
+}
+
+int ldft_gto_giao_mo_tensor(ldft_gto* g, const double* cl, int nL, const double* cr, int nR, const double* centres,
+                            double* out) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->df, "gto: giao_mo_tensor requires single-GPU dense DF");
+    if (nL <= 0 || nR <= 0 || g->df->naux() == 0) return;
+    const int n = g->df->nao();
+    const i64 ntot = 3LL * g->df->naux() * nL * nR;
+    auto& ar = g->dev->arena();
+    ArenaScope sc(ar);
+    double* dcl = ar.alloc<double>(static_cast<i64>(n) * nL);
+    double* dcr = ar.alloc<double>(static_cast<i64>(n) * nR);
+    double* dout = ar.alloc<double>(ntot);
+    g->dev->upload(dcl, cl, static_cast<i64>(n) * nL * sizeof(double));
+    g->dev->upload(dcr, cr, static_cast<i64>(n) * nR * sizeof(double));
+    const std::vector<double> cen(centres, centres + 3LL * n);
+    g->df->giao_mo_tensor(dcl, nL, dcr, nR, cen, dout);
+    g->dev->download(out, dout, static_cast<std::size_t>(ntot) * sizeof(double));
+  });
+}
+
 int ldft_gto_grad_jk(ldft_gto* g, const double* x, int ncol, double hyb, double* h_ao, double* h_aux) {
   return guarded_on(g, [&] {
     LDFT_REQUIRE(g->df, "gto: grad_jk requires single-GPU dense DF");

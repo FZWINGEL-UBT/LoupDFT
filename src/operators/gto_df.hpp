@@ -91,6 +91,12 @@ class GtoDf {
   // (V_ext_far = -sum_P (mn|P) c_ext_far[P]); vj, vk: device 3 x nao x nao (either may be nullptr), overwritten.
   void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj, double* vk,
                const double* c_ext_far = nullptr);
+  // First-order AO-GIAO derivative of the MO-transformed 3-index tensor:
+  //   G^x_{R, l r} = sum_{P, mu, nu} W_{R, P} C_L[mu, l] (+1/2 [(R_mu - R_nu) x (mu r nu | P)]_x) C_R[nu, r]
+  // for x in {0, 1, 2}, cl (device nao x nL col-major), cr (device nao x nR col-major), centres (host nao x 3).
+  // g_out (device 3 * naux_eff * nL * nR, overwritten): index R + naux_eff * (r + nR * (l + nL * x)).
+  void giao_mo_tensor(const double* cl, int nL, const double* cr, int nR, const std::vector<double>& centres,
+                      double* g_out);
   int npair() const { return npair_; }
   // exchange() in single precision (unpacked blocks, products and per-block sums in FP32, summed in FP64):
   // about 1e-7 relative, for early SCF cycles

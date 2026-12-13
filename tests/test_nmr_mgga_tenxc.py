@@ -232,14 +232,93 @@ def test_tenxc_v4_giao_closed_open_and_cpcm_gauge_invariance(cur_resp, monkeypat
 
 
 def test_shielding_high_level_api_tenxc_and_cr2scan0():
-    """High-level loupdft.molecular_nmr.shielding() works for xc='tenxc' and xc='c-r2scan0'."""
+    """High-level loupdft.molecular_nmr.shielding() works for xc='tenxc', 'tenxc-full', 'tenxc-gks', and 'c-r2scan0'."""
     from loupdft.molecular_nmr import shielding
 
     syms = ["O", "H", "H"]
     pos = [(0.0, 0.0, 0.12), (0.0, 0.76, -0.47), (0.0, -0.76, -0.47)]
     sig_tx, iso_tx = shielding(syms, pos, xc="tenxc", basis="def2-svp", device="native", grid_level=3)
+    sig_gks, iso_gks = shielding(syms, pos, xc="c-tenxc", basis="def2-svp", device="native", grid_level=3)
     sig_r2, iso_r2 = shielding(syms, pos, xc="c-r2scan0", basis="def2-svp", device="native", grid_level=3)
-    assert sig_tx.shape == (3, 3, 3) and sig_r2.shape == (3, 3, 3)
-    assert np.all(np.isfinite(sig_tx)) and np.all(np.isfinite(sig_r2))
-    assert 310.0 < iso_tx[0] < 360.0 and 310.0 < iso_r2[0] < 360.0
+    assert sig_tx.shape == (3, 3, 3) and sig_gks.shape == (3, 3, 3) and sig_r2.shape == (3, 3, 3)
+    assert np.all(np.isfinite(sig_tx)) and np.all(np.isfinite(sig_gks)) and np.all(np.isfinite(sig_r2))
+    assert 310.0 < iso_tx[0] < 365.0 and 310.0 < iso_gks[0] < 360.0 and 310.0 < iso_r2[0] < 360.0
     assert 28.0 < iso_tx[1] < 35.0 and 28.0 < iso_r2[1] < 35.0
+    # Post-SCF correlation on H2O 17O shields by ~+4..+8 ppm relative to GKS
+    assert iso_tx[0] > iso_gks[0] + 1.0
+
+
+def test_giao_mo_tensor_omega_and_compressed():
+    """GtoDf::giao_mo_tensor matches PySCF exact 4c int2e_ig1 for omega=0 and compressed omega=0.42."""
+    from pyscf import df, gto, scf
+    from loupdft.gto import DensityFit
+
+    mol = gto.M(atom=WATER, basis="def2-svp", verbose=0)
+    mf = scf.RHF(mol).density_fit(auxbasis=AUX)
+    mf.conv_tol = 1e-13
+    mf.kernel()
+    C = mf.mo_coeff
+    nocc = mol.nelectron // 2
+    Co, Cv = C[:, :nocc], C[:, nocc:]
+    aux = df.addons.make_auxmol(mol, AUX)
+
+    fit_u = DensityFit(mol, aux, fit_method="dense", omega=0.42, compress=0.0, _require_stored=True)
+    fit_c = DensityFit(mol, aux, fit_method="dense", omega=0.42, compress=1e-6, _require_stored=True)
+    assert fit_c.naux < fit_u.naux_raw
+    b0_u, g1_u = fit_u.mo_tensor(Co, Cv), fit_u.giao_mo_tensor(Co, Cv)
+    b0_c, g1_c = fit_c.mo_tensor(Co, Cv), fit_c.giao_mo_tensor(Co, Cv)
+    eri1_u = np.einsum("xiaP,jbP->xiajb", g1_u, b0_u, optimize=True) + np.einsum("iaP,xjbP->xiajb", b0_u, g1_u, optimize=True)
+    eri1_c = np.einsum("xiaP,jbP->xiajb", g1_c, b0_c, optimize=True) + np.einsum("iaP,xjbP->xiajb", b0_c, g1_c, optimize=True)
+    assert np.max(np.abs(eri1_c - eri1_u)) < 2e-6
+
+    with mol.with_range_coulomb(0.42):
+        ig1 = -mol.intor("int2e_ig1", comp=3)
+        i1 = ig1 + ig1.transpose(0, 3, 4, 1, 2)
+    eri1_4c = np.einsum("xpqrs,pi,qa,rj,sb->xiajb", i1, Co, Cv, Co, Cv, optimize=True)
+    assert np.max(np.abs(eri1_u - eri1_4c)) < 1e-6
+
+    g1_oo = fit_c.giao_mo_tensor(Co, Co)
+    assert np.max(np.abs(g1_oo + g1_oo.transpose(0, 2, 1, 3))) < 1e-12
+
+
+def test_correlated_tenxc_v4_giao_gauge_invariance_and_physics(monkeypatch):
+    """Analytic GPU correlated TenXC.v4 GIAO NMR (LR-dRPA + SR-OS/SS-MP2 + Z-vector):
+    1. +178 Bohr gauge-origin invariance < 2e-5 ppm on H2O and CO (compressed fit_lr + frozen_core + rifit).
+    2. Post-SCF correlation corrects CO 13C/17O over-deshielding by > +20 ppm toward CCSD(T)."""
+    from pyscf import gto
+    from loupdft.tenxc import TenXC
+
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
+    monkeypatch.setenv("LOUPDFT_CPHF_F32", "0")
+
+    for atom_str, aux_c in [(WATER, None), (CO_MOL, None), (CO_MOL, "auto")]:
+        mol0 = gto.M(atom=atom_str, basis="def2-svp", verbose=0)
+        mol1 = _shift_mol(mol0)
+        tx0 = TenXC.v4(mol0, auxbasis=AUX, auxbasis_corr=aux_c, grid_level=4,
+                       conv_tol=1e-13, conv_tol_grad=1e-10, single_switch=None)
+        tx0.kernel()
+        tx1 = TenXC.v4(mol1, auxbasis=AUX, auxbasis_corr=aux_c, grid_level=4,
+                       conv_tol=1e-13, conv_tol_grad=1e-10, single_switch=None)
+        tx1.kernel()
+        s0, p0 = tx0.giao_shielding(correlated=True, tol=1e-10, return_parts=True)
+        s1, p1 = tx1.giao_shielding(correlated=True, tol=1e-10, return_parts=True)
+        assert np.max(np.abs(s0 - s1)) < 2e-5, (atom_str, aux_c, np.max(np.abs(s0 - s1)))
+        assert np.max(np.abs(p0["corr"] - p1["corr"])) < 2e-5
+        if atom_str == CO_MOL and aux_c is None:
+            # Post-SCF correlation strongly improves CO 13C (+20..+25 ppm) and 17O (+20..+30 ppm)
+            d_iso = _iso(p0["corr"])
+            assert 18.0 < d_iso[0] < 28.0, d_iso
+            assert 20.0 < d_iso[1] < 32.0, d_iso
+            # Check tiled MP2 path matches in-core path to machine precision
+            from loupdft.tenxc_nmr import _mp2_response
+            nocc = mol0.nelectron // 2
+            C = tx0.mo_coeff
+            b0 = tx0.fit_j.mo_tensor(C[:, 2:nocc], C[:, nocc:]).transpose(2, 0, 1)
+            rng = np.random.default_rng(42)
+            b1 = rng.standard_normal((3,) + b0.shape) * 0.1
+            f_oo = rng.standard_normal((3, nocc - 2, nocc - 2)); f_oo = f_oo - f_oo.transpose(0, 2, 1)
+            f_vv = rng.standard_normal((3, mol0.nao - nocc, mol0.nao - nocc)); f_vv = f_vv - f_vv.transpose(0, 2, 1)
+            r_in = _mp2_response(b0, b1, tx0.mo_energy[2:nocc], tx0.mo_energy[nocc:], f_oo, f_vv, 0.5, 0.25, mem_budget_mb=512)
+            r_ti = _mp2_response(b0, b1, tx0.mo_energy[2:nocc], tx0.mo_energy[nocc:], f_oo, f_vv, 0.5, 0.25, mem_budget_mb=0)
+            for a_in, a_ti in zip(r_in, r_ti):
+                assert np.max(np.abs(a_in - a_ti)) < 1e-12
