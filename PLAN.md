@@ -4958,6 +4958,42 @@ across GPU counts the largest energy, isotropic and component differences
 were 7.64e-11 Ha, 0.000658 ppm and 0.001749 ppm. Both peer and NCCL
 passed 27 cases.
 
+### 15.31. Damped startup for coarse hybrid predictors (13 Dec 2026)
+
+A full first step with only one DIIS sample raised the commutator
+from 0.284 to 0.563 on Ala4 and from 0.306 to 0.667 on Ala8. With
+the coarse tensor predictor and occupied solver active, take one eighth
+of a large first step from the guess Fock towards the first SCF Fock.
+Keep the actual DIIS sample. The occupied solver can now attempt that
+step; it must still certify the gap, orthogonality and residual, or
+perform a full solve. The precision and grid switches and final
+canonical solve are unchanged. Explicit damping, level shift, delayed
+extrapolation and restarts bypass this predictor.
+
+Matched `07aba37` → damped startup, fresh fits through the final tensor
+on an A100 SXM4 80 GB node. ABBA for one card, two new samples for two
+cards, ABBA and BAAB for four. Seconds, medians:
+
+| System | 1 GPU | 2 GPUs | 4 GPUs | 2 / 4 GPU speedup | SCF cycles |
+|---|---:|---:|---:|---:|---:|
+| Ala4/pcSseg-2 | 4.120 → 3.996 | 2.129 | 1.259 → 1.186 | 1.88× / 3.37× | 18 → 16 |
+| Ala8/pcSseg-1 | 8.854 → 8.720 | 4.475 | 2.442 → 2.402 | 1.95× / 3.63× | 18 → 17 |
+
+Four-card time fell 8.0% and 4.9% by order on Ala4, 1.6% and 1.7% on
+Ala8. The first advance now took 1.48 and 1.37 ms rather than 16.40
+and 12.80 ms. The second still used a dense solve. Both systems took
+ten CG steps. The new evaluation and response speedups were 3.84× and
+3.68× on Ala4, 3.91× and 3.88× on Ala8. Against the faster single-card
+samples, four-card efficiencies were 84.2% and 90.7%. Ala4 still needs
+77 ms to reach 90%; setup alone took 159 ms versus 360 ms on one card.
+
+Maximum paired differences on one and four cards were 1.10e-11 Ha,
+0.000282 ppm isotropic and 0.000676 ppm per component. Across GPU
+counts with the new predictor the maxima were 7.83e-11 Ha, 0.000689 ppm
+and 0.001683 ppm respectively. NCCL and peer checks each passed 27 cases.
+On two logical ranks, first-cycle termination and explicit convergence
+controls gave unchanged energies and densities.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

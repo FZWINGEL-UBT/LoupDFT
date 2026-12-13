@@ -35,7 +35,7 @@ class GtoScf {
 
  private:
   void fock(const double* x, int columns, Mode mode, bool coarse);
-  void diagonalize(int columns);
+  void diagonalize(int columns, double step = 1.0);
   void account_exchange();
 
   Operators fit_;
@@ -48,6 +48,7 @@ class GtoScf {
   const Thresholds thresholds_;
   const int recycle_;
   int predictor_steps_ = 0;
+  bool have_guess_fock_ = false;
   double* basis_ = nullptr;  // last complete eigensystem's orthonormal eigenvectors
   double residual_, recycle_below_ = 1e-1;
   int attempts_ = 0, accepted_ = 0;

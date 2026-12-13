@@ -224,13 +224,13 @@ GPUs and with resident SCF on one GPU. Set `LOUPDFT_GTO_GPU_CPHF=0` to use
 host iterations, or `1` to request device iterations independently of SCF.
 Check `parts["timings"]["cphf_gpu"]` from `giao_shielding(mf, return_parts=True)`.
 
-On four A100 SXM4 80 GB GPUs, dense PBE0 shielding took 1.28 s for
-Ala4/pcSseg-2 and 2.50 s for Ala8/pcSseg-1. Compared with the faster
-of two single-GPU runs, speedups were 1.84× and 1.94× on two cards,
-3.22× and 3.58× on four. Each calculation builds a fresh fit and grids
+On four A100 SXM4 80 GB GPUs, dense PBE0 shielding took 1.19 s for
+Ala4/pcSseg-2 and 2.40 s for Ala8/pcSseg-1. Compared with the faster
+of two single-GPU runs, speedups were 1.88× and 1.95× on two cards,
+3.37× and 3.63× on four. Each calculation builds a fresh fit and grids
 and runs SCF through the final shielding tensor in a warm process.
 First-use device and communicator costs are extra. See `PLAN.md`
-§§15.21–29 for medians, accuracy and the effect of memory capacity.
+§§15.21–31 for medians, accuracy and the effect of memory capacity.
 
 The FP32 exchange and grid orbital caches use otherwise idle workspace
 when possible. This avoided separate allocations totaling 9.08 and
@@ -247,7 +247,9 @@ default: it saved little time and required about 9 GiB extra per GPU on
 Ala4. If any rank lacks space, the integrals are recomputed as usual.
 
 Large native hybrid calculations use a short tensor-core predictor on
-eligible NVIDIA GPUs. `LOUPDFT_GTO_SCF_TF32=0` disables it for the coarse
+eligible NVIDIA GPUs. With guarded occupied solves, the predictor damps
+a large first coarse step before the DIIS history has a second sample.
+`LOUPDFT_GTO_SCF_TF32=0` disables the predictor for the coarse
 SCF stage; `LOUPDFT_CPHF_TF32=0` disables it for the response. Neither
 changes the convergence thresholds. Set `LOUPDFT_GTO_RECYCLE=0` to request
 full diagonalization at every step instead of guarded occupied solves.

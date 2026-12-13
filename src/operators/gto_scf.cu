@@ -211,6 +211,10 @@ void GtoScf::guess(const double* initial, int columns, bool single) {
     if (tc ? std::atoi(tc) != 0 : n_ >= 512 && fast_fp64) predictor_steps_ = 9;
   }
   fock(c_, std::max(1, columns), single ? Single : Full, true);
+  // The K reference isn't live until the precision switch. Retain the
+  // guess Fock here for one coarse predictor, not as a DIIS sample.
+  have_guess_fock_ = predictor_steps_ > 0 && recycle_ && columns > 0;
+  if (have_guess_fock_) dev_.copy(kref_, f_, nn_ * sizeof(double));
   diagonalize(occ_);
   account_exchange();
 }
@@ -274,6 +278,7 @@ void GtoScf::account_exchange() {
 }
 
 void GtoScf::evaluate(Mode mode, bool coarse, double* metrics) {
+  if (!coarse || mode != Single) have_guess_fock_ = false;
   const int n = n_, m = occ_;
   const double* c = c_;
   double* x = x_;
@@ -315,7 +320,18 @@ void GtoScf::advance(bool restart, bool extrapolate, double damping, double shif
     parallel_for(dev_, nn_, [=] __device__(i64 i) { f[i] += shift * s[i]; });
     product(dev_, 'N', 'T', n_, n_, occ_, sx_, sx_, f, -shift, 1.0);
   }
-  diagonalize(occ_);
+  // With only one DIIS sample a full step can greatly amplify charge
+  // oscillations. Limit that first large coarse step only; explicit
+  // convergence aids, grid changes and the actual history take precedence.
+  const bool limit = std::exchange(have_guess_fock_, false) && !restart && extrapolate &&
+                     damping == 0 && shift == 0 && residual_ >= recycle_below_;
+  const double step = limit ? 0.125 : 1.0;
+  if (limit) {
+    double* f = f_;
+    const double* guess = kref_;
+    parallel_for(dev_, nn_, [=] __device__(i64 i) { f[i] = guess[i] + step * (f[i] - guess[i]); });
+  }
+  diagonalize(occ_, step);
 }
 
 // Work in the last dense eigenbasis Q, but test the result against the
@@ -485,7 +501,7 @@ const double* GtoScf::recycled_occupied() {
   return z;
 }
 
-void GtoScf::diagonalize(int columns) {
+void GtoScf::diagonalize(int columns, double step) {
   // X^T F X Z = Z eps. Only the occupied columns of X Z feed the next
   // iteration. The final solve also returns the virtual space for response.
   const int n = n_;
@@ -493,7 +509,9 @@ void GtoScf::diagonalize(int columns) {
   product(dev_, 'N', 'N', n, n, n, c_, orth_, scratch_);
   product(dev_, 'T', 'N', n, n, n, orth_, scratch_, f_);
   const bool intermediate = basis_ && columns < n;
-  const bool attempt = intermediate && residual_ < recycle_below_;
+  // Scale only the trial heuristic. Both the occupied certificate and
+  // outer convergence check still use their unmodified tolerances.
+  const bool attempt = intermediate && step * residual_ < recycle_below_;
   if (recycle_ == 2 && intermediate && !attempt && std::isfinite(residual_))
     std::fprintf(stderr, "GTO SCF recycle: dense scf=%.3g threshold=%.3g\n", residual_, recycle_below_);
   const double* z = attempt ? recycled_occupied() : nullptr;
