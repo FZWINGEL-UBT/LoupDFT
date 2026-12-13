@@ -218,7 +218,7 @@ extern "C" int ldft_system_tenxc_v4(ldft_system* s, int orbital_space, int ncore
                                     double etol, double gtol, double omega, int sr_x, int sr_c,
                                     double a_lr_scf, double a_sr_scf, double a_sr, double c_sr_c, double vtau_floor,
                                     double vv10_scale, double vv10_b, double vv10_c,
-                                    int nomega, double pcut_sigma, int ddh_max_iter, int flags,
+                                    int nomega, double pcut_sigma, int ddh_max_iter, double ddh_init_alpha, int flags,
                                     double* values, int* counts) {
   return guarded_on(s, [&] {
     LDFT_REQUIRE(values && counts, "TenXC v4: missing output buffers");
@@ -242,9 +242,11 @@ extern "C" int ldft_system_tenxc_v4(ldft_system* s, int orbital_space, int ncore
     opt.nomega = nomega;
     opt.pcut_sigma = pcut_sigma;
     opt.ddh_max_iter = ddh_max_iter;
+    opt.ddh_init_alpha = ddh_init_alpha;
     opt.include_head_wings = (flags & 1) != 0;
     opt.include_exx_velocity = (flags & 2) != 0;
     opt.include_exx_quadrupole = (flags & 4) != 0;
+    opt.ddh_escape_false_metal = (flags & 8) != 0;
     const auto r = periodic_tenxc_v4(s->sys, opt);
     std::copy(r.values.begin(), r.values.end(), values);
     std::copy(r.counts.begin(), r.counts.end(), counts);

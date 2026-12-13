@@ -119,13 +119,15 @@ int ldft_system_rvv10(ldft_system* s, double b, double c, double* energy);
  * orbital_space: 0 full PW GKS, 1 band-space GKS, 2 frozen parent orbitals + rSE.
  * sr_x: 0 legacy HJS ratio, 1 ITYH r2SCAN.  sr_c: 0 sr_r2scan_drpa, 1 sr_pbe_drpa.
  * a_lr_scf: >=0 fixed LR EXX in SCF; -1 auto DDH (1/eps_inf); -2 global DDH (a_sr_scf = a_lr_scf = 1/eps_inf).
- * flags bitmask: bit 0 = include_head_wings, bit 1 = include_exx_velocity, bit 2 = include_exx_quadrupole.
+ * ddh_init_alpha: <0 auto iter-0 probe (<= -1.5 enables false-metal escape); >=0 explicit seed alpha in [0, 1].
+ * flags bitmask: bit 0 = include_head_wings, bit 1 = include_exx_velocity, bit 2 = include_exx_quadrupole,
+ *                bit 3 = ddh_escape_false_metal.
  * values[27] in Ha (plus eps_inf, omega_p^2, a_lr_scf_used, e_x_lr_quad); counts[8]. */
 int ldft_system_tenxc_v4(ldft_system* s, int orbital_space, int ncore, int max_iter,
                          double etol, double gtol, double omega, int sr_x, int sr_c,
                          double a_lr_scf, double a_sr_scf, double a_sr, double c_sr_c, double vtau_floor,
                          double vv10_scale, double vv10_b, double vv10_c,
-                         int nomega, double pcut_sigma, int ddh_max_iter, int flags,
+                         int nomega, double pcut_sigma, int ddh_max_iter, double ddh_init_alpha, int flags,
                          double* values, int* counts);
 
 /* Optional, before commit: the cell whose plane-wave sets and FFT grid are used, while wave vectors follow

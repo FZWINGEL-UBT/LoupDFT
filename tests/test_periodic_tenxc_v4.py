@@ -476,6 +476,110 @@ def test_gspace_stacked_ozaki_exact_parity(monkeypatch):
         assert abs(got["eps_inf"][a] - ref["eps_inf"][a]) < 1e-10, (got["eps_inf"], ref["eps_inf"])
 
 
+def test_v5_ddh_init_alpha_metal_and_insulator_invariance():
+    """Verify ddh_init_alpha and ddh_escape_false_metal preserve exact invariance on:
+      1. Simple elemental real metal (BCC Li, odd nelec -> zero trial overhead, a_lr_scf_used == 0.0).
+      2. Spin-polarized FM real metal (BCC Fe, nspin=2, even nelec -> trial a=0.20 stays metallic
+         and reverts cleanly to exact a_lr_scf_used == 0.0 metallic basin).
+      3. Insulator / semiconductor (diamond Si -> exact bitwise parity with zero extra iterations).
+      4. Validation guard on out-of-range ddh_init_alpha > 1.0.
+    """
+    ang_to_bohr = 1.0 / 0.529177210903
+
+    # 1. Real metal: BCC Li (nspin=1, nelec=3 -> odd electron count skips trial cleanly)
+    s_li = System(
+        cell=util.bcc_primitive(6.50), species=[util.dojo("Li")], atom_species=[0],
+        frac=np.array([[0.0, 0.0, 0.0]]), ecut=22.0, kmesh=(4, 4, 4), symmetry=False,
+        nbands=8, nspin=1, xc="r2scan", smearing="fermi-dirac", smearing_width=0.02, arena_mb=1024,
+    )
+    assert s_li.scf()["converged"]
+    li_def = s_li.tenxc_v5(nomega=12)
+    li_seed = s_li.tenxc_v5(nomega=12, ddh_init_alpha=0.20)
+    li_esc = s_li.tenxc_v5(nomega=12, ddh_escape_false_metal=True)
+    li_short = s_li.tenxc_v5(nomega=12, ddh_init_alpha=-2.0)
+    for tag, r in (("seed", li_seed), ("esc", li_esc), ("short", li_short)):
+        assert r["converged"], (tag, r)
+        assert r["a_lr_scf_used"] == 0.0, (tag, r["a_lr_scf_used"])
+        assert r["gap"] == 0.0
+        assert sum(r["omega_p2"]) > 0.1
+        assert abs(r["e_tot"] - li_def["e_tot"]) < 1e-8, (tag, r["e_tot"], li_def["e_tot"])
+    assert li_esc["iterations"] == li_def["iterations"]
+    assert li_short["iterations"] == li_def["iterations"]
+
+    # 2. Spin-polarized real FM metal: BCC Fe (nspin=2, nelec=16 -> trial runs & reverts cleanly to a=0)
+    s_fe = System(
+        cell=util.bcc_primitive(2.866 * ang_to_bohr), species=[util.dojo("Fe")], atom_species=[0],
+        frac=np.array([[0.0, 0.0, 0.0]]), ecut=30.0, kmesh=(3, 3, 3), symmetry=False,
+        nbands=16, nspin=2, xc="r2scan", smearing="fermi-dirac", smearing_width=0.01,
+        arena_mb=2048, **{"start_mag:0": 0.4},
+    )
+    assert s_fe.scf(scf_max_iter=80)["converged"]
+    fe_def = s_fe.tenxc_v5(nomega=12)
+    fe_esc = s_fe.tenxc_v5(nomega=12, ddh_escape_false_metal=True)
+    fe_seed = s_fe.tenxc_v5(nomega=12, ddh_init_alpha=0.20)
+    for tag, r in (("esc", fe_esc), ("seed", fe_seed)):
+        assert r["converged"], (tag, r)
+        assert r["a_lr_scf_used"] == 0.0, (tag, r["a_lr_scf_used"])
+        assert r["gap"] == 0.0
+        assert sum(r["omega_p2"]) > 1e-2
+        assert abs(r["e_tot"] - fe_def["e_tot"]) < 1e-7, (tag, r["e_tot"], fe_def["e_tot"])
+
+    # 3. Semiconductor: diamond Si (exact parity & zero overhead under escape mode)
+    s_si = _si_system(kmesh=(2, 2, 2), ecut=18.0, nbands=12, nspin=1, gamma=False)
+    si_def = s_si.tenxc_v5(nomega=12)
+    si_esc = s_si.tenxc_v5(nomega=12, ddh_escape_false_metal=True)
+    si_short = s_si.tenxc_v5(nomega=12, ddh_init_alpha=-2.0)
+    assert si_esc["iterations"] == si_def["iterations"]
+    assert abs(si_esc["a_lr_scf_used"] - si_def["a_lr_scf_used"]) < 1e-12
+    assert abs(si_esc["e_tot"] - si_def["e_tot"]) < 1e-12
+    assert abs(si_short["e_tot"] - si_def["e_tot"]) < 1e-12
+
+    # 4. Input validation
+    with pytest.raises(ValueError):
+        s_si.tenxc_v5(ddh_init_alpha=1.5)
+
+
+def test_v5_ddh_false_metal_escape_oxide():
+    """Verify explicit ddh_init_alpha=0.20 and automatic ddh_escape_false_metal / ddh_init_alpha=-2.0
+    escape the false-metal DDH iter-0 trap on compressed PBE-parent NiO AFM-II, recovering the
+    self-consistent insulating DDH ground state (a = 1/eps_inf ~ 0.21, gap > 4 eV, lower e_tot)."""
+    ang_to_bohr = 1.0 / 0.529177210903
+    cell_nio = (3.90 * ang_to_bohr) * np.array([[1.0, 0.5, 0.5], [0.5, 1.0, 0.5], [0.5, 0.5, 1.0]])
+    frac_rs = np.array([[0.0, 0.0, 0.0], [0.5, 0.5, 0.5], [0.25, 0.25, 0.25], [0.75, 0.75, 0.75]])
+    s_nio = System(
+        cell=cell_nio, species=[util.dojo("Ni"), util.dojo("Ni"), util.dojo("O")],
+        atom_species=[0, 1, 2, 2], frac=frac_rs, ecut=28.0, kmesh=(2, 2, 2), kshift=(1, 1, 1),
+        symmetry=False, nbands=36, nspin=2, xc="pbe", smearing="fermi-dirac", smearing_width=0.008,
+        arena_mb=3072, **{"start_mag:0": 0.45, "start_mag:1": -0.45},
+    )
+    assert s_nio.scf(scf_max_iter=100)["converged"]
+
+    # Default unseeded DDH is trapped at a = 0.0 because the PBE parent has wp2_tr >= 1e-4
+    r_trap = s_nio.tenxc_v5(nomega=12, ddh_init_alpha=-1.0, ddh_escape_false_metal=False)
+    assert r_trap["converged"]
+    assert r_trap["a_lr_scf_used"] == 0.0
+    assert sum(r_trap["omega_p2"]) >= 1.0e-4
+
+    # Explicit seed, escape flag, and -2.0 shorthand all recover the identical insulating DDH fixed point
+    r_seed = s_nio.tenxc_v5(nomega=12, ddh_init_alpha=0.20)
+    r_esc = s_nio.tenxc_v5(nomega=12, ddh_escape_false_metal=True)
+    r_short = s_nio.tenxc_v5(nomega=12, ddh_init_alpha=-2.0)
+
+    for tag, r in (("seed", r_seed), ("esc", r_esc), ("short", r_short)):
+        assert r["converged"], (tag, r)
+        assert 0.15 < r["a_lr_scf_used"] < 0.30, (tag, r["a_lr_scf_used"])
+        assert sum(r["omega_p2"]) < 1.0e-4, (tag, r["omega_p2"])
+        assert 3.5 < r["eps_inf"][0] < 6.0, (tag, r["eps_inf"])
+        assert r["gap"] * 27.211386245988 > 4.0, (tag, r["gap"] * 27.211386245988)
+        assert r["e_tot"] < r_trap["e_tot"] - 1.0e-3, (tag, r["e_tot"], r_trap["e_tot"])
+
+    for tag, r in (("esc", r_esc), ("short", r_short)):
+        assert abs(r["a_lr_scf_used"] - r_seed["a_lr_scf_used"]) < 1e-6
+        assert abs(r["e_tot"] - r_seed["e_tot"]) < 1e-7
+        assert abs(r["gap"] - r_seed["gap"]) < 1e-6
+
+
+
 
 
 

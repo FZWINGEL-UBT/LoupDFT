@@ -491,6 +491,7 @@ class System:
                  c_sr_c: float = 1.0, vtau_floor: float = -0.9,
                  vv10_scale: float = 0.0, vv10_b: float = 10.0, vv10_c: float = 0.0093,
                  nomega: int = 28, pcut_sigma: float = 9.0, ddh_max_iter: int = 3,
+                 ddh_init_alpha: float = -1.0, ddh_escape_false_metal: bool = False,
                  include_head_wings: bool = True, include_exx_velocity: bool = True,
                  include_exx_quadrupole: bool = False) -> dict:
         """Periodic TenXC v4/v5 (Ha/cell) with G-space LR-dRPA, exact q->0 head/wings, rVV10,
@@ -502,6 +503,12 @@ class System:
         ``sr_c``: ``"r2scan_drpa"`` (default) or ``"pbe_drpa"`` (zero built-in medium-range vdW).
         ``a_lr_scf``: float in [0, 1], ``"ddh"`` (auto 1/eps_inf, 0 for metals; Skone-Govoni-Galli PRB 89, 195112),
         or ``"ddh_global"`` (auto a_sr_scf = a_lr_scf = 1/eps_inf). Target energy always uses exact 100% LR-EXX + rSE.
+        ``ddh_init_alpha``: ``< 0`` (default ``-1.0``) probes the parent state for DDH iter 0; ``>= 0`` in ``[0, 1]``
+        explicitly seeds DDH iter 0 (e.g. ``0.20`` to escape a false-metal semilocal parent such as cubic LiMn2O4);
+        ``<= -1.5`` acts as shorthand for ``ddh_escape_false_metal=True``.
+        ``ddh_escape_false_metal``: if True and the iter-0 dielectric probe yields ``0.0`` on an integer-electron
+        spin-polarized or multi-species insulator candidate, runs a single ``a_seed = 0.20`` trial step and keeps it
+        only if it opens a stable insulating gap (``wp2_tr < 1e-4``), reverting real metals cleanly to ``a = 0.0``.
         ``include_exx_quadrupole``: if True, adds analytical anisotropic Carrier-Rohra-Gorling / Sundararaman-Arias
         O(1/V_super) quadrupole finite-size correction to e_x_lr/e_base/e_tot, continuous across insulators and metals
         (always reported as e_x_lr_quad).
@@ -524,10 +531,14 @@ class System:
             a_lr_val = float(a_lr_scf)
             if not (0.0 <= a_lr_val <= 1.0):
                 raise ValueError("numeric a_lr_scf must lie in [0, 1]")
+        ddh_init_val = float(ddh_init_alpha)
+        if not np.isfinite(ddh_init_val) or ddh_init_val > 1.0:
+            raise ValueError("ddh_init_alpha must be finite and <= 1.0")
         flags = (
             (1 if include_head_wings else 0)
             | (2 if include_exx_velocity else 0)
             | (4 if include_exx_quadrupole else 0)
+            | (8 if ddh_escape_false_metal else 0)
         )
         names = (
             "e_one", "e_hartree", "e_ewald", "e_x_lr", "e_x_sr",
@@ -548,7 +559,8 @@ class System:
             int(srx_map[sr_x]), int(src_map[sr_c]),
             ctypes.c_double(a_lr_val), ctypes.c_double(a_sr_scf), ctypes.c_double(a_sr), ctypes.c_double(c_sr_c),
             ctypes.c_double(vtau_floor), ctypes.c_double(vv10_scale), ctypes.c_double(vv10_b),
-            ctypes.c_double(vv10_c), int(nomega), ctypes.c_double(pcut_sigma), int(ddh_max_iter), int(flags),
+            ctypes.c_double(vv10_c), int(nomega), ctypes.c_double(pcut_sigma), int(ddh_max_iter),
+            ctypes.c_double(ddh_init_val), int(flags),
             ptr(values), ptr(counts),
         ))
         res = {**dict(zip(names, values.tolist())), **dict(zip(sizes, counts.tolist())),
@@ -567,6 +579,7 @@ class System:
                  c_sr_c: float = 1.0, vtau_floor: float = -0.9,
                  vv10_scale: float = 0.0, vv10_b: float = 10.0, vv10_c: float = 0.0093,
                  nomega: int = 24, pcut_sigma: float = 9.0, ddh_max_iter: int = 3,
+                 ddh_init_alpha: float = -1.0, ddh_escape_false_metal: bool = False,
                  include_head_wings: bool = True, include_exx_velocity: bool = True,
                  include_exx_quadrupole: bool = True) -> dict:
         """Blessed Periodic TenXC v5 preset (Ha/cell): zero-parameter dielectric-dependent hybrid
@@ -582,6 +595,7 @@ class System:
             omega=omega, sr_x=sr_x, sr_c=sr_c, a_lr_scf=a_lr_scf, a_sr_scf=a_sr_scf, a_sr=a_sr,
             c_sr_c=c_sr_c, vtau_floor=vtau_floor, vv10_scale=vv10_scale, vv10_b=vv10_b, vv10_c=vv10_c,
             nomega=nomega, pcut_sigma=pcut_sigma, ddh_max_iter=ddh_max_iter,
+            ddh_init_alpha=ddh_init_alpha, ddh_escape_false_metal=ddh_escape_false_metal,
             include_head_wings=include_head_wings, include_exx_velocity=include_exx_velocity,
             include_exx_quadrupole=include_exx_quadrupole,
         )

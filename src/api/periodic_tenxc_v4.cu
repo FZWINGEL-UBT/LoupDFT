@@ -734,6 +734,8 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
   LDFT_REQUIRE(opt.orbital_space >= 0 && opt.orbital_space <= 2, "TenXC v4: orbital_space must be 0, 1, or 2");
   LDFT_REQUIRE(opt.omega > 0.0 && std::isfinite(opt.omega), "TenXC v4: omega must be positive");
   LDFT_REQUIRE(opt.ncore >= 0 && opt.ncore < s.nbands, "TenXC v4: invalid ncore");
+  LDFT_REQUIRE(std::isfinite(opt.ddh_init_alpha) && opt.ddh_init_alpha <= 1.0,
+               "TenXC v4: ddh_init_alpha must be finite and <= 1.0");
 
   const auto mesh = uniform_kmesh_shape(s);
   const V4Space b(s);
@@ -797,16 +799,47 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
   const double c_sr_c_scf = opt.c_sr_c;
   const bool is_ddh = (opt.a_lr_scf < 0.0);
   const bool is_ddh_global = (opt.a_lr_scf <= -1.5);
-  const int ddh_iters = is_ddh ? std::max(1, opt.ddh_max_iter) : 1;
+  const bool explicit_ddh_init = (opt.ddh_init_alpha >= 0.0);
+  const bool escape_false_metal = opt.ddh_escape_false_metal || (opt.ddh_init_alpha < -1.5);
+  // Band-insulator electron-count prerequisite: even integer nelec for spin-paired (nspin=1) or
+  // integer nelec for spin-polarized (nspin=2), restricted to spin-polarized or multi-species
+  // insulator candidates so elemental simple metals (Li, Al, Na, Cu, Ag, Au) incur zero overhead.
+  const bool integer_elec_ok = (b.nspin == 1)
+      ? (std::abs(s.nelec - 2.0 * std::round(0.5 * s.nelec)) < 1.0e-5)
+      : (std::abs(s.nelec - std::round(s.nelec)) < 1.0e-5);
+  const bool false_metal_candidate = integer_elec_ok && (b.nspin == 2 || s.species.size() > 1);
+  constexpr double kFalseMetalSeedAlpha = 0.20;
+  int ddh_iters = is_ddh ? std::max(1, opt.ddh_max_iter) : 1;
+  bool ddh_escape_trial = false;
   double a_lr_scf_eff = (opt.orbital_space == 2) ? 0.0 : (is_ddh ? 1.0 : opt.a_lr_scf);
   double a_sr_scf_eff = opt.a_sr_scf;
   double* vtau_scf = ar.alloc<double>(static_cast<i64>(b.nspin) * exchange_waves(s).nfft());
 
+  const std::vector<double> occ_parent = occ;
+  const std::vector<double> eps_parent = eps;
+  const std::vector<double> dos_parent = dos_weight;
+  const double smearing_parent = smearing_term;
+  auto restore_parent_occ = [&]() {
+    occ = occ_parent;
+    eps = eps_parent;
+    dos_weight = dos_parent;
+    smearing_term = smearing_parent;
+    build_device_weights(dev, *s.basis, b.nspin, b.nb, occ, d_weights);
+    dev.copy(psi, parent, wbytes);
+  };
+
   // Fast q=0 static RPA dielectric probe for self-consistent DDH (Skone, Govoni & Galli, PRB 89, 195112 (2014)).
+  // Threshold wp2_tr >= 1e-4 matches periodic_rpa_gspace.cu (Harl & Kresse, PRB 81, 115126 (2010), Sec. II.C)
+  // so metallic states with skipped q=0 head/wings (eps_inf == 1.0) never falsely return alpha = 1.0.
+  struct DdhProbe {
+    double alpha = 0.0;
+    double wp2_tr = 0.0;
+    double eps_avg = 1.0;
+  };
   std::vector<c64> cached_vel;
   bool vel_valid = false;
   auto probe_ddh_alpha = [&](const c64* psi_cur, const double* vtau_cur, bool on_wave_grid,
-                             double exx_vel_scale, std::vector<c64>* save_vel = nullptr) -> double {
+                             double exx_vel_scale, std::vector<c64>* save_vel = nullptr) -> DdhProbe {
     PeriodicRpaOptions popt{};
     popt.omega = opt.omega;
     popt.ncore = opt.ncore;
@@ -821,14 +854,27 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
     const auto pr = periodic_rpa_gspace(s, psi_cur, eps.data(), occ.data(),
                                         smearing != Smearing::None ? dos_weight.data() : nullptr,
                                         vtau_cur, mesh, popt);
-    const double wp2_avg = (pr.omega_p_sq[0] + pr.omega_p_sq[1] + pr.omega_p_sq[2]) / 3.0;
-    if (wp2_avg > 1.0e-4) return 0.0;  // metallic Thomas-Fermi screening -> zero LR-EXX
+    const double wp2_tr = pr.omega_p_sq[0] + pr.omega_p_sq[1] + pr.omega_p_sq[2];
     const double eps_avg = (pr.eps_inf[0] + pr.eps_inf[1] + pr.eps_inf[2]) / 3.0;
-    return std::clamp(1.0 / std::max(1.0, eps_avg), 0.02, 1.0);
+    if (wp2_tr >= 1.0e-4 || eps_avg < 1.0 - 1.0e-6) return {0.0, wp2_tr, 1.0};
+    return {std::clamp(1.0 / std::max(1.0, eps_avg), 0.02, 1.0), wp2_tr, eps_avg};
   };
 
   if (is_ddh && opt.orbital_space != 2) {
-    a_lr_scf_eff = probe_ddh_alpha(psi, s.scf_driver->vtau(), false, 0.0);
+    if (explicit_ddh_init) {
+      a_lr_scf_eff = opt.ddh_init_alpha;
+    } else {
+      const auto p0 = probe_ddh_alpha(psi, s.scf_driver->vtau(), false, 0.0);
+      a_lr_scf_eff = p0.alpha;
+      if (a_lr_scf_eff == 0.0 && escape_false_metal && false_metal_candidate) {
+        // Semilocal parent (PBE/r2SCAN) may be a false metal (e.g. cubic LiMn2O4 or Mott/CT 3d-TM oxide);
+        // run one trial step at a_seed = 0.20 and keep it ONLY if it opens a stable insulating gap
+        // (wp2_tr < 1e-4); real metals (Fe, Ni, CoO2, ReO3) stay metallic and revert cleanly to a = 0.0.
+        a_lr_scf_eff = kFalseMetalSeedAlpha;
+        ddh_escape_trial = true;
+        ddh_iters = std::max(ddh_iters, 2);
+      }
+    }
     if (is_ddh_global) a_sr_scf_eff = a_lr_scf_eff;
   }
 
@@ -1030,15 +1076,42 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
         build_device_weights(dev, *s.basis, b.nspin, b.nb, occ, d_weights);
       }
 
-      if (is_ddh && ddh_it + 1 < ddh_iters) {
+      if (is_ddh && (ddh_it + 1 < ddh_iters || ddh_escape_trial)) {
         cached_vel.clear();
-        const double a_next = probe_ddh_alpha(psi, vtau_scf, true, a_lr_scf_eff, &cached_vel);
-        if (std::abs(a_next - a_lr_scf_eff) < 0.005) {
+        const auto p_next = probe_ddh_alpha(psi, vtau_scf, true, a_lr_scf_eff, &cached_vel);
+        const bool scf_ok = (residual <= opt.gtol && std::abs(last_de) <= opt.etol);
+        if (ddh_escape_trial) {
+          ddh_escape_trial = false;
+          const bool trial_stable = std::isfinite(ev_scf.e_total) && (residual <= std::max(1.0e-3, 100.0 * opt.gtol));
+          const bool opened_gap = (p_next.alpha > 0.0) && (p_next.wp2_tr < 1.0e-4);
+          if (!opened_gap || !trial_stable) {
+            vel_valid = false;
+            cached_vel.clear();
+            restore_parent_occ();
+            parallel_for(dev, fsize, [=] __device__(i64 i) { u[i] = c64{double((i % b.sf) % (b.nb + 1) == 0), 0.0}; });
+            a_lr_scf_eff = 0.0;
+            if (is_ddh_global) a_sr_scf_eff = 0.0;
+            continue;
+          }
+          if (std::abs(p_next.alpha - a_lr_scf_eff) < 0.005 && scf_ok) {
+            vel_valid = opt.include_head_wings;
+            break;
+          }
+          vel_valid = false;
+          a_lr_scf_eff = p_next.alpha;
+          if (is_ddh_global) a_sr_scf_eff = a_lr_scf_eff;
+          continue;
+        }
+        if (std::abs(p_next.alpha - a_lr_scf_eff) < 0.005 && scf_ok) {
           vel_valid = opt.include_head_wings;
           break;
         }
         vel_valid = false;
-        a_lr_scf_eff = a_next;
+        if (ddh_it == 0 && explicit_ddh_init && p_next.alpha == 0.0 && a_lr_scf_eff > 0.0) {
+          restore_parent_occ();
+          parallel_for(dev, fsize, [=] __device__(i64 i) { u[i] = c64{double((i % b.sf) % (b.nb + 1) == 0), 0.0}; });
+        }
+        a_lr_scf_eff = p_next.alpha;
         if (is_ddh_global) a_sr_scf_eff = a_lr_scf_eff;
       }
     }
@@ -1319,15 +1392,42 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
         build_device_weights(dev, *s.basis, b.nspin, b.nb, occ, d_weights);
       }
 
-      if (is_ddh && ddh_it + 1 < ddh_iters) {
+      if (is_ddh && (ddh_it + 1 < ddh_iters || ddh_escape_trial)) {
         cached_vel.clear();
-        const double a_next = probe_ddh_alpha(psi, vtau_scf, true, a_lr_scf_eff, &cached_vel);
-        if (std::abs(a_next - a_lr_scf_eff) < 0.005) {
+        const auto p_next = probe_ddh_alpha(psi, vtau_scf, true, a_lr_scf_eff, &cached_vel);
+        const bool scf_ok = (residual <= opt.gtol && std::abs(last_de) <= opt.etol);
+        if (ddh_escape_trial) {
+          ddh_escape_trial = false;
+          const bool trial_stable = std::isfinite(ev_scf.e_total) && (residual <= std::max(1.0e-3, 100.0 * opt.gtol));
+          const bool opened_gap = (p_next.alpha > 0.0) && (p_next.wp2_tr < 1.0e-4);
+          if (!opened_gap || !trial_stable) {
+            vel_valid = false;
+            cached_vel.clear();
+            restore_parent_occ();
+            dev.copy(solver.psi(), parent, wbytes);
+            a_lr_scf_eff = 0.0;
+            if (is_ddh_global) a_sr_scf_eff = 0.0;
+            continue;
+          }
+          if (std::abs(p_next.alpha - a_lr_scf_eff) < 0.005 && scf_ok) {
+            vel_valid = opt.include_head_wings;
+            break;
+          }
+          vel_valid = false;
+          a_lr_scf_eff = p_next.alpha;
+          if (is_ddh_global) a_sr_scf_eff = a_lr_scf_eff;
+          continue;
+        }
+        if (std::abs(p_next.alpha - a_lr_scf_eff) < 0.005 && scf_ok) {
           vel_valid = opt.include_head_wings;
           break;
         }
         vel_valid = false;
-        a_lr_scf_eff = a_next;
+        if (ddh_it == 0 && explicit_ddh_init && p_next.alpha == 0.0 && a_lr_scf_eff > 0.0) {
+          restore_parent_occ();
+          dev.copy(solver.psi(), parent, wbytes);
+        }
+        a_lr_scf_eff = p_next.alpha;
         if (is_ddh_global) a_sr_scf_eff = a_lr_scf_eff;
       }
     }

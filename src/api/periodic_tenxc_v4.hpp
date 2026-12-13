@@ -29,6 +29,8 @@ struct TenXcV4Options {
   int nomega = 28;             // Gauss-Legendre imaginary-frequency nodes for LR-dRPA
   double pcut_sigma = 9.0;     // LR G-sphere cutoff in units of omega
   int ddh_max_iter = 3;        // max self-consistent DDH dielectric outer updates (when a_lr_scf < 0)
+  double ddh_init_alpha = -1.0;        // < 0: auto iter-0 probe (<= -1.5 enables false-metal escape); >= 0: seed alpha
+  bool ddh_escape_false_metal = false; // trial a_seed=0.20 once when iter-0 probe gives 0 on an insulator candidate
   bool include_head_wings = true;
   bool include_exx_velocity = true;
   bool include_exx_quadrupole = false;  // add analytical O(1/V_super) EXX q -> 0 quadrupole finite-size correction
