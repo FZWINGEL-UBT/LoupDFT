@@ -315,7 +315,7 @@ double GtoGrid::xc_grad(const GtoXc& xc, const double* xf, int ncol, int natm, c
     if (na == 0) continue;
     const i64 ld = 4LL * n;
     eval_ao2(c, phi, hes);
-    density(c, xc, phi, xf, xf, ncol, xs, px, px, pv, ew, nw);
+    density(c, xc, phi, xf, xf, ncol, xs, px, px, pv, ew, nw, nullptr);
     // Q = (Phi X) X_act^T: 4 n x na
     gemm_f64(dev_, 'N', 'T', static_cast<int>(ld), na, ncol, 1.0, px, static_cast<int>(ld), xs, na, 0.0, qq,
              static_cast<int>(ld));

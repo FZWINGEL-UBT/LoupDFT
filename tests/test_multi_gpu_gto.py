@@ -388,6 +388,40 @@ def test_exchange_cache_reclaimed_by_right_factor(gpus, monkeypatch):
     np.testing.assert_allclose(fit.get_k_right([y])[0], fit.get_k_factors(y), atol=2e-6, rtol=2e-6)
 
 
+@pytest.mark.parametrize("gpus", [[0], G2])
+def test_grid_cache_survives_exchange_and_wider_projection(gpus, monkeypatch):
+    # Populate the grid before the first exchange. The unpacked B cache
+    # claims the same arena suffix; the wider XC projection also needs more scratch.
+    monkeypatch.setenv("LOUPDFT_GTO_UNPACK_MB", "0.5")
+    monkeypatch.setenv("LOUPDFT_GTO_AOCACHE", "1")
+    monkeypatch.setenv("LOUPDFT_GTO_B32CACHE", "1")
+    mol, aux = _mol_and_aux(ALA_SYM, ALA_POS)
+    fit = DensityFit(mol, aux, gpus=gpus, grid_gib=0, arena_gib=.15)
+    rng = np.random.default_rng(923)
+    coords, weights = rng.normal(size=(1021, 3)), rng.random(1021) / 1021
+    fit.set_grid(coords, weights, block=193)
+    x = rng.normal(size=(mol.nao, 4)) / np.sqrt(mol.nao)
+    y = rng.normal(size=(mol.nao, mol.nao)) / np.sqrt(mol.nao)
+    fit.set_k_single(True)
+    ref = fit.vxc(factors=x)
+    k = fit.get_k_factors(x)
+    for a, b in zip(fit.vxc(factors=(x, x)), ref):
+        np.testing.assert_allclose(a, b, atol=1e-8, rtol=1e-6)
+    # In the opposite order, the grid can only borrow *below* exchange.
+    fit.set_grid(coords, weights, block=193)
+    wide = fit.vxc(factors=y)
+    np.testing.assert_allclose(fit.get_k_factors(x), k, atol=1e-10, rtol=1e-10)
+    fit.set_k_single(False)
+    result = fit.vxc(factors=y)
+    monkeypatch.setenv("LOUPDFT_GTO_AOCACHE", "0")
+    fit.set_grid(coords, weights, block=193)
+    for a, b in zip(result, fit.vxc(factors=y)):
+        np.testing.assert_allclose(a, b, atol=1e-10, rtol=1e-10)
+    fit.set_k_single(True)
+    for a, b in zip(wide, fit.vxc(factors=y)):
+        np.testing.assert_allclose(a, b, atol=1e-10, rtol=1e-10)
+
+
 def test_mgpu_incremental_exchange_and_scf_residual(monkeypatch):
     # Partial auxiliary blocks, a reused right factor and an asymmetric XC hook's Fock.
     monkeypatch.setenv("LOUPDFT_GTO_UNPACK_MB", "0.15")

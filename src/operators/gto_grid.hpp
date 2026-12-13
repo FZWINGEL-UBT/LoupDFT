@@ -98,7 +98,7 @@ class GtoGrid {
   // Phi of chunk c into phi (4 n x nact): public for the device lambdas.
   void eval_ao(int c, double* phi);
   // Phi of chunk c: from the AO cache (filled on first use) when it fits on the device, else eval_ao into scratch.
-  const double* ao(int c, double* scratch);
+  const double* ao(int c, double* scratch, bool fixed_workspace);
   // x[act, :] of chunk c into xsub (nact x ncol); acc[act, act] += sub.
   template <class T>
   void gather_rows(int c, const double* x, int ncol, T* xsub);
@@ -107,10 +107,10 @@ class GtoGrid {
   // rho, grad rho, the potential factors pv and ew, nw of chunk c (Phi in phi; xs: nact x ncol scratch,
   // px / py: 4 n x ncol)
   // T is the precision of Phi x and Phi y only. Accumulate rho, grad rho and tau in double.
-  // For float and distinct factors, xs holds both panels and py follows px without padding.
+  // For float, mat holds 4 n x nact entries; if the factors differ, xs holds both panels and py follows px.
   template <class T>
   void density(int c, const GtoXc& xc, const double* phi, const double* x, const double* y, int ncol, T* xs,
-               T* px, T* py, double* pv, double* ew, double* nw, PhaseTimer* pt = nullptr,
+               T* px, T* py, double* pv, double* ew, double* nw, float* mat, PhaseTimer* pt = nullptr,
                const double* base = nullptr, double* rg = nullptr);
 
  private:
@@ -129,7 +129,8 @@ class GtoGrid {
     int a0, na;         // active functions: act_ao_[a0 .. a0 + na)
   };
   std::vector<Chunk> chunks_;
-  double* phi_cache_ = nullptr;  // every chunk's Phi (4 n x na at phi_off_[c]); own allocation, not the arena
+  double* phi_cache_ = nullptr;  // 4 n x na at phi_off_[c]; owned unless borrowed
+  Arena::Tail phi_tail_;
   std::vector<long long> phi_off_;
   std::vector<char> phi_ok_;
   bool phi_tried_ = false;

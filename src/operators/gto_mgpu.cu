@@ -93,10 +93,10 @@ double shell_extent(const Shell& s, const std::vector<double>& exps, const std::
 }
 
 // Partition points (npoints x 4) into G spatially compact subsets balanced by chunk cost (n * na^p).
-void partition_points(std::span<const double> points, const HostBasis& orb, int ngpu, int target_block,
+void partition_points(std::span<const double> points, const HostBasis& orb, RankThreads& threads, int target_block,
                       bool quadratic_ao, std::vector<std::vector<int>>& out_idx,
                       std::vector<std::vector<std::pair<int, int>>>* chunks = nullptr, const int* order = nullptr) {
-  const int npoints = static_cast<int>(points.size() / 4);
+  const int ngpu = threads.size(), npoints = static_cast<int>(points.size() / 4);
   out_idx.assign(ngpu, {});
   if (chunks) chunks->assign(ngpu, {});
   if (npoints == 0) return;
@@ -122,9 +122,7 @@ void partition_points(std::span<const double> points, const HostBasis& orb, int 
     double weight;
     int rank = 0;
   };
-  std::vector<WeightedRange> wr;
-  wr.reserve(ranges.size());
-  for (auto [b, e] : ranges) {
+  auto weight = [&](int b, int e) {
     double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
     for (int i = b; i < e; ++i)
       for (int x = 0; x < 3; ++x) {
@@ -142,9 +140,18 @@ void partition_points(std::span<const double> points, const HostBasis& orb, int 
       if (d2 <= ext[s] * ext[s]) na += nsp[s];
     }
     const double a = static_cast<double>(std::max(1, na));
-    const double w = static_cast<double>(e - b) * (quadratic_ao ? a * a : a);
-    wr.push_back({b, e, w});
-  }
+    return static_cast<double>(e - b) * (quadratic_ao ? a * a : a);
+  };
+  // Each worker scores a contiguous slice of the spatial order. Keep the
+  // original positions for stable ties, independent of which worker finishes first.
+  std::vector<WeightedRange> wr(ranges.size());
+  threads.run([&](int r) {
+    const auto end = ranges.size() * (r + 1) / ngpu;
+    for (auto k = ranges.size() * r / ngpu; k < end; ++k) {
+      const auto [b, e] = ranges[k];
+      wr[k] = {b, e, weight(b, e)};
+    }
+  });
   // LPT scheduling: assign heaviest spatial chunks first to least-loaded rank.
   std::stable_sort(wr.begin(), wr.end(), [](const WeightedRange& x, const WeightedRange& y) { return x.weight > y.weight; });
   std::vector<double> load(ngpu, 0.0);
@@ -1296,7 +1303,7 @@ void GtoMgpu::set_grid(std::span<const double> points, const std::vector<double>
                        const int* order) {
   grid_npoints_ = static_cast<int>(points.size() / 4);
   std::vector<std::vector<std::pair<int, int>>> chunks;
-  partition_points(points, orb_h_, ngpu(), block, true, grid_pt_idx_, &chunks, order);
+  partition_points(points, orb_h_, *threads_, block, true, grid_pt_idx_, &chunks, order);
   const int nao = orb_h_.nsph;
   threads_->run([&](int r) {
     GtoMgpuRank& rk = *ranks_[r];
@@ -1420,7 +1427,7 @@ double GtoMgpu::xc_grad(const GtoXc& xc, const double* x, int ncol, int natm, co
 std::vector<double> GtoMgpu::snk_set_grid(std::span<const double> points, int block) {
   snk_right_cols_ = 0;
   std::vector<std::vector<int>> ridx;
-  partition_points(points, orb_h_, ngpu(), block > 0 ? block : 1024, false, ridx);
+  partition_points(points, orb_h_, *threads_, block > 0 ? block : 1024, false, ridx);
   const int ns = orb_h_.nsph;
   std::vector<std::vector<double>> overlap(ngpu());
   threads_->run([&](int r) {

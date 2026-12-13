@@ -50,16 +50,19 @@ class Arena {
     return p;
   }
 
-  // One disposable, stream-ordered cache in otherwise unused space. It
-  // never reduces the space available to alloc_bytes. Recheck before each
-  // use; a competing loan or any overlapping allocation invalidates it,
-  // even when that allocation has since been released.
+  // Disposable caches grow down from the end, secondary below primary.
+  // Scratch always wins. Take all scratch before checking a loan and
+  // consume it on the owning stream before making another allocation.
+  enum class Priority { Primary, Secondary };
   struct Tail {
     void* data = nullptr;
     std::size_t generation = 0;
+    Priority priority = Priority::Primary;
   };
-  Tail borrow_tail(std::size_t bytes);
-  bool valid(Tail t) const { return t.data && t.generation == generation_; }
+  Tail borrow_tail(std::size_t bytes, Priority priority = Priority::Primary);
+  bool valid(Tail t) const {
+    return t.data && t.generation == (t.priority == Priority::Primary ? primary_ : secondary_).generation;
+  }
 
   Mark mark() const { return top_; }
   void release(Mark m);
@@ -83,10 +86,16 @@ class Arena {
   GpuStream stream_ = nullptr;
   char* base_ = nullptr;
   std::size_t cap_ = 0, top_ = 0, high_ = 0;
-  std::size_t tail_ = ~std::size_t(0), generation_ = 0;
+  struct Region {
+    std::size_t start = ~std::size_t(0), generation = 0;
+    void invalidate() {
+      start = ~std::size_t(0);
+      ++generation;
+    }
+  } primary_, secondary_;
   void invalidate_tail() {
-    tail_ = ~std::size_t(0);
-    ++generation_;
+    primary_.invalidate();
+    secondary_.invalidate();
   }
   bool checked_ = false;
   std::vector<std::pair<std::size_t, void*>> own_;  // checked mode: (offset, allocation), in offset order

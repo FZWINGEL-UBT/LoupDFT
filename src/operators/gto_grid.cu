@@ -486,16 +486,19 @@ void GtoGrid::eval_ao(int c, double* phi) {
 }
 
 GtoGrid::~GtoGrid() {
-  if (phi_cache_) (void)gpuFree(phi_cache_);
+  if (phi_cache_ && !phi_tail_.data) (void)gpuFree(phi_cache_);
 }
 
 // The grid stays fixed through the SCF and the NMR terms, so each chunk's AO values and gradients are kept after
-// their first evaluation when all of them fit beside the arena (caffeine pcSseg-2: eval_ao was a third of every
-// fine-grid XC call). LOUPDFT_GTO_AOCACHE=0: evaluate every time; LOUPDFT_GTO_AOCACHE_GIB: an upper limit (default:
-// the free device memory less max(1 GiB, a tenth of the GPU)).
-const double* GtoGrid::ao(int c, double* scratch) {
-  if (!phi_tried_) {
+// their first evaluation. Coarse grids often fit below the exchange cache. After eviction, use the usual
+// separate allocation or evaluate into scratch rather than repeatedly evicting and refilling the same grid.
+const double* GtoGrid::ao(int c, double* scratch, bool fixed_workspace) {
+  auto& ar = dev_.arena();
+  const bool evicted = phi_tail_.data && (!fixed_workspace || !ar.valid(phi_tail_));
+  if (!phi_tried_ || evicted) {
     phi_tried_ = true;
+    phi_tail_ = {};
+    phi_cache_ = nullptr;
     const char* off = std::getenv("LOUPDFT_GTO_AOCACHE");
     if (!(off && std::string(off) == "0")) {
       long long total = 0;
@@ -504,17 +507,21 @@ const double* GtoGrid::ao(int c, double* scratch) {
         phi_off_[k] = total;
         total += 4LL * chunks_[k].n * chunks_[k].na;
       }
-      std::size_t free_b = 0, total_b = 0;
-      if (total > 0 && gpuMemGetInfo(&free_b, &total_b) == gpuSuccess) {
-        double room = static_cast<double>(free_b) - std::max(static_cast<double>(1ULL << 30), 0.1 * total_b);
-        if (const char* g = std::getenv("LOUPDFT_GTO_AOCACHE_GIB")) room = std::min(room, std::atof(g) * (1ULL << 30));
-        if (8.0 * total <= room &&
-            gpuMalloc(reinterpret_cast<void**>(&phi_cache_), static_cast<std::size_t>(8 * total)) == gpuSuccess) {
-          phi_ok_.assign(chunks_.size(), 0);
-        } else {
+      const auto bytes = sizeof(double) * total;
+      const char* cap = std::getenv("LOUPDFT_GTO_AOCACHE_GIB");
+      if (bytes && (!cap || bytes <= std::atof(cap) * (1ULL << 30))) {
+        if (fixed_workspace && !evicted) {
+          phi_tail_ = ar.borrow_tail(bytes, Arena::Priority::Secondary);
+          phi_cache_ = static_cast<double*>(phi_tail_.data);
+        }
+        std::size_t free_b = 0, total_b = 0;
+        if (!phi_cache_ && gpuMemGetInfo(&free_b, &total_b) == gpuSuccess &&
+            bytes + std::max(std::size_t(1) << 30, total_b / 10) <= free_b &&
+            gpuMalloc(reinterpret_cast<void**>(&phi_cache_), bytes) != gpuSuccess) {
           phi_cache_ = nullptr;
           (void)gpuGetLastError();
         }
+        if (phi_cache_) phi_ok_.assign(chunks_.size(), 0);
       }
     }
   }
@@ -542,14 +549,12 @@ void GtoGrid::gather_rows(int c, const double* x, int ncol, T* xsub) {
 
 template <class T>
 void GtoGrid::density(int c, const GtoXc& xc, const double* phi, const double* x, const double* y, int ncol,
-                      T* xs, T* px, T* py, double* pv, double* ew, double* nw, PhaseTimer* pt,
+                      T* xs, T* px, T* py, double* pv, double* ew, double* nw, float* mat, PhaseTimer* pt,
                       const double* base, double* rg) {
   const int n = chunks_[c].n, na = chunks_[c].na;
   const int ld = 4 * n;
-  ArenaScope sc(dev_.arena());
   if constexpr (std::is_same_v<T, float>) {
     const i64 size = i64(ld) * na;
-    float* mat = dev_.arena().alloc<float>(size);
     parallel_for(dev_, size, [=] __device__(i64 i) { mat[i] = static_cast<float>(phi[i]); });
     // For incremental XC both the difference and sum project through
     // the same AO matrix. Gather and multiply the two panels together.
@@ -573,6 +578,11 @@ void GtoGrid::density(int c, const GtoXc& xc, const double* phi, const double* x
   density_and_potential(dev_, xc, n, ncol, px, y != x ? py : px, points_ + 4LL * chunks_[c].p0, pv, ew, nw, base, rg);
   if (pt) pt->mark("dens_xc");
 }
+
+// The analytic gradient calls the double specialization from gto_grid_grad.cu.
+template void GtoGrid::density<double>(int, const GtoXc&, const double*, const double*, const double*, int,
+                                       double*, double*, double*, double*, double*, double*, float*, PhaseTimer*,
+                                       const double*, double*);
 
 template <class T>
 void GtoGrid::scatter_add(int c, const T* sub, double* acc) {
@@ -623,16 +633,16 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
   const i64 ncomp = mgga ? 5 : 4;
   // Leave reference and incremental builds in their original reduction order.
   // On fast FP64 devices and in emulated modes retain the selected BLAS path.
+  // Ozaki's double products may take additional arena scratch while reading Phi.
+  const bool fixed_workspace = single || !ozaki_enabled(dev_);
   const bool split_tau = mgga && !single && mode == 0 && dev_.fp64_ratio() >= 16 &&
-                         !dev_.gemm_emulation_mode() && !ozaki_enabled(dev_);
+                         !dev_.gemm_emulation_mode() && fixed_workspace;
   double exc = 0.0, nel = 0.0;
   for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
     const int n = chunks_[c].n, na = chunks_[c].na;
     if (na == 0) continue;
     const i64 ld = 4LL * n;
     pt.mark("other");
-    const double* phi = ao(c, phi_s);
-    pt.mark("eval_ao");
     const i64 r0 = 5LL * chunks_[c].p0;
     double* pv = mode == 1 ? pv_ref_ + r0 : pv_s;
     // Keep GEMM results in their native format until read by the FP64
@@ -649,11 +659,16 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
       }
       T* px = ar.alloc<T>(ld * cols);
       T* py = yf != xf ? px + ld * ncol : px;
-      density(c, xc, phi, xf, yf, ncol, xs, px, py, pv, ew, nw, &pt,
+      // Take all projection scratch before acquiring a potentially borrowed Phi.
+      float* mat = nullptr;
+      if constexpr (std::is_same_v<T, float>) mat = ar.alloc<float>(ld * na);
+      const double* phi = ao(c, phi_s, fixed_workspace);
+      pt.mark("eval_ao");
+      density(c, xc, phi, xf, yf, ncol, xs, px, py, pv, ew, nw, mat, &pt,
               mode == 3 ? rg_ref_ + r0 : nullptr, mode == 1 ? rg_ref_ + r0 : nullptr);
+      return phi;
     };
-    if (single_ || mode == 3) project.operator()<float>();
-    else project.operator()<double>();
+    const double* phi = single_ || mode == 3 ? project.operator()<float>() : project.operator()<double>();
     pt.mark("density");
     if (mode >= 2) {
       double* pp = pv;
@@ -797,14 +812,15 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int 
   double* nw = ar.alloc<double>(nb);
   const i64 nn = static_cast<i64>(nao) * nao;
   double* acc = ar.alloc_zero<double>(3 * nn);  // C_a accumulated, a = x, y, z
+  const bool fixed_workspace = !ozaki_enabled(dev_);
   for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
     const int n = chunks_[c].n, na = chunks_[c].na;
     if (na == 0) continue;
     const i64 ld = 4LL * n;
     pt.mark("other");
-    const double* phi = ao(c, phi_s);
+    const double* phi = ao(c, phi_s, fixed_workspace);
     pt.mark("eval_ao");
-    density(c, xc, phi, xf, yf, ncol, xs, px, py, pv, ew, nw, &pt);
+    density(c, xc, phi, xf, yf, ncol, xs, px, py, pv, ew, nw, nullptr, &pt);
     pt.mark("density");
     const double* ph = phi;
     const double* vv = pv;

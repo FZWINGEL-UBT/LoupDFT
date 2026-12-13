@@ -42,12 +42,16 @@ Arena::~Arena() {
   if (base_) gpuFree(base_);
 }
 
-Arena::Tail Arena::borrow_tail(std::size_t bytes) {
-  if (checked_ || !bytes || bytes > cap_) return {};
-  const std::size_t start = (cap_ - bytes) & ~std::size_t(255);
+Arena::Tail Arena::borrow_tail(std::size_t bytes, Priority priority) {
+  const bool primary = priority == Priority::Primary;
+  const auto end = !primary && primary_.start < cap_ ? primary_.start : cap_;
+  if (checked_ || !bytes || bytes > end) return {};
+  const std::size_t start = (end - bytes) & ~std::size_t(255);
   if (start < top_) return {};
-  tail_ = start;
-  return {base_ + start, ++generation_};
+  if (primary && start < primary_.start) secondary_.invalidate();
+  auto& region = primary ? primary_ : secondary_;
+  region.start = start;
+  return {base_ + start, ++region.generation, priority};
 }
 
 void* Arena::alloc_bytes(std::size_t bytes, std::size_t align) {
@@ -57,7 +61,8 @@ void* Arena::alloc_bytes(std::size_t bytes, std::size_t align) {
                                                                       << (cap_ >> 20) << " MiB (a request of "
                                                                       << bytes << " bytes)");
   top_ = start + bytes;
-  if (top_ > tail_) invalidate_tail();
+  if (top_ > secondary_.start) secondary_.invalidate();
+  if (top_ > primary_.start) primary_.invalidate();
   if (top_ > high_) high_ = top_;
   if (!checked_) return base_ + start;
   // gpuMalloc aligns to 256 bytes; a larger alignment is not asked for in the engine

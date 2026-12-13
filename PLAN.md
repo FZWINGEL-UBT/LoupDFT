@@ -4883,6 +4883,46 @@ Across counts the largest differences were 3.10e-11 Ha, 0.000646 ppm
 isotropic and 0.001758 ppm componentwise, with 18 SCF cycles and ten CG
 steps. Targeted NCCL (16) and peer (14) checks passed.
 
+### 15.29. Parallel grid scoring and reuse of orbital workspace (13 Dec 2026)
+
+Score spatial chunks on the existing rank workers. Keep stable ties and
+the original point order within a chunk, including for COSX. The grid's
+orbital values and gradients can use spare workspace below the exchange
+cache. If reclaimed, the grid uses the original separate allocation or
+recomputes the orbitals. This also applies when switching to an Ozaki
+product that can take more scratch while reading the orbitals.
+
+On one workstation GPU with four logical ranks, grid installation alone
+on Ala4/pcSseg-1 improved in both orders (9.53 → 8.62 and 6.38 → 5.44 ms).
+Installing a coarse grid, evaluating XC twice and replacing the grid
+avoided four allocations totaling 335.5 MiB and fell from 21.16 to
+17.17 ms overall. These are isolated controls, not scaling measurements.
+
+Against `6765b1be17` on four physical A100 SXM4 80 GB GPUs, same PBE0
+inputs, fresh fits and timing boundary as §15.28. Four-card ABBA + BAAB,
+two samples each on one and two. Median wall times:
+
+| System | 1 GPU (s) | 2 GPUs (s) | 4 GPUs, before → after (s) | 2 / 4 GPUs vs 1 | SCF evaluations / response, 4 vs 1 |
+|---|---:|---:|---:|---:|---:|
+| Ala4/pcSseg-2 | 4.151 | 2.244 | 1.295 → 1.282 | 1.85× / 3.24× | 3.76× / 3.69× |
+| Ala8/pcSseg-1 | 8.935 | 4.613 | 2.505 → 2.496 | 1.94× / 3.58× | 3.89× / 3.90× |
+
+Grid installation on four cards fell from 17.55 to 9.55 and 29.36 to
+16.95 ms. The grid switch no longer freed a separate coarse cache.
+Cumulative device allocations fell another 0.70 and 0.91 GiB across
+the four cards. Wall improved by 4.3% and 1.2% by order on Ala4; on
+Ala8 it was mixed (1.6% faster, 0.6% slower). All four-card energies
+and shielding components, including separate dia/para terms, agreed
+exactly. Across counts, maxima were 3.10e-11 Ha, 0.000646 ppm isotropic
+and 0.001758 ppm componentwise. Both cases took 18 SCF cycles and ten
+CG steps. Targeted NCCL and peer checks each passed 27 cases.
+
+Against the faster one-card samples, four-card speedups were 3.22× and
+3.58×. Reaching 90% efficiency would require another 136 and 16 ms.
+Setup exceeded ideal scaling by 89 and 124 ms, the whole SCF by 116
+and 107 ms and the response by 38 and 27 ms. The orbital advances alone
+cost 55 and 45 ms at all three rank counts.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,
