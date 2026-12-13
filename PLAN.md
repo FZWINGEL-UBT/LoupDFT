@@ -4581,6 +4581,91 @@ after the fitting overlap on different allocations gave 1.64e-10 Ha
 difference on four-card Ala4, above 1e-10 Ha; the isotropic difference
 was 0.000048 ppm. The cause of the cross-allocation shift is unresolved.
 
+### 15.23. Molecular shielding: occupied fields and screened fitting rows (13 Dec 2026)
+
+**Field assembly (`7dd8308`).** In-core native DF hybrids now apply the
+magnetic potentials to the occupied orbitals on the GPU. Only three
+`nao × nocc` blocks per field have to reach the host, not three square AO
+matrices. The raw potential APIs still return full matrices. The basis
+transforms sent by Python are shared angular blocks instead of dense
+atom-by-atom matrices: 2,840 versus 47,451,432 bytes on Ala4, and 2,280
+versus 147,781,128 bytes on Ala8. This is transform traffic, not peak memory.
+
+Same warm-process wall boundary and chemistry as §15.21. `daf123f` →
+`7dd8308`, A100 SXM4 80 GB, ABBA then BAAB on four cards and on one-card
+Ala4, ABBA on one-card Ala8, two new samples on two cards. Seconds:
+
+| System | 1 GPU | 2 GPUs after | 4 GPUs | 4 GPU response | 4 GPU wall savings by order |
+|---|---:|---:|---:|---:|---:|
+| Ala4 | 4.643 → 4.597 | 2.477 | 1.582 → 1.472 | 0.586 → 0.536 | 3.6%, 7.8% |
+| Ala8 | 10.501 → 10.493 | 5.148 | 2.916 → 2.901 | 1.290 → 1.262 | 1.0%, 0.5% |
+
+Paired energies matched; maximum tensor difference was 9.75e-7 ppm.
+Using the faster new one-card sample gives 3.12× and 3.43×. Ala8's two
+one-card fit constructors took 1,238 and 34 ms. Projecting on **every**
+CG iteration instead increased four-card Ala4 solve time by about 3%
+in both orders in a separate trial. The solver retains its triangular
+antisymmetric reduction.
+
+`LOUPDFT_GTO_FUSE_GIAO=1` requests joint ordinary and magnetic three-centre
+integrals on eligible distributed NMR Cholesky fits. It reuses packed
+Cartesian moments on the first magnetic contraction. Spectral fits and
+cases without headroom on every rank use separate passes. Not enabled by
+default: on four 40 GB cards Ala4's combined fit and magnetic J/K fell
+from 439 to 430 ms but the cache needed about 9.3 GiB per rank. On four
+80 GB cards the extra fitting time also offset most of the response gain.
+A separate low-angular kernel split was dropped: on an L4, 770 AOs,
+the ordinary and raised integral times both increased in both orders.
+
+**Screened fit (`ca70579`).** The existing primitive screen leaves
+entire orbital shell pairs empty. Transforming within a shell and then
+along the auxiliary axis cannot make these rows nonzero. Omitting them
+during the fit reduced the observed four-card GEMM heights from 566,580
+to 324,954 (Ala4) and 411,778 to 185,944 (Ala8), with no new cutoff.
+This build restores the zeros before SCF and needs scratch for a second
+shard. Two-card Ala4 retained dense fitting under the memory guard.
+
+Matched `7dd8308` → `ca70579`, A100 SXM4 40 GB, four-card ABBA then BAAB,
+two new samples each on one and two cards. Seconds:
+
+| System | 1 GPU after | 2 GPUs after | 4 GPUs | 4 GPU fit | 4 GPU wall savings by order |
+|---|---:|---:|---:|---:|---:|
+| Ala4 | 4.900 | 2.548 | 1.525 → 1.462 | 0.179 → 0.146 | 3.8%, 4.7% |
+| Ala8 | 11.577 | 5.524 | 2.910 → 2.835 | 0.328 → 0.262 | 3.1%, 2.3% |
+
+Same-count maxima were 3.64e-11 Ha and 0.000099 ppm per tensor component.
+Against one card the maxima were 7.64e-11 Ha, 0.000343 ppm isotropic and
+0.000809 ppm per component. Both peptides took 18 SCF cycles and ten CG
+iterations. 42 NCCL and 13 peer checks passed. The apparent 4.08× speedup
+for Ala8 includes 837 and 633 ms of one-card initialization and a slower
+SCF than on the 80 GB node. It is not evidence of superlinear arithmetic.
+
+**Keep the screened fit through response (`714e2b1`).** An inverse
+pair map supplies exact zeros to J, exchange, magnetic integrals and
+CPHF. No restoration buffer. The largest distributed fitted shard,
+including that map, fell from 2.102 to 1.208 GiB for Ala4 and from
+2.967 to 1.341 GiB for Ala8 on four cards. These are stored fit bytes,
+not a reduction in reserved device memory: the arena can use the
+difference for wider panels. Both two- and four-card runs used the
+reduced GEMM heights above. The one-card layout did not change.
+
+Matched `ca70579` → compact path, same 40 GB protocol (storage reporting
+updated afterwards). Medians in seconds:
+
+| System | 1 GPU after | 2 GPUs after | 4 GPUs | 4 GPU fit | 4 GPU SCF | 4 GPU response |
+|---|---:|---:|---:|---:|---:|---:|
+| Ala4 | 4.888 | 2.410 | 1.484 → 1.413 | 0.148 → 0.129 | 0.687 → 0.659 | 0.552 → 0.535 |
+| Ala8 | 11.595 | 5.402 | 2.877 → 2.744 | 0.261 → 0.244 | 1.233 → 1.154 | 1.271 → 1.249 |
+
+Four-card wall savings by order were 6.8%, 3.3% and 3.7%, 4.4% respectively.
+Ala4 scaled 3.46× by medians or 3.32× from the faster single-card run.
+Ala8's 4.23× includes 740 ms of single-card creation and 4.94 s of SCF;
+the 80 GB node took only 4.19 s for the latter. Do not extrapolate this
+ratio. Across four-card builds, maximum changes were 3.46e-11 Ha,
+0.000218 ppm isotropic and 0.001096 ppm per component. Across GPU counts
+in the new build: 7.01e-11 Ha, 0.000272 and 0.000857 ppm respectively.
+Unchanged 18 SCF cycles and ten CG steps; 42 NCCL and 13 peer checks passed.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,
