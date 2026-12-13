@@ -1152,7 +1152,7 @@ class TenXC:
             self._use_grid(self.grids)
             self.cycles = it
             if not self.converged:
-                if self.scf_solver == "auto":
+                if self.scf_solver == "auto" and self.max_cycle > 1:
                     from pyscf.lib import tag_array
                     if self.verbose:
                         print("TenXC-RKS DIIS did not converge; escalating to GPU CIAH second-order Newton SCF",
@@ -1486,12 +1486,12 @@ class TenXC:
         )
         return mf
 
-    def _configure_newton(self, mf_base):
+    def _configure_newton(self, mf_base, max_cycle: int | None = None):
         """Attach TenXC tolerances, cycle cap, and L_inf/L_2 convergence check to a PySCF CIAH Newton solver."""
         mf_nt = mf_base.newton()
         mf_nt.conv_tol = self.conv_tol
         mf_nt.conv_tol_grad = self.conv_tol_grad
-        mf_nt.max_cycle = max(30, self.max_cycle // 2)
+        mf_nt.max_cycle = max(1, int(max_cycle)) if max_cycle is not None else max(30, self.max_cycle // 2)
 
         def _check_conv(envs):
             de = abs(float(envs["e_tot"]) - float(envs["last_hf_e"]))
@@ -1505,7 +1505,8 @@ class TenXC:
 
     def _run_scf_closed_newton(self, dm0):
         """Second-order CIAH/SOSCF solver for closed-shell TenXC backed by GPU _veff_closed."""
-        mf = self._configure_newton(self._make_gpu_pyscf_rks())
+        mc = self.max_cycle if self.scf_solver == "newton" else None
+        mf = self._configure_newton(self._make_gpu_pyscf_rks(), max_cycle=mc)
         mf.kernel(dm0)
         if not mf.converged:
             raise RuntimeError("TenXC RKS second-order Newton SCF did not converge")
@@ -2126,7 +2127,8 @@ class TenXC:
 
     def _run_scf_uks_newton(self, dm0_pair, na, nb):
         """Second-order CIAH/SOSCF solver via PySCF scf.newton backed by GPU _veff_uks (Fe/Ni/Cu SCF rebels)."""
-        mf = self._configure_newton(self._make_gpu_pyscf_uks(na, nb))
+        mc = self.max_cycle if self.scf_solver == "newton" else None
+        mf = self._configure_newton(self._make_gpu_pyscf_uks(na, nb), max_cycle=mc)
         mf.kernel(dm0_pair)
         if not mf.converged:
             raise RuntimeError("TenXC UKS/ROKS second-order Newton SCF did not converge")
@@ -2388,7 +2390,7 @@ class TenXC:
 
             self.cycles = it
             if not self.converged:
-                if self.scf_solver == "auto":
+                if self.scf_solver == "auto" and self.max_cycle > 1:
                     from pyscf.lib import tag_array
                     if self.verbose:
                         print("TenXC-UKS DIIS did not converge; escalating to GPU CIAH second-order Newton SCF",

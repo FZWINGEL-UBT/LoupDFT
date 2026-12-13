@@ -137,7 +137,7 @@ def test_uks_mp2_tiled_matches_incore():
 def _complex_uks_tenxc_energy(
     s_mat, h_mat, b_full, b_lr, na, nb, ncore_a, ncore_b,
     a_sr, c_os, c_ss, omegas, weights, include_drpa, include_sr_mp2,
-    dm0_init, conv_tol=1e-14, max_cycle=160,
+    dm0_init, conv_tol=1e-15, max_cycle=200,
 ):
     """Exact complex Hermitian UKS HF/RSH + LR-dRPA + SR-OS/SS-MP2 total energy for finite-field oracle.
 
@@ -182,7 +182,7 @@ def _complex_uks_tenxc_energy(
         erra = fa @ dm_a @ s_mat - s_mat @ dm_a @ fa
         errb = fb @ dm_b @ s_mat - s_mat @ dm_b @ fb
         errn = max(float(np.abs(erra).max()), float(np.abs(errb).max()))
-        if e_old is not None and abs(e_scf - e_old) < conv_tol and errn < 1e-12:
+        if e_old is not None and abs(e_scf - e_old) < conv_tol and errn < 1e-14:
             break
         e_old = e_scf
 
@@ -201,6 +201,9 @@ def _complex_uks_tenxc_energy(
                         np.vdot(diis_e[i][0], diis_e[j][0]) + np.vdot(diis_e[i][1], diis_e[j][1])
                     )
                     bmat[i, j] = float(np.real(val))
+            # Scale the error block to O(1) so the -1 Lagrange border stays well-conditioned down to errn ~ 1e-14.
+            sc = max(float(np.max(np.abs(bmat[:nd, :nd]))), 1e-300)
+            bmat[:nd, :nd] /= sc
             rhs = np.zeros(nd + 1, dtype=float)
             rhs[nd] = -1.0
             try:
@@ -236,15 +239,17 @@ def _complex_uks_tenxc_energy(
         blb_2d = blb.reshape(naux_l, -1)
         da = (ev_a[None, :] - eo_a[:, None]).ravel()
         db = (ev_b[None, :] - eo_b[:, None]).ravel()
-        eye_l = np.eye(naux_l, dtype=np.complex128)
         for w, wt in zip(omegas, weights):
             ca_w = 2.0 * da / (da * da + w * w)
             cb_w = 2.0 * db / (db * db + w * w)
             # Complex Hermitian polarizability Pi_{PQ} = sum_{ia} chi_{ia} B_{P,ia}^* B_{Q,ia}
             pi = (bla_2d.conj() * ca_w[None, :]) @ bla_2d.T + (blb_2d.conj() * cb_w[None, :]) @ blb_2d.T
             pi = 0.5 * (pi + pi.conj().T)
-            eig = np.linalg.eigvalsh(eye_l + pi)
-            e_corr += (wt / (2.0 * np.pi)) * float(np.sum(np.log(eig)) - np.real(np.trace(pi)))
+            # Diagonalize pi directly (not I + pi) and use Taylor-guarded log1p(q) - q to avoid
+            # O(1) shift cancellation in sum(log(1 + q)) - tr(pi) under 2nd-order finite differences.
+            q = np.linalg.eigvalsh(pi)
+            term = np.where(np.abs(q) < 1e-4, q * q * (-0.5 + q * (1.0 / 3.0 - 0.25 * q)), np.log1p(q) - q)
+            e_corr += (wt / (2.0 * np.pi)) * float(np.sum(term))
 
     def mp2_os_ss(b_ao):
         ba = mo_b(b_ao, co_a, cv_a)
@@ -271,7 +276,7 @@ def _complex_uks_tenxc_energy(
         os_l, ss_l = mp2_os_ss(b_lr)
         e_corr += c_os * (os_f - os_l) + c_ss * (ss_f - ss_l)
 
-    return e_scf + e_corr
+    return e_scf, e_corr, dm_a + dm_b
 
 
 @pytest.mark.parametrize("frozen_core", [False, True])
@@ -320,33 +325,43 @@ def test_open_shell_complex_finite_field_giao_oracle(frozen_core, monkeypatch):
     omegas, weights = imaginary_freq_quadrature(tx.nomega, dmin, dmax)
     dm0_init = tx.make_rdm1()
 
-    # Check paramagnetic shielding sigma_para[atom, x, x] via 4-point mixed complex finite difference:
-    #   d^2 E / (dB_x dm_{A,y}) at (0, 0) using H = h0 + i B_x h1_1e[x] - i m_y h01[A, y]
+    # Check paramagnetic shielding sigma_para[atom, x, x] via exact complex finite difference:
+    # By time-reversal symmetry E(-B, -m) == E(B, m), so only 2 complex SCF solves (+h_b, +-h_m) are needed:
+    #   - GKS part via exact Hellmann-Feynman derivative of E_scf: Re Tr[D_tot(+h_b, 0) (-i h01)] / h_b
+    #     (avoids -92.5 Ha E_scf floating-point cancellation on the 2nd derivative),
+    #   - Correlated part via pure energy finite difference: (E_corr(+h_b, +h_m) - E_corr(+h_b, -h_m)) / (2 h_b h_m).
     ppm = ALPHA ** 2 * 1e6
     h_b = 1.0e-4
-    h_m = 1.0e-4
+    h_m = 5.0e-5
+    x, y = 0, 0
+    s_c = s0 + 1j * h_b * s1[x]
+    bf_c = b0_full + 1j * h_b * g1_full[x]
+    bl_c = b0_lr + 1j * h_b * g1_lr[x]
     for atom_idx in (0, 1):
         with mol.with_rinv_origin(mol.atom_coord(atom_idx)):
             h01 = mol.intor("int1e_prinvxp", 3)
         # CN lies along z, so x=0, y=0 gives the large transverse paramagnetic component!
-        x, y = 0, 0
-        vals = {}
-        for sb in (+1.0, -1.0):
-            bx = sb * h_b
-            s_c = s0 + 1j * bx * s1[x]
-            bf_c = b0_full + 1j * bx * g1_full[x]
-            bl_c = b0_lr + 1j * bx * g1_lr[x]
-            for sm in (+1.0, -1.0):
-                my = sm * h_m
-                h_c = h0 + 1j * bx * h1_1e[x] - 1j * my * h01[y]
-                vals[(sb, sm)] = _complex_uks_tenxc_energy(
-                    s_c, h_c, bf_c, bl_c, na, nb, ncore, ncore,
-                    tx.a_sr, tx.c_sr_os, tx.c_sr_ss, omegas, weights,
-                    True, True, dm0_init,
-                )
-        para_fd = (vals[(1.0, 1.0)] - vals[(1.0, -1.0)] - vals[(-1.0, 1.0)] + vals[(-1.0, -1.0)]) / (4.0 * h_b * h_m)
-        para_fd_ppm = para_fd * ppm
+        _, ec_p, dm_p = _complex_uks_tenxc_energy(
+            s_c, h0 + 1j * h_b * h1_1e[x] - 1j * h_m * h01[y], bf_c, bl_c,
+            na, nb, ncore, ncore, tx.a_sr, tx.c_sr_os, tx.c_sr_ss,
+            omegas, weights, True, True, dm0_init,
+        )
+        _, ec_m, dm_m = _complex_uks_tenxc_energy(
+            s_c, h0 + 1j * h_b * h1_1e[x] + 1j * h_m * h01[y], bf_c, bl_c,
+            na, nb, ncore, ncore, tx.a_sr, tx.c_sr_os, tx.c_sr_ss,
+            omegas, weights, True, True, dm0_init,
+        )
+        dm_b = 0.5 * (dm_p + dm_m)
+        para_gks_fd_ppm = float(np.real(np.einsum("uv,vu->", dm_b, -1j * h01[y]))) / h_b * ppm
+        para_corr_fd_ppm = (ec_p - ec_m) / (2.0 * h_b * h_m) * ppm
+        para_fd_ppm = para_gks_fd_ppm + para_corr_fd_ppm
         para_an_ppm = float(parts["para"][atom_idx, x, y])
+        assert abs(para_gks_fd_ppm - float(parts["para_gks"][atom_idx, x, y])) < 1e-3, (
+            f"CN* GKS fc={frozen_core} atom={atom_idx}: FD={para_gks_fd_ppm:.6f} vs AN={parts['para_gks'][atom_idx, x, y]:.6f}"
+        )
+        assert abs(para_corr_fd_ppm - float(parts["para_corr"][atom_idx, x, y])) < 1e-3, (
+            f"CN* CORR fc={frozen_core} atom={atom_idx}: FD={para_corr_fd_ppm:.6f} vs AN={parts['para_corr'][atom_idx, x, y]:.6f}"
+        )
         assert abs(para_fd_ppm - para_an_ppm) < 1e-3, (
             f"CN* frozen_core={frozen_core} atom={atom_idx}: FD={para_fd_ppm:.6f} vs AN={para_an_ppm:.6f} ppm"
         )

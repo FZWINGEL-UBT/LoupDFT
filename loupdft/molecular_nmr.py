@@ -554,18 +554,12 @@ def _solve_cphf_spin(mf, Co, Cv, eo, ev, h1, s1, hyb, occ_factor, native, use_co
         for fk, wk in k_fits:
             if use_cosx:
                 fk.set_k_snk_right(Co)
-                fk.set_k_single(cphf_single)
-                try:
-                    k1 = fk.get_k_snk_right([-(0.5 * occ_factor) * Co @ s1oo[x] for x in range(3)], anti=True)
-                finally:
-                    fk.set_k_single(False)
+                fk.set_k_single(False)
+                k1 = fk.get_k_snk_right([-(0.5 * occ_factor) * Co @ s1oo[x] for x in range(3)], anti=True)
             else:
                 fk.set_k_right(Co)
-                fk.set_k_single(cphf_single)
-                try:
-                    k1 = fk.get_k_right([-occ_factor * Co @ s1oo[x] for x in range(3)])
-                finally:
-                    fk.set_k_single(False)
+                fk.set_k_single(False)
+                k1 = fk.get_k_right([-occ_factor * Co @ s1oo[x] for x in range(3)])
             rhs = rhs + (Cv.T @ ((k_pref * wk) * k1) @ Co)
     elif hyb != 0:
         k1 = _get_k(mf, d1oo, xp)

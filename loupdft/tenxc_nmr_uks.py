@@ -39,64 +39,12 @@ from .molecular_nmr import (
 )
 
 
-def _k_sym(fit, mat, max_cols=64):
-    """GPU DF exchange K[M] for a general real symmetric AO matrix M (column-chunked for arena safety)."""
-    w, u = np.linalg.eigh(0.5 * (mat + mat.T))
-    scale = max(float(np.abs(w).max()), 1e-300)
-    keep = np.abs(w) > 1e-14 * scale
-    if not np.any(keep):
-        return np.zeros_like(mat)
-    uk = u[:, keep]
-    wk = w[keep]
-    k = np.zeros_like(mat)
-    step = max(1, int(max_cols))
-    for c0 in range(0, uk.shape[1], step):
-        c1 = min(uk.shape[1], c0 + step)
-        k += fit.get_k_factors(uk[:, c0:c1] * wk[None, c0:c1], uk[:, c0:c1])
-    return 0.5 * (k + k.T)
-
-
-def _k_anti(fit, mat, max_cols=64):
-    """GPU DF exchange K[M] for a general real antisymmetric AO matrix M (column-chunked for arena safety)."""
-    a = 0.5 * (mat - mat.T)
-    if float(np.abs(a).max()) < 1e-16:
-        return np.zeros_like(mat)
-    u, s, vt = np.linalg.svd(a, full_matrices=False)
-    keep = s > 1e-14 * max(float(s[0]), 1e-300)
-    if not np.any(keep):
-        return np.zeros_like(mat)
-    uk = u[:, keep]
-    sk = s[keep]
-    vk = vt[keep].T
-    k = np.zeros_like(mat)
-    step = max(1, int(max_cols))
-    for c0 in range(0, uk.shape[1], step):
-        c1 = min(uk.shape[1], c0 + step)
-        k += fit.get_k_factors(uk[:, c0:c1] * sk[None, c0:c1], vk[:, c0:c1])
-    return 0.5 * (k - k.T)
-
-
-def _giao_k_sym(fit, mat, max_cols=32):
-    """GPU GIAO K^(1)[M] (3, nao, nao) for a general real symmetric AO matrix M (column-chunked)."""
-    w, u = np.linalg.eigh(0.5 * (mat + mat.T))
-    scale = max(float(np.abs(w).max()), 1e-300)
-    pos = w > 1e-14 * scale
-    neg = w < -1e-14 * scale
-    out = np.zeros((3, mat.shape[0], mat.shape[0]), dtype=float)
-    step = max(1, int(max_cols))
-    if np.any(pos):
-        up = u[:, pos] * np.sqrt(w[pos])[None, :]
-        for c0 in range(0, up.shape[1], step):
-            c1 = min(up.shape[1], c0 + step)
-            _, vkp = fit.giao_jk(up[:, c0:c1], dm=None, need_j=False, need_k=True)
-            out += 0.5 * vkp
-    if np.any(neg):
-        un = u[:, neg] * np.sqrt(-w[neg])[None, :]
-        for c0 in range(0, un.shape[1], step):
-            c1 = min(un.shape[1], c0 + step)
-            _, vkn = fit.giao_jk(un[:, c0:c1], dm=None, need_j=False, need_k=True)
-            out -= 0.5 * vkn
-    return out
+from .tenxc_nmr import (
+    _giao_k_sym,
+    _k_anti,
+    _k_sym,
+    _use_gpu_corr,
+)
 
 
 def _psd_split(mat):
@@ -789,6 +737,17 @@ def _accumulate_gamma_lagrangian(
     if naux == 0 or noc == 0 or nv == 0:
         return
     need_mag = (c1 is not None and gam1 is not None)
+    if (need_mag and _use_gpu_corr() and hasattr(fit, "gamma_lagrangian_nmr")
+            and getattr(fit, "fit_method", "dense") == "dense"
+            and not getattr(fit, "direct", False) and not getattr(fit, "work_host", False)
+            and c1.shape == (3, fit.nao, fit.nao)):
+        dl0_ai, dl1_ai, dl0_ic, dl1_ic = fit.gamma_lagrangian_nmr(co, co_act, c_core, cv, c1, gam0, gam1)
+        l0_ai += dl0_ai
+        l1_ai += dl1_ai
+        if ncore > 0:
+            l0_ic += dl0_ic
+            l1_ic += dl1_ic
+        return
     c1_o = c1[:, :, :nocc] if need_mag else None
     c1_act = c1[:, :, ncore:nocc] if need_mag else None
     c1_c = c1[:, :, :ncore] if need_mag else None
@@ -1592,11 +1551,8 @@ def giao_shielding_correlated_uks(
             rhs_cphf = Cv.T @ h1 @ Co - (Cv.T @ s1 @ Co) * eo[None, None, :]
             for fk, wk in k_fits:
                 fk.set_k_right(Co)
-                fk.set_k_single(cphf_single)
-                try:
-                    k1_oo = fk.get_k_right([-Co @ s1oo[x] for x in range(3)])
-                finally:
-                    fk.set_k_single(False)
+                fk.set_k_single(False)
+                k1_oo = fk.get_k_right([-Co @ s1oo[x] for x in range(3)])
                 rhs_cphf = rhs_cphf + (Cv.T @ ((-wk) * k1_oo) @ Co)
             rhs_cphf = -rhs_cphf
             de = ev[:, None] - eo[None, :]
@@ -1659,10 +1615,16 @@ def giao_shielding_correlated_uks(
     timings["gks_cphf"] = time.perf_counter() - t0
     timings["cphf_iterations"] = it_cphf
 
-    # Per-atom 1e integrals (H^(1,1) for diamagnetic and h^(0,1) for paramagnetic)
+    # Per-atom 1e magnetic integrals: GPU NuclearShielding contraction (fit_j.giao_nuclei) when available,
+    # falling back to CPU libcint _atom_terms otherwise.
     t0 = time.perf_counter()
-    dia_gks, h01 = _atom_terms(mol.copy(), dm0_tot, keep_h01=True)
-    para_gks = np.einsum("ayuv,xvu->axy", h01, d1_gks_tot, optimize=True)
+    use_gpu_nuclei = hasattr(fit_j, "giao_nuclei")
+    if use_gpu_nuclei:
+        dia_gks, para_gks = fit_j.giao_nuclei(dm0_tot, d1_gks_tot)
+        h01 = None
+    else:
+        dia_gks, h01 = _atom_terms(mol.copy(), dm0_tot, keep_h01=True)
+        para_gks = np.einsum("ayuv,xvu->axy", h01, d1_gks_tot, optimize=True)
     timings["int1e_atom"] = time.perf_counter() - t0
 
     # ---- Steps 2 & 3: Correlation densities/Gamma + Spin-coupled UKS Real Z-Vector ----
@@ -1797,8 +1759,13 @@ def giao_shielding_correlated_uks(
 
     # ---- Step 5: Assemble total correlated orbital shielding tensors (ppm) ----
     t0 = time.perf_counter()
-    dia_corr, _ = _atom_terms(mol.copy(), d_corr_0_tot, keep_h01=False)
-    para_corr = np.einsum("ayuv,xvu->axy", h01, d_corr_1_tot, optimize=True)
+    if use_gpu_nuclei:
+        d_corr_0_sym = 0.5 * (d_corr_0_tot + d_corr_0_tot.T)
+        d_corr_1_anti = 0.5 * (d_corr_1_tot - d_corr_1_tot.transpose(0, 2, 1))
+        dia_corr, para_corr = fit_j.giao_nuclei(d_corr_0_sym, d_corr_1_anti)
+    else:
+        dia_corr, _ = _atom_terms(mol.copy(), d_corr_0_tot, keep_h01=False)
+        para_corr = np.einsum("ayuv,xvu->axy", h01, d_corr_1_tot, optimize=True)
     ppm = ALPHA ** 2 * 1e6
     sig_gks = (dia_gks + para_gks) * ppm
     sig_corr = (dia_corr + para_corr) * ppm

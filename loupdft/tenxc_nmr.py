@@ -368,7 +368,8 @@ def _accumulate_gamma_lagrangian(fit, co, co_act, c_core, cv, c1, gam0, gam1,
     if naux == 0 or co_act.shape[1] == 0 or nv == 0:
         return
     if (_use_gpu_corr() and hasattr(fit, "gamma_lagrangian_nmr") and getattr(fit, "fit_method", "dense") == "dense"
-            and not getattr(fit, "direct", False) and not getattr(fit, "work_host", False)):
+            and not getattr(fit, "direct", False) and not getattr(fit, "work_host", False)
+            and c1.shape == (3, fit.nao, fit.nao)):
         dl0_ai, dl1_ai, dl0_ic, dl1_ic = fit.gamma_lagrangian_nmr(co, co_act, c_core, cv, c1, gam0, gam1)
         l0_ai += dl0_ai
         l1_ai += dl1_ai
@@ -530,11 +531,8 @@ def giao_shielding_correlated(
     rhs_cphf = Cv.T @ h1 @ Co - (Cv.T @ s1 @ Co) * eo[None, None, :]
     for fk, wk in k_fits:
         fk.set_k_right(Co)
-        fk.set_k_single(cphf_single)
-        try:
-            k1_oo = fk.get_k_right([-2.0 * Co @ s1oo[x] for x in range(3)])
-        finally:
-            fk.set_k_single(False)
+        fk.set_k_single(False)
+        k1_oo = fk.get_k_right([-2.0 * Co @ s1oo[x] for x in range(3)])
         rhs_cphf = rhs_cphf + (Cv.T @ ((-0.5 * wk) * k1_oo) @ Co)
     rhs_cphf = -rhs_cphf
     de = ev[:, None] - eo[None, :]
@@ -584,10 +582,16 @@ def giao_shielding_correlated(
     timings["gks_cphf"] = time.perf_counter() - t0
     timings["cphf_iterations"] = it_cphf
 
-    # Per-atom 1e integrals (H^(1,1) for diamagnetic and h^(0,1) for paramagnetic)
+    # Per-atom 1e magnetic integrals: GPU NuclearShielding contraction (fit_j.giao_nuclei) when available,
+    # falling back to CPU libcint _atom_terms otherwise.
     t0 = time.perf_counter()
-    dia_gks, h01 = _atom_terms(mol.copy(), dm0, keep_h01=True)
-    para_gks = np.einsum("ayuv,xvu->axy", h01, d1_gks, optimize=True)
+    use_gpu_nuclei = hasattr(fit_j, "giao_nuclei")
+    if use_gpu_nuclei:
+        dia_gks, para_gks = fit_j.giao_nuclei(dm0, d1_gks)
+        h01 = None
+    else:
+        dia_gks, h01 = _atom_terms(mol.copy(), dm0, keep_h01=True)
+        para_gks = np.einsum("ayuv,xvu->axy", h01, d1_gks, optimize=True)
     timings["int1e_atom"] = time.perf_counter() - t0
 
     # ---- Step 2: Correlation densities P^(2)(0/1) & 3-index Gamma^(0/1) on GPU/CPU ----
@@ -642,6 +646,8 @@ def giao_shielding_correlated(
         finally:
             if tx.auxmol_corr is not None and fit_corr_full is not None:
                 from ._lib import release_cached_devices
+                if hasattr(fit_corr_full, "close"):
+                    fit_corr_full.close()
                 del fit_corr_full
                 release_cached_devices()
 
@@ -697,6 +703,8 @@ def giao_shielding_correlated(
         finally:
             if tx.auxmol_corr is not None and fit_corr_lr is not None:
                 from ._lib import release_cached_devices
+                if hasattr(fit_corr_lr, "close"):
+                    fit_corr_lr.close()
                 del fit_corr_lr
                 release_cached_devices()
     if tx.auxmol_corr is not None:
@@ -887,8 +895,13 @@ def giao_shielding_correlated(
 
     # ---- Step 5: Assemble total shielding tensors (ppm) ----
     t0 = time.perf_counter()
-    dia_corr, _ = _atom_terms(mol.copy(), d_corr_0, keep_h01=False)
-    para_corr = np.einsum("ayuv,xvu->axy", h01, d_corr_1, optimize=True)
+    if use_gpu_nuclei:
+        d_corr_0_sym = 0.5 * (d_corr_0 + d_corr_0.T)
+        d_corr_1_anti = 0.5 * (d_corr_1 - d_corr_1.transpose(0, 2, 1))
+        dia_corr, para_corr = fit_j.giao_nuclei(d_corr_0_sym, d_corr_1_anti)
+    else:
+        dia_corr, _ = _atom_terms(mol.copy(), d_corr_0, keep_h01=False)
+        para_corr = np.einsum("ayuv,xvu->axy", h01, d_corr_1, optimize=True)
     ppm = ALPHA ** 2 * 1e6
     sig_gks = (dia_gks + para_gks) * ppm
     sig_corr = (dia_corr + para_corr) * ppm
