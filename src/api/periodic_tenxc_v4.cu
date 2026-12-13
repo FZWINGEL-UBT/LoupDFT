@@ -461,18 +461,22 @@ struct LrBandExchange {
     const std::size_t persist_bytes = static_cast<std::size_t>(tensor_elems) * sizeof(c64);
     const std::size_t one_g_bytes = static_cast<std::size_t>(sw_full) * sizeof(c64);
     const std::size_t avail = ar.capacity() - ar.used();
-    const std::size_t s_budget = std::min<std::size_t>(128ULL << 20, std::max<std::size_t>(one_g_bytes, avail / 6));
-    const int chunk_g = std::min(max_ng, std::max(1, std::min(64, static_cast<int>(s_budget / std::max<std::size_t>(1, one_g_bytes)))));
-    const std::size_t build_scratch = static_cast<std::size_t>(chunk_g) * one_g_bytes +
-                                      (real_gamma ? static_cast<std::size_t>(nspin) * one_g_bytes : 0ULL) +
-                                      static_cast<std::size_t>(chunk_g) * static_cast<std::size_t>(sf) * sizeof(c64) +
-                                      2ULL * one_g_bytes;
+    // d_T lives inside gscope and is freed before full RPA; allow up to 65% of remaining arena
+    // (leaving 35% for local/static-probe/Ozaki) and shrink chunk_g dynamically to fit supercells.
+    const std::size_t budget = (avail * 65) / 100;
     const std::size_t eval_scratch = (static_cast<std::size_t>(max_ng) + 3 * static_cast<std::size_t>(nks)) *
                                      static_cast<std::size_t>(sf) * sizeof(c64);
-    if (persist_bytes + std::max(build_scratch, eval_scratch) > (avail * 45) / 100) {
+    const std::size_t fixed_build = (real_gamma ? static_cast<std::size_t>(nspin) * one_g_bytes : 0ULL) +
+                                    2ULL * one_g_bytes;
+    const std::size_t per_g_build = one_g_bytes + static_cast<std::size_t>(sf) * sizeof(c64);
+    if (persist_bytes + std::max(eval_scratch, fixed_build + per_g_build) > budget) {
       pairs.clear();
       return false;
     }
+    const std::size_t s_room = budget - persist_bytes - fixed_build;
+    const std::size_t s_budget = std::min<std::size_t>(
+        128ULL << 20, std::min(s_room, std::max<std::size_t>(per_g_build, avail / 6)));
+    const int chunk_g = std::min(max_ng, std::max(1, std::min(64, static_cast<int>(s_budget / std::max<std::size_t>(1, per_g_build)))));
 
     // Allocate persistent tensor in caller's gscope arena
     d_T = ar.alloc<c64>(tensor_elems);
