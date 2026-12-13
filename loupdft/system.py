@@ -358,16 +358,25 @@ class System:
 
     def tenxc_v4(self, *, orbital_space: str = "pw", ncore: int = 0, max_iter: int = 60,
                  etol: float = 1.e-8, gtol: float = 1.e-6, omega: float = 0.42,
-                 sr_x: str = "r2scan_ityh", a_sr_scf: float = 0.0, a_sr: float = 0.0,
+                 sr_x: str = "r2scan_ityh", sr_c: str = "r2scan_drpa",
+                 a_lr_scf: float | str = 1.0, a_sr_scf: float = 0.0, a_sr: float = 0.0,
                  c_sr_c: float = 1.0, vtau_floor: float = -0.9,
                  vv10_scale: float = 0.0, vv10_b: float = 10.0, vv10_c: float = 0.0093,
-                 nomega: int = 28, pcut_sigma: float = 9.0,
-                 include_head_wings: bool = True, include_exx_velocity: bool = True) -> dict:
-        """Periodic TenXC v4 (Ha/cell) with G-space LR-dRPA, exact q->0 head/wings, rVV10,
-        collinear spin (nspin=1,2), metallic smearing, NLCC, ITYH SR-r2SCAN, and rank-revealing ACE.
+                 nomega: int = 28, pcut_sigma: float = 9.0, ddh_max_iter: int = 3,
+                 include_head_wings: bool = True, include_exx_velocity: bool = True,
+                 include_exx_quadrupole: bool = False) -> dict:
+        """Periodic TenXC v4/v5 (Ha/cell) with G-space LR-dRPA, exact q->0 head/wings, rVV10,
+        collinear spin (nspin=1,2), metallic smearing, NLCC, ITYH SR-r2SCAN exchange,
+        SR-r2SCAN or SR-PBE correlation, self-consistent DDH screening, rank-revealing ACE,
+        and optional analytical O(1/V_super) LR-EXX q->0 quadrupole finite-size correction.
 
         ``orbital_space``: ``"pw"`` (full PW GKS), ``"bands"`` (band-space GKS), or ``"frozen"`` (parent + rSE).
-        Default (``a_sr=0.0, c_sr_c=1.0``) is the cusp-free periodic TenXC-rRPA model.
+        ``sr_c``: ``"r2scan_drpa"`` (default) or ``"pbe_drpa"`` (zero built-in medium-range vdW).
+        ``a_lr_scf``: float in [0, 1], ``"ddh"`` (auto 1/eps_inf, 0 for metals; Skone-Govoni-Galli PRB 89, 195112),
+        or ``"ddh_global"`` (auto a_sr_scf = a_lr_scf = 1/eps_inf). Target energy always uses exact 100% LR-EXX + rSE.
+        ``include_exx_quadrupole``: if True, adds analytical anisotropic Carrier-Rohra-Gorling / Sundararaman-Arias
+        O(1/V_super) quadrupole finite-size correction to e_x_lr/e_base/e_tot, continuous across insulators and metals
+        (always reported as e_x_lr_quad).
         """
         space_map = {"pw": 0, "bands": 1, "frozen": 2}
         if orbital_space not in space_map:
@@ -375,7 +384,23 @@ class System:
         srx_map = {"r2scan": 0, "r2scan_ratio": 0, "r2scan_ityh": 1, "ityh": 1}
         if sr_x not in srx_map:
             raise ValueError("sr_x must be 'r2scan_ityh' or 'r2scan'")
-        flags = (1 if include_head_wings else 0) | (2 if include_exx_velocity else 0)
+        src_map = {"r2scan_drpa": 0, "r2scan": 0, "pbe_drpa": 1, "pbe": 1}
+        if sr_c not in src_map:
+            raise ValueError("sr_c must be 'r2scan_drpa' or 'pbe_drpa'")
+        if isinstance(a_lr_scf, str):
+            ddh_map = {"ddh": -1.0, "ddh_global": -2.0}
+            if a_lr_scf not in ddh_map:
+                raise ValueError("string a_lr_scf must be 'ddh' or 'ddh_global'")
+            a_lr_val = ddh_map[a_lr_scf]
+        else:
+            a_lr_val = float(a_lr_scf)
+            if not (0.0 <= a_lr_val <= 1.0):
+                raise ValueError("numeric a_lr_scf must lie in [0, 1]")
+        flags = (
+            (1 if include_head_wings else 0)
+            | (2 if include_exx_velocity else 0)
+            | (4 if include_exx_quadrupole else 0)
+        )
         names = (
             "e_one", "e_hartree", "e_ewald", "e_x_lr", "e_x_sr",
             "e_x_sr_semilocal", "e_c_sr_semilocal", "e_scf", "e_base", "e_c_rse",
@@ -384,23 +409,53 @@ class System:
             "gap", "last_de", "residual",
             "eps_inf_x", "eps_inf_y", "eps_inf_z",
             "omega_p2_x", "omega_p2_y", "omega_p2_z",
+            "a_lr_scf_used", "e_x_lr_quad",
         )
         sizes = ("iterations", "nk", "nbands", "nspin", "ncore", "nq", "ng_lr_max", "nomega")
         values = np.empty(len(names), dtype=np.float64)
         counts = np.empty(len(sizes), dtype=np.intc)
         check(lib().ldft_system_tenxc_v4(
             self._h, int(space_map[orbital_space]), int(ncore), int(max_iter),
-            ctypes.c_double(etol), ctypes.c_double(gtol), ctypes.c_double(omega), int(srx_map[sr_x]),
-            ctypes.c_double(a_sr_scf), ctypes.c_double(a_sr), ctypes.c_double(c_sr_c),
+            ctypes.c_double(etol), ctypes.c_double(gtol), ctypes.c_double(omega),
+            int(srx_map[sr_x]), int(src_map[sr_c]),
+            ctypes.c_double(a_lr_val), ctypes.c_double(a_sr_scf), ctypes.c_double(a_sr), ctypes.c_double(c_sr_c),
             ctypes.c_double(vtau_floor), ctypes.c_double(vv10_scale), ctypes.c_double(vv10_b),
-            ctypes.c_double(vv10_c), int(nomega), ctypes.c_double(pcut_sigma), int(flags),
+            ctypes.c_double(vv10_c), int(nomega), ctypes.c_double(pcut_sigma), int(ddh_max_iter), int(flags),
             ptr(values), ptr(counts),
         ))
         res = {**dict(zip(names, values.tolist())), **dict(zip(sizes, counts.tolist())),
-               "orbital_space": orbital_space, "sr_x": sr_x, "converged": True}
+               "orbital_space": orbital_space, "sr_x": sr_x, "sr_c": sr_c}
+        res["converged"] = (orbital_space == "frozen") or (
+            res["residual"] <= gtol and abs(res["last_de"]) <= etol
+        )
         res["eps_inf"] = [res["eps_inf_x"], res["eps_inf_y"], res["eps_inf_z"]]
         res["omega_p2"] = [res["omega_p2_x"], res["omega_p2_y"], res["omega_p2_z"]]
         return res
+
+    def tenxc_v5(self, *, orbital_space: str = "bands", ncore: int = 0, max_iter: int = 45,
+                 etol: float = 1.e-7, gtol: float = 1.e-5, omega: float = 0.25,
+                 sr_x: str = "r2scan_ityh", sr_c: str = "pbe_drpa",
+                 a_lr_scf: float | str = "ddh", a_sr_scf: float = 0.0, a_sr: float = 0.0,
+                 c_sr_c: float = 1.0, vtau_floor: float = -0.9,
+                 vv10_scale: float = 0.0, vv10_b: float = 10.0, vv10_c: float = 0.0093,
+                 nomega: int = 24, pcut_sigma: float = 9.0, ddh_max_iter: int = 3,
+                 include_head_wings: bool = True, include_exx_velocity: bool = True,
+                 include_exx_quadrupole: bool = True) -> dict:
+        """Blessed Periodic TenXC v5 preset (Ha/cell): zero-parameter dielectric-dependent hybrid
+        (DDH, a_lr_scf = 1/eps_inf for insulators, auto 0 for metals; Skone, Govoni & Galli, PRB 89, 195112 (2014))
+        with omega = 0.25 Bohr^-1, exact-constraint ITYH SR-r2SCAN exchange, vdW-free SR-dRPA-PBE correlation,
+        universal 100% LR-EXX + semi-canonical rSE + G-space LR-dRPA with exact q -> 0 optical head/wings,
+        and exact complete-basis anisotropic O(1/V_super) LR-EXX quadrupole finite-size correction
+        (Carrier, Rohra & Gorling, PRB 75, 205126 (2007); Sundararaman & Arias, PRB 87, 165122 (2013)).
+        """
+        return self.tenxc_v4(
+            orbital_space=orbital_space, ncore=ncore, max_iter=max_iter, etol=etol, gtol=gtol,
+            omega=omega, sr_x=sr_x, sr_c=sr_c, a_lr_scf=a_lr_scf, a_sr_scf=a_sr_scf, a_sr=a_sr,
+            c_sr_c=c_sr_c, vtau_floor=vtau_floor, vv10_scale=vv10_scale, vv10_b=vv10_b, vv10_c=vv10_c,
+            nomega=nomega, pcut_sigma=pcut_sigma, ddh_max_iter=ddh_max_iter,
+            include_head_wings=include_head_wings, include_exx_velocity=include_exx_velocity,
+            include_exx_quadrupole=include_exx_quadrupole,
+        )
 
     def forces(self) -> dict:
         """Forces (natoms, 3) in Ha/Bohr of the last SCF state, with their terms (no stress is computed)."""

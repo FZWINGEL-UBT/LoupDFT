@@ -96,12 +96,14 @@ TenXcLocal TenXcLocalOperator::apply_general(const c64* psi, int nbands, const d
 
     const double mu = opt.omega;
     const double ax = opt.ax;
+    const double ax_lr_sl = opt.ax_lr_sl;
     const double ac = opt.ac;
     const bool use_ityh = opt.use_ityh;
+    const int sr_c = opt.sr_c;
     const double vt_floor = opt.vtau_floor;
 
     if (nspin == 1) {
-      const auto sr = reduce_sum<3>(dev, n, [=] __device__(i64 i, double* acc) {
+      const auto sr = reduce_sum<4>(dev, n, [=] __device__(i64 i, double* acc) {
         const double rv = rho_val[i], tv = tau_val[i];
         const double gvx = grad_val[i], gvy = grad_val[n + i], gvz = grad_val[2 * n + i];
         const double rt = rv + (rho_core ? rho_core[i] : 0.0);
@@ -112,14 +114,28 @@ TenXcLocal TenXcLocalOperator::apply_general(const c64* psi, int nbands, const d
         const double sigma = gx * gx + gy * gy + gz * gz;
 
         double ex = 0.0, xr = 0.0, xs = 0.0, xt = 0.0;
+        double ex_lr = 0.0, xlr_r = 0.0, xlr_s = 0.0, xlr_t = 0.0;
         double ec = 0.0, cr = 0.0, cs = 0.0, ct = 0.0;
         if (use_ityh) gto::xcg_sr_r2scan_x_ityh(rt, sigma, tt, mu, ex, xr, xs, xt);
         else gto::xcg_sr_r2scan_x(rt, sigma, tt, mu, ex, xr, xs, xt);
-        gto::xcg_sr_r2scan_c(rt, sigma, tt, mu, 1.0, ec, cr, cs, ct);
+        if (ax_lr_sl != 0.0) {
+          double exf = 0.0, xfr = 0.0, xfs = 0.0, xft = 0.0;
+          gto::xcg_sr_r2scan_x_ityh(rt, sigma, tt, 0.0, exf, xfr, xfs, xft);
+          ex_lr = exf - ex;
+          xlr_r = xfr - xr;
+          xlr_s = xfs - xs;
+          xlr_t = xft - xt;
+        }
+        if (sr_c == 1) {
+          if (rt > 1e-20) gto::xcg_sr_pbe_c(rt, sigma, mu, 1.0, ec, cr, cs);
+          ct = 0.0;
+        } else {
+          gto::xcg_sr_r2scan_c(rt, sigma, tt, mu, 1.0, ec, cr, cs, ct);
+        }
 
-        const double vr = ax * xr + ac * cr;
-        const double vs2 = 2.0 * (ax * xs + ac * cs);
-        double vt = ax * xt + ac * ct;
+        const double vr = ax * xr + ax_lr_sl * xlr_r + ac * cr;
+        const double vs2 = 2.0 * (ax * xs + ax_lr_sl * xlr_s + ac * cs);
+        double vt = ax * xt + ax_lr_sl * xlr_t + ac * ct;
         if (vt < vt_floor) vt = vt_floor;
 
         const double hx = vs2 * gx, hy = vs2 * gy, hz = vs2 * gz;
@@ -128,6 +144,7 @@ TenXcLocal TenXcLocalOperator::apply_general(const c64* psi, int nbands, const d
         // Exact valence trace matching Hamiltonian::apply(veff, vtau_clamped):
         // Tr(P_val V_xc) = int(rho_val * vr + grad_val . h + tau_val * vt_clamped) d^3r
         acc[2] += rv * vr + (gvx * hx + gvy * hy + gvz * hz) + tv * vt;
+        acc[3] += ex_lr;
 
         vr_out[i] = vr;
         vt_out[i] = vt;
@@ -138,8 +155,9 @@ TenXcLocal TenXcLocalOperator::apply_general(const c64* psi, int nbands, const d
       e.e_x_sr_semilocal = sr[0] * dv;
       e.e_c_sr_semilocal = sr[1] * dv;
       xc_trace = sr[2] * dv;
+      e.e_x_lr_semilocal = sr[3] * dv;
     } else {
-      const auto sr = reduce_sum<3>(dev, n, [=] __device__(i64 i, double* acc) {
+      const auto sr = reduce_sum<4>(dev, n, [=] __device__(i64 i, double* acc) {
         const double ra_v = rho_val[i], rb_v = rho_val[n + i];
         const double ta_v = tau_val[i], tb_v = tau_val[n + i];
         const double gax_v = grad_val[i], gay_v = grad_val[n + i], gaz_v = grad_val[2 * n + i];
@@ -173,20 +191,37 @@ TenXcLocal TenXcLocalOperator::apply_general(const c64* psi, int nbands, const d
         }
         const double ex = 0.5 * (exa + exb);
 
+        double ex_lr = 0.0, xlr_ra = 0.0, xlr_sa = 0.0, xlr_ta = 0.0;
+        double xlr_rb = 0.0, xlr_sb = 0.0, xlr_tb = 0.0;
+        if (ax_lr_sl != 0.0) {
+          double exfa = 0.0, xfra = 0.0, xfsa = 0.0, xfta = 0.0;
+          double exfb = 0.0, xfrb = 0.0, xfsb = 0.0, xftb = 0.0;
+          gto::xcg_sr_r2scan_x_ityh(2.0 * ra, 4.0 * saa, 2.0 * ta, 0.0, exfa, xfra, xfsa, xfta);
+          gto::xcg_sr_r2scan_x_ityh(2.0 * rb, 4.0 * sbb, 2.0 * tb, 0.0, exfb, xfrb, xfsb, xftb);
+          ex_lr = 0.5 * (exfa + exfb) - ex;
+          xlr_ra = xfra - xra; xlr_sa = xfsa - xsa; xlr_ta = xfta - xta;
+          xlr_rb = xfrb - xrb; xlr_sb = xfsb - xsb; xlr_tb = xftb - xtb;
+        }
+
         // Spin-polarized SR correlation
         double ec = 0.0, cra = 0.0, crb = 0.0, cs_tot = 0.0, ct_tot = 0.0;
-        gto::xcg_sr_r2scan_c_uks(ra, rb, stot, ta + tb, mu, 1.0, ec, cra, crb, cs_tot, ct_tot);
+        if (sr_c == 1) {
+          gto::xcg_sr_pbe_c_uks(ra, rb, stot, mu, 1.0, ec, cra, crb, cs_tot);
+          ct_tot = 0.0;
+        } else {
+          gto::xcg_sr_r2scan_c_uks(ra, rb, stot, ta + tb, mu, 1.0, ec, cra, crb, cs_tot, ct_tot);
+        }
 
-        const double vra = ax * xra + ac * cra;
-        const double vrb = ax * xrb + ac * crb;
-        double vta = ax * xta + ac * ct_tot;
-        double vtb = ax * xtb + ac * ct_tot;
+        const double vra = ax * xra + ax_lr_sl * xlr_ra + ac * cra;
+        const double vrb = ax * xrb + ax_lr_sl * xlr_rb + ac * crb;
+        double vta = ax * xta + ax_lr_sl * xlr_ta + ac * ct_tot;
+        double vtb = ax * xtb + ax_lr_sl * xlr_tb + ac * ct_tot;
         if (vta < vt_floor) vta = vt_floor;
         if (vtb < vt_floor) vtb = vt_floor;
 
         // d(0.5*ex(2*ra, 4*saa))/d(grad_a) = 4 * xsa * grad_a; d(ec(stot))/d(grad_a) = 2 * cs_tot * grad_tot
-        const double c_xa = 4.0 * ax * xsa;
-        const double c_xb = 4.0 * ax * xsb;
+        const double c_xa = 4.0 * (ax * xsa + ax_lr_sl * xlr_sa);
+        const double c_xb = 4.0 * (ax * xsb + ax_lr_sl * xlr_sb);
         const double c_c = 2.0 * ac * cs_tot;
         const double hax = c_xa * gax + c_c * gtx;
         const double hay = c_xa * gay + c_c * gty;
@@ -201,6 +236,7 @@ TenXcLocal TenXcLocalOperator::apply_general(const c64* psi, int nbands, const d
                   (gax_v * hax + gay_v * hay + gaz_v * haz) +
                   (gbx_v * hbx + gby_v * hby + gbz_v * hbz) +
                   ta_v * vta + tb_v * vtb;
+        acc[3] += ex_lr;
 
         vr_out[i] = vra;
         vr_out[n + i] = vrb;
@@ -216,6 +252,7 @@ TenXcLocal TenXcLocalOperator::apply_general(const c64* psi, int nbands, const d
       e.e_x_sr_semilocal = sr[0] * dv;
       e.e_c_sr_semilocal = sr[1] * dv;
       xc_trace = sr[2] * dv;
+      e.e_x_lr_semilocal = sr[3] * dv;
     }
 
     // Add V_ion + V_H - div(h_s) into vr_out[sp]

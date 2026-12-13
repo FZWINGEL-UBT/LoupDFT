@@ -9,6 +9,7 @@
 #pragma once
 
 #include <array>
+#include <vector>
 
 #include "core/types.hpp"
 
@@ -22,7 +23,11 @@ struct PeriodicRpaOptions {
   double pcut_sigma = 9.0;       // LR G-sphere cutoff in units of omega (e^{-pcut_sigma^2 / 4})
   bool include_head_wings = true;  // exact q -> 0 optical head + wings + metallic Drude term
   bool include_exx_velocity = true;  // include i[K_LR, r] commutator in GKS q -> 0 velocity operator
+  double exx_velocity_scale = 1.0;   // LR exact-exchange fraction a_lr_scf scaling i[K_LR, r]
   bool vtau_on_wave_grid = true;   // true if vtau lives on wave grid (grid_w when dual); false if on fine grid
+  bool static_only = false;        // fast probe: evaluate ONLY q=0 static eps_inf & metallic omega_p_sq
+  const std::vector<c64>* precomputed_vel = nullptr;  // optional precomputed velocity matrices (reuse across converged DDH probe)
+  std::vector<c64>* save_vel = nullptr;               // optional output sink to capture computed velocity matrices
 };
 
 struct PeriodicRpaResult {
@@ -31,6 +36,7 @@ struct PeriodicRpaResult {
   double drpa_total = 0.0;       // drpa_body + drpa_head_wings (Ha/cell)
   double eps_inf[3] = {1.0, 1.0, 1.0};  // static macroscopic RPA dielectric diagonal (insulators)
   double omega_p_sq[3] = {0.0, 0.0, 0.0};  // intraband Drude plasma frequency squared (Ha^2, metals)
+  double qmetric[3][3] = {};     // gauge-invariant Marzari-Vanderbilt quantum metric tensor Omega_ab (Bohr^2/cell)
   int nq = 0;
   int ng_lr_max = 0;
   int nomega = 0;

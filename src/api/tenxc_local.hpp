@@ -8,13 +8,16 @@ class System;
 struct TenXcLocal {
   double e_one, e_hartree, e_ewald;  // e_one includes T, V_ion and V_nl
   double e_x_sr_semilocal, e_c_sr_semilocal;  // unscaled
+  double e_x_lr_semilocal = 0.0;  // unscaled (E_x^full_r2SCAN - E_x^sr), nonzero when ax_lr_sl != 0
 };
 
 struct TenXcLocalOptions {
   double omega = 0.42;
   double ax = 1.0;        // weight of semilocal SR exchange in V_eff
+  double ax_lr_sl = 0.0;  // weight of semilocal LR exchange (X_full - X_sr) in V_eff (DDH: 1 - a_lr_scf)
   double ac = 0.5;        // weight of semilocal SR correlation in V_eff
   bool use_ityh = false;  // false: legacy HJS ratio; true: exact-constraint ITYH r2SCAN
+  int sr_c = 0;           // 0: sr_r2scan_drpa; 1: sr_pbe_drpa (zero built-in medium-range vdW)
   double vtau_floor = -1.0e30;  // coercive v_tau lower bound (e.g. -0.9 for 3d-TM stability)
 };
 

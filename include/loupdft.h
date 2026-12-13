@@ -112,18 +112,20 @@ int ldft_system_tenxc(ldft_system* s, int orbital_space, int ncore, int max_iter
  * current converged valence SCF density (Sabatini, Gorni & de Gironcoli, PRB 87, 041108(R), 2013). */
 int ldft_system_rvv10(ldft_system* s, double b, double c, double* energy);
 
-/* Periodic TenXC v4: supports collinear spin (nspin=1,2), metallic smearing, NLCC,
- * exact-constraint ITYH SR-r2SCAN exchange, rank-revealing ACE PW GKS, tiny G-space
- * LR-dRPA with exact q->0 optical head/wings + metallic Drude term, and periodic rVV10.
+/* Periodic TenXC v4/v5: supports collinear spin (nspin=1,2), metallic smearing, NLCC,
+ * exact-constraint ITYH SR-r2SCAN exchange, SR-r2SCAN or SR-PBE correlation, self-consistent
+ * dielectric-dependent hybrid (DDH) GKS screening (a_lr_scf < 0 -> 1/eps_inf, or 0 for metals),
+ * rank-revealing ACE PW GKS, tiny G-space LR-dRPA with exact q->0 optical head/wings, and rVV10.
  * orbital_space: 0 full PW GKS, 1 band-space GKS, 2 frozen parent orbitals + rSE.
- * sr_x: 0 legacy HJS ratio, 1 ITYH r2SCAN.
- * flags bitmask: bit 0 = include_head_wings, bit 1 = include_exx_velocity.
- * values[25] in Ha (and dimensionless eps_inf, Ha^2 omega_p^2); counts[8]. */
+ * sr_x: 0 legacy HJS ratio, 1 ITYH r2SCAN.  sr_c: 0 sr_r2scan_drpa, 1 sr_pbe_drpa.
+ * a_lr_scf: >=0 fixed LR EXX in SCF; -1 auto DDH (1/eps_inf); -2 global DDH (a_sr_scf = a_lr_scf = 1/eps_inf).
+ * flags bitmask: bit 0 = include_head_wings, bit 1 = include_exx_velocity, bit 2 = include_exx_quadrupole.
+ * values[27] in Ha (plus eps_inf, omega_p^2, a_lr_scf_used, e_x_lr_quad); counts[8]. */
 int ldft_system_tenxc_v4(ldft_system* s, int orbital_space, int ncore, int max_iter,
-                         double etol, double gtol, double omega, int sr_x,
-                         double a_sr_scf, double a_sr, double c_sr_c, double vtau_floor,
+                         double etol, double gtol, double omega, int sr_x, int sr_c,
+                         double a_lr_scf, double a_sr_scf, double a_sr, double c_sr_c, double vtau_floor,
                          double vv10_scale, double vv10_b, double vv10_c,
-                         int nomega, double pcut_sigma, int flags,
+                         int nomega, double pcut_sigma, int ddh_max_iter, int flags,
                          double* values, int* counts);
 
 /* Optional, before commit: the cell whose plane-wave sets and FFT grid are used, while wave vectors follow

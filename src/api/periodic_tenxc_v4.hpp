@@ -17,6 +17,8 @@ struct TenXcV4Options {
   double gtol = 1.0e-6;        // residual convergence tolerance (Ha)
   double omega = 0.42;         // range-separation parameter (Bohr^-1)
   int sr_x = 1;                // 0 = legacy HJS ratio, 1 = exact-constraint ITYH r2SCAN
+  int sr_c = 0;                // 0 = sr_r2scan_drpa, 1 = sr_pbe_drpa (zero built-in medium-range vdW)
+  double a_lr_scf = 1.0;       // >= 0: fixed LR EXX in GKS SCF; -1: auto DDH (1/eps_inf); -2: global DDH
   double a_sr_scf = 0.0;       // SR exact exchange fraction in GKS orbital solve
   double a_sr = 0.0;           // SR exact exchange fraction in target energy
   double c_sr_c = 1.0;         // SR semilocal correlation fraction in target energy
@@ -26,8 +28,10 @@ struct TenXcV4Options {
   double vv10_c = 0.0093;      // rVV10 C parameter
   int nomega = 28;             // Gauss-Legendre imaginary-frequency nodes for LR-dRPA
   double pcut_sigma = 9.0;     // LR G-sphere cutoff in units of omega
+  int ddh_max_iter = 3;        // max self-consistent DDH dielectric outer updates (when a_lr_scf < 0)
   bool include_head_wings = true;
   bool include_exx_velocity = true;
+  bool include_exx_quadrupole = false;  // add analytical O(1/V_super) EXX q -> 0 quadrupole finite-size correction
 };
 
 struct TenXcV4Result {
@@ -40,7 +44,8 @@ struct TenXcV4Result {
   // 16: gap             17: last_de         18: residual
   // 19: eps_inf_x       20: eps_inf_y       21: eps_inf_z
   // 22: omega_p2_x      23: omega_p2_y      24: omega_p2_z
-  std::array<double, 25> values;
+  // 25: a_lr_scf_used   26: e_x_lr_quad
+  std::array<double, 27> values;
   //  0: iterations  1: nk  2: nbands  3: nspin  4: ncore  5: nq  6: ng_lr_max  7: nomega
   std::array<int, 8> counts;
 };

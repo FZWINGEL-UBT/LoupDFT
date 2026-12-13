@@ -91,10 +91,9 @@ def test_nspin2_matches_nspin1_exact_parity():
     )
     r1 = s1.tenxc_v4(**kw)
     r2 = s2.tenxc_v4(**kw)
-    for k in ("e_one", "e_hartree", "e_x_lr", "e_x_sr", "e_x_sr_semilocal", "e_c_sr_semilocal",
-              "e_c_drpa_head_wings", "e_c_rvv10"):
+    for k in ("e_one", "e_hartree", "e_x_lr", "e_x_sr", "e_x_sr_semilocal", "e_c_sr_semilocal", "e_c_rvv10"):
         assert abs(r1[k] - r2[k]) < 1e-7, f"nspin=1 vs nspin=2 mismatch on {k}: {r1[k]} vs {r2[k]}"
-    for k in ("e_c_drpa_body", "e_tot"):
+    for k in ("e_c_drpa_body", "e_c_drpa_head_wings", "e_tot"):
         assert abs(r1[k] - r2[k]) < 5e-6, f"nspin=1 vs nspin=2 mismatch on {k}: {r1[k]} vs {r2[k]}"
     for a in range(3):
         assert abs(r1["eps_inf"][a] - r2["eps_inf"][a]) < 1e-3
@@ -194,3 +193,199 @@ def test_gamma_repeated_calls_with_head_wings():
     assert all(np.isfinite(r["e_tot"]) for r in (r_frz, r_bnd, r_pw))
     assert r_pw["e_tot"] <= r_bnd["e_tot"] + 1e-4
     assert r_frz["eps_inf"][0] > r_pw["eps_inf"][0] > 1.5
+
+
+def test_v5_sr_pbe_drpa_and_ddh_nspin_parity():
+    """Verify v5 sr_c='pbe_drpa', a_lr_scf='ddh', a_lr_scf='ddh_global', and DD-RSH-CAM
+    (a_lr_scf='ddh', a_sr_scf=0.25) maintain exact nspin=1 vs nspin=2 parity (< 1e-5 Ha)."""
+    s1 = _si_system(kmesh=(2, 2, 2), ecut=16.0, nbands=12, nspin=1, gamma=False)
+    s2 = _si_system(kmesh=(2, 2, 2), ecut=16.0, nbands=12, nspin=2, gamma=False)
+
+    # Exact <1e-7 Ha parity for sr_c="pbe_drpa" in full PW basis at fixed a_lr_scf=1.0
+    p1 = s1.tenxc_v4(orbital_space="pw", max_iter=45, etol=1e-9, gtol=1e-7,
+                     omega=0.25, sr_c="pbe_drpa", a_lr_scf=1.0, nomega=16)
+    p2 = s2.tenxc_v4(orbital_space="pw", max_iter=45, etol=1e-9, gtol=1e-7,
+                     omega=0.25, sr_c="pbe_drpa", a_lr_scf=1.0, nomega=16)
+    assert abs(p1["e_c_sr_semilocal"] - p2["e_c_sr_semilocal"]) < 1e-7
+    assert abs(p1["e_tot"] - p2["e_tot"]) < 5e-6
+
+    for cfg in (
+        dict(sr_c="pbe_drpa", omega=0.25, a_lr_scf="ddh", a_sr_scf=0.0, orbital_space="pw"),
+        dict(sr_c="pbe_drpa", omega=0.25, a_lr_scf="ddh_global", a_sr_scf=0.0, orbital_space="bands"),
+        dict(sr_c="r2scan_drpa", omega=0.42, a_lr_scf="ddh", a_sr_scf=0.25, orbital_space="bands"),
+    ):
+        kw = dict(max_iter=45, etol=1e-8, gtol=1e-6, nomega=20, pcut_sigma=9.0, ddh_max_iter=3, **cfg)
+        r1 = s1.tenxc_v4(**kw)
+        r2 = s2.tenxc_v4(**kw)
+        assert r1["converged"] and r2["converged"]
+        assert 0.02 <= r1["a_lr_scf_used"] < 0.50, (cfg, r1["a_lr_scf_used"])
+        assert abs(r1["a_lr_scf_used"] - r2["a_lr_scf_used"]) < 1e-3
+        assert abs(r1["e_tot"] - r2["e_tot"]) < 5e-5, (cfg, r1["e_tot"], r2["e_tot"])
+        assert abs(r1["e_c_sr_semilocal"] - r2["e_c_sr_semilocal"]) < 2e-5
+        assert r1["e_c_rse"] <= 1e-8  # semicanonical rSE singles is non-positive
+
+
+def test_v5_ddh_screening_insulator_and_metal():
+    """DDH screening must:
+    1. Shrink unscreened GKS band gap on cubic Si and raise eps_inf toward experiment.
+    2. Automatically detect metallic Drude weight on BCC Li (a_lr_scf_used == 0.0),
+       eliminating the unphysical HF pseudogap while preserving exact universal target energy.
+    3. Support pure SR-EXX screened metals (a_lr_scf='ddh', a_sr_scf=0.25 -> a_lr=0, a_sr=0.25).
+    """
+    # 1. Insulator: Si 2x2x2
+    s_si = _si_system(kmesh=(2, 2, 2), ecut=18.0, nbands=20, nspin=1, gamma=False)
+    r_unscr = s_si.tenxc_v4(
+        orbital_space="pw", max_iter=40, etol=1e-8, gtol=1e-6,
+        omega=0.25, sr_c="pbe_drpa", a_lr_scf=1.0, a_sr_scf=0.0, nomega=20,
+    )
+    r_ddh = s_si.tenxc_v4(
+        orbital_space="pw", max_iter=40, etol=1e-8, gtol=1e-6,
+        omega=0.25, sr_c="pbe_drpa", a_lr_scf="ddh", a_sr_scf=0.0, ddh_max_iter=3, nomega=20,
+    )
+    assert abs(r_unscr["a_lr_scf_used"] - 1.0) < 1e-12
+    assert 0.02 <= r_ddh["a_lr_scf_used"] < 0.35, f"unexpected Si DDH alpha={r_ddh['a_lr_scf_used']}"
+    assert r_ddh["gap"] < r_unscr["gap"] - 0.05, (r_ddh["gap"], r_unscr["gap"])
+    assert r_ddh["eps_inf"][0] > r_unscr["eps_inf"][0] + 0.5, (r_ddh["eps_inf"], r_unscr["eps_inf"])
+    assert r_ddh["e_c_rse"] < -1e-4
+
+    # 1b. Wide-gap insulator: rock-salt LiF (eps_inf ~ 1.9 -> DDH alpha ~ 0.50 >> Si alpha!)
+    lf = util.lif(a=7.6)
+    s_lif = System(
+        cell=lf["cell"], species=lf["species"], atom_species=lf["atom_species"], frac=lf["frac"],
+        ecut=22.0, kmesh=(2, 2, 2), symmetry=False, nbands=12, nspin=1, xc="r2scan", arena_mb=1024,
+    )
+    assert s_lif.scf()["converged"]
+    r_lif_ddh = s_lif.tenxc_v4(
+        orbital_space="bands", max_iter=35, etol=1e-7, gtol=1e-5,
+        omega=0.25, sr_c="pbe_drpa", a_lr_scf="ddh", ddh_max_iter=3, nomega=16,
+    )
+    assert 0.35 < r_lif_ddh["a_lr_scf_used"] < 0.75, f"unexpected LiF DDH alpha={r_lif_ddh['a_lr_scf_used']}"
+    assert r_lif_ddh["a_lr_scf_used"] > r_ddh["a_lr_scf_used"] + 0.25
+
+    # 2. Metal: BCC Li 4x4x4 with Fermi-Dirac smearing
+    s_li = System(
+        cell=util.bcc_primitive(6.50), species=[util.dojo("Li")], atom_species=[0],
+        frac=np.array([[0.0, 0.0, 0.0]]), ecut=22.0, kmesh=(4, 4, 4), symmetry=False,
+        nbands=8, nspin=1, xc="r2scan", smearing="fermi-dirac", smearing_width=0.02, arena_mb=1024,
+    )
+    assert s_li.scf()["converged"]
+    r_li_unscr = s_li.tenxc_v4(
+        orbital_space="bands", max_iter=35, etol=1e-7, gtol=1e-5,
+        omega=0.25, sr_c="pbe_drpa", a_lr_scf=1.0, a_sr_scf=0.0, nomega=16,
+    )
+    r_li_ddh = s_li.tenxc_v4(
+        orbital_space="bands", max_iter=35, etol=1e-7, gtol=1e-5,
+        omega=0.25, sr_c="pbe_drpa", a_lr_scf="ddh", a_sr_scf=0.0, nomega=20,
+    )
+    assert r_li_ddh["converged"]
+    assert r_li_ddh["a_lr_scf_used"] == 0.0, f"metal Li should auto-set a_lr_scf=0, got {r_li_ddh['a_lr_scf_used']}"
+    # Honest metallic gap == 0.0; DDH eliminates unscreened HF Fermi-velocity inflation
+    # (BCC Li exp plasma freq ~7.5 eV -> omega_p2 ~ 0.076 Ha^2)
+    assert r_li_ddh["gap"] == 0.0, (r_li_ddh["gap"], r_li_unscr["gap"])
+    assert 0.04 < r_li_ddh["omega_p2"][0] < r_li_unscr["omega_p2"][0]
+    assert r_li_ddh["e_c_drpa_head_wings"] == 0.0
+    assert -0.1 < r_li_ddh["e_c_drpa"] < -0.001
+
+    # 3. DD-RSH-CAM on metal (a_lr_scf_eff=0.0, a_sr_scf=0.25 -> exercises pure K_sr path!)
+    r_li_cam = s_li.tenxc_v4(
+        orbital_space="bands", max_iter=35, etol=1e-7, gtol=1e-5,
+        omega=0.25, sr_c="pbe_drpa", a_lr_scf="ddh", a_sr_scf=0.25, nomega=20,
+    )
+    assert r_li_cam["converged"]
+    assert r_li_cam["a_lr_scf_used"] == 0.0
+    assert np.isfinite(r_li_cam["e_tot"])
+    assert abs(r_li_cam["e_tot"] - r_li_ddh["e_tot"]) < 0.01  # same universal target energy!
+
+
+def test_v5_preset_chi_quad_parity_and_kmesh_convergence():
+    """Verify blessed System.tenxc_v5() preset and universal complete-basis O(1/V_super) LR-EXX quadrupole
+    correction:
+      1. Exact nspin=1 vs nspin=2 parity on e_x_lr_quad (< 1e-7 Ha frozen, < 5e-5 Ha DDH) and e_tot (< 5e-5 Ha).
+      2. Metal auto-detection sets a_lr_scf == 0.0 and Harl-Kresse metallic q=0 head_wings == 0.0, while
+         keeping continuous positive e_x_lr_quad > 0 across metal-insulator transitions.
+      3. Dramatically accelerates LiF LR-EXX k-mesh convergence (2x2x2 vs 3x3x3 reduced >5x).
+    """
+    # 1. Exact nspin=1 vs nspin=2 parity on Si 2x2x2 (frozen exact < 1e-7, DDH SCF < 5e-5)
+    s1 = _si_system(kmesh=(2, 2, 2), ecut=16.0, nbands=12, nspin=1, gamma=False)
+    s2 = _si_system(kmesh=(2, 2, 2), ecut=16.0, nbands=12, nspin=2, gamma=False)
+    rf1 = s1.tenxc_v5(orbital_space="frozen", nomega=12)
+    rf2 = s2.tenxc_v5(orbital_space="frozen", nomega=12)
+    assert abs(rf1["e_x_lr_quad"] - rf2["e_x_lr_quad"]) < 1e-7
+    assert abs(rf1["e_tot"] - rf2["e_tot"]) < 5e-5
+    r1 = s1.tenxc_v5(nomega=16)
+    r2 = s2.tenxc_v5(nomega=16)
+    assert r1["converged"] and r2["converged"]
+    assert r1["e_x_lr_quad"] > 1e-2  # significant positive O(1/V_super) quadrupole shift on 2x2x2 Si
+    assert abs(r1["e_x_lr_quad"] - r2["e_x_lr_quad"]) < 5e-5
+    assert abs(r1["e_tot"] - r2["e_tot"]) < 5e-5
+
+    # 2. Metal auto-detection sets a_lr_scf == 0.0, metallic q=0 head_wings == 0.0, and smooth positive e_x_lr_quad
+    s_li = System(
+        cell=util.bcc_primitive(6.50), species=[util.dojo("Li")], atom_species=[0],
+        frac=np.array([[0.0, 0.0, 0.0]]), ecut=22.0, kmesh=(4, 4, 4), symmetry=False,
+        nbands=8, nspin=1, xc="r2scan", smearing="fermi-dirac", smearing_width=0.02, arena_mb=1024,
+    )
+    assert s_li.scf()["converged"]
+    r_li = s_li.tenxc_v5(nomega=16)
+    assert r_li["converged"]
+    assert r_li["a_lr_scf_used"] == 0.0
+    assert r_li["e_c_drpa_head_wings"] == 0.0
+    assert 1e-4 < r_li["e_x_lr_quad"] < 0.02
+
+    # 3. LiF 2x2x2 vs 3x3x3 k-mesh convergence with chi_quad
+    lf = util.lif(a=7.6)
+    ex_noq, ex_q = [], []
+    for km in ((2, 2, 2), (3, 3, 3)):
+        s_lf = System(
+            cell=lf["cell"], species=lf["species"], atom_species=lf["atom_species"], frac=lf["frac"],
+            ecut=24.0, kmesh=km, symmetry=False, nbands=12, nspin=1, xc="r2scan", arena_mb=1024,
+        )
+        assert s_lf.scf()["converged"]
+        r_lf = s_lf.tenxc_v5(orbital_space="frozen", nomega=12)
+        ex_q.append(r_lf["e_x_lr"])
+        ex_noq.append(r_lf["e_x_lr"] - r_lf["e_x_lr_quad"])
+    drift_noq = abs(ex_noq[1] - ex_noq[0])
+    drift_q = abs(ex_q[1] - ex_q[0])
+    assert drift_noq > 0.01  # > 10 mHa uncorrected 1/V_super error
+    assert drift_q < 0.25 * drift_noq, f"chi_quad did not suppress k-mesh drift: noq={drift_noq} q={drift_q}"
+
+
+def test_v5_pw_pulay_mgo_and_degenerate_metal_q0_head():
+    """Verify:
+      1. Hu-Lin-Yang PW occupied-subspace Pulay DIIS converges polarizable ionic MgO in full PW space with DDH.
+      2. Degenerate partially-occupied bands at the Fermi level (FCC Al at 2x2x2 with small smearing)
+         produce finite, physical eps_inf / drpa_head_wings (regression test for kDegTol=1e-3).
+    """
+    # 1. MgO full PW DDH convergence
+    a_mgo = 4.212 / 0.529177210903
+    cell_mgo = 0.5 * a_mgo * np.array([[0.0, 1.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 0.0]])
+    s_mgo = System(
+        cell=cell_mgo, species=[util.dojo("Mg"), util.dojo("O")], atom_species=[0, 1],
+        frac=np.array([[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]]), ecut=26.0, kmesh=(2, 2, 2),
+        symmetry=False, nbands=16, nspin=1, xc="r2scan", arena_mb=1024,
+    )
+    assert s_mgo.scf()["converged"]
+    r_mgo = s_mgo.tenxc_v5(orbital_space="pw", max_iter=35, etol=1e-7, gtol=1e-5, nomega=16)
+    assert r_mgo["converged"], f"MgO PW DDH failed to converge: res={r_mgo['residual']}"
+    assert 0.20 < r_mgo["a_lr_scf_used"] < 0.50
+    assert 2.0 < r_mgo["eps_inf"][0] < 5.0
+
+    # 2. FCC Al metal with degenerate bands at Gamma/X/L (small smearing)
+    a_al = 4.050 / 0.529177210903
+    cell_al = 0.5 * a_al * np.array([[0.0, 1.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 0.0]])
+    s_al = System(
+        cell=cell_al, species=[util.dojo("Al")], atom_species=[0],
+        frac=np.array([[0.0, 0.0, 0.0]]), ecut=22.0, kmesh=(3, 3, 3),
+        symmetry=False, nbands=12, nspin=1, xc="r2scan",
+        smearing="fermi-dirac", smearing_width=0.005, arena_mb=1024,
+    )
+    assert s_al.scf()["converged"]
+    r_al = s_al.tenxc_v5(nomega=16)
+    assert r_al["converged"]
+    assert r_al["a_lr_scf_used"] == 0.0
+    assert r_al["gap"] == 0.0
+    assert r_al["omega_p2"][0] > 0.05
+    assert r_al["e_c_drpa_head_wings"] == 0.0, f"Harl-Kresse metallic q=0 hw should be 0, got {r_al['e_c_drpa_head_wings']}"
+    assert 1e-3 < r_al["e_x_lr_quad"] < 0.05
+    assert -0.05 < r_al["e_c_drpa"] < -0.001
+

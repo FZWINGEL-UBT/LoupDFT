@@ -61,6 +61,86 @@ void zero_modes(const Lattice& cell, const std::array<int, 3>& mesh, double omeg
 
 }  // namespace
 
+std::array<std::array<double, 3>, 3> exchange_quadrupole_zero_mode(
+    const Lattice& cell, const std::array<int, 3>& mesh, double omega) {
+  std::array<std::array<double, 3>, 3> chi{};
+  if (omega <= 0.0) return chi;
+
+  Mat3 a = cell.a();
+  for (int i = 0; i < 3; ++i)
+    for (double& x : a.m[i]) x *= mesh[i];
+  const Lattice super(a);
+  const double v = super.volume();
+  const double inv_sqrt_pi = 1.0 / std::sqrt(kPi);
+
+  // Split at eta = min(omega, sqrt(pi) / V^(1/3)) so BOTH reciprocal sum (with eta) and
+  // short-range real-space difference sum (erfc(eta R) - erfc(omega R))/R converge exponentially
+  // in < ~500 lattice vectors to ~1e-15 accuracy for any cell shape and any omega > 0.
+  const double eta = std::min(omega, std::sqrt(kPi) / std::cbrt(v));
+
+  // 1. Reciprocal-space part with Gaussian width eta:
+  //    (4/(3*sqrt(pi))) * eta^3 * delta_ab - (4pi/V) sum_{Q != 0} (Q_a Q_b / Q^2) exp(-Q^2/(4*eta^2))
+  const double self = (4.0 / 3.0) * inv_sqrt_pi * eta * eta * eta;
+  for (int d = 0; d < 3; ++d) chi[d][d] = self;
+
+  const double qcut = 14.0 * eta;
+  const double qcut2 = qcut * qcut;
+  const double inv_4eta2 = 0.25 / (eta * eta);
+  const Mat3& B = super.b();
+  const Mat3& A = super.a();
+  int qlim[3];
+  for (int i = 0; i < 3; ++i) {
+    const Vec3 row{{A.m[i][0], A.m[i][1], A.m[i][2]}};
+    qlim[i] = static_cast<int>(std::ceil(norm(row) * qcut / kTwoPi));
+  }
+  for (int i = -qlim[0]; i <= qlim[0]; ++i)
+    for (int j = -qlim[1]; j <= qlim[1]; ++j)
+      for (int k = -qlim[2]; k <= qlim[2]; ++k) {
+        if (i == 0 && j == 0 && k == 0) continue;
+        const Vec3 Q = vecmat({{double(i), double(j), double(k)}}, B);
+        const double q2 = dot(Q, Q);
+        if (q2 > qcut2) continue;
+        const double w = (kFourPi / v) * std::exp(-q2 * inv_4eta2) / q2;
+        for (int r = 0; r < 3; ++r)
+          for (int c = 0; c < 3; ++c) chi[r][c] -= w * Q[r] * Q[c];
+      }
+
+  // 2. Real-space difference (only when omega > eta):
+  //    -sum_{R != 0} (-d_a d_b) [(erfc(eta R) - erfc(omega R)) / R]
+  //    where psi_ab(g, R) = (B(g R) / R^3) * (delta_ab - 3 R_a R_b / R^2) - (4 g^3 / sqrt(pi)) e^{-g^2 R^2} R_a R_b / R^2
+  //    with B(x) = erfc(x) + (2 / sqrt(pi)) x e^{-x^2}.
+  if (omega > eta * (1.0 + 1.0e-12)) {
+    const double rcut = 7.0 / eta;
+    const double rcut2 = rcut * rcut;
+    int rlim[3];
+    for (int i = 0; i < 3; ++i) {
+      const Vec3 row{{B.m[i][0], B.m[i][1], B.m[i][2]}};
+      rlim[i] = static_cast<int>(std::ceil(norm(row) * rcut / kTwoPi));
+    }
+    auto psi_ab = [inv_sqrt_pi](double g, const Vec3& R, double r, double r2, int row, int col) {
+      const double gr = g * r;
+      const double eg = std::exp(-gr * gr);
+      const double Bval = std::erfc(gr) + 2.0 * inv_sqrt_pi * gr * eg;
+      const double rr = (R[row] * R[col]) / r2;
+      const double drc = (row == col) ? 1.0 : 0.0;
+      return (Bval / (r2 * r)) * (drc - 3.0 * rr) - (4.0 * g * g * g * inv_sqrt_pi) * eg * rr;
+    };
+    for (int i = -rlim[0]; i <= rlim[0]; ++i)
+      for (int j = -rlim[1]; j <= rlim[1]; ++j)
+        for (int k = -rlim[2]; k <= rlim[2]; ++k) {
+          if (i == 0 && j == 0 && k == 0) continue;
+          const Vec3 R = vecmat({{double(i), double(j), double(k)}}, A);
+          const double r2 = dot(R, R);
+          if (r2 > rcut2) continue;
+          const double r = std::sqrt(r2);
+          for (int row = 0; row < 3; ++row)
+            for (int col = 0; col < 3; ++col)
+              chi[row][col] -= (psi_ab(eta, R, r, r2, row, col) - psi_ab(omega, R, r, r2, row, col));
+        }
+  }
+  return chi;
+}
+
 ExchangeBounds exchange_support(const GSphere& sphere) {
   ExchangeBounds b;
   for (int a = 0; a < 3; ++a) {
@@ -262,6 +342,98 @@ void pair_action(Device& dev, WaveFft& wf, const T* u, const T* v, T* ku, T* kv,
   });
 }
 
+// Pruned x-slab forward FFT for pure LR exchange (v_LR = 0 to 1e-16 for |m_x| > mx):
+// lays out box as [x][pair][ny][nz] and transforms only the 2*mx+1 active y-z slabs.
+void exchange_products_slab(Device& dev, WaveFft& wf, const c64* u, const c64* v, int pairs, int mx) {
+  const i64 n = wf.nfft();
+  const i64 nyz = static_cast<i64>(wf.fft().n2()) * wf.fft().n3();
+  c64* box = wf.buffer();
+  parallel_for(dev, static_cast<i64>(pairs) * n, [=] __device__(i64 t) {
+    const i64 p = t / n;
+    const i64 r = t - p * n;
+    const i64 x = r / nyz;
+    const i64 yz = r - x * nyz;
+    box[(x * pairs + p) * nyz + yz] = conj_mul(u[r], v[t]);
+  });
+  wf.fft().slab<double>(box, pairs, mx, false);
+}
+
+void pair_action_slab(Device& dev, WaveFft& wf, const c64* u, const c64* v, c64* ku, c64* kv,
+                      int pairs, int occupied, bool self, double wu, double wb,
+                      const c64* kernel, int mx) {
+  const int d0 = wf.fft().n1();
+  const i64 nyz = static_cast<i64>(wf.fft().n2()) * wf.fft().n3();
+  const i64 n = wf.nfft();
+  const int nslabs = 2 * mx + 1;
+  c64* box = wf.buffer();
+  const i64 pnyz = static_cast<i64>(pairs) * nyz;
+  parallel_for(dev, static_cast<i64>(nslabs) * pnyz, [=] __device__(i64 t) {
+    const i64 s = t / pnyz;
+    const i64 rem = t - s * pnyz;
+    const i64 yz = rem % nyz;
+    const i64 x = (s <= mx) ? s : (d0 - nslabs + s);
+    const i64 idx = x * pnyz + rem;
+    box[idx] = box[idx] * kernel[x * nyz + yz].re;
+  });
+  dev.zero(box + static_cast<i64>(mx + 1) * pnyz,
+           static_cast<std::size_t>(d0 - nslabs) * pnyz * sizeof(c64));
+  wf.fft().slab<double>(box, pairs, mx, true);
+  parallel_for(dev, n, [=] __device__(i64 r) {
+    const i64 x = r / nyz;
+    const i64 yz = r - x * nyz;
+    c64 sum{};
+    for (int j = 0; j < pairs; ++j) {
+      const i64 t = static_cast<i64>(j) * n + r;
+      const bool reverse = j < occupied && !(self && j == 0);
+      const c64 w = box[(x * pairs + j) * nyz + yz];
+      if (wu != 0.) kv[t] += (wu * u[r]) * w;
+      if (reverse) sum += conj_mul(w, v[t]);
+    }
+    if (occupied > int(self)) ku[r] += wb * sum;
+  });
+}
+
+void pair_action_occ_slab(Device& dev, WaveFft& wf, const c64* u, const c64* v, c64* ku, c64* kv,
+                          int pairs, double wu, double wb, const double* d_occ_slice,
+                          int self_local, const c64* kernel, int mx) {
+  const int d0 = wf.fft().n1();
+  const i64 nyz = static_cast<i64>(wf.fft().n2()) * wf.fft().n3();
+  const i64 n = wf.nfft();
+  const int nslabs = 2 * mx + 1;
+  c64* box = wf.buffer();
+  const i64 pnyz = static_cast<i64>(pairs) * nyz;
+  parallel_for(dev, static_cast<i64>(nslabs) * pnyz, [=] __device__(i64 t) {
+    const i64 s = t / pnyz;
+    const i64 rem = t - s * pnyz;
+    const i64 yz = rem % nyz;
+    const i64 x = (s <= mx) ? s : (d0 - nslabs + s);
+    const i64 idx = x * pnyz + rem;
+    box[idx] = box[idx] * kernel[x * nyz + yz].re;
+  });
+  dev.zero(box + static_cast<i64>(mx + 1) * pnyz,
+           static_cast<std::size_t>(d0 - nslabs) * pnyz * sizeof(c64));
+  wf.fft().slab<double>(box, pairs, mx, true);
+  parallel_for(dev, n, [=] __device__(i64 r) {
+    const i64 x = r / nyz;
+    const i64 yz = r - x * nyz;
+    c64 sum{};
+    for (int j = 0; j < pairs; ++j) {
+      const i64 t = static_cast<i64>(j) * n + r;
+      const c64 w = box[(x * pairs + j) * nyz + yz];
+      if (wu != 0. && kv) kv[t] += (wu * u[r]) * w;
+      const double wv = (j == self_local) ? 0.0 : (wb * d_occ_slice[j]);
+      if (wv != 0.) sum += conj_mul(w, v[t]) * wv;
+    }
+    if (ku) ku[r] += sum;
+  });
+}
+
+int lr_slab_mx(const PwBasis& full, int ka, int kb, double omega) {
+  const Vec3 a0{{full.lattice().a().m[0][0], full.lattice().a().m[0][1], full.lattice().a().m[0][2]}};
+  const double qa = full.kfrac()[kb][0] - full.kfrac()[ka][0];
+  return static_cast<int>(std::ceil((12.0 * omega) * norm(a0) / kTwoPi + std::abs(qa)));
+}
+
 // Project the accumulated action once per output tile, not once per pair.
 // FFTs in both directions are unnormalised. The pair FFT and this projection
 // each contribute 1/N. Packed Gamma coefficients store sqrt(2) times the
@@ -352,10 +524,12 @@ void trial_action(Device& dev, WaveFft& wf, const PwBasis& full, const c64* psi,
 
 template <class T>
 void accumulate(Device& dev, WaveFft& wf, const PwBasis& full, const c64* psi, int nbands,
-                double omega, bool real_fft, ExxResult& result, double sr_fraction, c64* hpsi) {
+                double omega, bool real_fft, ExxResult& result, double sr_fraction, c64* hpsi,
+                int n_action = -1, bool lr_only = false) {
   ArenaScope scope(dev.arena());
   const i64 n = wf.nfft();
-  const int nocc = result.nocc, nact = hpsi ? nbands : nocc;
+  const int nocc = result.nocc;
+  const int nact = hpsi ? ((n_action > 0 && n_action < nbands) ? std::max(nocc, n_action) : nbands) : nocc;
   const double scale = 1. / full.lattice().volume() / n / n;
   // One kernel grid, two orbital tiles (+ action tiles for Fock), two
   // reduction buffers and at most 64 pieces per pair; 256 B alignment.
@@ -365,7 +539,8 @@ void accumulate(Device& dev, WaveFft& wf, const PwBasis& full, const c64* psi, i
   constexpr i64 reduction = 66 * 2 * sizeof(double);
   const i64 per = 2 * slot + reduction;
   LDFT_REQUIRE(available >= fixed + per, "EXX: insufficient scratch for one pair; increase arena_mb");
-  const int batch = static_cast<int>(std::min<i64>(std::min(nocc, wf.batch()), (available - fixed) / per));
+  // Allow full pair-FFT batching across occupied x virtual bands (rows for energy is bounded by occupied <= nocc).
+  const int batch = static_cast<int>(std::min<i64>(std::min(nact, wf.batch()), (available - fixed) / per));
   result.fft_batch = batch;
   // For a single pair use the SCF grid's existing real forward plan. WaveFft
   // always has at least two boxes; the second holds the aligned real input.
@@ -373,32 +548,52 @@ void accumulate(Device& dev, WaveFft& wf, const PwBasis& full, const c64* psi, i
   const bool half = std::is_same_v<T, double> && real_fft && batch == 1;
   const i64 spectrum = half ? wf.fft().half_size() : n;
   const i64 slots = (available - fixed - batch * reduction) / slot;
+  const bool cache_all_k = (result.nk > 1) && (slots >= static_cast<i64>(result.nk) * nact + 2);
   const bool single = result.nk == 1 && slots >= nact;
-  const int tile_size = single ? nact : static_cast<int>(std::min<i64>(nact, slots / 2));
+  const int tile_size = (cache_all_k || single) ? nact : static_cast<int>(std::min<i64>(nact, slots / 2));
   c64* kernel = dev.arena().alloc<c64>(spectrum);
-  T* left = dev.arena().alloc<T>(tile_size * n);
-  T* right = single ? nullptr : dev.arena().alloc<T>(tile_size * n);
-  T* kl = hpsi ? dev.arena().alloc<T>(tile_size * n) : nullptr;
-  T* kr = hpsi && !single ? dev.arena().alloc<T>(tile_size * n) : nullptr;
+  T* orb_all = cache_all_k ? dev.arena().alloc<T>(static_cast<i64>(result.nk) * nact * n) : nullptr;
+  T* k_all = (cache_all_k && hpsi) ? dev.arena().alloc_zero<T>(static_cast<i64>(result.nk) * nact * n) : nullptr;
+  T* left_buf = cache_all_k ? nullptr : dev.arena().alloc<T>(tile_size * n);
+  T* right_buf = (cache_all_k || single) ? nullptr : dev.arena().alloc<T>(tile_size * n);
+  T* kl_buf = (!cache_all_k && hpsi) ? dev.arena().alloc<T>(tile_size * n) : nullptr;
+  T* kr_buf = (!cache_all_k && hpsi && !single) ? dev.arena().alloc<T>(tile_size * n) : nullptr;
   double* partial = dev.arena().alloc<double>(2 * batch);
   double* sum = dev.arena().alloc_zero<double>(2 * batch);
   c64* box = wf.buffer();
   std::vector<ExchangeBounds> bounds;
   for (int k = 0; k < result.nk; ++k) bounds.push_back(exchange_support(full.sphere(k)));
+  if (cache_all_k) {
+    for (int k = 0; k < result.nk; ++k) {
+      exchange_orbitals(dev, wf, psi, nbands, k, 0, nact, orb_all + static_cast<i64>(k) * nact * n);
+    }
+  }
+  const int d0 = wf.fft().n1(), ny = wf.fft().n2(), nz = wf.fft().n3();
+  const i64 nyz = static_cast<i64>(ny) * nz;
   for (int ka = 0; ka < result.nk; ++ka) {
     for (int kb = ka; kb < result.nk; ++kb) {
       make_kernel(dev, wf.basis(), bounds[ka], bounds[kb], ka, kb, omega, half, kernel);
+      const int mx_lr = (lr_only && omega > 0.0) ? lr_slab_mx(full, ka, kb, omega) : d0;
+      const bool use_slab_lr = (!std::is_same_v<T, double>) && lr_only && (omega > 0.0) &&
+                               (std::abs(sr_fraction) <= 1.0e-14) && (2 * mx_lr + 1 < d0);
+      const int nslabs = 2 * mx_lr + 1;
       const double wa = full.kweight()[ka], wb = full.kweight()[kb];
       for (int a = 0; a < nact; a += tile_size) {
         if (ka == kb && a >= nocc) break;  // already handled as right-hand columns
         const int na = std::min(tile_size, nact - a);
-        exchange_orbitals(dev, wf, psi, nbands, ka, a, na, left);
-        if (hpsi) dev.zero(kl, na * n * sizeof(T));
+        T* left = cache_all_k ? (orb_all + static_cast<i64>(ka) * nact * n) : left_buf;
+        T* kl = cache_all_k ? (hpsi ? k_all + static_cast<i64>(ka) * nact * n : nullptr) : kl_buf;
+        if (!cache_all_k) {
+          exchange_orbitals(dev, wf, psi, nbands, ka, a, na, left);
+          if (hpsi) dev.zero(kl, na * n * sizeof(T));
+        }
         for (int b = ka == kb ? a : 0; b < nact; b += tile_size) {
           if (a >= nocc && b >= nocc) break;
           const int nb = std::min(tile_size, nact - b);
           const bool diagonal = ka == kb && a == b;
-          if (!diagonal) {
+          T* right = cache_all_k ? (orb_all + static_cast<i64>(kb) * nact * n) : right_buf;
+          T* kr = cache_all_k ? (hpsi ? k_all + static_cast<i64>(kb) * nact * n : nullptr) : kr_buf;
+          if (!diagonal && !cache_all_k) {
             exchange_orbitals(dev, wf, psi, nbands, kb, b, nb, right);
             if (hpsi && a < nocc) dev.zero(kr, nb * n * sizeof(T));
           }
@@ -412,9 +607,32 @@ void accumulate(Device& dev, WaveFft& wf, const PwBasis& full, const c64* psi, i
               const int occupied = std::min(pairs, std::max(0, nocc - b - first));
               const bool self = diagonal && first == i;
               const T* v = tile + first * n;
+              if constexpr (!std::is_same_v<T, double>) {
+                if (use_slab_lr) {
+                  exchange_products_slab(dev, wf, u, v, pairs, mx_lr);
+                  if (occ && occupied) {
+                    reduce_rows_tiled_k<2>(dev, occupied, static_cast<i64>(nslabs) * nyz,
+                                           [=] __device__(i64 pair, i64 idx, double* acc) {
+                      const i64 s = idx / nyz;
+                      const i64 yz = idx - s * nyz;
+                      const i64 x = (s <= mx_lr) ? s : (d0 - nslabs + s);
+                      acc[0] += norm2(box[(x * pairs + pair) * nyz + yz]) * kernel[x * nyz + yz].re;
+                      acc[1] += 0.0;
+                    }, partial);
+                    parallel_for(dev, 2 * occupied, [=] __device__(i64 t) {
+                      const double multiplicity = self && t < 2 ? 1. : 2.;
+                      sum[t] += multiplicity * (wa * wb) * partial[t];
+                    });
+                  }
+                  if (hpsi) {
+                    pair_action_slab(dev, wf, u, v, kl + i * n, (diagonal ? kl : kr) + first * n,
+                                     pairs, occupied, self, occ ? wa : 0., wb, kernel, mx_lr);
+                  }
+                  continue;
+                }
+              }
               exchange_products(dev, wf, u, v, pairs, half);
               if (occ && occupied) {
-                const int ny = wf.fft().n2(), nz = wf.fft().n3();
                 const int rows = pair_boxes<T>(occupied);
                 const bool packed = std::is_same_v<T, double> && pairs > 1;
                 reduce_rows_tiled_k<2>(dev, rows, spectrum, [=] __device__(i64 pair, i64 g, double* acc) {
@@ -438,10 +656,15 @@ void accumulate(Device& dev, WaveFft& wf, const PwBasis& full, const c64* psi, i
               }
             }
           }
-          if (hpsi && !diagonal && a < nocc) project_action(dev, wf, kb, b, nb, nbands, kr, scale, hpsi);
+          if (!cache_all_k && hpsi && !diagonal && a < nocc) project_action(dev, wf, kb, b, nb, nbands, kr, scale, hpsi);
         }
-        if (hpsi) project_action(dev, wf, ka, a, na, nbands, kl, scale, hpsi);
+        if (!cache_all_k && hpsi) project_action(dev, wf, ka, a, na, nbands, kl, scale, hpsi);
       }
+    }
+  }
+  if (cache_all_k && hpsi) {
+    for (int k = 0; k < result.nk; ++k) {
+      project_action(dev, wf, k, 0, nact, nbands, k_all + static_cast<i64>(k) * nact * n, scale, hpsi);
     }
   }
   const auto totals = reduce_sum<2>(dev, batch, [=] __device__(i64 i, double* acc) {
@@ -457,13 +680,14 @@ void accumulate(Device& dev, WaveFft& wf, const PwBasis& full, const c64* psi, i
 }
 
 ExxResult evaluate(Device& dev, WaveFft& wf, const PwBasis& full, const c64* psi, int nbands, int nocc,
-                   const std::array<int, 3>& mesh, double omega, double sr_fraction, bool real_fft, c64* hpsi) {
+                   const std::array<int, 3>& mesh, double omega, double sr_fraction, bool real_fft, c64* hpsi,
+                   int n_action = -1, bool lr_only = false) {
   ExxResult result{};
   result.nocc = nocc;
   result.nk = full.nk();
   zero_modes(full.lattice(), mesh, omega, result);
-  if (wf.basis().gamma_half()) accumulate<double>(dev, wf, full, psi, nbands, omega, real_fft, result, sr_fraction, hpsi);
-  else accumulate<c64>(dev, wf, full, psi, nbands, omega, false, result, sr_fraction, hpsi);
+  if (wf.basis().gamma_half()) accumulate<double>(dev, wf, full, psi, nbands, omega, real_fft, result, sr_fraction, hpsi, n_action, lr_only);
+  else accumulate<c64>(dev, wf, full, psi, nbands, omega, false, result, sr_fraction, hpsi, n_action, lr_only);
   return result;
 }
 
@@ -484,8 +708,8 @@ ExxResult exchange_energy(Device& dev, WaveFft& wf, const PwBasis& full, const c
 
 ExxResult add_exchange(Device& dev, WaveFft& wf, const PwBasis& full, const c64* psi, int nbands,
                        int nocc, const std::array<int, 3>& mesh, double omega, double sr_fraction,
-                       bool real_fft, c64* hpsi) {
-  auto result = evaluate(dev, wf, full, psi, nbands, nocc, mesh, omega, sr_fraction, real_fft, hpsi);
+                       bool real_fft, c64* hpsi, int n_action, bool lr_only) {
+  auto result = evaluate(dev, wf, full, psi, nbands, nocc, mesh, omega, sr_fraction, real_fft, hpsi, n_action, lr_only);
   // The G+q=0 term is -chi times the occupied projector, not a shift of
   // the whole Hamiltonian. For this orthonormal block P_occ psi = [psi_o,0].
   // The mesh quadrature weight is already included in the supercell chi.
@@ -534,14 +758,49 @@ void pair_action_occ(Device& dev, WaveFft& wf, const T* u, const T* v, T* ku, T*
   });
 }
 
+// Generalized fractional-occupation pair action reading weights directly from device occupation slice
+// (zero inner-loop H2D transfers!). If self_local >= 0, skips reverse contribution for pair j == self_local.
+template <class T>
+void pair_action_occ_dev(Device& dev, WaveFft& wf, const T* u, const T* v, T* ku, T* kv,
+                         int pairs, bool half, double wu, double wb, const double* d_occ_slice,
+                         int self_local, const c64* kernel, double sr_fraction) {
+  const i64 n = wf.nfft();
+  const i64 spectrum = half ? wf.fft().half_size() : n;
+  c64* box = wf.buffer();
+  const int boxes = pair_boxes<T>(pairs);
+  parallel_for(dev, boxes * spectrum, [=] __device__(i64 t) {
+    const c64 w = kernel[t % spectrum];
+    box[t] = box[t] * (w.re + sr_fraction * w.im);
+  });
+  double* real = reinterpret_cast<double*>(box + n);
+  if (half) wf.fft().inverse_real(box, real, 1);
+  else wf.fft().inverse(box, boxes);
+  parallel_for(dev, n, [=] __device__(i64 r) {
+    T sum{};
+    for (int j = 0; j < pairs; ++j) {
+      const i64 t = j * n + r;
+      const T w = pair_potential<T>(box, real, half, j, n, r);
+      if (wu != 0. && kv) kv[t] += (wu * u[r]) * w;
+      const double wv = (j == self_local) ? 0.0 : (wb * d_occ_slice[j]);
+      if (wv != 0.) {
+        const T x = v[t];
+        if constexpr (std::is_same_v<T, double>) sum += wv * (x * w);
+        else sum += conj_mul(w, x) * wv;
+      }
+    }
+    if (ku) ku[r] += sum;
+  });
+}
+
 template <class T>
 void accumulate_occ(Device& dev, WaveFft& wf, const PwBasis& full, const c64* psi, int nbands,
                     const double* occ_k, int nocc_max, double omega, double sr_fraction,
-                    double spin_weight, bool real_fft, ExxResult& result, c64* hpsi) {
+                    double spin_weight, bool real_fft, ExxResult& result, c64* hpsi,
+                    int n_action = -1, bool lr_only = false) {
   ArenaScope scope(dev.arena());
   const i64 n = wf.nfft();
   const int nk = full.nk();
-  const int nact = hpsi ? nbands : nocc_max;
+  const int nact = hpsi ? ((n_action > 0 && n_action < nbands) ? std::max(nocc_max, n_action) : nbands) : nocc_max;
   const double scale = 1. / full.lattice().volume() / n / n;
   const int batch = std::min(std::max(1, nact), wf.batch());
   result.fft_batch = batch;
@@ -549,30 +808,53 @@ void accumulate_occ(Device& dev, WaveFft& wf, const PwBasis& full, const c64* ps
   const i64 spectrum = half ? wf.fft().half_size() : n;
 
   c64* kernel = dev.arena().alloc<c64>(spectrum);
-  T* left = dev.arena().alloc<T>(static_cast<i64>(nact) * n);
-  T* right = nk > 1 ? dev.arena().alloc<T>(static_cast<i64>(nact) * n) : nullptr;
-  T* kl = hpsi ? dev.arena().alloc<T>(static_cast<i64>(nact) * n) : nullptr;
-  T* kr = (hpsi && nk > 1) ? dev.arena().alloc<T>(static_cast<i64>(nact) * n) : nullptr;
+  double* d_occ_k = dev.arena().alloc<double>(static_cast<i64>(nk) * nbands);
+  dev.upload(d_occ_k, occ_k, static_cast<std::size_t>(nk) * nbands * sizeof(double));
   double* partial = dev.arena().alloc<double>(2 * batch);
-  double* d_wv = dev.arena().alloc<double>(batch);
-  std::vector<double> h_wv(batch);
-  std::vector<double> h_partial(2 * batch);
+  double* d_esum = dev.arena().alloc_zero<double>(2);
+
+  // Cache all nk real-space orbitals and real-space K*psi buffers when arena headroom allows
+  // (eliminates nk x redundant forward/backward 3D FFTs on k-meshes!).
+  const std::size_t avail = dev.arena().capacity() - dev.arena().used();
+  const std::size_t all_k_bytes = static_cast<std::size_t>(nk) * nact * n * sizeof(T) * (hpsi ? 2 : 1);
+  const bool cache_all_k = (nk > 1) && (all_k_bytes < avail / 2);
+  T* orb_all = cache_all_k ? dev.arena().alloc<T>(static_cast<i64>(nk) * nact * n) : nullptr;
+  T* k_all = (cache_all_k && hpsi) ? dev.arena().alloc_zero<T>(static_cast<i64>(nk) * nact * n) : nullptr;
+  T* left_buf = cache_all_k ? nullptr : dev.arena().alloc<T>(static_cast<i64>(nact) * n);
+  T* right_buf = (!cache_all_k && nk > 1) ? dev.arena().alloc<T>(static_cast<i64>(nact) * n) : nullptr;
+  T* kl_buf = (!cache_all_k && hpsi) ? dev.arena().alloc<T>(static_cast<i64>(nact) * n) : nullptr;
+  T* kr_buf = (!cache_all_k && hpsi && nk > 1) ? dev.arena().alloc<T>(static_cast<i64>(nact) * n) : nullptr;
 
   std::vector<ExchangeBounds> bounds;
   for (int k = 0; k < nk; ++k) bounds.push_back(exchange_support(full.sphere(k)));
+  if (cache_all_k) {
+    for (int k = 0; k < nk; ++k) {
+      exchange_orbitals<T>(dev, wf, psi, nbands, k, 0, nact, orb_all + static_cast<i64>(k) * nact * n);
+    }
+  }
 
-  double e_lr_sum = 0.0, e_sr_sum = 0.0;
   c64* box = wf.buffer();
-  const int ny = wf.fft().n2(), nz = wf.fft().n3();
+  const int d0 = wf.fft().n1(), ny = wf.fft().n2(), nz = wf.fft().n3();
+  const i64 nyz = static_cast<i64>(ny) * nz;
 
   for (int ka = 0; ka < nk; ++ka) {
-    exchange_orbitals<T>(dev, wf, psi, nbands, ka, 0, nact, left);
-    if (hpsi) dev.zero(kl, static_cast<i64>(nact) * n * sizeof(T));
+    T* left = cache_all_k ? (orb_all + static_cast<i64>(ka) * nact * n) : left_buf;
+    T* kl = cache_all_k ? (hpsi ? k_all + static_cast<i64>(ka) * nact * n : nullptr) : kl_buf;
+    if (!cache_all_k) {
+      exchange_orbitals<T>(dev, wf, psi, nbands, ka, 0, nact, left);
+      if (hpsi) dev.zero(kl, static_cast<i64>(nact) * n * sizeof(T));
+    }
     for (int kb = ka; kb < nk; ++kb) {
       const bool diag_k = (ka == kb);
       make_kernel(dev, wf.basis(), bounds[ka], bounds[kb], ka, kb, omega, half, kernel);
+      const int mx_lr = (lr_only && omega > 0.0) ? lr_slab_mx(full, ka, kb, omega) : d0;
+      const bool use_slab_lr = (!std::is_same_v<T, double>) && lr_only && (omega > 0.0) &&
+                               (std::abs(sr_fraction) <= 1.0e-14) && (2 * mx_lr + 1 < d0);
+      const int nslabs = 2 * mx_lr + 1;
       const double wa = full.kweight()[ka], wb = full.kweight()[kb];
-      if (!diag_k) {
+      T* right = cache_all_k ? (orb_all + static_cast<i64>(kb) * nact * n) : right_buf;
+      T* kr = cache_all_k ? (hpsi ? k_all + static_cast<i64>(kb) * nact * n : nullptr) : kr_buf;
+      if (!diag_k && !cache_all_k) {
         exchange_orbitals<T>(dev, wf, psi, nbands, kb, 0, nact, right);
         if (hpsi) dev.zero(kr, static_cast<i64>(nact) * n * sizeof(T));
       }
@@ -585,23 +867,56 @@ void accumulate_occ(Device& dev, WaveFft& wf, const PwBasis& full, const c64* ps
         const int j_end = (fi > 1.0e-12) ? nact : nocc_max;
         for (int first = j_start; first < j_end; first += batch) {
           const int pairs = std::min(batch, j_end - first);
+          const int occ_pairs = std::min(pairs, std::max(0, nocc_max - first));
           bool any_act = (fi > 1.0e-12);
-          for (int p = 0; p < pairs; ++p) {
-            const int jb = first + p;
-            const double fj = occ_k[kb * nbands + jb];
-            const bool rev = !(diag_k && jb == i);
-            h_wv[p] = rev ? (wb * fj) : 0.0;
-            if (fj > 1.0e-12) any_act = true;
+          if (!any_act) {
+            for (int p = 0; p < occ_pairs; ++p) {
+              if (occ_k[kb * nbands + first + p] > 1.0e-12) { any_act = true; break; }
+            }
           }
           if (!any_act) continue;
           const T* v = tile + static_cast<i64>(first) * n;
+          if constexpr (!std::is_same_v<T, double>) {
+            if (use_slab_lr) {
+              exchange_products_slab(dev, wf, u, v, pairs, mx_lr);
+              if (fi > 1.0e-12 && occ_pairs > 0) {
+                reduce_rows_tiled_k<2>(dev, occ_pairs, static_cast<i64>(nslabs) * nyz,
+                                       [=] __device__(i64 p_idx, i64 idx, double* acc) {
+                  const i64 s = idx / nyz;
+                  const i64 yz = idx - s * nyz;
+                  const i64 x = (s <= mx_lr) ? s : (d0 - nslabs + s);
+                  acc[0] += norm2(box[(x * pairs + p_idx) * nyz + yz]) * kernel[x * nyz + yz].re;
+                  acc[1] += 0.0;
+                }, partial);
+                const i64 kb_off = static_cast<i64>(kb) * nbands + first;
+                parallel_for(dev, 1, [=] __device__(i64) {
+                  double lr_a = 0.0;
+                  for (int p = 0; p < occ_pairs; ++p) {
+                    const double fj = d_occ_k[kb_off + p];
+                    if (fj <= 1.0e-12) continue;
+                    const double mult = (diag_k && (first + p) == i) ? 1.0 : 2.0;
+                    lr_a += mult * (wa * wb) * (fi * fj) * partial[2 * p];
+                  }
+                  d_esum[0] += lr_a;
+                });
+              }
+              if (hpsi) {
+                const int self_local = (diag_k && i >= first && i < first + pairs) ? (i - first) : -1;
+                pair_action_occ_slab(dev, wf, u, v, kl + static_cast<i64>(i) * n,
+                                     (diag_k ? kl : kr) + static_cast<i64>(first) * n,
+                                     pairs, wa * fi, wb, d_occ_k + static_cast<i64>(kb) * nbands + first,
+                                     self_local, kernel, mx_lr);
+              }
+              continue;
+            }
+          }
           exchange_products<T>(dev, wf, u, v, pairs, half);
 
-          if (fi > 1.0e-12) {
-            // Unpack per-pair power cleanly (exact even for arbitrary fractional fj!)
+          if (fi > 1.0e-12 && occ_pairs > 0) {
+            // Reduce ONLY occupied partner bands and accumulate directly on device (zero D2H syncs!).
             const bool packed = std::is_same_v<T, double> && pairs > 1;
             const i64 plane = static_cast<i64>(ny) * nz;
-            reduce_rows_tiled_k<2>(dev, pairs, spectrum, [=] __device__(i64 p_idx, i64 g, double* acc) {
+            reduce_rows_tiled_k<2>(dev, occ_pairs, spectrum, [=] __device__(i64 p_idx, i64 g, double* acc) {
               double pw = 0.0;
               if (packed) {
                 const c64* col = box + (p_idx / 2) * spectrum;
@@ -618,29 +933,42 @@ void accumulate_occ(Device& dev, WaveFft& wf, const PwBasis& full, const c64* ps
               acc[0] += pw * kernel[g].re;
               acc[1] += pw * kernel[g].im;
             }, partial);
-            dev.download(h_partial.data(), partial, 2 * pairs * sizeof(double));
-            for (int p = 0; p < pairs; ++p) {
-              const int jb = first + p;
-              const double fj = occ_k[kb * nbands + jb];
-              if (fj <= 1.0e-12) continue;
-              const double mult = (diag_k && jb == i) ? 1.0 : 2.0;
-              const double w = mult * (wa * wb) * (fi * fj);
-              e_lr_sum += w * h_partial[2 * p];
-              e_sr_sum += w * h_partial[2 * p + 1];
-            }
+            const i64 kb_off = static_cast<i64>(kb) * nbands + first;
+            parallel_for(dev, 1, [=] __device__(i64) {
+              double lr_a = 0.0, sr_a = 0.0;
+              for (int p = 0; p < occ_pairs; ++p) {
+                const double fj = d_occ_k[kb_off + p];
+                if (fj <= 1.0e-12) continue;
+                const double mult = (diag_k && (first + p) == i) ? 1.0 : 2.0;
+                const double w = mult * (wa * wb) * (fi * fj);
+                lr_a += w * partial[2 * p];
+                sr_a += w * partial[2 * p + 1];
+              }
+              d_esum[0] += lr_a;
+              d_esum[1] += sr_a;
+            });
           }
           if (hpsi) {
-            dev.upload(d_wv, h_wv.data(), pairs * sizeof(double));
-            pair_action_occ<T>(dev, wf, u, v, kl + static_cast<i64>(i) * n,
-                               (diag_k ? kl : kr) + static_cast<i64>(first) * n,
-                               pairs, half, wa * fi, d_wv, kernel, sr_fraction);
+            const int self_local = (diag_k && i >= first && i < first + pairs) ? (i - first) : -1;
+            pair_action_occ_dev<T>(dev, wf, u, v, kl + static_cast<i64>(i) * n,
+                                   (diag_k ? kl : kr) + static_cast<i64>(first) * n,
+                                   pairs, half, wa * fi, wb, d_occ_k + static_cast<i64>(kb) * nbands + first,
+                                   self_local, kernel, sr_fraction);
           }
         }
       }
-      if (hpsi && !diag_k) project_action(dev, wf, kb, 0, nact, nbands, kr, scale, hpsi);
+      if (!cache_all_k && hpsi && !diag_k) project_action(dev, wf, kb, 0, nact, nbands, kr, scale, hpsi);
     }
-    if (hpsi) project_action(dev, wf, ka, 0, nact, nbands, kl, scale, hpsi);
+    if (!cache_all_k && hpsi) project_action(dev, wf, ka, 0, nact, nbands, kl, scale, hpsi);
   }
+  if (cache_all_k && hpsi) {
+    for (int k = 0; k < nk; ++k) {
+      project_action(dev, wf, k, 0, nact, nbands, k_all + static_cast<i64>(k) * nact * n, scale, hpsi);
+    }
+  }
+  double h_esum[2] = {0.0, 0.0};
+  dev.download(h_esum, d_esum, 2 * sizeof(double));
+  const double e_lr_sum = h_esum[0], e_sr_sum = h_esum[1];
 
   double zero_sum = 0.0;
   for (int k = 0; k < nk; ++k) {
@@ -709,7 +1037,8 @@ void trial_action_occ(Device& dev, WaveFft& wf, const PwBasis& full, const c64* 
 
 ExxResult add_exchange_occ(Device& dev, WaveFft& wf, const PwBasis& full, const c64* psi, int nbands,
                            const double* occ_k, const std::array<int, 3>& mesh, double omega,
-                           double sr_fraction, double spin_weight, bool real_fft, c64* hpsi) {
+                           double sr_fraction, double spin_weight, bool real_fft, c64* hpsi,
+                           int n_action, bool lr_only) {
   const int nk = full.nk();
   int nocc_max = 0;
   int fixed_nocc = -1;
@@ -738,8 +1067,8 @@ ExxResult add_exchange_occ(Device& dev, WaveFft& wf, const PwBasis& full, const 
 
   // Fast path: uniform integer insulating occupations (including nspin=2 magnetic insulators!).
   if (is_fixed_int && fixed_nocc > 0) {
-    ExxResult r = hpsi ? add_exchange(dev, wf, full, psi, nbands, fixed_nocc, mesh, omega, sr_fraction, real_fft, hpsi)
-                       : evaluate(dev, wf, full, psi, nbands, fixed_nocc, mesh, omega, sr_fraction, real_fft, nullptr);
+    ExxResult r = hpsi ? add_exchange(dev, wf, full, psi, nbands, fixed_nocc, mesh, omega, sr_fraction, real_fft, hpsi, n_action, lr_only)
+                       : evaluate(dev, wf, full, psi, nbands, fixed_nocc, mesh, omega, sr_fraction, real_fft, nullptr, -1, lr_only);
     const double half_gs = 0.5 * spin_weight;
     r.e_x_lr *= half_gs;
     r.e_x_sr *= half_gs;
@@ -752,9 +1081,9 @@ ExxResult add_exchange_occ(Device& dev, WaveFft& wf, const PwBasis& full, const 
   result.nk = nk;
   zero_modes(full.lattice(), mesh, omega, result);
   if (wf.basis().gamma_half())
-    accumulate_occ<double>(dev, wf, full, psi, nbands, occ_k, nocc_max, omega, sr_fraction, spin_weight, real_fft, result, hpsi);
+    accumulate_occ<double>(dev, wf, full, psi, nbands, occ_k, nocc_max, omega, sr_fraction, spin_weight, real_fft, result, hpsi, n_action, lr_only);
   else
-    accumulate_occ<c64>(dev, wf, full, psi, nbands, occ_k, nocc_max, omega, sr_fraction, spin_weight, false, result, hpsi);
+    accumulate_occ<c64>(dev, wf, full, psi, nbands, occ_k, nocc_max, omega, sr_fraction, spin_weight, false, result, hpsi, n_action, lr_only);
 
   if (hpsi) {
     ArenaScope zscope(dev.arena());
