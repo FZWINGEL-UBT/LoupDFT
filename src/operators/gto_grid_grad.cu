@@ -414,14 +414,7 @@ double GtoGrid::xc_grad_uks(const GtoXc& xc, const double* xa, int na_occ, const
   dev_.upload(d_own, own_s.data(), npoints_ * sizeof(int));
   dev_.upload(d_vol, vol_s.data(), npoints_ * sizeof(double));
   dev_.upload(d_aoat, ao_atom.data(), nao_ * sizeof(int));
-  std::vector<double> rinv(static_cast<std::size_t>(natm) * natm, 0.0);
-  for (int a = 0; a < natm; ++a)
-    for (int b = 0; b < natm; ++b) {
-      if (a == b) continue;
-      double r2 = 0.0;
-      for (int x = 0; x < 3; ++x) r2 += (atoms[3 * a + x] - atoms[3 * b + x]) * (atoms[3 * a + x] - atoms[3 * b + x]);
-      rinv[a * natm + b] = 1.0 / std::sqrt(r2);
-    }
+  const auto rinv = inverse_distances(natm, atoms.data());
   double* d_R = ar.alloc<double>(3LL * natm);
   double* d_rinv = ar.alloc<double>(static_cast<i64>(natm) * natm);
   double* d_ra = ar.alloc<double>(static_cast<i64>(natm) * natm);

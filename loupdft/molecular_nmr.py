@@ -753,8 +753,9 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
 
     solvent = getattr(mf, "solvent", None)
     embedding = getattr(mf, "embedding", None)
-    # LOUPDFT_CPHF_F32=0 requests FP64 for the RHS exchange and first residual.
-    cphf_single = os.environ.get("LOUPDFT_CPHF_F32", "1") != "0"
+    # Residual refinement cannot repair rounding in the occupied RHS.
+    # Use double for it and the first residual on tight solves unless overridden.
+    cphf_single = os.environ.get("LOUPDFT_CPHF_F32", "1" if tol >= 1e-9 else "0") != "0"
     device_cg = False
     if is_uks:
         C_s = [xp.asarray(mc_arr[0]), xp.asarray(mc_arr[1])]

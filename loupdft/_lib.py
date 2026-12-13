@@ -60,6 +60,9 @@ def lib() -> ctypes.CDLL:
         _lib.ldft_last_error.restype = ctypes.c_char_p
         _lib.ldft_host_lapack.restype = ctypes.c_char_p
         _lib.ldft_set_host_lapack.argtypes = [ctypes.c_char_p]
+        _lib.ldft_set_host_lapack.restype = None
+        _lib.ldft_gto_free.argtypes = [ctypes.c_void_p]
+        _lib.ldft_gto_free.restype = None
         _ewald_argtypes = [
             ctypes.c_void_p,
             ctypes.c_int,

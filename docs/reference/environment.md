@@ -78,7 +78,7 @@ Setting any explicit placement override (`LOUPDFT_GTO_HOST_B`, `LOUPDFT_GTO_HOST
 | `LOUPDFT_COSX_BLOCK` | `"0"` (auto) | `src/operators/gto_snk.cu`, `loupdft/gto.py` | Number of COSX grid points per GPU chunk. |
 | `LOUPDFT_COSX_AOCACHE` | `"1"` (on) | `src/operators/gto_snk.cu` | Caches FP64 and FP32 value-only COSX AO blocks in spare VRAM. Set `"0"` to disable. |
 | `LOUPDFT_NMR_TOL` | `1e-7` | `loupdft/molecular_nmr.py` | Default CPHF conjugate-gradient convergence tolerance when `tol=None` in `giao_shielding()`. |
-| `LOUPDFT_CPHF_F32` | `"1"` (on) | `loupdft/molecular_nmr.py` | Runs native CPHF exchange products in FP32 with FP64 iterative refinement (~`1e-5 ppm` shift). Set `"0"` to evaluate RHS $K$ and the first residual in FP64. |
+| `LOUPDFT_CPHF_F32` | `"0"` if `tol < 1e-9`, else `"1"` | `loupdft/molecular_nmr.py` | Allows FP32 exchange in the native CPHF solve. Set `"0"` to evaluate the occupied RHS $K$ and the first residual in FP64. |
 | `LOUPDFT_GIAO_F32` | `"1"` (on) | `src/operators/gto_df.cu`, `gto_ldf.cu`, `gto_mgpu.cu` | Contracts GIAO $g_P C_o$ and $K^{(1)}$ products in FP32 (`kGiaoF32Default = true`; ~`3e-5 ppm` on caffeine). Set `"0"` for FP64. |
 | `LOUPDFT_GIAO_SKIP_ONE_CENTER` | `"1"` (on) | `src/operators/gto_df.cu`, `gto_ldf.cu`, `gto_mgpu.cu` | Skips vanishing one-center shell pairs in `giao_jk`. Set `"0"` to evaluate them explicitly (for diagnostic checks). |
 

@@ -1068,8 +1068,13 @@ class NativeUKS(NativeRKS):
                 e_old = None
             elif (not single and (self._on_grid is self.grids or self._on_grid is None)
                   and e_old is not None and abs(e_tot - e_old) < eff_conv_tol and errn < self.conv_tol_grad):
-                self.converged = True
-                break
+                # Many individually small errors can still change the spin density
+                # on canonicalization. Test the full two-spin DIIS residual before
+                # returning orbitals for gradients and hyperfine couplings.
+                norm2 = np.einsum("ij,ij->", err_a, err_a) + np.einsum("ij,ij->", err_b, err_b)
+                if norm2 < self.conv_tol_grad**2:
+                    self.converged = True
+                    break
             e_old = e_tot
             if self.damping > 0.0 and it <= self.damp_cycles and fa_old is not None:
                 fa = (1.0 - self.damping) * fa + self.damping * fa_old

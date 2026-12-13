@@ -1080,10 +1080,11 @@ void GtoExtBasis::init(Device& dev, const HostBasis& hb, const std::vector<int>&
   }
   const int nsh = static_cast<int>(host_.shells.size());
   const int ns = host_.nsph;
-  // Transpose row-major c2s (nc x ns) -> column-major c2s_col (nc x ns)
+  // External-potential GEMMs consume the dense column-major transform.
   std::vector<double> c2s_col(static_cast<std::size_t>(nc) * ns);
-  for (int c = 0; c < nc; ++c)
-    for (int s = 0; s < ns; ++s) c2s_col[c + static_cast<std::size_t>(s) * nc] = host_.c2s[static_cast<std::size_t>(c) * ns + s];
+  for (int s = 0; s < ns; ++s)
+    for (int k = host_.offsets()[s]; k < host_.offsets()[s + 1]; ++k)
+      c2s_col[host_.rows()[k] + static_cast<std::size_t>(s) * nc] = host_.val[k];
 
   d_shells_ = dev_upload_new(dev, host_.shells.data(), host_.shells.size());
   d_exps_ = dev_upload_new(dev, host_.exps.data(), host_.exps.size());
