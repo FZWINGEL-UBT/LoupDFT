@@ -1062,7 +1062,7 @@ std::pair<double, double> GtoGrid::vxc_uks(const GtoXc& xc, const double* xa, co
   }
   const bool single = single_ || mode >= 2;
   const bool dens_f32 = single_ || mode == 3;
-  const bool stack_dens = !dens_f32 && ncola > 0 && ncolb > 0 && ya == xa && yb == xb;
+  const bool stack_dens = mgga && !dens_f32 && ncola > 0 && ncolb > 0 && ya == xa && yb == xb;
   double* phi_s = ar.alloc<double>(4LL * nb * nm);
   double* xs = ar.alloc<double>(static_cast<i64>(nm) * (stack_dens ? (ncola + ncolb) : maxcol));
   double* px_both = stack_dens ? ar.alloc<double>(4LL * nb * (ncola + ncolb)) : nullptr;
@@ -1085,7 +1085,7 @@ std::pair<double, double> GtoGrid::vxc_uks(const GtoXc& xc, const double* xa, co
       single ? (static_cast<std::size_t>(4LL * nb * nm + (mgga ? 6LL : 2LL) * nb * nm + 2LL * nm * nm) * sizeof(float) +
                 static_cast<std::size_t>(2LL * nm * nm) * sizeof(double))
              : (static_cast<std::size_t>((mgga ? 6LL : 2LL) * nb * nm + 2LL * nm * nm) * sizeof(double));
-  const bool dual_stack = (!single || mode >= 2) && (ar.capacity() - ar.used() > 2 * dual_bytes + (128ULL << 20));
+  const bool dual_stack = mgga && (!single || mode >= 2) && (ar.capacity() - ar.used() > 2 * dual_bytes + (128ULL << 20));
   double* w = dual_stack ? (!single ? ar.alloc<double>((mgga ? 6LL : 2LL) * nb * nm) : nullptr)
                          : ar.alloc<double>(static_cast<i64>(nb) * nm);
   double* sub = ar.alloc<double>((dual_stack ? 2LL : 1LL) * nm * nm);

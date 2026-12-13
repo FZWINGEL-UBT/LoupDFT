@@ -599,8 +599,9 @@ def test_sr_r2scan_density_and_orbital_derivatives(kind, x, c):
     fit.set_xc_mode(2)
     _, _, dv = evaluate(a)
     np.testing.assert_allclose(v0 + dv, vf, atol=2.e-9, rtol=0)
-    with pytest.raises(RuntimeError, match="GIAO XC"):
-        fit.vxc_giao(kind=kind, factors=co)
+    vg = fit.vxc_giao(None, kind, x, c, factors=co, omega=0.42)
+    assert vg.shape == (3, mol.nao, mol.nao) and np.isfinite(vg).all()
+    np.testing.assert_allclose(vg, -vg.transpose(0, 2, 1), atol=1e-13)
 
 
 @pytest.mark.parametrize("natm,points,cache", [(2, 771, "0"), (4, 3893, "1")])
