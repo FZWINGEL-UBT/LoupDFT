@@ -5236,6 +5236,30 @@ followed by another explicit check was slower. A blocked triangular
 inverse also failed the Ala8 energy comparison (6.32e-10 Ha against
 a 1e-10 limit) despite small two-sided matrix residuals. Neither is used.
 
+### 15.38. Three-centre integral scheduling (13 Dec 2026)
+
+Clear only the Cartesian elements used by each low-angular triple, even
+when no primitive survives. In the compact warp kernel interleave x, y,
+z at each horizontal transfer index instead of dividing by the size of
+the shell-dependent table. Each element still has one writer. No change
+to primitive screening, quadrature, accumulation order or table size.
+
+Matched `0ce8093` → both changes, RTX 4000 Ada, same process ABBA then
+BAAB, medians in ms. These are **integral stages**, not whole fits or
+whole shielding calculations.
+
+| System | Ordinary | Magnetic |
+|---|---:|---:|
+| Ala4/pcSseg-2 | 1026.5 → 1002 | 1505 → 1466.5 |
+| Ala8/pcSseg-1 | 1266.5 → 1250 | 1941.5 → 1902.5 |
+
+Both orders improved in each column. Test-density J and projected
+magnetic products matched exactly. Separate controls included Cartesian
+and spherical orbital f and g shells, auxiliary g, one and three logical
+ranks, and both magnetic precisions. A 30-lane partition helped the
+raised kernel but lost on ordinary Ala8. Padding the interleaved shared
+tables did not justify the increased storage.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

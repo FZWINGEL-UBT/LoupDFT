@@ -250,7 +250,9 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_kernel(const Shell* sh
               }
             sync32();
             for (int k = lane; k < 3 * ni; k += 32) {  // transfer to b
-              const int x = k / ni, j = k % ni;
+              // Interleave axes in the compact tables. Mapping a lane to
+              // (axis, entry) then needs no division by the shell-dependent ni.
+              const int x = kCompact ? k % 3 : k / ni, j = kCompact ? k / 3 : k % ni;
               const int a = j % sa1, b = (j / sa1) % (lbt + 1), f = j / sab;
               const double* g = G[kCompact ? r : 0][x] + ldg * f + a;
               const double d = AB[x];
@@ -319,10 +321,11 @@ __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shel
   const double ab2 = AB[0] * AB[0] + AB[1] * AB[1] + AB[2] * AB[2];
   const double fac = A.fac * B.fac * C.fac;
   double acc[kNo][kMaxEl];
+  // Only p-p-p uses all 27 slots. Clear the same prefix that we accumulate
+  // and store, including when every primitive pair is screened out.
+  for (int el = 0; el < nel; ++el)
 #pragma unroll
-  for (int o = 0; o < kNo; ++o)
-#pragma unroll
-    for (int e = 0; e < kMaxEl; ++e) acc[o][e] = 0.0;
+    for (int o = 0; o < kNo; ++o) acc[o][el] = 0.0;
   const int ldg = E + 1;
   static_assert(kL <= SmallPowers::limit && kGSize <= 16);
   const int* offsets = small_powers[int(kR)].code[la][lb][lc];
