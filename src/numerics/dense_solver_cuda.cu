@@ -342,6 +342,21 @@ int cholesky_upper_inv_real(Device& dev, double* a, int n) {
   return 0;
 }
 
+void trtri_real(Device& dev, double* a, int n) {
+  ArenaScope scope(dev.arena());
+  std::size_t wdev = 0, whost = 0;
+  LDFT_LIB("cuSOLVER", cusolverDnXtrtri_bufferSize(dev.solver(), CUBLAS_FILL_MODE_UPPER, CUBLAS_DIAG_NON_UNIT,
+                                                   n, CUDA_R_64F, a, n, &wdev, &whost));
+  void* work = dev.arena().alloc_bytes(std::max<std::size_t>(wdev, 256));
+  std::vector<char> host(whost);
+  int* info = dev.arena().alloc<int>(1);
+  LDFT_LIB("cuSOLVER", cusolverDnXtrtri(dev.solver(), CUBLAS_FILL_MODE_UPPER, CUBLAS_DIAG_NON_UNIT, n,
+                                        CUDA_R_64F, a, n, work, wdev, host.data(), whost, info));
+  int status;
+  dev.download(&status, info, sizeof(status));
+  LDFT_REQUIRE(status == 0, "real trtri failed (info " << status << ")");
+}
+
 static std::size_t syevd_one(Device& dev, void* a, int n, double* w, cudaDataType type, cusolverEigMode_t mode,
                              bool query) {
   ArenaScope scope(dev.arena());
@@ -378,6 +393,19 @@ std::size_t eigvals_bytes(Device& dev, void* a, int n, double* w, bool real) {
 
 void eigvals(Device& dev, void* a, int n, double* w, bool real) {
   syevd_one(dev, a, n, w, real ? CUDA_R_64F : CUDA_C_64F, CUSOLVER_EIG_MODE_NOVECTOR, false);
+}
+
+void polar_real(Device& dev, double* a, int n, double* rotation) {
+  ArenaScope scope(dev.arena());
+  int lwork = 0;
+  LDFT_LIB("cuSOLVER", cusolverDnDgesvd_bufferSize(dev.solver(), n, n, &lwork));
+  double* work = dev.arena().alloc<double>(lwork);
+  double* vt = dev.arena().alloc<double>(static_cast<i64>(n) * n);
+  int* info = dev.arena().alloc<int>(1);
+  // 'O' puts U in a. The first column of rotation can hold the unneeded singular values.
+  LDFT_LIB("cuSOLVER", cusolverDnDgesvd(dev.solver(), 'O', 'A', n, n, a, n, rotation, a, n, vt, n, work, lwork,
+                                       nullptr, info));
+  finish_polar(dev, a, vt, n, rotation, info);
 }
 
 }  // namespace ldft::dense_solver

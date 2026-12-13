@@ -4,8 +4,8 @@
 // M_PQ = (P|Q), all in real spherical functions (cart2sph matrices from the caller). Then
 //   J[D]_mn = sum_P B_P,mn sum_kl B_P,kl D_kl,
 //   K[X, Y]_mn = sum_P (B_P X)_mi (B_P Y)_ni   (K of the density D = X Y^T; any X, Y with the same columns).
-// B is stored on the device for m >= n only, B_P,mn at pair(m, n) + P npair (npair = nao (nao + 1) / 2,
-// pair(m, n) = n nao - n (n - 1) / 2 + m - n): J is two products with it. K unpacks blocks of pblk auxiliary
+// B stores m >= n, in lower-column order. In-core fits may omit rows screened out before integration,
+// keeping a triangular inverse map. J is two products with B. K unpacks blocks of pblk auxiliary
 // functions to u[m + p nao + n nao pblk] (p local); then B_P X for the block is one product (nao pblk x ncol)
 // and K one more with the contraction over (p, column).
 // London orbitals (GIAO): the imaginary parts of the field derivatives of J and K,
@@ -16,18 +16,99 @@
 //   before its final sign).
 #pragma once
 
+#include <optional>
+#include <utility>
 #include <vector>
 
 #include "core/device.hpp"
 #include "numerics/gto_coulomb.hpp"
 
+namespace ldft {
+class PhaseTimer;
+}
+
 namespace ldft::gto {
+
+struct NuclearShielding;
 
 struct HostBasis {
   std::vector<Shell> shells;  // cart: offsets filled by the constructor
   std::vector<double> exps, coefs;
-  std::vector<double> c2s;  // ncart x nsph, row-major
+  // Cartesian spans followed by CSC pointers and rows, in the device upload layout.
+  std::vector<int> meta;
+  std::vector<double> val;
   int nsph = 0;
+
+  void set_transform(const double* c2s, int n, bool angular_blocks);
+  const int* offsets() const { return meta.data() + 2 * nsph; }
+  const int* rows() const { return offsets() + nsph + 1; }
+};
+
+// Screen once per basis, not once per rank. Sorted by total orbital l first.
+std::vector<std::pair<int, int>> screened_pairs(const HostBasis& orb, const HostBasis& aux);
+
+// Upload the surviving pairs once per integral pass. Expand on the device in
+// stable small-L-first order instead of transferring a cubic list per pass.
+struct TripleBlocks {
+  TripleBlocks(Device& dev, const HostBasis& orb, const HostBasis& aux,
+               const std::vector<std::pair<int, int>>& sorted, int lmax, bool skip_one_center);
+  std::pair<int, int> expand(Device& dev, int norb, int s0, int s1, Triple* tr) const;
+  // After allocating all panels, use spare scratch for this pass only.
+  ProductCache products(Device& dev, const Shell* shells, const double* exps, const double* coefs) const;
+
+  struct Pair { int a, b; };  // CUDA extended lambdas require a public capture type.
+  int np;
+  bool compact = true;
+
+ private:
+  Pair* pairs;
+  std::vector<int> starts;
+  i64 pair_slots = 0;
+  std::vector<i64> prefix;
+  i64* offsets;
+};
+
+// A cache of unpacked B shared by the one-device and sharded exchange
+// paths. The working panel is always sufficient if neither cache fits.
+class ExchangeCache32 {
+ public:
+  bool owns_storage() const { return owned_ != nullptr; }
+  // After the predictors the SCF caches B Y and unpacks a full FP64
+  // panel. Don't fill a second cache in the space this will reclaim.
+  std::size_t scf_floor(const Arena& ar, int n, int nocc, int nloc, int width, bool has_by) const {
+    if (!ar.valid(tail_)) return 0;
+    const i64 right = has_by ? 0 : i64(nloc) * nocc;
+    return ar.used() + sizeof(double) * n * (right + i64(width) * n);
+  }
+  void release() noexcept;  // while the rank's device is current
+
+  template <class Unpack>
+  const float* block(Device& dev, int n, int naux, int width, int p0, float* scratch,
+                     bool allow_external, Unpack unpack) {
+    float* base = owned_;
+    if (!base && !disabled_) {
+      if (!dev.arena().valid(tail_)) reserve(dev, n, naux, width, allow_external);
+      base = owned_ ? owned_ : static_cast<float*>(tail_.data);
+    }
+    if (!base) {
+      unpack(scratch);
+      return scratch;
+    }
+    float* dst = base + i64(p0) * n * n;
+    char& ok = ready_[p0 / width];
+    if (!ok) {
+      unpack(dst);
+      ok = 1;
+    }
+    return dst;
+  }
+
+ private:
+  void reserve(Device& dev, int n, int naux, int width, bool allow_external);
+  Arena::Tail tail_;
+  float* owned_ = nullptr;
+  bool disabled_ = false;
+  std::vector<char> ready_;
 };
 
 class GtoDf {
@@ -57,17 +138,17 @@ class GtoDf {
   int naux_raw() const { return aux_.nsph; }
   double omega() const { return omega_; }
   Device& device() { return dev_; }
+  const double* orbital_c2s() const { return orb_.c2s; }
   // Half-transformed MO-pair tensor B_{P,ia} (column-major naux x (nocc * nvirt), index P + naux * (a + nvirt * i))
   // on the device for occupied block co (nao x nocc) and virtual block cv (nao x nvirt).
   void mo_ov_tensor(const double* co, int nocc, const double* cv, int nvirt, double* bia) const;
   // Same MO-pair tensor with FP32 products and storage.
   void mo_ov_tensor_f32(const double* co, int nocc, const double* cv, int nvirt, float* bia) const;
   // The auxiliary metric in spherical functions (naux_raw x naux_raw, row-major), on the host.
-  std::vector<double> metric();
-  // Builds B with the fitting matrix W (naux_raw x naux_raw, row-major, host).
-  void build(const std::vector<double>& w);
-  // Builds spectrally compressed B with rectangular W_r (naux_eff x naux_raw, row-major, naux_eff <= naux_raw).
-  void build(const std::vector<double>& w, int naux_eff);
+  bool metric(double* out, double* w = nullptr, double lindep = 0);
+  bool build_cholesky(double* out, double lindep);
+  // W is naux_eff x naux_raw, row-major on the host. Rectangular for spectral compression.
+  void build(const double* w, int naux_eff);
   void coulomb(const double* d, double* j);
   // Split mode: coulomb in two parts around an exchange call, which then also does J on the host blocks it
   // stages (one pass over the host part): coulomb_defer(d) before, coulomb_take(j) after (any order is right,
@@ -80,16 +161,30 @@ class GtoDf {
   // outside any arena scope) fixes the capacity.
   void reserve_exchange_right(int ncol);
   void set_exchange_right(const double* y, int ncol);
+  // Call reserve_exchange_right outside scratch scopes first. The in-core reference caches B X
+  // and overwrites k with K[X, X] in FP64. Delta takes x = change from that
+  // reference Y and overwrites k with K[x, Y] + K[x, Y]^T + K[x, x] (FP32 products, FP64 sums).
+  // Both use device column-major factors nao x ncol and output nao x nao; delta leaves B Y intact.
+  void exchange_reference(const double* x, int ncol, double* k);
+  void exchange_delta(const double* x, double* k);
   // For nset left factors X_s (x: device nao x (ncol nset), the sets one after another):
   // k_s = sum_P (B_P X_s)(B_P Y)^T, minus its transpose when anti (K of X_s Y^T - Y X_s^T); k: nset blocks
   // nao x nao, overwritten.
-  void exchange_right(const double* x, int nset, double* k, bool anti);
+  void exchange_right(const double* x, int nset, double* k, bool anti, bool tf32 = false);
   int exchange_right_cols() const { return by_cols_; }
-  // co: device nao x nocc (may be nullptr when nocc == 0 or vk == nullptr); d: device nao x nao (may be nullptr
-  // when vj == nullptr); centres: host nao x 3 (each AO's atom); c_ext_far: optional device naux_raw vector
-  // subtracted from c_fit = M^-1 (P|D) for exact zero-cost far-field RI embedding GIAO
-  // (V_ext_far = -sum_P (mn|P) c_ext_far[P]); vj, vk: device 3 x nao x nao (either may be nullptr), overwritten.
+  std::size_t scf_exchange_floor(int nocc) const {
+    return b32_.scf_floor(dev_.arena(), nao(), nocc, naux(), pblk_, by_ != nullptr);
+  }
+  // Host inputs and output, using the in-core B Co cache from the field derivative.
+  void giao_occupied(const double* co, const double* rotation, double* out);
+  // co: device nao x nocc for K; d: device nao x nao for J (nullptr means zero density);
+  // centres: host nao x 3 (each AO's atom). Optional device naux_raw c_ext_far is subtracted
+  // from c_fit = M^-1 (P|D) for far-field RI embedding, even when d is null.
+  // vj, vk: device 3 x nao x nao (column-major blocks), overwritten; either may be null.
+  // reuse_right: set_exchange_right(co, nocc) just populated the device cache for this same Co.
+  // With hybrid, instead return the combined field in vj and leave vk as scratch.
   void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj, double* vk,
+               bool reuse_right = false, std::optional<double> hybrid = std::nullopt,
                const double* c_ext_far = nullptr);
   // First-order AO-GIAO derivative of the MO-transformed 3-index tensor:
   //   G^x_{R, l r} = sum_{P, mu, nu} W_{R, P} C_L[mu, l] (+1/2 [(R_mu - R_nu) x (mu r nu | P)]_x) C_R[nu, r]
@@ -109,12 +204,18 @@ class GtoDf {
                             const double* cv, int nv, const double* c1, const double* gam0, const double* gam1,
                             const std::vector<double>& centres, double* l0_ai, double* l1_ai, double* l0_ic,
                             double* l1_ic);
-  int npair() const { return npair_; }
+  void giao_nuclei(const NuclearShielding& task, double* d_mat);
+  int npair() const { return nao() * (nao() + 1) / 2; }
+  std::size_t stored_fit_bytes() const {
+    if (direct_) return 0;
+    return sizeof(double) * npair_ * naux() + (row_index_ ? sizeof(int) * npair() : 0);
+  }
   // exchange() in single precision (unpacked blocks, products and per-block sums in FP32, summed in FP64):
   // about 1e-7 relative, for early SCF cycles
   void set_exchange_single(bool on) { k_single_ = on; }
-  void exchange_single(const double* x, const double* y, int ncol, double* k);
-  void exchange_right_single(const double* x, int nset, double* k);
+  void exchange_single(const double* x, const double* y, int ncol, double* k, bool tf32);
+  // For a single SCF change use B(Y + x/2) as the right factor instead of B Y.
+  void exchange_right_single(const double* x, int nset, double* k, bool delta, bool tf32);
   // K of D = L L^T (l: device nao x nocc, localized occupied orbitals, columns grouped): group g holds the
   // orbitals ooff[g] .. ooff[g + 1] - 1 and their AO domain nidx[noff[g] .. noff[g + 1] - 1] (host lists); the AOs
   // paired with the domain (screened shell pairs) are found here. k (nao x nao) overwritten. FP32 when
@@ -142,22 +243,18 @@ class GtoDf {
     double *exps = nullptr, *coefs = nullptr, *c2s = nullptr;  // c2s: ncart x nsph column-major
     int* sph_start = nullptr;  // per spherical function: its shell's first Cartesian function
     int* sph_cnt = nullptr;    // per spherical function: its shell's Cartesian count
+    // Nonzero shell coefficients by spherical column, in Cartesian order.
+    int *sph_off = nullptr, *sph_row = nullptr;
+    double* sph_val = nullptr;
     int nshell = 0, ncart = 0, nsph = 0;
   };
 
-  DevBasis upload(HostBasis& h);
-  // (public for the device lambdas)
-  // out[a + (j - j0) os_j + o os_o] = sum over the shell of j of c2s[c, j] in[a + (c - cbase) is_j + o is_o]
-  void sph_axis(const DevBasis& b, int j0, int nj, int cbase, i64 na, i64 nouter, const double* in, i64 is_j,
-                i64 is_o, double* out, i64 os_j, i64 os_o);
-  // pack / unpack (public for the device lambdas)
-  void pack_block(const double* full, int p0, int pb);  // full[m + n nao + p nao^2] -> b_
-  void pack_block_into(const double* full, int pb, double* out);  // full -> out[pair(m, n) + p npair]
+  const DevBasis& orbital_basis() const { return orb_; }
+  const double* rys() const { return rys_; }
+
   // u[m + p nao + n nao pb] = B_(P0 + p),mn for p < pb
   void unpack(int p0, int pb, double* u) const;
   void unpack(int p0, int pb, float* u) const;
-  // T^T X T for cb column-major nco x nco orbital blocks (tmp: nco x nao x cb)
-  void orb_to_sph(const double* cart, double* tmp, double* out, int cb);
   // a[r + c lda] = tmp[r + c m] (r < m, c < ncols)
   void copy_rows(const double* tmp, i64 m, double* a, i64 lda, int ncols);
   // t[m + p nao + o nao pb] -> a[m + o nao + (p0 + p) nao oc]
@@ -188,9 +285,7 @@ class GtoDf {
   // Unpacked block p0 in FP32: from the cache (filled on first use) when it fits in free GPU memory, else
   // unpacked into scratch.
   const float* ublock32(int p0, int pb, float* scratch) const;
-  mutable float* b32_ = nullptr;
-  mutable bool b32_tried_ = false;
-  mutable std::vector<char> b32_ok_;
+  mutable ExchangeCache32 b32_;
   mutable double* stage_[2] = {nullptr, nullptr};
   void j_on_block(int p0, int pb, const double* blk) const;  // pending J: the block's c and J part
   mutable bool pj_active_ = false;
@@ -203,34 +298,28 @@ class GtoDf {
   void* copy_stream_ = nullptr;           // gpuStream_t
   void* ev_copy_[2] = {nullptr, nullptr};  // gpuEvent_t: copy into slot done
   void* ev_used_[2] = {nullptr, nullptr};  // gpuEvent_t: main stream done with slot
-  int npair_ = 0, pblk_ = 0;  // auxiliary functions per unpacked block
+  int npair_ = 0, pblk_ = 0;  // stored rows per column, auxiliary functions per unpacked block
+  int* row_index_ = nullptr;  // triangular AO pair -> B row + 1; zero denotes a screened pair
   bool k_single_ = false;
   // orbital shell pairs (a >= b) with a primitive pair above the 3c kernel's cut for some auxiliary shell
   std::vector<std::pair<int, int>> pairs_;  // sorted by l_a + l_b
-  static constexpr int kPairSmallMaxL = (kSmallL > kSmallLR ? kSmallL : kSmallLR) > kSmallLIp
-                                            ? (kSmallL > kSmallLR ? kSmallL : kSmallLR)
-                                            : kSmallLIp;
-  int pair_upto_[kPairSmallMaxL + 1] = {};  // pairs with l_a + l_b <= L
-  // Triples of the listed pairs with auxiliary shells s0 .. s1 - 1, those with l_a + l_b + l_c <= lmax
-  // first; returns their number.
   int max_block_shells(int cmax) const;  // most auxiliary shells in one block of <= cmax Cartesian functions
-  // two_center_only: pairs with both shells on one centre left out (GIAO)
-  int block_triples(int s0, int s1, std::vector<Triple>& tr, int lmax, bool two_center_only = false) const;
-  std::vector<Shell> all_h_;  // orbital then auxiliary shells (host copy of the device list, l for the 3c split)
   double* by_ = nullptr;  // B_P Y of set_exchange_right, per block of pblk: [m + p nao + i nao pb] at P0 nao ncol (direct mode: Y itself, nao x ncol)
   bool by_host_ = false;  // by_ in pinned host memory (work_host_)
   bool work_host_ = false, direct_ = false;
+  bool exchange_in_core() const { return !direct_ && b_ && nd_ == naux_eff_ && !work_host_ && !by_host_; }
   // copy-stream pipeline events: [0, 1] slot filled / emptied by the copy stream, [2, 3] slot used by the main stream
   void* pev_[4] = {nullptr, nullptr, nullptr, nullptr};
   void ensure_pipe();
   void by_fetch_issue(int p0, double* slot, int s);  // copy stream: block p0 of host by_ into slot s
   const double* by_fetch_wait(double* slot, int s);   // main stream waits for slot s
   void by_used(int s);                                // main stream done with slot s
-  // Three-centre integrals over all auxiliary blocks: fn(p0, pb, full, scratch) with
-  // full[m + n nao + p nao^2] = (m n | P0 + p) in spherical functions and scratch_per_c bytes per (Cartesian)
-  // auxiliary function of the block for the caller.
+  // fn(p0, pb, c0, cb, cart, scratch); workspace in doubles per Cartesian auxiliary.
   template <class F>
-  void raw_pass(const char* what, double scratch_per_c, F&& fn);
+  void cartesian_blocks(const char* what, i64 workspace, F&& fn);
+  // Direct mode needs full spherical panels rather than packed triangles.
+  template <class F>
+  void raw_pass(i64 workspace, F&& fn);
   // a (rows x naux, column-major, ld rows) <- a W^T (wt) or a W, in place (row chunks)
   void mul_w(double* a, i64 rows, bool wt);
   // a[m + o nao + P nao oc] = (B_P co)_mo for co nao x oc
@@ -245,6 +334,45 @@ class GtoDf {
   double* dj_d_ = nullptr;
   double* dj_c_ = nullptr;
   int by_cols_ = 0, by_cap_ = 0;
+};
+
+// Shell Cartesian offsets must be set before upload; the host basis can be shared across ranks.
+GtoDf::DevBasis upload_basis(Device& dev, const HostBasis& h, bool dense = true);
+// Compute (P|Q); optionally return its inverse Cholesky factor to the host or directly into device storage.
+bool auxiliary_metric(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, const double* rys,
+                      double omega, double* out, double* w, double lindep, double* device_w = nullptr);
+// Transform the middle axis of [outer][cart][stride] to columns j0 .. j0 + nj - 1.
+// For a sliced auxiliary block (outer == 1), input column zero is Cartesian function cbase.
+void sph_axis(Device& dev, const GtoDf::DevBasis& b, int j0, int nj, int cbase, i64 stride, i64 outer,
+              const double* in, double* out);
+// T^T X T for cb column-major nco x nco orbital blocks (tmp: nco x nao x cb).
+void orb_to_sph(Device& dev, const GtoDf::DevBasis& orb, const double* cart, double* tmp, double* out, int cb);
+// Transform all three axes directly into out[pair(m,n) + p*npair] for p in [0,pb).
+// With a device list of surviving m + n*nao, write just those rows with stride nrows.
+void pack_3c(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, int p0, int pb, int c0,
+             const double* cart, double* out, const int* rows = nullptr, int nrows = 0);
+// In place, for each column-major exchange block: K <- K - K^T.
+void antisymmetrize_exchange(Device& dev, int n, int nset, double* k);
+// Three column-major blocks: j -= hybrid/2 * (raw_k - raw_k^T).
+void giao_potential(Device& dev, int n, double hybrid, double* j, const double* raw_k);
+
+// Reusable magnetic J/K panel in the caller's arena. Accumulate all three
+// field axes in double; the final skew subtraction is after the last block.
+class GiaoPanel {
+ public:
+  GiaoPanel(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, int cmax,
+            const double* co, int nocc, const double* centres, const double* cfit, const int* row_index);
+  void add(int p0, int pb, int c0, const double* cart, i64 component_stride, const double* bco,
+           double* vj, double* vk, PhaseTimer* timer = nullptr) const;
+
+ private:
+  Device& dev_;
+  const GtoDf::DevBasis &orb_, &aux_;
+  const double *co_, *centres_, *cfit_;
+  const int* row_index_;
+  int nocc_;
+  double *fields_ = nullptr, *gt_ = nullptr, *gc_ = nullptr;
+  float *cof_ = nullptr, *bpf_ = nullptr, *vkf_ = nullptr;
 };
 
 }  // namespace ldft::gto

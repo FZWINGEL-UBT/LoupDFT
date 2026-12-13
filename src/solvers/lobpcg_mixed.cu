@@ -598,6 +598,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
   // the bands searched along in an iteration (EigenOptions::shrink): sel[nks][na], ascending per channel
   i32* d_sel = ar.alloc<i32>(nvec);
   std::vector<i32> selected;
+  LobpcgSearch search(opt, nks, nb, nconv);
 
   // with an overlap, S X is exact (and X S-orthonormal with it) right after this
   bool sx_exact = false;
@@ -756,14 +757,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       return re * re + im * im;
     }, d_norm);
     dev_.download(norms.data(), d_norm, nvec * sizeof(double));
-    double rmax = 0.0;
-    if (opt.weights) {
-      for (i64 v = 0; v < nvec; ++v) rmax = std::max(rmax, (*opt.weights)[v] * std::sqrt(norms[v]));
-    } else {
-      for (int ks = 0; ks < nks; ++ks)
-        for (int b = 0; b < nconv; ++b) rmax = std::max(rmax, std::sqrt(norms[static_cast<std::size_t>(ks) * nb + b]));
-    }
-    if (opt.comm) rmax = opt.comm->allreduce(rmax, Comm::Op::Max);  // (several GPUs: the group's)
+    const double rmax = search.measure(norms);
     if (!fresh && rmax < kRefresh * r_ref) {
       // the residual is now small against the steps taken since H X was last computed: recompute it
       refresh(true);
@@ -816,8 +810,8 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     r_last = rmax;
     r_best = std::min(r_best, rmax);
 
-    // the search block: all bands, or those with something to gain (select_search_bands)
-    const int na = select_search_bands(opt, norms, nks, nb, nconv, selected);
+    // A refresh above measures again before the search uses that iteration's mask.
+    const int na = search.select(norms, selected);
     if (na < nb) dev_.upload(d_sel, selected.data(), selected.size() * sizeof(i32));
     const i32* sel = na < nb ? d_sel : nullptr;
     const i64 nsearch = static_cast<i64>(nks) * na, sa = static_cast<i64>(na) * npw, nw = nsearch * npw;
@@ -951,16 +945,18 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     // the step V c_v and H V c_v in single precision: the next conjugate directions
     {
       ScopedTimer timer(dev_, "tail: step (single GEMM)");
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, na, one_s, w_, npw, sa, cv, mv, scv, zero_s, tp_, npw, sx, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, na, one_s, hw_, npw, sa, cv, mv, scv, zero_s, thp_, npw, sx, nks);
+      // W c_w can stay on its column owners until P c_p has been added. All images are complete
+      // before direct_update or the double Gram products read them.
+      const int next_k = have_p ? na : 0;
+      wave_rotate_term(dev_, real, npw, nb, na, one_s, w_, cv, mv, scv, zero_s, tp_, nks, next_k);
+      wave_rotate_term(dev_, real, npw, nb, na, one_s, hw_, cv, mv, scv, zero_s, thp_, nks, next_k);
       if (have_p) {
-        wave_gemm(dev_, real, 'N', 'N', npw, nb, na, one_s, p_, npw, sa, cv + na, mv, scv, one_s, tp_, npw, sx, nks);
-        wave_gemm(dev_, real, 'N', 'N', npw, nb, na, one_s, hp_, npw, sa, cv + na, mv, scv, one_s, thp_, npw, sx, nks);
+        wave_rotate_term(dev_, real, npw, nb, na, one_s, p_, cv + na, mv, scv, one_s, tp_, nks, 0);
+        wave_rotate_term(dev_, real, npw, nb, na, one_s, hp_, cv + na, mv, scv, one_s, thp_, nks, 0);
       }
       if (ov) {
-        wave_gemm(dev_, real, 'N', 'N', npw, nb, na, one_s, sw_, npw, sa, cv, mv, scv, zero_s, tsp_, npw, sx, nks);
-        if (have_p)
-          wave_gemm(dev_, real, 'N', 'N', npw, nb, na, one_s, sp_, npw, sa, cv + na, mv, scv, one_s, tsp_, npw, sx, nks);
+        wave_rotate_term(dev_, real, npw, nb, na, one_s, sw_, cv, mv, scv, zero_s, tsp_, nks, next_k);
+        if (have_p) wave_rotate_term(dev_, real, npw, nb, na, one_s, sp_, cv + na, mv, scv, one_s, tsp_, nks, 0);
       }
     }
     if (tail_gram_ >= 1 || ov) {

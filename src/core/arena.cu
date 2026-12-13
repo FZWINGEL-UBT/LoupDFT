@@ -6,7 +6,10 @@
 
 namespace ldft {
 
-Arena::Arena(std::size_t bytes) : cap_(bytes) {
+Arena::Arena(std::size_t bytes) { reserve(bytes); }
+
+void Arena::reserve(std::size_t bytes) {
+  cap_ = bytes;
   LDFT_REQUIRE(bytes > 0, "arena of zero bytes");
   const char* chk = std::getenv("LOUPDFT_ARENA_CHECK");
   checked_ = chk && chk[0] && chk[0] != '0';
@@ -22,10 +25,33 @@ Arena::Arena(std::size_t bytes) : cap_(bytes) {
   base_ = static_cast<char*>(p);
 }
 
+// After synchronization. A device retained for its handles must never hold
+// the fit's workspace. Checked allocations keep their normal teardown path.
+bool Arena::discard() noexcept {
+  if (checked_) return false;
+  const auto status = gpuFree(base_);
+  base_ = nullptr;
+  cap_ = top_ = high_ = 0;
+  invalidate_tail();
+  return status == gpuSuccess;
+}
+
 Arena::~Arena() {
   for (auto& a : own_) gpuFree(a.second);
   if (empty_) gpuFree(empty_);
   if (base_) gpuFree(base_);
+}
+
+Arena::Tail Arena::borrow_tail(std::size_t bytes, Priority priority, Mark floor) {
+  const bool primary = priority == Priority::Primary;
+  const auto end = !primary && primary_.start < cap_ ? primary_.start : cap_;
+  if (checked_ || !bytes || bytes > end) return {};
+  const std::size_t start = (end - bytes) & ~std::size_t(255);
+  if (start < top_ || start < floor) return {};
+  if (primary && start < primary_.start) secondary_.invalidate();
+  auto& region = primary ? primary_ : secondary_;
+  region.start = start;
+  return {base_ + start, ++region.generation, priority};
 }
 
 void* Arena::alloc_bytes(std::size_t bytes, std::size_t align) {
@@ -35,6 +61,8 @@ void* Arena::alloc_bytes(std::size_t bytes, std::size_t align) {
                                                                       << (cap_ >> 20) << " MiB (a request of "
                                                                       << bytes << " bytes)");
   top_ = start + bytes;
+  if (top_ > secondary_.start) secondary_.invalidate();
+  if (top_ > primary_.start) primary_.invalidate();
   if (top_ > high_) high_ = top_;
   if (!checked_) return base_ + start;
   // gpuMalloc aligns to 256 bytes; a larger alignment is not asked for in the engine

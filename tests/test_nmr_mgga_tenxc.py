@@ -322,3 +322,101 @@ def test_correlated_tenxc_v4_giao_gauge_invariance_and_physics(monkeypatch):
             r_ti = _mp2_response(b0, b1, tx0.mo_energy[2:nocc], tx0.mo_energy[nocc:], f_oo, f_vv, 0.5, 0.25, mem_budget_mb=0)
             for a_in, a_ti in zip(r_in, r_ti):
                 assert np.max(np.abs(a_in - a_ti)) < 1e-12
+
+
+def test_correlated_tenxc_gpu_giao_nuclei_matches_cpu_and_compact_rows(monkeypatch):
+    """Verify GPU fit_j.giao_nuclei matches CPU _atom_terms to <1e-8 ppm AND verify GPU vs CPU
+    correlated NMR kernels (giao_mo_tensor, giao_k_mat, gamma_lagrangian_nmr) on compact screened
+    DF rows (row_index_ != nullptr) using a separated H2O dimer."""
+    from pyscf import gto
+    from loupdft.tenxc import TenXC
+    from loupdft.tenxc_nmr import giao_shielding_correlated
+
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
+    monkeypatch.setenv("LOUPDFT_CPHF_F32", "0")
+
+    # Separated H2O dimer triggers screened compact B rows (sparse_bytes < dense_bytes)
+    dimer = (
+        "O 0.0 0.0 0.0; H 0.757 0.586 0.0; H -0.757 0.586 0.0; "
+        "O 0.0 0.0 18.0; H 0.757 0.586 18.0; H -0.757 0.586 18.0"
+    )
+    mol = gto.M(atom=dimer, basis="def2-svp", verbose=0)
+    tx = TenXC.v4(mol, auxbasis=AUX, auxbasis_corr=None, grid_level=3,
+                  conv_tol=1e-12, conv_tol_grad=1e-9, single_switch=None)
+    tx.kernel()
+    assert tx.converged
+    assert tx.fit_j.sparse_bytes < tx.fit_j.dense_bytes, "expected compact screened rows on separated dimer"
+
+    monkeypatch.setenv("LOUPDFT_NMR_GPU_CORR", "1")
+    s_gpu, p_gpu = tx.giao_shielding(correlated=True, tol=1e-9, return_parts=True)
+
+    # Verify GPU correlated kernels (giao_mo_tensor, giao_k_mat, gamma_lagrangian_nmr, drpa/mp2)
+    # on compact screened rows match the CPU NumPy reference to <1e-6 ppm.
+    monkeypatch.setenv("LOUPDFT_NMR_GPU_CORR", "0")
+    s_ref, p_ref = tx.giao_shielding(correlated=True, tol=1e-9, return_parts=True)
+    assert np.max(np.abs(s_gpu - s_ref)) < 1e-6, np.max(np.abs(s_gpu - s_ref))
+    assert np.max(np.abs(p_gpu["corr"] - p_ref["corr"])) < 1e-6, np.max(np.abs(p_gpu["corr"] - p_ref["corr"]))
+
+    # Compare GPU fit_j.giao_nuclei against CPU _atom_terms fallback by masking giao_nuclei
+    monkeypatch.setenv("LOUPDFT_NMR_GPU_CORR", "1")
+
+    class _NoGpuNuclei:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            if name == "giao_nuclei":
+                raise AttributeError(name)
+            return getattr(self._inner, name)
+
+    orig_fit = tx.fit_j
+    try:
+        tx.fit_j = _NoGpuNuclei(orig_fit)
+        s_cpu, p_cpu = giao_shielding_correlated(tx, tol=1e-9, return_parts=True)
+    finally:
+        tx.fit_j = orig_fit
+
+    assert np.max(np.abs(s_gpu - s_cpu)) < 1e-8
+    assert np.max(np.abs(p_gpu["gks"] - p_cpu["gks"])) < 1e-8
+    assert np.max(np.abs(p_gpu["corr"] - p_cpu["corr"])) < 1e-8
+
+
+def test_mgpu_virtual_cr2scan0_and_tenxc_response(monkeypatch):
+    """Virtual 2-card peer mode (gpus='0,0') matches single-GPU for NativeRKS(xc='c-r2scan0')
+    resident SCF + Dobson c-mGGA GIAO NMR and for TenXC response_gpus frequency partitioning."""
+    from pyscf import gto
+    from loupdft.gto_scf import NativeRKS
+    from loupdft.molecular_nmr import giao_shielding
+    from loupdft.tenxc import TenXC
+
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
+    monkeypatch.setenv("LOUPDFT_CPHF_F32", "0")
+
+    mol = gto.M(atom=WATER, basis="def2-svp", verbose=0)
+    mf1 = NativeRKS(mol, xc="c-r2scan0", auxbasis=AUX, grid_level=3, gpus=[],
+                    conv_tol=1e-12, conv_tol_grad=1e-9, single_switch=None)
+    e1 = mf1.kernel()
+    assert mf1.converged and mf1.resident_scf
+    s1 = giao_shielding(mf1, tol=1e-9)
+
+    mf2 = NativeRKS(mol, xc="c-r2scan0", auxbasis=AUX, grid_level=3, gpus="0,0",
+                    conv_tol=1e-12, conv_tol_grad=1e-9, single_switch=None)
+    e2 = mf2.kernel()
+    assert mf2.converged and mf2.resident_scf
+    s2 = giao_shielding(mf2, tol=1e-9)
+
+    assert abs(e2 - e1) < 1e-10, abs(e2 - e1)
+    assert np.max(np.abs(s2 - s1)) < 1e-7, np.max(np.abs(s2 - s1))
+
+    # TenXC response_gpus='0,0' virtual 2-rank frequency partitioning parity
+    tx1 = TenXC(mol, auxbasis=AUX, grid_level=3, nomega=8, conv_tol=1e-11, conv_tol_grad=1e-8,
+                single_switch=None)
+    et1 = tx1.kernel()
+    tx2 = TenXC(mol, auxbasis=AUX, grid_level=3, nomega=8, conv_tol=1e-11, conv_tol_grad=1e-8,
+                single_switch=None, response_gpus="0,0")
+    et2 = tx2.kernel()
+    assert tx1.converged and tx2.converged
+    assert abs(et2 - et1) < 1e-10, abs(et2 - et1)
+    assert abs(tx2.e_c_drpa - tx1.e_c_drpa) < 1e-10
+    assert len(tx2.response_layout["rpa"]["ranks"]) == 2
+    assert sum(r["count"] for r in tx2.response_layout["rpa"]["ranks"]) == 8

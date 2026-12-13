@@ -20,11 +20,14 @@ import util
 
 G2 = os.environ.get("LOUPDFT_TEST_GPUS2", "0,0")
 G3 = os.environ.get("LOUPDFT_TEST_GPUS3", "0,0,0")
+G4 = os.environ.get("LOUPDFT_TEST_GPUS4", os.environ.get("LOUPDFT_TEST_GPUS3", "0,0,0,0"))
 TIGHT = dict(scf_etol=1e-12, scf_rtol=1e-10, scf_max_iter=120)
 
 CASES = {
     # norm-conserving, mixed-precision LOBPCG (the default), symmetry-reduced mesh, forces and stress
     "si_sym": (util.silicon(displace=0.02), dict(ecut=10.0, kmesh=(3, 3, 3), symmetry=True), {}),
+    # A rank owning just Gamma must not enter the Gamma-only force path and strand the other rank.
+    "si_gamma_shard": (util.silicon(displace=0.02), dict(ecut=10.0, kpts=[[0, 0, 0], [0.5, 0, 0]]), {}),
     # spin, smearing, the LDOS mixing's second density pass
     "si_spin_smeared": (util.silicon(), dict(ecut=10.0, kmesh=(2, 2, 2), nspin=2, smearing="gaussian", nbands=10),
                         {"smearing_width": 0.01, "start_mag:0": 0.3}),
@@ -229,6 +232,125 @@ def test_nmr_group_ultrasoft_and_paw(kind):
     _nmr_close(*out)
 
 
+@pytest.mark.parametrize("kind,gpus,k,tr", [
+    ("nc", G2, [0, 0, 0], True),
+    ("nc", G3, [0, 0, 0], False),
+    ("nc", G2, [1 / 6, 0, 1 / 6], True),
+    ("us", G3, [0, 0, 0], True),
+    ("paw", G2, [0, 0, 0], True),
+])
+def test_nmr_single_k_response_split(kind, gpus, k, tr):
+    """Compare every term to full complex SCF. Force row splitting during SCF:
+    a stray row collective in an independent perturbation would deadlock or mix axes."""
+    import test_nmr
+    files = ([test_nmr.gipaw_upf(el) for el in ("Si", "O")] if kind == "nc" else test_nmr._quartz_files(kind))
+    out = []
+    for extra in (dict(real_gamma=0), dict(gpus=gpus, gpu_split_rows=2, fft_batch=5)):
+        with System(test_nmr.CELL, files, test_nmr.ATOM_SPECIES, test_nmr.FRAC, 10.0, kpts=[k], xc="pbe_qe",
+                    ecut_rho={"nc": 40., "us": 100., "paw": 60.}[kind], nbands=28, nmr=1, **extra) as s:
+            assert s.scf(**TIGHT)["converged"]
+            assert s.get_i("real_gamma") == ("gpus" in extra and not any(k))
+            out.append(s.nmr(q=0.012, time_reversal=tr))
+    _nmr_close(*out)
+    many = out[1]
+    assert many["time_reversal"] == (tr and not any(k))
+    work = many["work"]
+    assert len(work) == len(gpus.split(","))
+    assert [w["zero_rhs"] for w in work] == [72 // len(work)] * len(work)
+    shifts = [w["shifted_k"] for w in work]
+    assert sum(shifts) == (3 if many["time_reversal"] else 6)
+    assert max(shifts) - min(shifts) <= 1
+
+
+def test_nmr_independent_axes_shape():
+    """When each rank owns one q=0 direction the shape term still has to
+    cancel the shifted susceptibility to 1e-3 ppm after division by q²."""
+    import test_nmr
+    files = [test_nmr.gipaw_upf(el) for el in ("Si", "O")]
+    out = []
+    for kw in (dict(nmr_eig=0), dict(gpus=G3, nmr_eig=2)):
+        with System(test_nmr.CELL, files, test_nmr.ATOM_SPECIES, test_nmr.FRAC, 10.0, kpts=[[0, 0, 0]],
+                    xc="pbe_qe", nbands=28, nmr=1, **kw) as s:
+            assert s.scf(scf_etol=1e-11, scf_rtol=1e-9, scf_max_iter=120)["converged"]
+            out.append(s.nmr())
+    _nmr_close(*out)
+
+
+@pytest.mark.parametrize("kind,gpus", [("nc", G4), ("us", G4), ("paw", G4)])
+def test_nmr_shared_eigen_corrections(kind, gpus):
+    """The otherwise idle rank must solve actual correction columns. Check the occupied
+    subspace indirectly through all shielding terms against independent complex LOBPCG."""
+    import test_nmr
+    files = ([test_nmr.gipaw_upf(el) for el in ("Si", "O")] if kind == "nc" else test_nmr._quartz_files(kind))
+    out = []
+    for kw in (dict(nmr_eig=0, real_gamma=0), dict(nmr_eig=2, gpus=gpus, gpu_split_rows=2, fft_batch=5)):
+        with System(test_nmr.CELL, files, test_nmr.ATOM_SPECIES, test_nmr.FRAC, 10.0, kpts=[[0, 0, 0]],
+                    xc="pbe_qe", ecut_rho={"nc": 40., "us": 100., "paw": 60.}[kind], nbands=28, nmr=1, **kw) as s:
+            assert s.scf(**TIGHT)["converged"]
+            out.append(s.nmr(q=0.012, eig_tol=2e-9))
+    ref, group = out
+    _nmr_close(ref, group)
+    assert group["eig_residual"] <= 2e-9
+    assert ref["work"][0]["eig_rhs"] == 0
+    work = group["work"]
+    assert sum(w["shifted_k"] for w in work) == sum(w["eig_newton"] for w in work) == 3
+    assert all(w["eig_rhs"] >= 72 // len(work) for w in work)
+    if len(work) == 4:
+        assert work[0]["shifted_k"] == 0 and work[0]["eig_rhs"] == 18
+
+
+def test_nmr_split_overlap_susceptibility():
+    """The q^-2 shape term is sensitive to the shifted solves as well as q=0.
+    Compare the split default to a tight, unsplit Sternheimer calculation."""
+    import test_nmr
+    out = []
+    for kw, tol in (({}, 1e-10), (dict(gpus=G4), 1e-7)):
+        with System(test_nmr.CELL, test_nmr._quartz_files("us"), test_nmr.ATOM_SPECIES, test_nmr.FRAC,
+                    15.0, ecut_rho=150.0, kpts=[[0, 0, 0]], xc="pbe_qe", nbands=28, nmr=1, **kw) as s:
+            assert s.scf(**TIGHT)["converged"]
+            out.append(s.nmr(cg_tol=tol))
+    assert out[0]["cg_residual"] <= 1e-10
+    _nmr_close(*out)
+
+
+@pytest.mark.slow
+def test_nmr_small_q_current():
+    """A tenfold smaller step amplifies roundoff in the bare current and
+    exposes any discontinuity between the Gamma and shifted velocities."""
+    import test_nmr
+    files = [test_nmr.gipaw_upf(el) for el in ("Si", "O")]
+    out = []
+    for kw in ({}, dict(gpus=G4)):
+        with System(test_nmr.CELL, files, test_nmr.ATOM_SPECIES, test_nmr.FRAC, 25.0,
+                    kpts=[[0, 0, 0]], xc="pbe_qe", nbands=28, nmr=1, **kw) as s:
+            assert s.scf(scf_etol=1e-10, scf_rtol=1e-8, scf_max_iter=110)["converged"]
+            out.append(s.nmr(q=0.001, cg_tol=1e-10))
+            if not kw:
+                np.testing.assert_allclose(out[0]["shape"], s.nmr(q=0.01, cg_tol=1e-10)["shape"], atol=0.02)
+    _nmr_close(*out)
+
+
+def test_nmr_shared_reconstruction_changes():
+    """Changing projector or extending the q grid must not reuse stale reconstruction data."""
+    import test_nmr
+    files = [test_nmr.gipaw_upf(el) for el in ("Si", "O")]
+    options = [("smooth", 0.01), ("smooth", 0.025), ("step", 0.025), ("smooth", 0.01)]
+    for cache in (0, 1):
+        with System(test_nmr.CELL, files, test_nmr.ATOM_SPECIES, test_nmr.FRAC, 10.0, kpts=[[0, 0, 0]],
+                    xc="pbe_qe", nbands=28, nmr=1, gpus=G2, table_cache=cache) as s:
+            assert s.scf(**TIGHT)["converged"]
+            if not cache:
+                reference = [s.nmr(projector=p, q=q) for p, q in options]
+                assert np.max(np.abs(reference[1]["dia"] - reference[2]["dia"])) > 1e-3
+                continue
+            for (p, q), ref in zip(options, reference):
+                _nmr_close(ref, s.nmr(projector=p, q=q))
+            for q in (0.0, -0.01, np.inf, np.nan, 1e30):
+                with pytest.raises(LoupDFTError, match="NMR: q"):
+                    s.nmr(q=q)
+            _nmr_close(reference[0], s.nmr())
+
+
 # ---- one k-point, the bands split (stage B): every GPU holds all of it, the transforms are divided ----
 
 def _gamma(case):
@@ -244,6 +366,7 @@ def _gamma(case):
 BAND_CASES = {
     # real wavefunctions on the half sphere (two bands to a transform), mixed-precision LOBPCG
     "sio_real": ("sio", dict(gpu_split_rows=2)),
+    "sio_real_double": ("sio", dict(precision="double", gpu_split_rows=2)),
     # complex wavefunctions at Gamma
     "sio_complex": ("sio", dict(real_gamma=0, gpu_split_rows=2)),
     # spin: two channels per band range
@@ -286,8 +409,10 @@ def test_band_split_engages_gram_and_rotation_splits():
         prof_on = s.profile()
     assert "wave_gemm: split gram" in prof_on
     assert "wave_gemm: split rotate" in prof_on
+    assert "wave_gemm: split rotate partial" in prof_on
     with System(**geometry, **build, gpus=G2, gpu_split_rows=0, profile=1) as s:
         s.scf(**TIGHT)
         prof_off = s.profile()
     assert "wave_gemm: split gram" not in prof_off
     assert "wave_gemm: split rotate" not in prof_off
+    assert "wave_gemm: split rotate partial" not in prof_off

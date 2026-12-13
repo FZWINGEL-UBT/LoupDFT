@@ -181,7 +181,7 @@ Consumer and workstation GPUs (e.g., RTX 4000 Ada: `0.4 TF/s` FP64 vs. `211 TOP/
     - **Default policy:** Enabled automatically on CUDA GPUs where `fp64_ratio() >= 16` for GEMMs with $m n k \ge 2^{24}$ and $m, n, k \ge 16$ (chunking contracted lengths $k > 12288$ to prevent `int32` overflow). Override with `LOUPDFT_OZAKI=0` (off) or `LOUPDFT_OZAKI=1` (force on). Disabled on ROCm/HIP.
     - **Measured effect on RTX 4000 Ada (`murphy`):** Cuts caffeine `vxc_giao` from `1.29 s` to `0.56 s` and GIAO $K^{(1)}$ contraction from `0.49 s` to `0.17 s`, with errors $\sim 10^{-15}$ relative to $\max|A_{i\cdot}|\max|B_{\cdot j}|k$.
 - **Optional cuBLAS FP64 fixed-point emulation (`LOUPDFT_GTO_GEMM_EMU=mode,bits`):** Exposes cuBLAS's native fixed-point emulation on `ldft_gto` devices (mode `3` runs calibration at handle creation). On GTO `fit_W` products this gave no speedup on Ada, which is why `gemm_f64` defaults to LoupDFT's own Ozaki-I path instead.
-- **Task-level FP32 controls:** `single_switch` in `NativeRKS` (incremental SCF), `LOUPDFT_GIAO_F32` (default `1`, FP32 $K^{(1)}$ contraction), `LOUPDFT_CPHF_F32` (default `1`, FP32 CPHF exchange), and `ozaki_slices=-1` / `rpa_f32=True` for in-core [TenXC](../tenxc.md) RPA responses.
+- **Task-level FP32 controls:** `single_switch` in `NativeRKS` (incremental SCF), `LOUPDFT_GIAO_F32` (default `1`, FP32 $K^{(1)}$ contraction), `LOUPDFT_CPHF_F32` (defaults to `0` for CPHF tolerances below `1e-9`, otherwise `1`), and `ozaki_slices=-1` / `rpa_f32=True` for in-core [TenXC](../tenxc.md) RPA responses.
 
 See [Environment Variables](../reference/environment.md) for the complete list of `LOUPDFT_GTO_*`, `LOUPDFT_COSX_*`, and `LOUPDFT_OZAKI*` controls.
 
@@ -383,7 +383,7 @@ On MMFF alanine at PBE0/`pcSseg-2` (`fmax=0.001 eV/A`, BFGS, `leeloo` shared RTX
 | `xc` | `"pbe0"` | `"hf"`, `"lda"` / `"lda,pw_mod"`, `"pbe"` / `"pbe,pbe"`, `"pbe0"` |
 | `auxbasis` | `"def2-universal-jkfit"` | PySCF auxiliary basis name/dict, or `"etb"` (`df.aug_etb`) |
 | `grid_level` | `3` | PySCF Becke grid level (0–9) |
-| `conv_tol`, `conv_tol_grad` | `1e-10`, $\sqrt{\text{conv\_tol}}$ | Energy change ($E_h$) and max $\lvert FDS - SDF \rvert$ convergence thresholds |
+| `conv_tol`, `conv_tol_grad` | `1e-10`, $\sqrt{\text{conv\_tol}}$ | Energy change ($E_h$) and residual thresholds. RKS uses max $\lvert FDS - SDF \rvert$; `NativeUKS` requires the Frobenius norm across both spin residuals to pass. |
 | `max_cycle` | `100` | Maximum SCF iterations |
 | `coarse_grid_level`, `coarse_switch` | `None`, `1e-4` | Coarse early-cycle grid level and commutator threshold to switch to `grid_level` |
 | `single_switch` | `None` | If set (e.g. `1e-4`), run early cycles with FP32 $K$/XC, then FP64 reference + FP32 incremental updates |

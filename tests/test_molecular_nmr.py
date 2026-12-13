@@ -42,6 +42,22 @@ def test_giao_water_matches_pyscf(xc):
     np.testing.assert_allclose(sigma, ref.kernel(), atol=1e-4)
 
 
+def test_giao_displaced_molecule_atomic_terms():
+    # The two pieces of the diamagnetic operator are not symmetric separately.
+    from pyscf import gto
+    from loupdft.molecular_nmr import _atom_terms
+
+    mol = gto.M(atom="O 4.2 -.3 .5; H 4.014 .33 .7; H 3.9 -1.02 .1", basis="cc-pvtz", verbose=0)
+    co = np.random.default_rng(15).normal(size=(mol.nao, mol.nelectron // 2))
+    dm = co @ co.T
+    dia, op = _atom_terms(mol, dm)
+    ds, ps = _atom_terms(mol, dm, symmetry=True)
+    np.testing.assert_allclose(ds, dia, atol=1e-10, rtol=0)
+    np.testing.assert_allclose(ps, op, atol=1e-11, rtol=0)
+    streamed, _ = _atom_terms(mol, dm, keep_h01=False, symmetry=True)
+    np.testing.assert_allclose(streamed, dia, atol=1e-10, rtol=0)
+
+
 def test_giao_density_fitted_two_electron_terms():
     """giao_2e="df" (the GIAO derivative J and K from three-centre integrals over the raised basis) against the
     exact four-centre libcint terms: methanol-like CH3OH, cc-pVDZ / cc-pVDZ-jkfit, PBE0."""
@@ -133,6 +149,83 @@ def test_giao_zero_rhs_axis_and_hf(kind, atom, basis):
     ref.cphf = True
     ref.conv_tol = 1e-11
     np.testing.assert_allclose(sigma, ref.kernel(), atol=1e-4)
+
+
+@pytest.mark.parametrize("smallest", [5e-8, 1.5e-7, 1e-4])
+def test_shielding_auxbasis_near_dependence(smallest):
+    from pyscf import gto
+    from loupdft.molecular_nmr import _shielding_auxbasis
+
+    # Two normalized s Gaussians: eigenvalues 1 +/- exp(-R^2/2).
+    distance = np.sqrt(-2 * np.log1p(-smallest))
+    mol = gto.M(atom=[("H", (0, 0, 0)), ("H", (0, 0, distance))], unit="Bohr",
+                basis={"H": [[0, [1., 1.]]]}, verbose=0)
+    fixed = "def2-universal-jkfit"
+    if smallest < 1e-7:
+        with pytest.warns(UserWarning, match="near-linearly-dependent"):
+            assert _shielding_auxbasis(mol, fixed) == "etb"
+    else:
+        assert _shielding_auxbasis(mol, fixed) == fixed
+
+
+@pytest.mark.parametrize("atom", ["C1 0 0 0; O 0 0 1.14", "Na 0 0 0; Cl 0 0 2.4", "Fe 0 0 0"])
+def test_projected_occupied_minao_density(atom):
+    from pyscf import gto, scf
+    from loupdft.gto_scf import _project_minao
+
+    mol = gto.M(atom=atom, basis="def2-svp", verbose=0)
+    x = _project_minao(mol)
+    np.testing.assert_allclose(x @ x.T, scf.hf.init_guess_by_minao(mol), atol=1e-10, rtol=1e-10)
+
+
+def test_auxiliary_shells_are_independent_of_geometry_and_edits():
+    from pyscf import df, gto
+    from loupdft.gto_scf import _make_auxmol
+
+    name = "def2-universal-jkfit"
+    for distance in (0.85, 1.24):
+        mol = gto.M(atom=f"O 0 0 0; H1 0 .76 -.47; H2 0 -{distance} -.47", basis="cc-pvdz", verbose=0)
+        mol.set_common_origin((distance, .1, -.2))
+        ref = df.addons.make_auxmol(mol, name)
+        aux = _make_auxmol(mol, name)
+        assert aux.basis == ref.basis and aux._basis == ref._basis
+        for field in ("_atm", "_bas", "_env"):
+            np.testing.assert_array_equal(getattr(aux, field), getattr(ref, field))
+        aux._basis["O"][0][1][0] = 0
+
+
+def test_local_auxiliary_file_overrides_packaged_name(tmp_path, monkeypatch):
+    from pyscf import gto
+    from loupdft.gto_scf import _make_auxmol
+
+    monkeypatch.chdir(tmp_path)
+    name = "def2-universal-jkfit"
+    mol = gto.M(atom="H 0 0 0; H 0 0 1", basis="sto-3g", verbose=0)
+    assert _make_auxmol(mol, name).nao > 2
+    (tmp_path / name).write_text("#BASIS SET\nH S\n  1.25 1.0\nEND\n")
+    aux = _make_auxmol(mol, name)
+    assert aux.nao == 2
+    np.testing.assert_array_equal(aux.bas_exp(0), [1.25])
+
+
+def test_minao_reuses_atoms_not_geometry():
+    from pyscf import gto, scf
+    from loupdft.gto_scf import _project_minao
+
+    for distance in (0.85, 1.24):
+        mol = gto.M(atom=f"O 0 0 0; H1 0 .76 -.47; H2 0 -{distance} -.47", basis="cc-pvdz", verbose=0)
+        x = _project_minao(mol)
+        np.testing.assert_allclose(x @ x.T, scf.hf.init_guess_by_minao(mol), atol=1e-10, rtol=1e-10)
+
+
+def test_minao_retains_pyscf_overlap_cutoff():
+    from pyscf import gto
+    from loupdft.gto_scf import _project_minao
+
+    # The antisymmetric mode falls below the projection cutoff even
+    # though the unshifted AO overlap admits a Cholesky factorization.
+    mol = gto.M(atom="H 0 0 0; H 0 0 0.0005", unit="Bohr", basis="cc-pvdz", verbose=0)
+    assert _project_minao(mol) is None
 
 
 def test_giao_ecp_and_open_shell():

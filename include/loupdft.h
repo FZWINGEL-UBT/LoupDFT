@@ -34,8 +34,9 @@ const char* ldft_host_lapack(void);
  * for the next system of a similar size in the process (up to eight of them, at most an eighth of the GPU's
  * memory; LOUPDFT_DEVICE_POOL=0 in the environment turns this off): building a system of a few atoms takes
  * 3-6 ms instead of 9-15, and freeing it no longer waits for the GPU. The results are those of a new device.
- * ldft_release_cached_devices frees the kept ones and returns their number; ldft_cached_devices: their
- * number. (Integer cached_fft_plans of a system: the plans waiting on its device.) */
+ * One idle NCCL/RCCL group can also be reused in the same GPU order. ldft_release_cached_devices frees
+ * both caches; its return value and ldft_cached_devices count devices only. (Integer cached_fft_plans
+ * of a system: the plans waiting on its device.) */
 int ldft_release_cached_devices(void);
 int ldft_cached_devices(void);
 
@@ -140,15 +141,20 @@ int ldft_system_set_basis_cell(ldft_system* s, const double* cell);
 int ldft_system_forces(ldft_system* s);
 /* Either of them alone (non-zero: compute). */
 int ldft_system_derivatives(ldft_system* s, int forces, int stress);
-/* NMR shielding tensors (GIPAW, norm-conserving, one spin; a full k-mesh or a symmetric
- * wedge, whose tensors are symmetrised) of the last SCF state. Arrays:
+/* GIPAW shielding tensors (norm-conserving, ultrasoft or PAW, one spin; Gamma, a full mesh or
+ * a symmetric wedge) of the last SCF state. Arrays:
+ * nmr_work [ngpu][2] (int64, q=0 velocity right-hand sides and nonzero (k,q) pairs per rank),
+ * nmr_eig_work [ngpu][2] (int64, projected eigen-correction columns and accepted Newton solves per rank),
  * nmr_total/bare/para/dia [natoms][3][3] ppm, nmr_core [natoms], nmr_fsum/chi_pgv/chi_vgv/shape [3][3],
  * nmr_stats [12] (CG steps, CG residual, eigensolver residual, seconds in k+q eigensolves, CG, current, rest,
  * eigensolver steps, 1 if the shifted passes started from the q = 0 response, k-points per pass, 1 if time reversal
  * halved the passes, mixed-precision refinement rounds). q in
  * 1/Bohr, projector "smooth" (default), "step" or
  * "single" (one projector per channel; the last two for tests of the reconstruction); time_reversal: only the
- * +q passes when the k-set allows (results unchanged); eig_tol: residual of the k+q states (0: 1e-8). */
+ * +q passes when the k-set allows (results unchanged); eig_tol: residual of the k+q states (0: 1e-8).
+ * Build key nmr_eig: 0 LOBPCG, 1 (default) correct each shifted subspace on its owner, 2 share the
+ * first correction across ranks where possible (single k, time reversal, at least three ranks).
+ * Corrections require a mixed-precision warm start and fall back to LOBPCG on nonconvergence. */
 int ldft_system_nmr(ldft_system* s, double q, const char* projector, double cg_tol, int time_reversal,
                     double eig_tol);
 

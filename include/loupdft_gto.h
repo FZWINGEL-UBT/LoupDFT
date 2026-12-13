@@ -13,6 +13,17 @@ extern "C" {
 
 typedef struct ldft_gto ldft_gto;
 
+/* As for the dense-transform constructors below, but pass a concatenation of
+ * row-major ncart(l) x (2l+1) blocks for l=0 through the highest l, including
+ * unused intermediate l. Pass NULL for a Cartesian identity on either basis.
+ * gpus: empty/current, a single ordinal or a list as for create_mgpu.
+ * Only single-device fits support range separation or local fitting. */
+int ldft_gto_create_blocks(int nshell, const int* si, const double* sd, const double* e, const double* c,
+                           const double* blocks, int nao, int nauxshell, const int* ai, const double* ad,
+                           const double* ae, const double* ac, const double* aux_blocks, int naux,
+                           const char* gpus, double arena_gib, double omega, int local, double rdom_bohr,
+                           double pair_cut, double lindep, ldft_gto** out);
+
 int ldft_gto_create(int nshell, const int* shell_int, const double* shell_dbl, const double* exps,
                     const double* coefs, const double* c2s, int nao, int nauxshell, const int* aux_int,
                     const double* aux_dbl, const double* aux_exps, const double* aux_coefs, const double* aux_c2s,
@@ -35,7 +46,9 @@ int ldft_gto_create_rs_on(int gpu, int nshell, const int* shell_int, const doubl
                           const double* aux_dbl, const double* aux_exps, const double* aux_coefs, const double* aux_c2s,
                           int naux, double omega, double arena_gib, ldft_gto** out);
 /* Multi-GPU full Coulomb dense DF + distributed XC grid + distributed COSX (PLAN.md section 15.1, stage D).
- * gpus: comma-separated GPU ordinals (e.g. "0,1,2,3" or "0,0" for single-card peer testing). */
+ * gpus: comma-separated GPU ordinals (e.g. "0,1,2,3" or "0,0" for single-card peer testing).
+ * NCCL/RCCL setup can overlap the metric. The backend query or first device collective
+ * waits for completion and reports any asynchronous initialization error. */
 int ldft_gto_create_mgpu(int nshell, const int* shell_int, const double* shell_dbl, const double* exps,
                          const double* coefs, const double* c2s, int nao, int nauxshell, const int* aux_int,
                          const double* aux_dbl, const double* aux_exps, const double* aux_coefs,
@@ -52,6 +65,20 @@ int ldft_gto_rank_layout(ldft_gto* g, int rank, int* gpu, int* fitted, int* raw,
 void ldft_gto_free(ldft_gto* g);
 /* The auxiliary metric (P|Q), naux x naux. */
 int ldft_gto_metric(ldft_gto* g, double* out);
+/* Dense DF: always return the metric. Only when accepted=1 is w the row-major inverse lower Cholesky factor. */
+int ldft_gto_metric_cholesky(ldft_gto* g, double* out, double* w, double lindep, int* accepted);
+/* Fresh dense fit: build B with the device inverse Cholesky factor. All three build_cholesky
+   calls accept NULL out to skip the raw metric download; ldft_gto_metric can regenerate it.
+   If accepted=0 no B was built: supply a spectral factor to ldft_gto_build_df. */
+int ldft_gto_build_cholesky(ldft_gto* g, double* out, double lindep, int* accepted);
+/* Distributed shielding only. Same Cholesky contract, with prepared=1 if all cards
+   could retain the Cartesian dipoles for the first magnetic J/K contraction. */
+int ldft_gto_build_cholesky_giao(ldft_gto* g, double* out, double lindep, int* accepted, int* prepared);
+/* Distributed point-charge shielding: evaluate the eight ldft_gto_core_giao
+   matrices while factoring the metric. Core output is valid even if accepted=0.
+   Pass NULL for prepared to omit the optional Cartesian dipole cache. */
+int ldft_gto_build_cholesky_core(ldft_gto* g, double* out, double lindep, int* accepted, int* prepared,
+                                int natm, const double* centres, const double* charges, double* core);
 /* B = W (Q|mn) with the fitting matrix W (naux x naux, row-major), e.g. the metric's inverse square root. */
 int ldft_gto_build_df(ldft_gto* g, const double* w);
 /* Builds the sparse local DF fit with fitting matrix W (W^T W = M^-1) and global metric M (both naux x naux). */
@@ -69,6 +96,24 @@ int ldft_gto_aux_j_from_coeffs(ldft_gto* g, const double* c_raw, const double* c
 /* F C = S C diag(w) for symmetric f and positive definite s (n x n) on the GPU (cuSOLVER / rocSOLVER sygvd):
  * w ascending, c the eigenvectors column-major (S-orthonormal). */
 int ldft_gto_eigh(ldft_gto* g, int n, const double* f, const double* s, double* w, double* c);
+/* Multi-GPU SCF: F D S - S D F on rank zero, D = 2 Co Co^T. F, symmetric S row-major;
+ * Co (nao x nocc), err (nao x nao) column-major. */
+int ldft_gto_scf_residual(ldft_gto* g, const double* f, const double* s, const double* co, int nocc, double* err);
+/* Resident in-core RKS. One solve per handle. Column-major guess (nao x ninit), symmetric H and S,
+ * xc = -1 (HF), 0 (LDA) or 1 (PBE family). tolerances = [energy, commutator, grid, single].
+ * Set grid to zero without a coarse phase. Loose coarse-grid starts can use TF32
+ * exchange products for the initial guess and at most eight coarse iterations.
+ * No AO matrices cross the host boundary between begin and end. */
+int ldft_gto_scf_begin(ldft_gto* g, int nocc, int history, int xc, double xs, double cs, double hybrid, int cosx,
+                       double enuc, const double* tolerances, const double* h, const double* s,
+                       const double* guess, int ninit, int single);
+/* mode: 0 full, 1 early FP32, 2 store reference, 3 incremental. out = [energy, residual max, electrons,
+ * decisions (1 switch grid, 2 establish reference, 4 converged)]. Re-evaluate after a phase switch. */
+int ldft_gto_scf_evaluate(ldft_gto* g, int mode, int coarse, double* out);
+int ldft_gto_scf_advance(ldft_gto* g, int restart, int extrapolate, double damping, double shift);
+/* Returns final canonical orbital energies, column-major coefficients and K seconds. Pass null eps to
+ * abandon an incomplete solve. Releases the SCF workspace in both cases. */
+int ldft_gto_scf_end(ldft_gto* g, double* eps, double* c, double* k_time);
 /* J around an exchange call (split mode: J on the host blocks the exchange stages, one bus pass): defer sets
  * *deferred (0: not split, call ldft_gto_coulomb instead), take returns J. */
 int ldft_gto_coulomb_defer(ldft_gto* g, const double* d, int* deferred);
@@ -110,9 +155,20 @@ int ldft_gto_set_exchange_right(ldft_gto* g, const double* y, int ncol);
 /* k_s = sum_P (B_P X_s)(B_P Y)^T for nset factors X_s (x: nao x (ncol nset), column-major, sets in order),
  * antisymmetrised (k_s - k_s^T) when anti; k: nset column-major nao x nao blocks. */
 int ldft_gto_exchange_right(ldft_gto* g, const double* x, int nset, int anti, double* k);
+/* Stored dense DF: K(X,Y) + K(X,Y)^T + K(X,X) for cached Y, FP32 products accumulated in FP64.
+ * X (nao x ncol) and k (nao x nao) column-major. */
+int ldft_gto_exchange_delta(ldft_gto* g, const double* x, double* k);
 /* The XC grid: points npoints x 4 (x, y, z, weight; Bohr), centres nao x 3 (each AO's atom). block: points per
  * batch (0: from the free memory). Replaces the previous grid (its memory is kept: set it once). */
 int ldft_gto_set_grid(ldft_gto* g, int npoints, const double* points, const double* centres, int block);
+/* Split host work from activation. order[npoints] depends on xyz, rank count and block, not weights. */
+int ldft_gto_grid_order(int npoints, const double* points, int ranks, int block, int* order);
+int ldft_gto_set_grid_ordered(ldft_gto* g, int npoints, const double* points, const double* centres, int block,
+                              const int* order);
+/* Original Becke weights from [x,y,z,quadrature volume], atom owners (-1 for padding),
+ * atom coordinates in Bohr and column-major size adjustments (1..128 atoms). */
+int ldft_gto_grid_weights(ldft_gto* g, int natm, const double* atoms, const double* radii, int npoints,
+                          const double* points, const int* owner, double* weights);
 /* V_xc[D] of a closed-shell density (kind 0 Slater + PW92, 1 PBE; exchange and correlation scaled), E_xc and
  * the grid's electron count. */
 // The density D = X Y^T (x, y: nao x ncol column-major; y may equal x; D symmetric).
@@ -192,6 +248,13 @@ int ldft_gto_vxc_giao_current_rhs_uks(ldft_gto* g, int kind, double x_scale, dou
  * using cached grid weights from vxc_giao_current_rhs* (spin: 0=RKS, 1=UKS alpha, 2=UKS beta). */
 int ldft_gto_vxc_current_kernel(ldft_gto* g, int spin, const double* x, int ncol, const double* l_pert,
                                 double* v_curr);
+/* Dense DF, orbital l <= 3. Host point nuclei: centres[natm,3] in Bohr, positive integral charges[natm].
+ * Row-major host out[8,nao,nao]: S, Hcore, three GIAO S1 and three GIAO H1 components (x,y,z). */
+int ldft_gto_core_giao(ldft_gto* g, int natm, const double* centres, const double* charges, double* out);
+/* Nuclear GIAO terms. centres[natm,3] in Bohr, zeta = 0 for point probes or the Gaussian exponent.
+ * Row-major dm[nao,nao], d1[3,nao,nao]; out[natm,2,3,3] (dia/para, field, moment) in atomic units. */
+int ldft_gto_giao_nuclei(ldft_gto* g, int natm, const double* centres, double zeta, const double* dm,
+                         const double* d1, double* out);
 /* GIAO J and K (each 3 x nao x nao, column-major blocks; vk antisymmetrised) of D = 2 Co Co^T (Co nao x nocc
  * column-major), centres nao x 3; the imaginary parts of the field derivatives up to the sign -1.
  * Supports range-separated omega > 0 and spectrally compressed stored on-device DF. */
@@ -212,6 +275,33 @@ int ldft_gto_mo_ov_tensor(ldft_gto* g, const double* cl, int nL, const double* c
  * Supports omega >= 0 and spectrally compressed stored dense DF. */
 int ldft_gto_giao_mo_tensor(ldft_gto* g, const double* cl, int nL, const double* cr, int nR, const double* centres,
                             double* out);
+/* Also cache B Co for subsequent CPHF exchange. Requires in-core, uncompressed DF. */
+int ldft_gto_giao_jk_cache(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres,
+                           double* vj, double* vk);
+/* In-core dense DF: contract fields with Co before reduction or download. Outputs are
+ * column-major nao x nocc blocks. XC: x = sqrt(2) Co, out = Vxc^(1) Co (3 blocks).
+ * J/K: D = 2 Co Co^T (formed on device if d is NULL), out = (-J^(1) + hybrid/2 K^(1)) Co,
+ * three blocks; caches B Co.
+ * Right: out = K[X Co^T] Co for each of nset blocks of X, using that same cache. */
+int ldft_gto_vxc_giao_project(ldft_gto* g, int kind, double xs, double cs, const double* x, int nocc, double* out);
+int ldft_gto_giao_jk_project(ldft_gto* g, const double* co, int nocc, const double* d, const double* centres,
+                             double hybrid, double* out);
+int ldft_gto_exchange_right_project(ldft_gto* g, const double* x, int nset, const double* co, int nocc, double* out);
+/* Cached B Co from the same orbitals. For three column-major nocc x nocc rotations L,
+ * return K[2 Co L Co^T] Co in three column-major nao x nocc blocks (FP64). */
+int ldft_gto_giao_occupied(ldft_gto* g, const double* co, int nocc, const double* rotation, double* out);
+/* Three-field CPHF with the occupied right factor already cached. C is column-major with occupied
+ * columns first, rhs and u are three column-major (nao-nocc) x nocc blocks. */
+int ldft_gto_cphf(ldft_gto* g, int nocc, const double* c, const double* energy, const double* rhs,
+                  double hybrid, double tol, int max_cycle, int single, int cosx, double* u,
+                  int* iterations, double* relative);
+/* Same solve followed by ldft_gto_giao_nuclei on device, without returning u.
+ * left = -Co S1_oo, row-major [3,nao,nocc]; D = 2 Co Co^T. timings[2] (optional)
+ * gives elapsed seconds for the response density and the nuclear contraction. */
+int ldft_gto_cphf_nuclei(ldft_gto* g, int nocc, const double* c, const double* energy, const double* rhs,
+                         double hybrid, double tol, int max_cycle, int single, int cosx, const double* left,
+                         int natm, const double* centres, double zeta, double* out, int* iterations,
+                         double* relative, double* timings);
 /* Seminumerical exact exchange (COSX / sn-K: Neese et al., Chem. Phys. 356, 98 (2009);
  * Izsak & Neese, J. Chem. Phys. 135, 144105 (2011); Helmich-Paris et al., J. Chem. Phys. 155, 104109 (2021)).
  * Builds the COSX grid (points: npoints x 4 [x, y, z, w], Bohr; block: points per chunk, 0 for default) and

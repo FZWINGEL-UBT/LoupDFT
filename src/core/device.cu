@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -78,13 +79,17 @@ DevicePool& device_pool() {
   return *p;
 }
 
-bool pool_enabled() {
+}  // namespace
+
+bool Device::pool_enabled() {
   static const bool on = [] {
     const char* v = std::getenv("LOUPDFT_DEVICE_POOL");
     return !(v && std::strcmp(v, "0") == 0);
   }();
   return on;
 }
+
+namespace {
 
 std::size_t gpu_memory(int id) {
   static std::mutex m;
@@ -100,7 +105,7 @@ std::size_t gpu_memory(int id) {
 
 }  // namespace
 
-Device* Device::acquire(std::size_t arena_bytes) {
+Device* Device::acquire(std::size_t arena_bytes, bool transient) {
   if (pool_enabled()) {
     int id = 0;
     LDFT_CUDA(gpuGetDevice(&id));
@@ -112,7 +117,7 @@ Device* Device::acquire(std::size_t arena_bytes) {
       auto best = p.free.end();
       for (auto it = p.free.begin(); it != p.free.end(); ++it) {
         const std::size_t cap = (*it)->arena_.capacity();
-        if ((*it)->id_ != id || cap < arena_bytes || cap > upper) continue;
+        if ((*it)->id_ != id || (transient ? cap != 0 : (cap < arena_bytes || cap > upper))) continue;
         if (best == p.free.end() || cap < (*best)->arena_.capacity()) best = it;
       }
       if (best != p.free.end()) {
@@ -122,14 +127,20 @@ Device* Device::acquire(std::size_t arena_bytes) {
       }
     }
     if (d) {
+      std::unique_ptr<Device> owner(d);
+      if (transient) {
+        d->arena_.reserve(arena_bytes);
+        d->reduce_buf_ = d->arena_.alloc<double>(static_cast<i64>(kReduceBlocks) * kReduceMaxK);
+        d->base_mark_ = d->arena_.mark();
+      }
       d->recycle();
-      return d;
+      return owner.release();
     }
   }
   return new Device(arena_bytes);
 }
 
-void Device::release(Device* d) {
+void Device::release(Device* d, bool transient) {
   if (!d) return;
   // (a pooled device goes to another system: no row split of this one's group, PLAN.md section 15)
   d->set_row_split(nullptr, 0, 0.0);
@@ -140,9 +151,14 @@ void Device::release(Device* d) {
       const std::lock_guard<std::mutex> lock(d->fft_lock_);
       own = d->fft_own_bytes_;
     }
+    // Do not hand on a failed stream, or a stale pointer into a released arena.
+    bool clean = gpuStreamSynchronize(d->stream_) == gpuSuccess;
+    if (clean && transient) {
+      clean = d->arena_.discard();
+      d->reduce_buf_ = nullptr;
+      d->base_mark_ = 0;
+    }
     const std::size_t total = gpu_memory(d->id_), cap = d->arena_.capacity() + own;
-    // only a device whose stream finished cleanly is handed on
-    const bool clean = gpuStreamSynchronize(d->stream_) == gpuSuccess;
     if (clean && total > 0 && cap <= total / 16) {
       DevicePool& p = device_pool();
       const std::lock_guard<std::mutex> lock(p.mutex);

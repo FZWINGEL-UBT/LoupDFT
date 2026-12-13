@@ -1,6 +1,6 @@
 # LoupDFT
 
-A plane-wave Kohn-Sham DFT engine that keeps the whole self-consistent cycle on one GPU. C++20 and CUDA,
+A plane-wave Kohn-Sham DFT engine that runs on one GPU or several GPUs in one node. C++20 and CUDA,
 built layer by layer from the blueprint in `Architecture.md.txt`; every operator was checked against an
 independent oracle before the layer above used it. `PLAN.md` is the build record: gates, measurements,
 deviations from the blueprint and what the oracles taught.
@@ -187,6 +187,107 @@ atoms = bulk("Si", "diamond", a=5.43)
 atoms.calc = LoupDFT(pseudopotentials={"Si": "Si_ONCV_PBE-1.1.upf"}, ecut=400.0, kpts=(4, 4, 4), xc="r2scan")
 print(atoms.get_potential_energy(), atoms.get_stress())
 ```
+
+### One calculation on several GPUs
+
+Pass `gpus="0,1"` to `System` and inspect `s.gpu_layout` for the communication backend and
+each GPU's share of the work. For a mesh, count **irreducible** k-points: each GPU needs at least
+one. With just one k-point the engine splits the bands instead and keeps the full wavefunctions
+on each GPU. Adding GPUs in this mode does not pool their memory. A Γ point in a larger mesh
+uses complex wavefunctions even when it is the only point assigned to its GPU.
+
+For crystal NMR, pass `nmr=1` when building the system, converge `s.scf()`, then call `s.nmr()`.
+A real Γ ground state is expanded for the response. With one k-point the GPUs share the zero-shift
+response, then take independent shifts: three with time reversal and six without it. A mesh instead
+divides the k-points. These paths require a closed-shell insulator with GIPAW data. Reuse the same
+`System` for repeated responses: all ranks share its host projector tables, even when
+`table_cache=0` requests a fresh build for each call.
+
+Start with three GPUs for Γ. On 27-atom quartz the repeated response took 86.7 ms on three
+A100s and 85.2 ms on four, excluding SCF. The default `System(..., nmr=1, nmr_eig=1)` corrects
+each shifted occupied subspace on its own GPU, checks the residual in double precision and
+falls back to LOBPCG (`nmr_eig=0`). With one k-point, time reversal and at least three GPUs,
+`nmr_eig=2` can split the first correction across all ranks. This cost more than it saved in
+the quartz comparison. Check `s.nmr()["work"]` in rank order: `zero_rhs` counts velocity
+columns, `shifted_k` nonzero (k,q) pairs, `eig_rhs` correction columns and `eig_newton` accepted
+shifted solves.
+
+Recompute earlier Γ-containing NMR results for species with nonlocal p projectors. The
+velocity at zero momentum was missing a finite contribution, which could give a spurious
+`1/q²` dependence in the shape correction. Reducing `cg_tol` alone cannot fix those results.
+
+For molecular SCF, `NativeRKS(..., gpus=[0, 1], fit_method="dense", k_method="df")`
+distributes the density fit; `mf.fit.gpu_layout` reports placement after the build.
+On **one or more GPUs**, an in-core dense fit now keeps the density,
+Fock matrix, DIIS history and orbitals on device by default. Check
+`mf.resident_scf` after `kernel()`. Set `LOUPDFT_GTO_RESIDENT_SCF=0`
+to keep iteration matrices on the host instead. A Python density hook,
+local exchange or `LOUPDFT_GTO_GPU_EIGH=0` also selects the host loop.
+
+For molecular GIAO shielding, pass `device="native", scf_options={"gpus": [0, 1]}`
+to `loupdft.molecular_nmr.shielding`. With in-core hybrid calculations the
+three field directions use GPU conjugate gradients by default on multiple
+GPUs and with resident SCF on one GPU. Set `LOUPDFT_GTO_GPU_CPHF=0` to use
+host iterations, or `1` to request device iterations independently of SCF.
+Check `parts["timings"]["cphf_gpu"]` from `giao_shielding(mf, return_parts=True)`.
+
+On four A100 SXM4 80 GB GPUs, dense PBE0 shielding took 1.17 s for
+Ala4/pcSseg-2 and 2.33 s for Ala8/pcSseg-1. Compared with the faster
+of two single-GPU runs, speedups were 1.87× and 1.93× on two cards,
+3.37× and 3.63× on four. Each calculation builds a fresh fit and grids
+and runs SCF through the final shielding tensor in a warm process.
+First-use device and communicator costs are extra. See `PLAN.md`
+§§15.21–37 for medians, accuracy and the effect of memory capacity.
+
+The FP32 exchange and grid orbital caches use otherwise idle workspace
+when possible. This avoided separate allocations totaling 9.08 and
+12.76 GiB across the four GPUs. Other work can reclaim the space
+without changing exchange or grid precision.
+
+Eligible in-core NMR fits no longer download the full auxiliary metric
+during setup. Reading `mf.fit.metric` still returns the full matrix;
+the first access computes and caches it if needed.
+
+Distributed NMR can retain the magnetic three-centre integrals from
+eligible Cholesky fits with `LOUPDFT_GTO_FUSE_GIAO=1`. This is off by
+default: it saved little time and required about 9 GiB extra per GPU on
+Ala4. If any rank lacks space, the integrals are recomputed as usual.
+
+Large native hybrid calculations use a short tensor-core predictor on
+eligible NVIDIA GPUs. With guarded occupied solves, the predictor damps
+a large first coarse step before the DIIS history has a second sample.
+`LOUPDFT_GTO_SCF_TF32=0` disables the predictor for the coarse
+SCF stage; `LOUPDFT_CPHF_TF32=0` disables it for the response. Neither
+changes the convergence thresholds. Set `LOUPDFT_GTO_RECYCLE=0` to request
+full diagonalization at every step instead of guarded occupied solves.
+
+The response solver recomputes the residual after the TF32 predictor.
+On GPUs with fast double precision it uses FP64 for that exchange.
+After FP64 replacement, a TF32-enabled solve can also use tensor cores
+for late correction products when all three relative residuals fall
+below ten times the requested tolerance. `LOUPDFT_CPHF_TF32=0` disables
+both uses. On slow-FP64 GPUs the default FP32 exchange can leave a larger residual
+than the CG estimate. Use `LOUPDFT_CPHF_F32=0` for FP64 exchange in
+the right-hand side and residual, and `LOUPDFT_CPHF_TF32=1` alongside
+it to keep the TF32 predictor on supported NVIDIA GPUs.
+
+Set `LOUPDFT_NCCL=1` to require NCCL (RCCL on AMD) or `LOUPDFT_NCCL=0` to use peer copies.
+For repeated calculations, release the previous system or fit and keep the same GPU
+order in the same process. LoupDFT keeps at most one idle communicator group by
+default. Live systems never share it. `loupdft.release_cached_devices()` frees it
+along with idle devices. Set `LOUPDFT_DEVICE_POOL=0` before startup to disable both caches.
+
+Molecular fits can overlap new communicator setup with integral work. The benchmarks
+below explicitly clear caches between solves, so they measure fresh groups, not reuse.
+Measure the actual system: setup and communication can outweigh the savings. For example:
+
+    PYTHONPATH="$PWD:$PWD/tests" python tools/mgpu_bench.py run.json --gpus 1,2,4 --cases si216_gamma,si64_k,quartz_nmr
+    PYTHONPATH="$PWD:$PWD/tests" python tools/mgpu_bench.py nmr.json --gpus 1,2,3 --cases quartz_gamma_nmr,quartz_nmr
+
+    PYTHONPATH="$PWD:$PWD/tests" python tools/mgpu_bench.py molecular.json --gpus 1,2,4 --cases ala4_df
+
+See `PLAN.md` §§15.4–15.17 for measurements and accuracy checks, including repeated solves,
+resident SCF and dense exact exchange on one and four GPUs.
 
 ### Cold r²SCAN starts on displaced Si216
 

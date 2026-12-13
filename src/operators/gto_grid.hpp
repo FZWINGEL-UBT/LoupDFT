@@ -14,6 +14,8 @@
 #pragma once
 
 #include <array>
+#include <span>
+#include <utility>
 #include <vector>
 
 #include "core/device.hpp"
@@ -49,13 +51,21 @@ struct GtoXc {
   double omega = 0.0;  // range-separation parameter mu (bohr^-1) for kGtoSr*
 };
 
+// Host-only spatial split. Order maps sorted positions to the caller's indices.
+// A prepared order skips the geometric work; bisection lengths depend only on n and block.
+std::vector<std::pair<int, int>> grid_chunks(int n, int ranks, int block, const double* points, int* order);
+void becke_weights(Device& dev, int natm, const double* atoms, const double* radii, int n,
+                   const double* points, const int* owner, double* weights);
+
 class GtoGrid {
  public:
-  // shells: Cartesian shells (cart offsets set), c2s ncart x nao row-major; centres: nao x 3 (the AOs' atoms);
-  // points: npoints x 4 (x, y, z, w); block: the chunk size (0: 4096).
+  // Cartesian shell offsets set; borrow the fit's device ncart x nao column-major transform.
+  // centres: nao x 3; points: npoints x 4 (x, y, z, w); block: chunk size (0: 4096).
+  // For spatially partitioned shards, ranges cover points in order with contiguous [begin,end) chunks.
   GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vector<double>& exps,
-          const std::vector<double>& coefs, const std::vector<double>& c2s, int nao, const std::vector<double>& centres,
-          const std::vector<double>& points, int block = 0);
+          const std::vector<double>& coefs, const double* c2s, int nao, const std::vector<double>& centres,
+          std::span<const double> points, int block = 0,
+          const std::vector<std::pair<int, int>>* ranges = nullptr, const int* order = nullptr);
   ~GtoGrid();
   GtoGrid(const GtoGrid&) = delete;
   GtoGrid& operator=(const GtoGrid&) = delete;
@@ -65,11 +75,13 @@ class GtoGrid {
   // The density D = X Y^T (x, y: device nao x ncol column-major, y may be x; D symmetric);
   // v: device nao x nao, overwritten; returns (E_xc, electrons).
   // Optional TenXC.screened energy-only subtraction from the same density; not part of E_xc or V_xc.
+  // With device_en, write (E_xc, electrons) there instead of returning them to the host per chunk.
   std::pair<double, double> vxc(const GtoXc& xc, const double* x, const double* y, int ncol, double* v,
-                                double* screened_ueg = nullptr);
+                                double* screened_ueg = nullptr, double* device_en = nullptr,
+                                std::size_t cache_floor = 0);
   // Unrestricted spin-polarized XC (general / range-separated / meta-GGA):
   // D_a = X_a Y_a^T (ncola cols), D_b = X_b Y_b^T (ncolb cols; may be 0).
-  // va, vb: device nao x nao, overwritten; returns (E_xc, total_electrons). Always exact FP64.
+  // va, vb: device nao x nao, overwritten; returns (E_xc, total_electrons).
   std::pair<double, double> vxc_uks(const GtoXc& xc, const double* xa, const double* ya, int ncola,
                                     const double* xb, const double* yb, int ncolb, double* va, double* vb);
   // Nonlocal VV10 van der Waals correlation (Vydrov & Van Voorhis, J. Chem. Phys. 133, 244103 (2010)):
@@ -80,7 +92,7 @@ class GtoGrid {
   // va, vb: device nao x nao, overwritten; returns {E_xc, nelec_a, nelec_b}.
   std::array<double, 3> vxc_uks(const GtoXc& xc, const double* xa, int na_occ, const double* xb, int nb_occ,
                                 double* va, double* vb);
-  // vxc's V product Phi^T W in FP32 (about 1e-7 relative; early SCF cycles)
+  // vxc and vxc_uks: density and V products in FP32 (about 1e-7 relative; early SCF cycles)
   void set_single(bool on) { single_ = on; }
   // 0: plain; 1: also store each point's potential and density (the reference); 2: V of (potential - reference)
   // only, its product in FP32 (E_xc and N stay those of the full density); 3: as 2, but x = X - X_r and
@@ -138,16 +150,20 @@ class GtoGrid {
   // Phi of chunk c into phi (4 n x nact): public for the device lambdas.
   void eval_ao(int c, double* phi);
   // Phi of chunk c: from the AO cache (filled on first use) when it fits on the device, else eval_ao into scratch.
-  const double* ao(int c, double* scratch);
+  const double* ao(int c, double* scratch, bool fixed_workspace, std::size_t cache_floor = 0);
   // x[act, :] of chunk c into xsub (nact x ncol); acc[act, act] += sub.
-  void gather_rows(int c, const double* x, int ncol, double* xsub);
-  void scatter_add(int c, const double* sub, double* acc);
+  template <class T>
+  void gather_rows(int c, const double* x, int ncol, T* xsub);
+  template <class T>
+  void scatter_add(int c, const T* sub, double* acc);
   // rho, grad rho, the potential factors pv and ew, nw of chunk c (Phi in phi; xs: nact x ncol scratch,
   // px / py: 4 n x ncol)
-  // f32: the products Phi x, Phi y in FP32; base / rg: rho, grad rho, and (meta-GGA only) tau
-  void density(int c, const GtoXc& xc, const double* phi, const double* x, const double* y, int ncol, double* xs,
-               double* px, double* py, double* pv, double* ew, double* nw, PhaseTimer* pt = nullptr,
-               bool f32 = false, const double* base = nullptr, double* rg = nullptr);
+  // T is the precision of Phi x and Phi y only. Accumulate rho, grad rho and tau in double.
+  // For float with distinct factors, xs holds both panels and py follows px.
+  template <class T>
+  void density(int c, const GtoXc& xc, const T* phi, const double* x, const double* y, int ncol, T* xs,
+               T* px, T* py, double* pv, double* ew, double* nw, PhaseTimer* pt = nullptr,
+               const double* base = nullptr, double* rg = nullptr);
   // Spin-polarized rho_a, rho_b, grad rho_a, grad rho_b, potential factors pva, pvb (4 n each), ew, nwa, nwb.
   void density_uks(int c, const GtoXc& xc, const double* phi, const double* xa, int na_occ, const double* xb,
                    int nb_occ, double* xsa, double* xsb, double* pxa, double* pxb, double* pva, double* pvb,
@@ -176,14 +192,17 @@ class GtoGrid {
     int a0, na;         // active functions: act_ao_[a0 .. a0 + na)
   };
   std::vector<Chunk> chunks_;
-  double* phi_cache_ = nullptr;  // every chunk's Phi (4 n x na at phi_off_[c]); own allocation, not the arena
+  double* phi_cache_ = nullptr;  // 4 n x na at phi_off_[c]; owned unless borrowed
+  Arena::Tail phi_tail_, projection_tail_;
+  int projection_chunks_ = 0;
   std::vector<long long> phi_off_;
-  std::vector<char> phi_ok_;
+  std::vector<char> phi_ok_;  // 1: FP64 ready; 2: also converted in the current projection loan
   bool phi_tried_ = false;
   std::vector<int> perm_;  // sorted point -> caller's index
   int nact_max_ = 0;
   int *act_shell_ = nullptr, *act_col_ = nullptr, *act_ao_ = nullptr;
-  double *exps_ = nullptr, *coefs_ = nullptr, *c2s_ = nullptr, *centres_ = nullptr, *points_ = nullptr;
+  double *exps_ = nullptr, *coefs_ = nullptr, *centres_ = nullptr, *points_ = nullptr;
+  const double* c2s_ = nullptr;
 };
 
 }  // namespace ldft::gto

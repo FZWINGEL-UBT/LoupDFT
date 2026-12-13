@@ -36,6 +36,8 @@ int potrf_real(Device& dev, double* a, int n);
 // Real symmetric positive-definite upper Cholesky factor inverse: factors A = U^T U and overwrites A with upper
 // triangular U^-1 (strict lower triangle zeroed), so A^-1 = U^-1 (U^-1)^T. Returns 0 on success, >0 on failure.
 int cholesky_upper_inv_real(Device& dev, double* a, int n);
+// Invert a real upper-triangular factor in place. The lower triangle is not part of the result.
+void trtri_real(Device& dev, double* a, int n);
 // Real symmetric eigendecomposition A = V diag(w) V^T (upper triangle, eigenvectors overwrite A, w ascending).
 void syevd_real(Device& dev, double* a, int n, double* w);
 
@@ -44,11 +46,15 @@ void syevd_real(Device& dev, double* a, int n, double* w);
 // and alignment, without reading or modifying a or w. ROCm's solver pool is outside the arena.
 std::size_t eigvals_bytes(Device& dev, void* a, int n, double* w, bool real);
 void eigvals(Device& dev, void* a, int n, double* w, bool real);
+// Orthogonal polar factor a = U Sigma V^T -> rotation = U V^T. Destroys a (distinct from rotation).
+// Keep reflections and the full singular bases (Schoenemann, Psychometrika 31, 1966).
+void polar_real(Device& dev, double* a, int n, double* rotation);
 
 }  // namespace ldft::dense_solver
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #include "core/parallel_for.cuh"
+#include "numerics/blas.hpp"
 namespace ldft::dense_solver {
 // Device array of pointers base + b * stride (arena scratch of the caller's scope).
 template <class T>
@@ -56,6 +62,13 @@ T** pointer_array(Device& dev, T* base, i64 stride, int batch) {
   T** p = dev.arena().alloc<T*>(batch);
   parallel_for(dev, batch, [=] __device__(i64 b) { p[b] = base + b * stride; });
   return p;
+}
+
+inline void finish_polar(Device& dev, const double* u, const double* vt, int n, double* rotation, const int* info) {
+  int h = 0;
+  dev.download(&h, info, sizeof(h));
+  LDFT_REQUIRE(h == 0, "polar factor SVD failed (info " << h << ")");
+  gemm_batched(dev, 'N', 'N', n, n, n, 1.0, u, n, 0, vt, n, 0, 0.0, rotation, n, 0, 1);
 }
 }  // namespace ldft::dense_solver
 #endif

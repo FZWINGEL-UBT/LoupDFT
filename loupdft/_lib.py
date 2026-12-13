@@ -60,6 +60,9 @@ def lib() -> ctypes.CDLL:
         _lib.ldft_last_error.restype = ctypes.c_char_p
         _lib.ldft_host_lapack.restype = ctypes.c_char_p
         _lib.ldft_set_host_lapack.argtypes = [ctypes.c_char_p]
+        _lib.ldft_set_host_lapack.restype = None
+        _lib.ldft_gto_free.argtypes = [ctypes.c_void_p]
+        _lib.ldft_gto_free.restype = None
         _ewald_argtypes = [
             ctypes.c_void_p,
             ctypes.c_int,
@@ -84,12 +87,12 @@ def lib() -> ctypes.CDLL:
 
 
 def release_cached_devices() -> int:
-    """Free the devices (stream, handles, memory arena) that freed systems left for reuse; returns how many."""
+    """Free idle devices and the cached NCCL/RCCL group. Return the number of devices freed."""
     return int(lib().ldft_release_cached_devices())
 
 
 def cached_devices() -> int:
-    """How many freed systems' devices the process keeps for reuse."""
+    """Number of idle devices, including molecular handles kept without their arenas."""
     return int(lib().ldft_cached_devices())
 
 

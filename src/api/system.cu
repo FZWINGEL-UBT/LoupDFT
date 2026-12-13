@@ -34,7 +34,7 @@ bool build_time_key(const std::string& key) {
   static const char* const names[] = {"ecut", "ecut_rho", "arena_mb", "fft1", "fft2", "fft3", "nbands", "fft_batch", "nspin",
                                       "chefsi_degree", "symmetry_all_translations", "gemm_emulation", "k_window", "mgga_core_tau", "mgga_alpha_reg",
                                       "gemm_mantissa_bits", "gemm_emulation_work", "xc", "eigensolver", "precision",
-                                      "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid", "nmr_dual",
+                                      "tau_gradient_form", "real_gamma", "fp32_ritz", "tail_eig", "dual_grid", "nmr_dual", "nmr_eig",
                                       "fft_prune", "fft_fused", "sym_orbits", "xc_orbits", "rho_real_fft", "table_cache", "search_metric",
                                       "conj_reuse", "tail_metric", "tail_gram", "fft_coop", "tail_rot",
                                       "tail_ortho", "paw_device", "paw_device_share", "rs_projectors", "rs_mask", "hubbard_projectors", "nmr",
@@ -205,6 +205,10 @@ void System::set_i(const std::string& key, int v) {
   else if (key == "fp32_ritz") params.fp32_ritz = v;
   else if (key == "dual_grid") params.dual_grid = static_cast<int>(v);
   else if (key == "nmr_dual") params.nmr_dual = static_cast<int>(v);
+  else if (key == "nmr_eig") {
+    LDFT_REQUIRE(0 <= v && v <= 2, "nmr_eig must be 0, 1 or 2");
+    params.nmr_eig = static_cast<int>(v);
+  }
   else if (key == "tail_eig") {
     LDFT_REQUIRE(v >= 0 && v <= 2, "tail_eig is 0, 1 or 2");
     params.tail_eig = static_cast<int>(v);
@@ -467,6 +471,7 @@ void System::drop_group() noexcept {
           s.comm->abort("rank stream failed during teardown");
         if (r > 0) peers[r - 1].reset();
       });
+      comms.front()->retire_device_group();
     } catch (...) {
     }
   }
@@ -565,6 +570,9 @@ void System::commit() {
     try {
       rank_threads = std::make_unique<RankThreads>(gpus, cp);
       rank_threads->run([this](int r) { rank_system(r).commit_rank(); });
+      // Join any cold vendor initialization before exposing the system. Keep initialization
+      // errors on the commit path, including for a system that never runs an SCF.
+      (void)comm->backend();
     } catch (...) {
       drop_group();
       throw;
@@ -662,7 +670,9 @@ void System::commit_rank() {
   basis = std::make_unique<PwBasis>(lat, params.ecut, kfrac, kweight, params.fft, have_basis_cell ? &blat : nullptr,
                                     false, params.ecut_rho, kweight_sum);
   {
-    const bool at_gamma = kfrac.size() == 1 && kfrac[0][0] == 0.0 && kfrac[0][1] == 0.0 && kfrac[0][2] == 0.0;
+    // A k-point shard containing only Gamma is still part of a complex calculation. All ranks
+    // must use the same representation and participate in the wave-force and stress reductions.
+    const bool at_gamma = kfrac_all.size() == 1 && kfrac[0][0] == 0.0 && kfrac[0][1] == 0.0 && kfrac[0][2] == 0.0;
     const bool can = at_gamma && (params.eigensolver == "lobpcg" || params.eigensolver == "chefsi") &&
                      params.tau_gradient_form == 0;
     LDFT_REQUIRE(params.real_gamma != 1 || can,
@@ -696,7 +706,7 @@ void System::commit_rank() {
       // system whose largest is below any crossover seen so far (1e9 on an RTX 4000 Ada) is not measured for.
       const double largest = static_cast<double>(nbands) * nbands * 4.0 * basis->npw_pad() * (gamma_real ? 0.25 : 1.0);
       if (params.gemm_emulation_work > 0.0) dev->set_gemm_emulation_work(params.gemm_emulation_work);
-      else if (largest > 2e8) dev->calibrate_gemm_emulation();
+      else if (largest > 2e8 && (!comm || comm->rank() == 0)) dev->calibrate_gemm_emulation();
       if (comm) {  // (several GPUs: rank 0's measured crossover on every rank, so that they all round alike)
         double w = dev->gemm_emulation_work();
         comm->broadcast(&w, sizeof(w));
@@ -706,7 +716,9 @@ void System::commit_rank() {
   }
   if (comm) {
     comm->attach(*dev);
-    comm->setup_device();
+    // All ranks have their arenas. Overlap a fresh NCCL/RCCL team with the independent
+    // basis uploads, tables, FFTs and operators. Peer setup still finishes here.
+    comm->setup_device(true);
   }
   basis->upload(*dev);
   const bool windows = params.k_window > 0 && params.k_window < basis->nk();
@@ -1312,10 +1324,6 @@ bool System::extrapolate_waves() const {
   return xl_fp32_mode() != 2;
 }
 
-void System::nmr(const NmrOptions& opt) {
-  on_ranks([&](System& s) { s.nmr_rank(opt); });
-}
-
 void System::set_positions(const std::vector<Vec3>& frac) {
   on_ranks([&](System& s) { s.set_positions_rank(frac); });
 }
@@ -1644,6 +1652,16 @@ void System::get_array(const std::string& name, int index, void* buf, i64 bytes)
     if (name == "nmr_chi_pgv") return arr9(n.chi_pgv);
     if (name == "nmr_chi_vgv") return arr9(n.chi_vgv);
     if (name == "nmr_shape") return arr9(n.shape);
+    if (name == "nmr_work" || name == "nmr_eig_work") {
+      std::vector<i64> work;
+      work.reserve(2 * ranks());
+      for (int r = 0; r < ranks(); ++r) {
+        const NmrResult& part = r ? peers[r - 1]->last_nmr : n;
+        if (name == "nmr_work") work.insert(work.end(), {part.zero_rhs, part.shifted_k});
+        else work.insert(work.end(), {part.eig_rhs, part.eig_newton});
+      }
+      return copy_host(work, buf, bytes, name);
+    }
     if (name == "nmr_stats")
       return copy_host(std::vector<double>{double(n.cg_iterations), n.cg_residual, n.eig_residual, n.t_eig, n.t_cg,
                                            n.t_current, n.t_other, double(n.eig_iterations), double(n.warm_start), double(n.k_chunk), double(n.time_reversal), double(n.cg_rounds)},

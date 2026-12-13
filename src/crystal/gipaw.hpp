@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "crystal/species.hpp"
+#include "numerics/radial_table.hpp"
 
 namespace ldft {
 
@@ -36,9 +37,18 @@ class GipawSpecies {
   std::array<std::array<std::vector<double>, 3>, 3> dia;
 };
 
+// Position-independent reconstruction data for the fixed species of one committed system.
+struct GipawData {
+  GipawData(const std::vector<Species>& species, const std::string& shape, double ratio, double limit);
+  std::string projector;
+  double rs_ratio, qmax;
+  std::vector<GipawSpecies> sets;
+  std::vector<RadialTable> radial;  // species-major, then orbital
+};
+
 // <Y_lm|L_a|Y_lm'> (imaginary part; the real part is zero) for a = x, y, z: [3][(2l+1)^2], m-major in
 // lm_index order; and <Y_l1m|delta_ab - rhat_a rhat_b|Y_l2m'>: [9][(2l1+1)(2l2+1)].
-std::vector<double> angular_l_im(int l);
-std::vector<double> angular_dia(int l1, int l2);
+const std::vector<double>& angular_l_im(int l);
+const std::vector<double>& angular_dia(int l1, int l2);
 
 }  // namespace ldft

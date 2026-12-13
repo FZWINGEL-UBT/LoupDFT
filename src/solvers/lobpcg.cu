@@ -61,39 +61,66 @@ void Lobpcg<R>::adopt(const Cplx<S>* src) {
     if (i != dst) *roles[r++] = static_cast<C*>(blocks_.block(i));
 }
 
-int select_search_bands(const EigenOptions& opt, const std::vector<double>& norms, int nks, int nband, int nconv,
-                        std::vector<i32>& selected) {
-  const int nb = nband;
-  if (!opt.shrink || !opt.weights) return nb;
-  std::vector<char> wanted(static_cast<std::size_t>(nks) * nb);
-  int widest = 0;
-  for (int ks = 0; ks < nks; ++ks) {
-    int count = 0;
-    for (int b = 0; b < nb; ++b) {
-      const std::size_t v = static_cast<std::size_t>(ks) * nb + b;
-      wanted[v] = (b >= nconv && b < nconv + 2) || (*opt.weights)[v] * std::sqrt(norms[v]) > 0.2 * opt.tol;
-      count += wanted[v];
+LobpcgSearch::LobpcgSearch(const EigenOptions& opt, int nks, int nb, int nconv, bool allow_shrink, int first)
+    : opt_(opt), nks_(nks), nb_(nb), nconv_(nconv), first_(first) {
+  if (allow_shrink && opt.shrink && opt.weights) wanted_.resize(static_cast<std::size_t>(nks) * nb);
+}
+
+double LobpcgSearch::measure(const std::vector<double>& norms, const double* lengths) {
+  auto length = [&](std::size_t v) { return lengths ? lengths[v] : std::sqrt(norms[v]); };
+  double rmax = 0.0;
+  if (wanted_.empty()) {
+    if (opt_.weights) {
+      for (std::size_t v = 0; v < norms.size(); ++v) rmax = std::max(rmax, (*opt_.weights)[v] * length(v));
+    } else {
+      for (int ks = 0; ks < nks_; ++ks)
+        for (int b = first_; b < nconv_; ++b) rmax = std::max(rmax, length(static_cast<std::size_t>(ks) * nb_ + b));
     }
-    widest = std::max(widest, count);
+    return opt_.comm ? opt_.comm->allreduce(rmax, Comm::Op::Max) : rmax;
   }
-  if (opt.comm) widest = static_cast<int>(opt.comm->allreduce(static_cast<i64>(widest), Comm::Op::Max));
-  const int width = std::min(nb, (widest + 3) / 4 * 4);
-  if (widest == 0 || width >= nb) return nb;
-  selected.resize(static_cast<std::size_t>(nks) * width);
-  std::vector<int> others;
-  for (int ks = 0; ks < nks; ++ks) {
-    const std::size_t v0 = static_cast<std::size_t>(ks) * nb;
-    others.clear();
+
+  widest_ = 0;
+  for (int ks = 0; ks < nks_; ++ks) {
     int count = 0;
-    for (int b = 0; b < nb; ++b) {
-      if (wanted[v0 + b]) ++count;
-      else others.push_back(b);
+    for (int b = 0; b < nb_; ++b) {
+      const std::size_t v = static_cast<std::size_t>(ks) * nb_ + b;
+      const double r = (*opt_.weights)[v] * length(v);
+      rmax = std::max(rmax, r);
+      wanted_[v] = (b >= nconv_ && b < nconv_ + 2) || r > 0.2 * opt_.tol;
+      count += wanted_[v];
     }
-    std::stable_sort(others.begin(), others.end(), [&](int a, int b) { return norms[v0 + a] > norms[v0 + b]; });
-    for (int j = 0; j < width - count; ++j) wanted[v0 + others[j]] = 1;
+    widest_ = std::max(widest_, count);
+  }
+  if (opt_.comm) {
+    // One rendezvous even when the worst residual and the widest channel belong to
+    // different ranks. Band counts are ints and are represented exactly in double.
+    double maxima[] = {rmax, static_cast<double>(widest_)};
+    opt_.comm->allreduce(maxima, 2, Comm::Op::Max);
+    rmax = maxima[0];
+    widest_ = static_cast<int>(maxima[1]);
+  }
+  return rmax;
+}
+
+int LobpcgSearch::select(const std::vector<double>& norms, std::vector<i32>& selected) {
+  const int width = std::min(nb_, (widest_ + 3) / 4 * 4);
+  if (widest_ == 0 || width >= nb_) return nb_;
+  selected.resize(static_cast<std::size_t>(nks_) * width);
+  for (int ks = 0; ks < nks_; ++ks) {
+    const std::size_t v0 = static_cast<std::size_t>(ks) * nb_;
+    others_.clear();
+    int count = 0;
+    for (int b = 0; b < nb_; ++b) {
+      if (wanted_[v0 + b]) ++count;
+      else others_.push_back(b);
+    }
+    if (count < width) {
+      std::stable_sort(others_.begin(), others_.end(), [&](int a, int b) { return norms[v0 + a] > norms[v0 + b]; });
+      for (int j = 0; j < width - count; ++j) wanted_[v0 + others_[j]] = 1;
+    }
     i32* out = &selected[static_cast<std::size_t>(ks) * width];
-    for (int b = 0; b < nb; ++b)
-      if (wanted[v0 + b]) *out++ = b;
+    for (int b = 0; b < nb_; ++b)
+      if (wanted_[v0 + b]) *out++ = b;
   }
   return width;
 }
@@ -371,8 +398,10 @@ void orthonormalize_search_blocks(Device& dev, Cplx<R>*& w, Cplx<R>*& hw, Cplx<R
   for (int pass = 0; pass < 2; ++pass) {
     wave_gemm(dev, real, 'C', 'N', nb, nb, npw, one, sw ? sw : w, npw, sx, p, npw, sx, zero, c, nb, sg, nks);
     wave_gemm(dev, real, 'N', 'N', npw, nb, nb, minus, w, npw, sx, c, nb, sg, one, p, npw, sx, nks);
-    wave_gemm(dev, real, 'N', 'N', npw, nb, nb, minus, hw, npw, sx, c, nb, sg, one, hp, npw, sx, nks);
-    if (sp) wave_gemm(dev, real, 'N', 'N', npw, nb, nb, minus, sw, npw, sx, c, nb, sg, one, sp, npw, sx, nks);
+    // The second Gram needs all of P, but neither image. Keep H P and S P local until pass two.
+    const int next_k = pass == 0 ? nb : 0;
+    wave_rotate_term(dev, real, npw, nb, nb, minus, hw, c, nb, sg, one, hp, nks, next_k);
+    if (sp) wave_rotate_term(dev, real, npw, nb, nb, minus, sw, c, nb, sg, one, sp, nks, next_k);
   }
   // P: stricter. What is left of a unit column of P after the projection against W is scaled back to unit
   // length, and with it the rounding of P and H P; a remainder below 3e-2 (1e-4 in double precision) is
@@ -451,6 +480,7 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
   // start: orthonormal X (S-orthonormal with an overlap operator), H X, Rayleigh-Ritz within the block
   const bool ov = ham_.has_overlap();
   LDFT_REQUIRE(!ov || sx_ != nullptr, "LOBPCG: the overlap operator was set after the solver was built");
+  LobpcgSearch search(opt, nks, nb, nconv, !ov && !first, first);
   if (ov) {
     ham_.apply_s(x_, sx_, nb);
     orthonormalize_s(dev_, x_, sx_, nks, nb, npw, real);
@@ -486,14 +516,7 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
       if constexpr (WithExtra)
         LDFT_REQUIRE(std::isfinite(res_norms_[v]), "LOBPCG: nonfinite residual with additional operator");
     }
-    double rmax = 0.0;
-    if (opt.weights) {
-      for (i64 v = 0; v < nvec; ++v) rmax = std::max(rmax, (*opt.weights)[v] * std::sqrt(norms[v]));
-    } else {
-      for (int ks = 0; ks < nks; ++ks)
-        for (int b = first; b < nconv; ++b) rmax = std::max(rmax, std::sqrt(norms[static_cast<std::size_t>(ks) * nb + b]));
-    }
-    if (opt.comm) rmax = opt.comm->allreduce(rmax, Comm::Op::Max);  // (several GPUs: the group's)
+    const double rmax = search.measure(norms, res_norms_.data());
     res.max_residual = rmax;
     res.iterations = it;
     if (rmax <= opt.tol) {
@@ -526,7 +549,7 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
       return t < 1e29 ? t * (re * re + im * im) : 0.0;
     }, d_ekin);
     // the search block: all bands, or those with something to gain (never with an overlap: S W, S P)
-    const int na = first ? nb - first : (ov ? nb : select_search_bands(opt, norms, nks, nb, nconv, selected));
+    const int na = first ? nb - first : search.select(norms, selected);
     const i32* sel = na < nb ? d_sel : nullptr;
     if (sel && !first) dev_.upload(d_sel, selected.data(), selected.size() * sizeof(i32));
     const i64 nsearch = static_cast<i64>(nks) * na, sa = static_cast<i64>(na) * npw, nw = nsearch * npw;
@@ -651,20 +674,17 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
       // not done twice (astra's Si216 review, 29 Nov 2026).
       const bool reuse = conj_reuse_;
       for (int a = 0; a < nblk; ++a) {
-        const C beta = a == 0 ? zero : one;
-        if (a == 0 || !reuse) {
-          wave_gemm(dev_, real, 'N', 'N', npw, nb, wd[a], one, v[a], npw, st[a], hs + off[a], m, sm, beta, t1_, npw, sx, nks);
-          wave_gemm(dev_, real, 'N', 'N', npw, nb, wd[a], one, hv[a], npw, st[a], hs + off[a], m, sm, beta, t2_, npw, sx, nks);
-          if (ov) wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sv[a], npw, sx, hs + a * nb, m, sm, beta, t5_, npw, sx, nks);
-        }
-        if (a >= 1) {
-          const C beta_p = a == 1 ? zero : one;
-          wave_gemm(dev_, real, 'N', 'N', npw, nb, wd[a], one, v[a], npw, st[a], hs + off[a], m, sm, beta_p, t3_, npw, sx, nks);
-          wave_gemm(dev_, real, 'N', 'N', npw, nb, wd[a], one, hv[a], npw, st[a], hs + off[a], m, sm, beta_p, t4_, npw, sx, nks);
-          if (ov)
-            wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sv[a], npw, sx, hs + a * nb, m, sm, beta_p, t6_, npw, sx,
-                      nks);
-        }
+        // Every target has the same output-column owners throughout the sum. Gather only its last
+        // term; with reuse X c_x is already complete before the separate addition of P_new below.
+        const int next_k = a + 1 < nblk ? wd[a + 1] : 0;
+        auto rotate = [&](C* dst, C* hdst, C* sdst, C beta, int next) {
+          const C* coeff = hs + off[a];
+          wave_rotate_term(dev_, real, npw, nb, wd[a], one, v[a], coeff, m, sm, beta, dst, nks, next);
+          wave_rotate_term(dev_, real, npw, nb, wd[a], one, hv[a], coeff, m, sm, beta, hdst, nks, next);
+          if (ov) wave_rotate_term(dev_, real, npw, nb, wd[a], one, sv[a], coeff, m, sm, beta, sdst, nks, next);
+        };
+        if (a == 0 || !reuse) rotate(t1_, t2_, t5_, a == 0 ? zero : one, reuse ? 0 : next_k);
+        if (a >= 1) rotate(t3_, t4_, t6_, a == 1 ? zero : one, next_k);
       }
       if (reuse) {
         C *x1 = t1_, *x2 = t2_, *x5 = t5_;

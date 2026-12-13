@@ -58,10 +58,7 @@ gto::HostBasis pack_host_basis(int nshell, const int* si, const double* sd, cons
   }
   h.exps.assign(exps, exps + np);
   h.coefs.assign(coefs, coefs + np);
-  int nc = 0;
-  for (const auto& x : h.shells) nc += (x.l + 1) * (x.l + 2) / 2;
-  h.c2s.assign(c2s, c2s + static_cast<std::size_t>(nc) * nsph);
-  h.nsph = nsph;
+  h.set_transform(c2s, nsph, false);
   return h;
 }
 

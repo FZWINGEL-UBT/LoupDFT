@@ -46,10 +46,9 @@ def _arena_limit(gpu_list, memory, peer_bytes):
 
 
 def _partition(naux, ngpu, shells):
-    # Match the cyclic fitted P blocks and whole-shell raw Q ranges of GtoMgpu.
-    block = max(1, min(64, naux // (2 * ngpu)))
-    whole, tail = divmod(naux, ngpu * block)
-    fitted = [whole * block + min(block, max(0, tail - r * block)) for r in range(ngpu)]
+    # Match the round-robin fitted P columns and whole-shell raw Q ranges of GtoMgpu.
+    whole, tail = divmod(naux, ngpu)
+    fitted = [whole + (r < tail) for r in range(ngpu)]
     nc = [(l + 1) * (l + 2) // 2 for l in shells]
     total = sum(nc)
     raw, end, at = [], 0, 0
@@ -63,12 +62,16 @@ def _partition(naux, ngpu, shells):
     return fitted, raw, max(nc)
 
 
-def create_mgpu_handle(mol, gpu_list, si, sd, e, c, c2s, ai, ad, ae, ac, a2s, arena_gib=None, grid_gib=1.0):
-    from ._lib import check, lib
-    from .gto import _ptr
+def _metric_scratch(nshell, nca, naux):
+    # Triple list, Cartesian integrals and directly contracted spherical metric.
+    return 12 * nshell**2 + 8 * (nca**2 + naux**2)
 
-    nco, nao = c2s.shape
-    nca, naux = a2s.shape
+
+def mgpu_arena_gib(mol, auxmol, gpu_list, si, ai, arena_gib, grid_gib):
+    from ._lib import check, lib
+
+    nco, nao = mol.nao_cart(), mol.nao
+    nca, naux = auxmol.nao_cart(), auxmol.nao
     ngpu = len(gpu_list)
     if naux < ngpu:
         raise ValueError("fewer auxiliary columns than GPU ranks")
@@ -82,10 +85,11 @@ def create_mgpu_handle(mol, gpu_list, si, sd, e, c, c2s, ai, ad, ae, ac, a2s, ar
     # Reserve each rank's B, W, right-factor cache and basis, then the largest live scratch phase.
     # Grid chunks and integral blocks are not divisible by G; a rank must fit a whole shell.
     pairs = len(si) * (len(si) + 1) // 2
-    per_c = 8 * (3 * nco**2 + nco * nao + 5 * nn + 3 * sbc) + 12 * pairs
-    metric = 12 * len(ai)**2 + 8 * (nca**2 + nca * naux + naux**2)
-    basis = 8 * (nco * nao + nca * naux + 2 * nn) + (64 << 20)
-    need = basis + metric
+    per_c = 8 * (3 * nco * (nco + 1) // 2 + 4 * nn + 3 * sbc) + 12 * pairs
+    metric = _metric_scratch(len(ai), nca, naux)
+    basis = 8 * (nco * nao + 2 * nn) + (64 << 20)
+    # Rank zero holds its final interleaved shard while factoring the full metric.
+    need = basis + metric + 8 * naux * fitted[0]
     for p, q in zip(fitted, raw):
         pb = min(p, 65535, max(1, int(unpack // (8 * nn))))
         persistent = 8 * p * (npair + naux + sbc)
@@ -106,12 +110,6 @@ def create_mgpu_handle(mol, gpu_list, si, sd, e, c, c2s, ai, ad, ae, ac, a2s, ar
     if not math.isfinite(arena_gib) or arena_gib <= 0 or arena_gib * _GIB > limit:
         raise MemoryError(f"multi-GPU GTO: requested {arena_gib:.3f} GiB/rank, at most "
                           f"{max(0, limit) / _GIB:.3f} GiB/rank usable on {gpu_list} after reserves")
-    gpus_str = ",".join(str(x) for x in gpu_list).encode()
-    h = ctypes.c_void_p()
-    check(lib().ldft_gto_create_mgpu(
-        len(si), _ptr(si, "i"), _ptr(sd), _ptr(e), _ptr(c), _ptr(c2s), nao,
-        len(ai), _ptr(ai, "i"), _ptr(ad), _ptr(ae), _ptr(ac), _ptr(a2s), naux,
-        ctypes.c_double(arena_gib), ctypes.c_char_p(gpus_str), ctypes.byref(h)))
     if os.environ.get("LOUPDFT_GTO_PROFILE"):
         print(f"[gto] placement: {gpu_list}, fitted {fitted}, raw {raw}, arena {arena_gib:.2f} GiB/rank", flush=True)
-    return h
+    return arena_gib
