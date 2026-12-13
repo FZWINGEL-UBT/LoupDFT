@@ -1,10 +1,10 @@
 # Workflows & ASE
 
-On top of `loupdft.system.System`, LoupDFT ships an ASE calculator and pure-Python modules for dispersion, phonons, elastic constants, supercell k-point folding, concurrent multi-cell GPU labeling, operator-level diagnostic hooks, and Quantum ESPRESSO oracle verification.
+On top of `loupdft.system.System` and the molecular GTO engine, LoupDFT ships plane-wave and molecular ASE calculators (`LoupDFT`, `NativeCalculator`) and pure-Python modules for dispersion, phonons, elastic constants, supercell k-point folding, concurrent multi-cell GPU labeling, QM/MACE explicit-solvent workflows (`loupdft.qmml`), operator-level diagnostic hooks, and Quantum ESPRESSO oracle verification.
 
-## ASE calculator (`loupdft.calculator.LoupDFT`)
+## Plane-wave ASE calculator (`loupdft.calculator.LoupDFT`)
 
-[`loupdft.calculator.LoupDFT`](../reference/api.md) implements ASE's `Calculator` interface with properties `energy`, `free_energy`, `forces`, `stress`, and `magmom`.
+[`loupdft.calculator.LoupDFT`](../reference/api.md) implements ASE's `Calculator` interface with properties `energy`, `free_energy`, `forces`, `stress`, `magmom`, and `dipole`.
 
 ```python
 from ase.build import bulk
@@ -28,12 +28,12 @@ atoms.calc.close()           # release GPU arena explicitly when finished
 
 ### Units and conventions
 
-- **External ASE units:** Energies in eV (`energy` and `free_energy` both report the free energy $F = E - TS$, the quantity from which forces and stress derive), lengths in Å, forces in eV/Å, and stress in ASE's tensile-positive 6-component Voigt order `[xx, yy, zz, yz, xz, xy]` in $\text{eV/Å}^3$ ($\sigma_{\text{ASE}} = -\sigma_{\text{engine}} \cdot \text{Ha}/\text{Bohr}^3$).
-- **Periodic boundary conditions:** `all(atoms.pbc)` must be `True` (place molecules and slabs in a periodic box with vacuum).
+- **External ASE units:** Energies in eV (`energy` and `free_energy` both report the free energy $F = E - TS$, the quantity from which forces and stress derive), lengths in Å, forces in eV/Å, stress in ASE's tensile-positive 6-component Voigt order `[xx, yy, zz, yz, xz, xy]` in $\text{eV/Å}^3$ ($\sigma_{\text{ASE}} = -\sigma_{\text{engine}} \cdot \text{Ha}/\text{Bohr}^3$), and dipole moment in $e\cdot\text{Å}$.
+- **Periodic boundary conditions:** `atoms.pbc` must be `(True, True, True)` in general (place molecules and slabs in a periodic box with vacuum). When `coulomb_truncation="2d"` is set, `pbc=(True, True, False)` is also accepted provided `cell[2]` is non-zero.
 - **Lazy, shared derivatives:** Requesting only `energy` computes neither forces nor stress; requesting `forces` computes no stress; requesting both `forces` and `stress` in one `calculate` call invokes `System.forces_and_stress()`, sharing common terms.
-- **State reuse and cell adoption:** By default (`reuse=True`), fixed-cell moves call `System.set_positions()` for warm restarts, and small cell changes below `adopt_strain=0.005` (0.5%) call `System.adopt()` automatically (falling back cleanly to a cold start if memory or compatibility prevents adoption). Breaking a symmetry operation in use triggers a fresh `System`.
+- **State reuse and cell adoption:** By default (`reuse=True`), fixed-cell moves call `System.set_positions()` for warm restarts, and small cell changes below `adopt_strain=0.005` (0.5%) call `System.adopt()` automatically (falling back cleanly to a cold start if memory or compatibility prevents adoption). Breaking a symmetry operation in use or entering the dipole jump region triggers a fresh `System`.
 - **Spin polarization:** If `spinpol=None` (default), `nspin=2` is enabled automatically whenever any entry of `atoms.get_initial_magnetic_moments()` exceeds `1e-8`. Distinct `(element, initial_moment)` pairs become distinct engine species so antiferromagnetic sublattices remain distinguishable under symmetry. Spin-polarized ASE calculations require a `smearing` tuple.
-- **Inspection & cleanup:** `calc.last` holds the engine's last SCF result dictionary (in Hartree atomic units, scaled by `copies` when folded); `calc.counts` tracks `systems`, `scf`, `restarts`, `adoptions` (present once an adoption occurs), `forces`, and `stress`; `calc.close()` releases device memory while keeping `calc.results`.
+- **Inspection & cleanup:** `calc.last` holds the engine's last SCF result dictionary (in Hartree atomic units, scaled by `copies` for extensive quantities when folded); `calc.counts` tracks `systems`, `scf`, `restarts`, `adoptions` (present once an adoption occurs), `forces`, and `stress`; `calc.close()` releases device memory while keeping `calc.results`.
 
 ### Calculator parameters
 
@@ -60,12 +60,62 @@ atoms.calc.close()           # release GPU arena explicitly when finished
 | `coulomb_truncation` | `"none"` | `"none"` or `"2d"` (Sohier et al. 2017 2D Coulomb cutoff; incompatible with `dipole_correction=True`, compatible with bare `dipole_eamp != 0`) |
 | `scf` | `None` | Dictionary of additional raw engine parameters (in **Hartree atomic units**); automatically split into build-time and run-time keys via `split_params` |
 
-For asymmetric slabs, `LoupDFT` exposes helper methods in ASE units (**eV**, **Å**, **e·Å**, **V/Å**) after a calculation:
+### Asymmetric slab & electrostatic helpers
 
-- `calc.get_work_functions()` → `(phi_low_eV, phi_high_eV)` (`NaN` when `dipole_eamp != 0` or neither slab mode is active)
-- `calc.get_vacuum_levels()` → `(v_vac_low_eV, v_vac_high_eV)`
-- `calc.get_planar_potential()` → `{"z_angstrom", "z_frac", "v_elstat_eV", "rho"}`
-- `calc.get_dipole_z()` → scalar $z$-dipole moment in $e\cdot\text{Å}$ (and `atoms.get_dipole_moment()` / `calc.results["dipole"]` returns `[0, 0, dipole_z_eA]` when `dipole_correction=True` or `dipole_eamp != 0`)
+After any calculation, `LoupDFT` exposes helper methods in ASE units (**eV**, **Å**, **$e/\text{Å}^3$**, **$e\cdot\text{Å}$**):
+
+- `calc.get_fermi_level()` → Fermi level in **eV**.
+- `calc.get_work_functions()` → `(work_function_low_eV, work_function_high_eV)` defined as $V_{\text{vac}} - E_F$ from the purely electrostatic planar potential (`(nan, nan)` when `dipole_eamp != 0` or slab electrostatics is inactive).
+- `calc.get_vacuum_levels()` → `(v_vac_low_eV, v_vac_high_eV)` in **eV**.
+- `calc.get_planar_potential()` → `{"z", "v_elstat", "rho"}`: 1D `float64` arrays of length `n3`, with `z` in **Å** (`[0, L_z)`), `v_elstat = V_loc + V_H + V_saw` (excluding $V_{\text{xc}}$) in **eV**, and `rho` in **$e/\text{Å}^3$**.
+- `atoms.get_dipole_moment()` / `calc.results["dipole"]` → `[0.0, 0.0, dipole_z_eA]` in **$e\cdot\text{Å}$** whenever `dipole_correction=True`, `dipole_eamp != 0`, or `coulomb_truncation="2d"` is active (raising `PropertyNotImplementedError` otherwise).
+
+## Molecular ASE calculator & geometry optimization (`loupdft.molecular_opt`)
+
+For finite molecules on the native GPU Gaussian engine, `loupdft.molecular_opt` provides an ASE `Calculator` (`NativeCalculator`) and high-level relaxation helpers covering both **closed-shell (`NativeRKS`, `spin=0`)** and **open-shell (`NativeUKS`, `spin > 0`)** molecules, with optional **implicit solvation (`solvent`)** and **explicit/polarizable embedding (`embedding`)**:
+
+```python
+from loupdft.molecular_opt import NativeCalculator, optimize, optimize_shielding
+from loupdft.solvation import ImplicitSolvent
+
+solv = ImplicitSolvent(method="cpcm", solvent="water")
+
+# Optimize an open-shell radical or closed-shell molecule in implicit solvent (positions in Angstrom)
+res = optimize(
+    symbols=["N", "O", "O"],
+    positions=[[0.0, 0.0, 0.0], [1.098, 0.0, 0.463], [-1.098, 0.0, 0.463]],
+    xc="pbe0",
+    basis="def2-tzvp",
+    spin=1,                  # dispatches to NativeUKS automatically
+    solvent=solv,
+    fmax=0.01,               # eV/Angstrom
+    optimizer="bfgs",        # "bfgs", "lbfgs", or "fire"
+)
+print(f"Converged={res.converged} in {res.steps} steps, E={res.energy:.8f} Ha")
+
+# Or optimize and immediately evaluate native GPU GIAO shielding at the relaxed geometry:
+# opt_res, sigma, iso = optimize_shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", solvent=solv)
+solv.close()
+```
+
+Key behavior of `NativeCalculator` and `molecular_opt`:
+
+- **Properties & units:** `NativeCalculator` implements `energy` (eV) and `forces` (eV/Å) via `mf.nuc_grad()`; `optimize()` returns `OptResult(symbols, positions, energy, converged, steps, forces)` with `positions` in Å, `energy` in Hartree, and `forces` in eV/Å.
+- **Orbital warm-start:** Each step re-orthonormalizes the previous step's converged occupied orbitals (both $\alpha$ and $\beta$ channels for UKS) in the new geometry's overlap matrix $S$ to seed `dm0`.
+- **Analytic-gradient constraints:** `NativeCalculator` enforces single-GPU dense DF (`fit_method="dense"`, `k_method="df"`, no `k_local`, no `neural_xc_hook`) and supports functionals with analytic GPU XC gradients (`hf`, `lda`, `pbe`, `pbe0`). `calc.history` records `(e_tot_Ha, max_grad_Ha_Bohr, cycles, t_scf_s, t_grad_s)` per call.
+- **Batch relaxation:** `optimize_many(molecules, **kwargs)` relaxes a sequence of `(symbols, positions)` sequentially on one GPU, capturing any per-molecule exception in place so the batch continues.
+
+## QM/MACE explicit-solvent workflows (`loupdft.qmml`)
+
+`loupdft.qmml` is a pure-MIT Python orchestrator bridging LoupDFT's solvated/embedded molecular GTO engine with **LoupMD**'s `MACE-POLAR-1-M/-L` foundation models (`loupmd` is imported strictly lazily inside runtime methods and never linked against `libloupdft.so`):
+
+- **Mode A — Snapshot GIAO / pNMR (`SnapshotNMRPipeline`, `SnapshotNMRConfig`):**
+    - Drives or ingests explicit-solvent MD trajectories, unwraps solutes and carves whole-molecule droplets across general triclinic PBC (`unwrap_and_carve_droplet`), aligns snapshots with proper-rotation Kabsch superposition (`kabsch_align`) for warm-start density reuse (`reorthonormalize_dm0`), and rotates shielding tensors back (`rotate_shielding_tensors`).
+    - Supports five coupling levels (`"0"` implicit continuum, `"1"` QM cluster + continuum, `"2"` electrostatic embedding, `"3a"` bidirectional `PolarMacePolarizer`, `"3b"` variational Thole PE) for both closed-shell GIAO (`NativeRKS`) and open-shell Curie pNMR (`NativeUKS`), matched-solvent internal referencing (`internal_chemical_shift`, `bms_external_correction_ppm`), block-averaged SEM tracking (`block_average_sem`, `convergence_curve`), and multi-workstation sharding (`run_on_frames(..., shard_idx=..., num_shards=...)`, `merge_shards`).
+- **Mode B — Coupled QM/ML-MD (`CoupledQMMLMD`, `CoupledMDConfig`):**
+    - Runs symplectic Velocity-Verlet NVE (`integrator="nve"`) or BAOAB Langevin NVT (`integrator="baoab"`) under either **additive QM/MACE** (`scheme="additive"`, with exact variational `MACE-POLAR-1` Fock adjoint `polarizer_mode="variational"` for conservative NVE dynamics) or **mechanical subtractive ONIOM** (`scheme="oniom"`), across both closed-shell and open-shell QM cores.
+
+See [Solvation, Embedding & QM/MACE](solvation-and-qmml.md) for the full physics, parameter tables, and end-to-end runnable workflows.
 
 ## D3(BJ) dispersion (`loupdft.dispersion`)
 
@@ -200,7 +250,7 @@ Practical notes:
 
 - **VRAM budget:** `workers` systems reside on the GPU simultaneously, so ensure `workers * arena_size` fits inside available VRAM (three to four workers typically saturate an RTX 4000 Ada).
 - **Numerical agreement:** Concurrent labeling agrees with sequential execution to $10^{-13}\text{ Ha}$ ($10^{-15}\text{ Ha/Bohr}$ in forces), though not bit-for-bit.
-- **Homogeneous packed labeling (`System.label_packed`):** When labeling multiple frames that share the exact same cell, species, atom order, cutoff, and k-points, `s.label_packed(frames, forces=True)` solves all frames simultaneously as channels of a single batched Hamiltonian and LOBPCG solve (returns a list of `{energy, converged, iterations, forces}` dicts without modifying `s`'s own state). Current restrictions: norm-conserving, `nspin=1`, `real_gamma=0`, `symmetry=False`, double precision, single GPU, no DFT+U, no `k_window`.
+- **Homogeneous packed labeling (`System.label_packed`):** When labeling multiple frames that share the exact same cell, species, atom order, cutoff, and k-points, `s.label_packed(frames, forces=True)` solves all frames simultaneously as channels of a single batched Hamiltonian and LOBPCG solve (returns a list of `{energy, converged, iterations, forces}` dicts without modifying `s`'s own state). Current restrictions: norm-conserving, `nspin=1`, `real_gamma=0`, `symmetry=False`, double precision, single GPU, no DFT+U, no `k_window`, and no slab electrostatics.
 
 ## Diagnostic hooks (`loupdft.hooks`) and Quantum ESPRESSO helpers (`loupdft.qe`)
 

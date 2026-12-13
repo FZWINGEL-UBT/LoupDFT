@@ -1,5 +1,5 @@
 site_name: LoupDFT
-site_description: GPU-native C++20/CUDA plane-wave Kohn-Sham DFT, molecular GTO, NMR shielding, and TenXC engine
+site_description: GPU-native C++20/CUDA plane-wave Kohn-Sham DFT, molecular GTO (RKS/UKS), implicit solvation & QM/MACE, GIPAW/GIAO/pNMR shielding, and TenXC engine
 # Build with `python -m mkdocs build --strict` using the pinned tools in tools/docs/requirements.txt.
 # Published on GitHub Pages by .github/workflows/docs.yml.
 site_url: https://fzwingel-ubt.github.io/LoupDFT/
@@ -98,8 +98,9 @@ nav:
       - Eigensolvers & SCF Mixing: guide/solvers-and-mixing.md
       - Warm Restarts & XL-BOMD: guide/restarts-and-xlbomd.md
       - Workflows & ASE: guide/workflows-and-ase.md
-      - Molecular GTO & DF-RKS: guide/molecular-gto.md
-      - NMR Shielding (GIPAW & GIAO): guide/nmr.md
+      - Molecular GTO (DF-RKS / UKS): guide/molecular-gto.md
+      - Solvation, Embedding & QM/MACE: guide/solvation-and-qmml.md
+      - NMR Shielding (GIPAW, GIAO & pNMR): guide/nmr.md
       - Multi-GPU & ROCm/HIP: guide/multi-gpu-and-rocm.md
   - TenXC Functional: tenxc.md
   - Architecture: architecture.md

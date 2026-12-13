@@ -1,13 +1,19 @@
 # LoupDFT
 
-A plane-wave Kohn-Sham DFT engine that runs on one GPU or several GPUs in one node. C++20 and CUDA,
-built layer by layer from the blueprint in `Architecture.md.txt`; every operator was checked against an
-independent oracle before the layer above used it. `PLAN.md` is the build record: gates, measurements,
-deviations from the blueprint and what the oracles taught.
+A GPU-native plane-wave Kohn-Sham DFT engine (one or several GPUs in one node) paired with a native GPU
+molecular Gaussian (GTO) engine, implicit solvation & polarizable QM/MACE coupling, crystal GIPAW /
+molecular GIAO / correlated TenXC / Curie pNMR shielding, and the molecular (`TenXC.v4`) and periodic
+(`System.tenxc_v5`) fifth-rung functional. C++20 and CUDA, built layer by layer from the blueprint in
+`Architecture.md.txt`; every operator was checked against an independent oracle before the layer above used
+it. `PLAN.md` is the build record: gates, measurements, deviations from the blueprint and what the oracles
+taught.
 
-This is research code under construction. Read "What is not built" before relying on it.
+This is research code under construction. Read "What is not built" and [Limitations & Roadmap](docs/limitations.md)
+before relying on it.
 
 ## What it computes
+
+### Plane-wave periodic DFT & crystal GIPAW NMR
 
 - Norm-conserving pseudopotentials (UPF v2), with or without a non-linear core correction. Ultrasoft and
   PAW data sets (UPF) for energies, forces and stress (LDA and GGA; see "What is not built").
@@ -21,13 +27,20 @@ This is research code under construction. Read "What is not built" before relyin
   norm-conserving, ultrasoft and PAW data sets: Quantum ESPRESSO's "atomic" projectors (S phi) or its
   "ortho-atomic" ones (`hubbard_projectors="ortho-atomic"`: Loewdin-orthogonalised over all atomic
   wavefunctions of all atoms), with forces and stress for both.
+- Asymmetric slabs and 2D materials: self-consistent Neugebauer-Scheffler / Bengtsson z-dipole correction
+  and optional external sawtooth electric field (`dipole_correction`, `dipole_eamp`), plus 2D Coulomb
+  truncation (`coulomb_truncation="2d"`, Sohier-Calandra-Mauri 2017 with Parry 2D analytic Ewald) across
+  Hartree, local pseudopotential, Ewald, forces, stress and mixer; automatic slab symmetry filtering,
+  planar-averaged electrostatic potential (`System.planar_potential`), vacuum levels and work functions.
+- Crystal GIPAW NMR shielding tensors (`System.nmr`, Pickard & Mauri 2001) on NC, US, and PAW
+  (`paw_as_gipaw`) sets across 1–4 GPUs.
 - Derived workflows in Python: force constants by finite differences, with only the symmetry-inequivalent
   displacements calculated (`loupdft.phonons`); elastic constants from the stress, the three cubic ones
   from one composite strain (`loupdft.elastic`); a cell that is an exact repeat of a smaller one
   calculated as the smaller one at the folded k-points (`loupdft.folding`; `fold=True` in the ASE
   calculator).
-- Eigensolvers: three-block LOBPCG (default), two-block Davidson, Chebyshev-filtered subspace iteration,
-  all batched over k-points and spins.
+- Eigensolvers: three-block LOBPCG (default, with double-precision restart on mixed-tail rank loss),
+  two-block Davidson, Chebyshev-filtered subspace iteration, all batched over k-points and spins.
 - Several cells at once on one GPU from host threads (`loupdft.concurrent.label`: energy, forces and stress
   of many structures, e.g. training data for interatomic potentials; small cells 1.8 times the throughput
   of one after another). A freed system's device (stream, library handles, memory, FFT plans) is kept for
@@ -73,13 +86,42 @@ This is research code under construction. Read "What is not built" before relyin
   -0.08 meV/atom/ps.
 - Optional starting guesses for a cold start (`start_guess`: low plane waves, atomic orbitals, or both
   with a Ritz step); off by default, because which helps depends on the material.
-- Asymmetric slabs and 2D materials: self-consistent Neugebauer-Scheffler / Bengtsson z-dipole correction
-  and optional external sawtooth electric field (`dipole_correction`, `dipole_eamp`), plus 2D Coulomb
-  truncation (`coulomb_truncation="2d"`, Sohier-Calandra-Mauri 2017 with Parry 2D analytic Ewald) across
-  Hartree, local pseudopotential, Ewald, forces, stress and mixer; automatic slab symmetry filtering,
-  planar-averaged electrostatic potential (`System.planar_potential`), vacuum levels and work functions.
 - A Python wrapper (`loupdft.System`) and an ASE calculator (`loupdft.calculator.LoupDFT`) that keeps its
   system along a relaxation or a trajectory and computes forces and stress only when asked.
+
+### Molecular GTO, solvation, QM/MACE, GIAO / pNMR & TenXC
+
+- **Native molecular GTO engine (`loupdft.gto_scf`, `loupdft.molecular_opt`):** GPU-native closed-shell
+  (`NativeRKS`, 1–4 GPUs) and open-shell (`NativeUKS`, single GPU) SCF for HF, LDA, PBE, PBE0, `r2SCAN`,
+  `r2SCAN0`, `r2SCAN50`, and Dobson current-dependent `c-` variants; dense density fitting, sparse local
+  density fitting (`LDF`), and GPU seminumerical exchange (`COSX`); device-resident SCF by default;
+  analytic nuclear gradients (`nuc_grad`, single-GPU dense DF, HF/LDA/PBE/PBE0, closed- and open-shell) and
+  ASE geometry optimization (`NativeCalculator`, `optimize`, `optimize_shielding`).
+- **Implicit solvation, polarizable embedding & QM/MACE (`loupdft.solvation`, `loupdft.qmml`):** Unified GPU
+  1e external-potential Rys engine (`include/loupdft_solv.h`), SwIG C-PCM / COSMO / IEF-PCM / SS(V)PE / SMD
+  (with smooth analytical CDS SASA), $O(N)$ ddCOSMO / ddPCM, Lagrange charge-constrained RI far-field
+  splitting, variational Thole polarizable embedding (`mol_ids`), local Gaussian Pauli walls, and pure-MIT
+  cross-engine `MACE-POLAR-1-M/-L` coupling (lazily imported `loupmd`): Mode A explicit-solvent snapshot
+  GIAO/pNMR (`SnapshotNMRPipeline`, Levels 0–3B) and Mode B live coupled QM/ML-MD (`CoupledQMMLMD`,
+  Velocity-Verlet NVE and BAOAB Langevin NVT).
+- **Molecular GIAO, hyperfine & Curie pNMR (`loupdft.molecular_nmr`, `loupdft.tenxc_nmr*`):** GPU-native
+  closed- and open-shell GIAO CPHF shielding (`pbe0`, `r2scan`, `c-r2scan0` Dobson current kernels,
+  solvated/embedded GIAO with exact gauge-origin invariance, multi-GPU GPU-CPHF for closed-shell RKS),
+  Fermi-contact and traceless spin-dipole hyperfine coupling (`hyperfine_coupling`), Curie pNMR
+  (`pnmr_shielding`), and analytic GPU correlated GIAO-TenXC NMR (`TenXC.giao_shielding(correlated=True)`,
+  $\kappa$-regularized SR-MP2, solvated/embedded correlated NMR, and open-shell UKS correlated hyperfine &
+  Curie pNMR).
+- **Molecular `TenXC.v4` & Periodic `TenXC v5` (`loupdft.tenxc`, `System.tenxc_v5`):**
+  - *Molecular `TenXC.v4`* (plus legacy v3 `TenXC.screened`): exact ITYH `sr-r2SCAN` exchange ($\omega=0.42$),
+    closed-shell and native GPU UKS/ROKS, GPU Sylvester LR-dRPA, semi-canonical `rSE`, canonical OS+SS
+    SR-MP2 (with opt-in $\kappa$ regularization and `sr_corr="sr_pbe"`), GPU UKS AC-SOSEX/AXK exchange rings,
+    native GPU VV10, CIAH Newton-SCF and GPU orbital-Hessian stability analysis.
+  - *Periodic `System.tenxc_v5()`* (and `System.exx()`, `System.tenxc_v4()`): norm-conserving periodic EXX
+    and GKS, zero-parameter dielectric-dependent hybrid (DDH) screening
+    ($a_{\mathrm{lr}}^{\mathrm{scf}} = 1/\varepsilon_\infty$ for insulators, auto $0$ for metals), G-space
+    LR-dRPA with exact $\mathbf{q}\to 0$ head/wings and metallic Drude plasma frequency, $O(N\log N)$
+    `rVV10`, `nspin=2`, smearing, NLCC, rank-revealing ACE, and analytical anisotropic $O(1/V_{\text{super}})$
+    LR-EXX quadrupole finite-size correction.
 
 ## How it was checked
 
@@ -101,6 +143,11 @@ This is research code under construction. Read "What is not built" before relyin
 | Mixed against double precision | the same engine | 1e-8 eV/atom, 1e-6 eV/A |
 | Slab z-dipole correction & external field | Quantum ESPRESSO 7.6 (`tefield+dipfield`, `.ef1`); FD | 1e-7 Ha/atom (direct LDA & PBE shift), 1e-6 Ha/Bohr, 1e-6 Ha/Bohr^3, `.ef1` < 1e-5 eV |
 | 2D Coulomb truncation (`coulomb_truncation="2d"`) | Quantum ESPRESSO 7.6 (`assume_isolated='2D'`); Parry `pyref`; FD | 1e-7 Ha/atom (direct LDA & NC PBE shift), Ewald 1e-12, stress 1e-6 (shift 4e-8) |
+| Crystal GIPAW NMR (NC, US, PAW) | `pyref/nmr.py`; QE-GIPAW 7.5 | 1e-3–1e-2 ppm (NC/US/PAW) |
+| Molecular `NativeRKS`/`NativeUKS` SCF, gradients & GIAO/pNMR | PySCF DF-RKS/UKS, ORCA, FD, +178 Bohr gauge shift | 1e-8 Ha, 1e-7 Ha/Bohr, <= 1e-3 ppm, gauge < 1e-8 ppm |
+| Implicit solvation (SwIG PCM/SMD, ddCOSMO/ddPCM) & Thole PE | PySCF `libcint`/PCM/ddCOSMO, Born limits, FD, gauge shift | FD grad < 1e-7 Ha/Bohr, gauge < 1e-8 ppm |
+| Correlated GIAO-TenXC NMR (RKS, $\kappa>0$, solvated, UKS pNMR) | Complex/real FD oracles, +178 Bohr shift, GIAO-CCSD(T) | FD < 1e-3 ppm / < 1e-4 MHz, gauge < 2e-5 ppm; `pcSseg-2` MAE 4.67 ppm (17 nuclei, 12 mols) |
+| Periodic `TenXC v5` (G-space LR-dRPA, `nspin=2`, rVV10, DDH) | Legacy plasmon parity, `nspin=1/2` parity, Hankel rVV10, 30-solid panel | Plasmon < 5e-7 Ha, `nspin` < 5e-6 Ha; 4-cathode battery MAE 0.11 V |
 
 r2SCAN: seven stored references from Quantum ESPRESSO 7.5 built with Libxc (same pseudopotentials, no core
 correction) agree to 7e-9 Ha/atom and 2e-8 Ha/Bohr; the kernel is checked against Libxc, the operators
@@ -112,7 +159,7 @@ With a core-corrected pseudopotential the two codes follow different conventions
 Measured on one RTX 4000 Ada (20 GB), SCF to 1e-9 Ha/atom from a cold start (see `PLAN.md`, section 9):
 
 | System | PBE | r2SCAN |
-| --- | --- | --- |
+| --- | ---: | ---: |
 | Si, 64 atoms, Gamma point, 153 bands, 23.6k plane waves | 0.78 s | 0.90 s |
 | Si, 216 atoms, Gamma point, 518 bands, 79.5k plane waves | 9.8 s | 10.2 s |
 | LiF, 64 atoms, 30 Ha cutoff | 1.18 s | 1.50 s |
@@ -123,9 +170,11 @@ Measured on one RTX 4000 Ada (20 GB), SCF to 1e-9 Ha/atom from a cold start (see
 (Medians of five starts, 29 Nov 2026, `6afb0ce`'s defaults.) On one A100 (SXM4, 40 GB) against Quantum
 ESPRESSO 7.6's GPU build, at equal force accuracy and with the fastest settings found for each code: the
 SCF 3.1 times as fast on Si64 PBE, 2.5 on LiF64, 3.5 on Li54 and 1.9 on Si216 (whole calls with setup,
-forces and stress 3.6, 3.1, 4.0 and 2.2; `PLAN.md`, section 9). Against QE 7.5 on 16 cores of a desktop
-CPU (Core Ultra 7 270K Plus, optimised BLAS, Gamma-point mode) an earlier build was about twice as fast on
-the 64-atom cells and on 216 atoms, slower on eight.
+forces and stress 3.6, 3.1, 4.0 and 2.2; `PLAN.md`, section 9). On an asymmetric 4L (2×2) Au(111)+CO slab
+(6×6×1 k-mesh, dipole correction), one RTX 4000 Ada finishes in 37.11 s vs 108.34 s for tuned QE 7.6 on 24
+Xeon cores (2.92× faster while preserving $C_{3v}$ symmetry; `PLAN.md`, section 18). Against QE 7.5 on 16
+cores of a desktop CPU (Core Ultra 7 270K Plus, optimised BLAS, Gamma-point mode) an earlier build was about
+twice as fast on the 64-atom cells and on 216 atoms, slower on eight.
 
 Forces and stress of a converged 64-atom cell take 0.04 to 0.11 s in one request; a step along a path
 (atoms moved by 0.01 Bohr) takes 1.5 s for Si64 and 1.3 s for LiF64 in PBE instead of 2.5 and 1.7 s cold.
@@ -142,18 +191,22 @@ k-points, instead of four with the Cartesian gradients).
 ## Build and test
 
 Linux (or WSL2) with the CUDA toolkit (12.x or newer), a C++20 compiler and Python 3.12 with NumPy, SciPy,
-pytest, ASE, spglib, SymPy and, for the Libxc and dispersion checks, PySCF and dftd3.
+pytest, ASE, spglib, SymPy and, for molecular GTO/NMR/TenXC, Libxc, dispersion, and QM/MACE coupling,
+PySCF (plus `basis_set_exchange`), `dftd3`, and optionally `loupmd` (lazily imported by `loupdft.qmml`).
 
     tools/build.sh                       # libloupdft.so for sm_120 into ~/build/loupdft
     CUDA_ARCH=sm_89 tools/build.sh       # another GPU generation
     tools/collect_pseudos.sh             # copies the test pseudopotentials into ~/loupdft_pseudo
     tools/t.sh tests/                    # builds, then runs the suite
 
-AMD GPUs (ROCm 7.2 or newer). **Hardware validation pending:** the HIP build compiles and links,
-but numerical parity is unverified (see [known limitations](docs/limitations.md) and `PLAN.md` section 13):
+AMD GPUs (ROCm 7.2 or newer). **Hardware validation pending:** the HIP build compiles and links cleanly and
+`tools/package_rocm_nmr.sh` bundles an MI210 verification archive (`loupdft_solv_nmr_rocm.zip`), but
+end-to-end numerical parity on AMD hardware remains pending (see [known limitations](docs/limitations.md)
+and `PLAN.md` section 13):
 
     tools/build_hip.sh                   # gfx90a + gfx942 + gfx1100 into ~/build/loupdft/gfx90a-gfx942-gfx1100
     HIP_ARCH=gfx942 tools/build_hip.sh   # one target (MI300)
+    tools/package_rocm_nmr.sh --arch gfx90a  # build, ldd -r, spill audit, bundle loupdft_solv_nmr_rocm.zip
 
 The engine names vendor libraries only in `src/core/gpu_api.hpp` (runtime, BLAS, FFT, lane exchanges)
 and `src/numerics/dense_solver_{cuda,rocm}.cu` (cuSOLVER / rocSOLVER).
@@ -216,9 +269,9 @@ Recompute earlier Γ-containing NMR results for species with nonlocal p projecto
 velocity at zero momentum was missing a finite contribution, which could give a spurious
 `1/q²` dependence in the shape correction. Reducing `cg_tol` alone cannot fix those results.
 
-For molecular SCF, `NativeRKS(..., gpus=[0, 1], fit_method="dense", k_method="df")`
+For closed-shell molecular SCF, `NativeRKS(..., gpus=[0, 1], fit_method="dense", k_method="df")`
 distributes the density fit; `mf.fit.gpu_layout` reports placement after the build.
-On **one or more GPUs**, an in-core dense fit now keeps the density,
+On **one or more GPUs**, an in-core dense fit keeps the density,
 Fock matrix, DIIS history and orbitals on device by default. Check
 `mf.resident_scf` after `kernel()`. Set `LOUPDFT_GTO_RESIDENT_SCF=0`
 to keep iteration matrices on the host instead. A Python density hook,
@@ -231,13 +284,17 @@ GPUs and with resident SCF on one GPU. Set `LOUPDFT_GTO_GPU_CPHF=0` to use
 host iterations, or `1` to request device iterations independently of SCF.
 Check `parts["timings"]["cphf_gpu"]` from `giao_shielding(mf, return_parts=True)`.
 
-On four A100 SXM4 80 GB GPUs, dense PBE0 shielding took 1.17 s for
-Ala4/pcSseg-2 and 2.33 s for Ala8/pcSseg-1. Compared with the faster
-of two single-GPU runs, speedups were 1.87× and 1.93× on two cards,
-3.37× and 3.63× on four. Each calculation builds a fresh fit and grids
-and runs SCF through the final shielding tensor in a warm process.
-First-use device and communicator costs are extra. See `PLAN.md`
-§§15.21–37 for medians, accuracy and the effect of memory capacity.
+On four A100 SXM4 80 GB GPUs (`PLAN.md` §15.45, revision `c081173`), dense PBE0 shielding took
+**1.102 s** for `Ala4/pcSseg-2` (3.670 s on 1 GPU, 1.997 s on 2) and **2.167 s** for `Ala8/pcSseg-1`
+(7.822 s on 1 GPU, 4.104 s on 2). On larger bases, `Ala4/pcSseg-3` (2238 AO) ran in 19.525 / 10.083 /
+5.316 s on 1 / 2 / 4 cards (22.92 GiB/card peak on 4 GPUs), and `Ala8/pcSseg-2` (2064 AO, 3865 aux) ran in
+15.402 / 7.860 s on 2 / 4 cards (36.00 GiB/card peak on 4 GPUs; 1 card plans host work). `Ala8/pcSseg-3`
+(4338 AO) is cleanly refused before allocation on 4× 80 GB GPUs (110.25 GiB/rank requested vs 70.73 GiB
+available after reserves). For strict `< 1e-10 Ha` cross-rank energy parity on large basis sets such as
+`Ala4/pcSseg-3`, pass `scf_options={"single_switch": None}` (1.19e-11 Ha max pairwise spread across 1/2/4
+GPUs). Each measurement builds a fresh fit and grids and runs SCF through the final shielding tensor in a
+warm process; first-use device and communicator costs are extra. See `PLAN.md` §§15.21–15.45 for medians,
+accuracy, and capacity details.
 
 The FP32 exchange and grid orbital caches use otherwise idle workspace
 when possible. This avoided separate allocations totaling 9.08 and
@@ -286,8 +343,8 @@ Measure the actual system: setup and communication can outweigh the savings. For
 
     PYTHONPATH="$PWD:$PWD/tests" python tools/mgpu_bench.py molecular.json --gpus 1,2,4 --cases ala4_df
 
-See `PLAN.md` §§15.4–15.17 for measurements and accuracy checks, including repeated solves,
-resident SCF and dense exact exchange on one and four GPUs.
+See `PLAN.md` §§15.4–15.45 for measurements and accuracy checks, including repeated solves,
+resident SCF, dense exact exchange, and large-basis scaling on one to four GPUs.
 
 ### Cold r²SCAN starts on displaced Si216
 
@@ -317,43 +374,61 @@ the shared-memory FP32 y–z plane transform when supported (`tests/test_gamma_r
 
 | Layer | Folder | Holds |
 | --- | --- | --- |
-| L0 | `src/core` | device arena, error checks, `parallel_for` and reductions |
-| L1 | `src/numerics` | FFTs, batched matrix products and factorisations, radial tables, special functions |
+| L0 | `src/core` | device arena, NCCL/RCCL/peer communicators, error checks, `parallel_for` and reductions |
+| L1 | `src/numerics` | FFTs, batched matrix products and factorisations, radial tables, special functions, GTO 1e/Coulomb/Rys |
 | L2 | `src/crystal` | lattice, symmetry, k-points, plane-wave spheres, pseudopotential data |
-| L3 | `src/operators` | Ewald, Hartree, pseudopotentials, XC kernels, density, `H psi`, Hubbard shells |
+| L3 | `src/operators` | Ewald, Hartree, slab dipole/2D Coulomb, pseudopotentials, XC kernels, density, `H psi`, Hubbard, GTO DF/grid/solvation/CPHF/RPA, periodic EXX |
 | L4 | `src/solvers` | eigensolvers, occupations, mixing, the SCF loop |
-| L5 | `src/derived`, `src/api` | forces, stress, the C interface |
+| L5 | `src/derived`, `src/api` | forces, stress, crystal GIPAW NMR, periodic response/TenXC, and the four C ABI headers in `include/` (`loupdft.h`, `loupdft_gto.h`, `loupdft_solv.h`, `loupdft_molecular.h`) |
 
 A file includes only its own layer and lower ones (`tools/check_layers.py`). The Python side is in
 `loupdft/`; `loupdft/pyref` is the NumPy reference the operator tests compare with.
 
 ## What is not built
 
-- For ultrasoft and PAW data sets: meta-GGAs. Energies, forces and stress are gated against Quantum
-  ESPRESSO on Au (ultrasoft), Si and ferromagnetic Fe2 (PAW, JTH 1.1), with DFT+U on Au 5d and Fe 3d. They
-  take the precision schedule and real wavefunctions at Gamma like norm-conserving ones. The PAW one-centre
-  exchange and correlation runs on the device, shared with the host's threads where the device's double
-  precision is slow, and in single precision during the single-precision SCF steps there (`paw_single`).
-  On the RTX 4000 Ada the one-centre terms still take 0.6 s of a 3.2 s SCF for 64 Si atoms at Gamma
-  (0.73 s norm-conserving).
-- Hubbard projectors other than "atomic" and "ortho-atomic" (Wannier functions, "norm-atomic"), DFT+U+V,
-  and Hubbard background shells.
-- The randomised orthogonalisation ladder, CUDA Graphs, a device Ewald sum (the host sum is computed once
-  per geometry); pruned transforms for the meta-GGA stress, which still uses library transforms.
-- Hybrid functionals, spin-orbit coupling, non-collinear magnetism, molecular dynamics drivers.
-- A qualified treatment of core-corrected pseudopotentials with r2SCAN (the core charge enters the density
-  and its gradient, the kinetic energy density is the valence one; Quantum ESPRESSO does it differently),
-  and r2SCAN calculations with vacuum converged below a density error of 1e-8 (`PLAN.md`, section 8).
-- MPI and multi-node execution. Single-process GPU groups support selected SCF and NMR work;
-  [TenXC](plans/tenxc-v3.md#14-response-placement-and-cost) can split correlation nodes explicitly.
-  See [placement limits and measured scope](PLAN.md#153-current-single-card-evidence-and-tenxc-response-use).
+- **External-oracle verification for ultrasoft and PAW meta-GGAs (r²SCAN):** US and PAW r²SCAN paths are
+  internally checked against finite differences and NC Si lattice constants, but lack an external oracle
+  (and PAW one-center meta-GGA is host-only). LDA/PBE energies, forces and stress are gated against Quantum
+  ESPRESSO on Au (ultrasoft), Si and ferromagnetic Fe2 (PAW, JTH 1.1), with DFT+U on Au 5d and Fe 3d.
+  PAW-XML (GPAW format) is not read directly.
+- **Hubbard projectors** other than `"atomic"` and `"ortho-atomic"` (Wannier functions, `"norm-atomic"`),
+  DFT+U+V, and Hubbard background shells.
+- **Blueprint items not built or opt-in only:** Householder tier 3 in the orthogonalisation ladder,
+  default-on CUDA Graphs, a device Ewald sum (host OpenMP once per geometry), and pruned transforms for the
+  meta-GGA stress (which uses library transforms).
+- **Analytic forces/stress for TenXC & periodic EXX/GKS:** Neither molecular `TenXC` nor periodic
+  EXX/GKS/`TenXC v5` provides analytic nuclear forces or stress yet. Periodic EXX/TenXC is currently
+  single-GPU, norm-conserving (reciprocal projectors), and full uniform k-mesh (`symmetry=False`) only;
+  standalone conventional plane-wave hybrid SCF with forces/stress (e.g. HSE06/PBE0 relaxations) is not
+  built. Analytic molecular nuclear gradients (`nuc_grad`) cover single-GPU dense DF HF/LDA/PBE/PBE0
+  (closed- and open-shell, including solvation/embedding), not COSX/LDF or molecular meta-GGAs (`r2SCAN`).
+- **Spin-orbit coupling (SOC), non-collinear magnetism, TDDFT, and 2-component pNMR:** Molecular pNMR uses
+  the non-relativistic / scalar-ECP Curie approximation (free-electron $g_e$ or user-supplied 3×3 `g_tensor`,
+  without internal 2-component $\Delta\mathbf{g}$ or ZFS). Crystal GIPAW NMR is closed-shell (`nspin=1`)
+  only and not combined with slab electrostatics.
+- **Standalone plane-wave MD driver:** Drive periodic MD through ASE (`loupdft.calculator.LoupDFT`) with
+  `restart_xl` / `restart_xl_steps` for XL-BOMD. (Molecular QM/MACE MD is provided by
+  `loupdft.qmml.CoupledQMMLMD`.)
+- **Qualified core-$\tau$ NLCC convention for r²SCAN & vacuum r²SCAN below $10^{-8}$:** By default
+  (`mgga_core_tau=1`), LoupDFT builds a smoothed model core $\tau_W[\rho_c]$ alongside $\rho_c$ and
+  $\nabla\rho_c$ (Quantum ESPRESSO uses valence-only $\tau$; `mgga_core_tau=0` disables core $\tau$), with
+  no all-electron r²SCAN reference yet to qualify either convention. In vacuum, r²SCAN can stall in a limit
+  cycle around $\sim 3\times 10^{-9}$ density error (`PLAN.md`, section 8).
+- **AMD ROCm / HIP hardware parity:** Compile-verified under ROCm 7.2+ with `loupdft_solv_nmr_rocm.zip`
+  packaged for MI210, but end-to-end numerical parity on AMD GPUs remains pending.
+- **MPI and multi-node execution:** Single-node multi-GPU only (`NativeUKS` and `nuc_grad` are single-GPU;
+  dense molecular GIAO refuses `Ala8/pcSseg-3` on 4× 80 GB at 110.25 GiB/rank before allocation;
+  [TenXC](plans/tenxc-v3.md#14-response-placement-and-cost) splits correlation nodes explicitly across
+  `response_gpus`). See [Limitations & Roadmap](docs/limitations.md) for full details.
 
 ## Documentation
 
 The documentation is at <https://fzwingel-ubt.github.io/LoupDFT/>: install and build guides, plane-wave DFT,
-molecular GTO, GIPAW/GIAO NMR, a dedicated [TenXC functional guide](https://fzwingel-ubt.github.io/LoupDFT/tenxc/),
-verification, benchmarks, and Python/C API references. Its sources live in `docs/` and build with
-`mkdocs build --strict` (`pip install -r tools/docs/requirements.txt`).
+asymmetric slabs, molecular GTO (`NativeRKS`/`NativeUKS`), solvation, polarizable embedding & QM/MACE,
+crystal GIPAW / molecular GIAO / correlated TenXC / Curie pNMR shielding, a dedicated
+[TenXC functional guide](https://fzwingel-ubt.github.io/LoupDFT/tenxc/), multi-GPU & ROCm/HIP,
+verification, benchmarks, limitations, and Python/C API references. Its sources live in `docs/` and build
+with `mkdocs build --strict` (`pip install -r tools/docs/requirements.txt`).
 
 ## Licence
 

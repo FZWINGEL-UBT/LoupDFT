@@ -53,8 +53,8 @@ print("Stress (Ha/Bohr^3):\n", deriv["stress"])
 
 Key lifecycle points:
 
-- **Build-time vs. run-time parameters:** Parameters that shape the basis, GPU arena, or operators (`ecut`, `ecut_rho`, `fft1`/`fft2`/`fft3`, `nbands`, `nspin`, `xc`, `eigensolver`, `precision`, `real_gamma`, `dual_grid`, `fft_prune`, `fft_fused`, `fft_coop`, `paw_device`, `paw_device_share`, `hubbard_u:*`, `hubbard_shell:*`, `hubbard_projectors`, `gemm_emulation`, `k_window`, `gpus`/`ngpu`, etc.) are fixed at `System(...)` construction and refused if passed later to `s.scf(...)`. Use `loupdft.system.split_params(params)` to separate a mixed dictionary cleanly.
-- **Lazy, shared derivatives:** Calling `s.forces()` computes only forces; `s.stress()` computes only stress; `s.forces_and_stress()` computes both in one request, sharing the density-sphere fields and wavefunction adjoints (25–33% less work than calling them separately). Each returns the total tensor plus its individual energy-term breakdowns (`forces_ewald`, `forces_local`, `forces_core`, `forces_nonlocal`, `forces_hubbard`, `forces_augmentation`; and `stress_kinetic`, `stress_hartree`, `stress_local`, `stress_xc`, `stress_core`, `stress_nonlocal`, `stress_hubbard`, `stress_augmentation`, `stress_ewald`).
+- **Build-time vs. run-time parameters:** Parameters that shape the basis, GPU arena, or operators (`ecut`, `ecut_rho`, `fft1`/`fft2`/`fft3`, `nbands`, `nspin`, `xc`, `eigensolver`, `precision`, `real_gamma`, `dual_grid`, `fft_prune`, `fft_fused`, `fft_coop`, `paw_device`, `paw_device_share`, `hubbard_u:*`, `hubbard_shell:*`, `hubbard_projectors`, `dipole_correction`, `dipole_emaxpos`, `dipole_eopreg`, `dipole_eamp`, `coulomb_truncation`, `nmr`, `nmr_eig`, `gemm_emulation`, `k_window`, `gpus`/`ngpu`, etc.) are fixed at `System(...)` construction and refused if passed later to `s.scf(...)`. Use `loupdft.system.split_params(params)` to separate a mixed dictionary cleanly.
+- **Lazy, shared derivatives:** Calling `s.forces()` computes only forces; `s.stress()` computes only stress; `s.forces_and_stress()` computes both in one request, sharing the density-sphere fields and wavefunction adjoints (25–33% less work than calling them separately). Each returns the total tensor plus its individual energy-term breakdowns (`forces_ewald`, `forces_local`, `forces_core`, `forces_nonlocal`, `forces_hubbard`, `forces_augmentation`, `forces_dipole`; and `stress_kinetic`, `stress_hartree`, `stress_local`, `stress_xc`, `stress_core`, `stress_nonlocal`, `stress_hubbard`, `stress_augmentation`, `stress_ewald`, `stress_dipole`).
 - **Default band count and top-band guard:** With `nbands=0` (default), the engine sets $n_{\text{bands}} = n_{\text{occ}} + \max(4, \lfloor n_{\text{occ}}/5 \rfloor)$ for fixed occupations, and $n_{\text{occ}} + \max(8, \lfloor (2 n_{\text{occ}} + 4)/5 \rfloor)$ when a smearing is given at construction. With smearing enabled, `scf()` fails if the highest band's filling exceeds `max_top_occupation` (default `1e-3`) at any k-point, catching under-provisioned empty bands before they corrupt the free energy.
 - **Constant basis under strain:** Pass `basis_cell` (a `(3, 3)` lattice matrix in Bohr) at construction to keep the plane-wave index sets and FFT grid fixed to a reference cell while evaluating $\mathbf{k}+\mathbf{G}$ vectors on the strained `cell`—used by finite-difference stress checks and [`loupdft.elastic`](workflows-and-ase.md).
 - **Dual grids (`ecut_rho > 4 * ecut`):** When `ecut_rho` exceeds $4\,\text{ecut}$ (typical for ultrasoft and PAW data sets at $8$–$12\times\text{ecut}$), `dual_grid=1` (default) builds a coarser $4\,\text{ecut}$ grid for wavefunction transforms and density accumulation, transferring fields to and from the fine density grid in reciprocal space (15–24% faster SCF at 8–12× cutoff). Set `dual_grid=0` to keep everything on the fine grid.
@@ -175,7 +175,7 @@ Implements the Neugebauer–Scheffler (1992) / Bengtsson (1999) dipole layer and
   - `dipole_eamp=0.0` (default, Ha/Bohr): optional external electric field along $+z$ (active with `dipole_correction=True` or `False`).
 - **Variational energy, forces, and stress:** With $E_{\mathrm{eff}} = E_{\mathrm{amp}} - E_{\mathrm{dip}}$ and sawtooth profile $u(z) = \mathrm{saw}(s_z)\,L_z$, the potential $V_{\mathrm{saw}}(z) = E_{\mathrm{eff}}\,u(z)$ is the exact functional derivative of $E_{\mathrm{dip}} = -E_{\mathrm{amp}}\mu_z + \frac{2\pi}{\Omega}\mu_z^2$ (when `dipole_correction=True`), giving analytic ionic forces $\mathbf{F}_I^{\mathrm{dip}} = Z_I E_{\mathrm{eff}}\,\hat{\mathbf{z}}$ (`forces_dipole`) and exact analytic stress (`stress_dipole`).
 - **Symmetry filtering:** When `dipole_correction=True` or `dipole_eamp != 0`, LoupDFT automatically filters both `symmetry_ops` and `invariant_operations` to the closed subgroup that fixes $z$ ($W_{22} = +1$, $W_{20}=W_{21}=W_{02}=W_{12}=0$) with zero fractional $z$-translation ($t_z \equiv 0 \pmod 1$). In-plane slab symmetries such as $C_{3v}$ on $\mathrm{Au}(111)+\mathrm{CO}$ (6 operations) are preserved automatically.
-- **Vacuum levels, work functions, and planar potential:** Every converged SCF returns `e_dipole`, `dipole`, `dipole_el`, `dipole_ion`, `dipole_field`, `dipole_emaxpos`, `dipole_jump_charge`, `vacuum_slope`, `v_vac_low`, `v_vac_high`, `work_function_low`, and `work_function_high` (all in Ha / atomic units). Vacuum plateaus are extracted from the planar-averaged **electrostatic** potential $\bar{V}_{\mathrm{es}}(z) = \langle V_{\mathrm{H}} + V_{\mathrm{loc}} + V_{\mathrm{saw}}\rangle_{xy}$ (excluding $V_{\mathrm{xc}}$, matching QE `pp.x` / `.ef1`), satisfying the Helmholtz relation $V_{\mathrm{vac,high}} - V_{\mathrm{vac,low}} = -4\pi \mu_z / A$. When `dipole_eamp != 0`, vacuum levels and work functions return `NaN`. Call `s.planar_potential()` for the full 1D arrays `z_bohr`, `z_frac`, `v_elstat`, and `rho`.
+- **Vacuum levels, work functions, and planar potential:** Every converged SCF returns `e_dipole`, `dipole`, `dipole_el`, `dipole_ion`, `dipole_field`, `dipole_emaxpos`, `dipole_jump_charge`, `vacuum_slope`, `v_vac_low`, `v_vac_high`, `work_function_low`, and `work_function_high` (all in Ha / atomic units). Vacuum plateaus are extracted from the planar-averaged **electrostatic** potential $\bar{V}_{\mathrm{es}}(z) = \langle V_{\mathrm{H}} + V_{\mathrm{loc}} + V_{\mathrm{saw}}\rangle_{xy}$ (excluding $V_{\mathrm{xc}}$, matching QE `pp.x` / `.ef1`), satisfying the Helmholtz relation $V_{\mathrm{vac,high}} - V_{\mathrm{vac,low}} = -4\pi \mu_z / A$. When `dipole_eamp != 0`, vacuum levels and work functions return `NaN`. Call `s.planar_potential()` for the full 1D arrays `z` (fractional coordinates in $[0, 1)$), `v_elstat` (Ha), and `rho` ($e/\text{Bohr}^3$).
 
 ```python
 with System(
@@ -246,9 +246,32 @@ In mode `3`, `Device::calibrate_gemm_emulation()` benchmarks native vs. emulated
 !!! note "Optional real-space projectors at $\Gamma$"
     For norm-conserving real $\Gamma$-point systems, `rs_projectors` (default `0.0`, reciprocal space) enables King–Smith Gaussian-masked real-space non-local projectors with sphere radius factor `rs_projectors` (e.g., `2.5`) and mask exponent `rs_mask` (default `2.0`). Forces, stress, and Hubbard projectors always remain in reciprocal space.
 
+## Periodic exact exchange, GKS, and TenXC v5
+
+Starting from a converged single-GPU norm-conserving `System` on a full uniform k-mesh (`symmetry=False`), LoupDFT provides post-SCF exact-exchange, nonlocal van der Waals, and fifth-rung correlation methods that never alter the parent SCF state or its forces:
+
+- **`s.exx(omega=0.42)`:** Frozen valence exact exchange (`e_x`, `e_x_lr`, `e_x_sr`) and Born–von Karman zero-mode corrections (`chi`, `chi_lr`, `chi_sr`) in Ha/cell for spin-paired insulators.
+- **`s.rvv10(b=10.0, c=0.0093)`:** $O(N \log N)$ periodic rVV10 nonlocal van der Waals correlation energy on the density FFT grid (`src/operators/periodic_rvv10.cu`).
+- **`s.tenxc_v5(...)` (blessed Periodic TenXC v5 preset; also `s.tenxc()` and `s.tenxc_v4()`):** Zero-parameter dielectric-dependent hybrid GKS (`a_lr_scf="ddh"` $\to 1/\varepsilon_\infty$ for insulators, automatically `0` for metals, with optional `ddh_init_alpha` and `ddh_escape_false_metal=True` to escape false-metal semilocal parents on 3d-TM oxides) using $\omega = 0.25\ \text{Bohr}^{-1}$, exact-constraint ITYH `sr-r2SCAN` exchange, promoted default `sr_c="r2scan_drpa"` (or `"pbe_drpa"`), 100% LR-EXX + rSE + G-space LR-dRPA with exact $q \to 0$ optical head/wings and metallic Drude plasma frequency, collinear spin (`nspin=1,2`), smearing, NLCC, rank-revealing ACE, complete-basis anisotropic $O(1/V_{\text{super}})$ LR-EXX quadrupole finite-size correction, and exact G-space Parseval GEMMs (`LrBandExchange`, velocity commutator, RPA body, and stacked 56-bit Ozaki complex GEMMs).
+
+```python
+with System(
+    cell=cell, species=["Si_ONCV_PBE-1.1.upf"], atom_species=[0, 0],
+    frac=[[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]],
+    ecut=18.0, kmesh=(2, 2, 2), symmetry=False, nbands=16, xc="r2scan",
+) as s:
+    s.scf()
+    v5 = s.tenxc_v5()
+print("TenXC v5 total (Ha):", v5["e_tot"], "eps_inf:", v5["eps_inf"], "gap (Ha):", v5["gap"])
+```
+
+Analytic forces and stress are not yet implemented for periodic EXX or `tenxc_v5()`. See [TenXC Functional](../tenxc.md) for the complete formulation, parameter reference, and solid-state benchmarks.
+
 ## Where to go next
 
+- Run periodic fifth-rung GKS + G-space LR-dRPA (`System.tenxc_v5()`): [TenXC Functional](../tenxc.md)
 - Add Hubbard corrections on localized shells: [DFT+U](dft-plus-u.md)
+- Compute crystal GIPAW NMR shieldings: [NMR Shielding (GIPAW & GIAO)](nmr.md)
 - Tune eigensolvers, Kerker/dielectric/LDOS mixing, and precision schedules: [Eigensolvers & SCF Mixing](solvers-and-mixing.md)
 - Accelerate relaxations and ab initio MD: [Warm Restarts & XL-BOMD](restarts-and-xlbomd.md)
 - Drive calculations from ASE, phonons, elasticity, folding, or concurrent labeling: [Workflows & ASE](workflows-and-ase.md)

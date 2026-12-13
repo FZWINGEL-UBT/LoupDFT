@@ -7,18 +7,20 @@ LoupDFT is built from source as a shared C++20/CUDA (or ROCm/HIP) library (`libl
 - **Operating system:** Linux x86_64 or WSL2 on Windows. Native Windows and macOS are not supported.
 - **Compiler:** A C++20 host compiler (`g++`) with OpenMP (`-fopenmp`).
 - **GPU toolchain:**
-    - **NVIDIA CUDA:** CUDA Toolkit 12.x or newer (`nvcc`, `libcufft`, `libcublas`, `libcublasLt`, `libcusolver`, `libcudart`). CUDA 13 is required for cuBLAS fixed-point FP64 emulation (`gemm_emulation`).
-    - **AMD ROCm (compile-verified only):** ROCm 7.2 or newer (`hipcc`, `hipfft`, `hipblas`, `rocsolver`, `rocblas`, `amdhip64`). See [AMD ROCm / HIP build](#amd-rocm-hip-build) below.
+    - **NVIDIA CUDA:** CUDA Toolkit 12.x or newer (`nvcc`, `libcufft`, `libcublas`, `libcublasLt`, `libcusolver`, `libcudart`). CUDA 13 is required for cuBLAS fixed-point FP64 emulation (`gemm_emulation`). For multi-GPU runs, NCCL (`libnccl.so.2` / `libnccl.so`) is discovered dynamically via `dlopen` at runtime (falling back to CUDA peer copies unless `LOUPDFT_NCCL=1`).
+    - **AMD ROCm (compile-verified only):** ROCm 7.2 or newer (`hipcc`, `hipfft`, `hipblas`, `rocsolver`, `rocblas`, `amdhip64`, plus optional runtime RCCL). See [AMD ROCm / HIP build](#amd-rocm-hip-build) below.
 - **Python 3.12** with dependencies matching the features you use:
 
 | Scope | Python packages |
 | --- | --- |
 | Core plane-wave engine (`loupdft.system`) | `numpy` |
-| Host LAPACK offload & TenXC quadrature | `scipy` |
-| ASE calculator & geometry optimization | `ase` |
+| Host LAPACK offload, TenXC quadrature, solvation/embedding solves | `scipy` |
+| ASE calculator & molecular geometry optimization (`LoupDFT`, `NativeCalculator`) | `ase` |
 | D3(BJ) dispersion (`d3=True`, `loupdft.dispersion`) | `dftd3` (`simple-dftd3`) |
-| Molecular GTO (`NativeRKS`), GIAO NMR, `TenXC`, Libxc tests | `pyscf` (plus `basis_set_exchange` for basis sets outside PySCF such as `pcSseg-2`) |
-| Test suite & code generators (`tools/xcgen`) | `pytest`, `spglib`, `sympy` |
+| Molecular GTO (`NativeRKS`/`NativeUKS`), solvation/embedding, GIAO/pNMR, `TenXC`, Libxc tests | `pyscf` (plus `basis_set_exchange` for basis sets outside PySCF such as `pcSseg-2`, `pcSseg-3`) |
+| Cross-engine QM/MACE coupling (`loupdft.qmml`, optional, lazily imported) | `loupmd` (for `MACE-POLAR-1-M/-L` polarizable embedding and Mode A/B explicit-solvent MD) |
+| Test suite & code generators (`tools/xcgen`, `tools/fftgen`) | `pytest`, `spglib`, `sympy` |
+| Documentation site (`tools/docs/requirements.txt`) | `mkdocs==1.6.1`, `mkdocs-material==9.8.1`, `mkdocstrings==1.0.8`, `mkdocstrings-python==2.0.11` |
 
 ## Build for NVIDIA CUDA
 
@@ -60,7 +62,7 @@ The CUDA build passes `-Werror cross-execution-space-call` to `nvcc` so any acci
 ## AMD ROCm / HIP build
 
 !!! warning "AMD hardware validation pending"
-    The HIP backend compiles and links under ROCm 7.2+, but numerical results and runtime behavior remain unverified. See [Multi-GPU & ROCm/HIP](guide/multi-gpu-and-rocm.md) and [Limitations & Roadmap](limitations.md).
+    The HIP backend compiles and links cleanly under ROCm 7.2+, and an MI210 verification bundle packager is included, but end-to-end numerical parity on AMD hardware remains unverified. See [Multi-GPU & ROCm/HIP](guide/multi-gpu-and-rocm.md) and [Limitations & Roadmap](limitations.md).
 
 The same `src/` tree builds for AMD GPUs via `tools/build_hip.sh` (which invokes `make GPU=hip`):
 
@@ -70,6 +72,14 @@ HIP_ARCH=gfx942 tools/build_hip.sh     # single target (MI300)
 ```
 
 `ROCM_PATH` defaults to `/opt/rocm`. Output goes to `$LOUPDFT_BUILD/<targets joined by '-'>/libloupdft.so` (for example, `~/build/loupdft/gfx90a-gfx942-gfx1100/libloupdft.so`). Point Python at it with either `LOUPDFT_ARCH=gfx90a-gfx942-gfx1100` or `LOUPDFT_LIB=/path/to/libloupdft.so`.
+
+To compile, check ELF symbols (`ldd -r`), audit CDNA kernel register/scratch usage (`-Rpass-analysis=kernel-resource-usage`), and bundle a self-contained MI210 solvation/NMR verification archive (`loupdft_solv_nmr_rocm.zip` with `run_mi210_verify.py` and optional CUDA reference JSON):
+
+```bash
+tools/package_rocm_nmr.sh --arch gfx90a --out loupdft_solv_nmr_rocm.zip
+# Optional: include a CUDA reference JSON and fail on any CDNA scratch/VGPR spill:
+tools/package_rocm_nmr.sh --arch gfx90a --cuda-ref cuda_ref_mi210.json --strict-spill
+```
 
 ## Python path and library discovery
 
