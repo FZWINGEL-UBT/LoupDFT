@@ -351,14 +351,11 @@ class DensityFit:
         # Amortize the solver setup only for large, uncompressed Coulomb fits.
         device_factor = (cholesky and self.fit_method == "dense" and self.naux >= 512
                          and compress <= 0.0 and self.omega == 0.0)
-        wfit = None
+        built = False
         if device_factor:
             accepted = ctypes.c_int()
-            wfit = np.empty_like(m)
-            check(lib().ldft_gto_metric_cholesky(self._h, _ptr(m), _ptr(wfit), ctypes.c_double(lindep),
-                                                  ctypes.byref(accepted)))
-            if not accepted.value:
-                wfit = None
+            check(lib().ldft_gto_build_cholesky(self._h, _ptr(m), ctypes.c_double(lindep), ctypes.byref(accepted)))
+            built = bool(accepted.value)
         else:
             check(lib().ldft_gto_metric(self._h, _ptr(m)))
         self.metric = m
@@ -376,7 +373,9 @@ class DensityFit:
                 check(lib().ldft_gto_build_df_compressed(self._h, _ptr(wfit), ctypes.c_int(naux_eff)))
                 self.naux_raw = self.naux
                 self.naux = naux_eff
-        if compress <= 0.0 or wfit is None:
+                built = True
+        if not built:
+            wfit = None
             if cholesky and not device_factor:
                 # W = L^-1 (M = L L^T): W^T W = M^-1 as for M^-1/2, half the flops in B <- B_raw W^T. Only when
                 # the metric is far from linear dependence (smallest pivot^2 / largest diagonal > 1e3 lindep).

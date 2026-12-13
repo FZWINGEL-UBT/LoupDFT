@@ -224,9 +224,17 @@ GPUs and with resident SCF on one GPU. Set `LOUPDFT_GTO_GPU_CPHF=0` to use
 host iterations, or `1` to request device iterations independently of SCF.
 Check `parts["timings"]["cphf_gpu"]` from `giao_shielding(mf, return_parts=True)`.
 
-Including setup and SCF, Ala4 took 7.59 s on one A100, 5.03 s on two
-and 3.52 s on four. One GPU was fastest for alanine (0.58 s).
-See `PLAN.md` §15.14 for the comparison protocol and numerical agreement.
+For PBE0/pcSseg-2 with dense fitting, Ala4 took 4.88 s on one A100,
+2.71 s on two and 1.62 s on four. These are warm-process measurements:
+each calculation builds its own fit and grids and runs SCF through the
+final shielding tensor. First-use device and communicator costs are extra.
+See `PLAN.md` §15.21 for the matched baseline, accuracy and size dependence.
+
+Large native hybrid calculations use a short tensor-core predictor on
+eligible NVIDIA GPUs. `LOUPDFT_GTO_SCF_TF32=0` disables it for the coarse
+SCF stage; `LOUPDFT_CPHF_TF32=0` disables it for the response. Neither
+changes the convergence thresholds. Set `LOUPDFT_GTO_RECYCLE=0` to request
+full diagonalization at every step instead of guarded occupied solves.
 
 Set `LOUPDFT_NCCL=1` to require NCCL (RCCL on AMD) or `LOUPDFT_NCCL=0` to use peer copies.
 For repeated calculations, release the previous system or fit and keep the same GPU

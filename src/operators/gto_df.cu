@@ -583,13 +583,13 @@ std::pair<int, int> TripleBlocks::expand(Device& dev, int norb, int s0, int s1, 
 }
 
 bool auxiliary_metric(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, const double* rys,
-                      double omega, double* out, double* w, double lindep) {
+                      double omega, double* out, double* w, double lindep, double* device_w) {
   auto& ar = dev.arena();
   ArenaScope sc(ar);
   const int nc = aux.ncart, ns = aux.nsph, na = aux.nshell, first = orb.nshell;
   const i64 nn = i64(ns) * ns, nt = i64(na) * na;
   LDFT_REQUIRE(nt <= std::numeric_limits<int>::max(), "gto: too many metric pairs");
-  double* z = ar.alloc<double>(nn);
+  double* z = device_w ? device_w : ar.alloc<double>(nn);
   {
     ArenaScope work(ar);
     Triple* tr = ar.alloc<Triple>(nt);
@@ -602,7 +602,7 @@ bool auxiliary_metric(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevB
     orb_to_sph(dev, aux, m, y, z, 1);
   }
   dev.download(out, z, nn * sizeof(double));
-  if (!w) return false;
+  if (!w && !device_w) return false;
 
   // Column-major upper = row-major lower. Keep the unfactored metric on
   // the host for public access and for the spectral fallback.
@@ -611,16 +611,27 @@ bool auxiliary_metric(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevB
   if (info) return false;
   double* piv = ar.alloc<double>(ns);
   parallel_for(dev, ns, [=] __device__(i64 i) { piv[i] = z[i * (ns + 1)]; });
-  dev.download(w, piv, ns * sizeof(double));
+  std::vector<double> diag(ns);
+  dev.download(diag.data(), piv, ns * sizeof(double));
   double scale = 1.0;
   for (int i = 0; i < ns; ++i) scale = std::max(scale, out[i64(i) * (ns + 1)]);
-  for (int i = 0; i < ns; ++i)
-    if (!(w[i] * w[i] > 1e3 * lindep * scale)) return false;
+  for (double d : diag)
+    if (!(d * d > 1e3 * lindep * scale)) return false;
   dense_solver::trtri_real(dev, z, ns);
   parallel_for(dev, nn, [=] __device__(i64 i) {
     if (i % ns > i / ns) z[i] = 0.0;
   });
-  dev.download(w, z, nn * sizeof(double));
+  if (w) dev.download(w, z, nn * sizeof(double));
+  return true;
+}
+
+bool GtoDf::build_cholesky(double* out, double lindep) {
+  LDFT_REQUIRE(!w_, "gto: Cholesky build requires a fresh fit");
+  const int n = aux_.nsph;
+  w_ = dev_.arena().alloc<double>(i64(n) * n);
+  // On rejection build() overwrites the same allocation with the spectral factor.
+  if (!auxiliary_metric(dev_, orb_, aux_, rys_, omega_, out, nullptr, lindep, w_)) return false;
+  build(nullptr, n);
   return true;
 }
 
@@ -742,9 +753,9 @@ void GtoDf::build(const double* w, int naux_eff) {
     }
   }
   if (!w_) w_ = ar.alloc<double>(static_cast<i64>(nau) * nau_raw);
-  dev_.upload(w_, w, static_cast<std::size_t>(nau) * nau_raw * sizeof(double));  // column-major W^T
+  if (w) dev_.upload(w_, w, static_cast<std::size_t>(nau) * nau_raw * sizeof(double));  // column-major W^T
   w_lower_ = (nau == nau_raw);
-  for (int i = 0; i < nau && w_lower_; ++i)
+  for (int i = 0; w && i < nau && w_lower_; ++i)
     for (int j = i + 1; j < nau_raw; ++j)
       if (w[static_cast<i64>(i) * nau_raw + j] != 0.0) {
         w_lower_ = false;

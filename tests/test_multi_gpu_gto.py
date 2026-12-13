@@ -202,6 +202,27 @@ def _mol_and_aux(syms, pos, basis="def2-svp", auxbasis="def2-universal-jkfit"):
     return mol, aux
 
 
+@pytest.mark.parametrize("gpus", [[0], G3])
+@pytest.mark.parametrize("lindep", [1e-9, 1e-3])
+def test_device_cholesky_and_spectral_fallback(gpus, lindep, monkeypatch):
+    # A small orbital space with a large, ragged auxiliary partition. A large
+    # cutoff forces the rejection path to overwrite every partially built shard.
+    monkeypatch.setenv("LOUPDFT_GTO_CHOLESKY_W", "1")
+    mol, aux = _mol_and_aux(ALA_SYM, ALA_POS, basis="sto-3g")
+    fit = DensityFit(mol, aux, lindep=lindep, gpus=gpus)
+    m = aux.intor_symmetric("int2c2e")
+    np.testing.assert_allclose(fit.metric, m, atol=1e-10, rtol=1e-10)
+    raw = df.incore.aux_e2(mol, aux).reshape(mol.nao**2, aux.nao)
+    x = np.random.default_rng(59).normal(size=(mol.nao, 3))
+    dm = x @ x.T
+    values, vectors = np.linalg.eigh(m)
+    keep = values > lindep
+    v = vectors[:, keep]
+    weights = v @ ((v.T @ (raw.T @ dm.ravel())) / values[keep])
+    expected = (raw @ weights).reshape(dm.shape)
+    np.testing.assert_allclose(fit.get_j(dm), expected, atol=1e-8, rtol=1e-9)
+
+
 @pytest.mark.parametrize("gpus", [G2, G3])
 @pytest.mark.parametrize("cholesky_w", ["1", "0"])
 def test_mgpu_df_operators_h2o(gpus, cholesky_w, monkeypatch):

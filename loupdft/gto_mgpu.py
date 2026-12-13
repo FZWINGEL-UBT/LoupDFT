@@ -84,7 +84,8 @@ def create_mgpu_handle(mol, gpu_list, si, sd, e, c, c2s, ai, ad, ae, ac, a2s, ar
     per_c = 8 * (3 * nco**2 + 4 * nn + 3 * sbc) + 12 * pairs
     metric = 12 * len(ai)**2 + 8 * (nca**2 + nca * naux + naux**2)
     basis = 8 * (nco * nao + nca * naux + 2 * nn) + (64 << 20)
-    need = basis + metric
+    # Rank zero holds its final interleaved shard while factoring the full metric.
+    need = basis + metric + 8 * naux * fitted[0]
     for p, q in zip(fitted, raw):
         pb = min(p, 65535, max(1, int(unpack // (8 * nn))))
         persistent = 8 * p * (npair + naux + sbc)

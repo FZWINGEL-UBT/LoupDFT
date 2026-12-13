@@ -545,11 +545,47 @@ bool GtoMgpu::metric(double* out, double* w, double lindep) {
   return accepted;
 }
 
+bool GtoMgpu::build_cholesky(double* out, double lindep) {
+  const int n = naux(), g = ngpu();
+  auto& root = *ranks_[0];
+  Device& dev = *root.dev;
+  LDFT_REQUIRE(!root.w_sub, "gto mgpu: Cholesky build requires a fresh fit");
+  threads_->run([&](int r) {
+    auto& rk = *ranks_[r];
+    rk.w_sub = rk.dev->arena().alloc<double>(i64(n) * rk.nloc);
+  });
+  {
+    ArenaScope scope(dev.arena());
+    double* w = dev.arena().alloc<double>(i64(n) * n);
+    if (!auxiliary_metric(dev, root.orb, root.aux, root.rys, 0.0, out, nullptr, lindep, w)) return false;
+
+    // Scatter interleaved rows of W before the first collective. One root
+    // stream orders packing and peer copies, so NCCL can still start in
+    // parallel and the staging panel need only fit the largest remote shard.
+    double* stage = nullptr;
+    for (int r = 0; r < g; ++r) {
+      auto& rk = *ranks_[r];
+      const i64 count = i64(n) * rk.nloc;
+      const bool local = rk.dev->id() == dev.id();
+      if (!local && !stage) stage = dev.arena().alloc<double>(count);
+      double* dst = local ? rk.w_sub : stage;
+      parallel_for(dev, count, [=] __device__(i64 i) {
+        dst[i] = w[(i / n * g + r) * n + i % n];
+      });
+      if (!local)
+        LDFT_CUDA(gpuMemcpyPeerAsync(rk.w_sub, rk.dev->id(), stage, dev.id(), count * sizeof(double), dev.stream()));
+    }
+    dev.sync();
+  }
+  build(nullptr);
+  return true;
+}
+
 void GtoMgpu::build(const double* w) {
   const int nau = aux_h_.nsph, ns = orb_h_.nsph;
   const i64 nn = static_cast<i64>(ns) * ns, np = npair();
   bool w_lower = true;
-  for (int i = 0; i < nau && w_lower; ++i)
+  for (int i = 0; w && i < nau && w_lower; ++i)
     for (int j = i + 1; j < nau; ++j)
       if (w[static_cast<i64>(i) * nau + j] != 0.0) {
         w_lower = false;
@@ -572,7 +608,7 @@ void GtoMgpu::build(const double* w) {
       rk.pblk = static_cast<int>(std::clamp(ubytes / (8.0 * nn), 1.0, double(std::min(rk.nloc, 65535))));
     if (!rk.b && rk.nloc > 0) rk.b = ar.alloc<double>(np * rk.nloc);
     if (!rk.w_sub && rk.nloc > 0) rk.w_sub = ar.alloc<double>(static_cast<i64>(nau) * rk.nloc);
-    if (rk.nloc > 0) {
+    if (w && rk.nloc > 0) {
       std::vector<double> ws(static_cast<std::size_t>(nau) * rk.nloc);
       for (int j = 0; j < rk.nloc; ++j) {
         const int p = r + j * g;

@@ -242,8 +242,16 @@ int ldft_gto_metric_cholesky(ldft_gto* g, double* out, double* w, double lindep,
   });
 }
 
+int ldft_gto_build_cholesky(ldft_gto* g, double* out, double lindep, int* accepted) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->mgpu || g->df, "gto: Cholesky build requires dense DF");
+    *accepted = g->mgpu ? g->mgpu->build_cholesky(out, lindep) : g->df->build_cholesky(out, lindep);
+  });
+}
+
 int ldft_gto_build_df(ldft_gto* g, const double* w) {
   return guarded_on(g, [&] {
+    LDFT_REQUIRE(w, "gto: missing fitting matrix");
     if (g->mgpu) return g->mgpu->build(w);
     LDFT_REQUIRE(g->df, "gto: ldft_gto_build_df called on local DF handle");
     g->df->build(w, g->df->naux_raw());

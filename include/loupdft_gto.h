@@ -56,6 +56,9 @@ void ldft_gto_free(ldft_gto* g);
 int ldft_gto_metric(ldft_gto* g, double* out);
 /* Dense DF: always return the metric. Only when accepted=1 is w the row-major inverse lower Cholesky factor. */
 int ldft_gto_metric_cholesky(ldft_gto* g, double* out, double* w, double lindep, int* accepted);
+/* Fresh dense fit: return the raw metric and build B with the device inverse Cholesky factor.
+   If accepted=0 no B was built: supply a spectral factor to ldft_gto_build_df. */
+int ldft_gto_build_cholesky(ldft_gto* g, double* out, double lindep, int* accepted);
 /* B = W (Q|mn) with the fitting matrix W (naux x naux, row-major), e.g. the metric's inverse square root. */
 int ldft_gto_build_df(ldft_gto* g, const double* w);
 /* Builds the sparse local DF fit with fitting matrix W (W^T W = M^-1) and global metric M (both naux x naux). */

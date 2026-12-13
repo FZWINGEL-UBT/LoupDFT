@@ -94,6 +94,7 @@ class GtoDf {
   void mo_ov_tensor_f32(const double* co, int nocc, const double* cv, int nvirt, float* bia) const;
   // The auxiliary metric in spherical functions (naux_raw x naux_raw, row-major), on the host.
   bool metric(double* out, double* w = nullptr, double lindep = 0);
+  bool build_cholesky(double* out, double lindep);
   // W is naux_eff x naux_raw, row-major on the host. Rectangular for spectral compression.
   void build(const double* w, int naux_eff);
   void coulomb(const double* d, double* j);
@@ -247,9 +248,9 @@ class GtoDf {
 
 // Shell Cartesian offsets must be set before upload; the host basis can be shared across ranks.
 GtoDf::DevBasis upload_basis(Device& dev, const HostBasis& h);
-// Compute (P|Q); optionally also return its inverse Cholesky factor when safely positive definite.
+// Compute (P|Q); optionally return its inverse Cholesky factor to the host or directly into device storage.
 bool auxiliary_metric(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, const double* rys,
-                      double omega, double* out, double* w, double lindep);
+                      double omega, double* out, double* w, double lindep, double* device_w = nullptr);
 // Transform the middle axis of [outer][cart][stride] to columns j0 .. j0 + nj - 1.
 // For a sliced auxiliary block (outer == 1), input column zero is Cartesian function cbase.
 void sph_axis(Device& dev, const GtoDf::DevBasis& b, int j0, int nj, int cbase, i64 stride, i64 outer,
