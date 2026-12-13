@@ -11,6 +11,7 @@
 #include "operators/gto_grid.hpp"
 #include "operators/gto_snk.hpp"
 #include "operators/gto_rpa.hpp"
+#include "operators/gto_rpa_nmr.hpp"
 #include "operators/gto_mgpu.hpp"
 #include "numerics/blas.hpp"
 #include "numerics/ozaki.hpp"
@@ -1154,6 +1155,142 @@ int ldft_gto_snk_exchange_right(ldft_gto* g, const double* x, int nset, int anti
     g->snk->set_single(g->single);
     g->snk->exchange_right(dx, nset, dk, anti != 0);
     g->dev->download(k, dk, nn * nset * sizeof(double));
+  });
+}
+
+int ldft_gto_drpa_nmr_response(ldft_gto* g, int naux, int noc, int nv, const double* b0_ia, const double* b1_ia,
+                               const double* eo_act, const double* ev, const double* f1_oo, const double* f1_vv,
+                               const double* omegas, const double* weights, int nomega, double* p0_oo, double* p0_vv,
+                               double* gam0, double* p1_oo, double* p1_vv, double* gam1) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(!g->mgpu && g->dev, "gto: drpa_nmr_response requires a single-GPU handle");
+    gto::drpa_nmr_response(*g->dev, naux, noc, nv, b0_ia, b1_ia, eo_act, ev, f1_oo, f1_vv, omegas, weights, nomega,
+                           p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1);
+  });
+}
+
+int ldft_gto_mp2_nmr_response(ldft_gto* g, int naux, int noc, int nv, const double* b0_ia, const double* b1_ia,
+                              const double* eo_act, const double* ev, const double* f1_oo, const double* f1_vv,
+                              double c_os, double c_ss, int max_tile_mb, double* p0_oo, double* p0_vv, double* gam0,
+                              double* p1_oo, double* p1_vv, double* gam1) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(!g->mgpu && g->dev, "gto: mp2_nmr_response requires a single-GPU handle");
+    gto::mp2_nmr_response(*g->dev, naux, noc, nv, b0_ia, b1_ia, eo_act, ev, f1_oo, f1_vv, c_os, c_ss, p0_oo, p0_vv,
+                          gam0, p1_oo, p1_vv, gam1, max_tile_mb);
+  });
+}
+
+int ldft_gto_giao_k_mat(ldft_gto* g, const double* dm, const double* centres, double* vk) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->df, "gto: giao_k_mat requires single-GPU dense DF");
+    const int n = g->df->nao();
+    const i64 nn = static_cast<i64>(n) * n;
+    ArenaScope sc(g->dev->arena());
+    double* dvk = g->dev->arena().alloc<double>(3 * nn);
+    g->dev->upload(g->d_mat, dm, nn * sizeof(double));
+    const std::vector<double> cen(centres, centres + 3LL * n);
+    g->df->giao_k_mat(g->d_mat, cen, dvk);
+    g->dev->download(vk, dvk, 3 * nn * sizeof(double));
+  });
+}
+
+int ldft_gto_gamma_lagrangian_nmr(ldft_gto* g, const double* co, int nocc, const double* co_act, int noc,
+                                  const double* c_core, int ncore, const double* cv, int nv, const double* c1,
+                                  const double* gam0, const double* gam1, const double* centres, double* l0_ai,
+                                  double* l1_ai, double* l0_ic, double* l1_ic) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->df, "gto: gamma_lagrangian_nmr requires single-GPU dense DF");
+    const int n = g->df->nao();
+    const int neff = g->df->naux();
+    const i64 nn = static_cast<i64>(n) * n;
+    const i64 n_gam = static_cast<i64>(neff) * noc * nv;
+    const i64 n_ai = static_cast<i64>(nocc) * nv;
+    const i64 n_ic = static_cast<i64>(ncore) * noc;
+    auto& ar = g->dev->arena();
+    ArenaScope sc(ar);
+    double* dco = (nocc > 0) ? ar.alloc<double>(static_cast<i64>(n) * nocc) : nullptr;
+    double* dco_act = (noc > 0) ? ar.alloc<double>(static_cast<i64>(n) * noc) : nullptr;
+    double* dc_core = (ncore > 0) ? ar.alloc<double>(static_cast<i64>(n) * ncore) : nullptr;
+    double* dcv = (nv > 0) ? ar.alloc<double>(static_cast<i64>(n) * nv) : nullptr;
+    double* dc1 = ar.alloc<double>(3 * nn);
+    double* dgam0 = (n_gam > 0) ? ar.alloc<double>(n_gam) : nullptr;
+    double* dgam1 = (n_gam > 0) ? ar.alloc<double>(3 * n_gam) : nullptr;
+    double* dl0_ai = (n_ai > 0) ? ar.alloc<double>(n_ai) : nullptr;
+    double* dl1_ai = (n_ai > 0) ? ar.alloc<double>(3 * n_ai) : nullptr;
+    double* dl0_ic = (n_ic > 0) ? ar.alloc<double>(n_ic) : nullptr;
+    double* dl1_ic = (n_ic > 0) ? ar.alloc<double>(3 * n_ic) : nullptr;
+    if (dco) g->dev->upload(dco, co, static_cast<std::size_t>(n) * nocc * sizeof(double));
+    if (dco_act) g->dev->upload(dco_act, co_act, static_cast<std::size_t>(n) * noc * sizeof(double));
+    if (dc_core) g->dev->upload(dc_core, c_core, static_cast<std::size_t>(n) * ncore * sizeof(double));
+    if (dcv) g->dev->upload(dcv, cv, static_cast<std::size_t>(n) * nv * sizeof(double));
+    g->dev->upload(dc1, c1, static_cast<std::size_t>(3 * nn) * sizeof(double));
+    if (dgam0) g->dev->upload(dgam0, gam0, static_cast<std::size_t>(n_gam) * sizeof(double));
+    if (dgam1) g->dev->upload(dgam1, gam1, static_cast<std::size_t>(3 * n_gam) * sizeof(double));
+    const std::vector<double> cen(centres, centres + 3LL * n);
+    g->df->gamma_lagrangian_nmr(dco, nocc, dco_act, noc, dc_core, ncore, dcv, nv, dc1, dgam0, dgam1, cen, dl0_ai,
+                                dl1_ai, dl0_ic, dl1_ic);
+    if (dl0_ai) g->dev->download(l0_ai, dl0_ai, static_cast<std::size_t>(n_ai) * sizeof(double));
+    if (dl1_ai) g->dev->download(l1_ai, dl1_ai, static_cast<std::size_t>(3 * n_ai) * sizeof(double));
+    if (dl0_ic) g->dev->download(l0_ic, dl0_ic, static_cast<std::size_t>(n_ic) * sizeof(double));
+    if (dl1_ic) g->dev->download(l1_ic, dl1_ic, static_cast<std::size_t>(3 * n_ic) * sizeof(double));
+  });
+}
+
+int ldft_gto_fxc_set_ref(ldft_gto* g, const double* x0, int ncol0) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(!g->mgpu, "gto: fxc_set_ref requires a single GPU");
+    LDFT_REQUIRE(g->grid, "gto: no grid");
+    const int n = g->orb.nsph;
+    ArenaScope sc(g->dev->arena());
+    double* dx0 = (ncol0 > 0 && x0) ? g->dev->arena().alloc<double>(static_cast<i64>(n) * ncol0) : nullptr;
+    if (dx0) g->dev->upload(dx0, x0, static_cast<std::size_t>(n) * ncol0 * sizeof(double));
+    g->grid->fxc_set_ref(dx0, ncol0);
+  });
+}
+
+int ldft_gto_fxc_apply(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* dx,
+                       const double* dy, int ncol_d, double h, int proj_right, double* v) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(!g->mgpu, "gto: fxc_apply requires a single GPU");
+    LDFT_REQUIRE(g->grid, "gto: no grid");
+    const int n = g->orb.nsph;
+    const i64 nn = static_cast<i64>(n) * n;
+    ArenaScope sc(g->dev->arena());
+    g->grid->set_single(g->single);
+    if (ncol_d <= 0) {
+      LDFT_REQUIRE(proj_right == 0, "gto: fxc_apply(proj_right) requires ncol_d > 0");
+      g->dev->upload(g->d_mat, dx, static_cast<std::size_t>(nn) * sizeof(double));
+      g->grid->fxc_apply({kind, x_scale, c_scale, omega}, g->d_mat, nullptr, 0, h, g->d_out, false);
+      g->dev->download(v, g->d_out, static_cast<std::size_t>(nn) * sizeof(double));
+    } else {
+      double* ddx = g->dev->arena().alloc<double>(static_cast<i64>(n) * ncol_d);
+      double* ddy = (dy == dx) ? ddx : g->dev->arena().alloc<double>(static_cast<i64>(n) * ncol_d);
+      g->dev->upload(ddx, dx, static_cast<std::size_t>(n) * ncol_d * sizeof(double));
+      if (ddy != ddx) g->dev->upload(ddy, dy, static_cast<std::size_t>(n) * ncol_d * sizeof(double));
+      if (proj_right != 0) {
+        double* dv = g->dev->arena().alloc<double>(static_cast<i64>(n) * ncol_d);
+        g->grid->fxc_apply({kind, x_scale, c_scale, omega}, ddx, ddy, ncol_d, h, dv, true);
+        g->dev->download(v, dv, static_cast<std::size_t>(n) * ncol_d * sizeof(double));
+      } else {
+        g->grid->fxc_apply({kind, x_scale, c_scale, omega}, ddx, ddy, ncol_d, h, g->d_out, false);
+        g->dev->download(v, g->d_out, static_cast<std::size_t>(nn) * sizeof(double));
+      }
+    }
+  });
+}
+
+int ldft_gto_fxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* dm_delta,
+                      double h, double* v) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(!g->mgpu, "gto: fxc_giao requires a single GPU");
+    LDFT_REQUIRE(g->grid, "gto: no grid");
+    const int n = g->orb.nsph;
+    const i64 nn = static_cast<i64>(n) * n;
+    ArenaScope sc(g->dev->arena());
+    double* dv = g->dev->arena().alloc<double>(3 * nn);
+    g->dev->upload(g->d_mat, dm_delta, static_cast<std::size_t>(nn) * sizeof(double));
+    g->grid->fxc_giao({kind, x_scale, c_scale, omega}, g->d_mat, h, dv);
+    g->dev->download(v, dv, static_cast<std::size_t>(3 * nn) * sizeof(double));
   });
 }
 

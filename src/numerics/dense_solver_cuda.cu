@@ -298,6 +298,50 @@ int potrf_real(Device& dev, double* a, int n) {
   return h;
 }
 
+int cholesky_upper_inv_real(Device& dev, double* a, int n) {
+  if (n <= 0) return 0;
+  ArenaScope scope(dev.arena());
+  cusolverDnParams_t params = nullptr;
+  LDFT_LIB("cuSOLVER", cusolverDnCreateParams(&params));
+  std::size_t pdev = 0, phost = 0, tdev = 0, thost = 0;
+  int status = cusolverDnXpotrf_bufferSize(dev.solver(), params, CUBLAS_FILL_MODE_UPPER, n, CUDA_R_64F, a, n,
+                                           CUDA_R_64F, &pdev, &phost);
+  if (status == 0)
+    status = cusolverDnXtrtri_bufferSize(dev.solver(), CUBLAS_FILL_MODE_UPPER, CUBLAS_DIAG_NON_UNIT, n, CUDA_R_64F, a, n,
+                                         &tdev, &thost);
+  if (status != 0) {
+    cusolverDnDestroyParams(params);
+    LDFT_FAIL("cuSOLVER status " << status << " sizing real cholesky inverse");
+  }
+  const std::size_t wdev = std::max<std::size_t>({pdev, tdev, 256});
+  void* bdev = dev.arena().alloc_bytes(wdev);
+  std::vector<char> bhost(std::max<std::size_t>({phost, thost, 8}));
+  int* info = dev.arena().alloc<int>(1);
+  status = cusolverDnXpotrf(dev.solver(), params, CUBLAS_FILL_MODE_UPPER, n, CUDA_R_64F, a, n, CUDA_R_64F, bdev, wdev,
+                            bhost.data(), phost, info);
+  if (status != 0) {
+    cusolverDnDestroyParams(params);
+    LDFT_FAIL("cuSOLVER status " << status << " in real cholesky inverse (potrf)");
+  }
+  int h = 0;
+  dev.download(&h, info, sizeof(int));
+  if (h != 0) {
+    cusolverDnDestroyParams(params);
+    return h;
+  }
+  status = cusolverDnXtrtri(dev.solver(), CUBLAS_FILL_MODE_UPPER, CUBLAS_DIAG_NON_UNIT, n, CUDA_R_64F, a, n, bdev, wdev,
+                            bhost.data(), thost, info);
+  cusolverDnDestroyParams(params);
+  LDFT_REQUIRE(status == 0, "cuSOLVER status " << status << " in real cholesky inverse (trtri)");
+  dev.download(&h, info, sizeof(int));
+  if (h != 0) return h;
+  const i64 nn = static_cast<i64>(n) * n;
+  parallel_for(dev, nn, [=] __device__(i64 i) {
+    if (i % n > i / n) a[i] = 0.0;
+  });
+  return 0;
+}
+
 static std::size_t syevd_one(Device& dev, void* a, int n, double* w, cudaDataType type, cusolverEigMode_t mode,
                              bool query) {
   ArenaScope scope(dev.arena());

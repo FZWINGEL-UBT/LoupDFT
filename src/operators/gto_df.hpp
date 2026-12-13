@@ -97,6 +97,18 @@ class GtoDf {
   // g_out (device 3 * naux_eff * nL * nR, overwritten): index R + naux_eff * (r + nR * (l + nL * x)).
   void giao_mo_tensor(const double* cl, int nL, const double* cr, int nR, const std::vector<double>& centres,
                       double* g_out);
+  // Single-pass exact FP64 GIAO exchange K^(1),x[M] (3 x nao x nao, column-major, antisymmetric; same sign
+  // convention as giao_jk) for an arbitrary real symmetric AO matrix M (device nao x nao), without eigendecomposition.
+  // Supports omega >= 0 and spectrally compressed stored dense DF.
+  void giao_k_mat(const double* dm, const std::vector<double>& centres, double* vk);
+  // AO-contracted GPU 3-index correlated NMR Lagrangian contractions L^Gamma_{aI} and L^Gamma_{ic} (0th & 1st order)
+  // without forming the O(naux * nv^2) virtual-virtual B_{P,ab} tensor (Gauss, JCP 99, 3629 (1993); Loibl & Schutz,
+  // JCP 137, 084107 (2012)). All matrix pointers are device buffers (co/co_act/c_core/cv/c1 col-major; gam0/gam1
+  // C-order (naux_eff, noc, nv); outputs l0_ai/l1_ai C-order (nv, nocc) and l0_ic/l1_ic C-order (noc, ncore), overwritten).
+  void gamma_lagrangian_nmr(const double* co, int nocc, const double* co_act, int noc, const double* c_core, int ncore,
+                            const double* cv, int nv, const double* c1, const double* gam0, const double* gam1,
+                            const std::vector<double>& centres, double* l0_ai, double* l1_ai, double* l0_ic,
+                            double* l1_ic);
   int npair() const { return npair_; }
   // exchange() in single precision (unpacked blocks, products and per-block sums in FP32, summed in FP64):
   // about 1e-7 relative, for early SCF cycles

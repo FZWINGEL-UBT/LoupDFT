@@ -26,9 +26,17 @@ from .molecular_nmr import (
 )
 
 
+def _use_gpu_corr():
+    return os.environ.get("LOUPDFT_NMR_GPU_CORR", "1") != "0"
+
+
 def _k_sym(fit, mat, max_cols=64):
-    """GPU DF exchange K[M] for a general real symmetric AO matrix M (column-chunked for arena safety)."""
-    w, u = np.linalg.eigh(0.5 * (mat + mat.T))
+    """GPU DF exchange K[M] for a general real symmetric AO matrix M."""
+    sym = 0.5 * (mat + mat.T)
+    if _use_gpu_corr() and getattr(fit, "fit_method", "dense") == "dense" and not getattr(fit, "direct", False):
+        k = fit.get_k(sym)
+        return 0.5 * (k + k.T)
+    w, u = np.linalg.eigh(sym)
     scale = max(float(np.abs(w).max()), 1e-300)
     keep = np.abs(w) > 1e-14 * scale
     if not np.any(keep):
@@ -44,10 +52,13 @@ def _k_sym(fit, mat, max_cols=64):
 
 
 def _k_anti(fit, mat, max_cols=64):
-    """GPU DF exchange K[M] for a general real antisymmetric AO matrix M (column-chunked for arena safety)."""
+    """GPU DF exchange K[M] for a general real antisymmetric AO matrix M."""
     a = 0.5 * (mat - mat.T)
     if float(np.abs(a).max()) < 1e-16:
         return np.zeros_like(mat)
+    if _use_gpu_corr() and getattr(fit, "fit_method", "dense") == "dense" and not getattr(fit, "direct", False):
+        k = fit.get_k(a)
+        return 0.5 * (k - k.T)
     u, s, vt = np.linalg.svd(a, full_matrices=False)
     keep = s > 1e-14 * max(float(s[0]), 1e-300)
     if not np.any(keep):
@@ -64,8 +75,12 @@ def _k_anti(fit, mat, max_cols=64):
 
 
 def _giao_k_sym(fit, mat, max_cols=32):
-    """GPU GIAO K^(1)[M] (3, nao, nao) for a general real symmetric AO matrix M (column-chunked)."""
-    w, u = np.linalg.eigh(0.5 * (mat + mat.T))
+    """GPU GIAO K^(1)[M] (3, nao, nao) for a general real symmetric AO matrix M."""
+    sym = 0.5 * (mat + mat.T)
+    if (_use_gpu_corr() and hasattr(fit, "giao_k_mat") and getattr(fit, "fit_method", "dense") == "dense"
+            and not getattr(fit, "direct", False) and not getattr(fit, "work_host", False)):
+        return fit.giao_k_mat(sym)
+    w, u = np.linalg.eigh(sym)
     scale = max(float(np.abs(w).max()), 1e-300)
     pos = w > 1e-14 * scale
     neg = w < -1e-14 * scale
@@ -352,6 +367,15 @@ def _accumulate_gamma_lagrangian(fit, co, co_act, c_core, cv, c1, gam0, gam1,
     naux = fit.naux
     if naux == 0 or co_act.shape[1] == 0 or nv == 0:
         return
+    if (_use_gpu_corr() and hasattr(fit, "gamma_lagrangian_nmr") and getattr(fit, "fit_method", "dense") == "dense"
+            and not getattr(fit, "direct", False) and not getattr(fit, "work_host", False)):
+        dl0_ai, dl1_ai, dl0_ic, dl1_ic = fit.gamma_lagrangian_nmr(co, co_act, c_core, cv, c1, gam0, gam1)
+        l0_ai += dl0_ai
+        l1_ai += dl1_ai
+        if ncore > 0:
+            l0_ic += dl0_ic
+            l1_ic += dl1_ic
+        return
     c1_o = c1[:, :, :nocc]
     c1_act = c1[:, :, ncore:nocc]
     c1_c = c1[:, :, :ncore]
@@ -602,7 +626,12 @@ def giao_shielding_correlated(
             else:
                 fit_corr_full = fit_j
             b0_f, b1_f = _build_b0_b1(fit_corr_full, Co_act, Cv, c1_act, c1_v)
-            p0o, p0v, g0_f, p1o, p1v, g1_f = _mp2_response(b0_f, b1_f, eo_act, ev, f1_oo_act, f1_vv, c_os, c_ss)
+            if _use_gpu_corr() and hasattr(fit_corr_full, "mp2_nmr_response"):
+                p0o, p0v, g0_f, p1o, p1v, g1_f = fit_corr_full.mp2_nmr_response(
+                    b0_f, b1_f, eo_act, ev, f1_oo_act, f1_vv, c_os, c_ss)
+            else:
+                p0o, p0v, g0_f, p1o, p1v, g1_f = _mp2_response(
+                    b0_f, b1_f, eo_act, ev, f1_oo_act, f1_vv, c_os, c_ss)
             p0_oo += p0o
             p0_vv += p0v
             p1_oo += p1o
@@ -637,8 +666,12 @@ def giao_shielding_correlated(
                 dmin = float(ev[0] - eo_act[-1])
                 dmax = float(ev[-1] - eo_act[0])
                 omegas, weights = imaginary_freq_quadrature(tx.nomega, dmin, dmax)
-                p0o, p0v, g0_r, p1o, p1v, g1_r = _drpa_response(b0_l, b1_l, eo_act, ev, f1_oo_act, f1_vv,
-                                                                omegas, weights)
+                if _use_gpu_corr() and hasattr(fit_corr_lr, "drpa_nmr_response"):
+                    p0o, p0v, g0_r, p1o, p1v, g1_r = fit_corr_lr.drpa_nmr_response(
+                        b0_l, b1_l, eo_act, ev, f1_oo_act, f1_vv, omegas, weights)
+                else:
+                    p0o, p0v, g0_r, p1o, p1v, g1_r = _drpa_response(
+                        b0_l, b1_l, eo_act, ev, f1_oo_act, f1_vv, omegas, weights)
                 p0_oo += p0o
                 p0_vv += p0v
                 p1_oo += p1o
@@ -646,7 +679,12 @@ def giao_shielding_correlated(
                 g0_l += g0_r
                 g1_l += g1_r
             if do_mp2:
-                p0o, p0v, g0_m, p1o, p1v, g1_m = _mp2_response(b0_l, b1_l, eo_act, ev, f1_oo_act, f1_vv, -c_os, -c_ss)
+                if _use_gpu_corr() and hasattr(fit_corr_lr, "mp2_nmr_response"):
+                    p0o, p0v, g0_m, p1o, p1v, g1_m = fit_corr_lr.mp2_nmr_response(
+                        b0_l, b1_l, eo_act, ev, f1_oo_act, f1_vv, -c_os, -c_ss)
+                else:
+                    p0o, p0v, g0_m, p1o, p1v, g1_m = _mp2_response(
+                        b0_l, b1_l, eo_act, ev, f1_oo_act, f1_vv, -c_os, -c_ss)
                 p0_oo += p0o
                 p0_vv += p0v
                 p1_oo += p1o
@@ -676,60 +714,92 @@ def giao_shielding_correlated(
         d_ca_0 = Co_act @ z0_ca @ C_core.T
         d_unrel_0 = d_unrel_0 + d_ca_0 + d_ca_0.T
 
+    use_gpu_fxc = (_use_gpu_corr() and hasattr(fit_j, "fxc_set_ref")
+                   and len(getattr(fit_j, "gpus", ())) <= 1)
+    if use_gpu_fxc:
+        fit_j.fxc_set_ref(X_rks)
+
     def fxc_apply_sym(mat):
         norm = float(np.linalg.norm(mat))
         if norm < 1e-18:
             return np.zeros_like(mat)
         h = 1.0e-6 / max(norm, 1.0)
+        if use_gpu_fxc:
+            return fit_j.fxc_apply(kind=xc_kind, x_scale=x_scale, c_scale=c_scale, omega=omega, dm_delta=mat, h=h)
         _, _, vp = fit_j.vxc(dm=dm0 + h * mat, kind=xc_kind, x_scale=x_scale, c_scale=c_scale, omega=omega)
         _, _, vm = fit_j.vxc(dm=dm0 - h * mat, kind=xc_kind, x_scale=x_scale, c_scale=c_scale, omega=omega)
         return (vp - vm) / (2.0 * h)
 
-    def fxc_apply_ov(z_mat):
-        # D(+-h) = 2 (Co +- 0.5 h Cv Z)(Co +- 0.5 h Cv Z)^T = D0 +- h (Cv Z Co^T + Co Z^T Cv^T) + O(h^2)
+    def fxc_apply_ov_right(z_mat, cx):
+        # Returns (f_xc[Cv Z Co^T + Co Z^T Cv^T] @ Co) directly on GPU (O(nao * nocc * ngrid))
         norm = float(np.linalg.norm(z_mat))
         if norm < 1e-18:
-            return np.zeros((nao, nao), dtype=float)
+            return np.zeros((nao, nocc), dtype=float)
         h = 1.0e-6 / max(norm, 1.0)
-        dz = 0.5 * h * (Cv @ z_mat)
+        if use_gpu_fxc:
+            return fit_j.fxc_apply(kind=xc_kind, x_scale=x_scale, c_scale=c_scale, omega=omega,
+                                   dx=cx, dy=Co, h=h, proj_right=True)
+        dz = 0.5 * h * cx
         xp = np.sqrt(2.0) * (Co + dz)
         xm = np.sqrt(2.0) * (Co - dz)
         _, _, vp = fit_j.vxc(None, xc_kind, x_scale, c_scale, factors=xp, omega=omega)
         _, _, vm = fit_j.vxc(None, xc_kind, x_scale, c_scale, factors=xm, omega=omega)
-        return (vp - vm) / (2.0 * h)
+        return ((vp - vm) / (2.0 * h)) @ Co
 
     k_chunk = max(16, min(nocc, 64))
     giao_chunk = max(8, min(nocc, 32))
 
-    def h0_sym(mat):
+    def h0_sym(mat, return_k=False):
         out = fit_j.get_j(mat) + fxc_apply_sym(mat)
+        k_part = np.zeros_like(mat)
         if a_sr != 0.0:
-            out -= 0.5 * a_sr * _k_sym(fit_j, mat, max_cols=k_chunk)
+            k_part -= 0.5 * a_sr * _k_sym(fit_j, mat, max_cols=k_chunk)
         if w_klr != 0.0:
-            out -= 0.5 * w_klr * _k_sym(fit_lr, mat, max_cols=k_chunk)
-        return 0.5 * (out + out.T)
+            k_part -= 0.5 * w_klr * _k_sym(fit_lr, mat, max_cols=k_chunk)
+        out = 0.5 * (out + out.T + k_part + k_part.T)
+        if return_k:
+            return out, 0.5 * (k_part + k_part.T)
+        return out
 
-    a0_unrel = h0_sym(d_unrel_0)
+    a0_unrel, k0_unrel = h0_sym(d_unrel_0, return_k=True)
     rhs_z0 = -(l0_ai + 2.0 * (Cv.T @ a0_unrel @ Co))
 
     def apply_z0(z_arr):
         z_mat = z_arr[0]
-        dm_z = Cv @ z_mat @ Co.T
+        cx = Cv @ z_mat
+        dm_z = cx @ Co.T
         dm_z = dm_z + dm_z.T
-        h_z = fit_j.get_j(dm_z) + fxc_apply_ov(z_mat)
+        h_z_co = fit_j.get_j(dm_z) @ Co + fxc_apply_ov_right(z_mat, cx)
         for fk, wk in k_fits:
             # K[Cv Z Co^T + Co Z^T Cv^T] = K[(Cv Z) Co^T] + K[(Cv Z) Co^T]^T
-            kz = fk.get_k_right([Cv @ z_mat], anti=False)[0]
-            h_z -= 0.5 * wk * (kz + kz.T)
-        return (de * z_mat + 2.0 * (Cv.T @ h_z @ Co))[None, :, :]
+            kz = fk.get_k_right([cx], anti=False)[0]
+            h_z_co -= 0.5 * wk * ((kz + kz.T) @ Co)
+        return (de * z_mat + 2.0 * (Cv.T @ h_z_co))[None, :, :]
 
     for fk, _ in k_fits:
         fk.set_k_single(False)
-    z0_sol, it_z0, _ = _pcg(apply_z0, rhs_z0[None, :, :], de, tol, max_cycle, verbose=verbose)
+    fit_j.set_k_single(False)
+    if use_gpu_fxc and cphf_single and nv > 0 and nocc > 0:
+        # Mixed-precision PCG with exact FP64 outer residual refinement (same contract as gks_cphf & zvec_imag)
+        z0_fits = [fit_j] + [fk for fk, _ in k_fits if fk is not fit_j]
+        z0_sol, it_z0 = _cphf_refined(apply_z0, rhs_z0[None, :, :], de, tol, max_cycle, z0_fits,
+                                      verbose=verbose, all_single=False)
+    else:
+        z0_sol, it_z0, _ = _pcg(apply_z0, rhs_z0[None, :, :], de, tol, max_cycle, verbose=verbose)
     z0 = z0_sol[0]
-    d_z0_vo = Cv @ z0 @ Co.T
+    cx_z0 = Cv @ z0
+    d_z0_vo = cx_z0 @ Co.T
     d_corr_0 = d_unrel_0 + d_z0_vo + d_z0_vo.T
-    a0_tot = h0_sym(d_corr_0)
+    # Reuse exact K[d_unrel_0] + low-rank K[d_z0] via get_k_right (saves full-rank get_k on d_corr_0!)
+    if _use_gpu_corr() and k_fits:
+        k0_tot = k0_unrel.copy()
+        for fk, wk in k_fits:
+            kz0 = fk.get_k_right([cx_z0], anti=False)[0]
+            k0_tot -= 0.5 * wk * (kz0 + kz0.T)
+        a0_tot = fit_j.get_j(d_corr_0) + fxc_apply_sym(d_corr_0) + k0_tot
+        a0_tot = 0.5 * (a0_tot + a0_tot.T)
+    else:
+        a0_tot = h0_sym(d_corr_0)
     timings["zvec_real"] = time.perf_counter() - t0
     timings["zvec_real_iterations"] = it_z0
 
@@ -778,9 +848,12 @@ def giao_shielding_correlated(
     m0_norm = float(np.linalg.norm(d_corr_0))
     if m0_norm > 1e-18:
         h = 1.0e-6 / max(m0_norm, 1.0)
-        v1p = fit_j.vxc_giao(dm=dm0 + h * d_corr_0, kind=xc_kind, x_scale=x_scale, c_scale=c_scale, omega=omega)
-        v1m = fit_j.vxc_giao(dm=dm0 - h * d_corr_0, kind=xc_kind, x_scale=x_scale, c_scale=c_scale, omega=omega)
-        a1_known += (v1p - v1m) / (2.0 * h)
+        if use_gpu_fxc:
+            a1_known += fit_j.fxc_giao(d_corr_0, kind=xc_kind, x_scale=x_scale, c_scale=c_scale, omega=omega, h=h)
+        else:
+            v1p = fit_j.vxc_giao(dm=dm0 + h * d_corr_0, kind=xc_kind, x_scale=x_scale, c_scale=c_scale, omega=omega)
+            v1m = fit_j.vxc_giao(dm=dm0 - h * d_corr_0, kind=xc_kind, x_scale=x_scale, c_scale=c_scale, omega=omega)
+            a1_known += (v1p - v1m) / (2.0 * h)
 
     # Response of K_0 to M1_known[x]
     for x in range(3):

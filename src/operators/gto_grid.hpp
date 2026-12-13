@@ -104,6 +104,21 @@ class GtoGrid {
   // wt_c (spin: 0=RKS, 1=UKS alpha, 2=UKS beta). D^(1),x = L^x X^T - X (L^x)^T (x: nao x ncol, l_pert: 3 x nao x ncol).
   void vxc_current_kernel(int spin, const double* x, int ncol, const double* l_pert, double* v_curr);
 
+  // Cached ground-state density (rho_0, grad rho_0, tau_0) for fused GPU f_xc linear response in correlated NMR
+  // Z-vector solves (D_0 = X_0 X_0^T; x0: device nao x ncol0 col-major).
+  void fxc_set_ref(const double* x0, int ncol0);
+  // Fused single-pass GPU central-FD f_xc[delta_D] reusing cached fxc_rg0_ and phi_cache_:
+  //   ncol_d > 0 : delta_D = dX dY^T + dY dX^T (dx, dy: device nao x ncol_d col-major);
+  //   ncol_d == 0: delta_D = symmetric AO matrix dx (device nao x nao col-major, dy ignored).
+  // When proj_right == false: writes symmetric nao x nao matrix v (device, overwritten).
+  // When proj_right == true (requires ncol_d > 0): writes (f_xc[delta_D] @ dY) directly (nao x ncol_d col-major,
+  // avoiding the O(nao^2 * ngrid) potential matrix assembly in Z-vector PCG iterations!).
+  void fxc_apply(const GtoXc& xc, const double* dx, const double* dy, int ncol_d, double h, double* v,
+                 bool proj_right = false);
+  // Fused single-pass GPU central-FD dV_xc^(1),x/dD [dm_delta] (3 x nao x nao antisymmetric, overwritten)
+  // reusing cached fxc_rg0_ and phi_cache_ for symmetric AO matrix dm_delta (device nao x nao).
+  void fxc_giao(const GtoXc& xc, const double* dm_delta, double h, double* v);
+
   // Nuclear gradient of E_xc = sum_g w_g f(rho_g, sigma_g) for D = X X^T (gto_grid_grad.cu): the orbitals'
   // centres, the points moving with their atoms and the Becke weights' response. atoms: natm x 3 (Bohr);
   // ao_atom: each AO's atom; owner / vol: per point of the caller's list, its atom (< 0: none, weight 0) and
@@ -152,6 +167,7 @@ class GtoGrid {
   double* wt_c_ = nullptr;   // lazy npoints (RKS Dobson current weight w * v_tau / rho), gpuMalloc
   double* wt_ca_ = nullptr;  // lazy npoints (UKS alpha Dobson current weight), gpuMalloc
   double* wt_cb_ = nullptr;  // lazy npoints (UKS beta Dobson current weight), gpuMalloc
+  double* fxc_rg0_ = nullptr;  // lazy 5 * npoints reference (rho_0, grad rho_0, tau_0) for fused fxc_apply/fxc_giao
   Shell* shells_ = nullptr;
   int* sph_ = nullptr;  // each shell's first spherical function
   struct Chunk {

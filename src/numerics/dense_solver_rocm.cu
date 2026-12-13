@@ -179,6 +179,21 @@ int potrf_real(Device& dev, double* a, int n) {
   return static_cast<int>(h);
 }
 
+int cholesky_upper_inv_real(Device& dev, double* a, int n) {
+  if (n <= 0) return 0;
+  ArenaScope scope(dev.arena());
+  rocblas_int* info = dev.arena().alloc<rocblas_int>(1);
+  LDFT_LIB("rocSOLVER", rocsolver_dpotrf(dev.solver(), rocblas_fill_upper, n, a, n, info));
+  if (failed_factors(dev, info, 1, n)) return 1;
+  LDFT_LIB("rocSOLVER", rocsolver_dtrtri(dev.solver(), rocblas_fill_upper, rocblas_diagonal_non_unit, n, a, n, info));
+  if (failed_factors(dev, info, 1, n)) return 1;
+  const i64 nn = static_cast<i64>(n) * n;
+  parallel_for(dev, nn, [=] __device__(i64 i) {
+    if (i % n > i / n) a[i] = 0.0;
+  });
+  return 0;
+}
+
 static void syevd_one(Device& dev, void* a, int n, double* w, bool real, rocblas_evect mode) {
   ArenaScope scope(dev.arena());
   double* e = dev.arena().alloc<double>(n > 0 ? n : 1);

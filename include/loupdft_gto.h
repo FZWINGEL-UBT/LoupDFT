@@ -247,6 +247,31 @@ int ldft_gto_xc_grad_uks(ldft_gto* g, int kind, double x_scale, double c_scale, 
                          const double* xb, int nb, int natm, const double* atoms, const int* ao_atom,
                          const int* owner, const double* vol, const double* radii_a, double* grad, double* exc);
 
+/* GPU analytic correlated GIAO-TenXC NMR response (RI-dRPA: Burow et al., JCTC 10, 180 (2014);
+ * SCS-RI-MP2: Gauss, JCP 99, 3629 (1993); Loibl & Schutz, JCP 137, 084107 (2012)).
+ * All input/output buffers are C-contiguous host arrays matching loupdft/tenxc_nmr.py shapes. */
+int ldft_gto_drpa_nmr_response(ldft_gto* g, int naux, int noc, int nv, const double* b0_ia, const double* b1_ia,
+                               const double* eo_act, const double* ev, const double* f1_oo, const double* f1_vv,
+                               const double* omegas, const double* weights, int nomega, double* p0_oo, double* p0_vv,
+                               double* gam0, double* p1_oo, double* p1_vv, double* gam1);
+int ldft_gto_mp2_nmr_response(ldft_gto* g, int naux, int noc, int nv, const double* b0_ia, const double* b1_ia,
+                              const double* eo_act, const double* ev, const double* f1_oo, const double* f1_vv,
+                              double c_os, double c_ss, int max_tile_mb, double* p0_oo, double* p0_vv, double* gam0,
+                              double* p1_oo, double* p1_vv, double* gam1);
+/* Single-pass exact FP64 GIAO exchange K^(1),x[M] (3 x nao x nao col-major, antisymmetric) for symmetric M. */
+int ldft_gto_giao_k_mat(ldft_gto* g, const double* dm, const double* centres, double* vk);
+/* AO-contracted GPU 3-index correlated NMR Lagrangian L^Gamma_{aI} and L^Gamma_{ic} (0th & 1st order). */
+int ldft_gto_gamma_lagrangian_nmr(ldft_gto* g, const double* co, int nocc, const double* co_act, int noc,
+                                  const double* c_core, int ncore, const double* cv, int nv, const double* c1,
+                                  const double* gam0, const double* gam1, const double* centres, double* l0_ai,
+                                  double* l1_ai, double* l0_ic, double* l1_ic);
+/* Fused single-pass GPU f_xc linear response (reusing cached reference density and phi_cache_). */
+int ldft_gto_fxc_set_ref(ldft_gto* g, const double* x0, int ncol0);
+int ldft_gto_fxc_apply(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* dx,
+                       const double* dy, int ncol_d, double h, int proj_right, double* v);
+int ldft_gto_fxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* dm_delta,
+                      double h, double* v);
+
 #ifdef __cplusplus
 }
 #endif

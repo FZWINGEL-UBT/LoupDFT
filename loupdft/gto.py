@@ -1121,3 +1121,162 @@ class DensityFit:
         check(lib().ldft_gto_vxc_current_kernel(
             self._h, ctypes.c_int(spin), _opt_ptr(xf), ctypes.c_int(xf.shape[1]), _opt_ptr(lf), _ptr(v)))
         return np.ascontiguousarray(v.transpose(0, 2, 1))
+
+    def drpa_nmr_response(self, b0_ia, b1_ia, eo_act, ev, f1_oo, f1_vv, omegas, weights):
+        """GPU analytic RI-dRPA ground-state and first-order magnetic NMR response
+        (Burow et al., J. Chem. Theory Comput. 10, 180 (2014)).
+
+        Returns (P0_oo, P0_vv, Gamma0, P1_oo, P1_vv, Gamma1) matching loupdft.tenxc_nmr._drpa_response.
+        """
+        import ctypes
+
+        from ._lib import check, lib
+        b0 = np.ascontiguousarray(b0_ia, dtype=float)
+        b1 = np.ascontiguousarray(b1_ia, dtype=float)
+        eo = np.ascontiguousarray(eo_act, dtype=float)
+        ev_a = np.ascontiguousarray(ev, dtype=float)
+        foo = np.ascontiguousarray(f1_oo, dtype=float)
+        fvv = np.ascontiguousarray(f1_vv, dtype=float)
+        om = np.ascontiguousarray(omegas, dtype=float)
+        wt = np.ascontiguousarray(weights, dtype=float)
+        naux, noc, nv = b0.shape
+        if (b1.shape != (3, naux, noc, nv) or eo.shape != (noc,) or ev_a.shape != (nv,)
+                or foo.shape != (3, noc, noc) or fvv.shape != (3, nv, nv) or om.shape != wt.shape):
+            raise ValueError("incompatible drpa_nmr_response array shapes")
+        p0_oo = np.zeros((noc, noc), dtype=float)
+        p0_vv = np.zeros((nv, nv), dtype=float)
+        gam0 = np.zeros((naux, noc, nv), dtype=float)
+        p1_oo = np.zeros((3, noc, noc), dtype=float)
+        p1_vv = np.zeros((3, nv, nv), dtype=float)
+        gam1 = np.zeros((3, naux, noc, nv), dtype=float)
+        if naux > 0 and noc > 0 and nv > 0 and om.size > 0:
+            check(lib().ldft_gto_drpa_nmr_response(
+                self._h, ctypes.c_int(naux), ctypes.c_int(noc), ctypes.c_int(nv),
+                _ptr(b0), _ptr(b1), _ptr(eo), _ptr(ev_a), _ptr(foo), _ptr(fvv),
+                _ptr(om), _ptr(wt), ctypes.c_int(om.size),
+                _ptr(p0_oo), _ptr(p0_vv), _ptr(gam0), _ptr(p1_oo), _ptr(p1_vv), _ptr(gam1)))
+        return p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1
+
+    def mp2_nmr_response(self, b0_ia, b1_ia, eo_act, ev, f1_oo, f1_vv, c_os, c_ss, max_tile_mb=0):
+        """GPU memory-bounded tiled SCS-RI-MP2 ground-state and first-order magnetic NMR response
+        (Gauss, J. Chem. Phys. 99, 3629 (1993); Loibl & Schutz, J. Chem. Phys. 137, 084107 (2012)).
+
+        Returns (P0_oo, P0_vv, Gamma0, P1_oo, P1_vv, Gamma1) matching loupdft.tenxc_nmr._mp2_response.
+        """
+        import ctypes
+
+        from ._lib import check, lib
+        b0 = np.ascontiguousarray(b0_ia, dtype=float)
+        b1 = np.ascontiguousarray(b1_ia, dtype=float)
+        eo = np.ascontiguousarray(eo_act, dtype=float)
+        ev_a = np.ascontiguousarray(ev, dtype=float)
+        foo = np.ascontiguousarray(f1_oo, dtype=float)
+        fvv = np.ascontiguousarray(f1_vv, dtype=float)
+        naux, noc, nv = b0.shape
+        if (b1.shape != (3, naux, noc, nv) or eo.shape != (noc,) or ev_a.shape != (nv,)
+                or foo.shape != (3, noc, noc) or fvv.shape != (3, nv, nv)):
+            raise ValueError("incompatible mp2_nmr_response array shapes")
+        p0_oo = np.zeros((noc, noc), dtype=float)
+        p0_vv = np.zeros((nv, nv), dtype=float)
+        gam0 = np.zeros((naux, noc, nv), dtype=float)
+        p1_oo = np.zeros((3, noc, noc), dtype=float)
+        p1_vv = np.zeros((3, nv, nv), dtype=float)
+        gam1 = np.zeros((3, naux, noc, nv), dtype=float)
+        if naux > 0 and noc > 0 and nv > 0 and (float(c_os) != 0.0 or float(c_ss) != 0.0):
+            check(lib().ldft_gto_mp2_nmr_response(
+                self._h, ctypes.c_int(naux), ctypes.c_int(noc), ctypes.c_int(nv),
+                _ptr(b0), _ptr(b1), _ptr(eo), _ptr(ev_a), _ptr(foo), _ptr(fvv),
+                ctypes.c_double(c_os), ctypes.c_double(c_ss), ctypes.c_int(max_tile_mb),
+                _ptr(p0_oo), _ptr(p0_vv), _ptr(gam0), _ptr(p1_oo), _ptr(p1_vv), _ptr(gam1)))
+        return p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1
+
+    def giao_k_mat(self, dm):
+        """Single-pass exact FP64 GIAO exchange K^(1),x[M] (3, nao, nao) for any real symmetric AO matrix M."""
+        from ._lib import check, lib
+        d = np.asfortranarray(0.5 * (np.asarray(dm, dtype=float) + np.asarray(dm, dtype=float).T), float)
+        vk = np.zeros((3, self.nao, self.nao), dtype=float)
+        check(lib().ldft_gto_giao_k_mat(self._h, _ptr(d), _ptr(self.centres()), _ptr(vk)))
+        return -np.ascontiguousarray(vk.transpose(0, 2, 1))
+
+    def gamma_lagrangian_nmr(self, co, co_act, c_core, cv, c1, gam0, gam1):
+        """AO-contracted GPU 3-index correlated NMR Lagrangian L^Gamma_{aI} and L^Gamma_{ic} (0th & 1st order)
+        without forming the O(naux * nv^2) virtual-virtual B_{P,ab} tensor."""
+        import ctypes
+
+        from ._lib import check, lib
+        cof = np.asfortranarray(co, float)
+        co_af = np.asfortranarray(co_act, float)
+        cc_f = np.asfortranarray(c_core, float)
+        cvf = np.asfortranarray(cv, float)
+        c1_cm = np.ascontiguousarray(np.asarray(c1, dtype=float).transpose(0, 2, 1))
+        g0 = np.ascontiguousarray(gam0, dtype=float)
+        g1 = np.ascontiguousarray(gam1, dtype=float)
+        nocc = cof.shape[1]
+        noc = co_af.shape[1]
+        ncore = cc_f.shape[1]
+        nv = cvf.shape[1]
+        l0_ai = np.zeros((nv, nocc), dtype=float)
+        l1_ai = np.zeros((3, nv, nocc), dtype=float)
+        l0_ic = np.zeros((noc, ncore), dtype=float)
+        l1_ic = np.zeros((3, noc, ncore), dtype=float)
+        if self.naux > 0 and noc > 0 and nv > 0 and nocc > 0:
+            check(lib().ldft_gto_gamma_lagrangian_nmr(
+                self._h,
+                _opt_ptr(cof), ctypes.c_int(nocc),
+                _opt_ptr(co_af), ctypes.c_int(noc),
+                _opt_ptr(cc_f), ctypes.c_int(ncore),
+                _opt_ptr(cvf), ctypes.c_int(nv),
+                _ptr(c1_cm), _ptr(g0), _ptr(g1), _ptr(self.centres()),
+                _opt_ptr(l0_ai), _opt_ptr(l1_ai), _opt_ptr(l0_ic), _opt_ptr(l1_ic)))
+        return l0_ai, l1_ai, l0_ic, l1_ic
+
+    def fxc_set_ref(self, x0):
+        """Cache ground-state grid density (rho_0, grad rho_0, tau_0) of D_0 = x0 @ x0.T for fxc_apply / fxc_giao."""
+        import ctypes
+
+        from ._lib import check, lib
+        xf = np.asfortranarray(x0, float)
+        check(lib().ldft_gto_fxc_set_ref(self._h, _opt_ptr(xf), ctypes.c_int(xf.shape[1])))
+
+    def fxc_apply(self, kind="pbe", x_scale=1.0, c_scale=1.0, omega=0.0, dx=None, dy=None, dm_delta=None, h=1e-6,
+                  proj_right=False):
+        """Fused single-pass GPU central-FD f_xc[delta_D] reusing cached fxc_set_ref density and phi_cache_.
+
+        Pass either (dx, dy) for delta_D = dx @ dy.T + dy @ dx.T, or symmetric AO matrix dm_delta.
+        When proj_right=True (factor mode only), returns (f_xc[delta_D] @ dy) directly (nao, ncol).
+        """
+        import ctypes
+
+        from ._lib import check, lib
+        if dm_delta is not None:
+            if proj_right:
+                raise ValueError("proj_right=True requires (dx, dy) factor mode")
+            v = np.zeros((self.nao, self.nao), order="F")
+            dmf = np.asfortranarray(0.5 * (np.asarray(dm_delta, float) + np.asarray(dm_delta, float).T), float)
+            check(lib().ldft_gto_fxc_apply(
+                self._h, ctypes.c_int(self._KINDS[kind]), ctypes.c_double(x_scale), ctypes.c_double(c_scale),
+                ctypes.c_double(omega), _ptr(dmf), None, ctypes.c_int(0), ctypes.c_double(h), ctypes.c_int(0),
+                _ptr(v)))
+        else:
+            dxf = np.asfortranarray(dx, float)
+            dyf = dxf if dy is None else np.asfortranarray(dy, float)
+            if dxf.shape != dyf.shape or dxf.shape[0] != self.nao:
+                raise ValueError("incompatible fxc_apply factor shapes")
+            v = np.zeros((self.nao, dxf.shape[1]) if proj_right else (self.nao, self.nao), order="F")
+            check(lib().ldft_gto_fxc_apply(
+                self._h, ctypes.c_int(self._KINDS[kind]), ctypes.c_double(x_scale), ctypes.c_double(c_scale),
+                ctypes.c_double(omega), _opt_ptr(dxf), _opt_ptr(dyf), ctypes.c_int(dxf.shape[1]),
+                ctypes.c_double(h), ctypes.c_int(1 if proj_right else 0), _opt_ptr(v)))
+        return np.ascontiguousarray(v)
+
+    def fxc_giao(self, dm_delta, kind="pbe", x_scale=1.0, c_scale=1.0, omega=0.0, h=1e-6):
+        """Fused single-pass GPU central-FD dV_xc^(1),x/dD [dm_delta] (3, nao, nao) antisymmetric."""
+        import ctypes
+
+        from ._lib import check, lib
+        dmf = np.asfortranarray(0.5 * (np.asarray(dm_delta, float) + np.asarray(dm_delta, float).T), float)
+        v = np.zeros((3, self.nao, self.nao), dtype=float)
+        check(lib().ldft_gto_fxc_giao(
+            self._h, ctypes.c_int(self._KINDS[kind]), ctypes.c_double(x_scale), ctypes.c_double(c_scale),
+            ctypes.c_double(omega), _ptr(dmf), ctypes.c_double(h), _ptr(v)))
+        return np.ascontiguousarray(v.transpose(0, 2, 1))

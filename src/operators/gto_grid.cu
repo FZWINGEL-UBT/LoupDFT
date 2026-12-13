@@ -700,6 +700,7 @@ GtoGrid::~GtoGrid() {
   if (wt_c_) (void)gpuFree(wt_c_);
   if (wt_ca_) (void)gpuFree(wt_ca_);
   if (wt_cb_) (void)gpuFree(wt_cb_);
+  if (fxc_rg0_) (void)gpuFree(fxc_rg0_);
 }
 
 // The grid stays fixed through the SCF and the NMR terms, so each chunk's AO values and gradients are kept after
@@ -2244,6 +2245,463 @@ void GtoGrid::vxc_current_kernel(int spin, const double* xf, int ncol, const dou
     accumulate_current_chunk(dev_, *this, c, n, na, phi, wt_base + p0, jcur, wbuf, sub, stack3, acc, nn);
   }
   antisymmetrize_3(dev_, nao, acc, v_curr);
+}
+
+void GtoGrid::fxc_set_ref(const double* x0, int ncol0) {
+  const std::size_t bytes = static_cast<std::size_t>(5LL * std::max(npoints_, 1)) * sizeof(double);
+  if (!fxc_rg0_) LDFT_CUDA(gpuMalloc(reinterpret_cast<void**>(&fxc_rg0_), bytes));
+  dev_.zero(fxc_rg0_, bytes);
+  if (ncol0 <= 0 || npoints_ <= 0) return;
+  auto& ar = dev_.arena();
+  ArenaScope sc(ar);
+  const int nb = block_, nm = nact_max_;
+  double* phi_s = ar.alloc<double>(4LL * nb * nm);
+  double* xs = ar.alloc<double>(static_cast<i64>(nm) * ncol0);
+  double* px = ar.alloc<double>(4LL * nb * ncol0);
+  for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
+    const int n = chunks_[c].n, na = chunks_[c].na;
+    if (na == 0) continue;
+    const i64 ld = 4LL * n;
+    const double* phi = ao(c, phi_s);
+    gather_rows(c, x0, ncol0, xs);
+    skinny_gemm(dev_, static_cast<int>(ld), na, ncol0, phi, ld, xs, na, px, ld);
+    double* rg = fxc_rg0_ + 5LL * chunks_[c].p0;
+    const double* pxd = px;
+    parallel_for(dev_, n, [=] __device__(i64 g) {
+      double r = 0.0, gx = 0.0, gy = 0.0, gz = 0.0, tau = 0.0;
+      for (int k = 0; k < ncol0; ++k) {
+        const double* xk = pxd + k * ld;
+        const double x0v = xk[g], x1 = xk[n + g], x2 = xk[2 * n + g], x3 = xk[3 * n + g];
+        r += x0v * x0v;
+        gx += 2.0 * x1 * x0v;
+        gy += 2.0 * x2 * x0v;
+        gz += 2.0 * x3 * x0v;
+        tau += 0.5 * (x1 * x1 + x2 * x2 + x3 * x3);
+      }
+      rg[g] = r;
+      rg[n + g] = gx;
+      rg[2LL * n + g] = gy;
+      rg[3LL * n + g] = gz;
+      rg[4LL * n + g] = tau;
+    });
+  }
+}
+
+void GtoGrid::fxc_apply(const GtoXc& xc, const double* dx, const double* dy, int ncol_d, double h, double* v,
+                        bool proj_right) {
+  LDFT_REQUIRE(xc.kind >= kGtoLda && xc.kind <= kGtoSrR2ScanItyh, "gto: unknown XC kind " << xc.kind);
+  LDFT_REQUIRE(fxc_rg0_ != nullptr, "gto: fxc_apply requires a prior fxc_set_ref call");
+  LDFT_REQUIRE(h > 0.0, "gto: fxc_apply requires h > 0");
+  LDFT_REQUIRE(!proj_right || ncol_d > 0, "gto: fxc_apply(proj_right) requires factor mode (ncol_d > 0)");
+  const int nb = block_, nao = nao_, nm = nact_max_;
+  const i64 nn = static_cast<i64>(nao) * nao;
+  const i64 out_elems = proj_right ? static_cast<i64>(nao) * ncol_d : nn;
+  if (npoints_ <= 0 || dx == nullptr) {
+    dev_.zero(v, static_cast<std::size_t>(out_elems) * sizeof(double));
+    return;
+  }
+  auto& ar = dev_.arena();
+  ArenaScope sc(ar);
+  const bool mgga = is_gto_mgga(xc.kind);
+  const bool dm_mode = (ncol_d <= 0);
+  const bool f32_proj = proj_right && single_;
+  double* phi_s = ar.alloc<double>(4LL * nb * nm);
+  double* pv = ar.alloc<double>(5LL * nb);
+  double* w = proj_right ? nullptr : ar.alloc<double>(static_cast<i64>(nb) * nm);
+  double* sub = f32_proj ? nullptr
+                         : ar.alloc<double>(proj_right ? (static_cast<i64>(nm) * ncol_d) : (static_cast<i64>(nm) * nm));
+  double* acc = proj_right ? nullptr : ar.alloc_zero<double>(nn);
+  if (proj_right) dev_.zero(v, static_cast<std::size_t>(out_elems) * sizeof(double));
+  double* xs = dm_mode ? nullptr : ar.alloc<double>(static_cast<i64>(nm) * 2 * ncol_d);
+  double* pxy = (dm_mode || f32_proj) ? nullptr : ar.alloc<double>(4LL * nb * 2 * ncol_d);
+  float* phif = f32_proj ? ar.alloc<float>(4LL * nb * nm) : nullptr;
+  float* xsf = f32_proj ? ar.alloc<float>(static_cast<i64>(nm) * 2 * ncol_d) : nullptr;
+  float* pxyf = f32_proj ? ar.alloc<float>(4LL * nb * 2 * ncol_d) : nullptr;
+  float* subf = f32_proj ? ar.alloc<float>(static_cast<i64>(nm) * ncol_d) : nullptr;
+  double* msub = dm_mode ? ar.alloc<double>(static_cast<i64>(nm) * nm) : nullptr;
+  double* qbuf = dm_mode ? ar.alloc<double>(4LL * nb * nm) : nullptr;
+  const std::size_t tau3_bytes = static_cast<std::size_t>(3LL * nb * nm) * sizeof(double);
+  const bool stack_tau = !proj_right && mgga && (ar.capacity() - ar.used() > 2 * tau3_bytes + (64ULL << 20));
+  double* w3 = stack_tau ? ar.alloc<double>(3LL * nb * nm) : nullptr;
+  const double inv2h = 0.5 / h;
+
+  for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
+    const int n = chunks_[c].n, na = chunks_[c].na;
+    if (na == 0) continue;
+    const i64 ld = 4LL * n;
+    const double* phi = ao(c, phi_s);
+    const double* rg0 = fxc_rg0_ + 5LL * chunks_[c].p0;
+    const double* pts = points_ + 4LL * chunks_[c].p0;
+    double* vv = pv;
+    double* px = (dm_mode || f32_proj) ? nullptr : pxy;
+    double* py = (dm_mode || f32_proj) ? nullptr : (pxy + ld * ncol_d);
+    if (f32_proj) {
+      // Single-precision SGEMM for inner PCG iterations (with FP64 xc_eval & FP64 outer iterative refinement):
+      // avoids 64x FP64 throughput penalty on weak-FP64 GPUs while keeping central-FD subtraction exact in FP64.
+      const i64 nph = ld * na;
+      const i64 nxs = static_cast<i64>(na) * 2 * ncol_d;
+      gather_rows(c, dx, ncol_d, xs);
+      gather_rows(c, dy, ncol_d, xs + static_cast<i64>(na) * ncol_d);
+      const double* ph0 = phi;
+      float* pf = phif;
+      parallel_for(dev_, nph, [=] __device__(i64 i) { pf[i] = static_cast<float>(ph0[i]); });
+      const double* xd = xs;
+      float* xf = xsf;
+      parallel_for(dev_, nxs, [=] __device__(i64 i) { xf[i] = static_cast<float>(xd[i]); });
+      gemm_batched(dev_, 'N', 'N', static_cast<int>(ld), 2 * ncol_d, na, 1.0f, phif, static_cast<int>(ld), 0, xsf, na,
+                   0, 0.0f, pxyf, static_cast<int>(ld), 0, 1);
+      float* pxf = pxyf;
+      const float* pyf = pxyf + ld * ncol_d;
+      parallel_for(dev_, n, [=] __device__(i64 g) {
+        double dr = 0.0, dgx = 0.0, dgy = 0.0, dgz = 0.0, dt = 0.0;
+        for (int k = 0; k < ncol_d; ++k) {
+          const float* xk = pxf + k * ld;
+          const float* yk = pyf + k * ld;
+          const double x0v = static_cast<double>(xk[g]), y0v = static_cast<double>(yk[g]);
+          const double x1 = static_cast<double>(xk[n + g]), y1 = static_cast<double>(yk[n + g]);
+          const double x2 = static_cast<double>(xk[2 * n + g]), y2 = static_cast<double>(yk[2 * n + g]);
+          const double x3 = static_cast<double>(xk[3 * n + g]), y3 = static_cast<double>(yk[3 * n + g]);
+          dr += 2.0 * x0v * y0v;
+          dgx += 2.0 * (x1 * y0v + x0v * y1);
+          dgy += 2.0 * (x2 * y0v + x0v * y2);
+          dgz += 2.0 * (x3 * y0v + x0v * y3);
+          if (mgga) dt += x1 * y1 + x2 * y2 + x3 * y3;
+        }
+        const double r0 = rg0[g], gx0 = rg0[n + g], gy0 = rg0[2LL * n + g], gz0 = rg0[3LL * n + g];
+        const double t0 = mgga ? rg0[4LL * n + g] : 0.0;
+        const double rp = r0 + h * dr, gxp = gx0 + h * dgx, gyp = gy0 + h * dgy, gzp = gz0 + h * dgz;
+        const double rm = r0 - h * dr, gxm = gx0 - h * dgx, gym = gy0 - h * dgy, gzm = gz0 - h * dgz;
+        double ep, vrp, vsp, vtp, em, vrm, vsm, vtm;
+        xc_eval(xc, rp, gxp * gxp + gyp * gyp + gzp * gzp, t0 + h * dt, ep, vrp, vsp, vtp);
+        xc_eval(xc, rm, gxm * gxm + gym * gym + gzm * gzm, t0 - h * dt, em, vrm, vsm, vtm);
+        const double wg = pts[4 * g + 3];
+        vv[g] = inv2h * wg * (vrp - vrm);
+        vv[n + g] = inv2h * 2.0 * wg * (vsp * gxp - vsm * gxm);
+        vv[2 * n + g] = inv2h * 2.0 * wg * (vsp * gyp - vsm * gym);
+        vv[3 * n + g] = inv2h * 2.0 * wg * (vsp * gzp - vsm * gzm);
+        if (mgga) vv[4LL * n + g] = inv2h * 0.25 * wg * (vtp - vtm);
+      });
+      parallel_for(dev_, static_cast<i64>(n) * ncol_d, [=] __device__(i64 i) {
+        const i64 g = i % n, k = i / n;
+        const float* yk = pyf + k * ld;
+        float* uk = pxf + k * ld;
+        const double y0 = static_cast<double>(yk[g]), y1 = static_cast<double>(yk[n + g]);
+        const double y2 = static_cast<double>(yk[2 * n + g]), y3 = static_cast<double>(yk[3 * n + g]);
+        const double v0 = vv[g], v1 = vv[n + g], v2 = vv[2 * n + g], v3 = vv[3 * n + g];
+        const double v4 = mgga ? 2.0 * vv[4LL * n + g] : 0.0;
+        uk[g] = static_cast<float>(v0 * y0 + v1 * y1 + v2 * y2 + v3 * y3);
+        uk[n + g] = static_cast<float>(v1 * y0 + v4 * y1);
+        uk[2 * n + g] = static_cast<float>(v2 * y0 + v4 * y2);
+        uk[3 * n + g] = static_cast<float>(v3 * y0 + v4 * y3);
+      });
+      gemm_batched(dev_, 'T', 'N', na, ncol_d, static_cast<int>(ld), 1.0f, phif, static_cast<int>(ld), 0, pxf,
+                   static_cast<int>(ld), 0, 0.0f, subf, na, 0, 1);
+      const int* ao_idx = act_ao_ + chunks_[c].a0;
+      const float* sf = subf;
+      parallel_for(dev_, static_cast<i64>(na) * ncol_d, [=] __device__(i64 i) {
+        const i64 r = i % na, k = i / na;
+        v[ao_idx[r] + k * nao] += static_cast<double>(sf[i]);
+      });
+      continue;
+    }
+    if (dm_mode) {
+      const int* ao_idx = act_ao_ + chunks_[c].a0;
+      double* ms = msub;
+      parallel_for(dev_, static_cast<i64>(na) * na, [=] __device__(i64 i) {
+        const i64 r = i % na, q = i / na;
+        ms[i] = dx[ao_idx[r] + static_cast<i64>(nao) * ao_idx[q]];
+      });
+      gemm(dev_, 'N', 'N', static_cast<int>(ld), na, na, 1.0, phi, static_cast<int>(ld), msub, na, 0.0, qbuf,
+           static_cast<int>(ld));
+      const double* ph = phi;
+      const double* qb = qbuf;
+      parallel_for(dev_, n, [=] __device__(i64 g) {
+        double dr = 0.0, dgx = 0.0, dgy = 0.0, dgz = 0.0, dt = 0.0;
+        for (int m = 0; m < na; ++m) {
+          const double* pm = ph + m * ld;
+          const double* qm = qb + m * ld;
+          const double q0 = qm[g];
+          dr += pm[g] * q0;
+          dgx += 2.0 * pm[n + g] * q0;
+          dgy += 2.0 * pm[2 * n + g] * q0;
+          dgz += 2.0 * pm[3 * n + g] * q0;
+          if (mgga) dt += 0.5 * (pm[n + g] * qm[n + g] + pm[2 * n + g] * qm[2 * n + g] + pm[3 * n + g] * qm[3 * n + g]);
+        }
+        const double r0 = rg0[g], gx0 = rg0[n + g], gy0 = rg0[2LL * n + g], gz0 = rg0[3LL * n + g];
+        const double t0 = mgga ? rg0[4LL * n + g] : 0.0;
+        const double rp = r0 + h * dr, gxp = gx0 + h * dgx, gyp = gy0 + h * dgy, gzp = gz0 + h * dgz;
+        const double rm = r0 - h * dr, gxm = gx0 - h * dgx, gym = gy0 - h * dgy, gzm = gz0 - h * dgz;
+        double ep, vrp, vsp, vtp, em, vrm, vsm, vtm;
+        xc_eval(xc, rp, gxp * gxp + gyp * gyp + gzp * gzp, t0 + h * dt, ep, vrp, vsp, vtp);
+        xc_eval(xc, rm, gxm * gxm + gym * gym + gzm * gzm, t0 - h * dt, em, vrm, vsm, vtm);
+        const double wg = pts[4 * g + 3];
+        vv[g] = inv2h * wg * (vrp - vrm);
+        vv[n + g] = inv2h * 2.0 * wg * (vsp * gxp - vsm * gxm);
+        vv[2 * n + g] = inv2h * 2.0 * wg * (vsp * gyp - vsm * gym);
+        vv[3 * n + g] = inv2h * 2.0 * wg * (vsp * gzp - vsm * gzm);
+        if (mgga) vv[4LL * n + g] = inv2h * 0.25 * wg * (vtp - vtm);
+      });
+    } else {
+      // Stack [dx | dy] into a single skinny_gemm pass so phi is streamed once instead of twice.
+      gather_rows(c, dx, ncol_d, xs);
+      gather_rows(c, dy, ncol_d, xs + static_cast<i64>(na) * ncol_d);
+      skinny_gemm(dev_, static_cast<int>(ld), na, 2 * ncol_d, phi, ld, xs, na, pxy, ld);
+      const double* pxd = px;
+      const double* pyd = py;
+      parallel_for(dev_, n, [=] __device__(i64 g) {
+        double dr = 0.0, dgx = 0.0, dgy = 0.0, dgz = 0.0, dt = 0.0;
+        for (int k = 0; k < ncol_d; ++k) {
+          const double* xk = pxd + k * ld;
+          const double* yk = pyd + k * ld;
+          const double x0v = xk[g], y0v = yk[g];
+          const double x1 = xk[n + g], y1 = yk[n + g];
+          const double x2 = xk[2 * n + g], y2 = yk[2 * n + g];
+          const double x3 = xk[3 * n + g], y3 = yk[3 * n + g];
+          dr += 2.0 * x0v * y0v;
+          dgx += 2.0 * (x1 * y0v + x0v * y1);
+          dgy += 2.0 * (x2 * y0v + x0v * y2);
+          dgz += 2.0 * (x3 * y0v + x0v * y3);
+          if (mgga) dt += x1 * y1 + x2 * y2 + x3 * y3;
+        }
+        const double r0 = rg0[g], gx0 = rg0[n + g], gy0 = rg0[2LL * n + g], gz0 = rg0[3LL * n + g];
+        const double t0 = mgga ? rg0[4LL * n + g] : 0.0;
+        const double rp = r0 + h * dr, gxp = gx0 + h * dgx, gyp = gy0 + h * dgy, gzp = gz0 + h * dgz;
+        const double rm = r0 - h * dr, gxm = gx0 - h * dgx, gym = gy0 - h * dgy, gzm = gz0 - h * dgz;
+        double ep, vrp, vsp, vtp, em, vrm, vsm, vtm;
+        xc_eval(xc, rp, gxp * gxp + gyp * gyp + gzp * gzp, t0 + h * dt, ep, vrp, vsp, vtp);
+        xc_eval(xc, rm, gxm * gxm + gym * gym + gzm * gzm, t0 - h * dt, em, vrm, vsm, vtm);
+        const double wg = pts[4 * g + 3];
+        vv[g] = inv2h * wg * (vrp - vrm);
+        vv[n + g] = inv2h * 2.0 * wg * (vsp * gxp - vsm * gxm);
+        vv[2 * n + g] = inv2h * 2.0 * wg * (vsp * gyp - vsm * gym);
+        vv[3 * n + g] = inv2h * 2.0 * wg * (vsp * gzp - vsm * gzm);
+        if (mgga) vv[4LL * n + g] = inv2h * 0.25 * wg * (vtp - vtm);
+      });
+    }
+    if (proj_right) {
+      // Direct right projection (f_xc[delta_D] @ dy) = sum_c phi^T @ U with U[4n, ncol_d] overwriting px in place:
+      // replaces O(na^2 * 4n) potential matrix assembly with a single O(na * ncol_d * 4n) GEMM (8-10x fewer FLOPs!).
+      double* ud = px;
+      const double* pyd = py;
+      parallel_for(dev_, static_cast<i64>(n) * ncol_d, [=] __device__(i64 i) {
+        const i64 g = i % n, k = i / n;
+        const double* yk = pyd + k * ld;
+        double* uk = ud + k * ld;
+        const double y0 = yk[g], y1 = yk[n + g], y2 = yk[2 * n + g], y3 = yk[3 * n + g];
+        const double v0 = vv[g], v1 = vv[n + g], v2 = vv[2 * n + g], v3 = vv[3 * n + g];
+        const double v4 = mgga ? 2.0 * vv[4LL * n + g] : 0.0;
+        uk[g] = v0 * y0 + v1 * y1 + v2 * y2 + v3 * y3;
+        uk[n + g] = v1 * y0 + v4 * y1;
+        uk[2 * n + g] = v2 * y0 + v4 * y2;
+        uk[3 * n + g] = v3 * y0 + v4 * y3;
+      });
+      if (ncol_d <= 64) {
+        // Skinny ncol_d: native DGEMM beats Ozaki's 8-slice staging overhead on phi (4n x na).
+        gemm_batched(dev_, 'T', 'N', na, ncol_d, static_cast<int>(ld), 1.0, phi, static_cast<int>(ld), 0, px,
+                     static_cast<int>(ld), 0, 0.0, sub, na, 0, 1);
+      } else {
+        gemm(dev_, 'T', 'N', na, ncol_d, static_cast<int>(ld), 1.0, phi, static_cast<int>(ld), px,
+             static_cast<int>(ld), 0.0, sub, na);
+      }
+      const int* ao_idx = act_ao_ + chunks_[c].a0;
+      const double* sd = sub;
+      parallel_for(dev_, static_cast<i64>(na) * ncol_d, [=] __device__(i64 i) {
+        const i64 r = i % na, k = i / na;
+        v[ao_idx[r] + k * nao] += sd[i];
+      });
+      continue;
+    }
+    const double* ph = phi;
+    double* ww = w;
+    parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
+      const i64 g = i % n, m = i / n;
+      const double* pm = ph + m * ld;
+      ww[i] = 0.5 * vv[g] * pm[g] + vv[n + g] * pm[n + g] + vv[2 * n + g] * pm[2 * n + g] + vv[3 * n + g] * pm[3 * n + g];
+    });
+    gemm(dev_, 'T', 'N', na, na, n, 1.0, phi, static_cast<int>(ld), w, n, 0.0, sub, na);
+    if (mgga) {
+      if (stack_tau) {
+        const i64 n3 = 3LL * n;
+        double* ww3 = w3;
+        parallel_for(dev_, n3 * na, [=] __device__(i64 i) {
+          const i64 k = i % n3, m = i / n3;
+          const i64 g = k % n;
+          ww3[i] = vv[4LL * n + g] * ph[m * ld + n + k];
+        });
+        gemm(dev_, 'T', 'N', na, na, static_cast<int>(n3), 1.0, phi + n, static_cast<int>(ld), w3,
+             static_cast<int>(n3), 1.0, sub, na);
+      } else {
+        for (int a = 1; a <= 3; ++a) {
+          const i64 off = static_cast<i64>(a) * n;
+          parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
+            const i64 g = i % n, m = i / n;
+            ww[i] = vv[4LL * n + g] * ph[m * ld + off + g];
+          });
+          gemm(dev_, 'T', 'N', na, na, n, 1.0, phi + off, static_cast<int>(ld), w, n, 1.0, sub, na);
+        }
+      }
+    }
+    scatter_add(c, sub, acc);
+  }
+  if (!proj_right) {
+    const double* a = acc;
+    parallel_for(dev_, nn, [=] __device__(i64 i) {
+      const i64 r = i % nao, c = i / nao;
+      v[i] = a[i] + a[r * nao + c];
+    });
+  }
+}
+
+void GtoGrid::fxc_giao(const GtoXc& xc, const double* dm_delta, double h, double* v) {
+  LDFT_REQUIRE(xc.kind >= kGtoLda && xc.kind <= kGtoSrR2ScanItyh, "gto: unknown GIAO XC kind " << xc.kind);
+  LDFT_REQUIRE(fxc_rg0_ != nullptr, "gto: fxc_giao requires a prior fxc_set_ref call");
+  LDFT_REQUIRE(h > 0.0, "gto: fxc_giao requires h > 0");
+  const int nb = block_, nao = nao_, nm = nact_max_;
+  const i64 nn = static_cast<i64>(nao) * nao;
+  if (npoints_ <= 0 || dm_delta == nullptr) {
+    dev_.zero(v, 3 * nn * sizeof(double));
+    return;
+  }
+  auto& ar = dev_.arena();
+  ArenaScope sc(ar);
+  const bool mgga = is_gto_mgga(xc.kind);
+  double* phi_s = ar.alloc<double>(4LL * nb * nm);
+  double* w = ar.alloc<double>(static_cast<i64>(nb) * nm);
+  double* lhs = ar.alloc<double>(static_cast<i64>(nb) * nm);
+  double* msub = ar.alloc<double>(static_cast<i64>(nm) * nm);
+  double* qbuf = ar.alloc<double>(4LL * nb * nm);
+  double* sub = ar.alloc<double>(static_cast<i64>(nm) * nm);
+  double* pv = ar.alloc<double>(5LL * nb);
+  double* acc = ar.alloc_zero<double>(3 * nn);
+  double* w3 = mgga ? ar.alloc<double>(3LL * nb * nm) : nullptr;
+  double* qphi0 = mgga ? ar.alloc<double>(static_cast<i64>(nb) * nm) : nullptr;
+  double* lbuf = mgga ? ar.alloc<double>(static_cast<i64>(nb) * nm) : nullptr;
+  double* acc_d = mgga ? ar.alloc_zero<double>(3 * nn) : nullptr;
+  double* acc_l = mgga ? ar.alloc_zero<double>(3 * nn) : nullptr;
+  const double* R = centres_;
+  const double inv2h = 0.5 / h;
+
+  for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
+    const int n = chunks_[c].n, na = chunks_[c].na;
+    if (na == 0) continue;
+    const i64 ld = 4LL * n;
+    const double* phi = ao(c, phi_s);
+    const int* ao_idx = act_ao_ + chunks_[c].a0;
+    double* ms = msub;
+    parallel_for(dev_, static_cast<i64>(na) * na, [=] __device__(i64 i) {
+      const i64 r = i % na, q = i / na;
+      ms[i] = dm_delta[ao_idx[r] + static_cast<i64>(nao) * ao_idx[q]];
+    });
+    gemm(dev_, 'N', 'N', static_cast<int>(ld), na, na, 1.0, phi, static_cast<int>(ld), msub, na, 0.0, qbuf,
+         static_cast<int>(ld));
+    const double* rg0 = fxc_rg0_ + 5LL * chunks_[c].p0;
+    const double* pts = points_ + 4LL * chunks_[c].p0;
+    const double* ph = phi;
+    const double* qb = qbuf;
+    double* vv = pv;
+    parallel_for(dev_, n, [=] __device__(i64 g) {
+      double dr = 0.0, dgx = 0.0, dgy = 0.0, dgz = 0.0, dt = 0.0;
+      for (int m = 0; m < na; ++m) {
+        const double* pm = ph + m * ld;
+        const double* qm = qb + m * ld;
+        const double q0 = qm[g];
+        dr += pm[g] * q0;
+        dgx += 2.0 * pm[n + g] * q0;
+        dgy += 2.0 * pm[2 * n + g] * q0;
+        dgz += 2.0 * pm[3 * n + g] * q0;
+        if (mgga) dt += 0.5 * (pm[n + g] * qm[n + g] + pm[2 * n + g] * qm[2 * n + g] + pm[3 * n + g] * qm[3 * n + g]);
+      }
+      const double r0 = rg0[g], gx0 = rg0[n + g], gy0 = rg0[2LL * n + g], gz0 = rg0[3LL * n + g];
+      const double t0 = mgga ? rg0[4LL * n + g] : 0.0;
+      const double rp = r0 + h * dr, gxp = gx0 + h * dgx, gyp = gy0 + h * dgy, gzp = gz0 + h * dgz;
+      const double rm = r0 - h * dr, gxm = gx0 - h * dgx, gym = gy0 - h * dgy, gzm = gz0 - h * dgz;
+      double ep, vrp, vsp, vtp, em, vrm, vsm, vtm;
+      xc_eval(xc, rp, gxp * gxp + gyp * gyp + gzp * gzp, t0 + h * dt, ep, vrp, vsp, vtp);
+      xc_eval(xc, rm, gxm * gxm + gym * gym + gzm * gzm, t0 - h * dt, em, vrm, vsm, vtm);
+      const double wg = pts[4 * g + 3];
+      vv[g] = inv2h * wg * (vrp - vrm);
+      vv[n + g] = inv2h * 2.0 * wg * (vsp * gxp - vsm * gxm);
+      vv[2 * n + g] = inv2h * 2.0 * wg * (vsp * gyp - vsm * gym);
+      vv[3 * n + g] = inv2h * 2.0 * wg * (vsp * gzp - vsm * gzm);
+      if (mgga) vv[4LL * n + g] = inv2h * 0.25 * wg * (vtp - vtm);
+    });
+    double* ww = w;
+    parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
+      const i64 g = i % n, m = i / n;
+      const double* pm = ph + m * ld;
+      ww[i] = 0.5 * vv[g] * pm[g] + vv[n + g] * pm[n + g] + vv[2 * n + g] * pm[2 * n + g] + vv[3 * n + g] * pm[3 * n + g];
+    });
+    double* L = lhs;
+    for (int a = 0; a < 3; ++a) {
+      parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
+        const i64 g = i % n, m = i / n;
+        L[i] = pts[4 * g + a] * ww[i] + 0.5 * vv[(a + 1) * n + g] * ph[m * ld + g];
+      });
+      gemm(dev_, 'T', 'N', na, na, n, 1.0, phi, static_cast<int>(ld), lhs, n, 0.0, sub, na);
+      if (mgga) {
+        const i64 n3 = 3LL * n;
+        double* ww3 = w3;
+        parallel_for(dev_, n3 * na, [=] __device__(i64 i) {
+          const i64 k = i % n3, m = i / n3;
+          const i64 g = k % n;
+          ww3[i] = pts[4 * g + a] * vv[4LL * n + g] * ph[m * ld + n + k];
+        });
+        gemm(dev_, 'T', 'N', na, na, static_cast<int>(n3), 1.0, phi + n, static_cast<int>(ld), w3,
+             static_cast<int>(n3), 1.0, sub, na);
+      }
+      scatter_add(c, sub, acc + static_cast<i64>(a) * nn);
+    }
+    if (mgga) {
+      double* qp = qphi0;
+      parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
+        const i64 g = i % n, m = i / n;
+        qp[i] = vv[4LL * n + g] * ph[m * ld + g];
+      });
+      for (int b = 0; b < 3; ++b) {
+        gemm(dev_, 'T', 'N', na, na, n, 1.0, phi + static_cast<i64>(b + 1) * n, static_cast<int>(ld), qphi0, n, 0.0,
+             sub, na);
+        scatter_add(c, sub, acc_d + static_cast<i64>(b) * nn);
+      }
+      double* lb = lbuf;
+      for (int x = 0; x < 3; ++x) {
+        const int y = (x + 1) % 3, z = (x + 2) % 3;
+        parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
+          const i64 g = i % n, m = i / n;
+          const double* pm = ph + m * ld;
+          lb[i] = (pts[4 * g + y] - R[y]) * pm[(z + 1) * n + g] - (pts[4 * g + z] - R[z]) * pm[(y + 1) * n + g];
+        });
+        gemm(dev_, 'T', 'N', na, na, n, 1.0, lbuf, n, qphi0, n, 0.0, sub, na);
+        scatter_add(c, sub, acc_l + static_cast<i64>(x) * nn);
+      }
+    }
+  }
+  double* t = acc;
+  parallel_for(dev_, 3 * nn, [=] __device__(i64 i) {
+    const i64 k = i / nn, j = i % nn, r = j % nao, q = j / nao;
+    if (r > q) return;
+    const double s = t[i] + t[k * nn + q + r * static_cast<i64>(nao)];
+    t[i] = s;
+    t[k * nn + q + r * static_cast<i64>(nao)] = s;
+  });
+  const double* ad = acc_d;
+  const double* al = acc_l;
+  parallel_for(dev_, 3 * nn, [=] __device__(i64 i) {
+    const i64 k = i / nn, j = i % nn, r = j % nao, q = j / nao;
+    const int y = static_cast<int>((k + 1) % 3), z = static_cast<int>((k + 2) % 3);
+    const double* Ty = t + y * nn;
+    const double* Tz = t + z * nn;
+    double val = 0.5 * ((R[3 * r + y] - R[3 * q + y]) * Tz[j] - (R[3 * r + z] - R[3 * q + z]) * Ty[j]);
+    if (mgga) {
+      const i64 jt = q + r * static_cast<i64>(nao);
+      const double* Lx = al + k * nn;
+      const double* Dy = ad + y * nn;
+      const double* Dz = ad + z * nn;
+      const double a_rq = Lx[j] - (R[3 * q + y] - R[y]) * Dz[j] + (R[3 * q + z] - R[z]) * Dy[j];
+      const double a_qr = Lx[jt] - (R[3 * r + y] - R[y]) * Dz[jt] + (R[3 * r + z] - R[z]) * Dy[jt];
+      val += a_rq - a_qr;
+    }
+    v[i] = val;
+  });
 }
 
 }  // namespace ldft::gto

@@ -33,6 +33,9 @@ void sygvd_lower(Device& dev, int n, double* a, double* b, double* w, double* wo
 
 // Real symmetric positive-definite Cholesky (upper triangle U^T U = A, in place); returns cuSOLVER/rocSOLVER info (0 = ok).
 int potrf_real(Device& dev, double* a, int n);
+// Real symmetric positive-definite upper Cholesky factor inverse: factors A = U^T U and overwrites A with upper
+// triangular U^-1 (strict lower triangle zeroed), so A^-1 = U^-1 (U^-1)^T. Returns 0 on success, >0 on failure.
+int cholesky_upper_inv_real(Device& dev, double* a, int n);
 // Real symmetric eigendecomposition A = V diag(w) V^T (upper triangle, eigenvectors overwrite A, w ascending).
 void syevd_real(Device& dev, double* a, int n, double* w);
 

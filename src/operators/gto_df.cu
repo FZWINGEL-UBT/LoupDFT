@@ -1716,4 +1716,500 @@ void GtoDf::exchange_local(const double* l, int nocc, const std::vector<int>& no
   (void)nocc;
 }
 
+namespace {
+struct ScopedDfEmu {
+  Device& dev;
+  int prev_mode = 0;
+  int prev_bits = 0;
+  bool active = false;
+  explicit ScopedDfEmu(Device& d) : dev(d) {
+#if LDFT_GEMM_EMULATION
+    const char* env = std::getenv("LOUPDFT_NMR_EMU");
+    const bool allow = !(env && *env == '0');
+    if (allow && dev.fp64_ratio() >= 16) {
+      prev_mode = dev.gemm_emulation_mode();
+      prev_bits = dev.gemm_emulation_bits();
+      if (prev_mode == 0) dev.set_gemm_emulation(1, 53);
+      active = true;
+    }
+#endif
+  }
+  ~ScopedDfEmu() {
+#if LDFT_GEMM_EMULATION
+    if (active && prev_mode == 0) dev.set_gemm_emulation(prev_mode, prev_bits);
+#endif
+  }
+};
+
+void nmr_df_gemm(Device& dev, bool use_direct, char ta, char tb, int m, int n, int k, double alpha, const double* a,
+                 int lda, const double* b, int ldb, double beta, double* c, int ldc) {
+  if (m <= 0 || n <= 0 || k <= 0) return;
+  if (use_direct || dev.fp64_ratio() < 16) {
+    gemm_batched(dev, ta, tb, m, n, k, alpha, a, lda, 0, b, ldb, 0, beta, c, ldc, 0, 1);
+    return;
+  }
+  gemm_f64(dev, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+}
+}  // namespace
+
+void GtoDf::giao_k_mat(const double* dm, const std::vector<double>& centres, double* vk) {
+  auto& ar = dev_.arena();
+  ArenaScope sc(ar);
+  PhaseTimer pt(dev_, "giao_k_mat");
+  ScopedDfEmu emu(dev_);
+  const bool use_direct = emu.active;
+  const char* gs_env = std::getenv("LOUPDFT_GIAO_SKIP_ONE_CENTER");
+  const bool giao_skip = !(gs_env && std::string(gs_env) == "0");
+  const int nco = orb_.ncart, ns = orb_.nsph, nau = aux_.nsph, neff = naux_eff_;
+  const i64 nn = static_cast<i64>(ns) * ns;
+  dev_.zero(vk, 3 * nn * sizeof(double));
+  if (ns == 0 || neff == 0 || !dm) return;
+  LDFT_REQUIRE(!direct_ && !work_host_, "gto: giao_k_mat requires stored on-device DF");
+  LDFT_REQUIRE(w_ != nullptr, "gto: giao_k_mat requires built fitting matrix W");
+
+  double* rn = ar.alloc<double>(3LL * ns);
+  dev_.upload(rn, centres.data(), 3LL * ns * sizeof(double));
+
+  // Choose column chunk nc of M so BM' [nu, dc, P] leaves ample room for Phase 1 (B unpack) & Phase 2 (GIAO 3c).
+  const std::size_t avail = ar.capacity() - ar.used();
+  const double per_col_bm = 8.0 * static_cast<double>(ns) * nau;
+  int nc = static_cast<int>(std::min<double>(ns, std::max(1.0, (0.55 * static_cast<double>(avail)) / per_col_bm)));
+  const int max_l_cart = ncart(aux_h_.shells.empty() ? 0 : std::max_element(
+      aux_h_.shells.begin(), aux_h_.shells.end(), [](const Shell& a, const Shell& b) { return a.l < b.l; })->l);
+  const std::size_t min_giao_bytes = static_cast<std::size_t>(
+      max_l_cart * 8.0 * (3.0 * nco * nco + static_cast<double>(nco) * ns + 6.0 * nn)) + (384ULL << 20);
+  if (avail > min_giao_bytes) {
+    const int nc_safe = static_cast<int>(std::min<double>(
+        ns, std::max(1.0, static_cast<double>(avail - min_giao_bytes) / per_col_bm)));
+    nc = std::min(nc, nc_safe);
+  }
+  double* bcp = ar.alloc<double>(static_cast<i64>(ns) * nc * nau);
+
+  const int nraw = orb_.nshell;
+  std::vector<Triple> tr;
+
+  for (int c0_col = 0; c0_col < ns; c0_col += nc) {
+    const int len = std::min(nc, ns - c0_col);
+    const i64 sbc = static_cast<i64>(ns) * len;
+    // Phase 1: Build BM'[nu, dc, P] = sum_R W[R, P] (B_R M[:, c0_col:c0_col+len])[nu, dc] in its own ArenaScope.
+    {
+      ArenaScope s2(ar);
+      const std::size_t r2 = ar.capacity() - ar.used();
+      const std::size_t per_p = static_cast<std::size_t>(nn + 2LL * sbc) * sizeof(double);
+      const int pstep = (nd_ >= neff)
+                            ? std::min(pblk_, std::max(1, static_cast<int>((r2 / 3) / std::max<std::size_t>(per_p, 1))))
+                            : pblk_;
+      double* u = ar.alloc<double>(static_cast<i64>(ns) * pstep * ns);
+      double* bcb = ar.alloc<double>(sbc * pstep);
+      const std::size_t r3 = ar.capacity() - ar.used();
+      int kcap = std::max(pstep, static_cast<int>(std::min<double>(kUnpackBytes, 0.35 * r3) / (8.0 * sbc)) / pstep * pstep);
+      kcap = std::min(neff, std::max(pstep, kcap));
+      double* bwb = ar.alloc<double>(sbc * kcap);
+      int g0 = 0;
+      for (int p0 = 0; p0 < neff; p0 += pstep) {
+        const int pb = std::min(pstep, neff - p0), rows = ns * pb;
+        unpack(p0, pb, u);
+        nmr_df_gemm(dev_, use_direct, 'N', 'N', rows, len, ns, 1.0, u, rows, dm + static_cast<i64>(c0_col) * ns, ns,
+                    0.0, bcb, rows);
+        const double* bcc = bcb;
+        double* bw = bwb + static_cast<i64>(p0 - g0) * sbc;
+        const i64 rws = rows;
+        parallel_for(dev_, sbc * pb, [=] __device__(i64 i) {
+          const i64 m = i % ns, o = (i / ns) % len, q = i / sbc;
+          bw[i] = bcc[m + q * ns + o * rws];
+        });
+        const int filled = p0 + pb - g0;
+        if (p0 + pb == neff || filled + pstep > kcap) {
+          nmr_df_gemm(dev_, use_direct, 'N', 'T', static_cast<int>(sbc), nau, filled, 1.0, bwb, static_cast<int>(sbc),
+                      w_ + static_cast<i64>(g0) * nau, nau, g0 == 0 ? 0.0 : 1.0, bcp, static_cast<int>(sbc));
+          g0 = p0 + pb;
+        }
+      }
+    }
+    // Phase 2: Single coulomb_3c_r pass in its own ArenaScope (u, bcb, bwb already freed).
+    {
+      ArenaScope s3(ar);
+      const std::size_t room = ar.capacity() - ar.used();
+      const double per_c = 8.0 * (3.0 * nco * nco + static_cast<double>(nco) * ns + 5.0 * nn +
+                                  (len < ns ? static_cast<double>(ns) * len : 0.0));
+      const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * room / per_c)));
+      double* x = ar.alloc<double>(3LL * nco * nco * cmax);
+      double* t = ar.alloc<double>(static_cast<i64>(nco) * ns * cmax);
+      double* r = ar.alloc<double>(3 * nn * cmax);
+      double* g = ar.alloc<double>(nn * cmax);
+      double* gs = ar.alloc<double>(nn * cmax);
+      double* gs_sub = (len < ns) ? ar.alloc<double>(sbc * cmax) : nullptr;
+      Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(pairs_.size()) * max_block_shells(cmax) + 1);
+      auto to_sph = [&](const double* cart, double* out, int cb) { orb_to_sph(cart, t, out, cb); };
+
+      int s0 = 0;
+      while (s0 < aux_.nshell) {
+        const int c0 = aux_h_.shells[s0].cart;
+        int s1 = s0, cb = 0;
+        while (s1 < aux_.nshell && cb + ncart(aux_h_.shells[s1].l) <= cmax) cb += ncart(aux_h_.shells[s1++].l);
+        LDFT_REQUIRE(s1 > s0, "gto: arena too small for one auxiliary shell (giao_k_mat)");
+        const i64 sxc = static_cast<i64>(nco) * nco;
+        const int nsmall = block_triples(s0, s1, tr, kSmallLR, giao_skip);
+        dev_.upload(d_tr, tr.data(), tr.size() * sizeof(Triple));
+        const i64 sblk = sxc * cmax;
+        if (giao_skip || pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2)
+          for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, sxc * cb * sizeof(double));
+        double* const outs[4] = {nullptr, x - c0 * sxc, x + sblk - c0 * sxc, x + 2 * sblk - c0 * sxc};
+        coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, static_cast<int>(tr.size()), outs, 1, nco, sxc,
+                     true, nsmall, omega_);
+        for (int dd = 0; dd < 3; ++dd) to_sph(x + dd * sblk, r + static_cast<i64>(dd) * nn * cmax, cb);
+        int p0 = 0, p1 = 0;
+        for (int s = 0; s < s1; ++s) {
+          const int np = 2 * aux_h_.shells[s].l + 1;
+          if (s < s0) p0 += np;
+          p1 += np;
+        }
+        if (aux_.nsph == aux_.ncart) {
+          p0 = c0;
+          p1 = c0 + cb;
+        }
+        const int pb = p1 - p0;
+        const double* bblk = bcp + static_cast<i64>(p0) * sbc;
+        for (int xx = 0; xx < 3; ++xx) {
+          const int y = (xx + 1) % 3, zc = (xx + 2) % 3;
+          const double* ry = r + static_cast<i64>(y) * nn * cmax;
+          const double* rz = r + static_cast<i64>(zc) * nn * cmax;
+          const double* R = rn;
+          double* gg = g;
+          parallel_for(dev_, nn * cb, [=] __device__(i64 i) {
+            const i64 j = i % nn, mu = j % ns, nu = j / ns;
+            const double dy = R[3 * mu + y] - R[3 * nu + y], dz = R[3 * mu + zc] - R[3 * nu + zc];
+            gg[i] = -0.5 * (dy * rz[i] - dz * ry[i]);
+          });
+          sph_axis(aux_, p0, pb, c0, nn, 1, g, nn, 0, gs, nn, 0);
+          const double* g_use = gs;
+          if (len < ns) {
+            const double* gsd = gs;
+            double* gss = gs_sub;
+            parallel_for(dev_, sbc * pb, [=] __device__(i64 i) {
+              const i64 mu = i % ns;
+              const i64 dc = (i / ns) % len;
+              const i64 q = i / sbc;
+              gss[i] = gsd[mu + (c0_col + dc) * ns + q * nn];
+            });
+            g_use = gs_sub;
+          }
+          // vk_xx[mu, nu] += sum_{dc, p} gs[mu, c0_col+dc, p] * BM'[nu, dc, p0+p]
+          nmr_df_gemm(dev_, use_direct, 'N', 'T', ns, ns, len * pb, 1.0, g_use, ns, bblk, ns, 1.0,
+                      vk + static_cast<i64>(xx) * nn, ns);
+        }
+        s0 = s1;
+      }
+    }
+  }
+  // Antisymmetrize vk <- vk - vk^T
+  double* tmp = ar.alloc<double>(3 * nn);
+  dev_.copy(tmp, vk, 3 * nn * sizeof(double));
+  const double* tp = tmp;
+  parallel_for(dev_, 3 * nn, [=] __device__(i64 i) {
+    const i64 k = i / nn, j = i % nn, a = j % ns, b = j / ns;
+    vk[i] = tp[i] - tp[k * nn + a * ns + b];
+  });
+}
+
+void GtoDf::gamma_lagrangian_nmr(const double* co, int nocc, const double* co_act, int noc, const double* c_core,
+                                 int ncore, const double* cv, int nv, const double* c1, const double* gam0,
+                                 const double* gam1, const std::vector<double>& centres, double* l0_ai, double* l1_ai,
+                                 double* l0_ic, double* l1_ic) {
+  const int nco = orb_.ncart, ns = orb_.nsph, nau = aux_.nsph, neff = naux_eff_;
+  const i64 nn = static_cast<i64>(ns) * ns;
+  const i64 n_ai = static_cast<i64>(nocc) * nv;
+  const i64 n_ic = static_cast<i64>(ncore) * noc;
+  if (n_ai > 0) {
+    dev_.zero(l0_ai, static_cast<std::size_t>(n_ai) * sizeof(double));
+    dev_.zero(l1_ai, static_cast<std::size_t>(3 * n_ai) * sizeof(double));
+  }
+  if (n_ic > 0) {
+    dev_.zero(l0_ic, static_cast<std::size_t>(n_ic) * sizeof(double));
+    dev_.zero(l1_ic, static_cast<std::size_t>(3 * n_ic) * sizeof(double));
+  }
+  if (neff == 0 || noc <= 0 || nv <= 0 || nocc <= 0) return;
+  LDFT_REQUIRE(!direct_ && !work_host_, "gto: gamma_lagrangian_nmr requires stored on-device DF");
+  LDFT_REQUIRE(w_ != nullptr, "gto: gamma_lagrangian_nmr requires built fitting matrix W");
+
+  auto& ar = dev_.arena();
+  ArenaScope sc(ar);
+  PhaseTimer pt(dev_, "gamma_lagrangian_nmr");
+  ScopedDfEmu emu(dev_);
+  const bool use_direct = emu.active;
+
+  const i64 n_gam = static_cast<i64>(neff) * noc * nv;
+  const i64 n_q = static_cast<i64>(ns) * noc * neff;
+  const i64 n_qraw = static_cast<i64>(ns) * noc * nau;
+  const i64 n_boo = static_cast<i64>(noc) * neff * nocc;
+  const i64 n_h = static_cast<i64>(ns) * noc;
+
+  // Persistent results across Phase 1 (B unpack) and Phase 2 (single GIAO 3c integral pass)
+  double* h_all = ar.alloc_zero<double>(4 * n_h);      // [H0, H1_B[0], H1_B[1], H1_B[2]] each ns x noc
+  double* h1_giao = ar.alloc_zero<double>(3 * n_h);    // [H1_giao[0..2]] each ns x noc
+  double* b0_oo = ar.alloc_zero<double>(n_boo);        // (noc * neff) x nocc col-major
+  double* b1_oo = ar.alloc_zero<double>(3 * n_boo);    // 3 x ((noc * neff) x nocc) col-major
+  double* q0_raw = ar.alloc<double>(n_qraw);           // (ns * noc) x nau col-major
+
+  auto c1_o = [&](int x) { return c1 + static_cast<i64>(x) * nn; };
+  auto c1_c = [&](int x) { return c1 + static_cast<i64>(x) * nn; };
+  auto c1_act = [&](int x) { return c1 + static_cast<i64>(x) * nn + static_cast<i64>(ncore) * ns; };
+  auto c1_v = [&](int x) { return c1 + static_cast<i64>(x) * nn + static_cast<i64>(nocc) * ns; };
+
+  // Helper: Q = C (ns x nv) @ gam (nv x (noc * neff)) (chunked only on Ozaki fallback).
+  auto q_gemm = [&](const double* mat_c, const double* gam, double alpha_g, double beta_g, double* q_dst) {
+    if (use_direct || dev_.fp64_ratio() < 16) {
+      nmr_df_gemm(dev_, use_direct, 'N', 'N', ns, noc * neff, nv, alpha_g, mat_c, ns, gam, nv, beta_g, q_dst, ns);
+      return;
+    }
+    const int p_chunk = std::max(1, 8192 / std::max(noc, 1));
+    for (int p0 = 0; p0 < neff; p0 += p_chunk) {
+      const int pc = std::min(p_chunk, neff - p0);
+      gemm(dev_, 'N', 'N', ns, noc * pc, nv, alpha_g, mat_c, ns, gam + static_cast<i64>(p0) * noc * nv, nv, beta_g,
+           q_dst + static_cast<i64>(p0) * ns * noc, ns);
+    }
+  };
+
+  // ---- Phase 1: Form Q0, Q1[0..2], transform Q0 -> Q0_raw, and do ONE unpack pass over B ----
+  {
+    ArenaScope sc1(ar);
+    double* q0 = ar.alloc<double>(n_q);
+    double* q1 = ar.alloc<double>(3 * n_q);
+    q_gemm(cv, gam0, 1.0, 0.0, q0);
+    for (int x = 0; x < 3; ++x) {
+      q_gemm(c1_v(x), gam0, 1.0, 0.0, q1 + x * n_q);
+      q_gemm(cv, gam1 + x * n_gam, -1.0, 1.0, q1 + x * n_q);
+    }
+    // Q0_raw[(nu + ns*i), Q_raw] = sum_P Q0[(nu + ns*i), P] * W[P, Q_raw] = Q0 @ w_^T
+    nmr_df_gemm(dev_, use_direct, 'N', 'T', static_cast<int>(n_h), nau, neff, 1.0, q0, static_cast<int>(n_h), w_, nau,
+                0.0, q0_raw, static_cast<int>(n_h));
+
+    const std::size_t r1 = ar.capacity() - ar.used();
+    const std::size_t per_p = static_cast<std::size_t>(2LL * nn + static_cast<i64>(ns) * (4 * noc + 2 * nocc) +
+                                                       static_cast<i64>(noc) * nocc) *
+                              sizeof(double);
+    const int pstep = (nd_ >= neff)
+                          ? std::min(pblk_, std::max(1, static_cast<int>((r1 / 2) / std::max<std::size_t>(per_p, 1))))
+                          : pblk_;
+    const i64 ub = static_cast<i64>(ns) * pstep;
+    double* u = ar.alloc<double>(ub * ns);
+    double* u_mnp = ar.alloc<double>(nn * pstep);
+    double* q_blk = ar.alloc<double>(static_cast<i64>(ns) * pstep * 4 * noc);
+    double* bx_o = ar.alloc<double>(ub * nocc);
+    double* bx_c1o = ar.alloc<double>(ub * nocc);
+    double* z_oo = ar.alloc<double>(static_cast<i64>(noc) * pstep * nocc);
+    const i64 n_p_noc = static_cast<i64>(noc) * neff;
+
+    for (int p0 = 0; p0 < neff; p0 += pstep) {
+      const int pb = std::min(pstep, neff - p0);
+      const int rows = ns * pb;
+      unpack(p0, pb, u);
+      // Transpose u[m + p*ns + n*ns*pb] -> u_mnp[m + n*ns + p*nn]
+      const double* uu = u;
+      double* um = u_mnp;
+      parallel_for(dev_, nn * pb, [=] __device__(i64 idx) {
+        const i64 p = idx / nn;
+        const i64 mn = idx - p * nn;
+        const i64 m = mn % ns;
+        const i64 n = mn / ns;
+        um[idx] = uu[m + p * ns + n * rows];
+      });
+      // Pack Q0 and Q1[0..2] for p in [p0, p0+pb) into q_blk[(nu + p*ns) + (ns*pb)*(i + noc*s)]
+      const double* q0p = q0;
+      const double* q1p = q1;
+      double* qb = q_blk;
+      const i64 r_blk = static_cast<i64>(ns) * pb;
+      parallel_for(dev_, r_blk * 4 * noc, [=] __device__(i64 idx) {
+        const i64 col = idx / r_blk;
+        const i64 r = idx - col * r_blk;
+        const i64 nu = r % ns;
+        const i64 p = r / ns;
+        const i64 i = col % noc;
+        const i64 s = col / noc;
+        const double* src = (s == 0) ? q0p : (q1p + (s - 1) * n_q);
+        qb[idx] = src[nu + static_cast<i64>(ns) * (i + static_cast<i64>(noc) * (p0 + p))];
+      });
+      nmr_df_gemm(dev_, use_direct, 'N', 'N', ns, 4 * noc, static_cast<int>(r_blk), 1.0, u_mnp, ns, q_blk,
+                  static_cast<int>(r_blk), 1.0, h_all, ns);
+
+      // Term 1 B0_oo and orbital-rotation part of B1_oo reusing unpacked u
+      nmr_df_gemm(dev_, use_direct, 'N', 'N', rows, nocc, ns, 1.0, u, rows, co, ns, 0.0, bx_o, rows);
+      nmr_df_gemm(dev_, use_direct, 'T', 'N', noc, pb * nocc, ns, 1.0, co_act, ns, bx_o, ns, 0.0, z_oo, noc);
+      {
+        const double* zp = z_oo;
+        double* dst = b0_oo;
+        parallel_for(dev_, static_cast<i64>(noc) * pb * nocc, [=] __device__(i64 idx) {
+          const i64 j = idx % noc;
+          const i64 r = idx / noc;
+          const i64 p = r % pb;
+          const i64 I = r / pb;
+          dst[(j + static_cast<i64>(noc) * (p0 + p)) + n_p_noc * I] = zp[idx];
+        });
+      }
+      for (int x = 0; x < 3; ++x) {
+        nmr_df_gemm(dev_, use_direct, 'T', 'N', noc, pb * nocc, ns, -1.0, c1_act(x), ns, bx_o, ns, 0.0, z_oo, noc);
+        nmr_df_gemm(dev_, use_direct, 'N', 'N', rows, nocc, ns, 1.0, u, rows, c1_o(x), ns, 0.0, bx_c1o, rows);
+        nmr_df_gemm(dev_, use_direct, 'T', 'N', noc, pb * nocc, ns, 1.0, co_act, ns, bx_c1o, ns, 1.0, z_oo, noc);
+        const double* zp = z_oo;
+        double* dst = b1_oo + x * n_boo;
+        parallel_for(dev_, static_cast<i64>(noc) * pb * nocc, [=] __device__(i64 idx) {
+          const i64 j = idx % noc;
+          const i64 r = idx / noc;
+          const i64 p = r % pb;
+          const i64 I = r / pb;
+          dst[(j + static_cast<i64>(noc) * (p0 + p)) + n_p_noc * I] = zp[idx];
+        });
+      }
+    }
+  }  // Q0, Q1, u, u_mnp, q_blk freed before GIAO pass!
+
+  // ---- Phase 2: ONE single coulomb_3c_r pass for BOTH H1_giao[0..2] AND G^x_{P, j I} ----
+  {
+    ArenaScope sc2(ar);
+    const char* gs_env = std::getenv("LOUPDFT_GIAO_SKIP_ONE_CENTER");
+    const bool giao_skip = !(gs_env && std::string(gs_env) == "0");
+    const i64 nlr = static_cast<i64>(noc) * nocc;
+    const i64 g1_stride = static_cast<i64>(neff) * nlr;
+    double* g1_oo = ar.alloc_zero<double>(3 * g1_stride);
+    double* rn = ar.alloc<double>(3LL * ns);
+    dev_.upload(rn, centres.data(), 3LL * ns * sizeof(double));
+
+    const std::size_t room = ar.capacity() - ar.used();
+    const double per_c = 8.0 * (3.0 * nco * nco + static_cast<double>(nco) * ns + 5.0 * nn +
+                                2.0 * static_cast<double>(noc) * ns + 2.0 * static_cast<double>(nlr));
+    const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * room / per_c)));
+    double* x = ar.alloc<double>(3LL * nco * nco * cmax);
+    double* t = ar.alloc<double>(static_cast<i64>(nco) * ns * cmax);
+    double* r = ar.alloc<double>(3 * nn * cmax);
+    double* g = ar.alloc<double>(nn * cmax);
+    double* gs = ar.alloc<double>(nn * cmax);
+    double* q_blk = ar.alloc<double>(static_cast<i64>(ns) * noc * cmax);
+    double* t1 = ar.alloc<double>(static_cast<i64>(noc) * ns * cmax);
+    double* t2 = ar.alloc<double>(nlr * cmax);
+    double* t2p = ar.alloc<double>(nlr * cmax);
+    const int nraw = orb_.nshell;
+    Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(pairs_.size()) * max_block_shells(cmax) + 1);
+    std::vector<Triple> tr;
+    auto to_sph = [&](const double* cart, double* out, int cb) { orb_to_sph(cart, t, out, cb); };
+
+    int s0 = 0;
+    while (s0 < aux_.nshell) {
+      const int c0 = aux_h_.shells[s0].cart;
+      int s1 = s0, cb = 0;
+      while (s1 < aux_.nshell && cb + ncart(aux_h_.shells[s1].l) <= cmax) cb += ncart(aux_h_.shells[s1++].l);
+      LDFT_REQUIRE(s1 > s0, "gto: arena too small for one auxiliary shell (gamma_lagrangian_nmr)");
+      const i64 sxc = static_cast<i64>(nco) * nco;
+      const int nsmall = block_triples(s0, s1, tr, kSmallLR, giao_skip);
+      dev_.upload(d_tr, tr.data(), tr.size() * sizeof(Triple));
+      const i64 sblk = sxc * cmax;
+      if (giao_skip || pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2)
+        for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, sxc * cb * sizeof(double));
+      double* const outs[4] = {nullptr, x - c0 * sxc, x + sblk - c0 * sxc, x + 2 * sblk - c0 * sxc};
+      coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, static_cast<int>(tr.size()), outs, 1, nco, sxc,
+                   true, nsmall, omega_);
+      for (int dd = 0; dd < 3; ++dd) to_sph(x + dd * sblk, r + static_cast<i64>(dd) * nn * cmax, cb);
+      int p0 = 0, p1 = 0;
+      for (int s = 0; s < s1; ++s) {
+        const int np = 2 * aux_h_.shells[s].l + 1;
+        if (s < s0) p0 += np;
+        p1 += np;
+      }
+      if (aux_.nsph == aux_.ncart) {
+        p0 = c0;
+        p1 = c0 + cb;
+      }
+      const int pb = p1 - p0;
+      // Pack q0_raw[:, p0:p1] into q_blk[(nu + p*ns) + (ns*pb)*i] once for all 3 directions xx
+      const i64 r_blk = static_cast<i64>(ns) * pb;
+      {
+        const double* qrp = q0_raw;
+        double* qb = q_blk;
+        parallel_for(dev_, r_blk * noc, [=] __device__(i64 idx) {
+          const i64 i = idx / r_blk;
+          const i64 rem = idx - i * r_blk;
+          const i64 nu = rem % ns;
+          const i64 p = rem / ns;
+          qb[idx] = qrp[(nu + static_cast<i64>(ns) * i) + n_h * (p0 + p)];
+        });
+      }
+      for (int xx = 0; xx < 3; ++xx) {
+        const int y = (xx + 1) % 3, zc = (xx + 2) % 3;
+        const double* ry = r + static_cast<i64>(y) * nn * cmax;
+        const double* rz = r + static_cast<i64>(zc) * nn * cmax;
+        const double* R = rn;
+        double* gg = g;
+        // +0.5 [(R_mu - R_nu) x (mu r nu | P)]_x matches giao_mo_tensor sign convention
+        parallel_for(dev_, nn * cb, [=] __device__(i64 i) {
+          const i64 j = i % nn, mu = j % ns, nu = j / ns;
+          const double dy = R[3 * mu + y] - R[3 * nu + y], dz = R[3 * mu + zc] - R[3 * nu + zc];
+          gg[i] = 0.5 * (dy * rz[i] - dz * ry[i]);
+        });
+        sph_axis(aux_, p0, pb, c0, nn, 1, g, nn, 0, gs, nn, 0);
+        // Term 2+3: H1_giao[xx] += gs (ns x (ns*pb)) @ q_blk ((ns*pb) x noc)
+        nmr_df_gemm(dev_, use_direct, 'N', 'N', ns, noc, static_cast<int>(r_blk), 1.0, gs, ns, q_blk,
+                    static_cast<int>(r_blk), 1.0, h1_giao + xx * n_h, ns);
+        // Term 1: G^xx_{P, j I}
+        nmr_df_gemm(dev_, use_direct, 'T', 'N', noc, ns * pb, ns, 1.0, co_act, ns, gs, ns, 0.0, t1, noc);
+        gemm_batched(dev_, 'N', 'N', noc, nocc, ns, 1.0, t1, noc, static_cast<i64>(noc) * ns, co, ns, 0, 0.0, t2, noc,
+                     nlr, pb);
+        const double* s2 = t2;
+        double* d2 = t2p;
+        parallel_for(dev_, nlr * pb, [=] __device__(i64 idx) {
+          const i64 p = idx / nlr;
+          const i64 lr = idx - p * nlr;
+          const i64 I = lr % nocc;
+          const i64 j = lr / nocc;
+          d2[idx] = s2[j + I * noc + p * nlr];
+        });
+        nmr_df_gemm(dev_, use_direct, 'T', 'T', neff, static_cast<int>(nlr), pb, 1.0, w_ + p0, nau, t2p,
+                    static_cast<int>(nlr), 1.0, g1_oo + xx * g1_stride, neff);
+      }
+      s0 = s1;
+    }
+
+    // Add g1_oo[xx, P + neff*(I + nocc*j)] into b1_oo[xx, (j + noc*P) + (noc*neff)*I]
+    const i64 n_p_noc = static_cast<i64>(noc) * neff;
+    for (int xx = 0; xx < 3; ++xx) {
+      const double* g1p = g1_oo + xx * g1_stride;
+      double* b1p = b1_oo + xx * n_boo;
+      parallel_for(dev_, n_boo, [=] __device__(i64 idx) {
+        const i64 I = idx / n_p_noc;
+        const i64 rem = idx - I * n_p_noc;
+        const i64 j = rem % noc;
+        const i64 P = rem / noc;
+        b1p[idx] += g1p[P + static_cast<i64>(neff) * (I + static_cast<i64>(nocc) * j)];
+      });
+    }
+  }
+
+  // ---- Phase 3: Final MO contractions into l0_ai, l1_ai, l0_ic, l1_ic ----
+  const double* h0 = h_all;
+  double* h1_plus = h_all + n_h;  // h1_plus[x] <- H1_B[x] + H1_giao[x] in place
+  parallel_for(dev_, 3 * n_h, [=] __device__(i64 i) { h1_plus[i] += h1_giao[i]; });
+
+  const int n_p_noc_i = noc * neff;
+  // 0th order: l0_ai (nocc x nv col-major) = -b0_oo^T @ gam0^T; l0_ai[ncore:nocc, :] += h0^T @ cv
+  nmr_df_gemm(dev_, use_direct, 'T', 'T', nocc, nv, n_p_noc_i, -1.0, b0_oo, n_p_noc_i, gam0, nv, 0.0, l0_ai, nocc);
+  nmr_df_gemm(dev_, use_direct, 'T', 'N', noc, nv, ns, 1.0, h0, ns, cv, ns, 1.0, l0_ai + ncore, nocc);
+  if (ncore > 0) {
+    nmr_df_gemm(dev_, use_direct, 'T', 'N', ncore, noc, ns, -1.0, c_core, ns, h0, ns, 0.0, l0_ic, ncore);
+  }
+  // 1st order
+  for (int x = 0; x < 3; ++x) {
+    double* l1a = l1_ai + x * n_ai;
+    const double* b1x = b1_oo + x * n_boo;
+    const double* g1x = gam1 + x * n_gam;
+    const double* h1x = h1_plus + x * n_h;
+    nmr_df_gemm(dev_, use_direct, 'T', 'T', nocc, nv, n_p_noc_i, -1.0, b1x, n_p_noc_i, gam0, nv, 0.0, l1a, nocc);
+    nmr_df_gemm(dev_, use_direct, 'T', 'T', nocc, nv, n_p_noc_i, +1.0, b0_oo, n_p_noc_i, g1x, nv, 1.0, l1a, nocc);
+    nmr_df_gemm(dev_, use_direct, 'T', 'N', noc, nv, ns, +1.0, h1x, ns, cv, ns, 1.0, l1a + ncore, nocc);
+    nmr_df_gemm(dev_, use_direct, 'T', 'N', noc, nv, ns, -1.0, h0, ns, c1_v(x), ns, 1.0, l1a + ncore, nocc);
+    if (ncore > 0) {
+      double* l1c = l1_ic + x * n_ic;
+      nmr_df_gemm(dev_, use_direct, 'T', 'N', ncore, noc, ns, +1.0, c_core, ns, h1x, ns, 0.0, l1c, ncore);
+      nmr_df_gemm(dev_, use_direct, 'T', 'N', ncore, noc, ns, -1.0, c1_c(x), ns, h0, ns, 1.0, l1c, ncore);
+    }
+  }
+}
+
 }  // namespace ldft::gto
