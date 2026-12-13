@@ -4932,6 +4932,32 @@ Isolating `def2-universal-jkfit` construction on the host gave 4.60 →
 on Ala8. Atom, basis and environment arrays matched PySCF exactly. These
 savings are not included in or added to the GPU timings above.
 
+### 15.30. SCF exchange headroom during grid replacement (13 Dec 2026)
+
+When the initial grid is replaced, a full FP64 unpack panel and the
+occupied right factor can still be pending. Predict their space below
+the live exchange cache before borrowing the remaining workspace for
+AO values. Scratch is still free to reclaim the entire arena.
+
+Against `7dab449`, four A100 SXM4 80 GB, fresh PBE0 fits through shielding,
+ABBA then BAAB, medians. Summing allocation calls over **all** SCF
+evaluations exposed a late allocation on calls 8 and 13 respectively.
+Both now allocate on call 7, the first fine-grid call; total requested
+bytes did not change. The new runs at one and two GPUs had two samples.
+
+| System | Evaluations, 4 GPUs (ms) | 1 GPU (s) | 2 GPUs (s) | 4 GPUs (s) | 2 / 4 GPU speedup |
+|---|---:|---:|---:|---:|---:|
+| Ala4/pcSseg-2 | 490.50 → 482.65 | 4.203 | 2.251 | 1.308 → 1.286 | 1.87× / 3.27× |
+| Ala8/pcSseg-1 | 966.91 → 956.99 | 9.029 | 4.688 | 2.537 → 2.580 | 1.93× / 3.50× |
+
+Evaluations improved in both orders. Ala8 full wall was mixed (+2.4%,
+−1.0%): first-order candidate rank creation took 118 ms twice, versus
+33 and 59 ms on the reference. All runs used 18 cycles and ten CG steps.
+Paired four-GPU energies, tensors and separate parts agreed exactly;
+across GPU counts the largest energy, isotropic and component differences
+were 7.64e-11 Ha, 0.000658 ppm and 0.001749 ppm. Both peer and NCCL
+passed 27 cases.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

@@ -73,7 +73,8 @@ class GtoGrid {
   // Optional TenXC.screened energy-only subtraction from the same density; not part of E_xc or V_xc.
   // With device_en, write (E_xc, electrons) there instead of returning them to the host per chunk.
   std::pair<double, double> vxc(const GtoXc& xc, const double* x, const double* y, int ncol, double* v,
-                                double* screened_ueg = nullptr, double* device_en = nullptr);
+                                double* screened_ueg = nullptr, double* device_en = nullptr,
+                                std::size_t cache_floor = 0);
   // vxc's V product Phi^T W in FP32 (about 1e-7 relative; early SCF cycles)
   void set_single(bool on) { single_ = on; }
   // 0: plain; 1: also store each point's potential and density (the reference); 2: V of (potential - reference)
@@ -98,7 +99,7 @@ class GtoGrid {
   // Phi of chunk c into phi (4 n x nact): public for the device lambdas.
   void eval_ao(int c, double* phi);
   // Phi of chunk c: from the AO cache (filled on first use) when it fits on the device, else eval_ao into scratch.
-  const double* ao(int c, double* scratch, bool fixed_workspace);
+  const double* ao(int c, double* scratch, bool fixed_workspace, std::size_t cache_floor = 0);
   // x[act, :] of chunk c into xsub (nact x ncol); acc[act, act] += sub.
   template <class T>
   void gather_rows(int c, const double* x, int ncol, T* xsub);

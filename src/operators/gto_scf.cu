@@ -260,7 +260,7 @@ void GtoScf::fock(const double* x, int columns, Mode mode, bool coarse) {
     const double* left = update ? dx : x;
     const double* right = update ? plus : x;
     if (fit_.group) fit_.group->vxc(xc_, left, right, m, v, xc_energy_);
-    else fit_.grid->vxc(xc_, left, right, m, v, nullptr, xc_energy_);
+    else fit_.grid->vxc(xc_, left, right, m, v, nullptr, xc_energy_, fit_.df->scf_exchange_floor(m));
     if (reference) dev_.copy(vref_, v, nn_ * sizeof(double));
   }
   assemble(dev_, n, update, hybrid_, h_, scratch_, k, kref_, v, vref_, f, metrics_ + 4);

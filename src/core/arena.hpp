@@ -59,7 +59,8 @@ class Arena {
     std::size_t generation = 0;
     Priority priority = Priority::Primary;
   };
-  Tail borrow_tail(std::size_t bytes, Priority priority = Priority::Primary);
+  // A floor leaves room for known upcoming scratch. It reserves no bytes.
+  Tail borrow_tail(std::size_t bytes, Priority priority = Priority::Primary, Mark floor = 0);
   bool valid(Tail t) const {
     return t.data && t.generation == (t.priority == Priority::Primary ? primary_ : secondary_).generation;
   }

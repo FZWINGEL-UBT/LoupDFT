@@ -65,6 +65,13 @@ struct TripleBlocks {
 class ExchangeCache32 {
  public:
   bool owns_storage() const { return owned_ != nullptr; }
+  // After the predictors the SCF caches B Y and unpacks a full FP64
+  // panel. Don't fill a second cache in the space this will reclaim.
+  std::size_t scf_floor(const Arena& ar, int n, int nocc, int nloc, int width, bool has_by) const {
+    if (!ar.valid(tail_)) return 0;
+    const i64 right = has_by ? 0 : i64(nloc) * nocc;
+    return ar.used() + sizeof(double) * n * (right + i64(width) * n);
+  }
   void release() noexcept;  // while the rank's device is current
 
   template <class Unpack>
@@ -157,6 +164,9 @@ class GtoDf {
   // nao x nao, overwritten.
   void exchange_right(const double* x, int nset, double* k, bool anti, bool tf32 = false);
   int exchange_right_cols() const { return by_cols_; }
+  std::size_t scf_exchange_floor(int nocc) const {
+    return b32_.scf_floor(dev_.arena(), nao(), nocc, naux(), pblk_, by_ != nullptr);
+  }
   // Host inputs and output, using the in-core B Co cache from the field derivative.
   void giao_occupied(const double* co, const double* rotation, double* out);
   // co: device nao x nocc; d: device nao x nao (= 2 Co Co^T); centres: host nao x 3 (each AO's atom);

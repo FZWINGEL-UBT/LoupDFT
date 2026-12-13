@@ -1337,7 +1337,8 @@ std::pair<double, double> GtoMgpu::vxc(const GtoXc& xc, const double* x, const d
     if (rk.grid) {
       rk.grid->set_single(single_);
       rk.grid->set_mode(xc_mode_);
-      const auto res = rk.grid->vxc(xc, dx, dy, ncol, rk.d_out, nullptr, de);
+      const auto floor = de ? rk.b32.scf_floor(dev.arena(), ns, ncol, rk.nloc, rk.pblk, rk.by != nullptr) : 0;
+      const auto res = rk.grid->vxc(xc, dx, dy, ncol, rk.d_out, nullptr, de, floor);
       en[0] = res.first;
       en[1] = res.second;
     } else {

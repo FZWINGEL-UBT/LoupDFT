@@ -42,12 +42,12 @@ Arena::~Arena() {
   if (base_) gpuFree(base_);
 }
 
-Arena::Tail Arena::borrow_tail(std::size_t bytes, Priority priority) {
+Arena::Tail Arena::borrow_tail(std::size_t bytes, Priority priority, Mark floor) {
   const bool primary = priority == Priority::Primary;
   const auto end = !primary && primary_.start < cap_ ? primary_.start : cap_;
   if (checked_ || !bytes || bytes > end) return {};
   const std::size_t start = (end - bytes) & ~std::size_t(255);
-  if (start < top_) return {};
+  if (start < top_ || start < floor) return {};
   if (primary && start < primary_.start) secondary_.invalidate();
   auto& region = primary ? primary_ : secondary_;
   region.start = start;

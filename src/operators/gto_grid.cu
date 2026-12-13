@@ -492,7 +492,7 @@ GtoGrid::~GtoGrid() {
 // The grid stays fixed through the SCF and the NMR terms, so each chunk's AO values and gradients are kept after
 // their first evaluation. Coarse grids often fit below the exchange cache. After eviction, use the usual
 // separate allocation or evaluate into scratch rather than repeatedly evicting and refilling the same grid.
-const double* GtoGrid::ao(int c, double* scratch, bool fixed_workspace) {
+const double* GtoGrid::ao(int c, double* scratch, bool fixed_workspace, std::size_t cache_floor) {
   auto& ar = dev_.arena();
   const bool evicted = phi_tail_.data && (!fixed_workspace || !ar.valid(phi_tail_));
   if (!phi_tried_ || evicted) {
@@ -511,7 +511,7 @@ const double* GtoGrid::ao(int c, double* scratch, bool fixed_workspace) {
       const char* cap = std::getenv("LOUPDFT_GTO_AOCACHE_GIB");
       if (bytes && (!cap || bytes <= std::atof(cap) * (1ULL << 30))) {
         if (fixed_workspace && !evicted) {
-          phi_tail_ = ar.borrow_tail(bytes, Arena::Priority::Secondary);
+          phi_tail_ = ar.borrow_tail(bytes, Arena::Priority::Secondary, cache_floor);
           phi_cache_ = static_cast<double*>(phi_tail_.data);
         }
         std::size_t free_b = 0, total_b = 0;
@@ -605,7 +605,7 @@ static __device__ inline double fitted_lr_ueg(double rs, double mu) {
 }
 
 std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const double* yf, int ncol, double* v,
-                                       double* screened_ueg, double* device_en) {
+                                       double* screened_ueg, double* device_en, std::size_t cache_floor) {
   if (device_en) dev_.zero(device_en, 2 * sizeof(double));
   if (screened_ueg) {
     LDFT_REQUIRE(!single_ && mode_ == 0 && xc.kind == kGtoSrR2ScanDrpa, "screened target requires full XC");
@@ -662,7 +662,7 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
       // Take all projection scratch before acquiring a potentially borrowed Phi.
       float* mat = nullptr;
       if constexpr (std::is_same_v<T, float>) mat = ar.alloc<float>(ld * na);
-      const double* phi = ao(c, phi_s, fixed_workspace);
+      const double* phi = ao(c, phi_s, fixed_workspace, cache_floor);
       pt.mark("eval_ao");
       density(c, xc, phi, xf, yf, ncol, xs, px, py, pv, ew, nw, mat, &pt,
               mode == 3 ? rg_ref_ + r0 : nullptr, mode == 1 ? rg_ref_ + r0 : nullptr);
