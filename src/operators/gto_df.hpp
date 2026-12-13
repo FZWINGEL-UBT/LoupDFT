@@ -113,7 +113,7 @@ class GtoDf {
   // For nset left factors X_s (x: device nao x (ncol nset), the sets one after another):
   // k_s = sum_P (B_P X_s)(B_P Y)^T, minus its transpose when anti (K of X_s Y^T - Y X_s^T); k: nset blocks
   // nao x nao, overwritten.
-  void exchange_right(const double* x, int nset, double* k, bool anti);
+  void exchange_right(const double* x, int nset, double* k, bool anti, bool tf32 = false);
   int exchange_right_cols() const { return by_cols_; }
   // co: device nao x nocc; d: device nao x nao (= 2 Co Co^T); centres: host nao x 3 (each AO's atom);
   // vj, vk: device 3 x nao x nao (column-major blocks), overwritten.
@@ -127,7 +127,7 @@ class GtoDf {
   void set_exchange_single(bool on) { k_single_ = on; }
   void exchange_single(const double* x, const double* y, int ncol, double* k);
   // For a single SCF change use B(Y + x/2) as the right factor instead of B Y.
-  void exchange_right_single(const double* x, int nset, double* k, bool delta = false);
+  void exchange_right_single(const double* x, int nset, double* k, bool delta, bool tf32);
   // K of D = L L^T (l: device nao x nocc, localized occupied orbitals, columns grouped): group g holds the
   // orbitals ooff[g] .. ooff[g + 1] - 1 and their AO domain nidx[noff[g] .. noff[g + 1] - 1] (host lists); the AOs
   // paired with the domain (screened shell pairs) are found here. k (nao x nao) overwritten. FP32 when
@@ -251,8 +251,8 @@ void sph_axis(Device& dev, const GtoDf::DevBasis& b, int j0, int nj, int cbase, 
               const double* in, double* out);
 // T^T X T for cb column-major nco x nco orbital blocks (tmp: nco x nao x cb).
 void orb_to_sph(Device& dev, const GtoDf::DevBasis& orb, const double* cart, double* tmp, double* out, int cb);
-// Cross product and auxiliary transform for one field component, optionally also emitting the FP32 K operand.
-void giao_to_sph(Device& dev, const GtoDf::DevBasis& aux, int p0, int pb, int c0, int ns, int axis,
-                 const double* r, i64 component_stride, const double* centres, double* gs, float* gsf);
+// Transform all three fields together. Contract J in FP64, storing K operands in the idle Cartesian buffer.
+void giao_fields(Device& dev, const GtoDf::DevBasis& aux, int p0, int pb, int c0, int ns, const double* r,
+                 i64 component_stride, const double* centres, const double* cfit, double* vj, double* x, bool f32);
 
 }  // namespace ldft::gto

@@ -57,7 +57,7 @@ class GtoMgpu {
   void set_exchange_right(const double* y, int ncol, Memory mem = Memory::Host);
   int exchange_right_cols() const { return by_cols_; }
   enum class RightOp { Product, Antisymmetric, ScfDelta, Reference };
-  void exchange_right(const double* x, int nset, RightOp op, double* k, Memory mem = Memory::Host);
+  void exchange_right(const double* x, int nset, RightOp op, double* k, Memory mem = Memory::Host, bool tf32 = false);
   void giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj, double* vk);
   void giao_nuclei(const NuclearShielding& task);
 

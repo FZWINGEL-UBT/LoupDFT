@@ -845,17 +845,22 @@ int ldft_gto_cphf(ldft_gto* g, int nocc, const double* c, const double* energy, 
     dev.upload(dc, c, nn * sizeof(double));
     dev.upload(de, energy, n * sizeof(double));
     dev.upload(dr, rhs, count * sizeof(double));
-    auto exchange = [&](const double* x, double* k, bool fp32) {
+    using Precision = gto::CphfProduct;
+    const char* tc = std::getenv("LOUPDFT_CPHF_TF32");
+    const bool coarse = !cosx && single && (tc ? std::atoi(tc) != 0 : n >= 512);
+    auto exchange = [&](const double* x, double* k, Precision precision) {
+      const bool fp32 = precision != Precision::Double;
+      const bool tf32 = coarse && precision == Precision::Initial;
       if (g->mgpu) {
         g->mgpu->set_exchange_single(fp32);
         if (cosx) g->mgpu->snk_exchange_right(x, 3, true, k, Group::Memory::Root);
-        else g->mgpu->exchange_right(x, 3, Group::RightOp::Antisymmetric, k, Group::Memory::Root);
+        else g->mgpu->exchange_right(x, 3, Group::RightOp::Antisymmetric, k, Group::Memory::Root, tf32);
       } else if (cosx) {
         g->snk->set_single(fp32);
         g->snk->exchange_right(x, 3, k, true);
       } else {
         g->df->set_exchange_single(fp32);
-        g->df->exchange_right(x, 3, k, true);
+        g->df->exchange_right(x, 3, k, true, tf32);
       }
     };
     try {

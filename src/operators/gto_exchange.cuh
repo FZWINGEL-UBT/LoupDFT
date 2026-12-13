@@ -11,14 +11,13 @@ namespace ldft::gto {
 // triangle with rectangular GEMMs and mirror on accumulation. A single GEMM is
 // cheaper for small blocks; cross products always need the full rectangle.
 inline void exchange_product32(Device& dev, int n, int cols, const float* x, const float* y, float* block,
-                               double* k, PhaseTimer* timer = nullptr) {
+                               double* k, PhaseTimer* timer = nullptr, bool tf32 = false) {
   constexpr int panel = 320;
   const bool triangular = x == y && n > panel + 64 && cols >= 4096;
   for (int j = 0; j < n;) {
     const int rows = n - j;
     const int width = triangular && rows > panel + 64 ? panel : rows;
-    gemm_batched(dev, 'N', 'T', rows, width, cols, 1.0f, x + j, n, 0, y + j, n, 0, 0.0f,
-                 block + i64(j) * (n + 1), n, 0, 1);
+    gemm_product32(dev, 'T', rows, width, cols, x + j, n, y + j, n, block + i64(j) * (n + 1), n, tf32);
     j += width;
   }
   if (timer) timer->mark("bxbx");

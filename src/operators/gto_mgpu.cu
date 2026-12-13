@@ -869,7 +869,7 @@ void GtoMgpu::set_exchange_right(const double* y, int ncol, Memory mem) {
   by_cols_ = ncol;
 }
 
-void GtoMgpu::exchange_right(const double* x, int nset, RightOp op, double* k, Memory mem) {
+void GtoMgpu::exchange_right(const double* x, int nset, RightOp op, double* k, Memory mem, bool tf32) {
   LDFT_REQUIRE(by_cols_ > 0, "gto mgpu: exchange_right without set_exchange_right");
   const int ns = orb_h_.nsph, nc = by_cols_;
   const i64 nn = static_cast<i64>(ns) * ns;
@@ -913,11 +913,10 @@ void GtoMgpu::exchange_right(const double* x, int nset, RightOp op, double* k, M
           if (!delta) cast_d2f(dev, static_cast<i64>(rows) * nc, src, byb);
           for (int s0 = 0; s0 < nset; s0 += sb) {
             const int m = std::min(sb, nset - s0);
-            gemm_batched(dev, 'N', 'N', rows, nc * m, ns, 1.0f, uu, rows, 0, xf + static_cast<i64>(s0) * nc * ns, ns,
-                         0, 0.0f, bx, rows, 0, 1);
+            gemm_product32(dev, 'N', rows, nc * m, ns, uu, rows, xf + i64(s0) * nc * ns, ns, bx, rows, tf32);
             if (delta) exchange_midpoint32(dev, static_cast<i64>(rows) * nc, src, bx, byb);
             for (int s = 0; s < m; ++s)
-              exchange_product32(dev, ns, pb * nc, bx + s * static_cast<i64>(rows) * nc, byb, kf, dk + (s0 + s) * nn);
+              exchange_product32(dev, ns, pb * nc, bx + s * i64(rows) * nc, byb, kf, dk + (s0 + s) * nn, nullptr, tf32);
           }
         }
       } else {
@@ -1050,18 +1049,16 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
       double* rn = ar.alloc<double>(3LL * ns);
       dev.upload(rn, centres.data(), 3LL * ns * sizeof(double));
       const std::size_t room = ar.capacity() - ar.used();
-      const double per_c = 8.0 * (3.0 * nco * nco + static_cast<double>(nco) * ns + 5.0 * nn + 2.5 * sbc) +
+      const double per_c = 8.0 * (3.0 * nco * nco + static_cast<double>(nco) * ns + 4.0 * nn + 2.5 * sbc) +
                            sizeof(Triple) * static_cast<double>(pairs_.size());
       const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * static_cast<double>(room) / per_c)));
       double* x = ar.alloc<double>(3LL * nco * nco * cmax);
       double* t = ar.alloc<double>(static_cast<i64>(nco) * ns * cmax);
       double* rr = ar.alloc<double>(3 * nn * cmax);
-      double* gs = ar.alloc<double>(nn * cmax);
       double* gc = ar.alloc<double>(sbc * cmax);
       double* gt = ar.alloc<double>(sbc * cmax);
       float* cof = f32 ? ar.alloc<float>(sbc) : nullptr;
       float* bpf = f32 ? ar.alloc<float>(sbc * cmax) : nullptr;
-      float* gsf = f32 ? reinterpret_cast<float*>(x) : nullptr;  // x is idle after the orbital transforms
       float* vkf = f32 ? ar.alloc<float>(nn) : nullptr;
       if (f32) cast_d2f(dev, sbc, dco, cof);
 
@@ -1095,21 +1092,21 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
         const int p0 = aux_sph_off_[s0], pb = aux_sph_off_[s1] - p0;
         const double* bblk = bcp_mine + static_cast<i64>(p0 - my_q0) * sbc;
         if (f32) cast_d2f(dev, sbc * pb, bblk, bpf);
+        giao_fields(dev, rk.aux, p0, pb, c0, ns, rr, nn * cmax, rn, cfit, dvj, x, f32);
         for (int xx = 0; xx < 3; ++xx) {
-          giao_to_sph(dev, rk.aux, p0, pb, c0, ns, xx, rr, nn * cmax, rn, gs, gsf);
-          gemm(dev, 'N', 'N', static_cast<int>(nn), 1, pb, 1.0, gs, static_cast<int>(nn), cfit + p0, pb, 1.0,
-               dvj + static_cast<i64>(xx) * nn, static_cast<int>(nn));
+          const i64 offset = xx * nn * pb;
           const i64 rows = static_cast<i64>(ns) * pb;
           if (f32) {
             float* gtf = reinterpret_cast<float*>(gt);
             float* gcf = reinterpret_cast<float*>(gc);
+            const float* gsf = reinterpret_cast<const float*>(x) + offset;
             gemm_batched(dev, 'T', 'N', static_cast<int>(rows), nocc, ns, 1.0f, gsf, ns, 0, cof, ns, 0, 0.0f, gtf,
                          static_cast<int>(rows), 0, 1);
             giao_neg_perm(dev, ns, nocc, pb, gtf, gcf);
             gemm_batched(dev, 'N', 'T', ns, ns, nocc * pb, 2.0f, gcf, ns, 0, bpf, ns, 0, 0.0f, vkf, ns, 0, 1);
             add_f2d(dev, nn, vkf, dvk + static_cast<i64>(xx) * nn);
           } else {
-            gemm(dev, 'T', 'N', static_cast<int>(rows), nocc, ns, 1.0, gs, ns, dco, ns, 0.0, gt,
+            gemm(dev, 'T', 'N', static_cast<int>(rows), nocc, ns, 1.0, x + offset, ns, dco, ns, 0.0, gt,
                  static_cast<int>(rows));
             giao_neg_perm(dev, ns, nocc, pb, gt, gc);
             gemm(dev, 'N', 'T', ns, ns, nocc * pb, 2.0, gc, ns, bblk, ns, 1.0, dvk + static_cast<i64>(xx) * nn, ns);

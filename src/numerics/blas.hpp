@@ -25,6 +25,10 @@ void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, 
                   i64 stride_a, const float* b, int ldb, i64 stride_b, float beta, float* c, int ldc, i64 stride_c,
                   int batch);
 
+// C = A op(B); only a caller with an explicit residual correction may request TF32 inputs.
+void gemm_product32(const Device& dev, char op_b, int m, int n, int k, const float* a, int lda, const float* b,
+                    int ldb, float* c, int ldc, bool tf32);
+
 // Products with blocks of wavefunctions (columns of length k or m in complex elements).
 //
 // real = false: gemm_batched. real = true: the columns hold real functions as their coefficients on half

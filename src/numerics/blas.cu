@@ -65,6 +65,20 @@ void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, 
                                                stride_a, b, ldb, stride_b, &beta, c, ldc, stride_c, batch));
 }
 
+void gemm_product32(const Device& dev, char op_b, int m, int n, int k, const float* a, int lda, const float* b,
+                    int ldb, float* c, int ldc, bool tf32) {
+#if !defined(LDFT_HIP)
+  if (tf32 && dev.compute_capability() >= 80) {
+    const float one = 1.0f, zero = 0.0f;
+    LDFT_LIB("cuBLAS", cublasGemmEx(dev.blas(), CUBLAS_OP_N, op_of(op_b), m, n, k, &one, a, CUDA_R_32F, lda,
+                                     b, CUDA_R_32F, ldb, &zero, c, CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F_FAST_TF32,
+                                     CUBLAS_GEMM_DEFAULT));
+    return;
+  }
+#endif
+  gemm_batched(dev, 'N', op_b, m, n, k, 1.0f, a, lda, 0, b, ldb, 0, 0.0f, c, ldc, 0, 1);
+}
+
 template <class R>
 void wave_gemm_impl(Device& dev, bool real, char op_a, char op_b, int m, int n, int k, Cplx<R> alpha, const Cplx<R>* a,
                     int lda, i64 stride_a, const Cplx<R>* b, int ldb, i64 stride_b, Cplx<R> beta, Cplx<R>* c, int ldc,

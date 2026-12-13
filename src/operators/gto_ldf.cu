@@ -1432,21 +1432,19 @@ void GtoLdf::giao_jk(const double* co, int nocc, const double* d, const std::vec
   dev_.zero(vk, 3 * nn * sizeof(double));
 
   const std::size_t room = ar.capacity() - ar.used();
-  const double per_c = 8.0 * (3.0 * nco * nco + static_cast<double>(nco) * ns + 5.0 * nn + 2.5 * sbc +
+  const double per_c = 8.0 * (3.0 * nco * nco + static_cast<double>(nco) * ns + 4.0 * nn + 2.5 * sbc +
                               (bch.p ? 1.0 * sbc : 0.0));
   const int cmax = static_cast<int>(std::min<double>(2048.0, std::max(1.0, 0.45 * room / per_c)));
   double* bslot = bch.p ? ar.alloc<double>(sbc * cmax) : nullptr;
   double* x = ar.alloc<double>(3LL * nco * nco * cmax);
   double* t = ar.alloc<double>(static_cast<i64>(nco) * ns * cmax);
   double* r = ar.alloc<double>(3 * nn * cmax);
-  double* gs = ar.alloc<double>(nn * cmax);
   double* gc = ar.alloc<double>(sbc * cmax);
   double* gt = ar.alloc<double>(sbc * cmax);
   const char* f32e = std::getenv("LOUPDFT_GIAO_F32");
   const bool f32 = f32e ? std::atoi(f32e) != 0 : kGiaoF32Default;
   float* cof = f32 ? ar.alloc<float>(sbc) : nullptr;
   float* bpf = f32 ? ar.alloc<float>(sbc * cmax) : nullptr;
-  float* gsf = f32 ? reinterpret_cast<float*>(x) : nullptr;  // x is idle after the orbital transforms
   float* vkf = f32 ? ar.alloc<float>(nn) : nullptr;
   if (f32) {
     cast_f64_to_f32_k<<<grid_for(sbc), 256, 0, dev_.stream()>>>(co, sbc, cof);
@@ -1491,14 +1489,14 @@ void GtoLdf::giao_jk(const double* co, int nocc, const double* d, const std::vec
       cast_f64_to_f32_k<<<grid_for(sbc * pb), 256, 0, dev_.stream()>>>(bblk, sbc * pb, bpf);
       LDFT_CUDA(gpuGetLastError());
     }
+    giao_fields(dev_, aux_, p0, pb, c0, ns, r, nn * cmax, rn, cfit, vj, x, f32);
     for (int xx = 0; xx < 3; ++xx) {
-      giao_to_sph(dev_, aux_, p0, pb, c0, ns, xx, r, nn * cmax, rn, gs, gsf);
-      gemm(dev_, 'N', 'N', static_cast<int>(nn), 1, pb, 1.0, gs, static_cast<int>(nn), cfit + p0, pb, 1.0,
-           vj + static_cast<i64>(xx) * nn, static_cast<int>(nn));
+      const i64 offset = xx * nn * pb;
       const i64 rows = static_cast<i64>(ns) * pb;
       if (f32) {
         float* gtf = reinterpret_cast<float*>(gt);
         float* gcf = reinterpret_cast<float*>(gc);
+        const float* gsf = reinterpret_cast<const float*>(x) + offset;
         gemm_batched(dev_, 'T', 'N', static_cast<int>(rows), nocc, ns, 1.0f, gsf, ns, 0, cof, ns, 0, 0.0f, gtf,
                      static_cast<int>(rows), 0, 1);
         parallel_for(dev_, sbc * pb, [=] __device__(i64 i) {
@@ -1509,7 +1507,7 @@ void GtoLdf::giao_jk(const double* co, int nocc, const double* d, const std::vec
         add_f32_to_f64_k<<<grid_for(nn), 256, 0, dev_.stream()>>>(vkf, nn, vk + static_cast<i64>(xx) * nn);
         LDFT_CUDA(gpuGetLastError());
       } else {
-        gemm(dev_, 'T', 'N', static_cast<int>(rows), nocc, ns, 1.0, gs, ns, co, ns, 0.0, gt, static_cast<int>(rows));
+        gemm(dev_, 'T', 'N', static_cast<int>(rows), nocc, ns, 1.0, x + offset, ns, co, ns, 0.0, gt, static_cast<int>(rows));
         const double* tt = gt;
         double* cc = gc;
         parallel_for(dev_, sbc * pb, [=] __device__(i64 i) {

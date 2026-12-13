@@ -39,7 +39,7 @@ double worst_relative(const double* rr, const double* bb) {
 
 int cphf_solve(Device& dev, int n, int occ, const double* coeff, const double* energy, const double* rhs,
                double hybrid, double tol, int max_cycle, bool all_single,
-               const std::function<void(const double*, double*, bool)>& exchange, double* u, double* relative) {
+               const std::function<void(const double*, double*, CphfProduct)>& exchange, double* u, double* relative) {
   const int virt = n - occ;
   const i64 nn = i64(n) * n, no = i64(n) * occ, vo = i64(virt) * occ;
   *relative = 0.0;
@@ -59,11 +59,11 @@ int cphf_solve(Device& dev, int n, int occ, const double* coeff, const double* e
   const double* cv = coeff + no;
   // D1 = X Co^T - Co X^T, X = 2 Cv p. Contract K with Co first. Once K Co
   // is in factors, the projection fits at the front of K itself.
-  auto project = [&](const double* v, bool single) {
+  auto project = [&](const double* v, CphfProduct precision) {
     gemm_batched(dev, 'N', 'N', n, occ, virt, 2.0, cv, n, 0, v, virt, vo, 0.0, factors, n, no, 3);
     {
       ArenaScope scratch(arena);
-      exchange(factors, k, single);
+      exchange(factors, k, precision);
     }
     gemm_batched(dev, 'N', 'N', n, occ, n, 1.0, k, n, nn, coeff, n, 0, 0.0, factors, n, no, 3);
     gemm_batched(dev, 'T', 'N', virt, occ, n, 1.0, cv, n, 0, factors, n, no, 0.0, k, virt, vo, 3);
@@ -91,7 +91,9 @@ int cphf_solve(Device& dev, int n, int occ, const double* coeff, const double* e
     double inner_bb[3]{};
     for (int cycle = 0; cycle < max_cycle; ++cycle) {
       ++iterations;
-      project(p, true);
+      // Only the first solution gets an explicit residual replacement.
+      // Subsequent corrections must use the original FP32 exchange.
+      project(p, outer ? CphfProduct::Single : CphfProduct::Initial);
       const int prev = cycle & 1, next = 1 - prev;
       // A p = (ev - eo) p - ax/2 Cv^T K[D1] Co. Reuse K for Ap and
       // factors for the preconditioned residual until the next projection.
@@ -139,7 +141,7 @@ int cphf_solve(Device& dev, int n, int occ, const double* coeff, const double* e
     if (!outer) {
       // Recompute the first residual, optionally using double K. Later solves
       // already return r_in = r - A du, so need no extra exchange application.
-      project(u, all_single);
+      project(u, all_single ? CphfProduct::Single : CphfProduct::Double);
       reduce_rows_tiled_k<2>(dev, 3, vo, [=] __device__(i64 x, i64 j, double* a) {
         const i64 i = x * vo + j;
         const double au = gap(energy, occ, virt, j) * u[i] - 0.5 * hybrid * k[i];
