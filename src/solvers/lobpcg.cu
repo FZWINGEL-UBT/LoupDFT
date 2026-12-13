@@ -461,23 +461,6 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
     parallel_for(dev_, static_cast<i64>(nks) * width, [=] __device__(i64 i) { d_sel[i] = first + i % width; });
   }
 
-  // Hermitian eigenproblem of small matrices a[nks][m][m] in the working precision, solved in double
-  auto small_eig = [&](C* a, int m, double* w) {
-    // Real wavefunctions in the single-precision solver: the real symmetric problem in single precision
-    // (third external review: 6% of a Si64 SCF, with the same step counts). Small problems stay in double.
-    if constexpr (std::is_same_v<R, float>) {
-      if (real && m > 32 && fp32_ritz_) {
-        syev_single_batched(dev_, a, m, w, nks);
-        return;
-      }
-    }
-    ArenaScope inner(dev_.arena());
-    const i64 n = static_cast<i64>(nks) * m * m;
-    c64* a64 = promoted(dev_, a, n);
-    heev_batched(dev_, a64, m, w, nks, real);
-    demote(dev_, a64, a, n);
-  };
-
   // start: orthonormal X (S-orthonormal with an overlap operator), H X, Rayleigh-Ritz within the block
   const bool ov = ham_.has_overlap();
   LDFT_REQUIRE(!ov || sx_ != nullptr, "LOBPCG: the overlap operator was set after the solver was built");
@@ -491,7 +474,7 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
   ham_.apply(x_, hx_, nb);
   if constexpr (WithExtra) (*add)(x_, hx_, nb);
   wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, x_, npw, sx, hx_, npw, sx, zero, cc, nb, sg, nks);
-  small_eig(cc, nb, d_eps_);
+  ritz_pairs(dev_, cc, nb, d_eps_, nks, real, nb, fp32_ritz_);
   wave_rotate_pair(dev_, real, npw, nb, nb, one, x_, hx_, cc, nb, sg, zero, t1_, t2_, nks);
   if (ov) wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sx_, npw, sx, cc, nb, sg, zero, t5_, npw, sx, nks);
   std::swap(x_, t1_);
@@ -665,25 +648,32 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
         }
       });
       if (white) whiten_ritz(dev_, real, nks, nb, ntrial, hs, wu);
-      small_eig(hs, m, d_w);
+      ritz_pairs(dev_, hs, m, d_w, nks, real, nb, fp32_ritz_);
       if (white) unwhiten_coefficients(dev_, real, nks, nb, ntrial, hs + nb, m, sm, wu);
       // new X and H X from all blocks; new P and H P from W and P only. With conj_reuse_ the new X is
       // X c_x + P_new (P_new = W c_w + P c_p is formed anyway): the products of W and P with the X rows are
       // not done twice (astra's Si216 review, 29 Nov 2026).
       const bool reuse = conj_reuse_;
+      // The next P projection reads all of P but only its own columns
+      // of HP, and gathers the projected HP before any Gram product.
+      // Shrinking or a hard lock could move those columns to other ranks.
+      const bool local_image = reuse && !ov && !opt.shrink && !first && dev_.row_split();
       for (int a = 0; a < nblk; ++a) {
         // Every target has the same output-column owners throughout the sum. Gather only its last
         // term; with reuse X c_x is already complete before the separate addition of P_new below.
         const int next_k = a + 1 < nblk ? wd[a + 1] : 0;
         auto rotate = [&](C* dst, C* hdst, C* sdst, C beta, int next) {
           const C* coeff = hs + off[a];
-          wave_rotate_pair(dev_, real, npw, nb, wd[a], one, v[a], hv[a], coeff, m, sm, beta, dst, hdst, nks, next);
+          wave_rotate_pair(dev_, real, npw, nb, wd[a], one, v[a], hv[a], coeff, m, sm, beta, dst, hdst, nks, next,
+                           local_image);
           if (ov) wave_rotate_term(dev_, real, npw, nb, wd[a], one, sv[a], coeff, m, sm, beta, sdst, nks, next);
         };
         if (a == 0 || !reuse) rotate(t1_, t2_, t5_, a == 0 ? zero : one, reuse ? 0 : next_k);
         if (a >= 1) rotate(t3_, t4_, t6_, a == 1 ? zero : one, next_k);
       }
-      if (reuse) {
+      if (local_image) {
+        wave_merge_step(dev_, npw, nb, nks, t1_, t2_, t3_, t4_);
+      } else if (reuse) {
         C *x1 = t1_, *x2 = t2_, *x5 = t5_;
         const C *p1 = t3_, *p2 = t4_, *p5 = t6_;
         parallel_for(dev_, nks * sx, [=] __device__(i64 i) {

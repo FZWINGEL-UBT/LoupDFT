@@ -61,9 +61,17 @@ void wave_project_twice(Device& dev, bool real, int npw, int nbx, int nbw, const
 
 // Apply the same term to A and its Hamiltonian image HA. The two outputs
 // must be disjoint; the HA product may run during the gather of C.
+// With local_image, only HC's owned columns are valid after a split.
+// The next use must keep the same owners (wave_merge_step below).
 template <class R>
 void wave_rotate_pair(Device& dev, bool real, int npw, int n, int k, Cplx<R> alpha, const Cplx<R>* a,
                       const Cplx<R>* ha, const Cplx<R>* b, int ldb, i64 stride_b, Cplx<R> beta, Cplx<R>* c,
-                      Cplx<R>* hc, int batch, int next_k = 0);
+                      Cplx<R>* hc, int batch, int next_k = 0, bool local_image = false);
+
+// X += P and HX += HP after two equal-width local_image rotations.
+// Gather HX, leaving HP on its owners for the next in-place projection.
+template <class R>
+void wave_merge_step(Device& dev, int npw, int n, int batch, Cplx<R>* x, Cplx<R>* hx, const Cplx<R>* p,
+                     const Cplx<R>* hp);
 
 }  // namespace ldft

@@ -139,7 +139,8 @@ struct Columns {
 template <class R>
 void rotate_columns(Device& dev, bool real, char op_b, int m, int n, int k, Cplx<R> alpha, const Cplx<R>* a,
                     int lda, i64 stride_a, const Cplx<R>* b, int ldb, i64 stride_b, Cplx<R> beta, Cplx<R>* c, int ldc,
-                    i64 stride_c, int batch, const Cplx<R>* ha, Cplx<R>* hc, Comm* split = nullptr, bool partial = false) {
+                    i64 stride_c, int batch, const Cplx<R>* ha, Cplx<R>* hc, Comm* split = nullptr, bool partial = false,
+                    bool local_image = false) {
   const Columns cols(n, split);
   const int first = cols.first, width = cols.width;
   const Cplx<R>* panel = op_b == 'N' ? b + i64(first) * ldb : b + first;
@@ -172,7 +173,7 @@ void rotate_columns(Device& dev, bool real, char op_b, int m, int n, int k, Cplx
   if (ha) {
     ScopedTimer timer(dev, "wave_gemm: paired gather");
     split->allgather_device(c, seg, [&] { product(ha, hc); });
-    split->allgather_device(hc, seg);
+    if (!local_image) split->allgather_device(hc, seg);
   } else {
     split->allgather_device(c, seg);
   }
@@ -181,7 +182,8 @@ void rotate_columns(Device& dev, bool real, char op_b, int m, int n, int k, Cplx
 template <class R>
 void wave_gemm_impl(Device& dev, bool real, char op_a, char op_b, int m, int n, int k, Cplx<R> alpha, const Cplx<R>* a,
                     int lda, i64 stride_a, const Cplx<R>* b, int ldb, i64 stride_b, Cplx<R> beta, Cplx<R>* c, int ldc,
-                    i64 stride_c, int batch, Comm* rs, int next_k, const Cplx<R>* ha = nullptr, Cplx<R>* hc = nullptr) {
+                    i64 stride_c, int batch, Comm* rs, int next_k, const Cplx<R>* ha = nullptr, Cplx<R>* hc = nullptr,
+                    bool local_image = false) {
   // several GPUs on the same wavefunctions (Device::set_row_split):
   //  - Gram products A^H B ('C', 'N', k == npw_pad): this rank's plane-wave rows, summed over the group;
   //  - rotations A op(B) ('N', m == npw_pad): this rank's output columns [j0, j1) computed in place
@@ -229,7 +231,7 @@ void wave_gemm_impl(Device& dev, bool real, char op_a, char op_b, int m, int n, 
       const bool partial = split_columns(dev, *rs, m, n, next_k, batch);
       ScopedTimer timer(dev, partial ? "wave_gemm: split rotate partial" : "wave_gemm: split rotate");
       return rotate_columns(dev, real, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc,
-                            stride_c, batch, ha, hc, rs, partial);
+                            stride_c, batch, ha, hc, rs, partial, local_image);
     }
   }
   if (op_a == 'N' && (real || ha))
@@ -303,15 +305,41 @@ void wave_rotate_term(Device& dev, bool real, int npw, int n, int k, Cplx<R> alp
 template <class R>
 void wave_rotate_pair(Device& dev, bool real, int npw, int n, int k, Cplx<R> alpha, const Cplx<R>* a,
                       const Cplx<R>* ha, const Cplx<R>* b, int ldb, i64 stride_b, Cplx<R> beta, Cplx<R>* c,
-                      Cplx<R>* hc, int batch, int next_k) {
+                      Cplx<R>* hc, int batch, int next_k, bool local_image) {
   wave_gemm_impl(dev, real, 'N', 'N', npw, n, k, alpha, a, npw, i64(npw) * k, b, ldb, stride_b, beta, c, npw,
-                 i64(npw) * n, batch, dev.row_split(), next_k, ha, hc);
+                 i64(npw) * n, batch, dev.row_split(), next_k, ha, hc, local_image);
 }
 
+template <class R>
+void wave_merge_step(Device& dev, int npw, int n, int batch, Cplx<R>* x, Cplx<R>* hx, const Cplx<R>* p,
+                     const Cplx<R>* hp) {
+  const i64 stride = i64(npw) * n;
+  Comm* group = dev.row_split();
+  if (!group || !split_columns(dev, *group, npw, n, n, batch)) {
+    parallel_for(dev, batch * stride, [=] __device__(i64 i) {
+      x[i] = x[i] + p[i];
+      hx[i] = hx[i] + hp[i];
+    });
+    return;
+  }
+  ScopedTimer timer(dev, "Ritz: merge owned images");
+  const Columns cols(n, group);
+  const i64 first = i64(npw) * cols.first, count = i64(npw) * cols.width;
+  parallel_for(dev, batch * count, [=] __device__(i64 i) {
+    const i64 j = (i / count) * stride + first + i % count;
+    hx[j] = hx[j] + hp[j];
+  });
+  group->allgather_device(hx, cols.segments(batch, npw * sizeof(Cplx<R>), stride * sizeof(Cplx<R>)), [&] {
+    parallel_for(dev, batch * stride, [=] __device__(i64 i) { x[i] = x[i] + p[i]; });
+  });
+}
+
+template void wave_merge_step<double>(Device&, int, int, int, c64*, c64*, const c64*, const c64*);
+template void wave_merge_step<float>(Device&, int, int, int, c32*, c32*, const c32*, const c32*);
 template void wave_rotate_pair<double>(Device&, bool, int, int, int, c64, const c64*, const c64*, const c64*, int,
-                                       i64, c64, c64*, c64*, int, int);
+                                       i64, c64, c64*, c64*, int, int, bool);
 template void wave_rotate_pair<float>(Device&, bool, int, int, int, c32, const c32*, const c32*, const c32*, int,
-                                      i64, c32, c32*, c32*, int, int);
+                                      i64, c32, c32*, c32*, int, int, bool);
 template void wave_rotate_term<double>(Device&, bool, int, int, int, c64, const c64*, const c64*, int, i64, c64,
                                        c64*, int, int);
 template void wave_rotate_term<float>(Device&, bool, int, int, int, c32, const c32*, const c32*, int, i64, c32,

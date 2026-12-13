@@ -558,7 +558,6 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
   double* d_rq = ar.alloc<double>(2 * nvec);
   const int mmax = 3 * nb, mvmax = 2 * nb;
   c64* g = ar.alloc<c64>(static_cast<i64>(nks) * mmax * mmax);
-  double* d_w = ar.alloc<double>(static_cast<i64>(nks) * mmax);
   c64* cx = ar.alloc<c64>(nks * sg);     // coefficients of X in the new block
   c64* f = ar.alloc<c64>(nks * sg);      // X^H (V c_v)
   c64* gram = ar.alloc<c64>(nks * sg);   // Gram matrix of the new block, then its Cholesky factor
@@ -662,7 +661,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
         cx[idx] = c64{low.re, -low.im};
       }
     });
-    heev_batched(dev_, cx, nb, d_eps_, nks, real);
+    ritz_pairs(dev_, cx, nb, d_eps_, nks, real, nb);
     bool split = false;
     if (tail_rot_ >= 2) {
       // near convergence the eigenvectors are the unit matrix up to rotations inside degenerate levels and
@@ -900,7 +899,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       g[idx] = val;
     });
     if (white) mixed_whiten_ritz(dev_, real, nks, nb, mv, g, wu);
-    heev_lowest(dev_, g, m, d_w, nks, real, nb, tail_eig_);  // only the lowest nb pairs are used below
+    ritz_pairs(dev_, g, m, nullptr, nks, real, nb, false, tail_eig_);
     parallel_for(dev_, nks * sg, [=] __device__(i64 idx) {
       const i64 ks = idx / sg;
       const int col = static_cast<int>((idx % sg) / nb), row = static_cast<int>((idx % sg) % nb);

@@ -5661,6 +5661,52 @@ single-rank reference. At 1e-8 density tolerance, small ideal Si64 Γ on
 two logical ranks differed from one by 1.24e-8 Ha/Bohr in forces on both
 A and B; A and B agreed exactly at fixed rank count.
 
+### 15.48. Distributing LOBPCG projected solves and reusing owned images (13 Dec 2026)
+
+When a band team shares a k-point, one rank solves each spin channel
+of a projected problem. This preserves a common basis at degeneracies.
+A two-spin cell can use two eigensolvers concurrently; a single matrix
+is not split. Independent k-point pools still diagonalize locally.
+Only the retained vectors and required eigenvalues are exchanged, in
+one collective. A real problem of order 3b retaining b bands sends 3b²
+real coefficients, not a 9b² complex matrix. The mixed tail only needs
+vectors; eigenvalues elsewhere are still transferred in FP64.
+
+With full-width conjugate reuse, only the owning rank needs the image
+of its new search directions for the next projection. Instead of gathering
+two tall images just to add them, add locally and gather the result while
+updating X. The projection restores the full image before the Gram
+products. Shrinking, locked columns and generalized eigenproblems retain
+the regular gathers.
+
+A = `94fffea`, B = shared solves and merged images. Physical A100-SXM4-80GB,
+NCCL, same-process ABBA then BAAB, device cache released after each
+call. Median SCF seconds (including setup and close in parentheses),
+1e-9 Ha / 1e-7 density. The spin case is Si64 Γ, 10 Ha, 153 bands,
+two spins, Gaussian width 0.01 Ha. The Si216 Γ case is unchanged from
+§15.47. Profiles and single-card references excluded from timings.
+
+| Cell | GPUs | A | B | Time saved | Steps A/B | H applications A/B |
+|---|---:|---:|---:|---:|---:|---:|
+| si216_gamma | 4 | 2.679 (3.257) | 2.636 (3.142) | 1.6% | 12 / 12 | 19496 / 19496 |
+| si216_gamma | 2 | 2.627 (2.872) | 2.566 (2.802) | 2.3% | 10 / 10 | 17146 / 17146 |
+| spin | 2 | 1.132 (1.341) | 1.031 (1.211) | 8.9% | 11 / 11 | 12546 / 12546 |
+
+Both orders favored B on all three comparisons. At fixed card count A
+and B agreed exactly on energies, final residuals and work counts. Si216 Γ on four cards
+shared 44 projected solves and saved 17 full image gathers. Its dense
+solves still took 0.702 s on the root (0.708 s before); avoiding duplicate
+work does not remove this latency. On two cards, Si64 spin dense time
+fell from 0.368 to 0.213 s. Profile sections overlap. Two cards remain
+faster than four for Si216 in this allocation.
+
+Maximum B energy spreads including a single-card reference: 6.78e-11 Ha
+for Si216 and 1.60e-11 Ha for Si64 spin. Displaced Si8 with 23 bands,
+real and complex Γ, one and two spins: the four-rank B vs single A
+check gave at most 6.43e-11 Ha/Bohr force and 8.05e-15 Ha/Bohr³ stress
+differences. On three logical ranks, a separate odd-width spin test covers
+the recipient that owns no eigensolve.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

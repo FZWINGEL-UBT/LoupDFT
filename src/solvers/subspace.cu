@@ -5,6 +5,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "core/comm.hpp"
 #include "core/parallel_for.cuh"
 #include "numerics/blas.hpp"
 #include "numerics/dense_batched.hpp"
@@ -36,6 +37,70 @@ void demote(Device& dev, const c64* src, Cplx<R>* dst, i64 n) {
     convert_complex(dev, src, dst, n);
   }
 }
+
+template <class R>
+void ritz_pairs(Device& dev, Cplx<R>* a, int n, double* w, int batch, bool real, int keep, bool fp32, int method) {
+  const i64 nn = i64(n) * n;
+  auto solve = [&](Cplx<R>* block, double* values, int count) {
+    ArenaScope scope(dev.arena());
+    if (!values) values = dev.arena().alloc<double>(i64(count) * n);
+    if constexpr (std::is_same_v<R, float>) {
+      if (real && n > 32 && fp32) {
+        syev_single_batched(dev, block, n, values, count);
+        return;
+      }
+    }
+    c64* wide = promoted(dev, block, count * nn);
+    heev_lowest(dev, wide, n, values, count, real, keep, method);
+    demote(dev, wide, block, count * nn);
+  };
+
+  Comm* group = dev.row_split();
+  if (!group || batch > group->size() || (n < 256 && dev.row_split_min() != 0)) return solve(a, w, batch);
+
+  // A band team has one k-point, one or two spins. Whole problems,
+  // not eigenvalue intervals: degenerate subspaces retain a common
+  // basis and no two ranks repeat the tridiagonalization.
+  ScopedTimer timer(dev, "Ritz: shared eigenpairs");
+  const int rank = group->rank();
+  if (rank < batch) solve(a + rank * nn, w ? w + i64(rank) * n : nullptr, 1);
+
+  // One grouped exchange, including the values in their original double
+  // precision. Even an odd number of floats is fine: copy the values as
+  // bytes, never access a misaligned double through the packet pointer.
+  ArenaScope scope(dev.arena());
+  const i64 entries = i64(keep) * n;
+  const i64 coeff = (real ? 1 : 2) * entries;
+  const i64 stride = coeff + (w ? keep * (sizeof(double) / sizeof(R)) : 0);
+  R* packets = dev.arena().alloc<R>(batch * stride);
+  const std::size_t bytes = stride * sizeof(R);
+  std::vector<Comm::Segment> segments;
+  segments.reserve(batch);
+  for (int b = 0; b < batch; ++b) segments.push_back({b * bytes, bytes, b});
+  if (rank < batch) {
+    R* dst = packets + rank * stride;
+    const auto* src = a + rank * nn;
+    if (real)
+      parallel_for(dev, entries, [=] __device__(i64 i) { dst[i] = src[i].re; });
+    else
+      dev.copy(dst, src, coeff * sizeof(R));
+    if (w) dev.copy(dst + coeff, w + i64(rank) * n, keep * sizeof(double));
+  }
+  group->allgather_device(packets, segments);
+  for (int b = 0; b < batch; ++b) {
+    if (rank == b) continue;
+    const R* src = packets + b * stride;
+    auto* dst = a + b * nn;
+    if (real)
+      parallel_for(dev, entries, [=] __device__(i64 i) { dst[i] = Cplx<R>{src[i], 0}; });
+    else
+      dev.copy(dst, src, coeff * sizeof(R));
+    if (w) dev.copy(w + i64(b) * n, src + coeff, keep * sizeof(double));
+  }
+}
+
+template void ritz_pairs(Device&, c32*, int, double*, int, bool, int, bool, int);
+template void ritz_pairs(Device&, c64*, int, double*, int, bool, int, bool, int);
 
 namespace {
 

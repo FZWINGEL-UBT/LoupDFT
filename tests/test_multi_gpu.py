@@ -391,6 +391,16 @@ def test_band_split_gives_the_one_gpu_results(name):
     compare(one, many)
 
 
+@pytest.mark.parametrize("real", [0, 1])
+def test_two_spin_ritz_problems_on_three_band_ranks(real):
+    # Distinct spin blocks, odd retained width and a rank with no
+    # eigensolve of its own. Exercise both real and complex coefficients.
+    geometry, build, _ = _gamma("sio")
+    build.update(nbands=15, real_gamma=real, nspin=2, smearing="gaussian", gpu_split_rows=2)
+    scf = {"smearing_width": 0.01, "start_mag:0": 0.3}
+    compare(run(geometry, build, scf), run(geometry, build, scf, gpus=G3))
+
+
 def test_band_split_is_chosen_for_one_k_point():
     geometry, build, _ = _gamma("sio")
     with System(**geometry, **build, gpus=G2) as s:

@@ -62,6 +62,8 @@ Selected automatically when `nk < ngpu` (such as $\Gamma$-point supercells):
 - **Band-split transforms & density:** `Hamiltonian::apply` and `apply_potential` evaluate each rank's contiguous band slice `[nb * r / G, nb * (r + 1) / G)` and gather products via `Comm::allgather_device`; density accumulation sums partial densities across ranks.
 - **Row-split Gram products ($A^H B$):** In `wave_gemm`, when `op_a == 'C'` and $k = N_{\text{pw,pad}}$ with $m n k \cdot \text{batch} \ge 2^{24}$ (or all calls when `gpu_split_rows=2`; `0` disables), each rank computes its plane-wave row slice into scratch and allreduces the $m \times n$ block (FP32 or FP64).
 - **Column-split rotations ($A\,\mathrm{op}(B)$):** When `op_a == 'N'`, $m = N_{\text{pw,pad}}$, $n \ge G$, $m n k \cdot \text{batch} \ge 2^{24}$, and $k \ge 256$ (threshold `0` under `gpu_split_rows=2`), each rank writes its output-column slice directly in place into $C$ and gathers contiguous segments via `Comm::allgather_device`. Wired for both LOBPCG and Davidson Rayleigh-Ritz GEMMs.
+- **Shared LOBPCG eigenpairs:** For projected problems of order 256 or larger, one rank solves each spin channel. Two spins can solve concurrently. Ranks exchange only the retained Ritz vectors and, when needed, their eigenvalues. Real $\Gamma$ problems transfer only real coefficients. This avoids duplicate solves; it does not divide a single dense matrix across GPUs. `gpu_split_rows=2` includes small problems and `0` disables sharing.
+- **Conjugate directions:** With full-width column ownership and no overlap operator, LOBPCG adds the Hamiltonian images on their owners and gathers the sum once. Shrinking search widths and locked bands keep the full exchange.
 
 ```python
 from loupdft.system import System

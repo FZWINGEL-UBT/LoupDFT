@@ -29,6 +29,14 @@ template <class R>
 double orthonormality_error(Device& dev, const Cplx<R>* x, int nks, int nband, int npw, bool real = false,
                             const Cplx<R>* sx = nullptr);
 
+// Lowest keep Ritz pairs per channel. Only the first keep columns of a
+// and first keep entries of w (stride n) are outputs. Null w: vectors only.
+// Disjoint k-point slices solve locally. Ranks sharing the same bands can
+// solve one copy per spin and exchange just the retained coefficients.
+template <class R>
+void ritz_pairs(Device& dev, Cplx<R>* a, int n, double* w, int batch, bool real, int keep,
+                bool fp32 = false, int method = 0);
+
 // A double-precision view of a small complex array: the array itself for R = double, a converted copy in
 // the arena's scratch for R = float (valid until the enclosing ArenaScope ends).
 template <class R>
