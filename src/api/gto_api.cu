@@ -638,6 +638,7 @@ int ldft_gto_vxc_uks_rs(ldft_gto* g, int kind, double x_scale, double c_scale, d
     if (dyb && dyb != dxb) g->dev->upload(dyb, yb, static_cast<i64>(n) * ncolb * sizeof(double));
     double* dvb = g->dev->arena().alloc<double>(nn);
     g->grid->set_single(g->single);
+    g->grid->set_mode(g->xc_mode);
     const auto r = g->grid->vxc_uks({kind, x_scale, c_scale, omega}, dxa, dya, ncola, dxb, dyb, ncolb, g->d_out, dvb);
     g->dev->download(va, g->d_out, nn * sizeof(double));
     g->dev->download(vb, dvb, nn * sizeof(double));

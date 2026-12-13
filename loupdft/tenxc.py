@@ -536,6 +536,10 @@ class TenXC:
                 raise ValueError("response_gpus does not support exchange rings or canonical OS+SS MP2")
             if self.rpa_ozaki_slices and (self.rpa_f32 or len(self.response_gpus) > 1):
                 raise ValueError("custom Ozaki slices require a single FP64 response rank")
+        self._kref = self._kref_j = self._vref = None
+        self._kref_pending = self._kref_j_pending = self._vref_pending = False
+        self._kref_uks = self._vref_uks = None
+        self._kref_uks_pending = self._vref_uks_pending = False
         self.timings: dict[str, float] = {}
         self._screened = False
         self.e_c_ueg = self.e_c_pure_sr = 0.0
@@ -697,7 +701,7 @@ class TenXC:
         k_full = None
         e_k_full = 0.0
         if a_sr_s != 0.0:
-            k_full = self.fit_j.get_k_factors(co)
+            k_full = self.fit_j.get_k_factors(co) if return_parts else self._k_j_of(co)
             e_k_full = -0.25 * float(np.einsum("ij,ji->", dm, k_full))
             veff -= 0.5 * a_sr_s * k_full
 
@@ -705,7 +709,7 @@ class TenXC:
         k_lr = None
         e_k_lr = 0.0
         if w_klr_scf != 0.0 or return_parts:
-            k_lr = self._k_lr_of(co)
+            k_lr = self.fit_lr.get_k_factors(co) if return_parts else self._k_lr_of(co)
             e_k_lr = -0.25 * float(np.einsum("ij,ji->", dm, k_lr))
             if w_klr_scf != 0.0:
                 veff -= 0.5 * w_klr_scf * k_lr
@@ -725,6 +729,33 @@ class TenXC:
                 "e_nl": e_nl, "v_nl": v_nl,
             }
         return veff, e_tot_2e
+
+    def _k_j_of(self, co):
+        """Full-range exact exchange K(0)(D = co co^T) with optional polar-aligned incremental FP32 updates."""
+        if self._kref_j_pending and co.shape[1] == self.mol.nelectron // 2:
+            self._kref_j_pending = False
+            self.fit_j.set_k_single(False)
+            # Use cached B_j co when <= 1 GiB, else stateless FP32 factor update (zero extra VRAM)
+            use_right = (self.fit_j.naux * self.mol.nao * co.shape[1] * 8) <= (1 << 30)
+            if use_right:
+                self.fit_j.set_k_right(co)
+                k = self.fit_j.get_k_right([co])[0]
+            else:
+                k = self.fit_j.get_k_factors(co)
+            self._kref_j = (co.copy(), k, use_right)
+            return k
+        if self._kref_j is None or co.shape != self._kref_j[0].shape:
+            return self.fit_j.get_k_factors(co)
+        cr, kref, use_right = self._kref_j
+        w, _, vt = np.linalg.svd(co.T @ self.s @ cr)
+        d = co @ (w @ vt) - cr
+        self.fit_j.set_k_single(True)
+        try:
+            m = self.fit_j.get_k_right([d])[0] if use_right else self.fit_j.get_k_factors(d, cr)
+            k = kref + m + m.T + self.fit_j.get_k_factors(d)
+        finally:
+            self.fit_j.set_k_single(False)
+        return k
 
     def _k_lr_of(self, co):
         """Long-range exact exchange K^lr(D = co co^T) with optional polar-aligned incremental FP32 updates."""
@@ -764,6 +795,7 @@ class TenXC:
         w0, u0 = np.linalg.eigh(dm0)
         keep = w0 > 1e-12 * max(w0.max(), 1e-300)
         self._kref, self._kref_pending = None, False
+        self._kref_j, self._kref_j_pending = None, False
         self._vref, self._vref_pending = None, False
         single = self.single_switch is not None
         self.fit_lr.set_k_single(single)
@@ -784,7 +816,8 @@ class TenXC:
             co = c[:, :nocc] * np.sqrt(2.0)
             dm = co @ co.T
             exact_now = (not single and self._on_grid is self.grids and self._vref is None
-                         and not self._vref_pending and self._kref is None and not self._kref_pending)
+                         and not self._vref_pending and self._kref is None and not self._kref_pending
+                         and self._kref_j is None and not self._kref_j_pending)
             want_parts = exact_now and ((self.a_lr_scf - self.a_sr_scf) != 0.0 or self.a_sr_scf == 0.0)
             if want_parts:
                 veff, e2, parts_now = self._veff_closed(co, return_parts=True)
@@ -810,10 +843,11 @@ class TenXC:
             # Incremental FP32 XC/K updates carry ~3e-8 Ha energy jitter on large molecules and can
             # prevent satisfying tight conv_tol (1e-9 Ha) even after |[F,D]| < conv_tol_grad; drop
             # incremental caches once near convergence so the final 1-2 cycles polish in exact FP64.
+            exact_thr = max(self.conv_tol_grad, 2.0e-5)
             to_exact = (
                 (not single) and (self._on_grid is self.grids)
-                and (self._vref is not None or self._kref is not None)
-                and (errn < max(self.conv_tol_grad, 2.0e-5))
+                and (self._vref is not None or self._kref is not None or self._kref_j is not None)
+                and (errn < exact_thr)
             )
             if to_grid or to_double or to_exact:
                 can_shift_diis = (
@@ -831,13 +865,17 @@ class TenXC:
                     # Only arm incremental FP32 caches when switching early (errn > 2e-4); near
                     # convergence (errn <= 2e-4) polish directly in exact FP64 in 2-3 cycles!
                     if errn > 2.0e-4:
-                        self._kref_pending = (self.a_lr_scf != 0.0)
+                        w_klr_scf = (self.a_lr_scf - self.a_sr_scf) if self.a_sr_scf != 0.0 else self.a_lr_scf
+                        self._kref_pending = (w_klr_scf != 0.0)
+                        self._kref_j_pending = (self.a_sr_scf != 0.0)
                         self._vref_pending = True
                     else:
                         self._kref, self._kref_pending = None, False
+                        self._kref_j, self._kref_j_pending = None, False
                         self._vref, self._vref_pending = None, False
                 if to_exact:
                     self._kref, self._kref_pending = None, False
+                    self._kref_j, self._kref_j_pending = None, False
                     self._vref, self._vref_pending = None, False
                     self.fit_lr.set_k_single(False)
                     self.fit_j.set_k_single(False)
@@ -849,7 +887,7 @@ class TenXC:
                 e_tot = float(np.einsum("ij,ji->", dm, self.h)) + e2 + enuc
                 err = f @ dm @ self.s - self.s @ dm @ f
                 errn = float(np.abs(err).max())
-                if can_shift_diis and not self._vref_pending and not self._kref_pending:
+                if can_shift_diis and not self._vref_pending and not self._kref_pending and not self._kref_j_pending:
                     # Preserve fine-grid Pulay DIIS subspace across the tiny (~1e-6) FP32->FP64
                     # offset so exact FP64 polish finishes in 2-3 cycles instead of rebuilding DIIS.
                     df = f - f_32
@@ -901,6 +939,7 @@ class TenXC:
         self.fit_lr.set_k_single(False)
         self.fit_j.set_k_single(False)
         self._kref, self._kref_pending = None, False
+        self._kref_j, self._kref_j_pending = None, False
         self._vref, self._vref_pending = None, False
         self._use_grid(self.grids)
         self.cycles = it
@@ -1090,6 +1129,7 @@ class TenXC:
         self.fit_lr.set_k_single(False)
         self.fit_j.set_k_single(False)
         self._kref, self._kref_pending = None, False
+        self._kref_j, self._kref_j_pending = None, False
         self._vref, self._vref_pending = None, False
         tx = self
         nao = self.mol.nao
@@ -1449,6 +1489,47 @@ class TenXC:
                                              omega=self.omega)
         return e - es, va - vsa, vb - vsb
 
+    def _k_uks_pair(self, fit, slot, co_a, co_b, return_parts):
+        """Spin-polarized exact exchange (K_a, K_b) with optional polar-aligned incremental FP32 updates."""
+        nao = self.mol.nao
+        na, nb = co_a.shape[1], co_b.shape[1]
+        if return_parts or (not self._kref_uks_pending and self._kref_uks is None):
+            ka = fit.get_k_factors(co_a) if na > 0 else np.zeros((nao, nao))
+            kb = fit.get_k_factors(co_b) if nb > 0 else np.zeros((nao, nao))
+            return ka, kb
+        if self._kref_uks is None:
+            self._kref_uks = {}
+        if slot not in self._kref_uks:
+            fit.set_k_single(False)
+            ka = fit.get_k_factors(co_a) if na > 0 else np.zeros((nao, nao))
+            kb = fit.get_k_factors(co_b) if nb > 0 else np.zeros((nao, nao))
+            self._kref_uks[slot] = (co_a.copy(), co_b.copy(), ka, kb)
+            return ka, kb
+        cra, crb, kra, krb = self._kref_uks[slot]
+        if co_a.shape != cra.shape or co_b.shape != crb.shape:
+            ka = fit.get_k_factors(co_a) if na > 0 else np.zeros((nao, nao))
+            kb = fit.get_k_factors(co_b) if nb > 0 else np.zeros((nao, nao))
+            return ka, kb
+        fit.set_k_single(True)
+        try:
+            if na > 0:
+                wa, _, vta = np.linalg.svd(co_a.T @ self.s @ cra)
+                da = co_a @ (wa @ vta) - cra
+                ma = fit.get_k_factors(da, cra)
+                ka = kra + ma + ma.T + fit.get_k_factors(da)
+            else:
+                ka = kra
+            if nb > 0:
+                wb, _, vtb = np.linalg.svd(co_b.T @ self.s @ crb)
+                db = co_b @ (wb @ vtb) - crb
+                mb = fit.get_k_factors(db, crb)
+                kb = krb + mb + mb.T + fit.get_k_factors(db)
+            else:
+                kb = krb
+        finally:
+            fit.set_k_single(False)
+        return ka, kb
+
     def _veff_uks(self, co_a, co_b, return_parts: bool = False):
         """Effective potentials (va, vb) and 2e+XC energy for unrestricted D_a = co_a co_a^T, D_b = co_b co_b^T."""
         nao = self.mol.nao
@@ -1462,9 +1543,35 @@ class TenXC:
 
         a_sr_s = self.a_sr_scf
         xs_sr = 1.0 - a_sr_s
-        e_sr, _, v_sr_a, v_sr_b = self.fit_j.vxc_uks_rs(
-            None, None, self.sr_kind, xs_sr, self.c_sr_scale, factors_a=co_a, factors_b=co_b, omega=self.omega
-        )
+        vref_mode = 0
+        fa_arg, fb_arg = co_a, co_b
+        if self._vref_uks_pending and not return_parts:
+            vref_mode = 1
+        elif (self._vref_uks is not None and not return_parts
+              and co_a.shape == self._vref_uks[2].shape and co_b.shape == self._vref_uks[3].shape):
+            cra, crb = self._vref_uks[2], self._vref_uks[3]
+            if na > 0:
+                wa, _, vta = np.linalg.svd(co_a.T @ self.s @ cra)
+                caa = co_a @ (wa @ vta)
+                fa_arg = (caa - cra, caa + cra)
+            if nb > 0:
+                wb, _, vtb = np.linalg.svd(co_b.T @ self.s @ crb)
+                cbb = co_b @ (wb @ vtb)
+                fb_arg = (cbb - crb, cbb + crb)
+            vref_mode = 3
+        self.fit_j.set_xc_mode(vref_mode)
+        try:
+            e_sr, _, v_sr_a, v_sr_b = self.fit_j.vxc_uks_rs(
+                None, None, self.sr_kind, xs_sr, self.c_sr_scale, factors_a=fa_arg, factors_b=fb_arg, omega=self.omega
+            )
+        finally:
+            self.fit_j.set_xc_mode(0)
+        if vref_mode == 1:
+            self._vref_uks = (v_sr_a.copy(), v_sr_b.copy(), co_a.copy(), co_b.copy())
+            self._vref_uks_pending = False
+        elif vref_mode == 3:
+            v_sr_a = self._vref_uks[0] + v_sr_a
+            v_sr_b = self._vref_uks[1] + v_sr_b
         va = j + v_sr_a
         vb = j + v_sr_b
         e_xc = e_sr
@@ -1477,8 +1584,7 @@ class TenXC:
         k_full_a = k_full_b = None
         e_k_full = 0.0
         if a_sr_s != 0.0:
-            k_full_a = self.fit_j.get_k_factors(co_a) if na > 0 else np.zeros((nao, nao))
-            k_full_b = self.fit_j.get_k_factors(co_b) if nb > 0 else np.zeros((nao, nao))
+            k_full_a, k_full_b = self._k_uks_pair(self.fit_j, "j", co_a, co_b, return_parts)
             e_k_full = -0.5 * (float(np.einsum("ij,ji->", dm_a, k_full_a)) +
                                float(np.einsum("ij,ji->", dm_b, k_full_b)))
             va -= a_sr_s * k_full_a
@@ -1488,13 +1594,14 @@ class TenXC:
         k_lr_a = k_lr_b = None
         e_k_lr = 0.0
         if w_klr_scf != 0.0 or return_parts:
-            k_lr_a = self.fit_lr.get_k_factors(co_a) if na > 0 else np.zeros((nao, nao))
-            k_lr_b = self.fit_lr.get_k_factors(co_b) if nb > 0 else np.zeros((nao, nao))
+            k_lr_a, k_lr_b = self._k_uks_pair(self.fit_lr, "lr", co_a, co_b, return_parts)
             e_k_lr = -0.5 * (float(np.einsum("ij,ji->", dm_a, k_lr_a)) +
                              float(np.einsum("ij,ji->", dm_b, k_lr_b)))
             if w_klr_scf != 0.0:
                 va -= w_klr_scf * k_lr_a
                 vb -= w_klr_scf * k_lr_b
+        if self._kref_uks_pending and not return_parts:
+            self._kref_uks_pending = False
 
         e_nl = 0.0
         v_nl_a = v_nl_b = None
@@ -1547,6 +1654,8 @@ class TenXC:
         self._use_grid(self.grids)
         self.fit_lr.set_k_single(False)
         self.fit_j.set_k_single(False)
+        self._kref_uks, self._kref_uks_pending = None, False
+        self._vref_uks, self._vref_uks_pending = None, False
         tx = self
         nao = self.mol.nao
         resp_k_single = [bool(k_single_response)]
@@ -1660,7 +1769,7 @@ class TenXC:
                     if use_k32:
                         tx.fit_j.set_k_single(False)
                         tx.fit_lr.set_k_single(False)
-                # Central finite difference on GPU vxc_uks along tangent (d1a, d1b)
+                # Central finite difference on GPU vxc_uks_rs along tangent (d1a, d1b)
                 nrm = max(float(np.linalg.norm(d1a)), float(np.linalg.norm(d1b)))
                 if nrm > 1e-15:
                     eps = 1e-6 / nrm
@@ -1670,40 +1779,40 @@ class TenXC:
                         cpb = cb_o + eps * ub_tan
                         cmb = cb_o - eps * ub_tan
                         _, _, vap, vbp = tx.fit_j.vxc_uks_rs(None, None, tx.sr_kind, 1.0 - a_sr_s, tx.c_sr_scale,
-                                                          factors_a=cpa, factors_b=cpb, omega=tx.omega)
+                                                             factors_a=cpa, factors_b=cpb, omega=tx.omega)
                         _, _, vam, vbm = tx.fit_j.vxc_uks_rs(None, None, tx.sr_kind, 1.0 - a_sr_s, tx.c_sr_scale,
-                                                          factors_a=cma, factors_b=cmb, omega=tx.omega)
+                                                             factors_a=cma, factors_b=cmb, omega=tx.omega)
                         r1a += (vap - vam) / (2.0 * eps)
                         r1b += (vbp - vbm) / (2.0 * eps)
                         if tx.a_lr_scf < 1.0:
                             kind_full = "r2scan" if tx.sr_x in ("r2scan", "r2scan_ityh") else "pbe"
                             _, _, vfap, vfbp = tx.fit_j.vxc_uks_rs(None, None, kind_full, 1.0, 0.0,
-                                                                factors_a=cpa, factors_b=cpb, omega=0.0)
+                                                                   factors_a=cpa, factors_b=cpb, omega=0.0)
                             _, _, vfam, vfbm = tx.fit_j.vxc_uks_rs(None, None, kind_full, 1.0, 0.0,
-                                                                factors_a=cma, factors_b=cmb, omega=0.0)
+                                                                   factors_a=cma, factors_b=cmb, omega=0.0)
                             _, _, vsap, vsbp = tx.fit_j.vxc_uks_rs(None, None, tx.sr_kind, 1.0, 0.0,
-                                                                factors_a=cpa, factors_b=cpb, omega=tx.omega)
+                                                                   factors_a=cpa, factors_b=cpb, omega=tx.omega)
                             _, _, vsam, vsbm = tx.fit_j.vxc_uks_rs(None, None, tx.sr_kind, 1.0, 0.0,
-                                                                factors_a=cma, factors_b=cmb, omega=tx.omega)
+                                                                   factors_a=cma, factors_b=cmb, omega=tx.omega)
                             r1a += (1.0 - tx.a_lr_scf) * ((vfap - vsap) - (vfam - vsam)) / (2.0 * eps)
                             r1b += (1.0 - tx.a_lr_scf) * ((vfbp - vsbp) - (vfbm - vsbm)) / (2.0 * eps)
                     else:
                         _, _, vap, vbp = tx.fit_j.vxc_uks_rs(dm0_a + eps * d1a, dm0_b + eps * d1b, tx.sr_kind,
-                                                          1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
+                                                             1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
                         _, _, vam, vbm = tx.fit_j.vxc_uks_rs(dm0_a - eps * d1a, dm0_b - eps * d1b, tx.sr_kind,
-                                                          1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
+                                                             1.0 - a_sr_s, tx.c_sr_scale, omega=tx.omega)
                         r1a += (vap - vam) / (2.0 * eps)
                         r1b += (vbp - vbm) / (2.0 * eps)
                         if tx.a_lr_scf < 1.0:
                             kind_full = "r2scan" if tx.sr_x in ("r2scan", "r2scan_ityh") else "pbe"
                             _, _, vfap, vfbp = tx.fit_j.vxc_uks_rs(dm0_a + eps * d1a, dm0_b + eps * d1b, kind_full,
-                                                                1.0, 0.0, omega=0.0)
+                                                                   1.0, 0.0, omega=0.0)
                             _, _, vfam, vfbm = tx.fit_j.vxc_uks_rs(dm0_a - eps * d1a, dm0_b - eps * d1b, kind_full,
-                                                                1.0, 0.0, omega=0.0)
+                                                                   1.0, 0.0, omega=0.0)
                             _, _, vsap, vsbp = tx.fit_j.vxc_uks_rs(dm0_a + eps * d1a, dm0_b + eps * d1b, tx.sr_kind,
-                                                                1.0, 0.0, omega=tx.omega)
+                                                                   1.0, 0.0, omega=tx.omega)
                             _, _, vsam, vsbm = tx.fit_j.vxc_uks_rs(dm0_a - eps * d1a, dm0_b - eps * d1b, tx.sr_kind,
-                                                                1.0, 0.0, omega=tx.omega)
+                                                                   1.0, 0.0, omega=tx.omega)
                             r1a += (1.0 - tx.a_lr_scf) * ((vfap - vsap) - (vfam - vsam)) / (2.0 * eps)
                             r1b += (1.0 - tx.a_lr_scf) * ((vfbp - vsbp) - (vfbm - vsbm)) / (2.0 * eps)
                 out.append(np.array([r1a, r1b]))
@@ -1753,6 +1862,8 @@ class TenXC:
         enuc = self.mol.energy_nuc()
         self.fit_lr.set_k_single(False)
         self.fit_j.set_k_single(False)
+        self._kref_uks, self._kref_uks_pending = None, False
+        self._vref_uks, self._vref_uks_pending = None, False
 
         if dm0 is None:
             if self.warm_start == "semilocal" or (self.warm_start == "auto" and _has_d_or_f_metal(self.mol)):
@@ -1826,7 +1937,9 @@ class TenXC:
                     cob = cb[:, :nb]
                     dma = coa @ coa.T if na > 0 else np.zeros((nao, nao))
                     dmb = cob @ cob.T if nb > 0 else np.zeros((nao, nao))
-                    exact_now = (not single and self._on_grid is self.grids)
+                    exact_now = (not single and self._on_grid is self.grids
+                                 and self._vref_uks is None and not self._vref_uks_pending
+                                 and self._kref_uks is None and not self._kref_uks_pending)
                     want_parts = exact_now and ((self.a_lr_scf - self.a_sr_scf) != 0.0 or self.a_sr_scf == 0.0)
                     if want_parts:
                         va, vb, e2, parts_now = self._veff_uks(coa, cob, return_parts=True)
@@ -1856,8 +1969,16 @@ class TenXC:
                     )
                     if single and self._on_grid is self.grids:
                         prev_fp32_errn = min(prev_fp32_errn, errn)
-                    if to_grid or to_double:
-                        can_shift_diis = (not to_grid) and to_double and len(diis_f) > 0 and errn <= 2.0e-4
+                    exact_thr = max(self.conv_tol_grad, 2.0e-5)
+                    to_exact = (
+                        (not single) and (self._on_grid is self.grids)
+                        and (self._vref_uks is not None or self._kref_uks is not None)
+                        and (errn < exact_thr)
+                    )
+                    if to_grid or to_double or to_exact:
+                        can_shift_diis = (
+                            (not to_grid) and (to_double or to_exact) and len(diis_f) > 0 and errn <= 2.0e-4
+                        )
                         if can_shift_diis:
                             f_32 = f_eff if self.restricted_open else (fa, fb)
                             err_32 = err_vec
@@ -1867,6 +1988,17 @@ class TenXC:
                             self._use_grid(self.grids)
                         if to_double or (single and self._on_grid is self.grids and errn < uks_single_switch):
                             single = False
+                            self.fit_lr.set_k_single(False)
+                            self.fit_j.set_k_single(False)
+                            if errn > 2.0e-4:
+                                self._vref_uks_pending = True
+                                self._kref_uks_pending = True
+                            else:
+                                self._vref_uks, self._vref_uks_pending = None, False
+                                self._kref_uks, self._kref_uks_pending = None, False
+                        if to_exact:
+                            self._vref_uks, self._vref_uks_pending = None, False
+                            self._kref_uks, self._kref_uks_pending = None, False
                             self.fit_lr.set_k_single(False)
                             self.fit_j.set_k_single(False)
                         diis_f, diis_e = [], []
@@ -1883,7 +2015,7 @@ class TenXC:
                             errb = fb @ dmb @ self.s - self.s @ dmb @ fb
                             errn = max(float(np.abs(erra).max()), float(np.abs(errb).max()))
                             err_vec = (erra, errb)
-                        if can_shift_diis:
+                        if can_shift_diis and not self._vref_uks_pending and not self._kref_uks_pending:
                             if self.restricted_open:
                                 df = f_eff - f_32
                                 d_err = err_vec - err_32
@@ -1968,6 +2100,8 @@ class TenXC:
             finally:
                 self.fit_lr.set_k_single(False)
                 self.fit_j.set_k_single(False)
+                self._kref_uks, self._kref_uks_pending = None, False
+                self._vref_uks, self._vref_uks_pending = None, False
 
             self.cycles = it
             if not self.converged:
@@ -2064,7 +2198,10 @@ class TenXC:
                 # partially built fit. Do not retry on that state or publish stale results.
                 for name in ("fit_lr", "fit_j", "_final_parts", "mo_coeff", "mo_energy", "mo_occ"):
                     self.__dict__.pop(name, None)
-                self._kref = self._vref = None
+                self._kref = self._kref_j = self._vref = None
+                self._kref_uks = self._vref_uks = None
+                self._kref_pending = self._kref_j_pending = self._vref_pending = False
+                self._kref_uks_pending = self._vref_uks_pending = False
                 self.converged = False
                 self.timings.clear()
                 self.response_layout.clear()

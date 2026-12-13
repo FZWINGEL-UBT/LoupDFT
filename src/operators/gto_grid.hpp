@@ -135,6 +135,9 @@ class GtoGrid {
   double* pv_ref_ = nullptr;  // 5 npoints, chunk-major (4 or 5 n per chunk at 5 p0)
   double* rg_ref_ = nullptr;  // reference rho, grad rho, optional tau
   int ref_kind_ = -1;
+  double* pv_ref_uks_ = nullptr;  // lazy 10 npoints (5 alpha + 5 beta per chunk at 10 p0), gpuMalloc
+  double* rg_ref_uks_ = nullptr;  // lazy 10 npoints reference (ra, gra, ta, rb, grb, tb), gpuMalloc
+  int ref_kind_uks_ = -1;
   Shell* shells_ = nullptr;
   int* sph_ = nullptr;  // each shell's first spherical function
   struct Chunk {
