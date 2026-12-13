@@ -482,6 +482,16 @@ def test_screened_fit_rows(cart, cholesky, monkeypatch):
         np.testing.assert_allclose(obj.get_j(dm), j, atol=1e-9, rtol=1e-9)
         np.testing.assert_allclose(obj.get_k_factors(co), k, atol=1e-9, rtol=1e-9)
         np.testing.assert_allclose(obj.giao_jk(co), jk, atol=1e-8, rtol=1e-9)
+    # Reuse the same workspace with the other one-centre policy. Missing
+    # Cartesian dipoles must not leak into either precision's transformed fields.
+    with monkeypatch.context() as mp:
+        mp.setenv("LOUPDFT_GIAO_SKIP_ONE_CENTER", "0")
+        mp.setenv("LOUPDFT_GIAO_F32", "1")
+        j32, k32 = dense.giao_jk(co)
+        for obj in (ref, fit):
+            jj, kk = obj.giao_jk(co)
+            np.testing.assert_allclose(jj, j32, atol=1e-8, rtol=1e-9)
+            np.testing.assert_allclose(kk, k32, atol=2e-5 * np.abs(k32).max())
     left = np.random.default_rng(60).normal(size=(3, *co.shape))
     rotation = co.T @ left
     for obj in (fit, ref):

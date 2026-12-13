@@ -387,7 +387,7 @@ __global__ void mirror_fields(T* fields, int n, int nt) {
 
 void giao_fields(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, int p0, int pb, int c0,
                  const double* cart, i64 component_stride, const double* centres, const double* cfit,
-                 double* vj, double* fields, bool f32) {
+                 double* vj, double* fields, bool f32, const int* row_index) {
   const int ns = orb.nsph, nc = orb.ncart;
   const int *ao = orb.sph_off, *ar = orb.sph_row;
   const double* av = orb.sph_val;
@@ -403,11 +403,13 @@ void giao_fields(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis&
     const int a0 = ao[a], a1 = ao[a + 1], b0 = ao[b], b1 = ao[b + 1];
     const double dx = centres[m] - centres[n], dy = centres[m + 1] - centres[n + 1],
                  dz = centres[m + 2] - centres[n + 2];
-    const bool distinct = dx != 0 || dy != 0 || dz != 0;
+    // Dipoles and the fit share the shell-pair screen. The Cartesian
+    // to spherical transform stays within each surviving shell pair.
+    const bool active = (dx != 0 || dy != 0 || dz != 0) && (!row_index || row_index[pair_index(a, b, ns)]);
     double jx = 0, jy = 0, jz = 0;
     for (int p = 0; p < pb; ++p) {
       double gx = 0, gy = 0, gz = 0;
-      const int end = distinct ? off[p + 1] : off[p];
+      const int end = active ? off[p + 1] : off[p];
       for (int k = off[p]; k < end; ++k) {
         const double* base = cart + np * (row[k] - c0);
         double rx = 0, ry = 0, rz = 0;
@@ -1335,7 +1337,7 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
     LDFT_REQUIRE(s1 > s0, "gto: arena too small for one auxiliary shell (GIAO)");
     const auto [nt, nsmall] = triples.expand(dev_, nraw, s0, s1, d_tr);
     const i64 sblk = sxc * cmax;
-    if (giao_skip || pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2)
+    if (!row_index_ && (giao_skip || pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2))
       for (int o = 0; o < 3; ++o) dev_.zero(x + o * sblk, sxc * cb * sizeof(double));
     pt.mark("setup");
     coulomb_3c_r(dev_, orb_.shells, orb_.exps, orb_.coefs, rys_, d_tr, nt, x, nco, c0, sblk,
@@ -1361,7 +1363,7 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
       parallel_for(dev_, sbc * pb, [=] __device__(i64 i) { bpf[i] = static_cast<float>(bsrc[i]); });
     }
     pt.mark("bcp_panel");
-    giao_fields(dev_, orb_, aux_, p0, pb, c0, x, sblk, rn, cfit, vj, fields, f32);
+    giao_fields(dev_, orb_, aux_, p0, pb, c0, x, sblk, rn, cfit, vj, fields, f32, row_index_);
     pt.mark("fields_j");
     for (int xx = 0; xx < 3; ++xx) {
       const i64 offset = xx * nn * pb;

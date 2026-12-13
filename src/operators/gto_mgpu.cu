@@ -744,13 +744,13 @@ void GtoMgpu::build(const double* w) {
     double* packed = ar.alloc<double>(packed_count);
     TripleBlocks triples(dev, orb_h_, aux_h_, pairs_, rk.dipoles ? kSmallLR : kSmallL, false);
     Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(triples.np) * max_shells);
-    const bool need_zero = pairs_.size() < static_cast<std::size_t>(rk.orb.nshell) * (rk.orb.nshell + 1) / 2;
+    const bool need_zero = !active && pairs_.size() < static_cast<std::size_t>(rk.orb.nshell) * (rk.orb.nshell + 1) / 2;
 
     auto evaluate = [&](std::size_t round) {
       if (round >= sched[r].size()) return;
       const RawBlock& blk = sched[r][round];
       const auto [nt, nsmall] = triples.expand(dev, rk.orb.nshell, blk.s0, blk.s1, d_tr);
-      if (need_zero && !active) dev.zero(cartesian, static_cast<std::size_t>(sxc) * blk.cb * sizeof(double));
+      if (need_zero) dev.zero(cartesian, static_cast<std::size_t>(sxc) * blk.cb * sizeof(double));
       if (rk.dipoles) {
         const i64 stride = rk.component_stride, np_cart = cart_pairs(nco);
         double* x = rk.dipoles + (blk.c0 - rk.cart_first) * np_cart;
@@ -1253,7 +1253,8 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
         d_tr = ar.alloc<Triple>(static_cast<i64>(triples->np) * max_sh);
       }
       const int nraw = rk.orb.nshell;
-      const bool need_zero = giao_skip || pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2;
+      const bool need_zero = !rk.row_index &&
+                             (giao_skip || pairs_.size() < static_cast<std::size_t>(nraw) * (nraw + 1) / 2);
       int s0 = s_first_[r];
       while (s0 < s_last_[r]) {
         const int c0 = aux_h_.shells[s0].cart;
@@ -1273,7 +1274,7 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
         const int p0 = aux_sph_off_[s0], pb = aux_sph_off_[s1] - p0;
         const double* bblk = bcp_mine + static_cast<i64>(p0 - my_q0) * sbc;
         if (f32) cast_d2f(dev, sbc * pb, bblk, bpf);
-        giao_fields(dev, rk.orb, rk.aux, p0, pb, c0, x, sblk, rn, cfit, dvj, fields, f32);
+        giao_fields(dev, rk.orb, rk.aux, p0, pb, c0, x, sblk, rn, cfit, dvj, fields, f32, rk.row_index);
         for (int xx = 0; xx < 3; ++xx) {
           const i64 offset = xx * nn * pb;
           const i64 rows = static_cast<i64>(ns) * pb;

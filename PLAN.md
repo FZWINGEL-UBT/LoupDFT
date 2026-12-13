@@ -4734,6 +4734,82 @@ updates still took 55 ms at either count. The full workflow is not at
 were at most 7.01e-11 Ha, 0.000275 ppm isotropic and 0.000865 ppm per
 tensor component. Both peptides took 18 SCF cycles and ten CG steps.
 
+### 15.25. Molecular shielding: a compact single-card baseline (13 Dec 2026)
+
+`8ed9776` uses the same exact screened-row representation as §15.23 on
+one GPU when the full unsplit B fits. Host, split, direct, local and
+spectrally truncated fits keep their original layouts. No new screening
+threshold. `sparse_bytes` counts the actual B and inverse map, not the
+arena reservation; the freed space is available for wider work panels.
+The automatically planned arena is still sized from the dense triangle.
+
+Matched `6eef3e9` → `8ed9776`, A100 SXM4 40 GB, one card ABBA and BAAB,
+two samples each on two and four cards with the updated implementation.
+Same §15.21 inputs and measurement boundary. Seconds unless noted.
+
+| System | Stored B and map, 1 GPU (GiB) | 1 GPU, full | 1 GPU excluding creation | 2 GPUs, full | 4 GPUs, full |
+|---|---:|---:|---:|---:|---:|
+| Ala4 | 8.40 → 4.82 | 4.960 → 4.936 | 4.552 → 4.348 | 2.364 | 1.447 |
+| Ala8 | 11.86 → 5.36 | 11.186 → 10.536 | 10.476 → 9.879 | 5.248 | 2.670 |
+
+One-card setup excluding handle creation fell from 477 to 376 ms and
+810 to 548 ms. SCF evaluations fell from 2.018 to 1.907 s and 4.629
+to 4.380 s. Full one-card Ala4 wall changed by +4.3% and −4.5% in
+the two orders (370–835 ms in allocation on the compact runs); without
+creation the savings were 4.2% and 5.2%. Ala8 wall improved by 6.3%
+and 5.5%. There is no consistent one-card wall win on the smaller case.
+
+Four-card ratios against the faster updated one-card sample were 3.28×
+and 3.94×, or 3.06× and 3.75× using medians excluding handle creation
+on both sides. One-card Ala8 still has a cache-capacity disadvantage.
+All runs used 18 SCF cycles and ten CG steps. The largest one-card
+changes were 6.37e-12 Ha, 0.000600 ppm isotropic, 0.001390 ppm component;
+across card counts 7.64e-11 Ha, 0.000658 ppm and 0.001749 ppm. The
+43 NCCL and 13 peer checks include Cartesian and spherical calculations
+against a separate full-triangle host fit.
+
+### 15.26. Screened magnetic transforms and cache-matched scaling (13 Dec 2026)
+
+Use the existing screened-pair map when transforming Cartesian dipoles.
+A missing pair produces three zero field entries without reading the raw
+panel. This works for streamed and jointly prepared dipoles; it needs
+no additional memory or screening threshold. The separate host fit still
+uses fully initialized panels. On the smaller 467-AO Ala4/pcSseg-1 case
+on an L4, magnetic J/K improved by 3.1% in both orders.
+
+Matched `8ed9776` → screened transform, four **A100 SXM4 80 GB** devices
+in one process. Same §15.21 inputs and boundaries. Four cards ABBA then
+BAAB, one ABBA, two new samples on two cards. Allocation tracing observed
+one successful full FP32 exchange-cache allocation per rank, even on one
+card. Magnetic clears of at least 64 MiB dropped from 37.1 and 45.7 GiB
+summed over the four cards to zero. This counts writes, not peak memory.
+
+| System | Magnetic J/K, 1 GPU (ms) | Magnetic J/K, 4 GPUs (ms) | Full, 1 GPU (s) | Full, 2 GPUs (s) | Full, 4 GPUs (s) |
+|---|---:|---:|---:|---:|---:|
+| Ala4/pcSseg-2 | 761 → 729 | 211 → 202 | 4.246 → 4.215 | 2.288 | 1.331 → 1.328 |
+| Ala8/pcSseg-1 | 1,437 → 1,378 | 365 → 355 | 9.069 → 9.046 | 4.704 | 2.596 → 2.577 |
+
+Magnetic J/K improved in both four-card orders (4.0%, 4.3% and 2.7%,
+2.9%). Ala8 full wall was mixed (+0.5%, −1.1%). Energies and shielding
+tensors at fixed rank count agreed exactly. Across counts, maxima were
+7.64e-11 Ha, 0.000658 ppm isotropic and 0.001749 ppm per component.
+Both peptides converged in 18 SCF cycles and ten CG steps. Targeted
+checks passed on NCCL (9) and peer transport (7).
+
+| Updated calculation | 2 GPUs vs 1 | 4 GPUs vs 1 | SCF evaluations, 4 vs 1 | Response, 4 vs 1 | CG plus nuclei, 4 vs 1 |
+|---|---:|---:|---:|---:|---:|
+| Ala4 | 1.84× | 3.17× | 3.82× | 3.66× | 3.81× |
+| Ala8 | 1.92× | 3.51× | 3.92× | 3.88× | 3.95× |
+
+These are ratios of medians. Using the faster one-card sample gives
+3.17× and 3.50× on four cards. The full workflow does not reach 90%
+four-card efficiency. To reach it at this single-card speed would require
+cutting another 160 and 70 ms. Exposed setup exceeded ideal scaling by
+91 and 161 ms, full SCF by 136 and 110 ms and response by 42 and 35 ms
+(separate medians). The SCF evaluations alone accounted for only 22
+and 19 ms of excess; the first guess, orbital updates and final solve
+do not scale like repeated J/K and XC evaluations.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

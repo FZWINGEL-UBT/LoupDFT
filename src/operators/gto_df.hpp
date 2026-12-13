@@ -274,8 +274,9 @@ void pack_3c(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux
 void giao_potential(Device& dev, int n, double hybrid, double* j, const double* raw_k);
 // Transform packed lower Cartesian dipoles into three skew field panels. Contract J in FP64;
 // fields holds 3 * nao² * pb floats (f32) or doubles, separate from the input.
+// With a fit map, screened Cartesian pairs need not be initialized.
 void giao_fields(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, int p0, int pb, int c0,
                  const double* cart, i64 component_stride, const double* centres, const double* cfit,
-                 double* vj, double* fields, bool f32);
+                 double* vj, double* fields, bool f32, const int* row_index = nullptr);
 
 }  // namespace ldft::gto
