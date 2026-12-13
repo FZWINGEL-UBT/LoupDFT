@@ -9,6 +9,7 @@ import time
 import numpy as np
 
 # name: (grid kind, exchange scale, correlation scale, exact-exchange fraction)
+# "c-" prefix enables Dobson (1993) / Maximoff-Scuseria (2004) current-density response in GIAO NMR.
 FUNCTIONALS = {
     "hf": (None, 0.0, 0.0, 1.0),
     "lda": ("lda", 1.0, 1.0, 0.0),
@@ -16,6 +17,12 @@ FUNCTIONALS = {
     "pbe": ("pbe", 1.0, 1.0, 0.0),
     "pbe,pbe": ("pbe", 1.0, 1.0, 0.0),
     "pbe0": ("pbe", 0.75, 1.0, 0.25),
+    "r2scan": ("r2scan", 1.0, 1.0, 0.0),
+    "c-r2scan": ("r2scan", 1.0, 1.0, 0.0),
+    "r2scan0": ("r2scan", 0.75, 1.0, 0.25),
+    "c-r2scan0": ("r2scan", 0.75, 1.0, 0.25),
+    "r2scan50": ("r2scan", 0.50, 1.0, 0.50),
+    "c-r2scan50": ("r2scan", 0.50, 1.0, 0.50),
 }
 
 
@@ -39,6 +46,7 @@ class NativeRKS:
             raise NotImplementedError("closed-shell molecules only")
         self.mol, self.xc = mol, key
         self.kind, self.x_scale, self.c_scale, self.hyb = FUNCTIONALS[key]
+        self.current_response = key.startswith("c-")
         self.auxbasis, self.grid_level = auxbasis, grid_level
         self.conv_tol, self.max_cycle, self.verbose = conv_tol, max_cycle, verbose
         # max |F D S - S D F| at convergence (PySCF: sqrt(conv_tol) for its orbital gradient)
@@ -584,11 +592,17 @@ class NativeUKS(NativeRKS):
             veff_b -= self.hyb * kb
             e -= 0.5 * self.hyb * (np.einsum("ij,ji->", dm_a, ka) + np.einsum("ij,ji->", dm_b, kb))
         if self.kind is not None:
-            exc, nel_a, nel_b, vxc_a, vxc_b = self.fit.vxc_uks(ca, cb, self.kind, self.x_scale, self.c_scale)
+            if self.kind in ("lda", "pbe"):
+                exc, nel_a, nel_b, vxc_a, vxc_b = self.fit.vxc_uks(ca, cb, self.kind, self.x_scale, self.c_scale)
+                self.nelec_grid = (nel_a, nel_b)
+            else:
+                exc, nel_tot, vxc_a, vxc_b = self.fit.vxc_uks_rs(
+                    None, None, self.kind, self.x_scale, self.c_scale, factors_a=ca, factors_b=cb, omega=0.0
+                )
+                self.nelec_grid = nel_tot
             veff_a += vxc_a
             veff_b += vxc_b
             e += exc
-            self.nelec_grid = (nel_a, nel_b)
         if self.solvent is not None:
             e_solv, v_solv = self.solvent.energy_vmat(dm_tot, is_final=is_final)
             v_solv = np.asarray(v_solv, dtype=np.float64)

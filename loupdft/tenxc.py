@@ -351,8 +351,9 @@ class TenXC:
            conv_tol_grad: float | None = None, max_cycle: int = 80,
            unrestricted: bool | None = None, restricted_open: bool = False,
            scf_solver: str = "auto", warm_start: str = "auto",
-           stability_check: str | bool = "auto", verbose: bool = False,
-           response_gpus=None):
+           stability_check: str | bool = "auto", solvent=None, embedding=None,
+           auxbasis=None, grid_level: int | None = None,
+           verbose: bool = False, response_gpus=None):
         """Validated TenXC v4 molecular preset (closed-shell, open-shell UKS/ROKS, and 3d-TM).
 
         Uses exact-constraint ITYH short-range r²SCAN exchange (sr_x="r2scan_ityh", omega=0.42),
@@ -377,6 +378,10 @@ class TenXC:
             kw["c_sr_ss"] = float(c_sr_ss)
         if vv10_scale is not None:
             kw["vv10_scale"] = float(vv10_scale)
+        if auxbasis is not None:
+            kw["auxbasis"] = auxbasis
+        if grid_level is not None:
+            kw["grid_level"] = int(grid_level)
         if auxbasis_corr == "auto":
             bname = mol.basis.lower() if isinstance(mol.basis, str) else ""
             kw["auxbasis_corr"] = f"{bname}-rifit" if bname in cls._RIFIT_BASES else None
@@ -387,7 +392,7 @@ class TenXC:
             single_switch=single_switch, conv_tol=conv_tol, conv_tol_grad=conv_tol_grad,
             max_cycle=max_cycle, unrestricted=unrestricted, restricted_open=restricted_open,
             scf_solver=scf_solver, warm_start=warm_start, stability_check=stability_check,
-            verbose=verbose, response_gpus=response_gpus,
+            solvent=solvent, embedding=embedding, verbose=verbose, response_gpus=response_gpus,
         )
 
     @classmethod
@@ -435,7 +440,8 @@ class TenXC:
                  warm_start: str = "auto", stability_check: str | bool = "auto",
                  max_stability_follow: int = 5,
                  vv10_scale: float = 0.0, vv10_b: float = 6.0, vv10_c: float = 0.0093, vv10_grid_level: int = 1,
-                 lindep_lr: float = 1e-9, neural_xc_hook=None, verbose: bool = False, *, response_gpus=None):
+                 lindep_lr: float = 1e-9, neural_xc_hook=None, solvent=None, embedding=None,
+                 verbose: bool = False, *, response_gpus=None):
         if sr_corr not in ("drpa", "sr_pbe"):
             raise ValueError(f"sr_corr must be 'drpa' or 'sr_pbe', got {sr_corr}")
         if sr_x not in ("chg", "hjs", "r2scan", "r2scan_ityh"):
@@ -520,6 +526,8 @@ class TenXC:
         self.stability_follows: int = 0
         self.lindep_lr = lindep_lr
         self.neural_xc_hook = neural_xc_hook
+        self.solvent = solvent
+        self.embedding = embedding
         self.verbose = verbose
         self.s2 = 0.0
         self.s2_ideal = 0.0
@@ -581,6 +589,7 @@ class TenXC:
         aux_j = "etb" if (self.auto_etb and s_eig_min < 1e-7 and self.auxbasis != "etb") else self.auxbasis
         aux_lr = "etb" if (self.auto_etb and s_eig_min < 1e-7 and self.auxbasis_lr != "etb") else self.auxbasis_lr
         self.auxmol_j = self._make_auxmol(aux_j)
+        self.auxmol = self.auxmol_j
         self.auxmol_sr = self._make_auxmol(aux_lr)
         self.auxmol_lr = prune_auxmol_lr(self.auxmol_sr, self.omega, self.lr_prune)
         self.auxmol_corr = self._make_auxmol(self.auxbasis_corr) if self.auxbasis_corr is not None else None
@@ -604,6 +613,10 @@ class TenXC:
         self._on_grid = None
         if self.mol.nelectron > 1:
             self._use_grid(self.coarse_grids or self.grids)
+        if self.solvent is not None:
+            self.solvent.bind(self)
+        if self.embedding is not None:
+            self.embedding.bind(self)
         t4 = time.perf_counter()
         self.timings.update(
             grid_setup=t1 - t0,
@@ -614,6 +627,11 @@ class TenXC:
         return self
 
     @property
+    def fit(self):
+        """Alias for fit_j so implicit solvent and embedding hooks interoperate with TenXC."""
+        return getattr(self, "fit_j", None)
+
+    @property
     def _fit_gpus(self):
         return self.response_gpus[:1] if self.response_gpus is not None else ()
 
@@ -621,6 +639,58 @@ class TenXC:
         from .gto import DensityFit
         self.fit_lr = DensityFit(self.mol, self.auxmol_lr, fit_method="dense", gpus=self._fit_gpus, omega=self.omega,
                                  lindep=self.lindep_lr, grid_gib=0.0, compress=self.lr_compress, _require_stored=True)
+
+    def _ensure_scf_fits(self):
+        """Ensure fit_j, fit_lr, and the fine XC grid are resident on GPU (rebuilding if freed after correlation)."""
+        from .gto import DensityFit
+        if not hasattr(self, "fit_j") or self.fit_j is None:
+            self.fit_j = DensityFit(self.mol, self.auxmol_j, fit_method="dense", gpus=self._fit_gpus,
+                                    _require_stored=True)
+            self._on_grid = None
+        if not hasattr(self, "fit_lr") or self.fit_lr is None:
+            self._build_lr()
+        self._use_grid(self.grids)
+
+    def make_rdm1(self):
+        """Converged 1-RDM in AO basis: (nao, nao) for closed-shell or (2, nao, nao) for unrestricted/ROKS."""
+        if not hasattr(self, "mo_coeff"):
+            raise RuntimeError("Run TenXC.kernel() before make_rdm1()")
+        nao = self.mol.nao
+        if self.unrestricted:
+            coa = self.mo_coeff[0][:, self.mo_occ[0] > 0]
+            cob = self.mo_coeff[1][:, self.mo_occ[1] > 0]
+            dm_a = coa @ coa.T if coa.shape[1] > 0 else np.zeros((nao, nao), dtype=float)
+            dm_b = cob @ cob.T if cob.shape[1] > 0 else np.zeros((nao, nao), dtype=float)
+            return np.stack([dm_a, dm_b])
+        co = self.mo_coeff[:, self.mo_occ > 0]
+        return 2.0 * (co @ co.T) if co.shape[1] > 0 else np.zeros((nao, nao), dtype=float)
+
+    def giao_shielding(self, *, current_response: bool = True, **kwargs):
+        """GPU GIAO NMR shielding tensors (natm, 3, 3) ppm using the converged TenXC GKS orbitals.
+
+        current_response=True (default) includes the Dobson (1993) / Maximoff-Scuseria (2004) /
+        Holzer-Franzke (2022) c-mGGA current-density response (c-TenXC); False uses tau_phys only.
+        """
+        from .molecular_nmr import giao_shielding
+        if not hasattr(self, "mo_coeff"):
+            raise RuntimeError("Run TenXC.kernel() before giao_shielding()")
+        return giao_shielding(self, current_response=current_response, **kwargs)
+
+    def hyperfine_coupling(self, isotopes=None):
+        """Non-relativistic / scalar-ECP Fermi-contact and spin-dipole hyperfine tensors (open-shell TenXC)."""
+        from .molecular_nmr import hyperfine_coupling
+        if not hasattr(self, "mo_coeff"):
+            raise RuntimeError("Run TenXC.kernel() before hyperfine_coupling()")
+        return hyperfine_coupling(self, isotopes=isotopes)
+
+    def pnmr_shielding(self, temperature: float = 298.15, g_tensor=None, isotopes=None,
+                       current_response: bool = True, **giao_kwargs):
+        """Total paramagnetic Curie NMR shielding (sigma_orb + sigma_fc + sigma_sd) for open-shell TenXC."""
+        from .molecular_nmr import pnmr_shielding
+        if not hasattr(self, "mo_coeff"):
+            raise RuntimeError("Run TenXC.kernel() before pnmr_shielding()")
+        return pnmr_shielding(self, temperature=temperature, g_tensor=g_tensor, isotopes=isotopes,
+                              current_response=current_response, **giao_kwargs)
 
     def _lr_sl_exchange(self, factors):
         # CAM: (1-a_sr) X_sr + (1-a_lr) (X_full-X_sr), independent of the SR fraction.
@@ -720,13 +790,26 @@ class TenXC:
             veff += v_nl
             e_xc += e_nl
 
-        e_tot_2e = e_j + a_sr_s * e_k_full + w_klr_scf * e_k_lr + e_xc
+        e_solv, v_solv = 0.0, None
+        if self.solvent is not None:
+            es, vs = self.solvent.energy_vmat(dm, is_final=return_parts)
+            v_solv = np.asarray(vs, dtype=np.float64)
+            veff += v_solv
+            e_solv += float(es)
+        if self.embedding is not None:
+            ee, ve = self.embedding.energy_vmat(dm, is_final=return_parts)
+            ve = np.asarray(ve, dtype=np.float64)
+            veff += ve
+            v_solv = ve if v_solv is None else (v_solv + ve)
+            e_solv += float(ee)
+
+        e_tot_2e = e_j + a_sr_s * e_k_full + w_klr_scf * e_k_lr + e_xc + e_solv
         self.nelec_grid = nel
         if return_parts:
             return veff, e_tot_2e, {
                 "j": j, "k_lr": k_lr, "k_full": k_full, "v_sr": v_sr,
                 "e_j": e_j, "e_k_lr": e_k_lr, "e_k_full": e_k_full, "e_sr": e_sr,
-                "e_nl": e_nl, "v_nl": v_nl,
+                "e_nl": e_nl, "v_nl": v_nl, "e_solv": e_solv, "v_solv": v_solv,
             }
         return veff, e_tot_2e
 
@@ -1614,13 +1697,29 @@ class TenXC:
             va += v_nl_a
             vb += v_nl_b
 
-        e2 = e_j + e_xc + a_sr_s * e_k_full + w_klr_scf * e_k_lr + e_nl
+        e_solv, v_solv = 0.0, None
+        if self.solvent is not None:
+            es, vs = self.solvent.energy_vmat(dm_tot, is_final=return_parts)
+            v_solv = np.asarray(vs, dtype=np.float64)
+            va += v_solv
+            vb += v_solv
+            e_solv += float(es)
+        if self.embedding is not None:
+            ee, ve = self.embedding.energy_vmat(dm_tot, is_final=return_parts)
+            ve = np.asarray(ve, dtype=np.float64)
+            va += ve
+            vb += ve
+            v_solv = ve if v_solv is None else (v_solv + ve)
+            e_solv += float(ee)
+
+        e2 = e_j + e_xc + a_sr_s * e_k_full + w_klr_scf * e_k_lr + e_nl + e_solv
         if return_parts:
             return va, vb, e2, {
                 "j": j, "e_j": e_j, "k_lr_a": k_lr_a, "k_lr_b": k_lr_b, "e_k_lr": e_k_lr,
                 "k_full_a": k_full_a, "k_full_b": k_full_b, "e_k_full": e_k_full,
                 "e_sr": e_sr, "v_sr_a": v_sr_a, "v_sr_b": v_sr_b,
                 "e_nl": e_nl, "v_nl_a": v_nl_a, "v_nl_b": v_nl_b,
+                "e_solv": e_solv, "v_solv": v_solv,
             }
         return va, vb, e2
 
@@ -2301,6 +2400,10 @@ class TenXC:
                 e_base += parts["e_nl"]
                 f_rsh_a += parts["v_nl_a"]
                 f_rsh_b += parts["v_nl_b"]
+            if parts.get("v_solv") is not None:
+                e_base += parts["e_solv"]
+                f_rsh_a += parts["v_solv"]
+                f_rsh_b += parts["v_solv"]
             # For Guest-Saunders ROKS, mo_energy holds effective pseudo-Fock eigenvalues, so post-SCF
             # correlation must always use semicanonical spin-orbitals (Knowles et al., CPL 186, 130 (1991)).
             if self.corr_orbitals == "semicanonical" or self.restricted_open:
@@ -2505,6 +2608,9 @@ class TenXC:
             if self.neural_xc_hook is not None:
                 e_base += parts["e_nl"]
                 f_rsh += parts["v_nl"]
+            if parts.get("v_solv") is not None:
+                e_base += parts["e_solv"]
+                f_rsh += parts["v_solv"]
             if self.corr_orbitals == "semicanonical":
                 self.e_c_rse, self.e_c_rse_resum, co, cv, eo, ev = compute_rse_closed_shell(
                     f_rsh, self.mo_coeff, nocc, return_orbitals=True)

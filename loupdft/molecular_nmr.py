@@ -469,7 +469,8 @@ def _pcg(apply_a, b, de, tol, max_cycle, verbose=False):
 def _cphf_refined(apply_a, rhs, de, tol, max_cycle, fit, verbose=False, all_single=False):
     """A u = rhs with single-precision K in the CG steps: the first solution's A u in double precision, the
     corrections' A du from their CG residuals (single precision, errors ~1e-7 |du|). all_single: the first
-    A u in single precision too (K errors ~1e-7 |K u|)."""
+    A u in single precision too (K errors ~1e-7 |K u|). fit may be a single DensityFit or a sequence of them."""
+    fits = list(fit) if isinstance(fit, (list, tuple)) else [fit]
     bn = np.sqrt(np.einsum("xai,xai->x", rhs, rhs))
     nz = bn > 0
     u = np.zeros_like(rhs)
@@ -477,18 +478,22 @@ def _cphf_refined(apply_a, rhs, de, tol, max_cycle, fit, verbose=False, all_sing
     res, its = 1.0, 0
     for outer in range(6):
         inner = max(1e-5, 0.3 * tol / res) if outer else 1e-5
-        fit.set_k_single(True)
+        for fk in fits:
+            fk.set_k_single(True)
         try:
             du, n, r_in = _pcg(apply_a, r, de, min(inner, 0.1), max_cycle, verbose)
         finally:
-            fit.set_k_single(False)
+            for fk in fits:
+                fk.set_k_single(False)
         u, its = u + du, its + n
         if outer == 0 or (not all_single and tol < 1e-9):
-            fit.set_k_single(all_single)
+            for fk in fits:
+                fk.set_k_single(all_single)
             try:
                 r = rhs - apply_a(u)
             finally:
-                fit.set_k_single(False)
+                for fk in fits:
+                    fk.set_k_single(False)
         else:
             r = r_in
         res = float(np.where(nz, np.sqrt(np.einsum("xai,xai->x", r, r)) / np.where(nz, bn, 1.0), 0.0).max())
@@ -522,40 +527,49 @@ def _atom_terms(mol, dmh, keep_h01=True):
     return dia, h01
 
 
+_MGGA_KINDS = frozenset((
+    "r2scan", "sr_r2scan_drpa", "sr_r2scan", "sr_r2scan_ityh_drpa", "sr_r2scan_ityh",
+))
+
+
 def _solve_cphf_spin(mf, Co, Cv, eo, ev, h1, s1, hyb, occ_factor, native, use_cosx, cphf_single, tol, max_cycle,
-                     verbose, xp):
+                     verbose, xp, *, k_fits=None, cur_fit=None, cur_spin=None):
     """Solve magnetic CP-KS for one spin channel (occ_factor = 2.0 for RKS, 1.0 for UKS).
+    Supports global hybrids, range-separated hybrids (k_fits = [(fit, weight), ...]), and
+    Dobson c-mGGA current-density response (cur_fit + cur_spin in {0, 1, 2}).
     Returns (d1 (3, nao, nao), iterations)."""
     nao = Co.shape[0]
     nocc = Co.shape[1]
     if nocc == 0:
         return xp.zeros((3, nao, nao)), 0
-    # In RKS: D^(0) = 2 Co Co^T, F^(1)[D^(1)] = -(hyb/2) K[D^(1)].
-    # In UKS: D_s^(0) = Co Co^T, F_s^(1)[D_s^(1)] = -hyb K[D_s^(1)].
-    k_scale = -0.5 * hyb if occ_factor == 2.0 else -hyb
+    if k_fits is None:
+        k_fits = [(mf.fit, hyb)] if (native and hyb != 0) else []
+    else:
+        k_fits = [(fk, wk) for fk, wk in k_fits if wk != 0.0]
+    k_pref = -0.5 if occ_factor == 2.0 else -1.0
     s1oo = Co.T @ s1 @ Co
     d1oo = -occ_factor * (Co @ s1oo @ Co.T)
     rhs = Cv.T @ h1 @ Co - (Cv.T @ s1 @ Co) * eo[None, None, :]
-    if hyb != 0:
-        if native:
+    if native:
+        for fk, wk in k_fits:
             if use_cosx:
-                mf.fit.set_k_snk_right(Co)
-                mf.fit.set_k_single(cphf_single)
+                fk.set_k_snk_right(Co)
+                fk.set_k_single(cphf_single)
                 try:
-                    # (-occ_factor/2 Co s1oo) Co^T - transpose = -occ_factor Co s1oo Co^T
-                    k1 = mf.fit.get_k_snk_right([-(0.5 * occ_factor) * Co @ s1oo[x] for x in range(3)], anti=True)
+                    k1 = fk.get_k_snk_right([-(0.5 * occ_factor) * Co @ s1oo[x] for x in range(3)], anti=True)
                 finally:
-                    mf.fit.set_k_single(False)
+                    fk.set_k_single(False)
             else:
-                mf.fit.set_k_right(Co)
-                mf.fit.set_k_single(cphf_single)
+                fk.set_k_right(Co)
+                fk.set_k_single(cphf_single)
                 try:
-                    k1 = mf.fit.get_k_right([-occ_factor * Co @ s1oo[x] for x in range(3)])
+                    k1 = fk.get_k_right([-occ_factor * Co @ s1oo[x] for x in range(3)])
                 finally:
-                    mf.fit.set_k_single(False)
-        else:
-            k1 = _get_k(mf, d1oo, xp)
-        rhs = rhs + (Cv.T @ (k_scale * k1) @ Co)
+                    fk.set_k_single(False)
+            rhs = rhs + (Cv.T @ ((k_pref * wk) * k1) @ Co)
+    elif hyb != 0:
+        k1 = _get_k(mf, d1oo, xp)
+        rhs = rhs + (Cv.T @ ((k_pref * hyb) * k1) @ Co)
     rhs = -rhs
     de = ev[:, None] - eo[None, :]
 
@@ -563,24 +577,33 @@ def _solve_cphf_spin(mf, Co, Cv, eo, ev, h1, s1, hyb, occ_factor, native, use_co
         t = (Cv @ u @ Co.T) * occ_factor
         return t - t.transpose(0, 2, 1)
 
-    def k_of_u(u):
-        if not native:
-            return _get_k(mf, d1_of(u), xp)
+    def k_of_u_native(fk, u):
         if use_cosx:
-            return mf.fit.get_k_snk_right([occ_factor * Cv @ u[x] for x in range(3)], anti=True)
-        return mf.fit.get_k_right([occ_factor * Cv @ u[x] for x in range(3)], anti=True)
+            return fk.get_k_snk_right([occ_factor * Cv @ u[x] for x in range(3)], anti=True)
+        return fk.get_k_right([occ_factor * Cv @ u[x] for x in range(3)], anti=True)
+
+    has_current = (cur_fit is not None and cur_spin is not None)
 
     def apply_a(u):
         out = de[None] * u
-        if hyb != 0:
-            out = out + k_scale * (Cv.T @ k_of_u(u) @ Co)
+        if native:
+            for fk, wk in k_fits:
+                out = out + (k_pref * wk) * (Cv.T @ k_of_u_native(fk, u) @ Co)
+            if has_current:
+                vc = cur_fit.vxc_current_kernel(cur_spin, Co, [occ_factor * Cv @ u[x] for x in range(3)])
+                out = out - (Cv.T @ vc @ Co)
+        elif hyb != 0:
+            out = out + (k_pref * hyb) * (Cv.T @ _get_k(mf, d1_of(u), xp) @ Co)
         return out
 
     u = rhs / de[None]
     it = 0
-    if native and hyb != 0 and u.size > 0:
-        u, it = _cphf_refined(apply_a, rhs, de, tol, max_cycle, mf.fit, verbose, all_single=cphf_single)
-    elif hyb != 0 and u.size > 0:
+    if native and k_fits and u.size > 0:
+        u, it = _cphf_refined(apply_a, rhs, de, tol, max_cycle, [fk for fk, _ in k_fits], verbose,
+                              all_single=cphf_single)
+    elif native and has_current and u.size > 0:
+        u, it, _ = _pcg(apply_a, rhs, de, tol, max_cycle, verbose)
+    elif (not native) and hyb != 0 and u.size > 0:
         r = rhs - apply_a(u)
         bn = xp.sqrt(xp.einsum("xai,xai->x", rhs, rhs))
 
@@ -618,38 +641,73 @@ def _solve_cphf_spin(mf, Co, Cv, eo, ev, h1, s1, hyb, occ_factor, native, use_co
     return d1_of(u) + d1oo, it
 
 
-def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False, giao_2e=None):
-    """GIAO orbital NMR shielding tensors (natm, 3, 3) ppm of a converged closed-shell (RKS/RHF/NativeRKS) or
-    open-shell collinear unrestricted (UKS/UHF/NativeUKS) mean field, with full implicit-solvent and
-    electrostatic/polarizable embedding gauge-origin invariance hooks.
+def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False, giao_2e=None,
+                   current_response=None):
+    """GIAO orbital NMR shielding tensors (natm, 3, 3) ppm of a converged closed-shell (RKS/RHF/NativeRKS/TenXC)
+    or open-shell collinear unrestricted (UKS/UHF/NativeUKS/TenXC) mean field, with full meta-GGA, Dobson
+    current-density (c-mGGA), range-separated hybrid (RSH), implicit-solvent, and embedding support.
 
     giao_2e: "exact" (libcint four-centre derivative integrals on the CPU) or "df" (density fitting with the
-    mean field's auxiliary basis, on its device); default "df" for density-fitted mean fields."""
+    mean field's auxiliary basis, on its device); default "df" for density-fitted mean fields.
+    current_response: bool or None (None follows mf.current_response, True for c-r2SCAN/c-r2SCAN0/TenXC)."""
     t_all = time.perf_counter()
     timings = {}
     tol = float(os.environ.get("LOUPDFT_NMR_TOL", 1e-7)) if tol is None else tol
     mol = mf.mol
     mc_arr = mf.mo_coeff
+    is_tenxc = hasattr(mf, "sr_kind") and hasattr(mf, "a_lr_scf") and hasattr(mf, "omega")
+    if is_tenxc:
+        if getattr(mf, "restricted_open", False):
+            raise NotImplementedError("GIAO shielding for TenXC requires closed-shell or unrestricted (UKS) orbitals")
+        mf._ensure_scf_fits()
     is_uks = (getattr(mc_arr, "ndim", 2) == 3) or (isinstance(mc_arr, (tuple, list)) and len(mc_arr) == 2)
     if mol.spin != 0 and not is_uks:
         raise NotImplementedError("GIAO shielding requires restricted (spin=0) or unrestricted (NativeUKS/UKS) mean fields")
-    native = getattr(mf, "fit", None) is not None and hasattr(mf, "x_scale")
-    use_cosx = native and getattr(mf, "k_method", None) == "cosx"
+    native = is_tenxc or (getattr(mf, "fit", None) is not None and hasattr(mf, "x_scale"))
+    use_cosx = (not is_tenxc) and native and getattr(mf, "k_method", None) == "cosx"
     if use_cosx and mf.fit.auto_reason and mf._purpose != "nmr":
         raise ValueError("Automatic SCF memory rescue was not budgeted for GIAO; use shielding(device='native')")
     if giao_2e is None:
         giao_2e = "df" if (native or getattr(mf, "with_df", None) is not None) else "exact"
     xp = _xp(mc_arr[0] if is_uks else mc_arr)
     ni = getattr(mf, "_numint", None)
-    if native:
-        omega, hyb, hf_like = 0.0, mf.hyb, mf.hyb != 0
-        xctype = "HF" if mf.kind is None else ("LDA" if mf.kind == "lda" else "GGA")
+    fit_j = mf.fit_j if is_tenxc else getattr(mf, "fit", None)
+    fit_lr = mf.fit_lr if is_tenxc else None
+    a_lr_sl = 0.0
+    if is_tenxc:
+        omega = float(mf.omega)
+        a_sr = float(mf.a_sr_scf)
+        w_klr = (float(mf.a_lr_scf) - a_sr) if a_sr != 0.0 else float(mf.a_lr_scf)
+        a_lr_sl = 1.0 - float(mf.a_lr_scf)
+        xc_kind = mf.sr_kind
+        x_scale = 1.0 - a_sr
+        c_scale = float(mf.c_sr_scale)
+        hyb = a_sr + w_klr
+        hf_like = (a_sr != 0.0 or w_klr != 0.0)
+        xctype = "MGGA" if xc_kind in _MGGA_KINDS else "GGA"
+        use_current = (True if current_response is None else bool(current_response)) and (xc_kind in _MGGA_KINDS)
+        if use_current and a_lr_sl != 0.0:
+            raise NotImplementedError("Dobson c-mGGA current response for TenXC requires a_lr_scf == 1.0")
+    elif native:
+        omega, hyb, a_sr, w_klr, hf_like = 0.0, mf.hyb, mf.hyb, 0.0, mf.hyb != 0
+        xc_kind, x_scale, c_scale = mf.kind, mf.x_scale, mf.c_scale
+        if xc_kind is None:
+            xctype = "HF"
+        elif xc_kind == "lda":
+            xctype = "LDA"
+        elif xc_kind in _MGGA_KINDS:
+            xctype = "MGGA"
+        else:
+            xctype = "GGA"
+        use_current = (bool(getattr(mf, "current_response", False)) if current_response is None
+                       else bool(current_response)) and (xc_kind in _MGGA_KINDS)
     elif ni is None:
-        omega, hyb, xctype, hf_like = 0.0, 1.0, "HF", True
+        omega, hyb, a_sr, w_klr, xctype, hf_like, use_current = 0.0, 1.0, 1.0, 0.0, "HF", True, False
     else:
         omega, _, hyb = ni.rsh_and_hybrid_coeff(mf.xc, spin=1 if is_uks else mol.spin)
         if omega != 0:
             raise NotImplementedError("range-separated hybrids")
+        a_sr, w_klr, use_current = hyb, 0.0, False
         xctype = ni._xc_type(mf.xc)
         hf_like = ni.libxc.is_hybrid_xc(mf.xc) if hasattr(ni, "libxc") else hyb != 0
 
@@ -697,12 +755,34 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
     timings["int1e"] = time.perf_counter() - t0
 
     cphf_single = os.environ.get("LOUPDFT_CPHF_F32", "1") != "0"
+    k_fits_native = []
+    if native:
+        if a_sr != 0.0:
+            k_fits_native.append((fit_j, a_sr))
+        if w_klr != 0.0 and fit_lr is not None:
+            k_fits_native.append((fit_lr, w_klr))
 
     if is_uks:
         if xctype != "HF":
             if native:
                 t1 = time.perf_counter()
-                vxc1_a, vxc1_b = mf.fit.vxc_giao_uks(Co_s[0], Co_s[1], mf.kind, mf.x_scale, mf.c_scale)
+                vxc1_a, vxc1_b = fit_j.vxc_giao_uks(Co_s[0], Co_s[1], xc_kind, x_scale, c_scale, omega=omega)
+                if is_tenxc and a_lr_sl != 0.0:
+                    full_kind = "r2scan" if mf.sr_x in ("r2scan", "r2scan_ityh") else "pbe"
+                    fa1, fb1 = fit_j.vxc_giao_uks(Co_s[0], Co_s[1], full_kind, 1.0, 0.0, omega=0.0)
+                    sa1, sb1 = fit_j.vxc_giao_uks(Co_s[0], Co_s[1], xc_kind, 1.0, 0.0, omega=omega)
+                    vxc1_a = vxc1_a + a_lr_sl * (fa1 - sa1)
+                    vxc1_b = vxc1_b + a_lr_sl * (fb1 - sb1)
+                if use_current:
+                    s1oo_a = Co_s[0].T @ s1 @ Co_s[0] if Co_s[0].shape[1] > 0 else None
+                    s1oo_b = Co_s[1].T @ s1 @ Co_s[1] if Co_s[1].shape[1] > 0 else None
+                    la = [-0.5 * Co_s[0] @ s1oo_a[x] for x in range(3)] if s1oo_a is not None else None
+                    lb = [-0.5 * Co_s[1] @ s1oo_b[x] for x in range(3)] if s1oo_b is not None else None
+                    vca, vcb = fit_j.vxc_giao_current_rhs_uks(
+                        Co_s[0], Co_s[1], xc_kind, x_scale, c_scale, omega=omega, l_oo_a=la, l_oo_b=lb,
+                    )
+                    vxc1_a = vxc1_a + vca
+                    vxc1_b = vxc1_b + vcb
                 timings["vxc_giao"] = time.perf_counter() - t1
             else:
                 vxc1_a, vxc1_b = vxc_giao_uks(mf, (dm_a, dm_b), timings=timings)
@@ -711,15 +791,26 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
             timings["vxc_giao"] = 0.0
         if native and giao_2e == "df":
             t1 = time.perf_counter()
-            need_ka = hyb != 0 and Co_s[0].shape[1] > 0
-            vj_tot, vk_a2 = mf.fit.giao_jk(Co_s[0], dm=dm_tot, c_ext_far=c_ext_far, need_j=True, need_k=need_ka)
-            vk_a = 0.5 * vk_a2 if vk_a2 is not None else None
-            if hyb != 0 and Co_s[1].shape[1] > 0:
-                _, vk_b2 = mf.fit.giao_jk(Co_s[1], dm=None, need_j=False, need_k=True)
-                vk_b = 0.5 * vk_b2
+            need_ka_j = (a_sr != 0.0) and Co_s[0].shape[1] > 0
+            vj_tot, vk_j_a2 = fit_j.giao_jk(Co_s[0], dm=dm_tot, c_ext_far=c_ext_far, need_j=True, need_k=need_ka_j)
+            vk_a = (a_sr * 0.5 * vk_j_a2) if vk_j_a2 is not None else 0.0
+            if a_sr != 0.0 and Co_s[1].shape[1] > 0:
+                _, vk_j_b2 = fit_j.giao_jk(Co_s[1], dm=None, need_j=False, need_k=True)
+                vk_b = a_sr * 0.5 * vk_j_b2
             else:
-                vk_b = None
+                vk_b = 0.0
+            if w_klr != 0.0 and fit_lr is not None:
+                if Co_s[0].shape[1] > 0:
+                    _, vk_lr_a2 = fit_lr.giao_jk(Co_s[0], dm=None, need_j=False, need_k=True)
+                    vk_a = vk_a + w_klr * 0.5 * vk_lr_a2
+                if Co_s[1].shape[1] > 0:
+                    _, vk_lr_b2 = fit_lr.giao_jk(Co_s[1], dm=None, need_j=False, need_k=True)
+                    vk_b = vk_b + w_klr * 0.5 * vk_lr_b2
             timings["jk_giao"] = time.perf_counter() - t1
+            h1_s = [
+                h1_1e + vxc1_a + xp.asarray(vj_tot) - vk_a,
+                h1_1e + vxc1_b + xp.asarray(vj_tot) - vk_b,
+            ]
         elif giao_2e == "df":
             vj_tot, vk_a2 = jk_giao_df(mol, _auxmol(mf), dm_tot, Co_s[0], timings=timings, c_ext_far=c_ext_far)
             vk_a = 0.5 * vk_a2 if Co_s[0].shape[1] > 0 else None
@@ -728,6 +819,10 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
                 vk_b = 0.5 * vk_b2
             else:
                 vk_b = None
+            h1_s = [
+                h1_1e + vxc1_a + xp.asarray(vj_tot) - (hyb * xp.asarray(vk_a) if (hyb != 0 and vk_a is not None) else 0.0),
+                h1_1e + vxc1_b + xp.asarray(vj_tot) - (hyb * xp.asarray(vk_b) if (hyb != 0 and vk_b is not None) else 0.0),
+            ]
         else:
             vj_tot, _ = jk_giao(mol, dm_tot, timings)
             if hyb != 0:
@@ -735,10 +830,10 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
                 vk_b = jk_giao(mol, dm_b)[1] if Co_s[1].shape[1] > 0 else None
             else:
                 vk_a = vk_b = None
-        h1_s = [
-            h1_1e + vxc1_a + xp.asarray(vj_tot) - (hyb * xp.asarray(vk_a) if (hyb != 0 and vk_a is not None) else 0.0),
-            h1_1e + vxc1_b + xp.asarray(vj_tot) - (hyb * xp.asarray(vk_b) if (hyb != 0 and vk_b is not None) else 0.0),
-        ]
+            h1_s = [
+                h1_1e + vxc1_a + xp.asarray(vj_tot) - (hyb * xp.asarray(vk_a) if (hyb != 0 and vk_a is not None) else 0.0),
+                h1_1e + vxc1_b + xp.asarray(vj_tot) - (hyb * xp.asarray(vk_b) if (hyb != 0 and vk_b is not None) else 0.0),
+            ]
         # Solve larger occupied space first so GtoDf::reserve_exchange_right allocates sufficient capacity.
         t0 = time.perf_counter()
         order = (0, 1) if Co_s[0].shape[1] >= Co_s[1].shape[1] else (1, 0)
@@ -748,6 +843,9 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
             d1_s[s], it_s = _solve_cphf_spin(
                 mf, Co_s[s], Cv_s[s], eo_s[s], ev_s[s], h1_s[s], s1, hyb, 1.0,
                 native, use_cosx, cphf_single, tol, max_cycle, verbose, xp,
+                k_fits=k_fits_native if native else None,
+                cur_fit=fit_j if use_current else None,
+                cur_spin=(s + 1) if use_current else None,
             )
             it += it_s
         timings["cphf"] = time.perf_counter() - t0
@@ -758,7 +856,20 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
         if xctype != "HF":
             if native:
                 t1 = time.perf_counter()
-                h1 = h1 + mf.fit.vxc_giao(None, mf.kind, mf.x_scale, mf.c_scale, factors=np.sqrt(2.0) * Co)
+                X_rks = np.sqrt(2.0) * Co
+                vxc1 = fit_j.vxc_giao(None, xc_kind, x_scale, c_scale, factors=X_rks, omega=omega)
+                if is_tenxc and a_lr_sl != 0.0:
+                    full_kind = "r2scan" if mf.sr_x in ("r2scan", "r2scan_ityh") else "pbe"
+                    f1 = fit_j.vxc_giao(None, full_kind, 1.0, 0.0, factors=X_rks, omega=0.0)
+                    s1_xc = fit_j.vxc_giao(None, xc_kind, 1.0, 0.0, factors=X_rks, omega=omega)
+                    vxc1 = vxc1 + a_lr_sl * (f1 - s1_xc)
+                if use_current:
+                    s1oo = Co.T @ s1 @ Co
+                    l_oo = [-0.5 * X_rks @ s1oo[x] for x in range(3)]
+                    vxc1 = vxc1 + fit_j.vxc_giao_current_rhs(
+                        X_rks, xc_kind, x_scale, c_scale, omega=omega, l_oo=l_oo,
+                    )
+                h1 = h1 + vxc1
                 timings["vxc_giao"] = time.perf_counter() - t1
             else:
                 h1 = h1 + vxc_giao(mf, dm_tot, timings=timings)
@@ -767,20 +878,32 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
         if native and giao_2e == "df":
             # The field derivative uses the chosen dense/local fit, not COSX quadrature.
             t1 = time.perf_counter()
-            vj, vk = mf.fit.giao_jk(Co, c_ext_far=c_ext_far, need_j=True, need_k=(hyb != 0))
+            vj, vk_j = fit_j.giao_jk(Co, c_ext_far=c_ext_far, need_j=True, need_k=(a_sr != 0.0))
+            h1 = h1 + xp.asarray(vj)
+            if a_sr != 0.0 and vk_j is not None:
+                h1 = h1 - 0.5 * a_sr * xp.asarray(vk_j)
+            if w_klr != 0.0 and fit_lr is not None:
+                _, vk_lr = fit_lr.giao_jk(Co, dm=None, need_j=False, need_k=True)
+                h1 = h1 - 0.5 * w_klr * xp.asarray(vk_lr)
             timings["jk_giao"] = time.perf_counter() - t1
         elif giao_2e == "df":
             vj, vk = jk_giao_df(mol, _auxmol(mf), dm_tot, Co, timings=timings, c_ext_far=c_ext_far)
+            h1 = h1 + xp.asarray(vj)
+            if hyb != 0 and vk is not None:
+                h1 = h1 - 0.5 * hyb * xp.asarray(vk)
         else:
             vj, vk = jk_giao(mol, dm_tot, timings)
-        h1 = h1 + xp.asarray(vj)
-        if hyb != 0 and vk is not None:
-            h1 = h1 - 0.5 * hyb * xp.asarray(vk)
+            h1 = h1 + xp.asarray(vj)
+            if hyb != 0 and vk is not None:
+                h1 = h1 - 0.5 * hyb * xp.asarray(vk)
 
         t0 = time.perf_counter()
         d1, it = _solve_cphf_spin(
             mf, Co, Cv, eo, ev, h1, s1, hyb, 2.0,
             native, use_cosx, cphf_single, tol, max_cycle, verbose, xp,
+            k_fits=k_fits_native if native else None,
+            cur_fit=fit_j if use_current else None,
+            cur_spin=0 if use_current else None,
         )
         timings["cphf"] = time.perf_counter() - t0
         timings["cphf_iterations"] = it
@@ -1020,6 +1143,23 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
             import warnings
             warnings.warn("near-linearly-dependent basis: even-tempered auxiliary basis instead of " + str(auxbasis))
             auxbasis = "etb"
+        key_xc = xc.lower().replace(" ", "")
+        if key_xc in ("tenxc", "c-tenxc", "tenxc-nocurrent", "tenxc_v4", "c-tenxc_v4"):
+            from .tenxc import TenXC
+            cur_resp = (key_xc != "tenxc-nocurrent")
+            opts = dict(conv_tol=conv_tol, conv_tol_grad=1e-7)
+            opts.update(scf_options or {})
+            mf = TenXC.v4(mol, auxbasis=auxbasis, grid_level=grid_level, solvent=solvent,
+                          embedding=embedding, **opts)
+            mf.kernel()
+            if not mf.converged:
+                raise RuntimeError(f"TenXC SCF did not converge in {mf.cycles} cycles")
+            if mol.spin != 0 and temperature is not None:
+                sigma = pnmr_shielding(mf, temperature=temperature, current_response=cur_resp)["sigma_total"]
+            else:
+                sigma = giao_shielding(mf, current_response=cur_resp)
+            iso = np.trace(sigma, axis1=1, axis2=2) / 3
+            return (sigma, iso, mf) if return_mf else (sigma, iso)
         coarse = max(grid_level - 3, 0) if grid_level > 0 else None
         opts = dict(conv_tol=conv_tol, conv_tol_grad=1e-7, coarse_grid_level=coarse, coarse_switch=1e-2,
                     single_switch=1e-4)
