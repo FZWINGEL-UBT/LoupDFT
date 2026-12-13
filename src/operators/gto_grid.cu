@@ -563,20 +563,12 @@ void GtoGrid::gather_rows(int c, const double* x, int ncol, T* xsub) {
 }
 
 template <class T>
-void GtoGrid::density(int c, const GtoXc& xc, const double* phi, const double* x, const double* y, int ncol,
-                      T* xs, T* px, T* py, double* pv, double* ew, double* nw, float* mat, PhaseTimer* pt,
+void GtoGrid::density(int c, const GtoXc& xc, const T* phi, const double* x, const double* y, int ncol,
+                      T* xs, T* px, T* py, double* pv, double* ew, double* nw, PhaseTimer* pt,
                       const double* base, double* rg) {
   const int n = chunks_[c].n, na = chunks_[c].na;
   const int ld = 4 * n;
   if constexpr (std::is_same_v<T, float>) {
-    // Projection scratch is live before ao() checks its loans. If any
-    // later call reclaimed this one, keep using that same scratch.
-    const bool cached = c < projection_chunks_ && dev_.arena().valid(projection_tail_);
-    if (cached) mat = static_cast<float*>(projection_tail_.data) + phi_off_[c];
-    if (!cached || phi_ok_[c] != 2) {
-      parallel_for(dev_, i64(ld) * na, [=] __device__(i64 i) { mat[i] = static_cast<float>(phi[i]); });
-      if (cached) phi_ok_[c] = 2;
-    }
     // For incremental XC both the difference and sum project through
     // the same AO matrix. Gather and multiply the two panels together.
     const int cols = x == y ? ncol : 2 * ncol;
@@ -586,7 +578,7 @@ void GtoGrid::density(int c, const GtoXc& xc, const double* phi, const double* x
       xs[i] = static_cast<float>(q < ncol ? x[ao[r] + nao * q] : y[ao[r] + nao * (q - ncol)]);
     });
     if (pt) pt->mark("dens_gather");
-    gemm_batched(dev_, 'N', 'N', ld, cols, na, 1.0f, mat, ld, 0, xs, na, 0, 0.0f, px, ld, 0, 1);
+    gemm_batched(dev_, 'N', 'N', ld, cols, na, 1.0f, phi, ld, 0, xs, na, 0, 0.0f, px, ld, 0, 1);
     if (pt) pt->mark("dens_gemm");
   } else {
     for (int side = 0; side < (y != x ? 2 : 1); ++side) {
@@ -602,7 +594,7 @@ void GtoGrid::density(int c, const GtoXc& xc, const double* phi, const double* x
 
 // The analytic gradient calls the double specialization from gto_grid_grad.cu.
 template void GtoGrid::density<double>(int, const GtoXc&, const double*, const double*, const double*, int,
-                                       double*, double*, double*, double*, double*, double*, float*, PhaseTimer*,
+                                       double*, double*, double*, double*, double*, double*, PhaseTimer*,
                                        const double*, double*);
 
 template <class T>
@@ -647,7 +639,7 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
   double* acc = ar.alloc_zero<double>(static_cast<i64>(nao) * nao);
   LDFT_REQUIRE(mode < 2 || ref_kind_ == xc.kind, "gto: incremental XC without a matching reference");
   if (mode == 1) ref_kind_ = xc.kind;
-  float* phif = single ? ar.alloc<float>(static_cast<i64>(nb) * nm) : nullptr;
+  const bool project_float = single_ || mode == 3;
   float* wf = single ? ar.alloc<float>(static_cast<i64>(nb) * nm) : nullptr;
   float* subf = single ? ar.alloc<float>(static_cast<i64>(nm) * nm) : nullptr;
   const bool mgga = is_gto_mgga(xc.kind);
@@ -666,30 +658,39 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
     pt.mark("other");
     const i64 r0 = 5LL * chunks_[c].p0;
     double* pv = mode == 1 ? pv_ref_ + r0 : pv_s;
-    // Keep GEMM results in their native format until read by the FP64
-    // density kernel. Mode 2 still requires the full double density.
-    auto project = [&]<class T>() {
+    // The projected panel already contains the values and all three
+    // derivatives needed by the potential products. Mode 2 projects in
+    // double, so only that mode needs a separate compact FP32 panel.
+    ArenaScope chunk(ar);
+    const int ldf = project_float ? static_cast<int>(ld) : n;
+    float* phif = single ? ar.alloc<float>(i64(ldf) * na) : nullptr;
+    const double* phi;
+    {
+      // Take all scratch before acquiring either potentially borrowed panel.
       ArenaScope tmp(ar);
       const i64 cols = xf == yf ? ncol : 2LL * ncol;
-      T* xs;
-      if constexpr (std::is_same_v<T, float>) {
-        // The FP32 potential product does not need phif until after density.
-        xs = cols * na <= i64(nb) * nm ? phif : ar.alloc<float>(cols * na);
+      double* rg = mode == 1 ? rg_ref_ + r0 : nullptr;
+      if (project_float) {
+        float* xs = cols * na <= i64(nb) * nm ? wf : ar.alloc<float>(cols * na);
+        float* px = ar.alloc<float>(ld * cols);
+        phi = ao(c, phi_s, fixed_workspace, cache_floor);
+        pt.mark("eval_ao");
+        const bool cached = c < projection_chunks_ && ar.valid(projection_tail_);
+        if (cached) phif = static_cast<float*>(projection_tail_.data) + phi_off_[c];
+        if (!cached || phi_ok_[c] != 2) {
+          parallel_for(dev_, ld * na, [=] __device__(i64 i) { phif[i] = static_cast<float>(phi[i]); });
+          if (cached) phi_ok_[c] = 2;
+        }
+        density(c, xc, phif, xf, yf, ncol, xs, px, xf == yf ? px : px + ld * ncol, pv, ew, nw, &pt,
+                mode == 3 ? rg_ref_ + r0 : nullptr, rg);
       } else {
-        xs = ar.alloc<double>(i64(na) * ncol);
+        double* xs = ar.alloc<double>(i64(na) * ncol);
+        double* px = ar.alloc<double>(ld * cols);
+        phi = ao(c, phi_s, fixed_workspace, cache_floor);
+        pt.mark("eval_ao");
+        density(c, xc, phi, xf, yf, ncol, xs, px, xf == yf ? px : px + ld * ncol, pv, ew, nw, &pt, nullptr, rg);
       }
-      T* px = ar.alloc<T>(ld * cols);
-      T* py = yf != xf ? px + ld * ncol : px;
-      // Take all projection scratch before acquiring a potentially borrowed Phi.
-      float* mat = nullptr;
-      if constexpr (std::is_same_v<T, float>) mat = ar.alloc<float>(ld * na);
-      const double* phi = ao(c, phi_s, fixed_workspace, cache_floor);
-      pt.mark("eval_ao");
-      density(c, xc, phi, xf, yf, ncol, xs, px, py, pv, ew, nw, mat, &pt,
-              mode == 3 ? rg_ref_ + r0 : nullptr, mode == 1 ? rg_ref_ + r0 : nullptr);
-      return phi;
-    };
-    const double* phi = single_ || mode == 3 ? project.operator()<float>() : project.operator()<double>();
+    }
     pt.mark("density");
     if (mode >= 2) {
       double* pp = pv;
@@ -704,7 +705,7 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
       const double weight = 0.5 * vv[g] * pm[g] + vv[n + g] * pm[n + g] + vv[2 * n + g] * pm[2 * n + g] +
                             vv[3 * n + g] * pm[3 * n + g];
       if (single) {
-        phif[i] = static_cast<float>(pm[g]);
+        if (!project_float) phif[i] = static_cast<float>(pm[g]);
         wf[i] = static_cast<float>(weight);
       } else {
         ww[i] = weight;
@@ -712,18 +713,17 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
     });
     pt.mark("w");
     if (single) {
-      float* pf = phif;
-      float* wff = wf;
-      gemm_batched(dev_, 'T', 'N', na, na, n, 1.0f, phif, n, 0, wf, n, 0, 0.0f, subf, na, 0, 1);
+      gemm_batched(dev_, 'T', 'N', na, na, n, 1.0f, phif, ldf, 0, wf, n, 0, 0.0f, subf, na, 0, 1);
       if (mgga) {
         for (int a = 1; a <= 3; ++a) {
           const i64 off = static_cast<i64>(a) * n;
+          float* pf = project_float ? phif + off : phif;
           matrix_for(dev_, n, na, [=] __device__(i64 g, i64 m, i64 i) {
             const double pg = ph[m * ld + off + g];
-            pf[i] = static_cast<float>(pg);
-            wff[i] = static_cast<float>(vv[4LL * n + g] * pg);
+            if (!project_float) pf[i] = static_cast<float>(pg);
+            wf[i] = static_cast<float>(vv[4LL * n + g] * pg);
           });
-          gemm_batched(dev_, 'T', 'N', na, na, n, 1.0f, phif, n, 0, wf, n, 0, 1.0f, subf, na, 0, 1);
+          gemm_batched(dev_, 'T', 'N', na, na, n, 1.0f, pf, ldf, 0, wf, n, 0, 1.0f, subf, na, 0, 1);
         }
       }
     } else {
@@ -841,7 +841,7 @@ void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int 
     pt.mark("other");
     const double* phi = ao(c, phi_s, fixed_workspace);
     pt.mark("eval_ao");
-    density(c, xc, phi, xf, yf, ncol, xs, px, py, pv, ew, nw, nullptr, &pt);
+    density(c, xc, phi, xf, yf, ncol, xs, px, py, pv, ew, nw, &pt);
     pt.mark("density");
     const double* ph = phi;
     const double* vv = pv;

@@ -5355,6 +5355,41 @@ SCF/CG counts, cross-count maxima and independent response residuals
 were unchanged from §15.39. Physical NCCL and peer checks passed 43 each.
 The latest four-card times are 75 and 18 ms short of 90% efficiency.
 
+### 15.41. Weight consecutive points together and reuse potential inputs (13 Dec 2026)
+
+The native Becke partition now groups consecutive points for each atom.
+A warp can normalize multiple points, still multiplying and summing in
+atom order. The mixed-precision potential products read the value and
+derivative rows of the FP32 density input directly. Weighting still uses
+FP64 orbitals. A double density with a single-precision potential still
+uses a compact conversion. No precision, quadrature or cutoff change.
+
+On RTX 4000 Ada the one-card partition of the actual fine grids took
+152 → 79 ms (Ala4, 511,216 points) and 845 → 583 ms (Ala8, 988,728).
+Both improvements repeated in reverse order. Weights matched exactly
+on one and three logical ranks over 16 atom counts from 1 through 128,
+including partial tiles, invalid owners and multiple transfer batches.
+With two logical ranks on one card and the same orbital bases and grids,
+repeated single / incremental PBE calls improved by 2.7–2.8 / 1.9–2.0 ms
+and 3.1–3.9 / 3.5–3.6 ms respectively. Smaller alanine cases were mixed.
+PBE and r²SCAN, including the double reference, both incremental modes
+and cache pressure, matched exactly in the paired controls.
+
+`e7069dc` → both changes, A100 SXM4 80 GB, same protocol as §15.40:
+
+| System | Four-card Becke calls (ms) | 1 GPU (s) | 2 GPUs after (s) | 4 GPUs (s) | 2 / 4 vs faster new single |
+|---|---:|---:|---:|---:|---:|
+| Ala4 | 5.34 → 3.40 | 3.910 → 3.912 | 2.069 | 1.135 → 1.158 | 1.89× / 3.38× |
+| Ala8 | 16.40 → 13.43 | 8.418 → 8.414 | 4.319 | 2.309 → 2.308 | 1.95× / 3.64× |
+
+No A100 whole-workflow speedup established. Ala4's median rank creation
+went from 21 to 44 ms, with a 94 ms maximum. Every FP32 projection had
+a matching strided potential product. Repeated fine SCF changed by less
+than 1 ms on four cards in both systems. Allocation totals, energies and
+all shielding components matched at fixed GPU count. The independent
+CPHF residuals remained below 1.48e-8 and 4.14e-9; physical NCCL and
+peer suites passed 43 each. Ala4 still needs 72 ms for 90% efficiency.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

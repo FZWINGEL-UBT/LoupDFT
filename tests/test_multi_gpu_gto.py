@@ -366,6 +366,26 @@ def test_prepared_grid_becke_weights_and_order(gpus, monkeypatch):
         np.testing.assert_allclose(a, b, atol=1e-11, rtol=1e-11)
 
 
+@pytest.mark.parametrize("natm", [17, 43, 128])
+def test_becke_partial_point_tiles(natm):
+    from loupdft.gto_scf import _build_distributed_grid
+
+    # Asymmetric radii, no trailing padding, uneven point counts across ranks.
+    mol = gto.M(atom=[("O" if i % 3 else "He", (2 * (i % 7), 2 * (i // 7 % 5), 2 * (i // 35)))
+                      for i in range(natm)], basis="sto-3g", verbose=0)
+    ref, grid = dft.gen_grid.Grids(mol), dft.gen_grid.Grids(mol)
+    ref.atom_grid = grid.atom_grid = (4, 14)
+    ref.prune = grid.prune = None
+    ref.alignment = grid.alignment = 1
+    ref.build()
+    plan = _build_distributed_grid(grid, 3)
+    if plan is None:
+        pytest.skip("PySCF manages the permutation on this version")
+    fit = DensityFit(mol, mol, gpus=G3)
+    fit._finish_grid(grid, plan, install=False)
+    np.testing.assert_allclose(grid.weights, ref.weights, atol=1e-12, rtol=2e-12)
+
+
 @pytest.mark.parametrize("gpus", [[0], G2])
 def test_exchange_cache_reclaimed_by_right_factor(gpus, monkeypatch):
     # A full-width right factor overlaps the last cached panels, but its

@@ -34,13 +34,15 @@ __device__ inline void becke_s(double nu, double& s, double& ds) {
   ds = -0.5 * 27.0 / 8.0 * (1.0 - p2 * p2) * (1.0 - p1 * p1) * (1.0 - p0 * p0);
 }
 
-// One thread per atom of a point. Share distances and evaluate the same
-// three Becke polynomials as the derivative, without a natm x ngrid array.
+// Adjacent lanes share an atom and process consecutive points. This keeps
+// the serial, atom-ordered normalization in a few warps, not one lane per
+// warp. Each point still multiplies the same factors in the same order.
+constexpr int kWeightThreads = 512;
 __global__ void weight_kernel(int n, int natm, const double* atoms, const double* inv, const double* radii,
                               const double* pts, const int* owner, double* weights) {
-  __shared__ double dist[kBeckeThreads], part[kBeckeThreads];
-  const int t = threadIdx.x, b = t % natm, first = t - b;
-  const int i = blockIdx.x * (blockDim.x / natm) + t / natm;
+  __shared__ double dist[kWeightThreads], part[kWeightThreads];
+  const int lane = threadIdx.x, b = threadIdx.y, stride = blockDim.x;
+  const int i = blockIdx.x * stride + lane, t = b * stride + lane;
   if (i < n) {
     const double x = pts[4LL * i] - atoms[3 * b], y = pts[4LL * i + 1] - atoms[3 * b + 1],
                  z = pts[4LL * i + 2] - atoms[3 * b + 2];
@@ -48,22 +50,23 @@ __global__ void weight_kernel(int n, int natm, const double* atoms, const double
   }
   __syncthreads();
   if (i < n) {
+    const double db = dist[t];
     double p = 1.0;
+#pragma unroll 4
     for (int c = 0; c < natm; ++c) {
-      if (b == c) continue;
-      const double mu = (dist[t] - dist[first + c]) * inv[c * natm + b];
+      const double mu = (db - dist[c * stride + lane]) * inv[c * natm + b];
       double s, ds;
       becke_s(mu + radii[c * natm + b] * (1.0 - mu * mu), s, ds);
-      p *= s;
+      p *= b == c ? 1.0 : s;
     }
     part[t] = p;
   }
   __syncthreads();
   if (i < n && b == 0) {
     double z = 0.0;
-    for (int c = 0; c < natm; ++c) z += part[first + c];
+    for (int c = 0; c < natm; ++c) z += part[c * stride + lane];
     const int a = owner[i];
-    weights[i] = a < 0 || a >= natm ? 0.0 : pts[4LL * i + 3] * part[first + a] / z;
+    weights[i] = a < 0 || a >= natm ? 0.0 : pts[4LL * i + 3] * part[a * stride + lane] / z;
   }
 }
 
@@ -259,12 +262,13 @@ void becke_weights(Device& dev, int natm, const double* atoms, const double* rad
   double* pts = ar.alloc<double>(4 * batch);
   int* ow = ar.alloc<int>(batch);
   double* w = ar.alloc<double>(batch);
-  const int per = kBeckeThreads / natm;
+  int per = 32;
+  while (per * natm > kWeightThreads) per /= 2;
   for (int i = 0; i < n; i += batch) {
     const int count = std::min(n - i, batch);
     dev.upload(pts, points + 4LL * i, 4 * count * sizeof(double));
     dev.upload(ow, owner + i, count * sizeof(int));
-    weight_kernel<<<(count + per - 1) / per, per * natm, 0, dev.stream()>>>(count, natm, r, rinv, ra, pts, ow, w);
+    weight_kernel<<<(count + per - 1) / per, dim3(per, natm), 0, dev.stream()>>>(count, natm, r, rinv, ra, pts, ow, w);
     LDFT_CUDA(gpuGetLastError());
     dev.download(weights + i, w, count * sizeof(double));
   }
@@ -315,7 +319,7 @@ double GtoGrid::xc_grad(const GtoXc& xc, const double* xf, int ncol, int natm, c
     if (na == 0) continue;
     const i64 ld = 4LL * n;
     eval_ao2(c, phi, hes);
-    density(c, xc, phi, xf, xf, ncol, xs, px, px, pv, ew, nw, nullptr);
+    density(c, xc, phi, xf, xf, ncol, xs, px, px, pv, ew, nw);
     // Q = (Phi X) X_act^T: 4 n x na
     gemm_f64(dev_, 'N', 'T', static_cast<int>(ld), na, ncol, 1.0, px, static_cast<int>(ld), xs, na, 0.0, qq,
              static_cast<int>(ld));
