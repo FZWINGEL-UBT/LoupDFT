@@ -5193,6 +5193,49 @@ losing in both orders on Ala8. One-card Ala8 also regressed. At fixed
 card count the converged energies and every shielding component matched
 exactly on both peptides. No A100 speedup is claimed for this change.
 
+### 15.37. Check the CPHF equation after prediction (13 Dec 2026)
+
+On four A100s, the CG estimate after refinement was below 1e-7 but
+reapplying exchange in FP64 to the returned solution gave **6.62e-7**
+on Ala4 and **2.54e-7** on Ala8. A small recurrence residual was not
+a reliable measure of the original equation after projecting FP32
+exchange into the virtual space.
+
+Stop the TF32 predictor at 1e-4 rather than 1e-5 and recompute the
+residual once in FP64 on fast-double GPUs. The FP32 corrections, their
+inner stopping criterion, and the final 1e-7 criterion are unchanged.
+Both peptides used five predictor steps instead of six, then four
+corrections. With the identical right-hand side for each independent
+check, the largest relative residual over all field axes fell to
+**1.54e-8** and **4.29e-9**, respectively. These checks ran after timing.
+This tests the linear system, not the physical accuracy of PBE0.
+
+Against `195d39e`, warm A100 SXM4 80 GB, dense PBE0, fresh fit and
+grids. One GPU ABBA, four GPUs ABBA then BAAB, two runs of the new
+build on two GPUs. Medians in seconds; speedup uses the faster new
+single-GPU run.
+
+| Molecule | 1 GPU | 2 GPUs | 4 GPUs | Speedup 2 / 4 | CPHF on 4, before → after |
+|---|---:|---:|---:|---:|---:|
+| Ala4/pcSseg-2 | 3.956 | 2.119 | 1.173 | 1.87× / 3.37× | 0.224 → 0.221 |
+| Ala8/pcSseg-1 | 8.464 | 4.376 | 2.334 | 1.93× / 3.63× | 0.702 → 0.671 |
+
+Ala8 full wall fell from 8.569 and 2.375 s on one and four cards.
+Ala4 gained accuracy, not overall speed: previously 3.923 and 1.168 s.
+The entire response scaled 3.70× / 3.81×, while setup scaled only
+2.28× / 2.38×. At fixed GPU count energies and diamagnetic terms matched
+exactly; the largest change in any shielding component was 0.000188 ppm.
+Across GPU counts the new build differed by at most 7.28e-11 Ha,
+0.000663 ppm isotropic and 0.001489 ppm per tensor component.
+
+On Ada the default retains FP32 replacement: a separate FP64 check
+of the solution found up to 8.31e-7 on Ala4 and 1.46e-7 on Ala8.
+With `LOUPDFT_CPHF_F32=0` and `LOUPDFT_CPHF_TF32=1`, the corresponding
+solver checks were below 1.49e-8 and 4.47e-9. A second TF32 correction
+followed by another explicit check was slower. A blocked triangular
+inverse also failed the Ala8 energy comparison (6.32e-10 Ha against
+a 1e-10 limit) despite small two-sided matrix residuals. Neither is used.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

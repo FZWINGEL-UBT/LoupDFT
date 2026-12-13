@@ -225,12 +225,12 @@ host iterations, or `1` to request device iterations independently of SCF.
 Check `parts["timings"]["cphf_gpu"]` from `giao_shielding(mf, return_parts=True)`.
 
 On four A100 SXM4 80 GB GPUs, dense PBE0 shielding took 1.17 s for
-Ala4/pcSseg-2 and 2.37 s for Ala8/pcSseg-1. Compared with the faster
-of two single-GPU runs, speedups were 1.88× and 1.92× on two cards,
-3.39× and 3.62× on four. Each calculation builds a fresh fit and grids
+Ala4/pcSseg-2 and 2.33 s for Ala8/pcSseg-1. Compared with the faster
+of two single-GPU runs, speedups were 1.87× and 1.93× on two cards,
+3.37× and 3.63× on four. Each calculation builds a fresh fit and grids
 and runs SCF through the final shielding tensor in a warm process.
 First-use device and communicator costs are extra. See `PLAN.md`
-§§15.21–35 for medians, accuracy and the effect of memory capacity.
+§§15.21–37 for medians, accuracy and the effect of memory capacity.
 
 The FP32 exchange and grid orbital caches use otherwise idle workspace
 when possible. This avoided separate allocations totaling 9.08 and
@@ -253,6 +253,13 @@ a large first coarse step before the DIIS history has a second sample.
 SCF stage; `LOUPDFT_CPHF_TF32=0` disables it for the response. Neither
 changes the convergence thresholds. Set `LOUPDFT_GTO_RECYCLE=0` to request
 full diagonalization at every step instead of guarded occupied solves.
+
+The response solver recomputes the residual after the TF32 predictor.
+On GPUs with fast double precision it uses FP64 for that exchange. On
+slow-FP64 GPUs the default FP32 exchange can leave a larger residual
+than the CG estimate. Use `LOUPDFT_CPHF_F32=0` for FP64 exchange in
+the right-hand side and residual, and `LOUPDFT_CPHF_TF32=1` alongside
+it to keep the TF32 predictor on supported NVIDIA GPUs.
 
 Set `LOUPDFT_NCCL=1` to require NCCL (RCCL on AMD) or `LOUPDFT_NCCL=0` to use peer copies.
 For repeated calculations, release the previous system or fit and keep the same GPU

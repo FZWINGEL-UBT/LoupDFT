@@ -551,8 +551,9 @@ def giao_shielding(mf, tol=None, max_cycle=50, verbose=False, return_parts=False
         atom_terms = pool.submit(_atom_terms, mol.copy(), _host(dm), keep_h01, symmetry=True)
         pool.shutdown(wait=False)
 
-    # native: every CPHF exchange in FP32 (LOUPDFT_CPHF_F32=0: the right-hand side's K and the first residual in
-    # FP64); shieldings move by ~1e-5 ppm
+    # LOUPDFT_CPHF_F32=0 requests FP64 for the RHS exchange and first
+    # residual. The native TF32 predictor also replaces its residual in
+    # FP64 by default on GPUs with fast double precision.
     cphf_single = os.environ.get("LOUPDFT_CPHF_F32", "1") != "0"
     # A truncated or reordered MO basis, or verbose per-step diagnostics,
     # needs the general host solver.

@@ -781,10 +781,11 @@ def test_giao_resident_workflow(monkeypatch, gpus, method, fp32):
 
 
 @pytest.mark.parametrize("gpus", [[0], G3])
-def test_device_cphf_zero_axis_and_refinement_limit(monkeypatch, gpus):
+@pytest.mark.parametrize("tf32", ["0", "1"])
+def test_device_cphf_zero_axis_and_refinement_limit(monkeypatch, gpus, tf32):
     # Force ragged P panels, including in the in-core FP32 exchange path.
     monkeypatch.setenv("LOUPDFT_GTO_UNPACK_MB", "0.05")
-    monkeypatch.setenv("LOUPDFT_CPHF_TF32", "0")
+    monkeypatch.setenv("LOUPDFT_CPHF_TF32", tf32)
     mol, _ = _mol_and_aux(H2O_SYM, H2O_POS)
     mf = NativeRKS(mol, gpus=gpus, xc="hf")
     mf.kernel()

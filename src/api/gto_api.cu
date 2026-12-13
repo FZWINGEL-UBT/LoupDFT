@@ -957,11 +957,19 @@ static int cphf(ldft_gto* g, int nocc, const double* c, const double* energy, co
     dev.upload(de, energy, n * sizeof(double));
     dev.upload(dr, rhs, count * sizeof(double));
     using Precision = gto::CphfProduct;
+    Precision predictor = Precision::Single;
+#if !defined(LDFT_HIP)
     const char* tc = std::getenv("LOUPDFT_CPHF_TF32");
-    const bool coarse = !cosx && single && (tc ? std::atoi(tc) != 0 : n >= 512);
+    if (!cosx && dev.compute_capability() >= 80 && (tc ? std::atoi(tc) != 0 : single && n >= 512))
+      predictor = Precision::Tf32;
+#endif
+    // Replacing the residual once in FP64 avoids amplified AO roundoff
+    // in the virtual projection. Don't impose that cost on slow FP64.
+    const bool fast_fp64 = dev.fp64_ratio() > 0 && dev.fp64_ratio() <= 4;
+    const bool wide = !single || (predictor == Precision::Tf32 && fast_fp64);
     auto exchange = [&](const double* x, double* k, Precision precision) {
       const bool fp32 = precision != Precision::Double;
-      const bool tf32 = coarse && precision == Precision::Initial;
+      const bool tf32 = precision == Precision::Tf32;
       if (g->mgpu) {
         g->mgpu->set_exchange_single(fp32);
         if (cosx) g->mgpu->snk_exchange_right(x, 3, true, k, Group::Memory::Root);
@@ -975,8 +983,8 @@ static int cphf(ldft_gto* g, int nocc, const double* c, const double* energy, co
       }
     };
     try {
-      *iterations = gto::cphf_solve(dev, n, nocc, dc, de, dr, hybrid, tol, max_cycle, single != 0,
-                                    exchange, du, relative);
+      *iterations = gto::cphf_solve(dev, n, nocc, dc, de, dr, hybrid, tol, max_cycle, predictor,
+                                    wide ? Precision::Double : Precision::Single, exchange, du, relative);
     } catch (...) {
       g->operators().set_single(g->single);
       throw;
