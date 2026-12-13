@@ -314,6 +314,7 @@ def test_v5_preset_chi_quad_parity_and_kmesh_convergence():
     assert abs(rf1["e_tot"] - rf2["e_tot"]) < 5e-5
     r1 = s1.tenxc_v5(nomega=16)
     r2 = s2.tenxc_v5(nomega=16)
+    assert r1["sr_c"] == "r2scan_drpa"
     assert r1["converged"] and r2["converged"]
     assert r1["e_x_lr_quad"] > 1e-2  # significant positive O(1/V_super) quadrupole shift on 2x2x2 Si
     assert abs(r1["e_x_lr_quad"] - r2["e_x_lr_quad"]) < 5e-5

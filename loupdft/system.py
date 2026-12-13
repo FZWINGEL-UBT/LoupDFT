@@ -434,7 +434,7 @@ class System:
 
     def tenxc_v5(self, *, orbital_space: str = "bands", ncore: int = 0, max_iter: int = 45,
                  etol: float = 1.e-7, gtol: float = 1.e-5, omega: float = 0.25,
-                 sr_x: str = "r2scan_ityh", sr_c: str = "pbe_drpa",
+                 sr_x: str = "r2scan_ityh", sr_c: str = "r2scan_drpa",
                  a_lr_scf: float | str = "ddh", a_sr_scf: float = 0.0, a_sr: float = 0.0,
                  c_sr_c: float = 1.0, vtau_floor: float = -0.9,
                  vv10_scale: float = 0.0, vv10_b: float = 10.0, vv10_c: float = 0.0093,
@@ -443,10 +443,11 @@ class System:
                  include_exx_quadrupole: bool = True) -> dict:
         """Blessed Periodic TenXC v5 preset (Ha/cell): zero-parameter dielectric-dependent hybrid
         (DDH, a_lr_scf = 1/eps_inf for insulators, auto 0 for metals; Skone, Govoni & Galli, PRB 89, 195112 (2014))
-        with omega = 0.25 Bohr^-1, exact-constraint ITYH SR-r2SCAN exchange, vdW-free SR-dRPA-PBE correlation,
-        universal 100% LR-EXX + semi-canonical rSE + G-space LR-dRPA with exact q -> 0 optical head/wings,
-        and exact complete-basis anisotropic O(1/V_super) LR-EXX quadrupole finite-size correction
-        (Carrier, Rohra & Gorling, PRB 75, 205126 (2007); Sundararaman & Arias, PRB 87, 165122 (2013)).
+        with omega = 0.25 Bohr^-1, exact-constraint ITYH SR-r2SCAN exchange, SR-dRPA-r2SCAN correlation
+        (or sr_c='pbe_drpa'), universal 100% LR-EXX + semi-canonical rSE + G-space LR-dRPA with exact
+        q -> 0 optical head/wings, and exact complete-basis anisotropic O(1/V_super) LR-EXX quadrupole
+        finite-size correction (Carrier, Rohra & Gorling, PRB 75, 205126 (2007); Sundararaman & Arias,
+        PRB 87, 165122 (2013)).
         """
         return self.tenxc_v4(
             orbital_space=orbital_space, ncore=ncore, max_iter=max_iter, etol=etol, gtol=gtol,
