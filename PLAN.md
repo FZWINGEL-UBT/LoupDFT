@@ -5594,6 +5594,73 @@ complex Γ, agreed with single GPU within 1.88e-10 Ha/Bohr in forces and
 gathers and 31 column-local double projections. Dense eigensolves still
 took 0.694 s of 2.559 s; the overlapping profile scopes are not additive.
 
+### 15.47. Large periodic cold starts on one and several GPUs (13 Dec 2026)
+
+Large mixed-precision, norm-conserving cold starts now allow TF32 tall
+matrix products in the first three loose eigensolves on CUDA (SM 80+).
+The test uses the global k-point count: 256+ bands per GPU, or 128+ at
+four or more k-points. No smearing, spin polarisation, Hubbard U, CUDA
+graphs or warm starts. The predictor stops at eigensolver tolerances
+below 1e-3 or a residual above 0.1. The next solve reorthogonalises and
+reapplies H. The convergence tail, stopping tests and final Hamiltonian
+check retain their precision. Set `LOUPDFT_PW_TF32=0` to opt out.
+
+The mixed tail accumulates each block rotation and the corrections before
+storing the result. Complex Ritz problems of orders 256–512 switch from
+serial divide-and-conquer to a batched solve at four matrices, not seven.
+If the balanced band layout leaves a remainder on only the last rank,
+gather the equal prefix in place and broadcast just the remainder.
+
+Rejected: solving large complex Ritz problems in FP32 instead of promoting
+them took 7.19 vs 6.28 s for Si64 with ten k-points (59,630 vs 53,780 H
+applications). Early TF32 products in small Γ cells could cost an extra
+step; displaced Si64 was up to 8% slower. Neither change is enabled.
+For 518 bands on four cards, forcing a 129/129/129/131 split to create
+an equal prefix gave a 1.24e-10 Ha cross-count spread even without the
+predictor on that narrow panel. Keep the 129/130/129/130 split.
+
+`tools/mgpu_bench.py` silicon cells, 15 Ha, 1e-9 Ha / 1e-7 density,
+A100-SXM4-80GB. A = `a47fefe`. Medians in seconds for SCF (including
+construction and close in parentheses), ABBA then BAAB within a process,
+releasing devices between calls. Profiles excluded. The one-card job
+also ran both cells with two additional seeds: Γ saved 6–8%, the ten
+irreducible k-points saved 14–21% on those starts (single pairs, not
+medians). The number of Hamiltonian applications sometimes increased.
+
+| Cell | GPUs | A | B | SCF time saved | Iterations |
+|---|---:|---:|---:|---:|---:|
+| si216_gamma | 1 | 4.916 (5.074) | 3.813 (3.975) | 22.4% | 11 → 11 |
+| si216_gamma | 2 | 3.429 (3.650) | 2.646 (2.844) | 22.8% | 11 → 10 |
+| si216_gamma | 4 | 2.734 (3.244) | 2.631 (3.120) | 3.8% | 12 → 12 |
+| si64_k | 1 | 6.343 (6.641) | 5.109 (5.438) | 19.5% | 10 → 9 |
+| si64_k | 2 | 5.193 (5.401) | 4.063 (4.308) | 21.8% | 10 → 9 |
+| si64_k | 4 | 3.883 (4.294) | 3.204 (3.558) | 17.5% | 10 → 10 |
+
+The four-card Γ row was retimed after narrowing the predictor and
+restoring the balanced layout. The other rows are paired timings of the
+same paths before that last change. Different allocations, not a single
+scaling sweep. In the final one/two/four-card profile sweep the maximum
+energy spreads were 6.78e-11 Ha (Γ) and 2.94e-11 Ha (ten k-points),
+within the 1e-10 Ha gate. SCF step counts matched the paired runs;
+Hamiltonian counts on the ten-k-point mesh changed from 52,300 / 55,510
+to 52,380 / 53,940 on two / four cards. On displaced Si8 with 25 bands
+(real and complex Γ, 6/6/6/7), four cards agreed with one to 9.45e-11
+Ha/Bohr in forces and 7.32e-15 Ha/Bohr³ in stress.
+
+Four cards give little additional Γ speed over two here. The four-card
+Γ profile still spends 0.696 s in replicated dense eigensolves, 0.447 s
+in split Gram products and 0.360 s in split rotations out of 2.696 s.
+The two-card run takes two fewer SCF steps.
+
+In tighter Si64 checks (1e-12 Ha / 1e-10 density), displaced Γ with
+258 bands, PBE and r²SCAN, and five-k-point PBE with and without
+displacements, including four logical ranks, gave maximum differences of
+2.67e-11 Ha in energy, 1.56e-11 Ha in occupied levels, 2.63e-10 Ha/Bohr
+in forces and 2.99e-14 Ha/Bohr³ in stress against the predictor-off
+single-rank reference. At 1e-8 density tolerance, small ideal Si64 Γ on
+two logical ranks differed from one by 1.24e-8 Ha/Bohr in forces on both
+A and B; A and B agreed exactly at fixed rank count.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

@@ -80,6 +80,20 @@ class Device {
 
   Profiler& profiler() const { return prof_; }
 
+  // Only for the dynamic extent of a loose cold-start solve. Never
+  // change the math mode of a recycled handle or a captured graph.
+  class Predictor {
+   public:
+    explicit Predictor(Device& dev) : dev_(dev), previous_(dev.predictor_) { dev_.predictor_ = true; }
+    ~Predictor() { dev_.predictor_ = previous_; }
+    Predictor(const Predictor&) = delete;
+    Predictor& operator=(const Predictor&) = delete;
+   private:
+    Device& dev_;
+    bool previous_;
+  };
+  bool predictor() const { return predictor_; }
+
   // Fixed-point emulation of double-precision GEMMs on the tensor cores (cuBLAS, CUDA 13).
   // ROCm has none: there every mode runs native FP64 (begin_gemm never switches, the calibration returns 1e300).
   // mode: 0 native FP64, 1 where cuBLAS expects a gain ("performant"), 2 wherever possible ("eager"),
@@ -103,6 +117,7 @@ class Device {
   long long row_split_rows_ = 0;
   double row_split_min_ = 0.0;
   bool row_split_paused_ = false;
+  bool predictor_ = false;
 
  public:
   int gemm_emulation_bits() const { return emu_bits_; }

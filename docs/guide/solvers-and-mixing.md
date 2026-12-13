@@ -127,6 +127,18 @@ Because the best guess depends on the material, `start_guess=0` remains the defa
 
 In mixed precision (`precision="mixed"`, default), LoupDFT runs `Lobpcg<float>` until the density error drops below `fp32_until` or stalls, then promotes wavefunctions to `LobpcgMixed` (FP64 $X, HX$; FP32 search directions $W, P$). Between solves of a norm-conserving cell without Hubbard U, `LobpcgMixed` updates $HX$ incrementally in FP32 from $V_{\text{new}} - V_{\text{old}}$ and recomputes $HX$ in full FP64 whenever the residual drops by $100\times$.
 
+On Ampere and newer NVIDIA GPUs, a large cold start can use TF32 inputs
+and FP32 accumulation for tall orbital products in the first three SCF
+steps, only while the requested eigensolver tolerance is at least `1e-3`.
+This applies to unsmeared, spin-unpolarized norm-conserving systems
+without Hubbard U or CUDA graphs, with at least 256 bands per GPU, or
+at least 128 bands per GPU and four k-points across all ranks. K-point
+splits keep the full band count. The predictor does not apply to
+restarts. The next eigensolve rebuilds the Hamiltonian images; the
+convergence tolerances and final precision do not change. Iteration
+counts can change. Set `LOUPDFT_PW_TF32=0` to disable this predictor
+without disabling mixed precision.
+
 | Parameter | Scope | Default | Description |
 | --- | --- | --- | --- |
 | `precision` | Build | `"mixed"` | `"mixed"` (FP32 $\to$ FP64 Ritz tail) or `"double"` (FP64 throughout) |

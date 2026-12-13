@@ -1,4 +1,5 @@
 #include "numerics/blas.hpp"
+#include <type_traits>
 #include <vector>
 
 #include "core/comm.hpp"
@@ -16,6 +17,21 @@ gpublasOperation_t op_of(char c) {
   if (c == 'T') return GPUBLAS_OP_T;
   LDFT_FAIL("bad matrix operation '" << c << "'");
 }
+
+#if !defined(LDFT_HIP)
+// Only the tall products in the early wavefunction predictor. Leave
+// small projected matrices and all double-precision products unchanged.
+template <class T>
+bool predict_product(const Device& dev, char op_a, char op_b, int m, int n, int k, T alpha, const T* a, int lda,
+                     i64 stride_a, const T* b, int ldb, i64 stride_b, T beta, T* c, int ldc, i64 stride_c, int batch) {
+  if (!dev.predictor() || m < 64 || n < 64 || k < 64 || (m < 2048 && k < 2048)) return false;
+  const auto type = std::is_same_v<T, float> ? CUDA_R_32F : CUDA_C_32F;
+  LDFT_LIB("cuBLAS", cublasGemmStridedBatchedEx(dev.blas(), op_of(op_a), op_of(op_b), m, n, k, &alpha, a, type,
+                                                 lda, stride_a, b, type, ldb, stride_b, &beta, c, type, ldc,
+                                                 stride_c, batch, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT));
+  return true;
+}
+#endif
 
 }  // namespace
 
@@ -39,6 +55,10 @@ void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, 
                   i64 stride_a, const c32* b, int ldb, i64 stride_b, c32 beta, c32* c, int ldc, i64 stride_c,
                   int batch) {
   if (m == 0 || n == 0 || batch == 0) return;
+#if !defined(LDFT_HIP)
+  if (predict_product(dev, op_a, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, batch))
+    return;
+#endif
   LDFT_LIB("cuBLAS", gpublasCgemmStridedBatched(dev.blas(), op_of(op_a), op_of(op_b), m, n, k,
                                                reinterpret_cast<const gpuFloatComplex*>(&alpha),
                                                reinterpret_cast<const gpuFloatComplex*>(a), lda, stride_a,
@@ -61,6 +81,10 @@ void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, 
                   i64 stride_a, const float* b, int ldb, i64 stride_b, float beta, float* c, int ldc, i64 stride_c,
                   int batch) {
   if (m == 0 || n == 0 || batch == 0) return;
+#if !defined(LDFT_HIP)
+  if (predict_product(dev, op_a, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, batch))
+    return;
+#endif
   LDFT_LIB("cuBLAS", gpublasSgemmStridedBatched(dev.blas(), op_of(op_a), op_of(op_b), m, n, k, &alpha, a, lda,
                                                stride_a, b, ldb, stride_b, &beta, c, ldc, stride_c, batch));
 }

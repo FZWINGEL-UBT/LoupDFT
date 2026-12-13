@@ -488,12 +488,16 @@ void submit(Comm& c, CommGroup& g, Request req) {
     }
     auto& team = g.vendor();
     const auto& lib = team.lib;
-    bool uniform = req.segments && lib.all_gather && req.count % g.n == 0;
-    for (std::size_t i = 0; uniform && i < req.count; ++i) {
+    // Each batch may have a short remainder immediately following
+    // the equal chunks. It must belong to the last owner: otherwise
+    // the in-place NCCL receive would overwrite another rank's input.
+    bool gather = req.segments && lib.all_gather && req.count % g.n == 0;
+    for (std::size_t i = 0; gather && i < req.count; ++i) {
       const auto& s = (*req.segments)[i];
       const auto& first = (*req.segments)[i - i % g.n];
-      uniform = s.owner == static_cast<int>(i % g.n) && s.bytes && s.bytes == first.bytes &&
-                s.offset == first.offset + (i % g.n) * first.bytes;
+      const int rank = static_cast<int>(i % g.n);
+      gather = s.owner == rank && first.bytes && s.offset == first.offset + rank * first.bytes &&
+               (s.bytes == first.bytes || (rank + 1 == g.n && s.bytes > first.bytes));
     }
     std::lock_guard<std::mutex> lock(vendor_mutex);
     int st = lib.group_start();
@@ -514,12 +518,22 @@ void submit(Comm& c, CommGroup& g, Request req) {
         } else if (req.kind == Request::Broadcast) {
           rc = lib.broadcast(p, p, req.count, req.type, req.root, comm, stream);
         } else {
-          for (std::size_t i = 0; i < req.count; i += uniform ? g.n : 1) {
+          for (std::size_t i = 0; i < req.count; i += gather ? g.n : 1) {
             const auto& s = (*req.segments)[i];
             if (!s.bytes) continue;
             auto* dst = p + s.offset;
-            const int err = uniform ? lib.all_gather(dst + q * s.bytes, dst, s.bytes, kNcclInt8, comm, stream)
-                                    : lib.broadcast(dst, dst, s.bytes, kNcclInt8, s.owner, comm, stream);
+            std::size_t bytes = s.bytes;
+            int owner = s.owner;
+            if (gather) {
+              const int err = lib.all_gather(dst + q * bytes, dst, bytes, kNcclInt8, comm, stream);
+              if (!rc) rc = err;
+              const auto& last = (*req.segments)[i + g.n - 1];
+              if (last.bytes == bytes) continue;
+              dst += g.n * bytes;
+              bytes = last.bytes - bytes;
+              owner = last.owner;
+            }
+            const int err = lib.broadcast(dst, dst, bytes, kNcclInt8, owner, comm, stream);
             if (!rc) rc = err;
           }
         }

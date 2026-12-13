@@ -228,7 +228,7 @@ Because the plane-wave wavefunction sphere occupies only half the reciprocal box
 
 Consumer and workstation GPUs such as the RTX 4000 Ada execute FP64 matrix products roughly 35–64× slower than FP32. LoupDFT addresses this with a two-stage precision schedule (`precision="mixed"`, default; `"double"` disables it):
 
-1. **Early SCF iterations (FP32):** Wavefunctions and `Lobpcg<float>` run in single precision (with single-precision Rayleigh–Ritz for real $\Gamma$ wavefunctions, `fp32_ritz=1`) until the density error drops below `fp32_until` (default `1e-4`) or stalls.
+1. **Early SCF iterations (FP32):** Wavefunctions and `Lobpcg<float>` run in single precision (with single-precision Rayleigh–Ritz for real $\Gamma$ wavefunctions, `fp32_ritz=1`) until the density error drops below `fp32_until` (default `1e-4`) or stalls. Large cold starts on NVIDIA Ampere or newer may use the [TF32 predictor](solvers-and-mixing.md) for early orbital products.
 2. **Convergence tail (FP64 Ritz + FP32 search):** Wavefunctions are promoted to FP64 in `LobpcgMixed`. Ritz vectors $X$ and $HX$ are maintained in FP64 while search blocks $W, P$ and small updates run in FP32, with periodic FP64 refreshes of $HX$. **Convergence is declared in double precision only**, matching pure FP64 runs to $10^{-8}\text{ eV/atom}$ and $10^{-6}\text{ eV/Å}$.
 
 On an RTX 4000 Ada for 64-atom Si ($\Gamma$, PBE), this progression cut SCF wall time from **34 s** (pure FP64) to **6.2 s** (mixed complex), **3.3 s** (real $\Gamma$), **2.2 s** (pruned/fused FFTs + FP32 Ritz), and **0.78 s** with subsequent tail-solver and automatic-Kerker optimizations. See [Eigensolvers & SCF Mixing](solvers-and-mixing.md) for tuning parameters and [Performance Benchmarks](../benchmarks.md) for full tables.

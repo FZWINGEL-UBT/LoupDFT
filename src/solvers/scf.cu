@@ -676,6 +676,20 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
   double stall_best = 1e300;  // ScfOptions::mix_stall_reset
   int stall_since = 0;
   int repeats = 0;      // ... and how many such steps came in a row
+  // A predictor only, never on a restart, a fixed-budget trajectory, a
+  // generalized eigenproblem or a graph that could replay it in the tail.
+  bool predict = false;
+#if !defined(LDFT_HIP)
+  const char* tc = std::getenv("LOUPDFT_PW_TF32");
+  // Narrow band panels save too little to pay for even one extra
+  // iteration. Decide identically on every rank, including uneven
+  // band/k-point splits: minimum panel width and global k-point count.
+  const int width = ham_.band_split() ? nb / ham_.band_split()->size() : nb;
+  const bool large = width >= 256 || (width >= 128 && nk >= 4);
+  predict = large && cold && single && !restart && !xl_budget && !ham_.has_overlap() && !hubbard_ && !opt.cuda_graphs &&
+            nspin == 1 && opt.smearing == Smearing::None && dev_.compute_capability() >= 80 &&
+            (!tc || *tc != '0');
+#endif
   for (int it = 1; it <= opt.max_iter; ++it) {
     if (!repeat) {
       potential_.compute(rho_in, veff, have_tau ? tau_in : nullptr, vtau);
@@ -739,7 +753,14 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
                           (opt.restart_xl_h_fp32 > 0 || (opt.restart_xl_h_fp32 < 0 && slow_fp64));
     if (dopt.single_refresh) hx_single = true;
     auto eig_solve = [&] {
-      EigenResult r = single ? solver32_->solve(dopt) : davidson_.solve(dopt);
+      EigenResult r;
+      if (predict && single && it <= 3 && dopt.tol >= 1e-3) {
+        ScopedTimer timer(dev_, "SCF: TF32 predictor");
+        Device::Predictor guard(dev_);
+        r = solver32_->solve(dopt);
+      } else {
+        r = single ? solver32_->solve(dopt) : davidson_.solve(dopt);
+      }
       if (comm_) {
         double status[] = {r.max_residual, static_cast<double>(r.iterations), r.converged ? 0.0 : 1.0};
         comm_->allreduce(status, 3, Comm::Op::Max);
@@ -747,6 +768,7 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
         r.iterations = static_cast<int>(status[1]);
         r.converged = status[2] == 0;
       }
+      if (r.max_residual > 0.1) predict = false;
       return r;
     };
     EigenResult dres = eig_solve();

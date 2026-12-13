@@ -68,24 +68,6 @@ void add_single1(Device& dev, i64 n, c64* y, const c32* t) {
   });
 }
 
-// y += t + u (t, u in single precision)
-void add_single_pair(Device& dev, i64 n, c64* y, const c32* t, const c32* u) {
-  parallel_for(dev, n, [=] __device__(i64 i) {
-    y[i].re += static_cast<double>(t[i].re) + static_cast<double>(u[i].re);
-    y[i].im += static_cast<double>(t[i].im) + static_cast<double>(u[i].im);
-  });
-}
-
-// y += t + u and hy += ht + hu (t, u, ht, hu in single precision)
-void add_single2(Device& dev, i64 n, c64* y, c64* hy, const c32* t, const c32* ht, const c32* u, const c32* hu) {
-  parallel_for(dev, n, [=] __device__(i64 i) {
-    y[i].re += static_cast<double>(t[i].re) + static_cast<double>(u[i].re);
-    y[i].im += static_cast<double>(t[i].im) + static_cast<double>(u[i].im);
-    hy[i].re += static_cast<double>(ht[i].re) + static_cast<double>(hu[i].re);
-    hy[i].im += static_cast<double>(ht[i].im) + static_cast<double>(hu[i].im);
-  });
-}
-
 // The coefficients c [nks][nb x nb] (column-major) of the new block split into c = B + E: B block-diagonal
 // on contiguous ranges of bands that hold every entry above tol in modulus (the diagonal, and whole
 // rotations inside a degenerate level, whose basis the Rayleigh-Ritz step picks anew each time), E the
@@ -145,15 +127,18 @@ int split_coefficients(Device& dev, int nks, int nb, const c64* c, double tol, i
   return w;
 }
 
-// out[ks][j] = sum over i in j's block of a[ks][i] c[ks][j][i] (columns of npw complex numbers; real: 2 npw
-// reals and the real parts of c), in double precision
+// Apply the double-precision block and accumulate the single-precision
+// remainder and optional step before storing the tall output. Keep the
+// sum of the two corrections in double, separate from the block dot product.
 void block_combine(Device& dev, bool real, int nks, int nb, int npw, const c64* a, const c64* c, const int* range,
-                   c64* out) {
+                   c64* out, const c32* rest, const c32* step = nullptr) {
   const i64 sx = static_cast<i64>(nb) * npw, sg = static_cast<i64>(nb) * nb;
   if (real) {
     const i64 len = 2 * static_cast<i64>(npw);
     const double* ar = reinterpret_cast<const double*>(a);
     double* o = reinterpret_cast<double*>(out);
+    const float* er = reinterpret_cast<const float*>(rest);
+    const float* tr = reinterpret_cast<const float*>(step);
     parallel_for(dev, nks * nb * len, [=] __device__(i64 idx) {
       const i64 ks = idx / (nb * len), rem = idx % (nb * len), g = rem % len;
       const int j = static_cast<int>(rem / len);
@@ -162,7 +147,8 @@ void block_combine(Device& dev, bool real, int nks, int nb, int npw, const c64* 
       const double* ak = ar + ks * 2 * sx + g;
       double s = 0.0;
       for (int i = r[0]; i <= r[1]; ++i) s += ak[i * len] * cj[i].re;
-      o[ks * 2 * sx + j * len + g] = s;
+      const double e = er[idx];
+      o[idx] = s + (tr ? tr[idx] + e : e);
     });
   } else {
     parallel_for(dev, nks * sx, [=] __device__(i64 idx) {
@@ -177,7 +163,8 @@ void block_combine(Device& dev, bool real, int nks, int nb, int npw, const c64* 
         sr += x.re * y.re - x.im * y.im;
         si += x.re * y.im + x.im * y.re;
       }
-      out[ks * sx + static_cast<i64>(j) * npw + g] = c64{sr, si};
+      const double er = rest[idx].re, ei = rest[idx].im;
+      out[idx] = c64{sr + (step ? step[idx].re + er : er), si + (step ? step[idx].im + ei : ei)};
     });
   }
 }
@@ -372,14 +359,12 @@ int LobpcgMixed::direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* i
     const int width = split_coefficients(dev_, nks, nb, cx, kRotationTol, range, e);
     if (width > 0 && width <= kRotationMaxBlock) {
       split = true;
-      block_combine(dev_, real, nks, nb, npw, x_, cx, range, t1_);
-      block_combine(dev_, real, nks, nb, npw, hx_, cx, range, t2_);
       wave_rotate_pair(dev_, real, npw, nb, nb, one_s, xs_, hxs_, e, nb, sg, zero_s, w_, hw_, nks);
-      add_single2(dev_, n, t1_, t2_, tp_, thp_, w_, hw_);
+      block_combine(dev_, real, nks, nb, npw, x_, cx, range, t1_, w_, tp_);
+      block_combine(dev_, real, nks, nb, npw, hx_, cx, range, t2_, hw_, thp_);
       if (ov) {
-        block_combine(dev_, real, nks, nb, npw, sx_, cx, range, t3_);
         wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, sxs_, npw, sx, e, nb, sg, zero_s, sp_, npw, sx, nks);
-        add_single_pair(dev_, n, t3_, tsp_, sp_);
+        block_combine(dev_, real, nks, nb, npw, sx_, cx, range, t3_, sp_, tsp_);
       }
     }
   }
@@ -691,16 +676,14 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
         split = true;
         convert_complex(dev_, x_, xs_, n);
         convert_complex(dev_, hx_, hxs_, n);
-        block_combine(dev_, real, nks, nb, npw, x_, cx, range, t1_);
-        block_combine(dev_, real, nks, nb, npw, hx_, cx, range, t2_);
         wave_rotate_pair(dev_, real, npw, nb, nb, one_s, xs_, hxs_, e, nb, sg, zero_s, w_, hw_, nks);
-        add_single(dev_, n, t1_, t2_, w_, hw_);
+        block_combine(dev_, real, nks, nb, npw, x_, cx, range, t1_, w_);
+        block_combine(dev_, real, nks, nb, npw, hx_, cx, range, t2_, hw_);
         if (ov) {
           // S X alike; S W is free here
           convert_complex(dev_, sx_, sxs_, n);
-          block_combine(dev_, real, nks, nb, npw, sx_, cx, range, t3_);
           wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, sxs_, npw, sx, e, nb, sg, zero_s, sw_, npw, sx, nks);
-          add_single1(dev_, n, t3_, sw_);
+          block_combine(dev_, real, nks, nb, npw, sx_, cx, range, t3_, sw_);
         }
       }
     }
