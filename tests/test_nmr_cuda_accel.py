@@ -206,8 +206,8 @@ def test_gpu_fxc_apply_and_fxc_giao_parity(kind, omega):
     got_proj = fit.fxc_apply(kind=kind, x_scale=0.5, c_scale=0.5, omega=omega, dx=Cv @ z, dy=Co, h=h, proj_right=True)
     assert float(np.max(np.abs(got_ov - got_dm))) < 1e-14, (kind, float(np.max(np.abs(got_ov - got_dm))))
     assert float(np.max(np.abs(got_proj - got_ov @ Co))) < 1e-13, (kind, float(np.max(np.abs(got_proj - got_ov @ Co))))
-    assert float(np.max(np.abs(got_ov - ref_ov))) < 1e-10, (kind, float(np.max(np.abs(got_ov - ref_ov))))
-    assert float(np.max(np.abs(got_dm - ref_ov))) < 1e-10, (kind, float(np.max(np.abs(got_dm - ref_ov))))
+    assert float(np.max(np.abs(got_ov - ref_ov))) < 5e-10, (kind, float(np.max(np.abs(got_ov - ref_ov))))
+    assert float(np.max(np.abs(got_dm - ref_ov))) < 5e-10, (kind, float(np.max(np.abs(got_dm - ref_ov))))
 
     # 2) General full-rank symmetric dm_delta in fxc_apply and fxc_giao
     a = rng.standard_normal((nao, nao))

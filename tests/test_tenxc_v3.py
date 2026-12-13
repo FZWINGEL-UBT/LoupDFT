@@ -531,18 +531,24 @@ def test_sr_r2scan_mgga_and_f32_rpa_and_lr_prune():
     ec_mp2_64, _, _ = fit.ri_drpa(co, cv, eo, ev, u_lap, w_lap, spin_factor=2.0, xring_mode=4)
     ec_mp2_32, _, _ = fit.ri_drpa(co, cv, eo, ev, u_lap, w_lap, spin_factor=2.0, xring_mode=4, ozaki_slices=-1)
     assert abs(ec_mp2_32 - ec_mp2_64) < 1e-6, f"FP32 OS-MP2 diff {ec_mp2_32 - ec_mp2_64:.3e}"
+    for f_tmp in (fit, fit_h2, fit_lr_full, fit_lr_pruned):
+        f_tmp.close()
 
     # 5) End-to-end TenXC sr-r2SCAN + lr_prune + rpa_f32 + incremental V_xc matches full FP64 SCF to <2e-5 Eh
     tx_ref = TenXC(mol, omega=0.42, a_lr_scf=1.0, sr_corr="drpa", sr_x="r2scan", a_sr=0.50, a_sr_scf=0.0,
                    c_sr_scale=0.50, c_sr_os=0.50, sr_mp2_mode="sr_cross", n_laplace=10, frozen_core=True,
                    auxbasis="def2-universal-jkfit", grid_level=3, nomega=20, xring="none")
     e_ref = tx_ref.kernel()
+    ref_conv = tx_ref.converged
+    tx_ref._release_scf_fits()
     tx_fast = TenXC(mol, omega=0.42, a_lr_scf=1.0, sr_corr="drpa", sr_x="r2scan", a_sr=0.50, a_sr_scf=0.0,
                     c_sr_scale=0.50, c_sr_os=0.50, sr_mp2_mode="sr_cross", n_laplace=10, frozen_core=True,
                     lr_prune=1e-6, rpa_f32=True, auxbasis="def2-universal-jkfit", grid_level=3,
                     coarse_grid_level=0, single_switch=1e-2, nomega=20, xring="none")
     e_fast = tx_fast.kernel()
-    assert tx_ref.converged and tx_fast.converged
+    fast_conv = tx_fast.converged
+    tx_fast._release_scf_fits()
+    assert ref_conv and fast_conv
     assert abs(e_fast - e_ref) < 2e-5, f"Fast sr-r2SCAN diff {e_fast - e_ref:.3e}"
 
 

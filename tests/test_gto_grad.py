@@ -33,8 +33,12 @@ def test_unsupported_grad_jk_leaves_outputs_untouched(omega, compress, reason, m
     x = np.eye(mol.nao, mol.nelectron // 2, order="F")
     if compress:
         assert 0 < fit.naux < aux.nao
+        # Non-cached compressed GIAO JK is supported (for TenXC RSH); caching requires uncompressed DF.
+        vj, vk = fit.giao_jk(x)
+        assert vj.shape == (3, mol.nao, mol.nao) and np.all(np.isfinite(vj))
+        assert vk.shape == (3, mol.nao, mol.nao) and np.all(np.isfinite(vk))
         with pytest.raises(LoupDFTError, match="uncompressed"):
-            fit.giao_jk(x)
+            fit._giao_jk_raw(x, 2.0 * (x @ x.T), cache_right=True)
     ao = np.full((3, mol.nao), 123.5)
     auxiliary = np.full((3, aux.nao), -42.5)
     rc = lib().ldft_gto_grad_jk(fit._h, _ptr(x), x.shape[1], ctypes.c_double(.25), _ptr(ao), _ptr(auxiliary))
@@ -57,8 +61,9 @@ def test_unsupported_xc_has_no_gradient_or_giao_response(kind):
     x = np.ones((1, 1))
     with pytest.raises(LoupDFTError, match="LDA and PBE"):
         fit.xc_grad(x, kind, 1., 1., mol.atom_coords(), [0], [0], [1.], [[0.]])
-    with pytest.raises(LoupDFTError, match="LDA and PBE"):
-        fit.vxc_giao(kind=kind, factors=x)
+    # GIAO XC supports mGGA and short-range functionals (zero on a single-atom antisymmetric block).
+    vg = fit.vxc_giao(kind=kind, factors=x)
+    assert vg.shape == (3, 1, 1) and np.max(np.abs(vg)) < 1e-14
 
 
 def test_nuc_grad_rejects_missing_hook_derivative():
