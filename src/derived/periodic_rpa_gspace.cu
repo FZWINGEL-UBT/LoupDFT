@@ -982,13 +982,54 @@ PeriodicRpaResult periodic_rpa_gspace(System& s, const c64* psi, const double* e
   }
 
   // Cache real-space orbitals across all q if arena allows; otherwise transform per (spin, k) on demand.
+  // When G-space Parseval RPA body is enabled (default), skip real-space orbital FFT caching completely
+  // and build M_tile directly via plane-wave gather + batched c32/c64 GEMMs (zero 3D FFTs!).
   Arena& ar = dev.arena();
   ArenaScope top_scope(ar);
+  const char* gr_env = std::getenv("LOUPDFT_TENXC_GSPACE_RPA");
+  const bool use_gspace_rpa = (!real_gamma || s.d_gamma_pos != nullptr) &&
+                              !(gr_env && gr_env[0] == '0' && gr_env[1] == '\0');
+  const int npw_full = full.npw_pad();
+  const i64 sw_full = static_cast<i64>(nb) * npw_full;
+  const c64* psi_gfull = nullptr;
+  c32* psi_gf32 = nullptr;
+  struct RpaSphereLut {
+    int lo[3], hi[3], s1, s2;
+    std::vector<i32> idx;
+  };
+  std::vector<RpaSphereLut> rpa_luts;
+  if (use_gspace_rpa) {
+    psi_gfull = real_gamma ? s.expand_gamma(psi, nb) : psi;
+    const i64 total_pw = static_cast<i64>(nspin) * nk * sw_full;
+    psi_gf32 = ar.alloc<c32>(total_pw);
+    parallel_for(dev, total_pw, [=] __device__(i64 i) {
+      psi_gf32[i] = c32{static_cast<float>(psi_gfull[i].re), static_cast<float>(psi_gfull[i].im)};
+    });
+    rpa_luts.resize(nk);
+    for (int k = 0; k < nk; ++k) {
+      const auto& spk = full.sphere(k);
+      auto& lut = rpa_luts[k];
+      for (int d = 0; d < 3; ++d) {
+        lut.lo[d] = bounds[k].lo[d];
+        lut.hi[d] = bounds[k].hi[d];
+      }
+      const int s0 = lut.hi[0] - lut.lo[0] + 1;
+      lut.s1 = lut.hi[1] - lut.lo[1] + 1;
+      lut.s2 = lut.hi[2] - lut.lo[2] + 1;
+      lut.idx.assign(static_cast<std::size_t>(s0) * lut.s1 * lut.s2, -1);
+      for (int p = 0; p < spk.n(); ++p) {
+        const int m0 = spk.miller[3 * p + 0] - lut.lo[0];
+        const int m1 = spk.miller[3 * p + 1] - lut.lo[1];
+        const int m2 = spk.miller[3 * p + 2] - lut.lo[2];
+        lut.idx[(static_cast<std::size_t>(m0) * lut.s1 + m1) * lut.s2 + m2] = p;
+      }
+    }
+  }
   const std::size_t orb_elem_bytes = real_gamma ? sizeof(double) : sizeof(c64);
   const i64 active_bands = nb - opt.ncore;
   const i64 total_orb = static_cast<i64>(nspin) * nk * active_bands;
   const std::size_t all_orb_bytes = static_cast<std::size_t>(total_orb) * nf * orb_elem_bytes;
-  const bool cache_all_orbs = all_orb_bytes < (ar.capacity() - ar.used()) / 4;
+  const bool cache_all_orbs = (!use_gspace_rpa) && (all_orb_bytes < (ar.capacity() - ar.used()) / 4);
   void* orb_cache = cache_all_orbs ? ar.alloc_bytes(all_orb_bytes) : nullptr;
   const i64 sw_solver = static_cast<i64>(nb) * wf.basis().npw_pad();
   if (cache_all_orbs) {
@@ -1139,8 +1180,41 @@ PeriodicRpaResult periodic_rpa_gspace(System& s, const c64* psi, const double* e
     c64* d_head_tile = do_hw ? ar.alloc<c64>(3LL * tile_max) : nullptr;
 
     // Fallback single-k orbital scratch when all orbitals weren't cached
-    void* scratch_occ = cache_all_orbs ? nullptr : ar.alloc_bytes(static_cast<std::size_t>(nf) * orb_elem_bytes);
-    void* scratch_vir = cache_all_orbs ? nullptr : ar.alloc_bytes(static_cast<std::size_t>(wf.batch()) * nf * orb_elem_bytes);
+    void* scratch_occ = (cache_all_orbs || use_gspace_rpa) ? nullptr : ar.alloc_bytes(static_cast<std::size_t>(nf) * orb_elem_bytes);
+    void* scratch_vir = (cache_all_orbs || use_gspace_rpa) ? nullptr : ar.alloc_bytes(static_cast<std::size_t>(wf.batch()) * nf * orb_elem_bytes);
+
+    // Precompute per-(spin, k, target, sgn) transition block extents for G-space Parseval M_tile
+    struct GBlockSpan {
+      int start = 0, end = 0;
+      int n_min = 0, n_max = 0, m_min = 0, m_max = 0;
+    };
+    std::vector<GBlockSpan> gblocks;
+    int max_blk_nn_nm = 1, max_blk_nm = 1;
+    if (use_gspace_rpa && ng_body > 0) {
+      int p = 0;
+      const int nt_all = static_cast<int>(trans.size());
+      while (p < nt_all) {
+        const TransDesc& td0 = trans[p];
+        GBlockSpan gb{p, p + 1, td0.n, td0.n, td0.m, td0.m};
+        int qidx = p + 1;
+        while (qidx < nt_all) {
+          const TransDesc& td1 = trans[qidx];
+          if (td1.spin != td0.spin || td1.k != td0.k || td1.target != td0.target || td1.sign != td0.sign) break;
+          gb.n_min = std::min(gb.n_min, td1.n);
+          gb.n_max = std::max(gb.n_max, td1.n);
+          gb.m_min = std::min(gb.m_min, td1.m);
+          gb.m_max = std::max(gb.m_max, td1.m);
+          ++qidx;
+        }
+        gb.end = qidx;
+        const int nn = gb.n_max - gb.n_min + 1;
+        const int nm = gb.m_max - gb.m_min + 1;
+        max_blk_nn_nm = std::max(max_blk_nn_nm, nn * nm);
+        max_blk_nm = std::max(max_blk_nm, nm);
+        gblocks.push_back(gb);
+        p = qidx;
+      }
+    }
 
     double* d_evals = ng_body > 0 ? ar.alloc<double>(ng_body) : nullptr;
     std::vector<double> h_evals(ng_body);
@@ -1184,6 +1258,33 @@ PeriodicRpaResult periodic_rpa_gspace(System& s, const c64* psi, const double* e
       c64* Q_stat = has_static ? ar.alloc_zero<c64>(mat_elems) : nullptr;
       double* d_alpha = ar.alloc<double>(static_cast<i64>(freq_len) * tile_max);
 
+      // G-space Parseval RPA M_tile scratch (allocated once per freq chunk: c32 for dynamic, c64 for static)
+      const bool use_f32_b = !has_static;
+      const int max_ng_u = self_inv_q ? (2 * ng_body) : ng_body;
+      const std::size_t b_elem_sz = use_f32_b ? sizeof(c32) : sizeof(c64);
+      const std::size_t s_one_g = static_cast<std::size_t>(max_blk_nm) * npw_full * b_elem_sz;
+      const std::size_t b_bytes = static_cast<std::size_t>(max_ng_u) * max_blk_nn_nm * b_elem_sz;
+      const std::size_t f_avail = ar.capacity() - ar.used();
+      const bool use_gspace_freq = use_gspace_rpa && (ng_body > 0);
+      const std::size_t s_cap = use_gspace_freq && (f_avail > b_bytes)
+          ? std::min<std::size_t>(32ULL << 20, std::max<std::size_t>(s_one_g, (f_avail - b_bytes) / 4))
+          : s_one_g;
+      const int g_chunk = use_gspace_freq
+          ? std::min(max_ng_u, std::max(1, std::min(32, static_cast<int>(s_cap / std::max<std::size_t>(1, s_one_g)))))
+          : 1;
+      c32* d_B_f32 = (use_gspace_freq && use_f32_b) ? ar.alloc<c32>(static_cast<i64>(max_ng_u) * max_blk_nn_nm) : nullptr;
+      c64* d_B_f64 = (use_gspace_freq && !use_f32_b) ? ar.alloc<c64>(static_cast<i64>(max_ng_u) * max_blk_nn_nm) : nullptr;
+      c32* d_S_f32 = (use_gspace_freq && use_f32_b) ? ar.alloc<c32>(static_cast<i64>(g_chunk) * max_blk_nm * npw_full) : nullptr;
+      c64* d_S_f64 = (use_gspace_freq && !use_f32_b) ? ar.alloc<c64>(static_cast<i64>(g_chunk) * max_blk_nm * npw_full) : nullptr;
+      i32* d_rpa_shift = use_gspace_freq ? ar.alloc<i32>(static_cast<i64>(g_chunk) * npw_full) : nullptr;
+      i32* d_u_fwd = use_gspace_freq ? ar.alloc<i32>(ng_body) : nullptr;
+      i32* d_u_bwd = (use_gspace_freq && self_inv_q) ? ar.alloc<i32>(ng_body) : nullptr;
+      i32* d_nm_tile = use_gspace_freq ? ar.alloc<i32>(2LL * tile_trans_max) : nullptr;
+      std::vector<i32> h_rpa_shift(use_gspace_freq ? static_cast<std::size_t>(g_chunk) * npw_full : 0);
+      std::vector<i32> h_nm_tile(use_gspace_freq ? static_cast<std::size_t>(2 * tile_trans_max) : 0);
+      int cur_gblk = 0;
+      int cached_gblk = -1;
+
       int t_cursor = 0;
       while (t_cursor < ntrans) {
         const int t_start = t_cursor;
@@ -1226,8 +1327,167 @@ PeriodicRpaResult periodic_rpa_gspace(System& s, const c64* psi, const double* e
           });
         }
 
-        // Fill body rows of M_tile in contiguous runs sharing (spin, k, target, sign, n)
-        if (ng_body > 0) {
+        // Fill body rows of M_tile
+        if (ng_body > 0 && use_gspace_freq) {
+          // Exact G-space Parseval batched GEMMs (c32 for dynamic frequencies, c64 for static eps_inf; zero 3D FFTs!)
+          int i = 0;
+          while (i < tile_trans) {
+            const int g_idx = t_start + i;
+            while (cur_gblk < static_cast<int>(gblocks.size()) && gblocks[cur_gblk].end <= g_idx) ++cur_gblk;
+            const GBlockSpan& gb = gblocks[cur_gblk];
+            const int blk = std::min(tile_trans - i, gb.end - g_idx);
+            const TransDesc& td0 = trans[g_idx];
+            const int sgn = td0.sign;
+            const int b_nmin = gb.n_min, b_mmin = gb.m_min;
+            const int b_nn = gb.n_max - gb.n_min + 1;
+            const int b_nm = gb.m_max - gb.m_min + 1;
+
+            if (cached_gblk != cur_gblk) {
+              cached_gblk = cur_gblk;
+              const ChanInfo& ci = (sgn > 0 ? ch_plus : ch_minus)[td0.k];
+              const ChanInfo& ci_m = ch_minus[td0.k];
+              std::vector<int> uniq_mg;
+              uniq_mg.reserve(3 * max_ng_u);
+              std::vector<i32> h_uf(ng_body, -1);
+              std::vector<i32> h_ub(self_inv_q ? ng_body : 0, -1);
+              auto add_shift = [&](int m0, int m1, int m2, const ChanInfo& c) -> i32 {
+                if (m0 < c.lo[0] || m0 > c.hi[0] || m1 < c.lo[1] || m1 > c.hi[1] || m2 < c.lo[2] || m2 > c.hi[2])
+                  return -1;
+                const int nu = static_cast<int>(uniq_mg.size() / 3);
+                for (int u = 0; u < nu; ++u) {
+                  if (uniq_mg[3 * u] == m0 && uniq_mg[3 * u + 1] == m1 && uniq_mg[3 * u + 2] == m2) return u;
+                }
+                uniq_mg.push_back(m0);
+                uniq_mg.push_back(m1);
+                uniq_mg.push_back(m2);
+                return nu;
+              };
+              for (int g = 0; g < ng_body; ++g) {
+                const int mg0 = sp.miller[3 * g], mg1 = sp.miller[3 * g + 1], mg2 = sp.miller[3 * g + 2];
+                h_uf[g] = add_shift(sgn * mg0 - ci.fold[0], sgn * mg1 - ci.fold[1], sgn * mg2 - ci.fold[2], ci);
+                if (self_inv_q) {
+                  h_ub[g] = add_shift(-mg0 - ci_m.fold[0], -mg1 - ci_m.fold[1], -mg2 - ci_m.fold[2], ci_m);
+                }
+              }
+              dev.upload(d_u_fwd, h_uf.data(), static_cast<std::size_t>(ng_body) * sizeof(i32));
+              if (self_inv_q) dev.upload(d_u_bwd, h_ub.data(), static_cast<std::size_t>(ng_body) * sizeof(i32));
+
+              const int ng_u = static_cast<int>(uniq_mg.size() / 3);
+              if (ng_u > 0) {
+                const auto& sp_k = full.sphere(td0.k);
+                const int npw_k = sp_k.n();
+                const auto& lut_kp = rpa_luts[td0.target];
+                const i64 n_per_g = static_cast<i64>(b_nm) * npw_k;
+                const i64 ks_k = static_cast<i64>(td0.spin) * nk + td0.k;
+                const i64 ks_kp = static_cast<i64>(td0.spin) * nk + td0.target;
+
+                for (int g0 = 0; g0 < ng_u; g0 += g_chunk) {
+                  const int cg = std::min(g_chunk, ng_u - g0);
+                  for (int gg = 0; gg < cg; ++gg) {
+                    const int mg0 = uniq_mg[3 * (g0 + gg) + 0];
+                    const int mg1 = uniq_mg[3 * (g0 + gg) + 1];
+                    const int mg2 = uniq_mg[3 * (g0 + gg) + 2];
+                    i32* row = h_rpa_shift.data() + static_cast<std::size_t>(gg) * npw_k;
+                    for (int pa = 0; pa < npw_k; ++pa) {
+                      const int m0 = sp_k.miller[3 * pa + 0] + mg0;
+                      const int m1 = sp_k.miller[3 * pa + 1] + mg1;
+                      const int m2 = sp_k.miller[3 * pa + 2] + mg2;
+                      if (m0 >= lut_kp.lo[0] && m0 <= lut_kp.hi[0] &&
+                          m1 >= lut_kp.lo[1] && m1 <= lut_kp.hi[1] &&
+                          m2 >= lut_kp.lo[2] && m2 <= lut_kp.hi[2]) {
+                        row[pa] = lut_kp.idx[(static_cast<std::size_t>(m0 - lut_kp.lo[0]) * lut_kp.s1 + (m1 - lut_kp.lo[1])) * lut_kp.s2 + (m2 - lut_kp.lo[2])];
+                      } else {
+                        row[pa] = -1;
+                      }
+                    }
+                  }
+                  dev.upload(d_rpa_shift, h_rpa_shift.data(), static_cast<std::size_t>(cg) * npw_k * sizeof(i32));
+
+                  if (use_f32_b) {
+                    const c32* pk_f32 = psi_gf32 + ks_k * sw_full + static_cast<i64>(b_nmin) * npw_full;
+                    const c32* pkp_f32 = psi_gf32 + ks_kp * sw_full + static_cast<i64>(b_mmin) * npw_full;
+                    parallel_for(dev, static_cast<i64>(cg) * n_per_g, [=] __device__(i64 t) {
+                      const i64 gg = t / n_per_g;
+                      const i64 rem = t - gg * n_per_g;
+                      const i64 col = rem / npw_k;
+                      const i64 pa = rem - col * npw_k;
+                      const i32 pb = d_rpa_shift[gg * npw_k + pa];
+                      d_S_f32[t] = (pb >= 0) ? pkp_f32[col * npw_full + pb] : c32{0.0f, 0.0f};
+                    });
+                    gemm_batched(dev, 'C', 'N', b_nn, b_nm, npw_k, c32{1.0f, 0.0f},
+                                 pk_f32, npw_full, 0,
+                                 d_S_f32, npw_k, n_per_g,
+                                 c32{0.0f, 0.0f}, d_B_f32 + static_cast<i64>(g0) * b_nn * b_nm,
+                                 b_nn, static_cast<i64>(b_nn) * b_nm, cg);
+                  } else {
+                    const c64* pk_f64 = psi_gfull + ks_k * sw_full + static_cast<i64>(b_nmin) * npw_full;
+                    const c64* pkp_f64 = psi_gfull + ks_kp * sw_full + static_cast<i64>(b_mmin) * npw_full;
+                    parallel_for(dev, static_cast<i64>(cg) * n_per_g, [=] __device__(i64 t) {
+                      const i64 gg = t / n_per_g;
+                      const i64 rem = t - gg * n_per_g;
+                      const i64 col = rem / npw_k;
+                      const i64 pa = rem - col * npw_k;
+                      const i32 pb = d_rpa_shift[gg * npw_k + pa];
+                      d_S_f64[t] = (pb >= 0) ? pkp_f64[col * npw_full + pb] : c64{0.0, 0.0};
+                    });
+                    gemm_batched(dev, 'C', 'N', b_nn, b_nm, npw_k, c64{1.0, 0.0},
+                                 pk_f64, npw_full, 0,
+                                 d_S_f64, npw_k, n_per_g,
+                                 c64{0.0, 0.0}, d_B_f64 + static_cast<i64>(g0) * b_nn * b_nm,
+                                 b_nn, static_cast<i64>(b_nn) * b_nm, cg);
+                  }
+                }
+              }
+            }
+
+            for (int loc = 0; loc < blk; ++loc) {
+              const TransDesc& td = trans[g_idx + loc];
+              h_nm_tile[2 * loc + 0] = td.n - b_nmin;
+              h_nm_tile[2 * loc + 1] = td.m - b_mmin;
+            }
+            dev.upload(d_nm_tile, h_nm_tile.data(), static_cast<std::size_t>(2 * blk) * sizeof(i32));
+            const double nf_d = static_cast<double>(nf);
+            const i64 b_stride = static_cast<i64>(b_nn) * b_nm;
+            parallel_for(dev, static_cast<i64>(blk) * ng_body, [=] __device__(i64 t) {
+              const i64 g = t % ng_body;
+              const int loc = static_cast<int>(t / ng_body);
+              const i32 na = d_nm_tile[2 * loc + 0];
+              const i32 mb = d_nm_tile[2 * loc + 1];
+              const double gscale = d_gain[g] * nf_d;
+              {
+                const i32 uf = d_u_fwd[g];
+                c64 val{0.0, 0.0};
+                if (uf >= 0) {
+                  const i64 bidx = static_cast<i64>(uf) * b_stride + static_cast<i64>(mb) * b_nn + na;
+                  if (use_f32_b) {
+                    const c32 v = d_B_f32[bidx];
+                    val = c64{static_cast<double>(v.re) * gscale, static_cast<double>(v.im) * gscale};
+                  } else {
+                    val = d_B_f64[bidx] * gscale;
+                  }
+                  if (sgn < 0) val = conj(val);
+                }
+                const i64 col = self_inv_q ? (2LL * (i + loc)) : static_cast<i64>(i + loc);
+                M_tile[col * nrows + head_rows + g] = val;
+              }
+              if (self_inv_q) {
+                const i32 ub = d_u_bwd[g];
+                c64 val{0.0, 0.0};
+                if (ub >= 0) {
+                  const i64 bidx = static_cast<i64>(ub) * b_stride + static_cast<i64>(mb) * b_nn + na;
+                  if (use_f32_b) {
+                    const c32 v = d_B_f32[bidx];
+                    val = c64{static_cast<double>(v.re) * gscale, -static_cast<double>(v.im) * gscale};
+                  } else {
+                    val = conj(d_B_f64[bidx]) * gscale;
+                  }
+                }
+                M_tile[static_cast<i64>(2 * (i + loc) + 1) * nrows + head_rows + g] = val;
+              }
+            });
+            i += blk;
+          }
+        } else if (ng_body > 0) {
           int i = 0;
           while (i < tile_trans) {
             const TransDesc& td0 = trans[t_start + i];

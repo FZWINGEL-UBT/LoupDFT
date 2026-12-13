@@ -433,4 +433,30 @@ def test_gspace_exx_velocity_exact_parity(monkeypatch):
         assert abs(got["e_tot"] - ref["e_tot"]) < 1e-8, (label, got["e_tot"], ref["e_tot"])
 
 
+def test_gspace_rpa_body_exact_parity(monkeypatch):
+    """Exact G-space Parseval RPA M_tile body (c32 dynamic / c64 static) must match the FFT slab path
+    to < 1e-10 in static eps_inf / head_wings and < 1e-6 Ha in dynamic dRPA across complex, real Gamma, and nspin=2."""
+    for label, kmesh, nspin, gamma in (
+        ("si_222_nspin1", (2, 2, 2), 1, False),
+        ("si_gamma_real", (1, 1, 1), 1, True),
+        ("si_222_nspin2", (2, 2, 2), 2, False),
+    ):
+        s = _si_system(kmesh=kmesh, ecut=18.0, nbands=12, nspin=nspin, gamma=gamma)
+        monkeypatch.setenv("LOUPDFT_TENXC_GSPACE_RPA", "0")
+        ref = s.tenxc_v5(etol=1e-10, gtol=1e-8, nomega=16)
+        monkeypatch.setenv("LOUPDFT_TENXC_GSPACE_RPA", "1")
+        got = s.tenxc_v5(etol=1e-10, gtol=1e-8, nomega=16)
+        assert ref["converged"] and got["converged"]
+        for a in range(3):
+            assert abs(got["eps_inf"][a] - ref["eps_inf"][a]) < 1e-10, (label, got["eps_inf"], ref["eps_inf"])
+        assert abs(got["e_c_drpa_head_wings"] - ref["e_c_drpa_head_wings"]) < 1e-10, (
+            label, got["e_c_drpa_head_wings"], ref["e_c_drpa_head_wings"],
+        )
+        assert abs(got["e_c_drpa_body"] - ref["e_c_drpa_body"]) < 1e-6, (
+            label, got["e_c_drpa_body"], ref["e_c_drpa_body"],
+        )
+        assert abs(got["e_tot"] - ref["e_tot"]) < 1e-6, (label, got["e_tot"], ref["e_tot"])
+
+
+
 
