@@ -44,8 +44,13 @@ void gemm(Device& dev, char ta, char tb, int m, int n, int k, double alpha, cons
   gemm_f64(dev, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
 }
 
+__device__ inline int fit_row(const int* index, int pair) {
+  return index ? index[pair] - 1 : pair;
+}
+
 template <class T>
-__global__ void mgpu_unpack_tiles(const double* __restrict__ b, i64 np, int ns, int pb, int ntile, T* __restrict__ u) {
+__global__ void mgpu_unpack_tiles(const double* __restrict__ b, i64 np, int ns, int pb, int ntile, T* __restrict__ u,
+                                  const int* __restrict__ index) {
   __shared__ double tile[32][33];
   const int tm = blockIdx.x % ntile, tn = blockIdx.x / ntile;
   if (tm < tn) return;
@@ -54,7 +59,9 @@ __global__ void mgpu_unpack_tiles(const double* __restrict__ b, i64 np, int ns, 
   for (int j = threadIdx.y; j < 32; j += 8) {
     const int n = n0 + j, m = m0 + tx;
     if (m < ns && n < ns && m >= n) {
-      const double v = bp[pair_index(m, n, ns)];
+      const int pair = pair_index(m, n, ns);
+      const int row = fit_row(index, pair);
+      const double v = row < 0 ? 0.0 : bp[row];
       tile[j][tx] = v;
       u[m + static_cast<i64>(ns) * (p + static_cast<i64>(pb) * n)] = static_cast<T>(v);
     }
@@ -67,14 +74,6 @@ __global__ void mgpu_unpack_tiles(const double* __restrict__ b, i64 np, int ns, 
   }
 }
 
-template <class T>
-void unpack_launch(Device& dev, const double* b, i64 np, int ns, int pb, T* u) {
-  if (pb <= 0) return;
-  const int nt = (ns + 31) / 32;
-  mgpu_unpack_tiles<T><<<dim3(nt * nt, pb), dim3(32, 8), 0, dev.stream()>>>(b, np, ns, pb, nt, u);
-  LDFT_CUDA(gpuGetLastError());
-}
-
 void pack_block_into(Device& dev, const double* full, int ns, i64 np, int pb, double* out) {
   const i64 nn = static_cast<i64>(ns) * ns;
   parallel_for(dev, nn * pb, [=] __device__(i64 i) {
@@ -84,18 +83,24 @@ void pack_block_into(Device& dev, const double* full, int ns, i64 np, int pb, do
   });
 }
 
-void pack_sym_d(Device& dev, const double* d, int ns, double* dp) {
+void pack_sym_d(Device& dev, const double* d, int ns, double* dp, const int* index) {
   const i64 n = ns;
   parallel_for(dev, n * n, [=] __device__(i64 i) {
     const i64 m = i % n, k = i / n;
     if (m < k) return;
-    dp[pair_index(m, k, n)] = m == k ? d[i] : d[i] + d[k + m * n];
+    const int pair = pair_index(m, k, n);
+    const int row = fit_row(index, pair);
+    if (row >= 0) dp[row] = m == k ? d[i] : d[i] + d[k + m * n];
   });
 }
 
-void unpack_sym_j(Device& dev, const double* jp, int ns, double* j) {
+void unpack_sym_j(Device& dev, const double* jp, int ns, double* j, const int* index = nullptr) {
   const i64 n = ns;
-  parallel_for(dev, n * n, [=] __device__(i64 i) { j[i] = jp[pair_index(i % n, i / n, n)]; });
+  parallel_for(dev, n * n, [=] __device__(i64 i) {
+    const int pair = pair_index(i % n, i / n, n);
+    const int row = fit_row(index, pair);
+    j[i] = row < 0 ? 0.0 : jp[row];
+  });
 }
 
 void cast_d2f(Device& dev, i64 n, const double* src, float* dst) {
@@ -149,7 +154,7 @@ double shell_extent(const Shell& s, const std::vector<double>& exps, const std::
 // the auxiliary axis. Thus rows omitted by screened_pairs remain exactly
 // zero through fitting. Keep the surviving rows in lower-column order.
 std::vector<int> fit_rows(const HostBasis& orb, const std::vector<std::pair<int, int>>& pairs,
-                          int ncart, int max_cols, std::size_t room) {
+                          int ncart, int min_cols) {
   const int nsh = static_cast<int>(orb.shells.size()), ns = orb.nsph;
   if (pairs.empty() || pairs.size() == std::size_t(nsh) * (nsh + 1) / 2) return {};
   std::vector<int> start(nsh + 1);
@@ -162,9 +167,11 @@ std::vector<int> fit_rows(const HostBasis& orb, const std::vector<std::pair<int,
     const int m = start[a + 1] - start[a], n = start[b + 1] - start[b];
     count += a == b ? m * (m + 1) / 2 : m * n;
   }
-  // Don't shrink the raw panels for a nearly dense molecule, or if the
-  // extra fitted shard would consume over half the available scratch.
-  if (count * 5 > std::size_t(ns) * (ns + 1) * 2 || count * (8LL * max_cols + 4) > room / 2) return {};
+  // Skip nearly dense molecules. Even the smallest shard must recover
+  // both the persistent inverse map and the temporary list from B.
+  const std::size_t np = std::size_t(ns) * (ns + 1) / 2;
+  if (count * 5 > np * 4 || (np - count) * min_cols * sizeof(double) < (np + count) * sizeof(int) + 512)
+    return {};
   std::vector<std::vector<int>> partners(nsh);
   for (auto [a, b] : pairs) partners[b].push_back(a);
   std::vector<int> rows;
@@ -276,7 +283,9 @@ struct GtoMgpuRank {
 
   // Local column j is global column rank + j * ngpu in both B and W^T.
   int npair = 0, nloc = 0, pblk = 1;
-  double* b = nullptr;      // arena: npair x nloc
+  int nrow = 0;
+  int* row_index = nullptr;  // triangular AO pair -> B row + 1; zero denotes a screened pair
+  double* b = nullptr;      // arena: nrow x nloc; only B, D and J use screened rows
   double* w_sub = nullptr;  // arena: naux x nloc (column-major)
   bool w_lower = false;
 
@@ -462,6 +471,14 @@ struct GtoMgpuRank {
     }
   }
 
+  template <class T>
+  void unpack(int p0, int pb, T* out) const {
+    const int ns = orb.nsph, nt = (ns + 31) / 32;
+    mgpu_unpack_tiles<T><<<dim3(nt * nt, pb), dim3(32, 8), 0, dev->stream()>>>(
+        b + i64(p0) * nrow, nrow, ns, pb, nt, out, row_index);
+    LDFT_CUDA(gpuGetLastError());
+  }
+
   const float* ublock32(int p0, int pb, float* scratch) {
     if (!b32_tried) {
       b32_tried = true;
@@ -482,13 +499,13 @@ struct GtoMgpuRank {
       }
     }
     if (!b32) {
-      unpack_launch(*dev, b + static_cast<i64>(p0) * npair, npair, orb.nsph, pb, scratch);
+      unpack(p0, pb, scratch);
       return scratch;
     }
     const int bi = p0 / pblk;
     float* dst = b32 + static_cast<i64>(p0) * orb.nsph * orb.nsph;
     if (!b32_ok[bi]) {
-      unpack_launch(*dev, b + static_cast<i64>(p0) * npair, npair, orb.nsph, pb, dst);
+      unpack(p0, pb, dst);
       b32_ok[bi] = 1;
     }
     return dst;
@@ -586,6 +603,15 @@ GtoMgpu::~GtoMgpu() {
 }
 
 std::string GtoMgpu::backend() const { return comms_.empty() ? "none" : comms_[0]->backend(); }
+
+std::size_t GtoMgpu::stored_fit_bytes() const {
+  std::size_t bytes = 0;
+  for (const auto& rk : ranks_) {
+    bytes += sizeof(double) * rk->nrow * rk->nloc;
+    if (rk->row_index) bytes += sizeof(int) * rk->npair;
+  }
+  return bytes;
+}
 
 void GtoMgpu::rank_layout(int r, int* gpu, int* fitted, int* raw, int* grid, int* cosx) const {
   LDFT_REQUIRE(r >= 0 && r < ngpu(), "gto mgpu: rank out of range");
@@ -693,7 +719,9 @@ void GtoMgpu::build(const double* w) {
 
   by_cols_ = 0;
   // Common cmax across all ranks so raw integral rounds stay in lockstep.
-  const int g = ngpu();
+  const int g = ngpu(), nco = ranks_[0]->orb.ncart;
+  const auto rows = fit_rows(orb_h_, pairs_, nco, nau / g);
+  const i64 nr = rows.empty() ? np : static_cast<i64>(rows.size());
   std::vector<std::size_t> rooms(g, 0);
   threads_->run([&](int r) {
     GtoMgpuRank& rk = *ranks_[r];
@@ -705,7 +733,11 @@ void GtoMgpu::build(const double* w) {
     const double ubytes = ub_env ? std::atof(ub_env) * 1024.0 * 1024.0 : kUnpackBytes;
     if (!rk.b)
       rk.pblk = static_cast<int>(std::clamp(ubytes / (8.0 * nn), 1.0, double(std::min(rk.nloc, 65535))));
-    if (!rk.b && rk.nloc > 0) rk.b = ar.alloc<double>(np * rk.nloc);
+    if (!rk.b && rk.nloc > 0) {
+      rk.nrow = static_cast<int>(nr);
+      rk.b = ar.alloc<double>(nr * rk.nloc);
+      if (!rows.empty()) rk.row_index = ar.alloc_zero<int>(np);
+    }
     if (!rk.w_sub && rk.nloc > 0) rk.w_sub = ar.alloc<double>(static_cast<i64>(nau) * rk.nloc);
     if (w && rk.nloc > 0) {
       std::vector<double> ws(static_cast<std::size_t>(nau) * rk.nloc);
@@ -718,27 +750,14 @@ void GtoMgpu::build(const double* w) {
     rooms[r] = ar.capacity() - ar.used();
   });
 
-  const std::size_t min_room = *std::min_element(rooms.begin(), rooms.end());
-  const int nco = ranks_[0]->orb.ncart;
+  const auto min_room = *std::min_element(rooms.begin(), rooms.end());
+  LDFT_REQUIRE(min_room >= rows.size() * sizeof(int), "gto mgpu: arena too small for fitting rows");
+  const auto room = min_room - rows.size() * sizeof(int);
   // Cartesian input and packed output coexist; no full spherical panels.
   const i64 cart = static_cast<i64>(nco) * nco;
-  const int max_cols = ranks_[0]->nloc;
-  auto rows = fit_rows(orb_h_, pairs_, nco, max_cols, min_room);
-  auto panel_width = [&](i64 nrow, std::size_t room) {
-    const i64 gathered = std::min(g * nrow, cart + nn + 2 * nrow);
-    const double per_c = 8.0 * (cart + gathered) + sizeof(Triple) * static_cast<double>(pairs_.size());
-    return static_cast<int>(std::clamp(0.80 * room / per_c, 1.0, 2048.0));
-  };
-  int cmax = panel_width(np, min_room);
-  if (!rows.empty()) {
-    const auto room = min_room - rows.size() * (sizeof(int) + sizeof(double) * max_cols);
-    const int width = panel_width(rows.size(), room);
-    if (std::any_of(aux_h_.shells.begin(), aux_h_.shells.end(), [=](const Shell& s) { return ncart_of(s.l) > width; }))
-      rows.clear();
-    else
-      cmax = width;
-  }
-  const i64 nr = rows.empty() ? np : static_cast<i64>(rows.size());
+  const i64 gathered = std::min(g * nr, cart + nn + 2 * nr);
+  const double per_c = 8.0 * (cart + gathered) + sizeof(Triple) * static_cast<double>(pairs_.size());
+  int cmax = static_cast<int>(std::clamp(0.80 * room / per_c, 1.0, 2048.0));
   if (const char* e = std::getenv("LOUPDFT_GTO_RAW_CMAX")) cmax = std::max(1, std::min(cmax, std::atoi(e)));
 
   struct RawBlock {
@@ -808,11 +827,14 @@ void GtoMgpu::build(const double* w) {
     auto& ar = dev.arena();
     ArenaScope sc(ar);
     int* active = nullptr;
-    double* fitted = rk.b;
     if (!rows.empty()) {
       active = ar.alloc<int>(nr);
       dev.upload(active, rows.data(), nr * sizeof(int));
-      fitted = ar.alloc<double>(nr * rk.nloc);
+      int* index = rk.row_index;
+      parallel_for(dev, nr, [=] __device__(i64 i) {
+        const int mn = active[i];
+        index[pair_index(mn % ns, mn / ns, ns)] = i + 1;
+      });
     }
     double* cartesian = ar.alloc<double>(sxc * max_cb);
     double* packed = ar.alloc<double>(packed_count);
@@ -866,17 +888,9 @@ void GtoMgpu::build(const double* w) {
           // Initialize B with that product rather than zeroing and rereading it.
           gemm(dev, 'N', 'N', static_cast<int>(nr), rk.nloc - j0, blk.qb, 1.0, ptr, static_cast<int>(nr),
                rk.w_sub + blk.q0 + static_cast<i64>(j0) * nau, nau, blk.q0 == 0 ? 0.0 : 1.0,
-               fitted + static_cast<i64>(j0) * nr, static_cast<int>(nr));
+               rk.b + static_cast<i64>(j0) * nr, static_cast<int>(nr));
         }
       }
-    }
-    if (active) {
-      double* b = rk.b;
-      dev.zero(b, np * rk.nloc * sizeof(double));
-      parallel_for(dev, nr * rk.nloc, [=] __device__(i64 t) {
-        const int mn = active[t % nr];
-        b[pair_index(mn % ns, mn / ns, ns) + t / nr * np] = fitted[t];
-      });
     }
     dev.sync();
   });
@@ -947,7 +961,7 @@ Device& GtoMgpu::root_device() { return *ranks_[0]->dev; }
 
 void GtoMgpu::coulomb(const double* d, double* j, Memory mem) {
   const int ns = orb_h_.nsph;
-  const i64 nn = static_cast<i64>(ns) * ns, np = npair();
+  const i64 nn = static_cast<i64>(ns) * ns, np = ranks_[0]->nrow;
   threads_->run([&](int r) {
     GtoMgpuRank& rk = *ranks_[r];
     Device& dev = *rk.dev;
@@ -955,11 +969,11 @@ void GtoMgpu::coulomb(const double* d, double* j, Memory mem) {
     double* dp = dev.arena().alloc<double>(np);
     double* jp = dev.arena().alloc<double>(np);
     if (mem == Memory::Root) {
-      if (r == 0) pack_sym_d(dev, d, ns, dp);
+      if (r == 0) pack_sym_d(dev, d, ns, dp, rk.row_index);
       rk.comm->broadcast_device(dp, np);
     } else {
       dev.upload(rk.d_mat, d, nn * sizeof(double));
-      pack_sym_d(dev, rk.d_mat, ns, dp);
+      pack_sym_d(dev, rk.d_mat, ns, dp, rk.row_index);
     }
     if (rk.nloc > 0) {
       double* c = dev.arena().alloc<double>(rk.nloc);
@@ -973,7 +987,7 @@ void GtoMgpu::coulomb(const double* d, double* j, Memory mem) {
     // J = sum_r B_r (B_r^T d); only rank zero unpacks the result.
     rk.comm->reduce_device(jp, np);
     if (r == 0) {
-      unpack_sym_j(dev, jp, ns, mem == Memory::Root ? j : rk.d_out);
+      unpack_sym_j(dev, jp, ns, mem == Memory::Root ? j : rk.d_out, rk.row_index);
       if (mem == Memory::Host) dev.download(j, rk.d_out, nn * sizeof(double));
     }
   });
@@ -1024,7 +1038,7 @@ void GtoMgpu::exchange(const double* x, const double* y, int ncol, double* k, Me
         double* by = same ? bx : ar.alloc<double>(ub * cc);
         for (int p0 = 0; p0 < rk.nloc; p0 += rk.pblk) {
           const int pb = std::min(rk.pblk, rk.nloc - p0), rows = ns * pb;
-          unpack_launch(dev, rk.b + static_cast<i64>(p0) * rk.npair, rk.npair, ns, pb, u);
+          rk.unpack(p0, pb, u);
           for (int i0 = 0; i0 < ncol; i0 += cc) {
             const int nc = std::min(cc, ncol - i0);
             gemm(dev, 'N', 'N', rows, nc, ns, 1.0, u, rows, dx + static_cast<i64>(i0) * ns, ns, 0.0, bx, rows);
@@ -1063,7 +1077,7 @@ void GtoMgpu::set_exchange_right(const double* y, int ncol, Memory mem) {
     double* u = dev.arena().alloc<double>(static_cast<i64>(ns) * rk.pblk * ns);
     for (int p0 = 0; p0 < rk.nloc; p0 += rk.pblk) {
       const int pb = std::min(rk.pblk, rk.nloc - p0), rows = ns * pb;
-      unpack_launch(dev, rk.b + static_cast<i64>(p0) * rk.npair, rk.npair, ns, pb, u);
+      rk.unpack(p0, pb, u);
       gemm(dev, 'N', 'N', rows, ncol, ns, 1.0, u, rows, dy, ns, 0.0, rk.by + static_cast<i64>(p0) * ns * ncol, rows);
     }
     dev.sync();
@@ -1133,7 +1147,7 @@ void GtoMgpu::exchange_right(const double* x, int nset, RightOp op, double* k, M
         double* bx = ar.alloc<double>(ub * nc * sb);
         for (int p0 = 0; p0 < rk.nloc; p0 += rk.pblk) {
           const int pb = std::min(rk.pblk, rk.nloc - p0), rows = ns * pb;
-          unpack_launch(dev, rk.b + static_cast<i64>(p0) * rk.npair, rk.npair, ns, pb, u);
+          rk.unpack(p0, pb, u);
           const double* byb = rk.by + static_cast<i64>(p0) * ns * nc;
           for (int s0 = 0; s0 < nset; s0 += sb) {
             const int m = std::min(sb, nset - s0);
@@ -1181,7 +1195,7 @@ void GtoMgpu::giao_nuclei(const NuclearShielding& task) {
 void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::vector<double>& centres, double* vj,
                       double* vk, std::optional<double> hybrid) {
   const int ns = orb_h_.nsph, nau = aux_h_.nsph, g = ngpu();
-  const i64 nn = static_cast<i64>(ns) * ns, np = npair(), sbc = static_cast<i64>(ns) * nocc;
+  const i64 nn = static_cast<i64>(ns) * ns, np = ranks_[0]->nrow, sbc = static_cast<i64>(ns) * nocc;
   LDFT_REQUIRE(nocc > 0 && nocc <= ns, "gto mgpu: invalid occupied column count");
   const char* gs_env = std::getenv("LOUPDFT_GIAO_SKIP_ONE_CENTER");
   const bool giao_skip = !(gs_env && std::string(gs_env) == "0");
@@ -1207,7 +1221,7 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
     {
       ArenaScope s1(ar);
       double* dp = ar.alloc<double>(np);
-      pack_sym_d(dev, rk.d_mat, ns, dp);
+      pack_sym_d(dev, rk.d_mat, ns, dp, rk.row_index);
       if (rk.nloc > 0) {
         double* cloc = ar.alloc<double>(rk.nloc);
         gemm(dev, 'T', 'N', rk.nloc, 1, static_cast<int>(np), 1.0, rk.b, static_cast<int>(np), dp,
@@ -1233,7 +1247,7 @@ void GtoMgpu::giao_jk(const double* co, int nocc, const double* d, const std::ve
           const int pb = std::min(rk.pblk, rk.nloc - p0), rows = ns * pb;
           const i64 off = static_cast<i64>(p0) * sbc;
           if (!reuse_by) {
-            unpack_launch(dev, rk.b + static_cast<i64>(p0) * np, np, ns, pb, u);
+            rk.unpack(p0, pb, u);
             gemm(dev, 'N', 'N', rows, nocc, ns, 1.0, u, rows, dco, ns, 0.0, bcb, rows);
           }
           giao_perm_bco(dev, ns, nocc, pb, reuse_by ? rk.by + off : bcb, bt_co + off);

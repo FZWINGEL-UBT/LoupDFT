@@ -291,10 +291,8 @@ int ldft_gto_build_ldf(ldft_gto* g, const double* w, const double* m) {
 int ldft_gto_fit_bytes(ldft_gto* g, unsigned long long* sparse_bytes, unsigned long long* dense_bytes) {
   return guarded_on(g, [&] {
     if (g->mgpu) {
-      const unsigned long long db =
-          static_cast<unsigned long long>(g->mgpu->npair()) * g->mgpu->naux() * sizeof(double);
-      *dense_bytes = db;
-      *sparse_bytes = db;
+      *dense_bytes = static_cast<unsigned long long>(g->mgpu->npair()) * g->mgpu->naux() * sizeof(double);
+      *sparse_bytes = g->mgpu->stored_fit_bytes();
     } else if (g->ldf) {
       *sparse_bytes = static_cast<unsigned long long>(g->ldf->sparse_bytes());
       *dense_bytes = static_cast<unsigned long long>(g->ldf->dense_bytes());

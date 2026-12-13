@@ -456,11 +456,24 @@ def test_screened_fit_rows(cart, cholesky, monkeypatch):
     monkeypatch.setenv("LOUPDFT_GTO_RAW_CMAX", "32")
     ref = DensityFit(mol, aux, gpus=[], grid_gib=0)
     fit = DensityFit(mol, aux, gpus=G3, grid_gib=0)
+    # Five independent diagonal blocks plus a triangular inverse map per rank.
+    n = mol.nao // 5
+    pairs = mol.nao * (mol.nao + 1) // 2
+    assert fit.dense_bytes == pairs * 8 * aux.nao
+    assert fit.sparse_bytes == 5 * n * (n + 1) // 2 * 8 * aux.nao + 3 * pairs * 4
     co = np.random.default_rng(59).normal(size=(mol.nao, 4))
     dm = co @ co.T
     np.testing.assert_allclose(fit.get_j(dm), ref.get_j(dm), atol=1e-9, rtol=1e-9)
     np.testing.assert_allclose(fit.get_k_factors(co), ref.get_k_factors(co), atol=1e-9, rtol=1e-9)
     np.testing.assert_allclose(fit.giao_jk(co), ref.giao_jk(co), atol=1e-8, rtol=1e-9)
+    left = np.random.default_rng(60).normal(size=(3, *co.shape))
+    for obj in (fit, ref):
+        obj.set_k_right(co)
+    for single, tol in ((False, 1e-9), (True, 1e-5)):
+        for obj in (fit, ref):
+            obj.set_k_single(single)
+        np.testing.assert_allclose(fit.get_k_right(left, anti=True), ref.get_k_right(left, anti=True),
+                                   atol=tol, rtol=tol)
 
 
 def test_ragged_raw_rounds_and_empty_giao_owner(monkeypatch):

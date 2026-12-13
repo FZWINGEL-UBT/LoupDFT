@@ -39,6 +39,7 @@ class GtoMgpu {
   int nao() const { return orb_h_.nsph; }
   int naux() const { return aux_h_.nsph; }
   int npair() const { return orb_h_.nsph * (orb_h_.nsph + 1) / 2; }
+  std::size_t stored_fit_bytes() const;
   int ngpu() const { return static_cast<int>(gpus_.size()); }
   std::string backend() const;
   void rank_layout(int rank, int* gpu, int* fitted, int* raw, int* grid, int* cosx) const;
