@@ -255,8 +255,11 @@ changes the convergence thresholds. Set `LOUPDFT_GTO_RECYCLE=0` to request
 full diagonalization at every step instead of guarded occupied solves.
 
 The response solver recomputes the residual after the TF32 predictor.
-On GPUs with fast double precision it uses FP64 for that exchange. On
-slow-FP64 GPUs the default FP32 exchange can leave a larger residual
+On GPUs with fast double precision it uses FP64 for that exchange.
+After FP64 replacement, a TF32-enabled solve can also use tensor cores
+for late correction products when all three relative residuals fall
+below ten times the requested tolerance. `LOUPDFT_CPHF_TF32=0` disables
+both uses. On slow-FP64 GPUs the default FP32 exchange can leave a larger residual
 than the CG estimate. Use `LOUPDFT_CPHF_F32=0` for FP64 exchange in
 the right-hand side and residual, and `LOUPDFT_CPHF_TF32=1` alongside
 it to keep the TF32 predictor on supported NVIDIA GPUs.

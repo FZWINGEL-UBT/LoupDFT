@@ -5452,6 +5452,39 @@ took 12 and 11 graph sweeps instead of eight, and reduced the certified
 gaps to 0.035 and 0.023 Ha. Rotating only a window around the frontier
 failed the certificate in every tested window on both molecules.
 
+### 15.44. Small late products in the magnetic response (13 Dec 2026)
+
+Keep the explicit FP64 residual replacement and start its correction in
+FP32. When all three residuals are within ten times the original target,
+allow TF32 for the **next** product only, reconsidering the decision
+after each step. This applies only to the first correction of a TF32
+predictor with FP64 replacement, not FP32 replacement, COSX or further
+restarts. The inner and outer stopping tests are unchanged.
+
+Matched `7bf8e20` → late products, same fresh-fit PBE0 protocol as §15.42,
+on A100 SXM4 80 GB. Seconds, medians. Two runs on two cards, new build
+only. Speedups compare against the **faster** new single-card run.
+
+| System | 1 GPU | 2 GPUs | 4 GPUs | Speedup 2 / 4 | CPHF + nuclei, 4 GPUs |
+|---|---:|---:|---:|---:|---:|
+| Ala4 / pcSseg-2 | 3.893 → 3.731 | 1.988 | 1.192 → 1.122 | 1.87× / 3.32× | 0.225 → 0.172 |
+| Ala8 / pcSseg-1 | 8.390 → 7.835 | 4.019 | 2.298 → 2.163 | 1.95× / 3.62× | 0.665 → 0.524 |
+
+Four-card wall fell by 54 and 77 ms across the two orders on Ala4,
+and 135 and 155 ms on Ala8. CPHF plus nuclei scaled 3.89× and 3.94×.
+Both peptides used seven rather than five tensor products out of nine
+CG steps, with one separate double exchange. Independently reapplying
+the double operator to each returned solution on one, two and four
+cards gave worst relative residuals of 1.59e-8 and 4.54e-9 against a
+1e-7 target. At fixed rank count energy and diamagnetic terms matched;
+the largest change in any shielding element was 2.92e-7 ppm. Across
+counts, maxima were 3.01e-11 Ha, 0.000588 ppm isotropic and 0.001753 ppm
+per element. NCCL and peer passed 43 cases each.
+
+On Ada, replaying actual response right-hand sides with FP64 replacement
+explicitly enabled cut solver-only times from 4.27 to 4.10 s and from
+9.65 to 9.21 s. The slower-device default remains as in §15.37.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

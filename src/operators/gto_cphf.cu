@@ -93,11 +93,10 @@ int cphf_solve(Device& dev, int n, int occ, const double* coeff, const double* e
     }, dots->sums[0]);
 
     double inner_bb[3]{};
+    CphfProduct product = outer ? CphfProduct::Single : predictor;
     for (int cycle = 0; cycle < max_cycle; ++cycle) {
       ++iterations;
-      // Only the first solution gets an explicit residual replacement.
-      // Subsequent corrections must use the original FP32 exchange.
-      project(p, outer ? CphfProduct::Single : predictor);
+      project(p, product);
       const int prev = cycle & 1, next = 1 - prev;
       // A p = (ev - eo) p - ax/2 Cv^T K[D1] Co. Reuse K for Ap and
       // factors for the preconditioned residual until the next projection.
@@ -134,6 +133,13 @@ int cphf_solve(Device& dev, int n, int occ, const double* coeff, const double* e
         if (outer) *relative = worst_relative(host.sums[next], bb);
         break;
       }
+      // Inexact Krylov relaxation (Simoncini & Szyld, SIAM J. Sci.
+      // Comput. 25, 454–477, 2003): the absolute error of the product
+      // shrinks with the correction. Only after FP64 replacement, use
+      // tensor products within one decade of the requested tolerance on
+      // all axes. Reconsider after each step; later restarts stay FP32.
+      if (outer == 1 && predictor == CphfProduct::Tf32 && replacement == CphfProduct::Double)
+        product = worst_relative(host.sums[next], bb) < 10 * tol ? CphfProduct::Tf32 : CphfProduct::Single;
       parallel_for(dev, 3 * vo, [=] __device__(i64 i) {
         const i64 x = i / vo;
         const double rz = dots->sums[prev][2 * x + 1];
