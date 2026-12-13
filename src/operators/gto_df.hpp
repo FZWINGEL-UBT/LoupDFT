@@ -260,8 +260,9 @@ void sph_axis(Device& dev, const GtoDf::DevBasis& b, int j0, int nj, int cbase, 
 // T^T X T for cb column-major nco x nco orbital blocks (tmp: nco x nao x cb).
 void orb_to_sph(Device& dev, const GtoDf::DevBasis& orb, const double* cart, double* tmp, double* out, int cb);
 // Transform all three axes directly into out[pair(m,n) + p*npair] for p in [0,pb).
+// With a device list of surviving m + n*nao, write just those rows with stride nrows.
 void pack_3c(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, int p0, int pb, int c0,
-             const double* cart, double* out);
+             const double* cart, double* out, const int* rows = nullptr, int nrows = 0);
 // Three column-major blocks: j -= hybrid/2 * (raw_k - raw_k^T).
 void giao_potential(Device& dev, int n, double hybrid, double* j, const double* raw_k);
 // Transform packed lower Cartesian dipoles into three skew field panels. Contract J in FP64;

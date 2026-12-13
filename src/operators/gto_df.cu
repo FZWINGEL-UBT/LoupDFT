@@ -293,19 +293,20 @@ void GtoDf::exchange_single(const double* x, const double* y, int ncol, double* 
 }
 
 void pack_3c(Device& dev, const GtoDf::DevBasis& orb, const GtoDf::DevBasis& aux, int p0, int pb, int c0,
-             const double* cart, double* out) {
+             const double* cart, double* out, const int* rows, int nrows) {
   const int ns = orb.nsph, nc = orb.ncart;
-  const i64 nn = i64(ns) * ns, np = (nn + ns) / 2;
+  const i64 nn = i64(ns) * ns, np = rows ? nrows : (nn + ns) / 2;
   const int *ao = orb.sph_off, *ar = orb.sph_row, *off = aux.sph_off + p0, *row = aux.sph_row;
   const double *av = orb.sph_val, *val = aux.sph_val;
   // A pair shares its sparse orbital columns across the whole auxiliary panel.
   // m >= n needs only lower shell pairs: each transform column stays
   // inside its shell, and diagonal shell blocks contain both directions.
-  parallel_for(dev, nn, [=] __device__(i64 i) {
-    const int m = i % ns, n = i / ns;
+  parallel_for(dev, rows ? nrows : nn, [=] __device__(i64 i) {
+    const i64 mn = rows ? rows[i] : i;
+    const int m = mn % ns, n = mn / ns;
     if (m < n) return;
     const int a0 = ao[m], a1 = ao[m + 1], b0 = ao[n], b1 = ao[n + 1];
-    const i64 index = pair_index(m, n, ns);
+    const i64 index = rows ? i : pair_index(m, n, ns);
     for (int p = 0; p < pb; ++p) {
       double v = 0;
       for (int k = off[p]; k < off[p + 1]; ++k) {

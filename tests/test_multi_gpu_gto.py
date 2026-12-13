@@ -444,6 +444,25 @@ def test_nuclear_shielding_displaced_molecule(gpus, cart, zeta):
     np.testing.assert_allclose(got[1], para, atol=2e-10, rtol=2e-12)
 
 
+@pytest.mark.parametrize("cart", [False, True])
+@pytest.mark.parametrize("cholesky", ["0", "1"])
+def test_screened_fit_rows(cart, cholesky, monkeypatch):
+    # The long separation kills interfragment shell pairs. All fragments
+    # retain d shells, including off-diagonal entries within diagonal shells.
+    mol, aux = _mol_and_aux(H2O_SYM * 5, np.vstack([H2O_POS + [40. * i, 0., 0.] for i in range(5)]))
+    mol.cart = cart
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
+    monkeypatch.setenv("LOUPDFT_GTO_CHOLESKY_W", cholesky)
+    monkeypatch.setenv("LOUPDFT_GTO_RAW_CMAX", "32")
+    ref = DensityFit(mol, aux, gpus=[], grid_gib=0)
+    fit = DensityFit(mol, aux, gpus=G3, grid_gib=0)
+    co = np.random.default_rng(59).normal(size=(mol.nao, 4))
+    dm = co @ co.T
+    np.testing.assert_allclose(fit.get_j(dm), ref.get_j(dm), atol=1e-9, rtol=1e-9)
+    np.testing.assert_allclose(fit.get_k_factors(co), ref.get_k_factors(co), atol=1e-9, rtol=1e-9)
+    np.testing.assert_allclose(fit.giao_jk(co), ref.giao_jk(co), atol=1e-8, rtol=1e-9)
+
+
 def test_ragged_raw_rounds_and_empty_giao_owner(monkeypatch):
     # Cartesian shell sizes 1,6,1,1 give raw partitions (s+d), (), (s+s) on three ranks.
     # Split the first rank into two rounds. The last rank's fitted P are below its entire Q slice.

@@ -145,6 +145,39 @@ double shell_extent(const Shell& s, const std::vector<double>& exps, const std::
   return r;
 }
 
+// The orbital transform stays within a shell pair and W only acts along
+// the auxiliary axis. Thus rows omitted by screened_pairs remain exactly
+// zero through fitting. Keep the surviving rows in lower-column order.
+std::vector<int> fit_rows(const HostBasis& orb, const std::vector<std::pair<int, int>>& pairs,
+                          int ncart, int max_cols, std::size_t room) {
+  const int nsh = static_cast<int>(orb.shells.size()), ns = orb.nsph;
+  if (pairs.empty() || pairs.size() == std::size_t(nsh) * (nsh + 1) / 2) return {};
+  std::vector<int> start(nsh + 1);
+  for (int a = 0; a < nsh; ++a) {
+    const int l = orb.shells[a].l;
+    start[a + 1] = start[a] + (ns == ncart ? ncart_of(l) : 2 * l + 1);
+  }
+  std::size_t count = 0;
+  for (auto [a, b] : pairs) {
+    const int m = start[a + 1] - start[a], n = start[b + 1] - start[b];
+    count += a == b ? m * (m + 1) / 2 : m * n;
+  }
+  // Don't shrink the raw panels for a nearly dense molecule, or if the
+  // extra fitted shard would consume over half the available scratch.
+  if (count * 5 > std::size_t(ns) * (ns + 1) * 2 || count * (8LL * max_cols + 4) > room / 2) return {};
+  std::vector<std::vector<int>> partners(nsh);
+  for (auto [a, b] : pairs) partners[b].push_back(a);
+  std::vector<int> rows;
+  rows.reserve(count);
+  for (int b = 0; b < nsh; ++b) {
+    std::sort(partners[b].begin(), partners[b].end());
+    for (int j = start[b]; j < start[b + 1]; ++j)
+      for (int a : partners[b])
+        for (int i = std::max(j, start[a]); i < start[a + 1]; ++i) rows.push_back(i + ns * j);
+  }
+  return rows;
+}
+
 // Partition points (npoints x 4) into G spatially compact subsets balanced by chunk cost (n * na^p).
 void partition_points(std::span<const double> points, const HostBasis& orb, int ngpu, int target_block,
                       bool quadratic_ao, std::vector<std::vector<int>>& out_idx,
@@ -689,10 +722,23 @@ void GtoMgpu::build(const double* w) {
   const int nco = ranks_[0]->orb.ncart;
   // Cartesian input and packed output coexist; no full spherical panels.
   const i64 cart = static_cast<i64>(nco) * nco;
-  const i64 gathered = std::min(g * np, cart + nn + 2 * np);
-  const double per_c = 8.0 * (cart + gathered) +
-                       sizeof(Triple) * static_cast<double>(pairs_.size());
-  int cmax = static_cast<int>(std::clamp(0.80 * min_room / per_c, 1.0, 2048.0));
+  const int max_cols = ranks_[0]->nloc;
+  auto rows = fit_rows(orb_h_, pairs_, nco, max_cols, min_room);
+  auto panel_width = [&](i64 nrow, std::size_t room) {
+    const i64 gathered = std::min(g * nrow, cart + nn + 2 * nrow);
+    const double per_c = 8.0 * (cart + gathered) + sizeof(Triple) * static_cast<double>(pairs_.size());
+    return static_cast<int>(std::clamp(0.80 * room / per_c, 1.0, 2048.0));
+  };
+  int cmax = panel_width(np, min_room);
+  if (!rows.empty()) {
+    const auto room = min_room - rows.size() * (sizeof(int) + sizeof(double) * max_cols);
+    const int width = panel_width(rows.size(), room);
+    if (std::any_of(aux_h_.shells.begin(), aux_h_.shells.end(), [=](const Shell& s) { return ncart_of(s.l) > width; }))
+      rows.clear();
+    else
+      cmax = width;
+  }
+  const i64 nr = rows.empty() ? np : static_cast<i64>(rows.size());
   if (const char* e = std::getenv("LOUPDFT_GTO_RAW_CMAX")) cmax = std::max(1, std::min(cmax, std::atoi(e)));
 
   struct RawBlock {
@@ -721,7 +767,7 @@ void GtoMgpu::build(const double* w) {
 
   // Write into each rank's gather segment. Wide groups stream one
   // source at a time so scratch stays bounded independently of rank count.
-  const i64 sxc = cart, slot = np * max_qb;
+  const i64 sxc = cart, slot = nr * max_qb;
   const i64 limit = (sxc + nn) * max_cb + 2 * slot;
   i64 packed_count = 0;
   const bool vendor_gather = comms_[0]->has_uniform_gather();
@@ -730,7 +776,7 @@ void GtoMgpu::build(const double* w) {
     i64 count = 0, widest = 0;
     for (const auto& blocks : sched) {
       if (round >= blocks.size()) continue;
-      const i64 length = np * blocks[round].qb;
+      const i64 length = nr * blocks[round].qb;
       count += length;
       widest = std::max(widest, length);
     }
@@ -747,9 +793,9 @@ void GtoMgpu::build(const double* w) {
     for (int src = 0; src < g; ++src) {
       if (round >= sched[src].size()) continue;
       RawBlock& blk = sched[src][round];
-      const i64 length = uniform ? widest : np * blk.qb;
+      const i64 length = uniform ? widest : nr * blk.qb;
       blk.offset = offset;
-      blk.padding = length - np * blk.qb;
+      blk.padding = length - nr * blk.qb;
       segments[round].push_back({offset * sizeof(double), length * sizeof(double), src});
       offset += length;
     }
@@ -761,6 +807,13 @@ void GtoMgpu::build(const double* w) {
     Device& dev = *rk.dev;
     auto& ar = dev.arena();
     ArenaScope sc(ar);
+    int* active = nullptr;
+    double* fitted = rk.b;
+    if (!rows.empty()) {
+      active = ar.alloc<int>(nr);
+      dev.upload(active, rows.data(), nr * sizeof(int));
+      fitted = ar.alloc<double>(nr * rk.nloc);
+    }
     double* cartesian = ar.alloc<double>(sxc * max_cb);
     double* packed = ar.alloc<double>(packed_count);
     TripleBlocks triples(dev, orb_h_, aux_h_, pairs_, rk.dipoles ? kSmallLR : kSmallL, false);
@@ -771,7 +824,7 @@ void GtoMgpu::build(const double* w) {
       if (round >= sched[r].size()) return;
       const RawBlock& blk = sched[r][round];
       const auto [nt, nsmall] = triples.expand(dev, rk.orb.nshell, blk.s0, blk.s1, d_tr);
-      if (need_zero) dev.zero(cartesian, static_cast<std::size_t>(sxc) * blk.cb * sizeof(double));
+      if (need_zero && !active) dev.zero(cartesian, static_cast<std::size_t>(sxc) * blk.cb * sizeof(double));
       if (rk.dipoles) {
         const i64 stride = rk.component_stride, np_cart = cart_pairs(nco);
         double* x = rk.dipoles + (blk.c0 - rk.cart_first) * np_cart;
@@ -793,8 +846,8 @@ void GtoMgpu::build(const double* w) {
       if (!round || segments[round - 1].empty()) evaluate(round);
       if (round < sched[r].size()) {
         const RawBlock& blk = sched[r][round];
-        pack_3c(dev, rk.orb, rk.aux, blk.q0, blk.qb, blk.c0, cartesian, packed + blk.offset);
-        if (blk.padding) dev.zero(packed + blk.offset + np * blk.qb, blk.padding * sizeof(double));
+        pack_3c(dev, rk.orb, rk.aux, blk.q0, blk.qb, blk.c0, cartesian, packed + blk.offset, active, nr);
+        if (blk.padding) dev.zero(packed + blk.offset + nr * blk.qb, blk.padding * sizeof(double));
       }
       if (gather) {
         if (round + 1 < nrounds)
@@ -806,16 +859,24 @@ void GtoMgpu::build(const double* w) {
         if (round >= sched[src].size()) continue;
         const RawBlock& blk = sched[src][round];
         double* ptr = packed + (gather ? blk.offset : (r == src ? 0 : slot));
-        if (!gather) rk.comm->broadcast_device(ptr, np * blk.qb, src);
+        if (!gather) rk.comm->broadcast_device(ptr, nr * blk.qb, src);
         const int j0 = rk.first_fitted(blk.q0);
         if (j0 < rk.nloc) {
           // The first raw block covers all fitted columns, even for triangular W.
           // Initialize B with that product rather than zeroing and rereading it.
-          gemm(dev, 'N', 'N', static_cast<int>(np), rk.nloc - j0, blk.qb, 1.0, ptr, static_cast<int>(np),
+          gemm(dev, 'N', 'N', static_cast<int>(nr), rk.nloc - j0, blk.qb, 1.0, ptr, static_cast<int>(nr),
                rk.w_sub + blk.q0 + static_cast<i64>(j0) * nau, nau, blk.q0 == 0 ? 0.0 : 1.0,
-               rk.b + static_cast<i64>(j0) * np, static_cast<int>(np));
+               fitted + static_cast<i64>(j0) * nr, static_cast<int>(nr));
         }
       }
+    }
+    if (active) {
+      double* b = rk.b;
+      dev.zero(b, np * rk.nloc * sizeof(double));
+      parallel_for(dev, nr * rk.nloc, [=] __device__(i64 t) {
+        const int mn = active[t % nr];
+        b[pair_index(mn % ns, mn / ns, ns) + t / nr * np] = fitted[t];
+      });
     }
     dev.sync();
   });
