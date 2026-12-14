@@ -197,28 +197,94 @@ class _Placement(NamedTuple):
         return self.arena <= room and (host_room is None or self.host <= max(0, host_room))
 
 
-def _dense_plan(n, aux, occ, room, host_room, host_b, host_work, direct, cap, grid, *, scf_only=False):
-    """Mirror the native unpack-block rounding, two staging slots and simultaneous BY / BC'."""
+def _screened_fit_pairs(mol, si, sd, e, c, ad, min_cols):
+    """Conservative vectorized mirror of gto_df.cu:screened_pairs + gto_fit.cuh:fit_rows.
+    Returns (np_resident, np_full); never underestimates the native resident row count."""
+    n = int(mol.nao)
+    np_full = n * (n + 1) // 2
+    nsh = len(si)
+    if nsh == 0 or len(ad) == 0 or min_cols <= 0:
+        return np_full, np_full
+    cfac = float(np.max(np.abs(ad[:, 3])))
+    if cfac <= 0.0:
+        return np_full, np_full
+    ls = si[:, 0]
+    nprims = si[:, 1]
+    prims = si[:, 2]
+    nsp = ((ls + 1) * (ls + 2) // 2) if mol.cart else (2 * ls + 1)
+    pmax = int(nprims.max())
+    facs = np.abs(sd[:, 3])
+    ep = np.full((nsh, pmax), np.inf, dtype=float)
+    cp = np.zeros((nsh, pmax), dtype=float)
+    for s in range(nsh):
+        p0, np_s = int(prims[s]), int(nprims[s])
+        ep[s, :np_s] = e[p0:p0 + np_s]
+        cp[s, :np_s] = np.abs(c[p0:p0 + np_s]) * facs[s]
+    amin = ep.min(axis=1)
+    cmax = cp.max(axis=1)
+    centers = sd[:, :3]
+    diff = centers[:, None, :] - centers[None, :, :]
+    r2 = np.einsum("ijk,ijk->ij", diff, diff)
+    mu_min = (amin[:, None] * amin[None, :]) / (amin[:, None] + amin[None, :])
+    ub = np.exp(-mu_min * r2) * (cmax[:, None] * cmax[None, :]) * cfac
+    cand_a, cand_b = np.nonzero(np.tril(ub >= 0.45e-15))
+    count = 0
+    for k0 in range(0, len(cand_a), 8192):
+        aa = cand_a[k0:k0 + 8192]
+        bb = cand_b[k0:k0 + 8192]
+        ea = ep[aa, :, None]
+        eb = ep[bb, None, :]
+        ca = cp[aa, :, None]
+        cb = cp[bb, None, :]
+        with np.errstate(over="ignore", invalid="ignore"):
+            mu = (ea * eb) / (ea + eb)
+            v = np.exp(-mu * r2[aa, bb, None, None]) * (ca * cb) * cfac
+        v = np.where(np.isfinite(v), v, 0.0)
+        keep = np.max(v, axis=(1, 2)) >= 0.49e-15
+        ak = aa[keep]
+        bk = bb[keep]
+        diag = ak == bk
+        count += int(np.sum(np.where(diag, nsp[ak] * (nsp[ak] + 1) // 2, nsp[ak] * nsp[bk])))
+    if count > 0 and count * 5 <= np_full * 4 and (np_full - count) * min_cols * 8 >= (np_full + count) * 4 + 512:
+        return count, np_full
+    return np_full, np_full
+
+
+def _dense_plan_single(n, aux, occ, room, host_room, host_b, host_work, direct, cap, grid, unpack, *,
+                       scf_only=False, res_col=None, need_cubic=True, aux_raw=None, skip_metric=False):
     col = 4 * n * (n + 1)
-    unpack = int(float(os.environ.get("LOUPDFT_GTO_UNPACK_MB", "1024")) * 2**20)
+    rcol = col if res_col is None else res_col
+    row_map = (4 * (n * (n + 1) // 2) + 4 * (rcol // 8) + 4096) if (res_col is not None and res_col < col) else 0
+    araw = aux if aux_raw is None else aux_raw
     block = max(1, min(aux, unpack // (8 * n * n)))
-    base = 3 * min(unpack, 8 * aux * n * n) + 24 * aux**2 + 500_000_000 + grid
+    metric_work = (8 * aux * araw + (64 << 20)) if skip_metric else (24 * araw**2)
+    slack = 500_000_000 if need_cubic else 350_000_000
+    base = 3 * min(unpack, 8 * aux * n * n) + metric_work + slack + grid
     cubic = 8 * n * aux * occ
-    wh = host_work == "1" or (host_work == "auto" and col * aux + base + 2 * cubic > room)
-    work = base + (_GIB if wh else 2 * cubic)
+    res_b = aux * rcol + row_map
+    if need_cubic:
+        wh = host_work == "1" or (host_work == "auto" and res_b + base + 2 * cubic > room)
+        work = base + (_GIB if wh else 2 * cubic)
+    else:
+        wh = host_work == "1"
+        work = base + (0 if wh else min(cubic, 256 << 20))
     budget = room - work
-    can_store = budget >= aux * col and (cap is None or cap >= aux * col)
+    can_store = budget >= res_b and (cap is None or cap >= aux * col)
     cols = aux if host_b == "0" or (host_b == "auto" and can_store) else 0
-    if cols < aux:
+    if cols == aux:
+        arena = work + res_b
+        host = (1 if scf_only else 2) * cubic if wh else 0
+    else:
         stage = 0 if os.environ.get("LOUPDFT_GTO_STAGE") == "0" else 2 * col * block
         if host_b == "auto":
-            budget -= stage
+            b_rem = budget - stage
             if cap is not None:
-                budget = min(budget, cap)
-            cols = max(0, budget // (col * block)) * block
+                b_rem = min(b_rem, cap)
+            cols = max(0, b_rem // (col * block)) * block
         work += stage
-    host = col * (aux - cols) + ((1 if scf_only else 2) * cubic if wh else 0)
-    stored = _Placement(cols, wh, False, work + col * cols, host)
+        arena = work + col * cols
+        host = col * (aux - cols) + ((1 if scf_only else 2) * cubic if wh else 0)
+    stored = _Placement(cols, wh, False, arena, host)
     if direct != "1" and (direct == "0" or host_b != "auto" or stored.fits(room, host_room)):
         return stored
     # Direct recomputes B and retains Y rather than BY. Try both placements of
@@ -230,6 +296,51 @@ def _dense_plan(n, aux, occ, room, host_room, host_b, host_work, direct, cap, gr
     if not scf_only and not wh:
         arena = max(arena, base + cubic)
     return _Placement(0, wh, True, arena, cubic if wh and not scf_only else 0)
+
+
+def _dense_plan_with_unpack(n, aux, occ, room, host_room, host_b, host_work, direct, cap, grid, *,
+                            scf_only=False, res_col=None, need_cubic=True, shrink_unpack=False,
+                            aux_raw=None, skip_metric=False, unpack_cap=None):
+    """Mirror the native unpack-block rounding, two staging slots and simultaneous BY / BC'.
+    When shrink_unpack is True and LOUPDFT_GTO_UNPACK_MB is unset, shrink unpack dynamically so
+    stored B stays device-resident (or fits cleanly in tight room without arena > room OOM)."""
+    env_ub = os.environ.get("LOUPDFT_GTO_UNPACK_MB")
+    unpack0 = int(float(env_ub if env_ub is not None else "1024") * 2**20)
+    if unpack_cap is not None and env_ub is None:
+        unpack0 = min(unpack0, int(unpack_cap))
+    min_u = min(unpack0, max(16 * n * n, 64 << 20))
+    kw = dict(scf_only=scf_only, res_col=res_col, need_cubic=need_cubic,
+              aux_raw=aux_raw, skip_metric=skip_metric)
+    if not shrink_unpack or env_ub is not None:
+        return _dense_plan_single(n, aux, occ, room, host_room, host_b, host_work, direct, cap, grid, unpack0, **kw), unpack0
+    cands = []
+    for mb in (1024, 768, 512, 256, 128, 64, 32):
+        u = min(unpack0, mb << 20)
+        if u >= min_u and u not in cands:
+            cands.append(u)
+    if min_u not in cands:
+        cands.append(min_u)
+    best = None
+    for u in cands:
+        p = _dense_plan_single(n, aux, occ, room, host_room, host_b, host_work, direct, cap, grid, u, **kw)
+        if p.fits(room, host_room) and p.cols == aux:
+            return p, u
+        if best is None:
+            best = (p, u)
+        else:
+            bp, _ = best
+            p_ok, bp_ok = p.fits(room, host_room), bp.fits(room, host_room)
+            if (p_ok and not bp_ok) or (p_ok == bp_ok and p.cols > bp.cols) or (
+                not p_ok and not bp_ok and p.arena < bp.arena
+            ):
+                best = (p, u)
+    return best
+
+
+def _dense_plan(n, aux, occ, room, host_room, host_b, host_work, direct, cap, grid, *, scf_only=False):
+    """Mirror the native unpack-block rounding, two staging slots and simultaneous BY / BC'."""
+    return _dense_plan_with_unpack(n, aux, occ, room, host_room, host_b, host_work, direct, cap, grid,
+                                   scf_only=scf_only)[0]
 
 
 def _matches_pcsseg2(mol):
@@ -300,7 +411,8 @@ class DensityFit:
 
     def __init__(self, mol, auxmol, arena_gib=None, lindep=1e-9, grid_gib=1.0,
                  fit_method=None, ldf_rdom=None, ldf_pcut=None, omega=0.0, compress=0.0, *, gpus=None, _profile=None,
-                 _require_stored=False, _prepare_giao=False, _prepare_core=False, _start_workers=None):
+                 _require_stored=False, _prepare_giao=False, _prepare_core=False, _start_workers=None,
+                 _need_cubic=True, _room_cap=None, _unpack_mb=None):
         import ctypes
 
         from ._lib import check, lib
@@ -328,6 +440,9 @@ class DensityFit:
         col = 4 * n * (n + 1)
         grid = int(grid_gib * _GIB)
         cubic = 8 * n * aux * occ
+        plan_aux = aux
+        wfit_pre = None
+        unpack_override = None
 
         def create(rdom_bohr=0.0, pcut=0.0):
             h = ctypes.c_void_p()
@@ -386,15 +501,46 @@ class DensityFit:
             local_arena = 24 * aux**2 + max(min(3.5 * _GIB, 2.5 * cubic),
                                            min(2 * _GIB, 24 * n**2 * min(aux, 256))) + 400_000_000 + grid
             if self.fit_method == "dense":
+                if compress > 0.0 and self.omega >= 0.0:
+                    # Pre-compute the smooth-kernel metric eigenbasis on CPU before arena sizing so
+                    # _dense_plan budgets for the compressed auxiliary rank naux_eff, not naux_raw.
+                    if self.omega != 0.0:
+                        with auxmol.with_range_coulomb(self.omega):
+                            m_pre = auxmol.intor("int2c2e")
+                    else:
+                        m_pre = auxmol.intor("int2c2e")
+                    w_pre, v_pre = np.linalg.eigh(m_pre)
+                    thr_pre = max(float(compress), float(lindep))
+                    keep_pre = w_pre > thr_pre
+                    if not np.any(keep_pre):
+                        keep_pre[-1] = True
+                    plan_aux = int(np.sum(keep_pre))
+                    if plan_aux < aux:
+                        wfit_pre = np.ascontiguousarray((v_pre[:, keep_pre] / np.sqrt(w_pre[keep_pre])).T)
+                    del m_pre, w_pre, v_pre
+                np_res, _ = _screened_fit_pairs(mol, si, sd, e, c, ad, plan_aux)
+                res_col = 8 * np_res
                 host_avail = _host_available_bytes()
                 # Metric factorization, DIIS and GIAO. Nuclear operators are contracted on device.
                 host_base = 80 * aux**2 + 320 * n**2
                 host_room = None if host_avail is None else int(0.8 * host_avail) - host_base
                 eff_dir = "0" if (dir_env == "auto" and (_require_stored or compress > 0.0)) else dir_env
-                plan = _dense_plan(n, aux, occ, room, host_room, mode, hw_env, eff_dir, cap, grid,
-                                   scf_only=_profile == "scf")
+                shrink_u = (eff_dir == "0")
+                u_cap = None if _unpack_mb is None else int(float(_unpack_mb) * 2**20)
+                eff_room = room if _room_cap is None else min(room, int(_room_cap))
+                plan_kw = dict(scf_only=_profile == "scf", res_col=res_col, need_cubic=_need_cubic,
+                               shrink_unpack=shrink_u, aux_raw=aux, skip_metric=(wfit_pre is not None),
+                               unpack_cap=u_cap)
+                plan, unpack_used = _dense_plan_with_unpack(
+                    n, plan_aux, occ, eff_room, host_room, mode, hw_env, eff_dir, cap, grid, **plan_kw)
+                if _room_cap is not None and eff_room < room and (
+                    plan.cols < plan_aux or not plan.fits(eff_room, host_room)
+                ):
+                    plan, unpack_used = _dense_plan_with_unpack(
+                        n, plan_aux, occ, room, host_room, mode, hw_env, eff_dir, cap, grid, **plan_kw)
                 if ((plan.direct and dir_env == "auto")
-                        or (plan.cols < aux and mode == "auto" and cap is None)):
+                        or (plan.cols < plan_aux and mode == "auto" and cap is None)
+                        or (shrink_u and not plan.fits(room, host_room))):
                     # Reclaim uncollected Python handles and pooled Device arenas before spilling B to
                     # host or falling back to direct/local mode (avoids false direct-mode errors on 16 GB GPUs).
                     import gc
@@ -404,8 +550,17 @@ class DensityFit:
                     release_cached_devices()
                     check(lib().ldft_gpu_mem_info_on(gpu, ctypes.byref(free), ctypes.byref(total)))
                     room = int((free.value - max(1, 0.1 * total.value)) * _GIB)
-                    plan = _dense_plan(n, aux, occ, room, host_room, mode, hw_env, eff_dir, cap, grid,
-                                       scf_only=_profile == "scf")
+                    eff_room = room if _room_cap is None else min(room, int(_room_cap))
+                    plan, unpack_used = _dense_plan_with_unpack(
+                        n, plan_aux, occ, eff_room, host_room, mode, hw_env, eff_dir, cap, grid, **plan_kw)
+                    if _room_cap is not None and eff_room < room and (
+                        plan.cols < plan_aux or not plan.fits(eff_room, host_room)
+                    ):
+                        plan, unpack_used = _dense_plan_with_unpack(
+                            n, plan_aux, occ, room, host_room, mode, hw_env, eff_dir, cap, grid, **plan_kw)
+                if (os.environ.get("LOUPDFT_GTO_UNPACK_MB") is None
+                        and (shrink_u or u_cap is not None) and unpack_used < (1024 << 20)):
+                    unpack_override = f"{unpack_used / 2**20:.3f}"
                 if (_profile and plan.direct and host_room is not None and host_room >= 0
                         and not plan.fits(room, host_room) and _matches_pcsseg2(mol)):
                     rescue = _rescue_plan(_profile, n, aux, occ, mol.nao_cart(), int(ai[:, 0].max()), grid,
@@ -460,7 +615,7 @@ class DensityFit:
             if os.environ.get("LOUPDFT_GTO_PROFILE"):
                 print(f"[gto] placement: {'direct (B recomputed)' if self.direct else 'B stored'}, work arrays "
                       f"{'host' if self.work_host else 'device'}, arena {arena_gib:.2f} GiB", flush=True)
-            if not self.direct and self.b_device_cols < self.naux:
+            if not self.direct and self.b_device_cols < plan_aux:
                 check(lib().ldft_gto_set_b_device_cols(self._h, self.b_device_cols))
         self.naux_raw = self.naux
         wfit = None
@@ -471,79 +626,96 @@ class DensityFit:
         built = False
         self._fused_giao = False
         self._prepared_core = None
-        if device_factor:
-            # Shielding consumes the device factor, not the host metric.
-            # Only defer when regenerating it fits inside one planned FP64
-            # unpack panel, even with B and the occupied factors still live.
-            defer = False
-            if _prepare_giao and auto_arena and self._in_core_df:
-                unpack = int(float(os.environ.get("LOUPDFT_GTO_UNPACK_MB", "1024")) * 2**20)
-                pb = min(aux // max(1, len(self.gpus)), 65535, max(1, unpack // (8 * n * n)))
-                defer = _metric_scratch(len(ai), auxmol.nao_cart(), aux) + 4 * 256 <= 8 * n * n * pb
-            out = None
-            if not defer:
-                self.metric = np.empty((aux, aux))
-                out = _ptr(self.metric)
-            accepted, prepared = ctypes.c_int(), ctypes.c_int()
-            args = (self._h, out, ctypes.c_double(lindep), ctypes.byref(accepted))
-            fuse = distributed and _prepare_giao and os.environ.get("LOUPDFT_GTO_FUSE_GIAO") == "1"
-            if distributed and _prepare_core:
-                self._prepared_core = np.empty((8, self.nao, self.nao))
-                check(lib().ldft_gto_build_cholesky_core(*args, ctypes.byref(prepared) if fuse else None,
-                                                        *self._core_args(self._prepared_core)))
-            elif fuse:
-                check(lib().ldft_gto_build_cholesky_giao(*args, ctypes.byref(prepared)))
-            else:
-                check(lib().ldft_gto_build_cholesky(*args))
-            self._fused_giao = bool(prepared.value)
-            built = bool(accepted.value)
-        if not built:
-            m = self.metric  # includes the spectral fallback on rejected pivots
-        if compress > 0.0:
-            # Smooth-kernel spectral auxiliary compression (e.g. erf(omega r)/r):
-            # keep only eigenmodes of M with eigenvalue > max(compress, lindep), yielding rectangular W_r (r x naux).
-            w, v = np.linalg.eigh(m)
-            thr = max(float(compress), float(lindep))
-            keep = w > thr
-            if not np.any(keep):
-                keep[-1] = True
-            naux_eff = int(np.sum(keep))
-            if naux_eff < self.naux:
-                wfit = np.ascontiguousarray((v[:, keep] / np.sqrt(w[keep])).T)
-                check(lib().ldft_gto_build_df_compressed(self._h, _ptr(wfit), ctypes.c_int(naux_eff)))
-                self.naux = naux_eff
-                if distributed:
-                    self.b_device_cols = naux_eff
-                built = True
-        if not built:
-            if cholesky and not device_factor:
-                # W = L^-1 (M = L L^T): W^T W = M^-1 as for M^-1/2, half the flops in B <- B_raw W^T. Only when
-                # the metric is far from linear dependence (smallest pivot^2 / largest diagonal > 1e3 lindep).
-                import scipy.linalg
-                try:
-                    lo = scipy.linalg.cholesky(m, lower=True)
-                    piv = np.diag(lo) ** 2
-                    if piv.min() > 1e3 * lindep * max(1.0, np.diag(m).max()):
-                        # Use the same factorization at every rank count.
-                        rhs = np.eye(self.naux, order="F")
-                        wfit = np.ascontiguousarray(scipy.linalg.solve_triangular(
-                            lo, rhs, lower=True, overwrite_b=True))
-                        del rhs
-                except np.linalg.LinAlgError:
-                    wfit = None
-            if wfit is None:
-                w, v = np.linalg.eigh(m)
-                keep = w > lindep
-                if self.fit_method == "local":
-                    x = v[:, keep] / np.sqrt(w[keep])
-                    wfit = np.ascontiguousarray(x @ v[:, keep].T)
+        prev_unpack_env = os.environ.get("LOUPDFT_GTO_UNPACK_MB")
+        if unpack_override is not None:
+            os.environ["LOUPDFT_GTO_UNPACK_MB"] = unpack_override
+        try:
+            if device_factor:
+                # Shielding consumes the device factor, not the host metric.
+                # Only defer when regenerating it fits inside one planned FP64
+                # unpack panel, even with B and the occupied factors still live.
+                defer = False
+                if _prepare_giao and auto_arena and self._in_core_df:
+                    unpack = int(float(os.environ.get("LOUPDFT_GTO_UNPACK_MB", "1024")) * 2**20)
+                    pb = min(aux // max(1, len(self.gpus)), 65535, max(1, unpack // (8 * n * n)))
+                    defer = _metric_scratch(len(ai), auxmol.nao_cart(), aux) + 4 * 256 <= 8 * n * n * pb
+                out = None
+                if not defer:
+                    self.metric = np.empty((aux, aux))
+                    out = _ptr(self.metric)
+                accepted, prepared = ctypes.c_int(), ctypes.c_int()
+                args = (self._h, out, ctypes.c_double(lindep), ctypes.byref(accepted))
+                fuse = distributed and _prepare_giao and os.environ.get("LOUPDFT_GTO_FUSE_GIAO") == "1"
+                if distributed and _prepare_core:
+                    self._prepared_core = np.empty((8, self.nao, self.nao))
+                    check(lib().ldft_gto_build_cholesky_core(*args, ctypes.byref(prepared) if fuse else None,
+                                                            *self._core_args(self._prepared_core)))
+                elif fuse:
+                    check(lib().ldft_gto_build_cholesky_giao(*args, ctypes.byref(prepared)))
                 else:
-                    wfit = np.zeros((self.naux, self.naux), dtype=float)
-                    wfit[: int(np.sum(keep)), :] = (v[:, keep] / np.sqrt(w[keep])).T
-            if self.fit_method == "local":
-                check(lib().ldft_gto_build_ldf(self._h, _ptr(wfit), _ptr(m)))
-            else:
-                check(lib().ldft_gto_build_df(self._h, _ptr(wfit)))
+                    check(lib().ldft_gto_build_cholesky(*args))
+                self._fused_giao = bool(prepared.value)
+                built = bool(accepted.value)
+            if not built and wfit_pre is not None:
+                wfit = wfit_pre
+                check(lib().ldft_gto_build_df_compressed(self._h, _ptr(wfit), ctypes.c_int(plan_aux)))
+                self.naux = plan_aux
+                if distributed:
+                    self.b_device_cols = plan_aux
+                built = True
+            if not built:
+                m = self.metric  # includes the spectral fallback on rejected pivots
+            if not built and compress > 0.0:
+                # Smooth-kernel spectral auxiliary compression (e.g. erf(omega r)/r):
+                # keep only eigenmodes of M with eigenvalue > max(compress, lindep), yielding rectangular W_r (r x naux).
+                w, v = np.linalg.eigh(m)
+                thr = max(float(compress), float(lindep))
+                keep = w > thr
+                if not np.any(keep):
+                    keep[-1] = True
+                naux_eff = int(np.sum(keep))
+                if naux_eff < self.naux:
+                    wfit = np.ascontiguousarray((v[:, keep] / np.sqrt(w[keep])).T)
+                    check(lib().ldft_gto_build_df_compressed(self._h, _ptr(wfit), ctypes.c_int(naux_eff)))
+                    self.naux = naux_eff
+                    if distributed:
+                        self.b_device_cols = naux_eff
+                    built = True
+            if not built:
+                if cholesky and not device_factor:
+                    # W = L^-1 (M = L L^T): W^T W = M^-1 as for M^-1/2, half the flops in B <- B_raw W^T. Only when
+                    # the metric is far from linear dependence (smallest pivot^2 / largest diagonal > 1e3 lindep).
+                    import scipy.linalg
+                    try:
+                        lo = scipy.linalg.cholesky(m, lower=True)
+                        piv = np.diag(lo) ** 2
+                        if piv.min() > 1e3 * lindep * max(1.0, np.diag(m).max()):
+                            # Use the same factorization at every rank count.
+                            rhs = np.eye(self.naux, order="F")
+                            wfit = np.ascontiguousarray(scipy.linalg.solve_triangular(
+                                lo, rhs, lower=True, overwrite_b=True))
+                            del rhs
+                    except np.linalg.LinAlgError:
+                        wfit = None
+                if wfit is None:
+                    w, v = np.linalg.eigh(m)
+                    keep = w > lindep
+                    if self.fit_method == "local":
+                        x = v[:, keep] / np.sqrt(w[keep])
+                        wfit = np.ascontiguousarray(x @ v[:, keep].T)
+                    else:
+                        wfit = np.zeros((self.naux, self.naux), dtype=float)
+                        wfit[: int(np.sum(keep)), :] = (v[:, keep] / np.sqrt(w[keep])).T
+                if self.fit_method == "local":
+                    check(lib().ldft_gto_build_ldf(self._h, _ptr(wfit), _ptr(m)))
+                else:
+                    check(lib().ldft_gto_build_df(self._h, _ptr(wfit)))
+        finally:
+            if unpack_override is not None:
+                if prev_unpack_env is None:
+                    os.environ.pop("LOUPDFT_GTO_UNPACK_MB", None)
+                else:
+                    os.environ["LOUPDFT_GTO_UNPACK_MB"] = prev_unpack_env
         self._wfit = wfit
         if self.fit_method != "local":
             nd = ctypes.c_int()
