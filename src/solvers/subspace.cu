@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -42,6 +43,8 @@ void demote(Device& dev, const c64* src, Cplx<R>* dst, i64 n) {
 template <class R>
 void ritz_pairs(Device& dev, DistributedRitz& distributed, Cplx<R>* a, int n, double* w, int batch,
                 bool real, int keep, bool fp32, int method) {
+  const std::string label = dev.profiler().enabled ? "Ritz order " + std::to_string(n) : std::string{};
+  ScopedTimer order(dev, label.c_str());
   const i64 nn = i64(n) * n;
   auto solve = [&](Cplx<R>* block, double* values, int count) {
     ArenaScope scope(dev.arena());

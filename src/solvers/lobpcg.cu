@@ -80,13 +80,14 @@ double LobpcgSearch::measure(const std::vector<double>& norms, const double* len
   }
 
   widest_ = 0;
+  const double threshold = (opt_.compact_ritz ? 0.5 : 0.2) * opt_.tol;
   for (int ks = 0; ks < nks_; ++ks) {
     int count = 0;
     for (int b = 0; b < nb_; ++b) {
       const std::size_t v = static_cast<std::size_t>(ks) * nb_ + b;
       const double r = (*opt_.weights)[v] * length(v);
       rmax = std::max(rmax, r);
-      wanted_[v] = (b >= nconv_ && b < nconv_ + 2) || r > 0.2 * opt_.tol;
+      wanted_[v] = (b >= nconv_ && b < nconv_ + 2) || r > threshold;
       count += wanted_[v];
     }
     widest_ = std::max(widest_, count);

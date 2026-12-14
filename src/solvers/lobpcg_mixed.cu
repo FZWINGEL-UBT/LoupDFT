@@ -661,6 +661,8 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
         cx[idx] = c64{low.re, -low.im};
       }
     });
+  };
+  auto rotate_initial = [&] {
     ritz_pairs(dev_, blocks_.distributed_ritz, cx, nb, d_eps_, nks, real, nb);
     bool split = false;
     if (tail_rot_ >= 2) {
@@ -700,6 +702,10 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
   const bool by_difference = hx_valid_ && !ov && ham_.hubbard() == nullptr && prev_tau_ == ham_.has_tau() &&
                              (!ham_.has_tau() || ham_.tau_paired());
   refresh(!by_difference);
+  // Only fold an update between potentials. A refresh correcting
+  // accumulated image error always diagonalizes before measuring again.
+  bool deferred = opt.compact_ritz && by_difference && opt.max_iter > 0;
+  if (!deferred) rotate_initial();
   bool have_p = false, fresh = !by_difference;
   bool assembled = false;  // tail_gram = 2: an update took its Gram matrix from single-precision terms
   double r_ref = by_difference ? r_full_ : 0.0;
@@ -734,7 +740,15 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     if (!fresh && rmax < kRefresh * r_ref) {
       // the residual is now small against the steps taken since H X was last computed: recompute it
       refresh(true);
+      rotate_initial();
+      deferred = false;
       fresh = true;
+      continue;
+    }
+    if (deferred && (rmax <= opt.tol || rmax < kFloorResidual)) {
+      // No search needed? First certify the rotated, sorted block.
+      rotate_initial();
+      deferred = false;
       continue;
     }
     if (fresh) {
@@ -790,6 +804,18 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     const i64 nsearch = static_cast<i64>(nks) * na, sa = static_cast<i64>(na) * npw, nw = nsearch * npw;
     const i64 sga = static_cast<i64>(nb) * na;
 
+    if (deferred) {
+      // Remove the in-block rotation BEFORE preconditioning: the kinetic
+      // preconditioner does not commute with the projector onto X. Use
+      // R = HX - X (X^H H X), subtracting only off-diagonals from the
+      // accurate residual above. The difference update already formed xs_.
+      parallel_for(dev_, nks * sg, [=] __device__(i64 i) {
+        const c64 a = cx[i];
+        cs[i] = (i % sg) % (nb + 1) == 0 ? c32{0, 0} : c32{static_cast<float>(a.re), static_cast<float>(a.im)};
+      });
+      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, minus_s, xs_, npw, sx, cs, nb, sg, one_s, rs_, npw, sx, nks);
+    }
+
     // W: preconditioned residuals of the searched bands, columns normalised (as in Lobpcg::solve)
     if (!av) reduce_rows(dev_, nvec, npw, [=] __device__(i64 v, i64 gg) {
       const int ik = static_cast<int>((v / nb) % nk);
@@ -831,7 +857,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       if (ov) std::swap(sp_, tsp_);
     }
     // single-precision copies of X, H X (and S X) for the projections
-    convert_complex(dev_, x_, xs_, n);
+    if (!deferred) convert_complex(dev_, x_, xs_, n);
     convert_complex(dev_, hx_, hxs_, n);
     if (ov) convert_complex(dev_, sx_, sxs_, n);
     wave_project_twice(dev_, real, npw, nb, na, xs_, ov ? sxs_ : xs_, w_, nks);
@@ -863,7 +889,8 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
                                    ov ? sw_ : nullptr, ov ? sp_ : nullptr);
 
     // Rayleigh-Ritz in span[X, V], V = [W, P]. With V~ = V - X (X^H V), exactly orthogonal to X, the matrix
-    // is [[theta, R^H V], [., V^H H V]] up to second order in the small X^H V.
+    // is [[X^H H X, R^H V], [., V^H H V]]. When X is not yet rotated,
+    // use its full upper triangle and the corresponding block residual.
     const i64 sm = static_cast<i64>(m) * m, sv = static_cast<i64>(mv) * mv, sb = static_cast<i64>(nb) * mv;
     const i64 scv = static_cast<i64>(mv) * nb;
     {
@@ -881,6 +908,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       const int col = static_cast<int>((idx % sm) / m), row = static_cast<int>((idx % sm) % m);
       c64 val{0.0, 0.0};
       if (col < nb) {
+        if (deferred && row < col) val = cx[ks * sg + i64(col) * nb + row];
         if (row == col) val.re = eps[ks * nb + col];
       } else {
         const int j = col - nb;
@@ -896,6 +924,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       }
       g[idx] = val;
     });
+    deferred = false;
     if (white) mixed_whiten_ritz(dev_, real, nks, nb, mv, g, wu);
     ritz_pairs(dev_, blocks_.distributed_ritz, g, m, nullptr, nks, real, nb, false, tail_eig_);
     parallel_for(dev_, nks * sg, [=] __device__(i64 idx) {

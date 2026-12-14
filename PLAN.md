@@ -5755,6 +5755,59 @@ passed the same two-card gates, including the step-count check;
 23-band displaced Si8 on four cards vs one stayed within 2.1e-10
 Ha/Bohr on forces and 1e-14 Ha/Bohr³ on stress across the screens.
 
+### 15.50. Fewer warm projected eigensolves in the mixed tail (14 Dec 2026)
+
+Cold mixed real Γ, one spin, no smearing, overlap, Hubbard U or graphs,
+`shrink=1`, 128 bands or more. After a local potential update, subtract
+the in-block rotation from the residual before preconditioning and carry
+the full XᴴHX into the first expanded problem. An apparent convergence
+or rounding-floor exit before expansion first rotates, sorts and retests
+the block. Keep the usual opening rotation on a full image refresh.
+Search weighted residuals above half the target plus two guard bands;
+all X columns and the original convergence test remain. No extra wave
+buffers. Peak order still 3 nb. `LOUPDFT_PW_COMPACT_RITZ=0` selects
+the preceding schedule; `1` permits small eligible blocks. `profile=1`
+reports counts by order; Σ order³ is a work proxy, not a time estimate.
+
+Rejected: compacting the loose single-precision phase as well. On Si216
+four A100s saw 44 → 39 solves (mean expanded order 1290 → 1220) but
+only 0.9% lower SCF time; two A100s took 12 instead of 10 iterations,
+2.594 → 3.071 s. Keep the entire predictor unchanged.
+
+Single GPU and logical ranks, no timing. Mean orders cover only expanded
+problems. SCF tolerances 1e-9 Ha / 1e-7. Same number of SCF steps and
+expanded solves in each pair, |ΔE| ≤ 8.15e-11 Ha.
+
+| Cell / bands | Ranks | Ritz calls | Mean expanded order | Reduction in Σ order³ | H applications |
+|---|---:|---:|---:|---:|---:|
+| Si64 / 153 | 1 | 47 → 42 | 382 → 376 | 5.4% | 6245 → 6137 |
+| Si64 / 153 | 2 | 47 → 42 | 383 → 376 | 5.2% | 6249 → 6145 |
+| Si64 / 258 | 3 | 32 → 28 | 585 → 581 | 2.3% | 6474 → 6434 |
+| Si216 / 518 | 1 | 43 → 39 | 1316 → 1301 | 3.4% | 19676 → 19444 |
+
+A100-SXM4-80GB, NCCL band split, Si216 Γ (518 bands, 15 Ha), versus
+`45a99ab`. Cold ABBA + BAAB per GPU count, four unprofiled samples per
+build, median SCF seconds (setup and teardown included in parentheses).
+Profiled separately: disabling the schedule in the new binary reproduced
+the old energy and application count exactly on both splits.
+
+| GPUs | Old s | New s | SCF saving | SCF steps | Ritz calls | Mean expanded order | Shared Ritz s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 2 | 2.536 (2.722) | 2.366 (2.557) | 6.7% | 10 → 10 | 38 → 34 | 1304 → 1266 | 0.606 → 0.560 |
+| 4 | 2.586 (3.043) | 2.448 (2.861) | 5.3% | 12 → 12 | 44 → 39 | 1290 → 1277 | 0.691 → 0.650 |
+
+The expanded counts stayed 27 and 31. Σ order³ fell by 7.9% and 3.5%.
+Single reference samples: 4.163 → 3.311 s (11 → 10 SCF steps); not a
+paired speed estimate. Two GPUs still beat four here. Unchanged 1e-10 Ha
+one-to-many gate: worst differences 9.73e-11 Ha or less for the old build
+and 9.44e-11 Ha or less for the new build. An additional old-vs-new
+comparison on **two** GPUs failed that bound at benchmark convergence
+(1.069e-10 Ha); at matched tight SCF thresholds 1e-12 Ha / 1e-10 the
+difference fell to 4.70e-11 Ha (16 steps each, rebuilt residuals 1.23e-10
+and 6.54e-11). Displaced Si8, one old versus four new GPUs, tight SCF:
+|ΔE| < 1.5e-14 Ha, max occupied-level, force and stress differences
+below 1.3e-11, 1.9e-10 and 1.4e-14 respectively in atomic units.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

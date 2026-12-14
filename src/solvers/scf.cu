@@ -679,6 +679,11 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
   // A predictor only, never on a restart, a fixed-budget trajectory, a
   // generalized eigenproblem or a graph that could replay it in the tail.
   bool predict = false;
+  const char* compact = std::getenv("LOUPDFT_PW_COMPACT_RITZ");
+  const bool compact_ritz = cold && single && !restart && !xl_budget && !opt.cuda_graphs && !hubbard_ &&
+                            !ham_.has_overlap() && ham_.basis().gamma_half() && nk == 1 && nspin == 1 &&
+                            opt.smearing == Smearing::None && opt.shrink == 1 &&
+                            (compact && *compact ? *compact == '1' : nb >= 128);
 #if !defined(LDFT_HIP)
   const char* tc = std::getenv("LOUPDFT_PW_TF32");
   // Narrow band panels save too little to pay for even one extra
@@ -737,6 +742,9 @@ ScfResult ScfDriver::run(const ScfOptions& opt_in) {
     const bool rmm_budget =
         xl_budget > 0 && xl_fp32 == 1 && opt.restart_xl_rmm > 0 && waves_extrapolated_ && !ham_.has_overlap();
     dopt.shrink = !eig_weight.empty() && !fractional && (opt.shrink == 2 || (opt.shrink == 1 && !single && !rmm_budget));
+    // Keep the predictor and the entire loose phase unchanged: narrowing
+    // them on Si216 cost two SCF iterations on a pair of A100s.
+    dopt.compact_ritz = compact_ritz && dopt.shrink && !repeat;
     const int eig_iter = xl_budget > 0 && opt.restart_xl_eig > 0 ? opt.restart_xl_eig
                          : slab_metal                             ? std::max(opt.eig_iter, opt.eig_iter_slab)
                                                                   : opt.eig_iter;

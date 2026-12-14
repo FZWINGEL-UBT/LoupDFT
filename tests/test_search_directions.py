@@ -126,6 +126,27 @@ def test_empty_bands_beyond_the_first_two_are_not_searched_along():
     assert abs(counts[1][1] - counts[0][1]) < 5e-9
 
 
+@pytest.mark.parametrize("gpus", ["0", "0,0,0"])
+def test_compact_ritz_keeps_the_occupied_solution(monkeypatch, gpus):
+    # Odd retained width, many empty states. Shrinking W/P must not drop
+    # levels from X, or accept an unrotated block at a warm SCF step.
+    st = util.triclinic_sio()
+    out = []
+    for mode in ("0", "1"):
+        monkeypatch.setenv("LOUPDFT_PW_COMPACT_RITZ", mode)
+        with System(ecut=12.0, xc="pbe", nbands=23, gpus=gpus, gpu_split_rows=2, **st) as s:
+            r = s.scf(**TIGHT)
+            assert r["converged"] and r["final_orthonormality"] < 1e-9
+            assert np.all(np.diff(r["eigenvalues"], axis=-1) >= -1e-9)
+            out.append((r, s.forces_and_stress()))
+    (ref, f0), (r, f) = out
+    assert abs(ref["energy"] - r["energy"]) < 1e-10
+    occupied = ref["occupations"] > 1e-8
+    assert np.max(np.abs((ref["eigenvalues"] - r["eigenvalues"])[occupied])) < 1e-8
+    assert np.max(np.abs(f0["forces"] - f["forces"])) < 1e-8
+    assert np.max(np.abs(f0["stress"] - f["stress"])) < 1e-9
+
+
 @pytest.mark.parametrize("case", ["gamma_real", "one_kpoint", "double"])
 def test_large_blocks_factored_one_matrix_at_a_time_give_the_batched_result(case):
     # From 64 columns on, one or two matrices are factored and inverted by cuSOLVER's blocked routines
