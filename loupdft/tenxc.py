@@ -809,9 +809,10 @@ class TenXC:
         Controlled by ``LOUPDFT_TENXC_THC``:
           - ``"0"`` / ``"off"``: always exact RI.
           - ``"1"`` / ``"on"``: force Unified AO-LS-THC (whenever fit_lr is single-GPU stored dense).
-          - ``"auto"`` (default): exact RI for small molecules (nao < 240) and exact FP64 small-nocc
-            runs (rpa_f32=False and nocc_act <= 6), automatically engaging AO-LS-THC for nao >= 240
-            or whenever estimated RI B_{P,ia} VRAM exceeds 25% of free GPU memory.
+          - ``"auto"`` (default): cost- and VRAM-optimal dispatch — uses exact RI while RI fits in
+            < 25% of free GPU memory and its FLOP count is lower than THC (e.g., nao <= ~600), and
+            automatically engages O(N^2)-VRAM / O(N^3)-O(N^4) AO-LS-THC whenever RI B_{P,ia} VRAM
+            would exceed 25% of free GPU memory or THC's lower asymptotic scaling wins in FLOPs.
         """
         mode = os.environ.get("LOUPDFT_TENXC_THC", "auto").strip().lower() or "auto"
         if mode in ("0", "off", "false", "no"):
@@ -833,10 +834,11 @@ class TenXC:
             return True
         if self.rpa_ozaki_slices > 0:
             return False
-        naux_eff = max(int(getattr(fit_lr, "naux", 0)), int(naux_est))
+        naux_lr = max(int(getattr(fit_lr, "naux", 0)), int(naux_est))
+        naux_full = max(naux_lr, int(getattr(getattr(self, "fit_j", None), "naux", 0)))
         elem_bytes = 4 if self.rpa_f32 else 8
         spin_mult = 2 if self.unrestricted else 1
-        bia_bytes = naux_eff * int(nocc_act) * int(nvirt_act) * elem_bytes * spin_mult
+        bia_bytes = naux_full * int(nocc_act) * int(nvirt_act) * elem_bytes * spin_mult
         if bia_bytes > 0:
             import ctypes
             from ._lib import lib
@@ -849,7 +851,27 @@ class TenXC:
                     return True
         if (not self.rpa_f32) and nocc_act <= 6:
             return False
-        return self.mol.nao >= 240
+        # Wall-time FLOP crossover model calibrated on RTX 4000 Ada (sm_89):
+        #   - RI scales O(N^5) (exchange/xring) or O(N^4) (dRPA/OS-MP2)
+        #   - THC scales O(N^4) (exchange/xring) or O(N^3) (dRPA/OS-MP2) with N_mu ~ max(6.5*nao, 100*natm)
+        nao = int(self.mol.nao)
+        natm = int(self.mol.natm)
+        nmu_est = max(6.5 * nao, 100.0 * natm)
+        no = float(max(1, nocc_act))
+        nv = float(max(1, nvirt_act))
+        nw = float(max(1, int(self.nomega)))
+        has_ss = (abs(float(self.c_sr_ss)) > 0.0)
+        if xmode == 0:
+            w_ri = nw * no * nv * float(naux_lr * naux_lr) + (
+                0.5 * no * no * nv * nv * float(naux_full) if has_ss else 16.0 * no * nv * float(naux_full * naux_full)
+            )
+            w_thc = 4.0 * (nmu_est ** 3) + nw * (nmu_est * nmu_est * naux_lr + nmu_est * naux_lr * naux_lr) + (
+                20.0 * no * nv * nmu_est * nmu_est if has_ss else 16.0 * (nmu_est ** 3)
+            )
+        else:
+            w_ri = 0.5 * no * no * nv * nv * float(naux_lr + (naux_full if has_ss else 0)) + nw * no * nv * float(naux_lr * naux_lr)
+            w_thc = (12.0 + (20.0 if has_ss else 0.0)) * no * nv * nmu_est * nmu_est + 300.0 * no * nmu_est * nmu_est + 4.0 * (nmu_est ** 3)
+        return w_thc < w_ri
 
     def _should_use_df_sigma2_os(self, fit_lr, need_mp2: bool) -> bool:
         """Auto-use O(N^4) DF contour-shifted sigma^2-OS-MP2 when c_sr_ss == 0 and nao >= 325."""
@@ -2909,7 +2931,7 @@ class TenXC:
                     thc = ThcFit(
                         fit_corr_lr,
                         fit_full=fit_corr_full if need_thc_sr else None,
-                        sr_omega=self.omega if need_thc_sr else 0.0,
+                        sr_omega=0.0,  # sr_cross uses exact unclipped Z_full - Z_lr; skip unused sparse pair sort
                     )
                     self.timings["thc_build"] = time.perf_counter() - t_thc0
                     try:
@@ -3224,7 +3246,7 @@ class TenXC:
                 thc = ThcFit(
                     fit_corr_lr,
                     fit_full=fit_corr_full if need_thc_sr else None,
-                    sr_omega=self.omega if need_thc_sr else 0.0,
+                    sr_omega=0.0,  # sr_cross uses exact unclipped Z_full - Z_lr; skip unused sparse pair sort
                 )
                 self.timings["thc_build"] = time.perf_counter() - t_thc0
                 try:

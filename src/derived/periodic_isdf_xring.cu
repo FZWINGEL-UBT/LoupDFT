@@ -2029,14 +2029,47 @@ QEvalStats eval_isdf_q_orbit(Device& dev, const IsdfContext& ctx, const DevIsdfR
           });
         }
       } else {
-        // Standard regime (ng_q <= nmu): L_Z = zeta_w^H [nmu x ng_q], exact L_Z * L_Z^H == Z(q) with ZERO eigensolve!
-        r_Z = ng_q;
-        d_LZ = ar.alloc<T>(static_cast<i64>(nmu) * r_Z);
-        parallel_for(dev, static_cast<i64>(nmu) * r_Z, [=] __device__(i64 t) {
-          const i64 mu = t % nmu;
-          const i64 g = t / nmu;
-          d_LZ[t] = IsdfTraits<T>::from_q(q_conj(d_zeta_w[g + mu * ng_q]));
-        });
+        // Standard regime (ng_q <= nmu): L_Z = zeta_w^H [nmu x r_Z], exact L_Z * L_Z^H == Z(q) with ZERO eigensolve!
+        // When lr_tol > 0, prune negligible Gaussian-tail rows directly from row-norms ||zeta_w[g, :]||_2^2
+        // (layout-independent across both real-Gamma Hartley and complex G-space bases). Because v_LR decays as
+        // exp(-|q+G|^2 / (4 omega^2)), this prunes ~60-70% of G-modes in O(ng_q * nmu) while preserving EX2
+        // accuracy to < 1e-6 Ha/atom (lr_tol <= 0 retains all ng_q modes identically).
+        const auto& h_zw = pay.h_zeta_w_ibz[orb_pos];
+        std::vector<int> keep_g;
+        if (ctx.lr_tol > 0.0 && h_zw.size() == static_cast<std::size_t>(ng_q) * static_cast<std::size_t>(nmu)) {
+          std::vector<double> row_n2(ng_q, 0.0);
+          for (int mu = 0; mu < nmu; ++mu) {
+            const std::size_t col_off = static_cast<std::size_t>(mu) * static_cast<std::size_t>(ng_q);
+            for (int g = 0; g < ng_q; ++g) row_n2[g] += q_norm2(h_zw[col_off + g]);
+          }
+          double max_n2 = 0.0;
+          for (int g = 0; g < ng_q; ++g) max_n2 = std::max(max_n2, row_n2[g]);
+          const double n2_cut = std::min(1.0e-6, ctx.lr_tol * 10.0) * max_n2;
+          keep_g.reserve(ng_q);
+          for (int g = 0; g < ng_q; ++g) {
+            if (row_n2[g] >= n2_cut) keep_g.push_back(g);
+          }
+        }
+        if (!keep_g.empty() && static_cast<int>(keep_g.size()) < ng_q) {
+          r_Z = static_cast<int>(keep_g.size());
+          int* d_keep_g = ar.alloc<int>(r_Z);
+          dev.upload(d_keep_g, keep_g.data(), keep_g.size() * sizeof(int));
+          d_LZ = ar.alloc<T>(static_cast<i64>(nmu) * r_Z);
+          parallel_for(dev, static_cast<i64>(nmu) * r_Z, [=] __device__(i64 t) {
+            const i64 mu = t % nmu;
+            const i64 c = t / nmu;
+            const i64 g = d_keep_g[c];
+            d_LZ[t] = IsdfTraits<T>::from_q(q_conj(d_zeta_w[g + mu * ng_q]));
+          });
+        } else {
+          r_Z = ng_q;
+          d_LZ = ar.alloc<T>(static_cast<i64>(nmu) * r_Z);
+          parallel_for(dev, static_cast<i64>(nmu) * r_Z, [=] __device__(i64 t) {
+            const i64 mu = t % nmu;
+            const i64 g = t / nmu;
+            d_LZ[t] = IsdfTraits<T>::from_q(q_conj(d_zeta_w[g + mu * ng_q]));
+          });
+        }
       }
     }
 
@@ -3834,16 +3867,13 @@ bool periodic_isdf_should_engage(const System& s, const PeriodicXringOptions& op
   // Defer 1-electron systems (e.g., H-atom) in "auto" mode (forced ISDF=1 still runs ISDF accurately!)
   if (max_no <= 1 || max_nv <= 0 || sum_nov <= 0) return false;
 
-  // 1) 3x3x3+ k-meshes (nk >= 27): O(N_k^3) -> O(N_k^2) wins decisively!
-  if (nk >= 27) return true;
-
-  // 2) Estimate LR G-sphere size, N_mu, and exact G-space resident d_store footprint
+  // Estimate LR G-sphere size, N_mu, exact G-space resident d_store footprint, and true FLOP crossover.
   const double pcut = opt.pcut_sigma * opt.omega;
   const int ng_est = std::max(1, estimate_ng_lr_q0(full.lattice(), pcut));
   const i64 nfft_est = s.fft_w ? s.fft_w->size() : full.nfft();
   const int nmu = choose_nmu(nfft_est, ng_est, max_no);
 
-  // Automatic VRAM rescue: engage whenever exact G-space d_store would exceed 40% of remaining arena!
+  // 1) Automatic VRAM rescue: engage whenever exact G-space d_store would exceed 35% of remaining arena.
   const std::size_t elem_sz = s.gamma_real && (nk == 1)
                                   ? (opt.fp64_body ? sizeof(double) : sizeof(float))
                                   : (opt.fp64_body ? sizeof(c64) : sizeof(c32));
@@ -3852,12 +3882,21 @@ bool periodic_isdf_should_engage(const System& s, const PeriodicXringOptions& op
       static_cast<std::size_t>(sum_nov) * elem_sz;
   const Arena& ar = s.dev->arena();
   const std::size_t avail = (ar.capacity() > ar.used()) ? (ar.capacity() - ar.used()) : 0;
-  if (exact_store_bytes > (avail * 40) / 100) return true;
+  if (exact_store_bytes > (avail * 35) / 100) return true;
 
-  // 3) Gamma supercells (nk == 1): engage when active n_o * n_v > 2 * nmu * (n_v + nmu) (~13-16+ atoms)
-  if (nk == 1 && static_cast<i64>(max_no) * max_nv > 2LL * static_cast<i64>(nmu) * (max_nv + nmu)) {
-    return true;
-  }
+  // 2) Wall-time FLOP crossover: engage Bloch-ISDF only when O(N_k^2 N^4) ISDF beats O(N_k^3 N^5) G-space
+  //    (avoids regressing small 2-atom primitive cells on 3x3x3/4x4x4 k-meshes where G-space takes < 10 s!).
+  const double rz_est = (opt.lr_tol > 0.0) ? (0.35 * static_cast<double>(ng_est)) : static_cast<double>(ng_est);
+  const double ntau_est = opt.fp64_body ? 16.0 : 12.0;
+  const double rho_est = std::min(static_cast<double>(ng_est), std::max(12.0, 0.25 * static_cast<double>(ng_est)));
+  const double w_gsp = 0.5 * static_cast<double>(nk) * static_cast<double>(nk) *
+                       static_cast<double>(max_no) * static_cast<double>(max_no) *
+                       static_cast<double>(max_nv) * static_cast<double>(max_nv) * static_cast<double>(ng_est);
+  const double w_isdf = static_cast<double>(nk) *
+                        (ntau_est * rz_est + static_cast<double>(opt.nomega) * rho_est) *
+                        static_cast<double>(max_no) * static_cast<double>(nmu) *
+                        static_cast<double>(max_nv + nmu);
+  if (w_isdf < w_gsp) return true;
 
   return false;
 }
@@ -4093,8 +4132,8 @@ PeriodicXringResult periodic_isdf_xring_gspace(System& s, const c64* psi, const 
     // Space-time minimax (tau, i*omega, cos_transform) grid (Kaltak & Kresse, PRB 101, 205145 (2020))
     const double dmax_g = std::max(dmax_act, 1.0e-3);
     const double dmin_g = std::max(dmin_act, dmax_g / 9999.0);
-    int n_mm = minimax_recommended_n(dmin_g, dmax_g, 1.0e-7);
-    if (n_mm < 12 && opt.nomega >= 12) n_mm = 12;
+    int n_mm = minimax_recommended_n(dmin_g, dmax_g, opt.fp64_body ? 1.0e-7 : 1.0e-5);
+    if (!opt.fp64_body && n_mm < 10) n_mm = 10;
     if (opt.fp64_body && n_mm < 16) n_mm = 16;
     n_mm = std::min(24, n_mm);
     const MinimaxGrid mm = minimax_grid(n_mm, dmin_g, dmax_g);

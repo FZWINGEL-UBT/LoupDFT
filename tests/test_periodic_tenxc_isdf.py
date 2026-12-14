@@ -307,30 +307,46 @@ def test_isdf_metallic_bcc_li_3x3x3_and_4x4x4_parity_and_auto_dispatch():
         for xring, sr_c in (("sosex", "r2scan_sosex"), ("axk", "r2scan_axk")):
             with _isdf_env("0"):
                 r_ref = s3.tenxc_v6(**kw, sr_c=sr_c, xring=xring, xring_fp64=False)
-            with _isdf_env("auto"):
-                r_auto = s3.tenxc_v6(**kw, sr_c=sr_c, xring=xring, xring_fp64=False)
+            with _isdf_env("1"):
+                r_isdf = s3.tenxc_v6(**kw, sr_c=sr_c, xring=xring, xring_fp64=False)
 
             assert (r_ref["xring_flags_used"] & XRING_FLAG_ISDF) == 0
-            assert (r_auto["xring_flags_used"] & XRING_FLAG_ISDF) != 0
-            assert 0.0 < r_auto["e_c_xring"] < -r_auto["e_c_drpa"]
+            assert (r_isdf["xring_flags_used"] & XRING_FLAG_ISDF) != 0
+            assert 0.0 < r_isdf["e_c_xring"] < -r_isdf["e_c_drpa"]
             for key in ("e_c_xring_ex2", "e_c_xring_ho", "e_c_xring"):
-                err = abs(r_auto[key] - r_ref[key])
+                err = abs(r_isdf[key] - r_ref[key])
                 assert err < 1e-4, (
                     f"BCC Li 3x3x3 {xring} {key} ISDF mismatch: "
-                    f"isdf={r_auto[key]:.8f} vs ref={r_ref[key]:.8f} (err={err:.3e} Ha)"
+                    f"isdf={r_isdf[key]:.8f} vs ref={r_ref[key]:.8f} (err={err:.3e} Ha)"
                 )
-
-    # 4x4x4 metallic BCC Li (nk = 64): O(N_k^2) auto-dispatch vs exact O(N_k^3)
-    with _bcc_li(kmesh=(4, 4, 4), ecut=20.0, nbands=8, arena_mb=1536) as s4:
+        # Cost-optimal auto dispatch stays on fast exact G-space for small 1-atom primitive cell with plenty of VRAM
         with _isdf_env("auto"):
-            r4_auto = s4.tenxc_v6(**kw, sr_c="r2scan_sosex", xring="sosex", xring_fp64=False)
+            r3_auto = s3.tenxc_v6(**kw, sr_c="r2scan_sosex", xring="sosex", xring_fp64=False)
+        assert (r3_auto["xring_flags_used"] & XRING_FLAG_ISDF) == 0
+
+    # 4x4x4 metallic BCC Li (nk = 64): O(N_k^2) ISDF vs exact O(N_k^3), plus VRAM-rescue auto-engagement
+    with _bcc_li(kmesh=(4, 4, 4), ecut=20.0, nbands=8, arena_mb=1536) as s4:
+        with _isdf_env("1"):
+            r4_isdf = s4.tenxc_v6(**kw, sr_c="r2scan_sosex", xring="sosex", xring_fp64=False)
         with _isdf_env("0"):
             r4_ref = s4.tenxc_v6(**kw, sr_c="r2scan_sosex", xring="sosex", xring_fp64=False)
-    assert (r4_auto["xring_flags_used"] & XRING_FLAG_ISDF) != 0
+    assert (r4_isdf["xring_flags_used"] & XRING_FLAG_ISDF) != 0
     assert (r4_ref["xring_flags_used"] & XRING_FLAG_ISDF) == 0
-    assert 0.0 < r4_auto["e_c_xring"] < -r4_auto["e_c_drpa"]
-    err4 = abs(r4_auto["e_c_xring"] - r4_ref["e_c_xring"])
-    assert err4 < 1e-4, f"BCC Li 4x4x4 SOSEX ISDF mismatch: {r4_auto['e_c_xring']:.8f} vs {r4_ref['e_c_xring']:.8f}"
+    assert 0.0 < r4_isdf["e_c_xring"] < -r4_isdf["e_c_drpa"]
+    err4 = abs(r4_isdf["e_c_xring"] - r4_ref["e_c_xring"])
+    assert err4 < 1e-4, f"BCC Li 4x4x4 SOSEX ISDF mismatch: {r4_isdf['e_c_xring']:.8f} vs {r4_ref['e_c_xring']:.8f}"
+
+    # Tight VRAM budget on Si 4x4x4 (exact_store_bytes ~236 MiB > 35% of ~440 MiB free arena):
+    # auto-dispatch automatically engages Bloch-ISDF VRAM rescue and matches exact G-space!
+    with _si_prim(kmesh=(4, 4, 4), ecut=16.0, nbands=16, nspin=1, gamma=False, arena_mb=512) as s_tight:
+        with _isdf_env("auto"):
+            r_rescue = s_tight.tenxc_v6(
+                orbital_space="frozen", omega=0.25, sr_c="r2scan_sosex", nomega=12,
+                nomega_xring=12, pcut_sigma=9.0, xring="sosex", xring_lr_tol=1e-7,
+                rse_mode="resum", xring_fp64=False,
+            )
+    assert (r_rescue["xring_flags_used"] & XRING_FLAG_ISDF) != 0
+    assert 0.0 < r_rescue["e_c_xring"] < -r_rescue["e_c_drpa"]
 
 
 def test_isdf_one_electron_h_atom_exact_cancellation():

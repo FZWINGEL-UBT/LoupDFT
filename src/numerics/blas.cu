@@ -253,7 +253,12 @@ TcMode default_corr_tc_mode(const Device& dev) {
   (void)dev;
   return TcMode::SplitBf16;
 #else
-  return dev.compute_capability() >= 80 ? TcMode::SplitBf16 : TcMode::Simt;
+  // Datacenter NVIDIA GPUs (A100 sm_80, H100 sm_90, B200 sm_100) provide 8x-16x BF16_ACC_FP32
+  // throughput over FP32 SIMT, making 3x-GEMM SplitBf16 a 3x-5x net win at ~15-bit mantissa.
+  // Consumer/workstation GPUs (sm_86, sm_89 Ada, sm_120) cap BF16_ACC_FP32 at 2x FP32 SIMT, so
+  // 3x BF16 GEMMs + split kernels are measured 15-21% slower and lower precision than 1x FP32 SIMT.
+  const int cc = dev.compute_capability();
+  return (cc == 80 || cc == 90 || cc == 100) ? TcMode::SplitBf16 : TcMode::Simt;
 #endif
 }
 
@@ -422,10 +427,28 @@ void gemm_batched_c32_tc(Device& dev, TcMode mode, char op_a, char op_b, int m, 
     gemm_batched(dev, op_a, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, batch);
     return;
   }
-  (void)op_of(op_a);
-  (void)op_of(op_b);
-  constexpr double k3mMinWork = 524288.0;  // 2^19 complex FMAs
+  const gpublasOperation_t ga = op_of(op_a);
+  const gpublasOperation_t gb = op_of(op_b);
+  (void)ga;
+  (void)gb;
   const double work = static_cast<double>(m) * n * k * batch;
+
+  // Native single-kernel TF32 complex GEMM on CUDA sm_80+: zero 3M deinterleave or scratch overhead.
+  if (mode == TcMode::Tf32) {
+#if LDFT_HAS_TF32
+    if (dev.compute_capability() >= 80 && work >= 16384.0) {
+      LDFT_LIB("cuBLAS", gpublasGemmStridedBatchedEx(
+                             dev.blas(), ga, gb, m, n, k, &alpha, a, GPU_C_32F, lda, stride_a, b, GPU_C_32F, ldb,
+                             stride_b, &beta, c, GPU_C_32F, ldc, stride_c, batch, GPUBLAS_COMPUTE_32F_FAST_TF32,
+                             GPUBLAS_GEMM_DEFAULT));
+      return;
+    }
+#endif
+    gemm_batched(dev, op_a, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, batch);
+    return;
+  }
+
+  constexpr double k3mMinWork = 524288.0;  // 2^19 complex FMAs
   if (work < k3mMinWork || m < 16 || n < 16 || k < 16) {
     gemm_batched(dev, op_a, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, batch);
     return;

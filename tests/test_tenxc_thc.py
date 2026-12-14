@@ -518,16 +518,17 @@ def test_thc_grad_dz_and_nmr_response_parity():
 
 
 def test_thc_f32_splitbf16_close_contact_tm_and_auto(monkeypatch):
-    """Test 6: Default rpa_f32=True (SplitBf16) parity vs exact RI on close-contact H2O, Cr(CO)6, and caffeine auto."""
+    """Test 6: Default rpa_f32=True & SplitBf16 parity vs exact RI on close-contact H2O, Cr(CO)6, caffeine, and auto dispatch."""
     cases = (
-        ("H2O-close(0.72A)/tzvp", gto.M(atom=_H2O_CLOSE_ATOM, basis="def2-tzvp", verbose=0), "1", 2e-4),
-        ("Cr(CO)6/def2-svp", gto.M(atom=_CRCO6_ATOM, basis="def2-svp", verbose=0), "1", 5e-4),
-        ("Caffeine/def2-svp", gto.M(atom=_CAFFEINE_ATOM, basis="def2-svp", verbose=0), "auto", 5e-4),
+        ("H2O-close(0.72A)/tzvp", gto.M(atom=_H2O_CLOSE_ATOM, basis="def2-tzvp", verbose=0), "1", "bf16x2", 2e-4),
+        ("Cr(CO)6/def2-svp", gto.M(atom=_CRCO6_ATOM, basis="def2-svp", verbose=0), "1", None, 5e-4),
+        ("Caffeine/def2-svp", gto.M(atom=_CAFFEINE_ATOM, basis="def2-svp", verbose=0), "1", None, 5e-4),
     )
     assert cases[2][1].nao == 246
 
-    for label, mol, thc_env, tol in cases:
+    for label, mol, thc_env, tc_mode, tol in cases:
         monkeypatch.setenv("LOUPDFT_TENXC_THC", "0")
+        monkeypatch.delenv("LOUPDFT_TC_MODE", raising=False)
         tx_ri = TenXC.v6(mol, rpa_f32=False)
         try:
             e_ri = tx_ri.kernel()
@@ -537,6 +538,10 @@ def test_thc_f32_splitbf16_close_contact_tm_and_auto(monkeypatch):
             _cleanup(tx_ri)
 
         monkeypatch.setenv("LOUPDFT_TENXC_THC", thc_env)
+        if tc_mode is not None:
+            monkeypatch.setenv("LOUPDFT_TC_MODE", tc_mode)
+        else:
+            monkeypatch.delenv("LOUPDFT_TC_MODE", raising=False)
         tx_thc = TenXC.v6(mol, rpa_f32=True)
         try:
             e_thc = tx_thc.kernel()
@@ -547,10 +552,27 @@ def test_thc_f32_splitbf16_close_contact_tm_and_auto(monkeypatch):
 
         errs = [a - b for a, b in zip(thc_vals, ri_vals)]
         print(
-            f"[THC SplitBf16] {label:22s} env={thc_env:4s} nao={mol.nao:3d} | "
+            f"[THC f32/{tc_mode or 'default'}] {label:22s} env={thc_env:4s} nao={mol.nao:3d} | "
             f"dRPA={errs[0]:+.2e} xring={errs[1]:+.2e} "
             f"srOS={errs[2]:+.2e} srSS={errs[3]:+.2e} tot={errs[4]:+.2e} Ha ({errs[4]*627.509474:+.3f} kcal/mol)"
         )
-        assert abs(errs[4]) < tol, f"{label} THC SplitBf16 total error {errs[4]:+.3e} Ha exceeds {tol:.1e} Ha"
+        assert abs(errs[4]) < tol, f"{label} THC f32 total error {errs[4]:+.3e} Ha exceeds {tol:.1e} Ha"
         for cname, err in zip(("dRPA", "xring", "sr_os", "sr_ss"), errs[:4]):
-            assert abs(err) < tol, f"{label} THC SplitBf16 {cname} error {err:+.3e} Ha exceeds {tol:.1e} Ha"
+            assert abs(err) < tol, f"{label} THC f32 {cname} error {err:+.3e} Ha exceeds {tol:.1e} Ha"
+
+    # Verify cost/VRAM-optimal auto dispatch: stays on faster exact RI at nao=246, and engages THC under VRAM pressure.
+    monkeypatch.setenv("LOUPDFT_TENXC_THC", "auto")
+    monkeypatch.delenv("LOUPDFT_TC_MODE", raising=False)
+    caf = cases[2][1]
+    tx_auto = TenXC.v6(caf, rpa_f32=True)
+    try:
+        tx_auto.kernel()
+        assert tx_auto.used_thc is False
+        class _DummyFit:
+            gpus = (0,)
+            fit_method = "dense"
+            direct = False
+            naux = 6000
+        assert tx_auto._should_use_thc(_DummyFit(), 400, 1600, naux_est=6000) is True
+    finally:
+        _cleanup(tx_auto)

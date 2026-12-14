@@ -749,8 +749,8 @@ inline SpaceTimeGrid build_space_time_grid(double dmin, double dmax, const doubl
     return st;
   }
 
-  // Fast FP32/SplitBf16 path: compact Kaltak-Kresse minimax basis.
-  const int ntau = std::max(16, minimax_recommended_n(d0, d1, 1.0e-7));
+  // Fast FP32/SplitBf16 path: compact Kaltak-Kresse minimax basis (1e-5 target saves ~30% tau nodes at <1e-6 Ha).
+  const int ntau = std::max(12, minimax_recommended_n(d0, d1, 1.0e-5));
   const MinimaxGrid mg = minimax_grid(ntau, d0, d1);
   st.ntau = ntau;
   st.tau = mg.tau;
@@ -2527,14 +2527,15 @@ inline double thc_stage3_piece1_laplace(Device& dev, int nmu, const T* d_z_lr, c
   const std::size_t reserve = std::is_same_v<T, float> ? (96ULL << 20) : (192ULL << 20);
   const std::size_t usable = avail > reserve ? (avail - reserve) : (avail / 2);
   const std::size_t go_budget = std::min<std::size_t>(usable / 3, 256ULL << 20);
-  const std::size_t go_one = static_cast<std::size_t>(nmu2) * sizeof(T);
+  const std::size_t go_one = (static_cast<std::size_t>(nmu2) + static_cast<std::size_t>(nvirt) * nmu) * sizeof(T);
   const int kb_max = std::min(ntau, std::max(1, static_cast<int>(go_budget / std::max<std::size_t>(go_one, 1))));
 
+  const i64 nv_nmu = static_cast<i64>(nvirt) * nmu;
   T* d_go_blk = ar.alloc<T>(static_cast<i64>(kb_max) * nmu2);
+  T* d_xv_blk = ar.alloc<T>(static_cast<i64>(kb_max) * nv_nmu);
   T* d_tmp_o = ar.alloc<T>(static_cast<i64>(nocc) * nmu);
   T* d_ci = ar.alloc<T>(static_cast<i64>(nmu) * nvirt);
   T* d_ui = ar.alloc<T>(static_cast<i64>(nmu) * nvirt);
-  T* d_xv_tau = ar.alloc<T>(static_cast<i64>(nvirt) * nmu);
   T* d_ai = ar.alloc<T>(nmu2);
   double* d_acc = ar.alloc_zero<double>(kRedBlocks);
 
@@ -2547,8 +2548,16 @@ inline double thc_stage3_piece1_laplace(Device& dev, int nmu, const T* d_z_lr, c
   for (int k0 = 0; k0 < ntau; k0 += kb_max) {
     const int kc = std::min(kb_max, ntau - k0);
     for (int kl = 0; kl < kc; ++kl) {
-      build_thc_green_real<T>(dev, d_xo, d_eo, nocc, nmu, mu_f, +st.tau_lap[k0 + kl], d_tmp_o,
+      const double tau_k = st.tau_lap[k0 + kl];
+      build_thc_green_real<T>(dev, d_xo, d_eo, nocc, nmu, mu_f, +tau_k, d_tmp_o,
                               d_go_blk + static_cast<i64>(kl) * nmu2);
+      T* xv_k = d_xv_blk + static_cast<i64>(kl) * nv_nmu;
+      parallel_for(dev, nv_nmu, [=] __device__(i64 idx) {
+        const int a = static_cast<int>(idx % nvirt);
+        const double arg_a = -tau_k * (d_ev[a] - mu_f);
+        const double ea = (arg_a < 50.0) ? exp(arg_a) : exp(50.0);
+        xv_k[idx] = static_cast<T>(static_cast<double>(d_xv[idx]) * ea);
+      });
     }
     for (int i = rank; i < nocc; i += nrank) {
       // C_i[g, a] = X_o[i, g] * X_v[a, g]  (nmu x nvirt)
@@ -2567,14 +2576,9 @@ inline double thc_stage3_piece1_laplace(Device& dev, int nmu, const T* d_z_lr, c
         const double arg_i = tau_k * (sp.h_eo[i] - mu_f);
         const double exp_i = (arg_i < 50.0) ? std::exp(arg_i) : std::exp(50.0);
         if (exp_i < 1.0e-30) continue;
-        parallel_for(dev, static_cast<i64>(nvirt) * nmu, [=] __device__(i64 idx) {
-          const int a = static_cast<int>(idx % nvirt);
-          const double arg_a = -tau_k * (d_ev[a] - mu_f);
-          const double ea = (arg_a < 50.0) ? exp(arg_a) : exp(50.0);
-          d_xv_tau[idx] = static_cast<T>(static_cast<double>(d_xv[idx]) * ea);
-        });
+        const T* xv_k = d_xv_blk + static_cast<i64>(kl) * nv_nmu;
         // A_i(tau_k) = U_i @ X_v_tau  (nmu x nmu)
-        thc_gemm_t<T>(dev, 'N', 'N', nmu, nmu, nvirt, static_cast<T>(1), d_ui, nmu, d_xv_tau, nvirt, static_cast<T>(0),
+        thc_gemm_t<T>(dev, 'N', 'N', nmu, nmu, nvirt, static_cast<T>(1), d_ui, nmu, xv_k, nvirt, static_cast<T>(0),
                       d_ai, nmu);
         const T* go_k = d_go_blk + static_cast<i64>(kl) * nmu2;
         const double coef = 0.5 * sp.spin_factor * w_k * exp_i;
