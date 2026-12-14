@@ -791,6 +791,1020 @@ struct LrBandExchange {
   }
 };
 
+void gemm_f64_slices(Device& dev, char op_a, char op_b, int m, int n, int k, double alpha,
+                     const double* a, int lda, const double* b, int ldb, double beta,
+                     double* c, int ldc, int slices) {
+  const double work = static_cast<double>(m) * n * k;
+  if (work >= 16777216.0 && m >= 16 && n >= 16 && k >= 16 && ozaki_enabled(dev)) {
+    constexpr int kmax = 12288;
+    const int nchunk = (k + kmax - 1) / kmax, kc = (k + nchunk - 1) / nchunk;
+    bool done = true;
+    for (int l0 = 0; l0 < k && done; l0 += kc) {
+      const int kl = std::min(kc, k - l0);
+      const double* al = a + (op_a == 'N' ? static_cast<i64>(l0) * lda : l0);
+      const double* bl = b + (op_b == 'N' ? l0 : static_cast<i64>(l0) * ldb);
+      done = dgemm_ozaki(dev, op_a, op_b, m, n, kl, alpha, al, lda, bl, ldb,
+                         l0 == 0 ? beta : 1.0, c, ldc, slices);
+      LDFT_REQUIRE(done || l0 == 0, "ozaki: no room for a later chunk of the contracted dimension");
+    }
+    if (done) return;
+  }
+  gemm_batched(dev, op_a, op_b, m, n, k, alpha, a, lda, 0, b, ldb, 0, beta, c, ldc, 0, 1);
+}
+
+LDFT_HD inline i32 lookup_half_code_v4(const i32* d_half_lut,
+                                       int lo0, int lo1, int lo2, int hi0, int hi1, int hi2,
+                                       int s1, int s2, int m0, int m1, int m2) {
+  if (m0 < lo0 || m0 > hi0 || m1 < lo1 || m1 > hi1 || m2 < lo2 || m2 > hi2) return 0;
+  return d_half_lut[(static_cast<i64>(m0 - lo0) * s1 + (m1 - lo1)) * s2 + (m2 - lo2)];
+}
+
+template <class R>
+LDFT_HD inline c64 eval_half_code_v4(const R* p_col, i32 code) {
+  constexpr double kInvSqrt2Loc = 0.7071067811865475244;
+  if (code == 0) return c64{0.0, 0.0};
+  if (code == 1) return c64{static_cast<double>(p_col[0]), 0.0};
+  const i64 q = static_cast<i64>(code > 0 ? (code - 1) : (-code - 1));
+  const double re = static_cast<double>(p_col[2 * q + 0]) * kInvSqrt2Loc;
+  const double im = static_cast<double>(p_col[2 * q + 1]) * (code > 0 ? kInvSqrt2Loc : -kInvSqrt2Loc);
+  return c64{re, im};
+}
+
+  // Exact G-space Parseval evaluation of full nb x nb K_Q[nks, nb, nb] and E_x^LR for fixed orbitals
+  // (zero 3D FFTs, zero persistent d_T VRAM):
+  //   - Exact FP64 occ-occ block (determines E_x^LR to < 1e-9 Ha via 5-slice/8-slice Ozaki FP64 +
+  //     exact k1 <= k2 pair symmetry when no >= 16).
+  //   - Fast FP32 vir blocks (only enters rSE singles ~0.01 Ha -> < 1e-9 Ha/atom error; full FP64 when fp64_exact=true).
+  //   - Real-Gamma half-sphere Hartley path (zero expand_gamma!) & complex k1-batched path.
+  // Returns false only if disabled via LOUPDFT_TENXC_LR_TENSOR=0 or omega <= 0.
+  bool eval_lr_exchange_fock_gspace(System& s, const V4Space& b, const std::array<int, 3>& mesh,
+                                    const c64* psi, const std::vector<double>& occ, double g_s,
+                                    double omega, c64* d_kq, double& e_x_lr_out, double& chi_lr_out,
+                                    bool fp64_exact = false) {
+    const char* env = std::getenv("LOUPDFT_TENXC_LR_TENSOR");
+    if (env && env[0] == '0' && env[1] == '\0') return false;
+    if (omega <= 0.0) return false;
+
+    Device& dev = *s.dev;
+    Arena& ar = dev.arena();
+    ArenaScope scope(ar);
+
+    const int nspin = b.nspin;
+    const int nk = b.nk;
+    const int nks = b.nks;
+    const int nb = b.nb;
+    const i64 sf = b.sf;
+    const int oz_slices = fp64_exact ? 8 : 5;
+    const double pcut_oo = (fp64_exact ? 10.5 : 8.8) * omega;
+    // Exponential-shell split: for p > 4.2*omega, exp(-p^2/(4*omega^2)) < 0.012 so the outer ~90%
+    // of LR G-vectors contribute < 5e-4 Ha/atom; evaluating that outer shell in FP32 (isolated
+    // from the inner shell) yields < 3e-11 Ha/atom error while cutting FP64 Ozaki work ~10x!
+    const double pcut_fp64 = (fp64_exact ? 10.5 : 4.2) * omega;
+    const double pcut_oo2 = pcut_oo * pcut_oo;
+    const double pcut_fp64_2 = pcut_fp64 * pcut_fp64;
+    const double inv_8w2 = 0.125 / (omega * omega);
+
+    dev.zero(d_kq, static_cast<std::size_t>(nks) * sf * sizeof(c64));
+
+    // Real-Gamma half-sphere path (zero expand_gamma, pure real Hartley GEMMs)
+    if (b.real && nk == 1 && s.basis_g != nullptr) {
+      const PwBasis& gbasis = *s.basis_g;
+      const Lattice& lat = gbasis.lattice();
+      const double vol = lat.volume();
+      const Mat3 Amat = lat.a();
+      const Mat3 Bmat = lat.b();
+      chi_lr_out = exchange_zero_mode_lr(lat, mesh, omega);
+
+      const GSphere& hs = gbasis.sphere(0);
+      const int nh = hs.n();
+      const int npw_h_pad = gbasis.npw_pad();
+      const i64 two_nh = 2LL * nh;
+      const i64 two_npw_pad = 2LL * npw_h_pad;
+
+      int hmax[3] = {0, 0, 0};
+      for (int q = 0; q < nh; ++q) {
+        for (int c = 0; c < 3; ++c) hmax[c] = std::max(hmax[c], std::abs(hs.miller[3 * q + c]));
+      }
+      const int lo0 = -hmax[0], hi0 = hmax[0];
+      const int lo1 = -hmax[1], hi1 = hmax[1];
+      const int lo2 = -hmax[2], hi2 = hmax[2];
+      const int s0 = hi0 - lo0 + 1, s1 = hi1 - lo1 + 1, s2 = hi2 - lo2 + 1;
+      std::vector<i32> h_lut(static_cast<std::size_t>(s0) * s1 * s2, 0);
+      auto put_lut = [&](int m0, int m1, int m2, i32 code) {
+        h_lut[(static_cast<std::size_t>(m0 - lo0) * s1 + (m1 - lo1)) * s2 + (m2 - lo2)] = code;
+      };
+      put_lut(0, 0, 0, 1);
+      for (int q = 1; q < nh; ++q) {
+        const int m0 = hs.miller[3 * q + 0], m1 = hs.miller[3 * q + 1], m2 = hs.miller[3 * q + 2];
+        put_lut(m0, m1, m2, static_cast<i32>(q + 1));
+        put_lut(-m0, -m1, -m2, -static_cast<i32>(q + 1));
+      }
+
+      // Build half-sphere LR G-list partitioned into inner [0, ng_inner) (p <= pcut_fp64)
+      // and outer [ng_inner, ng_half) (pcut_fp64 < p <= pcut_oo)
+      int lim[3];
+      for (int d = 0; d < 3; ++d) {
+        const Vec3 row{{Amat.m[d][0], Amat.m[d][1], Amat.m[d][2]}};
+        lim[d] = std::min(2 * hmax[d], static_cast<int>(std::ceil(norm(row) * pcut_oo / kTwoPi)) + 1);
+      }
+      std::vector<i32> h_lr_m_in, h_lr_m_out;
+      std::vector<double> h_lr_g_in, h_lr_g_out;
+      for (int m0 = -lim[0]; m0 <= lim[0]; ++m0) {
+        for (int m1 = -lim[1]; m1 <= lim[1]; ++m1) {
+          for (int m2 = -lim[2]; m2 <= lim[2]; ++m2) {
+            const int lead = (m0 != 0) ? m0 : ((m1 != 0) ? m1 : m2);
+            if (lead <= 0) continue;
+            const Vec3 p = vecmat({{double(m0), double(m1), double(m2)}}, Bmat);
+            const double p2 = dot(p, p);
+            if (p2 < 1.0e-14 || p2 > pcut_oo2) continue;
+            const double gv = std::sqrt(kFourPi / (vol * p2)) * std::exp(-inv_8w2 * p2);
+            if (p2 <= pcut_fp64_2) {
+              h_lr_m_in.push_back(m0); h_lr_m_in.push_back(m1); h_lr_m_in.push_back(m2);
+              h_lr_g_in.push_back(gv);
+            } else {
+              h_lr_m_out.push_back(m0); h_lr_m_out.push_back(m1); h_lr_m_out.push_back(m2);
+              h_lr_g_out.push_back(gv);
+            }
+          }
+        }
+      }
+      const int ng_inner = static_cast<int>(h_lr_g_in.size());
+      std::vector<i32> h_lr_m = std::move(h_lr_m_in);
+      h_lr_m.insert(h_lr_m.end(), h_lr_m_out.begin(), h_lr_m_out.end());
+      std::vector<double> h_lr_g = std::move(h_lr_g_in);
+      h_lr_g.insert(h_lr_g.end(), h_lr_g_out.begin(), h_lr_g_out.end());
+      const int ng_half = static_cast<int>(h_lr_g.size());
+
+      i32* d_h_miller = ar.alloc<i32>(static_cast<i64>(nh) * 3);
+      i32* d_half_lut = ar.alloc<i32>(static_cast<i64>(h_lut.size()));
+      dev.upload(d_h_miller, hs.miller.data(), static_cast<std::size_t>(nh) * 3 * sizeof(i32));
+      dev.upload(d_half_lut, h_lut.data(), h_lut.size() * sizeof(i32));
+      i32* d_lr_m = (ng_half > 0) ? ar.alloc<i32>(static_cast<i64>(ng_half) * 3) : nullptr;
+      double* d_lr_g = (ng_half > 0) ? ar.alloc<double>(ng_half) : nullptr;
+      if (ng_half > 0) {
+        dev.upload(d_lr_m, h_lr_m.data(), h_lr_m.size() * sizeof(i32));
+        dev.upload(d_lr_g, h_lr_g.data(), h_lr_g.size() * sizeof(double));
+      }
+
+      const double* psi_real_all = reinterpret_cast<const double*>(psi);
+      const i64 sw_h_real = static_cast<i64>(nb) * two_npw_pad;
+      double* d_kq_r = ar.alloc<double>(sf);
+      std::vector<double> h_kq_diag(nb, 0.0);
+      double e_x_lr = 0.0;
+      constexpr double kSqrt2Loc = 1.4142135623730950488;
+      const TcMode tc_mode = default_corr_tc_mode(dev);
+
+      for (int sp = 0; sp < nspin; ++sp) {
+        std::vector<i32> occ_cols, vir_cols;
+        std::vector<double> occ_sf;
+        std::vector<double> h_f(nb, 0.0);
+        for (int n = 0; n < nb; ++n) {
+          const double f = std::clamp(occ[static_cast<std::size_t>(sp) * nb + n] / g_s, 0.0, 1.0);
+          h_f[n] = f;
+          if (f > 1.0e-12) {
+            occ_cols.push_back(n);
+            occ_sf.push_back(std::sqrt(f));
+          } else {
+            vir_cols.push_back(n);
+          }
+        }
+        const int no = static_cast<int>(occ_cols.size());
+        const int nv = static_cast<int>(vir_cols.size());
+        dev.zero(d_kq_r, static_cast<std::size_t>(sf) * sizeof(double));
+        const double* psi_sp = psi_real_all + static_cast<i64>(sp) * sw_h_real;
+
+        if (no > 0 && ng_half > 0) {
+          const bool split_fp32_vir = (!fp64_exact) && (nv > 0);
+          ArenaScope spsc(ar);
+          i32* d_occ_cols = ar.alloc<i32>(no);
+          double* d_occ_sf = ar.alloc<double>(no);
+          dev.upload(d_occ_cols, occ_cols.data(), static_cast<std::size_t>(no) * sizeof(i32));
+          dev.upload(d_occ_sf, occ_sf.data(), static_cast<std::size_t>(no) * sizeof(double));
+
+          // Pack contiguous psi_occ (FP64) when split_fp32_vir so Ozaki GEMM only multiplies m = no rows!
+          const int m_fp64 = split_fp32_vir ? no : nb;
+          const double* psi_lhs = psi_sp;
+          int ld_lhs = static_cast<int>(two_npw_pad);
+          double* d_psi_occ = nullptr;
+          double* d_kq_oo = split_fp32_vir ? ar.alloc_zero<double>(static_cast<i64>(no) * no) : d_kq_r;
+          if (split_fp32_vir) {
+            d_psi_occ = ar.alloc<double>(static_cast<i64>(no) * two_nh);
+            parallel_for(dev, static_cast<i64>(no) * two_nh, [=] __device__(i64 t) {
+              const i64 c = t / two_nh;
+              const i64 r = t - c * two_nh;
+              d_psi_occ[t] = psi_sp[static_cast<i64>(d_occ_cols[c]) * two_npw_pad + r];
+            });
+            psi_lhs = d_psi_occ;
+            ld_lhs = static_cast<int>(two_nh);
+          }
+
+          // Pass 1: Exact FP64 (6/8-slice Ozaki) on inner shell [0, ng_fp64) (occ-occ when split_fp32_vir, else full nb)
+          const int ng_fp64 = split_fp32_vir ? ng_inner : ng_half;
+          if (ng_fp64 > 0) {
+            ArenaScope p1sc(ar);
+            const std::size_t one_h = (static_cast<std::size_t>(2 * no) * static_cast<std::size_t>(two_nh) +
+                                       static_cast<std::size_t>(2 * no) * static_cast<std::size_t>(m_fp64)) * sizeof(double);
+            const std::size_t avail = ar.capacity() - ar.used();
+            const std::size_t s_cap = std::min<std::size_t>(160ULL << 20, std::max<std::size_t>(one_h, avail / 3));
+            const int h_chunk = std::min(ng_fp64, std::max(1, static_cast<int>(s_cap / std::max<std::size_t>(1, one_h))));
+            double* d_S = ar.alloc<double>(static_cast<i64>(2 * h_chunk) * no * two_nh);
+            double* d_B = ar.alloc<double>(static_cast<i64>(2 * h_chunk) * no * m_fp64);
+
+            for (int h0 = 0; h0 < ng_fp64; h0 += h_chunk) {
+              const int ch = std::min(h_chunk, ng_fp64 - h0);
+              const i32* mg_ptr = d_lr_m + static_cast<i64>(h0) * 3;
+              const double* g_ptr = d_lr_g + h0;
+
+              // Hoist 3D half-sphere LUT lookup ONCE per (hh, p) across all `no` bands (up to 128x fewer LUT reads!)
+              parallel_for(dev, static_cast<i64>(ch) * nh, [=] __device__(i64 t) {
+                const i64 hh = t / nh;
+                const i64 p = t - hh * nh;
+                const int gh0 = mg_ptr[3 * hh + 0];
+                const int gh1 = mg_ptr[3 * hh + 1];
+                const int gh2 = mg_ptr[3 * hh + 2];
+                const double gv = g_ptr[hh];
+                if (p == 0) {
+                  const i32 c0 = lookup_half_code_v4(d_half_lut, lo0, lo1, lo2, hi0, hi1, hi2, s1, s2, gh0, gh1, gh2);
+                  for (int c = 0; c < no; ++c) {
+                    const double gs = gv * d_occ_sf[c];
+                    const double* p_col = psi_sp + static_cast<i64>(d_occ_cols[c]) * two_npw_pad;
+                    const i64 base_re = ((2 * hh + 0) * no + c) * two_nh;
+                    const i64 base_im = ((2 * hh + 1) * no + c) * two_nh;
+                    const c64 u0 = eval_half_code_v4<double>(p_col, c0);
+                    d_S[base_re + 0] = kSqrt2Loc * u0.re * gs;
+                    d_S[base_re + 1] = 0.0;
+                    d_S[base_im + 0] = kSqrt2Loc * u0.im * gs;
+                    d_S[base_im + 1] = 0.0;
+                  }
+                } else {
+                  const int kp0 = d_h_miller[3 * p + 0];
+                  const int kp1 = d_h_miller[3 * p + 1];
+                  const int kp2 = d_h_miller[3 * p + 2];
+                  const i32 cp = lookup_half_code_v4(d_half_lut, lo0, lo1, lo2, hi0, hi1, hi2, s1, s2,
+                                                     kp0 + gh0, kp1 + gh1, kp2 + gh2);
+                  const i32 cm = lookup_half_code_v4(d_half_lut, lo0, lo1, lo2, hi0, hi1, hi2, s1, s2,
+                                                     -kp0 + gh0, -kp1 + gh1, -kp2 + gh2);
+                  for (int c = 0; c < no; ++c) {
+                    const i64 base_re = ((2 * hh + 0) * no + c) * two_nh + 2 * p;
+                    const i64 base_im = ((2 * hh + 1) * no + c) * two_nh + 2 * p;
+                    if (cp == 0 && cm == 0) {
+                      d_S[base_re + 0] = 0.0;
+                      d_S[base_re + 1] = 0.0;
+                      d_S[base_im + 0] = 0.0;
+                      d_S[base_im + 1] = 0.0;
+                    } else {
+                      const double gs = gv * d_occ_sf[c];
+                      const double* p_col = psi_sp + static_cast<i64>(d_occ_cols[c]) * two_npw_pad;
+                      const c64 up = eval_half_code_v4<double>(p_col, cp);
+                      const c64 um = eval_half_code_v4<double>(p_col, cm);
+                      d_S[base_re + 0] = (up.re + um.re) * gs;
+                      d_S[base_re + 1] = (up.im - um.im) * gs;
+                      d_S[base_im + 0] = (up.im + um.im) * gs;
+                      d_S[base_im + 1] = (um.re - up.re) * gs;
+                    }
+                  }
+                }
+              });
+
+              const int n_cols = 2 * ch * no;
+              gemm_f64_slices(dev, 'T', 'N', m_fp64, n_cols, static_cast<int>(two_nh), 1.0,
+                              psi_lhs, ld_lhs, d_S, static_cast<int>(two_nh), 0.0, d_B, m_fp64, oz_slices);
+              gemm_f64_slices(dev, 'N', 'T', m_fp64, m_fp64, n_cols, -1.0,
+                              d_B, m_fp64, d_B, m_fp64, 1.0, d_kq_oo, m_fp64, oz_slices);
+            }
+          }
+
+          // Pass 2: Ultra-fast FP32 pass separated cleanly into inner (for vir) and outer (for ALL nb x nb)!
+          if (split_fp32_vir) {
+            ArenaScope p2sc(ar);
+            float* d_psi_f = ar.alloc<float>(static_cast<i64>(nb) * two_nh);
+            parallel_for(dev, static_cast<i64>(nb) * two_nh, [=] __device__(i64 t) {
+              const i64 c = t / two_nh;
+              const i64 r = t - c * two_nh;
+              d_psi_f[t] = static_cast<float>(psi_sp[c * two_npw_pad + r]);
+            });
+            float* d_kq_in_f = ar.alloc_zero<float>(sf);
+            float* d_kq_out_f = ar.alloc_zero<float>(sf);
+            const std::size_t one_h = (static_cast<std::size_t>(2 * no) * static_cast<std::size_t>(two_nh) +
+                                       static_cast<std::size_t>(2 * no) * static_cast<std::size_t>(nb)) * sizeof(float);
+            const std::size_t avail = ar.capacity() - ar.used();
+            const std::size_t s_cap = std::min<std::size_t>(160ULL << 20, std::max<std::size_t>(one_h, avail / 3));
+            const int h_chunk = std::min(ng_half, std::max(1, static_cast<int>(s_cap / std::max<std::size_t>(1, one_h))));
+            float* d_Sf = ar.alloc<float>(static_cast<i64>(2 * h_chunk) * no * two_nh);
+            float* d_Bf = ar.alloc<float>(static_cast<i64>(2 * h_chunk) * no * nb);
+
+            auto run_fp32_range = [&](int h_beg, int h_end, float* d_dst) {
+              for (int h0 = h_beg; h0 < h_end; h0 += h_chunk) {
+                const int ch = std::min(h_chunk, h_end - h0);
+                const i32* mg_ptr = d_lr_m + static_cast<i64>(h0) * 3;
+                const double* g_ptr = d_lr_g + h0;
+
+                parallel_for(dev, static_cast<i64>(ch) * nh, [=] __device__(i64 t) {
+                  const i64 hh = t / nh;
+                  const i64 p = t - hh * nh;
+                  const int gh0 = mg_ptr[3 * hh + 0];
+                  const int gh1 = mg_ptr[3 * hh + 1];
+                  const int gh2 = mg_ptr[3 * hh + 2];
+                  const double gv = g_ptr[hh];
+                  if (p == 0) {
+                    const i32 c0 = lookup_half_code_v4(d_half_lut, lo0, lo1, lo2, hi0, hi1, hi2, s1, s2, gh0, gh1, gh2);
+                    for (int c = 0; c < no; ++c) {
+                      const double gs = gv * d_occ_sf[c];
+                      const float* p_col = d_psi_f + static_cast<i64>(d_occ_cols[c]) * two_nh;
+                      const i64 base_re = ((2 * hh + 0) * no + c) * two_nh;
+                      const i64 base_im = ((2 * hh + 1) * no + c) * two_nh;
+                      const c64 u0 = eval_half_code_v4<float>(p_col, c0);
+                      d_Sf[base_re + 0] = static_cast<float>(kSqrt2Loc * u0.re * gs);
+                      d_Sf[base_re + 1] = 0.0f;
+                      d_Sf[base_im + 0] = static_cast<float>(kSqrt2Loc * u0.im * gs);
+                      d_Sf[base_im + 1] = 0.0f;
+                    }
+                  } else {
+                    const int kp0 = d_h_miller[3 * p + 0];
+                    const int kp1 = d_h_miller[3 * p + 1];
+                    const int kp2 = d_h_miller[3 * p + 2];
+                    const i32 cp = lookup_half_code_v4(d_half_lut, lo0, lo1, lo2, hi0, hi1, hi2, s1, s2,
+                                                       kp0 + gh0, kp1 + gh1, kp2 + gh2);
+                    const i32 cm = lookup_half_code_v4(d_half_lut, lo0, lo1, lo2, hi0, hi1, hi2, s1, s2,
+                                                       -kp0 + gh0, -kp1 + gh1, -kp2 + gh2);
+                    for (int c = 0; c < no; ++c) {
+                      const i64 base_re = ((2 * hh + 0) * no + c) * two_nh + 2 * p;
+                      const i64 base_im = ((2 * hh + 1) * no + c) * two_nh + 2 * p;
+                      if (cp == 0 && cm == 0) {
+                        d_Sf[base_re + 0] = 0.0f;
+                        d_Sf[base_re + 1] = 0.0f;
+                        d_Sf[base_im + 0] = 0.0f;
+                        d_Sf[base_im + 1] = 0.0f;
+                      } else {
+                        const double gs = gv * d_occ_sf[c];
+                        const float* p_col = d_psi_f + static_cast<i64>(d_occ_cols[c]) * two_nh;
+                        const c64 up = eval_half_code_v4<float>(p_col, cp);
+                        const c64 um = eval_half_code_v4<float>(p_col, cm);
+                        d_Sf[base_re + 0] = static_cast<float>((up.re + um.re) * gs);
+                        d_Sf[base_re + 1] = static_cast<float>((up.im - um.im) * gs);
+                        d_Sf[base_im + 0] = static_cast<float>((up.im + um.im) * gs);
+                        d_Sf[base_im + 1] = static_cast<float>((um.re - up.re) * gs);
+                      }
+                    }
+                  }
+                });
+
+                const int n_cols = 2 * ch * no;
+                gemm_batched_tc(dev, tc_mode, 'T', 'N', nb, n_cols, static_cast<int>(two_nh), 1.0f,
+                                d_psi_f, static_cast<int>(two_nh), 0, d_Sf, static_cast<int>(two_nh), 0,
+                                0.0f, d_Bf, nb, 0, 1);
+                gemm_batched_tc(dev, tc_mode, 'N', 'T', nb, nb, n_cols, -1.0f,
+                                d_Bf, nb, 0, d_Bf, nb, 0, 1.0f, d_dst, nb, 0, 1);
+              }
+            };
+            run_fp32_range(0, ng_inner, d_kq_in_f);
+            run_fp32_range(ng_inner, ng_half, d_kq_out_f);
+
+            // Combine: vir gets FP32(in + out), occ-occ gets FP64(in) + FP32(out) (isolated 24-bit tail!)
+            parallel_for(dev, sf, [=] __device__(i64 t) {
+              d_kq_r[t] = static_cast<double>(d_kq_out_f[t]) + static_cast<double>(d_kq_in_f[t]);
+            });
+            parallel_for(dev, static_cast<i64>(no) * no, [=] __device__(i64 t) {
+              const i64 r = t % no;
+              const i64 c = t / no;
+              const i64 br = d_occ_cols[r];
+              const i64 bc = d_occ_cols[c];
+              d_kq_r[bc * nb + br] = static_cast<double>(d_kq_out_f[bc * nb + br]) + d_kq_oo[t];
+            });
+          }
+        }
+
+        // Add zero-mode diagonal -chi_lr * f_n and emit complex c64 K_Q[sp]
+        double* d_f = ar.alloc<double>(nb);
+        dev.upload(d_f, h_f.data(), static_cast<std::size_t>(nb) * sizeof(double));
+        const double chi_loc = chi_lr_out;
+        c64* dst_kq = d_kq + static_cast<i64>(sp) * sf;
+        parallel_for(dev, sf, [=] __device__(i64 t) {
+          const i64 r = t % nb;
+          const i64 c = t / nb;
+          double v = d_kq_r[t];
+          if (r == c && d_f[r] > 0.0) v -= chi_loc * d_f[r];
+          dst_kq[t] = c64{v, 0.0};
+        });
+
+        double* d_diag = ar.alloc<double>(nb);
+        parallel_for(dev, nb, [=] __device__(i64 n) { d_diag[n] = dst_kq[n * nb + n].re; });
+        dev.download(h_kq_diag.data(), d_diag, static_cast<std::size_t>(nb) * sizeof(double));
+        for (int n = 0; n < nb; ++n) e_x_lr += 0.5 * g_s * h_f[n] * h_kq_diag[n];
+      }
+      e_x_lr_out = e_x_lr;
+      return true;
+    }
+
+    // Complex full-sphere G-space Parseval path
+    const PwBasis& full = *s.basis;
+    const Lattice& lat = full.lattice();
+    const double vol = lat.volume();
+    const Mat3 Amat = lat.a();
+    const Mat3 Bmat = lat.b();
+    const auto& kweight = full.kweight();
+    chi_lr_out = exchange_zero_mode_lr(lat, mesh, omega);
+
+    const c64* psi_full = b.real ? s.expand_gamma(psi, nb) : psi;
+    const int npw_full = full.npw_pad();
+    const i64 sw_full = static_cast<i64>(nb) * npw_full;
+
+    std::vector<ExchangeBounds> bounds(nk);
+    for (int k = 0; k < nk; ++k) bounds[k] = exchange_support(full.sphere(k));
+
+    std::vector<i32> h_k_miller(static_cast<std::size_t>(nk) * npw_full * 3, 0);
+    std::vector<i32> h_lut_meta(static_cast<std::size_t>(nk) * 8, 0);
+    std::vector<i64> h_lut_off(nk, 0);
+    std::vector<i32> h_lut_flat;
+    for (int k = 0; k < nk; ++k) {
+      const auto& spk = full.sphere(k);
+      const int lo0 = bounds[k].lo[0], lo1 = bounds[k].lo[1], lo2 = bounds[k].lo[2];
+      const int hi0 = bounds[k].hi[0], hi1 = bounds[k].hi[1], hi2 = bounds[k].hi[2];
+      const int s0 = hi0 - lo0 + 1, s1 = hi1 - lo1 + 1, s2 = hi2 - lo2 + 1;
+      const i64 off = static_cast<i64>(h_lut_flat.size());
+      h_lut_off[k] = off;
+      h_lut_meta[8 * k + 0] = lo0; h_lut_meta[8 * k + 1] = lo1; h_lut_meta[8 * k + 2] = lo2;
+      h_lut_meta[8 * k + 3] = hi0; h_lut_meta[8 * k + 4] = hi1; h_lut_meta[8 * k + 5] = hi2;
+      h_lut_meta[8 * k + 6] = s1;  h_lut_meta[8 * k + 7] = s2;
+      h_lut_flat.resize(static_cast<std::size_t>(off) + static_cast<std::size_t>(s0) * s1 * s2, -1);
+      for (int p = 0; p < spk.n(); ++p) {
+        const int m0 = spk.miller[3 * p + 0], m1 = spk.miller[3 * p + 1], m2 = spk.miller[3 * p + 2];
+        h_k_miller[(static_cast<std::size_t>(k) * npw_full + p) * 3 + 0] = m0;
+        h_k_miller[(static_cast<std::size_t>(k) * npw_full + p) * 3 + 1] = m1;
+        h_k_miller[(static_cast<std::size_t>(k) * npw_full + p) * 3 + 2] = m2;
+        h_lut_flat[static_cast<std::size_t>(off) + (static_cast<std::size_t>(m0 - lo0) * s1 + (m1 - lo1)) * s2 + (m2 - lo2)] = p;
+      }
+    }
+
+    i32* d_k_miller = ar.alloc<i32>(static_cast<i64>(h_k_miller.size()));
+    i32* d_lut_flat = ar.alloc<i32>(static_cast<i64>(h_lut_flat.size()));
+    i32* d_lut_meta = ar.alloc<i32>(static_cast<i64>(h_lut_meta.size()));
+    i64* d_lut_off = ar.alloc<i64>(static_cast<i64>(h_lut_off.size()));
+    dev.upload(d_k_miller, h_k_miller.data(), h_k_miller.size() * sizeof(i32));
+    dev.upload(d_lut_flat, h_lut_flat.data(), h_lut_flat.size() * sizeof(i32));
+    dev.upload(d_lut_meta, h_lut_meta.data(), h_lut_meta.size() * sizeof(i32));
+    dev.upload(d_lut_off, h_lut_off.data(), h_lut_off.size() * sizeof(i64));
+
+    const TcMode tc_mode = default_corr_tc_mode(dev);
+    const bool allow_ozaki = ozaki_enabled(dev);
+
+    // Precompute per-k1 task lists partitioned into inner [0, n_inner) (p <= pcut_fp64)
+    // and outer [n_inner, n_tasks) (pcut_fp64 < p <= pcut_oo), shared across spins
+    struct K1Tasks {
+      std::vector<i32> k2;
+      std::vector<i32> mg;
+      std::vector<double> gw;
+      int n_inner = 0;  // prefix [0, n_inner) has p2 <= pcut_fp64_2
+    };
+    std::vector<K1Tasks> tasks_by_k1(nk);
+    for (int k1 = 0; k1 < nk; ++k1) {
+      auto& tk = tasks_by_k1[k1];
+      std::vector<i32> k2_out, mg_out;
+      std::vector<double> gw_out;
+      for (int k2 = 0; k2 < nk; ++k2) {
+        const double swk2 = std::sqrt(std::max(0.0, kweight[k2]));
+        if (swk2 <= 0.0) continue;
+        Vec3 q;
+        int lo[3], hi[3], lim[3];
+        for (int d = 0; d < 3; ++d) {
+          q[d] = full.kfrac()[k2][d] - full.kfrac()[k1][d];
+          lo[d] = bounds[k2].lo[d] - bounds[k1].hi[d];
+          hi[d] = bounds[k2].hi[d] - bounds[k1].lo[d];
+          const Vec3 row{{Amat.m[d][0], Amat.m[d][1], Amat.m[d][2]}};
+          lim[d] = static_cast<int>(std::ceil(norm(row) * pcut_oo / kTwoPi + std::abs(q[d]))) + 1;
+        }
+        const int m0_lo = std::max(lo[0], -lim[0]), m0_hi = std::min(hi[0], lim[0]);
+        const int m1_lo = std::max(lo[1], -lim[1]), m1_hi = std::min(hi[1], lim[1]);
+        const int m2_lo = std::max(lo[2], -lim[2]), m2_hi = std::min(hi[2], lim[2]);
+        for (int m0 = m0_lo; m0 <= m0_hi; ++m0) {
+          for (int m1 = m1_lo; m1 <= m1_hi; ++m1) {
+            for (int m2 = m2_lo; m2 <= m2_hi; ++m2) {
+              if (k1 == k2 && m0 == 0 && m1 == 0 && m2 == 0) continue;
+              const Vec3 p = vecmat({{m0 + q[0], m1 + q[1], m2 + q[2]}}, Bmat);
+              const double p2 = dot(p, p);
+              if (p2 < 1.0e-14 || p2 > pcut_oo2) continue;
+              const double gw_val = swk2 * std::sqrt(kFourPi / (vol * p2)) * std::exp(-inv_8w2 * p2);
+              if (p2 <= pcut_fp64_2) {
+                tk.k2.push_back(k2);
+                tk.mg.push_back(m0); tk.mg.push_back(m1); tk.mg.push_back(m2);
+                tk.gw.push_back(gw_val);
+              } else {
+                k2_out.push_back(k2);
+                mg_out.push_back(m0); mg_out.push_back(m1); mg_out.push_back(m2);
+                gw_out.push_back(gw_val);
+              }
+            }
+          }
+        }
+      }
+      tk.n_inner = static_cast<int>(tk.k2.size());
+      tk.k2.insert(tk.k2.end(), k2_out.begin(), k2_out.end());
+      tk.mg.insert(tk.mg.end(), mg_out.begin(), mg_out.end());
+      tk.gw.insert(tk.gw.end(), gw_out.begin(), gw_out.end());
+    }
+
+    double e_x_lr = 0.0;
+    std::vector<double> h_kq_diag(static_cast<std::size_t>(nk) * nb, 0.0);
+
+    for (int sp = 0; sp < nspin; ++sp) {
+      int no_sp = 0;
+      std::vector<double> h_f_sp(static_cast<std::size_t>(nk) * nb, 0.0);
+      for (int k = 0; k < nk; ++k) {
+        const int ks = sp * nk + k;
+        int cnt = 0;
+        for (int n = 0; n < nb; ++n) {
+          const double f = std::clamp(occ[static_cast<std::size_t>(ks) * nb + n] / g_s, 0.0, 1.0);
+          h_f_sp[static_cast<std::size_t>(k) * nb + n] = f;
+          if (f > 1.0e-12) ++cnt;
+        }
+        no_sp = std::max(no_sp, cnt);
+      }
+
+      if (no_sp > 0) {
+        ArenaScope spsc(ar);
+        std::vector<i32> h_occ_cols(static_cast<std::size_t>(nk) * no_sp, 0);
+        std::vector<double> h_occ_sf(static_cast<std::size_t>(nk) * no_sp, 0.0);
+        for (int k = 0; k < nk; ++k) {
+          int cnt = 0;
+          for (int n = 0; n < nb; ++n) {
+            const double f = h_f_sp[static_cast<std::size_t>(k) * nb + n];
+            if (f > 1.0e-12) {
+              h_occ_cols[static_cast<std::size_t>(k) * no_sp + cnt] = n;
+              h_occ_sf[static_cast<std::size_t>(k) * no_sp + cnt] = std::sqrt(f);
+              ++cnt;
+            }
+          }
+        }
+        i32* d_occ_cols = ar.alloc<i32>(static_cast<i64>(nk) * no_sp);
+        double* d_occ_sf = ar.alloc<double>(static_cast<i64>(nk) * no_sp);
+        dev.upload(d_occ_cols, h_occ_cols.data(), h_occ_cols.size() * sizeof(i32));
+        dev.upload(d_occ_sf, h_occ_sf.data(), h_occ_sf.size() * sizeof(double));
+
+        const c64* psi_sp = psi_full + static_cast<i64>(sp) * nk * sw_full;
+        const bool split_fp32_vir = (!fp64_exact) && (no_sp < nb);
+        c32* d_kq_out_f32 = split_fp32_vir ? ar.alloc_zero<c32>(static_cast<i64>(nk) * sf) : nullptr;
+
+        // Pass 1 (when split_fp32_vir): Ultra-fast FP32 full nb x nb separated into inner [0, n_inner)
+        // (vir only) and outer [n_inner, n_tasks) (ALL nb x nb with isolated 24-bit tail!)
+        if (split_fp32_vir) {
+          ArenaScope f32sc(ar);
+          const i64 sp_pw = static_cast<i64>(nk) * sw_full;
+          c32* d_psi_f32 = ar.alloc<c32>(sp_pw);
+          parallel_for(dev, sp_pw, [=] __device__(i64 t) {
+            d_psi_f32[t] = c32{static_cast<float>(psi_sp[t].re), static_cast<float>(psi_sp[t].im)};
+          });
+          c32* d_kq_in_f32 = ar.alloc_zero<c32>(static_cast<i64>(nk) * sf);
+
+          for (int k1 = 0; k1 < nk; ++k1) {
+            const auto& tk = tasks_by_k1[k1];
+            const int n_tasks = static_cast<int>(tk.k2.size());
+            if (n_tasks == 0) continue;
+            ArenaScope ksc(ar);
+            const int npw_k1 = full.sphere(k1).n();
+            const c32* psi_k1_f = d_psi_f32 + static_cast<i64>(k1) * sw_full;
+            const i32* m1_ptr = d_k_miller + static_cast<i64>(k1) * npw_full * 3;
+            c32* d_kq_in_k1 = d_kq_in_f32 + static_cast<i64>(k1) * sf;
+            c32* d_kq_out_k1 = d_kq_out_f32 + static_cast<i64>(k1) * sf;
+
+            i32* d_tk2 = ar.alloc<i32>(n_tasks);
+            i32* d_tmg = ar.alloc<i32>(3LL * n_tasks);
+            double* d_tgw = ar.alloc<double>(n_tasks);
+            dev.upload(d_tk2, tk.k2.data(), static_cast<std::size_t>(n_tasks) * sizeof(i32));
+            dev.upload(d_tmg, tk.mg.data(), static_cast<std::size_t>(3LL * n_tasks) * sizeof(i32));
+            dev.upload(d_tgw, tk.gw.data(), static_cast<std::size_t>(n_tasks) * sizeof(double));
+
+            const std::size_t per_task = static_cast<std::size_t>(no_sp) *
+                (static_cast<std::size_t>(npw_k1) + static_cast<std::size_t>(nb)) * sizeof(c32);
+            const std::size_t avail = ar.capacity() - ar.used();
+            const std::size_t s_cap = std::min<std::size_t>(160ULL << 20, std::max<std::size_t>(per_task, avail / 3));
+            const int t_chunk = std::min(n_tasks, std::max(1, static_cast<int>(s_cap / std::max<std::size_t>(1, per_task))));
+            const i64 max_cols = static_cast<i64>(t_chunk) * no_sp;
+            c32* d_Sf = ar.alloc<c32>(max_cols * npw_k1);
+            c32* d_Xf = ar.alloc<c32>(max_cols * nb);
+
+            auto run_fp32_tasks = [&](int t_beg, int t_end, c32* d_dst) {
+              for (int t0 = t_beg; t0 < t_end; t0 += t_chunk) {
+                const int ct = std::min(t_chunk, t_end - t0);
+                const int n_cols = ct * no_sp;
+                const i32* tk2_p = d_tk2 + t0;
+                const i32* tmg_p = d_tmg + static_cast<i64>(t0) * 3;
+                const double* tgw_p = d_tgw + t0;
+
+                // Hoist 3D LUT lookup ONCE per (tt, pa) across all no_sp bands (up to 32x fewer LUT reads!)
+                parallel_for(dev, static_cast<i64>(ct) * npw_k1, [=] __device__(i64 t) {
+                  const i64 tt = t / npw_k1;
+                  const i64 pa = t - tt * npw_k1;
+                  const i32 k2 = tk2_p[tt];
+                  const int m0 = m1_ptr[3 * pa + 0] + tmg_p[3 * tt + 0];
+                  const int m1 = m1_ptr[3 * pa + 1] + tmg_p[3 * tt + 1];
+                  const int m2 = m1_ptr[3 * pa + 2] + tmg_p[3 * tt + 2];
+                  const int lo0 = d_lut_meta[8 * k2 + 0], lo1 = d_lut_meta[8 * k2 + 1], lo2 = d_lut_meta[8 * k2 + 2];
+                  const int hi0 = d_lut_meta[8 * k2 + 3], hi1 = d_lut_meta[8 * k2 + 4], hi2 = d_lut_meta[8 * k2 + 5];
+                  i32 pb = -1;
+                  if (m0 >= lo0 && m0 <= hi0 && m1 >= lo1 && m1 <= hi1 && m2 >= lo2 && m2 <= hi2) {
+                    const int s1 = d_lut_meta[8 * k2 + 6], s2 = d_lut_meta[8 * k2 + 7];
+                    pb = d_lut_flat[d_lut_off[k2] + (static_cast<i64>(m0 - lo0) * s1 + (m1 - lo1)) * s2 + (m2 - lo2)];
+                  }
+                  const double gw_t = tgw_p[tt];
+                  const i64 base_col = tt * no_sp;
+                  if (pb >= 0) {
+                    const c32* psi_k2_f = d_psi_f32 + static_cast<i64>(k2) * sw_full;
+                    const i32* oc2 = d_occ_cols + static_cast<i64>(k2) * no_sp;
+                    const double* sf2 = d_occ_sf + static_cast<i64>(k2) * no_sp;
+                    for (int c = 0; c < no_sp; ++c) {
+                      const double sf_v = sf2[c];
+                      const i64 dst = (base_col + c) * npw_k1 + pa;
+                      if (sf_v > 0.0) {
+                        const float sc = static_cast<float>(gw_t * sf_v);
+                        const c32 v = psi_k2_f[static_cast<i64>(oc2[c]) * npw_full + pb];
+                        d_Sf[dst] = c32{v.re * sc, v.im * sc};
+                      } else {
+                        d_Sf[dst] = c32{0.0f, 0.0f};
+                      }
+                    }
+                  } else {
+                    for (int c = 0; c < no_sp; ++c) {
+                      d_Sf[(base_col + c) * npw_k1 + pa] = c32{0.0f, 0.0f};
+                    }
+                  }
+                });
+
+                gemm_batched_c32_tc(dev, tc_mode, 'C', 'N', nb, n_cols, npw_k1, c32{1.0f, 0.0f},
+                                    psi_k1_f, npw_full, 0, d_Sf, npw_k1, 0, c32{0.0f, 0.0f}, d_Xf, nb, 0, 1);
+                gemm_batched_c32_tc(dev, tc_mode, 'N', 'C', nb, nb, n_cols, c32{-1.0f, 0.0f},
+                                    d_Xf, nb, 0, d_Xf, nb, 0, c32{1.0f, 0.0f}, d_dst, nb, 0, 1);
+              }
+            };
+            run_fp32_tasks(0, tk.n_inner, d_kq_in_k1);
+            run_fp32_tasks(tk.n_inner, n_tasks, d_kq_out_k1);
+          }
+          c64* d_kq_sp = d_kq + static_cast<i64>(sp) * nk * sf;
+          parallel_for(dev, static_cast<i64>(nk) * sf, [=] __device__(i64 t) {
+            d_kq_sp[t] = c64{static_cast<double>(d_kq_out_f32[t].re) + static_cast<double>(d_kq_in_f32[t].re),
+                             static_cast<double>(d_kq_out_f32[t].im) + static_cast<double>(d_kq_in_f32[t].im)};
+          });
+        }
+
+        // Pass 2: Exact FP64 occ-occ block ONLY on inner shell p <= pcut_fp64 (or full nb x nb & full pcut_oo if !split_fp32_vir)
+        const bool use_utri_oo = split_fp32_vir && (no_sp >= 16) && (nk > 1);
+        const int m_fp64 = split_fp32_vir ? no_sp : nb;
+        const bool allow_oz_m = allow_ozaki && (m_fp64 >= 16);
+        c64* d_qa_both = allow_oz_m ? ar.alloc<c64>(2LL * static_cast<i64>(m_fp64) * npw_full) : nullptr;
+        c64* d_psi_o_k1 = split_fp32_vir ? ar.alloc<c64>(static_cast<i64>(no_sp) * npw_full) : nullptr;
+        c64* d_kq_oo_all = split_fp32_vir ? ar.alloc_zero<c64>(static_cast<i64>(nk) * no_sp * no_sp) : nullptr;
+
+        if (use_utri_oo) {
+          // Exact k1 <= k2 upper-triangle inner-shell occ-occ evaluation (computes both K_Q_oo[k1] and K_Q_oo[k2]!)
+          const i64 no2 = static_cast<i64>(no_sp) * no_sp;
+          for (int k1 = 0; k1 < nk; ++k1) {
+            const int npw_k1 = full.sphere(k1).n();
+            const c64* psi_k1 = psi_sp + static_cast<i64>(k1) * sw_full;
+            const i32* m1_ptr = d_k_miller + static_cast<i64>(k1) * npw_full * 3;
+            const i32* oc1 = d_occ_cols + static_cast<i64>(k1) * no_sp;
+            const double* osf1 = d_occ_sf + static_cast<i64>(k1) * no_sp;
+            parallel_for(dev, static_cast<i64>(no_sp) * npw_k1, [=] __device__(i64 t) {
+              const i64 c = t / npw_k1;
+              const i64 pa = t - c * npw_k1;
+              const c64 v = psi_k1[static_cast<i64>(oc1[c]) * npw_full + pa];
+              d_psi_o_k1[t] = v;
+              if (allow_oz_m) {
+                d_qa_both[t] = v;
+                d_qa_both[static_cast<i64>(no_sp) * npw_k1 + t] = c64{-v.im, v.re};
+              }
+            });
+
+            for (int k2 = k1; k2 < nk; ++k2) {
+              if (kweight[k1] <= 0.0 && kweight[k2] <= 0.0) continue;
+              Vec3 q;
+              int lo[3], hi[3], lim[3];
+              for (int d = 0; d < 3; ++d) {
+                q[d] = full.kfrac()[k2][d] - full.kfrac()[k1][d];
+                lo[d] = bounds[k2].lo[d] - bounds[k1].hi[d];
+                hi[d] = bounds[k2].hi[d] - bounds[k1].lo[d];
+                const Vec3 row{{Amat.m[d][0], Amat.m[d][1], Amat.m[d][2]}};
+                lim[d] = static_cast<int>(std::ceil(norm(row) * pcut_fp64 / kTwoPi + std::abs(q[d]))) + 1;
+              }
+              std::vector<i32> h_mg;
+              std::vector<double> h_g;
+              const int m0_lo = std::max(lo[0], -lim[0]), m0_hi = std::min(hi[0], lim[0]);
+              const int m1_lo = std::max(lo[1], -lim[1]), m1_hi = std::min(hi[1], lim[1]);
+              const int m2_lo = std::max(lo[2], -lim[2]), m2_hi = std::min(hi[2], lim[2]);
+              for (int m0 = m0_lo; m0 <= m0_hi; ++m0)
+                for (int m1 = m1_lo; m1 <= m1_hi; ++m1)
+                  for (int m2 = m2_lo; m2 <= m2_hi; ++m2) {
+                    if (k1 == k2 && m0 == 0 && m1 == 0 && m2 == 0) continue;
+                    const Vec3 p = vecmat({{m0 + q[0], m1 + q[1], m2 + q[2]}}, Bmat);
+                    const double p2 = dot(p, p);
+                    if (p2 < 1.0e-14 || p2 > pcut_fp64_2) continue;
+                    h_mg.push_back(m0); h_mg.push_back(m1); h_mg.push_back(m2);
+                    h_g.push_back(std::sqrt(kFourPi / (vol * p2)) * std::exp(-inv_8w2 * p2));
+                  }
+              const int ng_p = static_cast<int>(h_g.size());
+              if (ng_p == 0) continue;
+
+              ArenaScope psc(ar);
+              i32* d_mg = ar.alloc<i32>(3LL * ng_p);
+              double* d_g = ar.alloc<double>(ng_p);
+              dev.upload(d_mg, h_mg.data(), h_mg.size() * sizeof(i32));
+              dev.upload(d_g, h_g.data(), h_g.size() * sizeof(double));
+
+              const std::size_t per_g = static_cast<std::size_t>(no_sp) *
+                  (static_cast<std::size_t>(npw_k1) * sizeof(c64) +
+                   static_cast<std::size_t>(no_sp) * (allow_oz_m ? 5ULL * sizeof(double) : 2ULL * sizeof(c64)));
+              const std::size_t avail = ar.capacity() - ar.used();
+              const std::size_t s_cap = std::min<std::size_t>(160ULL << 20, std::max<std::size_t>(per_g, avail / 3));
+              const int g_chunk = std::min(ng_p, std::max(1, static_cast<int>(s_cap / std::max<std::size_t>(1, per_g))));
+              const i64 max_cols = static_cast<i64>(g_chunk) * no_sp;
+              c64* d_S = ar.alloc<c64>(max_cols * npw_k1);
+              c64* d_X = ar.alloc<c64>(max_cols * no_sp);
+              c64* d_Xw = ar.alloc<c64>(max_cols * no_sp);
+              double* d_x_both = allow_oz_m ? ar.alloc<double>(2LL * max_cols * no_sp) : nullptr;
+
+              const i32* oc2 = d_occ_cols + static_cast<i64>(k2) * no_sp;
+              const double* osf2 = d_occ_sf + static_cast<i64>(k2) * no_sp;
+              const i32* lut2 = d_lut_flat + h_lut_off[k2];
+              const int lo0 = h_lut_meta[8 * k2 + 0], lo1 = h_lut_meta[8 * k2 + 1], lo2 = h_lut_meta[8 * k2 + 2];
+              const int hi0 = h_lut_meta[8 * k2 + 3], hi1 = h_lut_meta[8 * k2 + 4], hi2 = h_lut_meta[8 * k2 + 5];
+              const int s1 = h_lut_meta[8 * k2 + 6], s2 = h_lut_meta[8 * k2 + 7];
+              const c64* psi_k2 = psi_sp + static_cast<i64>(k2) * sw_full;
+
+              for (int g0 = 0; g0 < ng_p; g0 += g_chunk) {
+                const int cg = std::min(g_chunk, ng_p - g0);
+                const int n_cols = cg * no_sp;
+                const i32* mg_p = d_mg + static_cast<i64>(g0) * 3;
+                const double* g_p = d_g + g0;
+                parallel_for(dev, static_cast<i64>(cg) * npw_k1, [=] __device__(i64 t) {
+                  const i64 gg = t / npw_k1;
+                  const i64 pa = t - gg * npw_k1;
+                  const int m0 = m1_ptr[3 * pa + 0] + mg_p[3 * gg + 0];
+                  const int m1 = m1_ptr[3 * pa + 1] + mg_p[3 * gg + 1];
+                  const int m2 = m1_ptr[3 * pa + 2] + mg_p[3 * gg + 2];
+                  i32 pb = -1;
+                  if (m0 >= lo0 && m0 <= hi0 && m1 >= lo1 && m1 <= hi1 && m2 >= lo2 && m2 <= hi2) {
+                    pb = lut2[(static_cast<i64>(m0 - lo0) * s1 + (m1 - lo1)) * s2 + (m2 - lo2)];
+                  }
+                  const double gp = g_p[gg];
+                  const i64 base_col = gg * no_sp;
+                  if (pb >= 0) {
+                    for (int c = 0; c < no_sp; ++c) {
+                      d_S[(base_col + c) * npw_k1 + pa] = psi_k2[static_cast<i64>(oc2[c]) * npw_full + pb] * gp;
+                    }
+                  } else {
+                    for (int c = 0; c < no_sp; ++c) {
+                      d_S[(base_col + c) * npw_k1 + pa] = c64{0.0, 0.0};
+                    }
+                  }
+                });
+
+                const bool use_oz = allow_oz_m && (npw_k1 >= 8) &&
+                                    (static_cast<double>(2 * no_sp) * n_cols * (2.0 * npw_k1) >= 67108864.0);
+                if (use_oz) {
+                  gemm_f64_slices(dev, 'T', 'N', 2 * no_sp, n_cols, 2 * npw_k1, 1.0,
+                                  reinterpret_cast<const double*>(d_qa_both), 2 * npw_k1,
+                                  reinterpret_cast<const double*>(d_S), 2 * npw_k1,
+                                  0.0, d_x_both, 2 * no_sp, oz_slices);
+                  const i64 no_loc = no_sp;
+                  parallel_for(dev, static_cast<i64>(n_cols) * no_loc, [=] __device__(i64 t) {
+                    const i64 col = t / no_loc;
+                    const i64 row = t - col * no_loc;
+                    const i64 base = col * (2 * no_loc) + row;
+                    d_X[t] = c64{d_x_both[base], d_x_both[base + no_loc]};
+                  });
+                } else {
+                  gemm_batched(dev, 'C', 'N', no_sp, n_cols, npw_k1, c64{1.0, 0.0},
+                               d_psi_o_k1, npw_k1, 0, d_S, npw_k1, 0, c64{0.0, 0.0}, d_X, no_sp, 0, 1);
+                }
+
+                // 1) K_Q_oo[k1] -= w_{k2} * (X * diag(sf2)) * (X * diag(sf2))^H
+                if (kweight[k2] > 0.0) {
+                  const i64 no_loc = no_sp;
+                  parallel_for(dev, static_cast<i64>(n_cols) * no_loc, [=] __device__(i64 t) {
+                    const i64 col = t / no_loc;
+                    const i64 j = col % no_loc;
+                    d_Xw[t] = d_X[t] * osf2[j];
+                  });
+                  gemm_batched(dev, 'N', 'C', no_sp, no_sp, n_cols, c64{-kweight[k2], 0.0},
+                               d_Xw, no_sp, 0, d_Xw, no_sp, 0, c64{1.0, 0.0},
+                               d_kq_oo_all + static_cast<i64>(k1) * no2, no_sp, 0, 1);
+                }
+                // 2) K_Q_oo[k2] -= w_{k1} * sum_g (diag(sf1) * X_g)^H (diag(sf1) * X_g) when k2 > k1!
+                if (k2 > k1 && kweight[k1] > 0.0) {
+                  const i64 no_loc = no_sp;
+                  const i64 cg_no = static_cast<i64>(cg) * no_loc;
+                  parallel_for(dev, cg_no * no_loc, [=] __device__(i64 t) {
+                    const i64 col = t / no_loc;
+                    const i64 i = t - col * no_loc;
+                    const i64 gg = col / no_loc;
+                    const i64 j = col - gg * no_loc;
+                    d_Xw[j * cg_no + gg * no_loc + i] = d_X[t] * osf1[i];
+                  });
+                  gemm_batched(dev, 'C', 'N', no_sp, no_sp, static_cast<int>(cg_no), c64{-kweight[k1], 0.0},
+                               d_Xw, static_cast<int>(cg_no), 0, d_Xw, static_cast<int>(cg_no), 0,
+                               c64{1.0, 0.0}, d_kq_oo_all + static_cast<i64>(k2) * no2, no_sp, 0, 1);
+                }
+              }
+            }
+          }
+        } else {
+          // k1-batched exact FP64 loop (inner shell [0, tk.n_inner) if split_fp32_vir else all tasks)
+          const i64 oo_stride = split_fp32_vir ? (static_cast<i64>(no_sp) * no_sp) : sf;
+          for (int k1 = 0; k1 < nk; ++k1) {
+            const auto& tk = tasks_by_k1[k1];
+            const int n_tasks = split_fp32_vir ? tk.n_inner : static_cast<int>(tk.k2.size());
+            if (n_tasks == 0) continue;
+
+            ArenaScope ksc(ar);
+            const int npw_k1 = full.sphere(k1).n();
+            const c64* psi_k1 = psi_sp + static_cast<i64>(k1) * sw_full;
+            const i32* m1_ptr = d_k_miller + static_cast<i64>(k1) * npw_full * 3;
+            c64* d_kq_k1 = split_fp32_vir
+                ? (d_kq_oo_all + static_cast<i64>(k1) * oo_stride)
+                : (d_kq + static_cast<i64>(sp * nk + k1) * sf);
+
+            const c64* psi_lhs = psi_k1;
+            int ld_lhs = npw_full;
+            if (split_fp32_vir) {
+              const i32* oc1 = d_occ_cols + static_cast<i64>(k1) * no_sp;
+              parallel_for(dev, static_cast<i64>(no_sp) * npw_k1, [=] __device__(i64 t) {
+                const i64 c = t / npw_k1;
+                const i64 pa = t - c * npw_k1;
+                d_psi_o_k1[t] = psi_k1[static_cast<i64>(oc1[c]) * npw_full + pa];
+              });
+              psi_lhs = d_psi_o_k1;
+              ld_lhs = npw_k1;
+            }
+
+            i32* d_tk2 = ar.alloc<i32>(n_tasks);
+            i32* d_tmg = ar.alloc<i32>(3LL * n_tasks);
+            double* d_tgw = ar.alloc<double>(n_tasks);
+            dev.upload(d_tk2, tk.k2.data(), static_cast<std::size_t>(n_tasks) * sizeof(i32));
+            dev.upload(d_tmg, tk.mg.data(), static_cast<std::size_t>(3LL * n_tasks) * sizeof(i32));
+            dev.upload(d_tgw, tk.gw.data(), static_cast<std::size_t>(n_tasks) * sizeof(double));
+
+            const std::size_t per_task =
+                static_cast<std::size_t>(no_sp) *
+                (static_cast<std::size_t>(npw_k1) * sizeof(c64) +
+                 static_cast<std::size_t>(m_fp64) * (allow_oz_m ? 4ULL * sizeof(double) : sizeof(c64)));
+            const std::size_t avail = ar.capacity() - ar.used();
+            const std::size_t s_cap = std::min<std::size_t>(160ULL << 20, std::max<std::size_t>(per_task, avail / 3));
+            const int t_chunk = std::min(n_tasks, std::max(1, static_cast<int>(s_cap / std::max<std::size_t>(1, per_task))));
+
+            const i64 max_cols = static_cast<i64>(t_chunk) * no_sp;
+            c64* d_S = ar.alloc<c64>(max_cols * npw_k1);
+            c64* d_X = ar.alloc<c64>(max_cols * m_fp64);
+            double* d_x_both = allow_oz_m ? ar.alloc<double>(2LL * max_cols * m_fp64) : nullptr;
+
+            const bool k1_oz = allow_oz_m && (npw_k1 >= 8) &&
+                               (static_cast<double>(2 * m_fp64) * max_cols * (2.0 * npw_k1) >= 67108864.0);
+            if (k1_oz) {
+              const i64 n_elem = static_cast<i64>(m_fp64) * npw_k1;
+              parallel_for(dev, n_elem, [=] __device__(i64 t) {
+                const i64 col = t / npw_k1;
+                const i64 pa = t - col * npw_k1;
+                const c64 v = psi_lhs[col * ld_lhs + pa];
+                d_qa_both[t] = v;
+                d_qa_both[n_elem + t] = c64{-v.im, v.re};
+              });
+            }
+
+            for (int t0 = 0; t0 < n_tasks; t0 += t_chunk) {
+              const int ct = std::min(t_chunk, n_tasks - t0);
+              const int n_cols = ct * no_sp;
+              const i32* tk2_p = d_tk2 + t0;
+              const i32* tmg_p = d_tmg + static_cast<i64>(t0) * 3;
+              const double* tgw_p = d_tgw + t0;
+
+              parallel_for(dev, static_cast<i64>(ct) * npw_k1, [=] __device__(i64 t) {
+                const i64 tt = t / npw_k1;
+                const i64 pa = t - tt * npw_k1;
+                const i32 k2 = tk2_p[tt];
+                const int m0 = m1_ptr[3 * pa + 0] + tmg_p[3 * tt + 0];
+                const int m1 = m1_ptr[3 * pa + 1] + tmg_p[3 * tt + 1];
+                const int m2 = m1_ptr[3 * pa + 2] + tmg_p[3 * tt + 2];
+                const int lo0 = d_lut_meta[8 * k2 + 0], lo1 = d_lut_meta[8 * k2 + 1], lo2 = d_lut_meta[8 * k2 + 2];
+                const int hi0 = d_lut_meta[8 * k2 + 3], hi1 = d_lut_meta[8 * k2 + 4], hi2 = d_lut_meta[8 * k2 + 5];
+                i32 pb = -1;
+                if (m0 >= lo0 && m0 <= hi0 && m1 >= lo1 && m1 <= hi1 && m2 >= lo2 && m2 <= hi2) {
+                  const int s1 = d_lut_meta[8 * k2 + 6], s2 = d_lut_meta[8 * k2 + 7];
+                  pb = d_lut_flat[d_lut_off[k2] + (static_cast<i64>(m0 - lo0) * s1 + (m1 - lo1)) * s2 + (m2 - lo2)];
+                }
+                const double gw_t = tgw_p[tt];
+                const i64 base_col = tt * no_sp;
+                if (pb >= 0) {
+                  const c64* psi_k2 = psi_sp + static_cast<i64>(k2) * sw_full;
+                  const i32* oc2 = d_occ_cols + static_cast<i64>(k2) * no_sp;
+                  const double* sf2 = d_occ_sf + static_cast<i64>(k2) * no_sp;
+                  for (int c = 0; c < no_sp; ++c) {
+                    const double sf_v = sf2[c];
+                    const i64 dst = (base_col + c) * npw_k1 + pa;
+                    d_S[dst] = (sf_v > 0.0) ? (psi_k2[static_cast<i64>(oc2[c]) * npw_full + pb] * (gw_t * sf_v)) : c64{0.0, 0.0};
+                  }
+                } else {
+                  for (int c = 0; c < no_sp; ++c) {
+                    d_S[(base_col + c) * npw_k1 + pa] = c64{0.0, 0.0};
+                  }
+                }
+              });
+
+              const bool use_oz = k1_oz && (static_cast<double>(2 * m_fp64) * n_cols * (2.0 * npw_k1) >= 67108864.0);
+              if (use_oz) {
+                gemm_f64_slices(dev, 'T', 'N', 2 * m_fp64, n_cols, 2 * npw_k1, 1.0,
+                                reinterpret_cast<const double*>(d_qa_both), 2 * npw_k1,
+                                reinterpret_cast<const double*>(d_S), 2 * npw_k1,
+                                0.0, d_x_both, 2 * m_fp64, oz_slices);
+                const i64 m_loc = m_fp64;
+                parallel_for(dev, static_cast<i64>(n_cols) * m_loc, [=] __device__(i64 t) {
+                  const i64 col = t / m_loc;
+                  const i64 row = t - col * m_loc;
+                  const i64 base = col * (2 * m_loc) + row;
+                  d_X[t] = c64{d_x_both[base], d_x_both[base + m_loc]};
+                });
+              } else {
+                gemm_batched(dev, 'C', 'N', m_fp64, n_cols, npw_k1, c64{1.0, 0.0},
+                             psi_lhs, ld_lhs, 0, d_S, npw_k1, 0, c64{0.0, 0.0}, d_X, m_fp64, 0, 1);
+              }
+
+              const bool use_oz_xx = allow_oz_m && (static_cast<double>(2 * m_fp64) * m_fp64 * (2.0 * n_cols) >= 67108864.0);
+              if (use_oz_xx) {
+                ArenaScope xsc(ar);
+                double* d_A_st = ar.alloc<double>(4LL * m_fp64 * n_cols);
+                double* d_K_st = ar.alloc<double>(2LL * m_fp64 * m_fp64);
+                const i64 m2 = 2LL * m_fp64;
+                const i64 nc = n_cols;
+                parallel_for(dev, static_cast<i64>(m_fp64) * nc, [=] __device__(i64 t) {
+                  const i64 r = t % m_fp64;
+                  const i64 c = t / m_fp64;
+                  const c64 v = d_X[t];
+                  d_A_st[c * m2 + r] = v.re;
+                  d_A_st[c * m2 + (m_fp64 + r)] = v.im;
+                  d_A_st[(nc + c) * m2 + r] = v.im;
+                  d_A_st[(nc + c) * m2 + (m_fp64 + r)] = -v.re;
+                });
+                gemm_f64_slices(dev, 'N', 'T', 2 * m_fp64, m_fp64, 2 * n_cols, -1.0,
+                                d_A_st, 2 * m_fp64, d_A_st, 2 * m_fp64, 0.0, d_K_st, 2 * m_fp64, oz_slices);
+                parallel_for(dev, static_cast<i64>(m_fp64) * m_fp64, [=] __device__(i64 t) {
+                  const i64 r = t % m_fp64;
+                  const i64 c = t / m_fp64;
+                  d_kq_k1[t] = d_kq_k1[t] + c64{d_K_st[c * m2 + r], d_K_st[c * m2 + (m_fp64 + r)]};
+                });
+              } else {
+                gemm_batched(dev, 'N', 'C', m_fp64, m_fp64, n_cols, c64{-1.0, 0.0},
+                             d_X, m_fp64, 0, d_X, m_fp64, 0, c64{1.0, 0.0}, d_kq_k1, m_fp64, 0, 1);
+              }
+            }
+          }
+        }
+
+        // Overwrite exact FP64 inner occ-occ + isolated FP32 outer occ-occ into d_kq[sp]
+        if (split_fp32_vir) {
+          c64* d_kq_sp = d_kq + static_cast<i64>(sp) * nk * sf;
+          const i64 no2 = static_cast<i64>(no_sp) * no_sp;
+          parallel_for(dev, static_cast<i64>(nk) * no2, [=] __device__(i64 t) {
+            const i64 k = t / no2;
+            const i64 loc = t - k * no2;
+            const i64 r = loc % no_sp;
+            const i64 c = loc / no_sp;
+            if (d_occ_sf[k * no_sp + r] > 0.0 && d_occ_sf[k * no_sp + c] > 0.0) {
+              const i64 br = d_occ_cols[k * no_sp + r];
+              const i64 bc = d_occ_cols[k * no_sp + c];
+              const i64 idx = k * sf + bc * nb + br;
+              d_kq_sp[idx] = c64{static_cast<double>(d_kq_out_f32[idx].re) + d_kq_oo_all[t].re,
+                                 static_cast<double>(d_kq_out_f32[idx].im) + d_kq_oo_all[t].im};
+            }
+          });
+        }
+      }
+
+      // Add zero-mode diagonal -chi_lr * f_n and accumulate exact E_x^LR
+      double* d_f_sp = ar.alloc<double>(static_cast<i64>(nk) * nb);
+      dev.upload(d_f_sp, h_f_sp.data(), h_f_sp.size() * sizeof(double));
+      double* d_diag = ar.alloc<double>(static_cast<i64>(nk) * nb);
+      c64* d_kq_sp = d_kq + static_cast<i64>(sp) * nk * sf;
+      const double chi_loc = chi_lr_out;
+      parallel_for(dev, static_cast<i64>(nk) * nb, [=] __device__(i64 t) {
+        const i64 k = t / nb;
+        const i64 n = t - k * nb;
+        const i64 idx = k * sf + n * nb + n;
+        const double f = d_f_sp[t];
+        if (f > 0.0 && chi_loc != 0.0) d_kq_sp[idx].re -= chi_loc * f;
+        d_diag[t] = d_kq_sp[idx].re;
+      });
+      dev.download(h_kq_diag.data(), d_diag, h_kq_diag.size() * sizeof(double));
+      for (int k = 0; k < nk; ++k) {
+        for (int n = 0; n < nb; ++n) {
+          e_x_lr += 0.5 * g_s * kweight[k] * h_f_sp[static_cast<std::size_t>(k) * nb + n] *
+                    h_kq_diag[static_cast<std::size_t>(k) * nb + n];
+        }
+      }
+    }
+
+    if (b.real) {
+      parallel_for(dev, static_cast<i64>(nks) * sf, [=] __device__(i64 i) { d_kq[i].im = 0.0; });
+    }
+    e_x_lr_out = e_x_lr;
+    return true;
+  }
+
 }  // namespace
 
 TenXcV6Result periodic_tenxc_v6(System& s, const TenXcV4Options& opt) {
@@ -836,7 +1850,8 @@ TenXcV6Result periodic_tenxc_v6(System& s, const TenXcV4Options& opt) {
   const bool is_insulator = (smearing == Smearing::None) && detect_insulator_occ(b, occ, g_s, nocc_spin);
 
   Device& dev = *s.dev;
-  if (s.gamma_real && (opt.include_head_wings || opt.a_lr_scf < 0.0 || opt.orbital_space == 1 || opt.xring_mode > 0))
+  if (s.gamma_real && (opt.include_head_wings || opt.a_lr_scf < 0.0 || opt.orbital_space == 1 ||
+                       opt.orbital_space == 2 || opt.xring_mode > 0))
     s.ensure_full();
   Arena& ar = dev.arena();
   ArenaScope top_scope(ar);
@@ -980,12 +1995,48 @@ TenXcV6Result periodic_tenxc_v6(System& s, const TenXcV4Options& opt) {
 
       if (opt.orbital_space == 2) {
         // --- Mode 2: Frozen parent orbitals + exact target base (100% LR-EXX) + rSE singles ---
-        ev_tgt = apply_v4(s, local, b, mesh, psi, d_weights, occ, opt.omega, 1.0, opt.a_sr, opt.c_sr_c,
-                          use_ityh, sr_c, opt.vtau_floor, smearing_term, hpsi);
-        ev_scf = ev_tgt;
         ArenaScope rscope(ar);
         c64* f = ar.alloc<c64>(fsize);
-        b.project(dev, psi, hpsi, f);
+        bool used_gspace_exx = false;
+        if (std::abs(opt.a_sr) <= 1.0e-14 && opt.omega > 0.0) {
+          c64* kq = ar.alloc<c64>(fsize);
+          double e_x_lr = 0.0, chi_lr = 0.0;
+          if (eval_lr_exchange_fock_gspace(s, b, mesh, psi, occ, g_s, opt.omega, kq, e_x_lr, chi_lr, opt.xring_fp64)) {
+            TenXcLocalOptions lopt{};
+            lopt.omega = opt.omega;
+            lopt.ax = 1.0;
+            lopt.ax_lr_sl = 0.0;
+            lopt.ac = opt.c_sr_c;
+            lopt.use_ityh = use_ityh;
+            lopt.sr_c = sr_c;
+            lopt.vtau_floor = opt.vtau_floor;
+            const auto loc = local.apply_general(psi, b.nb, d_weights, -1, lopt, hpsi);
+            b.project(dev, psi, hpsi, f);
+            parallel_for(dev, fsize, [=] __device__(i64 i) { f[i] = f[i] + kq[i]; });
+            ev_tgt = V4Eval{};
+            ev_tgt.e_one = loc.e_one;
+            ev_tgt.e_hartree = loc.e_hartree;
+            ev_tgt.e_ewald = loc.e_ewald;
+            ev_tgt.e_x_lr = e_x_lr;
+            ev_tgt.e_x_sr = 0.0;
+            ev_tgt.e_x_sr_semilocal = loc.e_x_sr_semilocal;
+            ev_tgt.e_x_lr_semilocal = loc.e_x_lr_semilocal;
+            ev_tgt.e_c_sr_semilocal = loc.e_c_sr_semilocal;
+            ev_tgt.chi_lr = {chi_lr, chi_lr};
+            ev_tgt.e_total = ev_tgt.e_one + ev_tgt.e_hartree + ev_tgt.e_ewald +
+                             ev_tgt.e_x_lr + ev_tgt.e_x_sr_semilocal +
+                             opt.c_sr_c * ev_tgt.e_c_sr_semilocal + smearing_term;
+            LDFT_REQUIRE(std::isfinite(ev_tgt.e_total), "TenXC v4: nonfinite energy");
+            used_gspace_exx = true;
+          }
+        }
+        if (!used_gspace_exx) {
+          ev_tgt = apply_v4(s, local, b, mesh, psi, d_weights, occ, opt.omega, 1.0, opt.a_sr, opt.c_sr_c,
+                            use_ityh, sr_c, opt.vtau_floor, smearing_term, hpsi, nullptr, -1,
+                            std::abs(opt.a_sr) <= 1.0e-14);
+          b.project(dev, psi, hpsi, f);
+        }
+        ev_scf = ev_tgt;
         symmetrize_hermitian(dev, b.nks, b.nb, f);
         std::vector<c64> h_f;
         residual = fock_commutator_norm(dev, b.nks, b.nb, f, occ, g_s, h_f);
@@ -1229,9 +2280,44 @@ TenXcV6Result periodic_tenxc_v6(System& s, const TenXcV4Options& opt) {
       symmetrize_hermitian(dev, b.nks, b.nb, f);
       e_c_rse = compute_rse_singles(dev, b, f, eps, occ, smearing, opt.rse_mode);
     } else {
-      ev_tgt = apply_v4(s, local, b, mesh, psi, d_weights, occ, opt.omega, 1.0, opt.a_sr, opt.c_sr_c,
-                        use_ityh, sr_c, opt.vtau_floor, smearing_term, hpsi);
-      b.project(dev, psi, hpsi, f);
+      bool used_gspace_exx = false;
+      if (std::abs(opt.a_sr) <= 1.0e-14 && opt.omega > 0.0) {
+        double e_x_lr = 0.0, chi_lr = 0.0;
+        if (eval_lr_exchange_fock_gspace(s, b, mesh, psi, occ, g_s, opt.omega, kq, e_x_lr, chi_lr, opt.xring_fp64)) {
+          TenXcLocalOptions lopt{};
+          lopt.omega = opt.omega;
+          lopt.ax = 1.0;
+          lopt.ax_lr_sl = 0.0;
+          lopt.ac = opt.c_sr_c;
+          lopt.use_ityh = use_ityh;
+          lopt.sr_c = sr_c;
+          lopt.vtau_floor = opt.vtau_floor;
+          const auto loc = local.apply_general(psi, b.nb, d_weights, -1, lopt, hpsi);
+          b.project(dev, psi, hpsi, f);
+          parallel_for(dev, fsize, [=] __device__(i64 i) { f[i] = f[i] + kq[i]; });
+          ev_tgt = V4Eval{};
+          ev_tgt.e_one = loc.e_one;
+          ev_tgt.e_hartree = loc.e_hartree;
+          ev_tgt.e_ewald = loc.e_ewald;
+          ev_tgt.e_x_lr = e_x_lr;
+          ev_tgt.e_x_sr = 0.0;
+          ev_tgt.e_x_sr_semilocal = loc.e_x_sr_semilocal;
+          ev_tgt.e_x_lr_semilocal = loc.e_x_lr_semilocal;
+          ev_tgt.e_c_sr_semilocal = loc.e_c_sr_semilocal;
+          ev_tgt.chi_lr = {chi_lr, chi_lr};
+          ev_tgt.e_total = ev_tgt.e_one + ev_tgt.e_hartree + ev_tgt.e_ewald +
+                           ev_tgt.e_x_lr + ev_tgt.e_x_sr_semilocal +
+                           opt.c_sr_c * ev_tgt.e_c_sr_semilocal + smearing_term;
+          LDFT_REQUIRE(std::isfinite(ev_tgt.e_total), "TenXC v4: nonfinite energy");
+          used_gspace_exx = true;
+        }
+      }
+      if (!used_gspace_exx) {
+        ev_tgt = apply_v4(s, local, b, mesh, psi, d_weights, occ, opt.omega, 1.0, opt.a_sr, opt.c_sr_c,
+                          use_ityh, sr_c, opt.vtau_floor, smearing_term, hpsi, nullptr, -1,
+                          std::abs(opt.a_sr) <= 1.0e-14);
+        b.project(dev, psi, hpsi, f);
+      }
       symmetrize_hermitian(dev, b.nks, b.nb, f);
       e_c_rse = compute_rse_singles(dev, b, f, eps, occ, smearing, opt.rse_mode);
     }
@@ -1334,7 +2420,7 @@ TenXcV6Result periodic_tenxc_v6(System& s, const TenXcV4Options& opt) {
         c64* x = solver.psi();
         ev_scf = apply_v4(s, local, b, mesh, x, d_weights, occ, opt.omega, a_lr_scf_eff, a_sr_scf_eff, c_sr_c_scf,
                           use_ityh, sr_c, opt.vtau_floor, smearing_term, hpsi, kpsi, -1,
-                          /*lr_only_exx=*/(std::abs(a_sr_scf_eff) <= 1.0e-14) && (std::abs(a_lr_scf_eff - 1.0) > 1.0e-14));
+                          /*lr_only_exx=*/(std::abs(a_sr_scf_eff) <= 1.0e-14));
         ++iterations;
         last_de = have_prev ? (ev_scf.e_total - prev_e) : 0.0;
 
@@ -1546,39 +2632,56 @@ TenXcV6Result periodic_tenxc_v6(System& s, const TenXcV4Options& opt) {
       ev_tgt = ev_scf;
       e_c_rse = 0.0;
     } else {
-      ev_tgt = apply_v4(s, local, b, mesh, psi, d_weights, occ, opt.omega, 1.0, opt.a_sr, opt.c_sr_c,
-                        use_ityh, sr_c, opt.vtau_floor, smearing_term, hpsi);
-      b.project(dev, psi, hpsi, gram);
+      bool used_gspace_exx = false;
+      if (std::abs(opt.a_sr) <= 1.0e-14 && opt.omega > 0.0) {
+        ArenaScope gsc(ar);
+        c64* kq = ar.alloc<c64>(fsize);
+        double e_x_lr = 0.0, chi_lr = 0.0;
+        if (eval_lr_exchange_fock_gspace(s, b, mesh, psi, occ, g_s, opt.omega, kq, e_x_lr, chi_lr, opt.xring_fp64)) {
+          TenXcLocalOptions lopt{};
+          lopt.omega = opt.omega;
+          lopt.ax = 1.0;
+          lopt.ax_lr_sl = 0.0;
+          lopt.ac = opt.c_sr_c;
+          lopt.use_ityh = use_ityh;
+          lopt.sr_c = sr_c;
+          lopt.vtau_floor = opt.vtau_floor;
+          const auto loc = local.apply_general(psi, b.nb, d_weights, -1, lopt, hpsi);
+          b.project(dev, psi, hpsi, gram);
+          parallel_for(dev, fsize, [=] __device__(i64 i) { gram[i] = gram[i] + kq[i]; });
+          ev_tgt = V4Eval{};
+          ev_tgt.e_one = loc.e_one;
+          ev_tgt.e_hartree = loc.e_hartree;
+          ev_tgt.e_ewald = loc.e_ewald;
+          ev_tgt.e_x_lr = e_x_lr;
+          ev_tgt.e_x_sr = 0.0;
+          ev_tgt.e_x_sr_semilocal = loc.e_x_sr_semilocal;
+          ev_tgt.e_x_lr_semilocal = loc.e_x_lr_semilocal;
+          ev_tgt.e_c_sr_semilocal = loc.e_c_sr_semilocal;
+          ev_tgt.chi_lr = {chi_lr, chi_lr};
+          ev_tgt.e_total = ev_tgt.e_one + ev_tgt.e_hartree + ev_tgt.e_ewald +
+                           ev_tgt.e_x_lr + ev_tgt.e_x_sr_semilocal +
+                           opt.c_sr_c * ev_tgt.e_c_sr_semilocal + smearing_term;
+          LDFT_REQUIRE(std::isfinite(ev_tgt.e_total), "TenXC v4: nonfinite energy");
+          used_gspace_exx = true;
+        }
+      }
+      if (!used_gspace_exx) {
+        ev_tgt = apply_v4(s, local, b, mesh, psi, d_weights, occ, opt.omega, 1.0, opt.a_sr, opt.c_sr_c,
+                          use_ityh, sr_c, opt.vtau_floor, smearing_term, hpsi, nullptr, -1,
+                          std::abs(opt.a_sr) <= 1.0e-14);
+        b.project(dev, psi, hpsi, gram);
+      }
       symmetrize_hermitian(dev, b.nks, b.nb, gram);
       e_c_rse = compute_rse_singles(dev, b, gram, eps, occ, smearing, opt.rse_mode);
     }
   }
     }  // end scf_scope: hpsi, local (veff/vtau), and all GKS/LOBPCG scratch popped before RPA & xring!
 
-    // --- Post-SCF G-space LR-dRPA with exact q -> 0 optical head/wings + metallic Drude ---
-    PeriodicRpaOptions ropt{};
-    ropt.omega = opt.omega;
-    ropt.ncore = opt.ncore;
-    ropt.nomega = opt.nomega;
-    ropt.pcut_sigma = opt.pcut_sigma;
-    ropt.include_head_wings = opt.include_head_wings;
-    ropt.include_exx_velocity = (opt.orbital_space == 2) ? false : opt.include_exx_velocity;
-    ropt.exx_velocity_scale = (opt.orbital_space == 2) ? 0.0 : a_lr_scf_eff;
-    ropt.vtau_on_wave_grid = (opt.orbital_space != 2);
-    if (vel_valid && !cached_vel.empty()) {
-      ropt.precomputed_vel = &cached_vel;
-    } else if (opt.xring_mode > 0 && opt.include_head_wings) {
-      cached_vel.clear();
-      ropt.save_vel = &cached_vel;
-    }
-    const double* rpa_vtau = (opt.orbital_space == 2) ? s.scf_driver->vtau() : vtau_scf;
-    rpa = periodic_rpa_gspace(s, psi, eps.data(), occ.data(),
-                              smearing != Smearing::None ? dos_weight.data() : nullptr,
-                              rpa_vtau, mesh, ropt);
-
-    // --- Post-SCF Periodic G-space / Bloch-ISDF LR-AC-SOSEX / LR-AXK exchange-ring correlation ---
+    // --- Post-SCF correlation: single-pass fused dRPA + exact G-space xring, OR separate RPA (+ optional ISDF xring) ---
+    bool run_isdf = false;
+    PeriodicXringOptions xopt{};
     if (opt.xring_mode > 0) {
-      PeriodicXringOptions xopt{};
       xopt.mode = opt.xring_mode;
       xopt.omega = opt.omega;
       xopt.ncore = opt.ncore;
@@ -1589,34 +2692,88 @@ TenXcV6Result periodic_tenxc_v6(System& s, const TenXcV4Options& opt) {
       xopt.include_head_wings = opt.include_head_wings;
       xopt.fp64_body = opt.xring_fp64;
       xopt.contraction_order = opt.xring_order;
-      if (!cached_vel.empty()) xopt.precomputed_vel = &cached_vel;
       xopt.response_gpus = opt.response_gpus;
-      if (periodic_isdf_should_engage(s, xopt, occ.data(), &mesh)) {
-        xring = periodic_isdf_xring_gspace(s, psi, eps.data(), occ.data(),
-                                           smearing != Smearing::None ? dos_weight.data() : nullptr,
-                                           mesh, xopt);
-        xring_used_isdf = true;
-      } else {
-        LrBandTensorHandoff handoff{};
-        if (lr_exx_persist.built && !lr_exx_persist.pairs.empty() && u_persist != nullptr) {
-          handoff.omega = opt.omega;
-          handoff.pcut = 10.5 * opt.omega;
-          handoff.nspin = lr_exx_persist.nspin;
-          handoff.nk = lr_exx_persist.nk;
-          handoff.nb = lr_exx_persist.nb;
-          handoff.total_ng = lr_exx_persist.total_ng;
-          handoff.d_T = lr_exx_persist.d_T;
-          handoff.d_U = u_persist;
-          handoff.pairs.reserve(lr_exx_persist.pairs.size());
-          for (const auto& pm : lr_exx_persist.pairs) {
-            handoff.pairs.push_back({pm.ka, pm.kb, pm.ng, pm.offset, pm.miller.data()});
-          }
-          xopt.band_handoff = &handoff;
+      run_isdf = periodic_isdf_should_engage(s, xopt, occ.data(), &mesh);
+    }
+
+    const double* rpa_vtau = (opt.orbital_space == 2) ? s.scf_driver->vtau() : vtau_scf;
+
+    if (opt.xring_mode <= 0) {
+      // Legacy v4/v5 (xring_mode == 0): run standalone G-space LR-dRPA.
+      PeriodicRpaOptions ropt{};
+      ropt.omega = opt.omega;
+      ropt.ncore = opt.ncore;
+      ropt.nomega = opt.nomega;
+      ropt.pcut_sigma = opt.pcut_sigma;
+      ropt.include_head_wings = opt.include_head_wings;
+      ropt.include_exx_velocity = (opt.orbital_space == 2) ? false : opt.include_exx_velocity;
+      ropt.exx_velocity_scale = (opt.orbital_space == 2) ? 0.0 : a_lr_scf_eff;
+      ropt.vtau_on_wave_grid = (opt.orbital_space != 2);
+      if (vel_valid && !cached_vel.empty()) ropt.precomputed_vel = &cached_vel;
+      rpa = periodic_rpa_gspace(s, psi, eps.data(), occ.data(),
+                                smearing != Smearing::None ? dos_weight.data() : nullptr,
+                                rpa_vtau, mesh, ropt);
+    } else if (run_isdf) {
+      // Single-pass fused Bloch-ISDF LR-dRPA + AC-SOSEX/AXK (skips duplicate periodic_rpa_gspace!).
+      const double* dw_ptr = (smearing != Smearing::None) ? dos_weight.data() : nullptr;
+      if (opt.include_head_wings) {
+        if (!(vel_valid && !cached_vel.empty())) {
+          cached_vel = periodic_xring_compute_velocity(
+              s, psi, occ.data(), dw_ptr, rpa_vtau, (opt.orbital_space != 2),
+              opt.omega, opt.pcut_sigma * opt.omega,
+              (opt.orbital_space == 2) ? false : opt.include_exx_velocity,
+              (opt.orbital_space == 2) ? 0.0 : a_lr_scf_eff);
+          vel_valid = true;
         }
-        xring = periodic_xring_gspace(s, psi, eps.data(), occ.data(),
-                                      smearing != Smearing::None ? dos_weight.data() : nullptr,
-                                      mesh, xopt);
+        if (!cached_vel.empty()) xopt.precomputed_vel = &cached_vel;
       }
+      const auto isdf_res = periodic_isdf_xring_and_drpa(s, psi, eps.data(), occ.data(), dw_ptr, mesh, xopt);
+      xring = isdf_res.xring;
+      rpa = PeriodicRpaResult{};
+      rpa.nq = b.nk;
+      rpa.nomega = opt.nomega_xring;
+      rpa.ng_lr_max = isdf_res.xring.ng_lr_max;
+      rpa.drpa_body = isdf_res.drpa_body;
+      rpa.drpa_head_wings = isdf_res.drpa_head_wings;
+      rpa.drpa_total = isdf_res.drpa_total;
+      for (int a = 0; a < 3; ++a) {
+        rpa.eps_inf[a] = isdf_res.eps_inf[a];
+        rpa.omega_p_sq[a] = isdf_res.omega_p_sq[a];
+      }
+      if (opt.include_head_wings) {
+        const double wp2_tr = rpa.omega_p_sq[0] + rpa.omega_p_sq[1] + rpa.omega_p_sq[2];
+        periodic_xring_compute_qmetric(s, psi, occ.data(), mesh, wp2_tr >= 1.0e-4, rpa.qmetric);
+      }
+      xring_used_isdf = true;
+    } else {
+      // Single-pass fused dRPA + exact G-space AC-SOSEX/AXK (eliminates duplicate M_{k,k+q} & Q(q, i*w) build!)
+      xopt.compute_drpa = true;
+      xopt.nomega_drpa = opt.nomega;
+      xopt.include_exx_velocity = (opt.orbital_space == 2) ? false : opt.include_exx_velocity;
+      xopt.exx_velocity_scale = (opt.orbital_space == 2) ? 0.0 : a_lr_scf_eff;
+      xopt.vtau_on_wave_grid = (opt.orbital_space != 2);
+      xopt.vtau = rpa_vtau;
+      xopt.fused_rpa_out = &rpa;
+      if (vel_valid && !cached_vel.empty()) xopt.precomputed_vel = &cached_vel;
+      LrBandTensorHandoff handoff{};
+      if (lr_exx_persist.built && !lr_exx_persist.pairs.empty() && u_persist != nullptr) {
+        handoff.omega = opt.omega;
+        handoff.pcut = 10.5 * opt.omega;
+        handoff.nspin = lr_exx_persist.nspin;
+        handoff.nk = lr_exx_persist.nk;
+        handoff.nb = lr_exx_persist.nb;
+        handoff.total_ng = lr_exx_persist.total_ng;
+        handoff.d_T = lr_exx_persist.d_T;
+        handoff.d_U = u_persist;
+        handoff.pairs.reserve(lr_exx_persist.pairs.size());
+        for (const auto& pm : lr_exx_persist.pairs) {
+          handoff.pairs.push_back({pm.ka, pm.kb, pm.ng, pm.offset, pm.miller.data()});
+        }
+        xopt.band_handoff = &handoff;
+      }
+      xring = periodic_xring_gspace(s, psi, eps.data(), occ.data(),
+                                    smearing != Smearing::None ? dos_weight.data() : nullptr,
+                                    mesh, xopt);
     }
   }  // end handoff_scope: d_T and u_persist popped before rVV10
 

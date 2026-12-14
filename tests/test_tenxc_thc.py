@@ -576,3 +576,57 @@ def test_thc_f32_splitbf16_close_contact_tm_and_auto(monkeypatch):
         assert tx_auto._should_use_thc(_DummyFit(), 400, 1600, naux_est=6000) is True
     finally:
         _cleanup(tx_auto)
+
+
+def test_thc_ov_bomp_and_prune_optout(monkeypatch):
+    """Test 7: Verify both default OV-BOMP (LOUPDFT_THC_PRUNE=1) and smooth fixed-AO opt-out (LOUPDFT_THC_PRUNE=0)."""
+    caf = gto.M(atom=_CAFFEINE_ATOM, basis="def2-svp", verbose=0)
+    monkeypatch.delenv("LOUPDFT_TC_MODE", raising=False)
+
+    monkeypatch.setenv("LOUPDFT_TENXC_THC", "0")
+    tx_ri = TenXC.v6(caf, rpa_f32=False)
+    try:
+        e_ri = tx_ri.kernel()
+        ri_vals = (tx_ri.e_c_drpa, tx_ri.e_c_xring, tx_ri.e_c_sr_os, tx_ri.e_c_sr_ss, e_ri)
+    finally:
+        _cleanup(tx_ri)
+
+    for prune_val, tol_ha in (("1", 3e-4), ("0", 5e-4)):
+        monkeypatch.setenv("LOUPDFT_TENXC_THC", "1")
+        monkeypatch.setenv("LOUPDFT_THC_PRUNE", prune_val)
+        tx = TenXC.v6(caf, rpa_f32=True)
+        try:
+            e_tot = tx.kernel()
+            assert tx.used_thc is True
+            vals = (tx.e_c_drpa, tx.e_c_xring, tx.e_c_sr_os, tx.e_c_sr_ss, e_tot)
+        finally:
+            _cleanup(tx)
+        errs = [a - b for a, b in zip(vals, ri_vals)]
+        print(
+            f"[THC prune={prune_val}] Caffeine/def2-svp | "
+            f"dRPA={errs[0]:+.2e} xring={errs[1]:+.2e} srOS={errs[2]:+.2e} srSS={errs[3]:+.2e} "
+            f"tot={errs[4]:+.2e} Ha ({errs[4]*627.509474:+.4f} kcal/mol)"
+        )
+        assert abs(errs[4]) < tol_ha, f"Caffeine prune={prune_val} total err {errs[4]:+.3e} Ha > {tol_ha:.1e} Ha"
+
+    # Verify LOUPDFT_THC_PRUNE=0 matches smooth fixed-AO drpa_grad_dz FD even with build_mag=False
+    monkeypatch.setenv("LOUPDFT_THC_PRUNE", "0")
+    mol, aux, co, cv, eo, ev = _make_rks_orbitals(_H2O_ATOM, "def2-svp")
+    om, wt = imaginary_freq_quadrature(10, float(ev[0] - eo[-1]), float(ev[-1] - eo[0]))
+    fit_lr = DensityFit(mol, aux, fit_method="dense", omega=0.42, lindep=1e-9, grid_gib=0.0, _require_stored=True)
+    thc = None
+    try:
+        thc = ThcFit(fit_lr, build_mag=False)
+        p0_oo, p0_vv, ed, ex = thc.drpa_grad_dz(co, cv, eo, ev, om, wt, spin_factor=2.0, xring_mode=1)
+        ed2, ex2, _ = thc.lr_rpa_xring(co, cv, eo, ev, om, wt, spin_factor=2.0, xring_mode=1, use_f32=False)
+        assert abs(ed - ed2) < 1e-10 and abs(ex - ex2) < 1e-10
+        h = 1e-5
+        ep, em = eo.copy(), eo.copy()
+        ep[0] += h
+        em[0] -= h
+        fd = (sum(thc.lr_rpa_xring(co, cv, ep, ev, om, wt, spin_factor=2.0, xring_mode=1, use_f32=False)[:2])
+              - sum(thc.lr_rpa_xring(co, cv, em, ev, om, wt, spin_factor=2.0, xring_mode=1, use_f32=False)[:2])) / (2.0 * h)
+        assert abs(p0_oo[0, 0] - fd) < 1e-7, f"PRUNE=0 build_mag=False FD mismatch: {p0_oo[0, 0]} vs {fd}"
+    finally:
+        _cleanup(thc, fit_lr)
+

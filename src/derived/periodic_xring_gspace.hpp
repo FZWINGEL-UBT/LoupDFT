@@ -24,6 +24,7 @@
 
 namespace ldft {
 class System;
+struct PeriodicRpaResult;
 
 // Optional zero-PW Mode-1 handoff from LrBandExchange::d_T (built once on parent Q basis):
 //   T_{a,b}(sp, pair(ka <= kb), g) = sqrt(v_LR(G_g + kb - ka) / vol) * <u^parent_{ka,a} | e^{-i G_g . r} | u^parent_{kb,b}>.
@@ -57,6 +58,14 @@ struct PeriodicXringOptions {
   const std::vector<c64>* precomputed_vel = nullptr;  // [3][nks][nb][nb] velocity matrices from periodic_rpa_gspace
   const LrBandTensorHandoff* band_handoff = nullptr;  // optional Mode-1 zero-PW M_ov handoff
   std::vector<int> response_gpus;  // optional multi-GPU ordinals (empty or size <= 1: single GPU)
+  // --- Single-pass fused dRPA + exchange-ring fields (default off for standalone callers) ---
+  bool compute_drpa = false;          // compute exact dRPA (body + head/wings + eps_inf + omega_p_sq + qmetric) in same pass
+  int nomega_drpa = 0;                // requested dRPA frequency count (0 -> use nomega)
+  bool include_exx_velocity = true;   // include i[K_LR, r] commutator when computing velocity internally
+  double exx_velocity_scale = 0.0;    // LR exact-exchange fraction scaling i[K_LR, r]
+  bool vtau_on_wave_grid = true;      // true if vtau lives on wave grid (grid_w when dual); false if on fine grid
+  const double* vtau = nullptr;       // optional device [nspin][nfft] meta-GGA v_tau for internal velocity computation
+  PeriodicRpaResult* fused_rpa_out = nullptr;  // optional output sink populated when compute_drpa == true
 };
 
 struct PeriodicXringResult {
@@ -80,5 +89,16 @@ PeriodicXringResult periodic_xring_gspace(System& s, const c64* psi, const doubl
                                           const double* occ, const double* dos_weight,
                                           const std::array<int, 3>& mesh,
                                           const PeriodicXringOptions& opt);
+
+// Shared fast GKS velocity matrix and Marzari-Vanderbilt/Resta quantum metric builders
+// (used by both exact G-space and Bloch-ISDF fused dRPA + exchange-ring paths).
+std::vector<c64> periodic_xring_compute_velocity(System& s, const c64* psi_solver, const double* occ,
+                                                 const double* dos_weight, const double* vtau,
+                                                 bool vtau_on_wave_grid, double omega, double pcut,
+                                                 bool include_exx_velocity, double exx_velocity_scale);
+
+void periodic_xring_compute_qmetric(System& s, const c64* psi, const double* occ,
+                                    const std::array<int, 3>& mesh, bool is_metal,
+                                    double qmetric_out[3][3]);
 
 }  // namespace ldft

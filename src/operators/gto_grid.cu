@@ -33,6 +33,189 @@ void gemm(Device& dev, char ta, char tb, int m, int n, int k, double alpha, cons
   gemm_f64(dev, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
 }
 
+#if !defined(LDFT_HIP)
+// L2-resident batched INT8 Ozaki contraction C (+)= A^T B (for both V_0 = phi_0^T W and fused
+// V_tau = sum_{a=1}^3 phi_a^T diag(q) phi_a without materializing W_tau).
+// Launching all s*(s+1)/2 = 36 slice pairs in one cublasGemmBatchedEx saturates all SMs even when
+// na = 200..500 while keeping slice-major A/B chunks (k <= 4096) resident in L2 cache.
+__global__ LDFT_HIP_BOUNDS(256) void ozaki_tn_exp_warp(const double* __restrict__ a, i64 lda,
+                                                       const double* __restrict__ b, i64 ldb,
+                                                       const double* __restrict__ q, int na, int l0, int kl,
+                                                       int* __restrict__ ea, int* __restrict__ eb) {
+  const int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  const int lane = threadIdx.x % 32;
+  if (r >= na) return;
+  const double* ra = a + static_cast<i64>(r) * lda + l0;
+  const double* rb = b ? (b + static_cast<i64>(r) * ldb + l0) : nullptr;
+  double ma = 0.0, mb = 0.0;
+  for (int l = lane; l < kl; l += 32) {
+    const double va = ra[l];
+    const double vb = rb ? rb[l] : (va * q[l0 + l]);
+    ma = fmax(ma, fabs(va));
+    mb = fmax(mb, fabs(vb));
+  }
+  for (int o = 16; o > 0; o /= 2) {
+    ma = fmax(ma, shfl_xor32(ma, o));
+    mb = fmax(mb, shfl_xor32(mb, o));
+  }
+  if (lane == 0) {
+    int exa = 0, exb = 0;
+    if (ma > 0.0) frexp(ma, &exa);
+    if (mb > 0.0) frexp(mb, &exb);
+    ea[r] = exa;
+    eb[r] = exb;
+  }
+}
+
+__global__ LDFT_HIP_BOUNDS(256) void ozaki_tn_slice_kernel(const double* __restrict__ a, i64 lda,
+                                                           const double* __restrict__ b, i64 ldb,
+                                                           const double* __restrict__ q, int na, int na16, int l0,
+                                                           int kl, int kp, const int* __restrict__ ea,
+                                                           const int* __restrict__ eb, int s, int8_t* __restrict__ as,
+                                                           int8_t* __restrict__ bs) {
+  constexpr int kT = 32;
+  const int r0 = blockIdx.y * kT, l_base = blockIdx.x * kT;
+  const int tx = threadIdx.x, ty = threadIdx.y;
+  const int l = l_base + tx;
+  if (l >= kp) return;
+  const double ql = (!b && l < kl) ? q[l0 + l] : 0.0;
+  const i64 slice_stride = static_cast<i64>(na16) * kp;
+  for (int y = ty; y < kT; y += blockDim.y) {
+    const int r = r0 + y;
+    if (r >= na16) continue;
+    const i64 off = static_cast<i64>(r) * kp + l;
+    if (r >= na || l >= kl) {
+      for (int t = 0; t < s; ++t) {
+        as[t * slice_stride + off] = 0;
+        bs[t * slice_stride + off] = 0;
+      }
+      continue;
+    }
+    const double va = a[static_cast<i64>(r) * lda + l0 + l];
+    const double vb = b ? b[static_cast<i64>(r) * ldb + l0 + l] : (va * ql);
+    double xa = ldexp(va, -ea[r]);
+    double xb = ldexp(vb, -eb[r]);
+    for (int t = 0; t < s; ++t) {
+      xa *= 128.0;
+      const int da = static_cast<int>(xa);
+      xa -= da;
+      as[t * slice_stride + off] = static_cast<int8_t>(da);
+
+      xb *= 128.0;
+      const int db = static_cast<int>(xb);
+      xb -= db;
+      bs[t * slice_stride + off] = static_cast<int8_t>(db);
+    }
+  }
+}
+
+__global__ LDFT_HIP_BOUNDS(64) void ozaki_fill_batch_ptrs(const int8_t* as, const int8_t* bs, int32_t* sum,
+                                                          i64 slice_stride, i64 mat_stride, int s, const void** d_a,
+                                                          const void** d_b, void** d_c) {
+  if (threadIdx.x != 0) return;
+  int idx = 0;
+  for (int d = 2; d <= s + 1; ++d) {
+    for (int p = 0; p < d - 1; ++p) {
+      const int q = (d - 2) - p;
+      d_a[idx] = as + p * slice_stride;
+      d_b[idx] = bs + q * slice_stride;
+      d_c[idx] = sum + idx * mat_stride;
+      ++idx;
+    }
+  }
+}
+
+__global__ LDFT_HIP_BOUNDS(256) void ozaki_tn_epilogue(const int32_t* __restrict__ sum, i64 mat_stride, int na,
+                                                       int na16, int s, const int* __restrict__ ea,
+                                                       const int* __restrict__ eb, bool add, double* __restrict__ sub) {
+  const i64 idx = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const i64 total = static_cast<i64>(na) * na;
+  if (idx >= total) return;
+  const int i = static_cast<int>(idx % na);
+  const int j = static_cast<int>(idx / na);
+  const i64 c_off = i + static_cast<i64>(j) * na16;
+  double acc = 0.0;
+  int bidx = 0;
+  for (int d = 2; d <= s + 1; ++d) {
+    long long dsum = 0;
+    for (int p = 0; p < d - 1; ++p) {
+      dsum += sum[bidx * mat_stride + c_off];
+      ++bidx;
+    }
+    acc += ldexp(static_cast<double>(dsum), -7 * d);
+  }
+  const double val = ldexp(acc, ea[i] + eb[j]);
+  double* out = sub + idx;
+  *out = add ? (*out + val) : val;
+}
+
+bool batched_ozaki_tn_multi(Device& dev, int n, int na, int ncomp, const double* a0, i64 a_comp_stride, i64 lda,
+                            const double* b, i64 ldb, const double* q, double* sub, bool add) {
+  if (!ozaki_enabled(dev) || na < 32 || n < 16) return false;
+  const char* sv = std::getenv("LOUPDFT_OZAKI_SLICES");
+  const int s = (sv && *sv) ? std::atoi(sv) : 8;
+  if (s < 2 || s > 9) return false;
+  if (static_cast<double>(na) * na * n * ncomp < 16777216.0) return false;
+  constexpr int kmax = 4096;
+  const int kc = std::min(n, kmax);
+  const int kp_max = (kc + 15) / 16 * 16;
+  const int na16 = (na + 15) / 16 * 16;
+  const int nbatch = s * (s + 1) / 2;
+  const i64 slice_stride_max = static_cast<i64>(na16) * kp_max;
+  const i64 mat_stride = static_cast<i64>(na16) * na16;
+  const std::size_t need = static_cast<std::size_t>(2LL * s * slice_stride_max + 4LL * nbatch * mat_stride + 8LL * na +
+                                                    24LL * nbatch + 65536);
+  auto& ar = dev.arena();
+  if (ar.capacity() - ar.used() < need) return false;
+
+  ArenaScope sc(ar);
+  int8_t* as = ar.alloc<int8_t>(static_cast<i64>(s) * slice_stride_max);
+  int8_t* bs = ar.alloc<int8_t>(static_cast<i64>(s) * slice_stride_max);
+  int32_t* sum = ar.alloc<int32_t>(static_cast<i64>(nbatch) * mat_stride);
+  int* ea = ar.alloc<int>(na);
+  int* eb = ar.alloc<int>(na);
+  const void** d_a = ar.alloc<const void*>(nbatch);
+  const void** d_b = ar.alloc<const void*>(nbatch);
+  void** d_c = ar.alloc<void*>(nbatch);
+  const int32_t one = 1, zero = 0;
+
+  int last_kp = -1;
+  bool first_write = !add;
+  for (int comp = 0; comp < ncomp; ++comp) {
+    const double* ac = a0 + comp * a_comp_stride;
+    for (int l0 = 0; l0 < n; l0 += kc) {
+      const int kl = std::min(kc, n - l0);
+      const int kp = (kl + 15) / 16 * 16;
+      const i64 slice_stride = static_cast<i64>(na16) * kp;
+      if (kp != last_kp) {
+        ozaki_fill_batch_ptrs<<<1, 64, 0, dev.stream()>>>(as, bs, sum, slice_stride, mat_stride, s, d_a, d_b, d_c);
+        LDFT_CUDA(gpuGetLastError());
+        last_kp = kp;
+      }
+      ozaki_tn_exp_warp<<<(na + 7) / 8, 256, 0, dev.stream()>>>(ac, lda, b, ldb, q, na, l0, kl, ea, eb);
+      LDFT_CUDA(gpuGetLastError());
+      const dim3 sgrid((kp + 31) / 32, (na16 + 31) / 32), sblk(32, 8);
+      ozaki_tn_slice_kernel<<<sgrid, sblk, 0, dev.stream()>>>(ac, lda, b, ldb, q, na, na16, l0, kl, kp, ea, eb, s, as,
+                                                              bs);
+      LDFT_CUDA(gpuGetLastError());
+
+      const cublasStatus_t st = cublasGemmBatchedEx(
+          dev.blas(), CUBLAS_OP_T, CUBLAS_OP_N, na16, na16, kp, &one, d_a, CUDA_R_8I, kp, d_b, CUDA_R_8I, kp, &zero,
+          d_c, CUDA_R_32I, na16, nbatch, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
+      if (st == CUBLAS_STATUS_NOT_SUPPORTED && comp == 0 && l0 == 0) return false;
+      LDFT_REQUIRE(st == CUBLAS_STATUS_SUCCESS, "batched_ozaki_tn: cuBLAS INT8 status " << st);
+
+      const i64 nout = static_cast<i64>(na) * na;
+      ozaki_tn_epilogue<<<(nout + 255) / 256, 256, 0, dev.stream()>>>(sum, mat_stride, na, na16, s, ea, eb,
+                                                                      !first_write, sub);
+      LDFT_CUDA(gpuGetLastError());
+      first_write = false;
+    }
+  }
+  return true;
+}
+#endif
+
 // One contiguous run of grid points (or AO rows) per block. In particular the
 // pointwise projections need no integer division by a variable chunk size.
 template <class F>
@@ -97,6 +280,15 @@ void skinny_gemm(const Device& dev, int rows, int na, int ncol, const double* a,
   if (dev.fp64_ratio() < 16 && ncol >= 32) launch.operator()<16>();
   else launch.operator()<8>();
   LDFT_CUDA(gpuGetLastError());
+}
+
+void dense_proj_f64(Device& dev, int rows, int na, int ncol, const double* a, const double* x, double* c) {
+  if (!rows || !ncol) return;
+  if (ozaki_enabled(dev) && ncol >= 16 && na >= 16 && static_cast<i64>(rows) * ncol * na >= (1LL << 24)) {
+    gemm(dev, 'N', 'N', rows, ncol, na, 1.0, a, rows, x, na, 0.0, c, rows);
+  } else {
+    skinny_gemm(dev, rows, na, ncol, a, x, c);
+  }
 }
 
 // The three tau products form one symmetric G^T diag(w,w,w) G with signed w.
@@ -566,32 +758,54 @@ std::vector<std::pair<int, int>> grid_chunks(int n, int ranks, int block, const 
   int target = block > 0 ? block : kDefaultChunk;
   if (ranks > 1) target = std::min(target, std::max(1, n / ranks / 2));
   if (points) std::iota(order, order + n, 0);
-  std::vector<std::pair<int, int>> ranges, stack{{0, n}};
-  while (!stack.empty()) {
-    auto [b, e] = stack.back();
-    stack.pop_back();
-    if (e - b <= target) {
-      if (e > b) ranges.emplace_back(b, e);
-      continue;
+  if (n <= 0) return {};
+  // Level-by-level parallel recursive bisection: every interval at a level is a disjoint slice of
+  // `order`, so OpenMP splits run race-free while preserving exact left-to-right chunk order.
+  std::vector<std::pair<int, int>> nodes{{0, n}};
+  while (true) {
+    bool any_big = false;
+    for (auto [b, e] : nodes) {
+      if (e - b > target) {
+        any_big = true;
+        break;
+      }
     }
-    const int mid = b + (e - b) / 2;
+    if (!any_big) break;
     if (points) {
-      double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
-      for (int i = b; i < e; ++i)
-        for (int x = 0; x < 3; ++x) {
-          lo[x] = std::min(lo[x], points[4LL * order[i] + x]);
-          hi[x] = std::max(hi[x], points[4LL * order[i] + x]);
-        }
-      int ax = 0;
-      for (int x = 1; x < 3; ++x)
-        if (hi[x] - lo[x] > hi[ax] - lo[ax]) ax = x;
-      std::nth_element(order + b, order + mid, order + e,
-                       [&](int i, int j) { return points[4LL * i + ax] < points[4LL * j + ax]; });
+      const int nn = static_cast<int>(nodes.size());
+#pragma omp parallel for schedule(dynamic) if (nn >= 2 && n >= 16384)
+      for (int idx = 0; idx < nn; ++idx) {
+        const auto [b, e] = nodes[idx];
+        if (e - b <= target) continue;
+        const int mid = b + (e - b) / 2;
+        double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
+        for (int i = b; i < e; ++i)
+          for (int x = 0; x < 3; ++x) {
+            const double v = points[4LL * order[i] + x];
+            if (v < lo[x]) lo[x] = v;
+            if (v > hi[x]) hi[x] = v;
+          }
+        int ax = 0;
+        for (int x = 1; x < 3; ++x)
+          if (hi[x] - lo[x] > hi[ax] - lo[ax]) ax = x;
+        std::nth_element(order + b, order + mid, order + e,
+                         [&](int i, int j) { return points[4LL * i + ax] < points[4LL * j + ax]; });
+      }
     }
-    stack.emplace_back(mid, e);
-    stack.emplace_back(b, mid);
+    std::vector<std::pair<int, int>> next;
+    next.reserve(nodes.size() * 2);
+    for (auto [b, e] : nodes) {
+      if (e - b <= target) {
+        if (e > b) next.emplace_back(b, e);
+      } else {
+        const int mid = b + (e - b) / 2;
+        next.emplace_back(b, mid);
+        next.emplace_back(mid, e);
+      }
+    }
+    nodes.swap(next);
   }
-  return ranges;
+  return nodes;
 }
 
 GtoGrid::GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vector<double>& exps,
@@ -654,6 +868,7 @@ GtoGrid::GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vecto
     local = grid_chunks(npoints_, 1, block, order ? nullptr : points.data(), idx.data());
     ranges = &local;
     reordered.resize(points.size());
+#pragma omp parallel for schedule(static) if (npoints_ >= 16384)
     for (int i = 0; i < npoints_; ++i)
       for (int c = 0; c < 4; ++c) reordered[4LL * i + c] = points[4LL * idx[i] + c];
     sorted = reordered;
@@ -663,17 +878,25 @@ GtoGrid::GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vecto
   rg_ref_ = ar.alloc<double>(5LL * std::max(npoints_, 1));
 
   std::vector<double> ext(nshell_);
+#pragma omp parallel for schedule(dynamic) if (nshell_ >= 64)
   for (int s = 0; s < nshell_; ++s) ext[s] = shell_extent(shells[s], exps, coefs);
-  std::vector<int> ash, acol, aao;
-  chunks_.reserve(ranges->size());
-  for (auto [b, e] : *ranges) {
+  const int nch = static_cast<int>(ranges->size());
+  std::vector<std::vector<int>> ch_ash(nch), ch_acol(nch), ch_aao(nch);
+  std::vector<int> ch_na(nch, 0);
+#pragma omp parallel for schedule(dynamic) if (nch >= 4)
+  for (int k = 0; k < nch; ++k) {
+    const auto [b, e] = (*ranges)[k];
     double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
     for (int i = b; i < e; ++i)
       for (int x = 0; x < 3; ++x) {
-        lo[x] = std::min(lo[x], sorted[4LL * i + x]);
-        hi[x] = std::max(hi[x], sorted[4LL * i + x]);
+        const double v = sorted[4LL * i + x];
+        if (v < lo[x]) lo[x] = v;
+        if (v > hi[x]) hi[x] = v;
       }
-    Chunk ch{b, e - b, static_cast<int>(ash.size()), 0, static_cast<int>(aao.size()), 0};
+    auto& lash = ch_ash[k];
+    auto& lacol = ch_acol[k];
+    auto& laao = ch_aao[k];
+    int na = 0;
     for (int s = 0; s < nshell_; ++s) {
       double d2 = 0.0;
       for (int x = 0; x < 3; ++x) {
@@ -682,12 +905,22 @@ GtoGrid::GtoGrid(Device& dev, const std::vector<Shell>& shells, const std::vecto
         d2 += d * d;
       }
       if (d2 > ext[s] * ext[s]) continue;
-      ash.push_back(s);
-      acol.push_back(ch.na);
-      for (int j = 0; j < nsp[s]; ++j) aao.push_back(so[s] + j);
-      ++ch.ns;
-      ch.na += nsp[s];
+      lash.push_back(s);
+      lacol.push_back(na);
+      for (int j = 0; j < nsp[s]; ++j) laao.push_back(so[s] + j);
+      na += nsp[s];
     }
+    ch_na[k] = na;
+  }
+  std::vector<int> ash, acol, aao;
+  chunks_.reserve(nch);
+  for (int k = 0; k < nch; ++k) {
+    const auto [b, e] = (*ranges)[k];
+    Chunk ch{b, e - b, static_cast<int>(ash.size()), static_cast<int>(ch_ash[k].size()),
+             static_cast<int>(aao.size()), ch_na[k]};
+    ash.insert(ash.end(), ch_ash[k].begin(), ch_ash[k].end());
+    acol.insert(acol.end(), ch_acol[k].begin(), ch_acol[k].end());
+    aao.insert(aao.end(), ch_aao[k].begin(), ch_aao[k].end());
     nact_max_ = std::max(nact_max_, ch.na);
     chunks_.push_back(ch);
   }
@@ -800,37 +1033,73 @@ const double* GtoGrid::ao(int c, double* scratch, bool fixed_workspace, std::siz
     phi_tried_ = true;
     phi_tail_ = {};
     phi_cache_ = nullptr;
+    projection_tail_ = {};
+    projection_chunks_ = 0;
+    phi_ok_.clear();
     const char* off = std::getenv("LOUPDFT_GTO_AOCACHE");
     if (!(off && std::string(off) == "0")) {
+      const int nch = static_cast<int>(chunks_.size());
       long long total = 0;
-      phi_off_.resize(chunks_.size());
-      for (std::size_t k = 0; k < chunks_.size(); ++k) {
+      phi_off_.resize(nch);
+      for (int k = 0; k < nch; ++k) {
         phi_off_[k] = total;
         total += 4LL * chunks_[k].n * chunks_[k].na;
       }
-      const auto bytes = sizeof(double) * total;
+      const auto bytes = sizeof(double) * static_cast<std::size_t>(total);
       const char* cap = std::getenv("LOUPDFT_GTO_AOCACHE_GIB");
-      if (bytes && (!cap || bytes <= std::atof(cap) * (1ULL << 30))) {
-        if (fixed_workspace && !evicted) {
-          phi_tail_ = ar.borrow_tail(bytes, Arena::Priority::Secondary, cache_floor);
-          phi_cache_ = static_cast<double*>(phi_tail_.data);
-        }
+      const std::size_t cap_bytes =
+          (cap && *cap) ? static_cast<std::size_t>(std::atof(cap) * (1ULL << 30)) : ~std::size_t(0);
+      auto chunk_count = [&](int end) -> long long { return end == nch ? total : phi_off_[end]; };
+      auto try_external = [&](int end) -> bool {
+        if (end <= 0) return false;
+        const std::size_t eb = sizeof(double) * static_cast<std::size_t>(chunk_count(end));
+        if (!eb || eb > cap_bytes) return false;
         std::size_t free_b = 0, total_b = 0;
-        if (!phi_cache_ && gpuMemGetInfo(&free_b, &total_b) == gpuSuccess &&
-            bytes + std::max(std::size_t(1) << 30, total_b / 10) <= free_b &&
-            gpuMalloc(reinterpret_cast<void**>(&phi_cache_), bytes) != gpuSuccess) {
+        if (gpuMemGetInfo(&free_b, &total_b) != gpuSuccess) return false;
+        const std::size_t reserve = std::max(std::size_t(1) << 30, total_b / 10);
+        if (eb + reserve > free_b) return false;
+        if (gpuMalloc(reinterpret_cast<void**>(&phi_cache_), eb) != gpuSuccess) {
           phi_cache_ = nullptr;
           (void)gpuGetLastError();
+          return false;
+        }
+        phi_ok_.assign(end, 0);
+        return true;
+      };
+      if (bytes) {
+        // On Ozaki-enabled GPUs, FP64 cycles set fixed_workspace=false and would evict a borrowed
+        // arena tail; prefer external gpuMalloc first when the full grid fits so FP64 never re-evaluates
+        // AOs and FP32 can immediately borrow projection_tail_.
+        const bool prefer_ext = ozaki_enabled(dev_);
+        if (prefer_ext) try_external(nch);
+        if (!phi_cache_ && fixed_workspace && !evicted && bytes <= cap_bytes) {
+          phi_tail_ = ar.borrow_tail(bytes, Arena::Priority::Secondary, cache_floor);
+          phi_cache_ = static_cast<double*>(phi_tail_.data);
+          if (phi_cache_) phi_ok_.assign(nch, 0);
+        }
+        if (!phi_cache_ && !prefer_ext) try_external(nch);
+        // Partial-chunk external cache fallback when full FP64 AO cache exceeds free VRAM.
+        if (!phi_cache_) {
+          std::size_t free_b = 0, total_b = 0;
+          if (gpuMemGetInfo(&free_b, &total_b) == gpuSuccess) {
+            const std::size_t reserve = std::max(std::size_t(1) << 30, total_b / 10);
+            const std::size_t avail = free_b > reserve ? std::min(free_b - reserve, cap_bytes) : 0;
+            for (int end = nch - 1; end > 0; --end) {
+              if (sizeof(double) * static_cast<std::size_t>(chunk_count(end)) <= avail) {
+                if (try_external(end)) break;
+              }
+            }
+          }
         }
         if (phi_cache_) {
-          phi_ok_.assign(chunks_.size(), 0);
-          // When the full grid lives outside the arena, the secondary
-          // loan is free. Keep as many complete FP32 density panels as
-          // fit below exchange; never evict FP64 values or grow the grid.
+          const int phi_end = static_cast<int>(phi_ok_.size());
+          // When the grid lives outside the arena, the secondary loan is free.
+          // Keep as many complete FP32 density panels as fit below exchange.
           if (!phi_tail_.data && fixed_workspace && (single_ || mode_ == 3) && !cap) {
-            for (int end = static_cast<int>(chunks_.size()); end > 0; --end) {
-              const auto count = end == static_cast<int>(chunks_.size()) ? total : phi_off_[end];
-              projection_tail_ = ar.borrow_tail(sizeof(float) * count, Arena::Priority::Secondary, cache_floor);
+            for (int end = phi_end; end > 0; --end) {
+              const auto count = chunk_count(end);
+              projection_tail_ = ar.borrow_tail(sizeof(float) * static_cast<std::size_t>(count),
+                                                Arena::Priority::Secondary, cache_floor);
               if (projection_tail_.data) {
                 projection_chunks_ = end;
                 break;
@@ -841,7 +1110,7 @@ const double* GtoGrid::ao(int c, double* scratch, bool fixed_workspace, std::siz
       }
     }
   }
-  if (!phi_cache_) {
+  if (!phi_cache_ || c >= static_cast<int>(phi_ok_.size())) {
     eval_ao(c, scratch);
     return scratch;
   }
@@ -885,7 +1154,7 @@ void GtoGrid::density(int c, const GtoXc& xc, const T* phi, const double* x, con
     for (int side = 0; side < (y != x ? 2 : 1); ++side) {
       gather_rows(c, side ? y : x, ncol, xs);
       if (pt) pt->mark("dens_gather");
-      skinny_gemm(dev_, ld, na, ncol, phi, xs, side ? py : px);
+      dense_proj_f64(dev_, ld, na, ncol, phi, xs, side ? py : px);
       if (pt) pt->mark("dens_gemm");
     }
   }
@@ -906,11 +1175,11 @@ void GtoGrid::density_uks(int c, const GtoXc& xc, const double* phi, const doubl
   if (!f32) {
     if (na_occ > 0) {
       gather_rows(c, xa, na_occ, xsa);
-      skinny_gemm(dev_, ld, na, na_occ, phi, xsa, pxa);
+      dense_proj_f64(dev_, ld, na, na_occ, phi, xsa, pxa);
     }
     if (nb_occ > 0) {
       gather_rows(c, xb, nb_occ, xsb);
-      skinny_gemm(dev_, ld, na, nb_occ, phi, xsb, pxb);
+      dense_proj_f64(dev_, ld, na, nb_occ, phi, xsb, pxb);
     }
   } else if (na_occ > 0 || nb_occ > 0) {
     auto& ar = dev_.arena();
@@ -989,9 +1258,12 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
   LDFT_REQUIRE(mode < 2 || ref_kind_ == xc.kind, "gto: incremental XC without a matching reference");
   if (mode == 1) ref_kind_ = xc.kind;
   const bool project_float = single_ || mode == 3;
-  float* wf = single ? ar.alloc<float>(static_cast<i64>(nb) * nm) : nullptr;
-  float* subf = single ? ar.alloc<float>(static_cast<i64>(nm) * nm) : nullptr;
   const bool mgga = is_gto_mgga(xc.kind);
+  const bool stack_tau_f32 =
+      single && mgga && project_float &&
+      (ar.capacity() - ar.used() > static_cast<std::size_t>(6LL * nb * nm) * sizeof(float) + (32ULL << 20));
+  float* wf = single ? ar.alloc<float>((stack_tau_f32 ? 3LL : 1LL) * nb * nm) : nullptr;
+  float* subf = single ? ar.alloc<float>(static_cast<i64>(nm) * nm) : nullptr;
   const i64 ncomp = mgga ? 5 : 4;
   // Leave reference and incremental builds in their original reduction order.
   // On fast FP64 devices and in emulated modes retain the selected BLAS path.
@@ -999,10 +1271,12 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
   const bool fixed_workspace = single || !ozaki_enabled(dev_);
   const bool split_tau = mgga && !single && mode == 0 && dev_.fp64_ratio() >= 16 &&
                          !dev_.gemm_emulation_mode() && fixed_workspace;
-  // Single-call 3*n-stacked tau GEMM in FP64 avoids 3x Ozaki A-slicing & triples K for Tensor Cores.
-  // In FP32, keep the per-axis loop to reuse project_float and avoid 3x DRAM traffic.
+  // On weak-FP64 CUDA cards, sym_ozaki_tau fuses q*grad_phi slicing and computes only lower-triangular
+  // tiles without materializing w3. Keep stack_tau as fallback when Ozaki is disabled or unavailable.
+  const bool try_sym_ozaki = mgga && !single && !split_tau && ozaki_enabled(dev_);
   const std::size_t tau3_bytes = static_cast<std::size_t>(3LL * nb * nm) * sizeof(double);
-  const bool stack_tau = mgga && !single && !split_tau && (ar.capacity() - ar.used() > 2 * tau3_bytes + (64ULL << 20));
+  const bool stack_tau =
+      mgga && !single && !split_tau && !try_sym_ozaki && (ar.capacity() - ar.used() > 2 * tau3_bytes + (64ULL << 20));
   double* w3 = stack_tau ? ar.alloc<double>(3LL * nb * nm) : nullptr;
   double exc = 0.0, nel = 0.0;
   for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
@@ -1054,34 +1328,63 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
     const double* ph = phi;
     const double* vv = pv;
     double* ww = w;
-    matrix_for(dev_, n, na, [=] __device__(i64 g, i64 m, i64 i) {
-      const double* pm = ph + m * ld;
-      const double weight = 0.5 * vv[g] * pm[g] + vv[n + g] * pm[n + g] + vv[2 * n + g] * pm[2 * n + g] +
-                            vv[3 * n + g] * pm[3 * n + g];
-      if (single) {
-        if (!project_float) phif[i] = static_cast<float>(pm[g]);
-        wf[i] = static_cast<float>(weight);
-      } else {
-        ww[i] = weight;
-      }
-    });
+    if (single && project_float) {
+      const float* pf0 = phif;
+      float* wff = wf;
+      matrix_for(dev_, n, na, [=] __device__(i64 g, i64 m, i64 i) {
+        const float* pm = pf0 + m * ld;
+        const double weight = 0.5 * vv[g] * static_cast<double>(pm[g]) + vv[n + g] * static_cast<double>(pm[n + g]) +
+                              vv[2 * n + g] * static_cast<double>(pm[2 * n + g]) +
+                              vv[3 * n + g] * static_cast<double>(pm[3 * n + g]);
+        wff[i] = static_cast<float>(weight);
+      });
+    } else {
+      matrix_for(dev_, n, na, [=] __device__(i64 g, i64 m, i64 i) {
+        const double* pm = ph + m * ld;
+        const double weight = 0.5 * vv[g] * pm[g] + vv[n + g] * pm[n + g] + vv[2 * n + g] * pm[2 * n + g] +
+                              vv[3 * n + g] * pm[3 * n + g];
+        if (single) {
+          phif[i] = static_cast<float>(pm[g]);
+          wf[i] = static_cast<float>(weight);
+        } else {
+          ww[i] = weight;
+        }
+      });
+    }
     pt.mark("w");
     if (single) {
       gemm_batched(dev_, 'T', 'N', na, na, n, 1.0f, phif, ldf, 0, wf, n, 0, 0.0f, subf, na, 0, 1);
       if (mgga) {
-        for (int a = 1; a <= 3; ++a) {
-          const i64 off = static_cast<i64>(a) * n;
-          float* pf = project_float ? phif + off : phif;
-          matrix_for(dev_, n, na, [=] __device__(i64 g, i64 m, i64 i) {
-            const double pg = ph[m * ld + off + g];
-            if (!project_float) pf[i] = static_cast<float>(pg);
-            wf[i] = static_cast<float>(vv[4LL * n + g] * pg);
+        if (stack_tau_f32) {
+          const i64 n3 = 3LL * n;
+          const float* pf_g = phif + n;
+          float* wff = wf;
+          parallel_for(dev_, n3 * na, [=] __device__(i64 i) {
+            const i64 k = i % n3, m = i / n3;
+            const i64 g = k % n;
+            wff[i] = static_cast<float>(vv[4LL * n + g] * static_cast<double>(pf_g[m * ld + k]));
           });
-          gemm_batched(dev_, 'T', 'N', na, na, n, 1.0f, pf, ldf, 0, wf, n, 0, 1.0f, subf, na, 0, 1);
+          gemm_batched(dev_, 'T', 'N', na, na, static_cast<int>(n3), 1.0f, phif + n, ldf, 0, wf,
+                       static_cast<int>(n3), 0, 1.0f, subf, na, 0, 1);
+        } else {
+          for (int a = 1; a <= 3; ++a) {
+            const i64 off = static_cast<i64>(a) * n;
+            float* pf = project_float ? phif + off : phif;
+            matrix_for(dev_, n, na, [=] __device__(i64 g, i64 m, i64 i) {
+              const double pg = project_float ? static_cast<double>(pf[m * ld + g]) : ph[m * ld + off + g];
+              if (!project_float) pf[i] = static_cast<float>(pg);
+              wf[i] = static_cast<float>(vv[4LL * n + g] * pg);
+            });
+            gemm_batched(dev_, 'T', 'N', na, na, n, 1.0f, pf, ldf, 0, wf, n, 0, 1.0f, subf, na, 0, 1);
+          }
         }
       }
     } else {
-      gemm(dev_, 'T', 'N', na, na, n, 1.0, phi, static_cast<int>(ld), w, n, 0.0, sub, na);
+      bool v0_done = false;
+#if !defined(LDFT_HIP)
+      if (ozaki_enabled(dev_)) v0_done = batched_ozaki_tn_multi(dev_, n, na, 1, phi, 0, ld, w, n, nullptr, sub, false);
+#endif
+      if (!v0_done) gemm(dev_, 'T', 'N', na, na, n, 1.0, phi, static_cast<int>(ld), w, n, 0.0, sub, na);
       if (split_tau && na >= 96 && n / na >= 4) {
         // Reuse the now-dead n x na W buffer, so splits * na^2 never increases peak memory.
         const int splits = std::min(n / na, 16);
@@ -1097,7 +1400,12 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
           sd[i] += s;  // the first (rho, sigma) product is not symmetric
         });
       } else if (mgga) {
-        if (stack_tau) {
+        bool tau_done = false;
+#if !defined(LDFT_HIP)
+        if (try_sym_ozaki)
+          tau_done = batched_ozaki_tn_multi(dev_, n, na, 3, phi + n, n, ld, nullptr, 0, vv + 4LL * n, sub, true);
+#endif
+        if (!tau_done && stack_tau) {
           const i64 n3 = 3LL * n;
           double* ww3 = w3;
           parallel_for(dev_, n3 * na, [=] __device__(i64 i) {
@@ -1107,7 +1415,7 @@ std::pair<double, double> GtoGrid::vxc(const GtoXc& xc, const double* xf, const 
           });
           gemm(dev_, 'T', 'N', na, na, static_cast<int>(n3), 1.0, phi + n, static_cast<int>(ld), w3,
                static_cast<int>(n3), 1.0, sub, na);
-        } else {
+        } else if (!tau_done) {
           for (int a = 1; a <= 3; ++a) {
             const i64 off = static_cast<i64>(a) * n;
             matrix_for(dev_, n, na, [=] __device__(i64 g, i64 m, i64 i) {
@@ -1246,24 +1554,24 @@ std::pair<double, double> GtoGrid::vxc_uks(const GtoXc& xc, const double* xa, co
       if (stack_dens) {
         gather_rows(c, xa, ncola, xs);
         gather_rows(c, xb, ncolb, xs + static_cast<i64>(na) * ncola);
-        skinny_gemm(dev_, static_cast<int>(ld), na, ncola + ncolb, phi, xs, px_both);
+        dense_proj_f64(dev_, static_cast<int>(ld), na, ncola + ncolb, phi, xs, px_both);
         pxb = px_both + ld * ncola;
         pyb = pxb;
       } else {
         if (ncola > 0) {
           gather_rows(c, xa, ncola, xs);
-          skinny_gemm(dev_, static_cast<int>(ld), na, ncola, phi, xs, pxa);
+          dense_proj_f64(dev_, static_cast<int>(ld), na, ncola, phi, xs, pxa);
           if (ya != xa) {
             gather_rows(c, ya, ncola, xs);
-            skinny_gemm(dev_, static_cast<int>(ld), na, ncola, phi, xs, pya);
+            dense_proj_f64(dev_, static_cast<int>(ld), na, ncola, phi, xs, pya);
           }
         }
         if (ncolb > 0) {
           gather_rows(c, xb, ncolb, xs);
-          skinny_gemm(dev_, static_cast<int>(ld), na, ncolb, phi, xs, pxb);
+          dense_proj_f64(dev_, static_cast<int>(ld), na, ncolb, phi, xs, pxb);
           if (yb != xb) {
             gather_rows(c, yb, ncolb, xs);
-            skinny_gemm(dev_, static_cast<int>(ld), na, ncolb, phi, xs, pyb);
+            dense_proj_f64(dev_, static_cast<int>(ld), na, ncolb, phi, xs, pyb);
           }
         }
       }
@@ -1537,12 +1845,12 @@ std::pair<double, double> GtoGrid::vv10(double b, double c_param, const double* 
       continue;
     }
     const i64 ld = 4LL * n;
-    const double* phi = ao(ch, phi_s, true);
+    const double* phi = ao(ch, phi_s, !ozaki_enabled(dev_));
     gather_rows(ch, xf, ncol, xs);
-    skinny_gemm(dev_, static_cast<int>(ld), na, ncol, phi, xs, px);
+    dense_proj_f64(dev_, static_cast<int>(ld), na, ncol, phi, xs, px);
     if (yf != xf) {
       gather_rows(ch, yf, ncol, xs);
-      skinny_gemm(dev_, static_cast<int>(ld), na, ncol, phi, xs, py);
+      dense_proj_f64(dev_, static_cast<int>(ld), na, ncol, phi, xs, py);
     }
     parallel_for(dev_, n, [=] __device__(i64 g) {
       double r = 0.0, gx = 0.0, gy = 0.0, gz = 0.0;
@@ -1922,11 +2230,11 @@ void GtoGrid::vxc_giao_uks(const GtoXc& xc, const double* xa, int na_occ, const 
     } else {
       if (na_occ > 0) {
         gather_rows(c, xa, na_occ, xsa);
-        skinny_gemm(dev_, static_cast<int>(ld), na, na_occ, phi, xsa, pxa);
+        dense_proj_f64(dev_, static_cast<int>(ld), na, na_occ, phi, xsa, pxa);
       }
       if (nb_occ > 0) {
         gather_rows(c, xb, nb_occ, xsb);
-        skinny_gemm(dev_, static_cast<int>(ld), na, nb_occ, phi, xsb, pxb);
+        dense_proj_f64(dev_, static_cast<int>(ld), na, nb_occ, phi, xsb, pxb);
       }
       density_and_potential_uks(dev_, xc, n, na_occ, pxa, pxa, nb_occ, pxb, pxb, points_ + 4LL * chunks_[c].p0, pva,
                                 pvb, ew, nwa);
@@ -2179,7 +2487,7 @@ void GtoGrid::vxc_giao_current_rhs(const GtoXc& xc, const double* xf, int ncol, 
     const i64 ld = 4LL * n;
     const double* phi = ao(c, phi_s, fixed_workspace);
     gather_rows(c, xf, ncol, xs);
-    skinny_gemm(dev_, static_cast<int>(ld), na, ncol, phi, xs, px);
+    dense_proj_f64(dev_, static_cast<int>(ld), na, ncol, phi, xs, px);
     const double* pts = points_ + 4LL * p0;
     density_and_potential(dev_, xc, n, ncol, px, px, pts, pv, ew, nw, nullptr, nullptr);
     double* wt_out = wt_c_ + p0;
@@ -2202,11 +2510,11 @@ void GtoGrid::vxc_giao_current_rhs(const GtoXc& xc, const double* xf, int ncol, 
       const int mu = ao_idx[m];
       rxd[i] = (R[3 * mu + b] - R[b]) * xsd[m + static_cast<i64>(k) * na];
     });
-    skinny_gemm(dev_, static_cast<int>(ld), na, 3 * ncol, phi, rxs, pq);
+    dense_proj_f64(dev_, static_cast<int>(ld), na, 3 * ncol, phi, rxs, pq);
     if (l_oo) {
       for (int x = 0; x < 3; ++x)
         gather_rows(c, l_oo + static_cast<i64>(x) * nao * ncol, ncol, lxs + static_cast<i64>(x) * na * ncol);
-      skinny_gemm(dev_, static_cast<int>(ld), na, 3 * ncol, phi, lxs, pl);
+      dense_proj_f64(dev_, static_cast<int>(ld), na, 3 * ncol, phi, lxs, pl);
     }
     eval_current_rhs_chunk(dev_, n, ncol, pts, R, px, pq, pl, jcur);
     accumulate_current_chunk(dev_, *this, c, n, na, phi, wt_out, jcur, wbuf, sub, stack3, acc, nn);
@@ -2266,11 +2574,11 @@ void GtoGrid::vxc_giao_current_rhs_uks(const GtoXc& xc, const double* xa, int na
     const double* phi = ao(c, phi_s, fixed_workspace);
     if (na_occ > 0) {
       gather_rows(c, xa, na_occ, xsa);
-      skinny_gemm(dev_, static_cast<int>(ld), na, na_occ, phi, xsa, pxa);
+      dense_proj_f64(dev_, static_cast<int>(ld), na, na_occ, phi, xsa, pxa);
     }
     if (nb_occ > 0) {
       gather_rows(c, xb, nb_occ, xsb);
-      skinny_gemm(dev_, static_cast<int>(ld), na, nb_occ, phi, xsb, pxb);
+      dense_proj_f64(dev_, static_cast<int>(ld), na, nb_occ, phi, xsb, pxb);
     }
     const double* pts = points_ + 4LL * p0;
     density_and_potential_uks(dev_, xc, n, na_occ, pxa, pxa, nb_occ, pxb, pxb, pts, pva, pvb, ew, nw);
@@ -2307,12 +2615,12 @@ void GtoGrid::vxc_giao_current_rhs_uks(const GtoXc& xc, const double* xa, int na
         const int mu = ao_idx[m];
         rxd[i] = (R[3 * mu + b] - R[b]) * xsd[m + static_cast<i64>(k) * na];
       });
-      skinny_gemm(dev_, static_cast<int>(ld), na, 3 * nc, phi, rxs, pq);
+      dense_proj_f64(dev_, static_cast<int>(ld), na, 3 * nc, phi, rxs, pq);
       const double* loo = loos[sp];
       if (loo) {
         for (int x = 0; x < 3; ++x)
           gather_rows(c, loo + static_cast<i64>(x) * nao * nc, nc, lxs + static_cast<i64>(x) * na * nc);
-        skinny_gemm(dev_, static_cast<int>(ld), na, 3 * nc, phi, lxs, pl);
+        dense_proj_f64(dev_, static_cast<int>(ld), na, 3 * nc, phi, lxs, pl);
       }
       eval_current_rhs_chunk(dev_, n, nc, pts, R, pxd, pq, loo ? pl : nullptr, jcur);
       accumulate_current_chunk(dev_, *this, c, n, na, phi, wt_out, jcur, wbuf, sub, stack3, accs[sp], nn);
@@ -2352,10 +2660,10 @@ void GtoGrid::vxc_current_kernel(int spin, const double* xf, int ncol, const dou
     const i64 ld = 4LL * n;
     const double* phi = ao(c, phi_s, fixed_workspace);
     gather_rows(c, xf, ncol, xs);
-    skinny_gemm(dev_, static_cast<int>(ld), na, ncol, phi, xs, px);
+    dense_proj_f64(dev_, static_cast<int>(ld), na, ncol, phi, xs, px);
     for (int x = 0; x < 3; ++x)
       gather_rows(c, l_pert + static_cast<i64>(x) * nao * ncol, ncol, lxs + static_cast<i64>(x) * na * ncol);
-    skinny_gemm(dev_, static_cast<int>(ld), na, 3 * ncol, phi, lxs, pl);
+    dense_proj_f64(dev_, static_cast<int>(ld), na, 3 * ncol, phi, lxs, pl);
     const double* pxd = px;
     const double* pld = pl;
     double* jc = jcur;
@@ -2398,7 +2706,7 @@ void GtoGrid::fxc_set_ref(const double* x0, int ncol0) {
     const i64 ld = 4LL * n;
     const double* phi = ao(c, phi_s, fixed_workspace);
     gather_rows(c, x0, ncol0, xs);
-    skinny_gemm(dev_, static_cast<int>(ld), na, ncol0, phi, xs, px);
+    dense_proj_f64(dev_, static_cast<int>(ld), na, ncol0, phi, xs, px);
     double* rg = fxc_rg0_ + 5LL * chunks_[c].p0;
     const double* pxd = px;
     parallel_for(dev_, n, [=] __device__(i64 g) {
@@ -2577,10 +2885,10 @@ void GtoGrid::fxc_apply(const GtoXc& xc, const double* dx, const double* dy, int
         if (mgga) vv[4LL * n + g] = inv2h * 0.25 * wg * (vtp - vtm);
       });
     } else {
-      // Stack [dx | dy] into a single skinny_gemm pass so phi is streamed once instead of twice.
+      // Stack [dx | dy] into a single projection pass so phi is streamed once instead of twice.
       gather_rows(c, dx, ncol_d, xs);
       gather_rows(c, dy, ncol_d, xs + static_cast<i64>(na) * ncol_d);
-      skinny_gemm(dev_, static_cast<int>(ld), na, 2 * ncol_d, phi, xs, pxy);
+      dense_proj_f64(dev_, static_cast<int>(ld), na, 2 * ncol_d, phi, xs, pxy);
       const double* pxd = px;
       const double* pyd = py;
       parallel_for(dev_, n, [=] __device__(i64 g) {
@@ -3076,11 +3384,11 @@ void GtoGrid::fxc_set_ref_uks(const double* xa0, int na0, const double* xb0, int
     const double* phi = ao(c, phi_s, fixed_workspace);
     if (na0 > 0) {
       gather_rows(c, xa0, na0, xsa);
-      skinny_gemm(dev_, static_cast<int>(ld), na, na0, phi, xsa, pxa);
+      dense_proj_f64(dev_, static_cast<int>(ld), na, na0, phi, xsa, pxa);
     }
     if (nb0 > 0) {
       gather_rows(c, xb0, nb0, xsb);
-      skinny_gemm(dev_, static_cast<int>(ld), na, nb0, phi, xsb, pxb);
+      dense_proj_f64(dev_, static_cast<int>(ld), na, nb0, phi, xsb, pxb);
     }
     double* rg = fxc_rg0_uks_ + 10LL * chunks_[c].p0;
     const double* pa = pxa;
@@ -3207,7 +3515,7 @@ void GtoGrid::fxc_apply_uks(const GtoXc& xc, const double* dxa, const double* dy
         pyb = pxy + (col_off + nb_d) * ld;
         col_off += 2 * nb_d;
       }
-      skinny_gemm(dev_, static_cast<int>(ld), na, 2 * ntot_d, phi, xs, pxy);
+      dense_proj_f64(dev_, static_cast<int>(ld), na, 2 * ntot_d, phi, xs, pxy);
     }
 
     const double* ph = phi;

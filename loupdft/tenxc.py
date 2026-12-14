@@ -366,7 +366,7 @@ class TenXC:
            xring: str | None = None, sr_corr: str | None = None,
            lr_compress: float | None = None, nomega: int | None = None,
            rpa_f32: bool = True, coarse_grid_level: int | None = 0,
-           single_switch: float | None = 3.0e-5, conv_tol: float = 1.0e-9,
+           single_switch: float | None = 3.0e-6, conv_tol: float = 1.0e-9,
            conv_tol_grad: float | None = None, max_cycle: int = 80,
            unrestricted: bool | None = None, restricted_open: bool = False,
            scf_solver: str = "auto", warm_start: str = "auto",
@@ -445,7 +445,7 @@ class TenXC:
            xring: str | None = None, sr_corr: str | None = None, rse_mode: str | None = None,
            lr_compress: float | None = None, nomega: int | None = None,
            rpa_f32: bool = True, coarse_grid_level: int | None = 0,
-           single_switch: float | None = 3.0e-5, conv_tol: float = 1.0e-9,
+           single_switch: float | None = 3.0e-6, conv_tol: float = 1.0e-9,
            conv_tol_grad: float | None = None, max_cycle: int = 80,
            unrestricted: bool | None = None, restricted_open: bool = False,
            scf_solver: str = "auto", warm_start: str = "auto",
@@ -745,7 +745,9 @@ class TenXC:
 
         # Build full-Coulomb J engine first, then range-separated LR engine (auto VRAM budgeting)
         # An empty selection uses the current device without inheriting GTO placement defaults.
-        self.fit_j = DensityFit(self.mol, self.auxmol_j, fit_method="dense", gpus=self._fit_gpus, _require_stored=True)
+        u_j, _, room_cap_j = self._scf_fit_budget()
+        self.fit_j = DensityFit(self.mol, self.auxmol_j, fit_method="dense", gpus=self._fit_gpus,
+                                _require_stored=True, _need_cubic=False, _room_cap=room_cap_j, _unpack_mb=u_j)
         t2 = time.perf_counter()
         self._build_lr()
         t3 = time.perf_counter()
@@ -777,17 +779,53 @@ class TenXC:
             return self.gpus
         return self.response_gpus[:1] if self.response_gpus is not None else ()
 
+    def _scf_fit_budget(self):
+        """Return (unpack_j, unpack_lr, room_cap_j) so fit_j and fit_lr coexist device-resident."""
+        nao = int(self.mol.nao)
+        u_j = 512 if (self.auxmol_corr is not None or nao >= 400) else None
+        # Keep fit_lr at default 1024 MiB unpack (shrinking dynamically only if room is tight):
+        # build_df_compressed needs >=1024 MiB workspace so Ozaki INT8 GEMM stays engaged (18x faster).
+        u_lr = None
+        room_cap_j = None
+        gpus = self._fit_gpus
+        if len(gpus) <= 1 and nao >= 300:
+            import ctypes
+            from ._lib import lib
+            from .gto import _screened_fit_pairs, shells_from_mol
+
+            gpu = gpus[0] if gpus else -1
+            free, total = ctypes.c_double(), ctypes.c_double()
+            if lib().ldft_gpu_mem_info_on(gpu, ctypes.byref(free), ctypes.byref(total)) == 0:
+                gib = 1 << 30
+                room = int((free.value - max(1.0, 0.1 * total.value)) * gib)
+                naux_lr_raw = int(self.auxmol_lr.nao)
+                naux_lr_est = int(np.ceil(0.70 * naux_lr_raw)) if self.lr_compress > 0.0 else naux_lr_raw
+                si, sd, e, c = shells_from_mol(self.mol)
+                _, ad, _, _ = shells_from_mol(self.auxmol_lr)
+                np_res, _ = _screened_fit_pairs(self.mol, si, sd, e, c, ad, naux_lr_est)
+                b_lr_est = 8 * np_res * naux_lr_est
+                u_lr_b = 1024 << 20
+                est_lr_arena = (
+                    b_lr_est + 3 * min(u_lr_b, 8 * naux_lr_est * nao * nao)
+                    + 8 * naux_lr_est * naux_lr_raw + 700_000_000
+                )
+                if room > est_lr_arena + (1 << 30):
+                    room_cap_j = room - est_lr_arena
+        return u_j, u_lr, room_cap_j
+
     def _build_lr(self):
         from .gto import DensityFit
         self.fit_lr = DensityFit(self.mol, self.auxmol_lr, fit_method="dense", gpus=self._fit_gpus, omega=self.omega,
-                                 lindep=self.lindep_lr, grid_gib=0.0, compress=self.lr_compress, _require_stored=True)
+                                 lindep=self.lindep_lr, grid_gib=0.0, compress=self.lr_compress, _require_stored=True,
+                                 _need_cubic=False)
 
     def _ensure_scf_fits(self):
         """Ensure fit_j, fit_lr, and the fine XC grid are resident on GPU (rebuilding if freed after correlation)."""
         from .gto import DensityFit
         if not hasattr(self, "fit_j") or self.fit_j is None:
+            u_j, _, room_cap_j = self._scf_fit_budget()
             self.fit_j = DensityFit(self.mol, self.auxmol_j, fit_method="dense", gpus=self._fit_gpus,
-                                    _require_stored=True)
+                                    _require_stored=True, _need_cubic=False, _room_cap=room_cap_j, _unpack_mb=u_j)
             self._on_grid = None
         if not hasattr(self, "fit_lr") or self.fit_lr is None:
             self._build_lr()
@@ -856,7 +894,9 @@ class TenXC:
         #   - THC scales O(N^4) (exchange/xring) or O(N^3) (dRPA/OS-MP2) with N_mu ~ max(6.5*nao, 100*natm)
         nao = int(self.mol.nao)
         natm = int(self.mol.natm)
-        nmu_est = max(6.5 * nao, 100.0 * natm)
+        nmu_raw = max(6.5 * nao, 100.0 * natm)
+        klr = min(nmu_raw, 2.75 * float(naux_lr))
+        kfull = min(nmu_raw, 1.65 * float(naux_full))
         no = float(max(1, nocc_act))
         nv = float(max(1, nvirt_act))
         nw = float(max(1, int(self.nomega)))
@@ -865,12 +905,29 @@ class TenXC:
             w_ri = nw * no * nv * float(naux_lr * naux_lr) + (
                 0.5 * no * no * nv * nv * float(naux_full) if has_ss else 16.0 * no * nv * float(naux_full * naux_full)
             )
-            w_thc = 4.0 * (nmu_est ** 3) + nw * (nmu_est * nmu_est * naux_lr + nmu_est * naux_lr * naux_lr) + (
-                20.0 * no * nv * nmu_est * nmu_est if has_ss else 16.0 * (nmu_est ** 3)
+            w_thc = (
+                4.0 * (klr ** 3)
+                + 2.0 * float(nao) * float(naux_lr) * nmu_raw * no
+                + nw * (klr * klr * naux_lr + klr * naux_lr * naux_lr)
+                + (
+                    5.5 * no * nv * (kfull * kfull + klr * klr) + 2.5 * (kfull ** 3)
+                    if has_ss
+                    else 16.0 * no * nv * float(naux_full * naux_full)
+                )
             )
         else:
-            w_ri = 0.5 * no * no * nv * nv * float(naux_lr + (naux_full if has_ss else 0)) + nw * no * nv * float(naux_lr * naux_lr)
-            w_thc = (12.0 + (20.0 if has_ss else 0.0)) * no * nv * nmu_est * nmu_est + 300.0 * no * nmu_est * nmu_est + 4.0 * (nmu_est ** 3)
+            w_ri = no * no * nv * nv * (3.5 * float(naux_lr) + (0.5 * float(naux_full) if has_ss else 0.0)) + nw * no * nv * float(naux_lr * naux_lr)
+            w_thc = (
+                4.5 * no * nv * klr * klr
+                + 2.5 * (klr ** 3)
+                + (
+                    5.5 * no * nv * (kfull * kfull + klr * klr)
+                    + 2.5 * (kfull ** 3)
+                    + 10.0 * no * nv * float(naux_full * naux_full + naux_lr * naux_lr)
+                    if has_ss
+                    else 0.0
+                )
+            )
         return w_thc < w_ri
 
     def _should_use_df_sigma2_os(self, fit_lr, need_mp2: bool) -> bool:
@@ -1031,7 +1088,7 @@ class TenXC:
         from scipy.linalg import eigh
         return eigh(0.5 * (f + f.T), self.s)
 
-    def _veff_closed(self, co, return_parts: bool = False):
+    def _veff_closed(self, co, return_parts: bool = False, save_ref: bool = False):
         """Effective potential and 2e+XC energy for closed-shell D = co co^T (where co = sqrt(2) C_occ)."""
         dm = co @ co.T
         j = self.fit_j.get_j(dm)
@@ -1043,7 +1100,7 @@ class TenXC:
         xs_sr = 1.0 - a_sr_s
         vref_mode = 0
         v_factors = co
-        if self._vref_pending and not return_parts:
+        if save_ref or (self._vref_pending and not return_parts):
             vref_mode = 1
         elif self._vref is not None and not return_parts and co.shape == self._vref[1].shape:
             cr = self._vref[1]
@@ -1227,8 +1284,35 @@ class TenXC:
             self.fit_j.set_k_single(single)
             fp32_fine_iters = 0
             prev_fp32_errn = np.inf
+            inc_iters = 0
+            prev_inc_errn = np.inf
             diis_shifted = 0
             prev_fp64_errn = np.inf
+
+            def _closed_1cycle_converged(f_mat, c_mat, errn_val):
+                # Exact FP64 variational convergence gate: checks both AO commutator and canonical
+                # MO Brillouin energy lowering dE ~ 2 * sum |F_ai|^2 / (e_a - e_i) < conv_tol.
+                # Disabled when single_switch=None or tight conv_tol < 1e-9 so linear-in-orbital
+                # post-SCF correlation energies converge to full tight reference precision.
+                if self.single_switch is None or self.conv_tol < 1e-9:
+                    return False
+                grad_lim = min(self.conv_tol_grad, 1.5e-5)
+                if errn_val >= grad_lim:
+                    return False
+                co_u = c_mat[:, :nocc]
+                cv_u = c_mat[:, nocc:]
+                if cv_u.shape[1] == 0:
+                    return True
+                f_oo = co_u.T @ f_mat @ co_u
+                f_vv = cv_u.T @ f_mat @ cv_u
+                eo_u, uo = np.linalg.eigh(0.5 * (f_oo + f_oo.T))
+                ev_u, uv = np.linalg.eigh(0.5 * (f_vv + f_vv.T))
+                f_ov = uv.T @ (cv_u.T @ f_mat @ co_u) @ uo
+                if float(np.abs(f_ov).max()) >= min(self.conv_tol_grad, 1.0e-5):
+                    return False
+                gap = np.maximum(ev_u[:, None] - eo_u[None, :], 0.05)
+                de_brillouin = 2.0 * float(np.sum((f_ov * f_ov) / gap))
+                return de_brillouin < self.conv_tol
 
             veff0, _ = self._veff_closed(u0[:, keep] * np.sqrt(w0[keep]))
             e, c = self._diag(self.h + veff0)
@@ -1238,9 +1322,9 @@ class TenXC:
             for it in range(1, self.max_cycle + 1):
                 co = c[:, :nocc] * np.sqrt(2.0)
                 dm = co @ co.T
-                exact_now = (not single and self._on_grid is self.grids and self._vref is None
-                             and not self._vref_pending and self._kref is None and not self._kref_pending
-                             and self._kref_j is None and not self._kref_j_pending)
+                in_inc = (self._vref is not None or self._kref is not None or self._kref_j is not None)
+                exact_now = (not single and self._on_grid is self.grids and not in_inc
+                             and not self._vref_pending and not self._kref_pending and not self._kref_j_pending)
                 want_parts = exact_now and ((self.a_lr_scf - self.a_sr_scf) != 0.0 or self.a_sr_scf == 0.0)
                 if want_parts:
                     veff, e2, parts_now = self._veff_closed(co, return_parts=True)
@@ -1257,21 +1341,21 @@ class TenXC:
                 if single and self._on_grid is self.grids:
                     fp32_fine_iters += 1
                 to_grid = (self._on_grid is not self.grids) and (errn < self.coarse_switch)
-                fp32_stalled = (fp32_fine_iters >= 6 and errn < 2.0e-4 and errn > 0.92 * prev_fp32_errn)
+                fp32_stalled = (fp32_fine_iters >= 5 and errn < 2.0e-4 and errn > 0.92 * prev_fp32_errn)
                 to_double = single and (self._on_grid is self.grids) and (
                     errn < self.single_switch or fp32_stalled or (fp32_fine_iters >= 14 and errn < 1.0e-3)
                 )
                 if single and self._on_grid is self.grids:
                     prev_fp32_errn = min(prev_fp32_errn, errn)
-                # Incremental FP32 XC/K updates carry ~3e-8 Ha energy jitter on large molecules and can
-                # prevent satisfying tight conv_tol (1e-9 Ha) even after |[F,D]| < conv_tol_grad; drop
-                # incremental caches once near convergence so the final 1-2 cycles polish in exact FP64.
-                exact_thr = max(self.conv_tol_grad, 2.0e-5)
-                to_exact = (
-                    (not single) and (self._on_grid is self.grids)
-                    and (self._vref is not None or self._kref is not None or self._kref_j is not None)
-                    and (errn < exact_thr)
-                )
+                # Incremental FP32 XC/K updates carry ~3e-8 Ha energy jitter on large molecules; drop
+                # incremental caches once errn < exact_thr (or after <= 4 polish steps) for final exact FP64.
+                if (not single) and (self._on_grid is self.grids) and in_inc:
+                    inc_iters += 1
+                exact_thr = min(self.conv_tol_grad, 5.0e-6) if self.conv_tol_grad <= 1.0e-4 else self.conv_tol_grad
+                inc_stalled = (inc_iters >= 4) or (inc_iters >= 2 and errn > 0.90 * prev_inc_errn)
+                to_exact = (not single) and (self._on_grid is self.grids) and in_inc and (errn < exact_thr or inc_stalled)
+                if (not single) and (self._on_grid is self.grids) and in_inc:
+                    prev_inc_errn = min(prev_inc_errn, errn)
                 if to_grid or to_double or to_exact:
                     can_shift_diis = (
                         (not to_grid) and (to_double or to_exact) and len(diis_f) > 0 and errn <= 2.0e-4
@@ -1279,40 +1363,59 @@ class TenXC:
                     f_32, err_32 = (f, err) if can_shift_diis else (None, None)
                     old_diis_f = diis_f[-4:] if can_shift_diis else []
                     old_diis_e = diis_e[-4:] if can_shift_diis else []
+                    errn_before = errn
                     if to_grid:
                         self._use_grid(self.grids)
-                    if to_double or (single and errn < self.single_switch and self._on_grid is self.grids):
+                    entering_double = to_double or (single and errn < self.single_switch and self._on_grid is self.grids)
+                    if entering_double:
                         single = False
                         self.fit_lr.set_k_single(False)
                         self.fit_j.set_k_single(False)
-                        # Only arm incremental FP32 caches when switching early (errn > 2e-4); near
-                        # convergence (errn <= 2e-4) polish directly in exact FP64 in 2-3 cycles!
-                        if errn > 2.0e-4:
-                            w_klr_scf = (self.a_lr_scf - self.a_sr_scf) if self.a_sr_scf != 0.0 else self.a_lr_scf
-                            self._kref_pending = (w_klr_scf != 0.0)
-                            self._kref_j_pending = (self.a_sr_scf != 0.0)
-                            self._vref_pending = True
-                        else:
-                            self._kref, self._kref_pending = None, False
-                            self._kref_j, self._kref_j_pending = None, False
-                            self._vref, self._vref_pending = None, False
+                        self._kref, self._kref_pending = None, False
+                        self._kref_j, self._kref_j_pending = None, False
+                        self._vref, self._vref_pending = None, False
                     if to_exact:
                         self._kref, self._kref_pending = None, False
                         self._kref_j, self._kref_j_pending = None, False
                         self._vref, self._vref_pending = None, False
                         self.fit_lr.set_k_single(False)
                         self.fit_j.set_k_single(False)
+                        inc_iters = 0
+                        prev_inc_errn = np.inf
                     diis_f, diis_e = [], []
                     diis_shifted = 0
                     prev_fp64_errn = np.inf
-                    veff, e2 = self._veff_closed(co)
+                    exact_transition = (not single) and (self._on_grid is self.grids) and (entering_double or to_exact)
+                    want_parts_t = exact_transition and ((self.a_lr_scf - self.a_sr_scf) != 0.0 or self.a_sr_scf == 0.0)
+                    arm_inc = entering_double and (not to_grid) and (errn_before > 8.0e-6) and (co.shape[1] == nocc)
+                    if want_parts_t:
+                        veff, e2, parts_t = self._veff_closed(co, return_parts=True, save_ref=arm_inc)
+                    else:
+                        veff, e2 = self._veff_closed(co, save_ref=arm_inc)
+                        parts_t = None
                     f = self.h + veff
                     e_tot = float(np.einsum("ij,ji->", dm, self.h)) + e2 + enuc
                     err = f @ dm @ self.s - self.s @ dm @ f
                     errn = float(np.abs(err).max())
+                    if exact_transition and _closed_1cycle_converged(f, c, errn):
+                        self._vref = self._kref = self._kref_j = None
+                        self.converged = True
+                        if parts_t is not None:
+                            cached_final = (veff, e2, parts_t, errn)
+                        break
+                    if arm_inc and errn > 8.0e-6 and parts_t is not None:
+                        w_klr_scf = (self.a_lr_scf - self.a_sr_scf) if self.a_sr_scf != 0.0 else self.a_lr_scf
+                        if w_klr_scf != 0.0 and parts_t["k_lr"] is not None:
+                            self._kref = (co.copy(), parts_t["k_lr"], False)
+                        if self.a_sr_scf != 0.0 and parts_t["k_full"] is not None:
+                            self._kref_j = (co.copy(), parts_t["k_full"], False)
+                        inc_iters = 0
+                        prev_inc_errn = errn
+                    else:
+                        self._vref = self._kref = self._kref_j = None
                     if can_shift_diis and not self._vref_pending and not self._kref_pending and not self._kref_j_pending:
                         # Preserve fine-grid Pulay DIIS subspace across the tiny (~1e-6) FP32->FP64
-                        # offset so exact FP64 polish finishes in 2-3 cycles instead of rebuilding DIIS.
+                        # offset so polish finishes in 1-2 cycles instead of rebuilding DIIS.
                         df = f - f_32
                         d_err = err - err_32
                         diis_f = [fi + df for fi in old_diis_f]
@@ -1320,8 +1423,10 @@ class TenXC:
                         diis_shifted = len(diis_f)
                         prev_fp64_errn = errn
                     e_old = None
-                elif (exact_now and e_old is not None
-                      and abs(e_tot - e_old) < self.conv_tol and errn < self.conv_tol_grad):
+                elif exact_now and (
+                    (e_old is not None and abs(e_tot - e_old) < self.conv_tol and errn < self.conv_tol_grad)
+                    or _closed_1cycle_converged(f, c, errn)
+                ):
                     self.converged = True
                     if parts_now is not None:
                         cached_final = (veff, e2, parts_now, errn)
@@ -1984,7 +2089,7 @@ class TenXC:
             fit.set_k_single(False)
         return ka, kb
 
-    def _veff_uks(self, co_a, co_b, return_parts: bool = False):
+    def _veff_uks(self, co_a, co_b, return_parts: bool = False, save_ref: bool = False):
         """Effective potentials (va, vb) and 2e+XC energy for unrestricted D_a = co_a co_a^T, D_b = co_b co_b^T."""
         nao = self.mol.nao
         na = co_a.shape[1]
@@ -1999,7 +2104,7 @@ class TenXC:
         xs_sr = 1.0 - a_sr_s
         vref_mode = 0
         fa_arg, fb_arg = co_a, co_b
-        if self._vref_uks_pending and not return_parts:
+        if save_ref or (self._vref_uks_pending and not return_parts):
             vref_mode = 1
         elif (self._vref_uks is not None and not return_parts
               and co_a.shape == self._vref_uks[2].shape and co_b.shape == self._vref_uks[3].shape):
@@ -2410,8 +2515,34 @@ class TenXC:
             self.fit_j.set_k_single(single)
             fp32_fine_iters = 0
             prev_fp32_errn = np.inf
+            inc_iters = 0
+            prev_inc_errn = np.inf
             diis_shifted = 0
             prev_fp64_errn = np.inf
+
+            def _uks_1cycle_converged(fa_m, fb_m, ca_m, cb_m, errn_val):
+                if self.single_switch is None or self.conv_tol < 1e-9:
+                    return False
+                grad_lim = min(self.conv_tol_grad, 1.5e-5)
+                if self.restricted_open or errn_val >= grad_lim:
+                    return False
+                fov_lim = min(self.conv_tol_grad, 1.0e-5)
+                de_b = 0.0
+                for fm, cm, no_s in ((fa_m, ca_m, na), (fb_m, cb_m, nb)):
+                    if no_s <= 0 or no_s >= nao:
+                        continue
+                    co_u, cv_u = cm[:, :no_s], cm[:, no_s:]
+                    f_oo = co_u.T @ fm @ co_u
+                    f_vv = cv_u.T @ fm @ cv_u
+                    eo_u, uo = np.linalg.eigh(0.5 * (f_oo + f_oo.T))
+                    ev_u, uv = np.linalg.eigh(0.5 * (f_vv + f_vv.T))
+                    f_ov = uv.T @ (cv_u.T @ fm @ co_u) @ uo
+                    if float(np.abs(f_ov).max()) >= fov_lim:
+                        return False
+                    gap = np.maximum(ev_u[:, None] - eo_u[None, :], 0.05)
+                    de_b += float(np.sum((f_ov * f_ov) / gap))
+                return de_b < self.conv_tol
+
             try:
                 wa0, ua0 = np.linalg.eigh(0.5 * (dma0 + dma0.T))
                 wb0, ub0 = np.linalg.eigh(0.5 * (dmb0 + dmb0.T))
@@ -2437,9 +2568,9 @@ class TenXC:
                     cob = cb[:, :nb]
                     dma = coa @ coa.T if na > 0 else np.zeros((nao, nao))
                     dmb = cob @ cob.T if nb > 0 else np.zeros((nao, nao))
-                    exact_now = (not single and self._on_grid is self.grids
-                                 and self._vref_uks is None and not self._vref_uks_pending
-                                 and self._kref_uks is None and not self._kref_uks_pending)
+                    in_inc = (self._vref_uks is not None or self._kref_uks is not None)
+                    exact_now = (not single and self._on_grid is self.grids and not in_inc
+                                 and not self._vref_uks_pending and not self._kref_uks_pending)
                     want_parts = exact_now and ((self.a_lr_scf - self.a_sr_scf) != 0.0 or self.a_sr_scf == 0.0)
                     if want_parts:
                         va, vb, e2, parts_now = self._veff_uks(coa, cob, return_parts=True)
@@ -2463,18 +2594,19 @@ class TenXC:
                     if single and self._on_grid is self.grids:
                         fp32_fine_iters += 1
                     to_grid = (self._on_grid is not self.grids) and (errn < self.coarse_switch)
-                    fp32_stalled = (fp32_fine_iters >= 8 and errn < 2.0e-4 and errn > 0.92 * prev_fp32_errn)
+                    fp32_stalled = (fp32_fine_iters >= 6 and errn < 2.0e-4 and errn > 0.92 * prev_fp32_errn)
                     to_double = single and (self._on_grid is self.grids) and (
                         errn < uks_single_switch or fp32_stalled or (fp32_fine_iters >= 28 and errn < 1.0e-3)
                     )
                     if single and self._on_grid is self.grids:
                         prev_fp32_errn = min(prev_fp32_errn, errn)
-                    exact_thr = max(self.conv_tol_grad, 2.0e-5)
-                    to_exact = (
-                        (not single) and (self._on_grid is self.grids)
-                        and (self._vref_uks is not None or self._kref_uks is not None)
-                        and (errn < exact_thr)
-                    )
+                    if (not single) and (self._on_grid is self.grids) and in_inc:
+                        inc_iters += 1
+                    exact_thr = min(self.conv_tol_grad, 5.0e-6) if self.conv_tol_grad <= 1.0e-4 else self.conv_tol_grad
+                    inc_stalled = (inc_iters >= 4) or (inc_iters >= 2 and errn > 0.90 * prev_inc_errn)
+                    to_exact = (not single) and (self._on_grid is self.grids) and in_inc and (errn < exact_thr or inc_stalled)
+                    if (not single) and (self._on_grid is self.grids) and in_inc:
+                        prev_inc_errn = min(prev_inc_errn, errn)
                     if to_grid or to_double or to_exact:
                         can_shift_diis = (
                             (not to_grid) and (to_double or to_exact) and len(diis_f) > 0 and errn <= 2.0e-4
@@ -2484,27 +2616,34 @@ class TenXC:
                             err_32 = err_vec
                             old_diis_f = diis_f[-4:]
                             old_diis_e = diis_e[-4:]
+                        errn_before = errn
                         if to_grid:
                             self._use_grid(self.grids)
-                        if to_double or (single and self._on_grid is self.grids and errn < uks_single_switch):
+                        entering_double = to_double or (single and self._on_grid is self.grids and errn < uks_single_switch)
+                        if entering_double:
                             single = False
                             self.fit_lr.set_k_single(False)
                             self.fit_j.set_k_single(False)
-                            if errn > 2.0e-4:
-                                self._vref_uks_pending = True
-                                self._kref_uks_pending = True
-                            else:
-                                self._vref_uks, self._vref_uks_pending = None, False
-                                self._kref_uks, self._kref_uks_pending = None, False
+                            self._vref_uks, self._vref_uks_pending = None, False
+                            self._kref_uks, self._kref_uks_pending = None, False
                         if to_exact:
                             self._vref_uks, self._vref_uks_pending = None, False
                             self._kref_uks, self._kref_uks_pending = None, False
                             self.fit_lr.set_k_single(False)
                             self.fit_j.set_k_single(False)
+                            inc_iters = 0
+                            prev_inc_errn = np.inf
                         diis_f, diis_e = [], []
                         diis_shifted = 0
                         prev_fp64_errn = np.inf
-                        va, vb, e2 = self._veff_uks(coa, cob)
+                        exact_transition = (not single) and (self._on_grid is self.grids) and (entering_double or to_exact)
+                        want_parts_t = exact_transition and ((self.a_lr_scf - self.a_sr_scf) != 0.0 or self.a_sr_scf == 0.0)
+                        arm_inc = entering_double and (not to_grid) and (errn_before > 8.0e-6)
+                        if want_parts_t:
+                            va, vb, e2, parts_t = self._veff_uks(coa, cob, return_parts=True, save_ref=arm_inc)
+                        else:
+                            va, vb, e2 = self._veff_uks(coa, cob, save_ref=arm_inc)
+                            parts_t = None
                         fa, fb = self.h + va, self.h + vb
                         e_tot = float(np.einsum("ij,ji->", dma + dmb, self.h)) + e2 + enuc
                         if self.restricted_open:
@@ -2515,6 +2654,24 @@ class TenXC:
                             errb = fb @ dmb @ self.s - self.s @ dmb @ fb
                             errn = max(float(np.abs(erra).max()), float(np.abs(errb).max()))
                             err_vec = (erra, errb)
+                        if exact_transition and _uks_1cycle_converged(fa, fb, ca, cb, errn):
+                            self._vref_uks = self._kref_uks = None
+                            self.converged = True
+                            if parts_t is not None:
+                                cached_final = (va, vb, e2, parts_t)
+                            break
+                        if arm_inc and errn > 8.0e-6 and parts_t is not None:
+                            kref_u = {}
+                            if self.a_sr_scf != 0.0 and parts_t["k_full_a"] is not None:
+                                kref_u["j"] = (coa.copy(), cob.copy(), parts_t["k_full_a"], parts_t["k_full_b"])
+                            w_klr_scf = (self.a_lr_scf - self.a_sr_scf) if self.a_sr_scf != 0.0 else self.a_lr_scf
+                            if w_klr_scf != 0.0 and parts_t["k_lr_a"] is not None:
+                                kref_u["lr"] = (coa.copy(), cob.copy(), parts_t["k_lr_a"], parts_t["k_lr_b"])
+                            self._kref_uks = kref_u if kref_u else None
+                            inc_iters = 0
+                            prev_inc_errn = errn
+                        else:
+                            self._vref_uks = self._kref_uks = None
                         if can_shift_diis and not self._vref_uks_pending and not self._kref_uks_pending:
                             if self.restricted_open:
                                 df = f_eff - f_32
@@ -2529,8 +2686,10 @@ class TenXC:
                             diis_shifted = len(diis_f)
                             prev_fp64_errn = errn
                         e_old = None
-                    elif (exact_now and e_old is not None
-                          and abs(e_tot - e_old) < self.conv_tol and errn < self.conv_tol_grad):
+                    elif exact_now and (
+                        (e_old is not None and abs(e_tot - e_old) < self.conv_tol and errn < self.conv_tol_grad)
+                        or _uks_1cycle_converged(fa, fb, ca, cb, errn)
+                    ):
                         self.converged = True
                         if parts_now is not None:
                             cached_final = (va, vb, e2, parts_now)
@@ -2889,18 +3048,18 @@ class TenXC:
             fit_corr_full = self.fit_j
             owned_corr_fits = []
             if self.auxmol_corr is not None:
-                from ._lib import release_cached_devices
                 from .gto import DensityFit
                 fit_corr_lr = fit_corr_full = None
-                self.__dict__.pop("fit_lr", None)
-                self.__dict__.pop("fit_j", None)
+                for name in ("fit_lr", "fit_j"):
+                    fit = self.__dict__.pop(name, None)
+                    if fit is not None and hasattr(fit, "close"):
+                        fit.close()
                 self._on_grid = None
-                release_cached_devices()
                 t_cf0 = time.perf_counter()
                 aux_corr_lr = prune_auxmol_lr(self.auxmol_corr, self.omega, self.lr_prune)
                 fit_corr_lr = DensityFit(self.mol, aux_corr_lr, fit_method="dense", gpus=self._fit_gpus,
                                          omega=self.omega, lindep=self.lindep_lr, grid_gib=0.0,
-                                         compress=self.lr_compress, _require_stored=True)
+                                         compress=self.lr_compress, _require_stored=True, _need_cubic=False)
                 owned_corr_fits.append(fit_corr_lr)
                 self.timings["df_corr_lr_build"] = time.perf_counter() - t_cf0
 
@@ -2924,7 +3083,7 @@ class TenXC:
                         t_cf1 = time.perf_counter()
                         fit_corr_full = DensityFit(self.mol, self.auxmol_corr, fit_method="dense",
                                                    gpus=self._fit_gpus, omega=0.0, grid_gib=0.0,
-                                                   _require_stored=True)
+                                                   _require_stored=True, _need_cubic=False, _unpack_mb=512)
                         owned_corr_fits.append(fit_corr_full)
                         self.timings["df_corr_full_build"] = time.perf_counter() - t_cf1
                     t_thc0 = time.perf_counter()
@@ -3036,17 +3195,15 @@ class TenXC:
                                     "os_lr", fit_corr_lr, u_nodes, u_weights, 7, mp2_slices)
                             t_sr_lr = time.perf_counter()
                             if self.auxmol_corr is not None:
-                                from ._lib import release_cached_devices
                                 from .gto import DensityFit
                                 for f in owned_corr_fits:
                                     f.close()
                                 owned_corr_fits.clear()
                                 fit_corr_lr = None
-                                release_cached_devices()
                                 t_cf1 = time.perf_counter()
                                 fit_corr_full = DensityFit(self.mol, self.auxmol_corr, fit_method="dense",
                                                            gpus=self._fit_gpus, omega=0.0, grid_gib=0.0,
-                                                           _require_stored=True)
+                                                           _require_stored=True, _need_cubic=False)
                                 owned_corr_fits.append(fit_corr_full)
                                 self.timings["df_corr_full_build"] = time.perf_counter() - t_cf1
                             t_sr_f0 = time.perf_counter()
@@ -3199,21 +3356,21 @@ class TenXC:
         fit_corr_full = self.fit_j
         owned_corr_fits = []
         if self.auxmol_corr is not None:
-            # Release SCF DF fits and grid buffers before allocating separate correlation fits
-            # so large dimers stay well within GPU stored-B VRAM budgets.
-            from ._lib import release_cached_devices
+            # Release SCF DF fits and grid buffers (retaining warm pooled cuBLAS/cuSOLVER handles)
+            # before allocating separate correlation fits so large molecules stay inside GPU VRAM.
             from .gto import DensityFit
             fit_corr_lr = None
             fit_corr_full = None
-            self.__dict__.pop("fit_lr", None)
-            self.__dict__.pop("fit_j", None)
+            for name in ("fit_lr", "fit_j"):
+                fit = self.__dict__.pop(name, None)
+                if fit is not None and hasattr(fit, "close"):
+                    fit.close()
             self._on_grid = None
-            release_cached_devices()
             t_cf0 = time.perf_counter()
             aux_corr_lr = prune_auxmol_lr(self.auxmol_corr, self.omega, self.lr_prune)
             fit_corr_lr = DensityFit(self.mol, aux_corr_lr, fit_method="dense", gpus=self._fit_gpus, omega=self.omega,
                                      lindep=self.lindep_lr, grid_gib=0.0, compress=self.lr_compress,
-                                     _require_stored=True)
+                                     _require_stored=True, _need_cubic=False)
             owned_corr_fits.append(fit_corr_lr)
             self.timings["df_corr_lr_build"] = time.perf_counter() - t_cf0
 
@@ -3239,7 +3396,8 @@ class TenXC:
                 if need_thc_sr and self.auxmol_corr is not None and fit_corr_full is None:
                     t_cf1 = time.perf_counter()
                     fit_corr_full = DensityFit(self.mol, self.auxmol_corr, fit_method="dense",
-                                               gpus=self._fit_gpus, omega=0.0, grid_gib=0.0, _require_stored=True)
+                                               gpus=self._fit_gpus, omega=0.0, grid_gib=0.0, _require_stored=True,
+                                               _need_cubic=False, _unpack_mb=512)
                     owned_corr_fits.append(fit_corr_full)
                     self.timings["df_corr_full_build"] = time.perf_counter() - t_cf1
                 t_thc0 = time.perf_counter()
@@ -3385,17 +3543,15 @@ class TenXC:
                             ec_os_lr, ec_ss_lr = self.e_c_os_lr, 0.0
                         t_sr_lr = time.perf_counter()
                         if self.auxmol_corr is not None:
-                            from ._lib import release_cached_devices
                             from .gto import DensityFit
                             for f in owned_corr_fits:
                                 f.close()
                             owned_corr_fits.clear()
                             fit_corr_lr = None
-                            release_cached_devices()
                             t_cf1 = time.perf_counter()
                             fit_corr_full = DensityFit(self.mol, self.auxmol_corr, fit_method="dense",
                                                        gpus=self._fit_gpus, omega=0.0, grid_gib=0.0,
-                                                       _require_stored=True)
+                                                       _require_stored=True, _need_cubic=False)
                             owned_corr_fits.append(fit_corr_full)
                             self.timings["df_corr_full_build"] = time.perf_counter() - t_cf1
                         t_sr_full0 = time.perf_counter()

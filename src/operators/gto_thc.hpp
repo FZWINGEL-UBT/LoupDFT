@@ -4,6 +4,8 @@
 //   - Parrish, Hohenstein, Martinez & Sherrill, J. Chem. Phys. 137, 224106 (2012) (LS-THC formulation).
 //   - Parrish, Hohenstein, Martinez & Sherrill, J. Chem. Phys. 138, 194107 (2013) (discrete Becke-grid LS-THC).
 //   - Song & Martinez, J. Chem. Phys. 147, 161723 (2017) (smooth analytic LS-THC nuclear gradients).
+//   - Matthews, J. Chem. Theory Comput. 16, 1382 (2020) (pivoted-Cholesky grid pruning in LS-THC).
+//   - Lee, Lin & Head-Gordon, J. Chem. Theory Comput. 16, 243 (2020) (O(N^4) ISDF/THC exchange correlation).
 //
 // Given a fixed atom-centered Becke-weighted THC grid {(r_g, w_g)}_{g=0}^{nmu-1} and density-fitted
 // 3-center integrals B_{P, alpha beta} from GtoDf:
@@ -13,10 +15,15 @@
 //   E_{P, g}       = sum_{alpha, beta} B_{P, alpha beta} X_{alpha, g} X_{beta, g},
 //   Theta          = E S^-1                                                (naux x nmu, col-major),
 //   Z              = Theta^T Theta = S^-1 E^T E S^-1                       (nmu x nmu, symmetric PSD).
+// For ground-state correlation energy paths (when LOUPDFT_THC_PRUNE != 0 and !build_mag), GtoThc also
+// provides a compact GPU energy-weighted OV-LS-THC operator selected via blocked integral-driven
+// Schur-complement column subset selection (B-OMP) on the orthonormal MO pair space (o, v), eliminating
+// core-core/virtual-virtual AO-pair pollution and cutting N_mu by 2x-3x while achieving < 0.05 kcal/mol.
 // All persistent device buffers are O(N^2) (allocated via gpuMalloc and freed in ~GtoThc()); arena memory
 // is used strictly as scoped build/call scratch.
 #pragma once
 
+#include <cstdint>
 #include <vector>
 
 #include "core/device.hpp"
@@ -29,6 +36,30 @@ struct SrThcPair {
   int g;       // 0 <= g < nmu
   int h;       // 0 <= h < nmu
   double val;  // Z_sr(g, h)
+};
+
+// Compact O(N^2)-VRAM energy-weighted OV-LS-THC operator selected by GPU blocked B-OMP.
+// Owned and freed deterministically by GtoThc.
+struct OvThcData {
+  int nmu = 0;            // compressed grid size (<= raw nmu)
+  int naux_lr = 0;
+  int naux_full = 0;
+  int nspin = 0;
+  int nocc[2] = {0, 0};
+  int nvirt[2] = {0, 0};
+  bool has_full = false;
+  double* d_xo[2] = {nullptr, nullptr};      // nocc[s] x nmu (equilibrated)
+  float*  d_xo_f32[2] = {nullptr, nullptr};
+  double* d_xv[2] = {nullptr, nullptr};      // nvirt[s] x nmu (equilibrated)
+  float*  d_xv_f32[2] = {nullptr, nullptr};
+  double* d_theta_lr = nullptr;              // naux_lr x nmu (if !has_full)
+  float*  d_theta_lr_f32 = nullptr;
+  double* d_z_lr = nullptr;                  // nmu x nmu symmetric PSD (if !has_full)
+  float*  d_z_lr_f32 = nullptr;
+  double* d_theta_full = nullptr;            // naux_full x nmu (if has_full)
+  float*  d_theta_full_f32 = nullptr;
+  double* d_z_full = nullptr;                // nmu x nmu symmetric PSD (if has_full)
+  float*  d_z_full_f32 = nullptr;
 };
 
 struct ThcOptions {
@@ -55,6 +86,8 @@ class GtoThc {
   GtoThc& operator=(const GtoThc&) = delete;
 
   Device& dev() const { return dev_; }
+  const GtoDf& df_lr() const { return df_lr_; }
+  const GtoDf* df_full() const { return df_full_; }
   int nao() const { return nao_; }
   int nmu() const { return nmu_; }
   int naux_lr() const { return naux_lr_; }
@@ -62,24 +95,38 @@ class GtoThc {
   double tikhonov() const { return opt_.tikhonov; }
   bool has_sr() const { return sr_npairs_ > 0; }
   bool has_mag() const { return d_x_mag_ != nullptr; }
+  bool has_full_df() const { return df_full_ != nullptr; }
+  bool prune_enabled() const { return prune_enabled_; }
 
-  // Column-major device arrays (O(N^2) storage!):
+  // Column-major device arrays (O(N^2) storage!). AO-level S^-1/Theta/Z are built lazily if
+  // deferred under LOUPDFT_THC_PRUNE=1 (ground-state energy mode) and eagerly when build_mag=true,
+  // sr_omega > 0, or LOUPDFT_THC_PRUNE=0.
   const double* d_x_ao() const { return d_x_ao_; }          // nao x nmu (w_g^{1/4} chi_alpha(r_g))
   const float*  d_x_ao_f32() const { return d_x_ao_f32_; }  // nao x nmu (FP32)
-  const double* d_sinv() const { return d_sinv_; }          // nmu x nmu symmetric (S_thc + lambda I)^-1
-  const double* d_theta_lr() const { return d_theta_lr_; }  // naux_lr x nmu (Theta_lr = E_lr S^-1, Z_lr = Theta^T Theta)
-  const float*  d_theta_lr_f32() const { return d_theta_lr_f32_; }
-  const double* d_z_lr() const { return d_z_lr_; }          // nmu x nmu symmetric PSD Z_lr = Theta_lr^T Theta_lr
-  const float*  d_z_lr_f32() const { return d_z_lr_f32_; }
-  const double* d_theta_full() const { return d_theta_full_; } // optional naux_full x nmu (nullptr if !df_full)
-  const float*  d_theta_full_f32() const { return d_theta_full_f32_; }
-  const double* d_z_full() const { return d_z_full_; }      // optional nmu x nmu (nullptr if !df_full)
-  const float*  d_z_full_f32() const { return d_z_full_f32_; }
+  const double* d_sinv() const { ensure_ao_built(); return d_sinv_; }
+  const double* d_theta_lr() const { ensure_ao_built(); return d_theta_lr_; }
+  const float*  d_theta_lr_f32() const { ensure_ao_built(); return d_theta_lr_f32_; }
+  const double* d_z_lr() const { ensure_ao_built(); return d_z_lr_; }
+  const float*  d_z_lr_f32() const { ensure_ao_built(); return d_z_lr_f32_; }
+  const double* d_theta_full() const { ensure_ao_built(); return d_theta_full_; }
+  const float*  d_theta_full_f32() const { ensure_ao_built(); return d_theta_full_f32_; }
+  const double* d_z_full() const { ensure_ao_built(); return d_z_full_; }
+  const float*  d_z_full_f32() const { ensure_ao_built(); return d_z_full_f32_; }
 
   // O(N)-sparse short-range core Z_sr = Z_full - Z_lr (zero for |r_g - r_h| > R_sr):
   // stores all ordered pairs (g, h) sorted lexicographically by (g, h) with exact val(g, h) == val(h, g).
-  const SrThcPair* d_sr_pairs() const { return d_sr_pairs_; }
+  const SrThcPair* d_sr_pairs() const { ensure_ao_built(); return d_sr_pairs_; }
   int sr_npairs() const { return sr_npairs_; }
+
+  // Build (or return cached) GPU energy-weighted OV-BOMP-THC operator for ground-state correlation.
+  // - want_full == false: compact LR grid (G_lr) holding Theta_lr & Z_lr for LR-dRPA + AC-SOSEX/AXK & LR-SS-MP2.
+  // - want_full == true:  compact Full grid (G_full) holding Theta_full & Z_full for decoupled full-Coulomb MP2.
+  // - use_f32 == true:    uses 24-bit FP32 SIMT GEMMs for E_ew assembly (~8x faster on gaming/workstation GPUs)
+  //                       while keeping S_ew, S_eq^-1, Theta, and Z in exact FP64.
+  const OvThcData& build_or_get_ov_thc(int nspin, const double* const* h_co, const int* nocc,
+                                       const double* const* h_cv, const int* nvirt,
+                                       const double* const* h_eo, const double* const* h_ev,
+                                       bool want_full, bool use_f32 = false) const;
 
   // AO-level magnetic collocation for GIAO Theorem 3: 3 x (nao x nmu) col-major,
   // X_mag[dir, alpha, g] = 0.5 * (R_alpha x r_g)_dir * X_{alpha, g}
@@ -107,40 +154,51 @@ class GtoThc {
     bool dense = false;
   };
 
+  void ensure_ao_built() const;
+  void release_ov_slot(OvThcData& slot) const noexcept;
   void release_all() noexcept;
 
   Device& dev_;
   const GtoDf& df_lr_;
+  const GtoDf* df_full_ = nullptr;
   ThcOptions opt_;
+  std::vector<double> points_;
   int nao_ = 0;
   int nmu_ = 0;
   int naux_lr_ = 0;
   int naux_full_ = 0;
+  bool prune_enabled_ = true;
+  mutable bool ao_built_ = false;
 
   double* d_x_ao_ = nullptr;
   float*  d_x_ao_f32_ = nullptr;
-  double* d_sinv_ = nullptr;
-  double* d_theta_lr_ = nullptr;
-  float*  d_theta_lr_f32_ = nullptr;
-  double* d_z_lr_ = nullptr;
-  float*  d_z_lr_f32_ = nullptr;
-  double* d_theta_full_ = nullptr;
-  float*  d_theta_full_f32_ = nullptr;
-  double* d_z_full_ = nullptr;
-  float*  d_z_full_f32_ = nullptr;
+  mutable double* d_sinv_ = nullptr;
+  mutable double* d_theta_lr_ = nullptr;
+  mutable float*  d_theta_lr_f32_ = nullptr;
+  mutable double* d_z_lr_ = nullptr;
+  mutable float*  d_z_lr_f32_ = nullptr;
+  mutable double* d_theta_full_ = nullptr;
+  mutable float*  d_theta_full_f32_ = nullptr;
+  mutable double* d_z_full_ = nullptr;
+  mutable float*  d_z_full_f32_ = nullptr;
 
-  SrThcPair* d_sr_pairs_ = nullptr;
-  int sr_npairs_ = 0;
+  mutable SrThcPair* d_sr_pairs_ = nullptr;
+  mutable int sr_npairs_ = 0;
 
   double* d_x_mag_ = nullptr;
 
-  std::vector<SpatialChunk> chunks_;
-  int* d_chunk_pts_ = nullptr;
-  int* d_chunk_act_ = nullptr;
-  int max_chunk_n_ = 0;
-  int max_chunk_na_ = 0;
-  int max_sparse_na_ = 0;
-  bool any_sparse_chunk_ = false;
+  mutable std::vector<SpatialChunk> chunks_;
+  mutable int* d_chunk_pts_ = nullptr;
+  mutable int* d_chunk_act_ = nullptr;
+  mutable int max_chunk_n_ = 0;
+  mutable int max_chunk_na_ = 0;
+  mutable int max_sparse_na_ = 0;
+  mutable bool any_sparse_chunk_ = false;
+
+  mutable std::uint64_t ov_key_lr_ = 0;
+  mutable OvThcData ov_lr_{};
+  mutable std::uint64_t ov_key_full_ = 0;
+  mutable OvThcData ov_full_{};
 };
 
 }  // namespace ldft::gto

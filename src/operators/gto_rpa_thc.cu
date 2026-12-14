@@ -43,6 +43,7 @@
 #include "core/parallel_for.cuh"
 #include "numerics/blas.hpp"
 #include "numerics/dense_solver.hpp"
+#include "numerics/host_lapack.hpp"
 #include "numerics/ozaki.hpp"
 #include "numerics/quadrature_tables.hpp"
 
@@ -526,56 +527,10 @@ inline void append_gl12(std::vector<RealLaplaceNode>& out, double a, double b, d
   for (int i = 0; i < 6; ++i) out.push_back({mid + half * kGl12X[i], sign * half * kGl12W[i]});
 }
 
-// Build unified real + complex Laplace decoupling rule for arbitrary RpaReg::kind in {0, 1, 2, 3}.
-//   kind == 0: 1/D via 80-bit Remez minimax_grid (Kaltak & Kresse, PRB 2020)
-//   kind == 1: (1 - exp(-kappa * D))^2 / D = int_0^kappa e^{-tD} dt - int_kappa^{2kappa} e^{-tD} dt
-//              (Lee & Head-Gordon, JCTC 14, 5203 (2018)) via adaptive subdivided Gauss-Legendre
-//   kind == 2: (1 - exp(-sigma * D^2)) / D via contour-shifted sigma2_p1_nodes (22 real + 6 cplx pairs)
-//   kind == 3: (1 - exp(-sigma * D^2))^2 / D via contour-shifted sigma2_p2_nodes (44 real + 12 cplx pairs)
-inline Sigma2LaplaceRule build_mp2_laplace_rule(RpaReg reg, double dmin, double dmax) {
-  LDFT_REQUIRE(reg.kind >= 0 && reg.kind <= 3, "gto_rpa_thc: invalid RpaReg.kind " << reg.kind);
-  LDFT_REQUIRE(reg.param >= 0.0, "gto_rpa_thc: negative RpaReg.param");
-  if (reg.kind == 2 && reg.param > 0.0) return sigma2_p1_nodes(reg.param);
-  if (reg.kind == 3 && reg.param > 0.0) return sigma2_p2_nodes(reg.param);
-  if (reg.kind == 1 && reg.param > 0.0) {
-    Sigma2LaplaceRule rule;
-    const double kap = reg.param;
-    const double u_max = 2.0 * kap * std::max(dmax, 1.0);
-    if (u_max <= 40.0) {
-      append_gl16(rule.real_nodes, 0.0, kap, +1.0);
-    } else {
-      std::vector<double> edges;
-      edges.push_back(kap);
-      double cut = kap;
-      int splits = 0;
-      while (cut * 2.0 * std::max(dmax, 1.0) > 12.0 && splits < 8) {
-        cut *= 0.125;
-        edges.push_back(cut);
-        ++splits;
-      }
-      edges.push_back(0.0);
-      std::reverse(edges.begin(), edges.end());
-      for (std::size_t e = 0; e + 1 < edges.size(); ++e) {
-        append_gl12(rule.real_nodes, edges[e], edges[e + 1], +1.0);
-      }
-    }
-    append_gl16(rule.real_nodes, kap, 2.0 * kap, -1.0);
-    return rule;
-  }
-  const double d0 = std::max(dmin, 1.0e-5);
-  const double d1 = std::max(dmax, d0 * 1.0001);
-  const int n = minimax_recommended_n(d0, d1, 1.0e-7);
-  const MinimaxGrid mg = minimax_grid(n, d0, d1);
-  Sigma2LaplaceRule rule;
-  rule.real_nodes.reserve(n);
-  for (int k = 0; k < n; ++k) rule.real_nodes.push_back({mg.tau[k], mg.w_tau[k]});
-  return rule;
-}
-
 // Tiny dense host Householder QR factorization for overdetermined regularized least squares:
 //   min_c || W (E c - b) ||_2^2 + ridge_sqrt^2 ||c||_2^2
 // Avoids squaring condition numbers (kappa(E) vs kappa(E^T E) = kappa(E)^2) and is factored ONCE
-// per SpaceTimeGrid build, then reused across all nomega cosine/sine right-hand sides (< 0.5 ms CPU).
+// per SpaceTimeGrid / sigma2 rule compression (< 0.5 ms CPU).
 struct HostQrFactor {
   int m_data = 0;
   int n_cols = 0;
@@ -660,6 +615,138 @@ struct HostQrFactor {
     return true;
   }
 };
+
+// Domain-adapted compression of the universal sigma^2-Laplace rule (valid up to u = 10^4) onto the
+// molecule's actual denominator range u in [sqrt(alpha)*2*dmin, sqrt(alpha)*2*dmax]. Drops redundant
+// tiny-t full-virtual nodes and refits weights via HostQrFactor only if verified max relative error <= tol
+// and max|w| <= 1.2 (FP32-safe), plus prunes negligible high-decay complex pairs (< 0.1 * tol).
+inline void append_compressed_sigma2_p1(Sigma2LaplaceRule& out, double alpha, double dmin, double dmax, double scale,
+                                        bool high_prec) {
+  const double s = std::sqrt(alpha);
+  const double u_min = s * 2.0 * dmin;
+  const double u_max = s * 2.0 * dmax;
+  const double tol = high_prec ? 1.0e-9 : 1.0e-7;
+
+  bool compressed = false;
+  if (u_min > 0.02 && u_max > u_min * 1.05 && u_max < 2000.0) {
+    constexpr int kM = 192;
+    constexpr double kPi = 3.1415926535897932384626433832795;
+    const double u0 = 0.95 * u_min;
+    const double u1 = 1.05 * u_max;
+    const double log0 = std::log(u0);
+    const double log1 = std::log(u1);
+    std::vector<double> u_grid(kM), y22(kM), wt(kM);
+    for (int p = 0; p < kM; ++p) {
+      const double x = std::cos(kPi * static_cast<double>(p) / static_cast<double>(kM - 1));
+      const double u = std::exp(0.5 * (log0 + log1) + 0.5 * (log1 - log0) * x);
+      u_grid[p] = u;
+      double y = 0.0;
+      for (const auto& r : kSigma2UnitRealNodes) y += r.w * std::exp(-r.t * u);
+      y22[p] = y;
+      const double y_ref = (-std::expm1(-u * u)) / u;
+      wt[p] = 1.0 / std::max(y_ref, 1.0e-12);
+    }
+
+    for (int drop = 10; drop >= 1; --drop) {
+      const int n_keep = kSigma2RealCount - drop;
+      std::vector<double> e_mat(static_cast<std::size_t>(kM) * n_keep);
+      for (int p = 0; p < kM; ++p) {
+        const double u = u_grid[p];
+        for (int j = 0; j < n_keep; ++j) {
+          e_mat[static_cast<std::size_t>(p) * n_keep + j] = std::exp(-kSigma2UnitRealNodes[drop + j].t * u);
+        }
+      }
+      HostQrFactor qr;
+      qr.factor(kM, n_keep, e_mat, wt.data(), 1.0e-12);
+      std::vector<double> c;
+      if (!qr.solve(y22, wt.data(), c)) continue;
+      double max_c = 0.0;
+      for (double v : c) max_c = std::max(max_c, std::fabs(v));
+      if (!(max_c <= 1.2)) continue;
+      double max_rel = 0.0;
+      for (int p = 0; p < kM; ++p) {
+        double pred = 0.0;
+        for (int j = 0; j < n_keep; ++j) pred += c[j] * e_mat[static_cast<std::size_t>(p) * n_keep + j];
+        max_rel = std::max(max_rel, std::fabs(pred - y22[p]) * wt[p]);
+      }
+      if (max_rel <= tol) {
+        for (int j = 0; j < n_keep; ++j) {
+          out.real_nodes.push_back({s * kSigma2UnitRealNodes[drop + j].t, scale * s * c[j]});
+        }
+        compressed = true;
+        break;
+      }
+    }
+  }
+  if (!compressed) {
+    for (const auto& r : kSigma2UnitRealNodes) out.real_nodes.push_back({s * r.t, scale * s * r.w});
+  }
+
+  const double u0 = 0.95 * std::max(u_min, 1.0e-6);
+  const double y_ref_min = (u_min > 0.02) ? ((-std::expm1(-u0 * u0)) / u0) : 1.0;
+  for (const auto& c : kSigma2UnitComplexPairs) {
+    if (u_min > 0.02) {
+      const double mag = std::exp(-c.re_z * u0) * std::hypot(c.re_c, c.im_c) / std::max(y_ref_min, 1.0e-12);
+      if (mag < 0.1 * tol) continue;
+    }
+    out.complex_pairs.push_back({s * c.re_z, s * c.im_z, scale * s * c.re_c, scale * s * c.im_c});
+  }
+}
+
+// Build unified real + complex Laplace decoupling rule for arbitrary RpaReg::kind in {0, 1, 2, 3}.
+//   kind == 0: 1/D via 80-bit Remez minimax_grid (Kaltak & Kresse, PRB 2020)
+//   kind == 1: (1 - exp(-kappa * D))^2 / D = int_0^kappa e^{-tD} dt - int_kappa^{2kappa} e^{-tD} dt
+//              (Lee & Head-Gordon, JCTC 14, 5203 (2018)) via adaptive subdivided Gauss-Legendre
+//   kind == 2: (1 - exp(-sigma * D^2)) / D via domain-compressed contour-shifted sigma2_p1_nodes
+//   kind == 3: (1 - exp(-sigma * D^2))^2 / D via domain-compressed contour-shifted sigma2_p2_nodes
+inline Sigma2LaplaceRule build_mp2_laplace_rule(RpaReg reg, double dmin, double dmax, bool high_prec = true) {
+  LDFT_REQUIRE(reg.kind >= 0 && reg.kind <= 3, "gto_rpa_thc: invalid RpaReg.kind " << reg.kind);
+  LDFT_REQUIRE(reg.param >= 0.0, "gto_rpa_thc: negative RpaReg.param");
+  if (reg.kind == 2 && reg.param > 0.0) {
+    Sigma2LaplaceRule rule;
+    append_compressed_sigma2_p1(rule, reg.param, dmin, dmax, +1.0, high_prec);
+    return rule;
+  }
+  if (reg.kind == 3 && reg.param > 0.0) {
+    Sigma2LaplaceRule rule;
+    append_compressed_sigma2_p1(rule, reg.param, dmin, dmax, +2.0, high_prec);
+    append_compressed_sigma2_p1(rule, 2.0 * reg.param, dmin, dmax, -1.0, high_prec);
+    return rule;
+  }
+  if (reg.kind == 1 && reg.param > 0.0) {
+    Sigma2LaplaceRule rule;
+    const double kap = reg.param;
+    const double u_max = 2.0 * kap * std::max(dmax, 1.0);
+    if (u_max <= 40.0) {
+      append_gl16(rule.real_nodes, 0.0, kap, +1.0);
+    } else {
+      std::vector<double> edges;
+      edges.push_back(kap);
+      double cut = kap;
+      int splits = 0;
+      while (cut * 2.0 * std::max(dmax, 1.0) > 12.0 && splits < 8) {
+        cut *= 0.125;
+        edges.push_back(cut);
+        ++splits;
+      }
+      edges.push_back(0.0);
+      std::reverse(edges.begin(), edges.end());
+      for (std::size_t e = 0; e + 1 < edges.size(); ++e) {
+        append_gl12(rule.real_nodes, edges[e], edges[e + 1], +1.0);
+      }
+    }
+    append_gl16(rule.real_nodes, kap, 2.0 * kap, -1.0);
+    return rule;
+  }
+  const double d0 = std::max(dmin, 1.0e-5);
+  const double d1 = std::max(dmax, d0 * 1.0001);
+  const int n = minimax_recommended_n(d0, d1, 1.0e-7);
+  const MinimaxGrid mg = minimax_grid(n, d0, d1);
+  Sigma2LaplaceRule rule;
+  rule.real_nodes.reserve(n);
+  for (int k = 0; k < n; ++k) rule.real_nodes.push_back({mg.tau[k], mg.w_tau[k]});
+  return rule;
+}
 
 struct SpaceTimeGrid {
   int ntau = 0;                   // frequency-transform tau nodes (O(N^3) Stage 1 / grad / NMR)
@@ -1487,28 +1574,19 @@ inline double df_sigma2_os_mp2_uks_typed(const GtoDf& df, Device& dev, const dou
   return total;
 }
 
-}  // namespace thc_detail
-
-// ============================================================================
-// Public Deliverable 1: df_sigma2_os_mp2 & df_sigma2_os_mp2_uks
-// ============================================================================
-
-double df_sigma2_os_mp2(const GtoDf& df, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
-                        const double* eps_v, RpaReg reg, bool use_f32, const RpaDistribution* dist) {
-  using namespace thc_detail;
+inline double df_sigma2_os_mp2_with_rule(const GtoDf& df, const double* co, int nocc, const double* cv, int nvirt,
+                                         const double* eps_o, const double* eps_v, const GapInfo& gap,
+                                         const Sigma2LaplaceRule& rule, bool allow_zero_gap, bool use_f32,
+                                         const RpaDistribution* dist) {
   if (nocc <= 0 || nvirt <= 0) return 0.0;
   Device& dev = const_cast<GtoDf&>(df).device();
-  const GapInfo gap = analyze_gaps(eps_o, nocc, eps_v, nvirt);
-  const Sigma2LaplaceRule rule = build_mp2_laplace_rule(reg, gap.dmin, gap.dmax);
   const int n_tot = static_cast<int>(rule.num_contractions());
-  const bool allow_zero_gap = (reg.kind != 0 && reg.param > 0.0);
   if (dist) {
     LDFT_REQUIRE(dist->size > 0 && dist->size <= std::max(1, n_tot) && dist->gpus && dist->layout && dist->compute,
                  "df_sigma2_os_mp2: invalid RpaDistribution");
     LDFT_REQUIRE(dist->gpus[0] == dev.id(), "df_sigma2_os_mp2: dist root must own df");
   }
 
-  // Shift orbital energies by Fermi level mu_f = 0.5*(HOMO + LUMO) so shifted exponents <= 0 (zero overflow).
   std::vector<double> eo_s(nocc), ev_s(nvirt);
   for (int i = 0; i < nocc; ++i) eo_s[i] = eps_o[i] - gap.mu_f;
   for (int a = 0; a < nvirt; ++a) ev_s[a] = eps_v[a] - gap.mu_f;
@@ -1533,19 +1611,15 @@ double df_sigma2_os_mp2(const GtoDf& df, const double* co, int nocc, const doubl
                                               rule, allow_zero_gap, dist);
 }
 
-double df_sigma2_os_mp2_uks(const GtoDf& df, const double* co_a, int nocca, const double* cv_a, int nvirta,
-                            const double* eps_oa, const double* eps_va, const double* co_b, int noccb,
-                            const double* cv_b, int nvirtb, const double* eps_ob, const double* eps_vb, RpaReg reg,
-                            bool use_f32, const RpaDistribution* dist) {
-  using namespace thc_detail;
-  // Exact 1-electron (or empty spin channel) E_OS == 0.
+inline double df_sigma2_os_mp2_uks_with_rule(const GtoDf& df, const double* co_a, int nocca, const double* cv_a,
+                                             int nvirta, const double* eps_oa, const double* eps_va, const GapInfo& ga,
+                                             const double* co_b, int noccb, const double* cv_b, int nvirtb,
+                                             const double* eps_ob, const double* eps_vb, const GapInfo& gb,
+                                             const Sigma2LaplaceRule& rule, bool allow_zero_gap, bool use_f32,
+                                             const RpaDistribution* dist) {
   if (nocca <= 0 || nvirta <= 0 || noccb <= 0 || nvirtb <= 0) return 0.0;
   Device& dev = const_cast<GtoDf&>(df).device();
-  const GapInfo ga = analyze_gaps(eps_oa, nocca, eps_va, nvirta);
-  const GapInfo gb = analyze_gaps(eps_ob, noccb, eps_vb, nvirtb);
-  const Sigma2LaplaceRule rule = build_mp2_laplace_rule(reg, std::min(ga.dmin, gb.dmin), std::max(ga.dmax, gb.dmax));
   const int n_tot = static_cast<int>(rule.num_contractions());
-  const bool allow_zero_gap = (reg.kind != 0 && reg.param > 0.0);
   if (dist) {
     LDFT_REQUIRE(dist->size > 0 && dist->size <= std::max(1, n_tot) && dist->gpus && dist->layout && dist->compute,
                  "df_sigma2_os_mp2_uks: invalid RpaDistribution");
@@ -1587,6 +1661,37 @@ double df_sigma2_os_mp2_uks(const GtoDf& df, const double* co_a, int nocca, cons
              : df_sigma2_os_mp2_uks_typed<double>(df, dev, d_coa, d_cva, d_eoa, d_eva, eoa_s.data(), eva_s.data(),
                                                   nocca, nvirta, d_cob, d_cvb, d_eob, d_evb, eob_s.data(), evb_s.data(),
                                                   noccb, nvirtb, rule, allow_zero_gap, dist);
+}
+
+}  // namespace thc_detail
+
+// ============================================================================
+// Public Deliverable 1: df_sigma2_os_mp2 & df_sigma2_os_mp2_uks
+// ============================================================================
+
+double df_sigma2_os_mp2(const GtoDf& df, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
+                        const double* eps_v, RpaReg reg, bool use_f32, const RpaDistribution* dist) {
+  using namespace thc_detail;
+  if (nocc <= 0 || nvirt <= 0) return 0.0;
+  const GapInfo gap = analyze_gaps(eps_o, nocc, eps_v, nvirt);
+  const Sigma2LaplaceRule rule = build_mp2_laplace_rule(reg, gap.dmin, gap.dmax, /*high_prec=*/!use_f32);
+  const bool allow_zero_gap = (reg.kind != 0 && reg.param > 0.0);
+  return df_sigma2_os_mp2_with_rule(df, co, nocc, cv, nvirt, eps_o, eps_v, gap, rule, allow_zero_gap, use_f32, dist);
+}
+
+double df_sigma2_os_mp2_uks(const GtoDf& df, const double* co_a, int nocca, const double* cv_a, int nvirta,
+                            const double* eps_oa, const double* eps_va, const double* co_b, int noccb,
+                            const double* cv_b, int nvirtb, const double* eps_ob, const double* eps_vb, RpaReg reg,
+                            bool use_f32, const RpaDistribution* dist) {
+  using namespace thc_detail;
+  if (nocca <= 0 || nvirta <= 0 || noccb <= 0 || nvirtb <= 0) return 0.0;
+  const GapInfo ga = analyze_gaps(eps_oa, nocca, eps_va, nvirta);
+  const GapInfo gb = analyze_gaps(eps_ob, noccb, eps_vb, nvirtb);
+  const Sigma2LaplaceRule rule =
+      build_mp2_laplace_rule(reg, std::min(ga.dmin, gb.dmin), std::max(ga.dmax, gb.dmax), /*high_prec=*/!use_f32);
+  const bool allow_zero_gap = (reg.kind != 0 && reg.param > 0.0);
+  return df_sigma2_os_mp2_uks_with_rule(df, co_a, nocca, cv_a, nvirta, eps_oa, eps_va, ga, co_b, noccb, cv_b, nvirtb,
+                                        eps_ob, eps_vb, gb, rule, allow_zero_gap, use_f32, dist);
 }
 
 
@@ -1693,6 +1798,98 @@ struct ThcFactorPool {
     return ptr;
   }
 };
+
+// Host OpenMP batched eigensolver for Stage 1 xring Pi(i omega_m) matrices (mirrors gto_rpa.cu).
+struct ThcPendingXringPi {
+  int freq_idx = 0;
+  double weight = 0.0;
+  double pi_frob = 0.0;
+};
+
+template <class T>
+inline void thc_flush_xring_host_batch(Device& dev, int naux, int nmu, const T* d_theta, double spin_bound,
+                                       int xring_kind, std::vector<ThcPendingXringPi>& pending,
+                                       std::vector<double>& h_pi_all, std::vector<ThcLowRankFactor<T>>& factors,
+                                       double& ec_drpa, double& t_chol, ThcFactorPool<T>* dev_pool = nullptr) {
+  const int n_act = static_cast<int>(pending.size());
+  if (n_act == 0) return;
+  constexpr bool single = std::is_same_v<T, float>;
+  const double skip_thr = single ? 1.0e-8 : 1.0e-14;
+  const i64 nnaux = static_cast<i64>(naux) * naux;
+  const double tc0 = now_sec();
+  std::vector<double> h_q_all(static_cast<std::size_t>(n_act) * naux);
+  const int info = host_lapack::syevd_batch(naux, n_act, h_pi_all.data(), nnaux, h_q_all.data(), naux);
+  if (info != 0) {
+    ArenaScope sc(dev.arena());
+    double* d_pi = dev.arena().alloc<double>(nnaux);
+    double* d_q = dev.arena().alloc<double>(naux);
+    for (int s = 0; s < n_act; ++s) {
+      dev.upload(d_pi, h_pi_all.data() + static_cast<i64>(s) * nnaux, static_cast<std::size_t>(nnaux) * sizeof(double));
+      dense_solver::syevd_real(dev, d_pi, naux, d_q);
+      dev.download(h_pi_all.data() + static_cast<i64>(s) * nnaux, d_pi,
+                   static_cast<std::size_t>(nnaux) * sizeof(double));
+      dev.download(h_q_all.data() + static_cast<i64>(s) * naux, d_q, static_cast<std::size_t>(naux) * sizeof(double));
+    }
+  }
+  std::vector<T> h_lm_buf;
+  for (int s = 0; s < n_act; ++s) {
+    const auto& p = pending[s];
+    auto& out = factors[p.freq_idx];
+    out.freq_idx = p.freq_idx;
+    out.rank = 0;
+    out.dev_ptr = nullptr;
+    out.data.clear();
+    const double w_pref = spin_bound * (std::fabs(p.weight) / kTwoPi);
+    const double* h_q = h_q_all.data() + static_cast<i64>(s) * naux;
+    const double* h_u = h_pi_all.data() + static_cast<i64>(s) * nnaux;
+    double tr_drpa = 0.0;
+    int p_start = naux;
+    double cum_err = 0.0;
+    for (int j = 0; j < naux; ++j) {
+      const double qp = h_q[j] > 0.0 ? h_q[j] : 0.0;
+      tr_drpa += (qp < 1.0e-6) ? (-0.5 * qp * qp + (qp * qp * qp) / 3.0 - 0.25 * qp * qp * qp * qp)
+                               : (std::log1p(qp) - qp);
+      if (p_start == naux) {
+        const double dmq = delta_m_eval(qp, xring_kind);
+        cum_err += w_pref * p.pi_frob * qp * dmq;
+        if (cum_err > skip_thr) p_start = j;
+      }
+    }
+    ec_drpa += (p.weight / kTwoPi) * tr_drpa;
+    const int r_m = naux - p_start;
+    if (r_m > 0) {
+      const i64 l_tot = static_cast<i64>(naux) * r_m;
+      h_lm_buf.resize(static_cast<std::size_t>(l_tot));
+      for (int c = 0; c < r_m; ++c) {
+        const double qp = h_q[p_start + c] > 0.0 ? h_q[p_start + c] : 0.0;
+        const double sdm = std::sqrt(delta_m_eval(qp, xring_kind));
+        const double* ucol = h_u + static_cast<i64>(p_start + c) * naux;
+        T* lcol = h_lm_buf.data() + static_cast<i64>(c) * naux;
+        for (int row = 0; row < naux; ++row) lcol[row] = static_cast<T>(ucol[row] * sdm);
+      }
+      ArenaScope lsc(dev.arena());
+      T* d_lm = dev.arena().alloc<T>(l_tot);
+      dev.upload(d_lm, h_lm_buf.data(), static_cast<std::size_t>(l_tot) * sizeof(T));
+      const i64 lt_tot = static_cast<i64>(nmu) * r_m;
+      T* d_dst = dev_pool ? dev_pool->take(r_m) : nullptr;
+      if (d_dst) {
+        thc_gemm_t<T>(dev, 'T', 'N', nmu, r_m, naux, static_cast<T>(1), d_theta, naux, d_lm, naux, static_cast<T>(0),
+                      d_dst, nmu);
+        out.rank = r_m;
+        out.dev_ptr = d_dst;
+      } else {
+        T* d_lt = dev.arena().alloc<T>(lt_tot);
+        thc_gemm_t<T>(dev, 'T', 'N', nmu, r_m, naux, static_cast<T>(1), d_theta, naux, d_lm, naux, static_cast<T>(0),
+                      d_lt, nmu);
+        out.rank = r_m;
+        out.data.resize(static_cast<std::size_t>(lt_tot));
+        dev.download(out.data.data(), d_lt, static_cast<std::size_t>(lt_tot) * sizeof(T));
+      }
+    }
+  }
+  pending.clear();
+  t_chol += now_sec() - tc0;
+}
 
 // Extract LR-dRPA energy and low-rank THC-projected screening factor Ltilde_m = Theta_lr^T @ L_m (nmu x r_m)
 // from symmetric PSD Pi(i omega_m) (naux x naux FP64, overwritten).
@@ -1978,9 +2175,45 @@ template <class T>
 inline void thc_stage1_finish_pi_node(Device& dev, int naux, int nmu, const T* d_theta, int m, double weight,
                                       int xring_kind, bool exact_small_occ, bool want_free_os, double spin_bound,
                                       double* pi_ptr, double* d_q, std::vector<ThcLowRankFactor<T>>* factors,
-                                      ThcFactorPool<T>* dev_pool, RpaResult& res) {
+                                      ThcFactorPool<T>* dev_pool, RpaResult& res,
+                                      std::vector<ThcPendingXringPi>* host_pending = nullptr,
+                                      std::vector<double>* host_pi_all = nullptr) {
   const i64 nnaux = static_cast<i64>(naux) * naux;
   if (xring_kind > 0) {
+    if (host_pending && host_pi_all && !exact_small_occ) {
+      constexpr bool single = std::is_same_v<T, float>;
+      const double tc0 = now_sec();
+      symmetrize_inplace(dev, naux, pi_ptr);
+      const double pi_frob2 = frob_norm2_t<double>(dev, pi_ptr, nnaux);
+      const double pi_frob = std::sqrt(pi_frob2);
+      const double skip_thr = single ? 1.0e-8 : 1.0e-14;
+      const double w_pref = spin_bound * (std::fabs(weight) / kTwoPi);
+      const double dm_slope = (xring_kind == 1) ? (1.0 / 3.0) : (2.0 / 3.0);
+      auto& out = (*factors)[m];
+      out.freq_idx = m;
+      out.rank = 0;
+      out.dev_ptr = nullptr;
+      out.data.clear();
+      if (dm_slope * w_pref * pi_frob2 * pi_frob < skip_thr) {
+        const double trace = trace_and_add_identity(dev, pi_ptr, naux);
+        const int info = dense_solver::potrf_real(dev, pi_ptr, naux);
+        if (info == 0) {
+          res.ec_drpa += (weight / kTwoPi) * (logdet_from_cholesky(dev, pi_ptr, naux) - trace);
+          res.t_chol += now_sec() - tc0;
+          return;
+        }
+        const i64 ld = naux;
+        parallel_for(dev, naux, [=] __device__(i64 p) { pi_ptr[p + ld * p] -= 1.0; });
+      }
+      const std::size_t off = host_pending->size() * static_cast<std::size_t>(nnaux);
+      if (host_pi_all->size() < off + static_cast<std::size_t>(nnaux)) {
+        host_pi_all->resize(off + static_cast<std::size_t>(nnaux));
+      }
+      dev.download(host_pi_all->data() + off, pi_ptr, static_cast<std::size_t>(nnaux) * sizeof(double));
+      host_pending->push_back(ThcPendingXringPi{m, weight, pi_frob});
+      res.t_chol += now_sec() - tc0;
+      return;
+    }
     thc_extract_xring_factor<T>(dev, pi_ptr, d_q, d_theta, naux, nmu, m, weight, spin_bound, xring_kind,
                                 exact_small_occ, res.ec_drpa, res.t_chol, (*factors)[m], dev_pool);
     return;
@@ -2090,6 +2323,16 @@ inline void thc_stage1_freq_slice(Device& dev, int naux, int nmu, const T* d_the
   const std::size_t mk_bytes = static_cast<std::size_t>(ntau) * static_cast<std::size_t>(nnaux) * sizeof(double);
   const bool use_order_b = (ntau <= mc) && (mk_bytes <= avail / 4) && (mk_bytes <= (512ULL << 20));
 
+  const bool use_host_syevd =
+      (xring_kind > 0 && !exact_small_occ && factors != nullptr && host_lapack::available() && naux >= 128 &&
+       static_cast<std::size_t>(mc) * static_cast<std::size_t>(nnaux) * sizeof(double) <= (1536ULL << 20));
+  std::vector<ThcPendingXringPi> host_pending;
+  std::vector<double> host_pi_all;
+  if (use_host_syevd) {
+    host_pending.reserve(static_cast<std::size_t>(mc));
+    host_pi_all.reserve(static_cast<std::size_t>(mc) * static_cast<std::size_t>(nnaux));
+  }
+
   if (use_order_b) {
     ArenaScope bsc(ar);
     double* d_mk_all = ar.alloc<double>(static_cast<i64>(ntau) * nnaux);
@@ -2123,7 +2366,12 @@ inline void thc_stage1_freq_slice(Device& dev, int naux, int nmu, const T* d_the
       dev.sync();
       res.t_gemm += now_sec() - tg1;
       thc_stage1_finish_pi_node<T>(dev, naux, nmu, d_theta, first + ml, weights[first + ml], xring_kind,
-                                   exact_small_occ, want_free_os, spin_bound, d_pi, d_q, factors, dev_pool, res);
+                                   exact_small_occ, want_free_os, spin_bound, d_pi, d_q, factors, dev_pool, res,
+                                   use_host_syevd ? &host_pending : nullptr, use_host_syevd ? &host_pi_all : nullptr);
+    }
+    if (use_host_syevd && !host_pending.empty()) {
+      thc_flush_xring_host_batch<T>(dev, naux, nmu, d_theta, spin_bound, xring_kind, host_pending, host_pi_all,
+                                    *factors, res.ec_drpa, res.t_chol, dev_pool);
     }
     return;
   }
@@ -2163,9 +2411,365 @@ inline void thc_stage1_freq_slice(Device& dev, int naux, int nmu, const T* d_the
       dev.sync();
       res.t_gemm += now_sec() - tg1;
       thc_stage1_finish_pi_node<T>(dev, naux, nmu, d_theta, m0 + ml, weights[m0 + ml], xring_kind, exact_small_occ,
-                                   want_free_os, spin_bound, d_pi, d_q, factors, dev_pool, res);
+                                   want_free_os, spin_bound, d_pi, d_q, factors, dev_pool, res,
+                                   use_host_syevd ? &host_pending : nullptr, use_host_syevd ? &host_pi_all : nullptr);
     }
   }
+  if (use_host_syevd && !host_pending.empty()) {
+    thc_flush_xring_host_batch<T>(dev, naux, nmu, d_theta, spin_bound, xring_kind, host_pending, host_pi_all,
+                                  *factors, res.ec_drpa, res.t_chol, dev_pool);
+  }
+}
+
+// ============================================================================
+// Coalesced shared-memory tiled upper-triangle deterministic 256-block GPU accumulators
+// ============================================================================
+// Replaces uncoalesced transposed global reads A[h + nmu * g] (32x cache-line waste) with
+// 32x32 (16x16 for FP64 complex) shared-memory tiled upper-triangle sweeps (bg <= bh):
+//   - 100% coalesced global memory reads in both tiles + zero shared-memory bank conflicts ([32][33])
+//   - Exploits exact symmetry go[g, h] == go[h, g] (2x fewer G^o / Z reads) and a1 == a2 (2x fewer A reads)
+//   - Portable across CUDA & AMD ROCm/HIP: LDFT_HIP_BOUNDS(256), zero warp intrinsics, zero atomicAdd.
+inline constexpr int kRedBlocks = 256;
+inline constexpr int kRedThreads = 256;
+
+__device__ inline void decode_upper_tri_tile(i64 t, i64& bg, i64& bh) {
+  i64 h = static_cast<i64>(floor((sqrt(8.0 * static_cast<double>(t) + 1.0) - 1.0) * 0.5));
+  while (((h + 1) * (h + 2)) / 2 <= t) ++h;
+  while ((h * (h + 1)) / 2 > t) --h;
+  bh = h;
+  bg = t - (h * (h + 1)) / 2;
+}
+
+template <class T, class GoT, bool SameA, bool HasGo>
+__global__ LDFT_HIP_BOUNDS(256) void thc_accum_go_a1_a2_real_tiled_kernel(
+    int nmu, const GoT* __restrict__ go, const T* __restrict__ a1, const T* __restrict__ a2, double coef,
+    double* __restrict__ d_acc) {
+  __shared__ T s_t1[32][33];
+  __shared__ T s_t2[SameA ? 1 : 32][SameA ? 1 : 33];
+  __shared__ double smem[256];
+
+  const int tx = threadIdx.x & 31;
+  const int ty = threadIdx.x >> 5;
+  const i64 nmu64 = nmu;
+  const i64 nb = (nmu64 + 31) / 32;
+  const i64 ntiles = (nb * (nb + 1)) / 2;
+  double acc = 0.0;
+
+  for (i64 t = blockIdx.x; t < ntiles; t += gridDim.x) {
+    i64 bg = 0, bh = 0;
+    decode_upper_tri_tile(t, bg, bh);
+    const i64 g0 = bg * 32;
+    const i64 h0 = bh * 32;
+
+    if (bg == bh) {
+      const i64 g = g0 + tx;
+      for (int y = ty; y < 32; y += 8) {
+        const i64 h = g0 + y;
+        s_t1[tx][y] = (g < nmu64 && h < nmu64) ? a2[g + nmu64 * h] : static_cast<T>(0);
+      }
+      __syncthreads();
+      if (g < nmu64) {
+        for (int y = ty; y < 32; y += 8) {
+          const i64 h = g0 + y;
+          if (h < nmu64) {
+            const i64 idx = g + nmu64 * h;
+            double v = static_cast<double>(a1[idx]) * static_cast<double>(s_t1[y][tx]);
+            if constexpr (HasGo) v *= static_cast<double>(go[idx]);
+            acc += v;
+          }
+        }
+      }
+      __syncthreads();
+    } else {
+      // Load transposed tile (bh, bg) coalesced: rows r = h0 + tx, cols c = g0 + y.
+      const i64 r = h0 + tx;
+      for (int y = ty; y < 32; y += 8) {
+        const i64 c = g0 + y;
+        if (r < nmu64 && c < nmu64) {
+          const i64 ihg = r + nmu64 * c;
+          s_t1[tx][y] = a2[ihg];
+          if constexpr (!SameA) s_t2[tx][y] = a1[ihg];
+        } else {
+          s_t1[tx][y] = static_cast<T>(0);
+          if constexpr (!SameA) s_t2[tx][y] = static_cast<T>(0);
+        }
+      }
+      __syncthreads();
+      // Sweep tile (bg, bh) coalesced: rows g = g0 + tx, cols h = h0 + y (covers both (g,h) and (h,g)).
+      const i64 g = g0 + tx;
+      if (g < nmu64) {
+        for (int y = ty; y < 32; y += 8) {
+          const i64 h = h0 + y;
+          if (h < nmu64) {
+            const i64 igh = g + nmu64 * h;
+            const double a1_gh = static_cast<double>(a1[igh]);
+            const double a2_hg = static_cast<double>(s_t1[y][tx]);
+            double prod;
+            if constexpr (SameA) {
+              prod = 2.0 * a1_gh * a2_hg;
+            } else {
+              const double a2_gh = static_cast<double>(a2[igh]);
+              const double a1_hg = static_cast<double>(s_t2[y][tx]);
+              prod = a1_gh * a2_hg + a1_hg * a2_gh;
+            }
+            if constexpr (HasGo) prod *= static_cast<double>(go[igh]);
+            acc += prod;
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  smem[threadIdx.x] = acc;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (threadIdx.x < s) smem[threadIdx.x] += smem[threadIdx.x + s];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) d_acc[blockIdx.x] += coef * smem[0];
+}
+
+template <class T, bool SameA, bool HasGo>
+__global__ LDFT_HIP_BOUNDS(256) void thc_accum_go_a1_a2_cplx_tiled_kernel(
+    int nmu, const T* __restrict__ go_re, const T* __restrict__ go_im, const T* __restrict__ a1_re,
+    const T* __restrict__ a1_im, const T* __restrict__ a2_re, const T* __restrict__ a2_im, double coef_re,
+    double coef_im, double* __restrict__ d_acc) {
+  constexpr int kTile = std::is_same_v<T, float> ? 32 : 16;
+  constexpr int kYStep = 256 / kTile;
+  __shared__ T s_a1r[kTile][kTile + 1];
+  __shared__ T s_a1i[kTile][kTile + 1];
+  __shared__ T s_a2r[SameA ? 1 : kTile][SameA ? 1 : (kTile + 1)];
+  __shared__ T s_a2i[SameA ? 1 : kTile][SameA ? 1 : (kTile + 1)];
+  __shared__ double smem[256];
+
+  const int tx = threadIdx.x & (kTile - 1);
+  const int ty = threadIdx.x / kTile;
+  const i64 nmu64 = nmu;
+  const i64 nb = (nmu64 + kTile - 1) / kTile;
+  const i64 ntiles = (nb * (nb + 1)) / 2;
+  double acc = 0.0;
+
+  for (i64 t = blockIdx.x; t < ntiles; t += gridDim.x) {
+    i64 bg = 0, bh = 0;
+    decode_upper_tri_tile(t, bg, bh);
+    const i64 g0 = bg * kTile;
+    const i64 h0 = bh * kTile;
+
+    if (bg == bh) {
+      const i64 g = g0 + tx;
+      for (int y = ty; y < kTile; y += kYStep) {
+        const i64 h = g0 + y;
+        if (g < nmu64 && h < nmu64) {
+          const i64 idx = g + nmu64 * h;
+          if constexpr (SameA) {
+            s_a1r[tx][y] = a1_re[idx];
+            s_a1i[tx][y] = a1_im[idx];
+          } else {
+            s_a2r[tx][y] = a2_re[idx];
+            s_a2i[tx][y] = a2_im[idx];
+          }
+        } else {
+          if constexpr (SameA) {
+            s_a1r[tx][y] = static_cast<T>(0);
+            s_a1i[tx][y] = static_cast<T>(0);
+          } else {
+            s_a2r[tx][y] = static_cast<T>(0);
+            s_a2i[tx][y] = static_cast<T>(0);
+          }
+        }
+      }
+      __syncthreads();
+      if (g < nmu64) {
+        for (int y = ty; y < kTile; y += kYStep) {
+          const i64 h = g0 + y;
+          if (h < nmu64) {
+            const i64 idx = g + nmu64 * h;
+            const double a1r = static_cast<double>(a1_re[idx]);
+            const double a1i = static_cast<double>(a1_im[idx]);
+            double a2r, a2i;
+            if constexpr (SameA) {
+              a2r = static_cast<double>(s_a1r[y][tx]);
+              a2i = static_cast<double>(s_a1i[y][tx]);
+            } else {
+              a2r = static_cast<double>(s_a2r[y][tx]);
+              a2i = static_cast<double>(s_a2i[y][tx]);
+            }
+            const double p_re = a1r * a2r - a1i * a2i;
+            const double p_im = a1r * a2i + a1i * a2r;
+            if constexpr (HasGo) {
+              const double gor = static_cast<double>(go_re[idx]);
+              const double goi = static_cast<double>(go_im[idx]);
+              const double s_re = gor * p_re - goi * p_im;
+              const double s_im = gor * p_im + goi * p_re;
+              acc += coef_re * s_re - coef_im * s_im;
+            } else {
+              acc += coef_re * p_re - coef_im * p_im;
+            }
+          }
+        }
+      }
+      __syncthreads();
+    } else {
+      const i64 r = h0 + tx;
+      for (int y = ty; y < kTile; y += kYStep) {
+        const i64 c = g0 + y;
+        if (r < nmu64 && c < nmu64) {
+          const i64 ihg = r + nmu64 * c;
+          s_a1r[tx][y] = a1_re[ihg];
+          s_a1i[tx][y] = a1_im[ihg];
+          if constexpr (!SameA) {
+            s_a2r[tx][y] = a2_re[ihg];
+            s_a2i[tx][y] = a2_im[ihg];
+          }
+        } else {
+          s_a1r[tx][y] = static_cast<T>(0);
+          s_a1i[tx][y] = static_cast<T>(0);
+          if constexpr (!SameA) {
+            s_a2r[tx][y] = static_cast<T>(0);
+            s_a2i[tx][y] = static_cast<T>(0);
+          }
+        }
+      }
+      __syncthreads();
+      const i64 g = g0 + tx;
+      if (g < nmu64) {
+        for (int y = ty; y < kTile; y += kYStep) {
+          const i64 h = h0 + y;
+          if (h < nmu64) {
+            const i64 igh = g + nmu64 * h;
+            const double a1r_gh = static_cast<double>(a1_re[igh]);
+            const double a1i_gh = static_cast<double>(a1_im[igh]);
+            const double a1r_hg = static_cast<double>(s_a1r[y][tx]);
+            const double a1i_hg = static_cast<double>(s_a1i[y][tx]);
+            double p_re, p_im;
+            if constexpr (SameA) {
+              p_re = 2.0 * (a1r_gh * a1r_hg - a1i_gh * a1i_hg);
+              p_im = 2.0 * (a1r_gh * a1i_hg + a1i_gh * a1r_hg);
+            } else {
+              const double a2r_gh = static_cast<double>(a2_re[igh]);
+              const double a2i_gh = static_cast<double>(a2_im[igh]);
+              const double a2r_hg = static_cast<double>(s_a2r[y][tx]);
+              const double a2i_hg = static_cast<double>(s_a2i[y][tx]);
+              p_re = (a1r_gh * a2r_hg - a1i_gh * a2i_hg) + (a1r_hg * a2r_gh - a1i_hg * a2i_gh);
+              p_im = (a1r_gh * a2i_hg + a1i_gh * a2r_hg) + (a1r_hg * a2i_gh + a1i_hg * a2r_gh);
+            }
+            if constexpr (HasGo) {
+              const double gor = static_cast<double>(go_re[igh]);
+              const double goi = static_cast<double>(go_im[igh]);
+              const double s_re = gor * p_re - goi * p_im;
+              const double s_im = gor * p_im + goi * p_re;
+              acc += coef_re * s_re - coef_im * s_im;
+            } else {
+              acc += coef_re * p_re - coef_im * p_im;
+            }
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  smem[threadIdx.x] = acc;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (threadIdx.x < s) smem[threadIdx.x] += smem[threadIdx.x + s];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) d_acc[blockIdx.x] += smem[0];
+}
+
+// Batched Stage 2 coalesced 32x32 upper-triangle reduction with register-cached Z_lr across all bp matrices:
+//   d_acc[block] += sum_{pl=0}^{bp-1} d_sc[pl] * sum_{g, h} Z_lr[g, h] * S[pl, g, h] * S[pl, h, g].
+template <class T>
+__global__ LDFT_HIP_BOUNDS(256) void thc_stage2_accum_s_z_kernel(
+    int nmu, int bp, const double* __restrict__ d_z_lr_f64, const T* __restrict__ d_s_batch,
+    const double* __restrict__ d_sc, double* __restrict__ d_acc) {
+  __shared__ T s_t[32][33];
+  __shared__ double smem[256];
+
+  const int tx = threadIdx.x & 31;
+  const int ty = threadIdx.x >> 5;
+  const i64 nmu64 = nmu;
+  const i64 nmu2 = nmu64 * nmu64;
+  const i64 nb = (nmu64 + 31) / 32;
+  const i64 ntiles = (nb * (nb + 1)) / 2;
+  double acc = 0.0;
+
+  for (i64 t = blockIdx.x; t < ntiles; t += gridDim.x) {
+    i64 bg = 0, bh = 0;
+    decode_upper_tri_tile(t, bg, bh);
+    const i64 g0 = bg * 32;
+    const i64 h0 = bh * 32;
+    const i64 g = g0 + tx;
+
+    // Load Z_lr[g, h] ONCE per 32x32 tile into 4 registers and reuse across all bp matrices!
+    double z_reg[4];
+    const double sym_mult = (bg == bh) ? 1.0 : 2.0;
+    for (int k = 0; k < 4; ++k) {
+      const i64 h = h0 + ty + 8 * k;
+      z_reg[k] = (g < nmu64 && h < nmu64) ? (sym_mult * d_z_lr_f64[g + nmu64 * h]) : 0.0;
+    }
+
+    for (int pl = 0; pl < bp; ++pl) {
+      const T* s_pl = d_s_batch + static_cast<i64>(pl) * nmu2;
+      const double sc_pl = d_sc[pl];
+      if (bg == bh) {
+        for (int k = 0; k < 4; ++k) {
+          const int y = ty + 8 * k;
+          const i64 h = g0 + y;
+          s_t[tx][y] = (g < nmu64 && h < nmu64) ? s_pl[g + nmu64 * h] : static_cast<T>(0);
+        }
+        __syncthreads();
+        if (g < nmu64) {
+          for (int k = 0; k < 4; ++k) {
+            const int y = ty + 8 * k;
+            const i64 h = g0 + y;
+            if (h < nmu64) {
+              const i64 idx = g + nmu64 * h;
+              acc += sc_pl * z_reg[k] * static_cast<double>(s_pl[idx]) * static_cast<double>(s_t[y][tx]);
+            }
+          }
+        }
+        __syncthreads();
+      } else {
+        const i64 r = h0 + tx;
+        for (int k = 0; k < 4; ++k) {
+          const int y = ty + 8 * k;
+          const i64 c = g0 + y;
+          s_t[tx][y] = (r < nmu64 && c < nmu64) ? s_pl[r + nmu64 * c] : static_cast<T>(0);
+        }
+        __syncthreads();
+        if (g < nmu64) {
+          for (int k = 0; k < 4; ++k) {
+            const int y = ty + 8 * k;
+            const i64 h = h0 + y;
+            if (h < nmu64) {
+              const i64 igh = g + nmu64 * h;
+              acc += sc_pl * z_reg[k] * static_cast<double>(s_pl[igh]) * static_cast<double>(s_t[y][tx]);
+            }
+          }
+        }
+        __syncthreads();
+      }
+    }
+  }
+
+  smem[threadIdx.x] = acc;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (threadIdx.x < s) smem[threadIdx.x] += smem[threadIdx.x + s];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) d_acc[blockIdx.x] += smem[0];
+}
+
+inline double sum_device_acc(Device& dev, const double* d_acc, int nblocks = kRedBlocks) {
+  std::array<double, kRedBlocks> h_acc{};
+  dev.download(h_acc.data(), d_acc, static_cast<std::size_t>(nblocks) * sizeof(double));
+  double total = 0.0;
+  for (int b = 0; b < nblocks; ++b) total += h_acc[b];
+  return total;
 }
 
 // Stage 2: O(R_tot N_o N_mu (N_v + N_mu)) = O(N^4) AC-SOSEX / AXK Piece 2 (ZERO tau-grid, O(b_p N_mu^2) VRAM).
@@ -2207,13 +2811,13 @@ inline double thc_stage2_piece2_channel(Device& dev, int nmu, const double* d_z_
   const std::size_t reserve = std::is_same_v<T, float> ? (96ULL << 20) : (192ULL << 20);
   const std::size_t usable = avail > reserve ? (avail - reserve) : (avail / 2);
 
-  // Tile active modes b_p so S [b_p x nmu x nmu] fits in <= min(256 MiB, usable / 2).
-  const std::size_t s_budget = std::min<std::size_t>(usable / 2, 256ULL << 20);
+  // Tile active modes b_p so S [b_p x nmu x nmu] fits in <= min(512 MiB, usable / 2).
+  const std::size_t s_budget = std::min<std::size_t>(usable / 2, 512ULL << 20);
   const std::size_t s_one = static_cast<std::size_t>(nmu2) * sizeof(T);
   const int bp_max = std::min(r_own, std::max(1, static_cast<int>(s_budget / std::max<std::size_t>(s_one, 1))));
 
-  // Tile occupied orbitals ib so D [nmu x ib*bp], Y [nmu x ib*bp], Btilde [nv x ib*bp] fit in <= min(128 MiB, usable/3).
-  const std::size_t work_budget = std::min<std::size_t>(usable / 3, 128ULL << 20);
+  // Tile occupied orbitals ib so D [nmu x ib*bp], Y [nmu x ib*bp], Btilde [nv x ib*bp] fit in <= min(192 MiB, usable/3).
+  const std::size_t work_budget = std::min<std::size_t>(usable / 3, 192ULL << 20);
   const std::size_t per_i = static_cast<std::size_t>(bp_max) * static_cast<std::size_t>(2 * nmu + nvirt) * sizeof(T);
   const int ib_max = std::min(nocc, std::max(1, static_cast<int>(work_budget / std::max<std::size_t>(per_i, 1))));
 
@@ -2224,9 +2828,9 @@ inline double thc_stage2_piece2_channel(Device& dev, int nmu, const double* d_z_
   T* d_Y = ar.alloc<T>(static_cast<i64>(nmu) * ib_max * bp_max);
   double* d_w2 = ar.alloc<double>(bp_max);
   double* d_sc = ar.alloc<double>(bp_max);
+  double* d_acc = ar.alloc_zero<double>(kRedBlocks);
 
   std::vector<double> h_w2(bp_max), h_sc(bp_max);
-  double e_p2 = 0.0;
 
   for (int p0 = p_beg; p0 < p_end; p0 += bp_max) {
     const int bp = std::min(bp_max, p_end - p0);
@@ -2287,20 +2891,11 @@ inline double thc_stage2_piece2_channel(Device& dev, int nmu, const double* d_z_
                             nmu2, bp);
     }
 
-    // 6. FP64 reduction: -spin_factor * sum_{pl, g, h} (w_m / 2pi) * Z_lr[g, h] * S[pl, g, h] * S[pl, h, g]
-    const i64 red_tot = static_cast<i64>(bp) * nmu2;
-    const auto s = reduce_sum<1>(dev, red_tot, [=] __device__(i64 idx, double* acc) {
-      const i64 pl = idx / nmu2;
-      const i64 rem = idx - pl * nmu2;
-      const i64 g = rem % nmu;
-      const i64 h = rem / nmu;
-      const double s_gh = static_cast<double>(d_S[pl * nmu2 + g + static_cast<i64>(nmu) * h]);
-      const double s_hg = static_cast<double>(d_S[pl * nmu2 + h + static_cast<i64>(nmu) * g]);
-      acc[0] += d_sc[pl] * d_z_lr_f64[g + static_cast<i64>(nmu) * h] * s_gh * s_hg;
-    });
-    e_p2 -= sp.spin_factor * s[0];
+    // 6. Coalesced 32x32 tiled FP64 reduction (zero per-batch host sync!).
+    thc_stage2_accum_s_z_kernel<T><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(nmu, bp, d_z_lr_f64, d_S, d_sc, d_acc);
+    LDFT_CUDA(gpuGetLastError());
   }
-  return e_p2;
+  return -sp.spin_factor * sum_device_acc(dev, d_acc, kRedBlocks);
 }
 
 // Stage 3 (Path A, N_o <= 4): Exact discrete-frequency LR-EX2 Piece 1 in FP64 guaranteeing < 1e-12 Ha
@@ -2377,145 +2972,82 @@ inline double thc_stage3_piece1_exact_small_occ(Device& dev, int nmu, const doub
   return e_p1;
 }
 
-// ============================================================================
-// Atomic-free deterministic 256-block GPU accumulators (zero per-(i, k) host syncs!)
-// ============================================================================
-// Portable across CUDA and AMD ROCm/HIP: uses LDFT_HIP_BOUNDS(256), __shared__ tree reduction,
-// zero warpSize/0xffffffff/__shfl, zero atomicAdd (each block owns d_acc[blockIdx.x]).
-inline constexpr int kRedBlocks = 256;
-inline constexpr int kRedThreads = 256;
-
+// Helper: ensure virtual orbitals are sorted ascending by energy for exact active-virtual GEMM truncation.
+// If sp.h_ev is already non-decreasing (the common case from eigh), returns zero-copy pointers.
 template <class T>
-__global__ LDFT_HIP_BOUNDS(256) void thc_accum_go_a1_a2_real_kernel(
-    int nmu, const T* __restrict__ go, const T* __restrict__ a1, const T* __restrict__ a2, double coef,
-    double* __restrict__ d_acc) {
-  __shared__ double smem[256];
-  const i64 nmu64 = nmu;
-  const i64 nmu2 = nmu64 * nmu64;
-  const i64 tid = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
-  double acc = 0.0;
-  for (i64 idx = tid; idx < nmu2; idx += stride) {
-    const i64 g = idx % nmu64;
-    const i64 h = idx / nmu64;
-    acc += static_cast<double>(go[idx]) * static_cast<double>(a1[idx]) *
-           static_cast<double>(a2[h + nmu64 * g]);
+struct SortedVirtView {
+  const T* d_xv = nullptr;
+  const double* d_ev = nullptr;
+  std::vector<double> h_ev;
+  bool copied = false;
+
+  void init(Device& dev, int nvirt, int nmu, const ThcSpinInput<T>& sp) {
+    h_ev.assign(sp.h_ev, sp.h_ev + nvirt);
+    bool sorted = true;
+    for (int a = 1; a < nvirt; ++a) {
+      if (h_ev[a] < h_ev[a - 1]) {
+        sorted = false;
+        break;
+      }
+    }
+    if (sorted) {
+      d_xv = sp.d_xv;
+      d_ev = sp.d_ev;
+      copied = false;
+      return;
+    }
+    std::vector<int> perm(nvirt);
+    for (int a = 0; a < nvirt; ++a) perm[a] = a;
+    std::sort(perm.begin(), perm.end(), [&](int a, int b) { return sp.h_ev[a] < sp.h_ev[b]; });
+    for (int a = 0; a < nvirt; ++a) h_ev[a] = sp.h_ev[perm[a]];
+    auto& ar = dev.arena();
+    double* ev_s = ar.alloc<double>(nvirt);
+    T* xv_s = ar.alloc<T>(static_cast<i64>(nvirt) * nmu);
+    dev.upload(ev_s, h_ev.data(), static_cast<std::size_t>(nvirt) * sizeof(double));
+    {
+      ArenaScope psc(ar);
+      int* d_perm = ar.alloc<int>(nvirt);
+      dev.upload(d_perm, perm.data(), static_cast<std::size_t>(nvirt) * sizeof(int));
+      const T* src_xv = sp.d_xv;
+      const i64 nv64 = nvirt;
+      parallel_for(dev, nv64 * nmu, [=] __device__(i64 idx) {
+        const int a_new = static_cast<int>(idx % nv64);
+        const i64 g = idx / nv64;
+        xv_s[idx] = src_xv[d_perm[a_new] + nv64 * g];
+      });
+    }
+    d_xv = xv_s;
+    d_ev = ev_s;
+    copied = true;
   }
-  smem[threadIdx.x] = acc;
-  __syncthreads();
-  for (int s = 128; s > 0; s >>= 1) {
-    if (threadIdx.x < s) smem[threadIdx.x] += smem[threadIdx.x + s];
-    __syncthreads();
+};
+
+inline int count_active_virt(const std::vector<double>& h_ev_sorted, double mu_f, double decay_rate, double v_cut) {
+  const int nv = static_cast<int>(h_ev_sorted.size());
+  if (nv <= 0) return 0;
+  if (!(decay_rate > 0.0)) return nv;
+  const double de_lim = -std::log(v_cut) / decay_rate;
+  int lo = 0, hi = nv;
+  while (lo < hi) {
+    const int mid = lo + (hi - lo) / 2;
+    if (h_ev_sorted[mid] - mu_f <= de_lim)
+      lo = mid + 1;
+    else
+      hi = mid;
   }
-  if (threadIdx.x == 0) d_acc[blockIdx.x] += coef * smem[0];
+  return lo;
 }
 
-template <class T>
-__global__ LDFT_HIP_BOUNDS(256) void thc_accum_go_a1_a2_cplx_kernel(
-    int nmu, const T* __restrict__ go_re, const T* __restrict__ go_im, const T* __restrict__ a1_re,
-    const T* __restrict__ a1_im, const T* __restrict__ a2_re, const T* __restrict__ a2_im, double coef_re,
-    double coef_im, double* __restrict__ d_acc) {
-  __shared__ double smem[256];
-  const i64 nmu64 = nmu;
-  const i64 nmu2 = nmu64 * nmu64;
-  const i64 tid = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
-  double acc = 0.0;
-  for (i64 idx = tid; idx < nmu2; idx += stride) {
-    const i64 g = idx % nmu64;
-    const i64 h = idx / nmu64;
-    const i64 hg = h + nmu64 * g;
-    const double gor = static_cast<double>(go_re[idx]);
-    const double goi = static_cast<double>(go_im[idx]);
-    const double a1r = static_cast<double>(a1_re[idx]);
-    const double a1i = static_cast<double>(a1_im[idx]);
-    const double a2r = static_cast<double>(a2_re[hg]);
-    const double a2i = static_cast<double>(a2_im[hg]);
-    const double p_re = a1r * a2r - a1i * a2i;
-    const double p_im = a1r * a2i + a1i * a2r;
-    const double s_re = gor * p_re - goi * p_im;
-    const double s_im = gor * p_im + goi * p_re;
-    acc += coef_re * s_re - coef_im * s_im;
-  }
-  smem[threadIdx.x] = acc;
-  __syncthreads();
-  for (int s = 128; s > 0; s >>= 1) {
-    if (threadIdx.x < s) smem[threadIdx.x] += smem[threadIdx.x + s];
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) d_acc[blockIdx.x] += smem[0];
-}
-
-template <class T>
-__global__ LDFT_HIP_BOUNDS(256) void thc_accum_tr_ab_real_kernel(
-    int nmu, const T* __restrict__ a, const T* __restrict__ b, double coef, double* __restrict__ d_acc) {
-  __shared__ double smem[256];
-  const i64 nmu64 = nmu;
-  const i64 nmu2 = nmu64 * nmu64;
-  const i64 tid = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
-  double acc = 0.0;
-  for (i64 idx = tid; idx < nmu2; idx += stride) {
-    const i64 g = idx % nmu64;
-    const i64 h = idx / nmu64;
-    acc += static_cast<double>(a[idx]) * static_cast<double>(b[h + nmu64 * g]);
-  }
-  smem[threadIdx.x] = acc;
-  __syncthreads();
-  for (int s = 128; s > 0; s >>= 1) {
-    if (threadIdx.x < s) smem[threadIdx.x] += smem[threadIdx.x + s];
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) d_acc[blockIdx.x] += coef * smem[0];
-}
-
-template <class T>
-__global__ LDFT_HIP_BOUNDS(256) void thc_accum_tr_ab_cplx_kernel(
-    int nmu, const T* __restrict__ a_re, const T* __restrict__ a_im, const T* __restrict__ b_re,
-    const T* __restrict__ b_im, double coef_re, double coef_im, double* __restrict__ d_acc) {
-  __shared__ double smem[256];
-  const i64 nmu64 = nmu;
-  const i64 nmu2 = nmu64 * nmu64;
-  const i64 tid = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const i64 stride = static_cast<i64>(gridDim.x) * blockDim.x;
-  double acc = 0.0;
-  for (i64 idx = tid; idx < nmu2; idx += stride) {
-    const i64 g = idx % nmu64;
-    const i64 h = idx / nmu64;
-    const i64 hg = h + nmu64 * g;
-    const double ar = static_cast<double>(a_re[idx]);
-    const double ai = static_cast<double>(a_im[idx]);
-    const double br = static_cast<double>(b_re[hg]);
-    const double bi = static_cast<double>(b_im[hg]);
-    const double t_re = ar * br - ai * bi;
-    const double t_im = ar * bi + ai * br;
-    acc += coef_re * t_re - coef_im * t_im;
-  }
-  smem[threadIdx.x] = acc;
-  __syncthreads();
-  for (int s = 128; s > 0; s >>= 1) {
-    if (threadIdx.x < s) smem[threadIdx.x] += smem[threadIdx.x + s];
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) d_acc[blockIdx.x] += smem[0];
-}
-
-inline double sum_device_acc(Device& dev, const double* d_acc, int nblocks = kRedBlocks) {
-  std::array<double, kRedBlocks> h_acc{};
-  dev.download(h_acc.data(), d_acc, static_cast<std::size_t>(nblocks) * sizeof(double));
-  double total = 0.0;
-  for (int b = 0; b < nblocks; ++b) total += h_acc[b];
-  return total;
-}
-
-// Stage 3 (Path B, N_o > 4): O(N_tau N_o N_v N_mu^2) = O(N^4) 1-occ-explicit virtual-factored LR-EX2 (Piece 1).
+// Stage 3 (Path B, N_o > 4): O(N_tau N_o N_v_act N_mu^2) = O(N^4) 1-occ-explicit virtual-factored LR-EX2 (Piece 1).
 // References: Song & Martinez, JCP 144, 174111 (2016); Lee, Lin & Head-Gordon, JCTC 16, 243 (2020).
-// Hoists U_i = Z_lr @ (diag(X_o[i,:]) X_v^T) outside the tau_k loop and accumulates into a 256-double
-// device block-accumulator (zero per-(i, k) host syncs, strictly O(N^2) VRAM).
+// Hoists U_i = Z_lr @ C_i (factored via Theta_lr when 2*naux < nmu) ONCE per occupied orbital i, applies exact
+// active-virtual energy truncation nv_act(tau_k) + occupied decay screening, and uses coalesced 32x32 tiled
+// upper-triangle FP64 accumulation (zero per-(i, k) host syncs, strictly O(N^2) VRAM).
 template <class T>
-inline double thc_stage3_piece1_laplace(Device& dev, int nmu, const T* d_z_lr, const ThcSpinInput<T>& sp,
-                                        const SpaceTimeGrid& st, int rank, int nrank) {
+inline double thc_stage3_piece1_laplace(Device& dev, int nmu, int naux_lr, const T* d_theta_lr, const T* d_z_lr,
+                                        const ThcSpinInput<T>& sp, const SpaceTimeGrid& st, int rank, int nrank) {
   if (!sp.active() || nmu <= 0) return 0.0;
+  constexpr bool single = std::is_same_v<T, float>;
   const int nocc = sp.nocc;
   const int nvirt = sp.nvirt;
   const int ntau = st.ntau_lap;
@@ -2523,67 +3055,146 @@ inline double thc_stage3_piece1_laplace(Device& dev, int nmu, const T* d_z_lr, c
   auto& ar = dev.arena();
   ArenaScope sc(ar);
 
-  const std::size_t avail = ar.capacity() - ar.used();
-  const std::size_t reserve = std::is_same_v<T, float> ? (96ULL << 20) : (192ULL << 20);
-  const std::size_t usable = avail > reserve ? (avail - reserve) : (avail / 2);
-  const std::size_t go_budget = std::min<std::size_t>(usable / 3, 256ULL << 20);
-  const std::size_t go_one = (static_cast<std::size_t>(nmu2) + static_cast<std::size_t>(nvirt) * nmu) * sizeof(T);
-  const int kb_max = std::min(ntau, std::max(1, static_cast<int>(go_budget / std::max<std::size_t>(go_one, 1))));
+  SortedVirtView<T> sv;
+  sv.init(dev, nvirt, nmu, sp);
+  const double mu_f = sp.mu_f;
+  const double v_cut = single ? 1.0e-9 : 1.0e-16;
+  const double i_cut = single ? 1.0e-13 : 1.0e-22;
 
-  const i64 nv_nmu = static_cast<i64>(nvirt) * nmu;
-  T* d_go_blk = ar.alloc<T>(static_cast<i64>(kb_max) * nmu2);
-  T* d_xv_blk = ar.alloc<T>(static_cast<i64>(kb_max) * nv_nmu);
+  double de_o_max = sp.h_eo[0] - mu_f;
+  for (int i = 1; i < nocc; ++i) de_o_max = std::max(de_o_max, sp.h_eo[i] - mu_f);
+  const double de_v_min = sv.h_ev[0] - mu_f;
+
+  std::vector<int> nv_act(ntau, 0);
+  int nv_max_act = 0;
+  i64 xv_total_elems = 0;
+  for (int k = 0; k < ntau; ++k) {
+    nv_act[k] = count_active_virt(sv.h_ev, mu_f, st.tau_lap[k], v_cut);
+    nv_max_act = std::max(nv_max_act, nv_act[k]);
+    xv_total_elems += static_cast<i64>(nv_act[k]) * nmu;
+  }
+  if (nv_max_act <= 0) return 0.0;
+
+  const bool use_theta = (d_theta_lr != nullptr && naux_lr > 0 && 2 * naux_lr < nmu);
   T* d_tmp_o = ar.alloc<T>(static_cast<i64>(nocc) * nmu);
-  T* d_ci = ar.alloc<T>(static_cast<i64>(nmu) * nvirt);
-  T* d_ui = ar.alloc<T>(static_cast<i64>(nmu) * nvirt);
+  T* d_ci = ar.alloc<T>(static_cast<i64>(nmu) * nv_max_act);
+  T* d_ui = ar.alloc<T>(static_cast<i64>(nmu) * nv_max_act);
+  T* d_mi = use_theta ? ar.alloc<T>(static_cast<i64>(naux_lr) * nv_max_act) : nullptr;
   T* d_ai = ar.alloc<T>(nmu2);
   double* d_acc = ar.alloc_zero<double>(kRedBlocks);
 
+  const std::size_t avail = ar.capacity() - ar.used();
+  const std::size_t reserve = single ? (64ULL << 20) : (128ULL << 20);
+  const std::size_t usable = avail > reserve ? (avail - reserve) : (avail / 2);
+
+  // Precompute compact active-virtual X_v(tau_k) buffers ONCE if they fit in <= min(192 MiB, usable/4).
+  const std::size_t xv_bytes = static_cast<std::size_t>(xv_total_elems) * sizeof(T);
+  const bool cache_xv = (xv_bytes <= std::min<std::size_t>(usable / 4, 192ULL << 20));
+  T* d_xv_all = cache_xv ? ar.alloc<T>(std::max<i64>(xv_total_elems, 1)) : nullptr;
+  T* d_xv_tmp = cache_xv ? nullptr : ar.alloc<T>(static_cast<i64>(nv_max_act) * nmu);
+  std::vector<i64> xv_off(ntau, 0);
+
   const T* d_xo = sp.d_xo;
-  const T* d_xv = sp.d_xv;
+  const T* d_xv_s = sv.d_xv;
   const double* d_eo = sp.d_eo;
-  const double* d_ev = sp.d_ev;
-  const double mu_f = sp.mu_f;
+  const double* d_ev_s = sv.d_ev;
+
+  auto fill_xv_tau = [&](int k, T* dst) {
+    const int nvk = nv_act[k];
+    if (nvk <= 0) return;
+    const double tau_k = st.tau_lap[k];
+    const i64 nvk64 = nvk;
+    const i64 nv64 = nvirt;
+    parallel_for(dev, nvk64 * nmu, [=] __device__(i64 idx) {
+      const int a = static_cast<int>(idx % nvk64);
+      const i64 g = idx / nvk64;
+      const double arg_a = -tau_k * (d_ev_s[a] - mu_f);
+      const double ea = (arg_a < 50.0) ? exp(arg_a) : exp(50.0);
+      dst[idx] = static_cast<T>(static_cast<double>(d_xv_s[a + nv64 * g]) * ea);
+    });
+  };
+  if (cache_xv) {
+    i64 off = 0;
+    for (int k = 0; k < ntau; ++k) {
+      xv_off[k] = off;
+      fill_xv_tau(k, d_xv_all + off);
+      off += static_cast<i64>(nv_act[k]) * nmu;
+    }
+  }
+
+  const std::size_t rem_avail = ar.capacity() - ar.used();
+  const std::size_t rem_usable = rem_avail > reserve ? (rem_avail - reserve) : (rem_avail / 2);
+  const std::size_t go_budget = std::min<std::size_t>(rem_usable * 3 / 5, 1024ULL << 20);
+  const std::size_t go_one = std::max<std::size_t>(static_cast<std::size_t>(nmu2) * sizeof(T), 1ULL);
+  const int kb_max = std::min(ntau, std::max(1, static_cast<int>(go_budget / go_one)));
+  T* d_go_blk = ar.alloc<T>(static_cast<i64>(kb_max) * nmu2);
 
   for (int k0 = 0; k0 < ntau; k0 += kb_max) {
     const int kc = std::min(kb_max, ntau - k0);
+    int nv_blk_max = 0;
     for (int kl = 0; kl < kc; ++kl) {
-      const double tau_k = st.tau_lap[k0 + kl];
-      build_thc_green_real<T>(dev, d_xo, d_eo, nocc, nmu, mu_f, +tau_k, d_tmp_o,
+      const int k = k0 + kl;
+      if (nv_act[k] <= 0) continue;
+      nv_blk_max = std::max(nv_blk_max, nv_act[k]);
+      build_thc_green_real<T>(dev, d_xo, d_eo, nocc, nmu, mu_f, +st.tau_lap[k], d_tmp_o,
                               d_go_blk + static_cast<i64>(kl) * nmu2);
-      T* xv_k = d_xv_blk + static_cast<i64>(kl) * nv_nmu;
-      parallel_for(dev, nv_nmu, [=] __device__(i64 idx) {
-        const int a = static_cast<int>(idx % nvirt);
-        const double arg_a = -tau_k * (d_ev[a] - mu_f);
-        const double ea = (arg_a < 50.0) ? exp(arg_a) : exp(50.0);
-        xv_k[idx] = static_cast<T>(static_cast<double>(d_xv[idx]) * ea);
-      });
     }
+    if (nv_blk_max <= 0) continue;
+
     for (int i = rank; i < nocc; i += nrank) {
-      // C_i[g, a] = X_o[i, g] * X_v[a, g]  (nmu x nvirt)
-      parallel_for(dev, static_cast<i64>(nmu) * nvirt, [=] __device__(i64 idx) {
+      const double de_i = sp.h_eo[i] - mu_f;
+      // Check if any node in [k0, k0 + kc) is non-negligible for occupied orbital i.
+      int nv_i_max = 0;
+      for (int kl = 0; kl < kc; ++kl) {
+        const int k = k0 + kl;
+        if (nv_act[k] <= 0) continue;
+        const double tau_k = st.tau_lap[k];
+        const double bound = std::fabs(st.w_tau[k]) * std::exp(std::min(50.0, tau_k * (de_i + de_o_max - 2.0 * de_v_min)));
+        if (bound >= i_cut) nv_i_max = std::max(nv_i_max, nv_act[k]);
+      }
+      if (nv_i_max <= 0) continue;
+
+      // C_i[g, a] = X_o[i, g] * X_v_s[a, g]  (nmu x nv_i_max)
+      parallel_for(dev, static_cast<i64>(nmu) * nv_i_max, [=] __device__(i64 idx) {
         const int g = static_cast<int>(idx % nmu);
         const int a = static_cast<int>(idx / nmu);
-        d_ci[idx] = d_xo[i + static_cast<i64>(nocc) * g] * d_xv[a + static_cast<i64>(nvirt) * g];
+        d_ci[idx] = d_xo[i + static_cast<i64>(nocc) * g] * d_xv_s[a + static_cast<i64>(nvirt) * g];
       });
-      // U_i = Z_lr @ C_i  (nmu x nvirt), reused across all kc tau nodes!
-      thc_gemm_t<T>(dev, 'N', 'N', nmu, nvirt, nmu, static_cast<T>(1), d_z_lr, nmu, d_ci, nmu, static_cast<T>(0), d_ui,
-                    nmu);
+      // U_i = Z_lr @ C_i  (nmu x nv_i_max), factored via Theta_lr when 2*naux_lr < nmu!
+      if (use_theta) {
+        thc_gemm_t<T>(dev, 'N', 'N', naux_lr, nv_i_max, nmu, static_cast<T>(1), d_theta_lr, naux_lr, d_ci, nmu,
+                      static_cast<T>(0), d_mi, naux_lr);
+        thc_gemm_t<T>(dev, 'T', 'N', nmu, nv_i_max, naux_lr, static_cast<T>(1), d_theta_lr, naux_lr, d_mi, naux_lr,
+                      static_cast<T>(0), d_ui, nmu);
+      } else {
+        thc_gemm_t<T>(dev, 'N', 'N', nmu, nv_i_max, nmu, static_cast<T>(1), d_z_lr, nmu, d_ci, nmu, static_cast<T>(0),
+                      d_ui, nmu);
+      }
 
       for (int kl = 0; kl < kc; ++kl) {
-        const double tau_k = st.tau_lap[k0 + kl];
-        const double w_k = st.w_tau[k0 + kl];
-        const double arg_i = tau_k * (sp.h_eo[i] - mu_f);
+        const int k = k0 + kl;
+        const int nvk = nv_act[k];
+        if (nvk <= 0) continue;
+        const double tau_k = st.tau_lap[k];
+        const double w_k = st.w_tau[k];
+        const double bound = std::fabs(w_k) * std::exp(std::min(50.0, tau_k * (de_i + de_o_max - 2.0 * de_v_min)));
+        if (bound < i_cut) continue;
+        const double arg_i = tau_k * de_i;
         const double exp_i = (arg_i < 50.0) ? std::exp(arg_i) : std::exp(50.0);
-        if (exp_i < 1.0e-30) continue;
-        const T* xv_k = d_xv_blk + static_cast<i64>(kl) * nv_nmu;
-        // A_i(tau_k) = U_i @ X_v_tau  (nmu x nmu)
-        thc_gemm_t<T>(dev, 'N', 'N', nmu, nmu, nvirt, static_cast<T>(1), d_ui, nmu, xv_k, nvirt, static_cast<T>(0),
-                      d_ai, nmu);
+        const T* xv_k = nullptr;
+        if (cache_xv) {
+          xv_k = d_xv_all + xv_off[k];
+        } else {
+          fill_xv_tau(k, d_xv_tmp);
+          xv_k = d_xv_tmp;
+        }
+        // A_i(tau_k) = U_i[:, :nvk] @ X_v_tau[:nvk, :]  (nmu x nmu, K = nvk!)
+        thc_gemm_t<T>(dev, 'N', 'N', nmu, nmu, nvk, static_cast<T>(1), d_ui, nmu, xv_k, nvk, static_cast<T>(0), d_ai,
+                      nmu);
         const T* go_k = d_go_blk + static_cast<i64>(kl) * nmu2;
         const double coef = 0.5 * sp.spin_factor * w_k * exp_i;
-        thc_accum_go_a1_a2_real_kernel<T><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(nmu, go_k, d_ai, d_ai, coef,
-                                                                                        d_acc);
+        thc_accum_go_a1_a2_real_tiled_kernel<T, T, true, true><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(
+            nmu, go_k, d_ai, d_ai, coef, d_acc);
         LDFT_CUDA(gpuGetLastError());
       }
     }
@@ -2601,59 +3212,97 @@ inline RpaResult thc_lr_rpa_xring_typed(const GtoThc& thc, int nspin, const doub
   RpaResult res{};
   Device& dev = thc.dev();
   const int nao = thc.nao();
-  const int nmu = thc.nmu();
   const int naux = thc.naux_lr();
   auto& ar = dev.arena();
 
   ThcSpinInput<T> sp[2];
   const double tb0 = now_sec();
-  for (int s = 0; s < nspin; ++s) {
-    sp[s].nocc = nocc[s];
-    sp[s].nvirt = nvirt[s];
-    sp[s].spin_factor = spin_f[s];
-    sp[s].mu_f = gaps[s].mu_f;
-    sp[s].h_eo = h_eo[s];
-    sp[s].h_ev = h_ev[s];
-    if (nocc[s] <= 0 || nvirt[s] <= 0) continue;
-    double* d_eo = ar.alloc<double>(nocc[s]);
-    double* d_ev = ar.alloc<double>(nvirt[s]);
-    dev.upload(d_eo, h_eo[s], static_cast<std::size_t>(nocc[s]) * sizeof(double));
-    dev.upload(d_ev, h_ev[s], static_cast<std::size_t>(nvirt[s]) * sizeof(double));
-    sp[s].d_eo = d_eo;
-    sp[s].d_ev = d_ev;
+  const bool use_ov = thc.prune_enabled();
+  int nmu = thc.nmu();
+  const T* d_theta = nullptr;
+  const T* d_zlr = nullptr;
+  const double* d_zlr64 = nullptr;
 
-    T* d_xo = ar.alloc<T>(static_cast<i64>(nocc[s]) * nmu);
-    T* d_xv = ar.alloc<T>(static_cast<i64>(nvirt[s]) * nmu);
-    {
-      ArenaScope csc(ar);
-      double* d_co = ar.alloc<double>(static_cast<i64>(nao) * nocc[s]);
-      double* d_cv = ar.alloc<double>(static_cast<i64>(nao) * nvirt[s]);
-      dev.upload(d_co, h_co[s], static_cast<std::size_t>(nao) * nocc[s] * sizeof(double));
-      dev.upload(d_cv, h_cv[s], static_cast<std::size_t>(nao) * nvirt[s] * sizeof(double));
+  if (use_ov) {
+    const OvThcData& ov = thc.build_or_get_ov_thc(nspin, h_co, nocc, h_cv, nvirt, h_eo, h_ev, /*want_full=*/false,
+                                                  /*use_f32=*/std::is_same_v<T, float>);
+    nmu = ov.nmu;
+    for (int s = 0; s < nspin; ++s) {
+      sp[s].nocc = nocc[s];
+      sp[s].nvirt = nvirt[s];
+      sp[s].spin_factor = spin_f[s];
+      sp[s].mu_f = gaps[s].mu_f;
+      sp[s].h_eo = h_eo[s];
+      sp[s].h_ev = h_ev[s];
+      if (nocc[s] <= 0 || nvirt[s] <= 0) continue;
+      double* d_eo = ar.alloc<double>(nocc[s]);
+      double* d_ev = ar.alloc<double>(nvirt[s]);
+      dev.upload(d_eo, h_eo[s], static_cast<std::size_t>(nocc[s]) * sizeof(double));
+      dev.upload(d_ev, h_ev[s], static_cast<std::size_t>(nvirt[s]) * sizeof(double));
+      sp[s].d_eo = d_eo;
+      sp[s].d_ev = d_ev;
       if constexpr (std::is_same_v<T, float>) {
-        thc.eval_mo_f32(d_co, nocc[s], d_xo);
-        thc.eval_mo_f32(d_cv, nvirt[s], d_xv);
+        sp[s].d_xo = ov.d_xo_f32[s];
+        sp[s].d_xv = ov.d_xv_f32[s];
       } else {
-        thc.eval_mo(d_co, nocc[s], d_xo);
-        thc.eval_mo(d_cv, nvirt[s], d_xv);
+        sp[s].d_xo = ov.d_xo[s];
+        sp[s].d_xv = ov.d_xv[s];
       }
     }
-    sp[s].d_xo = d_xo;
-    sp[s].d_xv = d_xv;
+    if constexpr (std::is_same_v<T, float>) {
+      d_theta = ov.d_theta_lr_f32;
+      d_zlr = ov.d_z_lr_f32;
+    } else {
+      d_theta = ov.d_theta_lr;
+      d_zlr = ov.d_z_lr;
+    }
+    d_zlr64 = ov.d_z_lr;
+  } else {
+    for (int s = 0; s < nspin; ++s) {
+      sp[s].nocc = nocc[s];
+      sp[s].nvirt = nvirt[s];
+      sp[s].spin_factor = spin_f[s];
+      sp[s].mu_f = gaps[s].mu_f;
+      sp[s].h_eo = h_eo[s];
+      sp[s].h_ev = h_ev[s];
+      if (nocc[s] <= 0 || nvirt[s] <= 0) continue;
+      double* d_eo = ar.alloc<double>(nocc[s]);
+      double* d_ev = ar.alloc<double>(nvirt[s]);
+      dev.upload(d_eo, h_eo[s], static_cast<std::size_t>(nocc[s]) * sizeof(double));
+      dev.upload(d_ev, h_ev[s], static_cast<std::size_t>(nvirt[s]) * sizeof(double));
+      sp[s].d_eo = d_eo;
+      sp[s].d_ev = d_ev;
+
+      T* d_xo = ar.alloc<T>(static_cast<i64>(nocc[s]) * nmu);
+      T* d_xv = ar.alloc<T>(static_cast<i64>(nvirt[s]) * nmu);
+      {
+        ArenaScope csc(ar);
+        double* d_co = ar.alloc<double>(static_cast<i64>(nao) * nocc[s]);
+        double* d_cv = ar.alloc<double>(static_cast<i64>(nao) * nvirt[s]);
+        dev.upload(d_co, h_co[s], static_cast<std::size_t>(nao) * nocc[s] * sizeof(double));
+        dev.upload(d_cv, h_cv[s], static_cast<std::size_t>(nao) * nvirt[s] * sizeof(double));
+        if constexpr (std::is_same_v<T, float>) {
+          thc.eval_mo_f32(d_co, nocc[s], d_xo);
+          thc.eval_mo_f32(d_cv, nvirt[s], d_xv);
+        } else {
+          thc.eval_mo(d_co, nocc[s], d_xo);
+          thc.eval_mo(d_cv, nvirt[s], d_xv);
+        }
+      }
+      sp[s].d_xo = d_xo;
+      sp[s].d_xv = d_xv;
+    }
+    if constexpr (std::is_same_v<T, float>) {
+      d_theta = thc.d_theta_lr_f32();
+      d_zlr = thc.d_z_lr_f32();
+    } else {
+      d_theta = thc.d_theta_lr();
+      d_zlr = thc.d_z_lr();
+    }
+    d_zlr64 = thc.d_z_lr();
   }
   dev.sync();
   res.t_bia = now_sec() - tb0;
-
-  const T* d_theta = nullptr;
-  const T* d_zlr = nullptr;
-  if constexpr (std::is_same_v<T, float>) {
-    d_theta = thc.d_theta_lr_f32();
-    d_zlr = thc.d_z_lr_f32();
-  } else {
-    d_theta = thc.d_theta_lr();
-    d_zlr = thc.d_z_lr();
-  }
-  const double* d_zlr64 = thc.d_z_lr();
 
   const int nrank = dist ? dist->size : 1;
   std::vector<ThcLowRankFactor<T>> factors(xring_kind > 0 ? nomega : 0);
@@ -2689,10 +3338,11 @@ inline RpaResult thc_lr_rpa_xring_typed(const GtoThc& thc, int nspin, const doub
           if (exact_small_occ) {
             res.ec_xring += thc_stage3_piece1_exact_small_occ(dev, nmu, d_zlr64, sp[s], omegas, weights, nomega);
           } else {
-            res.ec_xring += thc_stage3_piece1_laplace<double>(dev, nmu, d_zlr64, sp[s], st_grid, 0, 1);
+            res.ec_xring +=
+                thc_stage3_piece1_laplace<double>(dev, nmu, naux, d_theta, d_zlr64, sp[s], st_grid, 0, 1);
           }
         } else {
-          res.ec_xring += thc_stage3_piece1_laplace<T>(dev, nmu, d_zlr, sp[s], st_grid, 0, 1);
+          res.ec_xring += thc_stage3_piece1_laplace<T>(dev, nmu, naux, d_theta, d_zlr, sp[s], st_grid, 0, 1);
         }
       }
       res.t_xring += now_sec() - tx0;
@@ -2771,11 +3421,12 @@ inline RpaResult thc_lr_rpa_xring_typed(const GtoThc& thc, int nspin, const doub
               out.ec_xring +=
                   thc_stage3_piece1_exact_small_occ(pool.dev(r), nmu, pool.z_lr_f64[r], rsp[s], omegas, weights, nomega);
           } else {
-            out.ec_xring +=
-                thc_stage3_piece1_laplace<double>(pool.dev(r), nmu, pool.z_lr_f64[r], rsp[s], st_grid, r, nrank);
+            out.ec_xring += thc_stage3_piece1_laplace<double>(pool.dev(r), nmu, naux, pool.theta_lr[r],
+                                                              pool.z_lr_f64[r], rsp[s], st_grid, r, nrank);
           }
         } else {
-          out.ec_xring += thc_stage3_piece1_laplace<T>(pool.dev(r), nmu, pool.z_lr[r], rsp[s], st_grid, r, nrank);
+          out.ec_xring += thc_stage3_piece1_laplace<T>(pool.dev(r), nmu, naux, pool.theta_lr[r], pool.z_lr[r], rsp[s],
+                                                       st_grid, r, nrank);
         }
       }
       t_rank[r] += now_sec() - t0;
@@ -2863,10 +3514,12 @@ inline RpaResult thc_lr_rpa_xring_impl(const GtoThc& thc, int nspin, const doubl
 //   U1_i = Z_sr @ C_i and U2_i = Z_comb @ C_i hoisted outside the contour loop and zero per-(i, k) host syncs!
 
 // Direct O(N_t N_mu^3) slice [n0, n1) for `sr_cross` OS-MP2 and same-spin direct terms (sync-free!).
-template <class T>
+// When SameZ == true, evaluates single-core Tr(P Z P Z) scaled by `sign` (+1 for Z_full, -1 for Z_lr)
+// using 1 GEMM per node instead of 2, and optionally skips OS accumulation when exact DF OS-MP2 is used.
+template <class T, bool SameZ = false>
 inline void thc_sr_cross_direct_slice(Device& dev, int nmu, const T* d_z_sr, const T* d_z_comb,
                                       const ThcSpinInput<T>* sp, int nspin, const Sigma2LaplaceRule& rule, int n0,
-                                      int n1, RpaResult& res) {
+                                      int n1, RpaResult& res, double sign = 1.0, bool skip_os = false) {
   if (n0 >= n1 || nmu <= 0) return;
   const int n_real = static_cast<int>(rule.real_nodes.size());
   const bool need_cplx = (n1 > n_real);
@@ -2887,9 +3540,9 @@ inline void thc_sr_cross_direct_slice(Device& dev, int nmu, const T* d_z_sr, con
   T* d_gv = ar.alloc<T>(static_cast<i64>(cmult) * nmu2);
   T* d_P = ar.alloc<T>(static_cast<i64>(cmult) * nmu2);
   T* d_A0 = ar.alloc<T>(static_cast<i64>(cmult) * nmu2);
-  T* d_B0 = ar.alloc<T>(static_cast<i64>(cmult) * nmu2);
-  T* d_A1 = uks_both ? ar.alloc<T>(static_cast<i64>(cmult) * nmu2) : nullptr;
-  T* d_B1 = uks_both ? ar.alloc<T>(static_cast<i64>(cmult) * nmu2) : nullptr;
+  T* d_B0 = SameZ ? nullptr : ar.alloc<T>(static_cast<i64>(cmult) * nmu2);
+  T* d_A1 = (uks_both && !skip_os) ? ar.alloc<T>(static_cast<i64>(cmult) * nmu2) : nullptr;
+  T* d_B1 = (!SameZ && uks_both && !skip_os) ? ar.alloc<T>(static_cast<i64>(cmult) * nmu2) : nullptr;
   double* d_acc_os = ar.alloc_zero<double>(kRedBlocks);
   double* d_acc_ss_d = ar.alloc_zero<double>(kRedBlocks);
 
@@ -2897,36 +3550,48 @@ inline void thc_sr_cross_direct_slice(Device& dev, int nmu, const T* d_z_sr, con
   for (int idx = n0; idx < n1; ++idx) {
     if (idx < n_real) {
       const auto& rn = rule.real_nodes[idx];
+      const double rw = sign * rn.w;
       for (int s = 0; s < nspin; ++s) {
         if (!sp[s].active()) continue;
-        T* A_s = (s == 0 || !uks_both) ? d_A0 : d_A1;
-        T* B_s = (s == 0 || !uks_both) ? d_B0 : d_B1;
+        T* A_s = (s == 0 || !d_A1) ? d_A0 : d_A1;
+        T* B_s = SameZ ? A_s : ((s == 0 || !d_B1) ? d_B0 : d_B1);
         build_thc_green_real<T>(dev, sp[s].d_xo, sp[s].d_eo, sp[s].nocc, nmu, sp[s].mu_f, +rn.t, d_tmp_a, d_go);
         build_thc_green_real<T>(dev, sp[s].d_xv, sp[s].d_ev, sp[s].nvirt, nmu, sp[s].mu_f, -rn.t, d_tmp_a, d_gv);
         parallel_for(dev, nmu2, [=] __device__(i64 q) { d_P[q] = d_go[q] * d_gv[q]; });
         thc_gemm_t<T>(dev, 'N', 'N', nmu, nmu, nmu, static_cast<T>(1), d_z_sr, nmu, d_P, nmu, static_cast<T>(0), A_s,
                       nmu);
-        thc_gemm_t<T>(dev, 'N', 'N', nmu, nmu, nmu, static_cast<T>(1), d_z_comb, nmu, d_P, nmu, static_cast<T>(0), B_s,
-                      nmu);
+        if constexpr (!SameZ) {
+          thc_gemm_t<T>(dev, 'N', 'N', nmu, nmu, nmu, static_cast<T>(1), d_z_comb, nmu, d_P, nmu, static_cast<T>(0),
+                        B_s, nmu);
+        }
 
         if (rks_closed) {
-          thc_accum_tr_ab_real_kernel<T><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(nmu, A_s, B_s, -rn.w, d_acc_os);
+          thc_accum_go_a1_a2_real_tiled_kernel<T, T, SameZ, false><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(
+              nmu, nullptr, A_s, B_s, -rw, d_acc_os);
           LDFT_CUDA(gpuGetLastError());
         } else {
-          const double ss_w = (nspin == 1) ? (-0.5 * sp[0].spin_factor * rn.w) : (-0.5 * rn.w);
-          thc_accum_tr_ab_real_kernel<T><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(nmu, A_s, B_s, ss_w, d_acc_ss_d);
+          const double ss_w = (nspin == 1) ? (-0.5 * sp[0].spin_factor * rw) : (-0.5 * rw);
+          thc_accum_go_a1_a2_real_tiled_kernel<T, T, SameZ, false><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(
+              nmu, nullptr, A_s, B_s, ss_w, d_acc_ss_d);
           LDFT_CUDA(gpuGetLastError());
         }
       }
-      if (uks_both) {
-        thc_accum_tr_ab_real_kernel<T><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(nmu, d_A0, d_B1, -0.5 * rn.w,
-                                                                                     d_acc_os);
-        thc_accum_tr_ab_real_kernel<T><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(nmu, d_B0, d_A1, -0.5 * rn.w,
-                                                                                     d_acc_os);
+      if (uks_both && !skip_os) {
+        if constexpr (SameZ) {
+          thc_accum_go_a1_a2_real_tiled_kernel<T, T, false, false><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(
+              nmu, nullptr, d_A0, d_A1, -rw, d_acc_os);
+        } else {
+          thc_accum_go_a1_a2_real_tiled_kernel<T, T, false, false><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(
+              nmu, nullptr, d_A0, d_B1, -0.5 * rw, d_acc_os);
+          thc_accum_go_a1_a2_real_tiled_kernel<T, T, false, false><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(
+              nmu, nullptr, d_B0, d_A1, -0.5 * rw, d_acc_os);
+        }
         LDFT_CUDA(gpuGetLastError());
       }
     } else {
       const auto& cp = rule.complex_pairs[idx - n_real];
+      const double re_c = sign * cp.re_c;
+      const double im_c = sign * cp.im_c;
       T* d_gor = d_go;
       T* d_goi = d_go + nmu2;
       T* d_gvr = d_gv;
@@ -2936,8 +3601,8 @@ inline void thc_sr_cross_direct_slice(Device& dev, int nmu, const T* d_z_sr, con
 
       for (int s = 0; s < nspin; ++s) {
         if (!sp[s].active()) continue;
-        T* A_s = (s == 0 || !uks_both) ? d_A0 : d_A1;
-        T* B_s = (s == 0 || !uks_both) ? d_B0 : d_B1;
+        T* A_s = (s == 0 || !d_A1) ? d_A0 : d_A1;
+        T* B_s = SameZ ? A_s : ((s == 0 || !d_B1) ? d_B0 : d_B1);
         T* Ar = A_s;
         T* Ai = A_s + nmu2;
         T* Br = B_s;
@@ -2954,36 +3619,42 @@ inline void thc_sr_cross_direct_slice(Device& dev, int nmu, const T* d_z_sr, con
           d_Pr[q] = static_cast<T>(gor * gvr - goi * gvi);
           d_Pi[q] = static_cast<T>(gor * gvi + goi * gvr);
         });
-        // ONE GEMM each for [A_re, A_im] = Z_sr @ [P_re, P_im] and [B_re, B_im] = Z_comb @ [P_re, P_im].
         thc_gemm_t<T>(dev, 'N', 'N', nmu, 2 * nmu, nmu, static_cast<T>(1), d_z_sr, nmu, d_P, nmu, static_cast<T>(0),
                       A_s, nmu);
-        thc_gemm_t<T>(dev, 'N', 'N', nmu, 2 * nmu, nmu, static_cast<T>(1), d_z_comb, nmu, d_P, nmu, static_cast<T>(0),
-                      B_s, nmu);
+        if constexpr (!SameZ) {
+          thc_gemm_t<T>(dev, 'N', 'N', nmu, 2 * nmu, nmu, static_cast<T>(1), d_z_comb, nmu, d_P, nmu, static_cast<T>(0),
+                        B_s, nmu);
+        }
 
         if (rks_closed) {
-          thc_accum_tr_ab_cplx_kernel<T><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(nmu, Ar, Ai, Br, Bi, -cp.re_c,
-                                                                                       -cp.im_c, d_acc_os);
+          thc_accum_go_a1_a2_cplx_tiled_kernel<T, SameZ, false><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(
+              nmu, nullptr, nullptr, Ar, Ai, Br, Bi, -re_c, -im_c, d_acc_os);
           LDFT_CUDA(gpuGetLastError());
         } else {
           const double fac = (nspin == 1) ? (-0.5 * sp[0].spin_factor) : -0.5;
-          thc_accum_tr_ab_cplx_kernel<T><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(
-              nmu, Ar, Ai, Br, Bi, fac * cp.re_c, fac * cp.im_c, d_acc_ss_d);
+          thc_accum_go_a1_a2_cplx_tiled_kernel<T, SameZ, false><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(
+              nmu, nullptr, nullptr, Ar, Ai, Br, Bi, fac * re_c, fac * im_c, d_acc_ss_d);
           LDFT_CUDA(gpuGetLastError());
         }
       }
-      if (uks_both) {
+      if (uks_both && !skip_os) {
         const T* A0r = d_A0;
         const T* A0i = d_A0 + nmu2;
-        const T* B0r = d_B0;
-        const T* B0i = d_B0 + nmu2;
         const T* A1r = d_A1;
         const T* A1i = d_A1 + nmu2;
-        const T* B1r = d_B1;
-        const T* B1i = d_B1 + nmu2;
-        thc_accum_tr_ab_cplx_kernel<T><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(
-            nmu, A0r, A0i, B1r, B1i, -0.5 * cp.re_c, -0.5 * cp.im_c, d_acc_os);
-        thc_accum_tr_ab_cplx_kernel<T><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(
-            nmu, B0r, B0i, A1r, A1i, -0.5 * cp.re_c, -0.5 * cp.im_c, d_acc_os);
+        if constexpr (SameZ) {
+          thc_accum_go_a1_a2_cplx_tiled_kernel<T, false, false><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(
+              nmu, nullptr, nullptr, A0r, A0i, A1r, A1i, -re_c, -im_c, d_acc_os);
+        } else {
+          const T* B0r = d_B0;
+          const T* B0i = d_B0 + nmu2;
+          const T* B1r = d_B1;
+          const T* B1i = d_B1 + nmu2;
+          thc_accum_go_a1_a2_cplx_tiled_kernel<T, false, false><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(
+              nmu, nullptr, nullptr, A0r, A0i, B1r, B1i, -0.5 * re_c, -0.5 * im_c, d_acc_os);
+          thc_accum_go_a1_a2_cplx_tiled_kernel<T, false, false><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(
+              nmu, nullptr, nullptr, B0r, B0i, A1r, A1i, -0.5 * re_c, -0.5 * im_c, d_acc_os);
+        }
         LDFT_CUDA(gpuGetLastError());
       }
     }
@@ -2991,115 +3662,51 @@ inline void thc_sr_cross_direct_slice(Device& dev, int nmu, const T* d_z_sr, con
 
   if (rks_closed) {
     const double d_val = sum_device_acc(dev, d_acc_os, kRedBlocks);
-    res.ec_os_mp2 += d_val;
+    if (!skip_os) res.ec_os_mp2 += d_val;
     res.ec_ss_mp2 += d_val;
   } else {
-    if (uks_both) res.ec_os_mp2 += sum_device_acc(dev, d_acc_os, kRedBlocks);
+    if (uks_both && !skip_os) res.ec_os_mp2 += sum_device_acc(dev, d_acc_os, kRedBlocks);
     res.ec_ss_mp2 += sum_device_acc(dev, d_acc_ss_d, kRedBlocks);
   }
   res.t_gemm += now_sec() - tg0;
 }
 
-template <class T>
-inline void thc_sr_ss_x_build_u_occ(Device& dev, int nmu, int nocc, int nvirt, int i, const T* d_xo, const T* d_xv,
-                                    const T* d_z_sr, const T* d_z_comb, T* d_ci, T* d_u1, T* d_u2) {
-  parallel_for(dev, static_cast<i64>(nmu) * nvirt, [=] __device__(i64 idx) {
+template <class T, bool SameZ = false>
+inline void thc_sr_ss_x_build_u_occ(Device& dev, int nmu, int nocc, int nv_ld, int nv_use, int i, const T* d_xo,
+                                    const T* d_xv, const T* d_z_sr, const T* d_z_comb, int naux, const T* d_theta,
+                                    T* d_ci, T* d_mi, T* d_u1, T* d_u2) {
+  parallel_for(dev, static_cast<i64>(nmu) * nv_use, [=] __device__(i64 idx) {
     const int g = static_cast<int>(idx % nmu);
     const int a = static_cast<int>(idx / nmu);
-    d_ci[idx] = d_xo[i + static_cast<i64>(nocc) * g] * d_xv[a + static_cast<i64>(nvirt) * g];
+    d_ci[idx] = d_xo[i + static_cast<i64>(nocc) * g] * d_xv[a + static_cast<i64>(nv_ld) * g];
   });
-  thc_gemm_t<T>(dev, 'N', 'N', nmu, nvirt, nmu, static_cast<T>(1), d_z_sr, nmu, d_ci, nmu, static_cast<T>(0), d_u1,
-                nmu);
-  thc_gemm_t<T>(dev, 'N', 'N', nmu, nvirt, nmu, static_cast<T>(1), d_z_comb, nmu, d_ci, nmu, static_cast<T>(0), d_u2,
-                nmu);
-}
-
-template <class T>
-inline void thc_sr_ss_x_eval_real_nodes(Device& dev, int nmu, int nvirt, double de_i, double mu_f, double ss_pref,
-                                        const T* d_xv, const double* d_ev, const T* d_u1, const T* d_u2,
-                                        const T* d_go_blk, const Sigma2LaplaceRule& rule, int k0, int kc, T* d_xv_t,
-                                        T* d_a1, T* d_a2, double* d_acc) {
-  const i64 nmu2 = static_cast<i64>(nmu) * nmu;
-  const i64 nv_nmu = static_cast<i64>(nvirt) * nmu;
-  for (int kl = 0; kl < kc; ++kl) {
-    const auto& rn = rule.real_nodes[k0 + kl];
-    const double t_k = rn.t;
-    const double arg_i = t_k * de_i;
-    const double exp_i = (arg_i < 50.0) ? std::exp(arg_i) : std::exp(50.0);
-    if (exp_i < 1.0e-30) continue;
-    parallel_for(dev, nv_nmu, [=] __device__(i64 idx) {
-      const int a = static_cast<int>(idx % nvirt);
-      const double arg_a = -t_k * (d_ev[a] - mu_f);
-      const double ea = (arg_a < 50.0) ? exp(arg_a) : exp(50.0);
-      d_xv_t[idx] = static_cast<T>(static_cast<double>(d_xv[idx]) * ea);
-    });
-    thc_gemm_t<T>(dev, 'N', 'N', nmu, nmu, nvirt, static_cast<T>(1), d_u1, nmu, d_xv_t, nvirt, static_cast<T>(0), d_a1,
+  if constexpr (SameZ) {
+    if (d_theta && d_mi && naux > 0 && 2 * naux < nmu) {
+      thc_gemm_t<T>(dev, 'N', 'N', naux, nv_use, nmu, static_cast<T>(1), d_theta, naux, d_ci, nmu, static_cast<T>(0),
+                    d_mi, naux);
+      thc_gemm_t<T>(dev, 'T', 'N', nmu, nv_use, naux, static_cast<T>(1), d_theta, naux, d_mi, naux, static_cast<T>(0),
+                    d_u1, nmu);
+    } else {
+      thc_gemm_t<T>(dev, 'N', 'N', nmu, nv_use, nmu, static_cast<T>(1), d_z_sr, nmu, d_ci, nmu, static_cast<T>(0), d_u1,
+                    nmu);
+    }
+  } else {
+    thc_gemm_t<T>(dev, 'N', 'N', nmu, nv_use, nmu, static_cast<T>(1), d_z_sr, nmu, d_ci, nmu, static_cast<T>(0), d_u1,
                   nmu);
-    thc_gemm_t<T>(dev, 'N', 'N', nmu, nmu, nvirt, static_cast<T>(1), d_u2, nmu, d_xv_t, nvirt, static_cast<T>(0), d_a2,
+    thc_gemm_t<T>(dev, 'N', 'N', nmu, nv_use, nmu, static_cast<T>(1), d_z_comb, nmu, d_ci, nmu, static_cast<T>(0), d_u2,
                   nmu);
-    const T* go_k = d_go_blk + static_cast<i64>(kl) * nmu2;
-    thc_accum_go_a1_a2_real_kernel<T><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(nmu, go_k, d_a1, d_a2,
-                                                                                    ss_pref * rn.w * exp_i, d_acc);
-    LDFT_CUDA(gpuGetLastError());
   }
 }
 
-template <class T>
-inline void thc_sr_ss_x_eval_cplx_nodes(Device& dev, int nmu, int nvirt, double de_i, double mu_f, double ss_pref,
-                                        const T* d_xv, const double* d_ev, const T* d_u1, const T* d_u2,
-                                        const T* d_go_cplx_blk, const Sigma2LaplaceRule& rule, int p0, int kp,
-                                        T* d_xv_cplx, T* d_a1_cplx, T* d_a2_cplx, double* d_acc) {
-  const i64 nmu2 = static_cast<i64>(nmu) * nmu;
-  const i64 nv_nmu = static_cast<i64>(nvirt) * nmu;
-  T* d_xv_re = d_xv_cplx;
-  T* d_xv_im = d_xv_cplx + nv_nmu;
-  T* d_a1_re = d_a1_cplx;
-  T* d_a1_im = d_a1_cplx + nmu2;
-  T* d_a2_re = d_a2_cplx;
-  T* d_a2_im = d_a2_cplx + nmu2;
-  for (int pl = 0; pl < kp; ++pl) {
-    const auto& cp = rule.complex_pairs[p0 + pl];
-    const double re_z = cp.re_z;
-    const double im_z = cp.im_z;
-    const double arg_i = re_z * de_i;
-    const double e_mag = (arg_i < 50.0) ? std::exp(arg_i) : std::exp(50.0);
-    if (e_mag < 1.0e-30) continue;
-    const double phi_i = im_z * de_i;
-    const double e_re = e_mag * std::cos(phi_i);
-    const double e_im = e_mag * std::sin(phi_i);
-    // ComplexLaplacePair already folds the conjugate-pair factor of 2 into (re_c, im_c).
-    const double wc_re = ss_pref * (cp.re_c * e_re - cp.im_c * e_im);
-    const double wc_im = ss_pref * (cp.re_c * e_im + cp.im_c * e_re);
-    parallel_for(dev, nv_nmu, [=] __device__(i64 idx) {
-      const int a = static_cast<int>(idx % nvirt);
-      const double de = d_ev[a] - mu_f;
-      const double arg_a = -re_z * de;
-      const double ea = (arg_a < 50.0) ? exp(arg_a) : exp(50.0);
-      const double phi = im_z * de;
-      const double xv_e = static_cast<double>(d_xv[idx]) * ea;
-      d_xv_re[idx] = static_cast<T>(xv_e * cos(phi));
-      d_xv_im[idx] = static_cast<T>(-xv_e * sin(phi));
-    });
-    // ONE stacked real GEMM each: [A_re, A_im] = U_i @ [Xv_re, Xv_im] (nmu x 2*nmu)!
-    thc_gemm_t<T>(dev, 'N', 'N', nmu, 2 * nmu, nvirt, static_cast<T>(1), d_u1, nmu, d_xv_cplx, nvirt, static_cast<T>(0),
-                  d_a1_cplx, nmu);
-    thc_gemm_t<T>(dev, 'N', 'N', nmu, 2 * nmu, nvirt, static_cast<T>(1), d_u2, nmu, d_xv_cplx, nvirt, static_cast<T>(0),
-                  d_a2_cplx, nmu);
-    const T* go_re = d_go_cplx_blk + static_cast<i64>(2 * pl) * nmu2;
-    const T* go_im = go_re + nmu2;
-    thc_accum_go_a1_a2_cplx_kernel<T><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(
-        nmu, go_re, go_im, d_a1_re, d_a1_im, d_a2_re, d_a2_im, wc_re, wc_im, d_acc);
-    LDFT_CUDA(gpuGetLastError());
-  }
-}
-
-// Exact 1-occ-explicit virtual-factored O(N_t N_o N_v N_mu^2) = O(N^4) `sr_cross` SS-MP2-X exchange
-// K(Z_comb, Z_sr) for one spin channel (sharded over occupied i = rank, rank + nrank, ...; zero per-(i, k) syncs!).
-template <class T>
+// Exact 1-occ-explicit virtual-factored O(N_t N_o N_v_act N_mu^2) = O(N^4) `sr_cross` SS-MP2-X exchange
+// (SameZ == false: coupled K(Z_comb, Z_sr); SameZ == true: decoupled single-core K(Z, Z) with 1 GEMM/node,
+// Theta^T (Theta C_i) factoring when 2*naux < nmu, and SameA=true coalesced 32x32 tiled kernels!).
+template <class T, bool SameZ = false>
 inline double thc_sr_cross_ss_x_channel(Device& dev, int nmu, const T* d_z_sr, const T* d_z_comb,
                                         const ThcSpinInput<T>& sp, double ss_pref, const Sigma2LaplaceRule& rule,
-                                        int rank, int nrank) {
+                                        int rank, int nrank, int naux = 0, const T* d_theta = nullptr) {
   if (!sp.active() || nmu <= 0 || ss_pref == 0.0) return 0.0;
+  constexpr bool single = std::is_same_v<T, float>;
   const int nocc = sp.nocc;
   const int nvirt = sp.nvirt;
   const int n_real = static_cast<int>(rule.real_nodes.size());
@@ -3111,39 +3718,196 @@ inline double thc_sr_cross_ss_x_channel(Device& dev, int nmu, const T* d_z_sr, c
   auto& ar = dev.arena();
   ArenaScope sc(ar);
 
+  SortedVirtView<T> sv;
+  sv.init(dev, nvirt, nmu, sp);
+  const double mu_f = sp.mu_f;
+  const double v_cut = single ? 1.0e-9 : 1.0e-16;
+  const double i_cut = single ? 1.0e-13 : 1.0e-22;
+
+  double de_o_max = sp.h_eo[0] - mu_f;
+  for (int i = 1; i < nocc; ++i) de_o_max = std::max(de_o_max, sp.h_eo[i] - mu_f);
+  const double de_v_min = sv.h_ev[0] - mu_f;
+
+  std::vector<int> nv_act_r(n_real, 0), nv_act_c(n_cplx, 0);
+  int nv_max_act = 0;
+  i64 xv_r_elems = 0, xv_c_elems = 0;
+  for (int k = 0; k < n_real; ++k) {
+    nv_act_r[k] = count_active_virt(sv.h_ev, mu_f, rule.real_nodes[k].t, v_cut);
+    nv_max_act = std::max(nv_max_act, nv_act_r[k]);
+    xv_r_elems += static_cast<i64>(nv_act_r[k]) * nmu;
+  }
+  for (int p = 0; p < n_cplx; ++p) {
+    nv_act_c[p] = count_active_virt(sv.h_ev, mu_f, rule.complex_pairs[p].re_z, v_cut);
+    nv_max_act = std::max(nv_max_act, nv_act_c[p]);
+    xv_c_elems += static_cast<i64>(2 * nv_act_c[p]) * nmu;
+  }
+  if (nv_max_act <= 0) return 0.0;
+
+  const bool use_theta = SameZ && (d_theta != nullptr && naux > 0 && 2 * naux < nmu);
   T* d_tmp_a = ar.alloc<T>(static_cast<i64>(nocc) * nmu);
   T* d_tmp_b = (n_cplx > 0) ? ar.alloc<T>(static_cast<i64>(nocc) * nmu) : nullptr;
-  T* d_ci = ar.alloc<T>(static_cast<i64>(nmu) * nvirt);
-  T* d_u1 = ar.alloc<T>(static_cast<i64>(nmu) * nvirt);
-  T* d_u2 = ar.alloc<T>(static_cast<i64>(nmu) * nvirt);
-  T* d_xv_work = ar.alloc<T>(static_cast<i64>(cmult) * nvirt * nmu);
+  T* d_ci = ar.alloc<T>(static_cast<i64>(nmu) * nv_max_act);
+  T* d_mi = use_theta ? ar.alloc<T>(static_cast<i64>(naux) * nv_max_act) : nullptr;
+  T* d_u1 = ar.alloc<T>(static_cast<i64>(nmu) * nv_max_act);
+  T* d_u2 = SameZ ? nullptr : ar.alloc<T>(static_cast<i64>(nmu) * nv_max_act);
   T* d_a1 = ar.alloc<T>(static_cast<i64>(cmult) * nmu2);
-  T* d_a2 = ar.alloc<T>(static_cast<i64>(cmult) * nmu2);
+  T* d_a2 = SameZ ? nullptr : ar.alloc<T>(static_cast<i64>(cmult) * nmu2);
   double* d_acc = ar.alloc_zero<double>(kRedBlocks);
 
+  const T* d_xo = sp.d_xo;
+  const T* d_xv_s = sv.d_xv;
+  const double* d_eo = sp.d_eo;
+  const double* d_ev_s = sv.d_ev;
+
+  const std::size_t avail0 = ar.capacity() - ar.used();
+  const std::size_t reserve = single ? (64ULL << 20) : (128ULL << 20);
+  const std::size_t usable0 = avail0 > reserve ? (avail0 - reserve) : (avail0 / 2);
+
+  const std::size_t xv_tot_bytes = static_cast<std::size_t>(xv_r_elems + xv_c_elems) * sizeof(T);
+  const bool cache_xv = (xv_tot_bytes <= std::min<std::size_t>(usable0 / 4, 256ULL << 20));
+  T* d_xv_r_all = (cache_xv && xv_r_elems > 0) ? ar.alloc<T>(xv_r_elems) : nullptr;
+  T* d_xv_c_all = (cache_xv && xv_c_elems > 0) ? ar.alloc<T>(xv_c_elems) : nullptr;
+  T* d_xv_work = cache_xv ? nullptr : ar.alloc<T>(static_cast<i64>(cmult) * nv_max_act * nmu);
+  std::vector<i64> xv_r_off(n_real, 0), xv_c_off(n_cplx, 0);
+
+  auto fill_xv_real = [&](int k, T* dst) {
+    const int nvk = nv_act_r[k];
+    if (nvk <= 0) return;
+    const double t_k = rule.real_nodes[k].t;
+    const i64 nvk64 = nvk, nv64 = nvirt;
+    parallel_for(dev, nvk64 * nmu, [=] __device__(i64 idx) {
+      const int a = static_cast<int>(idx % nvk64);
+      const i64 g = idx / nvk64;
+      const double arg_a = -t_k * (d_ev_s[a] - mu_f);
+      const double ea = (arg_a < 50.0) ? exp(arg_a) : exp(50.0);
+      dst[idx] = static_cast<T>(static_cast<double>(d_xv_s[a + nv64 * g]) * ea);
+    });
+  };
+  auto fill_xv_cplx = [&](int p, T* dst) {
+    const int nvp = nv_act_c[p];
+    if (nvp <= 0) return;
+    const double re_z = rule.complex_pairs[p].re_z;
+    const double im_z = rule.complex_pairs[p].im_z;
+    const i64 nvp64 = nvp, nv64 = nvirt;
+    const i64 nvp_nmu = nvp64 * nmu;
+    T* dst_re = dst;
+    T* dst_im = dst + nvp_nmu;
+    parallel_for(dev, nvp_nmu, [=] __device__(i64 idx) {
+      const int a = static_cast<int>(idx % nvp64);
+      const i64 g = idx / nvp64;
+      const double de = d_ev_s[a] - mu_f;
+      const double arg_a = -re_z * de;
+      const double ea = (arg_a < 50.0) ? exp(arg_a) : exp(50.0);
+      const double phi = im_z * de;
+      const double xv_e = static_cast<double>(d_xv_s[a + nv64 * g]) * ea;
+      dst_re[idx] = static_cast<T>(xv_e * cos(phi));
+      dst_im[idx] = static_cast<T>(-xv_e * sin(phi));
+    });
+  };
+  if (cache_xv) {
+    i64 off = 0;
+    for (int k = 0; k < n_real; ++k) {
+      xv_r_off[k] = off;
+      if (d_xv_r_all) fill_xv_real(k, d_xv_r_all + off);
+      off += static_cast<i64>(nv_act_r[k]) * nmu;
+    }
+    off = 0;
+    for (int p = 0; p < n_cplx; ++p) {
+      xv_c_off[p] = off;
+      if (d_xv_c_all) fill_xv_cplx(p, d_xv_c_all + off);
+      off += static_cast<i64>(2 * nv_act_c[p]) * nmu;
+    }
+  }
+
+  auto eval_real_range = [&](double de_i, const T* d_go_blk, int k0, int kc) {
+    for (int kl = 0; kl < kc; ++kl) {
+      const int k = k0 + kl;
+      const int nvk = nv_act_r[k];
+      if (nvk <= 0) continue;
+      const auto& rn = rule.real_nodes[k];
+      const double bound =
+          std::fabs(rn.w) * std::exp(std::min(50.0, rn.t * (de_i + de_o_max - 2.0 * de_v_min)));
+      if (bound < i_cut) continue;
+      const double arg_i = rn.t * de_i;
+      const double exp_i = (arg_i < 50.0) ? std::exp(arg_i) : std::exp(50.0);
+      const T* xv_k = nullptr;
+      if (cache_xv) {
+        xv_k = d_xv_r_all + xv_r_off[k];
+      } else {
+        fill_xv_real(k, d_xv_work);
+        xv_k = d_xv_work;
+      }
+      thc_gemm_t<T>(dev, 'N', 'N', nmu, nmu, nvk, static_cast<T>(1), d_u1, nmu, xv_k, nvk, static_cast<T>(0), d_a1,
+                    nmu);
+      if constexpr (!SameZ) {
+        thc_gemm_t<T>(dev, 'N', 'N', nmu, nmu, nvk, static_cast<T>(1), d_u2, nmu, xv_k, nvk, static_cast<T>(0), d_a2,
+                      nmu);
+      }
+      const T* go_k = d_go_blk + static_cast<i64>(kl) * nmu2;
+      thc_accum_go_a1_a2_real_tiled_kernel<T, T, SameZ, true><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(
+          nmu, go_k, d_a1, SameZ ? d_a1 : d_a2, ss_pref * rn.w * exp_i, d_acc);
+      LDFT_CUDA(gpuGetLastError());
+    }
+  };
+
+  auto eval_cplx_range = [&](double de_i, const T* d_go_cplx_blk, int p0, int kp) {
+    T* d_a1_re = d_a1;
+    T* d_a1_im = d_a1 + nmu2;
+    T* d_a2_re = SameZ ? d_a1_re : d_a2;
+    T* d_a2_im = SameZ ? d_a1_im : (d_a2 + nmu2);
+    for (int pl = 0; pl < kp; ++pl) {
+      const int p = p0 + pl;
+      const int nvp = nv_act_c[p];
+      if (nvp <= 0) continue;
+      const auto& cp = rule.complex_pairs[p];
+      const double cmag = std::hypot(cp.re_c, cp.im_c);
+      const double bound = cmag * std::exp(std::min(50.0, cp.re_z * (de_i + de_o_max - 2.0 * de_v_min)));
+      if (bound < i_cut) continue;
+      const double arg_i = cp.re_z * de_i;
+      const double e_mag = (arg_i < 50.0) ? std::exp(arg_i) : std::exp(50.0);
+      const double phi_i = cp.im_z * de_i;
+      const double e_re = e_mag * std::cos(phi_i);
+      const double e_im = e_mag * std::sin(phi_i);
+      const double wc_re = ss_pref * (cp.re_c * e_re - cp.im_c * e_im);
+      const double wc_im = ss_pref * (cp.re_c * e_im + cp.im_c * e_re);
+      const T* xv_p = nullptr;
+      if (cache_xv) {
+        xv_p = d_xv_c_all + xv_c_off[p];
+      } else {
+        fill_xv_cplx(p, d_xv_work);
+        xv_p = d_xv_work;
+      }
+      thc_gemm_t<T>(dev, 'N', 'N', nmu, 2 * nmu, nvp, static_cast<T>(1), d_u1, nmu, xv_p, nvp, static_cast<T>(0), d_a1,
+                    nmu);
+      if constexpr (!SameZ) {
+        thc_gemm_t<T>(dev, 'N', 'N', nmu, 2 * nmu, nvp, static_cast<T>(1), d_u2, nmu, xv_p, nvp, static_cast<T>(0),
+                      d_a2, nmu);
+      }
+      const T* go_re = d_go_cplx_blk + static_cast<i64>(2 * pl) * nmu2;
+      const T* go_im = go_re + nmu2;
+      thc_accum_go_a1_a2_cplx_tiled_kernel<T, SameZ, true><<<kRedBlocks, kRedThreads, 0, dev.stream()>>>(
+          nmu, go_re, go_im, d_a1_re, d_a1_im, d_a2_re, d_a2_im, wc_re, wc_im, d_acc);
+      LDFT_CUDA(gpuGetLastError());
+    }
+  };
+
   const std::size_t avail = ar.capacity() - ar.used();
-  const std::size_t reserve = std::is_same_v<T, float> ? (64ULL << 20) : (128ULL << 20);
   const std::size_t usable = avail > reserve ? (avail - reserve) : (avail / 2);
-  const std::size_t go_budget = std::min<std::size_t>(usable / 2, 512ULL << 20);
+  const std::size_t go_budget = std::min<std::size_t>(usable * 3 / 5, 1024ULL << 20);
   const std::size_t go_one = std::max<std::size_t>(static_cast<std::size_t>(nmu2) * sizeof(T), 1ULL);
   const int tot_go_mats = n_real + 2 * n_cplx;
   const bool all_go_fit = (static_cast<std::size_t>(tot_go_mats) * go_one <= go_budget);
 
-  const T* d_xo = sp.d_xo;
-  const T* d_xv = sp.d_xv;
-  const double* d_eo = sp.d_eo;
-  const double* d_ev = sp.d_ev;
-  const double mu_f = sp.mu_f;
-
   if (all_go_fit) {
-    // Hoist BOTH all G^o contour matrices AND U1_i/U2_i ONCE per occupied orbital i!
     T* d_go_real = (n_real > 0) ? ar.alloc<T>(static_cast<i64>(n_real) * nmu2) : nullptr;
     T* d_go_cplx = (n_cplx > 0) ? ar.alloc<T>(static_cast<i64>(2 * n_cplx) * nmu2) : nullptr;
     for (int k = 0; k < n_real; ++k) {
+      if (nv_act_r[k] <= 0) continue;
       build_thc_green_real<T>(dev, d_xo, d_eo, nocc, nmu, mu_f, +rule.real_nodes[k].t, d_tmp_a,
                               d_go_real + static_cast<i64>(k) * nmu2);
     }
     for (int p = 0; p < n_cplx; ++p) {
+      if (nv_act_c[p] <= 0) continue;
       const auto& cp = rule.complex_pairs[p];
       T* go_re = d_go_cplx + static_cast<i64>(2 * p) * nmu2;
       T* go_im = go_re + nmu2;
@@ -3151,18 +3915,27 @@ inline double thc_sr_cross_ss_x_channel(Device& dev, int nmu, const T* d_z_sr, c
     }
     for (int i = rank; i < nocc; i += nrank) {
       const double de_i = sp.h_eo[i] - mu_f;
-      thc_sr_ss_x_build_u_occ<T>(dev, nmu, nocc, nvirt, i, d_xo, d_xv, d_z_sr, d_z_comb, d_ci, d_u1, d_u2);
-      if (n_real > 0) {
-        thc_sr_ss_x_eval_real_nodes<T>(dev, nmu, nvirt, de_i, mu_f, ss_pref, d_xv, d_ev, d_u1, d_u2, d_go_real, rule,
-                                       0, n_real, d_xv_work, d_a1, d_a2, d_acc);
+      int nv_i_max = 0;
+      for (int k = 0; k < n_real; ++k) {
+        if (nv_act_r[k] <= 0) continue;
+        const auto& rn = rule.real_nodes[k];
+        if (std::fabs(rn.w) * std::exp(std::min(50.0, rn.t * (de_i + de_o_max - 2.0 * de_v_min))) >= i_cut)
+          nv_i_max = std::max(nv_i_max, nv_act_r[k]);
       }
-      if (n_cplx > 0) {
-        thc_sr_ss_x_eval_cplx_nodes<T>(dev, nmu, nvirt, de_i, mu_f, ss_pref, d_xv, d_ev, d_u1, d_u2, d_go_cplx, rule,
-                                       0, n_cplx, d_xv_work, d_a1, d_a2, d_acc);
+      for (int p = 0; p < n_cplx; ++p) {
+        if (nv_act_c[p] <= 0) continue;
+        const auto& cp = rule.complex_pairs[p];
+        if (std::hypot(cp.re_c, cp.im_c) * std::exp(std::min(50.0, cp.re_z * (de_i + de_o_max - 2.0 * de_v_min))) >=
+            i_cut)
+          nv_i_max = std::max(nv_i_max, nv_act_c[p]);
       }
+      if (nv_i_max <= 0) continue;
+      thc_sr_ss_x_build_u_occ<T, SameZ>(dev, nmu, nocc, nvirt, nv_i_max, i, d_xo, d_xv_s, d_z_sr, d_z_comb, naux,
+                                        d_theta, d_ci, d_mi, d_u1, d_u2);
+      if (n_real > 0) eval_real_range(de_i, d_go_real, 0, n_real);
+      if (n_cplx > 0) eval_cplx_range(de_i, d_go_cplx, 0, n_cplx);
     }
   } else {
-    // Tiled fallback for huge nmu where (n_real + 2*n_cplx) * nmu^2 exceeds 512 MiB:
     const int kb_max = std::max(1, static_cast<int>(go_budget / go_one));
     if (n_real > 0) {
       ArenaScope rsc(ar);
@@ -3171,13 +3944,24 @@ inline double thc_sr_cross_ss_x_channel(Device& dev, int nmu, const T* d_z_sr, c
       for (int k0 = 0; k0 < n_real; k0 += kb) {
         const int kc = std::min(kb, n_real - k0);
         for (int kl = 0; kl < kc; ++kl) {
+          if (nv_act_r[k0 + kl] <= 0) continue;
           build_thc_green_real<T>(dev, d_xo, d_eo, nocc, nmu, mu_f, +rule.real_nodes[k0 + kl].t, d_tmp_a,
                                   d_go_blk + static_cast<i64>(kl) * nmu2);
         }
         for (int i = rank; i < nocc; i += nrank) {
-          thc_sr_ss_x_build_u_occ<T>(dev, nmu, nocc, nvirt, i, d_xo, d_xv, d_z_sr, d_z_comb, d_ci, d_u1, d_u2);
-          thc_sr_ss_x_eval_real_nodes<T>(dev, nmu, nvirt, sp.h_eo[i] - mu_f, mu_f, ss_pref, d_xv, d_ev, d_u1, d_u2,
-                                         d_go_blk, rule, k0, kc, d_xv_work, d_a1, d_a2, d_acc);
+          const double de_i = sp.h_eo[i] - mu_f;
+          int nv_i_max = 0;
+          for (int kl = 0; kl < kc; ++kl) {
+            const int k = k0 + kl;
+            if (nv_act_r[k] <= 0) continue;
+            const auto& rn = rule.real_nodes[k];
+            if (std::fabs(rn.w) * std::exp(std::min(50.0, rn.t * (de_i + de_o_max - 2.0 * de_v_min))) >= i_cut)
+              nv_i_max = std::max(nv_i_max, nv_act_r[k]);
+          }
+          if (nv_i_max <= 0) continue;
+          thc_sr_ss_x_build_u_occ<T, SameZ>(dev, nmu, nocc, nvirt, nv_i_max, i, d_xo, d_xv_s, d_z_sr, d_z_comb, naux,
+                                            d_theta, d_ci, d_mi, d_u1, d_u2);
+          eval_real_range(de_i, d_go_blk, k0, kc);
         }
       }
     }
@@ -3188,6 +3972,7 @@ inline double thc_sr_cross_ss_x_channel(Device& dev, int nmu, const T* d_z_sr, c
       for (int p0 = 0; p0 < n_cplx; p0 += kp_max) {
         const int kp = std::min(kp_max, n_cplx - p0);
         for (int pl = 0; pl < kp; ++pl) {
+          if (nv_act_c[p0 + pl] <= 0) continue;
           const auto& cp = rule.complex_pairs[p0 + pl];
           T* go_re = d_go_cplx_blk + static_cast<i64>(2 * pl) * nmu2;
           T* go_im = go_re + nmu2;
@@ -3195,9 +3980,21 @@ inline double thc_sr_cross_ss_x_channel(Device& dev, int nmu, const T* d_z_sr, c
                                   go_im);
         }
         for (int i = rank; i < nocc; i += nrank) {
-          thc_sr_ss_x_build_u_occ<T>(dev, nmu, nocc, nvirt, i, d_xo, d_xv, d_z_sr, d_z_comb, d_ci, d_u1, d_u2);
-          thc_sr_ss_x_eval_cplx_nodes<T>(dev, nmu, nvirt, sp.h_eo[i] - mu_f, mu_f, ss_pref, d_xv, d_ev, d_u1, d_u2,
-                                         d_go_cplx_blk, rule, p0, kp, d_xv_work, d_a1, d_a2, d_acc);
+          const double de_i = sp.h_eo[i] - mu_f;
+          int nv_i_max = 0;
+          for (int pl = 0; pl < kp; ++pl) {
+            const int p = p0 + pl;
+            if (nv_act_c[p] <= 0) continue;
+            const auto& cp = rule.complex_pairs[p];
+            if (std::hypot(cp.re_c, cp.im_c) *
+                    std::exp(std::min(50.0, cp.re_z * (de_i + de_o_max - 2.0 * de_v_min))) >=
+                i_cut)
+              nv_i_max = std::max(nv_i_max, nv_act_c[p]);
+          }
+          if (nv_i_max <= 0) continue;
+          thc_sr_ss_x_build_u_occ<T, SameZ>(dev, nmu, nocc, nvirt, nv_i_max, i, d_xo, d_xv_s, d_z_sr, d_z_comb, naux,
+                                            d_theta, d_ci, d_mi, d_u1, d_u2);
+          eval_cplx_range(de_i, d_go_cplx_blk, p0, kp);
         }
       }
     }
@@ -3205,19 +4002,201 @@ inline double thc_sr_cross_ss_x_channel(Device& dev, int nmu, const T* d_z_sr, c
   return sum_device_acc(dev, d_acc, kRedBlocks);
 }
 
+// Helper: evaluate one decoupled OV-BOMP-THC MP2 core (either full with sign=+1 or lr with sign=-1).
+// Uses exact identity K(Z_full + Z_lr, Z_full - Z_lr) = K(Z_full, Z_full) - K(Z_lr, Z_lr) (exact 1-e H
+// cancellation on EACH grid independently!) with 1 GEMM per node, Theta^T(Theta C_i) factoring, and SameA=true!
+template <class T>
+inline void thc_sr_eval_single_ov(Device& dev, const OvThcData& ov, int naux, const T* d_theta, const T* d_z,
+                                  int nspin, const int* nocc, const int* nvirt, const double* const* h_eo,
+                                  const double* const* h_ev, const double* spin_f, const GapInfo* gaps,
+                                  const Sigma2LaplaceRule& rule, double sign, bool skip_os, double ss_pref_ch,
+                                  const RpaDistribution* dist, RpaResult& res) {
+  const int nmu = ov.nmu;
+  const i64 nmu2 = static_cast<i64>(nmu) * nmu;
+  const int n_tot = static_cast<int>(rule.num_contractions());
+  auto& ar = dev.arena();
+  ArenaScope sc(ar);
+
+  ThcSpinInput<T> sp[2];
+  for (int s = 0; s < nspin; ++s) {
+    sp[s].nocc = nocc[s];
+    sp[s].nvirt = nvirt[s];
+    sp[s].spin_factor = spin_f[s];
+    sp[s].mu_f = gaps[s].mu_f;
+    sp[s].h_eo = h_eo[s];
+    sp[s].h_ev = h_ev[s];
+    if (nocc[s] <= 0 || nvirt[s] <= 0) continue;
+    double* d_eo = ar.alloc<double>(nocc[s]);
+    double* d_ev = ar.alloc<double>(nvirt[s]);
+    dev.upload(d_eo, h_eo[s], static_cast<std::size_t>(nocc[s]) * sizeof(double));
+    dev.upload(d_ev, h_ev[s], static_cast<std::size_t>(nvirt[s]) * sizeof(double));
+    sp[s].d_eo = d_eo;
+    sp[s].d_ev = d_ev;
+    if constexpr (std::is_same_v<T, float>) {
+      sp[s].d_xo = ov.d_xo_f32[s];
+      sp[s].d_xv = ov.d_xv_f32[s];
+    } else {
+      sp[s].d_xo = ov.d_xo[s];
+      sp[s].d_xv = ov.d_xv[s];
+    }
+  }
+
+  const int nrank = dist ? dist->size : 1;
+  if (nrank == 1) {
+    const double t0 = now_sec();
+    thc_sr_cross_direct_slice<T, true>(dev, nmu, d_z, nullptr, sp, nspin, rule, 0, n_tot, res, sign, skip_os);
+    const double tx0 = now_sec();
+    for (int s = 0; s < nspin; ++s) {
+      if (!sp[s].active()) continue;
+      res.ec_ss_mp2 += thc_sr_cross_ss_x_channel<T, true>(dev, nmu, d_z, nullptr, sp[s], sign * ss_pref_ch, rule, 0, 1,
+                                                          naux, d_theta);
+    }
+    res.t_xring += now_sec() - tx0;
+    if (dist) {
+      dist->compute[0] += now_sec() - t0;
+      dist->layout[0] = dev.id();
+      dist->layout[1] = 0;
+      dist->layout[2] = n_tot;
+      dist->layout[3] = sizeof(T);
+    }
+    return;
+  }
+
+  const int cmult = rule.complex_pairs.empty() ? 1 : 2;
+  const std::size_t extra_ws =
+      std::min<std::size_t>(512ULL << 20, static_cast<std::size_t>(8 * cmult) * nmu2 * sizeof(T) + (192ULL << 20));
+  ThcWorkers<T> pool(dev, sp[0].d_xo, sp[0].d_xv, nspin > 1 ? sp[1].d_xo : nullptr, nspin > 1 ? sp[1].d_xv : nullptr,
+                     d_theta, nullptr, nullptr, d_z, nullptr, nullptr, sp[0].d_eo, sp[0].d_ev,
+                     nspin > 1 ? sp[1].d_eo : nullptr, nspin > 1 ? sp[1].d_ev : nullptr, sp[0].h_eo, sp[0].h_ev,
+                     nspin > 1 ? sp[1].h_eo : nullptr, nspin > 1 ? sp[1].h_ev : nullptr, nmu, naux, sp[0].nocc,
+                     sp[0].nvirt, nspin > 1 ? sp[1].nocc : 0, nspin > 1 ? sp[1].nvirt : 0, 0, dist, extra_ws);
+  std::vector<RpaResult> partial(nrank);
+  pool.team->run([&](int r) {
+    const int n0 = static_cast<int>(static_cast<i64>(n_tot) * r / nrank);
+    const int n1 = static_cast<int>(static_cast<i64>(n_tot) * (r + 1) / nrank);
+    const double t0 = now_sec();
+    ThcSpinInput<T> rsp[2];
+    rsp[0] = sp[0];
+    rsp[0].d_xo = pool.xoa[r];
+    rsp[0].d_xv = pool.xva[r];
+    rsp[0].d_eo = pool.eoa[r];
+    rsp[0].d_ev = pool.eva[r];
+    if (nspin > 1) {
+      rsp[1] = sp[1];
+      rsp[1].d_xo = pool.xob[r];
+      rsp[1].d_xv = pool.xvb[r];
+      rsp[1].d_eo = pool.eob[r];
+      rsp[1].d_ev = pool.evb[r];
+    }
+    RpaResult& out = (r == 0) ? res : partial[r];
+    thc_sr_cross_direct_slice<T, true>(pool.dev(r), nmu, pool.z_sr[r], nullptr, rsp, nspin, rule, n0, n1, out, sign,
+                                       skip_os);
+    for (int s = 0; s < nspin; ++s) {
+      if (!rsp[s].active()) continue;
+      out.ec_ss_mp2 += thc_sr_cross_ss_x_channel<T, true>(pool.dev(r), nmu, pool.z_sr[r], nullptr, rsp[s],
+                                                          sign * ss_pref_ch, rule, r, nrank, naux, pool.theta_lr[r]);
+    }
+    dist->compute[r] += now_sec() - t0;
+    int* row = dist->layout + 4 * r;
+    row[0] = pool.dev(r).id();
+    row[1] = n0;
+    row[2] = n1 - n0;
+    row[3] = sizeof(T);
+  });
+  pool.release_pool();
+  for (int r = 1; r < nrank; ++r) {
+    res.ec_os_mp2 += partial[r].ec_os_mp2;
+    res.ec_ss_mp2 += partial[r].ec_ss_mp2;
+  }
+}
+
 template <class T>
 inline RpaResult thc_sr_cross_mp2_typed(const GtoThc& thc, int nspin, const double* const* h_co, const int* nocc,
                                         const double* const* h_cv, const int* nvirt, const double* const* h_eo,
                                         const double* const* h_ev, const double* spin_f, const GapInfo* gaps,
-                                        const Sigma2LaplaceRule& rule, const RpaDistribution* dist) {
+                                        const Sigma2LaplaceRule& rule, bool allow_zero_gap,
+                                        const RpaDistribution* dist) {
   RpaResult res{};
   Device& dev = thc.dev();
   const int nao = thc.nao();
-  const int nmu = thc.nmu();
-  const i64 nmu2 = static_cast<i64>(nmu) * nmu;
   const int n_tot = static_cast<int>(rule.num_contractions());
   auto& ar = dev.arena();
+  constexpr bool single = std::is_same_v<T, float>;
 
+  const double ss_pref_ch =
+      (nspin == 1) ? ((spin_f[0] >= 1.5) ? 1.0 : (0.5 * spin_f[0])) : 0.5;
+
+  if (thc.prune_enabled()) {
+    const bool rks_closed = (nspin == 1 && spin_f[0] >= 1.5 && nocc[0] > 0 && nvirt[0] > 0);
+    const bool uks_both = (nspin == 2 && nocc[0] > 0 && nvirt[0] > 0 && nocc[1] > 0 && nvirt[1] > 0);
+    const double naux_f = static_cast<double>(thc.naux_full());
+    const double naux_l = static_cast<double>(thc.naux_lr());
+    const double k_est = std::min(static_cast<double>(thc.nmu()), 1.45 * naux_f);
+    double no_nv_max = 0.0;
+    for (int s = 0; s < nspin; ++s) no_nv_max = std::max(no_nv_max, static_cast<double>(nocc[s]) * nvirt[s]);
+    // Exact O(N^4) DF OS-MP2 (with O(N^2) chunked VRAM fallback) eliminates 100% of THC dOS error across
+    // the entire molecular regime (nao <= ~1800), seamlessly switching to O(N^3) THC OS-MP2 for giant systems.
+    const bool use_df_os = (rks_closed || uks_both) &&
+                           (no_nv_max * (naux_f * naux_f + naux_l * naux_l) <= 16.0 * k_est * k_est * k_est);
+    if (dist) {
+      for (int r = 0; r < dist->size; ++r) dist->compute[r] = 0.0;
+    }
+
+    if (use_df_os) {
+      const double tos0 = now_sec();
+      if (rks_closed) {
+        const double e_os_full = df_sigma2_os_mp2_with_rule(*thc.df_full(), h_co[0], nocc[0], h_cv[0], nvirt[0],
+                                                            h_eo[0], h_ev[0], gaps[0], rule, allow_zero_gap, single,
+                                                            nullptr);
+        const double e_os_lr = df_sigma2_os_mp2_with_rule(thc.df_lr(), h_co[0], nocc[0], h_cv[0], nvirt[0], h_eo[0],
+                                                          h_ev[0], gaps[0], rule, allow_zero_gap, single, nullptr);
+        res.ec_os_mp2 = e_os_full - e_os_lr;
+      } else {
+        const double e_os_full = df_sigma2_os_mp2_uks_with_rule(
+            *thc.df_full(), h_co[0], nocc[0], h_cv[0], nvirt[0], h_eo[0], h_ev[0], gaps[0], h_co[1], nocc[1], h_cv[1],
+            nvirt[1], h_eo[1], h_ev[1], gaps[1], rule, allow_zero_gap, single, nullptr);
+        const double e_os_lr = df_sigma2_os_mp2_uks_with_rule(
+            thc.df_lr(), h_co[0], nocc[0], h_cv[0], nvirt[0], h_eo[0], h_ev[0], gaps[0], h_co[1], nocc[1], h_cv[1],
+            nvirt[1], h_eo[1], h_ev[1], gaps[1], rule, allow_zero_gap, single, nullptr);
+        res.ec_os_mp2 = e_os_full - e_os_lr;
+      }
+      res.t_gemm += now_sec() - tos0;
+    }
+
+    const double tb0 = now_sec();
+    const OvThcData& ov_full =
+        thc.build_or_get_ov_thc(nspin, h_co, nocc, h_cv, nvirt, h_eo, h_ev, /*want_full=*/true, /*use_f32=*/single);
+    const OvThcData& ov_lr =
+        thc.build_or_get_ov_thc(nspin, h_co, nocc, h_cv, nvirt, h_eo, h_ev, /*want_full=*/false, /*use_f32=*/single);
+    dev.sync();
+    res.t_bia = now_sec() - tb0;
+
+    const T* d_th_full = nullptr;
+    const T* d_z_full = nullptr;
+    const T* d_th_lr = nullptr;
+    const T* d_z_lr = nullptr;
+    if constexpr (single) {
+      d_th_full = ov_full.d_theta_full_f32;
+      d_z_full = ov_full.d_z_full_f32;
+      d_th_lr = ov_lr.d_theta_lr_f32;
+      d_z_lr = ov_lr.d_z_lr_f32;
+    } else {
+      d_th_full = ov_full.d_theta_full;
+      d_z_full = ov_full.d_z_full;
+      d_th_lr = ov_lr.d_theta_lr;
+      d_z_lr = ov_lr.d_z_lr;
+    }
+
+    thc_sr_eval_single_ov<T>(dev, ov_full, ov_full.naux_full, d_th_full, d_z_full, nspin, nocc, nvirt, h_eo, h_ev,
+                             spin_f, gaps, rule, +1.0, use_df_os, ss_pref_ch, dist, res);
+    thc_sr_eval_single_ov<T>(dev, ov_lr, ov_lr.naux_lr, d_th_lr, d_z_lr, nspin, nocc, nvirt, h_eo, h_ev, spin_f, gaps,
+                             rule, -1.0, use_df_os, ss_pref_ch, dist, res);
+    return res;
+  }
+
+  // Smooth fixed AO-grid coupled Z_sr = Z_full - Z_lr and Z_comb = Z_full + Z_lr (LOUPDFT_THC_PRUNE=0 / build_mag).
+  const int nmu = thc.nmu();
+  const i64 nmu2 = static_cast<i64>(nmu) * nmu;
   ThcSpinInput<T> sp[2];
   const double tb0 = now_sec();
   for (int s = 0; s < nspin; ++s) {
@@ -3243,7 +4222,7 @@ inline RpaResult thc_sr_cross_mp2_typed(const GtoThc& thc, int nspin, const doub
       double* d_cv = ar.alloc<double>(static_cast<i64>(nao) * nvirt[s]);
       dev.upload(d_co, h_co[s], static_cast<std::size_t>(nao) * nocc[s] * sizeof(double));
       dev.upload(d_cv, h_cv[s], static_cast<std::size_t>(nao) * nvirt[s] * sizeof(double));
-      if constexpr (std::is_same_v<T, float>) {
+      if constexpr (single) {
         thc.eval_mo_f32(d_co, nocc[s], d_xo);
         thc.eval_mo_f32(d_cv, nvirt[s], d_xv);
       } else {
@@ -3255,8 +4234,6 @@ inline RpaResult thc_sr_cross_mp2_typed(const GtoThc& thc, int nspin, const doub
     sp[s].d_xv = d_xv;
   }
 
-  // Exact unclipped Z_sr = Z_full - Z_lr and Z_comb = Z_full + Z_lr (= 2 Z_lr + Z_sr) directly in FP64
-  // before casting to T, preserving exact S^-1 cancellation across all molecular diameters and 1-e H!
   T* d_z_sr = ar.alloc<T>(nmu2);
   T* d_z_comb = ar.alloc<T>(nmu2);
   const double* d_zfull_src = thc.d_z_full();
@@ -3270,17 +4247,14 @@ inline RpaResult thc_sr_cross_mp2_typed(const GtoThc& thc, int nspin, const doub
   dev.sync();
   res.t_bia = now_sec() - tb0;
 
-  const double ss_pref_ch =
-      (nspin == 1) ? ((sp[0].spin_factor >= 1.5) ? 1.0 : (0.5 * sp[0].spin_factor)) : 0.5;
-
   const int nrank = dist ? dist->size : 1;
   if (nrank == 1) {
     const double t0 = now_sec();
-    thc_sr_cross_direct_slice<T>(dev, nmu, d_z_sr, d_z_comb, sp, nspin, rule, 0, n_tot, res);
+    thc_sr_cross_direct_slice<T, false>(dev, nmu, d_z_sr, d_z_comb, sp, nspin, rule, 0, n_tot, res);
     const double tx0 = now_sec();
     for (int s = 0; s < nspin; ++s) {
       if (!sp[s].active()) continue;
-      res.ec_ss_mp2 += thc_sr_cross_ss_x_channel<T>(dev, nmu, d_z_sr, d_z_comb, sp[s], ss_pref_ch, rule, 0, 1);
+      res.ec_ss_mp2 += thc_sr_cross_ss_x_channel<T, false>(dev, nmu, d_z_sr, d_z_comb, sp[s], ss_pref_ch, rule, 0, 1);
     }
     res.t_xring += now_sec() - tx0;
     if (dist) {
@@ -3320,11 +4294,11 @@ inline RpaResult thc_sr_cross_mp2_typed(const GtoThc& thc, int nspin, const doub
       rsp[1].d_ev = pool.evb[r];
     }
     RpaResult& out = (r == 0) ? res : partial[r];
-    thc_sr_cross_direct_slice<T>(pool.dev(r), nmu, pool.z_sr[r], pool.z_comb[r], rsp, nspin, rule, n0, n1, out);
+    thc_sr_cross_direct_slice<T, false>(pool.dev(r), nmu, pool.z_sr[r], pool.z_comb[r], rsp, nspin, rule, n0, n1, out);
     for (int s = 0; s < nspin; ++s) {
       if (!rsp[s].active()) continue;
-      out.ec_ss_mp2 +=
-          thc_sr_cross_ss_x_channel<T>(pool.dev(r), nmu, pool.z_sr[r], pool.z_comb[r], rsp[s], ss_pref_ch, rule, r, nrank);
+      out.ec_ss_mp2 += thc_sr_cross_ss_x_channel<T, false>(pool.dev(r), nmu, pool.z_sr[r], pool.z_comb[r], rsp[s],
+                                                           ss_pref_ch, rule, r, nrank);
     }
     dist->compute[r] = now_sec() - t0;
     int* row = dist->layout + 4 * r;
@@ -3346,7 +4320,7 @@ inline RpaResult thc_sr_cross_mp2_impl(const GtoThc& thc, int nspin, const doubl
                                        const double* const* h_ev, const double* spin_f, RpaReg reg, bool use_f32,
                                        const RpaDistribution* dist) {
   RpaResult res{};
-  LDFT_REQUIRE(thc.d_z_full() != nullptr,
+  LDFT_REQUIRE(thc.has_full_df(),
                "thc_sr_cross_mp2: GtoThc must be constructed with df_full");
 
   bool any_act = false;
@@ -3370,7 +4344,10 @@ inline RpaResult thc_sr_cross_mp2_impl(const GtoThc& thc, int nspin, const doubl
       dmax_all = std::max(dmax_all, gaps[s].dmax);
     }
   }
-  const Sigma2LaplaceRule rule = build_mp2_laplace_rule(reg, dmin_all, dmax_all);
+  // Use FP64 on tiny 1-4 occ systems (e.g. 1-e H / He) so E_SS == 0 holds to machine precision!
+  const bool single = use_f32 && (nocc_tot > 4);
+  const bool allow_zero_gap = (reg.kind != 0 && reg.param > 0.0);
+  const Sigma2LaplaceRule rule = build_mp2_laplace_rule(reg, dmin_all, dmax_all, /*high_prec=*/!single);
   const int n_tot = static_cast<int>(rule.num_contractions());
   if (dist) {
     LDFT_REQUIRE(dist->size > 0 && dist->size <= std::max(1, n_tot) && dist->gpus && dist->layout && dist->compute,
@@ -3378,15 +4355,14 @@ inline RpaResult thc_sr_cross_mp2_impl(const GtoThc& thc, int nspin, const doubl
     LDFT_REQUIRE(dist->gpus[0] == dev.id(), "thc_sr_cross_mp2: dist root must own GtoThc device");
   }
 
-  // Use FP64 on tiny 1-4 occ systems (e.g. 1-e H / He) so E_SS == 0 holds to machine precision!
-  const bool single = use_f32 && (nocc_tot > 4);
   auto& ar = dev.arena();
   ArenaScope sc(ar);
   DrainOnError drain{dev};
 
-  return single
-             ? thc_sr_cross_mp2_typed<float>(thc, nspin, h_co, nocc, h_cv, nvirt, h_eo, h_ev, spin_f, gaps, rule, dist)
-             : thc_sr_cross_mp2_typed<double>(thc, nspin, h_co, nocc, h_cv, nvirt, h_eo, h_ev, spin_f, gaps, rule, dist);
+  return single ? thc_sr_cross_mp2_typed<float>(thc, nspin, h_co, nocc, h_cv, nvirt, h_eo, h_ev, spin_f, gaps, rule,
+                                                allow_zero_gap, dist)
+                : thc_sr_cross_mp2_typed<double>(thc, nspin, h_co, nocc, h_cv, nvirt, h_eo, h_ev, spin_f, gaps, rule,
+                                                 allow_zero_gap, dist);
 }
 
 }  // namespace thc_detail
