@@ -52,6 +52,9 @@ class Comm {
   Device* device() const { return dev_; }
 
   void barrier();
+  // In-process collective. Hold each rank at the call while the primary
+  // thread operates on its pointer and device ordinal, in rank order.
+  void on_primary(void* ptr, const std::function<void(std::vector<void*>&, const std::vector<int>&)>& run);
   // Host data, in place.
   void allreduce(double* v, std::size_t n, Op op = Op::Sum);
   void allreduce(i64* v, std::size_t n, Op op = Op::Sum);
@@ -93,8 +96,9 @@ class Comm {
     std::size_t offset, bytes;
     int owner;
   };
-  // After setup_device: equal segments can use one vendor gather. Does not
-  // wait for asynchronous communicator initialization.
+  // After setup_device: equal segments can use one vendor gather.
+  // An extra tail on the last rank is broadcast separately. Does
+  // not wait for asynchronous communicator initialization.
   bool has_uniform_gather() const;
   // Query once on the owner between rank jobs, not independently per rank.
   bool vendor_ready() const;
