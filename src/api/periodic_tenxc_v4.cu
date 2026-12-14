@@ -16,6 +16,7 @@
 #include "core/constants.hpp"
 #include "core/error.hpp"
 #include "core/parallel_for.cuh"
+#include "derived/periodic_isdf_xring.hpp"
 #include "derived/periodic_rpa_gspace.hpp"
 #include "derived/periodic_xring_gspace.hpp"
 #include "numerics/blas.hpp"
@@ -953,6 +954,7 @@ TenXcV6Result periodic_tenxc_v6(System& s, const TenXcV4Options& opt) {
   bool tau_paired = s.scf_ham().tau_paired();
   PeriodicRpaResult rpa{};
   PeriodicXringResult xring{};
+  bool xring_used_isdf = false;
 
   {
     // handoff_scope keeps Mode-1 LrBandExchange::d_T and u alive across scf_scope pop ONLY when
@@ -1574,7 +1576,7 @@ TenXcV6Result periodic_tenxc_v6(System& s, const TenXcV4Options& opt) {
                               smearing != Smearing::None ? dos_weight.data() : nullptr,
                               rpa_vtau, mesh, ropt);
 
-    // --- Post-SCF Periodic G-space LR-AC-SOSEX / LR-AXK exchange-ring correlation ---
+    // --- Post-SCF Periodic G-space / Bloch-ISDF LR-AC-SOSEX / LR-AXK exchange-ring correlation ---
     if (opt.xring_mode > 0) {
       PeriodicXringOptions xopt{};
       xopt.mode = opt.xring_mode;
@@ -1589,25 +1591,32 @@ TenXcV6Result periodic_tenxc_v6(System& s, const TenXcV4Options& opt) {
       xopt.contraction_order = opt.xring_order;
       if (!cached_vel.empty()) xopt.precomputed_vel = &cached_vel;
       xopt.response_gpus = opt.response_gpus;
-      LrBandTensorHandoff handoff{};
-      if (lr_exx_persist.built && !lr_exx_persist.pairs.empty() && u_persist != nullptr) {
-        handoff.omega = opt.omega;
-        handoff.pcut = 10.5 * opt.omega;
-        handoff.nspin = lr_exx_persist.nspin;
-        handoff.nk = lr_exx_persist.nk;
-        handoff.nb = lr_exx_persist.nb;
-        handoff.total_ng = lr_exx_persist.total_ng;
-        handoff.d_T = lr_exx_persist.d_T;
-        handoff.d_U = u_persist;
-        handoff.pairs.reserve(lr_exx_persist.pairs.size());
-        for (const auto& pm : lr_exx_persist.pairs) {
-          handoff.pairs.push_back({pm.ka, pm.kb, pm.ng, pm.offset, pm.miller.data()});
+      if (periodic_isdf_should_engage(s, xopt, occ.data(), &mesh)) {
+        xring = periodic_isdf_xring_gspace(s, psi, eps.data(), occ.data(),
+                                           smearing != Smearing::None ? dos_weight.data() : nullptr,
+                                           mesh, xopt);
+        xring_used_isdf = true;
+      } else {
+        LrBandTensorHandoff handoff{};
+        if (lr_exx_persist.built && !lr_exx_persist.pairs.empty() && u_persist != nullptr) {
+          handoff.omega = opt.omega;
+          handoff.pcut = 10.5 * opt.omega;
+          handoff.nspin = lr_exx_persist.nspin;
+          handoff.nk = lr_exx_persist.nk;
+          handoff.nb = lr_exx_persist.nb;
+          handoff.total_ng = lr_exx_persist.total_ng;
+          handoff.d_T = lr_exx_persist.d_T;
+          handoff.d_U = u_persist;
+          handoff.pairs.reserve(lr_exx_persist.pairs.size());
+          for (const auto& pm : lr_exx_persist.pairs) {
+            handoff.pairs.push_back({pm.ka, pm.kb, pm.ng, pm.offset, pm.miller.data()});
+          }
+          xopt.band_handoff = &handoff;
         }
-        xopt.band_handoff = &handoff;
+        xring = periodic_xring_gspace(s, psi, eps.data(), occ.data(),
+                                      smearing != Smearing::None ? dos_weight.data() : nullptr,
+                                      mesh, xopt);
       }
-      xring = periodic_xring_gspace(s, psi, eps.data(), occ.data(),
-                                    smearing != Smearing::None ? dos_weight.data() : nullptr,
-                                    mesh, xopt);
     }
   }  // end handoff_scope: d_T and u_persist popped before rVV10
 
@@ -1643,7 +1652,8 @@ TenXcV6Result periodic_tenxc_v6(System& s, const TenXcV4Options& opt) {
   const double e_base = ev_tgt.e_total + quad_applied;
   const double e_tot = e_base + e_c_rse + rpa.drpa_total + xring.xring_total + opt.vv10_scale * e_c_rvv10;
   const double gap = compute_gap(b.nspin, b.nk, b.nb, eps, occ, g_s);
-  const int xring_flags_used = (xring.used_ibz ? 1 : 0) | (xring.used_handoff ? 2 : 0) | (xring.used_streaming ? 4 : 0);
+  const int xring_flags_used = (xring.used_ibz ? 1 : 0) | (xring.used_handoff ? 2 : 0) |
+                               (xring.used_streaming ? 4 : 0) | (xring_used_isdf ? 8 : 0);
 
   TenXcV6Result out{
       {ev_tgt.e_one, ev_tgt.e_hartree, ev_tgt.e_ewald,
