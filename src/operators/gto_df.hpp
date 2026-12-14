@@ -260,6 +260,10 @@ class GtoDf {
   };
 
   const DevBasis& orbital_basis() const { return orb_; }
+  const DevBasis& auxiliary_basis() const { return aux_; }
+  const HostBasis& orbital_host() const { return orb_h_; }
+  const HostBasis& auxiliary_host() const { return aux_h_; }
+  const double* fitting_w() const { return w_; }
   const double* rys() const { return rys_; }
 
   // u[m + p nao + n nao pb] = B_(P0 + p),mn for p < pb

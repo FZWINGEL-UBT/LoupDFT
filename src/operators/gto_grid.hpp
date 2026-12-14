@@ -42,18 +42,23 @@ enum GtoXcKind : int {
   kGtoSrR2ScanItyhSosex = 12,     // TenXC-v6: ITYH sr-r2SCAN x + UEG-matched sr-r2SCAN-SOSEX c (eta >= 0)
   kGtoSrR2ScanItyhAxk = 13,       // TenXC-v6: ITYH sr-r2SCAN x + UEG-matched sr-r2SCAN-AXK c (eta >= 0)
   kGtoSrR2ScanItyhDrpaDamp = 14,  // TenXC-v6: ITYH sr-r2SCAN x + damped non-negative sr-r2SCAN-dRPA c (eta >= 0)
-  kGtoXcKindMax = kGtoSrR2ScanItyhDrpaDamp,
+  kGtoSrR2ScanItyhV7 = 15,        // TenXC-v7: ITYH sr-r2SCAN x(omega_x) + 3-range Dyson+MR,OS complementary sr-r2SCAN c
+  kGtoXcKindMax = kGtoSrR2ScanItyhV7,
 };
 
 LDFT_HD inline bool is_gto_mgga(int kind) {
   return kind == kGtoR2Scan || kind == kGtoSrR2ScanDrpa || kind == kGtoSrR2Scan ||
          kind == kGtoSrR2ScanItyhDrpa || kind == kGtoSrR2ScanItyh ||
-         kind == kGtoSrR2ScanItyhSosex || kind == kGtoSrR2ScanItyhAxk || kind == kGtoSrR2ScanItyhDrpaDamp;
+         kind == kGtoSrR2ScanItyhSosex || kind == kGtoSrR2ScanItyhAxk || kind == kGtoSrR2ScanItyhDrpaDamp ||
+         kind == kGtoSrR2ScanItyhV7;
 }
 struct GtoXc {
   int kind = kGtoPbe;
   double x_scale = 1.0, c_scale = 1.0;
-  double omega = 0.0;  // range-separation parameter mu (bohr^-1) for kGtoSr*
+  double omega = 0.0;        // range-separation parameter mu (bohr^-1) for kGtoSr* (omega_x in v7)
+  double omega_c_lo = 0.0;   // TenXC-v7: LR Dyson cutoff omega_lo (if <= 0, falls back to omega)
+  double omega_c_hi = 1.5;   // TenXC-v7: MR OS cutoff omega_hi (bohr^-1)
+  double c_mr_os = 0.65;     // TenXC-v7: MR OS-MP2 coupling weight
 };
 
 // Host-only spatial split. Order maps sorted positions to the caller's indices.

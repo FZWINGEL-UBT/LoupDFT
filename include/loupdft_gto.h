@@ -557,6 +557,31 @@ int ldft_gto_thc_nmr_response_uks(ldft_gto_thc* t, const double* co_a, int nocca
                                   double* p0_oo_a, double* p0_vv_a, double* p0_oo_b, double* p0_vv_b,
                                   double* p1_oo_a, double* p1_vv_a, double* p1_oo_b, double* p1_vv_b);
 
+/* TenXC v7: three-range cusp-free short-range meta-GGA XC (decoupled omega_x, omega_c_lo, omega_c_hi, c_mr_os)
+ * and fused O(N^3)/O(N^4) Analytic-Nlam=0 Dyson LR-RPA+F_xc + VarPro Laplace sigma^2-MR,OS-MP2 correlation. */
+int ldft_gto_vxc_v7(ldft_gto* g, double x_scale, double c_scale, double omega_x, double omega_c_lo, double omega_c_hi,
+                    double c_mr_os, const double* x, const double* y, int ncol, double* v, double* exc, double* nelec);
+int ldft_gto_vxc_uks_v7(ldft_gto* g, double x_scale, double c_scale, double omega_x, double omega_c_lo,
+                        double omega_c_hi, double c_mr_os, const double* xa, const double* ya, int ncola,
+                        const double* xb, const double* yb, int ncolb, double* va, double* vb, double* exc,
+                        double* nelec);
+int ldft_gto_vxc_giao_v7(ldft_gto* g, double x_scale, double c_scale, double omega_x, double omega_c_lo,
+                         double omega_c_hi, double c_mr_os, const double* x, const double* y, int ncol, double* v);
+int ldft_gto_vxc_giao_uks_v7(ldft_gto* g, double x_scale, double c_scale, double omega_x, double omega_c_lo,
+                             double omega_c_hi, double c_mr_os, const double* xa, int na, const double* xb, int nb,
+                             double* va, double* vb);
+/* out_e[6] = {ec_drpa, ec_dyson, ec_mr_os, ec_os_hi, ec_os_lo, x_min}; out_t[4] = {t_grid, t_bia, t_dyson, t_mros}. */
+int ldft_gto_v7_corr(ldft_gto* g, const double* co_full, int nocc_full, int ncore, const double* cv, int nvirt,
+                     const double* eps_o_act, const double* eps_v, const double* points, int npoints, double omega_lo,
+                     double omega_hi, double sigma2, const double* omegas, const double* weights, int nomega,
+                     int ozaki_slices, double* out_e, double* out_t);
+int ldft_gto_v7_corr_uks(ldft_gto* g, const double* co_a_full, int nocca_full, int ncore_a, const double* cv_a,
+                         int nvirta, const double* eps_oa_act, const double* eps_va, const double* co_b_full,
+                         int noccb_full, int ncore_b, const double* cv_b, int nvirtb, const double* eps_ob_act,
+                         const double* eps_vb, const double* points, int npoints, double omega_lo, double omega_hi,
+                         double sigma2, const double* omegas, const double* weights, int nomega, int ozaki_slices,
+                         double* out_e, double* out_t);
+
 #ifdef __cplusplus
 }
 #endif

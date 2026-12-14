@@ -14,6 +14,7 @@
 #include "operators/gto_grid.hpp"
 #include "operators/gto_snk.hpp"
 #include "operators/gto_rpa.hpp"
+#include "operators/gto_dyson_rpa.hpp"
 #include "operators/gto_thc.hpp"
 #include "operators/gto_rpa_thc.hpp"
 #include "operators/gto_rpa_nmr.hpp"
@@ -2426,6 +2427,149 @@ int ldft_gto_thc_nmr_response_uks(ldft_gto_thc* t, const double* co_a, int nocca
                               noccb, cv_b, nvirtb, eps_ob, eps_vb, c1_ob, c1_vb, f1_oob, f1_vvb, omegas, weights,
                               nomega, need_mag != 0, p0_oo_a, p0_vv_a, p0_oo_b, p0_vv_b, p1_oo_a, p1_vv_a, p1_oo_b,
                               p1_vv_b);
+  });
+}
+
+int ldft_gto_vxc_v7(ldft_gto* g, double x_scale, double c_scale, double omega_x, double omega_c_lo, double omega_c_hi,
+                    double c_mr_os, const double* x, const double* y, int ncol, double* v, double* exc, double* nelec) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(!g->mgpu && g->grid, "gto_v7: requires single-GPU grid");
+    const int n = g->orb.nsph;
+    const i64 nn = static_cast<i64>(n) * n;
+    ArenaScope sc(g->dev->arena());
+    double* dx = g->dev->arena().alloc<double>(static_cast<i64>(n) * ncol);
+    double* dy = (y == x) ? dx : g->dev->arena().alloc<double>(static_cast<i64>(n) * ncol);
+    g->dev->upload(dx, x, static_cast<i64>(n) * ncol * sizeof(double));
+    if (dy != dx) g->dev->upload(dy, y, static_cast<i64>(n) * ncol * sizeof(double));
+    g->grid->set_single(g->single);
+    g->grid->set_mode(g->xc_mode);
+    const gto::GtoXc xc{gto::kGtoSrR2ScanItyhV7, x_scale, c_scale, omega_x, omega_c_lo, omega_c_hi, c_mr_os};
+    const auto r = g->grid->vxc(xc, dx, dy, ncol, g->d_out, nullptr);
+    g->dev->download(v, g->d_out, nn * sizeof(double));
+    *exc = r.first;
+    *nelec = r.second;
+  });
+}
+
+int ldft_gto_vxc_uks_v7(ldft_gto* g, double x_scale, double c_scale, double omega_x, double omega_c_lo,
+                        double omega_c_hi, double c_mr_os, const double* xa, const double* ya, int ncola,
+                        const double* xb, const double* yb, int ncolb, double* va, double* vb, double* exc,
+                        double* nelec) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(!g->mgpu && g->grid, "gto_v7: requires single-GPU grid");
+    LDFT_REQUIRE(ncola >= 0 && ncolb >= 0, "gto_v7: invalid UKS factor columns");
+    const int n = g->orb.nsph;
+    const i64 nn = static_cast<i64>(n) * n;
+    ArenaScope sc(g->dev->arena());
+    double* dxa = ncola > 0 ? g->dev->arena().alloc<double>(static_cast<i64>(n) * ncola) : nullptr;
+    double* dya = (ncola > 0 && ya != xa) ? g->dev->arena().alloc<double>(static_cast<i64>(n) * ncola) : dxa;
+    if (dxa) g->dev->upload(dxa, xa, static_cast<i64>(n) * ncola * sizeof(double));
+    if (dya && dya != dxa) g->dev->upload(dya, ya, static_cast<i64>(n) * ncola * sizeof(double));
+    double* dxb = ncolb > 0 ? g->dev->arena().alloc<double>(static_cast<i64>(n) * ncolb) : nullptr;
+    double* dyb = (ncolb > 0 && yb != xb) ? g->dev->arena().alloc<double>(static_cast<i64>(n) * ncolb) : dxb;
+    if (dxb) g->dev->upload(dxb, xb, static_cast<i64>(n) * ncolb * sizeof(double));
+    if (dyb && dyb != dxb) g->dev->upload(dyb, yb, static_cast<i64>(n) * ncolb * sizeof(double));
+    double* dvb = g->dev->arena().alloc<double>(nn);
+    g->grid->set_single(g->single);
+    g->grid->set_mode(g->xc_mode);
+    const gto::GtoXc xc{gto::kGtoSrR2ScanItyhV7, x_scale, c_scale, omega_x, omega_c_lo, omega_c_hi, c_mr_os};
+    const auto r = g->grid->vxc_uks(xc, dxa, dya, ncola, dxb, dyb, ncolb, g->d_out, dvb);
+    g->dev->download(va, g->d_out, nn * sizeof(double));
+    g->dev->download(vb, dvb, nn * sizeof(double));
+    *exc = r.first;
+    *nelec = r.second;
+  });
+}
+
+int ldft_gto_vxc_giao_v7(ldft_gto* g, double x_scale, double c_scale, double omega_x, double omega_c_lo,
+                         double omega_c_hi, double c_mr_os, const double* x, const double* y, int ncol, double* v) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(!g->mgpu && g->grid, "gto_v7: GIAO requires single-GPU grid");
+    const int n = g->orb.nsph;
+    const i64 n3 = 3LL * n * n;
+    ArenaScope sc(g->dev->arena());
+    double* dx = g->dev->arena().alloc<double>(static_cast<i64>(n) * ncol);
+    double* dy = (y == x) ? dx : g->dev->arena().alloc<double>(static_cast<i64>(n) * ncol);
+    double* dv = g->dev->arena().alloc<double>(n3);
+    g->dev->upload(dx, x, static_cast<i64>(n) * ncol * sizeof(double));
+    if (dy != dx) g->dev->upload(dy, y, static_cast<i64>(n) * ncol * sizeof(double));
+    const gto::GtoXc xc{gto::kGtoSrR2ScanItyhV7, x_scale, c_scale, omega_x, omega_c_lo, omega_c_hi, c_mr_os};
+    g->grid->vxc_giao(xc, dx, dy, ncol, dv);
+    g->dev->download(v, dv, n3 * sizeof(double));
+  });
+}
+
+int ldft_gto_vxc_giao_uks_v7(ldft_gto* g, double x_scale, double c_scale, double omega_x, double omega_c_lo,
+                             double omega_c_hi, double c_mr_os, const double* xa, int na, const double* xb, int nb,
+                             double* va, double* vb) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(!g->mgpu && g->grid, "gto_v7: UKS GIAO requires single-GPU grid");
+    const int n = g->orb.nsph;
+    const i64 n3 = 3LL * n * n;
+    ArenaScope sc(g->dev->arena());
+    double* dxa = na > 0 ? g->dev->arena().alloc<double>(static_cast<i64>(n) * na) : nullptr;
+    double* dxb = nb > 0 ? g->dev->arena().alloc<double>(static_cast<i64>(n) * nb) : nullptr;
+    if (dxa) g->dev->upload(dxa, xa, static_cast<i64>(n) * na * sizeof(double));
+    if (dxb) g->dev->upload(dxb, xb, static_cast<i64>(n) * nb * sizeof(double));
+    double* dva = g->dev->arena().alloc<double>(n3);
+    double* dvb = g->dev->arena().alloc<double>(n3);
+    const gto::GtoXc xc{gto::kGtoSrR2ScanItyhV7, x_scale, c_scale, omega_x, omega_c_lo, omega_c_hi, c_mr_os};
+    g->grid->vxc_giao_uks(xc, dxa, na, dxb, nb, dva, dvb);
+    g->dev->download(va, dva, n3 * sizeof(double));
+    g->dev->download(vb, dvb, n3 * sizeof(double));
+  });
+}
+
+int ldft_gto_v7_corr(ldft_gto* g, const double* co_full, int nocc_full, int ncore, const double* cv, int nvirt,
+                     const double* eps_o_act, const double* eps_v, const double* points, int npoints, double omega_lo,
+                     double omega_hi, double sigma2, const double* omegas, const double* weights, int nomega,
+                     int ozaki_slices, double* out_e, double* out_t) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->df && !g->mgpu, "gto_v7_corr: requires single-GPU dense DF fit_j");
+    const auto r = gto::ri_v7_corr(*g->df, co_full, nocc_full, ncore, cv, nvirt, eps_o_act, eps_v, points, npoints,
+                                   omega_lo, omega_hi, sigma2, omegas, weights, nomega, ozaki_slices);
+    if (out_e) {
+      out_e[0] = r.ec_drpa;
+      out_e[1] = r.ec_dyson;
+      out_e[2] = r.ec_mr_os;
+      out_e[3] = r.ec_os_hi;
+      out_e[4] = r.ec_os_lo;
+      out_e[5] = r.x_min;
+    }
+    if (out_t) {
+      out_t[0] = r.t_grid;
+      out_t[1] = r.t_bia;
+      out_t[2] = r.t_dyson;
+      out_t[3] = r.t_mros;
+    }
+  });
+}
+
+int ldft_gto_v7_corr_uks(ldft_gto* g, const double* co_a_full, int nocca_full, int ncore_a, const double* cv_a,
+                         int nvirta, const double* eps_oa_act, const double* eps_va, const double* co_b_full,
+                         int noccb_full, int ncore_b, const double* cv_b, int nvirtb, const double* eps_ob_act,
+                         const double* eps_vb, const double* points, int npoints, double omega_lo, double omega_hi,
+                         double sigma2, const double* omegas, const double* weights, int nomega, int ozaki_slices,
+                         double* out_e, double* out_t) {
+  return guarded_on(g, [&] {
+    LDFT_REQUIRE(g->df && !g->mgpu, "gto_v7_corr_uks: requires single-GPU dense DF fit_j");
+    const auto r = gto::ri_v7_corr_uks(*g->df, co_a_full, nocca_full, ncore_a, cv_a, nvirta, eps_oa_act, eps_va,
+                                       co_b_full, noccb_full, ncore_b, cv_b, nvirtb, eps_ob_act, eps_vb, points,
+                                       npoints, omega_lo, omega_hi, sigma2, omegas, weights, nomega, ozaki_slices);
+    if (out_e) {
+      out_e[0] = r.ec_drpa;
+      out_e[1] = r.ec_dyson;
+      out_e[2] = r.ec_mr_os;
+      out_e[3] = r.ec_os_hi;
+      out_e[4] = r.ec_os_lo;
+      out_e[5] = r.x_min;
+    }
+    if (out_t) {
+      out_t[0] = r.t_grid;
+      out_t[1] = r.t_bia;
+      out_t[2] = r.t_dyson;
+      out_t[3] = r.t_mros;
+    }
   });
 }
 

@@ -19,6 +19,7 @@
 #include "operators/gto_rpa.hpp"
 #include "operators/xc_generated.hpp"
 #include "operators/xc_sr.hpp"
+#include "operators/xc_sr_v7.hpp"
 
 namespace ldft::gto {
 namespace {
@@ -194,6 +195,10 @@ __device__ inline void xc_eval(GtoXc xc, double rho, double sigma, double tau, d
   } else if (xc.kind == kGtoSrR2ScanItyhDrpaDamp) {
     xcg_sr_r2scan_x_ityh(rho, sigma, tau, xc.omega, ex, dx, sx, tx);
     xcg_sr_r2scan_c_v6(rho, sigma, tau, xc.omega, SrCorrMode::kDrpaDamp, ec, dc, sc, tc);
+  } else if (xc.kind == kGtoSrR2ScanItyhV7) {
+    const double om_lo = (xc.omega_c_lo > 0.0) ? xc.omega_c_lo : xc.omega;
+    xcg_sr_r2scan_x_ityh(rho, sigma, tau, xc.omega, ex, dx, sx, tx);
+    xcg_sr_r2scan_c_v7(rho, sigma, tau, om_lo, xc.omega_c_hi, xc.c_mr_os, ec, dc, sc, tc);
   }
   e = xc.x_scale * ex + xc.c_scale * ec;
   vr = xc.x_scale * dx + xc.c_scale * dc;
@@ -222,7 +227,7 @@ __device__ inline void xc_eval_x_channel(GtoXc xc, double r2, double s4, double 
     xcg_sr_r2scan_x(r2, s4, t2, xc.omega, ex, dx, sx, tx);
   } else if (xc.kind == kGtoSrR2ScanItyhDrpa || xc.kind == kGtoSrR2ScanItyh ||
              xc.kind == kGtoSrR2ScanItyhSosex || xc.kind == kGtoSrR2ScanItyhAxk ||
-             xc.kind == kGtoSrR2ScanItyhDrpaDamp) {
+             xc.kind == kGtoSrR2ScanItyhDrpaDamp || xc.kind == kGtoSrR2ScanItyhV7) {
     xcg_sr_r2scan_x_ityh(r2, s4, t2, xc.omega, ex, dx, sx, tx);
   }
 }
@@ -290,6 +295,9 @@ __device__ inline void xc_eval_uks(GtoXc xc, double ra, double rb, double saa, d
       xcg_sr_r2scan_c_v6_uks(ra, rb, st, ta + tb, xc.omega, SrCorrMode::kAxk, ec, dca, dcb, dsc, dtc);
     } else if (xc.kind == kGtoSrR2ScanItyhDrpaDamp) {
       xcg_sr_r2scan_c_v6_uks(ra, rb, st, ta + tb, xc.omega, SrCorrMode::kDrpaDamp, ec, dca, dcb, dsc, dtc);
+    } else if (xc.kind == kGtoSrR2ScanItyhV7) {
+      const double om_lo = (xc.omega_c_lo > 0.0) ? xc.omega_c_lo : xc.omega;
+      xcg_sr_r2scan_c_v7_uks(ra, rb, st, ta + tb, om_lo, xc.omega_c_hi, xc.c_mr_os, ec, dca, dcb, dsc, dtc);
     }
   }
 
