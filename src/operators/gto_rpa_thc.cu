@@ -749,8 +749,8 @@ inline SpaceTimeGrid build_space_time_grid(double dmin, double dmax, const doubl
     return st;
   }
 
-  // Fast FP32/SplitBf16 path: compact Kaltak-Kresse minimax basis (1e-5 target saves ~30% tau nodes at <1e-6 Ha).
-  const int ntau = std::max(12, minimax_recommended_n(d0, d1, 1.0e-5));
+  // Fast FP32/SplitBf16 path: compact Kaltak-Kresse minimax basis (1e-7 target required for < 0.05 kcal/mol dRPA).
+  const int ntau = std::max(16, minimax_recommended_n(d0, d1, 1.0e-7));
   const MinimaxGrid mg = minimax_grid(ntau, d0, d1);
   st.ntau = ntau;
   st.tau = mg.tau;

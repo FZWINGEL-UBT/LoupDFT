@@ -2126,7 +2126,7 @@ def _thc_grid_spec(chg: int, na: int, lmax: int, level: int):
     rad_add = 0 if lvl == 0 else (2 if lvl == 1 else 4)
     if chg <= 2:
         rmin_f = 0.02
-        n_rad = (6 if na <= 5 else 8) + rad_add
+        n_rad = (6 if na <= 7 else 8) + rad_add
         tiers = ((0.0, 0.22, 6), (0.22, 2.2, 14), (2.2, np.inf, 6))
     elif chg <= 18:
         rmin_f = 0.015
