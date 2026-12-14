@@ -185,6 +185,15 @@ __device__ inline void xc_eval(GtoXc xc, double rho, double sigma, double tau, d
   } else if (xc.kind == kGtoSrR2ScanItyh) {
     xcg_sr_r2scan_x_ityh(rho, sigma, tau, xc.omega, ex, dx, sx, tx);
     xcg_sr_r2scan_c(rho, sigma, tau, xc.omega, 0.0, ec, dc, sc, tc);
+  } else if (xc.kind == kGtoSrR2ScanItyhSosex) {
+    xcg_sr_r2scan_x_ityh(rho, sigma, tau, xc.omega, ex, dx, sx, tx);
+    xcg_sr_r2scan_c_v6(rho, sigma, tau, xc.omega, SrCorrMode::kSosex, ec, dc, sc, tc);
+  } else if (xc.kind == kGtoSrR2ScanItyhAxk) {
+    xcg_sr_r2scan_x_ityh(rho, sigma, tau, xc.omega, ex, dx, sx, tx);
+    xcg_sr_r2scan_c_v6(rho, sigma, tau, xc.omega, SrCorrMode::kAxk, ec, dc, sc, tc);
+  } else if (xc.kind == kGtoSrR2ScanItyhDrpaDamp) {
+    xcg_sr_r2scan_x_ityh(rho, sigma, tau, xc.omega, ex, dx, sx, tx);
+    xcg_sr_r2scan_c_v6(rho, sigma, tau, xc.omega, SrCorrMode::kDrpaDamp, ec, dc, sc, tc);
   }
   e = xc.x_scale * ex + xc.c_scale * ec;
   vr = xc.x_scale * dx + xc.c_scale * dc;
@@ -211,7 +220,9 @@ __device__ inline void xc_eval_x_channel(GtoXc xc, double r2, double s4, double 
     xcg_sr_r2scan_x(r2, s4, t2, 0.0, ex, dx, sx, tx);
   } else if (xc.kind == kGtoSrR2ScanDrpa || xc.kind == kGtoSrR2Scan) {
     xcg_sr_r2scan_x(r2, s4, t2, xc.omega, ex, dx, sx, tx);
-  } else if (xc.kind == kGtoSrR2ScanItyhDrpa || xc.kind == kGtoSrR2ScanItyh) {
+  } else if (xc.kind == kGtoSrR2ScanItyhDrpa || xc.kind == kGtoSrR2ScanItyh ||
+             xc.kind == kGtoSrR2ScanItyhSosex || xc.kind == kGtoSrR2ScanItyhAxk ||
+             xc.kind == kGtoSrR2ScanItyhDrpaDamp) {
     xcg_sr_r2scan_x_ityh(r2, s4, t2, xc.omega, ex, dx, sx, tx);
   }
 }
@@ -273,6 +284,12 @@ __device__ inline void xc_eval_uks(GtoXc xc, double ra, double rb, double saa, d
       xcg_sr_r2scan_c_uks(ra, rb, st, ta + tb, xc.omega, 1.0, ec, dca, dcb, dsc, dtc);
     } else if (xc.kind == kGtoSrR2Scan || xc.kind == kGtoSrR2ScanItyh) {
       xcg_sr_r2scan_c_uks(ra, rb, st, ta + tb, xc.omega, 0.0, ec, dca, dcb, dsc, dtc);
+    } else if (xc.kind == kGtoSrR2ScanItyhSosex) {
+      xcg_sr_r2scan_c_v6_uks(ra, rb, st, ta + tb, xc.omega, SrCorrMode::kSosex, ec, dca, dcb, dsc, dtc);
+    } else if (xc.kind == kGtoSrR2ScanItyhAxk) {
+      xcg_sr_r2scan_c_v6_uks(ra, rb, st, ta + tb, xc.omega, SrCorrMode::kAxk, ec, dca, dcb, dsc, dtc);
+    } else if (xc.kind == kGtoSrR2ScanItyhDrpaDamp) {
+      xcg_sr_r2scan_c_v6_uks(ra, rb, st, ta + tb, xc.omega, SrCorrMode::kDrpaDamp, ec, dca, dcb, dsc, dtc);
     }
   }
 
@@ -762,6 +779,7 @@ GtoGrid::~GtoGrid() {
   if (wt_ca_) (void)gpuFree(wt_ca_);
   if (wt_cb_) (void)gpuFree(wt_cb_);
   if (fxc_rg0_) (void)gpuFree(fxc_rg0_);
+  if (fxc_rg0_uks_) (void)gpuFree(fxc_rg0_uks_);
 }
 
 // The grid stays fixed through the SCF and the NMR terms, so each chunk's AO values and gradients are kept after
@@ -910,8 +928,13 @@ void GtoGrid::density_uks(int c, const GtoXc& xc, const double* phi, const doubl
     eval_spin(xb, nb_occ, pxb);
   }
   if (pt) pt->mark("dens_gemm");
-  density_and_potential_uks(dev_, xc, n, na_occ, nb_occ, pxa, pxb, points_ + 4LL * chunks_[c].p0, pva, pvb, ew, nwa,
-                            nwb);
+  if (xc.kind == kGtoLda || xc.kind == kGtoPbe) {
+    density_and_potential_uks(dev_, xc, n, na_occ, nb_occ, pxa, pxb, points_ + 4LL * chunks_[c].p0, pva, pvb, ew, nwa,
+                              nwb);
+  } else {
+    density_and_potential_uks(dev_, xc, n, na_occ, pxa, pxa, nb_occ, pxb, pxb, points_ + 4LL * chunks_[c].p0, pva, pvb,
+                              ew, nwa);
+  }
   if (pt) pt->mark("dens_xc");
 }
 
@@ -1631,7 +1654,7 @@ std::pair<double, double> GtoGrid::vv10(double b, double c_param, const double* 
 }
 
 void GtoGrid::vxc_giao(const GtoXc& xc, const double* xf, const double* yf, int ncol, double* v) {
-  LDFT_REQUIRE(xc.kind >= kGtoLda && xc.kind <= kGtoSrR2ScanItyh, "gto: unknown GIAO XC kind " << xc.kind);
+  LDFT_REQUIRE(xc.kind >= kGtoLda && xc.kind <= kGtoXcKindMax, "gto: unknown GIAO XC kind " << xc.kind);
   // (R_m x r)_x is linear in R_m: with the symmetric
   //   T^a_mn = int r_a [vrho phi_m phi_n + u . (grad phi_m phi_n + phi_m grad phi_n)] + int u_a phi_m phi_n,
   // u = 2 vsigma grad rho, = C_a + C_a^T, C_a = Phi0^T (r_a w + u_a phi0 / 2), w = vrho phi0 / 2 + u . grad phi
@@ -1849,7 +1872,7 @@ std::array<double, 3> GtoGrid::vxc_uks(const GtoXc& xc, const double* xa, int na
 
 void GtoGrid::vxc_giao_uks(const GtoXc& xc, const double* xa, int na_occ, const double* xb, int nb_occ, double* va,
                            double* vb) {
-  LDFT_REQUIRE(xc.kind >= kGtoLda && xc.kind <= kGtoSrR2ScanItyh, "gto: unknown UKS GIAO XC kind " << xc.kind);
+  LDFT_REQUIRE(xc.kind >= kGtoLda && xc.kind <= kGtoXcKindMax, "gto: unknown UKS GIAO XC kind " << xc.kind);
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
   PhaseTimer pt(dev_, "vxc_giao_uks");
@@ -2109,7 +2132,7 @@ void eval_current_rhs_chunk(Device& dev, int n, int ncol, const double* pts, con
 }  // namespace
 
 void GtoGrid::vxc_giao_current_rhs(const GtoXc& xc, const double* xf, int ncol, const double* l_oo, double* v_curr) {
-  LDFT_REQUIRE(xc.kind >= kGtoLda && xc.kind <= kGtoSrR2ScanItyh, "gto: unknown current XC kind " << xc.kind);
+  LDFT_REQUIRE(xc.kind >= kGtoLda && xc.kind <= kGtoXcKindMax, "gto: unknown current XC kind " << xc.kind);
   const i64 nn = static_cast<i64>(nao_) * nao_;
   const std::size_t wt_bytes = static_cast<std::size_t>(std::max(npoints_, 1)) * sizeof(double);
   if (!wt_c_) LDFT_CUDA(gpuMalloc(reinterpret_cast<void**>(&wt_c_), wt_bytes));
@@ -2186,7 +2209,7 @@ void GtoGrid::vxc_giao_current_rhs(const GtoXc& xc, const double* xf, int ncol, 
 void GtoGrid::vxc_giao_current_rhs_uks(const GtoXc& xc, const double* xa, int na_occ, const double* l_oo_a,
                                        const double* xb, int nb_occ, const double* l_oo_b, double* va_curr,
                                        double* vb_curr) {
-  LDFT_REQUIRE(xc.kind >= kGtoLda && xc.kind <= kGtoSrR2ScanItyh, "gto: unknown UKS current XC kind " << xc.kind);
+  LDFT_REQUIRE(xc.kind >= kGtoLda && xc.kind <= kGtoXcKindMax, "gto: unknown UKS current XC kind " << xc.kind);
   const i64 nn = static_cast<i64>(nao_) * nao_;
   const std::size_t wt_bytes = static_cast<std::size_t>(std::max(npoints_, 1)) * sizeof(double);
   if (!wt_ca_) LDFT_CUDA(gpuMalloc(reinterpret_cast<void**>(&wt_ca_), wt_bytes));
@@ -2392,7 +2415,7 @@ void GtoGrid::fxc_set_ref(const double* x0, int ncol0) {
 
 void GtoGrid::fxc_apply(const GtoXc& xc, const double* dx, const double* dy, int ncol_d, double h, double* v,
                         bool proj_right) {
-  LDFT_REQUIRE(xc.kind >= kGtoLda && xc.kind <= kGtoSrR2ScanItyh, "gto: unknown XC kind " << xc.kind);
+  LDFT_REQUIRE(xc.kind >= kGtoLda && xc.kind <= kGtoXcKindMax, "gto: unknown XC kind " << xc.kind);
   LDFT_REQUIRE(fxc_rg0_ != nullptr, "gto: fxc_apply requires a prior fxc_set_ref call");
   LDFT_REQUIRE(h > 0.0, "gto: fxc_apply requires h > 0");
   LDFT_REQUIRE(!proj_right || ncol_d > 0, "gto: fxc_apply(proj_right) requires factor mode (ncol_d > 0)");
@@ -2657,7 +2680,7 @@ void GtoGrid::fxc_apply(const GtoXc& xc, const double* dx, const double* dy, int
 }
 
 void GtoGrid::fxc_giao(const GtoXc& xc, const double* dm_delta, double h, double* v) {
-  LDFT_REQUIRE(xc.kind >= kGtoLda && xc.kind <= kGtoSrR2ScanItyh, "gto: unknown GIAO XC kind " << xc.kind);
+  LDFT_REQUIRE(xc.kind >= kGtoLda && xc.kind <= kGtoXcKindMax, "gto: unknown GIAO XC kind " << xc.kind);
   LDFT_REQUIRE(fxc_rg0_ != nullptr, "gto: fxc_giao requires a prior fxc_set_ref call");
   LDFT_REQUIRE(h > 0.0, "gto: fxc_giao requires h > 0");
   const int nb = block_, nao = nao_, nm = nact_max_;
@@ -2807,6 +2830,806 @@ void GtoGrid::fxc_giao(const GtoXc& xc, const double* dm_delta, double h, double
     }
     v[i] = val;
   });
+}
+
+void GtoGrid::xc_pot_and_deriv(int c, const GtoXc& xc, const double* phi, const double* q0, const double* qp, double h,
+                               double* pv0, double* pvd, double* ew0, double* ewd) {
+  const int n = chunks_[c].n, na = chunks_[c].na;
+  const i64 ld = 4LL * n;
+  const bool mgga = is_gto_mgga(xc.kind);
+  const double* pts = points_ + 4LL * chunks_[c].p0;
+  parallel_for(dev_, n, [=] __device__(i64 g) {
+    double r0 = 0.0, g0x = 0.0, g0y = 0.0, g0z = 0.0, t0 = 0.0;
+    double dr = 0.0, dgx = 0.0, dgy = 0.0, dgz = 0.0, dt = 0.0;
+    for (int m = 0; m < na; ++m) {
+      const double* pm = phi + m * ld;
+      const double* q0m = q0 + m * ld;
+      const double* qpm = qp + m * ld;
+      const double p0 = pm[g], px = pm[n + g], py = pm[2 * n + g], pz = pm[3 * n + g];
+      const double q00 = q0m[g], qp0 = qpm[g];
+      r0 += p0 * q00;
+      g0x += 2.0 * px * q00;
+      g0y += 2.0 * py * q00;
+      g0z += 2.0 * pz * q00;
+      dr += p0 * qp0;
+      dgx += 2.0 * px * qp0;
+      dgy += 2.0 * py * qp0;
+      dgz += 2.0 * pz * qp0;
+      if (mgga) {
+        t0 += 0.5 * (px * q0m[n + g] + py * q0m[2 * n + g] + pz * q0m[3 * n + g]);
+        dt += 0.5 * (px * qpm[n + g] + py * qpm[2 * n + g] + pz * qpm[3 * n + g]);
+      }
+    }
+    const double w = pts[4 * g + 3];
+    double e0, vr0, vs0, vt0;
+    xc_eval(xc, r0, g0x * g0x + g0y * g0y + g0z * g0z, t0, e0, vr0, vs0, vt0);
+    pv0[g] = w * vr0;
+    pv0[n + g] = 2.0 * w * vs0 * g0x;
+    pv0[2 * n + g] = 2.0 * w * vs0 * g0y;
+    pv0[3 * n + g] = 2.0 * w * vs0 * g0z;
+    if (mgga) pv0[4LL * n + g] = 0.25 * w * vt0;
+    ew0[g] = w * e0;
+
+    if (r0 <= 1.0e-14) {
+      pvd[g] = pvd[n + g] = pvd[2 * n + g] = pvd[3 * n + g] = 0.0;
+      if (mgga) pvd[4LL * n + g] = 0.0;
+      ewd[g] = 0.0;
+      return;
+    }
+    double hl = h;
+    const double ar = fabs(dr);
+    if (hl * ar > 0.25 * r0) hl = 0.25 * r0 / ar;
+    if (mgga && t0 > 1.0e-14) {
+      const double at = fabs(dt);
+      if (hl * at > 0.25 * t0) hl = 0.25 * t0 / at;
+    }
+    if (hl <= 1.0e-15) {
+      pvd[g] = pvd[n + g] = pvd[2 * n + g] = pvd[3 * n + g] = 0.0;
+      if (mgga) pvd[4LL * n + g] = 0.0;
+      ewd[g] = 0.0;
+      return;
+    }
+    const double gpx = g0x + hl * dgx, gpy = g0y + hl * dgy, gpz = g0z + hl * dgz;
+    const double gmx = g0x - hl * dgx, gmy = g0y - hl * dgy, gmz = g0z - hl * dgz;
+    double ep, vrp, vsp, vtp, em, vrm, vsm, vtm;
+    xc_eval(xc, r0 + hl * dr, gpx * gpx + gpy * gpy + gpz * gpz, t0 + hl * dt, ep, vrp, vsp, vtp);
+    xc_eval(xc, r0 - hl * dr, gmx * gmx + gmy * gmy + gmz * gmz, t0 - hl * dt, em, vrm, vsm, vtm);
+    const double inv2h = 0.5 / hl;
+    pvd[g] = inv2h * w * (vrp - vrm);
+    pvd[n + g] = inv2h * 2.0 * w * (vsp * gpx - vsm * gmx);
+    pvd[2 * n + g] = inv2h * 2.0 * w * (vsp * gpy - vsm * gmy);
+    pvd[3 * n + g] = inv2h * 2.0 * w * (vsp * gpz - vsm * gmz);
+    if (mgga) pvd[4LL * n + g] = inv2h * 0.25 * w * (vtp - vtm);
+    ewd[g] = inv2h * w * (ep - em);
+  });
+}
+
+void GtoGrid::xc_pot_and_deriv_uks(int c, const GtoXc& xc, const double* phi, const double* q0a, const double* q0b,
+                                   const double* qpa, const double* qpb, double h, double* pv0a, double* pv0b,
+                                   double* pvda, double* pvdb, double* ew0, double* ewd) {
+  const int n = chunks_[c].n, na = chunks_[c].na;
+  const i64 ld = 4LL * n;
+  const bool mgga = is_gto_mgga(xc.kind);
+  const double* pts = points_ + 4LL * chunks_[c].p0;
+  parallel_for(dev_, n, [=] __device__(i64 g) {
+    double ra0 = 0.0, ga0[3] = {0.0, 0.0, 0.0}, ta0 = 0.0;
+    double dra = 0.0, dga[3] = {0.0, 0.0, 0.0}, dta = 0.0;
+    double rb0 = 0.0, gb0[3] = {0.0, 0.0, 0.0}, tb0 = 0.0;
+    double drb = 0.0, dgb[3] = {0.0, 0.0, 0.0}, dtb = 0.0;
+    for (int m = 0; m < na; ++m) {
+      const double* pm = phi + m * ld;
+      const double p0 = pm[g], px = pm[n + g], py = pm[2 * n + g], pz = pm[3 * n + g];
+      if (q0a) {
+        const double* qm = q0a + m * ld;
+        const double q00 = qm[g];
+        ra0 += p0 * q00;
+        ga0[0] += 2.0 * px * q00;
+        ga0[1] += 2.0 * py * q00;
+        ga0[2] += 2.0 * pz * q00;
+        if (mgga) ta0 += 0.5 * (px * qm[n + g] + py * qm[2 * n + g] + pz * qm[3 * n + g]);
+      }
+      if (qpa) {
+        const double* qm = qpa + m * ld;
+        const double q00 = qm[g];
+        dra += p0 * q00;
+        dga[0] += 2.0 * px * q00;
+        dga[1] += 2.0 * py * q00;
+        dga[2] += 2.0 * pz * q00;
+        if (mgga) dta += 0.5 * (px * qm[n + g] + py * qm[2 * n + g] + pz * qm[3 * n + g]);
+      }
+      if (q0b) {
+        const double* qm = q0b + m * ld;
+        const double q00 = qm[g];
+        rb0 += p0 * q00;
+        gb0[0] += 2.0 * px * q00;
+        gb0[1] += 2.0 * py * q00;
+        gb0[2] += 2.0 * pz * q00;
+        if (mgga) tb0 += 0.5 * (px * qm[n + g] + py * qm[2 * n + g] + pz * qm[3 * n + g]);
+      }
+      if (qpb) {
+        const double* qm = qpb + m * ld;
+        const double q00 = qm[g];
+        drb += p0 * q00;
+        dgb[0] += 2.0 * px * q00;
+        dgb[1] += 2.0 * py * q00;
+        dgb[2] += 2.0 * pz * q00;
+        if (mgga) dtb += 0.5 * (px * qm[n + g] + py * qm[2 * n + g] + pz * qm[3 * n + g]);
+      }
+    }
+    const double w = pts[4 * g + 3];
+    const double saa0 = ga0[0] * ga0[0] + ga0[1] * ga0[1] + ga0[2] * ga0[2];
+    const double sbb0 = gb0[0] * gb0[0] + gb0[1] * gb0[1] + gb0[2] * gb0[2];
+    const double sab0 = ga0[0] * gb0[0] + ga0[1] * gb0[1] + ga0[2] * gb0[2];
+    double e0, vra0, vrb0, vsaa0, vsab0, vsbb0, vta0, vtb0;
+    xc_eval_uks(xc, ra0, rb0, saa0, sab0, sbb0, ta0, tb0, e0, vra0, vrb0, vsaa0, vsab0, vsbb0, vta0, vtb0);
+    pv0a[g] = w * vra0;
+    pv0b[g] = w * vrb0;
+    for (int a = 0; a < 3; ++a) {
+      pv0a[(a + 1) * static_cast<i64>(n) + g] = w * (2.0 * vsaa0 * ga0[a] + vsab0 * gb0[a]);
+      pv0b[(a + 1) * static_cast<i64>(n) + g] = w * (2.0 * vsbb0 * gb0[a] + vsab0 * ga0[a]);
+    }
+    if (mgga) {
+      pv0a[4LL * n + g] = 0.25 * w * vta0;
+      pv0b[4LL * n + g] = 0.25 * w * vtb0;
+    }
+    ew0[g] = w * e0;
+
+    if (ra0 <= 1.0e-14) { dra = dga[0] = dga[1] = dga[2] = dta = 0.0; }
+    if (rb0 <= 1.0e-14) { drb = dgb[0] = dgb[1] = dgb[2] = dtb = 0.0; }
+    if (ra0 + rb0 <= 1.0e-14) {
+      for (int a = 0; a < 4; ++a) {
+        pvda[a * static_cast<i64>(n) + g] = 0.0;
+        pvdb[a * static_cast<i64>(n) + g] = 0.0;
+      }
+      if (mgga) { pvda[4LL * n + g] = pvdb[4LL * n + g] = 0.0; }
+      ewd[g] = 0.0;
+      return;
+    }
+    double hl = h;
+    if (ra0 > 1.0e-14) {
+      const double ara = fabs(dra);
+      if (hl * ara > 0.25 * ra0) hl = 0.25 * ra0 / ara;
+      if (mgga && ta0 > 1.0e-14) {
+        const double ata = fabs(dta);
+        if (hl * ata > 0.25 * ta0) hl = 0.25 * ta0 / ata;
+      }
+    }
+    if (rb0 > 1.0e-14) {
+      const double arb = fabs(drb);
+      if (hl * arb > 0.25 * rb0) hl = 0.25 * rb0 / arb;
+      if (mgga && tb0 > 1.0e-14) {
+        const double atb = fabs(dtb);
+        if (hl * atb > 0.25 * tb0) hl = 0.25 * tb0 / atb;
+      }
+    }
+    if (hl <= 1.0e-15) {
+      for (int a = 0; a < 4; ++a) {
+        pvda[a * static_cast<i64>(n) + g] = 0.0;
+        pvdb[a * static_cast<i64>(n) + g] = 0.0;
+      }
+      if (mgga) { pvda[4LL * n + g] = pvdb[4LL * n + g] = 0.0; }
+      ewd[g] = 0.0;
+      return;
+    }
+    double gap[3], gam[3], gbp[3], gbm[3];
+    for (int a = 0; a < 3; ++a) {
+      gap[a] = ga0[a] + hl * dga[a];
+      gam[a] = ga0[a] - hl * dga[a];
+      gbp[a] = gb0[a] + hl * dgb[a];
+      gbm[a] = gb0[a] - hl * dgb[a];
+    }
+    const double saap = gap[0] * gap[0] + gap[1] * gap[1] + gap[2] * gap[2];
+    const double sbbp = gbp[0] * gbp[0] + gbp[1] * gbp[1] + gbp[2] * gbp[2];
+    const double sabp = gap[0] * gbp[0] + gap[1] * gbp[1] + gap[2] * gbp[2];
+    const double saam = gam[0] * gam[0] + gam[1] * gam[1] + gam[2] * gam[2];
+    const double sbbm = gbm[0] * gbm[0] + gbm[1] * gbm[1] + gbm[2] * gbm[2];
+    const double sabm = gam[0] * gbm[0] + gam[1] * gbm[1] + gam[2] * gbm[2];
+    double ep, vrap, vrbp, vsaap, vsabp, vsbbp, vtap, vtbp;
+    double em, vram, vrbm, vsaam, vsabm, vsbbm, vtam, vtbm;
+    xc_eval_uks(xc, ra0 + hl * dra, rb0 + hl * drb, saap, sabp, sbbp, ta0 + hl * dta, tb0 + hl * dtb,
+                ep, vrap, vrbp, vsaap, vsabp, vsbbp, vtap, vtbp);
+    xc_eval_uks(xc, ra0 - hl * dra, rb0 - hl * drb, saam, sabm, sbbm, ta0 - hl * dta, tb0 - hl * dtb,
+                em, vram, vrbm, vsaam, vsabm, vsbbm, vtam, vtbm);
+    const double inv2h = 0.5 / hl;
+    pvda[g] = inv2h * w * (vrap - vram);
+    pvdb[g] = inv2h * w * (vrbp - vrbm);
+    for (int a = 0; a < 3; ++a) {
+      pvda[(a + 1) * static_cast<i64>(n) + g] =
+          inv2h * w * ((2.0 * vsaap * gap[a] + vsabp * gbp[a]) - (2.0 * vsaam * gam[a] + vsabm * gbm[a]));
+      pvdb[(a + 1) * static_cast<i64>(n) + g] =
+          inv2h * w * ((2.0 * vsbbp * gbp[a] + vsabp * gap[a]) - (2.0 * vsbbm * gbm[a] + vsabm * gam[a]));
+    }
+    if (mgga) {
+      pvda[4LL * n + g] = inv2h * 0.25 * w * (vtap - vtam);
+      pvdb[4LL * n + g] = inv2h * 0.25 * w * (vtbp - vtbm);
+    }
+    ewd[g] = inv2h * w * (ep - em);
+  });
+}
+
+void GtoGrid::fxc_set_ref_uks(const double* xa0, int na0, const double* xb0, int nb0) {
+  const std::size_t bytes = static_cast<std::size_t>(10LL * std::max(npoints_, 1)) * sizeof(double);
+  if (!fxc_rg0_uks_) LDFT_CUDA(gpuMalloc(reinterpret_cast<void**>(&fxc_rg0_uks_), bytes));
+  dev_.zero(fxc_rg0_uks_, bytes);
+  if ((na0 <= 0 && nb0 <= 0) || npoints_ <= 0) return;
+  auto& ar = dev_.arena();
+  ArenaScope sc(ar);
+  const int nb = block_, nm = nact_max_;
+  double* phi_s = ar.alloc<double>(4LL * nb * nm);
+  double* xsa = (na0 > 0) ? ar.alloc<double>(static_cast<i64>(nm) * na0) : nullptr;
+  double* xsb = (nb0 > 0) ? ar.alloc<double>(static_cast<i64>(nm) * nb0) : nullptr;
+  double* pxa = (na0 > 0) ? ar.alloc<double>(4LL * nb * na0) : nullptr;
+  double* pxb = (nb0 > 0) ? ar.alloc<double>(4LL * nb * nb0) : nullptr;
+  const bool fixed_workspace = !ozaki_enabled(dev_);
+  for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
+    const int n = chunks_[c].n, na = chunks_[c].na;
+    if (na == 0) continue;
+    const i64 ld = 4LL * n;
+    const double* phi = ao(c, phi_s, fixed_workspace);
+    if (na0 > 0) {
+      gather_rows(c, xa0, na0, xsa);
+      skinny_gemm(dev_, static_cast<int>(ld), na, na0, phi, xsa, pxa);
+    }
+    if (nb0 > 0) {
+      gather_rows(c, xb0, nb0, xsb);
+      skinny_gemm(dev_, static_cast<int>(ld), na, nb0, phi, xsb, pxb);
+    }
+    double* rg = fxc_rg0_uks_ + 10LL * chunks_[c].p0;
+    const double* pa = pxa;
+    const double* pb = pxb;
+    parallel_for(dev_, n, [=] __device__(i64 g) {
+      double ra = 0.0, gax = 0.0, gay = 0.0, gaz = 0.0, ta = 0.0;
+      for (int k = 0; k < na0; ++k) {
+        const double* xk = pa + k * ld;
+        const double x0v = xk[g], x1 = xk[n + g], x2 = xk[2 * n + g], x3 = xk[3 * n + g];
+        ra += x0v * x0v;
+        gax += 2.0 * x1 * x0v;
+        gay += 2.0 * x2 * x0v;
+        gaz += 2.0 * x3 * x0v;
+        ta += 0.5 * (x1 * x1 + x2 * x2 + x3 * x3);
+      }
+      double rb = 0.0, gbx = 0.0, gby = 0.0, gbz = 0.0, tb = 0.0;
+      for (int k = 0; k < nb0; ++k) {
+        const double* xk = pb + k * ld;
+        const double x0v = xk[g], x1 = xk[n + g], x2 = xk[2 * n + g], x3 = xk[3 * n + g];
+        rb += x0v * x0v;
+        gbx += 2.0 * x1 * x0v;
+        gby += 2.0 * x2 * x0v;
+        gbz += 2.0 * x3 * x0v;
+        tb += 0.5 * (x1 * x1 + x2 * x2 + x3 * x3);
+      }
+      rg[0LL * n + g] = ra;
+      rg[1LL * n + g] = gax;
+      rg[2LL * n + g] = gay;
+      rg[3LL * n + g] = gaz;
+      rg[4LL * n + g] = ta;
+      rg[5LL * n + g] = rb;
+      rg[6LL * n + g] = gbx;
+      rg[7LL * n + g] = gby;
+      rg[8LL * n + g] = gbz;
+      rg[9LL * n + g] = tb;
+    });
+  }
+}
+
+void GtoGrid::fxc_apply_uks(const GtoXc& xc, const double* dxa, const double* dya, int na_d, const double* dxb,
+                            const double* dyb, int nb_d, double h, double* va, double* vb, bool proj_right) {
+  LDFT_REQUIRE(xc.kind >= kGtoLda && xc.kind <= kGtoXcKindMax, "gto: unknown XC kind " << xc.kind);
+  LDFT_REQUIRE(fxc_rg0_uks_ != nullptr, "gto: fxc_apply_uks requires a prior fxc_set_ref_uks call");
+  LDFT_REQUIRE(h > 0.0, "gto: fxc_apply_uks requires h > 0");
+  const bool dm_mode = (na_d < 0 && nb_d < 0);
+  LDFT_REQUIRE(!proj_right || !dm_mode, "gto: fxc_apply_uks(proj_right) requires factor mode");
+  LDFT_REQUIRE(dm_mode || (na_d >= 0 && nb_d >= 0), "gto: invalid UKS fxc_apply column counts");
+  const int nb = block_, nao = nao_, nm = nact_max_;
+  const i64 nn = static_cast<i64>(nao) * nao;
+  const i64 out_a = proj_right ? static_cast<i64>(nao) * na_d : nn;
+  const i64 out_b = proj_right ? static_cast<i64>(nao) * nb_d : nn;
+  if (va && out_a > 0) dev_.zero(va, static_cast<std::size_t>(out_a) * sizeof(double));
+  if (vb && out_b > 0) dev_.zero(vb, static_cast<std::size_t>(out_b) * sizeof(double));
+  if (npoints_ <= 0 || (!dm_mode && na_d == 0 && nb_d == 0)) return;
+  auto& ar = dev_.arena();
+  ArenaScope sc(ar);
+  const bool mgga = is_gto_mgga(xc.kind);
+  const int ntot_d = dm_mode ? 0 : (na_d + nb_d);
+  double* phi_s = ar.alloc<double>(4LL * nb * nm);
+  double* pva = ar.alloc<double>(5LL * nb);
+  double* pvb = ar.alloc<double>(5LL * nb);
+  double* w = proj_right ? nullptr : ar.alloc<double>(static_cast<i64>(nb) * nm);
+  double* sub = ar.alloc<double>(proj_right ? (static_cast<i64>(nm) * std::max({na_d, nb_d, 1}))
+                                            : (static_cast<i64>(nm) * nm));
+  double* acc_a = proj_right ? nullptr : ar.alloc_zero<double>(nn);
+  double* acc_b = proj_right ? nullptr : ar.alloc_zero<double>(nn);
+  double* xs = dm_mode ? nullptr : ar.alloc<double>(static_cast<i64>(nm) * 2 * ntot_d);
+  double* pxy = dm_mode ? nullptr : ar.alloc<double>(4LL * nb * 2 * ntot_d);
+  double* msub = dm_mode ? ar.alloc<double>(static_cast<i64>(nm) * nm) : nullptr;
+  double* qbuf_a = dm_mode ? ar.alloc<double>(4LL * nb * nm) : nullptr;
+  double* qbuf_b = dm_mode ? ar.alloc<double>(4LL * nb * nm) : nullptr;
+  const std::size_t tau3_bytes = static_cast<std::size_t>(3LL * nb * nm) * sizeof(double);
+  const bool stack_tau = !proj_right && mgga && (ar.capacity() - ar.used() > 2 * tau3_bytes + (64ULL << 20));
+  double* w3 = stack_tau ? ar.alloc<double>(3LL * nb * nm) : nullptr;
+  const bool fixed_workspace = !ozaki_enabled(dev_);
+
+  for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
+    const int n = chunks_[c].n, na = chunks_[c].na;
+    if (na == 0) continue;
+    const i64 ld = 4LL * n;
+    const double* phi = ao(c, phi_s, fixed_workspace);
+    const double* rg0 = fxc_rg0_uks_ + 10LL * chunks_[c].p0;
+    const double* pts = points_ + 4LL * chunks_[c].p0;
+    double* pxa = nullptr;
+    double* pya = nullptr;
+    double* pxb = nullptr;
+    double* pyb = nullptr;
+    if (dm_mode) {
+      const int* ao_idx = act_ao_ + chunks_[c].a0;
+      double* ms = msub;
+      if (dxa) {
+        parallel_for(dev_, static_cast<i64>(na) * na, [=] __device__(i64 i) {
+          const i64 r = i % na, q = i / na;
+          ms[i] = dxa[ao_idx[r] + static_cast<i64>(nao) * ao_idx[q]];
+        });
+        gemm(dev_, 'N', 'N', static_cast<int>(ld), na, na, 1.0, phi, static_cast<int>(ld), msub, na, 0.0, qbuf_a,
+             static_cast<int>(ld));
+      } else {
+        dev_.zero(qbuf_a, static_cast<std::size_t>(ld) * na * sizeof(double));
+      }
+      if (dxb) {
+        parallel_for(dev_, static_cast<i64>(na) * na, [=] __device__(i64 i) {
+          const i64 r = i % na, q = i / na;
+          ms[i] = dxb[ao_idx[r] + static_cast<i64>(nao) * ao_idx[q]];
+        });
+        gemm(dev_, 'N', 'N', static_cast<int>(ld), na, na, 1.0, phi, static_cast<int>(ld), msub, na, 0.0, qbuf_b,
+             static_cast<int>(ld));
+      } else {
+        dev_.zero(qbuf_b, static_cast<std::size_t>(ld) * na * sizeof(double));
+      }
+    } else {
+      i64 col_off = 0;
+      if (na_d > 0) {
+        gather_rows(c, dxa, na_d, xs + col_off * na);
+        gather_rows(c, dya, na_d, xs + (col_off + na_d) * na);
+        pxa = pxy + col_off * ld;
+        pya = pxy + (col_off + na_d) * ld;
+        col_off += 2 * na_d;
+      }
+      if (nb_d > 0) {
+        gather_rows(c, dxb, nb_d, xs + col_off * na);
+        gather_rows(c, dyb, nb_d, xs + (col_off + nb_d) * na);
+        pxb = pxy + col_off * ld;
+        pyb = pxy + (col_off + nb_d) * ld;
+        col_off += 2 * nb_d;
+      }
+      skinny_gemm(dev_, static_cast<int>(ld), na, 2 * ntot_d, phi, xs, pxy);
+    }
+
+    const double* ph = phi;
+    const double* qba = qbuf_a;
+    const double* qbb = qbuf_b;
+    const double* p_xa = pxa;
+    const double* p_ya = pya;
+    const double* p_xb = pxb;
+    const double* p_yb = pyb;
+    double* vva = pva;
+    double* vvb = pvb;
+    parallel_for(dev_, n, [=] __device__(i64 g) {
+      double dra = 0.0, dga0 = 0.0, dga1 = 0.0, dga2 = 0.0, dta = 0.0;
+      double drb = 0.0, dgb0 = 0.0, dgb1 = 0.0, dgb2 = 0.0, dtb = 0.0;
+      if (dm_mode) {
+        for (int m = 0; m < na; ++m) {
+          const double* pm = ph + m * ld;
+          const double p0 = pm[g], p1 = pm[n + g], p2 = pm[2 * n + g], p3 = pm[3 * n + g];
+          const double* qma = qba + m * ld;
+          const double qa0 = qma[g];
+          dra += p0 * qa0;
+          dga0 += 2.0 * p1 * qa0;
+          dga1 += 2.0 * p2 * qa0;
+          dga2 += 2.0 * p3 * qa0;
+          if (mgga) dta += 0.5 * (p1 * qma[n + g] + p2 * qma[2 * n + g] + p3 * qma[3 * n + g]);
+          const double* qmb = qbb + m * ld;
+          const double qb0 = qmb[g];
+          drb += p0 * qb0;
+          dgb0 += 2.0 * p1 * qb0;
+          dgb1 += 2.0 * p2 * qb0;
+          dgb2 += 2.0 * p3 * qb0;
+          if (mgga) dtb += 0.5 * (p1 * qmb[n + g] + p2 * qmb[2 * n + g] + p3 * qmb[3 * n + g]);
+        }
+      } else {
+        for (int k = 0; k < na_d; ++k) {
+          const double* xk = p_xa + k * ld;
+          const double* yk = p_ya + k * ld;
+          const double x0v = xk[g], y0v = yk[g];
+          const double x1 = xk[n + g], y1 = yk[n + g];
+          const double x2 = xk[2 * n + g], y2 = yk[2 * n + g];
+          const double x3 = xk[3 * n + g], y3 = yk[3 * n + g];
+          dra += 2.0 * x0v * y0v;
+          dga0 += 2.0 * (x1 * y0v + x0v * y1);
+          dga1 += 2.0 * (x2 * y0v + x0v * y2);
+          dga2 += 2.0 * (x3 * y0v + x0v * y3);
+          if (mgga) dta += x1 * y1 + x2 * y2 + x3 * y3;
+        }
+        for (int k = 0; k < nb_d; ++k) {
+          const double* xk = p_xb + k * ld;
+          const double* yk = p_yb + k * ld;
+          const double x0v = xk[g], y0v = yk[g];
+          const double x1 = xk[n + g], y1 = yk[n + g];
+          const double x2 = xk[2 * n + g], y2 = yk[2 * n + g];
+          const double x3 = xk[3 * n + g], y3 = yk[3 * n + g];
+          drb += 2.0 * x0v * y0v;
+          dgb0 += 2.0 * (x1 * y0v + x0v * y1);
+          dgb1 += 2.0 * (x2 * y0v + x0v * y2);
+          dgb2 += 2.0 * (x3 * y0v + x0v * y3);
+          if (mgga) dtb += x1 * y1 + x2 * y2 + x3 * y3;
+        }
+      }
+      const double ra0 = rg0[0LL * n + g], ga0x = rg0[1LL * n + g], ga0y = rg0[2LL * n + g], ga0z = rg0[3LL * n + g];
+      const double ta0 = mgga ? rg0[4LL * n + g] : 0.0;
+      const double rb0 = rg0[5LL * n + g], gb0x = rg0[6LL * n + g], gb0y = rg0[7LL * n + g], gb0z = rg0[8LL * n + g];
+      const double tb0 = mgga ? rg0[9LL * n + g] : 0.0;
+      if (ra0 <= 1.0e-14) { dra = dga0 = dga1 = dga2 = dta = 0.0; }
+      if (rb0 <= 1.0e-14) { drb = dgb0 = dgb1 = dgb2 = dtb = 0.0; }
+      if (ra0 + rb0 <= 1.0e-14) {
+        for (int a = 0; a < 5; ++a) { vva[a * static_cast<i64>(n) + g] = vvb[a * static_cast<i64>(n) + g] = 0.0; }
+        return;
+      }
+      double hl = h;
+      if (ra0 > 1.0e-14) {
+        const double ara = fabs(dra);
+        if (hl * ara > 0.25 * ra0) hl = 0.25 * ra0 / ara;
+        if (mgga && ta0 > 1.0e-14) {
+          const double ata = fabs(dta);
+          if (hl * ata > 0.25 * ta0) hl = 0.25 * ta0 / ata;
+        }
+      }
+      if (rb0 > 1.0e-14) {
+        const double arb = fabs(drb);
+        if (hl * arb > 0.25 * rb0) hl = 0.25 * rb0 / arb;
+        if (mgga && tb0 > 1.0e-14) {
+          const double atb = fabs(dtb);
+          if (hl * atb > 0.25 * tb0) hl = 0.25 * tb0 / atb;
+        }
+      }
+      if (hl <= 1.0e-15) {
+        for (int a = 0; a < 5; ++a) { vva[a * static_cast<i64>(n) + g] = vvb[a * static_cast<i64>(n) + g] = 0.0; }
+        return;
+      }
+      const double gaxp = ga0x + hl * dga0, gayp = ga0y + hl * dga1, gazp = ga0z + hl * dga2;
+      const double gaxm = ga0x - hl * dga0, gaym = ga0y - hl * dga1, gazm = ga0z - hl * dga2;
+      const double gbxp = gb0x + hl * dgb0, gbyp = gb0y + hl * dgb1, gbzp = gb0z + hl * dgb2;
+      const double gbxm = gb0x - hl * dgb0, gbym = gb0y - hl * dgb1, gbzm = gb0z - hl * dgb2;
+      const double saap = gaxp * gaxp + gayp * gayp + gazp * gazp;
+      const double sbbp = gbxp * gbxp + gbyp * gbyp + gbzp * gbzp;
+      const double sabp = gaxp * gbxp + gayp * gbyp + gazp * gbzp;
+      const double saam = gaxm * gaxm + gaym * gaym + gazm * gazm;
+      const double sbbm = gbxm * gbxm + gbym * gbym + gbzm * gbzm;
+      const double sabm = gaxm * gbxm + gaym * gbym + gazm * gbzm;
+      double ep, vrap, vrbp, vsaap, vsabp, vsbbp, vtap, vtbp;
+      double em, vram, vrbm, vsaam, vsabm, vsbbm, vtam, vtbm;
+      xc_eval_uks(xc, ra0 + hl * dra, rb0 + hl * drb, saap, sabp, sbbp, ta0 + hl * dta, tb0 + hl * dtb,
+                  ep, vrap, vrbp, vsaap, vsabp, vsbbp, vtap, vtbp);
+      xc_eval_uks(xc, ra0 - hl * dra, rb0 - hl * drb, saam, sabm, sbbm, ta0 - hl * dta, tb0 - hl * dtb,
+                  em, vram, vrbm, vsaam, vsabm, vsbbm, vtam, vtbm);
+      const double inv2h = 0.5 / hl;
+      const double wg = pts[4 * g + 3];
+      vva[g] = inv2h * wg * (vrap - vram);
+      vvb[g] = inv2h * wg * (vrbp - vrbm);
+      vva[n + g] = inv2h * wg * ((2.0 * vsaap * gaxp + vsabp * gbxp) - (2.0 * vsaam * gaxm + vsabm * gbxm));
+      vva[2 * n + g] = inv2h * wg * ((2.0 * vsaap * gayp + vsabp * gbyp) - (2.0 * vsaam * gaym + vsabm * gbym));
+      vva[3 * n + g] = inv2h * wg * ((2.0 * vsaap * gazp + vsabp * gbzp) - (2.0 * vsaam * gazm + vsabm * gbzm));
+      vvb[n + g] = inv2h * wg * ((2.0 * vsbbp * gbxp + vsabp * gaxp) - (2.0 * vsbbm * gbxm + vsabm * gaxm));
+      vvb[2 * n + g] = inv2h * wg * ((2.0 * vsbbp * gbyp + vsabp * gayp) - (2.0 * vsbbm * gbym + vsabm * gaym));
+      vvb[3 * n + g] = inv2h * wg * ((2.0 * vsbbp * gbzp + vsabp * gazp) - (2.0 * vsbbm * gbzm + vsabm * gazm));
+      vva[4LL * n + g] = mgga ? inv2h * 0.25 * wg * (vtap - vtam) : 0.0;
+      vvb[4LL * n + g] = mgga ? inv2h * 0.25 * wg * (vtbp - vtbm) : 0.0;
+    });
+
+    if (proj_right) {
+      auto finish_proj = [&](double* ud, const double* pyd, const double* vv, int ncol_s, double* vout) {
+        if (ncol_s <= 0 || !vout) return;
+        parallel_for(dev_, static_cast<i64>(n) * ncol_s, [=] __device__(i64 i) {
+          const i64 g = i % n, k = i / n;
+          const double* yk = pyd + k * ld;
+          double* uk = ud + k * ld;
+          const double y0 = yk[g], y1 = yk[n + g], y2 = yk[2 * n + g], y3 = yk[3 * n + g];
+          const double v0 = vv[g], v1 = vv[n + g], v2 = vv[2 * n + g], v3 = vv[3 * n + g];
+          const double v4 = mgga ? 2.0 * vv[4LL * n + g] : 0.0;
+          uk[g] = v0 * y0 + v1 * y1 + v2 * y2 + v3 * y3;
+          uk[n + g] = v1 * y0 + v4 * y1;
+          uk[2 * n + g] = v2 * y0 + v4 * y2;
+          uk[3 * n + g] = v3 * y0 + v4 * y3;
+        });
+        if (ncol_s <= 64) {
+          gemm_batched(dev_, 'T', 'N', na, ncol_s, static_cast<int>(ld), 1.0, phi, static_cast<int>(ld), 0, ud,
+                       static_cast<int>(ld), 0, 0.0, sub, na, 0, 1);
+        } else {
+          gemm(dev_, 'T', 'N', na, ncol_s, static_cast<int>(ld), 1.0, phi, static_cast<int>(ld), ud,
+               static_cast<int>(ld), 0.0, sub, na);
+        }
+        const int* ao_idx = act_ao_ + chunks_[c].a0;
+        const double* sd = sub;
+        parallel_for(dev_, static_cast<i64>(na) * ncol_s, [=] __device__(i64 i) {
+          const i64 r = i % na, k = i / na;
+          vout[ao_idx[r] + k * nao] += sd[i];
+        });
+      };
+      finish_proj(pxa, pya, pva, na_d, va);
+      finish_proj(pxb, pyb, pvb, nb_d, vb);
+      continue;
+    }
+
+    auto accum_spin = [&](const double* vv, double* acc) {
+      double* ww = w;
+      parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
+        const i64 g = i % n, m = i / n;
+        const double* pm = ph + m * ld;
+        ww[i] = 0.5 * vv[g] * pm[g] + vv[n + g] * pm[n + g] + vv[2 * n + g] * pm[2 * n + g] + vv[3 * n + g] * pm[3 * n + g];
+      });
+      gemm(dev_, 'T', 'N', na, na, n, 1.0, phi, static_cast<int>(ld), w, n, 0.0, sub, na);
+      if (mgga) {
+        if (stack_tau) {
+          const i64 n3 = 3LL * n;
+          double* ww3 = w3;
+          parallel_for(dev_, n3 * na, [=] __device__(i64 i) {
+            const i64 k = i % n3, m = i / n3;
+            const i64 g = k % n;
+            ww3[i] = vv[4LL * n + g] * ph[m * ld + n + k];
+          });
+          gemm(dev_, 'T', 'N', na, na, static_cast<int>(n3), 1.0, phi + n, static_cast<int>(ld), w3,
+               static_cast<int>(n3), 1.0, sub, na);
+        } else {
+          for (int a = 1; a <= 3; ++a) {
+            const i64 off = static_cast<i64>(a) * n;
+            parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
+              const i64 g = i % n, m = i / n;
+              ww[i] = vv[4LL * n + g] * ph[m * ld + off + g];
+            });
+            gemm(dev_, 'T', 'N', na, na, n, 1.0, phi + off, static_cast<int>(ld), w, n, 1.0, sub, na);
+          }
+        }
+      }
+      scatter_add(c, sub, acc);
+    };
+    accum_spin(pva, acc_a);
+    accum_spin(pvb, acc_b);
+  }
+  if (!proj_right) {
+    const double* aa = acc_a;
+    const double* ab = acc_b;
+    parallel_for(dev_, nn, [=] __device__(i64 i) {
+      const i64 r = i % nao, c = i / nao;
+      va[i] = aa[i] + aa[r * nao + c];
+      vb[i] = ab[i] + ab[r * nao + c];
+    });
+  }
+}
+
+void GtoGrid::fxc_giao_uks(const GtoXc& xc, const double* dma_delta, const double* dmb_delta, double h, double* va,
+                           double* vb) {
+  LDFT_REQUIRE(xc.kind >= kGtoLda && xc.kind <= kGtoXcKindMax, "gto: unknown GIAO XC kind " << xc.kind);
+  LDFT_REQUIRE(fxc_rg0_uks_ != nullptr, "gto: fxc_giao_uks requires a prior fxc_set_ref_uks call");
+  LDFT_REQUIRE(h > 0.0, "gto: fxc_giao_uks requires h > 0");
+  const int nb = block_, nao = nao_, nm = nact_max_;
+  const i64 nn = static_cast<i64>(nao) * nao;
+  if (npoints_ <= 0 || (!dma_delta && !dmb_delta)) {
+    dev_.zero(va, 3 * nn * sizeof(double));
+    dev_.zero(vb, 3 * nn * sizeof(double));
+    return;
+  }
+  auto& ar = dev_.arena();
+  ArenaScope sc(ar);
+  const bool mgga = is_gto_mgga(xc.kind);
+  double* phi_s = ar.alloc<double>(4LL * nb * nm);
+  double* w = ar.alloc<double>(static_cast<i64>(nb) * nm);
+  double* lhs = ar.alloc<double>(static_cast<i64>(nb) * nm);
+  double* msub = ar.alloc<double>(static_cast<i64>(nm) * nm);
+  double* qbuf_a = ar.alloc<double>(4LL * nb * nm);
+  double* qbuf_b = ar.alloc<double>(4LL * nb * nm);
+  double* sub = ar.alloc<double>(static_cast<i64>(nm) * nm);
+  double* pva = ar.alloc<double>(5LL * nb);
+  double* pvb = ar.alloc<double>(5LL * nb);
+  double* acc_a = ar.alloc_zero<double>(3 * nn);
+  double* acc_b = ar.alloc_zero<double>(3 * nn);
+  double* w3 = mgga ? ar.alloc<double>(3LL * nb * nm) : nullptr;
+  double* qphi0 = mgga ? ar.alloc<double>(static_cast<i64>(nb) * nm) : nullptr;
+  double* lbuf = mgga ? ar.alloc<double>(static_cast<i64>(nb) * nm) : nullptr;
+  double* acc_da = mgga ? ar.alloc_zero<double>(3 * nn) : nullptr;
+  double* acc_la = mgga ? ar.alloc_zero<double>(3 * nn) : nullptr;
+  double* acc_db = mgga ? ar.alloc_zero<double>(3 * nn) : nullptr;
+  double* acc_lb = mgga ? ar.alloc_zero<double>(3 * nn) : nullptr;
+  const double* R = centres_;
+  const bool fixed_workspace = !ozaki_enabled(dev_);
+
+  for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
+    const int n = chunks_[c].n, na = chunks_[c].na;
+    if (na == 0) continue;
+    const i64 ld = 4LL * n;
+    const double* phi = ao(c, phi_s, fixed_workspace);
+    const int* ao_idx = act_ao_ + chunks_[c].a0;
+    double* ms = msub;
+    if (dma_delta) {
+      parallel_for(dev_, static_cast<i64>(na) * na, [=] __device__(i64 i) {
+        const i64 r = i % na, q = i / na;
+        ms[i] = dma_delta[ao_idx[r] + static_cast<i64>(nao) * ao_idx[q]];
+      });
+      gemm(dev_, 'N', 'N', static_cast<int>(ld), na, na, 1.0, phi, static_cast<int>(ld), msub, na, 0.0, qbuf_a,
+           static_cast<int>(ld));
+    } else {
+      dev_.zero(qbuf_a, static_cast<std::size_t>(ld) * na * sizeof(double));
+    }
+    if (dmb_delta) {
+      parallel_for(dev_, static_cast<i64>(na) * na, [=] __device__(i64 i) {
+        const i64 r = i % na, q = i / na;
+        ms[i] = dmb_delta[ao_idx[r] + static_cast<i64>(nao) * ao_idx[q]];
+      });
+      gemm(dev_, 'N', 'N', static_cast<int>(ld), na, na, 1.0, phi, static_cast<int>(ld), msub, na, 0.0, qbuf_b,
+           static_cast<int>(ld));
+    } else {
+      dev_.zero(qbuf_b, static_cast<std::size_t>(ld) * na * sizeof(double));
+    }
+    const double* rg0 = fxc_rg0_uks_ + 10LL * chunks_[c].p0;
+    const double* pts = points_ + 4LL * chunks_[c].p0;
+    const double* ph = phi;
+    const double* qba = qbuf_a;
+    const double* qbb = qbuf_b;
+    double* vva = pva;
+    double* vvb = pvb;
+    parallel_for(dev_, n, [=] __device__(i64 g) {
+      double dra = 0.0, dga0 = 0.0, dga1 = 0.0, dga2 = 0.0, dta = 0.0;
+      double drb = 0.0, dgb0 = 0.0, dgb1 = 0.0, dgb2 = 0.0, dtb = 0.0;
+      for (int m = 0; m < na; ++m) {
+        const double* pm = ph + m * ld;
+        const double p0 = pm[g], p1 = pm[n + g], p2 = pm[2 * n + g], p3 = pm[3 * n + g];
+        const double* qma = qba + m * ld;
+        const double qa0 = qma[g];
+        dra += p0 * qa0;
+        dga0 += 2.0 * p1 * qa0;
+        dga1 += 2.0 * p2 * qa0;
+        dga2 += 2.0 * p3 * qa0;
+        if (mgga) dta += 0.5 * (p1 * qma[n + g] + p2 * qma[2 * n + g] + p3 * qma[3 * n + g]);
+        const double* qmb = qbb + m * ld;
+        const double qb0 = qmb[g];
+        drb += p0 * qb0;
+        dgb0 += 2.0 * p1 * qb0;
+        dgb1 += 2.0 * p2 * qb0;
+        dgb2 += 2.0 * p3 * qb0;
+        if (mgga) dtb += 0.5 * (p1 * qmb[n + g] + p2 * qmb[2 * n + g] + p3 * qmb[3 * n + g]);
+      }
+      const double ra0 = rg0[0LL * n + g], ga0x = rg0[1LL * n + g], ga0y = rg0[2LL * n + g], ga0z = rg0[3LL * n + g];
+      const double ta0 = mgga ? rg0[4LL * n + g] : 0.0;
+      const double rb0 = rg0[5LL * n + g], gb0x = rg0[6LL * n + g], gb0y = rg0[7LL * n + g], gb0z = rg0[8LL * n + g];
+      const double tb0 = mgga ? rg0[9LL * n + g] : 0.0;
+      if (ra0 <= 1.0e-14) { dra = dga0 = dga1 = dga2 = dta = 0.0; }
+      if (rb0 <= 1.0e-14) { drb = dgb0 = dgb1 = dgb2 = dtb = 0.0; }
+      if (ra0 + rb0 <= 1.0e-14) {
+        for (int a = 0; a < 5; ++a) { vva[a * static_cast<i64>(n) + g] = vvb[a * static_cast<i64>(n) + g] = 0.0; }
+        return;
+      }
+      double hl = h;
+      if (ra0 > 1.0e-14) {
+        const double ara = fabs(dra);
+        if (hl * ara > 0.25 * ra0) hl = 0.25 * ra0 / ara;
+        if (mgga && ta0 > 1.0e-14) {
+          const double ata = fabs(dta);
+          if (hl * ata > 0.25 * ta0) hl = 0.25 * ta0 / ata;
+        }
+      }
+      if (rb0 > 1.0e-14) {
+        const double arb = fabs(drb);
+        if (hl * arb > 0.25 * rb0) hl = 0.25 * rb0 / arb;
+        if (mgga && tb0 > 1.0e-14) {
+          const double atb = fabs(dtb);
+          if (hl * atb > 0.25 * tb0) hl = 0.25 * tb0 / atb;
+        }
+      }
+      if (hl <= 1.0e-15) {
+        for (int a = 0; a < 5; ++a) { vva[a * static_cast<i64>(n) + g] = vvb[a * static_cast<i64>(n) + g] = 0.0; }
+        return;
+      }
+      const double gaxp = ga0x + hl * dga0, gayp = ga0y + hl * dga1, gazp = ga0z + hl * dga2;
+      const double gaxm = ga0x - hl * dga0, gaym = ga0y - hl * dga1, gazm = ga0z - hl * dga2;
+      const double gbxp = gb0x + hl * dgb0, gbyp = gb0y + hl * dgb1, gbzp = gb0z + hl * dgb2;
+      const double gbxm = gb0x - hl * dgb0, gbym = gb0y - hl * dgb1, gbzm = gb0z - hl * dgb2;
+      const double saap = gaxp * gaxp + gayp * gayp + gazp * gazp;
+      const double sbbp = gbxp * gbxp + gbyp * gbyp + gbzp * gbzp;
+      const double sabp = gaxp * gbxp + gayp * gbyp + gazp * gbzp;
+      const double saam = gaxm * gaxm + gaym * gaym + gazm * gazm;
+      const double sbbm = gbxm * gbxm + gbym * gbym + gbzm * gbzm;
+      const double sabm = gaxm * gbxm + gaym * gbym + gazm * gbzm;
+      double ep, vrap, vrbp, vsaap, vsabp, vsbbp, vtap, vtbp;
+      double em, vram, vrbm, vsaam, vsabm, vsbbm, vtam, vtbm;
+      xc_eval_uks(xc, ra0 + hl * dra, rb0 + hl * drb, saap, sabp, sbbp, ta0 + hl * dta, tb0 + hl * dtb,
+                  ep, vrap, vrbp, vsaap, vsabp, vsbbp, vtap, vtbp);
+      xc_eval_uks(xc, ra0 - hl * dra, rb0 - hl * drb, saam, sabm, sbbm, ta0 - hl * dta, tb0 - hl * dtb,
+                  em, vram, vrbm, vsaam, vsabm, vsbbm, vtam, vtbm);
+      const double inv2h = 0.5 / hl;
+      const double wg = pts[4 * g + 3];
+      vva[g] = inv2h * wg * (vrap - vram);
+      vvb[g] = inv2h * wg * (vrbp - vrbm);
+      vva[n + g] = inv2h * wg * ((2.0 * vsaap * gaxp + vsabp * gbxp) - (2.0 * vsaam * gaxm + vsabm * gbxm));
+      vva[2 * n + g] = inv2h * wg * ((2.0 * vsaap * gayp + vsabp * gbyp) - (2.0 * vsaam * gaym + vsabm * gbym));
+      vva[3 * n + g] = inv2h * wg * ((2.0 * vsaap * gazp + vsabp * gbzp) - (2.0 * vsaam * gazm + vsabm * gbzm));
+      vvb[n + g] = inv2h * wg * ((2.0 * vsbbp * gbxp + vsabp * gaxp) - (2.0 * vsbbm * gbxm + vsabm * gaxm));
+      vvb[2 * n + g] = inv2h * wg * ((2.0 * vsbbp * gbyp + vsabp * gayp) - (2.0 * vsbbm * gbym + vsabm * gaym));
+      vvb[3 * n + g] = inv2h * wg * ((2.0 * vsbbp * gbzp + vsabp * gazp) - (2.0 * vsbbm * gbzm + vsabm * gazm));
+      vva[4LL * n + g] = mgga ? inv2h * 0.25 * wg * (vtap - vtam) : 0.0;
+      vvb[4LL * n + g] = mgga ? inv2h * 0.25 * wg * (vtbp - vtbm) : 0.0;
+    });
+
+    auto accum_giao_spin = [&](const double* vv, double* acc, double* acc_d, double* acc_l) {
+      double* ww = w;
+      parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
+        const i64 g = i % n, m = i / n;
+        const double* pm = ph + m * ld;
+        ww[i] = 0.5 * vv[g] * pm[g] + vv[n + g] * pm[n + g] + vv[2 * n + g] * pm[2 * n + g] + vv[3 * n + g] * pm[3 * n + g];
+      });
+      double* L = lhs;
+      for (int a = 0; a < 3; ++a) {
+        parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
+          const i64 g = i % n, m = i / n;
+          L[i] = pts[4 * g + a] * ww[i] + 0.5 * vv[(a + 1) * n + g] * ph[m * ld + g];
+        });
+        gemm(dev_, 'T', 'N', na, na, n, 1.0, phi, static_cast<int>(ld), lhs, n, 0.0, sub, na);
+        if (mgga) {
+          const i64 n3 = 3LL * n;
+          double* ww3 = w3;
+          parallel_for(dev_, n3 * na, [=] __device__(i64 i) {
+            const i64 k = i % n3, m = i / n3;
+            const i64 g = k % n;
+            ww3[i] = pts[4 * g + a] * vv[4LL * n + g] * ph[m * ld + n + k];
+          });
+          gemm(dev_, 'T', 'N', na, na, static_cast<int>(n3), 1.0, phi + n, static_cast<int>(ld), w3,
+               static_cast<int>(n3), 1.0, sub, na);
+        }
+        scatter_add(c, sub, acc + static_cast<i64>(a) * nn);
+      }
+      if (mgga) {
+        double* qp = qphi0;
+        parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
+          const i64 g = i % n, m = i / n;
+          qp[i] = vv[4LL * n + g] * ph[m * ld + g];
+        });
+        for (int b = 0; b < 3; ++b) {
+          gemm(dev_, 'T', 'N', na, na, n, 1.0, phi + static_cast<i64>(b + 1) * n, static_cast<int>(ld), qp, n, 0.0, sub, na);
+          scatter_add(c, sub, acc_d + static_cast<i64>(b) * nn);
+        }
+        double* lb = lbuf;
+        for (int a = 0; a < 3; ++a) {
+          const int c1 = (a + 1) % 3, c2 = (a + 2) % 3;
+          parallel_for(dev_, static_cast<i64>(n) * na, [=] __device__(i64 i) {
+            const i64 g = i % n, m = i / n;
+            const double* pm = ph + m * ld;
+            lb[i] = (pts[4 * g + c1] - R[c1]) * pm[static_cast<i64>(c2 + 1) * n + g] -
+                    (pts[4 * g + c2] - R[c2]) * pm[static_cast<i64>(c1 + 1) * n + g];
+          });
+          gemm(dev_, 'T', 'N', na, na, n, 1.0, lb, n, qp, n, 0.0, sub, na);
+          scatter_add(c, sub, acc_l + static_cast<i64>(a) * nn);
+        }
+      }
+    };
+    accum_giao_spin(pva, acc_a, acc_da, acc_la);
+    accum_giao_spin(pvb, acc_b, acc_db, acc_lb);
+  }
+
+  auto finish_giao_spin = [&](const double* A, const double* AD, const double* AL, double* vout) {
+    parallel_for(dev_, 3 * nn, [=] __device__(i64 i) {
+      const i64 a = i / nn, mn = i % nn;
+      const i64 m = mn % nao, n_i = mn / nao;
+      const i64 b = (a + 1) % 3, c_ax = (a + 2) % 3;
+      const double rmb = R[3 * m + b], rmc = R[3 * m + c_ax];
+      const double rnb = R[3 * n_i + b], rnc = R[3 * n_i + c_ax];
+      const i64 nm_idx = n_i + m * nao;
+      const double db = A[b * nn + mn] + A[b * nn + nm_idx];
+      const double dc = A[c_ax * nn + mn] + A[c_ax * nn + nm_idx];
+      double val = 0.5 * ((rmb - rnb) * dc - (rmc - rnc) * db);
+      if (mgga) {
+        const double a_mn = AL[a * nn + mn] - (rnb - R[b]) * AD[c_ax * nn + mn] + (rnc - R[c_ax]) * AD[b * nn + mn];
+        const double a_nm = AL[a * nn + nm_idx] - (rmb - R[b]) * AD[c_ax * nn + nm_idx] + (rmc - R[c_ax]) * AD[b * nn + nm_idx];
+        val += a_mn - a_nm;
+      }
+      vout[i] = val;
+    });
+  };
+  finish_giao_spin(acc_a, acc_da, acc_la, va);
+  finish_giao_spin(acc_b, acc_db, acc_lb, vb);
 }
 
 }  // namespace ldft::gto

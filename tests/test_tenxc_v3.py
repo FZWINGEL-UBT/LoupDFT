@@ -926,8 +926,10 @@ def test_response_rejects_bad_placement_and_fallback():
     from pyscf import df, gto, scf
 
     mol = gto.M(atom="H 0 0 0; H 0 0 .8", basis="cc-pvdz", verbose=0)
-    with pytest.raises(ValueError, match="exchange rings"):
-        TenXC(mol, response_gpus=[0, 0], xring="sosex")
+    # TenXC v6 supports response_gpus with exchange rings; still reject Ozaki + FP32 conflict and too few nodes.
+    assert TenXC(mol, response_gpus=[0, 0], xring="sosex").response_gpus == (0, 0)
+    with pytest.raises(ValueError, match="Ozaki"):
+        TenXC(mol, response_gpus=[0, 0], rpa_ozaki_slices=5, rpa_f32=True)
     with pytest.raises(ValueError, match="at least one"):
         TenXC(mol, response_gpus=[0, 0], nomega=1)
     mf = scf.RHF(mol).run()

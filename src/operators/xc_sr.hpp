@@ -882,4 +882,302 @@ LDFT_HD inline void xcg_sr_r2scan_c_uks(double ra, double rb, double sigma, doub
   d_tau = dt * eta;
 }
 
+// TenXC v6 short-range correlation complement modes for xcg_sr_r2scan_c_v6[_uks].
+// References:
+// - Exact UEG LR-dRPA + LR-AC-SOSEX/AXK complement (Toulouse et al., JCP 135, 084119 (2011);
+//   Jansen, Liu & Angyan, JCP 133, 174106 (2010); Bates & Furche, JCP 139, 171103 (2013)).
+// - Gradient tail damping of beyond-dRPA UEG complement (Goll, Werner & Stoll, PCCP 7, 3917 (2005);
+//   Zhu, Toulouse, Savin & Angyan, JCP 132, 244108 (2010)).
+enum class SrCorrMode : int {
+  kDrpa = 0,      // Legacy TenXC v3/v4: undamped eta = (1 - g) + g * (1 - ec_dRPA / ec_PW92)
+  kPureSr = 1,    // Pure SR: eta = 1 - g >= 0 (beyond_drpa_scale = 0)
+  kSosex = 2,     // Unified LR-AC-SOSEX: eta = (1 - g) + ((g - h_SOSEX) / (1 + c_g t^2)) * (1 - ec_dRPA / ec_PW92), smooth >= 0
+  kAxk = 3,       // Unified LR-AXK:    eta = (1 - g) + ((g - h_AXK)   / (1 + c_g t^2)) * (1 - ec_dRPA / ec_PW92), smooth >= 0
+  kDrpaDamp = 4,  // Tail-damped dRPA:  eta = (1 - g) + (g / (1 + c_g t^2)) * (1 - ec_dRPA / ec_PW92), smooth >= 0
+};
+
+// Universal dimensionless UEG long-range exchange-ring attenuation fraction
+// h(y) = c_inf * y^4 / (y^4 + a2 * y^2 + a0) and dh/dy for y = mu / k_F = alpha * rs * mu.
+// Fitted to exact UEG Lindhard AC-SOSEX (RMSE 0.277 mHa/el) and AXK (RMSE 0.288 mHa/el) across
+// mu in [0.25, 0.70] and rs in [1, 10]. Exact O(y^4) small-y asymptote and overflow-free for all y >= 0.
+LDFT_HD inline void ueg_lr_xring_frac_y(double y, bool is_axk, double& h, double& dh_dy) {
+  if (y <= 0.0) {
+    h = 0.0;
+    dh_dy = 0.0;
+    return;
+  }
+  const double c_inf = is_axk ? 0.5710 : 1.0;
+  const double a2 = is_axk ? 0.9193 : 1.6037;
+  const double a0 = is_axk ? 0.4414 : 0.3681;
+  if (y > 100.0) {
+    const double u = 1.0 / y;
+    const double u2 = u * u;
+    const double u4 = u2 * u2;
+    const double den = 1.0 + a2 * u2 + a0 * u4;
+    h = c_inf / den;
+    dh_dy = (c_inf * 2.0 * u * u2 * (a2 + 2.0 * a0 * u2)) / (den * den);
+    return;
+  }
+  const double y2 = y * y;
+  const double y4 = y2 * y2;
+  const double den = y4 + a2 * y2 + a0;
+  h = (c_inf * y4) / den;
+  dh_dy = (c_inf * 2.0 * y * y2 * (a2 * y2 + 2.0 * a0)) / (den * den);
+}
+
+// Spin-polarized UEG LR exchange-ring attenuation fraction h(rs, zeta, mu) and (dh_drs, dh_dz).
+// Uses exact ferromagnetic momentum scaling k_{F,up} = 2^(1/3) k_F => y_1 = 2^(-1/3) y_0 with PW92 f(zeta).
+LDFT_HD inline void ueg_lr_xring_frac_spin(double rs, double z, double mu, bool is_axk,
+                                           double& h, double& dh_drs, double& dh_dz) {
+  if (mu <= 0.0) {
+    h = dh_drs = dh_dz = 0.0;
+    return;
+  }
+  constexpr double kAlpha = 0.52106176119784808;   // (4 / (9 pi))^(1/3)
+  constexpr double k2m13 = 0.79370052598409973738; // 2^(-1/3)
+  constexpr double kFden = 0.5198420997897463295;  // 2^(4/3) - 2
+  const double zc = fmin(fmax(z, -1.0 + 1e-15), 1.0 - 1e-15);
+  const double dy0_drs = kAlpha * mu;
+  const double y0 = dy0_drs * rs;
+  const double dy1_drs = k2m13 * dy0_drs;
+  const double y1 = k2m13 * y0;
+  double h0 = 0.0, dh0_dy = 0.0, h1 = 0.0, dh1_dy = 0.0;
+  ueg_lr_xring_frac_y(y0, is_axk, h0, dh0_dy);
+  ueg_lr_xring_frac_y(y1, is_axk, h1, dh1_dy);
+  const double dh0 = dh0_dy * dy0_drs;
+  const double dh1 = dh1_dy * dy1_drs;
+  const double opz = 1.0 + zc;
+  const double omz = 1.0 - zc;
+  const double opz13 = cbrt(opz);
+  const double omz13 = cbrt(omz);
+  const double fz = (opz * opz13 + omz * omz13 - 2.0) / kFden;
+  const double dfz = (4.0 / 3.0) * (opz13 - omz13) / kFden;
+  h = h0 + (h1 - h0) * fz;
+  dh_drs = dh0 + (dh1 - dh0) * fz;
+  dh_dz = (h1 - h0) * dfz;
+}
+
+// Smooth C^inf non-negative floor for eta: eta_pos(x, g) = 0.5 * (x + sqrt(x^2 + delta^2))
+// with delta = c_delta * g * (1 - g) (c_delta = 0.01). Exact eta=1 at g=0 (mu=0), exact 0 at g=1 (mu->inf),
+// <5e-6 distortion at valence densities (x >= 0.3), strictly > 0 for all 0 < g < 1.
+LDFT_HD inline void smooth_pos_eta(double x, double g, double& eta, double& deta_dx, double& deta_dg) {
+  constexpr double kCDelta = 0.01;
+  const double delta = kCDelta * g * (1.0 - g);
+  const double s = sqrt(x * x + delta * delta);
+  if (s <= 1e-30) {
+    eta = 0.0;
+    deta_dx = (x >= 0.0) ? 1.0 : 0.0;
+    deta_dg = 0.0;
+    return;
+  }
+  eta = 0.5 * (x + s);
+  deta_dx = 0.5 * (1.0 + x / s);
+  deta_dg = (0.5 * delta / s) * (kCDelta * (1.0 - 2.0 * g));
+}
+
+// Unpolarized TenXC v6 short-range meta-GGA r2SCAN correlation supporting all SrCorrMode complements
+// with exact analytical (d_rho, d_sigma, d_tau) derivatives.
+LDFT_HD inline void xcg_sr_r2scan_c_v6(double rho, double sigma, double tau, double mu, SrCorrMode mode,
+                                       double& e, double& d_rho, double& d_sigma, double& d_tau) {
+  if (mode == SrCorrMode::kDrpa) {
+    xcg_sr_r2scan_c(rho, sigma, tau, mu, 1.0, e, d_rho, d_sigma, d_tau);
+    return;
+  }
+  if (mode == SrCorrMode::kPureSr) {
+    xcg_sr_r2scan_c(rho, sigma, tau, mu, 0.0, e, d_rho, d_sigma, d_tau);
+    return;
+  }
+  e = d_rho = d_sigma = d_tau = 0.0;
+  if (rho <= 1e-20) return;
+  constexpr double kRsC = 0.62035049089940001667;   // (3 / (4 pi))^(1/3)
+  constexpr double kKfC = 3.0936677262801359310;    // (3 pi^2)^(1/3)
+  constexpr double kAlpha = 0.52106176119784808;    // (4 / (9 pi))^(1/3)
+  constexpr double kPi = 3.14159265358979323846;
+  constexpr double kCg = 0.25;                      // Goll-Werner-Stoll tail damping
+
+  const double rho13 = cbrt(rho);
+  const double kF = kKfC * rho13;
+  const double smin = 4.0e-40 * kF * kF * rho * rho;
+  const double sig_eff = (sigma < smin) ? smin : sigma;
+  const double tau_w = sig_eff / (8.0 * rho);
+  const double tau_eff = (tau < tau_w) ? tau_w : tau;
+
+  double ec = 0.0, dr = 0.0, ds = 0.0, dt = 0.0;
+  xcg_r2scan_c_u(rho, sig_eff, tau_eff, ec, dr, ds, dt);
+  r2scan_clipped_derivatives(rho, sigma, sig_eff, tau, tau_w, dr, ds, dt);
+  if (mu <= 0.0) {
+    e = ec;
+    d_rho = dr;
+    d_sigma = ds;
+    d_tau = dt;
+    return;
+  }
+
+  const double rs = kRsC / rho13;
+  const double drs_drho = -rs / (3.0 * rho);
+  double g = 0.0, dg_drs = 0.0;
+  ueg_lr_drpa_frac(rs, mu, g, dg_drs);
+
+  double h = 0.0, dh_drs = 0.0;
+  if (mode == SrCorrMode::kSosex || mode == SrCorrMode::kAxk) {
+    const double dy_drs = kAlpha * mu;
+    double dh_dy = 0.0;
+    ueg_lr_xring_frac_y(dy_drs * rs, mode == SrCorrMode::kAxk, h, dh_dy);
+    dh_drs = dh_dy * dy_drs;
+  }
+
+  const double sig_pos = (sigma > 0.0) ? sigma : 0.0;
+  const double t2_fac = kPi / (16.0 * kF * rho * rho);
+  const double t2 = sig_pos * t2_fac;
+  const double dt2_drho = -(7.0 / 3.0) * t2 / rho;
+  const double dt2_dsig = (sigma > 0.0) ? t2_fac : 0.0;
+
+  double eta_raw = 1.0 - g;
+  double dx_drs = -dg_drs;
+  double dx_dt2 = 0.0;
+  if (g > 0.0) {
+    double ec_pw = 0.0, dec_pw = 0.0, ec_rpa = 0.0, dec_rpa = 0.0;
+    pw92_g(rs, 0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294, 1.0, ec_pw, dec_pw);
+    pw92_g(rs, 0.031091, 0.082477, 5.1486, 1.6483, 0.23647, 0.20614, 0.75, ec_rpa, dec_rpa);
+    if (fabs(ec_pw) > 1e-25) {
+      const double ratio = 1.0 - ec_rpa / ec_pw;
+      const double dratio_drs = -(dec_rpa * ec_pw - ec_rpa * dec_pw) / (ec_pw * ec_pw);
+      const double gh = g - h;
+      const double dgh_drs = dg_drs - dh_drs;
+      const double damp = 1.0 / (1.0 + kCg * t2);
+      const double ddamp_dt2 = -kCg * damp * damp;
+      const double prod = gh * ratio;
+      eta_raw += prod * damp;
+      dx_drs += (dgh_drs * ratio + gh * dratio_drs) * damp;
+      dx_dt2 = prod * ddamp_dt2;
+    }
+  }
+
+  double eta = 0.0, deta_dx = 0.0, deta_dg = 0.0;
+  smooth_pos_eta(eta_raw, g, eta, deta_dx, deta_dg);
+  const double deta_drs = deta_dx * dx_drs + deta_dg * dg_drs;
+  const double deta_dt2 = deta_dx * dx_dt2;
+  const double deta_drho = deta_drs * drs_drho + deta_dt2 * dt2_drho;
+  const double deta_dsig = deta_dt2 * dt2_dsig;
+
+  e = ec * eta;
+  d_rho = dr * eta + ec * deta_drho;
+  d_sigma = ds * eta + ec * deta_dsig;
+  d_tau = dt * eta;
+}
+
+// Spin-polarized TenXC v6 short-range meta-GGA r2SCAN correlation supporting all SrCorrMode complements.
+// Preserves exact 1-electron self-correlation freedom (e_c = 0 identically for |zeta| = 1, tau = tau_W),
+// reduces to exact spin-polarized r2SCAN at mu = 0, and matches xcg_sr_r2scan_c_v6 identically when ra == rb.
+LDFT_HD inline void xcg_sr_r2scan_c_v6_uks(double ra, double rb, double sigma, double tau, double mu,
+                                           SrCorrMode mode, double& e, double& d_ra, double& d_rb,
+                                           double& d_sigma, double& d_tau) {
+  if (mode == SrCorrMode::kDrpa) {
+    xcg_sr_r2scan_c_uks(ra, rb, sigma, tau, mu, 1.0, e, d_ra, d_rb, d_sigma, d_tau);
+    return;
+  }
+  if (mode == SrCorrMode::kPureSr) {
+    xcg_sr_r2scan_c_uks(ra, rb, sigma, tau, mu, 0.0, e, d_ra, d_rb, d_sigma, d_tau);
+    return;
+  }
+  e = d_ra = d_rb = d_sigma = d_tau = 0.0;
+  const double rt = ra + rb;
+  if (rt <= 1e-20) return;
+  constexpr double kRsC = 0.62035049089940001667;
+  constexpr double kKfC = 3.0936677262801359310;
+  constexpr double kPi = 3.14159265358979323846;
+  constexpr double kCg = 0.25;
+
+  const double lo = 2.3e-16 * rt;
+  const double ca = (ra < lo) ? lo : ra;
+  const double cb = (rb < lo) ? lo : rb;
+  const double n = ca + cb;
+  const double z = (ca - cb) / n;
+  const double n13 = cbrt(n);
+  const double kF = kKfC * n13;
+  const double smin = 4.0e-40 * kF * kF * n * n;
+  const double sig_eff = (sigma < smin) ? smin : sigma;
+  const double tau_w = sig_eff / (8.0 * n);
+  const double tau_eff = (tau < tau_w) ? tau_w : tau;
+
+  double ec = 0.0, dn = 0.0, dz = 0.0, ds = 0.0, dt = 0.0;
+  xcg_r2scan_c(n, z, sig_eff, tau_eff, ec, dn, dz, ds, dt);
+  r2scan_clipped_derivatives(n, sigma, sig_eff, tau, tau_w, dn, ds, dt);
+  const double da_c = dn + (1.0 - z) * (dz / n);
+  const double db_c = dn - (1.0 + z) * (dz / n);
+  if (mu <= 0.0) {
+    e = ec;
+    d_ra = da_c;
+    d_rb = db_c;
+    d_sigma = ds;
+    d_tau = dt;
+    return;
+  }
+
+  const double rs = kRsC / n13;
+  const double drs_dn = -rs / (3.0 * n);
+  double g = 0.0, dg_drs = 0.0, dg_dz = 0.0;
+  ueg_lr_drpa_frac_spin(rs, z, mu, g, dg_drs, dg_dz);
+
+  double h = 0.0, dh_drs = 0.0, dh_dz = 0.0;
+  if (mode == SrCorrMode::kSosex || mode == SrCorrMode::kAxk) {
+    ueg_lr_xring_frac_spin(rs, z, mu, mode == SrCorrMode::kAxk, h, dh_drs, dh_dz);
+  }
+
+  const double zc = fmin(fmax(z, -1.0 + 1e-15), 1.0 - 1e-15);
+  const double opz13 = cbrt(1.0 + zc);
+  const double omz13 = cbrt(1.0 - zc);
+  const double phi = 0.5 * (opz13 * opz13 + omz13 * omz13);
+  const double dphi_dz = (1.0 / 3.0) * (1.0 / opz13 - 1.0 / omz13);
+  const double sig_pos = (sigma > 0.0) ? sigma : 0.0;
+  const double t2_fac = kPi / (16.0 * phi * phi * kF * n * n);
+  const double t2 = sig_pos * t2_fac;
+  const double dt2_dn = -(7.0 / 3.0) * t2 / n;
+  const double dt2_dz = -2.0 * t2 * dphi_dz / phi;
+  const double dt2_ds = (sigma > 0.0) ? t2_fac : 0.0;
+
+  double eta_raw = 1.0 - g;
+  double dx_drs = -dg_drs;
+  double dx_dz = -dg_dz;
+  double dx_dt2 = 0.0;
+  if (g > 0.0) {
+    double ec_pw = 0.0, dpw_drs = 0.0, dpw_dz = 0.0;
+    double ec_rpa = 0.0, drpa_drs = 0.0, drpa_dz = 0.0;
+    pw92_spin(rs, z, false, ec_pw, dpw_drs, dpw_dz);
+    pw92_spin(rs, z, true, ec_rpa, drpa_drs, drpa_dz);
+    if (fabs(ec_pw) > 1e-25) {
+      const double ratio = 1.0 - ec_rpa / ec_pw;
+      const double drat_drs = -(drpa_drs * ec_pw - ec_rpa * dpw_drs) / (ec_pw * ec_pw);
+      const double drat_dz = -(drpa_dz * ec_pw - ec_rpa * dpw_dz) / (ec_pw * ec_pw);
+      const double gh = g - h;
+      const double dgh_drs = dg_drs - dh_drs;
+      const double dgh_dz = dg_dz - dh_dz;
+      const double damp = 1.0 / (1.0 + kCg * t2);
+      const double ddamp_dt2 = -kCg * damp * damp;
+      const double prod = gh * ratio;
+      eta_raw += prod * damp;
+      dx_drs += (dgh_drs * ratio + gh * drat_drs) * damp;
+      dx_dz += (dgh_dz * ratio + gh * drat_dz) * damp;
+      dx_dt2 = prod * ddamp_dt2;
+    }
+  }
+
+  double eta = 0.0, deta_dx = 0.0, deta_dg = 0.0;
+  smooth_pos_eta(eta_raw, g, eta, deta_dx, deta_dg);
+  const double deta_drs = deta_dx * dx_drs + deta_dg * dg_drs;
+  const double deta_dz_base = deta_dx * dx_dz + deta_dg * dg_dz;
+  const double deta_dt2 = deta_dx * dx_dt2;
+  const double deta_dn = deta_drs * drs_dn + deta_dt2 * dt2_dn;
+  const double deta_dz = deta_dz_base + deta_dt2 * dt2_dz;
+  const double deta_da = deta_dn + (1.0 - z) * (deta_dz / n);
+  const double deta_db = deta_dn - (1.0 + z) * (deta_dz / n);
+  const double deta_ds = deta_dt2 * dt2_ds;
+
+  e = ec * eta;
+  d_ra = da_c * eta + ec * deta_da;
+  d_rb = db_c * eta + ec * deta_db;
+  d_sigma = ds * eta + ec * deta_ds;
+  d_tau = dt * eta;
+}
+
 }  // namespace ldft::gto

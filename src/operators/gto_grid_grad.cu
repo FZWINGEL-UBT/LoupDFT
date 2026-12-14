@@ -1,19 +1,28 @@
-// Layer 3 (operators): nuclear gradient of the grid XC energy (gto_grid.hpp: GtoGrid::xc_grad).
+// Layer 3 (operators): nuclear gradient of the grid XC energy (gto_grid.hpp: GtoGrid::xc_grad, xc_grad_uks,
+// xc_grad_relaxed, xc_grad_relaxed_uks).
 //
-// E_xc = sum_g w_g f(rho(r_g), sigma(r_g)), D = X X^T, rho = Phi D Phi^T. Each point r_g moves with its atom
-// (owner), its weight w_g = vol_g P_own(r_g) / sum_B P_B(r_g) is Becke's partition (Becke, J. Chem. Phys. 88,
-// 2547 (1988); Treutler-Ahlrichs size adjustment, J. Chem. Phys. 102, 346 (1995)) and depends on every
-// atom. The full derivative (Johnson, Gill, Pople, J. Chem. Phys. 98, 5612 (1993); the weight derivative as
-// in PySCF's grad.rks.grids_response_becke, written anew here):
+// E_xc = sum_g w_g f(rho(r_g), sigma(r_g), tau(r_g)), D = X X^T, rho = Phi D Phi^T,
+// tau = 1/2 sum_{mn} D_{mn} (grad phi_m . grad phi_n). Each point r_g moves with its atom (owner), its weight
+// w_g = vol_g P_own(r_g) / sum_B P_B(r_g) is Becke's partition (Becke, J. Chem. Phys. 88, 2547 (1988);
+// Treutler-Ahlrichs size adjustment, J. Chem. Phys. 102, 346 (1995)) and depends on every atom.
+// Full SCF derivative (Johnson, Gill, Pople, J. Chem. Phys. 98, 5612 (1993); mGGA tau term: e.g. Furche &
+// Perdew, JCP 124, 044103 (2006)):
 //   orbitals: dE/dR_A -= 2 sum_g sum_{m on A} t_m(g),
 //   points:   dE/dR_own(g) += 2 sum_m t_m(g)  (the density moving with the point),
 //   weights:  dE/dR_K += sum_g f_g d w_g / dR_K,
-// t^x_m(g) = d_x phi_m [a Q0_m + b . Q_m] + (b . grad) d_x phi_m Q0_m, Q0 = Phi D, Q_y = d_y Phi D,
-// a = w vrho, b = 2 w vsigma grad rho (the factors of vxc). The weights: P_B = prod_{C != B} s(nu_BC),
-// nu = mu + a_BC (1 - mu^2), mu_BC = (|r - R_B| - |r - R_C|) / R_BC, s(nu) = (1 - p(p(p(nu)))) / 2,
-// p(x) = (3 x - x^3) / 2; d P_B / dR_K = P_B sum_C s'/s d mu_BC / dR_K.
+//   t^x_m(g) = d_x phi_m [a Q0_m + b . Q_m] + (b . grad) d_x phi_m Q0_m + (1/2 w v_tau) sum_y H_{m,xy} Q_{m,y},
+// where Q0 = Phi D, Q_y = d_y Phi D, H_{m,xy} = d_x d_y phi_m, a = w v_rho, b = w d e / d(grad rho), and
+// pv[4 n + g] = 0.25 w v_tau (so 1/2 w v_tau = 2 pv[4 n + g]).
+//
+// For correlated relaxed gradients, the separable XC cross-term is
+//   d/dR_A (E_xc[D_0] + Tr[P_corr V_xc[D_0]])|_{C fixed}
+//   = (1 + d/dh|_{h=0}) (d/dR_A E_xc[D_0 + h P_corr]|_{D fixed})
+// By bilinearity of t^x_m(v, Q), in ONE fused GPU pass per chunk:
+//   t^x_{m,tot}(g) = T^x_m(v_0, Q_0 + Q_P) + T^x_m(v_dot, Q_0),   f_tot(g) = (ew_0(g) + ew_dot(g)) / w_g,
+// where (v_dot, ew_dot) = d/dh|_{h=0} (v, ew)[D_0 + h P_corr] (Burow et al., JCTC 10, 180 (2014)).
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 #include "core/arena.hpp"
 #include "core/error.hpp"
@@ -142,8 +151,8 @@ __global__ __launch_bounds__(kBeckeThreads) void becke_grad_kernel(int npts, con
           for (int x = 0; x < 3; ++x) {
             const double ec = (r[x] - R[3 * c + x]) * ic;
             const double rr = (R[3 * b + x] - R[3 * c + x]) * (db - dc) * rbc * rbc * rbc;
-            dmb[x] = -eb[x] * rbc - rr;     // d mu / d R_B
-            dmc[x] = ec * rbc + rr;         // d mu / d R_C
+            dmb[x] = -eb[x] * rbc - rr;         // d mu / d R_B
+            dmc[x] = ec * rbc + rr;             // d mu / d R_C
             gown[x] += k * (eb[x] - ec) * rbc;  // d mu / d r: the point moves with its owner
             gb[x] += k * dmb[x];
           }
@@ -157,6 +166,113 @@ __global__ __launch_bounds__(kBeckeThreads) void becke_grad_kernel(int npts, con
   __syncthreads();
   for (int i = threadIdx.x; i < 3 * natm; i += blockDim.x)
     if (sg[i] != 0.0) atomicAdd(&gacc[i], sg[i]);
+}
+
+// Compute t^x_m(g) for a single (vv, q) pair (supports LDA, GGA, mGGA, and SR functionals).
+__device__ inline void eval_tval(i64 g, i64 m, int n, i64 ld, i64 ldh, bool mgga, const double* ph, const double* hs,
+                                 const double* vv, const double* q, double* t) {
+  const double* pm = ph + m * ld;
+  const double* hm = hs + m * ldh;
+  const double* qm = q + m * ld;
+  const double a = vv[g], b[3] = {vv[n + g], vv[2 * n + g], vv[3 * n + g]};
+  const double vt_half = mgga ? 2.0 * vv[4LL * n + g] : 0.0;
+  const double q0 = qm[g];
+  const double inner = a * q0 + b[0] * qm[n + g] + b[1] * qm[2 * n + g] + b[2] * qm[3 * n + g];
+  const int hidx[3][3] = {{0, 1, 2}, {1, 3, 4}, {2, 4, 5}};
+  for (int x = 0; x < 3; ++x) {
+    double bh = 0.0, hq = 0.0;
+    for (int y = 0; y < 3; ++y) {
+      const double hxy = hm[hidx[x][y] * n + g];
+      bh += b[y] * hxy;
+      if (mgga) hq += hxy * qm[(1 + y) * n + g];
+    }
+    t[x] = pm[(1 + x) * n + g] * inner + bh * q0 + vt_half * hq;
+  }
+}
+
+// Accumulate moving-point (+2) and orbital-center (-2) contributions for one (vv, q) pair into gacc.
+void accum_xc_grad_pair(Device& dev, int n, int na, bool mgga, const double* phi, const double* hes, const double* vv,
+                        const double* q, const int* ow, const int* ao, const int* aoat, double* gacc) {
+  const i64 ld = 4LL * n, ldh = 6LL * n;
+  parallel_for(dev, n, [=] __device__(i64 g) {
+    const int o = ow[g];
+    if (o < 0) return;
+    double u[3] = {0.0, 0.0, 0.0};
+    for (i64 m = 0; m < na; ++m) {
+      double t[3];
+      eval_tval(g, m, n, ld, ldh, mgga, phi, hes, vv, q, t);
+      for (int x = 0; x < 3; ++x) u[x] += t[x];
+    }
+    for (int x = 0; x < 3; ++x) atomicAdd(&gacc[3 * o + x], 2.0 * u[x]);
+  });
+  parallel_for(dev, na, [=] __device__(i64 m) {
+    double u[3] = {0.0, 0.0, 0.0};
+    for (i64 g = 0; g < n; ++g) {
+      if (ow[g] < 0) continue;
+      double t[3];
+      eval_tval(g, m, n, ld, ldh, mgga, phi, hes, vv, q, t);
+      for (int x = 0; x < 3; ++x) u[x] += t[x];
+    }
+    const int at = aoat[ao[m]];
+    for (int x = 0; x < 3; ++x) atomicAdd(&gacc[3 * at + x], -2.0 * u[x]);
+  });
+}
+
+// Accumulate moving-point (+2) and orbital-center (-2) contributions for fused relaxed XC gradient:
+// t_tot = T(v0, q_tot) + T(vd, q0), where q_tot = q0 + qp (q0 may be nullptr if channel is unoccupied).
+void accum_xc_grad_relaxed_pair(Device& dev, int n, int na, bool mgga, const double* phi, const double* hes,
+                                const double* vv0, const double* qtot, const double* vvd, const double* q0,
+                                const int* ow, const int* ao, const int* aoat, double* gacc) {
+  const i64 ld = 4LL * n, ldh = 6LL * n;
+  parallel_for(dev, n, [=] __device__(i64 g) {
+    const int o = ow[g];
+    if (o < 0) return;
+    double u[3] = {0.0, 0.0, 0.0};
+    for (i64 m = 0; m < na; ++m) {
+      double t[3];
+      if (qtot) {
+        eval_tval(g, m, n, ld, ldh, mgga, phi, hes, vv0, qtot, t);
+        for (int x = 0; x < 3; ++x) u[x] += t[x];
+      }
+      if (q0 && vvd) {
+        eval_tval(g, m, n, ld, ldh, mgga, phi, hes, vvd, q0, t);
+        for (int x = 0; x < 3; ++x) u[x] += t[x];
+      }
+    }
+    for (int x = 0; x < 3; ++x) atomicAdd(&gacc[3 * o + x], 2.0 * u[x]);
+  });
+  parallel_for(dev, na, [=] __device__(i64 m) {
+    double u[3] = {0.0, 0.0, 0.0};
+    for (i64 g = 0; g < n; ++g) {
+      if (ow[g] < 0) continue;
+      double t[3];
+      if (qtot) {
+        eval_tval(g, m, n, ld, ldh, mgga, phi, hes, vv0, qtot, t);
+        for (int x = 0; x < 3; ++x) u[x] += t[x];
+      }
+      if (q0 && vvd) {
+        eval_tval(g, m, n, ld, ldh, mgga, phi, hes, vvd, q0, t);
+        for (int x = 0; x < 3; ++x) u[x] += t[x];
+      }
+    }
+    const int at = aoat[ao[m]];
+    for (int x = 0; x < 3; ++x) atomicAdd(&gacc[3 * at + x], -2.0 * u[x]);
+  });
+}
+
+// Local gather of active AO rows of factor matrix X (nao x ncol -> na x ncol) or symmetric matrix M (nao x nao -> na x na).
+void gather_factor_rows(Device& dev, const int* ao_idx, int na, int nao, const double* x, int ncol, double* xsub) {
+  parallel_for(dev, static_cast<i64>(na) * ncol, [=] __device__(i64 i) {
+    const i64 r = i % na, c = i / na;
+    xsub[i] = x[ao_idx[r] + static_cast<i64>(nao) * c];
+  });
+}
+
+void gather_sym_submatrix(Device& dev, const int* ao_idx, int na, int nao, const double* mat, double* msub) {
+  parallel_for(dev, static_cast<i64>(na) * na, [=] __device__(i64 i) {
+    const i64 r = i % na, c = i / na;
+    msub[i] = mat[ao_idx[r] + static_cast<i64>(nao) * ao_idx[c]];
+  });
 }
 
 }  // namespace
@@ -277,13 +393,18 @@ void becke_weights(Device& dev, int natm, const double* atoms, const double* rad
 double GtoGrid::xc_grad(const GtoXc& xc, const double* xf, int ncol, int natm, const std::vector<double>& atoms,
                         const std::vector<int>& ao_atom, const std::vector<int>& owner,
                         const std::vector<double>& vol, const std::vector<double>& radii_a, double* grad) {
+  LDFT_REQUIRE(xc.kind >= kGtoLda, "gto xc_grad: invalid XC kind " << xc.kind);
   LDFT_REQUIRE(static_cast<int>(owner.size()) == npoints_ && static_cast<int>(vol.size()) == npoints_,
                "gto xc_grad: " << owner.size() << " owners for " << npoints_ << " points");
   LDFT_REQUIRE(static_cast<int>(ao_atom.size()) == nao_, "gto xc_grad: ao_atom size");
+  if (ncol <= 0 || xf == nullptr || npoints_ <= 0) {
+    std::fill_n(grad, 3 * natm, 0.0);
+    return 0.0;
+  }
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
   const int nb = block_, nm = nact_max_;
-  // per sorted point: owner and quadrature weight
+  const bool mgga = is_gto_mgga(xc.kind);
   std::vector<int> own_s(npoints_);
   std::vector<double> vol_s(npoints_);
   for (int i = 0; i < npoints_; ++i) {
@@ -304,13 +425,13 @@ double GtoGrid::xc_grad(const GtoXc& xc, const double* xf, int ncol, int natm, c
   dev_.upload(d_rinv, rinv.data(), rinv.size() * sizeof(double));
   dev_.upload(d_ra, radii_a.data(), rinv.size() * sizeof(double));
   double* gacc = ar.alloc_zero<double>(3LL * natm);
-  double* fpt = ar.alloc_zero<double>(std::max(npoints_, 1));  // f per volume, sorted points
+  double* fpt = ar.alloc_zero<double>(std::max(npoints_, 1));
   double* phi = ar.alloc<double>(4LL * nb * nm);
   double* hes = ar.alloc<double>(6LL * nb * nm);
   double* xs = ar.alloc<double>(static_cast<i64>(nm) * ncol);
   double* px = ar.alloc<double>(4LL * nb * ncol);
   double* qq = ar.alloc<double>(4LL * nb * nm);
-  double* pv = ar.alloc<double>(4LL * nb);
+  double* pv = ar.alloc<double>(5LL * nb);
   double* ew = ar.alloc<double>(nb);
   double* nw = ar.alloc<double>(nb);
   double exc = 0.0;
@@ -332,51 +453,8 @@ double GtoGrid::xc_grad(const GtoXc& xc, const double* xf, int ncol, int natm, c
     });
     const auto s = reduce_sum<1>(dev_, n, [=] __device__(i64 g, double* a) { a[0] += e1[g]; });
     exc += s[0];
-    const double *ph = phi, *hs = hes, *q = qq, *vv = pv;
-    const i64 ldh = 6LL * n;
-    // t^x_m(g); hessian components: xx 0, xy 1, xz 2, yy 3, yz 4, zz 5
-    auto tval = [=] __device__(i64 g, i64 m, double* t) {
-      const double* pm = ph + m * ld;
-      const double* hm = hs + m * ldh;
-      const double* qm = q + m * ld;
-      const double a = vv[g], b[3] = {vv[n + g], vv[2 * n + g], vv[3 * n + g]};
-      const double q0 = qm[g];
-      const double inner = a * q0 + b[0] * qm[n + g] + b[1] * qm[2 * n + g] + b[2] * qm[3 * n + g];
-      const int hidx[3][3] = {{0, 1, 2}, {1, 3, 4}, {2, 4, 5}};
-      for (int x = 0; x < 3; ++x) {
-        double bh = 0.0;
-        for (int y = 0; y < 3; ++y) bh += b[y] * hm[hidx[x][y] * n + g];
-        t[x] = pm[(1 + x) * n + g] * inner + bh * q0;
-      }
-    };
-    const int* ow = d_own + p0;
-    double* ga = gacc;
-    parallel_for(dev_, n, [=] __device__(i64 g) {
-      const int o = ow[g];
-      if (o < 0) return;
-      double u[3] = {0.0, 0.0, 0.0};
-      for (i64 m = 0; m < na; ++m) {
-        double t[3];
-        tval(g, m, t);
-        for (int x = 0; x < 3; ++x) u[x] += t[x];
-      }
-      for (int x = 0; x < 3; ++x) atomicAdd(&ga[3 * o + x], 2.0 * u[x]);
-    });
-    const int* ao = act_ao_ + chunks_[c].a0;
-    const int* aoat = d_aoat;
-    parallel_for(dev_, na, [=] __device__(i64 m) {
-      double u[3] = {0.0, 0.0, 0.0};
-      for (i64 g = 0; g < n; ++g) {
-        if (ow[g] < 0) continue;
-        double t[3];
-        tval(g, m, t);
-        for (int x = 0; x < 3; ++x) u[x] += t[x];
-      }
-      const int at = aoat[ao[m]];
-      for (int x = 0; x < 3; ++x) atomicAdd(&ga[3 * at + x], -2.0 * u[x]);
-    });
+    accum_xc_grad_pair(dev_, n, na, mgga, phi, hes, pv, qq, d_own + p0, act_ao_ + chunks_[c].a0, d_aoat, gacc);
   }
-  // the weights' response
   const int blocks = (npoints_ + kBeckeThreads - 1) / kBeckeThreads;
   if (blocks > 0) {
     becke_grad_kernel<<<blocks, kBeckeThreads, 3 * natm * sizeof(double), dev_.stream()>>>(
@@ -391,17 +469,18 @@ double GtoGrid::xc_grad_uks(const GtoXc& xc, const double* xa, int na_occ, const
                             const std::vector<double>& atoms, const std::vector<int>& ao_atom,
                             const std::vector<int>& owner, const std::vector<double>& vol,
                             const std::vector<double>& radii_a, double* grad) {
-  LDFT_REQUIRE(xc.kind == kGtoLda || xc.kind == kGtoPbe, "gto xc_grad_uks: supports only LDA and PBE");
+  LDFT_REQUIRE(xc.kind >= kGtoLda, "gto xc_grad_uks: invalid XC kind " << xc.kind);
   LDFT_REQUIRE(static_cast<int>(owner.size()) == npoints_ && static_cast<int>(vol.size()) == npoints_,
                "gto xc_grad_uks: " << owner.size() << " owners for " << npoints_ << " points");
   LDFT_REQUIRE(static_cast<int>(ao_atom.size()) == nao_, "gto xc_grad_uks: ao_atom size");
-  if (na_occ <= 0 && nb_occ <= 0) {
+  if ((na_occ <= 0 && nb_occ <= 0) || npoints_ <= 0) {
     std::fill_n(grad, 3 * natm, 0.0);
     return 0.0;
   }
   auto& ar = dev_.arena();
   ArenaScope sc(ar);
   const int nb = block_, nm = nact_max_;
+  const bool mgga = is_gto_mgga(xc.kind);
   std::vector<int> own_s(npoints_);
   std::vector<double> vol_s(npoints_);
   for (int i = 0; i < npoints_; ++i) {
@@ -430,8 +509,8 @@ double GtoGrid::xc_grad_uks(const GtoXc& xc, const double* xa, int na_occ, const
   double* pxa = ar.alloc<double>(4LL * nb * std::max(na_occ, 1));
   double* pxb = ar.alloc<double>(4LL * nb * std::max(nb_occ, 1));
   double* qq = ar.alloc<double>(4LL * nb * nm);
-  double* pva = ar.alloc<double>(4LL * nb);
-  double* pvb = ar.alloc<double>(4LL * nb);
+  double* pva = ar.alloc<double>(5LL * nb);
+  double* pvb = ar.alloc<double>(5LL * nb);
   double* ew = ar.alloc<double>(nb);
   double* nwa = ar.alloc<double>(nb);
   double* nwb = ar.alloc<double>(nb);
@@ -439,7 +518,7 @@ double GtoGrid::xc_grad_uks(const GtoXc& xc, const double* xa, int na_occ, const
   for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
     const int n = chunks_[c].n, na = chunks_[c].na, p0 = chunks_[c].p0;
     if (na == 0) continue;
-    const i64 ld = 4LL * n, ldh = 6LL * n;
+    const i64 ld = 4LL * n;
     eval_ao2(c, phi, hes);
     density_uks(c, xc, phi, xa, na_occ, xb, nb_occ, xsa, xsb, pxa, pxb, pva, pvb, ew, nwa, nwb);
     const double* pts = points_ + 4LL * p0;
@@ -451,11 +530,6 @@ double GtoGrid::xc_grad_uks(const GtoXc& xc, const double* xa, int na_occ, const
     });
     const auto s = reduce_sum<1>(dev_, n, [=] __device__(i64 g, double* a) { a[0] += e1[g]; });
     exc += s[0];
-    const int* ow = d_own + p0;
-    const int* ao = act_ao_ + chunks_[c].a0;
-    const int* aoat = d_aoat;
-    const double *ph = phi, *hs = hes;
-    double* ga = gacc;
     const int nocs[2] = {na_occ, nb_occ};
     const double* pxs[2] = {pxa, pxb};
     const double* xss[2] = {xsa, xsb};
@@ -464,43 +538,236 @@ double GtoGrid::xc_grad_uks(const GtoXc& xc, const double* xa, int na_occ, const
       if (nocs[spin] <= 0) continue;
       gemm_f64(dev_, 'N', 'T', static_cast<int>(ld), na, nocs[spin], 1.0, pxs[spin], static_cast<int>(ld), xss[spin],
                na, 0.0, qq, static_cast<int>(ld));
-      const double *q = qq, *vv = pvs[spin];
-      auto tval = [=] __device__(i64 g, i64 m, double* t) {
-        const double* pm = ph + m * ld;
-        const double* hm = hs + m * ldh;
-        const double* qm = q + m * ld;
-        const double a = vv[g], b[3] = {vv[n + g], vv[2 * n + g], vv[3 * n + g]};
-        const double q0 = qm[g];
-        const double inner = a * q0 + b[0] * qm[n + g] + b[1] * qm[2 * n + g] + b[2] * qm[3 * n + g];
-        const int hidx[3][3] = {{0, 1, 2}, {1, 3, 4}, {2, 4, 5}};
-        for (int x = 0; x < 3; ++x) {
-          double bh = 0.0;
-          for (int y = 0; y < 3; ++y) bh += b[y] * hm[hidx[x][y] * n + g];
-          t[x] = pm[(1 + x) * n + g] * inner + bh * q0;
+      accum_xc_grad_pair(dev_, n, na, mgga, phi, hes, pvs[spin], qq, d_own + p0, act_ao_ + chunks_[c].a0, d_aoat, gacc);
+    }
+  }
+  const int blocks = (npoints_ + kBeckeThreads - 1) / kBeckeThreads;
+  if (blocks > 0) {
+    becke_grad_kernel<<<blocks, kBeckeThreads, 3 * natm * sizeof(double), dev_.stream()>>>(
+        npoints_, points_, d_own, d_vol, fpt, natm, d_R, d_rinv, d_ra, gacc);
+    LDFT_CUDA(gpuGetLastError());
+  }
+  dev_.download(grad, gacc, 3LL * natm * sizeof(double));
+  return exc;
+}
+
+double GtoGrid::xc_grad_relaxed(const GtoXc& xc, const double* xf, int ncol, const double* p_corr, double h, int natm,
+                                const std::vector<double>& atoms, const std::vector<int>& ao_atom,
+                                const std::vector<int>& owner, const std::vector<double>& vol,
+                                const std::vector<double>& radii_a, double* grad) {
+  if (p_corr == nullptr) return xc_grad(xc, xf, ncol, natm, atoms, ao_atom, owner, vol, radii_a, grad);
+  LDFT_REQUIRE(xc.kind >= kGtoLda, "gto xc_grad_relaxed: invalid XC kind " << xc.kind);
+  LDFT_REQUIRE(h > 0.0, "gto xc_grad_relaxed: requires h > 0");
+  LDFT_REQUIRE(static_cast<int>(owner.size()) == npoints_ && static_cast<int>(vol.size()) == npoints_,
+               "gto xc_grad_relaxed: " << owner.size() << " owners for " << npoints_ << " points");
+  LDFT_REQUIRE(static_cast<int>(ao_atom.size()) == nao_, "gto xc_grad_relaxed: ao_atom size");
+  if (ncol <= 0 || xf == nullptr || npoints_ <= 0) {
+    std::fill_n(grad, 3 * natm, 0.0);
+    return 0.0;
+  }
+  auto& ar = dev_.arena();
+  ArenaScope sc(ar);
+  const int nb = block_, nm = nact_max_;
+  const bool mgga = is_gto_mgga(xc.kind);
+  std::vector<int> own_s(npoints_);
+  std::vector<double> vol_s(npoints_);
+  for (int i = 0; i < npoints_; ++i) {
+    own_s[i] = owner[perm_[i]];
+    vol_s[i] = vol[perm_[i]];
+  }
+  int* d_own = ar.alloc<int>(std::max(npoints_, 1));
+  double* d_vol = ar.alloc<double>(std::max(npoints_, 1));
+  int* d_aoat = ar.alloc<int>(nao_);
+  dev_.upload(d_own, own_s.data(), npoints_ * sizeof(int));
+  dev_.upload(d_vol, vol_s.data(), npoints_ * sizeof(double));
+  dev_.upload(d_aoat, ao_atom.data(), nao_ * sizeof(int));
+  const auto rinv = inverse_distances(natm, atoms.data());
+  double* d_R = ar.alloc<double>(3LL * natm);
+  double* d_rinv = ar.alloc<double>(static_cast<i64>(natm) * natm);
+  double* d_ra = ar.alloc<double>(static_cast<i64>(natm) * natm);
+  dev_.upload(d_R, atoms.data(), 3LL * natm * sizeof(double));
+  dev_.upload(d_rinv, rinv.data(), rinv.size() * sizeof(double));
+  dev_.upload(d_ra, radii_a.data(), rinv.size() * sizeof(double));
+  double* gacc = ar.alloc_zero<double>(3LL * natm);
+  double* fpt = ar.alloc_zero<double>(std::max(npoints_, 1));
+  double* phi = ar.alloc<double>(4LL * nb * nm);
+  double* hes = ar.alloc<double>(6LL * nb * nm);
+  double* xs = ar.alloc<double>(static_cast<i64>(nm) * ncol);
+  double* px = ar.alloc<double>(4LL * nb * ncol);
+  double* msub = ar.alloc<double>(static_cast<i64>(nm) * nm);
+  double* q0 = ar.alloc<double>(4LL * nb * nm);
+  double* qp = ar.alloc<double>(4LL * nb * nm);
+  double* pv0 = ar.alloc<double>(5LL * nb);
+  double* pvd = ar.alloc<double>(5LL * nb);
+  double* ew0 = ar.alloc<double>(nb);
+  double* ewd = ar.alloc<double>(nb);
+  double exc = 0.0;
+  for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
+    const int n = chunks_[c].n, na = chunks_[c].na, p0 = chunks_[c].p0;
+    if (na == 0) continue;
+    const i64 ld = 4LL * n;
+    const int* ao_idx = act_ao_ + chunks_[c].a0;
+    eval_ao2(c, phi, hes);
+    // Q0 = (Phi X_act) X_act^T, QP = Phi P_act
+    gather_factor_rows(dev_, ao_idx, na, nao_, xf, ncol, xs);
+    gemm_f64(dev_, 'N', 'N', static_cast<int>(ld), ncol, na, 1.0, phi, static_cast<int>(ld), xs, na, 0.0, px,
+             static_cast<int>(ld));
+    gemm_f64(dev_, 'N', 'T', static_cast<int>(ld), na, ncol, 1.0, px, static_cast<int>(ld), xs, na, 0.0, q0,
+             static_cast<int>(ld));
+    gather_sym_submatrix(dev_, ao_idx, na, nao_, p_corr, msub);
+    gemm_f64(dev_, 'N', 'N', static_cast<int>(ld), na, na, 1.0, phi, static_cast<int>(ld), msub, na, 0.0, qp,
+             static_cast<int>(ld));
+    xc_pot_and_deriv(c, xc, phi, q0, qp, h, pv0, pvd, ew0, ewd);
+    // Combine fpt[g] = (ew0 + ewd) / w for Becke weight response; reuse qp as q_tot = q0 + qp.
+    const double* pts = points_ + 4LL * p0;
+    const double *e0p = ew0, *edp = ewd;
+    double* fp = fpt + p0;
+    parallel_for(dev_, n, [=] __device__(i64 g) {
+      const double w = pts[4 * g + 3];
+      fp[g] = w != 0.0 ? (e0p[g] + edp[g]) / w : 0.0;
+    });
+    const auto s = reduce_sum<1>(dev_, n, [=] __device__(i64 g, double* a) { a[0] += e0p[g]; });
+    exc += s[0];
+    const double* q0c = q0;
+    double* qtp = qp;
+    parallel_for(dev_, ld * na, [=] __device__(i64 i) { qtp[i] += q0c[i]; });
+    accum_xc_grad_relaxed_pair(dev_, n, na, mgga, phi, hes, pv0, qp, pvd, q0, d_own + p0, ao_idx, d_aoat, gacc);
+  }
+  const int blocks = (npoints_ + kBeckeThreads - 1) / kBeckeThreads;
+  if (blocks > 0) {
+    becke_grad_kernel<<<blocks, kBeckeThreads, 3 * natm * sizeof(double), dev_.stream()>>>(
+        npoints_, points_, d_own, d_vol, fpt, natm, d_R, d_rinv, d_ra, gacc);
+    LDFT_CUDA(gpuGetLastError());
+  }
+  dev_.download(grad, gacc, 3LL * natm * sizeof(double));
+  return exc;
+}
+
+double GtoGrid::xc_grad_relaxed_uks(const GtoXc& xc, const double* xa, int na_occ, const double* xb, int nb_occ,
+                                    const double* pa_corr, const double* pb_corr, double h, int natm,
+                                    const std::vector<double>& atoms, const std::vector<int>& ao_atom,
+                                    const std::vector<int>& owner, const std::vector<double>& vol,
+                                    const std::vector<double>& radii_a, double* grad) {
+  if (pa_corr == nullptr && pb_corr == nullptr)
+    return xc_grad_uks(xc, xa, na_occ, xb, nb_occ, natm, atoms, ao_atom, owner, vol, radii_a, grad);
+  LDFT_REQUIRE(xc.kind >= kGtoLda, "gto xc_grad_relaxed_uks: invalid XC kind " << xc.kind);
+  LDFT_REQUIRE(h > 0.0, "gto xc_grad_relaxed_uks: requires h > 0");
+  LDFT_REQUIRE(static_cast<int>(owner.size()) == npoints_ && static_cast<int>(vol.size()) == npoints_,
+               "gto xc_grad_relaxed_uks: " << owner.size() << " owners for " << npoints_ << " points");
+  LDFT_REQUIRE(static_cast<int>(ao_atom.size()) == nao_, "gto xc_grad_relaxed_uks: ao_atom size");
+  if ((na_occ <= 0 && nb_occ <= 0) || npoints_ <= 0) {
+    std::fill_n(grad, 3 * natm, 0.0);
+    return 0.0;
+  }
+  auto& ar = dev_.arena();
+  ArenaScope sc(ar);
+  const int nb = block_, nm = nact_max_;
+  const bool mgga = is_gto_mgga(xc.kind);
+  std::vector<int> own_s(npoints_);
+  std::vector<double> vol_s(npoints_);
+  for (int i = 0; i < npoints_; ++i) {
+    own_s[i] = owner[perm_[i]];
+    vol_s[i] = vol[perm_[i]];
+  }
+  int* d_own = ar.alloc<int>(std::max(npoints_, 1));
+  double* d_vol = ar.alloc<double>(std::max(npoints_, 1));
+  int* d_aoat = ar.alloc<int>(nao_);
+  dev_.upload(d_own, own_s.data(), npoints_ * sizeof(int));
+  dev_.upload(d_vol, vol_s.data(), npoints_ * sizeof(double));
+  dev_.upload(d_aoat, ao_atom.data(), nao_ * sizeof(int));
+  const auto rinv = inverse_distances(natm, atoms.data());
+  double* d_R = ar.alloc<double>(3LL * natm);
+  double* d_rinv = ar.alloc<double>(static_cast<i64>(natm) * natm);
+  double* d_ra = ar.alloc<double>(static_cast<i64>(natm) * natm);
+  dev_.upload(d_R, atoms.data(), 3LL * natm * sizeof(double));
+  dev_.upload(d_rinv, rinv.data(), rinv.size() * sizeof(double));
+  dev_.upload(d_ra, radii_a.data(), rinv.size() * sizeof(double));
+  double* gacc = ar.alloc_zero<double>(3LL * natm);
+  double* fpt = ar.alloc_zero<double>(std::max(npoints_, 1));
+  double* phi = ar.alloc<double>(4LL * nb * nm);
+  double* hes = ar.alloc<double>(6LL * nb * nm);
+  const int nmax = std::max(1, std::max(na_occ, nb_occ));
+  double* xs = ar.alloc<double>(static_cast<i64>(nm) * nmax);
+  double* px = ar.alloc<double>(4LL * nb * nmax);
+  double* msub = ar.alloc<double>(static_cast<i64>(nm) * nm);
+  double* q0a = (na_occ > 0 && xa) ? ar.alloc<double>(4LL * nb * nm) : nullptr;
+  double* q0b = (nb_occ > 0 && xb) ? ar.alloc<double>(4LL * nb * nm) : nullptr;
+  double* qpa = pa_corr ? ar.alloc<double>(4LL * nb * nm) : nullptr;
+  double* qpb = pb_corr ? ar.alloc<double>(4LL * nb * nm) : nullptr;
+  double* pv0a = ar.alloc<double>(5LL * nb);
+  double* pv0b = ar.alloc<double>(5LL * nb);
+  double* pvda = ar.alloc<double>(5LL * nb);
+  double* pvdb = ar.alloc<double>(5LL * nb);
+  double* ew0 = ar.alloc<double>(nb);
+  double* ewd = ar.alloc<double>(nb);
+  double exc = 0.0;
+  for (int c = 0; c < static_cast<int>(chunks_.size()); ++c) {
+    const int n = chunks_[c].n, na = chunks_[c].na, p0 = chunks_[c].p0;
+    if (na == 0) continue;
+    const i64 ld = 4LL * n;
+    const int* ao_idx = act_ao_ + chunks_[c].a0;
+    eval_ao2(c, phi, hes);
+    if (q0a) {
+      gather_factor_rows(dev_, ao_idx, na, nao_, xa, na_occ, xs);
+      gemm_f64(dev_, 'N', 'N', static_cast<int>(ld), na_occ, na, 1.0, phi, static_cast<int>(ld), xs, na, 0.0, px,
+               static_cast<int>(ld));
+      gemm_f64(dev_, 'N', 'T', static_cast<int>(ld), na, na_occ, 1.0, px, static_cast<int>(ld), xs, na, 0.0, q0a,
+               static_cast<int>(ld));
+    }
+    if (q0b) {
+      gather_factor_rows(dev_, ao_idx, na, nao_, xb, nb_occ, xs);
+      gemm_f64(dev_, 'N', 'N', static_cast<int>(ld), nb_occ, na, 1.0, phi, static_cast<int>(ld), xs, na, 0.0, px,
+               static_cast<int>(ld));
+      gemm_f64(dev_, 'N', 'T', static_cast<int>(ld), na, nb_occ, 1.0, px, static_cast<int>(ld), xs, na, 0.0, q0b,
+               static_cast<int>(ld));
+    }
+    if (qpa) {
+      gather_sym_submatrix(dev_, ao_idx, na, nao_, pa_corr, msub);
+      gemm_f64(dev_, 'N', 'N', static_cast<int>(ld), na, na, 1.0, phi, static_cast<int>(ld), msub, na, 0.0, qpa,
+               static_cast<int>(ld));
+    }
+    if (qpb) {
+      gather_sym_submatrix(dev_, ao_idx, na, nao_, pb_corr, msub);
+      gemm_f64(dev_, 'N', 'N', static_cast<int>(ld), na, na, 1.0, phi, static_cast<int>(ld), msub, na, 0.0, qpb,
+               static_cast<int>(ld));
+    }
+    xc_pot_and_deriv_uks(c, xc, phi, q0a, q0b, qpa, qpb, h, pv0a, pv0b, pvda, pvdb, ew0, ewd);
+    const double* pts = points_ + 4LL * p0;
+    const double *e0p = ew0, *edp = ewd;
+    double* fp = fpt + p0;
+    parallel_for(dev_, n, [=] __device__(i64 g) {
+      const double w = pts[4 * g + 3];
+      fp[g] = w != 0.0 ? (e0p[g] + edp[g]) / w : 0.0;
+    });
+    const auto s = reduce_sum<1>(dev_, n, [=] __device__(i64 g, double* a) { a[0] += e0p[g]; });
+    exc += s[0];
+    // Spin alpha: q_tot = q0a + qpa (in-place in qpa if present, else q0a)
+    if (q0a || qpa) {
+      const double* qtot_a = q0a;
+      if (qpa) {
+        if (q0a) {
+          const double* q0c = q0a;
+          double* qtp = qpa;
+          parallel_for(dev_, ld * na, [=] __device__(i64 i) { qtp[i] += q0c[i]; });
         }
-      };
-      parallel_for(dev_, n, [=] __device__(i64 g) {
-        const int o = ow[g];
-        if (o < 0) return;
-        double u[3] = {0.0, 0.0, 0.0};
-        for (i64 m = 0; m < na; ++m) {
-          double t[3];
-          tval(g, m, t);
-          for (int x = 0; x < 3; ++x) u[x] += t[x];
+        qtot_a = qpa;
+      }
+      accum_xc_grad_relaxed_pair(dev_, n, na, mgga, phi, hes, pv0a, qtot_a, pvda, q0a, d_own + p0, ao_idx, d_aoat,
+                                 gacc);
+    }
+    // Spin beta: q_tot = q0b + qpb (in-place in qpb if present, else q0b)
+    if (q0b || qpb) {
+      const double* qtot_b = q0b;
+      if (qpb) {
+        if (q0b) {
+          const double* q0c = q0b;
+          double* qtp = qpb;
+          parallel_for(dev_, ld * na, [=] __device__(i64 i) { qtp[i] += q0c[i]; });
         }
-        for (int x = 0; x < 3; ++x) atomicAdd(&ga[3 * o + x], 2.0 * u[x]);
-      });
-      parallel_for(dev_, na, [=] __device__(i64 m) {
-        double u[3] = {0.0, 0.0, 0.0};
-        for (i64 g = 0; g < n; ++g) {
-          if (ow[g] < 0) continue;
-          double t[3];
-          tval(g, m, t);
-          for (int x = 0; x < 3; ++x) u[x] += t[x];
-        }
-        const int at = aoat[ao[m]];
-        for (int x = 0; x < 3; ++x) atomicAdd(&ga[3 * at + x], -2.0 * u[x]);
-      });
+        qtot_b = qpb;
+      }
+      accum_xc_grad_relaxed_pair(dev_, n, na, mgga, phi, hes, pv0b, qtot_b, pvdb, q0b, d_own + p0, ao_idx, d_aoat,
+                                 gacc);
     }
   }
   const int blocks = (npoints_ + kBeckeThreads - 1) / kBeckeThreads;

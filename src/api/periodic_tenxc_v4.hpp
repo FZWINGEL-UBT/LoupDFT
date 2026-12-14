@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <vector>
 
 namespace ldft {
 class System;
@@ -17,7 +18,8 @@ struct TenXcV4Options {
   double gtol = 1.0e-6;        // residual convergence tolerance (Ha)
   double omega = 0.42;         // range-separation parameter (Bohr^-1)
   int sr_x = 1;                // 0 = legacy HJS ratio, 1 = exact-constraint ITYH r2SCAN
-  int sr_c = 0;                // 0 = sr_r2scan_drpa, 1 = sr_pbe_drpa (zero built-in medium-range vdW)
+  int sr_c = 0;                // 0 = sr_r2scan_drpa, 1 = sr_pbe_drpa, 2 = sr_r2scan (pure), 3 = sr_r2scan_sosex,
+                               // 4 = sr_r2scan_axk, 5 = sr_r2scan_drpa_damp, 6 = sr_pbe (pure)
   double a_lr_scf = 1.0;       // >= 0: fixed LR EXX in GKS SCF; -1: auto DDH (1/eps_inf); -2: global DDH
   double a_sr_scf = 0.0;       // SR exact exchange fraction in GKS orbital solve
   double a_sr = 0.0;           // SR exact exchange fraction in target energy
@@ -34,6 +36,15 @@ struct TenXcV4Options {
   bool include_head_wings = true;
   bool include_exx_velocity = true;
   bool include_exx_quadrupole = false;  // add analytical O(1/V_super) EXX q -> 0 quadrupole finite-size correction
+  // --- TenXC v6 extensions (defaults preserve 100% backward compatibility for v4/v5) ---
+  int xring_mode = 0;            // 0 = none (v4/v5), 1 = LR-AC-SOSEX, 2 = LR-AXK
+  int nomega_xring = 16;         // Gauss-Legendre imaginary-frequency nodes for Delta M_x(i*omega)
+  double xring_lr_tol = 1.0e-7;  // low-rank cutoff on Delta M_x (<= 0: exact full-rank)
+  int rse_mode = 0;              // 0 = legacy v4/v5, 1 = exact resummed rSE(inf), 2 = occ-detected semicanonical PT2
+  bool xring_use_ibz = true;     // fold q-points via System::invariant_operations() (eigenvalue-guarded)
+  bool xring_fp64 = false;       // false: c32 body + FP64 accum; true: exact c64 ZGEMM
+  int xring_order = 0;           // 0 = auto (Order A vs B), 1 = force Order A, 2 = force Order B
+  std::vector<int> response_gpus;  // optional multi-GPU ordinals for xring
 };
 
 struct TenXcV4Result {
@@ -53,5 +64,16 @@ struct TenXcV4Result {
 };
 
 TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt);
+
+struct TenXcV6Result {
+  //  0..26: exact same order as TenXcV4Result (e_tot includes e_c_xring!)
+  // 27: e_c_xring_ex2  28: e_c_xring_ho  29: e_c_xring
+  std::array<double, 30> values;
+  //  0..7: exact same order as TenXcV4Result
+  //  8: nq_xring  9: xring_avg_rank  10: xring_flags_used (bit0=ibz, bit1=handoff, bit2=streaming)
+  std::array<int, 11> counts;
+};
+
+TenXcV6Result periodic_tenxc_v6(System& s, const TenXcV4Options& opt);
 
 }  // namespace ldft

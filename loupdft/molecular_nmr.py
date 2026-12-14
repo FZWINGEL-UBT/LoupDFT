@@ -537,6 +537,7 @@ def _atom_terms(mol, dmh, keep_h01=True, symmetry=False):
 
 _MGGA_KINDS = frozenset((
     "r2scan", "sr_r2scan_drpa", "sr_r2scan", "sr_r2scan_ityh_drpa", "sr_r2scan_ityh",
+    "sr_r2scan_ityh_sosex", "sr_r2scan_ityh_axk", "sr_r2scan_ityh_drpa_damp",
 ))
 
 
@@ -1343,23 +1344,33 @@ def shielding(symbols, positions, xc="pbe0", basis="pcSseg-2", auxbasis="def2-un
         s = mol.intor_symmetric("int1e_ovlp") if shared else None
         auxbasis = _shielding_auxbasis(mol, auxbasis, s)
         key_xc = xc.lower().replace(" ", "")
-        if key_xc in ("tenxc", "tenxc-full", "tenxc_v4", "tenxc-gks", "c-tenxc", "c-tenxc_v4", "tenxc-nocurrent"):
+        if key_xc in (
+            "tenxc", "tenxc-full", "tenxc_v4", "tenxc-gks", "c-tenxc", "c-tenxc_v4", "tenxc-nocurrent",
+            "tenxc_v6", "tenxc-v6", "tenxc-v6-full", "c-tenxc_v6", "c-tenxc-v6", "tenxc-v6-gks",
+            "tenxc-v6-nocurrent",
+        ):
             del s
             from .tenxc import TenXC
+            is_v6 = "v6" in key_xc
             want_corr = (
-                key_xc == "tenxc-full"
-                or (key_xc in ("tenxc", "tenxc_v4") and mol.spin == 0)
+                key_xc in ("tenxc-full", "tenxc-v6-full")
+                or (key_xc in ("tenxc", "tenxc_v4", "tenxc_v6", "tenxc-v6") and mol.spin == 0)
             )
-            cur_resp = False if want_corr else (key_xc != "tenxc-nocurrent")
+            cur_resp = False if want_corr else (key_xc not in ("tenxc-nocurrent", "tenxc-v6-nocurrent"))
             opts = dict(conv_tol=conv_tol, conv_tol_grad=1e-7)
             opts.update(scf_options or {})
-            mf = TenXC.v4(mol, auxbasis=auxbasis, grid_level=grid_level, solvent=solvent,
-                          embedding=embedding, **opts)
+            ctor = TenXC.v6 if is_v6 else TenXC.v4
+            mf = ctor(mol, auxbasis=auxbasis, grid_level=grid_level, solvent=solvent,
+                      embedding=embedding, **opts)
             mf.kernel()
             if not mf.converged:
                 raise RuntimeError(f"TenXC SCF did not converge in {mf.cycles} cycles")
             if mol.spin != 0 and temperature is not None:
-                sigma = pnmr_shielding(mf, temperature=temperature, current_response=cur_resp)["sigma_total"]
+                if want_corr:
+                    from .tenxc_nmr_uks import pnmr_shielding_correlated
+                    sigma = pnmr_shielding_correlated(mf, temperature=temperature)["sigma_total"]
+                else:
+                    sigma = pnmr_shielding(mf, temperature=temperature, current_response=cur_resp)["sigma_total"]
             else:
                 sigma = mf.giao_shielding(correlated=want_corr, current_response=cur_resp)
             iso = np.trace(sigma, axis1=1, axis2=2) / 3

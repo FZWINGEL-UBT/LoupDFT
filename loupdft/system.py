@@ -601,6 +601,126 @@ class System:
             include_exx_quadrupole=include_exx_quadrupole,
         )
 
+    def tenxc_v6(self, *, orbital_space: str = "bands", ncore: int = 0, max_iter: int = 45,
+                 etol: float = 1.e-7, gtol: float = 1.e-5, omega: float = 0.25,
+                 sr_x: str = "r2scan_ityh", sr_c: str = "r2scan_sosex",
+                 a_lr_scf: float | str = "ddh", a_sr_scf: float = 0.0, a_sr: float = 0.0,
+                 c_sr_c: float = 1.0, vtau_floor: float = -0.9,
+                 vv10_scale: float = 0.0, vv10_b: float = 10.0, vv10_c: float = 0.0093,
+                 nomega: int = 24, pcut_sigma: float = 9.0, ddh_max_iter: int = 3,
+                 ddh_init_alpha: float = -1.0, ddh_escape_false_metal: bool = True,
+                 include_head_wings: bool = True, include_exx_velocity: bool = True,
+                 include_exx_quadrupole: bool = True,
+                 xring: str = "sosex", nomega_xring: int = 16, xring_lr_tol: float = 1.e-7,
+                 rse_mode: str = "resum", xring_use_ibz: bool = True, xring_fp64: bool = False,
+                 xring_order: str = "auto", response_gpus=None) -> dict:
+        """Periodic TenXC v6 (Ha/cell): unifies beyond-dRPA long-range exchange-ring correlation
+        (G-space LR-AC-SOSEX / LR-AXK with analytic EX2 + low-rank Delta M_x, TR+IBZ folding,
+        exact q -> 0 Lebedev head/wings + p -> 0 dipole head, and optional multi-GPU sharding)
+        with exact non-negative UEG short-range correlation complements (``sr_c='r2scan_sosex'``,
+        ``'r2scan_axk'``, ``'r2scan_pure'``, ``'r2scan_drpa_damp'``, ``'r2scan_drpa'``,
+        ``'pbe_drpa'``, ``'pbe_pure'``), exact resummed ``rSE(inf)`` singles (Ren et al. PRB 88,
+        035120 (2013); Klimes et al. JCP 143, 102816 (2015)), and upgraded false-metal DDH escape
+        (handling both metallic parents and collapsed-gap traps such as cubic LiMn2O4 and Ge).
+        """
+        space_map = {"pw": 0, "bands": 1, "frozen": 2}
+        if orbital_space not in space_map:
+            raise ValueError("orbital_space must be 'pw', 'bands', or 'frozen'")
+        srx_map = {"r2scan": 0, "r2scan_ratio": 0, "r2scan_ityh": 1, "ityh": 1}
+        if sr_x not in srx_map:
+            raise ValueError("sr_x must be 'r2scan_ityh' or 'r2scan'")
+        src_map = {
+            "r2scan_drpa": 0,
+            "pbe_drpa": 1,
+            "r2scan": 2,
+            "r2scan_pure": 2,
+            "r2scan_sosex": 3,
+            "r2scan_axk": 4,
+            "r2scan_drpa_damp": 5,
+            "pbe": 6,
+            "pbe_pure": 6,
+        }
+        if sr_c not in src_map:
+            raise ValueError(f"sr_c must be one of {sorted(src_map)}")
+        xring_map = {"none": 0, "sosex": 1, "ac_sosex": 1, "axk": 2}
+        if xring not in xring_map:
+            raise ValueError("xring must be 'none', 'sosex', 'ac_sosex', or 'axk'")
+        rse_map = {"legacy": 0, "resum": 1, "resummed": 1, "pt2": 2}
+        if rse_mode not in rse_map:
+            raise ValueError("rse_mode must be 'resum', 'pt2', or 'legacy'")
+        order_map = {"auto": 0, "A": 1, "a": 1, "B": 2, "b": 2}
+        if xring_order not in order_map:
+            raise ValueError("xring_order must be 'auto', 'A', or 'B'")
+        if isinstance(a_lr_scf, str):
+            ddh_map = {"ddh": -1.0, "ddh_global": -2.0}
+            if a_lr_scf not in ddh_map:
+                raise ValueError("string a_lr_scf must be 'ddh' or 'ddh_global'")
+            a_lr_val = ddh_map[a_lr_scf]
+        else:
+            a_lr_val = float(a_lr_scf)
+            if not (0.0 <= a_lr_val <= 1.0):
+                raise ValueError("numeric a_lr_scf must lie in [0, 1]")
+        ddh_init_val = float(ddh_init_alpha)
+        if not np.isfinite(ddh_init_val) or ddh_init_val > 1.0:
+            raise ValueError("ddh_init_alpha must be finite and <= 1.0")
+        flags = (
+            (1 if include_head_wings else 0)
+            | (2 if include_exx_velocity else 0)
+            | (4 if include_exx_quadrupole else 0)
+            | (8 if ddh_escape_false_metal else 0)
+        )
+        xring_flags = (
+            (1 if xring_use_ibz else 0)
+            | (2 if xring_fp64 else 0)
+            | (int(order_map[xring_order]) << 2)
+        )
+        if response_gpus is None:
+            rgpu_arr = np.empty(0, dtype=np.intc)
+        else:
+            rgpu_arr = np.ascontiguousarray([int(g) for g in response_gpus], dtype=np.intc)
+        names = (
+            "e_one", "e_hartree", "e_ewald", "e_x_lr", "e_x_sr",
+            "e_x_sr_semilocal", "e_c_sr_semilocal", "e_scf", "e_base", "e_c_rse",
+            "e_c_drpa_body", "e_c_drpa_head_wings", "e_c_drpa",
+            "e_c_rvv10", "e_smearing", "e_tot",
+            "gap", "last_de", "residual",
+            "eps_inf_x", "eps_inf_y", "eps_inf_z",
+            "omega_p2_x", "omega_p2_y", "omega_p2_z",
+            "a_lr_scf_used", "e_x_lr_quad",
+            "e_c_xring_ex2", "e_c_xring_ho", "e_c_xring",
+        )
+        sizes = (
+            "iterations", "nk", "nbands", "nspin", "ncore", "nq", "ng_lr_max", "nomega",
+            "nq_xring", "xring_avg_rank", "xring_flags_used",
+        )
+        values = np.empty(len(names), dtype=np.float64)
+        counts = np.empty(len(sizes), dtype=np.intc)
+        check(lib().ldft_system_tenxc_v6(
+            self._h, int(space_map[orbital_space]), int(ncore), int(max_iter),
+            ctypes.c_double(etol), ctypes.c_double(gtol), ctypes.c_double(omega),
+            int(srx_map[sr_x]), int(src_map[sr_c]),
+            ctypes.c_double(a_lr_val), ctypes.c_double(a_sr_scf), ctypes.c_double(a_sr), ctypes.c_double(c_sr_c),
+            ctypes.c_double(vtau_floor), ctypes.c_double(vv10_scale), ctypes.c_double(vv10_b),
+            ctypes.c_double(vv10_c), int(nomega), ctypes.c_double(pcut_sigma), int(ddh_max_iter),
+            ctypes.c_double(ddh_init_val), int(flags),
+            int(xring_map[xring]), int(nomega_xring), ctypes.c_double(xring_lr_tol),
+            int(rse_map[rse_mode]), int(xring_flags),
+            int(rgpu_arr.size), ptr(rgpu_arr) if rgpu_arr.size > 0 else ctypes.c_void_p(0),
+            ptr(values), ptr(counts),
+        ))
+        res = {**dict(zip(names, values.tolist())), **dict(zip(sizes, counts.tolist())),
+               "orbital_space": orbital_space, "sr_x": sr_x, "sr_c": sr_c,
+               "xring": xring, "rse_mode": rse_mode}
+        res["converged"] = (orbital_space == "frozen") or (
+            res["residual"] <= gtol and abs(res["last_de"]) <= etol
+        )
+        res["eps_inf"] = [res["eps_inf_x"], res["eps_inf_y"], res["eps_inf_z"]]
+        res["omega_p2"] = [res["omega_p2_x"], res["omega_p2_y"], res["omega_p2_z"]]
+        res["xring_used_ibz"] = bool(res["xring_flags_used"] & 1)
+        res["xring_used_handoff"] = bool(res["xring_flags_used"] & 2)
+        res["xring_used_streaming"] = bool(res["xring_flags_used"] & 4)
+        return res
+
     def forces(self) -> dict:
         """Forces (natoms, 3) in Ha/Bohr of the last SCF state, with their terms (no stress is computed)."""
         check(lib().ldft_system_derivatives(self._h, 1, 0))

@@ -129,6 +129,11 @@ TenXcLocal TenXcLocalOperator::apply_general(const c64* psi, int nbands, const d
         if (sr_c == 1) {
           if (rt > 1e-20) gto::xcg_sr_pbe_c(rt, sigma, mu, 1.0, ec, cr, cs);
           ct = 0.0;
+        } else if (sr_c == 6) {
+          if (rt > 1e-20) gto::xcg_sr_pbe_c(rt, sigma, mu, 0.0, ec, cr, cs);
+          ct = 0.0;
+        } else if (sr_c >= 2 && sr_c <= 5) {
+          gto::xcg_sr_r2scan_c_v6(rt, sigma, tt, mu, static_cast<gto::SrCorrMode>(sr_c - 1), ec, cr, cs, ct);
         } else {
           gto::xcg_sr_r2scan_c(rt, sigma, tt, mu, 1.0, ec, cr, cs, ct);
         }
@@ -208,6 +213,12 @@ TenXcLocal TenXcLocalOperator::apply_general(const c64* psi, int nbands, const d
         if (sr_c == 1) {
           gto::xcg_sr_pbe_c_uks(ra, rb, stot, mu, 1.0, ec, cra, crb, cs_tot);
           ct_tot = 0.0;
+        } else if (sr_c == 6) {
+          gto::xcg_sr_pbe_c_uks(ra, rb, stot, mu, 0.0, ec, cra, crb, cs_tot);
+          ct_tot = 0.0;
+        } else if (sr_c >= 2 && sr_c <= 5) {
+          gto::xcg_sr_r2scan_c_v6_uks(ra, rb, stot, ta + tb, mu, static_cast<gto::SrCorrMode>(sr_c - 1),
+                                      ec, cra, crb, cs_tot, ct_tot);
         } else {
           gto::xcg_sr_r2scan_c_uks(ra, rb, stot, ta + tb, mu, 1.0, ec, cra, crb, cs_tot, ct_tot);
         }

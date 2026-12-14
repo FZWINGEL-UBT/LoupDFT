@@ -253,6 +253,57 @@ extern "C" int ldft_system_tenxc_v4(ldft_system* s, int orbital_space, int ncore
   });
 }
 
+extern "C" int ldft_system_tenxc_v6(ldft_system* s, int orbital_space, int ncore, int max_iter,
+                                    double etol, double gtol, double omega, int sr_x, int sr_c,
+                                    double a_lr_scf, double a_sr_scf, double a_sr, double c_sr_c, double vtau_floor,
+                                    double vv10_scale, double vv10_b, double vv10_c,
+                                    int nomega, double pcut_sigma, int ddh_max_iter, double ddh_init_alpha, int flags,
+                                    int xring_mode, int nomega_xring, double xring_lr_tol, int rse_mode, int xring_flags,
+                                    int n_response_gpus, const int* response_gpus,
+                                    double* values, int* counts) {
+  return guarded_on(s, [&] {
+    LDFT_REQUIRE(values && counts, "TenXC v6: missing output buffers");
+    LDFT_REQUIRE(n_response_gpus >= 0 && (n_response_gpus == 0 || response_gpus != nullptr),
+                 "TenXC v6: invalid response_gpus buffer");
+    TenXcV4Options opt{};
+    opt.orbital_space = orbital_space;
+    opt.ncore = ncore;
+    opt.max_iter = max_iter;
+    opt.etol = etol;
+    opt.gtol = gtol;
+    opt.omega = omega;
+    opt.sr_x = sr_x;
+    opt.sr_c = sr_c;
+    opt.a_lr_scf = a_lr_scf;
+    opt.a_sr_scf = a_sr_scf;
+    opt.a_sr = a_sr;
+    opt.c_sr_c = c_sr_c;
+    opt.vtau_floor = vtau_floor;
+    opt.vv10_scale = vv10_scale;
+    opt.vv10_b = vv10_b;
+    opt.vv10_c = vv10_c;
+    opt.nomega = nomega;
+    opt.pcut_sigma = pcut_sigma;
+    opt.ddh_max_iter = ddh_max_iter;
+    opt.ddh_init_alpha = ddh_init_alpha;
+    opt.include_head_wings = (flags & 1) != 0;
+    opt.include_exx_velocity = (flags & 2) != 0;
+    opt.include_exx_quadrupole = (flags & 4) != 0;
+    opt.ddh_escape_false_metal = (flags & 8) != 0;
+    opt.xring_mode = xring_mode;
+    opt.nomega_xring = nomega_xring;
+    opt.xring_lr_tol = xring_lr_tol;
+    opt.rse_mode = rse_mode;
+    opt.xring_use_ibz = (xring_flags & 1) != 0;
+    opt.xring_fp64 = (xring_flags & 2) != 0;
+    opt.xring_order = (xring_flags >> 2) & 3;
+    if (n_response_gpus > 0) opt.response_gpus.assign(response_gpus, response_gpus + n_response_gpus);
+    const auto r = periodic_tenxc_v6(s->sys, opt);
+    std::copy(r.values.begin(), r.values.end(), values);
+    std::copy(r.counts.begin(), r.counts.end(), counts);
+  });
+}
+
 extern "C" int ldft_system_forces(ldft_system* s) {
   return guarded_on(s, [&] { s->sys.forces_and_stress(); });
 }

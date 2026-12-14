@@ -131,6 +131,26 @@ int ldft_system_tenxc_v4(ldft_system* s, int orbital_space, int ncore, int max_i
                          int nomega, double pcut_sigma, int ddh_max_iter, double ddh_init_alpha, int flags,
                          double* values, int* counts);
 
+/* Periodic TenXC v6: extends v4/v5 with exact periodic G-space LR-AC-SOSEX / LR-AXK exchange-ring
+ * correlation (analytic EX2 + low-rank Delta M_x, TR+IBZ folding, q->0 Lebedev head/wings + p->0 dipole head,
+ * auto dual contraction order, Mode-1 d_T handoff, optional multi-GPU response_gpus), unified non-negative
+ * SR correlation modes, exact resummed rSE(inf), and upgraded false-metal DDH escape (cubic LiMn2O4 / Ge).
+ * sr_c: 0 sr_r2scan_drpa, 1 sr_pbe_drpa, 2 sr_r2scan (pure), 3 sr_r2scan_sosex, 4 sr_r2scan_axk,
+ *       5 sr_r2scan_drpa_damp, 6 sr_pbe (pure).
+ * xring_mode: 0 none, 1 AC-SOSEX (exact 1e cancellation), 2 AXK.
+ * rse_mode: 0 legacy v4/v5, 1 exact resummed rSE(inf), 2 occ-detected semicanonical PT2.
+ * xring_flags: bit 0 = use_ibz, bit 1 = fp64_body, bits 2..3 = contraction_order (0 auto, 1 Order A, 2 Order B).
+ * values[30] (values[0..26] match v4/v5 with e_tot including e_c_xring; 27=ex2, 28=ho, 29=xring);
+ * counts[11] (counts[0..7] match v4/v5; 8=nq_xring, 9=xring_avg_rank, 10=xring_flags_used). */
+int ldft_system_tenxc_v6(ldft_system* s, int orbital_space, int ncore, int max_iter,
+                         double etol, double gtol, double omega, int sr_x, int sr_c,
+                         double a_lr_scf, double a_sr_scf, double a_sr, double c_sr_c, double vtau_floor,
+                         double vv10_scale, double vv10_b, double vv10_c,
+                         int nomega, double pcut_sigma, int ddh_max_iter, double ddh_init_alpha, int flags,
+                         int xring_mode, int nomega_xring, double xring_lr_tol, int rse_mode, int xring_flags,
+                         int n_response_gpus, const int* response_gpus,
+                         double* values, int* counts);
+
 /* Optional, before commit: the cell whose plane-wave sets and FFT grid are used, while wave vectors follow
  * the actual cell. Keeps the basis constant under strain (finite-difference stress, variable-cell work). */
 int ldft_system_set_basis_cell(ldft_system* s, const double* cell);

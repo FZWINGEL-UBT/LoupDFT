@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <vector>
@@ -16,6 +17,7 @@
 #include "core/error.hpp"
 #include "core/parallel_for.cuh"
 #include "derived/periodic_rpa_gspace.hpp"
+#include "derived/periodic_xring_gspace.hpp"
 #include "numerics/blas.hpp"
 #include "numerics/dense_batched.hpp"
 #include "numerics/ozaki.hpp"
@@ -173,19 +175,84 @@ double compute_gap(int nspin, int nk, int nb, const std::vector<double>& eps,
   return std::isfinite(gap) ? std::max(0.0, gap) : 0.0;
 }
 
-// Generalized semicanonical / perturbation singles energy (Ren et al. PRB 88, 035120 (2013);
-// Klimes et al. JCP 143, 102816 (2015)) for nspin=1,2 and insulators or smeared metals.
+// Detect fixed uniform integer insulating occupations directly from occ (independent of smearing flag).
+bool detect_insulator_occ(const V4Space& b, const std::vector<double>& occ, double g_s,
+                          std::array<int, 2>& nocc_spin, double tol = 1.0e-8) {
+  nocc_spin = {0, 0};
+  bool ins = true;
+  for (int sp = 0; sp < b.nspin; ++sp) {
+    int fixed_no = -1;
+    for (int k = 0; k < b.nk; ++k) {
+      int cnt = 0;
+      for (int j = 0; j < b.nb; ++j) {
+        const double f = occ[static_cast<std::size_t>(sp * b.nk + k) * b.nb + j] / g_s;
+        if (std::abs(f - 1.0) <= tol && j == cnt) ++cnt;
+        else if (std::abs(f) > tol) ins = false;
+      }
+      if (fixed_no < 0) fixed_no = cnt;
+      else if (cnt != fixed_no) ins = false;
+    }
+    nocc_spin[sp] = std::max(0, fixed_no);
+  }
+  return ins;
+}
+
+// Generalized semicanonical / perturbation / exact resummed rSE(inf) singles energy
+// (Ren et al. PRB 88, 035120 (2013), Eq. 26; Klimes et al. JCP 143, 102816 (2015), Eq. 12)
+// for nspin=1,2 and insulators or smeared metals.
+//   rse_mode == 0: legacy v4/v5 (semicanonical PT2 when smearing==None, else bare ref_eps PT2)
+//   rse_mode == 1: exact resummed rSE(inf) via heev_batched(F_target) and von Neumann trace inequality:
+//                  (g_s / nk) sum_{sp, k} (sum_n f_desc[n] * eps_tilde_asc[n] - sum_n f[n] * F_target[n,n]) <= 0
+//                  (exact to all orders, unitary-invariant, zero small-denominator divergence in metals!)
+//   rse_mode == 2: semicanonical PT2 with occ-based insulator detection (fixes Bug D for A/B diagnostics)
 double compute_rse_singles(Device& dev, const V4Space& b, const c64* d_f_target,
                            const std::vector<double>& ref_eps, const std::vector<double>& occ,
-                           bool is_insulator, const std::array<int, 2>& nocc_spin) {
+                           Smearing smearing, int rse_mode) {
   const double g_s = 2.0 / static_cast<double>(b.nspin);
   const int nk = b.nk, nb = b.nb;
+  if (rse_mode == 1) {
+    Arena& ar = dev.arena();
+    ArenaScope scope(ar);
+    const i64 fsize = static_cast<i64>(b.nks) * b.sf;
+    c64* f_eig = ar.alloc<c64>(fsize);
+    double* d_ft_eps = ar.alloc<double>(static_cast<i64>(b.nks) * nb);
+    dev.copy(f_eig, d_f_target, static_cast<std::size_t>(fsize) * sizeof(c64));
+    std::vector<c64> h_f(static_cast<std::size_t>(fsize));
+    dev.download(h_f.data(), d_f_target, h_f.size() * sizeof(c64));
+    heev_batched(dev, f_eig, nb, d_ft_eps, b.nks, b.real);
+    std::vector<double> h_ft_eps(static_cast<std::size_t>(b.nks) * nb);
+    dev.download(h_ft_eps.data(), d_ft_eps, h_ft_eps.size() * sizeof(double));
+
+    double total = 0.0;
+    std::vector<double> f_sorted(nb);
+    for (int ks = 0; ks < b.nks; ++ks) {
+      const c64* fk = h_f.data() + static_cast<std::size_t>(ks) * b.sf;
+      const double* ek = h_ft_eps.data() + static_cast<std::size_t>(ks) * nb;
+      const double* ok = occ.data() + static_cast<std::size_t>(ks) * nb;
+      double tr_diag = 0.0;
+      for (int n = 0; n < nb; ++n) {
+        const double fn = std::clamp(ok[n] / g_s, 0.0, 1.0);
+        f_sorted[n] = fn;
+        tr_diag += fn * fk[static_cast<std::size_t>(n) * nb + n].re;
+      }
+      std::sort(f_sorted.begin(), f_sorted.end(), std::greater<double>());
+      double tr_eig = 0.0;
+      for (int n = 0; n < nb; ++n) tr_eig += f_sorted[n] * ek[n];
+      double diff = tr_eig - tr_diag;
+      if (diff > 0.0 && diff < 1.0e-11) diff = 0.0;
+      total += g_s * diff;
+    }
+    return total / static_cast<double>(nk);
+  }
+
+  std::array<int, 2> nocc_spin{0, 0};
+  const double occ_tol = (rse_mode == 2) ? 1.0e-2 : 1.0e-8;
+  const bool is_insulator = (rse_mode == 2 || smearing == Smearing::None) &&
+                            detect_insulator_occ(b, occ, g_s, nocc_spin, occ_tol);
   if (is_insulator) {
     // Semicanonical block diagonalization of F_oo and F_vv per (spin, k)
     Arena& ar = dev.arena();
     ArenaScope scope(ar);
-    std::vector<c64> h_f(static_cast<std::size_t>(b.nks) * b.sf);
-    dev.download(h_f.data(), d_f_target, h_f.size() * sizeof(c64));
     double total = 0.0;
     for (int sp = 0; sp < b.nspin; ++sp) {
       const int no = nocc_spin[sp], nv = nb - no;
@@ -237,7 +304,9 @@ double compute_rse_singles(Device& dev, const V4Space& b, const c64* d_f_target,
       for (int a = 0; a < nb; ++a) {
         const double fa = std::clamp(ok[a] / g_s, 0.0, 1.0);
         const double df = fi - fa;
-        const double de = ek[a] - ek[i];
+        const double de = (rse_mode == 2)
+            ? (fk[static_cast<std::size_t>(a) * nb + a].re - fk[static_cast<std::size_t>(i) * nb + i].re)
+            : (ek[a] - ek[i]);
         if (df > 1.0e-12 && de > 1.0e-4) {
           const c64 v = fk[static_cast<std::size_t>(a) * nb + i];
           total -= g_s * df * (v.re * v.re + v.im * v.im) / de;
@@ -377,7 +446,7 @@ struct LrBandExchange {
   c64* d_T = nullptr;  // [nspin][total_ng][nb][nb], column-major nb x nb per (sp, pair, g)
 
   bool try_build(System& s, const V4Space& b, const std::array<int, 3>& mesh, const c64* parent,
-                 double omega, Arena& ar) {
+                 double omega, Arena& ar, int budget_pct = 65) {
     if (built) return true;
     const char* env = std::getenv("LOUPDFT_TENXC_LR_TENSOR");
     if (env && env[0] == '0' && env[1] == '\0') return false;
@@ -463,7 +532,7 @@ struct LrBandExchange {
     const std::size_t avail = ar.capacity() - ar.used();
     // d_T lives inside gscope and is freed before full RPA; allow up to 65% of remaining arena
     // (leaving 35% for local/static-probe/Ozaki) and shrink chunk_g dynamically to fit supercells.
-    const std::size_t budget = (avail * 65) / 100;
+    const std::size_t budget = (avail * static_cast<std::size_t>(budget_pct)) / 100;
     const std::size_t eval_scratch = (static_cast<std::size_t>(max_ng) + 3 * static_cast<std::size_t>(nks)) *
                                      static_cast<std::size_t>(sf) * sizeof(c64);
     const std::size_t fixed_build = (real_gamma ? static_cast<std::size_t>(nspin) * one_g_bytes : 0ULL) +
@@ -723,7 +792,7 @@ struct LrBandExchange {
 
 }  // namespace
 
-TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
+TenXcV6Result periodic_tenxc_v6(System& s, const TenXcV4Options& opt) {
   const ScfResult& r0 = s.last_scf;
   LDFT_REQUIRE(s.committed() && r0.converged && !r0.xl_accepted && std::isfinite(r0.energy),
                "TenXC v4: need a converged parent SCF at the current positions");
@@ -736,6 +805,8 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
   LDFT_REQUIRE(opt.ncore >= 0 && opt.ncore < s.nbands, "TenXC v4: invalid ncore");
   LDFT_REQUIRE(std::isfinite(opt.ddh_init_alpha) && opt.ddh_init_alpha <= 1.0,
                "TenXC v4: ddh_init_alpha must be finite and <= 1.0");
+  LDFT_REQUIRE(opt.xring_mode >= 0 && opt.xring_mode <= 2, "TenXC v6: xring_mode must be 0, 1, or 2");
+  LDFT_REQUIRE(opt.rse_mode >= 0 && opt.rse_mode <= 2, "TenXC v6: rse_mode must be 0, 1, or 2");
 
   const auto mesh = uniform_kmesh_shape(s);
   const V4Space b(s);
@@ -761,39 +832,23 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
   }
 
   std::array<int, 2> nocc_spin{0, 0};
-  bool is_insulator = (smearing == Smearing::None);
-  if (is_insulator) {
-    for (int sp = 0; sp < b.nspin; ++sp) {
-      int fixed_no = -1;
-      for (int k = 0; k < b.nk; ++k) {
-        int cnt = 0;
-        for (int j = 0; j < b.nb; ++j) {
-          const double f = occ[(sp * b.nk + k) * b.nb + j] / g_s;
-          if (std::abs(f - 1.0) <= 1.0e-10 && j == cnt) ++cnt;
-          else if (std::abs(f) > 1.0e-10) is_insulator = false;
-        }
-        if (fixed_no < 0) fixed_no = cnt;
-        else if (cnt != fixed_no) is_insulator = false;
-      }
-      nocc_spin[sp] = std::max(0, fixed_no);
-    }
-  }
+  const bool is_insulator = (smearing == Smearing::None) && detect_insulator_occ(b, occ, g_s, nocc_spin);
 
   Device& dev = *s.dev;
-  if (s.gamma_real && (opt.include_head_wings || opt.a_lr_scf < 0.0 || opt.orbital_space == 1)) s.ensure_full();
+  if (s.gamma_real && (opt.include_head_wings || opt.a_lr_scf < 0.0 || opt.orbital_space == 1 || opt.xring_mode > 0))
+    s.ensure_full();
   Arena& ar = dev.arena();
   ArenaScope top_scope(ar);
 
   const i64 len = static_cast<i64>(b.nks) * b.sw;
   const std::size_t wbytes = static_cast<std::size_t>(len) * sizeof(c64);
   c64* psi = ar.alloc<c64>(len);
-  c64* hpsi = ar.alloc<c64>(len);
   double* d_weights = ar.alloc<double>(static_cast<i64>(b.nks) * b.nb);
+  double* vtau_scf = ar.alloc<double>(static_cast<i64>(b.nspin) * exchange_waves(s).nfft());
   const c64* parent = s.davidson->psi();
   dev.copy(psi, parent, wbytes);
   build_device_weights(dev, *s.basis, b.nspin, b.nb, occ, d_weights);
 
-  TenXcLocalOperator local(s);
   const bool use_ityh = (opt.sr_x != 0);
   const int sr_c = opt.sr_c;
   const double c_sr_c_scf = opt.c_sr_c;
@@ -802,18 +857,18 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
   const bool explicit_ddh_init = (opt.ddh_init_alpha >= 0.0);
   const bool escape_false_metal = opt.ddh_escape_false_metal || (opt.ddh_init_alpha < -1.5);
   // Band-insulator electron-count prerequisite: even integer nelec for spin-paired (nspin=1) or
-  // integer nelec for spin-polarized (nspin=2), restricted to spin-polarized or multi-species
-  // insulator candidates so elemental simple metals (Li, Al, Na, Cu, Ag, Au) incur zero overhead.
+  // integer nelec for spin-polarized (nspin=2).
   const bool integer_elec_ok = (b.nspin == 1)
       ? (std::abs(s.nelec - 2.0 * std::round(0.5 * s.nelec)) < 1.0e-5)
       : (std::abs(s.nelec - std::round(s.nelec)) < 1.0e-5);
-  const bool false_metal_candidate = integer_elec_ok && (b.nspin == 2 || s.species.size() > 1);
   constexpr double kFalseMetalSeedAlpha = 0.20;
+  constexpr double kFalseMetalAlphaThresh = 0.06;  // collapsed-gap trap ceiling (e.g. cubic LiMn2O4: 0.039)
+  constexpr double kCollapsedGapThresh = 0.0075;   // ~0.20 eV: distinguishes collapsed-gap traps from gapped semiconductors (Si ~0.8 eV)
   int ddh_iters = is_ddh ? std::max(1, opt.ddh_max_iter) : 1;
   bool ddh_escape_trial = false;
+  double p0_alpha = 0.0;
   double a_lr_scf_eff = (opt.orbital_space == 2) ? 0.0 : (is_ddh ? 1.0 : opt.a_lr_scf);
   double a_sr_scf_eff = opt.a_sr_scf;
-  double* vtau_scf = ar.alloc<double>(static_cast<i64>(b.nspin) * exchange_waves(s).nfft());
 
   const std::vector<double> occ_parent = occ;
   const std::vector<double> eps_parent = eps;
@@ -865,11 +920,23 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
       a_lr_scf_eff = opt.ddh_init_alpha;
     } else {
       const auto p0 = probe_ddh_alpha(psi, s.scf_driver->vtau(), false, 0.0);
+      p0_alpha = p0.alpha;
       a_lr_scf_eff = p0.alpha;
-      if (a_lr_scf_eff == 0.0 && escape_false_metal && false_metal_candidate) {
-        // Semilocal parent (PBE/r2SCAN) may be a false metal (e.g. cubic LiMn2O4 or Mott/CT 3d-TM oxide);
-        // run one trial step at a_seed = 0.20 and keep it ONLY if it opens a stable insulating gap
-        // (wp2_tr < 1e-4); real metals (Fe, Ni, CoO2, ReO3) stay metallic and revert cleanly to a = 0.0.
+      const double parent_gap = compute_gap(b.nspin, b.nk, b.nb, eps, occ, g_s);
+      // Only trigger escape when the semilocal parent is actually a false metal (p0.alpha == 0.0)
+      // OR a collapsed-gap trap (p0.alpha < 0.06 AND parent_gap < 0.20 eV, e.g. cubic LiMn2O4: 0.039,
+      // diamond Ge). Clean gapped semiconductors (e.g. diamond Si with gap ~0.8 eV, even when r2SCAN
+      // eps_inf > 16.7 yields p0.alpha ~0.055) take the exact default path with zero overhead.
+      const bool parent_trapped =
+          (p0.alpha == 0.0) || (p0.alpha < kFalseMetalAlphaThresh && parent_gap < kCollapsedGapThresh);
+      // Include elemental narrow-gap/semimetal candidates (e.g. diamond Ge: wp2_tr < 0.05) while
+      // preserving zero overhead on elemental simple metals (Li, Al, Cu, Ag, Au, Pt: wp2_tr >> 0.05).
+      const bool false_metal_candidate =
+          integer_elec_ok && (b.nspin == 2 || s.species.size() > 1 || p0.wp2_tr < 0.05);
+      if (escape_false_metal && false_metal_candidate && parent_trapped) {
+        // Semilocal parent (PBE/r2SCAN) may be a false metal or collapsed-gap trap (cubic LiMn2O4: 0.039,
+        // diamond Ge, Mott/CT 3d-TM oxide): run one trial step at a_seed = 0.20 and keep it ONLY if it opens
+        // a stable insulating gap; real metals (Fe, Ni, CoO2, ReO3) stay metallic and revert cleanly to p0_alpha.
         a_lr_scf_eff = kFalseMetalSeedAlpha;
         ddh_escape_trial = true;
         ddh_iters = std::max(ddh_iters, 2);
@@ -883,34 +950,59 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
   double last_de = 0.0;
   double residual = 0.0;
   int iterations = 0;
+  bool tau_paired = s.scf_ham().tau_paired();
+  PeriodicRpaResult rpa{};
+  PeriodicXringResult xring{};
 
-  if (opt.orbital_space == 2) {
-    // --- Mode 2: Frozen parent orbitals + exact target base (100% LR-EXX) + rSE singles ---
-    ev_tgt = apply_v4(s, local, b, mesh, psi, d_weights, occ, opt.omega, 1.0, opt.a_sr, opt.c_sr_c,
-                      use_ityh, sr_c, opt.vtau_floor, smearing_term, hpsi);
-    ev_scf = ev_tgt;
-    ArenaScope rscope(ar);
-    c64* f = ar.alloc<c64>(static_cast<i64>(b.nks) * b.sf);
-    b.project(dev, psi, hpsi, f);
-    symmetrize_hermitian(dev, b.nks, b.nb, f);
-    std::vector<c64> h_f;
-    residual = fock_commutator_norm(dev, b.nks, b.nb, f, occ, g_s, h_f);
-    e_c_rse = compute_rse_singles(dev, b, f, eps, occ, is_insulator, nocc_spin);
-    iterations = 0;
-  } else if (opt.orbital_space == 1) {
-    // --- Mode 1: Self-consistent GKS (or DDH-GKS) in retained band span ---
-    ArenaScope gscope(ar);
+  {
+    // handoff_scope keeps Mode-1 LrBandExchange::d_T and u alive across scf_scope pop ONLY when
+    // xring is enabled and d_T fits within 25% of remaining arena (zero-PW M_ov handoff!).
+    ArenaScope handoff_scope(ar);
     const i64 fsize = static_cast<i64>(b.nks) * b.sf;
-    c64* y = ar.alloc<c64>(fsize);
-    c64* u = ar.alloc<c64>(fsize);
-    c64* f = ar.alloc<c64>(fsize);
-    c64* kq = ar.alloc<c64>(fsize);
-    double* d_eps = ar.alloc<double>(static_cast<i64>(b.nks) * b.nb);
-    parallel_for(dev, fsize, [=] __device__(i64 i) { u[i] = c64{double((i % b.sf) % (b.nb + 1) == 0), 0.0}; });
-    GksPulay pulay(ar, fsize);
-    std::vector<c64> h_f;
-    LrBandExchange lr_exx;
-    bool lr_exx_tried = false;
+    c64* u_persist = nullptr;
+    LrBandExchange lr_exx_persist;
+    if (opt.orbital_space == 1 && opt.xring_mode > 0) {
+      u_persist = ar.alloc<c64>(fsize);
+      if (std::abs(a_lr_scf_eff) > 1.0e-14 && std::abs(a_sr_scf_eff) <= 1.0e-14) {
+        lr_exx_persist.try_build(s, b, mesh, parent, opt.omega, ar, 25);
+      }
+    }
+
+    {
+      // scf_scope owns hpsi, TenXcLocalOperator (veff/vtau), and all GKS/LOBPCG scratch — popped
+      // BEFORE periodic_rpa_gspace and periodic_xring_gspace to reclaim full GPU arena headroom!
+      ArenaScope scf_scope(ar);
+      c64* hpsi = ar.alloc<c64>(len);
+      TenXcLocalOperator local(s);
+      tau_paired = local.ham().tau_paired();
+
+      if (opt.orbital_space == 2) {
+        // --- Mode 2: Frozen parent orbitals + exact target base (100% LR-EXX) + rSE singles ---
+        ev_tgt = apply_v4(s, local, b, mesh, psi, d_weights, occ, opt.omega, 1.0, opt.a_sr, opt.c_sr_c,
+                          use_ityh, sr_c, opt.vtau_floor, smearing_term, hpsi);
+        ev_scf = ev_tgt;
+        ArenaScope rscope(ar);
+        c64* f = ar.alloc<c64>(fsize);
+        b.project(dev, psi, hpsi, f);
+        symmetrize_hermitian(dev, b.nks, b.nb, f);
+        std::vector<c64> h_f;
+        residual = fock_commutator_norm(dev, b.nks, b.nb, f, occ, g_s, h_f);
+        e_c_rse = compute_rse_singles(dev, b, f, eps, occ, smearing, opt.rse_mode);
+        iterations = 0;
+      } else if (opt.orbital_space == 1) {
+        // --- Mode 1: Self-consistent GKS (or DDH-GKS) in retained band span ---
+        ArenaScope gscope(ar);
+        c64* y = ar.alloc<c64>(fsize);
+        c64* u = u_persist ? u_persist : ar.alloc<c64>(fsize);
+        c64* f = ar.alloc<c64>(fsize);
+        c64* kq = ar.alloc<c64>(fsize);
+        double* d_eps = ar.alloc<double>(static_cast<i64>(b.nks) * b.nb);
+        parallel_for(dev, fsize, [=] __device__(i64 i) { u[i] = c64{double((i % b.sf) % (b.nb + 1) == 0), 0.0}; });
+        GksPulay pulay(ar, fsize);
+        std::vector<c64> h_f;
+        LrBandExchange lr_exx_local;
+        LrBandExchange& lr_exx = lr_exx_persist.built ? lr_exx_persist : lr_exx_local;
+        bool lr_exx_tried = lr_exx_persist.built;
 
     auto eval_mode1_with_lr_tensor = [&](double a_lr_exx, double c_sr_c_val, V4Eval& out_ev) {
       TenXcLocalOptions lopt{};
@@ -1083,14 +1175,20 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
         if (ddh_escape_trial) {
           ddh_escape_trial = false;
           const bool trial_stable = std::isfinite(ev_scf.e_total) && (residual <= std::max(1.0e-3, 100.0 * opt.gtol));
-          const bool opened_gap = (p_next.alpha > 0.0) && (p_next.wp2_tr < 1.0e-4);
+          const double trial_gap = compute_gap(b.nspin, b.nk, b.nb, eps, occ, g_s);
+          const bool opened_gap = (p0_alpha == 0.0)
+              ? ((p_next.alpha > 0.0) && (p_next.wp2_tr < 1.0e-4))
+              : ((p_next.wp2_tr < 1.0e-4) &&
+                 (p_next.alpha > std::max(kFalseMetalAlphaThresh, 1.5 * p0_alpha) ||
+                  trial_gap > 2.0 * kCollapsedGapThresh));
           if (!opened_gap || !trial_stable) {
             vel_valid = false;
             cached_vel.clear();
             restore_parent_occ();
             parallel_for(dev, fsize, [=] __device__(i64 i) { u[i] = c64{double((i % b.sf) % (b.nb + 1) == 0), 0.0}; });
-            a_lr_scf_eff = 0.0;
-            if (is_ddh_global) a_sr_scf_eff = 0.0;
+            a_lr_scf_eff = p0_alpha;
+            if (is_ddh_global) a_sr_scf_eff = p0_alpha;
+            ddh_iters = ddh_it + 2;  // 1 clean pass at reverted p0_alpha, no wasted 3rd iteration
             continue;
           }
           if (std::abs(p_next.alpha - a_lr_scf_eff) < 0.005 && scf_ok) {
@@ -1100,6 +1198,7 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
           vel_valid = false;
           a_lr_scf_eff = p_next.alpha;
           if (is_ddh_global) a_sr_scf_eff = a_lr_scf_eff;
+          ddh_iters = std::max(ddh_iters, ddh_it + 3);  // keep room for solve + convergence probe
           continue;
         }
         if (std::abs(p_next.alpha - a_lr_scf_eff) < 0.005 && scf_ok) {
@@ -1126,13 +1225,13 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
       gemm_batched(dev, 'C', 'N', b.nb, b.nb, b.nb, c64{1.0, 0.0}, u, b.nb, b.sf, y, b.nb, b.sf,
                    c64{0.0, 0.0}, f, b.nb, b.sf, b.nks);
       symmetrize_hermitian(dev, b.nks, b.nb, f);
-      e_c_rse = compute_rse_singles(dev, b, f, eps, occ, is_insulator, nocc_spin);
+      e_c_rse = compute_rse_singles(dev, b, f, eps, occ, smearing, opt.rse_mode);
     } else {
       ev_tgt = apply_v4(s, local, b, mesh, psi, d_weights, occ, opt.omega, 1.0, opt.a_sr, opt.c_sr_c,
                         use_ityh, sr_c, opt.vtau_floor, smearing_term, hpsi);
       b.project(dev, psi, hpsi, f);
       symmetrize_hermitian(dev, b.nks, b.nb, f);
-      e_c_rse = compute_rse_singles(dev, b, f, eps, occ, is_insulator, nocc_spin);
+      e_c_rse = compute_rse_singles(dev, b, f, eps, occ, smearing, opt.rse_mode);
     }
   } else {
     // --- Mode 0: Full plane-wave GKS (or DDH-GKS) with rank-revealing ACE + LOBPCG ---
@@ -1399,14 +1498,20 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
         if (ddh_escape_trial) {
           ddh_escape_trial = false;
           const bool trial_stable = std::isfinite(ev_scf.e_total) && (residual <= std::max(1.0e-3, 100.0 * opt.gtol));
-          const bool opened_gap = (p_next.alpha > 0.0) && (p_next.wp2_tr < 1.0e-4);
+          const double trial_gap = compute_gap(b.nspin, b.nk, b.nb, eps, occ, g_s);
+          const bool opened_gap = (p0_alpha == 0.0)
+              ? ((p_next.alpha > 0.0) && (p_next.wp2_tr < 1.0e-4))
+              : ((p_next.wp2_tr < 1.0e-4) &&
+                 (p_next.alpha > std::max(kFalseMetalAlphaThresh, 1.5 * p0_alpha) ||
+                  trial_gap > 2.0 * kCollapsedGapThresh));
           if (!opened_gap || !trial_stable) {
             vel_valid = false;
             cached_vel.clear();
             restore_parent_occ();
             dev.copy(solver.psi(), parent, wbytes);
-            a_lr_scf_eff = 0.0;
-            if (is_ddh_global) a_sr_scf_eff = 0.0;
+            a_lr_scf_eff = p0_alpha;
+            if (is_ddh_global) a_sr_scf_eff = p0_alpha;
+            ddh_iters = ddh_it + 2;
             continue;
           }
           if (std::abs(p_next.alpha - a_lr_scf_eff) < 0.005 && scf_ok) {
@@ -1416,6 +1521,7 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
           vel_valid = false;
           a_lr_scf_eff = p_next.alpha;
           if (is_ddh_global) a_sr_scf_eff = a_lr_scf_eff;
+          ddh_iters = std::max(ddh_iters, ddh_it + 3);
           continue;
         }
         if (std::abs(p_next.alpha - a_lr_scf_eff) < 0.005 && scf_ok) {
@@ -1442,25 +1548,68 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
                         use_ityh, sr_c, opt.vtau_floor, smearing_term, hpsi);
       b.project(dev, psi, hpsi, gram);
       symmetrize_hermitian(dev, b.nks, b.nb, gram);
-      e_c_rse = compute_rse_singles(dev, b, gram, eps, occ, is_insulator, nocc_spin);
+      e_c_rse = compute_rse_singles(dev, b, gram, eps, occ, smearing, opt.rse_mode);
     }
   }
+    }  // end scf_scope: hpsi, local (veff/vtau), and all GKS/LOBPCG scratch popped before RPA & xring!
 
-  // --- Post-SCF G-space LR-dRPA with exact q -> 0 optical head/wings + metallic Drude ---
-  PeriodicRpaOptions ropt{};
-  ropt.omega = opt.omega;
-  ropt.ncore = opt.ncore;
-  ropt.nomega = opt.nomega;
-  ropt.pcut_sigma = opt.pcut_sigma;
-  ropt.include_head_wings = opt.include_head_wings;
-  ropt.include_exx_velocity = (opt.orbital_space == 2) ? false : opt.include_exx_velocity;
-  ropt.exx_velocity_scale = (opt.orbital_space == 2) ? 0.0 : a_lr_scf_eff;
-  ropt.vtau_on_wave_grid = (opt.orbital_space != 2);
-  if (vel_valid && !cached_vel.empty()) ropt.precomputed_vel = &cached_vel;
-  const double* rpa_vtau = (opt.orbital_space == 2) ? s.scf_driver->vtau() : vtau_scf;
-  const auto rpa = periodic_rpa_gspace(s, psi, eps.data(), occ.data(),
-                                       smearing != Smearing::None ? dos_weight.data() : nullptr,
-                                       rpa_vtau, mesh, ropt);
+    // --- Post-SCF G-space LR-dRPA with exact q -> 0 optical head/wings + metallic Drude ---
+    PeriodicRpaOptions ropt{};
+    ropt.omega = opt.omega;
+    ropt.ncore = opt.ncore;
+    ropt.nomega = opt.nomega;
+    ropt.pcut_sigma = opt.pcut_sigma;
+    ropt.include_head_wings = opt.include_head_wings;
+    ropt.include_exx_velocity = (opt.orbital_space == 2) ? false : opt.include_exx_velocity;
+    ropt.exx_velocity_scale = (opt.orbital_space == 2) ? 0.0 : a_lr_scf_eff;
+    ropt.vtau_on_wave_grid = (opt.orbital_space != 2);
+    if (vel_valid && !cached_vel.empty()) {
+      ropt.precomputed_vel = &cached_vel;
+    } else if (opt.xring_mode > 0 && opt.include_head_wings) {
+      cached_vel.clear();
+      ropt.save_vel = &cached_vel;
+    }
+    const double* rpa_vtau = (opt.orbital_space == 2) ? s.scf_driver->vtau() : vtau_scf;
+    rpa = periodic_rpa_gspace(s, psi, eps.data(), occ.data(),
+                              smearing != Smearing::None ? dos_weight.data() : nullptr,
+                              rpa_vtau, mesh, ropt);
+
+    // --- Post-SCF Periodic G-space LR-AC-SOSEX / LR-AXK exchange-ring correlation ---
+    if (opt.xring_mode > 0) {
+      PeriodicXringOptions xopt{};
+      xopt.mode = opt.xring_mode;
+      xopt.omega = opt.omega;
+      xopt.ncore = opt.ncore;
+      xopt.nomega = opt.nomega_xring;
+      xopt.pcut_sigma = opt.pcut_sigma;
+      xopt.lr_tol = opt.xring_lr_tol;
+      xopt.use_ibz = opt.xring_use_ibz;
+      xopt.include_head_wings = opt.include_head_wings;
+      xopt.fp64_body = opt.xring_fp64;
+      xopt.contraction_order = opt.xring_order;
+      if (!cached_vel.empty()) xopt.precomputed_vel = &cached_vel;
+      xopt.response_gpus = opt.response_gpus;
+      LrBandTensorHandoff handoff{};
+      if (lr_exx_persist.built && !lr_exx_persist.pairs.empty() && u_persist != nullptr) {
+        handoff.omega = opt.omega;
+        handoff.pcut = 10.5 * opt.omega;
+        handoff.nspin = lr_exx_persist.nspin;
+        handoff.nk = lr_exx_persist.nk;
+        handoff.nb = lr_exx_persist.nb;
+        handoff.total_ng = lr_exx_persist.total_ng;
+        handoff.d_T = lr_exx_persist.d_T;
+        handoff.d_U = u_persist;
+        handoff.pairs.reserve(lr_exx_persist.pairs.size());
+        for (const auto& pm : lr_exx_persist.pairs) {
+          handoff.pairs.push_back({pm.ka, pm.kb, pm.ng, pm.offset, pm.miller.data()});
+        }
+        xopt.band_handoff = &handoff;
+      }
+      xring = periodic_xring_gspace(s, psi, eps.data(), occ.data(),
+                                    smearing != Smearing::None ? dos_weight.data() : nullptr,
+                                    mesh, xopt);
+    }
+  }  // end handoff_scope: d_T and u_persist popped before rVV10
 
   // --- Post-SCF O(N log N) periodic rVV10 nonlocal dispersion on converged valence density ---
   double e_c_rvv10 = 0.0;
@@ -1469,7 +1618,7 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
     WaveFft& wf = exchange_waves(s);
     double* rho_w = ar.alloc<double>(static_cast<i64>(b.nspin) * wf.nfft());
     DensityBuilder db(dev, wf, b.nspin);
-    db.set_tau_form(local.ham().tau_paired());
+    db.set_tau_form(tau_paired);
     db.build(psi, d_weights, b.nb, rho_w, nullptr, -1);
     double* rho_fine = rho_w;
     if (s.grid_w) {
@@ -1492,10 +1641,11 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
 
   const double quad_applied = opt.include_exx_quadrupole ? e_x_lr_quad : 0.0;
   const double e_base = ev_tgt.e_total + quad_applied;
-  const double e_tot = e_base + e_c_rse + rpa.drpa_total + opt.vv10_scale * e_c_rvv10;
+  const double e_tot = e_base + e_c_rse + rpa.drpa_total + xring.xring_total + opt.vv10_scale * e_c_rvv10;
   const double gap = compute_gap(b.nspin, b.nk, b.nb, eps, occ, g_s);
+  const int xring_flags_used = (xring.used_ibz ? 1 : 0) | (xring.used_handoff ? 2 : 0) | (xring.used_streaming ? 4 : 0);
 
-  TenXcV4Result out{
+  TenXcV6Result out{
       {ev_tgt.e_one, ev_tgt.e_hartree, ev_tgt.e_ewald,
        ev_tgt.e_x_lr + quad_applied, ev_tgt.e_x_sr, ev_tgt.e_x_sr_semilocal, ev_tgt.e_c_sr_semilocal,
        ev_scf.e_total, e_base, e_c_rse,
@@ -1504,10 +1654,23 @@ TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
        gap, last_de, residual,
        rpa.eps_inf[0], rpa.eps_inf[1], rpa.eps_inf[2],
        rpa.omega_p_sq[0], rpa.omega_p_sq[1], rpa.omega_p_sq[2],
-       a_lr_scf_eff, e_x_lr_quad},
-      {iterations, b.nk, b.nb, b.nspin, opt.ncore, rpa.nq, rpa.ng_lr_max, rpa.nomega},
+       a_lr_scf_eff, e_x_lr_quad,
+       xring.xring_ex2, xring.xring_ho, xring.xring_total},
+      {iterations, b.nk, b.nb, b.nspin, opt.ncore, rpa.nq, rpa.ng_lr_max, rpa.nomega,
+       xring.nq_eval, xring.avg_rank, xring_flags_used},
   };
-  for (double v : out.values) LDFT_REQUIRE(std::isfinite(v), "TenXC v4: nonfinite output");
+  for (double v : out.values) LDFT_REQUIRE(std::isfinite(v), "TenXC v6: nonfinite output");
+  return out;
+}
+
+TenXcV4Result periodic_tenxc_v4(System& s, const TenXcV4Options& opt) {
+  TenXcV4Options v4opt = opt;
+  v4opt.xring_mode = 0;
+  v4opt.rse_mode = 0;
+  const auto r6 = periodic_tenxc_v6(s, v4opt);
+  TenXcV4Result out{};
+  std::copy(r6.values.begin(), r6.values.begin() + 27, out.values.begin());
+  std::copy(r6.counts.begin(), r6.counts.begin() + 8, out.counts.begin());
   return out;
 }
 

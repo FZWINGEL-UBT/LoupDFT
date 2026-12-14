@@ -37,13 +37,18 @@ enum GtoXcKind : int {
   kGtoR2Scan = 7,       // Full-range meta-GGA r2SCAN (Furness et al., JPCL 11, 8208 (2020))
   kGtoSrR2ScanDrpa = 8,     // TenXC-v3 meta-GGA anchor: sr-wr2SCAN exchange + UEG-fitted sr-r2SCAN-dRPA correlation
   kGtoSrR2Scan = 9,         // TenXC-v3 meta-GGA anchor: sr-wr2SCAN exchange + pure sr-r2SCAN correlation
-  kGtoSrR2ScanItyhDrpa = 10,// TenXC-v4: exact ITYH sr-r2SCAN exchange + UEG-fitted sr-r2SCAN-dRPA correlation
-  kGtoSrR2ScanItyh = 11,    // TenXC-v4: exact ITYH sr-r2SCAN exchange + pure sr-r2SCAN correlation
+  kGtoSrR2ScanItyhDrpa = 10,      // TenXC-v4: exact ITYH sr-r2SCAN exchange + UEG-fitted sr-r2SCAN-dRPA correlation
+  kGtoSrR2ScanItyh = 11,          // TenXC-v4: exact ITYH sr-r2SCAN exchange + pure sr-r2SCAN correlation
+  kGtoSrR2ScanItyhSosex = 12,     // TenXC-v6: ITYH sr-r2SCAN x + UEG-matched sr-r2SCAN-SOSEX c (eta >= 0)
+  kGtoSrR2ScanItyhAxk = 13,       // TenXC-v6: ITYH sr-r2SCAN x + UEG-matched sr-r2SCAN-AXK c (eta >= 0)
+  kGtoSrR2ScanItyhDrpaDamp = 14,  // TenXC-v6: ITYH sr-r2SCAN x + damped non-negative sr-r2SCAN-dRPA c (eta >= 0)
+  kGtoXcKindMax = kGtoSrR2ScanItyhDrpaDamp,
 };
 
 LDFT_HD inline bool is_gto_mgga(int kind) {
   return kind == kGtoR2Scan || kind == kGtoSrR2ScanDrpa || kind == kGtoSrR2Scan ||
-         kind == kGtoSrR2ScanItyhDrpa || kind == kGtoSrR2ScanItyh;
+         kind == kGtoSrR2ScanItyhDrpa || kind == kGtoSrR2ScanItyh ||
+         kind == kGtoSrR2ScanItyhSosex || kind == kGtoSrR2ScanItyhAxk || kind == kGtoSrR2ScanItyhDrpaDamp;
 }
 struct GtoXc {
   int kind = kGtoPbe;
@@ -130,6 +135,21 @@ class GtoGrid {
   // Fused single-pass GPU central-FD dV_xc^(1),x/dD [dm_delta] (3 x nao x nao antisymmetric, overwritten)
   // reusing cached fxc_rg0_ and phi_cache_ for symmetric AO matrix dm_delta (device nao x nao).
   void fxc_giao(const GtoXc& xc, const double* dm_delta, double h, double* v);
+  // Spin-polarized cached ground-state density (ra, ga, ta, rb, gb, tb: 10 doubles/pt) for fused UKS f_xc
+  // linear response (D_0a = Xa0 Xa0^T, D_0b = Xb0 Xb0^T; nb0 == 0 allowed).
+  void fxc_set_ref_uks(const double* xa0, int na0, const double* xb0, int nb0);
+  // Fused single-pass GPU central-FD UKS f_xc[delta_Da, delta_Db] with tail-positivity step clamp:
+  //   na_d >= 0, nb_d >= 0 with (na_d > 0 || nb_d > 0) -> factor mode: delta_Ds = dXs dYs^T + dYs dXs^T;
+  //   na_d < 0 && nb_d < 0 -> symmetric AO matrix mode: delta_Da = dxa (nao x nao), delta_Db = dxb (nao x nao).
+  // When proj_right == false: writes symmetric nao x nao matrices (va, vb).
+  // When proj_right == true (factor mode only): writes (f_xc_a @ dya) into va (nao x na_d) and (f_xc_b @ dyb)
+  // into vb (nao x nb_d), avoiding O(nao^2 * ngrid) potential matrix assembly in UKS Z-vector PCG!
+  void fxc_apply_uks(const GtoXc& xc, const double* dxa, const double* dya, int na_d, const double* dxb,
+                     const double* dyb, int nb_d, double h, double* va, double* vb, bool proj_right = false);
+  // Fused single-pass GPU central-FD dV_xc^(1),x_UKS / d(Da, Db) [dma_delta, dmb_delta] (va, vb each 3 x nao x nao
+  // antisymmetric) reusing cached fxc_rg0_uks_ and phi_cache_.
+  void fxc_giao_uks(const GtoXc& xc, const double* dma_delta, const double* dmb_delta, double h, double* va,
+                    double* vb);
 
   // Nuclear gradient of E_xc = sum_g w_g f(rho_g, sigma_g) for D = X X^T (gto_grid_grad.cu): the orbitals'
   // centres, the points moving with their atoms and the Becke weights' response. atoms: natm x 3 (Bohr);
@@ -144,6 +164,16 @@ class GtoGrid {
                      const std::vector<double>& atoms, const std::vector<int>& ao_atom,
                      const std::vector<int>& owner, const std::vector<double>& vol,
                      const std::vector<double>& radii_a, double* grad);
+  // Fused single-pass nuclear gradient of E_xc[D_0] + Tr[P_corr V_xc[D_0]] (fixed orbitals):
+  double xc_grad_relaxed(const GtoXc& xc, const double* xf, int ncol, const double* p_corr, double h, int natm,
+                         const std::vector<double>& atoms, const std::vector<int>& ao_atom,
+                         const std::vector<int>& owner, const std::vector<double>& vol,
+                         const std::vector<double>& radii_a, double* grad);
+  double xc_grad_relaxed_uks(const GtoXc& xc, const double* xa, int na_occ, const double* xb, int nb_occ,
+                             const double* pa_corr, const double* pb_corr, double h, int natm,
+                             const std::vector<double>& atoms, const std::vector<int>& ao_atom,
+                             const std::vector<int>& owner, const std::vector<double>& vol,
+                             const std::vector<double>& radii_a, double* grad);
   // Phi of chunk c (4 n x nact) and its second derivatives (6 n x nact: xx, xy, xz, yy, yz, zz).
   void eval_ao2(int c, double* phi, double* hes);
 
@@ -168,6 +198,13 @@ class GtoGrid {
   void density_uks(int c, const GtoXc& xc, const double* phi, const double* xa, int na_occ, const double* xb,
                    int nb_occ, double* xsa, double* xsb, double* pxa, double* pxb, double* pva, double* pvb,
                    double* ew, double* nwa, double* nwb, PhaseTimer* pt = nullptr, bool f32 = false);
+  // Point-wise XC potential/energy at D_0 and directional central-FD derivative along P_corr for chunk c
+  // (from Q0 = Phi D0 and QP = Phi P_corr; called by gto_grid_grad.cu: xc_grad_relaxed[_uks]).
+  void xc_pot_and_deriv(int c, const GtoXc& xc, const double* phi, const double* q0, const double* qp, double h,
+                        double* pv0, double* pvd, double* ew0, double* ewd);
+  void xc_pot_and_deriv_uks(int c, const GtoXc& xc, const double* phi, const double* q0a, const double* q0b,
+                            const double* qpa, const double* qpb, double h, double* pv0a, double* pv0b,
+                            double* pvda, double* pvdb, double* ew0, double* ewd);
 
  private:
   Device& dev_;
@@ -184,6 +221,7 @@ class GtoGrid {
   double* wt_ca_ = nullptr;  // lazy npoints (UKS alpha Dobson current weight), gpuMalloc
   double* wt_cb_ = nullptr;  // lazy npoints (UKS beta Dobson current weight), gpuMalloc
   double* fxc_rg0_ = nullptr;  // lazy 5 * npoints reference (rho_0, grad rho_0, tau_0) for fused fxc_apply/fxc_giao
+  double* fxc_rg0_uks_ = nullptr;  // lazy 10 * npoints reference (ra, ga, ta, rb, gb, tb) for UKS fxc_apply/giao
   Shell* shells_ = nullptr;
   int* sph_ = nullptr;  // each shell's first spherical function
   struct Chunk {

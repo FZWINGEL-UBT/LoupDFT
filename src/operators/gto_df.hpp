@@ -203,7 +203,7 @@ class GtoDf {
   void gamma_lagrangian_nmr(const double* co, int nocc, const double* co_act, int noc, const double* c_core, int ncore,
                             const double* cv, int nv, const double* c1, const double* gam0, const double* gam1,
                             const std::vector<double>& centres, double* l0_ai, double* l1_ai, double* l0_ic,
-                            double* l1_ic);
+                            double* l1_ic, bool need_mag = true);
   void giao_nuclei(const NuclearShielding& task, double* d_mat);
   int npair() const { return nao() * (nao() + 1) / 2; }
   std::size_t stored_fit_bytes() const {
@@ -232,11 +232,21 @@ class GtoDf {
   // fits (gto_df_grad.cu): per orbital function m the derivative by its centre, h_ao[d nao + m], and per
   // auxiliary function P likewise h_aux[d naux + P] (device, overwritten); the gradient on atom A is the sum
   // over A's functions of both.
-  void grad_jk(const double* x, int ncol, double hyb, double* h_ao, double* h_aux);
-  // Spin-polarized nuclear gradient of E_J[D_tot] - hyb/2 (tr(D_a K[D_a]) + tr(D_b K[D_b])) where
-  // D_a = ca ca^T (nao x na), D_b = cb cb^T (nao x nb; nb == 0 allowed), D_tot = dm_tot (or D_a + D_b if nullptr).
+  void grad_jk(const double* x, int ncol, double hyb, double* h_ao, double* h_aux, double j_scale = 1.0,
+               const double* p_corr = nullptr);
+  // Spin-polarized nuclear gradient of j_scale * E_J[D_tot] - hyb/2 (tr(D_a K[D_a]) + tr(D_b K[D_b]))
+  // plus optional separable correlated 1-RDM cross-terms (pa_corr, pb_corr).
   void grad_jk_uks(const double* dm_tot, const double* ca, int na, const double* cb, int nb, double hyb, double* h_ao,
-                   double* h_aux);
+                   double* h_aux, double j_scale = 1.0, const double* pa_corr = nullptr,
+                   const double* pb_corr = nullptr);
+  // Non-separable 3-center + 2-center correlated DF nuclear gradient (RI-MP2, RI-dRPA; uncompressed DF only).
+  // co_act (nao x noc col-major), cv (nao x nv col-major), b0_ia & gam0 (C-order naux x noc x nv, device);
+  // h_ao (3 x nao), h_aux (3 x naux), device, overwritten.
+  void grad_corr(const double* co_act, int noc, const double* cv, int nv, const double* b0_ia, const double* gam0,
+                 double* h_ao, double* h_aux);
+  void grad_corr_uks(const double* co_a, int noc_a, const double* cv_a, int nv_a, const double* b0_a,
+                     const double* gam0_a, const double* co_b, int noc_b, const double* cv_b, int nv_b,
+                     const double* b0_b, const double* gam0_b, double* h_ao, double* h_aux);
 
   struct DevBasis {
     Shell* shells = nullptr;

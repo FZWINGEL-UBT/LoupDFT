@@ -103,7 +103,7 @@ def _dense_plan(n, aux, occ, room, host_room, host_b, host_work, direct, cap, gr
     col = 4 * n * (n + 1)
     unpack = int(float(os.environ.get("LOUPDFT_GTO_UNPACK_MB", "1024")) * 2**20)
     block = max(1, min(aux, unpack // (8 * n * n)))
-    base = 3 * min(_GIB, 8 * aux * n * n) + 24 * aux**2 + 500_000_000 + grid
+    base = 3 * min(unpack, 8 * aux * n * n) + 24 * aux**2 + 500_000_000 + grid
     cubic = 8 * n * aux * occ
     wh = host_work == "1" or (host_work == "auto" and col * aux + base + 2 * cubic > room)
     work = base + (_GIB if wh else 2 * cubic)
@@ -217,8 +217,6 @@ class DensityFit:
         if fit_method not in ("auto", "dense", "local"):
             raise ValueError(f"fit_method must be 'auto', 'dense' or 'local', got {fit_method!r}")
         if self.omega != 0.0 or compress > 0.0:
-            if distributed:
-                raise NotImplementedError("multi-GPU DF does not support range separation or spectral compression")
             if fit_method == "local":
                 raise ValueError("local DF does not support range-separated omega or spectral compression")
             _profile = None
@@ -279,7 +277,7 @@ class DensityFit:
                 raise NotImplementedError("multi-GPU GTO requires dense DF")
             self.direct = self.work_host = False
             self.b_device_cols = self.naux
-            arena_gib = mgpu_arena_gib(mol, auxmol, self.gpus, si, ai, arena_gib, grid_gib)
+            arena_gib = mgpu_arena_gib(mol, auxmol, self.gpus, si, ai, arena_gib, grid_gib, omega=self.omega)
             self._h = create()
         else:
             gpu = self.gpus[0] if self.gpus else -1
@@ -293,7 +291,8 @@ class DensityFit:
                 # Metric factorization, DIIS and GIAO. Nuclear operators are contracted on device.
                 host_base = 80 * aux**2 + 320 * n**2
                 host_room = None if host_avail is None else int(0.8 * host_avail) - host_base
-                plan = _dense_plan(n, aux, occ, room, host_room, mode, hw_env, dir_env, cap, grid,
+                eff_dir = "0" if (dir_env == "auto" and (_require_stored or compress > 0.0)) else dir_env
+                plan = _dense_plan(n, aux, occ, room, host_room, mode, hw_env, eff_dir, cap, grid,
                                    scf_only=_profile == "scf")
                 if ((plan.direct and dir_env == "auto")
                         or (plan.cols < aux and mode == "auto" and cap is None)):
@@ -306,7 +305,7 @@ class DensityFit:
                     release_cached_devices()
                     check(lib().ldft_gpu_mem_info_on(gpu, ctypes.byref(free), ctypes.byref(total)))
                     room = int((free.value - max(1, 0.1 * total.value)) * _GIB)
-                    plan = _dense_plan(n, aux, occ, room, host_room, mode, hw_env, dir_env, cap, grid,
+                    plan = _dense_plan(n, aux, occ, room, host_room, mode, hw_env, eff_dir, cap, grid,
                                        scf_only=_profile == "scf")
                 if (_profile and plan.direct and host_room is not None and host_room >= 0
                         and not plan.fits(room, host_room) and _matches_pcsseg2(mol)):
@@ -414,6 +413,8 @@ class DensityFit:
                 wfit = np.ascontiguousarray((v[:, keep] / np.sqrt(w[keep])).T)
                 check(lib().ldft_gto_build_df_compressed(self._h, _ptr(wfit), ctypes.c_int(naux_eff)))
                 self.naux = naux_eff
+                if distributed:
+                    self.b_device_cols = naux_eff
                 built = True
         if not built:
             if cholesky and not device_factor:
@@ -434,8 +435,12 @@ class DensityFit:
             if wfit is None:
                 w, v = np.linalg.eigh(m)
                 keep = w > lindep
-                x = v[:, keep] / np.sqrt(w[keep])
-                wfit = np.ascontiguousarray(x @ v[:, keep].T)
+                if self.fit_method == "local":
+                    x = v[:, keep] / np.sqrt(w[keep])
+                    wfit = np.ascontiguousarray(x @ v[:, keep].T)
+                else:
+                    wfit = np.zeros((self.naux, self.naux), dtype=float)
+                    wfit[: int(np.sum(keep)), :] = (v[:, keep] / np.sqrt(w[keep])).T
             if self.fit_method == "local":
                 check(lib().ldft_gto_build_ldf(self._h, _ptr(wfit), _ptr(m)))
             else:
@@ -799,6 +804,7 @@ class DensityFit:
         "lda": 0, "pbe": 1, "sr_pbe_drpa": 2, "sr_pbe": 3, "sr_lda": 4,
         "sr_hjs_drpa": 5, "sr_hjs": 6, "r2scan": 7, "sr_r2scan_drpa": 8, "sr_r2scan": 9,
         "sr_r2scan_ityh_drpa": 10, "sr_r2scan_ityh": 11,
+        "sr_r2scan_ityh_sosex": 12, "sr_r2scan_ityh_axk": 13, "sr_r2scan_ityh_drpa_damp": 14,
     }
 
     def set_grid(self, coords, weights, block=0):
@@ -910,35 +916,82 @@ class DensityFit:
             _ptr(v), ctypes.byref(ec_nl), ctypes.byref(nel)))
         return ec_nl.value, nel.value, np.ascontiguousarray(v)
 
-    def grad_jk(self, x, hyb):
-        """Nuclear-gradient pieces of E_J - hyb/4 tr(D K[D]) for D = X X^T: (h_ao (nao, 3), h_aux (naux, 3)), the
-        derivative by each function's centre (an atom's gradient: the sum over its functions)."""
+    def grad_jk(self, x, hyb, j_scale=1.0, p_corr=None):
+        """Nuclear-gradient pieces of j_scale*E_J - hyb/4 tr(D K[D]) + optional separable P_corr cross-term."""
         import ctypes
 
         from ._lib import check, lib
         xf = np.asfortranarray(x, float)
+        pcf = None if p_corr is None else np.asfortranarray(p_corr, float)
         ho = np.zeros((3, self.nao))
         ha = np.zeros((3, self.naux))
-        check(lib().ldft_gto_grad_jk(self._h, _ptr(xf), xf.shape[1], ctypes.c_double(hyb), _ptr(ho), _ptr(ha)))
+        if j_scale == 1.0 and pcf is None:
+            check(lib().ldft_gto_grad_jk(self._h, _ptr(xf), xf.shape[1], ctypes.c_double(hyb), _ptr(ho), _ptr(ha)))
+        else:
+            check(lib().ldft_gto_grad_jk_ex(self._h, _opt_ptr(xf), xf.shape[1], ctypes.c_double(hyb),
+                                            ctypes.c_double(j_scale), _opt_ptr(pcf), _ptr(ho), _ptr(ha)))
         return ho.T.copy(), ha.T.copy()
 
-    def grad_jk_uks(self, ca, cb, hyb, dm_tot=None):
-        """Nuclear-gradient pieces of E_J[D_tot] - hyb/2 (tr(D_a K[D_a]) + tr(D_b K[D_b])): (h_ao, h_aux)."""
+    def grad_jk_uks(self, ca, cb, hyb, dm_tot=None, j_scale=1.0, pa_corr=None, pb_corr=None):
+        """Spin-polarized nuclear-gradient pieces of j_scale*E_J[D_tot] - hyb/2 sum_s tr(D_s K[D_s]) + P_corr."""
         import ctypes
 
         from ._lib import check, lib
         caf = np.asfortranarray(ca, float)
         cbf = np.asfortranarray(cb, float)
         dmf = None if dm_tot is None else np.asfortranarray(dm_tot, float)
+        paf = None if pa_corr is None else np.asfortranarray(pa_corr, float)
+        pbf = None if pb_corr is None else np.asfortranarray(pb_corr, float)
         ho = np.zeros((3, self.nao))
         ha = np.zeros((3, self.naux))
-        check(lib().ldft_gto_grad_jk_uks(self._h, _opt_ptr(dmf), _opt_ptr(caf), caf.shape[1], _opt_ptr(cbf),
-                                         cbf.shape[1], ctypes.c_double(hyb), _ptr(ho), _ptr(ha)))
+        if j_scale == 1.0 and paf is None and pbf is None:
+            check(lib().ldft_gto_grad_jk_uks(self._h, _opt_ptr(dmf), _opt_ptr(caf), caf.shape[1], _opt_ptr(cbf),
+                                             cbf.shape[1], ctypes.c_double(hyb), _ptr(ho), _ptr(ha)))
+        else:
+            check(lib().ldft_gto_grad_jk_uks_ex(self._h, _opt_ptr(dmf), _opt_ptr(caf), caf.shape[1], _opt_ptr(cbf),
+                                                cbf.shape[1], ctypes.c_double(hyb), ctypes.c_double(j_scale),
+                                                _opt_ptr(paf), _opt_ptr(pbf), _ptr(ho), _ptr(ha)))
         return ho.T.copy(), ha.T.copy()
 
-    def xc_grad(self, x, kind, x_scale, c_scale, atoms, ao_atom, owner, vol, radii_a):
-        """(E_xc, gradient (natm, 3)) of the grid XC energy of D = X X^T on the current grid: orbital, moving-point
-        and Becke-weight terms. owner / vol: per point of the grid as given to set_grid (owner -1: padding)."""
+    def grad_corr(self, co_act, cv, b0_ia, gam0):
+        """Non-separable 3c+2c correlated DF gradient (h_ao, h_aux) for closed-shell (co_act, cv, b0_ia, gam0)."""
+        import ctypes
+
+        from ._lib import check, lib
+        cof = np.asfortranarray(co_act, float)
+        cvf = np.asfortranarray(cv, float)
+        b0c = np.ascontiguousarray(b0_ia, float)
+        g0c = np.ascontiguousarray(gam0, float)
+        ho = np.zeros((3, self.nao))
+        ha = np.zeros((3, self.naux))
+        check(lib().ldft_gto_grad_corr(self._h, _opt_ptr(cof), cof.shape[1], _opt_ptr(cvf), cvf.shape[1],
+                                       _opt_ptr(b0c), _opt_ptr(g0c), _ptr(ho), _ptr(ha)))
+        return ho.T.copy(), ha.T.copy()
+
+    def grad_corr_uks(self, co_a, cv_a, b0_a, gam0_a, co_b, cv_b, b0_b, gam0_b):
+        """Non-separable 3c+2c correlated DF gradient (h_ao, h_aux) for UKS alpha + beta channels."""
+        import ctypes
+
+        from ._lib import check, lib
+        coaf = np.asfortranarray(co_a, float)
+        cvaf = np.asfortranarray(cv_a, float)
+        b0ac = np.ascontiguousarray(b0_a, float)
+        g0ac = np.ascontiguousarray(gam0_a, float)
+        cobf = np.asfortranarray(co_b, float)
+        cvbf = np.asfortranarray(cv_b, float)
+        b0bc = np.ascontiguousarray(b0_b, float)
+        g0bc = np.ascontiguousarray(gam0_b, float)
+        ho = np.zeros((3, self.nao))
+        ha = np.zeros((3, self.naux))
+        check(lib().ldft_gto_grad_corr_uks(
+            self._h, _opt_ptr(coaf), coaf.shape[1], _opt_ptr(cvaf), cvaf.shape[1], _opt_ptr(b0ac), _opt_ptr(g0ac),
+            _opt_ptr(cobf), cobf.shape[1], _opt_ptr(cvbf), cvbf.shape[1], _opt_ptr(b0bc), _opt_ptr(g0bc),
+            _ptr(ho), _ptr(ha),
+        ))
+        return ho.T.copy(), ha.T.copy()
+
+    def xc_grad(self, x, kind, x_scale, c_scale, atoms, ao_atom, owner, vol, radii_a, omega=0.0):
+        """(E_xc, gradient (natm, 3)) of grid XC energy (LDA, PBE, r2SCAN, SR functionals) for D = X X^T."""
         import ctypes
 
         from ._lib import check, lib
@@ -951,12 +1004,12 @@ class DensityFit:
         ra = np.ascontiguousarray(radii_a, float)
         g = np.zeros((natm, 3))
         exc = ctypes.c_double()
-        check(lib().ldft_gto_xc_grad(self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale),
-                                     _ptr(xf), xf.shape[1], natm, _ptr(at), _ptr(aoa, "i"), _ptr(ow, "i"), _ptr(vo),
-                                     _ptr(ra), _ptr(g), ctypes.byref(exc)))
+        check(lib().ldft_gto_xc_grad_rs(self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale),
+                                        ctypes.c_double(omega), _opt_ptr(xf), xf.shape[1], natm, _ptr(at),
+                                        _ptr(aoa, "i"), _ptr(ow, "i"), _ptr(vo), _ptr(ra), _ptr(g), ctypes.byref(exc)))
         return exc.value, g
 
-    def xc_grad_uks(self, xa, xb, kind, x_scale, c_scale, atoms, ao_atom, owner, vol, radii_a):
+    def xc_grad_uks(self, xa, xb, kind, x_scale, c_scale, atoms, ao_atom, owner, vol, radii_a, omega=0.0):
         """(E_xc, gradient (natm, 3)) of spin-polarized grid XC energy for D_a = Xa Xa^T, D_b = Xb Xb^T."""
         import ctypes
 
@@ -971,11 +1024,151 @@ class DensityFit:
         ra = np.ascontiguousarray(radii_a, float)
         g = np.zeros((natm, 3))
         exc = ctypes.c_double()
-        check(lib().ldft_gto_xc_grad_uks(self._h, self._KINDS[kind], ctypes.c_double(x_scale),
-                                         ctypes.c_double(c_scale), _opt_ptr(xaf), xaf.shape[1], _opt_ptr(xbf),
-                                         xbf.shape[1], natm, _ptr(at), _ptr(aoa, "i"), _ptr(ow, "i"), _ptr(vo),
-                                         _ptr(ra), _ptr(g), ctypes.byref(exc)))
+        check(lib().ldft_gto_xc_grad_uks_rs(
+            self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale), ctypes.c_double(omega),
+            _opt_ptr(xaf), xaf.shape[1], _opt_ptr(xbf), xbf.shape[1], natm, _ptr(at), _ptr(aoa, "i"),
+            _ptr(ow, "i"), _ptr(vo), _ptr(ra), _ptr(g), ctypes.byref(exc),
+        ))
         return exc.value, g
+
+    def xc_grad_relaxed(self, x, p_corr, kind, x_scale, c_scale, atoms, ao_atom, owner, vol, radii_a,
+                        omega=0.0, h=1e-6):
+        """Fused single-pass GPU gradient of E_xc[D_0] + Tr[P_corr V_xc[D_0]] (closed-shell)."""
+        import ctypes
+
+        from ._lib import check, lib
+        xf = np.asfortranarray(x, float)
+        pcf = None if p_corr is None else np.asfortranarray(p_corr, float)
+        at = np.ascontiguousarray(atoms, float)
+        natm = len(at)
+        aoa = np.ascontiguousarray(ao_atom, np.int32)
+        ow = np.ascontiguousarray(owner, np.int32)
+        vo = np.ascontiguousarray(vol, float)
+        ra = np.ascontiguousarray(radii_a, float)
+        g = np.zeros((natm, 3))
+        exc = ctypes.c_double()
+        check(lib().ldft_gto_xc_grad_relaxed(
+            self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale), ctypes.c_double(omega),
+            _opt_ptr(xf), xf.shape[1], _opt_ptr(pcf), ctypes.c_double(h), natm, _ptr(at), _ptr(aoa, "i"),
+            _ptr(ow, "i"), _ptr(vo), _ptr(ra), _ptr(g), ctypes.byref(exc),
+        ))
+        return exc.value, g
+
+    def xc_grad_relaxed_uks(self, xa, xb, pa_corr, pb_corr, kind, x_scale, c_scale, atoms, ao_atom, owner, vol,
+                            radii_a, omega=0.0, h=1e-6):
+        """Fused single-pass GPU gradient of E_xc[D_0a, D_0b] + sum_s Tr[P_s V_xc,s[D_0]] (UKS)."""
+        import ctypes
+
+        from ._lib import check, lib
+        xaf = np.asfortranarray(xa, float)
+        xbf = np.asfortranarray(xb, float)
+        paf = None if pa_corr is None else np.asfortranarray(pa_corr, float)
+        pbf = None if pb_corr is None else np.asfortranarray(pb_corr, float)
+        at = np.ascontiguousarray(atoms, float)
+        natm = len(at)
+        aoa = np.ascontiguousarray(ao_atom, np.int32)
+        ow = np.ascontiguousarray(owner, np.int32)
+        vo = np.ascontiguousarray(vol, float)
+        ra = np.ascontiguousarray(radii_a, float)
+        g = np.zeros((natm, 3))
+        exc = ctypes.c_double()
+        check(lib().ldft_gto_xc_grad_relaxed_uks(
+            self._h, self._KINDS[kind], ctypes.c_double(x_scale), ctypes.c_double(c_scale), ctypes.c_double(omega),
+            _opt_ptr(xaf), xaf.shape[1], _opt_ptr(xbf), xbf.shape[1], _opt_ptr(paf), _opt_ptr(pbf),
+            ctypes.c_double(h), natm, _ptr(at), _ptr(aoa, "i"), _ptr(ow, "i"), _ptr(vo), _ptr(ra),
+            _ptr(g), ctypes.byref(exc),
+        ))
+        return exc.value, g
+
+    def drpa_grad_density(self, b0_ia, eo_act, ev, omegas, weights):
+        """GPU 0th-order RKS RI-dRPA unrelaxed (p0_oo, p0_vv, gam0) for nuclear gradients."""
+        import ctypes
+
+        from ._lib import check, lib
+        b0 = np.ascontiguousarray(b0_ia, float)
+        eo = np.ascontiguousarray(eo_act, float)
+        evc = np.ascontiguousarray(ev, float)
+        om = np.ascontiguousarray(omegas, float)
+        wt = np.ascontiguousarray(weights, float)
+        naux, noc, nv = b0.shape
+        p0_oo = np.empty((noc, noc), float)
+        p0_vv = np.empty((nv, nv), float)
+        gam0 = np.empty((naux, noc, nv), float)
+        check(lib().ldft_gto_drpa_grad_density(
+            self._h, ctypes.c_int(naux), ctypes.c_int(noc), ctypes.c_int(nv),
+            _opt_ptr(b0), _opt_ptr(eo), _opt_ptr(evc), _opt_ptr(om), _opt_ptr(wt), ctypes.c_int(len(om)),
+            _opt_ptr(p0_oo), _opt_ptr(p0_vv), _opt_ptr(gam0),
+        ))
+        return p0_oo, p0_vv, gam0
+
+    def drpa_grad_density_uks(self, b0_a, eo_a, ev_a, b0_b, eo_b, ev_b, omegas, weights):
+        """GPU 0th-order UKS RI-dRPA unrelaxed (p0_oo_a, p0_vv_a, gam0_a, p0_oo_b, p0_vv_b, gam0_b)."""
+        import ctypes
+
+        from ._lib import check, lib
+        ba = np.ascontiguousarray(b0_a, float)
+        eoa = np.ascontiguousarray(eo_a, float)
+        eva = np.ascontiguousarray(ev_a, float)
+        bb = np.ascontiguousarray(b0_b, float)
+        eob = np.ascontiguousarray(eo_b, float)
+        evb = np.ascontiguousarray(ev_b, float)
+        om = np.ascontiguousarray(omegas, float)
+        wt = np.ascontiguousarray(weights, float)
+        naux, noc_a, nv_a = ba.shape
+        _, noc_b, nv_b = bb.shape
+        poa, pva, ga = np.empty((noc_a, noc_a), float), np.empty((nv_a, nv_a), float), np.empty((naux, noc_a, nv_a), float)
+        pob, pvb, gb = np.empty((noc_b, noc_b), float), np.empty((nv_b, nv_b), float), np.empty((naux, noc_b, nv_b), float)
+        check(lib().ldft_gto_drpa_grad_density_uks(
+            self._h, ctypes.c_int(naux), ctypes.c_int(noc_a), ctypes.c_int(nv_a), _opt_ptr(ba), _opt_ptr(eoa),
+            _opt_ptr(eva), ctypes.c_int(noc_b), ctypes.c_int(nv_b), _opt_ptr(bb), _opt_ptr(eob), _opt_ptr(evb),
+            _opt_ptr(om), _opt_ptr(wt), ctypes.c_int(len(om)),
+            _opt_ptr(poa), _opt_ptr(pva), _opt_ptr(ga), _opt_ptr(pob), _opt_ptr(pvb), _opt_ptr(gb),
+        ))
+        return poa, pva, ga, pob, pvb, gb
+
+    def mp2_grad_density(self, b0_ia, eo_act, ev, c_os, c_ss, reg_mode=0, reg_param=0.0, max_tile_mb=0):
+        """GPU 0th-order 1-pass arbitrary-regularizer SCS-RI-MP2 (p0_oo, p0_vv, gam0)."""
+        import ctypes
+
+        from ._lib import check, lib
+        b0 = np.ascontiguousarray(b0_ia, float)
+        eo = np.ascontiguousarray(eo_act, float)
+        evc = np.ascontiguousarray(ev, float)
+        naux, noc, nv = b0.shape
+        p0_oo = np.empty((noc, noc), float)
+        p0_vv = np.empty((nv, nv), float)
+        gam0 = np.empty((naux, noc, nv), float)
+        check(lib().ldft_gto_mp2_grad_density(
+            self._h, ctypes.c_int(naux), ctypes.c_int(noc), ctypes.c_int(nv),
+            _opt_ptr(b0), _opt_ptr(eo), _opt_ptr(evc), ctypes.c_double(c_os), ctypes.c_double(c_ss),
+            ctypes.c_int(reg_mode), ctypes.c_double(reg_param), ctypes.c_int(max_tile_mb),
+            _opt_ptr(p0_oo), _opt_ptr(p0_vv), _opt_ptr(gam0),
+        ))
+        return p0_oo, p0_vv, gam0
+
+    def mp2_os_ab_grad_density(self, b0_a, eo_a, ev_a, b0_b, eo_b, ev_b, c_os, reg_mode=0, reg_param=0.0,
+                               max_tile_mb=0):
+        """GPU 0th-order 1-pass arbitrary-regularizer UKS OS alpha-beta RI-MP2 (p0_oo/vv/gam0 per spin)."""
+        import ctypes
+
+        from ._lib import check, lib
+        ba = np.ascontiguousarray(b0_a, float)
+        eoa = np.ascontiguousarray(eo_a, float)
+        eva = np.ascontiguousarray(ev_a, float)
+        bb = np.ascontiguousarray(b0_b, float)
+        eob = np.ascontiguousarray(eo_b, float)
+        evb = np.ascontiguousarray(ev_b, float)
+        naux, noc_a, nv_a = ba.shape
+        _, noc_b, nv_b = bb.shape
+        poa, pva, ga = np.empty((noc_a, noc_a), float), np.empty((nv_a, nv_a), float), np.empty((naux, noc_a, nv_a), float)
+        pob, pvb, gb = np.empty((noc_b, noc_b), float), np.empty((nv_b, nv_b), float), np.empty((naux, noc_b, nv_b), float)
+        check(lib().ldft_gto_mp2_os_ab_grad_density(
+            self._h, ctypes.c_int(naux), ctypes.c_int(noc_a), ctypes.c_int(nv_a), _opt_ptr(ba), _opt_ptr(eoa),
+            _opt_ptr(eva), ctypes.c_int(noc_b), ctypes.c_int(nv_b), _opt_ptr(bb), _opt_ptr(eob), _opt_ptr(evb),
+            ctypes.c_double(c_os), ctypes.c_int(reg_mode), ctypes.c_double(reg_param), ctypes.c_int(max_tile_mb),
+            _opt_ptr(poa), _opt_ptr(pva), _opt_ptr(ga), _opt_ptr(pob), _opt_ptr(pvb), _opt_ptr(gb),
+        ))
+        return poa, pva, ga, pob, pvb, gb
 
     def _screened_target(self, factors):
         """TenXC.screened final target (energy, potential, separate UEG energy)."""
@@ -992,21 +1185,8 @@ class DensityFit:
         return exc.value, v, ueg.value
 
     def ri_drpa(self, co, cv, eps_o, eps_v, omegas, weights, spin_factor=2.0, xring_mode=0, ozaki_slices=0,
-                *, response_gpus=None):
-        """GPU Sylvester RI-dRPA / AC-SOSEX / AXK / Laplace & kappa-OS-MP2 using this handle's packed DF tensor B.
-        co: (nao, nocc), cv: (nao, nvirt), eps_o: (nocc,), eps_v: (nvirt,), omegas/weights: (nomega,).
-        xring_mode: 0=dRPA (+ free ec_os_mp2 in timings['ec_os_mp2']), 1=AC-SOSEX, 2=AXK, 3=freq OS-MP2, 4=Laplace/kappa OS-MP2.
-        Modes 5/6 are for TenXC.screened only: normalized LR response / signed erfc Laplace correction.
-        ozaki_slices: 0=default gemm_f64, 2..9=custom Ozaki-I when enabled; -1 requests single precision
-        when the full tensor fits. Exchange rings and streaming use the double path.
-        response_gpus: optional rank list or count, starting with this single dense fit's device.
-        Explicit ranks require in-core B_ov and no exchange rings. In that case the timing dict
-        includes response_layout with the whole call wall time and per-rank node-loop times.
-        Other phase times describe the root. Peer copies can be staged by the driver. Inspect
-        ``devices`` for the actual number of unique GPUs (mixed repeated ranks are supported).
-        The free-memory check conservatively excludes arenas held in the device cache.
-        Returns (ec_drpa, ec_xring, timings_dict).
-        """
+                *, response_gpus=None, reg_kind=0, reg_param=0.0):
+        """GPU Sylvester RI-dRPA / AC-SOSEX / AXK / Laplace & kappa/sigma2-MP2 using this handle's packed DF tensor B."""
         import ctypes
 
         from ._lib import check, lib
@@ -1026,34 +1206,36 @@ class DensityFit:
                 raise ValueError("TenXC.screened requires closed-shell orbitals")
             if self.omega != (0.42 if xring_mode == 5 else -0.42):
                 raise ValueError("wrong range-separated fit for TenXC.screened")
-        elif xring_mode not in (0, 1, 2, 3, 4, 7, 8):
+        elif xring_mode not in (0, 1, 2, 3, 4, 7, 8, 9, 10):
             raise ValueError("invalid xring_mode")
         ec_drpa = ctypes.c_double()
         ec_xring = ctypes.c_double()
         ec_os = ctypes.c_double()
+        ec_ss = ctypes.c_double()
         tim = np.zeros(5, float)
         args = (self._h, _ptr(cof), cof.shape[1], _ptr(cvf), cvf.shape[1], _ptr(eo), _ptr(ev),
                 _ptr(om), _ptr(wt), len(om), ctypes.c_double(spin_factor), ctypes.c_int(xring_mode),
-                ctypes.c_int(ozaki_slices), ctypes.byref(ec_drpa), ctypes.byref(ec_xring),
-                ctypes.byref(ec_os), _ptr(tim))
+                ctypes.c_int(ozaki_slices), ctypes.c_int(int(reg_kind)), ctypes.c_double(float(reg_param)),
+                ctypes.byref(ec_drpa), ctypes.byref(ec_xring), ctypes.byref(ec_os), ctypes.byref(ec_ss), _ptr(tim))
         if response_gpus is None:
-            check(lib().ldft_gto_rpa_ex(*args))
+            check(lib().ldft_gto_rpa_ex2(*args))
         else:
             import time
             from .gto_mgpu import parse_gpus
 
             ids = np.asarray(parse_gpus(response_gpus), dtype=np.int32)
-            if not 1 <= ids.size <= min(1024, om.size):
+            nomega_rpa = om.size - 1 if xring_mode == 8 else om.size
+            max_ranks = 1024 if xring_mode == 7 else min(1024, max(1, nomega_rpa))
+            if not 1 <= ids.size <= max_ranks:
                 raise ValueError("response_gpus requires at least one node per rank and 1..1024 ranks")
-            if xring_mode in (1, 2, 7, 8):
-                raise ValueError("response_gpus does not support exchange rings, canonical MP2, or fused mode 8")
             native = np.empty((len(ids), 4), dtype=np.int32)
             compute = np.empty(len(ids))
             start = time.perf_counter()
-            check(lib().ldft_gto_rpa_on(*args, len(ids), _ptr(ids, "i"), _ptr(native, "i"), _ptr(compute)))
+            check(lib().ldft_gto_rpa_on2(*args, len(ids), _ptr(ids, "i"), _ptr(native, "i"), _ptr(compute)))
             wall = time.perf_counter() - start
         tdict = {"bia": float(tim[0]), "scale": float(tim[1]), "gemm": float(tim[2]),
-                 "chol": float(tim[3]), "xring": float(tim[4]), "ec_os_mp2": float(ec_os.value)}
+                 "chol": float(tim[3]), "xring": float(tim[4]),
+                 "ec_os_mp2": float(ec_os.value), "ec_ss_mp2": float(ec_ss.value)}
         if response_gpus is not None:
             ranks = [dict(gpu=int(gpu), first=int(first), count=int(count), compute_s=float(elapsed))
                      for (gpu, first, count, _), elapsed in zip(native, compute)]
@@ -1066,8 +1248,8 @@ class DensityFit:
         return float(ec_drpa.value), float(ec_xring.value), tdict
 
     def ri_drpa_uks(self, co_a, cv_a, eps_oa, eps_va, co_b, cv_b, eps_ob, eps_vb, omegas, weights,
-                    xring_mode=0, ozaki_slices=0):
-        """Unrestricted GPU Sylvester RI-dRPA (mode 0) and exact canonical UKS OS+SS RI-MP2 (mode 7)."""
+                    xring_mode=0, ozaki_slices=0, *, response_gpus=None, reg_kind=0, reg_param=0.0):
+        """Unrestricted GPU Sylvester RI-dRPA / AC-SOSEX / AXK / canonical & fused OS+SS RI-MP2."""
         import ctypes
 
         from ._lib import check, lib
@@ -1081,8 +1263,8 @@ class DensityFit:
         evb = np.ascontiguousarray(eps_vb, float)
         om = np.ascontiguousarray(omegas, float)
         wt = np.ascontiguousarray(weights, float)
-        if xring_mode not in (0, 1, 2, 7, 8):
-            raise ValueError("ri_drpa_uks supports xring_mode 0 (dRPA), 1 (AC-SOSEX), 2 (AXK), 7 (MP2), or 8 (fused)")
+        if xring_mode not in (0, 1, 2, 7, 8, 9, 10):
+            raise ValueError("ri_drpa_uks supports xring_mode 0, 1, 2, 7, 8, 9, or 10")
         if (eoa.ndim != 1 or eva.ndim != 1 or coa.shape != (self.nao, eoa.size) or cva.shape != (self.nao, eva.size)
                 or eob.ndim != 1 or evb.ndim != 1 or cob.shape != (self.nao, eob.size) or cvb.shape != (self.nao, evb.size)
                 or om.ndim != 1 or wt.shape != om.shape or not om.size):
@@ -1094,8 +1276,9 @@ class DensityFit:
         ec_drpa = ctypes.c_double()
         ec_xring = ctypes.c_double()
         ec_os = ctypes.c_double()
+        ec_ss = ctypes.c_double()
         tim = np.zeros(5, float)
-        check(lib().ldft_gto_rpa_uks(
+        args = (
             self._h,
             _ptr(coa) if eoa.size else None, ctypes.c_int(eoa.size),
             _ptr(cva) if eva.size else None, ctypes.c_int(eva.size),
@@ -1104,9 +1287,37 @@ class DensityFit:
             _ptr(cvb) if evb.size else None, ctypes.c_int(evb.size),
             _ptr(eob) if eob.size else None, _ptr(evb) if evb.size else None,
             _ptr(om), _ptr(wt), ctypes.c_int(len(om)), ctypes.c_int(xring_mode), ctypes.c_int(ozaki_slices),
-            ctypes.byref(ec_drpa), ctypes.byref(ec_xring), ctypes.byref(ec_os), _ptr(tim)))
+            ctypes.c_int(int(reg_kind)), ctypes.c_double(float(reg_param)),
+            ctypes.byref(ec_drpa), ctypes.byref(ec_xring), ctypes.byref(ec_os), ctypes.byref(ec_ss), _ptr(tim),
+        )
+        if response_gpus is None:
+            check(lib().ldft_gto_rpa_uks_ex2(*args))
+        else:
+            import time
+            from .gto_mgpu import parse_gpus
+
+            ids = np.asarray(parse_gpus(response_gpus), dtype=np.int32)
+            nomega_rpa = om.size - 1 if xring_mode == 8 else om.size
+            max_ranks = 1024 if xring_mode == 7 else min(1024, max(1, nomega_rpa))
+            if not 1 <= ids.size <= max_ranks:
+                raise ValueError("response_gpus requires at least one node per rank and 1..1024 ranks")
+            native = np.empty((len(ids), 4), dtype=np.int32)
+            compute = np.empty(len(ids))
+            start = time.perf_counter()
+            check(lib().ldft_gto_rpa_uks_on2(*args, len(ids), _ptr(ids, "i"), _ptr(native, "i"), _ptr(compute)))
+            wall = time.perf_counter() - start
         tdict = {"bia": float(tim[0]), "scale": float(tim[1]), "gemm": float(tim[2]),
-                 "chol": float(tim[3]), "xring": float(tim[4]), "ec_os_mp2": float(ec_os.value)}
+                 "chol": float(tim[3]), "xring": float(tim[4]),
+                 "ec_os_mp2": float(ec_os.value), "ec_ss_mp2": float(ec_ss.value)}
+        if response_gpus is not None:
+            ranks = [dict(gpu=int(gpu), first=int(first), count=int(count), compute_s=float(elapsed))
+                     for (gpu, first, count, _), elapsed in zip(native, compute)]
+            devices = len({r["gpu"] for r in ranks})
+            backend = "single" if len(ranks) == 1 else "shared" if devices == 1 else "peer"
+            tdict["response_layout"] = dict(backend=backend, mode=int(xring_mode), wall_s=wall, devices=devices,
+                                            precision={4: "fp32", 8: "fp64"}[native[0, 3]], ranks=ranks,
+                                            root_s=dict(zip(("bia", "scale", "gemm", "chol"), map(float, tim))),
+                                            max_compute_s=float(compute.max()))
         return float(ec_drpa.value), float(ec_xring.value), tdict
 
     def centres(self):
@@ -1171,19 +1382,18 @@ class DensityFit:
             cext = np.ascontiguousarray(c_ext_far, dtype=float).ravel()
             if cext.shape != (self.naux_raw,):
                 raise ValueError(f"c_ext_far length {cext.size} != naux_raw {self.naux_raw}")
-        # Distributed DF contracts both fields together. On a single GPU the
-        # extended API also accepts a spin-only K or a pure external J.
-        both = len(self.gpus) > 1
+        # Both single-GPU and distributed DF support spin-only K (need_j=False)
+        # and pure external/Coulomb J (need_k=False or c_ext_far != None).
         d = None
-        if need_j or both:
+        if need_j:
             if dm is not None:
                 d = np.asfortranarray(dm, float)
             elif nocc:
                 d = (co @ co.T).T
                 d *= 2.0
         shape = (3, self.nao, self.nao)
-        vj = np.empty(shape) if need_j or both else None
-        vk = np.empty(shape) if need_k or both else None
+        vj = np.empty(shape) if need_j else None
+        vk = np.empty(shape) if need_k else None
         args = (self._h, _opt_ptr(co), nocc, _opt_ptr(d), _ptr(self.centres()))
         if cext is None and vj is not None and vk is not None and nocc:
             jk = lib().ldft_gto_giao_jk_cache if cache_right else lib().ldft_gto_giao_jk
@@ -1373,73 +1583,193 @@ class DensityFit:
             self._h, ctypes.c_int(spin), _opt_ptr(xf), ctypes.c_int(xf.shape[1]), _opt_ptr(lf), _ptr(v)))
         return np.ascontiguousarray(v.transpose(0, 2, 1))
 
-    def drpa_nmr_response(self, b0_ia, b1_ia, eo_act, ev, f1_oo, f1_vv, omegas, weights):
-        """GPU analytic RI-dRPA ground-state and first-order magnetic NMR response
-        (Burow et al., J. Chem. Theory Comput. 10, 180 (2014)).
-
-        Returns (P0_oo, P0_vv, Gamma0, P1_oo, P1_vv, Gamma1) matching loupdft.tenxc_nmr._drpa_response.
-        """
+    def drpa_nmr_response(self, b0_ia, b1_ia, eo_act, ev, f1_oo, f1_vv, omegas, weights,
+                          *, complex_rpa_mode=0, xring_mode=0, need_mag=True, max_tile_mb=0, response_gpus=None):
+        """GPU analytic RI-dRPA (+ optional LR-AC-SOSEX/AXK, exact Casida, and multi-GPU response_gpus) NMR response."""
         import ctypes
-
         from ._lib import check, lib
+        from .gto_mgpu import parse_gpus
+
         b0 = np.ascontiguousarray(b0_ia, dtype=float)
-        b1 = np.ascontiguousarray(b1_ia, dtype=float)
         eo = np.ascontiguousarray(eo_act, dtype=float)
         ev_a = np.ascontiguousarray(ev, dtype=float)
-        foo = np.ascontiguousarray(f1_oo, dtype=float)
-        fvv = np.ascontiguousarray(f1_vv, dtype=float)
         om = np.ascontiguousarray(omegas, dtype=float)
         wt = np.ascontiguousarray(weights, dtype=float)
         naux, noc, nv = b0.shape
-        if (b1.shape != (3, naux, noc, nv) or eo.shape != (noc,) or ev_a.shape != (nv,)
-                or foo.shape != (3, noc, noc) or fvv.shape != (3, nv, nv) or om.shape != wt.shape):
+        b1 = np.ascontiguousarray(b1_ia, dtype=float) if need_mag else None
+        foo = np.ascontiguousarray(f1_oo, dtype=float) if need_mag else None
+        fvv = np.ascontiguousarray(f1_vv, dtype=float) if need_mag else None
+        if eo.shape != (noc,) or ev_a.shape != (nv,) or om.shape != wt.shape:
             raise ValueError("incompatible drpa_nmr_response array shapes")
+        if need_mag and (b1.shape != (3, naux, noc, nv) or foo.shape != (3, noc, noc) or fvv.shape != (3, nv, nv)):
+            raise ValueError("incompatible drpa_nmr_response magnetic array shapes")
         p0_oo = np.zeros((noc, noc), dtype=float)
         p0_vv = np.zeros((nv, nv), dtype=float)
         gam0 = np.zeros((naux, noc, nv), dtype=float)
-        p1_oo = np.zeros((3, noc, noc), dtype=float)
-        p1_vv = np.zeros((3, nv, nv), dtype=float)
-        gam1 = np.zeros((3, naux, noc, nv), dtype=float)
+        p1_oo = np.zeros((3, noc, noc), dtype=float) if need_mag else None
+        p1_vv = np.zeros((3, nv, nv), dtype=float) if need_mag else None
+        gam1 = np.zeros((3, naux, noc, nv), dtype=float) if need_mag else None
         if naux > 0 and noc > 0 and nv > 0 and om.size > 0:
-            check(lib().ldft_gto_drpa_nmr_response(
+            gpu_ids = np.ascontiguousarray(parse_gpus(response_gpus), dtype=np.int32) if response_gpus is not None else np.empty(0, dtype=np.int32)
+            nranks = int(gpu_ids.size)
+            layout = np.zeros((nranks, 4), dtype=np.int32) if nranks > 1 else None
+            compute = np.zeros(nranks, dtype=float) if nranks > 1 else None
+            check(lib().ldft_gto_drpa_nmr_response_ex(
                 self._h, ctypes.c_int(naux), ctypes.c_int(noc), ctypes.c_int(nv),
-                _ptr(b0), _ptr(b1), _ptr(eo), _ptr(ev_a), _ptr(foo), _ptr(fvv),
+                _ptr(b0), _opt_ptr(b1), _ptr(eo), _ptr(ev_a), _opt_ptr(foo), _opt_ptr(fvv),
                 _ptr(om), _ptr(wt), ctypes.c_int(om.size),
-                _ptr(p0_oo), _ptr(p0_vv), _ptr(gam0), _ptr(p1_oo), _ptr(p1_vv), _ptr(gam1)))
+                ctypes.c_int(int(complex_rpa_mode)), ctypes.c_int(int(xring_mode)),
+                ctypes.c_int(1 if need_mag else 0), ctypes.c_int(int(max_tile_mb)),
+                ctypes.c_int(nranks), _ptr(gpu_ids, "i") if nranks > 1 else None,
+                _ptr(layout, "i") if layout is not None else None,
+                _opt_ptr(compute),
+                _ptr(p0_oo), _ptr(p0_vv), _ptr(gam0), _opt_ptr(p1_oo), _opt_ptr(p1_vv), _opt_ptr(gam1)))
         return p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1
 
-    def mp2_nmr_response(self, b0_ia, b1_ia, eo_act, ev, f1_oo, f1_vv, c_os, c_ss, max_tile_mb=0):
-        """GPU memory-bounded tiled SCS-RI-MP2 ground-state and first-order magnetic NMR response
-        (Gauss, J. Chem. Phys. 99, 3629 (1993); Loibl & Schutz, J. Chem. Phys. 137, 084107 (2012)).
-
-        Returns (P0_oo, P0_vv, Gamma0, P1_oo, P1_vv, Gamma1) matching loupdft.tenxc_nmr._mp2_response.
-        """
+    def drpa_nmr_response_uks(self, b0_a, b1_a, eo_a, ev_a, f1_oo_a, f1_vv_a,
+                              b0_b, b1_b, eo_b, ev_b, f1_oo_b, f1_vv_b, omegas, weights,
+                              *, complex_rpa_mode=1, xring_mode=0, need_mag=True, max_tile_mb=0, response_gpus=None):
+        """GPU analytic UKS 2-spin RI-dRPA (+ optional AC-SOSEX/AXK & response_gpus) NMR / 1-RDM response."""
         import ctypes
-
         from ._lib import check, lib
+        from .gto_mgpu import parse_gpus
+
+        b0a = np.ascontiguousarray(b0_a, dtype=float)
+        b0b = np.ascontiguousarray(b0_b, dtype=float)
+        eoa = np.ascontiguousarray(eo_a, dtype=float)
+        eva = np.ascontiguousarray(ev_a, dtype=float)
+        eob = np.ascontiguousarray(eo_b, dtype=float)
+        evb = np.ascontiguousarray(ev_b, dtype=float)
+        om = np.ascontiguousarray(omegas, dtype=float)
+        wt = np.ascontiguousarray(weights, dtype=float)
+        naux, noca, nva = b0a.shape
+        _, nocb, nvb = b0b.shape
+        b1a = np.ascontiguousarray(b1_a, dtype=float) if need_mag else None
+        b1b = np.ascontiguousarray(b1_b, dtype=float) if need_mag else None
+        fooa = np.ascontiguousarray(f1_oo_a, dtype=float) if need_mag else None
+        fvva = np.ascontiguousarray(f1_vv_a, dtype=float) if need_mag else None
+        foob = np.ascontiguousarray(f1_oo_b, dtype=float) if need_mag else None
+        fvvb = np.ascontiguousarray(f1_vv_b, dtype=float) if need_mag else None
+        p0_oo_a = np.zeros((noca, noca), dtype=float)
+        p0_vv_a = np.zeros((nva, nva), dtype=float)
+        gam0_a = np.zeros((naux, noca, nva), dtype=float)
+        p0_oo_b = np.zeros((nocb, nocb), dtype=float)
+        p0_vv_b = np.zeros((nvb, nvb), dtype=float)
+        gam0_b = np.zeros((naux, nocb, nvb), dtype=float)
+        p1_oo_a = np.zeros((3, noca, noca), dtype=float) if need_mag else None
+        p1_vv_a = np.zeros((3, nva, nva), dtype=float) if need_mag else None
+        gam1_a = np.zeros((3, naux, noca, nva), dtype=float) if need_mag else None
+        p1_oo_b = np.zeros((3, nocb, nocb), dtype=float) if need_mag else None
+        p1_vv_b = np.zeros((3, nvb, nvb), dtype=float) if need_mag else None
+        gam1_b = np.zeros((3, naux, nocb, nvb), dtype=float) if need_mag else None
+        if naux > 0 and om.size > 0 and ((noca > 0 and nva > 0) or (nocb > 0 and nvb > 0)):
+            gpu_ids = np.ascontiguousarray(parse_gpus(response_gpus), dtype=np.int32) if response_gpus is not None else np.empty(0, dtype=np.int32)
+            nranks = int(gpu_ids.size)
+            layout = np.zeros((nranks, 4), dtype=np.int32) if nranks > 1 else None
+            compute = np.zeros(nranks, dtype=float) if nranks > 1 else None
+            check(lib().ldft_gto_drpa_nmr_response_uks(
+                self._h, ctypes.c_int(naux),
+                ctypes.c_int(noca), ctypes.c_int(nva), _opt_ptr(b0a), _opt_ptr(b1a), _opt_ptr(eoa), _opt_ptr(eva),
+                _opt_ptr(fooa), _opt_ptr(fvva),
+                ctypes.c_int(nocb), ctypes.c_int(nvb), _opt_ptr(b0b), _opt_ptr(b1b), _opt_ptr(eob), _opt_ptr(evb),
+                _opt_ptr(foob), _opt_ptr(fvvb),
+                _ptr(om), _ptr(wt), ctypes.c_int(om.size),
+                ctypes.c_int(int(complex_rpa_mode)), ctypes.c_int(int(xring_mode)),
+                ctypes.c_int(1 if need_mag else 0), ctypes.c_int(int(max_tile_mb)),
+                ctypes.c_int(nranks), _ptr(gpu_ids, "i") if nranks > 1 else None,
+                _ptr(layout, "i") if layout is not None else None,
+                _opt_ptr(compute),
+                _opt_ptr(p0_oo_a), _opt_ptr(p0_vv_a), _opt_ptr(gam0_a),
+                _opt_ptr(p0_oo_b), _opt_ptr(p0_vv_b), _opt_ptr(gam0_b),
+                _opt_ptr(p1_oo_a), _opt_ptr(p1_vv_a), _opt_ptr(gam1_a),
+                _opt_ptr(p1_oo_b), _opt_ptr(p1_vv_b), _opt_ptr(gam1_b)))
+        return (
+            p0_oo_a, p0_vv_a, gam0_a, p0_oo_b, p0_vv_b, gam0_b,
+            p1_oo_a, p1_vv_a, gam1_a, p1_oo_b, p1_vv_b, gam1_b,
+        )
+
+    def mp2_nmr_response(self, b0_ia, b1_ia, eo_act, ev, f1_oo, f1_vv, c_os, c_ss, max_tile_mb=0,
+                         *, reg_mode=0, reg_param=0.0, need_mag=True):
+        """GPU unified 1-pass regularized SCS-RI-MP2 NMR / 1-RDM response (unreg, kappa, sigma2_p1, sigma2_p2)."""
+        import ctypes
+        from ._lib import check, lib
+
         b0 = np.ascontiguousarray(b0_ia, dtype=float)
-        b1 = np.ascontiguousarray(b1_ia, dtype=float)
         eo = np.ascontiguousarray(eo_act, dtype=float)
         ev_a = np.ascontiguousarray(ev, dtype=float)
-        foo = np.ascontiguousarray(f1_oo, dtype=float)
-        fvv = np.ascontiguousarray(f1_vv, dtype=float)
         naux, noc, nv = b0.shape
-        if (b1.shape != (3, naux, noc, nv) or eo.shape != (noc,) or ev_a.shape != (nv,)
-                or foo.shape != (3, noc, noc) or fvv.shape != (3, nv, nv)):
+        b1 = np.ascontiguousarray(b1_ia, dtype=float) if need_mag else None
+        foo = np.ascontiguousarray(f1_oo, dtype=float) if need_mag else None
+        fvv = np.ascontiguousarray(f1_vv, dtype=float) if need_mag else None
+        if eo.shape != (noc,) or ev_a.shape != (nv,):
             raise ValueError("incompatible mp2_nmr_response array shapes")
+        if need_mag and (b1.shape != (3, naux, noc, nv) or foo.shape != (3, noc, noc) or fvv.shape != (3, nv, nv)):
+            raise ValueError("incompatible mp2_nmr_response magnetic array shapes")
         p0_oo = np.zeros((noc, noc), dtype=float)
         p0_vv = np.zeros((nv, nv), dtype=float)
         gam0 = np.zeros((naux, noc, nv), dtype=float)
-        p1_oo = np.zeros((3, noc, noc), dtype=float)
-        p1_vv = np.zeros((3, nv, nv), dtype=float)
-        gam1 = np.zeros((3, naux, noc, nv), dtype=float)
+        p1_oo = np.zeros((3, noc, noc), dtype=float) if need_mag else None
+        p1_vv = np.zeros((3, nv, nv), dtype=float) if need_mag else None
+        gam1 = np.zeros((3, naux, noc, nv), dtype=float) if need_mag else None
         if naux > 0 and noc > 0 and nv > 0 and (float(c_os) != 0.0 or float(c_ss) != 0.0):
-            check(lib().ldft_gto_mp2_nmr_response(
+            check(lib().ldft_gto_mp2_nmr_response_ex(
                 self._h, ctypes.c_int(naux), ctypes.c_int(noc), ctypes.c_int(nv),
-                _ptr(b0), _ptr(b1), _ptr(eo), _ptr(ev_a), _ptr(foo), _ptr(fvv),
-                ctypes.c_double(c_os), ctypes.c_double(c_ss), ctypes.c_int(max_tile_mb),
-                _ptr(p0_oo), _ptr(p0_vv), _ptr(gam0), _ptr(p1_oo), _ptr(p1_vv), _ptr(gam1)))
+                _ptr(b0), _opt_ptr(b1), _ptr(eo), _ptr(ev_a), _opt_ptr(foo), _opt_ptr(fvv),
+                ctypes.c_double(c_os), ctypes.c_double(c_ss),
+                ctypes.c_int(int(reg_mode)), ctypes.c_double(reg_param),
+                ctypes.c_int(1 if need_mag else 0), ctypes.c_int(int(max_tile_mb)),
+                _ptr(p0_oo), _ptr(p0_vv), _ptr(gam0), _opt_ptr(p1_oo), _opt_ptr(p1_vv), _opt_ptr(gam1)))
         return p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1
+
+    def mp2_os_ab_nmr_response(self, b0_a, b1_a, eo_a, ev_a, f1_oo_a, f1_vv_a,
+                               b0_b, b1_b, eo_b, ev_b, f1_oo_b, f1_vv_b, c_os,
+                               *, reg_mode=0, reg_param=0.0, need_mag=True, max_tile_mb=0):
+        """GPU unified 1-pass UKS opposite-spin (alpha-beta) regularized RI-MP2 NMR / 1-RDM response."""
+        import ctypes
+        from ._lib import check, lib
+
+        b0a = np.ascontiguousarray(b0_a, dtype=float)
+        b0b = np.ascontiguousarray(b0_b, dtype=float)
+        eoa = np.ascontiguousarray(eo_a, dtype=float)
+        eva = np.ascontiguousarray(ev_a, dtype=float)
+        eob = np.ascontiguousarray(eo_b, dtype=float)
+        evb = np.ascontiguousarray(ev_b, dtype=float)
+        naux, noca, nva = b0a.shape
+        _, nocb, nvb = b0b.shape
+        b1a = np.ascontiguousarray(b1_a, dtype=float) if need_mag else None
+        b1b = np.ascontiguousarray(b1_b, dtype=float) if need_mag else None
+        fooa = np.ascontiguousarray(f1_oo_a, dtype=float) if need_mag else None
+        fvva = np.ascontiguousarray(f1_vv_a, dtype=float) if need_mag else None
+        foob = np.ascontiguousarray(f1_oo_b, dtype=float) if need_mag else None
+        fvvb = np.ascontiguousarray(f1_vv_b, dtype=float) if need_mag else None
+        p0_oo_a = np.zeros((noca, noca), dtype=float)
+        p0_vv_a = np.zeros((nva, nva), dtype=float)
+        gam0_a = np.zeros((naux, noca, nva), dtype=float)
+        p0_oo_b = np.zeros((nocb, nocb), dtype=float)
+        p0_vv_b = np.zeros((nvb, nvb), dtype=float)
+        gam0_b = np.zeros((naux, nocb, nvb), dtype=float)
+        p1_oo_a = np.zeros((3, noca, noca), dtype=float) if need_mag else None
+        p1_vv_a = np.zeros((3, nva, nva), dtype=float) if need_mag else None
+        gam1_a = np.zeros((3, naux, noca, nva), dtype=float) if need_mag else None
+        p1_oo_b = np.zeros((3, nocb, nocb), dtype=float) if need_mag else None
+        p1_vv_b = np.zeros((3, nvb, nvb), dtype=float) if need_mag else None
+        gam1_b = np.zeros((3, naux, nocb, nvb), dtype=float) if need_mag else None
+        if naux > 0 and noca > 0 and nva > 0 and nocb > 0 and nvb > 0 and float(c_os) != 0.0:
+            check(lib().ldft_gto_mp2_os_ab_nmr_response(
+                self._h, ctypes.c_int(naux),
+                ctypes.c_int(noca), ctypes.c_int(nva), _ptr(b0a), _opt_ptr(b1a), _ptr(eoa), _ptr(eva),
+                _opt_ptr(fooa), _opt_ptr(fvva),
+                ctypes.c_int(nocb), ctypes.c_int(nvb), _ptr(b0b), _opt_ptr(b1b), _ptr(eob), _ptr(evb),
+                _opt_ptr(foob), _opt_ptr(fvvb),
+                ctypes.c_double(c_os), ctypes.c_int(int(reg_mode)), ctypes.c_double(reg_param),
+                ctypes.c_int(1 if need_mag else 0), ctypes.c_int(int(max_tile_mb)),
+                _ptr(p0_oo_a), _ptr(p0_vv_a), _ptr(gam0_a), _ptr(p0_oo_b), _ptr(p0_vv_b), _ptr(gam0_b),
+                _opt_ptr(p1_oo_a), _opt_ptr(p1_vv_a), _opt_ptr(gam1_a),
+                _opt_ptr(p1_oo_b), _opt_ptr(p1_vv_b), _opt_ptr(gam1_b)))
+        return (
+            p0_oo_a, p0_vv_a, gam0_a, p0_oo_b, p0_vv_b, gam0_b,
+            p1_oo_a, p1_vv_a, gam1_a, p1_oo_b, p1_vv_b, gam1_b,
+        )
 
     def giao_k_mat(self, dm):
         """Single-pass exact FP64 GIAO exchange K^(1),x[M] (3, nao, nao) for any real symmetric AO matrix M."""
@@ -1449,35 +1779,35 @@ class DensityFit:
         check(lib().ldft_gto_giao_k_mat(self._h, _ptr(d), _ptr(self.centres()), _ptr(vk)))
         return -np.ascontiguousarray(vk.transpose(0, 2, 1))
 
-    def gamma_lagrangian_nmr(self, co, co_act, c_core, cv, c1, gam0, gam1):
-        """AO-contracted GPU 3-index correlated NMR Lagrangian L^Gamma_{aI} and L^Gamma_{ic} (0th & 1st order)
-        without forming the O(naux * nv^2) virtual-virtual B_{P,ab} tensor."""
+    def gamma_lagrangian_nmr(self, co, co_act, c_core, cv, c1, gam0, gam1, *, need_mag=True):
+        """AO-contracted GPU 3-index correlated NMR Lagrangian L^Gamma_{aI} and L^Gamma_{ic} (0th & optional 1st order)."""
         import ctypes
-
         from ._lib import check, lib
+
         cof = np.asfortranarray(co, float)
         co_af = np.asfortranarray(co_act, float)
         cc_f = np.asfortranarray(c_core, float)
         cvf = np.asfortranarray(cv, float)
-        c1_cm = np.ascontiguousarray(np.asarray(c1, dtype=float).transpose(0, 2, 1))
+        c1_cm = np.ascontiguousarray(np.asarray(c1, dtype=float).transpose(0, 2, 1)) if need_mag else None
         g0 = np.ascontiguousarray(gam0, dtype=float)
-        g1 = np.ascontiguousarray(gam1, dtype=float)
+        g1 = np.ascontiguousarray(gam1, dtype=float) if need_mag else None
         nocc = cof.shape[1]
         noc = co_af.shape[1]
         ncore = cc_f.shape[1]
         nv = cvf.shape[1]
         l0_ai = np.zeros((nv, nocc), dtype=float)
-        l1_ai = np.zeros((3, nv, nocc), dtype=float)
+        l1_ai = np.zeros((3, nv, nocc), dtype=float) if need_mag else None
         l0_ic = np.zeros((noc, ncore), dtype=float)
-        l1_ic = np.zeros((3, noc, ncore), dtype=float)
+        l1_ic = np.zeros((3, noc, ncore), dtype=float) if need_mag else None
         if self.naux > 0 and noc > 0 and nv > 0 and nocc > 0:
-            check(lib().ldft_gto_gamma_lagrangian_nmr(
+            check(lib().ldft_gto_gamma_lagrangian_nmr_ex(
                 self._h,
                 _opt_ptr(cof), ctypes.c_int(nocc),
                 _opt_ptr(co_af), ctypes.c_int(noc),
                 _opt_ptr(cc_f), ctypes.c_int(ncore),
                 _opt_ptr(cvf), ctypes.c_int(nv),
-                _ptr(c1_cm), _ptr(g0), _ptr(g1), _ptr(self.centres()),
+                _opt_ptr(c1_cm), _ptr(g0), _opt_ptr(g1), _ptr(self.centres()),
+                ctypes.c_int(1 if need_mag else 0),
                 _opt_ptr(l0_ai), _opt_ptr(l1_ai), _opt_ptr(l0_ic), _opt_ptr(l1_ic)))
         return l0_ai, l1_ai, l0_ic, l1_ic
 
@@ -1531,3 +1861,66 @@ class DensityFit:
             self._h, ctypes.c_int(self._KINDS[kind]), ctypes.c_double(x_scale), ctypes.c_double(c_scale),
             ctypes.c_double(omega), _ptr(dmf), ctypes.c_double(h), _ptr(v)))
         return np.ascontiguousarray(v.transpose(0, 2, 1))
+
+    def fxc_set_ref_uks(self, xa0, xb0):
+        """Cache UKS ground-state grid densities of D_0a = xa0 @ xa0.T, D_0b = xb0 @ xb0.T for fxc_apply_uks / fxc_giao_uks."""
+        import ctypes
+        from ._lib import check, lib
+
+        xaf = np.asfortranarray(xa0, float)
+        xbf = np.asfortranarray(xb0, float)
+        check(lib().ldft_gto_fxc_set_ref_uks(
+            self._h, _opt_ptr(xaf), ctypes.c_int(xaf.shape[1]), _opt_ptr(xbf), ctypes.c_int(xbf.shape[1])))
+
+    def fxc_apply_uks(self, kind="pbe", x_scale=1.0, c_scale=1.0, omega=0.0,
+                      dxa=None, dya=None, dxb=None, dyb=None, dma_delta=None, dmb_delta=None,
+                      h=1e-6, proj_right=False):
+        """Fused single-pass GPU central-FD UKS f_xc[delta_Da, delta_Db] (matrix or right-projected factor mode)."""
+        import ctypes
+        from ._lib import check, lib
+
+        if dma_delta is not None or dmb_delta is not None:
+            if proj_right:
+                raise ValueError("proj_right=True requires (dxa, dya, dxb, dyb) factor mode")
+            va = np.zeros((self.nao, self.nao), order="F")
+            vb = np.zeros((self.nao, self.nao), order="F")
+            dma = None if dma_delta is None else np.asfortranarray(
+                0.5 * (np.asarray(dma_delta, float) + np.asarray(dma_delta, float).T), float)
+            dmb = None if dmb_delta is None else np.asfortranarray(
+                0.5 * (np.asarray(dmb_delta, float) + np.asarray(dmb_delta, float).T), float)
+            check(lib().ldft_gto_fxc_apply_uks(
+                self._h, ctypes.c_int(self._KINDS[kind]), ctypes.c_double(x_scale), ctypes.c_double(c_scale),
+                ctypes.c_double(omega), _opt_ptr(dma), None, ctypes.c_int(-1), _opt_ptr(dmb), None, ctypes.c_int(-1),
+                ctypes.c_double(h), ctypes.c_int(0), _ptr(va), _ptr(vb)))
+            return np.ascontiguousarray(va), np.ascontiguousarray(vb)
+        dxaf = np.asfortranarray(dxa, float) if dxa is not None else np.zeros((self.nao, 0), order="F")
+        dyaf = dxaf if dya is None else np.asfortranarray(dya, float)
+        dxbf = np.asfortranarray(dxb, float) if dxb is not None else np.zeros((self.nao, 0), order="F")
+        dybf = dxbf if dyb is None else np.asfortranarray(dyb, float)
+        na_d, nb_d = dxaf.shape[1], dxbf.shape[1]
+        if dyaf.shape != (self.nao, na_d) or dybf.shape != (self.nao, nb_d):
+            raise ValueError("incompatible fxc_apply_uks factor shapes")
+        va = np.zeros((self.nao, na_d) if proj_right else (self.nao, self.nao), order="F")
+        vb = np.zeros((self.nao, nb_d) if proj_right else (self.nao, self.nao), order="F")
+        check(lib().ldft_gto_fxc_apply_uks(
+            self._h, ctypes.c_int(self._KINDS[kind]), ctypes.c_double(x_scale), ctypes.c_double(c_scale),
+            ctypes.c_double(omega), _opt_ptr(dxaf), _opt_ptr(dyaf), ctypes.c_int(na_d),
+            _opt_ptr(dxbf), _opt_ptr(dybf), ctypes.c_int(nb_d), ctypes.c_double(h),
+            ctypes.c_int(1 if proj_right else 0), _opt_ptr(va), _opt_ptr(vb)))
+        return np.ascontiguousarray(va), np.ascontiguousarray(vb)
+
+    def fxc_giao_uks(self, dma_delta, dmb_delta, kind="pbe", x_scale=1.0, c_scale=1.0, omega=0.0, h=1e-6):
+        """Fused single-pass GPU central-FD dV_xc^(1),x_UKS / d(Da, Db) [dma_delta, dmb_delta] -> (va, vb) (3, nao, nao)."""
+        import ctypes
+        from ._lib import check, lib
+
+        dma = None if dma_delta is None else np.asfortranarray(
+            0.5 * (np.asarray(dma_delta, float) + np.asarray(dma_delta, float).T), float)
+        dmb = None if dmb_delta is None else np.asfortranarray(
+            0.5 * (np.asarray(dmb_delta, float) + np.asarray(dmb_delta, float).T), float)
+        va = np.zeros((3, self.nao, self.nao), dtype=float)
+        vb = np.zeros((3, self.nao, self.nao), dtype=float)
+        check(lib().ldft_gto_fxc_giao_uks(
+            self._h, ctypes.c_int(self._KINDS[kind]), ctypes.c_double(x_scale), ctypes.c_double(c_scale),
+            ctypes.c_double(omega), _opt_ptr(dma), _opt_ptr(dmb), ctypes.c_double(h), _ptr(va), _ptr(vb)))
+        return np.ascontiguousarray(va.transpose(0, 2, 1)), np.ascontiguousarray(vb.transpose(0, 2, 1))

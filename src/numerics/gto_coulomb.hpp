@@ -74,9 +74,11 @@ void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const do
 // out[d][ib * sa + ia * sb + ic * sc] = d/dB_d (the derivative by the centre of the function written first).
 // The derivative by C follows from translational invariance.
 // nsmall: the first nsmall triples have l_a + l_b + l_c <= kSmallLIp and run one per thread (order_small_first).
+// omega == 0: 1/r_12; omega > 0: erf(omega * r_12)/r_12; omega < 0: erfc(|omega| * r_12)/r_12
+// via Gill & Adamson (1996) / Ahlrichs (2006) Rys modification (same as coulomb_3c).
 void coulomb_3c_ip(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                    const Triple* triples, int ntriples, double* const out[3], i64 sa, i64 sb, i64 sc, bool with_b,
-                   int nsmall = 0);
+                   int nsmall = 0, double omega = 0.0);
 
 // GPU-screened pair-loop 3c Coulomb-J contractions (zero 3c tensor storage, zero CPU triple lists, zero atomics in
 // build, warp-chunked reduction in fit). Processes pairs k in [0, njp) and aux shells c in [0, naux_sh) where

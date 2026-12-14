@@ -2158,18 +2158,18 @@ void GtoDf::giao_k_mat(const double* dm, const std::vector<double>& centres, dou
 void GtoDf::gamma_lagrangian_nmr(const double* co, int nocc, const double* co_act, int noc, const double* c_core,
                                  int ncore, const double* cv, int nv, const double* c1, const double* gam0,
                                  const double* gam1, const std::vector<double>& centres, double* l0_ai, double* l1_ai,
-                                 double* l0_ic, double* l1_ic) {
+                                 double* l0_ic, double* l1_ic, bool need_mag) {
   const int nco = orb_.ncart, ns = orb_.nsph, nau = aux_.nsph, neff = naux_eff_;
   const i64 nn = static_cast<i64>(ns) * ns;
   const i64 n_ai = static_cast<i64>(nocc) * nv;
   const i64 n_ic = static_cast<i64>(ncore) * noc;
   if (n_ai > 0) {
     dev_.zero(l0_ai, static_cast<std::size_t>(n_ai) * sizeof(double));
-    dev_.zero(l1_ai, static_cast<std::size_t>(3 * n_ai) * sizeof(double));
+    if (need_mag && l1_ai) dev_.zero(l1_ai, static_cast<std::size_t>(3 * n_ai) * sizeof(double));
   }
   if (n_ic > 0) {
     dev_.zero(l0_ic, static_cast<std::size_t>(n_ic) * sizeof(double));
-    dev_.zero(l1_ic, static_cast<std::size_t>(3 * n_ic) * sizeof(double));
+    if (need_mag && l1_ic) dev_.zero(l1_ic, static_cast<std::size_t>(3 * n_ic) * sizeof(double));
   }
   if (neff == 0 || noc <= 0 || nv <= 0 || nocc <= 0) return;
   LDFT_REQUIRE(!direct_ && !work_host_, "gto: gamma_lagrangian_nmr requires stored on-device DF");
@@ -2186,13 +2186,14 @@ void GtoDf::gamma_lagrangian_nmr(const double* co, int nocc, const double* co_ac
   const i64 n_qraw = static_cast<i64>(ns) * noc * nau;
   const i64 n_boo = static_cast<i64>(noc) * neff * nocc;
   const i64 n_h = static_cast<i64>(ns) * noc;
+  const int n_sets = need_mag ? 4 : 1;
 
   // Persistent results across Phase 1 (B unpack) and Phase 2 (single GIAO 3c integral pass)
-  double* h_all = ar.alloc_zero<double>(4 * n_h);      // [H0, H1_B[0], H1_B[1], H1_B[2]] each ns x noc
-  double* h1_giao = ar.alloc_zero<double>(3 * n_h);    // [H1_giao[0..2]] each ns x noc
-  double* b0_oo = ar.alloc_zero<double>(n_boo);        // (noc * neff) x nocc col-major
-  double* b1_oo = ar.alloc_zero<double>(3 * n_boo);    // 3 x ((noc * neff) x nocc) col-major
-  double* q0_raw = ar.alloc<double>(n_qraw);           // (ns * noc) x nau col-major
+  double* h_all = ar.alloc_zero<double>(n_sets * n_h);                 // [H0(, H1_B[0..2])] each ns x noc
+  double* h1_giao = need_mag ? ar.alloc_zero<double>(3 * n_h) : nullptr;
+  double* b0_oo = ar.alloc_zero<double>(n_boo);                        // (noc * neff) x nocc col-major
+  double* b1_oo = need_mag ? ar.alloc_zero<double>(3 * n_boo) : nullptr;
+  double* q0_raw = need_mag ? ar.alloc<double>(n_qraw) : nullptr;      // (ns * noc) x nau col-major
 
   auto c1_o = [&](int x) { return c1 + static_cast<i64>(x) * nn; };
   auto c1_c = [&](int x) { return c1 + static_cast<i64>(x) * nn; };
@@ -2213,22 +2214,24 @@ void GtoDf::gamma_lagrangian_nmr(const double* co, int nocc, const double* co_ac
     }
   };
 
-  // ---- Phase 1: Form Q0, Q1[0..2], transform Q0 -> Q0_raw, and do ONE unpack pass over B ----
+  // ---- Phase 1: Form Q0(, Q1[0..2], Q0_raw), and do ONE unpack pass over B ----
   {
     ArenaScope sc1(ar);
     double* q0 = ar.alloc<double>(n_q);
-    double* q1 = ar.alloc<double>(3 * n_q);
+    double* q1 = need_mag ? ar.alloc<double>(3 * n_q) : nullptr;
     q_gemm(cv, gam0, 1.0, 0.0, q0);
-    for (int x = 0; x < 3; ++x) {
-      q_gemm(c1_v(x), gam0, 1.0, 0.0, q1 + x * n_q);
-      q_gemm(cv, gam1 + x * n_gam, -1.0, 1.0, q1 + x * n_q);
+    if (need_mag) {
+      for (int x = 0; x < 3; ++x) {
+        q_gemm(c1_v(x), gam0, 1.0, 0.0, q1 + x * n_q);
+        q_gemm(cv, gam1 + x * n_gam, -1.0, 1.0, q1 + x * n_q);
+      }
+      // Q0_raw[(nu + ns*i), Q_raw] = sum_P Q0[(nu + ns*i), P] * W[P, Q_raw] = Q0 @ w_^T
+      nmr_df_gemm(dev_, use_direct, 'N', 'T', static_cast<int>(n_h), nau, neff, 1.0, q0, static_cast<int>(n_h), w_,
+                  nau, 0.0, q0_raw, static_cast<int>(n_h));
     }
-    // Q0_raw[(nu + ns*i), Q_raw] = sum_P Q0[(nu + ns*i), P] * W[P, Q_raw] = Q0 @ w_^T
-    nmr_df_gemm(dev_, use_direct, 'N', 'T', static_cast<int>(n_h), nau, neff, 1.0, q0, static_cast<int>(n_h), w_, nau,
-                0.0, q0_raw, static_cast<int>(n_h));
 
     const std::size_t r1 = ar.capacity() - ar.used();
-    const std::size_t per_p = static_cast<std::size_t>(2LL * nn + static_cast<i64>(ns) * (4 * noc + 2 * nocc) +
+    const std::size_t per_p = static_cast<std::size_t>(2LL * nn + static_cast<i64>(ns) * (n_sets * noc + (need_mag ? 2 : 1) * nocc) +
                                                        static_cast<i64>(noc) * nocc) *
                               sizeof(double);
     const int pstep = (nd_ >= neff)
@@ -2237,9 +2240,9 @@ void GtoDf::gamma_lagrangian_nmr(const double* co, int nocc, const double* co_ac
     const i64 ub = static_cast<i64>(ns) * pstep;
     double* u = ar.alloc<double>(ub * ns);
     double* u_mnp = ar.alloc<double>(nn * pstep);
-    double* q_blk = ar.alloc<double>(static_cast<i64>(ns) * pstep * 4 * noc);
+    double* q_blk = ar.alloc<double>(static_cast<i64>(ns) * pstep * n_sets * noc);
     double* bx_o = ar.alloc<double>(ub * nocc);
-    double* bx_c1o = ar.alloc<double>(ub * nocc);
+    double* bx_c1o = need_mag ? ar.alloc<double>(ub * nocc) : nullptr;
     double* z_oo = ar.alloc<double>(static_cast<i64>(noc) * pstep * nocc);
     const i64 n_p_noc = static_cast<i64>(noc) * neff;
 
@@ -2257,12 +2260,12 @@ void GtoDf::gamma_lagrangian_nmr(const double* co, int nocc, const double* co_ac
         const i64 n = mn / ns;
         um[idx] = uu[m + p * ns + n * rows];
       });
-      // Pack Q0 and Q1[0..2] for p in [p0, p0+pb) into q_blk[(nu + p*ns) + (ns*pb)*(i + noc*s)]
+      // Pack Q0 (and Q1[0..2] when need_mag) for p in [p0, p0+pb) into q_blk[(nu + p*ns) + (ns*pb)*(i + noc*s)]
       const double* q0p = q0;
       const double* q1p = q1;
       double* qb = q_blk;
       const i64 r_blk = static_cast<i64>(ns) * pb;
-      parallel_for(dev_, r_blk * 4 * noc, [=] __device__(i64 idx) {
+      parallel_for(dev_, r_blk * n_sets * noc, [=] __device__(i64 idx) {
         const i64 col = idx / r_blk;
         const i64 r = idx - col * r_blk;
         const i64 nu = r % ns;
@@ -2272,7 +2275,7 @@ void GtoDf::gamma_lagrangian_nmr(const double* co, int nocc, const double* co_ac
         const double* src = (s == 0) ? q0p : (q1p + (s - 1) * n_q);
         qb[idx] = src[nu + static_cast<i64>(ns) * (i + static_cast<i64>(noc) * (p0 + p))];
       });
-      nmr_df_gemm(dev_, use_direct, 'N', 'N', ns, 4 * noc, static_cast<int>(r_blk), 1.0, u_mnp, ns, q_blk,
+      nmr_df_gemm(dev_, use_direct, 'N', 'N', ns, n_sets * noc, static_cast<int>(r_blk), 1.0, u_mnp, ns, q_blk,
                   static_cast<int>(r_blk), 1.0, h_all, ns);
 
       // Term 1 B0_oo and orbital-rotation part of B1_oo reusing unpacked u
@@ -2289,25 +2292,27 @@ void GtoDf::gamma_lagrangian_nmr(const double* co, int nocc, const double* co_ac
           dst[(j + static_cast<i64>(noc) * (p0 + p)) + n_p_noc * I] = zp[idx];
         });
       }
-      for (int x = 0; x < 3; ++x) {
-        nmr_df_gemm(dev_, use_direct, 'T', 'N', noc, pb * nocc, ns, -1.0, c1_act(x), ns, bx_o, ns, 0.0, z_oo, noc);
-        nmr_df_gemm(dev_, use_direct, 'N', 'N', rows, nocc, ns, 1.0, u, rows, c1_o(x), ns, 0.0, bx_c1o, rows);
-        nmr_df_gemm(dev_, use_direct, 'T', 'N', noc, pb * nocc, ns, 1.0, co_act, ns, bx_c1o, ns, 1.0, z_oo, noc);
-        const double* zp = z_oo;
-        double* dst = b1_oo + x * n_boo;
-        parallel_for(dev_, static_cast<i64>(noc) * pb * nocc, [=] __device__(i64 idx) {
-          const i64 j = idx % noc;
-          const i64 r = idx / noc;
-          const i64 p = r % pb;
-          const i64 I = r / pb;
-          dst[(j + static_cast<i64>(noc) * (p0 + p)) + n_p_noc * I] = zp[idx];
-        });
+      if (need_mag) {
+        for (int x = 0; x < 3; ++x) {
+          nmr_df_gemm(dev_, use_direct, 'T', 'N', noc, pb * nocc, ns, -1.0, c1_act(x), ns, bx_o, ns, 0.0, z_oo, noc);
+          nmr_df_gemm(dev_, use_direct, 'N', 'N', rows, nocc, ns, 1.0, u, rows, c1_o(x), ns, 0.0, bx_c1o, rows);
+          nmr_df_gemm(dev_, use_direct, 'T', 'N', noc, pb * nocc, ns, 1.0, co_act, ns, bx_c1o, ns, 1.0, z_oo, noc);
+          const double* zp = z_oo;
+          double* dst = b1_oo + x * n_boo;
+          parallel_for(dev_, static_cast<i64>(noc) * pb * nocc, [=] __device__(i64 idx) {
+            const i64 j = idx % noc;
+            const i64 r = idx / noc;
+            const i64 p = r % pb;
+            const i64 I = r / pb;
+            dst[(j + static_cast<i64>(noc) * (p0 + p)) + n_p_noc * I] = zp[idx];
+          });
+        }
       }
     }
   }  // Q0, Q1, u, u_mnp, q_blk freed before GIAO pass!
 
   // ---- Phase 2: ONE single coulomb_3c_r pass for BOTH H1_giao[0..2] AND G^x_{P, j I} ----
-  {
+  if (need_mag) {
     ArenaScope sc2(ar);
     const char* gs_env = std::getenv("LOUPDFT_GIAO_SKIP_ONE_CENTER");
     const bool giao_skip = !(gs_env && std::string(gs_env) == "0");
@@ -2413,9 +2418,6 @@ void GtoDf::gamma_lagrangian_nmr(const double* co, int nocc, const double* co_ac
 
   // ---- Phase 3: Final MO contractions into l0_ai, l1_ai, l0_ic, l1_ic ----
   const double* h0 = h_all;
-  double* h1_plus = h_all + n_h;  // h1_plus[x] <- H1_B[x] + H1_giao[x] in place
-  parallel_for(dev_, 3 * n_h, [=] __device__(i64 i) { h1_plus[i] += h1_giao[i]; });
-
   const int n_p_noc_i = noc * neff;
   // 0th order: l0_ai (nocc x nv col-major) = -b0_oo^T @ gam0^T; l0_ai[ncore:nocc, :] += h0^T @ cv
   nmr_df_gemm(dev_, use_direct, 'T', 'T', nocc, nv, n_p_noc_i, -1.0, b0_oo, n_p_noc_i, gam0, nv, 0.0, l0_ai, nocc);
@@ -2423,6 +2425,9 @@ void GtoDf::gamma_lagrangian_nmr(const double* co, int nocc, const double* co_ac
   if (ncore > 0) {
     nmr_df_gemm(dev_, use_direct, 'T', 'N', ncore, noc, ns, -1.0, c_core, ns, h0, ns, 0.0, l0_ic, ncore);
   }
+  if (!need_mag) return;
+  double* h1_plus = h_all + n_h;  // h1_plus[x] <- H1_B[x] + H1_giao[x] in place
+  parallel_for(dev_, 3 * n_h, [=] __device__(i64 i) { h1_plus[i] += h1_giao[i]; });
   // 1st order
   for (int x = 0; x < 3; ++x) {
     double* l1a = l1_ai + x * n_ai;

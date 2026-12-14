@@ -220,6 +220,30 @@ int ldft_gto_rpa_on(ldft_gto* g, const double* co, int nocc, const double* cv, i
                     const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
                     int xring_mode, int ozaki_slices, double* ec_drpa, double* ec_xring, double* ec_os_mp2,
                     double* timings, int nranks, const int* gpus, int* layout, double* compute);
+/* TenXC v6 GPU RPA / fused low-rank AC-SOSEX & AXK (modes 9, 10) / regularized MP2 (RpaReg):
+ * reg_kind: 0=none (legacy kappa sentinel in mode 7/8), 1=kappa, 2=sigma2 (p=1), 3=sigma2 (p=2).
+ * ec_ss_mp2 (optional): canonical regularized SS-MP2 (populated in modes 7, 8, 9, 10). */
+int ldft_gto_rpa_ex2(ldft_gto* g, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
+                     const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
+                     int xring_mode, int ozaki_slices, int reg_kind, double reg_param, double* ec_drpa,
+                     double* ec_xring, double* ec_os_mp2, double* ec_ss_mp2, double* timings);
+int ldft_gto_rpa_on2(ldft_gto* g, const double* co, int nocc, const double* cv, int nvirt, const double* eps_o,
+                     const double* eps_v, const double* omegas, const double* weights, int nomega, double spin_factor,
+                     int xring_mode, int ozaki_slices, int reg_kind, double reg_param, double* ec_drpa,
+                     double* ec_xring, double* ec_os_mp2, double* ec_ss_mp2, double* timings, int nranks,
+                     const int* gpus, int* layout, double* compute);
+int ldft_gto_rpa_uks_ex2(ldft_gto* g, const double* co_a, int nocca, const double* cv_a, int nvirta,
+                         const double* eps_oa, const double* eps_va, const double* co_b, int noccb, const double* cv_b,
+                         int nvirtb, const double* eps_ob, const double* eps_vb, const double* omegas,
+                         const double* weights, int nomega, int xring_mode, int ozaki_slices, int reg_kind,
+                         double reg_param, double* ec_drpa, double* ec_xring, double* ec_os_mp2, double* ec_ss_mp2,
+                         double* timings);
+int ldft_gto_rpa_uks_on2(ldft_gto* g, const double* co_a, int nocca, const double* cv_a, int nvirta,
+                         const double* eps_oa, const double* eps_va, const double* co_b, int noccb, const double* cv_b,
+                         int nvirtb, const double* eps_ob, const double* eps_vb, const double* omegas,
+                         const double* weights, int nomega, int xring_mode, int ozaki_slices, int reg_kind,
+                         double reg_param, double* ec_drpa, double* ec_xring, double* ec_os_mp2, double* ec_ss_mp2,
+                         double* timings, int nranks, const int* gpus, int* layout, double* compute);
 /* The GIAO XC term (all XC kinds, omega = 0; 3 x nao x nao, antisymmetric; each column-major). */
 int ldft_gto_vxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, const double* x, const double* y,
                       int ncol, double* v);
@@ -361,6 +385,94 @@ int ldft_gto_fxc_apply(ldft_gto* g, int kind, double x_scale, double c_scale, do
                        const double* dy, int ncol_d, double h, int proj_right, double* v);
 int ldft_gto_fxc_giao(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* dm_delta,
                       double h, double* v);
+
+/* Extended range-separated & correlated DF nuclear gradients (uncompressed single-GPU dense DF). */
+int ldft_gto_grad_jk_ex(ldft_gto* g, const double* x, int ncol, double hyb, double j_scale, const double* p_corr,
+                        double* h_ao, double* h_aux);
+int ldft_gto_grad_jk_uks_ex(ldft_gto* g, const double* dm_tot, const double* ca, int na, const double* cb, int nb,
+                            double hyb, double j_scale, const double* pa_corr, const double* pb_corr,
+                            double* h_ao, double* h_aux);
+int ldft_gto_grad_corr(ldft_gto* g, const double* co_act, int noc, const double* cv, int nv, const double* b0_ia,
+                       const double* gam0, double* h_ao, double* h_aux);
+int ldft_gto_grad_corr_uks(ldft_gto* g, const double* co_a, int noc_a, const double* cv_a, int nv_a,
+                           const double* b0_a, const double* gam0_a, const double* co_b, int noc_b, const double* cv_b,
+                           int nv_b, const double* b0_b, const double* gam0_b, double* h_ao, double* h_aux);
+
+/* Range-separated / mGGA & fused relaxed grid XC nuclear gradients (all GtoXcKind values, omega >= 0). */
+int ldft_gto_xc_grad_rs(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* x, int ncol,
+                        int natm, const double* atoms, const int* ao_atom, const int* owner, const double* vol,
+                        const double* radii_a, double* grad, double* exc);
+int ldft_gto_xc_grad_uks_rs(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* xa,
+                            int na, const double* xb, int nb, int natm, const double* atoms, const int* ao_atom,
+                            const int* owner, const double* vol, const double* radii_a, double* grad, double* exc);
+int ldft_gto_xc_grad_relaxed(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* x,
+                             int ncol, const double* p_corr, double h, int natm, const double* atoms,
+                             const int* ao_atom, const int* owner, const double* vol, const double* radii_a,
+                             double* grad, double* exc);
+int ldft_gto_xc_grad_relaxed_uks(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* xa,
+                                 int na, const double* xb, int nb, const double* pa_corr, const double* pb_corr,
+                                 double h, int natm, const double* atoms, const int* ao_atom, const int* owner,
+                                 const double* vol, const double* radii_a, double* grad, double* exc);
+
+/* GPU 0th-order ground-state correlated densities (P0_oo, P0_vv) & 3-index Gamma0 (gto_rpa_grad.hpp). */
+int ldft_gto_drpa_grad_density(ldft_gto* g, int naux, int noc, int nv, const double* b0_ia, const double* eo_act,
+                               const double* ev, const double* omegas, const double* weights, int nomega,
+                               double* p0_oo, double* p0_vv, double* gam0);
+int ldft_gto_drpa_grad_density_uks(ldft_gto* g, int naux, int noc_a, int nv_a, const double* b0_a, const double* eo_a,
+                                   const double* ev_a, int noc_b, int nv_b, const double* b0_b, const double* eo_b,
+                                   const double* ev_b, const double* omegas, const double* weights, int nomega,
+                                   double* p0_oo_a, double* p0_vv_a, double* gam0_a, double* p0_oo_b, double* p0_vv_b,
+                                   double* gam0_b);
+int ldft_gto_mp2_grad_density(ldft_gto* g, int naux, int noc, int nv, const double* b0_ia, const double* eo_act,
+                              const double* ev, double c_os, double c_ss, int reg_mode, double reg_param,
+                              int max_tile_mb, double* p0_oo, double* p0_vv, double* gam0);
+int ldft_gto_mp2_os_ab_grad_density(ldft_gto* g, int naux, int noc_a, int nv_a, const double* b0_a, const double* eo_a,
+                                    const double* ev_a, int noc_b, int nv_b, const double* b0_b, const double* eo_b,
+                                    const double* ev_b, double c_os, int reg_mode, double reg_param, int max_tile_mb,
+                                    double* p0_oo_a, double* p0_vv_a, double* gam0_a, double* p0_oo_b, double* p0_vv_b,
+                                    double* gam0_b);
+
+/* TenXC v6 GPU correlated GIAO NMR response (exact Casida dRPA, LR-AC-SOSEX / AXK, kappa & sigma^2 MP2,
+ * UKS 2-spin response, and multi-GPU frequency-node sharding via nranks/gpus). */
+int ldft_gto_drpa_nmr_response_ex(ldft_gto* g, int naux, int noc, int nv, const double* b0_ia, const double* b1_ia,
+                                  const double* eo_act, const double* ev, const double* f1_oo, const double* f1_vv,
+                                  const double* omegas, const double* weights, int nomega, int complex_rpa_mode,
+                                  int xring_mode, int need_mag, int max_tile_mb, int nranks, const int* gpus,
+                                  int* layout, double* compute, double* p0_oo, double* p0_vv, double* gam0,
+                                  double* p1_oo, double* p1_vv, double* gam1);
+int ldft_gto_drpa_nmr_response_uks(ldft_gto* g, int naux, int noc_a, int nv_a, const double* b0_a, const double* b1_a,
+                                   const double* eo_a, const double* ev_a, const double* f1_oo_a, const double* f1_vv_a,
+                                   int noc_b, int nv_b, const double* b0_b, const double* b1_b, const double* eo_b,
+                                   const double* ev_b, const double* f1_oo_b, const double* f1_vv_b,
+                                   const double* omegas, const double* weights, int nomega, int complex_rpa_mode,
+                                   int xring_mode, int need_mag, int max_tile_mb, int nranks, const int* gpus,
+                                   int* layout, double* compute, double* p0_oo_a, double* p0_vv_a, double* gam0_a,
+                                   double* p0_oo_b, double* p0_vv_b, double* gam0_b, double* p1_oo_a, double* p1_vv_a,
+                                   double* gam1_a, double* p1_oo_b, double* p1_vv_b, double* gam1_b);
+int ldft_gto_mp2_nmr_response_ex(ldft_gto* g, int naux, int noc, int nv, const double* b0_ia, const double* b1_ia,
+                                 const double* eo_act, const double* ev, const double* f1_oo, const double* f1_vv,
+                                 double c_os, double c_ss, int reg_mode, double reg_param, int need_mag,
+                                 int max_tile_mb, double* p0_oo, double* p0_vv, double* gam0, double* p1_oo,
+                                 double* p1_vv, double* gam1);
+int ldft_gto_mp2_os_ab_nmr_response(ldft_gto* g, int naux, int noc_a, int nv_a, const double* b0_a, const double* b1_a,
+                                    const double* eo_a, const double* ev_a, const double* f1_oo_a,
+                                    const double* f1_vv_a, int noc_b, int nv_b, const double* b0_b, const double* b1_b,
+                                    const double* eo_b, const double* ev_b, const double* f1_oo_b,
+                                    const double* f1_vv_b, double c_os, int reg_mode, double reg_param, int need_mag,
+                                    int max_tile_mb, double* p0_oo_a, double* p0_vv_a, double* gam0_a, double* p0_oo_b,
+                                    double* p0_vv_b, double* gam0_b, double* p1_oo_a, double* p1_vv_a, double* gam1_a,
+                                    double* p1_oo_b, double* p1_vv_b, double* gam1_b);
+int ldft_gto_gamma_lagrangian_nmr_ex(ldft_gto* g, const double* co, int nocc, const double* co_act, int noc,
+                                     const double* c_core, int ncore, const double* cv, int nv, const double* c1,
+                                     const double* gam0, const double* gam1, const double* centres, int need_mag,
+                                     double* l0_ai, double* l1_ai, double* l0_ic, double* l1_ic);
+/* Fused single-pass GPU UKS f_xc linear response and GIAO f_xc (single-GPU and multi-GPU GtoMgpu). */
+int ldft_gto_fxc_set_ref_uks(ldft_gto* g, const double* xa0, int na0, const double* xb0, int nb0);
+int ldft_gto_fxc_apply_uks(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* dxa,
+                           const double* dya, int na_d, const double* dxb, const double* dyb, int nb_d, double h,
+                           int proj_right, double* va, double* vb);
+int ldft_gto_fxc_giao_uks(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* dma_delta,
+                          const double* dmb_delta, double h, double* va, double* vb);
 
 #ifdef __cplusplus
 }

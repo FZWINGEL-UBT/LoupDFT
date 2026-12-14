@@ -441,10 +441,14 @@ __global__ __launch_bounds__(128) void coulomb_3c_small_kernel(const Shell* shel
 // times the other two axes' I(a, b).
 constexpr int kIpPerLane = 8;
 
+// kMode: 0 = full 1/r_12, 1 = erf(omega*r_12)/r_12, 2 = erfc(|omega|*r_12)/r_12
+// (Gill & Adamson, CPL 261, 105 (1996); Ahlrichs, PCCP 8, 3072 (2006)).
+template <int kMode>
 __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_ip_kernel(const Shell* shells, const double* exps,
                                                                     const double* coefs, const double* rys,
                                                                     const Triple* triples, int ntriples, Outs outs,
-                                                                    i64 sa, i64 sb, i64 sc, bool with_b) {
+                                                                    i64 sa, i64 sb, i64 sc, bool with_b,
+                                                                    double omega2) {
   __shared__ double sh_rw[kWarps][2 * kRysMaxRoots];
   __shared__ double sh_g[kWarps][3][kG];
   __shared__ double sh_i[kWarps][3][kI];
@@ -504,70 +508,76 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_ip_kernel(const Shell*
             PC[x] = P[x] - C.center[x];
             pc2 += PC[x] * PC[x];
           }
-          const double rho = p * q / (p + q), T = rho * pc2;
-          const double pref = 2.0 * 17.493418327624862 / (p * q * sqrt(p + q)) * kab * coefs[C.prim + ic_] * fac;
-          sync32();
-          if (lane < 2 * nr) rw[lane] = rys_value(rys, nr, T, lane);
-          sync32();
-          for (int r = 0; r < nr; ++r) {
-            const double u = rw[r];
-            if (lane < 3) {
-              const int x = lane;
-              const double b00 = 0.5 * u / (p + q), b10 = 0.5 * (1.0 - rho * u / p) / p,
-                           b01 = 0.5 * (1.0 - rho * u / q) / q;
-              const double c00 = PA[x] - rho / p * u * PC[x], c00p = rho / q * u * PC[x];
-              double* g = G[x];
-              g[0] = x == 0 ? rw[nr + r] * pref : 1.0;
-              if (E >= 1) g[1] = c00 * g[0];
-              for (int e = 1; e < E; ++e) g[e + 1] = c00 * g[e] + e * b10 * g[e - 1];
-              for (int f = 0; f < lc; ++f) {
-                const double* cur = g + ldg * f;
-                const double* prv = g + ldg * (f - 1);
-                double* nxt = g + ldg * (f + 1);
-                for (int e = 0; e <= E; ++e) {
-                  double v = c00p * cur[e];
-                  if (f) v += f * b01 * prv[e];
-                  if (e) v += e * b00 * cur[e - 1];
-                  nxt[e] = v;
+          const double rho = p * q / (p + q);
+          const double pref0 = 2.0 * 17.493418327624862 / (p * q * sqrt(p + q)) * kab * coefs[C.prim + ic_] * fac;
+          for (int pass = 0; pass < (kMode == 2 ? 2 : 1); ++pass) {
+            const bool use_erf = (kMode == 1) || (kMode == 2 && pass == 1);
+            const double theta = use_erf ? (omega2 / (rho + omega2)) : 1.0;
+            const double T = (use_erf ? (rho * theta) : rho) * pc2;
+            const double pref = use_erf ? (pref0 * (kMode == 2 ? -sqrt(theta) : sqrt(theta))) : pref0;
+            sync32();
+            if (lane < 2 * nr) rw[lane] = rys_value(rys, nr, T, lane);
+            sync32();
+            for (int r = 0; r < nr; ++r) {
+              const double u = use_erf ? (rw[r] * theta) : rw[r];
+              if (lane < 3) {
+                const int x = lane;
+                const double b00 = 0.5 * u / (p + q), b10 = 0.5 * (1.0 - rho * u / p) / p,
+                             b01 = 0.5 * (1.0 - rho * u / q) / q;
+                const double c00 = PA[x] - rho / p * u * PC[x], c00p = rho / q * u * PC[x];
+                double* g = G[x];
+                g[0] = x == 0 ? rw[nr + r] * pref : 1.0;
+                if (E >= 1) g[1] = c00 * g[0];
+                for (int e = 1; e < E; ++e) g[e + 1] = c00 * g[e] + e * b10 * g[e - 1];
+                for (int f = 0; f < lc; ++f) {
+                  const double* cur = g + ldg * f;
+                  const double* prv = g + ldg * (f - 1);
+                  double* nxt = g + ldg * (f + 1);
+                  for (int e = 0; e <= E; ++e) {
+                    double v = c00p * cur[e];
+                    if (f) v += f * b01 * prv[e];
+                    if (e) v += e * b00 * cur[e - 1];
+                    nxt[e] = v;
+                  }
                 }
               }
-            }
-            sync32();
-            for (int k = lane; k < 3 * ni; k += 32) {
-              const int x = k / ni, j = k % ni;
-              const int a = j % sa1, b = (j / sa1) % (lbt + 1), f = j / sab;
-              const double* g = G[x] + ldg * f + a;
-              const double d = AB[x];
-              double s = 0.0, binom = 1.0, pwr = 1.0;
-              for (int kk = b; kk >= 0; --kk) {
-                s += binom * pwr * g[kk];
-                binom = binom * kk / (b - kk + 1);
-                pwr *= d;
+              sync32();
+              for (int k = lane; k < 3 * ni; k += 32) {
+                const int x = k / ni, j = k % ni;
+                const int a = j % sa1, b = (j / sa1) % (lbt + 1), f = j / sab;
+                const double* g = G[x] + ldg * f + a;
+                const double d = AB[x];
+                double s = 0.0, binom = 1.0, pwr = 1.0;
+                for (int kk = b; kk >= 0; --kk) {
+                  s += binom * pwr * g[kk];
+                  binom = binom * kk / (b - kk + 1);
+                  pwr *= d;
+                }
+                I[x][j] = s;
               }
-              I[x][j] = s;
-            }
-            sync32();
-            for (int s = 0; s < kIpPerLane; ++s) {
-              if (e0 + lane + 32 * s >= nel) break;
-              const int o = off[s], q = pw[s];
-              double v[3], da[3], db[3];
-              for (int x = 0; x < 3; ++x) {
-                const double* T = I[x];
-                const int i0 = (o >> (10 * x)) & 1023;
-                const int pa = (q >> (4 * x)) & 15, pb = (q >> (12 + 4 * x)) & 15;
-                const double val = T[i0], up = T[i0 + sa1];
-                v[x] = val;
-                da[x] = al2 * (up - AB[x] * val) - (pa ? pa * T[i0 - 1] : 0.0);
-                db[x] = be2 * up - (pb ? pb * T[i0 - sa1] : 0.0);
+              sync32();
+              for (int s = 0; s < kIpPerLane; ++s) {
+                if (e0 + lane + 32 * s >= nel) break;
+                const int o = off[s], q = pw[s];
+                double v[3], da[3], db[3];
+                for (int x = 0; x < 3; ++x) {
+                  const double* T = I[x];
+                  const int i0 = (o >> (10 * x)) & 1023;
+                  const int pa = (q >> (4 * x)) & 15, pb = (q >> (12 + 4 * x)) & 15;
+                  const double val = T[i0], up = T[i0 + sa1];
+                  v[x] = val;
+                  da[x] = al2 * (up - AB[x] * val) - (pa ? pa * T[i0 - 1] : 0.0);
+                  db[x] = be2 * up - (pb ? pb * T[i0 - sa1] : 0.0);
+                }
+                acc[0][s] += da[0] * v[1] * v[2];
+                acc[1][s] += v[0] * da[1] * v[2];
+                acc[2][s] += v[0] * v[1] * da[2];
+                acc[3][s] += db[0] * v[1] * v[2];
+                acc[4][s] += v[0] * db[1] * v[2];
+                acc[5][s] += v[0] * v[1] * db[2];
               }
-              acc[0][s] += da[0] * v[1] * v[2];
-              acc[1][s] += v[0] * da[1] * v[2];
-              acc[2][s] += v[0] * v[1] * da[2];
-              acc[3][s] += db[0] * v[1] * v[2];
-              acc[4][s] += v[0] * db[1] * v[2];
-              acc[5][s] += v[0] * v[1] * db[2];
+              sync32();
             }
-            sync32();
           }
         }
       }
@@ -1213,11 +1223,12 @@ __global__ __launch_bounds__(32 * kWarps) void coulomb_3c_j_build_pairs_kernel(
 }
 
 // One thread per triple for l_a + l_b + l_c <= kL (kSmallLIp = 4: at most 54 elements, 18 I entries/axis).
-template <bool kWithB, int kL>
+// kMode: 0 = full 1/r_12, 1 = erf(omega*r_12)/r_12, 2 = erfc(|omega|*r_12)/r_12.
+template <bool kWithB, int kL, int kMode>
 __global__ __launch_bounds__(128) void coulomb_3c_ip_small_kernel(const Shell* shells, const double* exps,
                                                                   const double* coefs, const double* rys,
                                                                   const Triple* triples, int ntriples, Outs outs,
-                                                                  i64 sa, i64 sb, i64 sc) {
+                                                                  i64 sa, i64 sb, i64 sc, double omega2) {
   constexpr int kE = kL + 2;  // e up to la + lb + 1 <= kL + 1
   constexpr int kF = kL + 1;  // f up to lc <= kL
   constexpr int kMaxEl = small_max_elements(kL);
@@ -1260,65 +1271,72 @@ __global__ __launch_bounds__(128) void coulomb_3c_ip_small_kernel(const Shell* s
           PC[x] = P[x] - C.center[x];
           pc2 += PC[x] * PC[x];
         }
-        const double rho = p * q / (p + q), T = rho * pc2;
-        const double pref = 2.0 * 17.493418327624862 / (p * q * sqrt(p + q)) * kab * coefs[C.prim + ic_] * fac;
-        for (int r = 0; r < kRoots; ++r) {
-          if (r >= nr) break;
-          const double u = rys_value(rys, nr, T, r), w = rys_value(rys, nr, T, nr + r);
-          const double b00 = 0.5 * u / (p + q), b10 = 0.5 * (1.0 - rho * u / p) / p,
-                       b01 = 0.5 * (1.0 - rho * u / q) / q;
-          for (int x = 0; x < 3; ++x) {
-            const double c00 = PA[x] - rho / p * u * PC[x], c00p = rho / q * u * PC[x];
-            g[0] = x == 0 ? w * pref : 1.0;
-            if (E >= 1) g[1] = c00 * g[0];
-            for (int e = 1; e < E; ++e) g[e + 1] = c00 * g[e] + e * b10 * g[e - 1];
-            for (int f = 0; f < lc; ++f)
-              for (int e = 0; e <= E; ++e) {
-                double v = c00p * g[e + kE * f];
-                if (f) v += f * b01 * g[e + kE * (f - 1)];
-                if (e) v += e * b00 * g[e - 1 + kE * f];
-                g[e + kE * (f + 1)] = v;
-              }
-            const double d = AB[x];
-            for (int f = 0; f <= lc; ++f) {
-              double* tf = g + kE * f;
-              for (int a = 0; a <= la; ++a) I[x][a + sab * f] = tf[a];
-              for (int b = 1; b <= lbt; ++b) {
-                for (int a = 0; a <= E - b; ++a) tf[a] = tf[a + 1] + d * tf[a];
-                for (int a = 0; a <= la; ++a) I[x][a + sa1 * b + sab * f] = tf[a];
-              }
-            }
-          }
-          int el = 0;
-          for (int ia_i = la; ia_i >= 0; --ia_i)
-            for (int ia_j = la - ia_i; ia_j >= 0; --ia_j) {
-              const int pa[3] = {ia_i, ia_j, la - ia_i - ia_j};
-              for (int ib_i = lb; ib_i >= 0; --ib_i)
-                for (int ib_j = lb - ib_i; ib_j >= 0; --ib_j) {
-                  const int pb[3] = {ib_i, ib_j, lb - ib_i - ib_j};
-                  for (int ic_i = lc; ic_i >= 0; --ic_i)
-                    for (int ic_j = lc - ic_i; ic_j >= 0; --ic_j, ++el) {
-                      const int pc[3] = {ic_i, ic_j, lc - ic_i - ic_j};
-                      double v[3], da[3], db[3];
-                      for (int x = 0; x < 3; ++x) {
-                        const double* Tx = I[x];
-                        const int i0 = pa[x] + sa1 * pb[x] + sab * pc[x];
-                        const double val = Tx[i0], up = Tx[i0 + sa1];
-                        v[x] = val;
-                        da[x] = al2 * (up - AB[x] * val) - (pa[x] ? pa[x] * Tx[i0 - 1] : 0.0);
-                        if (kWithB) db[x] = be2 * up - (pb[x] ? pb[x] * Tx[i0 - sa1] : 0.0);
-                      }
-                      acc[0][el] += da[0] * v[1] * v[2];
-                      acc[1][el] += v[0] * da[1] * v[2];
-                      acc[2][el] += v[0] * v[1] * da[2];
-                      if (kWithB) {
-                        acc[kNo > 3 ? 3 : 0][el] += db[0] * v[1] * v[2];
-                        acc[kNo > 4 ? 4 : 0][el] += v[0] * db[1] * v[2];
-                        acc[kNo > 5 ? 5 : 0][el] += v[0] * v[1] * db[2];
-                      }
-                    }
+        const double rho = p * q / (p + q);
+        const double pref0 = 2.0 * 17.493418327624862 / (p * q * sqrt(p + q)) * kab * coefs[C.prim + ic_] * fac;
+        for (int pass = 0; pass < (kMode == 2 ? 2 : 1); ++pass) {
+          const bool use_erf = (kMode == 1) || (kMode == 2 && pass == 1);
+          const double theta = use_erf ? (omega2 / (rho + omega2)) : 1.0;
+          const double T = (use_erf ? (rho * theta) : rho) * pc2;
+          const double pref = use_erf ? (pref0 * (kMode == 2 ? -sqrt(theta) : sqrt(theta))) : pref0;
+          for (int r = 0; r < kRoots; ++r) {
+            if (r >= nr) break;
+            const double u_raw = rys_value(rys, nr, T, r), w = rys_value(rys, nr, T, nr + r);
+            const double u = use_erf ? (u_raw * theta) : u_raw;
+            const double b00 = 0.5 * u / (p + q), b10 = 0.5 * (1.0 - rho * u / p) / p,
+                         b01 = 0.5 * (1.0 - rho * u / q) / q;
+            for (int x = 0; x < 3; ++x) {
+              const double c00 = PA[x] - rho / p * u * PC[x], c00p = rho / q * u * PC[x];
+              g[0] = x == 0 ? w * pref : 1.0;
+              if (E >= 1) g[1] = c00 * g[0];
+              for (int e = 1; e < E; ++e) g[e + 1] = c00 * g[e] + e * b10 * g[e - 1];
+              for (int f = 0; f < lc; ++f)
+                for (int e = 0; e <= E; ++e) {
+                  double v = c00p * g[e + kE * f];
+                  if (f) v += f * b01 * g[e + kE * (f - 1)];
+                  if (e) v += e * b00 * g[e - 1 + kE * f];
+                  g[e + kE * (f + 1)] = v;
                 }
+              const double d = AB[x];
+              for (int f = 0; f <= lc; ++f) {
+                double* tf = g + kE * f;
+                for (int a = 0; a <= la; ++a) I[x][a + sab * f] = tf[a];
+                for (int b = 1; b <= lbt; ++b) {
+                  for (int a = 0; a <= E - b; ++a) tf[a] = tf[a + 1] + d * tf[a];
+                  for (int a = 0; a <= la; ++a) I[x][a + sa1 * b + sab * f] = tf[a];
+                }
+              }
             }
+            int el = 0;
+            for (int ia_i = la; ia_i >= 0; --ia_i)
+              for (int ia_j = la - ia_i; ia_j >= 0; --ia_j) {
+                const int pa[3] = {ia_i, ia_j, la - ia_i - ia_j};
+                for (int ib_i = lb; ib_i >= 0; --ib_i)
+                  for (int ib_j = lb - ib_i; ib_j >= 0; --ib_j) {
+                    const int pb[3] = {ib_i, ib_j, lb - ib_i - ib_j};
+                    for (int ic_i = lc; ic_i >= 0; --ic_i)
+                      for (int ic_j = lc - ic_i; ic_j >= 0; --ic_j, ++el) {
+                        const int pc[3] = {ic_i, ic_j, lc - ic_i - ic_j};
+                        double v[3], da[3], db[3];
+                        for (int x = 0; x < 3; ++x) {
+                          const double* Tx = I[x];
+                          const int i0 = pa[x] + sa1 * pb[x] + sab * pc[x];
+                          const double val = Tx[i0], up = Tx[i0 + sa1];
+                          v[x] = val;
+                          da[x] = al2 * (up - AB[x] * val) - (pa[x] ? pa[x] * Tx[i0 - 1] : 0.0);
+                          if (kWithB) db[x] = be2 * up - (pb[x] ? pb[x] * Tx[i0 - sa1] : 0.0);
+                        }
+                        acc[0][el] += da[0] * v[1] * v[2];
+                        acc[1][el] += v[0] * da[1] * v[2];
+                        acc[2][el] += v[0] * v[1] * da[2];
+                        if (kWithB) {
+                          acc[kNo > 3 ? 3 : 0][el] += db[0] * v[1] * v[2];
+                          acc[kNo > 4 ? 4 : 0][el] += v[0] * db[1] * v[2];
+                          acc[kNo > 5 ? 5 : 0][el] += v[0] * v[1] * db[2];
+                        }
+                      }
+                  }
+              }
+          }
         }
       }
     }
@@ -1334,28 +1352,41 @@ __global__ __launch_bounds__(128) void coulomb_3c_ip_small_kernel(const Shell* s
       }
 }
 
-}  // namespace
-
-void coulomb_3c_ip(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
-                   const Triple* triples, int ntriples, double* const out[3], i64 sa, i64 sb, i64 sc, bool with_b,
-                   int nsmall) {
-  if (ntriples <= 0) return;
-  Outs o{{out[0], out[1], out[2]}};
+template <int kMode>
+void launch_coulomb_3c_ip(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
+                          const Triple* triples, int ntriples, Outs o, i64 sa, i64 sb, i64 sc, bool with_b, int nsmall,
+                          double omega2) {
   if (nsmall > 0) {
     if (with_b)
-      coulomb_3c_ip_small_kernel<true, kSmallLIp><<<(nsmall + 127) / 128, 128, 0, dev.stream()>>>(
-          shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc);
+      coulomb_3c_ip_small_kernel<true, kSmallLIp, kMode><<<(nsmall + 127) / 128, 128, 0, dev.stream()>>>(
+          shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc, omega2);
     else
-      coulomb_3c_ip_small_kernel<false, kSmallLIp><<<(nsmall + 127) / 128, 128, 0, dev.stream()>>>(
-          shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc);
+      coulomb_3c_ip_small_kernel<false, kSmallLIp, kMode><<<(nsmall + 127) / 128, 128, 0, dev.stream()>>>(
+          shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc, omega2);
     LDFT_CUDA(gpuGetLastError());
   }
   const int rest = ntriples - nsmall;
   if (rest <= 0) return;
   const int blocks = (rest + kWarps - 1) / kWarps;
-  coulomb_3c_ip_kernel<<<blocks, 32 * kWarps, 0, dev.stream()>>>(shells, exps, coefs, rys, triples + nsmall, rest, o, sa,
-                                                                 sb, sc, with_b);
+  coulomb_3c_ip_kernel<kMode><<<blocks, 32 * kWarps, 0, dev.stream()>>>(shells, exps, coefs, rys, triples + nsmall,
+                                                                        rest, o, sa, sb, sc, with_b, omega2);
   LDFT_CUDA(gpuGetLastError());
+}
+
+}  // namespace
+
+void coulomb_3c_ip(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
+                   const Triple* triples, int ntriples, double* const out[3], i64 sa, i64 sb, i64 sc, bool with_b,
+                   int nsmall, double omega) {
+  if (ntriples <= 0) return;
+  Outs o{{out[0], out[1], out[2]}};
+  const double omega2 = omega * omega;
+  if (omega == 0.0)
+    launch_coulomb_3c_ip<0>(dev, shells, exps, coefs, rys, triples, ntriples, o, sa, sb, sc, with_b, nsmall, 0.0);
+  else if (omega > 0.0)
+    launch_coulomb_3c_ip<1>(dev, shells, exps, coefs, rys, triples, ntriples, o, sa, sb, sc, with_b, nsmall, omega2);
+  else
+    launch_coulomb_3c_ip<2>(dev, shells, exps, coefs, rys, triples, ntriples, o, sa, sb, sc, with_b, nsmall, omega2);
 }
 
 int order_small_first(std::vector<Triple>& triples, const std::vector<Shell>& shells, int lmax) {

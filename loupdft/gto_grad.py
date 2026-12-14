@@ -1,10 +1,11 @@
 """Analytic nuclear gradients of the native Gaussian engine (PLAN.md section 16).
 
-The exact derivative of the energy NativeRKS minimises: the one-electron terms (kinetic, nuclear attraction,
-ECP, the energy-weighted density against the overlap derivative) and the nuclear repulsion from PySCF / libcint
-on the host; the density-fitted J and K (the derivative three-centre integrals by Rys quadrature and the metric
-derivative, on the GPU: GtoDf::grad_jk) and the grid XC energy with its points moving with their atoms and the
-Becke weights' response (GtoGrid::xc_grad). Hartree / Bohr."""
+The exact derivative of the energy NativeRKS / NativeUKS minimises: the one-electron terms (kinetic, nuclear
+attraction, ECP, the energy-weighted density against the overlap derivative) and the nuclear repulsion from
+PySCF / libcint on the host; the density-fitted J and K (the derivative three-centre integrals by Rys
+quadrature and the metric derivative, on the GPU: GtoDf::grad_jk / grad_jk_uks, including range-separated
+omega != 0); and the grid XC energy (LDA, GGA, meta-GGA r2SCAN, and short-range functionals) with its points
+moving with their atoms and the Becke weights' response (GtoGrid::xc_grad / xc_grad_uks). Hartree / Bohr."""
 
 import time
 
@@ -32,12 +33,26 @@ def _atom_of(mol):
     return out
 
 
-def nuc_grad(mf, timings=None, return_mm=False):
-    """dE/dR (natm, 3), Hartree / Bohr, of a converged NativeRKS or NativeUKS (with optional solvent/embedding).
-    If return_mm is True, returns (g_qm, g_mm) where g_mm is the embedding MM-site gradient (or None)."""
+def _one_electron_and_nuc_grad(mol, dm, dme):
+    """Host 1e (kinetic, nuclear attraction, ECP), overlap energy-weighted density, and nuclear repulsion gradient."""
     from pyscf import scf
     from pyscf.grad import rhf as rhf_grad
 
+    gobj = rhf_grad.Gradients(scf.RHF(mol))
+    hcore_deriv = gobj.hcore_generator(mol)
+    s1 = gobj.get_ovlp(mol)
+    de = np.zeros((mol.natm, 3), dtype=float)
+    for ia, (_, _, p0, p1) in enumerate(mol.aoslice_by_atom()):
+        de[ia] += np.einsum("xij,ij->x", hcore_deriv(ia), dm)
+        de[ia] -= 2.0 * np.einsum("xij,ij->x", s1[:, p0:p1], dme[p0:p1])
+    de += rhf_grad.grad_nuc(mol)
+    return de
+
+
+def nuc_grad(mf, timings=None, return_mm=False):
+    """dE/dR (natm, 3), Hartree / Bohr, of a converged NativeRKS or NativeUKS (with optional solvent/embedding).
+    Supports HF, LDA, PBE, PBE0, r2SCAN, r2SCAN0, r2SCAN50 (and range-separated fits with omega != 0).
+    If return_mm is True, returns (g_qm, g_mm) where g_mm is the embedding MM-site gradient (or None)."""
     if len(mf.fit.gpus) > 1 or mf.fit.fit_method != "dense" or mf.k_method == "cosx" or mf.k_local:
         raise NotImplementedError("analytic nuclear gradients require single-GPU dense DF, not COSX or local K")
     if mf.neural_xc_hook is not None:
@@ -66,31 +81,35 @@ def nuc_grad(mf, timings=None, return_mm=False):
         x = c[:, sel] * np.sqrt(occ[sel])
         dm = x @ x.T
         dme = (c[:, sel] * (occ[sel] * e[sel])) @ c[:, sel].T
-    gobj = rhf_grad.Gradients(scf.RHF(mol))
-    hcore_deriv = gobj.hcore_generator(mol)
-    s1 = gobj.get_ovlp(mol)
-    de = np.zeros((mol.natm, 3))
-    for ia, (_, _, p0, p1) in enumerate(mol.aoslice_by_atom()):
-        de[ia] += np.einsum("xij,ij->x", hcore_deriv(ia), dm)
-        de[ia] -= 2.0 * np.einsum("xij,ij->x", s1[:, p0:p1], dme[p0:p1])
-    de += rhf_grad.grad_nuc(mol)
+    de = _one_electron_and_nuc_grad(mol, dm, dme)
     t1 = time.perf_counter()
+    ao_atom = _atom_of(mol)
     if is_uks:
         ho, ha = mf.fit.grad_jk_uks(ca, cb, mf.hyb, dm_tot=dm)
     else:
         ho, ha = mf.fit.grad_jk(x, mf.hyb)
-    np.add.at(de, _atom_of(mol), ho)
+    np.add.at(de, ao_atom, ho)
     np.add.at(de, _atom_of(mf.auxmol), ha)
+    fit_lr = getattr(mf, "fit_lr", None)
+    w_klr = float(getattr(mf, "w_klr", 0.0))
+    if fit_lr is not None and w_klr != 0.0:
+        if is_uks:
+            ho_lr, ha_lr = fit_lr.grad_jk_uks(ca, cb, w_klr, dm_tot=None, j_scale=0.0)
+        else:
+            ho_lr, ha_lr = fit_lr.grad_jk(x, w_klr, j_scale=0.0)
+        np.add.at(de, ao_atom, ho_lr)
+        np.add.at(de, _atom_of(getattr(mf, "auxmol_lr", mf.auxmol)), ha_lr)
     t2 = time.perf_counter()
     if mf.kind is not None:
         g = mf.grids
         mf._use_grid(g)
+        omega = float(getattr(mf, "omega", 0.0))
         if is_uks:
-            exc, gxc = mf.fit.xc_grad_uks(ca, cb, mf.kind, mf.x_scale, mf.c_scale, mol.atom_coords(), _atom_of(mol),
-                                          g.atm_idx, g.quadrature_weights, becke_radii_table(g))
+            exc, gxc = mf.fit.xc_grad_uks(ca, cb, mf.kind, mf.x_scale, mf.c_scale, mol.atom_coords(), ao_atom,
+                                          g.atm_idx, g.quadrature_weights, becke_radii_table(g), omega=omega)
         else:
-            exc, gxc = mf.fit.xc_grad(x, mf.kind, mf.x_scale, mf.c_scale, mol.atom_coords(), _atom_of(mol), g.atm_idx,
-                                      g.quadrature_weights, becke_radii_table(g))
+            exc, gxc = mf.fit.xc_grad(x, mf.kind, mf.x_scale, mf.c_scale, mol.atom_coords(), ao_atom, g.atm_idx,
+                                      g.quadrature_weights, becke_radii_table(g), omega=omega)
         de += gxc
         mf.exc_grad_grid = exc
     t3 = time.perf_counter()

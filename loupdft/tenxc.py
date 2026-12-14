@@ -68,7 +68,7 @@ def imaginary_freq_quadrature(nomega: int = 24, delta_min: float = 0.1, delta_ma
 
 
 def compute_rse_closed_shell(f_target: np.ndarray, c: np.ndarray, nocc: int,
-                             return_orbitals: bool = False):
+                             return_orbitals: bool = False, rse_mode: str = "pt2"):
     """Semi-canonical rSE (2nd-order Perturbative, Ren et al. PRL 106, 153003 (2011)) and resummed
     rSE(inf) (full eigenvalue difference of F_target, Ren et al. PRB 88, 035120 (2013), Eq. 26)
     for closed-shell orbitals c (nao x nao, S-orthonormal).
@@ -86,30 +86,31 @@ def compute_rse_closed_shell(f_target: np.ndarray, c: np.ndarray, nocc: int,
 
     eo, uo = np.linalg.eigh(0.5 * (f_oo + f_oo.T))
     ev, uv = np.linalg.eigh(0.5 * (f_vv + f_vv.T))
-    if ev[0] - eo[-1] <= 1e-14:
-        raise ValueError("rSE requires a positive semicanonical target gap")
-    f_ov_sc = uo.T @ f_ov @ uv
-
-    # 2nd-order semi-canonical rSE: 2 * sum_{ia} |f_{ia}|^2 / (eps_i - eps_a)
-    denom = eo[:, None] - ev[None, :]
-    e_rse_pt2 = float(2.0 * np.sum((f_ov_sc * f_ov_sc) / denom))
-
-    # Full resummed rSE(inf): 2 * (sum_{i=1..nocc} eig(F_target)_i - sum_i eo_i)
+    # Full resummed rSE(inf): 2 * (sum_{i=1..nocc} eig(F_target)_i - sum_i eo_i) — finite even at gap inversion
     eig_full = np.linalg.eigvalsh(0.5 * (f_mo + f_mo.T))
     e_rse_resum = float(2.0 * (np.sum(eig_full[:nocc]) - np.sum(eo)))
+    if ev[0] - eo[-1] <= 1e-14:
+        if rse_mode != "resum":
+            raise ValueError("rSE requires a positive semicanonical target gap")
+        e_rse_pt2 = float("nan")
+    else:
+        f_ov_sc = uo.T @ f_ov @ uv
+        # 2nd-order semi-canonical rSE: 2 * sum_{ia} |f_{ia}|^2 / (eps_i - eps_a)
+        denom = eo[:, None] - ev[None, :]
+        e_rse_pt2 = float(2.0 * np.sum((f_ov_sc * f_ov_sc) / denom))
     if return_orbitals:
         return e_rse_pt2, e_rse_resum, c[:, :nocc] @ uo, c[:, nocc:] @ uv, eo, ev
     return e_rse_pt2, e_rse_resum
 
 
 def compute_rse_spin(f_target: np.ndarray, c: np.ndarray, nocc: int,
-                     return_orbitals: bool = False):
+                     return_orbitals: bool = False, rse_mode: str = "pt2"):
     """Same as compute_rse_closed_shell for a single spin channel (factor 1 instead of 2)."""
     if nocc <= 0 or nocc >= c.shape[1]:
         if return_orbitals:
             return 0.0, 0.0, c[:, :nocc], c[:, nocc:], np.zeros(nocc), np.zeros(c.shape[1] - nocc)
         return 0.0, 0.0
-    res = compute_rse_closed_shell(f_target, c, nocc, return_orbitals=return_orbitals)
+    res = compute_rse_closed_shell(f_target, c, nocc, return_orbitals=return_orbitals, rse_mode=rse_mode)
     if return_orbitals:
         return 0.5 * res[0], 0.5 * res[1], res[2], res[3], res[4], res[5]
     return 0.5 * res[0], 0.5 * res[1]
@@ -359,9 +360,11 @@ class TenXC:
     _RIFIT_BASES = frozenset(_RIFIT_MAP)
 
     @classmethod
-    def v4(cls, mol, *, kappa: float = 0.0, c_sr_ss: float | None = None,
+    def v4(cls, mol, *, kappa: float = 0.0, sigma2: float = 0.0, reg_mode: str = "auto",
+           c_sr_ss: float | None = None,
            vv10_scale: float | None = None, auxbasis_corr="auto",
            xring: str | None = None, sr_corr: str | None = None,
+           lr_compress: float | None = None, nomega: int | None = None,
            rpa_f32: bool = True, coarse_grid_level: int | None = 0,
            single_switch: float | None = 3.0e-5, conv_tol: float = 1.0e-9,
            conv_tol_grad: float | None = None, max_cycle: int = 80,
@@ -369,7 +372,7 @@ class TenXC:
            scf_solver: str = "auto", warm_start: str = "auto",
            stability_check: str | bool = "auto", solvent=None, embedding=None,
            auxbasis=None, grid_level: int | None = None,
-           verbose: bool = False, response_gpus=None):
+           verbose: bool = False, gpus=None, response_gpus=None):
         """Validated TenXC v4 molecular preset (closed-shell, open-shell UKS/ROKS, and 3d-TM).
 
         Uses exact-constraint ITYH short-range r²SCAN exchange (sr_x="r2scan_ityh", omega=0.42),
@@ -407,17 +410,92 @@ class TenXC:
             kw["xring"] = str(xring)
         if sr_corr is not None:
             kw["sr_corr"] = str(sr_corr)
+        if lr_compress is not None:
+            kw["lr_compress"] = float(lr_compress)
+        if nomega is not None:
+            kw["nomega"] = int(nomega)
         if auxbasis_corr == "auto":
             bname = mol.basis.lower() if isinstance(mol.basis, str) else ""
             kw["auxbasis_corr"] = cls._RIFIT_MAP.get(bname)
         else:
             kw["auxbasis_corr"] = auxbasis_corr
         return cls(
-            mol, **kw, kappa=kappa, rpa_f32=rpa_f32, coarse_grid_level=coarse_grid_level,
+            mol, **kw, kappa=kappa, sigma2=sigma2, reg_mode=reg_mode, rpa_f32=rpa_f32,
+            coarse_grid_level=coarse_grid_level,
             single_switch=single_switch, conv_tol=conv_tol, conv_tol_grad=conv_tol_grad,
             max_cycle=max_cycle, unrestricted=unrestricted, restricted_open=restricted_open,
             scf_solver=scf_solver, warm_start=warm_start, stability_check=stability_check,
-            solvent=solvent, embedding=embedding, verbose=verbose, response_gpus=response_gpus,
+            solvent=solvent, embedding=embedding, verbose=verbose, gpus=gpus, response_gpus=response_gpus,
+        )
+
+    _V6_DEFAULTS = dict(
+        omega=0.42, a_lr_scf=1.0, a_sr_scf=0.5, a_sr=0.5, sr_x="r2scan_ityh", sr_corr="sosex",
+        c_sr_scale=0.5, c_sr_os=0.50, c_sr_ss=0.25, sr_mp2_mode="sr_cross", mp2_exact=True,
+        sigma2=4.0, reg_mode="sigma2_p1", kappa=0.0,
+        corr_orbitals="scf", rse_mode="resum", frozen_core=True,
+        lr_compress=1.0e-6, lr_prune=0.0, lindep_lr=1.0e-9,
+        auxbasis="def2-universal-jkfit", grid_level=3, nomega=20, xring="sosex",
+        vv10_scale=0.0, vv10_b=15.0, vv10_c=0.0093, vv10_grid_level=1,
+    )
+
+    @classmethod
+    def v6(cls, mol, *, sigma2: float | None = None, kappa: float = 0.0, reg_mode: str = "auto",
+           c_sr_os: float | None = None, c_sr_ss: float | None = None,
+           vv10_scale: float | None = None, auxbasis_corr="auto",
+           xring: str | None = None, sr_corr: str | None = None, rse_mode: str | None = None,
+           lr_compress: float | None = None, nomega: int | None = None,
+           rpa_f32: bool = True, coarse_grid_level: int | None = 0,
+           single_switch: float | None = 3.0e-5, conv_tol: float = 1.0e-9,
+           conv_tol_grad: float | None = None, max_cycle: int = 80,
+           unrestricted: bool | None = None, restricted_open: bool = False,
+           scf_solver: str = "auto", warm_start: str = "auto",
+           stability_check: str | bool = "auto", solvent=None, embedding=None,
+           auxbasis=None, grid_level: int | None = None,
+           verbose: bool = False, gpus=None, response_gpus=None):
+        """TenXC v6 molecular preset: unified beyond-dRPA (LR-AC-SOSEX + non-negative eta_SOSEX),
+        sigma^2-regularized SR-MP2 (Shee et al., JPCL 12, 12084 (2021)), resummed rSE(inf)
+        (Ren et al., PRB 88, 035120 (2013)), and fused low-rank GPU correlation."""
+        kw = dict(cls._V6_DEFAULTS)
+        if sigma2 is not None:
+            kw["sigma2"] = float(sigma2)
+        elif kappa > 0.0 and reg_mode == "auto":
+            kw["sigma2"] = 0.0
+        kw["kappa"] = float(kappa)
+        if reg_mode != "auto":
+            kw["reg_mode"] = str(reg_mode)
+        elif kw["kappa"] > 0.0:
+            kw["reg_mode"] = "kappa"
+        if c_sr_os is not None:
+            kw["c_sr_os"] = float(c_sr_os)
+        if c_sr_ss is not None:
+            kw["c_sr_ss"] = float(c_sr_ss)
+        if vv10_scale is not None:
+            kw["vv10_scale"] = float(vv10_scale)
+        if auxbasis is not None:
+            kw["auxbasis"] = auxbasis
+        if grid_level is not None:
+            kw["grid_level"] = int(grid_level)
+        if xring is not None:
+            kw["xring"] = str(xring)
+        if sr_corr is not None:
+            kw["sr_corr"] = str(sr_corr)
+        if rse_mode is not None:
+            kw["rse_mode"] = str(rse_mode)
+        if lr_compress is not None:
+            kw["lr_compress"] = float(lr_compress)
+        if nomega is not None:
+            kw["nomega"] = int(nomega)
+        if auxbasis_corr == "auto":
+            bname = mol.basis.lower() if isinstance(mol.basis, str) else ""
+            kw["auxbasis_corr"] = cls._RIFIT_MAP.get(bname)
+        else:
+            kw["auxbasis_corr"] = auxbasis_corr
+        return cls(
+            mol, **kw, rpa_f32=rpa_f32, coarse_grid_level=coarse_grid_level,
+            single_switch=single_switch, conv_tol=conv_tol, conv_tol_grad=conv_tol_grad,
+            max_cycle=max_cycle, unrestricted=unrestricted, restricted_open=restricted_open,
+            scf_solver=scf_solver, warm_start=warm_start, stability_check=stability_check,
+            solvent=solvent, embedding=embedding, verbose=verbose, gpus=gpus, response_gpus=response_gpus,
         )
 
     @classmethod
@@ -450,7 +528,8 @@ class TenXC:
     def __init__(self, mol, omega: float = 0.42, a_lr_scf: float = 1.0, sr_corr: str = "drpa",
                  sr_x: str = "chg", a_sr: float = 0.0, a_sr_scf: float | None = None,
                  c_sr_scale: float = 1.0, c_sr_os: float = 0.0, c_sr_ss: float = 0.0, sr_mp2_mode: str = "sr",
-                 kappa: float = 0.0, n_laplace: int = 10, mp2_exact: bool = False,
+                 kappa: float = 0.0, sigma2: float = 0.0, reg_mode: str = "auto",
+                 n_laplace: int = 10, mp2_exact: bool = False,
                  frozen_core: bool = False, ncore: int | None = None,
                  lr_compress: float = 0.0, lr_prune: float = 0.0, rpa_ozaki_slices: int = 0,
                  rpa_f32: bool = False,
@@ -466,11 +545,13 @@ class TenXC:
                  max_stability_follow: int = 5,
                  vv10_scale: float = 0.0, vv10_b: float = 6.0, vv10_c: float = 0.0093, vv10_grid_level: int = 1,
                  lindep_lr: float = 1e-9, neural_xc_hook=None, solvent=None, embedding=None,
-                 verbose: bool = False, *, response_gpus=None):
-        if sr_corr not in ("drpa", "sr_pbe"):
-            raise ValueError(f"sr_corr must be 'drpa' or 'sr_pbe', got {sr_corr}")
+                 verbose: bool = False, *, gpus=None, response_gpus=None):
+        if sr_corr not in ("drpa", "sr_pbe", "sosex", "axk", "drpa_damp"):
+            raise ValueError(f"sr_corr must be one of ('drpa', 'sr_pbe', 'sosex', 'axk', 'drpa_damp'), got {sr_corr}")
         if sr_x not in ("chg", "hjs", "r2scan", "r2scan_ityh"):
             raise ValueError(f"sr_x must be 'chg', 'hjs', 'r2scan', or 'r2scan_ityh', got {sr_x}")
+        if sr_corr in ("sosex", "axk", "drpa_damp") and sr_x != "r2scan_ityh":
+            raise ValueError(f"sr_corr='{sr_corr}' requires sr_x='r2scan_ityh', got sr_x='{sr_x}'")
         if sr_mp2_mode not in ("sr", "sr_cross"):
             raise ValueError(f"sr_mp2_mode must be 'sr' or 'sr_cross', got {sr_mp2_mode}")
         if xring not in self._XRING_MODES:
@@ -479,6 +560,8 @@ class TenXC:
             raise ValueError(f"corr_orbitals must be 'scf' or 'semicanonical', got {corr_orbitals}")
         if rse_mode not in ("pt2", "resum"):
             raise ValueError(f"rse_mode must be 'pt2' or 'resum', got {rse_mode}")
+        if reg_mode not in ("auto", "none", "kappa", "sigma2_p1", "sigma2_p2"):
+            raise ValueError(f"reg_mode must be one of ('auto', 'none', 'kappa', 'sigma2_p1', 'sigma2_p2'), got {reg_mode}")
         if scf_solver not in ("auto", "diis", "newton"):
             raise ValueError(f"scf_solver must be 'auto', 'diis', or 'newton', got {scf_solver}")
         if warm_start not in ("auto", "semilocal", "none"):
@@ -504,8 +587,29 @@ class TenXC:
         self.c_sr_ss = float(c_sr_ss)
         self.sr_mp2_mode = sr_mp2_mode
         self.kappa = float(kappa)
+        self.sigma2 = float(sigma2)
+        self.reg_mode = str(reg_mode)
+        if self.kappa < 0.0 or self.sigma2 < 0.0:
+            raise ValueError("kappa and sigma2 must be non-negative")
+        if self.kappa > 0.0 and self.sigma2 > 0.0:
+            raise ValueError("cannot specify both kappa > 0 and sigma2 > 0 simultaneously")
+        if self.reg_mode == "auto":
+            if self.sigma2 > 0.0:
+                self._reg_kind, self._reg_param = 2, self.sigma2
+            elif self.kappa > 0.0:
+                self._reg_kind, self._reg_param = 1, self.kappa
+            else:
+                self._reg_kind, self._reg_param = 0, 0.0
+        elif self.reg_mode == "none":
+            self._reg_kind, self._reg_param = 0, 0.0
+        elif self.reg_mode == "kappa":
+            self._reg_kind, self._reg_param = (1, self.kappa) if self.kappa > 0.0 else (0, 0.0)
+        elif self.reg_mode == "sigma2_p1":
+            self._reg_kind, self._reg_param = (2, self.sigma2) if self.sigma2 > 0.0 else (0, 0.0)
+        else:
+            self._reg_kind, self._reg_param = (3, self.sigma2) if self.sigma2 > 0.0 else (0, 0.0)
         self.n_laplace = int(n_laplace)
-        self.mp2_exact = bool(mp2_exact or (self.c_sr_ss != 0.0))
+        self.mp2_exact = bool(mp2_exact or (self.c_sr_ss != 0.0) or (self._reg_kind in (2, 3)))
         self.frozen_core = bool(frozen_core)
         self.ncore = None if ncore is None else int(ncore)
         self.lr_compress = float(lr_compress)
@@ -515,7 +619,13 @@ class TenXC:
         if sr_x == "r2scan":
             self.sr_kind = "sr_r2scan_drpa" if sr_corr == "drpa" else "sr_r2scan"
         elif sr_x == "r2scan_ityh":
-            self.sr_kind = "sr_r2scan_ityh_drpa" if sr_corr == "drpa" else "sr_r2scan_ityh"
+            self.sr_kind = {
+                "drpa": "sr_r2scan_ityh_drpa",
+                "sr_pbe": "sr_r2scan_ityh",
+                "sosex": "sr_r2scan_ityh_sosex",
+                "axk": "sr_r2scan_ityh_axk",
+                "drpa_damp": "sr_r2scan_ityh_drpa_damp",
+            }[sr_corr]
         elif sr_x == "hjs":
             self.sr_kind = "sr_hjs_drpa" if sr_corr == "drpa" else "sr_hjs"
         else:
@@ -557,6 +667,12 @@ class TenXC:
         self.s2 = 0.0
         self.s2_ideal = 0.0
 
+        self.gpus = None
+        if gpus is not None:
+            from .gto_mgpu import parse_gpus
+            self.gpus = tuple(parse_gpus(gpus))
+            if response_gpus is None and len(self.gpus) > 1:
+                response_gpus = self.gpus
         self.response_gpus = None
         self.response_layout = {}
         if response_gpus is not None:
@@ -565,10 +681,8 @@ class TenXC:
             self.response_gpus = tuple(parse_gpus(response_gpus))
             if not 1 <= len(self.response_gpus) <= min(1024, self.nomega):
                 raise ValueError("response_gpus requires at least one frequency node per rank and 1..1024 ranks")
-            if self.xring != "none" or self.mp2_exact:
-                raise ValueError("response_gpus does not support exchange rings or canonical OS+SS MP2")
-            if self.rpa_ozaki_slices and (self.rpa_f32 or len(self.response_gpus) > 1):
-                raise ValueError("custom Ozaki slices require a single FP64 response rank")
+            if self.rpa_ozaki_slices and self.rpa_f32:
+                raise ValueError("cannot specify both custom Ozaki slices and rpa_f32=True")
         self._kref = self._kref_j = self._vref = None
         self._kref_pending = self._kref_j_pending = self._vref_pending = False
         self._kref_uks = self._vref_uks = None
@@ -658,6 +772,8 @@ class TenXC:
 
     @property
     def _fit_gpus(self):
+        if self.gpus is not None and len(self.gpus) > 0:
+            return self.gpus
         return self.response_gpus[:1] if self.response_gpus is not None else ()
 
     def _build_lr(self):
@@ -776,6 +892,18 @@ class TenXC:
         cur = True if current_response is None else bool(current_response)
         return pnmr_shielding(self, temperature=temperature, g_tensor=g_tensor, isotopes=isotopes,
                               current_response=cur, **giao_kwargs)
+
+    def nuc_grad_scf(self, timings=None, return_mm: bool = False):
+        """Tier-1 exact analytic GPU nuclear gradient (natm, 3) Ha/Bohr of TenXC GKS-SCF energy `self.e_scf`."""
+        from .tenxc_grad import nuc_grad_scf
+        return nuc_grad_scf(self, timings=timings, return_mm=return_mm)
+
+    def nuc_grad(self, *, correlated: bool = True, **kwargs):
+        """Exact analytic GPU nuclear gradient (natm, 3) Ha/Bohr of TenXC (Tier-1 SCF or Tier-2 correlated)."""
+        if not correlated:
+            return self.nuc_grad_scf(**kwargs)
+        from .tenxc_grad import nuc_grad_correlated
+        return nuc_grad_correlated(self, **kwargs)
 
     def _lr_sl_exchange(self, factors):
         # CAM: (1-a_sr) X_sr + (1-a_lr) (X_full-X_sr), independent of the SR fraction.
@@ -2552,9 +2680,10 @@ class TenXC:
             t_rse0 = time.perf_counter()
             if self.corr_orbitals == "semicanonical":
                 self.e_c_rse, self.e_c_rse_resum, co, cv, eo, ev = compute_rse_spin(
-                    f_rsh, self.mo_coeff, 1, return_orbitals=True)
+                    f_rsh, self.mo_coeff, 1, return_orbitals=True, rse_mode=self.rse_mode)
             else:
-                self.e_c_rse, self.e_c_rse_resum = compute_rse_spin(f_rsh, self.mo_coeff, 1)
+                self.e_c_rse, self.e_c_rse_resum = compute_rse_spin(
+                    f_rsh, self.mo_coeff, 1, rse_mode=self.rse_mode)
             self.timings["rse"] = time.perf_counter() - t_rse0
             self._eval_vv10(co)
         elif self.unrestricted:
@@ -2608,14 +2737,16 @@ class TenXC:
             # For Guest-Saunders ROKS, mo_energy holds effective pseudo-Fock eigenvalues, so post-SCF
             # correlation must always use semicanonical spin-orbitals (Knowles et al., CPL 186, 130 (1991)).
             if self.corr_orbitals == "semicanonical" or self.restricted_open:
-                ra, ra_res, co_a, cv_a, eo_a, ev_a = compute_rse_spin(f_rsh_a, ca_all, na, return_orbitals=True)
+                ra, ra_res, co_a, cv_a, eo_a, ev_a = compute_rse_spin(
+                    f_rsh_a, ca_all, na, return_orbitals=True, rse_mode=self.rse_mode)
                 if nb > 0:
-                    rb, rb_res, co_b, cv_b, eo_b, ev_b = compute_rse_spin(f_rsh_b, cb_all, nb, return_orbitals=True)
+                    rb, rb_res, co_b, cv_b, eo_b, ev_b = compute_rse_spin(
+                        f_rsh_b, cb_all, nb, return_orbitals=True, rse_mode=self.rse_mode)
                 else:
                     rb = rb_res = 0.0
             else:
-                ra, ra_res = compute_rse_spin(f_rsh_a, ca_all, na)
-                rb, rb_res = compute_rse_spin(f_rsh_b, cb_all, nb) if nb > 0 else (0.0, 0.0)
+                ra, ra_res = compute_rse_spin(f_rsh_a, ca_all, na, rse_mode=self.rse_mode)
+                rb, rb_res = compute_rse_spin(f_rsh_b, cb_all, nb, rse_mode=self.rse_mode) if nb > 0 else (0.0, 0.0)
             self.e_c_rse = ra + rb
             self.e_c_rse_resum = ra_res + rb_res
             self.timings["rse"] = time.perf_counter() - t_rse0
@@ -2652,8 +2783,18 @@ class TenXC:
             dmin, dmax = min(gaps_min), max(gaps_max)
             omegas, weights = imaginary_freq_quadrature(self.nomega, dmin, dmax)
             xmode = self._XRING_MODES[self.xring]
-            rpa_slices = -1 if (self.rpa_f32 and xmode == 0) else self.rpa_ozaki_slices
-            mp2_slices = -1 if self.rpa_f32 else self.rpa_ozaki_slices
+            rpa_slices = -1 if self.rpa_f32 else self.rpa_ozaki_slices
+            mp2_slices = rpa_slices
+
+            def response_uks(stage, fit, nodes, wt, mode, slices):
+                energy, exchange, timing = fit.ri_drpa_uks(
+                    co_a_c, cv_a, eo_a_c, ev_a, co_b_c, cv_b, eo_b_c, ev_b,
+                    nodes, wt, xring_mode=mode, ozaki_slices=slices,
+                    response_gpus=self.response_gpus, reg_kind=self._reg_kind, reg_param=self._reg_param,
+                )
+                if self.response_gpus is not None:
+                    self.response_layout[stage] = timing.pop("response_layout")
+                return energy, exchange, timing
 
             fit_corr_lr = self.fit_lr
             fit_corr_full = self.fit_j
@@ -2678,37 +2819,36 @@ class TenXC:
                 self.e_c_sr_os = self.e_c_sr_ss = 0.0
                 self.e_c_os_lr = self.e_c_ss_lr = self.e_c_os_full = self.e_c_ss_full = 0.0
                 need_mp2 = (self.c_sr_os != 0.0 or self.c_sr_ss != 0.0 or self.mp2_exact)
-                fuse_lr_mp2 = need_mp2 and self.sr_mp2_mode == "sr_cross" and (xmode == 0) and (rpa_slices == mp2_slices)
+                fuse_lr_mp2 = need_mp2 and self.sr_mp2_mode == "sr_cross" and (rpa_slices == mp2_slices)
                 t_rpa0 = time.perf_counter()
-                if fuse_lr_mp2:
-                    om_fused = np.append(omegas, self.kappa)
+                if fuse_lr_mp2 and xmode == 0:
+                    om_fused = np.append(omegas, self.kappa if self._reg_kind == 1 else 0.0)
                     wt_fused = np.append(weights, 0.0)
-                    self.e_c_drpa, ec_ss_lr, rpa_t = fit_corr_lr.ri_drpa_uks(
-                        co_a_c, cv_a, eo_a_c, ev_a, co_b_c, cv_b, eo_b_c, ev_b,
-                        om_fused, wt_fused, xring_mode=8, ozaki_slices=rpa_slices,
-                    )
+                    self.e_c_drpa, _, rpa_t = response_uks("rpa", fit_corr_lr, om_fused, wt_fused, 8, rpa_slices)
                     self.e_c_xring = 0.0
                     ec_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
+                    ec_ss_lr = float(rpa_t.get("ec_ss_mp2", 0.0))
+                elif fuse_lr_mp2 and xmode in (1, 2):
+                    self.e_c_drpa, self.e_c_xring, rpa_t = response_uks(
+                        "rpa", fit_corr_lr, omegas, weights, 8 + xmode, rpa_slices)
+                    ec_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
+                    ec_ss_lr = float(rpa_t.get("ec_ss_mp2", 0.0))
                 else:
-                    self.e_c_drpa, self.e_c_xring, rpa_t = fit_corr_lr.ri_drpa_uks(
-                        co_a_c, cv_a, eo_a_c, ev_a, co_b_c, cv_b, eo_b_c, ev_b,
-                        omegas, weights, xring_mode=xmode, ozaki_slices=rpa_slices,
-                    )
+                    self.e_c_drpa, self.e_c_xring, rpa_t = response_uks(
+                        "rpa", fit_corr_lr, omegas, weights, xmode, rpa_slices)
                 self.timings["rpa_total"] = time.perf_counter() - t_rpa0
                 for k, v in rpa_t.items():
-                    if k != "ec_os_mp2":
+                    if k not in ("ec_os_mp2", "ec_ss_mp2"):
                         self.timings[f"rpa_{k}"] = v
 
                 if need_mp2:
-                    u_nodes = np.array([self.kappa], dtype=float)
+                    u_nodes = np.array([self.kappa if self._reg_kind == 1 else 0.0], dtype=float)
                     u_weights = np.array([1.0], dtype=float)
                     if self.sr_mp2_mode == "sr_cross":
                         t_sr0 = time.perf_counter()
                         if not fuse_lr_mp2:
-                            ec_os_lr, ec_ss_lr, _ = fit_corr_lr.ri_drpa_uks(
-                                co_a_c, cv_a, eo_a_c, ev_a, co_b_c, cv_b, eo_b_c, ev_b,
-                                u_nodes, u_weights, xring_mode=7, ozaki_slices=mp2_slices,
-                            )
+                            ec_os_lr, ec_ss_lr, _ = response_uks(
+                                "os_lr", fit_corr_lr, u_nodes, u_weights, 7, mp2_slices)
                         t_sr_lr = time.perf_counter()
                         if self.auxmol_corr is not None:
                             from ._lib import release_cached_devices
@@ -2723,10 +2863,8 @@ class TenXC:
                             owned_corr_fits.append(fit_corr_full)
                             self.timings["df_corr_full_build"] = time.perf_counter() - t_cf1
                         t_sr_f0 = time.perf_counter()
-                        ec_os_full, ec_ss_full, sr_t = fit_corr_full.ri_drpa_uks(
-                            co_a_c, cv_a, eo_a_c, ev_a, co_b_c, cv_b, eo_b_c, ev_b,
-                            u_nodes, u_weights, xring_mode=7, ozaki_slices=mp2_slices,
-                        )
+                        ec_os_full, ec_ss_full, sr_t = response_uks(
+                            "os_full", fit_corr_full, u_nodes, u_weights, 7, mp2_slices)
                         t_sr1 = time.perf_counter()
                         self.e_c_os_lr, self.e_c_ss_lr = float(ec_os_lr), float(ec_ss_lr)
                         self.e_c_os_full, self.e_c_ss_full = float(ec_os_full), float(ec_ss_full)
@@ -2745,10 +2883,8 @@ class TenXC:
                                             omega=-self.omega, lindep=self.lindep_lr, grid_gib=1.0,
                                             _require_stored=True)
                         try:
-                            ec_os_raw, ec_ss_raw, _ = fit_sr.ri_drpa_uks(
-                                co_a_c, cv_a, eo_a_c, ev_a, co_b_c, cv_b, eo_b_c, ev_b,
-                                u_nodes, u_weights, xring_mode=7, ozaki_slices=mp2_slices,
-                            )
+                            ec_os_raw, ec_ss_raw, _ = response_uks(
+                                "os_sr", fit_sr, u_nodes, u_weights, 7, mp2_slices)
                         finally:
                             del fit_sr
                             release_cached_devices()
@@ -2815,9 +2951,10 @@ class TenXC:
                 f_rsh += parts["v_solv"]
             if self.corr_orbitals == "semicanonical":
                 self.e_c_rse, self.e_c_rse_resum, co, cv, eo, ev = compute_rse_closed_shell(
-                    f_rsh, self.mo_coeff, nocc, return_orbitals=True)
+                    f_rsh, self.mo_coeff, nocc, return_orbitals=True, rse_mode=self.rse_mode)
             else:
-                self.e_c_rse, self.e_c_rse_resum = compute_rse_closed_shell(f_rsh, self.mo_coeff, nocc)
+                self.e_c_rse, self.e_c_rse_resum = compute_rse_closed_shell(
+                    f_rsh, self.mo_coeff, nocc, rse_mode=self.rse_mode)
             self.timings["rse"] = time.perf_counter() - t_rse0
 
         # Optional frozen-core slicing for post-SCF correlation (lr-dRPA + OS/SS-MP2)
@@ -2844,13 +2981,14 @@ class TenXC:
         dmax = float(ev[-1] - eo_corr[0])
         omegas, weights = imaginary_freq_quadrature(self.nomega, dmin, dmax)
         xmode = self._XRING_MODES[self.xring]
-        rpa_slices = -1 if (self.rpa_f32 and xmode == 0) else self.rpa_ozaki_slices
-        mp2_slices = -1 if self.rpa_f32 else self.rpa_ozaki_slices
+        rpa_slices = -1 if self.rpa_f32 else self.rpa_ozaki_slices
+        mp2_slices = rpa_slices
 
         def response(stage, fit, nodes, wt, mode, slices):
             energy, exchange, timing = fit.ri_drpa(
                 co_corr, cv, eo_corr, ev, nodes, wt, spin_factor=spin_factor, xring_mode=mode,
                 ozaki_slices=slices, response_gpus=self.response_gpus,
+                reg_kind=self._reg_kind, reg_param=self._reg_param,
             )
             if self.response_gpus is not None:
                 self.response_layout[stage] = timing.pop("response_layout")
@@ -2883,27 +3021,32 @@ class TenXC:
             need_mp2 = (self.c_sr_os != 0.0 or self.c_sr_ss != 0.0 or self.mp2_exact) and self.mol.nelectron > 1
             fuse_lr_mp2 = (
                 need_mp2 and self.mp2_exact and self.sr_mp2_mode == "sr_cross"
-                and (not self._screened) and xmode == 0 and self.response_gpus is None
-                and (rpa_slices == mp2_slices)
+                and (not self._screened) and (rpa_slices == mp2_slices)
             )
             t_rpa0 = time.perf_counter()
-            if fuse_lr_mp2:
-                om_fused = np.append(omegas, self.kappa)
+            if fuse_lr_mp2 and xmode == 0:
+                om_fused = np.append(omegas, self.kappa if self._reg_kind == 1 else 0.0)
                 wt_fused = np.append(weights, 0.0)
-                self.e_c_drpa, ec_ss_lr_fused, rpa_t = response(
+                self.e_c_drpa, _, rpa_t = response(
                     "rpa", fit_corr_lr, om_fused, wt_fused, 8, rpa_slices)
                 self.e_c_xring = 0.0
                 self.e_c_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
+                ec_ss_lr_fused = float(rpa_t.get("ec_ss_mp2", 0.0))
+            elif fuse_lr_mp2 and xmode in (1, 2):
+                self.e_c_drpa, self.e_c_xring, rpa_t = response(
+                    "rpa", fit_corr_lr, omegas, weights, 8 + xmode, rpa_slices)
+                self.e_c_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
+                ec_ss_lr_fused = float(rpa_t.get("ec_ss_mp2", 0.0))
             else:
                 self.e_c_drpa, self.e_c_xring, rpa_t = response(
                     "rpa", fit_corr_lr, omegas, weights, 5 if self._screened else xmode, rpa_slices)
                 self.e_c_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
             self.timings["rpa_total"] = time.perf_counter() - t_rpa0
             for k, v in rpa_t.items():
-                if k != "ec_os_mp2":
+                if k not in ("ec_os_mp2", "ec_ss_mp2"):
                     self.timings[f"rpa_{k}"] = v
 
-            # Lever 2 / Upgraded sr+cross & kappa-OS/SS-MP2 on GPU
+            # Lever 2 / Upgraded sr+cross & kappa/sigma2-OS/SS-MP2 on GPU
             self.e_c_sr_os = 0.0
             self.e_c_sr_ss = 0.0
             self.e_c_ss_lr = 0.0
@@ -2911,7 +3054,7 @@ class TenXC:
             self.e_c_ss_full = 0.0
             if need_mp2:
                 if self.mp2_exact:
-                    u_nodes = np.array([self.kappa], dtype=float)
+                    u_nodes = np.array([self.kappa if self._reg_kind == 1 else 0.0], dtype=float)
                     u_weights = np.array([1.0], dtype=float)
                     mp2_mode = 7
                 elif self.kappa > 0.0:
@@ -2957,7 +3100,7 @@ class TenXC:
                     self.timings["df_sr_build"] = 0.0
                     self.timings["sr_mp2_total"] = (t_sr_lr - t_sr0) + (t_sr1 - t_sr_full0)
                     for k, v in sr_t.items():
-                        if k != "ec_os_mp2":
+                        if k not in ("ec_os_mp2", "ec_ss_mp2"):
                             self.timings[f"sr_mp2_{k}"] = v
                 if self.sr_mp2_mode == "sr" or self._screened:
                     # Unpruned pure erfc OS/SS. For the screened model this is the signed
@@ -2991,7 +3134,7 @@ class TenXC:
                     self.timings["df_sr_build"] = t_sr1 - t_sr0
                     self.timings[f"{prefix}_total"] = t_sr2 - t_sr1
                     for k, v in sr_t.items():
-                        if k != "ec_os_mp2":
+                        if k not in ("ec_os_mp2", "ec_ss_mp2"):
                             self.timings[f"{prefix}_{k}"] = v
         finally:
             fit_corr_lr = None

@@ -1,16 +1,21 @@
-"""Analytic GPU correlated GIAO NMR shielding for closed-shell TenXC (LR-dRPA + SR-OS/SS-MP2).
+"""Analytic GPU correlated GIAO NMR shielding for closed-shell TenXC (LR-dRPA / AC-SOSEX / AXK + SR-OS/SS-MP2).
 
 Computes the exact second derivative of the total TenXC energy
-    E_tot(B, m) = E_GKS(B, m) + E_dRPA^LR(B, m) + c_sr_os (E_OS^full - E_OS^LR) + c_sr_ss (E_SS^full - E_SS^LR)
+    E_tot(B, m) = E_GKS(B, m) + E_dRPA^LR(B, m) + E_xring^LR(B, m)
+                  + c_sr_os (E_OS^full - E_OS^LR) + c_sr_ss (E_SS^full - E_SS^LR)
 with respect to the external magnetic field B and nuclear magnetic moments m using the
-non-canonical symmetric-gauge complex Lagrangian formulation, supporting Lee-Head-Gordon
-kappa-regularized SR-MP2 (kappa >= 0), implicit continuum solvation (C-PCM / COSMO / IEF-PCM /
-SS(V)PE / SMD / ddCOSMO / ddPCM), and static / polarizable / ML-polarizer embedding:
+non-canonical symmetric-gauge complex Lagrangian formulation, supporting exact Casida/ACFD dRPA,
+LR-AC-SOSEX / LR-AXK exchange rings, Lee-Head-Gordon kappa-regularized and Shee-Head-Gordon
+sigma^2-regularized SR-MP2, implicit continuum solvation (C-PCM / COSMO / IEF-PCM / SS(V)PE /
+SMD / ddCOSMO / ddPCM), static / polarizable / ML-polarizer embedding, and multi-GPU execution:
   - Gauss, J. Chem. Phys. 99, 3629 (1993) (GIAO-MP2 non-canonical magnetic response)
   - Loibl & Schutz, J. Chem. Phys. 137, 084107 (2012) (RI/DF GIAO-MP2)
   - Burow, Bates, Furche & Eshuis, J. Chem. Theory Comput. 10, 180 (2014) (RI-dRPA analytic response)
   - Stoychev, Auer & Neese, J. Chem. Theory Comput. 14, 4756 (2018) (GIAO double-hybrid DFT)
   - Lee & Head-Gordon, J. Chem. Theory Comput. 14, 5203 (2018) (kappa-regularized MP2)
+  - Shee, Loipersberger, Rettig, Lee & Head-Gordon, J. Phys. Chem. Lett. 12, 12084 (2021) (sigma^2-MP2)
+  - Henderson & Scuseria, Mol. Phys. 108, 2511 (2010); Jansen, Liu & Angyan, J. Chem. Phys. 133, 154106 (2010) (AC-SOSEX)
+  - Bates & Furche, J. Chem. Phys. 139, 171103 (2013) (AXK exchange kernel)
   - York & Karplus, J. Phys. Chem. A 103, 11060 (1999); Lange & Herbert, J. Chem. Phys. 133, 244111 (2010) (SwIG PCM)
   - Cances, Maday & Stamm, J. Chem. Phys. 139, 054111 (2013) (ddCOSMO)
   - Olsen, Aidas & Kongsted, J. Chem. Theory Comput. 6, 3721 (2010) (Polarizable Embedding)
@@ -18,6 +23,7 @@ SS(V)PE / SMD / ddCOSMO / ddPCM), and static / polarizable / ML-polarizer embedd
 
 from __future__ import annotations
 
+import inspect
 import os
 import time
 import numpy as np
@@ -34,6 +40,133 @@ from .molecular_nmr import (
 
 def _use_gpu_corr():
     return os.environ.get("LOUPDFT_NMR_GPU_CORR", "1") != "0"
+
+
+def _resolve_reg_params(tx, kappa_mp2=None, sigma2_mp2=None, reg_mode=None):
+    """Resolve MP2 denominator regularization (reg_kind, reg_param).
+
+    Returns (reg_kind, reg_param) where reg_kind is:
+      0 = none (1 / D)
+      1 = kappa ((1 - exp(-kappa * D))^2 / D)
+      2 = sigma2_p1 ((1 - exp(-sigma2 * D^2)) / D)
+      3 = sigma2_p2 ((1 - exp(-sigma2 * D^2))^2 / D)
+    """
+    if kappa_mp2 is None and sigma2_mp2 is None and reg_mode is None:
+        rk = int(getattr(tx, "_reg_kind", 0))
+        rp = float(getattr(tx, "_reg_param", 0.0))
+        if rk == 0 and float(getattr(tx, "kappa", 0.0)) > 0.0:
+            rk, rp = 1, float(tx.kappa)
+        return rk, rp
+
+    tx_mode = str(getattr(tx, "reg_mode", "auto"))
+    if reg_mode is None:
+        if kappa_mp2 is not None and sigma2_mp2 is None:
+            mode = "auto"
+        elif sigma2_mp2 is not None and kappa_mp2 is None:
+            mode = tx_mode if tx_mode in ("sigma2_p1", "sigma2_p2") else "auto"
+        else:
+            mode = tx_mode
+    else:
+        mode = str(reg_mode)
+
+    if mode not in ("auto", "none", "kappa", "sigma2_p1", "sigma2_p2"):
+        raise ValueError(
+            f"reg_mode must be one of ('auto', 'none', 'kappa', 'sigma2_p1', 'sigma2_p2'), got {mode!r}"
+        )
+
+    if kappa_mp2 is not None and sigma2_mp2 is None:
+        kap = float(kappa_mp2)
+        sig2 = 0.0
+    elif sigma2_mp2 is not None and kappa_mp2 is None:
+        kap = 0.0
+        sig2 = float(sigma2_mp2)
+    else:
+        kap = float(getattr(tx, "kappa", 0.0)) if kappa_mp2 is None else float(kappa_mp2)
+        sig2 = float(getattr(tx, "sigma2", 0.0)) if sigma2_mp2 is None else float(sigma2_mp2)
+
+    if kap < 0.0 or sig2 < 0.0:
+        raise ValueError(f"kappa_mp2 and sigma2_mp2 must be non-negative, got kappa={kap}, sigma2={sig2}")
+    if kap > 0.0 and sig2 > 0.0:
+        raise ValueError("cannot specify both kappa_mp2 > 0 and sigma2_mp2 > 0 simultaneously")
+
+    if mode == "auto":
+        if sig2 > 0.0:
+            return 2, sig2
+        if kap > 0.0:
+            return 1, kap
+        return 0, 0.0
+    if mode == "none":
+        return 0, 0.0
+    if mode == "kappa":
+        return (1, kap) if kap > 0.0 else (0, 0.0)
+    if mode == "sigma2_p1":
+        return (2, sig2) if sig2 > 0.0 else (0, 0.0)
+    return (3, sig2) if sig2 > 0.0 else (0, 0.0)
+
+
+def _resolve_xring_mode(tx):
+    """Map tx.xring to NmrXringMode: 0='none', 1='sosex', 2='axk'."""
+    xring = str(getattr(tx, "xring", "none"))
+    if xring == "none":
+        return 0
+    if xring == "sosex":
+        return 1
+    if xring == "axk":
+        return 2
+    raise NotImplementedError(f"Analytic correlated GIAO-TenXC NMR does not support xring={xring!r}")
+
+
+def _resolve_complex_rpa_mode(tx, complex_rpa_mode=None, *, reg_kind=0):
+    """Select complex dRPA response mode: 0 (legacy v4 Hermitized) or 1 (exact Casida/ACFD)."""
+    xring = str(getattr(tx, "xring", "none"))
+    if complex_rpa_mode is not None:
+        mode = int(complex_rpa_mode)
+        if mode not in (0, 1):
+            raise ValueError(f"complex_rpa_mode must be 0 or 1, got {complex_rpa_mode!r}")
+        if xring != "none" and mode != 1:
+            raise ValueError(f"xring={xring!r} requires complex_rpa_mode=1 (exact Casida/ACFD)")
+        return mode
+    explicit = getattr(tx, "complex_rpa_mode", None)
+    if explicit is not None:
+        mode = int(explicit)
+        if xring != "none" and mode != 1:
+            raise ValueError(f"xring={xring!r} requires complex_rpa_mode=1 (exact Casida/ACFD)")
+        return mode
+    if (xring != "none" or reg_kind in (2, 3) or float(getattr(tx, "sigma2", 0.0)) > 0.0
+            or getattr(tx, "sr_corr", "drpa") in ("sosex", "axk", "drpa_damp")):
+        return 1
+    return 0
+
+
+def _resolve_ncore(tx, frozen_core=None):
+    """Resolve frozen-core doubly-occupied orbital count with optional per-call override."""
+    from .tenxc import num_core_orbitals
+
+    if frozen_core is None:
+        if getattr(tx, "ncore", None) is not None:
+            return max(0, int(tx.ncore))
+        return num_core_orbitals(tx.mol) if getattr(tx, "frozen_core", False) else 0
+    if isinstance(frozen_core, bool):
+        return num_core_orbitals(tx.mol) if frozen_core else 0
+    if isinstance(frozen_core, str):
+        key = frozen_core.strip().lower()
+        if key == "auto":
+            return num_core_orbitals(tx.mol)
+        if key in ("none", "false", "0"):
+            return 0
+        raise ValueError(f"Invalid frozen_core={frozen_core!r}")
+    return max(0, int(frozen_core))
+
+
+def _resolve_response_gpus(tx, response_gpus=None):
+    """Resolve optional multi-GPU frequency-node worker ordinals for correlated NMR."""
+    gpus = getattr(tx, "response_gpus", None) if response_gpus is None else response_gpus
+    if gpus is None:
+        return None
+    from .gto_mgpu import parse_gpus
+
+    parsed = tuple(parse_gpus(gpus))
+    return parsed if parsed else None
 
 
 def _k_sym(fit, mat, max_cols=64):
@@ -229,7 +362,7 @@ def _exp_frechet_deriv1(a, a1, q0, q1, beta, d1, e1, dp0):
     return 0.5 * (dp1 - dp1.T)
 
 
-def _mp2_response_unreg(b0_ia, b1_ia, eo_act, ev, f1_oo, f1_vv, c_os, c_ss, mem_budget_mb=2048):
+def _mp2_response_unreg(b0_ia, b1_ia, eo_act, ev, f1_oo, f1_vv, c_os, c_ss, mem_budget_mb=2048, need_mag=True):
     """Exact non-canonical ground-state and magnetic-response unregularized SCS-RI-MP2 densities and 3-index Gamma.
 
     Uses the complex Hylleraas functional (Gauss 1993) with spin weights c_os, c_ss:
@@ -242,14 +375,14 @@ def _mp2_response_unreg(b0_ia, b1_ia, eo_act, ev, f1_oo, f1_vv, c_os, c_ss, mem_
     p0_oo = np.zeros((noc, noc), dtype=float)
     p0_vv = np.zeros((nv, nv), dtype=float)
     gam0 = np.zeros((naux, noc, nv), dtype=float)
-    p1_oo = np.zeros((3, noc, noc), dtype=float)
-    p1_vv = np.zeros((3, nv, nv), dtype=float)
-    gam1 = np.zeros((3, naux, noc, nv), dtype=float)
+    p1_oo = np.zeros((3, noc, noc), dtype=float) if need_mag else None
+    p1_vv = np.zeros((3, nv, nv), dtype=float) if need_mag else None
+    gam1 = np.zeros((3, naux, noc, nv), dtype=float) if need_mag else None
     if noc == 0 or nv == 0 or (alpha == 0.0 and beta == 0.0):
         return p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1
 
     b0_flat = np.ascontiguousarray(b0_ia.reshape(naux, noc * nv))
-    b1_flat = [np.ascontiguousarray(b1_ia[x].reshape(naux, noc * nv)) for x in range(3)]
+    b1_flat = [np.ascontiguousarray(b1_ia[x].reshape(naux, noc * nv)) for x in range(3)] if need_mag else None
     ev_sum = ev[:, None] + ev[None, :]  # (nv, nv)
     nv2 = nv * nv
     slice_bytes = max(1, noc * nv2 * 8)
@@ -282,35 +415,36 @@ def _mp2_response_unreg(b0_ia, b1_ia, eo_act, ev, f1_oo, f1_vv, c_os, c_ss, mem_
         accum_oo(p0_oo, tt0, t0, -2.0)
         for k in range(noc):
             gam0[:, k, :] = 2.0 * (b0_flat @ tt0[k].transpose(0, 2, 1).reshape(noc * nv, nv))
-        t0_o_flat = t0.reshape(noc, noc * nv2)
-        t0_oo_flat = t0.reshape(noc, noc, nv2)
-        for x in range(3):
-            f_oo = f1_oo[x]
-            f_vv = f1_vv[x]
-            # Covariant Fock coupling via direct BLAS matmul:
-            # -f_vv @ t0[k,j] - t0[k,j] @ f_vv.T + f_oo.T @ t0 + matmul(f_oo.T, t0[k])
-            rhs = np.matmul(-f_vv, t0)
-            rhs += np.matmul(t0, -f_vv.T)
-            rhs += (f_oo.T @ t0_o_flat).reshape(noc, noc, nv, nv)
-            rhs += np.matmul(f_oo.T, t0_oo_flat).reshape(noc, noc, nv, nv)
-            for k in range(noc):
-                g1_k = (
-                    (b1_ia[x, :, k, :].T @ b0_flat) + (b0_ia[:, k, :].T @ b1_flat[x])
-                ).reshape(nv, noc, nv).transpose(1, 0, 2)
-                denom = (eo_act[k] + eo_act)[:, None, None] - ev_sum[None, :, :]
-                rhs[k] = (rhs[k] + g1_k) / denom
-            t1 = rhs
-            tt1 = alpha * t1 - beta * t1.transpose(0, 1, 3, 2)
-            m_vv = np.zeros((nv, nv), dtype=float)
-            accum_vv(m_vv, tt0, t1, 2.0)
-            p1_vv[x] = m_vv - m_vv.T
-            m_oo = np.zeros((noc, noc), dtype=float)
-            accum_oo(m_oo, tt1, t0, -2.0)
-            p1_oo[x] = m_oo - m_oo.T
-            for k in range(noc):
-                tt1_jba = tt1[k].transpose(0, 2, 1).reshape(noc * nv, nv)
-                tt0_jba = tt0[k].transpose(0, 2, 1).reshape(noc * nv, nv)
-                gam1[x, :, k, :] = 2.0 * (b0_flat @ tt1_jba - b1_flat[x] @ tt0_jba)
+        if need_mag:
+            t0_o_flat = t0.reshape(noc, noc * nv2)
+            t0_oo_flat = t0.reshape(noc, noc, nv2)
+            for x in range(3):
+                f_oo = f1_oo[x]
+                f_vv = f1_vv[x]
+                # Covariant Fock coupling via direct BLAS matmul:
+                # -f_vv @ t0[k,j] - t0[k,j] @ f_vv.T + f_oo.T @ t0 + matmul(f_oo.T, t0[k])
+                rhs = np.matmul(-f_vv, t0)
+                rhs += np.matmul(t0, -f_vv.T)
+                rhs += (f_oo.T @ t0_o_flat).reshape(noc, noc, nv, nv)
+                rhs += np.matmul(f_oo.T, t0_oo_flat).reshape(noc, noc, nv, nv)
+                for k in range(noc):
+                    g1_k = (
+                        (b1_ia[x, :, k, :].T @ b0_flat) + (b0_ia[:, k, :].T @ b1_flat[x])
+                    ).reshape(nv, noc, nv).transpose(1, 0, 2)
+                    denom = (eo_act[k] + eo_act)[:, None, None] - ev_sum[None, :, :]
+                    rhs[k] = (rhs[k] + g1_k) / denom
+                t1 = rhs
+                tt1 = alpha * t1 - beta * t1.transpose(0, 1, 3, 2)
+                m_vv = np.zeros((nv, nv), dtype=float)
+                accum_vv(m_vv, tt0, t1, 2.0)
+                p1_vv[x] = m_vv - m_vv.T
+                m_oo = np.zeros((noc, noc), dtype=float)
+                accum_oo(m_oo, tt1, t0, -2.0)
+                p1_oo[x] = m_oo - m_oo.T
+                for k in range(noc):
+                    tt1_jba = tt1[k].transpose(0, 2, 1).reshape(noc * nv, nv)
+                    tt0_jba = tt0[k].transpose(0, 2, 1).reshape(noc * nv, nv)
+                    gam1[x, :, k, :] = 2.0 * (b0_flat @ tt1_jba - b1_flat[x] @ tt0_jba)
     else:
         # Memory-bounded BLAS tiled path for very large molecules
         bk = max(1, int((mem_budget_mb * (1 << 20)) // (4 * slice_bytes)))
@@ -327,6 +461,8 @@ def _mp2_response_unreg(b0_ia, b1_ia, eo_act, ev, f1_oo, f1_vv, c_os, c_ss, mem_
             for idx, k in enumerate(range(k0, k1)):
                 tt0_jba = tt0_blk[idx].transpose(0, 2, 1).reshape(noc * nv, nv)
                 gam0[:, k, :] += 2.0 * (b0_flat @ tt0_jba)
+            if not need_mag:
+                continue
             rot_k = np.zeros((3, nb, noc * nv2), dtype=float)
             for l0 in range(0, noc, bk):
                 l1 = min(noc, l0 + bk)
@@ -368,35 +504,355 @@ def _mp2_response_unreg(b0_ia, b1_ia, eo_act, ev, f1_oo, f1_vv, c_os, c_ss, mem_
     return p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1
 
 
+def _reg_w_jet_arr(mode, param, x):
+    """Vectorized 7-term Taylor jet [w^(k)(x) / k!] for k=0..6 of MP2 denominator regularizer w(x)."""
+    x = np.asarray(x, dtype=float)
+    inv_x = 1.0 / x
+    inv_p = [inv_x]
+    for k in range(1, 7):
+        inv_p.append(-inv_p[-1] * inv_x)
+    if mode == 0 or param <= 0.0:
+        return inv_p
+
+    def _jet_exp(a):
+        e = [np.exp(a[0])]
+        for k in range(1, 7):
+            s = np.zeros_like(x)
+            for j in range(1, k + 1):
+                if a[j] is not None:
+                    s = s + (j * a[j]) * e[k - j]
+            e.append(s / float(k))
+        return e
+
+    def _jet_mul(a, b):
+        out = []
+        for k in range(7):
+            s = np.zeros_like(x)
+            for j in range(k + 1):
+                s = s + a[j] * b[k - j]
+            out.append(s)
+        return out
+
+    if mode == 1:
+        a = [-param * x, -param, None, None, None, None, None]
+        e = _jet_exp(a)
+        f = [-np.expm1(a[0])] + [-ek for ek in e[1:]]
+        return _jet_mul(_jet_mul(f, f), inv_p)
+    # mode 2: (1 - exp(-sigma2 * x^2)) / x; mode 3: (1 - exp(-sigma2 * x^2))^2 / x
+    a = [-param * x * x, -2.0 * param * x, -param, None, None, None, None]
+    e = _jet_exp(a)
+    f = [-np.expm1(a[0])] + [-ek for ek in e[1:]]
+    if mode == 2:
+        return _jet_mul(f, inv_p)
+    return _jet_mul(_jet_mul(f, f), inv_p)
+
+
+def _reg_w0_arr(mode, param, x):
+    x = np.asarray(x, dtype=float)
+    if mode == 0 or param <= 0.0:
+        return 1.0 / x
+    if mode == 1:
+        f = -np.expm1(-param * x)
+        return (f * f) / x
+    f = -np.expm1(-param * x * x)
+    return (f / x) if mode == 2 else ((f * f) / x)
+
+
+def _reg_w1_arr(mode, param, x, y):
+    """Exact vectorized 1st divided difference w^[1](x, y) for arbitrary MP2 regularizer."""
+    x, y = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(y, dtype=float))
+    if mode == 0 or param <= 0.0:
+        return -1.0 / (x * y)
+    diff = x - y
+    thr = 1.0e-2 * np.minimum(np.minimum(x, y), 1.0)
+    sep = np.abs(diff) > thr
+    out = np.empty_like(x)
+    if np.any(sep):
+        out[sep] = (_reg_w0_arr(mode, param, x[sep]) - _reg_w0_arr(mode, param, y[sep])) / diff[sep]
+    if np.any(~sep):
+        x0 = 0.5 * (x[~sep] + y[~sep])
+        h = 0.5 * diff[~sep]
+        h2 = h * h
+        c = _reg_w_jet_arr(mode, param, x0)
+        out[~sep] = c[1] + c[3] * h2 + c[5] * (h2 * h2)
+    return out
+
+
+def _reg_w2_arr(mode, param, x, y, z):
+    """Exact vectorized 2nd divided difference w^[2](x, y, z) for arbitrary MP2 regularizer."""
+    x, y, z = np.broadcast_arrays(
+        np.asarray(x, dtype=float), np.asarray(y, dtype=float), np.asarray(z, dtype=float)
+    )
+    if mode == 0 or param <= 0.0:
+        return 1.0 / (x * y * z)
+    u = np.minimum(np.minimum(x, y), z)
+    w = np.maximum(np.maximum(x, y), z)
+    v = (x + y + z) - u - w
+    span = w - u
+    thr = 2.0e-2 * np.minimum(u, 1.0)
+    close = span <= thr
+    out = np.empty_like(x)
+    if np.any(close):
+        uc, vc, wc = u[close], v[close], w[close]
+        x0 = (uc + vc + wc) / 3.0
+        al, be, ga = uc - x0, vc - x0, wc - x0
+        e2 = al * be + al * ga + be * ga
+        e3 = al * be * ga
+        c = _reg_w_jet_arr(mode, param, x0)
+        out[close] = c[2] - c[4] * e2 + c[5] * e3 + c[6] * (e2 * e2)
+    if np.any(~close):
+        us, vs, ws = u[~close], v[~close], w[~close]
+        out[~close] = (_reg_w1_arr(mode, param, vs, ws) - _reg_w1_arr(mode, param, us, vs)) / (ws - us)
+    return out
+
+
+def _split_f1_clusters(e, f1, tau_f=1.0e-3):
+    """Split antisymmetric F1 = F_sep + F_deg with unitary generator F_hat[p, q] = -F1[p, q] / (e_p - e_q)."""
+    n = len(e)
+    fhat = np.zeros((3, n, n), dtype=float)
+    fdeg = np.zeros((3, n, n), dtype=float)
+    if n <= 1:
+        return fhat, fdeg
+    de = e[:, None] - e[None, :]
+    sep = np.abs(de) > tau_f
+    inv_de = np.divide(-1.0, de, out=np.zeros_like(de), where=sep)
+    for x in range(3):
+        fhat[x] = np.where(sep, f1[x] * inv_de, 0.0)
+        fdeg[x] = np.where(sep, 0.0, f1[x])
+    return fhat, fdeg
+
+
+def _mp2_response_reg_cpu(
+    b0_ia, b1_ia, eo_act, ev, f1_oo, f1_vv, c_os, c_ss,
+    reg_mode, reg_param, need_mag=True, tau_f=1.0e-3,
+):
+    """Exact CPU reference for arbitrary-regularizer SCS-RI-MP2 NMR response via Universal Ward Identity.
+
+    Supports reg_mode in {0:none, 1:kappa, 2:sigma2_p1, 3:sigma2_p2}, both closed-shell (RKS) and
+    single-spin (UKS same-spin / EX2) weights, exact & near-degenerate orbitals, and need_mag=True/False.
+    """
+    naux, noc, nv = b0_ia.shape
+    alpha = float(c_os + c_ss)
+    beta = float(c_ss)
+    p0_oo = np.zeros((noc, noc), dtype=float)
+    p0_vv = np.zeros((nv, nv), dtype=float)
+    gam0 = np.zeros((naux, noc, nv), dtype=float)
+    p1_oo = np.zeros((3, noc, noc), dtype=float) if need_mag else None
+    p1_vv = np.zeros((3, nv, nv), dtype=float) if need_mag else None
+    gam1 = np.zeros((3, naux, noc, nv), dtype=float) if need_mag else None
+    if noc == 0 or nv == 0 or naux == 0 or (alpha == 0.0 and beta == 0.0):
+        return p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1
+    if c_os == 0.0 and noc < 2:
+        return p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1
+
+    b0_flat = np.ascontiguousarray(b0_ia.reshape(naux, noc * nv))
+    g0 = (b0_flat.T @ b0_flat).reshape(noc, nv, noc, nv).transpose(0, 2, 1, 3)
+    tg0 = alpha * g0 - beta * g0.transpose(0, 1, 3, 2)
+    D = (
+        ev[None, None, :, None] + ev[None, None, None, :]
+        - eo_act[:, None, None, None] - eo_act[None, :, None, None]
+    )
+    w0 = _reg_w0_arr(reg_mode, reg_param, D)
+    t0 = -w0 * g0
+    tt0 = alpha * t0 - beta * t0.transpose(0, 1, 3, 2)
+    for i in range(noc):
+        gam0[:, i, :] = 2.0 * (b0_flat @ tt0[i].transpose(0, 2, 1).reshape(noc * nv, nv))
+
+    # 0th-order P0_vv & P0_oo: Universal Ward identity for separated pairs, exact w^[1] inside clusters
+    m_vv = np.einsum("pia,pic->ac", gam0, b0_ia, optimize=True)
+    m_vv_as = m_vv - m_vv.T
+    de_v = ev[:, None] - ev[None, :]
+    sep_v = np.abs(de_v) > tau_f
+    p0_vv = np.divide(m_vv_as, de_v, out=np.zeros_like(m_vv_as), where=sep_v)
+    va_idx, vc_idx = np.where((~sep_v) & np.triu(np.ones((nv, nv), dtype=bool), k=0))
+    for a, c in zip(va_idx, vc_idx):
+        w1_ac = _reg_w1_arr(reg_mode, reg_param, D[:, :, a, :], D[:, :, c, :])
+        val = float(-2.0 * np.sum(w1_ac * tg0[:, :, a, :] * g0[:, :, c, :]))
+        p0_vv[a, c] = val
+        p0_vv[c, a] = val
+
+    m_oo = np.einsum("pia,pka->ik", gam0, b0_ia, optimize=True)
+    m_oo_as = m_oo - m_oo.T
+    de_o = eo_act[:, None] - eo_act[None, :]
+    sep_o = np.abs(de_o) > tau_f
+    p0_oo = np.divide(m_oo_as, de_o, out=np.zeros_like(m_oo_as), where=sep_o)
+    oi_idx, ok_idx = np.where((~sep_o) & np.triu(np.ones((noc, noc), dtype=bool), k=0))
+    for i, k in zip(oi_idx, ok_idx):
+        w1_ik = _reg_w1_arr(reg_mode, reg_param, D[i, :, :, :], D[k, :, :, :])
+        val = float(2.0 * np.sum(w1_ik * tg0[i, :, :, :] * g0[k, :, :, :]))
+        p0_oo[i, k] = val
+        p0_oo[k, i] = val
+
+    if not need_mag:
+        return p0_oo, p0_vv, gam0, None, None, None
+
+    fhat_oo, fdeg_oo = _split_f1_clusters(eo_act, f1_oo, tau_f=tau_f)
+    fhat_vv, fdeg_vv = _split_f1_clusters(ev, f1_vv, tau_f=tau_f)
+    deg_pairs_v = list(zip(*np.where((~sep_v) & np.triu(np.ones((nv, nv), dtype=bool), k=1))))
+    deg_pairs_o = list(zip(*np.where((~sep_o) & np.triu(np.ones((noc, noc), dtype=bool), k=1))))
+
+    for x in range(3):
+        bb1 = (
+            b1_ia[x]
+            + np.einsum("pia,ac->pic", b0_ia, fhat_vv[x], optimize=True)
+            - np.einsum("ik,pka->pia", fhat_oo[x], b0_ia, optimize=True)
+        )
+        bb1_flat = np.ascontiguousarray(bb1.reshape(naux, noc * nv))
+        g1 = (
+            (bb1_flat.T @ b0_flat) + (b0_flat.T @ bb1_flat)
+        ).reshape(noc, nv, noc, nv).transpose(0, 2, 1, 3)
+        tg1 = alpha * g1 - beta * g1.transpose(0, 1, 3, 2)
+        t1 = -w0 * g1
+
+        # Sparse intra-cluster F1_deg couplings on all 4 legs
+        fd_v = fdeg_vv[x]
+        fd_o = fdeg_oo[x]
+        nz_v = list(zip(*np.nonzero(fd_v)))
+        nz_o = list(zip(*np.nonzero(fd_o)))
+        for c_idx, a_idx in nz_v:
+            fval = float(fd_v[c_idx, a_idx])
+            t1[:, :, a_idx, :] -= fval * _reg_w1_arr(reg_mode, reg_param, D[:, :, a_idx, :], D[:, :, c_idx, :]) * g0[:, :, c_idx, :]
+            t1[:, :, :, a_idx] -= fval * _reg_w1_arr(reg_mode, reg_param, D[:, :, :, a_idx], D[:, :, :, c_idx]) * g0[:, :, :, c_idx]
+        for i_idx, k_idx in nz_o:
+            fval = float(-fd_o[i_idx, k_idx])
+            t1[i_idx, :, :, :] -= fval * _reg_w1_arr(reg_mode, reg_param, D[i_idx, :, :, :], D[k_idx, :, :, :]) * g0[k_idx, :, :, :]
+            t1[:, i_idx, :, :] -= fval * _reg_w1_arr(reg_mode, reg_param, D[:, i_idx, :, :], D[:, k_idx, :, :]) * g0[:, k_idx, :, :]
+
+        tt1 = alpha * t1 - beta * t1.transpose(0, 1, 3, 2)
+        bgam1 = np.empty_like(gam0)
+        for i in range(noc):
+            tt1_jba = tt1[i].transpose(0, 2, 1).reshape(noc * nv, nv)
+            tt0_jba = tt0[i].transpose(0, 2, 1).reshape(noc * nv, nv)
+            bgam1[:, i, :] = 2.0 * (b0_flat @ tt1_jba - bb1_flat @ tt0_jba)
+
+        # 1st-order Ward identity (separated) + exact Daleckii-Krein (intra-cluster)
+        r_vv = np.einsum("pia,pic->ac", b0_ia, bgam1, optimize=True) - np.einsum("pia,pic->ac", bb1, gam0, optimize=True)
+        c_vv = p0_vv @ fd_v - fd_v @ p0_vv
+        bp1_vv = np.divide(c_vv - (r_vv + r_vv.T), de_v, out=np.zeros((nv, nv), dtype=float), where=sep_v)
+        for a, c in deg_pairs_v:
+            da, dc = D[:, :, a, :], D[:, :, c, :]
+            w1_ac = _reg_w1_arr(reg_mode, reg_param, da, dc)
+            val = float(-2.0 * np.sum(w1_ac * (tg0[:, :, a, :] * g1[:, :, c, :] - tg1[:, :, a, :] * g0[:, :, c, :])))
+            # w^[2] intra-cluster F1_deg couplings (all 4 legs around c and around a)
+            s_c = np.zeros_like(da)
+            s_a = np.zeros_like(da)
+            for cc, aa in nz_v:
+                fv = float(fd_v[cc, aa])
+                if aa == c:
+                    s_c += fv * _reg_w2_arr(reg_mode, reg_param, da, dc, D[:, :, cc, :]) * g0[:, :, cc, :]
+                if aa == a:
+                    s_a += fv * _reg_w2_arr(reg_mode, reg_param, da, dc, D[:, :, cc, :]) * tg0[:, :, cc, :]
+                s_c[:, :, aa] += fv * _reg_w2_arr(reg_mode, reg_param, da[:, :, aa], dc[:, :, aa], D[:, :, c, cc]) * g0[:, :, c, cc]
+                s_a[:, :, aa] += fv * _reg_w2_arr(reg_mode, reg_param, da[:, :, aa], dc[:, :, aa], D[:, :, a, cc]) * tg0[:, :, a, cc]
+            for ii, kk in nz_o:
+                fo = float(-fd_o[ii, kk])
+                s_c[ii, :, :] += fo * _reg_w2_arr(reg_mode, reg_param, da[ii], dc[ii], D[kk, :, c, :]) * g0[kk, :, c, :]
+                s_c[:, ii, :] += fo * _reg_w2_arr(reg_mode, reg_param, da[:, ii], dc[:, ii], D[:, kk, c, :]) * g0[:, kk, c, :]
+                s_a[ii, :, :] += fo * _reg_w2_arr(reg_mode, reg_param, da[ii], dc[ii], D[kk, :, a, :]) * tg0[kk, :, a, :]
+                s_a[:, ii, :] += fo * _reg_w2_arr(reg_mode, reg_param, da[:, ii], dc[:, ii], D[:, kk, a, :]) * tg0[:, kk, a, :]
+            val += float(-2.0 * np.sum(tg0[:, :, a, :] * s_c - g0[:, :, c, :] * s_a))
+            bp1_vv[a, c] = val
+            bp1_vv[c, a] = -val
+        bp1_vv = 0.5 * (bp1_vv - bp1_vv.T)
+
+        r_oo = np.einsum("pia,pka->ik", bgam1, b0_ia, optimize=True) - np.einsum("pia,pka->ik", gam0, bb1, optimize=True)
+        c_oo = p0_oo @ fd_o - fd_o @ p0_oo
+        bp1_oo = np.divide(c_oo + (r_oo + r_oo.T), de_o, out=np.zeros((noc, noc), dtype=float), where=sep_o)
+        for i, k in deg_pairs_o:
+            di, dk = D[i], D[k]
+            w1_ik = _reg_w1_arr(reg_mode, reg_param, di, dk)
+            val = float(2.0 * np.sum(w1_ik * (tg1[i] * g0[k] - tg0[i] * g1[k])))
+            s_i = np.zeros_like(di)
+            s_k = np.zeros_like(di)
+            for cc, aa in nz_v:
+                fv = float(fd_v[cc, aa])
+                s_i[:, aa, :] += fv * _reg_w2_arr(reg_mode, reg_param, dk[:, aa, :], di[:, aa, :], D[i, :, cc, :]) * g0[i, :, cc, :]
+                s_i[:, :, aa] += fv * _reg_w2_arr(reg_mode, reg_param, dk[:, :, aa], di[:, :, aa], D[i, :, :, cc]) * g0[i, :, :, cc]
+                s_k[:, aa, :] += fv * _reg_w2_arr(reg_mode, reg_param, dk[:, aa, :], di[:, aa, :], D[k, :, cc, :]) * tg0[k, :, cc, :]
+                s_k[:, :, aa] += fv * _reg_w2_arr(reg_mode, reg_param, dk[:, :, aa], di[:, :, aa], D[k, :, :, cc]) * tg0[k, :, :, cc]
+            for ii, kk in nz_o:
+                fo = float(-fd_o[ii, kk])
+                if ii == i:
+                    s_i += fo * _reg_w2_arr(reg_mode, reg_param, dk, di, D[kk]) * g0[kk]
+                if ii == k:
+                    s_k += fo * _reg_w2_arr(reg_mode, reg_param, dk, di, D[kk]) * tg0[kk]
+                s_i[ii] += fo * _reg_w2_arr(reg_mode, reg_param, dk[ii], di[ii], D[i, kk]) * g0[i, kk]
+                s_k[ii] += fo * _reg_w2_arr(reg_mode, reg_param, dk[ii], di[ii], D[k, kk]) * tg0[k, kk]
+            val += float(2.0 * np.sum(tg0[k] * s_i - g0[i] * s_k))
+            bp1_oo[i, k] = val
+            bp1_oo[k, i] = -val
+        bp1_oo = 0.5 * (bp1_oo - bp1_oo.T)
+
+        gam1[x] = (
+            bgam1
+            + np.einsum("ik,pka->pia", fhat_oo[x], gam0, optimize=True)
+            - np.einsum("pia,ac->pic", gam0, fhat_vv[x], optimize=True)
+        )
+        p1_vv[x] = bp1_vv + (fhat_vv[x] @ p0_vv - p0_vv @ fhat_vv[x])
+        p1_oo[x] = bp1_oo + (fhat_oo[x] @ p0_oo - p0_oo @ fhat_oo[x])
+
+    return p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1
+
+
+def _fn_accepts_kwarg(fn, name):
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
 def _mp2_response(
     b0_ia, b1_ia, eo_act, ev, f1_oo, f1_vv, c_os, c_ss,
     kappa=0.0, mem_budget_mb=2048, unreg_fn=None,
+    *, reg_mode=None, reg_param=None, need_mag=True, max_tile_mb=0,
 ):
-    """Exact non-canonical ground-state and magnetic-response (kappa-regularized) SCS-RI-MP2 response.
+    """Exact non-canonical ground-state and magnetic-response regularized SCS-RI-MP2 response.
 
-    For kappa == 0.0, evaluates standard unregularized SCS-RI-MP2 (Gauss 1993).
-    For kappa > 0.0, evaluates the exact Lee-Head-Gordon kappa-regularized MP2 response
-    (Lee & Head-Gordon, JCTC 14, 5203 (2018)) via the exact 3-term exponential identity:
-      -(1 - exp(-kappa * D))^2 / D = (-1/D) - 2*(-exp(-kappa*D)/D) + (-exp(-2*kappa*D)/D),
-    where exp(-s * D(B)) factorizes exactly onto 3-index tensors
-      B_P^(s)(B) = exp(+s F_o(B)) B_P(B) exp(-s F_v(B))   (s = m / 2 in {0, kappa/2, kappa}),
-    and the chain rule wrt F_o(B), F_v(B) is evaluated to machine precision via exact Daleckii-Krein
-    1st and 2nd divided differences of the matrix exponential.
-    When unreg_fn is provided (e.g. fit.mp2_nmr_response), all 3 exponential terms execute on GPU.
+    Supports unregularized (reg_mode=0), kappa-regularized (reg_mode=1, Lee & Head-Gordon 2018),
+    and sigma^2-regularized (reg_mode=2 p=1, reg_mode=3 p=2, Shee et al. 2021) MP2.
+    When unreg_fn supports reg_mode (GPU DensityFit.mp2_nmr_response), all regularizers execute in
+    a single unified GPU pass via the Universal Ward Identity + sparse intra-cluster Daleckii-Krein.
     Returns (P0_oo, P0_vv, Gamma0, P1_oo, P1_vv, Gamma1).
     """
-    kappa = float(kappa)
-    if kappa < 0.0:
-        raise ValueError(f"kappa must be non-negative, got {kappa}")
+    if reg_mode is None:
+        kappa = float(kappa)
+        if kappa < 0.0:
+            raise ValueError(f"kappa must be non-negative, got {kappa}")
+        rk = 1 if kappa > 0.0 else 0
+        rp = kappa if kappa > 0.0 else 0.0
+    else:
+        rk = int(reg_mode)
+        rp = float(0.0 if reg_param is None else reg_param)
+        if rk < 0 or rk > 3:
+            raise ValueError(f"reg_mode must be in 0..3, got {rk}")
+        if rp < 0.0:
+            raise ValueError(f"reg_param must be non-negative, got {rp}")
+        if rp == 0.0:
+            rk = 0
+
+    if unreg_fn is not None and _fn_accepts_kwarg(unreg_fn, "reg_mode"):
+        return unreg_fn(
+            b0_ia, b1_ia, eo_act, ev, f1_oo, f1_vv, c_os, c_ss,
+            max_tile_mb=max_tile_mb, reg_mode=rk, reg_param=rp, need_mag=need_mag,
+        )
 
     def _call_unreg(b0, b1):
-        if unreg_fn is not None:
+        if unreg_fn is not None and need_mag:
             return unreg_fn(b0, b1, eo_act, ev, f1_oo, f1_vv, c_os, c_ss)
-        return _mp2_response_unreg(b0, b1, eo_act, ev, f1_oo, f1_vv, c_os, c_ss, mem_budget_mb=mem_budget_mb)
+        return _mp2_response_unreg(
+            b0, b1, eo_act, ev, f1_oo, f1_vv, c_os, c_ss, mem_budget_mb=mem_budget_mb, need_mag=need_mag,
+        )
 
-    if kappa == 0.0:
+    if rk == 0:
         return _call_unreg(b0_ia, b1_ia)
+    if rk in (2, 3) or not need_mag:
+        return _mp2_response_reg_cpu(
+            b0_ia, b1_ia, eo_act, ev, f1_oo, f1_vv, c_os, c_ss, rk, rp, need_mag=need_mag,
+        )
 
+    # Independent CPU 3-term exponential identity for kappa-MP2 (also used if legacy unreg_fn lacks reg_mode)
+    kappa = rp
     naux, noc, nv = b0_ia.shape
     p0_oo = np.zeros((noc, noc), dtype=float)
     p0_vv = np.zeros((nv, nv), dtype=float)
@@ -494,107 +950,447 @@ def _mp2_response(
     return p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1
 
 
-def _drpa_response(b0_ia, b1_ia, eo_act, ev, f1_oo, f1_vv, omegas, weights):
-    """Exact non-canonical ground-state and magnetic-response RI-dRPA densities and 3-index Gamma.
+def _dm_jet_arr(x, mode):
+    """Vectorized 7-term Taylor jet [dm^(k)(x)/k!] (shape (7, *x.shape)) for AC-SOSEX (mode=1) or AXK (mode=2)."""
+    x = np.asarray(x, dtype=float)
+    shape = x.shape
+    xf = x.ravel()
+    m = xf.size
+    out = np.zeros((7, m), dtype=float)
+    if m == 0:
+        return out.reshape((7,) + shape)
 
-    Uses the exact Sylvester / frequency-integration formulation (Burow et al., JCTC 10, 180, 2014)
-    extended to first-order complex magnetic perturbations with non-canonical symmetric gauge:
-      W_c^(0)(iw) = (I + Pi^(0))^-1 - I,   W_c^(1),x(iw) = -M_0 Pi^(1),x M_0,
-    in O(N_omega * N_aux^2 * N_occ * N_virt) cost without any 4-index tensors.
+    small = xf < 1.0e-2
+    if np.any(small):
+        xs = xf[small]
+        # Power series: dm(x) = sum_{n=1}^{15} coef_n x^n, coef_n = (-1)^(n-1) * (1 or n+1)/(n+2)
+        # Since x < 1e-2, truncation at n=15 has remainder < (1e-2)^(16-k) <= 1e-20 for all k <= 6.
+        nmax = 16
+        ns = np.arange(1, nmax, dtype=float)
+        coef = (1.0 if mode == 1 else (ns + 1.0)) / (ns + 2.0)
+        coef[1::2] = -coef[1::2]
+        xp = np.ones((nmax, xs.size), dtype=float)
+        for p in range(1, nmax):
+            xp[p] = xp[p - 1] * xs
+        for k in range(7):
+            n_start = max(1, k)
+            idx = np.arange(n_start, nmax)
+            binom = np.ones(idx.size, dtype=float)
+            for j in range(1, k + 1):
+                binom = binom * (idx - j + 1.0) / float(j)
+            w = coef[idx - 1] * binom
+            out[k, small] = w @ xp[idx - k]
+
+    large = ~small
+    if np.any(large):
+        xl = xf[large]
+        L = np.zeros((7, xl.size), dtype=float)
+        L[0] = np.log1p(xl)
+        inv_u = 1.0 / (1.0 + xl)
+        p = inv_u.copy()
+        for k in range(1, 7):
+            L[k] = (p / float(k)) * (1.0 if (k & 1) else -1.0)
+            p *= inv_u
+        invx = 1.0 / xl
+        invx2 = np.empty((7, xl.size), dtype=float)
+        px = invx * invx
+        for k in range(7):
+            invx2[k] = ((-1.0) ** k) * float(k + 1) * px
+            px *= invx
+        if mode == 1:
+            num = -L.copy()
+            num[0] += xl
+            num[1] += 1.0
+        else:
+            iu = np.empty((7, xl.size), dtype=float)
+            pu = inv_u.copy()
+            for k in range(7):
+                iu[k] = ((-1.0) ** k) * pu
+                pu *= inv_u
+            num = L + iu
+            num[0] -= 1.0
+        dm = np.zeros((7, xl.size), dtype=float)
+        for k in range(7):
+            for j in range(k + 1):
+                dm[k] -= num[j] * invx2[k - j]
+        dm[0] += 0.5
+        out[:, large] = dm
+
+    return out.reshape((7,) + shape)
+
+
+def _dm_jet_scalar(x, mode):
+    """7-term Taylor jet [dm^(k)(x)/k!] for AC-SOSEX (mode=1) or AXK (mode=2) kernel dm(q) = 0.5 - m(q)."""
+    return _dm_jet_arr(np.array([float(x)], dtype=float), mode)[:, 0]
+
+
+def _dm_dd1_scalar(a, b, mode):
+    if abs(a - b) > 1.0e-2 * max(min(a, b), 1.0):
+        return float((_dm_jet_scalar(a, mode)[0] - _dm_jet_scalar(b, mode)[0]) / (a - b))
+    x0 = 0.5 * (a + b)
+    h = 0.5 * (a - b)
+    c = _dm_jet_scalar(x0, mode)
+    return float(c[1] + c[3] * (h * h) + c[5] * (h ** 4))
+
+
+def _dm_dd2_scalar(a, b, c_val, mode):
+    u, v, w = sorted((float(a), float(b), float(c_val)))
+    if w - u <= 2.0e-2 * max(u, 1.0):
+        x0 = (u + v + w) / 3.0
+        al, be, ga = u - x0, v - x0, w - x0
+        e2 = al * be + al * ga + be * ga
+        e3 = al * be * ga
+        c = _dm_jet_scalar(x0, mode)
+        return float(c[2] - c[4] * e2 + c[5] * e3 + c[6] * (e2 * e2))
+    return (_dm_dd1_scalar(v, w, mode) - _dm_dd1_scalar(u, v, mode)) / (w - u)
+
+
+def _dm_dd2_batch(ps, qs, lam, dd1, mode):
+    """Vectorized 2nd divided difference dd2(lam[p], lam[r], lam[q]) for a batch of (p, q) pairs -> shape (B, naux)."""
+    lp = lam[ps][:, None]  # (B, 1)
+    lq = lam[qs][:, None]  # (B, 1)
+    lr = lam[None, :]      # (1, naux)
+    lo = np.minimum(lp, lq)
+    hi = np.maximum(lp, lq)
+    u = np.minimum(lo, lr)
+    w = np.maximum(hi, lr)
+    thr = 2.0e-2 * np.maximum(u, 1.0)
+    close = (w - u) <= thr
+    out = np.empty((ps.size, lam.size), dtype=float)
+    if np.any(close):
+        lp_c = np.broadcast_to(lp, out.shape)[close]
+        lq_c = np.broadcast_to(lq, out.shape)[close]
+        lr_c = np.broadcast_to(lr, out.shape)[close]
+        x0 = (lp_c + lr_c + lq_c) / 3.0
+        al = lp_c - x0
+        be = lr_c - x0
+        ga = lq_c - x0
+        e2 = al * be + al * ga + be * ga
+        e3 = al * be * ga
+        c = _dm_jet_arr(x0, mode)
+        out[close] = c[2] - c[4] * e2 + c[5] * e3 + c[6] * (e2 * e2)
+    sep = ~close
+    if np.any(sep):
+        p_le_q = lp <= lq
+        dd1_p = dd1[ps]  # (B, naux)
+        dd1_q = dd1[qs]  # (B, naux)
+        dd1_pq = dd1[ps, qs][:, None]  # (B, 1)
+        dd1_r_lo = np.where(p_le_q, dd1_p, dd1_q)
+        dd1_r_hi = np.where(p_le_q, dd1_q, dd1_p)
+        below = lr < lo
+        num = np.where(below, dd1_pq - dd1_r_lo, dd1_r_hi - dd1_pq)
+        den = np.where(below, hi - lr, lr - lo)
+        out[sep] = np.divide(num, den, out=np.zeros_like(out), where=sep)[sep]
+    return out
+
+
+def _xring_implicit_dwc(lam, U, Z0, pi1_list, mode, need_mag=True):
+    """Exact 1st and 2nd Daleckii-Krein implicit Pi-derivatives dWc0 and dWc1[x] for AC-SOSEX/AXK."""
+    naux = len(lam)
+    dm_val = _dm_jet_arr(lam, mode)[0]
+    dlam = lam[:, None] - lam[None, :]
+    thr = 1.0e-2 * np.maximum(np.minimum(lam[:, None], lam[None, :]), 1.0)
+    sep = np.abs(dlam) > thr
+    dd1 = np.divide(dm_val[:, None] - dm_val[None, :], dlam, out=np.zeros((naux, naux), dtype=float), where=sep)
+    p_cl, q_cl = np.where((~sep) & np.triu(np.ones((naux, naux), dtype=bool), k=0))
+    if p_cl.size > 0:
+        x0 = 0.5 * (lam[p_cl] + lam[q_cl])
+        h = 0.5 * (lam[p_cl] - lam[q_cl])
+        cj = _dm_jet_arr(x0, mode)
+        v_cl = cj[1] + cj[3] * (h * h) + cj[5] * (h ** 4)
+        dd1[p_cl, q_cl] = v_cl
+        dd1[q_cl, p_cl] = v_cl
+
+    Zt = U.T @ Z0 @ U
+    dWc0 = U @ (dd1 * Zt) @ U.T
+    dWc0 = 0.5 * (dWc0 + dWc0.T)
+    if not need_mag:
+        return dWc0, None
+
+    close_mask = (~sep) & np.triu(np.ones((naux, naux), dtype=bool), k=1)
+    dd1_Zt = dd1 * Zt
+    abs_Zt = np.abs(Zt)
+    dWc1_list = []
+    for x in range(3):
+        Pi1t = U.T @ pi1_list[x] @ U
+        Pi1t = 0.5 * (Pi1t - Pi1t.T)
+        dd1_Pi1t = dd1 * Pi1t
+        num = (dd1_Pi1t @ Zt + dd1_Zt @ Pi1t) - (Pi1t @ dd1_Zt + Zt @ dd1_Pi1t)
+        dWc1_t = np.divide(num, dlam, out=np.zeros((naux, naux), dtype=float), where=sep)
+        # Skip identically zero nullspace-nullspace close pairs via exact upper bound |Pi1t|@|Zt| + |Zt|@|Pi1t|.
+        bnd = np.abs(Pi1t) @ abs_Zt
+        bnd = bnd + bnd.T
+        p_act, q_act = np.where(close_mask & (bnd > 1.0e-28))
+        batch = 256
+        for b0 in range(0, p_act.size, batch):
+            ps = p_act[b0:b0 + batch]
+            qs = q_act[b0:b0 + batch]
+            w2 = _dm_dd2_batch(ps, qs, lam, dd1, mode)
+            rhs = Pi1t[ps] * Zt[:, qs].T + Zt[ps] * Pi1t[:, qs].T
+            vals = np.sum(w2 * rhs, axis=1)
+            dWc1_t[ps, qs] = vals
+            dWc1_t[qs, ps] = -vals
+        dWc1 = U @ dWc1_t @ U.T
+        dWc1_list.append(0.5 * (dWc1 - dWc1.T))
+    return dWc0, dWc1_list
+
+
+def _xring_p2_spin_channel(
+    b0, b1, b0_2d, b1_2d, gr, gi, dM0, d1_r_list, d1_i_list, chi1_b0_list,
+    f1_oo, f1_vv, s_wt, scale, p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, need_mag=True,
+):
+    """Add explicit AC-SOSEX/AXK Piece-2 response for one spin channel and return its symmetric Z0 matrix."""
+    naux, noc, nv = b0.shape
+    nov = noc * nv
+    chi_1 = 2.0 * gr
+    C0 = b0 * chi_1[None, :, :]
+    C0_2d = C0.reshape(naux, nov)
+    dM0_C0_2d = dM0 @ C0_2d
+
+    K0 = np.empty((naux, noc, nv), dtype=float)
+    T0_r = np.empty((naux, noc, nv), dtype=float)
+    A0_slices = [] if need_mag else None
+    W0_slices = [] if need_mag else None
+    for i in range(noc):
+        A0_i = (b0[:, i, :].T @ b0_2d).reshape(nv, noc, nv).transpose(1, 0, 2).reshape(nov, nv)
+        W0_i = (C0[:, i, :].T @ dM0_C0_2d).reshape(nv, noc, nv).transpose(1, 0, 2).reshape(nov, nv)
+        gam0[:, i, :] += (-s_wt * scale) * (b0_2d @ W0_i)
+        K0[:, i, :] = dM0_C0_2d @ A0_i
+        T0_r[:, i, :] = C0_2d @ A0_i
+        if need_mag:
+            A0_slices.append(A0_i)
+            W0_slices.append(W0_i)
+
+    gam0 += (-s_wt * scale) * (chi_1[None, :, :] * K0)
+    Z0 = (-s_wt) * (C0_2d @ T0_r.reshape(naux, nov).T)
+    Z0 = 0.5 * (Z0 + Z0.T)
+
+    xr = b0 * gr[None, :, :]
+    xi = b0 * gi[None, :, :]
+    xr_pa, xi_pa = xr.reshape(naux * noc, nv), xi.reshape(naux * noc, nv)
+    xr_i = np.ascontiguousarray(xr.transpose(1, 0, 2).reshape(noc, naux * nv))
+    xi_i = np.ascontiguousarray(xi.transpose(1, 0, 2).reshape(noc, naux * nv))
+    k0_r_pa = (K0 * gr[None, :, :]).reshape(naux * noc, nv)
+    k0_i_pa = (K0 * gi[None, :, :]).reshape(naux * noc, nv)
+    k0_r_o = np.ascontiguousarray((K0 * gr[None, :, :]).transpose(1, 0, 2).reshape(noc, naux * nv))
+    k0_i_o = np.ascontiguousarray((K0 * gi[None, :, :]).transpose(1, 0, 2).reshape(noc, naux * nv))
+    tv0 = k0_r_pa.T @ xr_pa - k0_i_pa.T @ xi_pa
+    p0_vv += (2.0 * s_wt * scale) * (tv0 + tv0.T)
+    to0 = k0_r_o @ xr_i.T - k0_i_o @ xi_i.T
+    p0_oo += (-2.0 * s_wt * scale) * (to0 + to0.T)
+
+    if not need_mag:
+        return Z0
+
+    for x in range(3):
+        C1 = chi_1[None, :, :] * b1[x] + (1.0 / s_wt) * chi1_b0_list[x].reshape(naux, noc, nv)
+        dM0_C1_2d = dM0 @ C1.reshape(naux, nov)
+        K1 = np.empty((naux, noc, nv), dtype=float)
+        for i in range(noc):
+            A1_i = (
+                (b1[x, :, i, :].T @ b0_2d) + (b0[:, i, :].T @ b1_2d[x])
+            ).reshape(nv, noc, nv).transpose(1, 0, 2).reshape(nov, nv)
+            W1_i = (
+                (C1[:, i, :].T @ dM0_C0_2d) + (C0[:, i, :].T @ dM0_C1_2d)
+            ).reshape(nv, noc, nv).transpose(1, 0, 2).reshape(nov, nv)
+            gam1[x, :, i, :] += (-s_wt * scale) * (b0_2d @ W1_i - b1_2d[x] @ W0_slices[i])
+            K1[:, i, :] = dM0_C0_2d @ A1_i - dM0_C1_2d @ A0_slices[i]
+
+        f_oo_t = f1_oo[x].T
+        f_vv_t = f1_vv[x].T
+        dk0_r = (
+            -(k0_r_pa @ f_vv_t).reshape(naux, noc, nv)
+            + (f_oo_t @ k0_r_o).reshape(noc, naux, nv).transpose(1, 0, 2)
+        )
+        dk0_i = (
+            -(k0_i_pa @ f_vv_t).reshape(naux, noc, nv)
+            + (f_oo_t @ k0_i_o).reshape(noc, naux, nv).transpose(1, 0, 2)
+        )
+        chi1_k0 = -2.0 * (gr[None, :, :] * dk0_r - gi[None, :, :] * dk0_i)
+        gam1[x] += (-s_wt * scale) * (chi_1[None, :, :] * K1 + chi1_k0)
+
+        u_r = b1[x] - d1_r_list[x]
+        x1_r_pa = (gr[None, :, :] * u_r + gi[None, :, :] * d1_i_list[x]).reshape(naux * noc, nv)
+        x1_i_pa = (gi[None, :, :] * u_r - gr[None, :, :] * d1_i_list[x]).reshape(naux * noc, nv)
+        uk_r = K1 - dk0_r
+        xk1_r_pa = (gr[None, :, :] * uk_r + gi[None, :, :] * dk0_i).reshape(naux * noc, nv)
+        xk1_i_pa = (gi[None, :, :] * uk_r - gr[None, :, :] * dk0_i).reshape(naux * noc, nv)
+
+        tv1 = (k0_r_pa.T @ x1_r_pa - k0_i_pa.T @ x1_i_pa) - (xk1_r_pa.T @ xr_pa - xk1_i_pa.T @ xi_pa)
+        p1_vv[x] += (2.0 * s_wt * scale) * (tv1 - tv1.T)
+
+        x1_r_o = x1_r_pa.reshape(naux, noc, nv).transpose(1, 0, 2).reshape(noc, naux * nv)
+        x1_i_o = x1_i_pa.reshape(naux, noc, nv).transpose(1, 0, 2).reshape(noc, naux * nv)
+        xk1_r_o = xk1_r_pa.reshape(naux, noc, nv).transpose(1, 0, 2).reshape(noc, naux * nv)
+        xk1_i_o = xk1_i_pa.reshape(naux, noc, nv).transpose(1, 0, 2).reshape(noc, naux * nv)
+        to1 = (x1_r_o @ k0_r_o.T - x1_i_o @ k0_i_o.T) - (xr_i @ xk1_r_o.T - xi_i @ xk1_i_o.T)
+        p1_oo[x] += (-2.0 * s_wt * scale) * (to1 - to1.T)
+
+    return Z0
+
+
+def _drpa_response(
+    b0_ia, b1_ia, eo_act, ev, f1_oo, f1_vv, omegas, weights,
+    *, complex_rpa_mode=0, xring_mode=0, need_mag=True,
+):
+    """Exact non-canonical ground-state and magnetic-response RI-dRPA (+ optional AC-SOSEX/AXK) response.
+
+    Supports:
+      - complex_rpa_mode=0: legacy v4 Hermitized response (for v4 backward compatibility)
+      - complex_rpa_mode=1: exact Casida/ACFD response for complex Hermitian magnetic perturbations
+      - xring_mode in {0:none, 1:AC-SOSEX, 2:AXK, 11:AC-SOSEX Piece-2 only, 12:AXK Piece-2 only}
     Returns (P0_oo, P0_vv, Gamma0, P1_oo, P1_vv, Gamma1).
     """
     naux, noc, nv = b0_ia.shape
     p0_oo = np.zeros((noc, noc), dtype=float)
     p0_vv = np.zeros((nv, nv), dtype=float)
     gam0 = np.zeros((naux, noc, nv), dtype=float)
-    p1_oo = np.zeros((3, noc, noc), dtype=float)
-    p1_vv = np.zeros((3, nv, nv), dtype=float)
-    gam1 = np.zeros((3, naux, noc, nv), dtype=float)
+    p1_oo = np.zeros((3, noc, noc), dtype=float) if need_mag else None
+    p1_vv = np.zeros((3, nv, nv), dtype=float) if need_mag else None
+    gam1 = np.zeros((3, naux, noc, nv), dtype=float) if need_mag else None
     if noc == 0 or nv == 0 or naux == 0:
         return p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1
+
+    xring_kind = 1 if xring_mode in (1, 11) else (2 if xring_mode in (2, 12) else 0)
+    include_p1 = xring_mode in (1, 2)
+    if xring_kind != 0 and complex_rpa_mode != 1:
+        raise ValueError("xring_mode != 0 requires complex_rpa_mode == 1")
 
     nov = noc * nv
     delta = ev[None, :] - eo_act[:, None]  # (noc, nv) > 0
     b0_2d = np.ascontiguousarray(b0_ia.reshape(naux, nov))
-    b1_2d = [np.ascontiguousarray(b1_ia[x].reshape(naux, nov)) for x in range(3)]
+    b1_2d = [np.ascontiguousarray(b1_ia[x].reshape(naux, nov)) for x in range(3)] if need_mag else None
     eye_aux = np.eye(naux, dtype=float)
+    s_wt = 2.0
 
     for w, wt in zip(omegas, weights):
         scale = float(wt) / (2.0 * np.pi)
         denom = delta * delta + w * w
-        chi0 = (4.0 * delta / denom).reshape(nov)
-        # g = 1 / (delta - i w) = g_r + i g_i (pure real BLAS DGEMM avoids complex ZGEMM & einsum)
         g_r = delta / denom  # (noc, nv)
         g_i = w / denom      # (noc, nv)
-        # Ground-state Pi0 and screened interaction Wc0
+        chi0 = (2.0 * s_wt * g_r).reshape(nov)
         b0_chi = b0_2d * chi0[None, :]
         pi0 = b0_chi @ b0_2d.T
         pi0 = 0.5 * (pi0 + pi0.T)
-        m0 = np.linalg.inv(eye_aux + pi0)
+        if xring_kind != 0:
+            lam, U = np.linalg.eigh(pi0)
+            lam = np.maximum(lam, 0.0)
+            m0 = (U * (1.0 / (1.0 + lam))[None, :]) @ U.T
+            m0 = 0.5 * (m0 + m0.T)
+            dm_val = np.array([_dm_jet_scalar(q, xring_kind)[0] for q in lam], dtype=float)
+            dM0 = (U * dm_val[None, :]) @ U.T
+            dM0 = 0.5 * (dM0 + dM0.T)
+        else:
+            m0 = np.linalg.inv(eye_aux + pi0)
         wc0 = m0 - eye_aux
-        wc0_b0 = (wc0 @ b0_2d).reshape(naux, noc, nv)
-        gam0 += scale * (wc0_b0 * chi0.reshape(1, noc, nv))
 
-        # Ground-state unrelaxed 1-RDM via X = g B0 = x_r + i x_i, Y = Wc0 X = y_r + i y_i
         x_r = b0_ia * g_r[None, :, :]
         x_i = b0_ia * g_i[None, :, :]
         x_r_2d = x_r.reshape(naux, nov)
         x_i_2d = x_i.reshape(naux, nov)
-        y_r = (wc0 @ x_r_2d).reshape(naux, noc, nv)
-        y_i = (wc0 @ x_i_2d).reshape(naux, noc, nv)
         x_r_pa_i = x_r.reshape(naux * noc, nv)
         x_i_pa_i = x_i.reshape(naux * noc, nv)
-        y_r_pa_i = y_r.reshape(naux * noc, nv)
-        y_i_pa_i = y_i.reshape(naux * noc, nv)
-        # P0_vv[a, b] = scale * (-4) * Re(sum_{P,i} Y[P,i,a] X[P,i,b])
-        p0_vv += (scale * (-4.0)) * ((y_r_pa_i.T @ x_r_pa_i) - (y_i_pa_i.T @ x_i_pa_i))
-        # P0_oo[i, j] = -scale * (-4) * Re(sum_{P,a} Y[P,j,a] X[P,i,a])
         x_r_i_pa = np.ascontiguousarray(x_r.transpose(1, 0, 2).reshape(noc, naux * nv))
         x_i_i_pa = np.ascontiguousarray(x_i.transpose(1, 0, 2).reshape(noc, naux * nv))
+
+        d1_r_list, d1_i_list, chi1_b0_list, psi1_list, pi1_list = [], [], [], [], []
+        if need_mag:
+            for x in range(3):
+                f_oo_t = f1_oo[x].T
+                f_vv_t = f1_vv[x].T
+                d1_r = (
+                    -(x_r_pa_i @ f_vv_t).reshape(naux, noc, nv)
+                    + (f_oo_t @ x_r_i_pa).reshape(noc, naux, nv).transpose(1, 0, 2)
+                )
+                d1_i = (
+                    -(x_i_pa_i @ f_vv_t).reshape(naux, noc, nv)
+                    + (f_oo_t @ x_i_i_pa).reshape(noc, naux, nv).transpose(1, 0, 2)
+                )
+                chi1_b0 = (-2.0 * s_wt * (g_r[None, :, :] * d1_r - g_i[None, :, :] * d1_i)).reshape(naux, nov)
+                if complex_rpa_mode == 1:
+                    psi1 = (g_i[None, :, :] * d1_r + g_r[None, :, :] * d1_i).reshape(naux, nov)
+                    t_b1 = b1_2d[x] @ x_i_2d.T
+                    t_psi = b0_2d @ psi1.T
+                    pi1 = (2.0 * s_wt) * (t_b1 - t_b1.T) + s_wt * (t_psi - t_psi.T)
+                    psi1_list.append(psi1)
+                else:
+                    t_b1 = b0_chi @ b1_2d[x].T
+                    pi1 = (t_b1 - t_b1.T) + (b0_2d @ chi1_b0.T)
+                pi1 = 0.5 * (pi1 - pi1.T)
+                d1_r_list.append(d1_r)
+                d1_i_list.append(d1_i)
+                chi1_b0_list.append(chi1_b0)
+                pi1_list.append(pi1)
+
+        # Optional LR-AC-SOSEX / LR-AXK Piece 2: explicit terms + implicit (dWc0, dWc1) folded into (wc0, wc1)
+        dWc1_list = None
+        if xring_kind != 0:
+            Z0 = _xring_p2_spin_channel(
+                b0_ia, b1_ia, b0_2d, b1_2d, g_r, g_i, dM0, d1_r_list, d1_i_list, chi1_b0_list,
+                f1_oo, f1_vv, s_wt, scale, p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, need_mag=need_mag,
+            )
+            dWc0, dWc1_list = _xring_implicit_dwc(lam, U, Z0, pi1_list, xring_kind, need_mag=need_mag)
+            wc0 = wc0 + dWc0
+
+        # Ground-state dRPA (+ implicit xring) contractions
+        wc0_b0 = (wc0 @ b0_2d).reshape(naux, noc, nv)
+        gam0 += scale * (wc0_b0 * chi0.reshape(1, noc, nv))
+        y_r = (wc0 @ x_r_2d).reshape(naux, noc, nv)
+        y_i = (wc0 @ x_i_2d).reshape(naux, noc, nv)
+        y_r_pa_i = y_r.reshape(naux * noc, nv)
+        y_i_pa_i = y_i.reshape(naux * noc, nv)
+        p0_vv += (scale * (-2.0 * s_wt)) * ((y_r_pa_i.T @ x_r_pa_i) - (y_i_pa_i.T @ x_i_pa_i))
         y_r_i_pa = np.ascontiguousarray(y_r.transpose(1, 0, 2).reshape(noc, naux * nv))
         y_i_i_pa = np.ascontiguousarray(y_i.transpose(1, 0, 2).reshape(noc, naux * nv))
-        p0_oo -= (scale * (-4.0)) * ((x_r_i_pa @ y_r_i_pa.T) - (x_i_i_pa @ y_i_i_pa.T))
+        p0_oo -= (scale * (-2.0 * s_wt)) * ((x_r_i_pa @ y_r_i_pa.T) - (x_i_i_pa @ y_i_i_pa.T))
 
-        # First-order magnetic response per Cartesian direction (pure real DGEMM)
+        if not need_mag:
+            continue
+
         for x in range(3):
-            # Covariant (D^(1),x X_P)_{ia} = -sum_b X[P, i, b] F1_vv[a, b] + sum_j F1_oo[j, i] X[P, j, a]
-            f_oo_t = f1_oo[x].T
-            f_vv_t = f1_vv[x].T
-            d1_r = (
-                -(x_r_pa_i @ f_vv_t).reshape(naux, noc, nv)
-                + (f_oo_t @ x_r_i_pa).reshape(noc, naux, nv).transpose(1, 0, 2)
-            )
-            d1_i = (
-                -(x_i_pa_i @ f_vv_t).reshape(naux, noc, nv)
-                + (f_oo_t @ x_i_i_pa).reshape(noc, naux, nv).transpose(1, 0, 2)
-            )
-            chi1_b0 = (-4.0 * (g_r[None, :, :] * d1_r - g_i[None, :, :] * d1_i)).reshape(naux, nov)
-            t_b1 = b0_chi @ b1_2d[x].T
-            pi1 = (t_b1 - t_b1.T) + (b0_2d @ chi1_b0.T)
-            pi1 = 0.5 * (pi1 - pi1.T)
-            wc1 = -(m0 @ pi1 @ m0)
+            wc1 = -(m0 @ pi1_list[x] @ m0)
             wc1 = 0.5 * (wc1 - wc1.T)
+            if dWc1_list is not None:
+                wc1 = wc1 + dWc1_list[x]
 
-            # Gamma1[x]
-            g1_term = (wc0 @ b1_2d[x] - wc1 @ b0_2d) * chi0[None, :] + (wc0 @ chi1_b0)
-            gam1[x] += scale * g1_term.reshape(naux, noc, nv)
+            if complex_rpa_mode == 1:
+                wb1 = (wc0 @ b1_2d[x]).reshape(naux, noc, nv)
+                wc1b0 = (wc1 @ b0_2d).reshape(naux, noc, nv)
+                wchi1 = (wc0 @ chi1_b0_list[x]).reshape(naux, noc, nv)
+                wpsi1 = (wc0 @ psi1_list[x]).reshape(naux, noc, nv)
+                gam1[x] += scale * (wb1 * chi0.reshape(1, noc, nv) - (2.0 * s_wt * g_i[None, :, :]) * wc1b0 + wchi1)
+                m1_r = g_r[None, :, :] * wb1 - 0.5 * g_i[None, :, :] * wc1b0 + (1.0 / (2.0 * s_wt)) * wchi1
+                m1_i = g_i[None, :, :] * wb1 + 0.5 * g_r[None, :, :] * wc1b0 - wpsi1
+            else:
+                g1_term = (wc0 @ b1_2d[x] - wc1 @ b0_2d) * chi0[None, :] + (wc0 @ chi1_b0_list[x])
+                gam1[x] += scale * g1_term.reshape(naux, noc, nv)
+                u_r = b1_ia[x] - d1_r_list[x]
+                x1_r_2d = (g_r[None, :, :] * u_r + g_i[None, :, :] * d1_i_list[x]).reshape(naux, nov)
+                x1_i_2d = (g_i[None, :, :] * u_r - g_r[None, :, :] * d1_i_list[x]).reshape(naux, nov)
+                m1_r = (wc0 @ x1_r_2d - 0.5 * (wc1 @ x_r_2d)).reshape(naux, noc, nv)
+                m1_i = (wc0 @ x1_i_2d - 0.5 * (wc1 @ x_i_2d)).reshape(naux, noc, nv)
 
-            # X1 = g (B1 - D^(1) X), M1 = Wc0 X1 - 0.5 Wc1 X
-            u_r = b1_ia[x] - d1_r
-            x1_r_2d = (g_r[None, :, :] * u_r + g_i[None, :, :] * d1_i).reshape(naux, nov)
-            x1_i_2d = (g_i[None, :, :] * u_r - g_r[None, :, :] * d1_i).reshape(naux, nov)
-            m1_r = (wc0 @ x1_r_2d - 0.5 * (wc1 @ x_r_2d)).reshape(naux, noc, nv)
-            m1_i = (wc0 @ x1_i_2d - 0.5 * (wc1 @ x_i_2d)).reshape(naux, noc, nv)
             m1_r_pa_i = m1_r.reshape(naux * noc, nv)
             m1_i_pa_i = m1_i.reshape(naux * noc, nv)
-            # P1_vv[x, a, b] = -4 Re(sum_{P,i} (M1[P,i,b] X[P,i,a] - X[P,i,b] M1[P,i,a]))
             t_vv = (x_r_pa_i.T @ m1_r_pa_i) - (x_i_pa_i.T @ m1_i_pa_i)
-            p1_vv[x] += (scale * (-4.0)) * (t_vv - t_vv.T)
+            p1_vv[x] += (scale * (-2.0 * s_wt)) * (t_vv - t_vv.T)
             m1_r_i_pa = m1_r.transpose(1, 0, 2).reshape(noc, naux * nv)
             m1_i_i_pa = m1_i.transpose(1, 0, 2).reshape(noc, naux * nv)
-            # P1_oo[x, i, j] = +4 Re(sum_{P,a} (M1[P,i,a] X[P,j,a] - X[P,i,a] M1[P,j,a]))
             t_oo = (m1_r_i_pa @ x_r_i_pa.T) - (m1_i_i_pa @ x_i_i_pa.T)
-            p1_oo[x] -= (scale * (-4.0)) * (t_oo - t_oo.T)
+            p1_oo[x] -= (scale * (-2.0 * s_wt)) * (t_oo - t_oo.T)
+
+    if include_p1:
+        r0o, r0v, rg0, r1o, r1v, rg1 = _mp2_response_unreg(
+            b0_ia, b1_ia, eo_act, ev, f1_oo, f1_vv, -1.0, 1.0, need_mag=need_mag,
+        )
+        p0_oo += r0o
+        p0_vv += r0v
+        gam0 += rg0
+        if need_mag:
+            p1_oo += r1o
+            p1_vv += r1v
+            gam1 += rg1
+
     return p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1
 
 
@@ -666,15 +1462,21 @@ def giao_shielding_correlated(
     include_drpa=True,
     include_sr_mp2=True,
     kappa_mp2: float | None = None,
+    sigma2_mp2: float | None = None,
+    reg_mode: str | None = None,
+    complex_rpa_mode: int | None = None,
+    frozen_core=None,
+    response_gpus=None,
+    max_tile_mb: int = 0,
     chunk_virt=128,
 ):
-    """Exact analytic GPU correlated GIAO NMR shielding for closed-shell TenXC (LR-dRPA + SR-OS/SS-MP2).
+    """Exact analytic GPU correlated GIAO NMR shielding for closed-shell TenXC (v4 / v6).
 
     Parameters
     ----------
     tx : TenXC
-        Converged closed-shell TenXC instance (e.g. TenXC.v4(mol)), optionally with implicit
-        solvation (tx.solvent) and/or static/polarizable/ML embedding (tx.embedding).
+        Converged closed-shell TenXC instance (e.g. TenXC.v4(mol) or TenXC.v6(mol)), optionally with
+        implicit solvation (tx.solvent) and/or static/polarizable/ML embedding (tx.embedding).
     tol : float or None
         CPHF and Z-vector solver relative tolerance (default 1e-8).
     max_cycle : int
@@ -683,14 +1485,25 @@ def giao_shielding_correlated(
         Include Dobson c-mGGA paramagnetic current response in the GKS reference (default False:
         post-SCF LR-dRPA + SR-OS/SS-MP2 already provides the many-body orbital current response).
     include_drpa, include_sr_mp2 : bool
-        Toggle post-SCF LR-dRPA and SR-OS/SS-MP2 contributions independently (useful for analysis/tests).
-    kappa_mp2 : float or None
-        Override Lee-Head-Gordon kappa regularization parameter for SR-OS/SS-MP2 (default float(tx.kappa);
-        0.0 selects unregularized MP2, kappa > 0 selects -(1 - exp(-kappa * Delta))^2 / Delta).
+        Toggle post-SCF LR-dRPA (+ xring) and SR-OS/SS-MP2 contributions independently.
+    kappa_mp2, sigma2_mp2 : float or None
+        Optional overrides for Lee-Head-Gordon kappa or Shee-Head-Gordon sigma^2 SR-MP2 regularization.
+    reg_mode : str or None
+        Regularization mode override: 'auto', 'none', 'kappa', 'sigma2_p1', or 'sigma2_p2'.
+    complex_rpa_mode : int or None
+        Complex dRPA magnetic response mode: 0 (legacy v4 Hermitized) or 1 (exact Casida/ACFD).
+        Auto-selects 1 for TenXC.v6 (xring/sigma2/v6 sr_corr) and 0 for default TenXC.v4.
+    frozen_core : bool, int, str, or None
+        Override frozen-core setting (None uses tx.ncore/tx.frozen_core; 'auto'/True uses chemical core;
+        int specifies explicit doubly-occupied core count).
+    response_gpus : sequence, str, int, or None
+        Optional GPU ordinals for multi-GPU frequency-node sharding of dRPA (+ AC-SOSEX/AXK).
+    max_tile_mb : int
+        Optional VRAM tile budget in MiB for GPU MP2/dRPA kernels (0 = automatic arena sizing).
     chunk_virt : int
-        Virtual-orbital block size for B_{P, ab} contractions (bounds peak memory).
+        Virtual-orbital block size for CPU fallback B_{P, ab} contractions.
     """
-    from .tenxc import imaginary_freq_quadrature, num_core_orbitals
+    from .tenxc import imaginary_freq_quadrature, prune_auxmol_lr
 
     t_all = time.perf_counter()
     timings = {}
@@ -700,11 +1513,12 @@ def giao_shielding_correlated(
         raise NotImplementedError("Analytic correlated GIAO-TenXC NMR currently supports closed-shell systems only")
     if abs(float(tx.a_lr_scf) - 1.0) > 1e-12:
         raise NotImplementedError("Analytic correlated GIAO-TenXC NMR requires a_lr_scf == 1.0")
-    if tx.xring != "none":
-        raise NotImplementedError("Analytic correlated GIAO-TenXC NMR currently supports xring='none'")
-    kappa_val = float(tx.kappa) if kappa_mp2 is None else float(kappa_mp2)
-    if kappa_val < 0.0:
-        raise ValueError(f"kappa_mp2 must be non-negative, got {kappa_val}")
+    xmode = _resolve_xring_mode(tx)
+    reg_kind, reg_param = _resolve_reg_params(
+        tx, kappa_mp2=kappa_mp2, sigma2_mp2=sigma2_mp2, reg_mode=reg_mode,
+    )
+    crpa_mode = _resolve_complex_rpa_mode(tx, complex_rpa_mode, reg_kind=reg_kind)
+    resp_gpus = _resolve_response_gpus(tx, response_gpus)
     if tx.sr_mp2_mode != "sr_cross":
         raise NotImplementedError("Analytic correlated GIAO-TenXC NMR currently requires sr_mp2_mode == 'sr_cross'")
     if current_response:
@@ -722,7 +1536,7 @@ def giao_shielding_correlated(
     e = np.asarray(tx.mo_energy, dtype=float)
     nocc = int(np.count_nonzero(occ > 0))
     nv = nao - nocc
-    ncore = num_core_orbitals(mol) if tx.frozen_core else 0
+    ncore = min(_resolve_ncore(tx, frozen_core), nocc)
     noc = nocc - ncore
     Co = C[:, :nocc]
     Cv = C[:, nocc:]
@@ -906,7 +1720,7 @@ def giao_shielding_correlated(
                 )
                 p0o, p0v, g0_f, p1o, p1v, g1_f = _mp2_response(
                     b0_f, b1_f, eo_act, ev, f1_oo_act, f1_vv, c_os, c_ss,
-                    kappa=kappa_val, unreg_fn=mp2_fn_f,
+                    unreg_fn=mp2_fn_f, reg_mode=reg_kind, reg_param=reg_param, max_tile_mb=max_tile_mb,
                 )
                 p0_oo += p0o
                 p0_vv += p0v
@@ -923,14 +1737,15 @@ def giao_shielding_correlated(
                     del fit_corr_full
                     release_cached_devices()
 
-        # 2b) Long-range dRPA (+1) and LR-OS/SS-MP2 (-c_os, -c_ss) on fit_corr_lr
+        # 2b) Long-range dRPA (+ optional AC-SOSEX/AXK) and LR-OS/SS-MP2 (-c_os, -c_ss) on fit_corr_lr
         if do_drpa or do_mp2:
             fit_corr_lr = None
             try:
                 if tx.auxmol_corr is not None:
                     from .gto import DensityFit
                     t_cf = time.perf_counter()
-                    fit_corr_lr = DensityFit(mol, tx.auxmol_corr, fit_method="dense", gpus=tx._fit_gpus,
+                    aux_corr_lr = prune_auxmol_lr(tx.auxmol_corr, omega, tx.lr_prune)
+                    fit_corr_lr = DensityFit(mol, aux_corr_lr, fit_method="dense", gpus=tx._fit_gpus,
                                              omega=omega, lindep=tx.lindep_lr, grid_gib=0.0,
                                              compress=tx.lr_compress, _require_stored=True)
                     df_corr_t += time.perf_counter() - t_cf
@@ -945,11 +1760,26 @@ def giao_shielding_correlated(
                     dmax = float(ev[-1] - eo_act[0])
                     omegas, weights = imaginary_freq_quadrature(tx.nomega, dmin, dmax)
                     if _use_gpu_corr() and hasattr(fit_corr_lr, "drpa_nmr_response"):
-                        p0o, p0v, g0_r, p1o, p1v, g1_r = fit_corr_lr.drpa_nmr_response(
-                            b0_l, b1_l, eo_act, ev, f1_oo_act, f1_vv, omegas, weights)
+                        if _fn_accepts_kwarg(fit_corr_lr.drpa_nmr_response, "complex_rpa_mode"):
+                            p0o, p0v, g0_r, p1o, p1v, g1_r = fit_corr_lr.drpa_nmr_response(
+                                b0_l, b1_l, eo_act, ev, f1_oo_act, f1_vv, omegas, weights,
+                                complex_rpa_mode=crpa_mode, xring_mode=xmode,
+                                max_tile_mb=max_tile_mb, response_gpus=resp_gpus,
+                            )
+                        elif crpa_mode == 0 and xmode == 0:
+                            p0o, p0v, g0_r, p1o, p1v, g1_r = fit_corr_lr.drpa_nmr_response(
+                                b0_l, b1_l, eo_act, ev, f1_oo_act, f1_vv, omegas, weights,
+                            )
+                        else:
+                            p0o, p0v, g0_r, p1o, p1v, g1_r = _drpa_response(
+                                b0_l, b1_l, eo_act, ev, f1_oo_act, f1_vv, omegas, weights,
+                                complex_rpa_mode=crpa_mode, xring_mode=xmode,
+                            )
                     else:
                         p0o, p0v, g0_r, p1o, p1v, g1_r = _drpa_response(
-                            b0_l, b1_l, eo_act, ev, f1_oo_act, f1_vv, omegas, weights)
+                            b0_l, b1_l, eo_act, ev, f1_oo_act, f1_vv, omegas, weights,
+                            complex_rpa_mode=crpa_mode, xring_mode=xmode,
+                        )
                     p0_oo += p0o
                     p0_vv += p0v
                     p1_oo += p1o
@@ -964,7 +1794,7 @@ def giao_shielding_correlated(
                     )
                     p0o, p0v, g0_m, p1o, p1v, g1_m = _mp2_response(
                         b0_l, b1_l, eo_act, ev, f1_oo_act, f1_vv, -c_os, -c_ss,
-                        kappa=kappa_val, unreg_fn=mp2_fn_l,
+                        unreg_fn=mp2_fn_l, reg_mode=reg_kind, reg_param=reg_param, max_tile_mb=max_tile_mb,
                     )
                     p0_oo += p0o
                     p0_vv += p0v
@@ -997,8 +1827,7 @@ def giao_shielding_correlated(
             d_ca_0 = Co_act @ z0_ca @ C_core.T
             d_unrel_0 = d_unrel_0 + d_ca_0 + d_ca_0.T
 
-        use_gpu_fxc = (_use_gpu_corr() and hasattr(fit_j, "fxc_set_ref")
-                       and len(getattr(fit_j, "gpus", ())) <= 1)
+        use_gpu_fxc = _use_gpu_corr() and hasattr(fit_j, "fxc_set_ref")
         if use_gpu_fxc:
             fit_j.fxc_set_ref(X_rks)
 

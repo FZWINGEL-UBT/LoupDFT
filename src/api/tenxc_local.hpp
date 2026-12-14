@@ -17,7 +17,8 @@ struct TenXcLocalOptions {
   double ax_lr_sl = 0.0;  // weight of semilocal LR exchange (X_full - X_sr) in V_eff (DDH: 1 - a_lr_scf)
   double ac = 0.5;        // weight of semilocal SR correlation in V_eff
   bool use_ityh = false;  // false: legacy HJS ratio; true: exact-constraint ITYH r2SCAN
-  int sr_c = 0;           // 0: sr_r2scan_drpa; 1: sr_pbe_drpa (zero built-in medium-range vdW)
+  int sr_c = 0;           // 0: sr_r2scan_drpa; 1: sr_pbe_drpa; 2: sr_r2scan (pure); 3: sr_r2scan_sosex;
+                          // 4: sr_r2scan_axk; 5: sr_r2scan_drpa_damp; 6: sr_pbe (pure)
   double vtau_floor = -1.0e30;  // coercive v_tau lower bound (e.g. -0.9 for 3d-TM stability)
 };
 
