@@ -7317,7 +7317,12 @@ bool periodic_isdf_should_engage(const System& s, const PeriodicXringOptions& op
       static_cast<std::size_t>(nk) * static_cast<std::size_t>(nk) * static_cast<std::size_t>(ng_est) *
       static_cast<std::size_t>(sum_nov) * elem_sz;
   const Arena& ar = s.dev->arena();
-  const std::size_t avail = (ar.capacity() > ar.used()) ? (ar.capacity() - ar.used()) : 0;
+  std::size_t cap_eff = ar.capacity();
+  if (s.params.arena_mb > 0.0) {
+    const std::size_t req_cap = static_cast<std::size_t>(s.params.arena_mb * 1048576.0);
+    cap_eff = std::min(cap_eff, req_cap);
+  }
+  const std::size_t avail = (cap_eff > ar.used()) ? (cap_eff - ar.used()) : 0;
   if (exact_store_bytes > (avail * 35) / 100) return true;
 
   // 2) Wall-time crossover calibrated against fused exact G-space (periodic_xring_gspace.cu)
