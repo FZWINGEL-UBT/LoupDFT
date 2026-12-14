@@ -714,6 +714,15 @@ def giao_shielding_correlated(
         )
 
     tol = float(os.environ.get("LOUPDFT_NMR_TOL", 1e-8)) if tol is None else float(tol)
+    # A nonlinear external polarizer (MACE-POLAR-1) enters the real Z-vector through central differences of
+    # V_emb. It runs in FP32 (1e-7 to 1e-6 relative scatter), so an absolute step of ~1e-6 on D leaves the
+    # difference at the noise level: the Z-vector then stalls near a 1e-2 residual (ala4 in water, 360
+    # iterations). Step relative to ||D0|| (1e-3 puts the noise at 1e-4 to 1e-3 of the environment response,
+    # itself ~1e-2 of the Z-vector operator, and the O(h^2) error near 1e-6), and stop the real
+    # Z-vector of an FP32 polarizer at a residual that noise allows (1e-5 changes shieldings by far less than
+    # 1e-3 ppm).
+    polar_fd_rel = float(os.environ.get("LOUPDFT_POLAR_FD_REL", 1e-3))
+    polar_zvec_tol = float(os.environ.get("LOUPDFT_POLAR_ZVEC_TOL", 1e-5))
     tx._ensure_scf_fits()
     mol = tx.mol
     nao = mol.nao
@@ -1049,8 +1058,9 @@ def giao_shielding_correlated(
                 _, vp = embedding.energy_vmat(dm0 + s * mat, is_final=False)
                 out += (np.asarray(vp, dtype=float) - v_emb_0) / s
             elif emb_has_polarizer:
-                # Track 3A external polarizer (e.g. MACE-POLAR) may be nonlinear in D -> central FD.
-                h = 1.0e-6 / max(norm, 1.0)
+                # Track 3A external polarizer (e.g. MACE-POLAR) may be nonlinear in D -> central FD, with a step
+                # relative to ||D0|| that stays well above the polarizer's FP32 noise (see polar_fd_rel).
+                h = polar_fd_rel * dm0_norm / norm
                 _, vp = embedding.energy_vmat(dm0 + h * mat, is_final=False)
                 _, vm = embedding.energy_vmat(dm0 - h * mat, is_final=False)
                 out += (np.asarray(vp, dtype=float) - np.asarray(vm, dtype=float)) / (2.0 * h)
@@ -1072,6 +1082,10 @@ def giao_shielding_correlated(
             return out
 
         a0_unrel, k0_unrel = h0_sym(d_unrel_0, return_k=True)
+        # only a polarizer that declares an FP32 noise floor (PolarMacePolarizer.recommended_conv_tol_ha) gets the
+        # looser real Z-vector tolerance; an FP64 polarizer keeps tol
+        noisy_polarizer = emb_has_polarizer and getattr(embedding.polarizer, "recommended_conv_tol_ha", None) is not None
+        tol_z0 = max(tol, polar_zvec_tol) if noisy_polarizer else tol
         rhs_z0 = -(l0_ai + 2.0 * (Cv.T @ a0_unrel @ Co))
 
         def apply_z0(z_arr):
@@ -1094,10 +1108,10 @@ def giao_shielding_correlated(
         if use_gpu_fxc and cphf_single and nv > 0 and nocc > 0:
             # Mixed-precision PCG with exact FP64 outer residual refinement (same contract as gks_cphf & zvec_imag)
             z0_fits = [fit_j] + [fk for fk, _ in k_fits if fk is not fit_j]
-            z0_sol, it_z0 = _cphf_refined(apply_z0, rhs_z0[None, :, :], de, tol, max_cycle, z0_fits,
+            z0_sol, it_z0 = _cphf_refined(apply_z0, rhs_z0[None, :, :], de, tol_z0, max_cycle, z0_fits,
                                           verbose=verbose, all_single=False)
         else:
-            z0_sol, it_z0, _ = _pcg(apply_z0, rhs_z0[None, :, :], de, tol, max_cycle, verbose=verbose)
+            z0_sol, it_z0, _ = _pcg(apply_z0, rhs_z0[None, :, :], de, tol_z0, max_cycle, verbose=verbose)
         z0 = z0_sol[0]
         cx_z0 = Cv @ z0
         d_z0_vo = cx_z0 @ Co.T
@@ -1114,6 +1128,7 @@ def giao_shielding_correlated(
             a0_tot = h0_sym(d_corr_0)
         timings["zvec_real"] = time.perf_counter() - t0
         timings["zvec_real_iterations"] = it_z0
+        timings["zvec_real_tol"] = tol_z0
 
         # ---- Step 4: First-Order Magnetic Imaginary Z-Vector ----
         t0 = time.perf_counter()
@@ -1178,11 +1193,12 @@ def giao_shielding_correlated(
                 h1_ep = np.asarray(embedding.giao_h1(dm0 + s * d_corr_0), dtype=float)
                 a1_known += (h1_ep - h1_emb_0) / s
             elif emb_has_polarizer:
-                embedding.energy_vmat(dm0 + h * d_corr_0, is_final=False)
-                h1_ep = np.asarray(embedding.giao_h1(dm0 + h * d_corr_0), dtype=float)
-                embedding.energy_vmat(dm0 - h * d_corr_0, is_final=False)
-                h1_em = np.asarray(embedding.giao_h1(dm0 - h * d_corr_0), dtype=float)
-                a1_known += (h1_ep - h1_em) / (2.0 * h)
+                hp = polar_fd_rel * dm0_norm / m0_norm   # FP32 polarizer: relative step (see polar_fd_rel)
+                embedding.energy_vmat(dm0 + hp * d_corr_0, is_final=False)
+                h1_ep = np.asarray(embedding.giao_h1(dm0 + hp * d_corr_0), dtype=float)
+                embedding.energy_vmat(dm0 - hp * d_corr_0, is_final=False)
+                h1_em = np.asarray(embedding.giao_h1(dm0 - hp * d_corr_0), dtype=float)
+                a1_known += (h1_ep - h1_em) / (2.0 * hp)
 
         # Response of K_0 to M1_known[x] (antisymmetric M1 induces zero J, XC, solvent, or embedding response)
         for x in range(3):
