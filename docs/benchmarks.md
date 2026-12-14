@@ -1,6 +1,6 @@
 # Performance Benchmarks
 
-Every figure on this page is a **direct wall-time measurement** recorded in `README.md`, `PLAN.md`, and `plans/tenxc-v3.md`. No roofline projections or cross-GPU extrapolations are included. Each table specifies the GPU architecture, software baseline, precision policy, and commit provenance.
+Every figure on this page is a **direct wall-time measurement** recorded in `README.md`, `PLAN.md`, `plans/tenxc-v3.md`, and verified commits on `main` (`92e0c73`). No roofline projections or cross-GPU extrapolations are included. Each table specifies the GPU architecture, software baseline, precision policy, and commit provenance.
 
 ---
 
@@ -39,6 +39,20 @@ Same-host comparison on one Colab NVIDIA A100-SXM4-40GB (`sm_80`, 12 Cascade Lak
 | Li54 PBE | **0.34 s** (defaults within 1%) | 1.21 s (`local-TF`, $\beta=0.7$, `1e-11`) | **3.52×** | **4.03×** |
 | Si216 PBE | **4.14 s** (`nbands=486`; defaults `5.84 s`) | 8.06 s (`local-TF`, $\beta=0.7$, `1e-9`) | **1.95×** | **2.15×** |
 
+### Asymmetric Slab Electrostatics vs. Quantum ESPRESSO 7.6 CPU (`PLAN.md` §18)
+
+Measured 12 Dec 2026 (`4492b70`): `murphy` **1× RTX 4000 Ada** (`sm_89`, 130 W) vs. `leto` **24–25 physical cores Xeon w7-2595X** (MKL + MPI). Under `tefield=.true.`, QE 7.6 disables all crystal symmetry (`nsym=1`), whereas LoupDFT preserves the $z$-fixing in-plane subgroup ($C_{3v}$, `nsym=6`):
+
+| Slab System & Mode | QE 7.6 CPU (24–25 Xeon cores) | LoupDFT GPU (1× RTX 4000 Ada) | Notes / Speedup |
+| --- | --- | --- | --- |
+| 4L $(2\times 2)$ `Au(111)+CO` NC, `3×3×1`, 3D PBC ($L_z=38$) | `20.87 s` (`nsym=6, nk=3`, `-np 24 -nk 3`) | **`19.29 s`** (`1e-9/1e-7`) | 18 atoms, 314 $e^-$, `ecut=22 Ha`, PBE, MV `0.015 Ha` |
+| 4L $(2\times 2)$ `Au(111)+CO` NC, `3×3×1`, Dipole ($L_z=38$) | `47.69 s` (`-nk 3`) / `22.78 s` tuned (`-np 25 -nk 5`, `nsym=1, nk=5`, force err `3.60e-6`) | **`19.04 s`** (`1e-8/1e-6`, err `2.50e-6`, `nsym=6, nk=3`); `21.07 s` (`1e-9/1e-7`, err `8.2e-7`) | `< 0.1%` dipole overhead vs 3D; built-in work functions `5.06 / 4.66 eV` |
+| 4L $(2\times 2)$ `Au(111)+CO` NC, **`6×6×1`**, Dipole ($L_z=38$) | `108.34 s` tuned (`-np 24 -nk 6`, `nsym=1, nk=20`; `135.6 s` at `-np 20 -nk 20`) | **`37.11 s`** (`nsym=6, nk=7`, tight `1e-9/1e-7`) | **2.92× faster** (1 GPU vs 24 Xeon cores); work functions `5.07 / 4.62 eV` |
+| 4L $(2\times 2)$ `Au(111)+CO` NC, `3×3×1`, 2D truncation ($L_z=52$) | `27.45 s` (incl. 2D stress) | **`25.25 s`** (`1e-9/1e-7`, incl. 2D stress) | Work functions `5.09 / 4.75 eV` |
+| 4L $(2\times 2)$ `Au(111)+O` PAW (JTH 1.1), `3×3×1`, 3D PBC ($L_z=36$) | `17.60 s` | `25.08 s` (`1e-9/1e-7`) | 17 atoms, 182 $e^-$, `ecut=20/120 Ha`, `nbnd=108` |
+| 4L $(2\times 2)$ `Au(111)+O` PAW, `3×3×1`, Dipole ($L_z=36$) | `35.81 s` (`-nk 3`) / `22.52 s` tuned (`nsym=1, nk=5`, force err `1.63e-5`) | **`21.73 s`** (`1e-8/1e-6`, err `7.23e-6`, `nsym=6, nk=3`); `26.31 s` (`1e-9/1e-7`, err `4.3e-7`) | Built-in work functions `5.04 / 5.70 eV` |
+| 4L $(2\times 2)$ `Au(111)+O` PAW, `3×3×1`, 2D truncation ($L_z=48$) | `23.94 s` (incl. 2D stress) | `31.98 s` (`1e-9/1e-7`, incl. 2D stress) | Work functions `5.06 / 5.73 eV` |
+
 !!! note "Earlier desktop CPU comparison"
     Against Quantum ESPRESSO 7.5 on 16 cores of a Core Ultra 7 270K Plus (MPI, OpenBLAS 0.3.29, `K_POINTS gamma`) at equal force accuracy, an earlier LoupDFT build (`4693921`) on an RTX 4000 Ada was ~2× faster on Si64 (`2.1–2.5 s` vs `4.8 s`), LiF64 (`1.63 s` vs `3.5 s`), and Si216 (`27.6 s` vs `66 s` at QE's looser threshold), and slower on 8-atom cells (`PLAN.md` §9).
 
@@ -55,7 +69,7 @@ On consumer and workstation GPUs such as the RTX 4000 Ada, native FP64 GEMM thro
 | FP32 start + mixed LOBPCG finish (complex) | `25c7112` | 7.43 |
 | Potential-difference $HX$ update + corrected deflation | `03910eb` | 6.21 |
 | Real $\Gamma$-point wavefunctions (half sphere, 2 bands/FFT) | `cec27c9` | 3.28 |
-| FP32 Rayleigh-Ritz solve for real wavefunctions | `70d279a` | 2.98 |
+| FP32 Rayleigh–Ritz solve for real wavefunctions | `70d279a` | 2.98 |
 | Pruned y-z slab transforms over occupied sticks | `ead27e4` | 2.59 |
 | Generated register x-FFT fused with $V_{\text{loc}}\psi$ | `3202753` | 2.27 |
 | Search directions, host LAPACK, tail rotations, automatic Kerker | `6afb0ce` | **0.78** |
@@ -136,7 +150,7 @@ Velocity-Verlet NVE with `restart_xl=5, restart_xl_steps=3` (`d7b78e7` / `367058
 
 ---
 
-## Crystal GIPAW & Molecular GIAO NMR
+## Crystal GIPAW, Molecular GIAO NMR & Solvation / QM-MACE
 
 ### Crystal GIPAW NMR vs. QE-GIPAW (Murphy, 10 Dec 2026)
 
@@ -148,9 +162,9 @@ Same-host comparison on Murphy (1× RTX 4000 Ada vs. 18-core Xeon w5-2565X with 
 | Ultrasoft, 40/400 Ry (`b73f286`) | `1.15 + 10.20 s` (2 pools) | `1.46 + 4.60 s` (`6.7–7.1 s` proc) | **2.2×** | **1.6×** |
 | PAW, 40/240 Ry PBE (`b73f286`) | `1.98 + 10.93 s` (QE 7.6 build) | `1.72 + 5.37 s` (`7.7 s` proc) | **2.0×** | **1.7×** |
 
-### Molecular GIAO NMR, COSX, LDF & Analytic Gradients (`PLAN.md` §§14, 16)
+### Single-GPU Molecular GIAO NMR, COSX, LDF, Gradients & Solvation (`PLAN.md` §§14, 15.36–15.41, 16)
 
-**Molecular `shielding()` (PBE0 / `pcSseg-2`, `def2-universal-jkfit`, grid level 3):**
+**Historical single-GPU `shielding()` baseline (PBE0 / `pcSseg-2`, `def2-universal-jkfit`, grid level 3):**
 
 | Molecule (Atoms, $N_{\text{AO}}$) | GPU & Commit | LoupDFT Native Wall (s) | Breakdown / Comparison |
 | --- | --- | ---: | --- |
@@ -159,6 +173,11 @@ Same-host comparison on Murphy (1× RTX 4000 Ada vs. 18-core Xeon w5-2565X with 
 | Ala₄ (43, 1064) | Murphy RTX 4000 Ada (`fdcfa09`) | **~60** | DF build `8.8`, SCF `22.6`, GIAO J/K `15.8` |
 | Caffeine (24, 644) | Coraline RTX A4000 (`885ecd9`) | **10.88** (auto) | `work_host`: `11.28 s` (+3.7%); `direct`: `108.87 s` (10.0×, `<= 1e-4 ppm`) |
 | Ala₄ (43, 1064) | Coraline RTX A4000 (`885ecd9`) | **43.10** (auto) | `hwsplit` (7.55 GiB arena): `52.06 s` (+20.8%); `direct`: `450.36 s` (10.3×, `<= 3e-4 ppm`) |
+
+**Slow-FP64 workstation stage accelerations (RTX 4000 Ada, `PLAN.md` §§15.36, 15.38–15.39, 15.41, isolated stage medians, not whole shielding times):**
+
+- **Compact 224-product warp kernel + primitive sharing (`195d39e`, `9c62ab6`, `4db8b4e`):** Ordinary 3-center integrals fell `1,147 → 851 ms` (`Ala4/pcSseg-2`) and `1,317 → 1,040.5 ms` (`Ala8/pcSseg-1`); magnetic 3-center integrals fell `1,632 → 1,340 ms` and `1,990 → 1,718 ms`. (Retained strictly for slow-FP64 GPUs with FP32/FP64 ratio $\ge 16$; disabled on A100 where it regressed.)
+- **Grouped Becke point-lane partition (`a53664d`):** Fine-grid partition fell `152 → 79 ms` on `Ala4` (511,216 points) and `845 → 583 ms` on `Ala8` (988,728 points), exact weight parity.
 
 **Seminumerical exchange (`COSX`) & Local DF (`LDF`) scaling (`PLAN.md` §14):**
 
@@ -172,9 +191,33 @@ Same-host comparison on Murphy (1× RTX 4000 Ada vs. 18-core Xeon w5-2565X with 
   - Ala₄ (`nao=1064`): `int3c_ip` `11.19–11.28 → 6.68–6.70 s` (**1.68×**), total gradient `22.73–22.92 → 18.24–18.23 s`.
 - **Alanine BFGS optimization (`fmax = 0.001 eV/Å`, Leeloo shared RTX 4000 Ada):** Native GPU completed 78 steps in **`412 s`** (warm SCF `4–7` cycles, mean SCF `3.05 s`, gradient `2.15 s`) vs. CPU PySCF 77 steps in `800 s` (aligned RMSD `1.7e-4 Å`).
 
+**Solvation & QM/MACE Snapshot NMR (`459c983`, `206c671`):**
+
+- **Mode A explicit-droplet snapshot NMR (`206c671`, RTX A4000 `sm_86`):** End-to-end showcase in `benchmarks/solvation_nmr/run_benchmark.py` with $O(N)$ `ddCOSMO` outer continuum ran at **`7.77 s/snapshot`**.
+- **BLAS CGS2 GMRES (`459c983`):** Replacing per-dot-product MGS2 loops with 2-pass `dgemv` CGS2 and single-GEMV basis updates in `GtoPcm::solve_gmres` and `GtoDdCosmo::solve_B_gmres` cut host-device synchronizations by `~15×`.
+
 ---
 
-## TenXC GPU Timings (`plans/tenxc-v3.md`)
+## Molecular TenXC v4, Correlated NMR & Phase 2 Timings
+
+### Molecular `TenXC.v4` 3d-TM & Open-Shell UKS Speedups (`b989cc2`, `837fbbe`, `1948a2f`, `9ec48e5`)
+
+ABBA-verified molecular `TenXC.v4` speedups on **RTX 4000 Ada (`sm_89`)** with exact FP64 energy parity:
+
+| Commit & Optimization | System (Basis) | Measured Speedup / Wall Time | Energy Parity |
+| --- | --- | --- | --- |
+| **`b989cc2`:** Fused mode-8 RI-dRPA + canonical $\kappa$-MP2, FP32 UKS XC/SCF + shifted-DIIS handoff, tangent stability | `Fe(CO)5` | **2.16×** total / **2.68×** SCF | `dEscf = 2.8e-9 Ha` |
+| **`b989cc2`:** Same | `Mn(CO)5` (UKS) | **3.44×** total / **3.92×** SCF | `dEscf = 8.8e-11 Ha` |
+| **`b989cc2`:** Same | `UracilDimer` | **1.01×–1.06×** total | `dEscf < 7e-10 Ha` |
+| **`b989cc2`:** Occupied-virtual tangent + FP32 linear $K$ in `check_stability` | Stability Davidson response | **6× faster** (exact FP64 preserved for Newton steps) | exact |
+| **`1948a2f`:** Coarse-grid + FP32 `gpu_response` | Stability & Newton response | **~10× faster** response evaluations | `1e-8` SCF / `1e-6` post-SCF |
+| **`837fbbe`:** Dual-spin stacked mGGA XC GEMMs (Ozaki slices 8 → 2/chunk) + incremental UKS XC/K (`murphy`, ABBA vs `288369c`) | `cucl4_d2d` (`def2-TZVP`, UKS) | SCF `6.99 → 5.30 s` (**1.32×**), total `7.62 → 5.94 s` (**1.28×**) | `dEscf = 1.8e-12 Ha` |
+| **`837fbbe`:** Same | `fe_h2o6_hs` (`def2-TZVP`, UKS) | SCF `23.57 → 19.11 s` (**1.23×**), total `25.19 → 20.72 s` (**1.22×**) | `dEscf = 5.0e-12 Ha` |
+| **`837fbbe`:** Same | `benzene_dimer` (`def2-TZVP`) | SCF `3.35 → 3.33 s` (`1.01×`), total `7.21 → 7.18 s` | `dEscf = 1.1e-12 Ha` |
+| **`837fbbe`:** Isolated `GtoGrid::vxc_uks` kernel | `uks_f64` / `uks_m3` | `567.8 → 401.6 ms` (**1.41×**); incremental `uks_m3`: `78.7 ms` | `0.00e+00 Ha` / `max\|dV\| <= 1.6e-10` |
+
+- **Newton-SCF memory fix (`9ec48e5`):** Eliminated bump-arena-leaking `fit_j.set_grid` toggles inside RKS/UKS `gpu_response`, reused attached `(mo_coeff, mo_occ)`, and added chunked $K$-factor (`<= 128 MiB`) and `_can_use_k_right` (`<= 256 MiB`) guards — resolving GPU arena OOM on `Fe(CO)5/pcSseg-2` (`nao=433`, `grid_level=4`, `single_switch=None`) during CIAH/Newton SCF.
+- **Native CUDA correlated GIAO-TenXC NMR (`f0ab5a2`, `1ecdb91`, `f85d71e`):** `src/operators/gto_rpa_nmr.{hpp,cu}` eliminates 11 of 28 $P \times P \times OV$ GEMMs per frequency in RI-dRPA response and halves in-core covariant Fock / $g_1$ GEMMs via $(k,a) \leftrightarrow (j,b)$ symmetry in SCS-RI-MP2 (with scoped cuBLAS 53-bit FP64 emulation on slow-FP64 CUDA 13+ GPUs; inherited automatically by $\kappa > 0$ regularized SR-MP2), paired with single-pass `giao_k_mat`, AO-contracted `gamma_lagrangian_nmr`, and fused `fxc_apply` / `fxc_giao`. On the matched-basis `pcSseg-2` benchmark vs GIAO-CCSD(T) (17 heavy nuclei across 12 molecules, `1ecdb91`), `TenXC.v4-FULL` achieved **MAE 4.67 ppm / RMSE 6.20 ppm** vs GIAO-CCSD `5.07 / 8.29 ppm`, GIAO-MP2 `15.78 / 26.60 ppm`, and PBE0 `38.33 / 51.55 ppm`.
 
 ### Phase 2 Numerical Controls on Alanine (`plans/tenxc-v3.md` §3)
 
@@ -187,7 +230,7 @@ Alanine (`def2-TZVP` / `def2-universal-jkfit`, 228 AOs, Murphy RTX 4000 Ada, 4 C
 | **D**: C + `rpa_f32=True` | 429 | 11 | 3.583 | 0.034 | 4.268 | 5,199 | `+0.658` |
 | **B**: D + `coarse_grid_level=0`, `single_switch=0.01` | 429 | 17 | 1.439 | 0.034 | **2.125** | 5,199 | `+0.740` |
 
-**Recent kernel & fit improvements on Murphy (warmed ABBA/BAAB, `plans/tenxc-v3.md` §§1.3–1.4):**
+**Kernel & fit improvements on Murphy (warmed ABBA/BAAB, `plans/tenxc-v3.md` §§1.3–1.4):**
 
 - **Signed $\tau$ potential projection (Ozaki off):** Alanine `2.125 → 1.899 s` (**−10.62%**, $|\Delta E| = 5.70 \times 10^{-11}$ Eh); ethanol (129 AOs) `0.599 → 0.581 s`.
 - **Host Rys reuse + dense shell-pair grouping (`4226dbf` vs `5b3c193`, `TenXC.screened`, `sm_86` binary on Murphy):** Alanine Ozaki on `2.088 → 1.949 s` (cold `2.420 → 2.274 s`, peak `5,577 MiB`, bitwise identical), Ozaki off `2.208 → 2.063 s`; ethanol `0.866 → 0.782 s`.
@@ -195,7 +238,7 @@ Alanine (`def2-TZVP` / `def2-universal-jkfit`, 228 AOs, Murphy RTX 4000 Ada, 4 C
 ### Historical Ozaki INT8→FP64 vs. Native FP64 Scaling (`plans/tenxc-v3.md` §7.3)
 
 !!! note "Historical baseline"
-    The table below records the earlier `cb627cf`-era TenXC v3 physical baseline (`N_omega=20` Gauss-Legendre, Leto RTX 4000 Ada `sm_89` with `1.37 GiB` background VRAM held by another user process). It demonstrates Ozaki INT8→FP64 acceleration vs. native FP64 on weak-FP64 GPUs; it is not directly comparable to the Phase 2 / screened models above.
+    The table below records the earlier `cb627cf`-era TenXC v3 physical baseline (`N_omega=20` Gauss-Legendre, Leto RTX 4000 Ada `sm_89` with `1.37 GiB` background VRAM held by another user process). It demonstrates Ozaki INT8→FP64 acceleration vs. native FP64 on weak-FP64 GPUs; it is not directly comparable to `TenXC.v4` or Phase 2 / screened models above.
 
 | Molecule (Basis) | Atoms / $N_{\text{AO}}$ / $N_{\text{aux}}$ | GEMM Mode | SCF (s) | RPA Total (s) | Total Wall (s) | Peak VRAM (MiB) |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
@@ -207,33 +250,73 @@ Alanine (`def2-TZVP` / `def2-universal-jkfit`, 228 AOs, Murphy RTX 4000 Ada, 4 C
 
 ---
 
-## Multi-GPU Strong Scaling Summary
+## Periodic TenXC v5 GPU Speedups
 
-Measurements from `main` and from the active development branch `mgpu-scaling-16b` are listed separately below (see [Multi-GPU & ROCm/HIP](guide/multi-gpu-and-rocm.md) for methodology and placement caveats).
+Replacing 3D slab FFT loops across Periodic TenXC v5 (`System.tenxc_v5()`) with exact G-space Parseval batched GEMMs, a GPU-side 3D Miller LUT, and single-call stacked 56-bit INT8 Ozaki complex GEMMs delivered **14.8×–35.1×** cumulative speedups over `cf2b38b` (which itself already delivered **2.5×–3.6×** via `Opt1-3D` pruned FFTs and FP32 dynamic RPA at `< 3e-8 Ha` parity). All rows below are same-process ABBA-verified measurements:
 
-### `main` — Historical 4× A100-SXM4-80GB Run (`PLAN.md` §15.2)
+| Optimization Stage (Commit) | GPU | `Si_222` | `LiCoO2_222` | `NiO_AFM2_222` (`nspin=2`) | `TiO2_rut_224` | Parity |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| **`LrBandExchange`** exact G-space Q-basis LR exchange (`8ac1fc3` vs `cf2b38b`) | RTX A4000 (`sm_86`) | `1.39×` | `51.3 → 9.77 s` (**5.26×**) | `281.1 → 41.73 s` (**6.74×**) | — | `dEtot <= 3.0e-8 Ha` (`Si` `1.1e-14`) |
+| **`LrBandExchange`** (`8ac1fc3` vs `cf2b38b`) | RTX 4000 Ada (`sm_89`) | `1.31×` | `42.2 → 7.84 s` (**5.38×**) | — | — | `dEtot = 1.3e-8 Ha` |
+| **+ G-space Parseval EXX velocity** `i[K_LR, r]` (`ab20d89`) | RTX A4000 (`sm_86`) | — | `9.64 → 4.68 s` (`10.97×` cum.) | `41.66 → 18.59 s` (`15.12×` cum.) | `68.68 → 53.24 s` (`4.12×` cum.) | `dHW <= 1.0e-14`, `dEps <= 5.7e-14` |
+| **+ G-space Parseval RPA body** `M_tile` (`94ec51a`) | RTX A4000 (`sm_86`) | — | `4.61 → 3.82 s` (`13.4×` cum.) | `18.35 → 14.66 s` (`19.2×` cum.) | `53.24 → 52.25 s` (`4.2×` cum.) | `dEtot <= 9.5e-8 Ha`, `dEps <= 4.8e-14` |
+| **+ GPU 3D Miller LUT, `pcut=10.5ω`, stacked Ozaki** (`2856bbd`) | RTX A4000 (`sm_86`) | **0.62 s** (`1.03×` Ozaki) | **3.07 s** (`1.03×`) | **8.19 s** (**34.3×** vs `cf2b38b`) | **14.45 s** (**15.2×** vs `cf2b38b`) | `dGap < 1e-14 eV`, `< 1e-10 Ha` |
+| **+ GPU 3D Miller LUT, `pcut=10.5ω`, stacked Ozaki** (`2856bbd`) | RTX 4000 Ada (`sm_89`) | **0.51 s** (`1.03×` Ozaki) | **2.51 s** (`1.02×`) | **6.61 s** (**35.1×** vs `cf2b38b`) | **11.92 s** (**14.8×** vs `cf2b38b`) | `dGap < 1e-14 eV`, `< 1e-10 Ha` |
 
-Single-shot Modal 4× A100-SXM4-80GB run (11 Dec 2026; backend not logged, cold setup not isolated):
+- **Large supercell arena headroom (`e2ae765`):** Raising `LrBandExchange`'s `gscope` budget from 45% to 65% with dynamic `chunk_g` avoided FFT fallback on 28-atom `Pnma` `LiMnPO4` (`nspin=2`, `nbands=136`, `arena_mb=13312`, RTX 4000 Ada `sm_89`), dropping wall time from **`> 25 min` to `217.2 s`** per `tenxc_v5()` call (**> 4×** faster).
 
-| Case (`tools/mgpu_bench.py`) | Metric | 1 GPU | 2 GPUs | 4 GPUs | 1 → 4 Speedup |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `si64_k` (10 k-points, 10 steps) | SCF (`t_total`) | 6.830 s (7.893 s) | 6.283 s (7.335 s) | 4.997 s (6.273 s) | **1.37×** SCF |
-| `quartz_nmr` (64 k-points, 13 steps) | NMR (`t_total`) | 4.462 s (5.663 s) | 2.536 s (3.868 s) | 1.639 s (3.028 s) | **2.72×** NMR |
-| `si216_gamma` ($\Gamma$, 11 steps) | SCF (`t_total`) | 5.141 s (5.419 s) | 3.662 s (4.402 s) | 3.017 s (3.624 s) | **1.70×** SCF |
+---
 
-### Active Branch (`mgpu-scaling-16b`) — Verified 4× A100-SXM4-40GB (`PLAN.md` §§15.4–15.5)
+## Multi-GPU Strong Scaling on `main` (A100-SXM4)
 
-!!! info "Active branch results — not yet on `main`"
-    Measured on four distinct A100-SXM4-40GB GPUs with confirmed NCCL `2.30.7` (12 Dec 2026).
+All multi-GPU measurements below are merged on `main` (`92e0c73`, `PLAN.md` §§15.4–15.45) and were run on **distinct physical NVIDIA A100-SXM4 GPUs** with confirmed NCCL transport (see [Multi-GPU & ROCm/HIP](guide/multi-gpu-and-rocm.md) for methodology, placement boundaries, and setup caveats).
 
-| Case (Branch `mgpu-scaling-16b`) | Metric | 1 GPU | 2 GPUs | 3 GPUs | 4 GPUs | Best Speedup |
+### Multi-GPU Molecular PBE0 GIAO NMR (A100-SXM4-80GB, `PLAN.md` §§15.21–15.45)
+
+Dense PBE0 GIAO NMR (`def2-universal-jkfit`, grids `0 → 3`, SCF `1e-10 Ha` / `1e-7`, CPHF `1e-7`), warm process with **fresh fits, grids, SCF, and final shielding tensors** per solve (excluding cold process/communicator initialization and teardown). Speedups compare against the **faster** of the two single-GPU samples:
+
+| Revision / Milestone | System | 1 GPU (s) | 2 GPUs (s) | 4 GPUs (s) | 2 / 4 GPU Speedup | Stage Highlights |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `42ae69a` baseline (§15.21) | `Ala4 / pcSseg-2` | 7.096 | 4.407 | 2.913 | — | Pre-device-fitting / pre-compact-row baseline |
+| `42ae69a` baseline (§15.21) | `Ala8 / pcSseg-1` | 15.301 | 10.302 | 7.772 | — | Same |
+| `0ce8093` (§15.37 / `README.md`) | `Ala4 / pcSseg-2` | 3.956 | 2.119 | **1.173** | **1.87× / 3.37×** | FP64 CPHF residual replacement (`<= 1.54e-8`); response `3.70×` |
+| `0ce8093` (§15.37 / `README.md`) | `Ala8 / pcSseg-1` | 8.464 | 4.376 | **2.334** | **1.93× / 3.63×** | FP64 CPHF residual replacement (`<= 4.29e-9`); response `3.81×` |
+| `07b3e36` (§15.44, late TF32 CPHF) | `Ala4 / pcSseg-2` | 3.731 | 1.988 | **1.122** | **1.87× / 3.32×** | CPHF+nuclei `0.225 → 0.172 s` (**3.89×** scaling) |
+| `07b3e36` (§15.44, late TF32 CPHF) | `Ala8 / pcSseg-1` | 7.835 | 4.019 | **2.163** | **1.95× / 3.62×** | CPHF+nuclei `0.665 → 0.524 s` (**3.94×** scaling) |
+| `c081173` (§15.45) | `Ala4 / pcSseg-2` | 3.670 | 1.997 | **1.102** (`faca54a`: `1.070`) | — | Cross-rank max `3.01e-11 Ha`, `0.000386 ppm` iso |
+| `c081173` (§15.45) | `Ala8 / pcSseg-1` | 7.822 | 4.104 | **2.167** (`faca54a`: `2.114`) | — | Independent FP64 CPHF residual `<= 1.59e-8` |
+
+**Large-basis scaling & sampled VRAM capacity (`c081173`, `PLAN.md` §15.45, A100-SXM4-80GB, single sample per placement; NVML 40 ms sampled peak GiB on a participating card):**
+
+| System | AO / Aux | 1 GPU (s / peak GiB) | 2 GPUs (s / GiB per card) | 4 GPUs (s / GiB per card) | Scaling & Capacity Notes |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `Ala4 / pcSseg-3` | 2238 / 1989 | 19.525 s / `49.42 GiB` | 10.083 s / `41.13 GiB` | **5.316 s / `22.92 GiB`** | **3.67×** (1→4); strict `single_switch=None`: `20.798 / 10.114 / 7.351 s` (`1.19e-11 Ha`, separate allocations) |
+| `Ala8 / pcSseg-2` | 2064 / 3865 | *host work planned* (`84.83 GiB` resident) | 15.402 s / `61.13 GiB` | **7.860 s / `36.00 GiB`** | **1.96×** (2→4); 2 vs 4 parity `1.28e-11 Ha`, `0.000322 ppm` iso |
+| `Ala8 / pcSseg-3` | 4338 / 3865 | — | — | **Refused before allocation** | `110.25 GiB/rank` planned vs `70.73 GiB` available after reserves |
+
+**Workspace & stored-fit memory savings across 4× A100-SXM4-80GB (`PLAN.md` §§15.23, 15.25, 15.28–15.29):**
+
+- **Reclaimable FP32 exchange + grid orbital caches (`6765b1b`, `a27127e`):** Avoided separate device allocations totaling **`9.08 GiB`** (`8.39 + 0.70 GiB`) on `Ala4/pcSseg-2` and **`12.76 GiB`** (`11.84 + 0.91 GiB`) on `Ala8/pcSseg-1` across four cards (cumulative allocation requests, not peak VRAM).
+- **Compact screened DF rows (`714e2b1`, `8ed9776`):** Reduced stored 1-card $B$ + inverse map from `8.40 → 4.82 GiB` (`Ala4/pcSseg-2`) and `11.86 → 5.36 GiB` (`Ala8/pcSseg-1`), and the largest 4-card shard from `2.102 → 1.208 GiB` and `2.967 → 1.341 GiB`.
+
+### Multi-GPU Plane-Wave SCF & Crystal GIPAW NMR (`PLAN.md` §§15.4–15.8, 15.45)
+
+| Case (Hardware & Commit) | Metric | 1 GPU | 2 GPUs | 3 GPUs | 4 GPUs | Best Speedup |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `Si216 Γ` (ABBA/BAAB medians on 2/4 GPUs) | SCF | 5.132 s | 3.647 s | — | 2.735 s | **1.88×** (4 GPUs) |
-| `Si64`, 10 irr. k-points (ABBA/BAAB medians) | SCF | 6.470 s | 5.233 s | — | 3.849 s | **1.68×** (4 GPUs) |
-| Quartz 64-k, 25 Ha (§15.4 single runs) | NMR (`total`) | 3.722 s (4.846 s) | 2.164 s (3.637 s) | — | 1.433 s (2.749 s) | **2.60×** NMR (4 GPUs) |
-| Quartz 64-k, 25 Ha (`d84c112`, §15.5) | First NMR | 3.572 s | 2.140 s | — | 1.439 s | **2.48×** (4 GPUs) |
-| Quartz 9-atom $\Gamma$, 25 Ha (median of 2) | NMR | 0.339 s | 0.298 s | 0.249 s | 0.254 s | **1.36×** (3 GPUs) |
-| Quartz 27-atom $\Gamma$, 20 Ha, 84 bands | NMR | 0.771 s | 0.580 s | **0.367 s** | 0.384 s | **2.10×** (3 GPUs) |
+| `Si216 Γ` (4× A100-40GB, §15.4, ABBA/BAAB medians on 2/4) | SCF only | 5.132 s | 3.647 s | — | 2.735 s | **1.88×** (4 GPUs) |
+| `Si216 Γ` (4× A100-80GB, `af11c76`, §15.45, total / SCF) | Total (SCF) | 5.737 s (5.259 s) | 3.733 s (3.453 s) | — | 3.166 s (2.693 s) | **1.95×** SCF (4 GPUs) |
+| `Si64`, 10 irr. k-points (4× A100-40GB, §15.4) | SCF only | 6.470 s | 5.233 s | — | 3.849 s | **1.68×** (4 GPUs) |
+| `Si64`, 10 irr. k-points (4× A100-80GB, `af11c76`, §15.45) | Total (SCF) | 7.181 s (6.781 s) | 5.466 s (5.165 s) | — | 4.146 s (3.780 s) | **1.79×** SCF; commit `515 → 347 ms` |
+| Quartz 64-k, 25 Ha (4× A100-40GB, §15.4 single runs) | NMR (`total`) | 3.722 s (4.846 s) | 2.164 s (3.637 s) | — | 1.433 s (2.749 s) | **2.60×** NMR (4 GPUs) |
+| Quartz 64-k, 25 Ha (4× A100-40GB, `d84c112`, §15.5) | First NMR | 3.572 s | 2.140 s | — | 1.439 s | **2.48×** (4 GPUs) |
+| Quartz 9-atom $\Gamma$, 25 Ha (4× A100-40GB, §15.5 → §15.6) | Repeat NMR | 0.339 s | 0.298 s | 0.249 s (`nmr_eig=1`: `44.4 ms`) | 0.254 s (`46.7 ms`) | 3 GPUs optimal for $\Gamma$ |
+| Quartz 27-atom $\Gamma$, 20 Ha, 84 bands (§15.5 baseline) | Repeat NMR | 771 ms | 580 ms | 367 ms | 384 ms | **2.10×** (3 GPUs) |
+| Quartz 27-atom $\Gamma$ + `nmr_eig=1` (`3dafc02`, §15.6) | Repeat NMR | 345.8 ms | 230.9 ms | 140.4 ms | 131.8 ms | **2.62×** (4 GPUs); `nmr_eig=2`: `145.5 ms` |
+| Quartz 27-atom $\Gamma$ + projected CG (`3f7898a`, §15.7) | Repeat NMR | 232.7 ms | 153.0 ms | 95.1 ms | 94.9 ms | **2.45×** (1× RTX 4000 Ada: `924.7 → 724.3 ms`) |
+| Quartz 27-atom $\Gamma$ + shifted Sternheimer (`314c55d`, §15.8) | Repeat NMR | — | — | **86.67 ms** | **85.21 ms** | Shifted CG `21.94 → 19.81 ms` (4 GPUs) |
+
+!!! note "Historical pre-optimization 4× A100-80GB snapshot (`PLAN.md` §15.2)"
+    An earlier single-shot Modal 4× A100-SXM4-80GB run (11 Dec 2026, cold setup not isolated) recorded `si64_k` SCF `6.830 → 4.997 s` (`1.37×`), `quartz_nmr` `4.462 → 1.639 s` (`2.72×`), and `si216_gamma` SCF `5.141 → 3.017 s` (`1.70×`).
 
 ---
 
@@ -241,5 +324,5 @@ Single-shot Modal 4× A100-SXM4-80GB run (11 Dec 2026; backend not logged, cold 
 
 - [Oracle Verification](verification.md) — accuracy bounds behind all timed configurations
 - [Multi-GPU & ROCm/HIP](guide/multi-gpu-and-rocm.md) — rank layout, scaling bottlenecks, and ROCm status
-- [TenXC Functional](tenxc.md) — chemistry panels, ablations, and screened preset analysis
+- [TenXC Functional](tenxc.md) — chemistry panels, ablations, and molecular/periodic v4/v5 details
 - [Warm Restarts & XL-BOMD](guide/restarts-and-xlbomd.md) — dynamics settings and NVE drift behavior

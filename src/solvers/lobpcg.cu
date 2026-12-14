@@ -80,13 +80,14 @@ double LobpcgSearch::measure(const std::vector<double>& norms, const double* len
   }
 
   widest_ = 0;
+  const double threshold = (opt_.compact_ritz ? 0.5 : 0.2) * opt_.tol;
   for (int ks = 0; ks < nks_; ++ks) {
     int count = 0;
     for (int b = 0; b < nb_; ++b) {
       const std::size_t v = static_cast<std::size_t>(ks) * nb_ + b;
       const double r = (*opt_.weights)[v] * length(v);
       rmax = std::max(rmax, r);
-      wanted_[v] = (b >= nconv_ && b < nconv_ + 2) || r > 0.2 * opt_.tol;
+      wanted_[v] = (b >= nconv_ && b < nconv_ + 2) || r > threshold;
       count += wanted_[v];
     }
     widest_ = std::max(widest_, count);
@@ -176,10 +177,11 @@ void ortho_block(Device& dev, Cplx<R>*& v, Cplx<R>*& hv, int nks, int m, int npw
         t[idx] = C{static_cast<R>(inv[idx].re), static_cast<R>(inv[idx].im)};
       });
       ScopedTimer timer(dev, "search block: products with the inverse");
-      for (C** block : {&v, &hv}) {
-        wave_gemm(dev, real, 'N', 'N', npw, m, m, one, *block, npw, sx, t, m, sm, zero, scratch, npw, sx, nks);
-        std::swap(*block, scratch);
-      }
+      // The first product consumes V before the second can reuse its storage.
+      // Only scratch is in flight during that second product.
+      wave_rotate_pair(dev, real, npw, m, m, one, v, hv, t, m, sm, zero, scratch, v, nks);
+      std::swap(v, scratch);
+      std::swap(hv, scratch);
       if (sv) {  // the S images are this solver's own arrays, not shared blocks: copied back
         wave_gemm(dev, real, 'N', 'N', npw, m, m, one, sv, npw, sx, t, m, sm, zero, scratch, npw, sx, nks);
         dev.copy(sv, scratch, bytes);
@@ -233,17 +235,18 @@ bool search_metric(Device& dev, bool real, int nks, int na, int npw, bool have_p
   ArenaScope scope(dev.arena());
   Arena& ar = dev.arena();
   const int d = have_p ? 2 * na : na;
-  const i64 s = static_cast<i64>(d) * d, sa = static_cast<i64>(na) * npw, len = s * nks;
+  const i64 s = static_cast<i64>(d) * d, len = s * nks;
   C* sg = ar.alloc<C>(len);
   c64* g = ar.alloc<c64>(len);
   c64* inv = ar.alloc<c64>(len);
   double* scale = ar.alloc<double>(static_cast<i64>(nks) * d);
-  const C one{1, 0}, zero{0, 0};
+  WaveGram<R> jobs[3];
+  int count = 0;
   const C* v[2] = {w, p};
   for (int i = 0; i < d / na; ++i)
     for (int j = i; j < d / na; ++j)
-      wave_gemm(dev, real, 'C', 'N', na, na, npw, one, v[i], npw, sa, v[j], npw, sa, zero,
-                sg + i * na + static_cast<i64>(j) * na * d, d, s, nks);
+      jobs[count++] = {na, na, v[i], v[j], sg + i * na + i64(j) * na * d, d, s};
+  wave_grams(dev, real, npw, nks, jobs, count);
   parallel_for(dev, static_cast<i64>(nks) * d, [=] __device__(i64 i) {
     const double x = sg[(i / d) * s + (i % d) * static_cast<i64>(d + 1)].re;
     scale[i] = x > 1e-50 ? 1.0 / sqrt(x) : 0.0;
@@ -460,23 +463,6 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
     parallel_for(dev_, static_cast<i64>(nks) * width, [=] __device__(i64 i) { d_sel[i] = first + i % width; });
   }
 
-  // Hermitian eigenproblem of small matrices a[nks][m][m] in the working precision, solved in double
-  auto small_eig = [&](C* a, int m, double* w) {
-    // Real wavefunctions in the single-precision solver: the real symmetric problem in single precision
-    // (third external review: 6% of a Si64 SCF, with the same step counts). Small problems stay in double.
-    if constexpr (std::is_same_v<R, float>) {
-      if (real && m > 32 && fp32_ritz_) {
-        syev_single_batched(dev_, a, m, w, nks);
-        return;
-      }
-    }
-    ArenaScope inner(dev_.arena());
-    const i64 n = static_cast<i64>(nks) * m * m;
-    c64* a64 = promoted(dev_, a, n);
-    heev_batched(dev_, a64, m, w, nks, real);
-    demote(dev_, a64, a, n);
-  };
-
   // start: orthonormal X (S-orthonormal with an overlap operator), H X, Rayleigh-Ritz within the block
   const bool ov = ham_.has_overlap();
   LDFT_REQUIRE(!ov || sx_ != nullptr, "LOBPCG: the overlap operator was set after the solver was built");
@@ -490,9 +476,8 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
   ham_.apply(x_, hx_, nb);
   if constexpr (WithExtra) (*add)(x_, hx_, nb);
   wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, x_, npw, sx, hx_, npw, sx, zero, cc, nb, sg, nks);
-  small_eig(cc, nb, d_eps_);
-  wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cc, nb, sg, zero, t1_, npw, sx, nks);
-  wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, cc, nb, sg, zero, t2_, npw, sx, nks);
+  ritz_pairs(dev_, blocks_.distributed_ritz, cc, nb, d_eps_, nks, real, nb, fp32_ritz_);
+  wave_rotate_pair(dev_, real, npw, nb, nb, one, x_, hx_, cc, nb, sg, zero, t1_, t2_, nks);
   if (ov) wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sx_, npw, sx, cc, nb, sg, zero, t5_, npw, sx, nks);
   std::swap(x_, t1_);
   std::swap(hx_, t2_);
@@ -593,8 +578,7 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
       }
     }
     w = w_;
-    project_out(dev_, x_, nb, w_, na, nks, npw, real, ov ? sx_ : nullptr);
-    project_out(dev_, x_, nb, w_, na, nks, npw, real, ov ? sx_ : nullptr);
+    wave_project_twice(dev_, real, npw, nb, na, x_, ov ? sx_ : x_, w_, nks);
     // unit columns again after the projection
     reduce_rows(dev_, nsearch, npw, [=] __device__(i64 v, i64 g) {
       const double re = w[v * npw + g].re, im = w[v * npw + g].im;
@@ -611,8 +595,7 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
       // P <- P - X (X^H S P), and H P, S P alike
       ScopedTimer timer(dev_, std::is_same_v<R, double> ? "project out (GEMM)" : "project out (GEMM, single)");
       wave_gemm(dev_, real, 'C', 'N', nb, na, npw, one, ov ? sx_ : x_, npw, sx, p_, npw, sa, zero, cc, nb, sga, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, na, nb, minus, x_, npw, sx, cc, nb, sga, one, p_, npw, sa, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, na, nb, minus, hx_, npw, sx, cc, nb, sga, one, hp_, npw, sa, nks);
+      wave_rotate_pair(dev_, real, npw, na, nb, minus, x_, hx_, cc, nb, sga, one, p_, hp_, nks);
       if (ov) wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, minus, sx_, npw, sx, cc, nb, sg, one, sp_, npw, sx, nks);
     }
     // The search vectors: orthonormal in the small problem (set_search_metric), or as tall blocks
@@ -640,7 +623,8 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
       const C* hv[3] = {hx_, hw_, hp_};
       const C* sv[3] = {sx_, sw_, sp_};
       const int wd[3] = {nb, na, na}, off[3] = {0, nb, nb + na};
-      const i64 st[3] = {sx, sa, sa};
+      WaveGram<R> projections[6];
+      int count = 0;
       dev_.zero(hs, static_cast<std::size_t>(nks) * sm * sizeof(C));
       // At a fixed Hamiltonian X^H H X is the diagonal of the Ritz values X came with, and X^H H P vanishes
       // for the conjugate directions as projected against X (before any mixing with W): not multiplied out.
@@ -654,9 +638,9 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
             continue;
           }
           if (known && white && a == 0 && b == 2) continue;
-          wave_gemm(dev_, real, 'C', 'N', wd[a], wd[b], npw, one, v[a], npw, st[a], hv[b], npw, st[b], zero,
-                       hs + static_cast<i64>(off[b]) * m + off[a], m, sm, nks);
+          projections[count++] = {wd[a], wd[b], v[a], hv[b], hs + i64(off[b]) * m + off[a], m, sm};
         }
+      wave_grams(dev_, real, npw, nks, projections, count);
       // a column the orthonormalisation removed is zero: keep its (decoupled) Ritz value out of the way
       parallel_for(dev_, static_cast<i64>(nks) * (m - nb), [=] __device__(i64 i) {
         const i64 ks = i / (m - nb);
@@ -667,26 +651,32 @@ EigenResult Lobpcg<R>::solve_impl(const EigenOptions& opt, const ExtraAction* ad
         }
       });
       if (white) whiten_ritz(dev_, real, nks, nb, ntrial, hs, wu);
-      small_eig(hs, m, d_w);
+      ritz_pairs(dev_, blocks_.distributed_ritz, hs, m, d_w, nks, real, nb, fp32_ritz_);
       if (white) unwhiten_coefficients(dev_, real, nks, nb, ntrial, hs + nb, m, sm, wu);
       // new X and H X from all blocks; new P and H P from W and P only. With conj_reuse_ the new X is
       // X c_x + P_new (P_new = W c_w + P c_p is formed anyway): the products of W and P with the X rows are
       // not done twice (astra's Si216 review, 29 Nov 2026).
       const bool reuse = conj_reuse_;
+      // The next P projection reads all of P but only its own columns
+      // of HP, and gathers the projected HP before any Gram product.
+      // Shrinking or a hard lock could move those columns to other ranks.
+      const bool local_image = reuse && !ov && !opt.shrink && !first && dev_.row_split();
       for (int a = 0; a < nblk; ++a) {
         // Every target has the same output-column owners throughout the sum. Gather only its last
         // term; with reuse X c_x is already complete before the separate addition of P_new below.
         const int next_k = a + 1 < nblk ? wd[a + 1] : 0;
         auto rotate = [&](C* dst, C* hdst, C* sdst, C beta, int next) {
           const C* coeff = hs + off[a];
-          wave_rotate_term(dev_, real, npw, nb, wd[a], one, v[a], coeff, m, sm, beta, dst, nks, next);
-          wave_rotate_term(dev_, real, npw, nb, wd[a], one, hv[a], coeff, m, sm, beta, hdst, nks, next);
+          wave_rotate_pair(dev_, real, npw, nb, wd[a], one, v[a], hv[a], coeff, m, sm, beta, dst, hdst, nks, next,
+                           local_image);
           if (ov) wave_rotate_term(dev_, real, npw, nb, wd[a], one, sv[a], coeff, m, sm, beta, sdst, nks, next);
         };
         if (a == 0 || !reuse) rotate(t1_, t2_, t5_, a == 0 ? zero : one, reuse ? 0 : next_k);
         if (a >= 1) rotate(t3_, t4_, t6_, a == 1 ? zero : one, next_k);
       }
-      if (reuse) {
+      if (local_image) {
+        wave_merge_step(dev_, npw, nb, nks, t1_, t2_, t3_, t4_);
+      } else if (reuse) {
         C *x1 = t1_, *x2 = t2_, *x5 = t5_;
         const C *p1 = t3_, *p2 = t4_, *p5 = t6_;
         parallel_for(dev_, nks * sx, [=] __device__(i64 i) {

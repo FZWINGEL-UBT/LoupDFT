@@ -5,363 +5,536 @@ hide:
 
 # TenXC: Range-Separated Fifth-Rung Functional on GPU
 
-**TenXC** (`loupdft.tenxc.TenXC`) is LoupDFT's native GPU range-separated hybrid and fifth-rung post-SCF electronic-energy engine, built directly on the molecular Gaussian-type orbital (GTO) density-fitting and Becke-grid stack ([Molecular GTO & DF-RKS](guide/molecular-gto.md)). Rather than relying on empirical dispersion corrections or external post-HF codes, TenXC couples a short-range semilocal exchange-correlation functional with exact long-range Hartree–Fock exchange and GPU-native long-range random-phase-approximation (`lr-dRPA`), renormalized single-excitation (`rSE`), optional all-order exchange-ring (`AC-SOSEX` / `AXK`), and opposite-spin second-order (`OS-MP2`) correlation terms.
+**TenXC** is LoupDFT's native GPU range-separated hybrid and fifth-rung post-SCF electronic-structure engine, spanning both **isolated molecules** (`loupdft.tenxc.TenXC`, locked **`TenXC.v4`** preset on the GPU GTO stack; [Molecular GTO & DF-RKS](guide/molecular-gto.md)) and **periodic solids** (`System.tenxc_v5()` / `System.tenxc_v4()` on the GPU plane-wave stack; [Plane-Wave DFT](guide/plane-wave.md)), together with **exact analytic GPU correlated GIAO NMR shielding, hyperfine coupling, and Curie paramagnetic NMR** (`loupdft.tenxc_nmr`, `loupdft.tenxc_nmr_uks`; [NMR Shielding (GIPAW & GIAO)](guide/nmr.md)).
 
-!!! warning "Experimental scope"
-    TenXC v3 is an **experimental, opt-in electronic-energy model** (see `plans/tenxc-v3.md`). The Phase 2 direct-validation configuration and the `TenXC.screened` preset are opt-in and carry no neural residual, no empirical D3/D4 dispersion, no complete-basis-set claim, no general many-electron open-shell solver, and no post-SCF analytical nuclear forces. See [Known limits, scope, and active directions](#known-limits-scope-and-active-directions) and [Limitations & Roadmap](limitations.md) before relying on it for production workflows.
+Rather than bolting empirical D3/D4 dispersion or empirical Hubbard $+U$ parameters onto a semilocal functional, TenXC partitions the Coulomb interaction into a short-range regime treated by exact-constraint range-separated semilocal meta-GGA DFT (plus short-range exact exchange and canonical spin-component-scaled short-range MP2 in molecules) and a smooth long-range regime treated with 100% exact Hartree–Fock exchange, semicanonical renormalized single excitations (`rSE`), and GPU-native long-range direct random-phase-approximation (`lr-dRPA`, plus optional GPU UKS/RKS `AC-SOSEX` or `AXK` exchange rings in molecules).
+
+!!! info "Current scope and release status (`origin/main`)"
+    - **Molecular `TenXC.v4(mol)`** (`loupdft/tenxc.py`): Locked preset supporting closed-shell, open-shell unrestricted (`UKS`), restricted open-shell (`ROKS`), and 3d transition-metal complexes, with exact ITYH short-range $\mathrm{r}^2\mathrm{SCAN}$ exchange, canonical OS+SS SR-MP2, CIAH second-order Newton-SCF, GPU orbital-Hessian stability analysis, optional implicit solvation and polarizable/ML embedding, and zero empirical dispersion (`vv10_scale=0.0`).
+    - **Periodic `System.tenxc_v5()`** (`loupdft/system.py`, `src/api/periodic_tenxc_v4.cu`): Blessed zero-parameter periodic preset with self-consistent dielectric-dependent hybrid (`DDH`, $\alpha_{\mathrm{LR}} = 1/\varepsilon_\infty$ for insulators, `0` for metals) GKS orbitals, exact-constraint ITYH `sr-r2SCAN` exchange, promoted default `sr_c="r2scan_drpa"`, G-space `lr-dRPA` with exact $\mathbf{q}\to\mathbf{0}$ optical head/wings and metallic Drude plasma frequency, universal complete-basis $O(1/V_{\mathrm{super}})$ LR-EXX quadrupole correction, collinear spin (`nspin=1, 2`), smearing, NLCC, rank-revealing ACE, and $O(N\log N)$ `rVV10`.
+    - **Correlated GIAO-TenXC NMR & UKS pNMR** (`loupdft/tenxc_nmr.py`, `loupdft/tenxc_nmr_uks.py`): Native CUDA analytic correlated GIAO shielding (including analytic $\kappa > 0$ regularized SR-MP2 and solvated/embedded response for closed-shell molecules) plus open-shell UKS correlated GIAO orbital shielding, relaxed 1-RDM, hyperfine couplings ($A_{\mathrm{FC}}$, $A_{\mathrm{SD}}$), and Curie pNMR.
+    - **Explicit limits:** Neither molecular `TenXC` nor periodic `System.tenxc_v4()`/`tenxc_v5()` provides analytic nuclear forces or stress yet. Legacy `TenXC.screened` remains opt-in and experimental. See [Known Limits, Scope, and Active Directions](#known-limits-scope-and-active-directions) and [Limitations & Roadmap](limitations.md).
 
 ---
 
 ## Motivation and Design Philosophy
 
-Standard semilocal Kohn–Sham functionals (such as PBE and $\mathrm{r}^2\mathrm{SCAN}$) evaluate quickly on molecular grids but suffer from two persistent failures:
+Standard semilocal Kohn–Sham functionals (PBE, $\mathrm{r}^2\mathrm{SCAN}$) evaluate quickly on molecular Becke grids and plane-wave FFT meshes but suffer from three structural limitations across molecules and solids:
 
-1. **Delocalization and one-electron self-interaction error (SIE)**, which systematically underestimate reaction barrier heights and overstabilize stretched odd-electron bonds such as $\mathrm{H}_2^+$.
-2. **Missing long-range non-local correlation**, leaving out the asymptotic $-C_6/R^6$ London dispersion interaction unless an empirical correction (D3/D4) is bolted on.
+1. **Delocalization and self-interaction error (SIE):** Semilocal functionals systematically underestimate reaction barrier heights, over-delocalize open-shell 3d transition-metal $d$-electrons (producing wrong spin-state splittings, underestimated battery cathode voltages without empirical $+U$, and closed band gaps in correlated oxides), and overstabilize stretched odd-electron bonds such as $\mathrm{H}_2^+$.
+2. **Missing asymptotic non-local correlation:** Semilocal functionals omit the $-C_6/R^6$ London dispersion tail unless empirical pair corrections (D3/D4) are appended.
+3. **Unscreened long-range exchange in condensed matter:** Global hybrids and unscreened molecular range-separated hybrids ($a_{\mathrm{lr,scf}} = 1$) recover the correct $-1/r$ vacuum asymptote for isolated molecules, but in bulk solids they neglect macroscopic dielectric screening $\varepsilon_\infty^{-1}$—inflating semiconductor band gaps and inducing an unphysical Hartree–Fock pseudogap at metallic Fermi surfaces.
 
-Global hybrids mitigate short-range SIE by mixing a constant fraction of exact exchange everywhere, but they still lack non-local correlation and leave incorrect $-a_x/r$ asymptotic exchange decay. **Range-separated fifth-rung functionals** resolve both regimes cleanly by splitting the interelectronic Coulomb operator into a short-range piece handled by compact semilocal DFT (plus optional short-range hybrid exchange and opposite-spin MP2) and a smooth long-range piece treated with 100% exact exchange and non-local many-body correlation (`lr-dRPA`, `rSE`, and optional `AC-SOSEX`/`AXK`).
+**TenXC** resolves all three regimes with one unified **two-tier fifth-rung architecture** specialized for vacuum (molecular GTO `TenXC.v4`) and condensed matter (periodic PW `System.tenxc_v5()`):
 
-TenXC v3 implements this physical decomposition natively on GPU around a **two-tier architecture**:
+- **Tier 1 (Reference Generalized Kohn–Sham SCF):** Converges orbitals under an appropriate screened exchange operator—full long-range plus 50% short-range exact exchange ($a_{\mathrm{lr,scf}} = 1.0$, $a_{\mathrm{sr,scf}} = 0.5$) in molecular `TenXC.v4`, or zero-parameter self-consistent dielectric-dependent hybrid screening ($a_{\mathrm{lr,scf}} = 1/\varepsilon_\infty$ for insulators, automatically $0$ for metals) in periodic `System.tenxc_v5()`.
+- **Tier 2 (Universal Target Energy & Non-Local Fifth-Rung Correlation):** Re-evaluates the exact 100% long-range exact-exchange target energy and target Fock operator on the converged Tier-1 orbitals, adds semicanonical renormalized single excitations (`rSE`) for orbital relaxation toward the universal target Fock operator, and adds GPU-native long-range direct RPA (`lr-dRPA`, plus canonical spin-component-scaled short-range MP2 in molecules and exact $\mathbf{q}\to\mathbf{0}$ optical head/wings + quadrupole finite-size correction in solids).
 
-- **Tier 1 (Reference RSH / CAM-SCF):** Converges closed-shell (or spin-scaled one-electron) orbitals under configurable short-range ($a_{\mathrm{sr,scf}}$) and long-range ($a_{\mathrm{lr,scf}}$) exact exchange fractions, native GPU short-range exchange-correlation (`chg`, `hjs`, or `r2scan`), and an optional short-range `neural_xc_hook(dm, grid)` callback. In the Phase 2 configuration, setting $a_{\mathrm{sr,scf}} = 0$ and $a_{\mathrm{lr,scf}} = 1$ avoids constructing full-range exact exchange $K^{\mathrm{full}}$ during SCF iterations while computing $K^{\mathrm{lr}}$ on a pruned or compressed smooth long-range auxiliary basis.
-- **Tier 2 (Post-SCF Target & Fifth-Rung Correlation):** Re-evaluates the target base energy and target Fock operator ($a_{\mathrm{lr}} = 1$, $a_{\mathrm{sr}}$) on the converged Tier-1 orbitals, adds semicanonical renormalized single excitations (`rSE`) to account for orbital relaxation toward the target Fock operator, and evaluates GPU Sylvester RI long-range `dRPA` (optionally with `AC-SOSEX` or `AXK`) plus scaled opposite-spin correlation (`sr` or `sr_cross`, optionally $\kappa$-regularized).
-
-Because the smooth long-range kernel $\mathrm{erf}(\mu r_{12})/r_{12}$ has a numerically low-rank auxiliary metric, the long-range three-center tensor can be pruned or spectrally compressed aggressively, making the entire fifth-rung correlation step take only tens of milliseconds to a few seconds on a single workstation GPU.
+Because the smooth long-range Coulomb kernel $\mathrm{erf}(\mu r_{12})/r_{12}$ has a rapidly decaying Gaussian Fourier transform $\frac{4\pi}{|\mathbf{G}+\mathbf{q}|^2}e^{-|\mathbf{G}+\mathbf{q}|^2/(4\mu^2)}$ in solids and a low-rank auxiliary metric $M^{\mathrm{lr}}_{PQ}$ in molecules, both spectral auxiliary compression (`lr_compress=1e-6`) and G-space Parseval tensor contractions accelerate fifth-rung correlation by an order of magnitude on a single workstation GPU.
 
 ---
 
-## Mathematical Formulation and Energy Decomposition
+## Molecular TenXC (`TenXC.v4` Preset & Legacy v3 / Screened)
 
-### Range-Separated Coulomb Splitting
+### Range-Separated Coulomb Splitting and Energy Decomposition
 
-For a finite range-separation parameter $\mu \equiv \omega > 0$ (default $\mu = 0.42\ \mathrm{bohr}^{-1}$), the Coulomb interaction is partitioned via the error function:
+For a finite range-separation parameter $\mu \equiv \omega > 0$ (default $\mu = 0.42\ \mathrm{bohr}^{-1}$), the interelectronic Coulomb operator splits cleanly into short- and long-range components:
 
 $$
 \frac{1}{r_{12}} = \underbrace{\frac{\mathrm{erfc}(\mu r_{12})}{r_{12}}}_{v_{ee}^{\mathrm{sr}}(r_{12})} + \underbrace{\frac{\mathrm{erf}(\mu r_{12})}{r_{12}}}_{v_{ee}^{\mathrm{lr}}(r_{12})}.
 $$
 
-`TenXC` strictly requires $0 < \mu < \infty$: inside `DensityFit`, $\omega = 0$ denotes the full Coulomb kernel $1/r_{12}$ (not a vanishing long-range interaction), while $\omega < 0$ selects the complementary short-range kernel $\mathrm{erfc}(\lvert\omega\rvert r_{12})/r_{12}$.
+`TenXC` strictly requires $0 < \mu < \infty$: inside `DensityFit`, $\omega = 0$ selects the full Coulomb kernel $1/r_{12}$, $\omega > 0$ selects $\mathrm{erf}(\omega r_{12})/r_{12}$, and $\omega < 0$ selects $\mathrm{erfc}(\lvert\omega\rvert r_{12})/r_{12}$.
 
-### Tier-1 Reference SCF Energy and Potential
+#### Tier-1 Reference CAM-SCF (Closed-Shell RKS, Open-Shell UKS/ROKS, and 1-Electron)
 
-For a closed-shell molecule with occupied orbitals $C_{\mathrm{occ}}$, factorized density $C_o = \sqrt{2}\,C_{\mathrm{occ}}$, and one-particle density matrix $D = C_o C_o^\top$, let $s = a_{\mathrm{sr,scf}} \in [0, 1]$ (`a_sr_scf`) and $l = a_{\mathrm{lr,scf}} \in [0, 1]$ (`a_lr_scf`). Using $K^{\mathrm{sr}} = K^{\mathrm{full}} - K^{\mathrm{lr}}$, the CAM exact exchange operator and energy are
+Let $s = a_{\mathrm{sr,scf}} \in [0, 1]$ and $l = a_{\mathrm{lr,scf}} \in [0, 1]$. Using $K^{\mathrm{sr}} = K^{\mathrm{full}} - K^{\mathrm{lr}}$, the CAM exact exchange operator and energy are
 
 $$
-K^{\mathrm{CAM,scf}}[D] = s K^{\mathrm{full}}[D] + (l - s) K^{\mathrm{lr}}[D], \qquad
-E_x^{\mathrm{HF,scf}} = s E_x^{\mathrm{full}} + (l - s) E_x^{\mathrm{lr}},
+K^{\mathrm{CAM,scf}}[D_\sigma] = s K^{\mathrm{full}}[D_\sigma] + (l - s) K^{\mathrm{lr}}[D_\sigma],
 $$
 
-where $E_x^{\bullet} = -\frac{1}{4}\mathrm{Tr}\!\left(D K^{\bullet}[D]\right)$ and $K^{\mathrm{CAM,scf}}$ enters the closed-shell Fock matrix with the standard $-\frac{1}{2}$ factor. The complementary semilocal exchange uses the same parent functional (PBE or $\mathrm{r}^2\mathrm{SCAN}$):
+with closed-shell exchange energy $E_x^{\mathrm{HF,scf}} = -\frac{1}{4}\mathrm{Tr}(D K^{\mathrm{CAM,scf}}[D])$ and unrestricted spin-polarized exchange energy $E_x^{\mathrm{HF,scf}} = -\frac{1}{2}\sum_{\sigma \in \{\alpha,\beta\}} \mathrm{Tr}(D_\sigma K^{\mathrm{CAM,scf}}[D_\sigma])$. The complementary semilocal exchange uses the same parent functional (PBE or $\mathrm{r}^2\mathrm{SCAN}$):
 
 $$
 E_x^{\mathrm{sl,scf}} = (1 - s)\,E_x^{\mathrm{sr}}(\mu) + (1 - l)\!\left[E_x^{\mathrm{full}} - E_x^{\mathrm{sr}}(\mu)\right].
 $$
 
-When $s = l$, the $\mu$-dependent short-range exchange cancels identically and full-range hybrid exchange is recovered independently of $\mu$. Combining nuclear repulsion, core Hamiltonian $h$, full-range Hartree $J[D]$, scaled short-range correlation $c_{\mathrm{sr}} E_c^{\mathrm{sr}}(\mu)$ (`c_sr_scale`), and any optional short-range residual callback $E_{\mathrm{nl}}[D]$ (`neural_xc_hook`) gives the Tier-1 SCF energy:
+Combining nuclear repulsion, core Hamiltonian $h$ (including scalar ECPs when present), full-range Hartree $J[D_\alpha + D_\beta]$, scaled short-range correlation $c_{\mathrm{sr}} E_c^{\mathrm{sr}}(\mu)$ (`c_sr_scale`), optional short-range residual hook $E_{\mathrm{nl}}[D]$ (`neural_xc_hook`), and optional implicit solvent / polarizable embedding $E_{\mathrm{env}}[D]$ (`solvent`, `embedding`) gives the Tier-1 SCF energy:
 
 $$
-E_{\mathrm{SCF}} = E_{\mathrm{nuc}} + \mathrm{Tr}(D h) + E_J[D] + s E_x^{\mathrm{full}} + (l - s) E_x^{\mathrm{lr}} + E_x^{\mathrm{sl,scf}} + c_{\mathrm{sr}} E_c^{\mathrm{sr}}(\mu) + E_{\mathrm{nl}}[D].
+E_{\mathrm{SCF}} = E_{\mathrm{nuc}} + \mathrm{Tr}(D_{\mathrm{tot}} h) + E_J[D_{\mathrm{tot}}] + s E_x^{\mathrm{full}} + (l - s) E_x^{\mathrm{lr}} + E_x^{\mathrm{sl,scf}} + c_{\mathrm{sr}} E_c^{\mathrm{sr}}(\mu) + E_{\mathrm{nl}}[D] + E_{\mathrm{env}}[D].
 $$
 
-For one-electron systems ($N_e = 1$, such as $\mathrm{H}_2^+$), TenXC runs an exact spin-scaled branch using the orbital fractions $(s, l)$, evaluating semilocal exchange via $E_x[\rho_\alpha, 0] = \frac{1}{2} E_x[2\rho_\alpha]$ and $V_x[\rho_\alpha, 0] = V_x[2\rho_\alpha]$ with semilocal correlation omitted.
+When `mol.nelectron == 1` (e.g. $\mathrm{H}_2^+$, $\mathrm{H}$), `TenXC` runs an exact spin-scaled one-electron branch with semilocal correlation omitted; for all many-electron open-shell systems (`mol.spin != 0` or `unrestricted=True`), `TenXC` runs native GPU unrestricted (`UKS`) or Guest–Saunders restricted open-shell (`ROKS`, `restricted_open=True`) SCF.
 
-### Short-Range Exchange and Complementary Correlation Models
+#### Tier-2 Target Energy and Post-SCF Terms
 
-All short-range grid kernels are implemented natively in `src/operators/xc_sr.hpp` and dispatched on GPU inside `GtoGrid`:
+On the converged Tier-1 orbitals, `TenXC` evaluates the target base energy and target Fock operator ($l = 1$, target $s = a_{\mathrm{sr}}$):
 
-| Option | Kernel | Formulation |
+$$
+E_{\mathrm{base}} = E_{\mathrm{nuc}} + \mathrm{Tr}(D_{\mathrm{tot}} h) + E_J[D_{\mathrm{tot}}] + E_x^{\mathrm{lr}} + E_x^{\mathrm{sr,HF}} + (1 - a_{\mathrm{sr}})\,E_x^{\mathrm{sr}}(\mu) + c_{\mathrm{sr}}\,E_c^{\mathrm{sr}}(\mu) + E_{\mathrm{nl}}[D] + E_{\mathrm{env}}[D],
+$$
+
+where $E_x^{\mathrm{sr,HF}} = a_{\mathrm{sr}}(E_x^{\mathrm{full}} - E_x^{\mathrm{lr}})$. The total molecular TenXC energy is
+
+$$
+E_{\mathrm{tot}} = E_{\mathrm{base}} + E_c^{\mathrm{rSE}} + E_c^{\mathrm{lr\text{-}dRPA}} + E_c^{\mathrm{xring}} + E_c^{\mathrm{sr\text{-}OS}} + E_c^{\mathrm{sr\text{-}SS}} + c_{\mathrm{VV10}}\,E_c^{\mathrm{VV10}}
+$$
+
+(plus $E_c^{\mathrm{UEG}}(t) + E_c^{\mathrm{pure\text{-}sr}}$ in legacy `TenXC.screened`). In `TenXC.v4`, $a_{\mathrm{sr,scf}} = a_{\mathrm{sr}} = 0.5$ and $a_{\mathrm{lr,scf}} = 1.0$, so for closed-shell and UKS calculations the Tier-1 SCF Fock operator coincides with the Tier-2 target Fock operator ($E_c^{\mathrm{rSE}} = 0$ by Brillouin's theorem); for `ROKS`, `rSE` and semicanonical orbital rotations remain active.
+
+### Short-Range Exchange (`r2scan_ityh`, `hjs`, `chg`, `r2scan`) and Complementary Correlation
+
+All short-range grid kernels live in `src/operators/xc_sr.hpp` and execute natively on GPU in `GtoGrid` (both unpolarized `vxc` and spin-polarized `vxc_uks_rs`):
+
+| Option | Kernel (`src/operators/xc_sr.hpp`) | Formulation & Exact Constraints |
 | :--- | :--- | :--- |
-| `sr_x="chg"` | `xcg_sr_pbe_x_chg` | Chai–Head-Gordon (2008) attenuation of PBE exchange by the Gill–Adamson–Pople (1996) UEG factor: $e_x^{\mathrm{sr,CHG}}(\rho,\sigma;\mu) = e_x^{\mathrm{PBE}}(\rho,\sigma)\,F_{\mathrm{sr}}^{\mathrm{UEG}}(k_F/\mu)$. |
-| `sr_x="hjs"` | `xcg_sr_pbe_x_hjs` | Henderson–Janesko–Scuseria (2008) short-range PBE model exchange hole $F_x^{\mathrm{HJS}}(s,\nu)$ with reduced gradient $s = \lvert\nabla\rho\rvert/(2 k_F \rho)$ and $\nu = \mu/k_F$, differentiated analytically via forward-mode dual numbers (`Dual2`; matches Libxc `gga_x_hjs_pbe` to $<10^{-12}$ in energy and $<10^{-10}$ in potential). |
-| `sr_x="r2scan"` | `xcg_sr_r2scan_x` | Experimental meta-GGA model multiplying full $\mathrm{r}^2\mathrm{SCAN}$ exchange by the HJS hole ratio: $e_x^{\mathrm{sr\text{-}r^2SCAN}}(\rho,\sigma,\tau;\mu) = e_x^{\mathrm{r^2SCAN}}(\rho,\sigma,\tau)\,F_x^{\mathrm{HJS}}(s,\nu)/F_x^{\mathrm{HJS}}(s,0)$. |
+| `sr_x="r2scan_ityh"` *(v4 default)* | `xcg_sr_r2scan_x_ityh` | Exact-constraint ITYH attenuation (Iikura, Tsuneda, Yanai & Hirao, 2001) applied to $\mathrm{r}^2\mathrm{SCAN}$ (Furness et al., 2020): $e_x^{\mathrm{sr}}(\rho,\sigma,\tau;\mu) = e_x^{\mathrm{r}^2\mathrm{SCAN}}\,F_{\mathrm{GAP}}\!\left(\frac{k_F}{\mu\sqrt{F_x^{\mathrm{r}^2\mathrm{SCAN}}}}\right)$ with $y = C_y \rho / (\mu\sqrt{-e_x^{\mathrm{r}^2\mathrm{SCAN}}})$. Recovers exact $\mathrm{r}^2\mathrm{SCAN}$ at $\mu = 0$, exact UEG attenuation at $s=0,\alpha=1$, strictly positive GEA2 $c_2(\nu) > 0$, Lieb–Oxford bound $F_x \le 1.174$, and slashes the $-2.67\ \mathrm{kcal/mol}$ 1-electron H-atom over-stabilization of the PBE-HJS ratio. |
+| `sr_x="r2scan"` *(legacy v3)* | `xcg_sr_r2scan_x` | Attenuated model hole multiplying full $\mathrm{r}^2\mathrm{SCAN}$ exchange by the HJS PBE ratio $F_x^{\mathrm{HJS}}(s,\nu)/F_x^{\mathrm{HJS}}(s,0)$. |
+| `sr_x="hjs"` | `xcg_sr_pbe_x_hjs` | Henderson–Janesko–Scuseria (2008) short-range PBE model exchange hole differentiated analytically via forward-mode dual numbers (`Dual2`; matches Libxc `gga_x_hjs_pbe` to $<10^{-12}$ energy, $<10^{-10}$ potential). |
+| `sr_x="chg"` *(base default)* | `xcg_sr_pbe_x_chg` | Chai–Head-Gordon (2008) UEG attenuation of PBE exchange: $e_x^{\mathrm{PBE}}\,F_{\mathrm{sr}}^{\mathrm{UEG}}(k_F/\mu)$. |
 
-!!! note "Model-hole and clipping contract for `sr_x='r2scan'`"
-    Multiplying $\mathrm{r}^2\mathrm{SCAN}$ by $F_x^{\mathrm{HJS}}(s,\nu)/F_x^{\mathrm{HJS}}(s,0)$ recovers exact $\mathrm{r}^2\mathrm{SCAN}$ at $\mu = 0$, but it is an **attenuated model hole**, not an analytical range-separated derivation of the $\mathrm{r}^2\mathrm{SCAN}$ exchange hole. At fixed $\mu$, the denominator $F_x^{\mathrm{HJS}}(s,0)$ carries zero $\nu$-derivative while the numerator propagates $\partial\nu/\partial\rho = -\nu/(3\rho)$. Whenever the kinetic-energy density falls below the von Weizsäcker bound ($\tau < \tau_W = \lvert\nabla\rho\rvert^2/(8\rho)$), `r2scan_clipped_derivatives` propagates derivatives through the active branch $\tau_W(\rho,\sigma)$ rather than differentiating the inactive $\tau$.
+!!! note "Exact 1-orbital $\tau = \tau_W$ clipping guard (`81ba3a6`)"
+    For $\mathrm{r}^2\mathrm{SCAN}$ meta-GGA kernels (`xcg_sr_r2scan_x`, `xcg_sr_r2scan_x_ityh`, `xcg_sr_r2scan_c`, `xcg_sr_r2scan_c_uks`), `r2scan_clipped_derivatives` propagates derivatives through the active branch $\tau_W = \lvert\nabla\rho\rvert^2/(8\rho)$ only when $\tau < \tau_W(1 - 10^{-9})$. That relative guard ensures physical one-orbital densities ($\tau = \tau_W$ up to FP64 roundoff, e.g. $\mathrm{H}_2$ and $\mathrm{He}$) remain on the physical right-derivative branch matching Libxc/PySCF rather than folding derivatives and corrupting $V_{vv}$ by $\sim 167\ \mathrm{mHa}$.
 
-For complementary short-range correlation (`sr_corr`), LoupDFT uses a smooth, pole-free $C^\infty$ $4\times 4$ bicubic polynomial fit $g_{\mathrm{lr}}(r_s, \mu) \in (0, 1)$ (`ueg_lr_drpa_frac`) to the exact Lindhard uniform-electron-gas (UEG) long-range dRPA correlation fraction (RMSE $2.7\times 10^{-4}\ \mathrm{Ha/e}$, $<9\times 10^{-5}\ \mathrm{Ha/e}$ over molecular valence densities $r_s \in [0.5, 4.0]$ at $\mu = 0.42$):
+For **spin-polarized complementary short-range correlation** (`xcg_sr_pbe_c_uks`, `xcg_sr_r2scan_c_uks`), LoupDFT extends the smooth $C^\infty$ $4\times 4$ bicubic Lindhard UEG fit $g_{\mathrm{lr}}(r_s, \mu)$ (`ueg_lr_drpa_frac`, RMSE $2.7\times 10^{-4}\ \mathrm{Ha/e}$) to arbitrary spin polarization $\zeta = (\rho_\alpha - \rho_\beta)/\rho$ via the **exact ferromagnetic long-range dRPA scaling identity** (`ueg_lr_drpa_frac_spin`) interpolated with the PW92 spin function $f(\zeta)$:
 
-- **PBE parents (`sr_x` in `{"chg", "hjs"}`, `xcg_sr_pbe_c`):** Combines the Goll–Werner–Stoll (2005) short-range PBE model $\varepsilon_c^{\mathrm{PW92}}(r_s)(1 - g_{\mathrm{lr}}) + H_{\mathrm{sr}}(\rho,\sigma;\mu)$ (with $\beta_{\mathrm{sr}} = \beta_0 (1 - g_{\mathrm{lr}})^2$) and, when `sr_corr="drpa"` ($\lambda_{\mathrm{bd}} = 1$), adds the damped beyond-dRPA long-range UEG complement (Zhu et al., 2010):
+$$
+g_{\mathrm{lr}}(r_s, \zeta=1, \mu) = g_{\mathrm{lr}}\!\left(2^{-4/3} r_s, 0, 2\mu\right), \qquad
+g_{\mathrm{lr}}(r_s, \zeta, \mu) = g_{\mathrm{lr}}(r_s, 0, \mu) + \left[g_{\mathrm{lr}}(r_s, 1, \mu) - g_{\mathrm{lr}}(r_s, 0, \mu)\right] f(\zeta),
+$$
+
+with zero additional empirical parameters (cutting $\zeta = 1$ UEG error by 140–296× vs. unpolarized $g_{\mathrm{lr}}$).
+
+- **PBE parents (`xcg_sr_pbe_c` / `xcg_sr_pbe_c_uks`):** Combine the Goll–Werner–Stoll (2005) short-range PBE model $\varepsilon_c^{\mathrm{PW92}}(r_s,\zeta)(1 - g_{\mathrm{lr}}) + H_{\mathrm{sr}}$ (with $\beta_{\mathrm{sr}} = \beta_0 (1 - g_{\mathrm{lr}})^2$) and, when `sr_corr="drpa"` ($\lambda_{\mathrm{bd}} = 1$), add the damped beyond-dRPA long-range UEG complement (Zhu et al., 2010):
 
     $$
-    \varepsilon_c^{\mathrm{sr\text{-}PBE}}(\rho,\sigma;\mu) = \varepsilon_c^{\mathrm{PW92}}(r_s)\!\left(1 - g_{\mathrm{lr}}(r_s,\mu)\right) + H_{\mathrm{sr}}(\rho,\sigma;\mu) + \lambda_{\mathrm{bd}}\,\frac{g_{\mathrm{lr}}(r_s,\mu)\!\left[\varepsilon_c^{\mathrm{PW92}}(r_s) - \varepsilon_c^{\mathrm{dRPA}}(r_s)\right]}{1 + 0.25\,t^2},
+    \varepsilon_c^{\mathrm{sr\text{-}PBE}} = \varepsilon_c^{\mathrm{PW92}}(1 - g_{\mathrm{lr}}) + H_{\mathrm{sr}} + \lambda_{\mathrm{bd}}\,\frac{g_{\mathrm{lr}}\!\left[\varepsilon_c^{\mathrm{PW92}} - \varepsilon_c^{\mathrm{dRPA}}\right]}{1 + 0.25\,t^2}.
     $$
 
-    where $\varepsilon_c^{\mathrm{PW92}}$ ($p=1$) and $\varepsilon_c^{\mathrm{dRPA}}$ ($p=3/4$) follow Perdew & Wang (1992), Table I. Setting `sr_corr="sr_pbe"` sets $\lambda_{\mathrm{bd}} = 0$ (useful when combining with `AC-SOSEX` or `AXK`).
-
-- **$\mathrm{r}^2\mathrm{SCAN}$ parent (`sr_x="r2scan"`, `xcg_sr_r2scan_c`):** Scales full $\mathrm{r}^2\mathrm{SCAN}$ correlation by the fitted UEG factor
+- **$\mathrm{r}^2\mathrm{SCAN}$ parents (`xcg_sr_r2scan_c` / `xcg_sr_r2scan_c_uks`):** Scale full spin-polarized $\mathrm{r}^2\mathrm{SCAN}$ correlation (preserving exact 1-electron self-correlation freedom at $\lvert\zeta\rvert = 1, \tau = \tau_W$) by
 
     $$
-    e_c^{\mathrm{sr\text{-}r^2SCAN}}(\rho,\sigma,\tau;\mu) = e_c^{\mathrm{r^2SCAN}}(\rho,\sigma,\tau)\,\eta(r_s,\mu), \qquad
-    \eta(r_s,\mu) = (1 - g_{\mathrm{lr}}) + \lambda_{\mathrm{bd}}\,g_{\mathrm{lr}}\!\left(1 - \frac{\varepsilon_c^{\mathrm{dRPA}}(r_s)}{\varepsilon_c^{\mathrm{PW92}}(r_s)}\right).
+    e_c^{\mathrm{sr\text{-}r^2SCAN}} = e_c^{\mathrm{r}^2\mathrm{SCAN}}\,\eta(r_s, \zeta, \mu), \qquad
+    \eta(r_s, \zeta, \mu) = (1 - g_{\mathrm{lr}}) + \lambda_{\mathrm{bd}}\,g_{\mathrm{lr}}\!\left(1 - \frac{\varepsilon_c^{\mathrm{dRPA}}(r_s,\zeta)}{\varepsilon_c^{\mathrm{PW92}}(r_s,\zeta)}\right).
     $$
 
-    With `sr_x="r2scan"`, choosing `sr_corr="sr_pbe"` still uses scaled $\mathrm{r}^2\mathrm{SCAN}$ correlation and omits only the $\lambda_{\mathrm{bd}}$ beyond-dRPA term. Neither this fitted factor nor adding scaled opposite-spin MP2 yields an exact UEG or molecular complement.
+!!! warning "Opt-in `sr_corr='sr_pbe'` and the UEG low-density tail caveat (`9ec48e5`)"
+    In low-density tails ($r_s \gtrsim 5$, where $\lvert\varepsilon_c^{\mathrm{dRPA}}\rvert > \lvert\varepsilon_c^{\mathrm{PW92}}\rvert$), the $\lambda_{\mathrm{bd}} = 1$ beyond-dRPA factor can turn $\eta(r_s, \zeta, \mu)$ slightly negative, penalizing diffuse anions (e.g., `G21EA`) and double-counting beyond-dRPA correlation if combined with explicit exchange rings (`xring="sosex"` or `"axk"`). Passing `sr_corr="sr_pbe"` to `TenXC.v4` sets $\lambda_{\mathrm{bd}} = 0$ (still using scaled $\mathrm{r}^2\mathrm{SCAN}$ correlation when `sr_x="r2scan_ityh"`), removing the diffuse-anion tail bias (Goll, Werner & Stoll, 2005) and avoiding double-counting with `AC-SOSEX`/`AXK`. Default `sr_corr="drpa"` is retained in `TenXC.v4` because it remains optimal on main-group covalent GMTKN55 subsets such as `DARC` and `BHPERI`.
 
-### Tier-2 Target Energy and Post-SCF Correlation Terms
+### Post-SCF Correlation: `rSE`, Sylvester LR-dRPA, UKS `AC-SOSEX`/`AXK`, Canonical OS+SS MP2, and VV10
 
-On the converged Tier-1 orbitals $\{\psi_p, \varepsilon_p\}$, TenXC re-evaluates the target base energy and target Fock operator with 100% long-range exact exchange ($l = 1$) and target short-range exact exchange fraction $s = a_{\mathrm{sr}}$ (`a_sr`):
+#### Semicanonical Renormalized Single Excitations (`e_c_rse`, `e_c_rse_resum`)
 
-$$
-E_{\mathrm{base}} = E_{\mathrm{nuc}} + \mathrm{Tr}(D h) + E_J[D] + E_x^{\mathrm{lr}} + E_x^{\mathrm{sr,HF}} + (1 - a_{\mathrm{sr}})\,E_x^{\mathrm{sr}}(\mu) + c_{\mathrm{sr}}\,E_c^{\mathrm{sr}}(\mu) + E_{\mathrm{nl}}[D],
-$$
-
-where $E_x^{\mathrm{sr,HF}} = a_{\mathrm{sr}}(E_x^{\mathrm{full}} - E_x^{\mathrm{lr}})$ (stored as `e_x_sr_hf`), so $E_x^{\mathrm{lr}} + E_x^{\mathrm{sr,HF}} = a_{\mathrm{sr}} E_x^{\mathrm{full}} + (1 - a_{\mathrm{sr}}) E_x^{\mathrm{lr}}$. The closed-shell target Fock matrix is
+Transforming $F^{\mathrm{MO}}_\sigma = C_\sigma^\top F_\sigma^{\mathrm{target}} C_\sigma$ and diagonalizing the occupied–occupied ($F_{oo,\sigma}$) and virtual–virtual ($F_{vv,\sigma}$) blocks yields semicanonical eigenvalues $\{\tilde{\varepsilon}_{i\sigma}, \tilde{\varepsilon}_{a\sigma}\}$ and couplings $\tilde{F}_{ia,\sigma} = (U_{o,\sigma}^\top F_{ov,\sigma} U_{v,\sigma})_{ia}$. Requiring $\tilde{\varepsilon}_{a\sigma} - \tilde{\varepsilon}_{i\sigma} > 10^{-14}$:
 
 $$
-F^{\mathrm{target}} = h + J[D] + V_{xc}^{\mathrm{sr,target}} - \frac{1}{2}(1 - a_{\mathrm{sr}}) K^{\mathrm{lr}}[D] - \frac{1}{2} a_{\mathrm{sr}} K^{\mathrm{full}}[D] + V_{\mathrm{nl}}[D]
+E_c^{\mathrm{rSE}} = \sum_\sigma \sigma_{\mathrm{spin}} \sum_{i \in \mathrm{occ}} \sum_{a \in \mathrm{virt}} \frac{\lvert \tilde{F}_{ia,\sigma}\rvert^2}{\tilde{\varepsilon}_{i\sigma} - \tilde{\varepsilon}_{a\sigma}}, \qquad
+E_c^{\mathrm{rSE}(\infty)} = \sum_\sigma \sigma_{\mathrm{spin}}\!\left(\sum_{i=1}^{n_{\mathrm{occ},\sigma}} \lambda_i\!\left(F_\sigma^{\mathrm{MO}}\right) - \sum_{i=1}^{n_{\mathrm{occ},\sigma}} \tilde{\varepsilon}_{i\sigma}\right),
 $$
 
-(with $-\frac{1}{2} \to -1$ in the one-electron branch). The total unscreened TenXC energy is the sum
+with $\sigma_{\mathrm{spin}} = 2$ for closed-shell RKS and $1$ per spin channel for UKS/ROKS/1-electron (`rse_mode="pt2"` selects $E_c^{\mathrm{rSE}}$, `"resum"` selects $E_c^{\mathrm{rSE}(\infty)}$; Ren et al., 2011, 2013). For Guest–Saunders **ROKS**, `mo_energy` holds effective pseudo-Fock eigenvalues, so `TenXC` **always rotates post-SCF correlation into semicanonical spin-orbitals** (`4b91263`, Knowles et al., 1991). Setting `corr_orbitals="semicanonical"` enables the same rotation for arbitrary Tier-1/Tier-2 RKS/UKS mismatches.
+
+#### Chemical Semicore Frozen-Core Convention (`num_core_orbitals`)
+
+`frozen_core=True` slices core occupied columns from `lr-dRPA`, exchange rings, and `MP2` only (never from SCF, exact exchange, or `rSE`), using the ORCA/GMTKN55 semicore convention (`81ba3a6`, `1948a2f`; Pierloot et al., 2017): 1s remains active on Li–Be (`c=0`), 2s2p remains active on Na–Mg (He core `c=1`), and **3s3p semicore remains active on K–Zn** (Ne core `c=5`, avoiding 3–10 kcal/mol 3d transition-metal errors; `c=9` for Ga–Kr, `18` for Rb–Xe, `27` for Cs+, adjusted for ECP cores). Pass an explicit integer `ncore` to override.
+
+#### GPU Sylvester RI-LR-dRPA and All-Order Exchange Rings (`AC-SOSEX`, `AXK`) for RKS & UKS
+
+For active occupied–virtual transitions $\Delta_{ia,\sigma} = \varepsilon_{a\sigma} - \varepsilon_{i\sigma} > 0$ and long-range three-center tensors $B^{\mathrm{lr}}_{P,ia,\sigma} = \sum_{\mu\nu} B^{\mathrm{lr}}_{P,\mu\nu} C_{\mu i,\sigma} C_{\nu a,\sigma}$, the auxiliary polarizability is
 
 $$
-E_{\mathrm{tot}} = E_{\mathrm{base}} + E_c^{\mathrm{rSE}} + E_c^{\mathrm{lr\text{-}dRPA}} + E_c^{\mathrm{xring}} + E_c^{\mathrm{sr\text{-}OS}}.
+\Pi_{PQ}(i\omega) = \sum_\sigma \sigma_{\mathrm{spin}} \sum_{ia} B^{\mathrm{lr}}_{P,ia,\sigma}\,\frac{2\Delta_{ia,\sigma}}{\Delta_{ia,\sigma}^2 + \omega^2}\,B^{\mathrm{lr}}_{Q,ia,\sigma}
 $$
 
-Each post-SCF term is computed as follows:
-
-#### Semicanonical Renormalized Single Excitations (`e_c_rse`)
-
-Transforming $F^{\mathrm{MO}} = C^\top F^{\mathrm{target}} C$ and diagonalizing the occupied-occupied ($F_{oo}$) and virtual-virtual ($F_{vv}$) blocks separately yields semicanonical eigenvalues $\{\tilde{\varepsilon}_i\}$, $\{\tilde{\varepsilon}_a\}$ and rotated couplings $\tilde{F}_{ia} = (U_o^\top F_{ov} U_v)_{ia}$. Requiring $\tilde{\varepsilon}_a - \tilde{\varepsilon}_i > 10^{-14}$, the second-order semicanonical `rSE` energy (Ren et al., 2011) is
-
-$$
-E_c^{\mathrm{rSE}} = \sigma_{\mathrm{spin}} \sum_{i \in \mathrm{occ}} \sum_{a \in \mathrm{virt}} \frac{\lvert \tilde{F}_{ia}\rvert^2}{\tilde{\varepsilon}_i - \tilde{\varepsilon}_a},
-$$
-
-where $\sigma_{\mathrm{spin}} = 2$ for closed-shell systems and $1$ for one-electron systems. LoupDFT also reports the all-order resummed diagnostic `e_c_rse_resum` (Ren et al., 2013, Eq. 26),
-
-$$
-E_c^{\mathrm{rSE}(\infty)} = \sigma_{\mathrm{spin}}\!\left(\sum_{i=1}^{n_{\mathrm{occ}}} \lambda_i\!\left(F^{\mathrm{MO}}\right) - \sum_{i=1}^{n_{\mathrm{occ}}} \tilde{\varepsilon}_i\right),
-$$
-
-while `e_tot` uses `e_c_rse`. By Brillouin's theorem, $E_c^{\mathrm{rSE}} = 0$ whenever the Tier-1 SCF uses the target Fock operator ($a_{\mathrm{lr,scf}} = 1$ and $a_{\mathrm{sr,scf}} = a_{\mathrm{sr}}$). Note that `rSE` is a perturbative single-excitation correction, not orbital optimization of the correlated energy, and `frozen_core=True` does **not** remove core orbitals from SCF, exact exchange, or `rSE`—it slices core occupied columns only from `lr-dRPA`, exchange rings, and `OS-MP2`.
-
-#### Long-Range Direct RPA (`e_c_drpa`) via Sylvester RI Determinant
-
-Given active occupied orbitals $i$, virtual orbitals $a$, bare excitation gaps $\Delta_{ia} = \varepsilon_a - \varepsilon_i > 0$, and the three-center long-range RI tensor $B^{\mathrm{lr}}_{P,ia} = \sum_{\mu\nu} B^{\mathrm{lr}}_{P,\mu\nu} C_{\mu i} C_{\nu a}$, form the scaled transition matrix $W_{P,ia}(i\omega) = B^{\mathrm{lr}}_{P,ia}\sqrt{\sigma_{\mathrm{spin}}\,\frac{2\Delta_{ia}}{\Delta_{ia}^2 + \omega^2}}$ and the symmetric positive-semidefinite auxiliary response matrix $\Pi(i\omega) = W(i\omega) W(i\omega)^\top$:
-
-$$
-\Pi_{PQ}(i\omega) = \sigma_{\mathrm{spin}} \sum_{ia} B^{\mathrm{lr}}_{P,ia}\,\frac{2\Delta_{ia}}{\Delta_{ia}^2 + \omega^2}\,B^{\mathrm{lr}}_{Q,ia}.
-$$
-
-Using the Sylvester determinant identity (Eshuis, Yarkony & Furche, 2010), the long-range direct RPA correlation energy is integrated over imaginary frequencies via GPU Cholesky factorization $I + \Pi(i\omega_m) = U^\top U$:
+(i.e. $\Pi(i\omega) = \Pi_\alpha(i\omega) + \Pi_\beta(i\omega)$ for UKS with $\sigma_{\mathrm{spin}} = 1$). Via the Sylvester determinant identity (Eshuis, Yarkony & Furche, 2010) and GPU Cholesky $I + \Pi(i\omega_m) = U^\top U$:
 
 $$
 E_c^{\mathrm{lr\text{-}dRPA}} = \frac{1}{2\pi}\int_0^\infty \left[\ln\det\!\left(I + \Pi(i\omega)\right) - \mathrm{Tr}\,\Pi(i\omega)\right] d\omega
 \approx \frac{1}{2\pi}\sum_{m=1}^{N_\omega} w_m \left[2\sum_{P=1}^{N_{\mathrm{aux}}^{\mathrm{lr}}} \ln U_{PP}(i\omega_m) - \mathrm{Tr}\,\Pi(i\omega_m)\right].
 $$
 
-For closed-shell systems without exchange rings (`xring="none"`), the Frobenius norm of the same $\Pi(i\omega_m)$ matrices yields the frequency-domain long-range opposite-spin MP2 energy (`e_c_os_lr`) at essentially zero extra cost:
+When `xring="sosex"` (AC-SOSEX, Jansen et al., 2010) or `xring="axk"` (AXK, Bates & Furche, 2013) is requested—supported natively on GPU for **both closed-shell RKS (`ri_drpa`) and open-shell UKS (`ri_drpa_uks`, `fa599ed`)**—LoupDFT diagonalizes the total spin-summed $\Pi(i\omega_m) = U\,\mathrm{diag}(q)\,U^\top$ in FP64 (`syevd_real`), forms $M(i\omega_m) = U\,\mathrm{diag}(m(q))\,U^\top$ with
 
 $$
-E_c^{\mathrm{OS,lr}} = -\frac{1}{8\pi}\sum_{m=1}^{N_\omega} w_m\,\mathrm{Tr}\!\left[\Pi(i\omega_m)^2\right]
-\approx -\sum_{ijab}\frac{\lvert(ia\vert jb)^{\mathrm{lr}}\rvert^2}{\Delta_{ia} + \Delta_{jb}}.
+m_{\mathrm{SOSEX}}(q) = \frac{q - \ln(1+q)}{q^2}, \qquad
+m_{\mathrm{AXK}}(q) = \frac{\ln(1+q) - \frac{q}{1+q}}{q^2}
 $$
 
-#### Optional All-Order Exchange Rings (`e_c_xring`: `sosex` or `axk`)
-
-When `xring="sosex"` (AC-SOSEX, Jansen et al., 2010) or `xring="axk"` (AXK, Bates & Furche, 2013), LoupDFT diagonalizes $\Pi(i\omega_m) = U\,\mathrm{diag}(q)\,U^\top$ in FP64 (`syevd_real`), constructs the coupling-constant-integrated screening matrix $M(i\omega_m) = U\,\mathrm{diag}(m(q))\,U^\top$ with
+(4-term Taylor series for $q < 10^{-4}$), and contracts the same-spin ($\alpha\alpha$ and $\beta\beta$) particle–hole exchange rings with $\bar{B}_\sigma = M^{1/2} B^{\mathrm{lr}}_\sigma$:
 
 $$
-m_{\mathrm{SOSEX}}(q) = \int_0^1 \frac{\lambda}{1 + \lambda q}\,d\lambda = \frac{q - \ln(1+q)}{q^2}, \qquad
-m_{\mathrm{AXK}}(q) = \int_0^1 \frac{\lambda}{(1 + \lambda q)^2}\,d\lambda = \frac{\ln(1+q) - \frac{q}{1+q}}{q^2}
+E_c^{\mathrm{xring}} = \frac{1}{2\pi}\sum_{m=1}^{N_\omega} w_m \sum_\sigma \sigma_{\mathrm{spin}} \sum_{i,j,a,b} \frac{2\Delta_{ia,\sigma}}{\Delta_{ia,\sigma}^2 + \omega_m^2}\,\frac{2\Delta_{jb,\sigma}}{\Delta_{jb,\sigma}^2 + \omega_m^2}\,(ib\vert ja)^{\mathrm{lr}}_\sigma\!\left[B^{\mathrm{lr}\top}_\sigma M(i\omega_m) B^{\mathrm{lr}}_\sigma\right]_{ia,jb}.
 $$
 
-(using four-term Taylor expansions for $q < 10^{-4}$), forms $\bar{B} = M^{1/2} B^{\mathrm{lr}}$, and contracts over occupied pairs $(i,j)$:
+Both closed-shell and UKS `lr-dRPA + lr-AC-SOSEX` cancel 1-electron long-range self-correlation to machine precision (`0.000000000000 Ha` on H atom; $<10^{-11}\ \mathrm{Ha}$ on stretched $\mathrm{H}_2^+$).
+
+#### Exact Canonical OS+SS RI-MP2 (Modes 7 & 8), $\kappa$-Regularization, and Decoupled Correlation Fits
+
+In `src/operators/gto_rpa.cu`, `ri_drpa` and `ri_drpa_uks` expose nine `xring_mode` paths (`0`..`8`):
+
+- **Modes `0`–`4` (legacy v3):** `0` = dRPA + free frequency-domain `ec_os_mp2` $= -\frac{1}{8\pi}\sum_m w_m \mathrm{Tr}[\Pi(i\omega_m)^2]$; `1`/`2` = dRPA + AC-SOSEX/AXK; `3` = frequency OS-MP2; `4` = active-gap Laplace OS-MP2 (Jung et al., 2004) or two-panel signed-weight $\kappa$-Laplace OS-MP2 (Lee & Head-Gordon, 2018).
+- **Modes `5`–`6` (legacy `TenXC.screened`, $t = 0.75$):** Screened LR-dRPA $t^{-2} E_c^{\mathrm{lr\text{-}dRPA}}(t\Pi)$ and pure $\mathrm{erfc}$ repricing $E_c^{\mathrm{pure\text{-}sr}} = \frac{t-1}{2} E_c^{\mathrm{OS}}(\mathrm{erfc}) = -\frac{1}{8} E_c^{\mathrm{OS}}(\mathrm{erfc})$.
+- **Mode `7` (`81ba3a6`, exact canonical OS+SS RI-MP2):** Computes exact canonical opposite-spin ($E_c^{\mathrm{OS}}$) and same-spin ($E_c^{\mathrm{SS}}$, Grimme, 2003) RI-MP2 directly on GPU with **zero quadrature error** (FP64, FP32, and chunked streaming paths, RKS and UKS), with optional exact Lee–Head-Gordon $\kappa$-regularization replacing $1/D \to (1 - e^{-\kappa D})^2 / D$ directly in the denominator (`omegas[0] = kappa >= 0`).
+- **Mode `8` (`b989cc2`, fused LR-dRPA + canonical OS+SS RI-MP2):** Reuses a **single** $B^{\mathrm{lr}}_{P,ia}$ MO transform per spin channel to evaluate LR-dRPA (`ec_drpa`), canonical LR OS-MP2 (`ec_os_mp2`), and canonical LR SS-MP2 (`ec_xring`) in one call with asynchronous GPU block-reduction accumulators.
+
+Using `sr_mp2_mode="sr_cross"` (default in `TenXC.v4`), short-range spin-component-scaled MP2 subtracts the long-range part from the full-Coulomb part:
 
 $$
-E_c^{\mathrm{xring}} = \frac{\sigma_{\mathrm{spin}}}{2\pi}\sum_{m=1}^{N_\omega} w_m \sum_{i,j} \sum_{a,b} \frac{2\Delta_{ia}}{\Delta_{ia}^2 + \omega_m^2}\,\frac{2\Delta_{jb}}{\Delta_{jb}^2 + \omega_m^2}\,(ib\vert ja)^{\mathrm{lr}}\!\left[B^{\mathrm{lr}\top} M(i\omega_m) B^{\mathrm{lr}}\right]_{ia,jb}.
+E_c^{\mathrm{sr\text{-}OS}} = c_{\mathrm{sr,os}}\!\left[E_c^{\mathrm{OS}}(\mathrm{full}) - E_c^{\mathrm{OS}}(\mathrm{lr})\right], \qquad
+E_c^{\mathrm{sr\text{-}SS}} = c_{\mathrm{sr,ss}}\!\left[E_c^{\mathrm{SS}}(\mathrm{full}) - E_c^{\mathrm{SS}}(\mathrm{lr})\right].
 $$
 
-For one-electron systems, `lr-dRPA + lr-AC-SOSEX` cancels one-electron long-range self-correlation **to all orders** (verified to $<10^{-11}\ \mathrm{Ha}$ on stretched $\mathrm{H}_2^+$).
+To eliminate auxiliary-basis incompleteness errors in MP2/dRPA without inflating SCF memory, `TenXC.v4` sets `auxbasis_corr="auto"`, which releases the SCF `fit_j`/`fit_lr` fits and grid buffers (`7cb9eb9`) before sequentially building decoupled correlation fits from `_RIFIT_MAP` (`9ec48e5`, Weigend et al., 1998; Hellweg et al., 2007; Rappoport & Furche, 2010):
 
-#### Scaled Short-Range / Cross Opposite-Spin MP2 (`e_c_sr_os`)
+- Standard valence bases: `def2-{svp,tzvp,tzvpp,qzvp,qzvpp}` $\to$ `def2-*-rifit`.
+- Diffuse bases (for anions and weak interactions): `def2-{svpd,tzvpd,tzvppd,qzvppd}` $\to$ `def2-*-rifit`, and `def2-qzvpd` $\to$ `def2-qzvppd-rifit`.
 
-When `c_sr_os != 0` on closed-shell systems ($N_e > 1$; identically zero for one-electron systems), LoupDFT evaluates opposite-spin RI-MP2 via Laplace transform (mode 4, `n_laplace > 0`; Jung et al., 2004):
+#### Native GPU VV10 Nonlocal Dispersion (`GtoGrid::vv10`)
 
-$$
-E_c^{\mathrm{OS}}(\bullet) = -\sum_{m=1}^{N_\tau} w_m\,\left\lVert X^{\bullet}(\tau_m)\right\rVert_F^2, \qquad
-X^{\bullet}_{PQ}(\tau) = \sum_{ia} B^{\bullet}_{P,ia}\,e^{-\tau \Delta_{ia}}\,B^{\bullet}_{Q,ia},
-$$
+Commit `89e550f` added a native GPU VV10 nonlocal van der Waals correlation kernel (`DensityFit.vv10(dm=..., b=..., c=...)`, Vydrov & Van Voorhis, 2010) evaluated on a dedicated coarse NLC Becke grid (`vv10_grid_level=1`), matching PySCF `nr_nlc_vxc` to $<10^{-8}\ \mathrm{Ha}$ in energy and $<5\times 10^{-7}$ in $V_{\mathrm{nl}}$ (central FD $<10^{-9}$, `tests/test_tenxc_v4.py`). Because `TenXC.v4`'s `lr-dRPA` already recovers 100% of the asymptotic $C_6$ dispersion on $\mathrm{Ar}_2$ (`loupdft/tenxc.py`), `TenXC.v4` locks **`vv10_scale=0.0`** (overrideable via `vv10_scale` if desired).
 
-or via frequency quadrature when `n_laplace == 0` (mode 3). Two decompositions are selectable via `sr_mp2_mode`:
+### Locked `TenXC.v4` Preset vs. Legacy `TenXC.screened` ($t = 0.75$)
 
-- **`sr_mp2_mode="sr"`** (constructor default): releases `fit_lr`, builds a separate unpruned $\mathrm{erfc}(\mu r)/r$ density fit (`omega = -self.omega`), and adds $E_c^{\mathrm{sr\text{-}OS}} = c_{\mathrm{sr,os}}\,E_c^{\mathrm{OS}}(\mathrm{erfc})$.
-- **`sr_mp2_mode="sr_cross"`** (Phase 2 & `TenXC.screened`): avoids building a third fit by subtracting long-range OS from full-Coulomb OS on `fit_j`:
+| Property | **`TenXC.v4(mol)`** *(locked default preset)* | `TenXC.screened(mol)` *(legacy opt-in, $t=0.75$)* |
+| :--- | :--- | :--- |
+| **Electronic states** | Closed-shell RKS, open-shell UKS, ROKS, 1-electron, 3d-TM | Closed-shell only (`spin == 0`, $N_e \ge 2$) |
+| **Short-range XC** | `sr_x="r2scan_ityh"`, `sr_corr="drpa"` *(opt-in `"sr_pbe"`)*, $\mu = 0.42$ | `sr_x="r2scan"` (HJS ratio), `sr_corr="drpa"`, $\mu = 0.42$ |
+| **SCF / target HF fractions** | $a_{\mathrm{lr,scf}} = 1.0$, $a_{\mathrm{sr,scf}} = a_{\mathrm{sr}} = 0.5$, $c_{\mathrm{sr}} = 0.5$ | $a_{\mathrm{lr,scf}} = 1.0$, $a_{\mathrm{sr,scf}} = 0.0$, $a_{\mathrm{sr}} = 0.5$, $c_{\mathrm{sr}} = 0.5$ |
+| **Post-SCF correlation** | Fused LR-dRPA ($N_\omega = 20$) + exact canonical SR-OS (`0.50`) & SR-SS (`0.25`) MP2 (`mp2_exact=True`, opt-in `kappa`, `xring`, `vv10_scale=0.0`) | Screened LR-dRPA ($t = 0.75$, $N_\omega = 20$) + Laplace SR-OS (`0.50`, $N_\tau = 10$) + `e_c_ueg` + `e_c_pure_sr` ($-\frac{1}{8}\mathrm{OS}(\mathrm{erfc})$) |
+| **LR auxiliary reduction** | Smooth spectral compression `lr_compress=1e-6`, `lr_prune=0.0` | Discontinuous pivoted-Cholesky shell pruning `lr_prune=1e-6` |
+| **Correlation auxbasis** | `auxbasis_corr="auto"` (`def2-*[d]-rifit` via `_RIFIT_MAP`) | Shared `def2-universal-jkfit` (rejects `auto_etb`) |
+| **SCF acceleration & guards** | `coarse_grid_level=0`, `single_switch=3e-5`, auto 3d-TM warm-start + stability + CIAH Newton | `coarse_grid_level=0`, `single_switch=0.01`, DIIS only |
+| **Solvation / Embedding / NMR** | Full `solvent`, `embedding`, analytic GPU correlated GIAO NMR & UKS pNMR | Gas-phase energy only |
+| **Multi-GPU `response_gpus`** | Unsupported (`mp2_exact=True`) | Supported ($\le 10$ ranks) |
 
-    $$
-    E_c^{\mathrm{sr\text{-}OS}} = c_{\mathrm{sr,os}}\!\left[E_c^{\mathrm{OS}}(\mathrm{full}) - E_c^{\mathrm{OS}}(\mathrm{lr})\right].
-    $$
+*Legacy `TenXC.screened` energy formula:* Adds $E_c^{\mathrm{lr\text{-}dRPA}}(t) = t^{-2} E_c^{\mathrm{lr\text{-}dRPA}}(t\Pi)$, $E_c^{\mathrm{pure\text{-}sr}} = -\frac{1}{8} E_c^{\mathrm{OS}}(\mathrm{erfc})$, and the fitted LR UEG grid shift $E_c^{\mathrm{UEG}}(t) = \int \rho[\varepsilon_c^{\mathrm{lr,UEG}}(r_s,\mu) - \varepsilon_c^{\mathrm{lr,UEG}}(t r_s, \mu/t)]\,d^3r$. Because `TenXC.screened` failed its preregistered 11-reaction fresh chemistry gate (see [Legacy v3 Phase 2 & Screened Gate](#legacy-v3-phase-2-validation-screened-gate-and-historical-screens)), it remains strictly opt-in and superseded by `TenXC.v4`.
 
-    In the exact common-integral limit, $(ia\vert r^{-1}\vert jb)^2 - (ia\vert \mathrm{erf}/r\vert jb)^2$ includes both the pure short-range $\mathrm{erfc}$ square and the SR/LR cross term. At finite auxiliary fits and quadratures—especially when $\kappa = 0$ and `xring="none"`, where $E_c^{\mathrm{OS}}(\mathrm{lr})$ reuses the frequency nodes while $E_c^{\mathrm{OS}}(\mathrm{full})$ uses Laplace nodes—the two terms need not cancel identically without converged active-gap rules.
-
-- **Optional $\kappa$-regularization (`kappa > 0`):** Following Lee & Head-Gordon (2018), replaces $1/D$ (with $D = \Delta_{ia} + \Delta_{jb} > 0$) by
-
-    $$
-    \frac{\left(1 - e^{-\kappa D}\right)^2}{D} = \int_0^\kappa e^{-u D}\,du - \int_\kappa^{2\kappa} e^{-u D}\,du,
-    $$
-
-    evaluated on identical two-panel signed-weight Laplace nodes (`kappa_laplace_quadrature`) for both `os_full` and `os_lr`. $\kappa$-regularization applies to OS-MP2 only, not to `lr-dRPA`.
-
-### Screened Energy Preset (`TenXC.screened`, t = 0.75)
-
-`TenXC.screened(mol)` is an opt-in closed-shell post-SCF energy preset built on top of the Phase 2 settings (`sr_x="r2scan"`, `sr_corr="drpa"`, $\mu = 0.42\ \mathrm{bohr}^{-1}$, `a_lr_scf=1.0`, `a_sr_scf=0.0`, `a_sr=0.5`, `c_sr_scale=0.5`, `c_sr_os=0.5`, `sr_mp2_mode="sr_cross"`, `frozen_core=True`, `lr_prune=1e-6`, `nomega=20`, `n_laplace=10`, `grid_level=3`, `def2-universal-jkfit`). With fixed screening strength $t = 0.75$ (`kTenXcScreening`), it modifies the post-SCF correlation energy in three coupled ways without altering the SCF or `rSE` Fock operator:
-
-1. **Screened LR dRPA (`xring_mode=5`):** Scales the response matrix $\Pi \to t\,\Pi$ and divides the energy by $t^2$:
-
-    $$
-    E_c^{\mathrm{lr\text{-}dRPA}}(t) = \frac{1}{t^2}\,E_c^{\mathrm{lr\text{-}dRPA}}(t\,\Pi)
-    = \frac{1}{2\pi t^2}\sum_{m=1}^{20} w_m\!\left[\ln\det\!\left(I + t\,\Pi(i\omega_m)\right) - \mathrm{Tr}\!\left(t\,\Pi(i\omega_m)\right)\right].
-    $$
-
-    Because $\ln\det(I + t\Pi) - \mathrm{Tr}(t\Pi) = -\frac{t^2}{2}\mathrm{Tr}(\Pi^2) + \frac{t^3}{3}\mathrm{Tr}(\Pi^3) - \cdots$, dividing by $t^2$ preserves the leading second-order direct ring term while attenuating higher-order ring terms by powers of $t$. Dividing $\mathrm{Tr}[(t\Pi)^2]$ by $t^2$ recovers the unscaled $E_c^{\mathrm{OS}}(\mathrm{lr})$ inside `e_c_sr_os = 0.5 * [OS(full) - OS(lr)]`.
-
-2. **Pure short-range repricing (`e_c_pure_sr`, `xring_mode=6`):** Releases `fit_lr`, builds an unpruned $\mathrm{erfc}(\mu r)/r$ auxiliary fit, and adds a signed correction to the pure short-range OS term only (without rescaling the cross term):
-
-    $$
-    E_c^{\mathrm{pure\text{-}sr}} = \frac{t - 1}{2}\,E_c^{\mathrm{OS}}(\mathrm{erfc}) = -\frac{1}{8}\,E_c^{\mathrm{OS}}(\mathrm{erfc}).
-    $$
-
-3. **Fitted LR UEG shift (`e_c_ueg`, `ldft_gto_screened_target`):** Integrates on the molecular Becke grid (for points with $\rho > 10^{-15}$):
-
-    $$
-    E_c^{\mathrm{UEG}}(t) = \int \rho(\mathbf{r})\!\left[\varepsilon_c^{\mathrm{lr,UEG}}(r_s,\mu) - \varepsilon_c^{\mathrm{lr,UEG}}\!\left(t r_s, \frac{\mu}{t}\right)\right] d^3r,
-    \qquad
-    \varepsilon_c^{\mathrm{lr,UEG}}(r_s,\mu) = g_{\mathrm{lr}}(r_s,\mu)\,\varepsilon_c^{\mathrm{dRPA,PW92}}(r_s).
-    $$
-
-The resulting total energy is
-
-$$
-E_{\mathrm{tot}}^{\mathrm{screened}} = E_{\mathrm{base}} + E_c^{\mathrm{rSE}} + E_c^{\mathrm{lr\text{-}dRPA}}(t) + E_c^{\mathrm{sr\text{-}OS}} + E_c^{\mathrm{UEG}}(t) + E_c^{\mathrm{pure\text{-}sr}}.
-$$
-
-These post-SCF shifts do **not** enforce an exact total uniform-gas identity. See [Screened preset selection vs. fresh chemistry gate](#screened-preset-selection-vs-fresh-chemistry-gate) for why screening remains opt-in.
-
-### End-to-End Evaluation Pipeline
+### End-to-End Molecular Evaluation Pipeline
 
 ```mermaid
 flowchart TD
-    IN["Input: Mole, mu > 0\nTenXC configuration"] --> FIT["Auxiliary Setup\nFull 1/r + LR erf(mu r)/r fit"]
-    FIT --> SCF["Tier-1 Reference SCF (GPU 0)\nGtoDf + GtoGrid (sr-XC, K_lr)"]
-    SCF --> TGT["Tier-2 Target Re-evaluation\ne_base, F_target (+ e_c_ueg)"]
-    TGT --> RSE["Semicanonical rSE\nDiagonalize F_oo, F_vv"]
-    TGT --> FC["Frozen-Core Slicing\nActive gaps [d_min, d_max]"]
-    FC --> QUAD["Active-Gap Quadratures\nElliptic freq + Laplace nodes"]
-    QUAD --> BOV["Root GPU forms B_P,ia\nFP32 strided SGEMM or FP64"]
-    BOV --> DIST{"response_gpus\nset?"}
-    DIST -->|"No (default)"| SINGLE["Single-GPU Response\nIn-core or chunked (+ rings)"]
-    DIST -->|"Yes (explicit)"| MGPU["RankThreads Node Split\nDisjoint nodes (no NCCL)"]
-    SINGLE --> LEGS["Correlation Legs\nlr-dRPA + OS_full / erfc OS_sr"]
-    MGPU --> LEGS
-    LEGS --> SUM["Host Energy Reduction\nScreened norm -> e_tot"]
-    RSE --> SUM
+    IN["Input: Mole, mu > 0\nTenXC.v4 or custom TenXC"] --> FIT["SCF Fits (GPU 0)\nFull 1/r + LR erf(mu r)/r\nOptional solvent / embedding"]
+    FIT --> WS{"d/f-block metal or\nwarm_start=semilocal?"}
+    WS -->|"Yes"| SEMI["Coarse Fermi-Smeared PBE\n+ ROKS pre-cond (UKS)\nor variational guard (RKS)"]
+    WS -->|"No"| MINAO["MINAO Initial Guess"]
+    SEMI --> SCF["Tier-1 RKS / UKS / ROKS SCF\nStacked mGGA XC + FP32->FP64\nDIIS -> CIAH Newton fallback"]
+    MINAO --> SCF
+    SCF --> STAB{"stability_check\nactive?"}
+    STAB -->|"Yes"| HESS["GPU Orbital-Hessian Davidson\nCoarse grid + FP32 tangent K\nFollow negative modes (Newton)"]
+    STAB -->|"No"| TGT["Tier-2 Target + Semicanonical rSE\n(+ optional GPU VV10)"]
+    HESS --> TGT
+    TGT --> CFIT{"auxbasis_corr\nset?"}
+    CFIT -->|"Yes (v4 default)"| FREE["Release SCF fits\nBuild decoupled RI-fit\nLR (compressed) -> Full"]
+    CFIT -->|"No"| REUSE["Reuse SCF fit_lr / fit_j"]
+    FREE --> CORR["GPU Fifth-Rung Correlation\nMode 8 fused LR-dRPA + OS/SS MP2\nor UKS/RKS AC-SOSEX / AXK"]
+    REUSE --> CORR
+    CORR --> SUM["Total Energy e_tot\nOptional correlated GIAO NMR\nor UKS hyperfine / Curie pNMR"]
 ```
 
+### Molecular GPU Algorithms: Warm-Start, Stability/Newton, Stacked mGGA XC, and Auxiliary Reduction
+
+1. **Range-separated Rys integrals, host Rys reuse, and shell-pair grouping:** Three- and two-center Coulomb integrals (`src/numerics/gto_coulomb.cu`) implement the exact Gill–Adamson (1996) / Ahlrichs (2006) modification ($\theta = \mu^2/(\rho + \mu^2)$, roots scaled by $\theta$, prefactor $\sqrt{\theta}$; two-pass $1/r - \mathrm{erf}/r$ for $\omega < 0$, matching PySCF to $<10^{-11}$ relative). The immutable host Rys table (`rys_table()`) is initialized once per process, and surviving shell pairs are sorted by $(l_a+l_b, l_a, n_{\mathrm{prim},a}, n_{\mathrm{prim},b})$ to eliminate warp divergence.
+2. **3d-TM semilocal warm-start (`a5f5814`, `89e550f`, `9ec48e5`):** When `warm_start="auto"` detects a d- or f-block metal (or `warm_start="semilocal"`), `TenXC` runs an 18-step coarse-grid Fermi-smeared ($\sigma = 0.02 \to 0.005 \to 0\ \mathrm{Ha}$) PBE warm-start before turning on exact exchange. For closed-shell molecules, a variational PBE energy guard rejects coarse-grid oscillations on ill-conditioned bases (such as `Fe(CO)5/pcSseg-2`). For open-shell d/f-block UKS, it runs up to 20 coarse-grid Guest–Saunders ROKS pre-conditioning steps (`grad < 5e-3`) to lock the crystal-field $t_{2g}/e_g$ occupation before releasing unconstrained $\alpha/\beta$ spin.
+3. **CIAH second-order Newton-SCF & GPU orbital-Hessian stability (`3396332`, `a5f5814`, `1948a2f`, `b080b54`, `b989cc2`, `9ec48e5`):**
+   - `scf_solver="auto"` automatically escalates non-converged DIIS runs (`max_cycle > 1`) to GPU-backed PySCF CIAH/SOSCF Newton (`_configure_newton`, enforcing both `conv_tol` and TenXC's $L_\infty/L_2$ orbital-gradient contract).
+   - `check_stability()` runs GPU Davidson internal orbital-Hessian stability analysis (Seeger & Pople, 1977; Bauernschmitt & Ahlrichs, 1996) on `coarse_grids` with FP32 linear exchange (`k_single_response=True`) and **exact occupied–virtual tangent factorization** ($d_1 = u c^\top + c u^\top$ with $u = d_1 S c$, cutting exchange columns $2\times$–$4\times$ and evaluating rank-$n_{\mathrm{occ}}$ central-FD XC factors $c \pm \varepsilon u$ with $O(\varepsilon^2)$ cancellation—`6×` faster stability checks), then follows any negative Hessian mode to convergence in exact fine-grid FP64 CIAH Newton (up to `max_stability_follow=5`).
+   - Arena hygiene (`9ec48e5`): `gpu_response` never toggles `fit_j.set_grid` inside Newton micro-iterations (eliminating permanent bump-arena leaking grid toggles that caused GPU OOM on `Fe(CO)5/pcSseg-2`, `nao=433`, `grid_level=4`, `single_switch=None`), `veff_from_dm` reuses consistent attached `(mo_coeff, mo_occ)` tags at exact occupied rank, `_get_k_factors_chunked` caps single-call K scratch at `128 MiB`, and `_can_use_k_right` caps permanent device $B_P Y$ right-caches at `256 MiB` (excluding `work_host`/`direct` fits).
+4. **Dual-spin stacked mGGA XC GEMMs, incremental UKS/RKS XC/K, and shifted-DIIS handoff (`837fbbe`, `b989cc2`, `d09b1f7`):**
+   - In `GtoGrid::vxc_uks` (gated on meta-GGAs so legacy LDA/PBE UKS stays bit-identical), both spin channels (`na x 2*na`) and all three gradient axes (`3*n`) are stacked into single GEMM calls (and `3*n` $\tau$ GEMM is stacked in FP64 `GtoGrid::vxc`), cutting Ozaki-I A-slicing from 8 to 2 calls/chunk (`uks_f64: 567.8 -> 401.6 ms`, **`1.41×`**, `0.00e+00 Ha` diff).
+   - Both closed-shell and UKS SCF support early FP32 fine-grid iterations (`single_switch`), polar-aligned incremental FP32 XC (mode 3) and K (`_kref`/`_kref_j`/`_kref_uks`, armed when `errn > 2e-4`), a **shifted-DIIS** subspace carry-over across the FP32$\to$FP64 transition (finishing exact FP64 polish in 2–3 cycles), and reuse of exact final converged Fock parts without a redundant post-convergence evaluation.
+   - In full mode-0 FP64 meta-GGA evaluation on weak-FP64 GPUs (`fp64_ratio >= 16`) with Ozaki off, `tau_product` fuses the three Cartesian $\tau$ products into a deterministic split-K symmetric lower-triangle FP64 kernel (`-10.62%` alanine wall time, zero peak VRAM increase).
+5. **Long-range auxiliary reduction (`lr_compress` vs. `lr_prune`), active-gap quadratures, and mixed-precision RPA:**
+   - **Spectral auxiliary compression (`lr_compress=1e-6`, `TenXC.v4` default):** Truncates eigenmodes of $M^{\mathrm{lr}}_{PQ}$ below $\max(\text{compress}, \text{lindep})$, compressing $N_{\mathrm{aux}}^{\mathrm{lr}}$ by 40–42% (caffeine $1242 \to 722$, `ala4` $1989 \to 1193$) smoothly in nuclear coordinates with $<5\times 10^{-6}\ \mathrm{Ha}$ `lr-dRPA` error, and is supported in both `giao_jk` and `giao_mo_tensor`.
+   - **Pivoted-Cholesky shell pruning (`lr_prune=1e-6`, legacy `TenXC.screened`):** Shrinks `auxmol_lr` before 3c integration (alanine $582 \to 429$), but is discontinuous in geometry when pivots enter/leave.
+   - **Active-gap elliptic & spectral Laplace quadratures:** Construct frequency nodes ($N_\omega = 20$ in `v4`/`screened`, default `24`) and Laplace nodes ($N_\tau = 10$) directly from the active excitation bounds $[a, b] = [\varepsilon_{\mathrm{LUMO}} - \varepsilon_{\mathrm{HOMO,act}},\; \varepsilon_{\max} - \varepsilon_{\min,\mathrm{act}}]$ with no gap floor.
+   - **Precision & streaming:** `rpa_f32=True` forms $B_{P,ia}$ and $\Pi = W W^\top$ in FP32 while keeping Cholesky, $\ln\det(I+\Pi)$, and scalar reductions in FP64. FP64 mode automatically uses Ozaki INT8$\to$FP64 emulation (`LOUPDFT_OZAKI=1`) on weak-FP64 CUDA GPUs (`fp64_ratio >= 16`; customizable via `rpa_ozaki_slices=2..9`). Single-GPU runs with `response_gpus=None` automatically fall back to occupied-chunked streaming when $B_{P,ia}$ exceeds the arena.
+
+### Multi-GPU Response Partitioning and Placement
+
+`TenXC`, `TenXC.screened`, and `DensityFit.ri_drpa` accept an optional keyword-only `response_gpus` argument (count, comma-separated string `"0,1"`, or ordinal list `[0, 1]`, parsed by `loupdft.gto_mgpu.parse_gpus`). See also [Multi-GPU & ROCm/HIP](guide/multi-gpu-and-rocm.md).
+
+- **Contract:** Omitting `response_gpus` keeps current-device TenXC and automatic streaming fallback. Passing `response_gpus` keeps SCF and all dense fits on `response_gpus[0]`, builds $B_{P,ia}$ once per leg on the root GPU, copies $B_{P,ia}$ to distinct cards via `gpuMemcpyPeerAsync` (sharing directly for colocated ranks), and splits contiguous quadrature-node intervals across host threads (`RankThreads`) with only an 8-byte scalar reduction per rank (**no NCCL/RCCL required**). Ozaki policy is evaluated per worker device.
+- **Explicit limits & fail-fast checks:**
+  - **Excluded modes:** Unsupported with exchange rings (`xring != "none"`) and **unsupported with canonical OS+SS MP2 (`mp2_exact=True`, including `TenXC.v4`)**—explicitly raises `ValueError`. Multi-rank runs ($G > 1$) also reject custom `rpa_ozaki_slices` and `LOUPDFT_GTO_GEMM_EMU`.
+  - **In-core & rank bounds:** Requires in-core $B_{P,ia}$ on every card (conservative preflight reserving $\max(1\ \mathrm{GiB}, 10\%\ \text{VRAM})$) and at least one quadrature node per rank in every active leg ($1 \le G \le \min(1024, N_{\mathrm{nodes}})$, so $G \le 10$ for `TenXC.screened`).
+  - **Diagnostics (`tx.response_layout`):** Reports per-leg `backend` (`"single"`, `"shared"`, `"peer"`), `devices`, `mode`, `precision`, `wall_s`, `max_compute_s`, `root_s`, and per-rank `ranks`.
+  - **Current verification scope:** Verified for partitioning and host reduction on colocated ranks (e.g. `response_gpus="0,0"` in `tests/test_nmr_mgga_tenxc.py` matching single-GPU to $<10^{-10}\ \mathrm{Ha}$, and 3 colocated ranks on RTX A4000 `38a13c0` within $1.39\times 10^{-17}\ \mathrm{Ha}$ FP32 / $3.47\times 10^{-18}\ \mathrm{Ha}$ FP64). Distinct-card TenXC response scaling has not yet been benchmarked on `main`.
+
 ---
 
-## Algorithmic and Numerical Machinery on GPU
+## Periodic TenXC v5 (`System.tenxc_v5`)
 
-### Range-Separated Rys Integrals, Host Rys Reuse, and Shell-Pair Grouping
+LoupDFT's plane-wave engine (`loupdft/system.py`, `src/api/periodic_tenxc_v4.cu`, `src/operators/periodic_exchange.cu`, `src/derived/periodic_rpa_gspace.cu`, `src/operators/periodic_rvv10.cu`) implements a complete GPU periodic fifth-rung stack on top of a converged norm-conserving `System.scf()` state:
 
-Three-center and two-center Coulomb integrals (`src/numerics/gto_coulomb.cu`) implement the exact Gill–Adamson (1996) / Ahlrichs (2006) range-separated Rys quadrature modification across both the small-$L$ and warp kernels:
+| Method on `System` | Purpose |
+| :--- | :--- |
+| `s.exx(omega=0.42)` | Frozen valence exact exchange (`e_x`, `e_x_lr`, `e_x_sr`, zero-mode weights `chi*`, `gap`) on a converged spin-paired insulator. |
+| `s.tenxc_base()` | Frozen periodic $\mathrm{r}^2\mathrm{SCAN}$ base-energy diagnostic at $\omega = 0.42$ (unscaled semilocal SR terms + `e_base`). |
+| `s.tenxc(...)` | Legacy restricted spin-paired insulating periodic TenXC (`src/derived/periodic_response.cu` plasmon transition-Gram correlation). |
+| `s.rvv10(b=10.0, c=0.0093)` | Standalone periodic $O(N\log N)$ `rVV10` nonlocal van der Waals correlation energy (Ha/cell) on the converged valence density. |
+| `s.tenxc_v4(...)` | General periodic TenXC engine supporting `orbital_space` (`"pw"`, `"bands"`, `"frozen"`), `nspin=1, 2`, smearing, NLCC, ITYH SR-$\mathrm{r}^2\mathrm{SCAN}$, `sr_c` (`"r2scan_drpa"` or `"pbe_drpa"`), DDH screening (`a_lr_scf="ddh"` or `"ddh_global"`), `ddh_init_alpha` / `ddh_escape_false_metal`, G-space LR-dRPA with $\mathbf{q}\to\mathbf{0}$ head/wings & Drude response, `rVV10`, and `include_exx_quadrupole`. |
+| **`s.tenxc_v5(...)`** *(blessed preset)* | Zero-parameter Periodic TenXC v5 wrapper over `tenxc_v4`: `orbital_space="bands"`, `omega=0.25`, `sr_x="r2scan_ityh"`, **`sr_c="r2scan_drpa"`** (promoted default in `8063c1a`), `a_lr_scf="ddh"`, `a_sr_scf=a_sr=0.0`, `c_sr_c=1.0`, `vtau_floor=-0.9`, `vv10_scale=0.0`, `nomega=24`, `pcut_sigma=9.0`, `ddh_max_iter=3`, `include_head_wings=True`, `include_exx_velocity=True`, `include_exx_quadrupole=True`. |
 
-- For $\mathrm{erf}(\mu r)/r$ ($\omega > 0$), define $\theta = \mu^2 / (\rho + \mu^2)$ for primitive composite exponent $\rho = pq/(p+q)$, evaluate the Rys roots and weights at scaled argument $\theta T$, rescale roots $u_r \to \theta u_r$, and multiply the integral prefactor by $\sqrt{\theta}$.
-- For $\mathrm{erfc}(\lvert\mu\rvert r)/r$ ($\omega < 0$), evaluate $1/r - \mathrm{erf}(\lvert\mu\rvert r)/r$ in a two-pass kernel. Both $\omega = \pm 0.42$ match PySCF's `with_range_coulomb` to $<10^{-11}$ relative across `cc-pVDZ` and `cc-pVTZ`.
+### Orbital Spaces, Rank-Revealing ACE, and PW Occupied-Subspace Pulay DIIS
 
-Two host/launch optimizations cut three-center build overhead without changing a single bit of the energy (`4226dbf` vs `5b3c193`):
+`System.tenxc_v4()` / `System.tenxc_v5()` support three Tier-1 orbital spaces (leaving the parent `System` SCF state untouched):
 
-1. **Shared immutable host Rys table (`rys_table()` in `src/numerics/gto_rys.cpp`):** The Chebyshev/Laguerre Rys coefficient table is computed once per process (thread-safe on first use; verified under 12-thread concurrent initialization) and shared across fits and ranks, retaining zero GPU pointers on the host.
-2. **Dense shell-pair grouping (`src/operators/gto_df.cu`):** Surviving orbital shell pairs are stably sorted by $(l_a + l_b,\, l_a,\, n_{\mathrm{prim},a},\, n_{\mathrm{prim},b})$, preserving the small-$L$ prefix for every auxiliary shell while grouping triples with identical primitive loop counts so adjacent GPU lanes avoid divergence.
+- **`orbital_space="bands"` (Mode 1, `tenxc_v5` default):** Solves self-consistent GKS/DDH equations inside the fixed retained parent band span $\psi = Q U$ via Pulay DIIS on the parent-basis Fock matrix $F_Q = Y U^\dagger$ and weighted commutator $[F_Q, P_Q]$. When `a_sr_scf == 0` and `omega > 0`, automatically activates `LrBandExchange` (zero 3D FFTs per GKS iteration).
+- **`orbital_space="pw"` (Mode 0, full plane-wave GKS):** Solves the full plane-wave GKS/DDH problem using Adaptively Compressed Exchange (**ACE**, Lin, 2016) inside `Lobpcg<double>`. When high virtual bands fall into the nullspace of $K_{\mathrm{LR}}$ and Cholesky ACE (`potrf_batched`) fails, it seamlessly falls back to **rank-revealing eigendecomposed ACE** (`heev_batched`, keeping modes $\lambda > 10^{-12}\max(1,\lambda_{\max})$; verified up to `nbands=48` on Si). For insulators, Mode 0 applies **Hu–Lin–Yang (2017) gauge-fixed occupied-subspace Pulay DIIS** with a strict uphill-energy backtracking guard to eliminate semilocal charge sloshing on polarizable ionic oxides such as MgO.
+- **`orbital_space="frozen"` (Mode 2):** Evaluates the universal 100% LR-EXX target energy, `rSE` singles, G-space `lr-dRPA`, and `chi_quad` directly on the parent orbitals with zero GKS iterations.
 
-### Native GPU `sr-r2SCAN`, Incremental SCF, and Deterministic Signed τ Projection
+All three modes support collinear spin (`nspin=1, 2`), metallic smearing (Fermi–Dirac, Gaussian, Methfessel–Paxton, Marzari–Vanderbilt), NLCC (`rho_core`/`tau_core`), and a coercive `vtau_floor=-0.9` lower bound on $v_\tau(\mathbf{r})$ for 3d-TM stability.
 
-During Tier-1 SCF, TenXC optionally combines coarse-grid early cycles (`coarse_grid_level=0` until $\lVert[F, D]\rVert_\infty < \text{coarse\_switch}$), early FP32 $K$/$V_{xc}$ (`single_switch`), and polar-aligned incremental updates once on the fine grid:
+### Self-Consistent DDH Screening and False-Metal Escape (`cf2b38b`, `ff49243`)
 
-- **Polar-aligned incremental $K^{\mathrm{lr}}$ and $V_{xc}$:** After evaluating an FP64 reference at the precision switch ($C_r$, $K_{\mathrm{ref}}$, $V_{\mathrm{ref}}$), each subsequent SCF cycle aligns the occupied factor $C_o$ to $C_r$ via the SVD polar factor of $C_o^\top S C_r$, forms $C_a = C_o(W V^\top)$, evaluates $V_{xc}$ in mode 3 using FP32 density differences from factors $(C_a - C_r,\, C_a + C_r)$ (including the $\tau$ kinetic-energy term for meta-GGAs), and updates $K^{\mathrm{lr}}$ via cached $B_P C_r$ as $K_{\mathrm{ref}} + M + M^\top + K[C_a - C_r]$ in FP32. After SCF convergence is declared, TenXC always performs a **fresh full FP64 evaluation** on the fine grid for the final energy and target Fock matrix.
-- **Deterministic signed $\tau$ projection (`tau_product` in `src/operators/gto_grid.cu`):** In full mode-0 FP64 meta-GGA potential evaluation, when the GPU's FP64 throughput ratio is $\ge 16$ and neither Ozaki nor `LOUPDFT_GTO_GEMM_EMU` is active, chunks with $\ge 96$ active AOs (`na`) and $\ge 4$ points per active AO (`n / na >= 4`) fuse the three Cartesian kinetic-energy products $\sum_{\alpha \in \{x,y,z\}} (\partial_\alpha \Phi)^\top \mathrm{diag}(w_\tau) (\partial_\alpha \Phi)$ (with signed quadrature/potential weights $w_\tau$) into one symmetric lower-triangle FP64 tiled kernel split across up to $\min(\lfloor n/n_a\rfloor, 16)$ blocks along the $3n$-point dimension. The partials reuse the already-dead $n \times n_a$ `W` buffer (zero peak VRAM increase) and reduce in fixed split order, guaranteeing exact symmetry and bitwise determinism. Incremental and reference calls preserve their original reduction order.
+In periodic `System.tenxc_v5()`, setting `a_lr_scf="ddh"` determines the Tier-1 SCF long-range exact-exchange fraction without empirical parameters from the static macroscopic RPA dielectric constant $\varepsilon_\infty = \frac{1}{3}\mathrm{Tr}\,\boldsymbol{\varepsilon}_\infty(\mathbf{q}\to\mathbf{0}, \omega=0)$ (Skone, Govoni & Galli, 2014):
 
-### Long-Range Auxiliary Reduction: `lr_prune` vs. `lr_compress`
+$$
+\alpha_{\mathrm{LR}}^{\mathrm{DDH}} =
+\begin{cases}
+0, & \text{if } \sum_\alpha \omega_{p,\alpha}^2 \ge 10^{-4}\ \mathrm{Ha}^2 \text{ or } \varepsilon_\infty < 1 - 10^{-6}\quad\text{(metal)}, \\[4pt]
+\mathrm{clip}\!\left(\varepsilon_\infty^{-1},\; 0.02,\; 1.0\right), & \text{otherwise}\quad\text{(insulator / semiconductor)},
+\end{cases}
+$$
 
-Because $\mathrm{erf}(\mu r)/r$ is $C^\infty$-smooth at $r = 0$, high-angular-momentum and tight auxiliary functions become strongly redundant in the long-range metric $M^{\mathrm{lr}}_{PQ}$. TenXC exposes two **distinct** opt-in approximations (not equivalent to each other):
+iterated up to `ddh_max_iter=3` until $\lvert \alpha_{\mathrm{next}} - \alpha_{\mathrm{cur}}\rvert < 0.005$ (reusing cached optical velocity matrices `cached_vel` when converged to skip redundant velocity builds before the final dRPA step). Setting `a_lr_scf="ddh_global"` additionally sets $a_{\mathrm{sr,scf}} = \alpha_{\mathrm{LR}}^{\mathrm{DDH}}$. Regardless of $\alpha_{\mathrm{LR}}^{\mathrm{DDH}}$, the **Tier-2 target energy always uses exact 100% LR-EXX plus semicanonical/metallic `rSE` singles** (Ren et al., 2013; Klimeš et al., 2015), ensuring universal energy consistency across metal–insulator transitions and battery delithiation reactions (e.g. insulating `LiCoO2` $\to$ metallic `CoO2 + Li`).
 
-| Mechanism | Parameter | Algorithm | Pros & Caveats |
+!!! tip "Escaping false-metal semilocal parents (`ddh_init_alpha`, `ddh_escape_false_metal`)"
+    For correlated Mott or charge-transfer 3d-TM oxides where the semilocal PBE or $\mathrm{r}^2\mathrm{SCAN}$ parent is a **false metal** (such as compressed PBE `NiO AFM-II` or cubic `LiMn2O4`), the `iter-0` dielectric probe sees $\sum_\alpha \omega_{p,\alpha}^2 \ge 10^{-4}$ and locks onto the metallic $\alpha = 0$ basin. Commit `ff49243` adds two clean controls:
+
+    - **`ddh_init_alpha=0.20`** (any float in `[0, 1]`): Explicitly seeds DDH iteration 0 with $\alpha_0 = 0.20$ instead of probing the semilocal parent (reverting cleanly to the parent if the system remains metallic).
+    - **`ddh_escape_false_metal=True`** (or shorthand `ddh_init_alpha=-2.0`): Whenever `iter-0` probes $\alpha = 0$ on an integer-electron spin-polarized or multi-species insulator candidate, runs a single `a_seed = 0.20` trial step and keeps it **only if** it opens a stable insulating gap ($\sum_\alpha \omega_{p,\alpha}^2 < 10^{-4}$), reverting genuine metals (`Fe`, `Ni`, `Li`, `Al`) cleanly to exact $\alpha = 0$ with zero trial overhead on odd-electron elemental metals (`Li`, `Al`).
+
+### G-Space LR-dRPA, $\mathbf{q}\to\mathbf{0}$ Optical Head/Wings, Metallic Drude, Universal `chi_quad`, and rVV10
+
+#### G-Space LR-dRPA with Exact $\mathbf{q}\to\mathbf{0}$ Head/Wings and Metallic Drude (`253b1f7`, `01e1293`, `4f4819a`, `cf2b38b`)
+
+Rather than forming an $O((N_k n_{\mathrm{occ}} n_{\mathrm{virt}})^3)$ transition Gram matrix, `periodic_rpa_gspace` evaluates the symmetrized long-range polarizability $\tilde{\chi}_0^{\mathrm{LR}}(\mathbf{q}, i\omega)_{\mathbf{G},\mathbf{G}'}$ directly on the compact LR cutoff sphere $\lvert\mathbf{G}+\mathbf{q}\rvert \le \text{pcut\_sigma}\cdot\omega$ (typically 150–600 G-vectors independent of $N_{\mathrm{bands}}$ and $N_k$; dynamically frequency-chunked on large supercells/vacuum boxes, `d924155`), using Gauss–Legendre mapped imaginary frequencies (`nomega=24` in `tenxc_v5`, `28` in `tenxc_v4`) with balanced FP32 Hermitian `CGEMM` + batched FP64 Cholesky for the dynamic body and exact FP64 for the static dielectric matrix and $\mathbf{q}\to\mathbf{0}$ head/wings:
+
+- **Full GKS velocity operator:** Evaluates $V_{nm}(\mathbf{k}, \alpha) = \langle u_{n\mathbf{k}} \vert \partial H_{\mathrm{GKS}} / \partial k_\alpha \vert u_{m\mathbf{k}}\rangle$ including (1) kinetic + meta-GGA $\frac{1}{2}\{1 + v_\tau(\mathbf{r}),\, k_\alpha + G_\alpha\}$, (2) nonlocal pseudopotential $(\partial B/\partial p_\alpha) D B^\dagger + \mathrm{h.c.}$, and (3) exact LR exchange commutator $i[K_{\mathrm{LR}}, r_\alpha]$ scaled by `a_lr_scf_used`.
+- **Insulating $\mathbf{q}\to\mathbf{0}$ head & wings:** Integrates the macroscopic head and local-field wings over the 13 inversion-unique directions of the 26-point octahedral Lebedev rule (exact through $L=7$), yielding both `e_c_drpa_head_wings` and the static dielectric tensor diagonal `eps_inf` (`[eps_x, eps_y, eps_z]`).
+- **Degenerate-manifold metallic Drude plasma frequency & Harl–Kresse metallic rule:** Uses exact `smearing_theta_derivative` ($-\partial f/\partial\varepsilon = g_s \theta'((\mu-\varepsilon)/w)/w$, `01e1293`) and a gauge-invariant degenerate-manifold threshold (`kDegTol = 1e-3 Ha`, Gajdoš et al., 2006) to compute `omega_p2` ($\omega_{p,\alpha}^2$ in $\mathrm{Ha}^2$) while excluding singular $1/\Delta$ intraband terms from the optical head. Following Harl & Kresse (*PRB* **81**, 115126, 2010, Sec. II.C), whenever $\sum_\alpha \omega_{p,\alpha}^2 \ge 10^{-4}\ \mathrm{Ha}^2$ (metals), `periodic_rpa_gspace` omits the unscreened $\mathbf{q}\to\mathbf{0}$ head/wings (`e_c_drpa_head_wings = 0.0`), eliminating both the $-1/\omega_{\min}$ Drude counterterm divergence (`4f4819a`) and coarse-mesh spikes on metals (`cf2b38b`).
+
+#### Universal Complete-Basis $O(1/V_{\mathrm{super}})$ LR-EXX Quadrupole Correction (`chi_quad`)
+
+To accelerate $\mathbf{k}$-mesh convergence of periodic LR-EXX (cutting `LiF` $2^3 \to 3^3$ drift by $>4\times$), `System.tenxc_v5()` computes the exact anisotropic Born–von Karman quadrupole tensor via absolutely convergent Ewald splitting (`exchange_quadrupole_zero_mode`, Carrier, Rohra & Görling, 2007; Spencer & Alavi, 2008; Sundararaman & Arias, 2013):
+
+$$
+\chi_{\mathrm{quad},ab}(\omega) = \frac{4}{3\sqrt{\pi}}\,\omega^3\,\delta_{ab}
+- \frac{4\pi}{V_{\mathrm{super}}}\sum_{\mathbf{Q} \ne \mathbf{0}} \frac{Q_a Q_b}{Q^2}\,e^{-Q^2/(4\omega^2)},
+\qquad
+\Delta E_x^{\mathrm{LR,quad}} = \frac{1}{2}\sum_{a,b} \Omega_{ab}\,\chi_{\mathrm{quad},ab}(\omega),
+$$
+
+contracted with the gauge-invariant complete-basis quantum metric tensor $\Omega_{ab}$ (occupied-only Marzari–Vanderbilt / Resta cumulant for insulators and continuous 1-RDM projector spread for smeared/metallic systems; Marzari & Vanderbilt, 1997; Resta, 1998). Always returned as `e_x_lr_quad` and added to `e_x_lr`/`e_base`/`e_tot` when `include_exx_quadrupole=True` (`tenxc_v5` default).
+
+#### Periodic $O(N\log N)$ `rVV10` (`src/operators/periodic_rvv10.cu`)
+
+Evaluates the exact periodic rVV10 nonlocal correlation energy (Sabatini, Gorni & de Gironcoli, 2013) in $O(N\log N)$ on the fine density FFT grid via cubic-spline interpolation in $q_0 = \omega_0/\kappa$ and the exact analytical 3D Fourier transform of $\Phi_{\mathrm{rVV10}}$ (verified against 1D Hankel quadrature to $<10^{-10}$). Reported as `e_c_rvv10` and weighted by `vv10_scale` (`0.0` default in `tenxc_v5`).
+
+### Periodic GPU Architecture: G-Space Parseval Trilogy and Stacked Ozaki (`8ac1fc3`..`e2ae765`)
+
+Three major bottlenecks in early periodic TenXC v5 (`cf2b38b`) were dominated by $O(N_{\mathrm{spin}} N_k^2 N_{\mathrm{occ}} N_b)$ pruned 3D FFTs for extracting a tiny set of active LR Fourier modes ($\sim 10$–$120$ G-vectors per $\mathbf{k}$-pair). Commits `8ac1fc3`, `ab20d89`, `94ec51a`, `2856bbd`, and `e2ae765` replaced all three FFT loops using **Parseval's identity directly in plane-wave G-space**, combined with GPU-resident 3D Miller lookup tables and single-call stacked INT8 Tensor-Core Ozaki complex GEMMs:
+
+```mermaid
+flowchart TD
+    PAR["Converged Parent SCF\npsi (Q), eps, occ, v_tau"] --> LUT["GPU 3D Miller LUTs\nUploaded once per call\nZero host shift loops"]
+    LUT --> LRB["Stage 1: LrBandExchange\nMode 1 Q-basis tensor T_ab(ka,kb;g)\npcut = 10.5*omega, 65% arena cap"]
+    LRB --> GKS["Self-Consistent DDH-GKS Loop\nBatched ZGEMM K_Q (~1-2 ms/iter)\nZero 3D FFTs in Mode 1"]
+    GKS --> VEL["Stage 2: G-Space EXX Velocity\ni[K_LR, r] via Parseval GEMM\npcut_vel = min(pcut, 6.5*omega)"]
+    VEL --> PROBE{"DDH alpha\nconverged?"}
+    PROBE -->|"No (max 3)"| GKS
+    PROBE -->|"Yes (reuse vel)"| RPA["Stage 3: G-Space RPA Body\nParseval M_tile (c32 dyn / c64 stat)\n+ exact q->0 head/wings & Drude"]
+    RPA --> FINAL["Universal Target + rSE + chi_quad\n+ optional rVV10 -> e_tot"]
+```
+
+- **Stage 1 — `LrBandExchange` (`8ac1fc3`, `e2ae765`; toggle `LOUPDFT_TENXC_LR_TENSOR=0`):** Exploits the fixed Mode-1 span $\psi = Q U$ and Gaussian LR decay ($\lvert\mathbf{G}+\mathbf{q}\rvert \le 10.5\omega$, $e^{-10.5^2/4} = 1.07\times 10^{-12}$) to precompute $T_{ab}(\mathbf{k}_a, \mathbf{k}_b; g) = \sqrt{v_{\mathrm{LR}}(\mathbf{G}_g + \mathbf{k}_b - \mathbf{k}_a)/\Omega}\sum_{\mathbf{G}} c_{\mathbf{k}_a,a}^*(\mathbf{G})\,c_{\mathbf{k}_b,b}(\mathbf{G}+\mathbf{G}_g)$ once via G-space batched GEMMs. Subsequent GKS/DDH iterations evaluate exact full $N_b\times N_b$ $K_Q$ and $E_x^{\mathrm{LR}}$ in ~1–2 ms ($<10^{-10}\ \mathrm{Ha}$ parity vs. `add_exchange_occ`). Raising the `gscope` arena cap from 45% to **65%** with dynamic `chunk_g` (`e2ae765`) keeps 28-atom `Pnma` `LiMnPO4` (`nspin=2`, `nbands=136`) on `LrBandExchange` rather than falling back to FFTs (`>25 min -> 217.2 s`).
+- **Stage 2 — G-space Parseval EXX velocity (`ab20d89`; toggle `LOUPDFT_TENXC_GSPACE_VEL=0`):** Evaluates $i[K_{\mathrm{LR}}, \mathbf{r}]$ inside `pcut_vel = min(pcut, 6.5*omega)` (~10–25 G-vectors per $\mathbf{k}$-pair) via G-space gather + batched ZGEMMs ($<10^{-11}$ parity in `eps_inf` and `e_c_drpa_head_wings`).
+- **Stage 3 — G-space Parseval RPA `M_tile` body (`94ec51a`; toggle `LOUPDFT_TENXC_GSPACE_RPA=0`):** Eliminates the real-space orbital cache and slab-FFT loop in `periodic_rpa_gspace` ($<10^{-10}$ static, $<10^{-6}\ \mathrm{Ha}$ dynamic parity).
+- **GPU-side 3D Miller LUT + single-call stacked Ozaki complex GEMM (`2856bbd`):** Uploads flattened 3D Miller tables once to device and accelerates complex $A^H B$ projections on weak-FP64 GPUs via a single real 56-bit INT8 Tensor-Core Ozaki `gemm_f64` on $[A, iA]^\top B$ (slicing $B$ once while doubling $M = 2 N_b$, $<10^{-10}\ \mathrm{Ha}$ SCF and $<10^{-14}\ \mathrm{eV}$ gap parity vs. `LOUPDFT_OZAKI=0`).
+
+### Periodic `System.tenxc_v5()` / `System.tenxc_v4()` API Reference
+
+Verified against `loupdft/system.py`:
+
+| Parameter | `tenxc_v4` Default | `tenxc_v5` Default | Description |
 | :--- | :--- | :--- | :--- |
-| **Whole-shell pivoted Cholesky pruning** | `lr_prune` (e.g. `1e-6`) | Runs pivoted Cholesky on host $M^{\mathrm{lr}}$ (`prune_auxmol_lr`) until $\max_i \text{diag}_i < \text{thr}$; retains only auxiliary shells containing at least one pivot. | Shrinks `auxmol_lr` *before* GPU 3c integral evaluation (e.g. alanine $582 \to 429$ aux), accelerating both DF build and RPA. **Discontinuous in geometry** when pivot shells enter/leave; not used for the separate $\mathrm{erfc}$ fit or nuclear gradients. |
-| **Spectral auxiliary compression** | `lr_compress` (e.g. `1e-6`) | Keeps eigenmodes of $M^{\mathrm{lr}}$ with eigenvalue $> \max(\text{compress}, \text{lindep})$ to build rectangular $W_r \in \mathbb{R}^{r \times N_{\mathrm{aux}}}$; `ldft_gto_build_df_compressed` accumulates $B = B_{\mathrm{raw}} W_r^\top$ directly into $N_{\mathrm{pair}} \times r$. | Smooth in geometry for fixed cutoff; reduces $N_{\mathrm{aux}}^{\mathrm{lr}}$ by 40–42% (caffeine $1242 \to 722$, `ala4` $1989 \to 1193$) with $<5\times 10^{-6}\ \mathrm{Eh}$ `lr-dRPA` error without allocating the uncompressed tensor. Still evaluates raw 3c integrals; requires stored $B$ (no `direct` or GIAO). |
+| `orbital_space` | `"pw"` | `"bands"` | `"pw"` (full PW GKS + rank-revealing ACE + PW Pulay), `"bands"` (band-space GKS + `LrBandExchange`), or `"frozen"`. |
+| `omega` | `0.42` | `0.25` | Range-separation parameter $\mu$ in $\mathrm{Bohr}^{-1}$ ($\omega > 0$). |
+| `sr_x` | `"r2scan_ityh"` | `"r2scan_ityh"` | Short-range exchange: `"r2scan_ityh"` (exact-constraint ITYH) or `"r2scan"` (legacy HJS ratio). |
+| `sr_c` | `"r2scan_drpa"` | `"r2scan_drpa"` | Short-range correlation: `"r2scan_drpa"` (promoted default, `8063c1a`) or `"pbe_drpa"`. |
+| `a_lr_scf` | `1.0` | `"ddh"` | Float in `[0, 1]`, `"ddh"` (auto $1/\varepsilon_\infty$, `0` for metals), or `"ddh_global"` ($a_{\mathrm{sr,scf}} = a_{\mathrm{lr,scf}} = 1/\varepsilon_\infty$). |
+| `a_sr_scf` / `a_sr` | `0.0` / `0.0` | `0.0` / `0.0` | SCF and target short-range exact-exchange fractions. |
+| `c_sr_c` | `1.0` | `1.0` | Weight on complementary semilocal short-range correlation. |
+| `vtau_floor` | `-0.9` | `-0.9` | Coercive lower bound on meta-GGA $v_\tau(\mathbf{r})$ for 3d-TM stability. |
+| `ncore` | `0` | `0` | Lowest pseudopotential bands frozen per $(\text{spin}, \mathbf{k})$ in `lr-dRPA` only. |
+| `max_iter` / `etol` / `gtol` | `60` / `1e-8` / `1e-6` | `45` / `1e-7` / `1e-5` | GKS iteration cap, energy tolerance (Ha/cell), and commutator/PW residual tolerance (Ha). |
+| `nomega` / `pcut_sigma` | `28` / `9.0` | `24` / `9.0` | Imaginary-frequency Gauss–Legendre nodes (`4..128`) and LR G-sphere cutoff in units of $\omega$. |
+| `ddh_max_iter` | `3` | `3` | Maximum self-consistent DDH outer iterations. |
+| `ddh_init_alpha` | `-1.0` | `-1.0` | `< 0`: probe parent; `[0, 1]`: explicit iter-0 DDH seed (e.g. `0.20`); `<= -1.5`: shorthand for `ddh_escape_false_metal=True`. |
+| `ddh_escape_false_metal` | `False` | `False` | Trial `0.20` DDH seed when iter-0 probes `0.0` on integer-electron spin-polarized or multi-species candidates; reverts real metals to `0.0`. |
+| `include_head_wings` | `True` | `True` | Include exact $\mathbf{q}\to\mathbf{0}$ optical head/wings (insulators) and Drude plasma frequency diagnostics. |
+| `include_exx_velocity` | `True` | `True` | Include $i[K_{\mathrm{LR}}, \mathbf{r}]$ exchange commutator in the GKS velocity operator. |
+| `include_exx_quadrupole` | `False` | `True` | Add analytical anisotropic $O(1/V_{\mathrm{super}})$ LR-EXX quadrupole shift `e_x_lr_quad` to `e_x_lr`, `e_base`, and `e_tot`. |
+| `vv10_scale` / `vv10_b` / `vv10_c` | `0.0` / `10.0` / `0.0093` | `0.0` / `10.0` / `0.0093` | Post-SCF $O(N\log N)$ `rVV10` scaling weight and kernel parameters. |
 
-### Active-Gap Spectral Laplace and Elliptic Frequency Quadratures
-
-Replacing earlier fixed-map rules with gap clamping, TenXC constructs both post-SCF quadratures directly from the actual active occupied-to-virtual gap bounds $[a, b] = [\varepsilon_{\mathrm{LUMO}} - \varepsilon_{\mathrm{HOMO,active}},\; \varepsilon_{\mathrm{max}} - \varepsilon_{\mathrm{min,active}}]$ (after frozen-core removal, with **no artificial gap floor**):
-
-- **Spectral Laplace OS quadrature (`laplace_quadrature`, default $N = 10$):** Approximates $1/D$ on $D \in [2a, 2b]$ as a strictly positive exponential sum $\sum_{i=1}^N w_i e^{-u_i D}$ via the Golub–Welsch spectral quadrature idea in an orthonormal basis of decaying exponentials. On an equally spaced Jacobi grid from $0$ to $K(1 - k'^2)$ with complementary modulus $k' = a/b$ (reflected about $K/2$ per DLMF §22.4 for precision near $K$), let rates $r_i = 1/\mathrm{dn}(u_i)$ (with $r_0$ capped at $\min(1,\, 16/\sum_j r_j^{-1})$ at high order to prevent $e^{r_0 t}$ roundoff amplification) and form lower-triangular $A$ with $A_{ii} = r_i/2$ and $A_{ij} = \sqrt{r_i r_j}$ ($i > j$). Solving the continuous Lyapunov equation $A M + M A^\top = I$ (avoiding an ill-conditioned Cauchy Gramian) and diagonalizing $M = V\,\mathrm{diag}(s)\,V^\top$ gives
-
-    $$
-    u_i = \frac{s_i}{2a}, \qquad w_i = \frac{v_{0i}^2\,e^{r_0 s_i}}{2a r_0} \qquad (u_i > 0,\; w_i > 0).
-    $$
-
-- **Elliptic imaginary-frequency quadrature (`imaginary_freq_quadrature`, default $N_\omega = 24$, Phase 2 / screened $N_\omega = 20$):** Uses a positive Jacobi midpoint rule on $[0, K]$ with complementary modulus $k' = a/(2b)$ (the factor of $2$ allows for collective modes above the bare gap, though it is not a spectral bound):
-
-    $$
-    \omega_m = a\,\frac{\mathrm{sn}(u_m)}{\mathrm{cn}(u_m)}, \qquad
-    w_m = \frac{K}{N_\omega}\,a\,\frac{\mathrm{dn}(u_m)}{\mathrm{cn}^2(u_m)}
-    $$
-
-    (reflected as $\omega_m = 2b\,\mathrm{cn}/\mathrm{sn}$ on the upper half of $[0, K]$).
-
-Against independent canonical RI sums in FP64, moving to active-gap quadratures reduced absolute OS errors ($\mu\mathrm{Eh}$) on stretched $\mathrm{H}_2$ at $10\ \text{\AA}$ from $28.682 \to 0.000327$, at $11\ \text{\AA}$ from $12.703 \to 0.000002$, and on frozen-core $\mathrm{H}_2\mathrm{O}$/def2-TZVP from $0.470 \to 0.01175$ (warm mirrored FP64 water setup + correlation $7.483 \to 7.257\ \mathrm{ms}$). Note that for very broad spectra (gap ratio $b/a = 10^4$), worst sampled relative denominator error is $2.57\times 10^{-3}$ at 10 nodes versus $8.82\times 10^{-9}$ at 24 nodes, so near-degenerate or wide-spectrum systems require quadrature convergence checks (`TenXC.screened` fixes node counts at 20/10).
-
-### Mixed-Precision FP32/FP64 RPA Response, Ozaki Policy, and Streaming
-
-Inside `src/operators/gto_rpa.cu`, `ri_drpa` selects between three precision/memory paths:
-
-1. **Opt-in FP32 response products (`rpa_f32=True`, non-ring modes):** When the full FP32 transition tensor $B_{P,ia}$, scaled $W$, FP32 product buffer, FP64 $\Pi$, and $128\ \mathrm{MiB}$ headroom fit in the arena, `GtoDf::mo_ov_tensor_f32` casts $C_o, C_v$ to FP32 and executes strided batched `SGEMM` writing $(B_P C_o)_i^\top C_v$ directly into its final auxiliary stride `bia + p0 + stride * i0`, eliminating both an intermediate buffer and a scattered transpose (microbenchmark median $B_{ov}$ time on alanine fell from $0.681\text{–}0.686$ to $0.565\text{–}0.568\ \mathrm{ms}$ with identical response energy). Gap/frequency scale factors are evaluated in FP64 before casting to FP32, $\Pi = W W^\top$ runs in FP32 `SGEMM`, and then $\Pi$ is promoted to FP64 so Cholesky factorization (`potrf_real`), $\ln\det(I+\Pi)$, $\mathrm{Tr}\,\Pi$, $\lVert\Pi\rVert_F^2$, and scalar energy accumulations remain **FP64**.
-2. **FP64 response with automatic Ozaki INT8→FP64 emulation (`rpa_f32=False` or exchange rings):** Calls `gemm_f64` (`src/numerics/ozaki.cu`), which automatically engages Ozaki fixed-point INT8 tensor-core emulation on weak-FP64 CUDA GPUs (`fp64_ratio >= 16`) when $m,n,k \ge 16$ and $mnk \ge 2^{24}$ (default 8 slices via `LOUPDFT_OZAKI_SLICES`; toggle via `LOUPDFT_OZAKI=1/0`; disabled on ROCm/HIP). For custom accuracy/speed tradeoffs on single-GPU FP64 runs, `rpa_ozaki_slices` accepts `2..9` (e.g., 5 slices provides ~35-bit accuracy at ~2.4× fewer INT8 GEMMs).
-3. **Automatic occupied-chunked streaming fallback (single-GPU default only):** When `response_gpus=None` and the full $B_{P,ia}$ tensor exceeds the device arena (as on 83-atom `ala8` on a 20 GB RTX 4000 Ada), `ri_drpa` automatically chunks over occupied orbitals and frequency batches in FP64 while `DensityFit` can split $B$ across device and pinned host memory.
+**Returned dictionary keys (Ha/cell unless noted):** `e_one`, `e_hartree`, `e_ewald`, `e_x_lr`, `e_x_sr`, `e_x_sr_semilocal`, `e_c_sr_semilocal`, `e_scf`, `e_base`, `e_c_rse`, `e_c_drpa_body`, `e_c_drpa_head_wings`, `e_c_drpa`, `e_c_rvv10`, `e_smearing`, `e_tot`, `gap` (Ha), `last_de`, `residual`, `eps_inf` (`[x, y, z]` plus `eps_inf_{x,y,z}`), `omega_p2` (`[x, y, z]` in $\mathrm{Ha}^2$ plus `omega_p2_{x,y,z}`), `a_lr_scf_used`, `e_x_lr_quad`, `iterations`, `nk`, `nbands`, `nspin`, `ncore`, `nq`, `ng_lr_max`, `nomega`, `orbital_space`, `sr_x`, `sr_c`, and `converged`.
 
 ---
 
-## Multi-GPU Response Partitioning and Placement
+## Correlated GIAO-TenXC NMR and Open-Shell UKS pNMR / Hyperfine
 
-`TenXC`, `TenXC.screened`, and `DensityFit.ri_drpa` accept an optional keyword-only `response_gpus` argument (an integer count such as `2`, a comma-separated string `"0,1"`, or an explicit ordinal list `[0, 1]`, parsed by `loupdft.gto_mgpu.parse_gpus`). See also [Multi-GPU & ROCm/HIP](guide/multi-gpu-and-rocm.md) and [Environment Variables](reference/environment.md).
+For a comprehensive guide to all LoupDFT NMR workflows (including crystal GIPAW, PBE0 / `c-r2SCAN0` GIAO, and multi-GPU CPHF), see [NMR Shielding (GIPAW & GIAO)](guide/nmr.md). Below is the concise formulation, GPU kernel design, and verified accuracy/speedup summary specific to **analytic correlated GIAO-TenXC NMR** (`loupdft/tenxc_nmr.py`, `loupdft/tenxc_nmr_uks.py`).
 
-### Execution and Ownership Contract
+### Analytic Correlated GIAO Formulation and Native CUDA Kernels (`1ecdb91`, `f0ab5a2`)
 
-- **Omit `response_gpus` (`None`):** Keeps current-device TenXC (ignoring `LOUPDFT_GTO_GPUS` for TenXC's internal fits) and preserves automatic occupied-chunked streaming fallback.
-- **Explicit `response_gpus`:** Splits **only the post-SCF correlation quadrature nodes** across the requested ranks.
-  - **SCF and all stored dense fits (`fit_j`, `fit_lr`, and `fit_sr` when built) remain on the first ordinal** (`response_gpus[0]`), which must own the density fit.
-  - Per correlation leg (`rpa`, `os_full`, `os_lr`, `os_sr`), the root GPU builds $B_{P,ia}$ **once**. Colocated ranks on the root card share `bia` directly without copying; ranks on distinct cards copy `bia` via `gpuMemcpyPeerAsync` (which may be driver-staged when direct P2P is unavailable) and upload $\varepsilon_o, \varepsilon_v$.
-  - Rank $r \in \{0,\dots,G-1\}$ integrates the disjoint contiguous interval of nodes $[\lfloor N r / G \rfloor,\, \lfloor N(r+1) / G \rfloor)$ independently on its own host thread (`RankThreads`). The host then sums partial scalar energies before applying screened normalization. **No NCCL/RCCL collective is required.**
-  - **Device-local Ozaki policy:** Automatic Ozaki selection evaluates each worker device's own `fp64_ratio >= 16` independently; explicit `LOUPDFT_OZAKI` on/off overrides and the ROCm policy are unchanged.
+In `loupdft/tenxc_nmr.py` (invoked via `tx.giao_shielding(correlated=True)` or `shielding(..., xc="tenxc"|"tenxc-full", device="native")`), LoupDFT evaluates the **exact analytic second derivative** of the full TenXC energy
 
-### Placement Limits and Preflight Memory Checks
+$$
+E_{\mathrm{tot}}(\mathbf{B}, \mathbf{m}_N) = E_{\mathrm{GKS}}(\mathbf{B}, \mathbf{m}_N) + E_c^{\mathrm{lr\text{-}dRPA}}(\mathbf{B}, \mathbf{m}_N)
++ c_{\mathrm{sr,os}}\!\left[E_{\mathrm{OS}}^{\mathrm{full}} - E_{\mathrm{OS}}^{\mathrm{lr}}\right]
++ c_{\mathrm{sr,ss}}\!\left[E_{\mathrm{SS}}^{\mathrm{full}} - E_{\mathrm{SS}}^{\mathrm{lr}}\right]
+$$
 
-Explicit placement enforces strict fail-fast rules (no silent downgrade to streaming or lower precision):
+using the **non-canonical symmetric-gauge complex Lagrangian** (Gauss, 1993; Loibl & Schütz, 2012; Burow et al., 2014; Stoychev, Auer & Neese, 2018):
 
-- **In-core requirement:** Even a single explicit rank (`response_gpus=[0]`) requires the full transition tensor $B_{P,ia}$, response matrices, and scratch to fit in device memory at the requested precision.
-- **Conservative preflight:** Counts colocated workers on the same card together, excludes cached arenas held in the device pool from free space, and reserves $\max(1\ \mathrm{GiB},\, 10\%\ \text{total VRAM})$ per card.
-- **Rank bounds:** $1 \le G \le 1024$ ranks, with **at least one quadrature node per rank in every active leg**. For `TenXC.screened` (20 frequency nodes, 10 Laplace nodes per OS leg), this caps $G \le 10$.
-- **Excluded features:** Exchange rings (`xring="sosex"` or `"axk"`) are unsupported with `response_gpus`. Multi-rank runs ($G > 1$) also reject custom `rpa_ozaki_slices` and `LOUPDFT_GTO_GEMM_EMU`.
-- **Diagnostics (`tx.response_layout`):** Maps each executed leg (`"rpa"`, `"os_full"`, `"os_lr"`, `"os_sr"`) to a dictionary reporting `backend` (`"single"`, `"shared"` for colocated ranks on one GPU, or `"peer"` for distinct GPUs), `devices` (unique GPU count), `mode`, `precision` (`"fp32"` or `"fp64"`), `wall_s`, `max_compute_s`, `root_s` (root-only phase times `bia`, `scale`, `gemm`, `chol`, **not** summed across workers), and per-rank `ranks` (`gpu`, `first`, `count`, `compute_s`).
+1. **GKS magnetic CPHF:** Solves the first-order GKS magnetic response with range-separated exchange ($a_{\mathrm{sr}} K_{\mathrm{full}} + (1 - a_{\mathrm{sr}}) K_{\mathrm{lr}}$) and `vxc_giao` to obtain $D_{\mathrm{GKS}}^{(1),x}$, first-order orbitals $C^{(1),x}$ (symmetric gauge in active–active and virtual–virtual blocks, canonical core–active block), and perturbed MO Fock matrices $\mathcal{F}^{(1),x}$.
+2. **Post-SCF correlation densities & 3-index $\Gamma$:** Evaluates 0th- and 1st-order unrelaxed correlation densities ($P^{(0)}_{oo}, P^{(0)}_{vv}, P^{(1)}_{oo}, P^{(1)}_{vv}$) and 3-index amplitude intermediates ($\Gamma^{(0)}, \Gamma^{(1)}$) for both LR-dRPA (pure-real BLAS/CUDA frequency integration of $W_c^{(0)} = (I+\Pi^{(0)})^{-1} - I$ and $W_c^{(1),x} = -M_0 \Pi^{(1),x} M_0$) and canonical SCS-RI-MP2 (complex Hylleraas functional on sequential decoupled `auxbasis_corr` fits).
+3. **Real Z-vector (0th-order orbital relaxation):** Solves the real CPKS/Z-vector equation for $Z^{(0)}_{ai}$ (including core–active $Z^{(0)}_{ic}$), yielding the relaxed correlated 1-RDM $D_{\mathrm{corr}}^{(0)}$ (using mixed-precision PCG with exact FP64 outer residual refinement under `LOUPDFT_CPHF_F32=1`).
+4. **Magnetic imaginary Z-vector (1st-order orbital relaxation):** Incorporates explicit GIAO derivatives $J^{(1)}[D_{\mathrm{corr}}^{(0)}]$, $K^{(1)}[D_{\mathrm{corr}}^{(0)}]$, and $\frac{\partial V_{xc}^{(1)}}{\partial D}[D_{\mathrm{corr}}^{(0)}]$ (essential for exact gauge-origin invariance) and solves for $Z^{(1),x}_{ai}$ via the same magnetic CPHF operator to obtain $D_{\mathrm{corr}}^{(1),x}$.
+5. **Nuclear shielding assembly:** Contracts $(D_0 + D_{\mathrm{corr}}^{(0)})$ and $(D_{\mathrm{GKS}}^{(1)} + D_{\mathrm{corr}}^{(1)})$ against nuclear diamagnetic and paramagnetic operators via GPU `fit_j.giao_nuclei` (`620f458`; CPU `_atom_terms` fallback), returning total, GKS, and correlation parts.
 
-### Decomposition Choice and Single-Card Partitioning Evidence
+Commit `f0ab5a2` moved every hot stage onto native CUDA/HIP kernels (enabled by default; disable with `LOUPDFT_NMR_GPU_CORR=0` for pure-NumPy reference parity):
 
-Why partition over quadrature nodes rather than occupied-virtual transitions? An isolated comparison in `tools/mgpu_rpa_trial.{cu,py}` (RHF $\mathrm{H}_2\mathrm{O}$/6-31G, 71 auxiliaries, 40 transitions, 50 frequencies, FP64; `PLAN.md` §15.2) contrasted:
+- **`drpa_nmr_response` (`src/operators/gto_rpa_nmr.cu`):** Pure-real FP64 GPU RI-dRPA response eliminating 11/28 $P\times P\times OV$ products per frequency via algebraic symmetry and GPU SPD Cholesky inverse (`cholesky_upper_inv_real`).
+- **`mp2_nmr_response` (`src/operators/gto_rpa_nmr.cu`):** Memory-bounded in-core, 6-buffer tiled, and 4-buffer tiled GPU SCS-RI-MP2 response halving in-core covariant Fock/$g^{(1)}$ GEMMs via $(k,a) \leftrightarrow (j,b)$ symmetry. Both response kernels use scoped cuBLAS PERFORMANT 53-bit FP64 emulation (`LOUPDFT_NMR_EMU=1`) on CUDA 13+ weak-FP64 GPUs (with Ozaki-I / native FP64 fallbacks).
+- **`GtoDf::giao_mo_tensor`, `giao_k_mat`, and `gamma_lagrangian_nmr` (`src/operators/gto_df.cu`):** Single-pass exact FP64 GIAO exchange for general indefinite symmetric AO matrices (`giao_k_mat`), compressed/uncompressed AO-GIAO 3-index MO tensors (`giao_mo_tensor`), and AO-contracted 3-index Lagrangian assembly (`gamma_lagrangian_nmr`, avoiding explicit $O(N_{\mathrm{aux}} N_v^2)$ $B_{P,ab}$ tensors). All three support compact screened DF rows (`92e0c73`).
+- **Fused GPU `fxc_set_ref` / `fxc_apply` / `fxc_giao` (`src/operators/gto_grid.cu`):** Single-pass central-FD XC kernel contractions reusing cached reference density and `phi_cache_` (with right-projected $O(N_{\mathrm{ao}} N_{\mathrm{occ}} N_{\mathrm{grid}})$ mode in real Z-vector PCG).
 
-- **Frequency-node partitioning (Strategy A, adopted in TenXC):** Replicates $B_{P,ia}$ ($22.7\ \mathrm{KB}$ per rank on water) but communicates only one 8-byte scalar energy per rank, avoids per-frequency synchronization, and parallelizes Cholesky/log-determinant across cards.
-- **Transition-space partitioning (Strategy B, not adopted):** Cuts $B_{P,ia}$ storage by $1/G$, but replicates $\Pi$, submits $O(N_\omega N_{\mathrm{aux}}^2)$ device all-reduces ($2.02\ \mathrm{MB}$ per rank over 50 all-reduces on water alone), and serializes Cholesky factorization on rank 0.
+### Analytic $\kappa$-Regularized SR-MP2 and Solvated / Embedded Correlated NMR (`f85d71e`)
 
-!!! info "Current placement verification scope"
-    On one RTX A4000 (`38a13c0`), screened $\mathrm{OH}^-$/def2-SVP across 3 colocated ranks split the 20 frequencies 6/7/7 and each 10-node OS leg 3/3/4, matching 1-rank component energies within $1.39\times 10^{-17}\ \mathrm{Ha}$ (FP32 products) and $3.47\times 10^{-18}\ \mathrm{Ha}$ (FP64). That check verifies **partitioning and host reduction only**—not physical multi-card peer transport, multi-card speedup, or AMD ROCm execution. No distinct-card TenXC scaling numbers are recorded on `main` yet; see [Benchmarking with `tools/mgpu_bench.py`](#benchmarking-with-toolsmgpu_benchpy).
+On closed-shell 3d transition-metal complexes with small HOMO–LUMO gaps (`Fe(CO)5`, `Ni(CO)4`, `Cr(CO)6`, `VOCl3`), unregularized ($\kappa = 0$) second-order MP2 systematically overshoots the paramagnetic shielding correction (Bühl, 1997; Stoychev et al., 2018). Commit `f85d71e` adds exact analytic magnetic response for Lee–Head-Gordon (2018) $\kappa$-regularized SR-OS/SS-MP2 (`kappa >= 0`, overrideable via `kappa_mp2`) via the exact 3-term exponential factorization:
+
+$$
+-\frac{\left(1 - e^{-\kappa D}\right)^2}{D} = -\frac{1}{D} + 2\,\frac{e^{-\kappa D}}{D} - \frac{e^{-2\kappa D}}{D},
+\qquad
+B_P^{(s)}(\mathbf{B}) = e^{+s F_o(\mathbf{B})}\,B_P(\mathbf{B})\,e^{-s F_v(\mathbf{B})}
+\quad\!\left(s \in \left\{0, \tfrac{\kappa}{2}, \kappa\right\}\right),
+$$
+
+shifted to the HOMO–LUMO midpoint so all exponents remain strictly negative (zero overflow for any $\kappa$), with the Fréchet chain rule through $F_o(\mathbf{B}), F_v(\mathbf{B})$ evaluated to machine precision via exact **Daleckii–Krein 1st and 2nd divided differences** (including exact Taylor-guarded near-degenerate pairs). All three exponential terms delegate directly through GPU `fit.mp2_nmr_response`, automatically inheriting the CUDA speedup for $\kappa > 0$.
+
+The same commit wires **implicit continuum solvation** (`C-PCM`, `COSMO`, `IEF-PCM`, `SS(V)PE`, `SMD`, `ddCOSMO`, `ddPCM`) and **static / RI far-field / Track-3B Thole PE / Track-3A nonlinear polarizer (MACE-POLAR) embedding** consistently into all four steps of closed-shell correlated GIAO-TenXC NMR: Step-1 `giao_h1` + far-field `c_ext_far`, Step-3 real Z-vector reaction-field response (exact normalized affine scaling for PCM/ddCOSMO/PE, central FD for nonlinear polarizers), Step-4 explicit GIAO $\partial V_{\mathrm{env}}^{(1)}/\partial D$ in $A_{\mathrm{known}}^{(1)}$ for `<2e-5 ppm` gauge-origin invariance, and state restoration to `dm0` on exit. High-level `shielding(..., xc="tenxc", solvent=..., embedding=...)` automatically invokes correlated `TenXC.v4` for closed-shell solvated/embedded molecules. See [Solvation, Embedding & QM/MACE](guide/solvation-and-qmml.md) for solvent/embedding setup.
+
+### Open-Shell UKS Correlated GIAO, Relaxed 1-RDM, Hyperfine, and Curie pNMR (`69f793a`, `620f458`)
+
+`loupdft/tenxc_nmr_uks.py` extends exact analytic correlated NMR response to spin-unrestricted (`UKS`) open-shell radicals and paramagnetic complexes via four public entry points (also exposed as `correlated=True` on `TenXC.giao_shielding`, `TenXC.hyperfine_coupling`, and `TenXC.pnmr_shielding`):
+
+- **`correlated_rdm1_uks(tx)`:** Solves the spin-coupled UKS real Z-vector (preconditioned CG with automatic preconditioned GMRES fallback, GPU $J[D_\alpha+D_\beta]$, same-spin SR/LR $K[D_\sigma]$, and adaptive central-FD `vxc_uks_rs`) for LR-dRPA ($\Pi = \Pi_\alpha + \Pi_\beta$) + $\alpha\beta$ OS-MP2 + antisymmetrized $\alpha\alpha$/$\beta\beta$ SS-MP2, returning exact relaxed $(D_{\mathrm{corr},\alpha}, D_{\mathrm{corr},\beta})$ with $\mathrm{Tr}(D_{\mathrm{corr},\sigma} S) = 0$.
+- **`correlated_hyperfine_coupling(tx)`:** Evaluates relaxed correlated Fermi-contact ($A_{\mathrm{FC}}$) and exact traceless spin-dipole ($A_{\mathrm{SD}}$) hyperfine tensors from $D_{\mathrm{spin}} = (D_{0\alpha} + D_{\mathrm{corr},\alpha}) - (D_{0\beta} + D_{\mathrm{corr},\beta})$ (Neese, 2003; Kossmann & Neese, 2010).
+- **`giao_shielding_correlated_uks(tx)`:** Evaluates exact correlated UKS GIAO orbital shielding $\boldsymbol{\sigma}_{\mathrm{orb}}$ using GPU `_k_sym`/`_k_anti`/`_giao_k_sym`/`gamma_lagrangian_nmr`, memory-bounded tiled OS/SS MP2 paths, a **PSD-split 2-point Richardson GPU directional derivative** of `fit_j.vxc_giao_uks` for exact gauge-origin invariance, and decoupled $\alpha/\beta$ magnetic imaginary Z-vectors.
+- **`pnmr_shielding_correlated(tx, temperature=298.15, g_tensor=None)`:** Combines exact correlated $\boldsymbol{\sigma}_{\mathrm{orb}}$ with relaxed correlated Curie Fermi-contact $\boldsymbol{\sigma}_{\mathrm{fc}}(T)$ and spin-dipole / pseudocontact $\boldsymbol{\sigma}_{\mathrm{sd}}(T)$ shielding (Pennanen & Vaara, 2008; Kaupp & Köhler, 2009), **reusing the correlated 1-RDM from the GIAO solve at zero duplicate Z-vector cost**.
+
+### Verified Correlated NMR Accuracy, Kernel Acceleration, and Test Gates
+
+#### Matched-Basis `pcSseg-2` GIAO-CCSD(T) Benchmark (`1ecdb91`)
+
+Evaluated across **17 heavy nuclei across 12 main-group molecules** in the matched `pcSseg-2` basis against exact `GIAO-CCSD(T)` (`1ecdb91`):
+
+| Method (`pcSseg-2`, 17 heavy nuclei / 12 molecules) | Heavy MAE (ppm) | Heavy RMSE (ppm) |
+| :--- | ---: | ---: |
+| **PBE0** | 38.33 | 51.55 |
+| **GIAO-MP2** | 15.78 | 26.60 |
+| **GIAO-CCSD** | 5.07 | 8.29 |
+| **`TenXC.v4-FULL`** *(analytic LR-dRPA + SR-MP2)* | **4.67** | **6.20** |
+
+`TenXC.v4-FULL` cuts `PBE0` heavy-atom MAE by **8.2×** and outperforms both `GIAO-MP2` (`15.78 / 26.60 ppm`) and `GIAO-CCSD` (`5.07 / 8.29 ppm`) at the exact same `pcSseg-2` basis.
+
+#### Native CUDA Kernels, $\kappa$-Regularization, Solvation, and Open-Shell Verification Gates
+
+- **Native CUDA response kernels (`f0ab5a2`, `f85d71e`):** `drpa_nmr_response` eliminates 11 of 28 $P\times P\times OV$ GEMMs per frequency via algebraic symmetry and GPU SPD Cholesky inversion (`cholesky_upper_inv_real`); `mp2_nmr_response` halves in-core covariant Fock / $g^{(1)}$ GEMMs via $(k,a) \leftrightarrow (j,b)$ symmetry across in-core, 6-buffer, and 4-buffer tiled paths (automatically inherited by all three Daleckii–Krein exponential terms of $\kappa > 0$ regularized SR-MP2); paired with single-pass `giao_k_mat`, AO-contracted `gamma_lagrangian_nmr`, and fused single-pass `fxc_apply` / `fxc_giao` using scoped cuBLAS PERFORMANT 53-bit FP64 emulation (`LOUPDFT_NMR_EMU`).
+- **Analytic $\kappa$-regularized SR-MP2 (`f85d71e`, `tests/test_nmr_kappa_solv.py`):** Main-group default stays **`kappa=0.0`**; opt-in `kappa > 0` (e.g., `kappa_mp2=1.0..1.45`) damps small-gap 3d-TM paramagnetic MP2 overshoots analytically via the exact 3-term Daleckii–Krein Fréchet derivative, verified against complex finite-field oracles to `<1e-3 ppm` (`kappa=1.45`) and `+178.6 Bohr` gauge-origin invariance to `<2e-5 ppm`.
+- **Oracle, parity, and gauge-invariance test gates (`tests/test_nmr_{mgga_tenxc,cuda_accel,kappa_solv}.py`, `tests/test_tenxc_nmr_uks.py`, `69f793a`, `92e0c73`):**
+  - *Unit kernel GPU vs. CPU parity:* `<1e-11` across `drpa_nmr_response`, `mp2_nmr_response` (in-core, 6-buf & 4-buf tiled), `giao_k_mat`, `gamma_lagrangian_nmr`; `<5e-10` on `fxc_apply`/`fxc_giao` (`<1e-14` factor vs. DM, `<1e-13` projected); `<1e-5 ppm` on compact-row separated $\mathrm{H}_2\mathrm{O}$ dimer (`92e0c73`).
+  - *Open-shell UKS parity & finite-field oracles (`69f793a`):* Closed-shell UKS == RKS parity `<1e-6 ppm` on `CO` across LR-dRPA, SR-MP2, and FULL (`fc=True/False`); open-shell complex finite-field GIAO oracle `<1e-3 ppm` on doublet `CN*` (`fc=True/False`); open-shell real finite-field hyperfine oracle `<1e-4 MHz` on `BeH*` (`fc=False`) and `CN*` (`fc=True`); exact $1/T$ Curie scaling.
+  - *Solvation & embedding complex finite-field oracles (`f85d71e`):* `<1e-3 ppm` across `kappa=1.45`, `C-PCM`, `IEF-PCM`, `Thole PE`, and nonlinear Track-3A polarizer (`tests/test_nmr_kappa_solv.py`).
+  - *$+178.6\ \mathrm{Bohr}$ gauge-origin invariance:* `<2e-5 ppm` across gas-phase, `auxbasis_corr="auto"`, $\kappa = 1.45$, `C-PCM`/`IEF-PCM`/`ddCOSMO`/`Thole PE`/`RI`, and open-shell `NO2*` (`spin=1`) / `O2` (`spin=2`) GIAO and Curie pNMR.
 
 ---
 
 ## Measured Accuracy, Controlled Ablations, and Benchmarks
 
-All numbers in this section are measured records from `plans/tenxc-v3.md` and `PLAN.md`, with exact basis sets, grids, hardware, and caveats preserved. See [Oracle Verification](verification.md) and [Performance Benchmarks](benchmarks.md) for the broader LoupDFT test and benchmark tables.
+All figures below are verified measurements from `origin/main` commits (`927b8cc..92e0c73`), `plans/tenxc-v3.md`, `PLAN.md`, and regression suites. See also [Oracle Verification](verification.md) and [Performance Benchmarks](benchmarks.md).
 
-### Phase 2 Direct Validation on GMTKN55 Closed-Shell Panels
+### Molecular `TenXC.v4` Verification Gates and 3d-TM / UKS GPU Speedups
 
-Fixed before scoring (`3a5ee23`-era mapped quadratures, `def2-TZVP`, `def2-universal-jkfit`, `grid_level=3`, `coarse_grid_level=0`, `single_switch=0.01`, $\mu = 0.42\ \mathrm{bohr}^{-1}$, `a_lr_scf=1.0`, `a_sr_scf=0.0`, `a_sr=0.5`, `sr_x="r2scan"`, `sr_corr="drpa"`, `c_sr_scale=0.5`, `c_sr_os=0.5`, `sr_mp2_mode="sr_cross"`, `kappa=0.0`, `frozen_core=True`, `lr_prune=1e-6`, `rpa_f32=True`, `nomega=20`, `n_laplace=10`, `xring="none"`, `LOUPDFT_OZAKI=1`, 80-cycle budget, $E_{\mathrm{tol}} = 10^{-9}\ \mathrm{Eh}$). Every system converged with finite correlated energy on native CUDA (`murphy` RTX 4000 Ada `sm_89` for G2RC/DARC/Be$_2$/odd S66; `coraline` RTX A4000 `sm_86` for ISO34/even S66). Error = $627.5094740631 \times \sum \nu E - E_{\mathrm{ref}}$ in kcal/mol:
+#### Molecular `TenXC.v4` Functional Verification Gates (`d924155`, `fa599ed`, `9ec48e5`)
+
+- **Exact ITYH short-range $\mathrm{r}^2\mathrm{SCAN}$ exchange (`tests/test_tenxc_v4.py`):** Exact recovery of full $\mathrm{r}^2\mathrm{SCAN}$ at $\mu = 0$ (`<1e-12 Ha` energy, `<1e-11` potential), central-FD potential parity (`<1e-8`) on closed-shell molecules and open-shell `O2`, and 1-electron H-atom diagnostic slashing the `-2.67 kcal/mol` error of `sr_x="r2scan"` to `<0.8 kcal/mol` (`<35%` of original).
+- **GPU UKS `AC-SOSEX` & `AXK` exchange rings (`fa599ed`, `tests/test_tenxc_uks.py`):** Closed-shell UKS == RKS parity `<1e-12 Ha`, exact 1-electron H-atom self-correlation cancellation for `AC-SOSEX` (`0.000000000000 Ha`), and open-shell `OH*` parity `<1e-11 Ha` against an independent NumPy reference.
+- **3d-TM stability, warm-start, and opt-in chemistry knobs (`loupdft/tenxc.py`, `tests/test_tenxc_v4.py`, `9ec48e5`):** Automatic `warm_start="auto"` (Fermi-smeared PBE + ROKS$\to$UKS pre-conditioning) and `stability_check="auto"` (GPU Davidson + CIAH Newton descent) are verified end-to-end on open-shell `FeO+` (`scf_stable=True`, $\langle S^2 \rangle \ge 8.75 - 10^{-6}$). For small-gap multireference organometallics (e.g., `Fe(CO)5`), pass `kappa=1.45`; for diffuse anions (`G21EA`) or when combining with `xring="sosex"|"axk"`, pass `sr_corr="sr_pbe"` (`loupdft/tenxc.py`).
+
+#### Verified Molecular `TenXC.v4` GPU Speedups (`1948a2f`, `b989cc2`, `837fbbe`, `9ec48e5`)
+
+Same-process ABBA-verified measurements on RTX 4000 Ada (`sm_89`):
+
+| Optimization Stage (Commit) | System (`def2-TZVP`) | Measured Speedup / Wall Time | Parity |
+| :--- | :--- | :--- | :--- |
+| **Fused mode-8 RPA+MP2 + FP32/shifted-DIIS UKS + tangent stability** (`b989cc2`) | `Fe(CO)5` (RKS) | **`2.16×`** total / **`2.68×`** SCF | $\Delta E_{\mathrm{scf}} = 2.8\times 10^{-9}\ \mathrm{Ha}$ |
+| **`b989cc2`:** Same | `Mn(CO)5` (UKS) | **`3.44×`** total / **`3.92×`** SCF | $\Delta E_{\mathrm{scf}} = 8.8\times 10^{-11}\ \mathrm{Ha}$ |
+| **`b989cc2`:** Same | `UracilDimer` | **`1.01×–1.06×`** total | $\Delta E_{\mathrm{scf}} < 7\times 10^{-10}\ \mathrm{Ha}$ |
+| **`b989cc2`:** Occupied–virtual tangent + FP32 linear $K$ in `check_stability` | Stability Davidson response | **`6×`** faster (exact FP64 for Newton steps) | exact |
+| **`1948a2f`:** Coarse-grid + FP32 `gpu_response` | Stability & Newton response | **`~10×`** faster response evaluations | exact SCF/post-SCF |
+| **Dual-spin stacked mGGA XC GEMMs + incremental UKS XC/K** (`837fbbe` vs. `288369c`, `murphy`) | `cucl4_d2d` (UKS) | SCF `6.99 -> 5.30 s` (**`1.32×`**), total `7.62 -> 5.94 s` (**`1.28×`**) | $\Delta E_{\mathrm{scf}} = 1.8\times 10^{-12}\ \mathrm{Ha}$ |
+| **`837fbbe`:** Same | `fe_h2o6_hs` (UKS) | SCF `23.57 -> 19.11 s` (**`1.23×`**), total `25.19 -> 20.72 s` (**`1.22×`**) | $\Delta E_{\mathrm{scf}} = 5.0\times 10^{-12}\ \mathrm{Ha}$ |
+| **`837fbbe`:** Same | `benzene_dimer` | SCF `3.35 -> 3.33 s` (`1.01×`), total `7.21 -> 7.18 s` | $\Delta E_{\mathrm{scf}} = 1.1\times 10^{-12}\ \mathrm{Ha}$ |
+| **`837fbbe`:** Isolated `GtoGrid::vxc_uks` kernel | `uks_f64` / `uks_m3` | `567.8 -> 401.6 ms` (**`1.41×`**); `uks_m3`: `78.7 ms` | `0.00e+00 Ha` / $\max\lvert\Delta V\rvert \le 1.6\times 10^{-10}$ |
+
+- **Newton-SCF arena OOM fix (`9ec48e5`):** Eliminating bump-arena-leaking `fit_j.set_grid` toggles inside RKS/UKS `gpu_response`, reusing consistent attached `(mo_coeff, mo_occ)`, and enforcing `128 MiB` chunked $K$-factor / `256 MiB` right-cache caps resolved GPU arena exhaustion during CIAH/Newton SCF on `Fe(CO)5/pcSseg-2` (`nao=433`, `grid_level=4`, `single_switch=None`).
+
+### Periodic `TenXC v5` Validation and G-Space Parseval Speedups
+
+#### Promoted Default `sr_c="r2scan_drpa"` Validation (`8063c1a`, `ff49243`)
+
+Across the 30-solid validation spanning semiconductors, oxides, insulator–metal transitions, polymorphs, equations of state, and Li-ion battery cathodes (`8063c1a`), promoting `sr_c="r2scan_drpa"` over `sr_c="pbe_drpa"` as the `System.tenxc_v5()` default consistently matches or improves accuracy with zero empirical Hubbard $+U$ parameters:
+
+| Periodic Benchmark (`System.tenxc_v5`, `8063c1a`) | `sr_c="pbe_drpa"` | **`sr_c="r2scan_drpa"` (default)** | Reference |
+| :--- | ---: | ---: | :---: |
+| **4-Cathode Zero-`+U` Battery MAE** (`LiCoO2`, `LiNiO2`, `LiFePO4`, `LiMnPO4`) | 0.14 V | **0.11 V** | — |
+| **`Si` ($\beta$-Sn $-$ diamond) transition** | +480.9 meV/atom | **+328.7 meV/atom** | DMC `+315 ± 15` |
+| **`C` (diamond $-$ graphite, $6\times 6\times 2$ Dirac-K)** | −32.5 meV/atom | **0.0 meV/atom** | Exp `+20..+25` |
+| **`TiO2` (anatase $-$ rutile)** | +32.6 meV/f.u. | **+24.9 meV/f.u.** | DMC `+15..+25` |
+
+- `sr_c="r2scan_drpa"` additionally improves band gaps (`BaTiO3`, `GaP`, `LiCl`, `NiO`), `MgO`/`Si` equations of state, and `DMC-ICE13` relative to `sr_c="pbe_drpa"` (`8063c1a`; `sr_c="pbe_drpa"` remains selectable via keyword argument).
+- **False-metal DDH escape & metal/insulator verification (`ff49243`, `tests/test_periodic_tenxc_v4.py`):** `ddh_init_alpha` and `ddh_escape_false_metal=True` escape false-metal semilocal parents (e.g., cubic `LiMn2O4` or compressed PBE `NiO AFM-II` with small-Drude smeared states $10^{-4} \le \sum_\alpha \omega_{p,\alpha}^2 < 3\times 10^{-4}$) by opening a stable insulating gap while reverting genuine metals (`Fe`, `Ni`, `Li`, `Al`) cleanly to exact $\alpha = 0$ (`a_lr_scf_used = 0`, `e_c_drpa_head_wings = 0`).
+
+#### Periodic GPU Speedups — Cumulative `ABBA` Across the G-Space Parseval Trilogy (`8ac1fc3`..`e2ae765`)
+
+Replacing 3D slab FFT loops across Periodic TenXC v5 with G-space Parseval batched GEMMs, a GPU-side 3D Miller LUT, and single-call stacked 56-bit INT8 Ozaki complex GEMMs delivered **14.8×–35.1×** cumulative speedups over `cf2b38b` (which itself already delivered **2.5×–3.6×** via `Opt1-3D` pruned FFTs and FP32 dynamic RPA at `<3e-8 Ha` parity). All rows below are same-process ABBA-verified measurements (matching [Performance Benchmarks](benchmarks.md)):
+
+| Optimization Stage (Commit) | GPU | `Si_222` | `LiCoO2_222` | `NiO_AFM2_222` (`nspin=2`) | `TiO2_rut_224` | Parity |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **`LrBandExchange`** exact G-space Q-basis LR exchange (`8ac1fc3` vs. `cf2b38b`) | RTX A4000 (`sm_86`) | `1.39×` | `51.3 -> 9.77 s` (**`5.26×`**) | `281.1 -> 41.73 s` (**`6.74×`**) | — | $\Delta E_{\mathrm{tot}} \le 3.0\times 10^{-8}\ \mathrm{Ha}$ (`Si` `1.1e-14`) |
+| **`LrBandExchange`** (`8ac1fc3` vs. `cf2b38b`) | RTX 4000 Ada (`sm_89`) | `1.31×` | `42.2 -> 7.84 s` (**`5.38×`**) | — | — | $\Delta E_{\mathrm{tot}} = 1.3\times 10^{-8}\ \mathrm{Ha}$ |
+| **+ G-space Parseval EXX velocity** $i[K_{\mathrm{LR}}, \mathbf{r}]$ (`ab20d89`) | RTX A4000 (`sm_86`) | — | `9.64 -> 4.68 s` (`10.97×` cum.) | `41.66 -> 18.59 s` (`15.12×` cum.) | `68.68 -> 53.24 s` (`4.12×` cum.) | `dHW <= 1.0e-14`, `dEps <= 5.7e-14` |
+| **+ G-space Parseval RPA body** `M_tile` (`94ec51a`) | RTX A4000 (`sm_86`) | — | `4.61 -> 3.82 s` (`13.4×` cum.) | `18.35 -> 14.66 s` (`19.2×` cum.) | `53.24 -> 52.25 s` (`4.2×` cum.) | $\Delta E_{\mathrm{tot}} \le 9.5\times 10^{-8}\ \mathrm{Ha}$, `dEps <= 4.8e-14` |
+| **+ GPU 3D Miller LUT, `pcut=10.5ω`, stacked Ozaki** (`2856bbd`) | RTX A4000 (`sm_86`) | **0.62 s** (`1.03×` Ozaki) | **3.07 s** (`1.03×`) | **8.19 s** (**`34.3×`** vs. `cf2b38b`) | **14.45 s** (**`15.2×`** vs. `cf2b38b`, `1.55×` Ozaki) | $\Delta\text{Gap} < 10^{-14}\ \mathrm{eV}$, $<10^{-10}\ \mathrm{Ha}$ |
+| **+ GPU 3D Miller LUT, `pcut=10.5ω`, stacked Ozaki** (`2856bbd`) | RTX 4000 Ada (`sm_89`) | **0.51 s** (`1.03×` Ozaki) | **2.51 s** (`1.02×`) | **6.61 s** (**`35.1×`** vs. `cf2b38b`) | **11.92 s** (**`14.8×`** vs. `cf2b38b`, `1.45×` Ozaki) | $\Delta\text{Gap} < 10^{-14}\ \mathrm{eV}$, $<10^{-10}\ \mathrm{Ha}$ |
+
+- **Large supercell arena headroom (`e2ae765`):** Raising `LrBandExchange`'s `gscope` budget from 45% to 65% with dynamic `chunk_g` eliminated FFT fallback on 28-atom `Pnma` `LiMnPO4` (`nspin=2`, `nbands=136`, `arena_mb=13312`, RTX 4000 Ada `sm_89`), dropping wall time from **`> 25 min` to `217.2 s`** per `tenxc_v5()` call (**`> 4×`** faster).
+
+---
+
+### Legacy v3 Phase 2 Validation, Screened Gate, and Historical Screens
+
+!!! note "Legacy TenXC v3 & historical `plans/tenxc-v3.md` data"
+    The tables in this subsection preserve the original TenXC v3 Phase 2 validation, screened chemistry gate, alanine numerical ablations, and `cb627cf`-era historical reference screens from `plans/tenxc-v3.md`. They document the progression to `TenXC.v4` and explain why `TenXC.screened` remains opt-in.
+
+#### Phase 2 Direct Validation on GMTKN55 Closed-Shell Panels (`3a5ee23`)
+
+Fixed before scoring (`def2-TZVP`, `def2-universal-jkfit`, `grid_level=3`, `coarse_grid_level=0`, `single_switch=0.01`, $\mu = 0.42$, `a_lr_scf=1.0`, `a_sr_scf=0.0`, `a_sr=0.5`, `sr_x="r2scan"`, `sr_corr="drpa"`, `c_sr_scale=0.5`, `c_sr_os=0.5`, `sr_mp2_mode="sr_cross"`, `kappa=0.0`, `frozen_core=True`, `lr_prune=1e-6`, `rpa_f32=True`, `nomega=20`, `n_laplace=10`, `LOUPDFT_OZAKI=1`; `murphy` RTX 4000 Ada + `coraline` RTX A4000; error in kcal/mol):
 
 | GMTKN55 Family | Systems | Reactions | SCF Cycles | Sum Wall (s) | MAE | Signed Mean | RMS | Largest Signed Error (index) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -370,49 +543,16 @@ Fixed before scoring (`3a5ee23`-era mapped quadratures, `def2-TZVP`, `def2-unive
 | **ISO34** | 63 | 34 | 9–16 | 120.19 | 0.8525 | −0.5225 | 1.2159 | −3.5889 (#27) |
 | **S66** | 198 | 66 | 8–25 | 477.30 | 1.0355 | −1.0239 | 1.1874 | −2.2428 (#34) |
 
-*Caveats:* Sum wall times are sums of per-system times across two GPUs, not parallel elapsed time or a hardware comparison. ISO34 and S66 extend earlier frozen-orbital screens and are not blind test sets; the closed-shell filter left only Be$_2$ in W4-11 (−3.7698 kcal/mol error, no W4-11 coverage claim). These panels are **not** a full GMTKN55 evaluation or WTMAD-2 score.
+In S66 (positive binding convention of Řezáč, Riley & Hobza, 2011; 61/66 underbound, all 23 dispersion dimers underbound with signed mean `−1.463 ± 0.356 kcal/mol`), Boys–Bernardi counterpoise on water dimer reduced the raw `def2-SVP` vs. `def2-TZVP` separation from `1.854` to `0.221 kcal/mol`.
 
-#### S66 Signed Energy-Component Decomposition
+#### Screened Preset Selection vs. Fresh Chemistry Gate (`5b3c193`)
 
-Using the positive binding convention `(+1 A, +1 B, −1 AB)` of Řezáč, Riley & Hobza (2011), Table 2 (negative residual = underbinding; means in kcal/mol; `Base` = total less `rSE`, `dRPA`, and `OS`; `OS` already includes its 0.5 weight; `r` = Pearson correlation of signed error with reference binding):
+- **Initial selection check (7 reserved reactions):** Improved 5/7 (`MAE 1.5575 -> 1.4354 kcal/mol`), adding `+15.6%` alanine wall time (`1.8090 -> 2.0906 s`) for the extra unpruned $\mathrm{erfc}$ fit.
+- **Preregistered fresh chemistry check (27 systems, 11 reactions across FH51, TAUT15, INV24, ADIM6, RG18, PNICO23) — gate failed:** Overall MAE moved modestly (`1.6720 -> 1.6448 kcal/mol`), **worst absolute error rose (`3.6906 -> 4.0156 kcal/mol`)**, and **`INV24` inversion-barrier MAE rose (`2.8757 -> 3.2250 kcal/mol`)**. Consequently, `TenXC.screened` remains opt-in.
 
-| S66 Group (IDs) | Ref | Base | rSE | dRPA | OS | Total | Signed Mean ± SD | MAE | $r$ | Underbound |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **1–23** (H-bonds) | 8.907 | 6.485 | +0.013 | +1.391 | +0.230 | 8.120 | −0.787 ± 0.692 | 0.809 | −0.903 | 20 / 23 |
-| **24–46** (dispersion) | 3.640 | −1.976 | +0.004 | +3.282 | +0.867 | 2.177 | −1.463 ± 0.356 | 1.463 | −0.609 | 23 / 23 |
-| **47–66** (mixed / others) | 3.613 | 0.430 | +0.003 | +1.945 | +0.443 | 2.822 | −0.791 ± 0.396 | 0.804 | −0.273 | 18 / 20 |
-| **All 66** | 5.467 | 1.702 | +0.006 | +2.218 | +0.517 | 4.443 | −1.024 ± 0.601 | 1.035 | −0.344 | 61 / 66 |
+#### Controlled Numerical Ablations on Alanine (`plans/tenxc-v3.md` §§1.3–1.4, §3)
 
-Non-covalent interactions are underbound in 61 of 66 dimers (and all 23 dispersion complexes, ranging from −2.243 to −0.952 kcal/mol); H-bond residuals span −2.211 to +0.128 kcal/mol and grow more negative with binding strength.
-
-#### S66 Counterpoise Spot Checks and Basis-Set Effects
-
-Boys–Bernardi (1970) counterpoise spot checks added $\sum (E_{\mathrm{frag}}^{\mathrm{dimer\ basis}} - E_{\mathrm{frag}}^{\mathrm{isolated}})$ at the AB geometry (retaining monomer deformation, fixed dimer grids):
-
-| S66 Dimer | Basis | Raw Signed Error (kcal/mol) | Counterpoise-Corrected Error (kcal/mol) |
-| :--- | :--- | ---: | ---: |
-| **01** Water dimer | `def2-TZVP` | +0.1283 | −0.5771 |
-| **01** Water dimer | `def2-SVP` | +1.9824 | −0.7979 |
-| **30** Benzene–ethene | `def2-TZVP` | −0.9519 | −1.4407 *(binding −0.0107)* |
-| **51** Ethyne dimer | `def2-TZVP` | −0.3832 | −0.5626 |
-
-For the water dimer, counterpoise reduced the SVP-to-TZVP basis separation from $1.854$ to $0.221\ \mathrm{kcal/mol}$. These checks include auxiliary-basis superposition effects and are neither a CBS extrapolation nor a default correction.
-
-### Screened Preset Selection vs. Fresh Chemistry Gate
-
-- **Initial selection check (old quadrature, `plans/tenxc-v3.md` §1.1):** After 10 exploratory reactions locked $t = 0.75$, a 7-reaction reserved set (HAL59 19/21, AL2X6 1/2, BHROT27 1/5, BHDIV10 10) improved on 5/7 reactions: parent $\to$ screened MAE fell $1.5575 \to 1.4354\ \mathrm{kcal/mol}$ ($1.5108 \to 1.3475$ equal family weights; worst $\lvert\text{error}\rvert$ $4.3754 \to 3.8366$, mostly from AL2X6 #2 and BHDIV10 #10), while HAL59 worsened $0.8258 \to 0.8978$. Three separate S66 checks (33/45/59) shifted MAE $0.6773 \to 0.6438$. Warmed mirrored ABBA/BAAB on `murphy` (Ozaki on) increased alanine wall time from $1.8090 \to 2.0906\ \mathrm{s}$ ($+15.6\%$, sampled memory $5201 \to 5459\ \mathrm{MiB}$) due to the extra unpruned $\mathrm{erfc}$ fit.
-- **Preregistered fresh chemistry check — gate failed (`5b3c193`):** Evaluated with identical active-gap rules, `def2-TZVP`, and Ozaki on across 27 systems and 11 reactions from six GMTKN55 families (FH51 30/33/49, TAUT15 12/14, INV24 2/7, ADIM6 1, RG18 2, PNICO23 2/4):
-  - Seven individual errors decreased and overall MAE changed modestly from **$1.6720 \to 1.6448\ \mathrm{kcal/mol}$**,
-  - **Worst absolute error rose from $3.6906 \to 4.0156\ \mathrm{kcal/mol}$**, and **inversion-barrier MAE (`INV24`) rose from $2.8757 \to 3.2250\ \mathrm{kcal/mol}$**,
-  - Both parent and screened models underbound all four non-covalent interactions.
-
-Because the mean improvement failed to generalize to worst-case errors and inversion barriers, `TenXC.screened` remains strictly **opt-in**.
-
-### Controlled Numerical Ablations and Wall-Time Breakdown
-
-#### Numerical Control Bundle on Alanine (`plans/tenxc-v3.md` §3)
-
-Alanine (`alanine_mmff.xyz`, 228 AOs, `def2-TZVP` / `def2-universal-jkfit`), `murphy` RTX 4000 Ada, 4 CPU threads, `LOUPDFT_OZAKI=0`, identical physical settings to Phase 2. Wall time spans constructor through `kernel()` (DF builds + SCF + post-SCF); A and B are warmed ABBA/BAAB means of 4 runs each, C and D single diagnostics; VRAM is NVML sampled every 25 ms:
+Alanine (`228` AOs, `def2-TZVP`/`def2-universal-jkfit`, `murphy` RTX 4000 Ada, 4 CPU threads, `LOUPDFT_OZAKI=0`, warmed ABBA/BAAB for A/B):
 
 | Control | Settings Added | LR Aux | SCF Cycles | SCF (s) | dRPA+OS (s) | $B_{ov}$ (s) | Wall (s) | Peak (MiB) | $\Delta E$ vs A ($\mu\mathrm{Eh}$) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -421,38 +561,11 @@ Alanine (`alanine_mmff.xyz`, 228 AOs, `def2-TZVP` / `def2-universal-jkfit`), `mu
 | **D** | C + `rpa_f32=True` | 429 | 11 | 3.583 | 0.034 | 0.0027 | 4.268 | 5199 | +0.658 |
 | **B** | D + `coarse_grid_level=0`, `single_switch=0.01` | 429 | 17 | 1.439 | 0.034 | 0.0020 | 2.125 | 5199 | +0.740 |
 
-Reference energy A = $-323.396406020742\ \mathrm{Eh}$; B = $-323.396405280710\ \mathrm{Eh}$ (sub-$\mu\mathrm{Eh}$ total energy shift at 2.18× lower wall time on this molecule; not a general speedup or reaction-error bound).
+- **Signed $\tau$ projection (Ozaki off):** Alanine wall `2.12510 -> 1.89949 s` (**`-10.62%`**), $\lvert\Delta E\rvert = 5.70\times 10^{-11}\ \mathrm{Eh}$; ethanol `0.59929 -> 0.58102 s`, $\lvert\Delta E\rvert = 3.13\times 10^{-13}\ \mathrm{Eh}$.
+- **Host Rys sharing + dense shell-pair grouping (`4226dbf` vs. `5b3c193`, `TenXC.screened`):** Alanine Ozaki on `2.08846 -> 1.94912 s`, Ozaki off `2.20758 -> 2.06301 s`, bitwise-identical energy.
+- **Active-gap quadrature accuracy:** Cut absolute OS error ($\mu\mathrm{Eh}$) on stretched $\mathrm{H}_2$ at $10\ \text{\AA}$ from `28.682 -> 0.000327`, at $11\ \text{\AA}$ from `12.703 -> 0.000002`, and on frozen-core $\mathrm{H}_2\mathrm{O}$/def2-TZVP from `0.470 -> 0.01175`.
 
-#### Signed τ Projection & Host Rys / Shell-Pair Grouping
-
-- **Signed $\tau$ projection (`plans/tenxc-v3.md` §1.3, `murphy`, 4 CPU threads, Ozaki off, warmed ABBA/BAAB):**
-  - Alanine (228 AOs): wall $2.12510 \to 1.89949\ \mathrm{s}$ (**$-10.62\%$**), SCF $1.44065 \to 1.29003\ \mathrm{s}$, 17 cycles both, $\lvert\Delta E\rvert = 5.70\times 10^{-11}\ \mathrm{Eh}$ (gap shift $2.11\times 10^{-15}\ \mathrm{Eh}$).
-  - Ethanol (129 AOs): wall $0.59929 \to 0.58102\ \mathrm{s}$, SCF $0.34250 \to 0.33023\ \mathrm{s}$, 11 cycles both, $\lvert\Delta E\rvert = 3.13\times 10^{-13}\ \mathrm{Eh}$.
-  - Small systems (methanol, water, $\mathrm{F}_2$, $\mathrm{Li}_2$, $\mathrm{H}_2$) were unchanged; no speedup is inferred when Ozaki is on.
-- **Host Rys sharing + dense shell-pair grouping (`4226dbf` vs `5b3c193`, `plans/tenxc-v3.md` §1.4, `TenXC.screened` on `murphy` RTX 4000 Ada, `sm_86` binary, warmed ABBA/BAAB):**
-  - Alanine, Ozaki on: $2.08846 \to 1.94912\ \mathrm{s}$ (15 cycles, 5577 MiB both, bitwise-identical energy).
-  - Alanine, Ozaki off: $2.20758 \to 2.06301\ \mathrm{s}$ (17 cycles, bitwise-identical energy).
-  - Cold process (Ozaki on): alanine $2.41950 \to 2.27415\ \mathrm{s}$; warmed ethanol $0.86559 \to 0.78225\ \mathrm{s}$.
-
-#### Paired Orbital, Basis, and κ Trials (`plans/tenxc-v3.md` §4–§5)
-
-Exploratory paired signed errors (kcal/mol) comparing cheap SCF (`a_sr_scf=0`, `def2-SVP`), one target Fock diagonalization (`Update`), direct target SCF (`a_sr_scf=0.5`), `def2-TZVP` (`TZ`), $\kappa = 1.45$ (`κ`), and $\kappa = 1.45$ plus an experimental matched UEG correction (`Matched`, not retained):
-
-| Reaction | Ref | Cheap (SVP) | Update (SVP) | Target (SVP) | TZ (TZVP) | $\kappa=1.45$ (SVP) | Matched (SVP) |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **G2RC #2** (`104 − 40 − 1`) | −2.26 | +3.201 | +2.096 | +2.206 | +4.441 | +1.580 | +1.925 |
-| **ISO34 #1** (`P1 − E1`) | 1.49 | +0.839 | +0.735 | +0.788 | +0.646 | +0.640 | +0.611 |
-| **BHPERI #1** (`TS1 − Cyclobutene`) | 35.30 | +5.710 | +6.022 | +6.086 | +3.417 | +7.790 | +7.261 |
-| **S66 #1** (`01A + 01B − 01`) | 4.92 | +1.982 | +1.920 | +1.894 | +0.128 | +1.945 | +2.030 |
-
-Across 13 test systems, one target Fock update lowered mean absolute *molecular* deviation from target SCF from $5.612 \to 0.183\ \mathrm{kcal/mol}$, but as BHPERI #1 shows, closer molecular agreement with target SCF does not guarantee lower reaction errors. The isolated matched UEG trial (§5) improved two reactions and worsened two and was not retained.
-
-### Historical Reference Screens and System-Size Scaling (`plans/tenxc-v3.md` §7)
-
-!!! note "Historical data, not Phase 2 controls"
-    The three tables below preserve earlier measurements from `plans/tenxc-v3.md` §7 (`cb627cf`-era models and quadratures). They do **not** represent the converged Phase 2 direct variant or `TenXC.screened`, and no extrapolations to H100, B200, or AMD HIP follow from them.
-
-#### Historical 1-Electron Self-Interaction Check: Stretched H₂⁺ (`cc-pVTZ`, Table 7.2c)
+#### Historical 1-Electron Self-Interaction Check (`cb627cf`, Stretched H₂⁺, `cc-pVTZ`, Table 7.2c)
 
 Binding energy $E(R) - E(\mathrm{H})$ in kcal/mol and long-range correlation energy $E_c$ in mHa ($\mu = 0.42\ \mathrm{bohr}^{-1}$):
 
@@ -463,88 +576,26 @@ Binding energy $E(R) - E(\mathrm{H})$ in kcal/mol and long-range correlation ene
 | 3.0 | **−8.41** | −44.61 | −34.63 | −37.52 | −26.98 | −21.83 | −23.35 | −8.5512 | $-6.94\times 10^{-15}$ | −2.4264 |
 | 5.0 | **−0.37** | −50.43 | −37.08 | −43.10 | −27.71 | −14.95 | −20.93 | −20.6762 | $+3.47\times 10^{-15}$ | −9.5441 |
 
-`lr-dRPA + AC-SOSEX` cancels one-electron long-range correlation to machine precision ($\sim 10^{-15}\ \mathrm{mHa}$), while residual error at $R = 5.0\ \text{\AA}$ stems from the remaining semilocal short-range one-electron self-interaction.
-
-#### Historical 6-Subset (114-Reaction) Frozen-Orbital Screen (`def2-TZVP`, MAE in kcal/mol, Table 7.5b)
-
-The `DH-Lin` and `Fast-*` columns below were **frozen-orbital reweightings** (not independently converged SCF runs at each weight; `Fast-*` used HJS, `a_sr_scf=0`, unit SR correlation in the parent SCF, and reweighted energy without updating singles). The bottom row is an unweighted mean of the 6 subset MAEs:
-
-| GMTKN55 Subset | $N_{\mathrm{rxn}}$ | PBE | PBE0 | $\mathrm{r}^2\mathrm{SCAN}$ | `TenXC-CHG(0)` | `L1-HJS(0)` | `DH-Lin(0.50)` | `Fast-srCross(0.50,0.50)` | `Fast-srCross(0.50,0.60)` | `Fast-srPBE-Cross(0.50,0.50)` |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **G2RC** | 25 | 7.51 | 6.86 | 6.48 | 6.17 | 5.06 | 2.96 | 3.95 | 4.59 | 4.13 |
-| **DARC** | 14 | 6.39 | 3.01 | 3.49 | 8.21 | 5.95 | 2.94 | 1.35 | 1.75 | 1.19 |
-| **BHPERI** | 26 | 4.19 | 1.40 | 4.01 | 1.71 | 1.58 | 5.16 | 2.56 | 1.58 | 2.41 |
-| **CARBHB12** | 12 | 1.45 | 0.93 | 1.07 | 0.82 | 0.32 | 0.47 | 0.32 | 0.23 | 0.29 |
-| **ACONF** *(no D3/D4)* | 15 | 0.59 | 0.61 | 0.35 | 0.12 | 0.30 | 0.41 | 0.27 | 0.21 | 0.25 |
-| **S22** *(no D3/D4)* | 22 | 2.32 | 2.19 | 1.08 | 0.57 | 1.01 | 1.14 | 0.98 | 0.87 | 0.88 |
-| **6-Subset Mean MAE** | **114** | **3.74** | **2.50** | **2.75** | **2.93** | **2.37** | **2.18** | **1.57** | **1.54** | **1.53** |
-
-#### Historical Single-GPU Timing Breakdown on RTX 4000 Ada (`leto`, 20 GB, `sm_89`, Table 7.3)
-
-Measured on the earlier `cb627cf` physical baseline (`def2-universal-jkfit`, grid level 3 with coarse level 0 + FP32 incremental SCF, $N_\omega = 20$ Gauss–Legendre nodes; another lightweight process held 1.37 GiB VRAM throughout):
+#### Historical Single-GPU Timing Scaling on RTX 4000 Ada (`cb627cf`, `leto`, 20 GB, Table 7.3)
 
 | Molecule (Basis) | Atoms / $N_{\mathrm{AO}}$ / $N_{\mathrm{aux}}$ | Mode | DF $J$ (s) | DF LR (s) | SCF (s) | RPA $B_{ia}$ (s) | RPA GEMM (s) | RPA Chol (s) | RPA Total (s) | rSE (ms) | Total (s) | Peak VRAM (MiB) |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **alanine** (`def2-TZVP`) | 13 / 228 / 582 | Ozaki INT8→FP64 | 0.06 | 0.40 | 1.43 | 0.02 | 0.08 | 0.07 | 0.17 | 69.3 | 2.49 | 7,397 |
-| **alanine** (`def2-TZVP`) | 13 / 228 / 582 | Native FP64 | 0.07 | 0.52 | 1.42 | 0.02 | 0.22 | 0.07 | 0.32 | 110.5 | 2.80 | 7,399 |
 | **caffeine** (`def2-TZVP`) | 24 / 494 / 1,242 | Ozaki INT8→FP64 | 1.04 | 2.14 | 6.12 | 0.20 | 0.97 | 0.19 | 1.45 | 305.9 | 11.66 | 15,247 |
-| **caffeine** (`def2-TZVP`) | 24 / 494 / 1,242 | Native FP64 | 1.05 | 2.15 | 8.50 | 0.22 | 4.52 | 0.19 | 5.00 | 176.0 | 17.46 | 15,247 |
 | **caffeine** (`pcSseg-2`) | 24 / 644 / 1,242 | Ozaki INT8→FP64 | 1.40 | 2.18 | 8.14 | 0.33 | 1.40 | 0.19 | 2.02 | 239.4 | 14.58 | 15,997 |
-| **caffeine** (`pcSseg-2`) | 24 / 644 / 1,242 | Native FP64 | 1.42 | 3.70 | 11.66 | 0.40 | 6.04 | 0.17 | 6.72 | 293.4 | 24.43 | 15,997 |
 | **ala4** (`def2-TZVP`) | 43 / 783 / 1,989 | Ozaki INT8→FP64 | 3.00 | 6.74 | 20.53 | 0.83 | 4.22 | 0.46 | 5.82 | 496.6 | 37.68 | 19,567 |
 | **ala4** (`def2-TZVP`) | 43 / 783 / 1,989 | Native FP64 | 3.12 | 8.08 | 34.09 | 1.35 | 29.22 | 0.41 | 31.30 | 382.9 | 78.04 | 19,567 |
 | **ala8** (`def2-TZVP`, host-$B$ stream) | 83 / 1,523 / 3,865 | Ozaki INT8→FP64 | 48.84 | 41.46 | 137.69 | 74.74 | 53.80 | 1.86 | 133.26 | 1113.3 | 365.53 | 15,673 |
-
-On 43-atom `ala4`, Ozaki INT8→FP64 cut the FP64 RPA GEMM phase by 6.9× ($29.22 \to 4.22\ \mathrm{s}$) and total wall time by 2.07× ($78.04 \to 37.68\ \mathrm{s}$). On 83-atom `ala8`, automatic host-$B$ streaming kept peak VRAM at $15.7\ \mathrm{GiB}$ inside a 20 GB card.
 
 ---
 
 ## Practical Python Usage Guide
 
-All examples below use the public `loupdft.tenxc` API (see [Python API](reference/api.md) for auto-generated docstrings).
+All examples below are verified against `loupdft/tenxc.py`, `loupdft/tenxc_nmr.py`, `loupdft/tenxc_nmr_uks.py`, `loupdft/molecular_nmr.py`, and `loupdft/system.py` (see [Python API](reference/api.md) for auto-generated docstrings).
 
-### Running the Opt-In `TenXC.screened` Preset
+### Molecular `TenXC.v4` (Closed-Shell, Open-Shell 3d-TM, Diffuse Anions & Rings)
 
-```python
-from pyscf import gto
-from loupdft.tenxc import TenXC
-
-mol = gto.M(
-    atom="O 0 0 0; H 0 0.757 0.586; H 0 -0.757 0.586",
-    basis="def2-tzvp",
-    verbose=0,
-)
-
-# Opt-in closed-shell screened preset (t = 0.75, sr-r2SCAN, mu = 0.42)
-tx = TenXC.screened(mol)
-e_tot = tx.kernel()
-
-print(f"Converged: {tx.converged} in {tx.cycles} SCF cycles")
-print(f"E_tot      = {tx.e_tot:.10f} Ha")
-print(f"E_base     = {tx.e_base:.10f} Ha  (E_scf = {tx.e_scf:.10f} Ha)")
-print(f"E_x_lr_hf  = {tx.e_x_lr_hf:.10f} Ha  E_x_sr_hf = {tx.e_x_sr_hf:.10f} Ha")
-print(f"E_c_rse    = {tx.e_c_rse:.10f} Ha  (resummed = {tx.e_c_rse_resum:.10f} Ha)")
-print(f"E_c_drpa   = {tx.e_c_drpa:.10f} Ha  (t=0.75 normalized)")
-print(f"E_c_sr_os  = {tx.e_c_sr_os:.10f} Ha  (E_c_os_lr = {tx.e_c_os_lr:.10f} Ha)")
-print(f"E_c_ueg    = {tx.e_c_ueg:.10f} Ha  E_c_pure_sr = {tx.e_c_pure_sr:.10f} Ha")
-print("Timings (s):", {k: round(v, 4) for k, v in tx.timings.items()})
-```
-
-To run fine-grid FP64 SCF and FP64 correlation products with the same screened energy model, pass the keyword overrides directly:
-
-```python
-tx_fp64 = TenXC.screened(
-    mol,
-    rpa_f32=False,
-    coarse_grid_level=None,
-    single_switch=None,
-)
-e_fp64 = tx_fp64.kernel()
-```
-
-### Custom `TenXC` Configurations
-
-=== "Phase 2 Unscreened Direct Settings"
+=== "Closed-Shell `TenXC.v4`"
 
     ```python
     from pyscf import gto
@@ -555,211 +606,298 @@ e_fp64 = tx_fp64.kernel()
         basis="def2-tzvp",
         verbose=0,
     )
-    tx = TenXC(
-        mol,
-        omega=0.42,
-        a_lr_scf=1.0,
-        a_sr_scf=0.0,
-        a_sr=0.5,
-        sr_x="r2scan",
-        sr_corr="drpa",
-        c_sr_scale=0.5,
-        c_sr_os=0.5,
-        sr_mp2_mode="sr_cross",
-        kappa=0.0,
-        frozen_core=True,
-        lr_prune=1e-6,
-        rpa_f32=True,
-        nomega=20,
-        n_laplace=10,
-        grid_level=3,
-        coarse_grid_level=0,
-        single_switch=0.01,
-        xring="none",
-    )
+
+    # Locked TenXC.v4 preset (ITYH sr-r2SCAN, mu=0.42, auto def2-tzvp-rifit, vv10_scale=0.0)
+    tx = TenXC.v4(mol)
     e_tot = tx.kernel()
+
+    print(f"Converged: {tx.converged} in {tx.cycles} cycles")
+    print(f"E_tot    = {tx.e_tot:.10f} Ha  (E_base = {tx.e_base:.10f} Ha)")
+    print(f"LR-dRPA  = {tx.e_c_drpa:.10f} Ha  SR-OS = {tx.e_c_sr_os:.10f} Ha  SR-SS = {tx.e_c_sr_ss:.10f} Ha")
+    print("Timings (s):", {k: round(v, 4) for k, v in tx.timings.items()})
     ```
 
-=== "1-Electron AC-SOSEX Cancellation"
+=== "Open-Shell 3d-TM (`UKS` / `ROKS` + Stability)"
 
     ```python
     from pyscf import gto
     from loupdft.tenxc import TenXC
 
-    h2p = gto.M(
-        atom="H 0 0 0; H 0 0 2.5",
-        basis="cc-pvtz",
-        charge=1,
-        spin=1,
-        verbose=0,
-    )
-    tx = TenXC(
-        h2p,
-        omega=0.42,
-        a_lr_scf=1.0,
-        sr_corr="sr_pbe",
-        auxbasis="def2-universal-jkfit",
-        nomega=20,
-        xring="sosex",
-    )
-    tx.kernel()
-    # Exact all-order 1-electron LR self-correlation cancellation (< 1e-11 Ha):
-    print("dRPA + AC-SOSEX =", tx.e_c_drpa + tx.e_c_xring)
+    # Sextet FeO+: auto ROKS->UKS warm-start + GPU orbital-Hessian stability + active 3s3p semicore
+    feo = gto.M(atom="Fe 0 0 0; O 0 0 1.64", basis="def2-tzvp", charge=1, spin=5, verbose=0)
+    tx = TenXC.v4(feo, scf_solver="auto", warm_start="auto", stability_check="auto")
+    e_tot = tx.kernel()
+    print(f"E_tot = {e_tot:.10f} Ha, <S^2> = {tx.s2:.4f} (ideal {tx.s2_ideal:.2f}), stable = {tx.scf_stable}")
+
+    # Optional: restricted open-shell (ROKS, exact spin purity, automatic semicanonical post-SCF)
+    tx_ro = TenXC.v4(feo, restricted_open=True)
+    e_ro = tx_ro.kernel()
+
+    # Optional: kappa=1.45 for small-gap multireference organometallics (e.g. Fe(CO)5)
+    # tx_k = TenXC.v4(feco5_mol, kappa=1.45)
     ```
 
-=== "Spectral Compression, κ-OS & Residual Hook"
+=== "Diffuse Anion + Opt-In `sr_corr='sr_pbe'` & UKS `AC-SOSEX`"
+
+    ```python
+    from pyscf import gto
+    from loupdft.tenxc import TenXC
+
+    # Auto-selects diffuse def2-tzvpd-rifit; sr_corr="sr_pbe" avoids UEG tail bias & double-counting with SOSEX
+    f_anion = gto.M(atom="F 0 0 0", basis="def2-tzvpd", charge=-1, spin=0, verbose=0)
+    tx_f = TenXC.v4(f_anion, sr_corr="sr_pbe", xring="sosex")
+    e_f = tx_f.kernel()
+
+    # Open-shell radical with GPU UKS AC-SOSEX (or xring="axk")
+    oh = gto.M(atom="O 0 0 0; H 0 0 0.97", basis="def2-tzvpd", spin=1, verbose=0)
+    tx_oh = TenXC.v4(oh, sr_corr="sr_pbe", xring="sosex")
+    e_oh = tx_oh.kernel()
+    print(f"OH* dRPA={tx_oh.e_c_drpa:.8f}, AC-SOSEX={tx_oh.e_c_xring:.8f} Ha")
+    ```
+
+### Periodic `System.tenxc_v5()` (Semiconductors, Oxides & Metals)
+
+=== "Semiconductor / Insulator (DDH + `chi_quad`)"
 
     ```python
     import numpy as np
+    from loupdft.system import System
+
+    a = 10.26  # Bohr
+    cell = 0.5 * a * np.array([[0.0, 1.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 0.0]])
+    with System(
+        cell=cell,
+        species=["Si_ONCV_PBE-1.1.upf"],
+        atom_species=[0, 0],
+        frac=[[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]],
+        ecut=24.0,
+        kmesh=(4, 4, 4),
+        symmetry=False,          # full uniform k-mesh required for periodic TenXC
+        nbands=16,
+        xc="r2scan",
+    ) as s:
+        assert s.scf()["converged"]
+        res = s.tenxc_v5()       # default: omega=0.25, sr_c="r2scan_drpa", a_lr_scf="ddh", include_exx_quadrupole=True
+
+    print(f"E_tot = {res['e_tot']:.8f} Ha/cell, gap = {res['gap'] * 27.211386:.3f} eV")
+    print(f"eps_inf = {res['eps_inf']}, a_lr_scf = {res['a_lr_scf_used']:.4f}, e_x_lr_quad = {res['e_x_lr_quad']:.6f} Ha")
+    ```
+
+=== "False-Metal 3d-TM Oxide (`ddh_escape_false_metal`)"
+
+    ```python
+    # On correlated AFM oxides where the semilocal parent is a false metal (e.g. compressed NiO or cubic LiMn2O4):
+    # ddh_escape_false_metal=True runs a single a_seed=0.20 trial and keeps it only if a stable gap opens.
+    res_oxide = s_nio.tenxc_v5(ddh_escape_false_metal=True)
+    # Or seed DDH iter 0 explicitly:
+    # res_oxide = s_nio.tenxc_v5(ddh_init_alpha=0.20)
+    ```
+
+=== "Metal (Auto `a_lr_scf=0`, Drude $\omega_p^2$)"
+
+    ```python
+    # Converge a smeared metal parent (e.g. smearing="fermi-dirac", smearing_width=0.02, symmetry=False)
+    res_metal = s_li.tenxc_v5()
+    # Metallic Drude plasma frequency automatically triggers a_lr_scf_used == 0.0 and Harl-Kresse hw == 0.0:
+    print("a_lr_scf =", res_metal["a_lr_scf_used"], "omega_p2 (Ha^2) =", res_metal["omega_p2"])
+    ```
+
+### Correlated GIAO-TenXC NMR, $\kappa$-Regularization, Solvation, and Open-Shell pNMR
+
+=== "One-Call & Solvated Correlated NMR"
+
+    ```python
+    from loupdft.molecular_nmr import shielding
+    from loupdft.solvation import ImplicitSolvent
+
+    syms = ["C", "O"]
+    pos = [(0.0, 0.0, -0.646), (0.0, 0.0, 0.484)]
+
+    # Gas-phase analytic GPU correlated TenXC.v4-FULL shielding (pcSseg-2)
+    sigma, iso = shielding(syms, pos, xc="tenxc", basis="pcSseg-2", device="native")
+
+    # Implicitly solvated correlated TenXC.v4 shielding (C-PCM, IEF-PCM, SMD, ddCOSMO, or Thole PE / MACE-POLAR)
+    sigma_aq, iso_aq = shielding(
+        syms, pos, xc="tenxc", basis="pcSseg-2", device="native",
+        solvent=ImplicitSolvent("cpcm", eps=78.355),
+    )
+
+    # Small-gap 3d-TM complex with analytic kappa-regularized SR-MP2 (e.g. kappa=1.0..1.45)
+    # sigma_tm, iso_tm = shielding(tm_syms, tm_pos, xc="tenxc", basis="pcSseg-2",
+    #                              device="native", scf_options={"kappa": 1.0})
+    ```
+
+=== "Low-Level `TenXC.v4` Correlated GIAO & `kappa_mp2`"
+
+    ```python
     from pyscf import gto
     from loupdft.tenxc import TenXC
 
-    mol = gto.M(atom="Li 0 0 0; H 0 0 1.6", basis="cc-pvdz", verbose=0)
+    mol = gto.M(atom="C 0 0 -0.646; O 0 0 0.484", basis="def2-tzvp", verbose=0)
+    tx = TenXC.v4(mol, grid_level=4, conv_tol=1e-11, conv_tol_grad=1e-8)
+    tx.kernel()
 
-    def zero_residual(dm, grid):
-        # Signature: (dm: nao x nao, grid: PySCF Grids) -> (e_nl: float, v_nl: nao x nao)
-        return 0.0, np.zeros_like(dm)
-
-    tx = TenXC(
-        mol,
-        omega=0.42,
-        a_lr_scf=1.0,
-        a_sr_scf=0.0,
-        a_sr=0.5,
-        sr_x="hjs",
-        sr_corr="drpa",
-        c_sr_scale=0.5,
-        c_sr_os=0.6,
-        sr_mp2_mode="sr_cross",
-        kappa=1.45,
-        n_laplace=10,
-        frozen_core=True,
-        lr_compress=1e-6,
-        rpa_ozaki_slices=5,
-        nomega=20,
-        neural_xc_hook=zero_residual,
-    )
-    e_tot = tx.kernel()
+    # Exact analytic GPU correlated GIAO shielding (LR-dRPA + SR-OS/SS-MP2 + Z-vectors)
+    sig_full, parts = tx.giao_shielding(correlated=True, return_parts=True)
+    # Override kappa without rerunning SCF (e.g. compare unregularized vs kappa=1.45):
+    sig_k145 = tx.giao_shielding(correlated=True, kappa_mp2=1.45)
+    print("GKS iso (ppm): ", parts["gks"].trace(axis1=1, axis2=2) / 3.0)
+    print("Corr shift:    ", parts["corr"].trace(axis1=1, axis2=2) / 3.0)
+    print("Timings (s):   ", parts["timings"])
     ```
 
-### Multi-GPU Response Placement and Benchmarking
+=== "Open-Shell UKS Correlated Hyperfine & Curie pNMR"
 
-```python
-from pyscf import gto
-from loupdft.tenxc import TenXC
+    ```python
+    from pyscf import gto
+    from loupdft.tenxc import TenXC
 
-mol = gto.M(atom="O 0 0 0; H 0 0 0.97", charge=-1, basis="def2-svp", verbose=0)
+    rad = gto.M(atom="N 0 0 0; O 1.098 0 0.463; O -1.098 0 0.463", basis="def2-tzvp", spin=1, verbose=0)
+    tx = TenXC.v4(rad, grid_level=4, conv_tol=1e-11, conv_tol_grad=1e-8)
+    tx.kernel()
 
-# SCF and dense fits stay on GPU 0; correlation nodes split across GPUs 0 and 1
-tx = TenXC.screened(mol, response_gpus=[0, 1], rpa_f32=True)
-e_tot = tx.kernel()
+    # Relaxed correlated Fermi-contact (A_FC) & spin-dipole (A_SD) hyperfine tensors
+    hf = tx.hyperfine_coupling(correlated=True)
+    print("A_FC (MHz):", hf["a_fc_mhz"], "(corr shift:", hf["a_fc_corr_mhz"], ")")
 
-for stage, info in tx.response_layout.items():
-    print(
-        stage,
-        info["backend"],
-        f"devices={info['devices']}",
-        info["precision"],
-        f"wall={info['wall_s']:.4f}s",
-        info["ranks"],
-    )
-```
+    # Total correlated Curie pNMR shielding (reuses relaxed correlated 1-RDM automatically)
+    pnmr = tx.pnmr_shielding(temperature=298.15, correlated=True)
+    print("iso_orb:", pnmr["iso_orb"], "iso_fc:", pnmr["iso_fc"], "iso_total:", pnmr["iso_total"])
+    ```
 
-#### Benchmarking with `tools/mgpu_bench.py`
+### Legacy `TenXC.screened`, `response_gpus`, and `tools/mgpu_bench.py`
 
-`tools/mgpu_bench.py` includes two opt-in TenXC screened benchmark cases (`tenxc_smoke`: closed-shell $\mathrm{H}_2\mathrm{O}$/def2-SVP; `ala4_tenxc`: 43-atom `ala4`/def2-TZVP; neither is in the default `--cases` list). Each `(case, ngpu)` pair launches in a fresh subprocess, runs cold and warm passes, verifies `response_layout` ownership verbatim, and gates cross-GPU parity against the 1-GPU run ($10^{-10}\ \mathrm{Ha}$ on FP64/SCF components and $10^{-6}\ \mathrm{Ha}$ on FP32 response components):
+=== "Opt-In `TenXC.screened` & `response_gpus`"
 
-```bash
-# Single-GPU cold + warm smoke benchmark
-python tools/mgpu_bench.py tenxc_smoke.json --gpus 1 --cases tenxc_smoke
+    ```python
+    from pyscf import gto
+    from loupdft.tenxc import TenXC
 
-# Distinct multi-GPU benchmark on ala4/def2-TZVP (requires 2 visible GPUs)
-python tools/mgpu_bench.py tenxc_ala4.json --gpus 1,2 --cases ala4_tenxc
-```
+    mol = gto.M(atom="O 0 0 0; H 0 0 0.97", charge=-1, basis="def2-svp", verbose=0)
 
-### Constructor Parameter Reference
+    # Legacy screened preset (t = 0.75); SCF/fits stay on GPU 0, quadrature nodes split across GPUs 0 and 1
+    tx = TenXC.screened(mol, response_gpus=[0, 1], rpa_f32=True)
+    e_tot = tx.kernel()
+    for stage, info in tx.response_layout.items():
+        print(stage, info["backend"], f"devices={info['devices']}", info["precision"], f"wall={info['wall_s']:.4f}s")
+    ```
 
-All parameters of `TenXC.__init__` verified against `loupdft/tenxc.py`:
+=== "Multi-GPU Response Benchmark (`tools/mgpu_bench.py`)"
 
-| Parameter | Default (`TenXC`) | `TenXC.screened` Value | Description |
-| :--- | :--- | :--- | :--- |
-| `omega` | `0.42` | `0.42` *(fixed)* | Range-separation parameter $\mu$ in $\mathrm{bohr}^{-1}$ (must satisfy $0 < \omega < \infty$). |
-| `a_lr_scf` | `1.0` | `1.0` *(fixed)* | Long-range exact exchange fraction in Tier-1 SCF ($[0, 1]$). |
-| `a_sr` | `0.0` | `0.5` *(fixed)* | Target short-range exact exchange fraction ($[0, 1]$). |
-| `a_sr_scf` | `None` (`= a_sr`) | `0.0` *(fixed)* | Tier-1 SCF short-range exact exchange fraction ($[0, 1]$). |
-| `sr_x` | `"chg"` | `"r2scan"` *(fixed)* | Short-range exchange model: `"chg"`, `"hjs"`, or `"r2scan"`. |
-| `sr_corr` | `"drpa"` | `"drpa"` *(fixed)* | `"drpa"` includes fitted beyond-dRPA term; `"sr_pbe"` omits it (still uses $\mathrm{r}^2\mathrm{SCAN}$ correlation when `sr_x="r2scan"`). |
-| `c_sr_scale` | `1.0` | `0.5` *(fixed)* | Scaling factor on semilocal short-range correlation. |
-| `c_sr_os` | `0.0` | `0.5` *(fixed)* | Scaling factor on opposite-spin MP2 correlation. |
-| `sr_mp2_mode` | `"sr"` | `"sr_cross"` *(fixed)* | `"sr"` (unpruned pure $\mathrm{erfc}$ fit) or `"sr_cross"` ($\mathrm{OS}(\mathrm{full}) - \mathrm{OS}(\mathrm{lr})$). |
-| `kappa` | `0.0` | `0.0` *(fixed)* | Lee–Head-Gordon $\kappa$-regularization for OS-MP2 ($\kappa > 0$ uses two-panel Laplace nodes). |
-| `nomega` | `24` | `20` *(fixed)* | Number of imaginary-frequency nodes for `lr-dRPA` (and frequency OS when `n_laplace=0`). |
-| `n_laplace` | `10` | `10` *(fixed)* | Number of active-gap Laplace OS nodes (`0` falls back to frequency nodes). |
-| `frozen_core` | `False` | `True` *(fixed)* | Freeze standard chemical core orbitals (`num_core_orbitals`) in dRPA, exchange rings, and OS-MP2 only. |
-| `lr_prune` | `0.0` | `1e-6` *(fixed)* | Pivoted-Cholesky shell pruning threshold for `auxmol_lr` only (not for gradients). |
-| `lr_compress` | `0.0` | `0.0` *(fixed)* | Spectral eigenmode truncation cutoff for `fit_lr`. |
-| `lindep_lr` | `1e-9` | `1e-9` *(fixed)* | Linear-dependence threshold on the long-range auxiliary metric. |
-| `rpa_f32` | `False` | `True` *(overrideable)* | Request FP32 $B_{ov}$ and `SGEMM` response products (Cholesky/log-det and reductions stay FP64). |
-| `rpa_ozaki_slices` | `0` | `0` *(fixed)* | `0` = default `gemm_f64` policy; `2..9` = custom Ozaki slice count (single FP64 rank only). |
-| `xring` | `"none"` | `"none"` *(fixed)* | Exchange-ring mode: `"none"`, `"sosex"` (AC-SOSEX), or `"axk"` (AXK). |
-| `auxbasis` | `"def2-universal-jkfit"` | `"def2-universal-jkfit"` *(fixed)* | Auxiliary basis for full-Coulomb `fit_j` (auto-switches to `"etb"` if $\lambda_{\min}(S) < 10^{-7}$, except in `screened`). |
-| `auxbasis_lr` | `None` (`= auxbasis`) | `"def2-universal-jkfit"` *(fixed)* | Auxiliary basis for `fit_lr` (and unpruned `fit_sr`). |
-| `grid_level` | `3` | `3` *(fixed)* | PySCF Becke grid level for final SCF and target evaluation. |
-| `coarse_grid_level` | `None` | `0` *(overrideable)* | Optional coarse grid level for early SCF cycles. |
-| `coarse_switch` | `1e-2` | `1e-2` | $\lVert[F, D]\rVert_\infty$ threshold for switching from coarse to fine grid. |
-| `single_switch` | `None` | `0.01` *(overrideable)* | Optional $\lVert[F, D]\rVert_\infty$ threshold for switching early FP32 SCF to FP64 + incremental updates. |
-| `conv_tol` | `1e-9` | `1e-9` *(overrideable)* | SCF energy convergence threshold (Hartree). |
-| `conv_tol_grad` | `None` ($\sqrt{\text{conv\_tol}}$) | `None` *(overrideable)* | SCF commutator $\lVert[F, D]\rVert_\infty$ convergence threshold. |
-| `max_cycle` | `80` | `80` *(overrideable)* | Maximum SCF cycles (exhausting budget raises `RuntimeError`). |
-| `neural_xc_hook` | `None` | `None` *(fixed)* | Optional callback `fn(dm, grid) -> (e_nl, v_nl)`. |
-| `verbose` | `False` | `False` *(overrideable)* | Print per-cycle SCF energies and commutator norms. |
-| `response_gpus` | `None` *(kw-only)* | `None` *(overrideable)* | Optional GPU count, ordinal string, or list for explicit in-core response partitioning. |
+    ```bash
+    # Single-GPU cold + warm screened smoke benchmark
+    python tools/mgpu_bench.py tenxc_smoke.json --gpus 1 --cases tenxc_smoke
+
+    # Distinct multi-GPU benchmark on 43-atom ala4/def2-TZVP (requires 2 visible GPUs)
+    python tools/mgpu_bench.py tenxc_ala4.json --gpus 1,2 --cases ala4_tenxc
+    ```
+
+### Molecular `TenXC` Constructor and Preset Parameter Reference
+
+All 51 parameters of `TenXC.__init__` verified directly against `loupdft/tenxc.py`:
+
+| Parameter | Base `TenXC` Default | `TenXC.v4` Value | `TenXC.screened` Value | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `omega` | `0.42` | `0.42` *(fixed)* | `0.42` *(fixed)* | Range-separation parameter $\mu$ in $\mathrm{bohr}^{-1}$ ($0 < \omega < \infty$). |
+| `a_lr_scf` | `1.0` | `1.0` *(fixed)* | `1.0` *(fixed)* | Long-range exact exchange fraction in Tier-1 SCF ($[0, 1]$). |
+| `a_sr` | `0.0` | `0.5` *(fixed)* | `0.5` *(fixed)* | Target short-range exact exchange fraction ($[0, 1]$). |
+| `a_sr_scf` | `None` (`= a_sr`) | `0.5` *(fixed)* | `0.0` *(fixed)* | Tier-1 SCF short-range exact exchange fraction ($[0, 1]$). |
+| `sr_x` | `"chg"` | `"r2scan_ityh"` *(fixed)* | `"r2scan"` *(fixed)* | Short-range exchange: `"chg"`, `"hjs"`, `"r2scan"`, or `"r2scan_ityh"`. |
+| `sr_corr` | `"drpa"` | `"drpa"` *(overrideable)* | `"drpa"` *(fixed)* | `"drpa"` includes beyond-dRPA UEG complement; `"sr_pbe"` omits it. |
+| `c_sr_scale` | `1.0` | `0.5` *(fixed)* | `0.5` *(fixed)* | Weight on semilocal short-range correlation. |
+| `c_sr_os` | `0.0` | `0.50` *(fixed)* | `0.5` *(fixed)* | Weight on opposite-spin MP2 correlation. |
+| `c_sr_ss` | `0.0` | `0.25` *(overrideable)* | `0.0` *(fixed)* | Weight on same-spin MP2 correlation (non-zero activates `mp2_exact`). |
+| `sr_mp2_mode` | `"sr"` | `"sr_cross"` *(fixed)* | `"sr_cross"` *(fixed)* | `"sr"` (unpruned $\mathrm{erfc}$ fit) or `"sr_cross"` ($\text{full} - \text{lr}$). |
+| `kappa` | `0.0` | `0.0` *(overrideable)* | `0.0` *(fixed)* | Lee–Head-Gordon $\kappa$ regularizer for SR-MP2 ($\kappa = 1.0\text{–}1.45$ opt-in for 3d-TM). |
+| `n_laplace` | `10` | `10` *(unused)* | `10` *(fixed)* | Active-gap Laplace nodes when `mp2_exact=False` (`0` uses frequency nodes). |
+| `mp2_exact` | `False` | `True` *(fixed)* | `False` *(fixed)* | Exact canonical OS+SS RI-MP2 (modes 7/8, zero quadrature error). |
+| `frozen_core` | `False` | `True` *(fixed)* | `True` *(fixed)* | Freeze core orbitals (`num_core_orbitals`, active 3s3p on K–Zn) in post-SCF correlation. |
+| `ncore` | `None` | `None` *(auto)* | `None` *(auto)* | Explicit frozen-core orbital count override. |
+| `lr_compress` | `0.0` | `1e-6` *(fixed)* | `0.0` *(fixed)* | Smooth spectral eigenmode truncation cutoff for `fit_lr`. |
+| `lr_prune` | `0.0` | `0.0` *(fixed)* | `1e-6` *(fixed)* | Pivoted-Cholesky shell pruning cutoff for `auxmol_lr` (geometry-discontinuous). |
+| `lindep_lr` | `1e-9` | `1e-9` *(fixed)* | `1e-9` *(fixed)* | Linear-dependence threshold on the LR auxiliary metric. |
+| `rpa_f32` | `False` | `True` *(overrideable)* | `True` *(overrideable)* | FP32 $B_{ov}$ and response GEMMs (Cholesky/log-det/reductions stay FP64). |
+| `rpa_ozaki_slices` | `0` | `0` *(fixed)* | `0` *(fixed)* | `0` = default `gemm_f64` policy; `2..9` = custom Ozaki slices (single FP64 rank only). |
+| `nomega` | `24` | `20` *(fixed)* | `20` *(fixed)* | Imaginary-frequency quadrature nodes for `lr-dRPA`. |
+| `xring` | `"none"` | `"none"` *(overrideable)* | `"none"` *(fixed)* | Exchange rings: `"none"`, `"sosex"` (AC-SOSEX), or `"axk"` (RKS & UKS). |
+| `corr_orbitals` | `"scf"` | `"scf"` *(semicanonical for ROKS)* | `"scf"` *(fixed)* | Post-SCF orbital basis: `"scf"` or `"semicanonical"`. |
+| `rse_mode` | `"pt2"` | `"pt2"` *(fixed)* | `"pt2"` *(fixed)* | Singles energy added to `e_tot`: `"pt2"` (`e_c_rse`) or `"resum"` (`e_c_rse_resum`). |
+| `auxbasis` | `"def2-universal-jkfit"` | `"def2-universal-jkfit"` *(overrideable)* | `"def2-universal-jkfit"` *(fixed)* | Full-Coulomb SCF auxiliary basis. |
+| `auxbasis_lr` | `None` (`= auxbasis`) | `None` (`= auxbasis`) | `"def2-universal-jkfit"` *(fixed)* | Long-range SCF auxiliary basis. |
+| `auxbasis_corr` | `None` | `"auto"` *(overrideable)* | `None` *(fixed)* | Decoupled correlation RI-fit (`"auto"` maps `def2-*[d]` via `_RIFIT_MAP`). |
+| `auto_etb` | `True` | `True` | `True` *(rejected if ill-conditioned)* | Auto-switch SCF fit to `"etb"` if $\lambda_{\min}(S) < 10^{-7}$. |
+| `grid_level` | `3` | `3` *(overrideable)* | `3` *(fixed)* | Fine PySCF Becke grid level. |
+| `coarse_grid_level` | `None` | `0` *(overrideable)* | `0` *(overrideable)* | Early-SCF coarse Becke grid level. |
+| `coarse_switch` | `1e-2` | `1e-2` | `1e-2` | Commutator threshold for switching coarse $\to$ fine grid. |
+| `single_switch` | `None` | `3.0e-5` *(overrideable)* | `0.01` *(overrideable)* | Commutator threshold for switching FP32 $\to$ FP64 SCF (`None` = pure FP64). |
+| `conv_tol` | `1e-9` | `1e-9` *(overrideable)* | `1e-9` *(overrideable)* | SCF energy tolerance (Ha). |
+| `conv_tol_grad` | `None` ($\sqrt{\text{conv\_tol}}$) | `None` *(overrideable)* | `None` *(overrideable)* | SCF commutator $\lVert[F, D]\rVert_\infty$ tolerance. |
+| `max_cycle` | `80` | `80` *(overrideable)* | `80` *(overrideable)* | Maximum DIIS SCF cycles (or Newton macro-cycles when `scf_solver="newton"`). |
+| `unrestricted` | `None` (`mol.spin != 0`) | `None` *(overrideable)* | `False` | Force spin-unrestricted UKS (including broken-symmetry singlets). |
+| `restricted_open` | `False` | `False` *(overrideable)* | `False` | Guest–Saunders ROKS with automatic semicanonical post-SCF correlation. |
+| `level_shift` | `0.0` | `0.0` | `0.0` | Initial virtual level shift (Ha) for UKS/ROKS SCF (adaptive backoff on oscillation). |
+| `scf_solver` | `"auto"` | `"auto"` *(overrideable)* | `"auto"` | `"auto"` (DIIS $\to$ CIAH Newton fallback when `max_cycle > 1`), `"diis"`, or `"newton"`. |
+| `warm_start` | `"auto"` | `"auto"` *(overrideable)* | `"auto"` | `"auto"` (coarse Fermi-smeared PBE + ROKS pre-cond on d/f metals), `"semilocal"`, or `"none"`. |
+| `stability_check` | `"auto"` | `"auto"` *(overrideable)* | `"auto"` | GPU orbital-Hessian stability analysis (`"auto"` = d/f metals, `True`, `False`). |
+| `max_stability_follow` | `5` | `5` | `5` | Maximum negative stability-mode descents via CIAH Newton. |
+| `vv10_scale` / `vv10_b` / `vv10_c` / `vv10_grid_level` | `0.0` / `6.0` / `0.0093` / `1` | `0.0` *(overrideable)* / `15.0` / `0.0093` / `1` | `0.0` / `6.0` / `0.0093` / `1` | Optional native GPU VV10 nonlocal correlation scaling, parameters, and NLC grid level. |
+| `neural_xc_hook` | `None` | `None` | `None` *(fixed)* | Optional short-range residual callback `fn(dm, grid) -> (e_nl, v_nl)`. |
+| `solvent` / `embedding` | `None` / `None` | `None` *(overrideable)* | `None` / `None` | Optional `ImplicitSolvent` and/or `Embedding` (Thole PE / MACE-POLAR) hooks. |
+| `verbose` | `False` | `False` *(overrideable)* | `False` *(overrideable)* | Print per-cycle SCF energies, commutator norms, and stability updates. |
+| `response_gpus` | `None` *(kw-only)* | `None` *(unsupported with `mp2_exact`)* | `None` *(overrideable)* | Explicit GPU count/ordinals for in-core quadrature-node partitioning. |
 
 ---
 
 ## Known Limits, Scope, and Active Directions
 
-- **Closed-shell and one-electron scope:** TenXC supports closed-shell molecules ($S = 0$) and a spin-scaled one-electron branch ($N_e = 1$). General many-electron open-shell systems (`mol.spin != 0` with $N_e > 1$) raise `NotImplementedError`. `TenXC.screened` strictly requires closed-shell molecules and rejects ill-conditioned orbital overlaps ($\lambda_{\min}(S) < 10^{-7}$) instead of switching to an even-tempered auxiliary basis.
-- **No post-SCF nuclear gradients or forces:** LoupDFT's analytical nuclear gradients (`loupdft/gto_grad.py`) require full-range uncompressed dense DF (HF, LDA, PBE, PBE0). No TenXC post-SCF force interface exists. An isolated Tier-1 derivative check on asymmetric $\mathrm{H}_2\mathrm{O}$/def2-SVP (`plans/tenxc-v3.md` §6) confirmed that re-pruning `lr_prune=1e-6` over a $+0.002\ \mathrm{bohr}$ step changed the auxiliary shell count ($92 \to 93$) and raised the finite-difference discrepancy to $1.55\times 10^{-5}\ \mathrm{Eh/bohr}$ (vs. $\sim 8\times 10^{-11}$ with frozen pivots).
-- **Screening and UEG constraints:** `TenXC.screened` failed its preregistered 11-reaction chemistry gate (worse maximum error and inversion barriers) and remains opt-in. Neither the fitted UEG complement nor the screened UEG shift enforces an exact total uniform-gas identity, and screened energy shifts do not enter the SCF or `rSE` potential.
-- **Basis-set convergence and BSSE:** Reported Phase 2 panels use `def2-TZVP` without counterpoise correction or CBS extrapolation. S66 spot checks show substantial basis-set and auxiliary-basis effects (e.g., water dimer raw SVP–TZVP spread of $1.854\ \mathrm{kcal/mol}$, dropping to $0.221\ \mathrm{kcal/mol}$ after Boys–Bernardi counterpoise).
-- **Quadrature and failure hygiene:** Very wide excitation spectra ($b/a \gtrsim 10^4$) require higher node counts than the fixed 20/10 budget of `TenXC.screened`. Exhausted SCF budgets, nonpositive excitation gaps, singular orbital spaces, or failed Cholesky factorizations raise explicit exceptions; in `TenXC.screened` and `response_gpus` runs, failed calls tear down partial GPU state and reset energy attributes to `NaN` so stale results are never published.
-- **Storage, multi-GPU, and hardware limits:** TenXC requires stored dense $B$ (incompatible with `LOUPDFT_GTO_DIRECT=1` and `LOUPDFT_GTO_FIT=local`). Explicit `response_gpus` requires in-core $B_{P,ia}$, forbids exchange rings, caps ranks by the smallest leg's node count ($\le 10$ for `screened`), and keeps SCF and fits on GPU 0. Distinct-card multi-GPU TenXC scaling and AMD ROCm/HIP hardware execution have not yet been measured on `main`.
-- **Active research directions:** Ongoing work investigates extending range-separated hybrid and long-range correlation methods beyond isolated closed-shell molecules—including periodic and condensed-phase formulations and broader thermochemical/non-covalent validation—while keeping the current molecular `TenXC` engine clearly bounded as an opt-in research implementation.
+- **No analytic nuclear forces or stress yet:** Neither molecular `TenXC` (GTO) nor periodic `System.tenxc_v4()`/`tenxc_v5()` (plane-wave) implements analytic post-SCF nuclear gradients or stress tensors. Analytic molecular gradients (`loupdft/gto_grad.py`) and periodic forces/stress (`System.forces()`/`stress()`) remain on the Kohn–Sham engines.
+- **Default parameters and opt-in chemistry knobs:** In `TenXC.v4`, `kappa=0.0` and `sr_corr="drpa"` remain the locked defaults for optimal main-group GMTKN55 and correlated NMR performance. Pass `kappa=1.0..1.45` (or `kappa_mp2`) explicitly for small-gap 3d-TM organometallic complexes/NMR, and pass `sr_corr="sr_pbe"` for diffuse anions or alongside `xring="sosex"|"axk"`.
+- **Multi-GPU placement limits:** Molecular `TenXC` requires stored dense $B$ (incompatible with `LOUPDFT_GTO_DIRECT=1` and `LOUPDFT_GTO_FIT=local`). Explicit `response_gpus` requires in-core $B_{P,ia}$, forbids exchange rings (`xring != "none"`) and canonical OS+SS MP2 (`mp2_exact=True`, including `TenXC.v4`), caps ranks by the smallest active quadrature leg, and keeps SCF and fits on `response_gpus[0]`. Periodic `System.tenxc_v4()`/`tenxc_v5()` runs on a **single GPU** (`!s.comm && !s.kwindows`) and requires norm-conserving pseudopotentials, reciprocal-space projectors, and a full uniform $\mathbf{k}$-mesh (`symmetry=False`).
+- **Correlated NMR current constraints:** Analytic correlated GIAO-TenXC NMR requires `a_lr_scf == 1.0`, `sr_mp2_mode == "sr_cross"`, `xring == "none"`, and `current_response=False` (use `correlated=False` for Dobson `c-TenXC-GKS`). Open-shell UKS correlated NMR/hyperfine/pNMR (`loupdft/tenxc_nmr_uks.py`) currently requires unrestricted UKS orbitals (not ROKS), `a_sr == a_sr_scf`, `corr_orbitals == "scf"`, `kappa == 0.0`, `vv10_scale == 0.0`, and gas phase (`solvent=None`, `embedding=None`).
+- **Honest physical boundaries:**
+  - *Single-reference multireference boundary:* Strongly multireference 3d-TM bond dissociations (e.g. `Fe(CO)5 -> Fe(CO)4(T) + CO`) overshoot without $\kappa$-regularization.
+  - *Periodic dense-packing vdW & beyond-RPA vertex:* Because `TenXC v5` omits short-range exact exchange (`a_sr=0`) and beyond-RPA `f_xc`/SOSEX vertex corrections, dense molecular crystals (e.g., `DMC-ICE13`), rare-gas solids, itinerant metallic ferromagnetism (`Fe`, `Ni`), and metal-surface adsorption site preferences (`CO@Pt(111)`) remain active research boundaries.
+  - *Legacy `TenXC.screened`:* Failed its preregistered fresh chemistry gate and remains strictly opt-in.
+  - *AMD ROCm / HIP hardware parity:* All TenXC CUDA/HIP translation units compile cleanly under HIP, but numerical parity on physical AMD GPUs has not yet been measured.
 
 ---
 
 ## Literature References
 
-For the complete bibliography across all LoupDFT modules, see [Literature & Citations](reference/papers.md). The foundational sources cited in `plans/tenxc-v3.md`, `loupdft/tenxc.py`, `src/operators/xc_sr.hpp`, and `src/operators/gto_rpa.hpp` are:
+For the complete bibliography across all LoupDFT modules, see [Literature & Citations](reference/papers.md) and [Solvation & QM/MACE Sources](PAPER_SOURCES_SOLVATION.md). Foundational sources cited directly in TenXC code and validation:
 
-- **Range-separated Coulomb integrals & Rys quadrature:**
-  - P. M. W. Gill & R. D. Adamson, *Chem. Phys. Lett.* **261**, 105 (1996).
-  - R. Ahlrichs, *Phys. Chem. Chem. Phys.* **8**, 3072 (2006).
-- **Short-range exchange & complementary correlation:**
-  - P. M. W. Gill, R. D. Adamson & J. A. Pople, *Mol. Phys.* **88**, 1005 (1996) (short-range UEG attenuation).
-  - A. Savin, in *Recent Developments and Applications of Modern Density Functional Theory* (Elsevier, 1996).
-  - J. Toulouse, F. Colonna & A. Savin, *Phys. Rev. A* **70**, 062505 (2004).
-  - H. Iikura, T. Tsuneda, T. Yanai & K. Hirao, *J. Chem. Phys.* **115**, 3540 (2001) (ITYH short-range PBE exchange).
-  - E. Goll, H.-J. Werner & H. Stoll, *Phys. Chem. Chem. Phys.* **7**, 3917 (2005) (short-range PBE correlation).
-  - J.-D. Chai & M. Head-Gordon, *J. Chem. Phys.* **128**, 084106 (2008) (CHG short-range PBE exchange).
-  - T. M. Henderson, B. G. Janesko & G. E. Scuseria, *J. Chem. Phys.* **128**, 194105 (2008) (HJS short-range PBE model exchange hole).
-  - J. P. Perdew & Y. Wang, *Phys. Rev. B* **45**, 13244 (1992) (Table I QMC & RPA uniform-gas correlation).
+- **Range-separated Coulomb integrals & auxiliary fits:**
+  - P. M. W. Gill & R. D. Adamson, *Chem. Phys. Lett.* **261**, 105 (1996); R. Ahlrichs, *Phys. Chem. Chem. Phys.* **8**, 3072 (2006) (range-separated Rys quadrature).
+  - F. Weigend, M. Häser, H. Patzelt & R. Ahlrichs, *Chem. Phys. Lett.* **294**, 143 (1998); A. Hellweg et al., *Theor. Chem. Acc.* **117**, 587 (2007); D. Rappoport & F. Furche, *J. Chem. Phys.* **133**, 134105 (2010) (valence & diffuse `def2-*d-rifit` correlation fits).
+- **Short-range exchange, complementary correlation, and VV10 / rVV10:**
+  - P. M. W. Gill, R. D. Adamson & J. A. Pople, *Mol. Phys.* **88**, 1005 (1996); A. Savin (Elsevier, 1996); J. Toulouse, F. Colonna & A. Savin, *Phys. Rev. A* **70**, 062505 (2004).
+  - H. Iikura, T. Tsuneda, T. Yanai & K. Hirao, *J. Chem. Phys.* **115**, 3540 (2001) (ITYH short-range exchange attenuation).
   - J. W. Furness, A. D. Kaplan, J. Ning, J. P. Perdew & J. Sun, *J. Phys. Chem. Lett.* **11**, 8208 (2020) ($\mathrm{r}^2\mathrm{SCAN}$ meta-GGA).
-  - J. Jaramillo, G. E. Scuseria & M. Ernzerhof, *J. Chem. Phys.* **118**, 1068 (2003) (local hybrid exchange-hole gauge).
-- **Range-separated dRPA, rSE, exchange rings & opposite-spin MP2:**
-  - J. Lindhard, *K. Dan. Vidensk. Selsk. Mat. Fys. Medd.* **28**, 8 (1954) (uniform-gas Lindhard response).
-  - J. Toulouse, I. C. Gerber, G. Jansen, A. Savin & J. G. Ángyán, *Phys. Rev. Lett.* **102**, 096404 (2009) (RSH + lr-dRPA).
-  - W. Zhu, J. Toulouse, A. Savin & J. G. Ángyán, *J. Chem. Phys.* **132**, 244108 (2010) (complementary sr-dRPA-PBE correlation).
-  - H. Eshuis, J. Yarkony & F. Furche, *J. Chem. Phys.* **132**, 234114 (2010) (RI-dRPA Sylvester determinant).
-  - G. Jansen, R.-F. Liu & J. G. Ángyán, *J. Chem. Phys.* **133**, 174106 (2010) (AC-SOSEX).
-  - X. Ren, A. Tkatchenko, P. Rinke & M. Scheffler, *Phys. Rev. Lett.* **106**, 153003 (2011); X. Ren, P. Rinke, G. E. Scuseria & M. Scheffler, *Phys. Rev. B* **88**, 035120 (2013) (semicanonical and resummed rSE).
-  - J. E. Bates & F. Furche, *J. Chem. Phys.* **139**, 171103 (2013) (AXK approximate exchange kernel).
-  - Y. Jung, R. C. Lochan, A. D. Dutoi & M. Head-Gordon, *J. Chem. Phys.* **121**, 9793 (2004) (Laplace-transform SOS-RI-MP2).
-  - J. Lee & M. Head-Gordon, *J. Chem. Theory Comput.* **14**, 5203 (2018) ($\kappa$-regularized OS-MP2).
-- **Quadrature, counterpoise & benchmark sets:**
-  - G. H. Golub & J. H. Welsch, *Math. Comp.* **23**, 221 (1969) (spectral quadrature).
-  - NIST Digital Library of Mathematical Functions (DLMF), §§19.12, 22.4, 22.5, 22.13 (Jacobi elliptic functions).
-  - S. F. Boys & F. Bernardi, *Mol. Phys.* **19**, 553 (1970) (counterpoise correction).
-  - L. Goerigk et al., *Phys. Chem. Chem. Phys.* **19**, 32184 (2017) (GMTKN55).
-  - J. Řezáč, K. E. Riley & P. Hobza, *J. Chem. Theory Comput.* **7**, 2427 (2011) (S66).
+  - E. Goll, H.-J. Werner & H. Stoll, *Phys. Chem. Chem. Phys.* **7**, 3917 (2005); W. Zhu, J. Toulouse, A. Savin & J. G. Ángyán, *J. Chem. Phys.* **132**, 244108 (2010) (short-range PBE & complementary dRPA correlation).
+  - J.-D. Chai & M. Head-Gordon, *J. Chem. Phys.* **128**, 084106 (2008) (CHG); T. M. Henderson, B. G. Janesko & G. E. Scuseria, *J. Chem. Phys.* **128**, 194105 (2008) (HJS); J. P. Perdew & Y. Wang, *Phys. Rev. B* **45**, 13244 (1992) (PW92 QMC & RPA UEG).
+  - O. A. Vydrov & T. Van Voorhis, *J. Chem. Phys.* **133**, 244103 (2010) (VV10); R. Sabatini, T. Gorni & S. de Gironcoli, *Phys. Rev. B* **87**, 041108(R) (2013) (periodic $O(N\log N)$ rVV10).
+- **Fifth-rung correlation, ROKS/stability, and numerical linear algebra:**
+  - J. Toulouse et al., *Phys. Rev. Lett.* **102**, 096404 (2009); H. Eshuis, J. Yarkony & F. Furche, *J. Chem. Phys.* **132**, 234114 (2010) (RI-dRPA Sylvester determinant).
+  - G. Jansen, R.-F. Liu & J. G. Ángyán, *J. Chem. Phys.* **133**, 174106 (2010) (AC-SOSEX); J. E. Bates & F. Furche, *J. Chem. Phys.* **139**, 171103 (2013) (AXK).
+  - X. Ren, A. Tkatchenko, P. Rinke & M. Scheffler, *Phys. Rev. Lett.* **106**, 153003 (2011); X. Ren et al., *Phys. Rev. B* **88**, 035120 (2013); J. Klimeš et al., *J. Chem. Phys.* **143**, 102816 (2015) (semicanonical/metallic rSE).
+  - S. Grimme, *J. Chem. Phys.* **118**, 9095 (2003) (SCS-MP2); Y. Jung et al., *J. Chem. Phys.* **121**, 9793 (2004) (Laplace SOS-RI-MP2); J. Lee & M. Head-Gordon, *J. Chem. Theory Comput.* **14**, 5203 (2018) ($\kappa$-regularized MP2).
+  - P. J. Knowles, J. S. Andrews, R. D. Amos, N. C. Handy & J. A. Pople, *Chem. Phys. Lett.* **186**, 130 (1991) (ROKS semicanonical post-SCF); K. Pierloot, Q. M. Phung & A. Domingo, *J. Chem. Theory Comput.* **13**, 537 (2017) (3d-TM 3s3p semicore).
+  - R. Seeger & J. A. Pople, *J. Chem. Phys.* **66**, 3045 (1977); R. Bauernschmitt & R. Ahlrichs, *J. Chem. Phys.* **104**, 9047 (1996) (orbital-Hessian stability).
+  - G. H. Golub & J. H. Welsch, *Math. Comp.* **23**, 221 (1969); NIST DLMF §§19.12, 22.4, 22.5, 22.13; K. Ozaki et al., *Numer. Algorithms* **59**, 95 (2012); H. Ootomo, K. Ozaki & R. Yokota, *Int. J. High Perform. Comput. Appl.* (2024) (Ozaki Scheme I).
+- **Periodic EXX, DDH, G-space RPA, and quadrupole corrections:**
+  - J. H. Skone, M. Govoni & G. Galli, *Phys. Rev. B* **89**, 195112 (2014) (self-consistent DDH).
+  - L. Lin, *J. Chem. Theory Comput.* **12**, 2242 (2016) (ACE); W. Hu, L. Lin & C. Yang, *J. Chem. Theory Comput.* **13**, 5458 (2017) (PW occupied-subspace Pulay DIIS).
+  - M. Gajdoš, K. Hummer, G. Kresse, J. Furthmüller & F. Bechstedt, *Phys. Rev. B* **73**, 045112 (2006) (optical velocity & degenerate intraband manifold).
+  - J. Harl & G. Kresse, *Phys. Rev. B* **77**, 045136 (2008); *Phys. Rev. B* **81**, 115126 (2010), Sec. II.C (periodic RPA & metallic $\mathbf{q}\to\mathbf{0}$ treatment).
+  - P. Broqvist, A. Alkauskas & A. Pasquarello, *Phys. Rev. B* **80**, 085114 (2009); P. Carrier, S. Rohra & A. Görling, *Phys. Rev. B* **75**, 205126 (2007); J. Spencer & A. Alavi, *Phys. Rev. B* **77**, 193110 (2008); R. Sundararaman & T. A. Arias, *Phys. Rev. B* **87**, 165122 (2013) (EXX zero-mode & quadrupole finite-size corrections).
+  - N. Marzari & D. Vanderbilt, *Phys. Rev. B* **56**, 12847 (1997); R. Resta, *Phys. Rev. Lett.* **80**, 1800 (1998) (quantum metric / cumulant).
+- **Correlated GIAO NMR, c-mGGA, hyperfine, Curie pNMR, and solvation:**
+  - J. Gauss, *J. Chem. Phys.* **99**, 3629 (1993); J. Gauss & J. F. Stanton, *J. Chem. Phys.* **104**, 2574 (1996); S. Loibl & M. Schütz, *J. Chem. Phys.* **137**, 084107 (2012) (RI/DF GIAO-MP2).
+  - A. M. Burow, J. E. Bates, F. Furche & H. Eshuis, *J. Chem. Theory Comput.* **10**, 180 (2014) (RI-dRPA analytic response & 1-RDM).
+  - G. L. Stoychev, A. A. Auer & F. Neese, *J. Chem. Theory Comput.* **14**, 4756 (2018) (GIAO double-hybrid DFT); M. Bühl, *Chem. Phys. Lett.* **267**, 251 (1997) (3d-TM NMR correlation).
+  - J. F. Dobson, *J. Chem. Phys.* **98**, 8870 (1993); C. Holzer & Y. J. Franzke, *J. Chem. Phys.* **157**, 204102 (2022) (c-mGGA current response).
+  - F. Neese, *J. Chem. Phys.* **118**, 3939 (2003); S. Kossmann & F. Neese, *J. Chem. Theory Comput.* **6**, 2325 (2010) (relaxed correlated hyperfine couplings).
+  - T. O. Pennanen & J. Vaara, *J. Chem. Phys.* **128**, 044115 (2008); M. Kaupp & F. H. Köhler, *Coord. Chem. Rev.* **253**, 2376 (2009) (Kurland–McGarvey / Curie pNMR).
+  - D. M. York & M. Karplus, *J. Phys. Chem. A* **103**, 11060 (1999); A. W. Lange & J. M. Herbert, *J. Chem. Phys.* **133**, 244111 (2010); E. Cancès, Y. Maday & B. Stamm, *J. Chem. Phys.* **139**, 054111 (2013); J. M. Olsen, K. Aidas & J. Kongsted, *J. Chem. Theory Comput.* **6**, 3721 (2010).
+- **Benchmarks & counterpoise:**
+  - S. F. Boys & F. Bernardi, *Mol. Phys.* **19**, 553 (1970); L. Goerigk et al., *Phys. Chem. Chem. Phys.* **19**, 32184 (2017) (GMTKN55); J. Řezáč, K. E. Riley & P. Hobza, *J. Chem. Theory Comput.* **7**, 2427 (2011) (S66).

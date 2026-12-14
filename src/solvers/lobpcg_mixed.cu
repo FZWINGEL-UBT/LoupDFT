@@ -68,24 +68,6 @@ void add_single1(Device& dev, i64 n, c64* y, const c32* t) {
   });
 }
 
-// y += t + u (t, u in single precision)
-void add_single_pair(Device& dev, i64 n, c64* y, const c32* t, const c32* u) {
-  parallel_for(dev, n, [=] __device__(i64 i) {
-    y[i].re += static_cast<double>(t[i].re) + static_cast<double>(u[i].re);
-    y[i].im += static_cast<double>(t[i].im) + static_cast<double>(u[i].im);
-  });
-}
-
-// y += t + u and hy += ht + hu (t, u, ht, hu in single precision)
-void add_single2(Device& dev, i64 n, c64* y, c64* hy, const c32* t, const c32* ht, const c32* u, const c32* hu) {
-  parallel_for(dev, n, [=] __device__(i64 i) {
-    y[i].re += static_cast<double>(t[i].re) + static_cast<double>(u[i].re);
-    y[i].im += static_cast<double>(t[i].im) + static_cast<double>(u[i].im);
-    hy[i].re += static_cast<double>(ht[i].re) + static_cast<double>(hu[i].re);
-    hy[i].im += static_cast<double>(ht[i].im) + static_cast<double>(hu[i].im);
-  });
-}
-
 // The coefficients c [nks][nb x nb] (column-major) of the new block split into c = B + E: B block-diagonal
 // on contiguous ranges of bands that hold every entry above tol in modulus (the diagonal, and whole
 // rotations inside a degenerate level, whose basis the Rayleigh-Ritz step picks anew each time), E the
@@ -145,15 +127,18 @@ int split_coefficients(Device& dev, int nks, int nb, const c64* c, double tol, i
   return w;
 }
 
-// out[ks][j] = sum over i in j's block of a[ks][i] c[ks][j][i] (columns of npw complex numbers; real: 2 npw
-// reals and the real parts of c), in double precision
+// Apply the double-precision block and accumulate the single-precision
+// remainder and optional step before storing the tall output. Keep the
+// sum of the two corrections in double, separate from the block dot product.
 void block_combine(Device& dev, bool real, int nks, int nb, int npw, const c64* a, const c64* c, const int* range,
-                   c64* out) {
+                   c64* out, const c32* rest, const c32* step = nullptr) {
   const i64 sx = static_cast<i64>(nb) * npw, sg = static_cast<i64>(nb) * nb;
   if (real) {
     const i64 len = 2 * static_cast<i64>(npw);
     const double* ar = reinterpret_cast<const double*>(a);
     double* o = reinterpret_cast<double*>(out);
+    const float* er = reinterpret_cast<const float*>(rest);
+    const float* tr = reinterpret_cast<const float*>(step);
     parallel_for(dev, nks * nb * len, [=] __device__(i64 idx) {
       const i64 ks = idx / (nb * len), rem = idx % (nb * len), g = rem % len;
       const int j = static_cast<int>(rem / len);
@@ -162,7 +147,8 @@ void block_combine(Device& dev, bool real, int nks, int nb, int npw, const c64* 
       const double* ak = ar + ks * 2 * sx + g;
       double s = 0.0;
       for (int i = r[0]; i <= r[1]; ++i) s += ak[i * len] * cj[i].re;
-      o[ks * 2 * sx + j * len + g] = s;
+      const double e = er[idx];
+      o[idx] = s + (tr ? tr[idx] + e : e);
     });
   } else {
     parallel_for(dev, nks * sx, [=] __device__(i64 idx) {
@@ -177,7 +163,8 @@ void block_combine(Device& dev, bool real, int nks, int nb, int npw, const c64* 
         sr += x.re * y.re - x.im * y.im;
         si += x.re * y.im + x.im * y.re;
       }
-      out[ks * sx + static_cast<i64>(j) * npw + g] = c64{sr, si};
+      const double er = rest[idx].re, ei = rest[idx].im;
+      out[idx] = c64{sr + (step ? step[idx].re + er : er), si + (step ? step[idx].im + ei : ei)};
     });
   }
 }
@@ -372,23 +359,19 @@ int LobpcgMixed::direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* i
     const int width = split_coefficients(dev_, nks, nb, cx, kRotationTol, range, e);
     if (width > 0 && width <= kRotationMaxBlock) {
       split = true;
-      block_combine(dev_, real, nks, nb, npw, x_, cx, range, t1_);
-      block_combine(dev_, real, nks, nb, npw, hx_, cx, range, t2_);
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, xs_, npw, sx, e, nb, sg, zero_s, w_, npw, sx, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, hxs_, npw, sx, e, nb, sg, zero_s, hw_, npw, sx, nks);
-      add_single2(dev_, n, t1_, t2_, tp_, thp_, w_, hw_);
+      wave_rotate_pair(dev_, real, npw, nb, nb, one_s, xs_, hxs_, e, nb, sg, zero_s, w_, hw_, nks);
+      block_combine(dev_, real, nks, nb, npw, x_, cx, range, t1_, w_, tp_);
+      block_combine(dev_, real, nks, nb, npw, hx_, cx, range, t2_, hw_, thp_);
       if (ov) {
-        block_combine(dev_, real, nks, nb, npw, sx_, cx, range, t3_);
         wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, sxs_, npw, sx, e, nb, sg, zero_s, sp_, npw, sx, nks);
-        add_single_pair(dev_, n, t3_, tsp_, sp_);
+        block_combine(dev_, real, nks, nb, npw, sx_, cx, range, t3_, sp_, tsp_);
       }
     }
   }
   if (!split) {
     {
       ScopedTimer t(dev_, "tail: direct, X c and H X c (double GEMM)");
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cx, nb, sg, zero, t1_, npw, sx, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, cx, nb, sg, zero, t2_, npw, sx, nks);
+      wave_rotate_pair(dev_, real, npw, nb, nb, one, x_, hx_, cx, nb, sg, zero, t1_, t2_, nks);
       if (ov) wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sx_, npw, sx, cx, nb, sg, zero, t3_, npw, sx, nks);
     }
     add_single(dev_, n, t1_, t2_, tp_, thp_);
@@ -437,16 +420,14 @@ int LobpcgMixed::direct_update(bool real, c64* cx, c32* cross, c64* gram, c64* i
   if (dev2 > 1e-10) {
     // far from the unit matrix: X' = Y R^-1 in double precision (the old X and H X are no longer needed)
     ScopedTimer t(dev_, "tail: direct, far from the unit matrix (double GEMM)");
-    wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, t1_, npw, sx, inverse, nb, sg, zero, x_, npw, sx, nks);
-    wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, t2_, npw, sx, inverse, nb, sg, zero, hx_, npw, sx, nks);
+    wave_rotate_pair(dev_, real, npw, nb, nb, one, t1_, t2_, inverse, nb, sg, zero, x_, hx_, nks);
     if (ov) wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, t3_, npw, sx, inverse, nb, sg, zero, sx_, npw, sx, nks);
     return 0;
   }
   // X' = Y + Y_s (R^-1 - 1): the W blocks (and S W) are free and take the single-precision products
   convert_complex(dev_, t1_, xs_, n);
   convert_complex(dev_, t2_, hxs_, n);
-  wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, xs_, npw, sx, correction, nb, sg, zero_s, w_, npw, sx, nks);
-  wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, hxs_, npw, sx, correction, nb, sg, zero_s, hw_, npw, sx, nks);
+  wave_rotate_pair(dev_, real, npw, nb, nb, one_s, xs_, hxs_, correction, nb, sg, zero_s, w_, hw_, nks);
   add_single(dev_, n, t1_, t2_, w_, hw_);
   std::swap(x_, t1_);
   std::swap(hx_, t2_);
@@ -478,16 +459,14 @@ int LobpcgMixed::restore_orthonormality(bool real, Comm* comm) {
   const double dev2 = minus_unit(dev_, nb, nks, inverse, correction);
   LDFT_REQUIRE(std::isfinite(dev2), "LOBPCG: the block's normalisation is not finite");
   if (!(dev2 <= kNearUnit)) {
-    wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, inverse, nb, sg, zero, t1_, npw, sx, nks);
-    wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, inverse, nb, sg, zero, t2_, npw, sx, nks);
+    wave_rotate_pair(dev_, real, npw, nb, nb, one, x_, hx_, inverse, nb, sg, zero, t1_, t2_, nks);
     std::swap(x_, t1_);
     std::swap(hx_, t2_);
     return 0;
   }
   convert_complex(dev_, x_, xs_, n);
   convert_complex(dev_, hx_, hxs_, n);
-  wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, xs_, npw, sx, correction, nb, sg, zero_s, w_, npw, sx, nks);
-  wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, hxs_, npw, sx, correction, nb, sg, zero_s, hw_, npw, sx, nks);
+  wave_rotate_pair(dev_, real, npw, nb, nb, one_s, xs_, hxs_, correction, nb, sg, zero_s, w_, hw_, nks);
   add_single(dev_, n, x_, hx_, w_, hw_);
   return 0;
 }
@@ -508,8 +487,7 @@ int LobpcgMixed::restore_s_orthonormality(bool real, Comm* comm) {
   wave_gemm(dev_, real, 'C', 'N', nb, nb, npw, one, x_, npw, sx, sx_, npw, sx, zero, gram, nb, sg, nks);
   const int bad = factor_update(dev_, gram, nb, nks, real, inverse, comm);
   if (bad) return bad;
-  wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, inverse, nb, sg, zero, t1_, npw, sx, nks);
-  wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, inverse, nb, sg, zero, t2_, npw, sx, nks);
+  wave_rotate_pair(dev_, real, npw, nb, nb, one, x_, hx_, inverse, nb, sg, zero, t1_, t2_, nks);
   wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sx_, npw, sx, inverse, nb, sg, zero, t3_, npw, sx, nks);
   std::swap(x_, t1_);
   std::swap(hx_, t2_);
@@ -580,7 +558,6 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
   double* d_rq = ar.alloc<double>(2 * nvec);
   const int mmax = 3 * nb, mvmax = 2 * nb;
   c64* g = ar.alloc<c64>(static_cast<i64>(nks) * mmax * mmax);
-  double* d_w = ar.alloc<double>(static_cast<i64>(nks) * mmax);
   c64* cx = ar.alloc<c64>(nks * sg);     // coefficients of X in the new block
   c64* f = ar.alloc<c64>(nks * sg);      // X^H (V c_v)
   c64* gram = ar.alloc<c64>(nks * sg);   // Gram matrix of the new block, then its Cholesky factor
@@ -684,7 +661,9 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
         cx[idx] = c64{low.re, -low.im};
       }
     });
-    heev_batched(dev_, cx, nb, d_eps_, nks, real);
+  };
+  auto rotate_initial = [&] {
+    ritz_pairs(dev_, blocks_.distributed_ritz, cx, nb, d_eps_, nks, real, nb);
     bool split = false;
     if (tail_rot_ >= 2) {
       // near convergence the eigenvectors are the unit matrix up to rotations inside degenerate levels and
@@ -698,24 +677,20 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
         split = true;
         convert_complex(dev_, x_, xs_, n);
         convert_complex(dev_, hx_, hxs_, n);
-        block_combine(dev_, real, nks, nb, npw, x_, cx, range, t1_);
-        block_combine(dev_, real, nks, nb, npw, hx_, cx, range, t2_);
-        wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, xs_, npw, sx, e, nb, sg, zero_s, w_, npw, sx, nks);
-        wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, hxs_, npw, sx, e, nb, sg, zero_s, hw_, npw, sx, nks);
-        add_single(dev_, n, t1_, t2_, w_, hw_);
+        wave_rotate_pair(dev_, real, npw, nb, nb, one_s, xs_, hxs_, e, nb, sg, zero_s, w_, hw_, nks);
+        block_combine(dev_, real, nks, nb, npw, x_, cx, range, t1_, w_);
+        block_combine(dev_, real, nks, nb, npw, hx_, cx, range, t2_, hw_);
         if (ov) {
           // S X alike; S W is free here
           convert_complex(dev_, sx_, sxs_, n);
-          block_combine(dev_, real, nks, nb, npw, sx_, cx, range, t3_);
           wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, sxs_, npw, sx, e, nb, sg, zero_s, sw_, npw, sx, nks);
-          add_single1(dev_, n, t3_, sw_);
+          block_combine(dev_, real, nks, nb, npw, sx_, cx, range, t3_, sw_);
         }
       }
     }
     if (!split) {
       ScopedTimer timer(dev_, "tail: rotate X, H X (double GEMM)");
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cx, nb, sg, zero, t1_, npw, sx, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, cx, nb, sg, zero, t2_, npw, sx, nks);
+      wave_rotate_pair(dev_, real, npw, nb, nb, one, x_, hx_, cx, nb, sg, zero, t1_, t2_, nks);
       if (ov) wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, sx_, npw, sx, cx, nb, sg, zero, t3_, npw, sx, nks);
     }
     std::swap(x_, t1_);
@@ -727,6 +702,10 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
   const bool by_difference = hx_valid_ && !ov && ham_.hubbard() == nullptr && prev_tau_ == ham_.has_tau() &&
                              (!ham_.has_tau() || ham_.tau_paired());
   refresh(!by_difference);
+  // Only fold an update between potentials. A refresh correcting
+  // accumulated image error always diagonalizes before measuring again.
+  bool deferred = opt.compact_ritz && by_difference && opt.max_iter > 0;
+  if (!deferred) rotate_initial();
   bool have_p = false, fresh = !by_difference;
   bool assembled = false;  // tail_gram = 2: an update took its Gram matrix from single-precision terms
   double r_ref = by_difference ? r_full_ : 0.0;
@@ -761,7 +740,15 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     if (!fresh && rmax < kRefresh * r_ref) {
       // the residual is now small against the steps taken since H X was last computed: recompute it
       refresh(true);
+      rotate_initial();
+      deferred = false;
       fresh = true;
+      continue;
+    }
+    if (deferred && (rmax <= opt.tol || rmax < kFloorResidual)) {
+      // No search needed? First certify the rotated, sorted block.
+      rotate_initial();
+      deferred = false;
       continue;
     }
     if (fresh) {
@@ -817,6 +804,18 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     const i64 nsearch = static_cast<i64>(nks) * na, sa = static_cast<i64>(na) * npw, nw = nsearch * npw;
     const i64 sga = static_cast<i64>(nb) * na;
 
+    if (deferred) {
+      // Remove the in-block rotation BEFORE preconditioning: the kinetic
+      // preconditioner does not commute with the projector onto X. Use
+      // R = HX - X (X^H H X), subtracting only off-diagonals from the
+      // accurate residual above. The difference update already formed xs_.
+      parallel_for(dev_, nks * sg, [=] __device__(i64 i) {
+        const c64 a = cx[i];
+        cs[i] = (i % sg) % (nb + 1) == 0 ? c32{0, 0} : c32{static_cast<float>(a.re), static_cast<float>(a.im)};
+      });
+      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, minus_s, xs_, npw, sx, cs, nb, sg, one_s, rs_, npw, sx, nks);
+    }
+
     // W: preconditioned residuals of the searched bands, columns normalised (as in Lobpcg::solve)
     if (!av) reduce_rows(dev_, nvec, npw, [=] __device__(i64 v, i64 gg) {
       const int ik = static_cast<int>((v / nb) % nk);
@@ -858,11 +857,10 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       if (ov) std::swap(sp_, tsp_);
     }
     // single-precision copies of X, H X (and S X) for the projections
-    convert_complex(dev_, x_, xs_, n);
+    if (!deferred) convert_complex(dev_, x_, xs_, n);
     convert_complex(dev_, hx_, hxs_, n);
     if (ov) convert_complex(dev_, sx_, sxs_, n);
-    project_out(dev_, xs_, nb, w_, na, nks, npw, real, ov ? sxs_ : nullptr);
-    project_out(dev_, xs_, nb, w_, na, nks, npw, real, ov ? sxs_ : nullptr);
+    wave_project_twice(dev_, real, npw, nb, na, xs_, ov ? sxs_ : xs_, w_, nks);
     reduce_rows(dev_, nsearch, npw, [=] __device__(i64 v, i64 gg) {
       const double re = w[v * npw + gg].re, im = w[v * npw + gg].im;
       return re * re + im * im;
@@ -877,8 +875,7 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       // P <- P - X (X^H P), H P <- H P - H X (X^H P); with an overlap X^H S P, and S P alike
       ScopedTimer timer(dev_, "project out (GEMM, single)");
       wave_gemm(dev_, real, 'C', 'N', nb, na, npw, one_s, ov ? sxs_ : xs_, npw, sx, p_, npw, sa, zero_s, cs, nb, sga, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, na, nb, minus_s, xs_, npw, sx, cs, nb, sga, one_s, p_, npw, sa, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, na, nb, minus_s, hxs_, npw, sx, cs, nb, sga, one_s, hp_, npw, sa, nks);
+      wave_rotate_pair(dev_, real, npw, na, nb, minus_s, xs_, hxs_, cs, nb, sga, one_s, p_, hp_, nks);
       if (ov) wave_gemm(dev_, real, 'N', 'N', npw, na, nb, minus_s, sxs_, npw, sx, cs, nb, sga, one_s, sp_, npw, sa, nks);
     }
     // the search vectors orthonormal in the small problem (set_tail_metric), else as tall blocks (always with
@@ -892,26 +889,26 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
                                    ov ? sw_ : nullptr, ov ? sp_ : nullptr);
 
     // Rayleigh-Ritz in span[X, V], V = [W, P]. With V~ = V - X (X^H V), exactly orthogonal to X, the matrix
-    // is [[theta, R^H V], [., V^H H V]] up to second order in the small X^H V.
+    // is [[X^H H X, R^H V], [., V^H H V]]. When X is not yet rotated,
+    // use its full upper triangle and the corresponding block residual.
     const i64 sm = static_cast<i64>(m) * m, sv = static_cast<i64>(mv) * mv, sb = static_cast<i64>(nb) * mv;
     const i64 scv = static_cast<i64>(mv) * nb;
     {
       ScopedTimer timer(dev_, "tail: Rayleigh-Ritz blocks (single GEMM)");
-      wave_gemm(dev_, real, 'C', 'N', nb, na, npw, one_s, rs_, npw, sx, w_, npw, sa, zero_s, bs, nb, sb, nks);
-      wave_gemm(dev_, real, 'C', 'N', na, na, npw, one_s, w_, npw, sa, hw_, npw, sa, zero_s, kv, mv, sv, nks);
+      WaveGram<float> jobs[5] = {{nb, na, rs_, w_, bs, nb, sb}, {na, na, w_, hw_, kv, mv, sv}};
       if (have_p) {
-        wave_gemm(dev_, real, 'C', 'N', nb, na, npw, one_s, rs_, npw, sx, p_, npw, sa, zero_s, bs + sga, nb, sb, nks);
-        wave_gemm(dev_, real, 'C', 'N', na, na, npw, one_s, w_, npw, sa, hp_, npw, sa, zero_s,
-                     kv + static_cast<i64>(na) * mv, mv, sv, nks);
-        wave_gemm(dev_, real, 'C', 'N', na, na, npw, one_s, p_, npw, sa, hp_, npw, sa, zero_s,
-                     kv + static_cast<i64>(na) * mv + na, mv, sv, nks);
+        jobs[2] = {nb, na, rs_, p_, bs + sga, nb, sb};
+        jobs[3] = {na, na, w_, hp_, kv + i64(na) * mv, mv, sv};
+        jobs[4] = {na, na, p_, hp_, kv + i64(na) * mv + na, mv, sv};
       }
+      wave_grams(dev_, real, npw, nks, jobs, have_p ? 5 : 2);
     }
     parallel_for(dev_, static_cast<i64>(nks) * sm, [=] __device__(i64 idx) {
       const i64 ks = idx / sm;
       const int col = static_cast<int>((idx % sm) / m), row = static_cast<int>((idx % sm) % m);
       c64 val{0.0, 0.0};
       if (col < nb) {
+        if (deferred && row < col) val = cx[ks * sg + i64(col) * nb + row];
         if (row == col) val.re = eps[ks * nb + col];
       } else {
         const int j = col - nb;
@@ -927,8 +924,9 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       }
       g[idx] = val;
     });
+    deferred = false;
     if (white) mixed_whiten_ritz(dev_, real, nks, nb, mv, g, wu);
-    heev_lowest(dev_, g, m, d_w, nks, real, nb, tail_eig_);  // only the lowest nb pairs are used below
+    ritz_pairs(dev_, blocks_.distributed_ritz, g, m, nullptr, nks, real, nb, false, tail_eig_);
     parallel_for(dev_, nks * sg, [=] __device__(i64 idx) {
       const i64 ks = idx / sg;
       const int col = static_cast<int>((idx % sg) / nb), row = static_cast<int>((idx % sg) % nb);
@@ -948,12 +946,9 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
       // W c_w can stay on its column owners until P c_p has been added. All images are complete
       // before direct_update or the double Gram products read them.
       const int next_k = have_p ? na : 0;
-      wave_rotate_term(dev_, real, npw, nb, na, one_s, w_, cv, mv, scv, zero_s, tp_, nks, next_k);
-      wave_rotate_term(dev_, real, npw, nb, na, one_s, hw_, cv, mv, scv, zero_s, thp_, nks, next_k);
-      if (have_p) {
-        wave_rotate_term(dev_, real, npw, nb, na, one_s, p_, cv + na, mv, scv, one_s, tp_, nks, 0);
-        wave_rotate_term(dev_, real, npw, nb, na, one_s, hp_, cv + na, mv, scv, one_s, thp_, nks, 0);
-      }
+      wave_rotate_pair(dev_, real, npw, nb, na, one_s, w_, hw_, cv, mv, scv, zero_s, tp_, thp_, nks, next_k);
+      if (have_p)
+        wave_rotate_pair(dev_, real, npw, nb, na, one_s, p_, hp_, cv + na, mv, scv, one_s, tp_, thp_, nks);
       if (ov) {
         wave_rotate_term(dev_, real, npw, nb, na, one_s, sw_, cv, mv, scv, zero_s, tsp_, nks, next_k);
         if (have_p) wave_rotate_term(dev_, real, npw, nb, na, one_s, sp_, cv + na, mv, scv, one_s, tsp_, nks, 0);
@@ -1003,11 +998,9 @@ EigenResult LobpcgMixed::solve(const EigenOptions& opt) {
     });
     {
       ScopedTimer timer(dev_, "tail: update X, H X (double GEMM)");
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, x_, npw, sx, cx, nb, sg, zero, t1_, npw, sx, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one, hx_, npw, sx, cx, nb, sg, zero, t2_, npw, sx, nks);
+      wave_rotate_pair(dev_, real, npw, nb, nb, one, x_, hx_, cx, nb, sg, zero, t1_, t2_, nks);
       // the W blocks are free now: they take T (R^-1 - 1) and H T (R^-1 - 1)
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, tp_, npw, sx, dinv_s, nb, sg, zero_s, w_, npw, sx, nks);
-      wave_gemm(dev_, real, 'N', 'N', npw, nb, nb, one_s, thp_, npw, sx, dinv_s, nb, sg, zero_s, hw_, npw, sx, nks);
+      wave_rotate_pair(dev_, real, npw, nb, nb, one_s, tp_, thp_, dinv_s, nb, sg, zero_s, w_, hw_, nks);
       c64 *t1 = t1_, *t2 = t2_;
       const c32 *tp = tp_, *thp = thp_, *tq = w_, *thq = hw_;
       parallel_for(dev_, n, [=] __device__(i64 i) {

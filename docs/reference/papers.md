@@ -1,10 +1,13 @@
 # Literature & Method Citations
 
-LoupDFT implements published electronic-structure methods across periodic plane-wave DFT, Gaussian-basis quantum chemistry, NMR shielding, and fifth-rung correlation. This page collects the primary references cited in `PLAN.md`, `plans/tenxc-v3.md`, `src/`, and `loupdft/`.
+LoupDFT implements published electronic-structure methods across periodic plane-wave DFT, Gaussian-basis quantum chemistry, implicit solvation & polarizable embedding, NMR shielding, and fifth-rung correlation. This page collects the primary references cited in `PLAN.md`, `plans/tenxc-v3.md`, `src/`, and `loupdft/`.
+
+!!! tip "Solvation, Polarizable Embedding & QM/MACE Bibliography"
+    For the dedicated bibliography, working equations, sign conventions, and implementation notes covering **SwIG C-PCM / IEF-PCM / SMD**, **$O(N)$ ddCOSMO / ddPCM**, **GIAO-PCM**, **Thole-damped Polarizable Embedding (PE)**, **Gaussian-smeared QM/MM charges**, **`MACE-POLAR-1` bidirectional coupling**, **BMS corrections**, and **semi-explicit snapshot NMR averaging**, see [Solvation & QM/MACE Sources](../PAPER_SOURCES_SOLVATION.md).
 
 ---
 
-## Plane-Wave Kohn-Sham DFT & Exchange-Correlation
+## Plane-Wave Kohn-Sham DFT, Slabs & Exchange-Correlation
 
 | Method / Component | Primary Citation(s) |
 | --- | --- |
@@ -18,6 +21,7 @@ LoupDFT implements published electronic-structure methods across periodic plane-
 | PBE GGA (`pbe`, `pbe_qe`) | J. P. Perdew, K. Burke & M. Ernzerhof, *Phys. Rev. Lett.* **77**, 3865 (1996); erratum **78**, 1396 (1997). |
 | r²SCAN meta-GGA (`r2scan`) | J. W. Furness, A. D. Kaplan, J. Ning, J. P. Perdew & J. Sun, *J. Phys. Chem. Lett.* **11**, 8208 (2020). |
 | Meta-GGA PAW/US $\alpha < 0$ regularization context | J. Sun, M. Marsman, G. I. Csonka, A. Ruzsinszky, P. Hao, Y.-S. Kim, G. Kresse & J. P. Perdew, *Phys. Rev. B* **84**, 035117 (2011). |
+| Nonlocal van der Waals correlation (`VV10`, `rVV10`) | O. A. Vydrov & T. Van Voorhis, *J. Chem. Phys.* **133**, 244103 (2010); R. Sabatini, T. Gorni & S. de Gironcoli, *Phys. Rev. B* **87**, 041108(R) (2013). |
 | DFT-D3(BJ) dispersion (`loupdft.dispersion`) | S. Grimme, J. Antony, S. Ehrlich & H. Krieg, *J. Chem. Phys.* **132**, 154104 (2010); S. Grimme, S. Ehrlich & L. Goerigk, *J. Comput. Chem.* **32**, 1456 (2011). |
 
 ---
@@ -49,6 +53,7 @@ LoupDFT implements published electronic-structure methods across periodic plane-
 | Smearing schemes (Methfessel-Paxton, cold smearing) | M. Methfessel & A. T. Paxton, *Phys. Rev. B* **40**, 3616 (1989); N. Marzari, D. Vanderbilt, A. De Vita & M. C. Payne, *Phys. Rev. Lett.* **82**, 3296 (1999). |
 | Ensemble direct minimization (`direct_min`) | C. Freysoldt, S. Boeck & J. Neugebauer, *Phys. Rev. B* **79**, 241103 (2009). |
 | Dissipative XL-BOMD (`restart_xl`) | A. M. N. Niklasson, P. Steneteg, A. Odell, N. Bock, M. Challacombe, C. J. Tymczak, E. Holmström, G. Zheng & V. Weber, *J. Chem. Phys.* **130**, 214109 (2009). |
+| Second-order CIAH / SOSCF orbital optimization (`TenXC`) | Q. Sun, *arXiv:1610.08423* (2016); Q. Sun, J. Yang & G. K.-L. Chan, *Chem. Phys. Lett.* **683**, 291 (2017). |
 | Ozaki-I FP64 GEMM via INT8 tensor cores (`src/numerics/ozaki.cu`) | K. Ozaki, T. Ogita, S. Oishi & S. M. Rump, *Numer. Algorithms* **59**, 95 (2012); H. Ootomo, K. Ozaki & R. Yokota, *Int. J. High Perform. Comput. Appl.* **38**, 297 (2024). |
 | SCDM localization diagnostic (`tools/localise.py`) | A. Damle, L. Lin & L. Ying, *J. Chem. Theory Comput.* **11**, 1463 (2015). |
 
@@ -65,31 +70,46 @@ LoupDFT implements published electronic-structure methods across periodic plane-
 | Seminumerical exchange (`COSX / sn-K`) | F. Neese, F. Wennmohs, A. Hansen & U. Becker, *Chem. Phys.* **356**, 98 (2009); R. Izsák & F. Neese, *J. Chem. Phys.* **135**, 144105 (2011); H. Laqua, T. H. Thompson, J. Kussmann & C. Ochsenfeld, *J. Chem. Theory Comput.* **16**, 2046 (2020); B. Helmich-Paris, B. de Souza, F. Neese & R. Izsák, *J. Chem. Phys.* **155**, 104109 (2021). |
 | Cholesky-localized occupied orbitals (`k_local`) | F. Aquilante, T. B. Pedersen, A. Sánchez de Merás & H. Koch, *J. Chem. Phys.* **125**, 174101 (2006). |
 | Molecular quadrature grids & XC nuclear gradients | A. D. Becke, *J. Chem. Phys.* **88**, 2547 (1988); O. Treutler & R. Ahlrichs, *J. Chem. Phys.* **102**, 346 (1995); B. G. Johnson, P. M. W. Gill & J. A. Pople, *J. Chem. Phys.* **98**, 5612 (1993). |
-| Basis sets (`def2-TZVP`, `def2-TZVPPD`, `pcSseg-2`) | F. Weigend & R. Ahlrichs, *Phys. Chem. Chem. Phys.* **7**, 3297 (2005); F. Jensen, *J. Chem. Theory Comput.* **11**, 132 (2015). |
+| Basis sets (`def2-TZVP`, `def2-TZVPPD`, `def2-*d-rifit`, `pcSseg-2`) | F. Weigend & R. Ahlrichs, *Phys. Chem. Chem. Phys.* **7**, 3297 (2005); D. Rappoport & F. Furche, *J. Chem. Phys.* **133**, 134105 (2010); F. Jensen, *J. Chem. Theory Comput.* **11**, 132 (2015). |
 | $\omega$B97M-D3BJ molecular wrapper (`loupdft.native_molecular`) | N. Mardirossian & M. Head-Gordon, *J. Chem. Phys.* **144**, 214110 (2016). |
 
 ---
 
-## NMR Chemical Shielding (GIPAW & GIAO)
+## NMR Chemical Shielding (GIPAW, GIAO, Meta-GGA, Correlated & pNMR)
 
 | Method / Component | Primary Citation(s) |
 | --- | --- |
 | Norm-conserving crystal GIPAW (`System.nmr`) | C. J. Pickard & F. Mauri, *Phys. Rev. B* **63**, 245101 (2001). |
 | Ultrasoft & PAW GIPAW (`System.nmr`) | J. R. Yates, C. J. Pickard & F. Mauri, *Phys. Rev. B* **76**, 024401 (2007); M. d'Avezac, N. Marzari & F. Mauri, *Phys. Rev. B* **76**, 165122 (2007). Open restatements used for verification: L. A. Truflandier et al., *arXiv:cond-mat/0703553* (2007); G. A. de Wijs et al., *arXiv:1609.03770* (2016); T. Speelman et al., *arXiv:2504.17380* (2025). |
 | Molecular GIAO / London-orbital NMR (`loupdft.molecular_nmr`) | F. London, *J. Phys. Radium* **8**, 397 (1937); R. Ditchfield, *Mol. Phys.* **27**, 789 (1974); K. Wolinski, J. F. Hinton & P. Pulay, *J. Am. Chem. Soc.* **112**, 8251 (1990). |
+| Current-dependent meta-GGA GIAO NMR (`c-r2SCAN`, `c-r2SCAN0`) | J. F. Dobson, *J. Chem. Phys.* **98**, 8870 (1993); S. N. Maximoff & G. E. Scuseria, *Chem. Phys. Lett.* **390**, 408 (2004); J. E. Bates & F. Furche, *J. Chem. Phys.* **137**, 164105 (2012); C. Holzer, Y. J. Franzke & A. Pausch, *J. Chem. Phys.* **157**, 204102 (2022). |
+| Analytic correlated GIAO-MP2, GIAO-dRPA & double-hybrid NMR (`loupdft.tenxc_nmr`, `loupdft.tenxc_nmr_uks`) | J. Gauss, *J. Chem. Phys.* **99**, 3629 (1993); J. Gauss & J. F. Stanton, *J. Chem. Phys.* **104**, 2574 (1996); S. Loibl & M. Schütz, *J. Chem. Phys.* **137**, 084107 (2012); A. M. Burow, J. E. Bates, F. Furche & H. Eshuis, *J. Chem. Theory Comput.* **10**, 180 (2014); G. L. Stoychev, A. A. Auer & F. Neese, *J. Chem. Theory Comput.* **14**, 4756 (2018). |
+| Relaxed correlated 1-RDM & hyperfine coupling (`correlated_hyperfine_coupling`) | F. Neese, *J. Chem. Phys.* **118**, 3939 (2003); S. Kossmann & F. Neese, *J. Chem. Theory Comput.* **6**, 2325 (2010). |
+| Paramagnetic NMR (Kurland–McGarvey / Curie pNMR, `pnmr_shielding`) | R. J. Kurland & B. R. McGarvey, *J. Magn. Reson.* **2**, 286 (1970); S. Moon & S. Patchkovskii, in *Calculation of NMR and EPR Parameters: Theory and Applications*, ed. M. Kaupp, M. Bühl & V. G. Malkin (Wiley-VCH, 2004), Ch. 20, pp. 325–338; T. O. Pennanen & J. Vaara, *J. Chem. Phys.* **128**, 044115 (2008); M. Kaupp & F. H. Köhler, *Coord. Chem. Rev.* **253**, 2376 (2009). |
+| Solvated & embedded GIAO NMR (GIAO-PCM, PE, BMS, semi-explicit droplets) | See [Solvation & QM/MACE Sources](../PAPER_SOURCES_SOLVATION.md) (Cammi 1998; Cammi, Mennucci & Tomasi 1999; Live & Chan 1970; Olsen, Aidas & Kongsted 2010; Flaig, Beer & Ochsenfeld 2012; Dračínský & Bouř 2010). |
 
 ---
 
-## TenXC Range-Separated Hybrid & Fifth-Rung Correlation
+## Molecular & Periodic TenXC (v3–v5) and Fifth-Rung Correlation
 
 | Method / Component | Primary Citation(s) |
 | --- | --- |
-| Short-range UEG & semilocal exchange (`sr-LDA`, `ITYH`, `CHG`, `HJS`) | P. M. W. Gill, R. D. Adamson & J. A. Pople, *Mol. Phys.* **88**, 1005 (1996); J. Toulouse, F. Colonna & A. Savin, *Phys. Rev. A* **70**, 062505 (2004); H. Iikura, T. Tsuneda, T. Yanai & K. Hirao, *J. Chem. Phys.* **115**, 3540 (2001); J.-D. Chai & M. Head-Gordon, *J. Chem. Phys.* **128**, 084106 (2008); T. M. Henderson, B. G. Janesko & G. E. Scuseria, *J. Chem. Phys.* **128**, 194105 (2008). |
+| Short-range UEG & semilocal exchange (`sr-LDA`, `ITYH` sr-r²SCAN, `CHG`, `HJS`) | P. M. W. Gill, R. D. Adamson & J. A. Pople, *Mol. Phys.* **88**, 1005 (1996); J. Toulouse, F. Colonna & A. Savin, *Phys. Rev. A* **70**, 062505 (2004); H. Iikura, T. Tsuneda, T. Yanai & K. Hirao, *J. Chem. Phys.* **115**, 3540 (2001); J.-D. Chai & M. Head-Gordon, *J. Chem. Phys.* **128**, 084106 (2008); T. M. Henderson, B. G. Janesko & G. E. Scuseria, *J. Chem. Phys.* **128**, 194105 (2008). |
 | Complementary short-range dRPA / PBE correlation | E. Goll, H.-J. Werner & H. Stoll, *Phys. Chem. Chem. Phys.* **7**, 3917 (2005); J. Toulouse, I. C. Gerber, G. Jansen, A. Savin & J. G. Ángyán, *Phys. Rev. Lett.* **102**, 096404 (2009); W. Zhu, J. Toulouse, A. Savin & J. G. Ángyán, *J. Chem. Phys.* **132**, 244108 (2010). |
-| RI-dRPA via Sylvester determinant | H. Eshuis, J. Yarkony & F. Furche, *J. Chem. Phys.* **132**, 234114 (2010). |
+| RI-dRPA via Sylvester determinant & plasmon trace | F. Furche, *J. Chem. Phys.* **129**, 114105 (2008); G. E. Scuseria, T. M. Henderson & D. C. Sorensen, *J. Chem. Phys.* **129**, 231101 (2008); H. Eshuis, J. Yarkony & F. Furche, *J. Chem. Phys.* **132**, 234114 (2010). |
+| Periodic EXX zero-mode & $O(1/V_{\text{super}})$ quadrupole finite-size corrections | P. Carrier, S. Rohra & A. Görling, *Phys. Rev. B* **75**, 205126 (2007); P. Broqvist, A. Alkauskas & A. Pasquarello, *Phys. Rev. B* **80**, 085114 (2009); R. Sundararaman & T. A. Arias, *Phys. Rev. B* **87**, 165122 (2013). |
+| Periodic G-space LR-dRPA, $q \to 0$ head/wings & metallic Drude response | S. L. Adler, *Phys. Rev.* **126**, 413 (1962); N. Wiser, *Phys. Rev.* **129**, 62 (1963); M. Gajdoš, K. Hummer, G. Kresse, J. Furthmüller & F. Bechstedt, *Phys. Rev. B* **73**, 045112 (2006); J. Harl & G. Kresse, *Phys. Rev. B* **77**, 045136 (2008); *Phys. Rev. B* **81**, 115126 (2010). |
+| Self-consistent dielectric-dependent hybrids (DDH, `a_lr_scf="ddh"`) | J. H. Skone, M. Govoni & G. Galli, *Phys. Rev. B* **89**, 195112 (2014). |
+| Adaptively Compressed Exchange (ACE) & gauge-fixed occupied-subspace DIIS | L. Lin, *J. Chem. Theory Comput.* **12**, 2242 (2016); W. Hu, L. Lin & C. Yang, *J. Chem. Theory Comput.* **13**, 5458 (2017). |
 | Renormalized single excitations (`rSE`) | X. Ren, A. Tkatchenko, P. Rinke & M. Scheffler, *Phys. Rev. Lett.* **106**, 153003 (2011); X. Ren, P. Rinke, G. E. Scuseria & M. Scheffler, *Phys. Rev. B* **88**, 035120 (2013). |
-| Exchange-ring corrections (`AC-SOSEX`, `AXK`) | G. Jansen, R.-F. Liu & J. G. Ángyán, *J. Chem. Phys.* **133**, 174106 (2010); J. E. Bates & F. Furche, *J. Chem. Phys.* **139**, 171103 (2013). |
-| Scaled opposite-spin MP2 & $\kappa$-regularization | Y. Jung, R. C. Lochan, A. D. Dutoi & M. Head-Gordon, *J. Chem. Phys.* **121**, 9793 (2004); J. Lee & M. Head-Gordon, *J. Chem. Theory Comput.* **14**, 5203 (2018). |
+| Exchange-ring corrections (`AC-SOSEX`, `AXK`, RKS & UKS) | G. Jansen, R.-F. Liu & J. G. Ángyán, *J. Chem. Phys.* **133**, 174106 (2010); J. E. Bates & F. Furche, *J. Chem. Phys.* **139**, 171103 (2013). |
+| Spin-component-scaled & $\kappa$-regularized MP2 | S. Grimme, *J. Chem. Phys.* **118**, 9095 (2003); Y. Jung, R. C. Lochan, A. D. Dutoi & M. Head-Gordon, *J. Chem. Phys.* **121**, 9793 (2004); J. Lee & M. Head-Gordon, *J. Chem. Theory Comput.* **14**, 5203 (2018); J. Shee, M. Loipersberger, A. Rettig, J. Lee & M. Head-Gordon, *J. Phys. Chem. Lett.* **12**, 12084 (2021). |
 | Active-spectrum elliptic & spectral quadratures | G. H. Golub & J. H. Welsch, *Math. Comp.* **23**, 221 (1969); NIST Digital Library of Mathematical Functions (DLMF), §§19.12, 22.4, 22.13. |
 | Uniform-gas Lindhard response & local-hybrid gauge diagnostics | J. Lindhard, *K. Dan. Vidensk. Selsk. Mat. Fys. Medd.* **28**, 8 (1954); J. Jaramillo, G. E. Scuseria & M. Ernzerhof, *J. Chem. Phys.* **118**, 1068 (2003). |
 | Counterpoise & benchmark sets (`GMTKN55`, `S66`) | S. F. Boys & F. Bernardi, *Mol. Phys.* **19**, 553 (1970); J. Řezáč, K. E. Riley & P. Hobza, *J. Chem. Theory Comput.* **7**, 2427 (2011); L. Goerigk, A. Hansen, C. Bauer, S. Ehrlich, A. Najibi & S. Grimme, *Phys. Chem. Chem. Phys.* **19**, 32184 (2017). |
+
+---
+
+## Implicit Solvation, Polarizable Embedding & QM/MACE Coupling
+
+Full literature tables, working equations, and sign conventions for SwIG C-PCM / IEF-PCM / SMD, $O(N)$ ddCOSMO / ddPCM, GIAO-PCM, Thole-damped Polarizable Embedding, Gaussian-smeared QM/MM charges, bidirectional `MACE-POLAR-1` coupling, EMLE, BMS corrections, and semi-explicit snapshot NMR averaging live in [Solvation & QM/MACE Sources](../PAPER_SOURCES_SOLVATION.md).

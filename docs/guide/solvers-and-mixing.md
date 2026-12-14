@@ -19,13 +19,13 @@ LOBPCG maintains three blocks per channel—Ritz vectors $X$, preconditioned res
 Key numerical safeguards and options:
 
 - **Search-block orthonormalization with deflation:** `W` and `P` pass through a two-tier orthogonalization: CholeskyQR2 first, falling back to an FP64 eigendecomposition of the Gram matrix that drops linearly dependent or converged directions cleanly (assigning them diagonal energy `kDeadColumnEnergy = 1e3` Ha in the projected matrix rather than $10^8$ Ha, preventing precision loss in the dense eigensolver).
-- **Mixed-precision rank loss:** If a trial block fails Cholesky normalization, LOBPCG discards the step and restarts once from the last accepted vectors without conjugate directions. It uses double precision for the rest of that eigensolve, keeping the original iteration limit and residual tolerance. A failed final orthonormalization takes the same path. The restart checks orthonormality in the physical overlap metric before returning.
+- **Mixed-precision rank loss (`6e2a676`):** If a trial block fails Cholesky normalization on any rank, multi-GPU runs reject the singular update collectively (`factor_update`), discard the step, and restart once from the last accepted vectors without conjugate directions. The solver runs in double precision for the remainder of that eigensolve, keeping the original iteration limit and residual tolerance. A failed final orthonormalization takes the same recovery path. Before returning, the restart checks both eigenvector residuals and orthonormality in the physical overlap metric (and on ROCm/HIP, rejects invalid rocSOLVER status values explicitly).
 - **Hamiltonian-diagonal preconditioner (`precond`):** Instead of a pure kinetic preconditioner, LOBPCG preconditions residuals with
 
     $$K(\mathbf{G}) = \frac{1}{\eta + \frac{1}{2}\left(d + \sqrt{d^2 + \eta^2}\right)}, \qquad d = T\left(1 + \langle v_\tau \rangle\right) + \langle V_{\text{eff}} \rangle - \varepsilon_n,$$
 
     with `precond_eta=0.3` Ha. Mode `precond=1` *(default)* applies the diagonal preconditioner once occupations are known and non-fractional (and automatically on smeared cells containing $d$- or $f$-block species, where localized shells benefit from it—cutting $H$ applications on bcc Fe$_2$ from 10,368 to 8,064 and fcc Ni from 20,592 to 14,664), while keeping kinetic preconditioning on cold first steps and $sp$ metals such as Li$_{54}$. Set `precond=0` for pure kinetic or `precond=2` for diagonal preconditioning on every solve.
-- **Shrinking search block (`shrink`, default `1`):** In the double-precision tail (`shrink=1`), LOBPCG searches only along bands whose weighted residual still exceeds one-fifth of the target (plus two buffer bands above the occupied set), saving 2–5% on 64-atom cells and 12% on Si$_{216}$. Setting `shrink=2` also shrinks the FP32 phase, which usually costs extra SCF steps because empty-band directions contribute to the early density.
+- **Shrinking search block (`shrink`, default `1`) & combined search reductions (`af11c76`):** In the double-precision tail (`shrink=1`), LOBPCG searches only along bands whose weighted residual still exceeds one-fifth of the target (plus two buffer bands above the occupied set), saving 2–5% on 64-atom cells and 12% on Si$_{216}$. Setting `shrink=2` also shrinks the FP32 phase, which usually costs extra SCF steps because empty-band directions contribute to the early density. Both `Lobpcg` and `LobpcgMixed` decide convergence and the next active search width from the same per-band residual norms via `LobpcgSearch`, reducing the maximum residual and widest active channel together across multi-GPU ranks in a single reduction, reusing already-computed norm lengths, and deferring search-index padding (`selected`) until the solver actually continues to another iteration.
 - **Search-metric whitening and conjugate reuse:** `search_metric=2` (FP32) and `tail_metric=1` (FP64 tail) whiten $[W, P]$ inside the small Rayleigh–Ritz problem instead of orthonormalizing tall blocks (falling back to tall orthonormalization when ill-conditioned). `conj_reuse=1` forms the updated $X$ as $X c_X + P_{\text{new}}$ rather than multiplying all three blocks separately.
 
 ### Two-block Davidson (`"davidson"`)
@@ -73,7 +73,7 @@ LoupDFT automatically selects one of four charge-preconditioning regimes based o
 | **Dielectric model** | Insulating slabs/wires next to vacuum: fixed occupations, $G_{\min} < 0.45\,\text{Bohr}^{-1}$, vacuum $\ge 2\%$, material spans $\ge 1$ axis | GMRES solve of $(1 - \chi_0^{\text{diel}} v_c) y = R$ with localized Resta kernel | `0.9` |
 | **LDOS screening** | Elongated metals / metal slabs: smearing active, $G_{\min} < 0.6\,\text{Bohr}^{-1}$ | GMRES solve of $(1 - \chi_0^{\text{LDOS}} v_c) y = R$ | `0.6` (or `0.9` if combined with dielectric) |
 
-After every `s.scf()`, the returned dictionary reports the resolved choices: `res["mix_kerker_q0"]`, `res["mix_alpha"]`, `res["mix_diel_local"]` (`-1` off, `0` uniform, `1` local), and `res["mix_diel_eps"]`.
+After every `s.scf()`, the returned dictionary reports the resolved choices: `res["mix_kerker_q0"]`, `res["mix_alpha"]`, `res["mix_diel_local"]` (`-1` off, `0` uniform, `1` local), and `res["mix_diel_eps"]`. When 2D Coulomb truncation (`coulomb_truncation="2d"`) is enabled on a slab, the dielectric and LDOS GMRES screening operators automatically use the truncated 2D Coulomb kernel $(4\pi/G^2)\,f_{2\mathrm{D}}(\mathbf{G})$.
 
 #### Dielectric model for insulators next to vacuum
 
@@ -126,6 +126,32 @@ Because the best guess depends on the material, `start_guess=0` remains the defa
 ## Precision & eigensolver schedule parameters
 
 In mixed precision (`precision="mixed"`, default), LoupDFT runs `Lobpcg<float>` until the density error drops below `fp32_until` or stalls, then promotes wavefunctions to `LobpcgMixed` (FP64 $X, HX$; FP32 search directions $W, P$). Between solves of a norm-conserving cell without Hubbard U, `LobpcgMixed` updates $HX$ incrementally in FP32 from $V_{\text{new}} - V_{\text{old}}$ and recomputes $HX$ in full FP64 whenever the residual drops by $100\times$.
+
+On Ampere and newer NVIDIA GPUs, a large cold start can use TF32 inputs
+and FP32 accumulation for tall orbital products in the first three SCF
+steps, only while the requested eigensolver tolerance is at least `1e-3`.
+This applies to unsmeared, spin-unpolarized norm-conserving systems
+without Hubbard U or CUDA graphs, with at least 256 bands per GPU, or
+at least 128 bands per GPU and four k-points across all ranks. K-point
+splits keep the full band count. The predictor does not apply to
+restarts. The next eigensolve rebuilds the Hamiltonian images; the
+convergence tolerances and final precision do not change. Iteration
+counts can change. Set `LOUPDFT_PW_TF32=0` to disable this predictor
+without disabling mixed precision.
+
+For a cold, unsmeared, spin-unpolarized real $\Gamma$ calculation with
+at least 128 bands, the default mixed LOBPCG schedule can combine the
+rotation within the existing orbitals with the first expanded solve
+when updating the potential in the high-accuracy phase. In that phase,
+search directions below half the residual target can be omitted.
+The single-precision phase is unchanged. All orbitals remain in
+the projected problem, two empty levels are protected when available,
+and the solver rechecks the full weighted residual after rotation.
+This requires `shrink=1`, norm-conserving data, no Hubbard U and no CUDA
+graphs. Restarts and repeated SCF steps keep the ordinary schedule.
+`LOUPDFT_PW_COMPACT_RITZ=0` disables the change; `1` also enables it
+for smaller eligible blocks. With `profile=1`, `Ritz order N` reports
+the number and time of projected solves of order `N`.
 
 | Parameter | Scope | Default | Description |
 | --- | --- | --- | --- |

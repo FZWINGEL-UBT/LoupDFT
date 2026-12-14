@@ -5559,6 +5559,255 @@ in iteration time. On four cards the builds agreed exactly on energies,
 iteration counts and Hamiltonian applications. Cross-count deviations
 were at most 3.06e-11 Ha. The 10 k points still split 2 / 3 / 2 / 3.
 
+### 15.46. Periodic SCF with split bands: Si216 at Γ (13 Dec 2026)
+
+The default band split now overlaps gathering the rotated orbitals with
+rotating their Hamiltonian images on NCCL/RCCL. For wide search blocks,
+each rank also keeps its columns through both projection passes. This
+saves two reductions and an intermediate gather. The passes and
+convergence tolerances are unchanged; summation order can change.
+`gpu_split_rows=0` disables both optimisations. No change to k-point
+ownership or the replicated dense eigensolves.
+
+`tools/mgpu_bench.py` case `si216_gamma`, 518 bands, 15 Ha, SCF
+1e-9 Ha / 1e-7 density, A100-SXM4-80GB, NCCL. Seconds to convergence;
+parentheses include construction and close. A = `66be54f`, P = paired
+rotations only, B = both changes including pairing the search-block
+inverse products. Same process, devices released between calls, medians
+of four per build (ABBA then BAAB on two, APBBPA then BPAAPB on four).
+One GPU is a single B reference. Profiles excluded from timing.
+
+| GPUs | A | P | B | B SCF speedup vs 1 GPU |
+|---:|---:|---:|---:|---:|
+| 1 | — | — | 5.030 (5.362) | 1.00× |
+| 2 | 3.351 (3.620) | — | 3.326 (3.589) | 1.51× |
+| 4 | 2.603 (2.942) | 2.584 (2.904) | 2.543 (2.868) | 1.98× |
+
+Four GPUs: 2.3% less SCF time, 2.5% less total time, both orders faster.
+All took 12 iterations (19,500 / 19,500 / 19,496 Hamiltonian applications).
+On two GPUs the total-time comparison changed sign with order and the
+trajectory changed from 12 steps to 11; no reliable wall-time gain there.
+Energies differed by at most 6.64e-11 Ha from one GPU and 8.09e-11 Ha
+between builds at the same count. Displaced Si8 with 23 bands, real and
+complex Γ, agreed with single GPU within 1.88e-10 Ha/Bohr in forces and
+7.91e-15 Ha/Bohr³ in stress. The four-GPU B profile recorded 118 paired
+gathers and 31 column-local double projections. Dense eigensolves still
+took 0.694 s of 2.559 s; the overlapping profile scopes are not additive.
+
+### 15.47. Large periodic cold starts on one and several GPUs (13 Dec 2026)
+
+Large mixed-precision, norm-conserving cold starts now allow TF32 tall
+matrix products in the first three loose eigensolves on CUDA (SM 80+).
+The test uses the global k-point count: 256+ bands per GPU, or 128+ at
+four or more k-points. No smearing, spin polarisation, Hubbard U, CUDA
+graphs or warm starts. The predictor stops at eigensolver tolerances
+below 1e-3 or a residual above 0.1. The next solve reorthogonalises and
+reapplies H. The convergence tail, stopping tests and final Hamiltonian
+check retain their precision. Set `LOUPDFT_PW_TF32=0` to opt out.
+
+The mixed tail accumulates each block rotation and the corrections before
+storing the result. Complex Ritz problems of orders 256–512 switch from
+serial divide-and-conquer to a batched solve at four matrices, not seven.
+If the balanced band layout leaves a remainder on only the last rank,
+gather the equal prefix in place and broadcast just the remainder.
+
+Rejected: solving large complex Ritz problems in FP32 instead of promoting
+them took 7.19 vs 6.28 s for Si64 with ten k-points (59,630 vs 53,780 H
+applications). Early TF32 products in small Γ cells could cost an extra
+step; displaced Si64 was up to 8% slower. Neither change is enabled.
+For 518 bands on four cards, forcing a 129/129/129/131 split to create
+an equal prefix gave a 1.24e-10 Ha cross-count spread even without the
+predictor on that narrow panel. Keep the 129/130/129/130 split.
+
+`tools/mgpu_bench.py` silicon cells, 15 Ha, 1e-9 Ha / 1e-7 density,
+A100-SXM4-80GB. A = `a47fefe`. Medians in seconds for SCF (including
+construction and close in parentheses), ABBA then BAAB within a process,
+releasing devices between calls. Profiles excluded. The one-card job
+also ran both cells with two additional seeds: Γ saved 6–8%, the ten
+irreducible k-points saved 14–21% on those starts (single pairs, not
+medians). The number of Hamiltonian applications sometimes increased.
+
+| Cell | GPUs | A | B | SCF time saved | Iterations |
+|---|---:|---:|---:|---:|---:|
+| si216_gamma | 1 | 4.916 (5.074) | 3.813 (3.975) | 22.4% | 11 → 11 |
+| si216_gamma | 2 | 3.429 (3.650) | 2.646 (2.844) | 22.8% | 11 → 10 |
+| si216_gamma | 4 | 2.734 (3.244) | 2.631 (3.120) | 3.8% | 12 → 12 |
+| si64_k | 1 | 6.343 (6.641) | 5.109 (5.438) | 19.5% | 10 → 9 |
+| si64_k | 2 | 5.193 (5.401) | 4.063 (4.308) | 21.8% | 10 → 9 |
+| si64_k | 4 | 3.883 (4.294) | 3.204 (3.558) | 17.5% | 10 → 10 |
+
+The four-card Γ row was retimed after narrowing the predictor and
+restoring the balanced layout. The other rows are paired timings of the
+same paths before that last change. Different allocations, not a single
+scaling sweep. In the final one/two/four-card profile sweep the maximum
+energy spreads were 6.78e-11 Ha (Γ) and 2.94e-11 Ha (ten k-points),
+within the 1e-10 Ha gate. SCF step counts matched the paired runs;
+Hamiltonian counts on the ten-k-point mesh changed from 52,300 / 55,510
+to 52,380 / 53,940 on two / four cards. On displaced Si8 with 25 bands
+(real and complex Γ, 6/6/6/7), four cards agreed with one to 9.45e-11
+Ha/Bohr in forces and 7.32e-15 Ha/Bohr³ in stress.
+
+Four cards give little additional Γ speed over two here. The four-card
+Γ profile still spends 0.696 s in replicated dense eigensolves, 0.447 s
+in split Gram products and 0.360 s in split rotations out of 2.696 s.
+The two-card run takes two fewer SCF steps.
+
+In tighter Si64 checks (1e-12 Ha / 1e-10 density), displaced Γ with
+258 bands, PBE and r²SCAN, and five-k-point PBE with and without
+displacements, including four logical ranks, gave maximum differences of
+2.67e-11 Ha in energy, 1.56e-11 Ha in occupied levels, 2.63e-10 Ha/Bohr
+in forces and 2.99e-14 Ha/Bohr³ in stress against the predictor-off
+single-rank reference. At 1e-8 density tolerance, small ideal Si64 Γ on
+two logical ranks differed from one by 1.24e-8 Ha/Bohr in forces on both
+A and B; A and B agreed exactly at fixed rank count.
+
+### 15.48. Distributing LOBPCG projected solves and reusing owned images (13 Dec 2026)
+
+When a band team shares a k-point, one rank solves each spin channel
+of a projected problem. This preserves a common basis at degeneracies.
+A two-spin cell can use two eigensolvers concurrently; a single matrix
+is not split. Independent k-point pools still diagonalize locally.
+Only the retained vectors and required eigenvalues are exchanged, in
+one collective. A real problem of order 3b retaining b bands sends 3b²
+real coefficients, not a 9b² complex matrix. The mixed tail only needs
+vectors; eigenvalues elsewhere are still transferred in FP64.
+
+With full-width conjugate reuse, only the owning rank needs the image
+of its new search directions for the next projection. Instead of gathering
+two tall images just to add them, add locally and gather the result while
+updating X. The projection restores the full image before the Gram
+products. Shrinking, locked columns and generalized eigenproblems retain
+the regular gathers.
+
+A = `94fffea`, B = shared solves and merged images. Physical A100-SXM4-80GB,
+NCCL, same-process ABBA then BAAB, device cache released after each
+call. Median SCF seconds (including setup and close in parentheses),
+1e-9 Ha / 1e-7 density. The spin case is Si64 Γ, 10 Ha, 153 bands,
+two spins, Gaussian width 0.01 Ha. The Si216 Γ case is unchanged from
+§15.47. Profiles and single-card references excluded from timings.
+
+| Cell | GPUs | A | B | Time saved | Steps A/B | H applications A/B |
+|---|---:|---:|---:|---:|---:|---:|
+| si216_gamma | 4 | 2.679 (3.257) | 2.636 (3.142) | 1.6% | 12 / 12 | 19496 / 19496 |
+| si216_gamma | 2 | 2.627 (2.872) | 2.566 (2.802) | 2.3% | 10 / 10 | 17146 / 17146 |
+| spin | 2 | 1.132 (1.341) | 1.031 (1.211) | 8.9% | 11 / 11 | 12546 / 12546 |
+
+Both orders favored B on all three comparisons. At fixed card count A
+and B agreed exactly on energies, final residuals and work counts. Si216 Γ on four cards
+shared 44 projected solves and saved 17 full image gathers. Its dense
+solves still took 0.702 s on the root (0.708 s before); avoiding duplicate
+work does not remove this latency. On two cards, Si64 spin dense time
+fell from 0.368 to 0.213 s. Profile sections overlap. Two cards remain
+faster than four for Si216 in this allocation.
+
+Maximum B energy spreads including a single-card reference: 6.78e-11 Ha
+for Si216 and 1.60e-11 Ha for Si64 spin. Displaced Si8 with 23 bands,
+real and complex Γ, one and two spins: the four-rank B vs single A
+check gave at most 6.43e-11 Ha/Bohr force and 8.05e-15 Ha/Bohr³ stress
+differences. On three logical ranks, a separate odd-width spin test covers
+the recipient that owns no eigensolve.
+
+### 15.49. A distributed single-spin Ritz matrix and grouped search projections (13 Dec 2026)
+
+The band team can split one matrix in addition to the per-spin owner
+scheme of §15.48. Set `LOUPDFT_MG_RITZ_MIN` to the minimum matrix order.
+This uses NVIDIA's optional [cuSOLVERMg Syevd](https://docs.nvidia.com/cuda/cusolver/index.html#cusolvermgsyevd-deprecated)
+(single process, 1×G block-cyclic grid; deprecated by NVIDIA). Each rank
+extracts its local lower-triangle tiles from the existing upper triangle.
+Only retained columns are exchanged, without tile padding. A grid is reused
+across precision changes. Work arrays are local to the owning GPU. Two
+spins stay concurrent, and k-slices never join a dense team.
+
+The §15.42 transfer-stream pipeline did not pay: on Si216 Γ (2/4 cards)
+SCF time changed by −0.1%/+1.0%, on Si64 spin (two cards) by +0.6%.
+Dropped that version. Instead use the NMR field-packing approach for the
+independent projections of the search metric and Rayleigh–Ritz blocks,
+including the mixed tail. Each GEMM writes into a common buffer, with one
+sum per group instead of up to six. If space is tight on any rank, use
+individual sums. Byte count unchanged; summation order can change.
+
+Matched A100 SXM4 80 GB periodic SCF, same systems and gates as §15.48.
+A = b542a950ac, B = grouped sums, owner dense solves. ABBA then BAAB,
+median SCF (setup through return in parentheses), seconds. Profiles excluded.
+
+| System | GPUs | A | B | SCF saved | Steps A/B | H applications A/B |
+|---|---:|---:|---:|---:|---:|---:|
+| si216_gamma | 4 | 2.557 (2.947) | 2.565 (2.972) | -0.3% | 12 / 12 | 19496 / 19496 |
+| spin | 2 | 0.924 (1.024) | 0.919 (1.017) | 0.6% | 11 / 11 | 12546 / 12546 |
+
+Si216 Γ made 166 Gram reductions (116 individual + 50 grouped), down
+from 275. Si64 spin made 204 (151 + 53), down from 328. Neither case
+shows a consistent wall-time change in both orders. Count savings are
+not byte savings. Single-card B references: 4.211 s and 1.577 s. Two-card
+Si216 Γ B, one reference: 2.525 s. Maximum energy spreads including
+one card: 9.721e-11 Ha on Si216 and 1.60e-11 Ha on Si64 spin.
+
+**Distributed dense screen (not a speedup).** With a 1024 cutoff,
+Si216 Γ took 10.888 s in one four-card profile. The 26 distributed
+solves alone took 8.757 s. The two-card screen reached its time cap;
+rerunning only that case on two A100s with the same binary took 9.564 s
+SCF (24 solves, 6.748 s). Both converged in 11 steps, with final
+orthogonality errors below 8e-15, inside the above energy spread. No
+paired timings on this rejected path. Leave it **off** by default.
+The mixed predictor follows the host LAPACK small-problem promotion to
+double even on the distributed backend. Real and complex 15-band SiO
+passed the same two-card gates, including the step-count check;
+23-band displaced Si8 on four cards vs one stayed within 2.1e-10
+Ha/Bohr on forces and 1e-14 Ha/Bohr³ on stress across the screens.
+
+### 15.50. Fewer warm projected eigensolves in the mixed tail (14 Dec 2026)
+
+Cold mixed real Γ, one spin, no smearing, overlap, Hubbard U or graphs,
+`shrink=1`, 128 bands or more. After a local potential update, subtract
+the in-block rotation from the residual before preconditioning and carry
+the full XᴴHX into the first expanded problem. An apparent convergence
+or rounding-floor exit before expansion first rotates, sorts and retests
+the block. Keep the usual opening rotation on a full image refresh.
+Search weighted residuals above half the target plus two guard bands;
+all X columns and the original convergence test remain. No extra wave
+buffers. Peak order still 3 nb. `LOUPDFT_PW_COMPACT_RITZ=0` selects
+the preceding schedule; `1` permits small eligible blocks. `profile=1`
+reports counts by order; Σ order³ is a work proxy, not a time estimate.
+
+Rejected: compacting the loose single-precision phase as well. On Si216
+four A100s saw 44 → 39 solves (mean expanded order 1290 → 1220) but
+only 0.9% lower SCF time; two A100s took 12 instead of 10 iterations,
+2.594 → 3.071 s. Keep the entire predictor unchanged.
+
+Single GPU and logical ranks, no timing. Mean orders cover only expanded
+problems. SCF tolerances 1e-9 Ha / 1e-7. Same number of SCF steps and
+expanded solves in each pair, |ΔE| ≤ 8.15e-11 Ha.
+
+| Cell / bands | Ranks | Ritz calls | Mean expanded order | Reduction in Σ order³ | H applications |
+|---|---:|---:|---:|---:|---:|
+| Si64 / 153 | 1 | 47 → 42 | 382 → 376 | 5.4% | 6245 → 6137 |
+| Si64 / 153 | 2 | 47 → 42 | 383 → 376 | 5.2% | 6249 → 6145 |
+| Si64 / 258 | 3 | 32 → 28 | 585 → 581 | 2.3% | 6474 → 6434 |
+| Si216 / 518 | 1 | 43 → 39 | 1316 → 1301 | 3.4% | 19676 → 19444 |
+
+A100-SXM4-80GB, NCCL band split, Si216 Γ (518 bands, 15 Ha), versus
+`45a99ab`. Cold ABBA + BAAB per GPU count, four unprofiled samples per
+build, median SCF seconds (setup and teardown included in parentheses).
+Profiled separately: disabling the schedule in the new binary reproduced
+the old energy and application count exactly on both splits.
+
+| GPUs | Old s | New s | SCF saving | SCF steps | Ritz calls | Mean expanded order | Shared Ritz s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 2 | 2.536 (2.722) | 2.366 (2.557) | 6.7% | 10 → 10 | 38 → 34 | 1304 → 1266 | 0.606 → 0.560 |
+| 4 | 2.586 (3.043) | 2.448 (2.861) | 5.3% | 12 → 12 | 44 → 39 | 1290 → 1277 | 0.691 → 0.650 |
+
+The expanded counts stayed 27 and 31. Σ order³ fell by 7.9% and 3.5%.
+Single reference samples: 4.163 → 3.311 s (11 → 10 SCF steps); not a
+paired speed estimate. Two GPUs still beat four here. Unchanged 1e-10 Ha
+one-to-many gate: worst differences 9.73e-11 Ha or less for the old build
+and 9.44e-11 Ha or less for the new build. An additional old-vs-new
+comparison on **two** GPUs failed that bound at benchmark convergence
+(1.069e-10 Ha); at matched tight SCF thresholds 1e-12 Ha / 1e-10 the
+difference fell to 4.70e-11 Ha (16 steps each, rebuilt residuals 1.23e-10
+and 6.54e-11). Displaced Si8, one old versus four new GPUs, tight SCF:
+|ΔE| < 1.5e-14 Ha, max occupied-level, force and stress differences
+below 1.3e-11, 1.9e-10 and 1.4e-14 respectively in atomic units.
+
 ## 16. Analytic nuclear gradients and geometry optimisation, native Gaussian engine (11 Dec 2026, branch `gto-grad`)
 
 Goal: optimise a molecule at the NMR level (PBE0/pcSseg-2, def2-universal-jkfit, grid level 3; also HF, LDA,

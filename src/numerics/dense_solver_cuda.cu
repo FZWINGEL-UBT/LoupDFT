@@ -229,9 +229,9 @@ void heev_complex_chunk(Device& dev, c64* a, int n, double* w, int batch) {
   cusolverDnParams_t params = nullptr;
   LDFT_LIB("cuSOLVER", cusolverDnCreateParams(&params));
   std::size_t wdev = 0, whost = 0;
-  // Divide-and-conquer (cusolverDnXsyevd) beats Jacobi (cusolverDnXsyevBatched) for n >= 256 (or single matrix)
-  // AND scales linearly with batch across k-point pools on multi-GPU.
-  const bool use_dc = batch == 1 || (n >= 256 && batch <= 6);
+  // At orders 256-512 on A100, the batched Hermitian solver wins
+  // with four or more matrices (e.g. five k-points per rank).
+  const bool use_dc = batch == 1 || (n >= 256 && batch <= (n <= 512 ? 3 : 6));
   int status = use_dc
                    ? cusolverDnXsyevd_bufferSize(dev.solver(), params, CUSOLVER_EIG_MODE_VECTOR, CUBLAS_FILL_MODE_UPPER,
                                                  n, CUDA_C_64F, a, n, CUDA_R_64F, w, CUDA_C_64F, &wdev, &whost)

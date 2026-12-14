@@ -52,6 +52,31 @@ def test_the_search_directions_change_the_path_not_the_result(name):
         assert r["iterations"] <= r0["iterations"] + 4, (precond, r["iterations"], r0["iterations"])
 
 
+def test_loose_products_leave_the_converged_state_unchanged(monkeypatch):
+    # A non-symmetric cell and a five-matrix Hermitian batch. Include the
+    # derivatives: equal energies alone can hide a poor orbital residual.
+    from tools.mgpu_bench import si_cubic
+
+    st = si_cubic(2)
+    st["frac"][0, 0] += 0.003
+    kpts = [[0, 0, 0], [.25, 0, 0], [0, .25, 0], [0, 0, .25], [.5, .5, .5]]
+
+    def solve(enabled):
+        monkeypatch.setenv("LOUPDFT_PW_TF32", str(enabled))
+        with System(**st, ecut=8., symmetry=False, kpts=kpts, xc="pbe") as s:
+            r = s.scf(**TIGHT)
+            assert r["converged"] and r["final_residual"] < 1e-8
+            return r, s.forces_and_stress()
+
+    ref, f0 = solve(0)
+    r, f = solve(1)
+    assert abs(r["energy"] - ref["energy"]) < 1e-10
+    occupied = ref["occupations"] > 1e-8
+    assert np.abs(r["eigenvalues"][occupied] - ref["eigenvalues"][occupied]).max() < 1e-8
+    assert np.abs(f["forces"] - f0["forces"]).max() < 1e-8
+    assert np.abs(f["stress"] - f0["stress"]).max() < 1e-9
+
+
 def test_the_hamiltonian_diagonal_saves_applications_on_an_ionic_crystal():
     st, kw = cases()["lif_r2scan_kpoints"]
     scf = dict(scf_etol=1e-9, scf_rtol=1e-7)
@@ -99,6 +124,27 @@ def test_empty_bands_beyond_the_first_two_are_not_searched_along():
             counts[shrink] = (r["h_applications"], r["energy"])
     assert counts[1][0] < 0.95 * counts[0][0], counts
     assert abs(counts[1][1] - counts[0][1]) < 5e-9
+
+
+@pytest.mark.parametrize("gpus", ["0", "0,0,0"])
+def test_compact_ritz_keeps_the_occupied_solution(monkeypatch, gpus):
+    # Odd retained width, many empty states. Shrinking W/P must not drop
+    # levels from X, or accept an unrotated block at a warm SCF step.
+    st = util.triclinic_sio()
+    out = []
+    for mode in ("0", "1"):
+        monkeypatch.setenv("LOUPDFT_PW_COMPACT_RITZ", mode)
+        with System(ecut=12.0, xc="pbe", nbands=23, gpus=gpus, gpu_split_rows=2, **st) as s:
+            r = s.scf(**TIGHT)
+            assert r["converged"] and r["final_orthonormality"] < 1e-9
+            assert np.all(np.diff(r["eigenvalues"], axis=-1) >= -1e-9)
+            out.append((r, s.forces_and_stress()))
+    (ref, f0), (r, f) = out
+    assert abs(ref["energy"] - r["energy"]) < 1e-10
+    occupied = ref["occupations"] > 1e-8
+    assert np.max(np.abs((ref["eigenvalues"] - r["eigenvalues"])[occupied])) < 1e-8
+    assert np.max(np.abs(f0["forces"] - f["forces"])) < 1e-8
+    assert np.max(np.abs(f0["stress"] - f["stress"])) < 1e-9
 
 
 @pytest.mark.parametrize("case", ["gamma_real", "one_kpoint", "double"])
