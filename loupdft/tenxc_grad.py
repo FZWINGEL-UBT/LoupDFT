@@ -1189,6 +1189,11 @@ def nuc_grad_correlated(
 ):
     """Tier-2 exact analytic nuclear gradient (natm, 3) Ha/Bohr of full correlated TenXC (RKS or UKS)."""
     _validate_uncompressed(tx)
+    if getattr(tx, "used_thc", False):
+        raise NotImplementedError(
+            "Analytic correlated nuclear gradient is not yet implemented for AO-LS-THC correlation "
+            "(used_thc=True); re-run with LOUPDFT_TENXC_THC=0 to avoid differentiating a mismatched RI-DF PES"
+        )
     if tx.mol.nelectron == 1:
         raise NotImplementedError("Correlated analytic nuclear gradient on 1-electron systems: use nuc_grad_scf() or UKS")
     if abs(float(tx.a_lr_scf) - 1.0) > 1e-12:

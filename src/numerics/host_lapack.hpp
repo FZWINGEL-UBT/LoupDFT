@@ -7,6 +7,7 @@
 // Without a library every caller keeps its GPU path. All state is process-wide.
 
 #include <complex>
+#include <cstdint>
 #include <string>
 
 namespace ldft::host_lapack {
@@ -15,6 +16,8 @@ namespace ldft::host_lapack {
 void set_library(const std::string& path);
 // path of the library in use ("" when none could be opened)
 std::string library();
+// True when a host LAPACK shared library is loaded and ready for direct calls.
+bool available();
 // Largest order solved on the host (0 = never) and largest batch: many small matrices (k-points) are the
 // batched GPU solvers' case (measured on an RTX 4000 Ada, PLAN.md: up to 192 rows and 4 matrices gain, 16 and
 // 29 small ones lose). BLAS threads for matrices of 128 rows or more (smaller ones always take one).
@@ -28,6 +31,11 @@ bool use(int n, int batch);
 // Return LAPACK's info (0 = success).
 int syevd(int n, double* a, double* w);
 int heevd(int n, std::complex<double>* a, double* w);
+// Parallel OpenMP batched eigensolver on the host (runs 1-thread LAPACK per OpenMP worker for batch > 1,
+// or multi-threaded LAPACK for batch == 1 and n >= 256). Returns -1 if no host LAPACK library is available,
+// 0 on success, or the first nonzero LAPACK info.
+int syevd_batch(int n, int batch, double* a, std::int64_t stride_a, double* w, std::int64_t stride_w);
+int heevd_batch(int n, int batch, std::complex<double>* a, std::int64_t stride_a, double* w, std::int64_t stride_w);
 // Cholesky factor R (A = R^H R) into the upper triangle of a (lower triangle untouched).
 int potrf(int n, std::complex<double>* a);
 // The same, and R^-1 into the upper triangle of inv (lower triangle zeroed). Return 0, or LAPACK's info of the

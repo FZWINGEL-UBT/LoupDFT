@@ -783,8 +783,8 @@ void GtoDf::cartesian_blocks(const char* what, i64 workspace, F&& fn) {
   double* scr = workspace ? ar.alloc<double>(workspace * cmax) : nullptr;
   TripleBlocks triples(dev_, orb_h_, aux_h_, pairs_, kSmallL, false);
   Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(triples.np) * max_block_shells(cmax));
-  const auto cache = !direct_ && omega_ == 0.0 ? triples.products(dev_, orb_.shells, orb_.exps, orb_.coefs)
-                                              : ProductCache{};
+  const auto cache = !direct_ ? triples.products(dev_, orb_.shells, orb_.exps, orb_.coefs)
+                              : ProductCache{};
   int s0 = 0, p0 = 0;
   while (s0 < aux_.nshell) {
     const int c0 = aux_h_.shells[s0].cart;
@@ -831,7 +831,7 @@ void GtoDf::build(const double* w, int naux_eff) {
   naux_eff_ = nau;
   b32_.release();
   auto& ar = dev_.arena();
-  const bool resident = !direct_ && nau == nau_raw && (ndev_req_ < 0 || ndev_req_ >= nau);
+  const bool resident = !direct_ && (ndev_req_ < 0 || ndev_req_ >= nau);
   const auto rows = resident ? fit_rows(orb_h_, pairs_, orb_.ncart, nau) : std::vector<int>{};
   npair_ = rows.empty() ? npair() : static_cast<int>(rows.size());
   // LOUPDFT_GTO_UNPACK_MB: the block budget (tests: several blocks on small molecules)
@@ -892,8 +892,10 @@ void GtoDf::build(const double* w, int naux_eff) {
     // into the compact npair x nau_eff tensor without ever allocating npair x nau_raw!
     if (nd_ > 0) dev_.zero(b_, static_cast<std::size_t>(np) * nd_ * sizeof(double));
     if (nd_ < nau) std::fill_n(bh_, static_cast<std::size_t>(np) * (nau - nd_), 0.0);
+    ArenaScope packing(ar);
+    const int* active = upload_fit_rows(dev_, ns, rows, row_index_);
     cartesian_blocks("build", np, [&](int p0, int pb, int c0, int, const double* x, double* bp) {
-      pack_3c(dev_, orb_, aux_, p0, pb, c0, x, bp);
+      pack_3c(dev_, orb_, aux_, p0, pb, c0, x, bp, active, npair_);
       if (nd_ > 0)
         gemm(dev_, 'N', 'N', static_cast<int>(np), nd_, pb, 1.0, bp, static_cast<int>(np), w_ + p0, nau_raw, 1.0, b_,
              static_cast<int>(np));
@@ -1580,7 +1582,7 @@ void GtoDf::giao_jk(const double* co, int nocc, const double* d, const std::vect
   const int nraw = orb_.nshell;
   TripleBlocks triples(dev_, orb_h_, aux_h_, pairs_, kSmallLR, giao_skip);
   Triple* d_tr = ar.alloc<Triple>(static_cast<i64>(triples.np) * max_block_shells(cmax));
-  const auto cache = omega_ == 0.0 ? triples.products(dev_, orb_.shells, orb_.exps, orb_.coefs) : ProductCache{};
+  const auto cache = triples.products(dev_, orb_.shells, orb_.exps, orb_.coefs);
   int s0 = 0;
   while (s0 < aux_.nshell) {
     const int c0 = aux_h_.shells[s0].cart;
@@ -1652,7 +1654,7 @@ void GtoDf::giao_mo_tensor(const double* cl, int nL, const double* cr, int nR, c
   const int nraw = orb_.nshell;
   TripleBlocks triples(dev_, orb_h_, aux_h_, pairs_, kSmallLR, giao_skip);
   Triple* d_tr = ar.alloc<Triple>(std::max<i64>(1, static_cast<i64>(triples.np) * max_block_shells(cmax)));
-  const auto cache = omega_ == 0.0 ? triples.products(dev_, orb_.shells, orb_.exps, orb_.coefs) : ProductCache{};
+  const auto cache = triples.products(dev_, orb_.shells, orb_.exps, orb_.coefs);
   int s0 = 0;
   while (s0 < aux_.nshell) {
     const int c0 = aux_h_.shells[s0].cart;
@@ -2052,7 +2054,7 @@ void GtoDf::giao_k_mat(const double* dm, const std::vector<double>& centres, dou
 
   const int nraw = orb_.nshell;
   TripleBlocks triples(dev_, orb_h_, aux_h_, pairs_, kSmallLR, giao_skip);
-  const auto cache = omega_ == 0.0 ? triples.products(dev_, orb_.shells, orb_.exps, orb_.coefs) : ProductCache{};
+  const auto cache = triples.products(dev_, orb_.shells, orb_.exps, orb_.coefs);
 
   for (int c0_col = 0; c0_col < ns; c0_col += nc) {
     const int len = std::min(nc, ns - c0_col);
@@ -2336,7 +2338,7 @@ void GtoDf::gamma_lagrangian_nmr(const double* co, int nocc, const double* co_ac
     const int nraw = orb_.nshell;
     TripleBlocks triples(dev_, orb_h_, aux_h_, pairs_, kSmallLR, giao_skip);
     Triple* d_tr = ar.alloc<Triple>(std::max<i64>(1, static_cast<i64>(triples.np) * max_block_shells(cmax)));
-    const auto cache = omega_ == 0.0 ? triples.products(dev_, orb_.shells, orb_.exps, orb_.coefs) : ProductCache{};
+    const auto cache = triples.products(dev_, orb_.shells, orb_.exps, orb_.coefs);
 
     int s0 = 0;
     while (s0 < aux_.nshell) {

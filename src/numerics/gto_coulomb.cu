@@ -1395,53 +1395,98 @@ int order_small_first(std::vector<Triple>& triples, const std::vector<Shell>& sh
   return static_cast<int>(it - triples.begin());
 }
 
+template <int kMode>
+static void launch_coulomb_3c_mode(Device& dev, const Shell* shells, const double* exps, const double* coefs,
+                                   const double* rys, const Triple* triples, int ntriples, const Outs& o, i64 sa,
+                                   i64 sb, i64 sc, bool mirror_ab, int nsmall, double omega2, bool compact,
+                                   ProductCache cache) {
+  if (nsmall > 0) {
+    const int nb = (nsmall + 127) / 128;
+    if (cache.offsets)
+      coulomb_3c_small_kernel<false, kSmallL, kMode><<<nb, 128, 0, dev.stream()>>>(
+          shells, exps, coefs, rys, triples, nsmall, CachedOuts{o, cache.offsets, cache.small}, sa, sb, sc, mirror_ab,
+          omega2);
+    else
+      coulomb_3c_small_kernel<false, kSmallL, kMode><<<nb, 128, 0, dev.stream()>>>(
+          shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc, mirror_ab, omega2);
+    LDFT_CUDA(gpuGetLastError());
+  }
+  const int rest = ntriples - nsmall;
+  if (rest <= 0) return;
+  const int blocks = (rest + kWarps - 1) / kWarps;
+  if constexpr (kMode == 0) {
+    if (!sb && !mirror_ab) {  // zero B stride: one component, as in (P 1 | Q)
+      coulomb_3c_kernel<false, 0, 0, true><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+          shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, false, 0.0);
+      LDFT_CUDA(gpuGetLastError());
+      return;
+    }
+  }
+  if (cache.offsets && compact)
+    coulomb_3c_kernel<false, kMode, 7><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, CachedOuts{o, cache.offsets, cache.warp}, sa, sb, sc,
+        mirror_ab, omega2);
+  else if (compact && dev.fp64_ratio() >= 16)
+    coulomb_3c_kernel<false, kMode, 7><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, omega2);
+  else if (compact)
+    coulomb_3c_kernel<false, kMode, 4><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, omega2);
+  else
+    coulomb_3c_kernel<false, kMode><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, omega2);
+  LDFT_CUDA(gpuGetLastError());
+}
+
 void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                 const Triple* triples, int ntriples, double* out, i64 sa, i64 sb, i64 sc, bool mirror_ab,
                 int nsmall, double omega, bool compact, ProductCache cache) {
   if (ntriples <= 0) return;
   Outs o{{out, nullptr, nullptr}};
   const double omega2 = omega * omega;
+  if (omega > 0.0)
+    launch_coulomb_3c_mode<1>(dev, shells, exps, coefs, rys, triples, ntriples, o, sa, sb, sc, mirror_ab, nsmall,
+                              omega2, compact, cache);
+  else if (omega < 0.0)
+    launch_coulomb_3c_mode<2>(dev, shells, exps, coefs, rys, triples, ntriples, o, sa, sb, sc, mirror_ab, nsmall,
+                              omega2, compact, cache);
+  else
+    launch_coulomb_3c_mode<0>(dev, shells, exps, coefs, rys, triples, ntriples, o, sa, sb, sc, mirror_ab, nsmall, 0.0,
+                              compact, cache);
+}
+
+template <int kMode>
+static void launch_coulomb_3c_r_mode(Device& dev, const Shell* shells, const double* exps, const double* coefs,
+                                     const double* rys, const Triple* triples, int ntriples, const Outs& o, i64 sa,
+                                     i64 sb, i64 sc, int nsmall, double omega2, bool compact, ProductCache cache) {
+  constexpr bool mirror_ab = false;
   if (nsmall > 0) {
     const int nb = (nsmall + 127) / 128;
-    if (omega > 0.0)
-      coulomb_3c_small_kernel<false, kSmallL, 1><<<nb, 128, 0, dev.stream()>>>(
-          shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc, mirror_ab, omega2);
-    else if (omega < 0.0)
-      coulomb_3c_small_kernel<false, kSmallL, 2><<<nb, 128, 0, dev.stream()>>>(
-          shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc, mirror_ab, omega2);
-    else if (cache.offsets)
-      coulomb_3c_small_kernel<false, kSmallL, 0><<<nb, 128, 0, dev.stream()>>>(
-          shells, exps, coefs, rys, triples, nsmall, CachedOuts{o, cache.offsets, cache.small}, sa, sb, sc, mirror_ab, 0.0);
+    if (cache.offsets)
+      coulomb_3c_small_kernel<true, kSmallLR, kMode><<<nb, 128, 0, dev.stream()>>>(
+          shells, exps, coefs, rys, triples, nsmall, CachedOuts{o, cache.offsets, cache.small}, sa, sb, sc, mirror_ab,
+          omega2);
     else
-      coulomb_3c_small_kernel<false, kSmallL, 0><<<nb, 128, 0, dev.stream()>>>(
-          shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc, mirror_ab, 0.0);
+      coulomb_3c_small_kernel<true, kSmallLR, kMode><<<nb, 128, 0, dev.stream()>>>(
+          shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc, mirror_ab, omega2);
     LDFT_CUDA(gpuGetLastError());
   }
   const int rest = ntriples - nsmall;
   if (rest <= 0) return;
   const int blocks = (rest + kWarps - 1) / kWarps;
-  if (omega > 0.0)
-    coulomb_3c_kernel<false, 1><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
-        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, omega2);
-  else if (omega < 0.0)
-    coulomb_3c_kernel<false, 2><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
-        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, omega2);
-  else if (!sb && !mirror_ab)  // zero B stride: one component, as in (P 1 | Q)
-    coulomb_3c_kernel<false, 0, 0, true><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
-        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, false, 0.0);
-  else if (cache.offsets)
-    coulomb_3c_kernel<false, 0, 7><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+  if (cache.offsets && compact)
+    coulomb_3c_kernel<true, kMode, 7><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
         shells, exps, coefs, rys, triples + nsmall, rest, CachedOuts{o, cache.offsets, cache.warp}, sa, sb, sc,
-        mirror_ab, 0.0);
+        mirror_ab, omega2);
   else if (compact && dev.fp64_ratio() >= 16)
-    coulomb_3c_kernel<false, 0, 7><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
-        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, 0.0);
+    coulomb_3c_kernel<true, kMode, 7><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, omega2);
   else if (compact)
-    coulomb_3c_kernel<false, 0, 4><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
-        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, 0.0);
+    coulomb_3c_kernel<true, kMode, 4><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, omega2);
   else
-    coulomb_3c_kernel<false, 0><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
-        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, 0.0);
+    coulomb_3c_kernel<true, kMode><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
+        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, omega2);
   LDFT_CUDA(gpuGetLastError());
 }
 
@@ -1451,47 +1496,16 @@ void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const do
   if (ntriples <= 0) return;
   Outs o{{out, out + component_stride, out + 2 * component_stride}, c0, scalar};
   const i64 sa = 1, sb = nc, sc = cart_pairs(nc);
-  constexpr bool mirror_ab = false;
   const double omega2 = omega * omega;
-  if (nsmall > 0) {
-    const int nb = (nsmall + 127) / 128;
-    if (omega > 0.0)
-      coulomb_3c_small_kernel<true, kSmallLR, 1><<<nb, 128, 0, dev.stream()>>>(
-          shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc, mirror_ab, omega2);
-    else if (omega < 0.0)
-      coulomb_3c_small_kernel<true, kSmallLR, 2><<<nb, 128, 0, dev.stream()>>>(
-          shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc, mirror_ab, omega2);
-    else if (cache.offsets)
-      coulomb_3c_small_kernel<true, kSmallLR, 0><<<nb, 128, 0, dev.stream()>>>(
-          shells, exps, coefs, rys, triples, nsmall, CachedOuts{o, cache.offsets, cache.small}, sa, sb, sc, mirror_ab, 0.0);
-    else
-      coulomb_3c_small_kernel<true, kSmallLR, 0><<<nb, 128, 0, dev.stream()>>>(
-          shells, exps, coefs, rys, triples, nsmall, o, sa, sb, sc, mirror_ab, 0.0);
-    LDFT_CUDA(gpuGetLastError());
-  }
-  const int rest = ntriples - nsmall;
-  if (rest <= 0) return;
-  const int blocks = (rest + kWarps - 1) / kWarps;
   if (omega > 0.0)
-    coulomb_3c_kernel<true, 1><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
-        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, omega2);
+    launch_coulomb_3c_r_mode<1>(dev, shells, exps, coefs, rys, triples, ntriples, o, sa, sb, sc, nsmall, omega2,
+                                compact, cache);
   else if (omega < 0.0)
-    coulomb_3c_kernel<true, 2><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
-        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, omega2);
-  else if (cache.offsets)
-    coulomb_3c_kernel<true, 0, 7><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
-        shells, exps, coefs, rys, triples + nsmall, rest, CachedOuts{o, cache.offsets, cache.warp}, sa, sb, sc,
-        mirror_ab, 0.0);
-  else if (compact && dev.fp64_ratio() >= 16)
-    coulomb_3c_kernel<true, 0, 7><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
-        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, 0.0);
-  else if (compact)
-    coulomb_3c_kernel<true, 0, 4><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
-        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, 0.0);
+    launch_coulomb_3c_r_mode<2>(dev, shells, exps, coefs, rys, triples, ntriples, o, sa, sb, sc, nsmall, omega2,
+                                compact, cache);
   else
-    coulomb_3c_kernel<true, 0><<<blocks, 32 * kWarps, 0, dev.stream()>>>(
-        shells, exps, coefs, rys, triples + nsmall, rest, o, sa, sb, sc, mirror_ab, 0.0);
-  LDFT_CUDA(gpuGetLastError());
+    launch_coulomb_3c_r_mode<0>(dev, shells, exps, coefs, rys, triples, ntriples, o, sa, sb, sc, nsmall, 0.0, compact,
+                                cache);
 }
 
 void coulomb_3c_j_fit_pairs(Device& dev, const Shell* shells, int norb_sh, int naux_sh, const double* exps,

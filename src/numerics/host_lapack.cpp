@@ -2,11 +2,15 @@
 
 #include <dlfcn.h>
 
+#include <atomic>
 #include <cstdint>
 #include <algorithm>
 #include <cstdlib>
 #include <mutex>
 #include <vector>
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
 
 namespace ldft::host_lapack {
 namespace {
@@ -258,6 +262,7 @@ void set_library(const std::string& path) {
 }
 
 std::string library() { return ready().path; }
+bool available() { return ready().handle != nullptr; }
 
 void set_max_order(int n) { state().max_order = n < 0 ? 0 : n; }
 int max_order() { return state().max_order; }
@@ -280,6 +285,103 @@ int heevd(int n, z64* a, double* w) {
   State& s = ready();
   Threads one(s, n);
   return s.ilp64 ? run_heevd(s.ilp, n, a, w) : run_heevd(s.lp, n, a, w);
+}
+
+int syevd_batch(int n, int batch, double* a, std::int64_t stride_a, double* w, std::int64_t stride_w) {
+  if (n <= 0 || batch <= 0) return 0;
+  State& s = ready();
+  if (!s.handle) return -1;
+  if (batch == 1) {
+    int want = s.threads;
+#if defined(_OPENMP)
+    if (n >= 256) want = std::max(want, std::min(8, omp_get_max_threads()));
+#endif
+    int prev = -1;
+    if (s.threads_local) prev = s.threads_local(want);
+    else if (s.threads_set) {
+      prev = s.threads_get();
+      if (prev != want) s.threads_set(want);
+    }
+    const int info = s.ilp64 ? run_syevd(s.ilp, n, a, w) : run_syevd(s.lp, n, a, w);
+    if (prev >= 1) {
+      if (s.threads_local) s.threads_local(prev);
+      else if (s.threads_set && prev != want) s.threads_set(prev);
+    }
+    return info;
+  }
+  static std::mutex batch_mu;
+  std::lock_guard<std::mutex> batch_guard(batch_mu);
+  // Set process/global BLAS threads to 1 once outside the OpenMP loop to avoid contention and data races.
+  int prev_global = -1;
+  if (!s.threads_local && s.threads_set) {
+    prev_global = s.threads_get();
+    if (prev_global != 1) s.threads_set(1);
+  }
+  std::atomic<int> first_err{0};
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(dynamic)
+#endif
+  for (int b = 0; b < batch; ++b) {
+    int prev_loc = -1;
+    if (s.threads_local) prev_loc = s.threads_local(1);
+    const int info = s.ilp64 ? run_syevd(s.ilp, n, a + b * stride_a, w + b * stride_w)
+                             : run_syevd(s.lp, n, a + b * stride_a, w + b * stride_w);
+    if (prev_loc >= 1 && s.threads_local) s.threads_local(prev_loc);
+    if (info != 0) {
+      int exp = 0;
+      first_err.compare_exchange_strong(exp, info);
+    }
+  }
+  if (!s.threads_local && s.threads_set && prev_global >= 1 && prev_global != 1) s.threads_set(prev_global);
+  return first_err.load();
+}
+
+int heevd_batch(int n, int batch, z64* a, std::int64_t stride_a, double* w, std::int64_t stride_w) {
+  if (n <= 0 || batch <= 0) return 0;
+  State& s = ready();
+  if (!s.handle) return -1;
+  if (batch == 1) {
+    int want = s.threads;
+#if defined(_OPENMP)
+    if (n >= 256) want = std::max(want, std::min(8, omp_get_max_threads()));
+#endif
+    int prev = -1;
+    if (s.threads_local) prev = s.threads_local(want);
+    else if (s.threads_set) {
+      prev = s.threads_get();
+      if (prev != want) s.threads_set(want);
+    }
+    const int info = s.ilp64 ? run_heevd(s.ilp, n, a, w) : run_heevd(s.lp, n, a, w);
+    if (prev >= 1) {
+      if (s.threads_local) s.threads_local(prev);
+      else if (s.threads_set && prev != want) s.threads_set(prev);
+    }
+    return info;
+  }
+  static std::mutex batch_mu;
+  std::lock_guard<std::mutex> batch_guard(batch_mu);
+  int prev_global = -1;
+  if (!s.threads_local && s.threads_set) {
+    prev_global = s.threads_get();
+    if (prev_global != 1) s.threads_set(1);
+  }
+  std::atomic<int> first_err{0};
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(dynamic)
+#endif
+  for (int b = 0; b < batch; ++b) {
+    int prev_loc = -1;
+    if (s.threads_local) prev_loc = s.threads_local(1);
+    const int info = s.ilp64 ? run_heevd(s.ilp, n, a + b * stride_a, w + b * stride_w)
+                             : run_heevd(s.lp, n, a + b * stride_a, w + b * stride_w);
+    if (prev_loc >= 1 && s.threads_local) s.threads_local(prev_loc);
+    if (info != 0) {
+      int exp = 0;
+      first_err.compare_exchange_strong(exp, info);
+    }
+  }
+  if (!s.threads_local && s.threads_set && prev_global >= 1 && prev_global != 1) s.threads_set(prev_global);
+  return first_err.load();
 }
 
 int potrf(int n, z64* a) {
