@@ -25,12 +25,31 @@
 namespace ldft {
 class System;
 
+// Combined Periodic Bloch-ISDF exchange-ring + fused LR-dRPA output.
+// Allows periodic_tenxc_v4.cu to skip the separate periodic_rpa_gspace call when ISDF engages,
+// reusing the exact same space-time minimax polarizability Q(q, i*omega_m) and q -> 0 head/wings.
+struct PeriodicIsdfXringResult {
+  PeriodicXringResult xring{};
+  double drpa_body = 0.0;        // body-only LR-dRPA (Ha/cell)
+  double drpa_head_wings = 0.0;  // q -> 0 13-direction Lebedev head & wings (Ha/cell)
+  double drpa_total = 0.0;       // drpa_body + drpa_head_wings (Ha/cell)
+  double eps_inf[3] = {1.0, 1.0, 1.0};
+  double omega_p_sq[3] = {0.0, 0.0, 0.0};
+  bool has_drpa = false;
+};
+
 // Auto-dispatch decision for the Periodic Bloch-ISDF + 3D k-FFT exchange-ring engine.
 // Respects LOUPDFT_TENXC_PERIODIC_ISDF = "auto" (default), "0"/"off", "1"/"on".
 // When occ == nullptr, estimates active occupied/virtual counts from s.last_scf.occupations / s.nelec.
 bool periodic_isdf_should_engage(const System& s, const PeriodicXringOptions& opt,
                                  const double* occ = nullptr,
                                  const std::array<int, 3>* mesh = nullptr);
+
+// Periodic Bloch-ISDF + 3D k-FFT exchange-ring + fused LR-dRPA correlation engine.
+PeriodicIsdfXringResult periodic_isdf_xring_and_drpa(System& s, const c64* psi, const double* energies,
+                                                     const double* occ, const double* dos_weight,
+                                                     const std::array<int, 3>& mesh,
+                                                     const PeriodicXringOptions& opt);
 
 // Periodic Bloch-ISDF + 3D k-FFT exchange-ring correlation engine matching periodic_xring_gspace.
 // psi: device [nspin][nk][nbands][npw_pad] in solver storage (gamma_half if s.gamma_real).

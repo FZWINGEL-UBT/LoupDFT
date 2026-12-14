@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <complex>
 #include <cstdint>
 #include <limits>
 #include <type_traits>
@@ -24,6 +25,7 @@
 #include "numerics/blas.hpp"
 #include "numerics/dense_batched.hpp"
 #include "numerics/dense_solver.hpp"
+#include "numerics/host_lapack.hpp"
 #include "numerics/ozaki.hpp"
 
 namespace ldft {
@@ -42,32 +44,34 @@ constexpr double kDblMaxFinite = 1.7976931348623157e+308;
 // Portable scalar / complex helpers (zero std:: calls inside device code)
 // -----------------------------------------------------------------------------
 
-struct Lattice3x3 {
-  double h0, h1, h2;  // a1 (column 0)
-  double h3, h4, h5;  // a2 (column 1)
-  double h6, h7, h8;  // a3 (column 2)
+struct Lattice3x3f {
+  float h0, h1, h2;  // a1 (column 0)
+  float h3, h4, h5;  // a2 (column 1)
+  float h6, h7, h8;  // a3 (column 2)
 };
 
-Lattice3x3 make_lattice(const double h[9]) {
-  if (!h) return {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+Lattice3x3f make_lattice_f32(const double h[9]) {
+  if (!h) return {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
   const double det = h[0] * (h[4] * h[8] - h[5] * h[7]) -
                      h[3] * (h[1] * h[8] - h[2] * h[7]) +
                      h[6] * (h[1] * h[5] - h[2] * h[4]);
   if (!std::isfinite(det) || std::abs(det) < 1.0e-30) {
-    return {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+    return {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
   }
-  return {h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8]};
+  return {static_cast<float>(h[0]), static_cast<float>(h[1]), static_cast<float>(h[2]),
+          static_cast<float>(h[3]), static_cast<float>(h[4]), static_cast<float>(h[5]),
+          static_cast<float>(h[6]), static_cast<float>(h[7]), static_cast<float>(h[8])};
 }
 
-__device__ __forceinline__ double wrap_frac(double df) { return df - floor(df + 0.5); }
+__device__ __forceinline__ float wrap_frac_f(float df) { return df - floorf(df + 0.5f); }
 
-__device__ __forceinline__ double periodic_dist2(const Lattice3x3& lat, double dfx, double dfy, double dfz) {
-  dfx = wrap_frac(dfx);
-  dfy = wrap_frac(dfy);
-  dfz = wrap_frac(dfz);
-  const double dx = lat.h0 * dfx + lat.h3 * dfy + lat.h6 * dfz;
-  const double dy = lat.h1 * dfx + lat.h4 * dfy + lat.h7 * dfz;
-  const double dz = lat.h2 * dfx + lat.h5 * dfy + lat.h8 * dfz;
+__device__ __forceinline__ float periodic_dist2_f(const Lattice3x3f& lat, float dfx, float dfy, float dfz) {
+  dfx = wrap_frac_f(dfx);
+  dfy = wrap_frac_f(dfy);
+  dfz = wrap_frac_f(dfz);
+  const float dx = lat.h0 * dfx + lat.h3 * dfy + lat.h6 * dfz;
+  const float dy = lat.h1 * dfx + lat.h4 * dfy + lat.h7 * dfz;
+  const float dz = lat.h2 * dfx + lat.h5 * dfy + lat.h8 * dfz;
   return dx * dx + dy * dy + dz * dz;
 }
 
@@ -182,41 +186,43 @@ __global__ LDFT_HIP_BOUNDS(kBlock256) void max_weight_kernel(int nfft, const dou
   }
 }
 
-// Fused min-distance update + weighted/unweighted farthest-point block argmax (zero host sync per seed).
+// Fused FP32 min-distance update + weighted/unweighted farthest-point block argmax (zero host sync per seed).
+// FP32 periodic distances run at full 64x ALU rate on consumer/workstation GPUs (sm_86/sm_89/sm_120)
+// with 24-bit precision (~1e-7 fractional, >10^4x finer than any FFT voxel).
 __global__ LDFT_HIP_BOUNDS(kBlock256) void kmeans_seed_step_kernel(
-    int nfft, int nx, int ny, int nz, Lattice3x3 lat,
-    const double* __restrict__ d_wn, double* __restrict__ d_min_d2,
-    const double* __restrict__ d_cx, const double* __restrict__ d_cy, const double* __restrict__ d_cz,
-    int prev_m, double* __restrict__ d_blk_s1, int* __restrict__ d_blk_i1,
-    double* __restrict__ d_blk_s2, int* __restrict__ d_blk_i2) {
-  __shared__ double sh_s1[kBlock256];
-  __shared__ double sh_s2[kBlock256];
+    int nfft, int nx, int ny, int nz, Lattice3x3f lat,
+    const float* __restrict__ d_wn, float* __restrict__ d_min_d2,
+    const float* __restrict__ d_cx, const float* __restrict__ d_cy, const float* __restrict__ d_cz,
+    int prev_m, float* __restrict__ d_blk_s1, int* __restrict__ d_blk_i1,
+    float* __restrict__ d_blk_s2, int* __restrict__ d_blk_i2) {
+  __shared__ float sh_s1[kBlock256];
+  __shared__ float sh_s2[kBlock256];
   __shared__ int sh_i1[kBlock256];
   __shared__ int sh_i2[kBlock256];
 
-  const double pcx = d_cx[prev_m];
-  const double pcy = d_cy[prev_m];
-  const double pcz = d_cz[prev_m];
-  const double inv_nx = 1.0 / static_cast<double>(nx);
-  const double inv_ny = 1.0 / static_cast<double>(ny);
-  const double inv_nz = 1.0 / static_cast<double>(nz);
+  const float pcx = d_cx[prev_m];
+  const float pcy = d_cy[prev_m];
+  const float pcz = d_cz[prev_m];
+  const float inv_nx = 1.0f / static_cast<float>(nx);
+  const float inv_ny = 1.0f / static_cast<float>(ny);
+  const float inv_nz = 1.0f / static_cast<float>(nz);
 
-  double best_s1 = -1.0, best_s2 = -1.0;
+  float best_s1 = -1.0f, best_s2 = -1.0f;
   int best_i1 = -1, best_i2 = -1;
   const int stride = static_cast<int>(gridDim.x) * kBlock256;
   for (int r = static_cast<int>(blockIdx.x) * kBlock256 + static_cast<int>(threadIdx.x); r < nfft; r += stride) {
-    double md = d_min_d2[r];
-    if (md < 0.0) continue;
+    float md = d_min_d2[r];
+    if (md < 0.0f) continue;
     const int iz = r % nz;
     const int tmp = r / nz;
     const int iy = tmp % ny;
     const int ix = tmp / ny;
-    const double d2 = periodic_dist2(lat, ix * inv_nx - pcx, iy * inv_ny - pcy, iz * inv_nz - pcz);
+    const float d2 = periodic_dist2_f(lat, ix * inv_nx - pcx, iy * inv_ny - pcy, iz * inv_nz - pcz);
     if (d2 < md) {
       md = d2;
       d_min_d2[r] = md;
     }
-    const double s1 = d_wn[r] * md;
+    const float s1 = d_wn[r] * md;
     if (s1 > best_s1 || (s1 == best_s1 && (best_i1 < 0 || r < best_i1))) {
       best_s1 = s1;
       best_i1 = r;
@@ -263,12 +269,12 @@ __global__ LDFT_HIP_BOUNDS(kBlock256) void kmeans_seed_step_kernel(
 // Single-block deterministic reduction across partial block argmaxes -> writes seed `m`.
 __global__ LDFT_HIP_BOUNDS(kBlock256) void kmeans_seed_finalize_kernel(
     int nb, int nx, int ny, int nz, int m,
-    const double* __restrict__ d_blk_s1, const int* __restrict__ d_blk_i1,
-    const double* __restrict__ d_blk_s2, const int* __restrict__ d_blk_i2,
-    double* __restrict__ d_min_d2, int* __restrict__ d_seed_idx,
-    double* __restrict__ d_cx, double* __restrict__ d_cy, double* __restrict__ d_cz) {
-  __shared__ double sh_s1[kBlock256];
-  __shared__ double sh_s2[kBlock256];
+    const float* __restrict__ d_blk_s1, const int* __restrict__ d_blk_i1,
+    const float* __restrict__ d_blk_s2, const int* __restrict__ d_blk_i2,
+    float* __restrict__ d_min_d2, int* __restrict__ d_seed_idx,
+    float* __restrict__ d_cx, float* __restrict__ d_cy, float* __restrict__ d_cz) {
+  __shared__ float sh_s1[kBlock256];
+  __shared__ float sh_s2[kBlock256];
   __shared__ int sh_i1[kBlock256];
   __shared__ int sh_i2[kBlock256];
 
@@ -279,9 +285,9 @@ __global__ LDFT_HIP_BOUNDS(kBlock256) void kmeans_seed_finalize_kernel(
     sh_s2[t] = d_blk_s2[t];
     sh_i2[t] = d_blk_i2[t];
   } else {
-    sh_s1[t] = -1.0;
+    sh_s1[t] = -1.0f;
     sh_i1[t] = -1;
-    sh_s2[t] = -1.0;
+    sh_s2[t] = -1.0f;
     sh_i2[t] = -1;
   }
   __syncthreads();
@@ -305,45 +311,45 @@ __global__ LDFT_HIP_BOUNDS(kBlock256) void kmeans_seed_finalize_kernel(
   }
 
   if (t == 0) {
-    const int chosen = (sh_i1[0] >= 0 && sh_s1[0] > 0.0) ? sh_i1[0] : sh_i2[0];
+    const int chosen = (sh_i1[0] >= 0 && sh_s1[0] > 0.0f) ? sh_i1[0] : sh_i2[0];
     d_seed_idx[m] = chosen;
-    d_min_d2[chosen] = -1.0;
+    d_min_d2[chosen] = -1.0f;
     const int iz = chosen % nz;
     const int tmp = chosen / nz;
     const int iy = tmp % ny;
     const int ix = tmp / ny;
-    d_cx[m] = static_cast<double>(ix) / static_cast<double>(nx);
-    d_cy[m] = static_cast<double>(iy) / static_cast<double>(ny);
-    d_cz[m] = static_cast<double>(iz) / static_cast<double>(nz);
+    d_cx[m] = static_cast<float>(ix) / static_cast<float>(nx);
+    d_cy[m] = static_cast<float>(iy) / static_cast<float>(ny);
+    d_cz[m] = static_cast<float>(iz) / static_cast<float>(nz);
   }
 }
 
-// Shared-memory tiled periodic Voronoi assignment + bit-reproducible 64-bit fixed-point
+// Shared-memory tiled FP32 periodic Voronoi assignment + bit-reproducible 64-bit fixed-point
 // accumulation of weighted minimum-image displacements relative to each centroid.
 __global__ LDFT_HIP_BOUNDS(kBlock256) void kmeans_assign_accum_kernel(
-    int nfft, int nx, int ny, int nz, Lattice3x3 lat, int nmu, double q_scale,
-    const double* __restrict__ d_wn,
-    const double* __restrict__ d_cx, const double* __restrict__ d_cy, const double* __restrict__ d_cz,
+    int nfft, int nx, int ny, int nz, Lattice3x3f lat, int nmu, double q_scale,
+    const float* __restrict__ d_wn,
+    const float* __restrict__ d_cx, const float* __restrict__ d_cy, const float* __restrict__ d_cz,
     unsigned long long* __restrict__ d_acc) {
-  __shared__ double sh_cx[kBlock256];
-  __shared__ double sh_cy[kBlock256];
-  __shared__ double sh_cz[kBlock256];
+  __shared__ float sh_cx[kBlock256];
+  __shared__ float sh_cy[kBlock256];
+  __shared__ float sh_cz[kBlock256];
 
   const int r = static_cast<int>(blockIdx.x) * kBlock256 + static_cast<int>(threadIdx.x);
   const bool valid = (r < nfft);
-  double fx = 0.0, fy = 0.0, fz = 0.0;
+  float fx = 0.0f, fy = 0.0f, fz = 0.0f;
   if (valid) {
     const int iz = r % nz;
     const int tmp = r / nz;
     const int iy = tmp % ny;
     const int ix = tmp / ny;
-    fx = static_cast<double>(ix) / static_cast<double>(nx);
-    fy = static_cast<double>(iy) / static_cast<double>(ny);
-    fz = static_cast<double>(iz) / static_cast<double>(nz);
+    fx = static_cast<float>(ix) / static_cast<float>(nx);
+    fy = static_cast<float>(iy) / static_cast<float>(ny);
+    fz = static_cast<float>(iz) / static_cast<float>(nz);
   }
 
-  double best_d2 = 1.0e300;
-  double best_dfx = 0.0, best_dfy = 0.0, best_dfz = 0.0;
+  float best_d2 = 1.0e30f;
+  float best_dfx = 0.0f, best_dfy = 0.0f, best_dfz = 0.0f;
   int best_mu = 0;
 
   const int t = static_cast<int>(threadIdx.x);
@@ -357,13 +363,13 @@ __global__ LDFT_HIP_BOUNDS(kBlock256) void kmeans_assign_accum_kernel(
     __syncthreads();
     if (valid) {
       for (int j = 0; j < tile; ++j) {
-        const double dfx = wrap_frac(fx - sh_cx[j]);
-        const double dfy = wrap_frac(fy - sh_cy[j]);
-        const double dfz = wrap_frac(fz - sh_cz[j]);
-        const double dx = lat.h0 * dfx + lat.h3 * dfy + lat.h6 * dfz;
-        const double dy = lat.h1 * dfx + lat.h4 * dfy + lat.h7 * dfz;
-        const double dz = lat.h2 * dfx + lat.h5 * dfy + lat.h8 * dfz;
-        const double d2 = dx * dx + dy * dy + dz * dz;
+        const float dfx = wrap_frac_f(fx - sh_cx[j]);
+        const float dfy = wrap_frac_f(fy - sh_cy[j]);
+        const float dfz = wrap_frac_f(fz - sh_cz[j]);
+        const float dx = lat.h0 * dfx + lat.h3 * dfy + lat.h6 * dfz;
+        const float dy = lat.h1 * dfx + lat.h4 * dfy + lat.h7 * dfz;
+        const float dz = lat.h2 * dfx + lat.h5 * dfy + lat.h8 * dfz;
+        const float d2 = dx * dx + dy * dy + dz * dz;
         if (d2 < best_d2) {
           best_d2 = d2;
           best_mu = mu0 + j;
@@ -377,13 +383,13 @@ __global__ LDFT_HIP_BOUNDS(kBlock256) void kmeans_assign_accum_kernel(
   }
 
   if (valid) {
-    const double wn = d_wn[r];
+    const double wn = static_cast<double>(d_wn[r]);
     if (wn > 0.0) {
       const long long qw = static_cast<long long>(floor(wn * q_scale + 0.5));
       if (qw > 0) {
-        const long long qdx = static_cast<long long>(floor(wn * best_dfx * q_scale + 0.5));
-        const long long qdy = static_cast<long long>(floor(wn * best_dfy * q_scale + 0.5));
-        const long long qdz = static_cast<long long>(floor(wn * best_dfz * q_scale + 0.5));
+        const long long qdx = static_cast<long long>(floor(wn * static_cast<double>(best_dfx) * q_scale + 0.5));
+        const long long qdy = static_cast<long long>(floor(wn * static_cast<double>(best_dfy) * q_scale + 0.5));
+        const long long qdz = static_cast<long long>(floor(wn * static_cast<double>(best_dfz) * q_scale + 0.5));
         const i64 base = static_cast<i64>(best_mu) * 4;
         atomicAdd(&d_acc[base + 0], static_cast<unsigned long long>(qdx));
         atomicAdd(&d_acc[base + 1], static_cast<unsigned long long>(qdy));
@@ -851,10 +857,10 @@ void kmesh_fft3d_impl(Device& dev, int nkx, int nky, int nkz, int nbatch, bool i
   const std::size_t work_budget = (avail > 4096) ? (avail - 4096) : 0;
   const std::size_t elem_bytes = sizeof(Cplx<R>);
   const std::size_t data_cap = std::min<std::size_t>(
-      std::size_t(32) << 20, std::max<std::size_t>(avail / 4, static_cast<std::size_t>(nk) * elem_bytes));
+      std::size_t(64) << 20, std::max<std::size_t>(avail / 4, static_cast<std::size_t>(nk) * elem_bytes));
   int chunk = static_cast<int>(std::min<i64>(
       static_cast<i64>(nbatch),
-      std::min<i64>(65535, std::max<i64>(1, static_cast<i64>(data_cap / (static_cast<std::size_t>(nk) * elem_bytes))))));
+      std::min<i64>(524288, std::max<i64>(1, static_cast<i64>(data_cap / (static_cast<std::size_t>(nk) * elem_bytes))))));
 
   auto acquire_plan = [&](int b, KmeshPlanGuard& out) -> bool {
     const Device::FftPlanKey key{rank, static_cast<long long>(kind), dims[0], dims[1], dims[2], b, 0, kIsdfKmeshPlanTag};
@@ -922,6 +928,116 @@ void kmesh_fft3d_impl(Device& dev, int nkx, int nky, int nkz, int nbatch, bool i
   }
 }
 
+// Stacked 56-bit INT8 Tensor-Core Ozaki complex FP64 GEMM for 'NN', 'NC', and 'CN' (self A^H A).
+// Falls back cleanly to native cuBLAS ZGEMM when Ozaki is disabled, dimensions are small, or arena is tight.
+void zgemm_f64_fast(Device& dev, char op_a, char op_b, int m, int n, int k,
+                    const c64* a, int lda, const c64* b, int ldb, c64* c, int ldc) {
+  if (m <= 0 || n <= 0 || k <= 0) return;
+  const double work = 4.0 * static_cast<double>(m) * n * k;
+  const bool try_oz = ozaki_enabled(dev) && m >= 16 && n >= 16 && k >= 16 && work >= 16777216.0;
+  Arena& ar = dev.arena();
+  const std::size_t avail = (ar.capacity() > ar.used()) ? (ar.capacity() - ar.used()) : 0;
+
+  if (try_oz && op_a == 'N' && op_b == 'N') {
+    const std::size_t need =
+        (4ULL * static_cast<std::size_t>(m) * k + 2ULL * static_cast<std::size_t>(k) * n +
+         2ULL * static_cast<std::size_t>(m) * n) * sizeof(double);
+    if (need <= avail / 3) {
+      ArenaScope sc(ar);
+      const i64 m2 = 2LL * m, k2 = 2LL * k;
+      double* X = ar.alloc<double>(m2 * k2);
+      double* Y = ar.alloc<double>(k2 * n);
+      double* C_r = ar.alloc<double>(m2 * n);
+      parallel_for(dev, static_cast<i64>(m) * k, [=] __device__(i64 t) {
+        const i64 r = t % m, col = t / m;
+        const c64 v = a[col * lda + r];
+        X[col * m2 + r] = v.re;
+        X[col * m2 + (m + r)] = v.im;
+        X[(k + col) * m2 + r] = -v.im;
+        X[(k + col) * m2 + (m + r)] = v.re;
+      });
+      parallel_for(dev, static_cast<i64>(k) * n, [=] __device__(i64 t) {
+        const i64 r = t % k, col = t / k;
+        const c64 v = b[col * ldb + r];
+        Y[col * k2 + r] = v.re;
+        Y[col * k2 + (k + r)] = v.im;
+      });
+      gemm_f64(dev, 'N', 'N', static_cast<int>(m2), n, static_cast<int>(k2), 1.0,
+               X, static_cast<int>(m2), Y, static_cast<int>(k2), 0.0, C_r, static_cast<int>(m2));
+      parallel_for(dev, static_cast<i64>(m) * n, [=] __device__(i64 t) {
+        const i64 r = t % m, col = t / m;
+        c[col * ldc + r] = c64{C_r[col * m2 + r], C_r[col * m2 + (m + r)]};
+      });
+      return;
+    }
+  } else if (try_oz && op_a == 'N' && op_b == 'C') {
+    const std::size_t need =
+        (4ULL * static_cast<std::size_t>(m) * k + 2ULL * static_cast<std::size_t>(n) * k +
+         2ULL * static_cast<std::size_t>(m) * n) * sizeof(double);
+    if (need <= avail / 3) {
+      ArenaScope sc(ar);
+      const i64 m2 = 2LL * m, k2 = 2LL * k;
+      double* X = ar.alloc<double>(m2 * k2);
+      double* Y = ar.alloc<double>(static_cast<i64>(n) * k2);
+      double* C_r = ar.alloc<double>(m2 * n);
+      parallel_for(dev, static_cast<i64>(m) * k, [=] __device__(i64 t) {
+        const i64 r = t % m, col = t / m;
+        const c64 v = a[col * lda + r];
+        X[col * m2 + r] = v.re;
+        X[col * m2 + (m + r)] = v.im;
+        X[(k + col) * m2 + r] = v.im;
+        X[(k + col) * m2 + (m + r)] = -v.re;
+      });
+      parallel_for(dev, static_cast<i64>(n) * k, [=] __device__(i64 t) {
+        const i64 r = t % n, col = t / n;
+        const c64 v = b[col * ldb + r];
+        Y[col * n + r] = v.re;
+        Y[(k + col) * n + r] = v.im;
+      });
+      gemm_f64(dev, 'N', 'T', static_cast<int>(m2), n, static_cast<int>(k2), 1.0,
+               X, static_cast<int>(m2), Y, n, 0.0, C_r, static_cast<int>(m2));
+      parallel_for(dev, static_cast<i64>(m) * n, [=] __device__(i64 t) {
+        const i64 r = t % m, col = t / m;
+        c[col * ldc + r] = c64{C_r[col * m2 + r], C_r[col * m2 + (m + r)]};
+      });
+      return;
+    }
+  } else if (try_oz && op_a == 'C' && op_b == 'N') {
+    const std::size_t need =
+        (2ULL * static_cast<std::size_t>(k) * m + 4ULL * static_cast<std::size_t>(k) * n +
+         2ULL * static_cast<std::size_t>(m) * n) * sizeof(double);
+    if (need <= avail / 3) {
+      ArenaScope sc(ar);
+      const i64 k2 = 2LL * k, n2 = 2LL * n;
+      double* X = ar.alloc<double>(k2 * m);
+      double* Y = ar.alloc<double>(k2 * n2);
+      double* C_r = ar.alloc<double>(static_cast<i64>(m) * n2);
+      parallel_for(dev, static_cast<i64>(k) * m, [=] __device__(i64 t) {
+        const i64 r = t % k, col = t / k;
+        const c64 v = a[col * lda + r];
+        X[col * k2 + r] = v.re;
+        X[col * k2 + (k + r)] = v.im;
+      });
+      parallel_for(dev, static_cast<i64>(k) * n, [=] __device__(i64 t) {
+        const i64 r = t % k, col = t / k;
+        const c64 v = b[col * ldb + r];
+        Y[col * k2 + r] = v.re;
+        Y[col * k2 + (k + r)] = v.im;
+        Y[(n + col) * k2 + r] = v.im;
+        Y[(n + col) * k2 + (k + r)] = -v.re;
+      });
+      gemm_f64(dev, 'T', 'N', m, static_cast<int>(n2), static_cast<int>(k2), 1.0,
+               X, static_cast<int>(k2), Y, static_cast<int>(k2), 0.0, C_r, m);
+      parallel_for(dev, static_cast<i64>(m) * n, [=] __device__(i64 t) {
+        const i64 r = t % m, col = t / m;
+        c[col * ldc + r] = c64{C_r[col * m + r], C_r[(n + col) * m + r]};
+      });
+      return;
+    }
+  }
+  gemm_batched(dev, op_a, op_b, m, n, k, c64{1.0, 0.0}, a, lda, 0, b, ldb, 0, c64{0.0, 0.0}, c, ldc, 0, 1);
+}
+
 }  // namespace
 
 // =============================================================================
@@ -949,19 +1065,20 @@ void isdf_select_points_kmeans(Device& dev, int nx, int ny, int nz, const double
     return;
   }
 
-  const Lattice3x3 lat = make_lattice(h);
+  const Lattice3x3f lat = make_lattice_f32(h);
   ArenaScope scope(dev.arena());
 
-  double* d_wn = dev.arena().alloc<double>(nfft);
-  double* d_min_d2 = dev.arena().alloc<double>(nfft);
-  double* d_cx = dev.arena().alloc<double>(nmu);
-  double* d_cy = dev.arena().alloc<double>(nmu);
-  double* d_cz = dev.arena().alloc<double>(nmu);
+  float* d_wn = dev.arena().alloc<float>(nfft);
+  float* d_min_d2 = dev.arena().alloc<float>(nfft);
+  float* d_cx = dev.arena().alloc<float>(nmu);
+  float* d_cy = dev.arena().alloc<float>(nmu);
+  float* d_cz = dev.arena().alloc<float>(nmu);
   int* d_seed_idx = dev.arena().alloc<int>(nmu);
 
   const int nb_red = std::min<int>(kRedBlocks, (nfft + kBlock256 - 1) / kBlock256);
-  double* d_blk_s1 = dev.arena().alloc<double>(nb_red);
-  double* d_blk_s2 = dev.arena().alloc<double>(nb_red);
+  double* d_blk_wmax = dev.arena().alloc<double>(nb_red);
+  float* d_blk_s1 = dev.arena().alloc<float>(nb_red);
+  float* d_blk_s2 = dev.arena().alloc<float>(nb_red);
   int* d_blk_i1 = dev.arena().alloc<int>(nb_red);
   int* d_blk_i2 = dev.arena().alloc<int>(nb_red);
 
@@ -970,11 +1087,11 @@ void isdf_select_points_kmeans(Device& dev, int nx, int ny, int nz, const double
   int c0 = 0;
   if (d_weight != nullptr) {
     max_weight_kernel<<<static_cast<unsigned>(nb_red), kBlock256, 0, dev.stream()>>>(
-        nfft, d_weight, d_blk_s1, d_blk_i1);
+        nfft, d_weight, d_blk_wmax, d_blk_i1);
     LDFT_CUDA(gpuGetLastError());
     std::vector<double> h_bv(static_cast<std::size_t>(nb_red));
     std::vector<int> h_bi(static_cast<std::size_t>(nb_red));
-    dev.download(h_bv.data(), d_blk_s1, static_cast<std::size_t>(nb_red) * sizeof(double));
+    dev.download(h_bv.data(), d_blk_wmax, static_cast<std::size_t>(nb_red) * sizeof(double));
     dev.download(h_bi.data(), d_blk_i1, static_cast<std::size_t>(nb_red) * sizeof(int));
     double best_v = -1.0;
     int best_i = 0;
@@ -993,13 +1110,13 @@ void isdf_select_points_kmeans(Device& dev, int nx, int ny, int nz, const double
   if (w_max > 0.0) {
     const double inv_wmax = 1.0 / w_max;
     parallel_for(dev, nfft, [=] __device__(i64 r) {
-      d_wn[r] = sanitize_pos_weight(d_weight[r]) * inv_wmax;
-      d_min_d2[r] = (r == c0) ? -1.0 : 1.0e300;
+      d_wn[r] = static_cast<float>(sanitize_pos_weight(d_weight[r]) * inv_wmax);
+      d_min_d2[r] = (r == c0) ? -1.0f : 1.0e30f;
     });
   } else {
     parallel_for(dev, nfft, [=] __device__(i64 r) {
-      d_wn[r] = 1.0;
-      d_min_d2[r] = (r == c0) ? -1.0 : 1.0e300;
+      d_wn[r] = 1.0f;
+      d_min_d2[r] = (r == c0) ? -1.0f : 1.0e30f;
     });
   }
 
@@ -1008,13 +1125,13 @@ void isdf_select_points_kmeans(Device& dev, int nx, int ny, int nz, const double
     const int tmp0 = c0 / nz;
     const int iy0 = tmp0 % ny;
     const int ix0 = tmp0 / ny;
-    const double cx0 = static_cast<double>(ix0) / static_cast<double>(nx);
-    const double cy0 = static_cast<double>(iy0) / static_cast<double>(ny);
-    const double cz0 = static_cast<double>(iz0) / static_cast<double>(nz);
+    const float cx0 = static_cast<float>(ix0) / static_cast<float>(nx);
+    const float cy0 = static_cast<float>(iy0) / static_cast<float>(ny);
+    const float cz0 = static_cast<float>(iz0) / static_cast<float>(nz);
     dev.upload(d_seed_idx, &c0, sizeof(int));
-    dev.upload(d_cx, &cx0, sizeof(double));
-    dev.upload(d_cy, &cy0, sizeof(double));
-    dev.upload(d_cz, &cz0, sizeof(double));
+    dev.upload(d_cx, &cx0, sizeof(float));
+    dev.upload(d_cy, &cy0, sizeof(float));
+    dev.upload(d_cz, &cz0, sizeof(float));
   }
 
   // Step 2: Deterministic weighted farthest-point seeding (entirely on GPU, zero host syncs).
@@ -1060,18 +1177,18 @@ void isdf_select_points_kmeans(Device& dev, int nx, int ny, int nz, const double
       const long long sw = static_cast<long long>(d_acc[base + 3]);
       if (sw > 0) {
         const double inv_sw = 1.0 / static_cast<double>(sw);
-        double fx = d_cx[mu] + static_cast<double>(sdx) * inv_sw;
-        double fy = d_cy[mu] + static_cast<double>(sdy) * inv_sw;
-        double fz = d_cz[mu] + static_cast<double>(sdz) * inv_sw;
+        double fx = static_cast<double>(d_cx[mu]) + static_cast<double>(sdx) * inv_sw;
+        double fy = static_cast<double>(d_cy[mu]) + static_cast<double>(sdy) * inv_sw;
+        double fz = static_cast<double>(d_cz[mu]) + static_cast<double>(sdz) * inv_sw;
         fx -= floor(fx);
         fy -= floor(fy);
         fz -= floor(fz);
         if (fx >= 1.0) fx = 0.0;
         if (fy >= 1.0) fy = 0.0;
         if (fz >= 1.0) fz = 0.0;
-        d_cx[mu] = fx;
-        d_cy[mu] = fy;
-        d_cz[mu] = fz;
+        d_cx[mu] = static_cast<float>(fx);
+        d_cy[mu] = static_cast<float>(fy);
+        d_cz[mu] = static_cast<float>(fz);
       }
     });
   }
@@ -1079,9 +1196,9 @@ void isdf_select_points_kmeans(Device& dev, int nx, int ny, int nz, const double
   // Step 4: Snap continuous periodic centroids to nearest FFT voxels and resolve any collisions
   // deterministically by displacing duplicates to the highest-weighted unclaimed voxels.
   parallel_for(dev, nmu, [=] __device__(i64 mu) {
-    int ix = static_cast<int>(floor(d_cx[mu] * static_cast<double>(nx) + 0.5)) % nx;
-    int iy = static_cast<int>(floor(d_cy[mu] * static_cast<double>(ny) + 0.5)) % ny;
-    int iz = static_cast<int>(floor(d_cz[mu] * static_cast<double>(nz) + 0.5)) % nz;
+    int ix = static_cast<int>(floorf(d_cx[mu] * static_cast<float>(nx) + 0.5f)) % nx;
+    int iy = static_cast<int>(floorf(d_cy[mu] * static_cast<float>(ny) + 0.5f)) % ny;
+    int iz = static_cast<int>(floorf(d_cz[mu] * static_cast<float>(nz) + 0.5f)) % nz;
     if (ix < 0) ix += nx;
     if (iy < 0) iy += ny;
     if (iz < 0) iz += nz;
@@ -1101,8 +1218,8 @@ void isdf_select_points_kmeans(Device& dev, int nx, int ny, int nz, const double
   }
 
   if (!dup_slots.empty()) {
-    std::vector<double> h_wn(static_cast<std::size_t>(nfft));
-    dev.download(h_wn.data(), d_wn, static_cast<std::size_t>(nfft) * sizeof(double));
+    std::vector<float> h_wn(static_cast<std::size_t>(nfft));
+    dev.download(h_wn.data(), d_wn, static_cast<std::size_t>(nfft) * sizeof(float));
     std::vector<int> unclaimed;
     unclaimed.reserve(static_cast<std::size_t>(nfft - (nmu - static_cast<int>(dup_slots.size()))));
     for (int r = 0; r < nfft; ++r) {
@@ -1214,7 +1331,19 @@ void isdf_solve_zeta_and_z_real(Device& dev, int ng_lr, int nmu, double tikhonov
   bool solved = false;
   if (tikhonov > 0.0 && tikhonov >= 1.0e-12 * max_diag) {
     parallel_for(dev, nmu, [=] __device__(i64 i) { d_a[i + i * nmu] += tikhonov; });
-    if (dense_solver::cholesky_upper_inv_real(dev, d_a, nmu) == 0) {
+    int chol_info = -1;
+    if (nmu <= 512 && host_lapack::available()) {
+      std::vector<double> h_a(static_cast<std::size_t>(nn));
+      std::vector<double> h_inv(static_cast<std::size_t>(nn));
+      dev.download(h_a.data(), d_a, static_cast<std::size_t>(nn) * sizeof(double));
+      chol_info = host_lapack::potrf_inverse(nmu, h_a.data(), h_inv.data());
+      if (chol_info == 0) {
+        dev.upload(d_a, h_inv.data(), static_cast<std::size_t>(nn) * sizeof(double));
+      }
+    } else {
+      chol_info = dense_solver::cholesky_upper_inv_real(dev, d_a, nmu);
+    }
+    if (chol_info == 0) {
       // d_a holds upper-triangular U^{-1} (strict lower zeroed), so (G + lambda I)^{-1} = U^{-1} U^{-T}.
       // Apply in two steps (M * U^{-1}) * U^{-T} to avoid squaring the condition number.
       gemm_f64(dev, 'N', 'N', ng_lr, nmu, nmu, 1.0, d_m_g, ng_lr, d_a, nmu, 0.0, d_tmp, ng_lr);
@@ -1223,7 +1352,7 @@ void isdf_solve_zeta_and_z_real(Device& dev, int ng_lr, int nmu, double tikhonov
     }
   }
 
-  // Fallback path: exact FP64 spectral Tikhonov via syevd_real (immune to negative roundoff eigenvalues).
+  // Fallback path: exact FP64 spectral Tikhonov via host LAPACK syevd_batch or GPU syevd_real.
   if (!solved) {
     parallel_for(dev, nn, [=] __device__(i64 q) {
       const int row = static_cast<int>(q % nmu);
@@ -1233,7 +1362,18 @@ void isdf_solve_zeta_and_z_real(Device& dev, int ng_lr, int nmu, double tikhonov
     });
     double* d_w = dev.arena().alloc<double>(nmu);
     double* d_inv_w = dev.arena().alloc<double>(nmu);
-    dense_solver::syevd_real(dev, d_a, nmu, d_w);
+    bool host_eig_ok = false;
+    if (nmu <= 2500 && host_lapack::available()) {
+      std::vector<double> h_a(static_cast<std::size_t>(nn));
+      std::vector<double> h_w(static_cast<std::size_t>(nmu));
+      dev.download(h_a.data(), d_a, static_cast<std::size_t>(nn) * sizeof(double));
+      if (host_lapack::syevd_batch(nmu, 1, h_a.data(), nn, h_w.data(), nmu) == 0) {
+        dev.upload(d_a, h_a.data(), static_cast<std::size_t>(nn) * sizeof(double));
+        dev.upload(d_w, h_w.data(), static_cast<std::size_t>(nmu) * sizeof(double));
+        host_eig_ok = true;
+      }
+    }
+    if (!host_eig_ok) dense_solver::syevd_real(dev, d_a, nmu, d_w);
     parallel_for(dev, nmu, [=] __device__(i64 k) {
       const double wmax = d_w[nmu - 1];
       const double wk = d_w[k];
@@ -1356,17 +1496,27 @@ void isdf_solve_zeta_and_z_complex(Device& dev, int ng_lr, int nmu, double tikho
     parallel_for(dev, nmu, [=] __device__(i64 i) { d_a[i + i * nmu].re += tikhonov; });
     ArenaScope chol_scope(dev.arena());
     c64* d_rinv = dev.arena().alloc<c64>(nn);
-    if (cholesky_inverse(dev, d_a, nmu, 1, /*real_valued=*/false, d_rinv) == 0) {
+    int chol_info = -1;
+    if (nmu <= 512 && host_lapack::available()) {
+      std::vector<std::complex<double>> h_a(static_cast<std::size_t>(nn));
+      std::vector<std::complex<double>> h_inv(static_cast<std::size_t>(nn));
+      dev.download(h_a.data(), d_a, static_cast<std::size_t>(nn) * sizeof(c64));
+      chol_info = host_lapack::potrf_inverse(nmu, h_a.data(), h_inv.data());
+      if (chol_info == 0) {
+        dev.upload(d_rinv, h_inv.data(), static_cast<std::size_t>(nn) * sizeof(c64));
+      }
+    } else {
+      chol_info = cholesky_inverse(dev, d_a, nmu, 1, /*real_valued=*/false, d_rinv);
+    }
+    if (chol_info == 0) {
       // d_rinv holds upper-triangular R^{-1} (strict lower zeroed), so (G + lambda I)^{-1} = R^{-1} R^{-H}.
-      gemm_batched(dev, 'N', 'N', ng_lr, nmu, nmu, c64{1.0, 0.0},
-                   d_m_g, ng_lr, 0, d_rinv, nmu, 0, c64{0.0, 0.0}, d_tmp, ng_lr, 0, 1);
-      gemm_batched(dev, 'N', 'C', ng_lr, nmu, nmu, c64{1.0, 0.0},
-                   d_tmp, ng_lr, 0, d_rinv, nmu, 0, c64{0.0, 0.0}, zeta_out, ng_lr, 0, 1);
+      zgemm_f64_fast(dev, 'N', 'N', ng_lr, nmu, nmu, d_m_g, ng_lr, d_rinv, nmu, d_tmp, ng_lr);
+      zgemm_f64_fast(dev, 'N', 'C', ng_lr, nmu, nmu, d_tmp, ng_lr, d_rinv, nmu, zeta_out, ng_lr);
       solved = true;
     }
   }
 
-  // Fallback path: exact FP64 spectral Tikhonov via heev_batched (batch = 1).
+  // Fallback path: exact FP64 spectral Tikhonov via host LAPACK heevd_batch or GPU heev_batched.
   if (!solved) {
     parallel_for(dev, nn, [=] __device__(i64 q) {
       const int row = static_cast<int>(q % nmu);
@@ -1377,7 +1527,18 @@ void isdf_solve_zeta_and_z_complex(Device& dev, int ng_lr, int nmu, double tikho
     });
     double* d_w = dev.arena().alloc<double>(nmu);
     double* d_inv_w = dev.arena().alloc<double>(nmu);
-    heev_batched(dev, d_a, nmu, d_w, 1, /*real_valued=*/false);
+    bool host_eig_ok = false;
+    if (nmu <= 2000 && host_lapack::available()) {
+      std::vector<std::complex<double>> h_a(static_cast<std::size_t>(nn));
+      std::vector<double> h_w(static_cast<std::size_t>(nmu));
+      dev.download(h_a.data(), d_a, static_cast<std::size_t>(nn) * sizeof(c64));
+      if (host_lapack::heevd_batch(nmu, 1, h_a.data(), nn, h_w.data(), nmu) == 0) {
+        dev.upload(d_a, h_a.data(), static_cast<std::size_t>(nn) * sizeof(c64));
+        dev.upload(d_w, h_w.data(), static_cast<std::size_t>(nmu) * sizeof(double));
+        host_eig_ok = true;
+      }
+    }
+    if (!host_eig_ok) heev_batched(dev, d_a, nmu, d_w, 1, /*real_valued=*/false);
     parallel_for(dev, nmu, [=] __device__(i64 k) {
       const double wmax = d_w[nmu - 1];
       const double wk = d_w[k];
@@ -1390,11 +1551,9 @@ void isdf_solve_zeta_and_z_complex(Device& dev, int ng_lr, int nmu, double tikho
         d_inv_w[k] = (wk > cut && cut > 0.0) ? (1.0 / wk) : 0.0;
       }
     });
-    gemm_batched(dev, 'N', 'N', ng_lr, nmu, nmu, c64{1.0, 0.0},
-                 d_m_g, ng_lr, 0, d_a, nmu, 0, c64{0.0, 0.0}, d_tmp, ng_lr, 0, 1);
+    zgemm_f64_fast(dev, 'N', 'N', ng_lr, nmu, nmu, d_m_g, ng_lr, d_a, nmu, d_tmp, ng_lr);
     parallel_for(dev, mn, [=] __device__(i64 q) { d_tmp[q] = d_tmp[q] * d_inv_w[q / ng_lr]; });
-    gemm_batched(dev, 'N', 'C', ng_lr, nmu, nmu, c64{1.0, 0.0},
-                 d_tmp, ng_lr, 0, d_a, nmu, 0, c64{0.0, 0.0}, zeta_out, ng_lr, 0, 1);
+    zgemm_f64_fast(dev, 'N', 'C', ng_lr, nmu, nmu, d_tmp, ng_lr, d_a, nmu, zeta_out, ng_lr);
   }
 
   // Compute algebraically Hermitian PSD LR Coulomb core: Z = (sqrt(v_lr) * zeta_g)^H (sqrt(v_lr) * zeta_g).
@@ -1405,8 +1564,7 @@ void isdf_solve_zeta_and_z_complex(Device& dev, int ng_lr, int nmu, double tikho
       const double sv = (vg > 0.0) ? sqrt(vg) : 0.0;
       d_tmp[q] = zeta_out[q] * sv;
     });
-    gemm_batched(dev, 'C', 'N', nmu, nmu, ng_lr, c64{1.0, 0.0},
-                 d_tmp, ng_lr, 0, d_tmp, ng_lr, 0, c64{0.0, 0.0}, d_z, nmu, 0, 1);
+    zgemm_f64_fast(dev, 'C', 'N', nmu, nmu, ng_lr, d_tmp, ng_lr, d_tmp, ng_lr, d_z, nmu);
     parallel_for(dev, nn, [=] __device__(i64 q) {
       const int row = static_cast<int>(q % nmu);
       const int col = static_cast<int>(q / nmu);
