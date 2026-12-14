@@ -298,7 +298,14 @@ For full setup instructions, solvent parameters, and MD-averaged liquid-phase ch
 
 LoupDFT implements exact analytic GPU correlated GIAO NMR for fifth-rung `TenXC` (LR-dRPA + SR-OS/SS-MP2 + frozen-core active relaxation; see [TenXC Functional](../tenxc.md)) via the non-canonical symmetric-gauge complex Lagrangian formulation (Gauss, *J. Chem. Phys.* **99**, 3629 (1993); Loibl & Schütz, *J. Chem. Phys.* **137**, 084107 (2012); Burow, Bates, Furche & Eshuis, *J. Chem. Theory Comput.* **10**, 180 (2014); Stoychev, Auer & Neese, *J. Chem. Theory Comput.* **14**, 4756 (2018)).
 
-#### Closed-shell correlated GIAO-TenXC (`loupdft.tenxc_nmr`)
+#### Native GPU correlated GIAO-TenXC v7.1 (`loupdft.tenxc_v7_nmr`)
+
+Invoke via `TenXCV7.v7_1(mol).giao_shielding()` (or `TenXCV7.v7_1_tm(mol).giao_shielding()` for small-gap 3d-TM complexes):
+
+- **Zero 4-index tensors ($O(N^3)$ MR-OS-MP2 response + GPU Iso-PGG Dyson response):** Native CUDA kernels in `src/operators/gto_v7_nmr.cu` (`ldft_gto_v7_mr_os_mp2_nmr_response`, `ldft_gto_v7_dyson_iso_pgg_nmr_response`, `ldft_gto_v7_mr_os_ring_nmr_response`) match the exact 4-point finite-field oracle to `< 1.3e-6 ppm` (`HF 19F`), `< 2e-5 ppm` gauge invariance (`+100 Bohr`), and `< 1e-9 ppm` parity against the independent `loup_parquet_nmr` prototype (`tests/test_tenxc_v7_nmr.py`).
+- **Benchmark accuracy & speed (`pcSseg-2` vs. `GIAO-CCSD(T)`):** **`4.57 ppm` MAE / `5.78 ppm` RMSE / `15.24 ppm` Max** across 16 main-group molecules (`1H = 0.132 ppm`), beating `GIAO-CCSD` (`6.06 / 9.29 / 27.99 ppm`) and `TenXC v6` (`6.54 / 7.82 / 19.65 ppm`); **`2.34×` faster** than `TenXC v6` on caffeine/`pcSseg-1` (`353 s` vs `828 s`) and **`14.7×`–`19.3×` faster** on 3d-TM carbonyls (`Ni(CO)4` `56.6 s`, `Fe(CO)5` `89.4 s`). See [TenXC Functional](../tenxc.md#tenxc-v71-self-consistent-molecular-nmr-periodic-gpu-speed-benchmarks) for full tables.
+
+#### Closed-shell correlated GIAO-TenXC v4/v6 (`loupdft.tenxc_nmr`)
 
 Invoke via `tx.giao_shielding(correlated=True)`, `giao_shielding_correlated(tx, ...)`, or `shielding(..., xc="tenxc" | "tenxc-full", device="native")`:
 

@@ -7,7 +7,7 @@ Generated from the source docstrings of the `loupdft` package. Importing `loupdf
 
 ## Plane-Wave Core
 
-Periodic Kohn-Sham SCF, slab electrostatics (`dipole_correction`, `coulomb_truncation="2d"`), crystal GIPAW NMR (`System.nmr()`), periodic rVV10 (`System.rvv10()`), and Periodic EXX / GKS / TenXC v4–v5 (`System.exx()`, `System.tenxc()`, `System.tenxc_v4()`, `System.tenxc_v5()`) are exposed on `System` and the ASE `LoupDFT` calculator.
+Periodic Kohn-Sham SCF, slab electrostatics (`dipole_correction`, `coulomb_truncation="2d"`), crystal GIPAW NMR (`System.nmr()`), periodic rVV10 (`System.rvv10()`), and Periodic EXX / GKS / TenXC v4–v7.1 (`System.exx()`, `System.tenxc()`, `System.tenxc_v4()`, `System.tenxc_v5()`, `System.tenxc_v6()`, `System.tenxc_v7()`, `System.tenxc_v7_tm()`) are exposed on `System` and the ASE `LoupDFT` calculator.
 
 ::: loupdft.system.System
     options:
@@ -309,12 +309,50 @@ Crystal GIPAW NMR is invoked on a periodic `System` via `System.nmr()` (document
 
 ## TenXC Functional
 
-See [TenXC Functional](../tenxc.md) for the mathematical formulation (`TenXC.v4`, `TenXC.screened`, Periodic `System.tenxc_v5()`), energy decomposition, and benchmark panels.
+See [TenXC Functional](../tenxc.md) for the mathematical formulation, verified accuracy & GPU speed benchmarks (`TenXCV7.v7_1`, `TenXCV7.v7_1_tm`, `TenXCV7.v7_0`, Periodic `System.tenxc_v7()` / `tenxc_v7_tm()`, `TenXC.v6`, `System.tenxc_v6()`, and legacy `TenXC.v4` / `TenXC.screened` / `System.tenxc_v5()`).
+
+::: loupdft.tenxc_v7.TenXCV7
+    options:
+      heading_level: 3
+      show_if_no_docstring: true
+
+::: loupdft.tenxc_v7.TenXCV7Result
+    options:
+      heading_level: 3
+      show_if_no_docstring: true
+
+::: loupdft.tenxc_v7_nmr.giao_shielding
+    options:
+      heading_level: 3
+
+::: loupdft.tenxc_v7_grad.nuc_grad_scf
+    options:
+      heading_level: 3
+
+::: loupdft.tenxc_v7_grad.nuc_grad_correlated
+    options:
+      heading_level: 3
+
+::: loupdft.periodic_tenxc_v7.periodic_tenxc_v7
+    options:
+      heading_level: 3
+
+::: loupdft.periodic_tenxc_v7.periodic_tenxc_v7_tm
+    options:
+      heading_level: 3
 
 ::: loupdft.tenxc.TenXC
     options:
       heading_level: 3
       show_if_no_docstring: true
+
+::: loupdft.tenxc_grad.nuc_grad_scf
+    options:
+      heading_level: 3
+
+::: loupdft.tenxc_grad.nuc_grad_correlated
+    options:
+      heading_level: 3
 
 ::: loupdft.tenxc.imaginary_freq_quadrature
     options:

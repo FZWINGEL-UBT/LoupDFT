@@ -246,13 +246,14 @@ In mode `3`, `Device::calibrate_gemm_emulation()` benchmarks native vs. emulated
 !!! note "Optional real-space projectors at $\Gamma$"
     For norm-conserving real $\Gamma$-point systems, `rs_projectors` (default `0.0`, reciprocal space) enables King–Smith Gaussian-masked real-space non-local projectors with sphere radius factor `rs_projectors` (e.g., `2.5`) and mask exponent `rs_mask` (default `2.0`). Forces, stress, and Hubbard projectors always remain in reciprocal space.
 
-## Periodic exact exchange, GKS, and TenXC v5
+## Periodic exact exchange, GKS, and TenXC v5–v7.1
 
 Starting from a converged single-GPU norm-conserving `System` on a full uniform k-mesh (`symmetry=False`), LoupDFT provides post-SCF exact-exchange, nonlocal van der Waals, and fifth-rung correlation methods that never alter the parent SCF state or its forces:
 
 - **`s.exx(omega=0.42)`:** Frozen valence exact exchange (`e_x`, `e_x_lr`, `e_x_sr`) and Born–von Karman zero-mode corrections (`chi`, `chi_lr`, `chi_sr`) in Ha/cell for spin-paired insulators.
 - **`s.rvv10(b=10.0, c=0.0093)`:** $O(N \log N)$ periodic rVV10 nonlocal van der Waals correlation energy on the density FFT grid (`src/operators/periodic_rvv10.cu`).
-- **`s.tenxc_v5(...)` (blessed Periodic TenXC v5 preset; also `s.tenxc()` and `s.tenxc_v4()`):** Zero-parameter dielectric-dependent hybrid GKS (`a_lr_scf="ddh"` $\to 1/\varepsilon_\infty$ for insulators, automatically `0` for metals, with optional `ddh_init_alpha` and `ddh_escape_false_metal=True` to escape false-metal semilocal parents on 3d-TM oxides) using $\omega = 0.25\ \text{Bohr}^{-1}$, exact-constraint ITYH `sr-r2SCAN` exchange, promoted default `sr_c="r2scan_drpa"` (or `"pbe_drpa"`), 100% LR-EXX + rSE + G-space LR-dRPA with exact $q \to 0$ optical head/wings and metallic Drude plasma frequency, collinear spin (`nspin=1,2`), smearing, NLCC, rank-revealing ACE, complete-basis anisotropic $O(1/V_{\text{super}})$ LR-EXX quadrupole finite-size correction, and exact G-space Parseval GEMMs (`LrBandExchange`, velocity commutator, RPA body, and stacked 56-bit Ozaki complex GEMMs).
+- **`s.tenxc_v7(...)` & `s.tenxc_v7_tm(...)` (recommended Periodic TenXC v7.1 presets):** Zero-outer-loop `SEX-1shot` ($W_0 = W[\mathrm{r}^2\mathrm{SCAN}]$, `0.35 eV` 8-insulator gap MAE and `0.00 eV` metallic safeguards on `ReO3`/`Li`) + pure LR-only Bloch-ISDF `Full-PGG` / exact-FFT `PGG+UEG(c_s=1.0)` + resummed metallic `rSE(∞)` + SR-r²SCAN (`tenxc_v7_tm()` enables the optional zero-$\sigma^2$ `MR-OS-Ring` channel for correlated 3d oxides/metals; unresummed $\sigma^2=4$ MP2 is intentionally excluded in periodic solids). `3.1–7.1×` faster than `tenxc_v6()` on Si supercells and `4.8×` faster on Ice VIII.
+- **`s.tenxc_v6(...)` & `s.tenxc_v5(...)` (also `s.tenxc()` and `s.tenxc_v4()`):** Dielectric-dependent hybrid GKS (`a_lr_scf="ddh"` $\to 1/\varepsilon_\infty$ for insulators, `0` for metals) + G-space LR-dRPA (`v5`) and Bloch-ISDF + 3D $k$-FFT SOSEX/AXK (`v6`, `21–81×` faster than legacy dense G-space SOSEX), with $q \to 0$ optical head/wings, Drude response, collinear spin (`nspin=1,2`), smearing, NLCC, rank-revealing ACE, and anisotropic $O(1/V_{\text{super}})$ LR-EXX quadrupole finite-size correction.
 
 ```python
 with System(
@@ -261,15 +262,15 @@ with System(
     ecut=18.0, kmesh=(2, 2, 2), symmetry=False, nbands=16, xc="r2scan",
 ) as s:
     s.scf()
-    v5 = s.tenxc_v5()
-print("TenXC v5 total (Ha):", v5["e_tot"], "eps_inf:", v5["eps_inf"], "gap (Ha):", v5["gap"])
+    v7 = s.tenxc_v7()
+print("TenXC v7.1 total (Ha):", v7["e_tot"], "eps_inf:", v7["eps_inf_px"], "gap (eV):", v7["gap"] * 27.211386)
 ```
 
-Analytic forces and stress are not yet implemented for periodic EXX or `tenxc_v5()`. See [TenXC Functional](../tenxc.md) for the complete formulation, parameter reference, and solid-state benchmarks.
+Analytic forces and stress are not yet implemented for periodic EXX or `tenxc_v5()`–`tenxc_v7()`. See [TenXC Functional](../tenxc.md) for the complete formulation, parameter reference, and solid-state benchmarks.
 
 ## Where to go next
 
-- Run periodic fifth-rung GKS + G-space LR-dRPA (`System.tenxc_v5()`): [TenXC Functional](../tenxc.md)
+- Run periodic fifth-rung `System.tenxc_v7()` / `tenxc_v7_tm()` / `tenxc_v6()` / `tenxc_v5()`: [TenXC Functional](../tenxc.md)
 - Add Hubbard corrections on localized shells: [DFT+U](dft-plus-u.md)
 - Compute crystal GIPAW NMR shieldings: [NMR Shielding (GIPAW & GIAO)](nmr.md)
 - Tune eigensolvers, Kerker/dielectric/LDOS mixing, and precision schedules: [Eigensolvers & SCF Mixing](solvers-and-mixing.md)

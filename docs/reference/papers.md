@@ -90,7 +90,7 @@ LoupDFT implements published electronic-structure methods across periodic plane-
 
 ---
 
-## Molecular & Periodic TenXC (v3–v5) and Fifth-Rung Correlation
+## Molecular & Periodic TenXC (v3–v7.1) and Fifth-Rung Correlation
 
 | Method / Component | Primary Citation(s) |
 | --- | --- |
@@ -106,6 +106,8 @@ LoupDFT implements published electronic-structure methods across periodic plane-
 | Spin-component-scaled & $\kappa$-regularized MP2 | S. Grimme, *J. Chem. Phys.* **118**, 9095 (2003); Y. Jung, R. C. Lochan, A. D. Dutoi & M. Head-Gordon, *J. Chem. Phys.* **121**, 9793 (2004); J. Lee & M. Head-Gordon, *J. Chem. Theory Comput.* **14**, 5203 (2018); J. Shee, M. Loipersberger, A. Rettig, J. Lee & M. Head-Gordon, *J. Phys. Chem. Lett.* **12**, 12084 (2021). |
 | Active-spectrum elliptic & spectral quadratures | G. H. Golub & J. H. Welsch, *Math. Comp.* **23**, 221 (1969); NIST Digital Library of Mathematical Functions (DLMF), §§19.12, 22.4, 22.13. |
 | Uniform-gas Lindhard response & local-hybrid gauge diagnostics | J. Lindhard, *K. Dan. Vidensk. Selsk. Mat. Fys. Medd.* **28**, 8 (1954); J. Jaramillo, G. E. Scuseria & M. Ernzerhof, *J. Chem. Phys.* **118**, 1068 (2003). |
+| TenXC v7.1 LR-ph-Dyson PGG exchange kernel, rALDA floor & LR-UEG QMC | M. Petersilka, U. J. Gossmann & E. K. U. Gross, *Phys. Rev. Lett.* **76**, 1212 (1996); T. Olsen & K. S. Thygesen, *Phys. Rev. B* **86**, 081103(R) (2012); S. Paziani, S. Moroni, P. Gori-Giorgi & G. B. Bachelet, *Phys. Rev. B* **73**, 155111 (2006). |
+| Tensor hypercontraction (AO-LS-THC) & periodic Bloch-ISDF | E. G. Hohenstein, R. M. Parrish & T. J. Martínez, *J. Chem. Phys.* **137**, 044103 (2012); R. M. Parrish et al., *J. Chem. Phys.* **137**, 224106 (2012); J. Lu & L. Ying, *J. Comput. Phys.* **302**, 329 (2015); W. Hu, L. Lin & C. Yang, *J. Chem. Theory Comput.* **13**, 5420 (2017). |
 | Counterpoise & benchmark sets (`GMTKN55`, `S66`) | S. F. Boys & F. Bernardi, *Mol. Phys.* **19**, 553 (1970); J. Řezáč, K. E. Riley & P. Hobza, *J. Chem. Theory Comput.* **7**, 2427 (2011); L. Goerigk, A. Hansen, C. Bauer, S. Ehrlich, A. Najibi & S. Grimme, *Phys. Chem. Chem. Phys.* **19**, 32184 (2017). |
 
 ---

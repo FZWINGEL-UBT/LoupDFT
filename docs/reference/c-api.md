@@ -1,9 +1,9 @@
 # C ABI Headers
 
-`libloupdft.so` exports **four** `extern "C"` headers under `include/` (169 functions total):
+`libloupdft.so` exports **four** `extern "C"` headers under `include/` (227 functions total):
 
-- `include/loupdft.h` (48 functions) — Plane-wave Kohn-Sham DFT, slab electrostatics, Periodic EXX / rVV10 / TenXC v4–v5, GIPAW NMR, runtime/device pool management, and operator-level test hooks.
-- `include/loupdft_gto.h` (96 functions) — Native GPU Gaussian-basis density fitting (DF / LDF / multi-GPU), device-resident SCF, COSX exchange, RKS/UKS/meta-GGA/VV10 XC grids, TenXC RPA/MP2/AC-SOSEX/AXK correlation, GIAO NMR, Dobson current-density response, GPU CPHF, analytic correlated GIAO-TenXC NMR, and analytic RKS/UKS nuclear gradients.
+- `include/loupdft.h` (51 functions) — Plane-wave Kohn-Sham DFT, slab electrostatics, Periodic EXX / rVV10 / TenXC v4–v7.1 (`ldft_system_tenxc_v6`, `ldft_system_tenxc_v7`), GIPAW NMR, runtime/device pool management, and operator-level test hooks (`ldft_test_v7_ueg`).
+- `include/loupdft_gto.h` (151 functions) — Native GPU Gaussian-basis density fitting (DF / LDF / multi-GPU), device-resident SCF, COSX exchange, RKS/UKS/meta-GGA/VV10 XC grids, TenXC v4–v6 RPA/MP2/AC-SOSEX/AXK/THC correlation, **TenXC v7.1** (`ldft_gto_vxc*_v7`, `ldft_gto_v7_corr[_uks]`, `ldft_gto_thc_v7_corr[_uks]`, `ldft_gto_v7_nmr_response`), GIAO NMR, Dobson current-density response, GPU CPHF, analytic correlated GIAO-TenXC NMR, and analytic RKS/UKS nuclear gradients.
 - `include/loupdft_solv.h` (24 functions) — GPU one-electron external-potential engine (`ext1e`), auxiliary RI far-field contractions, local Gaussian Pauli walls, implicit continuum solvation (SwIG C-PCM / COSMO / IEF-PCM / SS(V)PE and $O(N)$ ddCOSMO / ddPCM), and variational Thole-damped Polarizable Embedding (PE).
 - `include/loupdft_molecular.h` (1 function) — Standalone closed-shell CHNO $\omega$B97M-D3BJ/def2-TZVPPD labeling entry point.
 
@@ -73,12 +73,12 @@ int ldft_system_commit(ldft_system* s);                                       //
   - Real (`set_d`): `smearing_width`, `fixed_moment`, `scf_etol`, `scf_rtol`, `mix_alpha`, `mix_alpha_mag`, `mix_kerker_q0`, `mix_metric_q1`, `mix_aux_weight`, `mix_diel_eps`, `mix_screen_tol`, `mix_diel_ktf`, `mix_diel_rho0`, `mix_diel_gap_ref`, `mix_diel_eps_max`, `eig_tol_factor`, `eig_tol_floor`, `eig_noise_ratio`, `paw_step_energy`, `precond_eta`, `fp32_eig_floor_per_ecut`, `max_top_occupation`, `fp32_until`, `fp32_mix_reset`, `mgga_vtau_floor`, `restart_xl_reset`, `start_mag:<species>`.
   - Integer (`set_i`): `scf_max_iter`, `final_residual`, `mix_stall_reset`, `cuda_graphs`, `mix_history`, `mix_screen_iter`, `mix_fcc_repeats`, `mix_tau`, `mix_ldos`, `mix_ldos_model`, `mix_diel_local`, `direct_min` (`0..2`, reserve before commit), `direct_min_start`, `direct_min_iter`, `eig_iter`, `eig_iter_slab`, `shrink` (`0..2`), `precond` (`0..2`), `start_guess` (`0..3`), `restart_history`, `restart_fp32`, `restart_waves`, `restart_xl` (`0` or `3..7`), `restart_xl_steps`, `restart_xl_fp32` (`-1..2`), `restart_xl_rmm` (`0..4`), `restart_xl_eig`, `restart_xl_eig_last`, `restart_xl_h_fp32` (`-1..1`), `restart_xl_forces_fp32` (`-1..1`), `paw_single` (`0..2`), `profile`, `seed`, `verbose`, plus process-wide tuning keys `chol_single`, `host_eig`, `host_eig_batch`, `host_eig_threads`, `rng_gpu`.
 
-### Execution, Periodic EXX / TenXC v4–v5, Derivatives, Warm Restarts & NMR
+### Execution, Periodic EXX / TenXC v4–v7.1, Derivatives, Warm Restarts & NMR
 
 ```c
 int ldft_system_scf(ldft_system* s);
 
-/* Periodic exact exchange, rVV10, and Periodic TenXC (v3 / v4 / v5) */
+/* Periodic exact exchange, rVV10, and Periodic TenXC (v3 / v4 / v5 / v6 / v7.1) */
 int ldft_system_exx(ldft_system* s, double omega, double* values, int* counts);
 int ldft_system_tenxc_base(ldft_system* s, double* values, int* counts);
 int ldft_system_tenxc(ldft_system* s, int orbital_space, int ncore, int max_iter,
@@ -90,7 +90,32 @@ int ldft_system_tenxc_v4(ldft_system* s, int orbital_space, int ncore, int max_i
                          double vv10_scale, double vv10_b, double vv10_c,
                          int nomega, double pcut_sigma, int ddh_max_iter, double ddh_init_alpha, int flags,
                          double* values, int* counts);
+int ldft_system_tenxc_v6(ldft_system* s, int orbital_space, int ncore, int max_iter,
+                         double etol, double gtol, double omega, int sr_x, int sr_c,
+                         double a_lr_scf, double a_sr_scf, double a_sr, double c_sr_c, double vtau_floor,
+                         double vv10_scale, double vv10_b, double vv10_c,
+                         int nomega, double pcut_sigma, int ddh_max_iter, double ddh_init_alpha, int flags,
+                         int xring_mode, int nomega_xring, double xring_lr_tol, int rse_mode, int xring_flags,
+                         int n_response_gpus, const int* response_gpus,
+                         double* values, int* counts);
+int ldft_system_tenxc_v7(ldft_system* s, int sex_mode, int lr_mode, int mr_mode, int rse_mode,
+                         int ncore, int max_sex_iter, double etol, double gtol,
+                         double omega_x, double omega_lo, double omega_hi,
+                         double a_sr, double alpha_mr, double c_s, double vtau_floor,
+                         int nomega, double pcut_sigma, int n_mu, int use_isdf_pi, int flags,
+                         double* values, int* counts);
+```
 
+**Periodic TenXC v7.1 (`ldft_system_tenxc_v7`) option encodings:**
+
+- `sex_mode`: `0` frozen `r2SCAN` orbitals, `1` `SEX-1shot` ($W_0 = W[\mathrm{r}^2\mathrm{SCAN}]$, default, zero outer DDH loop), `2` iterated `SEX-SCF`.
+- `lr_mode`: `0` `dRPA`, `1` Bloch-ISDF `Full-PGG` (default), `2` exact-FFT `PGG+UEG(c_s=1.0)`, `3` `Iso-PGG` (uniform `nspin=1/2` neutral-$X(i\omega)$ $\max(x, 0)$ floor and $q=0$ $P_\perp$ projection).
+- `mr_mode`: `0` none (pure LR-only, default), `1` zero-$\sigma^2$ Periodic `MR-OS-Ring` (unresummed $\sigma^2=4.0$ MP2 is intentionally excluded).
+- `rse_mode`: `1` exact resummed metallic `rSE(∞)` (default), `2` semicanonical PT2.
+- `flags` bitmask: bit `0` = `include_head_wings`, bit `1` = `include_exx_velocity`, bit `2` = `include_exx_quadrupole`.
+- Outputs: `values[34]` (energy terms, `gap_r2scan`/`gap_sex_1shot`/`gap`, `eps_inf_rpa`/`eps_inf_px`, `omega_p2`, `w_lr_00_ratio`, `e_x_lr_quad`, `k_tf2`, `mag_sex`) and `counts[10]` (`sex_iterations, nk, nbands, nspin, ncore, nq, ng_lr_max, nomega, n_mu, flags_used`).
+
+```c
 /* Forces, stress & crystal GIPAW NMR */
 int ldft_system_forces(ldft_system* s);                                       // both forces and stress
 int ldft_system_derivatives(ldft_system* s, int forces, int stress);          // either or both
@@ -203,6 +228,7 @@ Opaque handle: `typedef struct ldft_gto ldft_gto;`
   - `ldft_gto_rpa_ex`: Extended closed-shell modes `0..8`: frequency/Laplace/$\kappa$-OS-MP2 (`3`, `4`), screened LR dRPA (`5`), signed pure-SR Laplace OS correction (`6`), exact canonical closed-shell RI-MP2 (`7`, OS + SS with $\kappa = \text{omegas}[0] \ge 0$), and fused RI-dRPA + canonical $\kappa$-OS/SS RI-MP2 reusing a single $B_{P,ia}$ transform (`8`), plus `ozaki_slices` (`0` default, `2..9` Ozaki, `-1` in-core FP32).
   - `ldft_gto_rpa_uks`: Spin-polarized open-shell GPU Sylvester RI-dRPA (`0`), UKS AC-SOSEX (`1`), UKS AXK (`2`), exact canonical UKS OS+SS RI-MP2 (`7`), and fused UKS RI-dRPA + canonical $\kappa$-OS/SS RI-MP2 (`8`); supports $n_{\text{occ},\beta} = 0$.
   - `ldft_gto_rpa_on`: Explicit multi-GPU in-core response across `gpus[nranks]` for modes `0, 3, 4, 5, 6`, returning per-rank `layout[nranks][4]` (`device, first_node, node_count, B_elem_bytes`) and `compute[nranks]` seconds.
+  - **TenXC v6 AO-LS-THC & TenXC v7.1 (`include/loupdft_gto.h`):** `ldft_gto_thc_*` (OV-BOMP AO-LS-THC factorizations and $O(N^3)/O(N^4)$ correlation), `ldft_gto_vxc*_v7` / `ldft_gto_fxc_*_v7` / `ldft_gto_xc_grad*_v7` (exact 3D-UEG-matched `v7-diff`, zero-$\sigma^2$ `MR-OS-Ring` via `omega_c_hi < 0`, and pure LR via `omega_c_hi == 0`), `ldft_gto_v7_corr[_uks]` & `ldft_gto_thc_v7_corr[_uks]` (RI & THC `LR-ph-Dyson` + `OS-MP2_diff` or `MR-OS-Ring` via `sigma2 < 0`), and `ldft_gto_v7_nmr_response` (fused 2-index GPU GIAO NMR & Tier-2 nuclear gradient response).
 
 ### Molecular GIAO NMR, Dobson Current Response, GPU CPHF & Correlated GIAO-TenXC NMR
 

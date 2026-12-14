@@ -7,7 +7,7 @@ hide:
 
 # LoupDFT
 
-A GPU-native C++20 and CUDA electronic-structure engine that keeps the plane-wave Kohn-Sham self-consistent cycle on one or several GPUs in a node, paired with a native GPU Gaussian-type orbital (GTO) molecular engine (`NativeRKS`/`NativeUKS`), GPU implicit solvation, polarizable embedding and QM/MACE coupling, crystal GIPAW / molecular GIAO / correlated TenXC / Curie pNMR shielding, and the molecular (`TenXC.v4`) and periodic (`System.tenxc_v5`) fifth-rung functional.
+A GPU-native C++20 and CUDA electronic-structure engine that keeps the plane-wave Kohn-Sham self-consistent cycle on one or several GPUs in a node, paired with a native GPU Gaussian-type orbital (GTO) molecular engine (`NativeRKS`/`NativeUKS`), GPU implicit solvation, polarizable embedding and QM/MACE coupling, crystal GIPAW / molecular GIAO / correlated TenXC / Curie pNMR shielding, and the **`TenXC v7.1`** unified molecular (`TenXCV7.v7_1`, `TenXCV7.v7_1_tm`) and periodic (`System.tenxc_v7`, `System.tenxc_v7_tm`) fifth-rung functional.
 
 <div class="loupdft-badges">
   <span class="loupdft-badge">C++20 / CUDA</span>
@@ -26,7 +26,7 @@ A GPU-native C++20 and CUDA electronic-structure engine that keeps the plane-wav
 </div>
 
 !!! warning "Research code under active development"
-    LoupDFT is built layer by layer with every operator gated against independent oracles ([Oracle Verification](verification.md)), but several features remain outside its verified scope — including external-oracle verification of PAW/ultrasoft meta-GGAs, hardware execution of the AMD ROCm/HIP port (MI210 verification bundle packaged, hardware parity pending), analytic nuclear forces and stress for molecular and periodic TenXC (and periodic EXX/GKS is currently post-SCF energy-only on norm-conserving uniform k-meshes), and spin-orbit coupling, non-collinear magnetism, or TDDFT. Read [Limitations & Roadmap](limitations.md) before relying on it for production studies.
+    LoupDFT is built layer by layer with every operator gated against independent oracles ([Oracle Verification](verification.md)), but several features remain outside its verified scope — including external-oracle verification of PAW/ultrasoft meta-GGAs, hardware execution of the AMD ROCm/HIP port (compiles cleanly with 0 warnings across `gfx90a,gfx942,gfx1100`, hardware parity pending), molecular AO-LS-THC nuclear gradients and periodic `System.tenxc_*` post-SCF forces/stress (dense-RI molecular `TenXC v6` & `v7.1` analytic nuclear gradients are built; periodic EXX/TenXC is post-SCF energy-only on norm-conserving uniform k-meshes), and spin-orbit coupling, non-collinear magnetism, or TDDFT. Read [Limitations & Roadmap](limitations.md) before relying on it for production studies.
 
 ## Quick look
 
@@ -70,7 +70,7 @@ A GPU-native C++20 and CUDA electronic-structure engine that keeps the plane-wav
     atoms.calc.close()
     ```
 
-See the [Quickstart](quickstart.md) for runnable examples covering plane-wave SCF, asymmetric slab dipole/2D truncation, ASE, native molecular `NativeRKS`/`NativeUKS` SCF and gradients, implicit solvation & QM/MACE, crystal GIPAW / molecular GIAO / Curie pNMR, molecular `TenXC.v4` + correlated GIAO-TenXC NMR, and periodic `System.tenxc_v5()`.
+See the [Quickstart](quickstart.md) for runnable examples covering plane-wave SCF, asymmetric slab dipole/2D truncation, ASE, native molecular `NativeRKS`/`NativeUKS` SCF and gradients, implicit solvation & QM/MACE, crystal GIPAW / molecular GIAO / Curie pNMR, molecular `TenXCV7.v7_1` / `v7_1_tm` (+ GIAO NMR & analytic nuclear gradients), and periodic `System.tenxc_v7()`.
 
 ## Core capabilities
 
@@ -100,11 +100,11 @@ See the [Quickstart](quickstart.md) for runnable examples covering plane-wave SC
 
     [NMR Shielding Guide](guide/nmr.md)
 
--   **TenXC Functional (Molecular v4 & Periodic v5)**
+-   **TenXC Functional (`v7.1` Unified Molecular & Periodic)**
 
     ---
 
-    GPU-native fifth-rung range-separated hybrid + long-range direct RPA + semi-canonical `rSE` engine: validated molecular `TenXC.v4` (exact ITYH `sr-r2SCAN`, closed-shell & UKS/ROKS, canonical OS+SS SR-MP2, UKS AC-SOSEX/AXK exchange rings, GPU VV10, CIAH Newton-SCF & orbital-Hessian stability, correlated GIAO-NMR) alongside legacy `TenXC.screened`, and periodic `System.tenxc_v5()` (EXX/GKS, DDH dielectric screening, G-space LR-dRPA with $q \to 0$ head/wings & Drude, `rVV10`, `nspin=2`, smearing, NLCC, anisotropic quadrupole correction).
+    Strictly-$O(N^3)/O(N^4)$ GPU-native fifth-rung functional: flagship molecular **`TenXCV7.v7_1`** (`Iso-PGG` LR-ph-Dyson + $\sigma^2=4.0$ `OS-MP2_diff`, auto AO-LS-THC, native GIAO NMR & analytic nuclear gradients) and zero-$\sigma^2$ **`TenXCV7.v7_1_tm`** (`MR-OS-Ring` for 3d-TM spin states & metal NMR), periodic **`System.tenxc_v7()` / `tenxc_v7_tm()`** (`SEX-1shot` + Pure LR-only Bloch-ISDF `Full-PGG` + `rSE(∞)` + optional `MR-OS-Ring`), plus `TenXC.v6` / `System.tenxc_v6()` and legacy `TenXC.v4` / `System.tenxc_v5()`.
 
     [TenXC Deep Dive](tenxc.md)
 
@@ -154,7 +154,7 @@ End-to-end dense **PBE0 GIAO NMR** on **1–4× NVIDIA A100 SXM4 (80 GB)** with 
 | `Ala4 / pcSseg-3` (2238 AO, 1 sample) | 19.53 s | 10.08 s | **5.32 s** | 22.92 GiB |
 | `Ala8 / pcSseg-2` (2064 AO, 3865 aux, 1 sample) | *(host work planned)* | 15.40 s | **7.86 s** | 36.00 GiB |
 
-On **molecular `TenXC.v4`**, fused GPU RI-dRPA + canonical SR-MP2 delivers **2.16×–3.44×** ABBA wall-time speedups on 3d-TM and UKS complexes ($\mathrm{Fe(CO)_5}$, $\mathrm{Mn(CO)_5}$) on an RTX 4000 Ada (`b989cc2`), and matched-basis `pcSseg-2` correlated `TenXC.v4-FULL` GIAO-NMR reaches **4.67 ppm MAE** against GIAO-CCSD(T) across 17 heavy nuclei in 12 molecules (vs. 5.07 ppm GIAO-CCSD, 15.78 ppm GIAO-MP2, and 38.33 ppm PBE0; `1ecdb91`). On **periodic `TenXC v5`**, G-space Parseval GEMMs and stacked Ozaki contractions cut `NiO` AFM-II (`2×2×2`) to **6.61 s** (**35.1×** vs. `cf2b38b`), `LiCoO2` (`2×2×2`) to **2.51 s**, and 28-atom `LiMnPO4` (`nspin=2`, 136 bands) to **217.2 s** on one RTX 4000 Ada (`2856bbd`, `e2ae765`), with a 4-cathode zero-`+U` Li-ion battery voltage MAE of **0.11 V** (`8063c1a`). Full timing methodology, XL-BOMD NVE drift, periodic/molecular scaling, and TenXC benchmarks are collected in [Performance Benchmarks](benchmarks.md).
+On **molecular `TenXC v7.1`** (`380717b`), flagship **`TenXCV7.v7_1`** reaches **2.64 kcal/mol MAE** on 3d-TM5 (sub-1 kcal **0.96 kcal/mol** on octahedral Fe(II) `TM4`), **0.53 kcal/mol** on homodesmotic ASE (**4.9×** better than `v6`), and **4.57 ppm MAE / 5.78 ppm RMSE** on Main-16 `pcSseg-2` GIAO NMR vs. `GIAO-CCSD(T)` (beating `GIAO-CCSD` `5.71 / 9.70`), while zero-$\sigma^2$ **`TenXCV7.v7_1_tm`** (`MR-OS-Ring`) achieves **1.20 kcal/mol MAE** on non-CO Ni(II) spin states (**5.8×** better than `v6`) and tames `Fe(CO)5` `⁵⁷Fe` NMR in **89.4 s** (`19.3×` vs. CPU) on an RTX A4000. On one RTX 4000 Ada (`sm_89`, 20 GiB, mirrored `ABBA`), `TenXCV7.v7_1` runs 110-atom `C36H74/def2-SVP` in **42.98 s** (`v7_1_tm`: **40.95 s**, **1.27×–1.33× faster** and `664 MiB` lower VRAM than `TenXC v6`), 146-atom `C48H98/def2-SVP` in **171.56 s** (`v7_1_tm`: **163.83 s**, `7.6×` faster build than `v7.0`), and `Caffeine/pcSseg-1` GIAO NMR in **353 s** (**2.34× faster** than `v6`). On **periodic `System.tenxc_v7()`**, zero-DDH-loop `SEX-1shot` + Bloch-ISDF `Full-PGG` hits **0.35 eV** 8-insulator band-gap MAE with exact **0.00 eV** metallic safeguards (`ReO3`, `Li`), **3.1×–7.1×** GPU speedups on `Si 4×4×4`, and `3.845 V` on cubic `LiMn2O4` (alongside legacy `TenXC v5` `6.61 s` `NiO` and `0.11 V` 4-cathode MAE). Full timing methodology, XL-BOMD NVE drift, periodic/molecular scaling, and TenXC benchmarks are collected in [Performance Benchmarks](benchmarks.md).
 
 ## The Loup ecosystem
 

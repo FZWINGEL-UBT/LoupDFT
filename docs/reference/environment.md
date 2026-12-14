@@ -28,6 +28,8 @@ Complete reference of every environment variable read by `libloupdft.so` (`src/`
 | `LOUPDFT_TENXC_LR_TENSOR` | `"1"` (on) | `src/api/periodic_tenxc_v4.cu` | Enables the exact G-space Parseval long-range band-exchange tensor (`LrBandExchange`, zero 3D FFTs per GKS/DDH iteration for $\omega > 0$). Set `"0"` to fall back to FFT-based `add_exchange_occ` for A/B testing. |
 | `LOUPDFT_TENXC_GSPACE_VEL` | `"1"` (on) | `src/derived/periodic_rpa_gspace.cu` | Evaluates the periodic LR exact-exchange velocity commutator $i[K_{\text{LR}}, \mathbf{r}] = \partial K_{\text{LR}}/\partial\mathbf{k}$ via G-space Parseval GEMMs and GPU 3D Miller LUTs (zero 3D FFTs). Set `"0"` for the FFT fallback. |
 | `LOUPDFT_TENXC_GSPACE_RPA` | `"1"` (on) | `src/derived/periodic_rpa_gspace.cu` | Builds periodic G-space LR-dRPA transition tiles directly via plane-wave gather + batched c32/c64 GEMMs (zero 3D FFTs, whenever `!real_gamma` or `d_gamma_pos` is available). Set `"0"` to fall back to real-space orbital FFT caching. |
+| `LOUPDFT_TENXC_THC` | `"auto"` | `loupdft/tenxc.py`, `loupdft/tenxc_v7.py` | Controls molecular AO-LS-THC $O(N^3)/O(N^4)$ correlation dispatch: `"auto"` engages THC automatically at $N_{\mathrm{AO}} \ge 1000$ (`TenXCV7`) or whenever $B_{P,ia}$ exceeds free VRAM; `"0"` forces exact RI; `"1"` forces THC. |
+| `LOUPDFT_TC_MODE` | auto (GPU arch) | `src/numerics/blas.cu` | Selects low-precision tensor-core GEMM mode in correlation contractions: `simt`/`0`, `tf32`/`1`, `bf16x2`/`2`, or `fp16x2`/`3`. Auto selects `bf16x2` on datacenter `sm_80`/`sm_90`/`sm_100` and ROCm/HIP, and FP32 `simt` on workstation `sm_86`/`sm_89`/`sm_120`. |
 
 ---
 

@@ -1,6 +1,6 @@
 # Performance Benchmarks
 
-Every figure on this page is a **direct wall-time measurement** recorded in `README.md`, `PLAN.md`, `plans/tenxc-v3.md`, and verified commits on `main` (`92e0c73`). No roofline projections or cross-GPU extrapolations are included. Each table specifies the GPU architecture, software baseline, precision policy, and commit provenance.
+Every figure on this page is a **direct wall-time measurement** recorded in `README.md`, `PLAN.md`, `plans/tenxc-v3.md`, and verified commits on `main` (through **`TenXC v7.1`** `380717b` and `TenXC v6` Wave-2 `2197f42`). No roofline projections or cross-GPU extrapolations are included. Each table specifies the GPU architecture, software baseline, precision policy, and commit provenance.
 
 ---
 
@@ -198,6 +198,38 @@ Same-host comparison on Murphy (1× RTX 4000 Ada vs. 18-core Xeon w5-2565X with 
 
 ---
 
+## TenXC v7.1 & v6 Scaling, GIAO NMR & Periodic GPU Benchmarks
+
+### Mirrored `ABBA` Molecular `TenXC v7.1` vs. `v7.0` / `v7_base` / `TenXC v6` (RTX 4000 Ada, 20 GiB)
+
+Measured on completely idle `leeloo` (**1× NVIDIA RTX 4000 Ada, `sm_89`, 20 GiB VRAM**, `OMP_NUM_THREADS=8 OPENBLAS_NUM_THREADS=8`) in fresh isolated child processes with 50 ms NVML peak VRAM polling (`LOUPDFT_TENXC_THC=auto`, exact FP64 RI reference verified on `H2O`..`coronene`). Compares `v7_base` (`1c966f0`), `TenXC v6` (Wave-2 `tenxc-v6-on4` `2197f42` with OV-BOMP THC & zero-spill DF), `TenXC v7.0` (`fd01b09`), and **`TenXC v7.1`** (`380717b`: flagship `v7_1` `sc_a35_x40` + zero-$\sigma^2$ `v7_1_tm` `MR-OS-Ring` + 1-pass host-spilled compressed DF build in `gto_df.cu`):
+
+| Case (Basis, $N_{\text{AO}}$, Atoms) | `v7_base` (`1c966f0`) | `TenXC v6` (Wave-2) | `TenXC v7.0` (`fd01b09`) | **`TenXC v7.1` (`v7_1` / `v7_1_tm`)** | Speedup / VRAM & Energy Parity |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `H2O` (`def2-tzvp`, 43, 3) | 0.71 s | 0.80 s (`1,986 MiB`) | **0.63 s** (`924 MiB`) | **0.63 s** (`924 MiB`) | **1.27×** vs `v6`, **2.15×** less VRAM (`+4.9e-9 Ha`) |
+| `C6H6` (`def2-tzvp`, 222, 12) | 3.35 s | — (`4,148 MiB`) | **1.53 s** (`2,442 MiB`) | **1.53 s** (`2,442 MiB`) | **2.19×** vs `v7_base`, **1.70×** less VRAM (`+2.6e-7 Ha`) |
+| `C16H34` (`def2-svp`, 394, 50) | 28.04 s | — (`11,480 MiB`) | **7.00 s** (`6,848 MiB`) | **7.00 s** (`6,848 MiB`) | **4.01×** vs `v7_base`, **1.68×** less VRAM (`+2.1e-8 Ha`) |
+| `Caffeine` (`def2-tzvp`, 494, 24) | 20.38 s | — (`12,066 MiB`) | **7.74 s** (`7,634 MiB`) | **7.74 s** (`7,634 MiB`) | **2.63×** vs `v7_base`, **1.58×** less VRAM (`+1.8e-6 Ha`) |
+| `C24H50` (`def2-svp`, 586, 74) | 76.19 s (`15,646 MiB`) | 15.13 s (`18,010 MiB`) | **16.45 s** (`14,386 MiB`) | **16.45 s** (`14,386 MiB`, RI) | **4.63×** vs `v7_base`, **3.6 GiB** less VRAM vs `v6` (`-9.5e-8 Ha`) |
+| `Coronene` (`def2-tzvp`, 816, 36) | 78.36 s (`17,564 MiB`) | 32.91 s (`17,972 MiB`) | **34.61 s** (`17,578 MiB`) | **34.61 s** (`17,578 MiB`, RI) | **2.26×** vs `v7_base`; **1.80×** faster corr vs `v6` (`-2.3e-7 Ha`) |
+| **`C36H74`** (`def2-svp`, 874, 110) | 201.33 s (`19,764 MiB`) | 54.49 s (`17,992 MiB`, THC) | 42.83 s (`17,684 MiB`) | **`42.98 s`** (`17,328 MiB`) / **`40.95 s`** (`v7_1_tm`, RI) | **4.7×** vs `v7_base`, **1.27×–1.33× faster than `v6`**, `664 MiB` less VRAM |
+| **`C48H98`** (`def2-svp`, 1162, 146) | **OOM** (`20 GiB`) | 142.39 s (`18,010 MiB`, THC) | 460.94 s (`bld=333.8 s`) | **`171.56 s`** (`bld=43.7 s`) / **`163.83 s`** (`v7_1_tm`, THC) | **7.6×** faster build (`fit_x` `>26×`), **2.69×–2.81×** vs `v7.0`, `0` OOM |
+| **`C6H6` GIAO NMR** (`pcSseg-2`, 300) | — | 103.83 s (`6,890 MiB`) | **99.93 s** (`6,786 MiB`) | **99.93 s** (`6,786 MiB`) | **1.04×** faster & lower VRAM than `v6` |
+| **`Caffeine` GIAO NMR** (`pcSseg-1`, 288) | — | `> 600 s` *(timeout; `828 s`)* | **353.16 s** (`15,242 MiB`) | **353.16 s** (`15,242 MiB`) | **2.34× faster than `TenXC v6`** |
+| `Alanine` Correlated Grad (`def2-svp`, 119) | — | — (`3,224 MiB`) | **11.84 s** (`2,088 MiB`) | **11.84 s** (`2,088 MiB`) | **1.54×** lower VRAM vs `v6` |
+
+### `TenXC v7.1` GPU 3d-TM NMR & Periodic Plane-Wave Speedups (`380717b`)
+
+- **GPU 3d-TM `MR-OS-Ring` GIAO NMR (`pcSseg-2`, `coraline` RTX A4000 `sm_86`, 16 GiB):**
+  - `Ni(CO)4` (`nao=361`): **`56.6 s`** (`scf=7.5 s`, `nmr=49.1 s`) vs. `831.2 s` CPU prototype (**`14.7×` speedup**), `⁶¹Ni = -1,402.4 ppm`.
+  - `Fe(CO)5` (`nao=433`): **`89.4 s`** (`scf=9.4 s`, `nmr=80.1 s`) vs. `1,723.3 s` CPU prototype (**`19.3×` speedup**), `⁵⁷Fe = -2,318.8 ppm`.
+- **Native GPU Periodic `System.tenxc_v7()` (`SEX-1shot` + Bloch-ISDF `Full-PGG`, zero DDH loop):**
+  - `Si` (`4×4×4`): **`73.4 s`** (`a_sr=0.25`, full-PW `K_SR`) / **`32.2 s`** (`a_sr=0.00`) on RTX A4000 (`sm_86`) vs. `228 s` CPU prototype (**`3.1×–7.1×` speedup**).
+  - `Ice VIII`: **`26.4 s`** on RTX 4000 Ada (`sm_89`) vs. `126.3 s` CPU prototype (**`4.8×` speedup**).
+- **Wave-2 `TenXC v6` (`tenxc-v6-on4` `2197f42`, merged into `main`):** OV-BOMP AO-LS-THC (`4.5×–8.7×` molecular correlation), periodic Bloch-ISDF + 3D $k$-FFT (`21×–81×`), and single-pass fused G-space `dRPA + xring` + zero-FFT `LrBandExchange` (`8.7×–17.8×`).
+
+---
+
 ## Molecular TenXC v4, Correlated NMR & Phase 2 Timings
 
 ### Molecular `TenXC.v4` 3d-TM & Open-Shell UKS Speedups (`b989cc2`, `837fbbe`, `1948a2f`, `9ec48e5`)
@@ -324,5 +356,5 @@ Dense PBE0 GIAO NMR (`def2-universal-jkfit`, grids `0 → 3`, SCF `1e-10 Ha` / `
 
 - [Oracle Verification](verification.md) — accuracy bounds behind all timed configurations
 - [Multi-GPU & ROCm/HIP](guide/multi-gpu-and-rocm.md) — rank layout, scaling bottlenecks, and ROCm status
-- [TenXC Functional](tenxc.md) — chemistry panels, ablations, and molecular/periodic v4/v5 details
+- [TenXC Functional](tenxc.md) — `TenXC v7.1` & `v6` formulations, chemistry panels, NMR & periodic solid-state tables, and legacy v4/v5 details
 - [Warm Restarts & XL-BOMD](guide/restarts-and-xlbomd.md) — dynamics settings and NVE drift behavior

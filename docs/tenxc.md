@@ -5,15 +5,16 @@ hide:
 
 # TenXC: Range-Separated Fifth-Rung Functional on GPU
 
-**TenXC** is LoupDFT's native GPU range-separated hybrid and fifth-rung post-SCF electronic-structure engine, spanning both **isolated molecules** (`loupdft.tenxc.TenXC`, locked **`TenXC.v4`** preset on the GPU GTO stack; [Molecular GTO & DF-RKS](guide/molecular-gto.md)) and **periodic solids** (`System.tenxc_v5()` / `System.tenxc_v4()` on the GPU plane-wave stack; [Plane-Wave DFT](guide/plane-wave.md)), together with **exact analytic GPU correlated GIAO NMR shielding, hyperfine coupling, and Curie paramagnetic NMR** (`loupdft.tenxc_nmr`, `loupdft.tenxc_nmr_uks`; [NMR Shielding (GIPAW & GIAO)](guide/nmr.md)).
+**TenXC** is LoupDFT's native GPU range-separated hybrid and fifth-rung electronic-structure engine, now headlined by **`TenXC v7.1` ("Unified Loup-Parquet")** across both **isolated molecules** (`loupdft.tenxc_v7.TenXCV7`, flagship **`TenXCV7.v7_1`** and zero-$\sigma^2$ 3d-TM **`TenXCV7.v7_1_tm`** presets with $O(N^3)/O(N^4)$ RI & AO-LS-THC, native GPU analytic GIAO NMR `loupdft.tenxc_v7_nmr`, and analytic Tier-1/Tier-2 nuclear gradients `loupdft.tenxc_v7_grad`) and **periodic solids** (`System.tenxc_v7()` / `System.tenxc_v7_tm()` in `loupdft.periodic_tenxc_v7` on the GPU plane-wave stack; [Plane-Wave DFT](guide/plane-wave.md)), alongside **`TenXC v6`** (`TenXC.v6`, `System.tenxc_v6()`, dense-RI analytic nuclear gradients `loupdft.tenxc_grad`) and legacy **`TenXC.v4` / `System.tenxc_v5()`** (`loupdft.tenxc`, `loupdft.tenxc_nmr`, `loupdft.tenxc_nmr_uks`; [Molecular GTO & DF-RKS](guide/molecular-gto.md), [NMR Shielding (GIPAW & GIAO)](guide/nmr.md)).
 
-Rather than bolting empirical D3/D4 dispersion or empirical Hubbard $+U$ parameters onto a semilocal functional, TenXC partitions the Coulomb interaction into a short-range regime treated by exact-constraint range-separated semilocal meta-GGA DFT (plus short-range exact exchange and canonical spin-component-scaled short-range MP2 in molecules) and a smooth long-range regime treated with 100% exact Hartree–Fock exchange, semicanonical renormalized single excitations (`rSE`), and GPU-native long-range direct random-phase-approximation (`lr-dRPA`, plus optional GPU UKS/RKS `AC-SOSEX` or `AXK` exchange rings in molecules).
+Rather than bolting empirical D3/D4 dispersion or Hubbard $+U$ parameters onto a semilocal functional, **TenXC v7.1** uses a strictly $O(N^3)/O(N^4)$ three-range cusp-free decomposition with **zero $O(N^5)$ contractions**: exact-constraint short-range ITYH $\mathrm{r}^2\mathrm{SCAN}$ exchange and 3D-UEG-matched short-range correlation, a smooth long-range particle–hole Dyson correlation channel with a non-empirical PGG exchange kernel (`Iso-PGG` in molecules, Bloch-ISDF `Full-PGG` / exact-FFT `PGG+UEG` in solids) under a uniform neutral-$X(i\omega)$ rALDA floor, and a cusp-free mid-range opposite-spin correlation channel ($\sigma^2=4.0$ `OS-MP2_diff` in molecular `v7_1` or zero-$\sigma^2$ `MR-OS-Ring` in `v7_1_tm` and periodic `tenxc_v7_tm`).
 
-!!! info "Current scope and release status (`origin/main`)"
-    - **Molecular `TenXC.v4(mol)`** (`loupdft/tenxc.py`): Locked preset supporting closed-shell, open-shell unrestricted (`UKS`), restricted open-shell (`ROKS`), and 3d transition-metal complexes, with exact ITYH short-range $\mathrm{r}^2\mathrm{SCAN}$ exchange, canonical OS+SS SR-MP2, CIAH second-order Newton-SCF, GPU orbital-Hessian stability analysis, optional implicit solvation and polarizable/ML embedding, and zero empirical dispersion (`vv10_scale=0.0`).
-    - **Periodic `System.tenxc_v5()`** (`loupdft/system.py`, `src/api/periodic_tenxc_v4.cu`): Blessed zero-parameter periodic preset with self-consistent dielectric-dependent hybrid (`DDH`, $\alpha_{\mathrm{LR}} = 1/\varepsilon_\infty$ for insulators, `0` for metals) GKS orbitals, exact-constraint ITYH `sr-r2SCAN` exchange, promoted default `sr_c="r2scan_drpa"`, G-space `lr-dRPA` with exact $\mathbf{q}\to\mathbf{0}$ optical head/wings and metallic Drude plasma frequency, universal complete-basis $O(1/V_{\mathrm{super}})$ LR-EXX quadrupole correction, collinear spin (`nspin=1, 2`), smearing, NLCC, rank-revealing ACE, and $O(N\log N)$ `rVV10`.
-    - **Correlated GIAO-TenXC NMR & UKS pNMR** (`loupdft/tenxc_nmr.py`, `loupdft/tenxc_nmr_uks.py`): Native CUDA analytic correlated GIAO shielding (including analytic $\kappa > 0$ regularized SR-MP2 and solvated/embedded response for closed-shell molecules) plus open-shell UKS correlated GIAO orbital shielding, relaxed 1-RDM, hyperfine couplings ($A_{\mathrm{FC}}$, $A_{\mathrm{SD}}$), and Curie pNMR.
-    - **Explicit limits:** Neither molecular `TenXC` nor periodic `System.tenxc_v4()`/`tenxc_v5()` provides analytic nuclear forces or stress yet. Legacy `TenXC.screened` remains opt-in and experimental. See [Known Limits, Scope, and Active Directions](#known-limits-scope-and-active-directions) and [Limitations & Roadmap](limitations.md).
+!!! info "Current scope and release status (`main` — `TenXC v7.1`)"
+    - **Molecular `TenXCV7.v7_1(mol)` & `TenXCV7.v7_1_tm(mol)`** (`loupdft/tenxc_v7.py`): Flagship strictly-$O(N^3)/O(N^4)$ molecular presets (closed-shell RKS, open-shell UKS, 1-electron exact, $O(N^3)$ AO-LS-THC automatic crossover at $N_{\mathrm{AO}} \ge 1000$ or VRAM pressure), paired with exact GPU analytic GIAO NMR (`loupdft/tenxc_v7_nmr.py`, `src/operators/gto_v7_nmr.cu`) and exact GPU Tier-1 (`< 10^{-8}\ \mathrm{Ha/Bohr}`) & Tier-2 (`< 10^{-7}\ \mathrm{Ha/Bohr}`) analytic nuclear gradients (`loupdft/tenxc_v7_grad.py`). `TenXCV7.v7_0(mol)` preserves the earlier $a_{\mathrm{sr}} = 0.25$ thermochemistry preset.
+    - **Periodic `System.tenxc_v7()` & `System.tenxc_v7_tm()`** (`loupdft/periodic_tenxc_v7.py`, `src/api/periodic_tenxc_v7.cu`, `src/derived/periodic_dyson_v7.cu`): Zero-DDH-loop `SEX-1shot` ($W_0 = W[\mathrm{r}^2\mathrm{SCAN}]$) + pure LR-only `LR-ph-Dyson` (`Full-PGG` at $\omega_{\mathrm{lo}} = 0.45$ default, or exact-FFT `PGG+UEG(c_s=1.0)`, `Iso-PGG`, `dRPA`) with uniform `nspin=1/2` neutral-$X(i\omega)$ rALDA flooring + exact resummed metallic `rSE(∞)` + optional zero-$\sigma^2$ periodic `MR-OS-Ring` (`tenxc_v7_tm()`). Unresummed $\sigma^2 = 4.0$ `OS-MP2_diff` is intentionally excluded from periodic solids.
+    - **Molecular `TenXC.v6(mol)` & Periodic `System.tenxc_v6()`** (`loupdft/tenxc.py`, `loupdft/tenxc_grad.py`): Beyond-dRPA `LR-AC-SOSEX`/`AXK`, $\sigma^2$-regularized MP2, Wave-2 $O(N^3)/O(N^4)$ AO-LS-THC (`4.5×–8.7×`), periodic Bloch-ISDF (`21×–81×`) & G-space (`8.7×–17.8×`) exchange-ring correlation, and dense-RI analytic molecular nuclear gradients (`RKS`/`UKS`).
+    - **Legacy `TenXC.v4(mol)`, `System.tenxc_v5()`, & Correlated GIAO/pNMR**: Fully retained with zero regression — including closed-shell solvated/embedded correlated GIAO-NMR (`loupdft/tenxc_nmr.py`) and open-shell UKS correlated hyperfine & Curie pNMR (`loupdft/tenxc_nmr_uks.py`).
+    - **Explicit limits:** Molecular `TenXC v6`/`v7.1` analytic nuclear gradients currently run on dense uncompressed RI fits (AO-LS-THC gradients and periodic `System.tenxc_*` forces/stress are not yet built); `TenXCV7` currently covers gas-phase RKS/UKS energies, RKS GIAO NMR, and RKS/UKS Tier-1 / RKS Tier-2 nuclear gradients. See [Known Limits, Scope, and Active Directions](#known-limits-scope-and-active-directions) and [Limitations & Roadmap](limitations.md).
 
 ---
 
@@ -30,11 +31,83 @@ Standard semilocal Kohn–Sham functionals (PBE, $\mathrm{r}^2\mathrm{SCAN}$) ev
 - **Tier 1 (Reference Generalized Kohn–Sham SCF):** Converges orbitals under an appropriate screened exchange operator—full long-range plus 50% short-range exact exchange ($a_{\mathrm{lr,scf}} = 1.0$, $a_{\mathrm{sr,scf}} = 0.5$) in molecular `TenXC.v4`, or zero-parameter self-consistent dielectric-dependent hybrid screening ($a_{\mathrm{lr,scf}} = 1/\varepsilon_\infty$ for insulators, automatically $0$ for metals) in periodic `System.tenxc_v5()`.
 - **Tier 2 (Universal Target Energy & Non-Local Fifth-Rung Correlation):** Re-evaluates the exact 100% long-range exact-exchange target energy and target Fock operator on the converged Tier-1 orbitals, adds semicanonical renormalized single excitations (`rSE`) for orbital relaxation toward the universal target Fock operator, and adds GPU-native long-range direct RPA (`lr-dRPA`, plus canonical spin-component-scaled short-range MP2 in molecules and exact $\mathbf{q}\to\mathbf{0}$ optical head/wings + quadrupole finite-size correction in solids).
 
-Because the smooth long-range Coulomb kernel $\mathrm{erf}(\mu r_{12})/r_{12}$ has a rapidly decaying Gaussian Fourier transform $\frac{4\pi}{|\mathbf{G}+\mathbf{q}|^2}e^{-|\mathbf{G}+\mathbf{q}|^2/(4\mu^2)}$ in solids and a low-rank auxiliary metric $M^{\mathrm{lr}}_{PQ}$ in molecules, both spectral auxiliary compression (`lr_compress=1e-6`) and G-space Parseval tensor contractions accelerate fifth-rung correlation by an order of magnitude on a single workstation GPU.
+Because the smooth long-range Coulomb kernel $\mathrm{erf}(\mu r_{12})/r_{12}$ has a rapidly decaying Gaussian Fourier transform $\frac{4\pi}{|\mathbf{G}+\mathbf{q}|^2}e^{-|\mathbf{G}+\mathbf{q}|^2/(4\mu^2)}$ in solids and a low-rank auxiliary metric $M^{\mathrm{lr}}_{PQ}$ in molecules, both spectral auxiliary compression (`lr_compress=1e-6`), $O(N^3)$ AO-LS-THC / Bloch-ISDF factorizations, and G-space Parseval tensor contractions accelerate fifth-rung correlation by an order of magnitude on a single workstation GPU.
 
 ---
 
-## Molecular TenXC (`TenXC.v4` Preset & Legacy v3 / Screened)
+## TenXC v7.1: Unified Loup-Parquet Molecular & Periodic Engine
+
+**TenXC v7.1** fuses the results of LoupDFT's 5-team Loup-Parquet design campaign directly into pure C++20/CUDA/HIP across both isolated molecules (`loupdft.tenxc_v7`) and periodic crystals (`System.tenxc_v7()`), eliminating every $O(N^5)$ canonical same-spin MP2 and exchange-ring contraction while simultaneously improving aromatic stabilization energies, non-CO 3d transition-metal spin states, matched-basis GIAO NMR, and periodic insulator/cathode physics.
+
+### Molecular Three-Range Cusp-Free Formulation (`TenXCV7`)
+
+In `loupdft/tenxc_v7.py` (`src/operators/xc_sr_v7.hpp`, `src/operators/gto_dyson_rpa.{hpp,cu}`), the Coulomb interaction is partitioned into **three smooth regimes** using $(\omega_x, \omega_{\mathrm{lo}}, \omega_{\mathrm{hi}})$ with **zero $r_{12} \to 0$ electron-electron cusp in the wavefunction correlation channels** (delivering rapid basis-set convergence at `def2-TZVP` and `pcSseg-2`):
+
+$$
+E_{xc}^{\mathrm{v7.1}} = (1 - a_{\mathrm{sr}})\,E_x^{\mathrm{SR\text{-}ITYH\text{-}r^2SCAN}}(\omega_x)
++ a_{\mathrm{sr}}\,E_x^{\mathrm{HF}}
++ (1 - a_{\mathrm{sr}})\,E_x^{\mathrm{HF,LR}}(\omega_x)
++ E_c^{\mathrm{SR\text{-}v7}}(\omega_{\mathrm{lo}}, \omega_{\mathrm{hi}})
++ E_c^{\mathrm{LR\text{-}Dyson}}(\omega_{\mathrm{lo}}; f_{xc}^{\mathrm{Iso\text{-}PGG}})
++ E_c^{\mathrm{MR}}(\omega_{\mathrm{lo}}, \omega_{\mathrm{hi}}).
+$$
+
+Because Tier-1 SCF uses the exact target exchange operator $a_{\mathrm{sr}} K + (1 - a_{\mathrm{sr}}) K^{\mathrm{LR}}(\omega_x)$ and exact UEG-matched short-range correlation $E_c^{\mathrm{SR\text{-}v7}}$, Brillouin's theorem gives $E_c^{\mathrm{rSE}} = 0$ cleanly with no orbital-mismatch singles term.
+
+1. **Exact 3D-UEG-Matched Short-Range Correlation (`src/operators/xc_sr_v7.hpp`):**
+   Scales spin-polarized $\mathrm{r}^2\mathrm{SCAN}$ correlation by a strictly positive, smooth $C^\infty$ 3D-UEG attenuation factor $\eta(r_s, \zeta; \omega_{\mathrm{lo}}, \omega_{\mathrm{hi}}) = 1 - g_{\mathrm{lr}}(r_s, \zeta, \omega_{\mathrm{lo}}) - \Delta\eta_{\mathrm{MR}}(r_s, \zeta; \omega_{\mathrm{lo}}, \omega_{\mathrm{hi}}) > 0$ calibrated directly to Paziani–Moroni–Gori-Giorgi–Bachelet (2006) LR-UEG QMC and exact real-frequency Lindhard spectral integrals (`max|Δec| = 4.34e-16` vs. Python across 2,816 $(r_s, \zeta, \alpha, \omega_{\mathrm{lo}}, \omega_{\mathrm{hi}})$ points; analytic GPU $V_{xc}$ vs. central FD $< 2\times 10^{-10}\ \mathrm{Ha}$). Preserves the exact PW92 UEG sum rule and exact 1-electron zero ($\tau = \tau_W, \lvert\zeta\rvert = 1 \implies e_c^{\mathrm{SR}} = 0$).
+2. **Long-Range Particle–Hole Dyson Correlation with `Iso-PGG` Kernel (`gto_dyson_rpa.cu`):**
+   Replaces bare `LR-dRPA` with the coupling-constant-integrated particle–hole Dyson equation using the non-empirical Petersilka–Gossmann–Gross (1996) iso-orbital exchange kernel $f_x^{\mathrm{Iso\text{-}PGG}}(\mathbf{r}, \mathbf{r}') = -w_{\mathrm{iso}}(\mathbf{r}) w_{\mathrm{iso}}(\mathbf{r}') \frac{v_{\mathrm{LR}}(\lvert\mathbf{r}-\mathbf{r}'\rvert)}{\sqrt{\rho(\mathbf{r})\rho(\mathbf{r}')}}$ (with no 1-point local $f_{xc}^{\mathrm{LR\text{-}UEG}}$ in molecules, which degraded aromatic stabilization energies). Stability is guaranteed by enforcing the Olsen–Thygesen (2012) rALDA floor **strictly inside the neutral dressed matrix** $X(i\omega) = \Pi_0^{1/2}(i\omega)\,K\,\Pi_0^{1/2}(i\omega)$ (never clipping raw $K$), preserving:
+   - **Exact 1-electron self-correlation freedom:** $E_c^{\mathrm{LR\text{-}Dyson}} = 0$ on $\mathrm{H}$ and stretched $\mathrm{H}_2^+$ to $< 10^{-12}\ \mathrm{Ha}$ (both RI and THC).
+   - **Exact 2-electron unscreened singlet theorem** ($\mathrm{He}$, $\mathrm{H}_2$): $f_x^{\mathrm{PGG}} = -\frac{1}{2} v_{\mathrm{LR}}$ reduces the Dyson kernel identically to $\frac{1}{2} v_{\mathrm{LR}}$.
+   - **Exact size consistency** at $100\ \text{\AA}$ separation ($< 10^{-8}\ \mathrm{Ha}$ on $\mathrm{H}_2\mathrm{O}\cdots\mathrm{H}_2\mathrm{O}$, $\mathrm{N}_2\cdots\mathrm{N}_2$, $\mathrm{He}\cdots\mathrm{Ne}$).
+3. **Two Strictly-$O(N^3)$ Mid-Range Opposite-Spin Channels (`mr_mode`):**
+   - **`mr_mode="diff"` (Flagship `TenXCV7.v7_1()` & `TenXCV7.v7_0()`):** Cross-term-inclusive $\sigma^2$-regularized opposite-spin MP2 difference (Shee et al., 2021),
+     $$
+     E_c^{\mathrm{MR\text{-}diff}} = c_{\mathrm{mr}}\!\left[E_c^{\mathrm{OS\text{-}MP2}}(\omega_{\mathrm{hi}}; \sigma^2=4.0) - E_c^{\mathrm{OS\text{-}MP2}}(\omega_{\mathrm{lo}}; \sigma^2=4.0)\right],
+     $$
+     evaluated in strictly $O(N^3)$ via 28-node contour-shifted complex Laplace quadrature ($v_{\mathrm{hi}}^2 - v_{\mathrm{lo}}^2 = v_{\mathrm{mr}}^2 + 2 v_{\mathrm{lo}} v_{\mathrm{mr}}$). Including the $2 v_{\mathrm{lo}} v_{\mathrm{mr}}$ cross-term is essential for both thermochemistry (`ALKBDE10`) and GIAO NMR.
+   - **`mr_mode="ring"` (Zero-$\sigma^2$ 3d-TM Preset `TenXCV7.v7_1_tm()`):** Opposite-spin direct-RPA ring difference on the strictly PSD mid-range kernel $v_{\mathrm{mr}} = v(\omega_{\mathrm{hi}}) - v(\omega_{\mathrm{lo}})$,
+     $$
+     E_c^{\mathrm{MR\text{-}OS\text{-}Ring}} = E_c^{\mathrm{dRPA}}\!\left(\alpha v_{\mathrm{mr}}, \Pi_\alpha + \Pi_\beta\right) - E_c^{\mathrm{dRPA}}\!\left(\alpha v_{\mathrm{mr}}, \Pi_\alpha\right) - E_c^{\mathrm{dRPA}}\!\left(\alpha v_{\mathrm{mr}}, \Pi_\beta\right),
+     $$
+     reusing the exact same $\Pi_0(i\omega)$ polarizabilities already formed for Dyson (zero 28-node Laplace loop, zero $\sigma^2$ parameter, exact 1-electron zero, exact closed-shell RKS == UKS). Delivers **chemical accuracy (`1.20 kcal/mol` MAE)** on non-CO Ni(II) spin states and tames strong-MR 3d-TM NMR (`⁵⁷Fe` in $\mathrm{Fe(CO)_5}$, `⁶¹Ni` in $\mathrm{Ni(CO)_4}$).
+
+#### Molecular `TenXCV7` Presets
+
+| Preset | `a_sr` | `omega_x` | `omega_lo` | `omega_hi` | `mr_mode` | `c_mr_os` / `alpha` | Primary Role |
+| :--- | ---: | ---: | ---: | ---: | :--- | ---: | :--- |
+| **`TenXCV7.v7_1(mol)`** *(flagship default)* | `0.35` | `0.40` | `0.45` | `2.60` | `"diff"` ($\sigma^2=4.0$) | `0.65` | Universal molecular default: `#1` on 3d-TM5 (`2.64`, octahedral `TM4=0.96`), `#1` on Main-16 `pcSseg-2` NMR (`4.57/5.78 ppm`), `ASE=0.53`, `M8=4.91`. |
+| **`TenXCV7.v7_1_tm(mol)`** *(zero-$\sigma^2$ TM)* | `0.25` | `0.38` | `0.52` | `2.20` | `"ring"` (zero $\sigma^2$) | `alpha=1.0` | Strong-MR 3d-TM spin states (`Ni(II) TZ4 = 1.20 kcal/mol`, `5.8×` vs `v6`), `Fe(CO)5` dissociation (`+41.5`), and 3d-TM metal NMR (`⁵⁷Fe`, `⁶¹Ni`). |
+| **`TenXCV7.v7_0(mol)`** *(thermochem ref)* | `0.25` | `0.38` | `0.45` | `2.60` | `"diff"` ($\sigma^2=4.0$) | `0.65` | Main-group thermochemistry & aromatics (`M8 = 4.25`, `ASE = 0.43`); matches `TenXCV7(mol)` constructor defaults for backward compatibility. |
+
+#### GPU Speed, VRAM, GIAO NMR, and Analytic Gradients in `TenXCV7`
+
+- **Pivoted-Cholesky Nyström Tile-LR Dyson Grid + L1 Chebyshev `erf` LUTs (`gto_dyson_rpa.cu`):** Streaming pre-cache Frobenius compaction (`n_act` ~2× smaller before caching), GPU leaf-aligned Nyström tile-LR factorization for well-separated grid tiles, and L1-resident Chebyshev `erf` tables slashed `t_grid` by **17×–26×** (`c16h34_svp`: `16.89 → 0.98 s`; `c36h74_svp`: `110.8 → 4.20 s` at `1.4e-7 Ha` parity).
+- **1-Pass Host-Spilled Compressed DF Build (`gto_df.cu`):** Replaced $O(N_{\mathrm{blocks}})$ PCIe read-modify-write loops when compressed `fit_x` spills to host with a 1-pass host super-block + row-panel GPU GEMM, cutting 146-atom `c48h98_svp` `t_build` from **`333.8 s → 43.7 s` (`7.6×`; `fit_x` `> 26×` faster)** on a 20 GiB RTX 4000 Ada.
+- **Exact $O(N^3)$ / $O(N^2)$-VRAM AO-LS-THC (`thc_v7_corr[_uks]`):** Automatically engages at $N_{\mathrm{AO}} \ge 1000$ (`c48h98_svp`) or whenever $B_{P,ia}$ exceeds free VRAM (keeping `c36h74_svp` and smaller on exact RI, which is both faster and accurate to `~1e-7 Ha`), while releasing `fit_x` immediately after SCF (`_ensure_fit_x()` rebuilds on demand for NMR/gradients).
+- **Native GPU Analytic GIAO NMR (`loupdft/tenxc_v7_nmr.py`, `src/operators/gto_v7_nmr.cu`):** Exact 2-index GPU response for both `mr_mode="diff"` (28-node complex contour-shifted Laplace-Casida with exact complex Daleckii–Krein 1st/2nd divided differences) and `mr_mode="ring"` (fused directly into Part A's Casida loop reusing $\Pi_0, \Pi_1$ with 1 `sym_eigh` per frequency), supporting both `current_mgga=False` and Dobson `current_mgga=True`. Verified to `< 1e-6 ppm` under `+100 Bohr` gauge shifts and `< 1e-4 ppm` (`1.26e-6 ppm` on `HF 19F`) against independent 4-point complex finite-field oracles.
+- **Native GPU Analytic Nuclear Gradients (`loupdft/tenxc_v7_grad.py`):** Exact Tier-1 SCF gradients (`nuc_grad_scf`, RKS & UKS, `< 1e-8 Ha/Bohr` vs. central FD) and Tier-2 correlated gradients (`nuc_grad_correlated`, RKS, `< 1e-7 Ha/Bohr` vs. central FD) across `mr_mode="diff"`, `"ring"`, and `"none"`, including adaptive frequency-quadrature endpoint chain rules.
+
+### Periodic Plane-Wave `TenXC v7.1` (`System.tenxc_v7` & `System.tenxc_v7_tm`)
+
+Implemented natively on GPU in `src/derived/periodic_dyson_v7.{hpp,cu}`, `src/api/periodic_tenxc_v7.{hpp,cu}`, and `loupdft/periodic_tenxc_v7.py` (exposed as `System.tenxc_v7()` and `System.tenxc_v7_tm()`), fusing the Team 4 & Team 5 periodic Loup-Parquet winners:
+
+1. **Pillar 1 — Zero-DDH-Loop `SEX-1shot` (`sex_mode="1shot"`, default):** Builds the static screened exchange operator $W_0 = W[\mathrm{r}^2\mathrm{SCAN}]$ ($\omega_x = 0.40, a_{\mathrm{sr}} = 0.25$) once from converged `r2SCAN` orbitals and evaluates one exact subspace diagonalization (eliminating the outer DDH loop while preserving exact metallic screening safeguards: `gap = 0.00 eV`, `w_lr_00_ratio < 0.01` on `ReO3`, `Li`, `Al`). Also supports `sex_mode="frozen"` and iterated `sex_mode="scf"` (`max_sex_iter=5` for strongly polarizable open-shell cathodes such as `CoO2`).
+2. **Pillar 2 — Exact Resummed Metallic Singles `rSE(∞)` (`rse_mode="resum"`):** Evaluates all-order singles via the von Neumann trace inequality smoothly across both insulators and metals.
+3. **Pillar 3 — Pure LR-Only `LR-ph-Dyson` (`lr_mode="full_pgg"` default, $\omega_{\mathrm{lo}} = 0.45$):** Zero-parameter Bloch-ISDF `Full-PGG` (plus exact-FFT `PGG+UEG(c_s=1.0)`, `Iso-PGG`, and `dRPA` controls) paired with exact UEG `SR-r2SCAN` ($\eta = 1 - g_{\mathrm{lr}}$). Enforces the neutral-$X(i\omega)$ rALDA floor $\max(x, 0)$ **uniformly in both `nspin=1` and `nspin=2`** together with the $\mathbf{q} = \mathbf{0}$ ISDF $\mathbf{G} = \mathbf{0}$ projection $P_\perp$, completely eliminating negative-$X$ instabilities on open-shell spin-polarized oxides such as cubic `LiMn2O4` (`-> 3.845 V`).
+4. **Pillar 4 — Optional Periodic `MR-OS-Ring` (`System.tenxc_v7_tm()`, `mr_mode="ring"`, $\omega_{\mathrm{hi}} = 2.20, \alpha = 1.0$):** Strictly $O(N_k N_\mu^3)$, zero-$\sigma^2$ mid-range opposite-spin ring correlation paired with `eta_mr_os_ring` for 3d battery cathodes (`LiCoO2`), itinerant 3d ferromagnets (`Fe`, `Ni`), and 3d coordination polymers (`Ni(pyz)Cl2`, `Ni(gH)2`).
+
+!!! warning "Why unresummed $\sigma^2=4.0$ `OS-MP2_diff` is excluded from periodic solids"
+    During the Loup-Parquet periodic falsification campaign, unresummed $\sigma^2 = 4.0$ `OS-MP2_diff` (`v7-s4`) failed decisively on 3d solids — flipping `Fe BCC` non-magnetic (`+564/+1,559 meV/at`), blowing up `Ni FCC` (`-1,868 meV/at`) and `CO@Pt` (`+862 meV`), crashing `LiCoO2` voltage to `2.56 V`, and adding `+200 meV/at` virtual-band error on `Ar FCC`. Accordingly, `System.tenxc_v7()` explicitly excludes periodic `OS-MP2_diff` (`mr_mode` accepts only `"none"` or zero-$\sigma^2$ `"ring"`).
+
+### Molecular & Periodic `TenXC v6` (`TenXC.v6`, `System.tenxc_v6`)
+
+Between `v4`/`v5` and `v7.1`, **`TenXC v6`** unified all-order beyond-dRPA exchange rings (`xring="sosex"` / `"axk"`), $\sigma^2$-regularized SR-MP2, non-negative UEG short-range correlation modes (`sr_r2scan_sosex`, `sr_r2scan_axk`), resummed `rSE(∞)`, **dense-RI analytic molecular nuclear gradients** (`loupdft/tenxc_grad.py`, `RKS`/`UKS` `< 1e-7 Ha/Bohr` vs. FD), and **Wave-2 $O(N^3)/O(N^4)$ GPU accelerations** (`tenxc-v6-on4`): energy-weighted OV-BOMP AO-LS-THC (`4.5×–8.7×`), zero-spill `DensityFit` sizing + 36-batch INT8 Ozaki `vxc`, periodic Bloch-ISDF + 3D $k$-FFT (`21×–81×`), and single-pass fused G-space `dRPA + xring` (`8.7×–17.8×`). Both `TenXC.v6(mol)` and `System.tenxc_v6()` remain first-class, zero-regression presets alongside `TenXC v7.1`.
+
+---
+
+## Molecular TenXC (`TenXC.v4` / `v6` Presets & Legacy v3 / Screened)
 
 ### Range-Separated Coulomb Splitting and Energy Decomposition
 
@@ -466,7 +539,71 @@ Evaluated across **17 heavy nuclei across 12 main-group molecules** in the match
 
 ## Measured Accuracy, Controlled Ablations, and Benchmarks
 
-All figures below are verified measurements from `origin/main` commits (`927b8cc..92e0c73`), `plans/tenxc-v3.md`, `PLAN.md`, and regression suites. See also [Oracle Verification](verification.md) and [Performance Benchmarks](benchmarks.md).
+All figures below are verified measurements from `main` commits (`927b8cc..380717b`), `plans/tenxc-v3.md`, `PLAN.md`, and regression suites. See also [Oracle Verification](verification.md) and [Performance Benchmarks](benchmarks.md).
+
+### TenXC v7.1 Self-Consistent Molecular, NMR, Periodic & GPU Speed Benchmarks
+
+#### 1. Self-Consistent Molecular Thermochemistry, Aromatics, 3d-TM & Non-CO Ni(II) (`def2-TZVP` / `def2-TZVPD`, kcal/mol)
+
+Evaluated self-consistently (`a_sr_scf = a_sr`) with native GPU `TenXCV7` (`fxc_mode="iso_pgg"`, 3,342 converged energies across 11 suites; Team 5 non-CO Ni(II) `TZ4` referenced against canonical `DF-CCSD(T)/def2-TZVP` with Ni 3s3p correlated):
+
+| Suite / Metric (kcal/mol) | `TenXC v6` | `TenXCV7.v7_0` (`a25/x38`) | **`TenXCV7.v7_1` (`a35/x40`, default)** | `v7.1` alt (`a38/x42`) | **`TenXCV7.v7_1_tm` (`MR-OS-Ring`)** | Reference |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| **GMTKN55 `M8` mean MAE** *(8 subsets)* | **4.19** | 4.25 | **4.91** | 5.28 | — | — |
+| `G21EA` / `ALKBDE10` / `W4-11*` | 6.29 / 6.80 / 11.20 | **4.65** / **5.78** / **10.64** | **5.54** / 9.30 / 15.51 | 6.03 / 10.84 / 18.04 | — | — |
+| `SIE4x4` / `DARC` / `BHPERI` | **2.40** / 3.87 / 1.29 | 9.12 / **0.63** / 2.71 | 6.41 / **0.82** / 1.49 | 5.28 / **0.93** / **0.97** | — | — |
+| `S66-disp` / `ADIM6` *(weak dispersion)* | 0.64 / 0.99 | 0.32 / 0.17 | **0.17** / **0.03** | **0.12** / **0.07** | — | — |
+| **Homodesmotic `ASE` MAE** *(Naph err)* | 2.59 (`+5.1`) | **0.43** (`-0.3`) | **0.53** (`+0.4`) | **0.62** (`+0.8`) | — | CCSD(T) |
+| **3d-TM5 MAE** / **Octahedral `Fe(II)` `TM4`** | **1.08** / — | 11.37 / 13.18 | **2.64** / **0.96** *(sub-1 kcal!)* | 5.11 / 3.54 | — | — |
+| `FeO+` / `H2O6` / `NH36` / `NCH6` / `CO6` | `-25.1` / — / — / — / `+49.0` | `-20.9/-36.0/-11.1/+4.7/+73.6` | `-15.7/`**`-41.7/-20.5/-7.7/+51.9`** | `-13.7/-43.7/-23.8/-12.0/+43.9` | — | `-25.1/-42.5/-20.5/-7.5/+49.0` |
+| **MR boundary:** `Fe(CO)5` / `Cu2O2` / `CuCl4` | `+66.8` / `+24.4` / `-6.7` | `+68.1` / **`+8.6`** / `-3.0` | **`+61.1`** / **`+13.1`** / `-5.1` | **`+58.5`** / `+15.0` / `-6.0` | **`+41.5`** / — / — | `+42.5` / `+5` / `-7` |
+| **Non-CO `Ni(II)` `TZ4` MAE** *(4 exact CCSD(T))* | 6.92 | 17.57 | 7.56 | **3.92** *(4/4 signs)* | **1.20** *(6/6 signs, **5.8× vs v6**)* | DF-CCSD(T)/TZVP |
+
+#### 2. Matched-Basis `pcSseg-2` GIAO NMR: Main-16, 5-Ring Aromatics & 3d-TM (`ppm`)
+
+Evaluated self-consistently on GPU (`def2-universal-jkfit`, `current_mgga=False`) across 25 heavy nuclei + 9 `¹H` nuclei in Main-16 (vs. matched-basis `GIAO-CCSD(T)`), 5 gas-phase aromatic rings (`benzene`, `pyridine`, `pyrrole`, `furan`, `thiophene` vs. gas-phase experiment), and closed-shell 3d-TM carbonyls on RTX A4000 (`sm_86`):
+
+| Method (`pcSseg-2`, ppm) | Main-16 Heavy MAE / RMSE / Max | Main-16 `¹H` MAE | Arom `¹³C` (10) / `¹H` (11) | Arom `¹⁵N` (2) / `¹⁷O` / `³³S` | `Ni(CO)4` `⁶¹Ni` (`sm_86` wall) | `Fe(CO)5` `⁵⁷Fe` (`sm_86` wall) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **GIAO-CCSD** *(ref)* | 5.71 / 9.70 / 32.2 | — | — | — | — | — |
+| **`TenXC.v4` (`κ=0`)** *(unregularized)* | **4.36** / 5.80 / 14.7 | — | — | — | — | `+3,697` *(MP2 blowup)* |
+| **`TenXC v6`** *(arom ref)* | — | — | 7.63 / 0.340 | 20.5 / `+33.5` / `+26.1` | — | — |
+| **`TenXCV7.v7_0`** (`a25/x38`) | 6.77 / 9.39 / 27.87 | 0.171 | **4.23** / **0.231** | **15.95** / `+32.5` / `+31.7` | — | — |
+| **`TenXCV7.v7_1`** (`a35/x40`, default) | **4.57 / 5.78 / 15.24** | **0.132** | **5.42** / **0.255** | **17.81** / **`+31.5`** / `+26.4` | — | — |
+| **`TenXCV7.v7_1_tm`** (`MR-OS-Ring`, zero $\sigma^2$) | — *(opt-in for 3d-TM)* | — | — | — | **`-1,442.9`** (`113.9 s`) | **`-2,216.4`** (`175.5 s`) |
+| **`v7.1` `MR-OS-Ring` (`w45/h26/cs1`)** | — | — | — | — | **`-1,402.4`** (**`56.6 s`**, **`14.7×` vs CPU**) | **`-2,318.8`** (**`89.4 s`**, **`19.3×` vs CPU**) |
+
+#### 3. Native GPU Periodic Plane-Wave `System.tenxc_v7()` Solid-State Benchmarks
+
+Verified on `sm_86` RTX A4000 / `sm_89` RTX 4000 Ada against archived Team 4/5 periodic Loup-Parquet references and experiment (`sex_mode="1shot"`, `lr_mode="full_pgg"`, $\omega_x = 0.40, \omega_{\mathrm{lo}} = 0.45, a_{\mathrm{sr}} = 0.25$):
+
+- **8-Insulator Band-Gap MAE (`SEX-1shot`, zero DDH loop): `0.35 eV`** (vs. `r2SCAN` `1.48 eV`, archived prototype `0.33 eV`): `Si 1.09` (exp `1.17`), `Diamond 6.21` (`5.48`), `SiC 2.37` (`2.39`), `GaAs 1.48` (`1.52`), `GaN 2.77` (`3.29`), `AlN 5.40` (`5.30`), `MgO 8.44` (`7.83`), `LiF 14.91 eV` (`14.20`).
+- **Exact Metallic Safeguards:** `ReO3` (`4×4×4`) `gap = 0.00 eV, w_lr_00_ratio = 0.004`; `Li` (`4×4×4`) `gap = 0.00 eV, w_lr_00_ratio = 0.005` (exact 3-digit match to reference).
+- **Batched GPU Speedups vs. CPU Prototype:** `Si` (`4×4×4`) **`73.4 s`** (`a_sr=0.25`) / **`32.2 s`** (`a_sr=0.00`) on `sm_86` vs. `228 s` CPU (**`3.1×–7.1×`**); `Ice VIII` **`26.4 s`** on `sm_89` vs. `126.3 s` CPU (**`4.8×`**).
+- **Pure LR-Only vdW (`Ar FCC`):** `Full-PGG` cohesive energy **`-39.8 meV/atom`** vs. `dRPA -9.4 meV/atom` (`-30.4 meV/atom` vdW gain).
+- **Open-Shell 3d Cathodes & Itinerant Magnets (`nspin=2` neutral-$X$ floor & `MR-OS-Ring`):**
+  - **Cubic `LiMn2O4`:** Uniform `nspin=2` neutral-$X(i\omega)$ `max(x, 0)` + $P_\perp$ fix eliminates negative-$X$ blowup, yielding **`3.845 V`** (`r2SCAN 3.274 V`, exp `4.0–4.1 V`).
+  - **`Fe BCC` / `Ni FCC` (`4×4×4`, `MR-OS-Ring`):** `Ni FM-NM = -317 meV/atom` (`a_sr=0.00`, beating `TenXC v6 -727` and prototype `-367`); `Fe FM-NM = -2,553 meV/atom` (`mag = 2.76–2.84`).
+  - **`LiCoO2` (`3×3×3`, `SEX-SCF(5) + MR-OS-Ring`):** `CoO2` `gap_1s = 2.80 eV` (`mag = 1.000`), delithiation voltage **`4.30 V`** excl. `quad` (**`4.42 V`** incl. `quad`, archived `4.28 V`, exp `4.0–4.2 V`).
+
+#### 4. Mirrored `ABBA` Speed & Peak VRAM on Idle RTX 4000 Ada (`leeloo`, `sm_89`, 20 GiB)
+
+Fresh isolated child processes with 50 ms NVML peak VRAM polling comparing `v7_base` (`1c966f0`), `TenXC v6` (`v6-final-verify`, Wave-2 `tenxc-v6-on4`), `TenXC v7.0` (`fd01b09`), and **`TenXC v7.1`** (`380717b`, `v7_1` & zero-$\sigma^2$ `v7_1_tm`):
+
+| System (Basis, $N_{\mathrm{AO}}$, Atoms) | `v7_base` (`1c966f0`) | `TenXC v6` (Wave-2) | `TenXC v7.0` (`fd01b09`) | **`TenXC v7.1` (`v7_1` / `v7_1_tm`)** | Key Gain & Precision |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| `H2O` (`def2-tzvp`, 43, 3) | 0.71 s | 0.80 s (`1,986 MiB`) | **0.63 s** (`924 MiB`) | **0.63 s** (`924 MiB`) | `1.27×` vs `v6`, `2.15×` less VRAM (`+4.9e-9 Ha`) |
+| `C6H6` (`def2-tzvp`, 222, 12) | 3.35 s | — (`4,148 MiB`) | **1.53 s** (`2,442 MiB`) | **1.53 s** (`2,442 MiB`) | `2.19×` vs `v7_base`, `1.70×` less VRAM (`+2.6e-7 Ha`) |
+| `C16H34` (`def2-svp`, 394, 50) | 28.04 s | — (`11,480 MiB`) | **7.00 s** (`6,848 MiB`) | **7.00 s** (`6,848 MiB`) | **`4.01×`** vs `v7_base`, `1.68×` less VRAM (`+2.1e-8 Ha`) |
+| `Caffeine` (`def2-tzvp`, 494, 24) | 20.38 s | — (`12,066 MiB`) | **7.74 s** (`7,634 MiB`) | **7.74 s** (`7,634 MiB`) | **`2.63×`** vs `v7_base`, `1.58×` less VRAM (`+1.8e-6 Ha`) |
+| `C24H50` (`def2-svp`, 586, 74) | 76.19 s (`15,646 MiB`) | 15.13 s (`18,010 MiB`) | **16.45 s** (`14,386 MiB`) | **16.45 s** (`14,386 MiB`, exact RI) | **`4.63×`** vs `v7_base`, **`3.6 GiB` less VRAM vs `v6`** (`-9.5e-8 Ha`) |
+| `Coronene` (`def2-tzvp`, 816, 36) | 78.36 s (`17,564 MiB`) | 32.91 s (`17,972 MiB`) | **34.61 s** (`17,578 MiB`) | **34.61 s** (`17,578 MiB`, exact RI) | **`2.26×`** vs `v7_base`; `1.80×` faster corr vs `v6` (`-2.3e-7 Ha`) |
+| **`C36H74`** (`def2-svp`, 874, 110) | 201.33 s (`19,764 MiB`) | 54.49 s (`17,992 MiB`, THC) | 42.83 s (`17,684 MiB`) | **`42.98 s`** (`17,328 MiB`) / **`40.95 s`** (`v7_1_tm`, exact RI!) | **`4.7×` vs `v7_base`, `1.27×–1.33×` faster than `v6`**, `664 MiB` less VRAM |
+| **`C48H98`** (`def2-svp`, 1162, 146) | **OOM** (`20 GiB`) | 142.39 s (`18,010 MiB`, THC) | 460.94 s (`bld=333.8 s`) | **`171.56 s`** (`bld=43.7 s`) / **`163.83 s`** (`v7_1_tm`, THC) | **`7.6×` faster build, `2.69×–2.81×` faster wall vs `v7.0`**, 0 OOM |
+| **`C6H6` GIAO NMR** (`pcSseg-2`, 300) | — | 103.83 s (`6,890 MiB`) | **99.93 s** (`6,786 MiB`) | **99.93 s** (`6,786 MiB`) | **`1.04×`** faster & lower VRAM than `v6` |
+| **`Caffeine` GIAO NMR** (`pcSseg-1`, 288) | — | `> 600 s` *(timeout; `828 s`)* | **353.16 s** (`15,242 MiB`) | **353.16 s** (`15,242 MiB`) | **`2.34×` faster than `TenXC v6`**, exact analytic GIAO |
+
+---
 
 ### Molecular `TenXC.v4` Verification Gates and 3d-TM / UKS GPU Speedups
 
@@ -591,9 +728,82 @@ Binding energy $E(R) - E(\mathrm{H})$ in kcal/mol and long-range correlation ene
 
 ## Practical Python Usage Guide
 
-All examples below are verified against `loupdft/tenxc.py`, `loupdft/tenxc_nmr.py`, `loupdft/tenxc_nmr_uks.py`, `loupdft/molecular_nmr.py`, and `loupdft/system.py` (see [Python API](reference/api.md) for auto-generated docstrings).
+All examples below are verified against `loupdft/tenxc_v7.py`, `loupdft/tenxc_v7_nmr.py`, `loupdft/tenxc_v7_grad.py`, `loupdft/periodic_tenxc_v7.py`, `loupdft/tenxc.py`, `loupdft/tenxc_grad.py`, `loupdft/tenxc_nmr.py`, `loupdft/tenxc_nmr_uks.py`, `loupdft/molecular_nmr.py`, and `loupdft/system.py` (see [Python API](reference/api.md) for auto-generated docstrings).
 
-### Molecular `TenXC.v4` (Closed-Shell, Open-Shell 3d-TM, Diffuse Anions & Rings)
+### Flagship `TenXC v7.1` (Molecular Energy, GIAO NMR, Nuclear Gradients & Periodic Solids)
+
+=== "Molecular `TenXCV7.v7_1` (Energy, NMR & Gradients)"
+
+    ```python
+    from pyscf import gto
+    from loupdft.tenxc_v7 import TenXCV7
+    from loupdft.tenxc_v7_nmr import giao_shielding
+    from loupdft.tenxc_v7_grad import nuc_grad_correlated
+
+    mol = gto.M(
+        atom="O 0 0 0; H 0 0.757 0.586; H 0 -0.757 0.586",
+        basis="def2-tzvp",
+        verbose=0,
+    )
+
+    # Flagship TenXC v7.1 preset (sc_a35_x40: a_sr=0.35, omega_x=0.40, omega_lo=0.45, omega_hi=2.60, Iso-PGG)
+    with TenXCV7.v7_1(mol) as tx:
+        res = tx.kernel()
+        print(f"v7.1 E_tot = {res.e_tot:.10f} Ha (Dyson={res.e_c_dyson:+.6f}, MR-OS={res.e_c_mr_os:+.6f})")
+
+    # Analytic GPU GIAO NMR & correlated nuclear gradients require uncompressed LR fit (lr_compress=0.0):
+    with TenXCV7.v7_1(mol, lr_compress=0.0, conv_tol=1e-11) as tx:
+        tx.kernel()
+        nmr = giao_shielding(tx)                # exact analytic GPU GIAO shielding (ppm)
+        grad = nuc_grad_correlated(tx)          # (natm, 3) Ha/Bohr (< 1e-7 Ha/Bohr vs FD)
+        print("Isotropic shieldings (ppm):", nmr["tot"].trace(axis1=1, axis2=2) / 3.0)
+        print("Max |grad| (Ha/Bohr):", abs(grad).max())
+    ```
+
+=== "Zero-$\sigma^2$ 3d-TM `TenXCV7.v7_1_tm` (`MR-OS-Ring`)"
+
+    ```python
+    from pyscf import gto
+    from loupdft.tenxc_v7 import TenXCV7
+    from loupdft.tenxc_v7_nmr import giao_shielding
+
+    # Zero-sigma^2 MR-OS-Ring preset: 1.20 kcal/mol MAE on non-CO Ni(II) spin states & tamed 3d-TM metal NMR
+    mol = gto.M(atom="Ni 0 0 0; Cl 2.27 0 0; Cl -2.27 0 0; Cl 0 2.27 0; Cl 0 -2.27 0",
+                basis="def2-tzvp", charge=-2, spin=2, verbose=0)
+    with TenXCV7.v7_1_tm(mol) as tx:
+        res = tx.kernel()                        # optional: tx.kernel(dm0=dm_pbe) for 3d-TM warm-start
+        print(f"v7.1-TM E_tot = {res.e_tot:.10f} Ha (MR-OS-Ring={res.e_c_mr_os:+.6f})")
+    ```
+
+=== "Periodic `System.tenxc_v7()` & `tenxc_v7_tm()`"
+
+    ```python
+    import numpy as np
+    from loupdft.system import System
+
+    a = 10.26  # Bohr
+    cell = 0.5 * a * np.array([[0.0, 1.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 0.0]])
+    with System(
+        cell=cell,
+        species=["Si_ONCV_PBE-1.1.upf"],
+        atom_species=[0, 0],
+        frac=[[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]],
+        ecut=24.0,
+        kmesh=(4, 4, 4),
+        symmetry=False,
+        nbands=16,
+        xc="r2scan",
+    ) as s:
+        assert s.scf()["converged"]
+        # Pure LR-only TenXC v7.1: SEX-1shot (0 outer DDH loops) + Bloch-ISDF Full-PGG (omega_lo=0.45) + rSE(inf)
+        r = s.tenxc_v7()
+        print(f"v7.1 E_tot = {r['e_tot']:.8f} Ha/cell, SEX-1shot gap = {r['gap_sex_1shot'] * 27.211386:.3f} eV")
+
+        # For 3d cathodes, itinerant magnets, or 3d coordination polymers: add zero-sigma^2 MR-OS-Ring:
+        # r_tm = s.tenxc_v7_tm()
+    ```
+
+### Molecular `TenXC.v4` / `TenXC.v6` (Closed-Shell, Open-Shell 3d-TM, Diffuse Anions & Rings)
 
 === "Closed-Shell `TenXC.v4`"
 
@@ -850,15 +1060,13 @@ All 51 parameters of `TenXC.__init__` verified directly against `loupdft/tenxc.p
 
 ## Known Limits, Scope, and Active Directions
 
-- **No analytic nuclear forces or stress yet:** Neither molecular `TenXC` (GTO) nor periodic `System.tenxc_v4()`/`tenxc_v5()` (plane-wave) implements analytic post-SCF nuclear gradients or stress tensors. Analytic molecular gradients (`loupdft/gto_grad.py`) and periodic forces/stress (`System.forces()`/`stress()`) remain on the Kohn–Sham engines.
-- **Default parameters and opt-in chemistry knobs:** In `TenXC.v4`, `kappa=0.0` and `sr_corr="drpa"` remain the locked defaults for optimal main-group GMTKN55 and correlated NMR performance. Pass `kappa=1.0..1.45` (or `kappa_mp2`) explicitly for small-gap 3d-TM organometallic complexes/NMR, and pass `sr_corr="sr_pbe"` for diffuse anions or alongside `xring="sosex"|"axk"`.
-- **Multi-GPU placement limits:** Molecular `TenXC` requires stored dense $B$ (incompatible with `LOUPDFT_GTO_DIRECT=1` and `LOUPDFT_GTO_FIT=local`). Explicit `response_gpus` requires in-core $B_{P,ia}$, forbids exchange rings (`xring != "none"`) and canonical OS+SS MP2 (`mp2_exact=True`, including `TenXC.v4`), caps ranks by the smallest active quadrature leg, and keeps SCF and fits on `response_gpus[0]`. Periodic `System.tenxc_v4()`/`tenxc_v5()` runs on a **single GPU** (`!s.comm && !s.kwindows`) and requires norm-conserving pseudopotentials, reciprocal-space projectors, and a full uniform $\mathbf{k}$-mesh (`symmetry=False`).
-- **Correlated NMR current constraints:** Analytic correlated GIAO-TenXC NMR requires `a_lr_scf == 1.0`, `sr_mp2_mode == "sr_cross"`, `xring == "none"`, and `current_response=False` (use `correlated=False` for Dobson `c-TenXC-GKS`). Open-shell UKS correlated NMR/hyperfine/pNMR (`loupdft/tenxc_nmr_uks.py`) currently requires unrestricted UKS orbitals (not ROKS), `a_sr == a_sr_scf`, `corr_orbitals == "scf"`, `kappa == 0.0`, `vv10_scale == 0.0`, and gas phase (`solvent=None`, `embedding=None`).
-- **Honest physical boundaries:**
-  - *Single-reference multireference boundary:* Strongly multireference 3d-TM bond dissociations (e.g. `Fe(CO)5 -> Fe(CO)4(T) + CO`) overshoot without $\kappa$-regularization.
-  - *Periodic dense-packing vdW & beyond-RPA vertex:* Because `TenXC v5` omits short-range exact exchange (`a_sr=0`) and beyond-RPA `f_xc`/SOSEX vertex corrections, dense molecular crystals (e.g., `DMC-ICE13`), rare-gas solids, itinerant metallic ferromagnetism (`Fe`, `Ni`), and metal-surface adsorption site preferences (`CO@Pt(111)`) remain active research boundaries.
-  - *Legacy `TenXC.screened`:* Failed its preregistered fresh chemistry gate and remains strictly opt-in.
-  - *AMD ROCm / HIP hardware parity:* All TenXC CUDA/HIP translation units compile cleanly under HIP, but numerical parity on physical AMD GPUs has not yet been measured.
+- **Analytic nuclear gradients & periodic forces/stress:**
+  - **Built for dense-RI molecular `TenXC v6` & `TenXC v7.1`:** `loupdft/tenxc_grad.py` provides exact GPU analytic nuclear gradients for dense-RI `TenXC.v6` (`xring="sosex"|"axk"`, RKS & UKS, `< 1e-7 Ha/Bohr` vs. FD), and `loupdft/tenxc_v7_grad.py` provides exact GPU Tier-1 SCF (`RKS`/`UKS`, `< 1e-8 Ha/Bohr`) and Tier-2 correlated (`RKS`, `mr_mode="diff"|"ring"|"none"`, `< 1e-7 Ha/Bohr`) analytic nuclear gradients (`lr_compress=0.0`).
+  - **Not yet built:** Molecular AO-LS-THC analytic nuclear gradients, UKS Tier-2 correlated `TenXCV7` gradients, solvated/embedded correlated `TenXCV7` gradients/NMR, and periodic `System.tenxc_*` post-SCF forces or cell stress. Analytic Kohn–Sham molecular gradients (`loupdft/gto_grad.py`) and periodic forces/stress (`System.forces()`/`stress()`) remain available on the KS engines.
+- **3d-TM open-shell SCF initial guesses in `TenXCV7`:** Default `minao` DIIS can trap high-symmetry open-shell 3d-TM complexes (`Fe(H2O)6^2+`, `FeO+`, `Ni(NH3)4^2+`) in excited $d$-configurations; pass a semilocal warm-start density via `tx.kernel(dm0=dm_pbe)` to reach the true ground state reliably.
+- **Periodic `TenXC v7.1` exclusion of unresummed MP2 & single-GPU scope:** Unresummed $\sigma^2 = 4.0$ `OS-MP2_diff` is deliberately excluded from `System.tenxc_v7()` (falsified on 3d solids); use pure LR-only `System.tenxc_v7()` or zero-$\sigma^2$ `System.tenxc_v7_tm()`. For strongly polarizable open-shell cathodes such as delithiated `CoO2`, pass `sex_mode="scf", max_sex_iter=5` to relax `rSE`. Periodic `System.tenxc_v4()`/`v5()`/`v6()`/`v7()` run on a **single GPU** (`!s.comm && !s.kwindows`, with optional multi-GPU `response_gpus` in `v6` xring) and require norm-conserving pseudopotentials, reciprocal-space projectors, and a full uniform $\mathbf{k}$-mesh (`symmetry=False`).
+- **Legacy `TenXC.v4` opt-in chemistry knobs & correlated NMR constraints:** In `TenXC.v4`, `kappa=0.0` and `sr_corr="drpa"` remain the locked defaults (`kappa=1.0..1.45` opt-in for 3d-TM; `sr_corr="sr_pbe"` opt-in for anions/xring). Closed-shell `TenXC.v4` correlated NMR (`loupdft/tenxc_nmr.py`) requires `a_lr_scf == 1.0`, `sr_mp2_mode == "sr_cross"`, `xring == "none"`, and `current_response=False` (use `TenXCV7` `giao_shielding(tx, current_mgga=True)` for correlated Dobson current-mGGA NMR); open-shell UKS correlated NMR/hyperfine/pNMR (`loupdft/tenxc_nmr_uks.py`) requires UKS orbitals, `a_sr == a_sr_scf`, `corr_orbitals == "scf"`, `kappa == 0.0`, `vv10_scale == 0.0`, and gas phase.
+- **Multi-GPU placement limits & AMD ROCm / HIP parity:** Molecular `TenXC`/`TenXCV7` requires stored dense $B$ (incompatible with `LOUPDFT_GTO_DIRECT=1` and `LOUPDFT_GTO_FIT=local`). All TenXC v4–v7.1 CUDA/HIP translation units compile with 0 warnings and 0 undefined symbols under ROCm 7.2.4 HIP (`gfx90a,gfx942,gfx1100`), while physical AMD hardware numerical parity remains pending.
 
 ---
 
@@ -899,5 +1107,12 @@ For the complete bibliography across all LoupDFT modules, see [Literature & Cita
   - F. Neese, *J. Chem. Phys.* **118**, 3939 (2003); S. Kossmann & F. Neese, *J. Chem. Theory Comput.* **6**, 2325 (2010) (relaxed correlated hyperfine couplings).
   - T. O. Pennanen & J. Vaara, *J. Chem. Phys.* **128**, 044115 (2008); M. Kaupp & F. H. Köhler, *Coord. Chem. Rev.* **253**, 2376 (2009) (Kurland–McGarvey / Curie pNMR).
   - D. M. York & M. Karplus, *J. Phys. Chem. A* **103**, 11060 (1999); A. W. Lange & J. M. Herbert, *J. Chem. Phys.* **133**, 244111 (2010); E. Cancès, Y. Maday & B. Stamm, *J. Chem. Phys.* **139**, 054111 (2013); J. M. Olsen, K. Aidas & J. Kongsted, *J. Chem. Theory Comput.* **6**, 3721 (2010).
+- **TenXC v7.1 LR-ph-Dyson, UEG, $\sigma^2$-MP2, THC & Bloch-ISDF:**
+  - M. Petersilka, U. J. Gossmann & E. K. U. Gross, *Phys. Rev. Lett.* **76**, 1212 (1996) (PGG exchange kernel).
+  - T. Olsen & K. S. Thygesen, *Phys. Rev. B* **86**, 081103(R) (2012) (rALDA kernel stability floor).
+  - S. Paziani, S. Moroni, P. Gori-Giorgi & G. B. Bachelet, *Phys. Rev. B* **73**, 155111 (2006) (long-range UEG QMC correlation).
+  - J. Shee, M. Loipersberger, A. Rettig, J. Lee & M. Head-Gordon, *J. Phys. Chem. Lett.* **12**, 12084 (2021) ($\sigma^2$-regularized MP2).
+  - E. G. Hohenstein, R. M. Parrish & T. J. Martínez, *J. Chem. Phys.* **137**, 044103 (2012); R. M. Parrish et al., *J. Chem. Phys.* **137**, 224106 (2012) (least-squares tensor hypercontraction, LS-THC).
+  - J. Lu & L. Ying, *J. Comput. Phys.* **302**, 329 (2015); W. Hu, L. Lin & C. Yang, *J. Chem. Theory Comput.* **13**, 5420 (2017) (interpolative separable density fitting, ISDF).
 - **Benchmarks & counterpoise:**
   - S. F. Boys & F. Bernardi, *Mol. Phys.* **19**, 553 (1970); L. Goerigk et al., *Phys. Chem. Chem. Phys.* **19**, 32184 (2017) (GMTKN55); J. Řezáč, K. E. Riley & P. Hobza, *J. Chem. Theory Comput.* **7**, 2427 (2011) (S66).

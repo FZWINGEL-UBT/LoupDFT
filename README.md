@@ -2,11 +2,12 @@
 
 A GPU-native plane-wave Kohn-Sham DFT engine (one or several GPUs in one node) paired with a native GPU
 molecular Gaussian (GTO) engine, implicit solvation & polarizable QM/MACE coupling, crystal GIPAW /
-molecular GIAO / correlated TenXC / Curie pNMR shielding, and the molecular (`TenXC.v4`) and periodic
-(`System.tenxc_v5`) fifth-rung functional. C++20 and CUDA, built layer by layer from the blueprint in
-`Architecture.md.txt`; every operator was checked against an independent oracle before the layer above used
-it. `PLAN.md` is the build record: gates, measurements, deviations from the blueprint and what the oracles
-taught.
+molecular GIAO / correlated TenXC / Curie pNMR shielding, and the **`TenXC v7.1`** unified molecular
+(`TenXCV7.v7_1`, `TenXCV7.v7_1_tm`) and periodic (`System.tenxc_v7`, `System.tenxc_v7_tm`) fifth-rung
+functional (plus `TenXC.v6` / `System.tenxc_v6()` and legacy `v4`/`v5`). C++20 and CUDA, built layer by
+layer from the blueprint in `Architecture.md.txt`; every operator was checked against an independent
+oracle before the layer above used it. `PLAN.md` is the build record: gates, measurements, deviations
+from the blueprint and what the oracles taught.
 
 This is research code under construction. Read "What is not built" and [Limitations & Roadmap](docs/limitations.md)
 before relying on it.
@@ -111,17 +112,21 @@ before relying on it.
   (`pnmr_shielding`), and analytic GPU correlated GIAO-TenXC NMR (`TenXC.giao_shielding(correlated=True)`,
   $\kappa$-regularized SR-MP2, solvated/embedded correlated NMR, and open-shell UKS correlated hyperfine &
   Curie pNMR).
-- **Molecular `TenXC.v4` & Periodic `TenXC v5` (`loupdft.tenxc`, `System.tenxc_v5`):**
-  - *Molecular `TenXC.v4`* (plus legacy v3 `TenXC.screened`): exact ITYH `sr-r2SCAN` exchange ($\omega=0.42$),
-    closed-shell and native GPU UKS/ROKS, GPU Sylvester LR-dRPA, semi-canonical `rSE`, canonical OS+SS
-    SR-MP2 (with opt-in $\kappa$ regularization and `sr_corr="sr_pbe"`), GPU UKS AC-SOSEX/AXK exchange rings,
-    native GPU VV10, CIAH Newton-SCF and GPU orbital-Hessian stability analysis.
-  - *Periodic `System.tenxc_v5()`* (and `System.exx()`, `System.tenxc_v4()`): norm-conserving periodic EXX
-    and GKS, zero-parameter dielectric-dependent hybrid (DDH) screening
-    ($a_{\mathrm{lr}}^{\mathrm{scf}} = 1/\varepsilon_\infty$ for insulators, auto $0$ for metals), G-space
-    LR-dRPA with exact $\mathbf{q}\to 0$ head/wings and metallic Drude plasma frequency, $O(N\log N)$
-    `rVV10`, `nspin=2`, smearing, NLCC, rank-revealing ACE, and analytical anisotropic $O(1/V_{\text{super}})$
-    LR-EXX quadrupole finite-size correction.
+- **Molecular & Periodic `TenXC v7.1` (`loupdft.tenxc_v7*`, `System.tenxc_v7`), `TenXC v6`, and legacy `v4`/`v5`:**
+  - *Molecular `TenXCV7.v7_1` & `TenXCV7.v7_1_tm`* (`loupdft/tenxc_v7.py`, `tenxc_v7_nmr.py`, `tenxc_v7_grad.py`):
+    strictly-$O(N^3)/O(N^4)$ three-range cusp-free fifth-rung functional (exact 3D-UEG-matched SR-r2SCAN,
+    `Iso-PGG` LR-ph-Dyson with neutral-$X(i\omega)$ rALDA floor, $\sigma^2=4.0$ `OS-MP2_diff` default `v7_1`
+    locked to `a_sr=0.35, omega_x=0.40` or zero-$\sigma^2$ `MR-OS-Ring` `v7_1_tm`, automatic $O(N^3)$ AO-LS-THC
+    at $N_{\mathrm{AO}} \ge 1000$, native GPU analytic GIAO NMR including 3d-TM metal shifts, and analytic
+    Tier-1/Tier-2 nuclear gradients).
+  - *Periodic `System.tenxc_v7()` & `System.tenxc_v7_tm()`* (`loupdft/periodic_tenxc_v7.py`): zero-DDH-loop
+    `SEX-1shot` ($W_0 = W[\mathrm{r}^2\mathrm{SCAN}]$, 0.35 eV 8-insulator gap MAE, exact 0.00 eV metallic
+    safeguards), pure LR-only Bloch-ISDF `Full-PGG` / exact-FFT `PGG+UEG(c_s=1.0)` with uniform `nspin=1/2`
+    neutral-$X(i\omega)$ rALDA floor, exact resummed metallic `rSE(∞)`, and optional zero-$\sigma^2$ periodic
+    `MR-OS-Ring` (unresummed $\sigma^2=4.0$ MP2 intentionally excluded from periodic solids).
+  - *`TenXC v6` & legacy `v4`/`v5`* (`loupdft.tenxc`, `loupdft.tenxc_grad`, `System.tenxc_v5`/`tenxc_v6`):
+    beyond-dRPA `AC-SOSEX`/`AXK`, OV-BOMP AO-LS-THC (`4.5×–8.7×`), periodic Bloch-ISDF (`21×–81×`) & fused
+    G-space (`8.7×–17.8×`), dense-RI analytic nuclear gradients (`RKS`/`UKS`), and legacy `v4`/`v5` DDH/pNMR.
 
 ## How it was checked
 
@@ -148,6 +153,7 @@ before relying on it.
 | Implicit solvation (SwIG PCM/SMD, ddCOSMO/ddPCM) & Thole PE | PySCF `libcint`/PCM/ddCOSMO, Born limits, FD, gauge shift | FD grad < 1e-7 Ha/Bohr, gauge < 1e-8 ppm |
 | Correlated GIAO-TenXC NMR (RKS, $\kappa>0$, solvated, UKS pNMR) | Complex/real FD oracles, +178 Bohr shift, GIAO-CCSD(T) | FD < 1e-3 ppm / < 1e-4 MHz, gauge < 2e-5 ppm; `pcSseg-2` MAE 4.67 ppm (17 nuclei, 12 mols) |
 | Periodic `TenXC v5` (G-space LR-dRPA, `nspin=2`, rVV10, DDH) | Legacy plasmon parity, `nspin=1/2` parity, Hankel rVV10, 30-solid panel | Plasmon < 5e-7 Ha, `nspin` < 5e-6 Ha; 4-cathode battery MAE 0.11 V |
+| Molecular & Periodic `TenXC v7.1` + `v6` (`v7_1`, `v7_1_tm`, `System.tenxc_v7`) | 3D UEG exact quadrature, 4-pt complex FF NMR, +100 Bohr gauge, central FD grads, `DF-CCSD(T)` Ni(II), `GIAO-CCSD(T)` Main-16, Team 4/5 solids | UEG `4.3e-16`, NMR FF `< 1e-4 ppm` (`HF 19F 1.3e-6`), gauge `< 1e-6 ppm`, grads `< 1e-7 Ha/Bohr`, Main-16 NMR `4.57 ppm`, `TM5 2.64` (`TM4 0.96`), `Ni(II) TZ4 1.20` (`v7_1_tm`), 8-solid gaps `0.35 eV`; `100/100` PASS on `sm_89` |
 
 r2SCAN: seven stored references from Quantum ESPRESSO 7.5 built with Libxc (same pseudopotentials, no core
 correction) agree to 7e-9 Ha/atom and 2e-8 Ha/Bohr; the kernel is checked against Libxc, the operators
