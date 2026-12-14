@@ -6,6 +6,7 @@
 // - F. Weigend & M. Haeser, Theor. Chem. Acc. 97, 331 (1997) (RI-MP2 gradients).
 // - J. Lee & M. Head-Gordon, J. Chem. Theory Comput. 14, 5203 (2018) (kappa-MP2).
 // - J. Shee, M. Loipersberger, A. Rettig, J. Lee & M. Head-Gordon, J. Phys. Chem. Lett. 12, 12084 (2021) (sigma2-MP2).
+// - K. Ozaki, T. Ogita, S. Oishi & S. M. Rump, Numer. Algorithms 59, 95 (2012) (INT8 Ozaki-I FP64 GEMM).
 #include "operators/gto_rpa_grad.hpp"
 
 #include <algorithm>
@@ -29,43 +30,22 @@ namespace {
 constexpr double kTwoPi = 6.283185307179586476925;
 constexpr double kDegTol = 1.0e-4;  // orbital degeneracy cluster threshold (Ha)
 
-struct ScopedFp64Emu {
-  Device& dev;
-  int prev_mode = 0;
-  int prev_bits = 0;
-  bool active = false;
-
-  explicit ScopedFp64Emu(Device& d) : dev(d) {
-#if LDFT_GEMM_EMULATION
-    const char* env = std::getenv("LOUPDFT_NMR_EMU");
-    const bool allow = !(env && *env == '0');
-    if (allow && dev.fp64_ratio() >= 16) {
-      prev_mode = dev.gemm_emulation_mode();
-      prev_bits = dev.gemm_emulation_bits();
-      if (prev_mode == 0) dev.set_gemm_emulation(1, 53);
-      active = true;
-    }
-#endif
-  }
-
-  ~ScopedFp64Emu() {
-#if LDFT_GEMM_EMULATION
-    if (active && prev_mode == 0) dev.set_gemm_emulation(prev_mode, prev_bits);
-#endif
-  }
-};
-
-void grad_gemm(Device& dev, bool use_direct, char op_a, char op_b, int m, int n, int k, double alpha, const double* a,
-               int lda, const double* b, int ldb, double beta, double* c, int ldc) {
+// Route large batch==1 FP64 GEMMs through custom 8-slice INT8 Ozaki-I (gemm_f64; Ozaki et al.,
+// Numer. Algorithms 59, 95, 2012) on consumer GPUs (fp64_ratio() >= 16), avoiding cuBLAS FP64
+// emulation's ~5 ms fixed launch overhead while maintaining ~56-bit mantissa precision.
+void grad_gemm(Device& dev, char op_a, char op_b, int m, int n, int k, double alpha, const double* a, int lda,
+               const double* b, int ldb, double beta, double* c, int ldc) {
   if (m <= 0 || n <= 0 || k <= 0) return;
-  if (use_direct || dev.fp64_ratio() < 16 || !ozaki_enabled(dev)) {
+  const bool try_ozaki = (dev.fp64_ratio() >= 16) && ozaki_enabled(dev) && (m >= 16) && (n >= 16) && (k >= 16) &&
+                         (static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k) >= 16777216.0);
+  if (!try_ozaki) {
     gemm_batched(dev, op_a, op_b, m, n, k, alpha, a, lda, 0, b, ldb, 0, beta, c, ldc, 0, 1);
     return;
   }
   const int kp = std::min(k, 12288);
   const int kp16 = ((kp + 15) / 16) * 16;
   const int n_max = std::max(256, static_cast<int>((96ULL << 20) / (8ULL * static_cast<std::size_t>(kp16))));
-  if (n <= n_max || m < 16 || k < 16) {
+  if (n <= n_max) {
     gemm_f64(dev, op_a, op_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
     return;
   }
@@ -136,8 +116,7 @@ __device__ inline double reg_w1(int mode, double param, double d1, double d2) {
 }
 
 // Compute M0 = (I + Pi0)^-1 (SPD) and Wc0 = M0 - I.
-void invert_spd_and_wc0(Device& dev, bool use_direct, int naux, const double* d_pi0, double* d_work, double* d_m0,
-                        double* d_wc0) {
+void invert_spd_and_wc0(Device& dev, int naux, const double* d_pi0, double* d_work, double* d_m0, double* d_wc0) {
   const i64 n = naux, nn = n * n;
   parallel_for(dev, nn, [=] __device__(i64 idx) {
     const i64 p = idx % n, q = idx / n;
@@ -146,7 +125,7 @@ void invert_spd_and_wc0(Device& dev, bool use_direct, int naux, const double* d_
   });
   const int info = dense_solver::cholesky_upper_inv_real(dev, d_work, naux);
   if (info == 0) {
-    grad_gemm(dev, use_direct, 'N', 'T', naux, naux, naux, 1.0, d_work, naux, d_work, naux, 0.0, d_m0, naux);
+    grad_gemm(dev, 'N', 'T', naux, naux, naux, 1.0, d_work, naux, d_work, naux, 0.0, d_m0, naux);
   } else {
     ArenaScope sc(dev.arena());
     double* d_eig = dev.arena().alloc<double>(naux);
@@ -161,7 +140,7 @@ void invert_spd_and_wc0(Device& dev, bool use_direct, int naux, const double* d_
       const i64 q = idx / n;
       d_tmp[idx] = d_work[idx] / d_eig[q];
     });
-    grad_gemm(dev, use_direct, 'N', 'T', naux, naux, naux, 1.0, d_tmp, naux, d_work, naux, 0.0, d_m0, naux);
+    grad_gemm(dev, 'N', 'T', naux, naux, naux, 1.0, d_tmp, naux, d_work, naux, 0.0, d_m0, naux);
   }
   parallel_for(dev, nn, [=] __device__(i64 idx) {
     const i64 p = idx % n, q = idx / n;
@@ -236,17 +215,16 @@ void fill_ward_offdiag(Device& dev, int n, const double* d_e, const double* d_m,
 
 // Accumulate one frequency node's dRPA ground-state contribution for a single spin channel (spin_weight = 4 for RKS,
 // 2 for UKS). Reuses d_wcb (Wc0 @ B0), d_t1, d_t2 (5 total nbuf buffers).
-void drpa_accum_spin_node(Device& dev, bool use_direct, int naux, int noc, int nv, double scale, double spin_weight,
-                          const double* d_b0, const double* d_chi0, const double* d_gr, const double* d_gi,
-                          const double* d_wc0, double* d_wcb, double* d_t1, double* d_t2, double* d_p0_oo,
-                          double* d_p0_vv, double* d_gam0) {
+void drpa_accum_spin_node(Device& dev, int naux, int noc, int nv, double scale, double spin_weight, const double* d_b0,
+                          const double* d_chi0, const double* d_gr, const double* d_gi, const double* d_wc0,
+                          double* d_wcb, double* d_t1, double* d_t2, double* d_p0_oo, double* d_p0_vv, double* d_gam0) {
   const i64 naux64 = naux, noc64 = noc, nv64 = nv;
   const i64 nov = noc64 * nv64, nbuf = naux64 * nov;
   const i64 npo = naux64 * noc64, npv = naux64 * nv64;
 
   // Wc0_B0 = B0_cm @ Wc0 (col-major nov x naux)
-  grad_gemm(dev, use_direct, 'N', 'N', static_cast<int>(nov), naux, naux, 1.0, d_b0, static_cast<int>(nov), d_wc0,
-            naux, 0.0, d_wcb, static_cast<int>(nov));
+  grad_gemm(dev, 'N', 'N', static_cast<int>(nov), naux, naux, 1.0, d_b0, static_cast<int>(nov), d_wc0, naux, 0.0, d_wcb,
+            static_cast<int>(nov));
 
   // Gam0 += scale * Wc0_B0 * chi0; real part X_r, Y_r into d_t1, d_t2 for P0_vv
   parallel_for(dev, nbuf, [=] __device__(i64 idx) {
@@ -257,8 +235,7 @@ void drpa_accum_spin_node(Device& dev, bool use_direct, int naux, int noc, int n
     d_t1[idx] = d_b0[idx] * gr;
     d_t2[idx] = wb * gr;
   });
-  grad_gemm(dev, use_direct, 'N', 'T', nv, nv, static_cast<int>(npo), -spin_weight * scale, d_t2, nv, d_t1, nv, 1.0,
-            d_p0_vv, nv);
+  grad_gemm(dev, 'N', 'T', nv, nv, static_cast<int>(npo), -spin_weight * scale, d_t2, nv, d_t1, nv, 1.0, d_p0_vv, nv);
 
   // Real part transposed directly to (naux * nv, noc) for P0_oo
   parallel_for(dev, nbuf, [=] __device__(i64 idx) {
@@ -272,8 +249,8 @@ void drpa_accum_spin_node(Device& dev, bool use_direct, int naux, int noc, int n
     d_t1[dst] = d_b0[idx] * gr;
     d_t2[dst] = d_wcb[idx] * gr;
   });
-  grad_gemm(dev, use_direct, 'T', 'N', noc, noc, static_cast<int>(npv), +spin_weight * scale, d_t2,
-            static_cast<int>(npv), d_t1, static_cast<int>(npv), 1.0, d_p0_oo, noc);
+  grad_gemm(dev, 'T', 'N', noc, noc, static_cast<int>(npv), +spin_weight * scale, d_t2, static_cast<int>(npv), d_t1,
+            static_cast<int>(npv), 1.0, d_p0_oo, noc);
 
   // Imag part X_i, Y_i for P0_vv (+spin_weight * scale)
   parallel_for(dev, nbuf, [=] __device__(i64 idx) {
@@ -282,8 +259,7 @@ void drpa_accum_spin_node(Device& dev, bool use_direct, int naux, int noc, int n
     d_t1[idx] = d_b0[idx] * gi;
     d_t2[idx] = d_wcb[idx] * gi;
   });
-  grad_gemm(dev, use_direct, 'N', 'T', nv, nv, static_cast<int>(npo), +spin_weight * scale, d_t2, nv, d_t1, nv, 1.0,
-            d_p0_vv, nv);
+  grad_gemm(dev, 'N', 'T', nv, nv, static_cast<int>(npo), +spin_weight * scale, d_t2, nv, d_t1, nv, 1.0, d_p0_vv, nv);
 
   // Imag part transposed directly to (naux * nv, noc) for P0_oo (-spin_weight * scale)
   parallel_for(dev, nbuf, [=] __device__(i64 idx) {
@@ -297,8 +273,8 @@ void drpa_accum_spin_node(Device& dev, bool use_direct, int naux, int noc, int n
     d_t1[dst] = d_b0[idx] * gi;
     d_t2[dst] = d_wcb[idx] * gi;
   });
-  grad_gemm(dev, use_direct, 'T', 'N', noc, noc, static_cast<int>(npv), -spin_weight * scale, d_t2,
-            static_cast<int>(npv), d_t1, static_cast<int>(npv), 1.0, d_p0_oo, noc);
+  grad_gemm(dev, 'T', 'N', noc, noc, static_cast<int>(npv), -spin_weight * scale, d_t2, static_cast<int>(npv), d_t1,
+            static_cast<int>(npv), 1.0, d_p0_oo, noc);
 }
 
 // Sparse degenerate-cluster reduction kernels for mp2_grad_density (1 block per degenerate pair, 256 threads).
@@ -542,8 +518,6 @@ void drpa_grad_density(Device& dev, int naux, int noc, int nv, const double* b0_
     std::memset(gam0, 0, static_cast<std::size_t>(naux) * noc * nv * sizeof(double));
   if (naux <= 0 || noc <= 0 || nv <= 0 || nomega <= 0) return;
 
-  ScopedFp64Emu emu(dev);
-  const bool use_direct = (dev.gemm_emulation_mode() != 0);
   const i64 naux64 = naux, noc64 = noc, nv64 = nv;
   const i64 nov = noc64 * nv64, nbuf = naux64 * nov;
   const i64 nnaux = naux64 * naux64, noo = noc64 * noc64, nvv = nv64 * nv64;
@@ -588,11 +562,11 @@ void drpa_grad_density(Device& dev, int naux, int noc, int nv, const double* b0_
       d_gi[ia] = w * inv_den;
     });
     parallel_for(dev, nbuf, [=] __device__(i64 idx) { d_t1[idx] = d_b0[idx] * d_chi0[idx % nov]; });
-    grad_gemm(dev, use_direct, 'T', 'N', naux, naux, static_cast<int>(nov), 1.0, d_b0, static_cast<int>(nov), d_t1,
+    grad_gemm(dev, 'T', 'N', naux, naux, static_cast<int>(nov), 1.0, d_b0, static_cast<int>(nov), d_t1,
               static_cast<int>(nov), 0.0, d_pi0, naux);
-    invert_spd_and_wc0(dev, use_direct, naux, d_pi0, d_work, d_m0, d_wc0);
-    drpa_accum_spin_node(dev, use_direct, naux, noc, nv, scale, 4.0, d_b0, d_chi0, d_gr, d_gi, d_wc0, d_wcb, d_t1, d_t2,
-                         d_p0_oo, d_p0_vv, d_gam0);
+    invert_spd_and_wc0(dev, naux, d_pi0, d_work, d_m0, d_wc0);
+    drpa_accum_spin_node(dev, naux, noc, nv, scale, 4.0, d_b0, d_chi0, d_gr, d_gi, d_wc0, d_wcb, d_t1, d_t2, d_p0_oo,
+                         d_p0_vv, d_gam0);
   }
 
   symmetrize_inplace(dev, noc, d_p0_oo);
@@ -620,8 +594,6 @@ void drpa_grad_density_uks(Device& dev, int naux, int noc_a, int nv_a, const dou
   const bool has_b = (noc_b > 0 && nv_b > 0 && b0_b != nullptr);
   if (naux <= 0 || nomega <= 0 || (!has_a && !has_b)) return;
 
-  ScopedFp64Emu emu(dev);
-  const bool use_direct = (dev.gemm_emulation_mode() != 0);
   const i64 naux64 = naux, nnaux = naux64 * naux64;
   const int nocs[2] = {has_a ? noc_a : 0, has_b ? noc_b : 0};
   const int nvs[2] = {has_a ? nv_a : 0, has_b ? nv_b : 0};
@@ -682,15 +654,15 @@ void drpa_grad_density_uks(Device& dev, int naux, int noc_a, int nv_a, const dou
       });
       const double* b0_p = d_b0[sp];
       parallel_for(dev, nbufs[sp], [=] __device__(i64 idx) { d_t1[idx] = b0_p[idx] * ch_p[idx % nov]; });
-      grad_gemm(dev, use_direct, 'T', 'N', naux, naux, static_cast<int>(nov), 1.0, b0_p, static_cast<int>(nov), d_t1,
+      grad_gemm(dev, 'T', 'N', naux, naux, static_cast<int>(nov), 1.0, b0_p, static_cast<int>(nov), d_t1,
                 static_cast<int>(nov), first ? 0.0 : 1.0, d_pi0, naux);
       first = false;
     }
-    invert_spd_and_wc0(dev, use_direct, naux, d_pi0, d_work, d_m0, d_wc0);
+    invert_spd_and_wc0(dev, naux, d_pi0, d_work, d_m0, d_wc0);
     for (int sp = 0; sp < 2; ++sp) {
       if (novs[sp] <= 0) continue;
-      drpa_accum_spin_node(dev, use_direct, naux, nocs[sp], nvs[sp], scale, 2.0, d_b0[sp], d_chi0[sp], d_gr[sp],
-                           d_gi[sp], d_wc0, d_wcb, d_t1, d_t2, d_p0_oo[sp], d_p0_vv[sp], d_gam0[sp]);
+      drpa_accum_spin_node(dev, naux, nocs[sp], nvs[sp], scale, 2.0, d_b0[sp], d_chi0[sp], d_gr[sp], d_gi[sp], d_wc0,
+                           d_wcb, d_t1, d_t2, d_p0_oo[sp], d_p0_vv[sp], d_gam0[sp]);
     }
   }
 
@@ -718,8 +690,6 @@ void mp2_grad_density(Device& dev, int naux, int noc, int nv, const double* b0_i
   if (naux <= 0 || noc <= 0 || nv <= 0 || (alpha == 0.0 && beta == 0.0)) return;
   LDFT_REQUIRE(reg_mode >= 0 && reg_mode <= 3, "gto_rpa_grad: invalid reg_mode " << reg_mode);
 
-  ScopedFp64Emu emu(dev);
-  const bool use_direct = (dev.gemm_emulation_mode() != 0);
   const i64 naux64 = naux, noc64 = noc, nv64 = nv;
   const i64 nov = noc64 * nv64, nbuf = naux64 * nov;
   const i64 noo = noc64 * noc64, nvv = nv64 * nv64;
@@ -754,7 +724,7 @@ void mp2_grad_density(Device& dev, int naux, int noc, int nv, const double* b0_i
 
   // Tile over k in [0, noc) using only 2 tile buffers (G_blk and tt_blk).
   const std::size_t avail = ar.capacity() - ar.used();
-  const std::size_t res = use_direct ? (64ULL << 20) : std::min<std::size_t>(avail / 4, 384ULL << 20);
+  const std::size_t res = ozaki_enabled(dev) ? std::min<std::size_t>(avail / 4, 384ULL << 20) : (64ULL << 20);
   std::size_t usable = avail > res ? (avail - res) : (avail / 2);
   if (max_tile_mb > 0) usable = std::min(usable, static_cast<std::size_t>(max_tile_mb) << 20);
   LDFT_REQUIRE(2ULL * slice_bytes <= avail,
@@ -770,8 +740,8 @@ void mp2_grad_density(Device& dev, int naux, int noc, int nv, const double* b0_i
       const int nb = std::min(bk, noc - k0);
       const i64 blk_off = static_cast<i64>(k0) * naux64 * nv64;
       // G[(a + nv*j) + nov*(b + nv*dk)] = (j a | k b)
-      grad_gemm(dev, use_direct, 'T', 'N', static_cast<int>(nov), nb * nv, naux, 1.0, d_b0_oc, naux,
-                d_b0_oc + blk_off, naux, 0.0, d_g, static_cast<int>(nov));
+      grad_gemm(dev, 'T', 'N', static_cast<int>(nov), nb * nv, naux, 1.0, d_b0_oc, naux, d_b0_oc + blk_off, naux, 0.0,
+                d_g, static_cast<int>(nov));
       // Build tt_blk[(a + nv*j) + nov*(b + nv*dk)] = -w(D) * (alpha * g_dir - beta * g_ex)
       const i64 tot = static_cast<i64>(nb) * slice_elems;
       const double* gp = d_g;
@@ -788,8 +758,8 @@ void mp2_grad_density(Device& dev, int naux, int noc, int nv, const double* b0_i
         ttp[idx] = -w * (alpha * g_dir - beta * g_ex);
       });
       // Gamma0_oc[:, k0:k1] = 2 * B0_oc @ tt_blk
-      grad_gemm(dev, use_direct, 'N', 'N', naux, nb * nv, static_cast<int>(nov), 2.0, d_b0_oc, naux, d_tt,
-                static_cast<int>(nov), 0.0, d_gam0_oc + blk_off, naux);
+      grad_gemm(dev, 'N', 'N', naux, nb * nv, static_cast<int>(nov), 2.0, d_b0_oc, naux, d_tt, static_cast<int>(nov),
+                0.0, d_gam0_oc + blk_off, naux);
       // Sparse degenerate-cluster entries of P0_vv and P0_oo (including diagonal)
       if (n_deg_v > 0) {
         mp2_deg_vv_kernel<<<n_deg_v, kRedThreads, 0, dev.stream()>>>(noc, nv, k0, nb, alpha, beta, reg_mode, reg_param,
@@ -813,10 +783,9 @@ void mp2_grad_density(Device& dev, int naux, int noc, int nv, const double* b0_i
     ArenaScope sc_w(ar);
     double* d_x = ar.alloc<double>(noo);
     double* d_y = ar.alloc<double>(nvv);
-    grad_gemm(dev, use_direct, 'T', 'N', noc, noc, static_cast<int>(naux64 * nv64), 1.0, d_b0_oc,
-              static_cast<int>(naux64 * nv64), d_gam0_oc, static_cast<int>(naux64 * nv64), 0.0, d_x, noc);
-    grad_gemm(dev, use_direct, 'N', 'T', nv, nv, static_cast<int>(naux64 * noc64), 1.0, d_b0_raw, nv, d_gam0_raw, nv,
-              0.0, d_y, nv);
+    grad_gemm(dev, 'T', 'N', noc, noc, static_cast<int>(naux64 * nv64), 1.0, d_b0_oc, static_cast<int>(naux64 * nv64),
+              d_gam0_oc, static_cast<int>(naux64 * nv64), 0.0, d_x, noc);
+    grad_gemm(dev, 'N', 'T', nv, nv, static_cast<int>(naux64 * noc64), 1.0, d_b0_raw, nv, d_gam0_raw, nv, 0.0, d_y, nv);
     fill_ward_offdiag(dev, noc, d_eo, d_x, d_p0_oo);
     fill_ward_offdiag(dev, nv, d_ev, d_y, d_p0_vv);
   }
@@ -844,8 +813,6 @@ void mp2_os_ab_grad_density(Device& dev, int naux, int noc_a, int nv_a, const do
   if (naux <= 0 || noc_a <= 0 || nv_a <= 0 || noc_b <= 0 || nv_b <= 0 || c_os == 0.0) return;
   LDFT_REQUIRE(reg_mode >= 0 && reg_mode <= 3, "gto_rpa_grad: invalid reg_mode " << reg_mode);
 
-  ScopedFp64Emu emu(dev);
-  const bool use_direct = (dev.gemm_emulation_mode() != 0);
   const i64 naux64 = naux, noa = noc_a, nva = nv_a, nob = noc_b, nvb = nv_b;
   const i64 nov_a = noa * nva, nov_b = nob * nvb;
   const i64 nbuf_a = naux64 * nov_a, nbuf_b = naux64 * nov_b;
@@ -906,7 +873,7 @@ void mp2_os_ab_grad_density(Device& dev, int naux, int noc_a, int nv_a, const do
   transpose_pia_to_oc(dev, naux, noc_b, nv_b, d_b0b_raw, d_b0b_oc);
 
   const std::size_t avail = ar.capacity() - ar.used();
-  const std::size_t res = use_direct ? (64ULL << 20) : std::min<std::size_t>(avail / 4, 384ULL << 20);
+  const std::size_t res = ozaki_enabled(dev) ? std::min<std::size_t>(avail / 4, 384ULL << 20) : (64ULL << 20);
   std::size_t usable = avail > res ? (avail - res) : (avail / 2);
   if (max_tile_mb > 0) usable = std::min(usable, static_cast<std::size_t>(max_tile_mb) << 20);
   const int bi_cap = std::min(noc_a, std::max(max_cl, static_cast<int>(usable / (2ULL * slice_bytes))));
@@ -925,8 +892,8 @@ void mp2_os_ab_grad_density(Device& dev, int naux, int noc_a, int nv_a, const do
       const int bi = i1 - i0;
       const i64 blk_off = static_cast<i64>(i0) * naux64 * nva;
       // G[(b + nv_b*j) + nov_b*(a + nv_a*di)] = (j_b b_b | i_a a_a)
-      grad_gemm(dev, use_direct, 'T', 'N', static_cast<int>(nov_b), bi * nv_a, naux, 1.0, d_b0b_oc, naux,
-                d_b0a_oc + blk_off, naux, 0.0, d_g, static_cast<int>(nov_b));
+      grad_gemm(dev, 'T', 'N', static_cast<int>(nov_b), bi * nv_a, naux, 1.0, d_b0b_oc, naux, d_b0a_oc + blk_off, naux,
+                0.0, d_g, static_cast<int>(nov_b));
       const i64 tot = static_cast<i64>(bi) * slice_elems;
       const double* gp = d_g;
       double* tp = d_t;
@@ -939,9 +906,9 @@ void mp2_os_ab_grad_density(Device& dev, int naux, int noc_a, int nv_a, const do
         tp[idx] = -c_os * reg_w(reg_mode, reg_param, d) * gp[idx];
       });
       // gam0_a[:, i0:i1] = B0_b_oc @ T; gam0_b += B0_a_oc[:, i0:i1] @ T^T
-      grad_gemm(dev, use_direct, 'N', 'N', naux, bi * nv_a, static_cast<int>(nov_b), 1.0, d_b0b_oc, naux, d_t,
+      grad_gemm(dev, 'N', 'N', naux, bi * nv_a, static_cast<int>(nov_b), 1.0, d_b0b_oc, naux, d_t,
                 static_cast<int>(nov_b), 0.0, d_g0a_oc + blk_off, naux);
-      grad_gemm(dev, use_direct, 'N', 'T', naux, static_cast<int>(nov_b), bi * nv_a, 1.0, d_b0a_oc + blk_off, naux, d_t,
+      grad_gemm(dev, 'N', 'T', naux, static_cast<int>(nov_b), bi * nv_a, 1.0, d_b0a_oc + blk_off, naux, d_t,
                 static_cast<int>(nov_b), 1.0, d_g0b_oc, naux);
       if (!deg_va.empty()) {
         mp2_os_deg_va_kernel<<<static_cast<int>(deg_va.size() / 2), kRedThreads, 0, dev.stream()>>>(
@@ -980,17 +947,17 @@ void mp2_os_ab_grad_density(Device& dev, int naux, int noc_a, int nv_a, const do
     ArenaScope sc_w(ar);
     const i64 n_sq = std::max(std::max(noa * noa, nob * nob), std::max(nva * nva, nvb * nvb));
     double* d_m = ar.alloc<double>(n_sq);
-    grad_gemm(dev, use_direct, 'T', 'N', noc_a, noc_a, static_cast<int>(naux64 * nva), 1.0, d_b0a_oc,
+    grad_gemm(dev, 'T', 'N', noc_a, noc_a, static_cast<int>(naux64 * nva), 1.0, d_b0a_oc,
               static_cast<int>(naux64 * nva), d_g0a_oc, static_cast<int>(naux64 * nva), 0.0, d_m, noc_a);
     fill_ward_offdiag(dev, noc_a, d_eoa, d_m, d_p0_ooa);
-    grad_gemm(dev, use_direct, 'N', 'T', nv_a, nv_a, static_cast<int>(naux64 * noa), 1.0, d_b0a_raw, nv_a, d_g0a_raw,
-              nv_a, 0.0, d_m, nv_a);
+    grad_gemm(dev, 'N', 'T', nv_a, nv_a, static_cast<int>(naux64 * noa), 1.0, d_b0a_raw, nv_a, d_g0a_raw, nv_a, 0.0,
+              d_m, nv_a);
     fill_ward_offdiag(dev, nv_a, d_eva, d_m, d_p0_vva);
-    grad_gemm(dev, use_direct, 'T', 'N', noc_b, noc_b, static_cast<int>(naux64 * nvb), 1.0, d_b0b_oc,
+    grad_gemm(dev, 'T', 'N', noc_b, noc_b, static_cast<int>(naux64 * nvb), 1.0, d_b0b_oc,
               static_cast<int>(naux64 * nvb), d_g0b_oc, static_cast<int>(naux64 * nvb), 0.0, d_m, noc_b);
     fill_ward_offdiag(dev, noc_b, d_eob, d_m, d_p0_oob);
-    grad_gemm(dev, use_direct, 'N', 'T', nv_b, nv_b, static_cast<int>(naux64 * nob), 1.0, d_b0b_raw, nv_b, d_g0b_raw,
-              nv_b, 0.0, d_m, nv_b);
+    grad_gemm(dev, 'N', 'T', nv_b, nv_b, static_cast<int>(naux64 * nob), 1.0, d_b0b_raw, nv_b, d_g0b_raw, nv_b, 0.0,
+              d_m, nv_b);
     fill_ward_offdiag(dev, nv_b, d_evb, d_m, d_p0_vvb);
   }
 

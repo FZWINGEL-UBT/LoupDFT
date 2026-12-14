@@ -3,13 +3,18 @@
 //  AXK: Bates & Furche, JCP 139, 171103 (2013)) with:
 //   - Analytic EX2 + low-rank Delta M_x = 1/2 I - M_x(Q) factorization (zero omega-loop for EX2),
 //   - Collinear spin polarization (nspin = 1, 2) and metallic fractional occupations,
-//   - Exact q -> 0 13-direction Lebedev head/wings (folded for k1 != k2; coupled for q = p = 0
-//     to preserve exact 1-electron self-correlation cancellation E_dRPA + E_SOSEX == 0),
+//   - Exact q -> 0 13-direction Lebedev head/wings via Schur/Cauchy coupling-constant perturbation
+//     E_d = Delta M_x(Q_d) - diag(0, Delta M_x(Q_body)) (1 eigensolve/freq, zero 13x d_Qd OOM,
+//     1x body K_body & DW_body reuse across all 13 directions; preserves exact 1-electron
+//     self-correlation cancellation E_dRPA + E_SOSEX == 0),
+//   - Exact real-Gamma half-sphere unitary basis (diag(-i I_3, U_body): 4x fewer FLOPs, 2x less VRAM,
+//     pure real SGEMM/DGEMM and syevd_real without expand_gamma),
 //   - Exact p -> 0 bare-exchange dipole-dipole head (1/3 isotropic weight on insulators),
 //   - Time-reversal pair folding (k1, k2) <-> (-k2, -k1) and runtime-verified IBZ q-folding,
 //   - Auto-selected dual contraction order (Order A ij-tiled vs Order B virtual-first),
 //   - Optional zero-PW Mode-1 handoff from LrBandExchange::d_T and (q, p) streaming fallback,
-//   - Optional multi-GPU response_gpus sharding via RankThreads + gpuMemcpyPeerAsync (HIP-portable).
+//   - Multi-GPU response_gpus sharding across q-orbits, (k1,k2) pairs, AND nk == 1 Gamma
+//     frequencies/tiles via RankThreads + Comm::barrier + gpuMemcpyPeerAsync (HIP-portable).
 #pragma once
 
 #include <array>

@@ -29,6 +29,46 @@ void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, 
 void gemm_product32(const Device& dev, char op_b, int m, int n, int k, const float* a, int lda, const float* b,
                     int ldb, float* c, int ldc, bool tf32);
 
+// Tensor-core dispatch mode for single-precision correlation GEMMs (FP32 and c32).
+//   Simt:      native FP32 SIMT (SGEMM / CGEMM), 24-bit mantissa.
+//   Tf32:      TF32 tensor cores (10-bit mantissa, FP32 accumulation) on CUDA cc >= 80;
+//              falls back to Simt on ROCm/HIP or small dimensions (m*n*k*batch < 16384).
+//   SplitBf16: 2-term split BF16->FP32 (Henry et al., Proc. ARITH 2019; Ootomo & Yokota,
+//              IJHPCA 36, 517 (2022)), ~15-bit effective mantissa, full FP32 exponent range
+//              (zero FP16 overflow), portable across CUDA cc >= 80 and AMD CDNA/RDNA3.
+//   SplitFp16: max-scaled 2-term split FP16->FP32 (Henry et al., Proc. ARITH 2019), ~21-bit
+//              effective mantissa with dynamic power-of-two scaling to prevent FP16 overflow
+//              and residual underflow, portable across CUDA cc >= 70 and AMD CDNA/RDNA3.
+enum class TcMode : int {
+  Simt = 0,
+  Tf32 = 1,
+  SplitBf16 = 2,
+  SplitFp16 = 3,
+};
+
+// Default tensor-core mode for correlation GEMMs on `dev`.
+// Reads LOUPDFT_TC_MODE: "simt"/"0", "tf32"/"1", "bf16x2"/"bf16"/"2", "fp16x2"/"fp16"/"3".
+// When unset: SplitBf16 (~15-bit mantissa, zero host sync, full FP32 exponent range) on
+// CUDA cc >= 80 and ROCm/HIP; Simt on older CUDA. (10-bit Tf32 is opt-in via LOUPDFT_TC_MODE=tf32.)
+TcMode default_corr_tc_mode(const Device& dev);
+
+// Tensor-core accelerated strided-batched single-precision real GEMM:
+//   C[b] = alpha * op(A[b]) * op(B[b]) + beta * C[b],  op in {'N', 'T'}.
+// Guards arena scratch and problem size cleanly, falling back to Simt if arena room is
+// insufficient, dimensions are below threshold, or the backend reports unsupported.
+void gemm_batched_tc(Device& dev, TcMode mode, char op_a, char op_b, int m, int n, int k, float alpha,
+                     const float* a, int lda, i64 stride_a, const float* b, int ldb, i64 stride_b,
+                     float beta, float* c, int ldc, i64 stride_c, int batch);
+
+// Tensor-core accelerated strided-batched single-precision complex GEMM via 3M Gauss complex
+// multiplication (Van Zee & Smith, ACM Trans. Math. Softw. 44, Art. 7 (2017)) backed by
+// gemm_batched_tc. Handles all 9 combinations of op_a, op_b in {'N', 'T', 'C'}.
+// Falls back cleanly to native CGEMM when mode == Simt, m*n*k*batch < 2^19 (or m,n,k < 16),
+// or arena scratch is insufficient.
+void gemm_batched_c32_tc(Device& dev, TcMode mode, char op_a, char op_b, int m, int n, int k, c32 alpha,
+                         const c32* a, int lda, i64 stride_a, const c32* b, int ldb, i64 stride_b,
+                         c32 beta, c32* c, int ldc, i64 stride_c, int batch);
+
 // Products with blocks of wavefunctions (columns of length k or m in complex elements).
 //
 // real = false: gemm_batched. real = true: the columns hold real functions as their coefficients on half

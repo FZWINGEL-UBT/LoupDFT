@@ -7,11 +7,15 @@ Tier-1 (`nuc_grad_scf`):
 
 Tier-2 (`nuc_grad_correlated`):
   Exact nuclear derivative of the full correlated TenXC energy (closed-shell RKS and open-shell UKS):
-      E_tot = E_GKS + E_dRPA^LR + c_sr_os (E_OS^full - E_OS^LR) + c_sr_ss (E_SS^full - E_SS^LR)
-  supporting unregularized, Lee-Head-Gordon kappa-regularized, and Shee-Head-Gordon sigma^2-regularized
-  SR-MP2, frozen core, and decoupled correlation auxiliary bases (`auxbasis_corr`). Uses:
-  - GPU 0th-order `drpa_grad_density[_uks]` and 1-pass Ward-identity `mp2_grad_density` / `mp2_os_ab_grad_density`
-    (`src/operators/gto_rpa_grad.cu`)
+      E_tot = E_GKS + E_dRPA^LR + E_xring^LR + c_sr_os (E_OS^full - E_OS^LR) + c_sr_ss (E_SS^full - E_SS^LR)
+  supporting pure LR-dRPA (`xring="none"`), LR-AC-SOSEX (`xring="sosex"`), LR-AXK (`xring="axk"`),
+  unregularized / Lee-Head-Gordon kappa-regularized / Shee-Head-Gordon sigma^2-regularized SR-MP2,
+  frozen core, and decoupled correlation auxiliary bases (`auxbasis_corr`). Uses:
+  - GPU 0th-order `drpa_grad_density[_uks]`, `drpa_nmr_response[_uks](..., need_mag=False)` for `xring`,
+    and 1-pass Ward-identity `mp2_grad_density` / `mp2_os_ab_grad_density` (`src/operators/gto_rpa_grad.cu`,
+    `src/operators/gto_rpa_nmr.cu`)
+  - GPU O(N^4) AO-contracted 3-index Lagrangian `GtoDf::gamma_lagrangian_nmr(..., need_mag=False)`
+    avoiding the O(N_aux N_v^2) B_{P,ab} virtual-virtual tensor completely
   - Exact Handy-Schaefer real-symmetric Z-vector CPHF (RKS & spin-coupled UKS) reusing GPU `fxc_apply` / `get_j`
     / `get_k_right`
   - Exact 6-block energy-weighted Lagrangian W_corr (verified by W_{aI} == W_{Ia} off-diagonal symmetry)
@@ -24,11 +28,13 @@ References:
 - Gill & Adamson, CPL 261, 105 (1996); Ahlrichs, PCCP 8, 3072 (2006) (range-separated Rys derivatives).
 - Weigend & Haeser, Theor. Chem. Acc. 97, 331 (1997) (RI-MP2 analytic gradients).
 - Burow, Bates, Furche & Eshuis, J. Chem. Theory Comput. 10, 180 (2014) (RI-dRPA analytic gradients).
+- Jansen, Liu & Angyan, J. Chem. Phys. 133, 174106 (2010) (AC-SOSEX); Bates & Furche, J. Chem. Phys. 139, 171103 (2013) (AXK).
 - Lee & Head-Gordon, JCTC 14, 5203 (2018) (kappa-MP2); Shee et al., JPCL 12, 12084 (2021) (sigma^2-MP2).
 """
 
 from __future__ import annotations
 
+import os
 import time
 import warnings
 
@@ -358,41 +364,52 @@ def _pcg_coupled(apply_a, rhs_a, rhs_b, diag_a, diag_b, tol, max_cycle, verbose=
     return ua, ub, it
 
 
-def _drpa_quad_endpoint_derivs_rks(fit, co_act, cv, eo_act, ev, nomega, dmin, dmax):
-    """Exact scalar chain-rule derivatives (dE_dRPA/d(dmin), dE_dRPA/d(dmax)) for adaptive elliptic quadrature."""
+def _drpa_quad_endpoint_derivs_rks(fit, co_act, cv, eo_act, ev, nomega, dmin, dmax, xring_mode=0):
+    """Exact scalar chain-rule derivatives (dE_corr/d(dmin), dE_corr/d(dmax)) for adaptive elliptic quadrature."""
     from .tenxc import imaginary_freq_quadrature
     h_lo = 1.0e-5 * dmin
     h_hi = 1.0e-5 * dmax
-    om_lp, wt_lp = imaginary_freq_quadrature(nomega, dmin + h_lo, dmax)
-    om_lm, wt_lm = imaginary_freq_quadrature(nomega, dmin - h_lo, dmax)
-    e_lp, _, _ = fit.ri_drpa(co_act, cv, eo_act, ev, om_lp, wt_lp, spin_factor=2.0, xring_mode=0, ozaki_slices=0)
-    e_lm, _, _ = fit.ri_drpa(co_act, cv, eo_act, ev, om_lm, wt_lm, spin_factor=2.0, xring_mode=0, ozaki_slices=0)
-    om_hp, wt_hp = imaginary_freq_quadrature(nomega, dmin, dmax + h_hi)
-    om_hm, wt_hm = imaginary_freq_quadrature(nomega, dmin, dmax - h_hi)
-    e_hp, _, _ = fit.ri_drpa(co_act, cv, eo_act, ev, om_hp, wt_hp, spin_factor=2.0, xring_mode=0, ozaki_slices=0)
-    e_hm, _, _ = fit.ri_drpa(co_act, cv, eo_act, ev, om_hm, wt_hm, spin_factor=2.0, xring_mode=0, ozaki_slices=0)
-    return (e_lp - e_lm) / (2.0 * h_lo), (e_hp - e_hm) / (2.0 * h_hi)
+
+    def _eval(lo, hi):
+        om, wt = imaginary_freq_quadrature(nomega, lo, hi)
+        e_r, e_x, _ = fit.ri_drpa(
+            co_act, cv, eo_act, ev, om, wt, spin_factor=2.0, xring_mode=xring_mode, ozaki_slices=0
+        )
+        return float(e_r) + (float(e_x) if xring_mode != 0 else 0.0)
+
+    return (
+        (_eval(dmin + h_lo, dmax) - _eval(dmin - h_lo, dmax)) / (2.0 * h_lo),
+        (_eval(dmin, dmax + h_hi) - _eval(dmin, dmax - h_hi)) / (2.0 * h_hi),
+    )
 
 
-def _drpa_quad_endpoint_derivs_uks(fit, co_a, cv_a, eo_a, ev_a, co_b, cv_b, eo_b, ev_b, nomega, dmin, dmax):
-    """Exact scalar chain-rule derivatives (dE_dRPA/d(dmin), dE_dRPA/d(dmax)) for UKS adaptive quadrature."""
+def _drpa_quad_endpoint_derivs_uks(fit, co_a, cv_a, eo_a, ev_a, co_b, cv_b, eo_b, ev_b, nomega, dmin, dmax,
+                                   xring_mode=0):
+    """Exact scalar chain-rule derivatives (dE_corr/d(dmin), dE_corr/d(dmax)) for UKS adaptive quadrature."""
     from .tenxc import imaginary_freq_quadrature
     h_lo = 1.0e-5 * dmin
     h_hi = 1.0e-5 * dmax
-    om_lp, wt_lp = imaginary_freq_quadrature(nomega, dmin + h_lo, dmax)
-    om_lm, wt_lm = imaginary_freq_quadrature(nomega, dmin - h_lo, dmax)
-    e_lp, _, _ = fit.ri_drpa_uks(co_a, cv_a, eo_a, ev_a, co_b, cv_b, eo_b, ev_b, om_lp, wt_lp, xring_mode=0, ozaki_slices=0)
-    e_lm, _, _ = fit.ri_drpa_uks(co_a, cv_a, eo_a, ev_a, co_b, cv_b, eo_b, ev_b, om_lm, wt_lm, xring_mode=0, ozaki_slices=0)
-    om_hp, wt_hp = imaginary_freq_quadrature(nomega, dmin, dmax + h_hi)
-    om_hm, wt_hm = imaginary_freq_quadrature(nomega, dmin, dmax - h_hi)
-    e_hp, _, _ = fit.ri_drpa_uks(co_a, cv_a, eo_a, ev_a, co_b, cv_b, eo_b, ev_b, om_hp, wt_hp, xring_mode=0, ozaki_slices=0)
-    e_hm, _, _ = fit.ri_drpa_uks(co_a, cv_a, eo_a, ev_a, co_b, cv_b, eo_b, ev_b, om_hm, wt_hm, xring_mode=0, ozaki_slices=0)
-    return (e_lp - e_lm) / (2.0 * h_lo), (e_hp - e_hm) / (2.0 * h_hi)
+
+    def _eval(lo, hi):
+        om, wt = imaginary_freq_quadrature(nomega, lo, hi)
+        e_r, e_x, _ = fit.ri_drpa_uks(
+            co_a, cv_a, eo_a, ev_a, co_b, cv_b, eo_b, ev_b, om, wt, xring_mode=xring_mode, ozaki_slices=0
+        )
+        return float(e_r) + (float(e_x) if xring_mode != 0 else 0.0)
+
+    return (
+        (_eval(dmin + h_lo, dmax) - _eval(dmin - h_lo, dmax)) / (2.0 * h_lo),
+        (_eval(dmin, dmax + h_hi) - _eval(dmin, dmax - h_hi)) / (2.0 * h_hi),
+    )
 
 
-def _accum_fit_lagrangian_and_grad_rks(fit, auxmol, mol_ao_atom, Co, Co_act, C_core, Cv, b0, gam0,
-                                       l0_ai, l0_ic, x_oo_act, y_ov, y_vv, de_corr_df, chunk_virt=128):
-    """Accumulate L^Gamma_{aI}, L^Gamma_{ic}, X_oo, Y_ov, Y_vv, and GPU non-separable 3c+2c DF gradient."""
+def _accum_fit_lagrangian_spin(fit, Co, Co_act, C_core, Cv, b0, gam0,
+                               l0_ai, l0_ic, x_oo_act, y_ov, y_vv, chunk_virt=128):
+    """Accumulate L^Gamma_{aI}, L^Gamma_{ic}, X_oo, Y_ov, Y_vv for one spin channel.
+
+    Uses GPU AO-contracted `fit.gamma_lagrangian_nmr(..., need_mag=False)` (pure O(N^4), avoiding the
+    O(N_aux N_v^2) virtual-virtual B_{P,ab} tensor) whenever on-device stored dense DF is available.
+    """
     naux, noc, nv = gam0.shape
     nocc = Co.shape[1]
     ncore = C_core.shape[1]
@@ -407,25 +424,51 @@ def _accum_fit_lagrangian_and_grad_rks(fit, auxmol, mol_ao_atom, Co, Co_act, C_c
     g0_pi_a = gam0.reshape(naux * noc, nv)
     y_vv += b0_pi_a.T @ g0_pi_a
 
-    # Y_{aI} = sum_{P, j} B[P, j, I] Gamma[P, j, a] (subtracted from L^Gamma_{aI})
+    # Y_{aI} = sum_{P, j} B[P, j, I] Gamma[P, j, a] (needed for W_corr OV block: w_ov = eo * z0^T + y_ov)
     b0_oo = fit.mo_tensor(Co_act, Co).transpose(2, 0, 1).reshape(naux * noc, nocc)
     y_ai = g0_pi_a.T @ b0_oo  # (nv, nocc)
-    l0_ai -= y_ai
     y_ov += y_ai.T
 
-    # X_{ai} = sum_{P, b} B[P, a, b] Gamma[P, i, b] (added to L^Gamma_{a, ncore:nocc})
+    use_ao_gpu = (
+        os.environ.get("LOUPDFT_GRAD_AO_LAG", "1") != "0"
+        and hasattr(fit, "gamma_lagrangian_nmr")
+        and getattr(fit, "fit_method", "dense") == "dense"
+        and not getattr(fit, "direct", False)
+        and not getattr(fit, "work_host", False)
+    )
+    if use_ao_gpu:
+        # GPU AO-contracted L^Gamma_{aI} = X_{ai} - Y_{aI} and L^Gamma_{ic} (Weigend & Haeser, TCA 97, 331, 1997)
+        dl0_ai, _, dl0_ic, _ = fit.gamma_lagrangian_nmr(
+            Co, Co_act, C_core, Cv, None, gam0, None, need_mag=False
+        )
+        l0_ai += dl0_ai
+        if ncore > 0:
+            l0_ic += dl0_ic
+        return
+
+    # CPU fallback when direct/work_host/local DF or LOUPDFT_GRAD_AO_LAG=0
+    l0_ai -= y_ai
     for a0 in range(0, nv, chunk_virt):
         a1 = min(nv, a0 + chunk_virt)
         b0_ab = fit.mo_tensor(Cv[:, a0:a1], Cv).transpose(2, 0, 1)  # (naux, nb, nv)
         b0_a_pb = b0_ab.transpose(1, 0, 2).reshape(a1 - a0, naux * nv)
         l0_ai[a0:a1, ncore:nocc] += b0_a_pb @ g0_i_pa.T
 
-    # Core-active L^Gamma_{ic} = -sum_{P, b} B[P, c, b] Gamma[P, i, b]
     if ncore > 0:
         b0_cb = fit.mo_tensor(C_core, Cv).transpose(2, 0, 1)  # (naux, ncore, nv)
         b0_c_pb = b0_cb.transpose(1, 0, 2).reshape(ncore, naux * nv)
         l0_ic -= g0_i_pa @ b0_c_pb.T
 
+
+def _accum_fit_lagrangian_and_grad_rks(fit, auxmol, mol_ao_atom, Co, Co_act, C_core, Cv, b0, gam0,
+                                       l0_ai, l0_ic, x_oo_act, y_ov, y_vv, de_corr_df, chunk_virt=128):
+    """Accumulate L^Gamma_{aI}, L^Gamma_{ic}, X_oo, Y_ov, Y_vv, and GPU non-separable 3c+2c DF gradient."""
+    naux, noc, nv = gam0.shape
+    if naux == 0 or noc == 0 or nv == 0:
+        return
+    _accum_fit_lagrangian_spin(
+        fit, Co, Co_act, C_core, Cv, b0, gam0, l0_ai, l0_ic, x_oo_act, y_ov, y_vv, chunk_virt=chunk_virt
+    )
     # Non-separable 3-center + 2-center DF integral derivatives on GPU
     ho, ha = fit.grad_corr(Co_act, Cv, b0, gam0)
     np.add.at(de_corr_df, mol_ao_atom, ho)
@@ -435,33 +478,9 @@ def _accum_fit_lagrangian_and_grad_rks(fit, auxmol, mol_ao_atom, Co, Co_act, C_c
 def _accum_fit_lagrangian_uks_spin(fit, Co, Co_act, C_core, Cv, b0, gam0,
                                    l0_ai, l0_ic, x_oo_act, y_ov, y_vv, chunk_virt=128):
     """Accumulate L^Gamma_{aI}, L^Gamma_{ic}, X_oo, Y_ov, Y_vv for one UKS spin channel."""
-    naux, noc, nv = gam0.shape
-    nocc = Co.shape[1]
-    ncore = C_core.shape[1]
-    if naux == 0 or noc == 0 or nv == 0:
-        return
-    b0_i_pa = b0.transpose(1, 0, 2).reshape(noc, naux * nv)
-    g0_i_pa = gam0.transpose(1, 0, 2).reshape(noc, naux * nv)
-    x_oo_act += b0_i_pa @ g0_i_pa.T
-    b0_pi_a = b0.reshape(naux * noc, nv)
-    g0_pi_a = gam0.reshape(naux * noc, nv)
-    y_vv += b0_pi_a.T @ g0_pi_a
-
-    b0_oo = fit.mo_tensor(Co_act, Co).transpose(2, 0, 1).reshape(naux * noc, nocc)
-    y_ai = g0_pi_a.T @ b0_oo
-    l0_ai -= y_ai
-    y_ov += y_ai.T
-
-    for a0 in range(0, nv, chunk_virt):
-        a1 = min(nv, a0 + chunk_virt)
-        b0_ab = fit.mo_tensor(Cv[:, a0:a1], Cv).transpose(2, 0, 1)
-        b0_a_pb = b0_ab.transpose(1, 0, 2).reshape(a1 - a0, naux * nv)
-        l0_ai[a0:a1, ncore:nocc] += b0_a_pb @ g0_i_pa.T
-
-    if ncore > 0:
-        b0_cb = fit.mo_tensor(C_core, Cv).transpose(2, 0, 1)
-        b0_c_pb = b0_cb.transpose(1, 0, 2).reshape(ncore, naux * nv)
-        l0_ic -= g0_i_pa @ b0_c_pb.T
+    _accum_fit_lagrangian_spin(
+        fit, Co, Co_act, C_core, Cv, b0, gam0, l0_ai, l0_ic, x_oo_act, y_ov, y_vv, chunk_virt=chunk_virt
+    )
 
 
 def _k_sym_dense(fit, mat):
@@ -515,6 +534,7 @@ def _nuc_grad_corr_rks(tx, *, tol, max_cycle, include_drpa, include_sr_mp2, timi
     c_ss = float(tx.c_sr_ss) if include_sr_mp2 else 0.0
     do_mp2 = include_sr_mp2 and (c_os != 0.0 or c_ss != 0.0)
     do_drpa = bool(include_drpa)
+    xmode = {"none": 0, "sosex": 1, "axk": 2}[str(getattr(tx, "xring", "none"))]
     reg_mode, reg_param = _mp2_reg_spec(tx)
 
     p0_oo = np.zeros((noc, noc), dtype=float)
@@ -572,12 +592,23 @@ def _nuc_grad_corr_rks(tx, *, tol, max_cycle, include_drpa, include_sr_mp2, timi
                 dmin = float(ev[0] - eo_act[-1])
                 dmax = float(ev[-1] - eo_act[0])
                 omegas, weights = imaginary_freq_quadrature(tx.nomega, dmin, dmax)
-                p0o, p0v, g0_r = fit_cl.drpa_grad_density(b0_l, eo_act, ev, omegas, weights)
+                if xmode == 0:
+                    p0o, p0v, g0_r = fit_cl.drpa_grad_density(b0_l, eo_act, ev, omegas, weights)
+                else:
+                    # Reuse GPU ground-state (need_mag=False) dRPA + AC-SOSEX/AXK (Piece 1 EX2 + Piece 2 Daleckii-Krein)
+                    # Jansen, Liu & Angyan, JCP 133, 174106 (2010); Bates & Furche, JCP 139, 171103 (2013).
+                    p0o, p0v, g0_r, _, _, _ = fit_cl.drpa_nmr_response(
+                        b0_l, None, eo_act, ev, None, None, omegas, weights,
+                        complex_rpa_mode=1, xring_mode=xmode, need_mag=False,
+                        response_gpus=getattr(tx, "response_gpus", None),
+                    )
                 p0_oo += p0o
                 p0_vv += p0v
                 g0_l += g0_r
                 # Adaptive quadrature endpoint chain-rule correction (exact FD parity even at moderate nomega)
-                a_min, a_max = _drpa_quad_endpoint_derivs_rks(fit_cl, Co_act, Cv, eo_act, ev, tx.nomega, dmin, dmax)
+                a_min, a_max = _drpa_quad_endpoint_derivs_rks(
+                    fit_cl, Co_act, Cv, eo_act, ev, tx.nomega, dmin, dmax, xring_mode=xmode
+                )
                 if abs(a_min) > 1e-13:
                     p0_vv[0, 0] += a_min
                     p0_oo[-1, -1] -= a_min
@@ -783,6 +814,7 @@ def _nuc_grad_corr_uks(tx, *, tol, max_cycle, include_drpa, include_sr_mp2, timi
     c_ss = float(tx.c_sr_ss) if include_sr_mp2 else 0.0
     do_mp2 = include_sr_mp2 and (c_os != 0.0 or c_ss != 0.0)
     do_drpa = bool(include_drpa)
+    xmode = {"none": 0, "sosex": 1, "axk": 2}[str(getattr(tx, "xring", "none"))]
     reg_mode, reg_param = _mp2_reg_spec(tx)
 
     p0_oo_a, p0_vv_a = np.zeros((noc_a, noc_a)), np.zeros((nva, nva))
@@ -884,9 +916,18 @@ def _nuc_grad_corr_uks(tx, *, tol, max_cycle, include_drpa, include_sr_mp2, timi
                 dmin, sp_min = min(gaps_min, key=lambda x: x[0])
                 dmax, sp_max = max(gaps_max, key=lambda x: x[0])
                 omegas, weights = imaginary_freq_quadrature(tx.nomega, dmin, dmax)
-                poa, pva, ga, pob, pvb, gb = fit_cl.drpa_grad_density_uks(
-                    b0_al, eo_act_a, ev_a, b0_bl, eo_act_b, ev_b, omegas, weights
-                )
+                if xmode == 0:
+                    poa, pva, ga, pob, pvb, gb = fit_cl.drpa_grad_density_uks(
+                        b0_al, eo_act_a, ev_a, b0_bl, eo_act_b, ev_b, omegas, weights
+                    )
+                else:
+                    # Reuse GPU ground-state (need_mag=False) UKS dRPA + AC-SOSEX/AXK (Piece 1 EX2 + Piece 2)
+                    poa, pva, ga, pob, pvb, gb, _, _, _, _, _, _ = fit_cl.drpa_nmr_response_uks(
+                        b0_al, None, eo_act_a, ev_a, None, None,
+                        b0_bl, None, eo_act_b, ev_b, None, None,
+                        omegas, weights, complex_rpa_mode=1, xring_mode=xmode, need_mag=False,
+                        response_gpus=getattr(tx, "response_gpus", None),
+                    )
                 p0_oo_a += poa
                 p0_vv_a += pva
                 g_al += ga
@@ -894,7 +935,8 @@ def _nuc_grad_corr_uks(tx, *, tol, max_cycle, include_drpa, include_sr_mp2, timi
                 p0_vv_b += pvb
                 g_bl += gb
                 a_min, a_max = _drpa_quad_endpoint_derivs_uks(
-                    fit_cl, Co_act_a, Cv_a, eo_act_a, ev_a, Co_act_b, Cv_b, eo_act_b, ev_b, tx.nomega, dmin, dmax
+                    fit_cl, Co_act_a, Cv_a, eo_act_a, ev_a, Co_act_b, Cv_b, eo_act_b, ev_b,
+                    tx.nomega, dmin, dmax, xring_mode=xmode,
                 )
                 if abs(a_min) > 1e-13:
                     if sp_min == 0:
@@ -1159,8 +1201,9 @@ def nuc_grad_correlated(
         raise NotImplementedError("Analytic correlated TenXC nuclear gradient requires sr_mp2_mode == 'sr_cross'")
     if not getattr(tx, "mp2_exact", True):
         raise NotImplementedError("Analytic correlated TenXC nuclear gradient requires mp2_exact == True")
-    if getattr(tx, "xring", "none") != "none":
-        raise NotImplementedError("Analytic correlated TenXC nuclear gradient currently supports xring == 'none'")
+    xring = str(getattr(tx, "xring", "none"))
+    if xring not in ("none", "sosex", "axk"):
+        raise NotImplementedError(f"Analytic correlated TenXC nuclear gradient does not support xring == {xring!r}")
     if float(getattr(tx, "vv10_scale", 0.0)) != 0.0:
         raise NotImplementedError("Analytic correlated TenXC nuclear gradient does not include VV10 derivatives")
     if getattr(tx, "restricted_open", False):

@@ -4,7 +4,9 @@ Verifies both Tier-1 (`TenXC.nuc_grad_scf()`) and Tier-2 (`TenXC.nuc_grad(correl
 2-point central finite differences to strict < 1e-7 Ha/Bohr parity across:
 - Closed-shell RKS, open-shell UKS, ROKS (Tier-1), and 1-electron H2+ (Tier-1)
 - Arbitrary `a_lr_scf < 1.0`, implicit C-PCM solvation (Tier-1)
-- Component isolation: LR-dRPA only, SR-MP2 only, full TenXC.v4 (dRPA + SR-OS/SS-MP2)
+- Component isolation: LR-dRPA only, SR-MP2 only, full TenXC.v4 (dRPA + SR-OS/SS-MP2),
+  and full TenXC.v6 (dRPA + AC-SOSEX / AXK + sigma2-regularized SR-OS/SS-MP2, RKS & UKS)
+- GPU AO-contracted `gamma_lagrangian_nmr(..., need_mag=False)` vs CPU chunked Lagrangian (< 1e-10 Ha/Bohr)
 - Regularization: unregularized, Lee-Head-Gordon kappa=1.45, Shee-Head-Gordon sigma2 (if supported)
 - Frozen core vs all-electron, decoupled `auxbasis_corr` (`def2-svp-rifit`) vs shared `jkfit`
 - Energy-weighted Lagrangian off-diagonal symmetry W_{aI} == W_{Ia} (< 1e-9)
@@ -263,3 +265,123 @@ def test_mp2_grad_density_regularizers_match_fd(reg_mode, reg_param):
     np.testing.assert_allclose(x_oo - x_oo.T, -(eo[:, None] - eo[None, :]) * p0_oo, atol=1e-10)
     y_vv = np.einsum("pia,pib->ab", b0, gam0)
     np.testing.assert_allclose(y_vv - y_vv.T, -(ev[:, None] - ev[None, :]) * p0_vv, atol=1e-10)
+
+
+@pytest.mark.parametrize("mode,kw", [
+    ("v6_sosex_only_ae", dict(xring="sosex", sr_corr="sosex", c_sr_os=0.0, c_sr_ss=0.0, frozen_core=False)),
+    ("v6_axk_only_ae", dict(xring="axk", sr_corr="axk", c_sr_os=0.0, c_sr_ss=0.0, frozen_core=False)),
+    ("v6_sosex_full_ae", dict(xring="sosex", sr_corr="sosex", frozen_core=False)),
+    ("v6_sosex_fc_rifit", dict(preset="v6", xring="sosex", sr_corr="sosex", auxbasis_corr="auto")),
+    ("v6_axk_fc_rifit", dict(preset="v6", xring="axk", sr_corr="axk", auxbasis_corr="auto")),
+])
+def test_tier2_rks_v6_xring_gradient_matches_fd(mode, kw):
+    """Exact <1e-7 Ha/Bohr FD parity for Tier-2 closed-shell TenXC.v6 (AC-SOSEX & AXK + sigma2-MP2)."""
+    from pyscf import gto
+    from loupdft.tenxc import TenXC
+    from loupdft.tenxc_grad import nuc_grad_correlated
+
+    kw = dict(kw)
+    preset = kw.pop("preset", None)
+    mol = gto.M(atom=WATER, basis="def2-svp", verbose=0)
+
+    def make(m):
+        if preset == "v6":
+            return TenXC.v6(
+                m, grid_level=3, conv_tol=1e-13, conv_tol_grad=1e-10, max_cycle=160,
+                coarse_grid_level=None, single_switch=None, rpa_f32=False,
+                lr_compress=0.0, **kw,
+            )
+        opts = dict(TenXC._V6_DEFAULTS)
+        opts.update(
+            grid_level=3, conv_tol=1e-13, conv_tol_grad=1e-10, max_cycle=160,
+            coarse_grid_level=None, single_switch=None, rpa_f32=False,
+            lr_compress=0.0, lr_prune=0.0, auxbasis_corr=None,
+        )
+        opts.update(kw)
+        return TenXC(m, **opts)
+
+    tx = make(mol)
+    tx.kernel()
+    g, parts = nuc_grad_correlated(tx, tol=1e-10, return_parts=True)
+    assert parts["w_symmetry_err"] < 1e-8
+    dm0 = tx.make_rdm1()
+
+    def energy_at(m):
+        t = make(m)
+        return float(t.kernel(dm0=dm0))
+
+    _fd_check(mol, energy_at, g, [(0, 2), (1, 1), (2, 0)], h=1e-4, atol=1e-7)
+
+
+@pytest.mark.parametrize("case,atom,spin,kw,probes", [
+    ("oh_v6_sosex_ae", OH_RAD, 1, dict(xring="sosex", sr_corr="sosex", frozen_core=False), [(0, 2), (1, 0), (1, 2)]),
+    ("oh_v6_sosex_fc_rifit", OH_RAD, 1,
+     dict(preset="v6", xring="sosex", sr_corr="sosex", auxbasis_corr="auto"), [(0, 2), (1, 2)]),
+    ("oh_v6_axk_fc", OH_RAD, 1,
+     dict(preset="v6", xring="axk", sr_corr="axk", auxbasis_corr=None), [(0, 2), (1, 0), (1, 2)]),
+])
+def test_tier2_uks_v6_xring_gradient_matches_fd(case, atom, spin, kw, probes):
+    """Exact <1e-7 Ha/Bohr FD parity for Tier-2 open-shell UKS TenXC.v6 (AC-SOSEX & AXK + sigma2-MP2)."""
+    from pyscf import gto
+    from loupdft.tenxc import TenXC
+    from loupdft.tenxc_grad import nuc_grad_correlated
+
+    kw = dict(kw)
+    preset = kw.pop("preset", None)
+    mol = gto.M(atom=atom, basis="def2-svp", spin=spin, verbose=0)
+
+    def make(m):
+        if preset == "v6":
+            return TenXC.v6(
+                m, grid_level=3, conv_tol=1e-13, conv_tol_grad=1e-10, max_cycle=160,
+                coarse_grid_level=None, single_switch=None, rpa_f32=False,
+                lr_compress=0.0, unrestricted=True, **kw,
+            )
+        opts = dict(TenXC._V6_DEFAULTS)
+        opts.update(
+            grid_level=3, conv_tol=1e-13, conv_tol_grad=1e-10, max_cycle=160,
+            coarse_grid_level=None, single_switch=None, rpa_f32=False,
+            lr_compress=0.0, lr_prune=0.0, auxbasis_corr=None, unrestricted=True,
+        )
+        opts.update(kw)
+        return TenXC(m, **opts)
+
+    tx = make(mol)
+    tx.kernel()
+    import warnings
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        g = nuc_grad_correlated(tx, tol=1e-10)
+    zvec_warns = [w for w in caught if "Z-vector" in str(w.message)]
+    assert not zvec_warns, [str(w.message) for w in zvec_warns]
+    dm0 = tx.make_rdm1()
+
+    def energy_at(m):
+        t = make(m)
+        return float(t.kernel(dm0=dm0))
+
+    _fd_check(mol, energy_at, g, probes, h=1e-4, atol=1e-7)
+
+
+@pytest.mark.parametrize("unrestricted,atom,spin", [
+    (False, WATER, 0),
+    (True, OH_RAD, 1),
+])
+def test_ao_gpu_lagrangian_matches_cpu_chunked(monkeypatch, unrestricted, atom, spin):
+    """Verify GPU AO-contracted gamma_lagrangian_nmr matches CPU Cv,Cv chunked Lagrangian to < 1e-10 Ha/Bohr."""
+    from pyscf import gto
+    from loupdft.tenxc import TenXC
+    from loupdft.tenxc_grad import nuc_grad_correlated
+
+    mol = gto.M(atom=atom, basis="def2-svp", spin=spin, verbose=0)
+    tx = TenXC.v6(
+        mol, grid_level=2, conv_tol=1e-12, conv_tol_grad=1e-9, max_cycle=120,
+        coarse_grid_level=None, single_switch=None, rpa_f32=False,
+        lr_compress=0.0, auxbasis_corr="auto", unrestricted=unrestricted,
+    )
+    tx.kernel()
+    monkeypatch.setenv("LOUPDFT_GRAD_AO_LAG", "1")
+    g_gpu = nuc_grad_correlated(tx, tol=1e-10)
+    monkeypatch.setenv("LOUPDFT_GRAD_AO_LAG", "0")
+    g_cpu = nuc_grad_correlated(tx, tol=1e-10)
+    np.testing.assert_allclose(g_gpu, g_cpu, atol=1e-10, rtol=0.0)

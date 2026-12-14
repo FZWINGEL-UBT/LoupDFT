@@ -1550,34 +1550,184 @@ void GtoMgpu::mo_ov_tensor(const double* cl, int nL, const double* cr, int nR, d
   });
 }
 
+namespace {
+
+template <typename T>
+void scatter_mo_tile_to_root(Device& dev, int nR, int pb, int nc, int p0, int g, int neff, int i_base,
+                             const double* zp, T* d_out) {
+  const i64 tot = static_cast<i64>(nR) * pb * nc;
+  const i64 nR64 = nR, neff64 = neff, g64 = g, p064 = p0, ib64 = i_base;
+  parallel_for(dev, tot, [=] __device__(i64 idx) {
+    const i64 a = idx % nR64;
+    const i64 q = idx / nR64;
+    const i64 p = q % pb;
+    const i64 i = q / pb;
+    d_out[(p064 + p) * g64 + neff64 * (a + nR64 * (ib64 + i))] = static_cast<T>(zp[idx]);
+  });
+}
+
+template <typename T>
+void scatter_mo_tile_to_loc(Device& dev, int nR, int pb, int nc, int p0, int nloc_r, int i_off, const double* zp,
+                            T* d_loc) {
+  const i64 tot = static_cast<i64>(nR) * pb * nc;
+  const i64 nR64 = nR, nloc64 = nloc_r, p064 = p0, io64 = i_off;
+  parallel_for(dev, tot, [=] __device__(i64 idx) {
+    const i64 a = idx % nR64;
+    const i64 q = idx / nR64;
+    const i64 p = q % pb;
+    const i64 i = q / pb;
+    d_loc[(p064 + p) + nloc64 * (a + nR64 * (io64 + i))] = static_cast<T>(zp[idx]);
+  });
+}
+
+template <typename T>
+void unscatter_peer_mo_chunk(Device& dev, int src_rank, int g, int neff, int nloc_s, i64 nc_lr, i64 lr_off,
+                             const T* d_stage, T* d_out) {
+  const i64 tot = static_cast<i64>(nloc_s) * nc_lr;
+  const i64 nloc64 = nloc_s, neff64 = neff, g64 = g, src64 = src_rank;
+  parallel_for(dev, tot, [=] __device__(i64 idx) {
+    const i64 j = idx % nloc64;
+    const i64 c = idx / nloc64;
+    d_out[(src64 + j * g64) + neff64 * (lr_off + c)] = d_stage[idx];
+  });
+}
+
+// Device-resident distributed MO (P|L R) builder directly into root GPU buffer d_out (double or float).
+// Broadcasts d_cl / d_cr on-device, casts each rank's shard to T on-device (eliminating host round-trip
+// and single-threaded CPU FP64->FP32 casting), and gathers peer shards via gpuMemcpyPeerAsync into a
+// bounded staging buffer on root before cyclic scatter into d_out.
+template <typename T>
+void mo_ov_tensor_dev_impl(int ns, int neff, int g, RankThreads& threads,
+                           const std::vector<std::unique_ptr<GtoMgpuRank>>& ranks, const double* d_cl, int nL,
+                           const double* d_cr, int nR, T* d_out) {
+  if (nL <= 0 || nR <= 0 || neff <= 0) return;
+
+  std::vector<T*> peer_ptrs(g, nullptr);
+  std::vector<int> peer_nloc(g, 0);
+  std::vector<int> peer_gpu(g, 0);
+
+  threads.run([&](int r) {
+    GtoMgpuRank& rk = *ranks[r];
+    Device& dev = *rk.dev;
+    auto& ar = dev.arena();
+    ArenaScope sc(ar);
+
+    peer_nloc[r] = rk.nloc;
+    peer_gpu[r] = dev.id();
+
+    // Broadcast MO factors directly on-device from root GPU to all ranks.
+    const double* dcl = rk.factor(d_cl, static_cast<i64>(ns) * nL, GtoMgpu::Memory::Root);
+    const double* dcr = rk.factor(d_cr, static_cast<i64>(ns) * nR, GtoMgpu::Memory::Root);
+
+    // Choose a common outer L-chunk bi_comm across ranks so every remote GPU's d_loc fits in its arena.
+    i64 my_bi = nL;
+    if (r > 0 && rk.nloc > 0) {
+      const std::size_t u_bytes = static_cast<std::size_t>(ns) * rk.pblk * ns * sizeof(double);
+      const std::size_t min_bz =
+          static_cast<std::size_t>(ns + nR) * rk.pblk * std::min(nL, 16) * sizeof(double) + (4ULL << 20);
+      const std::size_t avail_r = ar.capacity() - ar.used();
+      const std::size_t work_res = u_bytes + min_bz;
+      const std::size_t loc_budget =
+          (avail_r > work_res + (1ULL << 20)) ? (avail_r - work_res)
+                                              : (avail_r > u_bytes ? (avail_r - u_bytes) / 2 : 0);
+      const std::size_t per_i_loc = static_cast<std::size_t>(rk.nloc) * nR * sizeof(T);
+      my_bi = static_cast<i64>(
+          std::min<std::size_t>(nL, std::max<std::size_t>(1, loc_budget / std::max<std::size_t>(1, per_i_loc))));
+    }
+    const int bi_comm = static_cast<int>(rk.comm->allreduce(my_bi, Comm::Op::Min));
+
+    // Allocate persistent per-round local T shard only on remote ranks (rank 0 scatters directly into d_out!).
+    T* d_loc = nullptr;
+    if (r > 0 && rk.nloc > 0) {
+      d_loc = ar.alloc<T>(static_cast<i64>(rk.nloc) * bi_comm * nR);
+    }
+    peer_ptrs[r] = d_loc;
+
+    for (int i_blk = 0; i_blk < nL; i_blk += bi_comm) {
+      const int bi = std::min(bi_comm, nL - i_blk);
+      const i64 nlr_blk = static_cast<i64>(bi) * nR;
+
+      // Phase 1: Every rank computes its cyclic P-shard in FP64 and casts to T on-device.
+      if (rk.nloc > 0) {
+        ArenaScope sc_comp(ar);
+        const i64 ub = static_cast<i64>(ns) * rk.pblk;
+        double* u = ar.alloc<double>(ub * ns);
+        const i64 room = static_cast<i64>(ar.capacity() - ar.used()) / 8 - 1024;
+        const i64 per_l = static_cast<i64>(ns + nR) * rk.pblk;
+        const int cc = static_cast<int>(std::min<i64>(bi, std::max<i64>(1, room / (2 * std::max<i64>(1, per_l)))));
+        double* bx = ar.alloc<double>(ub * cc);
+        double* z = ar.alloc<double>(static_cast<i64>(nR) * rk.pblk * cc);
+
+        for (int p0 = 0; p0 < rk.nloc; p0 += rk.pblk) {
+          const int pb = std::min(rk.pblk, rk.nloc - p0);
+          const int rows = ns * pb;
+          rk.unpack(p0, pb, u);
+          for (int i0 = 0; i0 < bi; i0 += cc) {
+            const int nc = std::min(cc, bi - i0);
+            gemm(dev, 'N', 'N', rows, nc, ns, 1.0, u, rows, dcl + static_cast<i64>(i_blk + i0) * ns, ns, 0.0, bx, rows);
+            gemm(dev, 'T', 'N', nR, pb * nc, ns, 1.0, dcr, ns, bx, ns, 0.0, z, nR);
+            if (r == 0) {
+              scatter_mo_tile_to_root(dev, nR, pb, nc, p0, g, neff, i_blk + i0, z, d_out);
+            } else {
+              scatter_mo_tile_to_loc(dev, nR, pb, nc, p0, rk.nloc, i0, z, d_loc);
+            }
+          }
+        }
+      }
+
+      // Phase 2: Synchronize all ranks before root pulls peer shards via gpuMemcpyPeerAsync.
+      dev.sync();
+      rk.comm->barrier();
+
+      if (r == 0) {
+        int max_rem_nloc = 0;
+        for (int src = 1; src < g; ++src) max_rem_nloc = std::max(max_rem_nloc, peer_nloc[src]);
+        if (max_rem_nloc > 0) {
+          ArenaScope sc_gather(ar);
+          const std::size_t free_root = ar.capacity() - ar.used();
+          const std::size_t stage_cap = std::min<std::size_t>(free_root / 2, 64ULL << 20);
+          const std::size_t col_bytes = static_cast<std::size_t>(max_rem_nloc) * sizeof(T);
+          const i64 lr_chunk = static_cast<i64>(
+              std::min<std::size_t>(static_cast<std::size_t>(nlr_blk),
+                                    std::max<std::size_t>(1, stage_cap / std::max<std::size_t>(1, col_bytes))));
+          T* d_stage = ar.alloc<T>(static_cast<i64>(max_rem_nloc) * lr_chunk);
+          const int root_gpu = peer_gpu[0];
+          for (int src = 1; src < g; ++src) {
+            const int nloc_s = peer_nloc[src];
+            if (nloc_s <= 0) continue;
+            const T* src_ptr = peer_ptrs[src];
+            const int src_gpu = peer_gpu[src];
+            for (i64 lr0 = 0; lr0 < nlr_blk; lr0 += lr_chunk) {
+              const i64 nc_lr = std::min(lr_chunk, nlr_blk - lr0);
+              const std::size_t bytes = static_cast<std::size_t>(nloc_s) * nc_lr * sizeof(T);
+              if (src_gpu == root_gpu) {
+                LDFT_CUDA(gpuMemcpyAsync(d_stage, src_ptr + lr0 * nloc_s, bytes, gpuMemcpyDeviceToDevice,
+                                         dev.stream()));
+              } else {
+                LDFT_CUDA(gpuMemcpyPeerAsync(d_stage, root_gpu, src_ptr + lr0 * nloc_s, src_gpu, bytes, dev.stream()));
+              }
+              unscatter_peer_mo_chunk(dev, src, g, neff, nloc_s, nc_lr, static_cast<i64>(i_blk) * nR + lr0, d_stage,
+                                      d_out);
+            }
+          }
+          dev.sync();
+        }
+      }
+
+      // Hold peer_ptrs[1..g-1] alive until root completes all peer copies for this i_blk!
+      rk.comm->barrier();
+    }
+  });
+}
+
+}  // namespace
+
 void GtoMgpu::mo_ov_tensor_dev(const double* d_cl, int nL, const double* d_cr, int nR, double* d_out) {
-  if (nL <= 0 || nR <= 0 || naux_eff_ <= 0) return;
-  const int ns = orb_h_.nsph;
-  const std::size_t nl_elems = static_cast<std::size_t>(ns) * nL;
-  const std::size_t nr_elems = static_cast<std::size_t>(ns) * nR;
-  const std::size_t out_elems = static_cast<std::size_t>(naux_eff_) * nL * nR;
-  std::vector<double> h_cl(nl_elems), h_cr(nr_elems), h_out(out_elems);
-  Device& root = root_device();
-  root.download(h_cl.data(), d_cl, nl_elems * sizeof(double));
-  root.download(h_cr.data(), d_cr, nr_elems * sizeof(double));
-  mo_ov_tensor(h_cl.data(), nL, h_cr.data(), nR, h_out.data());
-  root.upload(d_out, h_out.data(), out_elems * sizeof(double));
+  mo_ov_tensor_dev_impl<double>(orb_h_.nsph, naux_eff_, ngpu(), *threads_, ranks_, d_cl, nL, d_cr, nR, d_out);
 }
 
 void GtoMgpu::mo_ov_tensor_dev_f32(const double* d_cl, int nL, const double* d_cr, int nR, float* d_out) {
-  if (nL <= 0 || nR <= 0 || naux_eff_ <= 0) return;
-  const int ns = orb_h_.nsph;
-  const std::size_t nl_elems = static_cast<std::size_t>(ns) * nL;
-  const std::size_t nr_elems = static_cast<std::size_t>(ns) * nR;
-  const std::size_t out_elems = static_cast<std::size_t>(naux_eff_) * nL * nR;
-  std::vector<double> h_cl(nl_elems), h_cr(nr_elems), h_out(out_elems);
-  Device& root = root_device();
-  root.download(h_cl.data(), d_cl, nl_elems * sizeof(double));
-  root.download(h_cr.data(), d_cr, nr_elems * sizeof(double));
-  mo_ov_tensor(h_cl.data(), nL, h_cr.data(), nR, h_out.data());
-  std::vector<float> h_out_f(out_elems);
-  for (std::size_t i = 0; i < out_elems; ++i) h_out_f[i] = static_cast<float>(h_out[i]);
-  root.upload(d_out, h_out_f.data(), out_elems * sizeof(float));
+  mo_ov_tensor_dev_impl<float>(orb_h_.nsph, naux_eff_, ngpu(), *threads_, ranks_, d_cl, nL, d_cr, nR, d_out);
 }
 
 void GtoMgpu::giao_mo_tensor(const double* cl, int nL, const double* cr, int nR, const std::vector<double>& centres,

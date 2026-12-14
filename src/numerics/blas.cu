@@ -1,10 +1,17 @@
 #include "numerics/blas.hpp"
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <string>
 #include <vector>
 
+#include "core/arena.hpp"
 #include "core/comm.hpp"
-#include "core/gpu_api.hpp"
-
 #include "core/error.hpp"
+#include "core/gpu_api.hpp"
 #include "core/parallel_for.cuh"
 
 namespace ldft {
@@ -15,6 +22,159 @@ gpublasOperation_t op_of(char c) {
   if (c == 'C') return GPUBLAS_OP_C;
   if (c == 'T') return GPUBLAS_OP_T;
   LDFT_FAIL("bad matrix operation '" << c << "'");
+}
+
+// For real GEMMs (FP32 / BF16 / FP16), 'C' is equivalent to 'T'; passing OP_T avoids
+// backend quirks where GemmEx rejects OP_C on real 16-bit types.
+gpublasOperation_t real_op_of(char c) {
+  if (c == 'N') return GPUBLAS_OP_N;
+  if (c == 'T' || c == 'C') return GPUBLAS_OP_T;
+  LDFT_FAIL("bad real matrix operation '" << c << "'");
+}
+
+static_assert(sizeof(gpuBf16) == 2 && sizeof(gpuFp16) == 2, "16-bit GPU float types must be 2 bytes");
+
+// 2-term BF16 split kernel: x = hi + lo + O(2^-16 |x|), padding rows [rows, ld_dst) with zero so
+// 16-byte-aligned leading dimensions stay initialized for tensor-core loads and initcheck.
+// Ref: Henry, Tang & Heinecke, Proc. IEEE ARITH 2019; Ootomo & Yokota, IJHPCA 36, 517 (2022).
+__global__ LDFT_HIP_BOUNDS(256) void split_bf16_kernel(const float* __restrict__ src, int rows, int cols,
+                                                       int ld_src, i64 stride_src, int ld_dst, i64 n_tot,
+                                                       gpuBf16* __restrict__ hi, gpuBf16* __restrict__ lo) {
+  const i64 mat_elems = static_cast<i64>(ld_dst) * cols;
+  const i64 step = static_cast<i64>(gridDim.x) * blockDim.x;
+  for (i64 q = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x; q < n_tot; q += step) {
+    const i64 b = q / mat_elems;
+    const i64 rem = q - b * mat_elems;
+    const int col = static_cast<int>(rem / ld_dst);
+    const int row = static_cast<int>(rem - static_cast<i64>(col) * ld_dst);
+    if (row < rows) {
+      const float x = src[b * stride_src + static_cast<i64>(col) * ld_src + row];
+      const gpuBf16 h = float_to_bf16(x);
+      const float r = x - bf16_to_float(h);
+      hi[q] = h;
+      lo[q] = float_to_bf16(r);
+    } else {
+      const gpuBf16 z = float_to_bf16(0.0f);
+      hi[q] = z;
+      lo[q] = z;
+    }
+  }
+}
+
+// Max-scaled 2-term FP16 split kernel: scale * x = hi + 2^-11 * lo + O(2^-22 |scale * x|).
+// Scaling max|scale * x| into [8192, 16384) prevents FP16 overflow (max 65504) while keeping both
+// hi and 2^11 * residual in normal FP16 across 28 binary orders of magnitude (Henry et al. 2019).
+__global__ LDFT_HIP_BOUNDS(256) void split_fp16_kernel(const float* __restrict__ src, int rows, int cols,
+                                                       int ld_src, i64 stride_src, int ld_dst, i64 n_tot,
+                                                       float scale, gpuFp16* __restrict__ hi,
+                                                       gpuFp16* __restrict__ lo) {
+  const i64 mat_elems = static_cast<i64>(ld_dst) * cols;
+  const i64 step = static_cast<i64>(gridDim.x) * blockDim.x;
+  for (i64 q = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x; q < n_tot; q += step) {
+    const i64 b = q / mat_elems;
+    const i64 rem = q - b * mat_elems;
+    const int col = static_cast<int>(rem / ld_dst);
+    const int row = static_cast<int>(rem - static_cast<i64>(col) * ld_dst);
+    if (row < rows) {
+      const float xs = src[b * stride_src + static_cast<i64>(col) * ld_src + row] * scale;
+      const gpuFp16 h = float_to_fp16(xs);
+      const float r = (xs - fp16_to_float(h)) * 2048.0f;
+      hi[q] = h;
+      lo[q] = float_to_fp16(r);
+    } else {
+      const gpuFp16 z = float_to_fp16(0.0f);
+      hi[q] = z;
+      lo[q] = z;
+    }
+  }
+}
+
+// Deterministic max-abs reduction on a strided batch of column-major matrices into an IEEE-754
+// bit-ordered unsigned int. Comparing __float_as_uint(fabsf(x)) preserves exact order on all
+// non-negative floats and propagates NaN/Inf cleanly (unlike fmaxf, which drops NaN).
+__global__ LDFT_HIP_BOUNDS(256) void max_abs_u32_kernel(const float* __restrict__ src, int rows, int cols,
+                                                        int ld_src, i64 stride_src, i64 n_tot,
+                                                        unsigned int* __restrict__ out_u) {
+  __shared__ unsigned int sh[256];
+  const i64 mat_elems = static_cast<i64>(rows) * cols;
+  const i64 step = static_cast<i64>(gridDim.x) * blockDim.x;
+  unsigned int best = 0u;
+  for (i64 q = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x; q < n_tot; q += step) {
+    const i64 b = q / mat_elems;
+    const i64 rem = q - b * mat_elems;
+    const int col = static_cast<int>(rem / rows);
+    const int row = static_cast<int>(rem - static_cast<i64>(col) * rows);
+    const float v = src[b * stride_src + static_cast<i64>(col) * ld_src + row];
+    const unsigned int u = __float_as_uint(fabsf(v));
+    if (u > best) best = u;
+  }
+  const int t = threadIdx.x;
+  sh[t] = best;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (t < s && sh[t + s] > sh[t]) sh[t] = sh[t + s];
+    __syncthreads();
+  }
+  if (t == 0 && sh[0] > 0u) atomicMax(out_u, sh[0]);
+}
+
+// Unpack a strided batch of column-major c32 matrices into contiguous real/imag planes with sign_im
+// (+1 for 'N'/'T', -1 for conjugate transpose 'C').
+__global__ LDFT_HIP_BOUNDS(256) void deinterleave_c32_kernel(const c32* __restrict__ src, int rows, int cols,
+                                                             int ld_src, i64 stride_src, i64 n_tot, float sign_im,
+                                                             float* __restrict__ re, float* __restrict__ im) {
+  const i64 mat_elems = static_cast<i64>(rows) * cols;
+  const i64 step = static_cast<i64>(gridDim.x) * blockDim.x;
+  for (i64 q = static_cast<i64>(blockIdx.x) * blockDim.x + threadIdx.x; q < n_tot; q += step) {
+    const i64 b = q / mat_elems;
+    const i64 rem = q - b * mat_elems;
+    const int col = static_cast<int>(rem / rows);
+    const int row = static_cast<int>(rem - static_cast<i64>(col) * rows);
+    const c32 v = src[b * stride_src + static_cast<i64>(col) * ld_src + row];
+    re[q] = v.re;
+    im[q] = sign_im * v.im;
+  }
+}
+
+void launch_split_bf16(const Device& dev, const float* src, int rows, int cols, int ld_src, i64 stride_src,
+                       int ld_dst, int batch_n, gpuBf16* hi, gpuBf16* lo) {
+  const i64 n_tot = static_cast<i64>(batch_n) * cols * ld_dst;
+  if (n_tot <= 0) return;
+  const unsigned nb = static_cast<unsigned>(std::min<i64>((n_tot + 255) / 256, 65535));
+  split_bf16_kernel<<<nb, 256, 0, dev.stream()>>>(src, rows, cols, ld_src, stride_src, ld_dst, n_tot, hi, lo);
+  LDFT_CUDA(gpuGetLastError());
+}
+
+void launch_split_fp16(const Device& dev, const float* src, int rows, int cols, int ld_src, i64 stride_src,
+                       int ld_dst, int batch_n, float scale, gpuFp16* hi, gpuFp16* lo) {
+  const i64 n_tot = static_cast<i64>(batch_n) * cols * ld_dst;
+  if (n_tot <= 0) return;
+  const unsigned nb = static_cast<unsigned>(std::min<i64>((n_tot + 255) / 256, 65535));
+  split_fp16_kernel<<<nb, 256, 0, dev.stream()>>>(src, rows, cols, ld_src, stride_src, ld_dst, n_tot, scale, hi, lo);
+  LDFT_CUDA(gpuGetLastError());
+}
+
+void launch_max_abs_u32(const Device& dev, const float* src, int rows, int cols, int ld_src, i64 stride_src,
+                        int batch_n, unsigned int* out_u) {
+  const i64 n_tot = static_cast<i64>(batch_n) * cols * rows;
+  if (n_tot <= 0) return;
+  const unsigned nb = static_cast<unsigned>(std::min<i64>((n_tot + 255) / 256, 256));
+  max_abs_u32_kernel<<<nb, 256, 0, dev.stream()>>>(src, rows, cols, ld_src, stride_src, n_tot, out_u);
+  LDFT_CUDA(gpuGetLastError());
+}
+
+void launch_deinterleave_c32(const Device& dev, const c32* src, int rows, int cols, int ld_src, i64 stride_src,
+                             int batch_n, float sign_im, float* re, float* im) {
+  const i64 n_tot = static_cast<i64>(batch_n) * cols * rows;
+  if (n_tot <= 0) return;
+  const unsigned nb = static_cast<unsigned>(std::min<i64>((n_tot + 255) / 256, 65535));
+  deinterleave_c32_kernel<<<nb, 256, 0, dev.stream()>>>(src, rows, cols, ld_src, stride_src, n_tot, sign_im, re, im);
+  LDFT_CUDA(gpuGetLastError());
+}
+
+bool arena_has_room(const Arena& ar, double bytes_need) {
+  if (ar.capacity() <= ar.used()) return false;
+  return bytes_need <= static_cast<double>(ar.capacity() - ar.used());
 }
 
 }  // namespace
@@ -67,16 +227,297 @@ void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, 
 
 void gemm_product32(const Device& dev, char op_b, int m, int n, int k, const float* a, int lda, const float* b,
                     int ldb, float* c, int ldc, bool tf32) {
-#if !defined(LDFT_HIP)
+#if LDFT_HAS_TF32
   if (tf32 && dev.compute_capability() >= 80) {
     const float one = 1.0f, zero = 0.0f;
-    LDFT_LIB("cuBLAS", cublasGemmEx(dev.blas(), CUBLAS_OP_N, op_of(op_b), m, n, k, &one, a, CUDA_R_32F, lda,
-                                     b, CUDA_R_32F, ldb, &zero, c, CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F_FAST_TF32,
-                                     CUBLAS_GEMM_DEFAULT));
+    LDFT_LIB("cuBLAS", gpublasGemmEx(dev.blas(), GPUBLAS_OP_N, op_of(op_b), m, n, k, &one, a, GPU_R_32F, lda, b,
+                                     GPU_R_32F, ldb, &zero, c, GPU_R_32F, ldc, GPUBLAS_COMPUTE_32F_FAST_TF32,
+                                     GPUBLAS_GEMM_DEFAULT));
     return;
   }
 #endif
   gemm_batched(dev, 'N', op_b, m, n, k, 1.0f, a, lda, 0, b, ldb, 0, 0.0f, c, ldc, 0, 1);
+}
+
+TcMode default_corr_tc_mode(const Device& dev) {
+  if (const char* env = std::getenv("LOUPDFT_TC_MODE"); env && *env) {
+    std::string s(env);
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (s == "0" || s == "simt" || s == "fp32" || s == "none") return TcMode::Simt;
+    if (s == "1" || s == "tf32") return TcMode::Tf32;
+    if (s == "2" || s == "bf16x2" || s == "bf16" || s == "splitbf16" || s == "split_bf16") return TcMode::SplitBf16;
+    if (s == "3" || s == "fp16x2" || s == "fp16" || s == "splitfp16" || s == "split_fp16") return TcMode::SplitFp16;
+    LDFT_FAIL("unknown LOUPDFT_TC_MODE='" << env << "' (expected simt/0, tf32/1, bf16x2/2, or fp16x2/3)");
+  }
+#if defined(LDFT_HIP)
+  (void)dev;
+  return TcMode::SplitBf16;
+#else
+  return dev.compute_capability() >= 80 ? TcMode::SplitBf16 : TcMode::Simt;
+#endif
+}
+
+void gemm_batched_tc(Device& dev, TcMode mode, char op_a, char op_b, int m, int n, int k, float alpha,
+                     const float* a, int lda, i64 stride_a, const float* b, int ldb, i64 stride_b,
+                     float beta, float* c, int ldc, i64 stride_c, int batch) {
+  if (m == 0 || n == 0 || batch == 0) return;
+  if (k == 0 || alpha == 0.0f || mode == TcMode::Simt) {
+    gemm_batched(dev, op_a, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, batch);
+    return;
+  }
+  const gpublasOperation_t ga = real_op_of(op_a);
+  const gpublasOperation_t gb = real_op_of(op_b);
+  const double work = static_cast<double>(m) * n * k * batch;
+
+  // CUDA Graph capture prohibits host-sync downloads needed by SplitFp16's dynamic max scaling;
+  // downgrade cleanly to zero-sync SplitBf16.
+  if (mode == TcMode::SplitFp16 && dev.capturing()) mode = TcMode::SplitBf16;
+
+  if (mode == TcMode::Tf32) {
+#if LDFT_HAS_TF32
+    if (dev.compute_capability() >= 80 && work >= 16384.0) {
+      LDFT_LIB("cuBLAS", gpublasGemmStridedBatchedEx(
+                             dev.blas(), ga, gb, m, n, k, &alpha, a, GPU_R_32F, lda, stride_a, b, GPU_R_32F, ldb,
+                             stride_b, &beta, c, GPU_R_32F, ldc, stride_c, batch, GPUBLAS_COMPUTE_32F_FAST_TF32,
+                             GPUBLAS_GEMM_DEFAULT));
+      return;
+    }
+#endif
+    gemm_batched(dev, op_a, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, batch);
+    return;
+  }
+
+  // SplitBf16 and SplitFp16: 2-term split into 3 tensor-core GEMMs with FP32 accumulation.
+  // Require enough work to amortize split + 3 launches, and fall back to Simt (higher accuracy)
+  // rather than silently degrading precision if arena room or hardware support is missing.
+  constexpr double kSplitMinWork = 1048576.0;  // 2^20 FMAs
+  if (work < kSplitMinWork || m < 16 || n < 16 || k < 16) {
+    gemm_batched(dev, op_a, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, batch);
+    return;
+  }
+#if !defined(LDFT_HIP)
+  const int min_cc = (mode == TcMode::SplitBf16) ? 80 : 70;
+  if (dev.compute_capability() < min_cc) {
+    gemm_batched(dev, op_a, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, batch);
+    return;
+  }
+#endif
+
+  const int rows_a = (op_a == 'N') ? m : k;
+  const int cols_a = (op_a == 'N') ? k : m;
+  const int rows_b = (op_b == 'N') ? k : n;
+  const int cols_b = (op_b == 'N') ? n : k;
+  // Pad leading dimensions to multiples of 8 (16 bytes for 16-bit elements) for aligned TC loads.
+  const int lda_p = (rows_a + 7) / 8 * 8;
+  const int ldb_p = (rows_b + 7) / 8 * 8;
+  const int batch_a = (batch > 1 && stride_a != 0) ? batch : 1;
+  const int batch_b = (batch > 1 && stride_b != 0) ? batch : 1;
+  const i64 st_a_p = (batch_a > 1) ? static_cast<i64>(lda_p) * cols_a : 0;
+  const i64 st_b_p = (batch_b > 1) ? static_cast<i64>(ldb_p) * cols_b : 0;
+  const i64 n_a = static_cast<i64>(batch_a) * lda_p * cols_a;
+  const i64 n_b = static_cast<i64>(batch_b) * ldb_p * cols_b;
+
+  Arena& ar = dev.arena();
+  const double bytes_need =
+      2.0 * (static_cast<double>(n_a) + static_cast<double>(n_b)) * sizeof(gpuBf16) + 2048.0;
+  if (!arena_has_room(ar, bytes_need)) {
+    gemm_batched(dev, op_a, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, batch);
+    return;
+  }
+
+  ArenaScope scope(ar);
+  const float one = 1.0f;
+
+  if (mode == TcMode::SplitBf16) {
+    // A = A_hi + A_lo, B = B_hi + B_lo in BF16 (full FP32 exponent range -> zero overflow):
+    //   C = alpha * (A_hi*B_hi + A_hi*B_lo + A_lo*B_hi) + beta * C  (~15-bit mantissa).
+    gpuBf16* a_hi = ar.alloc<gpuBf16>(n_a);
+    gpuBf16* a_lo = ar.alloc<gpuBf16>(n_a);
+    gpuBf16* b_hi = ar.alloc<gpuBf16>(n_b);
+    gpuBf16* b_lo = ar.alloc<gpuBf16>(n_b);
+    launch_split_bf16(dev, a, rows_a, cols_a, lda, stride_a, lda_p, batch_a, a_hi, a_lo);
+    launch_split_bf16(dev, b, rows_b, cols_b, ldb, stride_b, ldb_p, batch_b, b_hi, b_lo);
+
+    const gpublasStatus_t st0 = gpublasGemmStridedBatchedEx(
+        dev.blas(), ga, gb, m, n, k, &alpha, a_hi, GPU_R_16BF, lda_p, st_a_p, b_hi, GPU_R_16BF, ldb_p, st_b_p,
+        &beta, c, GPU_R_32F, ldc, stride_c, batch, GPUBLAS_COMPUTE_32F, GPUBLAS_GEMM_DEFAULT);
+    if (st0 == GPUBLAS_STATUS_NOT_SUPPORTED) {
+      gemm_batched(dev, op_a, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, batch);
+      return;
+    }
+    LDFT_REQUIRE(st0 == GPUBLAS_STATUS_SUCCESS, "split-bf16 GEMM 1 failed with status " << static_cast<int>(st0));
+    LDFT_LIB("cuBLAS", gpublasGemmStridedBatchedEx(
+                           dev.blas(), ga, gb, m, n, k, &alpha, a_hi, GPU_R_16BF, lda_p, st_a_p, b_lo, GPU_R_16BF,
+                           ldb_p, st_b_p, &one, c, GPU_R_32F, ldc, stride_c, batch, GPUBLAS_COMPUTE_32F,
+                           GPUBLAS_GEMM_DEFAULT));
+    LDFT_LIB("cuBLAS", gpublasGemmStridedBatchedEx(
+                           dev.blas(), ga, gb, m, n, k, &alpha, a_lo, GPU_R_16BF, lda_p, st_a_p, b_hi, GPU_R_16BF,
+                           ldb_p, st_b_p, &one, c, GPU_R_32F, ldc, stride_c, batch, GPUBLAS_COMPUTE_32F,
+                           GPUBLAS_GEMM_DEFAULT));
+    return;
+  }
+
+  // TcMode::SplitFp16: dynamic power-of-two max scaling + 2^11-shifted FP16 residual (~21-bit mantissa).
+  unsigned int* d_umax = ar.alloc<unsigned int>(2);
+  dev.zero(d_umax, 2 * sizeof(unsigned int));
+  launch_max_abs_u32(dev, a, rows_a, cols_a, lda, stride_a, batch_a, d_umax);
+  launch_max_abs_u32(dev, b, rows_b, cols_b, ldb, stride_b, batch_b, d_umax + 1);
+  unsigned int h_umax[2] = {0u, 0u};
+  dev.download(h_umax, d_umax, 2 * sizeof(unsigned int));
+  float max_a = 0.0f, max_b = 0.0f;
+  std::memcpy(&max_a, &h_umax[0], sizeof(float));
+  std::memcpy(&max_b, &h_umax[1], sizeof(float));
+  if (!std::isfinite(max_a) || !std::isfinite(max_b) || max_a == 0.0f || max_b == 0.0f) {
+    gemm_batched(dev, op_a, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, batch);
+    return;
+  }
+  int ea = 0, eb = 0;
+  std::frexp(max_a, &ea);
+  std::frexp(max_b, &eb);
+  const int pa = 14 - ea;  // maps max|A| into [8192, 16384), 4x below FP16 max (65504)
+  const int pb = 14 - eb;
+  if (pa < -120 || pa > 120 || pb < -120 || pb > 120) {
+    gemm_batched(dev, op_a, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, batch);
+    return;
+  }
+  const float scale_a = std::ldexp(1.0f, pa);
+  const float scale_b = std::ldexp(1.0f, pb);
+  const float alpha0 = static_cast<float>(static_cast<double>(alpha) * std::ldexp(1.0, -(pa + pb)));
+  const float alpha1 = static_cast<float>(static_cast<double>(alpha) * std::ldexp(1.0, -(pa + pb + 11)));
+  if (!std::isfinite(alpha0) || !std::isfinite(alpha1) || alpha0 == 0.0f || alpha1 == 0.0f) {
+    gemm_batched(dev, op_a, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, batch);
+    return;
+  }
+
+  gpuFp16* a_hi = ar.alloc<gpuFp16>(n_a);
+  gpuFp16* a_lo = ar.alloc<gpuFp16>(n_a);
+  gpuFp16* b_hi = ar.alloc<gpuFp16>(n_b);
+  gpuFp16* b_lo = ar.alloc<gpuFp16>(n_b);
+  launch_split_fp16(dev, a, rows_a, cols_a, lda, stride_a, lda_p, batch_a, scale_a, a_hi, a_lo);
+  launch_split_fp16(dev, b, rows_b, cols_b, ldb, stride_b, ldb_p, batch_b, scale_b, b_hi, b_lo);
+
+  const gpublasStatus_t st0 = gpublasGemmStridedBatchedEx(
+      dev.blas(), ga, gb, m, n, k, &alpha0, a_hi, GPU_R_16F, lda_p, st_a_p, b_hi, GPU_R_16F, ldb_p, st_b_p,
+      &beta, c, GPU_R_32F, ldc, stride_c, batch, GPUBLAS_COMPUTE_32F, GPUBLAS_GEMM_DEFAULT);
+  if (st0 == GPUBLAS_STATUS_NOT_SUPPORTED) {
+    gemm_batched(dev, op_a, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, batch);
+    return;
+  }
+  LDFT_REQUIRE(st0 == GPUBLAS_STATUS_SUCCESS, "split-fp16 GEMM 1 failed with status " << static_cast<int>(st0));
+  LDFT_LIB("cuBLAS", gpublasGemmStridedBatchedEx(
+                         dev.blas(), ga, gb, m, n, k, &alpha1, a_hi, GPU_R_16F, lda_p, st_a_p, b_lo, GPU_R_16F,
+                         ldb_p, st_b_p, &one, c, GPU_R_32F, ldc, stride_c, batch, GPUBLAS_COMPUTE_32F,
+                         GPUBLAS_GEMM_DEFAULT));
+  LDFT_LIB("cuBLAS", gpublasGemmStridedBatchedEx(
+                         dev.blas(), ga, gb, m, n, k, &alpha1, a_lo, GPU_R_16F, lda_p, st_a_p, b_hi, GPU_R_16F,
+                         ldb_p, st_b_p, &one, c, GPU_R_32F, ldc, stride_c, batch, GPUBLAS_COMPUTE_32F,
+                         GPUBLAS_GEMM_DEFAULT));
+}
+
+void gemm_batched_c32_tc(Device& dev, TcMode mode, char op_a, char op_b, int m, int n, int k, c32 alpha,
+                         const c32* a, int lda, i64 stride_a, const c32* b, int ldb, i64 stride_b,
+                         c32 beta, c32* c, int ldc, i64 stride_c, int batch) {
+  if (m == 0 || n == 0 || batch == 0) return;
+  if (k == 0 || (alpha.re == 0.0f && alpha.im == 0.0f) || mode == TcMode::Simt) {
+    gemm_batched(dev, op_a, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, batch);
+    return;
+  }
+  (void)op_of(op_a);
+  (void)op_of(op_b);
+  constexpr double k3mMinWork = 524288.0;  // 2^19 complex FMAs
+  const double work = static_cast<double>(m) * n * k * batch;
+  if (work < k3mMinWork || m < 16 || n < 16 || k < 16) {
+    gemm_batched(dev, op_a, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, batch);
+    return;
+  }
+
+  // op_a(A) = rop_a(Re(A)) + i * rop_a(s_a * Im(A)), with s_a = -1 for 'C' and +1 for 'N'/'T'.
+  // Identically for B. This covers all 9 (op_a, op_b) in {'N','T','C'}^2 exactly with 3 real GEMMs:
+  //   P1 = op(Ar)*op(Br), P2 = op(Ai)*op(Bi), P3 = op(Ar + Ai)*op(Br + Bi),
+  //   Re(P) = P1 - P2,  Im(P) = P3 - P1 - P2  (Van Zee & Smith, ACM TOMS 44, Art. 7 (2017)).
+  const char rop_a = (op_a == 'N') ? 'N' : 'T';
+  const char rop_b = (op_b == 'N') ? 'N' : 'T';
+  const float sign_a = (op_a == 'C') ? -1.0f : 1.0f;
+  const float sign_b = (op_b == 'C') ? -1.0f : 1.0f;
+
+  const int rows_a = (op_a == 'N') ? m : k;
+  const int cols_a = (op_a == 'N') ? k : m;
+  const int rows_b = (op_b == 'N') ? k : n;
+  const int cols_b = (op_b == 'N') ? n : k;
+  const int batch_a = (batch > 1 && stride_a != 0) ? batch : 1;
+  const int batch_b = (batch > 1 && stride_b != 0) ? batch : 1;
+  const i64 n_a = static_cast<i64>(batch_a) * rows_a * cols_a;
+  const i64 n_b = static_cast<i64>(batch_b) * rows_b * cols_b;
+  const i64 mat_c = static_cast<i64>(m) * n;
+  const i64 n_c = static_cast<i64>(batch) * mat_c;
+
+  // Reserve room for the 6 real 3M planes plus any nested SplitBf16/SplitFp16 scratch.
+  double bytes_need = 2.0 * (static_cast<double>(n_a) + static_cast<double>(n_b) + static_cast<double>(n_c)) *
+                          sizeof(float) +
+                      3072.0;
+  if (mode == TcMode::SplitBf16 || mode == TcMode::SplitFp16) {
+    const i64 lda_p = (rows_a + 7) / 8 * 8;
+    const i64 ldb_p = (rows_b + 7) / 8 * 8;
+    bytes_need +=
+        2.0 * (static_cast<double>(batch_a) * lda_p * cols_a + static_cast<double>(batch_b) * ldb_p * cols_b) *
+            sizeof(gpuBf16) +
+        2048.0;
+  }
+  Arena& ar = dev.arena();
+  if (!arena_has_room(ar, bytes_need)) {
+    gemm_batched(dev, op_a, op_b, m, n, k, alpha, a, lda, stride_a, b, ldb, stride_b, beta, c, ldc, stride_c, batch);
+    return;
+  }
+
+  ArenaScope scope(ar);
+  float* ar_buf = ar.alloc<float>(n_a);
+  float* ai_buf = ar.alloc<float>(n_a);
+  float* br_buf = ar.alloc<float>(n_b);
+  float* bi_buf = ar.alloc<float>(n_b);
+  float* pr_buf = ar.alloc<float>(n_c);
+  float* pi_buf = ar.alloc<float>(n_c);
+
+  launch_deinterleave_c32(dev, a, rows_a, cols_a, lda, stride_a, batch_a, sign_a, ar_buf, ai_buf);
+  launch_deinterleave_c32(dev, b, rows_b, cols_b, ldb, stride_b, batch_b, sign_b, br_buf, bi_buf);
+
+  const i64 st_a = (batch_a > 1) ? static_cast<i64>(rows_a) * cols_a : 0;
+  const i64 st_b = (batch_b > 1) ? static_cast<i64>(rows_b) * cols_b : 0;
+  const i64 st_c = (batch > 1) ? mat_c : 0;
+
+  // 1) Pi = P1 = op(Ar)*op(Br), 2) Pr = P2 = op(Ai)*op(Bi)
+  gemm_batched_tc(dev, mode, rop_a, rop_b, m, n, k, 1.0f, ar_buf, rows_a, st_a, br_buf, rows_b, st_b, 0.0f, pi_buf, m,
+                  st_c, batch);
+  gemm_batched_tc(dev, mode, rop_a, rop_b, m, n, k, 1.0f, ai_buf, rows_a, st_a, bi_buf, rows_b, st_b, 0.0f, pr_buf, m,
+                  st_c, batch);
+
+  // 3) Pr <- P1 - P2 = Re(P); Pi <- -(P1 + P2); Ar <- Ar + Ai; Br <- Br + Bi
+  parallel_for(dev, n_c, [=] __device__(i64 q) {
+    const float p1 = pi_buf[q];
+    const float p2 = pr_buf[q];
+    pr_buf[q] = p1 - p2;
+    pi_buf[q] = -(p1 + p2);
+  });
+  parallel_for(dev, n_a, [=] __device__(i64 q) { ar_buf[q] += ai_buf[q]; });
+  parallel_for(dev, n_b, [=] __device__(i64 q) { br_buf[q] += bi_buf[q]; });
+
+  // 4) Pi <- P3 + (-(P1 + P2)) = Im(P)
+  gemm_batched_tc(dev, mode, rop_a, rop_b, m, n, k, 1.0f, ar_buf, rows_a, st_a, br_buf, rows_b, st_b, 1.0f, pi_buf, m,
+                  st_c, batch);
+
+  // 5) C = alpha * (Pr + i Pi) + beta * C (avoiding reading C when beta == 0)
+  const bool has_beta = (beta.re != 0.0f || beta.im != 0.0f);
+  const i64 mm = m, ldcc = ldc;
+  parallel_for(dev, n_c, [=] __device__(i64 q) {
+    const i64 b_idx = q / mat_c;
+    const i64 rem = q - b_idx * mat_c;
+    const i64 col = rem / mm;
+    const i64 row = rem - col * mm;
+    const c32 p{pr_buf[q], pi_buf[q]};
+    c32 out = alpha * p;
+    c32* dst = c + b_idx * stride_c + col * ldcc + row;
+    if (has_beta) out += beta * (*dst);
+    *dst = out;
+  });
 }
 
 template <class R>

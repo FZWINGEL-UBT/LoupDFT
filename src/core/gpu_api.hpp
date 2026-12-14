@@ -23,6 +23,8 @@
 #endif
 #include <hip/hip_runtime.h>
 #include <hip/hip_complex.h>
+#include <hip/hip_bfloat16.h>
+#include <hip/hip_fp16.h>
 #include <hipblas/hipblas.h>
 #include <hipfft/hipfft.h>
 
@@ -87,10 +89,17 @@ using gpuEvent_t = hipEvent_t;
 
 // BLAS (hipBLAS: the cuBLAS-shaped interface over rocBLAS)
 using gpublasHandle_t = hipblasHandle_t;
+using gpublasStatus_t = hipblasStatus_t;
 using gpublasOperation_t = hipblasOperation_t;
+using gpublasComputeType_t = hipblasComputeType_t;
+using gpublasGemmAlgo_t = hipblasGemmAlgo_t;
+using gpuDataType = hipDataType;
 using gpuDoubleComplex = hipDoubleComplex;
 using gpuFloatComplex = hipFloatComplex;
+using gpuBf16 = hip_bfloat16;
+using gpuFp16 = __half;
 #define GPUBLAS_STATUS_SUCCESS HIPBLAS_STATUS_SUCCESS
+#define GPUBLAS_STATUS_NOT_SUPPORTED HIPBLAS_STATUS_NOT_SUPPORTED
 #define GPUBLAS_OP_N HIPBLAS_OP_N
 #define GPUBLAS_OP_T HIPBLAS_OP_T
 #define GPUBLAS_OP_C HIPBLAS_OP_C
@@ -98,6 +107,16 @@ using gpuFloatComplex = hipFloatComplex;
 #define GPUBLAS_FILL_MODE_UPPER HIPBLAS_FILL_MODE_UPPER
 #define GPUBLAS_FILL_MODE_LOWER HIPBLAS_FILL_MODE_LOWER
 #define GPUBLAS_DIAG_NON_UNIT HIPBLAS_DIAG_NON_UNIT
+#define GPU_R_32F HIP_R_32F
+#define GPU_R_16BF HIP_R_16BF
+#define GPU_R_16F HIP_R_16F
+#define GPU_C_32F HIP_C_32F
+#define GPU_R_64F HIP_R_64F
+#define GPU_C_64F HIP_C_64F
+#define GPUBLAS_COMPUTE_32F HIPBLAS_COMPUTE_32F
+// ROCm/hipBLAS has no TF32 compute mode on CDNA (gfx90a/gfx942); maps safely to FP32 compute.
+#define GPUBLAS_COMPUTE_32F_FAST_TF32 HIPBLAS_COMPUTE_32F
+#define GPUBLAS_GEMM_DEFAULT HIPBLAS_GEMM_DEFAULT
 #define gpublasCreate hipblasCreate
 #define gpublasDestroy hipblasDestroy
 #define gpublasSetStream hipblasSetStream
@@ -109,8 +128,11 @@ using gpuFloatComplex = hipFloatComplex;
 #define gpublasCgemmStridedBatched hipblasCgemmStridedBatched
 #define gpublasZtrsmBatched hipblasZtrsmBatched
 #define gpublasCtrsmBatched hipblasCtrsmBatched
+#define gpublasGemmEx hipblasGemmEx
+#define gpublasGemmStridedBatchedEx hipblasGemmStridedBatchedEx
 // cuBLAS's FP64 fixed-point emulation (CUDA 13) has no ROCm counterpart: Device keeps native FP64 there.
 #define LDFT_GEMM_EMULATION 0
+#define LDFT_HAS_TF32 0
 
 // FFT (hipFFT over rocFFT)
 using gpufftHandle = hipfftHandle;
@@ -138,6 +160,8 @@ using gpufftDoubleReal = hipfftDoubleReal;
 #else
 // ------------------------------------------------------------------------------------------------- CUDA
 #include <cublas_v2.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cufft.h>
 
@@ -200,10 +224,17 @@ using gpuEvent_t = cudaEvent_t;
 #define gpuGraphExecDestroy cudaGraphExecDestroy
 
 using gpublasHandle_t = cublasHandle_t;
+using gpublasStatus_t = cublasStatus_t;
 using gpublasOperation_t = cublasOperation_t;
+using gpublasComputeType_t = cublasComputeType_t;
+using gpublasGemmAlgo_t = cublasGemmAlgo_t;
+using gpuDataType = cudaDataType;
 using gpuDoubleComplex = cuDoubleComplex;
 using gpuFloatComplex = cuComplex;
+using gpuBf16 = __nv_bfloat16;
+using gpuFp16 = __half;
 #define GPUBLAS_STATUS_SUCCESS CUBLAS_STATUS_SUCCESS
+#define GPUBLAS_STATUS_NOT_SUPPORTED CUBLAS_STATUS_NOT_SUPPORTED
 #define GPUBLAS_OP_N CUBLAS_OP_N
 #define GPUBLAS_OP_T CUBLAS_OP_T
 #define GPUBLAS_OP_C CUBLAS_OP_C
@@ -211,6 +242,15 @@ using gpuFloatComplex = cuComplex;
 #define GPUBLAS_FILL_MODE_UPPER CUBLAS_FILL_MODE_UPPER
 #define GPUBLAS_FILL_MODE_LOWER CUBLAS_FILL_MODE_LOWER
 #define GPUBLAS_DIAG_NON_UNIT CUBLAS_DIAG_NON_UNIT
+#define GPU_R_32F CUDA_R_32F
+#define GPU_R_16BF CUDA_R_16BF
+#define GPU_R_16F CUDA_R_16F
+#define GPU_C_32F CUDA_C_32F
+#define GPU_R_64F CUDA_R_64F
+#define GPU_C_64F CUDA_C_64F
+#define GPUBLAS_COMPUTE_32F CUBLAS_COMPUTE_32F
+#define GPUBLAS_COMPUTE_32F_FAST_TF32 CUBLAS_COMPUTE_32F_FAST_TF32
+#define GPUBLAS_GEMM_DEFAULT CUBLAS_GEMM_DEFAULT
 #define gpublasCreate cublasCreate
 #define gpublasDestroy cublasDestroy
 #define gpublasSetStream cublasSetStream
@@ -222,7 +262,10 @@ using gpuFloatComplex = cuComplex;
 #define gpublasCgemmStridedBatched cublasCgemmStridedBatched
 #define gpublasZtrsmBatched cublasZtrsmBatched
 #define gpublasCtrsmBatched cublasCtrsmBatched
+#define gpublasGemmEx cublasGemmEx
+#define gpublasGemmStridedBatchedEx cublasGemmStridedBatchedEx
 #define LDFT_GEMM_EMULATION 1  // cublasSetEmulationStrategy & co. (CUDA 13)
+#define LDFT_HAS_TF32 1
 
 using gpufftHandle = cufftHandle;
 using gpufftComplex = cufftComplex;
@@ -318,6 +361,27 @@ __device__ __forceinline__ unsigned ballot32(bool pred) {
   return __ballot_sync(0xffffffffu, pred);
 #endif
 }
+
+// ----------------------------------------------------------------------------------- 16-bit conversions
+__device__ __forceinline__ gpuBf16 float_to_bf16(float x) {
+#if defined(LDFT_HIP)
+  return hip_bfloat16(x);
+#else
+  return __float2bfloat16(x);
+#endif
+}
+
+__device__ __forceinline__ float bf16_to_float(gpuBf16 x) {
+#if defined(LDFT_HIP)
+  return static_cast<float>(x);
+#else
+  return __bfloat162float(x);
+#endif
+}
+
+__device__ __forceinline__ gpuFp16 float_to_fp16(float x) { return __float2half(x); }
+
+__device__ __forceinline__ float fp16_to_float(gpuFp16 x) { return __half2float(x); }
 #endif
 
 }  // namespace ldft

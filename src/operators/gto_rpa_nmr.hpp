@@ -17,6 +17,8 @@
 // - kappa-regularized and sigma^2-regularized MP2:
 //   J. Lee & M. Head-Gordon, J. Chem. Theory Comput. 14, 5203 (2018);
 //   J. Shee, M. Loipersberger, A. Rettig, J. Lee & M. Head-Gordon, J. Phys. Chem. Lett. 12, 12084 (2021).
+// - Custom 8-slice INT8 Ozaki-I FP64 GEMM emulation on consumer GPUs:
+//   K. Ozaki, T. Ogita, S. Oishi & S. M. Rump, Numer. Algorithms 59, 95 (2012).
 #pragma once
 
 #include "core/device.hpp"
@@ -80,12 +82,14 @@ void mp2_nmr_response(Device& dev, int naux, int noc, int nv, const double* b0_i
 
 // Unified 1-pass GPU SCS-RI-MP2 response supporting arbitrary regularizers (none, kappa, sigma2 p=1/p=2),
 // exact universal orbital-rotation Ward identity + sparse intra-cluster Daleckii-Krein divided differences,
-// 2D occupied tiling for 50-150 atom memory budgeting, and need_mag=false ground-state 1-RDM/hyperfine mode.
+// 2D occupied tiling for 50-150 atom memory budgeting, multi-GPU snake-balanced tile sharding via optional
+// RpaDistribution, and need_mag=false ground-state 1-RDM/hyperfine mode.
 // Also handles UKS same-spin (aa/bb) via c_os = 0.0, c_ss = 0.5 * c_ss_uks.
 void mp2_nmr_response_ex(Device& dev, int naux, int noc, int nv, const double* b0_ia, const double* b1_ia,
                          const double* eo_act, const double* ev, const double* f1_oo, const double* f1_vv, double c_os,
                          double c_ss, int reg_mode, double reg_param, bool need_mag, int max_tile_mb, double* p0_oo,
-                         double* p0_vv, double* gam0, double* p1_oo, double* p1_vv, double* gam1);
+                         double* p0_vv, double* gam0, double* p1_oo, double* p1_vv, double* gam1,
+                         const RpaDistribution* dist = nullptr);
 
 // Unrestricted spin-polarized GPU RI-dRPA / LR-AC-SOSEX / LR-AXK NMR & 1-RDM response
 // (Pi_tot = Pi_alpha + Pi_beta, spin_factor = 1 per spin channel; noc_b == 0 allowed for 1-electron H / H2+).
@@ -100,7 +104,7 @@ void drpa_nmr_response_uks(Device& dev, int naux, int noc_a, int nv_a, const dou
 
 // Unrestricted spin-polarized GPU opposite-spin (alpha-beta) RI-MP2 NMR & 1-RDM response
 // supporting arbitrary regularizers (none, kappa, sigma2 p=1/p=2), Ward identity + sparse intra-cluster
-// Daleckii-Krein, 2D tiling, and need_mag=false.
+// Daleckii-Krein, 2D tiling, optional multi-GPU tile sharding (RpaDistribution), and need_mag=false.
 void mp2_os_ab_nmr_response(Device& dev, int naux, int noc_a, int nv_a, const double* b0_a, const double* b1_a,
                             const double* eo_a, const double* ev_a, const double* f1_oo_a, const double* f1_vv_a,
                             int noc_b, int nv_b, const double* b0_b, const double* b1_b, const double* eo_b,
@@ -108,6 +112,6 @@ void mp2_os_ab_nmr_response(Device& dev, int naux, int noc_a, int nv_a, const do
                             int reg_mode, double reg_param, bool need_mag, int max_tile_mb, double* p0_oo_a,
                             double* p0_vv_a, double* gam0_a, double* p0_oo_b, double* p0_vv_b, double* gam0_b,
                             double* p1_oo_a, double* p1_vv_a, double* gam1_a, double* p1_oo_b, double* p1_vv_b,
-                            double* gam1_b);
+                            double* gam1_b, const RpaDistribution* dist = nullptr);
 
 }  // namespace ldft::gto
