@@ -892,6 +892,28 @@ void GtoDf::build(const double* w, int naux_eff) {
     // into the compact npair x nau_eff tensor without ever allocating npair x nau_raw!
     if (nd_ > 0) dev_.zero(b_, static_cast<std::size_t>(np) * nd_ * sizeof(double));
     if (nd_ < nau) std::fill_n(bh_, static_cast<std::size_t>(np) * (nau - nd_), 0.0);
+    // Reusable host staging buffer so host-spilled compressed columns use fast write-only PCIe DMA
+    // + host OpenMP accumulation instead of uncoalesced GPU read-modify-write traffic over PCIe.
+    double* h_stage_pin = nullptr;
+    std::vector<double> h_stage_vec;
+    double* h_stage = nullptr;
+    if (nd_ < nau) {
+      const std::size_t sb = static_cast<std::size_t>(np) * pblk_ * sizeof(double);
+      void* sp = nullptr;
+      if (gpuMallocHost(&sp, sb) == gpuSuccess && sp) {
+        h_stage_pin = static_cast<double*>(sp);
+        h_stage = h_stage_pin;
+      } else {
+        h_stage_vec.resize(static_cast<std::size_t>(np) * pblk_);
+        h_stage = h_stage_vec.data();
+      }
+    }
+    struct PinGuard {
+      double* p;
+      ~PinGuard() {
+        if (p) gpuFreeHost(p);
+      }
+    } pin_guard{h_stage_pin};
     ArenaScope packing(ar);
     const int* active = upload_fit_rows(dev_, ns, rows, row_index_);
     cartesian_blocks("build", np, [&](int p0, int pb, int c0, int, const double* x, double* bp) {
@@ -906,9 +928,12 @@ void GtoDf::build(const double* w, int naux_eff) {
           const int nq = std::min(pblk_, nau - q0);
           gemm(dev_, 'N', 'N', static_cast<int>(np), nq, pb, 1.0, bp, static_cast<int>(np),
                w_ + p0 + static_cast<i64>(q0) * nau_raw, nau_raw, 0.0, tmp_h, static_cast<int>(np));
+          const i64 n_el = np * nq;
+          dev_.download(h_stage, tmp_h, static_cast<std::size_t>(n_el) * sizeof(double));
           double* dst = bh_ + static_cast<i64>(q0 - nd_) * np;
-          const double* src = tmp_h;
-          parallel_for(dev_, np * nq, [=] __device__(i64 i) { dst[i] += src[i]; });
+          const double* src = h_stage;
+#pragma omp parallel for schedule(static)
+          for (i64 i = 0; i < n_el; ++i) dst[i] += src[i];
         }
       }
     });

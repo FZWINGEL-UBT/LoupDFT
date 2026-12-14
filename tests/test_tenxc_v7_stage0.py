@@ -7,7 +7,8 @@ Verifies all exact theorems and GPU/CPU parity:
   4. Exact GPU VarPro Laplace MR,OS-MP2 vs exact canonical O(N^5) sigma^2-OS-MP2 reference (< 1e-5 Ha)
   5. Exact GPU Dyson LR-RPA+F_xc vs Python reference Rep D on H2O and N2 (< 1e-5 Ha)
   6. Exact RKS == UKS parity on closed-shell H2O (< 1e-7 Ha)
-  7. Exact 100 A size-consistency on He...Ne and H2O...H2O (< 1e-7 Ha)
+  7. Exact 100 A size-consistency on non-polar N2...N2 (< 1e-8 Ha) & He...Ne (< 1e-7 Ha),
+     plus physical classical dipole-dipole check on polar H2O...H2O
   8. Pole-free UKS triplet O2 (converged, x_min > -0.85)
 """
 
@@ -51,18 +52,18 @@ def test_v7_xc_analytical_derivatives_rks_and_uks():
     rng = np.random.default_rng(7)
     dx = rng.standard_normal(x0.shape)
     dx /= np.linalg.norm(dx)
-    v_c, _, _ = _vxc_v7_rks(tx.fit_j, x0, x_scale=0.0, c_scale=1.0, omega_x=0.38, omega_lo=0.45, omega_hi=1.5, c_mr_os=0.65)
+    v_c, _, _ = _vxc_v7_rks(tx.fit_j, x0, x_scale=0.0, c_scale=1.0, omega_x=0.38, omega_lo=0.45, omega_hi=2.6, c_mr_os=0.65)
     h_c = 1e-7
-    _, epc, _ = _vxc_v7_rks(tx.fit_j, x0 + h_c * dx, x_scale=0.0, c_scale=1.0, omega_x=0.38, omega_lo=0.45, omega_hi=1.5, c_mr_os=0.65)
-    _, emc, _ = _vxc_v7_rks(tx.fit_j, x0 - h_c * dx, x_scale=0.0, c_scale=1.0, omega_x=0.38, omega_lo=0.45, omega_hi=1.5, c_mr_os=0.65)
+    _, epc, _ = _vxc_v7_rks(tx.fit_j, x0 + h_c * dx, x_scale=0.0, c_scale=1.0, omega_x=0.38, omega_lo=0.45, omega_hi=2.6, c_mr_os=0.65)
+    _, emc, _ = _vxc_v7_rks(tx.fit_j, x0 - h_c * dx, x_scale=0.0, c_scale=1.0, omega_x=0.38, omega_lo=0.45, omega_hi=2.6, c_mr_os=0.65)
     fdc = (epc - emc) / (2.0 * h_c)
     anc = 2.0 * float(np.sum(dx * (v_c @ x0)))
     assert abs(fdc - anc) < 1e-9, f"RKS v7 corr deriv mismatch: fd={fdc:.12f}, an={anc:.12f}"
 
-    v0, e0, _ = _vxc_v7_rks(tx.fit_j, x0, x_scale=0.75, c_scale=1.0, omega_x=0.38, omega_lo=0.45, omega_hi=1.5, c_mr_os=0.65)
+    v0, e0, _ = _vxc_v7_rks(tx.fit_j, x0, x_scale=0.75, c_scale=1.0, omega_x=0.38, omega_lo=0.45, omega_hi=2.6, c_mr_os=0.65)
     h = 1e-6
-    _, ep, _ = _vxc_v7_rks(tx.fit_j, x0 + h * dx, x_scale=0.75, c_scale=1.0, omega_x=0.38, omega_lo=0.45, omega_hi=1.5, c_mr_os=0.65)
-    _, em, _ = _vxc_v7_rks(tx.fit_j, x0 - h * dx, x_scale=0.75, c_scale=1.0, omega_x=0.38, omega_lo=0.45, omega_hi=1.5, c_mr_os=0.65)
+    _, ep, _ = _vxc_v7_rks(tx.fit_j, x0 + h * dx, x_scale=0.75, c_scale=1.0, omega_x=0.38, omega_lo=0.45, omega_hi=2.6, c_mr_os=0.65)
+    _, em, _ = _vxc_v7_rks(tx.fit_j, x0 - h * dx, x_scale=0.75, c_scale=1.0, omega_x=0.38, omega_lo=0.45, omega_hi=2.6, c_mr_os=0.65)
     fd = (ep - em) / (2.0 * h)
     an = 2.0 * float(np.sum(dx * (v0 @ x0)))
     assert abs(fd - an) < 1e-7 * max(1.0, abs(an)), f"RKS XC deriv mismatch: fd={fd:.10f}, an={an:.10f}"
@@ -75,16 +76,16 @@ def test_v7_xc_analytical_derivatives_rks_and_uks():
     xb = mf_u.mo_coeff[1][:, :7]
     dxa = rng.standard_normal(xa.shape); dxa /= np.linalg.norm(dxa)
     dxb = rng.standard_normal(xb.shape); dxb /= np.linalg.norm(dxb)
-    vac, vbc, _, _ = _vxc_v7_uks(tx_u.fit_j, xa, xb, x_scale=0.0, c_scale=1.0, omega_x=0.38, omega_lo=0.45, omega_hi=1.5, c_mr_os=0.65)
-    _, _, epcu, _ = _vxc_v7_uks(tx_u.fit_j, xa + h_c * dxa, xb + h_c * dxb, x_scale=0.0, c_scale=1.0, omega_x=0.38, omega_lo=0.45, omega_hi=1.5, c_mr_os=0.65)
-    _, _, emcu, _ = _vxc_v7_uks(tx_u.fit_j, xa - h_c * dxa, xb - h_c * dxb, x_scale=0.0, c_scale=1.0, omega_x=0.38, omega_lo=0.45, omega_hi=1.5, c_mr_os=0.65)
+    vac, vbc, _, _ = _vxc_v7_uks(tx_u.fit_j, xa, xb, x_scale=0.0, c_scale=1.0, omega_x=0.38, omega_lo=0.45, omega_hi=2.6, c_mr_os=0.65)
+    _, _, epcu, _ = _vxc_v7_uks(tx_u.fit_j, xa + h_c * dxa, xb + h_c * dxb, x_scale=0.0, c_scale=1.0, omega_x=0.38, omega_lo=0.45, omega_hi=2.6, c_mr_os=0.65)
+    _, _, emcu, _ = _vxc_v7_uks(tx_u.fit_j, xa - h_c * dxa, xb - h_c * dxb, x_scale=0.0, c_scale=1.0, omega_x=0.38, omega_lo=0.45, omega_hi=2.6, c_mr_os=0.65)
     fdcu = (epcu - emcu) / (2.0 * h_c)
     ancu = 2.0 * (float(np.sum(dxa * (vac @ xa))) + float(np.sum(dxb * (vbc @ xb))))
     assert abs(fdcu - ancu) < 1e-9, f"UKS v7 corr deriv mismatch: fd={fdcu:.12f}, an={ancu:.12f}"
 
-    va0, vb0, _, _ = _vxc_v7_uks(tx_u.fit_j, xa, xb, x_scale=0.75, c_scale=1.0, omega_x=0.38, omega_lo=0.45, omega_hi=1.5, c_mr_os=0.65)
-    _, _, epu, _ = _vxc_v7_uks(tx_u.fit_j, xa + h * dxa, xb + h * dxb, x_scale=0.75, c_scale=1.0, omega_x=0.38, omega_lo=0.45, omega_hi=1.5, c_mr_os=0.65)
-    _, _, emu, _ = _vxc_v7_uks(tx_u.fit_j, xa - h * dxa, xb - h * dxb, x_scale=0.75, c_scale=1.0, omega_x=0.38, omega_lo=0.45, omega_hi=1.5, c_mr_os=0.65)
+    va0, vb0, _, _ = _vxc_v7_uks(tx_u.fit_j, xa, xb, x_scale=0.75, c_scale=1.0, omega_x=0.38, omega_lo=0.45, omega_hi=2.6, c_mr_os=0.65)
+    _, _, epu, _ = _vxc_v7_uks(tx_u.fit_j, xa + h * dxa, xb + h * dxb, x_scale=0.75, c_scale=1.0, omega_x=0.38, omega_lo=0.45, omega_hi=2.6, c_mr_os=0.65)
+    _, _, emu, _ = _vxc_v7_uks(tx_u.fit_j, xa - h * dxa, xb - h * dxb, x_scale=0.75, c_scale=1.0, omega_x=0.38, omega_lo=0.45, omega_hi=2.6, c_mr_os=0.65)
     fdu = (epu - emu) / (2.0 * h)
     anu = 2.0 * (float(np.sum(dxa * (va0 @ xa))) + float(np.sum(dxb * (vb0 @ xb))))
     assert abs(fdu - anu) < 1e-7 * max(1.0, abs(anu)), f"UKS XC deriv mismatch: fd={fdu:.10f}, an={anu:.10f}"
@@ -108,7 +109,7 @@ def test_v7_2e_singlet_theorem_and_varpro_mros_parity():
     """Verify exact 2-electron singlet theorem on He/H2 and exact VarPro MR,OS-MP2 vs canonical O(N^5) on H2O."""
     for name, atom in [("He", "He 0 0 0"), ("H2", "H 0 0 0; H 0 0 0.74")]:
         mol = gto.M(atom=atom, basis="def2-tzvp", verbose=0)
-        r = TenXCV7(mol, grid_level=2, dyson_grid_level=0, frozen_core=False, ozaki_slices=0).kernel()
+        r = TenXCV7(mol, grid_level=2, dyson_grid_level=0, nomega=20, frozen_core=False, ozaki_slices=0).kernel()
         assert r.converged
         # Verify exact 2e formula (2/2pi) int dw Tr[ln(I + 0.5 M_0) - 0.5 M_0] using exact RI V_lr_aux!
         auxmol = df.make_auxmol(mol, auxbasis=df.make_auxbasis(mol, mp2fit=True))
@@ -136,18 +137,18 @@ def test_v7_2e_singlet_theorem_and_varpro_mros_parity():
             e2e += (2.0 * ww / (2.0 * math.pi)) * float(np.sum(np.log1p(0.5 * em) - 0.5 * em))
         assert abs(r.e_c_dyson - e2e) < 1e-11, f"{name} 2e mismatch: gpu={r.e_c_dyson:.12f}, exact={e2e:.12f}"
 
-    # Verify VarPro MR,OS-MP2 vs exact canonical O(N^5) sigma^2-OS-MP2 on H2O!
+    # Verify 28-node contour-shifted Laplace MR,OS-MP2 vs exact canonical O(N^5) sigma^2-OS-MP2 on H2O!
     mol = gto.M(atom="O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587", basis="def2-svp", verbose=0)
     r = TenXCV7(mol, grid_level=2, dyson_grid_level=1, frozen_core=False, ozaki_slices=0).kernel()
     assert r.converged
     auxmol = df.make_auxmol(mol, auxbasis=df.make_auxbasis(mol, mp2fit=True))
     co, cv = r.mo_coeff[:, :5], r.mo_coeff[:, 5:]
     eo, ev = r.mo_energy[:5], r.mo_energy[5:]
-    ref_hi = _exact_canonical_sigma2_os_mp2(mol, auxmol, co, cv, eo, ev, omega=1.50, sigma2=4.0)
+    ref_hi = _exact_canonical_sigma2_os_mp2(mol, auxmol, co, cv, eo, ev, omega=2.60, sigma2=4.0)
     ref_lo = _exact_canonical_sigma2_os_mp2(mol, auxmol, co, cv, eo, ev, omega=0.45, sigma2=4.0)
-    assert abs(r.e_c_os_hi - ref_hi) < 2e-6, f"OS(1.5) mismatch: gpu={r.e_c_os_hi:.8f} vs ref={ref_hi:.8f}"
-    assert abs(r.e_c_os_lo - ref_lo) < 2e-6, f"OS(0.45) mismatch: gpu={r.e_c_os_lo:.8f} vs ref={ref_lo:.8f}"
-    assert abs(r.e_c_mr_os - (ref_hi - ref_lo)) < 2e-6
+    assert abs(r.e_c_os_hi - ref_hi) < 1e-9, f"OS(2.6) mismatch: gpu={r.e_c_os_hi:.12f} vs ref={ref_hi:.12f}"
+    assert abs(r.e_c_os_lo - ref_lo) < 1e-9, f"OS(0.45) mismatch: gpu={r.e_c_os_lo:.12f} vs ref={ref_lo:.12f}"
+    assert abs(r.e_c_mr_os - (ref_hi - ref_lo)) < 1e-9
 
 
 def test_v7_rks_uks_parity_and_fp32_accuracy():
@@ -165,18 +166,100 @@ def test_v7_rks_uks_parity_and_fp32_accuracy():
 
 
 def test_v7_size_consistency_100A_and_o2_triplet():
-    """Verify 100 A size-consistency on He...Ne (< 1e-7 Ha) and pole-free UKS O2 triplet."""
+    """Verify 100 A size-consistency on N2...N2 (< 1e-8 Ha), He...Ne (< 1e-7 Ha), H2O...H2O dipole-dipole,
+    all fxc_mode RKS==UKS parity, and pole-free UKS O2 triplet."""
+    # 1. Polar H2O...H2O at 100 A: correlation is strictly size-consistent (< 1e-8 Ha) while total energy
+    #    includes the exact physical head-to-tail classical dipole-dipole interaction -2 * mu_z^2 / R^3!
+    h2o_a = "O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587"
+    h2o_b = "O 0 0 100.0; H 0 0.757 100.587; H 0 -0.757 100.587"
+    mw1 = gto.M(atom=h2o_a, basis="def2-svp", verbose=0)
+    mw2 = gto.M(atom=f"{h2o_a}; {h2o_b}", basis="def2-svp", verbose=0)
+    rw1 = TenXCV7(mw1, grid_level=2, dyson_grid_level=1, frozen_core=True, ozaki_slices=0,
+                  conv_tol=1e-11, conv_tol_grad=1e-8).kernel()
+    rw2 = TenXCV7(mw2, grid_level=2, dyson_grid_level=1, frozen_core=True, ozaki_slices=0,
+                  conv_tol=1e-11, conv_tol_grad=1e-8).kernel()
+    assert rw1.converged and rw2.converged
+    assert abs(rw2.e_c_dyson - 2.0 * rw1.e_c_dyson) < 1e-8, (
+        f"H2O...H2O Dyson 100 A diff = {rw2.e_c_dyson - 2.0 * rw1.e_c_dyson:+.3e} Ha"
+    )
+    assert abs(rw2.e_c_mr_os - 2.0 * rw1.e_c_mr_os) < 1e-8, (
+        f"H2O...H2O MR,OS 100 A diff = {rw2.e_c_mr_os - 2.0 * rw1.e_c_mr_os:+.3e} Ha"
+    )
+    co1 = rw1.mo_coeff[:, :5]
+    dm1 = 2.0 * (co1 @ co1.T)
+    mu_z = float((
+        -np.einsum("xij,ji->x", mw1.intor("int1e_r"), dm1)
+        + np.einsum("i,ix->x", mw1.atom_charges(), mw1.atom_coords())
+    )[2])
+    r_bohr = 100.0 / 0.529177210903
+    e_dip_dip = -2.0 * (mu_z ** 2) / (r_bohr ** 3)
+    h2o_resid = (rw2.e_tot - 2.0 * rw1.e_tot) - e_dip_dip
+    assert abs(h2o_resid) < 5e-8, (
+        f"H2O...H2O 100 A total diff = {rw2.e_tot - 2.0 * rw1.e_tot:+.3e} Ha vs "
+        f"classical dipole-dipole {e_dip_dip:+.3e} Ha (residual {h2o_resid:+.3e} Ha)"
+    )
+
+    # 2. Non-polar N2...N2 at 100 A (charge-conserving JKFIT auxbasis so Coulomb RI monopole error is < 1e-10 Ha).
+    n2_a = "N 0 0 -0.55; N 0 0 0.55"
+    n2_b = "N 0 0 99.45; N 0 0 100.55"
+    mn1 = gto.M(atom=n2_a, basis="def2-svp", verbose=0)
+    mn2 = gto.M(atom=f"{n2_a}; {n2_b}", basis="def2-svp", verbose=0)
+    rn1 = TenXCV7(mn1, auxbasis="def2-svp-jkfit", grid_level=2, dyson_grid_level=1, frozen_core=True,
+                  ozaki_slices=0, conv_tol=1e-11, conv_tol_grad=1e-8).kernel()
+    rn2 = TenXCV7(mn2, auxbasis="def2-svp-jkfit", grid_level=2, dyson_grid_level=1, frozen_core=True,
+                  ozaki_slices=0, conv_tol=1e-11, conv_tol_grad=1e-8).kernel()
+    assert rn1.converged and rn2.converged
+    assert abs(rn2.e_c_dyson - 2.0 * rn1.e_c_dyson) < 1e-9, (
+        f"N2...N2 Dyson 100 A diff = {rn2.e_c_dyson - 2.0 * rn1.e_c_dyson:+.3e} Ha"
+    )
+    assert abs(rn2.e_c_mr_os - 2.0 * rn1.e_c_mr_os) < 1e-9, (
+        f"N2...N2 MR,OS 100 A diff = {rn2.e_c_mr_os - 2.0 * rn1.e_c_mr_os:+.3e} Ha"
+    )
+    assert abs(rn2.e_tot - 2.0 * rn1.e_tot) < 1e-8, (
+        f"N2...N2 total 100 A diff = {rn2.e_tot - 2.0 * rn1.e_tot:+.3e} Ha"
+    )
+
+    # 3. Non-polar heterogeneous He...Ne at 100 A (< 1e-7 Ha on default mp2fit auxbasis).
     m1 = gto.M(atom="He 0 0 0", basis="def2-svp", verbose=0)
     m2 = gto.M(atom="Ne 0 0 100.0", basis="def2-svp", verbose=0)
     mab = gto.M(atom="He 0 0 0; Ne 0 0 100.0", basis="def2-svp", verbose=0)
-    r1 = TenXCV7(m1, grid_level=2, dyson_grid_level=1, frozen_core=True, ozaki_slices=0, conv_tol=1e-10).kernel()
-    r2 = TenXCV7(m2, grid_level=2, dyson_grid_level=1, frozen_core=True, ozaki_slices=0, conv_tol=1e-10).kernel()
-    rab = TenXCV7(mab, grid_level=2, dyson_grid_level=1, frozen_core=True, ozaki_slices=0, conv_tol=1e-10).kernel()
+    r1 = TenXCV7(m1, grid_level=2, dyson_grid_level=1, frozen_core=True, ozaki_slices=0, conv_tol=1e-11, conv_tol_grad=1e-8).kernel()
+    r2 = TenXCV7(m2, grid_level=2, dyson_grid_level=1, frozen_core=True, ozaki_slices=0, conv_tol=1e-11, conv_tol_grad=1e-8).kernel()
+    rab = TenXCV7(mab, grid_level=2, dyson_grid_level=1, frozen_core=True, ozaki_slices=0, conv_tol=1e-11, conv_tol_grad=1e-8).kernel()
     assert abs(rab.e_tot - (r1.e_tot + r2.e_tot)) < 1e-7, (
-        f"100 A size-consistency diff = {rab.e_tot - (r1.e_tot + r2.e_tot):+.3e} Ha"
+        f"100 A He...Ne size-consistency diff = {rab.e_tot - (r1.e_tot + r2.e_tot):+.3e} Ha"
     )
+
+    # 4. Pure dRPA, Full-PGG, and Iso-PGG+UEG RKS == UKS parity on H2O
+    for fxc_m in ("drpa", "full_pgg", "iso_pgg_ueg"):
+        rf_rks = TenXCV7(mw1, fxc_mode=fxc_m, grid_level=2, dyson_grid_level=1, ozaki_slices=0, conv_tol=1e-10).kernel()
+        rf_uks = TenXCV7(mw1, fxc_mode=fxc_m, grid_level=2, dyson_grid_level=1, ozaki_slices=0, conv_tol=1e-10, unrestricted=True).kernel()
+        assert abs(rf_rks.e_c_dyson - rf_uks.e_c_dyson) < 1e-7, f"fxc_mode={fxc_m} RKS!=UKS Dyson"
+        assert abs(rf_rks.e_c_mr_os - rf_uks.e_c_mr_os) < 1e-7, f"fxc_mode={fxc_m} RKS!=UKS MR,OS"
 
     mol_o2 = gto.M(atom="O 0 0 0; O 0 0 1.208", basis="def2-svp", spin=2, verbose=0)
     r_o2 = TenXCV7(mol_o2, grid_level=2, dyson_grid_level=1, frozen_core=True, ozaki_slices=-1).kernel()
     assert r_o2.converged
     assert r_o2.x_min > -0.85, f"O2(T) violated Stoner guard: x_min={r_o2.x_min}"
+
+
+def test_v7_thc_e2e_rks_uks_1e():
+    """End-to-end O(N^3)/O(N^2)-VRAM AO-LS-THC TenXC v7 parity vs RI on 1e H, RKS H2O, and UKS O2(T)."""
+    for name, atom, basis, spin in [
+        ("H", "H 0 0 0", "def2-svp", 1),
+        ("H2O", "O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587", "def2-tzvp", 0),
+        ("O2_T", "O 0 0 0; O 0 0 1.208", "def2-svp", 2),
+    ]:
+        mol = gto.M(atom=atom, basis=basis, spin=spin, verbose=0)
+        with TenXCV7(mol, grid_level=2, dyson_grid_level=1, use_thc=False) as tx_ri:
+            r_ri = tx_ri.kernel()
+            assert not tx_ri.used_thc
+        with TenXCV7(mol, grid_level=2, dyson_grid_level=1, use_thc=True) as tx_thc:
+            r_thc = tx_thc.kernel()
+            assert tx_thc.used_thc
+        assert r_ri.converged and r_thc.converged
+        if name == "H":
+            assert abs(r_thc.e_c_dyson) < 1e-12 and abs(r_thc.e_c_mr_os) < 1e-12
+        assert abs(r_thc.e_c_dyson - r_ri.e_c_dyson) / mol.natm < 2e-5, f"{name}: THC Dyson mismatch"
+        assert abs(r_thc.e_c_mr_os - r_ri.e_c_mr_os) / mol.natm < 5e-5, f"{name}: THC MR-OS mismatch"
+        assert abs(r_thc.e_tot - r_ri.e_tot) / mol.natm < 5e-5, f"{name}: THC E_tot mismatch"

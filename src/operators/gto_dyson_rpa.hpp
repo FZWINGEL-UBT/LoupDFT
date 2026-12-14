@@ -11,8 +11,17 @@
 #pragma once
 
 #include "operators/gto_df.hpp"
+#include "operators/gto_thc.hpp"
 
 namespace ldft::gto {
+
+enum DysonFxcMode : int {
+  kDysonDrpa = -1,          // Pure LR-dRPA (K = V_LR, zero PGG grid work)
+  kDysonIsoPgg = 0,         // Pure Iso-Orbital PGG (default; zero 1-pt f_xc^{LR-UEG}, exact 1e & 2e)
+  kDysonFullPgg = 1,        // Pure Full-PGG (w_iso := 1, zero 1-pt f_xc^{LR-UEG})
+  kDysonIsoPggUeg = 2,      // Legacy Rev 2.0 Iso-PGG + raw 1-pt f_xc^{LR-UEG}
+  kDysonIsoPggUegCs1 = 3,   // Iso-PGG + gradient-damped f_xc^{LR-UEG} / (1 + s^2)^2
+};
 
 struct DysonV7Result {
   double ec_drpa = 0.0;    // Long-range dRPA correlation energy at omega_lo (Eh)
@@ -24,12 +33,20 @@ struct DysonV7Result {
   double t_grid = 0.0;     // Wall time (s) building auxiliary-projected F_xc kernel on GPU
   double t_bia = 0.0;      // Wall time (s) forming B^J_{P, ia} MO-pair tensor
   double t_dyson = 0.0;    // Wall time (s) in Dyson frequency loop
-  double t_mros = 0.0;     // Wall time (s) in VarPro Laplace sigma^2-OS-MP2 loop
+  double t_mros = 0.0;     // Wall time (s) in contour-shifted Laplace sigma^2-OS-MP2 loop
 };
 
+// Reusable Layer-3 builders shared between ri_v7_corr and native GPU NMR/gradient response kernels:
+//   - build_v7_v_aux: exact analytical 2-center V_aux(omega) = W^T V_2c(omega) W (or I if omega >= 1e5).
+//   - build_v7_dyson_kernel_rks: exact RI-DF auxiliary-projected LR Dyson kernel K_aux = V_lo + F_xc.
+void build_v7_v_aux(Device& dev, const GtoDf& df_j, double omega, double* d_v_aux);
+void build_v7_dyson_kernel_rks(const GtoDf& df_j, const double* d_co_full, int nocc_full, const double* points,
+                               int npoints, double omega_lo, int fxc_mode, double pgg_rho_cut, int ozaki_slices,
+                               const double* d_v_lo, double* d_k_aux);
+
 // Closed-shell RKS fused TenXC v7 post-SCF correlation using the existing Coulomb-metric fit_j (omega == 0):
-//   - Computes exact RI-DF auxiliary-projected Dyson LR-RPA + F_xc at omega_lo (Rep D, zero collocation error)
-//   - Computes exact O(N^4) VarPro Laplace sigma^2-regularized MR,OS-MP2 = OS(omega_hi) - OS(omega_lo)
+//   - Computes exact RI-DF auxiliary-projected Dyson LR-RPA + F_xc at omega_lo (Rep D, neutral-X rALDA floor)
+//   - Computes exact O(N^4) 28-node contour-shifted Laplace sigma^2-MR,OS-MP2 = OS(omega_hi) - OS(omega_lo)
 //     reusing the SAME B^J_{P, ia} tensor and exact analytical 2-center V^{omega} matrices (zero fit_hi build!).
 //
 // co_full: host nao x nocc_full column-major (ALL occupied orbitals for exact ground-state rho, w_iso, gamma).
@@ -38,10 +55,12 @@ struct DysonV7Result {
 // points: host npoints x 4 [x, y, z, w] in Bohr (signed Becke weights supported!).
 // omega_lo > 0: LR Dyson cutoff; omega_hi > omega_lo (or <= 0 to skip MR,OS); sigma2 > 0 (default 4.0).
 // ozaki_slices: -1 = FP32 TC B^J / Pi0 / Laplace GEMMs (FP64 kernels/eig/reduction); 0 = FP64; 2..9 = Ozaki.
+// fxc_mode: DysonFxcMode (-1=dRPA, 0=Iso-PGG [default], 1=Full-PGG, 2=Iso-PGG+UEG, 3=Iso-PGG+UEG_cs1).
+// pgg_rho_cut: smooth vacuum-tail density guard s_vac = rho^2/(rho^2 + rho_cut^2) against diffuse-aux leakage.
 DysonV7Result ri_v7_corr(const GtoDf& df_j, const double* co_full, int nocc_full, int ncore, const double* cv,
                          int nvirt, const double* eps_o_act, const double* eps_v, const double* points, int npoints,
                          double omega_lo, double omega_hi, double sigma2, const double* omegas, const double* weights,
-                         int nomega, int ozaki_slices = -1);
+                         int nomega, int ozaki_slices = -1, int fxc_mode = kDysonIsoPgg, double pgg_rho_cut = 1e-6);
 
 // Unrestricted spin-polarized UKS fused TenXC v7 post-SCF correlation (either spin channel may have 0 occupieds,
 // e.g. 1-electron H / H2+ has noccb_full == 0 and gives exact 0.0 for both ec_dyson and ec_mr_os).
@@ -50,6 +69,26 @@ DysonV7Result ri_v7_corr_uks(const GtoDf& df_j, const double* co_a_full, int noc
                              const double* co_b_full, int noccb_full, int ncore_b, const double* cv_b, int nvirtb,
                              const double* eps_ob_act, const double* eps_vb, const double* points, int npoints,
                              double omega_lo, double omega_hi, double sigma2, const double* omegas,
-                             const double* weights, int nomega, int ozaki_slices = -1);
+                             const double* weights, int nomega, int ozaki_slices = -1, int fxc_mode = kDysonIsoPgg,
+                             double pgg_rho_cut = 1e-6);
+
+// Strict O(N^3), O(N^2)-VRAM AO-LS-THC TenXC v7 post-SCF correlation (RKS & UKS) reusing thc_j built on fit_j:
+//   - Never allocates the O(N^3) B^J_{P, ia} tensor.
+//   - Computes 28-node contour-shifted sigma^2-MR,OS-MP2 = OS(omega_hi) - OS(omega_lo) in O(N_t N_mu^2 (N_o + N_v + N_mu)).
+//   - Forms Pi_0(i*omega) via minimax imaginary-time cosine transform in O(N_tau N_mu^2 (N_o + N_v + N_mu)) (with exact
+//     direct-frequency FP64 path for small nocc_tot <= 4) and evaluates the exact neutral-X Dyson trace.
+DysonV7Result thc_v7_corr(const GtoDf& df_j, const GtoThc& thc_j, const double* co_full, int nocc_full, int ncore,
+                          const double* cv, int nvirt, const double* eps_o_act, const double* eps_v,
+                          const double* points, int npoints, double omega_lo, double omega_hi, double sigma2,
+                          const double* omegas, const double* weights, int nomega, int ozaki_slices = -1,
+                          int fxc_mode = kDysonIsoPgg, double pgg_rho_cut = 1e-6);
+
+DysonV7Result thc_v7_corr_uks(const GtoDf& df_j, const GtoThc& thc_j, const double* co_a_full, int nocca_full,
+                              int ncore_a, const double* cv_a, int nvirta, const double* eps_oa_act,
+                              const double* eps_va, const double* co_b_full, int noccb_full, int ncore_b,
+                              const double* cv_b, int nvirtb, const double* eps_ob_act, const double* eps_vb,
+                              const double* points, int npoints, double omega_lo, double omega_hi, double sigma2,
+                              const double* omegas, const double* weights, int nomega, int ozaki_slices = -1,
+                              int fxc_mode = kDysonIsoPgg, double pgg_rho_cut = 1e-6);
 
 }  // namespace ldft::gto

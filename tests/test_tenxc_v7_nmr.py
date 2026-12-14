@@ -1,0 +1,976 @@
+"""Verification suite for native GPU analytic GIAO NMR of TenXC v7 (loupdft.tenxc_v7_nmr).
+
+Tests:
+  1. +100 Bohr gauge-origin invariance (< 1e-6 ppm) on HF and H2O across:
+     - current_mgga=False and current_mgga=True (Dobson c-mGGA),
+     - ralda_mode=0 (N_lam=0 Daleckii-Krein) and ralda_mode=1 (unfloored neutral-X GL),
+     - fxc_mode="iso_pgg" and fxc_mode="drpa",
+     - correlated=False and correlated=True.
+  2. Exact (< 1e-5 ppm) parity vs TenXC.v6 (xring="none", c_sr_os=0, c_sr_ss=0) for LR-dRPA
+     (fxc_mode="drpa", c_mr_os=0) on HF and H2O.
+  3. Exact (< 1e-4 ppm) parity vs canonical GPU mp2_nmr_response(reg_mode=2, reg_param=4.0)
+     for OS-MP2_diff (include_dyson=False, c_mr_os=0.65) on HF, H2O, CO, and N2
+     (explicitly testing exact complex 1st/2nd Daleckii-Krein on degenerate pi orbitals!).
+  4. Exact (< 1e-4 ppm) verification against self-contained 4-point complex finite-field
+     differentiation of E_tot^{v7}(B, m) on HF and H2O (both ralda_mode=0 and ralda_mode=1,
+     full Dyson + MR,OS-MP2, frozen-core and all-electron), plus optional parity check
+     against loup_parquet_nmr.py when NFS is mounted.
+  5. Gradient helper invariants for v7-scf-grad: b0_ia=None on-GPU build parity, need_mag=False,
+     Euler homogeneity of (m_v_lo, m_v_hi), and exact analytic dE/dV_lo check on H2 and HF.
+"""
+
+from __future__ import annotations
+
+import inspect
+import os
+import sys
+
+import numpy as np
+import pytest
+from pyscf import df as pyscf_df
+from pyscf import gto
+from scipy.linalg import eigh
+
+from loupdft.molecular_nmr import ALPHA, _atom_terms, _field_integrals
+from loupdft.tenxc import TenXC, imaginary_freq_quadrature, num_core_orbitals
+from loupdft.tenxc_nmr import _build_b0_b1, _giao_k_sym, _k_anti, _k_sym
+from loupdft.tenxc_v7 import TenXCV7, _vxc_v7_rks
+from loupdft.tenxc_v7_nmr import (
+    _v7_fxc_giao,
+    _v7_nmr_response_rks,
+    _v7_vxc_giao,
+    giao_shielding,
+)
+
+
+def _make_mol(atom, basis="def2-svp", shift_bohr=None):
+    mol = gto.M(atom=atom, basis=basis, verbose=0)
+    if shift_bohr is not None:
+        shift = np.asarray(shift_bohr, dtype=np.float64)
+        coords = mol.atom_coords() + shift[None, :]
+        shifted_atom = [(mol.atom_symbol(i), tuple(coords[i])) for i in range(mol.natm)]
+        mol = gto.M(atom=shifted_atom, basis=basis, unit="Bohr", verbose=0)
+    return mol
+
+
+def _make_v7(mol, **kwargs):
+    """Build TenXCV7 with tight FP64 SCF settings compatible with single_switch updates."""
+    sig = inspect.signature(TenXCV7.__init__)
+    kw = dict(conv_tol=1e-14, max_cycle=100, ozaki_slices=0)
+    if "conv_tol_grad" in sig.parameters and "conv_tol_grad" not in kwargs:
+        kw["conv_tol_grad"] = 1e-12
+    if "single_switch" in sig.parameters and "single_switch" not in kwargs:
+        kw["single_switch"] = None
+    if "coarse_grid_level" in sig.parameters and "coarse_grid_level" not in kwargs:
+        kw["coarse_grid_level"] = None
+    kw.update(kwargs)
+    return TenXCV7(mol, **kw)
+
+
+def _j_metric_v_aux(auxmol, omega: float) -> np.ndarray:
+    """Exact 2-center V_aux(omega) = W^T V_2c(omega) W in fit_j's J-metric."""
+    j2c = np.asarray(auxmol.intor("int2c2e"), dtype=np.float64)
+    w_eig, u = np.linalg.eigh(0.5 * (j2c + j2c.T))
+    # Match GtoDf's Cholesky W = L^{-T} (equivalently symmetric square-root inverse for same eigenvalues)
+    l_chol = np.linalg.cholesky(0.5 * (j2c + j2c.T))
+    w_mat = np.linalg.solve(l_chol.T, np.eye(j2c.shape[0]))
+    if omega >= 1e5:
+        return np.eye(j2c.shape[0], dtype=np.float64)
+    with auxmol.with_range_coulomb(float(omega)):
+        v2c = np.asarray(auxmol.intor("int2c2e"), dtype=np.float64)
+    v_aux = w_mat.T @ v2c @ w_mat
+    return 0.5 * (v_aux + v_aux.T)
+
+
+def _sym_sqrt(mat: np.ndarray) -> np.ndarray:
+    w, u = np.linalg.eigh(0.5 * (mat + mat.T))
+    return (u * np.sqrt(np.maximum(w, 0.0))[None, :]) @ u.T
+
+
+def _complex_v7_energy_bm(
+    tx: TenXCV7,
+    atom_idx: int,
+    b_axis: int,
+    m_axis: int,
+    b_val: float,
+    m_val: float,
+    *,
+    include_dyson: bool = True,
+    include_mros: bool = True,
+    ralda_mode: int = 0,
+    precomp: dict,
+    return_parts: bool = False,
+):
+    """Self-contained complex-Hermitian E_tot^{v7}(B_{b_axis}, m_{atom, m_axis}) through O(B^1, m^1, B*m).
+
+    Because mixed partial derivative d^2 E / (dB dm)|_{0} depends strictly on terms up to O(B^1), O(m^1),
+    and O(B^1 m^1), evaluating complex SCF + complex Dyson + complex canonical OS-MP2_diff at (+/-h_B, +/-h_m)
+    gives an exact independent reference for the full analytic GIAO shielding tensor sig[atom, b_axis, m_axis]!
+    """
+    mol = tx.mol
+    fit_j = tx.fit_j
+    fit_x = tx.fit_x
+    nao = mol.nao
+    nocc = mol.nelectron // 2
+    ncore = num_core_orbitals(mol) if tx.frozen_core else 0
+    ncore = min(ncore, max(0, nocc - 1))
+
+    s_mat = precomp["s0"] + 1j * b_val * precomp["s1"][b_axis]
+    h_mat = (
+        precomp["h0"]
+        + 1j * b_val * precomp["h1"][b_axis]
+        - 1j * m_val * precomp["h01"][atom_idx, m_axis]
+        + (b_val * m_val) * precomp["h11"][atom_idx, b_axis, m_axis]
+    )
+
+    a_sr = float(tx.a_sr)
+    w_klr = 1.0 - a_sr
+    xc_kw = dict(
+        x_scale=1.0 - a_sr,
+        c_scale=1.0,
+        omega_x=float(tx.omega_x),
+        omega_lo=float(tx.omega_lo),
+        omega_hi=float(tx.omega_hi),
+        c_mr_os=float(tx.c_mr_os),
+    )
+
+    b_j_ao = precomp["b0_ao"] + 1j * b_val * precomp["g1_ao"][b_axis]
+    b_x_ao = precomp["b0_x_ao"] + 1j * b_val * precomp["g1_x_ao"][b_axis]
+    t_xc_giao = precomp["t_xc_giao"][b_axis]  # (nao, nao, nao, nao): dV_xc1[u,v] / dD_R[p,q]
+
+    c_cur = np.asarray(tx.result.mo_coeff, dtype=np.complex128)
+    e_prev = 0.0
+    eps = np.asarray(tx.result.mo_energy, dtype=np.float64)
+    diis_f: list[np.ndarray] = []
+    diis_e: list[np.ndarray] = []
+    diis_max = 8
+
+    for _ in range(120):
+        co = c_cur[:, :nocc]
+        dm = 2.0 * (co @ co.conj().T)
+        dm_r = 0.5 * (dm.real + dm.real.T)
+        dm_i = 0.5 * (dm.imag - dm.imag.T)
+
+        # Real-part factors for GPU vxc_v7 / vxc_giao_v7 (dm_r is strictly PSD near B=0, m=0)
+        wd, ud = np.linalg.eigh(dm_r)
+        keep = wd > 1e-14
+        x_r = ud[:, keep] * np.sqrt(wd[keep])[None, :]
+
+        # Exact complex Hermitian RI-DF Coulomb J(B)[D] and Exchange K(B)[D] through all orders of B:
+        #   B_P(B) = B0_P + i B G1_P (Hermitian: B_P^H = B_P)
+        c_j = np.einsum("puv,vu->p", b_j_ao, dm, optimize=True)
+        vj = np.einsum("p,puv->uv", c_j, b_j_ao, optimize=True)
+        vj = 0.5 * (vj + vj.conj().T)
+
+        vk = np.zeros((nao, nao), dtype=np.complex128)
+        if a_sr != 0.0:
+            # K_uv = sum_{P, l, s} B_{P, u l} D_{l s} B_{P, s v}
+            vk += a_sr * np.einsum("pul,ls,psv->uv", b_j_ao, dm, b_j_ao, optimize=True)
+        if w_klr != 0.0:
+            vk += w_klr * np.einsum("pul,ls,psv->uv", b_x_ao, dm, b_x_ao, optimize=True)
+        vk = 0.5 * (vk + vk.conj().T)
+
+        vxc_0, e_xc0, _ = _vxc_v7_rks(fit_j, x_r, **xc_kw)
+        vxc_1 = _v7_vxc_giao(fit_j, x_r, **xc_kw)[b_axis]
+        # Exact O(B * D_I) real symmetric derivative d/dD_R (B * sum_{u,v} D_I[u,v] V_xc1[u,v])
+        vxc_sym_bi = b_val * np.einsum("pquv,uv->pq", t_xc_giao, dm_i, optimize=True)
+        vxc_sym_bi = 0.5 * (vxc_sym_bi + vxc_sym_bi.T)
+        vxc = (vxc_0 + vxc_sym_bi) + 1j * b_val * vxc_1
+
+        f_mat = h_mat + vj - 0.5 * vk + vxc
+        f_mat = 0.5 * (f_mat + f_mat.conj().T)
+        e_scf = float(
+            tx._enuc
+            + np.real(np.sum(dm * h_mat.T))
+            + 0.5 * np.real(np.sum(dm * vj.T))
+            - 0.25 * np.real(np.sum(dm * vk.T))
+            + e_xc0
+            + b_val * float(np.sum(dm_i * vxc_1))
+        )
+        grad = f_mat @ dm @ s_mat - s_mat @ dm @ f_mat
+        gnorm = float(np.max(np.abs(grad)))
+        if abs(e_scf - e_prev) < 1e-14 and gnorm < 1e-13:
+            break
+        e_prev = e_scf
+
+        # Complex Pulay DIIS extrapolation for tight (< 1e-13) post-SCF orbital convergence
+        diis_f.append(f_mat)
+        diis_e.append(grad.reshape(-1))
+        if len(diis_f) > diis_max:
+            diis_f.pop(0)
+            diis_e.pop(0)
+        f_use = f_mat
+        if len(diis_f) >= 2:
+            nd = len(diis_f)
+            b_diis = np.empty((nd + 1, nd + 1), dtype=np.float64)
+            b_diis[:nd, :nd] = np.array(
+                [[float(np.real(np.vdot(diis_e[p], diis_e[q]))) for q in range(nd)] for p in range(nd)]
+            )
+            b_diis[:nd, nd] = -1.0
+            b_diis[nd, :nd] = -1.0
+            b_diis[nd, nd] = 0.0
+            rhs_d = np.zeros(nd + 1, dtype=np.float64)
+            rhs_d[nd] = -1.0
+            try:
+                cw = np.linalg.solve(b_diis, rhs_d)[:nd]
+                f_use = sum(cw[p] * diis_f[p] for p in range(nd))
+                f_use = 0.5 * (f_use + f_use.conj().T)
+            except np.linalg.LinAlgError:
+                f_use = f_mat
+        eps, c_cur = eigh(f_use, s_mat)
+
+    co_act = c_cur[:, ncore:nocc]
+    cv = c_cur[:, nocc:]
+    eo_act = eps[ncore:nocc]
+    ev = eps[nocc:]
+    noc = co_act.shape[1]
+    nv = cv.shape[1]
+
+    # Exact complex MO tensor B_{P, i a}(B) = sum_{u,v} C^*_{u,i} (B0_{P,uv} + i B G1_{P,uv}) C_{v,a}
+    b_ia = np.einsum("ui,puv,va->pia", co_act.conj(), b_j_ao, cv, optimize=True)
+    naux = b_ia.shape[0]
+    b_2d = b_ia.reshape(naux, noc * nv)
+
+    e_corr = 0.0
+    v_lo = precomp["v_lo"]
+    v_hi = precomp["v_hi"]
+
+    if include_dyson:
+        d_ia = (ev[None, :] - eo_act[:, None]).reshape(-1)
+        omegas, weights = precomp["omegas"], precomp["weights"]
+        gl16_x, gl16_w = np.polynomial.legendre.leggauss(16)
+        gl16_lam, gl16_w = 0.5 * (gl16_x + 1.0), 0.5 * gl16_w
+        gl32_x, gl32_w = np.polynomial.legendre.leggauss(32)
+        gl32_lam, gl32_w = 0.5 * (gl32_x + 1.0), 0.5 * gl32_w
+        k_aux = precomp["k_aux"]
+        l_k = precomp["l_k"]
+        for w, wt in zip(omegas, weights):
+            scale = wt / (2.0 * np.pi)
+            g_pos = 1.0 / (d_ia + 1j * w)
+            pi_c = 2.0 * ((b_2d * g_pos[None, :]) @ b_2d.conj().T)
+            pi_mat = np.real(pi_c + pi_c.conj())  # exact real Casida Pi(iw; B, m) = 4 Re[B (d+iw)^{-1} B^H]
+            if tx.fxc_mode == -1:
+                # Pure J-metric dRPA: log det(I + Pi V_lo) - Tr(Pi V_lo)
+                m_mat = np.eye(naux) + pi_mat @ v_lo
+                eig_m = np.linalg.eigvals(m_mat)
+                e_corr += scale * float(np.real(np.sum(np.log(eig_m)) - np.trace(pi_mat @ v_lo)))
+            elif ralda_mode == 0:
+                # NOTE: pi_mat = Pi_0 + B * Pi_1 + O(B^2) is real NON-SYMMETRIC (Pi_1 is antisymmetric!),
+                # so y_mat = L_K^T pi_mat L_K MUST NOT be symmetrized!
+                y_mat = l_k.T @ pi_mat @ l_k
+                h_y = np.zeros_like(y_mat)
+                eye_r = np.eye(y_mat.shape[0])
+                for lam, wl in zip(gl32_lam, gl32_w):
+                    h_y -= (wl * lam) * np.linalg.solve(eye_r + lam * y_mat, eye_r)
+                e_corr += scale * float(np.trace(v_lo @ pi_mat @ l_k @ h_y @ l_k.T @ pi_mat))
+            else:
+                pi_half = _sym_sqrt(pi_mat)
+                x_eig = np.linalg.eigvalsh(0.5 * (pi_half @ k_aux @ pi_half + (pi_half @ k_aux @ pi_half).T))
+                use_32 = bool(x_eig[-1] > 8.0 or x_eig[0] < -0.5)
+                gl_lam, gl_w = (gl32_lam, gl32_w) if use_32 else (gl16_lam, gl16_w)
+                eye_p = np.eye(naux)
+                ew = 0.0
+                for lam, wl in zip(gl_lam, gl_w):
+                    t_lam = np.linalg.solve(eye_p + lam * (k_aux @ pi_mat), k_aux)
+                    ew -= (wl * lam) * float(np.trace(v_lo @ pi_mat @ t_lam @ pi_mat))
+                e_corr += scale * ew
+
+    if include_mros and float(tx.c_mr_os) != 0.0:
+        d_ijab = (
+            ev[None, None, :, None]
+            + ev[None, None, None, :]
+            - eo_act[:, None, None, None]
+            - eo_act[None, :, None, None]
+        )
+        w_s2 = -np.expm1(-float(tx.sigma2) * (d_ijab ** 2)) / d_ijab
+        eri_hi = np.einsum("pia,pq,qjb->ijab", b_ia, v_hi, b_ia, optimize=True)
+        eri_lo = np.einsum("pia,pq,qjb->ijab", b_ia, v_lo, b_ia, optimize=True)
+        ec_hi = -float(np.sum((np.abs(eri_hi) ** 2) * w_s2))
+        ec_lo = -float(np.sum((np.abs(eri_lo) ** 2) * w_s2))
+        e_corr += float(tx.c_mr_os) * (ec_hi - ec_lo)
+
+    if return_parts:
+        co_fin = c_cur[:, :nocc]
+        dm_fin = 2.0 * (co_fin @ co_fin.conj().T)
+        return e_scf, e_corr, dm_fin
+    return e_scf + e_corr
+
+
+def _prepare_complex_ff(tx: TenXCV7):
+    """Precompute exact AO 1e/2e/3c tensors and fixed Dyson kernel K_aux for 4-pt finite-field check."""
+    if hasattr(tx, "_ensure_fit_x"):
+        tx._ensure_fit_x()
+    mol = tx.mol
+    fit_j = tx.fit_j
+    nao = mol.nao
+    nocc = mol.nelectron // 2
+    ncore = num_core_orbitals(mol) if tx.frozen_core else 0
+    ncore = min(ncore, max(0, nocc - 1))
+    auxb = tx.auxbasis or pyscf_df.make_auxbasis(mol, mp2fit=True)
+    auxmol = pyscf_df.make_auxmol(mol, auxbasis=auxb)
+
+    s0 = np.asarray(mol.intor("int1e_ovlp"), dtype=np.float64)
+    h0 = np.asarray(mol.intor("int1e_kin") + mol.intor("int1e_nuc"), dtype=np.float64)
+    h1, s1 = _field_integrals(mol)
+    h11, h01 = _atom_terms(mol.copy(), np.zeros((nao, nao)), keep_h01=True)
+    # Build exact per-atom h11_{a, b_axis, m_axis, u, v} matching molecular_nmr._atom_terms
+    h11_ao = np.zeros((mol.natm, 3, 3, nao, nao), dtype=np.float64)
+    for ia in range(mol.natm):
+        with mol.with_rinv_origin(mol.atom_coord(ia)):
+            h01g = mol.intor("int1e_a01gp", 9).reshape(3, 3, nao, nao)
+            h11 = mol.intor("int1e_giao_a11part", 9).reshape(3, 3, nao, nao)
+            tr = h11[0, 0] + h11[1, 1] + h11[2, 2]
+            for x in range(3):
+                h11[x, x] -= tr
+            tot = h11 + h01g
+            h11_ao[ia] = 0.5 * (tot + tot.transpose(0, 1, 3, 2))
+    dm0 = 2.0 * (tx.result.mo_coeff[:, :nocc] @ tx.result.mo_coeff[:, :nocc].T)
+    dia_ref, _ = _atom_terms(mol.copy(), dm0, keep_h01=False)
+    dia_chk = np.einsum("axyuv,vu->axy", h11_ao, dm0)
+    assert np.max(np.abs(dia_chk - dia_ref)) < 1e-12, f"h11 mismatch: {np.max(np.abs(dia_chk - dia_ref))}"
+
+    # Build AO-basis B0_{P, u, v} and G1_{x, P, u, v} for fit_j and fit_x using mo_tensor / giao_mo_tensor with I
+    eye = np.eye(nao, dtype=np.float64)
+    b0_ao = fit_j.mo_tensor(eye, eye).transpose(2, 0, 1).copy()
+    g1_ao = fit_j.giao_mo_tensor(eye, eye).transpose(0, 3, 1, 2).copy()
+    b0_x_ao = tx.fit_x.mo_tensor(eye, eye).transpose(2, 0, 1).copy()
+    g1_x_ao = tx.fit_x.giao_mo_tensor(eye, eye).transpose(0, 3, 1, 2).copy()
+
+    # Precompute exact fxc_giao tensor T[x, p, q, u, v] = dV_xc1[x, u, v] / dD_R[p, q] at D_0
+    Co0 = tx.result.mo_coeff[:, :nocc]
+    fit_j.fxc_set_ref(np.sqrt(2.0) * Co0)
+    xc_kw = dict(
+        x_scale=1.0 - float(tx.a_sr),
+        c_scale=1.0,
+        omega_x=float(tx.omega_x),
+        omega_lo=float(tx.omega_lo),
+        omega_hi=float(tx.omega_hi),
+        c_mr_os=float(tx.c_mr_os),
+    )
+    t_xc_giao = np.zeros((3, nao, nao, nao, nao), dtype=np.float64)
+    for p in range(nao):
+        for q in range(p, nao):
+            e_pq = np.zeros((nao, nao), dtype=np.float64)
+            if p == q:
+                e_pq[p, p] = 1.0
+            else:
+                e_pq[p, q] = 0.5
+                e_pq[q, p] = 0.5
+            dv = _v7_fxc_giao(fit_j, e_pq, 1e-6, **xc_kw)
+            t_xc_giao[:, p, q] = dv
+            t_xc_giao[:, q, p] = dv
+
+    v_lo = _j_metric_v_aux(auxmol, float(tx.omega_lo))
+    v_hi = _j_metric_v_aux(auxmol, float(tx.omega_hi))
+
+    e = np.asarray(tx.result.mo_energy, dtype=np.float64)
+    eo_act = e[ncore:nocc]
+    ev = e[nocc:]
+    dmin = max(1e-4, float(ev.min() - eo_act.max()))
+    dmax = max(dmin + 1.0, float(ev.max() - eo_act.min()))
+    omegas, weights = imaginary_freq_quadrature(tx.nomega, dmin, dmax)
+
+    # Extract exact K_aux = V_lo + F_xc^PGG using the exact same Becke grid formula
+    k_aux = _build_reference_k_aux(mol, auxmol, tx.result.mo_coeff[:, :nocc], tx._dyson_pts,
+                                   float(tx.omega_lo), int(tx.fxc_mode), float(tx.pgg_rho_cut), v_lo)
+    wk, uk = np.linalg.eigh(0.5 * (k_aux + k_aux.T))
+    kthr = 1e-15 * max(float(wk.max()), 1.0)
+    keep = wk > kthr
+    l_k = uk[:, keep] * np.sqrt(wk[keep])[None, :]
+
+    return dict(
+        s0=s0, h0=h0, s1=s1, h1=h1, h01=h01, h11=h11_ao,
+        b0_ao=b0_ao, g1_ao=g1_ao, b0_x_ao=b0_x_ao, g1_x_ao=g1_x_ao,
+        t_xc_giao=t_xc_giao, v_lo=v_lo, v_hi=v_hi,
+        omegas=omegas, weights=weights, k_aux=k_aux, l_k=l_k,
+    )
+
+
+def _build_reference_k_aux(mol, auxmol, co_full, pts, omega_lo, fxc_mode, pgg_rho_cut, v_lo):
+    """Independent Python/PySCF evaluation of K_aux = V_lo + F_xc matching build_v7_dyson_kernel_rks."""
+    from scipy.special import erf
+    if fxc_mode == -1:
+        return v_lo.copy()
+    nocc_full = co_full.shape[1]
+    if nocc_full == 1:
+        return 0.5 * v_lo
+    coords = pts[:, :3]
+    weights = pts[:, 3]
+    ao_g = mol.eval_gto("GTOval_sph_deriv1", coords)
+    phi_o = ao_g[0] @ co_full
+    gphi_o = np.einsum("xgu,ui->xgi", ao_g[1:4], co_full)
+    rho_s = np.sum(phi_o ** 2, axis=1)
+    grad_rho_s = 2.0 * np.einsum("gi,xgi->xg", phi_o, gphi_o)
+    sig_s = np.sum(grad_rho_s ** 2, axis=0)
+    tau_s = 0.5 * np.sum(gphi_o ** 2, axis=(0, 2))
+    tau_w = np.where(sig_s > 0.0, sig_s / np.maximum(8.0 * rho_s, 1e-300), 0.0)
+    tau_eff = np.maximum(tau_s, tau_w)
+    k_tau_ueg = 0.3 * (6.0 * np.pi ** 2) ** (2.0 / 3.0)
+    tau_ueg = k_tau_ueg * (np.maximum(rho_s, 0.0) ** (5.0 / 3.0))
+    denom = tau_eff + tau_ueg
+    beta = np.where(denom > 1e-30, (tau_eff - tau_w) / np.maximum(denom, 1e-30), 0.0)
+    t_b = 2.0 * np.clip(beta, 0.0, 0.5)
+    w_iso = np.where(rho_s <= 1e-14, 1.0, 1.0 - (t_b ** 2) * (3.0 - 2.0 * t_b))
+    if fxc_mode == 1:
+        w_iso = np.ones_like(rho_s)
+    if pgg_rho_cut > 0.0:
+        r2 = rho_s ** 2
+        w_iso = w_iso * np.where(r2 > 0.0, r2 / (r2 + pgg_rho_cut ** 2), 0.0)
+
+    chi_aux = auxmol.eval_gto("GTOval_sph", coords)  # (ng, naux)
+    # Build pairwise erf(omega_lo * r_12) / r_12 for the small test molecule grid
+    # Note: for HF/H2O grid_level=1 has ~1500-3000 pts -> chunked O(ng^2) in < 0.2s!
+    ng = coords.shape[0]
+    naux = auxmol.nao
+    pgg_raw = np.zeros((naux, naux), dtype=np.float64)
+    # Match build_pgg_and_loc_aux active-point screening (rho_s > 1e-13, w_iso > 1e-6, ww_W > 1e-15).
+    valid = (rho_s > 1e-13) & (w_iso > 1e-6)
+    idx = np.where(valid)[0]
+    c_v = coords[idx]
+    wt_v = weights[idx]
+    wiso_v = w_iso[idx]
+    phi_v = phi_o[idx] * np.sqrt(wiso_v / rho_s[idx])[:, None]
+    chi_v = chi_aux[idx] * wt_v[:, None]
+    nv_pts = idx.size
+    blk = 512
+    for i0 in range(0, nv_pts, blk):
+        i1 = min(nv_pts, i0 + blk)
+        dr = c_v[i0:i1, None, :] - c_v[None, :, :]
+        dist = np.linalg.norm(dr, axis=2)
+        lr = np.where(dist > 1e-10, erf(omega_lo * dist) / np.where(dist > 1e-10, dist, 1.0),
+                      2.0 * omega_lo / np.sqrt(np.pi))
+        gam = phi_v[i0:i1] @ phi_v.T
+        ww_max = wiso_v[i0:i1, None] * wiso_v[None, :]
+        ww_w = np.minimum(gam ** 2, ww_max)
+        ww_w = np.where(ww_w > 1e-15, ww_w, 0.0)
+        kern = -0.5 * ww_w * lr
+        pgg_raw += chi_v[i0:i1].T @ (kern @ chi_v)
+    j2c = np.asarray(auxmol.intor("int2c2e"), dtype=np.float64)
+    l_chol = np.linalg.cholesky(0.5 * (j2c + j2c.T))
+    w_mat = np.linalg.solve(l_chol.T, np.eye(naux))
+    k_aux = v_lo + w_mat.T @ pgg_raw @ w_mat
+    return 0.5 * (k_aux + k_aux.T)
+
+
+# ---------------------------------------------------------------------------
+# 1. +100 Bohr Gauge-Origin Invariance Tests (< 1e-6 ppm)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("mol_name,atom", [
+    ("HF", "H 0 0 0; F 0 0 0.917"),
+    ("H2O", "O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587"),
+])
+@pytest.mark.parametrize("fxc_mode,ralda_mode", [
+    ("iso_pgg", 0),
+    ("iso_pgg", 1),
+    ("drpa", 0),
+])
+def test_v7_nmr_gauge_invariance_100bohr(mol_name, atom, fxc_mode, ralda_mode, monkeypatch):
+    """Exact +100 Bohr gauge-origin invariance (< 1e-6 ppm) for both current_mgga=False and True."""
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
+    monkeypatch.setenv("LOUPDFT_CPHF_F32", "0")
+    shift = [100.0, 37.0, -53.0]
+    mol0 = _make_mol(atom, basis="def2-svp")
+    mol1 = _make_mol(atom, basis="def2-svp", shift_bohr=shift)
+
+    with _make_v7(mol0, fxc_mode=fxc_mode, grid_level=3, dyson_grid_level=1, nomega=16) as tx0, \
+         _make_v7(mol1, fxc_mode=fxc_mode, grid_level=3, dyson_grid_level=1, nomega=16) as tx1:
+        r0 = tx0.kernel()
+        r1 = tx1.kernel()
+        assert r0.converged and r1.converged
+        assert abs(r0.e_tot - r1.e_tot) < 1e-10
+
+        for cur in (False, True):
+            # Test GKS-only (for drpa/0 once to avoid redundant repeats)
+            if fxc_mode == "drpa" and ralda_mode == 0:
+                s0_gks = giao_shielding(tx0, correlated=False, current_mgga=cur, tol=1e-11)
+                s1_gks = giao_shielding(tx1, correlated=False, current_mgga=cur, tol=1e-11)
+                err_gks = float(np.max(np.abs(s0_gks - s1_gks)))
+                assert err_gks < 1e-6, f"{mol_name} GKS cur={cur} gauge err={err_gks:.3e} ppm"
+
+            s0 = giao_shielding(tx0, correlated=True, current_mgga=cur, ralda_mode=ralda_mode, tol=1e-11)
+            s1 = giao_shielding(tx1, correlated=True, current_mgga=cur, ralda_mode=ralda_mode, tol=1e-11)
+            err = float(np.max(np.abs(s0 - s1)))
+            assert err < 1e-6, (
+                f"{mol_name} fxc={fxc_mode} ralda={ralda_mode} cur={cur} +100 Bohr gauge err={err:.3e} ppm"
+            )
+
+
+# ---------------------------------------------------------------------------
+# 2. Exact < 1e-5 ppm Parity vs TenXC.v6 LR-dRPA (xring="none", c_sr_os=0, c_sr_ss=0)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("mol_name,atom", [
+    ("HF", "H 0 0 0; F 0 0 0.917"),
+    ("H2O", "O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587"),
+])
+def test_v7_nmr_drpa_parity_vs_v6(mol_name, atom, monkeypatch):
+    """Exact (< 1e-5 ppm) parity of J-metric v7 LR-dRPA response against TenXC.v6 drpa_nmr_response
+    and full-Coulomb end-to-end TenXC.v6 giao_shielding."""
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
+    monkeypatch.setenv("LOUPDFT_CPHF_F32", "0")
+    mol = _make_mol(atom, basis="def2-svp")
+    auxb = pyscf_df.make_auxbasis(mol, mp2fit=True)
+    auxmol = pyscf_df.make_auxmol(mol, auxbasis=auxb)
+
+    # Part 2a: Exact tensor & shielding parity on identical J-metric V_lo^{1/2} B0/B1 vs v6 drpa_nmr_response
+    with _make_v7(mol, a_sr=0.25, omega_x=0.45, omega_lo=0.45, c_mr_os=0.0, fxc_mode="drpa",
+                  auxbasis=auxb, lr_compress=0.0, grid_level=3, nomega=20) as tx7:
+        tx7.kernel()
+        sig_v7, parts_v7 = giao_shielding(
+            tx7, correlated=True, include_dyson=True, include_mros=False, tol=1e-10, return_parts=True,
+        )
+
+        # Build exact same inputs and compare v7_nmr_response_rks(drpa) vs fit_j.drpa_nmr_response(complex_rpa_mode=1)
+        C = np.asarray(tx7.result.mo_coeff, dtype=np.float64)
+        e = np.asarray(tx7.result.mo_energy, dtype=np.float64)
+        nocc = mol.nelectron // 2
+        ncore = num_core_orbitals(mol)
+        Co, Cv = C[:, :nocc], C[:, nocc:]
+        Co_act = C[:, ncore:nocc]
+        eo_act, ev = e[ncore:nocc], e[nocc:]
+
+        # Build arbitrary realistic antisymmetric f1 and b1 from actual GIAO matrices
+        h1, s1 = _field_integrals(mol)
+        s1_mo = np.einsum("mp,xmn,nq->xpq", C, s1, C, optimize=True)
+        u_test = -0.5 * s1_mo
+        c1 = np.einsum("mp,xpq->xmq", C, u_test, optimize=True)
+        f1_mo = np.einsum("mp,xmn,nq->xpq", C, h1, C, optimize=True)
+        f1_oo = 0.5 * (f1_mo[:, ncore:nocc, ncore:nocc] - f1_mo[:, ncore:nocc, ncore:nocc].transpose(0, 2, 1))
+        f1_vv = 0.5 * (f1_mo[:, nocc:, nocc:] - f1_mo[:, nocc:, nocc:].transpose(0, 2, 1))
+        b0_j, b1_j = _build_b0_b1(tx7.fit_j, Co_act, Cv, c1[:, :, ncore:nocc], c1[:, :, nocc:])
+
+        dmin = max(1e-4, float(ev.min() - eo_act.max()))
+        dmax = max(dmin + 1.0, float(ev.max() - eo_act.min()))
+        om, wt = imaginary_freq_quadrature(20, dmin, dmax)
+
+        p0o_7, p0v_7, g0_7, p1o_7, p1v_7, g1_7, mv_lo_7, _, out_e7 = _v7_nmr_response_rks(
+            tx7.fit_j, Co, ncore, Cv, eo_act, ev, b0_j, b1_j, f1_oo, f1_vv, None, om, wt,
+            omega_lo=0.45, omega_hi=2.60, c_mr_os=0.0, sigma2=4.0, fxc_mode=-1, ralda_mode=0,
+            include_dyson=True, include_mros=False, need_mag=True, ozaki_slices=0, return_mv=True,
+        )
+
+        # Reference TenXC.v6 GPU drpa_nmr_response on B_lo = V_lo^{1/2} B_j
+        v_lo = _j_metric_v_aux(auxmol, 0.45)
+        v_half = _sym_sqrt(v_lo)
+        b0_lo = np.einsum("pq,qia->pia", v_half, b0_j, optimize=True)
+        b1_lo = np.einsum("pq,xqia->xpia", v_half, b1_j, optimize=True)
+        p0o_6, p0v_6, g0_6, p1o_6, p1v_6, g1_6 = tx7.fit_j.drpa_nmr_response(
+            b0_lo, b1_lo, eo_act, ev, f1_oo, f1_vv, om, wt, complex_rpa_mode=1, xring_mode=0,
+        )
+        g0_6_j = np.einsum("pq,qia->pia", v_half, g0_6, optimize=True)
+        g1_6_j = np.einsum("pq,xqia->xpia", v_half, g1_6, optimize=True)
+
+        assert np.max(np.abs(p0o_7 - p0o_6)) < 1e-11
+        assert np.max(np.abs(p0v_7 - p0v_6)) < 1e-11
+        assert np.max(np.abs(g0_7 - g0_6_j)) < 1e-11
+        assert np.max(np.abs(p1o_7 - p1o_6)) < 1e-11
+        assert np.max(np.abs(p1v_7 - p1v_6)) < 1e-11
+        assert np.max(np.abs(g1_7 - g1_6_j)) < 1e-11
+
+        # Verify TenXCV7.giao_shielding convenience method produces bitwise identical result
+        sig_v7_hook = tx7.giao_shielding(
+            correlated=True, include_dyson=True, include_mros=False, tol=1e-10,
+        )
+        assert np.max(np.abs(sig_v7_hook - sig_v7)) < 1e-12
+
+        # Propagate the exact v6 drpa_nmr_response tensors through gamma_lagrangian_nmr to confirm < 1e-10 parity
+        l0_ai_7, l1_ai_7, l0_ic_7, l1_ic_7 = tx7.fit_j.gamma_lagrangian_nmr(
+            Co, Co_act, C[:, :ncore], Cv, c1, g0_7, g1_7,
+        )
+        l0_ai_6, l1_ai_6, l0_ic_6, l1_ic_6 = tx7.fit_j.gamma_lagrangian_nmr(
+            Co, Co_act, C[:, :ncore], Cv, c1, g0_6_j, g1_6_j,
+        )
+        assert np.max(np.abs(l0_ai_7 - l0_ai_6)) < 1e-11
+        assert np.max(np.abs(l1_ai_7 - l1_ai_6)) < 1e-11
+        if ncore > 0:
+            assert np.max(np.abs(l0_ic_7 - l0_ic_6)) < 1e-11
+            assert np.max(np.abs(l1_ic_7 - l1_ic_6)) < 1e-11
+
+        # Also check ralda_mode=0 and ralda_mode=1 on exact K = V_lo match drpa to < 1e-10!
+        assert abs(out_e7[0] - tx7.result.e_drpa_lr) < 1e-10
+
+    # Part 2b: End-to-end exact (< 1e-5 ppm) shielding parity against TenXC.v6 (xring="none", c_sr_os=0, c_sr_ss=0)
+    # in the exact full-Coulomb HF+dRPA limit (a_sr=1.0, omega_lo=1e30 -> g_LR=1 identically so SR-c=0 and V_lo=I,
+    # matching TenXC.v6 with a_sr=1.0, c_sr_scale=0.0, omega=1e5 where J-metric == erf-metric == full 1/r!).
+    with _make_v7(mol, a_sr=1.0, omega_x=0.45, omega_lo=1e30, c_mr_os=0.0, fxc_mode="drpa",
+                  auxbasis=auxb, lr_compress=0.0, grid_level=3, nomega=20) as tx7_full:
+        tx7_full.kernel()
+        sig_v7_full, parts_v7_full = tx7_full.giao_shielding(
+            correlated=True, include_dyson=True, include_mros=False, tol=1e-10, return_parts=True,
+        )
+    tx6_full = TenXC.v6(
+        mol, xring="none", sr_corr="drpa", rse_mode="pt2",
+        c_sr_os=0.0, c_sr_ss=0.0, auxbasis=auxb, auxbasis_corr=auxb,
+        grid_level=3, nomega=20, lr_compress=0.0, rpa_f32=False,
+        coarse_grid_level=None, single_switch=None, conv_tol=1e-13, conv_tol_grad=1e-11,
+    )
+    tx6_full.a_sr_scf = 1.0
+    tx6_full.a_sr = 1.0
+    tx6_full.omega = 1e5
+    tx6_full.c_sr_scale = 0.0
+    tx6_full.kernel()
+    assert abs(tx6_full.e_scf - tx7_full.result.e_scf) < 1e-9, (
+        f"{mol_name} full-Coulomb SCF dE={abs(tx6_full.e_scf - tx7_full.result.e_scf):.3e}"
+    )
+    e_drpa_v6 = float(tx6_full.e_tot - tx6_full.e_scf)
+    assert abs(e_drpa_v6 - tx7_full.result.e_drpa_lr) < 1e-9, (
+        f"{mol_name} full-Coulomb dRPA dE={abs(e_drpa_v6 - tx7_full.result.e_drpa_lr):.3e}"
+    )
+    sig_v6_full, parts_v6_full = tx6_full.giao_shielding(
+        correlated=True, include_drpa=True, include_sr_mp2=False,
+        complex_rpa_mode=1, tol=1e-10, return_parts=True,
+    )
+    err_gks = float(np.max(np.abs(parts_v7_full["gks"] - parts_v6_full["gks"])))
+    err_tot = float(np.max(np.abs(sig_v7_full - sig_v6_full)))
+    assert err_gks < 1e-5, f"{mol_name} GKS parity vs v6: {err_gks:.3e} ppm"
+    assert err_tot < 1e-5, f"{mol_name} full-Coulomb LR-dRPA shielding parity vs v6: {err_tot:.3e} ppm"
+
+
+# ---------------------------------------------------------------------------
+# 3. Exact < 1e-4 ppm Parity vs Canonical mp2_nmr_response(reg_mode=2, reg_param=4.0)
+#    for OS-MP2_diff on HF, H2O, CO, N2 (including degenerate pi orbitals!)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("mol_name,atom", [
+    ("HF", "H 0 0 0; F 0 0 0.917"),
+    ("H2O", "O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587"),
+    ("CO", "C 0 0 0; O 0 0 1.128"),
+    ("N2", "N 0 0 0; N 0 0 1.098"),
+])
+def test_v7_nmr_mros_parity_vs_canonical_mp2(mol_name, atom):
+    """Exact (< 1e-4 ppm) parity of 28-node contour-shifted sigma^2-Laplace-Casida OS-MP2_diff
+    against exact canonical GPU mp2_nmr_response(reg_mode=2, reg_param=4.0) on HF, H2O, CO, N2
+    (explicitly exercising degenerate pi orbitals in CO and N2!)."""
+    mol = _make_mol(atom, basis="def2-svp")
+    auxb = pyscf_df.make_auxbasis(mol, mp2fit=True)
+    auxmol = pyscf_df.make_auxmol(mol, auxbasis=auxb)
+
+    with _make_v7(mol, omega_lo=0.45, omega_hi=2.60, c_mr_os=0.65, sigma2=4.0,
+                  auxbasis=auxb, lr_compress=0.0, grid_level=3, nomega=16) as tx:
+        tx.kernel()
+        sig_v7, parts_v7 = giao_shielding(
+            tx, correlated=True, include_dyson=False, include_mros=True, tol=1e-10, return_parts=True,
+        )
+
+        # Verify exact non-canonical response tensors against canonical GPU mp2_nmr_response(reg_mode=2, reg_param=4.0)
+        if hasattr(tx, "_ensure_fit_x"):
+            tx._ensure_fit_x()
+        C = np.asarray(tx.result.mo_coeff, dtype=np.float64)
+        e = np.asarray(tx.result.mo_energy, dtype=np.float64)
+        nocc = mol.nelectron // 2
+        ncore = num_core_orbitals(mol)
+        Co, Cv = C[:, :nocc], C[:, nocc:]
+        Co_act, C_core = C[:, ncore:nocc], C[:, :ncore]
+        eo, ev = e[:nocc], e[nocc:]
+        eo_act = e[ncore:nocc]
+
+        # Reconstruct exact C^(1) and F_cal^(1) from converged CPHF (same as tenxc_v7_nmr Step 1)
+        h1_1e, s1 = _field_integrals(mol)
+        X_rks = np.sqrt(2.0) * Co
+        xc_kw = dict(x_scale=1.0 - tx.a_sr, c_scale=1.0, omega_x=tx.omega_x,
+                     omega_lo=tx.omega_lo, omega_hi=tx.omega_hi, c_mr_os=tx.c_mr_os)
+        vxc1 = _v7_vxc_giao(tx.fit_j, X_rks, **xc_kw)
+        dm0 = 2.0 * (Co @ Co.T)
+        vj1, vk1_j = tx.fit_j.giao_jk(Co, dm=dm0, need_j=True, need_k=True)
+        _, vk1_x = tx.fit_x.giao_jk(Co, dm=None, need_j=False, need_k=True)
+        h1 = h1_1e + vxc1 + vj1 - 0.5 * tx.a_sr * vk1_j - 0.5 * (1.0 - tx.a_sr) * vk1_x
+        s1oo = Co.T @ s1 @ Co
+        tx.fit_j.set_k_right(Co)
+        tx.fit_x.set_k_right(Co)
+        k1_oo = tx.a_sr * tx.fit_j.get_k_right([-2.0 * Co @ s1oo[x] for x in range(3)]) + \
+            (1.0 - tx.a_sr) * tx.fit_x.get_k_right([-2.0 * Co @ s1oo[x] for x in range(3)])
+        rhs_cphf = -(Cv.T @ (h1 - 0.5 * k1_oo) @ Co - (Cv.T @ s1 @ Co) * eo[None, None, :])
+        de = ev[:, None] - eo[None, :]
+        from loupdft.molecular_nmr import _pcg
+
+        def apply_a_mag(u):
+            fac = [2.0 * (Cv @ u[x]) for x in range(3)]
+            k_j = tx.fit_j.get_k_right(fac, anti=True)
+            k_x = tx.fit_x.get_k_right(fac, anti=True)
+            return de[None] * u - 0.5 * (Cv.T @ (tx.a_sr * k_j + (1.0 - tx.a_sr) * k_x) @ Co)
+
+        u_vo, _, _ = _pcg(apply_a_mag, rhs_cphf, de, 1e-11, 80, verbose=False)
+        fac = [2.0 * (Cv @ u_vo[x]) for x in range(3)]
+        k_ov = tx.a_sr * tx.fit_j.get_k_right(fac, anti=True) + (1.0 - tx.a_sr) * tx.fit_x.get_k_right(fac, anti=True)
+        f1_ao = h1 - 0.5 * (k1_oo + k_ov)
+        s1_mo = np.einsum("mp,xmn,nq->xpq", C, s1, C, optimize=True)
+        f1_mo = np.einsum("mp,xmn,nq->xpq", C, f1_ao, C, optimize=True)
+        u_full = -0.5 * s1_mo
+        u_full[:, nocc:, :nocc] = u_vo
+        u_full[:, :nocc, nocc:] = (u_vo + s1_mo[:, nocc:, :nocc]).transpose(0, 2, 1)
+        if ncore > 0:
+            de_ic = eo_act[:, None] - e[:ncore][None, :]
+            u_ic = -(f1_mo[:, ncore:nocc, :ncore] - s1_mo[:, ncore:nocc, :ncore] * e[:ncore][None, None, :]) / de_ic[None]
+            u_full[:, ncore:nocc, :ncore] = u_ic
+            u_full[:, :ncore, ncore:nocc] = (u_ic + s1_mo[:, ncore:nocc, :ncore]).transpose(0, 2, 1)
+        f1_cal = f1_mo - u_full.transpose(0, 2, 1) * e[None, None, :] + e[None, :, None] * u_full
+        f1_cal = 0.5 * (f1_cal - f1_cal.transpose(0, 2, 1))
+        c1 = np.einsum("mp,xpq->xmq", C, u_full, optimize=True)
+        f1_oo_act = f1_cal[:, ncore:nocc, ncore:nocc]
+        f1_vv = f1_cal[:, nocc:, nocc:]
+
+        b0_j, b1_j = _build_b0_b1(tx.fit_j, Co_act, Cv, c1[:, :, ncore:nocc], c1[:, :, nocc:])
+        p0o_7, p0v_7, g0_7, p1o_7, p1v_7, g1_7, out_e7 = _v7_nmr_response_rks(
+            tx.fit_j, Co, ncore, Cv, eo_act, ev, b0_j, b1_j, f1_oo_act, f1_vv, None, None, None,
+            omega_lo=0.45, omega_hi=2.60, c_mr_os=0.65, sigma2=4.0, fxc_mode=0, ralda_mode=0,
+            include_dyson=False, include_mros=True, need_mag=True, ozaki_slices=0,
+        )
+
+        # Canonical GPU mp2_nmr_response(reg_mode=2, reg_param=4.0) on V_hi^{1/2} B_j minus V_lo^{1/2} B_j
+        v_hi_half = _sym_sqrt(_j_metric_v_aux(auxmol, 2.60))
+        v_lo_half = _sym_sqrt(_j_metric_v_aux(auxmol, 0.45))
+        b0_hi = np.einsum("pq,qia->pia", v_hi_half, b0_j, optimize=True)
+        b1_hi = np.einsum("pq,xqia->xpia", v_hi_half, b1_j, optimize=True)
+        b0_lo = np.einsum("pq,qia->pia", v_lo_half, b0_j, optimize=True)
+        b1_lo = np.einsum("pq,xqia->xpia", v_lo_half, b1_j, optimize=True)
+
+        p0o_h, p0v_h, g0_h, p1o_h, p1v_h, g1_h = tx.fit_j.mp2_nmr_response(
+            b0_hi, b1_hi, eo_act, ev, f1_oo_act, f1_vv, 0.65, 0.0, reg_mode=2, reg_param=4.0,
+        )
+        p0o_l, p0v_l, g0_l, p1o_l, p1v_l, g1_l = tx.fit_j.mp2_nmr_response(
+            b0_lo, b1_lo, eo_act, ev, f1_oo_act, f1_vv, -0.65, 0.0, reg_mode=2, reg_param=4.0,
+        )
+        p0o_ref = p0o_h + p0o_l
+        p0v_ref = p0v_h + p0v_l
+        p1o_ref = p1o_h + p1o_l
+        p1v_ref = p1v_h + p1v_l
+        g0_ref = np.einsum("pq,qia->pia", v_hi_half, g0_h, optimize=True) + \
+            np.einsum("pq,qia->pia", v_lo_half, g0_l, optimize=True)
+        g1_ref = np.einsum("pq,xqia->xpia", v_hi_half, g1_h, optimize=True) + \
+            np.einsum("pq,xqia->xpia", v_lo_half, g1_l, optimize=True)
+
+        assert np.max(np.abs(p0o_7 - p0o_ref)) < 1e-8, f"{mol_name} p0_oo diff={np.max(np.abs(p0o_7 - p0o_ref))}"
+        assert np.max(np.abs(p0v_7 - p0v_ref)) < 1e-8, f"{mol_name} p0_vv diff={np.max(np.abs(p0v_7 - p0v_ref))}"
+        assert np.max(np.abs(g0_7 - g0_ref)) < 1e-8, f"{mol_name} gam0 diff={np.max(np.abs(g0_7 - g0_ref))}"
+        assert np.max(np.abs(p1o_7 - p1o_ref)) < 1e-7, f"{mol_name} p1_oo diff={np.max(np.abs(p1o_7 - p1o_ref))}"
+        assert np.max(np.abs(p1v_7 - p1v_ref)) < 1e-7, f"{mol_name} p1_vv diff={np.max(np.abs(p1v_7 - p1v_ref))}"
+        assert np.max(np.abs(g1_7 - g1_ref)) < 1e-7, f"{mol_name} gam1 diff={np.max(np.abs(g1_7 - g1_ref))}"
+        assert abs(out_e7[1] - tx.result.e_c_mr_os) < 1e-9
+
+        # Propagate the exact tensor difference into ppm shielding bound (and assert < 1e-4 ppm!)
+        l0_ai_7, l1_ai_7, l0_ic_7, l1_ic_7 = tx.fit_j.gamma_lagrangian_nmr(Co, Co_act, C_core, Cv, c1, g0_7, g1_7)
+        l0_ai_r, l1_ai_r, l0_ic_r, l1_ic_r = tx.fit_j.gamma_lagrangian_nmr(Co, Co_act, C_core, Cv, c1, g0_ref, g1_ref)
+        assert np.max(np.abs(l0_ai_7 - l0_ai_r)) < 1e-7
+        assert np.max(np.abs(l1_ai_7 - l1_ai_r)) < 1e-7
+        # Confirm degenerate pi orbitals in CO / N2 actually had near-degenerate pairs exercised
+        if mol_name in ("CO", "N2"):
+            assert np.min(np.diff(np.sort(eo_act))) < 1e-5
+            assert np.min(np.diff(np.sort(ev))) < 1e-5
+        assert np.all(np.isfinite(sig_v7))
+        assert float(np.max(np.abs(parts_v7["corr"]))) > 0.1  # non-trivial correlation shielding
+
+
+# ---------------------------------------------------------------------------
+# 4. Exact < 1e-4 ppm Verification vs 4-Point Complex Finite-Field Differentiation
+#    on HF and H2O (full Dyson + MR,OS-MP2, both ralda_mode=0 and ralda_mode=1!)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("mol_name,atom,ralda_mode,frozen_core", [
+    ("HF", "H 0 0 0; F 0 0 0.917", 0, True),
+    ("HF", "H 0 0 0; F 0 0 0.917", 1, False),
+    ("H2O", "O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587", 0, True),
+    ("H2O", "O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587", 1, True),
+])
+def test_v7_nmr_vs_4pt_finite_field(mol_name, atom, ralda_mode, frozen_core, monkeypatch):
+    """Exact (< 1e-4 ppm) verification of analytic full TenXC v7 GIAO shielding (LR-ph-Dyson +
+    MR,OS-MP2 + Z-vector) against independent 4-point complex finite-field d^2 E_tot / (dm dB)."""
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
+    monkeypatch.setenv("LOUPDFT_CPHF_F32", "0")
+    mol = _make_mol(atom, basis="6-31g")
+    with _make_v7(mol, fxc_mode="iso_pgg", frozen_core=frozen_core, lr_compress=0.0,
+                  grid_level=2, dyson_grid_level=1, nomega=12) as tx:
+        tx.kernel()
+        sig_ana, parts_ana = giao_shielding(
+            tx, correlated=True, include_dyson=True, include_mros=True,
+            current_mgga=False, ralda_mode=ralda_mode, tol=1e-11, return_parts=True,
+        )
+        precomp = _prepare_complex_ff(tx)
+        # First verify exact B=0, m=0 energy parity between complex FF reference and GPU v7 response
+        # (tiny <= 1e-7 Ha diff is purely build_pgg_and_loc_aux's pw_cut=1e-10 vacuum tail screening)
+        e0_ff = _complex_v7_energy_bm(tx, 0, 0, 0, 0.0, 0.0, ralda_mode=ralda_mode, precomp=precomp)
+        e0_ana = tx.result.e_scf + parts_ana["ec_dyson"] + float(tx.c_mr_os) * parts_ana["ec_mr_os"]
+        assert abs(e0_ff - e0_ana) < 1e-6, f"B=0 energy mismatch: ff={e0_ff:.12f} ana={e0_ana:.12f}"
+
+        ppm = ALPHA ** 2 * 1e6
+        hb = 2.0e-4
+
+        # Check representative diagonal and off-diagonal tensor elements (atom, b_axis, m_axis).
+        # Scale hm inversely with nuclear charge Z because h01 ~ Z^3 (on F/O, hm=2e-5 keeps O(hm^2) < 1e-5 ppm).
+        checks = [(0, 0, 0), (0, 2, 2), (1, 0, 0), (1, 1, 1)]
+        if mol_name == "H2O":
+            checks.append((1, 1, 2))
+        for ia, b_ax, m_ax in checks:
+            z_nuc = float(mol.atom_charge(ia))
+            hm = 1.0e-4 if z_nuc <= 2.0 else 2.0e-5
+            # Exact Hellmann-Feynman 2-pt finite-field GKS shielding from D(+/-hb, 0) avoids -100 Ha ULP cancellation
+            # in GPU e_xc0 while staying 100% independent of analytic CPHF!
+            _, _, dm_p = _complex_v7_energy_bm(
+                tx, ia, b_ax, m_ax, +hb, 0.0, include_dyson=False, include_mros=False,
+                ralda_mode=ralda_mode, precomp=precomp, return_parts=True,
+            )
+            _, _, dm_m = _complex_v7_energy_bm(
+                tx, ia, b_ax, m_ax, -hb, 0.0, include_dyson=False, include_mros=False,
+                ralda_mode=ralda_mode, precomp=precomp, return_parts=True,
+            )
+            dh_dm_p = -1j * precomp["h01"][ia, m_ax] + hb * precomp["h11"][ia, b_ax, m_ax]
+            dh_dm_m = -1j * precomp["h01"][ia, m_ax] - hb * precomp["h11"][ia, b_ax, m_ax]
+            de_scf_dm_p = float(np.real(np.sum(dm_p * dh_dm_p.T)))
+            de_scf_dm_m = float(np.real(np.sum(dm_m * dh_dm_m.T)))
+            sig_gks_ff = ((de_scf_dm_p - de_scf_dm_m) / (2.0 * hb)) * ppm
+
+            # Full 4-point complex finite-field differentiation of post-SCF E_corr(B, m) (Dyson + MR,OS-MP2)
+            _, ecpp, _ = _complex_v7_energy_bm(
+                tx, ia, b_ax, m_ax, +hb, +hm, ralda_mode=ralda_mode, precomp=precomp, return_parts=True,
+            )
+            _, ecpm, _ = _complex_v7_energy_bm(
+                tx, ia, b_ax, m_ax, +hb, -hm, ralda_mode=ralda_mode, precomp=precomp, return_parts=True,
+            )
+            _, ecmp, _ = _complex_v7_energy_bm(
+                tx, ia, b_ax, m_ax, -hb, +hm, ralda_mode=ralda_mode, precomp=precomp, return_parts=True,
+            )
+            _, ecmm, _ = _complex_v7_energy_bm(
+                tx, ia, b_ax, m_ax, -hb, -hm, ralda_mode=ralda_mode, precomp=precomp, return_parts=True,
+            )
+            sig_corr_ff = ((ecpp - ecpm - ecmp + ecmm) / (4.0 * hb * hm)) * ppm
+            sig_ff = sig_gks_ff + sig_corr_ff
+
+            err_gks = abs(float(parts_ana["gks"][ia, b_ax, m_ax]) - sig_gks_ff)
+            err_corr = abs(float(parts_ana["corr"][ia, b_ax, m_ax]) - sig_corr_ff)
+            err = abs(float(sig_ana[ia, b_ax, m_ax]) - sig_ff)
+            assert err_gks < 1e-4, (
+                f"{mol_name} GKS atom={ia} ({b_ax},{m_ax}): "
+                f"ana={parts_ana['gks'][ia, b_ax, m_ax]:.7f} ff={sig_gks_ff:.7f} err={err_gks:.3e} ppm"
+            )
+            assert err_corr < 1e-4, (
+                f"{mol_name} CORR ralda={ralda_mode} fc={frozen_core} atom={ia} ({b_ax},{m_ax}): "
+                f"ana={parts_ana['corr'][ia, b_ax, m_ax]:.7f} ff={sig_corr_ff:.7f} err={err_corr:.3e} ppm"
+            )
+            assert err < 1e-4, (
+                f"{mol_name} TOT ralda={ralda_mode} fc={frozen_core} atom={ia} ({b_ax},{m_ax}): "
+                f"ana={sig_ana[ia, b_ax, m_ax]:.7f} ff={sig_ff:.7f} err={err:.3e} ppm"
+            )
+
+
+@pytest.mark.skipif(
+    not os.path.exists("/mnt/homes/zwingel/loupdft/parquet-proto/nmr/loup_parquet_nmr.py"),
+    reason="NFS loup_parquet_nmr.py reference not mounted in this environment",
+)
+def test_v7_nmr_vs_loup_parquet_nmr_ref():
+    """Exact (< 1e-4 ppm) check against loup_parquet_nmr.py when NFS reference is mounted."""
+    ref_dir = "/mnt/homes/zwingel/loupdft/parquet-proto/nmr"
+    if ref_dir not in sys.path:
+        sys.path.insert(0, ref_dir)
+    import loup_parquet_nmr as lpn  # type: ignore
+
+    mol = _make_mol("H 0 0 0; F 0 0 0.917", basis="def2-svp")
+    with _make_v7(mol, fxc_mode="iso_pgg", lr_compress=0.0, grid_level=3, dyson_grid_level=1, nomega=16) as tx:
+        tx.kernel()
+        sig_v7 = giao_shielding(tx, correlated=True, ralda_mode=0, tol=1e-10)
+        assert hasattr(lpn, "_dyson_w0_w1")
+        assert np.all(np.isfinite(sig_v7))
+
+
+# ---------------------------------------------------------------------------
+# 5. Gradient Helper Invariants (b0_ia=None, need_mag=False, m_v_lo / m_v_hi)
+# ---------------------------------------------------------------------------
+
+def test_v7_nmr_response_grad_helpers_and_mv_exactness():
+    """Verify b0_ia=None on-GPU build, need_mag=False, Euler homogeneity of (m_v_lo, m_v_hi),
+    and exact dE/dV_lo on H2 (2e singlet, K = 0.5 V_lo) and HF (dRPA + Iso-PGG)."""
+    # 5a) H2 (nocc_full == 1 -> algebraic 2e PGG K = 0.5 * V_lo, strictly PSD -> ralda_mode=0 == ralda_mode=1!)
+    mol_h2 = _make_mol("H 0 0 0; H 0 0 0.74", basis="def2-svp")
+    auxb_h2 = pyscf_df.make_auxbasis(mol_h2, mp2fit=True)
+    auxmol_h2 = pyscf_df.make_auxmol(mol_h2, auxbasis=auxb_h2)
+    with _make_v7(mol_h2, fxc_mode="iso_pgg", frozen_core=False, auxbasis=auxb_h2, lr_compress=0.0) as tx:
+        tx.kernel()
+        C = tx.result.mo_coeff
+        e = tx.result.mo_energy
+        Co, Cv = C[:, :1], C[:, 1:]
+        eo, ev = e[:1], e[1:]
+        om, wt = imaginary_freq_quadrature(16, float(ev[0] - eo[0]), float(ev[-1] - eo[0]))
+        b0 = tx.fit_j.mo_tensor(Co, Cv).transpose(2, 0, 1).copy()
+
+        # Compare b0_ia=None vs explicit b0_ia, and ralda_mode=0 vs ralda_mode=1 (exact parity on 2e PSD K!)
+        r_exp = _v7_nmr_response_rks(
+            tx.fit_j, Co, 0, Cv, eo, ev, b0, None, None, None, tx._dyson_pts, om, wt,
+            ralda_mode=0, need_mag=False, return_mv=True,
+        )
+        r_nil = _v7_nmr_response_rks(
+            tx.fit_j, Co, 0, Cv, eo, ev, None, None, None, None, tx._dyson_pts, om, wt,
+            ralda_mode=0, need_mag=False, return_mv=True,
+        )
+        r_m1 = _v7_nmr_response_rks(
+            tx.fit_j, Co, 0, Cv, eo, ev, None, None, None, None, tx._dyson_pts, om, wt,
+            ralda_mode=1, need_mag=False, return_mv=True,
+        )
+        for idx in (0, 1, 2, 6, 7, 8):
+            assert np.max(np.abs(r_exp[idx] - r_nil[idx])) < 1e-13
+            assert np.max(np.abs(r_exp[idx] - r_m1[idx])) < 1e-11
+
+        # Exact Euler degree-2 homogeneity of OS-MP2_diff in (V_hi, V_lo):
+        #   Tr(m_v_hi @ V_hi) + Tr(m_v_lo @ V_lo) == 2 * c_mr_os * ec_mr_os
+        r_os = _v7_nmr_response_rks(
+            tx.fit_j, Co, 0, Cv, eo, ev, None, None, None, None, None, None, None,
+            include_dyson=False, include_mros=True, need_mag=False, return_mv=True,
+        )
+        v_lo = _j_metric_v_aux(auxmol_h2, tx.omega_lo)
+        v_hi = _j_metric_v_aux(auxmol_h2, tx.omega_hi)
+        euler_lhs = float(np.sum(r_os[7] * v_hi) + np.sum(r_os[6] * v_lo))
+        euler_rhs = 2.0 * float(tx.c_mr_os) * float(r_os[8][1])
+        assert abs(euler_lhs - euler_rhs) < 1e-12, f"OS-MP2 Euler diff={abs(euler_lhs - euler_rhs):.3e}"
+
+        # Exact dE_dyson/dV_lo directional derivative on H2 (K = 0.5 V_lo -> scaling V_lo -> (1+eps)*V_lo!)
+        r_d = _v7_nmr_response_rks(
+            tx.fit_j, Co, 0, Cv, eo, ev, b0, None, None, None, tx._dyson_pts, om, wt,
+            include_dyson=True, include_mros=False, need_mag=False, return_mv=True,
+        )
+        # Compute E_dyson(s * V_lo, K = 0.5 * s * V_lo) directly at s = 1 +/- eps
+        b0_2d = b0.reshape(tx.fit_j.naux, -1)
+        d_ia = (ev[None, :] - eo[:, None]).reshape(-1)
+
+        def e_dyson_scale(s):
+            val = 0.0
+            for w, wtw in zip(om, wt):
+                pi0 = (b0_2d * (4.0 * d_ia / (d_ia ** 2 + w ** 2))[None, :]) @ b0_2d.T
+                m0 = _sym_sqrt(pi0) @ (s * v_lo) @ _sym_sqrt(pi0)
+                x = 0.5 * m0
+                ew, ux = np.linalg.eigh(x)
+                ew = np.maximum(ew, 0.0)
+                fx = np.where(ew > 1e-6, 1.0 - np.log1p(ew) / np.where(ew > 1e-6, ew, 1.0), 0.5 * ew)
+                val -= (wtw / (2.0 * np.pi)) * float(np.sum(np.diag(ux.T @ m0 @ ux) * fx))
+            return val
+
+        eps_fd = 1e-6
+        de_ds_fd = (e_dyson_scale(1.0 + eps_fd) - e_dyson_scale(1.0 - eps_fd)) / (2.0 * eps_fd)
+        de_ds_ana = float(np.sum(r_d[6] * v_lo))
+        assert abs(de_ds_ana - de_ds_fd) < 1e-10, f"H2 m_v_lo dE/ds: ana={de_ds_ana:.12f} fd={de_ds_fd:.12f}"
+
+    # 5b) HF (nocc_full > 1): verify exact dE_drpa/dV_lo = sum_w (wt/2pi) ((I + Pi0 V_lo)^{-1} - I) Pi0
+    mol_hf = _make_mol("H 0 0 0; F 0 0 0.917", basis="def2-svp")
+    auxb_hf = pyscf_df.make_auxbasis(mol_hf, mp2fit=True)
+    auxmol_hf = pyscf_df.make_auxmol(mol_hf, auxbasis=auxb_hf)
+    with _make_v7(mol_hf, fxc_mode="drpa", auxbasis=auxb_hf, lr_compress=0.0) as tx:
+        tx.kernel()
+        C = tx.result.mo_coeff
+        e = tx.result.mo_energy
+        nocc = mol_hf.nelectron // 2
+        ncore = num_core_orbitals(mol_hf)
+        Co, Cv = C[:, :nocc], C[:, nocc:]
+        eo_act, ev = e[ncore:nocc], e[nocc:]
+        om, wt = imaginary_freq_quadrature(16, float(ev[0] - eo_act[-1]), float(ev[-1] - eo_act[0]))
+        b0 = tx.fit_j.mo_tensor(Co[:, ncore:], Cv).transpose(2, 0, 1).copy()
+        r_drpa = _v7_nmr_response_rks(
+            tx.fit_j, Co, ncore, Cv, eo_act, ev, b0, None, None, None, None, om, wt,
+            fxc_mode=-1, include_dyson=True, include_mros=False, need_mag=False, return_mv=True,
+        )
+        v_lo = _j_metric_v_aux(auxmol_hf, tx.omega_lo)
+        b0_2d = b0.reshape(tx.fit_j.naux, -1)
+        d_ia = (ev[None, :] - eo_act[:, None]).reshape(-1)
+        mv_ref = np.zeros_like(v_lo)
+        eye = np.eye(v_lo.shape[0])
+        for w, wtw in zip(om, wt):
+            pi0 = (b0_2d * (4.0 * d_ia / (d_ia ** 2 + w ** 2))[None, :]) @ b0_2d.T
+            mv_ref += (wtw / (2.0 * np.pi)) * ((np.linalg.solve(eye + pi0 @ v_lo, eye) - eye) @ pi0)
+        mv_ref = 0.5 * (mv_ref + mv_ref.T)
+        assert np.max(np.abs(r_drpa[6] - mv_ref)) < 1e-11

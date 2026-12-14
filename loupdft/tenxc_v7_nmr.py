@@ -1,0 +1,849 @@
+"""Native GPU O(N^3)/O(N^4) analytic GIAO NMR shielding engine for closed-shell TenXC v7.
+
+Computes the exact second derivative of the closed-shell TenXC v7 energy
+    E_tot(B, m) = E_GKS^{v7}(B, m)
+                + E_c^{LR-Dyson}(omega_lo; F_xc; B, m)
+                + c_mr_os * [E_c^{OS-MP2}(omega_hi; sigma^2; B, m) - E_c^{OS-MP2}(omega_lo; sigma^2; B, m)]
+with respect to the external magnetic field B and nuclear magnetic moments m using ONLY the
+existing SCF Coulomb-metric density fit (fit_j, omega == 0) and range-separated exchange fit (fit_x)
+— zero fit_lo or fit_hi construction!
+
+Theory and references:
+  - Non-canonical symmetric-gauge GIAO correlated magnetic response:
+    J. Gauss, J. Chem. Phys. 99, 3629 (1993);
+    S. Loibl & M. Schutz, J. Chem. Phys. 137, 084107 (2012);
+    G. L. Stoychev, A. A. Auer & F. Neese, J. Chem. Theory Comput. 14, 4756 (2018).
+  - Analytic RI-dRPA & Dyson LR-RPA + F_xc response:
+    A. M. Burow, J. E. Bates, F. Furche & H. Eshuis, J. Chem. Theory Comput. 10, 180 (2014);
+    M. Petersilka, U. J. Gossmann & E. K. U. Gross, Phys. Rev. Lett. 76, 1212 (1996);
+    T. Olsen & K. S. Thygesen, Phys. Rev. B 86, 081103(R) (2012).
+  - Contour-shifted sigma^2-Laplace-Casida OS-MP2 response:
+    J. Shee, M. Loipersberger, A. Rettig, J. Lee & M. Head-Gordon, J. Phys. Chem. Lett. 12, 12084 (2021);
+    Yu. L. Daleckii & S. G. Krein, Usp. Mat. Nauk 11, 13 (1956).
+  - Dobson current-dependent meta-GGA (c-mGGA) paramagnetic current response:
+    J. F. Dobson, J. Chem. Phys. 98, 8870 (1993);
+    J. E. Bates & F. Furche, J. Chem. Phys. 137, 164105 (2012).
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import time
+
+import numpy as np
+
+from ._lib import lib as _raw_lib
+from .gto import DensityFit, _opt_ptr, _ptr
+from .molecular_nmr import ALPHA, _atom_terms, _cphf_refined, _field_integrals, _pcg
+from .tenxc import imaginary_freq_quadrature, num_core_orbitals
+from .tenxc_nmr import _build_b0_b1, _giao_k_sym, _k_anti, _k_sym
+from .tenxc_v7 import _bind_v7_api, _check_v7
+
+
+def _bind_v7_nmr_api(c_lib):
+    """Idempotently register the ctypes signature for ldft_gto_v7_nmr_response."""
+    _bind_v7_api(c_lib)
+    if getattr(c_lib, "_ldft_v7_nmr_api_bound", False):
+        return c_lib
+    vp, ci, cd = ctypes.c_void_p, ctypes.c_int, ctypes.c_double
+    dp = ctypes.POINTER(ctypes.c_double)
+    fn = c_lib.ldft_gto_v7_nmr_response
+    fn.argtypes = [
+        vp, dp, ci, ci, dp, ci,
+        dp, dp, dp, dp, dp, dp,
+        dp, ci, dp, dp, ci,
+        cd, cd, cd, cd, ci, cd, ci,
+        ci, ci, ci, ci,
+        dp, dp, dp, dp, dp, dp, dp, dp, dp,
+    ]
+    fn.restype = ci
+    c_lib._ldft_v7_nmr_api_bound = True
+    return c_lib
+
+
+def _v7_vxc_giao(fit: DensityFit, x_col: np.ndarray, *, x_scale: float, c_scale: float, omega_x: float,
+                 omega_lo: float, omega_hi: float, c_mr_os: float) -> np.ndarray:
+    c_lib = _bind_v7_api(_raw_lib())
+    n = fit.nao
+    xc = np.asfortranarray(x_col, dtype=np.float64)
+    v = np.zeros((3, n, n), dtype=np.float64)
+    rc = c_lib.ldft_gto_vxc_giao_v7(
+        fit._h,
+        float(x_scale),
+        float(c_scale),
+        float(omega_x),
+        float(omega_lo),
+        float(omega_hi),
+        float(c_mr_os),
+        _opt_ptr(xc),
+        _opt_ptr(xc),
+        int(xc.shape[1]),
+        _ptr(v),
+    )
+    _check_v7(rc, c_lib, "ldft_gto_vxc_giao_v7")
+    return np.ascontiguousarray(v.transpose(0, 2, 1))
+
+
+def _v7_vxc_giao_current_rhs(fit: DensityFit, x_col: np.ndarray, l_oo, *, x_scale: float, c_scale: float,
+                             omega_x: float, omega_lo: float, omega_hi: float, c_mr_os: float) -> np.ndarray:
+    c_lib = _bind_v7_api(_raw_lib())
+    n = fit.nao
+    xf = np.asfortranarray(x_col, dtype=np.float64)
+    lf = None
+    if l_oo is not None:
+        l_list = [np.asarray(a, dtype=np.float64) for a in l_oo]
+        if len(l_list) != 3 or any(a.shape != xf.shape for a in l_list):
+            raise ValueError("l_oo must be a sequence of 3 arrays matching x_col.shape")
+        lf = np.asfortranarray(np.hstack(l_list), dtype=np.float64)
+    v = np.zeros((3, n, n), dtype=np.float64)
+    rc = c_lib.ldft_gto_vxc_giao_current_rhs_v7(
+        fit._h,
+        float(x_scale),
+        float(c_scale),
+        float(omega_x),
+        float(omega_lo),
+        float(omega_hi),
+        float(c_mr_os),
+        _opt_ptr(xf),
+        int(xf.shape[1]),
+        _opt_ptr(lf),
+        _ptr(v),
+    )
+    _check_v7(rc, c_lib, "ldft_gto_vxc_giao_current_rhs_v7")
+    return np.ascontiguousarray(v.transpose(0, 2, 1))
+
+
+def _v7_fxc_apply_sym(fit: DensityFit, dm_delta: np.ndarray, h: float, *, x_scale: float, c_scale: float,
+                      omega_x: float, omega_lo: float, omega_hi: float, c_mr_os: float) -> np.ndarray:
+    c_lib = _bind_v7_api(_raw_lib())
+    n = fit.nao
+    dm = np.asarray(dm_delta, dtype=np.float64)
+    dmf = np.asfortranarray(0.5 * (dm + dm.T), dtype=np.float64)
+    v = np.zeros((n, n), dtype=np.float64, order="F")
+    rc = c_lib.ldft_gto_fxc_apply_v7(
+        fit._h,
+        float(x_scale),
+        float(c_scale),
+        float(omega_x),
+        float(omega_lo),
+        float(omega_hi),
+        float(c_mr_os),
+        _ptr(dmf),
+        None,
+        0,
+        float(h),
+        0,
+        _ptr(v),
+    )
+    _check_v7(rc, c_lib, "ldft_gto_fxc_apply_v7")
+    return np.ascontiguousarray(0.5 * (v + v.T))
+
+
+def _v7_fxc_apply_ov_right(fit: DensityFit, dx: np.ndarray, dy: np.ndarray, h: float, *, x_scale: float,
+                           c_scale: float, omega_x: float, omega_lo: float, omega_hi: float,
+                           c_mr_os: float) -> np.ndarray:
+    c_lib = _bind_v7_api(_raw_lib())
+    n = fit.nao
+    dxf = np.asfortranarray(dx, dtype=np.float64)
+    dyf = np.asfortranarray(dy, dtype=np.float64)
+    ncol = dxf.shape[1]
+    if dyf.shape != (n, ncol):
+        raise ValueError(f"incompatible fxc_apply_v7 shapes: dx={dxf.shape}, dy={dyf.shape}")
+    v = np.zeros((n, ncol), dtype=np.float64, order="F")
+    rc = c_lib.ldft_gto_fxc_apply_v7(
+        fit._h,
+        float(x_scale),
+        float(c_scale),
+        float(omega_x),
+        float(omega_lo),
+        float(omega_hi),
+        float(c_mr_os),
+        _opt_ptr(dxf),
+        _opt_ptr(dyf),
+        int(ncol),
+        float(h),
+        1,
+        _opt_ptr(v),
+    )
+    _check_v7(rc, c_lib, "ldft_gto_fxc_apply_v7(proj_right)")
+    return np.ascontiguousarray(v)
+
+
+def _v7_fxc_giao(fit: DensityFit, dm_delta: np.ndarray, h: float, *, x_scale: float, c_scale: float, omega_x: float,
+                 omega_lo: float, omega_hi: float, c_mr_os: float) -> np.ndarray:
+    c_lib = _bind_v7_api(_raw_lib())
+    n = fit.nao
+    dm = np.asarray(dm_delta, dtype=np.float64)
+    dmf = np.asfortranarray(0.5 * (dm + dm.T), dtype=np.float64)
+    v = np.zeros((3, n, n), dtype=np.float64)
+    rc = c_lib.ldft_gto_fxc_giao_v7(
+        fit._h,
+        float(x_scale),
+        float(c_scale),
+        float(omega_x),
+        float(omega_lo),
+        float(omega_hi),
+        float(c_mr_os),
+        _ptr(dmf),
+        float(h),
+        _ptr(v),
+    )
+    _check_v7(rc, c_lib, "ldft_gto_fxc_giao_v7")
+    return np.ascontiguousarray(v.transpose(0, 2, 1))
+
+
+def _v7_nmr_response_rks(
+    fit_j: DensityFit,
+    co_full: np.ndarray,
+    ncore: int,
+    cv: np.ndarray,
+    eo_act: np.ndarray,
+    ev: np.ndarray,
+    b0_ia: np.ndarray | None,
+    b1_ia: np.ndarray | None,
+    f1_oo_act: np.ndarray | None,
+    f1_vv: np.ndarray | None,
+    points: np.ndarray | None,
+    omegas: np.ndarray | None,
+    weights: np.ndarray | None,
+    *,
+    omega_lo: float = 0.45,
+    omega_hi: float = 2.60,
+    c_mr_os: float = 0.65,
+    sigma2: float = 4.0,
+    fxc_mode: int = 0,
+    pgg_rho_cut: float = 1e-6,
+    ralda_mode: int = 0,
+    include_dyson: bool = True,
+    include_mros: bool = True,
+    need_mag: bool = True,
+    ozaki_slices: int = 0,
+    return_mv: bool = False,
+):
+    """Call native GPU ldft_gto_v7_nmr_response on fit_j (single J-metric pass)."""
+    c_lib = _bind_v7_nmr_api(_raw_lib())
+    co_f = np.asfortranarray(co_full, dtype=np.float64)
+    cv_f = np.asfortranarray(cv, dtype=np.float64)
+    nocc_full = int(co_f.shape[1])
+    ncore = int(ncore)
+    noc = nocc_full - ncore
+    nv = int(cv_f.shape[1])
+    naux = int(fit_j.naux)
+
+    eo = np.ascontiguousarray(eo_act, dtype=np.float64)
+    ev_c = np.ascontiguousarray(ev, dtype=np.float64)
+    b0_c = None if b0_ia is None else np.ascontiguousarray(b0_ia, dtype=np.float64)
+    b1_c = None if (b1_ia is None or not need_mag) else np.ascontiguousarray(b1_ia, dtype=np.float64)
+    f1o_c = None if (f1_oo_act is None or not need_mag) else np.ascontiguousarray(f1_oo_act, dtype=np.float64)
+    f1v_c = None if (f1_vv is None or not need_mag) else np.ascontiguousarray(f1_vv, dtype=np.float64)
+    pts_c = None if points is None else np.ascontiguousarray(points, dtype=np.float64)
+    npoints = 0 if pts_c is None else int(pts_c.shape[0])
+    om_c = None if omegas is None else np.ascontiguousarray(omegas, dtype=np.float64)
+    wt_c = None if weights is None else np.ascontiguousarray(weights, dtype=np.float64)
+    nomega = 0 if om_c is None else int(om_c.size)
+
+    p0_oo = np.zeros((noc, noc), dtype=np.float64)
+    p0_vv = np.zeros((nv, nv), dtype=np.float64)
+    gam0 = np.zeros((naux, noc, nv), dtype=np.float64)
+    p1_oo = np.zeros((3, noc, noc), dtype=np.float64) if need_mag else None
+    p1_vv = np.zeros((3, nv, nv), dtype=np.float64) if need_mag else None
+    gam1 = np.zeros((3, naux, noc, nv), dtype=np.float64) if need_mag else None
+    m_v_lo = np.zeros((naux, naux), dtype=np.float64) if return_mv else None
+    m_v_hi = np.zeros((naux, naux), dtype=np.float64) if return_mv else None
+    out_e = np.zeros(4, dtype=np.float64)
+
+    rc = c_lib.ldft_gto_v7_nmr_response(
+        fit_j._h,
+        _opt_ptr(co_f),
+        nocc_full,
+        ncore,
+        _opt_ptr(cv_f),
+        nv,
+        _opt_ptr(eo),
+        _opt_ptr(ev_c),
+        _opt_ptr(b0_c),
+        _opt_ptr(b1_c),
+        _opt_ptr(f1o_c),
+        _opt_ptr(f1v_c),
+        _opt_ptr(pts_c),
+        npoints,
+        _opt_ptr(om_c),
+        _opt_ptr(wt_c),
+        nomega,
+        float(omega_lo),
+        float(omega_hi),
+        float(c_mr_os),
+        float(sigma2),
+        int(fxc_mode),
+        float(pgg_rho_cut),
+        int(ralda_mode),
+        1 if include_dyson else 0,
+        1 if include_mros else 0,
+        1 if need_mag else 0,
+        int(ozaki_slices),
+        _opt_ptr(p0_oo),
+        _opt_ptr(p0_vv),
+        _opt_ptr(gam0),
+        _opt_ptr(p1_oo),
+        _opt_ptr(p1_vv),
+        _opt_ptr(gam1),
+        _opt_ptr(m_v_lo),
+        _opt_ptr(m_v_hi),
+        _ptr(out_e),
+    )
+    _check_v7(rc, c_lib, "ldft_gto_v7_nmr_response")
+    if return_mv:
+        return p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, m_v_lo, m_v_hi, out_e
+    return p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, out_e
+
+
+def _one_electron_giao_fields(mol, fit_j: DensityFit):
+    """Compute first-order GIAO H^(1) and S^(1) on GPU via fit_j._core_giao() when supported."""
+    can_gpu = (
+        hasattr(fit_j, "_core_giao")
+        and getattr(fit_j, "fit_method", "") == "dense"
+        and not mol.has_ecp()
+        and not getattr(mol, "nucmod", None)
+    )
+    if can_gpu:
+        try:
+            mats = fit_j._core_giao()
+            return np.ascontiguousarray(mats[5:8]), np.ascontiguousarray(mats[2:5])
+        except Exception:
+            pass
+    return _field_integrals(mol)
+
+
+def _dobson_correlated_current_a1(
+    fit_j: DensityFit,
+    X_rks: np.ndarray,
+    l_gks: list[np.ndarray],
+    d_corr_0: np.ndarray,
+    m1_known: np.ndarray,
+    xc_kw: dict,
+) -> np.ndarray:
+    """Exact Dobson c-mGGA correlated current contribution to A^(1),x_known:
+
+      delta F^(1),x_curr = dF^(1),x_curr/dD_0 [D_corr^(0)] - V_curr[w_c[D_0]; j_p[M_1^known]],
+
+    evaluated purely on GPU by:
+      1) Exact -V_curr[w_c[D_0]; j_p[M_1^known]] via fit_j.vxc_current_kernel(0, I, [0.5 * M_1^known]),
+      2) 2-point Richardson directional derivative along PSD split D_corr^(0) = X_+ X_+^T - X_- X_-^T
+         through ldft_gto_vxc_giao_current_rhs_v7 (captures BOTH Piece I delta(w_c)*j_phys[D_0, D_1^GKS]
+         and Piece II w_c[D_0]*j_ext[D_corr^(0)] with exact < 1e-8 ppm gauge-origin invariance),
+      3) Restoring cached wt_c_[D_0] before the magnetic Z-vector solve.
+    """
+    nao = fit_j.nao
+    # Piece IIb (paramagnetic part on M_1^known) using cached wt_c_[D_0] from Step 1
+    m1_anti = [0.5 * (m1_known[x] - m1_known[x].T) for x in range(3)]
+    out = -fit_j.vxc_current_kernel(0, np.eye(nao, dtype=np.float64), [0.5 * a for a in m1_anti])
+
+    d0_sym = 0.5 * (d_corr_0 + d_corr_0.T)
+    m0_norm = float(np.linalg.norm(d0_sym))
+    if m0_norm <= 1e-18:
+        return out
+
+    w, u = np.linalg.eigh(d0_sym)
+    scale = max(float(np.abs(w).max()), 1e-300)
+    pos = w > 1e-15 * scale
+    neg = w < -1e-15 * scale
+    x_pos = (u[:, pos] * np.sqrt(w[pos])[None, :]) if np.any(pos) else np.zeros((nao, 0), dtype=np.float64)
+    x_neg = (u[:, neg] * np.sqrt(-w[neg])[None, :]) if np.any(neg) else np.zeros((nao, 0), dtype=np.float64)
+
+    v0_cache = None
+
+    def eval_shifted(x_add: np.ndarray, h_step: float) -> np.ndarray:
+        nonlocal v0_cache
+        if x_add.shape[1] == 0:
+            if v0_cache is None:
+                v0_cache = _v7_vxc_giao_current_rhs(fit_j, X_rks, l_gks, **xc_kw)
+            return v0_cache
+        x_aug = np.hstack([X_rks, np.sqrt(h_step) * x_add])
+        z_pad = np.zeros_like(x_add)
+        l_aug = [np.hstack([l_gks[x], z_pad]) for x in range(3)]
+        return _v7_vxc_giao_current_rhs(fit_j, x_aug, l_aug, **xc_kw)
+
+    h = 3.0e-6 / m0_norm
+    dv_h = eval_shifted(x_pos, h) - eval_shifted(x_neg, h)
+    dv_h2 = eval_shifted(x_pos, 0.5 * h) - eval_shifted(x_neg, 0.5 * h)
+    out = out + (4.0 * dv_h2 - dv_h) / h
+
+    # Restore cached wt_c_[D_0] for subsequent apply_a_mag(z1) calls
+    _v7_vxc_giao_current_rhs(fit_j, X_rks, None, **xc_kw)
+    return out
+
+
+def giao_shielding(
+    tx,
+    *,
+    correlated: bool = True,
+    include_dyson: bool = True,
+    include_mros: bool = True,
+    current_mgga: bool = False,
+    ralda_mode: int = 0,
+    tol: float = 1e-9,
+    max_cycle: int = 80,
+    return_parts: bool = False,
+):
+    """Analytic GPU GIAO NMR shielding tensors (natm, 3, 3) ppm for converged closed-shell TenXCV7.
+
+    Parameters
+    ----------
+    tx : TenXCV7
+        Converged closed-shell TenXCV7 instance (after ``tx.kernel()``).
+    correlated : bool
+        If True (default), include full post-SCF TenXC v7 correlation response (LR-ph-Dyson + MR,OS-MP2)
+        plus real and magnetic Z-vector orbital relaxation. If False, return the GKS v7 shielding only.
+    include_dyson : bool
+        Include LR-ph-Dyson RPA (+ F_xc) post-SCF correlation response at ``tx.omega_lo``.
+    include_mros : bool
+        Include 28-node sigma^2-Laplace MR,OS-MP2 = c_mr_os * [OS(omega_hi) - OS(omega_lo)] response.
+    current_mgga : bool
+        Include Dobson c-mGGA paramagnetic current response in both CPHF and correlated magnetic Z-vector.
+    ralda_mode : int
+        0 = K_+ = L_K L_K^T analytic N_lam=0 Daleckii-Krein (default, matches loup_parquet_nmr.py);
+        1 = exact unfloored neutral-X Gauss-Legendre lambda in [0, 1] (zero raw-K floor).
+    tol : float
+        Relative residual tolerance for CPHF and Z-vector PCG solvers (default 1e-9).
+    max_cycle : int
+        Maximum PCG iterations for CPHF and Z-vector solvers (default 80).
+    return_parts : bool
+        If True, return ``(shielding, parts_dict)`` with diamagnetic/paramagnetic, GKS/corr breakdowns,
+        correlation energies, and per-stage wall timings.
+    """
+    t_all = time.perf_counter()
+    timings = {}
+
+    if getattr(tx, "result", None) is None:
+        raise RuntimeError("Run TenXCV7.kernel() before giao_shielding()")
+    if tx.unrestricted or tx.mol.spin != 0:
+        raise NotImplementedError("Analytic GIAO-TenXCV7 NMR currently supports closed-shell RKS only")
+    if hasattr(tx, "_ensure_fit_x"):
+        tx._ensure_fit_x()
+    if tx.fit_j is None or tx.fit_x is None:
+        raise RuntimeError("TenXCV7 fits are closed or uninitialized; call tx.kernel() first")
+
+    mol = tx.mol
+    nao = int(mol.nao)
+    C = np.asarray(tx.result.mo_coeff, dtype=np.float64)
+    e = np.asarray(tx.result.mo_energy, dtype=np.float64)
+    nocc = int(mol.nelectron // 2)
+    nv = nao - nocc
+    ncore = num_core_orbitals(mol) if tx.frozen_core else 0
+    ncore = min(ncore, max(0, nocc - 1))
+    noc = nocc - ncore
+
+    Co = C[:, :nocc]
+    Cv = C[:, nocc:]
+    Co_act = C[:, ncore:nocc]
+    C_core = C[:, :ncore]
+    eo = e[:nocc]
+    ev = e[nocc:]
+    eo_act = e[ncore:nocc]
+    e_core = e[:ncore]
+    dm0 = 2.0 * (Co @ Co.T)
+
+    fit_j = tx.fit_j
+    fit_x = tx.fit_x
+    a_sr = float(tx.a_sr)
+    w_klr = 1.0 - a_sr
+    xc_kw = dict(
+        x_scale=1.0 - a_sr,
+        c_scale=1.0,
+        omega_x=float(tx.omega_x),
+        omega_lo=float(tx.omega_lo),
+        omega_hi=float(tx.omega_hi),
+        c_mr_os=float(tx.c_mr_os),
+    )
+
+    # Ensure exact FP64 mode on both fits before NMR response (independent of SCF single_switch state)
+    fit_j.set_k_single(False)
+    fit_j.set_xc_mode(0)
+    fit_x.set_k_single(False)
+
+    tol = float(tol)
+    cphf_single = os.environ.get("LOUPDFT_CPHF_F32", "1" if tol >= 1e-8 else "0") != "0"
+
+    # ---- Step 1: GKS GIAO integrals, magnetic CPHF, and exact first-order orbitals C^(1),x ----
+    t0 = time.perf_counter()
+    h1_1e, s1 = _one_electron_giao_fields(mol, fit_j)
+    X_rks = np.sqrt(2.0) * Co
+    vxc1 = _v7_vxc_giao(fit_j, X_rks, **xc_kw)
+    s1oo = Co.T @ s1 @ Co
+    if current_mgga:
+        l_oo = [-0.5 * X_rks @ s1oo[x] for x in range(3)]
+        vxc1 = vxc1 + _v7_vxc_giao_current_rhs(fit_j, X_rks, l_oo, **xc_kw)
+
+    vj1, vk1_j = fit_j.giao_jk(Co, dm=dm0, need_j=True, need_k=(a_sr != 0.0))
+    h1 = h1_1e + vxc1 + vj1
+    if a_sr != 0.0 and vk1_j is not None:
+        h1 = h1 - 0.5 * a_sr * vk1_j
+    if w_klr != 0.0:
+        _, vk1_x = fit_x.giao_jk(Co, dm=None, need_j=False, need_k=True)
+        h1 = h1 - 0.5 * w_klr * vk1_x
+
+    k_fits = []
+    if a_sr != 0.0:
+        k_fits.append((fit_j, a_sr))
+    if w_klr != 0.0:
+        k_fits.append((fit_x, w_klr))
+
+    d1oo = -2.0 * (Co @ s1oo @ Co.T)
+    rhs_cphf = Cv.T @ h1 @ Co - (Cv.T @ s1 @ Co) * eo[None, None, :]
+    for fk, wk in k_fits:
+        fk.set_k_right(Co)
+        fk.set_k_single(False)
+        k1_oo = fk.get_k_right([-2.0 * Co @ s1oo[x] for x in range(3)])
+        rhs_cphf = rhs_cphf + (Cv.T @ ((-0.5 * wk) * k1_oo) @ Co)
+    rhs_cphf = -rhs_cphf
+    de = ev[:, None] - eo[None, :]
+
+    def apply_a_mag(u):
+        out = de[None] * u
+        factors = [2.0 * (Cv @ u[x]) for x in range(3)]
+        for fk, wk in k_fits:
+            ku = fk.get_k_right(factors, anti=True)
+            out = out + (-0.5 * wk) * (Cv.T @ ku @ Co)
+        if current_mgga:
+            vc = fit_j.vxc_current_kernel(0, Co, factors)
+            out = out - (Cv.T @ vc @ Co)
+        return out
+
+    if (k_fits or current_mgga) and nv > 0 and nocc > 0:
+        if k_fits:
+            u_vo, it_cphf = _cphf_refined(
+                apply_a_mag,
+                rhs_cphf,
+                de,
+                tol,
+                max_cycle,
+                [fk for fk, _ in k_fits],
+                verbose=False,
+                all_single=cphf_single,
+            )
+        else:
+            u_vo, it_cphf, _ = _pcg(apply_a_mag, rhs_cphf, de, tol, max_cycle, verbose=False)
+    else:
+        u_vo = rhs_cphf / de[None] if (nv > 0 and nocc > 0) else np.zeros((3, nv, nocc), dtype=np.float64)
+        it_cphf = 0
+
+    d1_ov = 2.0 * (Cv @ u_vo @ Co.T)
+    d1_ov = d1_ov - d1_ov.transpose(0, 2, 1)
+    d1_gks = d1_ov + d1oo
+
+    # Exact FP64 first-order AO Fock matrix F^(1),x_AO
+    f1_ao = h1.copy()
+    for fk, wk in k_fits:
+        fk.set_k_single(False)
+        k_oo = fk.get_k_right([-2.0 * Co @ s1oo[x] for x in range(3)])
+        k_ov = fk.get_k_right([2.0 * (Cv @ u_vo[x]) for x in range(3)], anti=True)
+        f1_ao = f1_ao - 0.5 * wk * (k_oo + k_ov)
+    if current_mgga:
+        f1_ao = f1_ao - fit_j.vxc_current_kernel(0, Co, [2.0 * (Cv @ u_vo[x]) for x in range(3)])
+
+    timings["gks_cphf"] = time.perf_counter() - t0
+    timings["cphf_iterations"] = it_cphf
+
+    # Per-atom 1e magnetic integrals (GPU NuclearShielding contraction)
+    t0 = time.perf_counter()
+    use_gpu_nuclei = hasattr(fit_j, "giao_nuclei")
+    if use_gpu_nuclei:
+        dia_gks, para_gks = fit_j.giao_nuclei(dm0, d1_gks)
+        h01 = None
+    else:
+        dia_gks, h01 = _atom_terms(mol.copy(), dm0, keep_h01=True)
+        para_gks = np.einsum("ayuv,xvu->axy", h01, d1_gks, optimize=True)
+    timings["int1e_atom"] = time.perf_counter() - t0
+
+    ppm = ALPHA ** 2 * 1e6
+    sig_gks = (dia_gks + para_gks) * ppm
+
+    do_dyson = bool(correlated and include_dyson and noc > 0 and nv > 0)
+    do_mros = bool(
+        correlated
+        and include_mros
+        and float(tx.c_mr_os) != 0.0
+        and float(tx.omega_hi) > float(tx.omega_lo)
+        and float(tx.sigma2) > 0.0
+        and noc > 0
+        and nv > 0
+    )
+
+    if not (do_dyson or do_mros):
+        timings["total"] = time.perf_counter() - t_all
+        if return_parts:
+            z = np.zeros_like(sig_gks)
+            return sig_gks, dict(
+                dia=dia_gks * ppm,
+                para=para_gks * ppm,
+                gks=sig_gks,
+                corr=z,
+                dia_gks=dia_gks * ppm,
+                para_gks=para_gks * ppm,
+                dia_corr=z,
+                para_corr=z,
+                timings=timings,
+            )
+        return sig_gks
+
+    # Non-canonical symmetric-gauge first-order orbital rotation U^x and perturbed Fock F_cal^(1),x
+    t0 = time.perf_counter()
+    s1_mo = np.einsum("mp,xmn,nq->xpq", C, s1, C, optimize=True)
+    f1_mo = np.einsum("mp,xmn,nq->xpq", C, f1_ao, C, optimize=True)
+    u_full = -0.5 * s1_mo
+    u_full[:, nocc:, :nocc] = u_vo
+    u_full[:, :nocc, nocc:] = (u_vo + s1_mo[:, nocc:, :nocc]).transpose(0, 2, 1)
+    if ncore > 0 and noc > 0:
+        de_ic = eo_act[:, None] - e_core[None, :]
+        u_ic = -(f1_mo[:, ncore:nocc, :ncore] - s1_mo[:, ncore:nocc, :ncore] * e_core[None, None, :]) / de_ic[None]
+        u_full[:, ncore:nocc, :ncore] = u_ic
+        u_full[:, :ncore, ncore:nocc] = (u_ic + s1_mo[:, ncore:nocc, :ncore]).transpose(0, 2, 1)
+
+    f1_cal = f1_mo - u_full.transpose(0, 2, 1) * e[None, None, :] + e[None, :, None] * u_full
+    f1_cal = 0.5 * (f1_cal - f1_cal.transpose(0, 2, 1))
+    c1 = np.einsum("mp,xpq->xmq", C, u_full, optimize=True)
+    f1_oo_act = f1_cal[:, ncore:nocc, ncore:nocc]
+    f1_vv = f1_cal[:, nocc:, nocc:]
+    c1_act = c1[:, :, ncore:nocc]
+    c1_v = c1[:, :, nocc:]
+
+    # ---- Step 2: ONE fit_j B0/B1 pass + ONE fused GPU v7 response pass + ONE gamma_lagrangian_nmr pass ----
+    b0_j, b1_j = _build_b0_b1(fit_j, Co_act, Cv, c1_act, c1_v)
+    dmin = max(1e-4, float(ev.min() - eo_act.max()))
+    dmax = max(dmin + 1.0, float(ev.max() - eo_act.min()))
+    omegas, weights = imaginary_freq_quadrature(tx.nomega, dmin, dmax)
+    nmr_ozaki = int(tx.ozaki_slices) if int(tx.ozaki_slices) >= 2 else 0
+
+    p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, out_e = _v7_nmr_response_rks(
+        fit_j,
+        Co,
+        ncore,
+        Cv,
+        eo_act,
+        ev,
+        b0_j,
+        b1_j,
+        f1_oo_act,
+        f1_vv,
+        tx._dyson_pts,
+        omegas,
+        weights,
+        omega_lo=float(tx.omega_lo),
+        omega_hi=float(tx.omega_hi),
+        c_mr_os=float(tx.c_mr_os),
+        sigma2=float(tx.sigma2),
+        fxc_mode=int(tx.fxc_mode),
+        pgg_rho_cut=float(tx.pgg_rho_cut),
+        ralda_mode=int(ralda_mode),
+        include_dyson=do_dyson,
+        include_mros=do_mros,
+        need_mag=True,
+        ozaki_slices=nmr_ozaki,
+    )
+    del b0_j, b1_j
+
+    l0_ai, l1_ai, l0_ic, l1_ic = fit_j.gamma_lagrangian_nmr(Co, Co_act, C_core, Cv, c1, gam0, gam1)
+    del gam0, gam1
+    timings["corr_response"] = time.perf_counter() - t0
+
+    # ---- Step 3: Ground-state Real Z-Vector (0th-order orbital relaxation) ----
+    t0 = time.perf_counter()
+    z0_ca = np.zeros((noc, ncore), dtype=np.float64)
+    if ncore > 0 and noc > 0:
+        z0_ca = -l0_ic / (eo_act[:, None] - e_core[None, :])
+
+    d_unrel_0 = Co_act @ p0_oo @ Co_act.T + Cv @ p0_vv @ Cv.T
+    if ncore > 0 and noc > 0:
+        d_ca_0 = Co_act @ z0_ca @ C_core.T
+        d_unrel_0 = d_unrel_0 + d_ca_0 + d_ca_0.T
+
+    fit_j.fxc_set_ref(X_rks)
+
+    def fxc_apply_sym(mat):
+        norm = float(np.linalg.norm(mat))
+        if norm < 1e-18:
+            return np.zeros_like(mat)
+        # Normalize direction so central-FD step h=1e-6 never underflows into FP64 noise when ||mat|| << 1
+        return norm * _v7_fxc_apply_sym(fit_j, mat / norm, 1.0e-6, **xc_kw)
+
+    def fxc_apply_ov_right(z_mat, cx):
+        norm = float(np.linalg.norm(z_mat))
+        if norm < 1e-18:
+            return np.zeros((nao, nocc), dtype=np.float64)
+        # Scale-invariant linear action required for PCG convergence when search direction ||p|| -> 1e-12
+        return norm * _v7_fxc_apply_ov_right(fit_j, cx / norm, Co, 1.0e-6, **xc_kw)
+
+    k_chunk = max(16, min(nocc, 64))
+    giao_chunk = max(8, min(nocc, 32))
+
+    k0_unrel = np.zeros((nao, nao), dtype=np.float64)
+    if a_sr != 0.0:
+        k0_unrel -= 0.5 * a_sr * _k_sym(fit_j, d_unrel_0, max_cols=k_chunk)
+    if w_klr != 0.0:
+        k0_unrel -= 0.5 * w_klr * _k_sym(fit_x, d_unrel_0, max_cols=k_chunk)
+    k0_unrel = 0.5 * (k0_unrel + k0_unrel.T)
+    a0_unrel = fit_j.get_j(d_unrel_0) + fxc_apply_sym(d_unrel_0) + k0_unrel
+    a0_unrel = 0.5 * (a0_unrel + a0_unrel.T)
+    rhs_z0 = -(l0_ai + 2.0 * (Cv.T @ a0_unrel @ Co))
+
+    def apply_z0(z_arr):
+        z_mat = z_arr[0]
+        cx = Cv @ z_mat
+        dm_z = cx @ Co.T
+        dm_z = dm_z + dm_z.T
+        h_z_co = fit_j.get_j(dm_z) @ Co + fxc_apply_ov_right(z_mat, cx)
+        for fk, wk in k_fits:
+            kz = fk.get_k_right([cx], anti=False)[0]
+            h_z_co -= 0.5 * wk * ((kz + kz.T) @ Co)
+        return (de * z_mat + 2.0 * (Cv.T @ h_z_co))[None, :, :]
+
+    for fk, _ in k_fits:
+        fk.set_k_single(False)
+    fit_j.set_k_single(False)
+
+    if nv > 0 and nocc > 0:
+        if cphf_single:
+            z0_fits = [fit_j] + [fk for fk, _ in k_fits if fk is not fit_j]
+            z0_sol, it_z0 = _cphf_refined(
+                apply_z0, rhs_z0[None, :, :], de, tol, max_cycle, z0_fits, verbose=False, all_single=False
+            )
+        else:
+            z0_sol, it_z0, _ = _pcg(apply_z0, rhs_z0[None, :, :], de, tol, max_cycle, verbose=False)
+        z0 = z0_sol[0]
+    else:
+        z0 = np.zeros((nv, nocc), dtype=np.float64)
+        it_z0 = 0
+
+    cx_z0 = Cv @ z0
+    d_z0_vo = cx_z0 @ Co.T
+    d_corr_0 = d_unrel_0 + d_z0_vo + d_z0_vo.T
+
+    k0_tot = k0_unrel.copy()
+    for fk, wk in k_fits:
+        kz0 = fk.get_k_right([cx_z0], anti=False)[0]
+        k0_tot -= 0.5 * wk * (kz0 + kz0.T)
+    a0_tot = fit_j.get_j(d_corr_0) + fxc_apply_sym(d_corr_0) + k0_tot
+    a0_tot = 0.5 * (a0_tot + a0_tot.T)
+    timings["zvec_real"] = time.perf_counter() - t0
+    timings["zvec_real_iterations"] = it_z0
+
+    # ---- Step 4: First-Order Magnetic Imaginary Z-Vector ----
+    t0 = time.perf_counter()
+    z1_ca = np.zeros((3, noc, ncore), dtype=np.float64)
+    if ncore > 0 and noc > 0:
+        de_ic = eo_act[:, None] - e_core[None, :]
+        f1_cc = f1_cal[:, :ncore, :ncore]
+        for x in range(3):
+            rhs_ic = l1_ic[x] + f1_oo_act[x] @ z0_ca - z0_ca @ f1_cc[x]
+            z1_ca[x] = -rhs_ic / de_ic
+
+    p0_mo = np.zeros((nao, nao), dtype=np.float64)
+    p0_mo[ncore:nocc, ncore:nocc] = p0_oo
+    p0_mo[nocc:, nocc:] = p0_vv
+    p0_mo[nocc:, :nocc] = z0
+    p0_mo[:nocc, nocc:] = z0.T
+    if ncore > 0 and noc > 0:
+        p0_mo[ncore:nocc, :ncore] = z0_ca
+        p0_mo[:ncore, ncore:nocc] = z0_ca.T
+
+    m1_known = np.zeros((3, nao, nao), dtype=np.float64)
+    for x in range(3):
+        p1_mo = np.zeros((nao, nao), dtype=np.float64)
+        p1_mo[ncore:nocc, ncore:nocc] = p1_oo[x]
+        p1_mo[nocc:, nocc:] = p1_vv[x]
+        if ncore > 0 and noc > 0:
+            p1_mo[ncore:nocc, :ncore] = z1_ca[x]
+            p1_mo[:ncore, ncore:nocc] = -z1_ca[x].T
+        d_rot = c1[x] @ p0_mo @ C.T
+        d_rot = d_rot - d_rot.T
+        m1_known[x] = d_rot + C @ p1_mo @ C.T
+
+    # Explicit GIAO derivative of Fock operator applied to D_corr^(0)
+    vj1_m0, _ = fit_j.giao_jk(None, dm=d_corr_0, need_j=True, need_k=False)
+    a1_known = vj1_m0.copy()
+    if a_sr != 0.0:
+        a1_known -= 0.5 * a_sr * _giao_k_sym(fit_j, d_corr_0, max_cols=giao_chunk)
+    if w_klr != 0.0:
+        a1_known -= 0.5 * w_klr * _giao_k_sym(fit_x, d_corr_0, max_cols=giao_chunk)
+
+    m0_norm = float(np.linalg.norm(d_corr_0))
+    if m0_norm > 1e-18:
+        a1_known += m0_norm * _v7_fxc_giao(fit_j, d_corr_0 / m0_norm, 1.0e-6, **xc_kw)
+
+    # Antisymmetric M1_known exchange response
+    for x in range(3):
+        if a_sr != 0.0:
+            a1_known[x] -= 0.5 * a_sr * _k_anti(fit_j, m1_known[x], max_cols=k_chunk)
+        if w_klr != 0.0:
+            a1_known[x] -= 0.5 * w_klr * _k_anti(fit_x, m1_known[x], max_cols=k_chunk)
+
+    # Exact Dobson c-mGGA correlated current response (both Piece I + Piece II, strictly gauge-invariant!)
+    if current_mgga:
+        l_gks = [-0.5 * X_rks @ s1oo[x] + np.sqrt(2.0) * (Cv @ u_vo[x]) for x in range(3)]
+        a1_known += _dobson_correlated_current_a1(fit_j, X_rks, l_gks, d_corr_0, m1_known, xc_kw)
+
+    f1_oo_all = f1_cal[:, :nocc, :nocc]
+    rhs_z1 = np.zeros((3, nv, nocc), dtype=np.float64)
+    for x in range(3):
+        term_f = f1_vv[x] @ z0 - z0 @ f1_oo_all[x]
+        term_h = 2.0 * (-c1_v[x].T @ a0_tot @ Co + Cv.T @ a0_tot @ c1[x, :, :nocc] + Cv.T @ a1_known[x] @ Co)
+        rhs_z1[x] = -(l1_ai[x] + term_f + term_h)
+
+    if (k_fits or current_mgga) and nv > 0 and nocc > 0:
+        if k_fits:
+            z1, it_z1 = _cphf_refined(
+                apply_a_mag,
+                rhs_z1,
+                de,
+                tol,
+                max_cycle,
+                [fk for fk, _ in k_fits],
+                verbose=False,
+                all_single=cphf_single,
+            )
+        else:
+            z1, it_z1, _ = _pcg(apply_a_mag, rhs_z1, de, tol, max_cycle, verbose=False)
+    else:
+        z1 = rhs_z1 / de[None] if (nv > 0 and nocc > 0) else np.zeros((3, nv, nocc), dtype=np.float64)
+        it_z1 = 0
+
+    d_corr_1 = m1_known.copy()
+    for x in range(3):
+        dz = Cv @ z1[x] @ Co.T
+        d_corr_1[x] += dz - dz.T
+    timings["zvec_imag"] = time.perf_counter() - t0
+    timings["zvec_imag_iterations"] = it_z1
+
+    # ---- Step 5: Assemble total shielding tensors (ppm) ----
+    t0 = time.perf_counter()
+    d_corr_0_sym = 0.5 * (d_corr_0 + d_corr_0.T)
+    d_corr_1_anti = 0.5 * (d_corr_1 - d_corr_1.transpose(0, 2, 1))
+    if use_gpu_nuclei:
+        dia_corr, para_corr = fit_j.giao_nuclei(d_corr_0_sym, d_corr_1_anti)
+    else:
+        dia_corr, _ = _atom_terms(mol.copy(), d_corr_0_sym, keep_h01=False)
+        para_corr = np.einsum("ayuv,xvu->axy", h01, d_corr_1_anti, optimize=True)
+
+    sig_corr = (dia_corr + para_corr) * ppm
+    sig_tot = sig_gks + sig_corr
+    timings["assemble"] = time.perf_counter() - t0
+    timings["total"] = time.perf_counter() - t_all
+
+    if return_parts:
+        return sig_tot, dict(
+            dia=(dia_gks + dia_corr) * ppm,
+            para=(para_gks + para_corr) * ppm,
+            gks=sig_gks,
+            corr=sig_corr,
+            dia_gks=dia_gks * ppm,
+            para_gks=para_gks * ppm,
+            dia_corr=dia_corr * ppm,
+            para_corr=para_corr * ppm,
+            ec_dyson=float(out_e[0]),
+            ec_mr_os=float(out_e[1]),
+            ec_os_hi=float(out_e[2]),
+            ec_os_lo=float(out_e[3]),
+            timings=timings,
+        )
+    return sig_tot

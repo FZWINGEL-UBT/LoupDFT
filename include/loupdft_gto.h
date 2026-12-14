@@ -570,17 +570,74 @@ int ldft_gto_vxc_giao_v7(ldft_gto* g, double x_scale, double c_scale, double ome
 int ldft_gto_vxc_giao_uks_v7(ldft_gto* g, double x_scale, double c_scale, double omega_x, double omega_c_lo,
                              double omega_c_hi, double c_mr_os, const double* xa, int na, const double* xb, int nb,
                              double* va, double* vb);
+int ldft_gto_vxc_giao_current_rhs_v7(ldft_gto* g, double x_scale, double c_scale, double omega_x, double omega_c_lo,
+                                     double omega_c_hi, double c_mr_os, const double* x, int ncol, const double* l_oo,
+                                     double* v_curr);
+int ldft_gto_fxc_apply_v7(ldft_gto* g, double x_scale, double c_scale, double omega_x, double omega_c_lo,
+                          double omega_c_hi, double c_mr_os, const double* dx, const double* dy, int ncol_d, double h,
+                          int proj_right, double* v);
+int ldft_gto_fxc_giao_v7(ldft_gto* g, double x_scale, double c_scale, double omega_x, double omega_c_lo,
+                         double omega_c_hi, double c_mr_os, const double* dm_delta, double h, double* v);
+int ldft_gto_xc_grad_v7(ldft_gto* g, double x_scale, double c_scale, double omega_x, double omega_c_lo,
+                        double omega_c_hi, double c_mr_os, const double* x, int ncol, int natm, const double* atoms,
+                        const int* ao_atom, const int* owner, const double* vol, const double* radii_a, double* grad,
+                        double* exc);
+int ldft_gto_xc_grad_uks_v7(ldft_gto* g, double x_scale, double c_scale, double omega_x, double omega_c_lo,
+                            double omega_c_hi, double c_mr_os, const double* xa, int na, const double* xb, int nb,
+                            int natm, const double* atoms, const int* ao_atom, const int* owner, const double* vol,
+                            const double* radii_a, double* grad, double* exc);
+int ldft_gto_xc_grad_relaxed_v7(ldft_gto* g, double x_scale, double c_scale, double omega_x, double omega_c_lo,
+                                double omega_c_hi, double c_mr_os, const double* x, int ncol, const double* p_corr,
+                                double h, int natm, const double* atoms, const int* ao_atom, const int* owner,
+                                const double* vol, const double* radii_a, double* grad, double* exc);
+int ldft_gto_xc_grad_relaxed_uks_v7(ldft_gto* g, double x_scale, double c_scale, double omega_x, double omega_c_lo,
+                                    double omega_c_hi, double c_mr_os, const double* xa, int na, const double* xb,
+                                    int nb, const double* pa_corr, const double* pb_corr, double h, int natm,
+                                    const double* atoms, const int* ao_atom, const int* owner, const double* vol,
+                                    const double* radii_a, double* grad, double* exc);
 /* out_e[6] = {ec_drpa, ec_dyson, ec_mr_os, ec_os_hi, ec_os_lo, x_min}; out_t[4] = {t_grid, t_bia, t_dyson, t_mros}. */
 int ldft_gto_v7_corr(ldft_gto* g, const double* co_full, int nocc_full, int ncore, const double* cv, int nvirt,
                      const double* eps_o_act, const double* eps_v, const double* points, int npoints, double omega_lo,
                      double omega_hi, double sigma2, const double* omegas, const double* weights, int nomega,
                      int ozaki_slices, double* out_e, double* out_t);
+int ldft_gto_v7_corr_ex(ldft_gto* g, const double* co_full, int nocc_full, int ncore, const double* cv, int nvirt,
+                        const double* eps_o_act, const double* eps_v, const double* points, int npoints,
+                        double omega_lo, double omega_hi, double sigma2, const double* omegas, const double* weights,
+                        int nomega, int ozaki_slices, int fxc_mode, double pgg_rho_cut, double* out_e, double* out_t);
 int ldft_gto_v7_corr_uks(ldft_gto* g, const double* co_a_full, int nocca_full, int ncore_a, const double* cv_a,
                          int nvirta, const double* eps_oa_act, const double* eps_va, const double* co_b_full,
                          int noccb_full, int ncore_b, const double* cv_b, int nvirtb, const double* eps_ob_act,
                          const double* eps_vb, const double* points, int npoints, double omega_lo, double omega_hi,
                          double sigma2, const double* omegas, const double* weights, int nomega, int ozaki_slices,
                          double* out_e, double* out_t);
+int ldft_gto_v7_corr_uks_ex(ldft_gto* g, const double* co_a_full, int nocca_full, int ncore_a, const double* cv_a,
+                            int nvirta, const double* eps_oa_act, const double* eps_va, const double* co_b_full,
+                            int noccb_full, int ncore_b, const double* cv_b, int nvirtb, const double* eps_ob_act,
+                            const double* eps_vb, const double* points, int npoints, double omega_lo, double omega_hi,
+                            double sigma2, const double* omegas, const double* weights, int nomega, int ozaki_slices,
+                            int fxc_mode, double pgg_rho_cut, double* out_e, double* out_t);
+/* Strict O(N^3), O(N^2)-VRAM AO-LS-THC TenXC v7 post-SCF correlation (RKS & UKS) reusing thc built on fit_j. */
+int ldft_gto_thc_v7_corr(ldft_gto* g, ldft_gto_thc* thc, const double* co_full, int nocc_full, int ncore,
+                         const double* cv, int nvirt, const double* eps_o_act, const double* eps_v,
+                         const double* points, int npoints, double omega_lo, double omega_hi, double sigma2,
+                         const double* omegas, const double* weights, int nomega, int ozaki_slices, int fxc_mode,
+                         double pgg_rho_cut, double* out_e, double* out_t);
+int ldft_gto_thc_v7_corr_uks(ldft_gto* g, ldft_gto_thc* thc, const double* co_a_full, int nocca_full, int ncore_a,
+                             const double* cv_a, int nvirta, const double* eps_oa_act, const double* eps_va,
+                             const double* co_b_full, int noccb_full, int ncore_b, const double* cv_b, int nvirtb,
+                             const double* eps_ob_act, const double* eps_vb, const double* points, int npoints,
+                             double omega_lo, double omega_hi, double sigma2, const double* omegas,
+                             const double* weights, int nomega, int ozaki_slices, int fxc_mode, double pgg_rho_cut,
+                             double* out_e, double* out_t);
+/* Native GPU O(N^3)/O(N^4) TenXC v7 analytic GIAO NMR & nuclear-gradient response (RKS, single fit_j pass). */
+int ldft_gto_v7_nmr_response(ldft_gto* g, const double* co_full, int nocc_full, int ncore, const double* cv, int nvirt,
+                             const double* eo_act, const double* ev, const double* b0_ia, const double* b1_ia,
+                             const double* f1_oo_act, const double* f1_vv, const double* points, int npoints,
+                             const double* omegas, const double* weights, int nomega, double omega_lo, double omega_hi,
+                             double c_mr_os, double sigma2, int fxc_mode, double pgg_rho_cut, int ralda_mode,
+                             int include_dyson, int include_mros, int need_mag, int ozaki_slices, double* p0_oo,
+                             double* p0_vv, double* gam0, double* p1_oo, double* p1_vv, double* gam1, double* m_v_lo,
+                             double* m_v_hi, double* out_e);
 
 #ifdef __cplusplus
 }
