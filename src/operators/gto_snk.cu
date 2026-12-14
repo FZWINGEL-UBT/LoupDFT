@@ -5,6 +5,9 @@
 //   - Izsak & Neese, J. Chem. Phys. 135, 144105 (2011).
 //   - Helmich-Paris, de Souza, Neese, Izsak, J. Chem. Phys. 155, 104109 (2021).
 //   - Laqua, Thompson, Kussmann, Ochsenfeld, J. Chem. Theory Comput. 16, 2046 (2020).
+//   - Gill & Adamson, Chem. Phys. Lett. 261, 105 (1996); Ahlrichs, Phys. Chem. Chem. Phys. 8, 3072 (2006)
+//     (exact erf(omega * r) / r Rys quadrature shift).
+//   - Parrish, Hohenstein, Martinez & Sherrill, J. Chem. Phys. 137, 224106 (2012) (LS-THC AO collocation).
 #include "operators/gto_snk.hpp"
 
 #include <algorithm>
@@ -23,6 +26,7 @@
 #include "numerics/gto_rys.cuh"
 #include "numerics/gto_rys.hpp"
 #include "numerics/ozaki.hpp"
+#include "operators/gto_df.hpp"
 
 namespace ldft::gto {
 namespace {
@@ -361,7 +365,8 @@ __global__ __launch_bounds__(128) void snk_pair_kernel(
     const SnkPrimPairT<Real>* __restrict__ prims, const Real* __restrict__ rys, const Real* __restrict__ px,
     const Real* __restrict__ py, const Real* __restrict__ pz, int ng, int ncart, const Real* __restrict__ f,
     Real* __restrict__ g_out, const Real* __restrict__ fmax, Real lo0, Real lo1, Real lo2, Real hi0, Real hi1,
-    Real hi2, Real chunk_thr, const float* __restrict__ fmax_f, SnkBoxF box_f, float lo_thr_f, float hyb_thr_f) {
+    Real hi2, Real chunk_thr, const float* __restrict__ fmax_f, SnkBoxF box_f, float lo_thr_f, float hyb_thr_f,
+    Real omega2) {
   constexpr int NA = (LA + 1) * (LA + 2) / 2;
   constexpr int NB = (LB + 1) * (LB + 2) / 2;
   constexpr int E = LA + LB;
@@ -436,12 +441,17 @@ __global__ __launch_bounds__(128) void snk_pair_kernel(
 
     for (int k = pr.p0; k < pr.p0 + pr.np; ++k) {
       const SnkPrimPairT<Real> pp = prims[k];
+      // Exact Gill-Adamson (1996) / Ahlrichs (2006) Rys modification for erf(omega r) / r:
+      // theta = omega^2 / (p + omega^2), T_eff = p * theta * |P - g|^2, u_eff = theta * u
+      // (sqrt(theta) prefactor already folded into pp.pref and pp.bound at build time).
+      const Real theta = (omega2 > Real(0)) ? (omega2 / (pp.p + omega2)) : Real(1);
+      const Real p_eff = pp.p * theta;
       if (pr.np > 1) {
         const Real dp = box_sphere_dist(pp.P, Real(0), lo, hi);
-        if (pp.bound * rsqrt_t(Real(1) + Real(0.5) * pp.p * dp * dp) * fm < chunk_thr) continue;
+        if (pp.bound * rsqrt_t(Real(1) + Real(0.5) * p_eff * dp * dp) * fm < chunk_thr) continue;
       }
       const Real pcx = pp.P[0] - gx, pcy = pp.P[1] - gy, pcz = pp.P[2] - gz;
-      const Real T = pp.p * (pcx * pcx + pcy * pcy + pcz * pcz);
+      const Real T = p_eff * (pcx * pcx + pcy * pcy + pcz * pcz);
 
       if constexpr (LA == 0 && LB == 0) {
         const Real v = pp.pref * eval_f0_fast(rys, T);
@@ -453,10 +463,11 @@ __global__ __launch_bounds__(128) void snk_pair_kernel(
       } else if constexpr (LA == 1 && LB == 0) {
         Real u[1], w[1];
         eval_rys_fast<1>(rys, T, u, w);
+        const Real ur = theta * u[0];
         const Real g0 = pp.pref * w[0];
-        const Real v0 = (pp.PA[0] - u[0] * pcx) * g0;
-        const Real v1 = (pp.PA[1] - u[0] * pcy) * g0;
-        const Real v2 = (pp.PA[2] - u[0] * pcz) * g0;
+        const Real v0 = (pp.PA[0] - ur * pcx) * g0;
+        const Real v1 = (pp.PA[1] - ur * pcy) * g0;
+        const Real v2 = (pp.PA[2] - ur * pcz) * g0;
 #pragma unroll
         for (int s = 0; s < NSET; ++s) {
           const Real fbs = fb[s][0];
@@ -471,7 +482,7 @@ __global__ __launch_bounds__(128) void snk_pair_kernel(
         const Real inv2p = Real(0.5) / pp.p;
 #pragma unroll
         for (int r = 0; r < NR; ++r) {
-          const Real ur = u[r];
+          const Real ur = theta * u[r];
           const Real b10 = (Real(1) - ur) * inv2p;
           Real Ix[(LA + 1) * (LB + 1)], Iy[(LA + 1) * (LB + 1)], Iz[(LA + 1) * (LB + 1)];
           axis_1d<Real, LA, LB>(pp.PA[0] - ur * pcx, b10, ab0, w[r] * pp.pref, Ix);
@@ -525,7 +536,8 @@ __global__ __launch_bounds__(128) void snk_pair_general_kernel(
     const SnkShellPairT<Real>* __restrict__ pairs, const SnkPrimPairT<Real>* __restrict__ prims,
     const double* __restrict__ rys64, const Real* __restrict__ px, const Real* __restrict__ py,
     const Real* __restrict__ pz, int ng, int ncart, const Real* __restrict__ f, Real* __restrict__ g_out,
-    const Real* __restrict__ fmax, Real lo0, Real lo1, Real lo2, Real hi0, Real hi1, Real hi2, Real chunk_thr) {
+    const Real* __restrict__ fmax, Real lo0, Real lo1, Real lo2, Real hi0, Real hi1, Real hi2, Real chunk_thr,
+    double omega2) {
   const int g = blockIdx.y * 128 + threadIdx.x;
   if (g >= ng) return;
 
@@ -569,15 +581,18 @@ __global__ __launch_bounds__(128) void snk_pair_general_kernel(
     for (int k = pr.p0; k < pr.p0 + pr.np; ++k) {
       const SnkPrimPairT<Real> pp = prims[k];
       const double p = static_cast<double>(pp.p);
+      // Gill & Adamson (1996) / Ahlrichs (2006) erf(omega r) / r Rys shift (sqrt(theta) already in pp.pref).
+      const double theta = (omega2 > 0.0) ? (omega2 / (p + omega2)) : 1.0;
+      const double p_eff = p * theta;
       const double pc[3] = {static_cast<double>(pp.P[0]) - static_cast<double>(gx),
                             static_cast<double>(pp.P[1]) - static_cast<double>(gy),
                             static_cast<double>(pp.P[2]) - static_cast<double>(gz)};
-      const double T = p * (pc[0] * pc[0] + pc[1] * pc[1] + pc[2] * pc[2]);
+      const double T = p_eff * (pc[0] * pc[0] + pc[1] * pc[1] + pc[2] * pc[2]);
       const double inv2p = 0.5 / p;
       const double pref = static_cast<double>(pp.pref);
 
       for (int r = 0; r < nr; ++r) {
-        const double ur = rys_value(rys64, nr, T, r);
+        const double ur = theta * rys_value(rys64, nr, T, r);
         const double wr = rys_value(rys64, nr, T, nr + r);
         const double b10 = (1.0 - ur) * inv2p;
         double I[3][7][7];
@@ -669,7 +684,7 @@ void launch_fast_classes(const Device& dev, const SnkPairGroup* groups, const in
                          const SnkShellPairT<Real>* pairs, const SnkPrimPairT<Real>* prims, const Real* rys,
                          const Real* px, const Real* py, const Real* pz, int ng, int ncart, const Real* f, Real* g_out,
                          const Real* fmax, Real lo0, Real lo1, Real lo2, Real hi0, Real hi1, Real hi2, Real thr,
-                         const float* fmax_f, SnkBoxF box_f, float lo_thr_f, float hyb_thr_f) {
+                         const float* fmax_f, SnkBoxF box_f, float lo_thr_f, float hyb_thr_f, Real omega2) {
   const int gy = (ng + 127) / 128;
   auto go = [&](auto la_c, auto lb_c, int cid) {
     constexpr int LA = decltype(la_c)::value;
@@ -685,12 +700,12 @@ void launch_fast_classes(const Device& dev, const SnkPairGroup* groups, const in
         for (int s = 0; s < NSET; ++s) {
           snk_pair_kernel<Real, LA, LB, 1><<<dim3(gy, cnt), 128, 0, dev.stream()>>>(
               groups + g0[cid] + off, pairs, prims, rys, px, py, pz, ng, ncart, f + s * ss, g_out + s * ss, fmax, lo0,
-              lo1, lo2, hi0, hi1, hi2, thr, fmax_f, box_f, lo_thr_f, hyb_thr_f);
+              lo1, lo2, hi0, hi1, hi2, thr, fmax_f, box_f, lo_thr_f, hyb_thr_f, omega2);
         }
       } else {
         snk_pair_kernel<Real, LA, LB, NSET><<<dim3(gy, cnt), 128, 0, dev.stream()>>>(
             groups + g0[cid] + off, pairs, prims, rys, px, py, pz, ng, ncart, f, g_out, fmax, lo0, lo1, lo2, hi0, hi1,
-            hi2, thr, fmax_f, box_f, lo_thr_f, hyb_thr_f);
+            hi2, thr, fmax_f, box_f, lo_thr_f, hyb_thr_f, omega2);
       }
     }
     LDFT_CUDA(gpuGetLastError());
@@ -753,8 +768,13 @@ void compute_sum_wphi(Device& dev, int n, int na, const double* phi, const doubl
 
 GtoSnK::GtoSnK(Device& dev, const std::vector<Shell>& shells, const std::vector<double>& exps,
                const std::vector<double>& coefs, const double* c2s, int nao,
-               const std::vector<double>& points, int block)
-    : dev_(dev), nshell_(static_cast<int>(shells.size())), nao_(nao), npoints_(static_cast<int>(points.size() / 4)) {
+               const std::vector<double>& points, int block, double omega)
+    : dev_(dev),
+      nshell_(static_cast<int>(shells.size())),
+      nao_(nao),
+      npoints_(static_cast<int>(points.size() / 4)),
+      omega_(omega) {
+  LDFT_REQUIRE(omega_ >= 0.0, "GtoSnK: negative omega (" << omega_ << ") not supported; use omega >= 0");
   if (const char* env_thr = std::getenv("LOUPDFT_COSX_THR")) thr_ = std::atof(env_thr);
   if (const char* env_hyb = std::getenv("LOUPDFT_COSX_HYBRID_THR")) hybrid_thr_ = std::atof(env_hyb);
   if (block <= 0) {
@@ -907,6 +927,7 @@ GtoSnK::GtoSnK(Device& dev, const std::vector<Shell>& shells, const std::vector<
   for (const Chunk& c : chunks_) block_ = std::max(block_, c.n);
 
   // Build screened primitive & shell pairs, bucketed by (la, lb) class (la >= lb)
+  const double omega2 = omega_ * omega_;
   std::vector<SnkPrimPairT<double>> h_prims64;
   std::vector<std::vector<SnkShellPairT<double>>> cls_pairs(kSnkFastClasses + 1);
   for (int i = 0; i < nshell_; ++i) {
@@ -930,7 +951,11 @@ GtoSnK::GtoSnK(Device& dev, const std::vector<Shell>& shells, const std::vector<
           const double p = al + be;
           const double arg = al * be / p * ab2;
           if (arg > 60.0) continue;
-          const double pref = (2.0 * M_PI / p) * std::exp(-arg) * ca * cb * fac;
+          // Gill & Adamson (1996) / Ahlrichs (2006): fold sqrt(theta) into pref and use p_eff = p * theta
+          // for distance-decay screening so tight core primitives are never over-screened at finite omega.
+          const double theta = (omega2 > 0.0) ? (omega2 / (p + omega2)) : 1.0;
+          const double p_eff = p * theta;
+          const double pref = (2.0 * M_PI / p) * std::exp(-arg) * ca * cb * fac * std::sqrt(theta);
           double P[3], PA[3], PB[3];
           double pa2 = 0.0, pb2 = 0.0;
           for (int x = 0; x < 3; ++x) {
@@ -957,7 +982,7 @@ GtoSnK::GtoSnK(Device& dev, const std::vector<Shell>& shells, const std::vector<
           pp.bound = qbound;
           h_prims64.push_back(pp);
           sum_bound += qbound;
-          p_min = std::min(p_min, p);
+          p_min = std::min(p_min, p_eff);
           ++np;
         }
       }
@@ -1420,25 +1445,27 @@ void GtoSnK::run_chunks(const double* x, int nset, const double* ycart, int ncol
     const float lo_thr_f = static_cast<float>(base_thr * inv_swp);
     const float hyb_thr_f = hyb_on ? static_cast<float>(hybrid_thr_ * inv_swp) : 0.0f;
 
+    const double omega2_d = omega_ * omega_;
     auto dispatch = [&](auto* ptr_marker, const auto* p_pairs, const auto* p_prims, const auto* p_rys,
                         const auto* gx, const auto* gy, const auto* gz, const auto* p_f, auto* p_g,
                         const auto* p_fmax, auto xlo0, auto xlo1, auto xlo2, auto xhi0, auto xhi1, auto xhi2,
                         auto xthr) {
       using T = std::remove_pointer_t<decltype(ptr_marker)>;
+      const T omega2_t = static_cast<T>(omega2_d);
       if (nset == 1) {
         launch_fast_classes<T, 1>(dev_, groups_, class_g0_, class_ng_, p_pairs, p_prims, p_rys, gx, gy, gz, n, ncart_,
                                   p_f, p_g, p_fmax, xlo0, xlo1, xlo2, xhi0, xhi1, xhi2, xthr, fmax_f32, box_f,
-                                  lo_thr_f, hyb_thr_f);
+                                  lo_thr_f, hyb_thr_f, omega2_t);
       } else if (nset == 3) {
         launch_fast_classes<T, 3>(dev_, groups_, class_g0_, class_ng_, p_pairs, p_prims, p_rys, gx, gy, gz, n, ncart_,
                                   p_f, p_g, p_fmax, xlo0, xlo1, xlo2, xhi0, xhi1, xhi2, xthr, fmax_f32, box_f,
-                                  lo_thr_f, hyb_thr_f);
+                                  lo_thr_f, hyb_thr_f, omega2_t);
       } else {
         const i64 ss = static_cast<i64>(n) * ncart_;
         for (int s = 0; s < nset; ++s) {
           launch_fast_classes<T, 1>(dev_, groups_, class_g0_, class_ng_, p_pairs, p_prims, p_rys, gx, gy, gz, n,
                                     ncart_, p_f + s * ss, p_g + s * ss, p_fmax, xlo0, xlo1, xlo2, xhi0, xhi1, xhi2,
-                                    xthr, fmax_f32, box_f, lo_thr_f, hyb_thr_f);
+                                    xthr, fmax_f32, box_f, lo_thr_f, hyb_thr_f, omega2_t);
         }
       }
     };
@@ -1464,7 +1491,7 @@ void GtoSnK::run_chunks(const double* x, int nset, const double* ycart, int ncol
       for (int s = 0; s < nset; ++s) {
         snk_pair_general_kernel<Real><<<dim3(ngen, gy), 128, 0, dev_.stream()>>>(
             shells_, groups_ + class_g0_[kSnkFastClasses], d_pairs, d_prims, rys64_, cpx, cpy, cpz, n, ncart_,
-            f_buf + s * ss, g_buf + s * ss, fmax_buf, lo0, lo1, lo2, hi0, hi1, hi2, chunk_thr);
+            f_buf + s * ss, g_buf + s * ss, fmax_buf, lo0, lo1, lo2, hi0, hi1, hi2, chunk_thr, omega2_d);
         LDFT_CUDA(gpuGetLastError());
       }
     }
@@ -1527,6 +1554,101 @@ void GtoSnK::exchange_right(const double* x, int nset, double* k, bool anti) {
   LDFT_REQUIRE(ycart_cache_ && right_cols_ > 0, "GtoSnK::exchange_right: set_right not called");
   compute(x, nset, ycart_cache_, right_cols_, k, false, anti,
           anti ? ycart_cache_ + static_cast<i64>(ncart_) * right_cols_ : nullptr);
+}
+
+void eval_ao_on_points(Device& dev, const GtoDf& df, const std::vector<double>& points, double* d_x_ao,
+                       bool weight_quarter_root) {
+  LDFT_REQUIRE(points.size() % 4 == 0, "eval_ao_on_points: points length must be a multiple of 4 (x, y, z, w)");
+  const int npts = static_cast<int>(points.size() / 4);
+  const GtoDf::DevBasis& orb = df.orbital_basis();
+  const int nao = orb.nsph, nshell = orb.nshell, ncart = orb.ncart;
+  if (npts <= 0 || nao <= 0 || nshell <= 0) return;
+  LDFT_REQUIRE(d_x_ao != nullptr, "eval_ao_on_points: null output buffer");
+
+  // Compute each shell's starting spherical (or Cartesian) AO index from orb.shells on host.
+  std::vector<Shell> h_shells(nshell);
+  dev.download(h_shells.data(), orb.shells, static_cast<std::size_t>(nshell) * sizeof(Shell));
+  const bool cart = (ncart == nao);
+  std::vector<int> h_sph(nshell);
+  int off = 0;
+  for (int s = 0; s < nshell; ++s) {
+    LDFT_REQUIRE(h_shells[s].l >= 0 && ncart_of(h_shells[s].l) <= kSnkMaxCart,
+                 "eval_ao_on_points: orbital angular momentum l=" << h_shells[s].l << " outside [0, 6]");
+    h_sph[s] = off;
+    off += cart ? ncart_of(h_shells[s].l) : (2 * h_shells[s].l + 1);
+  }
+  LDFT_REQUIRE(off == nao, "eval_ao_on_points: shell AO count " << off << " != nao " << nao);
+
+  ArenaScope sc(dev.arena());
+  auto& ar = dev.arena();
+  int* d_sph = ar.alloc<int>(nshell);
+  dev.upload(d_sph, h_sph.data(), static_cast<std::size_t>(nshell) * sizeof(int));
+  double* d_pts = ar.alloc<double>(static_cast<i64>(npts) * 4);
+  dev.upload(d_pts, points.data(), static_cast<std::size_t>(npts) * 4 * sizeof(double));
+
+  const Shell* sh = orb.shells;
+  const double* ex = orb.exps;
+  const double* cf = orb.coefs;
+  const int* sph_off = orb.sph_off;
+  const int* sph_row = orb.sph_row;
+  const double* sph_val = orb.sph_val;
+  const i64 n_ao = nao;
+  const bool w_qroot = weight_quarter_root;
+
+  // Map consecutive threads across grid points g for the same shell s: zero warp divergence on (l, nprim)
+  // and coalesced reads from d_pts. Evaluates X_{alpha, g} = (w_g^{1/4} or 1) * chi_alpha(r_g) col-major.
+  parallel_for(dev, static_cast<i64>(npts) * nshell, [=] __device__(i64 idx) {
+    const int g = static_cast<int>(idx % npts);
+    const int s = static_cast<int>(idx / npts);
+    const Shell S = sh[s];
+    const int l = S.l;
+    const int nc = (l + 1) * (l + 2) / 2;
+    const int nsp = cart ? nc : (2 * l + 1);
+    const int ao0 = d_sph[s];
+    const double pw = d_pts[4LL * g + 3];
+    const double wt = w_qroot ? (pw > 0.0 ? sqrt(sqrt(pw)) : 0.0) : 1.0;
+    if (wt == 0.0) {
+      for (int j = 0; j < nsp; ++j) d_x_ao[(ao0 + j) + n_ao * g] = 0.0;
+      return;
+    }
+    const double dx = d_pts[4LL * g + 0] - S.center[0];
+    const double dy = d_pts[4LL * g + 1] - S.center[1];
+    const double dz = d_pts[4LL * g + 2] - S.center[2];
+    const double r2 = dx * dx + dy * dy + dz * dz;
+    double R = 0.0;
+    for (int p = 0; p < S.nprim; ++p) {
+      const double ar2 = ex[S.prim + p] * r2;
+      if (ar2 > 80.0) continue;
+      R += cf[S.prim + p] * exp(-ar2);
+    }
+    R *= S.fac * wt;
+    if (R == 0.0) {
+      for (int j = 0; j < nsp; ++j) d_x_ao[(ao0 + j) + n_ao * g] = 0.0;
+      return;
+    }
+    double xp[7], yp[7], zp[7];
+    xp[0] = 1.0;
+    yp[0] = 1.0;
+    zp[0] = 1.0;
+    for (int q = 1; q <= l; ++q) {
+      xp[q] = xp[q - 1] * dx;
+      yp[q] = yp[q - 1] * dy;
+      zp[q] = zp[q - 1] * dz;
+    }
+    double cv[kSnkMaxCart];
+    int m = 0;
+    for (int ii = l; ii >= 0; --ii)
+      for (int jj = l - ii; jj >= 0; --jj, ++m) {
+        const int kk = l - ii - jj;
+        cv[m] = xp[ii] * yp[jj] * zp[kk] * R;
+      }
+    for (int j = 0; j < nsp; ++j) {
+      const int ao = ao0 + j;
+      double v = 0.0;
+      for (int k = sph_off[ao], end = sph_off[ao + 1]; k < end; ++k) v += sph_val[k] * cv[sph_row[k] - S.cart];
+      d_x_ao[ao + n_ao * g] = v;
+    }
+  });
 }
 
 }  // namespace ldft::gto

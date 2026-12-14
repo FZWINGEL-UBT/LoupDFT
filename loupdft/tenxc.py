@@ -689,6 +689,7 @@ class TenXC:
         self._kref_uks_pending = self._vref_uks_pending = False
         self.timings: dict[str, float] = {}
         self._screened = False
+        self.used_thc = False
         self.e_c_ueg = self.e_c_pure_sr = 0.0
         self.converged = False
         self.e_scf = 0.0
@@ -801,6 +802,70 @@ class TenXC:
                 fit.close()
         self._on_grid = None
         release_cached_devices()
+
+    def _should_use_thc(self, fit_lr, nocc_act: int, nvirt_act: int, *, naux_est: int = 0) -> bool:
+        """Decide between Unified AO-LS-THC (O(N^2) VRAM) and exact RI for post-SCF correlation.
+
+        Controlled by ``LOUPDFT_TENXC_THC``:
+          - ``"0"`` / ``"off"``: always exact RI.
+          - ``"1"`` / ``"on"``: force Unified AO-LS-THC (whenever fit_lr is single-GPU stored dense).
+          - ``"auto"`` (default): exact RI for small molecules (nao < 240) and exact FP64 small-nocc
+            runs (rpa_f32=False and nocc_act <= 6), automatically engaging AO-LS-THC for nao >= 240
+            or whenever estimated RI B_{P,ia} VRAM exceeds 25% of free GPU memory.
+        """
+        mode = os.environ.get("LOUPDFT_TENXC_THC", "auto").strip().lower() or "auto"
+        if mode in ("0", "off", "false", "no"):
+            return False
+        if mode not in ("auto", "1", "on", "true", "yes"):
+            raise ValueError(f"LOUPDFT_TENXC_THC must be 'auto', '0'/'off', or '1'/'on', got {mode!r}")
+        xmode = self._XRING_MODES[self.xring]
+        eligible = (
+            (not self._screened)
+            and fit_lr is not None
+            and len(fit_lr.gpus) <= 1
+            and fit_lr.fit_method == "dense"
+            and (not fit_lr.direct)
+            and xmode in (0, 1, 2)
+        )
+        if not eligible:
+            return False
+        if mode in ("1", "on", "true", "yes"):
+            return True
+        if self.rpa_ozaki_slices > 0:
+            return False
+        naux_eff = max(int(getattr(fit_lr, "naux", 0)), int(naux_est))
+        elem_bytes = 4 if self.rpa_f32 else 8
+        spin_mult = 2 if self.unrestricted else 1
+        bia_bytes = naux_eff * int(nocc_act) * int(nvirt_act) * elem_bytes * spin_mult
+        if bia_bytes > 0:
+            import ctypes
+            from ._lib import lib
+
+            gpu = fit_lr.gpus[0] if fit_lr.gpus else -1
+            free_gib, total_gib = ctypes.c_double(), ctypes.c_double()
+            if lib().ldft_gpu_mem_info_on(gpu, ctypes.byref(free_gib), ctypes.byref(total_gib)) == 0:
+                free_bytes = free_gib.value * (1 << 30)
+                if free_bytes > 0.0 and bia_bytes > 0.25 * free_bytes:
+                    return True
+        if (not self.rpa_f32) and nocc_act <= 6:
+            return False
+        return self.mol.nao >= 240
+
+    def _should_use_df_sigma2_os(self, fit_lr, need_mp2: bool) -> bool:
+        """Auto-use O(N^4) DF contour-shifted sigma^2-OS-MP2 when c_sr_ss == 0 and nao >= 325."""
+        return (
+            need_mp2
+            and self.sr_mp2_mode == "sr_cross"
+            and self.c_sr_ss == 0.0
+            and self._reg_kind in (2, 3)
+            and self.mol.nao >= 325
+            and (not self._screened)
+            and fit_lr is not None
+            and len(fit_lr.gpus) <= 1
+            and fit_lr.fit_method == "dense"
+            and (not fit_lr.direct)
+            and self.rpa_ozaki_slices == 0
+        )
 
     def make_rdm1(self):
         """Converged 1-RDM in AO basis: (nao, nao) for closed-shell or (2, nao, nao) for unrestricted/ROKS."""
@@ -2631,6 +2696,7 @@ class TenXC:
                 self._kref_pending = self._kref_j_pending = self._vref_pending = False
                 self._kref_uks_pending = self._vref_uks_pending = False
                 self.converged = False
+                self.used_thc = False
                 self.timings.clear()
                 self.response_layout.clear()
                 self.e_tot = self.e_scf = self.e_base = self.e_x_lr_hf = self.e_x_sr_hf = np.nan
@@ -2642,6 +2708,7 @@ class TenXC:
         t_all = time.perf_counter()
         self.e_tot = np.nan
         self.converged = False
+        self.used_thc = False
         if not hasattr(self, "fit_j"):
             self.build()
         elif not hasattr(self, "fit_lr"):
@@ -2819,61 +2886,73 @@ class TenXC:
                 self.e_c_sr_os = self.e_c_sr_ss = 0.0
                 self.e_c_os_lr = self.e_c_ss_lr = self.e_c_os_full = self.e_c_ss_full = 0.0
                 need_mp2 = (self.c_sr_os != 0.0 or self.c_sr_ss != 0.0 or self.mp2_exact)
-                fuse_lr_mp2 = need_mp2 and self.sr_mp2_mode == "sr_cross" and (rpa_slices == mp2_slices)
-                t_rpa0 = time.perf_counter()
-                if fuse_lr_mp2 and xmode == 0:
-                    om_fused = np.append(omegas, self.kappa if self._reg_kind == 1 else 0.0)
-                    wt_fused = np.append(weights, 0.0)
-                    self.e_c_drpa, _, rpa_t = response_uks("rpa", fit_corr_lr, om_fused, wt_fused, 8, rpa_slices)
-                    self.e_c_xring = 0.0
-                    ec_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
-                    ec_ss_lr = float(rpa_t.get("ec_ss_mp2", 0.0))
-                elif fuse_lr_mp2 and xmode in (1, 2):
-                    self.e_c_drpa, self.e_c_xring, rpa_t = response_uks(
-                        "rpa", fit_corr_lr, omegas, weights, 8 + xmode, rpa_slices)
-                    ec_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
-                    ec_ss_lr = float(rpa_t.get("ec_ss_mp2", 0.0))
-                else:
-                    self.e_c_drpa, self.e_c_xring, rpa_t = response_uks(
-                        "rpa", fit_corr_lr, omegas, weights, xmode, rpa_slices)
-                self.timings["rpa_total"] = time.perf_counter() - t_rpa0
-                for k, v in rpa_t.items():
-                    if k not in ("ec_os_mp2", "ec_ss_mp2"):
-                        self.timings[f"rpa_{k}"] = v
+                nocc_act_u = max(int(eo_a_c.size), int(eo_b_c.size))
+                nvirt_act_u = max(int(ev_a.size), int(ev_b.size))
+                naux_est_u = (
+                    fit_corr_full.naux if fit_corr_full is not None
+                    else (self.auxmol_corr.nao if self.auxmol_corr is not None else 0)
+                )
+                use_thc = self._should_use_thc(fit_corr_lr, nocc_act_u, nvirt_act_u, naux_est=naux_est_u)
+                if use_thc:
+                    from .gto import DensityFit, ThcFit
 
-                if need_mp2:
-                    u_nodes = np.array([self.kappa if self._reg_kind == 1 else 0.0], dtype=float)
-                    u_weights = np.array([1.0], dtype=float)
-                    if self.sr_mp2_mode == "sr_cross":
-                        t_sr0 = time.perf_counter()
-                        if not fuse_lr_mp2:
-                            ec_os_lr, ec_ss_lr, _ = response_uks(
-                                "os_lr", fit_corr_lr, u_nodes, u_weights, 7, mp2_slices)
-                        t_sr_lr = time.perf_counter()
-                        if self.auxmol_corr is not None:
-                            from ._lib import release_cached_devices
-                            from .gto import DensityFit
-                            owned_corr_fits.clear()
-                            fit_corr_lr = None
-                            release_cached_devices()
-                            t_cf1 = time.perf_counter()
-                            fit_corr_full = DensityFit(self.mol, self.auxmol_corr, fit_method="dense",
-                                                       gpus=self._fit_gpus, omega=0.0, grid_gib=0.0,
-                                                       _require_stored=True)
-                            owned_corr_fits.append(fit_corr_full)
-                            self.timings["df_corr_full_build"] = time.perf_counter() - t_cf1
-                        t_sr_f0 = time.perf_counter()
-                        ec_os_full, ec_ss_full, sr_t = response_uks(
-                            "os_full", fit_corr_full, u_nodes, u_weights, 7, mp2_slices)
-                        t_sr1 = time.perf_counter()
-                        self.e_c_os_lr, self.e_c_ss_lr = float(ec_os_lr), float(ec_ss_lr)
-                        self.e_c_os_full, self.e_c_ss_full = float(ec_os_full), float(ec_ss_full)
-                        self.e_c_sr_os = self.c_sr_os * (ec_os_full - ec_os_lr)
-                        self.e_c_sr_ss = self.c_sr_ss * (ec_ss_full - ec_ss_lr)
-                        self.timings["sr_mp2_total"] = (t_sr_lr - t_sr0) + (t_sr1 - t_sr_f0)
-                    else:
+                    self.used_thc = True
+                    need_thc_sr = need_mp2 and self.sr_mp2_mode == "sr_cross"
+                    if need_thc_sr and self.auxmol_corr is not None and fit_corr_full is None:
+                        t_cf1 = time.perf_counter()
+                        fit_corr_full = DensityFit(self.mol, self.auxmol_corr, fit_method="dense",
+                                                   gpus=self._fit_gpus, omega=0.0, grid_gib=0.0,
+                                                   _require_stored=True)
+                        owned_corr_fits.append(fit_corr_full)
+                        self.timings["df_corr_full_build"] = time.perf_counter() - t_cf1
+                    t_thc0 = time.perf_counter()
+                    thc = ThcFit(
+                        fit_corr_lr,
+                        fit_full=fit_corr_full if need_thc_sr else None,
+                        sr_omega=self.omega if need_thc_sr else 0.0,
+                    )
+                    self.timings["thc_build"] = time.perf_counter() - t_thc0
+                    try:
+                        t_rpa0 = time.perf_counter()
+                        self.e_c_drpa, self.e_c_xring, rpa_t = thc.lr_rpa_xring_uks(
+                            co_a_c, cv_a, eo_a_c, ev_a, co_b_c, cv_b, eo_b_c, ev_b,
+                            omegas, weights, xring_mode=xmode, use_f32=self.rpa_f32,
+                            response_gpus=self.response_gpus,
+                        )
+                        self.timings["rpa_total"] = time.perf_counter() - t_rpa0
+                        if self.response_gpus is not None and "response_layout" in rpa_t:
+                            self.response_layout["rpa"] = rpa_t.pop("response_layout")
+                        for k, v in rpa_t.items():
+                            if k not in ("ec_os_mp2", "ec_ss_mp2"):
+                                self.timings[f"rpa_{k}"] = v
+                        if need_thc_sr:
+                            t_sr0 = time.perf_counter()
+                            ec_os_diff, ec_ss_diff, sr_t = thc.sr_cross_mp2_uks(
+                                co_a_c, cv_a, eo_a_c, ev_a, co_b_c, cv_b, eo_b_c, ev_b,
+                                reg_kind=self._reg_kind, reg_param=self._reg_param,
+                                use_f32=self.rpa_f32, response_gpus=self.response_gpus,
+                            )
+                            self.timings["sr_mp2_total"] = time.perf_counter() - t_sr0
+                            if self.response_gpus is not None and "response_layout" in sr_t:
+                                self.response_layout["sr_cross"] = sr_t.pop("response_layout")
+                            self.e_c_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
+                            self.e_c_os_full = self.e_c_os_lr + float(ec_os_diff)
+                            self.e_c_ss_lr = 0.0
+                            self.e_c_ss_full = float(ec_ss_diff)
+                            self.e_c_sr_os = self.c_sr_os * float(ec_os_diff)
+                            self.e_c_sr_ss = self.c_sr_ss * float(ec_ss_diff)
+                            for k, v in sr_t.items():
+                                self.timings[f"sr_mp2_{k}"] = v
+                    finally:
+                        thc.close()
+                    if need_mp2 and self.sr_mp2_mode == "sr":
                         from ._lib import release_cached_devices
                         from .gto import DensityFit
+
+                        u_nodes = np.array([self.kappa if self._reg_kind == 1 else 0.0], dtype=float)
+                        u_weights = np.array([1.0], dtype=float)
+                        for f in owned_corr_fits:
+                            f.close()
                         owned_corr_fits.clear()
                         fit_corr_lr = fit_corr_full = None
                         self.__dict__.pop("fit_lr", None)
@@ -2886,11 +2965,110 @@ class TenXC:
                             ec_os_raw, ec_ss_raw, _ = response_uks(
                                 "os_sr", fit_sr, u_nodes, u_weights, 7, mp2_slices)
                         finally:
+                            fit_sr.close()
                             del fit_sr
                             release_cached_devices()
                         self.e_c_sr_os = self.c_sr_os * float(ec_os_raw)
                         self.e_c_sr_ss = self.c_sr_ss * float(ec_ss_raw)
+                else:
+                    use_df_sig2 = self._should_use_df_sigma2_os(fit_corr_lr, need_mp2)
+                    fuse_lr_mp2 = (
+                        need_mp2 and self.sr_mp2_mode == "sr_cross"
+                        and (rpa_slices == mp2_slices) and (not use_df_sig2)
+                    )
+                    t_rpa0 = time.perf_counter()
+                    if fuse_lr_mp2 and xmode == 0:
+                        om_fused = np.append(omegas, self.kappa if self._reg_kind == 1 else 0.0)
+                        wt_fused = np.append(weights, 0.0)
+                        self.e_c_drpa, _, rpa_t = response_uks("rpa", fit_corr_lr, om_fused, wt_fused, 8, rpa_slices)
+                        self.e_c_xring = 0.0
+                        ec_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
+                        ec_ss_lr = float(rpa_t.get("ec_ss_mp2", 0.0))
+                    elif fuse_lr_mp2 and xmode in (1, 2):
+                        self.e_c_drpa, self.e_c_xring, rpa_t = response_uks(
+                            "rpa", fit_corr_lr, omegas, weights, 8 + xmode, rpa_slices)
+                        ec_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
+                        ec_ss_lr = float(rpa_t.get("ec_ss_mp2", 0.0))
+                    else:
+                        self.e_c_drpa, self.e_c_xring, rpa_t = response_uks(
+                            "rpa", fit_corr_lr, omegas, weights, xmode, rpa_slices)
+                    self.timings["rpa_total"] = time.perf_counter() - t_rpa0
+                    for k, v in rpa_t.items():
+                        if k not in ("ec_os_mp2", "ec_ss_mp2"):
+                            self.timings[f"rpa_{k}"] = v
+
+                    if need_mp2:
+                        u_nodes = np.array([self.kappa if self._reg_kind == 1 else 0.0], dtype=float)
+                        u_weights = np.array([1.0], dtype=float)
+                        if self.sr_mp2_mode == "sr_cross":
+                            t_sr0 = time.perf_counter()
+                            if use_df_sig2:
+                                ec_os_lr = fit_corr_lr.df_sigma2_os_mp2_uks(
+                                    co_a_c, cv_a, eo_a_c, ev_a, co_b_c, cv_b, eo_b_c, ev_b,
+                                    reg_kind=self._reg_kind, reg_param=self._reg_param,
+                                    use_f32=self.rpa_f32, response_gpus=self.response_gpus,
+                                )
+                                ec_ss_lr = 0.0
+                            elif not fuse_lr_mp2:
+                                ec_os_lr, ec_ss_lr, _ = response_uks(
+                                    "os_lr", fit_corr_lr, u_nodes, u_weights, 7, mp2_slices)
+                            t_sr_lr = time.perf_counter()
+                            if self.auxmol_corr is not None:
+                                from ._lib import release_cached_devices
+                                from .gto import DensityFit
+                                for f in owned_corr_fits:
+                                    f.close()
+                                owned_corr_fits.clear()
+                                fit_corr_lr = None
+                                release_cached_devices()
+                                t_cf1 = time.perf_counter()
+                                fit_corr_full = DensityFit(self.mol, self.auxmol_corr, fit_method="dense",
+                                                           gpus=self._fit_gpus, omega=0.0, grid_gib=0.0,
+                                                           _require_stored=True)
+                                owned_corr_fits.append(fit_corr_full)
+                                self.timings["df_corr_full_build"] = time.perf_counter() - t_cf1
+                            t_sr_f0 = time.perf_counter()
+                            if use_df_sig2:
+                                ec_os_full = fit_corr_full.df_sigma2_os_mp2_uks(
+                                    co_a_c, cv_a, eo_a_c, ev_a, co_b_c, cv_b, eo_b_c, ev_b,
+                                    reg_kind=self._reg_kind, reg_param=self._reg_param,
+                                    use_f32=self.rpa_f32, response_gpus=self.response_gpus,
+                                )
+                                ec_ss_full = 0.0
+                            else:
+                                ec_os_full, ec_ss_full, sr_t = response_uks(
+                                    "os_full", fit_corr_full, u_nodes, u_weights, 7, mp2_slices)
+                            t_sr1 = time.perf_counter()
+                            self.e_c_os_lr, self.e_c_ss_lr = float(ec_os_lr), float(ec_ss_lr)
+                            self.e_c_os_full, self.e_c_ss_full = float(ec_os_full), float(ec_ss_full)
+                            self.e_c_sr_os = self.c_sr_os * (ec_os_full - ec_os_lr)
+                            self.e_c_sr_ss = self.c_sr_ss * (ec_ss_full - ec_ss_lr)
+                            self.timings["sr_mp2_total"] = (t_sr_lr - t_sr0) + (t_sr1 - t_sr_f0)
+                        else:
+                            from ._lib import release_cached_devices
+                            from .gto import DensityFit
+                            for f in owned_corr_fits:
+                                f.close()
+                            owned_corr_fits.clear()
+                            fit_corr_lr = fit_corr_full = None
+                            self.__dict__.pop("fit_lr", None)
+                            release_cached_devices()
+                            aux_sr = self.auxmol_corr if self.auxmol_corr is not None else self.auxmol_sr
+                            fit_sr = DensityFit(self.mol, aux_sr, fit_method="dense", gpus=self._fit_gpus,
+                                                omega=-self.omega, lindep=self.lindep_lr, grid_gib=1.0,
+                                                _require_stored=True)
+                            try:
+                                ec_os_raw, ec_ss_raw, _ = response_uks(
+                                    "os_sr", fit_sr, u_nodes, u_weights, 7, mp2_slices)
+                            finally:
+                                fit_sr.close()
+                                del fit_sr
+                                release_cached_devices()
+                            self.e_c_sr_os = self.c_sr_os * float(ec_os_raw)
+                            self.e_c_sr_ss = self.c_sr_ss * float(ec_ss_raw)
             finally:
+                for f in owned_corr_fits:
+                    f.close()
                 fit_corr_lr = fit_corr_full = None
                 owned_corr_fits.clear()
                 if self.auxmol_corr is not None:
@@ -3019,94 +3197,86 @@ class TenXC:
 
         try:
             need_mp2 = (self.c_sr_os != 0.0 or self.c_sr_ss != 0.0 or self.mp2_exact) and self.mol.nelectron > 1
-            fuse_lr_mp2 = (
-                need_mp2 and self.mp2_exact and self.sr_mp2_mode == "sr_cross"
-                and (not self._screened) and (rpa_slices == mp2_slices)
+            naux_est_r = (
+                fit_corr_full.naux if fit_corr_full is not None
+                else (self.auxmol_corr.nao if self.auxmol_corr is not None else 0)
             )
-            t_rpa0 = time.perf_counter()
-            if fuse_lr_mp2 and xmode == 0:
-                om_fused = np.append(omegas, self.kappa if self._reg_kind == 1 else 0.0)
-                wt_fused = np.append(weights, 0.0)
-                self.e_c_drpa, _, rpa_t = response(
-                    "rpa", fit_corr_lr, om_fused, wt_fused, 8, rpa_slices)
-                self.e_c_xring = 0.0
-                self.e_c_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
-                ec_ss_lr_fused = float(rpa_t.get("ec_ss_mp2", 0.0))
-            elif fuse_lr_mp2 and xmode in (1, 2):
-                self.e_c_drpa, self.e_c_xring, rpa_t = response(
-                    "rpa", fit_corr_lr, omegas, weights, 8 + xmode, rpa_slices)
-                self.e_c_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
-                ec_ss_lr_fused = float(rpa_t.get("ec_ss_mp2", 0.0))
-            else:
-                self.e_c_drpa, self.e_c_xring, rpa_t = response(
-                    "rpa", fit_corr_lr, omegas, weights, 5 if self._screened else xmode, rpa_slices)
-                self.e_c_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
-            self.timings["rpa_total"] = time.perf_counter() - t_rpa0
-            for k, v in rpa_t.items():
-                if k not in ("ec_os_mp2", "ec_ss_mp2"):
-                    self.timings[f"rpa_{k}"] = v
-
-            # Lever 2 / Upgraded sr+cross & kappa/sigma2-OS/SS-MP2 on GPU
+            use_thc = self._should_use_thc(fit_corr_lr, int(eo_corr.size), int(ev.size), naux_est=naux_est_r)
             self.e_c_sr_os = 0.0
             self.e_c_sr_ss = 0.0
+            self.e_c_os_lr = 0.0
             self.e_c_ss_lr = 0.0
             self.e_c_os_full = 0.0
             self.e_c_ss_full = 0.0
-            if need_mp2:
-                if self.mp2_exact:
-                    u_nodes = np.array([self.kappa if self._reg_kind == 1 else 0.0], dtype=float)
-                    u_weights = np.array([1.0], dtype=float)
-                    mp2_mode = 7
-                elif self.kappa > 0.0:
-                    u_nodes, u_weights = kappa_laplace_quadrature(max(4, self.n_laplace // 2), kappa=self.kappa)
-                    mp2_mode = 4
-                elif self.n_laplace > 0:
-                    u_nodes, u_weights = laplace_quadrature(self.n_laplace, dmin, dmax)
-                    mp2_mode = 4
-                else:
-                    u_nodes, u_weights = omegas, weights
-                    mp2_mode = 3
 
-                if self.sr_mp2_mode == "sr_cross":
-                    t_sr0 = time.perf_counter()
-                    if fuse_lr_mp2:
-                        ec_os_lr, ec_ss_lr = self.e_c_os_lr, ec_ss_lr_fused
-                    elif self.mp2_exact or self.kappa > 0.0 or xmode != 0:
-                        ec_os_lr, ec_ss_lr, _ = response("os_lr", fit_corr_lr, u_nodes, u_weights, mp2_mode, mp2_slices)
-                    else:
-                        ec_os_lr, ec_ss_lr = self.e_c_os_lr, 0.0
-                    t_sr_lr = time.perf_counter()
-                    if self.auxmol_corr is not None:
-                        from ._lib import release_cached_devices
-                        from .gto import DensityFit
-                        owned_corr_fits.clear()
-                        fit_corr_lr = None
-                        release_cached_devices()
-                        t_cf1 = time.perf_counter()
-                        fit_corr_full = DensityFit(self.mol, self.auxmol_corr, fit_method="dense",
-                                                   gpus=self._fit_gpus, omega=0.0, grid_gib=0.0, _require_stored=True)
-                        owned_corr_fits.append(fit_corr_full)
-                        self.timings["df_corr_full_build"] = time.perf_counter() - t_cf1
-                    t_sr_full0 = time.perf_counter()
-                    ec_os_full, ec_ss_full, sr_t = response("os_full", fit_corr_full, u_nodes, u_weights, mp2_mode,
-                                                            mp2_slices)
-                    t_sr1 = time.perf_counter()
-                    self.e_c_os_lr = float(ec_os_lr)
-                    self.e_c_ss_lr = float(ec_ss_lr)
-                    self.e_c_os_full = float(ec_os_full)
-                    self.e_c_ss_full = float(ec_ss_full)
-                    self.e_c_sr_os = self.c_sr_os * (ec_os_full - ec_os_lr)
-                    self.e_c_sr_ss = self.c_sr_ss * (ec_ss_full - ec_ss_lr)
-                    self.timings["df_sr_build"] = 0.0
-                    self.timings["sr_mp2_total"] = (t_sr_lr - t_sr0) + (t_sr1 - t_sr_full0)
-                    for k, v in sr_t.items():
+            if use_thc:
+                from .gto import DensityFit, ThcFit
+
+                self.used_thc = True
+                need_thc_sr = need_mp2 and self.sr_mp2_mode == "sr_cross"
+                if need_thc_sr and self.auxmol_corr is not None and fit_corr_full is None:
+                    t_cf1 = time.perf_counter()
+                    fit_corr_full = DensityFit(self.mol, self.auxmol_corr, fit_method="dense",
+                                               gpus=self._fit_gpus, omega=0.0, grid_gib=0.0, _require_stored=True)
+                    owned_corr_fits.append(fit_corr_full)
+                    self.timings["df_corr_full_build"] = time.perf_counter() - t_cf1
+                t_thc0 = time.perf_counter()
+                thc = ThcFit(
+                    fit_corr_lr,
+                    fit_full=fit_corr_full if need_thc_sr else None,
+                    sr_omega=self.omega if need_thc_sr else 0.0,
+                )
+                self.timings["thc_build"] = time.perf_counter() - t_thc0
+                try:
+                    t_rpa0 = time.perf_counter()
+                    self.e_c_drpa, self.e_c_xring, rpa_t = thc.lr_rpa_xring(
+                        co_corr, cv, eo_corr, ev, omegas, weights, spin_factor=spin_factor,
+                        xring_mode=xmode, use_f32=self.rpa_f32, response_gpus=self.response_gpus,
+                    )
+                    self.timings["rpa_total"] = time.perf_counter() - t_rpa0
+                    if self.response_gpus is not None and "response_layout" in rpa_t:
+                        self.response_layout["rpa"] = rpa_t.pop("response_layout")
+                    self.e_c_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
+                    for k, v in rpa_t.items():
                         if k not in ("ec_os_mp2", "ec_ss_mp2"):
+                            self.timings[f"rpa_{k}"] = v
+                    if need_thc_sr:
+                        t_sr0 = time.perf_counter()
+                        ec_os_diff, ec_ss_diff, sr_t = thc.sr_cross_mp2(
+                            co_corr, cv, eo_corr, ev, reg_kind=self._reg_kind, reg_param=self._reg_param,
+                            spin_factor=spin_factor, use_f32=self.rpa_f32, response_gpus=self.response_gpus,
+                        )
+                        self.timings["sr_mp2_total"] = time.perf_counter() - t_sr0
+                        if self.response_gpus is not None and "response_layout" in sr_t:
+                            self.response_layout["sr_cross"] = sr_t.pop("response_layout")
+                        self.e_c_os_full = self.e_c_os_lr + float(ec_os_diff)
+                        self.e_c_ss_lr = 0.0
+                        self.e_c_ss_full = float(ec_ss_diff)
+                        self.e_c_sr_os = self.c_sr_os * float(ec_os_diff)
+                        self.e_c_sr_ss = self.c_sr_ss * float(ec_ss_diff)
+                        self.timings["df_sr_build"] = 0.0
+                        for k, v in sr_t.items():
                             self.timings[f"sr_mp2_{k}"] = v
-                if self.sr_mp2_mode == "sr" or self._screened:
-                    # Unpruned pure erfc OS/SS. For the screened model this is the signed
-                    # correction to the pure term only, not a rescaling of the cross term.
+                finally:
+                    thc.close()
+                if need_mp2 and self.sr_mp2_mode == "sr":
+                    if self.mp2_exact:
+                        u_nodes = np.array([self.kappa if self._reg_kind == 1 else 0.0], dtype=float)
+                        u_weights = np.array([1.0], dtype=float)
+                        mp2_mode = 7
+                    elif self.kappa > 0.0:
+                        u_nodes, u_weights = kappa_laplace_quadrature(max(4, self.n_laplace // 2), kappa=self.kappa)
+                        mp2_mode = 4
+                    elif self.n_laplace > 0:
+                        u_nodes, u_weights = laplace_quadrature(self.n_laplace, dmin, dmax)
+                        mp2_mode = 4
+                    else:
+                        u_nodes, u_weights = omegas, weights
+                        mp2_mode = 3
                     from ._lib import release_cached_devices
                     from .gto import DensityFit
+                    for f in owned_corr_fits:
+                        f.close()
                     owned_corr_fits.clear()
                     fit_corr_lr = None
                     fit_corr_full = None
@@ -3115,28 +3285,160 @@ class TenXC:
                     t_sr0 = time.perf_counter()
                     aux_sr = self.auxmol_corr if self.auxmol_corr is not None else self.auxmol_sr
                     fit_sr = DensityFit(self.mol, aux_sr, fit_method="dense", gpus=self._fit_gpus, omega=-self.omega,
-                                        lindep=self.lindep_lr, grid_gib=0.0 if self._screened else 1.0,
-                                        _require_stored=True)
+                                        lindep=self.lindep_lr, grid_gib=1.0, _require_stored=True)
                     t_sr1 = time.perf_counter()
                     try:
-                        ec_os_raw, ec_ss_raw, sr_t = response("os_sr", fit_sr, u_nodes, u_weights,
-                                                              6 if self._screened else mp2_mode, mp2_slices)
+                        ec_os_raw, ec_ss_raw, sr_t = response("os_sr", fit_sr, u_nodes, u_weights, mp2_mode, mp2_slices)
                     finally:
+                        fit_sr.close()
                         del fit_sr
                         release_cached_devices()
                     t_sr2 = time.perf_counter()
-                    if self._screened:
-                        self.e_c_pure_sr = ec_os_raw
-                    else:
-                        self.e_c_sr_os = self.c_sr_os * ec_os_raw
-                        self.e_c_sr_ss = self.c_sr_ss * ec_ss_raw
-                    prefix = "pure_sr" if self._screened else "sr_mp2"
+                    self.e_c_sr_os = self.c_sr_os * ec_os_raw
+                    self.e_c_sr_ss = self.c_sr_ss * ec_ss_raw
                     self.timings["df_sr_build"] = t_sr1 - t_sr0
-                    self.timings[f"{prefix}_total"] = t_sr2 - t_sr1
+                    self.timings["sr_mp2_total"] = t_sr2 - t_sr1
                     for k, v in sr_t.items():
                         if k not in ("ec_os_mp2", "ec_ss_mp2"):
-                            self.timings[f"{prefix}_{k}"] = v
+                            self.timings[f"sr_mp2_{k}"] = v
+            else:
+                use_df_sig2 = self._should_use_df_sigma2_os(fit_corr_lr, need_mp2)
+                fuse_lr_mp2 = (
+                    need_mp2 and self.mp2_exact and self.sr_mp2_mode == "sr_cross"
+                    and (not self._screened) and (rpa_slices == mp2_slices) and (not use_df_sig2)
+                )
+                t_rpa0 = time.perf_counter()
+                if fuse_lr_mp2 and xmode == 0:
+                    om_fused = np.append(omegas, self.kappa if self._reg_kind == 1 else 0.0)
+                    wt_fused = np.append(weights, 0.0)
+                    self.e_c_drpa, _, rpa_t = response(
+                        "rpa", fit_corr_lr, om_fused, wt_fused, 8, rpa_slices)
+                    self.e_c_xring = 0.0
+                    self.e_c_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
+                    ec_ss_lr_fused = float(rpa_t.get("ec_ss_mp2", 0.0))
+                elif fuse_lr_mp2 and xmode in (1, 2):
+                    self.e_c_drpa, self.e_c_xring, rpa_t = response(
+                        "rpa", fit_corr_lr, omegas, weights, 8 + xmode, rpa_slices)
+                    self.e_c_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
+                    ec_ss_lr_fused = float(rpa_t.get("ec_ss_mp2", 0.0))
+                else:
+                    self.e_c_drpa, self.e_c_xring, rpa_t = response(
+                        "rpa", fit_corr_lr, omegas, weights, 5 if self._screened else xmode, rpa_slices)
+                    self.e_c_os_lr = float(rpa_t.get("ec_os_mp2", 0.0))
+                self.timings["rpa_total"] = time.perf_counter() - t_rpa0
+                for k, v in rpa_t.items():
+                    if k not in ("ec_os_mp2", "ec_ss_mp2"):
+                        self.timings[f"rpa_{k}"] = v
+
+                # Lever 2 / Upgraded sr+cross & kappa/sigma2-OS/SS-MP2 on GPU
+                if need_mp2:
+                    if self.mp2_exact:
+                        u_nodes = np.array([self.kappa if self._reg_kind == 1 else 0.0], dtype=float)
+                        u_weights = np.array([1.0], dtype=float)
+                        mp2_mode = 7
+                    elif self.kappa > 0.0:
+                        u_nodes, u_weights = kappa_laplace_quadrature(max(4, self.n_laplace // 2), kappa=self.kappa)
+                        mp2_mode = 4
+                    elif self.n_laplace > 0:
+                        u_nodes, u_weights = laplace_quadrature(self.n_laplace, dmin, dmax)
+                        mp2_mode = 4
+                    else:
+                        u_nodes, u_weights = omegas, weights
+                        mp2_mode = 3
+
+                    if self.sr_mp2_mode == "sr_cross":
+                        t_sr0 = time.perf_counter()
+                        if use_df_sig2:
+                            ec_os_lr = fit_corr_lr.df_sigma2_os_mp2(
+                                co_corr, cv, eo_corr, ev, reg_kind=self._reg_kind, reg_param=self._reg_param,
+                                use_f32=self.rpa_f32, response_gpus=self.response_gpus,
+                            )
+                            ec_ss_lr = 0.0
+                        elif fuse_lr_mp2:
+                            ec_os_lr, ec_ss_lr = self.e_c_os_lr, ec_ss_lr_fused
+                        elif self.mp2_exact or self.kappa > 0.0 or xmode != 0:
+                            ec_os_lr, ec_ss_lr, _ = response("os_lr", fit_corr_lr, u_nodes, u_weights, mp2_mode,
+                                                             mp2_slices)
+                        else:
+                            ec_os_lr, ec_ss_lr = self.e_c_os_lr, 0.0
+                        t_sr_lr = time.perf_counter()
+                        if self.auxmol_corr is not None:
+                            from ._lib import release_cached_devices
+                            from .gto import DensityFit
+                            for f in owned_corr_fits:
+                                f.close()
+                            owned_corr_fits.clear()
+                            fit_corr_lr = None
+                            release_cached_devices()
+                            t_cf1 = time.perf_counter()
+                            fit_corr_full = DensityFit(self.mol, self.auxmol_corr, fit_method="dense",
+                                                       gpus=self._fit_gpus, omega=0.0, grid_gib=0.0,
+                                                       _require_stored=True)
+                            owned_corr_fits.append(fit_corr_full)
+                            self.timings["df_corr_full_build"] = time.perf_counter() - t_cf1
+                        t_sr_full0 = time.perf_counter()
+                        sr_t = {}
+                        if use_df_sig2:
+                            ec_os_full = fit_corr_full.df_sigma2_os_mp2(
+                                co_corr, cv, eo_corr, ev, reg_kind=self._reg_kind, reg_param=self._reg_param,
+                                use_f32=self.rpa_f32, response_gpus=self.response_gpus,
+                            )
+                            ec_ss_full = 0.0
+                        else:
+                            ec_os_full, ec_ss_full, sr_t = response("os_full", fit_corr_full, u_nodes, u_weights,
+                                                                    mp2_mode, mp2_slices)
+                        t_sr1 = time.perf_counter()
+                        self.e_c_os_lr = float(ec_os_lr)
+                        self.e_c_ss_lr = float(ec_ss_lr)
+                        self.e_c_os_full = float(ec_os_full)
+                        self.e_c_ss_full = float(ec_ss_full)
+                        self.e_c_sr_os = self.c_sr_os * (ec_os_full - ec_os_lr)
+                        self.e_c_sr_ss = self.c_sr_ss * (ec_ss_full - ec_ss_lr)
+                        self.timings["df_sr_build"] = 0.0
+                        self.timings["sr_mp2_total"] = (t_sr_lr - t_sr0) + (t_sr1 - t_sr_full0)
+                        for k, v in sr_t.items():
+                            if k not in ("ec_os_mp2", "ec_ss_mp2"):
+                                self.timings[f"sr_mp2_{k}"] = v
+                    if self.sr_mp2_mode == "sr" or self._screened:
+                        # Unpruned pure erfc OS/SS. For the screened model this is the signed
+                        # correction to the pure term only, not a rescaling of the cross term.
+                        from ._lib import release_cached_devices
+                        from .gto import DensityFit
+                        for f in owned_corr_fits:
+                            f.close()
+                        owned_corr_fits.clear()
+                        fit_corr_lr = None
+                        fit_corr_full = None
+                        self.__dict__.pop("fit_lr", None)
+                        release_cached_devices()
+                        t_sr0 = time.perf_counter()
+                        aux_sr = self.auxmol_corr if self.auxmol_corr is not None else self.auxmol_sr
+                        fit_sr = DensityFit(self.mol, aux_sr, fit_method="dense", gpus=self._fit_gpus,
+                                            omega=-self.omega, lindep=self.lindep_lr,
+                                            grid_gib=0.0 if self._screened else 1.0, _require_stored=True)
+                        t_sr1 = time.perf_counter()
+                        try:
+                            ec_os_raw, ec_ss_raw, sr_t = response("os_sr", fit_sr, u_nodes, u_weights,
+                                                                  6 if self._screened else mp2_mode, mp2_slices)
+                        finally:
+                            fit_sr.close()
+                            del fit_sr
+                            release_cached_devices()
+                        t_sr2 = time.perf_counter()
+                        if self._screened:
+                            self.e_c_pure_sr = ec_os_raw
+                        else:
+                            self.e_c_sr_os = self.c_sr_os * ec_os_raw
+                            self.e_c_sr_ss = self.c_sr_ss * ec_ss_raw
+                        prefix = "pure_sr" if self._screened else "sr_mp2"
+                        self.timings["df_sr_build"] = t_sr1 - t_sr0
+                        self.timings[f"{prefix}_total"] = t_sr2 - t_sr1
+                        for k, v in sr_t.items():
+                            if k not in ("ec_os_mp2", "ec_ss_mp2"):
+                                self.timings[f"{prefix}_{k}"] = v
         finally:
+            for f in owned_corr_fits:
+                f.close()
             fit_corr_lr = None
             fit_corr_full = None
             owned_corr_fits.clear()

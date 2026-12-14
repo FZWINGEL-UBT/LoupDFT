@@ -474,6 +474,89 @@ int ldft_gto_fxc_apply_uks(ldft_gto* g, int kind, double x_scale, double c_scale
 int ldft_gto_fxc_giao_uks(ldft_gto* g, int kind, double x_scale, double c_scale, double omega, const double* dma_delta,
                           const double* dmb_delta, double h, double* va, double* vb);
 
+/* Opaque handle for AO-level fixed-Becke-grid Least-Squares Tensor Hypercontraction (LS-THC) operator
+ * (Parrish et al., JCP 137, 224106 (2012); JCP 138, 194107 (2013); Song & Martinez, JCP 147, 161723 (2017)). */
+typedef struct ldft_gto_thc ldft_gto_thc;
+
+/* Build O(N^2)-VRAM AO-LS-THC factors from single-GPU stored dense DF handle g_lr (and optional g_full).
+ * points: nmu x 4 row-major [x, y, z, w] (Bohr); ao_centers: nao x 3 row-major (required if build_mag != 0,
+ * NULL allowed otherwise); tikhonov <= 0 uses 1e-10; sr_omega > 0 builds O(N)-sparse Z_sr = Z_full - Z_lr;
+ * sr_pair_thr < 0 uses 1e-10; sr_rcut_mult <= 0 uses 4.6. */
+int ldft_gto_thc_new(ldft_gto* g_lr, int nmu, const double* points, const double* ao_centers, ldft_gto* g_full,
+                     double tikhonov, double sr_omega, double sr_pair_thr, double sr_rcut_mult, int build_mag,
+                     ldft_gto_thc** out);
+void ldft_gto_thc_free(ldft_gto_thc* t);
+int ldft_gto_thc_info(ldft_gto_thc* t, int* nmu, int* sr_npairs);
+
+/* Direct DF O(N^4) contour-shifted regularized OS-MP2 without THC (Shee et al., JPCL 12, 12084 (2021);
+ * Lee & Head-Gordon, JCTC 14, 5203 (2018); Braess & Hackbusch, IMA J. Numer. Anal. 25, 685 (2005)).
+ * reg_kind: 0=1/D, 1=kappa, 2=sigma^2 p=1, 3=sigma^2 p=2; nranks <= 1 uses single GPU owning g. */
+int ldft_gto_df_sigma2_os_mp2(ldft_gto* g, const double* co, int nocc, const double* cv, int nvirt,
+                              const double* eps_o, const double* eps_v, int reg_kind, double reg_param, int use_f32,
+                              int nranks, const int* gpus, double* ec_os);
+int ldft_gto_df_sigma2_os_mp2_uks(ldft_gto* g, const double* co_a, int nocca, const double* cv_a, int nvirta,
+                                  const double* eps_oa, const double* eps_va, const double* co_b, int noccb,
+                                  const double* cv_b, int nvirtb, const double* eps_ob, const double* eps_vb,
+                                  int reg_kind, double reg_param, int use_f32, int nranks, const int* gpus,
+                                  double* ec_os);
+
+/* Unified AO-LS-THC O(N^3) LR-dRPA + O(N^4) LR-AC-SOSEX / AXK (strictly O(N^2) VRAM; exact 1-e Theorem 2).
+ * xring_mode: 0=dRPA only (+ free ec_os_mp2 for closed-shell), 1=dRPA+AC-SOSEX, 2=dRPA+AXK.
+ * timings[5] = {bia, scale, gemm, chol, xring} (optional, may be NULL). */
+int ldft_gto_thc_lr_rpa_xring(ldft_gto_thc* t, const double* co, int nocc, const double* cv, int nvirt,
+                              const double* eps_o, const double* eps_v, const double* omegas, const double* weights,
+                              int nomega, double spin_factor, int xring_mode, int use_f32, int nranks, const int* gpus,
+                              double* ec_drpa, double* ec_xring, double* ec_os_mp2, double* timings);
+int ldft_gto_thc_lr_rpa_xring_uks(ldft_gto_thc* t, const double* co_a, int nocca, const double* cv_a, int nvirta,
+                                  const double* eps_oa, const double* eps_va, const double* co_b, int noccb,
+                                  const double* cv_b, int nvirtb, const double* eps_ob, const double* eps_vb,
+                                  const double* omegas, const double* weights, int nomega, int xring_mode, int use_f32,
+                                  int nranks, const int* gpus, double* ec_drpa, double* ec_xring, double* ec_os_mp2,
+                                  double* timings);
+
+/* Unified AO-LS-THC O(N^3) OS-MP2 + strict O(N^3) sparse-Z_sr `sr_cross` SS-MP2-X difference
+ * (returns E(full) - E(lr) directly; requires GtoThc built with g_full != NULL and sr_omega > 0). */
+int ldft_gto_thc_sr_cross_mp2(ldft_gto_thc* t, const double* co, int nocc, const double* cv, int nvirt,
+                              const double* eps_o, const double* eps_v, int reg_kind, double reg_param,
+                              double spin_factor, int use_f32, int nranks, const int* gpus, double* ec_os_mp2,
+                              double* ec_ss_mp2, double* timings);
+int ldft_gto_thc_sr_cross_mp2_uks(ldft_gto_thc* t, const double* co_a, int nocca, const double* cv_a, int nvirta,
+                                  const double* eps_oa, const double* eps_va, const double* co_b, int noccb,
+                                  const double* cv_b, int nvirtb, const double* eps_ob, const double* eps_vb,
+                                  int reg_kind, double reg_param, int use_f32, int nranks, const int* gpus,
+                                  double* ec_os_mp2, double* ec_ss_mp2, double* timings);
+
+/* Smooth C^inf AO-LS-THC gradient unrelaxed 1-RDM blocks (p0_oo, p0_vv) & correlation energy
+ * (Song & Martinez, JCP 147, 161723 (2017); Burow et al., JCTC 10, 180 (2014)). */
+int ldft_gto_thc_drpa_grad_dz(ldft_gto_thc* t, const double* co, int nocc, const double* cv, int nvirt,
+                              const double* eps_o, const double* eps_v, const double* omegas, const double* weights,
+                              int nomega, double spin_factor, int xring_mode, double* p0_oo, double* p0_vv,
+                              double* ec_drpa, double* ec_xring);
+int ldft_gto_thc_drpa_grad_dz_uks(ldft_gto_thc* t, const double* co_a, int nocca, const double* cv_a, int nvirta,
+                                  const double* eps_oa, const double* eps_va, const double* co_b, int noccb,
+                                  const double* cv_b, int nvirtb, const double* eps_ob, const double* eps_vb,
+                                  const double* omegas, const double* weights, int nomega, int xring_mode,
+                                  double* p0_oo_a, double* p0_vv_a, double* p0_oo_b, double* p0_vv_b,
+                                  double* ec_drpa, double* ec_xring);
+
+/* Theorem-3 O(N^3) AO-LS-THC exact Casida/ACFD LR-dRPA GIAO magnetic response kernel.
+ * c1_o / c1_v: 3 consecutive col-major (nao x nocc / nao x nvirt) blocks (optional NULL);
+ * f1_oo / f1_vv: C-contiguous (3, nocc, nocc) / (3, nvirt, nvirt) antisymmetric blocks (optional NULL);
+ * p0_oo / p0_vv: C-contiguous symmetric; p1_oo / p1_vv: C-contiguous (3, n, n) antisymmetric. */
+int ldft_gto_thc_nmr_response(ldft_gto_thc* t, const double* co, int nocc, const double* cv, int nvirt,
+                              const double* eps_o, const double* eps_v, const double* c1_o, const double* c1_v,
+                              const double* f1_oo, const double* f1_vv, const double* omegas, const double* weights,
+                              int nomega, double spin_factor, int need_mag, double* p0_oo, double* p0_vv,
+                              double* p1_oo, double* p1_vv);
+int ldft_gto_thc_nmr_response_uks(ldft_gto_thc* t, const double* co_a, int nocca, const double* cv_a, int nvirta,
+                                  const double* eps_oa, const double* eps_va, const double* c1_oa, const double* c1_va,
+                                  const double* f1_ooa, const double* f1_vva, const double* co_b, int noccb,
+                                  const double* cv_b, int nvirtb, const double* eps_ob, const double* eps_vb,
+                                  const double* c1_ob, const double* c1_vb, const double* f1_oob, const double* f1_vvb,
+                                  const double* omegas, const double* weights, int nomega, int need_mag,
+                                  double* p0_oo_a, double* p0_vv_a, double* p0_oo_b, double* p0_vv_b,
+                                  double* p1_oo_a, double* p1_vv_a, double* p1_oo_b, double* p1_vv_b);
+
 #ifdef __cplusplus
 }
 #endif

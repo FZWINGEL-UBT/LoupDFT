@@ -14,6 +14,8 @@
 #include "operators/gto_grid.hpp"
 #include "operators/gto_snk.hpp"
 #include "operators/gto_rpa.hpp"
+#include "operators/gto_thc.hpp"
+#include "operators/gto_rpa_thc.hpp"
 #include "operators/gto_rpa_nmr.hpp"
 #include "operators/gto_rpa_grad.hpp"
 #include "operators/gto_mgpu.hpp"
@@ -48,6 +50,11 @@ struct ldft_gto {
   double* d_out = nullptr;
 };
 
+struct ldft_gto_thc {
+  int ordinal = -1;
+  std::unique_ptr<gto::GtoThc> thc;
+};
+
 namespace {
 
 struct OnGpu {
@@ -75,6 +82,38 @@ int guarded_on(ldft_gto* g, F&& f) noexcept {
     f();
   });
 }
+
+template <class F>
+int guarded_thc(ldft_gto_thc* t, F&& f) noexcept {
+  return ldft::guarded([&] {
+    LDFT_REQUIRE(t && t->thc, "gto_thc: null THC handle");
+    OnGpu bind(t->ordinal);
+    f();
+  });
+}
+
+struct LocalRpaDist {
+  std::vector<int> layout;
+  std::vector<double> compute;
+  gto::RpaDistribution dist{};
+  const gto::RpaDistribution* ptr = nullptr;
+
+  void init(int dev_id, int nranks, const int* gpus, const char* tag) {
+    LDFT_REQUIRE(nranks >= 0, tag << ": negative nranks");
+    if (nranks == 0 || !gpus) {
+      LDFT_REQUIRE(nranks == 0, tag << ": nranks > 0 requires non-null gpus array");
+      return;
+    }
+    if (nranks == 1) {
+      LDFT_REQUIRE(gpus[0] == dev_id, tag << ": dist root must match handle GPU");
+      return;
+    }
+    layout.resize(static_cast<std::size_t>(4) * nranks, 0);
+    compute.resize(static_cast<std::size_t>(nranks), 0.0);
+    dist = gto::RpaDistribution{nranks, gpus, layout.data(), compute.data()};
+    ptr = &dist;
+  }
+};
 
 gto::HostBasis host_basis(int nshell, const int* si, const double* sd, const double* exps, const double* coefs,
                           const double* c2s, int nsph, bool angular_blocks = false) {
@@ -2176,6 +2215,217 @@ int ldft_gto_fxc_giao_uks(ldft_gto* g, int kind, double x_scale, double c_scale,
     g->grid->fxc_giao_uks({kind, x_scale, c_scale, omega}, dma, dmb, h, dva, dvb);
     g->dev->download(va, dva, static_cast<std::size_t>(3 * nn) * sizeof(double));
     g->dev->download(vb, dvb, static_cast<std::size_t>(3 * nn) * sizeof(double));
+  });
+}
+
+int ldft_gto_thc_new(ldft_gto* g_lr, int nmu, const double* points, const double* ao_centers, ldft_gto* g_full,
+                     double tikhonov, double sr_omega, double sr_pair_thr, double sr_rcut_mult, int build_mag,
+                     ldft_gto_thc** out) {
+  return ldft::guarded([&] {
+    LDFT_REQUIRE(out != nullptr, "gto_thc: null output handle pointer");
+    *out = nullptr;
+    LDFT_REQUIRE(g_lr && g_lr->df && !g_lr->mgpu, "gto_thc: g_lr must be a single-GPU stored dense DF handle");
+    LDFT_REQUIRE(!g_lr->df->direct(), "gto_thc: g_lr must use stored B (not direct mode)");
+    LDFT_REQUIRE(nmu > 0 && points != nullptr, "gto_thc: invalid THC grid points");
+    if (g_full) {
+      LDFT_REQUIRE(g_full->df && !g_full->mgpu, "gto_thc: g_full must be a single-GPU stored dense DF handle");
+      LDFT_REQUIRE(!g_full->df->direct(), "gto_thc: g_full must use stored B (not direct mode)");
+      LDFT_REQUIRE(g_full->dev->id() == g_lr->dev->id(), "gto_thc: g_full and g_lr must reside on the same GPU");
+    }
+    const int dev_id = g_lr->dev->id();
+    OnGpu bind(dev_id);
+    gto::ThcOptions opt{};
+    if (tikhonov > 0.0) opt.tikhonov = tikhonov;
+    opt.sr_omega = sr_omega;
+    if (sr_pair_thr >= 0.0) opt.sr_pair_thr = sr_pair_thr;
+    if (sr_rcut_mult > 0.0) opt.sr_rcut_mult = sr_rcut_mult;
+    opt.build_mag = (build_mag != 0);
+    std::vector<double> pts(points, points + 4LL * nmu);
+    auto h = std::make_unique<ldft_gto_thc>();
+    h->ordinal = dev_id;
+    h->thc = std::make_unique<gto::GtoThc>(*g_lr->dev, *g_lr->df, pts, ao_centers,
+                                           g_full ? g_full->df.get() : nullptr, opt);
+    *out = h.release();
+  });
+}
+
+void ldft_gto_thc_free(ldft_gto_thc* t) {
+  if (t) {
+    (void)ldft::guarded([&] {
+      OnGpu bind(t->ordinal);
+      delete t;
+    });
+  }
+}
+
+int ldft_gto_thc_info(ldft_gto_thc* t, int* nmu, int* sr_npairs) {
+  return ldft::guarded([&] {
+    LDFT_REQUIRE(t && t->thc, "gto_thc: null THC handle");
+    if (nmu) *nmu = t->thc->nmu();
+    if (sr_npairs) *sr_npairs = t->thc->sr_npairs();
+  });
+}
+
+int ldft_gto_df_sigma2_os_mp2(ldft_gto* g, const double* co, int nocc, const double* cv, int nvirt,
+                              const double* eps_o, const double* eps_v, int reg_kind, double reg_param, int use_f32,
+                              int nranks, const int* gpus, double* ec_os) {
+  return ldft::guarded([&] {
+    LDFT_REQUIRE(g && g->df && !g->mgpu, "gto: df_sigma2_os_mp2 requires single-GPU stored dense DF");
+    LDFT_REQUIRE(!g->df->direct(), "gto: df_sigma2_os_mp2 requires stored B (not direct mode)");
+    OnGpu bind(g->ordinal);
+    LocalRpaDist d;
+    d.init(g->dev->id(), nranks, gpus, "df_sigma2_os_mp2");
+    const double val = gto::df_sigma2_os_mp2(*g->df, co, nocc, cv, nvirt, eps_o, eps_v,
+                                             gto::RpaReg{reg_kind, reg_param}, use_f32 != 0, d.ptr);
+    if (ec_os) *ec_os = val;
+  });
+}
+
+int ldft_gto_df_sigma2_os_mp2_uks(ldft_gto* g, const double* co_a, int nocca, const double* cv_a, int nvirta,
+                                  const double* eps_oa, const double* eps_va, const double* co_b, int noccb,
+                                  const double* cv_b, int nvirtb, const double* eps_ob, const double* eps_vb,
+                                  int reg_kind, double reg_param, int use_f32, int nranks, const int* gpus,
+                                  double* ec_os) {
+  return ldft::guarded([&] {
+    LDFT_REQUIRE(g && g->df && !g->mgpu, "gto: df_sigma2_os_mp2_uks requires single-GPU stored dense DF");
+    LDFT_REQUIRE(!g->df->direct(), "gto: df_sigma2_os_mp2_uks requires stored B (not direct mode)");
+    OnGpu bind(g->ordinal);
+    LocalRpaDist d;
+    d.init(g->dev->id(), nranks, gpus, "df_sigma2_os_mp2_uks");
+    const double val = gto::df_sigma2_os_mp2_uks(*g->df, co_a, nocca, cv_a, nvirta, eps_oa, eps_va, co_b, noccb, cv_b,
+                                                 nvirtb, eps_ob, eps_vb, gto::RpaReg{reg_kind, reg_param}, use_f32 != 0,
+                                                 d.ptr);
+    if (ec_os) *ec_os = val;
+  });
+}
+
+static void write_rpa_timings(const gto::RpaResult& r, double* timings) {
+  if (!timings) return;
+  timings[0] = r.t_bia;
+  timings[1] = r.t_scale;
+  timings[2] = r.t_gemm;
+  timings[3] = r.t_chol;
+  timings[4] = r.t_xring;
+}
+
+int ldft_gto_thc_lr_rpa_xring(ldft_gto_thc* t, const double* co, int nocc, const double* cv, int nvirt,
+                              const double* eps_o, const double* eps_v, const double* omegas, const double* weights,
+                              int nomega, double spin_factor, int xring_mode, int use_f32, int nranks, const int* gpus,
+                              double* ec_drpa, double* ec_xring, double* ec_os_mp2, double* timings) {
+  return guarded_thc(t, [&] {
+    LocalRpaDist d;
+    d.init(t->thc->dev().id(), nranks, gpus, "thc_lr_rpa_xring");
+    const auto r = gto::thc_lr_rpa_xring(*t->thc, co, nocc, cv, nvirt, eps_o, eps_v, omegas, weights, nomega,
+                                         spin_factor, xring_mode, use_f32 != 0, d.ptr);
+    if (ec_drpa) *ec_drpa = r.ec_drpa;
+    if (ec_xring) *ec_xring = r.ec_xring;
+    if (ec_os_mp2) *ec_os_mp2 = r.ec_os_mp2;
+    write_rpa_timings(r, timings);
+  });
+}
+
+int ldft_gto_thc_lr_rpa_xring_uks(ldft_gto_thc* t, const double* co_a, int nocca, const double* cv_a, int nvirta,
+                                  const double* eps_oa, const double* eps_va, const double* co_b, int noccb,
+                                  const double* cv_b, int nvirtb, const double* eps_ob, const double* eps_vb,
+                                  const double* omegas, const double* weights, int nomega, int xring_mode, int use_f32,
+                                  int nranks, const int* gpus, double* ec_drpa, double* ec_xring, double* ec_os_mp2,
+                                  double* timings) {
+  return guarded_thc(t, [&] {
+    LocalRpaDist d;
+    d.init(t->thc->dev().id(), nranks, gpus, "thc_lr_rpa_xring_uks");
+    const auto r = gto::thc_lr_rpa_xring_uks(*t->thc, co_a, nocca, cv_a, nvirta, eps_oa, eps_va, co_b, noccb, cv_b,
+                                             nvirtb, eps_ob, eps_vb, omegas, weights, nomega, xring_mode, use_f32 != 0,
+                                             d.ptr);
+    if (ec_drpa) *ec_drpa = r.ec_drpa;
+    if (ec_xring) *ec_xring = r.ec_xring;
+    if (ec_os_mp2) *ec_os_mp2 = r.ec_os_mp2;
+    write_rpa_timings(r, timings);
+  });
+}
+
+int ldft_gto_thc_sr_cross_mp2(ldft_gto_thc* t, const double* co, int nocc, const double* cv, int nvirt,
+                              const double* eps_o, const double* eps_v, int reg_kind, double reg_param,
+                              double spin_factor, int use_f32, int nranks, const int* gpus, double* ec_os_mp2,
+                              double* ec_ss_mp2, double* timings) {
+  return guarded_thc(t, [&] {
+    LocalRpaDist d;
+    d.init(t->thc->dev().id(), nranks, gpus, "thc_sr_cross_mp2");
+    const auto r = gto::thc_sr_cross_mp2(*t->thc, co, nocc, cv, nvirt, eps_o, eps_v, gto::RpaReg{reg_kind, reg_param},
+                                         spin_factor, use_f32 != 0, d.ptr);
+    if (ec_os_mp2) *ec_os_mp2 = r.ec_os_mp2;
+    if (ec_ss_mp2) *ec_ss_mp2 = r.ec_ss_mp2;
+    write_rpa_timings(r, timings);
+  });
+}
+
+int ldft_gto_thc_sr_cross_mp2_uks(ldft_gto_thc* t, const double* co_a, int nocca, const double* cv_a, int nvirta,
+                                  const double* eps_oa, const double* eps_va, const double* co_b, int noccb,
+                                  const double* cv_b, int nvirtb, const double* eps_ob, const double* eps_vb,
+                                  int reg_kind, double reg_param, int use_f32, int nranks, const int* gpus,
+                                  double* ec_os_mp2, double* ec_ss_mp2, double* timings) {
+  return guarded_thc(t, [&] {
+    LocalRpaDist d;
+    d.init(t->thc->dev().id(), nranks, gpus, "thc_sr_cross_mp2_uks");
+    const auto r = gto::thc_sr_cross_mp2_uks(*t->thc, co_a, nocca, cv_a, nvirta, eps_oa, eps_va, co_b, noccb, cv_b,
+                                             nvirtb, eps_ob, eps_vb, gto::RpaReg{reg_kind, reg_param}, use_f32 != 0,
+                                             d.ptr);
+    if (ec_os_mp2) *ec_os_mp2 = r.ec_os_mp2;
+    if (ec_ss_mp2) *ec_ss_mp2 = r.ec_ss_mp2;
+    write_rpa_timings(r, timings);
+  });
+}
+
+int ldft_gto_thc_drpa_grad_dz(ldft_gto_thc* t, const double* co, int nocc, const double* cv, int nvirt,
+                              const double* eps_o, const double* eps_v, const double* omegas, const double* weights,
+                              int nomega, double spin_factor, int xring_mode, double* p0_oo, double* p0_vv,
+                              double* ec_drpa, double* ec_xring) {
+  return guarded_thc(t, [&] {
+    const auto r = gto::thc_drpa_grad_dz(*t->thc, co, nocc, cv, nvirt, eps_o, eps_v, omegas, weights, nomega,
+                                         spin_factor, xring_mode, nullptr, p0_oo, p0_vv, nullptr);
+    if (ec_drpa) *ec_drpa = r.ec_drpa;
+    if (ec_xring) *ec_xring = r.ec_xring;
+  });
+}
+
+int ldft_gto_thc_drpa_grad_dz_uks(ldft_gto_thc* t, const double* co_a, int nocca, const double* cv_a, int nvirta,
+                                  const double* eps_oa, const double* eps_va, const double* co_b, int noccb,
+                                  const double* cv_b, int nvirtb, const double* eps_ob, const double* eps_vb,
+                                  const double* omegas, const double* weights, int nomega, int xring_mode,
+                                  double* p0_oo_a, double* p0_vv_a, double* p0_oo_b, double* p0_vv_b,
+                                  double* ec_drpa, double* ec_xring) {
+  return guarded_thc(t, [&] {
+    const auto r = gto::thc_drpa_grad_dz_uks(*t->thc, co_a, nocca, cv_a, nvirta, eps_oa, eps_va, co_b, noccb, cv_b,
+                                             nvirtb, eps_ob, eps_vb, omegas, weights, nomega, xring_mode, nullptr,
+                                             p0_oo_a, p0_vv_a, p0_oo_b, p0_vv_b, nullptr);
+    if (ec_drpa) *ec_drpa = r.ec_drpa;
+    if (ec_xring) *ec_xring = r.ec_xring;
+  });
+}
+
+int ldft_gto_thc_nmr_response(ldft_gto_thc* t, const double* co, int nocc, const double* cv, int nvirt,
+                              const double* eps_o, const double* eps_v, const double* c1_o, const double* c1_v,
+                              const double* f1_oo, const double* f1_vv, const double* omegas, const double* weights,
+                              int nomega, double spin_factor, int need_mag, double* p0_oo, double* p0_vv,
+                              double* p1_oo, double* p1_vv) {
+  return guarded_thc(t, [&] {
+    gto::thc_nmr_response(*t->thc, co, nocc, cv, nvirt, eps_o, eps_v, c1_o, c1_v, f1_oo, f1_vv, omegas, weights, nomega,
+                          spin_factor, need_mag != 0, p0_oo, p0_vv, p1_oo, p1_vv);
+  });
+}
+
+int ldft_gto_thc_nmr_response_uks(ldft_gto_thc* t, const double* co_a, int nocca, const double* cv_a, int nvirta,
+                                  const double* eps_oa, const double* eps_va, const double* c1_oa, const double* c1_va,
+                                  const double* f1_ooa, const double* f1_vva, const double* co_b, int noccb,
+                                  const double* cv_b, int nvirtb, const double* eps_ob, const double* eps_vb,
+                                  const double* c1_ob, const double* c1_vb, const double* f1_oob, const double* f1_vvb,
+                                  const double* omegas, const double* weights, int nomega, int need_mag,
+                                  double* p0_oo_a, double* p0_vv_a, double* p0_oo_b, double* p0_vv_b,
+                                  double* p1_oo_a, double* p1_vv_a, double* p1_oo_b, double* p1_vv_b) {
+  return guarded_thc(t, [&] {
+    gto::thc_nmr_response_uks(*t->thc, co_a, nocca, cv_a, nvirta, eps_oa, eps_va, c1_oa, c1_va, f1_ooa, f1_vva, co_b,
+                              noccb, cv_b, nvirtb, eps_ob, eps_vb, c1_ob, c1_vb, f1_oob, f1_vvb, omegas, weights,
+                              nomega, need_mag != 0, p0_oo_a, p0_vv_a, p0_oo_b, p0_vv_b, p1_oo_a, p1_vv_a, p1_oo_b,
+                              p1_vv_b);
   });
 }
 

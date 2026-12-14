@@ -5,6 +5,9 @@
 //   - Izsak & Neese, J. Chem. Phys. 135, 144105 (2011) (overlap-fitted COSX, Q = S S_num^-1).
 //   - Helmich-Paris, de Souza, Neese, Izsak, J. Chem. Phys. 155, 104109 (2021) (COSX grids and screening).
 //   - Laqua, Thompson, Kussmann, Ochsenfeld, J. Chem. Theory Comput. 16, 2046 (2020) (GPU sn-K screening).
+//   - Gill & Adamson, Chem. Phys. Lett. 261, 105 (1996); Ahlrichs, Phys. Chem. Chem. Phys. 8, 3072 (2006)
+//     (exact Rys quadrature modification for long-range erf(omega * r) / r).
+//   - Parrish, Hohenstein, Martinez & Sherrill, J. Chem. Phys. 137, 224106 (2012) (LS-THC AO collocation).
 //
 // For a density D = X Y^T (with X, Y nao x ncol column-major):
 //   K_raw[X, Y]_mn = sum_g w_g phi_m(g) sum_s A_ns(g) F_gs,
@@ -25,6 +28,8 @@
 #include "numerics/gto_coulomb.hpp"
 
 namespace ldft::gto {
+
+class GtoDf;
 
 constexpr int kSnkMaxCart = 28;     // Cartesian functions per shell (l <= 6)
 constexpr int kSnkFastMaxL = 3;     // compile-time specialised (la, lb) kernels for la, lb <= 3
@@ -55,10 +60,11 @@ struct SnkPairGroup {
 class GtoSnK {
  public:
   // shells: Cartesian offsets set; c2s: fit's device ncart x nao column-major; points: npoints x 4 [x, y, z, w] (Bohr);
-  // block: grid points per spatial chunk (0: default 1024).
+  // block: grid points per spatial chunk (0: default 1024);
+  // omega: 0.0 for full 1/r Coulomb, > 0.0 for long-range erf(omega * r) / r (Gill & Adamson 1996; Ahlrichs 2006).
   GtoSnK(Device& dev, const std::vector<Shell>& shells, const std::vector<double>& exps,
          const std::vector<double>& coefs, const double* c2s, int nao,
-         const std::vector<double>& points, int block = 0);
+         const std::vector<double>& points, int block = 0, double omega = 0.0);
   ~GtoSnK();
   GtoSnK(const GtoSnK&) = delete;
   GtoSnK& operator=(const GtoSnK&) = delete;
@@ -66,6 +72,7 @@ class GtoSnK {
   int nao() const { return nao_; }
   int ncart() const { return ncart_; }
   int npoints() const { return npoints_; }
+  double omega() const { return omega_; }
 
   // Numerical overlap matrix S_num = Phi^T W Phi (nao x nao, column-major, host).
   std::vector<double> numerical_overlap();
@@ -106,6 +113,7 @@ class GtoSnK {
   Device& dev_;
   int nshell_ = 0, ncart_ = 0, nao_ = 0, npoints_ = 0, block_ = 0;
   bool cartesian_ = false, single_ = false, has_q_ = false;
+  double omega_ = 0.0;         // range-separation parameter (0: 1/r, > 0: erf(omega * r) / r)
   double thr_ = 1e-11;         // chunk/pair screening threshold (LOUPDFT_COSX_THR)
   double hybrid_thr_ = 1e-4;   // FP64 vs FP32 pair-bound split in FP64 mode (LOUPDFT_COSX_HYBRID_THR, 0 disables)
 
@@ -155,5 +163,12 @@ class GtoSnK {
   int class_g0_[kSnkFastClasses + 1] = {};  // group offset per class (last: general fallback la > 3)
   int class_ng_[kSnkFastClasses + 1] = {};  // group count per class
 };
+
+// Lightweight GPU AO evaluator reusing GtoSnK's shell evaluation logic on df's orbital basis (l <= 6,
+// spherical or Cartesian). Evaluates d_x_ao[alpha + nao * g] = (weight_quarter_root ? w_g^{1/4} : 1) * chi_alpha(r_g)
+// (column-major nao x npoints on device) for points[npoints * 4] = [x, y, z, w] (Bohr).
+// Reference: Parrish, Hohenstein, Martinez & Sherrill, J. Chem. Phys. 137, 224106 (2012).
+void eval_ao_on_points(Device& dev, const GtoDf& df, const std::vector<double>& points, double* d_x_ao,
+                       bool weight_quarter_root = true);
 
 }  // namespace ldft::gto
