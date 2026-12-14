@@ -296,6 +296,16 @@ def _resolve_fxc_mode(mode) -> int:
     return _FXC_MODE_MAP[key]
 
 
+_MR_MODE_SET = ("diff", "ring", "none")
+
+
+def _resolve_mr_mode(mode: str) -> str:
+    key = str(mode).strip().lower()
+    if key not in _MR_MODE_SET:
+        raise ValueError(f"Invalid mr_mode={mode!r}; expected one of {_MR_MODE_SET}")
+    return key
+
+
 def _resolve_use_thc(use_thc) -> str:
     if isinstance(use_thc, bool):
         return "on" if use_thc else "off"
@@ -654,6 +664,8 @@ class TenXCV7:
         omega_hi: float = 2.60,
         c_mr_os: float = 0.65,
         sigma2: float = 4.0,
+        mr_mode: str = "diff",
+        alpha_mr_ring: float = 1.0,
         fxc_mode: str | int = "iso_pgg",
         pgg_rho_cut: float = 1e-6,
         auxbasis: str | None = None,
@@ -678,8 +690,14 @@ class TenXCV7:
         self.omega_x = float(omega_x)
         self.omega_lo = float(omega_lo)
         self.omega_hi = float(omega_hi)
+        if self.omega_hi < 0.0:
+            raise ValueError(f"omega_hi must be >= 0.0 (use mr_mode='ring' for MR-OS-Ring), got {omega_hi!r}")
         self.c_mr_os = float(c_mr_os)
         self.sigma2 = float(sigma2)
+        self.mr_mode = _resolve_mr_mode(mr_mode)
+        self.alpha_mr_ring = float(alpha_mr_ring)
+        if not np.isfinite(self.alpha_mr_ring) or self.alpha_mr_ring < 0.0:
+            raise ValueError(f"alpha_mr_ring must be finite and >= 0.0, got {alpha_mr_ring!r}")
         self.fxc_mode = _resolve_fxc_mode(fxc_mode)
         self.pgg_rho_cut = float(pgg_rho_cut)
         self.auxbasis = auxbasis
@@ -745,6 +763,101 @@ class TenXCV7:
         self.converged: bool = False
         self.used_thc: bool = False
         self.result: TenXCV7Result | None = None
+
+    @classmethod
+    def v7_0(cls, mol, **kwargs) -> TenXCV7:
+        """Preset for TenXC v7.0 reference / thermochemistry (a_sr=0.25, omega_x=0.38, v7-diff + Iso-PGG)."""
+        defaults: dict[str, Any] = dict(
+            a_sr=0.25,
+            omega_x=0.38,
+            omega_lo=0.45,
+            omega_hi=2.60,
+            c_mr_os=0.65,
+            sigma2=4.0,
+            mr_mode="diff",
+            fxc_mode="iso_pgg",
+        )
+        defaults.update(kwargs)
+        return cls(mol, **defaults)
+
+    @classmethod
+    def v7_1(cls, mol, **kwargs) -> TenXCV7:
+        """Preset for TenXC v7.1 self-consistent molecular default (sc_a35_x40: v7-diff + Iso-PGG)."""
+        defaults: dict[str, Any] = dict(
+            a_sr=0.35,
+            omega_x=0.40,
+            omega_lo=0.45,
+            omega_hi=2.60,
+            c_mr_os=0.65,
+            sigma2=4.0,
+            mr_mode="diff",
+            fxc_mode="iso_pgg",
+        )
+        defaults.update(kwargs)
+        return cls(mol, **defaults)
+
+    @classmethod
+    def v7_1_tm(cls, mol, **kwargs) -> TenXCV7:
+        """Preset for TenXC v7.1-TM (zero-sigma^2 MR-OS-Ring + Iso-PGG; 3d-TM spin-state & NMR champion)."""
+        defaults: dict[str, Any] = dict(
+            a_sr=0.25,
+            omega_x=0.38,
+            omega_lo=0.52,
+            omega_hi=2.20,
+            c_mr_os=1.0,
+            mr_mode="ring",
+            alpha_mr_ring=1.0,
+            fxc_mode="iso_pgg",
+        )
+        defaults.update(kwargs)
+        return cls(mol, **defaults)
+
+    @property
+    def _mr_ring_active(self) -> bool:
+        return self.mr_mode == "ring" and self.alpha_mr_ring > 0.0 and self.omega_hi > self.omega_lo
+
+    @property
+    def _xc_omega_hi(self) -> float:
+        """Signed omega_c_hi passed to xc_sr_v7 kernels (>0 diff, <0 MR-OS-Ring, 0 none)."""
+        if self.mr_mode == "none" or self.omega_hi <= 0.0:
+            return 0.0
+        if self.mr_mode == "ring":
+            return -abs(self.omega_hi) if self._mr_ring_active else 0.0
+        return abs(self.omega_hi)
+
+    @property
+    def _xc_c_mr_os(self) -> float:
+        """Coupling parameter passed as c_mr_os to xc_sr_v7 kernels (c_mr_os for diff, alpha for ring, 0 for none)."""
+        if self.mr_mode == "none" or self.omega_hi <= 0.0:
+            return 0.0
+        if self.mr_mode == "ring":
+            return self.alpha_mr_ring if self._mr_ring_active else 0.0
+        return self.c_mr_os
+
+    @property
+    def _corr_omega_hi(self) -> float:
+        """Unsigned omega_hi passed to post-SCF RI/THC/NMR correlation kernels (0.0 when disabled)."""
+        if self.mr_mode == "none" or self.omega_hi <= 0.0:
+            return 0.0
+        if self.mr_mode == "ring":
+            return abs(self.omega_hi) if self._mr_ring_active else 0.0
+        return abs(self.omega_hi)
+
+    @property
+    def _corr_sigma2(self) -> float:
+        """Signed sigma2 passed to post-SCF RI/THC/NMR correlation kernels (>0 diff, -alpha for MR-OS-Ring)."""
+        if self._mr_ring_active:
+            return -abs(self.alpha_mr_ring)
+        return self.sigma2
+
+    @property
+    def _corr_mr_weight(self) -> float:
+        """Weight multiplying corr['ec_mr_os'] in e_tot (c_mr_os for diff, 1.0 for MR-OS-Ring, 0.0 for none)."""
+        if self.mr_mode == "none" or self.omega_hi <= 0.0:
+            return 0.0
+        if self.mr_mode == "ring":
+            return 1.0 if self._mr_ring_active else 0.0
+        return self.c_mr_os
 
     def close(self):
         self._release_fit_x(drain_pool=False)
@@ -1260,8 +1373,8 @@ class TenXCV7:
                 c_scale=1.0,
                 omega_x=self.omega_x,
                 omega_lo=self.omega_lo,
-                omega_hi=self.omega_hi,
-                c_mr_os=self.c_mr_os,
+                omega_hi=self._xc_omega_hi,
+                c_mr_os=self._xc_c_mr_os,
             )
         finally:
             self.fit_j.set_xc_mode(0)
@@ -1333,8 +1446,8 @@ class TenXCV7:
                 c_scale=1.0,
                 omega_x=self.omega_x,
                 omega_lo=self.omega_lo,
-                omega_hi=self.omega_hi,
-                c_mr_os=self.c_mr_os,
+                omega_hi=self._xc_omega_hi,
+                c_mr_os=self._xc_c_mr_os,
             )
         finally:
             self.fit_j.set_xc_mode(0)
@@ -1357,11 +1470,21 @@ class TenXCV7:
         )
         return fa, fb, e_scf, e_xc, dma, dmb
 
-    def _run_scf_rks(self):
+    def _run_scf_rks(self, dm0=None):
         from pyscf import scf as pyscf_scf
 
+        nao = self.mol.nao
         nocc = self.mol.nelectron // 2
-        dm0 = pyscf_scf.hf.init_guess_by_minao(self.mol)
+        if dm0 is None:
+            dm0_mat = pyscf_scf.hf.init_guess_by_minao(self.mol)
+        else:
+            dm0_arr = np.asarray(dm0, dtype=np.float64)
+            if dm0_arr.ndim == 3 and dm0_arr.shape[0] == 2:
+                dm0_mat = dm0_arr[0] + dm0_arr[1]
+            elif dm0_arr.shape == (nao, nao):
+                dm0_mat = dm0_arr
+            else:
+                raise ValueError(f"Expected RKS dm0 shape {(nao, nao)}, got {dm0_arr.shape}")
 
         self._kref_j = self._kref_x = self._vref = None
         self._kref_j_pending = self._kref_x_pending = self._vref_pending = False
@@ -1378,9 +1501,9 @@ class TenXCV7:
         n_iter = 0
         f = None
         try:
-            w0, u0 = np.linalg.eigh(0.5 * (dm0 + dm0.T))
+            w0, u0 = np.linalg.eigh(0.5 * (dm0_mat + dm0_mat.T))
             keep = w0 > 1e-12 * max(float(w0.max()), 1e-300)
-            co0 = u0[:, keep] * np.sqrt(0.5 * w0[keep]) if np.any(keep) else np.zeros((self.mol.nao, 0))
+            co0 = u0[:, keep] * np.sqrt(0.5 * w0[keep]) if np.any(keep) else np.zeros((nao, 0))
             f0, _, _, _ = self._fock_rks(co0)
             eps, c = self._eigh(f0)
 
@@ -1524,12 +1647,27 @@ class TenXCV7:
         self.converged = converged
         return e_scf, e_xc, eps, c, converged, n_iter
 
-    def _run_scf_uks(self):
+    def _run_scf_uks(self, dm0=None):
         from pyscf import scf as pyscf_scf
 
         na, nb = self.mol.nelec
         nao = self.mol.nao
-        dm_a0, dm_b0 = pyscf_scf.uhf.init_guess_by_minao(self.mol)
+        if dm0 is None:
+            dm_a0, dm_b0 = pyscf_scf.uhf.init_guess_by_minao(self.mol)
+        elif isinstance(dm0, (tuple, list)) and len(dm0) == 2:
+            dm_a0 = np.asarray(dm0[0], dtype=np.float64)
+            dm_b0 = np.asarray(dm0[1], dtype=np.float64)
+        else:
+            dm_arr = np.asarray(dm0, dtype=np.float64)
+            if dm_arr.ndim == 3 and dm_arr.shape[0] == 2:
+                dm_a0, dm_b0 = dm_arr[0], dm_arr[1]
+            elif dm_arr.shape == (nao, nao):
+                dm_a0 = 0.5 * dm_arr
+                dm_b0 = 0.5 * dm_arr
+            else:
+                raise ValueError(f"Expected UKS dm0 shape (2, {nao}, {nao}) or ({nao}, {nao}), got {dm_arr.shape}")
+        if dm_a0.shape != (nao, nao) or dm_b0.shape != (nao, nao):
+            raise ValueError(f"Expected UKS spin dm0 shapes {(nao, nao)}, got {dm_a0.shape} and {dm_b0.shape}")
 
         self._kref_uks = self._vref_uks = None
         self._kref_uks_pending = self._vref_uks_pending = False
@@ -1790,14 +1928,31 @@ class TenXCV7:
         k_thc = min(nmu_raw, 1.65 * float(naux))
         no = float(max(1, nocc_act))
         nv = float(max(1, nvirt_act))
-        nodes = float(self.nomega) + (28.0 if (self.c_mr_os != 0.0 and self.omega_hi > 0.0) else 0.0)
+        nodes = float(self.nomega) + (
+            28.0 if (self.mr_mode == "diff" and self._corr_mr_weight != 0.0 and self._corr_omega_hi > 0.0) else 0.0
+        )
         w_ri = nodes * no * nv * float(naux * naux)
         w_thc = 4.0 * (k_thc ** 3) + 2.0 * float(nao) * float(naux) * nmu_raw * no + nodes * (
             k_thc * k_thc * float(naux) + k_thc ** 3
         )
         return w_thc < w_ri
 
-    def run_scf_only(self) -> float:
+    def make_rdm1(self) -> np.ndarray:
+        """Return converged AO 1-RDM: (nao, nao) for RKS or (2, nao, nao) [dm_a, dm_b] for UKS."""
+        if self.mo_coeff is None:
+            raise RuntimeError("Run kernel() or run_scf_only() before make_rdm1()")
+        nao = self.mol.nao
+        if not self.unrestricted:
+            nocc = self.mol.nelectron // 2
+            co = self.mo_coeff[:, :nocc]
+            return 2.0 * (co @ co.T)
+        na, nb = self.mol.nelec
+        ca, cb = self.mo_coeff
+        dma = ca[:, :na] @ ca[:, :na].T if na > 0 else np.zeros((nao, nao), dtype=np.float64)
+        dmb = cb[:, :nb] @ cb[:, :nb].T if nb > 0 else np.zeros((nao, nao), dtype=np.float64)
+        return np.array([dma, dmb], dtype=np.float64)
+
+    def run_scf_only(self, dm0=None) -> float:
         """Run only Tier-1 TenXC v7 GKS-SCF (skipping post-SCF correlation) and return `e_scf`."""
         if self.fit_j is None:
             self.build()
@@ -1805,10 +1960,10 @@ class TenXCV7:
             self._ensure_fit_x(for_response=False)
         t0 = time.perf_counter()
         if not self.unrestricted:
-            e_scf, e_xc, eps, c, conv, n_iter = self._run_scf_rks()
+            e_scf, e_xc, eps, c, conv, n_iter = self._run_scf_rks(dm0=dm0)
             mo_e, mo_c = eps, c
         else:
-            e_scf, e_xc, (eps_a, eps_b), (ca, cb), conv, n_iter = self._run_scf_uks()
+            e_scf, e_xc, (eps_a, eps_b), (ca, cb), conv, n_iter = self._run_scf_uks(dm0=dm0)
             mo_e, mo_c = (eps_a, eps_b), (ca, cb)
         t_scf = time.perf_counter() - t0
         self.e_scf = e_scf
@@ -1832,7 +1987,7 @@ class TenXCV7:
         )
         return e_scf
 
-    def kernel(self) -> TenXCV7Result:
+    def kernel(self, dm0=None) -> TenXCV7Result:
         if self.fit_j is None:
             self.build()
         elif self.fit_x is None:
@@ -1840,7 +1995,7 @@ class TenXCV7:
         self.used_thc = False
         t_scf0 = time.perf_counter()
         if not self.unrestricted:
-            e_scf, e_xc, eps, c, conv, n_iter = self._run_scf_rks()
+            e_scf, e_xc, eps, c, conv, n_iter = self._run_scf_rks(dm0=dm0)
             t_scf = time.perf_counter() - t_scf0
             # Reclaim fit_x VRAM immediately after SCF; v7 post-SCF correlation uses ONLY fit_j.
             self._release_fit_x(drain_pool=True)
@@ -1872,8 +2027,8 @@ class TenXCV7:
                             ev,
                             self._dyson_pts,
                             self.omega_lo,
-                            self.omega_hi,
-                            self.sigma2,
+                            self._corr_omega_hi,
+                            self._corr_sigma2,
                             om,
                             wt,
                             ozaki_slices=self.ozaki_slices,
@@ -1890,8 +2045,8 @@ class TenXCV7:
                         ev,
                         self._dyson_pts,
                         self.omega_lo,
-                        self.omega_hi,
-                        self.sigma2,
+                        self._corr_omega_hi,
+                        self._corr_sigma2,
                         om,
                         wt,
                         ozaki_slices=self.ozaki_slices,
@@ -1913,7 +2068,7 @@ class TenXCV7:
                 )
             mo_e, mo_c = eps, c
         else:
-            e_scf, e_xc, (eps_a, eps_b), (ca, cb), conv, n_iter = self._run_scf_uks()
+            e_scf, e_xc, (eps_a, eps_b), (ca, cb), conv, n_iter = self._run_scf_uks(dm0=dm0)
             t_scf = time.perf_counter() - t_scf0
             # Reclaim fit_x VRAM immediately after SCF; v7 post-SCF correlation uses ONLY fit_j.
             self._release_fit_x(drain_pool=True)
@@ -1960,8 +2115,8 @@ class TenXCV7:
                             evb,
                             self._dyson_pts,
                             self.omega_lo,
-                            self.omega_hi,
-                            self.sigma2,
+                            self._corr_omega_hi,
+                            self._corr_sigma2,
                             om,
                             wt,
                             ozaki_slices=self.ozaki_slices,
@@ -1983,8 +2138,8 @@ class TenXCV7:
                         evb,
                         self._dyson_pts,
                         self.omega_lo,
-                        self.omega_hi,
-                        self.sigma2,
+                        self._corr_omega_hi,
+                        self._corr_sigma2,
                         om,
                         wt,
                         ozaki_slices=self.ozaki_slices,
@@ -2006,7 +2161,7 @@ class TenXCV7:
                 )
             mo_e, mo_c = (eps_a, eps_b), (ca, cb)
 
-        e_tot = e_scf + corr["ec_dyson"] + self.c_mr_os * corr["ec_mr_os"]
+        e_tot = e_scf + corr["ec_dyson"] + self._corr_mr_weight * corr["ec_mr_os"]
         self.e_scf = e_scf
         self.e_tot = e_tot
         self.result = TenXCV7Result(

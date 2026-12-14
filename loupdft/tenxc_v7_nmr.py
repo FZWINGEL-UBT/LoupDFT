@@ -448,13 +448,27 @@ def giao_shielding(
     fit_x = tx.fit_x
     a_sr = float(tx.a_sr)
     w_klr = 1.0 - a_sr
+    mr_mode = str(getattr(tx, "mr_mode", "diff")).lower()
+    if mr_mode not in ("diff", "ring", "none"):
+        raise ValueError(f"Unsupported TenXCV7 mr_mode={mr_mode!r}; expected 'diff', 'ring', or 'none'")
+    alpha_mr_ring = float(getattr(tx, "alpha_mr_ring", 1.0))
+    omega_hi_abs = abs(float(tx.omega_hi))
+    if mr_mode == "ring":
+        omega_hi_xc = -omega_hi_abs if omega_hi_abs > float(tx.omega_lo) else 0.0
+        c_mr_os_xc = alpha_mr_ring
+    elif mr_mode == "none":
+        omega_hi_xc = 0.0
+        c_mr_os_xc = 0.0
+    else:
+        omega_hi_xc = omega_hi_abs
+        c_mr_os_xc = float(tx.c_mr_os)
     xc_kw = dict(
         x_scale=1.0 - a_sr,
         c_scale=1.0,
         omega_x=float(tx.omega_x),
         omega_lo=float(tx.omega_lo),
-        omega_hi=float(tx.omega_hi),
-        c_mr_os=float(tx.c_mr_os),
+        omega_hi=omega_hi_xc,
+        c_mr_os=c_mr_os_xc,
     )
 
     # Ensure exact FP64 mode on both fits before NMR response (independent of SCF single_switch state)
@@ -560,15 +574,33 @@ def giao_shielding(
     sig_gks = (dia_gks + para_gks) * ppm
 
     do_dyson = bool(correlated and include_dyson and noc > 0 and nv > 0)
-    do_mros = bool(
-        correlated
-        and include_mros
-        and float(tx.c_mr_os) != 0.0
-        and float(tx.omega_hi) > float(tx.omega_lo)
-        and float(tx.sigma2) > 0.0
-        and noc > 0
-        and nv > 0
-    )
+    if mr_mode == "ring":
+        do_mros = bool(
+            correlated
+            and include_mros
+            and alpha_mr_ring > 0.0
+            and omega_hi_abs > float(tx.omega_lo)
+            and noc > 0
+            and nv > 0
+        )
+        sigma2_resp = -abs(alpha_mr_ring)
+        c_mr_os_resp = 1.0
+    elif mr_mode == "none":
+        do_mros = False
+        sigma2_resp = 0.0
+        c_mr_os_resp = 0.0
+    else:
+        do_mros = bool(
+            correlated
+            and include_mros
+            and float(tx.c_mr_os) != 0.0
+            and omega_hi_abs > float(tx.omega_lo)
+            and float(tx.sigma2) > 0.0
+            and noc > 0
+            and nv > 0
+        )
+        sigma2_resp = float(tx.sigma2)
+        c_mr_os_resp = float(tx.c_mr_os)
 
     if not (do_dyson or do_mros):
         timings["total"] = time.perf_counter() - t_all
@@ -630,9 +662,9 @@ def giao_shielding(
         omegas,
         weights,
         omega_lo=float(tx.omega_lo),
-        omega_hi=float(tx.omega_hi),
-        c_mr_os=float(tx.c_mr_os),
-        sigma2=float(tx.sigma2),
+        omega_hi=omega_hi_abs,
+        c_mr_os=c_mr_os_resp,
+        sigma2=sigma2_resp,
         fxc_mode=int(tx.fxc_mode),
         pgg_rho_cut=float(tx.pgg_rho_cut),
         ralda_mode=int(ralda_mode),

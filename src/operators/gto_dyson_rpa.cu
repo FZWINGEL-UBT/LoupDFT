@@ -2794,6 +2794,71 @@ void eval_dyson_batch_uks_both(Device& dev, int n, int bm, double* d_pia_batch, 
   ec_drpa += eval_drpa_cholesky_batch(dev, rv, bm, d_g, weights_b);
 }
 
+// Non-destructive projection M[b] = L_mr^T @ Pi0[b] @ L_mr (bm x r_mr x r_mr, FP64 col-major) for MR-OS-Ring.
+void project_pi0_to_mr_batch(Device& dev, int n, int bm, const double* d_pi0_batch, const VloFactor& vfac_mr,
+                             bool use_f32, int ozaki_slices, double* d_m_out) {
+  const int rmr = vfac_mr.r_v;
+  if (bm <= 0 || n <= 0 || rmr <= 0) return;
+  const i64 n2 = static_cast<i64>(n) * n;
+  const i64 rmr2 = static_cast<i64>(rmr) * rmr;
+  const i64 rmrn = static_cast<i64>(rmr) * n;
+  ArenaScope sc(dev.arena());
+  if (use_f32) {
+    float* d_pi_f = dev.arena().alloc<float>(static_cast<i64>(bm) * n2);
+    float* d_t_f = dev.arena().alloc<float>(static_cast<i64>(bm) * rmrn);
+    float* d_m_f = dev.arena().alloc<float>(static_cast<i64>(bm) * rmr2);
+    parallel_for(dev, static_cast<i64>(bm) * n2, [=] __device__(i64 q) { d_pi_f[q] = static_cast<float>(d_pi0_batch[q]); });
+    gemm_batched(dev, 'T', 'N', rmr, bm * n, n, 1.0f, vfac_mr.d_lv_f, n, 0, d_pi_f, n, 0, 0.0f, d_t_f, rmr, 0, 1);
+    gemm_batched(dev, 'N', 'N', rmr, rmr, n, 1.0f, d_t_f, rmr, rmrn, vfac_mr.d_lv_f, n, 0, 0.0f, d_m_f, rmr, rmr2, bm);
+    parallel_for(dev, static_cast<i64>(bm) * rmr2, [=] __device__(i64 q) { d_m_out[q] = static_cast<double>(d_m_f[q]); });
+  } else {
+    double* d_t = dev.arena().alloc<double>(static_cast<i64>(bm) * rmrn);
+    dgemm_dispatch(dev, 'T', 'N', rmr, bm * n, n, 1.0, vfac_mr.d_lv, n, d_pi0_batch, n, 0.0, d_t, rmr, ozaki_slices);
+    dgemm_batched_fast(dev, 'N', 'N', rmr, rmr, n, 1.0, d_t, rmr, rmrn, vfac_mr.d_lv, n, 0, 0.0, d_m_out, rmr, rmr2,
+                       bm, ozaki_slices);
+  }
+}
+
+// Evaluate one frequency batch [0..bm) of zero-sigma^2 MR-OS-Ring for closed-shell RKS:
+//   E_c^{MR-OS-Ring} = E_c^{dRPA}(alpha * V_mr, Pi_tot) - 2 * E_c^{dRPA}(0.5 * alpha * V_mr, Pi_tot)
+// where vfac_mr already encodes L_mr L_mr^T = alpha * (V(omega_hi) - V(omega_lo)). Non-destructive on d_pi0_batch!
+void eval_mros_ring_batch_rks(Device& dev, int n, int bm, const double* d_pi0_batch, const VloFactor& vfac_mr,
+                              const double* weights_b, bool use_f32, int ozaki_slices, double& ec_os_hi,
+                              double& ec_os_lo) {
+  const int rmr = vfac_mr.r_v;
+  if (bm <= 0 || n <= 0 || rmr <= 0) return;
+  const i64 rmr2 = static_cast<i64>(rmr) * rmr;
+  ArenaScope sc(dev.arena());
+  double* d_mtot = dev.arena().alloc<double>(static_cast<i64>(bm) * rmr2);
+  double* d_mhalf = dev.arena().alloc<double>(static_cast<i64>(bm) * rmr2);
+  project_pi0_to_mr_batch(dev, n, bm, d_pi0_batch, vfac_mr, use_f32, ozaki_slices, d_mtot);
+  parallel_for(dev, static_cast<i64>(bm) * rmr2, [=] __device__(i64 q) { d_mhalf[q] = 0.5 * d_mtot[q]; });
+  ec_os_hi += eval_drpa_cholesky_batch(dev, rmr, bm, d_mtot, weights_b);
+  ec_os_lo += 2.0 * eval_drpa_cholesky_batch(dev, rmr, bm, d_mhalf, weights_b);
+}
+
+// Evaluate one frequency batch [0..bm) of zero-sigma^2 MR-OS-Ring for spin-polarized UKS (both spins active):
+//   E_c^{MR-OS-Ring} = E_c^{dRPA}(alpha * V_mr, Pi_a + Pi_b) - E_c^{dRPA}(alpha * V_mr, Pi_a)
+//                    - E_c^{dRPA}(alpha * V_mr, Pi_b).
+// Exact 0.0 for 1-electron / fully spin-polarized systems; matches RKS bit-for-bit when Pi_a == Pi_b!
+void eval_mros_ring_batch_uks(Device& dev, int n, int bm, const double* d_pia_batch, const double* d_pib_batch,
+                              const VloFactor& vfac_mr, const double* weights_b, bool use_f32, int ozaki_slices,
+                              double& ec_os_hi, double& ec_os_lo) {
+  const int rmr = vfac_mr.r_v;
+  if (bm <= 0 || n <= 0 || rmr <= 0) return;
+  const i64 rmr2 = static_cast<i64>(rmr) * rmr;
+  ArenaScope sc(dev.arena());
+  double* d_ma = dev.arena().alloc<double>(static_cast<i64>(bm) * rmr2);
+  double* d_mb = dev.arena().alloc<double>(static_cast<i64>(bm) * rmr2);
+  double* d_mtot = dev.arena().alloc<double>(static_cast<i64>(bm) * rmr2);
+  project_pi0_to_mr_batch(dev, n, bm, d_pia_batch, vfac_mr, use_f32, ozaki_slices, d_ma);
+  project_pi0_to_mr_batch(dev, n, bm, d_pib_batch, vfac_mr, use_f32, ozaki_slices, d_mb);
+  parallel_for(dev, static_cast<i64>(bm) * rmr2, [=] __device__(i64 q) { d_mtot[q] = d_ma[q] + d_mb[q]; });
+  ec_os_hi += eval_drpa_cholesky_batch(dev, rmr, bm, d_mtot, weights_b);
+  ec_os_lo += eval_drpa_cholesky_batch(dev, rmr, bm, d_ma, weights_b);
+  ec_os_lo += eval_drpa_cholesky_batch(dev, rmr, bm, d_mb, weights_b);
+}
+
 // ============================================================================
 // Optimization 3: Chunked nov Scratch (<= 64 MiB) & Diagonalized V_hi MR,OS-MP2
 // ============================================================================
@@ -3929,7 +3994,9 @@ DysonV7Result ri_v7_corr(const GtoDf& df_j, const double* co_full, int nocc_full
   const i64 ne2 = static_cast<i64>(ne) * ne;
   const i64 nov = static_cast<i64>(nocc_act) * nvirt;
   const bool use_f32 = (ozaki_slices == -1);
-  const bool do_mros = (omega_hi > omega_lo && sigma2 > 0.0);
+  const bool do_mros_diff = (omega_hi > omega_lo && sigma2 > 0.0);
+  const bool do_mros_ring = (omega_hi > omega_lo && sigma2 < 0.0);
+  const double alpha_ring = do_mros_ring ? -sigma2 : 0.0;
 
   ArenaScope sc(dev.arena());
 
@@ -3947,7 +4014,7 @@ DysonV7Result ri_v7_corr(const GtoDf& df_j, const double* co_full, int nocc_full
   double* d_v_lo = dev.arena().alloc<double>(ne2);
   build_v_aux(dev, df_j, omega_lo, d_v_lo, ozaki_slices);
   double* d_v_hi = nullptr;
-  if (do_mros) {
+  if (do_mros_diff || do_mros_ring) {
     d_v_hi = dev.arena().alloc<double>(ne2);
     build_v_aux(dev, df_j, omega_hi, d_v_hi, ozaki_slices);
   }
@@ -3971,19 +4038,29 @@ DysonV7Result ri_v7_corr(const GtoDf& df_j, const double* co_full, int nocc_full
   dev.sync();
   res.t_bia = elapsed_s(t0_bia);
 
-  // 3. Dyson LR-RPA + F_xc frequency loop (factored V_lo = L_v L_v^T + Cholesky similarity + batched trace).
+  // 3. Dyson LR-RPA + F_xc frequency loop (and fused zero-sigma^2 MR-OS-Ring when sigma2 < 0, reusing Pi_0(iw)!).
   const auto t0_dys = Clock::now();
+  double t_ring_acc = 0.0;
   {
     ArenaScope sc_dys(dev.arena());
     const bool is_drpa = (fxc_mode == kDysonDrpa);
     VloFactor vfac;
     vfac.build(dev, ne, d_v_lo, is_drpa, use_f32);
+    VloFactor vfac_mr;
+    if (do_mros_ring) {
+      const auto t_mr0 = Clock::now();
+      parallel_for(dev, ne2, [=] __device__(i64 q) { d_v_hi[q] = alpha_ring * (d_v_hi[q] - d_v_lo[q]); });
+      symmetrize_inplace(dev, ne, d_v_hi);
+      vfac_mr.build(dev, ne, d_v_hi, false, use_f32);
+      dev.sync();
+      t_ring_acc += elapsed_s(t_mr0);
+    }
 
     const std::size_t free_b = dev.arena().capacity() - dev.arena().used();
     const std::size_t non_batch =
         kNovScratchCapBytes + static_cast<std::size_t>(ne2) * 2 * sizeof(double) + (16ULL << 20);
     const std::size_t usable = (free_b > non_batch) ? (free_b - non_batch) : (free_b / 2);
-    const std::size_t per_w = static_cast<std::size_t>(ne2) * (is_drpa ? 4 : 6) * sizeof(double);
+    const std::size_t per_w = static_cast<std::size_t>(ne2) * ((is_drpa && !do_mros_ring) ? 4 : 6) * sizeof(double);
     const int bmax_raw = std::max(1, std::min(nomega, static_cast<int>(usable / std::max<std::size_t>(per_w, 1))));
     const int nbatches = (nomega + bmax_raw - 1) / bmax_raw;
     const int bmax = (nomega + nbatches - 1) / nbatches;
@@ -3998,16 +4075,28 @@ DysonV7Result ri_v7_corr(const GtoDf& df_j, const double* co_full, int nocc_full
         form_pi0_omega(dev, d_b64, d_b32, d_eo, d_ev, ne, nocc_act, nvirt, omegas[m0 + b], 2.0, d_pi0 + b * ne2,
                        ozaki_slices);
       }
+      if (do_mros_ring) {
+        dev.sync();
+        const auto t_mr0 = Clock::now();
+        eval_mros_ring_batch_rks(dev, ne, bm, d_pi0, vfac_mr, weights + m0, use_f32, ozaki_slices, res.ec_os_hi,
+                                 res.ec_os_lo);
+        dev.sync();
+        t_ring_acc += elapsed_s(t_mr0);
+      }
       eval_dyson_batch_rks(dev, ne, bm, d_pi0, vfac, d_k_aux, weights + m0, is_drpa, allow_chol, use_f32, ozaki_slices,
                            res.ec_drpa, res.ec_dyson, x_min_seen);
     }
     res.x_min = (x_min_seen < 1e29) ? x_min_seen : 0.0;
   }
   dev.sync();
-  res.t_dyson = elapsed_s(t0_dys);
+  res.t_dyson = std::max(0.0, elapsed_s(t0_dys) - t_ring_acc);
+  if (do_mros_ring) {
+    res.ec_mr_os = res.ec_os_hi - res.ec_os_lo;
+    res.t_mros = t_ring_acc;
+  }
 
   // 4. Fused O(N^4) VarPro Laplace sigma^2-MR,OS-MP2 reusing B^J (diagonalized V_hi, <= 64 MiB scratch)!
-  if (do_mros) {
+  if (do_mros_diff) {
     const auto t0_mr = Clock::now();
     compute_mros_varpro(dev, ne, true, d_b64, d_b32, d_eo, d_ev, nocc_act, nvirt, d_b64, d_b32, d_eo, d_ev, nocc_act,
                         nvirt, d_v_lo, d_v_hi, sigma2, ozaki_slices, res.ec_os_lo, res.ec_os_hi);
@@ -4042,7 +4131,9 @@ DysonV7Result ri_v7_corr_uks(const GtoDf& df_j, const double* co_a_full, int noc
   const bool has_a = (na_act > 0 && nvirta > 0);
   const bool has_b = (nb_act > 0 && nvirtb > 0);
   if (!has_a && !has_b) return res;
-  const bool do_mros = (has_a && has_b && omega_hi > omega_lo && sigma2 > 0.0);
+  const bool do_mros_diff = (has_a && has_b && omega_hi > omega_lo && sigma2 > 0.0);
+  const bool do_mros_ring = (has_a && has_b && omega_hi > omega_lo && sigma2 < 0.0);
+  const double alpha_ring = do_mros_ring ? -sigma2 : 0.0;
 
   ArenaScope sc(dev.arena());
 
@@ -4073,7 +4164,7 @@ DysonV7Result ri_v7_corr_uks(const GtoDf& df_j, const double* co_a_full, int noc
   double* d_v_lo = dev.arena().alloc<double>(ne2);
   build_v_aux(dev, df_j, omega_lo, d_v_lo, ozaki_slices);
   double* d_v_hi = nullptr;
-  if (do_mros) {
+  if (do_mros_diff || do_mros_ring) {
     d_v_hi = dev.arena().alloc<double>(ne2);
     build_v_aux(dev, df_j, omega_hi, d_v_hi, ozaki_slices);
   }
@@ -4107,21 +4198,32 @@ DysonV7Result ri_v7_corr_uks(const GtoDf& df_j, const double* co_a_full, int noc
   dev.sync();
   res.t_bia = elapsed_s(t0_bia);
 
-  // 3. Batched spin-resolved Dyson frequency loop (factored V_lo = L_v L_v^T, zero 2n x 2n M_0!).
+  // 3. Batched spin-resolved Dyson frequency loop (and fused zero-sigma^2 MR-OS-Ring when sigma2 < 0!).
   const auto t0_dys = Clock::now();
+  double t_ring_acc = 0.0;
   {
     ArenaScope sc_dys(dev.arena());
     const bool is_drpa = (fxc_mode == kDysonDrpa);
     VloFactor vfac;
     vfac.build(dev, ne, d_v_lo, is_drpa, use_f32);
+    VloFactor vfac_mr;
+    if (do_mros_ring) {
+      const auto t_mr0 = Clock::now();
+      parallel_for(dev, ne2, [=] __device__(i64 q) { d_v_hi[q] = alpha_ring * (d_v_hi[q] - d_v_lo[q]); });
+      symmetrize_inplace(dev, ne, d_v_hi);
+      vfac_mr.build(dev, ne, d_v_hi, false, use_f32);
+      dev.sync();
+      t_ring_acc += elapsed_s(t_mr0);
+    }
 
     const std::size_t free_b = dev.arena().capacity() - dev.arena().used();
     const std::size_t non_batch =
         kNovScratchCapBytes + static_cast<std::size_t>(ne2) * 4 * sizeof(double) + (16ULL << 20);
     const std::size_t usable = (free_b > non_batch) ? (free_b - non_batch) : (free_b / 2);
     const std::size_t per_w =
-        (has_a && has_b && !is_drpa) ? (static_cast<std::size_t>(ne2) * 16 * sizeof(double))
-                                     : (static_cast<std::size_t>(ne2) * 6 * sizeof(double));
+        (has_a && has_b && !is_drpa)
+            ? (static_cast<std::size_t>(ne2) * 16 * sizeof(double))
+            : (static_cast<std::size_t>(ne2) * ((has_a && has_b && do_mros_ring) ? 8 : 6) * sizeof(double));
     const int bmax_raw = std::max(1, std::min(nomega, static_cast<int>(usable / std::max<std::size_t>(per_w, 1))));
     const int nbatches = (nomega + bmax_raw - 1) / bmax_raw;
     const int bmax = (nomega + nbatches - 1) / nbatches;
@@ -4142,6 +4244,14 @@ DysonV7Result ri_v7_corr_uks(const GtoDf& df_j, const double* co_a_full, int noc
                          ozaki_slices);
         }
       }
+      if (do_mros_ring) {
+        dev.sync();
+        const auto t_mr0 = Clock::now();
+        eval_mros_ring_batch_uks(dev, ne, bm, d_pia, d_pib, vfac_mr, weights + m0, use_f32, ozaki_slices, res.ec_os_hi,
+                                 res.ec_os_lo);
+        dev.sync();
+        t_ring_acc += elapsed_s(t_mr0);
+      }
       if (has_a && has_b) {
         eval_dyson_batch_uks_both(dev, ne, bm, d_pia, d_pib, vfac, d_kaa, d_kbb, d_kab, weights + m0, is_drpa,
                                   nova >= ne, novb >= ne, use_f32, ozaki_slices, res.ec_drpa, res.ec_dyson, x_min_seen);
@@ -4156,10 +4266,14 @@ DysonV7Result ri_v7_corr_uks(const GtoDf& df_j, const double* co_a_full, int noc
     res.x_min = (x_min_seen < 1e29) ? x_min_seen : 0.0;
   }
   dev.sync();
-  res.t_dyson = elapsed_s(t0_dys);
+  res.t_dyson = std::max(0.0, elapsed_s(t0_dys) - t_ring_acc);
+  if (do_mros_ring) {
+    res.ec_mr_os = res.ec_os_hi - res.ec_os_lo;
+    res.t_mros = t_ring_acc;
+  }
 
   // 4. Fused UKS VarPro Laplace sigma^2-MR,OS-MP2 (identically 0 if either spin has 0 electrons!).
-  if (do_mros) {
+  if (do_mros_diff) {
     const auto t0_mr = Clock::now();
     compute_mros_varpro(dev, ne, false, d_ba64, d_ba32, d_eoa, d_eva, na_act, nvirta, d_bb64, d_bb32, d_eob, d_evb,
                         nb_act, nvirtb, d_v_lo, d_v_hi, sigma2, ozaki_slices, res.ec_os_lo, res.ec_os_hi);
@@ -4194,7 +4308,9 @@ DysonV7Result thc_v7_corr(const GtoDf& df_j, const GtoThc& thc_j, const double* 
   const i64 ne2 = static_cast<i64>(ne) * ne;
   const bool exact_small_occ = (nocc_act <= 4);
   const bool use_f32 = (ozaki_slices == -1) && !exact_small_occ;
-  const bool do_mros = (omega_hi > omega_lo && sigma2 > 0.0);
+  const bool do_mros_diff = (omega_hi > omega_lo && sigma2 > 0.0);
+  const bool do_mros_ring = (omega_hi > omega_lo && sigma2 < 0.0);
+  const double alpha_ring = do_mros_ring ? -sigma2 : 0.0;
 
   ArenaScope sc(dev.arena());
 
@@ -4212,7 +4328,7 @@ DysonV7Result thc_v7_corr(const GtoDf& df_j, const GtoThc& thc_j, const double* 
   double* d_v_lo = dev.arena().alloc<double>(ne2);
   build_v_aux(dev, df_j, omega_lo, d_v_lo, ozaki_slices);
   double* d_v_hi = nullptr;
-  if (do_mros) {
+  if (do_mros_diff || do_mros_ring) {
     d_v_hi = dev.arena().alloc<double>(ne2);
     build_v_aux(dev, df_j, omega_hi, d_v_hi, ozaki_slices);
   }
@@ -4240,21 +4356,32 @@ DysonV7Result thc_v7_corr(const GtoDf& df_j, const GtoThc& thc_j, const double* 
   dev.sync();
   res.t_bia = elapsed_s(t0_bia);
 
-  // 3. Strict O(N^3) THC Dyson LR-RPA + F_xc frequency loop.
+  // 3. Strict O(N^3) THC Dyson LR-RPA + F_xc frequency loop (and fused MR-OS-Ring when sigma2 < 0!).
   const auto t0_dys = Clock::now();
+  double t_ring_acc = 0.0;
   const GapInfo gap = analyze_gaps(eps_o_act, nocc_act, eps_v, nvirt);
   {
     ArenaScope sc_dys(dev.arena());
     const bool is_drpa = (fxc_mode == kDysonDrpa);
+    const bool compress_drpa = is_drpa && !do_mros_ring;
     VloFactor vfac;
     vfac.build(dev, ne, d_v_lo, is_drpa, use_f32);
+    VloFactor vfac_mr;
+    if (do_mros_ring) {
+      const auto t_mr0 = Clock::now();
+      parallel_for(dev, ne2, [=] __device__(i64 q) { d_v_hi[q] = alpha_ring * (d_v_hi[q] - d_v_lo[q]); });
+      symmetrize_inplace(dev, ne, d_v_hi);
+      vfac_mr.build(dev, ne, d_v_hi, false, use_f32);
+      dev.sync();
+      t_ring_acc += elapsed_s(t_mr0);
+    }
 
-    // For pure dRPA: build G[b] = (L_v^T Theta_j) chi^0(iw) (L_v^T Theta_j)^T (rv x rv) directly!
-    const int n_d = is_drpa ? vfac.r_v : ne;
+    // For pure dRPA (without MR-OS-Ring): build G[b] = (L_v^T Theta_j) chi^0(iw) (L_v^T Theta_j)^T (rv x rv) directly!
+    const int n_d = compress_drpa ? vfac.r_v : ne;
     const i64 nd2 = static_cast<i64>(n_d) * n_d;
     const double* d_tsub64 = d_theta64;
     const float* d_tsub32 = d_theta32;
-    if (is_drpa) {
+    if (compress_drpa) {
       double* dt64 = dev.arena().alloc<double>(static_cast<i64>(n_d) * nmu);
       dgemm_dispatch(dev, 'T', 'N', n_d, nmu, ne, 1.0, vfac.d_lv, ne, d_theta64, ne, 0.0, dt64, n_d, ozaki_slices);
       d_tsub64 = dt64;
@@ -4269,7 +4396,7 @@ DysonV7Result thc_v7_corr(const GtoDf& df_j, const GtoThc& thc_j, const double* 
     const std::size_t thc_ws =
         static_cast<std::size_t>(4LL * nmu * nmu + 2LL * n_d * nmu + 2LL * nd2) * sizeof(double) + (32ULL << 20);
     const std::size_t usable = (free_b > thc_ws) ? (free_b - thc_ws) : (free_b / 2);
-    const std::size_t per_w = static_cast<std::size_t>(nd2) * (is_drpa ? 2 : 6) * sizeof(double);
+    const std::size_t per_w = static_cast<std::size_t>(nd2) * (compress_drpa ? 2 : 6) * sizeof(double);
     const int bmax_raw = std::max(1, std::min(nomega, static_cast<int>(usable / std::max<std::size_t>(per_w, 1))));
     const int nbatches = (nomega + bmax_raw - 1) / bmax_raw;
     const int bmax = (nomega + nbatches - 1) / nbatches;
@@ -4277,6 +4404,26 @@ DysonV7Result thc_v7_corr(const GtoDf& df_j, const GtoThc& thc_j, const double* 
     double* d_pi0_sub = dev.arena().alloc<double>(static_cast<i64>(bmax) * nd2);
     const bool allow_chol = (static_cast<i64>(nocc_act) * nvirt >= n_d);
     double x_min_seen = 1e30;
+
+    auto eval_rks_thc_batch = [&](int m0, int bm, bool f32_flag) {
+      if (do_mros_ring) {
+        dev.sync();
+        const auto t_mr0 = Clock::now();
+        eval_mros_ring_batch_rks(dev, ne, bm, d_pi0_sub, vfac_mr, weights + m0, f32_flag, ozaki_slices, res.ec_os_hi,
+                                 res.ec_os_lo);
+        dev.sync();
+        t_ring_acc += elapsed_s(t_mr0);
+      }
+      if (compress_drpa) {
+        const double d_ec = eval_drpa_cholesky_batch(dev, n_d, bm, d_pi0_sub, weights + m0);
+        res.ec_drpa += d_ec;
+        res.ec_dyson += d_ec;
+        x_min_seen = std::min(x_min_seen, 0.0);
+      } else {
+        eval_dyson_batch_rks(dev, ne, bm, d_pi0_sub, vfac, d_k_aux, weights + m0, is_drpa, allow_chol, f32_flag,
+                             ozaki_slices, res.ec_drpa, res.ec_dyson, x_min_seen);
+      }
+    };
 
     if (exact_small_occ) {
       const i64 nmu2 = static_cast<i64>(nmu) * nmu;
@@ -4292,15 +4439,7 @@ DysonV7Result thc_v7_corr(const GtoDf& df_j, const GtoThc& thc_j, const double* 
           gemm_f64(dev, 'N', 'N', n_d, nmu, nmu, 1.0, d_tsub64, n_d, d_chi0, nmu, 0.0, d_tmp_am, n_d);
           gemm_f64(dev, 'N', 'T', n_d, n_d, nmu, 1.0, d_tmp_am, n_d, d_tsub64, n_d, 0.0, d_pi0_sub + b * nd2, n_d);
         }
-        if (is_drpa) {
-          const double d_ec = eval_drpa_cholesky_batch(dev, n_d, bm, d_pi0_sub, weights + m0);
-          res.ec_drpa += d_ec;
-          res.ec_dyson += d_ec;
-          x_min_seen = std::min(x_min_seen, 0.0);
-        } else {
-          eval_dyson_batch_rks(dev, ne, bm, d_pi0_sub, vfac, d_k_aux, weights + m0, false, allow_chol, false,
-                               ozaki_slices, res.ec_drpa, res.ec_dyson, x_min_seen);
-        }
+        eval_rks_thc_batch(m0, bm, false);
       }
     } else {
       const ThcCosGrid st = build_thc_cos_grid(gap.dmin, gap.dmax, omegas, nomega, /*high_prec=*/!use_f32);
@@ -4313,24 +4452,20 @@ DysonV7Result thc_v7_corr(const GtoDf& df_j, const GtoThc& thc_j, const double* 
           build_thc_pi0_batch<double>(dev, n_d, nmu, d_tsub64, d_xo64, d_xv64, d_eo, d_ev, nocc_act, nvirt, gap.mu_f,
                                       2.0, st, m0, bm, d_pi0_sub, ozaki_slices);
         }
-        if (is_drpa) {
-          const double d_ec = eval_drpa_cholesky_batch(dev, n_d, bm, d_pi0_sub, weights + m0);
-          res.ec_drpa += d_ec;
-          res.ec_dyson += d_ec;
-          x_min_seen = std::min(x_min_seen, 0.0);
-        } else {
-          eval_dyson_batch_rks(dev, ne, bm, d_pi0_sub, vfac, d_k_aux, weights + m0, false, allow_chol, use_f32,
-                               ozaki_slices, res.ec_drpa, res.ec_dyson, x_min_seen);
-        }
+        eval_rks_thc_batch(m0, bm, use_f32);
       }
     }
     res.x_min = (x_min_seen < 1e29) ? x_min_seen : 0.0;
   }
   dev.sync();
-  res.t_dyson = elapsed_s(t0_dys);
+  res.t_dyson = std::max(0.0, elapsed_s(t0_dys) - t_ring_acc);
+  if (do_mros_ring) {
+    res.ec_mr_os = res.ec_os_hi - res.ec_os_lo;
+    res.t_mros = t_ring_acc;
+  }
 
   // 4. Strict O(N^3) 28-node contour-shifted THC sigma^2-MR,OS-MP2 = OS(omega_hi) - OS(omega_lo).
-  if (do_mros) {
+  if (do_mros_diff) {
     const auto t0_mr = Clock::now();
     if (use_f32) {
       compute_mros_thc_varpro<float>(dev, ne, nmu, true, d_xo32, d_xv32, d_eo, d_ev, nocc_act, nvirt, gap.mu_f, d_xo32,
@@ -4379,7 +4514,9 @@ DysonV7Result thc_v7_corr_uks(const GtoDf& df_j, const GtoThc& thc_j, const doub
   if (!has_a && !has_b) return res;
   const bool exact_small_occ = (std::max(has_a ? na_act : 0, has_b ? nb_act : 0) <= 4);
   const bool use_f32 = (ozaki_slices == -1) && !exact_small_occ;
-  const bool do_mros = (has_a && has_b && omega_hi > omega_lo && sigma2 > 0.0);
+  const bool do_mros_diff = (has_a && has_b && omega_hi > omega_lo && sigma2 > 0.0);
+  const bool do_mros_ring = (has_a && has_b && omega_hi > omega_lo && sigma2 < 0.0);
+  const double alpha_ring = do_mros_ring ? -sigma2 : 0.0;
 
   ArenaScope sc(dev.arena());
 
@@ -4410,7 +4547,7 @@ DysonV7Result thc_v7_corr_uks(const GtoDf& df_j, const GtoThc& thc_j, const doub
   double* d_v_lo = dev.arena().alloc<double>(ne2);
   build_v_aux(dev, df_j, omega_lo, d_v_lo, ozaki_slices);
   double* d_v_hi = nullptr;
-  if (do_mros) {
+  if (do_mros_diff || do_mros_ring) {
     d_v_hi = dev.arena().alloc<double>(ne2);
     build_v_aux(dev, df_j, omega_hi, d_v_hi, ozaki_slices);
   }
@@ -4456,8 +4593,9 @@ DysonV7Result thc_v7_corr_uks(const GtoDf& df_j, const GtoThc& thc_j, const doub
   dev.sync();
   res.t_bia = elapsed_s(t0_bia);
 
-  // 3. Strict O(N^3) spin-resolved THC Dyson frequency loop.
+  // 3. Strict O(N^3) spin-resolved THC Dyson frequency loop (and fused MR-OS-Ring when sigma2 < 0!).
   const auto t0_dys = Clock::now();
+  double t_ring_acc = 0.0;
   const GapInfo ga = has_a ? analyze_gaps(eps_oa_act, na_act, eps_va, nvirta) : GapInfo{};
   const GapInfo gb = has_b ? analyze_gaps(eps_ob_act, nb_act, eps_vb, nvirtb) : GapInfo{};
   double dmin_all = 1.0e300, dmax_all = 0.0;
@@ -4472,14 +4610,24 @@ DysonV7Result thc_v7_corr_uks(const GtoDf& df_j, const GtoThc& thc_j, const doub
   {
     ArenaScope sc_dys(dev.arena());
     const bool is_drpa = (fxc_mode == kDysonDrpa);
+    const bool compress_drpa = is_drpa && !do_mros_ring;
     VloFactor vfac;
     vfac.build(dev, ne, d_v_lo, is_drpa, use_f32);
+    VloFactor vfac_mr;
+    if (do_mros_ring) {
+      const auto t_mr0 = Clock::now();
+      parallel_for(dev, ne2, [=] __device__(i64 q) { d_v_hi[q] = alpha_ring * (d_v_hi[q] - d_v_lo[q]); });
+      symmetrize_inplace(dev, ne, d_v_hi);
+      vfac_mr.build(dev, ne, d_v_hi, false, use_f32);
+      dev.sync();
+      t_ring_acc += elapsed_s(t_mr0);
+    }
 
-    const int n_d = is_drpa ? vfac.r_v : ne;
+    const int n_d = compress_drpa ? vfac.r_v : ne;
     const i64 nd2 = static_cast<i64>(n_d) * n_d;
     const double* d_tsub64 = d_theta64;
     const float* d_tsub32 = d_theta32;
-    if (is_drpa) {
+    if (compress_drpa) {
       double* dt64 = dev.arena().alloc<double>(static_cast<i64>(n_d) * nmu);
       dgemm_dispatch(dev, 'T', 'N', n_d, nmu, ne, 1.0, vfac.d_lv, ne, d_theta64, ne, 0.0, dt64, n_d, ozaki_slices);
       d_tsub64 = dt64;
@@ -4495,8 +4643,10 @@ DysonV7Result thc_v7_corr_uks(const GtoDf& df_j, const GtoThc& thc_j, const doub
         static_cast<std::size_t>(4LL * nmu * nmu + 2LL * n_d * nmu + 4LL * nd2) * sizeof(double) + (32ULL << 20);
     const std::size_t usable = (free_b > thc_ws) ? (free_b - thc_ws) : (free_b / 2);
     const std::size_t per_w =
-        (has_a && has_b && !is_drpa) ? (static_cast<std::size_t>(nd2) * 16 * sizeof(double))
-                                     : (static_cast<std::size_t>(nd2) * (is_drpa ? 3 : 6) * sizeof(double));
+        (has_a && has_b && !is_drpa)
+            ? (static_cast<std::size_t>(nd2) * 16 * sizeof(double))
+            : (static_cast<std::size_t>(nd2) * ((has_a && has_b && do_mros_ring) ? 8 : (compress_drpa ? 3 : 6)) *
+               sizeof(double));
     const int bmax_raw = std::max(1, std::min(nomega, static_cast<int>(usable / std::max<std::size_t>(per_w, 1))));
     const int nbatches = (nomega + bmax_raw - 1) / bmax_raw;
     const int bmax = (nomega + nbatches - 1) / nbatches;
@@ -4508,7 +4658,15 @@ DysonV7Result thc_v7_corr_uks(const GtoDf& df_j, const GtoThc& thc_j, const doub
     double x_min_seen = 1e30;
 
     auto run_uks_batch = [&](int m0, int bm, bool f32_flag) {
-      if (is_drpa) {
+      if (do_mros_ring) {
+        dev.sync();
+        const auto t_mr0 = Clock::now();
+        eval_mros_ring_batch_uks(dev, ne, bm, d_pia, d_pib, vfac_mr, weights + m0, f32_flag, ozaki_slices, res.ec_os_hi,
+                                 res.ec_os_lo);
+        dev.sync();
+        t_ring_acc += elapsed_s(t_mr0);
+      }
+      if (compress_drpa) {
         double* d_gtot = has_a ? d_pia : d_pib;
         if (has_a && has_b) {
           parallel_for(dev, static_cast<i64>(bm) * nd2, [=] __device__(i64 q) { d_pia[q] += d_pib[q]; });
@@ -4518,14 +4676,14 @@ DysonV7Result thc_v7_corr_uks(const GtoDf& df_j, const GtoThc& thc_j, const doub
         res.ec_dyson += d_ec;
         x_min_seen = std::min(x_min_seen, 0.0);
       } else if (has_a && has_b) {
-        eval_dyson_batch_uks_both(dev, ne, bm, d_pia, d_pib, vfac, d_kaa, d_kbb, d_kab, weights + m0, false,
+        eval_dyson_batch_uks_both(dev, ne, bm, d_pia, d_pib, vfac, d_kaa, d_kbb, d_kab, weights + m0, is_drpa,
                                   nova >= ne, novb >= ne, f32_flag, ozaki_slices, res.ec_drpa, res.ec_dyson,
                                   x_min_seen);
       } else if (has_a) {
-        eval_dyson_batch_rks(dev, ne, bm, d_pia, vfac, d_kaa, weights + m0, false, nova >= ne, f32_flag, ozaki_slices,
+        eval_dyson_batch_rks(dev, ne, bm, d_pia, vfac, d_kaa, weights + m0, is_drpa, nova >= ne, f32_flag, ozaki_slices,
                              res.ec_drpa, res.ec_dyson, x_min_seen);
       } else {
-        eval_dyson_batch_rks(dev, ne, bm, d_pib, vfac, d_kbb, weights + m0, false, novb >= ne, f32_flag, ozaki_slices,
+        eval_dyson_batch_rks(dev, ne, bm, d_pib, vfac, d_kbb, weights + m0, is_drpa, novb >= ne, f32_flag, ozaki_slices,
                              res.ec_drpa, res.ec_dyson, x_min_seen);
       }
     };
@@ -4584,10 +4742,14 @@ DysonV7Result thc_v7_corr_uks(const GtoDf& df_j, const GtoThc& thc_j, const doub
     res.x_min = (x_min_seen < 1e29) ? x_min_seen : 0.0;
   }
   dev.sync();
-  res.t_dyson = elapsed_s(t0_dys);
+  res.t_dyson = std::max(0.0, elapsed_s(t0_dys) - t_ring_acc);
+  if (do_mros_ring) {
+    res.ec_mr_os = res.ec_os_hi - res.ec_os_lo;
+    res.t_mros = t_ring_acc;
+  }
 
   // 4. Strict O(N^3) UKS VarPro Laplace sigma^2-MR,OS-MP2 (identically 0 if either spin has 0 electrons!).
-  if (do_mros) {
+  if (do_mros_diff) {
     const auto t0_mr = Clock::now();
     if (use_f32) {
       compute_mros_thc_varpro<float>(dev, ne, nmu, false, d_xoa32, d_xva32, d_eoa, d_eva, na_act, nvirta, ga.mu_f,

@@ -344,14 +344,36 @@ def _contract_int2c_ip1(auxmol, aux_atom: np.ndarray, natm: int, omega: float, m
     return out
 
 
-def _dyson_quad_endpoint_derivs_rks(tx, co_full, ncore, cv, eo_act, ev, dmin, dmax, *, ralda_mode: int):
-    """Exact scalar chain-rule derivatives (dE_dyson/d(dmin), dE_dyson/d(dmax)) for adaptive frequency grid."""
+def _quad_endpoint_derivs_rks(
+    tx,
+    co_full,
+    ncore,
+    cv,
+    eo_act,
+    ev,
+    dmin,
+    dmax,
+    *,
+    do_dyson: bool,
+    do_mros_ring: bool,
+    ralda_mode: int,
+    b0_ia: np.ndarray | None = None,
+):
+    """Exact scalar chain-rule derivatives (dE/d(dmin), dE/d(dmax)) for adaptive frequency grid.
+
+    Covers LR-Dyson (when `do_dyson=True`) and MR-OS-Ring (when `do_mros_ring=True`), both of which
+    integrate over `(omegas, weights) = imaginary_freq_quadrature(nomega, dmin, dmax)`.
+    """
     h_lo = 1.0e-5 * dmin
     h_hi = 1.0e-5 * dmax
+    corr_omega_hi = float(getattr(tx, "_corr_omega_hi", tx.omega_hi))
+    corr_sigma2 = float(getattr(tx, "_corr_sigma2", tx.sigma2))
+    corr_mr_weight = float(getattr(tx, "_corr_mr_weight", tx.c_mr_os))
+    use_fast_corr = (not do_dyson) or (tx.fxc_mode == -1) or (ralda_mode == 1)
 
     def _eval(lo, hi):
         om, wt = imaginary_freq_quadrature(tx.nomega, lo, hi)
-        if tx.fxc_mode == -1 or ralda_mode == 1:
+        if use_fast_corr:
             res = _v7_corr_rks(
                 tx.fit_j,
                 co_full,
@@ -361,16 +383,19 @@ def _dyson_quad_endpoint_derivs_rks(tx, co_full, ncore, cv, eo_act, ev, dmin, dm
                 ev,
                 tx._dyson_pts,
                 tx.omega_lo,
-                0.0,  # skip MR-OS
-                tx.sigma2,
+                corr_omega_hi if do_mros_ring else 0.0,
+                corr_sigma2,
                 om,
                 wt,
                 ozaki_slices=0,
-                fxc_mode=tx.fxc_mode,
+                fxc_mode=tx.fxc_mode if do_dyson else -1,
                 pgg_rho_cut=tx.pgg_rho_cut,
             )
-            return float(res["ec_dyson"])
-        b0_ia = tx.fit_j.mo_tensor(co_full[:, ncore:], cv).transpose(2, 0, 1).copy()
+            e_val = float(res["ec_dyson"]) if do_dyson else 0.0
+            if do_mros_ring:
+                e_val += corr_mr_weight * float(res["ec_mr_os"])
+            return e_val
+        b0 = b0_ia if b0_ia is not None else tx.fit_j.mo_tensor(co_full[:, ncore:], cv).transpose(2, 0, 1).copy()
         _, _, _, _, _, out_e = _v7_nmr_response_grad_rks(
             tx.fit_j,
             co_full,
@@ -378,22 +403,25 @@ def _dyson_quad_endpoint_derivs_rks(tx, co_full, ncore, cv, eo_act, ev, dmin, dm
             cv,
             eo_act,
             ev,
-            b0_ia,
+            b0,
             tx._dyson_pts,
             om,
             wt,
             omega_lo=tx.omega_lo,
-            omega_hi=tx.omega_hi,
-            c_mr_os=0.0,
-            sigma2=tx.sigma2,
+            omega_hi=corr_omega_hi if do_mros_ring else 0.0,
+            c_mr_os=corr_mr_weight if do_mros_ring else 0.0,
+            sigma2=corr_sigma2,
             fxc_mode=tx.fxc_mode,
             pgg_rho_cut=tx.pgg_rho_cut,
             ralda_mode=ralda_mode,
-            include_dyson=True,
-            include_mros=False,
+            include_dyson=do_dyson,
+            include_mros=do_mros_ring,
             ozaki_slices=0,
         )
-        return float(out_e[0])
+        e_val = float(out_e[0]) if do_dyson else 0.0
+        if do_mros_ring:
+            e_val += corr_mr_weight * float(out_e[1])
+        return e_val
 
     return (
         (_eval(dmin + h_lo, dmax) - _eval(dmin - h_lo, dmax)) / (2.0 * h_lo),
@@ -411,6 +439,8 @@ def nuc_grad_scf(tx, *, timings: dict | None = None) -> np.ndarray:
     aux_x_atom = _atom_of(tx.auxmol_x)
     a_sr = float(tx.a_sr)
     w_klr = 1.0 - a_sr
+    xc_omega_hi = float(getattr(tx, "_xc_omega_hi", tx.omega_hi))
+    xc_c_mr_os = float(getattr(tx, "_xc_c_mr_os", tx.c_mr_os))
 
     t0 = time.perf_counter()
     tx._use_grid(tx._scf_grids)
@@ -456,8 +486,8 @@ def nuc_grad_scf(tx, *, timings: dict | None = None) -> np.ndarray:
             c_scale=1.0,
             omega_x=tx.omega_x,
             omega_lo=tx.omega_lo,
-            omega_hi=tx.omega_hi,
-            c_mr_os=tx.c_mr_os,
+            omega_hi=xc_omega_hi,
+            c_mr_os=xc_c_mr_os,
             atoms=coords,
             ao_atom=ao_atom,
             owner=g.atm_idx,
@@ -494,8 +524,8 @@ def nuc_grad_scf(tx, *, timings: dict | None = None) -> np.ndarray:
             c_scale=1.0,
             omega_x=tx.omega_x,
             omega_lo=tx.omega_lo,
-            omega_hi=tx.omega_hi,
-            c_mr_os=tx.c_mr_os,
+            omega_hi=xc_omega_hi,
+            c_mr_os=xc_c_mr_os,
             atoms=coords,
             ao_atom=ao_atom,
             owner=g.atm_idx,
@@ -526,8 +556,9 @@ def nuc_grad_correlated(
     """Tier-2 native GPU analytic nuclear gradient (natm, 3) Ha/Bohr of closed-shell RKS TenXC v7.
 
     Exact to < 1e-7 Ha/Bohr vs central finite differences for:
-      - OS-MP2_diff (`include_dyson=False, include_mros=True`),
-      - LR-dRPA + OS-MP2_diff (`fxc_mode="drpa", include_dyson=True, include_mros=True`).
+      - OS-MP2_diff (`mr_mode="diff", include_dyson=False, include_mros=True`),
+      - MR-OS-Ring (`mr_mode="ring", include_dyson=False, include_mros=True`),
+      - LR-dRPA + OS-MP2_diff / MR-OS-Ring / none (`fxc_mode="drpa", include_dyson=True`).
     For `fxc_mode != "drpa"` (e.g. `iso_pgg` / `full_pgg`), includes the exact J-metric 2c/3c, Dyson W_c0,
     and Z-vector terms, while noting that the explicit grid nuclear/density derivative of F_x^PGG (dF_x^PGG/dR
     and dF_x^PGG/dD) is omitted.
@@ -559,8 +590,16 @@ def nuc_grad_correlated(
     ncore = min(ncore, max(0, nocc - 1))
     noc = nocc - ncore
 
+    mr_mode = str(getattr(tx, "mr_mode", "diff"))
+    xc_omega_hi = float(getattr(tx, "_xc_omega_hi", tx.omega_hi))
+    xc_c_mr_os = float(getattr(tx, "_xc_c_mr_os", tx.c_mr_os))
+    corr_omega_hi = float(getattr(tx, "_corr_omega_hi", tx.omega_hi))
+    corr_sigma2 = float(getattr(tx, "_corr_sigma2", tx.sigma2))
+    corr_mr_weight = float(getattr(tx, "_corr_mr_weight", tx.c_mr_os))
+
     do_dyson = bool(include_dyson)
-    do_mros = bool(include_mros) and (float(tx.c_mr_os) != 0.0) and (float(tx.omega_hi) > 0.0)
+    do_mros = bool(include_mros) and (corr_mr_weight != 0.0) and (corr_omega_hi > 0.0)
+    do_mros_ring = do_mros and (mr_mode == "ring")
     if (not do_dyson and not do_mros) or noc <= 0 or nv <= 0:
         g = nuc_grad_scf(tx, timings=timings)
         return (g, {"g_scf": g, "g_corr": np.zeros_like(g)}) if return_parts else g
@@ -594,6 +633,8 @@ def nuc_grad_correlated(
 
     a_sr = float(tx.a_sr)
     w_klr = 1.0 - a_sr
+    xc_omega_hi = float(getattr(tx, "_xc_omega_hi", tx.omega_hi))
+    xc_c_mr_os = float(getattr(tx, "_xc_c_mr_os", tx.c_mr_os))
 
     # ---- Step 1: Single-pass GPU v7 0th-order correlation response + 3c/2c DF gradients ----
     t0 = time.perf_counter()
@@ -618,9 +659,9 @@ def nuc_grad_correlated(
         omegas,
         weights,
         omega_lo=tx.omega_lo,
-        omega_hi=tx.omega_hi,
-        c_mr_os=tx.c_mr_os if do_mros else 0.0,
-        sigma2=tx.sigma2,
+        omega_hi=corr_omega_hi,
+        c_mr_os=corr_mr_weight if do_mros else 0.0,
+        sigma2=corr_sigma2,
         fxc_mode=tx.fxc_mode,
         pgg_rho_cut=tx.pgg_rho_cut,
         ralda_mode=int(ralda_mode),
@@ -629,21 +670,36 @@ def nuc_grad_correlated(
         ozaki_slices=0,
     )
 
-    if do_dyson:
-        a_min, a_max = _dyson_quad_endpoint_derivs_rks(
-            tx, co, ncore, cv, eo_act, ev, dmin, dmax, ralda_mode=int(ralda_mode)
+    if do_dyson or do_mros_ring:
+        a_min, a_max = _quad_endpoint_derivs_rks(
+            tx,
+            co,
+            ncore,
+            cv,
+            eo_act,
+            ev,
+            dmin,
+            dmax,
+            do_dyson=do_dyson,
+            do_mros_ring=do_mros_ring,
+            ralda_mode=int(ralda_mode),
+            b0_ia=b0_ia,
         )
+        i_homo = int(np.argmax(eo_act))
+        i_core_o = int(np.argmin(eo_act))
+        a_lumo = int(np.argmin(ev))
+        a_top_v = int(np.argmax(ev))
         # Apply chain rule only when endpoints are unclamped (raw_dmin > 1e-4, raw_dmax > dmin + 1.0).
         if raw_dmin > 1e-4:
             if abs(a_min) > 1e-14:
-                p0_vv[0, 0] += a_min
-                p0_oo[-1, -1] -= a_min
+                p0_vv[a_lumo, a_lumo] += a_min
+                p0_oo[i_homo, i_homo] -= a_min
             if raw_dmax <= dmin + 1.0 and abs(a_max) > 1e-14:
-                p0_vv[0, 0] += a_max
-                p0_oo[-1, -1] -= a_max
+                p0_vv[a_lumo, a_lumo] += a_max
+                p0_oo[i_homo, i_homo] -= a_max
         if raw_dmax > dmin + 1.0 and abs(a_max) > 1e-14:
-            p0_vv[-1, -1] += a_max
-            p0_oo[0, 0] -= a_max
+            p0_vv[a_top_v, a_top_v] += a_max
+            p0_oo[i_core_o, i_core_o] -= a_max
 
     l0_ai = np.zeros((nv, nocc), dtype=np.float64)
     l0_ic = np.zeros((noc, ncore), dtype=np.float64)
@@ -673,9 +729,9 @@ def nuc_grad_correlated(
     l_j_raw = w_col @ bg_sym @ w_col.T
 
     de_2c = _contract_int2c_ip1(tx.auxmol_j, aux_j_atom, mol.natm, 0.0, l_j_raw, scale=-0.5)
-    if do_mros and float(tx.omega_hi) < 1e5:
+    if do_mros and corr_omega_hi > 0.0 and corr_omega_hi < 1e5 and np.any(m_v_hi):
         a_hi_raw = w_col @ (0.5 * (m_v_hi + m_v_hi.T)) @ w_col.T
-        de_2c += _contract_int2c_ip1(tx.auxmol_j, aux_j_atom, mol.natm, tx.omega_hi, a_hi_raw, scale=1.0)
+        de_2c += _contract_int2c_ip1(tx.auxmol_j, aux_j_atom, mol.natm, corr_omega_hi, a_hi_raw, scale=1.0)
     if float(tx.omega_lo) < 1e5 and np.any(m_v_lo):
         a_lo_raw = w_col @ (0.5 * (m_v_lo + m_v_lo.T)) @ w_col.T
         de_2c += _contract_int2c_ip1(tx.auxmol_j, aux_j_atom, mol.natm, tx.omega_lo, a_lo_raw, scale=1.0)
@@ -704,8 +760,8 @@ def nuc_grad_correlated(
             c_scale=1.0,
             omega_x=tx.omega_x,
             omega_lo=tx.omega_lo,
-            omega_hi=tx.omega_hi,
-            c_mr_os=tx.c_mr_os,
+            omega_hi=xc_omega_hi,
+            c_mr_os=xc_c_mr_os,
             dm_delta=mat,
             h=h,
         )
@@ -721,8 +777,8 @@ def nuc_grad_correlated(
             c_scale=1.0,
             omega_x=tx.omega_x,
             omega_lo=tx.omega_lo,
-            omega_hi=tx.omega_hi,
-            c_mr_os=tx.c_mr_os,
+            omega_hi=xc_omega_hi,
+            c_mr_os=xc_c_mr_os,
             dx=cx,
             dy=co,
             h=h,
@@ -814,8 +870,8 @@ def nuc_grad_correlated(
         c_scale=1.0,
         omega_x=tx.omega_x,
         omega_lo=tx.omega_lo,
-        omega_hi=tx.omega_hi,
-        c_mr_os=tx.c_mr_os,
+        omega_hi=xc_omega_hi,
+        c_mr_os=xc_c_mr_os,
         h=h_xc,
         atoms=mol.atom_coords(),
         ao_atom=ao_atom,

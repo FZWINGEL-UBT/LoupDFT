@@ -8,8 +8,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <numeric>
 
 #include "core/arena.hpp"
@@ -888,55 +891,188 @@ void GtoDf::build(const double* w, int naux_eff) {
     return;
   }
   if (nau < nau_raw) {
-    // Spectrally compressed build (smooth erf(omega r)/r kernel): accumulate B = B_raw W_r^T directly
-    // into the compact npair x nau_eff tensor without ever allocating npair x nau_raw!
-    if (nd_ > 0) dev_.zero(b_, static_cast<std::size_t>(np) * nd_ * sizeof(double));
-    if (nd_ < nau) std::fill_n(bh_, static_cast<std::size_t>(np) * (nau - nd_), 0.0);
-    // Reusable host staging buffer so host-spilled compressed columns use fast write-only PCIe DMA
-    // + host OpenMP accumulation instead of uncoalesced GPU read-modify-write traffic over PCIe.
-    double* h_stage_pin = nullptr;
-    std::vector<double> h_stage_vec;
-    double* h_stage = nullptr;
-    if (nd_ < nau) {
-      const std::size_t sb = static_cast<std::size_t>(np) * pblk_ * sizeof(double);
-      void* sp = nullptr;
-      if (gpuMallocHost(&sp, sb) == gpuSuccess && sp) {
-        h_stage_pin = static_cast<double*>(sp);
-        h_stage = h_stage_pin;
-      } else {
-        h_stage_vec.resize(static_cast<std::size_t>(np) * pblk_);
-        h_stage = h_stage_vec.data();
+    // Spectrally compressed build (smooth erf(omega r)/r kernel): B = B_raw W_r^T (np x nau).
+    if (np == 0) return;
+    if (nd_ == nau) {
+      // Entire compressed B fits on device: accumulate directly on GPU without ever storing B_raw.
+      dev_.zero(b_, static_cast<std::size_t>(np) * nd_ * sizeof(double));
+      ArenaScope packing(ar);
+      const int* active = upload_fit_rows(dev_, ns, rows, row_index_);
+      cartesian_blocks("build", np, [&](int p0, int pb, int c0, int, const double* x, double* bp) {
+        pack_3c(dev_, orb_, aux_, p0, pb, c0, x, bp, active, npair_);
+        gemm(dev_, 'N', 'N', static_cast<int>(np), nd_, pb, 1.0, bp, static_cast<int>(np), w_ + p0, nau_raw, 1.0, b_,
+             static_cast<int>(np));
+      });
+      return;
+    }
+
+    // Host-spilled compressed build (nd_ < nau): instead of downloading np x (nau - nd_) on every
+    // cartesian_blocks chunk (O(nblocks) PCIe passes + tiny-k GEMMs), stream raw B_raw once into a
+    // temporary host super-block (up to all nau_raw columns in 1 pass) and contract B <- B_raw W_r^T
+    // in contiguous row panels with large-k GPU GEMMs (single write-only PCIe pass into bh_!).
+    const int nh = nau - nd_;
+    auto host_mem_avail = []() -> std::size_t {
+      std::ifstream in("/proc/meminfo");
+      std::string key;
+      std::size_t kb = 0;
+      while (in >> key >> kb) {
+        if (key == "MemAvailable:") return kb * 1024ULL;
+        in.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
       }
+      return 0;
+    };
+    const std::size_t col_bytes = static_cast<std::size_t>(np) * sizeof(double);
+    int p_super = nau_raw;
+    if (const char* ce = std::getenv("LOUPDFT_GTO_COMP_RAW_COLS"); ce && *ce) {
+      p_super = std::clamp(std::atoi(ce), 1, nau_raw);
+    } else {
+      std::size_t cap_b = std::size_t(32) << 30;  // 32 GiB default -> 1-pass on workstations
+      if (const char* me = std::getenv("LOUPDFT_GTO_COMP_RAW_MB"); me && *me) {
+        cap_b = std::max<std::size_t>(1, std::strtoull(me, nullptr, 10)) << 20;
+      } else if (const std::size_t avail = host_mem_avail(); avail > 0) {
+        cap_b = std::min(cap_b, static_cast<std::size_t>(0.55 * static_cast<double>(avail)));
+      }
+      p_super = static_cast<int>(std::clamp<std::size_t>(cap_b / std::max<std::size_t>(col_bytes, 1ULL), 1, nau_raw));
+    }
+    // Uninitialized allocation (default-init, no single-thread zero-fill): parallel first-touch in memcpy!
+    std::unique_ptr<double[]> bh_raw;
+    while (p_super >= 1) {
+      bh_raw.reset(new (std::nothrow) double[static_cast<std::size_t>(np) * p_super]);
+      if (bh_raw) break;
+      p_super /= 2;
+    }
+    LDFT_REQUIRE(bh_raw != nullptr, "gto: failed to allocate host buffer for compressed B_raw");
+
+    // Reusable pinned host staging buffer (<= 256 MiB, sized down for small molecules).
+    const i64 pin_min = std::max<i64>(nau_raw, nau);
+    const i64 pin_want =
+        std::max<i64>(pin_min, std::min<i64>(i64(32) << 20, np * static_cast<i64>(std::max(p_super, nau))));
+    double* h_pin_raw = nullptr;
+    std::vector<double> h_pin_vec;
+    double* h_pin = nullptr;
+    i64 pin_doubles = 0;
+    for (i64 try_d : {pin_want, std::min(pin_want, i64(8) << 20), std::min(pin_want, i64(2) << 20), pin_min}) {
+      if (try_d <= 0) continue;
+      void* sp = nullptr;
+      if (gpuMallocHost(&sp, static_cast<std::size_t>(try_d) * sizeof(double)) == gpuSuccess && sp) {
+        h_pin_raw = static_cast<double*>(sp);
+        h_pin = h_pin_raw;
+        pin_doubles = try_d;
+        break;
+      }
+    }
+    if (!h_pin) {
+      h_pin_vec.resize(static_cast<std::size_t>(pin_want));
+      h_pin = h_pin_vec.data();
+      pin_doubles = pin_want;
     }
     struct PinGuard {
       double* p;
       ~PinGuard() {
         if (p) gpuFreeHost(p);
       }
-    } pin_guard{h_stage_pin};
-    ArenaScope packing(ar);
-    const int* active = upload_fit_rows(dev_, ns, rows, row_index_);
-    cartesian_blocks("build", np, [&](int p0, int pb, int c0, int, const double* x, double* bp) {
-      pack_3c(dev_, orb_, aux_, p0, pb, c0, x, bp, active, npair_);
-      if (nd_ > 0)
-        gemm(dev_, 'N', 'N', static_cast<int>(np), nd_, pb, 1.0, bp, static_cast<int>(np), w_ + p0, nau_raw, 1.0, b_,
-             static_cast<int>(np));
-      if (nd_ < nau) {
-        ArenaScope sc_h(ar);
-        double* tmp_h = ar.alloc<double>(np * pblk_);
-        for (int q0 = nd_; q0 < nau; q0 += pblk_) {
-          const int nq = std::min(pblk_, nau - q0);
-          gemm(dev_, 'N', 'N', static_cast<int>(np), nq, pb, 1.0, bp, static_cast<int>(np),
-               w_ + p0 + static_cast<i64>(q0) * nau_raw, nau_raw, 0.0, tmp_h, static_cast<int>(np));
-          const i64 n_el = np * nq;
-          dev_.download(h_stage, tmp_h, static_cast<std::size_t>(n_el) * sizeof(double));
-          double* dst = bh_ + static_cast<i64>(q0 - nd_) * np;
-          const double* src = h_stage;
+    } pin_guard{h_pin_raw};
+
+    bool first_flush = true;
+    auto flush_raw = [&](int buf_p0, int buf_cols) {
+      if (buf_cols <= 0) return;
+      ArenaScope sc_f(ar);
+      const std::size_t room_b = ar.capacity() - ar.used();
+      // Keep >= 55% of free GPU arena available for Ozaki INT8 gemm_f64 workspace.
+      const i64 max_kb = std::max<i64>(
+          16, static_cast<i64>(0.12 * static_cast<double>(room_b) / std::max<double>(8.0 * static_cast<double>(nau), 1.0)));
+      const int kb = static_cast<int>(std::min<i64>({static_cast<i64>(buf_cols), 4096LL, max_kb, pin_doubles}));
+      const i64 gpu_cap_d = std::min<i64>(i64(64) << 20, static_cast<i64>((0.35 * static_cast<double>(room_b)) / 8.0));
+      const i64 nr_gpu = std::max<i64>(1, gpu_cap_d / std::max<i64>(1, static_cast<i64>(kb) + nau));
+      const i64 nr_pin = std::max<i64>(1, pin_doubles / std::max<i64>(1, std::max(kb, nh)));
+      const i64 nr = std::min<i64>({np, nr_gpu, nr_pin});
+      double* d_in = ar.alloc<double>(nr * kb);
+      double* d_out = ar.alloc<double>(nr * nau);
+
+      for (i64 r0 = 0; r0 < np; r0 += nr) {
+        const i64 m = std::min(nr, np - r0);
+        for (int k0 = 0; k0 < buf_cols; k0 += kb) {
+          const int kc = std::min(kb, buf_cols - k0);
+          const double* src_base = bh_raw.get() + static_cast<i64>(k0) * np + r0;
+          double* dst_pin = h_pin;
 #pragma omp parallel for schedule(static)
-          for (i64 i = 0; i < n_el; ++i) dst[i] += src[i];
+          for (int c = 0; c < kc; ++c)
+            std::memcpy(dst_pin + static_cast<i64>(c) * m, src_base + static_cast<i64>(c) * np,
+                        static_cast<std::size_t>(m) * sizeof(double));
+          dev_.upload(d_in, h_pin, static_cast<std::size_t>(m) * kc * sizeof(double));
+          gemm(dev_, 'N', 'N', static_cast<int>(m), nau, kc, 1.0, d_in, static_cast<int>(m), w_ + buf_p0 + k0, nau_raw,
+               k0 == 0 ? 0.0 : 1.0, d_out, static_cast<int>(m));
+        }
+        if (nd_ > 0) {
+          double* bd = b_ + r0;
+          const double* tt = d_out;
+          const i64 ld_b = np;
+          const bool overwrite = first_flush;
+          parallel_for(dev_, m * nd_, [bd, tt, m, ld_b, overwrite] __device__(i64 i) {
+            const i64 r = i % m, q = i / m;
+            double* dst = bd + q * ld_b + r;
+            *dst = overwrite ? tt[i] : (*dst + tt[i]);
+          });
+        }
+        dev_.download(h_pin, d_out + static_cast<i64>(nd_) * m, static_cast<std::size_t>(m) * nh * sizeof(double));
+        const double* src_pin = h_pin;
+        if (first_flush) {
+#pragma omp parallel for schedule(static)
+          for (int q = 0; q < nh; ++q)
+            std::memcpy(bh_ + static_cast<i64>(q) * np + r0, src_pin + static_cast<i64>(q) * m,
+                        static_cast<std::size_t>(m) * sizeof(double));
+        } else {
+#pragma omp parallel for schedule(static)
+          for (int q = 0; q < nh; ++q) {
+            double* dst = bh_ + static_cast<i64>(q) * np + r0;
+            const double* src = src_pin + static_cast<i64>(q) * m;
+            for (i64 r = 0; r < m; ++r) dst[r] += src[r];
+          }
         }
       }
-    });
+      first_flush = false;
+    };
+
+    int buf_p0 = 0;
+    int buf_cols = 0;
+    {
+      ArenaScope packing(ar);
+      const int* active = upload_fit_rows(dev_, ns, rows, row_index_);
+      cartesian_blocks("build", np, [&](int p0, int pb, int c0, int, const double* x, double* bp) {
+        pack_3c(dev_, orb_, aux_, p0, pb, c0, x, bp, active, npair_);
+        int off = 0;
+        while (off < pb) {
+          if (buf_cols == p_super) {
+            flush_raw(buf_p0, buf_cols);
+            buf_p0 += buf_cols;
+            buf_cols = 0;
+          }
+          const int nc = std::min(pb - off, p_super - buf_cols);
+          const i64 n_el = np * nc;
+          double* dst_raw = bh_raw.get() + static_cast<i64>(buf_cols) * np;
+          const double* src_bp = bp + static_cast<i64>(off) * np;
+          for (i64 e0 = 0; e0 < n_el; e0 += pin_doubles) {
+            const i64 ne = std::min(pin_doubles, n_el - e0);
+            dev_.download(h_pin, src_bp + e0, static_cast<std::size_t>(ne) * sizeof(double));
+            constexpr i64 kStripe = i64(1) << 20;  // 8 MiB stripes for parallel first-touch
+            const i64 nst = (ne + kStripe - 1) / kStripe;
+#pragma omp parallel for schedule(static)
+            for (i64 s = 0; s < nst; ++s) {
+              const i64 a = s * kStripe;
+              const i64 len = std::min(kStripe, ne - a);
+              std::memcpy(dst_raw + e0 + a, h_pin + a, static_cast<std::size_t>(len) * sizeof(double));
+            }
+          }
+          buf_cols += nc;
+          off += nc;
+        }
+      });
+    }
+    if (buf_cols > 0) {
+      PhaseTimer pt(dev_, "build");
+      flush_raw(buf_p0, buf_cols);
+      pt.mark("fit_W_comp");
+    }
     return;
   }
   {

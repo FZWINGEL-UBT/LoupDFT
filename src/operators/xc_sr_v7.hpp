@@ -130,7 +130,7 @@ LDFT_HD inline double fxc_lr_ueg_eval(double rho_tot, double mu) {
 // Exact 1.0 for 1-orbital densities (tau == tau_W => beta == 0), exact 0.0 for UEG (beta == 1/2).
 LDFT_HD inline double w_iso_beta_eval(double rho_s, double sigma_s, double tau_s) {
   if (rho_s <= 1e-14) return 1.0;
-  constexpr double kTauUegS = 0.3 * 15.174351079609495;  // 0.3 * (6 pi^2)^(2/3) = 4.552305323882849
+  constexpr double kTauUegS = 0.3 * 15.192666241151988;  // 0.3 * (6 pi^2)^(2/3) = 4.557799872345596
   const double tau_w = (sigma_s > 0.0) ? (sigma_s / (8.0 * rho_s)) : 0.0;
   const double tau_eff = (tau_s > tau_w) ? tau_s : tau_w;
   const double r13 = cbrt(rho_s);
@@ -426,10 +426,161 @@ LDFT_HD inline void ueg_mr_os_mp2_diff(double rs, double z, double omega_lo, dou
   }
 }
 
-// Unpolarized TenXC v7 short-range meta-GGA r2SCAN correlation with exact analytical (d_rho, d_sigma, d_tau):
-//   e_c^{sr-v7} = e_c^{r2SCAN}(rho, sigma, tau) * eta_mr_os_mp2_diff(rs, zeta=0; omega_lo, omega_hi, c_mr_os, sigma2=4),
-//   eta_raw = (1 - g_LR(rs, 0; omega_lo)) - c_mr_os * ec_mr_os_mp2_diff(rs, 0; omega_lo, omega_hi, 4.0) / ec_PW92(rs, 0).
-// Strictly positive across all rs in [0.1, 30] for sigma2 = 4.0 (0.055 mHa/el RMSE).
+// Exact 3D UEG MR-OS-Ring correlation energy per electron (<= 0, Ha/el):
+//   E_c^{MR-OS-Ring} = E_c^{dRPA}(alpha * v_mr, Pi_up + Pi_dn) - E_c^{dRPA}(alpha * v_mr, Pi_up)
+//                      - E_c^{dRPA}(alpha * v_mr, Pi_dn),  v_mr(r) = (erf(omega_hi r) - erf(omega_lo r)) / r.
+// Identically 0.0 for |zeta| = 1.0, alpha <= 0.0, or omega_hi <= omega_lo (RMSE 0.036 mHa/el across rs in [0.1, 30]).
+// Matches px_ueg.py::ec_mr_os_ring bit-for-bit, with exact analytical (dec_drs, dec_dz).
+LDFT_HD inline void ueg_mr_os_ring(double rs, double z, double alpha, double omega_lo, double omega_hi,
+                                   double& ec, double& dec_drs, double& dec_dz) {
+  ec = dec_drs = dec_dz = 0.0;
+  if (omega_hi <= omega_lo || omega_lo <= 0.0 || alpha <= 0.0) return;
+  const double zc = fmin(fmax(z, -1.0), 1.0);
+  const double z2 = zc * zc;
+  const double omz2 = 1.0 - z2;
+  if (omz2 <= 0.0) return;
+
+  constexpr double kAlpha = 0.52106176119784808;
+  static constexpr double kC0[5][4] = {
+      {-6.114469620414106, +13.045697073440262, -29.913015211431034, +22.508791589086453},
+      {+44.20571443631729, -188.27263672132133, +363.91986195873244, -264.90493047361343},
+      {-425.9334638199367, +1611.174778011101, -2264.2284696516335, +1179.9744148892082},
+      {+974.934731013297, -3935.4432786474918, +5356.208294319658, -2401.1400101502672},
+      {-131.88441625089416, +1513.7551750310702, -3126.673271830054, +1679.5153943702514},
+  };
+  static constexpr double kC1[4][3] = {
+      {-15.815831829282683, +35.11800912151569, -19.390642019321458},
+      {+143.86529641488744, -455.0007027896044, +382.6536840217109},
+      {+126.53375430247405, +74.51954193355591, -468.76805224369616},
+      {-1241.3221470157023, +2814.9295757958953, -1362.8170872354365},
+  };
+  static constexpr double kC2[3][3] = {
+      {+17.103568758462323, -20.842544306421118, -14.196362083232783},
+      {-267.92238232423847, +591.3222710371483, -258.93297781615246},
+      {+653.4483060729477, -1589.856399916456, +889.4401457608801},
+  };
+  static constexpr double kC3[4][2] = {
+      {+0.4100376979833661, -0.2157708383798434},
+      {+2.9713696409324326, -3.77916854843597},
+      {-14.694426332537702, +17.20685099450268},
+      {+9.515666462485353, -11.530179078362089},
+  };
+  static constexpr double kC4[2][2] = {
+      {-0.05330115733875204, -0.11344843534792332},
+      {+1.330866214964694, -1.2863461299142582},
+  };
+  static constexpr double kC5[3] = {+0.5403946707169422, -2.1027238800487846, +1.9261101408189203};
+
+  const double rs_safe = fmax(rs, 1e-12);
+  const double ol = fmax(omega_lo, 1e-6);
+  const double oh = fmax(omega_hi, 1e-6);
+  const double al = alpha;
+  const double y_lo = kAlpha * rs_safe * ol;
+  const double y_hi = kAlpha * rs_safe * oh;
+  const double r = fmin(fmax(y_lo / fmax(y_hi, 1e-30), 1e-6), 1.0);
+  const double omr2 = fmax(0.0, 1.0 - r * r);
+  const double nlogr = fmax(0.0, -log(r));
+  const double r_fac = omr2 * nlogr;
+  if (r_fac <= 0.0) return;
+
+  const double inv1_lo = 1.0 / (1.0 + y_lo);
+  const double inv1_lo2 = 1.0 / (1.0 + y_lo * y_lo);
+  const double inv1_hi = 1.0 / (1.0 + y_hi);
+  const double u_lo = y_lo * inv1_lo;
+  const double u_hi = y_hi * inv1_hi;
+  const double dulo_drs = (rs > 1e-12) ? (kAlpha * ol * inv1_lo * inv1_lo) : 0.0;
+  const double duhi_drs = (rs > 1e-12) ? (kAlpha * oh * inv1_hi * inv1_hi) : 0.0;
+
+  const double ars = al * rs_safe;
+  const double inv1_ts = 1.0 / (1.0 + ars);
+  const double t_s = ars * inv1_ts;
+  const double dts_drs = (rs > 1e-12) ? (al * inv1_ts * inv1_ts) : 0.0;
+
+  const double b_den = inv1_lo * inv1_lo * inv1_lo2;
+  const double base = -omz2 * (al * al) * r_fac * b_den;
+  const double dbase_drs =
+      (rs > 1e-12) ? (base * (-kAlpha * ol) * (2.0 * inv1_lo + 2.0 * y_lo * inv1_lo2)) : 0.0;
+  const double dbase_dz = (2.0 * zc) * (al * al) * r_fac * b_den;
+
+  const double up[5] = {1.0, u_lo, u_lo * u_lo, u_lo * u_lo * u_lo, u_lo * u_lo * u_lo * u_lo};
+  const double hp[4] = {1.0, u_hi, u_hi * u_hi, u_hi * u_hi * u_hi};
+
+  double p0 = 0.0, dp0_u = 0.0, dp0_h = 0.0;
+  for (int i = 0; i < 5; ++i)
+    for (int j = 0; j < 4; ++j) {
+      const double c = kC0[i][j];
+      p0 += c * up[i] * hp[j];
+      if (i > 0) dp0_u += i * c * up[i - 1] * hp[j];
+      if (j > 0) dp0_h += j * c * up[i] * hp[j - 1];
+    }
+
+  double p1 = 0.0, dp1_u = 0.0, dp1_h = 0.0;
+  for (int i = 0; i < 4; ++i)
+    for (int j = 0; j < 3; ++j) {
+      const double c = kC1[i][j];
+      p1 += c * up[i] * hp[j];
+      if (i > 0) dp1_u += i * c * up[i - 1] * hp[j];
+      if (j > 0) dp1_h += j * c * up[i] * hp[j - 1];
+    }
+
+  double p2 = 0.0, dp2_u = 0.0, dp2_h = 0.0;
+  for (int i = 0; i < 3; ++i)
+    for (int j = 0; j < 3; ++j) {
+      const double c = kC2[i][j];
+      p2 += c * up[i] * hp[j];
+      if (i > 0) dp2_u += i * c * up[i - 1] * hp[j];
+      if (j > 0) dp2_h += j * c * up[i] * hp[j - 1];
+    }
+
+  double p3 = 0.0, dp3_u = 0.0, dp3_h = 0.0;
+  for (int i = 0; i < 4; ++i)
+    for (int j = 0; j < 2; ++j) {
+      const double c = kC3[i][j];
+      p3 += c * up[i] * hp[j];
+      if (i > 0) dp3_u += i * c * up[i - 1] * hp[j];
+      if (j > 0) dp3_h += j * c * up[i] * hp[j - 1];
+    }
+
+  double p4 = 0.0, dp4_u = 0.0, dp4_h = 0.0;
+  for (int i = 0; i < 2; ++i)
+    for (int j = 0; j < 2; ++j) {
+      const double c = kC4[i][j];
+      p4 += c * up[i] * hp[j];
+      if (i > 0) dp4_u += i * c * up[i - 1] * hp[j];
+      if (j > 0) dp4_h += j * c * up[i] * hp[j - 1];
+    }
+
+  const double p5 = kC5[0] + kC5[1] * u_lo + kC5[2] * up[2];
+  const double dp5_u = kC5[1] + 2.0 * kC5[2] * u_lo;
+
+  const double ts2 = t_s * t_s;
+  const double z4 = z2 * z2;
+  const double P = p0 + t_s * p1 + ts2 * p2 + z2 * p3 + (z2 * t_s) * p4 + z4 * p5;
+  const double Pc = fmin(fmax(P, -80.0), 40.0);
+  const double eP = exp(Pc);
+  ec = base * eP;
+
+  if (P != Pc) {
+    dec_drs = dbase_drs * eP;
+    dec_dz = dbase_dz * eP;
+  } else {
+    const double dP_du = dp0_u + t_s * dp1_u + ts2 * dp2_u + z2 * dp3_u + (z2 * t_s) * dp4_u + z4 * dp5_u;
+    const double dP_dh = dp0_h + t_s * dp1_h + ts2 * dp2_h + z2 * dp3_h + (z2 * t_s) * dp4_h;
+    const double dP_dts = p1 + 2.0 * t_s * p2 + z2 * p4;
+    const double dP_dz2 = p3 + t_s * p4 + 2.0 * z2 * p5;
+
+    const double dP_drs = dP_du * dulo_drs + dP_dh * duhi_drs + dP_dts * dts_drs;
+    const double dP_dz = dP_dz2 * (2.0 * zc);
+    dec_drs = (dbase_drs + base * dP_drs) * eP;
+    dec_dz = (dbase_dz + base * dP_dz) * eP;
+  }
+}
+
+// Unpolarized TenXC v7/v7.1 short-range meta-GGA r2SCAN correlation with exact analytical (d_rho, d_sigma, d_tau):
+// Zero-ABI-change sign convention on omega_hi:
+//   - omega_hi > 0.0: v7-diff (eta = 1 - g_LR - c_mr_os * ec_mr_os_mp2_diff(omega_lo, omega_hi, sigma2=4) / ec_PW92)
+//   - omega_hi < 0.0: MR-OS-Ring (oh = -omega_hi, alpha = c_mr_os; eta = 1 - g_LR - ec_mr_os_ring(alpha, ol, oh) / ec_PW92)
+//   - omega_hi == 0.0: pure LR-only (eta = 1 - g_LR).
 LDFT_HD inline void xcg_sr_r2scan_c_v7(double rho, double sigma, double tau, double omega_lo, double omega_hi,
                                        double c_mr_os, double& e, double& d_rho, double& d_sigma, double& d_tau) {
   e = d_rho = d_sigma = d_tau = 0.0;
@@ -446,7 +597,10 @@ LDFT_HD inline void xcg_sr_r2scan_c_v7(double rho, double sigma, double tau, dou
   double ec = 0.0, dr = 0.0, ds = 0.0, dt = 0.0;
   xcg_r2scan_c_u(rho, sig_eff, tau_eff, ec, dr, ds, dt);
   r2scan_clipped_derivatives(rho, sigma, sig_eff, tau, tau_w, dr, ds, dt);
-  if (omega_lo <= 0.0 && (c_mr_os == 0.0 || omega_hi <= omega_lo)) {
+  const bool is_ring = (omega_hi < 0.0);
+  const double oh_eff = is_ring ? -omega_hi : omega_hi;
+  const bool has_mr = is_ring ? (c_mr_os > 0.0 && oh_eff > omega_lo) : (c_mr_os != 0.0 && oh_eff > omega_lo);
+  if (omega_lo <= 0.0 && !has_mr) {
     e = ec;
     d_rho = dr;
     d_sigma = ds;
@@ -461,16 +615,21 @@ LDFT_HD inline void xcg_sr_r2scan_c_v7(double rho, double sigma, double tau, dou
 
   double eta_raw = 1.0 - g_lr;
   double deta_drs = -dg_drs;
-  if (c_mr_os != 0.0 && omega_hi > omega_lo) {
-    double ec_mrd = 0.0, dmrd_drs = 0.0, dmrd_dz = 0.0;
-    ueg_mr_os_mp2_diff(rs, 0.0, omega_lo, omega_hi, 4.0, ec_mrd, dmrd_drs, dmrd_dz);
+  if (has_mr) {
+    double ec_mr = 0.0, dmr_drs = 0.0, dmr_dz = 0.0;
+    const double mr_scale = is_ring ? 1.0 : c_mr_os;
+    if (is_ring) {
+      ueg_mr_os_ring(rs, 0.0, c_mr_os, omega_lo, oh_eff, ec_mr, dmr_drs, dmr_dz);
+    } else {
+      ueg_mr_os_mp2_diff(rs, 0.0, omega_lo, oh_eff, 4.0, ec_mr, dmr_drs, dmr_dz);
+    }
     double ec_pw = 0.0, dec_pw = 0.0;
     pw92_g(rs, 0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294, 1.0, ec_pw, dec_pw);
     if (fabs(ec_pw) > 1e-25) {
-      const double ratio = ec_mrd / ec_pw;
-      const double dratio_drs = (dmrd_drs * ec_pw - ec_mrd * dec_pw) / (ec_pw * ec_pw);
-      eta_raw -= c_mr_os * ratio;
-      deta_drs -= c_mr_os * dratio_drs;
+      const double ratio = ec_mr / ec_pw;
+      const double dratio_drs = (dmr_drs * ec_pw - ec_mr * dec_pw) / (ec_pw * ec_pw);
+      eta_raw -= mr_scale * ratio;
+      deta_drs -= mr_scale * dratio_drs;
     }
   }
 
@@ -484,7 +643,8 @@ LDFT_HD inline void xcg_sr_r2scan_c_v7(double rho, double sigma, double tau, dou
   d_tau = dt * eta;
 }
 
-// Spin-polarized TenXC v7 short-range meta-GGA r2SCAN correlation with exact analytical derivatives.
+// Spin-polarized TenXC v7/v7.1 short-range meta-GGA r2SCAN correlation with exact analytical derivatives.
+// Zero-ABI-change sign convention on omega_hi (>0: v7-diff, <0: MR-OS-Ring with alpha=c_mr_os, ==0: pure LR-only).
 // Exact 1-electron self-correlation freedom (ec == 0 for |zeta|=1, tau == tau_W); matches RKS identically at ra == rb.
 LDFT_HD inline void xcg_sr_r2scan_c_v7_uks(double ra, double rb, double sigma, double tau, double omega_lo,
                                            double omega_hi, double c_mr_os, double& e, double& d_ra, double& d_rb,
@@ -511,7 +671,10 @@ LDFT_HD inline void xcg_sr_r2scan_c_v7_uks(double ra, double rb, double sigma, d
   r2scan_clipped_derivatives(n, sigma, sig_eff, tau, tau_w, dn, ds, dt);
   const double da_c = dn + (1.0 - z) * (dz / n);
   const double db_c = dn - (1.0 + z) * (dz / n);
-  if (omega_lo <= 0.0 && (c_mr_os == 0.0 || omega_hi <= omega_lo)) {
+  const bool is_ring = (omega_hi < 0.0);
+  const double oh_eff = is_ring ? -omega_hi : omega_hi;
+  const bool has_mr = is_ring ? (c_mr_os > 0.0 && oh_eff > omega_lo) : (c_mr_os != 0.0 && oh_eff > omega_lo);
+  if (omega_lo <= 0.0 && !has_mr) {
     e = ec;
     d_ra = da_c;
     d_rb = db_c;
@@ -528,19 +691,24 @@ LDFT_HD inline void xcg_sr_r2scan_c_v7_uks(double ra, double rb, double sigma, d
   double eta_raw = 1.0 - g_lr;
   double deta_drs = -dg_drs;
   double deta_dz = -dg_dz;
-  if (c_mr_os != 0.0 && omega_hi > omega_lo) {
-    double ec_mrd = 0.0, dmrd_drs = 0.0, dmrd_dz = 0.0;
-    ueg_mr_os_mp2_diff(rs, z, omega_lo, omega_hi, 4.0, ec_mrd, dmrd_drs, dmrd_dz);
+  if (has_mr) {
+    double ec_mr = 0.0, dmr_drs = 0.0, dmr_dz = 0.0;
+    const double mr_scale = is_ring ? 1.0 : c_mr_os;
+    if (is_ring) {
+      ueg_mr_os_ring(rs, z, c_mr_os, omega_lo, oh_eff, ec_mr, dmr_drs, dmr_dz);
+    } else {
+      ueg_mr_os_mp2_diff(rs, z, omega_lo, oh_eff, 4.0, ec_mr, dmr_drs, dmr_dz);
+    }
     double ec_pw = 0.0, dpw_drs = 0.0, dpw_dz = 0.0;
     pw92_spin(rs, z, false, ec_pw, dpw_drs, dpw_dz);
     if (fabs(ec_pw) > 1e-25) {
-      const double ratio = ec_mrd / ec_pw;
+      const double ratio = ec_mr / ec_pw;
       const double inv_pw2 = 1.0 / (ec_pw * ec_pw);
-      const double dratio_drs = (dmrd_drs * ec_pw - ec_mrd * dpw_drs) * inv_pw2;
-      const double dratio_dz = (dmrd_dz * ec_pw - ec_mrd * dpw_dz) * inv_pw2;
-      eta_raw -= c_mr_os * ratio;
-      deta_drs -= c_mr_os * dratio_drs;
-      deta_dz -= c_mr_os * dratio_dz;
+      const double dratio_drs = (dmr_drs * ec_pw - ec_mr * dpw_drs) * inv_pw2;
+      const double dratio_dz = (dmr_dz * ec_pw - ec_mr * dpw_dz) * inv_pw2;
+      eta_raw -= mr_scale * ratio;
+      deta_drs -= mr_scale * dratio_drs;
+      deta_dz -= mr_scale * dratio_dz;
     }
   }
 

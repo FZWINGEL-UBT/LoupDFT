@@ -25,7 +25,8 @@ struct V7NmrOpts {
   double omega_lo = 0.45;
   double omega_hi = 2.60;
   double c_mr_os = 0.65;
-  double sigma2 = 4.0;
+  double sigma2 = 4.0;  // > 0: 28-node contour sigma^2-Laplace OS-MP2_diff weighted by c_mr_os;
+                        // < 0: zero-sigma^2 MR-OS-Ring dRPA(alpha*V_mr, Pi) - 2*dRPA(0.5*alpha*V_mr, Pi), alpha=-sigma2
   int fxc_mode = kDysonIsoPgg;
   double pgg_rho_cut = 1e-6;
   int ralda_mode = 0;  // 0: K_+ = L_K L_K^T (N_lam=0 Daleckii-Krein matching loup_parquet_nmr.py);
@@ -37,9 +38,10 @@ struct V7NmrOpts {
 };
 
 // Exact closed-shell RKS GPU TenXC v7 post-SCF response using ONLY the existing Coulomb-metric fit_j (omega == 0):
-//   Part A: Exact 2-index GPU LR-ph-Dyson RPA (+ F_xc) Casida/ACFD response at omega_lo.
+//   Part A: Exact 2-index GPU LR-ph-Dyson RPA (+ F_xc) Casida/ACFD response at omega_lo, optionally fused in the
+//           same frequency loop with zero-sigma^2 MR-OS-Ring (when opts.include_mros && opts.sigma2 < 0.0).
 //   Part B: Exact 2-index GPU 28-node contour-shifted sigma^2-Laplace-Casida OS-MP2(omega_hi) - OS-MP2(omega_lo)
-//           weighted by opts.c_mr_os in ONE fused pass reusing A0/A1/X0/X1 for both V_hi and V_lo.
+//           weighted by opts.c_mr_os in ONE fused pass reusing A0/A1/X0/X1 for both V_hi and V_lo (opts.sigma2 > 0).
 //
 // Host buffer layouts (matching loupdft/tenxc_nmr.py):
 //   co_full   : col-major (nao, nocc_full) — all occupied MOs for ground-state rho, w_iso, gamma

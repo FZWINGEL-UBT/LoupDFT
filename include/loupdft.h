@@ -151,6 +151,27 @@ int ldft_system_tenxc_v6(ldft_system* s, int orbital_space, int ncore, int max_i
                          int n_response_gpus, const int* response_gpus,
                          double* values, int* counts);
 
+/* Periodic TenXC v7.1: SEX-1shot (W_0 = W[r2SCAN], zero outer DDH loop; sex_mode: 0 frozen, 1 1shot, 2 scf)
+ * + exact resummed metallic rSE(inf) (rse_mode: 1 rSE(inf), 2 semicanonical PT2)
+ * + pure LR-only LR-ph-Dyson (lr_mode: 0 dRPA, 1 Full-PGG [default], 2 exact-FFT PGG+UEG(c_s=1.0), 3 Iso-PGG;
+ *   neutral-X(iw) rALDA floor max(x, 0) enforced in BOTH nspin=1 and nspin=2 + q=0 ISDF G=0 projection)
+ * + optional Periodic MR-OS-Ring (mr_mode: 0 none, 1 ring; zero sigma^2, strictly O(N_k N_mu^3))
+ * paired with exact UEG-matched SR-r2SCAN correlation. Unresummed sigma^2 OS-MP2_diff is intentionally excluded.
+ * flags bitmask: bit 0 = include_head_wings, bit 1 = include_exx_velocity, bit 2 = include_exx_quadrupole.
+ * values[34], counts[10] (layout in src/api/periodic_tenxc_v7.hpp & loupdft/periodic_tenxc_v7.py). */
+int ldft_system_tenxc_v7(ldft_system* s, int sex_mode, int lr_mode, int mr_mode, int rse_mode,
+                         int ncore, int max_sex_iter, double etol, double gtol,
+                         double omega_x, double omega_lo, double omega_hi,
+                         double a_sr, double alpha_mr, double c_s, double vtau_floor,
+                         int nomega, double pcut_sigma, int n_mu, int use_isdf_pi, int flags,
+                         double* values, int* counts);
+
+/* Pointwise UEG & SR-r2SCAN_c v7 analytic derivative verification hook (tests/test_periodic_tenxc_v7.py). */
+int ldft_test_v7_ueg(int n, const double* ra, const double* rb, const double* sig_tot,
+                     const double* tau_tot, double omega_lo, int mr_mode, double omega_hi,
+                     double alpha_mr, double* out_g_lr, double* out_f_ueg, double* out_ec_mr,
+                     double* out_ec, double* out_va, double* out_vb, double* out_vs, double* out_vt);
+
 /* Optional, before commit: the cell whose plane-wave sets and FFT grid are used, while wave vectors follow
  * the actual cell. Keeps the basis constant under strain (finite-difference stress, variable-cell work). */
 int ldft_system_set_basis_cell(ldft_system* s, const double* cell);

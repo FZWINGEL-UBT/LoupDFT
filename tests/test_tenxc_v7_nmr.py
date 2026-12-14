@@ -17,6 +17,12 @@ Tests:
      against loup_parquet_nmr.py when NFS is mounted.
   5. Gradient helper invariants for v7-scf-grad: b0_ia=None on-GPU build parity, need_mag=False,
      Euler homogeneity of (m_v_lo, m_v_hi), and exact analytic dE/dV_lo check on H2 and HF.
+  6. TenXC v7.1 MR-OS-Ring (sigma2 < 0, alpha = -sigma2, zero-sigma2 2-index GPU response):
+     - +100 Bohr gauge-origin invariance (< 1e-6 ppm) on HF and H2O (current_mgga=False/True,
+       ralda_mode=0/1, fxc_mode="iso_pgg" and "iso_pgg_ueg_cs1"),
+     - Independent 4-point complex finite-field verification (< 1e-4 ppm) on HF and H2O,
+     - Exact response tensor & (m_v_hi, m_v_lo) gradient helper invariants (b0_ia=None, need_mag=False,
+       c_mr_os invariance, exact dRPA(alpha*V_mr) - 2*dRPA(0.5*alpha*V_mr) parity, and central FD dE/dV_mr).
 """
 
 from __future__ import annotations
@@ -87,6 +93,31 @@ def _sym_sqrt(mat: np.ndarray) -> np.ndarray:
     return (u * np.sqrt(np.maximum(w, 0.0))[None, :]) @ u.T
 
 
+def _xc_kw_for_tx(tx: TenXCV7) -> dict:
+    """Resolve SR-XC v7 parameters consistently for mr_mode in ('diff', 'ring', 'none')."""
+    mr_mode = str(getattr(tx, "mr_mode", "diff")).lower()
+    omega_lo = float(tx.omega_lo)
+    omega_hi = abs(float(tx.omega_hi))
+    if mr_mode == "ring":
+        alpha = float(getattr(tx, "alpha_mr_ring", 1.0))
+        omega_hi_xc = -omega_hi if (omega_hi > omega_lo and alpha > 0.0) else 0.0
+        c_mr_os_xc = alpha if (omega_hi > omega_lo and alpha > 0.0) else 0.0
+    elif mr_mode == "none":
+        omega_hi_xc = 0.0
+        c_mr_os_xc = 0.0
+    else:
+        omega_hi_xc = float(tx.omega_hi)
+        c_mr_os_xc = float(tx.c_mr_os)
+    return dict(
+        x_scale=1.0 - float(tx.a_sr),
+        c_scale=1.0,
+        omega_x=float(tx.omega_x),
+        omega_lo=omega_lo,
+        omega_hi=omega_hi_xc,
+        c_mr_os=c_mr_os_xc,
+    )
+
+
 def _complex_v7_energy_bm(
     tx: TenXCV7,
     atom_idx: int,
@@ -125,14 +156,7 @@ def _complex_v7_energy_bm(
 
     a_sr = float(tx.a_sr)
     w_klr = 1.0 - a_sr
-    xc_kw = dict(
-        x_scale=1.0 - a_sr,
-        c_scale=1.0,
-        omega_x=float(tx.omega_x),
-        omega_lo=float(tx.omega_lo),
-        omega_hi=float(tx.omega_hi),
-        c_mr_os=float(tx.c_mr_os),
-    )
+    xc_kw = _xc_kw_for_tx(tx)
 
     b_j_ao = precomp["b0_ao"] + 1j * b_val * precomp["g1_ao"][b_axis]
     b_x_ao = precomp["b0_x_ao"] + 1j * b_val * precomp["g1_x_ao"][b_axis]
@@ -250,10 +274,14 @@ def _complex_v7_energy_bm(
             pi_c = 2.0 * ((b_2d * g_pos[None, :]) @ b_2d.conj().T)
             pi_mat = np.real(pi_c + pi_c.conj())  # exact real Casida Pi(iw; B, m) = 4 Re[B (d+iw)^{-1} B^H]
             if tx.fxc_mode == -1:
-                # Pure J-metric dRPA: log det(I + Pi V_lo) - Tr(Pi V_lo)
-                m_mat = np.eye(naux) + pi_mat @ v_lo
-                eig_m = np.linalg.eigvals(m_mat)
-                e_corr += scale * float(np.real(np.sum(np.log(eig_m)) - np.trace(pi_mat @ v_lo)))
+                # Cancellation-free J-metric dRPA: ln det(I + A) - Tr(A) = -int_0^1 dlam lam Tr((I + lam A)^{-1} A^2)
+                a_mat = pi_mat @ v_lo
+                a2 = a_mat @ a_mat
+                eye_p = np.eye(naux)
+                ew = 0.0
+                for lam, wl in zip(gl32_lam, gl32_w):
+                    ew -= (wl * lam) * float(np.trace(np.linalg.solve(eye_p + lam * a_mat, a2)))
+                e_corr += scale * ew
             elif ralda_mode == 0:
                 # NOTE: pi_mat = Pi_0 + B * Pi_1 + O(B^2) is real NON-SYMMETRIC (Pi_1 is antisymmetric!),
                 # so y_mat = L_K^T pi_mat L_K MUST NOT be symmetrized!
@@ -275,7 +303,32 @@ def _complex_v7_energy_bm(
                     ew -= (wl * lam) * float(np.trace(v_lo @ pi_mat @ t_lam @ pi_mat))
                 e_corr += scale * ew
 
-    if include_mros and float(tx.c_mr_os) != 0.0:
+    mr_mode = str(getattr(tx, "mr_mode", "diff")).lower()
+    if include_mros and mr_mode == "ring":
+        alpha_mr = float(getattr(tx, "alpha_mr_ring", 1.0))
+        if alpha_mr > 0.0 and abs(float(tx.omega_hi)) > float(tx.omega_lo):
+            d_ia = (ev[None, :] - eo_act[:, None]).reshape(-1)
+            omegas, weights = precomp["omegas"], precomp["weights"]
+            v_mr = v_hi - v_lo
+            eye_p = np.eye(naux)
+            gl16_x, gl16_w = np.polynomial.legendre.leggauss(16)
+            gl16_t, gl16_wt = 0.5 * (gl16_x + 1.0), 0.5 * gl16_w
+            for w, wt in zip(omegas, weights):
+                scale = wt / (2.0 * np.pi)
+                g_pos = 1.0 / (d_ia + 1j * w)
+                pi_c = 2.0 * ((b_2d * g_pos[None, :]) @ b_2d.conj().T)
+                pi_mat = np.real(pi_c + pi_c.conj())  # exact non-symmetric Casida Pi(iw; B, m)
+                # Exact cancellation-free identity for ln det(I + a A) - 2 ln det(I + 0.5 a A):
+                #   (I + a A)(I + 0.5 a A)^{-2} = I - Q^2,  Q = (I + 0.5 a A)^{-1} (0.5 a A),
+                #   ln det(I - Q^2) = -int_0^1 dt Tr[(I - t Q^2)^{-1} Q^2] (zero linear trace & zero 1-eps loss!)
+                a_half = (0.5 * alpha_mr) * (pi_mat @ v_mr)
+                q_mat = np.linalg.solve(eye_p + a_half, a_half)
+                q2 = q_mat @ q_mat
+                ew = 0.0
+                for t_q, wt_q in zip(gl16_t, gl16_wt):
+                    ew -= wt_q * float(np.trace(np.linalg.solve(eye_p - t_q * q2, q2)))
+                e_corr += scale * ew
+    elif include_mros and mr_mode == "diff" and float(tx.c_mr_os) != 0.0:
         d_ijab = (
             ev[None, None, :, None]
             + ev[None, None, None, :]
@@ -339,14 +392,7 @@ def _prepare_complex_ff(tx: TenXCV7):
     # Precompute exact fxc_giao tensor T[x, p, q, u, v] = dV_xc1[x, u, v] / dD_R[p, q] at D_0
     Co0 = tx.result.mo_coeff[:, :nocc]
     fit_j.fxc_set_ref(np.sqrt(2.0) * Co0)
-    xc_kw = dict(
-        x_scale=1.0 - float(tx.a_sr),
-        c_scale=1.0,
-        omega_x=float(tx.omega_x),
-        omega_lo=float(tx.omega_lo),
-        omega_hi=float(tx.omega_hi),
-        c_mr_os=float(tx.c_mr_os),
-    )
+    xc_kw = _xc_kw_for_tx(tx)
     t_xc_giao = np.zeros((3, nao, nao, nao, nao), dtype=np.float64)
     for p in range(nao):
         for q in range(p, nao):
@@ -361,7 +407,7 @@ def _prepare_complex_ff(tx: TenXCV7):
             t_xc_giao[:, q, p] = dv
 
     v_lo = _j_metric_v_aux(auxmol, float(tx.omega_lo))
-    v_hi = _j_metric_v_aux(auxmol, float(tx.omega_hi))
+    v_hi = _j_metric_v_aux(auxmol, abs(float(tx.omega_hi)))
 
     e = np.asarray(tx.result.mo_energy, dtype=np.float64)
     eo_act = e[ncore:nocc]
@@ -420,18 +466,22 @@ def _build_reference_k_aux(mol, auxmol, co_full, pts, omega_lo, fxc_mode, pgg_rh
     chi_aux = auxmol.eval_gto("GTOval_sph", coords)  # (ng, naux)
     # Build pairwise erf(omega_lo * r_12) / r_12 for the small test molecule grid
     # Note: for HF/H2O grid_level=1 has ~1500-3000 pts -> chunked O(ng^2) in < 0.2s!
-    ng = coords.shape[0]
     naux = auxmol.nao
-    pgg_raw = np.zeros((naux, naux), dtype=np.float64)
-    # Match build_pgg_and_loc_aux active-point screening (rho_s > 1e-13, w_iso > 1e-6, ww_W > 1e-15).
+    j2c = np.asarray(auxmol.intor("int2c2e"), dtype=np.float64)
+    l_chol = np.linalg.cholesky(0.5 * (j2c + j2c.T))
+    w_mat = np.linalg.solve(l_chol.T, np.eye(naux))
+    # Match build_pgg_and_loc_aux active-point screening (rho_s > 1e-13, w_iso > 1e-6, a_norm * w_iso > 1e-10).
     valid = (rho_s > 1e-13) & (w_iso > 1e-6)
     idx = np.where(valid)[0]
+    a_all = (chi_aux[idx] * weights[idx, None]) @ w_mat
+    keep_pw = (np.linalg.norm(a_all, axis=1) * w_iso[idx]) > 1e-10
+    idx = idx[keep_pw]
+    a_v = a_all[keep_pw]
     c_v = coords[idx]
-    wt_v = weights[idx]
     wiso_v = w_iso[idx]
     phi_v = phi_o[idx] * np.sqrt(wiso_v / rho_s[idx])[:, None]
-    chi_v = chi_aux[idx] * wt_v[:, None]
     nv_pts = idx.size
+    pgg_aux = np.zeros((naux, naux), dtype=np.float64)
     blk = 512
     for i0 in range(0, nv_pts, blk):
         i1 = min(nv_pts, i0 + blk)
@@ -444,11 +494,8 @@ def _build_reference_k_aux(mol, auxmol, co_full, pts, omega_lo, fxc_mode, pgg_rh
         ww_w = np.minimum(gam ** 2, ww_max)
         ww_w = np.where(ww_w > 1e-15, ww_w, 0.0)
         kern = -0.5 * ww_w * lr
-        pgg_raw += chi_v[i0:i1].T @ (kern @ chi_v)
-    j2c = np.asarray(auxmol.intor("int2c2e"), dtype=np.float64)
-    l_chol = np.linalg.cholesky(0.5 * (j2c + j2c.T))
-    w_mat = np.linalg.solve(l_chol.T, np.eye(naux))
-    k_aux = v_lo + w_mat.T @ pgg_raw @ w_mat
+        pgg_aux += a_v[i0:i1].T @ (kern @ a_v)
+    k_aux = v_lo + pgg_aux
     return 0.5 * (k_aux + k_aux.T)
 
 
@@ -974,3 +1021,267 @@ def test_v7_nmr_response_grad_helpers_and_mv_exactness():
             mv_ref += (wtw / (2.0 * np.pi)) * ((np.linalg.solve(eye + pi0 @ v_lo, eye) - eye) @ pi0)
         mv_ref = 0.5 * (mv_ref + mv_ref.T)
         assert np.max(np.abs(r_drpa[6] - mv_ref)) < 1e-11
+
+
+# ---------------------------------------------------------------------------
+# 6. TenXC v7.1 MR-OS-Ring (sigma2 < 0, alpha = -sigma2): Gauge Invariance,
+#    4-Point Complex Finite-Field, Response Parity & (m_v_hi, m_v_lo) Exactness
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("mol_name,atom", [
+    ("HF", "H 0 0 0; F 0 0 0.917"),
+    ("H2O", "O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587"),
+])
+@pytest.mark.parametrize("fxc_mode,ralda_mode,current_mgga", [
+    ("iso_pgg", 0, False),
+    ("iso_pgg", 1, False),
+    ("iso_pgg", 0, True),
+    ("iso_pgg_ueg_cs1", 0, False),
+])
+def test_v7_nmr_mr_os_ring_gauge_invariance_100bohr(
+    mol_name, atom, fxc_mode, ralda_mode, current_mgga, monkeypatch,
+):
+    """+100 Bohr gauge-origin invariance (< 1e-6 ppm) for TenXC v7.1 MR-OS-Ring GIAO NMR."""
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
+    monkeypatch.setenv("LOUPDFT_CPHF_F32", "0")
+    mol0 = _make_mol(atom, basis="def2-svp")
+    mol1 = _make_mol(atom, basis="def2-svp", shift_bohr=[100.0, 37.0, -53.0])
+
+    with _make_v7(
+        mol0, mr_mode="ring", alpha_mr_ring=1.0, omega_lo=0.52, omega_hi=2.20,
+        fxc_mode=fxc_mode, lr_compress=0.0, grid_level=3, dyson_grid_level=1, nomega=16,
+    ) as tx0, _make_v7(
+        mol1, mr_mode="ring", alpha_mr_ring=1.0, omega_lo=0.52, omega_hi=2.20,
+        fxc_mode=fxc_mode, lr_compress=0.0, grid_level=3, dyson_grid_level=1, nomega=16,
+    ) as tx1:
+        tx0.kernel()
+        tx1.kernel()
+        s0, p0 = giao_shielding(
+            tx0, correlated=True, include_dyson=True, include_mros=True,
+            current_mgga=current_mgga, ralda_mode=ralda_mode, tol=1e-11, return_parts=True,
+        )
+        s1, p1 = giao_shielding(
+            tx1, correlated=True, include_dyson=True, include_mros=True,
+            current_mgga=current_mgga, ralda_mode=ralda_mode, tol=1e-11, return_parts=True,
+        )
+        diff_tot = float(np.max(np.abs(s0 - s1)))
+        diff_gks = float(np.max(np.abs(p0["gks"] - p1["gks"])))
+        diff_corr = float(np.max(np.abs(p0["corr"] - p1["corr"])))
+        assert diff_tot < 1e-6, (
+            f"MR-OS-Ring {mol_name} ({fxc_mode}, ralda={ralda_mode}, cmgga={current_mgga}) "
+            f"+100 Bohr gauge error: tot={diff_tot:.3e}, gks={diff_gks:.3e}, corr={diff_corr:.3e} ppm"
+        )
+        assert float(np.max(np.abs(p0["corr"]))) > 0.1
+
+
+@pytest.mark.parametrize("mol_name,atom,ralda_mode,frozen_core", [
+    ("HF", "H 0 0 0; F 0 0 0.917", 0, True),
+    ("HF", "H 0 0 0; F 0 0 0.917", 0, False),
+    ("H2O", "O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587", 0, True),
+    ("H2O", "O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587", 1, True),
+])
+def test_v7_nmr_mr_os_ring_vs_4pt_finite_field(mol_name, atom, ralda_mode, frozen_core, monkeypatch):
+    """Exact (< 1e-4 ppm) verification of analytic TenXC v7.1 MR-OS-Ring GIAO shielding
+    (LR-ph-Dyson + MR-OS-Ring + Z-vector) against independent 4-point complex finite-field."""
+    monkeypatch.setenv("LOUPDFT_GIAO_F32", "0")
+    monkeypatch.setenv("LOUPDFT_CPHF_F32", "0")
+    mol = _make_mol(atom, basis="6-31g")
+    with _make_v7(
+        mol, mr_mode="ring", alpha_mr_ring=1.0, omega_lo=0.52, omega_hi=2.20,
+        fxc_mode="iso_pgg", frozen_core=frozen_core, lr_compress=0.0,
+        grid_level=2, dyson_grid_level=1, nomega=12,
+    ) as tx:
+        tx.kernel()
+        sig_ana, parts_ana = giao_shielding(
+            tx, correlated=True, include_dyson=True, include_mros=True,
+            current_mgga=False, ralda_mode=ralda_mode, tol=1e-11, return_parts=True,
+        )
+        precomp = _prepare_complex_ff(tx)
+        e0_ff = _complex_v7_energy_bm(tx, 0, 0, 0, 0.0, 0.0, ralda_mode=ralda_mode, precomp=precomp)
+        e0_ana = tx.result.e_scf + parts_ana["ec_dyson"] + parts_ana["ec_mr_os"]
+        assert abs(e0_ff - e0_ana) < 1e-6, f"MR-OS-Ring B=0 energy mismatch: ff={e0_ff:.12f} ana={e0_ana:.12f}"
+
+        ppm = ALPHA ** 2 * 1e6
+        hb = 1.0e-4
+        checks = [(0, 0, 0), (0, 2, 2), (1, 0, 0), (1, 1, 1)]
+        if mol_name == "H2O":
+            checks.append((1, 1, 2))
+        for ia, b_ax, m_ax in checks:
+            z_nuc = float(mol.atom_charge(ia))
+            hm = 1.0e-4 if z_nuc <= 2.0 else 2.0e-5
+            _, _, dm_p = _complex_v7_energy_bm(
+                tx, ia, b_ax, m_ax, +hb, 0.0, include_dyson=False, include_mros=False,
+                ralda_mode=ralda_mode, precomp=precomp, return_parts=True,
+            )
+            _, _, dm_m = _complex_v7_energy_bm(
+                tx, ia, b_ax, m_ax, -hb, 0.0, include_dyson=False, include_mros=False,
+                ralda_mode=ralda_mode, precomp=precomp, return_parts=True,
+            )
+            dh_dm_p = -1j * precomp["h01"][ia, m_ax] + hb * precomp["h11"][ia, b_ax, m_ax]
+            dh_dm_m = -1j * precomp["h01"][ia, m_ax] - hb * precomp["h11"][ia, b_ax, m_ax]
+            de_scf_dm_p = float(np.real(np.sum(dm_p * dh_dm_p.T)))
+            de_scf_dm_m = float(np.real(np.sum(dm_m * dh_dm_m.T)))
+            sig_gks_ff = ((de_scf_dm_p - de_scf_dm_m) / (2.0 * hb)) * ppm
+
+            _, ecpp, _ = _complex_v7_energy_bm(
+                tx, ia, b_ax, m_ax, +hb, +hm, ralda_mode=ralda_mode, precomp=precomp, return_parts=True,
+            )
+            _, ecpm, _ = _complex_v7_energy_bm(
+                tx, ia, b_ax, m_ax, +hb, -hm, ralda_mode=ralda_mode, precomp=precomp, return_parts=True,
+            )
+            _, ecmp, _ = _complex_v7_energy_bm(
+                tx, ia, b_ax, m_ax, -hb, +hm, ralda_mode=ralda_mode, precomp=precomp, return_parts=True,
+            )
+            _, ecmm, _ = _complex_v7_energy_bm(
+                tx, ia, b_ax, m_ax, -hb, -hm, ralda_mode=ralda_mode, precomp=precomp, return_parts=True,
+            )
+            sig_corr_ff = ((ecpp - ecpm - ecmp + ecmm) / (4.0 * hb * hm)) * ppm
+            sig_ff = sig_gks_ff + sig_corr_ff
+
+            err_gks = abs(float(parts_ana["gks"][ia, b_ax, m_ax]) - sig_gks_ff)
+            err_corr = abs(float(parts_ana["corr"][ia, b_ax, m_ax]) - sig_corr_ff)
+            err = abs(float(sig_ana[ia, b_ax, m_ax]) - sig_ff)
+            assert err_gks < 1e-4, (
+                f"MR-OS-Ring {mol_name} GKS atom={ia} ({b_ax},{m_ax}): "
+                f"ana={parts_ana['gks'][ia, b_ax, m_ax]:.7f} ff={sig_gks_ff:.7f} err={err_gks:.3e} ppm"
+            )
+            assert err_corr < 1e-4, (
+                f"MR-OS-Ring {mol_name} CORR ralda={ralda_mode} fc={frozen_core} atom={ia} ({b_ax},{m_ax}): "
+                f"ana={parts_ana['corr'][ia, b_ax, m_ax]:.7f} ff={sig_corr_ff:.7f} err={err_corr:.3e} ppm"
+            )
+            assert err < 1e-4, (
+                f"MR-OS-Ring {mol_name} TOT ralda={ralda_mode} fc={frozen_core} atom={ia} ({b_ax},{m_ax}): "
+                f"ana={sig_ana[ia, b_ax, m_ax]:.7f} ff={sig_ff:.7f} err={err:.3e} ppm"
+            )
+
+
+def test_v7_nmr_mr_os_ring_grad_helpers_and_mv_exactness():
+    """Verify MR-OS-Ring (sigma2 < 0) response tensor exactness, c_mr_os invariance, b0_ia=None,
+    need_mag=False, exact dRPA(alpha*V_mr) - 2*dRPA(0.5*alpha*V_mr) parity, and central FD dE/dV_mr."""
+    mol = _make_mol("H 0 0 0; F 0 0 0.917", basis="def2-svp")
+    auxb = pyscf_df.make_auxbasis(mol, mp2fit=True)
+    auxmol = pyscf_df.make_auxmol(mol, auxbasis=auxb)
+    omega_lo, omega_hi, alpha = 0.52, 2.20, 1.0
+
+    with _make_v7(mol, fxc_mode="iso_pgg", omega_lo=omega_lo, omega_hi=omega_hi,
+                  auxbasis=auxb, lr_compress=0.0) as tx:
+        tx.kernel()
+        C = np.asarray(tx.result.mo_coeff, dtype=np.float64)
+        e = np.asarray(tx.result.mo_energy, dtype=np.float64)
+        nocc = mol.nelectron // 2
+        ncore = num_core_orbitals(mol)
+        Co, Cv = C[:, :nocc], C[:, nocc:]
+        eo_act, ev = e[ncore:nocc], e[nocc:]
+        noc, nv = Co.shape[1] - ncore, Cv.shape[1]
+        om, wt = imaginary_freq_quadrature(16, float(ev[0] - eo_act[-1]), float(ev[-1] - eo_act[0]))
+        b0 = tx.fit_j.mo_tensor(Co[:, ncore:], Cv).transpose(2, 0, 1).copy()
+
+        # Synthetic non-trivial magnetic inputs for full (p0, gam0, p1, gam1) response parity check
+        rng = np.random.default_rng(71)
+        b1 = rng.standard_normal((3, tx.fit_j.naux, noc, nv)) * 1e-2
+        f1o = rng.standard_normal((3, noc, noc)) * 1e-2
+        f1o = 0.5 * (f1o - f1o.transpose(0, 2, 1))
+        f1v = rng.standard_normal((3, nv, nv)) * 1e-2
+        f1v = 0.5 * (f1v - f1v.transpose(0, 2, 1))
+
+        # 6a) MR-OS-Ring only (include_dyson=False, include_mros=True, sigma2=-alpha):
+        #     Check c_mr_os invariance (0.65 vs 1.0), b0_ia=None parity, and need_mag=False parity!
+        r_c1 = _v7_nmr_response_rks(
+            tx.fit_j, Co, ncore, Cv, eo_act, ev, b0, b1, f1o, f1v, None, om, wt,
+            omega_lo=omega_lo, omega_hi=omega_hi, c_mr_os=1.0, sigma2=-alpha,
+            include_dyson=False, include_mros=True, need_mag=True, return_mv=True,
+        )
+        r_c65 = _v7_nmr_response_rks(
+            tx.fit_j, Co, ncore, Cv, eo_act, ev, b0, b1, f1o, f1v, None, om, wt,
+            omega_lo=omega_lo, omega_hi=omega_hi, c_mr_os=0.65, sigma2=-alpha,
+            include_dyson=False, include_mros=True, need_mag=True, return_mv=True,
+        )
+        r_nil = _v7_nmr_response_rks(
+            tx.fit_j, Co, ncore, Cv, eo_act, ev, None, None, None, None, None, om, wt,
+            omega_lo=omega_lo, omega_hi=omega_hi, c_mr_os=1.0, sigma2=-alpha,
+            include_dyson=False, include_mros=True, need_mag=False, return_mv=True,
+        )
+        for idx in range(9):
+            assert np.max(np.abs(r_c1[idx] - r_c65[idx])) < 1e-13
+        for idx in (0, 1, 2, 6, 7, 8):
+            assert np.max(np.abs(r_c1[idx] - r_nil[idx])) < 1e-12
+        # For MR-OS-Ring only, dE/dV_hi == -dE/dV_lo identically!
+        assert np.max(np.abs(r_c1[7] + r_c1[6])) < 1e-13
+
+        # 6b) Exact parity against two independent drpa_nmr_response(complex_rpa_mode=1) calls on
+        #     sqrt(alpha)*V_mr^{1/2} (+1) and sqrt(0.5*alpha)*V_mr^{1/2} (-2)!
+        v_lo = _j_metric_v_aux(auxmol, omega_lo)
+        v_hi = _j_metric_v_aux(auxmol, omega_hi)
+        v_mr = 0.5 * ((v_hi - v_lo) + (v_hi - v_lo).T)
+        vmr_half = _sym_sqrt(v_mr)
+        b0_a = np.sqrt(alpha) * np.einsum("pq,qia->pia", vmr_half, b0, optimize=True)
+        b1_a = np.sqrt(alpha) * np.einsum("pq,xqia->xpia", vmr_half, b1, optimize=True)
+        b0_h = np.sqrt(0.5 * alpha) * np.einsum("pq,qia->pia", vmr_half, b0, optimize=True)
+        b1_h = np.sqrt(0.5 * alpha) * np.einsum("pq,xqia->xpia", vmr_half, b1, optimize=True)
+
+        p0o_a, p0v_a, g0_a, p1o_a, p1v_a, g1_a = tx.fit_j.drpa_nmr_response(
+            b0_a, b1_a, eo_act, ev, f1o, f1v, om, wt, xring_mode=0, complex_rpa_mode=1,
+        )
+        p0o_h, p0v_h, g0_h, p1o_h, p1v_h, g1_h = tx.fit_j.drpa_nmr_response(
+            b0_h, b1_h, eo_act, ev, f1o, f1v, om, wt, xring_mode=0, complex_rpa_mode=1,
+        )
+        p0o_ref = p0o_a - 2.0 * p0o_h
+        p0v_ref = p0v_a - 2.0 * p0v_h
+        p1o_ref = p1o_a - 2.0 * p1o_h
+        p1v_ref = p1v_a - 2.0 * p1v_h
+        g0_ref = np.sqrt(alpha) * np.einsum("pq,qia->pia", vmr_half, g0_a, optimize=True) - (
+            2.0 * np.sqrt(0.5 * alpha) * np.einsum("pq,qia->pia", vmr_half, g0_h, optimize=True)
+        )
+        g1_ref = np.sqrt(alpha) * np.einsum("pq,xqia->xpia", vmr_half, g1_a, optimize=True) - (
+            2.0 * np.sqrt(0.5 * alpha) * np.einsum("pq,xqia->xpia", vmr_half, g1_h, optimize=True)
+        )
+        assert np.max(np.abs(r_c1[0] - p0o_ref)) < 1e-11
+        assert np.max(np.abs(r_c1[1] - p0v_ref)) < 1e-11
+        assert np.max(np.abs(r_c1[2] - g0_ref)) < 1e-11
+        assert np.max(np.abs(r_c1[3] - p1o_ref)) < 1e-10
+        assert np.max(np.abs(r_c1[4] - p1v_ref)) < 1e-10
+        assert np.max(np.abs(r_c1[5] - g1_ref)) < 1e-10
+
+        # 6c) Exact central FD dE_mr_ring / dV_mr along both V_mr and an arbitrary symmetric perturbation dV!
+        b0_2d = b0.reshape(tx.fit_j.naux, -1)
+        d_ia = (ev[None, :] - eo_act[:, None]).reshape(-1)
+        dv_rand = rng.standard_normal(v_mr.shape)
+        dv_rand = 0.5 * (dv_rand + dv_rand.T)
+        dv_rand /= np.linalg.norm(dv_rand)
+
+        def e_mr_ring_v(v_mat):
+            val = 0.0
+            for w, wtw in zip(om, wt):
+                pi0 = (b0_2d * (4.0 * d_ia / (d_ia ** 2 + w ** 2))[None, :]) @ b0_2d.T
+                pi_half = _sym_sqrt(pi0)
+                m = pi_half @ v_mat @ pi_half
+                mu = np.linalg.eigvalsh(0.5 * (m + m.T))
+                x1 = alpha * mu
+                x2 = 0.5 * x1
+                val += (wtw / (2.0 * np.pi)) * float(np.sum(np.log1p(x1) - 2.0 * np.log1p(x2)))
+            return val
+
+        assert abs(float(r_c1[8][1]) - e_mr_ring_v(v_mr)) < 1e-12
+        eps_fd = 1e-6
+        for label, dmat in [("V_mr", v_mr), ("rand_sym", dv_rand)]:
+            de_fd = (e_mr_ring_v(v_mr + eps_fd * dmat) - e_mr_ring_v(v_mr - eps_fd * dmat)) / (2.0 * eps_fd)
+            de_ana = float(np.sum(r_c1[7] * dmat))
+            assert abs(de_ana - de_fd) < 1e-10, (
+                f"MR-OS-Ring dE/dV_mr ({label}): ana={de_ana:.12f} fd={de_fd:.12f}"
+            )
+
+        # 6d) Fused (Dyson + MR-OS-Ring) additivity check: fused == Dyson-only + MR-OS-Ring-only!
+        r_dys = _v7_nmr_response_rks(
+            tx.fit_j, Co, ncore, Cv, eo_act, ev, b0, b1, f1o, f1v, tx._dyson_pts, om, wt,
+            omega_lo=omega_lo, omega_hi=omega_hi, c_mr_os=1.0, sigma2=-alpha,
+            fxc_mode=0, ralda_mode=0, include_dyson=True, include_mros=False, need_mag=True, return_mv=True,
+        )
+        r_fus = _v7_nmr_response_rks(
+            tx.fit_j, Co, ncore, Cv, eo_act, ev, b0, b1, f1o, f1v, tx._dyson_pts, om, wt,
+            omega_lo=omega_lo, omega_hi=omega_hi, c_mr_os=1.0, sigma2=-alpha,
+            fxc_mode=0, ralda_mode=0, include_dyson=True, include_mros=True, need_mag=True, return_mv=True,
+        )
+        for idx in range(8):
+            assert np.max(np.abs(r_fus[idx] - (r_dys[idx] + r_c1[idx]))) < 1e-11
+        assert abs(float(r_fus[8][0]) - float(r_dys[8][0])) < 1e-12
+        assert abs(float(r_fus[8][1]) - float(r_c1[8][1])) < 1e-12

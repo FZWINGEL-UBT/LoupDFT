@@ -721,6 +721,26 @@ class System:
         res["xring_used_streaming"] = bool(res["xring_flags_used"] & 4)
         return res
 
+    def tenxc_v7(self, **kwargs) -> dict:
+        """Periodic TenXC v7.1 (Ha/cell): SEX-1shot (``W_0 = W[r2SCAN]``, zero outer DDH loop)
+        + pure LR-only ``LR-ph-Dyson`` (``Full-PGG`` at ``omega_lo=0.45`` default, plus exact-FFT
+        ``PGG+UEG(c_s=1.0)``, ``Iso-PGG``, and ``dRPA``) with uniform ``nspin=1/2`` neutral-X
+        rALDA flooring + exact resummed ``rSE(inf)`` + optional Periodic ``MR-OS-Ring``.
+
+        Delegates to :func:`loupdft.periodic_tenxc_v7.periodic_tenxc_v7`.
+        """
+        from .periodic_tenxc_v7 import periodic_tenxc_v7
+        return periodic_tenxc_v7(self, **kwargs)
+
+    def tenxc_v7_tm(self, **kwargs) -> dict:
+        """Periodic TenXC v7.1-TM preset (Ha/cell): ``SEX-1shot + Full-PGG(0.45) + MR-OS-Ring(2.20, alpha=1.0)``
+        for 3d transition-metal cathodes, itinerant magnets, and 3d coordination polymers.
+
+        Delegates to :func:`loupdft.periodic_tenxc_v7.periodic_tenxc_v7_tm`.
+        """
+        from .periodic_tenxc_v7 import periodic_tenxc_v7_tm
+        return periodic_tenxc_v7_tm(self, **kwargs)
+
     def forces(self) -> dict:
         """Forces (natoms, 3) in Ha/Bohr of the last SCF state, with their terms (no stress is computed)."""
         check(lib().ldft_system_derivatives(self._h, 1, 0))

@@ -13,11 +13,23 @@ Verifies all exact theorems and GPU/CPU parity:
 """
 
 import math
+import os
 import numpy as np
 import pytest
 from pyscf import df, gto, scf
 
-from loupdft.tenxc_v7 import TenXCV7, _vxc_v7_rks, _vxc_v7_uks, _v7_corr_rks, _build_becke_grid
+from loupdft.gto import DensityFit, ThcFit
+from loupdft.tenxc_v7 import (
+    TenXCV7,
+    _vxc_v7_rks,
+    _vxc_v7_uks,
+    _v7_corr_rks,
+    _v7_corr_uks,
+    _thc_v7_corr_rks,
+    _thc_v7_corr_uks,
+    _build_becke_grid,
+    _FXC_MODE_MAP,
+)
 from loupdft.tenxc import imaginary_freq_quadrature
 
 
@@ -263,3 +275,280 @@ def test_v7_thc_e2e_rks_uks_1e():
         assert abs(r_thc.e_c_dyson - r_ri.e_c_dyson) / mol.natm < 2e-5, f"{name}: THC Dyson mismatch"
         assert abs(r_thc.e_c_mr_os - r_ri.e_c_mr_os) / mol.natm < 5e-5, f"{name}: THC MR-OS mismatch"
         assert abs(r_thc.e_tot - r_ri.e_tot) / mol.natm < 5e-5, f"{name}: THC E_tot mismatch"
+
+
+def _exact_mr_os_ring_ref(mol, auxmol, co_a, cv_a, eo_a, ev_a, co_b, cv_b, eo_b, ev_b,
+                          omega_lo, omega_hi, alpha, omegas, weights):
+    """Independent O(N^4) NumPy reference for zero-sigma^2 MR-OS-Ring:
+      E_c^{MR-OS-Ring} = E_c^{dRPA}(alpha V_mr, Pi_a + Pi_b)
+                       - E_c^{dRPA}(alpha V_mr, Pi_a) - E_c^{dRPA}(alpha V_mr, Pi_b).
+    """
+    J2c = auxmol.intor("int2c2e")
+    with auxmol.with_range_coulomb(omega_lo):
+        Vlo2c = auxmol.intor("int2c2e")
+    with auxmol.with_range_coulomb(omega_hi):
+        Vhi2c = auxmol.intor("int2c2e")
+    eJ, UJ = np.linalg.eigh(0.5 * (J2c + J2c.T))
+    cut = 1e-12 * float(eJ.max())
+    Jih = (UJ * np.where(eJ > cut, 1.0 / np.sqrt(np.maximum(eJ, cut)), 0.0)[None, :]) @ UJ.T
+    Vmr = alpha * (Jih @ (Vhi2c - Vlo2c) @ Jih)
+    Vmr = 0.5 * (Vmr + Vmr.T)
+    ev_m, U_m = np.linalg.eigh(Vmr)
+    keep = ev_m > 1e-14 * max(float(ev_m.max()), 1e-30)
+    Lmr = U_m[:, keep] * np.sqrt(ev_m[keep])[None, :]
+
+    int3c = df.incore.aux_e2(mol, auxmol, intor="int3c2e")
+
+    def _build_b(co, cv, eo, ev):
+        if co.shape[1] == 0 or cv.shape[1] == 0:
+            return None, None
+        B = np.einsum("uvP,ui,va->iaP", int3c, co, cv, optimize=True).reshape(co.shape[1] * cv.shape[1], auxmol.nao) @ Jih
+        d = (ev[None, :] - eo[:, None]).ravel()
+        return B, d
+
+    Ba, da = _build_b(co_a, cv_a, eo_a, ev_a)
+    Bb, db = _build_b(co_b, cv_b, eo_b, ev_b)
+
+    def _drpa(M):
+        ev = np.maximum(np.linalg.eigvalsh(0.5 * (M + M.T)), 0.0)
+        return float(np.sum(np.log1p(ev) - ev))
+
+    ec_hi = 0.0
+    ec_lo = 0.0
+    r = Lmr.shape[1]
+    for wv, ww in zip(omegas, weights):
+        fac = ww / (2.0 * math.pi)
+        Ma = np.zeros((r, r))
+        Mb = np.zeros((r, r))
+        if Ba is not None:
+            chia = 2.0 * da / (da * da + wv * wv)
+            Ma = Lmr.T @ ((Ba * chia[:, None]).T @ Ba) @ Lmr
+        if Bb is not None:
+            chib = 2.0 * db / (db * db + wv * wv)
+            Mb = Lmr.T @ ((Bb * chib[:, None]).T @ Bb) @ Lmr
+        ec_hi += fac * _drpa(Ma + Mb)
+        ec_lo += fac * (_drpa(Ma) + _drpa(Mb))
+    return ec_hi - ec_lo
+
+
+def test_v71_xc_mr_os_ring_and_pure_lr_derivatives_rks_uks():
+    """Verify TenXC v7.1 xc_sr_v7.hpp sign convention (omega_hi < 0 MR-OS-Ring, == 0 pure LR-only) V_xc FD < 1e-9."""
+    rng = np.random.default_rng(42)
+    h = 1e-7
+
+    # RKS closed-shell H2O + RKS == UKS identity
+    mol_w = gto.M(atom="O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587", basis="def2-svp", verbose=0)
+    with TenXCV7(mol_w, grid_level=1, dyson_grid_level=0) as tx_w:
+        tx_w.build()
+        mf_w = scf.RHF(mol_w).run()
+        co = mf_w.mo_coeff[:, :5]
+        x0 = np.sqrt(2.0) * co
+        dx = rng.standard_normal(x0.shape)
+        dx /= np.linalg.norm(dx)
+        for label, ohi, alpha in [("ring_a1.0", -2.2, 1.0), ("ring_a0.85", -2.2, 0.85), ("pure_lr", 0.0, 0.0)]:
+            vc, ec0, _ = _vxc_v7_rks(tx_w.fit_j, x0, x_scale=0.0, c_scale=1.0,
+                                     omega_x=0.38, omega_lo=0.52, omega_hi=ohi, c_mr_os=alpha)
+            _, ep, _ = _vxc_v7_rks(tx_w.fit_j, x0 + h * dx, x_scale=0.0, c_scale=1.0,
+                                   omega_x=0.38, omega_lo=0.52, omega_hi=ohi, c_mr_os=alpha)
+            _, em, _ = _vxc_v7_rks(tx_w.fit_j, x0 - h * dx, x_scale=0.0, c_scale=1.0,
+                                   omega_x=0.38, omega_lo=0.52, omega_hi=ohi, c_mr_os=alpha)
+            fd = (ep - em) / (2.0 * h)
+            an = 2.0 * float(np.sum(dx * (vc @ x0)))
+            assert abs(fd - an) < 1e-9, f"RKS {label} V_xc FD mismatch: fd={fd:.12f}, an={an:.12f}"
+            va, vb, ecu, _ = _vxc_v7_uks(tx_w.fit_j, co, co, x_scale=0.0, c_scale=1.0,
+                                         omega_x=0.38, omega_lo=0.52, omega_hi=ohi, c_mr_os=alpha)
+            assert abs(ec0 - ecu) < 1e-13 and np.max(np.abs(vc - va)) < 1e-12 and np.max(np.abs(vc - vb)) < 1e-12
+        # Pure LR (omega_hi=0) == MR-OS-Ring with alpha=0
+        v_lr, e_lr, _ = _vxc_v7_rks(tx_w.fit_j, x0, x_scale=0.0, c_scale=1.0,
+                                    omega_x=0.38, omega_lo=0.52, omega_hi=0.0, c_mr_os=1.0)
+        v_a0, e_a0, _ = _vxc_v7_rks(tx_w.fit_j, x0, x_scale=0.0, c_scale=1.0,
+                                    omega_x=0.38, omega_lo=0.52, omega_hi=-2.2, c_mr_os=0.0)
+        assert abs(e_lr - e_a0) < 1e-14 and np.max(np.abs(v_lr - v_a0)) < 1e-14
+
+    # UKS open-shell O2(T)
+    mol_o2 = gto.M(atom="O 0 0 0; O 0 0 1.208", basis="def2-svp", spin=2, verbose=0)
+    with TenXCV7(mol_o2, grid_level=1, dyson_grid_level=0, unrestricted=True) as tx_u:
+        tx_u.build()
+        mf_u = scf.UHF(mol_o2).run()
+        xa, xb = mf_u.mo_coeff[0][:, :9], mf_u.mo_coeff[1][:, :7]
+        dxa = rng.standard_normal(xa.shape); dxa /= np.linalg.norm(dxa)
+        dxb = rng.standard_normal(xb.shape); dxb /= np.linalg.norm(dxb)
+        for label, ohi, alpha in [("ring_a1.0", -2.2, 1.0), ("ring_a0.85", -2.2, 0.85), ("pure_lr", 0.0, 0.0)]:
+            va, vb, _, _ = _vxc_v7_uks(tx_u.fit_j, xa, xb, x_scale=0.0, c_scale=1.0,
+                                       omega_x=0.38, omega_lo=0.52, omega_hi=ohi, c_mr_os=alpha)
+            _, _, ep, _ = _vxc_v7_uks(tx_u.fit_j, xa + h * dxa, xb + h * dxb, x_scale=0.0, c_scale=1.0,
+                                      omega_x=0.38, omega_lo=0.52, omega_hi=ohi, c_mr_os=alpha)
+            _, _, em, _ = _vxc_v7_uks(tx_u.fit_j, xa - h * dxa, xb - h * dxb, x_scale=0.0, c_scale=1.0,
+                                      omega_x=0.38, omega_lo=0.52, omega_hi=ohi, c_mr_os=alpha)
+            fd = (ep - em) / (2.0 * h)
+            an = 2.0 * (float(np.sum(dxa * (va @ xa))) + float(np.sum(dxb * (vb @ xb))))
+            assert abs(fd - an) < 1e-9, f"UKS {label} V_xc FD mismatch: fd={fd:.12f}, an={an:.12f}"
+
+
+def test_v71_mros_ring_exact_parity_ri_and_thc():
+    """Verify native GPU MR-OS-Ring (sigma2 < 0) & pure LR (sigma2 == 0) in RI and THC (RKS/UKS, iso_pgg_ueg & drpa)."""
+    # 1. 1e H atom: exact 0.0 in RI and THC
+    mol_h = gto.M(atom="H 0 0 0", basis="def2-svp", spin=1, verbose=0)
+    mf_h = scf.UHF(mol_h).run()
+    ca, cb = mf_h.mo_coeff[0], mf_h.mo_coeff[1]
+    ea, eb = mf_h.mo_energy[0], mf_h.mo_energy[1]
+    d_h = ea[1:] - ea[:1]
+    om_h, wt_h = imaginary_freq_quadrature(20, max(1e-4, float(d_h.min())), max(float(d_h.max()), float(d_h.min()) + 1.0))
+    pts_h = _build_becke_grid(mol_h, 0)
+    with TenXCV7(mol_h, grid_level=1, dyson_grid_level=0, frozen_core=False, ozaki_slices=0, use_thc=True) as tx_h:
+        tx_h.build()
+        r_ri = _v7_corr_uks(tx_h.fit_j, ca[:, :1], 0, ca[:, 1:], ea[:1], ea[1:], cb[:, :0], 0, cb[:, :], eb[:0], eb[:],
+                            pts_h, 0.52, 2.2, -1.0, om_h, wt_h, 0, _FXC_MODE_MAP["iso_pgg_ueg"])
+        with ThcFit(tx_h.fit_j) as thc_h:
+            r_thc = _thc_v7_corr_uks(tx_h.fit_j, thc_h, ca[:, :1], 0, ca[:, 1:], ea[:1], ea[1:],
+                                     cb[:, :0], 0, cb[:, :], eb[:0], eb[:],
+                                     pts_h, 0.52, 2.2, -1.0, om_h, wt_h, 0, _FXC_MODE_MAP["iso_pgg_ueg"])
+        assert r_ri["ec_mr_os"] == 0.0 and abs(r_ri["ec_dyson"]) < 1e-12
+        assert r_thc["ec_mr_os"] == 0.0 and abs(r_thc["ec_dyson"]) < 1e-12
+
+    # 2. He (2e RKS == UKS vs Python reference)
+    mol_he = gto.M(atom="He 0 0 0", basis="def2-tzvp", verbose=0)
+    aux_he = df.make_auxmol(mol_he, auxbasis=df.make_auxbasis(mol_he, mp2fit=True))
+    mf_he = scf.RHF(mol_he).run()
+    co_he, cv_he = mf_he.mo_coeff[:, :1], mf_he.mo_coeff[:, 1:]
+    eo_he, ev_he = mf_he.mo_energy[:1], mf_he.mo_energy[1:]
+    d_he = ev_he - eo_he[0]
+    om_he, wt_he = imaginary_freq_quadrature(20, max(1e-4, float(d_he.min())), max(float(d_he.max()), float(d_he.min()) + 1.0))
+    pts_he = _build_becke_grid(mol_he, 0)
+    with TenXCV7(mol_he, grid_level=1, dyson_grid_level=0, frozen_core=False, ozaki_slices=0, use_thc=False) as tx_he:
+        tx_he.build()
+        for alpha in (1.0, 0.85):
+            ref_he = _exact_mr_os_ring_ref(mol_he, aux_he, co_he, cv_he, eo_he, ev_he,
+                                           co_he, cv_he, eo_he, ev_he, 0.52, 2.2, alpha, om_he, wt_he)
+            r_rks = _v7_corr_rks(tx_he.fit_j, co_he, 0, cv_he, eo_he, ev_he, pts_he,
+                                 0.52, 2.2, -alpha, om_he, wt_he, 0, _FXC_MODE_MAP["iso_pgg_ueg"])
+            r_uks = _v7_corr_uks(tx_he.fit_j, co_he, 0, cv_he, eo_he, ev_he, co_he, 0, cv_he, eo_he, ev_he,
+                                 pts_he, 0.52, 2.2, -alpha, om_he, wt_he, 0, _FXC_MODE_MAP["iso_pgg_ueg"])
+            assert abs(r_rks["ec_mr_os"] - ref_he) < 1e-11
+            assert abs(r_rks["ec_mr_os"] - r_uks["ec_mr_os"]) < 1e-12
+
+    # 3. H2O (RKS/UKS, iso_pgg_ueg & drpa, FP64/FP32, RI/THC, plus pure LR sigma2=0)
+    mol_w = gto.M(atom="O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587", basis="def2-svp", verbose=0)
+    aux_w = df.make_auxmol(mol_w, auxbasis=df.make_auxbasis(mol_w, mp2fit=True))
+    mf_w = scf.RHF(mol_w).run()
+    co_w, cv_w = mf_w.mo_coeff[:, :5], mf_w.mo_coeff[:, 5:]
+    eo_w, ev_w = mf_w.mo_energy[:5], mf_w.mo_energy[5:]
+    d_w = (ev_w[None, :] - eo_w[:, None]).ravel()
+    om_w, wt_w = imaginary_freq_quadrature(20, max(1e-4, float(d_w.min())), max(float(d_w.max()), float(d_w.min()) + 1.0))
+    pts_w = _build_becke_grid(mol_w, 1)
+    with TenXCV7(mol_w, grid_level=1, dyson_grid_level=1, frozen_core=False, ozaki_slices=0, use_thc=True) as tx_w:
+        tx_w.build()
+        with ThcFit(tx_w.fit_j) as thc_w:
+            for fxc_name in ("iso_pgg_ueg", "drpa"):
+                fxc_i = _FXC_MODE_MAP[fxc_name]
+                for alpha in (1.0, 0.85):
+                    ref_w = _exact_mr_os_ring_ref(mol_w, aux_w, co_w, cv_w, eo_w, ev_w,
+                                                  co_w, cv_w, eo_w, ev_w, 0.52, 2.2, alpha, om_w, wt_w)
+                    ri_rks = _v7_corr_rks(tx_w.fit_j, co_w, 0, cv_w, eo_w, ev_w, pts_w, 0.52, 2.2, -alpha, om_w, wt_w, 0, fxc_i)
+                    ri_uks = _v7_corr_uks(tx_w.fit_j, co_w, 0, cv_w, eo_w, ev_w, co_w, 0, cv_w, eo_w, ev_w,
+                                          pts_w, 0.52, 2.2, -alpha, om_w, wt_w, 0, fxc_i)
+                    ri_f32 = _v7_corr_rks(tx_w.fit_j, co_w, 0, cv_w, eo_w, ev_w, pts_w, 0.52, 2.2, -alpha, om_w, wt_w, -1, fxc_i)
+                    thc_rks = _thc_v7_corr_rks(tx_w.fit_j, thc_w, co_w, 0, cv_w, eo_w, ev_w, pts_w, 0.52, 2.2, -alpha, om_w, wt_w, 0, fxc_i)
+                    thc_uks = _thc_v7_corr_uks(tx_w.fit_j, thc_w, co_w, 0, cv_w, eo_w, ev_w, co_w, 0, cv_w, eo_w, ev_w,
+                                               pts_w, 0.52, 2.2, -alpha, om_w, wt_w, 0, fxc_i)
+                    assert abs(ri_rks["ec_mr_os"] - ref_w) < 1e-11
+                    assert abs(ri_rks["ec_mr_os"] - ri_uks["ec_mr_os"]) < 1e-12
+                    assert abs(ri_f32["ec_mr_os"] - ref_w) < 5e-6
+                    assert abs(thc_rks["ec_mr_os"] - ref_w) / mol_w.natm < 3e-5
+                    assert abs(thc_rks["ec_dyson"] - ri_rks["ec_dyson"]) / mol_w.natm < 3e-5
+                    assert abs(thc_rks["ec_mr_os"] - thc_uks["ec_mr_os"]) < 1e-11
+            ri_0 = _v7_corr_rks(tx_w.fit_j, co_w, 0, cv_w, eo_w, ev_w, pts_w, 0.52, 2.2, 0.0, om_w, wt_w, 0, _FXC_MODE_MAP["iso_pgg_ueg"])
+            thc_0 = _thc_v7_corr_rks(tx_w.fit_j, thc_w, co_w, 0, cv_w, eo_w, ev_w, pts_w, 0.52, 2.2, 0.0, om_w, wt_w, 0, _FXC_MODE_MAP["iso_pgg_ueg"])
+            assert ri_0["ec_mr_os"] == 0.0 and thc_0["ec_mr_os"] == 0.0
+
+    # 4. Open-shell O2(T) (UKS na != nb, iso_pgg_ueg & drpa, RI & THC)
+    mol_o2 = gto.M(atom="O 0 0 0; O 0 0 1.208", basis="def2-svp", spin=2, verbose=0)
+    aux_o2 = df.make_auxmol(mol_o2, auxbasis=df.make_auxbasis(mol_o2, mp2fit=True))
+    mf_o2 = scf.UHF(mol_o2).run()
+    coa, cva = mf_o2.mo_coeff[0][:, :9], mf_o2.mo_coeff[0][:, 9:]
+    cob, cvb = mf_o2.mo_coeff[1][:, :7], mf_o2.mo_coeff[1][:, 7:]
+    eoa, eva = mf_o2.mo_energy[0][:9], mf_o2.mo_energy[0][9:]
+    eob, evb = mf_o2.mo_energy[1][:7], mf_o2.mo_energy[1][7:]
+    da = (eva[None, :] - eoa[:, None]).ravel()
+    db = (evb[None, :] - eob[:, None]).ravel()
+    dmin = min(float(da.min()), float(db.min()))
+    dmax = max(float(da.max()), float(db.max()))
+    om_o2, wt_o2 = imaginary_freq_quadrature(20, max(1e-4, dmin), max(dmax, dmin + 1.0))
+    pts_o2 = _build_becke_grid(mol_o2, 1)
+    with TenXCV7(mol_o2, grid_level=1, dyson_grid_level=1, frozen_core=False, ozaki_slices=0, use_thc=True, unrestricted=True) as tx_o2:
+        tx_o2.build()
+        with ThcFit(tx_o2.fit_j) as thc_o2:
+            for fxc_name in ("iso_pgg_ueg", "drpa"):
+                fxc_i = _FXC_MODE_MAP[fxc_name]
+                ref_o2 = _exact_mr_os_ring_ref(mol_o2, aux_o2, coa, cva, eoa, eva, cob, cvb, eob, evb,
+                                               0.52, 2.2, 1.0, om_o2, wt_o2)
+                ri_o2 = _v7_corr_uks(tx_o2.fit_j, coa, 0, cva, eoa, eva, cob, 0, cvb, eob, evb,
+                                     pts_o2, 0.52, 2.2, -1.0, om_o2, wt_o2, 0, fxc_i)
+                ri_f32 = _v7_corr_uks(tx_o2.fit_j, coa, 0, cva, eoa, eva, cob, 0, cvb, eob, evb,
+                                      pts_o2, 0.52, 2.2, -1.0, om_o2, wt_o2, -1, fxc_i)
+                thc_o2_r = _thc_v7_corr_uks(tx_o2.fit_j, thc_o2, coa, 0, cva, eoa, eva, cob, 0, cvb, eob, evb,
+                                            pts_o2, 0.52, 2.2, -1.0, om_o2, wt_o2, 0, fxc_i)
+                assert abs(ri_o2["ec_mr_os"] - ref_o2) < 1e-11
+                assert abs(ri_f32["ec_mr_os"] - ref_o2) < 5e-6
+                assert abs(thc_o2_r["ec_mr_os"] - ref_o2) / mol_o2.natm < 3e-5
+                assert abs(thc_o2_r["ec_dyson"] - ri_o2["ec_dyson"]) / mol_o2.natm < 3e-5
+
+
+def test_v71_compressed_df_host_spill_parity(monkeypatch):
+    """Verify 1-pass and multi-flush host-spilled compressed GtoDf (nd < nau < nau_raw) matches on-device to < 1e-11."""
+    mol = gto.M(
+        atom=(
+            "C 1.396 0 0; C 0.698 1.209 0; C -0.698 1.209 0; C -1.396 0 0; C -0.698 -1.209 0; C 0.698 -1.209 0; "
+            "H 2.482 0 0; H 1.241 2.149 0; H -1.241 2.149 0; H -2.482 0 0; H -1.241 -2.149 0; H 1.241 -2.149 0"
+        ),
+        basis="def2-svp",
+        verbose=0,
+    )
+    auxmol = df.make_auxmol(mol, auxbasis=df.make_auxbasis(mol, mp2fit=True))
+    mf = scf.RHF(mol).run()
+    co = mf.mo_coeff[:, :21]
+    dm = 2.0 * (co @ co.T)
+
+    with monkeypatch.context() as mp:
+        mp.setenv("LOUPDFT_GTO_HOST_B", "0")
+        mp.delenv("LOUPDFT_GTO_B_DEVICE_GIB", raising=False)
+        fit_ref = DensityFit(mol, auxmol, omega=0.38, compress=1e-6)
+        try:
+            nau, nau_raw = fit_ref.naux, fit_ref.naux_raw
+            assert nau < nau_raw and fit_ref.b_device_cols >= nau
+            j_ref = fit_ref.get_j(dm)
+            k_ref = fit_ref.get_k_factors(co, co)
+        finally:
+            fit_ref.close()
+
+    col_gib = (4 * mol.nao * (mol.nao + 1)) / float(1 << 30)
+    split_gib = f"{64 * col_gib:.6f}"
+    cases = [
+        ("all_host_1pass", {"LOUPDFT_GTO_HOST_B": "1", "LOUPDFT_GTO_UNPACK_MB": "1"}, False),
+        ("split_1pass", {"LOUPDFT_GTO_HOST_B": "auto", "LOUPDFT_GTO_B_DEVICE_GIB": split_gib, "LOUPDFT_GTO_UNPACK_MB": "1"}, True),
+        ("split_multiflush", {
+            "LOUPDFT_GTO_HOST_B": "auto",
+            "LOUPDFT_GTO_B_DEVICE_GIB": split_gib,
+            "LOUPDFT_GTO_UNPACK_MB": "1",
+            "LOUPDFT_GTO_COMP_RAW_COLS": "17",
+            "LOUPDFT_GTO_RAW_CMAX": "40",
+        }, True),
+    ]
+    for label, env_vars, want_split in cases:
+        with monkeypatch.context() as mp:
+            for k in ("LOUPDFT_GTO_HOST_B", "LOUPDFT_GTO_B_DEVICE_GIB", "LOUPDFT_GTO_UNPACK_MB",
+                      "LOUPDFT_GTO_COMP_RAW_COLS", "LOUPDFT_GTO_RAW_CMAX"):
+                mp.delenv(k, raising=False)
+            for k, v in env_vars.items():
+                mp.setenv(k, v)
+            fit = DensityFit(mol, auxmol, omega=0.38, compress=1e-6)
+            try:
+                assert fit.naux == nau and fit.naux_raw == nau_raw and fit.b_device_cols < nau
+                if want_split:
+                    assert fit.b_device_cols > 0
+                j = fit.get_j(dm)
+                k = fit.get_k_factors(co, co)
+                assert np.max(np.abs(j - j_ref)) < 1e-11, f"{label}: J mismatch {np.max(np.abs(j - j_ref)):.3e}"
+                assert np.max(np.abs(k - k_ref)) < 1e-11, f"{label}: K mismatch {np.max(np.abs(k - k_ref)):.3e}"
+            finally:
+                fit.close()

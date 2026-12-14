@@ -394,3 +394,353 @@ def test_v7_fit_x_release_and_thc_dispatch():
             assert tx_ut.fit_x is None
             assert abs(r_ut.e_c_dyson - r_ri.e_c_dyson) / mol_o2.natm < 5e-5
             assert abs(r_ut.e_c_mr_os - r_ri.e_c_mr_os) / mol_o2.natm < 1e-4
+
+
+def test_v7_1_presets_and_mr_mode_validation():
+    """Verify TenXCV7.v7_0, v7_1 (sc_a35_x40), v7_1_tm presets, mr_mode sign conventions, and validation."""
+    mol = _mol_at(["H", "F"], np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.7328]]))
+
+    tx_v70 = TenXCV7.v7_0(mol, grid_level=2)
+    assert tx_v70.mr_mode == "diff"
+    assert tx_v70.a_sr == pytest.approx(0.25)
+    assert tx_v70.omega_x == pytest.approx(0.38)
+    assert tx_v70.omega_lo == pytest.approx(0.45)
+    assert tx_v70.omega_hi == pytest.approx(2.60)
+    assert tx_v70.c_mr_os == pytest.approx(0.65)
+    assert tx_v70.sigma2 == pytest.approx(4.0)
+    assert tx_v70.fxc_mode == 0
+
+    tx_def = TenXCV7.v7_1(mol, grid_level=2)
+    assert tx_def.mr_mode == "diff"
+    assert tx_def.grid_level == 2
+    assert tx_def.a_sr == pytest.approx(0.35)
+    assert tx_def.omega_x == pytest.approx(0.40)
+    assert tx_def.omega_lo == pytest.approx(0.45)
+    assert tx_def.omega_hi == pytest.approx(2.60)
+    assert tx_def.c_mr_os == pytest.approx(0.65)
+    assert tx_def.sigma2 == pytest.approx(4.0)
+    assert tx_def.fxc_mode == 0
+    assert tx_def._xc_omega_hi == pytest.approx(tx_def.omega_hi)
+    assert tx_def._xc_c_mr_os == pytest.approx(tx_def.c_mr_os)
+    assert tx_def._corr_omega_hi == pytest.approx(tx_def.omega_hi)
+    assert tx_def._corr_sigma2 == pytest.approx(tx_def.sigma2)
+    assert tx_def._corr_mr_weight == pytest.approx(tx_def.c_mr_os)
+
+    # Default __init__ preserves v7.0 parameters for backward compatibility
+    tx_init = TenXCV7(mol)
+    assert tx_init.a_sr == pytest.approx(0.25)
+    assert tx_init.omega_x == pytest.approx(0.38)
+
+    tx_tm = TenXCV7.v7_1_tm(mol, grid_level=2)
+    assert tx_tm.mr_mode == "ring"
+    assert tx_tm.a_sr == pytest.approx(0.25)
+    assert tx_tm.omega_x == pytest.approx(0.38)
+    assert tx_tm.omega_lo == pytest.approx(0.52)
+    assert tx_tm.omega_hi == pytest.approx(2.20)
+    assert tx_tm.alpha_mr_ring == pytest.approx(1.0)
+    assert tx_tm._xc_omega_hi == pytest.approx(-2.20)
+    assert tx_tm._xc_c_mr_os == pytest.approx(1.0)
+    assert tx_tm._corr_omega_hi == pytest.approx(2.20)
+    assert tx_tm._corr_sigma2 == pytest.approx(-1.0)
+    assert tx_tm._corr_mr_weight == pytest.approx(1.0)
+
+    tx_tm_a = TenXCV7.v7_1_tm(mol, alpha_mr_ring=0.7)
+    assert tx_tm_a._xc_omega_hi == pytest.approx(-2.20)
+    assert tx_tm_a._xc_c_mr_os == pytest.approx(0.7)
+    assert tx_tm_a._corr_sigma2 == pytest.approx(-0.7)
+    assert tx_tm_a._corr_mr_weight == pytest.approx(1.0)
+
+    tx_tm_zero = TenXCV7.v7_1_tm(mol, alpha_mr_ring=0.0)
+    assert tx_tm_zero._xc_omega_hi == 0.0
+    assert tx_tm_zero._xc_c_mr_os == 0.0
+    assert tx_tm_zero._corr_omega_hi == 0.0
+    assert tx_tm_zero._corr_mr_weight == 0.0
+
+    tx_none = TenXCV7(mol, mr_mode="none")
+    assert tx_none._xc_omega_hi == 0.0
+    assert tx_none._xc_c_mr_os == 0.0
+    assert tx_none._corr_omega_hi == 0.0
+    assert tx_none._corr_mr_weight == 0.0
+
+    with pytest.raises(ValueError, match="mr_mode"):
+        TenXCV7(mol, mr_mode="invalid")
+    with pytest.raises(ValueError, match="omega_hi"):
+        TenXCV7(mol, omega_hi=-2.2)
+    with pytest.raises(ValueError, match="alpha_mr_ring"):
+        TenXCV7(mol, mr_mode="ring", alpha_mr_ring=-0.5)
+
+
+def test_v7_1_dm0_warm_start_rks_and_uks():
+    """Verify kernel(dm0=...) and run_scf_only(dm0=...) warm-start parity on RKS H2O and UKS O2(T)."""
+    mol_h2o = gto.M(atom="O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587", basis="def2-svp", verbose=0)
+    with TenXCV7.v7_1(
+        mol_h2o, grid_level=2, dyson_grid_level=1, ozaki_slices=0, conv_tol=1e-11, conv_tol_grad=1e-8
+    ) as tx:
+        r_cold = tx.kernel()
+        dm_rks = tx.make_rdm1()
+        assert dm_rks.shape == (mol_h2o.nao, mol_h2o.nao)
+        r_warm = tx.kernel(dm0=dm_rks)
+        assert r_cold.converged and r_warm.converged
+        assert abs(r_warm.e_scf - r_cold.e_scf) < 1e-10
+        assert abs(r_warm.e_tot - r_cold.e_tot) < 1e-9
+        assert r_warm.n_iter <= r_cold.n_iter
+
+    mol_o2 = gto.M(atom="O 0 0 0; O 0 0 1.208", basis="def2-svp", spin=2, verbose=0)
+    with TenXCV7.v7_1(
+        mol_o2, grid_level=2, dyson_grid_level=1, ozaki_slices=0, conv_tol=1e-11, conv_tol_grad=1e-8, unrestricted=True
+    ) as tx_u:
+        e_cold = tx_u.run_scf_only()
+        n_cold = tx_u.result.n_iter
+        dm_uks = tx_u.make_rdm1()
+        assert dm_uks.shape == (2, mol_o2.nao, mol_o2.nao)
+        e_warm_arr = tx_u.run_scf_only(dm0=dm_uks)
+        n_warm = tx_u.result.n_iter
+        e_warm_tup = tx_u.run_scf_only(dm0=(dm_uks[0], dm_uks[1]))
+        assert abs(e_warm_arr - e_cold) < 1e-10
+        assert abs(e_warm_tup - e_cold) < 1e-10
+        assert n_warm <= n_cold
+
+
+@_NEEDS_V7_NMR
+def test_v7_mr_mode_none_energy_and_grad():
+    """Verify mr_mode='none' (pure LR-only) energy, Tier-1 SCF grad (< 1e-8), and Tier-2 dRPA grad (< 1e-7)."""
+    symbols = ["H", "F"]
+    coords = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.7328]])
+    kw = dict(
+        mr_mode="none",
+        fxc_mode="drpa",
+        grid_level=3,
+        dyson_grid_level=0,
+        lr_compress=0.0,
+        frozen_core=True,
+        nomega=16,
+        ozaki_slices=0,
+        use_thc=False,
+        conv_tol=1e-12,
+        conv_tol_grad=1e-9,
+        single_switch=1e-4,
+    )
+    mol0 = _mol_at(symbols, coords)
+    with TenXCV7(mol0, **kw) as tx:
+        r0 = tx.kernel()
+        assert r0.converged
+        assert r0.e_c_mr_os == 0.0
+        assert abs(r0.e_tot - (r0.e_scf + r0.e_c_dyson)) < 1e-13
+        g_scf = tx.nuc_grad(correlated=False)
+        g_corr, parts = tx.nuc_grad(correlated=True, tol=1e-10, return_parts=True)
+    assert parts["w_symmetry_err"] < 1e-9
+
+    def e_scf_fn(xyz):
+        with TenXCV7(_mol_at(symbols, xyz), **kw) as t:
+            return t.run_scf_only()
+
+    def e_tot_fn(xyz):
+        with TenXCV7(_mol_at(symbols, xyz), **kw) as t:
+            return t.kernel().e_tot
+
+    g_scf_fd = _central_fd_grad(symbols, coords, e_scf_fn, step=1e-4)
+    g_tot_fd = _central_fd_grad(symbols, coords, e_tot_fn, step=1e-4)
+    assert float(np.max(np.abs(g_scf - g_scf_fd))) < 1e-8
+    assert float(np.max(np.abs(g_corr - g_tot_fd))) < 1e-7
+
+
+def test_v7_mr_ring_1e_rks_uks_and_thc():
+    """Verify TenXCV7.v7_1_tm (MR-OS-Ring): exact 1e freedom, weight-1.0 e_tot, RKS==UKS, and RI==THC parity."""
+    # 1. Exact 1-electron self-correlation freedom (H atom)
+    mol_h = gto.M(atom="H 0 0 0", basis="def2-svp", spin=1, verbose=0)
+    with TenXCV7.v7_1_tm(mol_h, grid_level=2, dyson_grid_level=0, frozen_core=False, ozaki_slices=0, use_thc=False) as tx_h:
+        r_h = tx_h.kernel()
+        assert r_h.converged
+        assert abs(r_h.e_c_dyson) < 1e-12, f"H MR-Ring |E_c^Dyson| = {abs(r_h.e_c_dyson):.3e}"
+        assert abs(r_h.e_c_mr_os) < 1e-12, f"H MR-Ring |E_c^MR_Ring| = {abs(r_h.e_c_mr_os):.3e}"
+
+    # 2. Closed-shell H2O: RKS == UKS parity + weight 1.0 e_tot + THC parity
+    mol_h2o = gto.M(atom="O 0 0 0; H 0 0.757 0.587; H 0 -0.757 0.587", basis="def2-svp", verbose=0)
+    with TenXCV7.v7_1_tm(
+        mol_h2o, grid_level=2, dyson_grid_level=1, ozaki_slices=0, conv_tol=1e-10, use_thc=False, unrestricted=False
+    ) as tx_rks:
+        r_rks = tx_rks.kernel()
+    with TenXCV7.v7_1_tm(
+        mol_h2o, grid_level=2, dyson_grid_level=1, ozaki_slices=0, conv_tol=1e-10, use_thc=False, unrestricted=True
+    ) as tx_uks:
+        r_uks = tx_uks.kernel()
+    assert r_rks.converged and r_uks.converged
+    assert r_rks.e_c_mr_os < -1e-3, f"Expected non-zero negative MR-OS-Ring correlation, got {r_rks.e_c_mr_os}"
+    assert abs(r_rks.e_tot - (r_rks.e_scf + r_rks.e_c_dyson + r_rks.e_c_mr_os)) < 1e-13
+    assert abs(r_rks.e_scf - r_uks.e_scf) < 1e-7
+    assert abs(r_rks.e_c_dyson - r_uks.e_c_dyson) < 1e-7
+    assert abs(r_rks.e_c_mr_os - r_uks.e_c_mr_os) < 1e-7
+    assert abs(r_rks.e_tot - r_uks.e_tot) < 1e-7
+
+    if hasattr(_raw_lib(), "ldft_gto_thc_v7_corr"):
+        with TenXCV7.v7_1_tm(mol_h2o, grid_level=2, dyson_grid_level=1, use_thc=True) as tx_thc:
+            r_thc = tx_thc.kernel()
+            assert tx_thc.used_thc is True
+            assert abs(r_thc.e_c_dyson - r_rks.e_c_dyson) / mol_h2o.natm < 5e-5
+            assert abs(r_thc.e_c_mr_os - r_rks.e_c_mr_os) / mol_h2o.natm < 1e-4
+
+    # 3. Triplet O2 UKS RI vs THC parity
+    if hasattr(_raw_lib(), "ldft_gto_thc_v7_corr_uks"):
+        mol_o2 = gto.M(atom="O 0 0 0; O 0 0 1.208", basis="def2-svp", spin=2, verbose=0)
+        with TenXCV7.v7_1_tm(mol_o2, grid_level=2, dyson_grid_level=1, use_thc=False, unrestricted=True) as tx_ori:
+            r_ori = tx_ori.kernel()
+        with TenXCV7.v7_1_tm(mol_o2, grid_level=2, dyson_grid_level=1, use_thc=True, unrestricted=True) as tx_othc:
+            r_othc = tx_othc.kernel()
+            assert tx_othc.used_thc is True
+            assert r_ori.converged and r_othc.converged
+            assert r_ori.x_min > -0.85
+            assert abs(r_othc.e_c_dyson - r_ori.e_c_dyson) / mol_o2.natm < 5e-5
+            assert abs(r_othc.e_c_mr_os - r_ori.e_c_mr_os) / mol_o2.natm < 1e-4
+
+
+@pytest.mark.parametrize(
+    "name,symbols,coords,charge,spin,unres,alpha",
+    [
+        ("HF_rks", ["H", "F"], np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.7328]]), 0, 0, False, 1.0),
+        ("HF_rks_a07", ["H", "F"], np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.7328]]), 0, 0, False, 0.7),
+        (
+            "H2O_rks",
+            ["O", "H", "H"],
+            np.array([[0.0, 0.0, 0.0], [0.0, 1.4305, 1.1093], [0.0, -1.4305, 1.1093]]),
+            0,
+            0,
+            False,
+            1.0,
+        ),
+        (
+            "NH2_uks",
+            ["N", "H", "H"],
+            np.array([[0.0, 0.0, 0.0], [0.0, 1.515, 1.198], [0.0, -1.515, 1.198]]),
+            0,
+            1,
+            True,
+            1.0,
+        ),
+        ("O2_T_uks", ["O", "O"], np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 2.282]]), 0, 2, True, 1.0),
+        ("H2+_uks", ["H", "H"], np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 2.0]]), 1, 1, True, 1.0),
+    ],
+)
+def test_v7_nuc_grad_scf_mr_ring_rks_uks(name, symbols, coords, charge, spin, unres, alpha):
+    """Tier-1 RKS & UKS analytic SCF nuclear gradient for mr_mode='ring' matches central FD < 1e-8 Ha/Bohr."""
+    kw = dict(
+        alpha_mr_ring=alpha,
+        grid_level=3,
+        dyson_grid_level=0,
+        lr_compress=0.0,
+        conv_tol=1e-12,
+        conv_tol_grad=1e-9,
+        single_switch=1e-4,
+        unrestricted=unres,
+    )
+    mol0 = _mol_at(symbols, coords, charge=charge, spin=spin)
+    with TenXCV7.v7_1_tm(mol0, **kw) as tx:
+        tx.run_scf_only()
+        g_an = tx.nuc_grad(correlated=False)
+    assert float(np.max(np.abs(g_an.sum(axis=0)))) < 1e-7
+
+    def scf_energy(xyz):
+        m = _mol_at(symbols, xyz, charge=charge, spin=spin)
+        with TenXCV7.v7_1_tm(m, **kw) as t:
+            return t.run_scf_only()
+
+    g_fd = _central_fd_grad(symbols, coords, scf_energy, step=1e-4)
+    err = float(np.max(np.abs(g_an - g_fd)))
+    assert err < 1e-8, f"{name} MR-Ring SCF grad FD mismatch: max_err={err:.3e}\nAN:\n{g_an}\nFD:\n{g_fd}"
+
+
+@_NEEDS_V7_NMR
+@pytest.mark.parametrize(
+    "name,symbols,coords,frozen_core,alpha",
+    [
+        ("HF_ae", ["H", "F"], np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.7328]]), False, 1.0),
+        ("HF_fc_a07", ["H", "F"], np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.7328]]), True, 0.7),
+        (
+            "H2O_fc",
+            ["O", "H", "H"],
+            np.array([[0.0, 0.0, 0.0], [0.0, 1.4305, 1.1093], [0.0, -1.4305, 1.1093]]),
+            True,
+            1.0,
+        ),
+        ("CO_fc", ["C", "O"], np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 2.132]]), True, 1.0),
+    ],
+)
+def test_v7_nuc_grad_corr_mr_ring_only(name, symbols, coords, frozen_core, alpha):
+    """Tier-2 MR-OS-Ring-only (include_dyson=False, include_mros=True) analytic grad matches FD < 1e-7 Ha/Bohr."""
+    kw = dict(
+        alpha_mr_ring=alpha,
+        grid_level=3,
+        dyson_grid_level=0,
+        lr_compress=0.0,
+        frozen_core=frozen_core,
+        nomega=16,
+        ozaki_slices=0,
+        use_thc=False,
+        conv_tol=1e-12,
+        conv_tol_grad=1e-9,
+        single_switch=1e-4,
+    )
+    mol0 = _mol_at(symbols, coords)
+    with TenXCV7.v7_1_tm(mol0, **kw) as tx:
+        tx.kernel()
+        g_an, parts = tx.nuc_grad(
+            correlated=True, include_dyson=False, include_mros=True, tol=1e-10, return_parts=True
+        )
+    assert parts["w_symmetry_err"] < 1e-9, f"{name}: W_corr symmetry error = {parts['w_symmetry_err']:.3e}"
+    assert float(np.max(np.abs(g_an.sum(axis=0)))) < 1e-7
+
+    def e_fn(xyz):
+        m = _mol_at(symbols, xyz)
+        with TenXCV7.v7_1_tm(m, **kw) as t:
+            r = t.kernel()
+            return r.e_scf + r.e_c_mr_os
+
+    g_fd = _central_fd_grad(symbols, coords, e_fn, step=1e-4)
+    err = float(np.max(np.abs(g_an - g_fd)))
+    assert err < 1e-7, f"{name} MR-OS-Ring grad FD mismatch: max_err={err:.3e}\nAN:\n{g_an}\nFD:\n{g_fd}"
+
+
+@_NEEDS_V7_NMR
+@pytest.mark.parametrize(
+    "name,symbols,coords",
+    [
+        ("HF", ["H", "F"], np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.7328]])),
+        (
+            "H2O",
+            ["O", "H", "H"],
+            np.array([[0.0, 0.0, 0.0], [0.0, 1.4305, 1.1093], [0.0, -1.4305, 1.1093]]),
+        ),
+        ("CO", ["C", "O"], np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 2.132]])),
+    ],
+)
+def test_v7_nuc_grad_corr_drpa_and_mr_ring(name, symbols, coords):
+    """Tier-2 LR-dRPA + MR-OS-Ring (fxc_mode='drpa', mr_mode='ring') analytic grad matches FD < 1e-7 Ha/Bohr."""
+    kw = dict(
+        fxc_mode="drpa",
+        grid_level=3,
+        dyson_grid_level=0,
+        lr_compress=0.0,
+        frozen_core=True,
+        nomega=16,
+        ozaki_slices=0,
+        use_thc=False,
+        conv_tol=1e-12,
+        conv_tol_grad=1e-9,
+        single_switch=1e-4,
+    )
+    mol0 = _mol_at(symbols, coords)
+    with TenXCV7.v7_1_tm(mol0, **kw) as tx:
+        tx.kernel()
+        g_an, parts = tx.nuc_grad(
+            correlated=True, include_dyson=True, include_mros=True, tol=1e-10, return_parts=True
+        )
+    assert parts["w_symmetry_err"] < 1e-9, f"{name}: W_corr symmetry error = {parts['w_symmetry_err']:.3e}"
+    assert float(np.max(np.abs(g_an.sum(axis=0)))) < 1e-7
+
+    def e_fn(xyz):
+        m = _mol_at(symbols, xyz)
+        with TenXCV7.v7_1_tm(m, **kw) as t:
+            return t.kernel().e_tot
+
+    g_fd = _central_fd_grad(symbols, coords, e_fn, step=1e-4)
+    err = float(np.max(np.abs(g_an - g_fd)))
+    assert err < 1e-7, f"{name} LR-dRPA+MR-OS-Ring grad FD mismatch: max_err={err:.3e}\nAN:\n{g_an}\nFD:\n{g_fd}"

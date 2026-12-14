@@ -26,9 +26,9 @@ enum DysonFxcMode : int {
 struct DysonV7Result {
   double ec_drpa = 0.0;    // Long-range dRPA correlation energy at omega_lo (Eh)
   double ec_dyson = 0.0;   // Analytic-Nlam=0 Dyson LR-RPA + F_xc correlation energy at omega_lo (Eh)
-  double ec_mr_os = 0.0;   // Mid-range opposite-spin sigma^2-MP2: OS(omega_hi) - OS(omega_lo) (Eh)
-  double ec_os_hi = 0.0;   // Opposite-spin sigma^2-MP2 at omega_hi (Eh)
-  double ec_os_lo = 0.0;   // Opposite-spin sigma^2-MP2 at omega_lo (Eh)
+  double ec_mr_os = 0.0;   // Mid-range opposite-spin term: sigma^2-OS-MP2 diff (sigma2>0) or MR-OS-Ring (sigma2<0) (Eh)
+  double ec_os_hi = 0.0;   // OS-MP2(omega_hi) [sigma2>0] or dRPA(alpha*V_mr, Pi_tot) [sigma2<0] (Eh)
+  double ec_os_lo = 0.0;   // OS-MP2(omega_lo) [sigma2>0] or dRPA(alpha*V_mr, Pi_a)+dRPA(alpha*V_mr, Pi_b) [sigma2<0] (Eh)
   double x_min = 0.0;      // Minimum eigenvalue of X(iw) before rALDA floor / Stoner guard
   double t_grid = 0.0;     // Wall time (s) building auxiliary-projected F_xc kernel on GPU
   double t_bia = 0.0;      // Wall time (s) forming B^J_{P, ia} MO-pair tensor
@@ -53,7 +53,10 @@ void build_v7_dyson_kernel_rks(const GtoDf& df_j, const double* d_co_full, int n
 // ncore: frozen-core occupied count (0 <= ncore <= nocc_full); active occupied slice is co_full[:, ncore:].
 // cv: host nao x nvirt column-major; eps_o_act: length (nocc_full - ncore); eps_v: length nvirt.
 // points: host npoints x 4 [x, y, z, w] in Bohr (signed Becke weights supported!).
-// omega_lo > 0: LR Dyson cutoff; omega_hi > omega_lo (or <= 0 to skip MR,OS); sigma2 > 0 (default 4.0).
+// omega_lo > 0: LR Dyson cutoff; omega_hi > omega_lo (or <= 0 to skip MR,OS);
+// sigma2 > 0: 28-node contour-shifted Laplace sigma^2-MR,OS-MP2 diff (default 4.0);
+// sigma2 < 0: zero-sigma^2 MR-OS-Ring with alpha = -sigma2 reusing Pi_0(iw) (V_mr = V(omega_hi) - V(omega_lo));
+// sigma2 == 0: skip MR,OS (pure LR-only).
 // ozaki_slices: -1 = FP32 TC B^J / Pi0 / Laplace GEMMs (FP64 kernels/eig/reduction); 0 = FP64; 2..9 = Ozaki.
 // fxc_mode: DysonFxcMode (-1=dRPA, 0=Iso-PGG [default], 1=Full-PGG, 2=Iso-PGG+UEG, 3=Iso-PGG+UEG_cs1).
 // pgg_rho_cut: smooth vacuum-tail density guard s_vac = rho^2/(rho^2 + rho_cut^2) against diffuse-aux leakage.
