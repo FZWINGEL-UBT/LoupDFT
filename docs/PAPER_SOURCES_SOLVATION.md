@@ -66,13 +66,28 @@ In GIAO, shifting the DF Coulomb vector $\mathbf{c}_{\text{fit}} \to \mathbf{c}_
 Given Gaussian-convolved QM potentials $\tilde{\phi}_{\text{QM},s}(\mathbf{R}_a)$ and gradients $\nabla\tilde{\phi}_{\text{QM},s}(\mathbf{R}_a) = -\tilde{\mathbf{E}}_{\text{QM},s}(\mathbf{R}_a)$ at `MACE-POLAR-1`'s two probe widths $\sigma_f = (1.5, 3.0)\text{ Å}$ (converted to `V`, `V/Å`):
 
 1. **Mean-potential gauge reference** (matching `PolarLR`'s $k=0$ convention): $\tilde{\phi}_{a,s}^{\text{ref}} = \tilde{\phi}_{a,s} - \bar{\phi}_s$ where $\bar{\phi}_s = \frac{1}{N}\sum_b \tilde{\phi}_{b,s}$.
+
 2. **External-field feature injection** (added as $+\frac{1}{2} f^{\text{ext}}$ to both $\alpha,\beta$ spin channels at both recursion steps $i=0,1$):
-   $$f^{\text{ext}}_{a,s,0} = \sqrt{4\pi}\,\tilde{\phi}^{\text{ref}}_{a,s}, \qquad f^{\text{ext}}_{a,s,1..3} = \sqrt{\frac{3\pi^2}{2}}\,\sigma_{f,s}\,\nabla_{\text{perm}(y,z,x)}\tilde{\phi}_{a,s}$$
+
+    $$
+    f^{\text{ext}}_{a,s,0} = \sqrt{4\pi}\,\tilde{\phi}^{\text{ref}}_{a,s}, \qquad f^{\text{ext}}_{a,s,1..3} = \sqrt{\frac{3\pi^2}{2}}\,\sigma_{f,s}\,\nabla_{\text{perm}(y,z,x)}\tilde{\phi}_{a,s}
+    $$
+
 3. **Exact conservative energy, Fock adjoint, and MM force chain rule** (with total solvent charge $Q_E = \sum_a q_a^{\text{tot}}$):
-   $$E_{\text{tot}} = E_{\text{POLAR-1}}(\tilde{\phi}^{\text{ref}}, \nabla\tilde{\phi}) + Q_E \bar{\phi}_0$$
-   $$\frac{\partial E_{\text{tot}}}{\partial \tilde{\phi}_{a,s}} = \text{d}\phi^{\text{raw}}_{a,s} - \overline{\text{d}\phi}^{\text{raw}}_s + \delta_{s,0}\frac{Q_E}{N}$$
-   $$\mathbf{F}^{\text{exact}}_b = \mathbf{F}^{\text{POLAR-1}}_b + \sum_{s=0}^{1}\left(\overline{\text{d}\phi}^{\text{raw}}_s - \delta_{s,0}\frac{Q_E}{N}\right)\nabla_{\mathbf{R}_b}\tilde{\phi}_{b,s}$$
-   In **Mode B (`mode="variational"`)**, $(\partial E_{\text{tot}}/\partial \tilde{\phi}, \partial E_{\text{tot}}/\partial \nabla\tilde{\phi})$ enter the QM Fock matrix across both probe channels so $\partial E_{\text{tot}}/\partial D = 0$, guaranteeing exact NVE energy conservation and exact Newton's 3rd law ($\sum \mathbf{F}_Q + \sum \mathbf{F}_E = \mathbf{0}$).
+
+    $$
+    E_{\text{tot}} = E_{\text{POLAR-1}}(\tilde{\phi}^{\text{ref}}, \nabla\tilde{\phi}) + Q_E \bar{\phi}_0
+    $$
+
+    $$
+    \frac{\partial E_{\text{tot}}}{\partial \tilde{\phi}_{a,s}} = \text{d}\phi^{\text{raw}}_{a,s} - \overline{\text{d}\phi}^{\text{raw}}_s + \delta_{s,0}\frac{Q_E}{N}
+    $$
+
+    $$
+    \mathbf{F}^{\text{exact}}_b = \mathbf{F}^{\text{POLAR-1}}_b + \sum_{s=0}^{1}\left(\overline{\text{d}\phi}^{\text{raw}}_s - \delta_{s,0}\frac{Q_E}{N}\right)\nabla_{\mathbf{R}_b}\tilde{\phi}_{b,s}
+    $$
+
+    In **Mode B (`mode="variational"`)**, $(\partial E_{\text{tot}}/\partial \tilde{\phi}, \partial E_{\text{tot}}/\partial \nabla\tilde{\phi})$ enter the QM Fock matrix across both probe channels so $\partial E_{\text{tot}}/\partial D = 0$, guaranteeing exact NVE energy conservation and exact Newton's 3rd law ($\sum \mathbf{F}_Q + \sum \mathbf{F}_E = \mathbf{0}$).
 
 ### 2.5 Open-Shell UKS GIAO & Paramagnetic Hyperfine / Curie pNMR
 
@@ -82,8 +97,12 @@ For an open-shell molecule with spin density $D_s = D_\alpha - D_\beta$ and tota
 - **Fermi-contact coupling:** $\rho_s(\mathbf{R}_N) = \sum_{\mu\nu} D_{s,\mu\nu}\phi_\mu(\mathbf{R}_N)\phi_\nu(\mathbf{R}_N)$, yielding isotropic $A_N^{\text{FC}} \propto \frac{8\pi}{3} g_e \mu_B g_N \mu_N \frac{\rho_s(\mathbf{R}_N)}{2S}$.
 - **Spin-dipole tensor (traceless, symmetric):** $T_{N,ij} = \sum_{\mu\nu} D_{s,\mu\nu} \langle \phi_\mu | \frac{3 r_{N,i} r_{N,j} - r_N^2 \delta_{ij}}{r_N^5} | \phi_\nu \rangle$, satisfying $\operatorname{Tr}(\mathbf{A}_N^{\text{SD}}) = 0$.
 - **Curie pNMR shielding at temperature $T$:**
-  $$\boldsymbol{\sigma}_N^{\text{total}}(T) = \boldsymbol{\sigma}_N^{\text{orb}} + \boldsymbol{\sigma}_N^{\text{FC}}(T) + \boldsymbol{\sigma}_N^{\text{SD}}(T), \qquad \boldsymbol{\sigma}_N^{\text{FC/SD}}(T) \propto -\frac{S(S+1)}{3 k_B T}\, \mathbf{g}\cdot \mathbf{A}_N^{\text{FC/SD}}$$
-  exhibiting exact $1/T$ Curie scaling (Kurland & McGarvey 1970; Pennanen & Vaara 2008).
+
+    $$
+    \boldsymbol{\sigma}_N^{\text{total}}(T) = \boldsymbol{\sigma}_N^{\text{orb}} + \boldsymbol{\sigma}_N^{\text{FC}}(T) + \boldsymbol{\sigma}_N^{\text{SD}}(T), \qquad \boldsymbol{\sigma}_N^{\text{FC/SD}}(T) \propto -\frac{S(S+1)}{3 k_B T}\, \mathbf{g}\cdot \mathbf{A}_N^{\text{FC/SD}}
+    $$
+
+    exhibiting exact $1/T$ Curie scaling (Kurland & McGarvey 1970; Pennanen & Vaara 2008).
 
 ---
 

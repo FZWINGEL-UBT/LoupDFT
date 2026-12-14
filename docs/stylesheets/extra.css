@@ -175,6 +175,7 @@
 
 .md-typeset table:not([class]) code {
   font-size: 0.88em;
+  word-break: normal;
 }
 
 .md-typeset table:not([class]) tbody tr:nth-child(even) {

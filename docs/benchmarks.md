@@ -221,11 +221,11 @@ Measured on completely idle `leeloo` (**1× NVIDIA RTX 4000 Ada, `sm_89`, 20 GiB
 ### `TenXC v7.1` GPU 3d-TM NMR & Periodic Plane-Wave Speedups (`380717b`)
 
 - **GPU 3d-TM `MR-OS-Ring` GIAO NMR (`pcSseg-2`, `coraline` RTX A4000 `sm_86`, 16 GiB):**
-  - `Ni(CO)4` (`nao=361`): **`56.6 s`** (`scf=7.5 s`, `nmr=49.1 s`) vs. `831.2 s` CPU prototype (**`14.7×` speedup**), `⁶¹Ni = -1,402.4 ppm`.
-  - `Fe(CO)5` (`nao=433`): **`89.4 s`** (`scf=9.4 s`, `nmr=80.1 s`) vs. `1,723.3 s` CPU prototype (**`19.3×` speedup**), `⁵⁷Fe = -2,318.8 ppm`.
+    - `Ni(CO)4` (`nao=361`): **`56.6 s`** (`scf=7.5 s`, `nmr=49.1 s`) vs. `831.2 s` CPU prototype (**`14.7×` speedup**), $^{61}\mathrm{Ni} = -1{,}402.4\ \mathrm{ppm}$.
+    - `Fe(CO)5` (`nao=433`): **`89.4 s`** (`scf=9.4 s`, `nmr=80.1 s`) vs. `1,723.3 s` CPU prototype (**`19.3×` speedup**), $^{57}\mathrm{Fe} = -2{,}318.8\ \mathrm{ppm}$.
 - **Native GPU Periodic `System.tenxc_v7()` (`SEX-1shot` + Bloch-ISDF `Full-PGG`, zero DDH loop):**
-  - `Si` (`4×4×4`): **`73.4 s`** (`a_sr=0.25`, full-PW `K_SR`) / **`32.2 s`** (`a_sr=0.00`) on RTX A4000 (`sm_86`) vs. `228 s` CPU prototype (**`3.1×–7.1×` speedup**).
-  - `Ice VIII`: **`26.4 s`** on RTX 4000 Ada (`sm_89`) vs. `126.3 s` CPU prototype (**`4.8×` speedup**).
+    - `Si` (`4×4×4`): **`73.4 s`** (`a_sr=0.25`, full-PW `K_SR`) / **`32.2 s`** (`a_sr=0.00`) on RTX A4000 (`sm_86`) vs. `228 s` CPU prototype (**`3.1×–7.1×` speedup**).
+    - `Ice VIII`: **`26.4 s`** on RTX 4000 Ada (`sm_89`) vs. `126.3 s` CPU prototype (**`4.8×` speedup**).
 - **Wave-2 `TenXC v6` (`tenxc-v6-on4` `2197f42`, merged into `main`):** OV-BOMP AO-LS-THC (`4.5×–8.7×` molecular correlation), periodic Bloch-ISDF + 3D $k$-FFT (`21×–81×`), and single-pass fused G-space `dRPA + xring` + zero-FFT `LrBandExchange` (`8.7×–17.8×`).
 
 ---
