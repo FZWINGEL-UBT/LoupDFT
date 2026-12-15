@@ -34,11 +34,15 @@
 #include <vector>
 
 #include "core/gpu_api.hpp"
+#include "core/mat3.hpp"
 #include "core/types.hpp"
+#include "crystal/symmetry.hpp"
 #include "operators/xc_sr.hpp"
 
 namespace ldft {
 class System;
+class PwBasis;
+class WaveFft;
 
 namespace v7_ueg {
 
@@ -535,18 +539,77 @@ struct PeriodicIsdfV7 {
   std::vector<std::array<int, 3>> kpos;  // [nk]
   std::vector<int> kslot;                // [nk] 3D code -> k_idx
   std::vector<int> neg_q;                // [nk] q_idx -> (-q)_idx
+
+  // True when anchor points idx_mu are strictly closed under the crystal symmetry group
+  // (star-symmetrized CVT), guaranteeing exact e_c(R q) == e_c(q) in Bloch-ISDF Full-PGG / MR-Ring.
+  bool star_symmetrized = false;
+  // True when anchor indices were explicitly pinned by the caller (smooth FP64 PES / FD trajectories).
+  bool fixed_anchors = false;
 };
 
+// Runtime-verified crystal IBZ k-point and q-point symmetry orbits for periodic TenXC v7/v8.
+// Supports both Level-1 (symmetry=False full-mesh callers, verified against real-space spin density,
+// tau, and eigenvalues/occupations so AFM / charge-ordered / Jahn-Teller states never false-match)
+// and Level-2 (native symmetry=True parent SCF callers with nk_ibz < nk_full and exact Bloch unfolding).
+// Ref: Monkhorst & Pack, PRB 13, 5188 (1976); Gajdos et al., PRB 73, 045112 (2006).
+struct PeriodicBzSymmetryV7 {
+  bool active = false;
+  bool level2 = false;
+  std::array<int, 3> mesh = {1, 1, 1};
+  int nk_full = 1;
+  int nk_ibz = 1;
+
+  // Verified grid+mesh+spin-density invariant operations (identity always at index 0)
+  std::vector<SymOp> ops;
+  std::vector<std::array<std::array<int, 3>, 3>> recip;  // R = W^-T
+  std::vector<Mat3> rot_cart;                            // R_c = A^T W A^-T
+
+  // Full-BZ k -> IBZ k mapping
+  std::vector<int> k_full_to_ibz;   // [nk_full] -> ki in [0, nk_ibz)
+  std::vector<int> k_full_op;       // [nk_full] -> op index in [0, ops.size())
+  std::vector<int> k_full_tr;       // [nk_full] -> 0 (+R k_ibz) or 1 (-R k_ibz)
+  std::vector<int> k_ibz_rep;       // [nk_ibz]  -> full-BZ index kf matching k_ibz[ki]
+  std::vector<double> k_ibz_weight; // [nk_ibz]  -> orbit weight (sum = 1)
+
+  // Full-BZ q -> IBZ q-orbit mapping
+  std::vector<int> q_ibz_rep;       // [nq_ibz]  -> representative full-BZ q index
+  std::vector<double> q_ibz_weight; // [nq_ibz]  -> orbit weight (sum = 1)
+  std::vector<int> q_to_rep;        // [nk_full] -> iq in [0, nq_ibz)
+  std::vector<int> q_op;            // [nk_full] -> op index mapping q_rep -> q
+  std::vector<int> q_tr;            // [nk_full] -> 0 (+R q_rep) or 1 (-R q_rep)
+};
+
+// Build verified IBZ k- and q-point symmetry tables for periodic TenXC v7/v8.
+// For Level-1 (is_level2 == false): full_basis == *s.basis, checks s.invariant_operations() against
+// real-space spin density (rho_fine), tau_fine, eigenvalues, occupations, and dos_weight.
+// For Level-2 (is_level2 == true): uses s.symmetry and maps s.basis (nk_ibz) onto full_basis (nk_full).
+PeriodicBzSymmetryV7 build_v7_bz_symmetry(System& s, const PwBasis& full_basis,
+                                          const std::array<int, 3>& mesh,
+                                          const double* energies_full, const double* occ_full,
+                                          const double* dos_weight_full,
+                                          const double* d_rho_fine, const double* d_tau_fine,
+                                          bool is_level2, bool post_sex_isdf = false);
+
+// Compute exact GPU velocity matrices (kinetic + meta-GGA vtau + nonlocal i[V_nl, r]) ONLY on the
+// IBZ k-points of *s.basis (zero full-BZ NonlocalProjectors VRAM!) and unfold to the full BZ via
+// exact Cartesian rotation R_c and time-reversal (-conj) for Level-2 native symmetry=True callers.
+std::vector<c64> build_v7_velocity_ibz_unfolded(System& s, const c64* psi_ibz,
+                                                const double* vtau, bool vtau_on_wave_grid,
+                                                const PeriodicBzSymmetryV7& bz_sym);
+
 // Build PeriodicIsdfV7 from parent orbitals `psi_full` (full-sphere complex [nspin][nk][nb][npw_pad])
-// on `*s.wfft` / `*s.grid`. `pcut_lr_cache` caps the persistent LR Fourier table `zeta_g_act`.
-// When `build_mr_v == true`, extra reciprocal shells (pcut_lr < |G| <= pcut_mr) are streamed in
-// bounded GPU chunks directly into `V_mr_q` without inflating host or device `zeta_g_act`.
+// on `full_wf` / `full_basis` (defaults to `*s.wfft` / `*s.basis`). `pcut_lr_cache` caps the persistent
+// LR Fourier table `zeta_g_act`. When `bz_sym != nullptr && bz_sym->active && fixed_idx == nullptr`,
+// selects star-symmetrized CVT anchors so ISDF respects crystal symmetry exactly.
 PeriodicIsdfV7 build_periodic_isdf_v7(System& s, const c64* psi_full, const double* occ,
                                       const double* rho_fine, const std::array<int, 3>& mesh,
                                       int nmu_req, double pcut_lr_cache,
                                       bool build_mr_v = false,
                                       double omega_lo_mr = 0.45, double omega_hi_mr = 2.20,
-                                      const std::vector<int>* fixed_idx = nullptr);
+                                      const std::vector<int>* fixed_idx = nullptr,
+                                      const PwBasis* full_basis_override = nullptr,
+                                      WaveFft* full_wfft_override = nullptr,
+                                      const PeriodicBzSymmetryV7* bz_sym = nullptr);
 
 // Residual-checked Bloch-ISDF rank diagnostic (Yeh & Morales, J. Chem. Theory Comput. 19, 6197 (2023),
 // arXiv:2306.04880): compares V^{1/2} Pi_G^{ISDF}(q, i*w_probe) V^{1/2} against exact-FFT
@@ -556,22 +619,28 @@ double check_isdf_rank_residual_v7(System& s, const PeriodicIsdfV7& isdf,
                                    const c64* psi_full, const c64* d_u_rot,
                                    const double* energies, const double* occ,
                                    const double* dos_weight, const std::array<int, 3>& mesh,
-                                   double omega_lo, double pcut_sigma, int ncore);
+                                   double omega_lo, double pcut_sigma, int ncore,
+                                   const PwBasis* full_basis_override = nullptr,
+                                   WaveFft* full_wfft_override = nullptr);
 
 // Build exact Hermitian Bloch-ISDF Coulomb interaction V_q[nk][nmu x nmu] (col-major per q) on GPU:
 //   kernel_type: 0 = "lr" (with q=0, G=0 Broqvist zero mode), 1 = "lr_no0" (G+q != 0 only),
 //                2 = "mr" (v_LR(omega_hi) - v_LR(omega_lo), strictly PSD).
 std::vector<c64> build_isdf_coulomb_q_v7(System& s, const PeriodicIsdfV7& isdf,
-                                         int kernel_type, double omega_lo, double omega_hi = 2.2);
+                                         int kernel_type, double omega_lo, double omega_hi = 2.2,
+                                         const PwBasis* full_basis_override = nullptr);
 
 // Apply O(N_k log N_k N_mu^2) GPU Bloch-ISDF exchange K[V_q] in parent band basis:
 //   d_u: optional device unitary rotation [nspin * nk * nb * nb] col-major (nullptr => identity).
 //   occ: host occupations [nspin * nk * nb] (0..2 for nspin=1, 0..1 for nspin=2).
-//   Writes Hermitian d_k_mat[nspin * nk * nb * nb] (col-major nb x nb per (sp, k)) on device.
+//   ka_subset/ka_weights: optional IBZ k-point subset & weights (writes [nspin * n_ka * nb * nb] into d_k_mat).
 //   Returns exact exchange energy E_x = 0.5 * sum w_k g_s Tr(P K) (Ha/cell).
 double apply_isdf_exchange_v7(System& s, const PeriodicIsdfV7& isdf,
                               const std::vector<c64>& V_q, const c64* d_u,
-                              const double* occ, c64* d_k_mat);
+                              const double* occ, c64* d_k_mat,
+                              const PwBasis* full_basis_override = nullptr,
+                              const std::vector<int>* ka_subset = nullptr,
+                              const std::vector<double>* ka_weights = nullptr);
 
 struct PeriodicDysonV7Options {
   double omega_lo = 0.45;          // LR range-separation parameter (Bohr^-1)
@@ -594,6 +663,9 @@ struct PeriodicDysonV7Options {
   bool compute_qmetric = false;    // compute Marzari-Vanderbilt quantum metric for e_x_lr_quad
   const std::vector<c64>* precomputed_vel = nullptr;
   std::vector<c64>* save_vel = nullptr;
+  const PwBasis* full_basis_override = nullptr;
+  WaveFft* full_wfft_override = nullptr;
+  const PeriodicBzSymmetryV7* bz_sym = nullptr;
 };
 
 struct PeriodicDysonV7Result {

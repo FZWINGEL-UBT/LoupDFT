@@ -172,6 +172,37 @@ def _ensure_v7_bindings():
         ctypes.c_void_p,  # counts[14]
     ]
     L.ldft_system_tenxc_v7.restype = ctypes.c_int
+    if hasattr(L, "ldft_system_tenxc_v7_fixed_isdf"):
+        L.ldft_system_tenxc_v7_fixed_isdf.argtypes = [
+            ctypes.c_void_p,  # s
+            ctypes.c_int,     # sex_mode
+            ctypes.c_int,     # lr_mode
+            ctypes.c_int,     # mr_mode
+            ctypes.c_int,     # rse_mode
+            ctypes.c_int,     # ncore
+            ctypes.c_int,     # max_sex_iter
+            ctypes.c_double,  # etol
+            ctypes.c_double,  # gtol
+            ctypes.c_double,  # omega_x
+            ctypes.c_double,  # omega_lo
+            ctypes.c_double,  # omega_hi
+            ctypes.c_double,  # a_sr
+            ctypes.c_double,  # alpha_mr
+            ctypes.c_double,  # c_s
+            ctypes.c_double,  # vtau_floor
+            ctypes.c_int,     # nomega
+            ctypes.c_double,  # pcut_sigma
+            ctypes.c_int,     # n_mu
+            ctypes.c_int,     # use_isdf_pi
+            ctypes.c_int,     # flags
+            ctypes.c_int,     # n_fixed_idx
+            ctypes.c_void_p,  # fixed_idx
+            ctypes.c_void_p,  # out_idx_buf
+            ctypes.c_int,     # out_idx_cap
+            ctypes.c_void_p,  # values[37]
+            ctypes.c_void_p,  # counts[14]
+        ]
+        L.ldft_system_tenxc_v7_fixed_isdf.restype = ctypes.c_int
     if hasattr(L, "ldft_test_v7_ueg"):
         L.ldft_test_v7_ueg.argtypes = [
             ctypes.c_int,     # n
@@ -227,6 +258,44 @@ def _ensure_v7_bindings():
             ctypes.c_void_p,  # diag_out[4]
         ]
         L.ldft_system_tenxc_v7_derivatives.restype = ctypes.c_int
+    if hasattr(L, "ldft_system_tenxc_v7_derivatives_fixed_isdf"):
+        L.ldft_system_tenxc_v7_derivatives_fixed_isdf.argtypes = [
+            ctypes.c_void_p,  # s
+            ctypes.c_int,     # sex_mode
+            ctypes.c_int,     # lr_mode
+            ctypes.c_int,     # mr_mode
+            ctypes.c_int,     # rse_mode
+            ctypes.c_int,     # ncore
+            ctypes.c_int,     # max_sex_iter
+            ctypes.c_double,  # etol
+            ctypes.c_double,  # gtol
+            ctypes.c_double,  # omega_x
+            ctypes.c_double,  # omega_lo
+            ctypes.c_double,  # omega_hi
+            ctypes.c_double,  # a_sr
+            ctypes.c_double,  # alpha_mr
+            ctypes.c_double,  # c_s
+            ctypes.c_double,  # vtau_floor
+            ctypes.c_int,     # nomega
+            ctypes.c_double,  # pcut_sigma
+            ctypes.c_int,     # n_mu
+            ctypes.c_int,     # use_isdf_pi
+            ctypes.c_int,     # flags
+            ctypes.c_int,     # n_fixed_idx
+            ctypes.c_void_p,  # fixed_idx
+            ctypes.c_void_p,  # out_idx_buf
+            ctypes.c_int,     # out_idx_cap
+            ctypes.c_int,     # want_forces
+            ctypes.c_int,     # want_stress
+            ctypes.c_double,  # cg_tol
+            ctypes.c_int,     # max_cg_iter
+            ctypes.c_void_p,  # values[37]
+            ctypes.c_void_p,  # counts[14]
+            ctypes.c_void_p,  # forces_out[natoms * 3]
+            ctypes.c_void_p,  # stress_out[9]
+            ctypes.c_void_p,  # diag_out[4]
+        ]
+        L.ldft_system_tenxc_v7_derivatives_fixed_isdf.restype = ctypes.c_int
     _V7_CONFIGURED = True
     return L
 
@@ -251,7 +320,7 @@ def periodic_tenxc_v7(
     omega_x: float = 0.40,
     omega_lo: float = 0.45,
     omega_hi: float = 2.20,
-    a_sr: float = 0.25,
+    a_sr: float = 0.0,
     alpha_mr: float = 1.0,
     c_s: float = 1.0,
     vtau_floor: float = -0.9,
@@ -263,11 +332,12 @@ def periodic_tenxc_v7(
     include_exx_velocity: bool = False,
     include_exx_quadrupole: bool = True,
     polish_bands: bool = False,
+    fixed_isdf_idx: Any = None,
 ) -> dict[str, Any]:
     """Evaluate native GPU Periodic Plane-Wave TenXC v7.1 on a converged ``System`` (Ha/cell).
 
-    Default configuration (Team 4 + Team 5 locked periodic pure LR-only winner):
-      - ``sex_mode="1shot"`` (``W_0 = W[r2SCAN]`` at ``omega_x=0.40``, ``a_sr=0.25``, zero outer DDH loop)
+    Default configuration (v8 periodic winner):
+      - ``sex_mode="1shot"`` (``W_0 = W[r2SCAN]`` at ``omega_x=0.40``, ``a_sr=0.0``, zero outer DDH loop)
       - ``lr_mode="full_pgg"`` (zero-parameter Bloch-ISDF Full-PGG Dyson at ``omega_lo=0.45``,
         neutral-X rALDA floor ``max(x, 0)`` in both ``nspin=1`` and ``nspin=2``, q=0 ISDF G=0 projection)
       - ``mr_mode="none"`` (pure LR-only; set ``mr_mode="ring"`` or use ``periodic_tenxc_v7_tm`` for 3d TM solids)
@@ -322,35 +392,77 @@ def periodic_tenxc_v7(
 
     values = np.empty(len(_VALUE_NAMES), dtype=np.float64)
     counts = np.empty(len(_COUNT_NAMES), dtype=np.intc)
+    fixed_arr = None
+    if fixed_isdf_idx is not None:
+        fixed_arr = np.ascontiguousarray(fixed_isdf_idx, dtype=np.intc)
+        if fixed_arr.ndim != 1 or fixed_arr.size == 0:
+            raise ValueError("fixed_isdf_idx must be a non-empty 1D integer sequence")
+    out_idx_cap = max(4096, nmu_i, int(fixed_arr.size) if fixed_arr is not None else 0)
+    out_idx_buf = np.empty(out_idx_cap, dtype=np.intc)
 
     L = _ensure_v7_bindings()
-    check(
-        L.ldft_system_tenxc_v7(
-            sys_obj._h,
-            sex_code,
-            lr_code,
-            mr_code,
-            rse_code,
-            ncore_i,
-            max_iter_i,
-            ctypes.c_double(etol),
-            ctypes.c_double(gtol),
-            ctypes.c_double(omega_x),
-            ctypes.c_double(omega_lo),
-            ctypes.c_double(omega_hi),
-            ctypes.c_double(a_sr),
-            ctypes.c_double(alpha_mr),
-            ctypes.c_double(c_s),
-            ctypes.c_double(vtau_floor),
-            nomega_i,
-            ctypes.c_double(pcut_sigma),
-            nmu_i,
-            isdf_pi_code,
-            flags,
-            ptr(values),
-            ptr(counts),
+    if hasattr(L, "ldft_system_tenxc_v7_fixed_isdf"):
+        check(
+            L.ldft_system_tenxc_v7_fixed_isdf(
+                sys_obj._h,
+                sex_code,
+                lr_code,
+                mr_code,
+                rse_code,
+                ncore_i,
+                max_iter_i,
+                ctypes.c_double(etol),
+                ctypes.c_double(gtol),
+                ctypes.c_double(omega_x),
+                ctypes.c_double(omega_lo),
+                ctypes.c_double(omega_hi),
+                ctypes.c_double(a_sr),
+                ctypes.c_double(alpha_mr),
+                ctypes.c_double(c_s),
+                ctypes.c_double(vtau_floor),
+                nomega_i,
+                ctypes.c_double(pcut_sigma),
+                nmu_i,
+                isdf_pi_code,
+                flags,
+                int(fixed_arr.size) if fixed_arr is not None else 0,
+                ptr(fixed_arr) if fixed_arr is not None else ctypes.c_void_p(0),
+                ptr(out_idx_buf),
+                out_idx_cap,
+                ptr(values),
+                ptr(counts),
+            )
         )
-    )
+    else:
+        if fixed_arr is not None:
+            raise RuntimeError("Loaded libloupdft lacks ldft_system_tenxc_v7_fixed_isdf")
+        check(
+            L.ldft_system_tenxc_v7(
+                sys_obj._h,
+                sex_code,
+                lr_code,
+                mr_code,
+                rse_code,
+                ncore_i,
+                max_iter_i,
+                ctypes.c_double(etol),
+                ctypes.c_double(gtol),
+                ctypes.c_double(omega_x),
+                ctypes.c_double(omega_lo),
+                ctypes.c_double(omega_hi),
+                ctypes.c_double(a_sr),
+                ctypes.c_double(alpha_mr),
+                ctypes.c_double(c_s),
+                ctypes.c_double(vtau_floor),
+                nomega_i,
+                ctypes.c_double(pcut_sigma),
+                nmu_i,
+                isdf_pi_code,
+                flags,
+                ptr(values),
+                ptr(counts),
+            )
+        )
 
     out: dict[str, Any] = {
         **dict(zip(_VALUE_NAMES, values.tolist())),
@@ -385,6 +497,9 @@ def periodic_tenxc_v7(
     out["a_sr"] = float(a_sr)
     out["alpha_mr"] = float(alpha_mr)
     out["converged"] = bool(parent_converged and (sex_converged is not False))
+    n_mu_out = int(out["n_mu"])
+    if n_mu_out > 0 and n_mu_out <= out_idx_cap and hasattr(L, "ldft_system_tenxc_v7_fixed_isdf"):
+        out["isdf_idx"] = out_idx_buf[:n_mu_out].copy()
     return out
 
 
@@ -418,7 +533,7 @@ def periodic_tenxc_v7_derivatives(
     omega_x: float = 0.40,
     omega_lo: float = 0.45,
     omega_hi: float = 2.20,
-    a_sr: float = 0.25,
+    a_sr: float = 0.0,
     alpha_mr: float = 1.0,
     c_s: float = 1.0,
     vtau_floor: float = -0.9,
@@ -433,6 +548,7 @@ def periodic_tenxc_v7_derivatives(
     want_stress: bool = True,
     cg_tol: float = 1.0e-11,
     max_cg_iter: int = 200,
+    fixed_isdf_idx: Any = None,
 ) -> dict[str, Any]:
     """Exact analytic nuclear forces (Ha/Bohr) and Cauchy stress (Ha/Bohr^3) for Periodic TenXC v7.
 
@@ -485,42 +601,91 @@ def periodic_tenxc_v7_derivatives(
     forces = np.empty((nat, 3), dtype=np.float64) if want_forces else None
     stress = np.empty((3, 3), dtype=np.float64) if want_stress else None
     diag = np.empty(4, dtype=np.float64)
+    fixed_arr = None
+    if fixed_isdf_idx is not None:
+        fixed_arr = np.ascontiguousarray(fixed_isdf_idx, dtype=np.intc)
+        if fixed_arr.ndim != 1 or fixed_arr.size == 0:
+            raise ValueError("fixed_isdf_idx must be a non-empty 1D integer sequence")
+    out_idx_cap = max(4096, nmu_i, int(fixed_arr.size) if fixed_arr is not None else 0)
+    out_idx_buf = np.empty(out_idx_cap, dtype=np.intc)
 
     L = _ensure_v7_bindings()
-    check(
-        L.ldft_system_tenxc_v7_derivatives(
-            sys_obj._h,
-            sex_code,
-            lr_code,
-            mr_code,
-            rse_code,
-            ncore_i,
-            max_iter_i,
-            ctypes.c_double(etol),
-            ctypes.c_double(gtol),
-            ctypes.c_double(omega_x),
-            ctypes.c_double(omega_lo),
-            ctypes.c_double(omega_hi),
-            ctypes.c_double(a_sr),
-            ctypes.c_double(alpha_mr),
-            ctypes.c_double(c_s),
-            ctypes.c_double(vtau_floor),
-            nomega_i,
-            ctypes.c_double(pcut_sigma),
-            nmu_i,
-            isdf_pi_code,
-            flags,
-            int(bool(want_forces)),
-            int(bool(want_stress)),
-            ctypes.c_double(cg_tol),
-            int(max_cg_iter),
-            ptr(values),
-            ptr(counts),
-            ptr(forces) if forces is not None else ctypes.c_void_p(0),
-            ptr(stress) if stress is not None else ctypes.c_void_p(0),
-            ptr(diag),
+    if hasattr(L, "ldft_system_tenxc_v7_derivatives_fixed_isdf"):
+        check(
+            L.ldft_system_tenxc_v7_derivatives_fixed_isdf(
+                sys_obj._h,
+                sex_code,
+                lr_code,
+                mr_code,
+                rse_code,
+                ncore_i,
+                max_iter_i,
+                ctypes.c_double(etol),
+                ctypes.c_double(gtol),
+                ctypes.c_double(omega_x),
+                ctypes.c_double(omega_lo),
+                ctypes.c_double(omega_hi),
+                ctypes.c_double(a_sr),
+                ctypes.c_double(alpha_mr),
+                ctypes.c_double(c_s),
+                ctypes.c_double(vtau_floor),
+                nomega_i,
+                ctypes.c_double(pcut_sigma),
+                nmu_i,
+                isdf_pi_code,
+                flags,
+                int(fixed_arr.size) if fixed_arr is not None else 0,
+                ptr(fixed_arr) if fixed_arr is not None else ctypes.c_void_p(0),
+                ptr(out_idx_buf),
+                out_idx_cap,
+                int(bool(want_forces)),
+                int(bool(want_stress)),
+                ctypes.c_double(cg_tol),
+                int(max_cg_iter),
+                ptr(values),
+                ptr(counts),
+                ptr(forces) if forces is not None else ctypes.c_void_p(0),
+                ptr(stress) if stress is not None else ctypes.c_void_p(0),
+                ptr(diag),
+            )
         )
-    )
+    else:
+        if fixed_arr is not None:
+            raise RuntimeError("Loaded libloupdft lacks ldft_system_tenxc_v7_derivatives_fixed_isdf")
+        check(
+            L.ldft_system_tenxc_v7_derivatives(
+                sys_obj._h,
+                sex_code,
+                lr_code,
+                mr_code,
+                rse_code,
+                ncore_i,
+                max_iter_i,
+                ctypes.c_double(etol),
+                ctypes.c_double(gtol),
+                ctypes.c_double(omega_x),
+                ctypes.c_double(omega_lo),
+                ctypes.c_double(omega_hi),
+                ctypes.c_double(a_sr),
+                ctypes.c_double(alpha_mr),
+                ctypes.c_double(c_s),
+                ctypes.c_double(vtau_floor),
+                nomega_i,
+                ctypes.c_double(pcut_sigma),
+                nmu_i,
+                isdf_pi_code,
+                flags,
+                int(bool(want_forces)),
+                int(bool(want_stress)),
+                ctypes.c_double(cg_tol),
+                int(max_cg_iter),
+                ptr(values),
+                ptr(counts),
+                ptr(forces) if forces is not None else ctypes.c_void_p(0),
+                ptr(stress) if stress is not None else ctypes.c_void_p(0),
+                ptr(diag),
+            )
+        )
 
     out: dict[str, Any] = {
         **dict(zip(_VALUE_NAMES, values.tolist())),
@@ -560,6 +725,9 @@ def periodic_tenxc_v7_derivatives(
     out["sternheimer_res"] = float(diag[1])
     out["dfpt_iters"] = int(round(diag[2]))
     out["dfpt_res"] = float(diag[3])
+    n_mu_out = int(out["n_mu"])
+    if n_mu_out > 0 and n_mu_out <= out_idx_cap and hasattr(L, "ldft_system_tenxc_v7_derivatives_fixed_isdf"):
+        out["isdf_idx"] = out_idx_buf[:n_mu_out].copy()
     return out
 
 

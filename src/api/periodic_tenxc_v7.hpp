@@ -29,7 +29,7 @@ struct TenXcV7Options {
   double omega_x = 0.40;       // range-separation parameter for SEX screened exchange W_0 (Bohr^-1)
   double omega_lo = 0.45;      // range-separation parameter for LR-ph-Dyson & target SR-r2SCAN (Bohr^-1)
   double omega_hi = 2.20;      // upper range-separation parameter for MR-OS-Ring when mr_mode == 1 (Bohr^-1)
-  double a_sr = 0.25;          // SR exact exchange fraction in SEX and target base
+  double a_sr = 0.0;           // SR exact exchange fraction in SEX and target base (0.0 default in v8; 0.25 explicit control)
   double alpha_mr = 1.0;       // MR-OS-Ring coupling strength when mr_mode == 1
   double c_s = 1.0;            // gradient-tail damper 1/(1 + c_s s^2)^2 for PGG+UEG and static W_0
   double vtau_floor = -0.9;    // coercive v_tau lower bound
@@ -69,6 +69,7 @@ struct TenXcV7Result {
   // 12: sex_stop_reason (0=disabled, 1=oneshot_complete, 2=tolerance_met, 3=max_iter_reached)
   // 13: isdf_rank_status (0=unchecked, 1=passed, 2=escalated_passed, -1=above_tol)
   std::array<int, 14> counts;
+  std::vector<int> isdf_idx;  // chosen Bloch-ISDF grid anchor indices (empty when ISDF not built)
 };
 
 TenXcV7Result periodic_tenxc_v7(System& s, const TenXcV7Options& opt);
