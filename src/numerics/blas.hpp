@@ -36,10 +36,6 @@ void trsm_real(const Device& dev, char side, char uplo, char transa, char diag, 
 // Real single-precision triangular solve (same conventions as trsm_real).
 void trsm_f32(const Device& dev, char side, char uplo, char transa, char diag, int m, int n, float alpha,
               const float* a, int lda, float* b, int ldb);
-// Real single-precision symmetric rank-k update: C = alpha * op(A) * op(A)^T + beta * C (fills uplo triangle only).
-// op in {'N', 'T'}, uplo in {'U', 'L'}.
-void syrk_f32(const Device& dev, char uplo, char op, int n, int k, float alpha, const float* a, int lda, float beta,
-              float* c, int ldc);
 
 // Tensor-core dispatch mode for single-precision correlation GEMMs (FP32 and c32).
 //   Simt:      native FP32 SIMT (SGEMM / CGEMM), 24-bit mantissa.

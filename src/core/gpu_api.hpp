@@ -131,7 +131,6 @@ using gpuFp16 = __half;
 #define gpublasCgemmStridedBatched hipblasCgemmStridedBatched
 #define gpublasDtrsm hipblasDtrsm
 #define gpublasStrsm hipblasStrsm
-#define gpublasSsyrk hipblasSsyrk
 #define gpublasZtrsmBatched hipblasZtrsmBatched
 #define gpublasCtrsmBatched hipblasCtrsmBatched
 #define gpublasGemmEx hipblasGemmEx
@@ -271,7 +270,6 @@ using gpuFp16 = __half;
 #define gpublasCgemmStridedBatched cublasCgemmStridedBatched
 #define gpublasDtrsm cublasDtrsm
 #define gpublasStrsm cublasStrsm
-#define gpublasSsyrk cublasSsyrk
 #define gpublasZtrsmBatched cublasZtrsmBatched
 #define gpublasCtrsmBatched cublasCtrsmBatched
 #define gpublasGemmEx cublasGemmEx

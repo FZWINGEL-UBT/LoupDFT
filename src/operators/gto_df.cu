@@ -960,9 +960,10 @@ void GtoDf::build(const double* w, int naux_eff) {
         bh_ = static_cast<double*>(hp);
         bh_pinned_ = true;
       }
-      // two staging blocks and the copy stream (LOUPDFT_GTO_STAGE=0: the GPU reads the host part directly)
+      // two staging blocks and the copy stream (LOUPDFT_GTO_STAGE=0: GPU reads pinned host part directly;
+      // pageable bh_ from store_f32 must always stage through device buffers).
       const char* se = std::getenv("LOUPDFT_GTO_STAGE");
-      if (!se || std::atoi(se) != 0) {
+      if (!bh_pinned_ || !se || std::atoi(se) != 0) {
         for (int i = 0; i < 2; ++i) stage_[i] = ar.alloc<double>(np * pblk_);
         pj_dp_ = ar.alloc<double>(np);
         pj_jp_ = ar.alloc<double>(np);
