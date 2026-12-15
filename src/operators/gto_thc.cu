@@ -1078,8 +1078,8 @@ GtoThc::GtoThc(Device& dev, const GtoDf& df_lr, const std::vector<double>& point
   LDFT_REQUIRE(!df_lr.direct(), "GtoThc: df_lr must use stored B (not direct mode)");
   LDFT_REQUIRE(opt_.tikhonov > 0.0, "GtoThc: ThcOptions::tikhonov must be strictly positive");
   if (opt_.theta_only) {
-    LDFT_REQUIRE(!opt_.build_mag && opt_.sr_omega == 0.0 && df_full == nullptr,
-                 "GtoThc: theta_only mode is for v7 LR energy-only (incompatible with build_mag, sr_omega, df_full)");
+    LDFT_REQUIRE(opt_.sr_omega == 0.0 && df_full == nullptr,
+                 "GtoThc: theta_only mode requires sr_omega == 0 and df_full == nullptr (supports v7 energy and build_mag NMR)");
   }
   if (df_full) {
     LDFT_REQUIRE(const_cast<GtoDf*>(df_full)->device().id() == dev_.id(), "GtoThc: df_full device mismatch");

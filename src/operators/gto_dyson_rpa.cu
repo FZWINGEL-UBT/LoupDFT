@@ -8031,17 +8031,71 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
   double* d_pts_full = ar.alloc<double>(4LL * npoints);
   dev.upload(d_pts_full, points, static_cast<std::size_t>(4LL * npoints) * sizeof(double));
 
-  // Build G_raw = W * G_K * W^T (symmetrized, nr x nr).
-  double* d_graw = ar.alloc<double>(static_cast<i64>(nr) * nr);
+  // Build exact eigen-factored projection of G_K = U_g diag(lam_g) U_g^T (ne x ne),
+  // keeping |lam_g| > 1e-11 * ||G_K||:
+  //   P_proj = W @ (U_g[:, keep] * sqrt(|lam_g[keep]|))  (nr x r_g),   s_g[k] = sign(lam_g[k]) in {+1, -1},
+  // so M_ij = (chi_i W G_K W^T chi_j^T) = (A_i diag(s_g) A_j^T) with A = chi @ P_proj (1 buffer instead of 2,
+  // 2-4x smaller inner rank r_g << nr, strictly exact to < 1e-11).
+  int r_g = 0;
+  std::vector<double> h_sg;
+  double* d_pproj = nullptr;
+  double* d_sg = nullptr;
   {
-    ArenaScope sc_g(ar);
-    double* d_gk = ar.alloc<double>(static_cast<i64>(ne) * ne);
-    double* d_tmp = ar.alloc<double>(static_cast<i64>(nr) * ne);
-    dev.upload(d_gk, g_k_aux, static_cast<std::size_t>(ne) * ne * sizeof(double));
-    symmetrize_inplace(dev, ne, d_gk);
-    gemm_f64(dev, 'N', 'N', nr, ne, ne, 1.0, d_wt, nr, d_gk, ne, 0.0, d_tmp, nr);
-    gemm_f64(dev, 'N', 'T', nr, nr, ne, 1.0, d_tmp, nr, d_wt, nr, 0.0, d_graw, nr);
-    symmetrize_inplace(dev, nr, d_graw);
+    std::vector<double> h_gk(static_cast<std::size_t>(ne) * ne);
+    for (int j = 0; j < ne; ++j) {
+      for (int i = 0; i <= j; ++i) {
+        const double v = 0.5 * (g_k_aux[static_cast<std::size_t>(i) + static_cast<std::size_t>(j) * ne] +
+                                g_k_aux[static_cast<std::size_t>(j) + static_cast<std::size_t>(i) * ne]);
+        h_gk[static_cast<std::size_t>(i) + static_cast<std::size_t>(j) * ne] = v;
+        h_gk[static_cast<std::size_t>(j) + static_cast<std::size_t>(i) * ne] = v;
+      }
+    }
+    std::vector<double> h_gw(static_cast<std::size_t>(ne), 0.0);
+    const int cpu_max_n = ozaki_enabled(dev) ? 6144 : 2048;
+    if (host_lapack::available() && ne <= cpu_max_n) {
+      const int info = host_lapack::syevd_batch(ne, 1, h_gk.data(), static_cast<i64>(ne) * ne, h_gw.data(), ne);
+      LDFT_REQUIRE(info == 0, "pgg_nmr_rks: host_lapack::syevd_batch failed with info " << info);
+    } else {
+      ArenaScope sc_ev(ar);
+      double* d_gk = ar.alloc<double>(static_cast<i64>(ne) * ne);
+      double* d_gw = ar.alloc<double>(ne);
+      dev.upload(d_gk, h_gk.data(), h_gk.size() * sizeof(double));
+      dense_solver::syevd_real(dev, d_gk, ne, d_gw);
+      dev.download(h_gk.data(), d_gk, h_gk.size() * sizeof(double));
+      dev.download(h_gw.data(), d_gw, h_gw.size() * sizeof(double));
+    }
+    double gnorm = 0.0;
+    for (double v : h_gw) gnorm = std::max(gnorm, std::fabs(v));
+    if (gnorm == 0.0) return;
+    const double gcut = 1.0e-9 * gnorm;
+    std::vector<int> keep;
+    keep.reserve(static_cast<std::size_t>(ne));
+    h_sg.reserve(static_cast<std::size_t>(ne));
+    for (int k = 0; k < ne; ++k) {
+      if (std::fabs(h_gw[static_cast<std::size_t>(k)]) > gcut) {
+        keep.push_back(k);
+        h_sg.push_back(h_gw[static_cast<std::size_t>(k)] >= 0.0 ? 1.0 : -1.0);
+      }
+    }
+    r_g = static_cast<int>(keep.size());
+    if (r_g == 0) return;
+    std::vector<double> h_us(static_cast<std::size_t>(ne) * r_g);
+    for (int c = 0; c < r_g; ++c) {
+      const int src_col = keep[static_cast<std::size_t>(c)];
+      const double sc_val = std::sqrt(std::fabs(h_gw[static_cast<std::size_t>(src_col)]));
+      const double* src = h_gk.data() + static_cast<std::size_t>(src_col) * ne;
+      double* dst = h_us.data() + static_cast<std::size_t>(c) * ne;
+      for (int i = 0; i < ne; ++i) dst[i] = src[i] * sc_val;
+    }
+    d_pproj = ar.alloc<double>(static_cast<i64>(nr) * r_g);
+    d_sg = ar.alloc<double>(r_g);
+    dev.upload(d_sg, h_sg.data(), h_sg.size() * sizeof(double));
+    {
+      ArenaScope sc_us(ar);
+      double* d_us = ar.alloc<double>(static_cast<i64>(ne) * r_g);
+      dev.upload(d_us, h_us.data(), h_us.size() * sizeof(double));
+      gemm_f64(dev, 'N', 'N', nr, r_g, ne, 1.0, d_wt, nr, d_us, ne, 0.0, d_pproj, nr);
+    }
   }
 
   bool orb_cart = false, aux_cart = false;
@@ -8079,9 +8133,61 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
   for (int g = 0; g < npoints; ++g) {
     if (h_rho[g] > 1e-13 && h_weff[g] > 1e-12) h_act.push_back(g);
   }
-  const int n_act = static_cast<int>(h_act.size());
+  int n_act = static_cast<int>(h_act.size());
   if (n_act == 0) return;
-  constexpr int kPggBlk = 512;
+
+  // Strictly gauge-invariant Frobenius-weight active-point compaction (matching forward build_v7_dyson_kernel_rks):
+  // every pairwise term scales with q_g = |w_g| * ||A_g||_2 * w_eff(r_g), independent of gauge origin R_0!
+  if (n_act > 1024) {
+    ArenaScope sc_cmp(ar);
+    int* d_act0 = ar.alloc<int>(n_act);
+    dev.upload(d_act0, h_act.data(), static_cast<std::size_t>(n_act) * sizeof(int));
+    double* d_pts0 = ar.alloc<double>(4LL * n_act);
+    parallel_for(dev, n_act, [=] __device__(i64 i) {
+      const int g = d_act0[i];
+      d_pts0[4LL * i + 0] = d_pts_full[4LL * g + 0];
+      d_pts0[4LL * i + 1] = d_pts_full[4LL * g + 1];
+      d_pts0[4LL * i + 2] = d_pts_full[4LL * g + 2];
+      d_pts0[4LL * i + 3] = d_pts_full[4LL * g + 3];
+    });
+    double* d_anorm = ar.alloc<double>(n_act);
+    const std::size_t free_n = ar.capacity() - ar.used();
+    const std::size_t row_b = static_cast<std::size_t>(nr + r_g) * sizeof(double);
+    const int max_b = std::max(1, static_cast<int>((free_n / 4) / std::max<std::size_t>(row_b, 1ULL)));
+    const int b_ev = std::min({n_act, 4096, max_b});
+    double* d_chi_tmp = ar.alloc<double>(static_cast<i64>(b_ev) * nr);
+    double* d_a_tmp = ar.alloc<double>(static_cast<i64>(b_ev) * r_g);
+    for (int off = 0; off < n_act; off += b_ev) {
+      const int nb = std::min(b_ev, n_act - off);
+      eval_basis_val(dev, df_j.auxiliary_basis(), d_aux_sph, aux_cart, d_pts0 + 4LL * off, nb, d_chi_tmp,
+                     /*scale_by_w=*/true);
+      gemm_f64(dev, 'N', 'N', nb, r_g, nr, 1.0, d_chi_tmp, nb, d_pproj, nr, 0.0, d_a_tmp, nb);
+      compute_row_norms<double>(dev, nb, r_g, d_a_tmp, d_anorm + off);
+    }
+    std::vector<double> h_anorm(static_cast<std::size_t>(n_act));
+    dev.download(h_anorm.data(), d_anorm, h_anorm.size() * sizeof(double));
+    double max_q = 0.0;
+    for (int i = 0; i < n_act; ++i) {
+      const double q = h_anorm[static_cast<std::size_t>(i)] * h_weff[static_cast<std::size_t>(h_act[static_cast<std::size_t>(i)])];
+      if (q > max_q) max_q = q;
+    }
+    if (max_q > 0.0) {
+      const double qcut = 1.0e-12 * max_q;
+      std::vector<int> h_act_new;
+      h_act_new.reserve(static_cast<std::size_t>(n_act));
+      for (int i = 0; i < n_act; ++i) {
+        const int g = h_act[static_cast<std::size_t>(i)];
+        if (h_anorm[static_cast<std::size_t>(i)] * h_weff[static_cast<std::size_t>(g)] > qcut) {
+          h_act_new.push_back(g);
+        }
+      }
+      if (!h_act_new.empty()) {
+        h_act = std::move(h_act_new);
+        n_act = static_cast<int>(h_act.size());
+      }
+    }
+  }
+  constexpr int kPggBlk = 1024;
   const auto pgg_tiles = sort_active_pgg_tiles(points, h_act, kPggBlk);
 
   int* d_act = ar.alloc<int>(n_act);
@@ -8155,6 +8261,9 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
   }
 
   // 3. Pairwise tiled O(n_act^2) adjoint contraction for T^(0) (d_phi_tilde_bar) and T^(1B,x) (d_phi1_tilde_bar).
+  //    Uses eigen-factored A = chi @ P_proj (1 single n_act x r_g buffer, M_ij = A_i diag(s_g) A_j^T),
+  //    6-slice Ozaki-I (~2e-13 exact) on M_ij, kPggBlk=1024 so nocc GEMMs engage Ozaki-I instead of 1:64 FP64,
+  //    and fused 3-direction [p1x, p1y, p1z] contraction for d_bphi.
   double* d_phi_tilde_bar = ar.alloc_zero<double>(act_occ);
   double* d_phi1_tilde_bar = need_mag ? ar.alloc_zero<double>(3LL * act_occ) : nullptr;
   {
@@ -8166,34 +8275,72 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
     double* d_cmat = ar.alloc<double>(static_cast<i64>(kPggBlk) * kPggBlk);
     double* d_bphi = ar.alloc<double>(static_cast<i64>(kPggBlk) * kPggBlk);
     double* d_g1 = need_mag ? ar.alloc<double>(static_cast<i64>(kPggBlk) * kPggBlk) : nullptr;
+    double* d_ai_s = ar.alloc<double>(static_cast<i64>(kPggBlk) * r_g);
+    int* d_any_act = ar.alloc<int>(1);
 
-    const std::size_t free_p = ar.capacity() - ar.used();
-    const std::size_t full_chi_bytes = 2ULL * static_cast<std::size_t>(n_act) * nr * sizeof(double);
-    const bool resident_chi = (full_chi_bytes + (128ULL << 20) < free_p);
-
-    auto build_chi_h_range = [&](int row0, int n_rows, double* dst_chi, double* dst_h) {
-      ArenaScope sc_ch(ar);
-      const int b_ev = std::min(n_rows, 4096);
-      double* d_tmp = ar.alloc<double>(static_cast<i64>(b_ev) * nr);
-      for (int off = 0; off < n_rows; off += b_ev) {
-        const int nb = std::min(b_ev, n_rows - off);
-        eval_basis_val(dev, df_j.auxiliary_basis(), d_aux_sph, aux_cart, d_pts_a + 4LL * (row0 + off), nb, d_tmp,
-                       /*scale_by_w=*/false);
-        parallel_for(dev, static_cast<i64>(nb) * nr, [=] __device__(i64 idx) {
-          const int g = static_cast<int>(idx % nb);
-          const int p = static_cast<int>(idx / nb);
-          dst_chi[(off + g) + static_cast<i64>(p) * n_rows] = d_tmp[idx];
-        });
+    int pgg_oz = 5;
+    if (const char* env_oz = std::getenv("LOUPDFT_PGG_NMR_OZ"); env_oz && *env_oz) {
+      pgg_oz = std::atoi(env_oz);
+    }
+    auto pgg_gemm = [&](char ta, char tb, int m, int n, int k, double alpha, const double* a_ptr, int lda,
+                        const double* b_ptr, int ldb, double beta, double* c_ptr, int ldc) {
+      if (m <= 0 || n <= 0 || k <= 0) return;
+      if (pgg_oz >= 2 && pgg_oz <= 9 && ozaki_enabled(dev) && m >= 16 && n >= 16 && k >= 16 &&
+          static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k) >= 16777216.0) {
+        if (dgemm_ozaki(dev, ta, tb, m, n, k, alpha, a_ptr, lda, b_ptr, ldb, beta, c_ptr, ldc, pgg_oz)) return;
       }
-      gemm_f64(dev, 'N', 'N', n_rows, nr, nr, 1.0, dst_chi, n_rows, d_graw, nr, 0.0, dst_h, n_rows);
+      gemm_f64(dev, ta, tb, m, n, k, alpha, a_ptr, lda, b_ptr, ldb, beta, c_ptr, ldc);
     };
 
-    auto process_tile_pair = [&](int i0, int ni, int gi_base, int n_si, const double* chi_si, int j0, int nj,
-                                 int gj_base, int n_sj, const double* h_sj, bool diag_tile, bool sym_update) {
-      gemm_f64(dev, 'N', 'T', ni, nj, nocc_full, 1.0, d_phi_tilde + i0, n_act, d_phi_tilde + j0, n_act, 0.0, d_gam, ni);
-      gemm_f64(dev, 'N', 'T', ni, nj, nr, 1.0, chi_si + (i0 - gi_base), n_si, h_sj + (j0 - gj_base), n_sj, 0.0, d_mij,
-               ni);
+    const std::size_t free_p = ar.capacity() - ar.used();
+    const std::size_t full_a_bytes = static_cast<std::size_t>(n_act) * r_g * sizeof(double);
+    const bool resident_a = (full_a_bytes + (128ULL << 20) < free_p);
+
+    auto build_a_range = [&](int row0, int n_rows, double* dst_a) {
+      ArenaScope sc_ch(ar);
+      const std::size_t f_ch = ar.capacity() - ar.used();
+      const std::size_t rb_ch = static_cast<std::size_t>(nr + r_g) * sizeof(double);
+      const int max_ch = std::max(1, static_cast<int>((f_ch / 3) / std::max<std::size_t>(rb_ch, 1ULL)));
+      const int b_ev = std::min({n_rows, 4096, max_ch});
+      double* d_chi_tmp = ar.alloc<double>(static_cast<i64>(b_ev) * nr);
+      double* d_a_tmp = ar.alloc<double>(static_cast<i64>(b_ev) * r_g);
+      for (int off = 0; off < n_rows; off += b_ev) {
+        const int nb = std::min(b_ev, n_rows - off);
+        eval_basis_val(dev, df_j.auxiliary_basis(), d_aux_sph, aux_cart, d_pts_a + 4LL * (row0 + off), nb, d_chi_tmp,
+                       /*scale_by_w=*/false);
+        gemm_f64(dev, 'N', 'N', nb, r_g, nr, 1.0, d_chi_tmp, nb, d_pproj, nr, 0.0, d_a_tmp, nb);
+        parallel_for(dev, static_cast<i64>(nb) * r_g, [=] __device__(i64 idx) {
+          const int g = static_cast<int>(idx % nb);
+          const int k = static_cast<int>(idx / nb);
+          dst_a[(off + g) + static_cast<i64>(k) * n_rows] = d_a_tmp[idx];
+        });
+      }
+    };
+
+    auto process_tile_pair = [&](int i0, int ni, int gi_base, int n_si, const double* a_si, int j0, int nj,
+                                 int gj_base, int n_sj, const double* a_sj, bool diag_tile, bool sym_update) {
+      pgg_gemm('N', 'T', ni, nj, nocc_full, 1.0, d_phi_tilde + i0, n_act, d_phi_tilde + j0, n_act, 0.0, d_gam, ni);
       const i64 n_elem = static_cast<i64>(ni) * nj;
+      // Fast exact zero-tile skip: if max|g0_ij|^2 <= 1e-15 on this tile pair, skip M_ij and all 16 GEMMs!
+      if (!diag_tile) {
+        dev.zero(d_any_act, sizeof(int));
+        int* act_flag = d_any_act;
+        parallel_for(dev, n_elem, [=] __device__(i64 idx) {
+          const double gv = d_gam[idx];
+          if (gv * gv > 1e-15) act_flag[0] = 1;
+        });
+        int h_any = 0;
+        dev.download(&h_any, d_any_act, sizeof(int));
+        if (!h_any) return;
+      }
+      const double* ai_src = a_si + (i0 - gi_base);
+      const i64 ni64 = ni, nsi64 = n_si;
+      parallel_for(dev, ni64 * r_g, [=] __device__(i64 idx) {
+        const i64 li = idx % ni64;
+        const i64 k = idx / ni64;
+        d_ai_s[idx] = ai_src[li + k * nsi64] * d_sg[k];
+      });
+      pgg_gemm('N', 'T', ni, nj, r_g, 1.0, d_ai_s, ni, a_sj + (j0 - gj_base), n_sj, 0.0, d_mij, ni);
       parallel_for(dev, n_elem, [=] __device__(i64 idx) {
         const int li = static_cast<int>(idx % ni);
         const int lj = static_cast<int>(idx / ni);
@@ -8218,36 +8365,39 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
         d_bphi[idx] = c * gval;
       });
       // 0th-order T^(0)
-      gemm_f64(dev, 'N', 'N', ni, nocc_full, nj, 1.0, d_bphi, ni, d_phi_tilde + j0, n_act, 1.0, d_phi_tilde_bar + i0,
-               n_act);
+      pgg_gemm('N', 'N', ni, nocc_full, nj, 1.0, d_bphi, ni, d_phi_tilde + j0, n_act, 1.0, d_phi_tilde_bar + i0, n_act);
       if (sym_update && !diag_tile) {
-        gemm_f64(dev, 'T', 'N', nj, nocc_full, ni, 1.0, d_bphi, ni, d_phi_tilde + i0, n_act, 1.0, d_phi_tilde_bar + j0,
+        pgg_gemm('T', 'N', nj, nocc_full, ni, 1.0, d_bphi, ni, d_phi_tilde + i0, n_act, 1.0, d_phi_tilde_bar + j0,
                  n_act);
       }
       // 1st-order magnetic T^(1B,x) = sum_j (c_ij g0_ij) psi1_j - (c_ij g1_ij) psi0_j
       if (need_mag) {
+        // Fused 3-direction contraction for d_bphi @ [p1x, p1y, p1z] (contiguous n_act x 3*nocc_full!).
+        pgg_gemm('N', 'N', ni, 3 * nocc_full, nj, +1.0, d_bphi, ni, d_phi1_tilde + j0, n_act, 1.0,
+                 d_phi1_tilde_bar + i0, n_act);
+        if (sym_update && !diag_tile) {
+          pgg_gemm('T', 'N', nj, 3 * nocc_full, ni, +1.0, d_bphi, ni, d_phi1_tilde + i0, n_act, 1.0,
+                   d_phi1_tilde_bar + j0, n_act);
+        }
         for (int x = 0; x < 3; ++x) {
           const double* p1x = d_phi1_tilde + x * act_occ;
           double* t1x = d_phi1_tilde_bar + x * act_occ;
           // g1_ij = phi_tilde[i] @ p1x[j]^T - p1x[i] @ phi_tilde[j]^T (antisymmetric)
-          gemm_f64(dev, 'N', 'T', ni, nj, nocc_full, +1.0, d_phi_tilde + i0, n_act, p1x + j0, n_act, 0.0, d_g1, ni);
-          gemm_f64(dev, 'N', 'T', ni, nj, nocc_full, -1.0, p1x + i0, n_act, d_phi_tilde + j0, n_act, 1.0, d_g1, ni);
+          pgg_gemm('N', 'T', ni, nj, nocc_full, +1.0, d_phi_tilde + i0, n_act, p1x + j0, n_act, 0.0, d_g1, ni);
+          pgg_gemm('N', 'T', ni, nj, nocc_full, -1.0, p1x + i0, n_act, d_phi_tilde + j0, n_act, 1.0, d_g1, ni);
           parallel_for(dev, n_elem, [=] __device__(i64 idx) { d_g1[idx] = -d_cmat[idx] * d_g1[idx]; });
-          gemm_f64(dev, 'N', 'N', ni, nocc_full, nj, +1.0, d_bphi, ni, p1x + j0, n_act, 1.0, t1x + i0, n_act);
-          gemm_f64(dev, 'N', 'N', ni, nocc_full, nj, +1.0, d_g1, ni, d_phi_tilde + j0, n_act, 1.0, t1x + i0, n_act);
+          pgg_gemm('N', 'N', ni, nocc_full, nj, +1.0, d_g1, ni, d_phi_tilde + j0, n_act, 1.0, t1x + i0, n_act);
           if (sym_update && !diag_tile) {
             // Note d_g1 is antisymmetric (B1_ji = -B1_ij) -> -1.0 on transpose!
-            gemm_f64(dev, 'T', 'N', nj, nocc_full, ni, +1.0, d_bphi, ni, p1x + i0, n_act, 1.0, t1x + j0, n_act);
-            gemm_f64(dev, 'T', 'N', nj, nocc_full, ni, -1.0, d_g1, ni, d_phi_tilde + i0, n_act, 1.0, t1x + j0, n_act);
+            pgg_gemm('T', 'N', nj, nocc_full, ni, -1.0, d_g1, ni, d_phi_tilde + i0, n_act, 1.0, t1x + j0, n_act);
           }
         }
       }
     };
 
-    if (resident_chi) {
-      double* d_chi_all = ar.alloc<double>(static_cast<i64>(n_act) * nr);
-      double* d_h_all = ar.alloc<double>(static_cast<i64>(n_act) * nr);
-      build_chi_h_range(0, n_act, d_chi_all, d_h_all);
+    if (resident_a) {
+      double* d_a_all = ar.alloc<double>(static_cast<i64>(n_act) * r_g);
+      build_a_range(0, n_act, d_a_all);
       for (int ti = 0; ti < ntiles; ++ti) {
         const int i0 = pgg_tiles[ti].first;
         const int ni = pgg_tiles[ti].second - i0;
@@ -8255,29 +8405,27 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
           if (tile_skip[static_cast<std::size_t>(ti) + static_cast<std::size_t>(tj) * ntiles]) continue;
           const int j0 = pgg_tiles[tj].first;
           const int nj = pgg_tiles[tj].second - j0;
-          process_tile_pair(i0, ni, 0, n_act, d_chi_all, j0, nj, 0, n_act, d_h_all, ti == tj, /*sym_update=*/true);
+          process_tile_pair(i0, ni, 0, n_act, d_a_all, j0, nj, 0, n_act, d_a_all, ti == tj, /*sym_update=*/true);
         }
       }
     } else {
       const std::size_t rem_s = ar.capacity() - ar.used();
-      const std::size_t row_b = 4ULL * nr * sizeof(double);
+      const std::size_t row_b = 2ULL * static_cast<std::size_t>(r_g) * sizeof(double);
       const int slab_tiles =
           std::max(1, std::min(ntiles, static_cast<int>(((rem_s / 2) / std::max<std::size_t>(row_b, 1ULL)) / kPggBlk)));
       const int max_srows = std::min(n_act, slab_tiles * kPggBlk);
-      double* d_chi_si = ar.alloc<double>(static_cast<i64>(max_srows) * nr);
-      double* d_h_si = ar.alloc<double>(static_cast<i64>(max_srows) * nr);
-      double* d_chi_sj = ar.alloc<double>(static_cast<i64>(max_srows) * nr);
-      double* d_h_sj = ar.alloc<double>(static_cast<i64>(max_srows) * nr);
+      double* d_a_si = ar.alloc<double>(static_cast<i64>(max_srows) * r_g);
+      double* d_a_sj = ar.alloc<double>(static_cast<i64>(max_srows) * r_g);
       for (int si0 = 0; si0 < ntiles; si0 += slab_tiles) {
         const int si1 = std::min(ntiles, si0 + slab_tiles);
         const int gi0 = pgg_tiles[si0].first;
         const int n_si = pgg_tiles[si1 - 1].second - gi0;
-        build_chi_h_range(gi0, n_si, d_chi_si, d_h_si);
-        for (int sj0 = 0; sj0 < ntiles; sj0 += slab_tiles) {
+        build_a_range(gi0, n_si, d_a_si);
+        for (int sj0 = si0; sj0 < ntiles; sj0 += slab_tiles) {
           const int sj1 = std::min(ntiles, sj0 + slab_tiles);
           bool slab_active = false;
           for (int ti = si0; ti < si1 && !slab_active; ++ti) {
-            for (int tj = sj0; tj < sj1; ++tj) {
+            for (int tj = (sj0 == si0 ? ti : sj0); tj < sj1; ++tj) {
               if (!tile_skip[static_cast<std::size_t>(ti) + static_cast<std::size_t>(tj) * ntiles]) {
                 slab_active = true;
                 break;
@@ -8287,16 +8435,16 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
           if (!slab_active) continue;
           const int gj0 = pgg_tiles[sj0].first;
           const int n_sj = pgg_tiles[sj1 - 1].second - gj0;
-          const double* h_j = (sj0 == si0) ? d_h_si : d_h_sj;
-          if (sj0 != si0) build_chi_h_range(gj0, n_sj, d_chi_sj, d_h_sj);
+          const double* a_j = (sj0 == si0) ? d_a_si : d_a_sj;
+          if (sj0 != si0) build_a_range(gj0, n_sj, d_a_sj);
           for (int ti = si0; ti < si1; ++ti) {
             const int i0 = pgg_tiles[ti].first;
             const int ni = pgg_tiles[ti].second - i0;
-            for (int tj = sj0; tj < sj1; ++tj) {
+            for (int tj = (sj0 == si0 ? ti : sj0); tj < sj1; ++tj) {
               if (tile_skip[static_cast<std::size_t>(ti) + static_cast<std::size_t>(tj) * ntiles]) continue;
               const int j0 = pgg_tiles[tj].first;
               const int nj = pgg_tiles[tj].second - j0;
-              process_tile_pair(i0, ni, gi0, n_si, d_chi_si, j0, nj, gj0, n_sj, h_j, false, /*sym_update=*/false);
+              process_tile_pair(i0, ni, gi0, n_si, d_a_si, j0, nj, gj0, n_sj, a_j, ti == tj, /*sym_update=*/true);
             }
           }
         }

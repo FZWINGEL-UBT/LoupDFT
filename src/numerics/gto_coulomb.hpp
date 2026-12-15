@@ -61,9 +61,12 @@ void coulomb_3c(Device& dev, const Shell* shells, const double* exps, const doub
 // Optional ordinary integral output: full Cartesian stride, lower shell pairs,
 // same c0. The order used for the raised integrals also integrates the scalar.
 constexpr i64 cart_pairs(i64 nc) { return nc * (nc + 1) / 2; }
+// Optional pair_off / pair_stride slice the packed lower-triangular orbital-pair axis to a contiguous
+// column-shell chunk [pair_off, pair_off + pair_stride) for bounded-VRAM AO-pair-blocked GIAO streaming.
 void coulomb_3c_r(Device& dev, const Shell* shells, const double* exps, const double* coefs, const double* rys,
                   const Triple* triples, int ntriples, double* out, int nc, int c0, i64 component_stride,
-                  int nsmall, double omega, bool compact, double* scalar = nullptr, ProductCache cache = {});
+                  int nsmall, double omega, bool compact, double* scalar = nullptr, ProductCache cache = {},
+                  i64 pair_off = 0, i64 pair_stride = 0);
 
 // Nuclear derivatives of the same integrals by differentiating the Gaussians,
 //   d/dA_x (ia ib|ic) = 2 alpha (ia+1_x ib|ic) - a_x (ia-1_x ib|ic),

@@ -27,19 +27,23 @@ struct Api {
   using heevd_t = void (*)(const char*, const char*, const I*, z64*, const I*, double*, z64*, const I*, double*,
                            const I*, I*, const I*, I*, std::size_t, std::size_t);
   using dpotrf_t = void (*)(const char*, const I*, double*, const I*, I*, std::size_t);
+  using dpstrf_t = void (*)(const char*, const I*, double*, const I*, I*, I*, const double*, double*, I*, std::size_t);
   using zpotrf_t = void (*)(const char*, const I*, z64*, const I*, I*, std::size_t);
   using dtrtri_t = void (*)(const char*, const char*, const I*, double*, const I*, I*, std::size_t, std::size_t);
   using ztrtri_t = void (*)(const char*, const char*, const I*, z64*, const I*, I*, std::size_t, std::size_t);
   using dgeqrf_t = void (*)(const I*, const I*, double*, const I*, double*, double*, const I*, I*);
+  using dorgqr_t = void (*)(const I*, const I*, const I*, double*, const I*, const double*, double*, const I*, I*);
   using zgeqrf_t = void (*)(const I*, const I*, z64*, const I*, z64*, z64*, const I*, I*);
   syevd_t dsyevd = nullptr;
   ssyevd_t ssyevd = nullptr;  // optional FP32 symmetric eigensolver
   heevd_t zheevd = nullptr;
   dpotrf_t dpotrf = nullptr;
+  dpstrf_t dpstrf = nullptr;  // optional complete-pivoted PSD Cholesky (Higham, 1990; Lucas, LAPACK WN 161)
   zpotrf_t zpotrf = nullptr;
   dtrtri_t dtrtri = nullptr;
   ztrtri_t ztrtri = nullptr;
   dgeqrf_t dgeqrf = nullptr;  // optional (geqrf has a portable fallback)
+  dorgqr_t dorgqr = nullptr;  // optional explicit Q factor for thin QR
   zgeqrf_t zgeqrf = nullptr;
   bool complete() const { return dsyevd && zheevd && dpotrf && zpotrf && dtrtri && ztrtri; }
 };
@@ -79,7 +83,9 @@ bool bind(void* h, Api<I>& api, const std::vector<std::pair<std::string, std::st
     api.ztrtri = reinterpret_cast<typename Api<I>::ztrtri_t>(symbol(h, pre + "ztrtri" + post));
     if (api.complete()) {
       api.ssyevd = reinterpret_cast<typename Api<I>::ssyevd_t>(symbol(h, pre + "ssyevd" + post));
+      api.dpstrf = reinterpret_cast<typename Api<I>::dpstrf_t>(symbol(h, pre + "dpstrf" + post));
       api.dgeqrf = reinterpret_cast<typename Api<I>::dgeqrf_t>(symbol(h, pre + "dgeqrf" + post));
+      api.dorgqr = reinterpret_cast<typename Api<I>::dorgqr_t>(symbol(h, pre + "dorgqr" + post));
       api.zgeqrf = reinterpret_cast<typename Api<I>::zgeqrf_t>(symbol(h, pre + "zgeqrf" + post));
       return true;
     }
@@ -575,11 +581,135 @@ int potrf_upper(int n, double* a) {
   return rc;
 }
 
+bool has_pstrf() {
+  State& s = ready();
+  if (!s.handle) return false;
+  return s.ilp64 ? (s.ilp.dpstrf != nullptr) : (s.lp.dpstrf != nullptr);
+}
+
+int pstrf_lower(int n, double* a, int* piv_out, int& rank, double tol) {
+  rank = 0;
+  if (n <= 0) return 0;
+  State& s = ready();
+  if (!s.handle) return -1;
+  if (s.ilp64 ? !s.ilp.dpstrf : !s.lp.dpstrf) return -1;
+  int want = s.threads;
+#if defined(_OPENMP)
+  if (n >= 256) want = std::max(want, std::min(16, omp_get_max_threads()));
+#endif
+  int prev = -1;
+  if (s.threads_local) prev = s.threads_local(want);
+  else if (s.threads_set) {
+    prev = s.threads_get();
+    if (prev != want) s.threads_set(want);
+  }
+  std::vector<double> work(static_cast<std::size_t>(2) * static_cast<std::size_t>(n));
+  int rc = 0;
+  if (s.ilp64) {
+    const int64_t nn = n;
+    int64_t r64 = 0, info = 0;
+    std::vector<int64_t> piv(static_cast<std::size_t>(n));
+    s.ilp.dpstrf("L", &nn, a, &nn, piv.data(), &r64, &tol, work.data(), &info, 1);
+    rank = static_cast<int>(r64);
+    rc = static_cast<int>(info);
+    if (rc >= 0 && piv_out) {
+      for (int i = 0; i < n; ++i) piv_out[i] = static_cast<int>(piv[static_cast<std::size_t>(i)]) - 1;
+    }
+  } else {
+    const int32_t nn = n;
+    int32_t r32 = 0, info = 0;
+    std::vector<int32_t> piv(static_cast<std::size_t>(n));
+    s.lp.dpstrf("L", &nn, a, &nn, piv.data(), &r32, &tol, work.data(), &info, 1);
+    rank = static_cast<int>(r32);
+    rc = static_cast<int>(info);
+    if (rc >= 0 && piv_out) {
+      for (int i = 0; i < n; ++i) piv_out[i] = static_cast<int>(piv[static_cast<std::size_t>(i)]) - 1;
+    }
+  }
+  if (prev >= 1) {
+    if (s.threads_local) s.threads_local(prev);
+    else if (s.threads_set && prev != want) s.threads_set(prev);
+  }
+  return rc;
+}
+
+bool has_thin_qr() {
+  State& s = ready();
+  if (!s.handle) return false;
+  return s.ilp64 ? (s.ilp.dgeqrf != nullptr && s.ilp.dorgqr != nullptr)
+                 : (s.lp.dgeqrf != nullptr && s.lp.dorgqr != nullptr);
+}
+
+template <class I>
+int run_thin_qr(const Api<I>& api, int m, int n, double* a, double* r_out) {
+  const I mm = m, nn = n, lda = m;
+  I info = 0, lwork = -1;
+  double wq1 = 0.0, wq2 = 0.0;
+  std::vector<double> tau(static_cast<std::size_t>(n));
+  api.dgeqrf(&mm, &nn, a, &lda, tau.data(), &wq1, &lwork, &info);
+  if (info != 0) return static_cast<int>(info);
+  api.dorgqr(&mm, &nn, &nn, a, &lda, tau.data(), &wq2, &lwork, &info);
+  if (info != 0) return static_cast<int>(info);
+  const I lw = std::max<I>(static_cast<I>(std::max(wq1, wq2)) + 1, std::max<I>(1, nn));
+  std::vector<double> work(static_cast<std::size_t>(lw));
+  api.dgeqrf(&mm, &nn, a, &lda, tau.data(), work.data(), &lw, &info);
+  if (info != 0) return static_cast<int>(info);
+  if (r_out) {
+    const std::size_t m64 = static_cast<std::size_t>(m);
+    const std::size_t n64 = static_cast<std::size_t>(n);
+    for (std::size_t col = 0; col < n64; ++col) {
+      for (std::size_t row = 0; row < n64; ++row) {
+        r_out[row + col * n64] = (row <= col) ? a[row + col * m64] : 0.0;
+      }
+    }
+  }
+  api.dorgqr(&mm, &nn, &nn, a, &lda, tau.data(), work.data(), &lw, &info);
+  return static_cast<int>(info);
+}
+
+int thin_qr(int m, int n, double* a, double* r_out) {
+  if (m <= 0 || n <= 0 || m < n) return (m < n) ? -2 : 0;
+  State& s = ready();
+  if (!s.handle) return -1;
+  if (s.ilp64 ? (!s.ilp.dgeqrf || !s.ilp.dorgqr) : (!s.lp.dgeqrf || !s.lp.dorgqr)) return -1;
+  int want = s.threads;
+#if defined(_OPENMP)
+  if (n >= 128) want = std::max(want, std::min(16, omp_get_max_threads()));
+#endif
+  int prev = -1;
+  if (s.threads_local) prev = s.threads_local(want);
+  else if (s.threads_set) {
+    prev = s.threads_get();
+    if (prev != want) s.threads_set(want);
+  }
+  const int rc = s.ilp64 ? run_thin_qr<int64_t>(s.ilp, m, n, a, r_out) : run_thin_qr<int32_t>(s.lp, m, n, a, r_out);
+  if (prev >= 1) {
+    if (s.threads_local) s.threads_local(prev);
+    else if (s.threads_set && prev != want) s.threads_set(prev);
+  }
+  return rc;
+}
+
 int potrf_inverse(int n, double* a, double* inv) {
   State& s = ready();
-  Threads one(s, n);
-  return s.ilp64 ? run_potrf_inverse<int64_t>(s.ilp.dpotrf, s.ilp.dtrtri, n, a, inv)
-                 : run_potrf_inverse<int32_t>(s.lp.dpotrf, s.lp.dtrtri, n, a, inv);
+  if (!s.handle) return -1;
+  int want = s.threads;
+#if defined(_OPENMP)
+  if (n >= 256) want = std::max(want, std::min(16, omp_get_max_threads()));
+#endif
+  int prev = -1;
+  if (s.threads_local) prev = s.threads_local(want);
+  else if (s.threads_set) {
+    prev = s.threads_get();
+    if (prev != want) s.threads_set(want);
+  }
+  const int rc = s.ilp64 ? run_potrf_inverse<int64_t>(s.ilp.dpotrf, s.ilp.dtrtri, n, a, inv)
+                         : run_potrf_inverse<int32_t>(s.lp.dpotrf, s.lp.dtrtri, n, a, inv);
+  if (prev >= 1) {
+    if (s.threads_local) s.threads_local(prev);
+    else if (s.threads_set && prev != want) s.threads_set(prev);
+  }
+  return rc;
 }
 
 int potrf_inverse(int n, z64* a, z64* inv) {

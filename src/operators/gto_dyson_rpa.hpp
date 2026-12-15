@@ -26,6 +26,7 @@ enum DysonFxcMode : int {
 enum MrCorrMode : int {
   kMrLegacy = 0,     // Legacy signed-sigma2 dispatch (>0: sigma^2-OS-MP2 diff, <0: R_OS(alpha*(V_hi - V_lo)), 0: none)
   kMrRingDiff = 3,   // TenXC v7.2 Design B: R_OS(V_hi) - R_OS(V_lo) reusing Pi_a, Pi_b and LR total-spin dRPA(V_lo)
+  kMrLogRpa = 4,     // TenXC v8 Log-RPA OS-MR: (1/(2 s^2)) Tr[ln(1+s*M)-s*M], s = 0.5*mr_beta, M = V^{1/2} Pi_tot V^{1/2}
 };
 
 // Unified C^inf shifted-SiLU rALDA positive-part smoother shared identically by energy (dyson_f_scalar)

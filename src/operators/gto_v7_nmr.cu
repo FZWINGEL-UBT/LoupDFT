@@ -78,6 +78,14 @@ inline void v7_gemm(Device& dev, char ta, char tb, int m, int n, int k, double a
   gemm_f64(dev, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
 }
 
+// 6-slice Ozaki-I (~1e-11-1e-12 accuracy, 21 vs 36 INT8 GEMMs -> 1.71x faster) for well-conditioned
+// 1st-order magnetic response contractions while keeping ground-state energies at full 8-slice precision.
+inline int nmr_mag_oz(Device& dev, int oz) {
+  if (oz != 0 || !ozaki_enabled(dev)) return oz;
+  if (const char* env = std::getenv("LOUPDFT_NMR_MAG_OZ"); env && *env) return std::atoi(env);
+  return 6;
+}
+
 // Split-complex real-GEMM dispatch: C = beta * C + alpha * op(A) * op(B) (where ai/bi may be nullptr when real).
 inline void v7_cgemm_split(Device& dev, char ta, char tb, int m, int n, int k, double alpha, const double* ar,
                            const double* ai, int lda, const double* br, const double* bi, int ldb, double beta,
@@ -102,6 +110,30 @@ inline void v7_cgemm_split(Device& dev, char ta, char tb, int m, int n, int k, d
   }
 }
 
+// Split-complex strided-batched real-GEMM dispatch (for in-place PIA eo1 @ U0 with zero IPA transpose).
+inline void v7_cgemm_batched_split(Device& dev, char ta, char tb, int m, int n, int k, double alpha, const double* ar,
+                                   const double* ai, int lda, i64 stride_a, const double* br, const double* bi, int ldb,
+                                   i64 stride_b, double beta, double* cr, double* ci, int ldc, i64 stride_c,
+                                   int batch) {
+  if (m <= 0 || n <= 0 || k <= 0 || batch <= 0) return;
+  gemm_batched(dev, ta, tb, m, n, k, alpha, ar, lda, stride_a, br, ldb, stride_b, beta, cr, ldc, stride_c, batch);
+  if (ai && bi) {
+    gemm_batched(dev, ta, tb, m, n, k, -alpha, ai, lda, stride_a, bi, ldb, stride_b, 1.0, cr, ldc, stride_c, batch);
+  }
+  if (ci) {
+    if (ai && bi) {
+      gemm_batched(dev, ta, tb, m, n, k, alpha, ar, lda, stride_a, bi, ldb, stride_b, beta, ci, ldc, stride_c, batch);
+      gemm_batched(dev, ta, tb, m, n, k, alpha, ai, lda, stride_a, br, ldb, stride_b, 1.0, ci, ldc, stride_c, batch);
+    } else if (ai) {
+      gemm_batched(dev, ta, tb, m, n, k, alpha, ai, lda, stride_a, br, ldb, stride_b, beta, ci, ldc, stride_c, batch);
+    } else if (bi) {
+      gemm_batched(dev, ta, tb, m, n, k, alpha, ar, lda, stride_a, bi, ldb, stride_b, beta, ci, ldc, stride_c, batch);
+    } else if (beta == 0.0) {
+      dev.zero(ci, static_cast<std::size_t>(stride_c) * batch * sizeof(double));
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Basic matrix & tensor utilities
 // ---------------------------------------------------------------------------
@@ -119,17 +151,81 @@ inline void sym_eigh(Device& dev, int n, double* d_a, double* d_w, std::vector<d
     }
   });
   h_w.resize(static_cast<std::size_t>(n));
-  if (host_lapack::available() && n <= 2048) {
+  const int cpu_max_n = ozaki_enabled(dev) ? 6144 : 2048;
+  if (host_lapack::available() && n <= cpu_max_n) {
     std::vector<double> h_a(static_cast<std::size_t>(nn));
     dev.download(h_a.data(), d_a, h_a.size() * sizeof(double));
-    const int info = host_lapack::syevd(n, h_a.data(), h_w.data());
-    LDFT_REQUIRE(info == 0, "gto_v7_nmr: host_lapack::syevd failed with info " << info);
+    const int info = host_lapack::syevd_batch(n, 1, h_a.data(), nn, h_w.data(), n);
+    LDFT_REQUIRE(info == 0, "gto_v7_nmr: host_lapack::syevd_batch failed with info " << info);
     dev.upload(d_a, h_a.data(), h_a.size() * sizeof(double));
     dev.upload(d_w, h_w.data(), h_w.size() * sizeof(double));
   } else {
     dense_solver::syevd_real(dev, d_a, n, d_w);
     dev.download(h_w.data(), d_w, h_w.size() * sizeof(double));
   }
+}
+
+// Complete-pivoted Cholesky factorization Pi0 = L L^T (L is n x r_out, column-major) via LAPACK dpstrf
+// (Higham, 1990; Lucas, LAPACK WN 161). Handles rank-deficient PSD Pi0 cleanly without inversion and is
+// ~4x faster than CPU dsyevd. Returns false when dpstrf is unavailable or n exceeds host cap.
+inline bool factor_psd_pivchol(Device& dev, int n, const double* d_pi0, double* d_lmat, int& r_out) {
+  const int cpu_max_n = ozaki_enabled(dev) ? 6144 : 2048;
+  if (!host_lapack::has_pstrf() || n <= 0 || n > cpu_max_n) return false;
+  const i64 n64 = n;
+  const i64 nn = n64 * n64;
+  std::vector<double> h_a(static_cast<std::size_t>(nn));
+  dev.download(h_a.data(), d_pi0, h_a.size() * sizeof(double));
+  double dmax = 0.0;
+  for (int i = 0; i < n; ++i) {
+    const double d = h_a[static_cast<std::size_t>(i) + static_cast<std::size_t>(i) * n];
+    if (d > dmax) dmax = d;
+    for (int j = i + 1; j < n; ++j) {
+      const double s = 0.5 * (h_a[static_cast<std::size_t>(i) + static_cast<std::size_t>(j) * n] +
+                              h_a[static_cast<std::size_t>(j) + static_cast<std::size_t>(i) * n]);
+      h_a[static_cast<std::size_t>(i) + static_cast<std::size_t>(j) * n] = s;
+      h_a[static_cast<std::size_t>(j) + static_cast<std::size_t>(i) * n] = s;
+    }
+  }
+  const double tol = 1.0e-14 * std::max(dmax, 1.0);
+  std::vector<int> h_piv(static_cast<std::size_t>(n), 0);
+  int rank = 0;
+  const int rc = host_lapack::pstrf_lower(n, h_a.data(), h_piv.data(), rank, tol);
+  if (rc < 0 || rank < 0 || rank > n) return false;
+  r_out = rank;
+  if (rank == 0) return true;
+  std::vector<double> h_l(static_cast<std::size_t>(n64) * static_cast<std::size_t>(rank), 0.0);
+  for (int col = 0; col < rank; ++col) {
+    const double* src_col = h_a.data() + static_cast<std::size_t>(col) * n;
+    double* dst_col = h_l.data() + static_cast<std::size_t>(col) * n;
+    for (int row = col; row < n; ++row) {
+      dst_col[h_piv[static_cast<std::size_t>(row)]] = src_col[row];
+    }
+  }
+  dev.upload(d_lmat, h_l.data(), h_l.size() * sizeof(double));
+  return true;
+}
+
+__global__ LDFT_HIP_BOUNDS(256) void dot_prod_kernel(i64 n, const double* __restrict__ a,
+                                                     const double* __restrict__ b, double* __restrict__ out) {
+  __shared__ double sm[256];
+  double acc = 0.0;
+  for (i64 idx = threadIdx.x; idx < n; idx += blockDim.x) acc += a[idx] * b[idx];
+  sm[threadIdx.x] = acc;
+  __syncthreads();
+  for (int s = 128; s > 0; s >>= 1) {
+    if (threadIdx.x < s) sm[threadIdx.x] += sm[threadIdx.x + s];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) out[0] = sm[0];
+}
+
+inline double dot_prod(Device& dev, i64 n, const double* d_a, const double* d_b, double* d_acc) {
+  if (n <= 0) return 0.0;
+  dot_prod_kernel<<<1, 256, 0, dev.stream()>>>(n, d_a, d_b, d_acc);
+  LDFT_CUDA(gpuGetLastError());
+  double val = 0.0;
+  dev.download(&val, d_acc, sizeof(double));
+  return val;
 }
 
 __global__ LDFT_HIP_BOUNDS(256) void trace_prod_kernel(int n, const double* __restrict__ a,
@@ -877,6 +973,7 @@ struct NearDd2Plan {
   int s_hi = 0;
   int ns = 0;
   double max_x_s = 0.0;
+  std::vector<double> h_eig_s;
   int n_act_R = 0;
   int* d_act_R = nullptr;
   int l_hi = 0;
@@ -923,6 +1020,7 @@ inline void build_near_dd2_plan(Device& dev, int r_cur, const std::vector<double
     plan.ns = s_hi - s_lo;
     plan.max_x_s =
         std::max(std::fabs(h_eig[static_cast<std::size_t>(s_lo)]), std::fabs(h_eig[static_cast<std::size_t>(s_hi - 1)]));
+    plan.h_eig_s.assign(h_eig.begin() + s_lo, h_eig.begin() + s_hi);
   }
 
   // For mode 2, identify pure left zero-branch cluster L = [0, l_hi) with x <= -2.02*kDysonSmoothShift,
@@ -1042,7 +1140,8 @@ inline void apply_near_dd2(Device& dev, int r_cur, bool is_mode2, const NearDd2P
   const bool need_L_notL = use_L && (plan.n_act_notL > 0);
   const bool need_residual = (plan.npairs > 0) && (plan.n_act_all > 0);
 
-  // 1) Exact 9-GEMM polynomial contraction for all (p, q, t) in S^3 (error < 5e-18).
+  // 1) Exact 9-GEMM polynomial contraction for all (p, q, t) in S^3 (error < 5e-18), with exact
+  //    inner-dimension pruning dropping modes with |x_t|^j < 1e-17 (collapses j >= 3 GEMMs by 5-20x).
   if (plan.ns >= 16) {
     const int s_lo = plan.s_lo;
     const int ns = plan.ns;
@@ -1052,16 +1151,41 @@ inline void apply_near_dd2(Device& dev, int r_cur, bool is_mode2, const NearDd2P
     for (int j = 0; j <= 8; ++j) {
       if (j > 0) xp_pow_max *= plan.max_x_s;
       if (j > 0 && xp_pow_max < 1.0e-18) break;
-      parallel_for(dev, ns64 * ns64, [=] __device__(i64 idx) {
-        const i64 p = idx % ns64;
-        const i64 q = idx / ns64;
-        double pw = 1.0;
-        const double xq = d_lam[s_lo + q];
-        for (int e = 0; e < j; ++e) pw *= xq;
-        d_r2[idx] = d_r1[(s_lo + p) + (s_lo + q) * r64] * pw;
-      });
-      v7_gemm(dev, 'N', 'N', ns, ns, ns, 1.0, d_r2, ns, d_c0t + s_lo + static_cast<i64>(s_lo) * r64, r_cur, 0.0, d_r3,
-              ns, oz);
+      int z_lo = 0, z_hi = 0;
+      if (j >= 1 && static_cast<int>(plan.h_eig_s.size()) == ns) {
+        const double x_cut = std::pow(1.0e-17, 1.0 / static_cast<double>(j));
+        while (z_lo < ns && plan.h_eig_s[static_cast<std::size_t>(z_lo)] <= -x_cut) ++z_lo;
+        z_hi = z_lo;
+        while (z_hi < ns && plan.h_eig_s[static_cast<std::size_t>(z_hi)] < x_cut) ++z_hi;
+      }
+      const int k_act = z_lo + (ns - z_hi);
+      if (k_act == 0) continue;
+      if (j >= 1 && k_act <= ns / 2) {
+        const i64 ka64 = k_act;
+        double* d_c0_sub = d_r2 + ns64 * ka64;
+        parallel_for(dev, ns64 * ka64, [=] __device__(i64 idx) {
+          const i64 p = idx % ns64;
+          const i64 c = idx / ns64;
+          const i64 t_loc = (c < z_lo) ? c : (z_hi + (c - z_lo));
+          const double xt = d_lam[s_lo + t_loc];
+          double pw = xt;
+          for (int e = 1; e < j; ++e) pw *= xt;
+          d_r2[idx] = d_r1[(s_lo + p) + (s_lo + t_loc) * r64] * pw;
+          d_c0_sub[c + p * ka64] = d_c0t[(s_lo + t_loc) + (s_lo + p) * r64];
+        });
+        v7_gemm(dev, 'N', 'N', ns, ns, k_act, 1.0, d_r2, ns, d_c0_sub, k_act, 0.0, d_r3, ns, oz);
+      } else {
+        parallel_for(dev, ns64 * ns64, [=] __device__(i64 idx) {
+          const i64 p = idx % ns64;
+          const i64 q = idx / ns64;
+          double pw = 1.0;
+          const double xq = d_lam[s_lo + q];
+          for (int e = 0; e < j; ++e) pw *= xq;
+          d_r2[idx] = d_r1[(s_lo + p) + (s_lo + q) * r64] * pw;
+        });
+        v7_gemm(dev, 'N', 'N', ns, ns, ns, 1.0, d_r2, ns, d_c0t + s_lo + static_cast<i64>(s_lo) * r64, r_cur, 0.0, d_r3,
+                ns, oz);
+      }
       parallel_for(dev, ns64 * ns64, [=] __device__(i64 idx) {
         const i64 p = idx % ns64;
         const i64 q = idx / ns64;
@@ -1113,7 +1237,9 @@ inline void apply_near_dd2(Device& dev, int r_cur, bool is_mode2, const NearDd2P
             oz);
   }
 
-  // 3) Fast 1-thread-per-pair contraction for (p, q) in S x S and t in R (uses precomputed f(x_t) & d_dd1).
+  // 3) Fast 1-thread-per-pair contraction for (p, q) in S x S and t in R using precomputed f(x) & d_dd1[P, Q].
+  //    Exploits d_r1^T = -d_r1, d_c0t^T = +d_c0t for coalesced reads and 5-FLOP divided-difference reuse of
+  //    d1_pq = d_dd1[P, Q] across all separated t (eliminates ~99.99% of r_sh_jet7 calls, exact < 1e-14).
   if (need_scalar_R) {
     const int s_lo = plan.s_lo;
     const int ns = plan.ns;
@@ -1131,19 +1257,39 @@ inline void apply_near_dd2(Device& dev, int r_cur, bool is_mode2, const NearDd2P
       if (d_bnd[P + Q * r64] + d_bnd[Q + P * r64] <= 1.0e-28) return;
       const double xp = d_lam[P];
       const double xq = d_lam[Q];
+      const double fp = d_fval[P];
       const double fq = d_fval[Q];
       const double d1_pq = d_dd1[P + Q * r64];
+      const double* r1_colP = d_r1 + P * r64;
+      const double* r1_colQ = d_r1 + Q * r64;
+      const double* c0_colP = d_c0t + P * r64;
+      const double* c0_colQ = d_c0t + Q * r64;
       double acc = 0.0;
       for (int k = 0; k < n_act_R; ++k) {
         const i64 t = d_act_R[k];
-        const double term = d_r1[P + t * r64] * d_c0t[t + Q * r64] + d_c0t[P + t * r64] * d_r1[t + Q * r64];
+        const double term = c0_colP[t] * r1_colQ[t] - r1_colP[t] * c0_colQ[t];
         if (term == 0.0) continue;
         const double xt = d_lam[t];
         double w2;
-        if (xt > 0.03 || (is_mode2 && xt < -0.03)) {
-          w2 = ((d_fval[t] - fq) / (xt - xq) - d1_pq) / (xt - xp);
+        if (is_mode2 && xt < xp) {
+          const double dpx = xp - xt;
+          if (dpx > 1.0e-2 * sh_interval_scale(xt, xp)) {
+            w2 = (d1_pq - (fp - d_fval[t]) / dpx) / (xq - xt);
+          } else if (xq - xt > 1.0e-2 * sh_interval_scale(xt, xq)) {
+            w2 = (d1_pq - r_sh_dd1(xt, xp)) / (xq - xt);
+          } else {
+            w2 = r_sh_dd2(xp, xt, xq);
+          }
         } else {
-          w2 = is_mode2 ? r_sh_dd2(xp, xt, xq) : h_dd2(xp, xt, xq);
+          const double dqx = xt - xq;
+          const double thr_r = 1.0e-2 * (xq > 1.0 ? xq : 1.0);
+          if (dqx > thr_r) {
+            w2 = ((d_fval[t] - fq) / dqx - d1_pq) / (xt - xp);
+          } else if (xt - xp > 1.0e-2 * (xp > 1.0 ? xp : 1.0)) {
+            w2 = ((is_mode2 ? r_sh_dd1(xq, xt) : h_dd1(xq, xt)) - d1_pq) / (xt - xp);
+          } else {
+            w2 = is_mode2 ? r_sh_dd2(xp, xt, xq) : h_dd2(xp, xt, xq);
+          }
         }
         acc += w2 * term;
       }
@@ -1168,17 +1314,22 @@ inline void apply_near_dd2(Device& dev, int r_cur, bool is_mode2, const NearDd2P
       const double xq = d_lam[Q];
       const double fq = d_fval[Q];
       const double d1_pq = d_dd1[P + Q * r64];
-      const double thr_p = 0.03 * fmax(fabs(xp), 1.0);
-      const double thr_q = 0.03 * fmax(fabs(xq), 1.0);
+      const double* r1_colP = d_r1 + P * r64;
+      const double* r1_colQ = d_r1 + Q * r64;
+      const double* c0_colP = d_c0t + P * r64;
+      const double* c0_colQ = d_c0t + Q * r64;
       double acc = 0.0;
       for (int k = 0; k < n_act_notL; ++k) {
         const i64 t = d_act_notL[k];
-        const double term = d_r1[P + t * r64] * d_c0t[t + Q * r64] + d_c0t[P + t * r64] * d_r1[t + Q * r64];
+        const double term = c0_colP[t] * r1_colQ[t] - r1_colP[t] * c0_colQ[t];
         if (term == 0.0) continue;
         const double xt = d_lam[t];
+        const double dqx = xt - xq;
         double w2;
-        if (fabs(xt - xp) > thr_p && fabs(xt - xq) > thr_q) {
-          w2 = ((d_fval[t] - fq) / (xt - xq) - d1_pq) / (xt - xp);
+        if (dqx > 1.0e-2 * sh_interval_scale(xq, xt)) {
+          w2 = ((d_fval[t] - fq) / dqx - d1_pq) / (xt - xp);
+        } else if (xt - xp > 1.0e-2 * sh_interval_scale(xp, xt)) {
+          w2 = (r_sh_dd1(xq, xt) - d1_pq) / (xt - xp);
         } else {
           w2 = r_sh_dd2(xp, xt, xq);
         }
@@ -1319,13 +1470,15 @@ LDFT_HD inline Cplx cexp_dd2(double ap, double ar, double aq, Cplx beta) {
   return cmul(cmul(cmul(beta, beta), cexp(cscale(beta, a1))), psi);
 }
 
-// Block-per-pair kernel for near-degenerate pairs (p < q) in Part B exp_frechet_1_and_2:
+// Block-per-pair kernel for near-degenerate pairs (p < q, |beta|*|ap - aq| <= 1e-2) in Part B exp_frechet_1_and_2:
 //   dp1[p, q] += sum_r cexp_dd2(a[p], a[r], a[q], beta) * (f1[p, r] * q0[r, q] + q0[p, r] * f1[r, q])
-// where f1 is real antisymmetric col-major and q0 = (q0_r, q0_i) is complex symmetric col-major.
+// Uses precomputed 1st divided differences d_d1[r, q] for separated r (4 FLOPs, exact < 1e-14) and a 6-term
+// elementary-symmetric Taylor expansion around (ap + ar + aq)/3 for clustered r (0 exp/sin/cos calls, < 5e-14).
 __global__ LDFT_HIP_BOUNDS(256) void exp_dd2_near_kernel(
-    int npairs, const int* __restrict__ p_list, const int* __restrict__ q_list, int n, Cplx beta,
-    const double* __restrict__ a, const double* __restrict__ f1_cm, const double* __restrict__ q0_r,
-    const double* __restrict__ q0_i, double* __restrict__ dp1_r, double* __restrict__ dp1_i) {
+    int npairs, const int* __restrict__ p_list, const int* __restrict__ q_list, int n, Cplx beta, double bmag,
+    const double* __restrict__ a, const double* __restrict__ d_d1_r, const double* __restrict__ d_d1_i,
+    const double* __restrict__ f1_cm, const double* __restrict__ q0_r, const double* __restrict__ q0_i,
+    double* __restrict__ dp1_r, double* __restrict__ dp1_i) {
   __shared__ double sm_r[256];
   __shared__ double sm_i[256];
   const int pid = blockIdx.x;
@@ -1335,6 +1488,10 @@ __global__ LDFT_HIP_BOUNDS(256) void exp_dd2_near_kernel(
   const i64 n64 = n;
   const double ap = a[p];
   const double aq = a[q];
+  const Cplx d1_pq = {d_d1_r[p + static_cast<i64>(q) * n64],
+                      d_d1_i ? d_d1_i[p + static_cast<i64>(q) * n64] : 0.0};
+  const Cplx ep = cexp(cscale(beta, ap));
+  const Cplx b2_ep = cmul(cmul(beta, beta), ep);
   double acc_r = 0.0;
   double acc_i = 0.0;
   for (int r = threadIdx.x; r < n; r += blockDim.x) {
@@ -1350,7 +1507,43 @@ __global__ LDFT_HIP_BOUNDS(256) void exp_dd2_near_kernel(
       ti = fpr * qrq_i + qpr_i * frq;
     }
     if (tr != 0.0 || ti != 0.0) {
-      const Cplx w2 = cexp_dd2(ap, a[r], aq, beta);
+      const double ar = a[r];
+      const double drp = ar - ap;
+      const double drq = ar - aq;
+      Cplx w2;
+      if (bmag * fabs(drp) > 2.0e-2 && bmag * fabs(drq) > 2.0e-2) {
+        const i64 rq = r + static_cast<i64>(q) * n64;
+        const double inv_drp = 1.0 / drp;
+        w2.r = (d_d1_r[rq] - d1_pq.r) * inv_drp;
+        w2.i = d_d1_i ? ((d_d1_i[rq] - d1_pq.i) * inv_drp) : 0.0;
+      } else {
+        // |beta*(a_i - a0)| <= 0.025: exact Newton symmetric polynomial Taylor of exp^[2](du, dv, dw) around a0.
+        const double a0 = (ap + ar + aq) * (1.0 / 3.0);
+        const Cplx du = cscale(beta, ap - a0);
+        const Cplx dv = cscale(beta, ar - a0);
+        const Cplx dw = cscale(beta, aq - a0);
+        const Cplx e2 = cadd(cmul(du, dv), cmul(cadd(du, dv), dw));
+        const Cplx e3 = cmul(cmul(du, dv), dw);
+        const Cplx e2_2 = cmul(e2, e2);
+        const Cplx e2_3 = cmul(e2_2, e2);
+        const Cplx e3_2 = cmul(e3, e3);
+        const Cplx e2e3 = cmul(e2, e3);
+        Cplx poly = {0.5, 0.0};
+        poly = csub(poly, cscale(e2, 1.0 / 24.0));
+        poly = cadd(poly, cscale(e3, 1.0 / 120.0));
+        poly = cadd(poly, cscale(e2_2, 1.0 / 720.0));
+        poly = csub(poly, cscale(e2e3, 1.0 / 2520.0));
+        poly = cadd(poly, cscale(csub(e3_2, e2_3), 1.0 / 40320.0));
+        const Cplx z = cscale(beta, a0 - ap);
+        Cplx ez = cadd({1.0 / 720.0, 0.0}, cscale(z, 1.0 / 5040.0));
+        ez = cadd({1.0 / 120.0, 0.0}, cmul(z, ez));
+        ez = cadd({1.0 / 24.0, 0.0}, cmul(z, ez));
+        ez = cadd({1.0 / 6.0, 0.0}, cmul(z, ez));
+        ez = cadd({0.5, 0.0}, cmul(z, ez));
+        ez = cadd({1.0, 0.0}, cmul(z, ez));
+        ez = cadd({1.0, 0.0}, cmul(z, ez));
+        w2 = cmul(cmul(b2_ep, ez), poly);
+      }
       acc_r += w2.r * tr - w2.i * ti;
       acc_i += w2.r * ti + w2.i * tr;
     }
@@ -1448,8 +1641,9 @@ inline void exp_frechet_deriv1_accum_row(Device& dev, int n, Cplx beta, bool is_
     int* d_ql = dev.arena().alloc<int>(npairs);
     dev.upload(d_pl, p_list.data(), static_cast<std::size_t>(npairs) * sizeof(int));
     dev.upload(d_ql, q_list.data(), static_cast<std::size_t>(npairs) * sizeof(int));
-    exp_dd2_near_kernel<<<npairs, 256, 0, dev.stream()>>>(npairs, d_pl, d_ql, n, beta, d_a, d_f1_cm, d_q0_r, q0i,
-                                                          d_dp1_r, is_cplx ? d_dp1_i : nullptr);
+    exp_dd2_near_kernel<<<npairs, 256, 0, dev.stream()>>>(npairs, d_pl, d_ql, n, beta, bmag, d_a, d_d1_r,
+                                                          is_cplx ? d_d1_i : nullptr, d_f1_cm, d_q0_r, q0i, d_dp1_r,
+                                                          is_cplx ? d_dp1_i : nullptr);
     LDFT_CUDA(gpuGetLastError());
   }
 
@@ -1475,11 +1669,13 @@ struct DysonAuxSolver {
   bool run_dyson = false;
   bool do_mr_ring = false;
   bool do_mr_ring_diff = false;
+  bool do_mr_log_rpa = false;
   bool is_drpa = false;
   int ralda_mode = 0;
   int oz = 0;
   double alpha_mr = 0.0;
   double c_rd = 0.0;
+  double mr_beta = 1.0;
   double dk_dvlo = 1.0;
 
   const double* d_v_lo = nullptr;
@@ -1511,6 +1707,10 @@ struct DysonAuxSolver {
   bool use_ralda0 = false;
   bool use_ralda1 = false;
   bool use_ralda2 = false;
+  bool use_uk = false;
+  int r_uk = 0;
+  double* d_uk_sub = nullptr;
+  double* d_lam_k = nullptr;
 
   double* d_y0 = nullptr;
   double* d_lam = nullptr;
@@ -1542,22 +1742,27 @@ struct DysonAuxSolver {
   std::vector<double> gl16_lam, gl16_w, gl32_lam, gl32_w;
   std::vector<double> h_eig;
 
-  bool active() const { return run_dyson || do_mr_ring || do_mr_ring_diff; }
+  bool active() const { return run_dyson || do_mr_ring || do_mr_ring_diff || do_mr_log_rpa; }
 
   void init(Device& device, const GtoDf& df_j, const double* d_co_full, int nocc_full, const double* points,
             int npoints, int naux_in, const V7NmrOpts& opts, bool do_dyson_in, bool do_mr_ring_in,
-            bool do_mr_ring_diff_in, const double* d_v_lo_in, const double* d_v_hi_in) {
+            bool do_mr_ring_diff_in, bool do_mr_log_rpa_in, const double* d_v_lo_in, const double* d_v_hi_in) {
     dev = &device;
     naux = naux_in;
     need_mag = opts.need_mag;
     run_dyson = do_dyson_in;
     do_mr_ring = do_mr_ring_in;
     do_mr_ring_diff = do_mr_ring_diff_in;
+    do_mr_log_rpa = do_mr_log_rpa_in;
     is_drpa = (opts.fxc_mode == kDysonDrpa);
     ralda_mode = opts.ralda_mode;
     oz = opts.ozaki_slices;
     alpha_mr = do_mr_ring ? (-opts.sigma2) : 0.0;
-    c_rd = do_mr_ring_diff ? opts.c_mr_os : 0.0;
+    c_rd = (do_mr_ring_diff || do_mr_log_rpa) ? opts.c_mr_os : 0.0;
+    mr_beta = do_mr_log_rpa ? opts.sigma2 : 1.0;
+    if (do_mr_log_rpa) {
+      LDFT_REQUIRE(mr_beta > 0.0, "DysonAuxSolver: kMrLogRpa requires mr_beta (opts.sigma2) > 0, got " << mr_beta);
+    }
     dk_dvlo = (nocc_full == 1) ? 0.5 : 1.0;
     d_v_lo = d_v_lo_in;
     d_v_hi = d_v_hi_in;
@@ -1621,10 +1826,61 @@ struct DysonAuxSolver {
               lk_p[idx] = uk_p[p + static_cast<i64>(d_cols[c]) * naux64] * d_sk[c];
             });
           }
+        } else if (ralda_mode == 2) {
+          // Exact algebraic U_K reduction (K = U_K diag(lam_K) U_K^T keeping BOTH +/- eigs |lam| > uk_thr * ||K||).
+          // Activated when r_uk < 0.85 * naux; preserves exact full-space M_K = -scale * Pi0 A0 Pi0 with zero
+          // off-subspace loss. Default uk_thr = 1e-6 (override via LOUPDFT_NMR_UK_THR, 0 disables).
+          double uk_thr = 1.0e-6;
+          if (const char* env_thr = std::getenv("LOUPDFT_NMR_UK_THR"); env_thr && *env_thr) {
+            uk_thr = std::atof(env_thr);
+          }
+          if (uk_thr > 0.0 && naux >= 64 && host_lapack::has_thin_qr()) {
+            std::vector<double> h_uk_cols;
+            std::vector<double> h_uk_vals;
+            {
+              ArenaScope sc_uk(ar);
+              double* d_ke = ar.alloc<double>(nn);
+              double* d_kw = ar.alloc<double>(naux);
+              device.copy(d_ke, d_k_aux, static_cast<std::size_t>(nn) * sizeof(double));
+              std::vector<double> h_kw;
+              sym_eigh(device, naux, d_ke, d_kw, h_kw);
+              double knorm = 0.0;
+              for (double v : h_kw) knorm = std::max(knorm, std::fabs(v));
+              const double cut = uk_thr * knorm;
+              std::vector<int> keep_cols;
+              keep_cols.reserve(static_cast<std::size_t>(naux));
+              h_uk_vals.reserve(static_cast<std::size_t>(naux));
+              for (int p = 0; p < naux; ++p) {
+                if (std::fabs(h_kw[static_cast<std::size_t>(p)]) > cut) {
+                  keep_cols.push_back(p);
+                  h_uk_vals.push_back(h_kw[static_cast<std::size_t>(p)]);
+                }
+              }
+              const int rk = static_cast<int>(keep_cols.size());
+              if (rk > 0 && rk < static_cast<int>(0.85 * naux)) {
+                use_uk = true;
+                r_uk = rk;
+                std::vector<double> h_ke(static_cast<std::size_t>(nn));
+                device.download(h_ke.data(), d_ke, h_ke.size() * sizeof(double));
+                h_uk_cols.resize(static_cast<std::size_t>(naux64) * static_cast<std::size_t>(rk));
+                for (int c = 0; c < rk; ++c) {
+                  const double* src = h_ke.data() + static_cast<std::size_t>(keep_cols[static_cast<std::size_t>(c)]) * naux;
+                  double* dst = h_uk_cols.data() + static_cast<std::size_t>(c) * naux;
+                  std::memcpy(dst, src, static_cast<std::size_t>(naux) * sizeof(double));
+                }
+              }
+            }
+            if (use_uk) {
+              d_uk_sub = ar.alloc<double>(naux64 * r_uk);
+              d_lam_k = ar.alloc<double>(r_uk);
+              device.upload(d_uk_sub, h_uk_cols.data(), h_uk_cols.size() * sizeof(double));
+              device.upload(d_lam_k, h_uk_vals.data(), h_uk_vals.size() * sizeof(double));
+            }
+          }
         }
       }
     }
-    if (!run_dyson && !do_mr_ring && !do_mr_ring_diff) return;
+    if (!run_dyson && !do_mr_ring && !do_mr_ring_diff && !do_mr_log_rpa) return;
 
     auto build_psd_sqrt = [&](const double* d_src, double* d_dst) {
       ArenaScope sc_sq(ar);
@@ -1651,7 +1907,7 @@ struct DysonAuxSolver {
       const double* vl = d_v_lo;
       parallel_for(device, nn, [=] __device__(i64 idx) { d_diff[idx] = vh[idx] - vl[idx]; });
       build_psd_sqrt(d_diff, d_vmr_half);
-    } else if (do_mr_ring_diff) {
+    } else if (do_mr_ring_diff || do_mr_log_rpa) {
       d_vhi_half = ar.alloc<double>(nn);
       build_psd_sqrt(d_v_hi, d_vhi_half);
       if (d_v_half != nullptr) {
@@ -1669,18 +1925,18 @@ struct DysonAuxSolver {
     d_acc = ar.alloc<double>(1);
 
     d_wtilde = (run_dyson && is_drpa) ? ar.alloc<double>(nn) : nullptr;
-    d_wmr_1 = ((do_mr_ring || do_mr_ring_diff) && need_mag) ? ar.alloc<double>(nn) : nullptr;
+    d_wmr_1 = ((do_mr_ring || do_mr_ring_diff || do_mr_log_rpa) && need_mag) ? ar.alloc<double>(nn) : nullptr;
     d_wmr_2 = ((do_mr_ring || do_mr_ring_diff) && need_mag) ? ar.alloc<double>(nn) : nullptr;
-    d_wmr_lo1 = (do_mr_ring_diff && need_mag) ? ar.alloc<double>(nn) : nullptr;
+    d_wmr_lo1 = ((do_mr_ring_diff || do_mr_log_rpa) && need_mag) ? ar.alloc<double>(nn) : nullptr;
     d_wmr_lo2 = (do_mr_ring_diff && need_mag) ? ar.alloc<double>(nn) : nullptr;
 
     use_ralda0 = run_dyson && !is_drpa && (ralda_mode == 0);
     use_ralda1 = run_dyson && !is_drpa && (ralda_mode == 1);
     use_ralda2 = run_dyson && !is_drpa && (ralda_mode == 2);
-    const i64 r64_alloc = use_ralda0 ? static_cast<i64>(r_k) : (use_ralda2 ? naux64 : 1);
+    const i64 r64_alloc =
+        use_ralda0 ? static_cast<i64>(r_k) : (use_ralda2 ? (use_uk ? static_cast<i64>(r_uk) : naux64) : 1);
     const i64 rr_alloc = r64_alloc * r64_alloc;
 
-    d_y0 = (use_ralda0 || use_ralda2) ? ar.alloc<double>(rr_alloc) : nullptr;
     d_lam = (use_ralda0 || use_ralda2) ? ar.alloc<double>(r64_alloc) : nullptr;
     d_dd1 = (use_ralda0 || use_ralda2) ? ar.alloc<double>(rr_alloc) : nullptr;
     d_c0t = (use_ralda0 || use_ralda2) ? ar.alloc<double>(rr_alloc) : nullptr;
@@ -1690,13 +1946,16 @@ struct DysonAuxSolver {
     d_r3 = (use_ralda0 || use_ralda2) ? ar.alloc<double>(rr_alloc) : nullptr;
     d_r4 = (use_ralda0 || use_ralda2) ? ar.alloc<double>(rr_alloc) : nullptr;
     d_r5 = (use_ralda0 || use_ralda2) ? ar.alloc<double>(rr_alloc) : nullptr;
+    // In ralda_mode==2, d_y0 is dead during eval_mag and disjoint from d_r3; alias d_y0 = d_r3 (saves 1*rr_alloc).
+    d_y0 = use_ralda0 ? ar.alloc<double>(rr_alloc) : (use_ralda2 ? d_r3 : nullptr);
     d_nr = (use_ralda0 || use_ralda2) ? ar.alloc<double>(naux64 * r64_alloc) : nullptr;
-    d_zmat = use_ralda2 ? ar.alloc<double>(nn) : nullptr;
-    d_vul = use_ralda2 ? ar.alloc<double>(nn) : nullptr;
-    d_zr = (use_ralda2 && need_mag) ? ar.alloc<double>(nn) : nullptr;
-    d_lmat = use_ralda2 ? ar.alloc<double>(nn) : nullptr;
-    d_tmp_nr = use_ralda2 ? ar.alloc<double>(nn) : nullptr;
-    d_rm0 = (use_ralda2 && need_mag) ? ar.alloc<double>(nn) : nullptr;
+    d_zmat = use_ralda2 ? ar.alloc<double>(naux64 * r64_alloc) : nullptr;
+    d_vul = use_ralda2 ? ar.alloc<double>(naux64 * r64_alloc) : nullptr;
+    d_zr = (use_ralda2 && need_mag) ? ar.alloc<double>(naux64 * r64_alloc) : nullptr;
+    // In ralda_mode==2, d_lmat is dead before d_zr is written at the end of eval_ground; alias when need_mag.
+    d_lmat = use_ralda2 ? (need_mag ? d_zr : ar.alloc<double>(naux64 * r64_alloc)) : nullptr;
+    d_tmp_nr = use_ralda2 ? ar.alloc<double>(naux64 * r64_alloc) : nullptr;
+    d_rm0 = (use_ralda2 && need_mag) ? ar.alloc<double>(rr_alloc) : nullptr;
 
     d_phalf = use_ralda1 ? ar.alloc<double>(nn) : nullptr;
     d_ux = use_ralda1 ? ar.alloc<double>(nn) : nullptr;
@@ -1715,12 +1974,13 @@ struct DysonAuxSolver {
 
   void eval_ground(const double* d_pi0, double scale, double* d_wc0, double* d_m_v_lo, double* d_m_v_hi,
                    double* d_m_k_aux, double& ec_dyson, double& ec_mr_ring_tot, double& ec_mr_ring_ss,
-                   DysonAuxFreqState& st) {
+                   DysonAuxFreqState& st, double* out_ew_m = nullptr) {
     Device& device = *dev;
     auto& ar = device.arena();
     const i64 naux64 = naux;
     const i64 nn = naux64 * naux64;
     st = DysonAuxFreqState{};
+    double ew_m_total = 0.0;
 
     if (!run_dyson) {
       device.zero(d_wc0, static_cast<std::size_t>(nn) * sizeof(double));
@@ -1734,6 +1994,7 @@ struct DysonAuxSolver {
         if (mu > 0.0) ew += std::log1p(mu) - mu;
       }
       ec_dyson += scale * ew;
+      ew_m_total += ew;
       double* tp = d_tmpp;
       const double* tp2 = d_tmpp2;
       parallel_for(device, nn, [=] __device__(i64 idx) {
@@ -1783,6 +2044,7 @@ struct DysonAuxSolver {
       double ew = 0.0;
       for (double v : h_diag) ew += v;
       ec_dyson += scale * ew;
+      ew_m_total += ew;
 
       parallel_for(device, rr, [=] __device__(i64 idx) {
         const i64 col = idx / r64;
@@ -1886,34 +2148,137 @@ struct DysonAuxSolver {
       }
     } else if (ralda_mode == 2) {
       // Unified C^inf shifted-SiLU smooth-X spectral response matching dyson_f_scalar identically!
-      device.copy(d_tmpp, d_pi0, static_cast<std::size_t>(nn) * sizeof(double));
-      std::vector<double> h_ep;
-      sym_eigh(device, naux, d_tmpp, d_lam, h_ep);
-      const double ep_max = h_ep.empty() ? 0.0 : h_ep.back();
-      const double pthr = 1.0e-14 * std::max(ep_max, 1.0);
-      int first = 0;
-      while (first < naux && h_ep[static_cast<std::size_t>(first)] <= pthr) ++first;
-      const int r_cur = naux - first;
-      st.r_cur = r_cur;
+      int r_cur = 0;
+      if (use_uk) {
+        // Zero-inversion, condition-number-1 algebraic U_K reduction (K = U_K diag(lam_K) U_K^T):
+        //   1) Pivoted Cholesky Pi0 = L L^T  (naux x r_pi, zero inversion of small Pi0 eigenvalues!).
+        //   2) M = L^T U_K  (r_pi x r_uk).
+        //   3a) If r_pi <= r_uk: X = M diag(lam_K) M^T = Y diag(lam) Y^T, N_+ = L Y, Z_+ = U_K (diag(lam_K) M^T Y).
+        //   3b) If r_pi > r_uk: thin Householder QR M = Q R (Q: r_pi x r_uk orthonormal, R: r_uk x r_uk upper-tri),
+        //       X_small = R diag(lam_K) R^T = Y_s diag(lam) Y_s^T, N_+ = L (Q Y_s), Z_+ = U_K (diag(lam_K) R^T Y_s).
+        int r_pi = 0;
+        if (!factor_psd_pivchol(device, naux, d_pi0, d_tmpp2, r_pi)) {
+          device.copy(d_tmpp, d_pi0, static_cast<std::size_t>(nn) * sizeof(double));
+          std::vector<double> h_ep;
+          sym_eigh(device, naux, d_tmpp, d_tmpp3, h_ep);
+          const double ep_max = h_ep.empty() ? 0.0 : h_ep.back();
+          const double pthr = 1.0e-14 * std::max(ep_max, 1.0);
+          int first = 0;
+          while (first < naux && h_ep[static_cast<std::size_t>(first)] <= pthr) ++first;
+          r_pi = naux - first;
+          if (r_pi > 0) {
+            const i64 rpi64 = r_pi;
+            const double* u_base = d_tmpp + static_cast<i64>(first) * naux64;
+            const double* ep_base = d_tmpp3 + first;
+            double* ldst = d_tmpp2;
+            parallel_for(device, naux64 * rpi64, [=] __device__(i64 idx) {
+              const i64 col = idx / naux64;
+              const double ev_p = ep_base[col];
+              ldst[idx] = u_base[idx] * ((ev_p > 0.0) ? sqrt(ev_p) : 0.0);
+            });
+          }
+        }
+        if (r_pi == 0) {
+          r_cur = 0;
+          st.r_cur = 0;
+        } else {
+          const i64 rpi64 = r_pi;
+          const i64 ruk64 = r_uk;
+          // M = L^T U_K (r_pi x r_uk) into d_tmpp
+          v7_gemm(device, 'T', 'N', r_pi, r_uk, naux, 1.0, d_tmpp2, naux, d_uk_sub, naux, 0.0, d_tmpp, r_pi, oz);
+          const double* lk_vals = d_lam_k;
+          if (r_pi <= r_uk) {
+            r_cur = r_pi;
+            st.r_cur = r_cur;
+            const double* mp = d_tmpp;
+            double* mkp = d_tmpp3;
+            parallel_for(device, rpi64 * ruk64, [=] __device__(i64 idx) {
+              const i64 col = idx / rpi64;
+              mkp[idx] = mp[idx] * lk_vals[col];
+            });
+            v7_gemm(device, 'N', 'T', r_pi, r_pi, r_uk, 1.0, d_tmpp, r_pi, d_tmpp3, r_pi, 0.0, d_y0, r_pi, oz);
+            sym_eigh(device, r_pi, d_y0, d_lam, h_eig);
+            v7_gemm(device, 'N', 'N', naux, r_pi, r_pi, 1.0, d_tmpp2, naux, d_y0, r_pi, 0.0, d_nr, naux, oz);
+            v7_gemm(device, 'T', 'N', r_uk, r_pi, r_pi, 1.0, d_tmpp3, r_pi, d_y0, r_pi, 0.0, d_tmpp4, r_uk, oz);
+            v7_gemm(device, 'N', 'N', naux, r_pi, r_uk, 1.0, d_uk_sub, naux, d_tmpp4, r_uk, 0.0, d_zmat, naux, oz);
+          } else {
+            r_cur = r_uk;
+            st.r_cur = r_cur;
+            std::vector<double> h_q(static_cast<std::size_t>(rpi64) * static_cast<std::size_t>(ruk64));
+            std::vector<double> h_r(static_cast<std::size_t>(ruk64) * static_cast<std::size_t>(ruk64));
+            device.download(h_q.data(), d_tmpp, h_q.size() * sizeof(double));
+            const int qr_rc = host_lapack::thin_qr(r_pi, r_uk, h_q.data(), h_r.data());
+            LDFT_REQUIRE(qr_rc == 0, "DysonAuxSolver::eval_ground thin_qr failed with info=" << qr_rc);
+            device.upload(d_tmpp, h_q.data(), h_q.size() * sizeof(double));
+            device.upload(d_r1, h_r.data(), h_r.size() * sizeof(double));
+            const double* rp = d_r1;
+            double* rkp = d_r2;
+            parallel_for(device, ruk64 * ruk64, [=] __device__(i64 idx) {
+              const i64 col = idx / ruk64;
+              rkp[idx] = rp[idx] * lk_vals[col];
+            });
+            v7_gemm(device, 'N', 'T', r_uk, r_uk, r_uk, 1.0, d_r1, r_uk, d_r2, r_uk, 0.0, d_y0, r_uk, oz);
+            sym_eigh(device, r_uk, d_y0, d_lam, h_eig);
+            v7_gemm(device, 'N', 'N', r_pi, r_uk, r_uk, 1.0, d_tmpp, r_pi, d_y0, r_uk, 0.0, d_tmpp3, r_pi, oz);
+            v7_gemm(device, 'N', 'N', naux, r_uk, r_pi, 1.0, d_tmpp2, naux, d_tmpp3, r_pi, 0.0, d_nr, naux, oz);
+            v7_gemm(device, 'T', 'N', r_uk, r_uk, r_uk, 1.0, d_r2, r_uk, d_y0, r_uk, 0.0, d_r4, r_uk, oz);
+            v7_gemm(device, 'N', 'N', naux, r_uk, r_uk, 1.0, d_uk_sub, naux, d_r4, r_uk, 0.0, d_zmat, naux, oz);
+          }
+        }
+      } else {
+        // Full-rank path: complete-pivoted Cholesky Pi0 = L L^T via LAPACK dpstrf (~4.4x faster than dsyevd,
+        // handles rank-deficient PSD Pi0 cleanly without inversion), with automatic sym_eigh fallback.
+        if (!factor_psd_pivchol(device, naux, d_pi0, d_lmat, r_cur)) {
+          device.copy(d_tmpp, d_pi0, static_cast<std::size_t>(nn) * sizeof(double));
+          std::vector<double> h_ep;
+          sym_eigh(device, naux, d_tmpp, d_lam, h_ep);
+          const double ep_max = h_ep.empty() ? 0.0 : h_ep.back();
+          const double pthr = 1.0e-14 * std::max(ep_max, 1.0);
+          int first = 0;
+          while (first < naux && h_ep[static_cast<std::size_t>(first)] <= pthr) ++first;
+          r_cur = naux - first;
+          if (r_cur > 0) {
+            const i64 r64 = r_cur;
+            const double* u_base = d_tmpp + static_cast<i64>(first) * naux64;
+            const double* ep_base = d_lam + first;
+            double* lmat_p = d_lmat;
+            parallel_for(device, naux64 * r64, [=] __device__(i64 idx) {
+              const i64 col = idx / naux64;
+              const double ev_p = ep_base[col];
+              lmat_p[idx] = u_base[idx] * ((ev_p > 0.0) ? sqrt(ev_p) : 0.0);
+            });
+          }
+        }
+        st.r_cur = r_cur;
+        if (r_cur > 0) {
+          v7_gemm(device, 'N', 'N', naux, r_cur, naux, 1.0, d_k_aux, naux, d_lmat, naux, 0.0, d_tmp_nr, naux, oz);
+          v7_gemm(device, 'T', 'N', r_cur, r_cur, naux, 1.0, d_lmat, naux, d_tmp_nr, naux, 0.0, d_y0, r_cur, oz);
+          sym_eigh(device, r_cur, d_y0, d_lam, h_eig);
+          v7_gemm(device, 'N', 'N', naux, r_cur, r_cur, 1.0, d_lmat, naux, d_y0, r_cur, 0.0, d_nr, naux, oz);
+          v7_gemm(device, 'N', 'N', naux, r_cur, naux, 1.0, d_k_aux, naux, d_nr, naux, 0.0, d_zmat, naux, oz);
+        }
+      }
+
       if (r_cur == 0) {
         device.zero(d_wc0, static_cast<std::size_t>(nn) * sizeof(double));
+        if (use_uk && (need_mag || d_m_k_aux || d_m_v_lo)) {
+          double* a0 = d_a0;
+          const double* vl = d_v_lo;
+          parallel_for(device, nn, [=] __device__(i64 idx) { a0[idx] = 0.5 * vl[idx]; });
+          if (d_m_k_aux || d_m_v_lo) {
+            v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_pi0, naux, d_a0, naux, 0.0, d_tmpp, naux, oz);
+            if (d_m_k_aux) {
+              v7_gemm(device, 'N', 'N', naux, naux, naux, -scale, d_tmpp, naux, d_pi0, naux, 1.0, d_m_k_aux, naux, oz);
+            }
+            if (d_m_v_lo) {
+              v7_gemm(device, 'N', 'N', naux, naux, naux, -scale * dk_dvlo, d_tmpp, naux, d_pi0, naux, 1.0, d_m_v_lo,
+                      naux, oz);
+            }
+          }
+        }
       } else {
         const i64 r64 = r_cur;
         const i64 rr = r64 * r64;
-        const double* u_base = d_tmpp + static_cast<i64>(first) * naux64;
-        const double* ep_base = d_lam + first;
-        double* lmat_p = d_lmat;
-        parallel_for(device, naux64 * r64, [=] __device__(i64 idx) {
-          const i64 col = idx / naux64;
-          const double ev_p = ep_base[col];
-          lmat_p[idx] = u_base[idx] * ((ev_p > 0.0) ? sqrt(ev_p) : 0.0);
-        });
-        v7_gemm(device, 'N', 'N', naux, r_cur, naux, 1.0, d_k_aux, naux, d_lmat, naux, 0.0, d_tmp_nr, naux, oz);
-        v7_gemm(device, 'T', 'N', r_cur, r_cur, naux, 1.0, d_lmat, naux, d_tmp_nr, naux, 0.0, d_y0, r_cur, oz);
-        sym_eigh(device, r_cur, d_y0, d_lam, h_eig);
-
-        v7_gemm(device, 'N', 'N', naux, r_cur, r_cur, 1.0, d_lmat, naux, d_y0, r_cur, 0.0, d_nr, naux, oz);
-        v7_gemm(device, 'N', 'N', naux, r_cur, naux, 1.0, d_k_aux, naux, d_nr, naux, 0.0, d_zmat, naux, oz);
         v7_gemm(device, 'N', 'N', naux, r_cur, naux, 1.0, d_v_lo, naux, d_nr, naux, 0.0, d_vul, naux, oz);
         v7_gemm(device, 'T', 'N', r_cur, r_cur, naux, 1.0, d_nr, naux, d_vul, naux, 0.0, d_c0t, r_cur, oz);
         symmetrize_cm(device, r_cur, d_c0t);
@@ -1927,21 +2292,23 @@ struct DysonAuxSolver {
         double ew = 0.0;
         for (double v : h_diag) ew += v;
         ec_dyson -= scale * ew;
+        ew_m_total -= ew;
 
+        const int oz_resp = need_mag ? nmr_mag_oz(device, oz) : oz;
         double* tnr = d_tmp_nr;
         const double* zm = d_zmat;
         parallel_for(device, naux64 * r64, [=] __device__(i64 idx) {
           const i64 col = idx / naux64;
           tnr[idx] = zm[idx] * q_sh_val(lam_p[col]);
         });
-        v7_gemm(device, 'N', 'T', naux, naux, r_cur, -1.0, d_tmp_nr, naux, d_vul, naux, 0.0, d_tmpp, naux, oz);
+        v7_gemm(device, 'N', 'T', naux, naux, r_cur, -1.0, d_tmp_nr, naux, d_vul, naux, 0.0, d_tmpp, naux, oz_resp);
         parallel_for(device, rr, [=] __device__(i64 idx) {
           const i64 p = idx % r64;
           const i64 q = idx / r64;
           r1[idx] = q_sh_dd1(lam_p[p], lam_p[q]) * c0t[idx];
         });
-        v7_gemm(device, 'N', 'N', naux, r_cur, r_cur, 1.0, d_zmat, naux, d_r1, r_cur, 0.0, d_tmp_nr, naux, oz);
-        v7_gemm(device, 'N', 'T', naux, naux, r_cur, -1.0, d_tmp_nr, naux, d_zmat, naux, 0.0, d_wc0, naux, oz);
+        v7_gemm(device, 'N', 'N', naux, r_cur, r_cur, 1.0, d_zmat, naux, d_r1, r_cur, 0.0, d_tmp_nr, naux, oz_resp);
+        v7_gemm(device, 'N', 'T', naux, naux, r_cur, -1.0, d_tmp_nr, naux, d_zmat, naux, 0.0, d_wc0, naux, oz_resp);
         const double* tp_p = d_tmpp;
         parallel_for(device, nn, [=] __device__(i64 idx) {
           const i64 p = idx % naux64;
@@ -1955,34 +2322,12 @@ struct DysonAuxSolver {
           }
         });
 
-        if (d_m_v_lo || d_m_k_aux) {
-          if (d_m_v_lo) {
-            const double* nr_p = d_nr;
-            parallel_for(device, naux64 * r64, [=] __device__(i64 idx) {
-              const i64 col = idx / naux64;
-              tnr[idx] = nr_p[idx] * f_sh_val(lam_p[col]);
-            });
-            v7_gemm(device, 'N', 'T', naux, naux, r_cur, -scale, d_tmp_nr, naux, d_nr, naux, 1.0, d_m_v_lo, naux, oz);
-          }
-          parallel_for(device, rr, [=] __device__(i64 idx) {
-            const i64 p = idx % r64;
-            const i64 q = idx / r64;
-            r1[idx] = f_sh_dd1(lam_p[p], lam_p[q]) * c0t[idx];
-          });
-          v7_gemm(device, 'N', 'N', naux, r_cur, r_cur, 1.0, d_nr, naux, d_r1, r_cur, 0.0, d_tmp_nr, naux, oz);
-          if (d_m_v_lo) {
-            v7_gemm(device, 'N', 'T', naux, naux, r_cur, -scale * dk_dvlo, d_tmp_nr, naux, d_nr, naux, 1.0, d_m_v_lo,
-                    naux, oz);
-          }
-          if (d_m_k_aux) {
-            v7_gemm(device, 'N', 'T', naux, naux, r_cur, -scale, d_tmp_nr, naux, d_nr, naux, 1.0, d_m_k_aux, naux, oz);
-          }
-        }
-
-        if (need_mag) {
+        // Build A0 when need_mag OR when use_uk needs exact full-space M_K = -scale * Pi0 A0 Pi0.
+        const bool need_a0 = need_mag || (use_uk && (d_m_v_lo != nullptr || d_m_k_aux != nullptr));
+        if (need_a0) {
           double* dd1 = d_dd1;
-          double* rm0 = d_rm0;
-          double* zr = d_zr;
+          double* rm0 = need_mag ? d_rm0 : d_r2;
+          double* zr = need_mag ? d_zr : d_lmat;
           parallel_for(device, rr, [=] __device__(i64 idx) {
             const i64 p = idx % r64;
             const i64 q = idx / r64;
@@ -1994,9 +2339,9 @@ struct DysonAuxSolver {
             const i64 col = idx / naux64;
             zr[idx] = zm[idx] * r_sh_val(lam_p[col]);
           });
-          v7_gemm(device, 'N', 'T', naux, naux, r_cur, 1.0, d_vul, naux, d_zr, naux, 0.0, d_tmpp, naux, oz);
-          v7_gemm(device, 'N', 'N', naux, r_cur, r_cur, 1.0, d_zmat, naux, d_rm0, r_cur, 0.0, d_tmp_nr, naux, oz);
-          v7_gemm(device, 'N', 'T', naux, naux, r_cur, 1.0, d_tmp_nr, naux, d_zmat, naux, 0.0, d_a0, naux, oz);
+          v7_gemm(device, 'N', 'T', naux, naux, r_cur, 1.0, d_vul, naux, zr, naux, 0.0, d_tmpp, naux, oz_resp);
+          v7_gemm(device, 'N', 'N', naux, r_cur, r_cur, 1.0, d_zmat, naux, rm0, r_cur, 0.0, d_tmp_nr, naux, oz_resp);
+          v7_gemm(device, 'N', 'T', naux, naux, r_cur, 1.0, d_tmp_nr, naux, d_zmat, naux, 0.0, d_a0, naux, oz_resp);
           double* a0 = d_a0;
           const double* vl = d_v_lo;
           parallel_for(device, nn, [=] __device__(i64 idx) {
@@ -2010,6 +2355,48 @@ struct DysonAuxSolver {
               a0[qp] = val;
             }
           });
+        }
+
+        if (d_m_v_lo || d_m_k_aux) {
+          if (d_m_v_lo) {
+            const double* nr_p = d_nr;
+            parallel_for(device, naux64 * r64, [=] __device__(i64 idx) {
+              const i64 col = idx / naux64;
+              tnr[idx] = nr_p[idx] * f_sh_val(lam_p[col]);
+            });
+            v7_gemm(device, 'N', 'T', naux, naux, r_cur, -scale, d_tmp_nr, naux, d_nr, naux, 1.0, d_m_v_lo, naux,
+                    oz_resp);
+          }
+          if (use_uk) {
+            // Exact full-space identity (zero off-subspace loss): M_K = -scale * Pi0 A0 Pi0.
+            v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_pi0, naux, d_a0, naux, 0.0, d_tmpp, naux, oz_resp);
+            if (d_m_v_lo) {
+              v7_gemm(device, 'N', 'N', naux, naux, naux, -scale * dk_dvlo, d_tmpp, naux, d_pi0, naux, 1.0, d_m_v_lo,
+                      naux, oz_resp);
+            }
+            if (d_m_k_aux) {
+              v7_gemm(device, 'N', 'N', naux, naux, naux, -scale, d_tmpp, naux, d_pi0, naux, 1.0, d_m_k_aux, naux,
+                      oz_resp);
+            }
+          } else {
+            parallel_for(device, rr, [=] __device__(i64 idx) {
+              const i64 p = idx % r64;
+              const i64 q = idx / r64;
+              r1[idx] = f_sh_dd1(lam_p[p], lam_p[q]) * c0t[idx];
+            });
+            v7_gemm(device, 'N', 'N', naux, r_cur, r_cur, 1.0, d_nr, naux, d_r1, r_cur, 0.0, d_tmp_nr, naux, oz_resp);
+            if (d_m_v_lo) {
+              v7_gemm(device, 'N', 'T', naux, naux, r_cur, -scale * dk_dvlo, d_tmp_nr, naux, d_nr, naux, 1.0, d_m_v_lo,
+                      naux, oz_resp);
+            }
+            if (d_m_k_aux) {
+              v7_gemm(device, 'N', 'T', naux, naux, r_cur, -scale, d_tmp_nr, naux, d_nr, naux, 1.0, d_m_k_aux, naux,
+                      oz_resp);
+            }
+          }
+        }
+
+        if (need_mag) {
           build_near_dd2_plan(device, r_cur, h_eig, d_c0t, /*is_mode2=*/true, st.dd2_plan);
         }
       }
@@ -2092,6 +2479,7 @@ struct DysonAuxSolver {
         }
       }
       ec_dyson += scale * ew;
+      ew_m_total += ew;
       symmetrize_cm(device, naux, d_wc0);
     }
 
@@ -2120,6 +2508,7 @@ struct DysonAuxSolver {
       }
       e_tot_acc += scale * ew_tot;
       e_ss_acc += scale * ew_ss;
+      ew_m_total += w_ring * (ew_tot - ew_ss);
 
       if (w_ring == 0.0) return;
 
@@ -2178,6 +2567,138 @@ struct DysonAuxSolver {
       }
     };
 
+    // 3c) TenXC v8 Log-RPA OS-MR: g_log(mu/2; beta) = (ln(1 + s*mu) - s*mu) / (2 s^2), s = 0.5*beta > 0.
+    //     Strictly concave everywhere (g'' = -0.5/(1 + s*mu)^2 < 0); exact 1st & 2nd derivatives share a single
+    //     W_log = V^{1/2} (I + s V^{1/2} Pi0 V^{1/2})^{-1} V^{1/2} factor (half the magnetic matrices of ring_diff!).
+    //     Uses fast multi-threaded Cholesky + triangular inverse (I + s X = U^T U) + cancellation-free
+    //     Wc0 = -0.5 * w * sym(W_log Pi0 V) whenever s*||X||_F^2 >= 1e-2*Tr(X) (>= 14 digits in ln det - Tr),
+    //     with seamless sym_eigh fallback for tiny high-omega tails or when host LAPACK is unavailable.
+    auto accum_log_rpa_term = [&](const double* d_v_src, const double* d_vh, double s_log, double w_ring,
+                                  double* d_mv_pos, double* w_dst1, double& e_acc) {
+      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_vh, naux, d_pi0, naux, 0.0, d_tmpp, naux, oz);
+      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_tmpp, naux, d_vh, naux, 0.0, d_tmpp2, naux, oz);
+      const double inv_2s2 = 0.5 / (s_log * s_log);
+      const double neg_half_w = -0.5 * w_ring;
+      const int oz_lr = need_mag ? nmr_mag_oz(device, oz) : oz;
+
+      bool chol_ok = false;
+      if (naux >= 64 && host_lapack::available()) {
+        std::vector<double> h_a(static_cast<std::size_t>(nn));
+        device.download(h_a.data(), d_tmpp2, h_a.size() * sizeof(double));
+        double tr_x = 0.0, frob2_x = 0.0;
+        for (int j = 0; j < naux; ++j) {
+          const i64 col_off = static_cast<i64>(j) * naux64;
+          const double djj = h_a[static_cast<std::size_t>(j + col_off)];
+          tr_x += djj;
+          frob2_x += djj * djj;
+          for (int i = j + 1; i < naux; ++i) {
+            const double sym_ij = 0.5 * (h_a[static_cast<std::size_t>(i + col_off)] +
+                                         h_a[static_cast<std::size_t>(j + static_cast<i64>(i) * naux64)]);
+            h_a[static_cast<std::size_t>(i + col_off)] = sym_ij;
+            h_a[static_cast<std::size_t>(j + static_cast<i64>(i) * naux64)] = sym_ij;
+            frob2_x += 2.0 * sym_ij * sym_ij;
+          }
+        }
+        if (tr_x > 0.0 && s_log * frob2_x >= 1.0e-2 * tr_x) {
+          for (int j = 0; j < naux; ++j) {
+            const i64 col_off = static_cast<i64>(j) * naux64;
+            for (int i = 0; i < naux; ++i) {
+              h_a[static_cast<std::size_t>(i + col_off)] =
+                  s_log * h_a[static_cast<std::size_t>(i + col_off)] + (i == j ? 1.0 : 0.0);
+            }
+          }
+          std::vector<double> h_inv(static_cast<std::size_t>(nn), 0.0);
+          if (host_lapack::potrf_inverse(naux, h_a.data(), h_inv.data()) == 0) {
+            double log_det = 0.0;
+            bool diag_ok = true;
+            for (int i = 0; i < naux; ++i) {
+              const double uii = h_a[static_cast<std::size_t>(i + static_cast<i64>(i) * naux64)];
+              if (!(uii > 0.0) || !std::isfinite(uii)) {
+                diag_ok = false;
+                break;
+              }
+              log_det += 2.0 * std::log(uii);
+            }
+            if (diag_ok) {
+              chol_ok = true;
+              const double ew_log = inv_2s2 * (log_det - s_log * tr_x);
+              e_acc += scale * ew_log;
+              ew_m_total += w_ring * ew_log;
+              if (w_ring != 0.0) {
+                ArenaScope sc_mlog(ar);
+                double* d_wlog = (need_mag && w_dst1) ? w_dst1 : ar.alloc<double>(nn);
+                device.upload(d_tmpp2, h_inv.data(), h_inv.size() * sizeof(double));
+                // Z = V^{1/2} U^{-1}, W_log = Z Z^T = V^{1/2} (I + s X)^{-1} V^{1/2}
+                v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_vh, naux, d_tmpp2, naux, 0.0, d_tmpp, naux, oz_lr);
+                v7_gemm(device, 'N', 'T', naux, naux, naux, 1.0, d_tmpp, naux, d_tmpp, naux, 0.0, d_wlog, naux, oz_lr);
+                symmetrize_cm(device, naux, d_wlog);
+                // Cancellation-free Wc0 += -0.5 * w * sym(V Pi0 W_log) and d_mv_pos += -0.5*w*scale * Pi0 W_log Pi0
+                v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_pi0, naux, d_wlog, naux, 0.0, d_tmpp, naux, oz_lr);
+                v7_gemm(device, 'N', 'N', naux, naux, naux, neg_half_w, d_v_src, naux, d_tmpp, naux, 1.0, d_wc0, naux,
+                        oz_lr);
+                symmetrize_cm(device, naux, d_wc0);
+                if (d_mv_pos) {
+                  v7_gemm(device, 'N', 'N', naux, naux, naux, neg_half_w * scale, d_tmpp, naux, d_pi0, naux, 1.0,
+                          d_mv_pos, naux, oz_lr);
+                }
+              }
+            }
+          }
+        }
+      }
+      if (chol_ok) return;
+
+      double* d_mu = d_tmpp3;
+      sym_eigh(device, naux, d_tmpp2, d_mu, h_eig);
+
+      auto f_rpa_eig = [](double x) -> double {
+        if (x <= 0.0) return 0.0;
+        if (x < 1.0e-4) {
+          return -x * x * (0.5 - x * ((1.0 / 3.0) - x * (0.25 - 0.2 * x)));
+        }
+        return std::log1p(x) - x;
+      };
+      double ew_log = 0.0;
+      for (double mu : h_eig) {
+        if (mu > 0.0) ew_log += inv_2s2 * f_rpa_eig(s_log * mu);
+      }
+      e_acc += scale * ew_log;
+      ew_m_total += w_ring * ew_log;
+
+      if (w_ring == 0.0) return;
+
+      double* tp = d_tmpp;
+      const double* tp2 = d_tmpp2;
+      parallel_for(device, nn, [=] __device__(i64 idx) {
+        const i64 col = idx / naux64;
+        const double mu = fmax(d_mu[col], 0.0);
+        tp[idx] = tp2[idx] * ((neg_half_w * mu) / (1.0 + s_log * mu));
+      });
+      v7_gemm(device, 'N', 'T', naux, naux, naux, 1.0, d_tmpp, naux, d_tmpp2, naux, 0.0, d_tmpp4, naux, oz_lr);
+      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_vh, naux, d_tmpp4, naux, 0.0, d_tmpp, naux, oz_lr);
+      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_tmpp, naux, d_vh, naux, 1.0, d_wc0, naux, oz_lr);
+      symmetrize_cm(device, naux, d_wc0);
+
+      if (d_mv_pos || need_mag) {
+        ArenaScope sc_mlog(ar);
+        double* d_wlog = (need_mag && w_dst1) ? w_dst1 : ar.alloc<double>(nn);
+        parallel_for(device, nn, [=] __device__(i64 idx) {
+          const i64 col = idx / naux64;
+          const double mu = fmax(d_mu[col], 0.0);
+          tp[idx] = tp2[idx] / (1.0 + s_log * mu);
+        });
+        v7_gemm(device, 'N', 'T', naux, naux, naux, 1.0, d_tmpp, naux, d_tmpp2, naux, 0.0, d_tmpp4, naux, oz_lr);
+        v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_vh, naux, d_tmpp4, naux, 0.0, d_tmpp, naux, oz_lr);
+        v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_tmpp, naux, d_vh, naux, 0.0, d_wlog, naux, oz_lr);
+        symmetrize_cm(device, naux, d_wlog);
+        if (d_mv_pos) {
+          v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_pi0, naux, d_wlog, naux, 0.0, d_tmpp, naux, oz_lr);
+          v7_gemm(device, 'N', 'N', naux, naux, naux, neg_half_w * scale, d_tmpp, naux, d_pi0, naux, 1.0, d_mv_pos,
+                  naux, oz_lr);
+        }
+      }
+    };
+
     if (do_mr_ring) {
       accum_os_ring_term(d_vmr_half, alpha_mr, 1.0, d_m_v_hi, d_m_v_lo, d_wmr_1, d_wmr_2, ec_mr_ring_tot,
                          ec_mr_ring_ss);
@@ -2187,31 +2708,37 @@ struct DysonAuxSolver {
       accum_os_ring_term(d_vlo_half_rd, 1.0, -c_rd, d_m_v_lo, nullptr, d_wmr_lo1, d_wmr_lo2, e_tot_lo, e_ss_lo);
       ec_mr_ring_tot += (e_tot_hi - e_ss_hi);  // stores R_OS(V_hi)
       ec_mr_ring_ss += (e_tot_lo - e_ss_lo);   // stores R_OS(V_lo)
+    } else if (do_mr_log_rpa) {
+      const double s_log = 0.5 * mr_beta;
+      accum_log_rpa_term(d_v_hi, d_vhi_half, s_log, +c_rd, d_m_v_hi, d_wmr_1, ec_mr_ring_tot);
+      accum_log_rpa_term(d_v_lo, d_vlo_half_rd, s_log, -c_rd, d_m_v_lo, d_wmr_lo1, ec_mr_ring_ss);
     }
 
-    if (use_ralda0 && need_mag && (do_mr_ring || do_mr_ring_diff)) {
+    if (use_ralda0 && need_mag && (do_mr_ring || do_mr_ring_diff || do_mr_log_rpa)) {
       v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_v_lo, naux, d_pi0, naux, 0.0, d_tmpp4, naux, oz);
     }
+    if (out_ew_m) *out_ew_m = ew_m_total;
   }
 
   void eval_mag(const double* d_pi0, const double* d_pi1, double* d_wc1, const DysonAuxFreqState& st) {
     Device& device = *dev;
     const i64 naux64 = naux;
     const i64 nn = naux64 * naux64;
+    const int oz_m = nmr_mag_oz(device, oz);
 
     if (!run_dyson) {
       device.zero(d_wc1, static_cast<std::size_t>(nn) * sizeof(double));
     } else if (is_drpa) {
-      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wtilde, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz);
-      v7_gemm(device, 'N', 'N', naux, naux, naux, -1.0, d_tmpp, naux, d_wtilde, naux, 0.0, d_wc1, naux, oz);
+      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wtilde, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz_m);
+      v7_gemm(device, 'N', 'N', naux, naux, naux, -1.0, d_tmpp, naux, d_wtilde, naux, 0.0, d_wc1, naux, oz_m);
       antisymmetrize_cm(device, naux, d_wc1);
     } else if (ralda_mode == 0) {
       const i64 r64 = r_k;
       const i64 rr = r64 * r64;
-      v7_gemm(device, 'N', 'N', naux, r_k, naux, 1.0, d_pi1, naux, d_lk, naux, 0.0, d_nr, naux, oz);
-      v7_gemm(device, 'T', 'N', r_k, r_k, naux, 1.0, d_lk, naux, d_nr, naux, 0.0, d_r2, r_k, oz);
-      v7_gemm(device, 'T', 'N', r_k, r_k, r_k, 1.0, d_y0, r_k, d_r2, r_k, 0.0, d_r3, r_k, oz);
-      v7_gemm(device, 'N', 'N', r_k, r_k, r_k, 1.0, d_r3, r_k, d_y0, r_k, 0.0, d_r1, r_k, oz);
+      v7_gemm(device, 'N', 'N', naux, r_k, naux, 1.0, d_pi1, naux, d_lk, naux, 0.0, d_nr, naux, oz_m);
+      v7_gemm(device, 'T', 'N', r_k, r_k, naux, 1.0, d_lk, naux, d_nr, naux, 0.0, d_r2, r_k, oz_m);
+      v7_gemm(device, 'T', 'N', r_k, r_k, r_k, 1.0, d_y0, r_k, d_r2, r_k, 0.0, d_r3, r_k, oz_m);
+      v7_gemm(device, 'N', 'N', r_k, r_k, r_k, 1.0, d_r3, r_k, d_y0, r_k, 0.0, d_r1, r_k, oz_m);
       antisymmetrize_cm(device, r_k, d_r1);
 
       double* r2 = d_r2;
@@ -2223,15 +2750,15 @@ struct DysonAuxSolver {
       const double* c0t = d_c0t;
       const double* lam_p = d_lam;
       parallel_for(device, rr, [=] __device__(i64 idx) { r2[idx] = dd1[idx] * r1[idx]; });
-      v7_gemm(device, 'N', 'N', r_k, r_k, r_k, 1.0, d_y0, r_k, d_r2, r_k, 0.0, d_r3, r_k, oz);
-      v7_gemm(device, 'N', 'T', r_k, r_k, r_k, 1.0, d_r3, r_k, d_y0, r_k, 0.0, d_r4, r_k, oz);
-      v7_gemm(device, 'N', 'N', naux, r_k, r_k, 1.0, d_lk, naux, d_r4, r_k, 0.0, d_nr, naux, oz);
-      v7_gemm(device, 'N', 'T', naux, naux, r_k, 1.0, d_nr, naux, d_lk, naux, 0.0, d_tmpp3, naux, oz);
+      v7_gemm(device, 'N', 'N', r_k, r_k, r_k, 1.0, d_y0, r_k, d_r2, r_k, 0.0, d_r3, r_k, oz_m);
+      v7_gemm(device, 'N', 'T', r_k, r_k, r_k, 1.0, d_r3, r_k, d_y0, r_k, 0.0, d_r4, r_k, oz_m);
+      v7_gemm(device, 'N', 'N', naux, r_k, r_k, 1.0, d_lk, naux, d_r4, r_k, 0.0, d_nr, naux, oz_m);
+      v7_gemm(device, 'N', 'T', naux, naux, r_k, 1.0, d_nr, naux, d_lk, naux, 0.0, d_tmpp3, naux, oz_m);
       antisymmetrize_cm(device, naux, d_tmpp3);
 
-      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_pi1, naux, d_a0, naux, 0.0, d_tmpp, naux, oz);
-      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_pi0, naux, d_tmpp3, naux, 1.0, d_tmpp, naux, oz);
-      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_v_lo, naux, d_tmpp, naux, 0.0, d_tmpp2, naux, oz);
+      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_pi1, naux, d_a0, naux, 0.0, d_tmpp, naux, oz_m);
+      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_pi0, naux, d_tmpp3, naux, 1.0, d_tmpp, naux, oz_m);
+      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_v_lo, naux, d_tmpp, naux, 0.0, d_tmpp2, naux, oz_m);
       const double* tp2 = d_tmpp2;
       parallel_for(device, nn, [=] __device__(i64 idx) {
         const i64 p = idx % naux64;
@@ -2239,7 +2766,7 @@ struct DysonAuxSolver {
         d_wc1[idx] = tp2[p + q * naux64] - tp2[q + p * naux64];
       });
 
-      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_pi1, naux, d_tmpp4, naux, 0.0, d_tmpp, naux, oz);
+      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_pi1, naux, d_tmpp4, naux, 0.0, d_tmpp, naux, oz_m);
       const double* tp = d_tmpp;
       double* tp2_mut = d_tmpp2;
       parallel_for(device, nn, [=] __device__(i64 idx) {
@@ -2247,15 +2774,15 @@ struct DysonAuxSolver {
         const i64 q = idx / naux64;
         tp2_mut[idx] = tp[p + q * naux64] - tp[q + p * naux64];
       });
-      v7_gemm(device, 'N', 'N', naux, r_k, naux, 1.0, d_tmpp2, naux, d_lk, naux, 0.0, d_nr, naux, oz);
-      v7_gemm(device, 'T', 'N', r_k, r_k, naux, 1.0, d_lk, naux, d_nr, naux, 0.0, d_r3, r_k, oz);
-      v7_gemm(device, 'T', 'N', r_k, r_k, r_k, 1.0, d_y0, r_k, d_r3, r_k, 0.0, d_r4, r_k, oz);
-      v7_gemm(device, 'N', 'N', r_k, r_k, r_k, 1.0, d_r4, r_k, d_y0, r_k, 0.0, d_r5, r_k, oz);
+      v7_gemm(device, 'N', 'N', naux, r_k, naux, 1.0, d_tmpp2, naux, d_lk, naux, 0.0, d_nr, naux, oz_m);
+      v7_gemm(device, 'T', 'N', r_k, r_k, naux, 1.0, d_lk, naux, d_nr, naux, 0.0, d_r3, r_k, oz_m);
+      v7_gemm(device, 'T', 'N', r_k, r_k, r_k, 1.0, d_y0, r_k, d_r3, r_k, 0.0, d_r4, r_k, oz_m);
+      v7_gemm(device, 'N', 'N', r_k, r_k, r_k, 1.0, d_r4, r_k, d_y0, r_k, 0.0, d_r5, r_k, oz_m);
       antisymmetrize_cm(device, r_k, d_r5);
 
-      v7_gemm(device, 'N', 'N', r_k, r_k, r_k, 1.0, d_r2, r_k, d_c0t, r_k, 0.0, d_r3, r_k, oz);
+      v7_gemm(device, 'N', 'N', r_k, r_k, r_k, 1.0, d_r2, r_k, d_c0t, r_k, 0.0, d_r3, r_k, oz_m);
       parallel_for(device, rr, [=] __device__(i64 idx) { r4[idx] = dd1[idx] * c0t[idx]; });
-      v7_gemm(device, 'N', 'N', r_k, r_k, r_k, 1.0, d_r4, r_k, d_r1, r_k, 0.0, d_r2, r_k, oz);
+      v7_gemm(device, 'N', 'N', r_k, r_k, r_k, 1.0, d_r4, r_k, d_r1, r_k, 0.0, d_r2, r_k, oz_m);
 
       parallel_for(device, rr, [=] __device__(i64 idx) {
         const i64 p = idx % r64;
@@ -2271,12 +2798,12 @@ struct DysonAuxSolver {
         }
         r4[idx] = v;
       });
-      apply_near_dd2(device, r_k, /*is_mode2=*/false, st.dd2_plan, d_lam, d_dd1, d_r1, d_c0t, d_r2, d_r3, d_r4, oz);
+      apply_near_dd2(device, r_k, /*is_mode2=*/false, st.dd2_plan, d_lam, d_dd1, d_r1, d_c0t, d_r2, d_r3, d_r4, oz_m);
       antisymmetrize_cm(device, r_k, d_r4);
-      v7_gemm(device, 'N', 'N', r_k, r_k, r_k, 1.0, d_y0, r_k, d_r4, r_k, 0.0, d_r2, r_k, oz);
-      v7_gemm(device, 'N', 'T', r_k, r_k, r_k, 1.0, d_r2, r_k, d_y0, r_k, 0.0, d_r3, r_k, oz);
-      v7_gemm(device, 'N', 'N', naux, r_k, r_k, 1.0, d_lk, naux, d_r3, r_k, 0.0, d_nr, naux, oz);
-      v7_gemm(device, 'N', 'T', naux, naux, r_k, 1.0, d_nr, naux, d_lk, naux, 1.0, d_wc1, naux, oz);
+      v7_gemm(device, 'N', 'N', r_k, r_k, r_k, 1.0, d_y0, r_k, d_r4, r_k, 0.0, d_r2, r_k, oz_m);
+      v7_gemm(device, 'N', 'T', r_k, r_k, r_k, 1.0, d_r2, r_k, d_y0, r_k, 0.0, d_r3, r_k, oz_m);
+      v7_gemm(device, 'N', 'N', naux, r_k, r_k, 1.0, d_lk, naux, d_r3, r_k, 0.0, d_nr, naux, oz_m);
+      v7_gemm(device, 'N', 'T', naux, naux, r_k, 1.0, d_nr, naux, d_lk, naux, 1.0, d_wc1, naux, oz_m);
       antisymmetrize_cm(device, naux, d_wc1);
     } else if (ralda_mode == 2) {
       const int r_cur = st.r_cur;
@@ -2285,19 +2812,20 @@ struct DysonAuxSolver {
       } else {
         const i64 r64 = r_cur;
         const i64 rr = r64 * r64;
-        v7_gemm(device, 'N', 'N', naux, r_cur, naux, 1.0, d_pi1, naux, d_zmat, naux, 0.0, d_tmp_nr, naux, oz);
-        v7_gemm(device, 'T', 'N', r_cur, r_cur, naux, 1.0, d_zmat, naux, d_tmp_nr, naux, 0.0, d_r1, r_cur, oz);
+        // 1) d_tmp_nr = Pi1 @ Z; reuse -(Pi1 @ Z)^T @ V_lo = Z^T @ (Pi1 @ V_lo) (saves 1 full naux^3 GEMM!).
+        v7_gemm(device, 'N', 'N', naux, r_cur, naux, 1.0, d_pi1, naux, d_zmat, naux, 0.0, d_tmp_nr, naux, oz_m);
+        v7_gemm(device, 'T', 'N', r_cur, r_cur, naux, 1.0, d_zmat, naux, d_tmp_nr, naux, 0.0, d_r1, r_cur, oz_m);
         antisymmetrize_cm(device, r_cur, d_r1);
 
-        v7_gemm(device, 'N', 'N', naux, r_cur, naux, 1.0, d_pi1, naux, d_vul, naux, 0.0, d_tmp_nr, naux, oz);
-        v7_gemm(device, 'T', 'N', r_cur, r_cur, naux, 1.0, d_zmat, naux, d_tmp_nr, naux, 0.0, d_r5, r_cur, oz);
+        // -Z_r @ (Z^T @ Pi1 @ V_lo) = +Z_r @ ((Pi1 @ Z)^T @ V_lo) since Pi1^T = -Pi1.
+        v7_gemm(device, 'T', 'N', r_cur, naux, naux, 1.0, d_tmp_nr, naux, d_v_lo, naux, 0.0, d_tmpp, r_cur, oz_m);
+        v7_gemm(device, 'N', 'N', naux, naux, r_cur, +1.0, d_zr, naux, d_tmpp, r_cur, 0.0, d_tmpp3, naux, oz_m);
 
-        v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_pi1, naux, d_a0, naux, 0.0, d_tmpp, naux, oz);
-        v7_gemm(device, 'N', 'N', naux, naux, naux, -1.0, d_k_aux, naux, d_tmpp, naux, 0.0, d_tmpp3, naux, oz);
+        v7_gemm(device, 'N', 'N', naux, r_cur, naux, 1.0, d_pi1, naux, d_vul, naux, 0.0, d_tmp_nr, naux, oz_m);
+        v7_gemm(device, 'T', 'N', r_cur, r_cur, naux, 1.0, d_zmat, naux, d_tmp_nr, naux, 0.0, d_r5, r_cur, oz_m);
 
-        v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_pi1, naux, d_v_lo, naux, 0.0, d_tmpp, naux, oz);
-        v7_gemm(device, 'T', 'N', r_cur, naux, naux, 1.0, d_zmat, naux, d_tmpp, naux, 0.0, d_tmp_nr, r_cur, oz);
-        v7_gemm(device, 'N', 'N', naux, naux, r_cur, -1.0, d_zr, naux, d_tmp_nr, r_cur, 1.0, d_tmpp3, naux, oz);
+        v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_pi1, naux, d_a0, naux, 0.0, d_tmpp, naux, oz_m);
+        v7_gemm(device, 'N', 'N', naux, naux, naux, -1.0, d_k_aux, naux, d_tmpp, naux, 1.0, d_tmpp3, naux, oz_m);
 
         double* r2 = d_r2;
         double* r4 = d_r4;
@@ -2306,13 +2834,9 @@ struct DysonAuxSolver {
         const double* r3 = d_r3;
         const double* r5 = d_r5;
         const double* lam_p = d_lam;
-        parallel_for(device, rr, [=] __device__(i64 idx) { r2[idx] = dd1[idx] * r5[idx]; });
-        v7_gemm(device, 'N', 'N', naux, r_cur, r_cur, 1.0, d_zmat, naux, d_r2, r_cur, 0.0, d_tmp_nr, naux, oz);
-        v7_gemm(device, 'N', 'T', naux, naux, r_cur, -1.0, d_tmp_nr, naux, d_zmat, naux, 1.0, d_tmpp3, naux, oz);
-
         parallel_for(device, rr, [=] __device__(i64 idx) { r2[idx] = dd1[idx] * r1[idx]; });
-        v7_gemm(device, 'N', 'N', naux, r_cur, r_cur, 1.0, d_zmat, naux, d_r2, r_cur, 0.0, d_tmp_nr, naux, oz);
-        v7_gemm(device, 'N', 'T', naux, naux, r_cur, -1.0, d_tmp_nr, naux, d_vul, naux, 1.0, d_tmpp3, naux, oz);
+        v7_gemm(device, 'N', 'N', naux, r_cur, r_cur, 1.0, d_zmat, naux, d_r2, r_cur, 0.0, d_tmp_nr, naux, oz_m);
+        v7_gemm(device, 'N', 'T', naux, naux, r_cur, -1.0, d_tmp_nr, naux, d_vul, naux, 1.0, d_tmpp3, naux, oz_m);
 
         const double* tp3 = d_tmpp3;
         parallel_for(device, nn, [=] __device__(i64 idx) {
@@ -2321,8 +2845,8 @@ struct DysonAuxSolver {
           d_wc1[idx] = tp3[p + q * naux64] - tp3[q + p * naux64];
         });
 
-        v7_gemm(device, 'N', 'N', r_cur, r_cur, r_cur, 1.0, d_r2, r_cur, d_c0t, r_cur, 0.0, d_r3, r_cur, oz);
-        v7_gemm(device, 'N', 'N', r_cur, r_cur, r_cur, 1.0, d_rm0, r_cur, d_r1, r_cur, 0.0, d_r2, r_cur, oz);
+        v7_gemm(device, 'N', 'N', r_cur, r_cur, r_cur, 1.0, d_r2, r_cur, d_c0t, r_cur, 0.0, d_r3, r_cur, oz_m);
+        v7_gemm(device, 'N', 'N', r_cur, r_cur, r_cur, 1.0, d_rm0, r_cur, d_r1, r_cur, 0.0, d_r2, r_cur, oz_m);
         parallel_for(device, rr, [=] __device__(i64 idx) {
           const i64 p = idx % r64;
           const i64 q = idx / r64;
@@ -2337,10 +2861,16 @@ struct DysonAuxSolver {
           }
           r4[idx] = v;
         });
-        apply_near_dd2(device, r_cur, /*is_mode2=*/true, st.dd2_plan, d_lam, d_dd1, d_r1, d_c0t, d_r2, d_r3, d_r4, oz);
+        apply_near_dd2(device, r_cur, /*is_mode2=*/true, st.dd2_plan, d_lam, d_dd1, d_r1, d_c0t, d_r2, d_r3, d_r4, oz_m);
         antisymmetrize_cm(device, r_cur, d_r4);
-        v7_gemm(device, 'N', 'N', naux, r_cur, r_cur, 1.0, d_zmat, naux, d_r4, r_cur, 0.0, d_tmp_nr, naux, oz);
-        v7_gemm(device, 'N', 'T', naux, naux, r_cur, -1.0, d_tmp_nr, naux, d_zmat, naux, 1.0, d_wc1, naux, oz);
+        // Fuse antisymmetric part of (dd1 o r5) directly into d_r4 before ONE Z @ d_r4 @ Z^T (saves 2 naux^3 GEMMs!).
+        parallel_for(device, rr, [=] __device__(i64 idx) {
+          const i64 p = idx % r64;
+          const i64 q = idx / r64;
+          r4[idx] += dd1[idx] * (r5[idx] - r5[q + p * r64]);
+        });
+        v7_gemm(device, 'N', 'N', naux, r_cur, r_cur, 1.0, d_zmat, naux, d_r4, r_cur, 0.0, d_tmp_nr, naux, oz_m);
+        v7_gemm(device, 'N', 'T', naux, naux, r_cur, -1.0, d_tmp_nr, naux, d_zmat, naux, 1.0, d_wc1, naux, oz_m);
         antisymmetrize_cm(device, naux, d_wc1);
       }
     } else {
@@ -2387,20 +2917,27 @@ struct DysonAuxSolver {
     }
 
     if (do_mr_ring) {
-      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wmr_1, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz);
-      v7_gemm(device, 'N', 'N', naux, naux, naux, -1.0, d_tmpp, naux, d_wmr_1, naux, 1.0, d_wc1, naux, oz);
-      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wmr_2, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz);
-      v7_gemm(device, 'N', 'N', naux, naux, naux, +2.0, d_tmpp, naux, d_wmr_2, naux, 1.0, d_wc1, naux, oz);
+      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wmr_1, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz_m);
+      v7_gemm(device, 'N', 'N', naux, naux, naux, -1.0, d_tmpp, naux, d_wmr_1, naux, 1.0, d_wc1, naux, oz_m);
+      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wmr_2, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz_m);
+      v7_gemm(device, 'N', 'N', naux, naux, naux, +2.0, d_tmpp, naux, d_wmr_2, naux, 1.0, d_wc1, naux, oz_m);
       antisymmetrize_cm(device, naux, d_wc1);
     } else if (do_mr_ring_diff && c_rd != 0.0) {
-      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wmr_1, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz);
-      v7_gemm(device, 'N', 'N', naux, naux, naux, -c_rd, d_tmpp, naux, d_wmr_1, naux, 1.0, d_wc1, naux, oz);
-      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wmr_2, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz);
-      v7_gemm(device, 'N', 'N', naux, naux, naux, +2.0 * c_rd, d_tmpp, naux, d_wmr_2, naux, 1.0, d_wc1, naux, oz);
-      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wmr_lo1, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz);
-      v7_gemm(device, 'N', 'N', naux, naux, naux, +c_rd, d_tmpp, naux, d_wmr_lo1, naux, 1.0, d_wc1, naux, oz);
-      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wmr_lo2, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz);
-      v7_gemm(device, 'N', 'N', naux, naux, naux, -2.0 * c_rd, d_tmpp, naux, d_wmr_lo2, naux, 1.0, d_wc1, naux, oz);
+      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wmr_1, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz_m);
+      v7_gemm(device, 'N', 'N', naux, naux, naux, -c_rd, d_tmpp, naux, d_wmr_1, naux, 1.0, d_wc1, naux, oz_m);
+      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wmr_2, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz_m);
+      v7_gemm(device, 'N', 'N', naux, naux, naux, +2.0 * c_rd, d_tmpp, naux, d_wmr_2, naux, 1.0, d_wc1, naux, oz_m);
+      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wmr_lo1, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz_m);
+      v7_gemm(device, 'N', 'N', naux, naux, naux, +c_rd, d_tmpp, naux, d_wmr_lo1, naux, 1.0, d_wc1, naux, oz_m);
+      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wmr_lo2, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz_m);
+      v7_gemm(device, 'N', 'N', naux, naux, naux, -2.0 * c_rd, d_tmpp, naux, d_wmr_lo2, naux, 1.0, d_wc1, naux, oz_m);
+      antisymmetrize_cm(device, naux, d_wc1);
+    } else if (do_mr_log_rpa && c_rd != 0.0) {
+      // Exact 2nd magnetic derivative of Log-RPA OS-MR: -0.5 * c_rd * (W_hi Pi1 W_hi - W_lo Pi1 W_lo).
+      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wmr_1, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz_m);
+      v7_gemm(device, 'N', 'N', naux, naux, naux, -0.5 * c_rd, d_tmpp, naux, d_wmr_1, naux, 1.0, d_wc1, naux, oz_m);
+      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wmr_lo1, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz_m);
+      v7_gemm(device, 'N', 'N', naux, naux, naux, +0.5 * c_rd, d_tmpp, naux, d_wmr_lo1, naux, 1.0, d_wc1, naux, oz_m);
       antisymmetrize_cm(device, naux, d_wc1);
     }
   }
@@ -2414,14 +2951,15 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
                       int npoints, int naux, int noc, int nv, const double* d_eo, const double* d_ev,
                       const double* d_b0, const double* d_b1, const double* d_f1_oo_row, const double* d_f1_vv_row,
                       const double* omegas, const double* weights, int nomega, const V7NmrOpts& opts, bool do_dyson,
-                      bool do_mr_ring, bool do_mr_ring_diff, const double* d_v_lo, const double* d_v_hi,
-                      double* d_p0_oo, double* d_p0_vv, double* d_gam0, double* d_p1_oo, double* d_p1_vv,
-                      double* d_gam1, double* d_m_v_lo, double* d_m_v_hi, double* d_m_k_aux, double& ec_dyson,
-                      double& ec_mr_ring_tot, double& ec_mr_ring_ss) {
+                      bool do_mr_ring, bool do_mr_ring_diff, bool do_mr_log_rpa, const double* d_v_lo,
+                      const double* d_v_hi, double* d_p0_oo, double* d_p0_vv, double* d_gam0, double* d_p1_oo,
+                      double* d_p1_vv, double* d_gam1, double* d_m_v_lo, double* d_m_v_hi, double* d_m_k_aux,
+                      double& ec_dyson, double& ec_mr_ring_tot, double& ec_mr_ring_ss, double* out_e_omega = nullptr,
+                      double* out_de_dw = nullptr) {
   ec_dyson = 0.0;
   ec_mr_ring_tot = 0.0;
   ec_mr_ring_ss = 0.0;
-  if (nomega <= 0 || noc <= 0 || nv <= 0 || (!do_dyson && !do_mr_ring && !do_mr_ring_diff)) return;
+  if (nomega <= 0 || noc <= 0 || nv <= 0 || (!do_dyson && !do_mr_ring && !do_mr_ring_diff && !do_mr_log_rpa)) return;
 
   const i64 naux64 = naux, noc64 = noc, nv64 = nv;
   const i64 nn = naux64 * naux64;
@@ -2438,7 +2976,7 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
 
   DysonAuxSolver dyson;
   dyson.init(dev, df_j, d_co_full, nocc_full, points, npoints, naux, opts, do_dyson, do_mr_ring, do_mr_ring_diff,
-             d_v_lo, d_v_hi);
+             do_mr_log_rpa, d_v_lo, d_v_hi);
   if (!dyson.active()) return;
 
   // Lean 1-direction streaming per-frequency workspace:
@@ -2458,8 +2996,9 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
   double* d_pi1 = need_mag ? ar.alloc<double>(nn) : nullptr;
   double* d_wc0 = ar.alloc<double>(nn);
   double* d_wc1 = need_mag ? ar.alloc<double>(nn) : nullptr;
-  double* d_tmpp = ar.alloc<double>(nn);
-  double* d_tmpp2 = ar.alloc<double>(nn);
+  // Share dyson.d_tmpp / d_tmpp2 (disjoint from dyson.eval_ground / eval_mag; saves 2 * nn).
+  double* d_tmpp = dyson.d_tmpp;
+  double* d_tmpp2 = dyson.d_tmpp2;
 
   for (int m = 0; m < nomega; ++m) {
     ArenaScope sc_freq(ar);
@@ -2483,12 +3022,16 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
 
     // 2) Ground-state Dyson + optional MR-OS-Ring -> Wc0, energies, m_v_lo/hi, m_k_aux, frequency-common factors
     DysonAuxFreqState fstate;
+    double ew_m = 0.0;
     dyson.eval_ground(d_pi0, scale, d_wc0, d_m_v_lo, d_m_v_hi, d_m_k_aux, ec_dyson, ec_mr_ring_tot, ec_mr_ring_ss,
-                      fstate);
+                      fstate, &ew_m);
+    if (out_e_omega) out_e_omega[m] = ew_m;
 
-    // 3) Ground-state contractions using ONE O(N_aux^2 N_o N_v) GEMM: d_s1 = B0 @ Wc0
+    // 3) Ground-state response contractions using ONE O(N_aux^2 N_o N_v) GEMM: d_s1 = B0 @ Wc0
+    //    Ground-state energy ew_m above stayed at exact 8-slice oz; NMR response contractions use oz_resp (6-slice).
+    const int oz_resp = need_mag ? nmr_mag_oz(dev, oz) : oz;
     v7_gemm(dev, 'N', 'N', static_cast<int>(nov), naux, naux, 1.0, d_b0, static_cast<int>(nov), d_wc0, naux, 0.0, d_s1,
-            static_cast<int>(nov), oz);
+            static_cast<int>(nov), oz_resp);
     parallel_for(dev, nbuf, [=] __device__(i64 idx) {
       const i64 a = idx % nv64;
       const i64 i = (idx / nv64) % noc64;
@@ -2501,26 +3044,31 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
       d_yr[idx] = gr * wb;
       d_yi[idx] = gi * wb;
     });
+    // Exact zero-cost analytic frequency derivative de(w_m)/dw_m = Tr[Wc0 * dPi0/dw_m] = -4*s * <Xi, Yr>.
+    if (out_de_dw) {
+      out_de_dw[m] = (-4.0 * kSpinFactor) * dot_prod(dev, nbuf, d_xi, d_yr, dyson.d_acc);
+    }
 
     // P0_vv += (-2s*scale) * (yr_pa^T xr_pa - yi_pa^T xi_pa)
-    v7_gemm(dev, 'N', 'T', nv, nv, static_cast<int>(naux64 * noc64), +1.0, d_yr, nv, d_xr, nv, 0.0, d_tvv, nv, oz);
-    v7_gemm(dev, 'N', 'T', nv, nv, static_cast<int>(naux64 * noc64), -1.0, d_yi, nv, d_xi, nv, 1.0, d_tvv, nv, oz);
+    v7_gemm(dev, 'N', 'T', nv, nv, static_cast<int>(naux64 * noc64), +1.0, d_yr, nv, d_xr, nv, 0.0, d_tvv, nv, oz_resp);
+    v7_gemm(dev, 'N', 'T', nv, nv, static_cast<int>(naux64 * noc64), -1.0, d_yi, nv, d_xi, nv, 1.0, d_tvv, nv, oz_resp);
     accum_sym_row(dev, nv, -2.0 * kSpinFactor * scale, d_tvv, d_p0_vv);
 
     // P0_oo += (+2s*scale) * (xr_o yr_o^T - xi_o yi_o^T)
     transpose_pia_to_ipa(dev, naux, noc, nv, d_xr, d_s1);
     transpose_pia_to_ipa(dev, naux, noc, nv, d_yr, d_s2);
     v7_gemm(dev, 'T', 'N', noc, noc, static_cast<int>(naux64 * nv64), +1.0, d_s1, static_cast<int>(naux64 * nv64), d_s2,
-            static_cast<int>(naux64 * nv64), 0.0, d_too, noc, oz);
+            static_cast<int>(naux64 * nv64), 0.0, d_too, noc, oz_resp);
     transpose_pia_to_ipa(dev, naux, noc, nv, d_xi, d_s1);
     transpose_pia_to_ipa(dev, naux, noc, nv, d_yi, d_s2);
     v7_gemm(dev, 'T', 'N', noc, noc, static_cast<int>(naux64 * nv64), -1.0, d_s1, static_cast<int>(naux64 * nv64), d_s2,
-            static_cast<int>(naux64 * nv64), 1.0, d_too, noc, oz);
+            static_cast<int>(naux64 * nv64), 1.0, d_too, noc, oz_resp);
     accum_sym_row(dev, noc, +2.0 * kSpinFactor * scale, d_too, d_p0_oo);
 
     // 4) Stream ONE magnetic Cartesian direction x in {0, 1, 2} at a time
     if (need_mag) {
       const double inv2s = 1.0 / (2.0 * kSpinFactor);
+      const int oz_mag = nmr_mag_oz(dev, oz);
 
       for (int x = 0; x < 3; ++x) {
         const double* b1x = d_b1 + x * nbuf;
@@ -2529,8 +3077,8 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
         double* gam1x = d_gam1 + x * nbuf;
 
         // 4a) Form d_pi1 (1*nn) from F1_x(Xr, Xi)
-        apply_covariant_f1_single(dev, naux, noc, nv, d_xr, foo, fvv, d_s3, d_s4, d_s1, oz);
-        apply_covariant_f1_single(dev, naux, noc, nv, d_xi, foo, fvv, d_s3, d_s4, d_s2, oz);
+        apply_covariant_f1_single(dev, naux, noc, nv, d_xr, foo, fvv, d_s3, d_s4, d_s1, oz_mag);
+        apply_covariant_f1_single(dev, naux, noc, nv, d_xi, foo, fvv, d_s3, d_s4, d_s2, oz_mag);
         parallel_for(dev, nbuf, [=] __device__(i64 idx) {
           const i64 a = idx % nv64;
           const i64 i = (idx / nv64) % noc64;
@@ -2539,9 +3087,9 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
           d_s3[idx] = (w * inv) * d_s1[idx] + (d * inv) * d_s2[idx];
         });
         v7_gemm(dev, 'T', 'N', naux, naux, static_cast<int>(nov), 1.0, b1x, static_cast<int>(nov), d_xi,
-                static_cast<int>(nov), 0.0, d_tmpp, naux, oz);
+                static_cast<int>(nov), 0.0, d_tmpp, naux, oz_mag);
         v7_gemm(dev, 'T', 'N', naux, naux, static_cast<int>(nov), 1.0, d_b0, static_cast<int>(nov), d_s3,
-                static_cast<int>(nov), 0.0, d_tmpp2, naux, oz);
+                static_cast<int>(nov), 0.0, d_tmpp2, naux, oz_mag);
         parallel_for(dev, nn, [=] __device__(i64 idx) {
           const i64 p = idx % naux64;
           const i64 q = idx / naux64;
@@ -2553,12 +3101,12 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
         dyson.eval_mag(d_pi0, d_pi1, d_wc1, fstate);
 
         // 4c) Commuted F1_x(Yr, Yi) -> (wchi1, wpsi1) + TWO O(N_aux^2 N_o N_v) GEMMs
-        apply_covariant_f1_single(dev, naux, noc, nv, d_yr, foo, fvv, d_s3, d_s4, d_s1, oz);
-        apply_covariant_f1_single(dev, naux, noc, nv, d_yi, foo, fvv, d_s3, d_s4, d_s2, oz);
+        apply_covariant_f1_single(dev, naux, noc, nv, d_yr, foo, fvv, d_s3, d_s4, d_s1, oz_mag);
+        apply_covariant_f1_single(dev, naux, noc, nv, d_yi, foo, fvv, d_s3, d_s4, d_s2, oz_mag);
         v7_gemm(dev, 'N', 'N', static_cast<int>(nov), naux, naux, 1.0, b1x, static_cast<int>(nov), d_wc0, naux, 0.0,
-                d_s3, static_cast<int>(nov), oz);
+                d_s3, static_cast<int>(nov), oz_mag);
         v7_gemm(dev, 'N', 'T', static_cast<int>(nov), naux, naux, 1.0, d_b0, static_cast<int>(nov), d_wc1, naux, 0.0,
-                d_s4, static_cast<int>(nov), oz);
+                d_s4, static_cast<int>(nov), oz_mag);
 
         parallel_for(dev, nbuf, [=] __device__(i64 idx) {
           const i64 a = idx % nv64;
@@ -2579,18 +3127,18 @@ void run_part_a_dyson(Device& dev, const GtoDf& df_j, const double* d_co_full, i
           d_s2[idx] = gi * wb1 + 0.5 * gr * wc1b0 - wpsi1;
         });
 
-        v7_gemm(dev, 'N', 'T', nv, nv, static_cast<int>(naux64 * noc64), +1.0, d_xr, nv, d_s1, nv, 0.0, d_tvv, nv, oz);
-        v7_gemm(dev, 'N', 'T', nv, nv, static_cast<int>(naux64 * noc64), -1.0, d_xi, nv, d_s2, nv, 1.0, d_tvv, nv, oz);
+        v7_gemm(dev, 'N', 'T', nv, nv, static_cast<int>(naux64 * noc64), +1.0, d_xr, nv, d_s1, nv, 0.0, d_tvv, nv, oz_mag);
+        v7_gemm(dev, 'N', 'T', nv, nv, static_cast<int>(naux64 * noc64), -1.0, d_xi, nv, d_s2, nv, 1.0, d_tvv, nv, oz_mag);
         accum_antisym_row(dev, nv, -2.0 * kSpinFactor * scale, d_tvv, d_p1_vv + x * nvv);
 
         transpose_pia_to_ipa(dev, naux, noc, nv, d_s1, d_s3);
         transpose_pia_to_ipa(dev, naux, noc, nv, d_xr, d_s4);
         v7_gemm(dev, 'T', 'N', noc, noc, static_cast<int>(naux64 * nv64), +1.0, d_s3, static_cast<int>(naux64 * nv64),
-                d_s4, static_cast<int>(naux64 * nv64), 0.0, d_too, noc, oz);
+                d_s4, static_cast<int>(naux64 * nv64), 0.0, d_too, noc, oz_mag);
         transpose_pia_to_ipa(dev, naux, noc, nv, d_s2, d_s3);
         transpose_pia_to_ipa(dev, naux, noc, nv, d_xi, d_s4);
         v7_gemm(dev, 'T', 'N', noc, noc, static_cast<int>(naux64 * nv64), -1.0, d_s3, static_cast<int>(naux64 * nv64),
-                d_s4, static_cast<int>(naux64 * nv64), 1.0, d_too, noc, oz);
+                d_s4, static_cast<int>(naux64 * nv64), 1.0, d_too, noc, oz_mag);
         accum_antisym_row(dev, noc, +2.0 * kSpinFactor * scale, d_too, d_p1_oo + x * noo);
       }
     }
@@ -2654,17 +3202,14 @@ void run_part_b_mros(Device& dev, int naux, int noc, int nv, const double* eo_ac
   double* d_ev0_r = ar.alloc<double>(nv);
   double* d_ev0_i = ar.alloc<double>(nv);
 
-  // Lean 3-index workspace: 11 * nbuf max (d_b0_ipa + d_u0[2] + d_u0_ipa[2] + d_s1[2] + d_s2[2] + d_s3[2])
+  // Ultra-lean 3-index workspace: 7 * nbuf max (d_b0_ipa + d_u0[2] + d_s1[2] + d_s2[2]), saving 4*nbuf (~630 MiB on
+  // Caffeine) so Ozaki-I always keeps >= 500 MiB arena headroom and never falls back to 1:64 FP64 SIMT.
   double* d_s1_r = ar.alloc<double>(nbuf);
   double* d_s1_i = ar.alloc<double>(nbuf);
   double* d_u0_r = do_resp ? ar.alloc<double>(nbuf) : nullptr;
   double* d_u0_i = do_resp ? ar.alloc<double>(nbuf) : nullptr;
-  double* d_u0_ipa_r = do_resp ? ar.alloc<double>(nbuf) : nullptr;
-  double* d_u0_ipa_i = do_resp ? ar.alloc<double>(nbuf) : nullptr;
   double* d_s2_r = (need_mag && do_resp) ? ar.alloc<double>(nbuf) : nullptr;
   double* d_s2_i = (need_mag && do_resp) ? ar.alloc<double>(nbuf) : nullptr;
-  double* d_s3_r = (need_mag && do_resp) ? ar.alloc<double>(nbuf) : nullptr;
-  double* d_s3_i = (need_mag && do_resp) ? ar.alloc<double>(nbuf) : nullptr;
 
   double* d_x0_r = ar.alloc<double>(nn);
   double* d_x0_i = ar.alloc<double>(nn);
@@ -2840,9 +3385,11 @@ void run_part_b_mros(Device& dev, int naux, int noc, int nv, const double* eo_ac
 
     // 5) Factored U0 = W0 @ B0 (ONLY 1 real GEMM / 2 complex GEMMs instead of 3 / 10!)
     //    Reused for gam0, Q0_vv, Q0_oo, AND all 3 magnetic directions!
+    //    Ground-state energies ec_os_hi / ec_os_lo above stayed at exact 8-slice oz; response steps use oz_mag.
+    const int oz_mag = nmr_mag_oz(dev, oz);
     v7_cgemm_split(dev, 'N', 'N', static_cast<int>(nov), naux, naux, 1.0, d_b0, nullptr, static_cast<int>(nov), d_w0_r,
                    is_cplx ? d_w0_i : nullptr, naux, 0.0, d_u0_r, is_cplx ? d_u0_i : nullptr, static_cast<int>(nov),
-                   oz);
+                   oz_mag);
     if (!is_cplx) {
       parallel_for(dev, nbuf, [=] __device__(i64 idx) {
         const i64 a = idx % nv64;
@@ -2884,7 +3431,7 @@ void run_part_b_mros(Device& dev, int naux, int noc, int nv, const double* eo_ac
 
     // 7) Ground-state Q0_vv = B0^T @ (eo0 * U0) and P0_vv += Re[d1_v * Q0_vv] (d_s1 already holds eo0 * U0!)
     v7_cgemm_split(dev, 'N', 'T', nv, nv, static_cast<int>(naux64 * noc64), 1.0, d_b0, nullptr, nv, d_s1_r,
-                   is_cplx ? d_s1_i : nullptr, nv, 0.0, d_q0v_r, is_cplx ? d_q0v_i : nullptr, nv, oz);
+                   is_cplx ? d_s1_i : nullptr, nv, 0.0, d_q0v_r, is_cplx ? d_q0v_i : nullptr, nv, oz_mag);
     symmetrize_cm(dev, nv, d_q0v_r);
     if (is_cplx) symmetrize_cm(dev, nv, d_q0v_i);
     if (!is_cplx) {
@@ -2899,25 +3446,22 @@ void run_part_b_mros(Device& dev, int naux, int noc, int nv, const double* eo_ac
     }
     accum_sym_row(dev, nv, 1.0, d_dp0v_r, d_p0_vv);
 
-    // 8) Ground-state Q0_oo = (ev0 * U0_ipa)^T @ B0_ipa and P0_oo += Re[d1_o * Q0_oo]
-    transpose_pia_to_ipa(dev, naux, noc, nv, d_u0_r, d_u0_ipa_r);
-    if (is_cplx) transpose_pia_to_ipa(dev, naux, noc, nv, d_u0_i, d_u0_ipa_i);
+    // 8) Ground-state Q0_oo = (ev0 * U0_ipa)^T @ B0_ipa and P0_oo += Re[d1_o * Q0_oo] (transposed into d_s1, 0 u0_ipa)
+    transpose_pia_to_ipa(dev, naux, noc, nv, d_u0_r, d_s1_r);
+    if (is_cplx) transpose_pia_to_ipa(dev, naux, noc, nv, d_u0_i, d_s1_i);
     if (!is_cplx) {
-      parallel_for(dev, nbuf, [=] __device__(i64 idx) {
-        const i64 a = idx % nv64;
-        d_s1_r[idx] = d_ev0_r[a] * d_u0_ipa_r[idx];
-      });
+      parallel_for(dev, nbuf, [=] __device__(i64 idx) { d_s1_r[idx] *= d_ev0_r[idx % nv64]; });
     } else {
       parallel_for(dev, nbuf, [=] __device__(i64 idx) {
         const i64 a = idx % nv64;
-        const Cplx v = cmul({d_ev0_r[a], d_ev0_i[a]}, {d_u0_ipa_r[idx], d_u0_ipa_i[idx]});
+        const Cplx v = cmul({d_ev0_r[a], d_ev0_i[a]}, {d_s1_r[idx], d_s1_i[idx]});
         d_s1_r[idx] = v.r;
         d_s1_i[idx] = v.i;
       });
     }
     v7_cgemm_split(dev, 'T', 'N', noc, noc, static_cast<int>(naux64 * nv64), 1.0, d_s1_r, is_cplx ? d_s1_i : nullptr,
                    static_cast<int>(naux64 * nv64), d_b0_ipa, nullptr, static_cast<int>(naux64 * nv64), 0.0, d_q0o_r,
-                   is_cplx ? d_q0o_i : nullptr, noc, oz);
+                   is_cplx ? d_q0o_i : nullptr, noc, oz_mag);
     symmetrize_cm(dev, noc, d_q0o_r);
     if (is_cplx) symmetrize_cm(dev, noc, d_q0o_i);
     if (!is_cplx) {
@@ -2932,7 +3476,7 @@ void run_part_b_mros(Device& dev, int naux, int noc, int nv, const double* eo_ac
     }
     accum_sym_row(dev, noc, 1.0, d_dp0o_r, d_p0_oo);
 
-    // 9) First-order magnetic response (streamed x = 0, 1, 2 with factored U1 = W0 B1 - W1 B0)
+    // 9) First-order magnetic response (streamed x = 0, 1, 2 with factored U1 = W0 B1 - W1 B0 in 7*nbuf)
     if (!need_mag) continue;
     for (int x = 0; x < 3; ++x) {
       const double* b1x = d_b1 + x * nbuf;
@@ -2955,11 +3499,11 @@ void run_part_b_mros(Device& dev, int naux, int noc, int nv, const double* eo_ac
       // Build A1 = (eo0 * B1 + eo1 @ B0) * ev0 + eo0 * (B0 @ ev1) in d_s1
       v7_cgemm_split(dev, 'N', 'T', static_cast<int>(naux64 * nv64), noc, noc, 1.0, d_b0_ipa, nullptr,
                      static_cast<int>(naux64 * nv64), d_eo1_r, is_cplx ? d_eo1_i : nullptr, noc, 0.0, d_s2_r,
-                     is_cplx ? d_s2_i : nullptr, static_cast<int>(naux64 * nv64), oz);
+                     is_cplx ? d_s2_i : nullptr, static_cast<int>(naux64 * nv64), oz_mag);
       transpose_ipa_to_pia(dev, naux, noc, nv, d_s2_r, d_s1_r);
       if (is_cplx) transpose_ipa_to_pia(dev, naux, noc, nv, d_s2_i, d_s1_i);
       v7_cgemm_split(dev, 'T', 'N', nv, static_cast<int>(naux64 * noc64), nv, 1.0, d_ev1_r, is_cplx ? d_ev1_i : nullptr,
-                     nv, d_b0, nullptr, nv, 0.0, d_s2_r, is_cplx ? d_s2_i : nullptr, nv, oz);
+                     nv, d_b0, nullptr, nv, 0.0, d_s2_r, is_cplx ? d_s2_i : nullptr, nv, oz_mag);
       if (!is_cplx) {
         parallel_for(dev, nbuf, [=] __device__(i64 idx) {
           const i64 a = idx % nv64;
@@ -2985,23 +3529,23 @@ void run_part_b_mros(Device& dev, int naux, int noc, int nv, const double* eo_ac
       // X1 = antisym(A1 @ B0^T - A0 @ B1^T)
       v7_cgemm_split(dev, 'T', 'N', naux, naux, static_cast<int>(nov), +1.0, d_s1_r, is_cplx ? d_s1_i : nullptr,
                      static_cast<int>(nov), d_b0, nullptr, static_cast<int>(nov), 0.0, d_x1_r,
-                     is_cplx ? d_x1_i : nullptr, naux, oz);
+                     is_cplx ? d_x1_i : nullptr, naux, oz_mag);
       fill_a0(is_cplx, d_s2_r, d_s2_i);
       v7_cgemm_split(dev, 'T', 'N', naux, naux, static_cast<int>(nov), -1.0, d_s2_r, is_cplx ? d_s2_i : nullptr,
                      static_cast<int>(nov), b1x, nullptr, static_cast<int>(nov), 1.0, d_x1_r,
-                     is_cplx ? d_x1_i : nullptr, naux, oz);
+                     is_cplx ? d_x1_i : nullptr, naux, oz_mag);
       antisymmetrize_cm(dev, naux, d_x1_r);
       if (is_cplx) antisymmetrize_cm(dev, naux, d_x1_i);
 
       // W1 = -2 * cw * (V_hi X1 V_hi - V_lo X1 V_lo) (complex skew-sym)
       v7_cgemm_split(dev, 'N', 'N', naux, naux, naux, 1.0, d_v_hi, nullptr, naux, d_x1_r, is_cplx ? d_x1_i : nullptr,
-                     naux, 0.0, d_t1_r, is_cplx ? d_t1_i : nullptr, naux, oz);
+                     naux, 0.0, d_t1_r, is_cplx ? d_t1_i : nullptr, naux, oz_mag);
       v7_cgemm_split(dev, 'N', 'N', naux, naux, naux, 1.0, d_t1_r, is_cplx ? d_t1_i : nullptr, naux, d_v_hi, nullptr,
-                     naux, 0.0, d_t2_r, is_cplx ? d_t2_i : nullptr, naux, oz);
+                     naux, 0.0, d_t2_r, is_cplx ? d_t2_i : nullptr, naux, oz_mag);
       v7_cgemm_split(dev, 'N', 'N', naux, naux, naux, 1.0, d_v_lo, nullptr, naux, d_x1_r, is_cplx ? d_x1_i : nullptr,
-                     naux, 0.0, d_t1_r, is_cplx ? d_t1_i : nullptr, naux, oz);
+                     naux, 0.0, d_t1_r, is_cplx ? d_t1_i : nullptr, naux, oz_mag);
       v7_cgemm_split(dev, 'N', 'N', naux, naux, naux, -1.0, d_t1_r, is_cplx ? d_t1_i : nullptr, naux, d_v_lo, nullptr,
-                     naux, 1.0, d_t2_r, is_cplx ? d_t2_i : nullptr, naux, oz);
+                     naux, 1.0, d_t2_r, is_cplx ? d_t2_i : nullptr, naux, oz_mag);
       if (!is_cplx) {
         parallel_for(dev, nn, [=] __device__(i64 idx) { d_w1_r[idx] = (-2.0 * cw.r) * d_t2_r[idx]; });
         antisymmetrize_cm(dev, naux, d_w1_r);
@@ -3019,29 +3563,41 @@ void run_part_b_mros(Device& dev, int naux, int noc, int nv, const double* eo_ac
       // ONLY 2 real GEMMs (real nodes) / 4 real GEMMs (complex nodes) instead of 6 / 20!
       v7_cgemm_split(dev, 'N', 'T', static_cast<int>(nov), naux, naux, +1.0, b1x, nullptr, static_cast<int>(nov),
                      d_w0_r, is_cplx ? d_w0_i : nullptr, naux, 0.0, d_s1_r, is_cplx ? d_s1_i : nullptr,
-                     static_cast<int>(nov), oz);
+                     static_cast<int>(nov), oz_mag);
       v7_cgemm_split(dev, 'N', 'T', static_cast<int>(nov), naux, naux, -1.0, d_b0, nullptr, static_cast<int>(nov),
                      d_w1_r, is_cplx ? d_w1_i : nullptr, naux, 1.0, d_s1_r, is_cplx ? d_s1_i : nullptr,
-                     static_cast<int>(nov), oz);
+                     static_cast<int>(nov), oz_mag);
 
-      // d_s3 = eo1 @ U0 (in PIA) via U0_ipa @ eo1^T
-      v7_cgemm_split(dev, 'N', 'T', static_cast<int>(naux64 * nv64), noc, noc, 1.0, d_u0_ipa_r,
-                     is_cplx ? d_u0_ipa_i : nullptr, static_cast<int>(naux64 * nv64), d_eo1_r,
-                     is_cplx ? d_eo1_i : nullptr, noc, 0.0, d_s2_r, is_cplx ? d_s2_i : nullptr,
-                     static_cast<int>(naux64 * nv64), oz);
-      transpose_ipa_to_pia(dev, naux, noc, nv, d_s2_r, d_s3_r);
-      if (is_cplx) transpose_ipa_to_pia(dev, naux, noc, nv, d_s2_i, d_s3_i);
+      // Q1_vv term 2 FIRST: -B1^T @ (eo0 * U0) (uses d_s2, freeing d_s3 completely!)
+      if (!is_cplx) {
+        parallel_for(dev, nbuf, [=] __device__(i64 idx) {
+          const i64 i = (idx / nv64) % noc64;
+          d_s2_r[idx] = d_eo0_r[i] * d_u0_r[idx];
+        });
+      } else {
+        parallel_for(dev, nbuf, [=] __device__(i64 idx) {
+          const i64 i = (idx / nv64) % noc64;
+          const Cplx eo_u0 = cmul({d_eo0_r[i], d_eo0_i[i]}, {d_u0_r[idx], d_u0_i[idx]});
+          d_s2_r[idx] = eo_u0.r;
+          d_s2_i[idx] = eo_u0.i;
+        });
+      }
+      v7_cgemm_split(dev, 'N', 'T', nv, nv, static_cast<int>(naux64 * noc64), -1.0, b1x, nullptr, nv, d_s2_r,
+                     is_cplx ? d_s2_i : nullptr, nv, 0.0, d_q1v_r, is_cplx ? d_q1v_i : nullptr, nv, oz_mag);
 
-      // d_s2 = W_Bo1 = eo0 * U1 + (eo1 @ U0); accumulate Re[W_Bo1 * ev0] into gam1x; overwrite d_s3 = eo0 * U0
+      // d_s2 = eo1 @ U0 directly in PIA layout via strided-batched GEMM (zero IPA transpose, zero u0_ipa/s3!)
+      v7_cgemm_batched_split(dev, 'N', 'T', nv, noc, noc, 1.0, d_u0_r, is_cplx ? d_u0_i : nullptr, nv, nov, d_eo1_r,
+                             is_cplx ? d_eo1_i : nullptr, noc, 0, 0.0, d_s2_r, is_cplx ? d_s2_i : nullptr, nv, nov,
+                             naux);
+
+      // In-place d_s2 = W_Bo1 = eo0 * U1 + (eo1 @ U0); accumulate Re[W_Bo1 * ev0] into gam1x
       if (!is_cplx) {
         parallel_for(dev, nbuf, [=] __device__(i64 idx) {
           const i64 a = idx % nv64;
           const i64 i = (idx / nv64) % noc64;
-          const double eo = d_eo0_r[i];
-          const double wbo1 = eo * d_s1_r[idx] + d_s3_r[idx];
+          const double wbo1 = d_eo0_r[i] * d_s1_r[idx] + d_s2_r[idx];
           d_s2_r[idx] = wbo1;
           gam1x[idx] += wbo1 * d_ev0_r[a];
-          d_s3_r[idx] = eo * d_u0_r[idx];
         });
       } else {
         parallel_for(dev, nbuf, [=] __device__(i64 idx) {
@@ -3049,30 +3605,25 @@ void run_part_b_mros(Device& dev, int naux, int noc, int nv, const double* eo_ac
           const i64 i = (idx / nv64) % noc64;
           const Cplx eo = {d_eo0_r[i], d_eo0_i[i]};
           const Cplx evv = {d_ev0_r[a], d_ev0_i[a]};
-          const Cplx wbo1 = cadd(cmul(eo, {d_s1_r[idx], d_s1_i[idx]}), {d_s3_r[idx], d_s3_i[idx]});
+          const Cplx wbo1 = cadd(cmul(eo, {d_s1_r[idx], d_s1_i[idx]}), {d_s2_r[idx], d_s2_i[idx]});
           d_s2_r[idx] = wbo1.r;
           d_s2_i[idx] = wbo1.i;
           gam1x[idx] += wbo1.r * evv.r - wbo1.i * evv.i;
-          const Cplx eo_u0 = cmul(eo, {d_u0_r[idx], d_u0_i[idx]});
-          d_s3_r[idx] = eo_u0.r;
-          d_s3_i[idx] = eo_u0.i;
         });
       }
 
-      // Q1_vv = antisym(B0^T @ W_Bo1 - B1^T @ (eo0 * U0))
+      // Q1_vv term 1: +B0^T @ W_Bo1
       v7_cgemm_split(dev, 'N', 'T', nv, nv, static_cast<int>(naux64 * noc64), +1.0, d_b0, nullptr, nv, d_s2_r,
-                     is_cplx ? d_s2_i : nullptr, nv, 0.0, d_q1v_r, is_cplx ? d_q1v_i : nullptr, nv, oz);
-      v7_cgemm_split(dev, 'N', 'T', nv, nv, static_cast<int>(naux64 * noc64), -1.0, b1x, nullptr, nv, d_s3_r,
-                     is_cplx ? d_s3_i : nullptr, nv, 1.0, d_q1v_r, is_cplx ? d_q1v_i : nullptr, nv, oz);
+                     is_cplx ? d_s2_i : nullptr, nv, 1.0, d_q1v_r, is_cplx ? d_q1v_i : nullptr, nv, oz_mag);
       antisymmetrize_cm(dev, nv, d_q1v_r);
       if (is_cplx) antisymmetrize_cm(dev, nv, d_q1v_i);
       exp_frechet_deriv1_accum_row(dev, nv, beta_v, is_cplx, h_av.data(), d_av, f1v, d_q0v_r, d_q0v_i, d_q1v_r,
                                    d_q1v_i, d_d1v_r, d_d1v_i, d_ev1_r, d_ev1_i, d_dp0v_r, d_dp0v_i, d_dp1v_r, d_dp1v_i,
-                                   d_numv_r, d_numv_i, d_p1_vv + x * nvv, oz);
+                                   d_numv_r, d_numv_i, d_p1_vv + x * nvv, oz_mag);
 
       // d_s2 = U0 @ ev1 -> accumulate remaining Re[eo0 * (U0 @ ev1)] into gam1x and form W_Bv1 = U1 * ev0 + (U0 @ ev1)
       v7_cgemm_split(dev, 'T', 'N', nv, static_cast<int>(naux64 * noc64), nv, 1.0, d_ev1_r, is_cplx ? d_ev1_i : nullptr,
-                     nv, d_u0_r, is_cplx ? d_u0_i : nullptr, nv, 0.0, d_s2_r, is_cplx ? d_s2_i : nullptr, nv, oz);
+                     nv, d_u0_r, is_cplx ? d_u0_i : nullptr, nv, 0.0, d_s2_r, is_cplx ? d_s2_i : nullptr, nv, oz_mag);
       if (!is_cplx) {
         parallel_for(dev, nbuf, [=] __device__(i64 idx) {
           const i64 a = idx % nv64;
@@ -3100,29 +3651,28 @@ void run_part_b_mros(Device& dev, int naux, int noc, int nv, const double* eo_ac
       if (is_cplx) transpose_pia_to_ipa(dev, naux, noc, nv, d_s2_i, d_s1_i);
       v7_cgemm_split(dev, 'T', 'N', noc, noc, static_cast<int>(naux64 * nv64), +1.0, d_s1_r, is_cplx ? d_s1_i : nullptr,
                      static_cast<int>(naux64 * nv64), d_b0_ipa, nullptr, static_cast<int>(naux64 * nv64), 0.0, d_q1o_r,
-                     is_cplx ? d_q1o_i : nullptr, noc, oz);
-      transpose_pia_to_ipa(dev, naux, noc, nv, b1x, d_s2_r);
+                     is_cplx ? d_q1o_i : nullptr, noc, oz_mag);
+      transpose_pia_to_ipa(dev, naux, noc, nv, d_u0_r, d_s1_r);
+      if (is_cplx) transpose_pia_to_ipa(dev, naux, noc, nv, d_u0_i, d_s1_i);
       if (!is_cplx) {
-        parallel_for(dev, nbuf, [=] __device__(i64 idx) {
-          const i64 a = idx % nv64;
-          d_s1_r[idx] = d_ev0_r[a] * d_u0_ipa_r[idx];
-        });
+        parallel_for(dev, nbuf, [=] __device__(i64 idx) { d_s1_r[idx] *= d_ev0_r[idx % nv64]; });
       } else {
         parallel_for(dev, nbuf, [=] __device__(i64 idx) {
           const i64 a = idx % nv64;
-          const Cplx v = cmul({d_ev0_r[a], d_ev0_i[a]}, {d_u0_ipa_r[idx], d_u0_ipa_i[idx]});
+          const Cplx v = cmul({d_ev0_r[a], d_ev0_i[a]}, {d_s1_r[idx], d_s1_i[idx]});
           d_s1_r[idx] = v.r;
           d_s1_i[idx] = v.i;
         });
       }
+      transpose_pia_to_ipa(dev, naux, noc, nv, b1x, d_s2_r);
       v7_cgemm_split(dev, 'T', 'N', noc, noc, static_cast<int>(naux64 * nv64), -1.0, d_s1_r, is_cplx ? d_s1_i : nullptr,
                      static_cast<int>(naux64 * nv64), d_s2_r, nullptr, static_cast<int>(naux64 * nv64), 1.0, d_q1o_r,
-                     is_cplx ? d_q1o_i : nullptr, noc, oz);
+                     is_cplx ? d_q1o_i : nullptr, noc, oz_mag);
       antisymmetrize_cm(dev, noc, d_q1o_r);
       if (is_cplx) antisymmetrize_cm(dev, noc, d_q1o_i);
       exp_frechet_deriv1_accum_row(dev, noc, beta_o, is_cplx, h_ao.data(), d_ao, f1o, d_q0o_r, d_q0o_i, d_q1o_r,
                                    d_q1o_i, d_d1o_r, d_d1o_i, d_eo1_r, d_eo1_i, d_dp0o_r, d_dp0o_i, d_dp1o_r, d_dp1o_i,
-                                   d_numo_r, d_numo_i, d_p1_oo + x * noo, oz);
+                                   d_numo_r, d_numo_i, d_p1_oo + x * noo, oz_mag);
     }
   }
 }
@@ -3135,7 +3685,7 @@ void v7_nmr_response_rks(const GtoDf& df_j, const double* co_full, int nocc_full
                          int npoints, const double* omegas, const double* weights, int nomega,
                          const V7NmrOpts& opts, double* p0_oo, double* p0_vv, double* gam0, double* p1_oo,
                          double* p1_vv, double* gam1, double* m_v_lo, double* m_v_hi, double* out_e,
-                         double* m_k_aux) {
+                         double* m_k_aux, double* out_e_omega, double* out_de_dw) {
   LDFT_REQUIRE(ncore >= 0 && ncore <= nocc_full, "gto_v7_nmr: invalid ncore " << ncore);
   LDFT_REQUIRE(opts.fxc_mode >= kDysonDrpa && opts.fxc_mode <= kDysonIsoPggUegCs1,
                "gto_v7_nmr: invalid fxc_mode " << opts.fxc_mode);
@@ -3170,17 +3720,24 @@ void v7_nmr_response_rks(const GtoDf& df_j, const double* co_full, int nocc_full
     out_e[2] = 0.0;
     out_e[3] = 0.0;
   }
+  if (out_e_omega && nomega > 0) std::memset(out_e_omega, 0, static_cast<std::size_t>(nomega) * sizeof(double));
+  if (out_de_dw && nomega > 0) std::memset(out_de_dw, 0, static_cast<std::size_t>(nomega) * sizeof(double));
 
   if (noc <= 0 || nv <= 0 || naux <= 0) return;
 
   const bool do_dyson = opts.include_dyson && (nomega > 0) && (opts.omega_lo > 0.0);
   const bool do_mros_ring_diff =
       opts.include_mros && (nomega > 0) && (opts.mr_mode == kMrRingDiff) && (opts.omega_hi > opts.omega_lo);
-  const bool do_mros_laplace =
-      !do_mros_ring_diff && opts.include_mros && (opts.omega_hi > opts.omega_lo) && (opts.sigma2 > 0.0);
-  const bool do_mros_ring =
-      !do_mros_ring_diff && opts.include_mros && (nomega > 0) && (opts.omega_hi > opts.omega_lo) && (opts.sigma2 < 0.0);
-  if (!do_dyson && !do_mros_laplace && !do_mros_ring && !do_mros_ring_diff) return;
+  const bool do_mros_log_rpa =
+      opts.include_mros && (nomega > 0) && (opts.mr_mode == kMrLogRpa) && (opts.omega_hi > opts.omega_lo);
+  if (do_mros_log_rpa) {
+    LDFT_REQUIRE(opts.sigma2 > 0.0, "gto_v7_nmr: kMrLogRpa requires mr_beta (opts.sigma2) > 0, got " << opts.sigma2);
+  }
+  const bool do_mros_laplace = !do_mros_ring_diff && !do_mros_log_rpa && opts.include_mros &&
+                               (opts.omega_hi > opts.omega_lo) && (opts.sigma2 > 0.0);
+  const bool do_mros_ring = !do_mros_ring_diff && !do_mros_log_rpa && opts.include_mros && (nomega > 0) &&
+                            (opts.omega_hi > opts.omega_lo) && (opts.sigma2 < 0.0);
+  if (!do_dyson && !do_mros_laplace && !do_mros_ring && !do_mros_ring_diff && !do_mros_log_rpa) return;
 
   if (opts.need_mag) {
     LDFT_REQUIRE(b1_ia != nullptr && f1_oo_act != nullptr && f1_vv != nullptr,
@@ -3257,7 +3814,7 @@ void v7_nmr_response_rks(const GtoDf& df_j, const double* co_full, int nocc_full
   double* d_v_lo = ar.alloc<double>(nn);
   build_v7_v_aux(dev, df_j, opts.omega_lo, d_v_lo);
   double* d_v_hi = nullptr;
-  if (do_mros_laplace || do_mros_ring || do_mros_ring_diff) {
+  if (do_mros_laplace || do_mros_ring || do_mros_ring_diff || do_mros_log_rpa) {
     d_v_hi = ar.alloc<double>(nn);
     build_v7_v_aux(dev, df_j, opts.omega_hi, d_v_hi);
   }
@@ -3274,12 +3831,12 @@ void v7_nmr_response_rks(const GtoDf& df_j, const double* co_full, int nocc_full
 
   double ec_dyson = 0.0, ec_os_hi = 0.0, ec_os_lo = 0.0, ec_mr_ring_tot = 0.0, ec_mr_ring_ss = 0.0;
 
-  if (do_dyson || do_mros_ring || do_mros_ring_diff) {
+  if (do_dyson || do_mros_ring || do_mros_ring_diff || do_mros_log_rpa) {
     v7_nmr_detail::run_part_a_dyson(dev, df_j, d_co_full, nocc_full, points, npoints, naux, noc, nv, d_eo, d_ev, d_b0,
                                     d_b1, d_f1_oo_row, d_f1_vv_row, omegas, weights, nomega, opts, do_dyson,
-                                    do_mros_ring, do_mros_ring_diff, d_v_lo, d_v_hi, d_p0_oo, d_p0_vv, d_gam0, d_p1_oo,
-                                    d_p1_vv, d_gam1, d_m_v_lo, d_m_v_hi, d_m_k_aux, ec_dyson, ec_mr_ring_tot,
-                                    ec_mr_ring_ss);
+                                    do_mros_ring, do_mros_ring_diff, do_mros_log_rpa, d_v_lo, d_v_hi, d_p0_oo, d_p0_vv,
+                                    d_gam0, d_p1_oo, d_p1_vv, d_gam1, d_m_v_lo, d_m_v_hi, d_m_k_aux, ec_dyson,
+                                    ec_mr_ring_tot, ec_mr_ring_ss, out_e_omega, out_de_dw);
   }
 
   if (do_mros_laplace) {
@@ -3305,7 +3862,7 @@ void v7_nmr_response_rks(const GtoDf& df_j, const double* co_full, int nocc_full
   if (m_k_aux) dev.download(m_k_aux, d_m_k_aux, static_cast<std::size_t>(nn) * sizeof(double));
   if (out_e) {
     out_e[0] = ec_dyson;
-    if (do_mros_ring || do_mros_ring_diff) {
+    if (do_mros_ring || do_mros_ring_diff || do_mros_log_rpa) {
       out_e[1] = ec_mr_ring_tot - ec_mr_ring_ss;
       out_e[2] = ec_mr_ring_tot;
       out_e[3] = ec_mr_ring_ss;
@@ -3406,15 +3963,16 @@ struct ThcHostQr {
 
 struct ThcSpaceTimeGrid {
   int ntau = 0;
-  std::vector<double> tau;        // [ntau]
-  std::vector<double> gamma_cos;  // [nomega * ntau]: sum_k gamma[m, k] exp(-tau[k] D) ~ 2D/(D^2 + w_m^2)
-  std::vector<double> sigma_sin;  // [nomega * ntau]: sum_k sigma[m, k] exp(-tau[k] D) ~ w_m/(D^2 + w_m^2)
+  std::vector<double> tau;            // [ntau]
+  std::vector<double> gamma_cos;      // [nomega * ntau]: sum_k gamma[m, k] exp(-tau[k] D) ~ 2D/(D^2 + w_m^2)
+  std::vector<double> dgamma_cos_dw;  // [nomega * ntau]: exact d(gamma_cos[m, k])/d(w_m)
+  std::vector<double> sigma_sin;      // [nomega * ntau]: sum_k sigma[m, k] exp(-tau[k] D) ~ w_m/(D^2 + w_m^2)
 };
 
 // High-precision 56-node log-uniform imaginary-time grid matching thc_v7_corr (gto_dyson_rpa.cu)
 // and thc_nmr_response (gto_rpa_thc.cu) identically (< 1e-11 cos/sin fit error).
 inline ThcSpaceTimeGrid build_thc_spacetime_grid(double dmin, double dmax, const double* omegas, int nomega,
-                                                 bool need_sine) {
+                                                 bool need_sine, bool need_dw = false) {
   constexpr int kN = 56;
   constexpr int kM = 256;
   const double d0 = std::max(dmin, 1.0e-5);
@@ -3436,6 +3994,7 @@ inline ThcSpaceTimeGrid build_thc_spacetime_grid(double dmin, double dmax, const
     st.tau[k] = tau_u[k] * inv_d0;
   }
   st.gamma_cos.assign(static_cast<std::size_t>(nomega) * kN, 0.0);
+  if (need_dw) st.dgamma_cos_dw.assign(static_cast<std::size_t>(nomega) * kN, 0.0);
   if (need_sine) st.sigma_sin.assign(static_cast<std::size_t>(nomega) * kN, 0.0);
 
   const double a_log = std::log(x_lo), b_log = std::log(x_hi);
@@ -3456,6 +4015,16 @@ inline ThcSpaceTimeGrid build_thc_spacetime_grid(double dmin, double dmax, const
     if (qr.solve(target, sol)) {
       double* dst = st.gamma_cos.data() + static_cast<std::size_t>(m) * kN;
       for (int k = 0; k < kN; ++k) dst[k] = sol[k] * inv_d0;
+    }
+    if (need_dw) {
+      for (int p = 0; p < kM; ++p) {
+        const double den = xgrid[p] * xgrid[p] + wu2;
+        target[p] = (-4.0 * wu * xgrid[p] * inv_d0) / (den * den);
+      }
+      if (qr.solve(target, sol)) {
+        double* dst = st.dgamma_cos_dw.data() + static_cast<std::size_t>(m) * kN;
+        for (int k = 0; k < kN; ++k) dst[k] = sol[k] * inv_d0;
+      }
     }
     if (need_sine) {
       for (int p = 0; p < kM; ++p) target[p] = wu / (xgrid[p] * xgrid[p] + wu2);
@@ -3518,13 +4087,14 @@ void run_thc_part_a_direct_grad(Device& dev, const GtoDf& df_j, const double* d_
                                 const double* d_theta, const double* d_xo, const double* d_xv, const double* d_eo,
                                 const double* d_ev, const double* omegas, const double* weights, int nomega,
                                 const V7NmrOpts& opts, bool do_dyson, bool do_mr_ring, bool do_mr_ring_diff,
-                                const double* d_v_lo, const double* d_v_hi, double* d_p0_oo, double* d_p0_vv,
-                                double* d_q0_o, double* d_q0_v, double* d_dtheta, double* d_m_v_lo, double* d_m_v_hi,
-                                double* d_m_k_aux, double& ec_dyson, double& ec_mr_ring_tot, double& ec_mr_ring_ss) {
+                                bool do_mr_log_rpa, const double* d_v_lo, const double* d_v_hi, double* d_p0_oo,
+                                double* d_p0_vv, double* d_q0_o, double* d_q0_v, double* d_dtheta, double* d_m_v_lo,
+                                double* d_m_v_hi, double* d_m_k_aux, double& ec_dyson, double& ec_mr_ring_tot,
+                                double& ec_mr_ring_ss, double* out_e_omega = nullptr, double* out_de_dw = nullptr) {
   ec_dyson = 0.0;
   ec_mr_ring_tot = 0.0;
   ec_mr_ring_ss = 0.0;
-  if (nomega <= 0 || noc <= 0 || nv <= 0 || (!do_dyson && !do_mr_ring && !do_mr_ring_diff)) return;
+  if (nomega <= 0 || noc <= 0 || nv <= 0 || (!do_dyson && !do_mr_ring && !do_mr_ring_diff && !do_mr_log_rpa)) return;
 
   const i64 naux64 = naux, nmu64 = nmu, noc64 = noc, nv64 = nv;
   const i64 nn = naux64 * naux64;
@@ -3537,7 +4107,7 @@ void run_thc_part_a_direct_grad(Device& dev, const GtoDf& df_j, const double* d_
 
   DysonAuxSolver dyson;
   dyson.init(dev, df_j, d_co_full, nocc_full, points, npoints, naux, opts, do_dyson, do_mr_ring, do_mr_ring_diff,
-             d_v_lo, d_v_hi);
+             do_mr_log_rpa, d_v_lo, d_v_hi);
   if (!dyson.active()) return;
 
   double* d_chi0 = ar.alloc<double>(nmu2);
@@ -3580,8 +4150,10 @@ void run_thc_part_a_direct_grad(Device& dev, const GtoDf& df_j, const double* d_
     symmetrize_cm(dev, naux, d_pi0);
 
     DysonAuxFreqState fstate;
+    double ew_m = 0.0;
     dyson.eval_ground(d_pi0, scale, d_wc0, d_m_v_lo, d_m_v_hi, d_m_k_aux, ec_dyson, ec_mr_ring_tot, ec_mr_ring_ss,
-                      fstate);
+                      fstate, &ew_m);
+    if (out_e_omega) out_e_omega[m] = ew_m;
 
     if (d_dtheta) {
       v7_gemm(dev, 'N', 'N', naux, nmu, naux, 2.0 * scale, d_wc0, naux, d_am0, naux, 1.0, d_dtheta, naux, oz);
@@ -3591,6 +4163,7 @@ void run_thc_part_a_direct_grad(Device& dev, const GtoDf& df_j, const double* d_
     symmetrize_cm(dev, nmu, d_om_w);
 
     // 3) Exact frequency-domain contractions into Q0_o, Q0_v, P0_oo, P0_vv
+    double de_dw_m = 0.0;
     for (int i = 0; i < noc; ++i) {
       parallel_for(dev, nv64 * nmu64, [=] __device__(i64 idx) {
         const i64 g = idx / nv64;
@@ -3598,6 +4171,21 @@ void run_thc_part_a_direct_grad(Device& dev, const GtoDf& df_j, const double* d_
       });
       v7_gemm(dev, 'N', 'N', nv, nmu, nmu, 1.0, d_bi, nv, d_om_w, nmu, 0.0, d_vi, nv, oz);
       v7_gemm(dev, 'N', 'T', nv, nv, nmu, 1.0, d_bi, nv, d_vi, nv, 0.0, d_hi, nv, oz);
+
+      if (out_de_dw) {
+        parallel_for(dev, nv64, [=] __device__(i64 a) {
+          const double da = d_ev[a] - d_eo[i];
+          if (da <= 1.0e-14) {
+            d_gr_a[a] = 0.0;
+          } else {
+            const double inv = 1.0 / (da * da + w2);
+            d_gr_a[a] = (-4.0 * kSpinFactor * w * da * inv * inv) * d_hi[a + a * nv64];
+          }
+        });
+        std::vector<double> h_dw(static_cast<std::size_t>(nv));
+        dev.download(h_dw.data(), d_gr_a, h_dw.size() * sizeof(double));
+        for (double v : h_dw) de_dw_m += v;
+      }
 
       if (d_p0_vv) {
         parallel_for(dev, nv64 * nv64, [=] __device__(i64 idx) {
@@ -3649,6 +4237,7 @@ void run_thc_part_a_direct_grad(Device& dev, const GtoDf& df_j, const double* d_
         });
       }
     }
+    if (out_de_dw) out_de_dw[m] = de_dw_m;
   }
 
   if (d_p0_oo) accum_sym_row(dev, noc, 1.0, d_too, d_p0_oo);
@@ -3662,14 +4251,15 @@ void run_thc_part_a_spacetime(Device& dev, const GtoDf& df_j, const double* d_co
                               const double* d_xv, const double* d_lo_act, const double* d_rv, const double* d_f1_oo_cm,
                               const double* d_f1_vv_cm, const double* omegas, const double* weights, int nomega,
                               const V7NmrOpts& opts, bool do_dyson, bool do_mr_ring, bool do_mr_ring_diff,
-                              const double* d_v_lo, const double* d_v_hi, double* d_p0_oo, double* d_p0_vv,
-                              double* d_q0_o, double* d_q0_v, double* d_p1_oo, double* d_p1_vv, double* d_q1_o,
-                              double* d_q1_v, double* d_dtheta, double* d_m_v_lo, double* d_m_v_hi, double* d_m_k_aux,
-                              double& ec_dyson, double& ec_mr_ring_tot, double& ec_mr_ring_ss) {
+                              bool do_mr_log_rpa, const double* d_v_lo, const double* d_v_hi, double* d_p0_oo,
+                              double* d_p0_vv, double* d_q0_o, double* d_q0_v, double* d_p1_oo, double* d_p1_vv,
+                              double* d_q1_o, double* d_q1_v, double* d_dtheta, double* d_m_v_lo, double* d_m_v_hi,
+                              double* d_m_k_aux, double& ec_dyson, double& ec_mr_ring_tot, double& ec_mr_ring_ss,
+                              double* out_e_omega = nullptr, double* out_de_dw = nullptr) {
   ec_dyson = 0.0;
   ec_mr_ring_tot = 0.0;
   ec_mr_ring_ss = 0.0;
-  if (nomega <= 0 || noc <= 0 || nv <= 0 || (!do_dyson && !do_mr_ring && !do_mr_ring_diff)) return;
+  if (nomega <= 0 || noc <= 0 || nv <= 0 || (!do_dyson && !do_mr_ring && !do_mr_ring_diff && !do_mr_log_rpa)) return;
 
   double eo_min = eo_act[0], eo_max = eo_act[0];
   for (int i = 1; i < noc; ++i) {
@@ -3694,7 +4284,8 @@ void run_thc_part_a_spacetime(Device& dev, const GtoDf& df_j, const double* d_co
   const int oz = opts.ozaki_slices;
   constexpr double kSpinFactor = 2.0;
 
-  const ThcSpaceTimeGrid st = build_thc_spacetime_grid(dmin, dmax, omegas, nomega, /*need_sine=*/need_mag);
+  const ThcSpaceTimeGrid st =
+      build_thc_spacetime_grid(dmin, dmax, omegas, nomega, /*need_sine=*/need_mag, /*need_dw=*/(out_de_dw != nullptr));
   const int ntau = st.ntau;
 
   const i64 naux64 = naux, nmu64 = nmu, noc64 = noc, nv64 = nv;
@@ -3740,6 +4331,7 @@ void run_thc_part_a_spacetime(Device& dev, const GtoDf& df_j, const double* d_co
       dev.download(h_m0_tau[static_cast<std::size_t>(k)].data(), d_mk, static_cast<std::size_t>(nn) * sizeof(double));
 
       if (need_mag) {
+        const int oz_mag = nmr_mag_oz(dev, oz);
         const Cplx beta_o = {+tau_k, 0.0};
         const Cplx beta_v = {-tau_k, 0.0};
         for (int d = 0; d < 3; ++d) {
@@ -3752,7 +4344,7 @@ void run_thc_part_a_spacetime(Device& dev, const GtoDf& df_j, const double* d_co
             const i64 i = idx % noc64;
             d_tmp_mo[idx] = lo_d[idx] * exp(+tau_k * d_ao[i]);
           });
-          v7_gemm(dev, 'T', 'N', nmu, nmu, noc, 1.0, d_tmp_mo, noc, d_xo, noc, 0.0, d_g_aux, nmu, oz);
+          v7_gemm(dev, 'T', 'N', nmu, nmu, noc, 1.0, d_tmp_mo, noc, d_xo, noc, 0.0, d_g_aux, nmu, oz_mag);
           parallel_for(dev, nmu2, [=] __device__(i64 idx) {
             const i64 g = idx % nmu64;
             const i64 h = idx / nmu64;
@@ -3764,7 +4356,7 @@ void run_thc_part_a_spacetime(Device& dev, const GtoDf& df_j, const double* d_co
             const i64 a = idx % nv64;
             d_tmp_mo[idx] = rv_d[idx] * exp(-tau_k * d_av[a]);
           });
-          v7_gemm(dev, 'T', 'N', nmu, nmu, nv, 1.0, d_tmp_mo, nv, d_xv, nv, 0.0, d_g_aux, nmu, oz);
+          v7_gemm(dev, 'T', 'N', nmu, nmu, nv, 1.0, d_tmp_mo, nv, d_xv, nv, 0.0, d_g_aux, nmu, oz_mag);
           parallel_for(dev, nmu2, [=] __device__(i64 idx) {
             const i64 g = idx % nmu64;
             const i64 h = idx / nmu64;
@@ -3779,8 +4371,8 @@ void run_thc_part_a_spacetime(Device& dev, const GtoDf& df_j, const double* d_co
               const i64 b = idx / nv64;
               d_tmp_mat[idx] = cexp_dd1(d_av[a], d_av[b], beta_v).r * f1v[idx];
             });
-            v7_gemm(dev, 'N', 'N', nv, nmu, nv, 1.0, d_tmp_mat, nv, d_xv, nv, 0.0, d_tmp_mo, nv, oz);
-            v7_gemm(dev, 'T', 'N', nmu, nmu, nv, 1.0, d_xv, nv, d_tmp_mo, nv, 0.0, d_g_aux, nmu, oz);
+            v7_gemm(dev, 'N', 'N', nv, nmu, nv, 1.0, d_tmp_mat, nv, d_xv, nv, 0.0, d_tmp_mo, nv, oz_mag);
+            v7_gemm(dev, 'T', 'N', nmu, nmu, nv, 1.0, d_xv, nv, d_tmp_mo, nv, 0.0, d_g_aux, nmu, oz_mag);
             parallel_for(dev, nmu2, [=] __device__(i64 idx) { d_pk[idx] += (2.0 * kSpinFactor) * d_go[idx] * d_g_aux[idx]; });
           }
 
@@ -3792,14 +4384,14 @@ void run_thc_part_a_spacetime(Device& dev, const GtoDf& df_j, const double* d_co
               const i64 j = idx / noc64;
               d_tmp_mat[idx] = -cexp_dd1(d_ao[i], d_ao[j], beta_o).r * f1o[idx];
             });
-            v7_gemm(dev, 'N', 'N', noc, nmu, noc, 1.0, d_tmp_mat, noc, d_xo, noc, 0.0, d_tmp_mo, noc, oz);
-            v7_gemm(dev, 'T', 'N', nmu, nmu, noc, 1.0, d_xo, noc, d_tmp_mo, noc, 0.0, d_g_aux, nmu, oz);
+            v7_gemm(dev, 'N', 'N', noc, nmu, noc, 1.0, d_tmp_mat, noc, d_xo, noc, 0.0, d_tmp_mo, noc, oz_mag);
+            v7_gemm(dev, 'T', 'N', nmu, nmu, noc, 1.0, d_xo, noc, d_tmp_mo, noc, 0.0, d_g_aux, nmu, oz_mag);
             parallel_for(dev, nmu2, [=] __device__(i64 idx) { d_pk[idx] += (2.0 * kSpinFactor) * d_g_aux[idx] * d_gv[idx]; });
           }
 
           antisymmetrize_cm(dev, nmu, d_pk);
-          v7_gemm(dev, 'N', 'N', naux, nmu, nmu, 1.0, d_theta, naux, d_pk, nmu, 0.0, d_am, naux, oz);
-          v7_gemm(dev, 'N', 'T', naux, naux, nmu, 1.0, d_am, naux, d_theta, naux, 0.0, d_mk, naux, oz);
+          v7_gemm(dev, 'N', 'N', naux, nmu, nmu, 1.0, d_theta, naux, d_pk, nmu, 0.0, d_am, naux, oz_mag);
+          v7_gemm(dev, 'N', 'T', naux, naux, nmu, 1.0, d_am, naux, d_theta, naux, 0.0, d_mk, naux, oz_mag);
           antisymmetrize_cm(dev, naux, d_mk);
           auto& dst_vec = h_m1_tau[static_cast<std::size_t>(d * ntau + k)];
           dst_vec.resize(static_cast<std::size_t>(nn));
@@ -3823,7 +4415,7 @@ void run_thc_part_a_spacetime(Device& dev, const GtoDf& df_j, const double* d_co
     ArenaScope sc2(ar);
     DysonAuxSolver dyson;
     dyson.init(dev, df_j, d_co_full, nocc_full, points, npoints, naux, opts, do_dyson, do_mr_ring, do_mr_ring_diff,
-               d_v_lo, d_v_hi);
+               do_mr_log_rpa, d_v_lo, d_v_hi);
     if (!dyson.active()) return;
 
     double* d_pi0 = ar.alloc<double>(nn);
@@ -3841,22 +4433,45 @@ void run_thc_part_a_spacetime(Device& dev, const GtoDf& df_j, const double* d_co
         const double gmk = st.gamma_cos[static_cast<std::size_t>(m) * ntau + k];
         if (gmk == 0.0) continue;
         const double* src = h_m0_tau[static_cast<std::size_t>(k)].data();
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
         for (i64 q = 0; q < nn; ++q) h_buf[static_cast<std::size_t>(q)] += gmk * src[q];
       }
       dev.upload(d_pi0, h_buf.data(), static_cast<std::size_t>(nn) * sizeof(double));
       symmetrize_cm(dev, naux, d_pi0);
 
       DysonAuxFreqState fstate;
+      double ew_m = 0.0;
       dyson.eval_ground(d_pi0, scale, d_wc0, d_m_v_lo, d_m_v_hi, d_m_k_aux, ec_dyson, ec_mr_ring_tot, ec_mr_ring_ss,
-                        fstate);
+                        fstate, &ew_m);
+      if (out_e_omega) out_e_omega[m] = ew_m;
 
       dev.download(h_buf.data(), d_wc0, static_cast<std::size_t>(nn) * sizeof(double));
+      double de_dw_m = 0.0;
       for (int k = 0; k < ntau; ++k) {
         const double wg = scale * st.gamma_cos[static_cast<std::size_t>(m) * ntau + k];
-        if (wg == 0.0) continue;
-        double* dst = h_wc0_tau[static_cast<std::size_t>(k)].data();
-        for (i64 q = 0; q < nn; ++q) dst[q] += wg * h_buf[static_cast<std::size_t>(q)];
+        if (wg != 0.0) {
+          double* dst = h_wc0_tau[static_cast<std::size_t>(k)].data();
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+          for (i64 q = 0; q < nn; ++q) dst[q] += wg * h_buf[static_cast<std::size_t>(q)];
+        }
+        if (out_de_dw) {
+          const double dg = st.dgamma_cos_dw[static_cast<std::size_t>(m) * ntau + k];
+          if (dg != 0.0) {
+            const double* m0k = h_m0_tau[static_cast<std::size_t>(k)].data();
+            double dot_k = 0.0;
+#if defined(_OPENMP)
+#pragma omp parallel for reduction(+ : dot_k) schedule(static)
+#endif
+            for (i64 q = 0; q < nn; ++q) dot_k += h_buf[static_cast<std::size_t>(q)] * m0k[q];
+            de_dw_m += dg * dot_k;
+          }
+        }
       }
+      if (out_de_dw) out_de_dw[m] = de_dw_m;
 
       if (need_mag) {
         for (int d = 0; d < 3; ++d) {
@@ -3865,6 +4480,9 @@ void run_thc_part_a_spacetime(Device& dev, const GtoDf& df_j, const double* d_co
             const double smk = st.sigma_sin[static_cast<std::size_t>(m) * ntau + k];
             if (smk == 0.0) continue;
             const double* src = h_m1_tau[static_cast<std::size_t>(d * ntau + k)].data();
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
             for (i64 q = 0; q < nn; ++q) h_buf[static_cast<std::size_t>(q)] += smk * src[q];
           }
           dev.upload(d_pi1, h_buf.data(), static_cast<std::size_t>(nn) * sizeof(double));
@@ -3877,6 +4495,9 @@ void run_thc_part_a_spacetime(Device& dev, const GtoDf& df_j, const double* d_co
             const double ws = scale * st.sigma_sin[static_cast<std::size_t>(m) * ntau + k];
             if (ws == 0.0) continue;
             double* dst = h_wc1_tau[static_cast<std::size_t>(d * ntau + k)].data();
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
             for (i64 q = 0; q < nn; ++q) dst[q] += ws * h_buf[static_cast<std::size_t>(q)];
           }
         }
@@ -3921,21 +4542,22 @@ void run_thc_part_a_spacetime(Device& dev, const GtoDf& df_j, const double* d_co
     double* d_numo = need_mag ? ar.alloc<double>(noo) : nullptr;
     double* d_numv = need_mag ? ar.alloc<double>(nvv) : nullptr;
 
+    const int oz_mag = need_mag ? nmr_mag_oz(dev, oz) : oz;
     for (int k = 0; k < ntau; ++k) {
       const double tau_k = st.tau[static_cast<std::size_t>(k)];
       const Cplx beta_o = {+tau_k, 0.0};
       const Cplx beta_v = {-tau_k, 0.0};
 
-      build_thc_green_real_cm(dev, d_xo, d_ao, noc, nmu, +tau_k, d_tmp_mo, d_go, oz);
-      build_thc_green_real_cm(dev, d_xv, d_av, nv, nmu, -tau_k, d_tmp_mo, d_gv, oz);
+      build_thc_green_real_cm(dev, d_xo, d_ao, noc, nmu, +tau_k, d_tmp_mo, d_go, oz_mag);
+      build_thc_green_real_cm(dev, d_xv, d_av, nv, nmu, -tau_k, d_tmp_mo, d_gv, oz_mag);
 
       dev.upload(d_wc_aux, h_wc0_tau[static_cast<std::size_t>(k)].data(), static_cast<std::size_t>(nn) * sizeof(double));
-      v7_gemm(dev, 'N', 'N', naux, nmu, naux, 1.0, d_wc_aux, naux, d_theta, naux, 0.0, d_tmp_am, naux, oz);
+      v7_gemm(dev, 'N', 'N', naux, nmu, naux, 1.0, d_wc_aux, naux, d_theta, naux, 0.0, d_tmp_am, naux, oz_mag);
       if (d_dtheta) {
         parallel_for(dev, nmu2, [=] __device__(i64 idx) { d_om_k[idx] = kSpinFactor * d_go[idx] * d_gv[idx]; });
-        v7_gemm(dev, 'N', 'N', naux, nmu, nmu, 2.0, d_tmp_am, naux, d_om_k, nmu, 1.0, d_dtheta, naux, oz);
+        v7_gemm(dev, 'N', 'N', naux, nmu, nmu, 2.0, d_tmp_am, naux, d_om_k, nmu, 1.0, d_dtheta, naux, oz_mag);
       }
-      v7_gemm(dev, 'T', 'N', nmu, nmu, naux, 1.0, d_theta, naux, d_tmp_am, naux, 0.0, d_om_k, nmu, oz);
+      v7_gemm(dev, 'T', 'N', nmu, nmu, naux, 1.0, d_theta, naux, d_tmp_am, naux, 0.0, d_om_k, nmu, oz_mag);
       symmetrize_cm(dev, nmu, d_om_k);
 
       // Divided differences d1_o(+tau_k), d1_v(-tau_k)
@@ -3951,8 +4573,8 @@ void run_thc_part_a_spacetime(Device& dev, const GtoDf& df_j, const double* d_co
         d_m0_o[idx] = d_om_k[idx] * d_gv[idx];
         d_m0_v[idx] = d_om_k[idx] * d_go[idx];
       });
-      v7_gemm(dev, 'N', 'N', noc, nmu, nmu, 1.0, d_xo, noc, d_m0_o, nmu, 0.0, d_to, noc, oz);
-      v7_gemm(dev, 'N', 'N', nv, nmu, nmu, 1.0, d_xv, nv, d_m0_v, nmu, 0.0, d_tv, nv, oz);
+      v7_gemm(dev, 'N', 'N', noc, nmu, nmu, 1.0, d_xo, noc, d_m0_o, nmu, 0.0, d_to, noc, oz_mag);
+      v7_gemm(dev, 'N', 'N', nv, nmu, nmu, 1.0, d_xv, nv, d_m0_v, nmu, 0.0, d_tv, nv, oz_mag);
 
       parallel_for(dev, no_nmu, [=] __device__(i64 idx) {
         d_q0_o[idx] += kSpinFactor * exp(+tau_k * d_ao[idx % noc64]) * d_to[idx];
@@ -3962,13 +4584,13 @@ void run_thc_part_a_spacetime(Device& dev, const GtoDf& df_j, const double* d_co
       });
 
       if (d_p0_oo || (need_mag && d_p1_oo)) {
-        v7_gemm(dev, 'N', 'T', noc, noc, nmu, kSpinFactor, d_to, noc, d_xo, noc, 0.0, d_q0o, noc, oz);
+        v7_gemm(dev, 'N', 'T', noc, noc, nmu, kSpinFactor, d_to, noc, d_xo, noc, 0.0, d_q0o, noc, oz_mag);
         symmetrize_cm(dev, noc, d_q0o);
         parallel_for(dev, noo, [=] __device__(i64 idx) { d_dp0o[idx] = d_d1o[idx] * d_q0o[idx]; });
         if (d_p0_oo) accum_sym_row(dev, noc, 1.0, d_dp0o, d_p0_oo);
       }
       if (d_p0_vv || (need_mag && d_p1_vv)) {
-        v7_gemm(dev, 'N', 'T', nv, nv, nmu, kSpinFactor, d_tv, nv, d_xv, nv, 0.0, d_q0v, nv, oz);
+        v7_gemm(dev, 'N', 'T', nv, nv, nmu, kSpinFactor, d_tv, nv, d_xv, nv, 0.0, d_q0v, nv, oz_mag);
         symmetrize_cm(dev, nv, d_q0v);
         parallel_for(dev, nvv, [=] __device__(i64 idx) { d_dp0v[idx] = d_d1v[idx] * d_q0v[idx]; });
         if (d_p0_vv) accum_sym_row(dev, nv, 1.0, d_dp0v, d_p0_vv);
@@ -3986,8 +4608,8 @@ void run_thc_part_a_spacetime(Device& dev, const GtoDf& df_j, const double* d_co
 
         dev.upload(d_wc_aux, h_wc1_tau[static_cast<std::size_t>(d * ntau + k)].data(),
                    static_cast<std::size_t>(nn) * sizeof(double));
-        v7_gemm(dev, 'N', 'N', naux, nmu, naux, 1.0, d_wc_aux, naux, d_theta, naux, 0.0, d_tmp_am, naux, oz);
-        v7_gemm(dev, 'T', 'N', nmu, nmu, naux, 1.0, d_theta, naux, d_tmp_am, naux, 0.0, d_sig_k, nmu, oz);
+        v7_gemm(dev, 'N', 'N', naux, nmu, naux, 1.0, d_wc_aux, naux, d_theta, naux, 0.0, d_tmp_am, naux, oz_mag);
+        v7_gemm(dev, 'T', 'N', nmu, nmu, naux, 1.0, d_theta, naux, d_tmp_am, naux, 0.0, d_sig_k, nmu, oz_mag);
         antisymmetrize_cm(dev, nmu, d_sig_k);
 
         parallel_for(dev, noo, [=] __device__(i64 idx) { d_eo1[idx] = d_d1o[idx] * f1o[idx]; });
@@ -3997,74 +4619,74 @@ void run_thc_part_a_spacetime(Device& dev, const GtoDf& df_j, const double* d_co
         parallel_for(dev, nv_nmu, [=] __device__(i64 idx) {
           d_tmp_mo[idx] = rv_d[idx] * exp(-tau_k * d_av[idx % nv64]);
         });
-        v7_gemm(dev, 'T', 'N', nmu, nmu, nv, 1.0, d_tmp_mo, nv, d_xv, nv, 0.0, d_g_aux, nmu, oz);
+        v7_gemm(dev, 'T', 'N', nmu, nmu, nv, 1.0, d_tmp_mo, nv, d_xv, nv, 0.0, d_g_aux, nmu, oz_mag);
         parallel_for(dev, nmu2, [=] __device__(i64 idx) {
           const i64 g = idx % nmu64;
           const i64 h = idx / nmu64;
           d_m1[idx] = 2.0 * d_sig_k[idx] * d_gv[idx] + d_om_k[idx] * (d_g_aux[idx] - d_g_aux[h + g * nmu64]);
         });
         if (nv > 1) {
-          v7_gemm(dev, 'N', 'N', nv, nmu, nv, 1.0, d_ev1, nv, d_xv, nv, 0.0, d_tmp_mo, nv, oz);
-          v7_gemm(dev, 'T', 'N', nmu, nmu, nv, 1.0, d_xv, nv, d_tmp_mo, nv, 0.0, d_g_aux, nmu, oz);
+          v7_gemm(dev, 'N', 'N', nv, nmu, nv, 1.0, d_ev1, nv, d_xv, nv, 0.0, d_tmp_mo, nv, oz_mag);
+          v7_gemm(dev, 'T', 'N', nmu, nmu, nv, 1.0, d_xv, nv, d_tmp_mo, nv, 0.0, d_g_aux, nmu, oz_mag);
           parallel_for(dev, nmu2, [=] __device__(i64 idx) { d_m1[idx] += d_om_k[idx] * d_g_aux[idx]; });
         }
         antisymmetrize_cm(dev, nmu, d_m1);
 
         // S_o = X_o @ M1_o (in d_tmp_mo), L_o @ M0_o (in d_tmp_mo2)
-        v7_gemm(dev, 'N', 'N', noc, nmu, nmu, 1.0, d_xo, noc, d_m1, nmu, 0.0, d_tmp_mo, noc, oz);
-        v7_gemm(dev, 'N', 'N', noc, nmu, nmu, 1.0, lo_d, noc, d_m0_o, nmu, 0.0, d_tmp_mo2, noc, oz);
+        v7_gemm(dev, 'N', 'N', noc, nmu, nmu, 1.0, d_xo, noc, d_m1, nmu, 0.0, d_tmp_mo, noc, oz_mag);
+        v7_gemm(dev, 'N', 'N', noc, nmu, nmu, 1.0, lo_d, noc, d_m0_o, nmu, 0.0, d_tmp_mo2, noc, oz_mag);
         parallel_for(dev, no_nmu, [=] __device__(i64 idx) {
           q1o_d[idx] += kSpinFactor * exp(+tau_k * d_ao[idx % noc64]) * (d_tmp_mo[idx] + d_tmp_mo2[idx]);
         });
         if (noc > 1) {
-          v7_gemm(dev, 'N', 'N', noc, nmu, noc, +kSpinFactor, d_eo1, noc, d_to, noc, 1.0, q1o_d, noc, oz);
+          v7_gemm(dev, 'N', 'N', noc, nmu, noc, +kSpinFactor, d_eo1, noc, d_to, noc, 1.0, q1o_d, noc, oz_mag);
         }
         if (d_p1_oo && noc > 1) {
           // Q1_oo = sf * (+X_o M1_o X_o^T + L_o T_o^T - T_o L_o^T)
-          v7_gemm(dev, 'N', 'T', noc, noc, nmu, +kSpinFactor, d_tmp_mo, noc, d_xo, noc, 0.0, d_q1o, noc, oz);
-          v7_gemm(dev, 'N', 'T', noc, noc, nmu, +kSpinFactor, lo_d, noc, d_to, noc, 1.0, d_q1o, noc, oz);
-          v7_gemm(dev, 'N', 'T', noc, noc, nmu, -kSpinFactor, d_to, noc, lo_d, noc, 1.0, d_q1o, noc, oz);
+          v7_gemm(dev, 'N', 'T', noc, noc, nmu, +kSpinFactor, d_tmp_mo, noc, d_xo, noc, 0.0, d_q1o, noc, oz_mag);
+          v7_gemm(dev, 'N', 'T', noc, noc, nmu, +kSpinFactor, lo_d, noc, d_to, noc, 1.0, d_q1o, noc, oz_mag);
+          v7_gemm(dev, 'N', 'T', noc, noc, nmu, -kSpinFactor, d_to, noc, lo_d, noc, 1.0, d_q1o, noc, oz_mag);
           antisymmetrize_cm(dev, noc, d_q1o);
           exp_frechet_deriv1_accum_row(dev, noc, beta_o, /*is_cplx=*/false, h_ao.data(), d_ao, f1o, d_q0o, nullptr,
                                        d_q1o, nullptr, d_d1o, nullptr, d_eo1, nullptr, d_dp0o, nullptr, d_dp1o, nullptr,
-                                       d_numo, nullptr, d_p1_oo + d * noo, oz);
+                                       d_numo, nullptr, d_p1_oo + d * noo, oz_mag);
         }
 
         // --- Virtual block: M1_v = 2 * Sigma1 o Go + Omega o (G^{o,L}_anti - dGo_pos) ---
         parallel_for(dev, no_nmu, [=] __device__(i64 idx) {
           d_tmp_mo[idx] = lo_d[idx] * exp(+tau_k * d_ao[idx % noc64]);
         });
-        v7_gemm(dev, 'T', 'N', nmu, nmu, noc, 1.0, d_tmp_mo, noc, d_xo, noc, 0.0, d_g_aux, nmu, oz);
+        v7_gemm(dev, 'T', 'N', nmu, nmu, noc, 1.0, d_tmp_mo, noc, d_xo, noc, 0.0, d_g_aux, nmu, oz_mag);
         parallel_for(dev, nmu2, [=] __device__(i64 idx) {
           const i64 g = idx % nmu64;
           const i64 h = idx / nmu64;
           d_m1[idx] = 2.0 * d_sig_k[idx] * d_go[idx] + d_om_k[idx] * (d_g_aux[idx] - d_g_aux[h + g * nmu64]);
         });
         if (noc > 1) {
-          v7_gemm(dev, 'N', 'N', noc, nmu, noc, 1.0, d_eo1, noc, d_xo, noc, 0.0, d_tmp_mo, noc, oz);
-          v7_gemm(dev, 'T', 'N', nmu, nmu, noc, 1.0, d_xo, noc, d_tmp_mo, noc, 0.0, d_g_aux, nmu, oz);
+          v7_gemm(dev, 'N', 'N', noc, nmu, noc, 1.0, d_eo1, noc, d_xo, noc, 0.0, d_tmp_mo, noc, oz_mag);
+          v7_gemm(dev, 'T', 'N', nmu, nmu, noc, 1.0, d_xo, noc, d_tmp_mo, noc, 0.0, d_g_aux, nmu, oz_mag);
           parallel_for(dev, nmu2, [=] __device__(i64 idx) { d_m1[idx] -= d_om_k[idx] * d_g_aux[idx]; });
         }
         antisymmetrize_cm(dev, nmu, d_m1);
 
         // S_v = X_v @ M1_v (in d_tmp_mo), R_v @ M0_v (in d_tmp_mo2)
-        v7_gemm(dev, 'N', 'N', nv, nmu, nmu, 1.0, d_xv, nv, d_m1, nmu, 0.0, d_tmp_mo, nv, oz);
-        v7_gemm(dev, 'N', 'N', nv, nmu, nmu, 1.0, rv_d, nv, d_m0_v, nmu, 0.0, d_tmp_mo2, nv, oz);
+        v7_gemm(dev, 'N', 'N', nv, nmu, nmu, 1.0, d_xv, nv, d_m1, nmu, 0.0, d_tmp_mo, nv, oz_mag);
+        v7_gemm(dev, 'N', 'N', nv, nmu, nmu, 1.0, rv_d, nv, d_m0_v, nmu, 0.0, d_tmp_mo2, nv, oz_mag);
         parallel_for(dev, nv_nmu, [=] __device__(i64 idx) {
           q1v_d[idx] += kSpinFactor * exp(-tau_k * d_av[idx % nv64]) * (d_tmp_mo[idx] + d_tmp_mo2[idx]);
         });
         if (nv > 1) {
-          v7_gemm(dev, 'N', 'N', nv, nmu, nv, -kSpinFactor, d_ev1, nv, d_tv, nv, 1.0, q1v_d, nv, oz);
+          v7_gemm(dev, 'N', 'N', nv, nmu, nv, -kSpinFactor, d_ev1, nv, d_tv, nv, 1.0, q1v_d, nv, oz_mag);
         }
         if (d_p1_vv && nv > 1) {
           // Q1_vv = sf * (-X_v M1_v X_v^T + T_v R_v^T - R_v T_v^T)
-          v7_gemm(dev, 'N', 'T', nv, nv, nmu, -kSpinFactor, d_tmp_mo, nv, d_xv, nv, 0.0, d_q1v, nv, oz);
-          v7_gemm(dev, 'N', 'T', nv, nv, nmu, +kSpinFactor, d_tv, nv, rv_d, nv, 1.0, d_q1v, nv, oz);
-          v7_gemm(dev, 'N', 'T', nv, nv, nmu, -kSpinFactor, rv_d, nv, d_tv, nv, 1.0, d_q1v, nv, oz);
+          v7_gemm(dev, 'N', 'T', nv, nv, nmu, -kSpinFactor, d_tmp_mo, nv, d_xv, nv, 0.0, d_q1v, nv, oz_mag);
+          v7_gemm(dev, 'N', 'T', nv, nv, nmu, +kSpinFactor, d_tv, nv, rv_d, nv, 1.0, d_q1v, nv, oz_mag);
+          v7_gemm(dev, 'N', 'T', nv, nv, nmu, -kSpinFactor, rv_d, nv, d_tv, nv, 1.0, d_q1v, nv, oz_mag);
           antisymmetrize_cm(dev, nv, d_q1v);
           exp_frechet_deriv1_accum_row(dev, nv, beta_v, /*is_cplx=*/false, h_av.data(), d_av, f1v, d_q0v, nullptr,
                                        d_q1v, nullptr, d_d1v, nullptr, d_ev1, nullptr, d_dp0v, nullptr, d_dp1v, nullptr,
-                                       d_numv, nullptr, d_p1_vv + d * nvv, oz);
+                                       d_numv, nullptr, d_p1_vv + d * nvv, oz_mag);
         }
       }
     }
@@ -4170,13 +4792,14 @@ void run_thc_part_b_mros(Device& dev, int naux, int nmu, int noc, int nv, const 
   double* d_dp0v_r = do_resp ? ar.alloc<double>(nvv) : nullptr;
   double* d_dp0v_i = do_resp ? ar.alloc<double>(nvv) : nullptr;
 
-  // d_gol holds (G^{o,L}_anti - dGo_pos) and d_gvr holds (G^{v,R}_anti + dGv_pos) in place, saving 4 nmu^2 buffers.
+  // d_gol holds (G^{o,L}_anti - dGo_pos), d_gvr holds (G^{v,R}_anti + dGv_pos); alias d_om1 onto d_gol (recomputing
+  // cheap O(noc * nmu^2) d_gol into dead d_gvr before virtual block) -> 12*nmu^2 max (saves 2*nmu^2 ~400 MiB on Cr(CO)6).
   double* d_gol_r = (need_mag && do_resp) ? ar.alloc<double>(nmu2) : nullptr;
   double* d_gol_i = (need_mag && do_resp) ? ar.alloc<double>(nmu2) : nullptr;
   double* d_gvr_r = (need_mag && do_resp) ? ar.alloc<double>(nmu2) : nullptr;
   double* d_gvr_i = (need_mag && do_resp) ? ar.alloc<double>(nmu2) : nullptr;
-  double* d_om1_r = (need_mag && do_resp) ? ar.alloc<double>(nmu2) : nullptr;
-  double* d_om1_i = (need_mag && do_resp) ? ar.alloc<double>(nmu2) : nullptr;
+  double* d_om1_r = d_gol_r;
+  double* d_om1_i = d_gol_i;
   double* d_x1_r = (need_mag && do_resp) ? ar.alloc<double>(nn) : nullptr;
   double* d_x1_i = (need_mag && do_resp) ? ar.alloc<double>(nn) : nullptr;
   double* d_w1_r = (need_mag && do_resp) ? ar.alloc<double>(nn) : nullptr;
@@ -4329,16 +4952,17 @@ void run_thc_part_b_mros(Device& dev, int naux, int nmu, int noc, int nv, const 
     }
 
     // 4) d_dtheta += Re[2 * W0 @ A0], Omega0 = sym(Theta^T W0 Theta)
+    const int oz_mag = need_mag ? nmr_mag_oz(dev, oz) : oz;
     if (d_dtheta) {
-      v7_gemm(dev, 'N', 'N', naux, nmu, naux, +2.0, d_w0_r, naux, d_a0_r, naux, 1.0, d_dtheta, naux, oz);
+      v7_gemm(dev, 'N', 'N', naux, nmu, naux, +2.0, d_w0_r, naux, d_a0_r, naux, 1.0, d_dtheta, naux, oz_mag);
       if (is_cplx) {
-        v7_gemm(dev, 'N', 'N', naux, nmu, naux, -2.0, d_w0_i, naux, d_a0_i, naux, 1.0, d_dtheta, naux, oz);
+        v7_gemm(dev, 'N', 'N', naux, nmu, naux, -2.0, d_w0_i, naux, d_a0_i, naux, 1.0, d_dtheta, naux, oz_mag);
       }
     }
     v7_cgemm_split(dev, 'N', 'N', naux, nmu, naux, 1.0, d_w0_r, is_cplx ? d_w0_i : nullptr, naux, d_theta, nullptr,
-                   naux, 0.0, d_a0_r, is_cplx ? d_a0_i : nullptr, naux, oz);
+                   naux, 0.0, d_a0_r, is_cplx ? d_a0_i : nullptr, naux, oz_mag);
     v7_cgemm_split(dev, 'T', 'N', nmu, nmu, naux, 1.0, d_theta, nullptr, naux, d_a0_r, is_cplx ? d_a0_i : nullptr, naux,
-                   0.0, d_om0_r, is_cplx ? d_om0_i : nullptr, nmu, oz);
+                   0.0, d_om0_r, is_cplx ? d_om0_i : nullptr, nmu, oz_mag);
     symmetrize_cm(dev, nmu, d_om0_r);
     if (is_cplx) symmetrize_cm(dev, nmu, d_om0_i);
 
@@ -4346,11 +4970,11 @@ void run_thc_part_b_mros(Device& dev, int naux, int nmu, int noc, int nv, const 
     cplx_hadamard(dev, nmu2, d_om0_r, is_cplx ? d_om0_i : nullptr, d_gv_r, is_cplx ? d_gv_i : nullptr, d_m1_r,
                   is_cplx ? d_m1_i : nullptr);
     v7_cgemm_split(dev, 'N', 'N', noc, nmu, nmu, 1.0, d_xo, nullptr, noc, d_m1_r, is_cplx ? d_m1_i : nullptr, nmu,
-                   0.0, d_to_r, is_cplx ? d_to_i : nullptr, noc, oz);
+                   0.0, d_to_r, is_cplx ? d_to_i : nullptr, noc, oz_mag);
     cplx_hadamard(dev, nmu2, d_om0_r, is_cplx ? d_om0_i : nullptr, d_go_r, is_cplx ? d_go_i : nullptr, d_m1_r,
                   is_cplx ? d_m1_i : nullptr);
     v7_cgemm_split(dev, 'N', 'N', nv, nmu, nmu, 1.0, d_xv, nullptr, nv, d_m1_r, is_cplx ? d_m1_i : nullptr, nmu, 0.0,
-                   d_tv_r, is_cplx ? d_tv_i : nullptr, nv, oz);
+                   d_tv_r, is_cplx ? d_tv_i : nullptr, nv, oz_mag);
 
     if (!is_cplx) {
       parallel_for(dev, no_nmu, [=] __device__(i64 idx) { d_q0_o[idx] += d_eo0_r[idx % noc64] * d_to_r[idx]; });
@@ -4378,7 +5002,7 @@ void run_thc_part_b_mros(Device& dev, int naux, int nmu, int noc, int nv, const 
     });
 
     v7_cgemm_split(dev, 'N', 'T', noc, noc, nmu, 1.0, d_to_r, is_cplx ? d_to_i : nullptr, noc, d_xo, nullptr, noc, 0.0,
-                   d_q0o_r, is_cplx ? d_q0o_i : nullptr, noc, oz);
+                   d_q0o_r, is_cplx ? d_q0o_i : nullptr, noc, oz_mag);
     symmetrize_cm(dev, noc, d_q0o_r);
     if (is_cplx) symmetrize_cm(dev, noc, d_q0o_i);
     cplx_hadamard(dev, noo, d_d1o_r, is_cplx ? d_d1o_i : nullptr, d_q0o_r, is_cplx ? d_q0o_i : nullptr, d_dp0o_r,
@@ -4386,7 +5010,7 @@ void run_thc_part_b_mros(Device& dev, int naux, int nmu, int noc, int nv, const 
     if (d_p0_oo) accum_sym_row(dev, noc, 1.0, d_dp0o_r, d_p0_oo);
 
     v7_cgemm_split(dev, 'N', 'T', nv, nv, nmu, 1.0, d_tv_r, is_cplx ? d_tv_i : nullptr, nv, d_xv, nullptr, nv, 0.0,
-                   d_q0v_r, is_cplx ? d_q0v_i : nullptr, nv, oz);
+                   d_q0v_r, is_cplx ? d_q0v_i : nullptr, nv, oz_mag);
     symmetrize_cm(dev, nv, d_q0v_r);
     if (is_cplx) symmetrize_cm(dev, nv, d_q0v_i);
     cplx_hadamard(dev, nvv, d_d1v_r, is_cplx ? d_d1v_i : nullptr, d_q0v_r, is_cplx ? d_q0v_i : nullptr, d_dp0v_r,
@@ -4415,22 +5039,26 @@ void run_thc_part_b_mros(Device& dev, int naux, int nmu, int noc, int nv, const 
         if (is_cplx) d_ev1_i[idx] = d_d1v_i[idx] * fv;
       });
 
+      auto build_gol = [&](double* dst_r, double* dst_i) {
+        parallel_for(dev, no_nmu, [=] __device__(i64 idx) {
+          const i64 i = idx % noc64;
+          d_tmp_mo_r[idx] = lo_x[idx] * d_eo0_r[i];
+          if (is_cplx) d_tmp_mo_i[idx] = lo_x[idx] * d_eo0_i[i];
+        });
+        v7_cgemm_split(dev, 'T', 'N', nmu, nmu, noc, 2.0, d_tmp_mo_r, is_cplx ? d_tmp_mo_i : nullptr, noc, d_xo,
+                       nullptr, noc, 0.0, dst_r, is_cplx ? dst_i : nullptr, nmu, oz_mag);
+        if (noc > 1) {
+          v7_cgemm_split(dev, 'N', 'N', noc, nmu, noc, 1.0, d_eo1_r, is_cplx ? d_eo1_i : nullptr, noc, d_xo, nullptr,
+                         noc, 0.0, d_tmp_mo_r, is_cplx ? d_tmp_mo_i : nullptr, noc, oz_mag);
+          v7_cgemm_split(dev, 'T', 'N', nmu, nmu, noc, -1.0, d_xo, nullptr, noc, d_tmp_mo_r,
+                         is_cplx ? d_tmp_mo_i : nullptr, noc, 1.0, dst_r, is_cplx ? dst_i : nullptr, nmu, oz_mag);
+        }
+        antisymmetrize_cm(dev, nmu, dst_r);
+        if (is_cplx) antisymmetrize_cm(dev, nmu, dst_i);
+      };
+
       // d_gol = G^{o,L}_anti - dGo_pos = antisym(2 * L_o^T diag(eo0) X_o - X_o^T eo1 X_o)
-      parallel_for(dev, no_nmu, [=] __device__(i64 idx) {
-        const i64 i = idx % noc64;
-        d_tmp_mo_r[idx] = lo_x[idx] * d_eo0_r[i];
-        if (is_cplx) d_tmp_mo_i[idx] = lo_x[idx] * d_eo0_i[i];
-      });
-      v7_cgemm_split(dev, 'T', 'N', nmu, nmu, noc, 2.0, d_tmp_mo_r, is_cplx ? d_tmp_mo_i : nullptr, noc, d_xo, nullptr,
-                     noc, 0.0, d_gol_r, is_cplx ? d_gol_i : nullptr, nmu, oz);
-      if (noc > 1) {
-        v7_cgemm_split(dev, 'N', 'N', noc, nmu, noc, 1.0, d_eo1_r, is_cplx ? d_eo1_i : nullptr, noc, d_xo, nullptr, noc,
-                       0.0, d_tmp_mo_r, is_cplx ? d_tmp_mo_i : nullptr, noc, oz);
-        v7_cgemm_split(dev, 'T', 'N', nmu, nmu, noc, -1.0, d_xo, nullptr, noc, d_tmp_mo_r,
-                       is_cplx ? d_tmp_mo_i : nullptr, noc, 1.0, d_gol_r, is_cplx ? d_gol_i : nullptr, nmu, oz);
-      }
-      antisymmetrize_cm(dev, nmu, d_gol_r);
-      if (is_cplx) antisymmetrize_cm(dev, nmu, d_gol_i);
+      build_gol(d_gol_r, d_gol_i);
 
       // d_gvr = G^{v,R}_anti + dGv_pos = antisym(2 * R_v^T diag(ev0) X_v + X_v^T ev1 X_v)
       parallel_for(dev, nv_nmu, [=] __device__(i64 idx) {
@@ -4439,12 +5067,12 @@ void run_thc_part_b_mros(Device& dev, int naux, int nmu, int noc, int nv, const 
         if (is_cplx) d_tmp_mo_i[idx] = rv_x[idx] * d_ev0_i[a];
       });
       v7_cgemm_split(dev, 'T', 'N', nmu, nmu, nv, 2.0, d_tmp_mo_r, is_cplx ? d_tmp_mo_i : nullptr, nv, d_xv, nullptr,
-                     nv, 0.0, d_gvr_r, is_cplx ? d_gvr_i : nullptr, nmu, oz);
+                     nv, 0.0, d_gvr_r, is_cplx ? d_gvr_i : nullptr, nmu, oz_mag);
       if (nv > 1) {
         v7_cgemm_split(dev, 'N', 'N', nv, nmu, nv, 1.0, d_ev1_r, is_cplx ? d_ev1_i : nullptr, nv, d_xv, nullptr, nv,
-                       0.0, d_tmp_mo_r, is_cplx ? d_tmp_mo_i : nullptr, nv, oz);
+                       0.0, d_tmp_mo_r, is_cplx ? d_tmp_mo_i : nullptr, nv, oz_mag);
         v7_cgemm_split(dev, 'T', 'N', nmu, nmu, nv, 1.0, d_xv, nullptr, nv, d_tmp_mo_r, is_cplx ? d_tmp_mo_i : nullptr,
-                       nv, 1.0, d_gvr_r, is_cplx ? d_gvr_i : nullptr, nmu, oz);
+                       nv, 1.0, d_gvr_r, is_cplx ? d_gvr_i : nullptr, nmu, oz_mag);
       }
       antisymmetrize_cm(dev, nmu, d_gvr_r);
       if (is_cplx) antisymmetrize_cm(dev, nmu, d_gvr_i);
@@ -4464,21 +5092,22 @@ void run_thc_part_b_mros(Device& dev, int naux, int nmu, int noc, int nv, const 
       }
 
       // X1 = antisym(Theta P1 Theta^T), W1 = -2*cw*(V_hi X1 V_hi - V_lo X1 V_lo), Omega1 = antisym(Theta^T W1 Theta)
+      // Note d_om1 aliases d_gol (which is rebuilt cheaply into dead d_gvr right before the virtual block).
       v7_cgemm_split(dev, 'N', 'N', naux, nmu, nmu, 1.0, d_theta, nullptr, naux, d_m1_r, is_cplx ? d_m1_i : nullptr,
-                     nmu, 0.0, d_a0_r, is_cplx ? d_a0_i : nullptr, naux, oz);
+                     nmu, 0.0, d_a0_r, is_cplx ? d_a0_i : nullptr, naux, oz_mag);
       v7_cgemm_split(dev, 'N', 'T', naux, naux, nmu, 1.0, d_a0_r, is_cplx ? d_a0_i : nullptr, naux, d_theta, nullptr,
-                     naux, 0.0, d_x1_r, is_cplx ? d_x1_i : nullptr, naux, oz);
+                     naux, 0.0, d_x1_r, is_cplx ? d_x1_i : nullptr, naux, oz_mag);
       antisymmetrize_cm(dev, naux, d_x1_r);
       if (is_cplx) antisymmetrize_cm(dev, naux, d_x1_i);
 
       v7_cgemm_split(dev, 'N', 'N', naux, naux, naux, 1.0, d_v_hi, nullptr, naux, d_x1_r, is_cplx ? d_x1_i : nullptr,
-                     naux, 0.0, d_t1_r, is_cplx ? d_t1_i : nullptr, naux, oz);
+                     naux, 0.0, d_t1_r, is_cplx ? d_t1_i : nullptr, naux, oz_mag);
       v7_cgemm_split(dev, 'N', 'N', naux, naux, naux, 1.0, d_t1_r, is_cplx ? d_t1_i : nullptr, naux, d_v_hi, nullptr,
-                     naux, 0.0, d_t2_r, is_cplx ? d_t2_i : nullptr, naux, oz);
+                     naux, 0.0, d_t2_r, is_cplx ? d_t2_i : nullptr, naux, oz_mag);
       v7_cgemm_split(dev, 'N', 'N', naux, naux, naux, 1.0, d_v_lo, nullptr, naux, d_x1_r, is_cplx ? d_x1_i : nullptr,
-                     naux, 0.0, d_t1_r, is_cplx ? d_t1_i : nullptr, naux, oz);
+                     naux, 0.0, d_t1_r, is_cplx ? d_t1_i : nullptr, naux, oz_mag);
       v7_cgemm_split(dev, 'N', 'N', naux, naux, naux, -1.0, d_t1_r, is_cplx ? d_t1_i : nullptr, naux, d_v_lo, nullptr,
-                     naux, 1.0, d_t2_r, is_cplx ? d_t2_i : nullptr, naux, oz);
+                     naux, 1.0, d_t2_r, is_cplx ? d_t2_i : nullptr, naux, oz_mag);
       if (!is_cplx) {
         parallel_for(dev, nn, [=] __device__(i64 idx) { d_w1_r[idx] = (-2.0 * cw.r) * d_t2_r[idx]; });
         antisymmetrize_cm(dev, naux, d_w1_r);
@@ -4492,9 +5121,9 @@ void run_thc_part_b_mros(Device& dev, int naux, int nmu, int noc, int nv, const 
         antisymmetrize_cm(dev, naux, d_w1_i);
       }
       v7_cgemm_split(dev, 'N', 'N', naux, nmu, naux, 1.0, d_w1_r, is_cplx ? d_w1_i : nullptr, naux, d_theta, nullptr,
-                     naux, 0.0, d_a0_r, is_cplx ? d_a0_i : nullptr, naux, oz);
+                     naux, 0.0, d_a0_r, is_cplx ? d_a0_i : nullptr, naux, oz_mag);
       v7_cgemm_split(dev, 'T', 'N', nmu, nmu, naux, 1.0, d_theta, nullptr, naux, d_a0_r, is_cplx ? d_a0_i : nullptr,
-                     naux, 0.0, d_om1_r, is_cplx ? d_om1_i : nullptr, nmu, oz);
+                     naux, 0.0, d_om1_r, is_cplx ? d_om1_i : nullptr, nmu, oz_mag);
       antisymmetrize_cm(dev, nmu, d_om1_r);
       if (is_cplx) antisymmetrize_cm(dev, nmu, d_om1_i);
 
@@ -4512,11 +5141,11 @@ void run_thc_part_b_mros(Device& dev, int naux, int nmu, int noc, int nv, const 
         });
       }
       v7_cgemm_split(dev, 'N', 'N', noc, nmu, nmu, 1.0, d_xo, nullptr, noc, d_m1_r, is_cplx ? d_m1_i : nullptr, nmu,
-                     0.0, d_tmp_mo_r, is_cplx ? d_tmp_mo_i : nullptr, noc, oz);
+                     0.0, d_tmp_mo_r, is_cplx ? d_tmp_mo_i : nullptr, noc, oz_mag);
       cplx_hadamard(dev, nmu2, d_om0_r, is_cplx ? d_om0_i : nullptr, d_gv_r, is_cplx ? d_gv_i : nullptr, d_m1_r,
                     is_cplx ? d_m1_i : nullptr);
       v7_cgemm_split(dev, 'N', 'N', noc, nmu, nmu, 1.0, lo_x, nullptr, noc, d_m1_r, is_cplx ? d_m1_i : nullptr, nmu,
-                     0.0, d_tmp_mo2_r, is_cplx ? d_tmp_mo2_i : nullptr, noc, oz);
+                     0.0, d_tmp_mo2_r, is_cplx ? d_tmp_mo2_i : nullptr, noc, oz_mag);
       if (!is_cplx) {
         parallel_for(dev, no_nmu, [=] __device__(i64 idx) {
           q1o_x[idx] += d_eo0_r[idx % noc64] * (d_tmp_mo_r[idx] + d_tmp_mo2_r[idx]);
@@ -4530,42 +5159,43 @@ void run_thc_part_b_mros(Device& dev, int naux, int nmu, int noc, int nv, const 
         });
       }
       if (noc > 1) {
-        v7_gemm(dev, 'N', 'N', noc, nmu, noc, +1.0, d_eo1_r, noc, d_to_r, noc, 1.0, q1o_x, noc, oz);
-        if (is_cplx) v7_gemm(dev, 'N', 'N', noc, nmu, noc, -1.0, d_eo1_i, noc, d_to_i, noc, 1.0, q1o_x, noc, oz);
+        v7_gemm(dev, 'N', 'N', noc, nmu, noc, +1.0, d_eo1_r, noc, d_to_r, noc, 1.0, q1o_x, noc, oz_mag);
+        if (is_cplx) v7_gemm(dev, 'N', 'N', noc, nmu, noc, -1.0, d_eo1_i, noc, d_to_i, noc, 1.0, q1o_x, noc, oz_mag);
       }
       if (d_p1_oo && noc > 1) {
         v7_cgemm_split(dev, 'N', 'T', noc, noc, nmu, +1.0, d_tmp_mo_r, is_cplx ? d_tmp_mo_i : nullptr, noc, d_xo,
-                       nullptr, noc, 0.0, d_q1o_r, is_cplx ? d_q1o_i : nullptr, noc, oz);
+                       nullptr, noc, 0.0, d_q1o_r, is_cplx ? d_q1o_i : nullptr, noc, oz_mag);
         v7_cgemm_split(dev, 'N', 'T', noc, noc, nmu, +1.0, lo_x, nullptr, noc, d_to_r, is_cplx ? d_to_i : nullptr, noc,
-                       1.0, d_q1o_r, is_cplx ? d_q1o_i : nullptr, noc, oz);
+                       1.0, d_q1o_r, is_cplx ? d_q1o_i : nullptr, noc, oz_mag);
         v7_cgemm_split(dev, 'N', 'T', noc, noc, nmu, -1.0, d_to_r, is_cplx ? d_to_i : nullptr, noc, lo_x, nullptr, noc,
-                       1.0, d_q1o_r, is_cplx ? d_q1o_i : nullptr, noc, oz);
+                       1.0, d_q1o_r, is_cplx ? d_q1o_i : nullptr, noc, oz_mag);
         antisymmetrize_cm(dev, noc, d_q1o_r);
         if (is_cplx) antisymmetrize_cm(dev, noc, d_q1o_i);
         exp_frechet_deriv1_accum_row(dev, noc, beta_o, is_cplx, h_ao.data(), d_ao, f1o, d_q0o_r, d_q0o_i, d_q1o_r,
                                      d_q1o_i, d_d1o_r, d_d1o_i, d_eo1_r, d_eo1_i, d_dp0o_r, d_dp0o_i, d_dp1o_r,
-                                     d_dp1o_i, d_numo_r, d_numo_i, d_p1_oo + x * noo, oz);
+                                     d_dp1o_i, d_numo_r, d_numo_i, d_p1_oo + x * noo, oz_mag);
       }
 
-      // --- Virtual block: M1_v = Omega1 o Go + Omega0 o d_gol ---
+      // --- Virtual block: rebuild cheap O(noc*nmu^2) d_gol into dead d_gvr, then M1_v = Omega1 o Go + Omega0 o d_gol ---
+      build_gol(d_gvr_r, d_gvr_i);
       if (!is_cplx) {
         parallel_for(dev, nmu2, [=] __device__(i64 idx) {
-          d_m1_r[idx] = d_om1_r[idx] * d_go_r[idx] + d_om0_r[idx] * d_gol_r[idx];
+          d_m1_r[idx] = d_om1_r[idx] * d_go_r[idx] + d_om0_r[idx] * d_gvr_r[idx];
         });
       } else {
         parallel_for(dev, nmu2, [=] __device__(i64 idx) {
           const Cplx m = cadd(cmul({d_om1_r[idx], d_om1_i[idx]}, {d_go_r[idx], d_go_i[idx]}),
-                              cmul({d_om0_r[idx], d_om0_i[idx]}, {d_gol_r[idx], d_gol_i[idx]}));
+                              cmul({d_om0_r[idx], d_om0_i[idx]}, {d_gvr_r[idx], d_gvr_i[idx]}));
           d_m1_r[idx] = m.r;
           d_m1_i[idx] = m.i;
         });
       }
       v7_cgemm_split(dev, 'N', 'N', nv, nmu, nmu, 1.0, d_xv, nullptr, nv, d_m1_r, is_cplx ? d_m1_i : nullptr, nmu, 0.0,
-                     d_tmp_mo_r, is_cplx ? d_tmp_mo_i : nullptr, nv, oz);
+                     d_tmp_mo_r, is_cplx ? d_tmp_mo_i : nullptr, nv, oz_mag);
       cplx_hadamard(dev, nmu2, d_om0_r, is_cplx ? d_om0_i : nullptr, d_go_r, is_cplx ? d_go_i : nullptr, d_m1_r,
                     is_cplx ? d_m1_i : nullptr);
       v7_cgemm_split(dev, 'N', 'N', nv, nmu, nmu, 1.0, rv_x, nullptr, nv, d_m1_r, is_cplx ? d_m1_i : nullptr, nmu,
-                     0.0, d_tmp_mo2_r, is_cplx ? d_tmp_mo2_i : nullptr, nv, oz);
+                     0.0, d_tmp_mo2_r, is_cplx ? d_tmp_mo2_i : nullptr, nv, oz_mag);
       if (!is_cplx) {
         parallel_for(dev, nv_nmu, [=] __device__(i64 idx) {
           q1v_x[idx] += d_ev0_r[idx % nv64] * (d_tmp_mo_r[idx] + d_tmp_mo2_r[idx]);
@@ -4579,21 +5209,21 @@ void run_thc_part_b_mros(Device& dev, int naux, int nmu, int noc, int nv, const 
         });
       }
       if (nv > 1) {
-        v7_gemm(dev, 'N', 'N', nv, nmu, nv, -1.0, d_ev1_r, nv, d_tv_r, nv, 1.0, q1v_x, nv, oz);
-        if (is_cplx) v7_gemm(dev, 'N', 'N', nv, nmu, nv, +1.0, d_ev1_i, nv, d_tv_i, nv, 1.0, q1v_x, nv, oz);
+        v7_gemm(dev, 'N', 'N', nv, nmu, nv, -1.0, d_ev1_r, nv, d_tv_r, nv, 1.0, q1v_x, nv, oz_mag);
+        if (is_cplx) v7_gemm(dev, 'N', 'N', nv, nmu, nv, +1.0, d_ev1_i, nv, d_tv_i, nv, 1.0, q1v_x, nv, oz_mag);
       }
       if (d_p1_vv && nv > 1) {
         v7_cgemm_split(dev, 'N', 'T', nv, nv, nmu, -1.0, d_tmp_mo_r, is_cplx ? d_tmp_mo_i : nullptr, nv, d_xv, nullptr,
-                       nv, 0.0, d_q1v_r, is_cplx ? d_q1v_i : nullptr, nv, oz);
+                       nv, 0.0, d_q1v_r, is_cplx ? d_q1v_i : nullptr, nv, oz_mag);
         v7_cgemm_split(dev, 'N', 'T', nv, nv, nmu, +1.0, d_tv_r, is_cplx ? d_tv_i : nullptr, nv, rv_x, nullptr, nv, 1.0,
-                       d_q1v_r, is_cplx ? d_q1v_i : nullptr, nv, oz);
+                       d_q1v_r, is_cplx ? d_q1v_i : nullptr, nv, oz_mag);
         v7_cgemm_split(dev, 'N', 'T', nv, nv, nmu, -1.0, rv_x, nullptr, nv, d_tv_r, is_cplx ? d_tv_i : nullptr, nv, 1.0,
-                       d_q1v_r, is_cplx ? d_q1v_i : nullptr, nv, oz);
+                       d_q1v_r, is_cplx ? d_q1v_i : nullptr, nv, oz_mag);
         antisymmetrize_cm(dev, nv, d_q1v_r);
         if (is_cplx) antisymmetrize_cm(dev, nv, d_q1v_i);
         exp_frechet_deriv1_accum_row(dev, nv, beta_v, is_cplx, h_av.data(), d_av, f1v, d_q0v_r, d_q0v_i, d_q1v_r,
                                      d_q1v_i, d_d1v_r, d_d1v_i, d_ev1_r, d_ev1_i, d_dp0v_r, d_dp0v_i, d_dp1v_r,
-                                     d_dp1v_i, d_numv_r, d_numv_i, d_p1_vv + x * nvv, oz);
+                                     d_dp1v_i, d_numv_r, d_numv_i, d_p1_vv + x * nvv, oz_mag);
       }
     }
   }
@@ -4609,7 +5239,7 @@ void thc_v7_response_rks(const GtoDf& df_j, const GtoThc& thc_j, const double* c
                          double* p0_oo, double* p0_vv, double* l0_ai, double* l0_ic, double* x_oo_act, double* y_ov,
                          double* y_vv, double* p1_oo, double* p1_vv, double* l1_ai, double* l1_ic, double* m_v_lo,
                          double* m_v_hi, double* m_k_aux, double* l_j_aux, double* grad_df_ao, double* grad_df_aux,
-                         double* grad_thc_atoms, double* out_e) {
+                         double* grad_thc_atoms, double* out_e, double* out_e_omega, double* out_de_dw) {
   LDFT_REQUIRE(ncore >= 0 && ncore <= nocc_full, "thc_v7_response_rks: invalid ncore " << ncore);
   LDFT_REQUIRE(opts.fxc_mode >= kDysonDrpa && opts.fxc_mode <= kDysonIsoPggUegCs1,
                "thc_v7_response_rks: invalid fxc_mode " << opts.fxc_mode);
@@ -4654,17 +5284,24 @@ void thc_v7_response_rks(const GtoDf& df_j, const GtoThc& thc_j, const double* c
   if (out_e) {
     out_e[0] = out_e[1] = out_e[2] = out_e[3] = 0.0;
   }
+  if (out_e_omega && nomega > 0) std::memset(out_e_omega, 0, static_cast<std::size_t>(nomega) * sizeof(double));
+  if (out_de_dw && nomega > 0) std::memset(out_de_dw, 0, static_cast<std::size_t>(nomega) * sizeof(double));
 
   if (noc <= 0 || nv <= 0 || naux <= 0 || nmu <= 0) return;
 
   const bool do_dyson = opts.include_dyson && (nomega > 0) && (opts.omega_lo > 0.0);
   const bool do_mros_ring_diff =
       opts.include_mros && (nomega > 0) && (opts.mr_mode == kMrRingDiff) && (opts.omega_hi > opts.omega_lo);
-  const bool do_mros_laplace =
-      !do_mros_ring_diff && opts.include_mros && (opts.omega_hi > opts.omega_lo) && (opts.sigma2 > 0.0);
-  const bool do_mros_ring =
-      !do_mros_ring_diff && opts.include_mros && (nomega > 0) && (opts.omega_hi > opts.omega_lo) && (opts.sigma2 < 0.0);
-  if (!do_dyson && !do_mros_laplace && !do_mros_ring && !do_mros_ring_diff) return;
+  const bool do_mros_log_rpa =
+      opts.include_mros && (nomega > 0) && (opts.mr_mode == kMrLogRpa) && (opts.omega_hi > opts.omega_lo);
+  if (do_mros_log_rpa) {
+    LDFT_REQUIRE(opts.sigma2 > 0.0, "gto_v7_nmr: kMrLogRpa requires mr_beta (opts.sigma2) > 0, got " << opts.sigma2);
+  }
+  const bool do_mros_laplace = !do_mros_ring_diff && !do_mros_log_rpa && opts.include_mros &&
+                               (opts.omega_hi > opts.omega_lo) && (opts.sigma2 > 0.0);
+  const bool do_mros_ring = !do_mros_ring_diff && !do_mros_log_rpa && opts.include_mros && (nomega > 0) &&
+                            (opts.omega_hi > opts.omega_lo) && (opts.sigma2 < 0.0);
+  if (!do_dyson && !do_mros_laplace && !do_mros_ring && !do_mros_ring_diff && !do_mros_log_rpa) return;
 
   if (opts.need_mag) {
     LDFT_REQUIRE(thc_j.has_mag(), "thc_v7_response_rks: need_mag=true requires GtoThc built with build_mag=true");
@@ -4781,7 +5418,7 @@ void thc_v7_response_rks(const GtoDf& df_j, const GtoThc& thc_j, const double* c
   double* d_v_lo = ar.alloc<double>(nn);
   build_v7_v_aux(dev, df_j, opts.omega_lo, d_v_lo);
   double* d_v_hi = nullptr;
-  if (do_mros_laplace || do_mros_ring || do_mros_ring_diff) {
+  if (do_mros_laplace || do_mros_ring || do_mros_ring_diff || do_mros_log_rpa) {
     d_v_hi = ar.alloc<double>(nn);
     build_v7_v_aux(dev, df_j, opts.omega_hi, d_v_hi);
   }
@@ -4801,20 +5438,22 @@ void thc_v7_response_rks(const GtoDf& df_j, const GtoThc& thc_j, const double* c
 
   double ec_dyson = 0.0, ec_os_hi = 0.0, ec_os_lo = 0.0, ec_mr_ring_tot = 0.0, ec_mr_ring_ss = 0.0;
 
-  if (do_dyson || do_mros_ring || do_mros_ring_diff) {
+  if (do_dyson || do_mros_ring || do_mros_ring_diff || do_mros_log_rpa) {
     if (!opts.need_mag && noc <= 4) {
       v7_nmr_detail::run_thc_part_a_direct_grad(dev, df_j, d_co_full, nocc_full, points, npoints, naux, nmu, noc, nv,
                                                 d_theta, d_xo, d_xv, d_eo, d_ev, omegas, weights, nomega, opts,
-                                                do_dyson, do_mros_ring, do_mros_ring_diff, d_v_lo, d_v_hi, d_p0_oo,
-                                                d_p0_vv, d_q0_o, d_q0_v, d_dtheta, d_m_v_lo, d_m_v_hi, d_m_k_aux,
-                                                ec_dyson, ec_mr_ring_tot, ec_mr_ring_ss);
+                                                do_dyson, do_mros_ring, do_mros_ring_diff, do_mros_log_rpa, d_v_lo,
+                                                d_v_hi, d_p0_oo, d_p0_vv, d_q0_o, d_q0_v, d_dtheta, d_m_v_lo, d_m_v_hi,
+                                                d_m_k_aux, ec_dyson, ec_mr_ring_tot, ec_mr_ring_ss, out_e_omega,
+                                                out_de_dw);
     } else {
       v7_nmr_detail::run_thc_part_a_spacetime(dev, df_j, d_co_full, nocc_full, points, npoints, naux, nmu, noc, nv,
                                               eo_act, ev, d_theta, d_xo, d_xv, d_lo_act, d_rv, d_f1_oo_cm, d_f1_vv_cm,
                                               omegas, weights, nomega, opts, do_dyson, do_mros_ring,
-                                              do_mros_ring_diff, d_v_lo, d_v_hi, d_p0_oo, d_p0_vv, d_q0_o, d_q0_v,
-                                              d_p1_oo, d_p1_vv, d_q1_o, d_q1_v, d_dtheta, d_m_v_lo, d_m_v_hi,
-                                              d_m_k_aux, ec_dyson, ec_mr_ring_tot, ec_mr_ring_ss);
+                                              do_mros_ring_diff, do_mros_log_rpa, d_v_lo, d_v_hi, d_p0_oo, d_p0_vv,
+                                              d_q0_o, d_q0_v, d_p1_oo, d_p1_vv, d_q1_o, d_q1_v, d_dtheta, d_m_v_lo,
+                                              d_m_v_hi, d_m_k_aux, ec_dyson, ec_mr_ring_tot, ec_mr_ring_ss, out_e_omega,
+                                              out_de_dw);
     }
   }
 
@@ -4938,7 +5577,7 @@ void thc_v7_response_rks(const GtoDf& df_j, const GtoThc& thc_j, const double* c
   if (m_k_aux) dev.download(m_k_aux, d_m_k_aux, static_cast<std::size_t>(nn) * sizeof(double));
   if (out_e) {
     out_e[0] = ec_dyson;
-    if (do_mros_ring || do_mros_ring_diff) {
+    if (do_mros_ring || do_mros_ring_diff || do_mros_log_rpa) {
       out_e[1] = ec_mr_ring_tot - ec_mr_ring_ss;
       out_e[2] = ec_mr_ring_tot;
       out_e[3] = ec_mr_ring_ss;

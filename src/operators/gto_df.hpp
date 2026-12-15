@@ -54,6 +54,9 @@ struct TripleBlocks {
                const std::vector<std::pair<int, int>>& sorted, int lmax, bool skip_one_center,
                double omega = 0.0);
   std::pair<int, int> expand(Device& dev, int norb, int s0, int s1, Triple* tr) const;
+  // Expand only shell pairs with column shell b in [b_sh0, b_sh1) for AO-pair-blocked GIAO streaming.
+  std::pair<int, int> expand_bchunk(Device& dev, int norb, int s0, int s1, int b_sh0, int b_sh1, Triple* tr) const;
+  int count_bchunk_pairs(int b_sh0, int b_sh1) const;
   // After allocating all panels, use spare scratch for this pass only.
   ProductCache products(Device& dev, const Shell* shells, const double* exps, const double* coefs) const;
 
@@ -63,6 +66,10 @@ struct TripleBlocks {
 
  private:
   Pair* pairs;
+  std::vector<Pair> kept_h_;
+  std::vector<int> orb_l_;
+  std::vector<int> aux_l_;
+  int lmax_ = 0;
   std::vector<int> starts;
   i64 pair_slots = 0;
   std::vector<i64> prefix;
@@ -221,7 +228,15 @@ class GtoDf {
   }
   // exchange() in single precision (unpacked blocks, products and per-block sums in FP32, summed in FP64):
   // about 1e-7 relative, for early SCF cycles
-  void set_exchange_single(bool on) { k_single_ = on; }
+  void set_exchange_single(bool on) {
+    k_single_ = on;
+    // Free any externally gpuMalloc'd FP32 unpack cache when returning to FP64 so post-SCF / response phases
+    // reclaim full VRAM (e.g. ~0.78 GiB/fit on Caffeine, ~2.77 GiB/fit on Cr(CO)6).
+    if (!on && b32_.owns_storage()) {
+      dev_.sync();
+      b32_.release();
+    }
+  }
   void release_b32_cache() const noexcept { b32_.release(); }
   void exchange_single(const double* x, const double* y, int ncol, double* k, bool tf32);
   // For a single SCF change use B(Y + x/2) as the right factor instead of B Y.
@@ -396,6 +411,11 @@ class GiaoPanel {
             const double* co, int nocc, const double* centres, const double* cfit, const int* row_index);
   void add(int p0, int pb, int c0, const double* cart, i64 component_stride, const double* bco,
            double* vj, double* vk, PhaseTimer* timer = nullptr) const;
+  // Split-phase interface for AO-pair-blocked GIAO streaming: call accumulate_fields once per column-shell
+  // chunk (do_mirror=false), then finish_k(..., need_mirror=true) once after all chunks complete.
+  void accumulate_fields(int p0, int pb, int c0, const double* cart, i64 component_stride, double* vj,
+                         int b_sph0, int b_sph1, i64 pair_off, i64 pair_stride, bool do_mirror) const;
+  void finish_k(int pb, const double* bco, double* vk, bool need_mirror = false, PhaseTimer* timer = nullptr) const;
 
  private:
   Device& dev_;

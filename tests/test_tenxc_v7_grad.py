@@ -854,3 +854,78 @@ def test_v7_nuc_grad_corr_thc_exact_and_ri_parity(name, symbols, coords, fxc_mod
         tx_ri.kernel()
         g_ri = tx_ri.nuc_grad(correlated=True, include_dyson=True, include_mros=True, tol=1e-10)
     assert float(np.max(np.abs(g_an - g_ri))) < 5e-4, f"{name} THC vs RI grad diff={np.max(np.abs(g_an - g_ri)):.3e}"
+
+
+@_NEEDS_V7_NMR
+@pytest.mark.parametrize(
+    "name,symbols,coords,mr_beta,use_thc,atom_ax",
+    [
+        ("H2O_ri_b065", ["O", "H", "H"], np.array([[0.0, 0.0, 0.21], [0.0, 1.43, -0.89], [0.0, -1.43, -0.89]]), 0.65, False, (0, 2)),
+        ("H2O_thc_b065", ["O", "H", "H"], np.array([[0.0, 0.0, 0.21], [0.0, 1.43, -0.89], [0.0, -1.43, -0.89]]), 0.65, True, (0, 2)),
+        ("H2O_ri_b125", ["O", "H", "H"], np.array([[0.0, 0.0, 0.21], [0.0, 1.43, -0.89], [0.0, -1.43, -0.89]]), 1.25, False, (1, 1)),
+        ("H2CO_thc_b065", ["C", "O", "H", "H"], np.array([[0.0, 0.0, -0.55], [0.0, 0.0, 1.74], [0.0, 1.77, -1.62], [0.0, -1.77, -1.62]]), 0.65, True, (0, 2)),
+    ],
+)
+def test_v8_nuc_grad_log_rpa_exact_ri_and_thc(name, symbols, coords, mr_beta, use_thc, atom_ax):
+    """3C: Exact Log-RPA OS-MR (kMrLogRpa=4) analytic nuclear gradient matches 4-pt FD < 1e-7 Ha/Bohr
+    for both exact RI and smooth C^inf AO-LS-THC (direct noc<=4 and spacetime noc>4 branches)."""
+    from loupdft.gto import ThcFit, build_thc_grid_with_meta
+    from loupdft.gto_grad import _atom_of
+    from loupdft.tenxc import imaginary_freq_quadrature, num_core_orbitals
+    from loupdft.tenxc_v7_grad import _thc_v7_response_grad_rks, _v7_nmr_response_grad_rks, nuc_grad_correlated
+
+    kw = dict(
+        lr_compress=0.0, ozaki_slices=0, use_thc=("on" if use_thc else "off"),
+        conv_tol=1e-12, conv_tol_grad=1e-10, for_response=True,
+    )
+    mol0 = _mol_at(symbols, coords)
+    with TenXCV7.v7_2(mol0, **kw) as tx:
+        tx.mr_mode = "log_rpa"
+        tx.mr_beta = float(mr_beta)
+        tx.c_mr_os = 1.0
+        tx.run_scf_only()
+        g_an = nuc_grad_correlated(tx, ralda_mode=2, use_thc=use_thc)
+    assert float(np.linalg.norm(g_an.sum(axis=0))) < 1e-8
+
+    def e_at(delta):
+        xyz = coords.copy()
+        xyz[atom_ax[0], atom_ax[1]] += delta
+        m = _mol_at(symbols, xyz)
+        with TenXCV7.v7_2(m, **kw) as t:
+            t.mr_mode = "log_rpa"
+            t.mr_beta = float(mr_beta)
+            t.c_mr_os = 1.0
+            t.run_scf_only()
+            C = np.asarray(t.result.mo_coeff, dtype=np.float64)
+            e = np.asarray(t.result.mo_energy, dtype=np.float64)
+            nocc = m.nelectron // 2
+            ncore = num_core_orbitals(m) if t.frozen_core else 0
+            Co, Cv = C[:, :nocc], C[:, nocc:]
+            eo_act, ev = e[ncore:nocc], e[nocc:]
+            dmin = max(1e-4, float(ev.min() - eo_act.max()))
+            dmax = max(dmin + 1.0, float(ev.max() - eo_act.min()))
+            om, wt = imaginary_freq_quadrature(t.nomega, dmin, dmax)
+            if use_thc:
+                tc, tw, to, tv = build_thc_grid_with_meta(m, level=None)
+                with ThcFit(t.fit_j, tc, tw) as thc_j:
+                    out_e = _thc_v7_response_grad_rks(
+                        t.fit_j, thc_j, Co, ncore, Cv, eo_act, ev, t._dyson_pts, om, wt,
+                        omega_lo=float(t.omega_lo), omega_hi=abs(float(t.omega_hi)), c_mr_os=float(t.c_mr_os),
+                        sigma2=float(mr_beta), fxc_mode=int(t.fxc_mode), pgg_rho_cut=float(t.pgg_rho_cut),
+                        ralda_mode=2, include_dyson=True, include_mros=True, ozaki_slices=0, mr_mode_int=4,
+                        thc_owner=to, thc_vol=tv, atoms=m.atom_coords(), ao_atom=_atom_of(m),
+                    )[-1]
+            else:
+                b0 = t.fit_j.mo_tensor(C[:, ncore:nocc], Cv).transpose(2, 0, 1)
+                out_e = _v7_nmr_response_grad_rks(
+                    t.fit_j, Co, ncore, Cv, eo_act, ev, b0, t._dyson_pts, om, wt,
+                    omega_lo=float(t.omega_lo), omega_hi=abs(float(t.omega_hi)), c_mr_os=float(t.c_mr_os),
+                    sigma2=float(mr_beta), fxc_mode=int(t.fxc_mode), pgg_rho_cut=float(t.pgg_rho_cut),
+                    ralda_mode=2, include_dyson=True, include_mros=True, ozaki_slices=0, mr_mode_int=4,
+                )[-1]
+            return float(t.result.e_scf) + float(out_e[0]) + float(t.c_mr_os) * float(out_e[1])
+
+    h = 1.0e-3
+    g_fd = (e_at(-2.0 * h) - 8.0 * e_at(-h) + 8.0 * e_at(+h) - e_at(+2.0 * h)) / (12.0 * h)
+    err = abs(float(g_an[atom_ax[0], atom_ax[1]]) - g_fd)
+    assert err < 1e-7, f"{name} Log-RPA grad FD mismatch: an={g_an[atom_ax[0], atom_ax[1]]} fd={g_fd} err={err:.3e}"

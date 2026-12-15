@@ -40,7 +40,9 @@ struct V7NmrOpts {
   bool include_mros = true;
   bool need_mag = true;
   int ozaki_slices = 0;
-  int mr_mode = kMrLegacy;  // kMrLegacy (0): legacy sigma2 convention; kMrRingDiff (3): v7.2 c*[R_OS(V_hi) - R_OS(V_lo)]
+  int mr_mode = kMrLegacy;  // kMrLegacy (0): legacy sigma2 convention;
+                            // kMrRingDiff (3): v7.2 c*[R_OS(V_hi) - R_OS(V_lo)];
+                            // kMrLogRpa (4): v8 Log-RPA OS-MR (sigma2 carries mr_beta > 0)
 };
 
 // Exact closed-shell RKS GPU TenXC v7 post-SCF response using ONLY the existing Coulomb-metric fit_j (omega == 0):
@@ -79,7 +81,7 @@ void v7_nmr_response_rks(const GtoDf& df_j, const double* co_full, int nocc_full
                          int npoints, const double* omegas, const double* weights, int nomega,
                          const V7NmrOpts& opts, double* p0_oo, double* p0_vv, double* gam0, double* p1_oo,
                          double* p1_vv, double* gam1, double* m_v_lo, double* m_v_hi, double* out_e,
-                         double* m_k_aux = nullptr);
+                         double* m_k_aux = nullptr, double* out_e_omega = nullptr, double* out_de_dw = nullptr);
 
 // Strict O(N^3)-time, O(N^2)-VRAM AO-LS-THC analytic response engine for TenXC v7 (closed-shell RKS).
 // Supports BOTH smooth C^inf analytic nuclear gradients (opts.need_mag == false, Song & Martinez, JCP 147, 161723 (2017))
@@ -115,6 +117,7 @@ void thc_v7_response_rks(const GtoDf& df_j, const GtoThc& thc_j, const double* c
                          double* p0_oo, double* p0_vv, double* l0_ai, double* l0_ic, double* x_oo_act, double* y_ov,
                          double* y_vv, double* p1_oo, double* p1_vv, double* l1_ai, double* l1_ic, double* m_v_lo,
                          double* m_v_hi, double* m_k_aux, double* l_j_aux, double* grad_df_ao, double* grad_df_aux,
-                         double* grad_thc_atoms, double* out_e);
+                         double* grad_thc_atoms, double* out_e, double* out_e_omega = nullptr,
+                         double* out_de_dw = nullptr);
 
 }  // namespace ldft::gto
