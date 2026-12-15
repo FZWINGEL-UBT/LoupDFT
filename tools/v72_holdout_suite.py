@@ -365,7 +365,8 @@ def load_holdout_gmtkn55_reactions(gmtkn_root: str | Path, subset_key: str) -> t
         r["subset_key"] = subset_key
         r["family"] = spec["family"]
         r["basis"] = spec["basis"]
-        r["cluster_id"] = f"{subset_key}:{r['label']}"
+        # Use unique 1-based reaction index (RG18 has 16 duplicate .res labels and BHDIV10 has 1)
+        r["cluster_id"] = f"{subset_key}:rxn_{r['index']}"
     species = sorted({sp for r in rxns for sp in r["species"]})
     return rxns, species
 
@@ -632,16 +633,31 @@ def _load_converged_cache(out_jsonl: Path) -> dict[str, dict[str, Any]]:
 
 
 def _build_tenxc_for_preset(mol, pname: str, cfg: dict[str, Any], *, common: dict[str, Any]):
+    """Construct a TenXCV7 instance for a named preset or explicit config (fail-closed)."""
     from loupdft.tenxc_v7 import TenXCV7
 
-    if pname == "v7_0":
-        return TenXCV7.v7_0(mol, **common)
-    if pname == "v7_1":
-        return TenXCV7.v7_1(mol, **common)
-    if pname == "v7_1_tm":
-        return TenXCV7.v7_1_tm(mol, **common)
     kw = dict(common)
-    kw.update(cfg)
+    if cfg:
+        kw.update(cfg)
+    if pname == "v7_0":
+        return TenXCV7.v7_0(mol, **kw)
+    if pname == "v7_1":
+        return TenXCV7.v7_1(mol, **kw)
+    if pname == "v7_1_tm":
+        return TenXCV7.v7_1_tm(mol, **kw)
+    if pname == "v7_2":
+        return TenXCV7.v7_2(mol, **kw)
+    if pname == "v7_2_tm":
+        return TenXCV7.v7_2_tm(mol, **kw)
+    if pname == "v8":
+        if not hasattr(TenXCV7, "v8"):
+            raise ValueError("Preset 'v8' requested but TenXCV7.v8() is not yet defined on this branch")
+        return TenXCV7.v8(mol, **kw)
+    if not cfg:
+        raise ValueError(
+            f"Unknown preset {pname!r} with empty config dict; pass an explicit --candidate-json "
+            "or use one of ('v7_0', 'v7_1', 'v7_1_tm', 'v7_2', 'v7_2_tm', 'v8')"
+        )
     return TenXCV7(mol, **kw)
 
 
@@ -686,28 +702,55 @@ def run_holdout_gmtkn55_subset(
             if mol is None:
                 mol = gto.M(atom=atom_str, basis=bas, charge=chrg, spin=uhf, unit="Angstrom", max_memory=48000, verbose=0)
             t0 = time.perf_counter()
+            # Force exact RI (use_thc=False) for all reaction energies (PLAN_TENXC_V8 §2 Neg Result #4)
             common = dict(
                 grid_level=3, dyson_grid_level=1, nomega=16, frozen_core=True,
                 lr_compress=1e-6, conv_tol=1e-8, conv_tol_grad=1e-5, max_cycle=120, ozaki_slices=-1,
+                use_thc=False,
             )
+            stage = "unshifted"
             with _build_tenxc_for_preset(mol, pname, cfg, common=common) as tx:
                 res = tx.kernel()
+                dm_last = tx.make_rdm1()
                 s2 = compute_s2(mol, res.mo_coeff, bool(tx.unrestricted))
-                rec = {
-                    "e_tot": float(res.e_tot),
-                    "e_scf": float(res.e_scf),
-                    "e_c_dyson": float(res.e_c_dyson),
-                    "e_c_mr_os": float(res.e_c_mr_os),
-                    "x_min": float(res.x_min),
-                    "converged": bool(res.converged),
-                    "n_iter": int(res.n_iter),
-                    "s2": round(s2, 5),
-                    "used_thc": bool(tx.used_thc),
-                    "nao": int(mol.nao),
-                    "wall_s": round(time.perf_counter() - t0, 3),
-                }
-            gc.collect()
+                used_thc = bool(tx.used_thc)
+                corr_backend = str(getattr(tx, "corr_backend", ""))
             release_cached_devices()
+            # Deterministic level-shift anneal + unshifted FP64 polish if unshifted SCF stalled
+            if not res.converged:
+                stage = "anneal_0.30_polish_0.0"
+                common_ls = dict(common, level_shift=0.30, max_cycle=140)
+                with _build_tenxc_for_preset(mol, pname, cfg, common=common_ls) as tx_ls:
+                    res_ls = tx_ls.kernel(dm0=dm_last)
+                    dm_ls = tx_ls.make_rdm1()
+                release_cached_devices()
+                if res_ls.converged:
+                    common_pol = dict(common, level_shift=0.0, coarse_grid_level=None, single_switch=None)
+                    with _build_tenxc_for_preset(mol, pname, cfg, common=common_pol) as tx_p:
+                        res = tx_p.kernel(dm0=dm_ls)
+                        s2 = compute_s2(mol, res.mo_coeff, bool(tx_p.unrestricted))
+                        used_thc = bool(tx_p.used_thc)
+                        corr_backend = str(getattr(tx_p, "corr_backend", ""))
+                    release_cached_devices()
+                else:
+                    stage = "anneal_0.30_failed"
+            rec = {
+                "e_tot": float(res.e_tot),
+                "e_scf": float(res.e_scf),
+                "e_xc_sr": float(res.e_xc_sr),
+                "e_c_dyson": float(res.e_c_dyson),
+                "e_c_mr_os": float(res.e_c_mr_os),
+                "x_min": float(res.x_min),
+                "converged": bool(res.converged),
+                "n_iter": int(res.n_iter),
+                "stage": stage,
+                "s2": round(s2, 5),
+                "used_thc": used_thc,
+                "corr_backend": corr_backend,
+                "nao": int(mol.nao),
+                "wall_s": round(time.perf_counter() - t0, 3),
+            }
+            gc.collect()
             n_ran += 1
             append_jsonl_record(
                 out_jsonl,
@@ -759,7 +802,7 @@ def run_holdout_nmr_suite(
             common = dict(
                 grid_level=3, dyson_grid_level=1, nomega=16, frozen_core=True,
                 lr_compress=1e-6, conv_tol=1e-8, conv_tol_grad=1e-5, max_cycle=120, ozaki_slices=-1,
-                for_response=True,
+                use_thc=False, for_response=True,
             )
             from loupdft.tenxc_v7_nmr import giao_shielding
 
@@ -827,7 +870,7 @@ def score_holdout_gmtkn55_jsonl(
             val_k, ok_k = _eval_rx(candidate_preset)
             ref = float(rx["ref_kcal"])
             rows.append({
-                "id": f"HO_{skey}:{rx['label']}",
+                "id": f"HO_{skey}:rxn_{rx['index']}",
                 "cluster": rx["cluster_id"],
                 "err_control": (val_c - ref) if ok_c else None,
                 "err_candidate": (val_k - ref) if ok_k else None,

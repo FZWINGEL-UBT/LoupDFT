@@ -715,17 +715,31 @@ def _make_tenxc_v7(
         level_shift=level_shift,
         ozaki_slices=-1,
         single_switch=(None if polish_fp64 else 1e-4),
+        use_thc=False,
         unrestricted=unrestricted,
     )
-    if preset_name == "v7_0":
-        return TenXCV7.v7_0(mol, **common)
-    if preset_name == "v7_1":
-        return TenXCV7.v7_1(mol, **common)
-    if preset_name == "v7_1_tm":
-        return TenXCV7.v7_1_tm(mol, **common)
-    # Explicit parameterized config (e.g. m8_a25, sc_a42_45, or custom v7.2 candidate)
     kw = dict(common)
-    kw.update(cfg)
+    if cfg:
+        kw.update(cfg)
+    if preset_name == "v7_0":
+        return TenXCV7.v7_0(mol, **kw)
+    if preset_name == "v7_1":
+        return TenXCV7.v7_1(mol, **kw)
+    if preset_name == "v7_1_tm":
+        return TenXCV7.v7_1_tm(mol, **kw)
+    if preset_name == "v7_2":
+        return TenXCV7.v7_2(mol, **kw)
+    if preset_name == "v7_2_tm":
+        return TenXCV7.v7_2_tm(mol, **kw)
+    if preset_name == "v8":
+        if not hasattr(TenXCV7, "v8"):
+            raise ValueError("Preset 'v8' requested but TenXCV7.v8() is not yet defined on this branch")
+        return TenXCV7.v8(mol, **kw)
+    if not cfg:
+        raise ValueError(
+            f"Unknown preset {preset_name!r} with empty config dict; pass an explicit config "
+            "or use one of ('v7_0', 'v7_1', 'v7_1_tm', 'v7_2', 'v7_2_tm', 'v8')"
+        )
     return TenXCV7(mol, **kw)
 
 
@@ -1146,14 +1160,20 @@ def _precompute_one_seed_entry(bank_str: str, item: tuple[str, str, Any, int, in
     return sp_name, meta
 
 
-def _preset_specs(names: list[str]) -> list[tuple[str, dict[str, Any]]]:
+def _preset_specs(names: list[str], extra_cfg: dict[str, dict[str, Any]] | None = None) -> list[tuple[str, dict[str, Any]]]:
     table: dict[str, dict[str, Any]] = {
         "v7_0": {},
         "v7_1": {},
         "v7_1_tm": {},
+        "v7_2": {},
+        "v7_2_tm": {},
+        "v8": {},
         "m8_a25": dict(a_sr=0.25, omega_x=0.38, omega_lo=0.52, omega_hi=2.60, c_mr_os=0.60, sigma2=4.0, mr_mode="diff", fxc_mode="iso_pgg"),
         "sc_a42_45": dict(a_sr=0.42, omega_x=0.42, omega_lo=0.45, omega_hi=2.60, c_mr_os=0.65, sigma2=4.0, mr_mode="diff", fxc_mode="iso_pgg"),
     }
+    if extra_cfg:
+        for k, v in extra_cfg.items():
+            table[str(k)] = dict(v)
     return [(n, table[n]) for n in names]
 
 
@@ -1163,6 +1183,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="TenXC v7.2 Deterministic Multi-Seed Open-Shell Spin-State Protocol")
     ap.add_argument("--mode", choices=["precompute_seeds", "nigh2_repair", "ni_all7", "tm_suite", "feo_deep", "cu2o2_bs", "all"], required=True)
     ap.add_argument("--presets", default="v7_0,v7_1,v7_1_tm")
+    ap.add_argument("--candidate-json", default="", help="Optional JSON mapping custom candidate_name -> TenXCV7 kwargs")
     ap.add_argument("--species", default="", help="Optional comma-separated species subset filter")
     ap.add_argument("--seed-set", choices=["compact", "standard", "full"], default="compact")
     ap.add_argument("--resume", action="store_true", help="Reuse completed (preset, species, seed) records from out-dir JSONLs")
@@ -1244,6 +1265,14 @@ def main(argv: list[str] | None = None) -> int:
     }
     used_presets: list[str] = []
 
+    extra_cfg: dict[str, dict[str, Any]] = {}
+    if args.candidate_json:
+        extra_cfg = json.loads(Path(args.candidate_json).read_text(encoding="utf-8"))
+    req_preset_names = [p.strip() for p in args.presets.split(",") if p.strip()]
+    for cname in extra_cfg:
+        if cname not in req_preset_names:
+            req_preset_names.append(cname)
+
     if args.mode == "nigh2_repair":
         presets = _preset_specs(["v7_0", "m8_a25", "v7_1", "sc_a42_45", "v7_1_tm"])
         used_presets = [p[0] for p in presets]
@@ -1258,7 +1287,7 @@ def main(argv: list[str] | None = None) -> int:
                 seed_bank_dir=seed_bank_dir, resume_cache=resume_cache,
             )
     elif args.mode == "feo_deep":
-        presets = _preset_specs([p.strip() for p in args.presets.split(",") if p.strip()])
+        presets = _preset_specs(req_preset_names, extra_cfg=extra_cfg)
         used_presets = [p[0] for p in presets]
         for sp in ("FeO+_sextet", "FeO+_quartet"):
             if sp_filter and sp not in sp_filter:
@@ -1271,7 +1300,7 @@ def main(argv: list[str] | None = None) -> int:
                 seed_bank_dir=seed_bank_dir, resume_cache=resume_cache,
             )
     elif args.mode == "cu2o2_bs":
-        presets = _preset_specs([p.strip() for p in args.presets.split(",") if p.strip()])
+        presets = _preset_specs(req_preset_names, extra_cfg=extra_cfg)
         used_presets = [p[0] for p in presets]
         for sp in ("Cu2O2_bisoxo", "Cu2O2_peroxo"):
             if sp_filter and sp not in sp_filter:
@@ -1289,7 +1318,7 @@ def main(argv: list[str] | None = None) -> int:
                 seed_bank_dir=seed_bank_dir, resume_cache=resume_cache,
             )
     elif args.mode in ("ni_all7", "tm_suite", "all"):
-        presets = _preset_specs([p.strip() for p in args.presets.split(",") if p.strip()])
+        presets = _preset_specs(req_preset_names, extra_cfg=extra_cfg)
         used_presets = [p[0] for p in presets]
         if args.mode in ("ni_all7", "all"):
             ni_order = [
