@@ -1874,16 +1874,16 @@ def test_v8_nmr_log_rpa_gauge_thc_and_4pt_ff(monkeypatch):
             tx, correlated=True, include_dyson=False, include_mros=True,
             current_mgga=False, ralda_mode=2, tol=1e-11, return_parts=True,
         )
-        precomp = _prepare_complex_ff(tx)
-        gl_x, gl_w = np.polynomial.legendre.leggauss(32)
-        gl_lam, gl_wt = 0.5 * (gl_x + 1.0), 0.5 * gl_w
-        s_log = 0.5 * beta
-        v_lo, v_hi = precomp["v_lo"], precomp["v_hi"]
-        eye_p = np.eye(v_lo.shape[0])
+        tx._sync_v72_xc(tx.fit_j)
+        try:
+            precomp = _prepare_complex_ff(tx)
+            gl_x, gl_w = np.polynomial.legendre.leggauss(32)
+            gl_lam, gl_wt = 0.5 * (gl_x + 1.0), 0.5 * gl_w
+            s_log = 0.5 * beta
+            v_lo, v_hi = precomp["v_lo"], precomp["v_hi"]
+            eye_p = np.eye(v_lo.shape[0])
 
-        def eval_log_rpa_bm(ia, b_ax, m_ax, bv, mv):
-            tx._sync_v72_xc(tx.fit_j)
-            try:
+            def eval_log_rpa_bm(ia, b_ax, m_ax, bv, mv):
                 s_mat = 0.5 * ((precomp["s0"] + 1j * bv * precomp["s1"][b_ax]) + (precomp["s0"] + 1j * bv * precomp["s1"][b_ax]).conj().T)
                 h_mat = (
                     precomp["h0"] + 1j * bv * precomp["h1"][b_ax] - 1j * mv * precomp["h01"][ia, m_ax]
@@ -1955,17 +1955,17 @@ def test_v8_nmr_log_rpa_gauge_thc_and_4pt_ff(monkeypatch):
                         ew = -sum((wl * lam) * float(np.trace(np.linalg.solve(eye_p + lam * am, a2))) for lam, wl in zip(gl_lam, gl_wt))
                         ec_mr += (wtv / (2.0 * np.pi)) * sgn * (0.5 / (s_log * s_log)) * ew
                 return ec_mr
-            finally:
-                tx.fit_j.set_v72_xc(0.0, 0.0, 0)
 
-        ppm = ALPHA ** 2 * 1e6
-        hb = 1.0e-4
-        for ia, b_ax, m_ax in [(0, 0, 0), (1, 0, 0)]:
-            hm = 1.0e-4 if float(mol_hf.atom_charge(ia)) <= 2.0 else 2.0e-5
-            epp = eval_log_rpa_bm(ia, b_ax, m_ax, +hb, +hm)
-            epm = eval_log_rpa_bm(ia, b_ax, m_ax, +hb, -hm)
-            emp = eval_log_rpa_bm(ia, b_ax, m_ax, -hb, +hm)
-            emm = eval_log_rpa_bm(ia, b_ax, m_ax, -hb, -hm)
-            ff_val = ((epp - epm - emp + emm) / (4.0 * hb * hm)) * ppm
-            ana_val = float(parts["corr"][ia, b_ax, m_ax])
-            assert abs(ana_val - ff_val) < 1e-4, f"Log-RPA 4-pt FF atom={ia}: ana={ana_val} ff={ff_val}"
+            ppm = ALPHA ** 2 * 1e6
+            hb = 1.0e-4
+            for ia, b_ax, m_ax in [(0, 0, 0), (1, 0, 0)]:
+                hm = 1.0e-4 if float(mol_hf.atom_charge(ia)) <= 2.0 else 2.0e-5
+                epp = eval_log_rpa_bm(ia, b_ax, m_ax, +hb, +hm)
+                epm = eval_log_rpa_bm(ia, b_ax, m_ax, +hb, -hm)
+                emp = eval_log_rpa_bm(ia, b_ax, m_ax, -hb, +hm)
+                emm = eval_log_rpa_bm(ia, b_ax, m_ax, -hb, -hm)
+                ff_val = ((epp - epm - emp + emm) / (4.0 * hb * hm)) * ppm
+                ana_val = float(parts["corr"][ia, b_ax, m_ax])
+                assert abs(ana_val - ff_val) < 1e-4, f"Log-RPA 4-pt FF atom={ia}: ana={ana_val} ff={ff_val}"
+        finally:
+            tx.fit_j.set_v72_xc(0.0, 0.0, 0)

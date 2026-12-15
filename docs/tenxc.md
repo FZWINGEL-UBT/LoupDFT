@@ -82,13 +82,15 @@ Because Tier-1 SCF uses the exact target exchange operator $a_{\mathrm{sr}} K + 
 
         reusing the exact same $\Pi_0(i\omega)$ polarizabilities already formed for Dyson (zero 28-node Laplace loop, zero $\sigma^2$ parameter, exact 1-electron zero, exact closed-shell RKS == UKS). Delivers **chemical accuracy (`1.20 kcal/mol` MAE)** on non-CO Ni(II) spin states and tames strong-MR 3d-TM NMR ($^{57}\mathrm{Fe}$ in $\mathrm{Fe(CO)_5}$, $^{61}\mathrm{Ni}$ in $\mathrm{Ni(CO)_4}$).
 
-#### Molecular `TenXCV7` Presets
+#### Molecular `TenXCV7` Presets (`v8`, `v8_tm`, `v7_2`/`v7_1`, `v7_2_tm`, `v7_0`)
 
-| Preset | $a_{\mathrm{sr}}$ | $\omega_x$ | $\omega_{\mathrm{lo}}$ | $\omega_{\mathrm{hi}}$ | `mr_mode` | $c_{\mathrm{mr}}/\alpha$ | Primary Role |
+| Preset | $a_{\mathrm{sr}}$ | $\omega_x$ | $\omega_{\mathrm{lo}}$ | $\omega_{\mathrm{hi}}$ | `mr_mode` | $c_{\mathrm{mr}}/\beta$ | Primary Role |
 | :--- | ---: | ---: | ---: | ---: | :--- | ---: | :--- |
-| **`TenXCV7.v7_2(mol)` / `v7_1(mol)`** *(flagship default)* | `0.35` | `0.40` | `0.45` | `2.60` | `"diff"` ($\sigma^2=4.0$) | `0.65` | Universal molecular default: `#1` on 3d-TM5 (`2.64`, octahedral `TM4=0.96`), `#1` on Main-16 `pcSseg-2` NMR (`4.57/5.78 ppm`), `ASE=0.53`, `M8=4.91`; v7.2 engine (`2.2×–2.3×` faster `C48`, exact Iso-PGG/THC gradients & unified `ralda_mode=2` NMR). |
-| **`TenXCV7.v7_2_tm(mol)`** *(zero-$\sigma^2$ `ring_diff` TM)* | `0.25` | `0.38` | `0.52` | `2.20` | `"ring_diff"` (zero $\sigma^2$) | `1.0` | Strictly improved 3d-TM specialist ($R_{\mathrm{OS}}(V_{\mathrm{hi}}) - R_{\mathrm{OS}}(V_{\mathrm{lo}})$): `Ni(II) TZ4 = 0.25`, `Fe(CO)5 = +42.3`, beats `v7_1_tm` on `8/8` M8 (`5.85 → 5.05`), `96/122` blind GMTKN55 (`p=0.0000`), and `4/5` blind 3d-TM. |
-| **`TenXCV7.v7_1_tm(mol)`** *(zero-$\sigma^2$ `ring` TM)* | `0.25` | `0.38` | `0.52` | `2.20` | `"ring"` (zero $\sigma^2$) | `alpha=1.0` | Earlier zero-$\sigma^2$ 3d-TM preset (`Ni(II) TZ4 = 0.37` production, `Fe(CO)5 = +43.2`). |
+| **`TenXCV7.v8(mol)`** *(v8 `Log-RPA` + `1A-i` SOSEX)* | `0.40` | `0.35` | `0.45` | `2.60` | `"log_rpa"` ($\sigma^2=0$, $\beta=0.85$) + `vh_res_w2` | `1.0` | **New v8 chemistry & speed release:** cuts Blind-15 GMTKN55 WTMAD-2 **`4.446 → 3.797` (`-14.6%`, `393/393`, `0` excl.)**, `W4-11*` CBS **`11.28 → 4.68` (`-58.5%`)**, `ALKBDE10` CBS `5.05 → 4.19`, `SIE4x4` `6.64 → 5.46`, Blind 3d-TM **`16.82 → 13.11` (`-22.1%`)**, `¹H` NMR `-10.8%`; `C48H98 51.6 s / 8.40 GiB`, `C72H146` resident, `Caffeine` NMR `159 s`. |
+| **`TenXCV7.v8_tm(mol)`** *(v8 3d-TM `Log-RPA`)* | `0.45` | `0.28` | `0.45` | `2.60` | `"log_rpa"` ($\sigma^2=0$, $\beta=1.00$) + `vh_res_w2` | `1.0` | Open-shell 3d-TM specialist with universal $\beta$-scaled 3D-UEG complement and unitarily-invariant `1A-i` LR-AC-SOSEX: Blind 3d-TM **`16.82 → 11.84`** (`p=0.0000` vs `v7_2`), `100 Å` size-consistent across high-spin dimers. |
+| **`TenXCV7.v7_2(mol)` / `v7_1(mol)`** *(v7 flagship)* | `0.35` | `0.40` | `0.45` | `2.60` | `"diff"` ($\sigma^2=4.0$) | `0.65` | Retains `#1` Main-16 `pcSseg-2` NMR (`4.57/5.78 ppm`), octahedral `Fe(II)` `TM4=0.96`, and slightly lower `barriers` (`4.33` vs `4.55` for `v8`); inherits all v8 engine/NMR/gradient speedups. |
+| **`TenXCV7.v7_2_tm(mol)`** *(zero-$\sigma^2$ `ring_diff` TM)* | `0.25` | `0.38` | `0.52` | `2.20` | `"ring_diff"` (zero $\sigma^2$) | `1.0` | Earlier zero-$\sigma^2$ 3d-TM specialist ($R_{\mathrm{OS}}(V_{\mathrm{hi}}) - R_{\mathrm{OS}}(V_{\mathrm{lo}})$): `Ni(II) TZ4 = 0.25`, `Fe(CO)5 = +42.3`, Blind 3d-TM `8.95` (note: high `22.5 ppm` NMR error). |
+| **`TenXCV7.v7_1_tm(mol)`** *(zero-$\sigma^2$ `ring` TM)* | `0.25` | `0.38` | `0.52` | `2.20` | `"ring"` (zero $\sigma^2$) | `alpha=1.0` | Earlier zero-$\sigma^2$ 3d-TM preset (`Ni(II) TZ4 = 1.20` / `0.37` production). |
 | **`TenXCV7.v7_0(mol)`** *(thermochem ref)* | `0.25` | `0.38` | `0.45` | `2.60` | `"diff"` ($\sigma^2=4.0$) | `0.65` | Main-group thermochemistry & aromatics (`M8 = 4.25`, `ASE = 0.43`); matches `TenXCV7(mol)` constructor defaults for backward compatibility. |
 
 #### GPU Speed, VRAM, GIAO NMR, and Analytic Gradients in `TenXCV7`
@@ -550,6 +552,22 @@ Evaluated across **17 heavy nuclei across 12 main-group molecules** in the match
 ## Measured Accuracy, Controlled Ablations, and Benchmarks
 
 All figures below are verified measurements from `main` commits (`927b8cc..380717b`), `plans/tenxc-v3.md`, `PLAN.md`, and regression suites. See also [Oracle Verification](verification.md) and [Performance Benchmarks](benchmarks.md).
+
+### TenXC v8 Integrated Molecular, Blind-15 GMTKN55, Dual-Basis CBS, NMR & Periodic Scorecard (`67c94a8`)
+
+Evaluated on `leto`/`leeloo` (`sm_89`) and `trillian` (`sm_86`) across strictly disjoint blind holdouts (`0` exclusions, `K=15` subset-clustered 10,000-draw paired bootstrap):
+
+| Benchmark Suite | Metric | `TenXCV7.v7_2` (`0ac190d`) | **`TenXCV7.v8`** (`67c94a8`) | Delta / Statistical Significance |
+| :--- | :--- | ---: | ---: | :--- |
+| **Blind-15 GMTKN55** (`393/393` rxns, 15 disjoint subsets) | Goerigk WTMAD-2 | `4.446` | **`3.797`** | **`-14.60%`** (`p_1s = 0.0481`, `W/L/T = 9/6/0`) |
+| **Blind-15 GMTKN55** (`393/393` rxns) | Pooled Raw MAE (kcal/mol) | `7.487` | **`4.928`** | **`-34.2%`** (`thermochem 13.40 → 8.04`, `noncov 0.52 → 0.38`, `charged_sie 3.21 → 2.89`, `barriers 4.33 → 4.55`) |
+| **M6-8 Continuity** (`123/123` rxns) | Raw MAE (kcal/mol) | `1.834` | **`1.598`** | **`-12.9%`** (`CI95 = [-0.385, -0.103]`) |
+| **Dual-Basis `W4-11*`** (`TZVP / QZVP / CBS-NV`) | MAE (kcal/mol) | `15.51 / 12.77 / 11.28` | **`9.62 / 6.25 / 4.68`** | **`-58.5%` CBS** (`CO -8.61 → -2.14`, `N2 -13.05 → -4.07`) |
+| **Dual-Basis `ALKBDE10`** (`TZVP / QZVP / CBS-NV`) | MAE (kcal/mol) | `9.30 / 5.49 / 5.05` | **`7.24 / 4.74 / 4.19`** | **`-17.0%` CBS** (`MSE +0.13 kcal/mol`) |
+| **Dual-Basis `SIE4x4`** (`TZVP / QZVP / CBS-NV`) | MAE (kcal/mol) | `6.41 / 6.65 / 6.64` | **`5.08 / 5.41 / 5.46`** | **`-17.8%` CBS** |
+| **Blind 3d-TM** (`5/5` spin/reaction holdout) | MAE (kcal/mol) | `16.82` | **`13.11`** (`v8_tm`: **`11.84`**) | **`-22.1%`** (`p = 0.0094`; `v8_tm p = 0.0000`) |
+| **Blind Heavy/TM NMR** (`pcSseg-2`, `ralda=2`, RI) | Heavy-14 / `¹H`-5 MAE (ppm) | `7.36 / 0.222` | `7.66 /` **`0.198`** | Heavy flat (`p = 0.81`), `¹H` **`-10.8%`**; `Cr(CO)6` **`2.58×` faster** (`226.2 s`) |
+| **Periodic Orig-8 & Cathodes** (`System.tenxc_v7`, `a_sr=0.0`) | Gap MAE / IBZ+ISDF speedup / FD gates | `0.356 eV` / `1×` | **`0.269 eV` / `5.0×–7.8×`** | `Ar +116.6 meV`, `Ice +68.7 meV`, `100%` `SEX-SCF` convergence, **12/12 UKS/ISDF/Ring FD force+stress gates PASS (`< 1.6e-7`)** |
 
 ### TenXC v7.1 Self-Consistent Molecular, NMR, Periodic & GPU Speed Benchmarks
 

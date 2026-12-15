@@ -282,7 +282,25 @@ Alanine (`def2-TZVP` / `def2-universal-jkfit`, 228 AOs, Murphy RTX 4000 Ada, 4 C
 
 ---
 
-## TenXC v7.2 Speed & VRAM Improvements (Molecular + Periodic)
+## TenXC v8 & v7.2 Speed & VRAM Improvements (Molecular + Periodic)
+
+### TenXC v8 Unified Engine (`67c94a8`) vs. `v7.2` (`0ac190d`), `v7.1` (`3cde4a7`), LoupDFT GPU `PBE0`, PySCF CPU, and QE 7.6 CPU
+
+Measured on idle **`leto`/`leeloo` (1× NVIDIA RTX 4000 Ada, `sm_89`, 20 GiB)** and **`trillian` (1× NVIDIA RTX A4000, `sm_86`, 16 GiB)** with 50 ms NVML peak VRAM polling (`auto` exact RI / single-pass fused tiled RI; quiet-CPU mirrored `ABBA` for engine & NMR comparisons; matched 24-core Xeon `w7-2595X` MKL+MPI baselines on `leto`):
+
+| Workload | GPU / Host | `v7.1` (`3cde4a7`) | `v7.2` (`0ac190d`) | **`TenXC v8` (`67c94a8`)** | Matched `PBE0` Baseline (GPU / 24c CPU) | Speedup / VRAM Delta vs. `v7.1` |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `C36H74 / def2-SVP` (110 at) | RTX 4000 Ada (`sm_89`) | `40.32 s` / `17.58 GiB` | `30.82 s` / `10.35 GiB` | **`25.91 s` / `7.36 GiB`** (`v8`: `27.22 s / 7.15 GiB`) | GPU `11.76 s` · PySCF 24c `174.67 s` | **`1.56×`** / **`-58%` VRAM** (`6.4×` faster than 24c CPU `PBE0`) |
+| `C48H98 / def2-SVP` (146 at) | RTX 4000 Ada (`sm_89`) | `171.56 s` / `18.21 GiB` | `80.26 s` / `13.26 GiB` | **`51.55 s` / `8.40 GiB`** (`tile_lr_a`, exact RI) | GPU `30.59 s` · PySCF 24c `431.34 s` | **`3.33×`** / **`-53.9%` VRAM** (`8.4×` faster than 24c CPU `PBE0`) |
+| `C60H122 / def2-SVP` (182 at) | RTX 4000 Ada (`sm_89`) | **OOM** | `172.54 s` / `17.15 GiB` | **`99.04 s` / `12.18 GiB`** (`v8`: `106.87 s / 11.45 GiB`) | GPU `56.53 s` | **`1.74×` vs `v7.2`** (`2.80×` post-SCF) / **`-29–33%` VRAM** |
+| `C72H146 / def2-SVP` (218 at) | RTX 4000 Ada (`sm_89`) | **OOM** | **OOM** | **`173.3 s` / `15.68 GiB`** (`v8`: `182.7 s / 15.63 GiB`) | — | **OOM → resident exact tiled RI on 20 GiB card** |
+| `Caffeine / pcSseg-1` NMR (`ralda=2`) | RTX A4000 (`sm_86`) | `440.0 s` (`ralda=0`) | `530.2 s` / `9.83 GiB` | **`202.6 s` / `7.17 GiB`** (**`159.3 s` `Log-RPA`**) | — | **`2.62×–3.33×` vs `v7.2`** (`corr_resp 4.17×`) / **`-27%` VRAM** |
+| `Cr(CO)6 / pcSseg-2` NMR (`ralda=2`) | RTX A4000 / 4000 Ada | — | `607.5 s` (`sm_86`) / `582.7 s` (`sm_89`) | **`295.3 s`** (`sm_86`) / **`226.2 s`** (`sm_89`, `12.54 GiB`) | — | **`2.06×–2.58×` vs `v7.2`**, exact RI (`0` THC blowup) |
+| Periodic `Si 4×4×4` (`20 Ha`, IBZ+ISDF) | RTX 4000 Ada / A4000 | `87.93 s` / `3.77 GiB` | `18.33 s` / `1.62 GiB` | **`2.23 s` / `0.89 GiB`** (`sm_86`) · **`1.17 s`** (`sm_89`, total!) | QE 24c `PBE`: `1.14 s` · **`PBE0(nq=4)`: `23.04 s`** | **`39.4×` vs `v7.1`** (`7.8×` vs `v7.2`, **`19.7×` faster than 24c QE `PBE0`**) |
+| Periodic `LiCoO2 3×3×3` (`MR-OS-Ring`) | RTX A4000 (`sm_86`) | `228.80 s` / `5.61 GiB` | `41.17 s` / `1.81 GiB` | **`6.37 s` / `1.19 GiB`** (IBZ+ISDF `< 0.02 µHa/at`) | — | **`35.9×` vs `v7.1`** (**`6.05×` vs `v7.2`**) / **`-78.8%` VRAM** |
+| Periodic `LiMn2O4 2×2×2` (`nspin=2`) | RTX A4000 (`sm_86`) | `518.63 s` | `138.24 s` | **`25.89 s` / `2.75 GiB`** (IBZ+ISDF) | — | **`20.0×` vs `v7.1`** (**`5.01×` vs `v7.2`**) |
+
+### TenXC v7.2 Speed & VRAM Baseline (`0ac190d` vs. `v7.1` `3cde4a7`)
 
 Mirrored `ABBA`/`ABBABAAB` benchmarks against `3cde4a7` (`TenXC v7.1`) with zero functional-parameter change on flagship `v7_1`/`v7_2` (exact RI / tiled RI, $\Theta$-only THC, 1-direction magnetic NMR streaming, periodic frequency tiling `16 → 4`, and Sylvester determinant-lemma G-space reduction):
 
