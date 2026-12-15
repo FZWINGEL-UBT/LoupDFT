@@ -759,11 +759,14 @@ def run_holdout_nmr_suite(
             common = dict(
                 grid_level=3, dyson_grid_level=1, nomega=16, frozen_core=True,
                 lr_compress=1e-6, conv_tol=1e-8, conv_tol_grad=1e-5, max_cycle=120, ozaki_slices=-1,
+                for_response=True,
             )
+            from loupdft.tenxc_v7_nmr import giao_shielding
+
             with _build_tenxc_for_preset(mol, pname, cfg, common=common) as tx:
                 res = tx.kernel()
-                nmr = tx.nmr_shielding()
-                iso = [float(x) for x in np.asarray(nmr.isotropic).ravel()]
+                sig = giao_shielding(tx, ralda_mode=2)
+                iso = [float(x) for x in (np.einsum("aii->a", np.asarray(sig, dtype=float)) / 3.0).ravel()]
                 rec = {
                     "converged": bool(res.converged),
                     "e_tot": float(res.e_tot),
@@ -813,7 +816,7 @@ def score_holdout_gmtkn55_jsonl(
         for rx in rxns:
             def _eval_rx(pname: str):
                 total = 0.0
-                for sp, coef in zip(rx["species"], rx["coeffs"]):
+                for sp, coef in zip(rx["species"], rx["coefs"]):
                     rec = converged_map.get(f"{pname}|HOLDOUT_{skey}|{bas}|{sp}")
                     if rec is None or not rec.get("converged"):
                         return None, False

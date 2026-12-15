@@ -1396,13 +1396,20 @@ class TenXCV7:
 
         w_bytes = 8 * aux * naux_eff_x
         cubic = 8 * n * naux_eff_x * occ
-        inc_k = (self.single_switch is not None) and (self.single_switch > 2.0e-4)
+        inc_k = (self.single_switch is not None) and (self.single_switch > 0.0)
         by_bytes = cubic if (inc_k and cubic <= (256 << 20)) else 0
         max_aux_l = max((int(self.auxmol_x.bas_angular(s)) for s in range(self.auxmol_x.nbas)), default=0)
         max_aux_ncart = (max_aux_l + 1) * (max_aux_l + 2) // 2
         build_scr = max(192 << 20, 3 * 8 * (ncart * ncart + col // 8) * max_aux_ncart + (128 << 20))
         k_scr = u_bytes + min(256 << 20, 16 * n * pblk_x * occ) + (128 << 20)
-        resp_scr = (2 * cubic + u_bytes + (256 << 20)) if for_response else 0
+        if for_response:
+            sxc_x = ncart * (ncart + 1) // 2
+            sbc_x = n * (n + 1) // 2
+            per_c_giao_x = 8.0 * (3.0 * sxc_x + 4.0 * n * n + 3.5 * sbc_x)
+            giao_shell_scr_x = int(max_aux_ncart * per_c_giao_x / 0.40) + (256 << 20)
+            resp_scr = max(2 * cubic + u_bytes + (256 << 20), giao_shell_scr_x)
+        else:
+            resp_scr = 0
         stage_x = 2 * rcol_x * pblk_x
         work_x = w_bytes + by_bytes + max(build_scr, k_scr, resp_scr) + 16 * n * n + (64 << 20)
         b_eff_x = rcol_x * naux_eff_x + row_map_x
@@ -1545,7 +1552,11 @@ class TenXCV7:
         want_resp = bool(for_response) or (self.lr_compress == 0.0) or (n <= 320)
         if want_resp:
             nbuf_b = aux_j * nocc_act * nvirt_act * 8
-            giao_peak_b = 2 * cubic_j + u_bytes + (256 << 20)
+            sxc_j = ncart * (ncart + 1) // 2
+            sbc_j = n * (n + 1) // 2
+            per_c_giao_j = 8.0 * (3.0 * sxc_j + 4.0 * n * n + 3.5 * sbc_j)
+            giao_shell_scr_j = int(max_aux_ncart * per_c_giao_j / 0.40) + (256 << 20)
+            giao_peak_b = max(2 * cubic_j + u_bytes + (256 << 20), giao_shell_scr_j)
             # Streamed v7_nmr_response_rks holds at most 19*nbuf (8 top-level + 11 Part B) + ~24*ne2
             nmr_peak_b = 21 * nbuf_b + 24 * ne2_b + (256 << 20)
             resp_raw = max(giao_peak_b, nmr_peak_b)
@@ -1558,7 +1569,7 @@ class TenXCV7:
             resp_scr_j = 0
         inc_by_j = (
             cubic_j
-            if (self.single_switch is not None and self.single_switch > 2.0e-4 and cubic_j <= (256 << 20))
+            if (self.single_switch is not None and self.single_switch > 0.0 and cubic_j <= (256 << 20))
             else 0
         )
         work_j_tight = w_bytes + inc_by_j + max(build_scr_j, scf_scr_j, corr_scr_j, resp_scr_j) + (64 << 20)
