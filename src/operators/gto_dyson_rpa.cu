@@ -8278,7 +8278,7 @@ void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const 
     double* d_ai_s = ar.alloc<double>(static_cast<i64>(kPggBlk) * r_g);
     int* d_any_act = ar.alloc<int>(1);
 
-    int pgg_oz = 5;
+    int pgg_oz = 6;
     if (const char* env_oz = std::getenv("LOUPDFT_PGG_NMR_OZ"); env_oz && *env_oz) {
       pgg_oz = std::atoi(env_oz);
     }
