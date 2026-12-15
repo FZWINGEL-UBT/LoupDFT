@@ -355,7 +355,7 @@ def test_telemetry_completeness():
 
 
 def test_v8_engine_fp32_subspace_decoupled_arena_and_drpa_diag():
-    """TenXC v8-engine FP32 subspace Dyson, decoupled post-SCF arena, and lazy dRPA toggle match FP64 <= 0.5 uHa/at."""
+    """TenXC v8-engine FP32 subspace Dyson, decoupled post-SCF arena, FP64 eigh fallback, and lazy dRPA match FP64."""
     mol = _mol_alkane(8, "def2-svp")
     with _env(LOUPDFT_V7_DECOUPLE_CORR_ARENA="0", LOUPDFT_V7_RI_TILED="0"):
         with TenXCV7.v7_2(mol, use_thc=False, ozaki_slices=0, single_switch=None) as tx_ref:
@@ -365,6 +365,8 @@ def test_v8_engine_fp32_subspace_decoupled_arena_and_drpa_diag():
     for env_map in [
         {"LOUPDFT_V7_DECOUPLE_CORR_ARENA": "1", "LOUPDFT_V7_RI_TILED": "1", "LOUPDFT_V7_DRPA_DIAG": "1"},
         {"LOUPDFT_V7_DECOUPLE_CORR_ARENA": "0", "LOUPDFT_V7_RI_TILED": "0", "LOUPDFT_V7_DRPA_DIAG": "0"},
+        # Exercise subspace !f32_ok FP64 fallback + pageable bh_ with LOUPDFT_GTO_STAGE=0 guard:
+        {"LOUPDFT_V7_F32_EIGH": "0", "LOUPDFT_V7_RI_TILED": "1", "LOUPDFT_GTO_STAGE": "0"},
     ]:
         with _env(**env_map):
             with TenXCV7.v7_2(mol, use_thc=False, ozaki_slices=-1) as tx:
@@ -373,6 +375,42 @@ def test_v8_engine_fp32_subspace_decoupled_arena_and_drpa_diag():
                 assert abs(r.e_scf - r_ref.e_scf) < 1.0e-8
                 uha_at = abs(r.e_tot - r_ref.e_tot) * 1e6 / mol.natm
                 assert uha_at <= 0.50, f"env={env_map}: |dE|={uha_at:.4f} uHa/at > 0.50"
-                if env_map["LOUPDFT_V7_DRPA_DIAG"] == "1":
+                if env_map.get("LOUPDFT_V7_DRPA_DIAG") == "1":
                     assert abs(r.e_drpa_lr - r_ref.e_drpa_lr) * 1e6 / mol.natm <= 0.50
+
+    # Regression test for full-rank (n < 128) eval_dyson_batch_rks_f32 !f32_ok FP64 eigenvalue fallback
+    # (exercises d_evals_d lifetime outside sc_prom when LOUPDFT_V7_F32_EIGH=0):
+    mol_small = _mol_h2o("def2-svp")
+    with _env(LOUPDFT_V7_RI_TILED="0"):
+        with TenXCV7.v7_2(mol_small, use_thc=False, ozaki_slices=0, single_switch=None) as tx_sref:
+            r_sref = tx_sref.kernel()
+    with _env(LOUPDFT_V7_F32_EIGH="0", LOUPDFT_V7_RI_TILED="0"):
+        with TenXCV7.v7_2(mol_small, use_thc=False, ozaki_slices=-1) as tx_sf:
+            r_sf = tx_sf.kernel()
+    assert r_sref.converged and r_sf.converged
+    uha_small = abs(r_sf.e_tot - r_sref.e_tot) * 1e6 / mol_small.natm
+    assert uha_small <= 0.50, f"H2O full-rank LOUPDFT_V7_F32_EIGH=0 mismatch: {uha_small:.4f} uHa/at"
+    assert abs(r_sf.e_c_dyson - r_sref.e_c_dyson) * 1e6 / mol_small.natm <= 0.50
+
+    # Regression test for pageable bh_ (LOUPDFT_GTO_STORE_B_F32=1) with LOUPDFT_GTO_STAGE=0:
+    # FP64 exchange must safely force device staging instead of dereferencing pageable host memory on GPU.
+    from pyscf import df as pyscf_df
+
+    aux_x = pyscf_df.make_auxmol(mol, auxbasis=pyscf_df.make_auxbasis(mol, mp2fit=True))
+    co_small = np.eye(mol.nao, mol.nelectron // 2, dtype=np.float64)
+    with _env(LOUPDFT_GTO_STORE_B_F32="0", LOUPDFT_GTO_HOST_B="0"):
+        df_ref = DensityFit(mol, aux_x, omega=0.40, compress=1e-6, _require_stored=True)
+        try:
+            k_ref = df_ref.get_k_factors(co_small)
+        finally:
+            df_ref.close()
+    with _env(LOUPDFT_GTO_STORE_B_F32="1", LOUPDFT_GTO_STAGE="0", LOUPDFT_GTO_HOST_B="0"):
+        df_f32 = DensityFit(mol, aux_x, omega=0.40, compress=1e-6, _require_stored=True)
+        try:
+            k_f32_fp64_polish = df_f32.get_k_factors(co_small)
+        finally:
+            df_f32.close()
+    assert np.max(np.abs(k_f32_fp64_polish - k_ref)) < 1.0e-10
+
+
 

@@ -273,14 +273,6 @@ void trsm_f32(const Device& dev, char side, char uplo, char transa, char diag, i
   LDFT_LIB("cuBLAS", gpublasStrsm(dev.blas(), sd, ul, real_op_of(transa), dg, m, n, &alpha, a, lda, b, ldb));
 }
 
-void syrk_f32(const Device& dev, char uplo, char op, int n, int k, float alpha, const float* a, int lda, float beta,
-              float* c, int ldc) {
-  if (n <= 0) return;
-  LDFT_REQUIRE(uplo == 'U' || uplo == 'L', "syrk_f32: bad uplo '" << uplo << "'");
-  const auto ul = (uplo == 'U') ? GPUBLAS_FILL_MODE_UPPER : GPUBLAS_FILL_MODE_LOWER;
-  LDFT_LIB("cuBLAS", gpublasSsyrk(dev.blas(), ul, real_op_of(op), n, k, &alpha, a, lda, &beta, c, ldc));
-}
-
 void gemm_product32(const Device& dev, char op_b, int m, int n, int k, const float* a, int lda, const float* b,
                     int ldb, float* c, int ldc, bool tf32) {
 #if LDFT_HAS_TF32
