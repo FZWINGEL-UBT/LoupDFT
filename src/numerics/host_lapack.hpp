@@ -35,9 +35,13 @@ int heevd(int n, std::complex<double>* a, double* w);
 // or multi-threaded LAPACK for batch == 1 and n >= 256). Returns -1 if no host LAPACK library is available,
 // 0 on success, or the first nonzero LAPACK info.
 int syevd_batch(int n, int batch, double* a, std::int64_t stride_a, double* w, std::int64_t stride_w);
+int ssyevd_batch(int n, int batch, float* a, std::int64_t stride_a, float* w, std::int64_t stride_w);
 int heevd_batch(int n, int batch, std::complex<double>* a, std::int64_t stride_a, double* w, std::int64_t stride_w);
 // Cholesky factor R (A = R^H R) into the upper triangle of a (lower triangle untouched).
 int potrf(int n, std::complex<double>* a);
+// Multi-threaded real symmetric positive-definite Cholesky (A = U^T U) into upper triangle of a.
+// Returns -1 if no host LAPACK library is available, 0 on success, or LAPACK info > 0.
+int potrf_upper(int n, double* a);
 // The same, and R^-1 into the upper triangle of inv (lower triangle zeroed). Return 0, or LAPACK's info of the
 // step that failed.
 int potrf_inverse(int n, double* a, double* inv);

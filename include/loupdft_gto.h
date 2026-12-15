@@ -85,6 +85,10 @@ int ldft_gto_build_df(ldft_gto* g, const double* w);
 int ldft_gto_build_ldf(ldft_gto* g, const double* w, const double* m);
 /* Exact stored fit bytes (sparse_bytes) vs dense packed B bytes (dense_bytes). */
 int ldft_gto_fit_bytes(ldft_gto* g, unsigned long long* sparse_bytes, unsigned long long* dense_bytes);
+/* Device arena byte telemetry (single-GPU handle): current used, high-water mark, and total capacity. */
+int ldft_gto_arena_stats(ldft_gto* g, unsigned long long* used, unsigned long long* high_water,
+                         unsigned long long* capacity);
+int ldft_gto_arena_reset_high_water(ldft_gto* g);
 /* Spectrally compressed build: W_r has shape naux_eff x naux (row-major, naux_eff <= naux). */
 int ldft_gto_build_df_compressed(ldft_gto* g, const double* w, int naux_eff);
 /* J[D]. */
@@ -485,8 +489,13 @@ typedef struct ldft_gto_thc ldft_gto_thc;
 int ldft_gto_thc_new(ldft_gto* g_lr, int nmu, const double* points, const double* ao_centers, ldft_gto* g_full,
                      double tikhonov, double sr_omega, double sr_pair_thr, double sr_rcut_mult, int build_mag,
                      ldft_gto_thc** out);
+/* Extended AO-LS-THC constructor: theta_only != 0 skips Z = Theta^T Theta and persistent S^-1 (v7 energy-only). */
+int ldft_gto_thc_new_ex(ldft_gto* g_lr, int nmu, const double* points, const double* ao_centers, ldft_gto* g_full,
+                        double tikhonov, double sr_omega, double sr_pair_thr, double sr_rcut_mult, int build_mag,
+                        int theta_only, ldft_gto_thc** out);
 void ldft_gto_thc_free(ldft_gto_thc* t);
 int ldft_gto_thc_info(ldft_gto_thc* t, int* nmu, int* sr_npairs);
+int ldft_gto_thc_info_ex(ldft_gto_thc* t, int* nmu, int* sr_npairs, int* solver_mode, double* solve_residual);
 
 /* Direct DF O(N^4) contour-shifted regularized OS-MP2 without THC (Shee et al., JPCL 12, 12084 (2021);
  * Lee & Head-Gordon, JCTC 14, 5203 (2018); Braess & Hackbusch, IMA J. Numer. Anal. 25, 685 (2005)).
@@ -629,6 +638,14 @@ int ldft_gto_thc_v7_corr_uks(ldft_gto* g, ldft_gto_thc* thc, const double* co_a_
                              double omega_lo, double omega_hi, double sigma2, const double* omegas,
                              const double* weights, int nomega, int ozaki_slices, int fxc_mode, double pgg_rho_cut,
                              double* out_e, double* out_t);
+/* Detailed telemetry from the most recent v7 correlation call on handle g:
+ * timings_d[14] = {t_grid, t_bia, t_dyson, t_mros, t_thc_ao_build, t_vfac, t_pi0, t_pi0_factor, t_x_build, t_syevd,
+ *                  t_trace, t_drpa, t_pgg_setup, t_pgg_eval};
+ * counts_i[12]  = {nbatches, bmax, ntau, ri_panels, ri_passes, pgg_method, pgg_n_act, pgg_r_used, pgg_r_cap,
+ *                  thc_nmu, thc_solver_mode, tiled_ri};
+ * arena_hw[5]   = {arena_hw_start, arena_hw_grid, arena_hw_bia, arena_hw_dyson, arena_hw_mros}. */
+int ldft_gto_v7_last_stats(ldft_gto* g, double* timings_d, int nt_d, int* counts_i, int nc_i,
+                           unsigned long long* arena_hw, int nhw);
 /* Native GPU O(N^3)/O(N^4) TenXC v7 analytic GIAO NMR & nuclear-gradient response (RKS, single fit_j pass). */
 int ldft_gto_v7_nmr_response(ldft_gto* g, const double* co_full, int nocc_full, int ncore, const double* cv, int nvirt,
                              const double* eo_act, const double* ev, const double* b0_ia, const double* b1_ia,

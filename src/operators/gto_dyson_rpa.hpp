@@ -31,9 +31,37 @@ struct DysonV7Result {
   double ec_os_lo = 0.0;   // OS-MP2(omega_lo) [sigma2>0] or dRPA(alpha*V_mr, Pi_a)+dRPA(alpha*V_mr, Pi_b) [sigma2<0] (Eh)
   double x_min = 0.0;      // Minimum eigenvalue of X(iw) before rALDA floor / Stoner guard
   double t_grid = 0.0;     // Wall time (s) building auxiliary-projected F_xc kernel on GPU
-  double t_bia = 0.0;      // Wall time (s) forming B^J_{P, ia} MO-pair tensor
+  double t_bia = 0.0;      // Wall time (s) forming B^J_{P, ia} MO-pair tensor (or THC X_o/X_v)
   double t_dyson = 0.0;    // Wall time (s) in Dyson frequency loop
   double t_mros = 0.0;     // Wall time (s) in contour-shifted Laplace sigma^2-OS-MP2 loop
+  // Detailed v8 phase & resource telemetry:
+  double t_thc_ao_build = 0.0;  // Lazy THC AO-factor build (ensure_ao_built)
+  double t_vfac = 0.0;          // V_lo / V_mr spectral factorizations
+  double t_pi0 = 0.0;           // Pi_0(iw) formation (RI chunks, tiled RI panels, or THC space-time)
+  double t_pi0_factor = 0.0;    // Pi_0(iw) = L L^T Cholesky / sqrt factorization
+  double t_x_build = 0.0;       // X(iw) = L^T K L assembly
+  double t_syevd = 0.0;         // X(iw) eigensolve (CPU OpenMP or GPU syevd)
+  double t_trace = 0.0;         // Dyson trace contraction Tr[M_0 f(X)]
+  double t_drpa = 0.0;          // dRPA Cholesky diagnostic
+  double t_pgg_setup = 0.0;     // Grid upload + spin-grid + V_lo/V_hi build before PGG contraction
+  double t_pgg_eval = 0.0;      // PGG + F_loc auxiliary contraction
+  int nbatches = 0;             // Number of Dyson frequency batches
+  int bmax = 0;                 // Max frequencies per Dyson batch
+  int ntau = 0;                 // THC minimax imaginary-time points (0 for RI / direct small-occ)
+  int ri_panels = 0;            // Max occupied panels per pass in tiled RI (0 for in-core RI / THC)
+  int ri_passes = 0;            // Total B_j -> B_{P,panel} passes in tiled RI
+  int pgg_method = 0;           // 0=none/algebraic, 1=Tile-LR Path A, 2=Cached Path B, 3=Slab Path B
+  int pgg_n_act = 0;            // Active grid points after screening/compaction
+  int pgg_r_used = 0;           // Total Tile-LR rank used (Path A)
+  int pgg_r_cap = 0;            // Tile-LR rank capacity allocated (Path A)
+  int thc_nmu = 0;              // THC grid size n_mu (0 for RI)
+  int thc_solver_mode = 0;      // GtoThc::ao_solver_mode() (0=unset, 1=syevd, 2=cholesky+trsm)
+  int tiled_ri = 0;             // 1 if tiled/panelled RI middle tier engaged, else 0
+  std::size_t arena_hw_start = 0;
+  std::size_t arena_hw_grid = 0;
+  std::size_t arena_hw_bia = 0;
+  std::size_t arena_hw_dyson = 0;
+  std::size_t arena_hw_mros = 0;
 };
 
 // Reusable Layer-3 builders shared between ri_v7_corr and native GPU NMR/gradient response kernels:
