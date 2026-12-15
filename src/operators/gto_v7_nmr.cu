@@ -1475,11 +1475,13 @@ struct DysonAuxSolver {
   bool run_dyson = false;
   bool do_mr_ring = false;
   bool do_mr_ring_diff = false;
+  bool do_mr_log_rpa = false;
   bool is_drpa = false;
   int ralda_mode = 0;
   int oz = 0;
   double alpha_mr = 0.0;
   double c_rd = 0.0;
+  double log_beta = 0.0;
   double dk_dvlo = 1.0;
 
   const double* d_v_lo = nullptr;
@@ -1553,11 +1555,13 @@ struct DysonAuxSolver {
     run_dyson = do_dyson_in;
     do_mr_ring = do_mr_ring_in;
     do_mr_ring_diff = do_mr_ring_diff_in;
+    do_mr_log_rpa = do_mr_ring_diff && (opts.mr_mode == kMrLogRpa);
     is_drpa = (opts.fxc_mode == kDysonDrpa);
     ralda_mode = opts.ralda_mode;
     oz = opts.ozaki_slices;
     alpha_mr = do_mr_ring ? (-opts.sigma2) : 0.0;
     c_rd = do_mr_ring_diff ? opts.c_mr_os : 0.0;
+    log_beta = do_mr_log_rpa ? opts.sigma2 : 0.0;
     dk_dvlo = (nocc_full == 1) ? 0.5 : 1.0;
     d_v_lo = d_v_lo_in;
     d_v_hi = d_v_hi_in;
@@ -2111,11 +2115,16 @@ struct DysonAuxSolver {
         return std::log1p(x) - x;
       };
       double ew_tot = 0.0, ew_ss = 0.0;
+      const double s_log = 0.5 * log_beta;
       for (double mu : h_eig) {
         if (mu > 0.0) {
-          const double x1 = alpha_s * mu;
-          ew_tot += f_rpa_eig(x1);
-          ew_ss += 2.0 * f_rpa_eig(0.5 * x1);
+          if (do_mr_log_rpa) {
+            ew_tot += (0.5 / (s_log * s_log)) * f_rpa_eig(s_log * mu);
+          } else {
+            const double x1 = alpha_s * mu;
+            ew_tot += f_rpa_eig(x1);
+            ew_ss += 2.0 * f_rpa_eig(0.5 * x1);
+          }
         }
       }
       e_tot_acc += scale * ew_tot;
@@ -2124,13 +2133,15 @@ struct DysonAuxSolver {
       if (w_ring == 0.0) return;
 
       const double neg_half_a2 = -0.5 * alpha_s * alpha_s;
+      const bool is_log = do_mr_log_rpa;
       double* tp = d_tmpp;
       const double* tp2 = d_tmpp2;
       parallel_for(device, nn, [=] __device__(i64 idx) {
         const i64 col = idx / naux64;
         const double mu = fmax(d_mu[col], 0.0);
         const double x1 = alpha_s * mu;
-        const double coef = (w_ring * neg_half_a2 * mu) / ((1.0 + x1) * (1.0 + 0.5 * x1));
+        const double coef = is_log ? ((w_ring * (-0.5) * mu) / (1.0 + s_log * mu))
+                                   : ((w_ring * neg_half_a2 * mu) / ((1.0 + x1) * (1.0 + 0.5 * x1)));
         tp[idx] = tp2[idx] * coef;
       });
       v7_gemm(device, 'N', 'T', naux, naux, naux, 1.0, d_tmpp, naux, d_tmpp2, naux, 0.0, d_tmpp4, naux, oz);
@@ -2145,7 +2156,8 @@ struct DysonAuxSolver {
           const i64 col = idx / naux64;
           const double mu = fmax(d_mu[col], 0.0);
           const double x1 = alpha_s * mu;
-          const double coef = (w_ring * neg_half_a2) / ((1.0 + x1) * (1.0 + 0.5 * x1));
+          const double coef = is_log ? ((w_ring * (-0.5)) / (1.0 + s_log * mu))
+                                     : ((w_ring * neg_half_a2) / ((1.0 + x1) * (1.0 + 0.5 * x1)));
           tp[idx] = tp2[idx] * coef;
         });
         v7_gemm(device, 'N', 'T', naux, naux, naux, 1.0, d_tmpp, naux, d_tmpp2, naux, 0.0, d_tmpp4, naux, oz);
@@ -2163,12 +2175,13 @@ struct DysonAuxSolver {
       if (need_mag) {
         const double s_list[2] = {alpha_s, 0.5 * alpha_s};
         double* w_dst[2] = {w_dst1, w_dst2};
-        for (int pass = 0; pass < 2; ++pass) {
+        const int npass = is_log ? 1 : 2;
+        for (int pass = 0; pass < npass; ++pass) {
           const double s_cur = s_list[pass];
           parallel_for(device, nn, [=] __device__(i64 idx) {
             const i64 col = idx / naux64;
             const double mu = fmax(d_mu[col], 0.0);
-            tp[idx] = tp2[idx] * (s_cur / (1.0 + s_cur * mu));
+            tp[idx] = tp2[idx] * (is_log ? (1.0 / (1.0 + s_log * mu)) : (s_cur / (1.0 + s_cur * mu)));
           });
           v7_gemm(device, 'N', 'T', naux, naux, naux, 1.0, d_tmpp, naux, d_tmpp2, naux, 0.0, d_tmpp4, naux, oz);
           v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_vh, naux, d_tmpp4, naux, 0.0, d_tmpp, naux, oz);
@@ -2393,14 +2406,21 @@ struct DysonAuxSolver {
       v7_gemm(device, 'N', 'N', naux, naux, naux, +2.0, d_tmpp, naux, d_wmr_2, naux, 1.0, d_wc1, naux, oz);
       antisymmetrize_cm(device, naux, d_wc1);
     } else if (do_mr_ring_diff && c_rd != 0.0) {
-      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wmr_1, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz);
-      v7_gemm(device, 'N', 'N', naux, naux, naux, -c_rd, d_tmpp, naux, d_wmr_1, naux, 1.0, d_wc1, naux, oz);
-      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wmr_2, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz);
-      v7_gemm(device, 'N', 'N', naux, naux, naux, +2.0 * c_rd, d_tmpp, naux, d_wmr_2, naux, 1.0, d_wc1, naux, oz);
-      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wmr_lo1, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz);
-      v7_gemm(device, 'N', 'N', naux, naux, naux, +c_rd, d_tmpp, naux, d_wmr_lo1, naux, 1.0, d_wc1, naux, oz);
-      v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wmr_lo2, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz);
-      v7_gemm(device, 'N', 'N', naux, naux, naux, -2.0 * c_rd, d_tmpp, naux, d_wmr_lo2, naux, 1.0, d_wc1, naux, oz);
+      if (do_mr_log_rpa) {
+        v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wmr_1, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz);
+        v7_gemm(device, 'N', 'N', naux, naux, naux, -0.5 * c_rd, d_tmpp, naux, d_wmr_1, naux, 1.0, d_wc1, naux, oz);
+        v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wmr_lo1, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz);
+        v7_gemm(device, 'N', 'N', naux, naux, naux, +0.5 * c_rd, d_tmpp, naux, d_wmr_lo1, naux, 1.0, d_wc1, naux, oz);
+      } else {
+        v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wmr_1, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz);
+        v7_gemm(device, 'N', 'N', naux, naux, naux, -c_rd, d_tmpp, naux, d_wmr_1, naux, 1.0, d_wc1, naux, oz);
+        v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wmr_2, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz);
+        v7_gemm(device, 'N', 'N', naux, naux, naux, +2.0 * c_rd, d_tmpp, naux, d_wmr_2, naux, 1.0, d_wc1, naux, oz);
+        v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wmr_lo1, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz);
+        v7_gemm(device, 'N', 'N', naux, naux, naux, +c_rd, d_tmpp, naux, d_wmr_lo1, naux, 1.0, d_wc1, naux, oz);
+        v7_gemm(device, 'N', 'N', naux, naux, naux, 1.0, d_wmr_lo2, naux, d_pi1, naux, 0.0, d_tmpp, naux, oz);
+        v7_gemm(device, 'N', 'N', naux, naux, naux, -2.0 * c_rd, d_tmpp, naux, d_wmr_lo2, naux, 1.0, d_wc1, naux, oz);
+      }
       antisymmetrize_cm(device, naux, d_wc1);
     }
   }
@@ -3173,9 +3193,13 @@ void v7_nmr_response_rks(const GtoDf& df_j, const double* co_full, int nocc_full
 
   if (noc <= 0 || nv <= 0 || naux <= 0) return;
 
+  if (opts.mr_mode == kMrLogRpa) {
+    LDFT_REQUIRE(opts.sigma2 > 0.0, "gto_v7_nmr: mr_mode=kMrLogRpa requires mr_beta (sigma2) > 0");
+  }
   const bool do_dyson = opts.include_dyson && (nomega > 0) && (opts.omega_lo > 0.0);
-  const bool do_mros_ring_diff =
-      opts.include_mros && (nomega > 0) && (opts.mr_mode == kMrRingDiff) && (opts.omega_hi > opts.omega_lo);
+  const bool do_mros_ring_diff = opts.include_mros && (nomega > 0) &&
+                                 (opts.mr_mode == kMrRingDiff || opts.mr_mode == kMrLogRpa) &&
+                                 (opts.omega_hi > opts.omega_lo);
   const bool do_mros_laplace =
       !do_mros_ring_diff && opts.include_mros && (opts.omega_hi > opts.omega_lo) && (opts.sigma2 > 0.0);
   const bool do_mros_ring =
@@ -4657,9 +4681,13 @@ void thc_v7_response_rks(const GtoDf& df_j, const GtoThc& thc_j, const double* c
 
   if (noc <= 0 || nv <= 0 || naux <= 0 || nmu <= 0) return;
 
+  if (opts.mr_mode == kMrLogRpa) {
+    LDFT_REQUIRE(opts.sigma2 > 0.0, "gto_v7_nmr: mr_mode=kMrLogRpa requires mr_beta (sigma2) > 0");
+  }
   const bool do_dyson = opts.include_dyson && (nomega > 0) && (opts.omega_lo > 0.0);
-  const bool do_mros_ring_diff =
-      opts.include_mros && (nomega > 0) && (opts.mr_mode == kMrRingDiff) && (opts.omega_hi > opts.omega_lo);
+  const bool do_mros_ring_diff = opts.include_mros && (nomega > 0) &&
+                                 (opts.mr_mode == kMrRingDiff || opts.mr_mode == kMrLogRpa) &&
+                                 (opts.omega_hi > opts.omega_lo);
   const bool do_mros_laplace =
       !do_mros_ring_diff && opts.include_mros && (opts.omega_hi > opts.omega_lo) && (opts.sigma2 > 0.0);
   const bool do_mros_ring =

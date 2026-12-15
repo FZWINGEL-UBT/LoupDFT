@@ -390,7 +390,7 @@ __device__ inline void xc_eval(GtoXc xc, double rho, double sigma, double tau, d
   } else if (xc.kind == kGtoSrR2ScanItyhV7) {
     const double om_lo = (xc.omega_c_lo > 0.0) ? xc.omega_c_lo : xc.omega;
     xcg_sr_r2scan_x_ityh(rho, sigma, tau, xc.omega, ex, dx, sx, tx);
-    xcg_sr_r2scan_c_v7(rho, sigma, tau, om_lo, xc.omega_c_hi, xc.c_mr_os, ec, dc, sc, tc, xc.mr_mode_xc);
+    xcg_sr_r2scan_c_v7(rho, sigma, tau, om_lo, xc.omega_c_hi, xc.c_mr_os, ec, dc, sc, tc, xc.mr_mode_xc, xc.mr_beta);
   }
   e = xc.x_scale * ex + xc.c_scale * ec;
   vr = xc.x_scale * dx + xc.c_scale * dc;
@@ -500,7 +500,7 @@ __device__ inline void xc_eval_uks(GtoXc xc, double ra, double rb, double saa, d
     } else if (xc.kind == kGtoSrR2ScanItyhV7) {
       const double om_lo = (xc.omega_c_lo > 0.0) ? xc.omega_c_lo : xc.omega;
       xcg_sr_r2scan_c_v7_uks(ra, rb, st, ta + tb, om_lo, xc.omega_c_hi, xc.c_mr_os, ec, dca, dcb, dsc, dtc,
-                             xc.mr_mode_xc);
+                             xc.mr_mode_xc, xc.mr_beta);
     }
   }
 

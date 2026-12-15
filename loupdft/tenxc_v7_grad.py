@@ -50,6 +50,8 @@ def _validate_v7_grad(tx) -> None:
         raise RuntimeError("Run TenXCV7.kernel() (or run_scf_only()) before computing nuclear gradients")
     if hasattr(tx, "_validate_sigma2_consistency"):
         tx._validate_sigma2_consistency()
+    if hasattr(tx, "_validate_mr_beta_consistency"):
+        tx._validate_mr_beta_consistency()
     if bool(getattr(tx, "_two_scale_active", False)):
         raise NotImplementedError("Analytic nuclear gradients for two-scale SR exchange (delta_srx != 0) are not yet wired")
     if float(getattr(tx, "lr_compress", 0.0)) > 0.0:
@@ -898,6 +900,11 @@ def nuc_grad_correlated(
     """
     _validate_v7_grad(tx)
     if tx.unrestricted:
+        if int(getattr(tx, "sosex_mode", 0)) != 0:
+            raise NotImplementedError(
+                "Analytic nuclear gradients for UKS TenXCV7 with unpaired_sosex='vh_res_w2' are not yet implemented; "
+                "failing closed to preserve conservative PES (never omit dE_sosex/dR)."
+            )
         raise NotImplementedError(
             "Tier-2 correlated analytic nuclear gradient for TenXCV7 currently supports closed-shell RKS; "
             "use nuc_grad_scf() for UKS"
@@ -928,7 +935,7 @@ def nuc_grad_correlated(
 
     do_dyson = bool(include_dyson)
     do_mros = bool(include_mros) and (corr_mr_weight != 0.0) and (corr_omega_hi > 0.0)
-    do_mros_ring = do_mros and (mr_mode in ("ring", "ring_diff"))
+    do_mros_ring = do_mros and (mr_mode in ("ring", "ring_diff", "log_rpa"))
     mr_mode_int = int(getattr(tx, "_v72_mr_mode_int", 0))
     if (not do_dyson and not do_mros) or noc <= 0 or nv <= 0:
         g = nuc_grad_scf(tx, timings=timings)

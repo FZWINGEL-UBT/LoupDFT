@@ -722,15 +722,20 @@ def giao_shielding(
     a_sr = float(tx.a_sr)
     w_klr = 1.0 - a_sr
     mr_mode = str(getattr(tx, "mr_mode", "diff")).lower()
-    if mr_mode not in ("diff", "ring", "ring_diff", "none"):
-        raise ValueError(f"Unsupported TenXCV7 mr_mode={mr_mode!r}; expected 'diff', 'ring', 'ring_diff', or 'none'")
+    if mr_mode not in ("diff", "ring", "ring_diff", "log_rpa", "none"):
+        raise ValueError(
+            f"Unsupported TenXCV7 mr_mode={mr_mode!r}; expected 'diff', 'ring', 'ring_diff', 'log_rpa', or 'none'"
+        )
+    if hasattr(tx, "_validate_mr_beta_consistency"):
+        tx._validate_mr_beta_consistency()
     alpha_mr_ring = float(getattr(tx, "alpha_mr_ring", 1.0))
+    mr_beta = float(getattr(tx, "mr_beta", 1.0))
     omega_hi_abs = abs(float(tx.omega_hi))
-    mr_mode_int = 3 if mr_mode == "ring_diff" else 0
+    mr_mode_int = 4 if mr_mode == "log_rpa" else (3 if mr_mode == "ring_diff" else 0)
     if mr_mode == "ring":
         omega_hi_xc = -omega_hi_abs if omega_hi_abs > float(tx.omega_lo) else 0.0
         c_mr_os_xc = alpha_mr_ring
-    elif mr_mode == "ring_diff":
+    elif mr_mode in ("ring_diff", "log_rpa"):
         omega_hi_xc = omega_hi_abs if (omega_hi_abs > float(tx.omega_lo) and float(tx.c_mr_os) != 0.0) else 0.0
         c_mr_os_xc = float(tx.c_mr_os) if omega_hi_xc > 0.0 else 0.0
     elif mr_mode == "none":
@@ -882,6 +887,18 @@ def giao_shielding(
         )
         sigma2_resp = 0.0
         c_mr_os_resp = float(tx.c_mr_os)
+    elif mr_mode == "log_rpa":
+        do_mros = bool(
+            correlated
+            and include_mros
+            and float(tx.c_mr_os) != 0.0
+            and omega_hi_abs > float(tx.omega_lo)
+            and mr_beta > 0.0
+            and noc > 0
+            and nv > 0
+        )
+        sigma2_resp = mr_beta
+        c_mr_os_resp = float(tx.c_mr_os)
     elif mr_mode == "none":
         do_mros = False
         sigma2_resp = 0.0
@@ -948,7 +965,7 @@ def giao_shielding(
     want_pgg = (int(ralda_mode) == 2) if include_pgg_deriv is None else bool(include_pgg_deriv)
     want_quad = (int(ralda_mode) == 2) if include_quad_deriv is None else bool(include_quad_deriv)
     do_pgg_deriv = want_pgg and do_dyson and int(tx.fxc_mode) in (0, 1) and nocc >= 2
-    do_mros_ring = do_mros and (mr_mode in ("ring", "ring_diff"))
+    do_mros_ring = do_mros and (mr_mode in ("ring", "ring_diff", "log_rpa"))
 
     def _apply_nmr_quad_endpoints(a_min_val, a_max_val):
         # Use 1e-4 Ha degeneracy cluster tolerance so numerically split degenerate HOMOs/LUMOs

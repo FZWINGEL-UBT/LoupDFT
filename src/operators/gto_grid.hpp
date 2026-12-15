@@ -62,10 +62,11 @@ struct GtoXc {
   // TenXC-v7.2 opt-in extensions (default 0 -> identical to v7):
   // - Two-scale SR exchange (Henderson, Izmaylov, Scuseria & Savin, J. Chem. Phys. 128, 194105 (2008)):
   //   adds x_sr2_scale * E_x^{SR-ITYH-r2SCAN}(omega_x2) to the semilocal exchange channel.
-  // - mr_mode_xc: 0 = legacy v7 signed omega_c_hi convention; 3 = v7.2 ring_diff UEG complement.
+  // - mr_mode_xc: 0 = legacy v7 signed omega_c_hi convention; 3 = v7.2 ring_diff; 4 = v8 log_rpa (mr_beta > 0).
   double x_sr2_scale = 0.0;
   double omega_x2 = 0.0;
   int mr_mode_xc = 0;
+  double mr_beta = 1.0;
 };
 
 // Host-only spatial split. Order maps sorted positions to the caller's indices.
