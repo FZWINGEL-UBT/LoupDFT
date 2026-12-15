@@ -158,7 +158,9 @@ int ldft_system_tenxc_v6(ldft_system* s, int orbital_space, int ncore, int max_i
  * + optional Periodic MR-OS-Ring (mr_mode: 0 none, 1 ring; zero sigma^2, strictly O(N_k N_mu^3))
  * paired with exact UEG-matched SR-r2SCAN correlation. Unresummed sigma^2 OS-MP2_diff is intentionally excluded.
  * flags bitmask: bit 0 = include_head_wings, bit 1 = include_exx_velocity, bit 2 = include_exx_quadrupole.
- * values[34], counts[10] (layout in src/api/periodic_tenxc_v7.hpp & loupdft/periodic_tenxc_v7.py). */
+ * values[37] (appends final SEX commutator_norm, delta_e, and ISDF rank residual),
+ * counts[14] (appends n_w_updates, sex_status, sex_stop_reason, isdf_rank_status;
+ * flags_used bit2 = parent_converged). Layout in src/api/periodic_tenxc_v7.hpp & loupdft/periodic_tenxc_v7.py. */
 int ldft_system_tenxc_v7(ldft_system* s, int sex_mode, int lr_mode, int mr_mode, int rse_mode,
                          int ncore, int max_sex_iter, double etol, double gtol,
                          double omega_x, double omega_lo, double omega_hi,

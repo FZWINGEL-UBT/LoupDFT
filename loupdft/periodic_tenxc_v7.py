@@ -97,6 +97,9 @@ _VALUE_NAMES = (
     "e_x_lr_quad",
     "k_tf2",
     "mag_sex",
+    "commutator_norm",
+    "delta_e",
+    "isdf_rank_rel_err",
 )
 
 _COUNT_NAMES = (
@@ -110,7 +113,32 @@ _COUNT_NAMES = (
     "nomega",
     "n_mu",
     "flags_used",
+    "n_w_updates",
+    "sex_status_code",
+    "sex_stop_reason_code",
+    "isdf_rank_status_code",
 )
+
+_SEX_STATUS_NAMES = {
+    0: "disabled",
+    1: "oneshot_complete",
+    2: "converged",
+    3: "max_iter_reached",
+}
+
+_SEX_STOP_REASON_NAMES = {
+    0: "disabled",
+    1: "oneshot_complete",
+    2: "tolerance_met",
+    3: "max_iter_reached",
+}
+
+_ISDF_RANK_STATUS_NAMES = {
+    0: "unchecked",
+    1: "passed",
+    2: "escalated_passed",
+    3: "above_tol",
+}
 
 
 def _ensure_v7_bindings():
@@ -140,8 +168,8 @@ def _ensure_v7_bindings():
         ctypes.c_int,     # n_mu
         ctypes.c_int,     # use_isdf_pi
         ctypes.c_int,     # flags
-        ctypes.c_void_p,  # values[34]
-        ctypes.c_void_p,  # counts[10]
+        ctypes.c_void_p,  # values[37]
+        ctypes.c_void_p,  # counts[14]
     ]
     L.ldft_system_tenxc_v7.restype = ctypes.c_int
     if hasattr(L, "ldft_test_v7_ueg"):
@@ -296,8 +324,21 @@ def periodic_tenxc_v7(
     out["eps_inf_px"] = (out.pop("eps_inf_px_x"), out.pop("eps_inf_px_y"), out.pop("eps_inf_px_z"))
     out["omega_p2"] = (out.pop("omega_p2_x"), out.pop("omega_p2_y"), out.pop("omega_p2_z"))
     flags_used = out["flags_used"]
+    parent_converged = bool(flags_used & 4)
+    status_code = int(out.pop("sex_status_code"))
+    stop_code = int(out.pop("sex_stop_reason_code"))
+    rank_code = int(out.pop("isdf_rank_status_code"))
+    sex_status = _SEX_STATUS_NAMES.get(status_code, f"unknown({status_code})")
+    sex_stop_reason = _SEX_STOP_REASON_NAMES.get(stop_code, f"unknown({stop_code})")
+    sex_converged: bool | None = None if sex_code != 2 else (status_code == 2)
     out["is_metal"] = bool(flags_used & 1)
     out["used_isdf_pi"] = bool(flags_used & 2)
+    out["parent_converged"] = parent_converged
+    out["sex_status"] = sex_status
+    out["sex_converged"] = sex_converged
+    out["sex_stop_reason"] = sex_stop_reason
+    out["sex_iters"] = out["sex_iterations"]
+    out["isdf_rank_status"] = _ISDF_RANK_STATUS_NAMES.get(rank_code, f"unknown({rank_code})")
     out["sex_mode"] = sex_mode
     out["lr_mode"] = lr_mode
     out["mr_mode"] = mr_mode
@@ -307,7 +348,7 @@ def periodic_tenxc_v7(
     out["omega_hi"] = float(omega_hi)
     out["a_sr"] = float(a_sr)
     out["alpha_mr"] = float(alpha_mr)
-    out["converged"] = True
+    out["converged"] = bool(parent_converged and (sex_converged is not False))
     return out
 
 

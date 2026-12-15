@@ -43,7 +43,7 @@ struct TenXcV7Options {
 };
 
 struct TenXcV7Result {
-  // Public C-API output order (34 doubles):
+  // Public C-API output order (37 doubles):
   //  0: e_one               1: e_hartree           2: e_ewald
   //  3: e_x_lr              4: e_x_sr              5: e_x_sr_semilocal    6: e_c_sr_semilocal
   //  7: e_smearing          8: e_base              9: e_c_rse
@@ -55,12 +55,17 @@ struct TenXcV7Result {
   // 24: eps_inf_px_x       25: eps_inf_px_y       26: eps_inf_px_z
   // 27: omega_p2_x         28: omega_p2_y         29: omega_p2_z
   // 30: w_lr_00_ratio      31: e_x_lr_quad        32: k_tf2               33: mag_sex
-  std::array<double, 34> values;
+  // 34: commutator_norm    35: delta_e            36: isdf_rank_rel_err
+  std::array<double, 37> values;
 
-  // Public C-API integer counts (10 ints):
+  // Public C-API integer counts (14 ints):
   //  0: sex_iterations   1: nk       2: nbands   3: nspin   4: ncore
-  //  5: nq               6: ng_lr_max  7: nomega  8: n_mu   9: flags_used (bit0=is_metal, bit1=used_isdf_pi)
-  std::array<int, 10> counts;
+  //  5: nq               6: ng_lr_max  7: nomega  8: n_mu
+  //  9: flags_used (bit0=is_metal, bit1=used_isdf_pi, bit2=parent_converged)
+  // 10: n_w_updates     11: sex_status (0=disabled, 1=oneshot_complete, 2=converged, 3=max_iter_reached)
+  // 12: sex_stop_reason (0=disabled, 1=oneshot_complete, 2=tolerance_met, 3=max_iter_reached)
+  // 13: isdf_rank_status (0=unchecked, 1=passed, 2=escalated_passed, -1=above_tol)
+  std::array<int, 14> counts;
 };
 
 TenXcV7Result periodic_tenxc_v7(System& s, const TenXcV7Options& opt);
