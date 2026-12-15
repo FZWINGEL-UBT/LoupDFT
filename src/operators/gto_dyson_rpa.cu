@@ -4337,6 +4337,10 @@ void extract_unpaired_vh_spin(Device& dev, int nao, int no_act, int nv, int no_o
 void assemble_vh_kres_transposed(Device& dev, int ne, int no, int nm, const double* d_q_all, const double* d_kss,
                                  std::vector<double>& h_kres_T) {
   const std::size_t m_tot = static_cast<std::size_t>(nm) * static_cast<std::size_t>(no);
+  const std::size_t kres_bytes = m_tot * m_tot * sizeof(double);
+  const std::size_t host_avail = host_mem_avail_bytes();
+  LDFT_REQUIRE(host_avail == 0 || kres_bytes <= (host_avail * 50) / 100,
+               "gto_dyson_rpa: 1A-i h_kres_T exceeds 50% of available host RAM");
   h_kres_T.assign(m_tot * m_tot, 0.0);
   ArenaScope sc(dev.arena());
   double* d_kq_all = dev.arena().alloc<double>(static_cast<i64>(ne) * static_cast<i64>(m_tot));
@@ -6786,6 +6790,25 @@ DysonV7Result ri_v7_corr_uks(const GtoDf& df_j, const double* co_a_full, int noc
   res.t_pgg_setup = std::max(0.0, res.t_grid - res.t_pgg_eval);
   res.arena_hw_grid = post_guard.total_hw();
 
+  // 1b. Optional TenXC v8 Experiment 1A-i: extract unpaired virtual-hole modes early so tiled/batch budgets account for them.
+  const double* coa_act = has_a ? (d_coa + static_cast<i64>(ncore_a) * nao) : nullptr;
+  const double* cob_act = has_b ? (d_cob + static_cast<i64>(ncore_b) * nao) : nullptr;
+  UnpairedVhSpin vh_a, vh_b;
+  if (do_sosex) {
+    ArenaScope sc_s(dev.arena());
+    double* d_s_ao = dev.arena().alloc<double>(static_cast<i64>(nao) * nao);
+    dev.upload(d_s_ao, s_ao, static_cast<std::size_t>(nao) * nao * sizeof(double));
+    extract_unpaired_vh_spin(dev, nao, na_act, nvirta, noccb_full, d_s_ao, d_cva, d_cob, vh_a);
+    extract_unpaired_vh_spin(dev, nao, nb_act, nvirtb, nocca_full, d_s_ao, d_cvb, d_coa, vh_b);
+  }
+  const bool has_vh = (vh_a.n_modes > 0 || vh_b.n_modes > 0);
+  const std::size_t max_m_vh =
+      std::max(static_cast<std::size_t>(vh_a.n_modes) * static_cast<std::size_t>(na_act),
+               static_cast<std::size_t>(vh_b.n_modes) * static_cast<std::size_t>(nb_act));
+  const std::size_t sosex_non_batch_est =
+      has_vh ? (2ULL * static_cast<std::size_t>(ne) * max_m_vh * sizeof(double) + (1024ULL * 1024ULL * sizeof(double)))
+             : 0ULL;
+
   const i64 nova = has_a ? (static_cast<i64>(na_act) * nvirta) : 0;
   const i64 novb = has_b ? (static_cast<i64>(nb_act) * nvirtb) : 0;
   const std::size_t elem_b = use_f32 ? sizeof(float) : sizeof(double);
@@ -6800,8 +6823,8 @@ DysonV7Result ri_v7_corr_uks(const GtoDf& df_j, const double* co_a_full, int noc
                             : (static_cast<std::size_t>(ne2) * 6 * sizeof(double))));
   const int b_target = std::min(nomega, 4);
   const std::size_t dyson_min =
-      kNovScratchCapBytes + static_cast<std::size_t>(ne2) * 4 * sizeof(double) + (16ULL << 20) +
-      static_cast<std::size_t>(b_target) * per_w_est;
+      kNovScratchCapBytes + static_cast<std::size_t>(ne2) * 4 * sizeof(double) + (16ULL << 20) + sosex_non_batch_est +
+      static_cast<std::size_t>(b_target) * (per_w_est + (has_vh ? static_cast<std::size_t>(ne2) * sizeof(double) : 0ULL));
   const int tiled_env = ri_tiled_env_override();
   const bool use_tiled =
       (tiled_env == 1) ||
@@ -6810,8 +6833,6 @@ DysonV7Result ri_v7_corr_uks(const GtoDf& df_j, const double* co_a_full, int noc
   res.tiled_ri = use_tiled ? 1 : 0;
 
   // 2. Build B^J for active alpha and/or beta channels (in-core RI only).
-  const double* coa_act = has_a ? (d_coa + static_cast<i64>(ncore_a) * nao) : nullptr;
-  const double* cob_act = has_b ? (d_cob + static_cast<i64>(ncore_b) * nao) : nullptr;
   double* d_ba64 = nullptr;
   float* d_ba32 = nullptr;
   double* d_bb64 = nullptr;
@@ -6836,18 +6857,9 @@ DysonV7Result ri_v7_corr_uks(const GtoDf& df_j, const double* co_a_full, int noc
   }
   res.arena_hw_bia = post_guard.total_hw();
 
-  // 2b. Optional TenXC v8 Experiment 1A-i: extract unpaired virtual-hole modes & precompute K_{res,ij}^{(k)}.
-  UnpairedVhSpin vh_a, vh_b;
-  if (do_sosex) {
-    ArenaScope sc_s(dev.arena());
-    double* d_s_ao = dev.arena().alloc<double>(static_cast<i64>(nao) * nao);
-    dev.upload(d_s_ao, s_ao, static_cast<std::size_t>(nao) * nao * sizeof(double));
-    extract_unpaired_vh_spin(dev, nao, na_act, nvirta, noccb_full, d_s_ao, d_cva, d_cob, vh_a);
-    extract_unpaired_vh_spin(dev, nao, nb_act, nvirtb, nocca_full, d_s_ao, d_cvb, d_coa, vh_b);
-  }
+  // 2b. Precompute block-transposed K_{res,ji}^{(kl)} for 1A-i unpaired virtual-hole modes.
   if (vh_a.n_modes > 0) precompute_vh_kres_ri(dev, df_j, coa_act, d_cva, d_kaa, vh_a);
   if (vh_b.n_modes > 0) precompute_vh_kres_ri(dev, df_j, cob_act, d_cvb, d_kbb, vh_b);
-  const bool has_vh = (vh_a.n_modes > 0 || vh_b.n_modes > 0);
 
   // 3. Batched spin-resolved Dyson frequency loop (and fused MR-OS-Ring / ring_diff / Log-RPA / 1A-i SOSEX!).
   dev.arena().reset_high_water();
@@ -6882,25 +6894,24 @@ DysonV7Result ri_v7_corr_uks(const GtoDf& df_j, const double* co_a_full, int noc
     const std::size_t free_b = dev.arena().capacity() - dev.arena().used();
     const std::size_t one_occ_max =
         static_cast<std::size_t>(ne) * static_cast<std::size_t>(std::max(has_a ? nvirta : 0, has_b ? nvirtb : 0)) * elem_b;
+    const std::size_t sosex_non_batch =
+        (has_vh && vfac.r_v > 0)
+            ? (2ULL * static_cast<std::size_t>(vfac.r_v) * max_m_vh * sizeof(double) + (1024ULL * 1024ULL * sizeof(double)))
+            : 0ULL;
+    const std::size_t sosex_per_w =
+        (has_vh && vfac.r_v > 0)
+            ? (static_cast<std::size_t>(vfac.r_v) * static_cast<std::size_t>(vfac.r_v) * sizeof(double) +
+               (use_tiled
+                    ? ((static_cast<std::size_t>(vh_a.n_modes) * static_cast<std::size_t>(na_act) +
+                        static_cast<std::size_t>(vh_b.n_modes) * static_cast<std::size_t>(nb_act)) *
+                       static_cast<std::size_t>(vfac.r_v) * sizeof(double))
+                    : 0ULL))
+            : 0ULL;
     const std::size_t non_batch =
         std::max<std::size_t>(kNovScratchCapBytes, use_tiled ? (one_occ_max + (128ULL << 20)) : 0ULL) +
-        static_cast<std::size_t>(ne2) * 4 * sizeof(double) + (16ULL << 20);
-    const std::size_t vh_non_batch =
-        (has_vh && vfac.r_v > 0)
-            ? (2ULL * static_cast<std::size_t>(vfac.r_v) *
-                   static_cast<std::size_t>(std::max(static_cast<i64>(vh_a.n_modes) * na_act,
-                                                     static_cast<i64>(vh_b.n_modes) * nb_act)) *
-                   sizeof(double))
-            : 0ULL;
-    const std::size_t vh_per_w =
-        (use_tiled && has_vh && vfac.r_v > 0)
-            ? (static_cast<std::size_t>(vh_a.n_modes) * static_cast<std::size_t>(na_act) +
-               static_cast<std::size_t>(vh_b.n_modes) * static_cast<std::size_t>(nb_act)) *
-                  static_cast<std::size_t>(vfac.r_v) * sizeof(double)
-            : 0ULL;
-    const std::size_t usable =
-        (free_b > non_batch + vh_non_batch) ? (free_b - non_batch - vh_non_batch) : (free_b / 2);
-    const std::size_t per_w = per_w_est + vh_per_w;
+        static_cast<std::size_t>(ne2) * 4 * sizeof(double) + sosex_non_batch + (16ULL << 20);
+    const std::size_t usable = (free_b > non_batch) ? (free_b - non_batch) : (free_b / 2);
+    const std::size_t per_w = per_w_est + sosex_per_w;
     const int bmax_raw = std::max(1, std::min(nomega, static_cast<int>(usable / std::max<std::size_t>(per_w, 1))));
     const int nbatches = (nomega + bmax_raw - 1) / bmax_raw;
     const int bmax = (nomega + nbatches - 1) / nbatches;
@@ -7641,25 +7652,30 @@ DysonV7Result thc_v7_corr_uks(const GtoDf& df_j, const GtoThc& thc_j, const doub
 
     const int force_bmax = thc_force_batch_max();
     const std::size_t free_b = dev.arena().capacity() - dev.arena().used();
-    const std::size_t thc_vh_ws =
+    const std::size_t max_m_vh =
+        std::max(static_cast<std::size_t>(vh_a.n_modes) * static_cast<std::size_t>(na_act),
+                 static_cast<std::size_t>(vh_b.n_modes) * static_cast<std::size_t>(nb_act));
+    const std::size_t sosex_non_batch =
         (has_vh && vfac.r_v > 0)
-            ? (2ULL * static_cast<std::size_t>(vfac.r_v) *
-                   static_cast<std::size_t>(std::max(static_cast<i64>(vh_a.n_modes) * na_act,
-                                                     static_cast<i64>(vh_b.n_modes) * nb_act)) *
-                   sizeof(double))
+            ? (2ULL * static_cast<std::size_t>(vfac.r_v) * max_m_vh * sizeof(double) + (1024ULL * 1024ULL * sizeof(double)))
+            : 0ULL;
+    const std::size_t sosex_per_w =
+        (has_vh && vfac.r_v > 0)
+            ? (static_cast<std::size_t>(vfac.r_v) * static_cast<std::size_t>(vfac.r_v) * sizeof(double))
             : 0ULL;
     const std::size_t thc_ws =
         static_cast<std::size_t>(2LL * nmu * nmu + 2LL * n_d * nmu + 4LL * nd2) * (use_f32 ? sizeof(float) : sizeof(double)) +
-        static_cast<std::size_t>(4LL * nd2) * sizeof(double) + thc_vh_ws + (32ULL << 20);
+        static_cast<std::size_t>(4LL * nd2) * sizeof(double) + sosex_non_batch + (32ULL << 20);
     const std::size_t usable_gpu = (free_b > thc_ws) ? (free_b - thc_ws) : (free_b / 2);
     const std::size_t per_w =
-        (has_a && has_b && !is_drpa)
-            ? (static_cast<std::size_t>(nd2) * (use_f32 ? 14 : 16) * sizeof(double))
-            : ((has_a && has_b && (do_mros_ring || do_mros_ring_diff || do_mros_log_rpa || has_vh))
-                   ? (static_cast<std::size_t>(nd2) * (use_f32 ? 6 : 8) * sizeof(double))
-                   : (compress_drpa ? (static_cast<std::size_t>(nd2) * 3 * sizeof(double))
-                                    : (use_f32 ? (static_cast<std::size_t>(nd2) * 10 * sizeof(float))
-                                               : (static_cast<std::size_t>(nd2) * 6 * sizeof(double)))));
+        ((has_a && has_b && !is_drpa)
+             ? (static_cast<std::size_t>(nd2) * (use_f32 ? 14 : 16) * sizeof(double))
+             : ((has_a && has_b && (do_mros_ring || do_mros_ring_diff || do_mros_log_rpa || has_vh))
+                    ? (static_cast<std::size_t>(nd2) * (use_f32 ? 6 : 8) * sizeof(double))
+                    : (compress_drpa ? (static_cast<std::size_t>(nd2) * 3 * sizeof(double))
+                                     : (use_f32 ? (static_cast<std::size_t>(nd2) * 10 * sizeof(float))
+                                                : (static_cast<std::size_t>(nd2) * 6 * sizeof(double)))))) +
+        sosex_per_w;
     int bmax_gpu_raw = std::max(1, std::min(nomega, static_cast<int>(usable_gpu / std::max<std::size_t>(per_w, 1))));
     if (force_bmax > 0) bmax_gpu_raw = std::min(bmax_gpu_raw, force_bmax);
     const int nbatches_gpu = (nomega + bmax_gpu_raw - 1) / bmax_gpu_raw;
@@ -7704,7 +7720,7 @@ DysonV7Result thc_v7_corr_uks(const GtoDf& df_j, const GtoThc& thc_j, const doub
     }
 
     const std::size_t ws_after =
-        use_host_pi0 ? (static_cast<std::size_t>(4LL * nd2) * sizeof(double) + (32ULL << 20)) : thc_ws;
+        use_host_pi0 ? (static_cast<std::size_t>(4LL * nd2) * sizeof(double) + sosex_non_batch + (32ULL << 20)) : thc_ws;
     const std::size_t usable = (free_b > ws_after) ? (free_b - ws_after) : (free_b / 2);
     int bmax_raw = std::max(1, std::min(nomega, static_cast<int>(usable / std::max<std::size_t>(per_w, 1))));
     if (force_bmax > 0) bmax_raw = std::min(bmax_raw, force_bmax);
