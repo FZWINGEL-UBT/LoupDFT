@@ -393,5 +393,5 @@ Dense PBE0 GIAO NMR (`def2-universal-jkfit`, grids `0 → 3`, SCF `1e-10 Ha` / `
 
 - [Oracle Verification](verification.md) — accuracy bounds behind all timed configurations
 - [Multi-GPU & ROCm/HIP](guide/multi-gpu-and-rocm.md) — rank layout, scaling bottlenecks, and ROCm status
-- [TenXC Functional](tenxc.md) — `TenXC v7.1` & `v6` formulations, chemistry panels, NMR & periodic solid-state tables, and legacy v4/v5 details
+- [TenXC v8 Functional](tenxc.md) — `TenXC v8` molecular and periodic formulation, verified accuracy, speed/VRAM, and usage guide
 - [Warm Restarts & XL-BOMD](guide/restarts-and-xlbomd.md) — dynamics settings and NVE drift behavior

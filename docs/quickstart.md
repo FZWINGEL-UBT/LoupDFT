@@ -331,9 +331,9 @@ For polarizable embedding (`Embedding`), Mode B live coupled QM/ML-MD (`CoupledQ
 
 Pass `spin=2*S` and `temperature=298.15` to `shielding(...)` for open-shell Curie pNMR, or pass `solvent=ImplicitSolvent(...)` / `embedding=Embedding(...)` for solvated/embedded GIAO. If you already hold a converged `NativeRKS`, `NativeUKS`, `TenXC`, PySCF, or GPU4PySCF mean field `mf`, call `giao_shielding(mf)` or `pnmr_shielding(mf, temperature=298.15)` directly. See [NMR Shielding (GIPAW, GIAO & pNMR)](guide/nmr.md).
 
-## 7. Molecular `TenXC v7.1` energy, GIAO NMR, and analytic nuclear gradients
+## 7. Molecular `TenXC v8` energy, GIAO NMR, and analytic nuclear gradients
 
-`TenXCV7.v7_1(mol)` is the flagship strictly-$O(N^3)/O(N^4)$ molecular fifth-rung preset (closed-shell RKS and open-shell UKS, automatic $O(N^3)$ AO-LS-THC crossover for $N_{\mathrm{AO}} \ge 1000$ or VRAM pressure) combining exact-constraint ITYH `sr-r2SCAN` exchange ($\omega_x = 0.40, a_{\mathrm{sr}} = 0.35$), exact 3D-UEG-matched short-range correlation, `Iso-PGG` LR-ph-Dyson ($\omega_{\mathrm{lo}} = 0.45$), and $\sigma^2 = 4.0$ `OS-MP2_diff` ($\omega_{\mathrm{hi}} = 2.60, c_{\mathrm{mr}} = 0.65$). For strong-MR 3d transition-metal spin states and 3d-TM metal NMR, use the zero-$\sigma^2$ `MR-OS-Ring` preset `TenXCV7.v7_1_tm(mol)`:
+`TenXCV7.v8(mol)` is LoupDFT's strictly-$O(N^3)/O(N^4)$ molecular fifth-rung preset (closed-shell RKS and open-shell UKS, unified memory planner with automatic exact RI / fused tiled RI / $\Theta$-only AO-LS-THC) combining ITYH `sr-r2SCAN` exchange ($\omega_x = 0.35, a_{\mathrm{sr}} = 0.40$), universal $\beta$-scaled 3D-UEG short-range correlation, `Iso-PGG` LR-ph-Dyson ($\omega_{\mathrm{lo}} = 0.45$), zero-$\sigma^2$ resummed opposite-spin `Log-RPA` ($\omega_{\mathrm{hi}} = 2.60, \beta = 0.85$), and unitarily-invariant `1A-i` open-shell LR-AC-SOSEX. For open-shell 3d transition-metal complexes, use `TenXCV7.v8_tm(mol)` with a semilocal warm-start `dm0`:
 
 ```python
 from pyscf import gto
@@ -348,25 +348,25 @@ mol = gto.M(
     verbose=0,
 )
 
-# Energy (uses compressed LR fit & auto THC on large molecules):
-with TenXCV7.v7_1(mol) as tx:
+# Energy (exact RI / auto single-pass fused tiled RI):
+with TenXCV7.v8(mol) as tx:
     res = tx.kernel()
-print(f"TenXC v7.1 E_tot = {res.e_tot:.10f} Ha (Dyson={res.e_c_dyson:+.6f}, MR-OS={res.e_c_mr_os:+.6f})")
+print(f"TenXC v8 E_tot = {res.e_tot:.10f} Ha (Dyson={res.e_c_dyson:+.6f}, Log-RPA={res.e_c_mr_os:+.6f})")
 
-# Analytic GPU GIAO NMR & correlated nuclear gradients (uncompressed LR fit):
-with TenXCV7.v7_1(mol, lr_compress=0.0, conv_tol=1e-11) as tx:
+# Analytic GPU GIAO NMR (ralda_mode=2) & correlated nuclear gradients (uncompressed LR fit):
+with TenXCV7.v8(mol, lr_compress=0.0, conv_tol=1e-11, for_response=True) as tx:
     tx.kernel()
-    nmr = giao_shielding(tx)                # exact analytic GPU GIAO shielding (ppm)
-    grad = nuc_grad_correlated(tx)          # (natm, 3) Ha/Bohr
-    print("Isotropic shieldings (ppm):", nmr["tot"].trace(axis1=1, axis2=2) / 3.0)
+    sigma = giao_shielding(tx, correlated=True, ralda_mode=2)  # (natm, 3, 3) ppm
+    grad = nuc_grad_correlated(tx)                             # (natm, 3) Ha/Bohr
+    print("Isotropic shieldings (ppm):", sigma.trace(axis1=1, axis2=2) / 3.0)
     print("Max |grad| (Ha/Bohr):", abs(grad).max())
 ```
 
-For open-shell correlated hyperfine / Curie pNMR or solvated/embedded correlated GIAO NMR, `TenXC.v4(mol)` and `TenXC.v6(mol)` remain available in `loupdft.tenxc` (with dense-RI `loupdft.tenxc_grad` for `v6`). See [TenXC Functional](tenxc.md).
+See [TenXC v8 Functional](tenxc.md).
 
-## 8. Periodic `TenXC v7.1` (`System.tenxc_v7` & `System.tenxc_v7_tm`)
+## 8. Periodic `TenXC v8` (`System.tenxc_v7`, `tenxc_v7_tm` & analytic forces/stress)
 
-`System.tenxc_v7()` computes the periodic fifth-rung energy on top of a converged norm-conserving plane-wave `System` using zero-DDH-loop `SEX-1shot` ($W_0 = W[\mathrm{r}^2\mathrm{SCAN}]$, $\omega_x = 0.40, a_{\mathrm{sr}} = 0.25$), pure LR-only Bloch-ISDF `Full-PGG` LR-ph-Dyson ($\omega_{\mathrm{lo}} = 0.45$, uniform `nspin=1/2` neutral-$X$ rALDA floor), exact resummed metallic `rSE(∞)`, and the anisotropic $O(1/V_{\text{super}})$ LR-EXX quadrupole correction (for 3d cathodes and magnets, call `s.tenxc_v7_tm()` to enable zero-$\sigma^2$ periodic `MR-OS-Ring`):
+`System.tenxc_v7()` computes the periodic fifth-rung energy, band gap, and analytic forces/stress on top of a converged norm-conserving plane-wave `System` using `a_sr=0.0` `SEX-1shot`, pure LR-only Bloch-ISDF `Full-PGG` LR-ph-Dyson ($\omega_{\mathrm{lo}} = 0.45$), exact resummed metallic `rSE(∞)`, Level-1/Level-2 IBZ+ISDF (`symmetry=True` supported directly for `5×–8×` acceleration), and optional zero-$\sigma^2$ periodic `MR-OS-Ring` via `s.tenxc_v7_tm()`:
 
 ```python
 import numpy as np
@@ -381,21 +381,21 @@ with System(
     species=["Si_ONCV_PBE-1.1.upf"],
     atom_species=[0, 0],
     frac=frac,
-    ecut=18.0,
-    kmesh=(2, 2, 2),
-    symmetry=False,          # full uniform k-mesh required for periodic EXX / TenXC
-    nbands=24,               # include virtual bands for LR-ph-Dyson
+    ecut=20.0,
+    kmesh=(4, 4, 4),
+    symmetry=True,           # Level-2 IBZ+ISDF 5x-8x acceleration (< 0.02 uHa/at parity)
+    nbands=16,               # include virtual bands for LR-ph-Dyson
     xc="r2scan",
 ) as s:
     s.scf()
-    v7 = s.tenxc_v7()        # Ha/cell; supports nspin=2, smearing, NLCC; s.tenxc_v7_tm() for 3d TM solids
+    v8 = s.tenxc_v7()        # Ha/cell; supports nspin=2, smearing, NLCC; s.tenxc_v7_tm() for 3d TM solids
+    fs = s.tenxc_v7_forces_and_stress()  # production analytic forces & 6-component stress
 
-print(f"TenXC v7.1 E_tot = {v7['e_tot']:.8f} Ha/cell (gap_1shot={v7['gap_sex_1shot'] * 27.211386:.3f} eV)")
-print(f"eps_inf_px = {v7['eps_inf_px']}, w_lr_00_ratio = {v7['w_lr_00_ratio']:.4f}")
-print(f"LR-Dyson (Full-PGG) = {v7['e_c_dyson']:+.6f} Ha (dRPA = {v7['e_c_drpa']:+.6f})")
+print(f"TenXC v8 E_tot = {v8['e_tot']:.8f} Ha/cell (gap={v8['gap'] * 27.211386:.3f} eV)")
+print(f"Forces shape = {fs['forces'].shape}, Stress = {fs['stress']}")
 ```
 
-Legacy `System.tenxc_v5()` (DDH + G-space LR-dRPA) and `System.tenxc_v6()` (Bloch-ISDF / G-space `LR-AC-SOSEX`/`AXK`) remain available on `System`. See [TenXC Functional](tenxc.md).
+See [TenXC v8 Functional](tenxc.md).
 
 ## Where to go next
 

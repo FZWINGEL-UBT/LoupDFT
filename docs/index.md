@@ -7,7 +7,7 @@ hide:
 
 # LoupDFT
 
-A GPU-native C++20 and CUDA electronic-structure engine that keeps the plane-wave Kohn-Sham self-consistent cycle on one or several GPUs in a node, paired with a native GPU Gaussian-type orbital (GTO) molecular engine (`NativeRKS`/`NativeUKS`), GPU implicit solvation, polarizable embedding and QM/MACE coupling, crystal GIPAW / molecular GIAO / correlated TenXC / Curie pNMR shielding, and the **`TenXC v7.1`** unified molecular (`TenXCV7.v7_1`, `TenXCV7.v7_1_tm`) and periodic (`System.tenxc_v7`, `System.tenxc_v7_tm`) fifth-rung functional.
+A GPU-native C++20 and CUDA electronic-structure engine that keeps the plane-wave Kohn-Sham self-consistent cycle on one or several GPUs in a node, paired with a native GPU Gaussian-type orbital (GTO) molecular engine (`NativeRKS`/`NativeUKS`), GPU implicit solvation, polarizable embedding and QM/MACE coupling, crystal GIPAW / molecular GIAO / correlated TenXC / Curie pNMR shielding, and the **`TenXC v8`** unified molecular (`TenXCV7.v8`, `TenXCV7.v8_tm`) and periodic (`System.tenxc_v7`, `System.tenxc_v7_tm`) fifth-rung functional.
 
 <div class="loupdft-badges">
   <span class="loupdft-badge">C++20 / CUDA</span>
@@ -26,7 +26,7 @@ A GPU-native C++20 and CUDA electronic-structure engine that keeps the plane-wav
 </div>
 
 !!! warning "Research code under active development"
-    LoupDFT is built layer by layer with every operator gated against independent oracles ([Oracle Verification](verification.md)), but several features remain outside its verified scope — including external-oracle verification of PAW/ultrasoft meta-GGAs, hardware execution of the AMD ROCm/HIP port (compiles cleanly with 0 warnings across `gfx90a,gfx942,gfx1100`, hardware parity pending), molecular AO-LS-THC nuclear gradients and periodic `System.tenxc_*` post-SCF forces/stress (dense-RI molecular `TenXC v6` & `v7.1` analytic nuclear gradients are built; periodic EXX/TenXC is post-SCF energy-only on norm-conserving uniform k-meshes), and spin-orbit coupling, non-collinear magnetism, or TDDFT. Read [Limitations & Roadmap](limitations.md) before relying on it for production studies.
+    LoupDFT is built layer by layer with every operator gated against independent oracles ([Oracle Verification](verification.md)), but several features remain outside its verified scope — including external-oracle verification of PAW/ultrasoft meta-GGAs, hardware execution of the AMD ROCm/HIP port (compiles cleanly with 0 undefined/leaked CUDA symbols across fat `gfx90a,gfx942,gfx1100`, hardware parity pending), UKS Tier-2 correlated molecular `TenXCV7` gradients, periodic `TenXC` forces/stress with finite-temperature metallic smearing or iterated `SEX-SCF` (production RKS RI/THC molecular gradients and `nspin=1/2` periodic `SEX-1shot`/`Full-PGG`/`MR-OS-Ring` forces & stress are built and FD-verified), and spin-orbit coupling, non-collinear magnetism, or TDDFT. Read [Limitations & Roadmap](limitations.md) before relying on it for production studies.
 
 ## Quick look
 
@@ -70,7 +70,7 @@ A GPU-native C++20 and CUDA electronic-structure engine that keeps the plane-wav
     atoms.calc.close()
     ```
 
-See the [Quickstart](quickstart.md) for runnable examples covering plane-wave SCF, asymmetric slab dipole/2D truncation, ASE, native molecular `NativeRKS`/`NativeUKS` SCF and gradients, implicit solvation & QM/MACE, crystal GIPAW / molecular GIAO / Curie pNMR, molecular `TenXCV7.v7_1` / `v7_1_tm` (+ GIAO NMR & analytic nuclear gradients), and periodic `System.tenxc_v7()`.
+See the [Quickstart](quickstart.md) for runnable examples covering plane-wave SCF, asymmetric slab dipole/2D truncation, ASE, native molecular `NativeRKS`/`NativeUKS` SCF and gradients, implicit solvation & QM/MACE, crystal GIPAW / molecular GIAO / Curie pNMR, molecular `TenXCV7.v8` / `v8_tm` (+ GIAO NMR & analytic RI/THC nuclear gradients), and periodic `System.tenxc_v7()` (+ analytic forces & stress).
 
 ## Core capabilities
 
@@ -100,13 +100,13 @@ See the [Quickstart](quickstart.md) for runnable examples covering plane-wave SC
 
     [NMR Shielding Guide](guide/nmr.md)
 
--   **TenXC Functional (`v7.1` Unified Molecular & Periodic)**
+-   **TenXC v8 Functional (Unified Molecular & Periodic)**
 
     ---
 
-    Strictly-$O(N^3)/O(N^4)$ GPU-native fifth-rung functional: flagship molecular **`TenXCV7.v7_1`** (`Iso-PGG` LR-ph-Dyson + $\sigma^2=4.0$ `OS-MP2_diff`, auto AO-LS-THC, native GIAO NMR & analytic nuclear gradients) and zero-$\sigma^2$ **`TenXCV7.v7_1_tm`** (`MR-OS-Ring` for 3d-TM spin states & metal NMR), periodic **`System.tenxc_v7()` / `tenxc_v7_tm()`** (`SEX-1shot` + Pure LR-only Bloch-ISDF `Full-PGG` + `rSE(∞)` + optional `MR-OS-Ring`), plus `TenXC.v6` / `System.tenxc_v6()` and legacy `TenXC.v4` / `System.tenxc_v5()`.
+    Strictly-$O(N^3)/O(N^4)$ GPU-native fifth-rung functional: molecular **`TenXCV7.v8`** & **`TenXCV7.v8_tm`** (`Iso-PGG` LR-ph-Dyson + zero-$\sigma^2$ `Log-RPA` OS-MR + unitarily-invariant `1A-i` LR-AC-SOSEX, unified tiled-RI/THC engine, exact `ralda_mode=2` GIAO NMR & RI/THC analytic nuclear gradients) and periodic **`System.tenxc_v7()` / `tenxc_v7_tm()`** (`a_sr=0.0` `SEX-1shot`/Pulay `SEX-SCF` + Level-1/Level-2 IBZ+ISDF `5×–8×` acceleration + production `nspin=1/2` analytic forces & stress).
 
-    [TenXC Deep Dive](tenxc.md)
+    [TenXC v8 Deep Dive](tenxc.md)
 
 -   **Multi-GPU & ROCm / HIP**
 
@@ -154,7 +154,7 @@ End-to-end dense **PBE0 GIAO NMR** on **1–4× NVIDIA A100 SXM4 (80 GB)** with 
 | `Ala4 / pcSseg-3` (2238 AO, 1 sample) | 19.53 s | 10.08 s | **5.32 s** | 22.92 GiB |
 | `Ala8 / pcSseg-2` (2064 AO, 3865 aux, 1 sample) | *(host work planned)* | 15.40 s | **7.86 s** | 36.00 GiB |
 
-On **molecular `TenXC v7.1`** (`380717b`), flagship **`TenXCV7.v7_1`** reaches **2.64 kcal/mol MAE** on 3d-TM5 (sub-1 kcal **0.96 kcal/mol** on octahedral Fe(II) `TM4`), **0.53 kcal/mol** on homodesmotic ASE (**4.9×** better than `v6`), and **4.57 ppm MAE / 5.78 ppm RMSE** on Main-16 `pcSseg-2` GIAO NMR vs. `GIAO-CCSD(T)` (beating `GIAO-CCSD` `5.71 / 9.70`), while zero-$\sigma^2$ **`TenXCV7.v7_1_tm`** (`MR-OS-Ring`) achieves **1.20 kcal/mol MAE** on non-CO Ni(II) spin states (**5.8×** better than `v6`) and tames `Fe(CO)5` `⁵⁷Fe` NMR in **89.4 s** (`19.3×` vs. CPU) on an RTX A4000. On one RTX 4000 Ada (`sm_89`, 20 GiB, mirrored `ABBA`), `TenXCV7.v7_1` runs 110-atom `C36H74/def2-SVP` in **42.98 s** (`v7_1_tm`: **40.95 s**, **1.27×–1.33× faster** and `664 MiB` lower VRAM than `TenXC v6`), 146-atom `C48H98/def2-SVP` in **171.56 s** (`v7_1_tm`: **163.83 s**, `7.6×` faster build than `v7.0`), and `Caffeine/pcSseg-1` GIAO NMR in **353 s** (**2.34× faster** than `v6`). On **periodic `System.tenxc_v7()`**, zero-DDH-loop `SEX-1shot` + Bloch-ISDF `Full-PGG` hits **0.35 eV** 8-insulator band-gap MAE with exact **0.00 eV** metallic safeguards (`ReO3`, `Li`), **3.1×–7.1×** GPU speedups on `Si 4×4×4`, and `3.845 V` on cubic `LiMn2O4` (alongside legacy `TenXC v5` `6.61 s` `NiO` and `0.11 V` 4-cathode MAE). Full timing methodology, XL-BOMD NVE drift, periodic/molecular scaling, and TenXC benchmarks are collected in [Performance Benchmarks](benchmarks.md).
+On **molecular `TenXC v8`**, **`TenXCV7.v8`** cuts Blind-15 GMTKN55 WTMAD-2 to **3.797** (`-14.6%`, `393/393`, `0` exclusions) and `W4-11*` CBS MAE to **4.68 kcal/mol** (`-58.5%`), achieves **4.67 ppm Heavy / 0.126 ppm ¹H** MAE on Main-16 `pcSseg-2` GIAO NMR in **43.5 s** (**168× faster** than `GIAO-CCSD(T)` and beating `GIAO-CCSD` `5.71 ppm`), and hits **4.48 ppm ¹³C / 16.65 ppm ¹⁵N** vs. gas-phase experimental aromatic NMR (`2.4×` better than `PBE0`). On one RTX 4000 Ada (`sm_89`, 20 GiB), `TenXCV7.v8` runs 110-atom `C36H74/def2-SVP` in **27.22 s** (`7.15 GiB`), 146-atom `C48H98/def2-SVP` in **51.55 s** (`8.40 GiB` — **3.33× faster** & `-53.9%` VRAM vs. `v7.1`, and **8.4× faster** than 24-core Xeon CPU `PBE0` at `431.3 s`), keeps 218-atom `C72H146/def2-SVP` resident (**182.7 s / 15.63 GiB**), and runs `Caffeine/pcSseg-1` GIAO NMR in **137.9 s** (`sm_89`; `159.3 s` `sm_86`). On **periodic `TenXC v8`** (`System.tenxc_v7()`), `a_sr=0.0` `SEX-1shot` + Level-1/Level-2 IBZ+ISDF reaches **0.269 eV** Orig-8 band-gap MAE with exact **0.00 eV** metallic safeguards, runs `Si 4×4×4` in **1.17 s** (**19.7× faster** than 24-core QE 7.6 `PBE0`), `LiCoO2 3×3×3` in **6.37 s**, and `LiMn2O4 2×2×2` in **25.89 s**, and passes **12/12** production `nspin=1/2` UKS/ISDF/Ring analytic force & stress FD gates (`< 1.6e-7`). Full tables and timings are collected in [Performance Benchmarks](benchmarks.md) and [TenXC v8](tenxc.md).
 
 ## The Loup ecosystem
 
