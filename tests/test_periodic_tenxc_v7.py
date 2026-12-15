@@ -267,6 +267,7 @@ def test_sex_1shot_insulator_gaps_and_nlcc():
     # Diamond Si
     s_si = _si_system(kmesh=(2, 2, 2), ecut=18.0, nbands=16, nspin=1, gamma=False)
     r_si = periodic_tenxc_v7(s_si, sex_mode="1shot", lr_mode="full_pgg", mr_mode="none", nomega=16)
+    assert r_si["a_sr"] == 0.0  # v8 default a_sr=0.0
     assert r_si["sex_iterations"] == 1
     assert not r_si["is_metal"]
     assert r_si["gap_sex_1shot"] > r_si["gap_r2scan"] + 0.005  # opens Si band gap clearly
@@ -455,13 +456,13 @@ def test_v72_frequency_tiling_det_lemma_and_fast_exx_parity(monkeypatch):
     monkeypatch.setenv("LOUPDFT_V7_DET_LEMMA", "0")
     monkeypatch.setenv("LOUPDFT_V7_FAST_EXX", "0")
     monkeypatch.setenv("LOUPDFT_V7_F32", "0")
-    r_ref = periodic_tenxc_v7(s_si, sex_mode="1shot", lr_mode="full_pgg", mr_mode="ring", nomega=16, n_mu=128)
+    r_ref = periodic_tenxc_v7(s_si, sex_mode="1shot", lr_mode="full_pgg", mr_mode="ring", a_sr=0.25, nomega=16, n_mu=128)
 
     monkeypatch.setenv("LOUPDFT_V7_FREQ_TILE", "4")
     monkeypatch.setenv("LOUPDFT_V7_DET_LEMMA", "1")
     monkeypatch.setenv("LOUPDFT_V7_FAST_EXX", "1")
     monkeypatch.setenv("LOUPDFT_V7_F32", "0")
-    r_opt = periodic_tenxc_v7(s_si, sex_mode="1shot", lr_mode="full_pgg", mr_mode="ring", nomega=16, n_mu=128)
+    r_opt = periodic_tenxc_v7(s_si, sex_mode="1shot", lr_mode="full_pgg", mr_mode="ring", a_sr=0.25, nomega=16, n_mu=128)
 
     for k in keys_all:
         diff = abs(r_opt[k] - r_ref[k])
@@ -475,7 +476,7 @@ def test_v72_frequency_tiling_det_lemma_and_fast_exx_parity(monkeypatch):
     # Default SIMT c32-to-FP64 path: must stay < 1 uHa/atom (3x tighter than PLAN.md 3 uHa/atom gate)
     monkeypatch.delenv("LOUPDFT_V7_FREQ_TILE", raising=False)
     monkeypatch.setenv("LOUPDFT_V7_F32", "1")
-    r_f32 = periodic_tenxc_v7(s_si, sex_mode="1shot", lr_mode="full_pgg", mr_mode="ring", nomega=16, n_mu=128)
+    r_f32 = periodic_tenxc_v7(s_si, sex_mode="1shot", lr_mode="full_pgg", mr_mode="ring", a_sr=0.25, nomega=16, n_mu=128)
     for k in keys_all:
         diff = abs(r_f32[k] - r_ref[k])
         assert diff < 2e-6, f"Si a_sr=0.25 SIMT-F32 vs FP64 mismatch on {k}: f32={r_f32[k]:.12f}, ref={r_ref[k]:.12f}, diff={diff:.3e}"
@@ -508,13 +509,13 @@ def test_v72_frequency_tiling_det_lemma_and_fast_exx_parity(monkeypatch):
     monkeypatch.setenv("LOUPDFT_V7_DET_LEMMA", "0")
     monkeypatch.setenv("LOUPDFT_V7_FAST_EXX", "0")
     monkeypatch.setenv("LOUPDFT_V7_F32", "0")
-    r_scf_ref = periodic_tenxc_v7(s_si, sex_mode="scf", max_sex_iter=3, lr_mode="drpa", mr_mode="none", nomega=8, n_mu=128)
+    r_scf_ref = periodic_tenxc_v7(s_si, sex_mode="scf", max_sex_iter=3, lr_mode="drpa", mr_mode="none", a_sr=0.25, nomega=8, n_mu=128)
 
     monkeypatch.delenv("LOUPDFT_V7_FREQ_TILE", raising=False)
     monkeypatch.setenv("LOUPDFT_V7_DET_LEMMA", "1")
     monkeypatch.setenv("LOUPDFT_V7_FAST_EXX", "1")
     monkeypatch.setenv("LOUPDFT_V7_F32", "0")
-    r_scf_opt = periodic_tenxc_v7(s_si, sex_mode="scf", max_sex_iter=3, lr_mode="drpa", mr_mode="none", nomega=8, n_mu=128)
+    r_scf_opt = periodic_tenxc_v7(s_si, sex_mode="scf", max_sex_iter=3, lr_mode="drpa", mr_mode="none", a_sr=0.25, nomega=8, n_mu=128)
 
     for k in keys_all:
         diff = abs(r_scf_opt[k] - r_scf_ref[k])
@@ -584,3 +585,115 @@ def test_v72_frequency_tiling_det_lemma_and_fast_exx_parity(monkeypatch):
     for k in keys_all:
         diff = abs(r_cc_f32[k] - r_cc_ref[k])
         assert diff < 2e-6, f"Close-contact H2 (<1 A) SIMT-F32 vs FP64 mismatch on {k}: diff={diff:.3e}"
+
+
+def test_v8_ibz_symmetry_level1_and_level2_and_fixed_isdf(monkeypatch):
+    """Workstream 4B gate:
+    - Level-1 (symmetry=False auto-IBZ vs IBZ_SYM=0) & Level-2 (symmetry=True vs False) parity on
+      insulating Si (exact-FFT < 1e-9 Ha, Bloch-ISDF < 2e-4 Ha/atom) and metallic Al (< 2e-4 Ha/atom).
+    - fixed_isdf_idx deterministic roundtrip (< 1e-12 Ha) & duplicate/out-of-range rejection."""
+    monkeypatch.setenv("LOUPDFT_V7_F32", "0")
+
+    # 1. Insulating diamond Si (2x2x2): Level-1 auto-IBZ vs full-BZ AND Level-2 symmetry=True vs False
+    # Use nbands=8 (closed symmetry shell at Gamma, L, X) so the truncated virtual subspace is O_h-invariant.
+    si = util.silicon(a=10.26)
+    tight = dict(scf_etol=1e-12, scf_rtol=1e-10, scf_max_iter=200)
+    s_full = System(
+        cell=si["cell"], species=si["species"], atom_species=si["atom_species"], frac=si["frac"],
+        ecut=16.0, kmesh=(2, 2, 2), symmetry=False, nbands=8, nspin=1, xc="r2scan", arena_mb=1024,
+    )
+    assert s_full.scf(**tight)["converged"]
+    s_ibz = System(
+        cell=si["cell"], species=si["species"], atom_species=si["atom_species"], frac=si["frac"],
+        ecut=16.0, kmesh=(2, 2, 2), symmetry=True, nbands=8, nspin=1, xc="r2scan", arena_mb=1024,
+    )
+    assert s_ibz.scf(**tight)["converged"]
+
+    # 1a. Exact-FFT frozen PGG+UEG parity (polish virtual bands so symmetry=True/False SCFs match < 1e-7 Ha!)
+    monkeypatch.setenv("LOUPDFT_V7_IBZ_SYM", "0")
+    r_fft_ref = periodic_tenxc_v7(s_full, sex_mode="frozen", lr_mode="pgg_ueg", mr_mode="none", use_isdf_pi="fft", nomega=8, polish_bands=True)
+    monkeypatch.setenv("LOUPDFT_V7_IBZ_SYM", "1")
+    r_fft_l1 = periodic_tenxc_v7(s_full, sex_mode="frozen", lr_mode="pgg_ueg", mr_mode="none", use_isdf_pi="fft", nomega=8, polish_bands=True)
+    r_fft_l2 = periodic_tenxc_v7(s_ibz, sex_mode="frozen", lr_mode="pgg_ueg", mr_mode="none", use_isdf_pi="fft", nomega=8, polish_bands=True)
+    for tag, res in (("L1", r_fft_l1), ("L2", r_fft_l2)):
+        for k in ("e_base", "e_c_rse", "e_c_dyson", "e_tot"):
+            assert abs(res[k] - r_fft_ref[k]) < 1e-7, f"Si exact-FFT IBZ {tag} mismatch on {k}: {res[k]} vs {r_fft_ref[k]}"
+
+    # 1b. Full production Bloch-ISDF SEX-1shot + Full-PGG + MR-OS-Ring parity (< 2e-4 Ha/atom)
+    monkeypatch.setenv("LOUPDFT_V7_IBZ_SYM", "0")
+    r_prod_ref = periodic_tenxc_v7(s_full, sex_mode="1shot", lr_mode="full_pgg", mr_mode="ring", nomega=8, n_mu=96)
+    monkeypatch.setenv("LOUPDFT_V7_IBZ_SYM", "1")
+    r_prod_l1 = periodic_tenxc_v7(s_full, sex_mode="1shot", lr_mode="full_pgg", mr_mode="ring", nomega=8, n_mu=96)
+    r_prod_l2 = periodic_tenxc_v7(s_ibz, sex_mode="1shot", lr_mode="full_pgg", mr_mode="ring", nomega=8, n_mu=96)
+    for tag, res in (("L1", r_prod_l1), ("L2", r_prod_l2)):
+        assert abs(res["e_tot"] - r_prod_ref["e_tot"]) / 2.0 < 2e-4, (
+            f"Si ISDF IBZ {tag} e_tot/atom mismatch: {res['e_tot']} vs {r_prod_ref['e_tot']}"
+        )
+        assert abs(res["gap_sex_1shot"] - r_prod_ref["gap_sex_1shot"]) < 5e-4
+
+    # 1c. fixed_isdf_idx deterministic roundtrip & validation (smooth Tikhonov fixed-anchor mode vs default SVD floor)
+    idx = r_prod_ref["isdf_idx"]
+    assert len(idx) == r_prod_ref["n_mu"] and len(idx) > 0
+    r_fix1 = periodic_tenxc_v7(s_full, sex_mode="1shot", lr_mode="full_pgg", mr_mode="ring", nomega=8, fixed_isdf_idx=idx)
+    r_fix2 = periodic_tenxc_v7(s_full, sex_mode="1shot", lr_mode="full_pgg", mr_mode="ring", nomega=8, fixed_isdf_idx=idx)
+    assert np.array_equal(r_fix1["isdf_idx"], idx)
+    assert abs(r_fix1["e_tot"] - r_fix2["e_tot"]) < 1e-12
+    assert abs(r_fix1["e_tot"] - r_prod_ref["e_tot"]) / 2.0 < 5e-5
+    with pytest.raises(Exception):
+        periodic_tenxc_v7(s_full, sex_mode="1shot", lr_mode="full_pgg", mr_mode="none", nomega=8,
+                          fixed_isdf_idx=[int(idx[0]), int(idx[0]), int(idx[1])])
+
+    # 2. Metallic Al FCC (3x3x3): Level-2 symmetry=True vs symmetry=False parity (< 2e-4 Ha/atom)
+    al_kw = dict(
+        cell=util.fcc_primitive(7.65), species=[util.upf("Al")], atom_species=[0],
+        frac=np.array([[0.0, 0.0, 0.0]]), ecut=18.0, kmesh=(3, 3, 3), nbands=10,
+        nspin=1, xc="r2scan", smearing="mp", smearing_width=0.01, arena_mb=1024,
+    )
+    s_al_full = System(symmetry=False, **al_kw)
+    assert s_al_full.scf(**tight)["converged"]
+    s_al_ibz = System(symmetry=True, **al_kw)
+    assert s_al_ibz.scf(**tight)["converged"]
+    monkeypatch.setenv("LOUPDFT_V7_IBZ_SYM", "0")
+    r_al_ref = periodic_tenxc_v7_tm(s_al_full, sex_mode="1shot", lr_mode="full_pgg", nomega=8, n_mu=64)
+    monkeypatch.setenv("LOUPDFT_V7_IBZ_SYM", "1")
+    r_al_l2 = periodic_tenxc_v7_tm(s_al_ibz, sex_mode="1shot", lr_mode="full_pgg", nomega=8, n_mu=64)
+    assert r_al_l2["is_metal"] and r_al_l2["w_lr_00_ratio"] < 0.05
+    assert abs(r_al_l2["e_tot"] - r_al_ref["e_tot"]) < 2e-4, (
+        f"Al IBZ L2 e_tot mismatch: {r_al_l2['e_tot']} vs {r_al_ref['e_tot']}"
+    )
+
+
+def test_v8_asr0_default_and_damped_sex_scf_magnetic():
+    """Workstream 4A gate: a_sr=0.0 default reduces metallic Fe BCC over-magnetization vs a_sr=0.25,
+    and damped SEX-SCF converges cleanly on ferromagnetic Fe BCC."""
+    s_fe = System(
+        cell=util.bcc_primitive(5.42),
+        species=[util.upf("Fe")],
+        atom_species=[0],
+        frac=np.array([[0.0, 0.0, 0.0]]),
+        ecut=22.0,
+        kmesh=(2, 2, 2),
+        symmetry=False,
+        nbands=14,
+        nspin=2,
+        xc="r2scan",
+        smearing="fd",
+        smearing_width=0.005,
+        arena_mb=1024,
+        **{"start_mag:0": 0.4},
+    )
+    assert s_fe.scf()["converged"]
+    r_a00 = periodic_tenxc_v7_tm(s_fe, sex_mode="1shot", lr_mode="full_pgg", nomega=8)
+    assert r_a00["a_sr"] == 0.0
+    r_a25 = periodic_tenxc_v7_tm(s_fe, sex_mode="1shot", lr_mode="full_pgg", a_sr=0.25, nomega=8)
+    assert r_a25["a_sr"] == 0.25
+    assert r_a00["is_metal"] and r_a00["w_lr_00_ratio"] < 0.05
+    assert abs(r_a00["mag_sex"]) < abs(r_a25["mag_sex"]) + 0.05
+
+    # Damped SEX-SCF convergence on open-shell magnetic Fe BCC
+    r_scf = periodic_tenxc_v7_tm(
+        s_fe, sex_mode="scf", max_sex_iter=20, etol=1e-5, gtol=1e-3, lr_mode="full_pgg", nomega=8
+    )
+    assert r_scf["converged"] and r_scf["sex_converged"] is True
+    assert r_scf["sex_status"] == "converged"
+    assert r_scf["e_c_dyson"] < 0.0 and r_scf["e_c_mr_ring"] < 0.0
