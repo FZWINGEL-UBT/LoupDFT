@@ -35,7 +35,8 @@ int heevd(int n, std::complex<double>* a, double* w);
 // or multi-threaded LAPACK for batch == 1 and n >= 256). Returns -1 if no host LAPACK library is available,
 // 0 on success, or the first nonzero LAPACK info.
 int syevd_batch(int n, int batch, double* a, std::int64_t stride_a, double* w, std::int64_t stride_w);
-int ssyevd_batch(int n, int batch, float* a, std::int64_t stride_a, float* w, std::int64_t stride_w);
+int ssyevd_batch(int n, int batch, float* a, std::int64_t stride_a, float* w, std::int64_t stride_w,
+                 bool need_vecs = true);
 int heevd_batch(int n, int batch, std::complex<double>* a, std::int64_t stride_a, double* w, std::int64_t stride_w);
 // Cholesky factor R (A = R^H R) into the upper triangle of a (lower triangle untouched).
 int potrf(int n, std::complex<double>* a);

@@ -79,20 +79,20 @@ __device__ inline int fit_row(const int* index, int pair) {
 // u[m + ns (p + pb n)] = B_p(m, n) from the packed lower triangle (column n: rows n .. ns-1 contiguous). One block
 // per 32 x 32 tile (m0 >= n0) and p: the lower part is read and written column by column, the mirrored part
 // written from the shared tile, so every global access runs along a contiguous index.
-template <class T>
-__global__ void unpack_tiles(const double* __restrict__ b, i64 np, int ns, int pb, int ntile, T* __restrict__ u,
+template <class T, class B = double>
+__global__ void unpack_tiles(const B* __restrict__ b, i64 np, int ns, int pb, int ntile, T* __restrict__ u,
                              const int* __restrict__ index) {
-  __shared__ double tile[32][33];
+  __shared__ B tile[32][33];
   const int tm = blockIdx.x % ntile, tn = blockIdx.x / ntile;
   if (tm < tn) return;
   const int p = blockIdx.y, m0 = 32 * tm, n0 = 32 * tn, tx = threadIdx.x;
-  const double* bp = b + static_cast<i64>(p) * np;
+  const B* bp = b + static_cast<i64>(p) * np;
   for (int j = threadIdx.y; j < 32; j += 8) {
     const int n = n0 + j, m = m0 + tx;
     if (m < ns && n < ns && m >= n) {
       const int pair = pair_index(m, n, ns);
       const int row = fit_row(index, pair);
-      const double v = row < 0 ? 0.0 : bp[row];
+      const B v = row < 0 ? B(0) : bp[row];
       tile[j][tx] = v;
       u[m + static_cast<i64>(ns) * (p + static_cast<i64>(pb) * n)] = static_cast<T>(v);
     }
@@ -105,10 +105,10 @@ __global__ void unpack_tiles(const double* __restrict__ b, i64 np, int ns, int p
   }
 }
 
-template <class T>
-void unpack_launch(Device& dev, const double* b, i64 np, int ns, int pb, T* u, const int* index = nullptr) {
+template <class T, class B = double>
+void unpack_launch(Device& dev, const B* b, i64 np, int ns, int pb, T* u, const int* index = nullptr) {
   const int nt = (ns + 31) / 32;
-  unpack_tiles<T><<<dim3(nt * nt, pb), dim3(32, 8), 0, dev.stream()>>>(b, np, ns, pb, nt, u, index);
+  unpack_tiles<T, B><<<dim3(nt * nt, pb), dim3(32, 8), 0, dev.stream()>>>(b, np, ns, pb, nt, u, index);
   LDFT_CUDA(gpuGetLastError());
 }
 

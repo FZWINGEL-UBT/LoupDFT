@@ -71,7 +71,28 @@ class Device {
   void keep_fft_plan(const FftPlanKey& key, FftPlan plan) noexcept;
   int cached_fft_plans() const;
 
-  Arena& arena() { return arena_; }
+  Arena& arena() { return arena_override_ ? *arena_override_ : arena_; }
+  Arena& base_arena() { return arena_; }
+
+  // Temporarily redirect dev.arena() scratch allocations to an external Arena (e.g., a post-SCF correlation arena
+  // allocated after fit_x is freed while read-only persistent tensors stay in base_arena()).
+  class ScopedArenaOverride {
+   public:
+    ScopedArenaOverride(Device& dev, Arena& tmp) : dev_(dev), prev_(dev.arena_override_) {
+      tmp.set_stream(dev.stream());
+      dev_.arena_override_ = &tmp;
+    }
+    ~ScopedArenaOverride() {
+      dev_.sync();
+      dev_.arena_override_ = prev_;
+    }
+    ScopedArenaOverride(const ScopedArenaOverride&) = delete;
+    ScopedArenaOverride& operator=(const ScopedArenaOverride&) = delete;
+
+   private:
+    Device& dev_;
+    Arena* prev_;
+  };
   GpuStream stream() const { return stream_; }
   GpuBlasHandle blas() const { return blas_; }
   // cuSOLVER handle (CUDA) or rocBLAS handle for rocSOLVER (HIP); used by numerics/dense_solver_*.cu only
@@ -171,6 +192,7 @@ class Device {
   void recycle();  // the state of a new device (pool reuse)
   static void destroy_fft_plan(FftPlan& p) noexcept;
   Arena arena_;
+  Arena* arena_override_ = nullptr;
   mutable std::mutex fft_lock_;
   std::vector<std::pair<FftPlanKey, FftPlan>> fft_plans_;  // oldest first
   std::size_t fft_own_bytes_ = 0;                          // their own work areas

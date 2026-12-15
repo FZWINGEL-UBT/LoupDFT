@@ -89,6 +89,9 @@ void GtoDf::unpack(int p0, int pb, double* u) const {
 }
 
 void GtoDf::unpack(int p0, int pb, float* u) const {
+  if (b_f32_)
+    return unpack_launch<float, float>(dev_, b_f32_ + static_cast<i64>(p0) * npair_, npair_, orb_.nsph, pb, u,
+                                       row_index_);
   if (p0 < nd_ || !stage_[0]) return unpack_launch(dev_, bcol(p0), npair_, orb_.nsph, pb, u, row_index_);
   const double* st = stage_block(p0, pb);
   unpack_launch(dev_, st, npair_, orb_.nsph, pb, u, row_index_);
@@ -837,7 +840,10 @@ GtoDf::~GtoDf() {
     if (ev_copy_[i]) gpuEventDestroy(static_cast<gpuEvent_t>(ev_copy_[i]));
     if (ev_used_[i]) gpuEventDestroy(static_cast<gpuEvent_t>(ev_used_[i]));
   }
-  if (bh_) gpuFreeHost(bh_);
+  if (bh_) {
+    if (bh_pinned_) gpuFreeHost(bh_);
+    else delete[] bh_;
+  }
   if (by_host_ && by_) gpuFreeHost(by_);
   for (void* e : pev_)
     if (e) gpuEventDestroy(static_cast<gpuEvent_t>(e));
@@ -851,7 +857,13 @@ void GtoDf::cartesian_blocks(const char* what, i64 workspace, F&& fn) {
   const int nco = orb_.ncart;
   const std::size_t room = ar.capacity() - ar.used();
   const double per_c = 8.0 * (i64(nco) * nco + workspace) + sizeof(Triple) * static_cast<double>(pairs_.size());
+  int min_shell_c = 1;
+  for (const auto& sh : aux_h_.shells) min_shell_c = std::max(min_shell_c, ncart(sh.l));
   int cmax = static_cast<int>(std::min<double>(4096.0, std::max(1.0, 0.45 * room / per_c)));
+  if (cmax < min_shell_c) {
+    // Allow up to 78% of free arena so high-L aux shells (e.g. g-shells on C72) fit cleanly without OOM.
+    cmax = static_cast<int>(std::min<double>(4096.0, std::max(1.0, 0.78 * room / per_c)));
+  }
   if (const char* e = std::getenv("LOUPDFT_GTO_RAW_CMAX")) cmax = std::max(1, std::min(cmax, std::atoi(e)));  // tests
   double* x = ar.alloc<double>(static_cast<i64>(nco) * nco * cmax);
   double* scr = workspace ? ar.alloc<double>(workspace * cmax) : nullptr;
@@ -915,18 +927,39 @@ void GtoDf::build(const double* w, int naux_eff) {
   pblk_ = static_cast<int>(std::max<double>(1.0, std::min<double>(nau, ubytes / (8.0 * nn))));
   const i64 np = npair_;
   if (direct_) nd_ = 0;
-  if (!direct_ && !b_ && !bh_) {
-    // device columns: all, or the requested number rounded down to whole unpack blocks
-    nd_ = ndev_req_ < 0 || ndev_req_ >= nau ? nau : std::max(0, ndev_req_ / pblk_ * pblk_);
-    if (nd_ > 0) b_ = ar.alloc<double>(np * nd_);
+  if (!direct_ && !b_ && !b_f32_ && !bh_) {
+    // Optional mixed-precision resident storage for spectrally compressed fits (LOUPDFT_GTO_STORE_B_F32=1):
+    // keep an FP32 copy of B resident on GPU (halving VRAM and doubling unpack bandwidth during FP32 SCF)
+    // while storing exact FP64 B in pinned host RAM (bh_, streamed overlapped during final FP64 SCF polish).
+    const char* sf = std::getenv("LOUPDFT_GTO_STORE_B_F32");
+    const bool store_f32 = (sf && sf[0] == '1' && nau < nau_raw && ndev_req_ != 0);
+    if (store_f32) {
+      nd_ = 0;
+      b_f32_ = ar.alloc<float>(np * nau);
+    } else {
+      // device columns: all, or the requested number rounded down to whole unpack blocks
+      nd_ = ndev_req_ < 0 || ndev_req_ >= nau ? nau : std::max(0, ndev_req_ / pblk_ * pblk_);
+      if (nd_ > 0) b_ = ar.alloc<double>(np * nd_);
+    }
     if (!rows.empty()) row_index_ = ar.alloc_zero<int>(npair());
     if (nd_ < nau) {
-      void* hp = nullptr;
-      const std::size_t hb = static_cast<std::size_t>(np) * (nau - nd_) * sizeof(double);
-      if (gpuMallocHost(&hp, hb) != gpuSuccess || !hp)
-        throw std::runtime_error("gto: cannot pin " + std::to_string(hb / 1073741824.0) +
-                                 " GiB of host memory for B (split / host mode)");
-      bh_ = static_cast<double*>(hp);
+      const std::size_t h_elems = static_cast<std::size_t>(np) * (nau - nd_);
+      if (store_f32) {
+        // Pageable host backup for single final FP64 SCF polish avoids 1.5-4.0 s Linux gpuMallocHost pinning.
+        bh_ = new (std::nothrow) double[h_elems];
+        if (!bh_)
+          throw std::runtime_error("gto: cannot allocate " + std::to_string((h_elems * sizeof(double)) / 1073741824.0) +
+                                   " GiB of host memory for FP64 B backup");
+        bh_pinned_ = false;
+      } else {
+        void* hp = nullptr;
+        const std::size_t hb = h_elems * sizeof(double);
+        if (gpuMallocHost(&hp, hb) != gpuSuccess || !hp)
+          throw std::runtime_error("gto: cannot pin " + std::to_string(hb / 1073741824.0) +
+                                   " GiB of host memory for B (split / host mode)");
+        bh_ = static_cast<double*>(hp);
+        bh_pinned_ = true;
+      }
       // two staging blocks and the copy stream (LOUPDFT_GTO_STAGE=0: the GPU reads the host part directly)
       const char* se = std::getenv("LOUPDFT_GTO_STAGE");
       if (!se || std::atoi(se) != 0) {
@@ -974,7 +1007,7 @@ void GtoDf::build(const double* w, int naux_eff) {
       const std::size_t room_p = ar.capacity() - ar.used();
       const i64 col_b = std::max<i64>(np * static_cast<i64>(sizeof(double)), 1LL);
       const int k_buf = static_cast<int>(
-          std::min<i64>({static_cast<i64>(nau_raw), 256LL, static_cast<i64>((room_p * 30 / 100) / col_b)}));
+          std::min<i64>({static_cast<i64>(nau_raw), 512LL, static_cast<i64>((room_p * 30 / 100) / col_b)}));
       if (k_buf >= 32) {
         double* bp_buf = ar.alloc<double>(np * k_buf);
         int acc_p0 = 0, acc_cols = 0;
@@ -1090,8 +1123,8 @@ void GtoDf::build(const double* w, int naux_eff) {
       const std::size_t room_b = ar.capacity() - ar.used();
       // Keep >= 55% of free GPU arena available for Ozaki INT8 gemm_f64 workspace.
       const i64 max_kb = std::max<i64>(
-          16, static_cast<i64>(0.12 * static_cast<double>(room_b) / std::max<double>(8.0 * static_cast<double>(nau), 1.0)));
-      const int kb = static_cast<int>(std::min<i64>({static_cast<i64>(buf_cols), 4096LL, max_kb, pin_doubles}));
+          16, static_cast<i64>(0.25 * static_cast<double>(room_b) / std::max<double>(8.0 * static_cast<double>(nau), 1.0)));
+      const int kb = static_cast<int>(std::min<i64>({static_cast<i64>(buf_cols), 16384LL, max_kb, pin_doubles}));
       const bool can_pipe =
           (h_pin_raw != nullptr) && (kb == buf_cols) && (np > 1) && (pin_doubles >= 2 * (static_cast<i64>(kb) + nh));
 
@@ -1186,6 +1219,17 @@ void GtoDf::build(const double* w, int naux_eff) {
                 *dst = overwrite ? tt[i] : (*dst + tt[i]);
               });
             }
+            if (b_f32_) {
+              float* bf = b_f32_ + r0;
+              const double* tt = d_out_s[s];
+              const i64 ld_b = np;
+              const bool overwrite = first_flush;
+              parallel_for(dev_, m * nau, [bf, tt, m, ld_b, overwrite] __device__(i64 i) {
+                const i64 r = i % m, q = i / m;
+                float* dst = bf + q * ld_b + r;
+                *dst = overwrite ? static_cast<float>(tt[i]) : static_cast<float>(static_cast<double>(*dst) + tt[i]);
+              });
+            }
             LDFT_CUDA(gpuEventRecord(ev_gemm[s], dev_.stream()));
             LDFT_CUDA(gpuStreamWaitEvent(cs, ev_gemm[s], 0));
             LDFT_CUDA(gpuMemcpyAsync(h_out_s[s], d_out_s[s] + static_cast<i64>(nd_) * m,
@@ -1231,6 +1275,17 @@ void GtoDf::build(const double* w, int naux_eff) {
             const i64 r = i % m, q = i / m;
             double* dst = bd + q * ld_b + r;
             *dst = overwrite ? tt[i] : (*dst + tt[i]);
+          });
+        }
+        if (b_f32_) {
+          float* bf = b_f32_ + r0;
+          const double* tt = d_out;
+          const i64 ld_b = np;
+          const bool overwrite = first_flush;
+          parallel_for(dev_, m * nau, [bf, tt, m, ld_b, overwrite] __device__(i64 i) {
+            const i64 r = i % m, q = i / m;
+            float* dst = bf + q * ld_b + r;
+            *dst = overwrite ? static_cast<float>(tt[i]) : static_cast<float>(static_cast<double>(*dst) + tt[i]);
           });
         }
         dev_.download(h_pin, d_out + static_cast<i64>(nd_) * m, static_cast<std::size_t>(m) * nh * sizeof(double));
@@ -1470,11 +1525,16 @@ void GtoDf::coulomb(const double* d, double* j) {
 
 void GtoDf::exchange(const double* x, const double* y, int ncol, double* k) {
   if (direct_) return direct_exchange(x, 1, y, ncol, k, true);
-  if (k_single_) return exchange_single(x, y, ncol, k, false);
+  if (k_single_) {
+    const char* tf = std::getenv("LOUPDFT_GTO_K_TF32");
+    return exchange_single(x, y, ncol, k, tf && tf[0] == '1');
+  }
   ArenaScope sc(dev_.arena());
   auto& ar = dev_.arena();
   const int ns = orb_.nsph, nau = naux_eff_;
   const i64 ub = static_cast<i64>(ns) * pblk_;  // rows of one unpacked block: (m, p)
+  const bool sym_tri = (x == y && ns > 512);
+  double* k_acc = sym_tri ? ar.alloc_zero<double>(static_cast<i64>(ns) * ns) : nullptr;
   double* u = ar.alloc<double>(ub * ns);
   const i64 room = static_cast<i64>(ar.capacity() - ar.used()) / 8 - 1024;
   const int cc = static_cast<int>(std::min<i64>(ncol, std::max<i64>(1, room / (4 * ub))));  // half: gemm_f64 work
@@ -1489,8 +1549,28 @@ void GtoDf::exchange(const double* x, const double* y, int ncol, double* k) {
       // (B X)[m + p nao, i]; as an nao x (pb nc) matrix its columns are (p, i)
       gemm(dev_, 'N', 'N', rows, nc, ns, 1.0, u, rows, x + static_cast<i64>(i0) * ns, ns, 0.0, bx, rows);
       if (y != x) gemm(dev_, 'N', 'N', rows, nc, ns, 1.0, u, rows, y + static_cast<i64>(i0) * ns, ns, 0.0, by, rows);
-      gemm(dev_, 'N', 'T', ns, ns, pb * nc, 1.0, bx, ns, by, ns, 1.0, k, ns);
+      if (sym_tri) {
+        // Symmetric K[X, X]: accumulate lower triangle only via 384-col strips (~1.9x fewer Ozaki FLOPs).
+        constexpr int kPanel = 384;
+        for (int j = 0; j < ns;) {
+          const int rj = ns - j;
+          const int wj = (rj > kPanel + 64) ? kPanel : rj;
+          gemm(dev_, 'N', 'T', rj, wj, pb * nc, 1.0, bx + j, ns, bx + j, ns, 1.0,
+               k_acc + static_cast<i64>(j) * (ns + 1), ns);
+          j += wj;
+        }
+      } else {
+        gemm(dev_, 'N', 'T', ns, ns, pb * nc, 1.0, bx, ns, by, ns, 1.0, k, ns);
+      }
     }
+  }
+  if (sym_tri) {
+    const i64 n64 = ns;
+    parallel_for(dev_, n64 * n64, [=] __device__(i64 idx) {
+      const i64 r = idx % n64, c = idx / n64;
+      const i64 lo = (r >= c) ? (r + c * n64) : (c + r * n64);
+      k[idx] += k_acc[lo];
+    });
   }
 }
 
@@ -1557,6 +1637,72 @@ void GtoDf::mo_ov_tensor_f32(const double* co, int nocc, const double* cv, int n
       // its strided P x a output slice, avoiding both temporary z and a scattered transpose.
       gemm_batched(dev_, 'T', 'N', pb, nvirt, ns, 1.0f, bx, ns, rows, cvf, ns, 0, 0.0f,
                    bia + p0 + stride * i0, nau, stride, nc);
+    }
+  }
+}
+
+void GtoDf::mo_ov_tensor_f32_to_host(const double* co, int nocc, const double* cv, int nvirt, float* h_bia) const {
+  LDFT_REQUIRE(!direct_, "gto: mo_ov_tensor_f32_to_host requires stored B (not direct mode)");
+  if (nocc <= 0 || nvirt <= 0) return;
+  ArenaScope sc(dev_.arena());
+  auto& ar = dev_.arena();
+  const int ns = orb_.nsph, nau = naux_eff_;
+  const i64 ub = static_cast<i64>(ns) * pblk_;
+  const i64 nov = static_cast<i64>(nocc) * nvirt;
+  float* u = ar.alloc<float>(ub * ns);
+  float* cof = ar.alloc<float>(static_cast<i64>(ns) * nocc);
+  float* cvf = ar.alloc<float>(static_cast<i64>(ns) * nvirt);
+  parallel_for(dev_, static_cast<i64>(ns) * nocc, [=] __device__(i64 i) { cof[i] = static_cast<float>(co[i]); });
+  parallel_for(dev_, static_cast<i64>(ns) * nvirt, [=] __device__(i64 i) { cvf[i] = static_cast<float>(cv[i]); });
+
+  const std::size_t free_f = (ar.capacity() > ar.used()) ? ((ar.capacity() - ar.used()) / sizeof(float)) : 0;
+  // Reserve enough for bx (all nocc cols at once when possible) and a <=256 MiB output slab.
+  const std::size_t slab_cap_f = std::min<std::size_t>(std::size_t(64) << 20, free_f / 2);
+  int p_slab = static_cast<int>(std::max<std::size_t>(1, slab_cap_f / std::max<std::size_t>(static_cast<std::size_t>(nov), 1)));
+  if (p_slab >= pblk_) p_slab = (p_slab / pblk_) * pblk_;
+  p_slab = std::clamp(p_slab, 1, nau);
+  const int pb_step = std::min(pblk_, p_slab);
+  float* d_slab = ar.alloc<float>(static_cast<i64>(p_slab) * nov);
+  const i64 room = static_cast<i64>((ar.capacity() - ar.used()) / sizeof(float)) - 1024;
+  const int cc = static_cast<int>(std::min<i64>(nocc, std::max<i64>(1, room / std::max<i64>(static_cast<i64>(ns) * pb_step, 1))));
+  float* bx = ar.alloc<float>(static_cast<i64>(ns) * pb_step * cc);
+
+  void* hp = nullptr;
+  const std::size_t slab_bytes = static_cast<std::size_t>(p_slab) * static_cast<std::size_t>(nov) * sizeof(float);
+  std::vector<float> h_vec;
+  float* h_slab = nullptr;
+  if (gpuMallocHost(&hp, slab_bytes) == gpuSuccess && hp) {
+    h_slab = static_cast<float*>(hp);
+  } else {
+    h_vec.resize(static_cast<std::size_t>(p_slab) * static_cast<std::size_t>(nov));
+    h_slab = h_vec.data();
+  }
+  struct PinSlabGuard {
+    void* p;
+    ~PinSlabGuard() {
+      if (p) gpuFreeHost(p);
+    }
+  } pin_guard{hp};
+
+  for (int ps0 = 0; ps0 < nau; ps0 += p_slab) {
+    const int ps_cur = std::min(p_slab, nau - ps0);
+    const i64 slab_stride = static_cast<i64>(ps_cur) * nvirt;
+    for (int p0 = ps0; p0 < ps0 + ps_cur; p0 += pb_step) {
+      const int pb = std::min(pb_step, ps0 + ps_cur - p0);
+      const int rows = ns * pb;
+      const float* uu = ublock32(p0, pb, u);
+      for (int i0 = 0; i0 < nocc; i0 += cc) {
+        const int nc = std::min(cc, nocc - i0);
+        gemm_batched(dev_, 'N', 'N', rows, nc, ns, 1.0f, uu, rows, 0, cof + static_cast<i64>(i0) * ns, ns, 0, 0.0f, bx,
+                     rows, 0, 1);
+        gemm_batched(dev_, 'T', 'N', pb, nvirt, ns, 1.0f, bx, ns, rows, cvf, ns, 0, 0.0f,
+                     d_slab + (p0 - ps0) + slab_stride * i0, ps_cur, slab_stride, nc);
+      }
+    }
+    dev_.download(h_slab, d_slab, static_cast<std::size_t>(ps_cur) * static_cast<std::size_t>(nov) * sizeof(float));
+#pragma omp parallel for schedule(static)
+    for (i64 ia = 0; ia < nov; ++ia) {
+      std::memcpy(h_bia + ps0 + ia * nau, h_slab + ia * ps_cur, static_cast<std::size_t>(ps_cur) * sizeof(float));
     }
   }
 }

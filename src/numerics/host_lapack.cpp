@@ -195,33 +195,39 @@ int run_syevd_seq_batch(const Api<I>& api, int n, int batch, double* a, std::int
 }
 
 template <class I>
-int run_ssyevd(const Api<I>& api, int n, float* a, float* w) {
-  const I nn = n, lwork = 1 + 6 * static_cast<I>(n) + 2 * static_cast<I>(n) * n, liwork = 3 + 5 * static_cast<I>(n);
+int run_ssyevd(const Api<I>& api, int n, float* a, float* w, bool need_vecs = true) {
+  const char* jobz = need_vecs ? "V" : "N";
+  const I nn = n;
+  const I lwork = need_vecs ? (1 + 6 * static_cast<I>(n) + 2 * static_cast<I>(n) * n) : (1 + 2 * static_cast<I>(n));
+  const I liwork = need_vecs ? (3 + 5 * static_cast<I>(n)) : 1;
   I info = 0;
-  if (n <= 2048) {
+  if (!need_vecs || n <= 2048) {
     thread_local std::vector<float> work;
     thread_local std::vector<I> iwork;
-    work.resize(lwork);
-    iwork.resize(liwork);
-    api.ssyevd("V", "U", &nn, a, &nn, w, work.data(), &lwork, iwork.data(), &liwork, &info, 1, 1);
+    work.resize(static_cast<std::size_t>(lwork));
+    iwork.resize(static_cast<std::size_t>(liwork));
+    api.ssyevd(jobz, "U", &nn, a, &nn, w, work.data(), &lwork, iwork.data(), &liwork, &info, 1, 1);
   } else {
     std::vector<float> work(static_cast<std::size_t>(lwork));
     std::vector<I> iwork(static_cast<std::size_t>(liwork));
-    api.ssyevd("V", "U", &nn, a, &nn, w, work.data(), &lwork, iwork.data(), &liwork, &info, 1, 1);
+    api.ssyevd(jobz, "U", &nn, a, &nn, w, work.data(), &lwork, iwork.data(), &liwork, &info, 1, 1);
   }
   return static_cast<int>(info);
 }
 
 template <class I>
 int run_ssyevd_seq_batch(const Api<I>& api, int n, int batch, float* a, std::int64_t stride_a, float* w,
-                         std::int64_t stride_w) {
-  const I nn = n, lwork = 1 + 6 * static_cast<I>(n) + 2 * static_cast<I>(n) * n, liwork = 3 + 5 * static_cast<I>(n);
+                         std::int64_t stride_w, bool need_vecs = true) {
+  const char* jobz = need_vecs ? "V" : "N";
+  const I nn = n;
+  const I lwork = need_vecs ? (1 + 6 * static_cast<I>(n) + 2 * static_cast<I>(n) * n) : (1 + 2 * static_cast<I>(n));
+  const I liwork = need_vecs ? (3 + 5 * static_cast<I>(n)) : 1;
   std::vector<float> work(static_cast<std::size_t>(lwork));
   std::vector<I> iwork(static_cast<std::size_t>(liwork));
   int first_err = 0;
   for (int b = 0; b < batch; ++b) {
     I info = 0;
-    api.ssyevd("V", "U", &nn, a + b * stride_a, &nn, w + b * stride_w, work.data(), &lwork, iwork.data(), &liwork,
+    api.ssyevd(jobz, "U", &nn, a + b * stride_a, &nn, w + b * stride_w, work.data(), &lwork, iwork.data(), &liwork,
                &info, 1, 1);
     if (info != 0 && first_err == 0) first_err = static_cast<int>(info);
   }
@@ -408,15 +414,18 @@ int syevd_batch(int n, int batch, double* a, std::int64_t stride_a, double* w, s
   return first_err.load();
 }
 
-int ssyevd_batch(int n, int batch, float* a, std::int64_t stride_a, float* w, std::int64_t stride_w) {
+int ssyevd_batch(int n, int batch, float* a, std::int64_t stride_a, float* w, std::int64_t stride_w,
+                 bool need_vecs) {
   if (n <= 0 || batch <= 0) return 0;
   State& s = ready();
   if (!s.handle) return -1;
   if (s.ilp64 ? !s.ilp.ssyevd : !s.lp.ssyevd) return -1;
-  if (batch == 1 || (n >= 1536 && batch <= 8)) {
+  // For eigenvalues-only (!need_vecs), scratch is O(n) (~20 KB), so parallel OpenMP across all
+  // batch > 1 matrices scales cleanly across 32-64 CPU cores with zero RAM blowup.
+  if (batch == 1 || (need_vecs && n >= 1536 && batch <= 8)) {
     int want = s.threads;
 #if defined(_OPENMP)
-    if (n >= 256) want = std::max(want, std::min(16, omp_get_max_threads()));
+    if (n >= 256) want = std::max(want, std::min(32, omp_get_max_threads()));
 #endif
     int prev = -1;
     if (s.threads_local) prev = s.threads_local(want);
@@ -424,8 +433,8 @@ int ssyevd_batch(int n, int batch, float* a, std::int64_t stride_a, float* w, st
       prev = s.threads_get();
       if (prev != want) s.threads_set(want);
     }
-    const int first_err = s.ilp64 ? run_ssyevd_seq_batch(s.ilp, n, batch, a, stride_a, w, stride_w)
-                                  : run_ssyevd_seq_batch(s.lp, n, batch, a, stride_a, w, stride_w);
+    const int first_err = s.ilp64 ? run_ssyevd_seq_batch(s.ilp, n, batch, a, stride_a, w, stride_w, need_vecs)
+                                  : run_ssyevd_seq_batch(s.lp, n, batch, a, stride_a, w, stride_w, need_vecs);
     if (prev >= 1) {
       if (s.threads_local) s.threads_local(prev);
       else if (s.threads_set && prev != want) s.threads_set(prev);
@@ -442,7 +451,7 @@ int ssyevd_batch(int n, int batch, float* a, std::int64_t stride_a, float* w, st
   int per_task = 1;
 #if defined(_OPENMP)
   if (s.threads_local && n >= 256) {
-    const int max_t = std::min(16, std::max(1, omp_get_max_threads()));
+    const int max_t = std::min(need_vecs ? 16 : 32, std::max(1, omp_get_max_threads()));
     per_task = std::max(1, max_t / std::min(batch, max_t));
   }
 #endif
@@ -453,8 +462,8 @@ int ssyevd_batch(int n, int batch, float* a, std::int64_t stride_a, float* w, st
   for (int b = 0; b < batch; ++b) {
     int prev_loc = -1;
     if (s.threads_local) prev_loc = s.threads_local(per_task);
-    const int info = s.ilp64 ? run_ssyevd(s.ilp, n, a + b * stride_a, w + b * stride_w)
-                             : run_ssyevd(s.lp, n, a + b * stride_a, w + b * stride_w);
+    const int info = s.ilp64 ? run_ssyevd(s.ilp, n, a + b * stride_a, w + b * stride_w, need_vecs)
+                             : run_ssyevd(s.lp, n, a + b * stride_a, w + b * stride_w, need_vecs);
     if (prev_loc >= 1 && s.threads_local) s.threads_local(prev_loc);
     if (info != 0) {
       int exp = 0;

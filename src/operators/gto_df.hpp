@@ -149,6 +149,9 @@ class GtoDf {
   void mo_ov_tensor(const double* co, int nocc, const double* cv, int nvirt, double* bia) const;
   // Same MO-pair tensor with FP32 products and storage.
   void mo_ov_tensor_f32(const double* co, int nocc, const double* cv, int nvirt, float* bia) const;
+  // Single-unpack FP32 MO-pair tensor written into host memory (naux x (nocc * nvirt) col-major) using bounded
+  // GPU slab scratch (<=256 MiB): eliminates repeated B_j unpacks and skinny-N GEMMs in tiled post-SCF RI.
+  void mo_ov_tensor_f32_to_host(const double* co, int nocc, const double* cv, int nvirt, float* h_bia) const;
   // The auxiliary metric in spherical functions (naux_raw x naux_raw, row-major), on the host.
   bool metric(double* out, double* w = nullptr, double lindep = 0);
   bool build_cholesky(double* out, double lindep);
@@ -213,11 +216,13 @@ class GtoDf {
   int npair() const { return nao() * (nao() + 1) / 2; }
   std::size_t stored_fit_bytes() const {
     if (direct_) return 0;
-    return sizeof(double) * npair_ * naux() + (row_index_ ? sizeof(int) * npair() : 0);
+    const std::size_t elem = b_f32_ ? sizeof(float) : sizeof(double);
+    return elem * npair_ * naux() + (row_index_ ? sizeof(int) * npair() : 0);
   }
   // exchange() in single precision (unpacked blocks, products and per-block sums in FP32, summed in FP64):
   // about 1e-7 relative, for early SCF cycles
   void set_exchange_single(bool on) { k_single_ = on; }
+  void release_b32_cache() const noexcept { b32_.release(); }
   void exchange_single(const double* x, const double* y, int ncol, double* k, bool tf32);
   // For a single SCF change use B(Y + x/2) as the right factor instead of B Y.
   void exchange_right_single(const double* x, int nset, double* k, bool delta, bool tf32);
@@ -298,8 +303,10 @@ class GtoDf {
   double* rys_ = nullptr;
   int ndev_req_ = -1;      // set_b_device_cols
   int nd_ = 0;             // auxiliary columns of B on the device (b_), the rest in bh_
-  double* bh_ = nullptr;   // pinned host part: npair x (naux - nd_)
+  double* bh_ = nullptr;   // host part: npair x (naux - nd_) (pinned in split mode, pageable in store_f32)
+  bool bh_pinned_ = true;  // true iff bh_ was allocated with gpuMallocHost
   double* b_ = nullptr;    // packed: npair x naux (device part: npair x nd_)
+  float* b_f32_ = nullptr; // optional device-resident FP32 copy (npair x naux) paired with FP64 pinned bh_
   double* bcol(int p) const { return p < nd_ ? b_ + static_cast<i64>(p) * npair_ : bh_ + static_cast<i64>(p - nd_) * npair_; }
   // Host columns p0 .. p0 + pb - 1 (one unpack block, p0 >= nd_) staged on the device: returns the staged copy
   // (the main stream waits for its copy) and prefetches the next host block; release_block after the last use
