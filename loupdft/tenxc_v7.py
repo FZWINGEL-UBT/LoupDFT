@@ -123,6 +123,35 @@ def _bind_v7_api(c_lib):
             ],
             ci,
         ),
+        "ldft_gto_v7_nmr_response_ex": (
+            [
+                vp, dp, ci, ci, dp, ci, dp, dp, dp, dp, dp, dp, dp, ci, dp, dp, ci,
+                cd, cd, cd, cd, ci, cd, ci, ci, ci, ci, ci,
+                dp, dp, dp, dp, dp, dp, dp, dp, dp, dp,
+            ],
+            ci,
+        ),
+        "ldft_gto_v7_pgg_grad_rks": (
+            [
+                vp, dp, ci, dp, ci, ip, dp, ci, dp, ip, ip, dp, cd, ci, cd, dp, dp, dp,
+            ],
+            ci,
+        ),
+        "ldft_gto_v7_pgg_nmr_rks": (
+            [
+                vp, dp, ci, dp, dp, dp, ci, cd, ci, cd, ci, dp, dp, dp,
+            ],
+            ci,
+        ),
+        "ldft_gto_thc_v7_response_rks": (
+            [
+                vp, vp, dp, ci, ci, dp, ci, dp, dp, dp, dp, dp, dp, ci, dp, dp, ci,
+                cd, cd, cd, cd, ci, cd, ci, ci, ci, ci, ci,
+                ip, dp, ci, dp, ip,
+                dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp, dp,
+            ],
+            ci,
+        ),
     }
 
     for name, (argtypes, restype) in required_sigs.items():
@@ -684,6 +713,7 @@ class TenXCV7:
         single_switch: float | None = 1e-4,
         use_thc: str | bool = "auto",
         unrestricted: bool | None = None,
+        for_response: bool = False,
     ):
         self.mol = mol
         self.a_sr = float(a_sr)
@@ -719,6 +749,7 @@ class TenXCV7:
         self.single_switch = None if single_switch is None else float(single_switch)
         self.use_thc = _resolve_use_thc(use_thc)
         self.unrestricted = (mol.spin != 0) if unrestricted is None else bool(unrestricted)
+        self.for_response = bool(for_response)
 
         self.auxmol_j = None
         self.auxmol_x = None
@@ -728,6 +759,7 @@ class TenXCV7:
         self.grids = None
         self._coarse_grids = None
         self._on_grid = None
+        self._dyson_grids = None
         self._dyson_pts: np.ndarray | None = None
         self._hcore: np.ndarray | None = None
         self._ovlp: np.ndarray | None = None
@@ -975,8 +1007,8 @@ class TenXCV7:
         if want_resp:
             nbuf_b = aux_j * nocc_act * nvirt_act * 8
             giao_peak_b = 2 * cubic_j + u_bytes + (256 << 20)
-            # v7_nmr_response_rks holds up to 32*nbuf (b0/b1/gam0/gam1 + split-complex Part B) + ~24*ne2
-            nmr_peak_b = 34 * nbuf_b + 24 * ne2_b + (256 << 20)
+            # Streamed v7_nmr_response_rks holds at most 19*nbuf (8 top-level + 11 Part B) + ~24*ne2
+            nmr_peak_b = 21 * nbuf_b + 24 * ne2_b + (256 << 20)
             resp_raw = max(giao_peak_b, nmr_peak_b)
             if room_b > 0:
                 resp_cap = max(giao_peak_b, int(0.80 * room_b) - col * aux_j - w_bytes - (256 << 20))
@@ -1045,26 +1077,10 @@ class TenXCV7:
         user_unpack = os.environ.get("LOUPDFT_GTO_UNPACK_MB")
         free_b, _, room_b = _gpu_room_bytes(-1)
 
-        if use_response:
-            unpack_mb = int(float(user_unpack)) if user_unpack else (128 if n <= 150 else 256)
-            self._unpack_x_mb = max(16, unpack_mb)
-            env_x = {} if user_unpack else {"LOUPDFT_GTO_UNPACK_MB": str(self._unpack_x_mb)}
-            with _scoped_env(env_x):
-                self.fit_x = DensityFit(
-                    self.mol,
-                    self.auxmol_x,
-                    fit_method="dense",
-                    omega=self.omega_x,
-                    grid_gib=0.0,
-                    compress=self.lr_compress,
-                    _require_stored=True,
-                )
-            self._fit_x_arena_bytes = 0
-            self._fit_x_response_ready = True
-            return
-
         if user_unpack:
             unpack_x_mb = int(float(user_unpack))
+        elif use_response:
+            unpack_x_mb = 128 if n <= 150 else 256
         else:
             unpack_x_mb = 256 if (n >= 500 and (room_b >= (8 << 30) or free_b >= (8 << 30))) else 128
         self._unpack_x_mb = max(16, unpack_x_mb)
@@ -1089,8 +1105,10 @@ class TenXCV7:
         max_aux_ncart = (max_aux_l + 1) * (max_aux_l + 2) // 2
         build_scr = max(192 << 20, 3 * 8 * (ncart * ncart + col // 8) * max_aux_ncart + (128 << 20))
         k_scr = u_bytes + min(256 << 20, 16 * n * pblk_x * occ) + (128 << 20)
+        # Tightly size response scratch (k_right + giao_jk + k_sym) instead of reserving all free VRAM.
+        resp_scr = (2 * cubic + u_bytes + (256 << 20)) if use_response else 0
         stage_bytes = 2 * col * pblk_x
-        work_x = w_bytes + by_bytes + max(build_scr, k_scr) + 16 * n * n + (64 << 20)
+        work_x = w_bytes + by_bytes + max(build_scr, k_scr, resp_scr) + 16 * n * n + (64 << 20)
         b_eff = col * naux_eff_x
 
         env_x: dict[str, str] = {}
@@ -1143,7 +1161,7 @@ class TenXCV7:
                 _require_stored=True,
             )
         self._fit_x_arena_bytes = int(arena_gib_x * _GIB)
-        self._fit_x_response_ready = False
+        self._fit_x_response_ready = bool(use_response)
 
     def _ensure_fit_x(self, *, for_response: bool = True) -> None:
         """Lazily (re)build `fit_x` (and ensure response headroom on `fit_j` when needed for grad/NMR)."""
@@ -1200,10 +1218,14 @@ class TenXCV7:
             and self._scf_grids.weights.size >= 40000
         ):
             self._coarse_grids = _build_pyscf_grids(self.mol, self.coarse_grid_level)
-        self._dyson_pts = _build_becke_grid(self.mol, self.dyson_grid_level)
+        self._dyson_grids = _build_pyscf_grids(self.mol, self.dyson_grid_level)
+        pts_d = np.empty((self._dyson_grids.weights.size, 4), dtype=np.float64)
+        pts_d[:, :3] = self._dyson_grids.coords
+        pts_d[:, 3] = self._dyson_grids.weights
+        self._dyson_pts = np.ascontiguousarray(pts_d, dtype=np.float64)
 
-        self._build_fit_j()
-        self._build_fit_x(for_response=False)
+        self._build_fit_j(for_response=self.for_response)
+        self._build_fit_x(for_response=self.for_response)
         self._on_grid = None
         self._use_grid(self._coarse_grids or self._scf_grids)
 
@@ -1957,7 +1979,7 @@ class TenXCV7:
         if self.fit_j is None:
             self.build()
         elif self.fit_x is None:
-            self._ensure_fit_x(for_response=False)
+            self._ensure_fit_x(for_response=self.for_response)
         t0 = time.perf_counter()
         if not self.unrestricted:
             e_scf, e_xc, eps, c, conv, n_iter = self._run_scf_rks(dm0=dm0)
@@ -1991,14 +2013,15 @@ class TenXCV7:
         if self.fit_j is None:
             self.build()
         elif self.fit_x is None:
-            self._ensure_fit_x(for_response=False)
+            self._ensure_fit_x(for_response=self.for_response)
         self.used_thc = False
         t_scf0 = time.perf_counter()
         if not self.unrestricted:
             e_scf, e_xc, eps, c, conv, n_iter = self._run_scf_rks(dm0=dm0)
             t_scf = time.perf_counter() - t_scf0
-            # Reclaim fit_x VRAM immediately after SCF; v7 post-SCF correlation uses ONLY fit_j.
-            self._release_fit_x(drain_pool=True)
+            # Reclaim fit_x VRAM immediately after SCF for energy-only work; keep resident when for_response=True.
+            if not self.for_response:
+                self._release_fit_x(drain_pool=True)
 
             nocc = self.mol.nelectron // 2
             ncore = num_core_orbitals(self.mol) if self.frozen_core else 0
@@ -2070,8 +2093,9 @@ class TenXCV7:
         else:
             e_scf, e_xc, (eps_a, eps_b), (ca, cb), conv, n_iter = self._run_scf_uks(dm0=dm0)
             t_scf = time.perf_counter() - t_scf0
-            # Reclaim fit_x VRAM immediately after SCF; v7 post-SCF correlation uses ONLY fit_j.
-            self._release_fit_x(drain_pool=True)
+            # Reclaim fit_x VRAM immediately after SCF for energy-only work; keep resident when for_response=True.
+            if not self.for_response:
+                self._release_fit_x(drain_pool=True)
 
             na, nb = self.mol.nelec
             ncore_base = num_core_orbitals(self.mol) if self.frozen_core else 0
@@ -2191,18 +2215,27 @@ class TenXCV7:
 
     def giao_shielding(self, **kwargs):
         """Native GPU GIAO NMR shielding tensors (natm, 3, 3) ppm for TenXC v7."""
+        if self.mo_coeff is None:
+            self.for_response = True
+            self.run_scf_only()
         from .tenxc_v7_nmr import giao_shielding
 
         return giao_shielding(self, **kwargs)
 
     def nuc_grad_scf(self, **kwargs) -> np.ndarray:
         """Tier-1 exact analytic GPU nuclear gradient (natm, 3) Ha/Bohr of TenXC v7 GKS-SCF energy."""
+        if self.mo_coeff is None:
+            self.for_response = True
+            self.run_scf_only()
         from .tenxc_v7_grad import nuc_grad_scf
 
         return nuc_grad_scf(self, **kwargs)
 
     def nuc_grad(self, *, correlated: bool = True, **kwargs):
         """Native GPU analytic nuclear gradient (natm, 3) Ha/Bohr of TenXC v7 (Tier-1 SCF or Tier-2 correlated)."""
+        if self.mo_coeff is None:
+            self.for_response = True
+            self.run_scf_only()
         if not correlated:
             return self.nuc_grad_scf(**kwargs)
         from .tenxc_v7_grad import nuc_grad_correlated

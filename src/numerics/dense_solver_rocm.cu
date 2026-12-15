@@ -179,6 +179,15 @@ int potrf_real(Device& dev, double* a, int n) {
   return static_cast<int>(h);
 }
 
+void potrs_right_real(Device& dev, const double* u, int n, int m, double* b) {
+  if (n <= 0 || m <= 0) return;
+  const double one = 1.0;
+  LDFT_LIB("rocBLAS", rocblas_dtrsm(dev.blas(), rocblas_side_right, rocblas_fill_upper, rocblas_operation_none,
+                                    rocblas_diagonal_non_unit, m, n, &one, u, n, b, m));
+  LDFT_LIB("rocBLAS", rocblas_dtrsm(dev.blas(), rocblas_side_right, rocblas_fill_upper, rocblas_operation_transpose,
+                                    rocblas_diagonal_non_unit, m, n, &one, u, n, b, m));
+}
+
 int cholesky_upper_inv_real(Device& dev, double* a, int n) {
   if (n <= 0) return 0;
   ArenaScope scope(dev.arena());

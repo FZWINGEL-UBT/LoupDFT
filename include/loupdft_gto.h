@@ -638,6 +638,38 @@ int ldft_gto_v7_nmr_response(ldft_gto* g, const double* co_full, int nocc_full, 
                              int include_dyson, int include_mros, int need_mag, int ozaki_slices, double* p0_oo,
                              double* p0_vv, double* gam0, double* p1_oo, double* p1_vv, double* gam1, double* m_v_lo,
                              double* m_v_hi, double* out_e);
+/* Extended TenXC v7 analytic response returning optional m_k_aux = dE_dyson/dK_aux (naux x naux symmetric). */
+int ldft_gto_v7_nmr_response_ex(ldft_gto* g, const double* co_full, int nocc_full, int ncore, const double* cv,
+                                int nvirt, const double* eo_act, const double* ev, const double* b0_ia,
+                                const double* b1_ia, const double* f1_oo_act, const double* f1_vv, const double* points,
+                                int npoints, const double* omegas, const double* weights, int nomega, double omega_lo,
+                                double omega_hi, double c_mr_os, double sigma2, int fxc_mode, double pgg_rho_cut,
+                                int ralda_mode, int include_dyson, int include_mros, int need_mag, int ozaki_slices,
+                                double* p0_oo, double* p0_vv, double* gam0, double* p1_oo, double* p1_vv, double* gam1,
+                                double* m_v_lo, double* m_v_hi, double* m_k_aux, double* out_e);
+/* Exact analytic orbital and explicit nuclear derivatives of Tr[G_K @ F_x^PGG(R, C_o)] (RKS Iso-PGG / Full-PGG). */
+int ldft_gto_v7_pgg_grad_rks(ldft_gto* g, const double* co_full, int nocc_full, const double* points, int npoints,
+                             const int* owner, const double* vol, int natm, const double* atoms, const int* ao_atom,
+                             const int* aux_atom, const double* radii_a, double omega_lo, int fxc_mode,
+                             double pgg_rho_cut, const double* g_k_aux, double* v_pgg_ao, double* grad_atoms);
+/* Exact gauge-invariant GIAO 0th- and 1st-order magnetic orbital derivatives of Tr[G_K @ F_x^PGG(B, C_o)] (RKS). */
+int ldft_gto_v7_pgg_nmr_rks(ldft_gto* g, const double* co_full, int nocc_full, const double* c1_o,
+                            const double* ao_centers, const double* points, int npoints, double omega_lo, int fxc_mode,
+                            double pgg_rho_cut, int current_mgga, const double* g_k_aux, double* v_pgg_0,
+                            double* v_pgg_1);
+/* Strict O(N^3)-time, O(N^2)-VRAM AO-LS-THC TenXC v7 analytic nuclear-gradient & GIAO NMR response (RKS). */
+int ldft_gto_thc_v7_response_rks(ldft_gto* g, ldft_gto_thc* thc, const double* co_full, int nocc_full, int ncore,
+                                 const double* cv, int nvirt, const double* eo_act, const double* ev,
+                                 const double* c1_full, const double* f1_oo_act, const double* f1_vv,
+                                 const double* points, int npoints, const double* omegas, const double* weights,
+                                 int nomega, double omega_lo, double omega_hi, double c_mr_os, double sigma2,
+                                 int fxc_mode, double pgg_rho_cut, int ralda_mode, int include_dyson, int include_mros,
+                                 int need_mag, int ozaki_slices, const int* thc_owner, const double* thc_vol, int natm,
+                                 const double* atoms, const int* ao_atom, double* p0_oo, double* p0_vv, double* l0_ai,
+                                 double* l0_ic, double* x_oo_act, double* y_ov, double* y_vv, double* p1_oo,
+                                 double* p1_vv, double* l1_ai, double* l1_ic, double* m_v_lo, double* m_v_hi,
+                                 double* m_k_aux, double* l_j_aux, double* grad_df_ao, double* grad_df_aux,
+                                 double* grad_thc_atoms, double* out_e);
 
 #ifdef __cplusplus
 }

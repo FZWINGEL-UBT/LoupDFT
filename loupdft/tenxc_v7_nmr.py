@@ -23,6 +23,9 @@ Theory and references:
   - Dobson current-dependent meta-GGA (c-mGGA) paramagnetic current response:
     J. F. Dobson, J. Chem. Phys. 98, 8870 (1993);
     J. E. Bates & F. Furche, J. Chem. Phys. 137, 164105 (2012).
+  - AO-LS-THC O(N^3) / O(N^2)-VRAM factorization and smooth pullback:
+    R. M. Parrish, E. G. Hohenstein, T. J. Martinez & C. D. Sherrill, J. Chem. Phys. 137, 224106 (2012);
+    C. Song & T. J. Martinez, J. Chem. Phys. 147, 161723 (2017).
 """
 
 from __future__ import annotations
@@ -34,7 +37,7 @@ import time
 import numpy as np
 
 from ._lib import lib as _raw_lib
-from .gto import DensityFit, _opt_ptr, _ptr
+from .gto import DensityFit, ThcFit, _opt_ptr, _ptr
 from .molecular_nmr import ALPHA, _atom_terms, _cphf_refined, _field_integrals, _pcg
 from .tenxc import imaginary_freq_quadrature, num_core_orbitals
 from .tenxc_nmr import _build_b0_b1, _giao_k_sym, _k_anti, _k_sym
@@ -214,15 +217,18 @@ def _v7_nmr_response_rks(
     sigma2: float = 4.0,
     fxc_mode: int = 0,
     pgg_rho_cut: float = 1e-6,
-    ralda_mode: int = 0,
+    ralda_mode: int = 2,
     include_dyson: bool = True,
     include_mros: bool = True,
     need_mag: bool = True,
     ozaki_slices: int = 0,
     return_mv: bool = False,
+    return_mk: bool = False,
 ):
-    """Call native GPU ldft_gto_v7_nmr_response on fit_j (single J-metric pass)."""
+    """Call native GPU ldft_gto_v7_nmr_response(_ex) on fit_j (single J-metric pass)."""
     c_lib = _bind_v7_nmr_api(_raw_lib())
+    fn_ex = getattr(c_lib, "ldft_gto_v7_nmr_response_ex", None)
+    use_ex = (fn_ex is not None) and (return_mk or ralda_mode == 2)
     co_f = np.asfortranarray(co_full, dtype=np.float64)
     cv_f = np.asfortranarray(cv, dtype=np.float64)
     nocc_full = int(co_f.shape[1])
@@ -251,9 +257,10 @@ def _v7_nmr_response_rks(
     gam1 = np.zeros((3, naux, noc, nv), dtype=np.float64) if need_mag else None
     m_v_lo = np.zeros((naux, naux), dtype=np.float64) if return_mv else None
     m_v_hi = np.zeros((naux, naux), dtype=np.float64) if return_mv else None
+    m_k_aux = np.zeros((naux, naux), dtype=np.float64) if return_mk else None
     out_e = np.zeros(4, dtype=np.float64)
 
-    rc = c_lib.ldft_gto_v7_nmr_response(
+    args = [
         fit_j._h,
         _opt_ptr(co_f),
         nocc_full,
@@ -290,12 +297,199 @@ def _v7_nmr_response_rks(
         _opt_ptr(gam1),
         _opt_ptr(m_v_lo),
         _opt_ptr(m_v_hi),
-        _ptr(out_e),
-    )
-    _check_v7(rc, c_lib, "ldft_gto_v7_nmr_response")
+    ]
+    if use_ex:
+        args.append(_opt_ptr(m_k_aux))
+        args.append(_ptr(out_e))
+        rc = fn_ex(*args)
+        _check_v7(rc, c_lib, "ldft_gto_v7_nmr_response_ex")
+    else:
+        args.append(_ptr(out_e))
+        rc = c_lib.ldft_gto_v7_nmr_response(*args)
+        _check_v7(rc, c_lib, "ldft_gto_v7_nmr_response")
+    if return_mv and return_mk:
+        return p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, m_v_lo, m_v_hi, m_k_aux, out_e
     if return_mv:
         return p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, m_v_lo, m_v_hi, out_e
+    if return_mk:
+        return p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, m_k_aux, out_e
     return p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, out_e
+
+
+def _thc_v7_response_nmr_rks(
+    fit_j: DensityFit,
+    thc_j: ThcFit,
+    co_full: np.ndarray,
+    ncore: int,
+    cv: np.ndarray,
+    eo_act: np.ndarray,
+    ev: np.ndarray,
+    c1_full: np.ndarray,
+    f1_oo_act: np.ndarray,
+    f1_vv: np.ndarray,
+    points: np.ndarray | None,
+    omegas: np.ndarray | None,
+    weights: np.ndarray | None,
+    *,
+    omega_lo: float = 0.45,
+    omega_hi: float = 2.60,
+    c_mr_os: float = 0.65,
+    sigma2: float = 4.0,
+    fxc_mode: int = 0,
+    pgg_rho_cut: float = 1e-6,
+    ralda_mode: int = 2,
+    include_dyson: bool = True,
+    include_mros: bool = True,
+    ozaki_slices: int = 0,
+    return_mk: bool = False,
+):
+    """Strict O(N^3)-time, O(N^2)-VRAM Theorem-3 AO-LS-THC TenXC v7 GIAO NMR pullback."""
+    c_lib = _bind_v7_api(_raw_lib())
+    fn = getattr(c_lib, "ldft_gto_thc_v7_response_rks", None)
+    if fn is None:
+        raise NotImplementedError(
+            "ldft_gto_thc_v7_response_rks is not compiled in this libloupdft.so; rebuild with THC v7 response support"
+        )
+    co_f = np.asfortranarray(co_full, dtype=np.float64)
+    cv_f = np.asfortranarray(cv, dtype=np.float64)
+    nocc_full = int(co_f.shape[1])
+    ncore = int(ncore)
+    noc = nocc_full - ncore
+    nv = int(cv_f.shape[1])
+    naux = int(fit_j.naux)
+
+    eo = np.ascontiguousarray(eo_act, dtype=np.float64)
+    ev_c = np.ascontiguousarray(ev, dtype=np.float64)
+    # Pack 3 consecutive col-major (nao, nao) blocks as C-order (3, nao, nao) transposed per slice
+    c1_cm = np.ascontiguousarray(np.asarray(c1_full, dtype=np.float64).transpose(0, 2, 1))
+    f1o_c = np.ascontiguousarray(f1_oo_act, dtype=np.float64)
+    f1v_c = np.ascontiguousarray(f1_vv, dtype=np.float64)
+    pts_c = None if points is None else np.ascontiguousarray(points, dtype=np.float64)
+    npoints = 0 if pts_c is None else int(pts_c.shape[0])
+    om_c = None if omegas is None else np.ascontiguousarray(omegas, dtype=np.float64)
+    wt_c = None if weights is None else np.ascontiguousarray(weights, dtype=np.float64)
+    nomega = 0 if om_c is None else int(om_c.size)
+
+    p0_oo = np.zeros((noc, noc), dtype=np.float64)
+    p0_vv = np.zeros((nv, nv), dtype=np.float64)
+    l0_ai = np.zeros((nv, nocc_full), dtype=np.float64)
+    l0_ic = np.zeros((noc, ncore), dtype=np.float64) if ncore > 0 else None
+    p1_oo = np.zeros((3, noc, noc), dtype=np.float64)
+    p1_vv = np.zeros((3, nv, nv), dtype=np.float64)
+    l1_ai = np.zeros((3, nv, nocc_full), dtype=np.float64)
+    l1_ic = np.zeros((3, noc, ncore), dtype=np.float64) if ncore > 0 else None
+    m_k_aux = np.zeros((naux, naux), dtype=np.float64) if return_mk else None
+    out_e = np.zeros(4, dtype=np.float64)
+
+    rc = fn(
+        fit_j._h,
+        thc_j._require_handle(),
+        _opt_ptr(co_f),
+        nocc_full,
+        ncore,
+        _opt_ptr(cv_f),
+        nv,
+        _opt_ptr(eo),
+        _opt_ptr(ev_c),
+        _opt_ptr(c1_cm),
+        _opt_ptr(f1o_c),
+        _opt_ptr(f1v_c),
+        _opt_ptr(pts_c),
+        npoints,
+        _opt_ptr(om_c),
+        _opt_ptr(wt_c),
+        nomega,
+        float(omega_lo),
+        float(omega_hi),
+        float(c_mr_os),
+        float(sigma2),
+        int(fxc_mode),
+        float(pgg_rho_cut),
+        int(ralda_mode),
+        1 if include_dyson else 0,
+        1 if include_mros else 0,
+        1,  # need_mag = 1
+        int(ozaki_slices),
+        None,
+        None,
+        0,
+        None,
+        None,
+        _opt_ptr(p0_oo),
+        _opt_ptr(p0_vv),
+        _opt_ptr(l0_ai),
+        _opt_ptr(l0_ic),
+        None,
+        None,
+        None,
+        _opt_ptr(p1_oo),
+        _opt_ptr(p1_vv),
+        _opt_ptr(l1_ai),
+        _opt_ptr(l1_ic),
+        None,
+        None,
+        _opt_ptr(m_k_aux),
+        None,
+        None,
+        None,
+        None,
+        _ptr(out_e),
+    )
+    _check_v7(rc, c_lib, "ldft_gto_thc_v7_response_rks")
+    if l0_ic is None:
+        l0_ic = np.zeros((noc, 0), dtype=np.float64)
+        l1_ic = np.zeros((3, noc, 0), dtype=np.float64)
+    return p0_oo, p0_vv, p1_oo, p1_vv, l0_ai, l1_ai, l0_ic, l1_ic, m_k_aux, out_e
+
+
+def _v7_pgg_nmr_rks(
+    fit_j: DensityFit,
+    co_full: np.ndarray,
+    c1_o: np.ndarray,
+    ao_centers: np.ndarray,
+    points: np.ndarray,
+    *,
+    omega_lo: float,
+    fxc_mode: int,
+    pgg_rho_cut: float,
+    current_mgga: bool,
+    g_k_aux: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact gauge-invariant GPU GIAO 0th- and 1st-order magnetic orbital derivatives of Tr[G_K F_x^PGG]."""
+    c_lib = _bind_v7_api(_raw_lib())
+    fn = getattr(c_lib, "ldft_gto_v7_pgg_nmr_rks", None)
+    if fn is None:
+        raise NotImplementedError(
+            "ldft_gto_v7_pgg_nmr_rks is not compiled in this libloupdft.so; rebuild with PGG NMR support"
+        )
+    co_f = np.asfortranarray(co_full, dtype=np.float64)
+    nao, nocc_full = int(co_f.shape[0]), int(co_f.shape[1])
+    # Pack 3 consecutive col-major (nao, nocc_full) slices as C-order (3, nocc_full, nao)
+    c1_cm = np.ascontiguousarray(np.asarray(c1_o, dtype=np.float64).transpose(0, 2, 1))
+    ao_r = np.ascontiguousarray(ao_centers, dtype=np.float64)
+    pts_c = np.ascontiguousarray(points, dtype=np.float64)
+    gk = np.ascontiguousarray(0.5 * (g_k_aux + g_k_aux.T), dtype=np.float64)
+
+    v0 = np.zeros((nao, nocc_full), dtype=np.float64, order="F")
+    v1_cm = np.zeros((3, nocc_full, nao), dtype=np.float64)
+    rc = fn(
+        fit_j._h,
+        _opt_ptr(co_f),
+        nocc_full,
+        _opt_ptr(c1_cm),
+        _opt_ptr(ao_r),
+        _opt_ptr(pts_c),
+        int(pts_c.shape[0]),
+        float(omega_lo),
+        int(fxc_mode),
+        float(pgg_rho_cut),
+        1 if current_mgga else 0,
+        _opt_ptr(gk),
+        _opt_ptr(v0),
+        _opt_ptr(v1_cm),
+    )
+    _check_v7(rc, c_lib, "ldft_gto_v7_pgg_nmr_rks")
+    return np.ascontiguousarray(v0), np.ascontiguousarray(v1_cm.transpose(0, 2, 1))
 
 
 def _one_electron_giao_fields(mol, fit_j: DensityFit):
@@ -381,7 +575,12 @@ def giao_shielding(
     include_dyson: bool = True,
     include_mros: bool = True,
     current_mgga: bool = False,
-    ralda_mode: int = 0,
+    ralda_mode: int = 2,
+    include_pgg_deriv: bool | None = None,
+    include_quad_deriv: bool | None = None,
+    use_thc: bool = False,
+    thc_grid_level: int | None = None,
+    thc_tikhonov: float = 1e-10,
     tol: float = 1e-9,
     max_cycle: int = 80,
     return_parts: bool = False,
@@ -391,7 +590,7 @@ def giao_shielding(
     Parameters
     ----------
     tx : TenXCV7
-        Converged closed-shell TenXCV7 instance (after ``tx.kernel()``).
+        Converged closed-shell TenXCV7 instance (after ``tx.kernel()`` or ``tx.run_scf_only()``).
     correlated : bool
         If True (default), include full post-SCF TenXC v7 correlation response (LR-ph-Dyson + MR,OS-MP2)
         plus real and magnetic Z-vector orbital relaxation. If False, return the GKS v7 shielding only.
@@ -400,10 +599,27 @@ def giao_shielding(
     include_mros : bool
         Include 28-node sigma^2-Laplace MR,OS-MP2 = c_mr_os * [OS(omega_hi) - OS(omega_lo)] response.
     current_mgga : bool
-        Include Dobson c-mGGA paramagnetic current response in both CPHF and correlated magnetic Z-vector.
+        Include Dobson c-mGGA paramagnetic current response in CPHF, PGG kernel response, and magnetic Z-vector.
     ralda_mode : int
-        0 = K_+ = L_K L_K^T analytic N_lam=0 Daleckii-Krein (default, matches loup_parquet_nmr.py);
-        1 = exact unfloored neutral-X Gauss-Legendre lambda in [0, 1] (zero raw-K floor).
+        2 = unified C^inf shifted-SiLU smooth-X spectral response matching energy's dyson_f_scalar identically
+            (default, includes exact magnetic/density PGG kernel & quadrature endpoint derivatives);
+        0 = legacy v7.1 K_+ = L_K L_K^T analytic N_lam=0 Daleckii-Krein control;
+        1 = legacy unfloored neutral-X Gauss-Legendre lambda in [0, 1] control (zero raw-K floor).
+    include_pgg_deriv : bool | None
+        Include exact GIAO magnetic/density PGG kernel derivative d^2 K_aux / (dB dm) via GPU pgg_nmr_rks.
+        Defaults to True for ralda_mode == 2 and False for legacy ralda_mode in (0, 1).
+    include_quad_deriv : bool | None
+        Include exact adaptive frequency-quadrature endpoint derivatives (a_min, a_max).
+        Defaults to True for ralda_mode == 2 and False for legacy ralda_mode in (0, 1).
+    use_thc : bool
+        If True, evaluate the post-SCF correlated NMR response via the smooth C^inf AO-LS-THC
+        pullback (Theorem 3, Song & Martinez, J. Chem. Phys. 147, 161723 (2017)), avoiding
+        O(N_aux * N_occ * N_vir) magnetic 3-index storage.
+    thc_grid_level : int | None
+        AO-LS-THC quadrature grid level (0..3). Defaults to 3 (tight-core NMR grid) when None
+        so pcSseg-n NMR basis functions achieve <= 0.02 ppm parity vs dense RI.
+    thc_tikhonov : float
+        Tikhonov ridge for AO-LS-THC overlap solve (default 1e-10).
     tol : float
         Relative residual tolerance for CPHF and Z-vector PCG solvers (default 1e-9).
     max_cycle : int
@@ -640,43 +856,236 @@ def giao_shielding(
     c1_act = c1[:, :, ncore:nocc]
     c1_v = c1[:, :, nocc:]
 
-    # ---- Step 2: ONE fit_j B0/B1 pass + ONE fused GPU v7 response pass + ONE gamma_lagrangian_nmr pass ----
-    b0_j, b1_j = _build_b0_b1(fit_j, Co_act, Cv, c1_act, c1_v)
-    dmin = max(1e-4, float(ev.min() - eo_act.max()))
-    dmax = max(dmin + 1.0, float(ev.max() - eo_act.min()))
+    # ---- Step 2: Correlated GPU v7 response (exact dense RI or O(N^3)/O(N^2)-VRAM AO-LS-THC pullback) ----
+    raw_dmin = float(ev.min() - eo_act.max())
+    raw_dmax = float(ev.max() - eo_act.min())
+    dmin = max(1e-4, raw_dmin)
+    dmax = max(dmin + 1.0, raw_dmax)
     omegas, weights = imaginary_freq_quadrature(tx.nomega, dmin, dmax)
     nmr_ozaki = int(tx.ozaki_slices) if int(tx.ozaki_slices) >= 2 else 0
+    want_pgg = (int(ralda_mode) == 2) if include_pgg_deriv is None else bool(include_pgg_deriv)
+    want_quad = (int(ralda_mode) == 2) if include_quad_deriv is None else bool(include_quad_deriv)
+    do_pgg_deriv = want_pgg and do_dyson and int(tx.fxc_mode) in (0, 1) and nocc >= 2
+    do_mros_ring = do_mros and (mr_mode == "ring")
 
-    p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, out_e = _v7_nmr_response_rks(
-        fit_j,
-        Co,
-        ncore,
-        Cv,
-        eo_act,
-        ev,
-        b0_j,
-        b1_j,
-        f1_oo_act,
-        f1_vv,
-        tx._dyson_pts,
-        omegas,
-        weights,
-        omega_lo=float(tx.omega_lo),
-        omega_hi=omega_hi_abs,
-        c_mr_os=c_mr_os_resp,
-        sigma2=sigma2_resp,
-        fxc_mode=int(tx.fxc_mode),
-        pgg_rho_cut=float(tx.pgg_rho_cut),
-        ralda_mode=int(ralda_mode),
-        include_dyson=do_dyson,
-        include_mros=do_mros,
-        need_mag=True,
-        ozaki_slices=nmr_ozaki,
-    )
-    del b0_j, b1_j
+    def _apply_nmr_quad_endpoints(a_min_val, a_max_val):
+        # Use 1e-4 Ha degeneracy cluster tolerance so numerically split degenerate HOMOs/LUMOs
+        # (e.g. D6h benzene pi pairs split by ~1e-7 Ha at default conv_tol=1e-9) share equal weight
+        # and cancel identically within the degenerate subspace instead of dividing by ~1e-7 Ha.
+        deg_tol = 1e-4
+        homo_mask = np.abs(eo_act - float(eo_act.max())) < deg_tol
+        core_mask = np.abs(eo_act - float(eo_act.min())) < deg_tol
+        lumo_mask = np.abs(ev - float(ev.min())) < deg_tol
+        topv_mask = np.abs(ev - float(ev.max())) < deg_tol
 
-    l0_ai, l1_ai, l0_ic, l1_ic = fit_j.gamma_lagrangian_nmr(Co, Co_act, C_core, Cv, c1, gam0, gam1)
-    del gam0, gam1
+        def _add_endpoint_weight(mask, weight, e_vec, f1_blk, p0_blk, p1_blk):
+            idxs = np.where(mask)[0]
+            if idxs.size == 0 or abs(weight) <= 1e-14:
+                return
+            w_each = float(weight) / float(idxs.size)
+            n_b = int(e_vec.size)
+            for k in idxs:
+                p0_blk[k, k] += w_each
+                # Exact 2nd-order Rayleigh-Schrodinger within-block canonical rotation for d^2(eps_k)/(dB dm)
+                # needed for both exact total-energy FF parity and strict gauge-origin invariance.
+                for j in range(n_b):
+                    if mask[j]:
+                        continue
+                    de_kj = float(e_vec[k] - e_vec[j])
+                    if abs(de_kj) > deg_tol:
+                        fac = w_each / de_kj
+                        for x in range(3):
+                            delta = fac * float(f1_blk[x, j, k])
+                            p1_blk[x, j, k] += delta
+                            p1_blk[x, k, j] -= delta
+
+        if raw_dmin > 1e-4:
+            if abs(a_min_val) > 1e-14:
+                _add_endpoint_weight(lumo_mask, +a_min_val, ev, f1_vv, p0_vv, p1_vv)
+                _add_endpoint_weight(homo_mask, -a_min_val, eo_act, f1_oo_act, p0_oo, p1_oo)
+            if raw_dmax <= dmin + 1.0 and abs(a_max_val) > 1e-14:
+                _add_endpoint_weight(lumo_mask, +a_max_val, ev, f1_vv, p0_vv, p1_vv)
+                _add_endpoint_weight(homo_mask, -a_max_val, eo_act, f1_oo_act, p0_oo, p1_oo)
+        if raw_dmax > dmin + 1.0 and abs(a_max_val) > 1e-14:
+            _add_endpoint_weight(topv_mask, +a_max_val, ev, f1_vv, p0_vv, p1_vv)
+            _add_endpoint_weight(core_mask, -a_max_val, eo_act, f1_oo_act, p0_oo, p1_oo)
+
+    if use_thc:
+        nmr_thc_lvl = 3 if thc_grid_level is None else int(thc_grid_level)
+        with ThcFit(
+            fit_j,
+            build_mag=True,
+            grid_level=nmr_thc_lvl,
+            tikhonov=float(thc_tikhonov),
+        ) as thc_j:
+            p0_oo, p0_vv, p1_oo, p1_vv, l0_ai, l1_ai, l0_ic, l1_ic, m_k_aux, out_e = _thc_v7_response_nmr_rks(
+                fit_j,
+                thc_j,
+                Co,
+                ncore,
+                Cv,
+                eo_act,
+                ev,
+                c1,
+                f1_oo_act,
+                f1_vv,
+                tx._dyson_pts,
+                omegas,
+                weights,
+                omega_lo=float(tx.omega_lo),
+                omega_hi=omega_hi_abs,
+                c_mr_os=c_mr_os_resp,
+                sigma2=sigma2_resp,
+                fxc_mode=int(tx.fxc_mode),
+                pgg_rho_cut=float(tx.pgg_rho_cut),
+                ralda_mode=int(ralda_mode),
+                include_dyson=do_dyson,
+                include_mros=do_mros,
+                ozaki_slices=nmr_ozaki,
+                return_mk=do_pgg_deriv,
+            )
+            if want_quad and (do_dyson or do_mros_ring):
+                from .tenxc_v7_grad import _quad_endpoint_derivs_rks
+
+                a_min, a_max = _quad_endpoint_derivs_rks(
+                    tx,
+                    Co,
+                    ncore,
+                    Cv,
+                    eo_act,
+                    ev,
+                    dmin,
+                    dmax,
+                    do_dyson=do_dyson,
+                    do_mros_ring=do_mros_ring,
+                    ralda_mode=int(ralda_mode),
+                    thc_j=thc_j,
+                )
+                _apply_nmr_quad_endpoints(a_min, a_max)
+    else:
+        b0_j, b1_j = _build_b0_b1(fit_j, Co_act, Cv, c1_act, c1_v)
+        if do_pgg_deriv:
+            p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, m_k_aux, out_e = _v7_nmr_response_rks(
+                fit_j,
+                Co,
+                ncore,
+                Cv,
+                eo_act,
+                ev,
+                b0_j,
+                b1_j,
+                f1_oo_act,
+                f1_vv,
+                tx._dyson_pts,
+                omegas,
+                weights,
+                omega_lo=float(tx.omega_lo),
+                omega_hi=omega_hi_abs,
+                c_mr_os=c_mr_os_resp,
+                sigma2=sigma2_resp,
+                fxc_mode=int(tx.fxc_mode),
+                pgg_rho_cut=float(tx.pgg_rho_cut),
+                ralda_mode=int(ralda_mode),
+                include_dyson=do_dyson,
+                include_mros=do_mros,
+                need_mag=True,
+                ozaki_slices=nmr_ozaki,
+                return_mk=True,
+            )
+        else:
+            m_k_aux = None
+            p0_oo, p0_vv, gam0, p1_oo, p1_vv, gam1, out_e = _v7_nmr_response_rks(
+                fit_j,
+                Co,
+                ncore,
+                Cv,
+                eo_act,
+                ev,
+                b0_j,
+                b1_j,
+                f1_oo_act,
+                f1_vv,
+                tx._dyson_pts,
+                omegas,
+                weights,
+                omega_lo=float(tx.omega_lo),
+                omega_hi=omega_hi_abs,
+                c_mr_os=c_mr_os_resp,
+                sigma2=sigma2_resp,
+                fxc_mode=int(tx.fxc_mode),
+                pgg_rho_cut=float(tx.pgg_rho_cut),
+                ralda_mode=int(ralda_mode),
+                include_dyson=do_dyson,
+                include_mros=do_mros,
+                need_mag=True,
+                ozaki_slices=nmr_ozaki,
+            )
+
+        if want_quad and (do_dyson or do_mros_ring):
+            from .tenxc_v7_grad import _quad_endpoint_derivs_rks
+
+            a_min, a_max = _quad_endpoint_derivs_rks(
+                tx,
+                Co,
+                ncore,
+                Cv,
+                eo_act,
+                ev,
+                dmin,
+                dmax,
+                do_dyson=do_dyson,
+                do_mros_ring=do_mros_ring,
+                ralda_mode=int(ralda_mode),
+                b0_ia=b0_j,
+            )
+            _apply_nmr_quad_endpoints(a_min, a_max)
+
+        del b0_j, b1_j
+        l0_ai, l1_ai, l0_ic, l1_ic = fit_j.gamma_lagrangian_nmr(Co, Co_act, C_core, Cv, c1, gam0, gam1)
+        del gam0, gam1
+
+    # Exact gauge-invariant GIAO 0th- & 1st-order magnetic orbital derivative of F_x^PGG (d^2 K_aux / dB dm)
+    if do_pgg_deriv and m_k_aux is not None and np.any(m_k_aux):
+        ao_atom = np.empty(nao, dtype=np.int32)
+        p0_ao = 0
+        for ish in range(mol.nbas):
+            ia = int(mol.bas_atom(ish))
+            ang = int(mol.bas_angular(ish))
+            nc = int(mol.bas_nctr(ish)) * ((ang + 1) * (ang + 2) // 2 if mol.cart else (2 * ang + 1))
+            ao_atom[p0_ao : p0_ao + nc] = ia
+            p0_ao += nc
+        ao_centers = np.ascontiguousarray(mol.atom_coords()[ao_atom], dtype=np.float64)
+        v_pgg_0, v_pgg_1 = _v7_pgg_nmr_rks(
+            fit_j,
+            Co,
+            c1[:, :, :nocc],
+            ao_centers,
+            tx._dyson_pts,
+            omega_lo=float(tx.omega_lo),
+            fxc_mode=int(tx.fxc_mode),
+            pgg_rho_cut=float(tx.pgg_rho_cut),
+            current_mgga=bool(current_mgga),
+            g_k_aux=m_k_aux,
+        )
+        l0_ai = l0_ai + 0.5 * (Cv.T @ v_pgg_0)
+        for x in range(3):
+            l1_ai[x] = l1_ai[x] + 0.5 * (Cv.T @ v_pgg_1[x] - c1_v[x].T @ v_pgg_0)
+
+    # Populate tx.result correlation energies when called in fused response-only mode (after run_scf_only())
+    if (
+        getattr(tx, "result", None) is not None
+        and tx.result.e_tot == tx.result.e_scf
+        and do_dyson
+        and (do_mros or mr_mode == "none")
+    ):
+        ec_dys = float(out_e[0])
+        ec_mr = float(out_e[1])
+        tx.result.e_c_dyson = ec_dys
+        tx.result.e_c_mr_os = ec_mr
+        tx.result.e_c_os_hi = float(out_e[2])
+        tx.result.e_c_os_lo = float(out_e[3])
+        tx.result.e_tot = tx.e_tot = float(tx.result.e_scf) + ec_dys + c_mr_os_resp * ec_mr
+
     timings["corr_response"] = time.perf_counter() - t0
 
     # ---- Step 3: Ground-state Real Z-Vector (0th-order orbital relaxation) ----

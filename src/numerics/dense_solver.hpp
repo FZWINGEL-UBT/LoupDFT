@@ -33,6 +33,10 @@ void sygvd_lower(Device& dev, int n, double* a, double* b, double* w, double* wo
 
 // Real symmetric positive-definite Cholesky (upper triangle U^T U = A, in place); returns cuSOLVER/rocSOLVER info (0 = ok).
 int potrf_real(Device& dev, double* a, int n);
+// Backward-stable right-side Cholesky solve: given upper triangular U with U^T U = S (n x n, col-major) and
+// B (m x n, col-major, ldb = m), overwrites B with B S^-1 = (B U^-1) U^-T via two triangular TRSM solves
+// (never forms explicit S^-1 = U^-1 U^-T, preventing O(cond(S)) rounding amplification).
+void potrs_right_real(Device& dev, const double* u, int n, int m, double* b);
 // Real symmetric positive-definite upper Cholesky factor inverse: factors A = U^T U and overwrites A with upper
 // triangular U^-1 (strict lower triangle zeroed), so A^-1 = U^-1 (U^-1)^T. Returns 0 on success, >0 on failure.
 int cholesky_upper_inv_real(Device& dev, double* a, int n);

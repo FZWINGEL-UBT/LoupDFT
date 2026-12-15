@@ -97,13 +97,14 @@ class GtoThc {
   bool has_mag() const { return d_x_mag_ != nullptr; }
   bool has_full_df() const { return df_full_ != nullptr; }
   bool prune_enabled() const { return prune_enabled_; }
+  const std::vector<double>& points() const { return points_; }
 
   // Column-major device arrays (O(N^2) storage!). AO-level S^-1/Theta/Z are built lazily if
   // deferred under LOUPDFT_THC_PRUNE=1 (ground-state energy mode) and eagerly when build_mag=true,
   // sr_omega > 0, or LOUPDFT_THC_PRUNE=0.
   const double* d_x_ao() const { return d_x_ao_; }          // nao x nmu (w_g^{1/4} chi_alpha(r_g))
   const float*  d_x_ao_f32() const { return d_x_ao_f32_; }  // nao x nmu (FP32)
-  const double* d_sinv() const { ensure_ao_built(); return d_sinv_; }
+  const double* d_sinv() const;
   const double* d_theta_lr() const { ensure_ao_built(); return d_theta_lr_; }
   const float*  d_theta_lr_f32() const { ensure_ao_built(); return d_theta_lr_f32_; }
   const double* d_z_lr() const { ensure_ao_built(); return d_z_lr_; }
@@ -145,6 +146,12 @@ class GtoThc {
   // Both output arrays are overwritten; either pointer may be nullptr if that pullback is not needed.
   void grad_pullback_lr(const double* d_dz_lr, double* d_e_bar, double* d_x_bar) const;
 
+  // General smooth C^inf gradient pullback of dE/dTheta_lr (naux_lr x nmu col-major on device) into:
+  //   (1) d_e_bar [naux_lr x nmu] = dE/dTheta_lr * S^-1 = dE/dE_mat
+  //   (2) d_x_bar [nao x nmu col-major]: total dE/dX_ao including dS_thc/dX_ao and dE_mat/dX_ao
+  // (Song & Martinez, J. Chem. Phys. 147, 161723 (2017)). Either output pointer may be nullptr.
+  void grad_pullback_theta(const double* d_dtheta_lr, double* d_e_bar, double* d_x_bar) const;
+
  private:
   struct SpatialChunk {
     int p0 = 0;
@@ -154,6 +161,8 @@ class GtoThc {
     bool dense = false;
   };
 
+  void apply_sinv_right(const double* d_a, int m, double* d_out) const;
+  void grad_pullback_x_from_ebar(const double* d_e_bar, double* d_x_bar) const;
   void ensure_ao_built() const;
   void release_ov_slot(OvThcData& slot) const noexcept;
   void release_all() noexcept;
@@ -172,6 +181,7 @@ class GtoThc {
 
   double* d_x_ao_ = nullptr;
   float*  d_x_ao_f32_ = nullptr;
+  mutable double* d_chol_u_ = nullptr;
   mutable double* d_sinv_ = nullptr;
   mutable double* d_theta_lr_ = nullptr;
   mutable float*  d_theta_lr_f32_ = nullptr;

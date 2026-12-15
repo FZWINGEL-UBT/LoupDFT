@@ -15,9 +15,13 @@
 //   G. Beylkin & L. Monzon, Appl. Comput. Harmon. Anal. 19, 17 (2005).
 // - Daleckii-Krein spectral Frechet derivatives for degenerate orbitals / auxiliary modes:
 //   Yu. L. Daleckii & S. G. Krein, Usp. Mat. Nauk 11, 13 (1956).
+// - Smooth AO-LS-THC analytic nuclear gradients & Theorem-3 GIAO magnetic pullback:
+//   R. M. Parrish, E. G. Hohenstein, T. J. Martinez & C. D. Sherrill, J. Chem. Phys. 137, 224106 (2012);
+//   C. Song & T. J. Martinez, J. Chem. Phys. 147, 161723 (2017).
 #pragma once
 
 #include "operators/gto_dyson_rpa.hpp"
+#include "operators/gto_thc.hpp"
 
 namespace ldft::gto {
 
@@ -29,8 +33,9 @@ struct V7NmrOpts {
                         // < 0: zero-sigma^2 MR-OS-Ring dRPA(alpha*V_mr, Pi) - 2*dRPA(0.5*alpha*V_mr, Pi), alpha=-sigma2
   int fxc_mode = kDysonIsoPgg;
   double pgg_rho_cut = 1e-6;
-  int ralda_mode = 0;  // 0: K_+ = L_K L_K^T (N_lam=0 Daleckii-Krein matching loup_parquet_nmr.py);
-                       // 1: exact unfloored neutral-X Gauss-Legendre lambda in [0,1] (zero raw-K floor)
+  int ralda_mode = 0;  // 0: K_+ = L_K L_K^T (legacy v7.1 N_lam=0 Daleckii-Krein control);
+                       // 1: exact unfloored neutral-X Gauss-Legendre lambda in [0,1] (zero raw-K floor);
+                       // 2: unified C^inf shifted-SiLU smooth-X spectral response matching dyson_f_scalar identically
   bool include_dyson = true;
   bool include_mros = true;
   bool need_mag = true;
@@ -66,11 +71,49 @@ struct V7NmrOpts {
 //   m_v_lo    : C-order (naux, naux) symmetric exact dE_tot/dV_lo (optional, nullptr to skip)
 //   m_v_hi    : C-order (naux, naux) symmetric exact dE_tot/dV_hi (optional, nullptr to skip)
 //   out_e     : optional length-4 array {ec_dyson, ec_mr_os, ec_os_hi, ec_os_lo} (ec_mr_os unweighted)
+//   m_k_aux   : C-order (naux, naux) symmetric exact dE_dyson/dK_aux (optional, nullptr to skip)
 void v7_nmr_response_rks(const GtoDf& df_j, const double* co_full, int nocc_full, int ncore, const double* cv,
                          int nvirt, const double* eo_act, const double* ev, const double* b0_ia,
                          const double* b1_ia, const double* f1_oo_act, const double* f1_vv, const double* points,
                          int npoints, const double* omegas, const double* weights, int nomega,
                          const V7NmrOpts& opts, double* p0_oo, double* p0_vv, double* gam0, double* p1_oo,
-                         double* p1_vv, double* gam1, double* m_v_lo, double* m_v_hi, double* out_e);
+                         double* p1_vv, double* gam1, double* m_v_lo, double* m_v_hi, double* out_e,
+                         double* m_k_aux = nullptr);
+
+// Strict O(N^3)-time, O(N^2)-VRAM AO-LS-THC analytic response engine for TenXC v7 (closed-shell RKS).
+// Supports BOTH smooth C^inf analytic nuclear gradients (opts.need_mag == false, Song & Martinez, JCP 147, 161723 (2017))
+// and Theorem-3 GIAO NMR pullback (opts.need_mag == true, requires thc_j.has_mag() == true) without materializing
+// B_{P,ia}, B^{(1)}_{P,ia}, Gamma^{(0)}, or Gamma^{(1)}!
+//
+// Host buffer layouts:
+//   co_full        : col-major (nao, nocc_full)
+//   cv             : col-major (nao, nvirt)
+//   eo_act         : length noc = nocc_full - ncore
+//   ev             : length nvirt
+//   c1_full        : 3 x col-major (nao, nao) magnetic C^(1) blocks [required when opts.need_mag]
+//   f1_oo_act      : C-order (3, noc, noc) antisymmetric [required when opts.need_mag]
+//   f1_vv          : C-order (3, nvirt, nvirt) antisymmetric [required when opts.need_mag]
+//   points         : C-order (npoints, 4) Dyson PGG Becke grid [needed when include_dyson && fxc_mode != kDysonDrpa]
+//   omegas,weights : length nomega imaginary frequency quadrature
+//   thc_owner..ao_atom : optional THC grid nuclear-gradient metadata [required only if grad_thc_atoms != nullptr]
+//
+// Outputs (all non-null buffers are zeroed on entry):
+//   p0_oo (noc x noc C-order sym), p0_vv (nv x nv C-order sym),
+//   l0_ai (nv x nocc_full C-order), l0_ic (noc x ncore C-order),
+//   x_oo_act (noc x noc C-order), y_ov (nocc_full x nv C-order), y_vv (nv x nv C-order),
+//   p1_oo (3 x noc x noc C-order antisym), p1_vv (3 x nv x nv C-order antisym),
+//   l1_ai (3 x nv x nocc_full C-order), l1_ic (3 x noc x ncore C-order),
+//   m_v_lo, m_v_hi, m_k_aux, l_j_aux (naux x naux C-order sym),
+//   grad_df_ao (nao x 3 C-order), grad_df_aux (naux_raw x 3 C-order),
+//   grad_thc_atoms (natm x 3 C-order), out_e (length 4).
+void thc_v7_response_rks(const GtoDf& df_j, const GtoThc& thc_j, const double* co_full, int nocc_full, int ncore,
+                         const double* cv, int nvirt, const double* eo_act, const double* ev, const double* c1_full,
+                         const double* f1_oo_act, const double* f1_vv, const double* points, int npoints,
+                         const double* omegas, const double* weights, int nomega, const V7NmrOpts& opts,
+                         const int* thc_owner, const double* thc_vol, int natm, const double* atoms, const int* ao_atom,
+                         double* p0_oo, double* p0_vv, double* l0_ai, double* l0_ic, double* x_oo_act, double* y_ov,
+                         double* y_vv, double* p1_oo, double* p1_vv, double* l1_ai, double* l1_ic, double* m_v_lo,
+                         double* m_v_hi, double* m_k_aux, double* l_j_aux, double* grad_df_ao, double* grad_df_aux,
+                         double* grad_thc_atoms, double* out_e);
 
 }  // namespace ldft::gto

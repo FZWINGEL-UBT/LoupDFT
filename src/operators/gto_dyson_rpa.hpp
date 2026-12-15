@@ -23,6 +23,18 @@ enum DysonFxcMode : int {
   kDysonIsoPggUegCs1 = 3,   // Iso-PGG + gradient-damped f_xc^{LR-UEG} / (1 + s^2)^2
 };
 
+// Unified C^inf shifted-SiLU rALDA positive-part smoother shared identically by energy (dyson_f_scalar)
+// and analytic nuclear-gradient / NMR response (ralda_mode == 2):
+//   p_sh(x) = x / (1 + exp(-(x + kDysonSmoothShift) / kDysonSmoothEps))
+// Properties:
+//   - p_sh(0) == 0 identically (exact 1-electron energy = 0 Ha);
+//   - For all x >= 0: (x + shift)/eps >= 42 -> exp(-42) ~ 5.7e-19 < eps_mach -> p_sh(x) == x to full FP64
+//     precision (exact 2-electron He/H2 parity < 1e-15 Ha);
+//   - For all x <= -2*shift: p_sh(x) == 0 to full FP64 precision (preserves Olsen-Thygesen rALDA negative-mode floor);
+//   - Globally C^inf, strictly pole-free (min p_sh > -shift >> -1), and O(1) benign derivatives around x = 0.
+constexpr double kDysonSmoothEps = 2.0e-5;
+constexpr double kDysonSmoothShift = 42.0 * kDysonSmoothEps;
+
 struct DysonV7Result {
   double ec_drpa = 0.0;    // Long-range dRPA correlation energy at omega_lo (Eh)
   double ec_dyson = 0.0;   // Analytic-Nlam=0 Dyson LR-RPA + F_xc correlation energy at omega_lo (Eh)
@@ -43,6 +55,39 @@ void build_v7_v_aux(Device& dev, const GtoDf& df_j, double omega, double* d_v_au
 void build_v7_dyson_kernel_rks(const GtoDf& df_j, const double* d_co_full, int nocc_full, const double* points,
                                int npoints, double omega_lo, int fxc_mode, double pgg_rho_cut, int ozaki_slices,
                                const double* d_v_lo, double* d_k_aux);
+
+// Exact analytic derivatives of L_PGG = Tr[G_K @ F_x^PGG(R, C_o)] = Tr[(W G_K W^T) @ F_{x,raw}^PGG(R, C_o)]
+// (at fixed fitting metric W = J_2c^{-1/2}) for closed-shell RKS Iso-PGG / Full-PGG (Petersilka, Gossmann &
+// Gross, PRL 76, 1212 (1996); Becke, JCP 88, 2547 (1988); Johnson, Gill & Pople, JCP 98, 5612 (1993)):
+//   - v_pgg_ao   : optional host (nao x nocc_full, col-major) exact dL_PGG / dC_o (all occupied orbitals)
+//   - grad_atoms : optional host (natm x 3, row-major) exact explicit dL_PGG / dR at fixed C_o & W
+//                  (aux centers, moving grid points in aux/v_LR/AO, AO centers, and Becke weight derivatives).
+// When fxc_mode == kDysonDrpa or nocc_full <= 1 (exact algebraic K = 0.5 V_lo), writes zeros.
+void pgg_grad_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const double* points, int npoints,
+                  const int* owner, const double* vol, int natm, const double* atoms, const int* ao_atom,
+                  const int* aux_atom, const double* radii_a, double omega_lo, int fxc_mode, double pgg_rho_cut,
+                  const double* g_k_aux, double* v_pgg_ao, double* grad_atoms);
+
+// Exact gauge-invariant GIAO 0th- and 1st-order magnetic orbital derivatives of L_PGG = Tr[G_K @ F_x^PGG(B, C_o)]
+// for closed-shell RKS Iso-PGG / Full-PGG (Petersilka, Gossmann & Gross, PRL 76, 1212 (1996); Dobson, JCP 98,
+// 8870 (1993) when current_mgga == true):
+//   - co_full    : host (nao x nocc_full, col-major) ground-state occupied MOs C_o^(0)
+//   - c1_o       : host (3 x nao x nocc_full, each slice nao x nocc_full col-major) 1st-order imaginary MOs C_o^(1B,x)
+//   - ao_centers : host (nao x 3, row-major) atomic centers R_mu in Bohr for each AO basis function
+//   - g_k_aux    : host (naux x naux, symmetric) dE_dyson / dK_aux
+//   - v_pgg_0    : optional host (nao x nocc_full, col-major) exact dL_PGG / dC_o at B = 0
+//   - v_pgg_1    : optional host (3 x nao x nocc_full, each slice col-major) exact Im[d/dB_x (dL_PGG / dC_o^*)]
+// When fxc_mode == kDysonDrpa or nocc_full <= 1, writes zeros.
+void pgg_nmr_rks(const GtoDf& df_j, const double* co_full, int nocc_full, const double* c1_o, const double* ao_centers,
+                 const double* points, int npoints, double omega_lo, int fxc_mode, double pgg_rho_cut,
+                 bool current_mgga, const double* g_k_aux, double* v_pgg_0, double* v_pgg_1);
+
+// Exact nuclear gradient of L_X = Tr[X_bar_tot^T X_ao] for smooth fixed-Becke-grid AO-LS-THC
+// (Song & Martinez, JCP 147, 161723 (2017)), combining AO-center (-t), moving THC grid-point (+t),
+// and unadjusted original Becke partition weight (radii_a = 0) derivatives.
+// d_x_bar_tot: device (nao x nmu col-major); grad_atoms: host (natm x 3, overwritten).
+void eval_thc_x_grad_atoms(const GtoDf& df_j, const GtoThc& thc_j, const double* d_x_bar_tot, const int* owner,
+                           const double* vol, int natm, const double* atoms, const int* ao_atom, double* grad_atoms);
 
 // Closed-shell RKS fused TenXC v7 post-SCF correlation using the existing Coulomb-metric fit_j (omega == 0):
 //   - Computes exact RI-DF auxiliary-projected Dyson LR-RPA + F_xc at omega_lo (Rep D, neutral-X rALDA floor)

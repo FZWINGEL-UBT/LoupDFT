@@ -390,6 +390,27 @@ void becke_weights(Device& dev, int natm, const double* atoms, const double* rad
   }
 }
 
+void accum_becke_weight_grad(Device& dev, int npoints, const double* d_pts, const int* d_owner,
+                             const double* d_vol, const double* d_f, int natm, const double* h_atoms,
+                             const double* h_radii_a, double* d_gacc) {
+  if (npoints <= 0 || natm <= 0) return;
+  auto& ar = dev.arena();
+  ArenaScope sc(ar);
+  const auto rinv = inverse_distances(natm, h_atoms);
+  double* d_R = ar.alloc<double>(3LL * natm);
+  double* d_rinv = ar.alloc<double>(static_cast<i64>(natm) * natm);
+  double* d_ra = ar.alloc<double>(static_cast<i64>(natm) * natm);
+  dev.upload(d_R, h_atoms, 3LL * natm * sizeof(double));
+  dev.upload(d_rinv, rinv.data(), rinv.size() * sizeof(double));
+  dev.upload(d_ra, h_radii_a, static_cast<std::size_t>(natm) * natm * sizeof(double));
+  const int blocks = (npoints + kBeckeThreads - 1) / kBeckeThreads;
+  if (blocks > 0) {
+    becke_grad_kernel<<<blocks, kBeckeThreads, 3 * natm * sizeof(double), dev.stream()>>>(
+        npoints, d_pts, d_owner, d_vol, d_f, natm, d_R, d_rinv, d_ra, d_gacc);
+    LDFT_CUDA(gpuGetLastError());
+  }
+}
+
 double GtoGrid::xc_grad(const GtoXc& xc, const double* xf, int ncol, int natm, const std::vector<double>& atoms,
                         const std::vector<int>& ao_atom, const std::vector<int>& owner,
                         const std::vector<double>& vol, const std::vector<double>& radii_a, double* grad) {
