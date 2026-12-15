@@ -140,6 +140,17 @@ def _bind_thc_api(c_lib):
         fn = getattr(c_lib, name)
         fn.argtypes = argtypes
         fn.restype = restype
+    opt_sigs = {
+        "ldft_gto_thc_new_ex": ([vp, ci, vp, vp, vp, cd, cd, cd, cd, ci, ci, vp], ci),
+        "ldft_gto_thc_info_ex": ([vp, vp, vp, vp, vp], ci),
+        "ldft_gto_arena_stats": ([vp, vp, vp, vp], ci),
+        "ldft_gto_arena_reset_high_water": ([vp], ci),
+    }
+    for name, (argtypes, restype) in opt_sigs.items():
+        fn = getattr(c_lib, name, None)
+        if fn is not None:
+            fn.argtypes = argtypes
+            fn.restype = restype
     c_lib._ldft_thc_api_bound = True
     return c_lib
 
@@ -269,21 +280,21 @@ def _dense_plan_single(n, aux, occ, room, host_room, host_b, host_work, direct, 
         wh = host_work == "1"
         work = base + (0 if wh else min(cubic, 256 << 20))
     budget = room - work
-    can_store = budget >= res_b and (cap is None or cap >= aux * col)
+    can_store = budget >= res_b and (cap is None or cap >= aux * rcol)
     cols = aux if host_b == "0" or (host_b == "auto" and can_store) else 0
     if cols == aux:
         arena = work + res_b
         host = (1 if scf_only else 2) * cubic if wh else 0
     else:
-        stage = 0 if os.environ.get("LOUPDFT_GTO_STAGE") == "0" else 2 * col * block
+        stage = 0 if os.environ.get("LOUPDFT_GTO_STAGE") == "0" else 2 * rcol * block
         if host_b == "auto":
-            b_rem = budget - stage
+            b_rem = budget - stage - row_map
             if cap is not None:
                 b_rem = min(b_rem, cap)
-            cols = max(0, b_rem // (col * block)) * block
+            cols = min(aux, max(0, b_rem // max(1, rcol * block)) * block)
         work += stage
-        arena = work + col * cols
-        host = col * (aux - cols) + ((1 if scf_only else 2) * cubic if wh else 0)
+        arena = work + row_map + rcol * cols
+        host = rcol * (aux - cols) + ((1 if scf_only else 2) * cubic if wh else 0)
     stored = _Placement(cols, wh, False, arena, host)
     if direct != "1" and (direct == "0" or host_b != "auto" or stored.fits(room, host_room)):
         return stored
@@ -412,7 +423,7 @@ class DensityFit:
     def __init__(self, mol, auxmol, arena_gib=None, lindep=1e-9, grid_gib=1.0,
                  fit_method=None, ldf_rdom=None, ldf_pcut=None, omega=0.0, compress=0.0, *, gpus=None, _profile=None,
                  _require_stored=False, _prepare_giao=False, _prepare_core=False, _start_workers=None,
-                 _need_cubic=True, _room_cap=None, _unpack_mb=None):
+                 _need_cubic=True, _room_cap=None, _unpack_mb=None, _wfit_pre=None, _np_res=None):
         import ctypes
 
         from ._lib import check, lib
@@ -501,7 +512,10 @@ class DensityFit:
             local_arena = 24 * aux**2 + max(min(3.5 * _GIB, 2.5 * cubic),
                                            min(2 * _GIB, 24 * n**2 * min(aux, 256))) + 400_000_000 + grid
             if self.fit_method == "dense":
-                if compress > 0.0 and self.omega >= 0.0:
+                if _wfit_pre is not None:
+                    wfit_pre = np.ascontiguousarray(_wfit_pre, dtype=float)
+                    plan_aux = int(wfit_pre.shape[0])
+                elif compress > 0.0 and self.omega >= 0.0:
                     # Pre-compute the smooth-kernel metric eigenbasis on CPU before arena sizing so
                     # _dense_plan budgets for the compressed auxiliary rank naux_eff, not naux_raw.
                     if self.omega != 0.0:
@@ -518,7 +532,10 @@ class DensityFit:
                     if plan_aux < aux:
                         wfit_pre = np.ascontiguousarray((v_pre[:, keep_pre] / np.sqrt(w_pre[keep_pre])).T)
                     del m_pre, w_pre, v_pre
-                np_res, _ = _screened_fit_pairs(mol, si, sd, e, c, ad, plan_aux)
+                if _np_res is not None:
+                    np_res = int(_np_res)
+                else:
+                    np_res, _ = _screened_fit_pairs(mol, si, sd, e, c, ad, plan_aux)
                 res_col = 8 * np_res
                 host_avail = _host_available_bytes()
                 # Metric factorization, DIIS and GIAO. Nuclear operators are contracted on device.
@@ -728,6 +745,30 @@ class DensityFit:
         check(lib().ldft_gto_fit_bytes(self._h, ctypes.byref(sb), ctypes.byref(db)))
         self.sparse_bytes = int(sb.value)
         self.dense_bytes = int(db.value)
+
+    def arena_stats(self) -> dict[str, int]:
+        """Return device arena byte counters {'used', 'high_water', 'capacity'} (0 if unavailable)."""
+        import ctypes
+        from ._lib import check
+
+        if not getattr(self, "_h", None):
+            return {"used": 0, "high_water": 0, "capacity": 0}
+        fn = getattr(_thc_lib(), "ldft_gto_arena_stats", None)
+        if fn is None:
+            return {"used": 0, "high_water": 0, "capacity": 0}
+        u, hw, cap = ctypes.c_ulonglong(), ctypes.c_ulonglong(), ctypes.c_ulonglong()
+        check(fn(self._h, ctypes.byref(u), ctypes.byref(hw), ctypes.byref(cap)))
+        return {"used": int(u.value), "high_water": int(hw.value), "capacity": int(cap.value)}
+
+    def reset_arena_high_water(self) -> None:
+        """Reset device arena high-water mark to current top (for per-phase peak telemetry)."""
+        from ._lib import check
+
+        if not getattr(self, "_h", None):
+            return
+        fn = getattr(_thc_lib(), "ldft_gto_arena_reset_high_water", None)
+        if fn is not None:
+            check(fn(self._h))
 
     @cached_property
     def metric(self):
@@ -2421,7 +2462,8 @@ class ThcFit:
     """
 
     def __init__(self, fit_lr, coords=None, weights=None, *, fit_full=None, tikhonov=1e-10,
-                 sr_omega=None, sr_pair_thr=1e-10, sr_rcut_mult=4.6, build_mag=False, grid_level=None):
+                 sr_omega=None, sr_pair_thr=1e-10, sr_rcut_mult=4.6, build_mag=False, grid_level=None,
+                 theta_only=False):
         import ctypes
         from ._lib import check
 
@@ -2460,25 +2502,46 @@ class ThcFit:
         ao_centers = np.ascontiguousarray(fit_lr.centres(), dtype=float) if build_mag else None
 
         h = ctypes.c_void_p()
-        check(_thc_lib().ldft_gto_thc_new(
-            fit_lr._h,
-            ctypes.c_int(nmu),
-            _ptr(pts),
-            _opt_ptr(ao_centers),
-            fit_full._h if fit_full is not None else None,
-            ctypes.c_double(float(tikhonov)),
-            ctypes.c_double(sr_omega),
-            ctypes.c_double(float(sr_pair_thr)),
-            ctypes.c_double(float(sr_rcut_mult)),
-            ctypes.c_int(1 if build_mag else 0),
-            ctypes.byref(h),
-        ))
+        c_lib = _thc_lib()
+        fn_ex = getattr(c_lib, "ldft_gto_thc_new_ex", None)
+        if fn_ex is not None:
+            check(fn_ex(
+                fit_lr._h,
+                ctypes.c_int(nmu),
+                _ptr(pts),
+                _opt_ptr(ao_centers),
+                fit_full._h if fit_full is not None else None,
+                ctypes.c_double(float(tikhonov)),
+                ctypes.c_double(sr_omega),
+                ctypes.c_double(float(sr_pair_thr)),
+                ctypes.c_double(float(sr_rcut_mult)),
+                ctypes.c_int(1 if build_mag else 0),
+                ctypes.c_int(1 if theta_only else 0),
+                ctypes.byref(h),
+            ))
+        else:
+            if theta_only:
+                raise NotImplementedError("ldft_gto_thc_new_ex (theta_only) is not compiled in this libloupdft.so")
+            check(c_lib.ldft_gto_thc_new(
+                fit_lr._h,
+                ctypes.c_int(nmu),
+                _ptr(pts),
+                _opt_ptr(ao_centers),
+                fit_full._h if fit_full is not None else None,
+                ctypes.c_double(float(tikhonov)),
+                ctypes.c_double(sr_omega),
+                ctypes.c_double(float(sr_pair_thr)),
+                ctypes.c_double(float(sr_rcut_mult)),
+                ctypes.c_int(1 if build_mag else 0),
+                ctypes.byref(h),
+            ))
         self._h = h
         self._fit_lr = fit_lr
         self._fit_full = fit_full
         self.mol = fit_lr.mol
         self.nao = fit_lr.nao
         self.build_mag = bool(build_mag)
+        self.theta_only = bool(theta_only)
         self.sr_omega = sr_omega
         self.nmu, self.sr_npairs = self.info()
 
@@ -2518,6 +2581,33 @@ class ThcFit:
         sr_npairs = ctypes.c_int()
         check(_thc_lib().ldft_gto_thc_info(h, ctypes.byref(nmu), ctypes.byref(sr_npairs)))
         return int(nmu.value), int(sr_npairs.value)
+
+    def info_ex(self) -> dict:
+        """Return extended THC info {'nmu', 'sr_npairs', 'solver_mode', 'solve_residual', 'theta_only'}."""
+        import ctypes
+        from ._lib import check
+
+        h = self._require_handle()
+        fn = getattr(_thc_lib(), "ldft_gto_thc_info_ex", None)
+        if fn is None:
+            nmu, sr_npairs = self.info()
+            return {
+                "nmu": nmu,
+                "sr_npairs": sr_npairs,
+                "solver_mode": 0,
+                "solve_residual": 0.0,
+                "theta_only": bool(self.theta_only),
+            }
+        nmu, sr_npairs, smode = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+        sres = ctypes.c_double()
+        check(fn(h, ctypes.byref(nmu), ctypes.byref(sr_npairs), ctypes.byref(smode), ctypes.byref(sres)))
+        return {
+            "nmu": int(nmu.value),
+            "sr_npairs": int(sr_npairs.value),
+            "solver_mode": int(smode.value),
+            "solve_residual": float(sres.value),
+            "theta_only": bool(self.theta_only),
+        }
 
     @staticmethod
     def _make_response_layout(ids, wall_s, mode, use_f32):

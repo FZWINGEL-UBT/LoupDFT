@@ -59,6 +59,7 @@ using gpuEvent_t = hipEvent_t;
 #define gpuEventCreateWithFlags hipEventCreateWithFlags
 #define gpuEventDisableTiming hipEventDisableTiming
 #define gpuEventRecord hipEventRecord
+#define gpuEventSynchronize hipEventSynchronize
 #define gpuEventElapsedTime hipEventElapsedTime
 #define gpuEventDestroy hipEventDestroy
 #define gpuStreamWaitEvent hipStreamWaitEvent
@@ -103,10 +104,12 @@ using gpuFp16 = __half;
 #define GPUBLAS_OP_N HIPBLAS_OP_N
 #define GPUBLAS_OP_T HIPBLAS_OP_T
 #define GPUBLAS_OP_C HIPBLAS_OP_C
+#define GPUBLAS_SIDE_LEFT HIPBLAS_SIDE_LEFT
 #define GPUBLAS_SIDE_RIGHT HIPBLAS_SIDE_RIGHT
 #define GPUBLAS_FILL_MODE_UPPER HIPBLAS_FILL_MODE_UPPER
 #define GPUBLAS_FILL_MODE_LOWER HIPBLAS_FILL_MODE_LOWER
 #define GPUBLAS_DIAG_NON_UNIT HIPBLAS_DIAG_NON_UNIT
+#define GPUBLAS_DIAG_UNIT HIPBLAS_DIAG_UNIT
 #define GPU_R_32F HIP_R_32F
 #define GPU_R_16BF HIP_R_16BF
 #define GPU_R_16F HIP_R_16F
@@ -126,6 +129,7 @@ using gpuFp16 = __half;
 #define gpublasSgemmStridedBatched hipblasSgemmStridedBatched
 #define gpublasZgemmStridedBatched hipblasZgemmStridedBatched
 #define gpublasCgemmStridedBatched hipblasCgemmStridedBatched
+#define gpublasDtrsm hipblasDtrsm
 #define gpublasZtrsmBatched hipblasZtrsmBatched
 #define gpublasCtrsmBatched hipblasCtrsmBatched
 #define gpublasGemmEx hipblasGemmEx
@@ -195,6 +199,7 @@ using gpuEvent_t = cudaEvent_t;
 #define gpuEventCreateWithFlags cudaEventCreateWithFlags
 #define gpuEventDisableTiming cudaEventDisableTiming
 #define gpuEventRecord cudaEventRecord
+#define gpuEventSynchronize cudaEventSynchronize
 #define gpuEventElapsedTime cudaEventElapsedTime
 #define gpuEventDestroy cudaEventDestroy
 #define gpuStreamWaitEvent cudaStreamWaitEvent
@@ -238,10 +243,12 @@ using gpuFp16 = __half;
 #define GPUBLAS_OP_N CUBLAS_OP_N
 #define GPUBLAS_OP_T CUBLAS_OP_T
 #define GPUBLAS_OP_C CUBLAS_OP_C
+#define GPUBLAS_SIDE_LEFT CUBLAS_SIDE_LEFT
 #define GPUBLAS_SIDE_RIGHT CUBLAS_SIDE_RIGHT
 #define GPUBLAS_FILL_MODE_UPPER CUBLAS_FILL_MODE_UPPER
 #define GPUBLAS_FILL_MODE_LOWER CUBLAS_FILL_MODE_LOWER
 #define GPUBLAS_DIAG_NON_UNIT CUBLAS_DIAG_NON_UNIT
+#define GPUBLAS_DIAG_UNIT CUBLAS_DIAG_UNIT
 #define GPU_R_32F CUDA_R_32F
 #define GPU_R_16BF CUDA_R_16BF
 #define GPU_R_16F CUDA_R_16F
@@ -260,6 +267,7 @@ using gpuFp16 = __half;
 #define gpublasSgemmStridedBatched cublasSgemmStridedBatched
 #define gpublasZgemmStridedBatched cublasZgemmStridedBatched
 #define gpublasCgemmStridedBatched cublasCgemmStridedBatched
+#define gpublasDtrsm cublasDtrsm
 #define gpublasZtrsmBatched cublasZtrsmBatched
 #define gpublasCtrsmBatched cublasCtrsmBatched
 #define gpublasGemmEx cublasGemmEx

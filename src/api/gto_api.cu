@@ -50,6 +50,7 @@ struct ldft_gto {
   gto::HostBasis orb;  // Cartesian offsets set
   double* d_mat = nullptr;  // nao x nao scratch (persistent)
   double* d_out = nullptr;
+  gto::DysonV7Result last_v7{};
 };
 
 struct ldft_gto_thc {
@@ -343,6 +344,23 @@ int ldft_gto_fit_bytes(ldft_gto* g, unsigned long long* sparse_bytes, unsigned l
       *dense_bytes = static_cast<unsigned long long>(g->df->npair()) * g->df->naux() * sizeof(double);
       *sparse_bytes = g->df->stored_fit_bytes();
     }
+  });
+}
+
+int ldft_gto_arena_stats(ldft_gto* g, unsigned long long* used, unsigned long long* high_water,
+                         unsigned long long* capacity) {
+  return guarded_on(g, [&] {
+    const Arena& ar = g->mgpu ? g->mgpu->root_device().arena() : g->dev->arena();
+    if (used) *used = static_cast<unsigned long long>(ar.used());
+    if (high_water) *high_water = static_cast<unsigned long long>(ar.high_water());
+    if (capacity) *capacity = static_cast<unsigned long long>(ar.capacity());
+  });
+}
+
+int ldft_gto_arena_reset_high_water(ldft_gto* g) {
+  return guarded_on(g, [&] {
+    Arena& ar = g->mgpu ? g->mgpu->root_device().arena() : g->dev->arena();
+    ar.reset_high_water();
   });
 }
 
@@ -2220,9 +2238,9 @@ int ldft_gto_fxc_giao_uks(ldft_gto* g, int kind, double x_scale, double c_scale,
   });
 }
 
-int ldft_gto_thc_new(ldft_gto* g_lr, int nmu, const double* points, const double* ao_centers, ldft_gto* g_full,
-                     double tikhonov, double sr_omega, double sr_pair_thr, double sr_rcut_mult, int build_mag,
-                     ldft_gto_thc** out) {
+int ldft_gto_thc_new_ex(ldft_gto* g_lr, int nmu, const double* points, const double* ao_centers, ldft_gto* g_full,
+                        double tikhonov, double sr_omega, double sr_pair_thr, double sr_rcut_mult, int build_mag,
+                        int theta_only, ldft_gto_thc** out) {
   return ldft::guarded([&] {
     LDFT_REQUIRE(out != nullptr, "gto_thc: null output handle pointer");
     *out = nullptr;
@@ -2242,6 +2260,7 @@ int ldft_gto_thc_new(ldft_gto* g_lr, int nmu, const double* points, const double
     if (sr_pair_thr >= 0.0) opt.sr_pair_thr = sr_pair_thr;
     if (sr_rcut_mult > 0.0) opt.sr_rcut_mult = sr_rcut_mult;
     opt.build_mag = (build_mag != 0);
+    opt.theta_only = (theta_only != 0);
     std::vector<double> pts(points, points + 4LL * nmu);
     auto h = std::make_unique<ldft_gto_thc>();
     h->ordinal = dev_id;
@@ -2249,6 +2268,13 @@ int ldft_gto_thc_new(ldft_gto* g_lr, int nmu, const double* points, const double
                                            g_full ? g_full->df.get() : nullptr, opt);
     *out = h.release();
   });
+}
+
+int ldft_gto_thc_new(ldft_gto* g_lr, int nmu, const double* points, const double* ao_centers, ldft_gto* g_full,
+                     double tikhonov, double sr_omega, double sr_pair_thr, double sr_rcut_mult, int build_mag,
+                     ldft_gto_thc** out) {
+  return ldft_gto_thc_new_ex(g_lr, nmu, points, ao_centers, g_full, tikhonov, sr_omega, sr_pair_thr, sr_rcut_mult,
+                             build_mag, 0, out);
 }
 
 void ldft_gto_thc_free(ldft_gto_thc* t) {
@@ -2265,6 +2291,16 @@ int ldft_gto_thc_info(ldft_gto_thc* t, int* nmu, int* sr_npairs) {
     LDFT_REQUIRE(t && t->thc, "gto_thc: null THC handle");
     if (nmu) *nmu = t->thc->nmu();
     if (sr_npairs) *sr_npairs = t->thc->sr_npairs();
+  });
+}
+
+int ldft_gto_thc_info_ex(ldft_gto_thc* t, int* nmu, int* sr_npairs, int* solver_mode, double* solve_residual) {
+  return ldft::guarded([&] {
+    LDFT_REQUIRE(t && t->thc, "gto_thc: null THC handle");
+    if (nmu) *nmu = t->thc->nmu();
+    if (sr_npairs) *sr_npairs = t->thc->sr_npairs();
+    if (solver_mode) *solver_mode = t->thc->ao_solver_mode();
+    if (solve_residual) *solve_residual = t->thc->ao_solve_residual();
   });
 }
 
@@ -2694,6 +2730,7 @@ int ldft_gto_v7_corr_ex(ldft_gto* g, const double* co_full, int nocc_full, int n
     const auto r = gto::ri_v7_corr(*g->df, co_full, nocc_full, ncore, cv, nvirt, eps_o_act, eps_v, points, npoints,
                                    omega_lo, omega_hi, sigma2, omegas, weights, nomega, ozaki_slices, fxc_mode,
                                    pgg_rho_cut);
+    g->last_v7 = r;
     if (out_e) {
       out_e[0] = r.ec_drpa;
       out_e[1] = r.ec_dyson;
@@ -2732,6 +2769,7 @@ int ldft_gto_v7_corr_uks_ex(ldft_gto* g, const double* co_a_full, int nocca_full
                                        co_b_full, noccb_full, ncore_b, cv_b, nvirtb, eps_ob_act, eps_vb, points,
                                        npoints, omega_lo, omega_hi, sigma2, omegas, weights, nomega, ozaki_slices,
                                        fxc_mode, pgg_rho_cut);
+    g->last_v7 = r;
     if (out_e) {
       out_e[0] = r.ec_drpa;
       out_e[1] = r.ec_dyson;
@@ -2773,6 +2811,7 @@ int ldft_gto_thc_v7_corr(ldft_gto* g, ldft_gto_thc* thc, const double* co_full, 
     const auto r = gto::thc_v7_corr(*g->df, *thc->thc, co_full, nocc_full, ncore, cv, nvirt, eps_o_act, eps_v, points,
                                     npoints, omega_lo, omega_hi, sigma2, omegas, weights, nomega, ozaki_slices,
                                     fxc_mode, pgg_rho_cut);
+    g->last_v7 = r;
     if (out_e) {
       out_e[0] = r.ec_drpa;
       out_e[1] = r.ec_dyson;
@@ -2805,6 +2844,7 @@ int ldft_gto_thc_v7_corr_uks(ldft_gto* g, ldft_gto_thc* thc, const double* co_a_
                                         eps_va, co_b_full, noccb_full, ncore_b, cv_b, nvirtb, eps_ob_act, eps_vb,
                                         points, npoints, omega_lo, omega_hi, sigma2, omegas, weights, nomega,
                                         ozaki_slices, fxc_mode, pgg_rho_cut);
+    g->last_v7 = r;
     if (out_e) {
       out_e[0] = r.ec_drpa;
       out_e[1] = r.ec_dyson;
@@ -2818,6 +2858,36 @@ int ldft_gto_thc_v7_corr_uks(ldft_gto* g, ldft_gto_thc* thc, const double* co_a_
       out_t[1] = r.t_bia;
       out_t[2] = r.t_dyson;
       out_t[3] = r.t_mros;
+    }
+  });
+}
+
+int ldft_gto_v7_last_stats(ldft_gto* g, double* timings_d, int nt_d, int* counts_i, int nc_i,
+                           unsigned long long* arena_hw, int nhw) {
+  return guarded_on(g, [&] {
+    const auto& r = g->last_v7;
+    if (timings_d && nt_d > 0) {
+      const double tv[14] = {r.t_grid,     r.t_bia,          r.t_dyson,     r.t_mros,       r.t_thc_ao_build,
+                             r.t_vfac,     r.t_pi0,          r.t_pi0_factor, r.t_x_build,   r.t_syevd,
+                             r.t_trace,    r.t_drpa,         r.t_pgg_setup, r.t_pgg_eval};
+      const int n = std::min(nt_d, 14);
+      for (int i = 0; i < n; ++i) timings_d[i] = tv[i];
+    }
+    if (counts_i && nc_i > 0) {
+      const int cv[12] = {r.nbatches,   r.bmax,      r.ntau,        r.ri_panels,
+                          r.ri_passes,  r.pgg_method, r.pgg_n_act,  r.pgg_r_used,
+                          r.pgg_r_cap,  r.thc_nmu,   r.thc_solver_mode, r.tiled_ri};
+      const int n = std::min(nc_i, 12);
+      for (int i = 0; i < n; ++i) counts_i[i] = cv[i];
+    }
+    if (arena_hw && nhw > 0) {
+      const unsigned long long hv[5] = {static_cast<unsigned long long>(r.arena_hw_start),
+                                        static_cast<unsigned long long>(r.arena_hw_grid),
+                                        static_cast<unsigned long long>(r.arena_hw_bia),
+                                        static_cast<unsigned long long>(r.arena_hw_dyson),
+                                        static_cast<unsigned long long>(r.arena_hw_mros)};
+      const int n = std::min(nhw, 5);
+      for (int i = 0; i < n; ++i) arena_hw[i] = hv[i];
     }
   });
 }

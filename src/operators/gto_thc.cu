@@ -24,6 +24,7 @@
 #include "core/phase_timer.hpp"
 #include "numerics/blas.hpp"
 #include "numerics/dense_solver.hpp"
+#include "numerics/host_lapack.hpp"
 #include "numerics/ozaki.hpp"
 #include "operators/gto_snk.hpp"
 
@@ -85,6 +86,62 @@ void scale_evec_inv_sqrt(Device& dev, int n, const double* evals, double floor_w
     const double w_eff = w > floor_w ? w : floor_w;
     v[idx] *= rsqrt(w_eff);
   });
+}
+
+// In-place right-side upper-triangular solve:
+//   transa == 'N': solves X U   = B -> B overwritten by B U^-1
+//   transa == 'T': solves X U^T = B -> B overwritten by B U^-T
+// Uses blocked right-looking TRSM with Ozaki INT8 gemm_f64 on weak-FP64 GPUs (zero extra m x n buffer!)
+// and native cuBLAS/hipBLAS trsm_real on fast-FP64 GPUs or small matrices.
+void blocked_trsm_right_upper(Device& dev, char transa, int m, int n, const double* u, int ldu, double* b, int ldb) {
+  if (m <= 0 || n <= 0) return;
+  constexpr int kNb = 512;
+  if (!ozaki_enabled(dev) || n <= kNb) {
+    trsm_real(dev, 'R', 'U', transa, 'N', m, n, 1.0, u, ldu, b, ldb);
+    return;
+  }
+  if (transa == 'N') {
+    for (int c0 = 0; c0 < n; c0 += kNb) {
+      const int nc = std::min(kNb, n - c0);
+      if (c0 > 0) {
+        gemm_f64(dev, 'N', 'N', m, nc, c0, -1.0, b, ldb, u + static_cast<i64>(c0) * ldu, ldu, 1.0,
+                 b + static_cast<i64>(c0) * ldb, ldb);
+      }
+      trsm_real(dev, 'R', 'U', 'N', 'N', m, nc, 1.0, u + c0 + static_cast<i64>(c0) * ldu, ldu,
+                b + static_cast<i64>(c0) * ldb, ldb);
+    }
+  } else {
+    const int nblk = (n + kNb - 1) / kNb;
+    for (int blk = nblk - 1; blk >= 0; --blk) {
+      const int c0 = blk * kNb;
+      const int nc = std::min(kNb, n - c0);
+      const int c1 = c0 + nc;
+      const int nt = n - c1;
+      if (nt > 0) {
+        gemm_f64(dev, 'N', 'T', m, nc, nt, -1.0, b + static_cast<i64>(c1) * ldb, ldb,
+                 u + c0 + static_cast<i64>(c1) * ldu, ldu, 1.0, b + static_cast<i64>(c0) * ldb, ldb);
+      }
+      trsm_real(dev, 'R', 'U', 'T', 'N', m, nc, 1.0, u + c0 + static_cast<i64>(c0) * ldu, ldu,
+                b + static_cast<i64>(c0) * ldb, ldb);
+    }
+  }
+}
+
+// Factor S = U^T U (upper triangle in d_s). Uses multi-threaded host LAPACK dpotrf on weak-FP64 GPUs
+// for large n >= 2048 (~4-5x faster than 1:64 FP64 GPU potrf), else native GPU potrf_real.
+int factor_s_cholesky_upper(Device& dev, double* d_s, int n) {
+  if (ozaki_enabled(dev) && host_lapack::available() && n >= 2048) {
+    const std::size_t nn = static_cast<std::size_t>(n) * static_cast<std::size_t>(n);
+    std::vector<double> h_s(nn);
+    dev.download(h_s.data(), d_s, nn * sizeof(double));
+    const int info = host_lapack::potrf_upper(n, h_s.data());
+    if (info == 0) {
+      dev.upload(d_s, h_s.data(), nn * sizeof(double));
+      return 0;
+    }
+    if (info > 0) return info;
+  }
+  return dense_solver::potrf_real(dev, d_s, n);
 }
 
 void build_x_mag_ao(Device& dev, int nao, int nmu, const double* d_x_ao, const double* d_ao_centers,
@@ -982,6 +1039,28 @@ std::vector<int> bomp_select_gpu(Device& dev, int nmu, int m_rows, const double*
   return piv;
 }
 
+void fill_probe_vectors(Device& dev, int nmu, double* d_v) {
+  const double inv_sm = 1.0 / std::sqrt(static_cast<double>(nmu));
+  const i64 nm64 = nmu;
+  parallel_for(dev, nm64, [=] __device__(i64 g) {
+    d_v[g] = inv_sm;
+    d_v[nm64 + g] = ((g & 1LL) == 0LL ? inv_sm : -inv_sm);
+  });
+}
+
+void extract_matrix_diag(Device& dev, int nmu, const double* d_s, double* d_diag) {
+  const i64 nm64 = nmu;
+  parallel_for(dev, nm64, [=] __device__(i64 g) { d_diag[g] = d_s[g + nm64 * g]; });
+}
+
+void zero_strict_lower(Device& dev, int nmu, double* d_s) {
+  const i64 nm64 = nmu;
+  const i64 n_zz = nm64 * nm64;
+  parallel_for(dev, n_zz, [=] __device__(i64 idx) {
+    if (idx % nm64 > idx / nm64) d_s[idx] = 0.0;
+  });
+}
+
 }  // namespace
 
 GtoThc::GtoThc(Device& dev, const GtoDf& df_lr, const std::vector<double>& points,
@@ -998,6 +1077,10 @@ GtoThc::GtoThc(Device& dev, const GtoDf& df_lr, const std::vector<double>& point
   LDFT_REQUIRE(const_cast<GtoDf&>(df_lr).device().id() == dev_.id(), "GtoThc: df_lr device mismatch");
   LDFT_REQUIRE(!df_lr.direct(), "GtoThc: df_lr must use stored B (not direct mode)");
   LDFT_REQUIRE(opt_.tikhonov > 0.0, "GtoThc: ThcOptions::tikhonov must be strictly positive");
+  if (opt_.theta_only) {
+    LDFT_REQUIRE(!opt_.build_mag && opt_.sr_omega == 0.0 && df_full == nullptr,
+                 "GtoThc: theta_only mode is for v7 LR energy-only (incompatible with build_mag, sr_omega, df_full)");
+  }
   if (df_full) {
     LDFT_REQUIRE(const_cast<GtoDf*>(df_full)->device().id() == dev_.id(), "GtoThc: df_full device mismatch");
     LDFT_REQUIRE(df_full->nao() == nao_, "GtoThc: df_full nao (" << df_full->nao() << ") != df_lr nao (" << nao_ << ")");
@@ -1144,6 +1227,115 @@ void GtoThc::ensure_ao_built() const {
     dev_.upload(d_chunk_act_, h_act.data(), h_act.size() * sizeof(int));
   }
 
+  if (opt_.theta_only) {
+    // 3-4 (v7 energy-only Theta-only path): solve Theta_lr * (S_thc + lambda I) = E_lr in place via
+    // factored Cholesky S = U^T U + blocked TRSM (conditioning & 2-vector residual checked, with
+    // syevd_real fallback). Never allocates persistent S^-1 (8m^2) or Z_lr / Z_lr_f32 (12m^2) nor
+    // separate E_lr scratch during build (saves 20m^2 persistent + 8*ne*m build peak).
+    // Ref: Parrish et al., JCP 137, 224106 (2012); Song & Martinez, JCP 147, 161723 (2017).
+    d_theta_lr_ = gpu_alloc<double>(n_tlr);
+    build_e_matrix(dev_, df_lr_, nao_, d_x_ao_, cdescs, d_chunk_pts_, d_chunk_act_, max_chunk_n_, max_chunk_na_,
+                   max_sparse_na_, any_sparse_chunk_, d_theta_lr_);
+    pt.mark("e_lr");
+
+    const char* force_ev = std::getenv("LOUPDFT_THC_FORCE_SYEVD");
+    const bool force_syevd = (force_ev && std::strcmp(force_ev, "1") == 0);
+
+    bool factored_ok = false;
+    double solve_res = 0.0;
+    {
+      ArenaScope sc_s(dev_.arena());
+      double* d_s = dev_.arena().alloc<double>(n_zz);
+      gemm_f64(dev_, 'T', 'N', nmu_, nmu_, nao_, 1.0, d_x_ao_, nao_, d_x_ao_, nao_, 0.0, d_s, nmu_);
+      square_and_tikhonov(dev_, nmu_, opt_.tikhonov, d_s);
+
+      // Build 2 deterministic probe vectors V (nmu x 2) and capture E_lr @ V before in-place TRSM.
+      double* d_v = dev_.arena().alloc<double>(2LL * nmu_);
+      double* d_ev = dev_.arena().alloc<double>(2LL * naux_lr_);
+      fill_probe_vectors(dev_, nmu_, d_v);
+      gemm_f64(dev_, 'N', 'N', naux_lr_, 2, nmu_, 1.0, d_theta_lr_, naux_lr_, d_v, nmu_, 0.0, d_ev, naux_lr_);
+      std::vector<double> h_ev(static_cast<std::size_t>(2LL * naux_lr_));
+      dev_.download(h_ev.data(), d_ev, h_ev.size() * sizeof(double));
+
+      const int info = force_syevd ? 1 : factor_s_cholesky_upper(dev_, d_s, nmu_);
+      if (info == 0) {
+        double* d_diag = dev_.arena().alloc<double>(nmu_);
+        extract_matrix_diag(dev_, nmu_, d_s, d_diag);
+        std::vector<double> h_diag(nmu_);
+        dev_.download(h_diag.data(), d_diag, static_cast<std::size_t>(nmu_) * sizeof(double));
+        double u_min = std::numeric_limits<double>::infinity();
+        double u_max = 0.0;
+        bool diag_ok = true;
+        for (double u : h_diag) {
+          if (!std::isfinite(u) || u <= 0.0) {
+            diag_ok = false;
+            break;
+          }
+          u_min = std::min(u_min, u);
+          u_max = std::max(u_max, u);
+        }
+        const double u_floor = 0.25 * std::sqrt(opt_.tikhonov);
+        if (diag_ok && u_min >= u_floor && std::isfinite(u_max)) {
+          blocked_trsm_right_upper(dev_, 'N', naux_lr_, nmu_, d_s, nmu_, d_theta_lr_, naux_lr_);
+          blocked_trsm_right_upper(dev_, 'T', naux_lr_, nmu_, d_s, nmu_, d_theta_lr_, naux_lr_);
+
+          // Zero strict lower triangle of U so d_s is exact upper-triangular U, then verify
+          // ||Theta (U^T U V) - E V||_2 / ||E V||_2 <= 1e-6 on the 2 deterministic probe vectors.
+          zero_strict_lower(dev_, nmu_, d_s);
+          double* d_uv = dev_.arena().alloc<double>(2LL * nmu_);
+          double* d_sv = dev_.arena().alloc<double>(2LL * nmu_);
+          double* d_tsv = dev_.arena().alloc<double>(2LL * naux_lr_);
+          gemm_f64(dev_, 'N', 'N', nmu_, 2, nmu_, 1.0, d_s, nmu_, d_v, nmu_, 0.0, d_uv, nmu_);
+          gemm_f64(dev_, 'T', 'N', nmu_, 2, nmu_, 1.0, d_s, nmu_, d_uv, nmu_, 0.0, d_sv, nmu_);
+          gemm_f64(dev_, 'N', 'N', naux_lr_, 2, nmu_, 1.0, d_theta_lr_, naux_lr_, d_sv, nmu_, 0.0, d_tsv, naux_lr_);
+          std::vector<double> h_tsv(h_ev.size());
+          dev_.download(h_tsv.data(), d_tsv, h_tsv.size() * sizeof(double));
+          double diff2 = 0.0, ref2 = 0.0;
+          bool res_finite = true;
+          for (std::size_t q = 0; q < h_ev.size(); ++q) {
+            if (!std::isfinite(h_tsv[q])) {
+              res_finite = false;
+              break;
+            }
+            const double d = h_tsv[q] - h_ev[q];
+            diff2 += d * d;
+            ref2 += h_ev[q] * h_ev[q];
+          }
+          solve_res = res_finite ? std::sqrt(diff2 / std::max(ref2, 1.0e-30)) : std::numeric_limits<double>::infinity();
+          if (res_finite && solve_res <= 1.0e-6) {
+            factored_ok = true;
+          }
+        }
+      }
+
+      if (!factored_ok) {
+        // Stable eigensolver fallback: S = V diag(w) V^T, V_s = V diag(1/sqrt(max(w, lam))),
+        // Theta_lr = (E_lr V_s) V_s^T without ever storing dense S^-1 (8m^2) or Z_lr (12m^2).
+        gemm_f64(dev_, 'T', 'N', nmu_, nmu_, nao_, 1.0, d_x_ao_, nao_, d_x_ao_, nao_, 0.0, d_s, nmu_);
+        square_and_tikhonov(dev_, nmu_, opt_.tikhonov, d_s);
+        double* d_evals = dev_.arena().alloc<double>(nmu_);
+        dense_solver::syevd_real(dev_, d_s, nmu_, d_evals);
+        scale_evec_inv_sqrt(dev_, nmu_, d_evals, opt_.tikhonov, d_s);
+        build_e_matrix(dev_, df_lr_, nao_, d_x_ao_, cdescs, d_chunk_pts_, d_chunk_act_, max_chunk_n_, max_chunk_na_,
+                       max_sparse_na_, any_sparse_chunk_, d_theta_lr_);
+        double* d_y = dev_.arena().alloc<double>(n_tlr);
+        gemm_f64(dev_, 'N', 'N', naux_lr_, nmu_, nmu_, 1.0, d_theta_lr_, naux_lr_, d_s, nmu_, 0.0, d_y, naux_lr_);
+        gemm_f64(dev_, 'N', 'T', naux_lr_, nmu_, nmu_, 1.0, d_y, naux_lr_, d_s, nmu_, 0.0, d_theta_lr_, naux_lr_);
+        ao_solver_mode_ = 3;
+      } else {
+        ao_solver_mode_ = 1;
+      }
+      ao_solve_residual_ = solve_res;
+    }  // d_s (8m^2) released immediately!
+    pt.mark("theta_solve");
+
+    d_theta_lr_f32_ = gpu_alloc<float>(n_tlr);
+    cast_d2f_buf(dev_, n_tlr, d_theta_lr_, d_theta_lr_f32_);
+    pt.mark("theta_f32");
+    ao_built_ = true;
+    return;
+  }
+
   // 3. Smooth C^inf Tikhonov inverse S^-1 = (S_thc + lambda I)^-1, S_thc = (X^T X) o (X^T X)
   //    (Song & Martinez, JCP 147, 161723 (2017)).
   d_sinv_ = gpu_alloc<double>(n_zz);
@@ -1155,6 +1347,7 @@ void GtoThc::ensure_ao_built() const {
     const int info = dense_solver::cholesky_upper_inv_real(dev_, d_s, nmu_);
     if (info == 0) {
       gemm_f64(dev_, 'N', 'T', nmu_, nmu_, nmu_, 1.0, d_s, nmu_, d_s, nmu_, 0.0, d_sinv_, nmu_);
+      ao_solver_mode_ = 2;
     } else {
       gemm_f64(dev_, 'T', 'N', nmu_, nmu_, nao_, 1.0, d_x_ao_, nao_, d_x_ao_, nao_, 0.0, d_s, nmu_);
       square_and_tikhonov(dev_, nmu_, opt_.tikhonov, d_s);
@@ -1162,6 +1355,7 @@ void GtoThc::ensure_ao_built() const {
       dense_solver::syevd_real(dev_, d_s, nmu_, d_evals);
       scale_evec_inv_sqrt(dev_, nmu_, d_evals, opt_.tikhonov, d_s);
       gemm_f64(dev_, 'N', 'T', nmu_, nmu_, nmu_, 1.0, d_s, nmu_, d_s, nmu_, 0.0, d_sinv_, nmu_);
+      ao_solver_mode_ = 3;
     }
     symmetrize_inplace(dev_, nmu_, d_sinv_);
   }
@@ -1684,6 +1878,8 @@ void GtoThc::release_all() noexcept {
   free_p(d_chunk_act_);
   sr_npairs_ = 0;
   ao_built_ = false;
+  ao_solver_mode_ = 0;
+  ao_solve_residual_ = 0.0;
   if (prev_dev >= 0 && prev_dev != dev_.id()) (void)gpuSetDevice(prev_dev);
 }
 
@@ -1719,6 +1915,7 @@ void GtoThc::eval_mo_mag(const double* d_c, int ncol, double* d_x_mag_mo) const 
 
 void GtoThc::grad_pullback_lr(const double* d_dz_lr, double* d_e_bar, double* d_x_bar) const {
   if (!d_e_bar && !d_x_bar) return;
+  LDFT_REQUIRE(!opt_.theta_only, "GtoThc::grad_pullback_lr requires full THC (theta_only=false)");
   LDFT_REQUIRE(d_dz_lr != nullptr, "GtoThc::grad_pullback_lr: null d_dz_lr");
   ensure_ao_built();
   dev_.make_current();

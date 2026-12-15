@@ -243,38 +243,56 @@ def _fermi_occ(eps: np.ndarray, nelec: int, sigma: float, max_occ: float = 1.0) 
     return max_occ / (1.0 + np.exp(x))
 
 
-def prune_auxmol_lr(auxmol, omega: float, thr: float = 1e-6):
+def prune_auxmol_lr(auxmol, omega: float, thr: float = 1e-6, *, return_metric: bool = False):
     """Pivoted-Cholesky shell pruning of auxiliary basis for smooth erf(omega r)/r kernel.
     Stops when max diagonal residual of M^{lr}_{PQ} drops below `thr`, keeping only active shells.
     This is an energy approximation, not an error bound. Pivot changes can be discontinuous in geometry.
+    When `return_metric=True`, returns `(pruned_auxmol, m_sub)` reusing the computed `int2c2e` matrix.
     """
     if thr <= 0.0 or omega <= 0.0:
-        return auxmol
+        return (auxmol, None) if return_metric else auxmol
     with auxmol.with_range_coulomb(omega):
         m = auxmol.intor("int2c2e")
     n = m.shape[0]
-    diag = np.diag(m).copy()
-    L = np.zeros((n, n))
-    piv = []
-    for k in range(n):
-        i = int(np.argmax(diag))
-        if diag[i] < thr:
-            break
-        piv.append(i)
-        r = np.sqrt(diag[i])
-        v = m[:, i] - L[:, :k] @ L[i, :k]
-        L[:, k] = v / r
-        diag -= L[:, k] ** 2
-        diag[i] = 0.0
-    if not piv:
-        return auxmol
-    piv_arr = np.asarray(piv)
+    piv_arr = None
+    try:
+        from scipy.linalg import lapack
+
+        _, piv_1, rank, info = lapack.dpstrf(m, lower=1, tol=float(thr))
+        if info >= 0 and rank > 0:
+            piv_arr = np.asarray(piv_1[: int(rank)], dtype=np.intp) - 1
+        elif info >= 0 and rank == 0:
+            piv_arr = np.empty(0, dtype=np.intp)
+    except Exception:
+        piv_arr = None
+
+    if piv_arr is None:
+        diag = np.diag(m).copy()
+        L = np.zeros((n, n))
+        piv = []
+        for k in range(n):
+            i = int(np.argmax(diag))
+            if diag[i] < thr:
+                break
+            piv.append(i)
+            r = np.sqrt(diag[i])
+            v = m[:, i] - L[:, :k] @ L[i, :k]
+            L[:, k] = v / r
+            diag -= L[:, k] ** 2
+            diag[i] = 0.0
+        piv_arr = np.asarray(piv, dtype=np.intp)
+
+    if piv_arr.size == 0:
+        return (auxmol, np.ascontiguousarray(m)) if return_metric else auxmol
     ao_loc = auxmol.ao_loc_nr()
     keep_shells = [s for s in range(auxmol.nbas) if np.any((piv_arr >= ao_loc[s]) & (piv_arr < ao_loc[s + 1]))]
     if len(keep_shells) >= auxmol.nbas:
-        return auxmol
+        return (auxmol, np.ascontiguousarray(m)) if return_metric else auxmol
     sub = auxmol.copy()
     sub._bas = np.ascontiguousarray(auxmol._bas[keep_shells])
+    if return_metric:
+        keep_ao = np.concatenate([np.arange(ao_loc[s], ao_loc[s + 1]) for s in keep_shells])
+        return sub, np.ascontiguousarray(m[np.ix_(keep_ao, keep_ao)])
     return sub
 
 

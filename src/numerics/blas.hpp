@@ -29,6 +29,11 @@ void gemm_batched(const Device& dev, char op_a, char op_b, int m, int n, int k, 
 void gemm_product32(const Device& dev, char op_b, int m, int n, int k, const float* a, int lda, const float* b,
                     int ldb, float* c, int ldc, bool tf32);
 
+// Real double-precision triangular solve: op(A) X = alpha B (side='L') or X op(A) = alpha B (side='R'),
+// overwriting B (m x n col-major). uplo in {'U','L'}, transa in {'N','T'}, diag in {'N','U'}.
+void trsm_real(const Device& dev, char side, char uplo, char transa, char diag, int m, int n, double alpha,
+               const double* a, int lda, double* b, int ldb);
+
 // Tensor-core dispatch mode for single-precision correlation GEMMs (FP32 and c32).
 //   Simt:      native FP32 SIMT (SGEMM / CGEMM), 24-bit mantissa.
 //   Tf32:      TF32 tensor cores (10-bit mantissa, FP32 accumulation) on CUDA cc >= 80;

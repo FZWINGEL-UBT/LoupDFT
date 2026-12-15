@@ -83,7 +83,7 @@ inline int grid_for(i64 n) { return static_cast<int>(std::min<i64>(65535, std::m
 void GtoDf::unpack(int p0, int pb, double* u) const {
   if (p0 < nd_ || !stage_[0]) return unpack_launch(dev_, bcol(p0), npair_, orb_.nsph, pb, u, row_index_);
   const double* st = stage_block(p0, pb);
-  unpack_launch(dev_, st, npair_, orb_.nsph, pb, u);
+  unpack_launch(dev_, st, npair_, orb_.nsph, pb, u, row_index_);
   j_on_block(p0, pb, st);
   release_block(st);
 }
@@ -91,7 +91,7 @@ void GtoDf::unpack(int p0, int pb, double* u) const {
 void GtoDf::unpack(int p0, int pb, float* u) const {
   if (p0 < nd_ || !stage_[0]) return unpack_launch(dev_, bcol(p0), npair_, orb_.nsph, pb, u, row_index_);
   const double* st = stage_block(p0, pb);
-  unpack_launch(dev_, st, npair_, orb_.nsph, pb, u);
+  unpack_launch(dev_, st, npair_, orb_.nsph, pb, u, row_index_);
   j_on_block(p0, pb, st);
   release_block(st);
 }
@@ -114,7 +114,7 @@ bool GtoDf::coulomb_defer(const double* d) {
     return true;
   }
   if (!stage_[0]) return false;  // not split / no staging: the caller uses coulomb
-  pack_sym_d(dev_, d, orb_.nsph, pj_dp_, nullptr);
+  pack_sym_d(dev_, d, orb_.nsph, pj_dp_, row_index_);
   dev_.zero(pj_jp_, npair_ * sizeof(double));
   pj_done_.assign((naux_eff_ - nd_ + pblk_ - 1) / pblk_, 0);
   pj_active_ = true;
@@ -147,7 +147,7 @@ void GtoDf::coulomb_take(double* j) {
     gemm(dev_, 'T', 'N', nd_, 1, np, 1.0, b_, np, pj_dp_, np, 0.0, pj_c_, nd_);
     gemm(dev_, 'N', 'N', np, 1, nd_, 1.0, b_, np, pj_c_, nd_, 1.0, pj_jp_, np);
   }
-  unpack_sym_j(dev_, pj_jp_, ns, j);
+  unpack_sym_j(dev_, pj_jp_, ns, j, row_index_);
 }
 
 void ExchangeCache32::reserve(Device& dev, int n, int naux, int width, bool allow_external) {
@@ -834,8 +834,9 @@ void GtoDf::build(const double* w, int naux_eff) {
   naux_eff_ = nau;
   b32_.release();
   auto& ar = dev_.arena();
-  const bool resident = !direct_ && (ndev_req_ < 0 || ndev_req_ >= nau);
-  const auto rows = resident ? fit_rows(orb_h_, pairs_, orb_.ncart, nau) : std::vector<int>{};
+  // Enable screened AO-pair row compaction for ALL stored dense fits (both resident and host-spilled):
+  // cuts device B, pinned host B, staging blocks, and PCIe traffic by 3x-5x on extended molecules.
+  const auto rows = !direct_ ? fit_rows(orb_h_, pairs_, orb_.ncart, nau) : std::vector<int>{};
   npair_ = rows.empty() ? npair() : static_cast<int>(rows.size());
   // LOUPDFT_GTO_UNPACK_MB: the block budget (tests: several blocks on small molecules)
   const char* ub_env = std::getenv("LOUPDFT_GTO_UNPACK_MB");
@@ -894,10 +895,48 @@ void GtoDf::build(const double* w, int naux_eff) {
     // Spectrally compressed build (smooth erf(omega r)/r kernel): B = B_raw W_r^T (np x nau).
     if (np == 0) return;
     if (nd_ == nau) {
-      // Entire compressed B fits on device: accumulate directly on GPU without ever storing B_raw.
-      dev_.zero(b_, static_cast<std::size_t>(np) * nd_ * sizeof(double));
+      // Entire compressed B fits on device: buffer packed 3-center columns into k_buf-wide panels
+      // so gemm engages Ozaki INT8 Tensor Cores (k >= 16) instead of falling back to native FP64
+      // on small cartesian_blocks chunks and thrashing HBM on b_.
       ArenaScope packing(ar);
       const int* active = upload_fit_rows(dev_, ns, rows, row_index_);
+      const std::size_t room_p = ar.capacity() - ar.used();
+      const i64 col_b = std::max<i64>(np * static_cast<i64>(sizeof(double)), 1LL);
+      const int k_buf = static_cast<int>(
+          std::min<i64>({static_cast<i64>(nau_raw), 256LL, static_cast<i64>((room_p * 30 / 100) / col_b)}));
+      if (k_buf >= 32) {
+        double* bp_buf = ar.alloc<double>(np * k_buf);
+        int acc_p0 = 0, acc_cols = 0;
+        bool b_init = false;
+        auto flush_acc = [&]() {
+          if (acc_cols <= 0) return;
+          gemm(dev_, 'N', 'N', static_cast<int>(np), nd_, acc_cols, 1.0, bp_buf, static_cast<int>(np),
+               w_ + acc_p0, nau_raw, b_init ? 1.0 : 0.0, b_, static_cast<int>(np));
+          b_init = true;
+          acc_p0 += acc_cols;
+          acc_cols = 0;
+        };
+        cartesian_blocks("build", 0, [&](int p0, int pb, int c0, int, const double* x, double*) {
+          if (pb > k_buf) {
+            flush_acc();
+            ArenaScope sc_one(ar);
+            double* bp_tmp = ar.alloc<double>(np * pb);
+            pack_3c(dev_, orb_, aux_, p0, pb, c0, x, bp_tmp, active, npair_);
+            gemm(dev_, 'N', 'N', static_cast<int>(np), nd_, pb, 1.0, bp_tmp, static_cast<int>(np),
+                 w_ + p0, nau_raw, b_init ? 1.0 : 0.0, b_, static_cast<int>(np));
+            b_init = true;
+            acc_p0 = p0 + pb;
+            return;
+          }
+          if (acc_cols + pb > k_buf) flush_acc();
+          pack_3c(dev_, orb_, aux_, p0, pb, c0, x, bp_buf + static_cast<i64>(acc_cols) * np, active, npair_);
+          acc_cols += pb;
+        });
+        flush_acc();
+        if (!b_init) dev_.zero(b_, static_cast<std::size_t>(np) * nd_ * sizeof(double));
+        return;
+      }
+      dev_.zero(b_, static_cast<std::size_t>(np) * nd_ * sizeof(double));
       cartesian_blocks("build", np, [&](int p0, int pb, int c0, int, const double* x, double* bp) {
         pack_3c(dev_, orb_, aux_, p0, pb, c0, x, bp, active, npair_);
         gemm(dev_, 'N', 'N', static_cast<int>(np), nd_, pb, 1.0, bp, static_cast<int>(np), w_ + p0, nau_raw, 1.0, b_,
@@ -982,6 +1021,115 @@ void GtoDf::build(const double* w, int naux_eff) {
       const i64 max_kb = std::max<i64>(
           16, static_cast<i64>(0.12 * static_cast<double>(room_b) / std::max<double>(8.0 * static_cast<double>(nau), 1.0)));
       const int kb = static_cast<int>(std::min<i64>({static_cast<i64>(buf_cols), 4096LL, max_kb, pin_doubles}));
+      const bool can_pipe =
+          (h_pin_raw != nullptr) && (kb == buf_cols) && (np > 1) && (pin_doubles >= 2 * (static_cast<i64>(kb) + nh));
+
+      if (can_pipe) {
+        // Double-buffered pinned row-panel pipeline overlapping CPU pack/scatter, H2D, GPU GEMM, and D2H.
+        ensure_pipe();
+        auto cs = static_cast<gpuStream_t>(copy_stream_);
+        const i64 half_pin = pin_doubles / 2;
+        const i64 gpu_cap_d = std::min<i64>(i64(64) << 20, static_cast<i64>((0.35 * static_cast<double>(room_b)) / 8.0));
+        const i64 nr_gpu = gpu_cap_d / std::max<i64>(1, 2 * (static_cast<i64>(kb) + nau));
+        const i64 nr_pin = half_pin / std::max<i64>(1, static_cast<i64>(kb) + nh);
+        const i64 nr = std::min<i64>({np, nr_gpu, nr_pin});
+        if (nr >= 1 && (np > nr)) {
+          double* d_in_s[2] = {ar.alloc<double>(nr * kb), ar.alloc<double>(nr * kb)};
+          double* d_out_s[2] = {ar.alloc<double>(nr * nau), ar.alloc<double>(nr * nau)};
+          double* h_in_s[2] = {h_pin, h_pin + half_pin};
+          double* h_out_s[2] = {h_pin + nr * kb, h_pin + half_pin + nr * kb};
+          gpuEvent_t ev_h2d[2] = {nullptr, nullptr};
+          gpuEvent_t ev_gemm[2] = {nullptr, nullptr};
+          gpuEvent_t ev_d2h[2] = {nullptr, nullptr};
+          for (int s = 0; s < 2; ++s) {
+            LDFT_CUDA(gpuEventCreateWithFlags(&ev_h2d[s], gpuEventDisableTiming));
+            LDFT_CUDA(gpuEventCreateWithFlags(&ev_gemm[s], gpuEventDisableTiming));
+            LDFT_CUDA(gpuEventCreateWithFlags(&ev_d2h[s], gpuEventDisableTiming));
+          }
+          struct EvGuard {
+            gpuEvent_t* a;
+            gpuEvent_t* b;
+            gpuEvent_t* c;
+            ~EvGuard() {
+              for (int s = 0; s < 2; ++s) {
+                if (a[s]) gpuEventDestroy(a[s]);
+                if (b[s]) gpuEventDestroy(b[s]);
+                if (c[s]) gpuEventDestroy(c[s]);
+              }
+            }
+          } eg{ev_h2d, ev_gemm, ev_d2h};
+
+          struct Pending {
+            bool active = false;
+            i64 r0 = 0;
+            i64 m = 0;
+          } pend[2];
+
+          auto finish_slot = [&](int s) {
+            if (!pend[s].active) return;
+            LDFT_CUDA(gpuEventSynchronize(ev_d2h[s]));
+            const double* src_pin = h_out_s[s];
+            const i64 r0_p = pend[s].r0;
+            const i64 m_p = pend[s].m;
+            if (first_flush) {
+#pragma omp parallel for schedule(static)
+              for (int q = 0; q < nh; ++q)
+                std::memcpy(bh_ + static_cast<i64>(q) * np + r0_p, src_pin + static_cast<i64>(q) * m_p,
+                            static_cast<std::size_t>(m_p) * sizeof(double));
+            } else {
+#pragma omp parallel for schedule(static)
+              for (int q = 0; q < nh; ++q) {
+                double* dst = bh_ + static_cast<i64>(q) * np + r0_p;
+                const double* src = src_pin + static_cast<i64>(q) * m_p;
+                for (i64 r = 0; r < m_p; ++r) dst[r] += src[r];
+              }
+            }
+            pend[s].active = false;
+          };
+
+          int slot_idx = 0;
+          for (i64 r0 = 0; r0 < np; r0 += nr, ++slot_idx) {
+            const int s = slot_idx & 1;
+            finish_slot(s);
+            const i64 m = std::min(nr, np - r0);
+            const double* src_base = bh_raw.get() + r0;
+            double* dst_pin = h_in_s[s];
+#pragma omp parallel for schedule(static)
+            for (int c = 0; c < buf_cols; ++c)
+              std::memcpy(dst_pin + static_cast<i64>(c) * m, src_base + static_cast<i64>(c) * np,
+                          static_cast<std::size_t>(m) * sizeof(double));
+            LDFT_CUDA(gpuMemcpyAsync(d_in_s[s], h_in_s[s], static_cast<std::size_t>(m) * buf_cols * sizeof(double),
+                                     gpuMemcpyHostToDevice, cs));
+            LDFT_CUDA(gpuEventRecord(ev_h2d[s], cs));
+            LDFT_CUDA(gpuStreamWaitEvent(dev_.stream(), ev_h2d[s], 0));
+            gemm(dev_, 'N', 'N', static_cast<int>(m), nau, buf_cols, 1.0, d_in_s[s], static_cast<int>(m), w_ + buf_p0,
+                 nau_raw, 0.0, d_out_s[s], static_cast<int>(m));
+            if (nd_ > 0) {
+              double* bd = b_ + r0;
+              const double* tt = d_out_s[s];
+              const i64 ld_b = np;
+              const bool overwrite = first_flush;
+              parallel_for(dev_, m * nd_, [bd, tt, m, ld_b, overwrite] __device__(i64 i) {
+                const i64 r = i % m, q = i / m;
+                double* dst = bd + q * ld_b + r;
+                *dst = overwrite ? tt[i] : (*dst + tt[i]);
+              });
+            }
+            LDFT_CUDA(gpuEventRecord(ev_gemm[s], dev_.stream()));
+            LDFT_CUDA(gpuStreamWaitEvent(cs, ev_gemm[s], 0));
+            LDFT_CUDA(gpuMemcpyAsync(h_out_s[s], d_out_s[s] + static_cast<i64>(nd_) * m,
+                                     static_cast<std::size_t>(m) * nh * sizeof(double), gpuMemcpyDeviceToHost, cs));
+            LDFT_CUDA(gpuEventRecord(ev_d2h[s], cs));
+            pend[s] = Pending{true, r0, m};
+          }
+          finish_slot(0);
+          finish_slot(1);
+          dev_.sync();
+          first_flush = false;
+          return;
+        }
+      }
+
       const i64 gpu_cap_d = std::min<i64>(i64(64) << 20, static_cast<i64>((0.35 * static_cast<double>(room_b)) / 8.0));
       const i64 nr_gpu = std::max<i64>(1, gpu_cap_d / std::max<i64>(1, static_cast<i64>(kb) + nau));
       const i64 nr_pin = std::max<i64>(1, pin_doubles / std::max<i64>(1, std::max(kb, nh)));
@@ -1082,18 +1230,28 @@ void GtoDf::build(const double* w, int naux_eff) {
       const int device = std::clamp(nd_ - p0, 0, pb);
       if (device) pack_3c(dev_, orb_, aux_, p0, device, c0, x, b_ + p0 * np, active, npair_);
       if (device < pb)
-        pack_3c(dev_, orb_, aux_, p0 + device, pb - device, c0, x, bh_ + (p0 + device - nd_) * np);
+        pack_3c(dev_, orb_, aux_, p0 + device, pb - device, c0, x, bh_ + (p0 + device - nd_) * np, active, npair_);
     });
   }
   ArenaScope sc(ar);
   PhaseTimer pt(dev_, "build");
-  // B <- B_raw W^T, in chunks of pair rows
-  const i64 room2 = static_cast<i64>(ar.capacity() - ar.used()) / 8 - 1024;
-  const i64 nr = std::min<i64>(np, std::max<i64>(1, room2 / (4 * static_cast<i64>(nau))));  // room for gemm_f64
-  double* t = ar.alloc<double>(nr * nau);
+  // B <- B_raw W^T, in chunks of pair rows. When split to host (nd < nau), stage each row chunk
+  // of bh_ onto device once (avoiding repeated zero-copy PCIe GEMM reads and uncoalesced PCIe stores).
   const int nd = nd_;
+  const int nh = nau - nd;
+  const i64 room2 = static_cast<i64>(ar.capacity() - ar.used()) / 8 - 1024;
+  const i64 per_row_words = 4 * static_cast<i64>(nau) + (nh > 0 ? static_cast<i64>(nh) : 0);
+  const i64 nr = std::min<i64>(np, std::max<i64>(1, room2 / std::max<i64>(per_row_words, 1)));
+  double* t = ar.alloc<double>(nr * nau);
+  double* d_bh = (nh > 0) ? ar.alloc<double>(nr * nh) : nullptr;
   for (i64 r0 = 0; r0 < np; r0 += nr) {
     const i64 m = std::min(nr, np - r0);
+    if (nh > 0) {
+      LDFT_CUDA(gpuMemcpy2DAsync(d_bh, static_cast<std::size_t>(m) * sizeof(double), bh_ + r0,
+                                 static_cast<std::size_t>(np) * sizeof(double),
+                                 static_cast<std::size_t>(m) * sizeof(double), nh, gpuMemcpyHostToDevice,
+                                 dev_.stream()));
+    }
     // t = B[rows, :] W^T: the device columns with W^T's first nd rows, the host columns with the rest.
     // Lower W: output columns q0..q1 need only rows 0..q1 of W^T (upper triangular).
     const int qb = w_lower_ ? 512 : nau;
@@ -1106,17 +1264,25 @@ void GtoDf::build(const double* w, int naux_eff) {
         gemm(dev_, 'N', 'N', static_cast<int>(m), nq, kd, 1.0, b_ + r0, static_cast<int>(np), wq, nau, 0.0, tq,
              static_cast<int>(m));
       if (kq > nd)
-        gemm(dev_, 'N', 'N', static_cast<int>(m), nq, kq - nd, 1.0, bh_ + r0, static_cast<int>(np), wq + nd, nau,
+        gemm(dev_, 'N', 'N', static_cast<int>(m), nq, kq - nd, 1.0, d_bh, static_cast<int>(m), wq + nd, nau,
              kd > 0 ? 1.0 : 0.0, tq, static_cast<int>(m));
     }
-    double* bd = b_ ? b_ + r0 : nullptr;
-    double* bh = bh_ ? bh_ + r0 : nullptr;
-    const double* tt = t;
-    parallel_for(dev_, m * nau, [=] __device__(i64 i) {
-      const i64 r = i % m, q = i / m;
-      (q < nd ? bd + q * np : bh + (q - nd) * np)[r] = tt[i];
-    });
+    if (nd > 0) {
+      double* bd = b_ + r0;
+      const double* tt = t;
+      parallel_for(dev_, m * nd, [=] __device__(i64 i) {
+        const i64 r = i % m, q = i / m;
+        bd[q * np + r] = tt[i];
+      });
+    }
+    if (nh > 0) {
+      LDFT_CUDA(gpuMemcpy2DAsync(bh_ + r0, static_cast<std::size_t>(np) * sizeof(double),
+                                 t + static_cast<i64>(nd) * m, static_cast<std::size_t>(m) * sizeof(double),
+                                 static_cast<std::size_t>(m) * sizeof(double), nh, gpuMemcpyDeviceToHost,
+                                 dev_.stream()));
+    }
   }
+  if (nh > 0) dev_.sync();
   pt.mark("fit_W");
 }
 
@@ -1211,7 +1377,7 @@ void GtoDf::coulomb(const double* d, double* j) {
   } else {
     // one pass over each host block: c_P = B_P^T dp, J += B_P c_P (the fit is per auxiliary function)
     double* dp = dev_.arena().alloc<double>(np);
-    pack_sym_d(dev_, d, ns, dp, nullptr);
+    pack_sym_d(dev_, d, ns, dp, row_index_);
     if (nd_ > 0) {
       gemm(dev_, 'T', 'N', nd_, 1, static_cast<int>(np), 1.0, b_, static_cast<int>(np), dp, static_cast<int>(np),
            0.0, c, nd_);

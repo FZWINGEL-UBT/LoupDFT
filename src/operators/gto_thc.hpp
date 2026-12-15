@@ -68,6 +68,7 @@ struct ThcOptions {
   double sr_pair_thr = 1.0e-10; // drop |Z_sr(g,h)| below threshold
   double sr_rcut_mult = 4.6;    // spatial cutoff R_sr = sr_rcut_mult / sr_omega (~10.95 bohr at 0.42; erfc < 1e-10)
   bool build_mag = false;       // build AO-level magnetic collocation X_mag[3 x nao x nmu] for GIAO Theorem 3
+  bool theta_only = false;      // v7 energy-only mode: build Theta_lr via factored S solve, skip S^-1 and Z_lr (saves 20m^2)
 };
 
 class GtoThc {
@@ -97,17 +98,33 @@ class GtoThc {
   bool has_mag() const { return d_x_mag_ != nullptr; }
   bool has_full_df() const { return df_full_ != nullptr; }
   bool prune_enabled() const { return prune_enabled_; }
+  bool theta_only() const { return opt_.theta_only; }
+  // 0=not yet built, 1=factored Cholesky+TRSM (theta_only), 2=explicit Cholesky S^-1, 3=syevd eigensolver fallback.
+  int ao_solver_mode() const { return ao_solver_mode_; }
+  double ao_solve_residual() const { return ao_solve_residual_; }
 
   // Column-major device arrays (O(N^2) storage!). AO-level S^-1/Theta/Z are built lazily if
   // deferred under LOUPDFT_THC_PRUNE=1 (ground-state energy mode) and eagerly when build_mag=true,
   // sr_omega > 0, or LOUPDFT_THC_PRUNE=0.
   const double* d_x_ao() const { return d_x_ao_; }          // nao x nmu (w_g^{1/4} chi_alpha(r_g))
   const float*  d_x_ao_f32() const { return d_x_ao_f32_; }  // nao x nmu (FP32)
-  const double* d_sinv() const { ensure_ao_built(); return d_sinv_; }
+  const double* d_sinv() const {
+    LDFT_REQUIRE(!opt_.theta_only, "GtoThc::d_sinv() unavailable in theta_only mode");
+    ensure_ao_built();
+    return d_sinv_;
+  }
   const double* d_theta_lr() const { ensure_ao_built(); return d_theta_lr_; }
   const float*  d_theta_lr_f32() const { ensure_ao_built(); return d_theta_lr_f32_; }
-  const double* d_z_lr() const { ensure_ao_built(); return d_z_lr_; }
-  const float*  d_z_lr_f32() const { ensure_ao_built(); return d_z_lr_f32_; }
+  const double* d_z_lr() const {
+    LDFT_REQUIRE(!opt_.theta_only, "GtoThc::d_z_lr() unavailable in theta_only mode");
+    ensure_ao_built();
+    return d_z_lr_;
+  }
+  const float*  d_z_lr_f32() const {
+    LDFT_REQUIRE(!opt_.theta_only, "GtoThc::d_z_lr_f32() unavailable in theta_only mode");
+    ensure_ao_built();
+    return d_z_lr_f32_;
+  }
   const double* d_theta_full() const { ensure_ao_built(); return d_theta_full_; }
   const float*  d_theta_full_f32() const { ensure_ao_built(); return d_theta_full_f32_; }
   const double* d_z_full() const { ensure_ao_built(); return d_z_full_; }
@@ -169,6 +186,8 @@ class GtoThc {
   int naux_full_ = 0;
   bool prune_enabled_ = true;
   mutable bool ao_built_ = false;
+  mutable int ao_solver_mode_ = 0;
+  mutable double ao_solve_residual_ = 0.0;
 
   double* d_x_ao_ = nullptr;
   float*  d_x_ao_f32_ = nullptr;

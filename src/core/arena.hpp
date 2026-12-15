@@ -71,6 +71,10 @@ class Arena {
   std::size_t capacity() const { return cap_; }
   std::size_t used() const { return top_; }
   std::size_t high_water() const { return high_; }
+  void reset_high_water() { high_ = top_; }
+  void restore_high_water(std::size_t h) {
+    if (h > high_) high_ = h;
+  }
   bool checked() const { return checked_; }
   // Back to mark m with the high-water mark there as well (a pooled device handed to its next user).
   void reset_to(Mark m) {

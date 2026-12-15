@@ -22,9 +22,11 @@ References:
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import ctypes
 import os
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -123,6 +125,10 @@ def _bind_v7_api(c_lib):
             ],
             ci,
         ),
+        "ldft_gto_v7_last_stats": (
+            [vp, dp, ci, ip, ci, ctypes.POINTER(ctypes.c_ulonglong), ci],
+            ci,
+        ),
     }
 
     for name, (argtypes, restype) in required_sigs.items():
@@ -155,7 +161,7 @@ def _build_pyscf_grids(mol, level: int):
 
     grids = dft.gen_grid.Grids(mol)
     grids.level = int(level)
-    grids.build()
+    grids.build(with_non0tab=False)
     return grids
 
 
@@ -332,6 +338,70 @@ def _pack_corr_out(out_e: np.ndarray, out_t: np.ndarray) -> dict[str, float]:
         t_dyson=float(out_t[2]),
         t_mros=float(out_t[3]),
     )
+
+
+def _v7_last_stats(fit_j: DensityFit) -> dict[str, Any]:
+    """Fetch detailed C++ v7 correlation telemetry from the most recent correlation call on `fit_j`."""
+    c_lib = _bind_v7_api(_raw_lib())
+    fn = getattr(c_lib, "ldft_gto_v7_last_stats", None)
+    if fn is None or fit_j is None or getattr(fit_j, "_h", None) is None:
+        return {}
+    td = np.zeros(14, dtype=np.float64)
+    ci = np.zeros(12, dtype=np.int32)
+    hw = np.zeros(5, dtype=np.uint64)
+    rc = fn(
+        fit_j._h,
+        _ptr(td),
+        14,
+        _ptr(ci, "i"),
+        12,
+        hw.ctypes.data_as(ctypes.POINTER(ctypes.c_ulonglong)),
+        5,
+    )
+    _check_v7(rc, c_lib, "ldft_gto_v7_last_stats")
+    pgg_names = {0: "none", 1: "tile_lr_a", 2: "cached_b", 3: "slab_b"}
+    solver_names = {0: "unset", 1: "cholesky_trsm", 2: "cholesky_inv", 3: "syevd"}
+    return {
+        "timings": {
+            "t_grid": float(td[0]),
+            "t_bia": float(td[1]),
+            "t_dyson": float(td[2]),
+            "t_mros": float(td[3]),
+            "t_thc_ao_build": float(td[4]),
+            "t_vfac": float(td[5]),
+            "t_pi0": float(td[6]),
+            "t_pi0_factor": float(td[7]),
+            "t_x_build": float(td[8]),
+            "t_syevd": float(td[9]),
+            "t_trace": float(td[10]),
+            "t_drpa": float(td[11]),
+            "t_pgg_setup": float(td[12]),
+            "t_pgg_eval": float(td[13]),
+        },
+        "counts": {
+            "nbatches": int(ci[0]),
+            "bmax": int(ci[1]),
+            "ntau": int(ci[2]),
+            "ri_panels": int(ci[3]),
+            "ri_passes": int(ci[4]),
+            "pgg_method_id": int(ci[5]),
+            "pgg_method": pgg_names.get(int(ci[5]), str(int(ci[5]))),
+            "pgg_n_act": int(ci[6]),
+            "pgg_r_used": int(ci[7]),
+            "pgg_r_cap": int(ci[8]),
+            "thc_nmu": int(ci[9]),
+            "thc_solver_mode_id": int(ci[10]),
+            "thc_solver_mode": solver_names.get(int(ci[10]), str(int(ci[10]))),
+            "tiled_ri": bool(ci[11]),
+        },
+        "arena_hw_bytes": {
+            "start": int(hw[0]),
+            "grid": int(hw[1]),
+            "bia": int(hw[2]),
+            "dyson": int(hw[3]),
+            "mros": int(hw[4]),
+        },
+    }
 
 
 def _v7_corr_rks(
@@ -684,6 +754,7 @@ class TenXCV7:
         single_switch: float | None = 1e-4,
         use_thc: str | bool = "auto",
         unrestricted: bool | None = None,
+        for_response: bool = False,
     ):
         self.mol = mol
         self.a_sr = float(a_sr)
@@ -719,6 +790,7 @@ class TenXCV7:
         self.single_switch = None if single_switch is None else float(single_switch)
         self.use_thc = _resolve_use_thc(use_thc)
         self.unrestricted = (mol.spin != 0) if unrestricted is None else bool(unrestricted)
+        self.for_response = bool(for_response)
 
         self.auxmol_j = None
         self.auxmol_x = None
@@ -728,6 +800,7 @@ class TenXCV7:
         self.grids = None
         self._coarse_grids = None
         self._on_grid = None
+        self._dyson_grids = None
         self._dyson_pts: np.ndarray | None = None
         self._hcore: np.ndarray | None = None
         self._ovlp: np.ndarray | None = None
@@ -735,12 +808,18 @@ class TenXCV7:
         self.s: np.ndarray | None = None
         self._enuc: float = 0.0
         self._t_build: float = 0.0
+        self._build_timings: dict[str, float] = {}
         self._unpack_j_mb: int = 256
         self._unpack_x_mb: int = 128
         self._fit_j_arena_bytes: int = 0
         self._fit_j_response_ready: bool = False
         self._fit_x_arena_bytes: int = 0
         self._fit_x_response_ready: bool = False
+        # Unified planner caches (single int2c2e/eigh for W_x and screened pair counts)
+        self._wfit_x_cache: np.ndarray | None = None
+        self._naux_eff_x: int = 0
+        self._np_res_j: int | None = None
+        self._np_res_x: int | None = None
 
         # Incremental SCF caches (reset on every SCF run)
         self._kref_j = None
@@ -749,10 +828,14 @@ class TenXCV7:
         self._kref_j_pending = False
         self._kref_x_pending = False
         self._vref_pending = False
+        self._kref_j_age = 0
+        self._kref_x_age = 0
         self._kref_uks = None
         self._vref_uks = None
         self._kref_uks_pending = False
         self._vref_uks_pending = False
+        self._kref_uks_age: dict[str, int] = {}
+        self._scf_profile: dict[str, Any] = {}
 
         # Converged state (populated by kernel() / run_scf_only())
         self.mo_coeff: Any = None
@@ -762,6 +845,9 @@ class TenXCV7:
         self.e_tot: float = 0.0
         self.converged: bool = False
         self.used_thc: bool = False
+        self.corr_backend: str = ""
+        self.last_scf_grad_max: float = 0.0
+        self.last_profile: dict[str, Any] = {}
         self.result: TenXCV7Result | None = None
 
     @classmethod
@@ -870,9 +956,17 @@ class TenXCV7:
         self._fit_j_arena_bytes = 0
         self._fit_j_response_ready = False
         self._on_grid = None
+        self._wfit_x_cache = None
+        self._naux_eff_x = 0
+        self._np_res_j = None
+        self._np_res_x = None
 
     def _release_fit_x(self, *, drain_pool: bool = True) -> None:
-        """Close fit_x (and optionally drain pooled transient devices) to reclaim GPU VRAM."""
+        """Close fit_x (and optionally drain pooled transient devices) to reclaim GPU VRAM.
+
+        Preserves the CPU-side `self._wfit_x_cache` and `self._np_res_x` so any subsequent
+        `_ensure_fit_x(for_response=True)` rehydrates without repeating `int2c2e` or `eigh`.
+        """
         if self.fit_x is not None:
             try:
                 self.fit_x.close()
@@ -886,9 +980,86 @@ class TenXCV7:
 
                 release_cached_devices()
 
+    def _prepare_planner_cache(self, m_x_pre: np.ndarray | None = None) -> None:
+        """Compute range-metric W_x eigenbasis and screened AO pair counts ONCE for planning and construction."""
+        from .gto import _screened_fit_pairs, shells_from_mol
+
+        t0 = time.perf_counter()
+        aux_j = int(self.auxmol_j.nao)
+        aux_x = int(self.auxmol_x.nao)
+        if self._naux_eff_x <= 0 or (self.lr_compress > 0.0 and self._wfit_x_cache is None):
+            if self.lr_compress > 0.0:
+                if m_x_pre is not None and m_x_pre.shape == (aux_x, aux_x):
+                    m_x = m_x_pre
+                elif self.omega_x != 0.0:
+                    with self.auxmol_x.with_range_coulomb(self.omega_x):
+                        m_x = self.auxmol_x.intor("int2c2e")
+                else:
+                    m_x = self.auxmol_x.intor("int2c2e")
+                w_x, v_x = np.linalg.eigh(m_x)
+                thr = max(float(self.lr_compress), 1.0e-9)
+                keep = w_x > thr
+                if not np.any(keep):
+                    keep[-1] = True
+                self._naux_eff_x = int(np.sum(keep))
+                self._wfit_x_cache = np.ascontiguousarray((v_x[:, keep] / np.sqrt(w_x[keep])).T)
+                del m_x, w_x, v_x
+            else:
+                self._naux_eff_x = aux_x
+                self._wfit_x_cache = None
+
+        if self._np_res_j is None or self._np_res_x is None:
+            si, sd, e, c = shells_from_mol(self.mol)
+            if self._np_res_j is None:
+                _, ad_j, _, _ = shells_from_mol(self.auxmol_j)
+                self._np_res_j, _ = _screened_fit_pairs(self.mol, si, sd, e, c, ad_j, aux_j)
+            if self._np_res_x is None:
+                if self._naux_eff_x == aux_j and self.auxmol_x is self.auxmol_j:
+                    self._np_res_x = self._np_res_j
+                else:
+                    _, ad_x, _, _ = shells_from_mol(self.auxmol_x)
+                    self._np_res_x, _ = _screened_fit_pairs(self.mol, si, sd, e, c, ad_x, self._naux_eff_x)
+        self._build_timings["t_plan_metric"] = self._build_timings.get("t_plan_metric", 0.0) + (
+            time.perf_counter() - t0
+        )
+
+    def _estimate_fit_x_resident_bytes(self, room_b: int) -> tuple[int, int, int, int, int]:
+        """Return (resident_x, b_eff_x, work_x, stage_x, unpack_x_mb) using screened pairs & compressed rank."""
+        n = int(self.mol.nao)
+        ncart = int(self.mol.nao_cart())
+        aux = int(self.auxmol_x.nao)
+        naux_eff_x = int(self._naux_eff_x or aux)
+        occ = max(1, max(self.mol.nelec) if self.unrestricted else self.mol.nelectron // 2)
+        col = 4 * n * (n + 1)
+        rcol_x = 8 * int(self._np_res_x) if self._np_res_x is not None else col
+        row_map_x = (4 * (n * (n + 1) // 2) + 4 * (rcol_x // 8) + 4096) if rcol_x < col else 0
+
+        user_unpack = os.environ.get("LOUPDFT_GTO_UNPACK_MB")
+        if user_unpack:
+            unpack_x_mb = int(float(user_unpack))
+        else:
+            unpack_x_mb = 256 if (n >= 500 and room_b >= (8 << 30)) else 128
+        unpack_x_mb = max(16, unpack_x_mb)
+        u_cap = unpack_x_mb << 20
+        pblk_x = max(1, min(naux_eff_x, u_cap // max(1, 8 * n * n)))
+        u_bytes = min(u_cap, 8 * naux_eff_x * n * n)
+
+        w_bytes = 8 * aux * naux_eff_x
+        cubic = 8 * n * naux_eff_x * occ
+        inc_k = (self.single_switch is not None) and (self.single_switch > 2.0e-4)
+        by_bytes = cubic if (inc_k and cubic <= (256 << 20)) else 0
+        max_aux_l = max((int(self.auxmol_x.bas_angular(s)) for s in range(self.auxmol_x.nbas)), default=0)
+        max_aux_ncart = (max_aux_l + 1) * (max_aux_l + 2) // 2
+        build_scr = max(192 << 20, 3 * 8 * (ncart * ncart + col // 8) * max_aux_ncart + (128 << 20))
+        k_scr = u_bytes + min(256 << 20, 16 * n * pblk_x * occ) + (128 << 20)
+        stage_x = 2 * rcol_x * pblk_x
+        work_x = w_bytes + by_bytes + max(build_scr, k_scr) + 16 * n * n + (64 << 20)
+        b_eff_x = rcol_x * naux_eff_x + row_map_x
+        return b_eff_x + work_x, b_eff_x, work_x, stage_x, unpack_x_mb
+
     def _build_fit_j(self, *, for_response: bool = False) -> None:
-        """Build right-sized Coulomb DensityFit `fit_j` (bounding unpack scratch & reserving room for `fit_x`)."""
-        from .gto import _dense_plan, _host_available_bytes
+        """Build right-sized Coulomb DensityFit `fit_j` via the unified J/X/grid/RI/tiled-RI/THC planner."""
+        from .gto import _dense_plan_with_unpack, _host_available_bytes
 
         if self.fit_j is not None:
             try:
@@ -899,25 +1070,27 @@ class TenXCV7:
             self._fit_j_arena_bytes = 0
             self._fit_j_response_ready = False
 
+        self._prepare_planner_cache()
         n = int(self.mol.nao)
         aux_j = int(self.auxmol_j.nao)
-        aux_x = int(self.auxmol_x.nao)
         occ = max(1, max(self.mol.nelec) if self.unrestricted else self.mol.nelectron // 2)
         col = 4 * n * (n + 1)
+        rcol_j = 8 * int(self._np_res_j) if self._np_res_j is not None else col
+        row_map_j = (4 * (n * (n + 1) // 2) + 4 * (rcol_j // 8) + 4096) if rcol_j < col else 0
 
-        # Reclaim any idle pooled arenas before planning fit_j so free_b/room_b reflect true available VRAM.
+        # Reclaim idle pooled arenas before planning so free_b/room_b reflect true available VRAM.
         import gc
         from ._lib import release_cached_devices
 
         gc.collect()
         release_cached_devices()
-        free_b, _, room_b = _gpu_room_bytes(-1)
+        free_b, total_b, room_b = _gpu_room_bytes(-1)
 
         user_unpack = os.environ.get("LOUPDFT_GTO_UNPACK_MB")
         if user_unpack:
             unpack_j_mb = int(float(user_unpack))
         else:
-            unpack_j_mb = 512 if (n >= 500 and room_b >= (12 << 30)) else 256
+            unpack_j_mb = 512 if (n >= 500 and room_b >= (14 << 30)) else 256
         self._unpack_j_mb = max(16, unpack_j_mb)
         grid_gib_j = 0.25 if n <= 120 else 0.35
 
@@ -930,13 +1103,12 @@ class TenXCV7:
         host_room = None if host_avail is None else int(0.8 * host_avail) - host_base
         grid_b = int(grid_gib_j * _GIB)
 
-        # Compute exact fit_j transient workspace across build, SCF, post-SCF correlation, and optional response
-        # without the redundant 2*cubic + 500 MB + 3*1GiB padding from default _dense_plan.
+        # Compute exact fit_j workspace across build, SCF, post-SCF (RI / tiled RI / Theta-only THC), and response.
         u_cap = self._unpack_j_mb << 20
         pblk_j = max(1, min(aux_j, u_cap // max(1, 8 * n * n)))
         u_bytes = min(u_cap, 8 * aux_j * n * n)
         w_bytes = 8 * aux_j * aux_j
-        stage_j = 2 * col * pblk_j
+        stage_j = 2 * rcol_j * pblk_j
         ncart = int(self.mol.nao_cart())
         max_aux_l = max((int(self.auxmol_j.bas_angular(s)) for s in range(self.auxmol_j.nbas)), default=0)
         max_aux_ncart = (max_aux_l + 1) * (max_aux_l + 2) // 2
@@ -946,28 +1118,76 @@ class TenXCV7:
         scf_scr_j = u_bytes + min(256 << 20, 16 * n * pblk_j * occ) + grid_b + (128 << 20)
 
         elem_b = 4 if self.ozaki_slices == -1 else 8
-        n_dyson_pts = int(self._dyson_pts.shape[0]) if self._dyson_pts is not None else 0
-        pgg_cache_est = (
-            min(1600 << 20, int(0.55 * n_dyson_pts) * aux_j * elem_b + (192 << 20))
+        spin_mult = 2 if self.unrestricted else 1
+        if self._dyson_pts is not None:
+            n_dyson_pts = int(self._dyson_pts.shape[0])
+        else:
+            pts_per_atom = {0: 2400, 1: 3600, 2: 6800, 3: 12000, 4: 20000}.get(int(self.dyson_grid_level), 12000)
+            n_dyson_pts = pts_per_atom * int(self.mol.natm)
+        ne2_b = 8 * aux_j * aux_j
+        pgg_scr = (
+            min(1600 << 20, int(0.55 * n_dyson_pts) * aux_j * elem_b + (192 << 20)) + 4 * ne2_b
             if self.fxc_mode != -1
             else 0
         )
         nocc_act = max(1, occ - (num_core_orbitals(self.mol) if self.frozen_core else 0))
         nvirt_act = max(1, n - occ)
-        bia_est = aux_j * nocc_act * nvirt_act * elem_b * (2 if self.unrestricted else 1)
-        need_ri_bia = (self.use_thc == "off") or (
-            n < 1000 and (room_b <= 0 or (col * aux_j + bia_est + (1536 << 20) < room_b))
+        bia_est = aux_j * nocc_act * nvirt_act * elem_b * spin_mult
+
+        # Match gto_dyson_rpa.cu exact per-frequency footprint (5.0 ne2 FP32 RKS, 12 ne2 FP64 RKS).
+        dyson_per_w = int((5.0 if elem_b == 4 else 12.0) * ne2_b * (2.9 if self.unrestricted else 1.0))
+        bm_target = min(self.nomega, (8 if ne2_b <= (64 << 20) else 4) if elem_b == 4 else (4 if ne2_b <= (64 << 20) else 2))
+        dyson_opt = 8 * ne2_b + bm_target * dyson_per_w + (192 << 20)
+        dyson_min = 8 * ne2_b + min(self.nomega, 2) * dyson_per_w + (192 << 20)
+        # Tiled RI: no persistent B_{P,ia}; needs panel (~256-384 MiB) + Dyson batch OR 28 FP32 MR-OS matrices.
+        mros_tiled_opt = (14 * ne2_b if elem_b == 4 else 8 * ne2_b) + (384 << 20)
+        ri_incore_scr = max(pgg_scr, bia_est + dyson_opt)
+        ri_tiled_opt = max(pgg_scr, dyson_opt, mros_tiled_opt)
+        ri_tiled_min = max(pgg_scr, dyson_min, (6 * ne2_b) + (320 << 20))
+
+        # Theta-only THC arena peak: d_s (8m^2) + fallback d_y (8*ne*m) + 384 MiB OR in-place Green/MR-OS (4*elem_b*m^2).
+        nmu_thc = int(max(10.5 * n, 85.0 * int(self.mol.natm)))
+        thc_build_scr = 8 * nmu_thc * nmu_thc + 8 * aux_j * nmu_thc + (384 << 20)
+        thc_mros_mult = 6 if self.unrestricted else 4
+        thc_corr_scr = max(
+            thc_mros_mult * elem_b * nmu_thc * nmu_thc + 2 * elem_b * aux_j * nmu_thc + 6 * ne2_b,
+            dyson_opt,
+        ) + (256 << 20)
+        thc_scr_j = max(pgg_scr, thc_build_scr, thc_corr_scr)
+
+        # Unified J + X reservation: know fit_x's exact screened compressed footprint upfront!
+        resident_x_est, _, _, _, _ = self._estimate_fit_x_resident_bytes(room_b)
+        reserve_for_x = (
+            min(resident_x_est, max(1024 << 20, int(0.38 * room_b)))
+            if room_b > 0
+            else resident_x_est
         )
-        ne2_b = 8 * aux_j * aux_j
-        dyson_batch_scr = max(12 * ne2_b, min(1600 << 20, (6 * min(self.nomega, 16) + 12) * ne2_b))
-        nmu_thc = int(min(max(7.5 * n, 100.0 * int(self.mol.natm)), 2.35 * aux_j))
-        thc_peak_b = 3 * 8 * nmu_thc * nmu_thc + 14 * ne2_b + (1536 << 20)
-        thc_scr_j = thc_peak_b if (self.use_thc != "off" and (n >= 1000 or not need_ri_bia)) else 0
-        corr_scr_j = max(
-            pgg_cache_est + 2 * ne2_b,
-            dyson_batch_scr + (192 << 20) + (bia_est if need_ri_bia else (512 << 20)),
-            thc_scr_j,
+        b_j_est = rcol_j * aux_j + row_map_j
+        tiled_env = os.environ.get("LOUPDFT_V7_RI_TILED", "auto").strip().lower() or "auto"
+        # Soft ceiling keeps C48 <= 14 GiB on 20 GiB cards while allowing full room on smaller cards.
+        soft_cap = (
+            min(room_b, max(room_b - (2560 << 20), int(0.76 * total_b)))
+            if (total_b >= (18 << 30) and not for_response)
+            else room_b
         )
+
+        if self.use_thc == "on":
+            corr_scr_j = thc_scr_j
+        elif tiled_env in ("1", "on", "true", "yes"):
+            corr_scr_j = ri_tiled_opt if (room_b <= 0 or b_j_est + w_bytes + ri_tiled_opt + reserve_for_x <= room_b) else ri_tiled_min
+        elif tiled_env in ("0", "off", "false", "no"):
+            corr_scr_j = ri_incore_scr
+        else:
+            # Prefer in-core RI if it fits cleanly within soft_cap alongside fit_x; otherwise choose tiled RI
+            # middle tier before ever spilling B_j to host or falling back to Theta-only THC.
+            if room_b <= 0 or (b_j_est + w_bytes + ri_incore_scr + reserve_for_x <= soft_cap):
+                corr_scr_j = ri_incore_scr
+            elif b_j_est + w_bytes + ri_tiled_opt + reserve_for_x <= room_b:
+                corr_scr_j = ri_tiled_opt
+            elif b_j_est + w_bytes + ri_tiled_min + reserve_for_x <= room_b:
+                corr_scr_j = ri_tiled_min
+            else:
+                corr_scr_j = thc_scr_j if self.use_thc != "off" else ri_tiled_min
 
         # Exact NMR/grad response headroom whenever uncompressed (lr_compress==0), small/medium (n<=320), or requested.
         cubic_j = 8 * n * aux_j * occ
@@ -975,11 +1195,10 @@ class TenXCV7:
         if want_resp:
             nbuf_b = aux_j * nocc_act * nvirt_act * 8
             giao_peak_b = 2 * cubic_j + u_bytes + (256 << 20)
-            # v7_nmr_response_rks holds up to 32*nbuf (b0/b1/gam0/gam1 + split-complex Part B) + ~24*ne2
             nmr_peak_b = 34 * nbuf_b + 24 * ne2_b + (256 << 20)
             resp_raw = max(giao_peak_b, nmr_peak_b)
             if room_b > 0:
-                resp_cap = max(giao_peak_b, int(0.80 * room_b) - col * aux_j - w_bytes - (256 << 20))
+                resp_cap = max(giao_peak_b, int(0.80 * room_b) - b_j_est - w_bytes - (256 << 20))
                 resp_scr_j = min(resp_raw, resp_cap)
             else:
                 resp_scr_j = resp_raw
@@ -997,20 +1216,30 @@ class TenXCV7:
             hw_env = os.environ.get("LOUPDFT_GTO_HOST_WORK", "auto").strip().lower() or "auto"
             cap_env = os.environ.get("LOUPDFT_GTO_B_DEVICE_GIB")
             cap_b = int(float(cap_env) * _GIB) if cap_env else None
-            plan_j = _dense_plan(n, aux_j, occ, room_b, host_room, mode, hw_env, "0", cap_b, grid_b)
+            plan_j, _ = _dense_plan_with_unpack(
+                n, aux_j, occ, room_b, host_room, mode, hw_env, "0", cap_b, grid_b,
+                res_col=rcol_j, need_cubic=want_resp, shrink_unpack=True, aux_raw=aux_j, unpack_cap=u_cap,
+            )
 
-            # If B_j is split to host, ensure THC scratch is reserved inside fit_j's arena!
+            # If B_j is split to host and THC is allowed, ensure Theta-only THC scratch fits inside fit_j's arena.
             if int(plan_j.cols) < aux_j and self.use_thc != "off":
-                work_j_tight = max(work_j_tight, w_bytes + inc_by_j + thc_peak_b + (64 << 20))
+                work_j_tight = max(work_j_tight, w_bytes + inc_by_j + thc_scr_j + (64 << 20))
 
-            arena_j = col * int(plan_j.cols) + work_j_tight + (stage_j if int(plan_j.cols) < aux_j else 0)
+            arena_j = row_map_j + rcol_j * int(plan_j.cols) + work_j_tight + (stage_j if int(plan_j.cols) < aux_j else 0)
             if cap_env is None and mode == "auto" and room_b > 0:
-                reserve_for_x = min(col * aux_x + (640 << 20), 2560 << 20)
                 if arena_j > max(0, room_b - reserve_for_x):
-                    b_cap_j = max(512 << 20, room_b - work_j_tight - stage_j - reserve_for_x)
+                    b_cap_j = max(512 << 20, room_b - work_j_tight - stage_j - reserve_for_x - row_map_j)
                     env_j["LOUPDFT_GTO_B_DEVICE_GIB"] = f"{b_cap_j / _GIB:.6f}"
-                    plan_j = _dense_plan(n, aux_j, occ, room_b, host_room, mode, hw_env, "0", int(b_cap_j), grid_b)
-                    arena_j = col * int(plan_j.cols) + work_j_tight + (stage_j if int(plan_j.cols) < aux_j else 0)
+                    plan_j, _ = _dense_plan_with_unpack(
+                        n, aux_j, occ, room_b, host_room, mode, hw_env, "0", int(b_cap_j), grid_b,
+                        res_col=rcol_j, need_cubic=want_resp, shrink_unpack=True, aux_raw=aux_j, unpack_cap=u_cap,
+                    )
+                    arena_j = (
+                        row_map_j
+                        + rcol_j * int(plan_j.cols)
+                        + work_j_tight
+                        + (stage_j if int(plan_j.cols) < aux_j else 0)
+                    )
 
         if free_b > 0:
             arena_j = min(arena_j, max(work_j_tight + stage_j, int(0.92 * free_b)))
@@ -1025,22 +1254,28 @@ class TenXCV7:
                 omega=0.0,
                 grid_gib=grid_gib_j,
                 _require_stored=True,
+                _need_cubic=want_resp,
+                _unpack_mb=self._unpack_j_mb,
+                _np_res=self._np_res_j,
             )
         self._fit_j_arena_bytes = int(arena_gib_j * _GIB)
         self._fit_j_response_ready = want_resp
         self._on_grid = None
 
     def _build_fit_x(self, *, for_response: bool = False) -> None:
-        """Build right-sized long-range exchange DensityFit `fit_x` (ultra-lean for SCF, full headroom for response)."""
+        """Build right-sized long-range exchange DensityFit `fit_x` reusing cached W_x and screened pairs."""
         self._release_fit_x(drain_pool=True)
+        self._prepare_planner_cache()
+
         n = int(self.mol.nao)
-        ncart = int(self.mol.nao_cart())
         aux = int(self.auxmol_x.nao)
+        naux_eff_x = int(self._naux_eff_x or aux)
         occ = max(1, max(self.mol.nelec) if self.unrestricted else self.mol.nelectron // 2)
         col = 4 * n * (n + 1)
+        rcol_x = 8 * int(self._np_res_x) if self._np_res_x is not None else col
+        row_map_x = (4 * (n * (n + 1) // 2) + 4 * (rcol_x // 8) + 4096) if rcol_x < col else 0
 
-        # Small uncompressed systems have negligible cubic memory (< 15 MiB): build response-ready directly
-        # so run_scf_only() -> nuc_grad_scf() / giao_shielding() needs zero rebuild.
+        # Small uncompressed systems have negligible cubic memory (< 15 MiB): build response-ready directly.
         use_response = bool(for_response) or (n <= 150 and self.lr_compress == 0.0)
         user_unpack = os.environ.get("LOUPDFT_GTO_UNPACK_MB")
         free_b, _, room_b = _gpu_room_bytes(-1)
@@ -1058,63 +1293,39 @@ class TenXCV7:
                     grid_gib=0.0,
                     compress=self.lr_compress,
                     _require_stored=True,
+                    _wfit_pre=self._wfit_x_cache,
+                    _np_res=self._np_res_x,
                 )
-            self._fit_x_arena_bytes = 0
+            self._fit_x_arena_bytes = int(self.fit_x.arena_stats()["capacity"])
             self._fit_x_response_ready = True
             return
 
-        if user_unpack:
-            unpack_x_mb = int(float(user_unpack))
-        else:
-            unpack_x_mb = 256 if (n >= 500 and (room_b >= (8 << 30) or free_b >= (8 << 30))) else 128
-        self._unpack_x_mb = max(16, unpack_x_mb)
+        resident_x, b_eff, work_x, stage_bytes, unpack_x_mb = self._estimate_fit_x_resident_bytes(
+            max(room_b, free_b)
+        )
+        self._unpack_x_mb = unpack_x_mb
         u_cap = self._unpack_x_mb << 20
-        pblk_x = max(1, min(aux, u_cap // max(1, 8 * n * n)))
-        u_bytes = min(u_cap, 8 * aux * n * n)
-
-        # When lr_compress > 0, compute exact compressed auxiliary count naux_eff_x so compressed B_x
-        # stays 100% resident on GPU whenever it fits (avoiding gto_df.cu:911 PCIe host-spill RMW!).
-        naux_eff_x = aux
-        if self.lr_compress > 0.0 and aux >= 256:
-            with self.auxmol_x.with_range_coulomb(self.omega_x):
-                m_x = self.auxmol_x.intor("int2c2e")
-            w_x = np.linalg.eigvalsh(m_x)
-            naux_eff_x = max(1, int(np.sum(w_x > max(self.lr_compress, 1e-9))))
-
-        w_bytes = 8 * aux * naux_eff_x
-        cubic = 8 * n * naux_eff_x * occ
-        inc_k = (self.single_switch is not None) and (self.single_switch > 2.0e-4)
-        by_bytes = cubic if (inc_k and cubic <= (256 << 20)) else 0
-        max_aux_l = max((int(self.auxmol_x.bas_angular(s)) for s in range(self.auxmol_x.nbas)), default=0)
-        max_aux_ncart = (max_aux_l + 1) * (max_aux_l + 2) // 2
-        build_scr = max(192 << 20, 3 * 8 * (ncart * ncart + col // 8) * max_aux_ncart + (128 << 20))
-        k_scr = u_bytes + min(256 << 20, 16 * n * pblk_x * occ) + (128 << 20)
-        stage_bytes = 2 * col * pblk_x
-        work_x = w_bytes + by_bytes + max(build_scr, k_scr) + 16 * n * n + (64 << 20)
-        b_eff = col * naux_eff_x
+        pblk_x = max(1, min(naux_eff_x, u_cap // max(1, 8 * n * n)))
 
         env_x: dict[str, str] = {}
         if not user_unpack:
             env_x["LOUPDFT_GTO_UNPACK_MB"] = str(self._unpack_x_mb)
 
-        from .gto import _dense_plan, _host_available_bytes
+        from .gto import _dense_plan_with_unpack, _host_available_bytes
 
         user_b_ctrl = (os.environ.get("LOUPDFT_GTO_B_DEVICE_GIB") is not None) or (
             os.environ.get("LOUPDFT_GTO_HOST_B") is not None
         )
-        resident_x = b_eff + work_x
         fits_resident = (free_b <= 0) or (resident_x <= min(int(0.88 * free_b), room_b + (512 << 20)))
 
         if fits_resident and not user_b_ctrl:
-            # Force in-core compressed B_x (b_device_cols == naux_eff_x) so _dense_plan does not
-            # unnecessarily spill tail columns to host based on uncompressed aux count.
             env_x["LOUPDFT_GTO_HOST_B"] = "0"
             arena_x = resident_x
         else:
             if room_b > 0 and (b_eff + work_x + stage_bytes > int(0.88 * room_b)) and not user_b_ctrl:
-                avail_b = max(0, int(0.88 * room_b) - work_x - stage_bytes)
-                cap_cols = (avail_b // max(1, col * pblk_x)) * pblk_x
-                cap_bytes = cap_cols * col
+                avail_b = max(0, int(0.88 * room_b) - work_x - stage_bytes - row_map_x)
+                cap_cols = (avail_b // max(1, rcol_x * pblk_x)) * pblk_x
+                cap_bytes = cap_cols * rcol_x
                 env_x["LOUPDFT_GTO_B_DEVICE_GIB"] = f"{cap_bytes / _GIB:.6f}"
             with _scoped_env(env_x):
                 mode_x = os.environ.get("LOUPDFT_GTO_HOST_B", "auto").strip().lower() or "auto"
@@ -1123,10 +1334,14 @@ class TenXCV7:
                 cap_bx = int(float(cap_env_x) * _GIB) if cap_env_x else None
                 host_avail = _host_available_bytes()
                 host_room = None if host_avail is None else int(0.8 * host_avail) - (80 * aux * aux + 320 * n * n)
-                plan_x = _dense_plan(n, aux, occ, room_b, host_room, mode_x, hw_x, "0", cap_bx, 0)
+                plan_x, _ = _dense_plan_with_unpack(
+                    n, naux_eff_x, occ, room_b, host_room, mode_x, hw_x, "0", cap_bx, 0,
+                    res_col=rcol_x, need_cubic=False, shrink_unpack=True, aux_raw=aux,
+                    skip_metric=(self._wfit_x_cache is not None), unpack_cap=u_cap,
+                )
 
             b_dev_cols = min(int(plan_x.cols), naux_eff_x)
-            arena_x = col * b_dev_cols + work_x + (stage_bytes if int(plan_x.cols) < naux_eff_x else 0)
+            arena_x = row_map_x + rcol_x * b_dev_cols + work_x + (stage_bytes if b_dev_cols < naux_eff_x else 0)
             if free_b > 0:
                 arena_x = min(arena_x, max(work_x + stage_bytes, int(0.92 * free_b)))
         arena_gib_x = max(0.125, arena_x / _GIB)
@@ -1141,23 +1356,30 @@ class TenXCV7:
                 grid_gib=0.0,
                 compress=self.lr_compress,
                 _require_stored=True,
+                _need_cubic=False,
+                _unpack_mb=self._unpack_x_mb,
+                _wfit_pre=self._wfit_x_cache,
+                _np_res=self._np_res_x,
             )
         self._fit_x_arena_bytes = int(arena_gib_x * _GIB)
         self._fit_x_response_ready = False
 
     def _ensure_fit_x(self, *, for_response: bool = True) -> None:
         """Lazily (re)build `fit_x` (and ensure response headroom on `fit_j` when needed for grad/NMR)."""
+        m_x_pre = None
         if self.auxmol_x is None:
             from pyscf import df as pyscf_df
 
             if self.auxmol_j is None:
                 auxb = self.auxbasis or pyscf_df.make_auxbasis(self.mol, mp2fit=True)
                 self.auxmol_j = pyscf_df.make_auxmol(self.mol, auxbasis=auxb)
-            self.auxmol_x = (
-                prune_auxmol_lr(self.auxmol_j, self.omega_x, thr=self.lr_compress)
-                if self.lr_compress > 0.0
-                else self.auxmol_j
-            )
+            if self.lr_compress > 0.0:
+                self.auxmol_x, m_x_pre = prune_auxmol_lr(
+                    self.auxmol_j, self.omega_x, thr=self.lr_compress, return_metric=True
+                )
+            else:
+                self.auxmol_x = self.auxmol_j
+        self._prepare_planner_cache(m_x_pre=m_x_pre)
         if for_response and self.fit_j is not None and not self._fit_j_response_ready:
             self._release_fit_x(drain_pool=True)
             self._build_fit_j(for_response=True)
@@ -1183,30 +1405,112 @@ class TenXCV7:
 
         t0 = time.perf_counter()
         self.close()
+        self._build_timings = {}
+
+        t_a0 = time.perf_counter()
         auxb = self.auxbasis or pyscf_df.make_auxbasis(self.mol, mp2fit=True)
         auxmol = pyscf_df.make_auxmol(self.mol, auxbasis=auxb)
         self.auxmol_j = auxmol
-        auxmol_x = prune_auxmol_lr(auxmol, self.omega_x, thr=self.lr_compress) if self.lr_compress > 0.0 else auxmol
+        if self.lr_compress > 0.0:
+            auxmol_x, m_x_pre = prune_auxmol_lr(auxmol, self.omega_x, thr=self.lr_compress, return_metric=True)
+        else:
+            auxmol_x, m_x_pre = auxmol, None
         self.auxmol_x = auxmol_x
+        self._build_timings["t_auxmol"] = time.perf_counter() - t_a0
 
-        self._scf_grids = _build_pyscf_grids(self.mol, self.grid_level)
-        self.grids = self._scf_grids
-        self._coarse_grids = None
-        if (
-            self.coarse_grid_level is not None
-            and self.coarse_grid_level < self.grid_level
-            and self.single_switch is not None
-            and self.mol.nelectron > 1
-            and self._scf_grids.weights.size >= 40000
-        ):
-            self._coarse_grids = _build_pyscf_grids(self.mol, self.coarse_grid_level)
-        self._dyson_pts = _build_becke_grid(self.mol, self.dyson_grid_level)
+        self._prepare_planner_cache(m_x_pre=m_x_pre)
 
-        self._build_fit_j()
-        self._build_fit_x(for_response=False)
+        def _build_all_grids():
+            tg0 = time.perf_counter()
+            want_coarse = (
+                self.coarse_grid_level is not None
+                and self.coarse_grid_level < self.grid_level
+                and self.single_switch is not None
+                and self.mol.nelectron > 1
+            )
+            need_levels = [int(self.grid_level)]
+            if want_coarse and int(self.mol.natm) >= 8 and int(self.coarse_grid_level) not in need_levels:
+                need_levels.append(int(self.coarse_grid_level))
+            if int(self.dyson_grid_level) not in need_levels:
+                need_levels.append(int(self.dyson_grid_level))
+
+            if len(need_levels) > 1 and int(self.mol.natm) >= 8:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(need_levels)) as ex:
+                    futs = {lvl: ex.submit(_build_pyscf_grids, self.mol, lvl) for lvl in need_levels}
+                    built_g = {lvl: fut.result() for lvl, fut in futs.items()}
+                scf_g = built_g[int(self.grid_level)]
+                coarse_g = (
+                    built_g[int(self.coarse_grid_level)]
+                    if (want_coarse and scf_g.weights.size >= 40000)
+                    else None
+                )
+                dyson_g = built_g[int(self.dyson_grid_level)]
+            else:
+                scf_g = _build_pyscf_grids(self.mol, self.grid_level)
+                coarse_g = (
+                    _build_pyscf_grids(self.mol, self.coarse_grid_level)
+                    if (want_coarse and scf_g.weights.size >= 40000)
+                    else None
+                )
+                if self.dyson_grid_level == self.grid_level:
+                    dyson_g = scf_g
+                elif coarse_g is not None and self.dyson_grid_level == self.coarse_grid_level:
+                    dyson_g = coarse_g
+                else:
+                    dyson_g = _build_pyscf_grids(self.mol, self.dyson_grid_level)
+            pts = np.empty((dyson_g.weights.size, 4), dtype=np.float64)
+            pts[:, :3] = dyson_g.coords
+            pts[:, 3] = dyson_g.weights
+            dyson_pts = np.ascontiguousarray(pts, dtype=np.float64)
+            return scf_g, coarse_g, dyson_g, dyson_pts, time.perf_counter() - tg0
+
+        grid_box: dict[str, Any] = {}
+        grid_thread: threading.Thread | None = None
+        if int(self.mol.natm) >= 8 and os.environ.get("LOUPDFT_V7_OVERLAP_GRIDS", "1") != "0":
+            def _grid_worker():
+                try:
+                    grid_box["res"] = _build_all_grids()
+                except BaseException as exc:
+                    grid_box["err"] = exc
+
+            grid_thread = threading.Thread(target=_grid_worker, name="tenxc_v7_grids", daemon=True)
+            grid_thread.start()
+        else:
+            grid_box["res"] = _build_all_grids()
+            self._scf_grids, self._coarse_grids, self._dyson_grids, self._dyson_pts, dt_g = grid_box["res"]
+            self.grids = self._scf_grids
+            self._build_timings["t_grids"] = dt_g
+            self._build_timings["t_grids_cpu"] = dt_g
+
+        try:
+            t_fj0 = time.perf_counter()
+            self._build_fit_j(for_response=self.for_response)
+            self._build_timings["t_fit_j"] = time.perf_counter() - t_fj0
+
+            t_fx0 = time.perf_counter()
+            self._build_fit_x(for_response=self.for_response)
+            self._build_timings["t_fit_x"] = time.perf_counter() - t_fx0
+        except BaseException:
+            if grid_thread is not None:
+                grid_thread.join()
+            raise
+
+        if grid_thread is not None:
+            t_gw0 = time.perf_counter()
+            grid_thread.join()
+            self._build_timings["t_grids"] = time.perf_counter() - t_gw0
+            if "err" in grid_box:
+                raise grid_box["err"]
+            self._scf_grids, self._coarse_grids, self._dyson_grids, self._dyson_pts, dt_g = grid_box["res"]
+            self.grids = self._scf_grids
+            self._build_timings["t_grids_cpu"] = dt_g
+
+        t_sg0 = time.perf_counter()
         self._on_grid = None
         self._use_grid(self._coarse_grids or self._scf_grids)
+        self._build_timings["t_set_grid"] = time.perf_counter() - t_sg0
 
+        t_1e0 = time.perf_counter()
         self._ovlp = np.asarray(self.mol.intor("int1e_ovlp"), dtype=np.float64)
         self._hcore = np.asarray(self.mol.intor("int1e_kin") + self.mol.intor("int1e_nuc"), dtype=np.float64)
         if self.mol.has_ecp():
@@ -1226,6 +1530,7 @@ class TenXCV7:
             except np.linalg.LinAlgError:
                 self._orth_inv = None
         self._enuc = float(self.mol.energy_nuc())
+        self._build_timings["t_1e"] = time.perf_counter() - t_1e0
         self._t_build = time.perf_counter() - t0
         return self
 
@@ -1273,10 +1578,30 @@ class TenXCV7:
             return False
         return (int(fit.naux) * int(self.mol.nao) * int(ncol) * 8) <= (256 << 20)
 
+    def _k_midpoint_delta(self, fit: DensityFit, cr: np.ndarray, d: np.ndarray, kref: np.ndarray) -> np.ndarray:
+        """Exact 1-pass midpoint incremental exchange: K[(cr+d)(cr+d)^T] = kref + M + M^T, M = K[d (cr + 0.5 d)^T].
+
+        Screens negligible columns of d (< 1e-7 * max_col_norm or < 1e-12 abs) before calling get_k_factors.
+        """
+        norms = np.linalg.norm(d, axis=0)
+        max_n = float(norms.max()) if norms.size else 0.0
+        if max_n <= 1.0e-12:
+            return kref
+        thr = max(1.0e-12, 1.0e-7 * max_n)
+        mask = norms >= thr
+        if not np.any(mask):
+            return kref
+        d_act = d[:, mask]
+        mid_act = cr[:, mask] + 0.5 * d_act
+        m = self._get_k_factors_chunked(fit, d_act, mid_act)
+        return kref + m + m.T
+
     def _k_rks_of(self, fit: DensityFit, co: np.ndarray, which: str) -> np.ndarray:
-        """Exact exchange K[co co^T] with optional polar-aligned incremental FP32 updates."""
+        """Exact exchange K[co co^T] with 1-pass midpoint incremental FP32 updates and periodic FP64 refresh."""
         pending_attr = "_kref_j_pending" if which == "j" else "_kref_x_pending"
         ref_attr = "_kref_j" if which == "j" else "_kref_x"
+        age_attr = "_kref_j_age" if which == "j" else "_kref_x_age"
+
         if getattr(self, pending_attr) and co.shape[1] == self.mol.nelectron // 2:
             setattr(self, pending_attr, False)
             fit.set_k_single(False)
@@ -1287,6 +1612,7 @@ class TenXCV7:
             else:
                 k = self._get_k_factors_chunked(fit, co)
             setattr(self, ref_attr, (co.copy(), k, use_right))
+            setattr(self, age_attr, 0)
             return k
         ref = getattr(self, ref_attr)
         if ref is None or co.shape != ref[0].shape:
@@ -1294,16 +1620,33 @@ class TenXCV7:
         cr, kref, use_right = ref
         w, _, vt = np.linalg.svd(co.T @ self._ovlp @ cr)
         d = co @ (w @ vt) - cr
+        age = int(getattr(self, age_attr)) + 1
+        max_step = float(np.max(np.abs(d))) if d.size else 0.0
+        # Periodic exact FP64 reference refresh (every 6 incremental cycles or on a large density jump).
+        if age >= 6 or max_step > 0.25:
+            fit.set_k_single(False)
+            if use_right:
+                fit.set_k_right(co)
+                k = fit.get_k_right([co])[0]
+            else:
+                k = self._get_k_factors_chunked(fit, co)
+            setattr(self, ref_attr, (co.copy(), k, use_right))
+            setattr(self, age_attr, 0)
+            return k
+        setattr(self, age_attr, age)
+        self._last_k_delta_step = max(float(getattr(self, "_last_k_delta_step", 0.0)), max_step)
         fit.set_k_single(True)
         try:
-            m = fit.get_k_right([d])[0] if use_right else self._get_k_factors_chunked(fit, d, cr)
-            k = kref + m + m.T + self._get_k_factors_chunked(fit, d)
+            if use_right:
+                k = kref + fit._exchange_delta(d)
+            else:
+                k = self._k_midpoint_delta(fit, cr, d, kref)
         finally:
             fit.set_k_single(False)
         return k
 
     def _k_uks_pair(self, fit: DensityFit, slot: str, coa: np.ndarray, cob: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Spin-polarized exact exchange (K_a, K_b) with optional polar-aligned incremental FP32 updates."""
+        """Spin-polarized exact exchange (K_a, K_b) with 1-pass midpoint incremental FP32 updates."""
         nao = self.mol.nao
         na, nb = coa.shape[1], cob.shape[1]
         if not self._kref_uks_pending and self._kref_uks is None:
@@ -1317,42 +1660,77 @@ class TenXCV7:
             ka = self._get_k_factors_chunked(fit, coa) if na > 0 else np.zeros((nao, nao), dtype=np.float64)
             kb = self._get_k_factors_chunked(fit, cob) if nb > 0 else np.zeros((nao, nao), dtype=np.float64)
             self._kref_uks[slot] = (coa.copy(), cob.copy(), ka, kb)
+            self._kref_uks_age[slot] = 0
             return ka, kb
         cra, crb, kra, krb = self._kref_uks[slot]
         if coa.shape != cra.shape or cob.shape != crb.shape:
             ka = self._get_k_factors_chunked(fit, coa) if na > 0 else np.zeros((nao, nao), dtype=np.float64)
             kb = self._get_k_factors_chunked(fit, cob) if nb > 0 else np.zeros((nao, nao), dtype=np.float64)
             return ka, kb
+        da = None
+        db = None
+        max_step = 0.0
+        if na > 0:
+            wa, _, vta = np.linalg.svd(coa.T @ self._ovlp @ cra)
+            da = coa @ (wa @ vta) - cra
+            max_step = max(max_step, float(np.max(np.abs(da))))
+        if nb > 0:
+            wb, _, vtb = np.linalg.svd(cob.T @ self._ovlp @ crb)
+            db = cob @ (wb @ vtb) - crb
+            max_step = max(max_step, float(np.max(np.abs(db))))
+        age = self._kref_uks_age.get(slot, 0) + 1
+        if age >= 6 or max_step > 0.25:
+            fit.set_k_single(False)
+            ka = self._get_k_factors_chunked(fit, coa) if na > 0 else np.zeros((nao, nao), dtype=np.float64)
+            kb = self._get_k_factors_chunked(fit, cob) if nb > 0 else np.zeros((nao, nao), dtype=np.float64)
+            self._kref_uks[slot] = (coa.copy(), cob.copy(), ka, kb)
+            self._kref_uks_age[slot] = 0
+            return ka, kb
+        self._kref_uks_age[slot] = age
         fit.set_k_single(True)
         try:
-            if na > 0:
-                wa, _, vta = np.linalg.svd(coa.T @ self._ovlp @ cra)
-                da = coa @ (wa @ vta) - cra
-                ma = self._get_k_factors_chunked(fit, da, cra)
-                ka = kra + ma + ma.T + self._get_k_factors_chunked(fit, da)
-            else:
-                ka = kra
-            if nb > 0:
-                wb, _, vtb = np.linalg.svd(cob.T @ self._ovlp @ crb)
-                db = cob @ (wb @ vtb) - crb
-                mb = self._get_k_factors_chunked(fit, db, crb)
-                kb = krb + mb + mb.T + self._get_k_factors_chunked(fit, db)
-            else:
-                kb = krb
+            ka = self._k_midpoint_delta(fit, cra, da, kra) if (na > 0 and da is not None) else kra
+            kb = self._k_midpoint_delta(fit, crb, db, krb) if (nb > 0 and db is not None) else krb
         finally:
             fit.set_k_single(False)
         return ka, kb
 
     def _fock_rks(self, co: np.ndarray) -> tuple[np.ndarray, float, float, np.ndarray]:
         """Build RKS Fock matrix, total SCF energy, E_xc, and AO density for occupied orbitals co (nao, nocc)."""
+        prof = self._scf_profile
+        self._last_k_delta_step = 0.0
         dm = 2.0 * (co @ co.T)
-        j_mat = self.fit_j.get_j(dm)
-        k_eff = np.zeros_like(j_mat)
-        if self.a_sr != 0.0:
+        # In split host-spill mode, defer J so it rides on K_j's single PCIe pass over host B_j.
+        split_j = (
+            self.a_sr != 0.0
+            and not self.fit_j.direct
+            and int(self.fit_j.b_device_cols) < int(self.fit_j.naux)
+        )
+        k_eff = np.zeros_like(dm)
+        if split_j:
+            t_j0 = time.perf_counter()
+            self.fit_j.defer_j(dm)
+            prof["t_j"] = prof.get("t_j", 0.0) + (time.perf_counter() - t_j0)
+            t_kj0 = time.perf_counter()
             k_eff += self.a_sr * self._k_rks_of(self.fit_j, co, "j")
+            prof["t_k_j"] = prof.get("t_k_j", 0.0) + (time.perf_counter() - t_kj0)
+            t_j1 = time.perf_counter()
+            j_mat = self.fit_j.take_j()
+            prof["t_j"] = prof.get("t_j", 0.0) + (time.perf_counter() - t_j1)
+        else:
+            t_j0 = time.perf_counter()
+            j_mat = self.fit_j.get_j(dm)
+            prof["t_j"] = prof.get("t_j", 0.0) + (time.perf_counter() - t_j0)
+            if self.a_sr != 0.0:
+                t_kj0 = time.perf_counter()
+                k_eff += self.a_sr * self._k_rks_of(self.fit_j, co, "j")
+                prof["t_k_j"] = prof.get("t_k_j", 0.0) + (time.perf_counter() - t_kj0)
         if 1.0 - self.a_sr != 0.0:
+            t_kx0 = time.perf_counter()
             k_eff += (1.0 - self.a_sr) * self._k_rks_of(self.fit_x, co, "x")
+            prof["t_k_x"] = prof.get("t_k_x", 0.0) + (time.perf_counter() - t_kx0)
 
+        t_xc0 = time.perf_counter()
         x_rks = np.sqrt(2.0) * co
         vref_mode = 0
         v_arg: np.ndarray | tuple[np.ndarray, np.ndarray] = x_rks
@@ -1383,6 +1761,7 @@ class TenXCV7:
             self._vref_pending = False
         elif vref_mode == 3:
             vxc = self._vref[0] + vxc
+        prof["t_xc"] = prof.get("t_xc", 0.0) + (time.perf_counter() - t_xc0)
 
         f = self._hcore + j_mat - k_eff + vxc
         e_scf = (
@@ -1396,26 +1775,53 @@ class TenXCV7:
 
     def _fock_uks(self, coa: np.ndarray, cob: np.ndarray):
         """Build UKS (fa, fb), total SCF energy, E_xc, and (dma, dmb) for occupied orbitals (coa, cob)."""
+        prof = self._scf_profile
         nao = self.mol.nao
         na, nb = coa.shape[1], cob.shape[1]
         dma = coa @ coa.T if na > 0 else np.zeros((nao, nao), dtype=np.float64)
         dmb = cob @ cob.T if nb > 0 else np.zeros((nao, nao), dtype=np.float64)
         dmt = dma + dmb
 
-        j_mat = self.fit_j.get_j(dmt)
-        ka_eff = np.zeros_like(j_mat)
-        kb_eff = np.zeros_like(j_mat)
-        if self.a_sr != 0.0:
+        split_j = (
+            self.a_sr != 0.0
+            and (na > 0 or nb > 0)
+            and not self.fit_j.direct
+            and int(self.fit_j.b_device_cols) < int(self.fit_j.naux)
+        )
+        ka_eff = np.zeros_like(dmt)
+        kb_eff = np.zeros_like(dmt)
+        if split_j:
+            t_j0 = time.perf_counter()
+            self.fit_j.defer_j(dmt)
+            prof["t_j"] = prof.get("t_j", 0.0) + (time.perf_counter() - t_j0)
+            t_kj0 = time.perf_counter()
             kaj, kbj = self._k_uks_pair(self.fit_j, "j", coa, cob)
             ka_eff += self.a_sr * kaj
             kb_eff += self.a_sr * kbj
+            prof["t_k_j"] = prof.get("t_k_j", 0.0) + (time.perf_counter() - t_kj0)
+            t_j1 = time.perf_counter()
+            j_mat = self.fit_j.take_j()
+            prof["t_j"] = prof.get("t_j", 0.0) + (time.perf_counter() - t_j1)
+        else:
+            t_j0 = time.perf_counter()
+            j_mat = self.fit_j.get_j(dmt)
+            prof["t_j"] = prof.get("t_j", 0.0) + (time.perf_counter() - t_j0)
+            if self.a_sr != 0.0:
+                t_kj0 = time.perf_counter()
+                kaj, kbj = self._k_uks_pair(self.fit_j, "j", coa, cob)
+                ka_eff += self.a_sr * kaj
+                kb_eff += self.a_sr * kbj
+                prof["t_k_j"] = prof.get("t_k_j", 0.0) + (time.perf_counter() - t_kj0)
         if 1.0 - self.a_sr != 0.0:
+            t_kx0 = time.perf_counter()
             kax, kbx = self._k_uks_pair(self.fit_x, "x", coa, cob)
             ka_eff += (1.0 - self.a_sr) * kax
             kb_eff += (1.0 - self.a_sr) * kbx
+            prof["t_k_x"] = prof.get("t_k_x", 0.0) + (time.perf_counter() - t_kx0)
         if self._kref_uks_pending:
             self._kref_uks_pending = False
 
+        t_xc0 = time.perf_counter()
         vref_mode = 0
         fa_arg: np.ndarray | tuple[np.ndarray, np.ndarray] = coa
         fb_arg: np.ndarray | tuple[np.ndarray, np.ndarray] = cob
@@ -1457,6 +1863,7 @@ class TenXCV7:
         elif vref_mode == 3:
             va_xc = self._vref_uks[0] + va_xc
             vb_xc = self._vref_uks[1] + vb_xc
+        prof["t_xc"] = prof.get("t_xc", 0.0) + (time.perf_counter() - t_xc0)
 
         fa = self._hcore + j_mat - ka_eff + va_xc
         fb = self._hcore + j_mat - kb_eff + vb_xc
@@ -1470,9 +1877,30 @@ class TenXCV7:
         )
         return fa, fb, e_scf, e_xc, dma, dmb
 
+    def _b32_env_guard(self) -> dict[str, str]:
+        """Bound opportunistic external GPU caches (FP32 B cache & XC AO grid cache) under the unified planner."""
+        updates: dict[str, str] = {}
+        n = int(self.mol.nao)
+        if os.environ.get("LOUPDFT_GTO_B32CACHE") is None:
+            aux_tot = int(getattr(self.fit_j, "naux", 0)) + int(getattr(self.fit_x, "naux", 0))
+            if 4 * n * n * aux_tot > (2048 << 20):
+                updates["LOUPDFT_GTO_B32CACHE"] = "0"
+        if os.environ.get("LOUPDFT_GTO_AOCACHE_GIB") is None and os.environ.get("LOUPDFT_GTO_AOCACHE") is None:
+            # Cap gto_grid.cu external phi_cache_ so it never greedily gpuMallocs up to 90% board VRAM.
+            if n >= 900:
+                updates["LOUPDFT_GTO_AOCACHE_GIB"] = "0.5"
+            elif n >= 500:
+                updates["LOUPDFT_GTO_AOCACHE_GIB"] = "2.0"
+        return updates
+
     def _run_scf_rks(self, dm0=None):
         from pyscf import scf as pyscf_scf
 
+        self._scf_profile = dict(
+            t_init=0.0, t_j=0.0, t_k_j=0.0, t_k_x=0.0, t_xc=0.0, t_eigh=0.0, t_diis=0.0, t_canon=0.0,
+            n_iter_coarse=0, n_iter_fp32=0, n_iter_inc=0, n_iter_fp64=0,
+        )
+        t_init0 = time.perf_counter()
         nao = self.mol.nao
         nocc = self.mol.nelectron // 2
         if dm0 is None:
@@ -1488,6 +1916,7 @@ class TenXCV7:
 
         self._kref_j = self._kref_x = self._vref = None
         self._kref_j_pending = self._kref_x_pending = self._vref_pending = False
+        self._kref_j_age = self._kref_x_age = 0
 
         single = self.single_switch is not None
         self._use_grid(self._coarse_grids or self._scf_grids)
@@ -1499,137 +1928,182 @@ class TenXCV7:
         e_scf = 0.0
         e_xc = 0.0
         n_iter = 0
+        gmax = np.inf
         f = None
-        try:
-            w0, u0 = np.linalg.eigh(0.5 * (dm0_mat + dm0_mat.T))
-            keep = w0 > 1e-12 * max(float(w0.max()), 1e-300)
-            co0 = u0[:, keep] * np.sqrt(0.5 * w0[keep]) if np.any(keep) else np.zeros((nao, 0))
-            f0, _, _, _ = self._fock_rks(co0)
-            eps, c = self._eigh(f0)
+        with _scoped_env(self._b32_env_guard()):
+            try:
+                w0, u0 = np.linalg.eigh(0.5 * (dm0_mat + dm0_mat.T))
+                keep = w0 > 1e-12 * max(float(w0.max()), 1e-300)
+                co0 = u0[:, keep] * np.sqrt(0.5 * w0[keep]) if np.any(keep) else np.zeros((nao, 0))
+                self._scf_profile["t_init"] = time.perf_counter() - t_init0
+                f0, _, _, _ = self._fock_rks(co0)
+                t_e0 = time.perf_counter()
+                eps, c = self._eigh(f0)
+                self._scf_profile["t_eigh"] += time.perf_counter() - t_e0
 
-            diis_f: list[np.ndarray] = []
-            diis_e: list[np.ndarray] = []
-            diis_shifted = 0
-            prev_fp64_gmax = np.inf
-            e_prev: float | None = None
-            fp32_fine_iters = 0
-            prev_fp32_gmax = np.inf
-            exact_thr = max(self.conv_tol_grad, 2.0e-5)
+                diis_f: list[np.ndarray] = []
+                diis_e: list[np.ndarray] = []
+                diis_shifted = 0
+                prev_fp64_gmax = np.inf
+                e_prev: float | None = None
+                fp32_fine_iters = 0
+                prev_fp32_gmax = np.inf
+                exact_thr = max(self.conv_tol_grad, 2.0e-5)
 
-            for it in range(1, self.max_cycle + 1):
-                n_iter = it
-                co = c[:, :nocc]
-                exact_now = (
-                    (not single)
-                    and (self._on_grid is self._scf_grids)
-                    and (self._vref is None)
-                    and (not self._vref_pending)
-                    and (self._kref_j is None)
-                    and (not self._kref_j_pending)
-                    and (self._kref_x is None)
-                    and (not self._kref_x_pending)
-                )
-                f, e_scf, e_xc, dm = self._fock_rks(co)
-                fds = f @ (dm @ self._ovlp)
-                err = fds - fds.T
-                gmax = float(np.max(np.abs(err)))
-
-                if exact_now and e_prev is not None and abs(e_scf - e_prev) < self.conv_tol and gmax < self.conv_tol_grad:
-                    converged = True
-                    break
-
-                if single and self._on_grid is self._scf_grids:
-                    fp32_fine_iters += 1
-                to_grid = (self._on_grid is not self._scf_grids) and (gmax < self.coarse_switch)
-                fp32_stalled = fp32_fine_iters >= 6 and gmax < 5.0e-4 and gmax > 0.92 * prev_fp32_gmax
-                to_double = (
-                    single
-                    and (self._on_grid is self._scf_grids)
-                    and (gmax < self.single_switch or fp32_stalled or (fp32_fine_iters >= 14 and gmax < 2.0e-3))
-                )
-                if single and self._on_grid is self._scf_grids:
-                    prev_fp32_gmax = min(prev_fp32_gmax, gmax)
-                to_exact = (
-                    (not single)
-                    and (self._on_grid is self._scf_grids)
-                    and (self._vref is not None or self._kref_j is not None or self._kref_x is not None)
-                    and (gmax < exact_thr)
-                )
-
-                if diis_shifted > 0 and exact_now:
-                    n_pure = len(diis_f) - diis_shifted
-                    if n_pure >= 2 or (n_pure >= 1 and gmax > 0.90 * prev_fp64_gmax):
-                        diis_f = diis_f[diis_shifted:]
-                        diis_e = diis_e[diis_shifted:]
-                        diis_shifted = 0
+                for it in range(1, self.max_cycle + 1):
+                    n_iter = it
+                    co = c[:, :nocc]
+                    exact_now = (
+                        (not single)
+                        and (self._on_grid is self._scf_grids)
+                        and (self._vref is None)
+                        and (not self._vref_pending)
+                        and (self._kref_j is None)
+                        and (not self._kref_j_pending)
+                        and (self._kref_x is None)
+                        and (not self._kref_x_pending)
+                    )
+                    ref_build_now = (
+                        (not single)
+                        and (self._on_grid is self._scf_grids)
+                        and (self._vref is None)
+                        and (self._kref_j is None)
+                        and (self._kref_x is None)
+                        and (self._vref_pending or self._kref_j_pending or self._kref_x_pending)
+                    )
+                    if self._on_grid is not self._scf_grids:
+                        self._scf_profile["n_iter_coarse"] += 1
+                    elif single:
+                        self._scf_profile["n_iter_fp32"] += 1
+                    elif ref_build_now or exact_now:
+                        self._scf_profile["n_iter_fp64"] += 1
                     else:
-                        prev_fp64_gmax = min(prev_fp64_gmax, gmax)
+                        self._scf_profile["n_iter_inc"] += 1
 
-                # Always advance orbitals with current DIIS before switching grid or precision so we
-                # never waste a duplicate Fock build at the old density (cuts FP64 polish to ~2 cycles).
-                diis_f.append(f)
-                diis_e.append(err)
-                if len(diis_f) > 8:
-                    diis_f.pop(0)
-                    diis_e.pop(0)
-                    if diis_shifted > 0:
-                        diis_shifted -= 1
-                f_diis = _pulay_diis_rks(diis_f, diis_e)
+                    f, e_scf, e_xc, dm = self._fock_rks(co)
+                    t_d0 = time.perf_counter()
+                    fds = f @ (dm @ self._ovlp)
+                    err = fds - fds.T
+                    gmax = float(np.max(np.abs(err)))
+                    self._scf_profile["t_diis"] += time.perf_counter() - t_d0
 
-                lshift = self.level_shift if self.level_shift > 0.0 else (0.2 if it > 25 and gmax > 1e-3 else 0.0)
-                if lshift > 0.0 and nocc < self.mol.nao:
-                    p_virt = self._ovlp @ c[:, nocc:] @ c[:, nocc:].T @ self._ovlp
-                    f_diis = f_diis + lshift * p_virt
-                eps, c = self._eigh(f_diis)
+                    # When an exact FP64 reference was just built and the orbital delta is <= 5e-4
+                    # at standard tolerances (>= 1e-9 Ha, >= 1e-6 grad), FP32 midpoint delta error
+                    # on dK/dVxc is <= 1e-10 Ha (100x below conv_tol=1e-8). Ultra-tight tolerances
+                    # (< 1e-9 Ha or < 1e-6 grad) always finish with a full FP64 Fock rebuild.
+                    tight_delta_ok = (
+                        (not single)
+                        and (self._on_grid is self._scf_grids)
+                        and (not exact_now)
+                        and (not ref_build_now)
+                        and (self.conv_tol >= 1.0e-9)
+                        and (self.conv_tol_grad >= 1.0e-6)
+                        and (self._last_k_delta_step <= 5.0e-4)
+                    )
+                    if (exact_now or ref_build_now or tight_delta_ok) and e_prev is not None and abs(e_scf - e_prev) < self.conv_tol and gmax < self.conv_tol_grad:
+                        converged = True
+                        break
 
-                if to_grid:
-                    self._use_grid(self._scf_grids)
-                    diis_f, diis_e = [], []
-                    diis_shifted = 0
-                    prev_fp64_gmax = np.inf
-                    e_prev = None
-                elif to_double or to_exact:
-                    keep_subspace = len(diis_f) > 0 and gmax <= 2.0e-4
-                    if to_double:
-                        single = False
-                        self.fit_j.set_k_single(False)
-                        self.fit_x.set_k_single(False)
-                        if gmax > max(2.0e-4, exact_thr):
-                            self._vref_pending = True
-                            self._kref_j_pending = self.a_sr != 0.0
-                            self._kref_x_pending = (1.0 - self.a_sr) != 0.0
-                            keep_subspace = False
+                    if single and self._on_grid is self._scf_grids:
+                        fp32_fine_iters += 1
+                    to_grid = (self._on_grid is not self._scf_grids) and (gmax < self.coarse_switch)
+                    fp32_stalled = fp32_fine_iters >= 6 and gmax < 5.0e-4 and gmax > 0.92 * prev_fp32_gmax
+                    to_double = (
+                        single
+                        and (self._on_grid is self._scf_grids)
+                        and (gmax < self.single_switch or fp32_stalled or (fp32_fine_iters >= 14 and gmax < 2.0e-3))
+                    )
+                    if single and self._on_grid is self._scf_grids:
+                        prev_fp32_gmax = min(prev_fp32_gmax, gmax)
+                    to_exact = (
+                        (not single)
+                        and (self._on_grid is self._scf_grids)
+                        and (not ref_build_now)
+                        and (not tight_delta_ok)
+                        and (self._vref is not None or self._kref_j is not None or self._kref_x is not None)
+                        and (gmax < exact_thr)
+                    )
+
+                    if diis_shifted > 0 and exact_now:
+                        n_pure = len(diis_f) - diis_shifted
+                        if n_pure >= 2 or (n_pure >= 1 and gmax > 0.90 * prev_fp64_gmax):
+                            diis_f = diis_f[diis_shifted:]
+                            diis_e = diis_e[diis_shifted:]
+                            diis_shifted = 0
                         else:
-                            self._vref = self._kref_j = self._kref_x = None
-                            self._vref_pending = self._kref_j_pending = self._kref_x_pending = False
-                    if to_exact:
-                        self._vref = self._kref_j = self._kref_x = None
-                        self._vref_pending = self._kref_j_pending = self._kref_x_pending = False
-                        self.fit_j.set_k_single(False)
-                        self.fit_x.set_k_single(False)
-                    if keep_subspace:
-                        diis_f = diis_f[-3:]
-                        diis_e = diis_e[-3:]
-                        diis_shifted = len(diis_f)
-                        prev_fp64_gmax = np.inf
-                    else:
+                            prev_fp64_gmax = min(prev_fp64_gmax, gmax)
+
+                    t_d1 = time.perf_counter()
+                    diis_f.append(f)
+                    diis_e.append(err)
+                    if len(diis_f) > 8:
+                        diis_f.pop(0)
+                        diis_e.pop(0)
+                        if diis_shifted > 0:
+                            diis_shifted -= 1
+                    f_diis = _pulay_diis_rks(diis_f, diis_e)
+
+                    lshift = self.level_shift if self.level_shift > 0.0 else (0.2 if it > 25 and gmax > 1e-3 else 0.0)
+                    if lshift > 0.0 and nocc < self.mol.nao:
+                        p_virt = self._ovlp @ c[:, nocc:] @ c[:, nocc:].T @ self._ovlp
+                        f_diis = f_diis + lshift * p_virt
+                    self._scf_profile["t_diis"] += time.perf_counter() - t_d1
+
+                    t_e1 = time.perf_counter()
+                    eps, c = self._eigh(f_diis)
+                    self._scf_profile["t_eigh"] += time.perf_counter() - t_e1
+
+                    if to_grid:
+                        self._use_grid(self._scf_grids)
                         diis_f, diis_e = [], []
                         diis_shifted = 0
                         prev_fp64_gmax = np.inf
-                    e_prev = None
-                else:
-                    e_prev = e_scf if exact_now else None
-        finally:
-            self.fit_j.set_k_single(False)
-            self.fit_x.set_k_single(False)
-            self.fit_j.set_xc_mode(0)
-            self._kref_j = self._kref_x = self._vref = None
-            self._kref_j_pending = self._kref_x_pending = self._vref_pending = False
-            self._use_grid(self._scf_grids)
+                        e_prev = None
+                    elif to_double or to_exact:
+                        keep_subspace = len(diis_f) > 0 and gmax <= 2.0e-4
+                        if to_double:
+                            single = False
+                            self.fit_j.set_k_single(False)
+                            self.fit_x.set_k_single(False)
+                            # Always build the first FP64 iteration as a reusable exact reference
+                            # so tiny final polish steps (max|dC| <= 5e-4) avoid a second 9s FP64 rebuild.
+                            self._vref_pending = True
+                            self._kref_j_pending = self.a_sr != 0.0
+                            self._kref_x_pending = (1.0 - self.a_sr) != 0.0
+                            if gmax > max(2.0e-4, exact_thr):
+                                keep_subspace = False
+                        if to_exact:
+                            self._vref = self._kref_j = self._kref_x = None
+                            self._vref_pending = self._kref_j_pending = self._kref_x_pending = False
+                            self.fit_j.set_k_single(False)
+                            self.fit_x.set_k_single(False)
+                        if keep_subspace:
+                            diis_f = diis_f[-3:]
+                            diis_e = diis_e[-3:]
+                            diis_shifted = len(diis_f)
+                            prev_fp64_gmax = np.inf
+                        else:
+                            diis_f, diis_e = [], []
+                            diis_shifted = 0
+                            prev_fp64_gmax = np.inf
+                        e_prev = None
+                    else:
+                        e_prev = e_scf if (exact_now or ref_build_now or tight_delta_ok) else None
+            finally:
+                self.fit_j.set_k_single(False)
+                self.fit_x.set_k_single(False)
+                self.fit_j.set_xc_mode(0)
+                self._kref_j = self._kref_x = self._vref = None
+                self._kref_j_pending = self._kref_x_pending = self._vref_pending = False
+                self._kref_j_age = self._kref_x_age = 0
+                self._use_grid(self._scf_grids)
 
         # Canonicalize occupied and virtual blocks of exact FP64 F[D_final] without changing D_final.
+        t_c0 = time.perf_counter()
         if not converged or f is None:
-            f, e_scf, e_xc, _ = self._fock_rks(c[:, :nocc])
+            f, e_scf, e_xc, dm_f = self._fock_rks(c[:, :nocc])
+            fds = f @ (dm_f @ self._ovlp)
+            gmax = float(np.max(np.abs(fds - fds.T)))
         f_mo = c.T @ f @ c
         eo_can, uo_can = np.linalg.eigh(0.5 * (f_mo[:nocc, :nocc] + f_mo[:nocc, :nocc].T))
         if nocc < self.mol.nao:
@@ -1639,17 +2113,24 @@ class TenXCV7:
         else:
             c = c[:, :nocc] @ uo_can
             eps = eo_can
+        self._scf_profile["t_canon"] = time.perf_counter() - t_c0
 
         occ = np.zeros(self.mol.nao, dtype=np.float64)
         occ[:nocc] = 2.0
         self.mo_coeff, self.mo_energy, self.mo_occ = c, eps, occ
         self.e_scf = e_scf
         self.converged = converged
+        self.last_scf_grad_max = float(gmax)
         return e_scf, e_xc, eps, c, converged, n_iter
 
     def _run_scf_uks(self, dm0=None):
         from pyscf import scf as pyscf_scf
 
+        self._scf_profile = dict(
+            t_init=0.0, t_j=0.0, t_k_j=0.0, t_k_x=0.0, t_xc=0.0, t_eigh=0.0, t_diis=0.0, t_canon=0.0,
+            n_iter_coarse=0, n_iter_fp32=0, n_iter_inc=0, n_iter_fp64=0,
+        )
+        t_init0 = time.perf_counter()
         na, nb = self.mol.nelec
         nao = self.mol.nao
         if dm0 is None:
@@ -1671,6 +2152,7 @@ class TenXCV7:
 
         self._kref_uks = self._vref_uks = None
         self._kref_uks_pending = self._vref_uks_pending = False
+        self._kref_uks_age = {}
 
         single = self.single_switch is not None
         uks_single_switch = self.single_switch if single else 0.0
@@ -1683,142 +2165,168 @@ class TenXCV7:
         e_scf = 0.0
         e_xc = 0.0
         n_iter = 0
+        gmax = np.inf
         fa = fb = None
-        try:
-            wa0, ua0 = np.linalg.eigh(0.5 * (dm_a0 + dm_a0.T))
-            wb0, ub0 = np.linalg.eigh(0.5 * (dm_b0 + dm_b0.T))
-            ka0_m = wa0 > 1e-12 * max(float(wa0.max()), 1e-300)
-            kb0_m = wb0 > 1e-12 * max(float(wb0.max()), 1e-300)
-            coa0 = ua0[:, ka0_m] * np.sqrt(wa0[ka0_m]) if (na > 0 and np.any(ka0_m)) else np.zeros((nao, 0))
-            cob0 = ub0[:, kb0_m] * np.sqrt(wb0[kb0_m]) if (nb > 0 and np.any(kb0_m)) else np.zeros((nao, 0))
-            fa0, fb0, _, _, _, _ = self._fock_uks(coa0, cob0)
-            eps_a, ca = self._eigh(fa0)
-            eps_b, cb = self._eigh(fb0)
+        with _scoped_env(self._b32_env_guard()):
+            try:
+                wa0, ua0 = np.linalg.eigh(0.5 * (dm_a0 + dm_a0.T))
+                wb0, ub0 = np.linalg.eigh(0.5 * (dm_b0 + dm_b0.T))
+                ka0_m = wa0 > 1e-12 * max(float(wa0.max()), 1e-300)
+                kb0_m = wb0 > 1e-12 * max(float(wb0.max()), 1e-300)
+                coa0 = ua0[:, ka0_m] * np.sqrt(wa0[ka0_m]) if (na > 0 and np.any(ka0_m)) else np.zeros((nao, 0))
+                cob0 = ub0[:, kb0_m] * np.sqrt(wb0[kb0_m]) if (nb > 0 and np.any(kb0_m)) else np.zeros((nao, 0))
+                self._scf_profile["t_init"] = time.perf_counter() - t_init0
+                fa0, fb0, _, _, _, _ = self._fock_uks(coa0, cob0)
+                t_e0 = time.perf_counter()
+                eps_a, ca = self._eigh(fa0)
+                eps_b, cb = self._eigh(fb0)
+                self._scf_profile["t_eigh"] += time.perf_counter() - t_e0
 
-            diis_f: list[tuple[np.ndarray, np.ndarray]] = []
-            diis_e: list[tuple[np.ndarray, np.ndarray]] = []
-            diis_shifted = 0
-            prev_fp64_gmax = np.inf
-            e_prev: float | None = None
-            fp32_fine_iters = 0
-            prev_fp32_gmax = np.inf
-            exact_thr = max(self.conv_tol_grad, 2.0e-5)
+                diis_f: list[tuple[np.ndarray, np.ndarray]] = []
+                diis_e: list[tuple[np.ndarray, np.ndarray]] = []
+                diis_shifted = 0
+                prev_fp64_gmax = np.inf
+                e_prev: float | None = None
+                fp32_fine_iters = 0
+                prev_fp32_gmax = np.inf
+                exact_thr = max(self.conv_tol_grad, 2.0e-5)
 
-            for it in range(1, self.max_cycle + 1):
-                n_iter = it
-                coa = ca[:, :na]
-                cob = cb[:, :nb]
-                exact_now = (
-                    (not single)
-                    and (self._on_grid is self._scf_grids)
-                    and (self._vref_uks is None)
-                    and (not self._vref_uks_pending)
-                    and (self._kref_uks is None)
-                    and (not self._kref_uks_pending)
-                )
-                fa, fb, e_scf, e_xc, dma, dmb = self._fock_uks(coa, cob)
-                fads = fa @ (dma @ self._ovlp)
-                ga = fads - fads.T
-                fbds = fb @ (dmb @ self._ovlp)
-                gb = fbds - fbds.T
-                gmax = max(float(np.max(np.abs(ga))), float(np.max(np.abs(gb))))
-
-                if exact_now and e_prev is not None and abs(e_scf - e_prev) < self.conv_tol and gmax < self.conv_tol_grad:
-                    converged = True
-                    break
-
-                if single and self._on_grid is self._scf_grids:
-                    fp32_fine_iters += 1
-                to_grid = (self._on_grid is not self._scf_grids) and (gmax < self.coarse_switch)
-                fp32_stalled = fp32_fine_iters >= 8 and gmax < 5.0e-4 and gmax > 0.92 * prev_fp32_gmax
-                to_double = (
-                    single
-                    and (self._on_grid is self._scf_grids)
-                    and (gmax < uks_single_switch or fp32_stalled or (fp32_fine_iters >= 20 and gmax < 2.0e-3))
-                )
-                if single and self._on_grid is self._scf_grids:
-                    prev_fp32_gmax = min(prev_fp32_gmax, gmax)
-                to_exact = (
-                    (not single)
-                    and (self._on_grid is self._scf_grids)
-                    and (self._vref_uks is not None or self._kref_uks is not None)
-                    and (gmax < exact_thr)
-                )
-
-                if diis_shifted > 0 and exact_now:
-                    n_pure = len(diis_f) - diis_shifted
-                    if n_pure >= 2 or (n_pure >= 1 and gmax > 0.90 * prev_fp64_gmax):
-                        diis_f = diis_f[diis_shifted:]
-                        diis_e = diis_e[diis_shifted:]
-                        diis_shifted = 0
+                for it in range(1, self.max_cycle + 1):
+                    n_iter = it
+                    coa = ca[:, :na]
+                    cob = cb[:, :nb]
+                    exact_now = (
+                        (not single)
+                        and (self._on_grid is self._scf_grids)
+                        and (self._vref_uks is None)
+                        and (not self._vref_uks_pending)
+                        and (self._kref_uks is None)
+                        and (not self._kref_uks_pending)
+                    )
+                    if self._on_grid is not self._scf_grids:
+                        self._scf_profile["n_iter_coarse"] += 1
+                    elif single:
+                        self._scf_profile["n_iter_fp32"] += 1
+                    elif not exact_now:
+                        self._scf_profile["n_iter_inc"] += 1
                     else:
-                        prev_fp64_gmax = min(prev_fp64_gmax, gmax)
+                        self._scf_profile["n_iter_fp64"] += 1
 
-                diis_f.append((fa, fb))
-                diis_e.append((ga, gb))
-                if len(diis_f) > 8:
-                    diis_f.pop(0)
-                    diis_e.pop(0)
-                    if diis_shifted > 0:
-                        diis_shifted -= 1
-                fa_d, fb_d = _pulay_diis_uks(diis_f, diis_e)
+                    fa, fb, e_scf, e_xc, dma, dmb = self._fock_uks(coa, cob)
+                    t_d0 = time.perf_counter()
+                    fads = fa @ (dma @ self._ovlp)
+                    ga = fads - fads.T
+                    fbds = fb @ (dmb @ self._ovlp)
+                    gb = fbds - fbds.T
+                    gmax = max(float(np.max(np.abs(ga))), float(np.max(np.abs(gb))))
+                    self._scf_profile["t_diis"] += time.perf_counter() - t_d0
 
-                lshift = self.level_shift if self.level_shift > 0.0 else (0.2 if it > 25 and gmax > 1e-3 else 0.0)
-                if lshift > 0.0:
-                    if na < nao:
-                        fa_d = fa_d + lshift * (self._ovlp @ ca[:, na:] @ ca[:, na:].T @ self._ovlp)
-                    if nb < nao:
-                        fb_d = fb_d + lshift * (self._ovlp @ cb[:, nb:] @ cb[:, nb:].T @ self._ovlp)
-                eps_a, ca = self._eigh(fa_d)
-                eps_b, cb = self._eigh(fb_d)
+                    if exact_now and e_prev is not None and abs(e_scf - e_prev) < self.conv_tol and gmax < self.conv_tol_grad:
+                        converged = True
+                        break
 
-                if to_grid:
-                    self._use_grid(self._scf_grids)
-                    diis_f, diis_e = [], []
-                    diis_shifted = 0
-                    prev_fp64_gmax = np.inf
-                    e_prev = None
-                elif to_double or to_exact:
-                    keep_subspace = len(diis_f) > 0 and gmax <= 2.0e-4
-                    if to_double:
-                        single = False
-                        self.fit_j.set_k_single(False)
-                        self.fit_x.set_k_single(False)
-                        if gmax > max(2.0e-4, exact_thr):
-                            self._vref_uks_pending = True
-                            self._kref_uks_pending = True
-                            keep_subspace = False
+                    if single and self._on_grid is self._scf_grids:
+                        fp32_fine_iters += 1
+                    to_grid = (self._on_grid is not self._scf_grids) and (gmax < self.coarse_switch)
+                    fp32_stalled = fp32_fine_iters >= 8 and gmax < 5.0e-4 and gmax > 0.92 * prev_fp32_gmax
+                    to_double = (
+                        single
+                        and (self._on_grid is self._scf_grids)
+                        and (gmax < uks_single_switch or fp32_stalled or (fp32_fine_iters >= 20 and gmax < 2.0e-3))
+                    )
+                    if single and self._on_grid is self._scf_grids:
+                        prev_fp32_gmax = min(prev_fp32_gmax, gmax)
+                    to_exact = (
+                        (not single)
+                        and (self._on_grid is self._scf_grids)
+                        and (self._vref_uks is not None or self._kref_uks is not None)
+                        and (gmax < exact_thr)
+                    )
+
+                    if diis_shifted > 0 and exact_now:
+                        n_pure = len(diis_f) - diis_shifted
+                        if n_pure >= 2 or (n_pure >= 1 and gmax > 0.90 * prev_fp64_gmax):
+                            diis_f = diis_f[diis_shifted:]
+                            diis_e = diis_e[diis_shifted:]
+                            diis_shifted = 0
                         else:
-                            self._vref_uks = self._kref_uks = None
-                            self._vref_uks_pending = self._kref_uks_pending = False
-                    if to_exact:
-                        self._vref_uks = self._kref_uks = None
-                        self._vref_uks_pending = self._kref_uks_pending = False
-                        self.fit_j.set_k_single(False)
-                        self.fit_x.set_k_single(False)
-                    if keep_subspace:
-                        diis_f = diis_f[-3:]
-                        diis_e = diis_e[-3:]
-                        diis_shifted = len(diis_f)
-                        prev_fp64_gmax = np.inf
-                    else:
+                            prev_fp64_gmax = min(prev_fp64_gmax, gmax)
+
+                    t_d1 = time.perf_counter()
+                    diis_f.append((fa, fb))
+                    diis_e.append((ga, gb))
+                    if len(diis_f) > 8:
+                        diis_f.pop(0)
+                        diis_e.pop(0)
+                        if diis_shifted > 0:
+                            diis_shifted -= 1
+                    fa_d, fb_d = _pulay_diis_uks(diis_f, diis_e)
+
+                    lshift = self.level_shift if self.level_shift > 0.0 else (0.2 if it > 25 and gmax > 1e-3 else 0.0)
+                    if lshift > 0.0:
+                        if na < nao:
+                            fa_d = fa_d + lshift * (self._ovlp @ ca[:, na:] @ ca[:, na:].T @ self._ovlp)
+                        if nb < nao:
+                            fb_d = fb_d + lshift * (self._ovlp @ cb[:, nb:] @ cb[:, nb:].T @ self._ovlp)
+                    self._scf_profile["t_diis"] += time.perf_counter() - t_d1
+
+                    t_e1 = time.perf_counter()
+                    eps_a, ca = self._eigh(fa_d)
+                    eps_b, cb = self._eigh(fb_d)
+                    self._scf_profile["t_eigh"] += time.perf_counter() - t_e1
+
+                    if to_grid:
+                        self._use_grid(self._scf_grids)
                         diis_f, diis_e = [], []
                         diis_shifted = 0
                         prev_fp64_gmax = np.inf
-                    e_prev = None
-                else:
-                    e_prev = e_scf if exact_now else None
-        finally:
-            self.fit_j.set_k_single(False)
-            self.fit_x.set_k_single(False)
-            self.fit_j.set_xc_mode(0)
-            self._kref_uks = self._vref_uks = None
-            self._kref_uks_pending = self._vref_uks_pending = False
-            self._use_grid(self._scf_grids)
+                        e_prev = None
+                    elif to_double or to_exact:
+                        keep_subspace = len(diis_f) > 0 and gmax <= 2.0e-4
+                        if to_double:
+                            single = False
+                            self.fit_j.set_k_single(False)
+                            self.fit_x.set_k_single(False)
+                            if gmax > max(2.0e-4, exact_thr):
+                                self._vref_uks_pending = True
+                                self._kref_uks_pending = True
+                                keep_subspace = False
+                            else:
+                                self._vref_uks = self._kref_uks = None
+                                self._vref_uks_pending = self._kref_uks_pending = False
+                        if to_exact:
+                            self._vref_uks = self._kref_uks = None
+                            self._vref_uks_pending = self._kref_uks_pending = False
+                            self.fit_j.set_k_single(False)
+                            self.fit_x.set_k_single(False)
+                        if keep_subspace:
+                            diis_f = diis_f[-3:]
+                            diis_e = diis_e[-3:]
+                            diis_shifted = len(diis_f)
+                            prev_fp64_gmax = np.inf
+                        else:
+                            diis_f, diis_e = [], []
+                            diis_shifted = 0
+                            prev_fp64_gmax = np.inf
+                        e_prev = None
+                    else:
+                        e_prev = e_scf if exact_now else None
+            finally:
+                self.fit_j.set_k_single(False)
+                self.fit_x.set_k_single(False)
+                self.fit_j.set_xc_mode(0)
+                self._kref_uks = self._vref_uks = None
+                self._kref_uks_pending = self._vref_uks_pending = False
+                self._kref_uks_age = {}
+                self._use_grid(self._scf_grids)
 
         # Canonicalize occupied and virtual blocks of exact FP64 F_a, F_b without changing D_a, D_b.
+        t_c0 = time.perf_counter()
         if not converged or fa is None or fb is None:
-            fa, fb, e_scf, e_xc, _, _ = self._fock_uks(ca[:, :na], cb[:, :nb])
+            fa, fb, e_scf, e_xc, dma_f, dmb_f = self._fock_uks(ca[:, :na], cb[:, :nb])
+            fads = fa @ (dma_f @ self._ovlp)
+            fbds = fb @ (dmb_f @ self._ovlp)
+            gmax = max(float(np.max(np.abs(fads - fads.T))), float(np.max(np.abs(fbds - fbds.T))))
         ca = ca.copy()
         cb = cb.copy()
         eps_a = eps_a.copy()
@@ -1843,6 +2351,7 @@ class TenXCV7:
             evb, uvb = np.linalg.eigh(0.5 * (mfb_vv + mfb_vv.T))
             cb[:, nb:] = cb[:, nb:] @ uvb
             eps_b[nb:] = evb
+        self._scf_profile["t_canon"] = time.perf_counter() - t_c0
 
         occa = np.zeros(nao, dtype=np.float64)
         occb = np.zeros(nao, dtype=np.float64)
@@ -1853,10 +2362,11 @@ class TenXCV7:
         self.mo_occ = (occa, occb)
         self.e_scf = e_scf
         self.converged = converged
+        self.last_scf_grad_max = float(gmax)
         return e_scf, e_xc, (eps_a, eps_b), (ca, cb), converged, n_iter
 
-    def _should_use_thc(self, nocc_act: int, nvirt_act: int) -> bool:
-        """Auto-dispatch between O(N^3)/O(N^2)-VRAM AO-LS-THC and exact RI for v7 correlation."""
+    def _select_corr_backend(self, nocc_act: int, nvirt_act: int) -> str:
+        """Select v7 post-SCF correlation backend: 'ri' (in-core), 'ri_tiled' (middle tier), or 'thc' (Theta-only)."""
         c_lib = _bind_v7_api(_raw_lib())
         sym = "ldft_gto_thc_v7_corr_uks" if self.unrestricted else "ldft_gto_thc_v7_corr"
         has_thc_api = getattr(c_lib, sym, None) is not None
@@ -1868,74 +2378,86 @@ class TenXCV7:
                 mode = "off"
             elif env in ("1", "on", "true", "yes"):
                 mode = "on"
-        if mode == "off":
-            return False
-        if not has_thc_api:
-            if mode == "on":
-                raise NotImplementedError(f"{sym} is not compiled in this libloupdft.so")
-            return False
-        if (
-            self.fit_j is None
-            or len(self.fit_j.gpus) > 1
-            or self.fit_j.fit_method != "dense"
-            or self.fit_j.direct
-        ):
-            if mode == "on":
-                raise ValueError("TenXCV7 THC requires a single-GPU stored dense fit_j")
-            return False
-        if mode == "on":
-            return True
-        if self.ozaki_slices > 0:
-            return False
 
-        # VRAM safety trigger: account for free space ALREADY reserved inside fit_j's arena (where
-        # ri_v7_corr allocates B_{P,ia}) so co-tenants or fit_j's own arena never falsely trigger THC
-        # on small/medium molecules (e.g. c16h34_svp nao=394) while still engaging safely on large systems.
+        can_thc = (
+            has_thc_api
+            and self.fit_j is not None
+            and len(self.fit_j.gpus) <= 1
+            and self.fit_j.fit_method == "dense"
+            and not self.fit_j.direct
+        )
+        if mode == "on":
+            if not has_thc_api:
+                raise NotImplementedError(f"{sym} is not compiled in this libloupdft.so")
+            if not can_thc:
+                raise ValueError("TenXCV7 THC requires a single-GPU stored dense fit_j")
+            return "thc"
+
         naux = int(self.fit_j.naux)
-        naux_raw = int(getattr(self.fit_j, "naux_raw", naux))
         nao = int(self.mol.nao)
         natm = int(self.mol.natm)
         elem_bytes = 4 if self.ozaki_slices == -1 else 8
         spin_mult = 2 if self.unrestricted else 1
+        ne2_b = 8 * naux * naux
         bia_bytes = naux * int(nocc_act) * int(nvirt_act) * elem_bytes * spin_mult
 
-        if bia_bytes > 0:
-            used_j = int(getattr(self.fit_j, "dense_bytes", 0)) + 8 * naux * naux_raw
-            if int(getattr(self.fit_j, "b_device_cols", naux)) < naux:
-                u_j = int(self._unpack_j_mb) << 20
-                pblk_j = max(1, min(naux, u_j // max(1, 8 * nao * nao)))
-                used_j += 2 * 4 * nao * (nao + 1) * pblk_j
-            kright_cols = int(getattr(self.fit_j, "_kright", 0) or 0)
-            if kright_cols > 0 and not getattr(self.fit_j, "work_host", False):
-                used_j += 8 * nao * naux * kright_cols
-            arena_free_j = max(0, int(self._fit_j_arena_bytes) - used_j)
-            dyson_work = 12 * 8 * naux * naux + (128 << 20)
-            if self._fit_j_arena_bytes > 0:
-                ri_headroom = max(0, arena_free_j - dyson_work)
-                if bia_bytes > int(0.80 * ri_headroom):
-                    return True
-            else:
-                gpu = self.fit_j.gpus[0] if self.fit_j.gpus else -1
-                free_b, _, _ = _gpu_room_bytes(gpu)
-                if free_b > 0 and bia_bytes > int(0.25 * free_b):
-                    return True
+        # Query exact live arena headroom inside fit_j (eliminates stale formula guesswork).
+        st_j = self.fit_j.arena_stats()
+        used_j, cap_j = int(st_j["used"]), int(st_j["capacity"])
+        arena_free_j = max(0, cap_j - used_j) if cap_j > 0 else 0
+        dyson_per_w = int((5.0 if elem_bytes == 4 else 12.0) * ne2_b * (2.9 if self.unrestricted else 1.0))
+        dyson_min = 8 * ne2_b + min(self.nomega, 2) * dyson_per_w + (192 << 20)
+        dyson_min_tiled = 8 * ne2_b + dyson_per_w + (256 << 20)
+        ri_incore_fits = (cap_j <= 0) or (bia_bytes <= int(0.85 * max(0, arena_free_j - dyson_min)))
+        ri_tiled_fits = (cap_j <= 0) or (arena_free_j >= dyson_min_tiled)
 
-        # Wall-time FLOP crossover: empirical sm_89 ABBA shows exact RI beats THC through nao < 1000
-        # (c24h50, coronene/tzvp, c36h74_svp); THC engages automatically above nao >= 1000 or when VRAM-bound.
-        if nao < 1000 or nocc_act <= 6:
-            return False
-        nmu_raw = max(6.5 * nao, 100.0 * natm)
-        k_thc = min(nmu_raw, 1.65 * float(naux))
+        tiled_env = os.environ.get("LOUPDFT_V7_RI_TILED", "auto").strip().lower() or "auto"
+        if mode == "off" or self.ozaki_slices > 0 or not can_thc:
+            if tiled_env in ("1", "on", "true", "yes"):
+                return "ri_tiled"
+            if tiled_env in ("0", "off", "false", "no"):
+                return "ri"
+            return "ri" if ri_incore_fits else "ri_tiled"
+
+        # Auto mode: exact RI -> exact tiled RI middle tier -> Theta-only THC only when truly cheaper AND fits arena.
+        if tiled_env in ("1", "on", "true", "yes"):
+            return "ri_tiled"
+        if ri_incore_fits and (nao < 1600 or nocc_act <= 6):
+            return "ri"
+
+        # FLOP and VRAM comparison between exact RI / tiled RI and Theta-only THC (recalibrated on sm_89 molecular data:
+        # exact RI & tiled RI stay faster & exact through C48/C52/C60/ovalene; THC requires both arena fit and win).
+        nmu_raw = max(10.5 * nao, 85.0 * natm)
+        thc_mros_mult = 6 if self.unrestricted else 4
+        thc_need = int(
+            max(
+                thc_mros_mult * elem_bytes * nmu_raw * nmu_raw + 2 * elem_bytes * naux * nmu_raw + 6 * ne2_b,
+                8 * ne2_b + dyson_per_w,
+            )
+            + (256 << 20)
+        )
+        thc_fits = (cap_j <= 0) or (arena_free_j >= thc_need)
+
         no = float(max(1, nocc_act))
         nv = float(max(1, nvirt_act))
         nodes = float(self.nomega) + (
             28.0 if (self.mr_mode == "diff" and self._corr_mr_weight != 0.0 and self._corr_omega_hi > 0.0) else 0.0
         )
-        w_ri = nodes * no * nv * float(naux * naux)
-        w_thc = 4.0 * (k_thc ** 3) + 2.0 * float(nao) * float(naux) * nmu_raw * no + nodes * (
-            k_thc * k_thc * float(naux) + k_thc ** 3
+        # Tensor-core FP32 RI Pi0 contraction runs at ~6-8x higher effective throughput than FP64 THC setup/TRSM.
+        tc_factor = 0.18 if elem_bytes == 4 else 1.0
+        w_ri = tc_factor * nodes * no * nv * float(naux * naux)
+        w_thc = 2.5 * (nmu_raw ** 3) + 2.0 * float(nao) * float(naux) * nmu_raw + tc_factor * nodes * (
+            nmu_raw * nmu_raw * float(naux)
         )
-        return w_thc < w_ri
+        if ri_incore_fits and (not thc_fits or w_ri <= w_thc):
+            return "ri"
+        if ri_tiled_fits and (not thc_fits or nao < 1600 or w_ri <= w_thc):
+            return "ri_tiled"
+        return "thc" if thc_fits else ("ri_tiled" if ri_tiled_fits else "thc")
+
+    def _should_use_thc(self, nocc_act: int, nvirt_act: int) -> bool:
+        """Compatibility wrapper returning True iff `_select_corr_backend` selects AO-LS-THC."""
+        return self._select_corr_backend(nocc_act, nvirt_act) == "thc"
 
     def make_rdm1(self) -> np.ndarray:
         """Return converged AO 1-RDM: (nao, nao) for RKS or (2, nao, nao) [dm_a, dm_b] for UKS."""
@@ -1957,7 +2479,7 @@ class TenXCV7:
         if self.fit_j is None:
             self.build()
         elif self.fit_x is None:
-            self._ensure_fit_x(for_response=False)
+            self._ensure_fit_x(for_response=self.for_response)
         t0 = time.perf_counter()
         if not self.unrestricted:
             e_scf, e_xc, eps, c, conv, n_iter = self._run_scf_rks(dm0=dm0)
@@ -1969,6 +2491,7 @@ class TenXCV7:
         self.e_scf = e_scf
         self.e_tot = e_scf
         self.used_thc = False
+        self.corr_backend = "none"
         self.result = TenXCV7Result(
             e_tot=e_scf,
             e_scf=e_scf,
@@ -1988,178 +2511,251 @@ class TenXCV7:
         return e_scf
 
     def kernel(self, dm0=None) -> TenXCV7Result:
+        t_kernel0 = time.perf_counter()
         if self.fit_j is None:
             self.build()
         elif self.fit_x is None:
-            self._ensure_fit_x(for_response=False)
+            self._ensure_fit_x(for_response=self.for_response)
         self.used_thc = False
+        self.corr_backend = "none"
+
         t_scf0 = time.perf_counter()
         if not self.unrestricted:
             e_scf, e_xc, eps, c, conv, n_iter = self._run_scf_rks(dm0=dm0)
-            t_scf = time.perf_counter() - t_scf0
-            # Reclaim fit_x VRAM immediately after SCF; v7 post-SCF correlation uses ONLY fit_j.
-            self._release_fit_x(drain_pool=True)
-
-            nocc = self.mol.nelectron // 2
-            ncore = num_core_orbitals(self.mol) if self.frozen_core else 0
-            ncore = min(ncore, max(0, nocc - 1))
-            co_full = c[:, :nocc]
-            cv = c[:, nocc:]
-            eo_act = eps[ncore:nocc]
-            ev = eps[nocc:]
-            if eo_act.size > 0 and ev.size > 0:
-                dmin = max(1e-4, float(ev.min() - eo_act.max()))
-                dmax = max(dmin + 1.0, float(ev.max() - eo_act.min()))
-                om, wt = imaginary_freq_quadrature(self.nomega, dmin, dmax)
-                if self._should_use_thc(int(eo_act.size), int(ev.size)):
-                    self.used_thc = True
-                    thc_env = {} if os.environ.get("LOUPDFT_GTO_UNPACK_MB") else {
-                        "LOUPDFT_GTO_UNPACK_MB": str(self._unpack_j_mb)
-                    }
-                    with _scoped_env(thc_env), ThcFit(self.fit_j) as thc_j:
-                        corr = _thc_v7_corr_rks(
-                            self.fit_j,
-                            thc_j,
-                            co_full,
-                            ncore,
-                            cv,
-                            eo_act,
-                            ev,
-                            self._dyson_pts,
-                            self.omega_lo,
-                            self._corr_omega_hi,
-                            self._corr_sigma2,
-                            om,
-                            wt,
-                            ozaki_slices=self.ozaki_slices,
-                            fxc_mode=self.fxc_mode,
-                            pgg_rho_cut=self.pgg_rho_cut,
-                        )
-                else:
-                    corr = _v7_corr_rks(
-                        self.fit_j,
-                        co_full,
-                        ncore,
-                        cv,
-                        eo_act,
-                        ev,
-                        self._dyson_pts,
-                        self.omega_lo,
-                        self._corr_omega_hi,
-                        self._corr_sigma2,
-                        om,
-                        wt,
-                        ozaki_slices=self.ozaki_slices,
-                        fxc_mode=self.fxc_mode,
-                        pgg_rho_cut=self.pgg_rho_cut,
-                    )
-            else:
-                corr = dict(
-                    ec_drpa=0.0,
-                    ec_dyson=0.0,
-                    ec_mr_os=0.0,
-                    ec_os_hi=0.0,
-                    ec_os_lo=0.0,
-                    x_min=0.0,
-                    t_grid=0.0,
-                    t_bia=0.0,
-                    t_dyson=0.0,
-                    t_mros=0.0,
-                )
             mo_e, mo_c = eps, c
         else:
             e_scf, e_xc, (eps_a, eps_b), (ca, cb), conv, n_iter = self._run_scf_uks(dm0=dm0)
-            t_scf = time.perf_counter() - t_scf0
-            # Reclaim fit_x VRAM immediately after SCF; v7 post-SCF correlation uses ONLY fit_j.
-            self._release_fit_x(drain_pool=True)
-
-            na, nb = self.mol.nelec
-            ncore_base = num_core_orbitals(self.mol) if self.frozen_core else 0
-            ncore_a = min(ncore_base, max(0, na - 1)) if na > 0 else 0
-            ncore_b = min(ncore_base, max(0, nb - 1)) if nb > 0 else 0
-            coa_full, cva = ca[:, :na], ca[:, na:]
-            cob_full, cvb = cb[:, :nb], cb[:, nb:]
-            eoa_act, eva = eps_a[ncore_a:na], eps_a[na:]
-            eob_act, evb = eps_b[ncore_b:nb], eps_b[nb:]
-            gaps_lo, gaps_hi = [], []
-            if eoa_act.size > 0 and eva.size > 0:
-                gaps_lo.append(float(eva.min() - eoa_act.max()))
-                gaps_hi.append(float(eva.max() - eoa_act.min()))
-            if eob_act.size > 0 and evb.size > 0:
-                gaps_lo.append(float(evb.min() - eob_act.max()))
-                gaps_hi.append(float(evb.max() - eob_act.min()))
-            if gaps_lo:
-                dmin = max(1e-4, min(gaps_lo))
-                dmax = max(dmin + 1.0, max(gaps_hi))
-                om, wt = imaginary_freq_quadrature(self.nomega, dmin, dmax)
-                noc_max = max(int(eoa_act.size), int(eob_act.size))
-                nv_max = max(int(eva.size), int(evb.size))
-                if self._should_use_thc(noc_max, nv_max):
-                    self.used_thc = True
-                    thc_env = {} if os.environ.get("LOUPDFT_GTO_UNPACK_MB") else {
-                        "LOUPDFT_GTO_UNPACK_MB": str(self._unpack_j_mb)
-                    }
-                    with _scoped_env(thc_env), ThcFit(self.fit_j) as thc_j:
-                        corr = _thc_v7_corr_uks(
-                            self.fit_j,
-                            thc_j,
-                            coa_full,
-                            ncore_a,
-                            cva,
-                            eoa_act,
-                            eva,
-                            cob_full,
-                            ncore_b,
-                            cvb,
-                            eob_act,
-                            evb,
-                            self._dyson_pts,
-                            self.omega_lo,
-                            self._corr_omega_hi,
-                            self._corr_sigma2,
-                            om,
-                            wt,
-                            ozaki_slices=self.ozaki_slices,
-                            fxc_mode=self.fxc_mode,
-                            pgg_rho_cut=self.pgg_rho_cut,
-                        )
-                else:
-                    corr = _v7_corr_uks(
-                        self.fit_j,
-                        coa_full,
-                        ncore_a,
-                        cva,
-                        eoa_act,
-                        eva,
-                        cob_full,
-                        ncore_b,
-                        cvb,
-                        eob_act,
-                        evb,
-                        self._dyson_pts,
-                        self.omega_lo,
-                        self._corr_omega_hi,
-                        self._corr_sigma2,
-                        om,
-                        wt,
-                        ozaki_slices=self.ozaki_slices,
-                        fxc_mode=self.fxc_mode,
-                        pgg_rho_cut=self.pgg_rho_cut,
-                    )
-            else:
-                corr = dict(
-                    ec_drpa=0.0,
-                    ec_dyson=0.0,
-                    ec_mr_os=0.0,
-                    ec_os_hi=0.0,
-                    ec_os_lo=0.0,
-                    x_min=0.0,
-                    t_grid=0.0,
-                    t_bia=0.0,
-                    t_dyson=0.0,
-                    t_mros=0.0,
-                )
             mo_e, mo_c = (eps_a, eps_b), (ca, cb)
+        t_scf = time.perf_counter() - t_scf0
+
+        # Capture SCF arena peaks before releasing fit_x (retain fit_x when for_response=True).
+        st_j_scf = self.fit_j.arena_stats()
+        fit_j_used_scf, fit_j_hw_scf, fit_j_cap = (
+            int(st_j_scf["used"]),
+            int(st_j_scf["high_water"]),
+            int(st_j_scf["capacity"]),
+        )
+        if self.fit_x is not None:
+            st_x_scf = self.fit_x.arena_stats()
+            fit_x_used_scf, fit_x_hw_scf, fit_x_cap = (
+                int(st_x_scf["used"]),
+                int(st_x_scf["high_water"]),
+                int(st_x_scf["capacity"]),
+            )
+        else:
+            fit_x_used_scf = fit_x_hw_scf = fit_x_cap = 0
+        t_rel0 = time.perf_counter()
+        if not self.for_response:
+            self._release_fit_x(drain_pool=True)
+        t_release_x = time.perf_counter() - t_rel0
+
+        self.fit_j.reset_arena_high_water()
+        t_corr_wall0 = time.perf_counter()
+        t_thc_init = 0.0
+        thc_info: dict[str, Any] = {}
+        empty_corr = dict(
+            ec_drpa=0.0,
+            ec_dyson=0.0,
+            ec_mr_os=0.0,
+            ec_os_hi=0.0,
+            ec_os_lo=0.0,
+            x_min=0.0,
+            t_grid=0.0,
+            t_bia=0.0,
+            t_dyson=0.0,
+            t_mros=0.0,
+        )
+
+        with _scoped_env(self._b32_env_guard()):
+            if not self.unrestricted:
+                nocc = self.mol.nelectron // 2
+                ncore = num_core_orbitals(self.mol) if self.frozen_core else 0
+                ncore = min(ncore, max(0, nocc - 1))
+                co_full = c[:, :nocc]
+                cv = c[:, nocc:]
+                eo_act = eps[ncore:nocc]
+                ev = eps[nocc:]
+                if eo_act.size > 0 and ev.size > 0:
+                    dmin = max(1e-4, float(ev.min() - eo_act.max()))
+                    dmax = max(dmin + 1.0, float(ev.max() - eo_act.min()))
+                    om, wt = imaginary_freq_quadrature(self.nomega, dmin, dmax)
+                    backend = self._select_corr_backend(int(eo_act.size), int(ev.size))
+                    self.corr_backend = backend
+                    if backend == "thc":
+                        self.used_thc = True
+                        thc_env = {} if os.environ.get("LOUPDFT_GTO_UNPACK_MB") else {
+                            "LOUPDFT_GTO_UNPACK_MB": str(self._unpack_j_mb)
+                        }
+                        t_ti0 = time.perf_counter()
+                        with _scoped_env(thc_env), ThcFit(self.fit_j, theta_only=True) as thc_j:
+                            t_thc_init = time.perf_counter() - t_ti0
+                            corr = _thc_v7_corr_rks(
+                                self.fit_j,
+                                thc_j,
+                                co_full,
+                                ncore,
+                                cv,
+                                eo_act,
+                                ev,
+                                self._dyson_pts,
+                                self.omega_lo,
+                                self._corr_omega_hi,
+                                self._corr_sigma2,
+                                om,
+                                wt,
+                                ozaki_slices=self.ozaki_slices,
+                                fxc_mode=self.fxc_mode,
+                                pgg_rho_cut=self.pgg_rho_cut,
+                            )
+                            thc_info = thc_j.info_ex()
+                    else:
+                        ri_env = {"LOUPDFT_V7_RI_TILED": "1" if backend == "ri_tiled" else "0"}
+                        with _scoped_env(ri_env):
+                            corr = _v7_corr_rks(
+                                self.fit_j,
+                                co_full,
+                                ncore,
+                                cv,
+                                eo_act,
+                                ev,
+                                self._dyson_pts,
+                                self.omega_lo,
+                                self._corr_omega_hi,
+                                self._corr_sigma2,
+                                om,
+                                wt,
+                                ozaki_slices=self.ozaki_slices,
+                                fxc_mode=self.fxc_mode,
+                                pgg_rho_cut=self.pgg_rho_cut,
+                            )
+                else:
+                    corr = dict(empty_corr)
+            else:
+                na, nb = self.mol.nelec
+                ncore_base = num_core_orbitals(self.mol) if self.frozen_core else 0
+                ncore_a = min(ncore_base, max(0, na - 1)) if na > 0 else 0
+                ncore_b = min(ncore_base, max(0, nb - 1)) if nb > 0 else 0
+                coa_full, cva = ca[:, :na], ca[:, na:]
+                cob_full, cvb = cb[:, :nb], cb[:, nb:]
+                eoa_act, eva = eps_a[ncore_a:na], eps_a[na:]
+                eob_act, evb = eps_b[ncore_b:nb], eps_b[nb:]
+                gaps_lo, gaps_hi = [], []
+                if eoa_act.size > 0 and eva.size > 0:
+                    gaps_lo.append(float(eva.min() - eoa_act.max()))
+                    gaps_hi.append(float(eva.max() - eoa_act.min()))
+                if eob_act.size > 0 and evb.size > 0:
+                    gaps_lo.append(float(evb.min() - eob_act.max()))
+                    gaps_hi.append(float(evb.max() - eob_act.min()))
+                if gaps_lo:
+                    dmin = max(1e-4, min(gaps_lo))
+                    dmax = max(dmin + 1.0, max(gaps_hi))
+                    om, wt = imaginary_freq_quadrature(self.nomega, dmin, dmax)
+                    noc_max = max(int(eoa_act.size), int(eob_act.size))
+                    nv_max = max(int(eva.size), int(evb.size))
+                    backend = self._select_corr_backend(noc_max, nv_max)
+                    self.corr_backend = backend
+                    if backend == "thc":
+                        self.used_thc = True
+                        thc_env = {} if os.environ.get("LOUPDFT_GTO_UNPACK_MB") else {
+                            "LOUPDFT_GTO_UNPACK_MB": str(self._unpack_j_mb)
+                        }
+                        t_ti0 = time.perf_counter()
+                        with _scoped_env(thc_env), ThcFit(self.fit_j, theta_only=True) as thc_j:
+                            t_thc_init = time.perf_counter() - t_ti0
+                            corr = _thc_v7_corr_uks(
+                                self.fit_j,
+                                thc_j,
+                                coa_full,
+                                ncore_a,
+                                cva,
+                                eoa_act,
+                                eva,
+                                cob_full,
+                                ncore_b,
+                                cvb,
+                                eob_act,
+                                evb,
+                                self._dyson_pts,
+                                self.omega_lo,
+                                self._corr_omega_hi,
+                                self._corr_sigma2,
+                                om,
+                                wt,
+                                ozaki_slices=self.ozaki_slices,
+                                fxc_mode=self.fxc_mode,
+                                pgg_rho_cut=self.pgg_rho_cut,
+                            )
+                            thc_info = thc_j.info_ex()
+                    else:
+                        ri_env = {"LOUPDFT_V7_RI_TILED": "1" if backend == "ri_tiled" else "0"}
+                        with _scoped_env(ri_env):
+                            corr = _v7_corr_uks(
+                                self.fit_j,
+                                coa_full,
+                                ncore_a,
+                                cva,
+                                eoa_act,
+                                eva,
+                                cob_full,
+                                ncore_b,
+                                cvb,
+                                eob_act,
+                                evb,
+                                self._dyson_pts,
+                                self.omega_lo,
+                                self._corr_omega_hi,
+                                self._corr_sigma2,
+                                om,
+                                wt,
+                                ozaki_slices=self.ozaki_slices,
+                                fxc_mode=self.fxc_mode,
+                                pgg_rho_cut=self.pgg_rho_cut,
+                            )
+                else:
+                    corr = dict(empty_corr)
+
+        t_corr_wall = time.perf_counter() - t_corr_wall0
+        v7_stats = _v7_last_stats(self.fit_j) if self.corr_backend != "none" else {}
+        st_j_corr = self.fit_j.arena_stats()
+        fit_j_used_corr, fit_j_hw_corr = int(st_j_corr["used"]), int(st_j_corr["high_water"])
+        t_kernel_wall = time.perf_counter() - t_kernel0
+
+        timings = dict(
+            t_build=self._t_build,
+            t_scf=t_scf,
+            t_release_x=t_release_x,
+            t_thc_init=t_thc_init,
+            t_corr_wall=t_corr_wall,
+            t_grid=corr["t_grid"],
+            t_bia=corr["t_bia"],
+            t_dyson=corr["t_dyson"],
+            t_mros=corr["t_mros"],
+        )
+        for k, v in v7_stats.get("timings", {}).items():
+            if k.startswith("t_"):
+                timings[k] = v
+
+        self.last_profile = dict(
+            corr_backend=self.corr_backend,
+            used_thc=self.used_thc,
+            for_response=self.for_response,
+            t_kernel_wall=t_kernel_wall,
+            build=dict(self._build_timings),
+            scf=dict(self._scf_profile),
+            corr=dict(v7_stats),
+            thc=dict(thc_info),
+            arena=dict(
+                fit_j_cap=int(fit_j_cap),
+                fit_j_used_scf=int(fit_j_used_scf),
+                fit_j_hw_scf=int(fit_j_hw_scf),
+                fit_j_used_corr=int(fit_j_used_corr),
+                fit_j_hw_corr=int(fit_j_hw_corr),
+                fit_x_cap=int(fit_x_cap),
+                fit_x_used_scf=int(fit_x_used_scf),
+                fit_x_hw_scf=int(fit_x_hw_scf),
+            ),
+            scf_grad_max=float(self.last_scf_grad_max),
+        )
 
         e_tot = e_scf + corr["ec_dyson"] + self._corr_mr_weight * corr["ec_mr_os"]
         self.e_scf = e_scf
@@ -2178,14 +2774,7 @@ class TenXCV7:
             n_iter=n_iter,
             mo_energy=mo_e,
             mo_coeff=mo_c,
-            timings=dict(
-                t_build=self._t_build,
-                t_scf=t_scf,
-                t_grid=corr["t_grid"],
-                t_bia=corr["t_bia"],
-                t_dyson=corr["t_dyson"],
-                t_mros=corr["t_mros"],
-            ),
+            timings=timings,
         )
         return self.result
 
